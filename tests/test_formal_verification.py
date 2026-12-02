@@ -81,19 +81,38 @@ def _jsonl(*records: Any) -> str:
     return "".join((r if isinstance(r, str) else json.dumps(r)) + "\n" for r in records)
 
 
+# `tools/formal_trace_check.py` plus the production modules its `_load` imports (the checkout is never the cwd).
+_FIXTURE_FILES = ("tools/formal_trace_check.py", "vocabulary.py", "validators.py", "verification.py",
+                  "formal_verification.py", "store_kanban.py", "config.py")
+
+
+def _formal_fixture(root: Path) -> Path:
+    """Copy the trace checker, its import closure and `.factonio/formal/` into ``root / "fixture"`` (no git)."""
+    fixture = root / "fixture"
+    for rel in _FIXTURE_FILES:
+        (fixture / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(PLUGIN_ROOT / rel, fixture / rel)
+    shutil.copytree(PLUGIN_ROOT / "trail", fixture / "trail", ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(FORMAL, fixture / ".factonio" / "formal")
+    return fixture
+
+
 def _run_tool(*argv: str, env: dict[str, str] | None = None) -> tuple[int, dict[str, Any]]:
-    """Run `tools/formal_trace_check.py` in-process from the checkout root (``--json`` receipt)."""
+    """Run `tools/formal_trace_check.py` in-process from a temp copy of `.factonio/formal/` (``--json`` receipt)."""
     out, err = io.StringIO(), io.StringIO()
     cwd = os.getcwd()
-    try:
-        os.chdir(PLUGIN_ROOT)
-        with mock.patch.dict(os.environ, env or {}), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            try:
-                code = tool.main([*argv, "--json"])
-            except SystemExit as exc:  # argparse usage errors
-                code = int(exc.code or 0)
-    finally:
-        os.chdir(cwd)
+    with tempfile.TemporaryDirectory(prefix="factonio-formal-run-") as tmp:
+        shutil.copytree(FORMAL, Path(tmp) / ".factonio" / "formal")
+        try:
+            os.chdir(tmp)
+            with mock.patch.dict(os.environ, env or {}), contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(err):
+                try:
+                    code = tool.main([*argv, "--json"])
+                except SystemExit as exc:  # argparse usage errors
+                    code = int(exc.code or 0)
+        finally:
+            os.chdir(cwd)
     try:
         payload = json.loads(out.getvalue())
     except ValueError:
@@ -142,7 +161,7 @@ def _quint_leftovers(tmp: str) -> list[str]:
     return [n for n in os.listdir(tmp) if n.startswith("factonio-quint-")]
 
 
-def _tool_proc(root: Path, *argv: str, env: dict[str, str], cwd: Path = PLUGIN_ROOT, tmp: str = "",
+def _tool_proc(root: Path, *argv: str, env: dict[str, str], cwd: Path, tmp: str = "",
                bytecode: bool = False) -> ToolRun:
     """Run `tools/formal_trace_check.py ... --json` as a subprocess; returns (exit, receipt, leftover quint dirs)."""
     tmp = tmp or tempfile.mkdtemp(prefix="job-", dir=root)
@@ -181,11 +200,11 @@ def _fast_path_jobs(inputs: dict[str, Path]) -> dict[str, tuple[tuple[str, ...],
     }
 
 
-def _panel_emit_and_replay(root: Path, env: dict[str, str]) -> tuple[ToolRun, ToolRun, str]:
+def _panel_emit_and_replay(root: Path, env: dict[str, str], fixture: Path) -> tuple[ToolRun, ToolRun, str]:
     tmp = tempfile.mkdtemp(prefix="job-", dir=root)
     out = str(Path(tmp) / "panel_trace.jsonl")
-    emitted = _tool_proc(root, "--emit-panel-trace", out, env=env, tmp=tmp)
-    replay = _tool_proc(root, "--config", PANEL_CONFIG_REL, "--skip-model-check", tmp=tmp,
+    emitted = _tool_proc(root, "--emit-panel-trace", out, env=env, cwd=fixture, tmp=tmp)
+    replay = _tool_proc(root, "--config", PANEL_CONFIG_REL, "--skip-model-check", cwd=fixture, tmp=tmp,
                         env={**env, "FACTONIO_FORMAL_TRACE_JSONL": out})
     return emitted, replay, out
 
@@ -202,8 +221,9 @@ def _tree(clone: Path) -> set[str]:
     return {str(p.relative_to(clone)) for p in clone.rglob("*") if ".git" not in p.relative_to(clone).parts}
 
 
-def _submit_panel_jobs(pool: ThreadPoolExecutor, gated: Any, root: Path, inputs: dict[str, Path]) -> dict[str, Any]:
-    run = functools.partial(_tool_proc, root)
+def _submit_panel_jobs(pool: ThreadPoolExecutor, gated: Any, root: Path, inputs: dict[str, Path],
+                       fixture: Path) -> dict[str, Any]:
+    run = functools.partial(_tool_proc, root, cwd=fixture)
     env = {"FACTONIO_FORMAL_TRACE_JSONL": ""}
     jobs = {
         "panel_broken": pool.submit(gated, run, "--config", PANEL_CONFIG_REL, "--spec",
@@ -213,7 +233,7 @@ def _submit_panel_jobs(pool: ThreadPoolExecutor, gated: Any, root: Path, inputs:
                                      ".factonio/formal/panel_consensus_invalid_trace.jsonl", env=env),
         "panel_out_of_order": pool.submit(gated, run, "--config", PANEL_CONFIG_REL, "--skip-model-check",
                                           env={**env, "FACTONIO_FORMAL_TRACE_JSONL": str(inputs["out_of_order"])}),
-        "panel_emit_replay": pool.submit(gated, _panel_emit_and_replay, root, env),
+        "panel_emit_replay": pool.submit(gated, _panel_emit_and_replay, root, env, fixture),
     }
     try:
         cold = _cold_checkout(root)
@@ -231,9 +251,9 @@ def _start_quint_jobs() -> dict[str, Any]:
         root = Path(tempfile.mkdtemp(prefix="factonio-formal-jobs-"))
         pool = ThreadPoolExecutor(max_workers=_QUINT_WORKERS, thread_name_prefix="quint")
         _QUINT.update(root=root, pool=pool)
-        inputs = _quint_inputs(root)
+        inputs, fixture = _quint_inputs(root), _formal_fixture(root)
         warm = pool.submit(_tool_proc, root, "--config", FAST_PATH_CONFIG_REL, "--skip-model-check", "--trace",
-                           ".factonio/formal/fast_path_invalid_trace.jsonl", env=CLEAN_ENV)
+                           ".factonio/formal/fast_path_invalid_trace.jsonl", env=CLEAN_ENV, cwd=fixture)
 
         def gated(fn: Any, *args: Any, **kwargs: Any) -> Any:
             warm.result()
@@ -241,8 +261,9 @@ def _start_quint_jobs() -> dict[str, Any]:
 
         _QUINT.update(gated=gated, fp_invalid=warm)
         for name, (argv, env) in _fast_path_jobs(inputs).items():
-            _QUINT[name] = pool.submit(gated, _tool_proc, root, "--config", FAST_PATH_CONFIG_REL, *argv, env=env)
-        _QUINT.update(_submit_panel_jobs(pool, gated, root, inputs))
+            _QUINT[name] = pool.submit(gated, _tool_proc, root, "--config", FAST_PATH_CONFIG_REL, *argv, env=env,
+                                       cwd=fixture)
+        _QUINT.update(_submit_panel_jobs(pool, gated, root, inputs, fixture))
         return _QUINT
 
 

@@ -5,7 +5,9 @@ top-level plus function-local lazy imports combined), no cross-module ``_private
 ``module._private`` attribute reads, the 5-layer DAG, one read-only `kanban.db` opener, one
 full-SHA regex, ratcheted Pure Core (no new I/O imports in pure-core modules) and Stable Dependencies
 (no new edge onto a less stable module), and the `pyproject.toml` Ruff + mypy quality floor enforced by CI and
-the harness (including the required `property-tests` and `code-health` hooks).
+the harness (including the required `property-tests` and `code-health` hooks). Test-suite governance: a
+domain registry for `tests/test_*.py`, shrink-only LOC / single-PR ratchets, the Desktop bundle / `node` boundary
+and no verification-tool runs against the live checkout.
 """
 
 from __future__ import annotations
@@ -499,6 +501,408 @@ class TestQualityFloor(unittest.TestCase):
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         self.assertIn('--base "$BASE"', ci)
         self.assertIn("--run-hooks", ci)
+
+
+# Test-suite governance: every `tests/test_*.py` belongs to one `.factonio/harness.json` `feature_map` subsystem, and
+# the ratchets below only ever shrink (a grown file, a new oversized file and a stale entry all fail).
+TEST_DOMAINS = frozenset({
+    "arena", "cli", "dashboard-api", "desktop-ui", "eval", "formal-verification", "foundation", "harness",
+    "issue-intake", "observability", "orchestrator", "plugin", "repo-tooling", "repos", "setup", "skills", "summaries",
+})
+
+
+def _domain(name: str, *files: str) -> dict[str, str]:
+    return {f"tests/test_{f}.py": name for f in files}
+
+
+TEST_SUITE_DOMAIN: dict[str, str] = {
+    **_domain("arena", "arena"),
+    **_domain("cli", "cli_and_tools", "declarative_adapters"),
+    **_domain("dashboard-api", "dashboard_identity_and_settings", "phase_3a_dashboard", "phase_3a_live_progress"),
+    **_domain("desktop-ui", "desktop_plugin"),
+    **_domain("eval", "eval_skills"),
+    **_domain("formal-verification", "formal_verification"),
+    **_domain("foundation", "architecture_invariants", "foundation_layer", "glossary_canonical_writers",
+              "glossary_read_compat", "mutation_hardening", "mutation_hardening_core"),
+    **_domain("harness", "blackbox_layer_a", "code_health_and_profiles", "harness_gates_and_baselines",
+              "harness_non_hook_failure_display", "large_repo_scan_truncation", "mutation_and_sensitivity",
+              "phase3a_setup_command", "verify_harness"),
+    **_domain("issue-intake", "issue_intake"),
+    **_domain("observability", "merged_pr_unit_settlement", "metrics_history", "pre_pr_sequential_unit_folding",
+              "recall_and_principles", "trail", "trail_package", "unified_trail_recording", "watchdog_liveness",
+              "watchdog_metrics_api"),
+    **_domain("orchestrator", "define_executable_tests", "deterministic_verify_gate", "orchestrator_and_repos",
+              "orchestrator_unit_guards", "verify_panel", "workstream_modes"),
+    **_domain("plugin", "plugin_registration"),
+    **_domain("repo-tooling", "repo_integrity", "run_tests"),
+    **_domain("repos", "close_archive", "generated_drift_restack", "merge_method_and_ask_defaults",
+              "overlap_rebase_policy", "pr_gate_and_git", "publish_pr", "registry_rulesets_and_clone_paths",
+              "repos_facade", "stacked_prs", "worktree_audit"),
+    **_domain("setup", "profile_and_models"),
+    **_domain("skills", "skill_debias_behavior", "skill_debias_build_code"),
+    **_domain("summaries", "summaries", "summary_api_enrichment", "summary_triggers"),
+}
+# Legacy single-PR / regression files: new tests go into the owning domain suite, so these never grow.
+SINGLE_PR_TEST_RATCHET: dict[str, int] = {
+    "tests/test_glossary_canonical_writers.py": 279,
+    "tests/test_harness_non_hook_failure_display.py": 120,
+    "tests/test_large_repo_scan_truncation.py": 209,
+    "tests/test_merged_pr_unit_settlement.py": 223,
+    "tests/test_pre_pr_sequential_unit_folding.py": 126,
+    "tests/test_skill_debias_behavior.py": 121,
+    "tests/test_skill_debias_build_code.py": 117,
+}
+MAX_PYTHON_TEST_LOC = 2000
+LARGE_TEST_FILE_RATCHET: dict[str, int] = {
+    "tests/test_deterministic_verify_gate.py": 2312,
+    "tests/test_eval_skills.py": 2045,
+    "tests/test_harness_gates_and_baselines.py": 3924,
+    "tests/test_mutation_hardening_core.py": 3478,
+    "tests/test_verify_harness.py": 2117,
+    "tests/test_watchdog_metrics_api.py": 3622,
+}
+MAX_DESKTOP_TEST_LOC = 1250
+DESKTOP_LARGE_TEST_FILE_RATCHET: dict[str, int] = {"desktop-src/pure/workstreams.test.ts": 1257}
+DESKTOP_PLUGIN_TEST = "tests/test_desktop_plugin.py"
+MAX_DESKTOP_PLUGIN_TEST_LOC = 250
+
+
+def _check_domain_registry(on_disk: set[str], registry: dict[str, str], valid_domains: frozenset[str]) -> list[str]:
+    """Unregistered files on disk, stale registry entries and entries naming an undeclared subsystem."""
+    found = [f"{p}: unregistered test file, add it to TEST_SUITE_DOMAIN" for p in on_disk - set(registry)]
+    found += [f"{p}: stale TEST_SUITE_DOMAIN entry, file is missing" for p in set(registry) - on_disk]
+    found += [f"{p}: undeclared domain {d!r}" for p, d in registry.items() if d not in valid_domains]
+    return sorted(found)
+
+
+def _ratchet_entry_violation(path: str, cap: int, loc: int | None, ceiling: int) -> str | None:
+    if loc is None:
+        return f"{path}: stale ratchet entry, file is missing"
+    if loc <= ceiling:
+        return f"{path}: stale ratchet entry, {loc} LOC is within the {ceiling} LOC ceiling; remove it"
+    if loc > cap:
+        return f"{path}: grew to {loc} LOC past its ratcheted {cap} LOC"
+    return None
+
+
+def _check_loc_ratchet(counts: dict[str, int], *, ceiling: int, ratchet: dict[str, int]) -> list[str]:
+    """Unratcheted files over ``ceiling`` plus missing, no-longer-oversized and grown ratchet entries."""
+    found = [f"{p}: {loc} LOC exceeds the {ceiling} LOC ceiling" for p, loc in counts.items()
+             if p not in ratchet and loc > ceiling]
+    for path, cap in ratchet.items():
+        violation = _ratchet_entry_violation(path, cap, counts.get(path), ceiling)
+        if violation:
+            found.append(violation)
+    return sorted(found)
+
+
+def _check_single_pr_ratchet(counts: dict[str, int], ratchet: dict[str, int], registry: dict[str, str]) -> list[str]:
+    """Ratcheted 1-PR files that are missing (stale), unregistered or grown past their cap."""
+    found: list[str] = []
+    for path, cap in ratchet.items():
+        loc = counts.get(path)
+        if loc is None:
+            found.append(f"{path}: stale SINGLE_PR_TEST_RATCHET entry, file is missing; remove it")
+            continue
+        if path not in registry:
+            found.append(f"{path}: not registered in TEST_SUITE_DOMAIN")
+        if loc > cap:
+            found.append(f"{path}: grew to {loc} LOC past its ratcheted {cap} LOC")
+    return sorted(found)
+
+
+_PROCESS_CALLS = frozenset({"subprocess.run", "subprocess.Popen", "subprocess.check_output", "subprocess.check_call",
+                            "subprocess.call", "os.system", "os.popen"})
+_FILE_CALLS = frozenset({"Path", "pathlib.Path", "open", "io.open", "os.path.join"})
+LIVE_ROOT_NAMES = frozenset({"PLUGIN_ROOT", "ROOT", "REPO_ROOT"})
+_LIVE_ROOT_STRINGS = frozenset({".", "./"})
+_DOGFOOD_TOOLS = ("mutation_check.py", "formal_trace_check.py")
+
+
+def _dotted(node: ast.AST) -> str:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        base = _dotted(node.value)
+        return f"{base}.{node.attr}" if base else node.attr
+    return ""
+
+
+def _strings(node: ast.AST) -> list[str]:
+    return [n.value for n in ast.walk(node) if isinstance(n, ast.Constant) and isinstance(n.value, str)]
+
+
+def _call_strings(call: ast.Call) -> list[str]:
+    return [s for arg in [*call.args, *(k.value for k in call.keywords)] for s in _strings(arg)]
+
+
+def _is_bundle(text: str) -> bool:
+    return text == "plugin.js" or text.endswith("/plugin.js")
+
+
+def _calls(source: str) -> list[ast.Call]:
+    return [n for n in ast.walk(ast.parse(source)) if isinstance(n, ast.Call)]
+
+
+def _bundle_path(node: ast.AST) -> bool:
+    """``Path`` / ``open`` / ``os.path.join`` / ``/`` building a path to the Desktop bundle."""
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Div):
+        return any(isinstance(side, ast.Constant) and isinstance(side.value, str) and _is_bundle(side.value)
+                   for side in (node.left, node.right))
+    if isinstance(node, ast.Call) and _dotted(node.func) in _FILE_CALLS:
+        return any(_is_bundle(s) for arg in node.args for s in _strings(arg))
+    return False
+
+
+def _spawns_node(call: ast.Call) -> bool:
+    """A process call whose argv[0] is ``node`` (or ``.../node``), or a shell string running ``node``."""
+    argv = call.args[0] if call.args else next((k.value for k in call.keywords if k.arg == "args"), None)
+    if isinstance(argv, (ast.List, ast.Tuple)) and argv.elts:
+        argv = argv.elts[0]
+    if not (isinstance(argv, ast.Constant) and isinstance(argv.value, str)):
+        return False
+    return any(tok == "node" or tok.endswith("/node") for tok in argv.value.split())
+
+
+def _bundle_process(call: ast.Call) -> bool:
+    if _dotted(call.func) in ("shutil.which", "which"):
+        return any(s == "node" for s in _call_strings(call))
+    if _dotted(call.func) not in _PROCESS_CALLS:
+        return False
+    names = {n.id for n in ast.walk(call) if isinstance(n, ast.Name)}
+    return _spawns_node(call) or "PLUGIN_JS" in names or any(_is_bundle(s) for s in _call_strings(call))
+
+
+def _scan_desktop_bundle_refs(source: str) -> list[str]:
+    """Lines building a `desktop/plugin.js` path or spawning ``node`` (AST only: plain string data is ignored)."""
+    tree = ast.parse(source)
+    found = {f"line {getattr(n, 'lineno', 0)}: desktop/plugin.js path" for n in ast.walk(tree) if _bundle_path(n)}
+    found |= {f"line {c.lineno}: node / plugin.js process" for c in _calls(source) if _bundle_process(c)}
+    return sorted(found, key=lambda s: (int(s.split()[1].rstrip(":")), s))
+
+
+def _live_root(node: ast.AST | None) -> bool:
+    """``node`` names the live checkout (``PLUGIN_ROOT`` / ``ROOT`` / ``REPO_ROOT`` / ``"."``)."""
+    if node is None:
+        return False
+    return any((isinstance(n, ast.Name) and n.id in LIVE_ROOT_NAMES)
+               or (isinstance(n, ast.Constant) and isinstance(n.value, str) and n.value in _LIVE_ROOT_STRINGS)
+               for n in ast.walk(node))
+
+
+def _runs_dogfood(strings: list[str]) -> bool:
+    text = " ".join(strings)
+    tokens = set(text.split())
+    return any(t in text for t in _DOGFOOD_TOOLS) or {"harness", "--run-hooks"} <= tokens
+
+
+def _process_dogfood(call: ast.Call) -> bool:
+    """A subprocess running a verification tool from the live checkout (``cwd`` omitted, live, or live argv)."""
+    if _dotted(call.func) not in _PROCESS_CALLS or not _runs_dogfood(_call_strings(call)):
+        return False
+    cwd = next((k.value for k in call.keywords if k.arg == "cwd"), None)
+    live_tokens = any(set(s.split()) & _LIVE_ROOT_STRINGS for s in _call_strings(call))
+    return cwd is None or _live_root(cwd) or any(_live_root(a) for a in call.args) or live_tokens
+
+
+def _keyword_true(call: ast.Call, name: str) -> bool:
+    return any(k.arg == name and isinstance(k.value, ast.Constant) and k.value.value is True for k in call.keywords)
+
+
+def _in_process_dogfood(call: ast.Call) -> bool:
+    """``check_harness(live, run_hooks=True)``, ``run_harness_hooks(live)``, ``os.chdir(live)``, ``x.main(live)``
+    and CLI ``run("harness", "check", live, "--run-hooks")``."""
+    name = _dotted(call.func)
+    first = call.args[0] if call.args else None
+    last = name.rsplit(".", 1)[-1]
+    if last == "check_harness":
+        return _keyword_true(call, "run_hooks") and _live_root(first)
+    if last == "run_harness_hooks" or name == "os.chdir":
+        return _live_root(first)
+    if last == "main" and isinstance(call.func, ast.Attribute):
+        return any(_live_root(a) for a in call.args)
+    cli = [a.value for a in call.args if isinstance(a, ast.Constant) and isinstance(a.value, str)]
+    return {"harness", "--run-hooks"} <= set(cli) and any(_live_root(a) for a in call.args)
+
+
+def _live_defaults(tree: ast.AST) -> list[int]:
+    """Lines of function definitions defaulting a parameter to the live checkout (``cwd: Path = PLUGIN_ROOT``)."""
+    lines = []
+    for fn in ast.walk(tree):
+        if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            defaults = [*fn.args.defaults, *(d for d in fn.args.kw_defaults if d is not None)]
+            lines += [d.lineno for d in defaults if isinstance(d, ast.Name) and d.id in LIVE_ROOT_NAMES]
+    return lines
+
+
+def _scan_live_dogfood_calls(source: str) -> list[str]:
+    """Lines running `tools/mutation_check.py`, `tools/formal_trace_check.py` or `harness check --run-hooks`
+    against the live checkout instead of a temp fixture."""
+    found = {f"line {c.lineno}: live-checkout verification tool run" for c in _calls(source)
+             if _process_dogfood(c) or _in_process_dogfood(c)}
+    found |= {f"line {n}: live-checkout default argument" for n in _live_defaults(ast.parse(source))}
+    return sorted(found, key=lambda s: (int(s.split()[1].rstrip(":")), s))
+
+
+def _loc(path: Path) -> int:
+    return len(path.read_text(encoding="utf-8").splitlines())
+
+
+def _python_tests() -> dict[str, Path]:
+    return {p.relative_to(ROOT).as_posix(): p for p in sorted((ROOT / "tests").glob("test_*.py"))}
+
+
+def _desktop_tests() -> dict[str, Path]:
+    paths = [*(ROOT / "desktop-src").rglob("*.test.ts"), *(ROOT / "desktop-src").rglob("*.test.tsx")]
+    return {p.relative_to(ROOT).as_posix(): p for p in sorted(paths) if "node_modules" not in p.parts}
+
+
+class TestTestSuiteGovernance(unittest.TestCase):
+    def test_every_test_file_is_registered_to_a_declared_domain(self):
+        self.assertEqual(_check_domain_registry(set(_python_tests()), TEST_SUITE_DOMAIN, TEST_DOMAINS), [])
+        self.assertEqual(set(TEST_SUITE_DOMAIN.values()), set(TEST_DOMAINS), "every declared domain owns a suite")
+
+    def test_domains_are_harness_feature_map_ids(self):
+        manifest = json.loads((ROOT / ".factonio" / "harness.json").read_text(encoding="utf-8"))
+        self.assertEqual(sorted(TEST_DOMAINS - {f["id"] for f in manifest["feature_map"]}), [])
+
+    def test_python_test_files_respect_the_loc_ceiling_and_ratchet(self):
+        counts = {rel: _loc(p) for rel, p in _python_tests().items()}
+        self.assertEqual(_check_loc_ratchet(counts, ceiling=MAX_PYTHON_TEST_LOC, ratchet=LARGE_TEST_FILE_RATCHET), [])
+
+    def test_desktop_test_files_respect_the_loc_ceiling_and_ratchet(self):
+        counts = {rel: _loc(p) for rel, p in _desktop_tests().items()}
+        self.assertGreater(len(counts), 0)
+        self.assertEqual(_check_loc_ratchet(counts, ceiling=MAX_DESKTOP_TEST_LOC,
+                                            ratchet=DESKTOP_LARGE_TEST_FILE_RATCHET), [])
+
+    def test_single_pr_test_files_never_grow(self):
+        counts = {rel: _loc(p) for rel, p in _python_tests().items()}
+        self.assertEqual(_check_single_pr_ratchet(counts, SINGLE_PR_TEST_RATCHET, TEST_SUITE_DOMAIN), [])
+
+    def test_domain_registry_flags_unregistered_stale_and_undeclared_entries(self):
+        registry = {"tests/test_a.py": "harness", "tests/test_gone.py": "harness", "tests/test_b.py": "bogus"}
+        found = _check_domain_registry({"tests/test_a.py", "tests/test_b.py", "tests/test_new.py"}, registry,
+                                       frozenset({"harness"}))
+        self.assertEqual(found, ["tests/test_b.py: undeclared domain 'bogus'",
+                                 "tests/test_gone.py: stale TEST_SUITE_DOMAIN entry, file is missing",
+                                 "tests/test_new.py: unregistered test file, add it to TEST_SUITE_DOMAIN"])
+        self.assertEqual(_check_domain_registry({"tests/test_a.py"}, {"tests/test_a.py": "harness"},
+                                                frozenset({"harness"})), [])
+
+    def test_loc_ratchet_flags_every_failure_path(self):
+        ratchet = {"big.py": 30, "grown.py": 30, "shrunk.py": 30, "gone.py": 30}
+        counts = {"ok.py": 10, "edge.py": 20, "new.py": 21, "big.py": 30, "grown.py": 31, "shrunk.py": 20}
+        self.assertEqual(_check_loc_ratchet(counts, ceiling=20, ratchet=ratchet), [
+            "gone.py: stale ratchet entry, file is missing",
+            "grown.py: grew to 31 LOC past its ratcheted 30 LOC",
+            "new.py: 21 LOC exceeds the 20 LOC ceiling",
+            "shrunk.py: stale ratchet entry, 20 LOC is within the 20 LOC ceiling; remove it",
+        ])
+        self.assertEqual(_check_loc_ratchet({"big.py": 25, "ok.py": 20}, ceiling=20, ratchet={"big.py": 30}), [])
+
+    def test_single_pr_ratchet_flags_missing_unregistered_and_grown_files(self):
+        ratchet = {"tests/test_gone.py": 50, "tests/test_grown.py": 50, "tests/test_stray.py": 50,
+                   "tests/test_ok.py": 50}
+        counts = {"tests/test_grown.py": 51, "tests/test_stray.py": 10, "tests/test_ok.py": 50}
+        registry = {"tests/test_grown.py": "harness", "tests/test_ok.py": "harness"}
+        self.assertEqual(_check_single_pr_ratchet(counts, ratchet, registry), [
+            "tests/test_gone.py: stale SINGLE_PR_TEST_RATCHET entry, file is missing; remove it",
+            "tests/test_grown.py: grew to 51 LOC past its ratcheted 50 LOC",
+            "tests/test_stray.py: not registered in TEST_SUITE_DOMAIN",
+        ])
+
+
+_BUNDLE_VIOLATIONS = (
+    'p = ROOT / "desktop" / "plugin.js"',
+    'p = ROOT / "desktop/plugin.js"',
+    'p = Path("desktop/plugin.js")',
+    'f = open(os.path.join(ROOT, "desktop", "plugin.js"))',
+    'x = os.path.join(ROOT, "desktop/plugin.js")',
+    'subprocess.run(["node", "--check", str(js)])',
+    'subprocess.check_output(("/usr/bin/node", "-e", "1"))',
+    'subprocess.Popen("node --version", shell=True)',
+    'subprocess.run(["bun", "x", "desktop/plugin.js"])',
+    'subprocess.call([exe, PLUGIN_JS])',
+    'os.system("cd desktop && node plugin.js")',
+    'os.popen("node -v")',
+    'NODE = shutil.which("node")',
+    'subprocess.check_call(args=["node", "x.js"])',
+)
+_DOGFOOD_VIOLATIONS = (
+    'subprocess.run([sys.executable, "tools/mutation_check.py"])',
+    'subprocess.run([sys.executable, "tools/formal_trace_check.py", "--json"], cwd=PLUGIN_ROOT)',
+    'subprocess.run(["python3", str(ROOT / "tools" / "mutation_check.py")], cwd=tmp)',
+    'subprocess.check_output(["hermes", "factonio", "harness", "check", ".", "--run-hooks"], cwd=tmp)',
+    'os.system("hermes factonio harness check . --run-hooks")',
+    'subprocess.run(["python3", "tools/formal_trace_check.py"], cwd=REPO_ROOT / "x")',
+    'check_harness(str(PLUGIN_ROOT), run_hooks=True)',
+    'harness.check_harness(".", run_doctor=True, run_hooks=True)',
+    'run_harness_hooks(ROOT)',
+    'run("harness", "check", str(PLUGIN_ROOT), "--run-hooks")',
+    'mutation_check.main(["--root", str(PLUGIN_ROOT)])',
+    'tool.main(["--config", str(ROOT / "c.json")])',
+    'os.chdir(PLUGIN_ROOT)',
+    'def run(*argv, cwd: Path = PLUGIN_ROOT):\n    pass',
+    'def run(*argv, cwd=REPO_ROOT):\n    pass',
+)
+_CLEAN_SOURCE = '''
+self.assertIn("node --check desktop/plugin.js", transcript)
+manifest = {"command": "node --check desktop/plugin.js", "covers": ["desktop/plugin.js"]}
+hooks.append(_hook("desktop-syntax", "node --check desktop/plugin.js"))
+self.assertEqual(paths, ["desktop/plugin.js", "tools/mutation_check.py"])
+text = "harness check . --run-doctor --run-hooks --run-cqs --json"
+subprocess.run([sys.executable, "tools/mutation_check.py", "--json"], cwd=repo, check=True)
+subprocess.run([sys.executable, "tools/formal_trace_check.py", *argv], cwd=fixture)
+subprocess.run(["git", "status"], cwd=PLUGIN_ROOT)
+subprocess.run([sys.executable, "-S", str(ROOT / "tools" / "eval_skills.py")], cwd=ROOT)
+chk = check_harness(str(repo), run_doctor=True, run_hooks=True)
+chk = check_harness(str(PLUGIN_ROOT))
+run_harness_hooks(repo, kinds=["static_check"])
+run("harness", "check", str(repo), "--run-hooks")
+run("harness", "check", str(PLUGIN_ROOT))
+code = tool.main([*argv, "--json"])
+os.chdir(tmp)
+manifest = json.loads((PLUGIN_ROOT / ".factonio" / "harness.json").read_text())
+cfg = PLUGIN_ROOT / ".factonio" / "formal" / "panel_consensus_trace.json"
+shutil.which("npx")
+subprocess.run(["npx", "quint", "--version"])
+def run(*argv, cwd: Path, tmp: str = ""):
+    pass
+'''
+
+
+class TestTestRuntimeAndDogfoodBoundaries(unittest.TestCase):
+    def test_desktop_plugin_test_stays_within_its_loc_cap(self):
+        self.assertLessEqual(_loc(ROOT / DESKTOP_PLUGIN_TEST), MAX_DESKTOP_PLUGIN_TEST_LOC)
+        self.assertNotEqual(_scan_desktop_bundle_refs((ROOT / DESKTOP_PLUGIN_TEST).read_text(encoding="utf-8")), [],
+                            "the scanner sees the Desktop suite's real bundle checks")
+
+    def test_only_the_desktop_suite_touches_the_bundle_or_node(self):
+        found = {rel: hits for rel, p in _python_tests().items() if rel != DESKTOP_PLUGIN_TEST
+                 if (hits := _scan_desktop_bundle_refs(p.read_text(encoding="utf-8")))}
+        self.assertEqual(found, {})
+
+    def test_no_test_runs_verification_tools_against_the_live_checkout(self):
+        found = {rel: hits for rel, p in _python_tests().items()
+                 if (hits := _scan_live_dogfood_calls(p.read_text(encoding="utf-8")))}
+        self.assertEqual(found, {})
+
+    def test_bundle_scanner_catches_every_forbidden_pattern(self):
+        for snippet in _BUNDLE_VIOLATIONS:
+            self.assertEqual(len(_scan_desktop_bundle_refs(snippet)), 1, snippet)
+        self.assertEqual(_scan_desktop_bundle_refs('x = 1\np = Path("desktop/plugin.js")\n'),
+                         ["line 2: desktop/plugin.js path"])
+
+    def test_dogfood_scanner_catches_every_forbidden_pattern(self):
+        for snippet in _DOGFOOD_VIOLATIONS:
+            self.assertEqual(len(_scan_live_dogfood_calls(snippet)), 1, snippet)
+        self.assertEqual(_scan_live_dogfood_calls("x = 1\nos.chdir(ROOT)\n"),
+                         ["line 2: live-checkout verification tool run"])
+
+    def test_synthetic_string_data_and_temp_fixtures_pass_both_scanners(self):
+        self.assertEqual(_scan_desktop_bundle_refs(_CLEAN_SOURCE), [])
+        self.assertEqual(_scan_live_dogfood_calls(_CLEAN_SOURCE), [])
 
 
 if __name__ == "__main__":
