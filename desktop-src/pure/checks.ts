@@ -305,6 +305,7 @@ function failReason(n: NormalizedGate, harness: CheckGroupState, formal: CheckGr
 
 function gateReason(n: NormalizedGate, status: string, harness: CheckGroupState, formal: CheckGroupState, ci: CheckGroupState): [string | null, string | null] {
   if (status === 'fail') return ['AI checks held', failReason(n, harness, formal, ci)]
+  if (status === 'pending' && ci.state !== 'pending' && harness.state === 'pending') return ['Waiting for the Harness', null]
   if (status === 'pending') return ['Waiting on GitHub CI', `${plural(n.ciPending, 'check', 'checks')} pending`]
   if (status === 'skipped') return ['No Harness in this repository', 'AI checks run directly']
   return [null, null]
@@ -317,14 +318,23 @@ function noHarnessStatus(status: string, ciState: string) {
   return ciState === 'fail' || ciState === 'pending' ? ciState : 'skipped'
 }
 
+// A passing receipt whose own Harness status is failing, missing or malformed fails closed to that state.
+function harnessBoundStatus(status: string, harness: unknown) {
+  if (status !== 'pass') return status
+  const h = checkStatus(harness, 'pending')
+  return h === 'fail' || h === 'pending' ? h : status
+}
+
 function unitCheckStatus(n: NormalizedGate, ciState: string) {
   if (n.live) return 'running'
   const status = checkStatus(n.status, 'pending')
-  return n.harnessPresent === false ? noHarnessStatus(status, ciState) : status
+  return n.harnessPresent === false ? noHarnessStatus(status, ciState) : harnessBoundStatus(status, n.harness)
 }
 
 // A failing Harness whose hooks all passed (a non-hook sub-check failed) carries no ratio: never a red `N/N`.
-const hideHarnessRatio = (n: NormalizedGate, state: string) => n.loosened || n.harnessPresent === false || (state === 'fail' && n.harnessPassed >= n.harnessTotal)
+// A finished receipt still waiting on its Harness carries no ratio: never a green-looking `N/N` beside `Waiting`.
+const hideHarnessRatio = (n: NormalizedGate, state: string) =>
+  n.loosened || n.harnessPresent === false || (state === 'pending' && !n.live) || (state === 'fail' && n.harnessPassed >= n.harnessTotal)
 
 function harnessCheckGroup(n: NormalizedGate, fastPath: boolean): CheckGroup {
   // A live run reports `harness_present: false` until its hooks are planned: only a finished run (or a live
@@ -363,7 +373,7 @@ export function resolveUnitMechanicalVerification(unit: UnitCheckTarget | null |
   if (!n || buildAfterGate(u, n)) return null
   const ciState = checkGroupStatus(n.ci, 'pending', n.live)
   const status = unitCheckStatus(n, ciState)
-  const fastPath = n.fastMode && status === 'pass'
+  const fastPath = n.fastMode && status === 'pass' && n.harness === 'pass'
   const harness = harnessCheckGroup(n, fastPath)
   const formal = { state: checkGroupStatus(n.formal, 'skipped', n.live), ...n.timings.formal }
   const ci = ciCheckGroup(n, ciState)

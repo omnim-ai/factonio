@@ -145,6 +145,27 @@ describe('resolveUnitMechanicalVerification status & check groups', () => {
     // fast path with harness check group not pass keeps its state
     expect(R({ blackbox_mode: 'mechanical_only', mechanical_checks: 'pending' }).harness).toEqual({ state: 'pending', n: null, ...T0 })
   })
+  test('a passing receipt with a null / invalid / missing Harness status fails closed: no N/N, no fast-path', () => {
+    const fast = { blackbox_mode: 'mechanical_only', counts: { harness_passed: 3, harness_total: 3 }, ci_gate: { status: 'pass' }, formal_spec: 'pass' }
+    for (const mechanical_checks of [null, undefined, 'bogus', 'PASS', 7, { status: null }, ['pass'], 'pending']) {
+      const r = R({ ...fast, mechanical_checks, local_layer_a: 'pass' })
+      expect([r.status, r.blocked, r.fastPath, r.harness, r.lead]).toEqual(['pending', true, false, { state: 'pending', n: null, ...T0 }, 'Waiting for the Harness'])
+      expect(checkValues(r).harness).toBe('Waiting')
+      expect(blockingCheckGroup(r)).toBe('harness')
+      expect(checkGroupRows(r)[0]).toMatchObject({ state: 'pending', value: 'Waiting', tone: 'run', detail: 'Waiting for the Harness', heldLead: 'Waiting for the Harness' })
+    }
+    // a failing Harness status under a passing overall verdict reads fail
+    const f = R({ ...fast, mechanical_checks: 'fail' })
+    expect([f.status, f.fastPath, f.harness.state, f.lead]).toEqual(['fail', false, 'fail', 'AI checks held'])
+    // CI still pending keeps the GitHub CI lead
+    expect(R({ ...fast, mechanical_checks: null, ci_gate: { status: 'pending', checks_pending: 2 } }).lead).toBe('Waiting on GitHub CI')
+    // valid canonical and historical passing receipts keep the fast-path
+    expect(R({ ...fast, mechanical_checks: { status: 'pass' } }).harness).toEqual({ state: 'fast', n: '3/3', ...T0 })
+    const { mechanical_checks: _drop, ...historical } = gate({ ...fast, local_layer_a: 'pass', blackbox_mode: 'layer_a_deterministic' })
+    expect(ok(resolveUnitMechanicalVerification(PR, [historical])).fastPath).toBe(true)
+    // a skipped Harness never covers Behavior Check
+    expect(R({ ...fast, mechanical_checks: 'skipped' }).fastPath).toBe(false)
+  })
   test('no harness: overall skipped unless CI holds', () => {
     const sk = { ...BASE, status: 'skipped', harness: { state: 'skipped', n: null, ...T0 }, lead: 'No Harness in this repository', reason: 'AI checks run directly' }
     expect(run({ harness_present: false, ci_gate: { status: 'pass' }, counts: { harness_passed: 1, harness_total: 1 } })).toEqual({ ...sk, ci: { state: 'pass', n: null, policy: null, ...T0 } })
@@ -549,10 +570,10 @@ describe('live runs, timings and hooks', () => {
   test('queued harness shows no count; a queued / running check group never comes from a completed receipt', () => {
     expect(R(live({ mechanical_checks: 'queued' })).harness.n).toBeNull()
     const done = R({ mechanical_checks: 'running', formal_spec: 'queued', ci_gate: { status: 'running' } })
-    expect([done.status, done.live, done.harness.state, done.formal.state, done.ci.state]).toEqual(['pass', false, 'pending', 'skipped', 'pending'])
+    expect([done.status, done.live, done.harness.state, done.formal.state, done.ci.state]).toEqual(['pending', false, 'pending', 'skipped', 'pending'])
     // `live: true` without a running status is not a live run
     const odd = R(live({ status: 'pass' }))
-    expect([odd.live, odd.status, odd.harness.state]).toEqual([false, 'pass', 'pending'])
+    expect([odd.live, odd.status, odd.harness.state]).toEqual([false, 'pending', 'pending'])
     expect(R(live({ live: 'true' })).live).toBe(false)
   })
   test('live runs report harness_present: false until hooks are planned: Harness keeps its live state', () => {

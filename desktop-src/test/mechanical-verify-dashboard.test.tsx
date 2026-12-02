@@ -403,6 +403,25 @@ describe('rendered sidebar pipeline', () => {
     expect([f.spinners, f.sweeps]).toEqual([0, 1])
   })
 
+  test('a null / invalid Harness status inside a passing mechanical-only receipt fails closed', () => {
+    for (const mechanical_checks of [null, 'bogus', { status: 7 }]) {
+      const bad = gates.map(g => (g['pr_number'] === 84 ? { ...g, mechanical_checks, local_layer_a: 'pass', ci_gate: { policy: 'auto', required: false, status: 'pass' } } : g))
+      const f = must(render({ mechanical_verifications: bad }).units['pr:acme/api#84'])
+      const fc = must(f.checks)
+      expect([f.held, fc.fast, fc.word]).toEqual(['pending', null, 'Running'])
+      expect(f.nodes).toEqual([['build', 'done'], ['checks', null], ['verify', null], ['code', 'running'], ['behavior', 'held'], ['gate', 'pending']])
+      expect(fc.rows[0]).toEqual(['harness', 'pending', 'Harness Waiting : waiting'])
+      expect(fc.breakdown[0]).toEqual(['harness', 'pending', 'true', 'Harness Waiting'])
+      expect(fc.why).toEqual(['Held Waiting for the Harness', 'status'])
+      const node = must(findAll(render({ mechanical_verifications: bad }).tree, byCls('fc-sb-unit')).find(h => h.node.props['data-unit'] === 'pr:acme/api#84')).node
+      const text = strings(node).join('\n')
+      expect(text).not.toContain('3/3')
+      expect(text).not.toContain('Fast-path')
+      expect(text).not.toContain('Covered by Harness')
+      expect(text).not.toContain('covered by Harness')
+    }
+  })
+
   test('a historical deterministic_gates payload renders exactly like the canonical one', () => {
     const want = render().units
     expect(Object.keys(want)).toHaveLength(3)

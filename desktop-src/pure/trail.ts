@@ -269,7 +269,8 @@ function mechanicalVerifyPills(e: Evidence, gh: string | null | undefined): Evid
     acStatusPill('formal', 'Formal', 'Formal Check', e.formal_spec),
     acStatusPill('ci', 'CI', 'GitHub CI', e.ci_gate, acCiPolicy(e))
   ].filter((p): p is EvidencePill => !!p)
-  if (isMechanicalOnlyMode(e.blackbox_mode)) out.push({ key: 'fast', text: 'Fast-path', tone: 'info', title: 'Behavior Check covered by Harness' })
+  // Only a passing Harness covers Behavior Check: a null / malformed / failing status earns no Fast-path pill.
+  if (isMechanicalOnlyMode(e.blackbox_mode) && statusOf(e.mechanical_checks) === 'pass') out.push({ key: 'fast', text: 'Fast-path', tone: 'info', title: 'Behavior Check covered by Harness' })
   if (typeof e.head_sha === 'string' && e.head_sha) out.push({ key: 'head_sha', text: e.head_sha.slice(0, 7), title: 'Commit' })
   return out
 }

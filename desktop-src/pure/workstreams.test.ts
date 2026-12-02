@@ -609,7 +609,7 @@ describe('partitionWorkstreamUnits', () => {
     const t = unitOf([C({ id: 'v', phase: 'verify-diff', pr: { number: 3 }, title: 'holdout scenario' })])
     expect([t.repo, t.url, t.title]).toEqual(['', null, ''])
   })
-  const gate = (o: Record<string, unknown>) => ({ target_mode: 'pr', pr_number: 7, repo: 'acme/api', harness_present: true, ...o })
+  const gate = (o: Record<string, unknown>) => ({ target_mode: 'pr', pr_number: 7, repo: 'acme/api', harness_present: true, mechanical_checks: 'pass', ...o })
   test('Mechanical Verification holds an otherwise passing unit', () => {
     const fail = unitOf([i1, vd(), vb()], { mechanical_verifications: [gate({ status: 'fail' })] })
     expect(statusOf(fail)).toEqual(['attention', 'bad', 'Blocked', 'mechanical verification blocked', false])

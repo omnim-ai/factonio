@@ -303,6 +303,9 @@ describe('evidencePills: automated checks', () => {
       { key: 'head_sha', text: '0123456', title: 'Commit' }
     ])
     expect(evidencePills(ev('mechanical_verify', { pr_number: 9 }), null)).toEqual([{ key: 'pr_number', text: 'PR #9', href: null, title: 'PR #9' }])
+    for (const mechanical_checks of [null, 'bogus', { status: 'fail' }, 'pending']) {
+      expect(evidencePills(ev('mechanical_verify', { ...full, mechanical_checks, local_layer_a: 'pass' }), null).map(p => p.key)).not.toContain('fast')
+    }
   })
   test('branch fallback and partial receipts', () => {
     const b = { pr_number: 0, branch: 'f'.repeat(50), base_branch: 'main', mechanical_checks: 'skipped', ci_gate: 'skipped', formal_spec: 'weird' }

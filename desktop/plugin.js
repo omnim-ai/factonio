@@ -2084,6 +2084,8 @@ function failReason(n, harness, formal, ci) {
 function gateReason(n, status, harness, formal, ci) {
   if (status === "fail")
     return ["AI checks held", failReason(n, harness, formal, ci)];
+  if (status === "pending" && ci.state !== "pending" && harness.state === "pending")
+    return ["Waiting for the Harness", null];
   if (status === "pending")
     return ["Waiting on GitHub CI", `${plural(n.ciPending, "check", "checks")} pending`];
   if (status === "skipped")
@@ -2095,13 +2097,19 @@ function noHarnessStatus(status, ciState) {
     return status;
   return ciState === "fail" || ciState === "pending" ? ciState : "skipped";
 }
+function harnessBoundStatus(status, harness) {
+  if (status !== "pass")
+    return status;
+  const h = checkStatus(harness, "pending");
+  return h === "fail" || h === "pending" ? h : status;
+}
 function unitCheckStatus(n, ciState) {
   if (n.live)
     return "running";
   const status = checkStatus(n.status, "pending");
-  return n.harnessPresent === false ? noHarnessStatus(status, ciState) : status;
+  return n.harnessPresent === false ? noHarnessStatus(status, ciState) : harnessBoundStatus(status, n.harness);
 }
-var hideHarnessRatio = (n, state) => n.loosened || n.harnessPresent === false || state === "fail" && n.harnessPassed >= n.harnessTotal;
+var hideHarnessRatio = (n, state) => n.loosened || n.harnessPresent === false || state === "pending" && !n.live || state === "fail" && n.harnessPassed >= n.harnessTotal;
 function harnessCheckGroup(n, fastPath) {
   const noHarness = !n.live && n.harnessPresent === false;
   let state = noHarness ? "skipped" : n.loosened ? "fail" : checkGroupStatus(n.harness, "pending", n.live);
@@ -2134,7 +2142,7 @@ function resolveUnitMechanicalVerification(unit, gates, trailRows = null) {
     return null;
   const ciState = checkGroupStatus(n.ci, "pending", n.live);
   const status = unitCheckStatus(n, ciState);
-  const fastPath = n.fastMode && status === "pass";
+  const fastPath = n.fastMode && status === "pass" && n.harness === "pass";
   const harness = harnessCheckGroup(n, fastPath);
   const formal = { state: checkGroupStatus(n.formal, "skipped", n.live), ...n.timings.formal };
   const ci = ciCheckGroup(n, ciState);
@@ -2848,7 +2856,7 @@ function mechanicalVerifyPills(e, gh) {
     acStatusPill("formal", "Formal", "Formal Check", e.formal_spec),
     acStatusPill("ci", "CI", "GitHub CI", e.ci_gate, acCiPolicy(e))
   ].filter((p) => !!p);
-  if (isMechanicalOnlyMode(e.blackbox_mode))
+  if (isMechanicalOnlyMode(e.blackbox_mode) && statusOf(e.mechanical_checks) === "pass")
     out.push({ key: "fast", text: "Fast-path", tone: "info", title: "Behavior Check covered by Harness" });
   if (typeof e.head_sha === "string" && e.head_sha)
     out.push({ key: "head_sha", text: e.head_sha.slice(0, 7), title: "Commit" });
