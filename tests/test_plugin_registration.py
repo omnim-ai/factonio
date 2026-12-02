@@ -921,6 +921,49 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
                                       "`kanban_complete` `summary`"), "reference Publish")
         self.assertTrue(section("Completion metadata payloads").strip())
 
+    def test_skills_steer_test_placement_and_minimalism(self):
+        define = self._read("skills/define/SKILL.md")
+        spec_step = define.split("### 2. Write `spec.md`", 1)[1].split("\n### ", 1)[0]
+        self._assert_all_in(spec_step, (
+            "**Target test files:**", "existing test file(s)", "owning domain suite", "new per-PR test file",
+            "new subsystem", "`mode: bug` `repro/` destination",
+        ), "define 2")
+        template = self._read("skills/define/references/spec-and-modes-reference.md").split(
+            "## Full `spec.md` template", 1)[1].split("### Throughput Checkpoint", 1)[0]
+        dag = template.split("## Task DAG", 1)[1].split("```", 1)[0]
+        self.assertEqual(dag.count("(target existing test files: `<owning domain suite>`)"), 3, dag)
+        self._assert_all_in(template, ("**Target test files per Unit:**", "shared fixtures", "new subsystem",
+                                       "`mode: bug` `repro/` destination"), "define template")
+
+        build = self._read("skills/build/SKILL.md")
+        hygiene = build.split("### 2b. Pre-PR Code and Comment Hygiene", 1)[1].split("\n### ", 1)[0]
+        rule = hygiene.split("**Test placement & minimalism:**", 1)[1].split("\n", 1)[0]
+        self._assert_all_in(rule, (
+            "extend the owning domain suite", "reuse shared fixtures", "no per-PR test file unless adding a new subsystem",
+            "required by `spec.md`/`repro/`", "test each rule once at its lowest layer", "pure core",
+        ), "build 2b")
+        long_form = self._read("skills/build/references/workflow-reference.md").split(
+            "\n## Code and comment hygiene (long form)", 1)[1].split("\n## ", 1)[0]
+        self._assert_all_in(long_form, (
+            "- Test placement & minimalism:", "Extend the owning domain suite", "Reuse shared fixtures",
+            "Create a new test file only when", "Test each rule once at its lowest layer", "thin-shell tests only prove the wiring",
+        ), "build reference 2b")
+
+        code = self._read("skills/verify-code/SKILL.md")
+        item5 = code.split("5. **Test substance:**", 1)[1].split("\n6. ", 1)[0]
+        self._assert_all_in(item5, ("gratuitous per-PR test files when an owning domain suite exists",
+                                    "duplicated fixtures", "cross-layer pure-core re-testing"), "verify-code item 5")
+        item10 = code.split("10. **Gate-Integrity Audit (mandatory):**", 1)[1].split("\n11. ", 1)[0]
+        self.assertIn("Behavior-preserving test consolidation or fixture deduplication (every assertion kept) is not "
+                      "Gate Loosening.", item10)
+        ref = self._read("skills/verify-code/references/review-reference.md")
+        self._assert_all_in(ref.split("- **Test substance:**", 1)[1].split("\n- **Simplicity:**", 1)[0], (
+            "gratuitous per-PR test file", "duplicated fixtures", "cross-layer re-testing",
+        ), "verify-code reference item 5")
+        gate = ref.split("### Gate-Integrity Audit examples", 1)[1].split("\n### ", 1)[0]
+        self._assert_all_in(gate, ("Not Gate Loosening: behavior-preserving test consolidation or fixture deduplication",
+                                   "every assertion is preserved", "still a `reject`"), "verify-code reference item 10")
+
     def test_build_skill_ponytail_prose_follows_glossary_and_stays_out_of_other_skills(self):
         retired = TestCanonicalSkillsAndGlossaryCopy.RETIRED_PROSE
         prose = TestCanonicalSkillsAndGlossaryCopy.CODE_SPAN
@@ -975,7 +1018,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             cells = [c.strip() for c in line.strip().strip("|").split("|")]
             if len(cells) == 5 and cells[0] not in ("Rule", "---"):
                 rows[cells[0]] = cells[1:]
-        self.assertEqual(len(rows), 28, rows)
+        self.assertEqual(len(rows), 30, rows)
 
         def row(prefix: str) -> list[str]:
             return next(v for k, v in rows.items() if k.startswith(prefix))
@@ -1015,6 +1058,13 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self.assertIn("tests/test_dashboard_identity_and_settings.py", row("Atomic, locked `config.save_settings`")[0])
         self.assertIn("tests/test_harness_gates_and_baselines.py", row("Simplified `visual_diff` gate")[0])
         self.assertIn("tests/test_eval_skills.py", row("Allowlist-first, fail-closed `eval_skills.py`")[0])
+        # Test-suite anti-bloat governance: registry/ratchets and runtime/dogfood boundaries.
+        for prefix, cls in (("Domain-aligned test file registry", "`TestTestSuiteGovernance`"),
+                            ("Test runtime & live-checkout dogfood boundaries", "`TestTestRuntimeAndDogfoodBoundaries`")):
+            self.assertIn("`tests/test_architecture_invariants.py` " + cls, row(prefix)[0], prefix)
+            self.assertIn("required `architecture-invariants` hook", row(prefix)[0], prefix)
+            self.assertEqual(row(prefix)[1:], ["Architecture + Test", "0", "-"], prefix)
+        self.assertIn("`TEST_SUITE_DOMAIN`", next(k for k in rows if k.startswith("Domain-aligned test file registry")))
         # Desktop TypeScript (desktop-src/) verification stack: one row per gate, each naming its hook.
         self.assertIn("never hand-edit or hand-resolve `desktop/plugin.js`",
                       next(k for k in rows if k.startswith("Desktop single-source bundle")))

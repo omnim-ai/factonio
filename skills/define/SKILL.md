@@ -71,6 +71,8 @@ Write a concise, concrete `spec.md` at the exact path in the Card with these sec
 
 Keep independent Units parallel (`depends on: none`). Never mention or leak `holdout/` scenarios inside `spec.md`.
 
+**Target test files:** for each Unit, name in `spec.md` the existing test file(s) it extends (e.g. `(target existing test files: ...)` in its Task DAG line), preferring the owning domain suite; plan a new per-PR test file only when the Unit introduces a new subsystem or a `mode: bug` `repro/` destination requires one.
+
 **Throughput Checkpoint** — before emitting the Task DAG, answer all four:
 
 1. **Blocking first steps:** which Unit must land first (shared types, schema, migration)? Only those are true dependencies.
