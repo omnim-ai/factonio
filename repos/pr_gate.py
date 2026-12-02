@@ -176,14 +176,16 @@ def _count(evidence: Mapping[str, Any], key: str) -> int:
 def resolve_blocker_category(evidence: Mapping[str, Any]) -> Optional[str]:
     """Canonical blocker category of a single-PR `pr_gate` evidence dict (canonical or legacy); never mutates.
 
-    Legacy ``blocker_tier`` 3 resolves to ``ci_pending`` only when no check failed and some are pending.
-    Missing or unknown values resolve to ``None`` (fail closed).
+    Only the raw legacy integer ``blocker_tier`` 3 resolves to ``ci_pending`` when no check failed and some
+    are pending; explicit string labels keep their mapping. Missing or unknown values resolve to ``None``.
     """
     category = evidence.get("blocker_category")
     if isinstance(category, str) and category in BLOCKER_CATEGORIES:
         return category
-    resolved = _legacy_tier_category(evidence.get("blocker_tier"))
-    if resolved == "ci_failed" and _count(evidence, "checks_failed") == 0 and _count(evidence, "checks_pending") > 0:
+    legacy = evidence.get("blocker_tier")
+    resolved = _legacy_tier_category(legacy)
+    is_raw_tier_3 = resolved is not None and legacy == 3  # str labels never == 3; bool/float resolve to None
+    if is_raw_tier_3 and _count(evidence, "checks_failed") == 0 and _count(evidence, "checks_pending") > 0:
         return "ci_pending"
     return resolved
 

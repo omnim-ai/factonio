@@ -1056,11 +1056,20 @@ class TestTrailAudit(unittest.TestCase):
         for key, cat in (("tier_1", "conflicts"), ("tier_2", "review_threads"), ("tier_3_failed", "ci_failed"),
                          ("tier_4", "human_approval"), ("tier_3_pending", "ci_pending")):
             self.assertEqual(resolve_highest_blocker_category({"highest_blocker_tier": key}), cat)
-        pending = {"blocker_tier": 3, "checks_failed": 0, "checks_pending": 1}
+            self.assertEqual(resolve_blocker_category({"blocker_tier": key}), cat)
+        # Explicit legacy string labels win over check counts; only the raw integer 3 is disambiguated.
+        self.assertEqual(resolve_blocker_category(
+            {"blocker_tier": "tier_3_failed", "checks_failed": 0, "checks_pending": 2}), "ci_failed")
+        self.assertEqual(resolve_blocker_category(
+            {"blocker_tier": "tier_3_pending", "checks_failed": 2, "checks_pending": 0}), "ci_pending")
+        self.assertEqual(resolve_highest_blocker_category(
+            {"highest_blocker_tier": "tier_3_failed", "checks_failed": 0, "checks_pending": 2}), "ci_failed")
+        pending = {"blocker_tier": 3, "checks_failed": 0, "checks_pending": 2}
         self.assertEqual(resolve_blocker_category(pending), "ci_pending")
         self.assertEqual(resolve_blocker_category({**pending, "checks_failed": 1}), "ci_failed")
         self.assertEqual(resolve_blocker_category({**pending, "checks_pending": 0}), "ci_failed")
         self.assertEqual(resolve_blocker_category({**pending, "checks_pending": True}), "ci_failed")
+        self.assertIsNone(resolve_blocker_category({**pending, "blocker_tier": 3.0}))
         for bad in ({}, {"blocker_tier": None}, {"blocker_tier": True}, {"blocker_tier": 0}, {"blocker_tier": 5},
                     {"blocker_tier": 3.0}, {"blocker_tier": "3"}, {"blocker_category": "tier_1"},
                     {"blocker_category": ["conflicts"]}):
