@@ -19,7 +19,7 @@ from ..git_cli import git_err, parse_status_z
 from ..store_kanban import open_kanban_ro, resolve_kanban_db_path
 from ..validators import normalize_repo
 from ..vocabulary import INACTIVE_CARD_STATUSES, WORKTREE_BUCKETS
-from .git_ops import validate_git_ref
+from .git_ops import gh_call_kwargs, gh_repo_arg, is_local_only_repo, repo_host, validate_git_ref
 from .registry import RepoNotFoundError
 
 # Patch seams (`factonio.repos._run_gh`, ...) resolve through the package facade at call time.
@@ -337,23 +337,36 @@ def _match_active_card(cards: list[dict[str, Any]], wt_path: Path, branch: Optio
 _PR_STATE_RANK = {"OPEN": 0, "MERGED": 1, "CLOSED": 2}
 
 
+def _gh_pr_list(full_repo: str) -> tuple[Any, Optional[str]]:
+    """``gh pr list`` JSON for ``full_repo`` (routed to its GitHub Enterprise host), or the error message."""
+    entry = get_repo(full_repo) or {"repo": full_repo}
+    if is_local_only_repo(entry):
+        return None, "local-only repository: no pull requests to look up"
+    try:
+        host = repo_host(entry)
+        proc = _facade._run_gh(
+            ["pr", "list", "--repo", gh_repo_arg(full_repo, host), "--state", "all",
+             "--json", "number,state,isDraft,headRefName,url", "--limit", "200"],
+            **gh_call_kwargs(host, timeout=30),
+        )
+    except ValueError as exc:
+        return None, str(exc)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return None, f"gh pr list failed: {exc}"
+    if proc.returncode != 0:
+        return None, f"gh pr list failed: {(proc.stderr or proc.stdout or '').strip()[:200]}"
+    try:
+        return json.loads(proc.stdout or "[]"), None
+    except ValueError:
+        return None, "gh pr list returned invalid JSON"
+
+
 def _list_prs_by_branch(full_repo: Optional[str]) -> tuple[dict[str, dict[str, Any]], Optional[str]]:
     if not full_repo:
         return {}, "no GitHub repository known"
-    try:
-        proc = _facade._run_gh(
-            ["pr", "list", "--repo", full_repo, "--state", "all",
-             "--json", "number,state,isDraft,headRefName,url", "--limit", "200"],
-            timeout=30,
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        return {}, f"gh pr list failed: {exc}"
-    if proc.returncode != 0:
-        return {}, f"gh pr list failed: {(proc.stderr or proc.stdout or '').strip()[:200]}"
-    try:
-        items = json.loads(proc.stdout or "[]")
-    except ValueError:
-        return {}, "gh pr list returned invalid JSON"
+    items, error = _gh_pr_list(full_repo)
+    if error is not None:
+        return {}, error
     by_branch: dict[str, dict[str, Any]] = {}
     for pr in items if isinstance(items, list) else []:
         if not isinstance(pr, dict) or not pr.get("headRefName"):

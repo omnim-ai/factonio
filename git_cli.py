@@ -9,6 +9,7 @@ modules keep their own patchable wrappers (``factonio.repos._run_gh`` / ``_run_g
 from __future__ import annotations
 
 import contextlib
+import os
 import subprocess
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Optional, Union
@@ -105,8 +106,11 @@ def run_gh(
     cwd: Optional[PathLike] = None,
     timeout: float = 30,
     runner: Optional[Runner] = None,
+    host: Optional[str] = None,
 ) -> subprocess.CompletedProcess:
-    return run_command(["gh", *args], cwd=cwd, timeout=timeout, runner=runner)
+    """Run ``gh``; a non-empty ``host`` other than ``github.com`` routes it via ``GH_HOST`` (GitHub Enterprise)."""
+    env = {**os.environ, "GH_HOST": host} if isinstance(host, str) and host and host.lower() != "github.com" else None
+    return run_command(["gh", *args], cwd=cwd, timeout=timeout, runner=runner, env=env)
 
 
 def is_git_repo(path: PathLike, *, runner: Optional[Runner] = None) -> bool:

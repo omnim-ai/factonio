@@ -28,6 +28,7 @@ from .verify_cards import (
     acceptance_result,
     blackbox_card_body,
     diff_card_body,
+    diff_forge_kwargs,
     has_acceptance_file,
     mode_result,
     mode_sections,
@@ -124,6 +125,7 @@ def verify_context(repo: dict[str, Any], tenant: str, pr: Optional[int], local: 
         "unit": unit,
         "p3a_stamps": stamps,
         "p3a_evidence": {"phase_3a_decision_id": gate.get("decision_id"), "phase_3a": p3a_summary(gate)} if gate else {},
+        "diff_forge": diff_forge_kwargs(repo),
         "common": {
             "full_repo": full_repo,
             "repo_path": repo_path,
@@ -197,7 +199,7 @@ def spawn_standard_verify(ctx: dict[str, Any], mode: Optional[dict[str, Any]],
     diff_model = phase_model_kwargs("verify", ctx["slug"], subphase="verify_diff")
     bb_model = None if receipt is not None else phase_model_kwargs("verify", ctx["slug"], subphase="verify_blackbox")
     bb_id: Optional[str] = None
-    diff_body = diff_card_body(**ctx["common"]) + diff_suffix
+    diff_body = diff_card_body(**ctx["common"], **ctx["diff_forge"]) + diff_suffix
     bb_body = None if bb_model is None else blackbox_card_body(
         **ctx["common"], holdout_dir=ctx["holdout_dir"], hint_section=ctx["hint_section"],
         acceptance_path=ctx["acceptance_path"]) + bb_suffix
@@ -249,7 +251,9 @@ def require_verify_unit_stamps(ctx: dict[str, Any], bodies: list[str]) -> None:
 def panel_lane_bodies(ctx: dict[str, Any], panel_id: str, entry: dict[str, Any],
                       suffixes: tuple[str, str]) -> tuple[str, str]:
     panel_line = panel_card_line(panel_id, entry)
-    diff_body = diff_card_body(**ctx["common"], panel_line=panel_line) + PANEL_LANE_NOTE + suffixes[0]
+    diff_body = (
+        diff_card_body(**ctx["common"], **ctx["diff_forge"], panel_line=panel_line) + PANEL_LANE_NOTE + suffixes[0]
+    )
     bb_body = (
         blackbox_card_body(**ctx["common"], holdout_dir=ctx["holdout_dir"], hint_section=ctx["hint_section"],
                            panel_line=panel_line, acceptance_path=ctx["acceptance_path"])

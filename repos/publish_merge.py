@@ -26,7 +26,12 @@ from ..validators import (
 )
 from ..vocabulary import MERGE_METHODS
 from .git_ops import (
+    gh_call_kwargs,
+    gh_repo_arg,
     is_configured_remote,
+    is_local_only_repo,
+    local_only_error,
+    repo_host,
     sync_local_default_branch,
     validate_remote,
     verify_commit,
@@ -306,15 +311,15 @@ def _merge_confirmed(
 
 
 def _run_gh_merge(
-    gate: dict[str, Any], pr_number: int, method: str, delete_branch: bool
+    gate: dict[str, Any], pr_number: int, method: str, delete_branch: bool, host: Optional[str] = None,
 ) -> subprocess.CompletedProcess[str]:
     flag = {"squash": "--squash", "merge": "--merge", "rebase": "--rebase"}[method]
-    args = ["pr", "merge", str(int(pr_number)), "--repo", str(gate["repo"]), flag]
+    args = ["pr", "merge", str(int(pr_number)), "--repo", gh_repo_arg(str(gate["repo"]), host), flag]
     if delete_branch:
         args.append("--delete-branch")
     if gate.get("head_sha"):
         args.extend(["--match-head-commit", str(gate["head_sha"])])
-    return _facade._run_gh(args, timeout=60)
+    return _facade._run_gh(args, **gh_call_kwargs(host, timeout=60))
 
 
 def _merge_base_result(
@@ -336,10 +341,13 @@ def _merge_base_result(
     return base_result
 
 
-def _read_live_merge_state(gate: dict[str, Any], pr_number: int) -> tuple[Any, subprocess.CompletedProcess[str]]:
+def _read_live_merge_state(
+    gate: dict[str, Any], pr_number: int, host: Optional[str] = None,
+) -> tuple[Any, subprocess.CompletedProcess[str]]:
     readback = _facade._run_gh([
-        "pr", "view", str(int(pr_number)), "--repo", str(gate["repo"]), "--json", "state,mergedAt,baseRefName",
-    ])
+        "pr", "view", str(int(pr_number)), "--repo", gh_repo_arg(str(gate["repo"]), host),
+        "--json", "state,mergedAt,baseRefName",
+    ], **gh_call_kwargs(host))
     live: Any = None
     if readback.returncode == 0:
         try:
@@ -351,8 +359,9 @@ def _read_live_merge_state(gate: dict[str, Any], pr_number: int) -> tuple[Any, s
 
 def _readback_merge_state(
     repo_spec: str, gate: dict[str, Any], pr_number: int, base_result: dict[str, Any], *, tenant: Optional[str],
+    host: Optional[str] = None,
 ) -> dict[str, Any]:
-    live, readback = _read_live_merge_state(gate, pr_number)
+    live, readback = _read_live_merge_state(gate, pr_number, host)
     if not isinstance(live, dict):
         detail = (readback.stderr or readback.stdout or "").strip() if readback.returncode != 0 else "invalid JSON"
         return {
@@ -434,7 +443,8 @@ def _merge_pr(
     )
     if refusal is not None:
         return refusal
-    proc = _run_gh_merge(gate, pr_number, resolved, delete_branch)
+    host = repo_host(get_repo(repo_spec))
+    proc = _run_gh_merge(gate, pr_number, resolved, delete_branch, host)
     if proc.returncode != 0:
         return {
             "ok": False,
@@ -444,7 +454,7 @@ def _merge_pr(
             "gate": gate,
         }
     base_result = _merge_base_result(gate, resolved, delete_branch, expected_head_sha)
-    return _readback_merge_state(repo_spec, gate, pr_number, base_result, tenant=tenant)
+    return _readback_merge_state(repo_spec, gate, pr_number, base_result, tenant=tenant, host=host)
 
 
 _PR_URL_RE = re.compile(r"https://\S+/pull/(\d+)\b")
@@ -654,6 +664,7 @@ def _publish_create(
     clean_branch: str,
     clean_title: str,
     draft: bool,
+    host: Optional[str] = None,
 ) -> tuple[Any, Optional[dict[str, Any]]]:
     tmp_path: Optional[str] = None
     try:
@@ -661,12 +672,12 @@ def _publish_create(
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(body_text)
         args = [
-            "pr", "create", "--repo", full_repo, "--base", target_base, "--head", clean_branch,
+            "pr", "create", "--repo", gh_repo_arg(full_repo, host), "--base", target_base, "--head", clean_branch,
             "--title", clean_title, "--body-file", tmp_path,
         ]
         if draft:
             args.append("--draft")
-        created = _facade._run_gh(args, timeout=60)
+        created = _facade._run_gh(args, **gh_call_kwargs(host, timeout=60))
     except (OSError, subprocess.SubprocessError, ValueError) as exc:
         # ValueError covers UnicodeError on the body write; preflight should already have refused it.
         return None, finish("error", "create_failed", f"gh pr create failed: {exc}")
@@ -679,13 +690,14 @@ def _publish_create(
     return created, None
 
 
-def _publish_readback(full_repo: str, pr_ref: str) -> tuple[Any, str]:
+def _publish_readback(full_repo: str, pr_ref: str, host: Optional[str] = None) -> tuple[Any, str]:
     live: Any = None
     detail = "invalid JSON"
     try:
         view = _facade._run_gh(
-            ["pr", "view", pr_ref, "--repo", full_repo, "--json", "number,url,headRefOid,baseRefName,state,isDraft"],
-            timeout=30,
+            ["pr", "view", pr_ref, "--repo", gh_repo_arg(full_repo, host),
+             "--json", "number,url,headRefOid,baseRefName,state,isDraft"],
+            **gh_call_kwargs(host, timeout=30),
         )
         if view.returncode == 0:
             live = json.loads(view.stdout or "")
@@ -736,6 +748,12 @@ def _resolve_publish_checkout(
             "refused", "unregistered_repo", f"Registered entry for {spec!r} has no valid owner/repo"
         )
     result["repo"] = full_repo
+    if is_local_only_repo(entry):
+        return None, None, "", finish("refused", "local_only", local_only_error(entry, "publish (git push + PR)"))
+    try:
+        repo_host(entry)
+    except ValueError as exc:
+        return None, None, "", finish("refused", "invalid_input", str(exc))
     if cwd is None:
         return None, None, "", finish(
             "refused", "missing_checkout", f"Local checkout for {full_repo} is not registered or missing"
@@ -754,10 +772,11 @@ def _create_and_verify_pr(
     clean_title: str,
     draft: bool,
     sha: str,
+    host: Optional[str] = None,
 ) -> dict[str, Any]:
     created, stop = _publish_create(
         finish, body_text, full_repo=full_repo, target_base=target_base, clean_branch=clean_branch,
-        clean_title=clean_title, draft=draft,
+        clean_title=clean_title, draft=draft, host=host,
     )
     if stop is not None:
         return stop
@@ -768,7 +787,7 @@ def _create_and_verify_pr(
 
     urls = _PR_URL_RE.findall(created.stdout or "")
     pr_ref = urls[-1] if urls else clean_branch
-    live, detail = _publish_readback(full_repo, pr_ref)
+    live, detail = _publish_readback(full_repo, pr_ref, host)
     if not isinstance(live, dict):
         return finish("error", "readback_failed", f"gh pr create succeeded but live PR readback failed: {detail}")
 
@@ -861,5 +880,5 @@ def publish_pr(
 
     return _create_and_verify_pr(
         finish, result, body_text, full_repo=full_repo, target_base=target_base, clean_branch=clean_branch,
-        clean_title=clean_title, draft=draft, sha=sha,
+        clean_title=clean_title, draft=draft, sha=sha, host=repo_host(entry),
     )

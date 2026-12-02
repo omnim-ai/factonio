@@ -155,12 +155,14 @@ def _tool_add_repo(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         strict_overlap_rebase_policy(policy_kwargs["overlap_rebase_policy"], source="overlap_rebase_policy")
     if "merge_method" in policy_kwargs:
         strict_merge_method(policy_kwargs["merge_method"], source="merge_method")
+    forge_kwargs = {k: args[k] for k in ("host", "local_only") if args.get(k) is not None}
     return add_repo(
-        str(args["repo"]),
+        args.get("repo"),
         local_path=args.get("local_path"),
         merge_policy=args.get("merge_policy"),
         clone=bool(args.get("clone", True)),
         **policy_kwargs,
+        **forge_kwargs,
     )
 
 
@@ -175,13 +177,37 @@ _ADD_REPO_TOOL = ToolSpec(
     name="factonio_add_repo",
     description=(
         "Register a GitHub repository (`owner/repo` or URL) with Factonio, clone it locally if missing, "
-        "anchor a Hermes Project for deterministic worktrees, and inspect required GitHub CI checks."
+        "anchor a Hermes Project for deterministic worktrees, and inspect required GitHub CI checks. Also "
+        "accepts GitHub Enterprise hosts (`host`) and local-only Git repositories (`local_only`)."
     ),
     parameters={
         "type": "object",
         "properties": {
-            "repo": {"type": "string", "description": "GitHub Repository as 'owner/repo' or full GitHub URL."},
-            "local_path": {"type": "string", "description": "Optional local checkout path override."},
+            "repo": {
+                "type": "string",
+                "description": (
+                    "Repository as 'owner/repo', a GitHub / GitHub Enterprise URL, or 'local/<name>' for a "
+                    "local-only Git repository. Omit with local_path + local_only=true to derive local/<dir name>."
+                ),
+            },
+            "local_path": {
+                "type": "string",
+                "description": "Local checkout path override (required for a local-only repository).",
+            },
+            "host": {
+                "type": "string",
+                "description": (
+                    "GitHub Enterprise Server hostname (e.g. 'github.example.com'); must match a URL's host. "
+                    "Omit for github.com."
+                ),
+            },
+            "local_only": {
+                "type": "boolean",
+                "description": (
+                    "Register an existing local Git checkout with no GitHub remote: never calls gh, forces "
+                    "publish_policy 'ask', and refuses PR, merge, restack and issue operations."
+                ),
+            },
             "merge_policy": {"type": "string", "enum": ["auto", "ask"], "description": "Merge Gate policy."},
             "publish_policy": {
                 "type": "string",
@@ -217,7 +243,6 @@ _ADD_REPO_TOOL = ToolSpec(
                 "description": _REBUILD_COMMAND_HELP + " Omit for none.",
             },
         },
-        "required": ["repo"],
     },
     handler=_tool_add_repo,
 )

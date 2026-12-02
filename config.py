@@ -20,7 +20,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback (in-process lock on
 
 from .store_kanban import get_hermes_home_path as get_hermes_home_path  # re-export
 from .store_kanban import get_root_hermes_home_path as get_root_hermes_home_path  # re-export
-from .validators import safe_tenant_dirname
+from .validators import is_local_only_entry, safe_tenant_dirname
 from .validators import single_line as single_line  # re-export
 from .vocabulary import (  # re-exports: canonical vocabularies live in `vocabulary`
     DESIGN_APPROVAL_POLICIES as DESIGN_APPROVAL_POLICIES,
@@ -1005,13 +1005,18 @@ def resolve_publish_policy(
     registered as ``repo_slug``) -> plugin ``settings.default_publish_policy`` -> ``"ask"``. Only
     entries that omit the ``publish_policy`` key (legacy records) inherit the global default; a
     present-but-invalid value at any level (including ``null`` and ``""``) raises ``ValueError``
-    rather than silently falling back to publishing. ``override=None`` means "not given".
+    rather than silently falling back to publishing. ``override=None`` means "not given". A
+    ``local_only`` (or ``local/<name>``) repository is always ``"ask"``: an ``"auto"`` override on it raises ``ValueError``.
     """
-    if override is not None:
-        return _strict_publish_policy(override, source="publish_policy")
     entry: Any = repo
     if entry is None and repo_slug:
         entry = get_repo(repo_slug)
+    if is_local_only_entry(entry):
+        if override is not None and _strict_publish_policy(override, source="publish_policy") == "auto":
+            raise ValueError("publish_policy 'auto' is not allowed on a local-only repository (no remote to publish to)")
+        return "ask"
+    if override is not None:
+        return _strict_publish_policy(override, source="publish_policy")
     if isinstance(entry, Mapping) and "publish_policy" in entry:
         field = f"repos.{entry.get('slug') or repo_slug or '?'}.publish_policy"
         return _strict_publish_policy(entry["publish_policy"], source=field)

@@ -22,6 +22,7 @@ from ..metrics import card_targets, classify_phase
 from ..store_kanban import chunked_in_query, open_kanban_ro, resolve_kanban_db_path, select_list, table_columns
 from ..validators import normalize_repo, validate_tenant_slug
 from ..vocabulary import CLOSE_PR_REASONS, WORKER_PROFILE, scrub_loosening_hints
+from .git_ops import gh_call_kwargs, gh_repo_arg, is_local_only_repo, local_only_error, repo_host
 
 # Patch seams (`factonio.repos._run_gh`, `_require_clean_str`) resolve through the package facade at call time.
 _facade = sys.modules[__package__]
@@ -543,11 +544,12 @@ class _CloseRun:
         )
 
 
-def _gh_pr_view(full_repo: str, pr_number: int) -> tuple[Optional[dict[str, Any]], str]:
+def _gh_pr_view(full_repo: str, pr_number: int, host: Optional[str] = None) -> tuple[Optional[dict[str, Any]], str]:
     try:
         view = _facade._run_gh(
-            ["pr", "view", str(pr_number), "--repo", full_repo, "--json", "state,url,headRefName,headRefOid,baseRefName"],
-            timeout=30,
+            ["pr", "view", str(pr_number), "--repo", gh_repo_arg(full_repo, host),
+             "--json", "state,url,headRefName,headRefOid,baseRefName"],
+            **gh_call_kwargs(host, timeout=30),
         )
     except (OSError, subprocess.SubprocessError) as exc:
         return None, str(exc)
@@ -560,11 +562,12 @@ def _gh_pr_view(full_repo: str, pr_number: int) -> tuple[Optional[dict[str, Any]
     return (live, "") if isinstance(live, dict) else (None, "invalid JSON")
 
 
-def _gh_pr_close(full_repo: str, pr_number: int, delete_branch: bool) -> str:
+def _gh_pr_close(full_repo: str, pr_number: int, delete_branch: bool, host: Optional[str] = None) -> str:
     """``""`` on success, else the failure detail."""
-    args = ["pr", "close", str(pr_number), "--repo", full_repo, *(["--delete-branch"] if delete_branch else [])]
+    args = ["pr", "close", str(pr_number), "--repo", gh_repo_arg(full_repo, host),
+            *(["--delete-branch"] if delete_branch else [])]
     try:
-        proc = _facade._run_gh(args, timeout=60)
+        proc = _facade._run_gh(args, **gh_call_kwargs(host, timeout=60))
     except (OSError, subprocess.SubprocessError) as exc:
         return str(exc)
     return "" if proc.returncode == 0 else (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
@@ -577,10 +580,26 @@ def _apply_live(res: dict[str, Any], live: Mapping[str, Any]) -> str:
     return res["state"] or ""
 
 
-def _close_live_pr(run: _CloseRun, full_repo: str, pr_number: int, delete_branch: bool) -> Optional[dict[str, Any]]:
+def _forge_host(
+    run: _CloseRun, repo_spec: str, full_repo: str,
+) -> tuple[Optional[str], Optional[dict[str, Any]]]:
+    """``(host, None)`` for a GitHub / GitHub Enterprise repository, or ``(None, refusal)`` with zero ``gh`` calls."""
+    entry = get_repo(repo_spec)
+    identity = entry or {"repo": full_repo}
+    if is_local_only_repo(identity):
+        return None, run.finish("refused", "local_only", local_only_error(identity, "close-pr"))
+    try:
+        return repo_host(entry), None
+    except ValueError as exc:
+        return None, run.finish("refused", "invalid_input", str(exc))
+
+
+def _close_live_pr(
+    run: _CloseRun, full_repo: str, pr_number: int, delete_branch: bool, host: Optional[str] = None,
+) -> Optional[dict[str, Any]]:
     """Close the live PR (or accept it already closed); a returned dict is the finished refusal/error."""
     res = run.res
-    live, detail = _gh_pr_view(full_repo, pr_number)
+    live, detail = _gh_pr_view(full_repo, pr_number, host)
     if live is None:
         return run.finish("error", "pr_view_failed", f"cannot read PR #{pr_number}: {detail}")
     state = _apply_live(res, live)
@@ -591,10 +610,10 @@ def _close_live_pr(run: _CloseRun, full_repo: str, pr_number: int, delete_branch
         return None
     if state != "OPEN":
         return run.finish("error", "pr_state_unknown", f"PR #{pr_number} has unexpected state {state or '?'}")
-    failure = _gh_pr_close(full_repo, pr_number, delete_branch)
+    failure = _gh_pr_close(full_repo, pr_number, delete_branch, host)
     if failure:
         return run.finish("error", "pr_close_failed", f"gh pr close failed: {failure}")
-    readback, detail = _gh_pr_view(full_repo, pr_number)
+    readback, detail = _gh_pr_view(full_repo, pr_number, host)
     if readback is None or _apply_live(res, readback) != "CLOSED":
         observed = detail or res.get("state") or "?"
         return run.finish("error", "readback_failed", f"gh pr close exited 0 but live state is {observed}, not CLOSED")
@@ -680,11 +699,14 @@ def close_pr(
     if full_repo is None:
         return run.finish("refused", "invalid_input", f"repo must be a registered slug or 'owner/repo'; got {res['repo']!r}")
     res["repo"] = full_repo
+    host, stop = _forge_host(run, clean["repo_spec"], full_repo)
+    if stop is not None:
+        return stop
     path = _db_path(db_path, board)
     stop = _plan_close(run, path, clean, full_repo)
     if stop is not None:
         return stop
-    stop = _close_live_pr(run, full_repo, clean["pr_number"], clean["delete_branch"])
+    stop = _close_live_pr(run, full_repo, clean["pr_number"], clean["delete_branch"], host)
     if stop is not None:
         return stop
     return _archive_scope(run, path, clean)

@@ -802,8 +802,16 @@ def _cli_int(text: str) -> Any:
 
 def _parser_add(sub: Any) -> Any:
     p = sub.add_parser("add", help="Register a GitHub Repository (`owner/repo`) with Factonio.")
-    p.add_argument("repo", help="GitHub Repository ('owner/repo' or URL).")
+    p.add_argument(
+        "repo", nargs="?", default=None,
+        help="'owner/repo', a GitHub / GitHub Enterprise URL, or 'local/<name>' (omit with --local --path).",
+    )
     p.add_argument("--path", dest="local_path", default=None, help="Local checkout path override.")
+    p.add_argument(
+        "--local", dest="local_only", action="store_true",
+        help="Register an existing local Git checkout (--path) with no GitHub remote (publish policy 'ask').",
+    )
+    p.add_argument("--host", default=None, help="GitHub Enterprise Server hostname (omit for github.com).")
     p.add_argument("--merge-policy", choices=["auto", "ask"], default=None, help="Merge Gate policy.")
     p.add_argument("--publish-policy", choices=["auto", "ask"], default=None, help=_POLICY_HELP)
     p.add_argument("--merge-method", choices=list(MERGE_METHODS), default=None, help=_MERGE_METHOD_HELP + ".")
@@ -839,6 +847,8 @@ def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
             local_path=args.local_path,
             merge_policy=args.merge_policy,
             clone=not bool(args.no_clone),
+            host=args.host,
+            local_only=bool(args.local_only),
             **policy_kwargs,
         )
     except ValueError as exc:
@@ -848,6 +858,8 @@ def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
         return
     r = res["repo"]
     print(f"Registered {r['repo']} (slug: {r['slug']})")
+    if r.get("local_only") or r.get("host"):
+        print(f"  Forge: {'local-only (no remote)' if r.get('local_only') else r['host']}")
     print(f"  Path: {r['path']} (project: {r['project_slug']})")
     print(f"  Default branch: {r['default_branch']} | Required checks: {len(r['required_checks'])}")
     print(
