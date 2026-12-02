@@ -947,7 +947,8 @@ def merge_pr_route(payload: Any = Body(None), profile: Optional[str] = Query(Non
     public = _scrub_public(res)
     if res.get("merged") or res.get("queued"):
         return public
-    raise HTTPException(status_code=409 if res.get("refused") else 502, detail=public)
+    refused = res.get("refused") or res.get("local_only")
+    raise HTTPException(status_code=409 if refused else 502, detail=public)
 
 
 @router.post("/panels/evaluate")

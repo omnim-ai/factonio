@@ -439,7 +439,9 @@ def _merge_pr(
         record_trail=False,
     )
     if not gate.get("ok"):
-        return {**gate, "merged": False, "queued": False}
+        # A local-only repository is a deliberate refusal; gh/network gate failures stay errors.
+        refused = {"refused": True} if gate.get("local_only") else {}
+        return {**gate, "merged": False, "queued": False, **refused}
     refusal = _merge_refusal(
         gate, pr_number, expected_head_sha=expected_head_sha,
         allow_patch_continuity=allow_patch_continuity, allow_stacked_merge=allow_stacked_merge,

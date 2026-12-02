@@ -444,6 +444,34 @@ class TestMergePrRoute(unittest.TestCase):
             self.assertEqual(rows[0]["actor"], "human")
             self.assertEqual(rows[0]["evidence"]["expected_head_sha"], HEAD_SHA)
 
+    def test_local_only_refusal_is_409_and_gh_failure_is_502(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from factonio.dashboard import plugin_api
+        from factonio.repos import add_repo
+        from tests._harness_fixtures import _make_repo
+        from tests._repo_fixtures import HEAD_SHA, FakeGh, _pr
+
+        with isolated_hermes_home() as home:
+            gh = FakeGh(_pr())
+            with mock.patch("factonio.repos._run_gh", gh):
+                slug = add_repo(local_only=True, local_path=str(_make_repo(home, "solo")))["repo"]["slug"]
+                (home / "dev" / "sample" / ".git").mkdir(parents=True)
+                add_repo("acme/sample", local_path=str(home / "dev" / "sample"), clone=False, inspect_remote=False)
+                post = TestClient(FastAPI(routes=plugin_api.router.routes)).post
+                local = post("/merge-pr", json={"confirmed": True, "repo": slug, "pr_number": 3,
+                                                "expected_head_sha": HEAD_SHA})
+            self.assertEqual(local.status_code, 409, local.text)
+            self.assertEqual((local.json()["detail"]["local_only"], local.json()["detail"]["refused"]), (True, True))
+            self.assertEqual(gh.calls, [])
+            down = subprocess.CompletedProcess([], 1, "", "gh: connection refused")
+            with mock.patch("factonio.repos._run_gh", return_value=down):
+                failed = post("/merge-pr", json={"confirmed": True, "repo": "acme/sample", "pr_number": 3,
+                                                 "expected_head_sha": HEAD_SHA})
+            self.assertEqual(failed.status_code, 502, failed.text)
+            self.assertNotIn("refused", failed.json()["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()
