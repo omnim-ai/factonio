@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from ..harness_profiles import (
+    CI_VERIFY_RE,
     LOCAL_INSTALL_PATHS,
     STACK_PROFILES,
     STACK_DOC_NAMES,
@@ -75,26 +76,6 @@ TARGET_KINDS: tuple[tuple[str, str], ...] = (
     ("build", "build"), ("test", "test"), ("check", "test"), ("lint", "lint"), ("run", "start"),
 )
 JUSTFILES: tuple[str, ...] = ("justfile", "Justfile", ".justfile")
-# Allowlist of CI `run:` commands suitable for black-box Drive verification.
-# A positive allowlist prevents provisioning, package-manager, privileged, and
-# shell-boilerplate steps from leaking into generated verification plans.
-CI_VERIFY_RE = re.compile(
-    r"\A(?:(?:[A-Z_][A-Z0-9_]*=\S+\s+)|(?:env(?:\s+-u\s+\S+)*\s+))*"
-    r"(?:pytest\b|"
-    r"python3?(?:\s+-W\s+\S+)*(?:\s+-m\s+(?:pytest|unittest|compileall|mypy|flake8|ruff|black|isort|pylint|doctest)\b|\s+(?:tools|scripts|tests)/)|"
-    r"uv\s+run\b|uvx\b|ruff\b|mypy\b|pyright\b|flake8\b|pylint\b|black\b|isort\b|"
-    r"npm\s+(?:test|run)\b|npx\b|pnpm\s+(?:test|run|exec)\b|yarn\s+(?:test|run)\b|bun\s+(?:test|run|x)\b|"
-    r"node\s+(?:--check|--test)\b|vitest\b|jest\b|playwright\b|eslint\b|tsc\b|prettier\b|"
-    r"cargo\s+(?:test|check|clippy|fmt|build)\b|go\s+(?:test|vet|build)\b|"
-    r"make(?:\s+(?:test|check|lint|verify|build))?\b|just\b|ctest\b|"
-    r"mvn\b|\./mvnw\b|\./gradlew\b|gradle\b|ktlint\b|dotnet\s+(?:test|build|format|stryker)\b|"
-    r"bundle\s+exec\b|rspec\b|rubocop\b|rake\s+(?:test|spec)\b|"
-    r"composer\s+(?:test|validate|run-script|run)\b|vendor/bin/(?:phpunit|phpstan|psalm|infection|pest)\b|"
-    r"phpunit\b|phpstan\b|psalm\b|mix\s+(?:test|format|credo|compile|dialyzer)\b|"
-    r"cmake\s+--build\b|meson\s+(?:test|compile)\b|clang-tidy\b|run-clang-tidy\b|cppcheck\b|shellcheck\b|"
-    r"\./(?:scripts|tools|bin)/)",
-    re.IGNORECASE,
-)
 CI_SETUP_SUBCMD_RE = re.compile(
     r"(?:\A|\s)(?:pip\s+install|npm\s+(?:ci|install)|uv\s+sync|(?:pnpm|yarn|bun|poetry|pipenv)\s+install"
     r"|bundle\s+install|gem\s+install|composer\s+(?:install|update|require)|mix\s+deps\.get"

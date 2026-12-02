@@ -289,11 +289,26 @@ class TestHarnessProfilesCiParsersHardening(unittest.TestCase):
             self.assertEqual(hp._unquote(raw), expected, raw)
         self.assertEqual(hp._fold(["a", "b", "", "  keep", "c", ""]), ["a b", "  keep", "c"])
         self.assertEqual(hp._fold([]), [])
-        self.assertEqual(hp._shell_commands(["a \\", "  b", "", "# c", "set -e", "echo x", "z \\"]), ["a b", "z"])
-        boilerplate = ["set -euo pipefail", "echo x", "printf x", "export A=1", "shopt -s globstar", "true", "false", ":"]
-        self.assertEqual(hp._shell_commands(["setup.sh", *boilerplate, "make"]), ["setup.sh", "make"])
-        self.assertEqual(hp._shell_commands(["settle", "echoes", "exporter", "truely", "falsey", "::x", "make"]),
-                         ["settle", "echoes", "exporter", "truely", "falsey", "::x", "make"])
+        self.assertEqual(hp._shell_commands(["make \\", "  a", "", "# c", "set -e", "echo x", "pytest \\"]),
+                         ["make a", "pytest"])
+        skipped = ["set -e", "set -u", "set -x", "set -eu", "set -eux", "set -o pipefail", "set -euo pipefail",
+                   "set -euxo pipefail", "set -e -o pipefail", "set\t-x", "echo", "echo x 'y z'", "echo\tx"]
+        self.assertEqual(hp._shell_commands(["make a", *skipped, "make b"]), ["make a", "make b"])
+        kept = ["uv sync", "uv sync --frozen", "pip install -e .", "pip3 install x", "python -m pip install x",
+                "python3 -m pip install -U pip", "npm ci", "npm install", "pnpm install --frozen-lockfile",
+                "yarn install", "bundle install", "composer install", "go mod download", "cargo fetch",
+                "dotnet restore", "mix deps.get", "poetry install", "mvn dependency:resolve", "gradle dependencies",
+                "pytest -q", "go test ./...", "A=1 pytest", "ruff check .", "rubocop"]
+        self.assertEqual(hp._shell_commands([*kept, "make"]), [*kept, "make"])
+        stops = ["set -n", "set -v", "set --", "set", "set -e -n", "set -en", "set -o noexec", "set -o pipefailx",
+                 "set -eo", "set -o", "set -ef", "set +e", "sets -e", "set -e x", "echoes x", "false", "true", ":",
+                 "printf x", "export A=1", "shopt -s globstar", "ulimit -n 1", "unknown_guard_cmd", "setup.sh",
+                 "uv syncx", "uv", "pip", "pip installer", "npm cix", "pnpm installx", "python -m pipx install",
+                 "go mod downloads", "cargo fetchx", "mix deps.getx", "mix depsxget", "yarn installx",
+                 "composer installx", "dotnet restored", "makes", "xpytest"]
+        for stop in stops:
+            with self.subTest(stop=stop):
+                self.assertEqual(hp._shell_commands(["make a", stop, "make b"]), ["make a"])
         self.assertEqual(hp._joined_lines(["a \\", " b ", "c"]), ["a b", "c", ""])
 
     def test_shell_working_directory(self) -> None:
@@ -301,8 +316,8 @@ class TestHarnessProfilesCiParsersHardening(unittest.TestCase):
         self.assertEqual(sc(["cd backend", "make verify", "cd api/", "pytest", "# c", "echo x"]),
                          ["cd backend && make verify", "cd backend/api && pytest"])
         self.assertEqual(sc(["make"], "x y"), ["cd 'x y' && make"])
-        self.assertEqual(sc(["iffy", "cdk deploy", "abcd x", "format-cd x", "fix", "make -k 'a b' \"c d\" x=1 #c"]),
-                         ["iffy", "cdk deploy", "abcd x", "format-cd x", "fix", "make -k 'a b' \"c d\" x=1 #c"])
+        self.assertEqual(sc(["make iffy", "make cdk deploy", "make abcd x", "make format-cd x", "make -k 'a b' \"c d\" x=1 #c"]),
+                         ["make iffy", "make cdk deploy", "make abcd x", "make format-cd x", "make -k 'a b' \"c d\" x=1 #c"])
         stops = ["cd ..", "cd", "cd -", "cd ~/x", "cd /abs", "cd $DIR", "cd 'my dir'", "cd .git",
                  "cd backend # c", "cd backend && make", "pushd x", "popd", "(cd x; make)", "{ make; }", "if x; then",
                  "for x in a; do", "while true; do", "until x; do", "case x in", "select x in a", "function f",
@@ -365,10 +380,10 @@ class TestHarnessProfilesCiParsersHardening(unittest.TestCase):
             "          make verify\n      - run: make lint\n        working-directory: \"web\"\n"
             "      - working-directory: ${{ matrix.dir }}\n        run: make bad\n      - run: make root\n"
             "      - run: |\n          cd backend\n          make verify\n          cd ..\n          make after\n"
-            "steps:\n- run: x\n  working-directory: a\n- run: y\n"
+            "steps:\n- run: make x\n  working-directory: a\n- run: make y\n"
         )
         self.assertEqual(hp.extract_workflow_run_commands(text),
-                         ["cd backend && make verify", "cd web && make lint", "make root", "cd a && x", "y"])
+                         ["cd backend && make verify", "cd web && make lint", "make root", "cd a && make x", "make y"])
         for wrapper in ("defaults:\n  run:\n    working-directory: backend\n",
                         "defaults: {run: {working-directory: backend}}\n",
                         "      - uses: a/b@v1\n        with:\n          working-directory: x\n"):
@@ -415,11 +430,11 @@ class TestHarnessProfilesCiParsersHardening(unittest.TestCase):
             "    - \"mix test\"\n    - |\n      cmake --build build\n      ctest\n    -\n  after_script:\n"
             "    - curl x\nlint:\n  script: vendor/bin/phpstan analyse\nflow:\n  script: [make lint, \"go test\"]\n"
             "blk:\n  script: >\n    dotnet\n    test\nodd:\n  script:\n  - cargo clippy\n  variables: {}\n"
-            "c:\n  script: # comment\n    - ruff check .\nend:\n  script:\n    - a\nz: 1\n"
+            "c:\n  script: # comment\n    - ruff check .\nend:\n  script:\n    - make a\nz: 1\n"
         )
         self.assertEqual(hp.extract_gitlab_ci_commands(text),
                          ["bundle exec rspec", "mix test", "cmake --build build", "ctest", "vendor/bin/phpstan analyse",
-                          "make lint", "go test", "dotnet test", "cargo clippy", "ruff check .", "a"])
+                          "make lint", "go test", "dotnet test", "cargo clippy", "ruff check .", "make a"])
         self.assertEqual(hp.extract_gitlab_ci_commands("before_script:\n  - make\nafter_script: make\n"), [])
         self.assertEqual(hp.extract_gitlab_ci_commands("before_script:\n  - make\nt:\n  script: make test\n"),
                          ["make test"])

@@ -776,7 +776,35 @@ MAX_CI_LINES = 2000
 _RUN_KEY_RE = re.compile(r"[ \t]*(?:-[ \t]+)?run:(?:[ \t]+(.*))?")
 _GITLAB_SCRIPT_RE = re.compile(r"([ \t]*)(before_)?script:(?:[ \t]+(.*))?")
 _BLOCK_HEADER_RE = re.compile(r"([|>])(?:[-+]?[1-9]?|[1-9][-+])(?:[ \t]+#.*)?")
-_SHELL_BOILERPLATE_RE = re.compile(r"(?:set|echo|printf|export|shopt|true|false|:)(?:\s|\Z)")
+# Allowlist of CI `run:` commands suitable for black-box Drive verification.
+# A positive allowlist prevents provisioning, package-manager, privileged, and
+# shell-boilerplate steps from leaking into generated verification plans.
+CI_VERIFY_RE = re.compile(
+    r"\A(?:(?:[A-Z_][A-Z0-9_]*=\S+\s+)|(?:env(?:\s+-u\s+\S+)*\s+))*"
+    r"(?:pytest\b|"
+    r"python3?(?:\s+-W\s+\S+)*(?:\s+-m\s+(?:pytest|unittest|compileall|mypy|flake8|ruff|black|isort|pylint|doctest)\b|\s+(?:tools|scripts|tests)/)|"
+    r"uv\s+run\b|uvx\b|ruff\b|mypy\b|pyright\b|flake8\b|pylint\b|black\b|isort\b|"
+    r"npm\s+(?:test|run)\b|npx\b|pnpm\s+(?:test|run|exec)\b|yarn\s+(?:test|run)\b|bun\s+(?:test|run|x)\b|"
+    r"node\s+(?:--check|--test)\b|vitest\b|jest\b|playwright\b|eslint\b|tsc\b|prettier\b|"
+    r"cargo\s+(?:test|check|clippy|fmt|build)\b|go\s+(?:test|vet|build)\b|"
+    r"make(?:\s+(?:test|check|lint|verify|build))?\b|just\b|ctest\b|"
+    r"mvn\b|\./mvnw\b|\./gradlew\b|gradle\b|ktlint\b|dotnet\s+(?:test|build|format|stryker)\b|"
+    r"bundle\s+exec\b|rspec\b|rubocop\b|rake\s+(?:test|spec)\b|"
+    r"composer\s+(?:test|validate|run-script|run)\b|vendor/bin/(?:phpunit|phpstan|psalm|infection|pest)\b|"
+    r"phpunit\b|phpstan\b|psalm\b|mix\s+(?:test|format|credo|compile|dialyzer)\b|"
+    r"cmake\s+--build\b|meson\s+(?:test|compile)\b|clang-tidy\b|run-clang-tidy\b|cppcheck\b|shellcheck\b|"
+    r"\./(?:scripts|tools|bin)/)",
+    re.IGNORECASE,
+)
+# Strict positive allowlist of the flat lines a multiline CI block may carry besides `CI_VERIFY_RE` commands and
+# literal safe `cd <dir>`: harmless errexit / nounset / xtrace / pipefail `set`, `echo` (both skipped) and known
+# package installs (kept). Any other line (`set -n`, `false`, `true`, `export`, an unknown command ...) ends the block.
+_SAFE_SET_RE = re.compile(r"set(?:[ \t]+-(?:[eux]+|[eux]*o[ \t]+pipefail))+")
+_ECHO_RE = re.compile(r"echo(?:[ \t].*)?")
+_CI_INSTALL_RE = re.compile(
+    r"(?:uv[ \t]+sync|(?:python3?[ \t]+-m[ \t]+)?pip3?[ \t]+install|npm[ \t]+(?:ci|install)"
+    r"|(?:pnpm|yarn|bundle|composer|poetry)[ \t]+install|go[ \t]+mod[ \t]+download|cargo[ \t]+fetch"
+    r"|dotnet[ \t]+restore|mix[ \t]+deps\.get|mvn[ \t]+dependency:resolve|gradle[ \t]+dependencies)(?:[ \t].*)?")
 _CD_RE = re.compile(r"cd[ \t]+(\S+)")
 _SCOPED_RE = re.compile(r"cd[ \t]+(\S+)[ \t]+&&[ \t]+(\S.*)", re.DOTALL)
 # A working-directory change or control flow the extractor cannot follow: stop reading the block (fail closed).
@@ -888,11 +916,12 @@ def _flat_command(command: str) -> bool:
 
 
 def _shell_commands(lines: Iterable[str], cwd: str = "") -> list[str]:
-    """Flat shell lines (``\\`` continuations joined) minus blanks, comments and boilerplate (``set`` / ``echo`` /
-    ``export`` ...), each run from ``cwd`` (``cd <dir> && <cmd>``). A literal safe ``cd <dir>`` line moves ``cwd``;
-    the first other line that is not a `_flat_command` (unsafe / dynamic ``cd``, ``pushd``, control flow, function,
-    group, subshell, redirection, heredoc, pipeline, ``&&`` / ``;`` list, ``$`` / ``${{ }}`` expansion, unclosed
-    quote, ``exit`` ...) ends the block: later lines are never relocated or run as commands."""
+    """Flat install / `CI_VERIFY_RE` shell lines (``\\`` continuations joined), each run from ``cwd``
+    (``cd <dir> && <cmd>``); blanks, comments and `_SAFE_SET_RE` / ``echo`` lines are skipped and a literal safe
+    ``cd <dir>`` line moves ``cwd``. The first other line ends the block (later lines are never relocated or run):
+    one that is not a `_flat_command` (unsafe / dynamic ``cd``, ``pushd``, control flow, function, group, subshell,
+    redirection, heredoc, pipeline, ``&&`` / ``;`` list, ``$`` / ``${{ }}`` expansion, unclosed quote, ``exit`` ...)
+    or any flat command outside the allowlist (``set -n``, ``false``, ``true``, ``export``, unknown commands ...)."""
     out: list[str] = []
     for command in _joined_lines(lines):
         if not command or command.startswith("#"):
@@ -906,8 +935,11 @@ def _shell_commands(lines: Iterable[str], cwd: str = "") -> list[str]:
             continue
         if not _flat_command(command):
             break
-        if not _SHELL_BOILERPLATE_RE.match(command):
-            out.append(f"cd {posix_quote(cwd)} && {command}" if cwd else command)
+        if _SAFE_SET_RE.fullmatch(command) or _ECHO_RE.fullmatch(command):
+            continue
+        if not (_CI_INSTALL_RE.fullmatch(command) or CI_VERIFY_RE.match(command)):
+            break
+        out.append(f"cd {posix_quote(cwd)} && {command}" if cwd else command)
     return out
 
 

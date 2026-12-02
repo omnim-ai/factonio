@@ -233,9 +233,9 @@ MULTILINE_WORKFLOW = """jobs:
   test:
     steps:
       - uses: actions/checkout@v4
+      - run: sudo apt-get update
       - run: |
           set -euo pipefail
-          sudo apt-get update
           python3 -m pytest -q
           uvx ruff check \\
             --select E9 .
@@ -301,9 +301,9 @@ UNSAFE_SCOPES = (
 )
 
 
-def _verify_drive(files: dict[str, str], ci_script: str = "") -> tuple[list[str], list[str], str]:
-    """``(Drive commands running tools/verify.py, their stdout, stdout of ``ci_script`` run by ``sh -ec`` as CI
-    would)`` for a scratch repo holding ``files``."""
+def _verify_drive(files: dict[str, str], ci_script: str = "") -> tuple[list[str], list[str], str, int]:
+    """``(Drive commands running tools/verify.py, their stdout, stdout and exit code of ``ci_script`` run by
+    ``sh -ec`` as CI would)`` for a scratch repo holding ``files``."""
     import subprocess
 
     from factonio.harness.detect import phases_for
@@ -313,8 +313,8 @@ def _verify_drive(files: dict[str, str], ci_script: str = "") -> tuple[list[str]
         drive = [c for c in phases_for(_profile(repo))["drive"] if "tools/verify.py" in c]
         outputs = [subprocess.run(["sh", "-c", cmd], cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
                    for cmd in drive]
-        ci = subprocess.run(["sh", "-ec", ci_script], cwd=repo, capture_output=True, text=True, check=True).stdout
-    return drive, outputs, ci.strip()
+        ci = subprocess.run(["sh", "-ec", ci_script], cwd=repo, capture_output=True, text=True, check=False)
+    return drive, outputs, ci.stdout.strip(), ci.returncode
 
 
 class TestCiWorkingDirectoryScope(unittest.TestCase):
@@ -373,7 +373,8 @@ class TestCiMultilineShellText(unittest.TestCase):
         for name, script in MULTILINE_TEXT_SCRIPTS.items():
             for ci, files in _ci_files(script).items():
                 with self.subTest(script=name, ci=ci):
-                    drive, outputs, ci_stdout = _verify_drive({**self.SUITES, **files}, script)
+                    drive, outputs, ci_stdout, ci_code = _verify_drive({**self.SUITES, **files}, script)
+                    self.assertEqual(ci_code, 0)
                     self.assertIn("GENERATED_ONLY", ci_stdout)
                     self.assertNotIn("VERIFY_SUITE_RAN", ci_stdout)
                     self.assertEqual((drive, outputs), ([], []))
@@ -382,9 +383,20 @@ class TestCiMultilineShellText(unittest.TestCase):
         script = "set -e\necho start\npython3 tools/verify.py \\\n  --quiet\n"
         for ci, files in _ci_files(script).items():
             with self.subTest(ci=ci):
-                drive, outputs, ci_stdout = _verify_drive({**self.SUITES, **files}, script)
-                self.assertEqual(ci_stdout, "start\nVERIFY_SUITE_RAN")
+                drive, outputs, ci_stdout, ci_code = _verify_drive({**self.SUITES, **files}, script)
+                self.assertEqual((ci_code, ci_stdout), (0, "start\nVERIFY_SUITE_RAN"))
                 self.assertEqual((drive, outputs), (["python3 tools/verify.py --quiet"], ["VERIFY_SUITE_RAN"]))
+
+    def test_shell_controls_and_unknown_commands_end_the_block(self) -> None:
+        """``set -n`` (noexec), ``false`` under errexit and an unknown command keep CI from running the suite, so
+        the strict allowlist stops extraction there and Drive stays empty."""
+        for script, ci_exit in (("set -n\npython3 tools/verify.py\n", 0), ("false\npython3 tools/verify.py\n", 1),
+                                ("unknown_guard_cmd\npython3 tools/verify.py\n", 127)):
+            for ci, files in _ci_files(script).items():
+                with self.subTest(script=script, ci=ci):
+                    drive, outputs, ci_stdout, ci_code = _verify_drive({**self.SUITES, **files}, script)
+                    self.assertEqual((ci_code, ci_stdout), (ci_exit, ""))
+                    self.assertEqual((drive, outputs), ([], []))
 
 
 class TestCiCommandExtraction(unittest.TestCase):
