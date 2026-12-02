@@ -927,6 +927,9 @@ def merge_pr_route(payload: Any = Body(None), profile: Optional[str] = Query(Non
     pr_number = _require_strict_pos_int(body, "pr_number")
     if pr_number is None:
         raise _unprocessable("pr_number is required.")
+    entry = _config.get_repo(str(repo))
+    if not isinstance(entry, dict) or not entry.get("slug"):
+        raise HTTPException(status_code=404, detail=_scrub_public(f"Repository {repo!r} is not registered."))
     sha_raw = _require_clean_str(body, "expected_head_sha", required=True)
     if not _validators.is_full_sha(sha_raw or ""):
         raise _unprocessable("expected_head_sha must be a full 40- or 64-character hex commit SHA.")
@@ -937,9 +940,6 @@ def merge_pr_route(payload: Any = Body(None), profile: Optional[str] = Query(Non
         ("delete_branch", True), ("allow_patch_continuity", False), ("allow_stacked_merge", False), ("fetch", False))}
     tenant = _validate_tenant_slug(body["tenant"]) if "tenant" in body else None
     card_id = _require_clean_str(body, "card_id")
-    entry = _config.get_repo(str(repo))
-    if not isinstance(entry, dict) or not entry.get("slug"):
-        raise HTTPException(status_code=404, detail=_scrub_public(f"Repository {repo!r} is not registered."))
     res = _repos.merge_pr(
         str(entry["slug"]), pr_number, expected_head_sha=str(sha_raw).lower(), method=method,
         tenant=tenant, card_id=card_id, actor="human", **flags,

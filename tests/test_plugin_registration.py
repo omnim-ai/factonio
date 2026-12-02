@@ -98,11 +98,12 @@ class TestPluginRegistration(unittest.TestCase):
             self.assertEqual(registered, set(manifest.provides_hooks))
             self.assertEqual(set(manifest.provides_hooks), {"on_kanban_dispatch_tick", "kanban_task_blocked",
                                                             "kanban_task_completed", "on_kanban_worker_exited",
-                                                            "pre_tool_call"})
+                                                            "pre_tool_call", "post_approval_response"})
             # 4b. The merge/publish policy gate is live: other tools pass, an unapproved `ask` merge is vetoed.
             self.assertEqual(mgr.invoke_hook("pre_tool_call", tool_name="terminal", args={}), [])
             vetoes = mgr.invoke_hook("pre_tool_call", tool_name="factonio_merge_pr", args={"repo": "acme/x"})
             self.assertEqual([v["action"] for v in vetoes], ["block"])
+            self.assertEqual(mgr.invoke_hook("post_approval_response", pattern_key="plugin_rule:x", choice="once"), [])
             self.assertIn("factonio:retro", mgr._automation_blueprints)
             self.assertIn("factonio:harness-audit", mgr._automation_blueprints)
 
@@ -173,7 +174,7 @@ class TestManifestGlossaryLabels(unittest.TestCase):
         manifest = self._manifest()
         self.assertEqual(manifest["provides_hooks"], ["on_kanban_dispatch_tick", "kanban_task_blocked",
                                                       "kanban_task_completed", "on_kanban_worker_exited",
-                                                      "pre_tool_call"])
+                                                      "pre_tool_call", "post_approval_response"])
         self.assertEqual(len(manifest["provides_tools"]), 17)
         self.assertEqual(len(set(manifest["provides_tools"])), 17)
         for tool in ("factonio_start", "factonio_spawn_implement", "factonio_spawn_verify", "factonio_merge_pr",

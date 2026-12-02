@@ -41,6 +41,7 @@ provides_hooks:
   - kanban_task_completed
   - on_kanban_worker_exited
   - pre_tool_call
+  - post_approval_response
 config_schema:
   repos_root:
     type: str

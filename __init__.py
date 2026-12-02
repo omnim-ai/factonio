@@ -8,7 +8,7 @@ from typing import Any
 
 from .commands import register_cli
 from .config import AUX_TASK_SPECS, PLUGIN_ID, is_worker_profile
-from .agent_tools import make_pre_tool_call_hook, register_tools
+from .agent_tools import make_pre_tool_call_hook, post_approval_response, register_tools
 from .arena import add_evaluate_listener, add_spawn_listener
 from .summaries import set_plugin_llm
 from .summary_hooks import (
@@ -250,6 +250,7 @@ def register(ctx: Any) -> None:
     _register_prompt_section(ctx)
     register_tools(ctx)
     ctx.register_hook("pre_tool_call", make_pre_tool_call_hook(ctx))
+    ctx.register_hook("post_approval_response", post_approval_response)
     register_cli(ctx, PLUGIN_DIR)
     _register_watchdog(ctx)
     _register_summary_hooks(ctx)

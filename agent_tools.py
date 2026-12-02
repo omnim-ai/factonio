@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import secrets
 import threading
 import time
 from dataclasses import dataclass
@@ -60,7 +62,7 @@ from .repos import (
     update_repo,
 )
 from .trail import log_decision
-from .validators import is_full_sha
+from .validators import is_full_sha, validate_default_branch
 
 
 def _json_ok(payload: dict[str, Any]) -> str:
@@ -798,7 +800,7 @@ _PR_GATE_TOOL = ToolSpec(
 )
 
 
-# --- merge_policy / publish_policy "ask": pre_tool_call gate and one-shot escalation tokens -------------------
+# --- merge_policy / publish_policy "ask": pre_tool_call gate and post-consent one-shot authorizations ----------
 
 POLICY_GATED_TOOLS: tuple[str, ...] = ("factonio_merge_pr", "factonio_publish_pr")
 ESCALATION_TTL_SECONDS = 600.0
@@ -815,8 +817,15 @@ _OWNER_SURFACE = {
 _UNATTENDED_PLATFORMS = frozenset({"webhook", "msgraph_webhook", "api_server"})
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 
-# (tool_name, registered slug, target (PR number or branch), lowercased head SHA, merge method or PR title)
-EscalationKey = tuple[str, str, str, str, str]
+# Every effect-bearing input of one gated call, normalized identically in the hook and the handler:
+# merge:   (tool, slug, pr_number, head_sha, method, delete_branch, allow_patch_continuity, allow_stacked_merge, fetch)
+# publish: (tool, slug, branch, head_sha, base_branch, title, body, draft, remote)
+EscalationKey = tuple[Any, ...]
+_MERGE_FLAGS: tuple[tuple[str, bool], ...] = (
+    ("delete_branch", True), ("allow_patch_continuity", False), ("allow_stacked_merge", False), ("fetch", False),
+)
+_APPROVING_CHOICES = frozenset({"once", "session", "always"})
+_MAX_PENDING_ESCALATIONS = 32
 
 
 def decide_policy_gate(
@@ -870,59 +879,122 @@ def _exact_line(value: Any) -> Optional[str]:
     return None if any(ord(ch) < 32 or ord(ch) == 0x7F for ch in value) else value
 
 
-def _escalation_target(tool_name: str, entry: dict[str, Any], args: dict[str, Any]) -> Optional[tuple[str, str]]:
-    """``(target, method_or_title)`` bound into the escalation key; raises ``ValueError`` on invalid input."""
-    if tool_name == "factonio_merge_pr":
-        number = _strict_int(args.get("pr_number"), "pr_number")
-        if number is None:
-            return None
-        return str(number), resolve_merge_method(repo_slug=str(entry["slug"]), repo=entry, override=args.get("method"))
-    branch, title = _exact_line(args.get("branch")), _exact_line(args.get("title"))
-    return (branch, title) if branch and title else None
+def _strict_flag(args: dict[str, Any], name: str, default: bool) -> bool:
+    """A boolean argument (``default`` only when absent); any non-boolean, ``null`` included, raises."""
+    if name not in args:
+        return default
+    value = args[name]
+    if not isinstance(value, bool):
+        raise ValueError(f"{name} must be a boolean")
+    return value
+
+
+def _merge_binding(entry: dict[str, Any], args: dict[str, Any]) -> Optional[tuple[Any, ...]]:
+    number = _strict_int(args.get("pr_number"), "pr_number")
+    if number is None:
+        return None
+    method = resolve_merge_method(repo_slug=str(entry["slug"]), repo=entry, override=args.get("method"))
+    return (str(number), method, *(_strict_flag(args, name, default) for name, default in _MERGE_FLAGS))
+
+
+def _publish_base(entry: dict[str, Any], args: dict[str, Any]) -> Optional[str]:
+    """The base branch ``publish_pr`` targets: the explicit ``base_branch`` or the registered default branch."""
+    if args.get("base_branch") is None:
+        return validate_default_branch(str(entry.get("default_branch") or "main"))
+    return _exact_line(args.get("base_branch"))
+
+
+def _publish_binding(entry: dict[str, Any], args: dict[str, Any]) -> Optional[tuple[Any, ...]]:
+    """``body_file`` is refused under ``ask``: its content could change between approval and the push."""
+    body = args.get("body")
+    if args.get("body_file") is not None or not isinstance(body, (str, type(None))):
+        return None
+    branch, title, base = _exact_line(args.get("branch")), _exact_line(args.get("title")), _publish_base(entry, args)
+    remote = _exact_line(args["remote"]) if "remote" in args else "origin"
+    if not (branch and title and base and remote):
+        return None
+    return (branch, base, title, body or "", _strict_flag(args, "draft", False), remote)
 
 
 def escalation_key(tool_name: str, args: Any) -> Optional[EscalationKey]:
-    """Canonical binding of a gated call, shared by the hook and the handler; ``None`` (fail closed) when any
-    binding input is missing or invalid: unregistered repo, non-full ``expected_head_sha``, bad PR number,
-    branch, title or merge method."""
+    """Canonical binding of every effect-bearing input of a gated call, shared by the hook and the handler;
+    ``None`` (fail closed) when any input is missing or invalid: unregistered repo, non-full ``expected_head_sha``,
+    bad PR number, merge method or non-boolean flag (merge), or a bad branch, title, base, body, remote, draft or
+    any ``body_file`` (publish)."""
     if tool_name not in POLICY_GATED_TOOLS or not isinstance(args, dict):
         return None
     entry = _registered_entry(args.get("repo"))
     sha = args.get("expected_head_sha")
     if entry is None or not is_full_sha(sha):
         return None
+    binding = _merge_binding if tool_name == "factonio_merge_pr" else _publish_binding
     try:
-        bound = _escalation_target(tool_name, entry, args)
+        bound = binding(entry, args)
     except (TypeError, ValueError):
         return None
     if bound is None:
         return None
-    return (tool_name, str(entry["slug"]), bound[0], str(sha).lower(), bound[1])
+    return (tool_name, str(entry["slug"]), bound[0], str(sha).lower(), *bound[1:])
 
 
-class EscalationTokens:
-    """Lock-protected, TTL-bounded, one-shot tokens minted by the ``pre_tool_call`` hook for an approved call."""
+def escalation_rule_key(key: EscalationKey) -> str:
+    """Per-invocation Hermes ``rule_key``: ``<tool>:<slug>:<target>@<sha>:<action digest>:<nonce>``.
 
-    def __init__(self, ttl: float = ESCALATION_TTL_SECONDS, clock: Callable[[], float] = time.monotonic) -> None:
-        self._ttl = ttl
-        self._clock = clock
-        self._lock = threading.Lock()
-        self._expiry: dict[EscalationKey, float] = {}
-
-    def mint(self, key: EscalationKey) -> None:
-        with self._lock:
-            now = self._clock()
-            self._expiry = {k: t for k, t in self._expiry.items() if t > now}
-            self._expiry[key] = now + self._ttl
-
-    def consume(self, key: EscalationKey) -> bool:
-        """``True`` exactly once per mint, and only before the token expires."""
-        with self._lock:
-            expiry = self._expiry.pop(key, None)
-            return expiry is not None and expiry > self._clock()
+    The SHA-256 digest binds every call parameter and the fresh nonce makes each prompt unique, so a ``session``
+    or ``always`` answer can never be replayed from Hermes's approval cache for a later call.
+    """
+    digest = hashlib.sha256(json.dumps(list(key), separators=(",", ":")).encode("utf-8")).hexdigest()[:16]
+    return f"{key[0]}:{key[1]}:{key[2]}@{key[3]}:{digest}:{secrets.token_hex(12)}"
 
 
-ESCALATION_TOKENS = EscalationTokens()
+# Pending prompts are NEVER authorizing; only `post_approval_response` with a human approval arms a one-shot
+# entry in `_AUTHORIZED_ESCALATIONS`, which only `require_policy_clearance` consumes.
+_ESCALATION_LOCK = threading.Lock()
+_PENDING_ESCALATIONS: dict[str, tuple[EscalationKey, float]] = {}
+_AUTHORIZED_ESCALATIONS: list[tuple[EscalationKey, float]] = []
+
+
+def _clock() -> float:
+    return time.monotonic()
+
+
+def _register_pending_escalation(pattern_key: str, key: EscalationKey) -> None:
+    with _ESCALATION_LOCK:
+        now = _clock()
+        for stale in [k for k, (_, expires_at) in _PENDING_ESCALATIONS.items() if now > expires_at]:
+            del _PENDING_ESCALATIONS[stale]
+        while len(_PENDING_ESCALATIONS) >= _MAX_PENDING_ESCALATIONS:
+            del _PENDING_ESCALATIONS[next(iter(_PENDING_ESCALATIONS))]
+        _PENDING_ESCALATIONS[pattern_key] = (key, now + ESCALATION_TTL_SECONDS)
+
+
+def post_approval_response(*, pattern_key: Any = "", choice: Any = "", decided_by: Any = "", **_: Any) -> None:
+    """``post_approval_response`` hook: resolve a pending escalation at most once, arming a one-shot authorization
+    only for an unexpired human ``once`` / ``session`` / ``always`` answer (never an ``aux_llm`` decision); deny,
+    timeout, cancellation, notify failure and every other outcome discard it."""
+    if not isinstance(pattern_key, str) or pattern_key not in _PENDING_ESCALATIONS:
+        return
+    with _ESCALATION_LOCK:
+        pending = _PENDING_ESCALATIONS.pop(pattern_key, None)
+        if pending is None:
+            return
+        now = _clock()
+        human = str(decided_by or "").strip().lower() != "aux_llm"
+        if isinstance(choice, str) and choice in _APPROVING_CHOICES and human and now <= pending[1]:
+            _AUTHORIZED_ESCALATIONS[:] = [e for e in _AUTHORIZED_ESCALATIONS if now <= e[1]]
+            _AUTHORIZED_ESCALATIONS.append(pending)
+
+
+def consume_authorized_escalation(key: EscalationKey) -> bool:
+    """``True`` exactly once per human-approved escalation of ``key``, and only before it expires."""
+    with _ESCALATION_LOCK:
+        now = _clock()
+        _AUTHORIZED_ESCALATIONS[:] = [e for e in _AUTHORIZED_ESCALATIONS if now <= e[1]]
+        for entry in _AUTHORIZED_ESCALATIONS:
+            if entry[0] == key:
+                _AUTHORIZED_ESCALATIONS.remove(entry)
+                return True
+    return False
 
 
 def _approvals_off() -> bool:
@@ -978,21 +1050,22 @@ def _interactive_human() -> bool:
         return False
 
 
-def _approval_message(key: EscalationKey, args: dict[str, Any]) -> str:
-    tool_name, slug, target, sha, detail = key
-    if tool_name == "factonio_merge_pr":
-        flags = ", ".join(f"{k}={bool(args.get(k, d))}" for k, d in (
-            ("delete_branch", True), ("allow_patch_continuity", False), ("allow_stacked_merge", False)))
-        return f"Merge PR #{target} in {slug} at head {sha} with method {detail} ({flags}); merge_policy is ask."
-    base = args.get("base_branch") or "the Repository default branch"
-    return (f"Publish branch {target} of {slug} at head {sha} as a PR to {base} titled {detail!r} "
-            f"(draft={bool(args.get('draft', False))}); publish_policy is ask.")
+def _approval_message(key: EscalationKey) -> str:
+    """The prompt shows exactly what the escalation key binds."""
+    if key[0] == "factonio_merge_pr":
+        _, slug, target, sha, method, *flags = key
+        shown = ", ".join(f"{name}={value}" for (name, _), value in zip(_MERGE_FLAGS, flags, strict=True))
+        return f"Merge PR #{target} in {slug} at head {sha} with method {method} ({shown}); merge_policy is ask."
+    _, slug, branch, sha, base, title, body, draft, remote = key
+    return (f"Publish branch {branch} of {slug} at head {sha} to remote {remote} as a PR to base_branch {base} "
+            f"titled {title!r} (draft={draft}, body: {len(body)} chars); publish_policy is ask.")
 
 
 def policy_gate_directive(ctx: Any, tool_name: str, args: Any) -> Optional[dict[str, Any]]:
     """``pre_tool_call`` directive for ``factonio_merge_pr`` / ``factonio_publish_pr`` (``None`` for every other
     tool or an explicit ``auto`` policy): ``block`` in workers and whenever no human can approve an ``ask`` call,
-    else ``approve`` with a freshly minted one-shot escalation token bound to the exact call."""
+    else ``approve`` with a per-invocation ``rule_key`` and a NON-authorizing pending escalation for the exact call
+    (only a human approval seen by ``post_approval_response`` arms it)."""
     if tool_name not in POLICY_GATED_TOOLS:
         return None
     surface, field = _OWNER_SURFACE[tool_name], _POLICY_FIELD[tool_name]
@@ -1014,13 +1087,11 @@ def policy_gate_directive(ctx: Any, tool_name: str, args: Any) -> Optional[dict[
     if key is None:
         return {"action": "block", "message": (
             f"BLOCKED: {tool_name} under {field}: ask needs a registered repo, a full 40/64-hex expected_head_sha "
-            "and a valid PR number and merge method (merge) or single-line branch and title (publish).")}
-    # shortcut: the token is minted before the human answers, so a denied prompt leaves it live for the TTL; only an
-    # in-process caller bypassing tool dispatch could use it (every agent call re-enters this hook and the prompt).
-    # Upgrade by revoking it from a `post_approval_response` hook if Hermes exposes the decision to plugins.
-    ESCALATION_TOKENS.mint(key)
-    return {"action": "approve", "message": _approval_message(key, args),
-            "rule_key": f"{tool_name}:{key[1]}:{key[2]}@{key[3]}"}
+            "and a valid PR number, merge method and boolean flags (merge) or single-line branch, title, base_branch "
+            "and remote, a boolean draft and an inline body instead of body_file (publish).")}
+    rule_key = escalation_rule_key(key)
+    _register_pending_escalation(f"plugin_rule:{rule_key}", key)
+    return {"action": "approve", "message": _approval_message(key), "rule_key": rule_key}
 
 
 def make_pre_tool_call_hook(ctx: Any) -> Callable[..., Optional[dict[str, Any]]]:
@@ -1039,8 +1110,8 @@ def make_pre_tool_call_hook(ctx: Any) -> Callable[..., Optional[dict[str, Any]]]
 
 def require_policy_clearance(tool_name: str, args: dict[str, Any]) -> None:
     """Handler-side guard, before any ``git`` / ``gh`` call: refuse workers, and under an ``ask`` policy consume the
-    matching one-shot escalation token minted by the approved ``pre_tool_call`` (missing, expired, reused or
-    mismatched tokens fail closed)."""
+    one-shot authorization a human approval armed for exactly this call (missing, denied, expired, reused or
+    mismatched authorizations fail closed)."""
     surface = _OWNER_SURFACE[tool_name]
     if is_worker_profile():
         raise PermissionError(f"{tool_name} is owner-only and refused in the factonio worker profile and Kanban "
@@ -1048,10 +1119,11 @@ def require_policy_clearance(tool_name: str, args: dict[str, Any]) -> None:
     if effective_tool_policy(tool_name, args.get("repo")) == "auto":
         return
     key = escalation_key(tool_name, args)
-    if key is None or not ESCALATION_TOKENS.consume(key):
+    if key is None or not consume_authorized_escalation(key):
         raise PermissionError(
             f"{tool_name} refused: {_POLICY_FIELD[tool_name]} is ask and no matching human approval was granted "
-            f"for this exact repo, target, head SHA and method/title (approvals are one-shot and expire after "
+            f"for this exact call (repo, target, head SHA and every method/title/flag argument; approvals are one-shot "
+            f"and expire after "
             f"{int(ESCALATION_TTL_SECONDS)}s). The owner runs {surface}."
         )
 

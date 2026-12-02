@@ -422,6 +422,10 @@ class TestMergePrRoute(unittest.TestCase):
                     with self.subTest(bad=bad):
                         self.assertEqual(post(url, json=bad).status_code, 422)
                 self.assertEqual(post(url, json={**good, "repo": "nope/missing"}).status_code, 404)
+                no_sha = {k: v for k, v in good.items() if k != "expected_head_sha"}
+                self.assertEqual(post(url, json={**no_sha, "repo": "nope/missing"}).status_code, 404)
+                self.assertEqual(post(url, json=no_sha).status_code, 422)
+                self.assertEqual(post(url, json={**good, "expected_head_sha": "  "}).status_code, 422)
                 self.assertEqual(gh.calls, [])
                 drift = post(url, json={**good, "expected_head_sha": "b" * 40})
                 self.assertEqual((drift.status_code, drift.json()["detail"]["refused"]), (409, True))
