@@ -966,7 +966,6 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
   .fc-vf-cell + .fc-vf-cell { border-left: 0; border-top: 1px solid var(--ui-stroke-tertiary); }
   .fc-vf-cell-k { margin-right: auto; }
   .fc-vf-cell-m { padding-left: 0; justify-content: flex-end; }
-  .fc-sb-detail[data-stage="code"]::after, .fc-sb-detail[data-stage="behavior"]::after { left: 20px; }
 }
 /* the Deterministic Gate breakdown inside its detail popover */
 .fc-vf-ck-detail { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
@@ -1023,6 +1022,9 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 .fc-sb-detail::after { content: ""; position: absolute; top: -5px; left: 20px; width: 8px; height: 8px; box-sizing: border-box; transform: rotate(45deg); background: var(--fc-detail-bg); border-left: 1px solid var(--fc-detail-edge); border-top: 1px solid var(--fc-detail-edge); clip-path: polygon(0 0, 100% 0, 100% 25%, 25% 100%, 0 100%); pointer-events: none; }
 .fc-sb-detail[data-stage="code"]::after { left: calc(25% - 4px); }
 .fc-sb-detail[data-stage="behavior"]::after { left: calc(75% - 4px); }
+@container fc-sb (max-width: 265px) {
+  .fc-sb-detail[data-stage="code"]::after, .fc-sb-detail[data-stage="behavior"]::after { left: 20px; }
+}
 .fc-sb-detail-h { display: flex; align-items: center; gap: 6px; min-width: 0; }
 .fc-sb-detail-t { flex: 1; min-width: 0; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .fc-sb-detail-h > .fc-sb-iconbtn { width: 20px; height: 20px; color: var(--ui-text-tertiary); }

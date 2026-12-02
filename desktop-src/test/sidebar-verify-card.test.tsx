@@ -169,11 +169,18 @@ function rule(selector: string): string {
   return bodies.join(' ')
 }
 
-/** The body of one `@container fc-sb (max-width: Npx)` block. */
+/** Every `@container fc-sb (max-width: Npx)` block, in stylesheet order, with its offset. */
+function containers(px: number): { at: number; body: string }[] {
+  const head = `@container fc-sb (max-width: ${px}px) {`
+  const blocks: { at: number; body: string }[] = []
+  for (let at = CSS.indexOf(head); at >= 0; at = CSS.indexOf(head, at + 1)) blocks.push({ at, body: CSS.slice(at, CSS.indexOf('\n}', at)) })
+  if (blocks.length === 0) throw new Error(`missing container ${px}px`)
+  return blocks
+}
+
+/** The joined bodies of the `@container fc-sb (max-width: Npx)` blocks. */
 function container(px: number): string {
-  const start = CSS.indexOf(`@container fc-sb (max-width: ${px}px) {`)
-  if (start < 0) throw new Error(`missing container ${px}px`)
-  return CSS.slice(start, CSS.indexOf('\n}', start))
+  return containers(px).map(b => b.body).join('\n')
 }
 
 describe('spine geometry and Verify styles', () => {
@@ -218,6 +225,23 @@ describe('spine geometry and Verify styles', () => {
     expect(narrow).toContain('.fc-vf-cell + .fc-vf-cell { border-left: 0; border-top: 1px solid var(--ui-stroke-tertiary); }')
     expect(narrow).toContain('.fc-sb-detail[data-stage="code"]::after, .fc-sb-detail[data-stage="behavior"]::after { left: 20px; }')
     expect(container(300)).toContain('.fc-vf-checks > .fc-vf-btn { flex-wrap: wrap;')
+  })
+
+  test('the narrow left-aligned caret override follows the equally specific desktop caret rules', () => {
+    const narrowCaret = '.fc-sb-detail[data-stage="code"]::after, .fc-sb-detail[data-stage="behavior"]::after { left: 20px; }'
+    const overrides = containers(265).filter(b => b.body.includes(narrowCaret))
+    expect(overrides).toHaveLength(1)
+    const desktop = [
+      '.fc-sb-detail[data-stage="code"]::after { left: calc(25% - 4px); }',
+      '.fc-sb-detail[data-stage="behavior"]::after { left: calc(75% - 4px); }',
+    ].map(decl => {
+      const at = CSS.indexOf(decl)
+      expect(at).toBeGreaterThanOrEqual(0)
+      expect(CSS.indexOf(decl, at + 1)).toBe(-1)
+      return at
+    })
+    // Same specificity, so source order decides: the container override must come last to win.
+    for (const at of desktop) expect(overrides[0]?.at ?? -1).toBeGreaterThan(at)
   })
 
   test('host tokens only: no literal colors anywhere in the stylesheet', () => {
