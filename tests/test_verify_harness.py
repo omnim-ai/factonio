@@ -2,7 +2,7 @@
 
 Detection, bootstrap, discover/check/hooks, the read-only drift audit, CLI/tool/blueprint surfaces, Black-Box and
 Implementation contract injection, the `harness/` facade, and a fast dogfood check of this repository's committed
-harness. Gate loosening, schema migration, `formal_spec` drift, CQS, proofs, `visual_diff` and frozen baselines
+harness. Gate loosening, schema migration, `formal_spec` drift, read-only probes, proofs, `visual_diff` and frozen baselines
 live in `tests/test_harness_gates_and_baselines.py`; shared fixtures live in `tests/_harness_fixtures.py`.
 """
 
@@ -963,10 +963,10 @@ class TestRepoDogfoodHarness(unittest.TestCase):
         self.assertEqual(hooks["architecture-invariants"],
                          {"name": "architecture-invariants", "kind": "architecture",
                           "command": "python3 -m unittest tests/test_architecture_invariants.py -v", "optional": False})
-        cqs = {f["id"]: f for f in manifest["feature_map"]}["cli-readonly"]
-        self.assertIs(cqs["read_only"], True)
+        probe = {f["id"]: f for f in manifest["feature_map"]}["cli-readonly"]
+        self.assertIs(probe["read_only"], True)
         for needle in ("status --json", "harness audit . --base HEAD --json", "trail --recall --repo omnim-ai/factonio --json"):
-            self.assertEqual(sum(needle in c and 'HERMES_HOME="$d"' in c and "mktemp -d" in c for c in cqs["commands"]), 1,
+            self.assertEqual(sum(needle in c and 'HERMES_HOME="$d"' in c and "mktemp -d" in c for c in probe["commands"]), 1,
                              needle)
         md = (PLUGIN_ROOT / ".factonio" / "verify.md").read_text(encoding="utf-8")
         self.assertIn("schema_version 2", md)
@@ -1518,7 +1518,7 @@ class TestImplementationVerificationContract(unittest.TestCase):
                 "- Formal spec `consensus-formal` covers `svc/*.py`, `api/server.py`; model "
                 "`.factonio/formal/model.qnt`; trace config `.factonio/formal/trace.json`",
                 "- Formal models: `.factonio/formal/extra.tla`",
-                "hermes factonio harness check . --run-doctor --run-hooks --run-cqs --json",
+                "hermes factonio harness check . --run-doctor --run-hooks --run-read-only-probes --json",
                 "hermes factonio harness audit . --json",
             ):
                 self.assertIn(needle, contract)
@@ -1948,7 +1948,7 @@ class TestNonStringFormalSpecNames(unittest.TestCase):
 
 # -- `harness/` package: facade parity, call-time seam resolution and alternate package roots ----------
 
-SUBMODULES = ("schema", "markdown", "runtime", "detect", "cqs", "loosening", "check", "mechanical_checks", "mechanical_verify", "prove",
+SUBMODULES = ("schema", "markdown", "runtime", "detect", "read_only_probes", "loosening", "check", "mechanical_checks", "mechanical_verify", "prove",
               "audit", "approval")
 
 
@@ -1961,7 +1961,7 @@ PUBLIC = (
     "VISUAL_META_KEYS", "audit_harness", "bootstrap_verify_harness", "check_formal_specs_at_commit", "check_harness",
     "classify_harness_drift", "detect_harness_gate_loosening", "detect_repo_profile", "discover_harness",
     "effective_hooks_and_phases", "glob_matches", "prove_probe_sensitivity", "prove_red_before_green",
-    "render_verify_md", "resolve_holdout_scope", "resolve_parallel_hooks", "run_mechanical_checks", "run_cqs_checks",
+    "render_verify_md", "resolve_holdout_scope", "resolve_parallel_hooks", "run_mechanical_checks", "run_read_only_probes",
     "run_harness_hooks", "run_mechanical_verify_local", "show_harness", "split_sections", "summarize_harness_readonly",
     "summarize_hook_results", "validate_hooks", "validate_sensitivity_probes",
     "verify_formal_trace", "DEFAULT_SETUP_TIMEOUT", "MAX_SETUP_TIMEOUT", "normalize_setup_receipt",
@@ -1977,7 +1977,7 @@ LEGACY_PRIVATE = {
     "_any_match": ("schema", "any_match"), "_changed_files": ("runtime", "changed_files"),
     "_committed_blob_mismatches": ("loosening", "committed_blob_mismatches"),
     "_concrete_prefix_match": ("schema", "concrete_prefix_match"),
-    "_could_prefix_match": ("schema", "could_prefix_match"), "_cqs_repo_files": ("cqs", "cqs_repo_files"),
+    "_could_prefix_match": ("schema", "could_prefix_match"), "_read_only_probe_files": ("read_only_probes", "read_only_probe_files"),
     "_feature_map_errors": ("schema", "feature_map_errors"),
     "_frozen_baseline_changes": ("loosening", "frozen_baseline_changes"),
     "_git_blob_oid": ("loosening", "git_blob_oid"), "_git_ro": ("runtime", "git_ro_default"),
@@ -1987,7 +1987,7 @@ LEGACY_PRIVATE = {
     "_mutation_loosening": ("loosening", "mutation_loosening"), "_parse_md_hooks": ("markdown", "parse_md_hooks"),
     "_phases_for": ("detect", "phases_for"), "_remove_temp_dir": ("mechanical_checks", "remove_temp_dir"),
     "_run_command": ("runtime", "run_command_default"), "_run_doctor": ("runtime", "run_doctor_default"),
-    "_snapshot_cqs_state": ("cqs", "snapshot_cqs_state"), "_snapshot_tree": ("runtime", "snapshot_tree"),
+    "_snapshot_probe_state": ("read_only_probes", "snapshot_probe_state"), "_snapshot_tree": ("runtime", "snapshot_tree"),
     "_toolchain_prober": ("prove", "toolchain_prober"), "_unchecked_gate": ("schema", "unchecked_gate"),
     "_visual_hook_loosening": ("loosening", "visual_hook_loosening"), "_walk_files": ("runtime", "walk_files"),
 }
@@ -2043,12 +2043,12 @@ class TestFacadeParity(unittest.TestCase):
 class TestSeamsResolveAtCallTime(unittest.TestCase):
     def test_git_ro_seam_reaches_every_submodule(self):
         from factonio import harness
-        from factonio.harness import cqs, runtime
+        from factonio.harness import read_only_probes, runtime
 
         sha = "a" * 40
         with mock.patch.object(harness, "_git_ro", return_value=_completed(sha)) as probe:
             self.assertEqual(runtime.head_commit(Path("/nonexistent")), sha)
-            self.assertEqual(cqs.cqs_repo_files(Path("/nonexistent"), True), ([sha], False))
+            self.assertEqual(read_only_probes.read_only_probe_files(Path("/nonexistent"), True), ([sha], False))
         self.assertEqual(probe.call_count, 2)
 
     def test_run_command_seam_reaches_run_doctor(self):
@@ -2062,15 +2062,15 @@ class TestSeamsResolveAtCallTime(unittest.TestCase):
 
     def test_max_live_scan_and_shutil_seams(self):
         from factonio import harness
-        from factonio.harness import cqs, runtime
+        from factonio.harness import read_only_probes, runtime
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             for name in ("a.txt", "b.txt", "c.txt"):
                 (root / name).write_text("x", encoding="utf-8")
-            self.assertEqual(cqs.watched_files(root, ["*.txt"]), ({"a.txt", "b.txt", "c.txt"}, False))
+            self.assertEqual(read_only_probes.watched_files(root, ["*.txt"]), ({"a.txt", "b.txt", "c.txt"}, False))
             with mock.patch.object(harness, "_MAX_LIVE_SCAN", 1):
-                self.assertTrue(cqs.watched_files(root, ["*.txt"])[1])
+                self.assertTrue(read_only_probes.watched_files(root, ["*.txt"])[1])
             (root / "d").mkdir()
             fake_shutil = types.SimpleNamespace(rmtree=mock.Mock())
             with mock.patch.object(harness, "shutil", fake_shutil):

@@ -1286,7 +1286,7 @@ def _harness_check(repo: str, args: dict[str, Any]) -> dict[str, Any]:
         run_doctor=bool(args.get("run_doctor", False)),
         run_hooks=bool(args.get("run_hooks", False)),
         base_ref=args.get("base_ref") or None,
-        run_cqs=bool(args.get("run_cqs", False)),
+        run_read_only_probes=bool(args.get("run_read_only_probes", False)),
         parallel_hooks=bool(args.get("parallel_hooks", False)),
     )
 
@@ -1352,19 +1352,19 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
         "schema v1 / `invariant` hooks fail closed with a migration error). action=init auto-detects "
         "stack/routes/CLI and writes it (refuses to overwrite unless force; dry_run previews; prove runs Doctor, "
         "required hooks, every formal_spec mutation_proof and an evidence-survival probe and fails closed with "
-        "rollback, and is refused with model-supplied hooks or sensitivity_probes); check validates it (optionally running Doctor commands, hooks and run_cqs read-only feature "
-        "checks) and fails on removed/downgraded gates vs base_ref (default HEAD) and on stale, dead-cover or "
+        "rollback, and is refused with model-supplied hooks or sensitivity_probes); check validates it (optionally running Doctor commands, hooks and run_read_only_probes read-only feature "
+        "probes) and fails on removed/downgraded gates vs base_ref (default HEAD) and on stale, dead-cover or "
         "unresolved required `formal_spec` hooks; show returns it; audit reports read-only drift (uncovered "
         "changed files, stale features, new/removed routes and CLI commands, orphaned globs, gate_loosening, "
         "stale_formal_specs, visual_baseline_changes for tampered frozen `visual_diff` baselines) with a "
         "drift_classification (clean, doc_drift, harness_gap, product_regression); verify-trace validates a "
         "schema-v1 JSONL boundary trace (trace_path) against a formal trace config (config_path) and replays it "
         "with pinned Quint `--backend typescript` in a temp dir; run-mechanical-checks runs the zero-LLM "
-        "Mechanical Checks Repository checks (check with Doctor, hooks, CQS, formal specs and gate loosening; nothing in the "
+        "Mechanical Checks Repository checks (check with Doctor, hooks, read-only probes, formal specs and gate loosening; nothing in the "
         "optional holdout_dir is ever executed, only listed read-only) and returns barrier-safe fast_path evidence "
         "(mechanical_checks_result, holdout_scenarios with opaque names, required_hooks, hook_results). Behavior Check "
         "Cards receive the Harness automatically. Every action that runs Repository commands (prove, run_doctor, "
-        "run_hooks, run_cqs, run-mechanical-checks) fails closed until the owner approves the exact command digest with "
+        "run_hooks, run_read_only_probes, run-mechanical-checks) fails closed until the owner approves the exact command digest with "
         "`hermes factonio harness approve <repo>`; prove-red / prove-sensitivity are owner CLI only "
         "(`hermes factonio harness prove-red|prove-sensitivity` via terminal)."
     ),
@@ -1449,7 +1449,7 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
                 "description": "check: run hooks concurrently in a bounded pool (report keeps manifest order); "
                 "also FACTONIO_PARALLEL_HOOKS=1.",
             },
-            "run_cqs": {
+            "run_read_only_probes": {
                 "type": "boolean",
                 "default": False,
                 "description": "check: run every read_only feature command twice; fail on any Repository/index "

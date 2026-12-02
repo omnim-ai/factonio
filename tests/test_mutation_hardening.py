@@ -1037,7 +1037,7 @@ class TestStrictMechanicalChecksFlagHardening(unittest.TestCase):
         from factonio.vocabulary import MECHANICAL_CHECK_BOOL_FLAGS, LEGACY_MECHANICAL_CHECK_BOOL_FLAGS, mechanical_check_failed_flags
 
         self.assertEqual(MECHANICAL_CHECK_BOOL_FLAGS, frozenset({
-            "ran", "ok", "harness_valid", "doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync"}))
+            "ran", "ok", "harness_valid", "doctor_ok", "hooks_ok", "read_only_probes_ok", "formal_specs_in_sync"}))
         self.assertEqual(LEGACY_MECHANICAL_CHECK_BOOL_FLAGS, frozenset({"repo_clean"}))
         self.assertEqual(mechanical_check_failed_flags({flag: True for flag in MECHANICAL_CHECK_BOOL_FLAGS | LEGACY_MECHANICAL_CHECK_BOOL_FLAGS}),
                          [])
@@ -1057,7 +1057,7 @@ class TestStrictMechanicalChecksFlagHardening(unittest.TestCase):
 
         self.assertTrue(valid_mechanical_checks_receipt({**GOOD_RECEIPT, "scripts_passed": 0, "custom_ok": True}))
         for value in self.MALFORMED:
-            for flag in ("cqs_ok", "doctor_ok", "hooks_ok", "formal_specs_in_sync", "scripts_ok", "repo_clean",
+            for flag in ("read_only_probes_ok", "doctor_ok", "hooks_ok", "formal_specs_in_sync", "scripts_ok", "repo_clean",
                          "harness_valid", "executable_holdouts_ok", "custom_ok", "ran", "ok"):
                 self.assertFalse(valid_mechanical_checks_receipt({**GOOD_RECEIPT, flag: value}), (flag, value))
         self.assertFalse(valid_mechanical_checks_receipt({**GOOD_RECEIPT, "note": None}))
@@ -1068,15 +1068,15 @@ class TestStrictMechanicalChecksFlagHardening(unittest.TestCase):
 
         good = {**GOOD_RECEIPT, **dict.fromkeys(MECHANICAL_CHECKS_FLAGS, True)}
         self.assertEqual(_mechanical_checks_reasons({**good, "scripts_passed": 0}), [])
-        self.assertEqual(_mechanical_checks_reasons({**good, "cqs_ok": 1, "repo_clean": "yes", "note": None}),
-                         ["Mechanical Checks sub-check(s) failed: cqs_ok, note, repo_clean"])
+        self.assertEqual(_mechanical_checks_reasons({**good, "read_only_probes_ok": 1, "repo_clean": "yes", "note": None}),
+                         ["Mechanical Checks sub-check(s) failed: note, read_only_probes_ok, repo_clean"])
         self.assertEqual(_mechanical_checks_reasons({**good, "scripts_ok": False, "count": False}),
                          ["Mechanical Checks sub-check(s) failed: count, scripts_ok"])
         for flag in MECHANICAL_CHECKS_FLAGS[2:]:  # a missing canonical flag fails closed, never passes by absence
             self.assertEqual(_mechanical_checks_reasons({k: v for k, v in good.items() if k != flag}),
                              [f"Mechanical Checks sub-check(s) failed: {flag}"], flag)
-        self.assertEqual(_mechanical_checks_reasons(GOOD_RECEIPT), ["Mechanical Checks sub-check(s) failed: cqs_ok, doctor_ok, "
-                                                          "formal_specs_in_sync, harness_valid, hooks_ok"])
+        self.assertEqual(_mechanical_checks_reasons(GOOD_RECEIPT), ["Mechanical Checks sub-check(s) failed: doctor_ok, "
+                                                          "formal_specs_in_sync, harness_valid, hooks_ok, read_only_probes_ok"])
         self.assertEqual(_mechanical_checks_reasons({**good, "ok": 1}), ["Mechanical Checks did not run cleanly"])
         self.assertEqual(_mechanical_checks_reasons([True]), ["Mechanical Checks have not run"])
 

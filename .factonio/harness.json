@@ -44,7 +44,7 @@
       "python3 tools/mutation_check.py --all --json",
       "python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --self-trace-panel --json",
       "python3 tools/formal_trace_check.py --config .factonio/formal/fast_path_trace.json --self-trace-fast-path --json",
-      "HERMES_HOME=\"$FACTONIO_VERIFY_HOME\" HERMES_KANBAN_DB=\"$FACTONIO_VERIFY_HOME/kanban.db\" hermes factonio harness check \"$PWD\" --run-doctor --run-hooks --run-cqs --json",
+      "HERMES_HOME=\"$FACTONIO_VERIFY_HOME\" HERMES_KANBAN_DB=\"$FACTONIO_VERIFY_HOME/kanban.db\" hermes factonio harness check \"$PWD\" --run-doctor --run-hooks --run-read-only-probes --json",
       "HERMES_HOME=\"$FACTONIO_VERIFY_HOME\" HERMES_KANBAN_DB=\"$FACTONIO_VERIFY_HOME/kanban.db\" hermes factonio harness audit \"$PWD\" --json",
       "HERMES_HOME=\"$FACTONIO_VERIFY_HOME\" HERMES_KANBAN_DB=\"$FACTONIO_VERIFY_HOME/kanban.db\" hermes factonio --json models",
       "HERMES_HOME=\"$FACTONIO_VERIFY_HOME\" HERMES_KANBAN_DB=\"$FACTONIO_VERIFY_HOME/kanban.db\" hermes factonio --json list"
@@ -200,7 +200,7 @@
         "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_verify_harness tests.test_harness_gates_and_baselines tests.test_code_health_and_profiles tests.test_mutation_and_sensitivity tests.test_unified_trail_recording -v'"
       ],
       "scenarios": [
-        "`harness check --run-doctor --run-hooks --run-cqs --json` exits 0 with `valid: true` and catches gate loosening, dead globs, and malformed manifests.",
+        "`harness check --run-doctor --run-hooks --run-read-only-probes --json` exits 0 with `valid: true` and catches gate loosening, dead globs, and malformed manifests.",
         "`harness audit --json` is strictly read-only (no `.git/index` mutation), reports structural drift fail-closed, and treats `stale_features` as advisory.",
         "`harness run-mechanical-checks` runs only the deterministic Repository checks and never executes any file under the hidden scenario directory."
       ]
@@ -237,7 +237,7 @@
         "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; mkdir -p \"$d/plugins\" \"$d/tmp\" && ln -s \"$PWD\" \"$d/plugins/factonio\" && printf \"plugins:\\n  enabled: [factonio]\\n\" > \"$d/config.yaml\" && TMPDIR=\"$d/tmp\" HERMES_HOME=\"$d\" HERMES_KANBAN_DB=\"$d/kanban.db\" hermes factonio trail --recall --repo omnim-ai/factonio --json'"
       ],
       "scenarios": [
-        "`status --json`, `harness audit . --base HEAD --json`, and `trail --recall --repo omnim-ai/factonio --json` are pure CQS queries that never mutate the repo, git index, or tracked files."
+        "`status --json`, `harness audit . --base HEAD --json`, and `trail --recall --repo omnim-ai/factonio --json` are pure read-only queries that never mutate the repo, git index, or tracked files."
       ]
     },
     {

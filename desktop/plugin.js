@@ -1959,7 +1959,7 @@ function loosenFields(g, counts) {
 var MECHANICAL_CHECK_PHRASE = {
   harness_valid: "Harness manifest invalid",
   doctor: "Doctor failed",
-  cqs: "Code quality check failed",
+  read_only_probes: "Read-only probe failed",
   formal_specs_in_sync: "Formal specs out of sync",
   scripts: "Verification scripts failed",
   repo_clean: "Working tree changed during checks",
@@ -1967,14 +1967,22 @@ var MECHANICAL_CHECK_PHRASE = {
   other: "Non-hook Harness check failed"
 };
 var MECHANICAL_CHECK_ORDER = Object.keys(MECHANICAL_CHECK_PHRASE);
-var HARNESS_FLAGS = [["harness_valid", "harness_valid"], ["doctor_ok", "doctor"], ["cqs_ok", "cqs"], ["formal_specs_in_sync", "formal_specs_in_sync"]];
+var HARNESS_FLAGS = [["harness_valid", "harness_valid"], ["doctor_ok", "doctor"], ["read_only_probes_ok", "read_only_probes"], ["cqs_ok", "read_only_probes"], ["formal_specs_in_sync", "formal_specs_in_sync"]];
 var COMMON_FLAGS = [["scripts_ok", "scripts"], ["repo_clean", "repo_clean"]];
 var HARNESS_TOKENS = new Set(HARNESS_FLAGS.map(([, t]) => t));
-var MECHANICAL_CHECK_TOKEN_MAP = Object.fromEntries([...HARNESS_FLAGS, ...COMMON_FLAGS].flatMap(([f, t]) => [[f, t], [t, t]]));
+var LEGACY_TOKENS = [["cqs", "read_only_probes"]];
+var MECHANICAL_CHECK_TOKEN_MAP = Object.fromEntries([...[...HARNESS_FLAGS, ...COMMON_FLAGS].flatMap(([f, t]) => [[f, t], [t, t]]), ...LEGACY_TOKENS]);
 var KNOWN_FLAGS = new Set(["ran", "hooks_ok", ...[...HARNESS_FLAGS, ...COMMON_FLAGS].map(([f]) => f)]);
 var isMechanicalCheckFlag = (k) => KNOWN_FLAGS.has(k) || k.endsWith("_ok");
 var ordered = (found) => MECHANICAL_CHECK_ORDER.filter((t) => found.has(t));
-var wireToken = (v) => typeof v === "string" && Object.hasOwn(MECHANICAL_CHECK_PHRASE, v) ? v : "other";
+var LEGACY_TOKEN_MAP = Object.fromEntries(LEGACY_TOKENS);
+var wireToken = (v) => {
+  if (typeof v !== "string")
+    return "other";
+  if (Object.hasOwn(LEGACY_TOKEN_MAP, v))
+    return LEGACY_TOKEN_MAP[v];
+  return Object.hasOwn(MECHANICAL_CHECK_PHRASE, v) ? v : "other";
+};
 function subCheckToken(v, harnessPresent) {
   const t = typeof v === "string" && Object.hasOwn(MECHANICAL_CHECK_TOKEN_MAP, v) ? MECHANICAL_CHECK_TOKEN_MAP[v] : "other";
   return HARNESS_TOKENS.has(t) && !harnessPresent ? "other" : t;

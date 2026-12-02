@@ -113,9 +113,9 @@ describe('resolveUnitMechanicalVerification', () => {
 
 describe('Harness failing on a non-hook sub-check (all hooks passed)', () => {
   const allPass = counts({ harness_passed: 19, harness_total: 19, scripts_passed: 2, scripts_run: 2 })
-  const failing = gate({ pr_number: 1, status: 'fail', ok: false, mechanical_checks: 'fail', mechanical_checks_failed: ['cqs'], counts: allPass })
+  const failing = gate({ pr_number: 1, status: 'fail', ok: false, mechanical_checks: 'fail', mechanical_checks_failed: ['read_only_probes'], counts: allPass })
   const { mechanical_checks_failed: _dropped, ...legacy } = failing
-  const local = { status: 'fail', ran: true, ok: false, harness_valid: true, doctor_ok: false, hooks_ok: true, cqs_ok: true, formal_specs_in_sync: true }
+  const local = { status: 'fail', ran: true, ok: false, harness_valid: true, doctor_ok: false, hooks_ok: true, read_only_probes_ok: true, formal_specs_in_sync: true }
   const raw = { id: 'd_raw000000001', decision: 'mechanical_verify', ts: TS, evidence: {
     target_mode: 'pr', pr_number: 1, head_sha: SHA, status: 'fail', harness_present: true, mechanical_checks: local,
     formal_spec: { status: 'pass', in_sync: true, hook_count: 1, stale_count: 0 }, ci_gate: { policy: 'auto', status: 'skipped' },
@@ -136,7 +136,7 @@ describe('Harness failing on a non-hook sub-check (all hooks passed)', () => {
   })
 
   test('names the failing sub-check when the backend reports it', () => {
-    expect(views.cards.reason).toContain('Code quality check failed')
+    expect(views.cards.reason).toContain('Read-only probe failed')
     expect(views.trail.reason).toContain('Doctor failed')
     expect(views.legacy.reason).toContain('all 19 hooks passed')
   })
@@ -147,7 +147,7 @@ describe('Harness failing on a non-hook sub-check (all hooks passed)', () => {
     const prUnit = { kind: 'pr', number: 42, repo: 'acme/sample', cards: [] }
     const gateSummary = gate({
       repo: 'acme/sample', repo_slug: 'acme-sample', pr_number: 42, status: 'fail', ok: false, mechanical_checks: 'fail',
-      mechanical_checks_failed: ['cqs'], counts: allPass,
+      mechanical_checks_failed: ['read_only_probes'], counts: allPass,
     })
     const { mechanical_checks_failed: _gone, ...legacySummary } = gateSummary
     const rawTrailRow = { id: 'd_raw000000001', decision: 'mechanical_verify', ts: TS, repo_slug: 'acme-sample', evidence: {
@@ -170,7 +170,7 @@ describe('Harness failing on a non-hook sub-check (all hooks passed)', () => {
       expect(String(checks.reason ?? '')).not.toContain('19/19')
       expect(harnessRow.detail).not.toContain('19 of 19 hooks passed')
     }
-    expect(rendered.fromCards.reason).toContain('Code quality check failed')
+    expect(rendered.fromCards.reason).toContain('Read-only probe failed')
     expect(rendered.fromTrail.reason).toContain('Doctor failed')
     expect(rendered.fromLegacy.reason).toContain('all 19 hooks passed')
   })

@@ -1186,7 +1186,7 @@ class TestFastPathTraceEmission(unittest.TestCase):
         self.assertEqual([(r["state"]["diff_mode"], r["state"]["exploratory_checks_required"]) for r in bad],
                          [("full", True), ("full", True)])
         self.assertEqual(set(tool.FAST_PATH_MECHANICAL_CHECKS["passed"]), set(fv.MECHANICAL_CHECKS_FLAGS))
-        self.assertEqual(set(tool.FAST_PATH_MECHANICAL_CHECKS["passed"]) - set(tool.FAST_PATH_MECHANICAL_CHECKS["flag_missing"]), {"cqs_ok"})
+        self.assertEqual(set(tool.FAST_PATH_MECHANICAL_CHECKS["passed"]) - set(tool.FAST_PATH_MECHANICAL_CHECKS["flag_missing"]), {"read_only_probes_ok"})
 
     def test_states_are_the_real_evaluate_verification_fast_path_outputs(self):
         records = {r["trace_id"]: r for r in _records() if r["seq"] == 7}

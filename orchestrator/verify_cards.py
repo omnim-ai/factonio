@@ -28,7 +28,7 @@ from .contracts import contract_hooks_line, safe_inline_token
 def format_harness_section(repo_path: str | Path, *, checkout: str = "the PR head", fallback: str = "the PR",
                            proven: bool = False) -> str:
     """Black-Box-only card section pointing at the repo's `.factonio/` harness ("" when absent). ``proven``: a
-    passing Mechanical Verification receipt already ran Doctor, every hook and CQS on this head, so they are not re-run."""
+    passing Mechanical Verification receipt already ran Doctor, every hook and read-only probes on this head, so they are not re-run."""
     try:
         info = facade().discover_harness(repo_path)
     except Exception:
@@ -47,7 +47,7 @@ def format_harness_section(repo_path: str | Path, *, checkout: str = "the PR hea
     if hooks_line:
         lines.append(hooks_line)
     run_hooks = (
-        f"Mechanical Verification already ran Doctor, every declared hook ({', '.join(HOOK_KINDS)}) and CQS on this exact head (see "
+        f"Mechanical Verification already ran Doctor, every declared hook ({', '.join(HOOK_KINDS)}) and read-only probes on this exact head (see "
         f"the Mechanical Verification receipt): do not re-run them; use the playbook only to launch, drive and clean up Exploratory Checks. "
         if proven else
         f"Run every declared hook ({', '.join(HOOK_KINDS)}) or `hermes factonio harness check <repo> --run-doctor "

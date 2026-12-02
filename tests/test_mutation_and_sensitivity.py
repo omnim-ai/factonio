@@ -324,9 +324,9 @@ class TestGateLooseningCoversEveryCommittedGate(unittest.TestCase):
                     "hooks": [{"name": "lint", "kind": "static_check", "command": f"touch {marks}/hook"}]}
             path.write_text(json.dumps(data), encoding="utf-8")
             with mock.patch("factonio.harness.check.require_harness_approved") as approval:
-                res = check_harness(str(repo), run_doctor=True, run_hooks=True, run_cqs=True)
+                res = check_harness(str(repo), run_doctor=True, run_hooks=True, run_read_only_probes=True)
             approval.assert_not_called()
-            self.assertEqual((res["ok"], res["doctor"], res["hook_results"], res["cqs_results"]),
+            self.assertEqual((res["ok"], res["doctor"], res["hook_results"], res["read_only_probes_results"]),
                              (False, None, None, None))
             self.assertTrue(any("edits its committed command" in e for e in res["errors"]), res["errors"])
             self.assertEqual(sorted(p.name for p in marks.iterdir()), [])
@@ -335,7 +335,7 @@ class TestGateLooseningCoversEveryCommittedGate(unittest.TestCase):
                     "## Doctor", f"## Doctor\n\n- `touch {marks}/md`\n", 1), encoding="utf-8")
             _commit_all(repo, "md doctor")
             path.write_text("{not json", encoding="utf-8")
-            res = check_harness(str(repo), run_doctor=True, run_hooks=True, run_cqs=True)
+            res = check_harness(str(repo), run_doctor=True, run_hooks=True, run_read_only_probes=True)
             self.assertEqual((res["ok"], res["doctor"], res["hook_results"]), (False, None, None))
             self.assertTrue(any("not valid JSON" in e for e in res["manifest_errors"]), res)
             self.assertEqual(sorted(p.name for p in marks.iterdir()), [])

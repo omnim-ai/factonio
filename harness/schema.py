@@ -739,7 +739,7 @@ def feature_map_errors(fmap: list[Any]) -> list[str]:
                 errors.append(f"feature_map[{idx}] ({fid}) `{key}` must be a list of strings")
         if "surface" in feat and not isinstance(feat["surface"], str):
             errors.append(f"feature_map[{idx}] ({fid}) `surface` must be a string")
-        errors.extend(feature_cqs_errors(f"feature_map[{idx}] ({fid})", feat))
+        errors.extend(feature_read_only_probe_errors(f"feature_map[{idx}] ({fid})", feat))
     return errors
 
 
@@ -753,8 +753,8 @@ def _glob_errors(globs: list[str], label: str) -> list[str]:
     return errors
 
 
-def feature_cqs_errors(label: str, feat: dict[str, Any]) -> list[str]:
-    """`read_only: true` declares every command a pure query (CQS): it needs commands; `watch_paths` needs it."""
+def feature_read_only_probe_errors(label: str, feat: dict[str, Any]) -> list[str]:
+    """`read_only: true` declares every command a pure query (read-only probe): it needs commands; `watch_paths` needs it."""
     read_only = feat.get("read_only", False)
     if not isinstance(read_only, bool):
         return [f"{label} `read_only` must be a boolean; got {read_only!r}"]
@@ -1013,7 +1013,7 @@ def format_setup_failure_error(*, exit_code: Optional[int], timed_out: bool, tim
     """The public error of a ``setup_command`` that exited nonzero or timed out; only the first-output-line excerpt
     is ever redacted, so the exit-code / timeout diagnostic always survives."""
     why = f"timed out after {timeout:g}s" if timed_out else f"exited with code {exit_code}"
-    text = f"setup_command {why}; Mechanical Verification failed fast before Doctor, hooks and CQS"
+    text = f"setup_command {why}; Mechanical Verification failed fast before Doctor, hooks and read-only probes"
     if not str(first_output_line).strip():
         return text
     excerpt = sanitize_public_excerpt(str(first_output_line).strip(), worktree_paths=worktree_paths, hidden=hidden,

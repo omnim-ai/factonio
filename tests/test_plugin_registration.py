@@ -367,10 +367,10 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self._assert_all_in(contract, (
             "**Pure Core vs Thin Shell:**", "**DB/Schema invariants:**",
             "**Gate & ratchet integrity:**", "**`MUST KILL` surprise comments:**",
-            "hermes factonio harness check . --run-doctor --run-hooks --run-cqs --json",
+            "hermes factonio harness check . --run-doctor --run-hooks --run-read-only-probes --json",
             "hermes factonio harness audit . --json", "**Formal Check awareness:**", "`covers`",
             "**5-point fail-closed self-audit**", "NUL", "`-z`", "filemode", "symlink", "roll back",
-            "CQS", "`sync_commit`",
+            "read-only probes", "`sync_commit`",
         ), "implement 2a")
         self.assertEqual(len(re.findall(r"^[1-5]\. \*\*", contract, re.M)), 5, "self-audit must have 5 points")
         self.assertNotIn("holdout", contract)

@@ -1655,7 +1655,7 @@ _SKILL_CONTRACTS: dict[str, tuple[tuple[str, str, tuple[str, ...]], ...]] = {
         ("exploratory_checks_only", "Runs only Exploratory Checks under a pinned Mechanical Verification receipt", (
             "## Exploratory Checks Only When Mechanical Verification Receipt Present", "`## Mechanical Verification Receipt`",
             "exact target `head_sha`",
-            "**DO NOT re-run** Doctor, `.factonio/` hooks, unit tests, lint, type checks, formal specs, CQS",
+            "**DO NOT re-run** Doctor, `.factonio/` hooks, unit tests, lint, type checks, formal specs, read-only probes",
             "ONLY the non-deterministic **Exploratory Checks**", "UI/visual fidelity",
             "`blackbox_mode: mechanical_only`", "Behavior Check is skipped entirely", "`mechanical_verify_receipt`",
         )),

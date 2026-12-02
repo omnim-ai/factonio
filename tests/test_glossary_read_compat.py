@@ -1120,7 +1120,7 @@ class TestMechanicalVerifyHistoricalReceipts(unittest.TestCase):
         from tests._mechanical_verify import MECHANICAL_CHECKS, SHA, _receipt
 
         kw = {"target_mode": "pr", "head_sha": SHA, "pr_number": 7, "base_branch": "main"}
-        failing = {**MECHANICAL_CHECKS, "cqs_ok": False, "scripts_ok": False, "status": "fail"}
+        failing = {**MECHANICAL_CHECKS, "read_only_probes_ok": False, "scripts_ok": False, "status": "fail"}
         for receipt in (_receipt(), _receipt(scenarios=[]), _receipt(mechanical_checks=failing),
                         _receipt(harness_present=False, mechanical_checks={"status": "skipped", "ran": False})):
             legacy = self._legacy(receipt)
@@ -1197,6 +1197,28 @@ class TestMechanicalVerifyHistoricalReceipts(unittest.TestCase):
             with mock.patch.object(verification, "query_decisions_safe", return_value=[row]):
                 self.assertEqual(verification._mechanical_only_status(
                     standard, branch="f", base_branch="main", sha="a" * 40, tenant="t", trail_db=None), want, extra)
+
+
+class TestReadOnlyProbesCleanRename(unittest.TestCase):
+    """`CQS` -> Read-Only Probes is a clean breaking rename: no module shim, parameter, CLI flag or tool field."""
+
+    def test_retired_cqs_surfaces_are_gone(self):
+        from factonio import agent_tools, harness
+        from factonio.harness import check_harness
+        from tests._harness_fixtures import harness_cli
+
+        self.assertIsNone(importlib.util.find_spec("factonio.harness.cqs"))
+        self.assertFalse(hasattr(harness, "run_cqs_checks"))
+        self.assertIn("run_read_only_probes", harness.__all__)
+        with self.assertRaises(TypeError):
+            check_harness(".", run_cqs=True)  # type: ignore[call-arg]  # the retired keyword must be rejected
+        with isolated_hermes_home():
+            code, _, err = harness_cli()("harness", "check", ".", "--run-cqs")
+        self.assertEqual(code, 2)
+        self.assertIn("--run-cqs", err)
+        props = {s.name: s for s in agent_tools.TOOL_SPECS}["factonio_bootstrap_verify"].parameters["properties"]
+        self.assertIn("run_read_only_probes", props)
+        self.assertNotIn("run_cqs", props)
 
 
 if __name__ == "__main__":

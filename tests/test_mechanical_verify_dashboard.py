@@ -223,7 +223,7 @@ class TestCardsMechanicalVerifications(unittest.TestCase):
                                32: "mechanical_only"})
 
 
-_FLAGS_OK = {"ran": True, "ok": False, "harness_valid": True, "doctor_ok": True, "hooks_ok": True, "cqs_ok": True,
+_FLAGS_OK = {"ran": True, "ok": False, "harness_valid": True, "doctor_ok": True, "hooks_ok": True, "read_only_probes_ok": True,
              "formal_specs_in_sync": True, "scripts_ok": True, "repo_clean": True}
 
 
@@ -237,12 +237,12 @@ class TestCardsMechanicalChecksFailures(unittest.TestCase):
     """`mechanical_checks_failed` and `counts.scripts_*` on GET /cards gate summaries: allowlisted tokens only."""
 
     CASES: tuple[tuple[Any, bool, list[str]], ...] = (
-        ({**_FLAGS_OK, "status": "fail", "cqs_ok": False}, True, ["cqs"]),
-        ({**_FLAGS_OK, "status": "fail", "ran": False, "cqs_ok": False}, True, ["not_run"]),
+        ({**_FLAGS_OK, "status": "fail", "read_only_probes_ok": False}, True, ["read_only_probes"]),
+        ({**_FLAGS_OK, "status": "fail", "ran": False, "read_only_probes_ok": False}, True, ["not_run"]),
         ({**_FLAGS_OK, "status": "fail", "repo_clean": 0, "scripts_ok": None, "harness_valid": "true",
-          "doctor_ok": False, "formal_specs_in_sync": [], "cqs_ok": 1}, True,
-         ["harness_valid", "doctor", "cqs", "formal_specs_in_sync", "scripts", "repo_clean"]),
-        ({**_FLAGS_OK, "status": "fail", "doctor_ok": False, "scripts_ok": False, "failed_sub_checks": ["cqs"]}, False,
+          "doctor_ok": False, "formal_specs_in_sync": [], "read_only_probes_ok": 1}, True,
+         ["harness_valid", "doctor", "read_only_probes", "formal_specs_in_sync", "scripts", "repo_clean"]),
+        ({**_FLAGS_OK, "status": "fail", "doctor_ok": False, "scripts_ok": False, "failed_sub_checks": ["read_only_probes"]}, False,
          ["scripts", "other"]),
         ({**_FLAGS_OK, "status": "fail", "failed_sub_checks": ["doctor_ok", "doctor", "scripts", "repo_clean",
                                                                 "executable_holdouts_ok", "secret_path.py", 3, None]},
@@ -254,7 +254,7 @@ class TestCardsMechanicalChecksFailures(unittest.TestCase):
         ({**_FLAGS_OK, "status": "fail", "lint_ok": True, "note": False}, True, []),
         ({**_FLAGS_OK, "status": "fail", "ok": False, "hooks_ok": False}, True, []),
         ({"status": "fail"}, True, []),
-        ({**_FLAGS_OK, "status": "pass", "cqs_ok": False}, True, []),
+        ({**_FLAGS_OK, "status": "pass", "read_only_probes_ok": False}, True, []),
         ({**_FLAGS_OK, "status": "skipped", "doctor_ok": False}, True, []),
         ("fail", True, []),
     )
@@ -272,7 +272,7 @@ class TestCardsMechanicalChecksFailures(unittest.TestCase):
             for i, (local, present, want) in enumerate(self.CASES):
                 self.assertEqual(gates[i + 1]["mechanical_checks_failed"], want, (local, present))
             text = json.dumps(gates)
-            for leaked in ("lint_ok", "secret_path", "executable_holdouts_ok", "holdout", "doctor_ok", "cqs_ok"):
+            for leaked in ("lint_ok", "secret_path", "executable_holdouts_ok", "holdout", "doctor_ok", "read_only_probes_ok"):
                 self.assertNotIn(leaked, text)
 
     def test_script_counts_only_when_scripts_ran_and_clamped(self):
@@ -402,7 +402,7 @@ class TestHistoricalTrailRows(unittest.TestCase):
     def test_legacy_rows_project_identically_and_fail_closed(self):
         from factonio import trail
 
-        failing = {**_FLAGS_OK, "status": "fail", "ok": False, "cqs_ok": False, "scripts_ok": False, "duration_s": 3.0}
+        failing = {**_FLAGS_OK, "status": "fail", "ok": False, "read_only_probes_ok": False, "scripts_ok": False, "duration_s": 3.0}
         variants = {
             1: {}, 2: {"mechanical_checks": failing},
             3: {"mechanical_checks": {**MECHANICAL_CHECKS, "duration_s": 8.0}, "duration_s": 9.5},
@@ -418,11 +418,48 @@ class TestHistoricalTrailRows(unittest.TestCase):
             for pr in variants:
                 self.assertEqual(self._strip(gates[pr + 10]), self._strip(gates[pr]), pr)
             self.assertEqual((gates[12]["status"], gates[12]["mechanical_checks"], gates[12]["mechanical_checks_failed"]),
-                             ("fail", "fail", ["cqs", "scripts"]))
+                             ("fail", "fail", ["read_only_probes", "scripts"]))
             self.assertEqual(gates[13]["check_group_durations"], {"harness": 8.0, "formal": None, "ci": None})
             text = json.dumps(gates)
             for retired in ("local_layer_a", "deterministic", "pillar", "layer_a"):
                 self.assertNotIn(retired, text)
+
+    def test_historical_cqs_ok_validates_fail_closed_and_projects_as_read_only_probes(self):
+        from factonio import formal_verification as fv
+        from factonio import trail
+
+        def old(pr: int, present: bool = True, **flags: Any) -> dict[str, Any]:
+            row = _receipt(pr_number=pr)
+            checks = {k: v for k, v in row["mechanical_checks"].items() if k != "read_only_probes_ok"}
+            return {**row, "harness_present": present, "mechanical_checks": {**checks, **flags}}
+
+        def valid(receipt: dict[str, Any]) -> bool:
+            return fv.validate_mechanical_verify_receipt(receipt, target_mode="pr", head_sha=SHA, pr_number=1,
+                                                         base_branch="main")[0]
+
+        for shape in (dict, _legacy_receipt):
+            self.assertFalse(valid(shape(old(1))), "harnessed receipt without any read-only probe flag")
+            for present in (True, False):
+                self.assertTrue(valid(shape(old(1, present, cqs_ok=True))), present)
+                for bad in (False, None, 0, 1, "true"):
+                    self.assertFalse(valid(shape(old(1, present, cqs_ok=bad))), (present, bad))
+                    self.assertFalse(valid(shape(old(1, present, cqs_ok=bad, read_only_probes_ok=True))), (present, bad))
+        failing = {"status": "fail", "ok": False}
+        cases = {1: (old(1, cqs_ok=True), "pass", []), 2: (old(2, cqs_ok=False, **failing), "fail", ["read_only_probes"]),
+                 3: (old(3, cqs_ok=1, **failing), "fail", ["read_only_probes"]),
+                 4: (old(4, cqs_ok=True, failed_sub_checks=["cqs", "cqs_ok"], **failing), "fail", ["read_only_probes"]),
+                 5: (old(5, False, cqs_ok=True, failed_sub_checks=["cqs", "cqs_ok"], **failing), "fail", ["other"])}
+        with isolated_hermes_home():
+            for pr, (receipt, _, _) in cases.items():
+                _log_receipt(trail, {**receipt, "pr_number": pr})
+                _log_legacy(trail, {**receipt, "pr_number": pr + 10})
+            client = _client(_load_plugin_api("factonio_test_mv_cards_historical_cqs"))
+            gates = {g["pr_number"]: g for g in client.get(f"{BASE}/cards?tenant=t1").json()["workstreams"]["t1"]
+                     ["mechanical_verifications"]}
+            for pr, (_, status, tokens) in cases.items():
+                for got in (gates[pr], gates[pr + 10]):
+                    self.assertEqual((got["status"], got["mechanical_checks_failed"]), (status, tokens), pr)
+            self.assertNotIn("cqs", json.dumps(gates))
 
     def test_canonical_key_presence_wins_over_a_legacy_block(self):
         from factonio import trail

@@ -189,7 +189,7 @@ BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY = "mechanical_only"
 BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY: tuple[str, ...] = (BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY, "layer_a_deterministic")
 # Boolean sub-flags of a Mechanical Checks receipt (`harness.run_mechanical_checks`); any other `*_ok` key is one too.
 MECHANICAL_CHECK_BOOL_FLAGS: frozenset[str] = frozenset({
-    "ran", "ok", "harness_valid", "doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync",
+    "ran", "ok", "harness_valid", "doctor_ok", "hooks_ok", "read_only_probes_ok", "formal_specs_in_sync",
 })
 # Historical schema-v1 receipts may still carry this non-``*_ok`` flag; it fails closed when present and not True.
 LEGACY_MECHANICAL_CHECK_BOOL_FLAGS: frozenset[str] = frozenset({"repo_clean"})

@@ -186,7 +186,7 @@ def harness_flags(chk: dict[str, Any]) -> dict[str, bool]:
         "harness_valid": bool(chk.get("valid")),
         "doctor_ok": bool((chk.get("doctor") or {}).get("ok")),
         "hooks_ok": bool((chk.get("hook_results") or {}).get("ok")),
-        "cqs_ok": bool((chk.get("cqs_results") or {}).get("ok")),
+        "read_only_probes_ok": bool((chk.get("read_only_probes_results") or {}).get("ok")),
         "formal_specs_in_sync": bool(in_sync),
     }
 
@@ -245,7 +245,7 @@ def run_mechanical_checks(
     timeout: int = DEFAULT_HOOK_TIMEOUT,
     unit: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Deterministic, zero-LLM Mechanical Checks: `check_harness` (schema, Doctor, every hook, CQS, formal specs,
+    """Deterministic, zero-LLM Mechanical Checks: `check_harness` (schema, Doctor, every hook, read-only probes, formal specs,
     ``base_ref`` gate loosening). Nothing in ``holdout_dir`` is ever executed.
 
     The optional ``holdout_dir`` is only listed read-only (`resolve_holdout_scope` + `walk_scenarios`, scoped to
@@ -261,7 +261,7 @@ def run_mechanical_checks(
     clean_unit = optional_unit_slug(unit)
     target = resolve_repo(repo_spec)
     scenarios, hidden = _inventory(holdout_dir, clean_unit)
-    chk = check_harness(repo_spec, run_doctor=True, run_hooks=True, run_cqs=True, base_ref=base_ref,
+    chk = check_harness(repo_spec, run_doctor=True, run_hooks=True, run_read_only_probes=True, base_ref=base_ref,
                         **supported_kwargs(check_harness, parallel_hooks=True,
                                            approval_key=resolve_approval_key(repo_spec)))
     flags = harness_flags(chk)
@@ -271,7 +271,7 @@ def run_mechanical_checks(
         "ok": ok,
         "ran": True,
         "repo": target["repo"],
-        **{k: flags[k] for k in ("doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync")},
+        **{k: flags[k] for k in ("doctor_ok", "hooks_ok", "read_only_probes_ok", "formal_specs_in_sync")},
         "required_hooks": required_hooks,
         "hook_results": hook_results,
         "mechanical_checks_result": {"ran": True, "ok": ok, **flags},

@@ -234,33 +234,33 @@ describe('resolveUnitMechanicalVerification fail reasons', () => {
 })
 
 describe('non-hook Harness failures', () => {
-  const ALL_OK = { ran: true, ok: false, harness_valid: true, doctor_ok: true, hooks_ok: true, cqs_ok: true, formal_specs_in_sync: true, scripts_ok: true, repo_clean: true }
+  const ALL_OK = { ran: true, ok: false, harness_valid: true, doctor_ok: true, hooks_ok: true, read_only_probes_ok: true, formal_specs_in_sync: true, scripts_ok: true, repo_clean: true }
   const raw = (over: G, present: unknown = true): G => ({ mechanical_checks: { status: 'fail', ...ALL_OK, ...over }, harness_present: present })
   const N19 = { harness_passed: 19, harness_total: 19 }
   const fail = (extra: G) => ok(run({ status: 'fail', mechanical_checks: 'fail', counts: N19, ...extra }))
   const trailRow = (evidence: G) => ({ id: 'd1', decision: 'mechanical_verify', ts: '2026-01-01T00:00:00Z', evidence })
   test('mechanicalCheckFailedTokens: GET /cards tokens are canonicalized, ordered and deduped', () => {
     const t = (v: unknown, la: unknown = 'fail') => mechanicalCheckFailedTokens({ mechanical_checks: la, mechanical_checks_failed: v })
-    expect(t(['repo_clean', 'cqs', 'cqs', 'harness_valid'])).toEqual(['harness_valid', 'cqs', 'repo_clean'])
+    expect(t(['repo_clean', 'read_only_probes', 'read_only_probes', 'harness_valid'])).toEqual(['harness_valid', 'read_only_probes', 'repo_clean'])
     expect(t(['other', 'not_run', 'scripts', 'formal_specs_in_sync', 'doctor'])).toEqual(['doctor', 'formal_specs_in_sync', 'scripts', 'not_run', 'other'])
     expect(t(['doctor_ok', 'holdout/x.md', 3, null, 'toString', '__proto__'])).toEqual(['other'])
-    expect(t([['cqs']])).toEqual(['other'])
+    expect(t([['read_only_probes']])).toEqual(['other'])
     expect(t([])).toEqual([])
-    expect(t('cqs')).toEqual(['other'])
-    expect(t({ 0: 'cqs' })).toEqual(['other'])
-    expect(t(['cqs'], 'pass')).toEqual([])
-    expect(t(['cqs'], { status: 'fail' })).toEqual(['cqs'])
+    expect(t('read_only_probes')).toEqual(['other'])
+    expect(t({ 0: 'read_only_probes' })).toEqual(['other'])
+    expect(t(['read_only_probes'], 'pass')).toEqual([])
+    expect(t(['read_only_probes'], { status: 'fail' })).toEqual(['read_only_probes'])
     expect(t(null)).toEqual([])
     expect(t(undefined)).toEqual([])
     expect(mechanicalCheckFailedTokens({ mechanical_checks: 'fail' })).toEqual([])
-    expect(mechanicalCheckFailedTokens(Object.assign(Object.create({ mechanical_checks_failed: ['cqs'] }), { mechanical_checks: 'fail' }))).toEqual([])
+    expect(mechanicalCheckFailedTokens(Object.assign(Object.create({ mechanical_checks_failed: ['read_only_probes'] }), { mechanical_checks: 'fail' }))).toEqual([])
   })
   test('mechanicalCheckFailedTokens: raw /trail Mechanical Checks objects mirror the backend projection', () => {
-    expect(mechanicalCheckFailedTokens(raw({ cqs_ok: false }))).toEqual(['cqs'])
-    expect(mechanicalCheckFailedTokens(raw({ ran: false, cqs_ok: false }))).toEqual(['not_run'])
+    expect(mechanicalCheckFailedTokens(raw({ read_only_probes_ok: false }))).toEqual(['read_only_probes'])
+    expect(mechanicalCheckFailedTokens(raw({ ran: false, read_only_probes_ok: false }))).toEqual(['not_run'])
     expect(mechanicalCheckFailedTokens(raw({ ran: 1 }))).toEqual(['not_run'])
-    expect(mechanicalCheckFailedTokens(raw({ repo_clean: 0, scripts_ok: null, harness_valid: 'true', doctor_ok: false, formal_specs_in_sync: [], cqs_ok: 1 }))).toEqual(['harness_valid', 'doctor', 'cqs', 'formal_specs_in_sync', 'scripts', 'repo_clean'])
-    expect(mechanicalCheckFailedTokens(raw({ doctor_ok: false, scripts_ok: false, failed_sub_checks: ['cqs'] }, false))).toEqual(['scripts', 'other'])
+    expect(mechanicalCheckFailedTokens(raw({ repo_clean: 0, scripts_ok: null, harness_valid: 'true', doctor_ok: false, formal_specs_in_sync: [], read_only_probes_ok: 1 }))).toEqual(['harness_valid', 'doctor', 'read_only_probes', 'formal_specs_in_sync', 'scripts', 'repo_clean'])
+    expect(mechanicalCheckFailedTokens(raw({ doctor_ok: false, scripts_ok: false, failed_sub_checks: ['read_only_probes'] }, false))).toEqual(['scripts', 'other'])
     expect(mechanicalCheckFailedTokens(raw({ doctor_ok: false, repo_clean: false }, 'yes'))).toEqual(['repo_clean'])
     expect(mechanicalCheckFailedTokens(raw({ failed_sub_checks: ['doctor_ok', 'doctor', 'scripts', 'repo_clean'] }))).toEqual(['doctor', 'scripts', 'repo_clean'])
     expect(mechanicalCheckFailedTokens(raw({ failed_sub_checks: ['executable_holdouts_ok', 'x.py', 3, null, 'toString'] }))).toEqual(['other'])
@@ -273,18 +273,32 @@ describe('non-hook Harness failures', () => {
     expect(mechanicalCheckFailedTokens(raw({ lint_ok: true, note: false }))).toEqual([])
     expect(mechanicalCheckFailedTokens(raw({ ok: false, hooks_ok: false }))).toEqual([])
     expect(mechanicalCheckFailedTokens({ mechanical_checks: { status: 'fail' }, harness_present: true })).toEqual([])
-    expect(mechanicalCheckFailedTokens({ mechanical_checks: { ...ALL_OK, status: 'pass', cqs_ok: false }, harness_present: true })).toEqual([])
-    expect(mechanicalCheckFailedTokens({ mechanical_checks: Object.assign(Object.create({ cqs_ok: false }), { status: 'fail' }), harness_present: true })).toEqual([])
+    expect(mechanicalCheckFailedTokens({ mechanical_checks: { ...ALL_OK, status: 'pass', read_only_probes_ok: false }, harness_present: true })).toEqual([])
+    expect(mechanicalCheckFailedTokens({ mechanical_checks: Object.assign(Object.create({ read_only_probes_ok: false }), { status: 'fail' }), harness_present: true })).toEqual([])
+  })
+  test('historical trail.db `cqs` / `cqs_ok` read as read-only probes, never leaking the raw name', () => {
+    const { read_only_probes_ok: _, ...legacy } = ALL_OK
+    const old = (over: G, present: unknown = true): G => ({ mechanical_checks: { status: 'fail', ...legacy, ...over }, harness_present: present })
+    for (const v of [false, null, 0, 1, 'true']) expect(mechanicalCheckFailedTokens(old({ cqs_ok: v }))).toEqual(['read_only_probes'])
+    expect(mechanicalCheckFailedTokens(old({ cqs_ok: true, doctor_ok: false }))).toEqual(['doctor'])
+    expect(mechanicalCheckFailedTokens(old({ cqs_ok: false }, false))).toEqual([])
+    expect(mechanicalCheckFailedTokens(raw({ cqs_ok: false }))).toEqual(['read_only_probes'])
+    expect(mechanicalCheckFailedTokens(old({ failed_sub_checks: ['cqs', 'cqs_ok'] }))).toEqual(['read_only_probes'])
+    expect(mechanicalCheckFailedTokens(old({ failed_sub_checks: ['cqs', 'cqs_ok'] }, false))).toEqual(['other'])
+    const t = (key: string) => mechanicalCheckFailedTokens({ mechanical_checks: 'fail', [key]: ['cqs', 'doctor'] })
+    expect([t('mechanical_checks_failed'), t('local_layer_a_failed')]).toEqual([['doctor', 'read_only_probes'], ['doctor', 'read_only_probes']])
+    expect(fail({ mechanical_checks_failed: ['cqs'] }).reason).toBe('Read-only probe failed')
+    expect(mechanicalCheckFailedTokens({ mechanical_checks: 'fail', mechanical_checks_failed: ['cqs_ok', 'toString'] })).toEqual(['other'])
   })
   test('all hooks passed: Failed with the non-hook cause, never N/N', () => {
-    const r = fail({ mechanical_checks_failed: ['cqs'] })
-    expect(r).toMatchObject({ status: 'fail', blocked: true, harness: { state: 'fail', n: null }, lead: 'AI checks held', reason: 'Code quality check failed' })
+    const r = fail({ mechanical_checks_failed: ['read_only_probes'] })
+    expect(r).toMatchObject({ status: 'fail', blocked: true, harness: { state: 'fail', n: null }, lead: 'AI checks held', reason: 'Read-only probe failed' })
     expect(checkValues(r).harness).toBe('Failed')
-    expect(checkGroupRows(r)[0]).toMatchObject({ value: 'Failed', tone: 'bad', detail: 'Code quality check failed', heldReason: 'Code quality check failed' })
-    const phrases: [string, string][] = [['harness_valid', 'Harness manifest invalid'], ['doctor', 'Doctor failed'], ['cqs', 'Code quality check failed'], ['formal_specs_in_sync', 'Formal specs out of sync'], ['scripts', 'Verification scripts failed'], ['repo_clean', 'Working tree changed during checks'], ['not_run', 'Harness checks did not run'], ['other', 'Non-hook Harness check failed']]
+    expect(checkGroupRows(r)[0]).toMatchObject({ value: 'Failed', tone: 'bad', detail: 'Read-only probe failed', heldReason: 'Read-only probe failed' })
+    const phrases: [string, string][] = [['harness_valid', 'Harness manifest invalid'], ['doctor', 'Doctor failed'], ['read_only_probes', 'Read-only probe failed'], ['formal_specs_in_sync', 'Formal specs out of sync'], ['scripts', 'Verification scripts failed'], ['repo_clean', 'Working tree changed during checks'], ['not_run', 'Harness checks did not run'], ['other', 'Non-hook Harness check failed']]
     for (const [tok, phrase] of phrases) expect(fail({ mechanical_checks_failed: [tok] }).reason).toBe(phrase)
     expect(fail({ mechanical_checks_failed: ['repo_clean', 'doctor'] }).reason).toBe('Doctor failed, Working tree changed during checks')
-    expect(fail({ mechanical_checks_failed: ['cqs'], counts: { harness_passed: 0, harness_total: 0 } }).reason).toBe('Code quality check failed')
+    expect(fail({ mechanical_checks_failed: ['read_only_probes'], counts: { harness_passed: 0, harness_total: 0 } }).reason).toBe('Read-only probe failed')
   })
   test('script counts only when some scripts failed (clamped, both wire forms)', () => {
     const s = (counts: G) => fail({ mechanical_checks_failed: ['scripts'], counts: { ...N19, ...counts } }).reason
@@ -295,7 +309,7 @@ describe('non-hook Harness failures', () => {
     expect(s({ scripts_passed: 1 })).toBe('Verification scripts failed')
     expect(s({ scripts_passed: -1, scripts_run: 2 })).toBe('Verification scripts failed (0/2 passed)')
     expect(s({ scripts_passed: 1, scripts_run: '3' })).toBe('Verification scripts failed')
-    expect(fail({ mechanical_checks_failed: ['cqs'], counts: { ...N19, scripts_passed: 1, scripts_run: 3 } }).reason).toBe('Code quality check failed')
+    expect(fail({ mechanical_checks_failed: ['read_only_probes'], counts: { ...N19, scripts_passed: 1, scripts_run: 3 } }).reason).toBe('Read-only probe failed')
     const ev = { ...gate(raw({ scripts_ok: false, scripts_run: 4, scripts_passed: 3 })), status: 'fail', hook_results: [{ ok: true }] }
     expect(ok(resolveUnitMechanicalVerification(PR, null, [trailRow(ev)])).reason).toBe('Verification scripts failed (3/4 passed)')
     const both = raw({ scripts_ok: false, scripts_run: 4, scripts_passed: 3 }).mechanical_checks
@@ -311,7 +325,7 @@ describe('non-hook Harness failures', () => {
     expect(fail({ mechanical_checks_failed: 'oops' }).reason).toBe('Non-hook Harness check failed')
   })
   test('real hook failures keep the ratio even with non-hook causes', () => {
-    const r = fail({ counts: { harness_passed: 18, harness_total: 19 }, mechanical_checks_failed: ['cqs'] })
+    const r = fail({ counts: { harness_passed: 18, harness_total: 19 }, mechanical_checks_failed: ['read_only_probes'] })
     expect(r.harness).toEqual(H('fail', '18/19'))
     expect(r.reason).toBe('Harness failed (18/19 checks passed)')
     expect(checkGroupRows(r)[0]).toMatchObject({ value: '18/19', detail: '18 of 19 hooks passed' })
@@ -338,7 +352,7 @@ describe('non-hook Harness failures', () => {
     expect(c('2/3', 'whatever')).toMatchObject({ value: '2/3', detail: '2 of 3 hooks passed' })
   })
   test('property: a failing Harness never shows an all-passed ratio or N of N hooks passed', () => {
-    const tok = fc.constantFrom<unknown>('harness_valid', 'doctor', 'cqs', 'formal_specs_in_sync', 'scripts', 'repo_clean', 'not_run', 'other', 'x', 3)
+    const tok = fc.constantFrom<unknown>('harness_valid', 'doctor', 'read_only_probes', 'formal_specs_in_sync', 'scripts', 'repo_clean', 'not_run', 'other', 'x', 3)
     const failed = fc.oneof(fc.array(tok, { maxLength: 4 }), fc.constant(undefined), fc.string())
     fc.assert(fc.property(fc.nat(30), fc.nat(30), failed, fc.nat(5), fc.nat(5), (a: number, b: number, f: unknown, sp: number, sr: number) => {
       const r = fail({ counts: { harness_passed: a, harness_total: b, scripts_passed: sp, scripts_run: sr }, mechanical_checks_failed: f })
@@ -693,7 +707,7 @@ describe('historical receipts (pre-rename wire keys) read identically, fail clos
   const S0 = '2027-01-01T00:00:00Z'
   const FIXTURES: G[] = [
     gate(),
-    gate({ status: 'fail', mechanical_checks: 'fail', counts: { harness_passed: 19, harness_total: 19 }, mechanical_checks_failed: ['repo_clean', 'cqs'] }),
+    gate({ status: 'fail', mechanical_checks: 'fail', counts: { harness_passed: 19, harness_total: 19 }, mechanical_checks_failed: ['repo_clean', 'read_only_probes'] }),
     gate({ status: 'fail', mechanical_checks: { status: 'fail', ran: true, scripts_ok: false, repo_clean: false, scripts_run: 3, scripts_passed: 1 } }),
     gate({ live: true, status: 'running', started_at: S0, mechanical_checks: 'running', check_groups: { harness: { started_at: S0, duration_s: null } } }),
     gate({ duration_s: 9, check_group_durations: { harness: 5, formal: 3, ci: 1 }, formal_spec: 'pass', ci_gate: { status: 'pass' } }),
@@ -732,10 +746,10 @@ describe('historical receipts (pre-rename wire keys) read identically, fail clos
     expect(both('mechanical_checks', null, 'fail').harness.state).toBe('pending')
     expect(both('mechanical_checks', 'pass', 'fail').harness.state).toBe('pass')
     expect(mechanicalCheckFailedTokens({ mechanical_checks: 'fail', local_layer_a: 'pass' })).toEqual([])
-    expect(mechanicalCheckFailedTokens({ mechanical_checks: 'pass', local_layer_a: 'fail', local_layer_a_failed: ['cqs'] })).toEqual([])
-    expect(mechanicalCheckFailedTokens({ mechanical_checks: 'fail', mechanical_checks_failed: 'oops', local_layer_a_failed: ['cqs'] })).toEqual(['other'])
-    expect(mechanicalCheckFailedTokens({ mechanical_checks: 'fail', mechanical_checks_failed: null, local_layer_a_failed: ['cqs'] })).toEqual([])
-    expect(mechanicalCheckFailedTokens({ local_layer_a: 'fail', local_layer_a_failed: ['cqs'] })).toEqual(['cqs'])
+    expect(mechanicalCheckFailedTokens({ mechanical_checks: 'pass', local_layer_a: 'fail', local_layer_a_failed: ['read_only_probes'] })).toEqual([])
+    expect(mechanicalCheckFailedTokens({ mechanical_checks: 'fail', mechanical_checks_failed: 'oops', local_layer_a_failed: ['read_only_probes'] })).toEqual(['other'])
+    expect(mechanicalCheckFailedTokens({ mechanical_checks: 'fail', mechanical_checks_failed: null, local_layer_a_failed: ['read_only_probes'] })).toEqual([])
+    expect(mechanicalCheckFailedTokens({ local_layer_a: 'fail', local_layer_a_failed: ['read_only_probes'] })).toEqual(['read_only_probes'])
     expect(both('check_group_durations', null, { harness: 4 }).harness.durationS).toBeNull()
     expect(both('check_groups', 'x', { harness: { duration_s: 4 } }).harness.durationS).toBeNull()
     const inherited = (own: G) => ok(resolveUnitMechanicalVerification(PR, [Object.assign(Object.create({ local_layer_a: 'fail', pillar_durations: { harness: 4 } }), own)]))

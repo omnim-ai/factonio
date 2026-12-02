@@ -759,8 +759,8 @@ class TestMinimalSubprocessEnv(unittest.TestCase):
         with mock.patch.dict(os.environ, {**SECRET_ENV, **ALLOWED_ENV}):
             self.assert_minimal(minimal_subprocess_env())
 
-    def test_hooks_doctor_cqs_and_default_runs_never_leak_secrets(self):
-        from factonio.harness import _runtime, cqs, run_cqs_checks, run_harness_hooks
+    def test_hooks_doctor_read_only_probes_and_default_runs_never_leak_secrets(self):
+        from factonio.harness import _runtime, read_only_probes, run_read_only_probes, run_harness_hooks
 
         with isolated_hermes_home() as home, mock.patch.dict(os.environ, {**SECRET_ENV, **ALLOWED_ENV}):
             for hook in ({"name": "plain", "kind": "static_check", "command": ENV_DUMP},
@@ -780,10 +780,10 @@ class TestMinimalSubprocessEnv(unittest.TestCase):
             explicit = _runtime.run_command_default(ENV_DUMP, home, 30, {"ONLY": "1"})
             self.assertEqual(json.loads(explicit["stdout"])["ONLY"], "1")
             fmap = [{"id": "q", "read_only": True, "commands": [LEAK_EXIT]}]
-            cqs_res = run_cqs_checks(home, feature_map=fmap)
-            self.assertTrue(cqs_res["ok"], cqs_res["errors"])
-            self.assertEqual(cqs_res["ran"], 1)
-            probe = cqs.cqs_probe(home, ENV_DUMP, [], False, 30)
+            probe_res = run_read_only_probes(home, feature_map=fmap)
+            self.assertTrue(probe_res["ok"], probe_res["errors"])
+            self.assertEqual(probe_res["ran"], 1)
+            probe = read_only_probes.run_read_only_probe(home, ENV_DUMP, [], False, 30)
             self.assertTrue(probe["ok"], probe)
 
     def test_proofs_inherit_the_minimal_env(self):

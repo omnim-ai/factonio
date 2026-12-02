@@ -23,11 +23,11 @@ Deliver one scoped, tested pull request for independent Verify.
 
 ### 1. Orient in the Worktree
 
-Confirm `git status` and `git branch --show-current`; read the Unit, `spec.md`, and `AGENTS.md`/contributing guides; inspect existing code and tests first.
+Confirm `git status` and `git branch --show-current`; read the Unit, `spec.md`, and `AGENTS.md`/contributing guides; inspect existing code and tests.
 
 **Brownfield/external Repositories:** the target Repository's `AGENTS.md`, contributing guides, and idioms govern; apply Pure Core vs Thin Shell, DB-level constraints, and git `-z` plumbing only where relevant to the diff and stack, never forcing Factonio-internal conventions on idiomatic Rails, Django, React, Go, or Rust code.
 
-**Scope before writing:** list every place the change must reach (callers, tests, fixtures, config, exports) and what it could break for users.
+**Scope before writing:** list every place the change must reach (callers, tests, fixtures, config, exports) and what it could break.
 
 ### 1b. Crash-Pickup Protocol
 
@@ -56,7 +56,7 @@ Write failing tests first; run targeted, then full test, build, and lint suites 
 - **DB/Schema invariants:** constraints, types, or one canonical validator; idempotent migrations.
 - **Gate & ratchet integrity:** never loosen baselines, thresholds, budgets, ratchets, lint rules, or `.factonio/` hooks to turn a check green; fix the code or get explicit Specification authorization.
 - **`MUST KILL` surprise comments:** replace `IMPORTANT` / `do not remove` comments with a structural guard (type, assertion, or test), then delete them.
-- **Local `.factonio/` pre-flight (mandatory when present):** run `hermes factonio harness check . --run-doctor --run-hooks --run-cqs --json` and `hermes factonio harness audit . --json` (isolated `HERMES_HOME`); fix every required-hook failure and `gate_loosening` finding before pushing.
+- **Local `.factonio/` pre-flight (mandatory when present):** run `hermes factonio harness check . --run-doctor --run-hooks --run-read-only-probes --json` and `hermes factonio harness audit . --json` (isolated `HERMES_HOME`); fix every required-hook failure and `gate_loosening` finding before pushing.
 - **Formal Check awareness:** after editing a `formal_spec` hook's `covers` files, rerun it; update the model or flag `sync_commit` when modeled behavior changed.
 
 **5-point fail-closed self-audit** of the diff:
@@ -64,7 +64,7 @@ Write failing tests first; run targeted, then full test, build, and lint suites 
 1. **Boundary inputs:** wrong types, `NaN`/`inf`, empty or whitespace-only strings, and NUL bytes are rejected, not coerced.
 2. **Git plumbing:** parse paths with `-z`, respect filemode/symlink entries, never split on whitespace.
 3. **Filesystem containment:** resolve symlinks and permissions, stay inside the intended root, roll back partial writes.
-4. **Zero writes / CQS:** read-only queries and dry runs mutate nothing (files, index, DB, git state).
+4. **Zero writes / read-only probes:** queries and dry runs mutate nothing (files, index, DB, git state).
 5. **Formal Check sync:** covered behavior changes keep each `formal_spec` `sync_commit` honest.
 
 ### 2b. Pre-PR Code and Comment Hygiene

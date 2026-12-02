@@ -694,9 +694,9 @@ def evaluate_verification_fast_path(
 MECHANICAL_VERIFY_SCHEMA_VERSION = 1
 MECHANICAL_VERIFY_TARGET_MODES: tuple[str, ...] = ("pr", "local")
 MECHANICAL_CHECKS_FLAGS: tuple[str, ...] = (
-    "ran", "ok", "harness_valid", "doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync",
+    "ran", "ok", "harness_valid", "doctor_ok", "hooks_ok", "read_only_probes_ok", "formal_specs_in_sync",
 )
-_LEGACY_MECHANICAL_CHECKS_FLAGS: tuple[str, ...] = ("scripts_ok", "repo_clean")
+_LEGACY_MECHANICAL_CHECKS_FLAGS: tuple[str, ...] = ("scripts_ok", "repo_clean", "cqs_ok")
 _ROLLUP_FAIL_STATES = frozenset({"ERROR", "FAILURE"})
 _HEX_DIGITS = frozenset("0123456789abcdef")
 
@@ -981,13 +981,21 @@ def _sub_status_reasons(sub: Mapping[str, Any], label: str) -> tuple[list[str], 
 def _mechanical_checks_flag_failures(local: Mapping[str, Any], harness_present: Any) -> set[str]:
     """A harnessed repo needs EVERY canonical flag present and exactly ``True`` (absent counts as failed) plus no
     other failing Mechanical Checks flag. Without a harness only ``ok`` must not be ``False`` and a historical receipt's legacy
-    ``scripts_ok`` / ``repo_clean`` must be ``True`` when present."""
+    ``scripts_ok`` / ``repo_clean`` / ``cqs_ok`` must be ``True`` when present."""
     if harness_present is True:
-        return {k for k in MECHANICAL_CHECKS_FLAGS if local.get(k) is not True} | set(mechanical_check_failed_flags(local))
+        missing = {k for k in MECHANICAL_CHECKS_FLAGS if k != "read_only_probes_ok" and local.get(k) is not True}
+        if not _probe_flag_ok(local):
+            missing.add("read_only_probes_ok")
+        return missing | set(mechanical_check_failed_flags(local))
     flags = {k for k in _LEGACY_MECHANICAL_CHECKS_FLAGS if k in local and local[k] is not True}
     if local.get("ok") is False:
         flags.add("ok")
     return flags
+
+
+def _probe_flag_ok(local: Mapping[str, Any]) -> bool:
+    """``read_only_probes_ok`` is exactly ``True``; a historical `trail.db` receipt without it may carry ``cqs_ok``."""
+    return local.get("read_only_probes_ok", local.get("cqs_ok")) is True
 
 
 def _mechanical_checks_receipt_reasons(local: Mapping[str, Any], harness_present: Any) -> list[str]:

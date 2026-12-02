@@ -157,7 +157,7 @@ class TestBuildReceipt(unittest.TestCase):
                                           {"name": "scenario-02", "executable": False}])
         self.assertEqual(r["hook_results"][0], {"name": "arch", "kind": "architecture", "ok": True})
         self.assertEqual(set(r["mechanical_checks"]), {"status", "ran", "ok", "harness_valid", "doctor_ok", "hooks_ok",
-                                                   "cqs_ok", "formal_specs_in_sync", "failed_sub_checks"})
+                                                   "read_only_probes_ok", "formal_specs_in_sync", "failed_sub_checks"})
         self.assertNotIn("scenario_symptom_errors", r)
         self.assertIsNone(_receipt(scenarios=None)["scenarios"])
         self.assertIsNone(_receipt(scenarios="x")["scenarios"])
@@ -202,7 +202,7 @@ class TestBuildReceipt(unittest.TestCase):
         self.assertEqual(r["ci_gate"]["status"], "skipped")
 
     def test_non_boolean_flags_fail_closed(self):
-        for flag, value in (("hooks_ok", "true"), ("doctor_ok", 1), ("cqs_ok", None), ("ran", "yes")):
+        for flag, value in (("hooks_ok", "true"), ("doctor_ok", 1), ("read_only_probes_ok", None), ("ran", "yes")):
             with self.subTest(flag=flag):
                 r = _receipt(mechanical_checks={**MECHANICAL_CHECKS, flag: value})
                 self.assertIs(r["mechanical_checks"][flag], False)
@@ -350,7 +350,7 @@ EXTRA_FAILING_FLAGS: tuple[tuple[str, Any], ...] = (
 )
 
 
-EXECUTION_FLAGS = ("ran", "ok", "harness_valid", "doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync")
+EXECUTION_FLAGS = ("ran", "ok", "harness_valid", "doctor_ok", "hooks_ok", "read_only_probes_ok", "formal_specs_in_sync")
 
 
 def _without(*flags: str) -> dict[str, Any]:
@@ -1162,10 +1162,10 @@ class TestMechanicalVerifyParallelHooks(unittest.TestCase):
             seen.append({k: v for k, v in kwargs.items() if k not in ("base_ref", "approval_key")})
             return real(repo_spec, **kwargs)
 
-        def fixed(repo_spec: str, *, run_doctor: bool, run_hooks: bool, run_cqs: bool, base_ref: Any,
+        def fixed(repo_spec: str, *, run_doctor: bool, run_hooks: bool, run_read_only_probes: bool, base_ref: Any,
                   progress_cb: Any) -> dict[str, Any]:
             seen.append({"fixed": True})
-            return real(repo_spec, run_doctor=run_doctor, run_hooks=run_hooks, run_cqs=run_cqs, base_ref=base_ref,
+            return real(repo_spec, run_doctor=run_doctor, run_hooks=run_hooks, run_read_only_probes=run_read_only_probes, base_ref=base_ref,
                         progress_cb=progress_cb)
 
         with isolated_hermes_home() as home:
@@ -1174,7 +1174,7 @@ class TestMechanicalVerifyParallelHooks(unittest.TestCase):
                 with mock.patch("factonio.harness.check_harness", double):
                     res = run_mechanical_verify_local(str(repo), head_sha=head, base_ref="refs/heads/main")
                 self.assertEqual(res["mechanical_checks"]["status"], "pass", res)
-        self.assertEqual(seen, [{"run_doctor": True, "run_hooks": True, "run_cqs": True, "progress_cb": None,
+        self.assertEqual(seen, [{"run_doctor": True, "run_hooks": True, "run_read_only_probes": True, "progress_cb": None,
                                  "parallel_hooks": True}, {"fixed": True}])
 
 
@@ -1197,7 +1197,7 @@ class TestRunMechanicalVerifyLocal(unittest.TestCase):
             duration = res["mechanical_checks"].pop("duration_s")  # additive Mechanical Verification wall-clock timing
             self.assertTrue(isinstance(duration, float) and duration >= 0, duration)
             self.assertEqual(res["mechanical_checks"], {"status": "pass", "ran": True, "ok": True, "harness_valid": True,
-                                                    "doctor_ok": True, "hooks_ok": True, "cqs_ok": True,
+                                                    "doctor_ok": True, "hooks_ok": True, "read_only_probes_ok": True,
                                                     "formal_specs_in_sync": True})
             self.assertEqual(res["scenarios"], [{"name": "scenario-01", "executable": False},
                                                 {"name": "scenario-02", "executable": False}])

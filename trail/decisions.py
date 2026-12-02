@@ -747,21 +747,24 @@ def _mechanical_checks(ev: Mapping[str, Any]) -> Any:
 
 
 # Failing non-hook Mechanical Checks sub-checks → fixed public tokens (never raw keys); order is the canonical display order.
+# ``cqs_ok`` / ``cqs`` are historical `trail.db` names of the read-only probes flag, read only.
 _MECHANICAL_CHECKS_HARNESS_FLAGS: tuple[tuple[str, str], ...] = (
-    ("harness_valid", "harness_valid"), ("doctor_ok", "doctor"), ("cqs_ok", "cqs"),
-    ("formal_specs_in_sync", "formal_specs_in_sync"),
+    ("harness_valid", "harness_valid"), ("doctor_ok", "doctor"), ("read_only_probes_ok", "read_only_probes"),
+    ("cqs_ok", "read_only_probes"), ("formal_specs_in_sync", "formal_specs_in_sync"),
 )
 _MECHANICAL_CHECKS_COMMON_FLAGS: tuple[tuple[str, str], ...] = (("scripts_ok", "scripts"), ("repo_clean", "repo_clean"))
 _MECHANICAL_CHECKS_TOKEN_ORDER: tuple[str, ...] = (
-    "harness_valid", "doctor", "cqs", "formal_specs_in_sync", "scripts", "repo_clean", "not_run", "other",
+    "harness_valid", "doctor", "read_only_probes", "formal_specs_in_sync", "scripts", "repo_clean", "not_run", "other",
 )
 _MECHANICAL_CHECKS_HARNESS_TOKENS = frozenset(token for _, token in _MECHANICAL_CHECKS_HARNESS_FLAGS)
 _MECHANICAL_CHECKS_TOKEN_MAP: dict[str, str] = {
     **{flag: token for flag, token in (*_MECHANICAL_CHECKS_HARNESS_FLAGS, *_MECHANICAL_CHECKS_COMMON_FLAGS)},
     **{token: token for _, token in (*_MECHANICAL_CHECKS_HARNESS_FLAGS, *_MECHANICAL_CHECKS_COMMON_FLAGS)},
+    "cqs": "read_only_probes",
 }
 _MECHANICAL_CHECKS_KNOWN_BOOL_KEYS = frozenset({
-    "ran", "ok", "hooks_ok", "harness_valid", "doctor_ok", "cqs_ok", "formal_specs_in_sync", "scripts_ok", "repo_clean",
+    "ran", "ok", "hooks_ok", "harness_valid", "doctor_ok", "read_only_probes_ok", "cqs_ok", "formal_specs_in_sync",
+    "scripts_ok", "repo_clean",
 })
 
 

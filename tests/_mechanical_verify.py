@@ -27,7 +27,7 @@ HOOKS = [
 HOOK_RESULTS = [{"name": "arch", "kind": "architecture", "ok": True, "stdout": "x"},
                 {"name": "props", "kind": "property_test", "ok": True}]
 MECHANICAL_CHECKS = {"status": "pass", "ran": True, "ok": True, "harness_valid": True, "doctor_ok": True, "hooks_ok": True,
-           "cqs_ok": True, "formal_specs_in_sync": True}
+           "read_only_probes_ok": True, "formal_specs_in_sync": True}
 FORMAL = {"status": "pass", "in_sync": True, "checked": True, "hook_count": 1, "stale_count": 0, "errors": []}
 
 
