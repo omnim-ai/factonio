@@ -1,8 +1,8 @@
-// Automated Checks timers: live elapsed seconds while a stage / pillar / hook runs, its final
+// Mechanical Verification timers: live elapsed seconds while a stage / check group / hook runs, its final
 // duration once finished, and the calm amber slow-running threshold. Deterministic: every clock read
 // arrives as an explicit `nowMs`.
 import type { CheckTiming } from '../types/domain'
-import { arrayOr, fieldOf, isPlainRecord, recordOr } from './barrier'
+import { arrayOr, canonicalField, isPlainRecord, recordOr } from './barrier'
 import { posInt } from './cards'
 import { fmtDur, low, trailMs } from './formatters'
 
@@ -50,13 +50,17 @@ function isMergedGate(g: Record<string, unknown>, mergedPrs: unknown): boolean {
   return arrayOr(mergedPrs).some(e => e === n || (isPlainRecord(e) && e.number === n && sameRepo(e.repo, g.repo_slug || g.repo)))
 }
 
-// Any workstream's `deterministic_gates` carries a running live Phase 3a run (GET /cards `workstreams`);
+/** A workstream's newest Mechanical Verification per target: GET /cards `mechanical_verifications`, or the
+ *  historical `deterministic_gates` only when the canonical key is absent. */
+export const workstreamMechanicalVerifications = (meta: unknown): unknown => canonicalField(meta, 'mechanical_verifications', 'deterministic_gates')
+
+// Any workstream's `mechanical_verifications` carries a running live Mechanical Verification run (GET /cards `workstreams`);
 // a stale live gate of an already-merged PR never keeps the live ticker or fast poll running.
 export function hasLiveChecks(workstreams: unknown): boolean {
   if (!isPlainRecord(workstreams)) return false
   for (const ws of Object.values(workstreams)) {
     const meta = recordOr(ws)
-    for (const g of arrayOr(fieldOf(meta, 'deterministic_gates'))) {
+    for (const g of arrayOr(workstreamMechanicalVerifications(meta))) {
       if (isLiveGate(g) && !isMergedGate(g, meta.merged_prs)) return true
     }
   }

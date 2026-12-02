@@ -48,10 +48,10 @@ interface PaneBodyArgs {
   ui: Omit<SidebarUi, 'workstreams' | 'arenas'>
 }
 
-// The GET /cards poll: faster while a live Automated Checks run is visible, off while hidden.
+// The GET /cards poll: faster while a live Mechanical Verification run is visible, off while hidden.
 const cardsPoll = (visible: boolean, live: boolean) => (visible ? (live ? LIVE_CHECKS_POLL_MS : CARDS_POLL_MS) : false)
 
-// The 1s Automated Checks clock: ticks only while `live` (a visible live run), stopping at once otherwise.
+// The 1s Mechanical Verification clock: ticks only while `live` (a visible live run), stopping at once otherwise.
 function useLiveClock(live: boolean): number {
   const [nowMs, setNowMs] = useState(() => Date.now())
   useEffect(() => {

@@ -1,6 +1,6 @@
 // A workstream whose cards are all `done` stays open and Active while a Delivery Unit is unfinished:
 // pre-verify `Queued`, live `Verifying`, fail-fast `Blocked` or `Waiting on CI`. Renders the sidebar
-// pane per Phase 3a state and checks the workstream section, the `All` / `Active` counts and the
+// pane per Mechanical Verification state and checks the workstream section, the `All` / `Active` counts and the
 // `Active` filter; a verified unit still completes. Also pins the blue `Verifying` badge tone.
 import { describe, expect, test } from 'bun:test'
 import { byAttr, byCls, env, find, findAll, fire, get, makeStorage, mountPane, normText } from './harness'
@@ -16,20 +16,20 @@ const VERIFIED = [...BUILD, c({ id: 'v1', phase: 'verify-diff', verdict: 'pass',
 
 const gate = (o: Rec): Rec => ({
   decision_id: 'd_aaaaaaaaaaaa', live: false, ts: '2099-01-01T00:00:00Z', repo: 'acme/api', repo_slug: 'acme-api', target_mode: 'pr', pr_number: 140, branch: null,
-  base_branch: 'main', head_sha: 'abcdef0123', status: 'pass', ok: true, harness_present: true, local_layer_a: 'pass', formal_spec: 'pass',
+  base_branch: 'main', head_sha: 'abcdef0123', status: 'pass', ok: true, harness_present: true, mechanical_checks: 'pass', formal_spec: 'pass',
   ci_gate: { policy: 'auto', required: false, status: 'skipped' }, gate_loosening: false, formal_in_sync: true, blackbox_mode: null,
   counts: { harness_passed: 3, harness_total: 3 }, ...o,
 })
 const GATES: Record<string, Rec | null> = {
   queued: null,
-  verifying: gate({ decision_id: null, live: true, status: 'running', ok: false, local_layer_a: 'running', formal_spec: 'queued', started_at: '2099-01-01T00:00:00Z' }),
-  blocked: gate({ status: 'fail', ok: false, local_layer_a: 'fail', counts: { harness_passed: 2, harness_total: 3 } }),
+  verifying: gate({ decision_id: null, live: true, status: 'running', ok: false, mechanical_checks: 'running', formal_spec: 'queued', started_at: '2099-01-01T00:00:00Z' }),
+  blocked: gate({ status: 'fail', ok: false, mechanical_checks: 'fail', counts: { harness_passed: 2, harness_total: 3 } }),
   waiting: gate({ status: 'pending', ok: false, ci_gate: { policy: 'require', required: true, status: 'pending' } }),
 }
 
 function render(cards: Rec[], g: Rec | null, filter = 'all') {
   env.queryData = {
-    cards: { data: { cards, workstreams: { [T]: { kind: 'feature', max_fix_rounds: 3, merged_prs: [], deterministic_gates: g ? [g] : [] } } }, isLoading: false, isError: false },
+    cards: { data: { cards, workstreams: { [T]: { kind: 'feature', max_fix_rounds: 3, merged_prs: [], mechanical_verifications: g ? [g] : [] } } }, isLoading: false, isError: false },
     trail: { data: { decisions: [] }, isLoading: false, isError: false },
   }
   const m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
@@ -61,7 +61,7 @@ describe('a workstream with an unfinished Delivery Unit', () => {
   test('a merged unit with a stale live gate stays completed and out of the Active filter', () => {
     const merged = (filter = 'all') => {
       env.queryData = {
-        cards: { data: { cards: BUILD, workstreams: { [T]: { kind: 'feature', max_fix_rounds: 3, merged_prs: [140], deterministic_gates: [GATES.verifying] } } }, isLoading: false, isError: false },
+        cards: { data: { cards: BUILD, workstreams: { [T]: { kind: 'feature', max_fix_rounds: 3, merged_prs: [140], mechanical_verifications: [GATES.verifying] } } }, isLoading: false, isError: false },
         trail: { data: { decisions: [] }, isLoading: false, isError: false },
       }
       const m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
@@ -93,7 +93,7 @@ const unitCards = (n: number, status = 'done', verified = false): Rec[] => {
 
 function renderUnits(cards: Rec[], gates: Rec[], merged: number[], filter: string) {
   env.queryData = {
-    cards: { data: { cards, workstreams: { [T]: { kind: 'feature', max_fix_rounds: 3, merged_prs: merged, deterministic_gates: gates } } }, isLoading: false, isError: false },
+    cards: { data: { cards, workstreams: { [T]: { kind: 'feature', max_fix_rounds: 3, merged_prs: merged, mechanical_verifications: gates } } }, isLoading: false, isError: false },
     trail: { data: { decisions: [] }, isLoading: false, isError: false },
   }
   const m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })

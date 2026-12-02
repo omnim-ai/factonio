@@ -138,6 +138,17 @@ var GH_SLUG = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 var isPlainRecord = (v) => !!v && typeof v === "object" && !Array.isArray(v);
 var recordOr = (v) => v && typeof v === "object" ? v : {};
 var fieldOf = (v, k) => v == null ? undefined : v[k];
+var canonicalField = (v, key, legacy) => {
+  const r = recordOr(v);
+  return Object.hasOwn(r, key) ? r[key] : Object.hasOwn(r, legacy) ? r[legacy] : undefined;
+};
+function withCanonicalKey(r, key, legacy) {
+  const out = { ...r };
+  delete out[legacy];
+  if (Object.hasOwn(r, key) || Object.hasOwn(r, legacy))
+    out[key] = canonicalField(r, key, legacy);
+  return out;
+}
 var arrayOr = (v) => Array.isArray(v) ? v : [];
 var HOLDOUT_RE = /holdout/i;
 var ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
@@ -1264,7 +1275,7 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 
 .fc-sb-i[data-icon="ring"] path { stroke-dasharray: 2 1.7; }
 
-/* Mechanical Verification: a header + status pill over a 3-column Harness · Formal · CI pillar grid */
+/* Mechanical Verification: a header + status pill over a 3-column Harness · Formal · CI check group grid */
 .fc-vf-checks { flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 0; padding: 0; }
 .fc-vf-checks > .fc-vf-btn { width: 100%; min-height: var(--vf-head-h); padding: 5px 8px; flex-wrap: wrap; row-gap: 3px; }
 .fc-vf-ck-pill { flex: none; margin-left: auto; display: inline-flex; align-items: center; gap: 3px; height: 17px; padding: 0 6px; border-radius: 999px; font-size: 10px; font-weight: 600; white-space: nowrap; border: 1px solid color-mix(in srgb, var(--fc-tone, var(--ui-text-secondary)) 34%, transparent); background: color-mix(in srgb, var(--fc-tone, var(--ui-text-secondary)) 12%, transparent); color: color-mix(in srgb, var(--fc-tone, var(--ui-text-secondary)) 70%, var(--ui-text-primary)); }
@@ -1288,7 +1299,7 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 .fc-vf-ck[data-state="queued"] .fc-sb-i, .fc-vf-ck[data-state="queued"] > .v { color: var(--ui-text-tertiary); font-weight: 500; }
 .fc-vf-ck-dur { padding-left: 14px; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 9.5px; color: var(--ui-text-secondary); white-space: nowrap; }
 .fc-vf-ck[data-state="fail"] .fc-vf-ck-dur { color: var(--fc-sb-danger-text); font-weight: 600; }
-/* slow-running: a calm amber wash on the running pillar, never on finished or queued ones */
+/* slow-running: a calm amber wash on the running check group, never on finished or queued ones */
 .fc-vf-ck[data-slow="true"] { background: color-mix(in srgb, var(--fc-sb-warn) 8%, transparent); }
 .fc-vf-ck[data-slow="true"] .fc-sb-i, .fc-vf-ck[data-slow="true"] .fc-vf-ck-dur { color: var(--fc-sb-warn-text); font-weight: 600; }
 .fc-vf-ck[data-slow="true"] .t { color: var(--ui-text-primary); }
@@ -1347,7 +1358,7 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 .fc-vf-ck-row + .fc-vf-ck-row { border-top: 1px solid var(--ui-stroke-tertiary); padding-top: 5px; }
 .fc-vf-ck-row-btn { width: 100%; display: flex; align-items: center; gap: 5px; min-width: 0; min-height: 22px; padding: 1px 2px; border: 0; border-radius: 4px; background: transparent; font-size: 11px; text-align: left; cursor: pointer; }
 .fc-vf-ck-row-btn:hover { background: var(--ui-row-hover-background); }
-/* Name, Slow cue and value wrap as a group: on a narrow pane the timing reflows to a second line, never squeezing the pillar name. */
+/* Name, Slow cue and value wrap as a group: on a narrow pane the timing reflows to a second line, never squeezing the check group name. */
 .fc-vf-ck-row-main { flex: 1 1 auto; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; column-gap: 5px; row-gap: 2px; }
 .fc-vf-ck-row-name { flex: 0 0 auto; max-width: 100%; font-weight: 600; color: var(--ui-text-primary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .fc-vf-ck-row-val { flex: none; margin-left: auto; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10px; color: var(--ui-text-secondary); white-space: nowrap; }
@@ -1363,7 +1374,7 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 .fc-vf-ck-row[data-slow="true"] > .fc-vf-ck-row-btn { background: color-mix(in srgb, var(--fc-sb-warn) 8%, transparent); }
 .fc-vf-ck-row[data-slow="true"] .fc-sb-i, .fc-vf-ck-row[data-slow="true"] .fc-vf-ck-dur { color: var(--fc-sb-warn-text); font-weight: 600; }
 .fc-vf-slow-cue { flex: none; display: inline-flex; align-items: center; height: 15px; padding: 0 5px; border-radius: 999px; font-size: 9.5px; font-weight: 600; background: color-mix(in srgb, var(--fc-sb-warn) 20%, transparent); color: var(--fc-sb-warn-text); white-space: nowrap; }
-/* per-hook breakdown: a compact, read-only, scrollable list beneath the pillar rows */
+/* per-hook breakdown: a compact, read-only, scrollable list beneath the check group rows */
 .fc-vf-hooks-sec { display: flex; flex-direction: column; gap: 3px; min-width: 0; padding: 6px 0 3px; border-top: 1px solid var(--ui-stroke-tertiary); }
 .fc-vf-hooks-h { margin: 0; font-size: 9.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: var(--ui-text-tertiary); }
 .fc-vf-hooks { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 1px; min-width: 0; max-height: 180px; overflow-y: auto; scrollbar-width: thin; }
@@ -1733,12 +1744,13 @@ function isMergedGate(g, mergedPrs) {
     return false;
   return arrayOr(mergedPrs).some((e) => e === n || isPlainRecord(e) && e.number === n && sameRepo(e.repo, g.repo_slug || g.repo));
 }
+var workstreamMechanicalVerifications = (meta) => canonicalField(meta, "mechanical_verifications", "deterministic_gates");
 function hasLiveChecks(workstreams) {
   if (!isPlainRecord(workstreams))
     return false;
   for (const ws of Object.values(workstreams)) {
     const meta = recordOr(ws);
-    for (const g of arrayOr(fieldOf(meta, "deterministic_gates"))) {
+    for (const g of arrayOr(workstreamMechanicalVerifications(meta))) {
       if (isLiveGate(g) && !isMergedGate(g, meta.merged_prs))
         return true;
     }
@@ -1759,7 +1771,7 @@ var VF_WORD = { done: "Passed", running: "Running", queued: "Queued", pending: "
 var VF_ICON = { done: "check", queued: "ring", pending: "ring", held: "dash", fast: "bolt", attention: "x", needs_input: "ring", running: "ring" };
 var BUILD_WORD = { done: "Done", running: "Running", attention: "Blocked", needs_input: "Needs reply", queued: "Queued", pending: "Queued" };
 var CK_WORD = { pass: "Passed", fail: "Blocked", pending: "Running", skipped: "Skipped", queued: "Queued", running: "Running" };
-var PILLAR_WORD = { pass: "Passed", fast: "Fast-path", fail: "Failed", pending: "Waiting", skipped: "Skipped", queued: "Queued", running: "Running" };
+var CHECK_GROUP_WORD = { pass: "Passed", fast: "Fast-path", fail: "Failed", pending: "Waiting", skipped: "Skipped", queued: "Queued", running: "Running" };
 var CK_ICON = { pass: "check", fast: "bolt", fail: "x", pending: "ring", skipped: "dash", queued: "ring", running: "ring" };
 var CK_SR = { pass: "passed", fast: "passed, fast-path", fail: "failed", pending: "waiting", skipped: "skipped", queued: "queued", running: "running" };
 var wordOf = (table, key) => typeof key === "string" && Object.hasOwn(table, key) ? table[key] : undefined;
@@ -1799,7 +1811,7 @@ function pipelineChecks(flow, checks) {
   const aiHeld = flow.diff === "held" || flow.bb === "held";
   return { ck, held: ck?.blocked && aiHeld ? ck.status : undefined };
 }
-var pillarWord = (state) => wordOf(PILLAR_WORD, state) ?? state;
+var checkGroupWord = (state) => wordOf(CHECK_GROUP_WORD, state) ?? state;
 var RATIO = /^(\d+)\/(\d+)$/;
 function parseRatio(n) {
   const m = typeof n === "string" ? RATIO.exec(n) : null;
@@ -1811,10 +1823,10 @@ function isFailingRatio(n) {
 }
 function harnessValue(h) {
   if (h.state === "skipped" || h.state === "queued")
-    return pillarWord(h.state);
+    return checkGroupWord(h.state);
   if (h.state === "fail")
     return isFailingRatio(h.n) ? h.n : "Failed";
-  return h.n || (h.state === "fast" ? "Passed" : pillarWord(h.state));
+  return h.n || (h.state === "fast" ? "Passed" : checkGroupWord(h.state));
 }
 function ciValue(ci) {
   if (ci.state === "skipped")
@@ -1823,7 +1835,7 @@ function ciValue(ci) {
   return ci.n ? `${word} ${ci.n}` : word;
 }
 function checkValues(c) {
-  return { harness: harnessValue(c.harness), formal: pillarWord(c.formal.state), ci: ciValue(c.ci) };
+  return { harness: harnessValue(c.harness), formal: checkGroupWord(c.formal.state), ci: ciValue(c.ci) };
 }
 var RUNNING = {
   build: (f) => f.impl === "running",
@@ -1844,11 +1856,27 @@ function detailAnchor(sel, hasChecks) {
 var retryTitle = (r) => `${retryWord(r)} · sent back by ${r.from === "checks" ? "Mechanical Verification" : "Code Check or Behavior Check"}`;
 
 // desktop-src/pure/checks.ts
+var MECHANICAL_VERIFY_DECISIONS = new Set(["mechanical_verify", "deterministic_verify"]);
+var isMechanicalVerifyDecision = (d) => MECHANICAL_VERIFY_DECISIONS.has(d);
+var MECHANICAL_ONLY_MODES = new Set(["mechanical_only", "layer_a_deterministic"]);
+var isMechanicalOnlyMode = (m) => MECHANICAL_ONLY_MODES.has(m);
+var LEGACY_WIRE_KEYS = [
+  ["mechanical_checks", "local_layer_a"],
+  ["mechanical_checks_failed", "local_layer_a_failed"],
+  ["check_groups", "pillars"],
+  ["check_group_durations", "pillar_durations"]
+];
+function canonicalWire(g) {
+  const out = { ...g };
+  for (const [key, legacy] of LEGACY_WIRE_KEYS)
+    out[key] = canonicalField(g, key, legacy);
+  return out;
+}
 var CHECK_STATUSES = new Set(["pass", "fail", "pending", "skipped"]);
 var isCheckStatus = (s) => typeof s === "string" && CHECK_STATUSES.has(s);
 var checkStatus = (s, dflt) => isCheckStatus(s) ? s : dflt;
-var LIVE_PILLAR_STATES = new Set(["queued", "running"]);
-var pillarStatus = (s, dflt, live) => live && LIVE_PILLAR_STATES.has(s) ? s : checkStatus(s, dflt);
+var LIVE_CHECK_GROUP_STATES = new Set(["queued", "running"]);
+var checkGroupStatus = (s, dflt, live) => live && LIVE_CHECK_GROUP_STATES.has(s) ? s : checkStatus(s, dflt);
 var HOOK_STATUSES = new Set(["pending", "running", "pass", "fail"]);
 var statusOf = (v) => typeof v === "string" ? v : v && typeof v === "object" ? recordOr(v).status : undefined;
 var countOf = (v) => typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : 0;
@@ -1898,7 +1926,7 @@ function loosenFields(g, counts) {
   const findings = Array.isArray(glObj.findings) ? glObj.findings.length : 0;
   return { loosened, findings: countOf(counts.gate_loosening_findings ?? findings) };
 }
-var LAYER_A_PHRASE = {
+var MECHANICAL_CHECK_PHRASE = {
   harness_valid: "Harness manifest invalid",
   doctor: "Doctor failed",
   cqs: "Code quality check failed",
@@ -1908,17 +1936,17 @@ var LAYER_A_PHRASE = {
   not_run: "Harness checks did not run",
   other: "Non-hook Harness check failed"
 };
-var LAYER_A_ORDER = Object.keys(LAYER_A_PHRASE);
+var MECHANICAL_CHECK_ORDER = Object.keys(MECHANICAL_CHECK_PHRASE);
 var HARNESS_FLAGS = [["harness_valid", "harness_valid"], ["doctor_ok", "doctor"], ["cqs_ok", "cqs"], ["formal_specs_in_sync", "formal_specs_in_sync"]];
 var COMMON_FLAGS = [["scripts_ok", "scripts"], ["repo_clean", "repo_clean"]];
 var HARNESS_TOKENS = new Set(HARNESS_FLAGS.map(([, t]) => t));
-var LAYER_A_TOKEN_MAP = Object.fromEntries([...HARNESS_FLAGS, ...COMMON_FLAGS].flatMap(([f, t]) => [[f, t], [t, t]]));
+var MECHANICAL_CHECK_TOKEN_MAP = Object.fromEntries([...HARNESS_FLAGS, ...COMMON_FLAGS].flatMap(([f, t]) => [[f, t], [t, t]]));
 var KNOWN_FLAGS = new Set(["ran", "hooks_ok", ...[...HARNESS_FLAGS, ...COMMON_FLAGS].map(([f]) => f)]);
-var isLayerAFlag = (k) => KNOWN_FLAGS.has(k) || k.endsWith("_ok");
-var ordered = (found) => LAYER_A_ORDER.filter((t) => found.has(t));
-var wireToken = (v) => typeof v === "string" && Object.hasOwn(LAYER_A_PHRASE, v) ? v : "other";
+var isMechanicalCheckFlag = (k) => KNOWN_FLAGS.has(k) || k.endsWith("_ok");
+var ordered = (found) => MECHANICAL_CHECK_ORDER.filter((t) => found.has(t));
+var wireToken = (v) => typeof v === "string" && Object.hasOwn(MECHANICAL_CHECK_PHRASE, v) ? v : "other";
 function subCheckToken(v, harnessPresent) {
-  const t = typeof v === "string" && Object.hasOwn(LAYER_A_TOKEN_MAP, v) ? LAYER_A_TOKEN_MAP[v] : "other";
+  const t = typeof v === "string" && Object.hasOwn(MECHANICAL_CHECK_TOKEN_MAP, v) ? MECHANICAL_CHECK_TOKEN_MAP[v] : "other";
   return HARNESS_TOKENS.has(t) && !harnessPresent ? "other" : t;
 }
 function subCheckTokens(la, harnessPresent) {
@@ -1927,8 +1955,8 @@ function subCheckTokens(la, harnessPresent) {
   const extra = la.failed_sub_checks;
   return Array.isArray(extra) ? extra.map((v) => subCheckToken(v, harnessPresent)) : ["other"];
 }
-function rawLayerATokens(la, harnessPresent) {
-  const failed = new Set(Object.keys(la).filter((k) => isLayerAFlag(k) && la[k] !== true));
+function rawMechanicalCheckTokens(la, harnessPresent) {
+  const failed = new Set(Object.keys(la).filter((k) => isMechanicalCheckFlag(k) && la[k] !== true));
   if (failed.has("ran"))
     return ["not_run"];
   const found = new Set(subCheckTokens(la, harnessPresent));
@@ -1940,22 +1968,23 @@ function rawLayerATokens(la, harnessPresent) {
       found.add("other");
   return ordered(found);
 }
-function layerAFailedTokens(g) {
-  if (statusOf(g.local_layer_a) !== "fail")
+function mechanicalCheckFailedTokens(wire) {
+  const g = canonicalWire(wire);
+  if (statusOf(g.mechanical_checks) !== "fail")
     return [];
-  const wire = g.local_layer_a_failed;
-  if (Object.hasOwn(g, "local_layer_a_failed") && wire != null)
-    return Array.isArray(wire) ? ordered(new Set(wire.map(wireToken))) : ["other"];
-  return isPlainRecord(g.local_layer_a) ? rawLayerATokens(g.local_layer_a, g.harness_present === true) : [];
+  const failed = g.mechanical_checks_failed;
+  if (failed != null)
+    return Array.isArray(failed) ? ordered(new Set(failed.map(wireToken))) : ["other"];
+  return isPlainRecord(g.mechanical_checks) ? rawMechanicalCheckTokens(g.mechanical_checks, g.harness_present === true) : [];
 }
-function layerAFields(g, counts) {
-  const la = isPlainRecord(g.local_layer_a) ? g.local_layer_a : {};
+function mechanicalCheckFields(g, counts) {
+  const la = isPlainRecord(g.mechanical_checks) ? g.mechanical_checks : {};
   const scriptsRun = countOf(counts.scripts_run ?? la.scripts_run);
-  return { harnessFailed: layerAFailedTokens(g), scriptsRun, scriptsPassed: Math.min(countOf(counts.scripts_passed ?? la.scripts_passed), scriptsRun) };
+  return { harnessFailed: mechanicalCheckFailedTokens(g), scriptsRun, scriptsPassed: Math.min(countOf(counts.scripts_passed ?? la.scripts_passed), scriptsRun) };
 }
-function pillarTiming(g, key) {
-  const p = recordOr(recordOr(g.pillars)[key]);
-  return { startedAt: isoOrNull(p.started_at), durationS: durationOrNull(p.duration_s ?? recordOr(g.pillar_durations)[key]) };
+function checkGroupTiming(g, key) {
+  const p = recordOr(recordOr(g.check_groups)[key]);
+  return { startedAt: isoOrNull(p.started_at), durationS: durationOrNull(p.duration_s ?? recordOr(g.check_group_durations)[key]) };
 }
 function hasControlChar(s) {
   for (const ch of s) {
@@ -1991,30 +2020,31 @@ function timingFields(g) {
     live: g.live === true && g.status === "running",
     startedAt: isoOrNull(g.started_at),
     durationS: durationOrNull(g.duration_s),
-    timings: { harness: pillarTiming(g, "harness"), formal: pillarTiming(g, "formal"), ci: pillarTiming(g, "ci") },
+    timings: { harness: checkGroupTiming(g, "harness"), formal: checkGroupTiming(g, "formal"), ci: checkGroupTiming(g, "ci") },
     hooks: hooksOf(g.hooks)
   };
 }
-function normalizeGate(g, decisionId) {
+function normalizeGate(wire, decisionId) {
+  const g = canonicalWire(wire);
   const counts = isPlainRecord(g.counts) ? g.counts : {};
   return {
     status: g.status,
     ...timingFields(g),
     harnessPresent: g.harness_present,
     targetMode: g.target_mode,
-    harness: statusOf(g.local_layer_a),
+    harness: statusOf(g.mechanical_checks),
     ...harnessCounts(g, counts),
-    ...layerAFields(g, counts),
+    ...mechanicalCheckFields(g, counts),
     ...formalFields(g, counts),
     ...ciFields(g, counts),
     ...loosenFields(g, counts),
-    fastMode: g.blackbox_mode === "layer_a_deterministic",
+    fastMode: isMechanicalOnlyMode(g.blackbox_mode),
     headSha: headShaOf(g.head_sha),
     ts: g.ts,
     decisionId: typeof decisionId === "string" ? decisionId : null
   };
 }
-var isActiveReceipt = (d) => isPlainRecord(d) && d.decision === "deterministic_verify" && !d.is_superseded && !!d.evidence && typeof d.evidence === "object";
+var isActiveReceipt = (d) => isPlainRecord(d) && isMechanicalVerifyDecision(d.decision) && !d.is_superseded && !!d.evidence && typeof d.evidence === "object";
 var byTsDesc = (a, b) => (trailMs(b.ts) ?? 0) - (trailMs(a.ts) ?? 0);
 function trailGate(unit, trailRows) {
   const rows = arrayOr(trailRows).filter(isActiveReceipt).filter((d) => gateMatchesUnit(d.evidence, unit, d.repo_slug || d.evidence.repo));
@@ -2027,17 +2057,17 @@ function findUnitGate(unit, gates, trailRows) {
 }
 var failedText = (label, n) => n ? `${label} failed (${n} checks passed)` : `${label} failed`;
 var formalFailText = (n) => n.formalInSync ? "Formal Check failed" : `Formal Check out of sync (${n.formalStale || 1} of ${n.formalHooks || 1} stale)`;
-function layerAPhrase(t, n) {
+function mechanicalCheckPhrase(t, n) {
   const scripts = t === "scripts" && n.scriptsPassed < n.scriptsRun ? ` (${n.scriptsPassed}/${n.scriptsRun} passed)` : "";
-  return LAYER_A_PHRASE[t] + scripts;
+  return MECHANICAL_CHECK_PHRASE[t] + scripts;
 }
-var layerAReason = (n) => n.harnessFailed.map((t) => layerAPhrase(t, n)).join(", ");
+var mechanicalCheckReason = (n) => n.harnessFailed.map((t) => mechanicalCheckPhrase(t, n)).join(", ");
 var allHooksPassedText = (total) => `Harness check failed (all ${total} hooks passed)`;
 function harnessFailText(n, harness) {
   if (harness.n)
     return failedText("Harness", harness.n);
   if (n.harnessFailed.length > 0)
-    return layerAReason(n);
+    return mechanicalCheckReason(n);
   return n.harnessTotal > 0 ? allHooksPassedText(n.harnessTotal) : "Harness failed";
 }
 function failReason(n, harness, formal, ci) {
@@ -2049,11 +2079,13 @@ function failReason(n, harness, formal, ci) {
     return formalFailText(n);
   if (ci.state === "fail")
     return failedText("GitHub CI", ci.n);
-  return n.harnessFailed.length > 0 ? layerAReason(n) : "Mechanical Verification failed";
+  return n.harnessFailed.length > 0 ? mechanicalCheckReason(n) : "Mechanical Verification failed";
 }
 function gateReason(n, status, harness, formal, ci) {
   if (status === "fail")
     return ["AI checks held", failReason(n, harness, formal, ci)];
+  if (status === "pending" && ci.state !== "pending" && harness.state === "pending")
+    return ["Waiting for the Harness", null];
   if (status === "pending")
     return ["Waiting on GitHub CI", `${plural(n.ciPending, "check", "checks")} pending`];
   if (status === "skipped")
@@ -2065,22 +2097,28 @@ function noHarnessStatus(status, ciState) {
     return status;
   return ciState === "fail" || ciState === "pending" ? ciState : "skipped";
 }
+function harnessBoundStatus(status, harness) {
+  if (status !== "pass")
+    return status;
+  const h = checkStatus(harness, "pending");
+  return h === "fail" || h === "pending" ? h : status;
+}
 function unitCheckStatus(n, ciState) {
   if (n.live)
     return "running";
   const status = checkStatus(n.status, "pending");
-  return n.harnessPresent === false ? noHarnessStatus(status, ciState) : status;
+  return n.harnessPresent === false ? noHarnessStatus(status, ciState) : harnessBoundStatus(status, n.harness);
 }
-var hideHarnessRatio = (n, state) => n.loosened || n.harnessPresent === false || state === "fail" && n.harnessPassed >= n.harnessTotal;
-function harnessPillar(n, fastPath) {
+var hideHarnessRatio = (n, state) => n.loosened || n.harnessPresent === false || state === "pending" && !n.live || state === "fail" && n.harnessPassed >= n.harnessTotal;
+function harnessCheckGroup(n, fastPath) {
   const noHarness = !n.live && n.harnessPresent === false;
-  let state = noHarness ? "skipped" : n.loosened ? "fail" : pillarStatus(n.harness, "pending", n.live);
+  let state = noHarness ? "skipped" : n.loosened ? "fail" : checkGroupStatus(n.harness, "pending", n.live);
   if (fastPath && state === "pass")
     state = "fast";
   const hidden = state === "queued" || hideHarnessRatio(n, state);
   return { state, n: hidden ? null : ratio(n.harnessPassed, n.harnessTotal), ...n.timings.harness };
 }
-function ciPillar(n, state) {
+function ciCheckGroup(n, state) {
   const counted = state !== "skipped" && state !== "queued";
   return { state, n: counted ? ratio(n.ciPassed, n.ciPassed + n.ciFailed + n.ciPending) : null, policy: n.ciPolicy, ...n.timings.ci };
 }
@@ -2089,25 +2127,25 @@ function buildAfterGate(unit, n) {
   const impl = latestCard(arrayOr(unit.cards).filter((c) => isPlainRecord(c) && normalizeWirePhase(c.phase) === "implement"));
   return !!impl && gateAt !== null && Number.isFinite(gateAt) && Number(impl.created_at) * 1000 > gateAt;
 }
-function checksLead(n, status, fastPath, pillars) {
-  const [lead, reason] = gateReason(n, status, ...pillars);
+function checksLead(n, status, fastPath, groups) {
+  const [lead, reason] = gateReason(n, status, ...groups);
   if (lead)
     return [lead, reason];
   if (fastPath)
     return ["Behavior Check covered by Harness", reason];
   return status === "pass" && n.targetMode === "local" ? ["Local branch", "GitHub CI skipped"] : [lead, reason];
 }
-function resolveUnitPhase3a(unit, gates, trailRows = null) {
+function resolveUnitMechanicalVerification(unit, gates, trailRows = null) {
   const u = unit || {};
   const n = findUnitGate(u, gates, trailRows);
   if (!n || buildAfterGate(u, n))
     return null;
-  const ciState = pillarStatus(n.ci, "pending", n.live);
+  const ciState = checkGroupStatus(n.ci, "pending", n.live);
   const status = unitCheckStatus(n, ciState);
-  const fastPath = n.fastMode && status === "pass";
-  const harness = harnessPillar(n, fastPath);
-  const formal = { state: pillarStatus(n.formal, "skipped", n.live), ...n.timings.formal };
-  const ci = ciPillar(n, ciState);
+  const fastPath = n.fastMode && status === "pass" && n.harness === "pass";
+  const harness = harnessCheckGroup(n, fastPath);
+  const formal = { state: checkGroupStatus(n.formal, "skipped", n.live), ...n.timings.formal };
+  const ci = ciCheckGroup(n, ciState);
   const [lead, reason] = checksLead(n, status, fastPath, [harness, formal, ci]);
   const timing = { live: n.live, startedAt: n.startedAt, durationS: n.durationS, hooks: n.hooks };
   return { status, ...timing, fastPath, blocked: status === "fail" || status === "pending", harness, formal, ci, lead, reason, decisionId: n.decisionId, headSha: n.headSha };
@@ -2129,17 +2167,17 @@ var QUEUED_CHECKS = Object.freeze({
   headSha: null
 });
 var displayUnitChecks = (checks) => checks ?? QUEUED_CHECKS;
-var PILLAR_KEYS = ["harness", "formal", "ci"];
+var CHECK_GROUP_KEYS = ["harness", "formal", "ci"];
 var PENDING_ORDER = ["ci", "harness", "formal"];
-var pillarState = (c, k) => c[k].state;
-function blockingCheckPillar(c) {
+var checkGroupState = (c, k) => c[k].state;
+function blockingCheckGroup(c) {
   if (!c.blocked)
     return null;
-  return PILLAR_KEYS.find((k) => pillarState(c, k) === "fail") ?? PENDING_ORDER.find((k) => pillarState(c, k) === "pending") ?? null;
+  return CHECK_GROUP_KEYS.find((k) => checkGroupState(c, k) === "fail") ?? PENDING_ORDER.find((k) => checkGroupState(c, k) === "pending") ?? null;
 }
-var PILLAR_LABEL = { harness: "Harness", formal: "Formal Check", ci: "GitHub CI" };
-var PILLAR_TONE = { pass: "ok", fast: "ok", fail: "bad", pending: "run", running: "run" };
-var pillarTone = (state) => Object.hasOwn(PILLAR_TONE, state) ? PILLAR_TONE[state] : "wait";
+var CHECK_GROUP_LABEL = { harness: "Harness", formal: "Formal Check", ci: "GitHub CI" };
+var CHECK_GROUP_TONE = { pass: "ok", fast: "ok", fail: "bad", pending: "run", running: "run" };
+var checkGroupTone = (state) => Object.hasOwn(CHECK_GROUP_TONE, state) ? CHECK_GROUP_TONE[state] : "wait";
 var ofTotal = (n, what) => {
   const [a, b] = (n || "").split("/");
   return a && b ? `${a} of ${b} ${what} passed` : null;
@@ -2167,18 +2205,18 @@ function ciDetail(ci) {
   const base = counts ?? fixed(CI_DETAIL, ci.state);
   return ci.policy ? `${base} · CI pre-gate ${ci.policy}` : base;
 }
-function pillarDetail(c, k) {
+function checkGroupDetail(c, k) {
   if (k === "harness")
     return harnessDetail(c);
   return k === "formal" ? fixed(FORMAL_DETAIL, c.formal.state) : ciDetail(c.ci);
 }
-function checkPillarRows(c) {
+function checkGroupRows(c) {
   const values = checkValues(c);
-  const blocking = blockingCheckPillar(c);
-  return PILLAR_KEYS.map((key) => {
-    const state = pillarState(c, key);
+  const blocking = blockingCheckGroup(c);
+  return CHECK_GROUP_KEYS.map((key) => {
+    const state = checkGroupState(c, key);
     const held = key === blocking;
-    return { key, label: PILLAR_LABEL[key], state, value: values[key], tone: pillarTone(state), detail: pillarDetail(c, key), heldLead: held ? c.lead || "AI checks held" : null, heldReason: held ? c.reason : null };
+    return { key, label: CHECK_GROUP_LABEL[key], state, value: values[key], tone: checkGroupTone(state), detail: checkGroupDetail(c, key), heldLead: held ? c.lead || "AI checks held" : null, heldReason: held ? c.reason : null };
   });
 }
 function resolveGateVerifyOnCi(repo, defaults) {
@@ -2596,6 +2634,7 @@ var DECISION_TITLES = {
   override_gate: "Human gate override",
   close_pr: "PR closed",
   archive_workstream: "Workstream archived",
+  mechanical_verify: "Automated checks",
   deterministic_verify: "Automated checks"
 };
 function humanDecision(code) {
@@ -2810,23 +2849,23 @@ var acCiPolicy = (e) => {
   const policy = isPlainRecord(e.ci_gate) ? e.ci_gate.policy : undefined;
   return statusOf(e.ci_gate) !== undefined && isCiPreGate(policy) ? ` · CI pre-gate ${policy}` : "";
 };
-function automatedChecksPills(e, gh) {
+function mechanicalVerifyPills(e, gh) {
   const out = [
     acTargetPill(e, gh),
-    acStatusPill("harness", "Harness", "Harness", e.local_layer_a),
+    acStatusPill("harness", "Harness", "Harness", e.mechanical_checks),
     acStatusPill("formal", "Formal", "Formal Check", e.formal_spec),
     acStatusPill("ci", "CI", "GitHub CI", e.ci_gate, acCiPolicy(e))
   ].filter((p) => !!p);
-  if (e.blackbox_mode === "layer_a_deterministic")
+  if (isMechanicalOnlyMode(e.blackbox_mode) && statusOf(e.mechanical_checks) === "pass")
     out.push({ key: "fast", text: "Fast-path", tone: "info", title: "Behavior Check covered by Harness" });
   if (typeof e.head_sha === "string" && e.head_sha)
     out.push({ key: "head_sha", text: e.head_sha.slice(0, 7), title: "Commit" });
   return out;
 }
 function evidencePills(d, gh) {
+  if (isMechanicalVerifyDecision(d?.decision))
+    return mechanicalVerifyPills(safeEvidence(withCanonicalKey(decisionEvidence(d), "mechanical_checks", "local_layer_a")), gh);
   const e = safeEvidence(decisionEvidence(d));
-  if (d?.decision === "deterministic_verify")
-    return automatedChecksPills(e, gh);
   const out = [];
   deliveryPills(e, gh, out);
   signalPills(e, out);
@@ -3046,7 +3085,7 @@ var scanRank = (key) => {
 };
 function scanEvidence(d, gh, max = 3) {
   const pills = evidencePills(d, gh);
-  if (d?.decision === "deterministic_verify")
+  if (isMechanicalVerifyDecision(d?.decision))
     return { top: pills.slice(0, max + 1), more: Math.max(0, pills.length - max - 1) };
   const ranked = [...pills].sort((a, b) => scanRank(a.key) - scanRank(b.key));
   const top = ranked.slice(0, max);
@@ -6841,7 +6880,6 @@ function checkFacts(rounds, merged, checks) {
     checksRunning: !merged && checks?.live === true && checks.status === "running"
   };
 }
-var wsGates = (wsMeta) => fieldOf(recordOr(wsMeta), "deterministic_gates");
 function buildUnit(key, cards, wsCards, o) {
   const kind = unitKindOf(key);
   const pr = unitPr(key, cards);
@@ -6854,7 +6892,7 @@ function buildUnit(key, cards, wsCards, o) {
   const allDone = cards.every((c) => statusBucket(c, wsCards, o.wsMeta, o.trailRows) === "done");
   const panelHold = merged ? null : unitPanelHold(rounds, o.panels);
   const branch = kind === "local" ? key.slice("local:".length) : null;
-  const checks = resolveUnitPhase3a({ kind, number: pr.number, repo: pr.repo, branch, cards }, wsGates(o.wsMeta), o.trailRows);
+  const checks = resolveUnitMechanicalVerification({ kind, number: pr.number, repo: pr.repo, branch, cards }, workstreamMechanicalVerifications(o.wsMeta), o.trailRows);
   const facts = { human, merged, allDone, panelHold, ...checkFacts(rounds, merged, checks) };
   const status = unitStatus(cards, wsCards, facts);
   const unit = {
@@ -7598,7 +7636,7 @@ function SupersessionChain({ d, chain, open, loading, failed, onToggle }) {
     ]
   });
 }
-var waitingOnCi = (d) => d.decision === "deterministic_verify" && low(d.result) === "pending";
+var waitingOnCi = (d) => isMechanicalVerifyDecision(d.decision) && low(d.result) === "pending";
 function decisionAccent(d, tier, findings) {
   if (tier !== 1)
     return waitingOnCi(d) ? "warn" : undefined;
@@ -10849,7 +10887,7 @@ function TrailItem({ d, why, hideCard }) {
   const whyText = why ? barrierStr(d.why) : null;
   const sup = !!d.is_superseded;
   const pills = trailEvidencePills(d, null).filter((p) => !(hideCard && p.key === "card_id"));
-  const chips = trailEvidenceChips(pills, d.decision === "deterministic_verify" ? 4 : 3);
+  const chips = trailEvidenceChips(pills, isMechanicalVerifyDecision(d.decision) ? 4 : 3);
   return /* @__PURE__ */ jsxs28("li", {
     className: "fc-sb-trail-item",
     "data-id": d.id,
@@ -12406,7 +12444,7 @@ function heldCallout(key, c, lead, reason, id) {
     ]
   }, key);
 }
-var pillarBody = (row, c, id) => row.heldLead ? heldCallout("held", c, row.heldLead, row.heldReason, id) : /* @__PURE__ */ jsx37("p", {
+var checkGroupBody = (row, c, id) => row.heldLead ? heldCallout("held", c, row.heldLead, row.heldReason, id) : /* @__PURE__ */ jsx37("p", {
   className: "fc-vf-ck-row-sub",
   id,
   children: row.detail
@@ -12432,7 +12470,7 @@ function rowValue(row, t) {
     ]
   }, "v");
 }
-function PillarRow({ id, row, c, open, onToggle, nowMs }) {
+function CheckGroupRowView({ id, row, c, open, onToggle, nowMs }) {
   const subId = `${id}-${row.key}`;
   const t = checkTimer(c[row.key], row.state, nowMs);
   return /* @__PURE__ */ jsxs35("li", {
@@ -12445,7 +12483,7 @@ function PillarRow({ id, row, c, open, onToggle, nowMs }) {
       /* @__PURE__ */ jsxs35("button", {
         type: "button",
         className: "fc-vf-ck-row-btn",
-        "data-action": "toggle-check-pillar",
+        "data-action": "toggle-check-group",
         "data-check": row.key,
         "aria-expanded": ariaBool(open),
         "aria-controls": open ? subId : undefined,
@@ -12471,7 +12509,7 @@ function PillarRow({ id, row, c, open, onToggle, nowMs }) {
           }, "c")
         ]
       }, "b"),
-      open ? pillarBody(row, c, subId) : null
+      open ? checkGroupBody(row, c, subId) : null
     ]
   });
 }
@@ -12525,8 +12563,8 @@ function hookList(c, nowMs) {
 }
 function ChecksBreakdown({ id, c, nowMs }) {
   const [choice, setChoice] = useState({});
-  const blocking = blockingCheckPillar(c);
-  const rows = checkPillarRows(c);
+  const blocking = blockingCheckGroup(c);
+  const rows = checkGroupRows(c);
   const stageHeld = c.blocked && !blocking ? heldCallout("stage-held", c, c.lead || "AI checks held", c.reason) : null;
   const why = !c.blocked && c.lead ? /* @__PURE__ */ jsxs35("p", {
     className: "fc-vf-why",
@@ -12545,7 +12583,7 @@ function ChecksBreakdown({ id, c, nowMs }) {
         "aria-label": "Mechanical Verification breakdown",
         children: rows.map((row) => {
           const open = choice[row.key] ?? row.key === blocking;
-          return /* @__PURE__ */ jsx37(PillarRow, {
+          return /* @__PURE__ */ jsx37(CheckGroupRowView, {
             id,
             row,
             c,
@@ -14632,17 +14670,17 @@ var desktop_src_default = {
 };
 export {
   BUILD_WORD,
+  CHECK_GROUP_WORD,
   CK_WORD,
-  PILLAR_WORD,
   VF_WORD,
   activeVerifyLanes,
   archiveErrorText,
   auditSections,
-  blockingCheckPillar,
+  blockingCheckGroup,
   buildSupersessionChains,
   calloutKindLabel,
   canArchiveWorkstream,
-  checkPillarRows,
+  checkGroupRows,
   checkTimer,
   checkValues,
   checksTone,
@@ -14720,7 +14758,7 @@ export {
   resolveGateVerifyOnCi,
   resolveMergeMethod,
   resolvePageTab,
-  resolveUnitPhase3a,
+  resolveUnitMechanicalVerification,
   retriesView,
   routineFoldText,
   safeMarkdownHref,

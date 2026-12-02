@@ -344,7 +344,7 @@ describe('Panel disagreement and Merge Gate hold summaries', () => {
       return { unit, ws: subtitles(section(toggleWs(m, tree, T), T)).map(s => s.text) }
     }
     const counts = { harness_passed: 3, harness_total: 3, formal_hooks: 1, formal_stale: 0, ci_passed: 0, ci_failed: 1, ci_pending: 0, gate_loosening_findings: 0 }
-    const failing = { decision_id: 'd_aaaaaaaaaaaa', ts: '2027-03-01T00:00:00Z', repo: 'acme-api', target_mode: 'pr', pr_number: 68, branch: null, base_branch: 'main', head_sha: 'abcdef0123456789', status: 'fail', ok: false, harness_present: true, local_layer_a: 'pass', formal_spec: 'pass', ci_gate: { policy: 'always', required: true, status: 'fail' }, gate_loosening: false, formal_in_sync: true, counts, blackbox_mode: null }
+    const failing = { decision_id: 'd_aaaaaaaaaaaa', ts: '2027-03-01T00:00:00Z', repo: 'acme-api', target_mode: 'pr', pr_number: 68, branch: null, base_branch: 'main', head_sha: 'abcdef0123456789', status: 'fail', ok: false, harness_present: true, mechanical_checks: 'pass', formal_spec: 'pass', ci_gate: { policy: 'always', required: true, status: 'fail' }, gate_loosening: false, formal_in_sync: true, counts, blackbox_mode: null }
 
     test('a disagreeing governing panel shows its dissent lead on the collapsed Unit and Workstream', () => {
       expect(collapsedSubtitles(mountSidebar(cards, meta({})))).toEqual({ unit: ['openai reject vs anthropic pass'], ws: ['openai reject vs anthropic pass'] })
@@ -352,7 +352,7 @@ describe('Panel disagreement and Merge Gate hold summaries', () => {
 
     test('failing Mechanical Verification shows its lead on the collapsed Workstream', () => {
       const reject = c({ id: 't_68r', phase: 'verify-diff', verdict: 'reject', title: '[verify-diff] Code Check', pr: pr(68), parents: ['t_68i'], at: 2, summary: 'Retry loop re-captures without the idempotency key.' })
-      expect(collapsedSubtitles(mountSidebar([impl, reject], meta({ deterministic_gates: [failing] })))).toEqual({ unit: ['AI checks held'], ws: ['AI checks held'] })
+      expect(collapsedSubtitles(mountSidebar([impl, reject], meta({ mechanical_verifications: [failing] })))).toEqual({ unit: ['AI checks held'], ws: ['AI checks held'] })
     })
 
     describe('a Workstream held only by failing Mechanical Verification (Completed Build, unmerged PR, no blocked card)', () => {
@@ -364,7 +364,7 @@ describe('Panel disagreement and Merge Gate hold summaries', () => {
       const sections = (tree: unknown) => findAll(tree, n => n.type === 'section' && typeof n.props['data-tenant'] === 'string').map(h => h.node.props['data-tenant'])
 
       test('is attention, counts as Active with the hot dot, stays under Active and shows the checks lead collapsed', () => {
-        const m = mountSidebar([impl], meta({ deterministic_gates: [failing] }))
+        const m = mountSidebar([impl], meta({ mechanical_verifications: [failing] }))
         let tree = m.render()
         expect([section(tree, T).props['data-state'], section(tree, T).props['data-open']]).toEqual(['attention', 'true'])
         expect(subtitles(tree)).toEqual([])
@@ -378,7 +378,7 @@ describe('Panel disagreement and Merge Gate hold summaries', () => {
       })
 
       test('lights the Active hot dot even when the backend reports counts.unresolved_attention = 0', () => {
-        for (const [extra, n, hot] of [[{ deterministic_gates: [failing] }, '1', 'true'], [{ deterministic_gates: [failing], merged_prs: [{ repo: 'acme/api', number: 68 }] }, '0', null]] as const) {
+        for (const [extra, n, hot] of [[{ mechanical_verifications: [failing] }, '1', 'true'], [{ mechanical_verifications: [failing], merged_prs: [{ repo: 'acme/api', number: 68 }] }, '0', null]] as const) {
           env.queryData = {
             cards: { data: { cards: [impl], workstreams: meta(extra), counts: { unresolved_attention: 0 } }, isLoading: false, isError: false },
             trail: { data: { decisions: [] }, isLoading: false, isError: false },
@@ -388,7 +388,7 @@ describe('Panel disagreement and Merge Gate hold summaries', () => {
         }
       })
 
-      const passing = { deterministic_gates: [{ ...failing, status: 'pass', ok: true, ci_gate: { policy: 'always', required: true, status: 'pass' }, counts: { ...counts, ci_passed: 1, ci_failed: 0 } }] }
+      const passing = { mechanical_verifications: [{ ...failing, status: 'pass', ok: true, ci_gate: { policy: 'always', required: true, status: 'pass' }, counts: { ...counts, ci_passed: 1, ci_failed: 0 } }] }
       const verified = [impl, c({ id: 't_68v', phase: 'verify-diff', verdict: 'pass', title: '[verify-diff] Code Check', pr: pr(68), parents: ['t_68i'], at: 2 }), c({ id: 't_68w', phase: 'verify-blackbox', verdict: 'pass', title: '[verify-blackbox] Behavior Check', pr: pr(68), parents: ['t_68i'], at: 3 })]
 
       test('passing checks on a Build-only round keep it Active (Queued, awaiting verify) with no hot dot', () => {
@@ -398,7 +398,7 @@ describe('Panel disagreement and Merge Gate hold summaries', () => {
       })
 
       for (const [label, extra, cards] of [
-        ['merged', { deterministic_gates: [failing], merged_prs: [{ repo: 'acme/api', number: 68 }] }, [impl]],
+        ['merged', { mechanical_verifications: [failing], merged_prs: [{ repo: 'acme/api', number: 68 }] }, [impl]],
         ['passing checks and verified', passing, verified],
       ] as const) {
         test(`once ${label} it is completed: Active 0, zero subtitles, hidden under Active`, () => {
@@ -429,8 +429,8 @@ describe('Panel disagreement and Merge Gate hold summaries', () => {
 
   test('Mechanical Verification stays deterministic', () => {
     const counts = { harness_passed: 3, harness_total: 3, formal_hooks: 1, formal_stale: 0, ci_passed: 0, ci_failed: 1, ci_pending: 0, gate_loosening_findings: 0 }
-    const receipt = { decision_id: 'd_aaaaaaaaaaaa', ts: '2027-03-01T00:00:00Z', repo: 'acme-api', target_mode: 'pr', pr_number: 68, branch: null, base_branch: 'main', head_sha: 'abcdef0123456789', status: 'fail', ok: false, harness_present: true, local_layer_a: 'pass', formal_spec: 'pass', ci_gate: { policy: 'always', required: true, status: 'fail' }, gate_loosening: false, formal_in_sync: true, counts, blackbox_mode: null }
-    const m = mountSidebar(cards, meta({ deterministic_gates: [receipt], gate_summaries: { 'acme/api#68': att('Gate held', 'Detail.') }, panel_summaries: { vp_3c19e0: att('Split', 'Detail.') } }))
+    const receipt = { decision_id: 'd_aaaaaaaaaaaa', ts: '2027-03-01T00:00:00Z', repo: 'acme-api', target_mode: 'pr', pr_number: 68, branch: null, base_branch: 'main', head_sha: 'abcdef0123456789', status: 'fail', ok: false, harness_present: true, mechanical_checks: 'pass', formal_spec: 'pass', ci_gate: { policy: 'always', required: true, status: 'fail' }, gate_loosening: false, formal_in_sync: true, counts, blackbox_mode: null }
+    const m = mountSidebar(cards, meta({ mechanical_verifications: [receipt], gate_summaries: { 'acme/api#68': att('Gate held', 'Detail.') }, panel_summaries: { vp_3c19e0: att('Split', 'Detail.') } }))
     const tree = selectStage(m, expandDisclosures(m, m.render()), 'pr:acme/api#68', 'checks')
     const detail = get(unitByKey(tree, 'pr:acme/api#68'), byCls('fc-sb-detail'))
     expect(detail.props['data-stage']).toBe('checks')

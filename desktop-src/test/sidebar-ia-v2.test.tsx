@@ -540,13 +540,13 @@ describe('merged and passed units', () => {
     expect([f.type, f.role, f.retry, f.held]).toEqual(['div', 'group', 'muted', null])
     expect(f.grid).toEqual(['build', 'checks', 'verify', 'gate'])
     expect(f.split).toEqual(['code', 'behavior'])
-    // Mechanical Verification always shows, Queued without a deterministic_verify receipt.
+    // Mechanical Verification always shows, Queued without a mechanical_verify receipt.
     expect(f.checks).toBe(1)
     expect(f.labels).toEqual(['Build', 'Mechanical Verification', 'AI Verification', 'Merge Gate'])
     expect(f.cells).toEqual(['Code', 'Behavior'])
     expect(f.subs).toEqual(['Waiting'])
     expect(flowOf(unitByKey(tree, 'pr:acme/api#90')).labels).toEqual(['Build', 'Mechanical Verification', 'AI Verification', 'Merged'])
-    // The spine's SVGs: the 12px pillar icons of the (Queued) Mechanical Verification grid, the 12px
+    // The spine's SVGs: the 12px check group icons of the (Queued) Mechanical Verification grid, the 12px
     // Code | Behavior cell icons and the 16px semantic Git icon on the gate stage.
     expect(f.svgs).toEqual([...Array(5).fill(['fc-sb-i', '0 0 12 12']), ['fc-sb-git', '0 0 16 16']])
   })

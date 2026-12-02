@@ -5,6 +5,7 @@ import { ariaBool } from '../../components/DiagStrip'
 import { Icon } from '../../components/Icons'
 import { InlineSpans } from '../../components/InlineCode'
 import { barrierStr, domSafe } from '../../pure/barrier'
+import { isMechanicalVerifyDecision } from '../../pure/checks'
 import { ROUTE_PATH, TRAIL_SB_TONE } from '../../pure/constants'
 import { fmtTrailClock, phaseDisplayLabel } from '../../pure/formatters'
 import { attentionFlagTitle, decisionTitleSpans, decisionTooltip, inlineTextSpans, trailEvidencePills } from '../../pure/labels'
@@ -52,7 +53,7 @@ function TrailItem({ d, why, hideCard }: { d: TrailDecision; why?: boolean; hide
   const whyText = why ? barrierStr(d.why) : null
   const sup = !!d.is_superseded
   const pills = trailEvidencePills(d, null).filter(p => !(hideCard && p.key === 'card_id'))
-  const chips = trailEvidenceChips(pills, d.decision === 'deterministic_verify' ? 4 : 3)
+  const chips = trailEvidenceChips(pills, isMechanicalVerifyDecision(d.decision) ? 4 : 3)
   return <li className="fc-sb-trail-item" data-id={d.id} data-superseded={String(sup)}>
     {trailItemTop(d, sup)}
     <p className="fc-sb-trail-title" title={decisionTooltip(d.decision)}>

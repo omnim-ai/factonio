@@ -4,6 +4,7 @@ import type { Card, PrRef } from '../types/domain'
 import {
   ANSI_RE, FULL_SHA_RE, GH_PR_URL, GH_SLUG, HEX_SHA, WITHHELD, arrayOr, barrierStr, cardText, domSafe, domToken, fieldOf,
   formatReplyPrompt, isPlainRecord, mentionsHoldout, needsInput, recordOr, safeBasename, safeEvidence, safePrUrl, stripHoldout, stripTag,
+  withCanonicalKey,
 } from './barrier'
 
 // Deterministic: every property runs with a fixed seed.
@@ -40,6 +41,14 @@ describe('JSON narrowing', () => {
     expect(fieldOf({ a: 1 }, 'b')).toBeUndefined()
     expect(fieldOf('abc', 'length')).toBe(3)
     expect(fieldOf(0, 'x')).toBeUndefined()
+  })
+  test('withCanonicalKey selects by own presence and always drops the legacy key', () => {
+    const r = { a: 1, old: 'p' }
+    expect(withCanonicalKey({ a: 1, k: 'f', old: 'p' }, 'k', 'old')).toStrictEqual({ a: 1, k: 'f' })
+    expect(withCanonicalKey({ k: null, old: 'p' }, 'k', 'old')).toStrictEqual({ k: null })
+    expect(withCanonicalKey(r, 'k', 'old')).toStrictEqual({ a: 1, k: 'p' })
+    expect(r).toStrictEqual({ a: 1, old: 'p' })
+    expect(withCanonicalKey({ a: 1 }, 'k', 'old')).toStrictEqual({ a: 1 })
   })
   test('arrayOr', () => {
     const a = [1, 2]

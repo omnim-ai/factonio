@@ -1,9 +1,9 @@
-// --- Automated Checks (`deterministic_verify`) view -----------------------------------------
-// GET /cards `workstreams[tenant].deterministic_gates` (newest per target) or, on older backends, the
-// newest active `deterministic_verify` /trail row → one Unit's scrubbed view. Only enums, counts and the
+// --- Mechanical Verification (`mechanical_verify`) view -----------------------------------------
+// GET /cards `workstreams[tenant].mechanical_verifications` (newest per target) or, on older backends, the
+// newest active `mechanical_verify` /trail row → one Unit's scrubbed view. Only enums, counts and the
 // fixed phrases below ever reach the sidebar: never errors, paths, filenames or raw output.
-import type { Card, CheckHook, CheckPillar, CheckPillarKey, CheckPillarRow, CheckTiming, CiPreGateView, TrailDecision, UnitChecks, UnitCheckTarget } from '../types/domain'
-import { HEX_SHA, arrayOr, barrierStr, isPlainRecord, recordOr } from './barrier'
+import type { Card, CheckHook, CheckGroup, CheckGroupKey, CheckGroupRow, CheckTiming, CiPreGateView, TrailDecision, UnitChecks, UnitCheckTarget } from '../types/domain'
+import { HEX_SHA, arrayOr, barrierStr, canonicalField, isPlainRecord, recordOr } from './barrier'
 import { latestCard, posInt } from './cards'
 import { durationOrNull, isoOrNull, timeoutOrNull } from './checkTimers'
 import { CI_PREGATE_OPTIONS } from './constants'
@@ -12,16 +12,39 @@ import { checkValues, parseRatio } from './pipeline'
 
 type Wire = Readonly<Record<string, unknown>>
 
+// `mechanical_verify` receipts, and historical `deterministic_verify` rows written before the rename.
+const MECHANICAL_VERIFY_DECISIONS: ReadonlySet<unknown> = new Set(['mechanical_verify', 'deterministic_verify'])
+
+export const isMechanicalVerifyDecision = (d: unknown): boolean => MECHANICAL_VERIFY_DECISIONS.has(d)
+
+// Behavior Check `blackbox_mode` covered by Mechanical Checks: canonical and historical values.
+const MECHANICAL_ONLY_MODES: ReadonlySet<unknown> = new Set(['mechanical_only', 'layer_a_deterministic'])
+
+export const isMechanicalOnlyMode = (m: unknown): boolean => MECHANICAL_ONLY_MODES.has(m)
+
+// Renamed receipt keys → their historical names, read only when the canonical key is absent.
+const LEGACY_WIRE_KEYS: readonly (readonly [string, string])[] = [
+  ['mechanical_checks', 'local_layer_a'], ['mechanical_checks_failed', 'local_layer_a_failed'],
+  ['check_groups', 'pillars'], ['check_group_durations', 'pillar_durations']
+]
+
+/** A receipt with every renamed key read canonically (presence-checked, fail closed). */
+function canonicalWire(g: Wire): Wire {
+  const out: Record<string, unknown> = { ...g }
+  for (const [key, legacy] of LEGACY_WIRE_KEYS) out[key] = canonicalField(g, key, legacy)
+  return out
+}
+
 export const CHECK_STATUSES: ReadonlySet<unknown> = new Set(['pass', 'fail', 'pending', 'skipped'])
 
 export const isCheckStatus = (s: unknown): s is string => typeof s === 'string' && CHECK_STATUSES.has(s)
 
 const checkStatus = (s: unknown, dflt: string) => (isCheckStatus(s) ? s : dflt)
 
-// A live run's pillars may also be `queued` / `running`; a completed receipt never is (fail closed).
-const LIVE_PILLAR_STATES: ReadonlySet<unknown> = new Set(['queued', 'running'])
+// A live run's check groups may also be `queued` / `running`; a completed receipt never is (fail closed).
+const LIVE_CHECK_GROUP_STATES: ReadonlySet<unknown> = new Set(['queued', 'running'])
 
-const pillarStatus = (s: unknown, dflt: string, live: boolean) => (live && LIVE_PILLAR_STATES.has(s) ? (s as string) : checkStatus(s, dflt))
+const checkGroupStatus = (s: unknown, dflt: string, live: boolean) => (live && LIVE_CHECK_GROUP_STATES.has(s) ? (s as string) : checkStatus(s, dflt))
 
 const HOOK_STATUSES: ReadonlySet<unknown> = new Set(['pending', 'running', 'pass', 'fail'])
 
@@ -42,7 +65,7 @@ export const headShaOf = (v: unknown): string | null => (typeof v === 'string' &
 const repoKey = (r: unknown) => low(r).replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64)
 
 // A repo-scoped Unit only takes a receipt naming the same repository (a repo-less receipt never matches),
-// so same-number PRs from distinct repositories in one workstream never share Automated Checks.
+// so same-number PRs from distinct repositories in one workstream never share Mechanical Verification.
 function gateMatchesUnit(g: Wire, unit: UnitCheckTarget, gateRepo: unknown) {
   const want = repoKey(unit.repo)
   if (want && repoKey(gateRepo) !== want) return false
@@ -90,9 +113,9 @@ function loosenFields(g: Wire, counts: Wire) {
 
 // A failing non-hook Harness sub-check (doctor, code quality, ...) → one fixed phrase; `other` covers any
 // unknown or malformed sub-check, so raw keys never reach the sidebar.
-export type LayerAFailureToken = 'harness_valid' | 'doctor' | 'cqs' | 'formal_specs_in_sync' | 'scripts' | 'repo_clean' | 'not_run' | 'other'
+export type MechanicalCheckFailureToken = 'harness_valid' | 'doctor' | 'cqs' | 'formal_specs_in_sync' | 'scripts' | 'repo_clean' | 'not_run' | 'other'
 
-const LAYER_A_PHRASE: Readonly<Record<LayerAFailureToken, string>> = {
+const MECHANICAL_CHECK_PHRASE: Readonly<Record<MechanicalCheckFailureToken, string>> = {
   harness_valid: 'Harness manifest invalid',
   doctor: 'Doctor failed',
   cqs: 'Code quality check failed',
@@ -103,9 +126,9 @@ const LAYER_A_PHRASE: Readonly<Record<LayerAFailureToken, string>> = {
   other: 'Non-hook Harness check failed'
 }
 
-const LAYER_A_ORDER = Object.keys(LAYER_A_PHRASE) as LayerAFailureToken[]
+const MECHANICAL_CHECK_ORDER = Object.keys(MECHANICAL_CHECK_PHRASE) as MechanicalCheckFailureToken[]
 
-type FlagToken = readonly [string, LayerAFailureToken]
+type FlagToken = readonly [string, MechanicalCheckFailureToken]
 
 const HARNESS_FLAGS: readonly FlagToken[] = [['harness_valid', 'harness_valid'], ['doctor_ok', 'doctor'], ['cqs_ok', 'cqs'], ['formal_specs_in_sync', 'formal_specs_in_sync']]
 
@@ -114,31 +137,31 @@ const COMMON_FLAGS: readonly FlagToken[] = [['scripts_ok', 'scripts'], ['repo_cl
 const HARNESS_TOKENS: ReadonlySet<string> = new Set(HARNESS_FLAGS.map(([, t]) => t))
 
 // Raw flag names and canonical tokens both map to the canonical token (own properties only).
-const LAYER_A_TOKEN_MAP: Readonly<Record<string, LayerAFailureToken>> = Object.fromEntries([...HARNESS_FLAGS, ...COMMON_FLAGS].flatMap(([f, t]) => [[f, t], [t, t]]))
+const MECHANICAL_CHECK_TOKEN_MAP: Readonly<Record<string, MechanicalCheckFailureToken>> = Object.fromEntries([...HARNESS_FLAGS, ...COMMON_FLAGS].flatMap(([f, t]) => [[f, t], [t, t]]))
 
-// Known Layer A flags (the overall `ok` verdict is not a sub-check); any other `*_ok` key failing reads `other`.
+// Known Mechanical Checks flags (the overall `ok` verdict is not a sub-check); any other `*_ok` key failing reads `other`.
 const KNOWN_FLAGS: ReadonlySet<string> = new Set(['ran', 'hooks_ok', ...[...HARNESS_FLAGS, ...COMMON_FLAGS].map(([f]) => f)])
 
-const isLayerAFlag = (k: string) => KNOWN_FLAGS.has(k) || k.endsWith('_ok')
+const isMechanicalCheckFlag = (k: string) => KNOWN_FLAGS.has(k) || k.endsWith('_ok')
 
-const ordered = (found: ReadonlySet<string>) => LAYER_A_ORDER.filter(t => found.has(t))
+const ordered = (found: ReadonlySet<string>) => MECHANICAL_CHECK_ORDER.filter(t => found.has(t))
 
-const wireToken = (v: unknown): LayerAFailureToken => (typeof v === 'string' && Object.hasOwn(LAYER_A_PHRASE, v) ? (v as LayerAFailureToken) : 'other')
+const wireToken = (v: unknown): MechanicalCheckFailureToken => (typeof v === 'string' && Object.hasOwn(MECHANICAL_CHECK_PHRASE, v) ? (v as MechanicalCheckFailureToken) : 'other')
 
-function subCheckToken(v: unknown, harnessPresent: boolean): LayerAFailureToken {
-  const t = typeof v === 'string' && Object.hasOwn(LAYER_A_TOKEN_MAP, v) ? LAYER_A_TOKEN_MAP[v]! : 'other'
+function subCheckToken(v: unknown, harnessPresent: boolean): MechanicalCheckFailureToken {
+  const t = typeof v === 'string' && Object.hasOwn(MECHANICAL_CHECK_TOKEN_MAP, v) ? MECHANICAL_CHECK_TOKEN_MAP[v]! : 'other'
   return HARNESS_TOKENS.has(t) && !harnessPresent ? 'other' : t
 }
 
-function subCheckTokens(la: Wire, harnessPresent: boolean): LayerAFailureToken[] {
+function subCheckTokens(la: Wire, harnessPresent: boolean): MechanicalCheckFailureToken[] {
   if (!Object.hasOwn(la, 'failed_sub_checks')) return []
   const extra = la.failed_sub_checks
   return Array.isArray(extra) ? extra.map(v => subCheckToken(v, harnessPresent)) : ['other']
 }
 
-// A raw /trail receipt's full Layer A object, judged like the GET /cards projection (fail closed).
-function rawLayerATokens(la: Wire, harnessPresent: boolean): LayerAFailureToken[] {
-  const failed = new Set(Object.keys(la).filter(k => isLayerAFlag(k) && la[k] !== true))
+// A raw /trail receipt's full Mechanical Checks object, judged like the GET /cards projection (fail closed).
+function rawMechanicalCheckTokens(la: Wire, harnessPresent: boolean): MechanicalCheckFailureToken[] {
+  const failed = new Set(Object.keys(la).filter(k => isMechanicalCheckFlag(k) && la[k] !== true))
   if (failed.has('ran')) return ['not_run']
   const found = new Set<string>(subCheckTokens(la, harnessPresent))
   for (const [flag, token] of harnessPresent ? [...HARNESS_FLAGS, ...COMMON_FLAGS] : COMMON_FLAGS) if (failed.has(flag)) found.add(token)
@@ -146,25 +169,26 @@ function rawLayerATokens(la: Wire, harnessPresent: boolean): LayerAFailureToken[
   return ordered(found)
 }
 
-/** The failing non-hook Harness sub-checks of a failing receipt: GET /cards `local_layer_a_failed`, else the raw
- *  /trail `local_layer_a` object; an older backend's bare status yields none. Malformed input reads `other`. */
-export function layerAFailedTokens(g: Wire): LayerAFailureToken[] {
-  if (statusOf(g.local_layer_a) !== 'fail') return []
-  const wire = g.local_layer_a_failed
-  if (Object.hasOwn(g, 'local_layer_a_failed') && wire != null) return Array.isArray(wire) ? ordered(new Set(wire.map(wireToken))) : ['other']
-  return isPlainRecord(g.local_layer_a) ? rawLayerATokens(g.local_layer_a, g.harness_present === true) : []
+/** The failing non-hook Harness sub-checks of a failing receipt: GET /cards `mechanical_checks_failed`, else the raw
+ *  /trail `mechanical_checks` object; an older backend's bare status yields none. Malformed input reads `other`. */
+export function mechanicalCheckFailedTokens(wire: Wire): MechanicalCheckFailureToken[] {
+  const g = canonicalWire(wire)
+  if (statusOf(g.mechanical_checks) !== 'fail') return []
+  const failed = g.mechanical_checks_failed
+  if (failed != null) return Array.isArray(failed) ? ordered(new Set(failed.map(wireToken))) : ['other']
+  return isPlainRecord(g.mechanical_checks) ? rawMechanicalCheckTokens(g.mechanical_checks, g.harness_present === true) : []
 }
 
-function layerAFields(g: Wire, counts: Wire) {
-  const la = isPlainRecord(g.local_layer_a) ? g.local_layer_a : {}
+function mechanicalCheckFields(g: Wire, counts: Wire) {
+  const la = isPlainRecord(g.mechanical_checks) ? g.mechanical_checks : {}
   const scriptsRun = countOf(counts.scripts_run ?? la.scripts_run)
-  return { harnessFailed: layerAFailedTokens(g), scriptsRun, scriptsPassed: Math.min(countOf(counts.scripts_passed ?? la.scripts_passed), scriptsRun) }
+  return { harnessFailed: mechanicalCheckFailedTokens(g), scriptsRun, scriptsPassed: Math.min(countOf(counts.scripts_passed ?? la.scripts_passed), scriptsRun) }
 }
 
-// Live entries carry `pillars[k].started_at / duration_s`; completed summaries `pillar_durations[k]`.
-function pillarTiming(g: Wire, key: CheckPillarKey): CheckTiming {
-  const p = recordOr(recordOr(g.pillars)[key])
-  return { startedAt: isoOrNull(p.started_at), durationS: durationOrNull(p.duration_s ?? recordOr(g.pillar_durations)[key]) }
+// Live entries carry `check_groups[k].started_at / duration_s`; completed summaries `check_group_durations[k]`.
+function checkGroupTiming(g: Wire, key: CheckGroupKey): CheckTiming {
+  const p = recordOr(recordOr(g.check_groups)[key])
+  return { startedAt: isoOrNull(p.started_at), durationS: durationOrNull(p.duration_s ?? recordOr(g.check_group_durations)[key]) }
 }
 
 function hasControlChar(s: string) {
@@ -204,26 +228,27 @@ function timingFields(g: Wire) {
     live: g.live === true && g.status === 'running',
     startedAt: isoOrNull(g.started_at),
     durationS: durationOrNull(g.duration_s),
-    timings: { harness: pillarTiming(g, 'harness'), formal: pillarTiming(g, 'formal'), ci: pillarTiming(g, 'ci') },
+    timings: { harness: checkGroupTiming(g, 'harness'), formal: checkGroupTiming(g, 'formal'), ci: checkGroupTiming(g, 'ci') },
     hooks: hooksOf(g.hooks)
   }
 }
 
 // One GET /cards summary or raw trail receipt → the same flat shape (both wire forms, fail closed).
-function normalizeGate(g: Wire, decisionId: unknown) {
+function normalizeGate(wire: Wire, decisionId: unknown) {
+  const g = canonicalWire(wire)
   const counts = isPlainRecord(g.counts) ? g.counts : {}
   return {
     status: g.status,
     ...timingFields(g),
     harnessPresent: g.harness_present,
     targetMode: g.target_mode,
-    harness: statusOf(g.local_layer_a),
+    harness: statusOf(g.mechanical_checks),
     ...harnessCounts(g, counts),
-    ...layerAFields(g, counts),
+    ...mechanicalCheckFields(g, counts),
     ...formalFields(g, counts),
     ...ciFields(g, counts),
     ...loosenFields(g, counts),
-    fastMode: g.blackbox_mode === 'layer_a_deterministic',
+    fastMode: isMechanicalOnlyMode(g.blackbox_mode),
     headSha: headShaOf(g.head_sha),
     ts: g.ts,
     decisionId: typeof decisionId === 'string' ? decisionId : null
@@ -233,7 +258,7 @@ function normalizeGate(g: Wire, decisionId: unknown) {
 type NormalizedGate = ReturnType<typeof normalizeGate>
 
 const isActiveReceipt = (d: unknown): d is TrailDecision & { evidence: Wire } =>
-  isPlainRecord(d) && d.decision === 'deterministic_verify' && !d.is_superseded && !!d.evidence && typeof d.evidence === 'object'
+  isPlainRecord(d) && isMechanicalVerifyDecision(d.decision) && !d.is_superseded && !!d.evidence && typeof d.evidence === 'object'
 
 const byTsDesc = (a: TrailDecision, b: TrailDecision) => (trailMs(b.ts) ?? 0) - (trailMs(a.ts) ?? 0)
 
@@ -248,70 +273,80 @@ function findUnitGate(unit: UnitCheckTarget, gates: unknown, trailRows: unknown)
   return g ? normalizeGate(g, g.decision_id) : trailGate(unit, trailRows)
 }
 
-type PillarState = { state: string; n?: string | null }
+type CheckGroupState = { state: string; n?: string | null }
 
 const failedText = (label: string, n: string | null | undefined) => (n ? `${label} failed (${n} checks passed)` : `${label} failed`)
 
 const formalFailText = (n: NormalizedGate) => (n.formalInSync ? 'Formal Check failed' : `Formal Check out of sync (${n.formalStale || 1} of ${n.formalHooks || 1} stale)`)
 
-function layerAPhrase(t: LayerAFailureToken, n: NormalizedGate) {
+function mechanicalCheckPhrase(t: MechanicalCheckFailureToken, n: NormalizedGate) {
   const scripts = t === 'scripts' && n.scriptsPassed < n.scriptsRun ? ` (${n.scriptsPassed}/${n.scriptsRun} passed)` : ''
-  return LAYER_A_PHRASE[t] + scripts
+  return MECHANICAL_CHECK_PHRASE[t] + scripts
 }
 
-const layerAReason = (n: NormalizedGate) => n.harnessFailed.map(t => layerAPhrase(t, n)).join(', ')
+const mechanicalCheckReason = (n: NormalizedGate) => n.harnessFailed.map(t => mechanicalCheckPhrase(t, n)).join(', ')
 
 const allHooksPassedText = (total: number) => `Harness check failed (all ${total} hooks passed)`
 
 // A hook ratio only when hooks actually failed; otherwise the failing non-hook sub-checks, never `N/N`.
-function harnessFailText(n: NormalizedGate, harness: PillarState) {
+function harnessFailText(n: NormalizedGate, harness: CheckGroupState) {
   if (harness.n) return failedText('Harness', harness.n)
-  if (n.harnessFailed.length > 0) return layerAReason(n)
+  if (n.harnessFailed.length > 0) return mechanicalCheckReason(n)
   return n.harnessTotal > 0 ? allHooksPassedText(n.harnessTotal) : 'Harness failed'
 }
 
-function failReason(n: NormalizedGate, harness: PillarState, formal: PillarState, ci: PillarState) {
+function failReason(n: NormalizedGate, harness: CheckGroupState, formal: CheckGroupState, ci: CheckGroupState) {
   if (n.loosened) return `Gate Loosening detected (${plural(n.findings || 1, 'finding', 'findings')})`
   if (harness.state === 'fail') return harnessFailText(n, harness)
   if (formal.state === 'fail') return formalFailText(n)
   if (ci.state === 'fail') return failedText('GitHub CI', ci.n)
-  return n.harnessFailed.length > 0 ? layerAReason(n) : 'Mechanical Verification failed'
+  return n.harnessFailed.length > 0 ? mechanicalCheckReason(n) : 'Mechanical Verification failed'
 }
 
-function gateReason(n: NormalizedGate, status: string, harness: PillarState, formal: PillarState, ci: PillarState): [string | null, string | null] {
+function gateReason(n: NormalizedGate, status: string, harness: CheckGroupState, formal: CheckGroupState, ci: CheckGroupState): [string | null, string | null] {
   if (status === 'fail') return ['AI checks held', failReason(n, harness, formal, ci)]
+  if (status === 'pending' && ci.state !== 'pending' && harness.state === 'pending') return ['Waiting for the Harness', null]
   if (status === 'pending') return ['Waiting on GitHub CI', `${plural(n.ciPending, 'check', 'checks')} pending`]
   if (status === 'skipped') return ['No Harness in this repository', 'AI checks run directly']
   return [null, null]
 }
 
-// Without a Harness only the Harness pillar is skipped: a failing or pending receipt (or GitHub CI)
+// Without a Harness only the Harness check group is skipped: a failing or pending receipt (or GitHub CI)
 // still holds the Unit; the overall `skipped` display is reserved for an otherwise clean receipt.
 function noHarnessStatus(status: string, ciState: string) {
   if (status !== 'pass' && status !== 'skipped') return status
   return ciState === 'fail' || ciState === 'pending' ? ciState : 'skipped'
 }
 
+// A passing receipt whose own Harness status is failing, missing or malformed fails closed to that state.
+function harnessBoundStatus(status: string, harness: unknown) {
+  if (status !== 'pass') return status
+  const h = checkStatus(harness, 'pending')
+  return h === 'fail' || h === 'pending' ? h : status
+}
+
 function unitCheckStatus(n: NormalizedGate, ciState: string) {
   if (n.live) return 'running'
   const status = checkStatus(n.status, 'pending')
-  return n.harnessPresent === false ? noHarnessStatus(status, ciState) : status
+  return n.harnessPresent === false ? noHarnessStatus(status, ciState) : harnessBoundStatus(status, n.harness)
 }
 
 // A failing Harness whose hooks all passed (a non-hook sub-check failed) carries no ratio: never a red `N/N`.
-const hideHarnessRatio = (n: NormalizedGate, state: string) => n.loosened || n.harnessPresent === false || (state === 'fail' && n.harnessPassed >= n.harnessTotal)
+// A finished receipt still waiting on its Harness carries no ratio: never a green-looking `N/N` beside `Waiting`.
+const hideHarnessRatio = (n: NormalizedGate, state: string) =>
+  n.loosened || n.harnessPresent === false || (state === 'pending' && !n.live) || (state === 'fail' && n.harnessPassed >= n.harnessTotal)
 
-function harnessPillar(n: NormalizedGate, fastPath: boolean): CheckPillar {
+function harnessCheckGroup(n: NormalizedGate, fastPath: boolean): CheckGroup {
   // A live run reports `harness_present: false` until its hooks are planned: only a finished run (or a live
-  // `local_layer_a: 'skipped'`) reads `Skipped`.
+  // `mechanical_checks: 'skipped'`) reads `Skipped`.
   const noHarness = !n.live && n.harnessPresent === false
-  let state = noHarness ? 'skipped' : n.loosened ? 'fail' : pillarStatus(n.harness, 'pending', n.live)
+  let state = noHarness ? 'skipped' : n.loosened ? 'fail' : checkGroupStatus(n.harness, 'pending', n.live)
   if (fastPath && state === 'pass') state = 'fast'
   const hidden = state === 'queued' || hideHarnessRatio(n, state)
   return { state, n: hidden ? null : ratio(n.harnessPassed, n.harnessTotal), ...n.timings.harness }
 }
 
-function ciPillar(n: NormalizedGate, state: string): UnitChecks['ci'] {
+function ciCheckGroup(n: NormalizedGate, state: string): UnitChecks['ci'] {
   const counted = state !== 'skipped' && state !== 'queued'
   return { state, n: counted ? ratio(n.ciPassed, n.ciPassed + n.ciFailed + n.ciPending) : null, policy: n.ciPolicy, ...n.timings.ci }
 }
@@ -323,8 +358,8 @@ function buildAfterGate(unit: UnitCheckTarget, n: NormalizedGate) {
   return !!impl && gateAt !== null && Number.isFinite(gateAt) && Number(impl.created_at) * 1000 > gateAt
 }
 
-function checksLead(n: NormalizedGate, status: string, fastPath: boolean, pillars: [PillarState, PillarState, PillarState]): [string | null, string | null] {
-  const [lead, reason] = gateReason(n, status, ...pillars)
+function checksLead(n: NormalizedGate, status: string, fastPath: boolean, groups: [CheckGroupState, CheckGroupState, CheckGroupState]): [string | null, string | null] {
+  const [lead, reason] = gateReason(n, status, ...groups)
   if (lead) return [lead, reason]
   if (fastPath) return ['Behavior Check covered by Harness', reason]
   return status === 'pass' && n.targetMode === 'local' ? ['Local branch', 'GitHub CI skipped'] : [lead, reason]
@@ -332,16 +367,16 @@ function checksLead(n: NormalizedGate, status: string, fastPath: boolean, pillar
 
 // null when no receipt matches the Unit, or when its newest Build started after the receipt (a Retry
 // whose checks have not run yet). Unknown statuses read `pending`: fail closed, never `pass`.
-export function resolveUnitPhase3a(unit: UnitCheckTarget | null | undefined, gates: unknown, trailRows: unknown = null): UnitChecks | null {
+export function resolveUnitMechanicalVerification(unit: UnitCheckTarget | null | undefined, gates: unknown, trailRows: unknown = null): UnitChecks | null {
   const u = unit || {}
   const n = findUnitGate(u, gates, trailRows)
   if (!n || buildAfterGate(u, n)) return null
-  const ciState = pillarStatus(n.ci, 'pending', n.live)
+  const ciState = checkGroupStatus(n.ci, 'pending', n.live)
   const status = unitCheckStatus(n, ciState)
-  const fastPath = n.fastMode && status === 'pass'
-  const harness = harnessPillar(n, fastPath)
-  const formal = { state: pillarStatus(n.formal, 'skipped', n.live), ...n.timings.formal }
-  const ci = ciPillar(n, ciState)
+  const fastPath = n.fastMode && status === 'pass' && n.harness === 'pass'
+  const harness = harnessCheckGroup(n, fastPath)
+  const formal = { state: checkGroupStatus(n.formal, 'skipped', n.live), ...n.timings.formal }
+  const ci = ciCheckGroup(n, ciState)
   const [lead, reason] = checksLead(n, status, fastPath, [harness, formal, ci])
   const timing = { live: n.live, startedAt: n.startedAt, durationS: n.durationS, hooks: n.hooks }
   return { status, ...timing, fastPath, blocked: status === 'fail' || status === 'pending', harness, formal, ci, lead, reason, decisionId: n.decisionId, headSha: n.headSha }
@@ -349,7 +384,7 @@ export function resolveUnitPhase3a(unit: UnitCheckTarget | null | undefined, gat
 
 const QUEUED_TIMING: CheckTiming = { startedAt: null, durationS: null }
 
-/** The Automated Checks of a Unit before any run or receipt applies (pre-verify, or after a Retry reset). */
+/** The Mechanical Verification of a Unit before any run or receipt applies (pre-verify, or after a Retry reset). */
 export const QUEUED_CHECKS: UnitChecks = Object.freeze({
   status: 'queued', live: false, fastPath: false, blocked: false, ...QUEUED_TIMING,
   harness: { state: 'queued', n: null, ...QUEUED_TIMING },
@@ -361,24 +396,24 @@ export const QUEUED_CHECKS: UnitChecks = Object.freeze({
 // The always-visible stage: the resolved checks, else the canonical `queued` view.
 export const displayUnitChecks = (checks: UnitChecks | null | undefined): UnitChecks => checks ?? QUEUED_CHECKS
 
-const PILLAR_KEYS: readonly CheckPillarKey[] = ['harness', 'formal', 'ci']
+const CHECK_GROUP_KEYS: readonly CheckGroupKey[] = ['harness', 'formal', 'ci']
 
-const PENDING_ORDER: readonly CheckPillarKey[] = ['ci', 'harness', 'formal']
+const PENDING_ORDER: readonly CheckGroupKey[] = ['ci', 'harness', 'formal']
 
-const pillarState = (c: UnitChecks, k: CheckPillarKey) => c[k].state
+const checkGroupState = (c: UnitChecks, k: CheckGroupKey) => c[k].state
 
-// The pillar holding blocked checks: the first failing one (Harness → Formal → CI), else the first
+// The check group holding blocked checks: the first failing one (Harness → Formal → CI), else the first
 // pending one (CI → Harness → Formal). Unblocked checks hold nothing.
-export function blockingCheckPillar(c: UnitChecks): CheckPillarKey | null {
+export function blockingCheckGroup(c: UnitChecks): CheckGroupKey | null {
   if (!c.blocked) return null
-  return PILLAR_KEYS.find(k => pillarState(c, k) === 'fail') ?? PENDING_ORDER.find(k => pillarState(c, k) === 'pending') ?? null
+  return CHECK_GROUP_KEYS.find(k => checkGroupState(c, k) === 'fail') ?? PENDING_ORDER.find(k => checkGroupState(c, k) === 'pending') ?? null
 }
 
-const PILLAR_LABEL: Readonly<Record<CheckPillarKey, string>> = { harness: 'Harness', formal: 'Formal Check', ci: 'GitHub CI' }
+const CHECK_GROUP_LABEL: Readonly<Record<CheckGroupKey, string>> = { harness: 'Harness', formal: 'Formal Check', ci: 'GitHub CI' }
 
-const PILLAR_TONE: Readonly<Record<string, string>> = { pass: 'ok', fast: 'ok', fail: 'bad', pending: 'run', running: 'run' }
+const CHECK_GROUP_TONE: Readonly<Record<string, string>> = { pass: 'ok', fast: 'ok', fail: 'bad', pending: 'run', running: 'run' }
 
-const pillarTone = (state: string) => (Object.hasOwn(PILLAR_TONE, state) ? PILLAR_TONE[state]! : 'wait')
+const checkGroupTone = (state: string) => (Object.hasOwn(CHECK_GROUP_TONE, state) ? CHECK_GROUP_TONE[state]! : 'wait')
 
 const ofTotal = (n: string | null, what: string) => {
   const [a, b] = (n || '').split('/')
@@ -414,20 +449,20 @@ function ciDetail(ci: UnitChecks['ci']) {
   return ci.policy ? `${base} · CI pre-gate ${ci.policy}` : base
 }
 
-function pillarDetail(c: UnitChecks, k: CheckPillarKey) {
+function checkGroupDetail(c: UnitChecks, k: CheckGroupKey) {
   if (k === 'harness') return harnessDetail(c)
   return k === 'formal' ? fixed(FORMAL_DETAIL, c.formal.state) : ciDetail(c.ci)
 }
 
-// The 3-row Automated Checks breakdown: Title Case values, a scrubbed one-line summary per pillar (only
-// counts, CI pre-gate policy and fixed phrases), and the `Held` lead / reason on the blocking pillar.
-export function checkPillarRows(c: UnitChecks): CheckPillarRow[] {
+// The 3-row Mechanical Verification breakdown: Title Case values, a scrubbed one-line summary per check group (only
+// counts, CI pre-gate policy and fixed phrases), and the `Held` lead / reason on the blocking check group.
+export function checkGroupRows(c: UnitChecks): CheckGroupRow[] {
   const values = checkValues(c)
-  const blocking = blockingCheckPillar(c)
-  return PILLAR_KEYS.map((key): CheckPillarRow => {
-    const state = pillarState(c, key)
+  const blocking = blockingCheckGroup(c)
+  return CHECK_GROUP_KEYS.map((key): CheckGroupRow => {
+    const state = checkGroupState(c, key)
     const held = key === blocking
-    return { key, label: PILLAR_LABEL[key], state, value: values[key], tone: pillarTone(state), detail: pillarDetail(c, key), heldLead: held ? c.lead || 'AI checks held' : null, heldReason: held ? c.reason : null }
+    return { key, label: CHECK_GROUP_LABEL[key], state, value: values[key], tone: checkGroupTone(state), detail: checkGroupDetail(c, key), heldLead: held ? c.lead || 'AI checks held' : null, heldReason: held ? c.reason : null }
   })
 }
 
