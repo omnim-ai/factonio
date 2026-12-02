@@ -3,16 +3,16 @@ import { GitIcon, SbIcon } from '../../components/Icons'
 import { displayUnitChecks } from '../../pure/checks'
 import { checkTimer } from '../../pure/checkTimers'
 import type { CheckTimerView } from '../../pure/checkTimers'
-import { BUILD_WORD, CK_ICON, CK_SR, VF_WORD, checkValues, checksWord, detailAnchor, flowAria, gateNodeView, isStageRunning, pipelineChecks, retryTitle, wordOf } from '../../pure/pipeline'
+import { BUILD_WORD, CK_ICON, CK_SR, VF_ICON, VF_WORD, checkValues, checksWord, detailAnchor, flowAria, gateNodeView, isStageRunning, pipelineChecks, retryTitle, verifyWord, wordOf } from '../../pure/pipeline'
 import type { DetailAnchor } from '../../pure/pipeline'
 import { checksTone, gateTone, laneMarks, retryChip, splitTone, stageTone } from '../../pure/sidebar'
 import type { GitKind, LaneMark, UnitStage } from '../../pure/sidebar'
 import type { CheckTiming, PanelLane, UnitChecks, UnitFlow } from '../../types/domain'
 
-// A2 Calm Signal Spine (`.fc-vf`): a static 1.5px hairline rail down the left connecting Build (with
-// its `↻ n/m` Retry chip), always-visible Automated Checks [Harness · Formal · CI] (`Queued` until a
-// run or receipt applies, with live / final timers), the parallel Code |
-// Behavior split and Merge Gate / Publish PR / Merged. Every stage selects the one detail popover,
+// A2 Calm Signal Spine (`.fc-vf`): a static 1px hairline rail down the left connecting Build (with
+// its `↻ n/m` Retry chip), always-visible Deterministic Gate [Harness · Formal · CI] (`Queued` until a
+// run or receipt applies, with live / final timers), the unified Verify card [Code | Behavior] and
+// Merge Gate / Publish PR / Merged. Every stage selects the one detail popover,
 // which opens inline directly beneath that stage while the rail runs on past it.
 
 /** What the spine reads beyond the flow: per-stage durations, panel lanes, the selection and its detail. */
@@ -92,13 +92,13 @@ function checksStage(p: SpineProps, c: UnitChecks) {
   const run = isStageRunning('checks', p.flow, c)
   const t = checkTimer(c, c.status, p.nowMs)
   const content = [
-    <span key="l" className="fc-vf-l">{'Automated Checks'}</span>,
+    <span key="l" className="fc-vf-l">{'Deterministic Gate'}</span>,
     t.text ? <span key="d" className="fc-vf-meta">{t.text}</span> : null,
     <span key="w" className="fc-vf-ck-pill" data-tone={tone}>{c.fastPath ? [<SbIcon key="b" name="bolt" />, word] : word}</span>
   ]
   return <div key="checks" className="fc-vf-stage fc-vf-checks" data-node="checks" data-status={c.status} data-fast={c.fastPath ? 'true' : undefined} data-tone={tone} data-running={running(run)} data-slow={slowAttr(t)}>
-    {stageBtn(p, 'checks', content, `Automated Checks ${word}${t.text ? `, ${t.text}` : ''}${t.slow ? ', slow' : ''}`)}
-    <ul key="g" className="fc-vf-ck-grid" aria-label="Automated Checks">
+    {stageBtn(p, 'checks', content, `Deterministic Gate ${word}${t.text ? `, ${t.text}` : ''}${t.slow ? ', slow' : ''}`)}
+    <ul key="g" className="fc-vf-ck-grid" aria-label="Deterministic Gate">
       <CheckCell key="h" name="harness" label="Harness" check={c.harness} value={v.harness} nowMs={p.nowMs} />
       <CheckCell key="f" name="formal" label="Formal" check={c.formal} value={v.formal} nowMs={p.nowMs} />
       <CheckCell key="c" name="ci" label="CI" check={c.ci} value={v.ci} nowMs={p.nowMs} />
@@ -107,21 +107,36 @@ function checksStage(p: SpineProps, c: UnitChecks) {
   </div>
 }
 
-function tileMeta(marks: readonly LaneMark[], word: string, dur: string | null): ReactNode {
-  if (!marks.length) return dur ? `${word} · ${dur}` : word
-  return marks.map((m, i) => <span key={`m${i}`} className="fc-vf-mark" data-tone={m.tone}>{`${m.vendor} `}<b>{m.mark}</b></span>)
+function cellMeta(marks: readonly LaneMark[], word: string, dur: string | null): ReactNode {
+  if (marks.length) return marks.map((m, i) => <span key={`m${i}`} className="fc-vf-mark" data-tone={m.tone}>{`${m.vendor} `}<b>{m.mark}</b></span>)
+  return [<span key="v" className="v">{word}</span>, dur ? <span key="d" className="fc-vf-cell-dur">{dur}</span> : null]
 }
 
-function tile(p: SpineProps, stage: 'code' | 'behavior', state: string, phase: string) {
+function verifyCell(p: SpineProps, stage: 'code' | 'behavior', state: string, phase: string) {
   const name = stage === 'code' ? 'Code' : 'Behavior'
   const word = wordOf(VF_WORD, state) ?? state
   const on = p.sel === stage
-  const run = isStageRunning(stage, p.flow, p.checks)
-  return <button key={stage} type="button" className="fc-vf-tile" data-node={stage} data-state={state} data-tone={stageTone(state)} data-running={running(run)} data-action="select-stage" data-stage={stage} aria-pressed={on ? 'true' : 'false'} aria-controls={on ? p.detailId : undefined} aria-label={`${name} Check ${word}`} onClick={(e: MouseEvent) => pick(e, () => p.onSelect(stage))}>
-    <span key="h" className="fc-vf-tile-h"><span className="fc-vf-l">{name}</span><span className="fc-vf-dot" aria-hidden="true" /></span>
-    <span key="m" className="fc-vf-tile-m">{tileMeta(laneMarks(p.lanes, phase), word, p.durations[stage])}</span>
-    {sweep(run)}
+  return <button key={stage} type="button" className="fc-vf-cell" data-node={stage} data-state={state} data-tone={stageTone(state)} data-running={running(isStageRunning(stage, p.flow, p.checks))} data-action="select-stage" data-stage={stage} aria-pressed={on ? 'true' : 'false'} aria-controls={on ? p.detailId : undefined} aria-label={`${name} Check ${word}`} onClick={(e: MouseEvent) => pick(e, () => p.onSelect(stage))}>
+    <span key="k" className="fc-vf-cell-k"><SbIcon key="i" name={wordOf(VF_ICON, state) ?? 'ring'} /><span key="t" className="t">{name}</span></span>
+    <span key="m" className="fc-vf-cell-m">{cellMeta(laneMarks(p.lanes, phase), word, p.durations[stage])}</span>
   </button>
+}
+
+// Verify mirrors the Deterministic Gate card: a header + combined pill over a Code | Behavior grid.
+function verifyStage(p: SpineProps) {
+  const { diff, bb } = p.flow
+  const tone = splitTone(diff, bb)
+  const run = isStageRunning('verify', p.flow, p.checks)
+  return <div key="verify" className="fc-vf-stage fc-vf-verify" data-node="verify" data-tone={tone} data-running={running(run)}>
+    <div key="h" className="fc-vf-head">
+      <span key="l" className="fc-vf-l">{'Verify'}</span>
+      <span key="w" className="fc-vf-ck-pill" data-tone={tone}>{verifyWord(diff, bb)}</span>
+    </div>
+    <div key="g" className="fc-vf-vf-grid" role="group" aria-label="Verify">
+      {[verifyCell(p, 'code', diff, 'verify-diff'), verifyCell(p, 'behavior', bb, 'verify-blackbox')]}
+    </div>
+    {sweep(run)}
+  </div>
 }
 
 function gateStage(p: SpineProps) {
@@ -150,9 +165,7 @@ export function UnitPipeline(p: SpineProps) {
       after('build'),
       checksStage(p, displayUnitChecks(ck)),
       after('checks'),
-      <div key="split" className="fc-vf-split" data-tone={splitTone(p.flow.diff, p.flow.bb)}>
-        {[tile(p, 'code', p.flow.diff, 'verify-diff'), tile(p, 'behavior', p.flow.bb, 'verify-blackbox')]}
-      </div>,
+      verifyStage(p),
       after('split'),
       gateStage(p),
       after('gate')

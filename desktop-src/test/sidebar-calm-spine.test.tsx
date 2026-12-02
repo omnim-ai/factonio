@@ -1,5 +1,5 @@
 // Rendered sidebar Calm Signal Spine v2: stage details open inline beneath their stage, running
-// stages wear a wrapped sweep, the Automated Checks stage is a 3-pillar grid with a structured
+// stages wear a wrapped sweep, the Deterministic Gate stage is a 3-pillar grid with a structured
 // breakdown (the blocking pillar holds, validated head SHA), and popover card rows keep a chevron.
 import { describe, expect, test } from 'bun:test'
 import type { HostNode, Mounted } from './harness'
@@ -27,14 +27,14 @@ function mountWith(kind: string, cards: unknown[], gates: unknown[] = []): Mount
   return mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
 }
 
-const SPINE = ['fc-vf-stage', 'fc-vf-split', 'fc-sb-detail']
+const SPINE = ['fc-vf-stage', 'fc-sb-detail']
 const spineKind = (n: HostNode) => String(n.props['className'] ?? '').split(' ')[0] ?? ''
 function spineLabel(n: HostNode): unknown {
   const k = spineKind(n)
   if (k === 'fc-sb-detail') return `detail:${String(n.props['data-stage'])}`
-  return k === 'fc-vf-split' ? 'split' : n.props['data-node']
+  return n.props['data-node']
 }
-/** The spine's top-level children in render order: stages (by data-node), the split and the inline popover. */
+/** The spine's top-level children in render order: stages (by data-node) and the inline popover. */
 function spineOrder(unit: HostNode): unknown[] {
   const flow = get(unit, byCls('fc-vf'), 'fc-vf')
   return findAll(flow, n => SPINE.includes(spineKind(n)))
@@ -81,7 +81,7 @@ function held(unit: HostNode) {
   }))
 }
 
-describe('blocked and pending Automated Checks', () => {
+describe('blocked and pending Deterministic Gate', () => {
   const cards = [
     c({ id: 'a1', phase: 'implement', title: '[implement] blocked', pr: pr(85), at: 1 }),
     c({ id: 'b1', phase: 'implement', title: '[implement] waiting', pr: pr(88), at: 2 }),
@@ -100,7 +100,7 @@ describe('blocked and pending Automated Checks', () => {
   test('blocked checks open inline beneath their stage as a 3-pillar grid with a title-case pill', () => {
     const { tree } = open()
     const blocked = unitByKey(tree, 'pr:acme/api#85')
-    expect(spineOrder(blocked)).toEqual(['build', 'checks', 'detail:checks', 'split', 'gate'])
+    expect(spineOrder(blocked)).toEqual(['build', 'checks', 'detail:checks', 'verify', 'gate'])
     expect(find(blocked, byCls('fc-vf-ck-list'))).toBeNull()
     const grid = get(blocked, byCls('fc-vf-ck-grid'))
     expect(findAll(grid, byCls('fc-vf-ck')).map(h => [h.node.props['data-check'], h.node.props['data-state'], normText(h.node)]))
@@ -184,11 +184,11 @@ describe('inline stage details, running sweeps and popover chevrons', () => {
     const { m } = open()
     let tree = m.render()
     const expected: Record<string, unknown[]> = {
-      build: ['build', 'detail:build', 'checks', 'split', 'gate'],
-      code: ['build', 'checks', 'split', 'detail:code', 'gate'],
-      behavior: ['build', 'checks', 'split', 'detail:behavior', 'gate'],
-      gate: ['build', 'checks', 'split', 'gate', 'detail:gate'],
-      history: ['build', 'detail:history', 'checks', 'split', 'gate'],
+      build: ['build', 'detail:build', 'checks', 'verify', 'gate'],
+      code: ['build', 'checks', 'verify', 'detail:code', 'gate'],
+      behavior: ['build', 'checks', 'verify', 'detail:behavior', 'gate'],
+      gate: ['build', 'checks', 'verify', 'gate', 'detail:gate'],
+      history: ['build', 'detail:history', 'checks', 'verify', 'gate'],
     }
     for (const [stage, order] of Object.entries(expected)) {
       const key = stage === 'history' ? 'pr:acme/api#11' : 'pr:acme/api#7'
@@ -208,8 +208,10 @@ describe('inline stage details, running sweeps and popover chevrons', () => {
       return [h.props['data-running'] ?? null, findAll(h, byCls('fc-vf-sweep-wrap')).length]
     }
     const u7 = unitByKey(tree, 'pr:acme/api#7')
-    expect(runOf(u7, 'code')).toEqual(['true', 1])
-    expect(runOf(u7, 'behavior')).toEqual(['true', 1])
+    // The unified Verify card wears the one sweep; its running cells keep `data-running` without their own.
+    expect(runOf(u7, 'verify')).toEqual(['true', 1])
+    expect(runOf(u7, 'code')).toEqual(['true', 0])
+    expect(runOf(u7, 'behavior')).toEqual(['true', 0])
     expect(runOf(u7, 'build')).toEqual([null, 0])
     expect(runOf(u7, 'gate')).toEqual([null, 0])
     expect(runOf(unitByKey(tree, 'pr:acme/api#9'), 'build')).toEqual(['true', 1])
