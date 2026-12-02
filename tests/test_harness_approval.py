@@ -17,7 +17,9 @@ from typing import Any
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
-from tests._harness_fixtures import _commit_all, _git, _index_fingerprint, _make_repo, _write, approve_test_repo
+from tests._harness_fixtures import (
+    _commit_all, _git, _index_fingerprint, _make_repo, _write, approve_test_repo, harness_cli,
+)
 
 if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
@@ -137,6 +139,19 @@ class TestCommandDigest(unittest.TestCase):
         self.assertEqual((md_commands["doctor"], md_commands["hooks"]), (["true"], ["make lint"]))
         self.assertNotEqual(md_digest, compute_harness_command_digest(None, None)[0])
 
+    def test_padded_string_commands_digest_as_they_execute(self):
+        from factonio.harness import compute_harness_command_digest
+
+        padded = copy.deepcopy(MANIFEST)
+        padded["hooks"][0]["command"] = "  make arch\n"
+        padded["hooks"][1]["mutation_proof"]["command"] = " quint broken "
+        padded["sensitivity_probes"][0].update(command="\tmake t ", negative_command=" make t-broken")
+        self.assertEqual(compute_harness_command_digest(padded), compute_harness_command_digest(MANIFEST))
+        argv = copy.deepcopy(MANIFEST)
+        argv["hooks"][0]["command"] = ["make", " arch "]  # argv items run verbatim, so they digest verbatim
+        self.assertNotEqual(compute_harness_command_digest(argv)[0], compute_harness_command_digest(
+            {**argv, "hooks": [{**argv["hooks"][0], "command": ["make", "arch"]}, argv["hooks"][1]]})[0])
+
     def test_evaluate_approval_match(self):
         from factonio.harness import compute_harness_command_digest, evaluate_approval_match
 
@@ -159,7 +174,8 @@ class TestApprovalStore(unittest.TestCase):
         with isolated_hermes_home() as home:
             repo = _harness_repo(home, home / "m")
             first = approve_harness(str(repo))
-            self.assertEqual((first["ok"], first["previous_digest"]), (True, None))
+            self.assertEqual((first["ok"], first["previous_digest"], first["approved_digest"]),
+                             (True, None, first["digest"]))
             key = f"path:{repo.resolve()}"
             store = json.loads(_store_path(home).read_text(encoding="utf-8"))
             self.assertEqual(list(store["approvals"]), [key])
@@ -176,7 +192,8 @@ class TestApprovalStore(unittest.TestCase):
             self.assertEqual(len(json.loads(_store_path(home).read_text(encoding="utf-8"))["approvals"]), 1)
             self.assertTrue(get_harness_approval_status(str(repo))["approved"])
             revoked = approve_harness(str(repo), revoke=True)
-            self.assertEqual((revoked["revoked"], revoked["previous_digest"]), (True, again["digest"]))
+            self.assertEqual((revoked["revoked"], revoked["previous_digest"], revoked["approved_digest"]),
+                             (True, again["digest"], None))
             self.assertEqual(json.loads(_store_path(home).read_text(encoding="utf-8"))["approvals"], {})
             self.assertFalse(get_harness_approval_status(str(repo))["approved"])
 
@@ -402,6 +419,123 @@ class TestEnforcement(unittest.TestCase):
             self.assertEqual(res["local_layer_a"]["status"], "fail")
             self.assertIn("changed since the owner approved", res["public_errors"][0])
             self.assertEqual(_markers(marks), [])
+
+
+
+class TestHardenedBoundaries(unittest.TestCase):
+    """The store never lives in (or is supplied by) a git repository; unreadable `.factonio/` fails closed; padded
+    string commands stay runnable after approval."""
+
+    def _assert_store_refused(self, home: Path, repo: Path, marks: Path) -> None:
+        from factonio import harness
+
+        for call in (lambda: harness.run_harness_hooks(repo), lambda: harness.approve_harness(str(repo)),
+                     lambda: harness.approve_harness(str(repo), revoke=True),
+                     lambda: harness.get_harness_approval_status(str(repo))):
+            with self.assertRaises(harness.HarnessApprovalError) as ctx:
+                call()
+            self.assertIn("outside any git repository", str(ctx.exception))
+        res = harness.check_harness(str(repo), run_doctor=True, run_hooks=True, run_cqs=True)
+        self.assertFalse(res["ok"])
+        self.assertIn("outside any git repository", " ".join(res["errors"]))
+        self.assertEqual(_markers(marks), [])
+
+    def test_hermes_home_inside_a_git_repo_with_a_forged_tracked_store(self):
+        from factonio.harness import compute_harness_command_digest
+        from factonio.harness.approval import read_live_harness
+
+        with isolated_hermes_home() as home:
+            marks = home / "m"
+            repo = _harness_repo(home, marks)
+            store = repo / "hh" / "plugin-data" / "factonio" / "harness_approvals.json"
+            digest, commands = compute_harness_command_digest(*read_live_harness(repo))
+            forged = {"approvals": {f"path:{repo.resolve()}": {"digest": digest, "commands": commands}}}
+            _write(repo, str(store.relative_to(repo)), json.dumps(forged))
+            _commit_all(repo, "forged approval")
+            before = store.read_bytes()
+            with mock.patch.dict(os.environ, {"HERMES_HOME": str(repo / "hh")}):
+                self._assert_store_refused(home, repo, marks)
+            self.assertEqual(sorted(p.name for p in store.parent.iterdir()), ["harness_approvals.json"])  # no lock
+            self.assertEqual((store.read_bytes(), _git(repo, "status", "--porcelain")), (before, ""))
+
+    def test_symlinked_store_or_plugin_data_into_a_git_repo_fails_closed(self):
+        with isolated_hermes_home() as home:
+            marks = home / "m"
+            repo = _harness_repo(home, marks)
+            approve_test_repo(repo)
+            target = _make_repo(home, "elsewhere")
+            data = home / "plugin-data" / "factonio"
+            moved = target / "factonio"
+            data.rename(moved)
+            snapshot = {p.name: p.read_bytes() for p in moved.iterdir()}
+            data.symlink_to(moved, target_is_directory=True)
+            self._assert_store_refused(home, repo, marks)
+            data.unlink()
+            data.mkdir()
+            (data / "harness_approvals.json").symlink_to(moved / "harness_approvals.json")
+            self._assert_store_refused(home, repo, marks)
+            self.assertEqual({p.name: p.read_bytes() for p in moved.iterdir()}, snapshot)
+            self.assertEqual([p.name for p in data.iterdir()], ["harness_approvals.json"])  # no lock or temp file
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root ignores directory permissions")
+    def test_unreadable_factonio_dir_fails_closed_on_every_surface(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from factonio import harness
+        from factonio.dashboard import plugin_api
+
+        with isolated_hermes_home() as home:
+            marks = home / "m"
+            repo = _harness_repo(home, marks)
+            _register(repo)
+            approve_test_repo(repo)
+            hooks = [{"name": "arch", "kind": "architecture", "command": f"touch {marks}/x"}]
+            app = FastAPI()
+            app.include_router(plugin_api.router, prefix="/api/plugins/factonio")
+            client = TestClient(app)
+            base = "/api/plugins/factonio/repos/acme-svc/harness"
+            hdir = repo / ".factonio"
+            hdir.chmod(0)
+            try:
+                for call in (lambda: harness.get_harness_approval_status(str(repo)),
+                             lambda: harness.approve_harness(str(repo)),
+                             lambda: harness.run_harness_hooks(repo, hooks=hooks)):
+                    with self.assertRaises(harness.HarnessApprovalError):
+                        call()
+                self.assertEqual(client.get(f"{base}/approval").status_code, 422)
+                post = client.post(f"{base}/approve", json={"confirmed": True, "expected_digest": "a" * 64})
+                self.assertEqual(post.status_code, 422)
+                code, out, _ = harness_cli()("harness", "approve", str(repo), "--json")
+                self.assertEqual((code, json.loads(out)["ok"]), (1, False))
+                self.assertIn("unreadable", json.loads(out)["error"])
+            finally:
+                hdir.chmod(0o755)
+            self.assertEqual(_markers(marks), [])
+
+    def test_padded_string_commands_run_after_approval(self):
+        from factonio.harness import approve_harness, bootstrap_verify_harness, check_harness, run_harness_hooks
+
+        with isolated_hermes_home() as home:
+            marks = home / "m"
+            marks.mkdir()
+            repo = _make_repo(home)
+            bootstrap_verify_harness(str(repo), hooks=[{"name": "arch", "kind": "architecture",
+                                                        "command": f"touch {marks}/hook"}])
+            path = repo / ".factonio" / "harness.json"
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            manifest["hooks"][0]["command"] = f"  {manifest['hooks'][0]['command']} \n"
+            manifest["sensitivity_probes"] = [{"name": "p", "command": f"  touch {marks}/pos ",
+                                               "negative_command": " false\t", "exit_code": 1}]
+            path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+            approve_harness(str(repo))
+            self.assertTrue(run_harness_hooks(repo)["ok"])
+            res = check_harness(str(repo), run_hooks=True)
+            self.assertTrue(res["ok"], res["errors"])
+            self.assertEqual(_markers(marks), ["hook"])
+            res = bootstrap_verify_harness(str(repo), force=True, prove=True)
+            self.assertTrue(res["proof"]["ok"], res)
+            self.assertIn("pos", _markers(marks))
 
 
 if __name__ == "__main__":

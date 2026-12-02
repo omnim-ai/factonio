@@ -14,10 +14,12 @@ it stays more stable than every harness module that depends on it.
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import os
 import re
+import stat
 import tempfile
 import threading
 from datetime import datetime, timezone
@@ -40,6 +42,7 @@ _HARNESS_JSON_REL = ".factonio/harness.json"
 _VERIFY_MD_REL = ".factonio/verify.md"
 _DIGEST_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _ACTORS = ("cli", "human")
+_ABSENT_ERRNOS = (errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP)
 COMMAND_SOURCES = ("setup_command", "doctor", "hooks", "mutation_proofs", "sensitivity_probes", "cqs_commands")
 OWNER_ONLY_ERROR = ("Harness approval is owner-only: run `hermes factonio harness approve` outside the factonio worker "
                     "profile and outside any Kanban worker run (HERMES_KANBAN_TASK).")
@@ -52,16 +55,20 @@ class HarnessApprovalError(PermissionError, ValueError):
 # --- pure core --------------------------------------------------------------------------------------------------
 
 
+def _stripped(command: Any) -> Any:
+    """A string command as `harness.schema.validate_command` runs it (stripped); argv lists stay verbatim."""
+    return command.strip() if isinstance(command, str) else command
+
+
 def _commands_of(items: Any, key: str) -> list[Any]:
-    """``item[key]`` of every dict item carrying it (manifest order)."""
+    """Stripped ``item[key]`` of every dict item carrying it (manifest order)."""
     if not isinstance(items, list):
         return []
-    return [item[key] for item in items if isinstance(item, dict) and key in item]
+    return [_stripped(item[key]) for item in items if isinstance(item, dict) and key in item]
 
 
 def _mutation_proofs(hooks: list[dict[str, Any]]) -> list[Any]:
-    proofs = [h.get("mutation_proof") for h in hooks]
-    return [p["command"] for p in proofs if isinstance(p, dict) and "command" in p]
+    return _commands_of([h.get("mutation_proof") for h in hooks], "command")
 
 
 def _cqs_commands(feature_map: Any) -> list[Any]:
@@ -93,7 +100,8 @@ def extract_harness_commands(manifest: Optional[dict[str, Any]], verify_md_text:
         "doctor": list(phases.get("doctor") or []),
         "hooks": _commands_of(hooks, "command"),
         "mutation_proofs": _mutation_proofs(hooks),
-        "sensitivity_probes": [{"command": p.get("command"), "negative_command": p.get("negative_command")}
+        "sensitivity_probes": [{"command": _stripped(p.get("command")),
+                                "negative_command": _stripped(p.get("negative_command"))}
                                for p in (probes if isinstance(probes, list) else []) if isinstance(p, dict)],
         "cqs_commands": _cqs_commands(data.get("feature_map")),
     }
@@ -113,8 +121,9 @@ def compute_harness_command_digest(manifest: Optional[dict[str, Any]], verify_md
 
 
 def command_key(command: Any) -> str:
-    """Canonical identity of one command (a shell string and an argv list never collide)."""
-    return _canonical(command)
+    """Canonical identity of one command as it executes: a string is stripped (like `validate_command`), an argv
+    list stays verbatim, and the two never collide."""
+    return _canonical(_stripped(command))
 
 
 def approved_command_keys(commands: Any) -> frozenset[str]:
@@ -163,8 +172,42 @@ def required_commands(*, doctor_commands: Optional[Iterable[Any]] = None,
 # --- thin I/O shell ---------------------------------------------------------------------------------------------
 
 
+GIT_BOUNDARY_ERROR = ("Harness approval store must reside outside any git repository: an ancestor of "
+                      "<HERMES_HOME>/plugin-data/factonio (or of its symlink target) contains .git, so repository "
+                      "content could supply approvals. Move HERMES_HOME outside every checkout; nothing was read, "
+                      "written or executed.")
+
+
+def _has_git_entry(directory: Path) -> bool:
+    """Whether ``directory`` holds a ``.git`` file or directory (an unreadable ancestor fails closed)."""
+    try:
+        os.lstat(directory / ".git")
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR):
+            return False
+        raise HarnessApprovalError(f"cannot verify that the harness approval store lies outside every git "
+                                   f"repository ({type(exc).__name__} on an ancestor); refusing to trust it") from exc
+    return True
+
+
+def require_outside_git(path: Path) -> Path:
+    """``path`` unchanged once neither its lexical nor its symlink-resolved location has an ancestor directory holding
+    ``.git``; otherwise `HarnessApprovalError` (checked before every store or lock read and write)."""
+    lexical = Path(os.path.abspath(path.expanduser()))
+    try:
+        resolved = lexical.resolve(strict=False)
+    except (OSError, RuntimeError) as exc:
+        raise HarnessApprovalError(f"cannot resolve the harness approval store ({type(exc).__name__}); refusing to "
+                                   "trust it") from exc
+    for start in dict.fromkeys((lexical, resolved)):
+        if any(_has_git_entry(ancestor) for ancestor in start.parents):
+            raise HarnessApprovalError(GIT_BOUNDARY_ERROR)
+    return path
+
+
 def approvals_store_path() -> Path:
-    return get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / APPROVALS_FILE
+    """The approvals store, validated to lie outside every git repository (`require_outside_git`)."""
+    return require_outside_git(get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / APPROVALS_FILE)
 
 
 _STORE_THREAD_LOCK = threading.RLock()
@@ -311,11 +354,15 @@ def _parse_manifest(text: Optional[str]) -> Optional[dict[str, Any]]:
 
 
 def _read_file(path: Path) -> Optional[str]:
-    if not path.is_file():
-        return None
+    """``path`` decoded as UTF-8; None only when absent or not a regular file, any other `OSError` (e.g. ``EACCES``
+    on ``.factonio/``) raises `HarnessApprovalError` identically on Python 3.11 and 3.12+."""
     try:
+        if not stat.S_ISREG(os.stat(path).st_mode):
+            return None
         return path.read_bytes().decode("utf-8", errors="replace")
     except OSError as exc:
+        if exc.errno in _ABSENT_ERRNOS:
+            return None
         raise HarnessApprovalError(f"{path.name} is unreadable ({type(exc).__name__}); refusing to run its "
                                    "commands") from exc
 
@@ -389,7 +436,8 @@ def approve_harness(repo_spec: str, *, ref: Optional[str] = None, revoke: bool =
     base = {"repo": label, "repo_path": str(path), "approval_key": key, "actor": actor}
     if revoke:
         previous = _store_approval(key, None)
-        return {**base, "ok": True, "approved": False, "revoked": True, "previous_digest": previous}
+        return {**base, "ok": True, "approved": False, "revoked": True, "approved_digest": None,
+                "previous_digest": previous}
     manifest, md, commit = read_harness_at_ref(path, ref) if ref is not None else (*read_live_harness(path), None)
     if manifest is None and md is None:
         raise ValueError(f"No {_VERIFY_MD_REL} or {_HARNESS_JSON_REL} to approve"
@@ -402,8 +450,8 @@ def approve_harness(repo_spec: str, *, ref: Optional[str] = None, revoke: bool =
     record = {"digest": digest, "commands": commands, "approved_at": _now_iso(), "actor": actor, "ref": ref,
               "commit": commit}
     previous = _store_approval(key, record)
-    return {**out, "ok": True, "approved": True, "revoked": False, "previous_digest": previous,
-            "approved_at": record["approved_at"]}
+    return {**out, "ok": True, "approved": True, "revoked": False, "approved_digest": digest,
+            "previous_digest": previous, "approved_at": record["approved_at"]}
 
 
 def get_harness_approval_status(repo_spec: str) -> dict[str, Any]:

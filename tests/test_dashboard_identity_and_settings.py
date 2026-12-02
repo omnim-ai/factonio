@@ -381,10 +381,12 @@ class TestHarnessApprovalRoutes(unittest.TestCase):
             stale = client.post(f"{base}/approve", json={"confirmed": True, "expected_digest": "b" * 64})
             self.assertEqual((stale.status_code, stale.json()["detail"]["refused"], store.exists()), (409, True, False))
             ok = client.post(f"{base}/approve", json={"confirmed": True, "expected_digest": live}).json()
-            self.assertEqual((ok["approved"], ok["actor"], ok["digest"]), (True, "human", live))
+            self.assertEqual((ok["approved"], ok["actor"], ok["digest"], ok["approved_digest"]),
+                             (True, "human", live, live))
             self.assertTrue(client.get(f"{base}/approval").json()["approved"])
             revoked = client.post(f"{base}/approve", json={"confirmed": True, "revoke": True}).json()
-            self.assertEqual((revoked["revoked"], client.get(f"{base}/approval").json()["approved"]), (True, False))
+            self.assertEqual((revoked["revoked"], revoked["approved_digest"]), (True, None))
+            self.assertFalse(client.get(f"{base}/approval").json()["approved"])
             missing = "/api/plugins/factonio/repos/nope/harness"
             self.assertEqual(client.get(f"{missing}/approval").status_code, 404)
             self.assertEqual(client.post(f"{missing}/approve", json={"confirmed": True, "revoke": True}).status_code,
