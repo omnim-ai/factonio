@@ -37,7 +37,7 @@ def _profile(repo: Path) -> dict[str, Any]:
         return detect_repo_profile(repo)
 
 
-TIER2_REPOS: dict[str, tuple[dict[str, str], str, list[str], dict[str, list[str]]]] = {
+OPTIONAL_HOOK_STACK_REPOS: dict[str, tuple[dict[str, str], str, list[str], dict[str, list[str]]]] = {
     "jvm": ({"pom.xml": "<project/>", "mvnw": "#!/bin/sh\n", "src/main/java/A.java": "class A {}\n"}, "jvm",
             ["pom.xml"], {"build": ["./mvnw -B -DskipTests package"], "test": ["./mvnw -B test"]}),
     "gradle": ({"build.gradle.kts": "plugins {}\n", "gradlew": "#!/bin/sh\n"}, "jvm", ["build.gradle.kts", "gradlew"],
@@ -58,10 +58,10 @@ TIER2_REPOS: dict[str, tuple[dict[str, str], str, list[str], dict[str, list[str]
 }
 
 
-class TestTier2Stacks(unittest.TestCase):
+class TestOptionalHookStacks(unittest.TestCase):
     def test_tier2_manifests_profiles_and_commands(self) -> None:
         with isolated_hermes_home() as home:
-            for name, (files, stack, manifests, commands) in TIER2_REPOS.items():
+            for name, (files, stack, manifests, commands) in OPTIONAL_HOOK_STACK_REPOS.items():
                 with self.subTest(repo=name):
                     profile = _profile(_repo(home, name, files))
                     self.assertEqual(profile["stack_profiles"], [stack])
@@ -102,7 +102,7 @@ class TestTier2Stacks(unittest.TestCase):
                                        return_value=(lambda argv: False, ["java -version", "cc --version"]))
         with isolated_hermes_home() as home:
             for name in ("jvm", "dotnet", "ruby", "php", "elixir", "cmake"):
-                repo = _repo(home, f"init-{name}", TIER2_REPOS[name][0])
+                repo = _repo(home, f"init-{name}", OPTIONAL_HOOK_STACK_REPOS[name][0])
                 with self.subTest(repo=name), never_runs:
                     dry = harness.bootstrap_verify_harness(str(repo), dry_run=True)
                     hooks = dry["manifest"]["hooks"]

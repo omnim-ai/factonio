@@ -149,6 +149,22 @@ class TestStackProfilesAndCapabilities(unittest.TestCase):
         profile = self._profile({**JS_FILES, **GO_FILES, "pyproject.toml": "[project]\nname = \"m\"\n"})
         self.assertEqual(profile["stack_profiles"], ["python", "js_ts", "go"])
 
+    def test_optional_hook_stacks_scaffold_only_optional_native_hooks(self):
+        from factonio import harness_profiles as hp
+        from factonio.harness import detect
+
+        self.assertEqual(hp.OPTIONAL_HOOK_STACKS, ("jvm", "dotnet", "ruby", "php", "elixir", "cpp"))
+        for legacy in ("TIER2_STACKS", "_TIER2_HOOKS", "_tier2_hooks"):
+            self.assertFalse(hasattr(hp, legacy), legacy)
+        for legacy in ("TIER2_STACKS", "profile_tier2_manifests", "tier2_capability_manifests"):
+            self.assertFalse(hasattr(detect, legacy), legacy)
+        hooks, planned = hp.scaffold_hooks_for_profile({"stack_profiles": list(hp.OPTIONAL_HOOK_STACKS)})
+        self.assertEqual(planned, {})
+        native = [h["name"] for h in hooks if h["name"] in {s[1] for s in hp._OPTIONAL_STACK_HOOKS}]
+        self.assertEqual(native, ["lint-jvm", "property-tests-jvm", "format-dotnet", "property-tests-dotnet",
+                                  "lint-ruby", "typecheck-php", "lint-elixir", "typecheck-elixir", "lint-cpp"])
+        self.assertTrue(all(h["optional"] for h in hooks))
+
 
 def _hooks(result: dict[str, Any]) -> dict[str, dict[str, Any]]:
     return {h["name"]: h for h in result["manifest"]["hooks"]}

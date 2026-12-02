@@ -59,7 +59,7 @@ Produce an approved, binding UI/UX design specification (`DESIGN.md`), static HT
 
 ### 2. Run the Configured Design Provider
 
-#### Mode A: `claude-design` (Interactive Claude Code `/design`)
+#### `claude-design` Provider (Interactive Claude Code `/design`)
 
 Headless `claude -p` never designs, so drive an interactive Session in a PTY (exact hooks JSON and commands are in the reference):
 
@@ -69,7 +69,7 @@ Headless `claude -p` never designs, so drive an interactive Session in a PTY (ex
 4. Export `DESIGN.md`, previews, and assets into `<design_dir>`; capture the `claude.ai/artifact/<id>` URL.
 5. Verify the transcript under `~/.claude/projects/` contains `<command-name>/design</command-name>` and `"entrypoint":"cli"`, then send `/exit` and confirm the process ended.
 
-#### Mode B: `hermes` (Pure-Hermes Prototyping)
+#### `hermes` Provider (Pure-Hermes Prototyping)
 
 1. Author `<design_dir>/DESIGN.md` with every binding section from §1, plus layout hierarchy, typography, spacing, and tokens mapped to the Repository's theme variables.
 2. Author self-contained static HTML previews (for example `<design_dir>/preview.html`) with realistic sample data, every State Matrix state, and light/dark toggles when applicable.

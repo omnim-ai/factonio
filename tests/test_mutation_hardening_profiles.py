@@ -33,7 +33,7 @@ class TestHarnessProfilesStackOrderHardening(unittest.TestCase):
 class TestHarnessProfilesTier2Hardening(unittest.TestCase):
     def test_vendor_dirs_mirror_non_hidden_skip_dirs(self) -> None:
         self.assertEqual(hp._VENDOR_DIRS, {d for d in hs.SKIP_DIRS if not d.startswith(".")})
-        self.assertEqual(hp.TIER2_STACKS, ("jvm", "dotnet", "ruby", "php", "elixir", "cpp"))
+        self.assertEqual(hp.OPTIONAL_HOOK_STACKS, ("jvm", "dotnet", "ruby", "php", "elixir", "cpp"))
         self.assertEqual(hp.LOCKFILES, {"pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb", "package-lock.json",
                                         "uv.lock", "poetry.lock", "Pipfile.lock", "Cargo.lock", "go.sum",
                                         "Gemfile.lock", "composer.lock", "mix.lock", "packages.lock.json"})
@@ -81,7 +81,7 @@ class TestHarnessProfilesTier2Hardening(unittest.TestCase):
                      "composer_json": {"require-dev": {"phpstan/phpstan": "^1", "vimeo/psalm": "5"},
                                        "require": {"infection/infection": "1"}},
                      "mix_exs": "{:credo, \"~> 1.7\"}, {:dialyxir, \"~> 1.4\"}"}
-        out = hp.detect_capabilities(set(), manifests=manifests, stack_profiles=list(hp.TIER2_STACKS),
+        out = hp.detect_capabilities(set(), manifests=manifests, stack_profiles=list(hp.OPTIONAL_HOOK_STACKS),
                                      which=_which_none)
         names = {c: [e["name"] for e in entries] for c, entries in out.items()}
         self.assertEqual(names["code_health_tools"], ["checkstyle", "credo", "ktlint", "rubocop", "spotbugs"])
@@ -90,10 +90,10 @@ class TestHarnessProfilesTier2Hardening(unittest.TestCase):
         self.assertEqual(names["mutation_tools"], ["infection", "pitest", "stryker-net"])
         self.assertTrue(all(not e["installed"] for entries in out.values() for e in entries))
         none = hp.detect_capabilities(set(), manifests={"pom_xml": "x", "mix_exs": "credo"},
-                                      stack_profiles=list(hp.TIER2_STACKS), which=_which_none)
+                                      stack_profiles=list(hp.OPTIONAL_HOOK_STACKS), which=_which_none)
         self.assertEqual(none, _empty_caps())
         files = {".clang-tidy", "cppcheck.cfg", ".editorconfig", "phpstan.neon", ".rubocop.yml", ".credo.exs"}
-        local = hp.detect_capabilities(files, manifests={}, stack_profiles=list(hp.TIER2_STACKS), which=_which_none,
+        local = hp.detect_capabilities(files, manifests={}, stack_profiles=list(hp.OPTIONAL_HOOK_STACKS), which=_which_none,
                                        local_installs=["vendor/bin/infection"])
         self.assertEqual([e["name"] for e in local["code_health_tools"]],
                          ["clang-tidy", "cppcheck", "credo", "dotnet-format", "rubocop"])
@@ -543,8 +543,8 @@ class TestHarnessProfilesCiParsersHardening(unittest.TestCase):
 
 class TestHarnessProfilesTier2ScaffoldHardening(unittest.TestCase):
     def test_tier2_hooks(self) -> None:
-        self.assertEqual(hp._tier2_hooks({}, ["python", "generic"]), [])
-        hooks = hp._tier2_hooks({}, list(hp.TIER2_STACKS))
+        self.assertEqual(hp._optional_stack_hooks({}, ["python", "generic"]), [])
+        hooks = hp._optional_stack_hooks({}, list(hp.OPTIONAL_HOOK_STACKS))
         self.assertEqual([h["name"] for h in hooks],
                          ["lint-jvm", "property-tests-jvm", "format-dotnet", "property-tests-dotnet", "lint-ruby",
                           "typecheck-php", "lint-elixir", "typecheck-elixir", "lint-cpp"])
@@ -553,7 +553,7 @@ class TestHarnessProfilesTier2ScaffoldHardening(unittest.TestCase):
         caps = {"code_health_tools": [{"name": "checkstyle", "configured": True, "installed": True, "command": "c1"},
                                       {"name": "rubocop", "configured": False, "installed": True, "command": "r1"},
                                       {"name": "cppcheck", "configured": True, "installed": False, "command": None}]}
-        hooks = {h["name"]: h for h in hp._tier2_hooks({"capabilities": caps}, ["jvm", "ruby", "cpp"])}
+        hooks = {h["name"]: h for h in hp._optional_stack_hooks({"capabilities": caps}, ["jvm", "ruby", "cpp"])}
         self.assertEqual(hooks["lint-jvm"]["command"], "c1")
         self.assertIn("make it required", hooks["lint-jvm"]["description"])
         self.assertEqual(hooks["lint-ruby"]["command"], "bundle exec rubocop")
