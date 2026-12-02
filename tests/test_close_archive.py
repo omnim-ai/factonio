@@ -373,28 +373,59 @@ class TestArchiveWorkstream(_Base):
         self.assertEqual(_digest(board), before)
         self.assertEqual(_rows("archive_workstream"), [])
 
-    def test_card_turning_running_between_archive_task_calls_is_never_archived(self):
+    def test_dispatcher_claim_before_fence_refuses_whole_scope_with_zero_archives(self):
         from hermes_cli import kanban_db
+        from hermes_cli.kanban_db_connect import connect_closing
 
         from factonio.repos import archive_workstream
 
-        _seed([("t_a", "[implement] a", WS, "done", _pr(21)), ("t_b", "[implement] b", WS, "ready", _pr(22))])
-        real, calls = kanban_db.archive_task, []
+        _seed([("t_a", "[implement] a", WS, "done", _pr(21)), ("t_b", "[implement] b", WS, "ready", _pr(22)),
+               ("t_c", "[implement] c", WS, "ready", None)])
+        real_assign, archive_calls, claims = kanban_db.assign_task, [], []
 
-        def claim_sibling_then_archive(conn: sqlite3.Connection, tid: str, **kw: Any) -> bool:
-            calls.append(tid)
-            with contextlib.closing(sqlite3.connect(_board())) as other, other:
-                other.execute("UPDATE tasks SET status = 'running', claim_lock = 'l', worker_pid = 4242 WHERE id = 't_b'")
-            return real(conn, tid, **kw)
+        def dispatcher_claims_t_b_first(conn: sqlite3.Connection, tid: str, profile: Optional[str]) -> bool:
+            if tid == "t_b" and profile is None and not claims:
+                with connect_closing(db_path=_board()) as other:
+                    claims.append(kanban_db.claim_task(other, "t_b", expect_assignee="factonio"))
+            return real_assign(conn, tid, profile)
 
-        with mock.patch.object(kanban_db, "archive_task", side_effect=claim_sibling_then_archive):
+        with mock.patch.object(kanban_db, "assign_task", side_effect=dispatcher_claims_t_b_first), \
+                mock.patch.object(kanban_db, "archive_task", side_effect=lambda *a, **k: archive_calls.append(a[1])):
             res = archive_workstream(WS)
-        self.assertEqual(calls, ["t_a"], "archive_task is never called for the concurrently claimed card")
+        self.assertIsNotNone(claims[0], "the real dispatcher claim won the race")
         self.assertEqual((res["ok"], res["refused"], res["running_card_ids"]), (False, True, ["t_b"]))
-        self.assertEqual((res["archived_card_ids"], res["archived_count"]), (["t_a"], 1))
-        self.assertEqual(_statuses(), {"t_a": "archived", "t_b": "running"})
+        self.assertEqual((res["archived_card_ids"], res["archived_count"], archive_calls), ([], 0, []))
+        self.assertEqual(_statuses(), {"t_a": "done", "t_b": "running", "t_c": "ready"})
         with contextlib.closing(sqlite3.connect(_board())) as conn:
-            self.assertEqual(conn.execute("SELECT worker_pid FROM tasks WHERE id = 't_b'").fetchone(), (4242,))
+            owners = dict(conn.execute("SELECT id, assignee FROM tasks").fetchall())
+            kills = conn.execute("SELECT COUNT(*) FROM task_events WHERE kind = 'archive_worker_termination'").fetchone()
+        self.assertEqual(owners, {"t_a": "factonio", "t_b": "factonio", "t_c": "factonio"}, "fenced t_a restored")
+        self.assertEqual(kills, (0,))
+
+    def test_fenced_card_cannot_be_claimed_and_archives_without_termination(self):
+        from hermes_cli import kanban_db
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        from factonio.repos import archive_workstream
+
+        _seed([("t_a", "[implement] a", WS, "ready", _pr(21)), ("t_b", "[implement] b", WS, "ready", _pr(22))])
+        real_archive, claims = kanban_db.archive_task, []
+
+        def dispatcher_races_archive(conn: sqlite3.Connection, tid: str, **kw: Any) -> bool:
+            with connect_closing(db_path=_board()) as other:
+                claims.append(kanban_db.claim_task(other, tid, expect_assignee="factonio"))
+            return real_archive(conn, tid, **kw)
+
+        with mock.patch.object(kanban_db, "archive_task", side_effect=dispatcher_races_archive):
+            res = archive_workstream(WS)
+        self.assertEqual(claims, [None, None], "assign_task(None) fences every card before archive_task")
+        self.assertEqual((res["ok"], res["refused"], res["archived_card_ids"]), (True, False, ["t_a", "t_b"]))
+        self.assertEqual(_statuses(), {"t_a": "archived", "t_b": "archived"})
+        with contextlib.closing(sqlite3.connect(_board())) as conn:
+            owners = dict(conn.execute("SELECT id, assignee FROM tasks").fetchall())
+            kills = conn.execute("SELECT COUNT(*) FROM task_events WHERE kind = 'archive_worker_termination'").fetchone()
+        self.assertEqual(owners, {"t_a": "factonio", "t_b": "factonio"}, "archived cards keep Factonio identity")
+        self.assertEqual(kills, (0,))
 
     def test_archive_helper_never_creates_db_and_clears_claim_columns(self):
         from factonio.repos.close_archive import _archive_cards
