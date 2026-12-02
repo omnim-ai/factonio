@@ -12,7 +12,7 @@ import { workstreamMode } from '../../pure/panels'
 import { mergeDecisionPages, trailQueryPlan, withFilteredPage } from '../../pure/decisions'
 import { describeSaveError } from '../../pure/repos'
 import { trailWorkstreamLabel, withNameSearch, workstreamNamesOf } from '../../pure/summaries'
-import { buildSupersessionChains, isAttentionDecision, isRoutineDecision, summarizeTrailAudit, trailDecisions, trailGithubRepo, trailTier, trailWsLabel } from '../../pure/trail'
+import { buildSupersessionChains, isAttentionDecision, isRoutineDecision, summarizeTrailAudit, trailDecisions, trailGithubRepo, trailImportance, trailWsLabel } from '../../pure/trail'
 import type { Repo, ReposPayload, TrailAuditPayload, TrailDecision, TrailPayload } from '../../types/domain'
 import { type DecisionRowProps, isBadgedMode } from './DecisionRow'
 import { LogDecisionModal } from './LogDecisionModal'
@@ -416,7 +416,7 @@ export function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQu
     ctx,
     d,
     gh: trailGithubRepo(d.repo_slug, ghBySlug),
-    tier: trailTier(d, audit.ids),
+    importance: trailImportance(d, audit.ids),
     findings: audit.byId.get(d.id) || [],
     open: !!s.open[d.id],
     tab: s.tabs[d.id] || 'fields',
