@@ -1248,7 +1248,7 @@ button.fc-harness .fc-spin { width: 9px; height: 9px; margin-right: 0; }
 @keyframes fc-sb-rot { to { transform: rotate(360deg); } }
 .fc-sb-ws-head > .fc-sb-ws-archive { margin-left: 0; margin-top: 2px; color: var(--ui-text-tertiary); }
 /* Archive reveals on hover / focus (still Tab-reachable), while its confirmation is open, and always on touch. */
-.fc-sb-ws-head > .fc-sb-ws-archive[aria-expanded="false"] { width: 0; margin-left: -4px; opacity: 0; overflow: hidden; transition: opacity 120ms ease; }
+.fc-sb-ws-head > .fc-sb-ws-archive[aria-expanded="false"] { width: 0; padding: 0; margin-left: -4px; opacity: 0; overflow: hidden; transition: opacity 120ms ease; }
 .fc-sb-ws:hover > .fc-sb-ws-head > .fc-sb-ws-archive, .fc-sb-ws:focus-within > .fc-sb-ws-head > .fc-sb-ws-archive { width: 22px; margin-left: 0; opacity: 1; }
 @media (hover: none) { .fc-sb-ws-head > .fc-sb-ws-archive[aria-expanded="false"] { width: 22px; margin-left: 0; opacity: 1; } }
 .fc-sb-ws-head > .fc-sb-ws-archive:hover, .fc-sb-ws-head > .fc-sb-ws-archive[aria-expanded="true"] { color: var(--ui-text-primary); }
@@ -10429,7 +10429,7 @@ function validPlannedUnits(wsMeta, modeKind) {
   const v = fieldOf(wsMeta, "planned_units");
   return isPlannedCount(v) ? v : null;
 }
-var unitSegmentTone = (unit) => own2(GIT_TONE, unit?.tone) ?? "wait";
+var unitSegmentTone = (unit) => own2(GIT_TONE, unit.tone) ?? "wait";
 var collapsed = (text, tone) => ({ text, tone, running: tone === "run" });
 function humanTurnStatus(i) {
   if (i.humanBadge?.text)
@@ -10462,7 +10462,7 @@ function strayRunningStatus(i) {
     if (u.merged)
       for (const c of u.cards)
         settled.add(c.id);
-  return i.wsCards.some((c) => c?.status === "running" && !settled.has(c.id)) ? collapsed("Building", "run") : null;
+  return i.wsCards.some((c) => c.status === "running" && !settled.has(c.id)) ? collapsed("Building", "run") : null;
 }
 function runningTierStatus(i) {
   const running = i.part.units.filter((u) => u.state === "running");

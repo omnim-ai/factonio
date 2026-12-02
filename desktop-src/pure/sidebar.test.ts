@@ -539,6 +539,8 @@ describe('collapsedWorkstreamStatus', () => {
     const run = card({ id: 'r', status: 'running' })
     expect(st({ wsCards: [run], units: [MERGED_U] })).toEqual(['Building', 'run', true])
     expect(st({ wsCards: [run], units: [{ ...MERGED_U, cards: [run] }] })).toEqual(['Merged', 'ok', false])
+    expect(st({ wsCards: [run], units: [{ ...PASSED_U, cards: [run] }] })).toEqual(['Building', 'run', true])
+    expect(st({ wsCards: [card({ id: 'x', status: 'done' })] })).toEqual(['Done', 'ok', false])
   })
   test('tier 4: Waiting on CI > Defined > Queued', () => {
     expect(st({ units: [CI_U, cu()] })).toEqual(['Waiting on CI', 'warn', false])
@@ -559,6 +561,12 @@ describe('collapsedWorkstreamStatus', () => {
     expect(st({ units: [MERGED_U, MERGED_U] })).toEqual(['Merged', 'ok', false])
     expect(st({ units: [MERGED_U, PASSED_U] })).toEqual(['Done', 'ok', false])
     expect(st({})).toEqual(['Done', 'ok', false])
+  })
+  test('a missing mode reads as a non-investigation', () => {
+    const noMode = (o: HeadIn) => collapsedWorkstreamStatus({ ...hin(o), mode: null }).text
+    expect([noMode({ define: 'done' }), noMode({ define: 'running' }), noMode({ units: [MERGED_U] })]).toEqual(['Defined', 'Defining', 'Merged'])
+    const v = collapsedWorkstreamHeader({ ...hin({ define: 'done', meta: { planned_units: 2 } }), mode: undefined })
+    expect([v.progress.totalUnits, v.note]).toEqual([2, null])
   })
 })
 
@@ -597,6 +605,7 @@ describe('collapsedWorkstreamProgress', () => {
     expect(prog(all.slice(0, 6)).breakdown).toBe('1 merged · 1 passed · 1 building')
     expect(prog(all.slice(0, 3)).breakdown).toBe('1 verifying · 1 waiting on CI · 1 queued')
     expect(prog(all.slice(0, 6), 8).breakdown).toBe('1 merged · 1 passed · 2 awaiting build')
+    expect(prog([BLOCKED_U, INCONCLUSIVE_U, cu(), cu()]).breakdown).toBe('1 blocked · 1 inconclusive · 2 queued')
   })
 })
 

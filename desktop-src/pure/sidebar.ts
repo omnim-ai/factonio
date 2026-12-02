@@ -314,7 +314,7 @@ export function validPlannedUnits(wsMeta: unknown, modeKind: unknown): number | 
 }
 
 /** A unit's progress segment tone: its badge tone, `info` running reads blue, anything else waits. */
-export const unitSegmentTone = (unit: Pick<Unit, 'tone'>): StageTone => own(GIT_TONE, unit?.tone) ?? 'wait'
+export const unitSegmentTone = (unit: Pick<Unit, 'tone'>): StageTone => own(GIT_TONE, unit.tone) ?? 'wait'
 
 const collapsed = (text: string, tone: StageTone): CollapsedStatus => ({ text, tone, running: tone === 'run' })
 
@@ -349,7 +349,7 @@ function framingRunningStatus(framing: CollapsedHeaderInput['part']['framing'], 
 function strayRunningStatus(i: CollapsedHeaderInput): CollapsedStatus | null {
   const settled = new Set<string>()
   for (const u of i.part.units) if (u.merged) for (const c of u.cards) settled.add(c.id)
-  return i.wsCards.some(c => c?.status === 'running' && !settled.has(c.id)) ? collapsed('Building', 'run') : null
+  return i.wsCards.some(c => c.status === 'running' && !settled.has(c.id)) ? collapsed('Building', 'run') : null
 }
 
 // Tier 3: running units (`Building` > `Verifying`), then the running framing step.

@@ -833,7 +833,7 @@ button.fc-harness .fc-spin { width: 9px; height: 9px; margin-right: 0; }
 @keyframes fc-sb-rot { to { transform: rotate(360deg); } }
 .fc-sb-ws-head > .fc-sb-ws-archive { margin-left: 0; margin-top: 2px; color: var(--ui-text-tertiary); }
 /* Archive reveals on hover / focus (still Tab-reachable), while its confirmation is open, and always on touch. */
-.fc-sb-ws-head > .fc-sb-ws-archive[aria-expanded="false"] { width: 0; margin-left: -4px; opacity: 0; overflow: hidden; transition: opacity 120ms ease; }
+.fc-sb-ws-head > .fc-sb-ws-archive[aria-expanded="false"] { width: 0; padding: 0; margin-left: -4px; opacity: 0; overflow: hidden; transition: opacity 120ms ease; }
 .fc-sb-ws:hover > .fc-sb-ws-head > .fc-sb-ws-archive, .fc-sb-ws:focus-within > .fc-sb-ws-head > .fc-sb-ws-archive { width: 22px; margin-left: 0; opacity: 1; }
 @media (hover: none) { .fc-sb-ws-head > .fc-sb-ws-archive[aria-expanded="false"] { width: 22px; margin-left: 0; opacity: 1; } }
 .fc-sb-ws-head > .fc-sb-ws-archive:hover, .fc-sb-ws-head > .fc-sb-ws-archive[aria-expanded="true"] { color: var(--ui-text-primary); }

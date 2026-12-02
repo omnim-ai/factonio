@@ -344,7 +344,7 @@ describe('collapsed Two-Line Signal Header', () => {
     const archive = get(get(sec, byCls('fc-sb-ws-head')), byAttr('data-action', 'archive-ws'))
     expect([archive.props['aria-expanded'], archive.props['aria-label']]).toEqual(['false', 'Archive workstream'])
     const css = STYLES.replace(/\/\*[\s\S]*?\*\//g, '')
-    expect(css).toContain('.fc-sb-ws-head > .fc-sb-ws-archive[aria-expanded="false"] { width: 0; margin-left: -4px; opacity: 0; overflow: hidden;')
+    expect(css).toContain('.fc-sb-ws-head > .fc-sb-ws-archive[aria-expanded="false"] { width: 0; padding: 0; margin-left: -4px; opacity: 0; overflow: hidden;')
     expect(css).toContain('.fc-sb-ws:hover > .fc-sb-ws-head > .fc-sb-ws-archive, .fc-sb-ws:focus-within > .fc-sb-ws-head > .fc-sb-ws-archive { width: 22px;')
     expect(css).toMatch(/@media \(hover: none\) \{ \.fc-sb-ws-head > \.fc-sb-ws-archive\[aria-expanded="false"\] \{ width: 22px;/)
     expect(css).toMatch(/\.fc-sb-badge\[data-tone="run"\] \{[^}]*var\(--fc-sb-run\)[^}]*\}/)
