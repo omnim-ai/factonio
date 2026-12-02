@@ -12,10 +12,12 @@ from typing import Any
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
-from tests._harness_fixtures import _commit_all, _git, _write
+from tests._harness_fixtures import _commit_all, _git, _write, start_approval_stub
 
 if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
+
+setUpModule = start_approval_stub
 
 
 def _repo(root: Path, name: str, files: dict[str, str], *, git: bool = True) -> Path:

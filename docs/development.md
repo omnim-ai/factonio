@@ -38,6 +38,7 @@ harness/                     Repository-local `.factonio/` Harness (facade `__in
   check.py                   `harness check`
   layer_a.py                 Deterministic Behavior Check Layer A scenario runner
   prove.py                   `init` / `--prove`, `prove-red`, probe sensitivity, `verify-trace`
+  approval.py                Owner approval: canonical SHA-256 command digest, locked `harness_approvals.json`, fail-closed guards
   audit.py                   Read-only drift audit and drift classification
 repos/                       GitHub Repository operations; `__init__.py` is the public facade and patch-seam owner
   registry.py                Repository registration, validation, `gh` inspection, registry CRUD, `max_retries` / `max_fix_rounds` alias reconciliation
@@ -115,6 +116,7 @@ tests/                       29 `test_*.py` modules (992 tests), all inside `iso
   test_summary_triggers.py   Opt-in summary enqueue triggers, Kanban summary hooks + hook parity, Watchdog alert rewriting
   test_worktree_audit.py     Real-git worktree safety buckets, --prune-safe, `worktrees` CLI
   test_verify_harness.py     Real-git `.factonio/` harness detection, init/check/hooks, read-only drift audit, CLI/tool/blueprint, Behavior Check Harness + Build Card contract injection, `harness/` facade parity and call-time seams, fast read-only dogfood check of the committed Harness (hooks run in CI)
+  test_harness_approval.py   Owner approval of `.factonio/` commands: command digest, approvals store, `--ref` / revoke, fail-closed enforcement at every execution entrypoint
   test_harness_gates_and_baselines.py  Gate loosening, schema v1 -> v2 migration, `formal_spec` drift and commit checks, CQS, `prove-red` / `mutation_proof` / `prove`, `visual_diff` byte-identical + `max_diff` contract, frozen baselines and symlink safety
   test_deterministic_verify_gate.py  Phase 3a Automated Checks: CI pre-gate matrix, receipt build/validate, earned fast path, fail-closed Layer A, `gate_verify_on_ci`, Decision Trail receipts/audit, end-to-end gate on real git worktrees (spawn gating, stacked bases, Unit-scoped Holdouts, CLI/tool)
   test_stacked_prs.py        Real-git stacked spawn/seeding, true-base gate & merge, `--onto` restack continuity, `restack` CLI/tool

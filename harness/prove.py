@@ -24,6 +24,7 @@ from ..harness_profiles import (
     python_source_paths,
     scaffold_hooks_for_profile,
 )
+from .approval import enforce_harness_approval
 from .detect import DOCTOR_TOOL_CHECKS, build_feature_map, detect_repo_profile
 from .markdown import render_verify_md
 from .runtime import (
@@ -97,15 +98,31 @@ def prove_evidence_survives() -> dict[str, Any]:
     return {"ok": survived, "error": error, "temp_root_removed": not root.exists()}
 
 
-def run_harness_proof(repo_path: Path, manifest: dict[str, Any]) -> dict[str, Any]:
+def proof_extra_commands(manifest: dict[str, Any]) -> list[Any]:
+    """The `formal_spec` ``mutation_proof`` and `sensitivity_probes` commands `run_harness_proof` runs."""
+    proofs = [as_dict(h.get("mutation_proof")).get("command") for h in manifest["hooks"]
+              if h.get("kind") == "formal_spec"]
+    probes = [c for p in manifest.get("sensitivity_probes") or [] for c in (p["command"], p["negative_command"])]
+    return [*proofs, *probes]
+
+
+def run_harness_proof(repo_path: Path, manifest: dict[str, Any], *, approval_key: Optional[str] = None
+                      ) -> dict[str, Any]:
     """Run Doctor, every required hook, every `formal_spec` mutation_proof, every `sensitivity_probes` entry and
-    the evidence-survival probe; ``ok`` only when all pass (receipts are recorded in ``manifest`` then)."""
+    the evidence-survival probe; ``ok`` only when all pass (receipts are recorded in ``manifest`` then). Raises
+    `HarnessApprovalError` before running anything unless the owner approved ``manifest``'s command digest for
+    ``approval_key`` (default: the checkout's key)."""
     errors: list[str] = []
-    doctor = facade()._run_doctor(repo_path, list(manifest["phases"].get("doctor") or []))
+    required = [h for h in manifest["hooks"] if not h.get("optional")]
+    doctor_cmds = list(manifest["phases"].get("doctor") or [])
+    approval = enforce_harness_approval(repo_path, approval_key=approval_key, manifest=manifest,
+                                        doctor_commands=doctor_cmds, hooks=required,
+                                        extra_commands=proof_extra_commands(manifest))
+    doctor = facade()._run_doctor(repo_path, doctor_cmds, approval=approval)
     for r in doctor["results"]:
         if not r["ok"]:
             errors.append(f"Doctor command failed: `{fmt_cmd(r['command'])}` (exit {r['exit_code']})")
-    hooks = run_harness_hooks(repo_path, hooks=[h for h in manifest["hooks"] if not h.get("optional")])
+    hooks = run_harness_hooks(repo_path, hooks=required, approval=approval)
     for name in hooks["failed_required"]:
         errors.append(f"Required hook {name!r} failed")
     mutation = run_mutation_proofs(repo_path, manifest["hooks"])

@@ -10,8 +10,10 @@ import sys
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._harness_fixtures import _commit_all, _make_repo, harness_cli
 
 if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
@@ -398,6 +400,76 @@ class TestGeneratedRebuildCommandConfig(unittest.TestCase):
             missing = client.get(f"{base}/nope-missing")
             self.assertEqual(missing.status_code, 404)
             self.assertIn("nope-missing", missing.json()["detail"])
+
+
+class TestHarnessApprovalSurfaces(unittest.TestCase):
+    """Owner-only `harness approve` CLI and the hardened `factonio_bootstrap_verify` agent tool."""
+
+    def _repo(self, home: Path) -> tuple[Path, Path]:
+        from factonio.harness import bootstrap_verify_harness
+
+        marks = home / "marks"
+        marks.mkdir()
+        repo = _make_repo(home)
+        bootstrap_verify_harness(str(repo), hooks=[{"name": "arch", "kind": "architecture",
+                                                    "command": f"touch {marks}/hook"}])
+        _commit_all(repo, "harness")
+        return repo, marks
+
+    def test_cli_approve_prints_commands_and_digest_revokes_and_refuses_workers(self):
+        run = harness_cli()
+        with isolated_hermes_home() as home:
+            repo, marks = self._repo(home)
+            store = home / "plugin-data" / "factonio" / "harness_approvals.json"
+            with mock.patch.dict("os.environ", {"HERMES_KANBAN_TASK": "t_worker"}):
+                code, out, err = run("harness", "approve", str(repo), "--json")
+            self.assertEqual((code, json.loads(out)["ok"], store.exists()), (1, False, False))
+            self.assertIn("owner-only", json.loads(out)["error"])
+            code, out, _ = run("harness", "approve", str(repo))
+            self.assertEqual(code, 0, out)
+            self.assertIn("APPROVED:", out)
+            self.assertIn(f"hooks: touch {marks}/hook", out)
+            digest = json.loads(store.read_text(encoding="utf-8"))["approvals"][f"path:{repo.resolve()}"]["digest"]
+            self.assertIn(f"sha256: {digest}", out)
+            code, out, _ = run("harness", "approve", str(repo), "--ref", "HEAD", "--json")
+            payload = json.loads(out)
+            self.assertEqual((code, payload["action"], payload["digest"], payload["ref"]), (0, "approve", digest, "HEAD"))
+            self.assertEqual(run("harness", "check", str(repo), "--run-hooks")[0], 0)
+            code, out, _ = run("harness", "approve", str(repo), "--revoke")
+            self.assertEqual(code, 0)
+            self.assertIn("REVOKED:", out)
+            code, out, _ = run("harness", "check", str(repo), "--run-hooks", "--json")
+            self.assertEqual(code, 1)
+            self.assertIn("not approved by the owner", " ".join(json.loads(out)["errors"]))
+
+    def test_bootstrap_tool_drops_arbitrary_command_actions_and_model_supplied_proofs(self):
+        from factonio.agent_tools import register_tools
+
+        with isolated_hermes_home() as home:
+            repo, marks = self._repo(home)
+            ctx = _FakeCtx()
+            register_tools(ctx)
+            tool = ctx.tools["factonio_bootstrap_verify"]
+            props = tool["schema"]["parameters"]["properties"]
+            self.assertEqual([k for k in ("cmd", "negative_cmd", "test_files") if k in props], [])
+            self.assertNotIn("prove-red", props["action"]["enum"])
+            for action, extra in (("prove-red", {"base_ref": "HEAD", "cmd": f"touch {marks}/red"}),
+                                  ("prove-sensitivity", {"cmd": f"touch {marks}/a", "negative_cmd": "false"})):
+                res = json.loads(tool["handler"]({"action": action, "repo": str(repo), **extra}))
+                self.assertFalse(res["ok"])
+                self.assertIn(f"`hermes factonio harness {action} <repo> ...` from the terminal", res["error"])
+            fresh = home / "fresh"
+            fresh.mkdir()
+            hooks = [{"name": "x", "kind": "custom", "command": f"touch {marks}/init"}]
+            probes = [{"name": "p", "command": f"touch {marks}/probe", "negative_command": "false"}]
+            for args in ({"hooks": hooks}, {"sensitivity_probes": probes}):
+                res = json.loads(tool["handler"]({"action": "init", "repo": str(fresh), "prove": True, **args}))
+                self.assertFalse(res["ok"])
+                self.assertIn("refuses prove=true with model-supplied hooks or sensitivity_probes", res["error"])
+            res = json.loads(tool["handler"]({"action": "check", "repo": str(repo), "run_hooks": True}))
+            self.assertFalse(res["ok"])
+            self.assertEqual((list(marks.iterdir()), list(fresh.iterdir())), ([], []))
+            self.assertFalse((home / "plugin-data" / "factonio" / "harness_approvals.json").exists())
 
 
 if __name__ == "__main__":

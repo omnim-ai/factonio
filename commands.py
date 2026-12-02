@@ -37,6 +37,7 @@ from .config import (
 from .eval_skills import add_eval_arguments, run_eval_cli
 from .harness import (
     DEFAULT_HOOK_TIMEOUT,
+    approve_harness,
     audit_harness,
     bootstrap_verify_harness,
     check_harness,
@@ -335,6 +336,32 @@ def _print_harness_run_layer_a(res: dict[str, Any]) -> None:
         print(f"  Error: {err}")
 
 
+def _fmt_cmd(cmd: Any) -> str:
+    return shlex.join(cmd) if isinstance(cmd, list) and all(isinstance(c, str) for c in cmd) else str(cmd)
+
+
+def _approval_command_lines(commands: dict[str, Any]) -> list[str]:
+    lines = [f"  setup_command: {_fmt_cmd(commands['setup_command'])}"] if commands.get("setup_command") else []
+    for source in ("doctor", "hooks", "mutation_proofs", "cqs_commands"):
+        lines += [f"  {source}: {_fmt_cmd(cmd)}" for cmd in commands.get(source) or []]
+    for probe in commands.get("sensitivity_probes") or []:
+        pair = f"{_fmt_cmd(probe.get('command'))} / {_fmt_cmd(probe.get('negative_command'))}"
+        lines.append(f"  sensitivity_probes: {pair}")
+    return lines
+
+
+def _print_harness_approve(res: dict[str, Any]) -> None:
+    if res.get("revoked"):
+        print(f"REVOKED: {res['repo']} harness approval ({res['approval_key']}; previous digest "
+              f"{res.get('previous_digest') or '-'})")
+        return
+    at = f" at {res['ref']} ({str(res.get('commit') or '')[:12]})" if res.get("ref") else ""
+    print(f"APPROVED: {res['repo']} harness commands{at} ({res['approval_key']})")
+    print(f"  sha256: {res['digest']}")
+    for line in _approval_command_lines(res.get("commands") or {}) or ["  (no auto-executed commands)"]:
+        print(line)
+
+
 _AUDIT_LIST_KEYS = (
     "uncovered_changed_files", "stale_features", "orphaned_globs",
     "new_routes", "removed_routes", "new_cli_commands", "removed_cli_commands",
@@ -374,6 +401,7 @@ _HARNESS_PRINTERS: dict[str, Callable[[dict[str, Any]], None]] = {
     "prove-sensitivity": _print_harness_prove_sensitivity,
     "verify-trace": _print_harness_verify_trace,
     "run-layer-a": _print_harness_run_layer_a,
+    "approve": _print_harness_approve,
 }
 
 
@@ -1711,10 +1739,11 @@ def _parser_harness(sub: Any) -> Any:
     p = sub.add_parser(
         "harness",
         help="Bootstrap, validate, show, drift-audit, prove red-before-green, prove probe sensitivity, replay a "
-        "formal JSONL trace, or run the deterministic Behavior Check Layer A against a Repository's .factonio/ harness.",
+        "formal JSONL trace, run the deterministic Behavior Check Layer A, or (owner only) approve the exact "
+        "auto-executed command digest of a Repository's .factonio/ harness.",
     )
     p.add_argument("action", choices=["init", "check", "show", "audit", "prove-red", "prove-sensitivity",
-                                      "verify-trace", "run-layer-a"],
+                                      "verify-trace", "run-layer-a", "approve"],
                    help="Harness action.")
     p.add_argument("repo", help="Repository slug, 'owner/repo', or local checkout path.")
     p.add_argument("--force", action="store_true", help="init: overwrite an existing harness (hooks are kept).")
@@ -1759,6 +1788,10 @@ def _parser_harness(sub: Any) -> Any:
                    "scope leaves the inventory unclassified).")
     p.add_argument("--timeout", type=int, default=DEFAULT_HOOK_TIMEOUT,
                    help="prove-red / prove-sensitivity / verify-trace / run-layer-a: per-run timeout in seconds.")
+    p.add_argument("--ref", default=None,
+                   help="approve: approve the harness committed at this git ref (read with git show; the checkout "
+                   "is never touched) instead of the working tree.")
+    p.add_argument("--revoke", action="store_true", help="approve: clear the Repository's active approval.")
     return p
 
 
@@ -1796,6 +1829,8 @@ _HARNESS_RUNNERS: dict[str, Callable[[Any], dict[str, Any]]] = {
     "prove-sensitivity": _run_harness_prove_sensitivity,
     "verify-trace": _run_harness_verify_trace,
     "run-layer-a": _run_harness_run_layer_a,
+    "approve": lambda args: approve_harness(args.repo, ref=getattr(args, "ref", None),
+                                            revoke=bool(getattr(args, "revoke", False))),
 }
 
 

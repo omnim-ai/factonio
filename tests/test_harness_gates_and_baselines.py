@@ -21,20 +21,14 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._harness_fixtures import (
-    HAND_VERIFY_MD,
-    TemplateRepoTestCase,
-    _commit_all,
-    _FakeCtx,
-    _formal,
-    _git,
-    _index_fingerprint,
-    _make_repo,
-    _write,
-    harness_cli,
+    HAND_VERIFY_MD, TemplateRepoTestCase, _commit_all, _FakeCtx, _formal, _git, _index_fingerprint, _make_repo, _write,
+    harness_cli, start_approval_stub,
 )
 
 if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
+
+setUpModule = start_approval_stub
 
 
 def _cli(*argv: str) -> tuple[int, str, str]:
@@ -416,9 +410,8 @@ class TestProveRedBeforeGreen(unittest.TestCase):
             ctx = _FakeCtx()
             register_tools(ctx)
             res = json.loads(ctx.tools["factonio_bootstrap_verify"]["handler"](
-                {"action": "prove-red", "repo": str(repo), "base_ref": base, "cmd": "sh check.sh",
-                 "test_files": ["check.sh"]}))
-            self.assertTrue(res["red_proven"], res)
+                {"action": "prove-red", "repo": str(repo), "base_ref": base, "cmd": "sh check.sh"}))
+            self.assertEqual((res["ok"], "`hermes factonio harness prove-red" in res["error"]), (False, True))
             self.assertEqual(self._worktrees(repo), 1)
 
 

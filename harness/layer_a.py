@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ..vocabulary import redact_holdout_text
+from .approval import resolve_approval_key
 from .check import check_harness
 from .runtime import (
     facade,
@@ -28,15 +29,22 @@ from .schema import (
 LAYER_A_MAX_ENTRIES = 200
 
 
-def parallel_hooks_kwargs(checker: Any) -> dict[str, Any]:
-    """``{"parallel_hooks": True}`` when ``checker`` takes ``parallel_hooks`` (or ``**kwargs``), else ``{}``, so
-    fixed-signature `check_harness` doubles keep working unchanged."""
+def supported_kwargs(checker: Any, **wanted: Any) -> dict[str, Any]:
+    """The ``wanted`` keyword arguments ``checker`` accepts (all of them with ``**kwargs``; none when it cannot be
+    inspected), so fixed-signature `check_harness` doubles keep working unchanged."""
     try:
-        params = inspect.signature(checker).parameters.values()
+        params = list(inspect.signature(checker).parameters.values())
     except (TypeError, ValueError):
         return {}
-    accepts = any(p.name == "parallel_hooks" or p.kind is inspect.Parameter.VAR_KEYWORD for p in params)
-    return {"parallel_hooks": True} if accepts else {}
+    if any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params):
+        return dict(wanted)
+    names = {p.name for p in params}
+    return {k: v for k, v in wanted.items() if k in names}
+
+
+def parallel_hooks_kwargs(checker: Any) -> dict[str, Any]:
+    """``{"parallel_hooks": True}`` when ``checker`` takes ``parallel_hooks`` (or ``**kwargs``), else ``{}``."""
+    return supported_kwargs(checker, parallel_hooks=True)
 
 
 def validate_scenario_dir(holdout_dir: Any) -> Path:
@@ -247,13 +255,15 @@ def run_blackbox_layer_a(
 
     The receipt is barrier-safe: no path, file name or scenario prose reaches any field. ``layer_a_result`` and
     ``holdout_scenarios`` / ``required_hooks`` / ``hook_results`` / ``formal_specs_in_sync`` are the
-    `spawn_verification_pair(fast_path=...)` evidence. ``ValueError`` on an invalid timeout, unit or directory."""
+    `spawn_verification_pair(fast_path=...)` evidence. Without the owner's approval of the Repository's command
+    digest nothing runs and the result fails. ``ValueError`` on an invalid timeout, unit or directory."""
     validate_timeout(timeout)
     clean_unit = optional_unit_slug(unit)
     target = resolve_repo(repo_spec)
     scenarios, hidden = _inventory(holdout_dir, clean_unit)
     chk = check_harness(repo_spec, run_doctor=True, run_hooks=True, run_cqs=True, base_ref=base_ref,
-                        **parallel_hooks_kwargs(check_harness))
+                        **supported_kwargs(check_harness, parallel_hooks=True,
+                                           approval_key=resolve_approval_key(repo_spec)))
     flags = harness_flags(chk)
     ok = all(flags.values())
     required_hooks, hook_results = hook_evidence(chk)

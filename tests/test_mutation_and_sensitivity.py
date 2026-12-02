@@ -19,7 +19,10 @@ from unittest import mock
 
 from tests import test_verify_harness
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._harness_fixtures import start_approval_stub
 from tests.test_verify_harness import _commit_all, _FakeCtx, _git, _index_fingerprint, _make_repo, _write
+
+setUpModule = start_approval_stub
 
 if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
@@ -384,14 +387,12 @@ class TestSensitivityProbes(unittest.TestCase):
             register_tools(ctx)
             tool = ctx.tools["factonio_bootstrap_verify"]
             props = tool["schema"]["parameters"]["properties"]
-            self.assertIn("negative_cmd", props)
+            self.assertEqual([k for k in ("cmd", "negative_cmd", "test_files") if k in props], [])
             self.assertIn("sensitivity_probes", props)
             res = json.loads(tool["handler"]({"action": "prove-sensitivity", "repo": str(repo), "cmd": "true",
                                               "negative_cmd": "exit 5", "timeout": 30}))
-            self.assertEqual((res["action"], res["sensitive"], res["negative_result"]["exit_code"]),
-                             ("prove-sensitivity", True, 5))
-            res = json.loads(tool["handler"]({"action": "prove-sensitivity", "repo": str(repo), "cmd": "true"}))
-            self.assertEqual(res, {"ok": False, "error": "action=prove-sensitivity requires cmd and negative_cmd"})
+            self.assertFalse(res["ok"])
+            self.assertIn("`hermes factonio harness prove-sensitivity <repo> ...` from the terminal", res["error"])
 
 
 class TestSensitivityInitProve(unittest.TestCase):

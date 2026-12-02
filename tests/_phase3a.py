@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any, Optional
 from unittest import mock
 
-from tests._harness_fixtures import _commit_all, _git, _harnessed_repo, _make_repo, _write
+from tests._harness_fixtures import _commit_all, _git, _harnessed_repo, _make_repo, _write, approve_test_repo
 
 SHA = "a" * 40
 HOOKS = [
@@ -111,7 +111,10 @@ def _feature_repo(home: Path, *, harness: bool = True, globs: Optional[list[str]
 
 
 def _register_repo(repo: Path, **kw: Any) -> None:
-    """Register ``acme/svc`` against a real local git checkout (no clone, no remote inspection)."""
+    """Register ``acme/svc`` against a real local git checkout (no clone, no remote inspection), owner-approving
+    its harness under the registered key when it has one."""
     from factonio.repos import add_repo
 
     add_repo("acme/svc", local_path=str(repo), clone=False, inspect_remote=False, **kw)
+    if (repo / ".factonio").is_dir():
+        approve_test_repo("acme/svc")

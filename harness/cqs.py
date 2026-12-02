@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 from typing import Any, Optional
 
+from .approval import enforce_harness_approval
 from .runtime import discover_harness, facade, is_git_repo_path, minimal_subprocess_env, path_fingerprint
 from .schema import DEFAULT_HOOK_TIMEOUT, MAX_SCAN_FILES, any_match, could_prefix_match, str_feature_map, str_list
 
@@ -111,14 +112,23 @@ def cqs_probe(root: Path, command: str, watch: list[str], is_git: bool, timeout:
             "output_diverged": diverged, "runs": [r1, r2]}
 
 
+def read_only_commands(feature_map: list[Any]) -> list[str]:
+    """Every command `run_cqs_checks` would run for ``feature_map``."""
+    return [c for f in feature_map if isinstance(f, dict) and f.get("read_only") is True
+            for c in str_list(f.get("commands"))]
+
+
 def run_cqs_checks(
     repo_path: str | Path, *, feature_map: Optional[list[Any]] = None, timeout: int = DEFAULT_HOOK_TIMEOUT,
+    approval_key: Optional[str] = None, approval: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     """Verify every `read_only: true` feature command is a pure query: each runs twice, must exit 0 both times,
     leave git status, the git index and every tracked/untracked/`watch_paths` file untouched, and return the same
-    `(exit_code, stdout_sha256, stderr_sha256)`. ``ok`` is False on any violation."""
+    `(exit_code, stdout_sha256, stderr_sha256)`. ``ok`` is False on any violation. Fails closed
+    (`HarnessApprovalError`, nothing run) unless the owner approved every command (see `run_harness_hooks`)."""
     root = Path(repo_path).expanduser()
     fmap = feature_map if feature_map is not None else str_feature_map(discover_harness(root)["manifest"])
+    enforce_harness_approval(root, approval=approval, approval_key=approval_key, cqs_commands=read_only_commands(fmap))
     is_git = is_git_repo_path(root)
     results: list[dict[str, Any]] = []
     errors: list[str] = []

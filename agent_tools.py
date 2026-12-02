@@ -26,8 +26,6 @@ from .harness import (
     audit_harness,
     bootstrap_verify_harness,
     check_harness,
-    prove_probe_sensitivity,
-    prove_red_before_green,
     run_blackbox_layer_a,
     show_harness,
     verify_formal_trace,
@@ -980,6 +978,11 @@ _PUBLISH_PR_TOOL = ToolSpec(
 
 
 def _harness_init(repo: str, args: dict[str, Any]) -> dict[str, Any]:
+    if args.get("prove") and (args.get("hooks") is not None or args.get("sensitivity_probes") is not None):
+        raise ValueError("action=init refuses prove=true with model-supplied hooks or sensitivity_probes (nothing "
+                         "was written or run): write the harness without prove, have the owner review and run "
+                         "`hermes factonio harness approve <repo>`, then prove it with `hermes factonio harness init "
+                         "<repo> --force --prove`.")
     ctx_args = _trail_context(args)
     return bootstrap_verify_harness(
         repo,
@@ -1002,25 +1005,6 @@ def _harness_check(repo: str, args: dict[str, Any]) -> dict[str, Any]:
         run_cqs=bool(args.get("run_cqs", False)),
         parallel_hooks=bool(args.get("parallel_hooks", False)),
     )
-
-
-def _harness_prove_red(repo: str, args: dict[str, Any]) -> dict[str, Any]:
-    if not args.get("base_ref") or not args.get("cmd"):
-        raise ValueError("action=prove-red requires base_ref and cmd")
-    return prove_red_before_green(
-        repo,
-        base_ref=str(args["base_ref"]),
-        command=args["cmd"],
-        test_files=args.get("test_files"),
-        timeout=args.get("timeout", DEFAULT_HOOK_TIMEOUT),
-    )
-
-
-def _harness_prove_sensitivity(repo: str, args: dict[str, Any]) -> dict[str, Any]:
-    if not args.get("cmd") or not args.get("negative_cmd"):
-        raise ValueError("action=prove-sensitivity requires cmd and negative_cmd")
-    return prove_probe_sensitivity(repo, command=args["cmd"], negative_command=args["negative_cmd"],
-                                   timeout=args.get("timeout", DEFAULT_HOOK_TIMEOUT))
 
 
 def _harness_verify_trace(repo: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -1056,16 +1040,20 @@ _HARNESS_ACTIONS: dict[str, Callable[[str, dict[str, Any]], dict[str, Any]]] = {
     "check": _harness_check,
     "show": _harness_show,
     "audit": _harness_audit,
-    "prove-red": _harness_prove_red,
-    "prove-sensitivity": _harness_prove_sensitivity,
     "verify-trace": _harness_verify_trace,
     "run-layer-a": _harness_run_layer_a,
 }
 
 
+_OWNER_CLI_ONLY_ACTIONS = ("prove-red", "prove-sensitivity")
+
+
 def _tool_bootstrap_verify(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     action = str(args.get("action") or "init").strip().lower()
     repo = str(args["repo"])
+    if action in _OWNER_CLI_ONLY_ACTIONS:
+        raise ValueError(f"action={action} is not available to agents (it runs arbitrary shell commands): run "
+                         f"`hermes factonio harness {action} <repo> ...` from the terminal instead.")
     run = _HARNESS_ACTIONS.get(action)
     if run is None:
         raise ValueError(f"action must be one of {', '.join(_HARNESS_ACTIONS)}; got {action!r}")
@@ -1080,27 +1068,26 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
         "schema v1 / `invariant` hooks fail closed with a migration error). action=init auto-detects "
         "stack/routes/CLI and writes it (refuses to overwrite unless force; dry_run previews; prove runs Doctor, "
         "required hooks, every formal_spec mutation_proof and an evidence-survival probe and fails closed with "
-        "rollback); check validates it (optionally running Doctor commands, hooks and run_cqs read-only feature "
+        "rollback, and is refused with model-supplied hooks or sensitivity_probes); check validates it (optionally running Doctor commands, hooks and run_cqs read-only feature "
         "checks) and fails on removed/downgraded gates vs base_ref (default HEAD) and on stale, dead-cover or "
         "unresolved required `formal_spec` hooks; show returns it; audit reports read-only drift (uncovered "
         "changed files, stale features, new/removed routes and CLI commands, orphaned globs, gate_loosening, "
         "stale_formal_specs, visual_baseline_changes for tampered frozen `visual_diff` baselines) with a "
-        "drift_classification (clean, doc_drift, harness_gap, product_regression); prove-red runs cmd on the "
-        "checkout (must pass) and in a throwaway worktree at base_ref (must genuinely fail); prove-sensitivity "
-        "runs cmd (positive control, must exit 0) and negative_cmd (faulted, must exit a real nonzero code; exit 0 "
-        "is vacuous, 126/127/timeout unrunnable) in place without writing to the Repository; verify-trace validates a "
+        "drift_classification (clean, doc_drift, harness_gap, product_regression); verify-trace validates a "
         "schema-v1 JSONL boundary trace (trace_path) against a formal trace config (config_path) and replays it "
         "with pinned Quint `--backend typescript` in a temp dir; run-layer-a runs the deterministic zero-LLM "
         "Layer A Repository checks (check with Doctor, hooks, CQS, formal specs and gate loosening; nothing in the "
         "optional holdout_dir is ever executed, only listed read-only) and returns barrier-safe fast_path evidence "
         "(layer_a_result, holdout_scenarios with opaque names, required_hooks, hook_results). Behavior Check "
-        "Cards receive the Harness automatically."
+        "Cards receive the Harness automatically. Every action that runs Repository commands (prove, run_doctor, "
+        "run_hooks, run_cqs, run-layer-a) fails closed until the owner approves the exact command digest with "
+        "`hermes factonio harness approve <repo>`; prove-red / prove-sensitivity are owner CLI only "
+        "(`hermes factonio harness prove-red|prove-sensitivity` via terminal)."
     ),
     parameters={
         "type": "object",
         "properties": {
-            "action": {"type": "string", "enum": ["init", "check", "show", "audit", "prove-red", "prove-sensitivity",
-                                                  "verify-trace", "run-layer-a"],
+            "action": {"type": "string", "enum": ["init", "check", "show", "audit", "verify-trace", "run-layer-a"],
                        "default": "init"},
             "repo": {"type": "string", "description": "Registered Repository slug, 'owner/repo', or local checkout path."},
             "force": {"type": "boolean", "default": False, "description": "init: overwrite an existing harness."},
@@ -1113,7 +1100,7 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
             },
             "hooks": {
                 "type": "array",
-                "description": "init: hooks to declare (kept from an existing harness when omitted).",
+                "description": "init: hooks to declare (kept from an existing harness when omitted; not with prove).",
                 "items": {
                     "type": "object",
                     "properties": {
@@ -1168,7 +1155,7 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
                 "type": "string",
                 "description": "audit: compare against this git ref instead of harness.json base_commit; "
                 "check: fail when required hooks/Doctor commands committed at this ref (default HEAD) were "
-                "removed or downgraded; prove-red: required base ref at which cmd must fail.",
+                "removed or downgraded.",
             },
             "run_doctor": {"type": "boolean", "default": False, "description": "check: also run the Doctor commands."},
             "run_hooks": {"type": "boolean", "default": False, "description": "check: also run declared hooks."},
@@ -1184,14 +1171,10 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
                 "description": "check: run every read_only feature command twice; fail on any Repository/index "
                 "mutation, failure or output divergence.",
             },
-            "cmd": {"type": "string", "description": "prove-red: command that must pass now and fail at base_ref; "
-                    "prove-sensitivity: positive control that must exit 0."},
-            "negative_cmd": {"type": "string", "description": "prove-sensitivity: the same check with a fault "
-                             "injected; must exit with a real nonzero code (not 126/127, no timeout)."},
             "sensitivity_probes": {
                 "type": "array",
                 "description": "init: top-level sensitivity probes ({name, command, negative_command, timeout?, "
-                "description?}) proven by prove and kept from an existing harness when omitted.",
+                "description?}) kept from an existing harness when omitted (not with prove).",
                 "items": {
                     "type": "object",
                     "properties": {"name": {"type": "string"}, "command": {"type": "string"},
@@ -1199,11 +1182,6 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
                                    "description": {"type": "string"}},
                     "required": ["name", "command", "negative_command"],
                 },
-            },
-            "test_files": {
-                "type": "array",
-                "items": {"type": "string"},
-                "description": "prove-red: Repository-relative test files overlaid onto the base worktree.",
             },
             "config_path": {"type": "string",
                             "description": "verify-trace: Repository-relative formal trace config JSON."},
@@ -1217,8 +1195,7 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
                      "holdout_dir/<unit>/ (a flat holdout_dir whole; an unresolvable scope leaves the inventory "
                      "unclassified)."},
             "timeout": {"type": "integer", "minimum": 1,
-                        "description": "prove-red / prove-sensitivity / verify-trace / run-layer-a: per-run timeout "
-                        "in seconds."},
+                        "description": "verify-trace / run-layer-a: per-run timeout in seconds."},
             "tenant": {"type": "string", "description": "Workstream tenant for the Decision Trail (defaults to the worker's tenant)."},
             "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail (defaults to the worker's Card)."},
         },

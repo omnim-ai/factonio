@@ -13,8 +13,11 @@ from typing import Any
 from unittest import mock
 
 from tests._env import isolated_hermes_home
+from tests._harness_fixtures import start_approval_stub
 from tests.test_phase3a_setup_command import _CloneCase, _py, _setup_repo
 from tests.test_verify_harness import _commit_all, _git, _write
+
+setUpModule = start_approval_stub
 
 OID = "oid sha256:" + "4d7a2146" * 8
 POINTER = f"version https://git-lfs.github.com/spec/v1\n{OID}\nsize 1048576\n"

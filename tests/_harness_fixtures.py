@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import io
+import os
 import shlex
 import shutil
 import subprocess
@@ -15,6 +16,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, Callable
+from unittest import mock
 
 from tests._env import PLUGIN_ROOT
 
@@ -69,6 +71,41 @@ def _make_repo(root: Path, name: str = "svc") -> Path:
     return repo
 
 
+def approve_test_repo(repo: Path | str) -> dict[str, Any]:
+    """Owner-approve ``repo``'s live `.factonio/` command digest (a path or registered slug) in the isolated test
+    HERMES_HOME; never writes outside `isolated_hermes_home()`."""
+    from factonio.harness import approve_harness
+
+    assert "factonio-test-home-" in os.environ.get("HERMES_HOME", ""), "approve only inside isolated_hermes_home()"
+    res = approve_harness(str(repo))
+    assert res["approved"], res
+    return res
+
+
+def approval_stub() -> Any:
+    """A patcher under which every live command digest counts as owner-approved (extraction and digesting still
+    run), for tests whose subject is hook / Doctor / CQS / proof / Phase 3a behavior rather than owner approval. The
+    real gate is covered end to end by `tests/test_harness_approval.py`."""
+    return mock.patch("factonio.harness.approval.evaluate_approval_match", return_value=(True, None))
+
+
+def start_approval_stub() -> None:
+    """``setUpModule``: `approval_stub` for the whole module, stopped by a module cleanup."""
+    patcher = approval_stub()
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
+
+
+def approval_stubbed(setup: Callable[[], None]) -> Callable[[], None]:
+    """A ``setUpModule`` running another module stub's ``setup``, then `start_approval_stub`."""
+
+    def setup_module() -> None:
+        setup()
+        start_approval_stub()
+
+    return setup_module
+
+
 def _harnessed_repo(home: Path) -> Path:
     """`_make_repo` plus a committed `.factonio/` harness with two required no-op hooks (`arch`, `props`)."""
     from factonio.harness import bootstrap_verify_harness
@@ -80,6 +117,7 @@ def _harnessed_repo(home: Path) -> Path:
     ])
     assert res["written"], res
     _commit_all(repo, "harness")
+    approve_test_repo(repo)
     return repo
 
 
@@ -105,6 +143,7 @@ def _rendezvous_repo(home: Path) -> tuple[Path, Path]:
     ])
     assert res["written"], res
     _commit_all(repo, "harness")
+    approve_test_repo(repo)
     return repo, markers
 
 

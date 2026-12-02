@@ -344,5 +344,54 @@ class TestSettingsLockCanonicalPath(unittest.TestCase):
             self.assertIs(self._settings(cfg)["late"], True)
 
 
+class TestHarnessApprovalRoutes(unittest.TestCase):
+    """`GET /repos/{slug}/harness/approval` (read-only) and confirmation-gated `POST /repos/{slug}/harness/approve`."""
+
+    def test_status_approve_toctou_revoke_and_validation(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from factonio.dashboard import plugin_api
+        from factonio.harness import bootstrap_verify_harness
+        from factonio.repos import add_repo
+        from tests._harness_fixtures import _commit_all, _make_repo
+
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            bootstrap_verify_harness(str(repo), hooks=[{"name": "arch", "kind": "architecture", "command": "true"}])
+            _commit_all(repo, "harness")
+            add_repo("acme/svc", local_path=str(repo), clone=False, inspect_remote=False)
+            app = FastAPI()
+            app.include_router(plugin_api.router, prefix="/api/plugins/factonio")
+            client = TestClient(app)
+            base = "/api/plugins/factonio/repos/acme-svc/harness"
+            store = home / "plugin-data" / "factonio" / "harness_approvals.json"
+            status = client.get(f"{base}/approval").json()
+            self.assertEqual((status["approved"], status["approval_key"], status["commands"]["hooks"]),
+                             (False, "repo:acme-svc", ["true"]))
+            self.assertNotIn("repo_path", status)
+            live = status["live_digest"]
+            bad_bodies = ({"expected_digest": live}, {"confirmed": "true", "expected_digest": live},
+                          {"confirmed": True}, {"confirmed": True, "expected_digest": live, "revoke": True},
+                          {"confirmed": True, "revoke": "yes"}, {"confirmed": True, "actor": "human", "revoke": True},
+                          {"confirmed": True, "expected_digest": "nothex"})
+            for body in bad_bodies:
+                with self.subTest(body=body):
+                    self.assertEqual(client.post(f"{base}/approve", json=body).status_code, 422)
+            stale = client.post(f"{base}/approve", json={"confirmed": True, "expected_digest": "b" * 64})
+            self.assertEqual((stale.status_code, stale.json()["detail"]["refused"], store.exists()), (409, True, False))
+            ok = client.post(f"{base}/approve", json={"confirmed": True, "expected_digest": live}).json()
+            self.assertEqual((ok["approved"], ok["actor"], ok["digest"], ok["approved_digest"]),
+                             (True, "human", live, live))
+            self.assertTrue(client.get(f"{base}/approval").json()["approved"])
+            revoked = client.post(f"{base}/approve", json={"confirmed": True, "revoke": True}).json()
+            self.assertEqual((revoked["revoked"], revoked["approved_digest"]), (True, None))
+            self.assertFalse(client.get(f"{base}/approval").json()["approved"])
+            missing = "/api/plugins/factonio/repos/nope/harness"
+            self.assertEqual(client.get(f"{missing}/approval").status_code, 404)
+            self.assertEqual(client.post(f"{missing}/approve", json={"confirmed": True, "revoke": True}).status_code,
+                             404)
+
+
 if __name__ == "__main__":
     unittest.main()
