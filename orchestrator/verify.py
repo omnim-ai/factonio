@@ -1,0 +1,428 @@
+"""Phase 3b Verify orchestration: standard Verify pairs and high-rigor panels."""
+
+from __future__ import annotations
+
+import uuid
+from pathlib import Path
+from typing import Any, Mapping, Optional
+
+from ..config import PLUGIN_ID, WORKER_PROFILE, resolve_rigor, resolve_verify_panel, spec_file_path
+from ..harness import HARNESS_DIR_NAME, VERIFY_MD_NAME
+from ..store_kanban import resolve_calling_session_id
+from ..trail import record_transition, scrub_public
+from ..validators import is_full_sha
+from ..verification import BLACKBOX_MODE_LAYER_A_AND_B, BLACKBOX_MODE_LAYER_A_DETERMINISTIC, valid_layer_a_receipt
+from .common import (
+    facade,
+    has_design_artifacts,
+    mapping_or_empty,
+    optional_unit,
+    phase_model_kwargs,
+    require_supplied_unit_stamp,
+    require_unit_stamp,
+    unit_field,
+    unit_line,
+)
+from .verify_cards import (
+    PANEL_LANE_NOTE,
+    acceptance_result,
+    blackbox_card_body,
+    diff_card_body,
+    has_acceptance_file,
+    mode_result,
+    mode_sections,
+    panel_card_line,
+    resolve_verify_target,
+    scoped_holdout_dir,
+    verification_mode,
+    verify_harness_hint,
+    verify_models,
+    verify_task_ids,
+)
+from .phase3a import p3a_blocked, p3a_spawn_inputs, p3a_spawned, p3a_summary, phase_3a_sections
+
+
+def scrub_layer_a_receipt(fast_path: Optional[Mapping[str, Any]]) -> Optional[dict[str, Any]]:
+    """The fast-path `layer_a_result` as a public-safe receipt, or ``None`` unless it is clean and passing."""
+    raw = fast_path.get("layer_a_result") if isinstance(fast_path, Mapping) else None
+    if not isinstance(raw, Mapping) or not valid_layer_a_receipt(raw):
+        return None
+    receipt = scrub_public(dict(raw))
+    return receipt if valid_layer_a_receipt(receipt) else None
+
+
+def deterministic_layer_a(
+    panel: Optional[dict[str, Any]], rigor: str, mode: Optional[dict[str, Any]], fast_path: Optional[Mapping[str, Any]],
+    head_sha: Any,
+) -> Optional[dict[str, Any]]:
+    """The receipt that lets a standard fast path skip the LLM Black-Box card, else ``None`` (spawn both cards).
+    The target must be bound to a full ``head_sha`` (stamped on the Diff card), so a PR without one keeps both."""
+    if panel is not None or rigor != "standard" or mode is None or not is_full_sha(head_sha):
+        return None
+    if mode["diff_mode"] != "fast_path" or mode["blackbox_layer_b_required"] is not False:
+        return None
+    if mode["diff_escalation_reasons"] or mode["blackbox_escalation_reasons"]:
+        return None
+    return scrub_layer_a_receipt(fast_path)
+
+
+def create_verify_card(ctx: dict[str, Any], conn: Any, *, title: str, body: str, skill: str,
+                       model: dict[str, Any]) -> str:
+    from hermes_cli import kanban_db as kb
+
+    return kb.create_task(
+        conn,
+        title=title,
+        body=body,
+        assignee=WORKER_PROFILE,
+        created_by=PLUGIN_ID,
+        workspace_kind="scratch",
+        project_id="",
+        tenant=ctx["tenant"],
+        parents=ctx["parents"],
+        skills=[skill],
+        model_override=model["model_override"],
+        provider_override=model["provider_override"],
+        goal_mode=False,
+        session_id=ctx["session_id"],
+        board=ctx["board"],
+        completion_contract="local-only",
+    )
+
+
+def verify_context(repo: dict[str, Any], tenant: str, pr: Optional[int], local: Optional[dict[str, str]], *,
+                   head_sha: Optional[str], impl_card_id: Optional[str], run_hint: Optional[str],
+                   session_id: Optional[str], board: Optional[str],
+                   gate: Optional[dict[str, Any]] = None, unit: Optional[str] = None) -> dict[str, Any]:
+    """Everything both card bodies, the `spawn_verify` row and the result share for one verification target."""
+    full_repo, repo_path = str(repo["repo"]), str(repo["path"])
+    pr_ref = f"{full_repo}@{local['branch']}" if local else f"{full_repo}#{pr}"
+    stamps = phase_3a_sections(gate)
+    proven = bool(stamps[0]) and mapping_or_empty((gate or {}).get("receipt")).get("harness_present") is True
+    hint_section, harness_section = verify_harness_hint(repo_path, local, run_hint, proven)
+    target_why = (
+        f"Local branch {local['branch']} (base {local['base_branch']}) at {local['head_sha'][:12]}"
+        if local
+        else f"PR #{pr} opened" + (f" at {head_sha[:12]}" if head_sha else "")
+    )
+    return {
+        "tenant": tenant,
+        "slug": str(repo["slug"]),
+        "full_repo": full_repo,
+        "pr": pr,
+        "pr_ref": pr_ref,
+        "impl_card_id": impl_card_id,
+        "parents": [impl_card_id] if impl_card_id else [],
+        "session_id": resolve_calling_session_id(session_id),
+        "board": board,
+        "holdout_dir": scoped_holdout_dir(tenant, unit),
+        "acceptance_path": has_acceptance_file(tenant),
+        "hint_section": hint_section,
+        "harness_present": bool(harness_section),
+        "harness_path": str(Path(repo_path) / HARNESS_DIR_NAME / VERIFY_MD_NAME) if harness_section else None,
+        "target_why": target_why,
+        "unit": unit,
+        "p3a_stamps": stamps,
+        "p3a_evidence": {"phase_3a_decision_id": gate.get("decision_id"), "phase_3a": p3a_summary(gate)} if gate else {},
+        "common": {
+            "full_repo": full_repo,
+            "repo_path": repo_path,
+            "pr_ref": pr_ref,
+            "pr_number": pr,
+            "sha_line": f"- Expected HEAD SHA: `{head_sha}`\n" if head_sha else "",
+            "tenant": tenant,
+            "spec_path": spec_file_path(tenant),
+            "design_dir": has_design_artifacts(tenant),
+            "local": local,
+            "unit_line": unit_line(unit),
+        },
+        "target_info": {
+            "target_mode": "local" if local else "pr",
+            "branch": local["branch"] if local else None,
+            "base_branch": local["base_branch"] if local else None,
+            "head_sha": head_sha,
+        },
+    }
+
+
+def base_result(ctx: dict[str, Any], rigor: str) -> dict[str, Any]:
+    return {
+        "ok": True,
+        "tenant": ctx["tenant"],
+        "repo": ctx["full_repo"],
+        "pr_number": ctx["pr"],
+        **ctx["target_info"],
+        "harness_present": ctx["harness_present"],
+        "harness_path": ctx["harness_path"],
+        "rigor": rigor,
+        **acceptance_result(ctx["acceptance_path"]),
+        **unit_field(ctx.get("unit")),
+    }
+
+
+def record_spawn_verify(ctx: dict[str, Any], *, why: str, evidence: dict[str, Any]) -> None:
+    record_transition(
+        "spawn_verify",
+        tenant=ctx["tenant"],
+        repo_slug=ctx["slug"],
+        phase="verify",
+        card_id=ctx["impl_card_id"] or "",
+        why=why,
+        evidence={"pr_number": ctx["pr"], **ctx["target_info"], **evidence, **ctx.get("p3a_evidence", {}),
+                  "harness_present": ctx["harness_present"],
+                  **acceptance_result(ctx["acceptance_path"]), **unit_field(ctx.get("unit"))},
+        result="spawned",
+    )
+
+
+LANE_ID_KEYS = ("verify_code_task_id", "verify_behavior_task_id", "verify_diff_task_id", "verify_blackbox_task_id")
+
+
+LANE_MODEL_KEYS = ("code_model", "behavior_model", "diff_model", "blackbox_model")
+
+
+def blackbox_fields(bb_id: Optional[str], receipt: Optional[dict[str, Any]]) -> dict[str, Any]:
+    if receipt is None:
+        return {"blackbox_card_id": bb_id, "blackbox_mode": BLACKBOX_MODE_LAYER_A_AND_B}
+    return {"blackbox_card_id": None, "blackbox_mode": BLACKBOX_MODE_LAYER_A_DETERMINISTIC, "layer_a_receipt": receipt}
+
+
+def spawn_standard_verify(ctx: dict[str, Any], mode: Optional[dict[str, Any]],
+                          receipt: Optional[dict[str, Any]]) -> dict[str, Any]:
+    """One Code Check + Behavior Check pair, or only Code Check when a deterministic Layer A ``receipt`` replaces it."""
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    diff_suffix, bb_suffix = mode_sections(mode)
+    diff_suffix, bb_suffix = ctx["p3a_stamps"][0] + diff_suffix, ctx["p3a_stamps"][1] + bb_suffix
+    diff_model = phase_model_kwargs("verify", ctx["slug"], subphase="verify_diff")
+    bb_model = None if receipt is not None else phase_model_kwargs("verify", ctx["slug"], subphase="verify_blackbox")
+    bb_id: Optional[str] = None
+    diff_body = diff_card_body(**ctx["common"]) + diff_suffix
+    bb_body = None if bb_model is None else blackbox_card_body(
+        **ctx["common"], holdout_dir=ctx["holdout_dir"], hint_section=ctx["hint_section"],
+        acceptance_path=ctx["acceptance_path"]) + bb_suffix
+    require_verify_unit_stamps(ctx, [diff_body] + ([bb_body] if bb_body is not None else []))
+    with connect_closing(board=ctx["board"]) as conn:
+        diff_id = create_verify_card(ctx, conn, title=f"[verify:code] {ctx['pr_ref']}", body=diff_body,
+                                     skill="factonio:verify-code", model=diff_model)
+        if bb_model is not None and bb_body is not None:
+            bb_id = create_verify_card(ctx, conn, title=f"[verify:behavior] {ctx['pr_ref']}", body=bb_body,
+                                       skill="factonio:verify-behavior", model=bb_model)
+        # A list, not a generator: every card is subscribed even after one subscription fails.
+        subscribed = all([facade().auto_subscribe_task(conn, tid, session_id=ctx["session_id"]) for tid in (diff_id, bb_id) if tid])
+    fields = blackbox_fields(bb_id, receipt)
+    diff_mode = {"diff_mode": mode["diff_mode"]} if mode is not None else {}
+    models = verify_models(diff_model["resolved"], bb_model["resolved"] if bb_model is not None else None)
+    record_spawn_verify(ctx, why=ctx["target_why"], evidence={
+        **verify_task_ids(diff_id, bb_id), **models, "rigor": "standard", **fields, **diff_mode,
+    })
+    return {
+        **base_result(ctx, "standard"),
+        **verify_task_ids(diff_id, bb_id),
+        **models,
+        "subscribed": bool(subscribed),
+        "panel": None,
+        **fields,
+        **mode_result(mode),
+    }
+
+
+def panel_lane_model(panel: dict[str, Any], entry: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "model_override": entry["model"],
+        "provider_override": entry.get("provider") or None,
+        "resolved": {
+            "phase": "verify",
+            "provider": entry.get("provider") or None,
+            "model": entry["model"],
+            "source": panel["source"],
+        },
+    }
+
+
+def require_verify_unit_stamps(ctx: dict[str, Any], bodies: list[str]) -> None:
+    """Every Verification card body must parse back to the requested ``unit`` before any card exists."""
+    for body in bodies:
+        require_unit_stamp(body, ctx.get("unit"), "Generated Verification card body")
+
+
+def panel_lane_bodies(ctx: dict[str, Any], panel_id: str, entry: dict[str, Any],
+                      suffixes: tuple[str, str]) -> tuple[str, str]:
+    panel_line = panel_card_line(panel_id, entry)
+    diff_body = diff_card_body(**ctx["common"], panel_line=panel_line) + PANEL_LANE_NOTE + suffixes[0]
+    bb_body = (
+        blackbox_card_body(**ctx["common"], holdout_dir=ctx["holdout_dir"], hint_section=ctx["hint_section"],
+                           panel_line=panel_line, acceptance_path=ctx["acceptance_path"])
+        + PANEL_LANE_NOTE
+        + suffixes[1]
+    )
+    return diff_body, bb_body
+
+
+def spawn_panel_lane(ctx: dict[str, Any], conn: Any, panel: dict[str, Any], entry: dict[str, Any],
+                     bodies: tuple[str, str]) -> dict[str, Any]:
+    vendor = entry.get("vendor") or "unknown"
+    model = panel_lane_model(panel, entry)
+    diff_body, bb_body = bodies
+    diff_id = create_verify_card(ctx, conn, title=f"[verify:code] {ctx['pr_ref']} [panel:{vendor}]", body=diff_body,
+                                 skill="factonio:verify-code", model=model)
+    bb_id = create_verify_card(ctx, conn, title=f"[verify:behavior] {ctx['pr_ref']} [panel:{vendor}]", body=bb_body,
+                               skill="factonio:verify-behavior", model=model)
+    subscribed = facade().auto_subscribe_task(conn, diff_id, session_id=ctx["session_id"])
+    subscribed = facade().auto_subscribe_task(conn, bb_id, session_id=ctx["session_id"]) and subscribed
+    return {
+        "vendor": entry.get("vendor"),
+        "provider": entry.get("provider"),
+        "model": entry["model"],
+        "label": entry["label"],
+        **verify_task_ids(diff_id, bb_id),
+        **verify_models(model["resolved"], model["resolved"]),
+        "model_resolved": model["resolved"],
+        "_subscribed": bool(subscribed),
+    }
+
+
+def spawn_panel_verify(ctx: dict[str, Any], panel: dict[str, Any], mode: Optional[dict[str, Any]]) -> dict[str, Any]:
+    """One Code Check + Behavior Check pair per panel member under a shared ``panel_id`` (rigor=high)."""
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    panel_id = f"vp_{uuid.uuid4().hex[:10]}"
+    diff_suffix, bb_suffix = mode_sections(mode)
+    suffixes = (ctx["p3a_stamps"][0] + diff_suffix, ctx["p3a_stamps"][1] + bb_suffix)
+    bodies = [panel_lane_bodies(ctx, panel_id, entry, suffixes) for entry in panel["entries"]]
+    require_verify_unit_stamps(ctx, [body for pair in bodies for body in pair])
+    with connect_closing(board=ctx["board"]) as conn:
+        lanes = [spawn_panel_lane(ctx, conn, panel, entry, pair) for entry, pair in zip(panel["entries"], bodies, strict=True)]
+    # A list, not a generator: the private key is popped from every lane before aggregating.
+    all_subscribed = all([bool(lane.pop("_subscribed")) for lane in lanes])
+    first = lanes[0]
+    fields = blackbox_fields(first["verify_behavior_task_id"], None)
+    models = verify_models(first["model_resolved"], first["model_resolved"])
+    record_spawn_verify(ctx, why=ctx["target_why"] + f"; high-rigor panel {panel_id} ({', '.join(panel['vendors'])})",
+                        evidence={
+        **verify_task_ids(first["verify_code_task_id"], first["verify_behavior_task_id"]),
+        **models,
+        **fields,
+        "rigor": "high",
+        "panel_id": panel_id,
+        "vendors": list(panel["vendors"]),
+        "panel_source": panel["source"],
+        "panel_lanes": [
+            {k: lane[k] for k in ("vendor", "label", *LANE_ID_KEYS, *LANE_MODEL_KEYS)}
+            for lane in lanes
+        ],
+    })
+    return {
+        **base_result(ctx, "high"),
+        **verify_task_ids(first["verify_code_task_id"], first["verify_behavior_task_id"]),
+        **models,
+        "subscribed": bool(all_subscribed),
+        "panel": {
+            "panel_id": panel_id,
+            "vendors": list(panel["vendors"]),
+            "source": panel["source"],
+            "advisories": list(panel.get("advisories") or []),
+            "lanes": lanes,
+        },
+        **fields,
+        **mode_result(mode),
+    }
+
+
+def spawn_verification_pair(
+    repo_spec: str,
+    tenant: str,
+    pr_number: Optional[int] = None,
+    *,
+    branch: Optional[str] = None,
+    base_branch: Optional[str] = None,
+    impl_card_id: Optional[str] = None,
+    head_sha: Optional[str] = None,
+    run_hint: Optional[str] = None,
+    rigor: Optional[str] = None,
+    panel_models: Optional[list[Any]] = None,
+    session_id: Optional[str] = None,
+    board: Optional[str] = None,
+    fast_path: Optional[Mapping[str, Any]] = None,
+    gate_verify_on_ci: Optional[str] = None,
+    deterministic_only: bool = False,
+    has_ui: Optional[bool] = None,
+    run_layer_a_fn: Any = None,
+    pr_gate_fn: Any = None,
+    unit: Optional[str] = None,
+) -> dict[str, Any]:
+    """Run the Phase 3a deterministic gate, then spawn isolated parallel Verification cards (Diff + Black-Box).
+
+    Phase 3a (`run_deterministic_verify`: zero LLM, synchronous, fail closed) always runs or reuses a passing
+    ``head_sha``-pinned ``deterministic_verify`` receipt first, for every rigor and target. ``deterministic_only``
+    returns its result without creating any card. A ``fail`` or ``pending`` gate creates **zero** cards and returns
+    ``ok: False``, ``blocked_by: "deterministic_gate"``, ``phase_3a_status``, ``phase_3a_receipt``,
+    ``phase_3a_reasons`` and ``public_errors``. On ``pass`` every Diff and
+    Black-Box card carries a `## Phase 3a Deterministic Gate Receipt` section (pinned ``head_sha``, receipt id, proven
+    checks, do-not-re-run instruction) and, unless the caller passes ``fast_path``, the earned fast path is derived
+    from the receipt.
+
+    ``rigor`` (default: the repo's / global ``default_rigor``) of ``"standard"`` spawns one pair.
+    ``"high"`` resolves a multi-vendor ``verify_panel`` and spawns one Diff + Black-Box pair per
+    panel member, tagged with a shared ``panel_id``; it raises ``ValueError`` (fail closed) when the
+    panel has fewer than 2 members or fewer than 2 distinct known vendor families.
+
+    The target is either a PR (``pr_number``) or, for ``publish_policy: ask``, an unpublished local
+    branch (``branch`` + full ``head_sha``, optional ``base_branch`` defaulting to the repo's default
+    branch). Passing both, neither, a local target without a full SHA, an invalid branch ref, or
+    ``branch == base`` raises ``ValueError`` before any card is created. Local cards verify the exact
+    local commit (Diff: ``git diff <base_ref>...<head_sha>``; Black-Box: a ``--no-hardlinks`` clone
+    detached at ``head_sha``) with the same barriers and panel fan-out as PR cards.
+
+    ``fast_path`` (or the receipt-derived evidence) feeds `formal_verification.evaluate_verification_fast_path`
+    (evaluated at the effective rigor): Diff cards get a `## Verification Mode` section, Black-Box cards a
+    `## Black-Box Execution Layers` section (Layer A always required), and the result is returned as
+    ``verification_mode``. When a standard-rigor fast path earns ``diff_mode: fast_path`` with Layer B skipped, no
+    escalation reason and a clean passing Layer A receipt, only the Diff card is created: the result and the
+    `spawn_verify` row carry ``blackbox_mode: layer_a_deterministic``, ``verify_behavior_task_id`` /
+    ``verify_blackbox_task_id`` /
+    ``blackbox_card_id`` ``None`` and the scrubbed ``layer_a_receipt``. Otherwise ``blackbox_mode`` is
+    ``layer_a_and_b``.
+
+    ``unit`` (validated before any side effect) stamps ``- Unit:`` on every Diff and Black-Box card and is returned
+    and recorded in the ``spawn_verify`` row additively. It also scopes Phase 3a and points every Black-Box card's
+    hidden scenario directory at ``holdout/<unit>`` when that directory exists (Diff cards stay holdout-blind).
+    """
+    clean_unit = optional_unit(unit)
+    require_supplied_unit_stamp(clean_unit, tenant, run_hint)
+    repo = facade().get_repo(repo_spec)
+    if repo is None:
+        raise ValueError(f"Repository {repo_spec!r} is not registered with Factonio.")
+
+    pr, local = resolve_verify_target(repo, pr_number, branch, base_branch, head_sha)
+    slug = str(repo["slug"])
+    effective_rigor = resolve_rigor(repo_slug=slug, override=rigor)
+    if fast_path is not None:
+        verification_mode(fast_path, effective_rigor)
+    panel: Optional[dict[str, Any]] = None
+    if effective_rigor == "high" and not deterministic_only:
+        panel = resolve_verify_panel(repo_slug=slug, override=panel_models)
+        if not panel["valid"]:
+            raise ValueError(panel["warning"])
+    ui = has_ui if has_ui is not None else (True if has_design_artifacts(tenant) else None)
+    gate = facade().run_deterministic_verify(
+        repo_spec, tenant, pr, branch=branch, base_branch=base_branch, head_sha=head_sha, impl_card_id=impl_card_id,
+        rigor=effective_rigor, gate_verify_on_ci=gate_verify_on_ci, has_ui=ui, run_layer_a_fn=run_layer_a_fn,
+        pr_gate_fn=pr_gate_fn, unit=clean_unit,
+    )
+    if deterministic_only:
+        extra = {} if gate["ok"] else {"blocked_by": "deterministic_gate"}
+        return {**gate, **extra, "deterministic_only": True, "phase_3a_decision_id": gate["decision_id"],
+                "phase_3a_receipt": gate["receipt"], "phase_3a_reasons": list(gate["reasons"]),
+                "spawned_cards": [], **verify_task_ids(None, None)}
+    if not gate["ok"]:
+        return p3a_blocked(gate)
+    pinned = local["head_sha"] if local is not None else (head_sha or gate["head_sha"])
+    mode, evidence = p3a_spawn_inputs(gate, fast_path, effective_rigor)
+    ctx = verify_context(repo, tenant, pr, local, head_sha=pinned, impl_card_id=impl_card_id, run_hint=run_hint,
+                         session_id=session_id, board=board, gate=gate if gate["decision_id"] else None,
+                         unit=clean_unit)
+    if panel is not None:
+        return p3a_spawned(spawn_panel_verify(ctx, panel, mode), gate)
+    receipt = deterministic_layer_a(panel, effective_rigor, mode, evidence, pinned)
+    return p3a_spawned(spawn_standard_verify(ctx, mode, receipt), gate)

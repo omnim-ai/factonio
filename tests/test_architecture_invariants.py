@@ -432,7 +432,7 @@ class TestQualityFloor(unittest.TestCase):
         files = mypy["files"]
         self.assertEqual([f for f in files if not (ROOT / f).exists()], [])
         for core in ("vocabulary.py", "validators.py", "git_cli.py", "store_kanban.py", "config.py",
-                     "verification.py", "trail", "repos", "harness", "orchestrator.py"):
+                     "verification.py", "trail", "repos", "harness", "orchestrator"):
             self.assertIn(core, files)
         self.assertTrue(mypy["check_untyped_defs"])
         self.assertTrue(mypy["warn_unused_ignores"])
@@ -444,7 +444,7 @@ class TestQualityFloor(unittest.TestCase):
         top_level = {p.relative_to(ROOT).as_posix() for p in MODULES.values() if p.parent == ROOT}
         packages = {p.relative_to(ROOT).parts[0] for p in MODULES.values() if p.parent != ROOT}
         self.assertIn("__init__.py", top_level)
-        self.assertTrue({"dashboard", "harness", "metrics", "repos", "trail"} <= packages, packages)
+        self.assertTrue({"dashboard", "harness", "metrics", "orchestrator", "repos", "trail"} <= packages, packages)
         self.assertEqual(sorted(top_level - files), [])
         self.assertEqual(sorted(packages - files), [])
         self.assertIn("tools", files)

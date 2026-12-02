@@ -147,7 +147,7 @@
       "id": "orchestrator",
       "surface": "Workflow card spawning & verification panels",
       "paths": [
-        "orchestrator.py"
+        "orchestrator/**"
       ],
       "commands": [
         "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_orchestrator_and_repos tests.test_verify_panel tests.test_workstream_modes tests.test_recall_and_principles tests.test_publish_pr tests.test_verify_harness tests.test_define_executable_tests tests.test_deterministic_verify_gate tests.test_orchestrator_unit_guards -v'"
