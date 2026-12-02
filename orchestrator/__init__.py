@@ -254,6 +254,23 @@ __all__ = [
     "validate_pr_number",
     "validate_unit_slug",
     "workstream_modes_from_trail",
+    # Stdlib/typing names the former ``orchestrator.py`` (no ``__all__``) leaked into ``import *``.
+    "Any",
+    "Callable",
+    "Mapping",
+    "Optional",
+    "Path",
+    "annotations",
+    "inspect",
+    "json",
+    "logging",
+    "os",
+    "re",
+    "shlex",
+    "stat",
+    "time",
+    "unicodedata",
+    "uuid",
 ]
 
 # Patch seams: submodules resolve these private names on this module at call time.

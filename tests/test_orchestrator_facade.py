@@ -126,7 +126,9 @@ class TestFacadeSurface(unittest.TestCase):
         self.assertEqual(len(PUBLIC), 18)
         self.assertEqual(len(reexports), 89)
         self.assertEqual(len(orchestrator.__all__), len(set(orchestrator.__all__)))
-        self.assertEqual(set(orchestrator.__all__), set(PUBLIC) | reexports)
+        # The former ``orchestrator.py`` had no ``__all__``: ``import *`` exported every public module name.
+        self.assertEqual(set(orchestrator.__all__), set(PUBLIC) | reexports | set(LEGACY_STDLIB) | {"annotations"})
+        self.assertEqual(len(orchestrator.__all__), 123)
         for name, sub in PUBLIC.items():
             owner = importlib.import_module(f"factonio.orchestrator.{sub}")
             target = "run_deterministic_verify" if name == "run_deterministic_verification" else name
@@ -147,14 +149,17 @@ class TestFacadeSurface(unittest.TestCase):
         from factonio import orchestrator
 
         namespace: dict[str, Any] = {}
-        exec("from factonio.orchestrator import *", namespace)
-        self.assertEqual(set(namespace) - {"__builtins__"}, set(orchestrator.__all__))
+        exec("from factonio.orchestrator import *\nprobe = Path('.'), json.dumps({}), Any", namespace)
+        self.assertEqual(set(namespace) - {"__builtins__", "probe"}, set(orchestrator.__all__))
+        self.assertEqual(namespace["probe"], (Path("."), "{}", Any))
         self.assertIs(namespace["spawn_verification_pair"], orchestrator.spawn_verification_pair)
+        self.assertIs(namespace["annotations"], __import__("__future__").annotations)
         self.assertEqual(len(LEGACY_STDLIB), 15)
         for name, module_name in LEGACY_STDLIB.items():
             module = importlib.import_module(module_name)
             expected = module if module.__name__ == name else getattr(module, name)
             self.assertIs(getattr(orchestrator, name), expected, name)
+            self.assertIs(namespace[name], expected, name)
         self.assertEqual(orchestrator.logger.name, "factonio.orchestrator")
 
     def test_legacy_private_names_alias_their_submodule_definitions(self):
