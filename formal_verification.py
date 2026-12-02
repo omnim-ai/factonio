@@ -3,9 +3,9 @@
 Zero I/O and deterministic: the polyglot JSONL boundary trace schema (`parse_and_validate_trace`), the declarative
 trace config (`validate_trace_config`), Quint trace-replay generation (`quint_literal`,
 `generate_quint_trace_replay`, `quint_argv`), the formal drift maintenance classifier (`classify_formal_drift`) and
-the earned fast-path / fail-closed escalation evaluator (`evaluate_verification_fast_path`), and the Phase 3a
-deterministic gate contracts (`evaluate_ci_pre_gate`, `build_deterministic_verify_evidence`,
-`validate_deterministic_verify_receipt`, `derive_fast_path_from_receipt`). The shells
+the earned fast-path / fail-closed escalation evaluator (`evaluate_verification_fast_path`), and the Mechanical Verification
+Mechanical Verification contracts (`evaluate_ci_pre_gate`, `build_mechanical_verify_evidence`,
+`validate_mechanical_verify_receipt`, `derive_fast_path_from_receipt`). The shells
 (`tools/formal_trace_check.py`, `harness/`, `orchestrator.py`) run Quint and stamp cards; they hold no rules.
 """
 
@@ -19,14 +19,14 @@ from typing import Any, Mapping, Optional, Sequence
 from .vocabulary import (
     GATE_VERIFY_ON_CI_POLICIES,
     HOOK_KINDS,
-    PHASE_3A_STATUSES,
+    MECHANICAL_VERIFY_STATUSES,
     QUINT_BACKEND,
     QUINT_PACKAGE,
     RIGOR_LEVELS,
     contains_holdout_reference,
     is_public_hook_name,
     is_utf8_text,
-    layer_a_failed_flags,
+    mechanical_check_failed_flags,
     scrub_public,
 )
 from .vocabulary import duration_or_none as _duration_or_none
@@ -613,14 +613,14 @@ def _hook_reasons(required_hooks: Sequence[Mapping[str, Any]],
     return reasons, rungs
 
 
-def _layer_a_reasons(layer_a_result: Optional[Mapping[str, Any]]) -> list[str]:
-    if not isinstance(layer_a_result, Mapping):
-        return ["Black-Box Layer A has not run"]
-    if layer_a_result.get("ran") is not True or layer_a_result.get("ok") is not True:
-        return ["Black-Box Layer A did not run cleanly"]
-    failing = sorted({*layer_a_failed_flags(layer_a_result),
-                      *(str(k) for k, v in layer_a_result.items() if v is False or v is None)})
-    return [f"Black-Box Layer A sub-check(s) failed: {', '.join(failing)}"] if failing else []
+def _mechanical_checks_reasons(mechanical_checks_result: Optional[Mapping[str, Any]]) -> list[str]:
+    if not isinstance(mechanical_checks_result, Mapping):
+        return ["Mechanical Checks have not run"]
+    if mechanical_checks_result.get("ran") is not True or mechanical_checks_result.get("ok") is not True:
+        return ["Mechanical Checks did not run cleanly"]
+    failing = sorted({*mechanical_check_failed_flags(mechanical_checks_result),
+                      *(str(k) for k, v in mechanical_checks_result.items() if v is False or v is None)})
+    return [f"Mechanical Checks sub-check(s) failed: {', '.join(failing)}"] if failing else []
 
 
 def _gate_reasons(enabled: Any, rigor: Any, has_ui: Any, formal_specs_in_sync: Any) -> list[str]:
@@ -639,14 +639,14 @@ def _gate_reasons(enabled: Any, rigor: Any, has_ui: Any, formal_specs_in_sync: A
 
 
 def _blackbox_reasons(holdout_scenarios: Optional[Sequence[Mapping[str, Any]]]) -> list[str]:
-    """Layer B is skipped only for an empty list: any hidden scenario (whatever its ``executable`` flag), an
+    """Exploratory Checks are skipped only for an empty list: any hidden scenario (whatever its ``executable`` flag), an
     unclassified (``None``) inventory or a malformed entry needs Behavior Check."""
     if not isinstance(holdout_scenarios, (list, tuple)):
         return ["holdout scenarios were not checked"]
     if not all(isinstance(s, Mapping) for s in holdout_scenarios):
         return ["malformed holdout scenario entry"]
     count = len(holdout_scenarios)
-    return [f"{count} holdout scenario(s) require Layer B"] if count else []
+    return [f"{count} holdout scenario(s) require Exploratory Checks"] if count else []
 
 
 def evaluate_verification_fast_path(
@@ -657,24 +657,24 @@ def evaluate_verification_fast_path(
     pure_core_globs: Sequence[str] = (),
     required_hooks: Sequence[Mapping[str, Any]] = (),
     hook_results: Sequence[Mapping[str, Any]] = (),
-    layer_a_result: Optional[Mapping[str, Any]] = None,
+    mechanical_checks_result: Optional[Mapping[str, Any]] = None,
     holdout_scenarios: Optional[Sequence[Mapping[str, Any]]] = None,
     has_ui: bool = False,
     formal_specs_in_sync: bool = True,
 ) -> dict[str, Any]:
     """Earned fast path: `verify-diff` runs ``fast_path`` (Gate-Integrity + Intent) only when no escalation
-    reason applies; Black-Box Layer A always runs and Layer B is skipped only when neither the Diff nor the
+    reason applies; Mechanical Checks always run and Exploratory Checks are skipped only when neither the Diff nor the
     Black-Box side escalates. Every unknown or malformed input escalates (fail closed)."""
     diff_reasons = _gate_reasons(enabled, rigor, has_ui, formal_specs_in_sync)
     file_reasons, files = _file_reasons(changed_files, pure_core_globs)
     hook_reasons, rungs = _hook_reasons(required_hooks, hook_results)
-    diff_reasons += file_reasons + hook_reasons + _layer_a_reasons(layer_a_result)
+    diff_reasons += file_reasons + hook_reasons + _mechanical_checks_reasons(mechanical_checks_result)
     bb_reasons = _blackbox_reasons(holdout_scenarios)
     return {
         "fast_path_enabled": enabled is True,
         "diff_mode": "full" if diff_reasons else "fast_path",
-        "blackbox_layer_a_required": True,
-        "blackbox_layer_b_required": bool(diff_reasons or bb_reasons),
+        "mechanical_checks_required": True,
+        "exploratory_checks_required": bool(diff_reasons or bb_reasons),
         "diff_escalation_reasons": diff_reasons,
         "blackbox_escalation_reasons": bb_reasons,
         "covered_pure_core_files": files["covered"],
@@ -685,15 +685,15 @@ def evaluate_verification_fast_path(
 
 
 # ---------------------------------------------------------------------------
-# Phase 3a deterministic gate: CI pre-gate, barrier-safe receipt, validation, earned fast path
+# Mechanical Verification: CI pre-gate, barrier-safe receipt, validation, earned fast path
 # ---------------------------------------------------------------------------
 
-PHASE_3A_SCHEMA_VERSION = 1
-PHASE_3A_TARGET_MODES: tuple[str, ...] = ("pr", "local")
-LOCAL_LAYER_A_FLAGS: tuple[str, ...] = (
+MECHANICAL_VERIFY_SCHEMA_VERSION = 1
+MECHANICAL_VERIFY_TARGET_MODES: tuple[str, ...] = ("pr", "local")
+MECHANICAL_CHECKS_FLAGS: tuple[str, ...] = (
     "ran", "ok", "harness_valid", "doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync",
 )
-_LEGACY_LOCAL_LAYER_A_FLAGS: tuple[str, ...] = ("scripts_ok", "repo_clean")
+_LEGACY_MECHANICAL_CHECKS_FLAGS: tuple[str, ...] = ("scripts_ok", "repo_clean")
 _ROLLUP_FAIL_STATES = frozenset({"ERROR", "FAILURE"})
 _HEX_DIGITS = frozenset("0123456789abcdef")
 
@@ -714,10 +714,10 @@ def _choice(value: Any, allowed: tuple[str, ...], label: str) -> str:
 
 
 def ci_pre_gate_required(*, policy: str, rigor: str, target_mode: str) -> bool:
-    """Whether green remote CI is required before Phase 3b; ``ValueError`` on an unknown input (fail closed)."""
+    """Whether green remote CI is required before AI Verification; ``ValueError`` on an unknown input (fail closed)."""
     _choice(policy, GATE_VERIFY_ON_CI_POLICIES, "gate_verify_on_ci")
     _choice(rigor, RIGOR_LEVELS, "rigor")
-    _choice(target_mode, PHASE_3A_TARGET_MODES, "target_mode")
+    _choice(target_mode, MECHANICAL_VERIFY_TARGET_MODES, "target_mode")
     return target_mode == "pr" and (policy == "always" or (policy == "auto" and rigor == "high"))
 
 
@@ -772,7 +772,7 @@ def _ci_counts(gate: Any) -> dict[str, int]:
 def evaluate_ci_pre_gate(*, policy: str, rigor: str, target_mode: str,
                          pr_gate_result: Optional[Mapping[str, Any]] = None,
                          expected_head_sha: Optional[str] = None) -> dict[str, Any]:
-    """Remote GitHub CI pre-gate before Phase 3b (``gate_verify_on_ci``).
+    """Remote GitHub CI pre-gate before AI Verification (``gate_verify_on_ci``).
 
     Local targets, ``never``, and ``auto`` + ``standard`` are ``skipped`` (``ok``). ``always`` and ``auto`` + ``high``
     on a PR require a ``factonio_pr_gate`` result for the exact head: a query failure, SHA mismatch, truncated
@@ -795,7 +795,7 @@ def _count(value: Any) -> int:
 
 
 def _status_or(value: Any, fallback: str) -> str:
-    return value if isinstance(value, str) and value in PHASE_3A_STATUSES else fallback
+    return value if isinstance(value, str) and value in MECHANICAL_VERIFY_STATUSES else fallback
 
 
 def _str_list(value: Any) -> list[str]:
@@ -806,13 +806,13 @@ def _mapping(value: Any) -> Mapping[str, Any]:
     return value if isinstance(value, Mapping) else {}
 
 
-def _norm_local_layer_a(raw: Any) -> dict[str, Any]:
-    """Canonical Layer A projection. Failing sub-checks outside `LOCAL_LAYER_A_FLAGS` (e.g. legacy ``scripts_ok`` /
+def _norm_mechanical_checks(raw: Any) -> dict[str, Any]:
+    """Canonical Mechanical Checks projection. Failing sub-checks outside `MECHANICAL_CHECKS_FLAGS` (e.g. legacy ``scripts_ok`` /
     ``repo_clean`` or custom ``*_ok`` flags) are judged on the RAW input and kept in ``failed_sub_checks`` so
     projection never drops them."""
     src = _mapping(raw)
-    flags = {k: _strict_bool(src.get(k)) for k in LOCAL_LAYER_A_FLAGS}
-    extra = [k for k in layer_a_failed_flags(src) if k not in LOCAL_LAYER_A_FLAGS]
+    flags = {k: _strict_bool(src.get(k)) for k in MECHANICAL_CHECKS_FLAGS}
+    extra = [k for k in mechanical_check_failed_flags(src) if k not in MECHANICAL_CHECKS_FLAGS]
     status = "fail" if extra else _status_or(src.get("status"), "pass" if all(flags.values()) else "fail")
     return {"status": status, **flags, "failed_sub_checks": extra}
 
@@ -859,7 +859,19 @@ def _public_named(entry: Any) -> Any:
     return entry
 
 
-_TIMED_SUB_GATES: tuple[str, ...] = ("local_layer_a", "formal_spec", "ci_gate")
+_TIMED_SUB_GATES: tuple[str, ...] = ("formal_spec", "ci_gate")
+_LEGACY_MECHANICAL_CHECKS_KEY = "local_layer_a"
+
+
+def _mechanical_checks_key(receipt: Mapping[str, Any]) -> str:
+    """The receipt's Mechanical Checks key: canonical ``mechanical_checks`` unless only a historical pre-rename
+    ``local_layer_a`` block is present (presence, never truthiness, decides)."""
+    legacy = "mechanical_checks" not in receipt and _LEGACY_MECHANICAL_CHECKS_KEY in receipt
+    return _LEGACY_MECHANICAL_CHECKS_KEY if legacy else "mechanical_checks"
+
+
+def _receipt_mechanical_checks(receipt: Mapping[str, Any]) -> Any:
+    return receipt.get(_mechanical_checks_key(receipt))
 
 
 def _with_duration(entry: dict[str, Any], raw: Any) -> dict[str, Any]:
@@ -893,7 +905,8 @@ def _timing_errors(receipt: Mapping[str, Any]) -> list[str]:
     """Optional timing keys may be absent (legacy receipts) but, when present, must be well typed."""
     hook_holders = [(f"{key}[{i}]", h) for key in ("hook_results", "optional_hook_results")
                     for i, h in enumerate(_list_or_empty(receipt.get(key)))]
-    holders = [("receipt", receipt), *((k, receipt.get(k)) for k in _TIMED_SUB_GATES), *hook_holders]
+    sub_gates = (_mechanical_checks_key(receipt), *_TIMED_SUB_GATES)
+    holders = [("receipt", receipt), *((k, receipt.get(k)) for k in sub_gates), *hook_holders]
     errors = [f"{label} duration_s must be a finite non-negative number"
               for label, holder in holders if _bad_timing(holder, "duration_s", _duration_or_none)]
     return errors + [f"{label} timeout_s must be a positive integer"
@@ -919,7 +932,7 @@ def _hook_entry_errors(receipt: Mapping[str, Any]) -> list[str]:
 
 
 def _opaque_scenarios(raw: Any) -> Optional[list[dict[str, Any]]]:
-    """Opaque ``scenario-NN`` prose labels; ``None`` (unclassified, so Layer B is required) unless ``raw`` is a list."""
+    """Opaque ``scenario-NN`` prose labels; ``None`` (unclassified, so Exploratory Checks are required) unless ``raw`` is a list."""
     if not isinstance(raw, (list, tuple)):
         return None
     return [{"name": f"scenario-{idx:02d}", "executable": False} for idx, _ in enumerate(raw, 1)]
@@ -931,7 +944,7 @@ def _clean_str(value: Any) -> bool:
 
 
 def _receipt_target(target_mode: Any, pr_number: Any, branch: Any, base_branch: Any) -> dict[str, Any]:
-    mode = _choice(target_mode, PHASE_3A_TARGET_MODES, "target_mode")
+    mode = _choice(target_mode, MECHANICAL_VERIFY_TARGET_MODES, "target_mode")
     if mode == "pr" and (type(pr_number) is not int or pr_number < 1):
         raise ValueError(f"a pr target needs a positive integer pr_number; got {pr_number!r}")
     if mode == "local" and not (_clean_str(branch) and _clean_str(base_branch)):
@@ -962,28 +975,28 @@ def _sub_status_reasons(sub: Mapping[str, Any], label: str) -> tuple[list[str], 
     return ([] if status in ("pass", "skipped") else [f"{label} status is {status!r}"]), []
 
 
-def _local_layer_a_flag_failures(local: Mapping[str, Any], harness_present: Any) -> set[str]:
+def _mechanical_checks_flag_failures(local: Mapping[str, Any], harness_present: Any) -> set[str]:
     """A harnessed repo needs EVERY canonical flag present and exactly ``True`` (absent counts as failed) plus no
-    other failing Layer A flag. Without a harness only ``ok`` must not be ``False`` and a historical receipt's legacy
+    other failing Mechanical Checks flag. Without a harness only ``ok`` must not be ``False`` and a historical receipt's legacy
     ``scripts_ok`` / ``repo_clean`` must be ``True`` when present."""
     if harness_present is True:
-        return {k for k in LOCAL_LAYER_A_FLAGS if local.get(k) is not True} | set(layer_a_failed_flags(local))
-    flags = {k for k in _LEGACY_LOCAL_LAYER_A_FLAGS if k in local and local[k] is not True}
+        return {k for k in MECHANICAL_CHECKS_FLAGS if local.get(k) is not True} | set(mechanical_check_failed_flags(local))
+    flags = {k for k in _LEGACY_MECHANICAL_CHECKS_FLAGS if k in local and local[k] is not True}
     if local.get("ok") is False:
         flags.add("ok")
     return flags
 
 
-def _local_layer_a_reasons(local: Mapping[str, Any], harness_present: Any) -> list[str]:
+def _mechanical_checks_receipt_reasons(local: Mapping[str, Any], harness_present: Any) -> list[str]:
     status = local.get("status")
-    fail = [] if status in ("pass", "skipped") else [f"local Layer A status is {status!r}"]
+    fail = [] if status in ("pass", "skipped") else [f"local Mechanical Checks status is {status!r}"]
     if not isinstance(harness_present, bool):
         fail.append("harness_present must be a boolean")
     if harness_present is True and status == "skipped":
-        fail.append("local Layer A was skipped on a harnessed repository")
-    flags = _local_layer_a_flag_failures(local, harness_present)
+        fail.append("local Mechanical Checks were skipped on a harnessed repository")
+    flags = _mechanical_checks_flag_failures(local, harness_present)
     if flags:
-        fail.append(f"local Layer A sub-check(s) failed: {', '.join(sorted(flags))}")
+        fail.append(f"local Mechanical Checks sub-check(s) failed: {', '.join(sorted(flags))}")
     return fail + _failed_sub_checks_reasons(local)
 
 
@@ -994,8 +1007,8 @@ def _failed_sub_checks_reasons(local: Mapping[str, Any]) -> list[str]:
         return []
     extra = local["failed_sub_checks"]
     if not isinstance(extra, list):
-        return ["local Layer A failed_sub_checks must be a list"]
-    return [f"{len(extra)} other local Layer A sub-check(s) failed"] if extra else []
+        return ["local Mechanical Checks failed_sub_checks must be a list"]
+    return [f"{len(extra)} other local Mechanical Checks sub-check(s) failed"] if extra else []
 
 
 def _formal_reasons(formal: Mapping[str, Any]) -> tuple[list[str], list[str]]:
@@ -1018,11 +1031,11 @@ def _error_list_reasons(receipt: Mapping[str, Any]) -> list[str]:
     return reasons
 
 
-def phase_3a_blocking_reasons(receipt: Mapping[str, Any]) -> tuple[list[str], list[str]]:
-    """``(fail_reasons, pending_reasons)`` of a Phase 3a receipt; both empty means it passes.
+def mechanical_verify_blocking_reasons(receipt: Mapping[str, Any]) -> tuple[list[str], list[str]]:
+    """``(fail_reasons, pending_reasons)`` of a Mechanical Verification receipt; both empty means it passes.
 
-    A failing or pending remote CI pre-gate short-circuits the local checks (Layer A never ran). Otherwise
-    Layer A, the formal spec, gate loosening and the public error list (plus a historical receipt's legacy
+    A failing or pending remote CI pre-gate short-circuits the local checks (Mechanical Checks never ran). Otherwise
+    Mechanical Checks, the formal spec, gate loosening and the public error list (plus a historical receipt's legacy
     ``scenario_symptom_errors``) must all be clean.
     """
     ci = _mapping(receipt.get("ci_gate"))
@@ -1032,7 +1045,8 @@ def phase_3a_blocking_reasons(receipt: Mapping[str, Any]) -> tuple[list[str], li
     if fail or waiting:
         return fail, waiting
     formal_fail, waiting = _formal_reasons(_mapping(receipt.get("formal_spec")))
-    fail = _local_layer_a_reasons(_mapping(receipt.get("local_layer_a")), receipt.get("harness_present")) + formal_fail
+    local = _mapping(_receipt_mechanical_checks(receipt))
+    fail = _mechanical_checks_receipt_reasons(local, receipt.get("harness_present")) + formal_fail
     if _mapping(receipt.get("gate_loosening")).get("loosened") is not False:
         fail.append("gate loosening detected against the base ref")
     return fail + _hook_entry_errors(receipt) + _error_list_reasons(receipt), waiting
@@ -1046,7 +1060,7 @@ def _barrier_clean(value: Any) -> bool:
     return is_utf8_text(text) and not contains_holdout_reference(text)
 
 
-def build_deterministic_verify_evidence(
+def build_mechanical_verify_evidence(
     *,
     target_mode: str,
     repo: str,
@@ -1057,7 +1071,7 @@ def build_deterministic_verify_evidence(
     base_branch: Optional[str] = None,
     base_ref: Optional[str] = None,
     harness_present: bool = False,
-    local_layer_a: Optional[Mapping[str, Any]] = None,
+    mechanical_checks: Optional[Mapping[str, Any]] = None,
     formal_spec: Optional[Mapping[str, Any]] = None,
     gate_loosening: Optional[Mapping[str, Any]] = None,
     required_hooks: Sequence[Mapping[str, Any]] = (),
@@ -1070,15 +1084,15 @@ def build_deterministic_verify_evidence(
     duration_s: Optional[float] = None,
     optional_hook_results: Sequence[Mapping[str, Any]] = (),
 ) -> dict[str, Any]:
-    """The canonical schema-v1 ``deterministic_verify`` receipt (the `trail.db` row's evidence).
+    """The canonical schema-v1 ``mechanical_verify`` receipt (the `trail.db` row's evidence).
 
     Inputs are normalized fail closed (non-boolean flags count as failed, scenarios become opaque
     ``scenario-NN`` labels, hook entries keep only ``name`` / ``kind`` / ``optional`` / ``ok``), every field is
     scrubbed with `scrub_public`, and the overall ``status`` (``pass`` / ``fail`` / ``pending``) and ``ok`` are
-    derived by `phase_3a_blocking_reasons`. ``ValueError`` on an invalid target, repo or SHA, a missing
+    derived by `mechanical_verify_blocking_reasons`. ``ValueError`` on an invalid target, repo or SHA, a missing
     ``ci_gate``, or if any hidden-scenario reference survives serialization.
 
-    Optional timings are additive: a finite non-negative ``duration_s`` (overall, and on the raw ``local_layer_a`` /
+    Optional timings are additive: a finite non-negative ``duration_s`` (overall, and on the raw ``mechanical_checks`` /
     ``formal_spec`` / ``ci_gate`` / ``hook_results`` entries) and a positive integer hook ``timeout_s`` are kept;
     absent or invalid timings are omitted, so a timing-free call yields the exact legacy receipt.
     ``optional_hook_results`` (executed optional hooks: ``name`` / ``kind`` / ``ok`` plus timings) are display-only
@@ -1086,11 +1100,11 @@ def build_deterministic_verify_evidence(
     present only when at least one well-formed entry remains.
     """
     out: dict[str, Any] = {
-        "schema_version": PHASE_3A_SCHEMA_VERSION,
+        "schema_version": MECHANICAL_VERIFY_SCHEMA_VERSION,
         **_receipt_target(target_mode, pr_number, branch, base_branch),
         **_receipt_identity(repo, head_sha, base_ref),
         "harness_present": _strict_bool(harness_present),
-        "local_layer_a": _with_duration(_norm_local_layer_a(local_layer_a), local_layer_a),
+        "mechanical_checks": _with_duration(_norm_mechanical_checks(mechanical_checks), mechanical_checks),
         "formal_spec": _with_duration(_norm_formal_spec(formal_spec), formal_spec),
         "ci_gate": _with_duration(_norm_ci_gate(ci_gate), ci_gate),
         "gate_loosening": _norm_gate_loosening(gate_loosening),
@@ -1105,17 +1119,17 @@ def build_deterministic_verify_evidence(
     out = _with_duration(out, {"duration_s": duration_s})
     optional = [e for e in map(_public_named, _timed_hook_results(optional_hook_results)) if _valid_hook_result(e)]
     out = scrub_public({**out, "optional_hook_results": optional} if optional else out)
-    fail, waiting = phase_3a_blocking_reasons(out)
+    fail, waiting = mechanical_verify_blocking_reasons(out)
     out["status"] = "fail" if fail else "pending" if waiting else "pass"
     out["ok"] = out["status"] == "pass"
     if not _barrier_clean(out):
-        raise ValueError("deterministic_verify receipt still references hidden scenarios after scrubbing")
+        raise ValueError("mechanical_verify receipt still references hidden scenarios after scrubbing")
     return out
 
 
 def _receipt_target_errors(receipt: Mapping[str, Any], target_mode: Any, pr_number: Any, branch: Any,
                            base_branch: Any) -> list[str]:
-    if target_mode not in PHASE_3A_TARGET_MODES or receipt.get("target_mode") != target_mode:
+    if target_mode not in MECHANICAL_VERIFY_TARGET_MODES or receipt.get("target_mode") != target_mode:
         return [f"receipt target_mode {receipt.get('target_mode')!r} does not match {target_mode!r}"]
     errors = []
     if target_mode == "pr" and (type(pr_number) is not int or type(receipt.get("pr_number")) is not int
@@ -1135,7 +1149,7 @@ def _receipt_ci_errors(receipt: Mapping[str, Any], require_ci_pass: bool) -> lis
     return []
 
 
-def validate_deterministic_verify_receipt(
+def validate_mechanical_verify_receipt(
     receipt: Any,
     *,
     target_mode: str,
@@ -1145,7 +1159,7 @@ def validate_deterministic_verify_receipt(
     base_branch: Optional[str] = None,
     require_ci_pass: bool = False,
 ) -> tuple[bool, list[str]]:
-    """``(ok, errors)``: whether ``receipt`` is a passing schema-v1 Phase 3a receipt for exactly this target and
+    """``(ok, errors)``: whether ``receipt`` is a passing schema-v1 Mechanical Verification receipt for exactly this target and
     ``head_sha``. Fails closed on any schema, SHA, target, strict-flag, formal-spec, gate-loosening, CI (when
     ``require_ci_pass``), present-but-malformed timing (``duration_s`` / hook ``timeout_s``) or
     ``optional_hook_results``, or hidden-scenario barrier violation; absent timings and optional hook results (legacy
@@ -1153,15 +1167,15 @@ def validate_deterministic_verify_receipt(
     if not isinstance(receipt, Mapping):
         return False, ["receipt must be an object"]
     errors: list[str] = []
-    if type(receipt.get("schema_version")) is not int or receipt.get("schema_version") != PHASE_3A_SCHEMA_VERSION:
-        errors.append(f"receipt schema_version must be {PHASE_3A_SCHEMA_VERSION}")
+    if type(receipt.get("schema_version")) is not int or receipt.get("schema_version") != MECHANICAL_VERIFY_SCHEMA_VERSION:
+        errors.append(f"receipt schema_version must be {MECHANICAL_VERIFY_SCHEMA_VERSION}")
     expected = _full_sha(head_sha)
     if expected is None or receipt.get("head_sha") != expected:
         errors.append("receipt head_sha does not match the target head_sha")
     errors += _receipt_target_errors(receipt, target_mode, pr_number, branch, base_branch)
     if receipt.get("status") != "pass" or receipt.get("ok") is not True:
         errors.append(f"receipt status is {receipt.get('status')!r}, not a passing gate")
-    fail, waiting = phase_3a_blocking_reasons(receipt)
+    fail, waiting = mechanical_verify_blocking_reasons(receipt)
     errors += fail + waiting + _receipt_ci_errors(receipt, require_ci_pass is True) + _timing_errors(receipt)
     errors += _optional_hook_errors(receipt)
     if not _barrier_clean(receipt):
@@ -1171,16 +1185,16 @@ def validate_deterministic_verify_receipt(
 
 def derive_fast_path_from_receipt(receipt: Mapping[str, Any], *, rigor: str, has_ui: Optional[bool] = None,
                                   pure_core_globs: Optional[Sequence[str]] = None) -> dict[str, Any]:
-    """Earned fast path straight from a Phase 3a receipt via `evaluate_verification_fast_path`.
+    """Earned fast path straight from a Mechanical Verification receipt via `evaluate_verification_fast_path`.
 
     Enabled only for a harnessed, passing receipt with zero blocking reasons; ``has_ui`` and ``pure_core_globs``
     default to the receipt's own values (an unknown ``has_ui`` escalates to full verification).
     """
     if not isinstance(receipt, Mapping):
         raise ValueError("receipt must be an object")
-    fail, waiting = phase_3a_blocking_reasons(receipt)
+    fail, waiting = mechanical_verify_blocking_reasons(receipt)
     passed = receipt.get("status") == "pass" and receipt.get("ok") is True and not fail and not waiting
-    layer_a = receipt.get("local_layer_a")
+    mechanical_checks = _receipt_mechanical_checks(receipt)
     globs = receipt.get("pure_core_globs") if pure_core_globs is None else pure_core_globs
     ui = receipt.get("has_ui") if has_ui is None else has_ui
     return evaluate_verification_fast_path(
@@ -1190,7 +1204,7 @@ def derive_fast_path_from_receipt(receipt: Mapping[str, Any], *, rigor: str, has
         pure_core_globs=globs or (),
         required_hooks=receipt.get("required_hooks") or (),
         hook_results=receipt.get("hook_results") or (),
-        layer_a_result=layer_a if isinstance(layer_a, Mapping) else None,
+        mechanical_checks_result=mechanical_checks if isinstance(mechanical_checks, Mapping) else None,
         holdout_scenarios=receipt.get("scenarios"),
         has_ui=ui is not False,
         formal_specs_in_sync=_mapping(receipt.get("formal_spec")).get("in_sync") is True,

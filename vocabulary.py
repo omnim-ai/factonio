@@ -28,18 +28,20 @@ MERGE_POLICIES: tuple[str, ...] = ("auto", "ask")
 MERGE_METHODS: tuple[str, ...] = ("squash", "merge", "rebase")
 PUBLISH_POLICIES: tuple[str, ...] = ("auto", "ask")
 RIGOR_LEVELS: tuple[str, ...] = ("standard", "high")
-# Remote GitHub CI pre-gate before Phase 3b: `auto` gates only `rigor: high`, `always` gates every PR, `never` none.
+# Remote GitHub CI pre-gate before AI Verification: `auto` gates only `rigor: high`, `always` gates every PR, `never` none.
 GATE_VERIFY_ON_CI_POLICIES: tuple[str, ...] = ("auto", "always", "never")
 # Merge Gate trunk-overlap handling: `strict` blocks any overlap; `conflicts_only` waives GitHub-MERGEABLE overlap.
 OVERLAP_REBASE_POLICIES: tuple[str, ...] = ("strict", "conflicts_only")
-# Phase 3a deterministic gate states (overall, Layer A, formal spec and CI sub-gates).
-PHASE_3A_STATUSES: tuple[str, ...] = ("pass", "fail", "pending", "skipped")
-# Live Phase 3a progress (`GET /cards` wire contract): pillars, their states and per-hook statuses.
-PHASE_3A_PILLARS: tuple[str, ...] = ("harness", "formal", "ci")
-PHASE_3A_PILLAR_STATES: tuple[str, ...] = ("queued", "running", "pass", "fail", "pending", "skipped")
-PHASE_3A_HOOK_STATUSES: tuple[str, ...] = ("pending", "running", "pass", "fail")
-# `trail.db` decision name of the immutable, `head_sha`-pinned Phase 3a receipt.
-DETERMINISTIC_VERIFY_DECISION = "deterministic_verify"
+# Mechanical Verification states (overall, Mechanical Checks, formal spec and CI sub-gates).
+MECHANICAL_VERIFY_STATUSES: tuple[str, ...] = ("pass", "fail", "pending", "skipped")
+# Live Mechanical Verification progress (`GET /cards` wire contract): check_groups, their states and per-hook statuses.
+MECHANICAL_CHECK_GROUPS: tuple[str, ...] = ("harness", "formal", "ci")
+MECHANICAL_CHECK_STATES: tuple[str, ...] = ("queued", "running", "pass", "fail", "pending", "skipped")
+MECHANICAL_HOOK_STATUSES: tuple[str, ...] = ("pending", "running", "pass", "fail")
+# `trail.db` decision name of the immutable, `head_sha`-pinned Mechanical Verification receipt.
+MECHANICAL_VERIFY_DECISION = "mechanical_verify"
+# Every decision name a reader accepts: the canonical one, then the historical pre-rename `trail.db` name.
+MECHANICAL_VERIFY_DECISIONS: tuple[str, ...] = (MECHANICAL_VERIFY_DECISION, "deterministic_verify")
 WORKSTREAM_KINDS: tuple[str, ...] = ("feature", "bug", "quick", "refactor", "perf", "investigate")
 ARENA_TARGETS: tuple[str, ...] = ("define", "design")
 HOOK_KINDS: tuple[str, ...] = (
@@ -179,15 +181,18 @@ PASS_VERDICTS: frozenset[str] = frozenset({"pass"})
 REJECT_VERDICTS: frozenset[str] = frozenset({"reject", "fail", "block", "changes_requested"})
 # Tri-state verification: `inconclusive` is never a pass and always needs attention.
 INCONCLUSIVE_VERDICTS: frozenset[str] = frozenset({"inconclusive"})
-# `spawn_verify` Black-Box modes: an LLM Black-Box card (Layer A + B), or the zero-LLM Layer A receipt alone.
-BLACKBOX_MODE_LAYER_A_AND_B = "layer_a_and_b"
-BLACKBOX_MODE_LAYER_A_DETERMINISTIC = "layer_a_deterministic"
-# Boolean sub-flags of a Black-Box Layer A receipt (`harness.run_blackbox_layer_a`); any other `*_ok` key is one too.
-LAYER_A_BOOL_FLAGS: frozenset[str] = frozenset({
+# `spawn_verify` Behavior Check modes (`blackbox_mode`): an LLM Behavior Check card (Mechanical + Exploratory Checks),
+# or the zero-LLM Mechanical Checks receipt alone.
+BEHAVIOR_CHECK_MODE_FULL = "full"
+BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY = "mechanical_only"
+# Every Mechanical-Checks-only value a reader accepts: canonical, then the historical pre-rename `trail.db` value.
+BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY: tuple[str, ...] = (BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY, "layer_a_deterministic")
+# Boolean sub-flags of a Mechanical Checks receipt (`harness.run_mechanical_checks`); any other `*_ok` key is one too.
+MECHANICAL_CHECK_BOOL_FLAGS: frozenset[str] = frozenset({
     "ran", "ok", "harness_valid", "doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync",
 })
 # Historical schema-v1 receipts may still carry this non-``*_ok`` flag; it fails closed when present and not True.
-LEGACY_LAYER_A_BOOL_FLAGS: frozenset[str] = frozenset({"repo_clean"})
+LEGACY_MECHANICAL_CHECK_BOOL_FLAGS: frozenset[str] = frozenset({"repo_clean"})
 
 # Pinned Quint (TypeScript backend: no Java, no binary download), shared by the trace shell and the scaffold.
 QUINT_PACKAGE = "@informalsystems/quint@0.35.0"
@@ -430,17 +435,26 @@ def contains_holdout_reference(text: Any) -> bool:
     return has_holdout_reference(str(text or ""))
 
 
-def layer_a_failed_flags(receipt: Mapping[Any, Any]) -> list[str]:
-    """Sorted Layer A boolean sub-flags (`LAYER_A_BOOL_FLAGS`, `LEGACY_LAYER_A_BOOL_FLAGS` or any ``*_ok`` key) whose
-    value is not exactly ``True``.
+def canonical_or_legacy(mapping: Mapping[Any, Any], key: str, legacy_key: str, default: Any = None) -> Any:
+    """``mapping[key]`` when ``key`` is present (even if malformed or ``None``), else ``mapping[legacy_key]`` for a
+    historical pre-rename row, else ``default``. Presence, never truthiness, picks the key, so an explicit malformed
+    canonical value is never masked by a legacy one (fail closed)."""
+    if key in mapping:
+        return mapping[key]
+    return mapping[legacy_key] if legacy_key in mapping else default
+
+
+def mechanical_check_failed_flags(receipt: Mapping[Any, Any]) -> list[str]:
+    """Sorted Mechanical Checks boolean sub-flags (`MECHANICAL_CHECK_BOOL_FLAGS`,
+    `LEGACY_MECHANICAL_CHECK_BOOL_FLAGS` or any ``*_ok`` key) whose value is not exactly ``True``.
 
     Fail closed: ``0``, ``1``, ``"yes"``, ``"true"``, ``[]``, ``{}``, ``False`` and ``None`` all count as failed."""
-    return sorted(str(k) for k, v in receipt.items() if _is_layer_a_flag(k) and v is not True)
+    return sorted(str(k) for k, v in receipt.items() if _is_mechanical_check_flag(k) and v is not True)
 
 
-def _is_layer_a_flag(key: Any) -> bool:
+def _is_mechanical_check_flag(key: Any) -> bool:
     return isinstance(key, str) and (
-        key in LAYER_A_BOOL_FLAGS or key in LEGACY_LAYER_A_BOOL_FLAGS or key.endswith("_ok"))
+        key in MECHANICAL_CHECK_BOOL_FLAGS or key in LEGACY_MECHANICAL_CHECK_BOOL_FLAGS or key.endswith("_ok"))
 
 
 def duration_or_none(value: Any) -> Optional[float]:

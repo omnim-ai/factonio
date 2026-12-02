@@ -1,9 +1,9 @@
-"""Compliance PR 1 (Part A): the deterministic zero-LLM Black-Box Layer A (`harness.run_blackbox_layer_a`,
-`harness run-layer-a`, `factonio_bootstrap_verify(action="run-layer-a")`), the single-card deterministic fast path in
+"""Compliance PR 1 (Part A): the deterministic zero-LLM Mechanical Checks (`harness.run_mechanical_checks`,
+`harness run-mechanical-checks`, `factonio_bootstrap_verify(action="run-mechanical-checks")`), the single-card deterministic fast path in
 `spawn_verification_pair`, its downstream consumers (`local_branch_verification_status`, `compute_metrics`), the
 `fast_path` tool parameter, the pinned Quint scaffold command and hyphenated-checkout `uvx mypy`.
 
-Layer A runs only deterministic Repository checks: nothing under the hidden scenario directory is ever executed,
+Mechanical Checks run only deterministic Repository checks: nothing under the hidden scenario directory is ever executed,
 it is only listed read-only into an opaque prose inventory."""
 
 from __future__ import annotations
@@ -25,8 +25,8 @@ from tests.test_verify_harness import TestSurfaces, _commit_all, _copy_tracked_c
 if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
 
-# Phase 3b-focused suite: the Phase 3a gate is stubbed to `skipped` (covered in tests/test_deterministic_verify_gate.py).
-from tests._phase3a import start_legacy_gate_stub, stop_legacy_gate_stub
+# AI Verification-focused suite: the Mechanical Verification gate is stubbed to `skipped` (covered in tests/test_mechanical_verify_gate.py).
+from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub
 
 setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
 
@@ -34,8 +34,8 @@ SHA = "c" * 40
 HAS_UVX = shutil.which("uvx") is not None
 PASSING_RECEIPT = {"ran": True, "ok": True, "harness_valid": True, "doctor_ok": True, "hooks_ok": True,
                    "cqs_ok": True, "formal_specs_in_sync": True}
-_LAYER_A_KEYS = {"ok", "ran", "repo", "doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync", "required_hooks",
-                 "hook_results", "layer_a_result", "holdout_scenarios", "errors"}
+_MECHANICAL_CHECKS_KEYS = {"ok", "ran", "repo", "doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync", "required_hooks",
+                 "hook_results", "mechanical_checks_result", "holdout_scenarios", "errors"}
 _BAD_ENTRIES = "scenario entry(ies) are symlinks, special files or unreadable"
 
 
@@ -73,20 +73,20 @@ class TestNoHoldoutScriptExecution(unittest.TestCase):
 
     def test_script_runner_and_snapshot_engine_are_removed(self):
         from factonio import formal_verification, harness
-        from factonio.harness import layer_a, phase_3a
+        from factonio.harness import mechanical_checks, mechanical_verify
 
         for module, names in ((formal_verification, ("classify_holdout_script", "HOLDOUT_SCRIPT_RUNNERS")),
-                              (layer_a, ("SCRIPT_ARGV", "run_scenario_script", "run_scenario_scripts",
-                                         "snapshot_layer_a_state", "layer_a_scan_roots", "layer_a_walk",
-                                         "MAX_LAYER_A_SCAN")),
-                              (phase_3a, ("run_scenario_scripts",)),
-                              (harness, ("_MAX_LAYER_A_SCAN",))):
+                              (mechanical_checks, ("SCRIPT_ARGV", "run_scenario_script", "run_scenario_scripts",
+                                         "snapshot_mechanical_checks_state", "mechanical_checks_scan_roots", "mechanical_checks_walk",
+                                         "MAX_MECHANICAL_CHECKS_SCAN")),
+                              (mechanical_verify, ("run_scenario_scripts",)),
+                              (harness, ("_MAX_MECHANICAL_CHECKS_SCAN",))):
             for name in names:
                 with self.subTest(module=module.__name__, name=name):
                     self.assertFalse(hasattr(module, name))
 
     def test_every_script_kind_is_listed_as_prose_and_never_executed(self):
-        from factonio.harness import run_blackbox_layer_a
+        from factonio.harness import run_mechanical_checks
 
         with isolated_hermes_home() as home:
             repo = _harnessed_repo(home)
@@ -101,7 +101,7 @@ class TestNoHoldoutScriptExecution(unittest.TestCase):
                 "f_story.md": "Prose scenario.",
             })
             (top / "e_check.sh").chmod(0o755)
-            res = run_blackbox_layer_a(str(repo), holdout_dir=top, timeout=1)
+            res = run_mechanical_checks(str(repo), holdout_dir=top, timeout=1)
             self.assertTrue(res["ok"], res["errors"])
             self.assertEqual(res["holdout_scenarios"], _prose(6))
             self.assertEqual(res["errors"], [])
@@ -110,10 +110,10 @@ class TestNoHoldoutScriptExecution(unittest.TestCase):
             self.assertEqual(_git_state(repo), before)
 
 
-class TestRunBlackboxLayerA(unittest.TestCase):
+class TestRunBlackboxMechanicalChecks(unittest.TestCase):
     def test_passing_receipt_is_barrier_safe_fast_path_evidence(self):
         from factonio.formal_verification import evaluate_verification_fast_path
-        from factonio.harness import run_blackbox_layer_a
+        from factonio.harness import run_mechanical_checks
         from factonio.vocabulary import contains_holdout_reference
 
         with isolated_hermes_home() as home:
@@ -123,10 +123,10 @@ class TestRunBlackboxLayerA(unittest.TestCase):
                 "secret-flow.md": "Prose scenario: the secret-flow walkthrough.",
                 "sub/boundary_secret.py": _marker_script(marker),
             })
-            res = run_blackbox_layer_a(str(repo), holdout_dir=top)
+            res = run_mechanical_checks(str(repo), holdout_dir=top)
             self.assertTrue(res["ok"], res["errors"])
-            self.assertEqual(set(res), _LAYER_A_KEYS)
-            la = res["layer_a_result"]
+            self.assertEqual(set(res), _MECHANICAL_CHECKS_KEYS)
+            la = res["mechanical_checks_result"]
             self.assertEqual(la, PASSING_RECEIPT)
             self.assertEqual(res["holdout_scenarios"], _prose(2))
             self.assertEqual(res["required_hooks"], [{"name": "arch", "kind": "architecture", "optional": False},
@@ -142,33 +142,33 @@ class TestRunBlackboxLayerA(unittest.TestCase):
                 self.assertFalse(contains_holdout_reference(json.dumps(public)), public)
             self.assertEqual(subprocess.run(["git", "status", "--porcelain"], cwd=repo, capture_output=True,
                                             text=True, check=True).stdout, "")
-            # The receipt is exactly the evidence the fast path consumes; any Holdout still needs Layer B.
+            # The receipt is exactly the evidence the fast path consumes; any Holdout still needs Exploratory Checks.
             common = {"enabled": True, "changed_files": ["validators.py"], "pure_core_globs": ["validators.py"],
                       "required_hooks": res["required_hooks"], "hook_results": res["hook_results"],
-                      "layer_a_result": la, "formal_specs_in_sync": res["formal_specs_in_sync"]}
+                      "mechanical_checks_result": la, "formal_specs_in_sync": res["formal_specs_in_sync"]}
             mode = evaluate_verification_fast_path(**common, holdout_scenarios=res["holdout_scenarios"])
-            self.assertEqual((mode["diff_mode"], mode["blackbox_layer_b_required"]), ("fast_path", True), mode)
-            self.assertEqual(mode["blackbox_escalation_reasons"], ["2 holdout scenario(s) require Layer B"])
+            self.assertEqual((mode["diff_mode"], mode["exploratory_checks_required"]), ("fast_path", True), mode)
+            self.assertEqual(mode["blackbox_escalation_reasons"], ["2 holdout scenario(s) require Exploratory Checks"])
             mode = evaluate_verification_fast_path(**common, holdout_scenarios=[])
-            self.assertEqual((mode["diff_mode"], mode["blackbox_layer_b_required"]), ("fast_path", False), mode)
+            self.assertEqual((mode["diff_mode"], mode["exploratory_checks_required"]), ("fast_path", False), mode)
 
     def test_no_scenario_directory_runs_repository_checks_only(self):
-        from factonio.harness import run_blackbox_layer_a
+        from factonio.harness import run_mechanical_checks
 
         with isolated_hermes_home() as home:
             repo = _harnessed_repo(home)
-            res = run_blackbox_layer_a(str(repo))
+            res = run_mechanical_checks(str(repo))
             self.assertTrue(res["ok"], res["errors"])
-            self.assertEqual(set(res), _LAYER_A_KEYS)
-            self.assertEqual(res["layer_a_result"], PASSING_RECEIPT)
+            self.assertEqual(set(res), _MECHANICAL_CHECKS_KEYS)
+            self.assertEqual(res["mechanical_checks_result"], PASSING_RECEIPT)
             self.assertIsNone(res["holdout_scenarios"])
             empty = home / "empty-holdout"
             empty.mkdir()
-            self.assertEqual(run_blackbox_layer_a(str(repo), holdout_dir=empty)["holdout_scenarios"], [])
+            self.assertEqual(run_mechanical_checks(str(repo), holdout_dir=empty)["holdout_scenarios"], [])
 
     def test_symlinks_special_files_and_bounds_leave_the_inventory_unclassified(self):
         from factonio import harness
-        from factonio.harness import run_blackbox_layer_a
+        from factonio.harness import run_mechanical_checks
 
         with isolated_hermes_home() as home:
             repo = _harnessed_repo(home)
@@ -176,20 +176,20 @@ class TestRunBlackboxLayerA(unittest.TestCase):
             os.symlink(repo / "pyproject.toml", top / "linked_secret.py")
             os.symlink(repo, top / "linked_dir")
             os.mkfifo(top / "pipe_secret")
-            res = run_blackbox_layer_a(str(repo), holdout_dir=top)
+            res = run_mechanical_checks(str(repo), holdout_dir=top)
             self.assertEqual((res["ok"], res["holdout_scenarios"], res["errors"]), (True, None, []))
-            self.assertEqual(res["layer_a_result"], PASSING_RECEIPT)
+            self.assertEqual(res["mechanical_checks_result"], PASSING_RECEIPT)
             for leak in ("linked", "pipe", "secret", str(top)):
                 self.assertNotIn(leak, json.dumps(res))
         with isolated_hermes_home() as home:
             repo = _harnessed_repo(home)
-            top = _scenarios(home, {f"s{i}.md": "x" for i in range(harness.LAYER_A_MAX_ENTRIES + 1)})
-            res = run_blackbox_layer_a(str(repo), holdout_dir=top)
+            top = _scenarios(home, {f"s{i}.md": "x" for i in range(harness.MECHANICAL_CHECKS_MAX_ENTRIES + 1)})
+            res = run_mechanical_checks(str(repo), holdout_dir=top)
             self.assertEqual((res["ok"], res["holdout_scenarios"]), (True, None))
 
     @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root can read a mode-000 file")
     def test_unreadable_prose_scenario_is_unclassified_without_leaking(self):
-        from factonio.harness import run_blackbox_layer_a
+        from factonio.harness import run_mechanical_checks
 
         with isolated_hermes_home() as home:
             repo = _harnessed_repo(home)
@@ -197,18 +197,18 @@ class TestRunBlackboxLayerA(unittest.TestCase):
             notes = top / "notes.md"
             notes.chmod(0)
             try:
-                res = run_blackbox_layer_a(str(repo), holdout_dir=top)
+                res = run_mechanical_checks(str(repo), holdout_dir=top)
             finally:
                 notes.chmod(0o644)
-            self.assertEqual((res["ok"], res["layer_a_result"]["ok"], res["holdout_scenarios"]), (True, True, None))
+            self.assertEqual((res["ok"], res["mechanical_checks_result"]["ok"], res["holdout_scenarios"]), (True, True, None))
             dump = json.dumps(res)
             for leak in ("notes", ".md", "secret", str(top), str(home)):
                 self.assertNotIn(leak, dump)
-            readable = run_blackbox_layer_a(str(repo), holdout_dir=top)
+            readable = run_mechanical_checks(str(repo), holdout_dir=top)
             self.assertEqual(readable["holdout_scenarios"], _prose(2))
 
     def test_invalid_inputs_raise_without_naming_the_directory(self):
-        from factonio.harness import run_blackbox_layer_a
+        from factonio.harness import run_mechanical_checks
 
         with isolated_hermes_home() as home:
             repo = _harnessed_repo(home)
@@ -221,18 +221,18 @@ class TestRunBlackboxLayerA(unittest.TestCase):
                            {"holdout_dir": top, "timeout": -5}, {"holdout_dir": top, "timeout": "9"},
                            {"timeout": 0}):
                 with self.subTest(kwargs), self.assertRaises(ValueError) as cm:
-                    run_blackbox_layer_a(str(repo), **kwargs)
+                    run_mechanical_checks(str(repo), **kwargs)
                 self.assertNotIn(str(home), str(cm.exception))
 
     def test_failing_harness_hook_fails_the_receipt(self):
-        from factonio.harness import bootstrap_verify_harness, run_blackbox_layer_a
+        from factonio.harness import bootstrap_verify_harness, run_mechanical_checks
 
         with isolated_hermes_home() as home:
             repo = _make_repo(home)
             bootstrap_verify_harness(str(repo), hooks=[{"name": "arch", "kind": "architecture", "command": "false"}])
             _commit_all(repo, "harness")
-            res = run_blackbox_layer_a(str(repo), holdout_dir=_scenarios(home, {"x.md": "x"}))
-            self.assertEqual((res["ok"], res["hooks_ok"], res["layer_a_result"]["hooks_ok"]), (False, False, False))
+            res = run_mechanical_checks(str(repo), holdout_dir=_scenarios(home, {"x.md": "x"}))
+            self.assertEqual((res["ok"], res["hooks_ok"], res["mechanical_checks_result"]["hooks_ok"]), (False, False, False))
             self.assertEqual(res["hook_results"], [{"name": "arch", "ok": False}])
             self.assertIn("Required hook 'arch' failed", res["errors"])
 
@@ -243,30 +243,30 @@ class TestRunBlackboxLayerA(unittest.TestCase):
             repo = _harnessed_repo(home)
             marker = home / "ran.txt"
             top = _scenarios(home, {"check_ok.py": _marker_script(marker, exit_code=2)})
-            code, out, _ = _run_cli("harness", "run-layer-a", str(repo), "--holdout-dir", str(top), "--json")
+            code, out, _ = _run_cli("harness", "run-mechanical-checks", str(repo), "--holdout-dir", str(top), "--json")
             payload = json.loads(out)
-            self.assertEqual((code, payload["action"], payload["ok"]), (0, "run-layer-a", True))
+            self.assertEqual((code, payload["action"], payload["ok"]), (0, "run-mechanical-checks", True))
             self.assertEqual(payload["holdout_scenarios"], _prose(1))
-            code, out, _ = _run_cli("harness", "run-layer-a", str(repo), "--holdout-dir", str(top))
+            code, out, _ = _run_cli("harness", "run-mechanical-checks", str(repo), "--holdout-dir", str(top))
             self.assertEqual(code, 0)
             self.assertIn("PASS: ", out)
             self.assertIn("(hidden scenarios: 1 prose scenario(s); never executed)", out)
             self.assertIn("  hooks_ok: True", out)
             self.assertNotIn("script", out)
-            code, out, _ = _run_cli("harness", "run-layer-a", str(repo), "--json")
+            code, out, _ = _run_cli("harness", "run-mechanical-checks", str(repo), "--json")
             payload = json.loads(out)
             self.assertEqual((code, payload["ok"], payload["holdout_scenarios"]), (0, True, None))
-            code, out, _ = _run_cli("harness", "run-layer-a", str(repo))
+            code, out, _ = _run_cli("harness", "run-mechanical-checks", str(repo))
             self.assertIn("(hidden scenarios: unclassified; never executed)", out)
-            res = _tool_bootstrap_verify({"action": "run-layer-a", "repo": str(repo), "holdout_dir": str(top),
+            res = _tool_bootstrap_verify({"action": "run-mechanical-checks", "repo": str(repo), "holdout_dir": str(top),
                                           "timeout": 30})
-            self.assertEqual((res["action"], res["ok"], res["holdout_scenarios"]), ("run-layer-a", True, _prose(1)))
-            res = _tool_bootstrap_verify({"action": "run-layer-a", "repo": str(repo)})
+            self.assertEqual((res["action"], res["ok"], res["holdout_scenarios"]), ("run-mechanical-checks", True, _prose(1)))
+            res = _tool_bootstrap_verify({"action": "run-mechanical-checks", "repo": str(repo)})
             self.assertEqual((res["ok"], res["holdout_scenarios"]), (True, None))
             for blank in ("", "  "):
                 with self.subTest(blank=blank), self.assertRaises(ValueError):
-                    _tool_bootstrap_verify({"action": "run-layer-a", "repo": str(repo), "holdout_dir": blank})
-            code, out, _ = _run_cli("harness", "run-layer-a", str(repo), "--holdout-dir", "", "--json")
+                    _tool_bootstrap_verify({"action": "run-mechanical-checks", "repo": str(repo), "holdout_dir": blank})
+            code, out, _ = _run_cli("harness", "run-mechanical-checks", str(repo), "--holdout-dir", "", "--json")
             self.assertEqual((code, json.loads(out)["ok"]), (1, False))
             self.assertFalse(marker.exists())
 
@@ -277,12 +277,12 @@ _PASS = "print('ok')\n"
 _FAIL = "raise SystemExit(4)\n"
 
 
-class TestLayerAParallelHooks(unittest.TestCase):
-    """Layer A runs the Repository hooks concurrently whenever `check_harness` accepts ``parallel_hooks``."""
+class TestMechanicalChecksParallelHooks(unittest.TestCase):
+    """Mechanical Checks run the Repository hooks concurrently whenever `check_harness` accepts ``parallel_hooks``."""
 
     def test_parallel_hooks_kwargs_inspects_the_checker_signature(self):
         from factonio.harness import check_harness
-        from factonio.harness.layer_a import parallel_hooks_kwargs
+        from factonio.harness.mechanical_checks import parallel_hooks_kwargs
 
         def named(repo_spec: str, *, parallel_hooks: bool = False) -> None: ...
         def var_kw(repo_spec: str, **kwargs: Any) -> None: ...
@@ -295,12 +295,12 @@ class TestLayerAParallelHooks(unittest.TestCase):
         self.assertEqual(parallel_hooks_kwargs(None), {})  # uninspectable: fail safe to the sequential default
 
     def test_rendezvous_hooks_overlap_in_manifest_order_without_checkout_writes(self):
-        from factonio.harness import run_blackbox_layer_a
+        from factonio.harness import run_mechanical_checks
 
         with isolated_hermes_home() as home, mock.patch("os.cpu_count", return_value=4):
             repo, markers = _rendezvous_repo(home)
             before = _git_state(repo)
-            res = run_blackbox_layer_a(str(repo))
+            res = run_mechanical_checks(str(repo))
             self.assertTrue(res["ok"], res)
             self.assertEqual(res["hook_results"], [{"name": "arch", "ok": True}, {"name": "props", "ok": True}])
             self.assertEqual([h["name"] for h in res["required_hooks"]], ["arch", "props"])
@@ -308,7 +308,7 @@ class TestLayerAParallelHooks(unittest.TestCase):
             self.assertEqual(_git_state(repo), before)
 
     def test_forwards_parallel_hooks_and_keeps_fixed_signature_doubles(self):
-        from factonio.harness import check_harness, run_blackbox_layer_a
+        from factonio.harness import check_harness, run_mechanical_checks
 
         seen: list[dict[str, Any]] = []
 
@@ -324,18 +324,18 @@ class TestLayerAParallelHooks(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             repo = _harnessed_repo(home)
-            with mock.patch("factonio.harness.layer_a.check_harness", spy):
-                self.assertTrue(run_blackbox_layer_a(str(repo))["ok"])
-            with mock.patch("factonio.harness.layer_a.check_harness", fixed):
-                res = run_blackbox_layer_a(str(repo))
+            with mock.patch("factonio.harness.mechanical_checks.check_harness", spy):
+                self.assertTrue(run_mechanical_checks(str(repo))["ok"])
+            with mock.patch("factonio.harness.mechanical_checks.check_harness", fixed):
+                res = run_mechanical_checks(str(repo))
             self.assertTrue(res["ok"], res)
-            self.assertEqual(res["layer_a_result"], PASSING_RECEIPT)
+            self.assertEqual(res["mechanical_checks_result"], PASSING_RECEIPT)
         self.assertEqual(seen, [{"run_doctor": True, "run_hooks": True, "run_cqs": True, "base_ref": None,
                                  "parallel_hooks": True}, {"fixed": True}])
 
 
 class TestUnitScopedHoldoutDirs(unittest.TestCase):
-    """`holdout/<unit-slug>/`: `harness.resolve_holdout_scope`, cache-dir pruning and `run_blackbox_layer_a(unit=...)`."""
+    """`holdout/<unit-slug>/`: `harness.resolve_holdout_scope`, cache-dir pruning and `run_mechanical_checks(unit=...)`."""
 
     def test_resolve_holdout_scope_modes(self):
         from factonio.harness import resolve_holdout_scope
@@ -378,7 +378,7 @@ class TestUnitScopedHoldoutDirs(unittest.TestCase):
 
     @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root bypasses mode-000 permissions")
     def test_unreadable_top_level_entry_leaves_the_unit_unclassified(self):
-        from factonio.harness import resolve_holdout_scope, run_blackbox_layer_a
+        from factonio.harness import resolve_holdout_scope, run_mechanical_checks
         from factonio.vocabulary import contains_holdout_reference
 
         for locked_rel, files in (("web", {"web/check_web_secret.py": _PASS}),
@@ -393,7 +393,7 @@ class TestUnitScopedHoldoutDirs(unittest.TestCase):
                 locked.chmod(0)
                 try:
                     scope = resolve_holdout_scope(top, unit="api")
-                    res = run_blackbox_layer_a(str(repo), holdout_dir=top, unit="api")
+                    res = run_mechanical_checks(str(repo), holdout_dir=top, unit="api")
                 finally:
                     locked.chmod(0o755)
                 self.assertEqual((scope["mode"], scope["scoped_dir"], scope["subdir"], scope["errors"]),
@@ -404,11 +404,11 @@ class TestUnitScopedHoldoutDirs(unittest.TestCase):
                 dump = json.dumps(res)
                 for leak in (str(top), "secret", "web", "cache", "notes"):
                     self.assertNotIn(leak, dump)
-                for public in (res["layer_a_result"], res["errors"], res["unit"]):
+                for public in (res["mechanical_checks_result"], res["errors"], res["unit"]):
                     self.assertFalse(contains_holdout_reference(json.dumps(public)), public)
 
     def test_invalid_unit_raises_before_touching_disk(self):
-        from factonio.harness import resolve_holdout_scope, run_blackbox_layer_a
+        from factonio.harness import resolve_holdout_scope, run_mechanical_checks
 
         with isolated_hermes_home() as home:
             missing = home / "no-such-dir"
@@ -416,10 +416,10 @@ class TestUnitScopedHoldoutDirs(unittest.TestCase):
                 with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "^unit "):
                     resolve_holdout_scope(missing, unit=bad)
                 with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "^unit "):
-                    run_blackbox_layer_a(str(missing), holdout_dir=missing, unit=bad)
+                    run_mechanical_checks(str(missing), holdout_dir=missing, unit=bad)
 
     def test_walk_prunes_real_cache_dirs_but_not_symlinked_ones(self):
-        from factonio.harness.layer_a import walk_scenarios
+        from factonio.harness.mechanical_checks import walk_scenarios
 
         with isolated_hermes_home() as home:
             top = _scenarios(home, {"a.py": "", "api/b.py": "", "api/__pycache__/b.pyc": "", ".pytest_cache/v": "",
@@ -429,7 +429,7 @@ class TestUnitScopedHoldoutDirs(unittest.TestCase):
             self.assertEqual(walk_scenarios(top), (["a.py", "api/b.py"], [f"1 {_BAD_ENTRIES}"]))
 
     def test_unit_lists_only_its_own_scenarios(self):
-        from factonio.harness import run_blackbox_layer_a
+        from factonio.harness import run_mechanical_checks
         from factonio.vocabulary import contains_holdout_reference
 
         with isolated_hermes_home() as home:
@@ -437,29 +437,29 @@ class TestUnitScopedHoldoutDirs(unittest.TestCase):
             marker = home / "ran.txt"
             top = _scenarios(home, {"api/check_api_secret.py": _marker_script(marker), "api/story.md": "x",
                                     "web/check_web_secret.py": _FAIL, "top_secret.py": _FAIL})
-            res = run_blackbox_layer_a(str(repo), holdout_dir=top, unit="api")
+            res = run_mechanical_checks(str(repo), holdout_dir=top, unit="api")
             self.assertTrue(res["ok"], res["errors"])
-            self.assertEqual(set(res), _LAYER_A_KEYS | {"unit"})
+            self.assertEqual(set(res), _MECHANICAL_CHECKS_KEYS | {"unit"})
             self.assertEqual((res["unit"], res["holdout_scenarios"]), ("api", _prose(2)))
             dump = json.dumps(res)
             for leak in (str(top), "secret", "web", "story"):
                 self.assertNotIn(leak, dump)
-            for public in (res["layer_a_result"], res["errors"], res["unit"], res["holdout_scenarios"]):
+            for public in (res["mechanical_checks_result"], res["errors"], res["unit"], res["holdout_scenarios"]):
                 self.assertFalse(contains_holdout_reference(json.dumps(public)), public)
-            unscoped = run_blackbox_layer_a(str(repo), holdout_dir=top)
-            self.assertEqual(set(unscoped), _LAYER_A_KEYS)
+            unscoped = run_mechanical_checks(str(repo), holdout_dir=top)
+            self.assertEqual(set(unscoped), _MECHANICAL_CHECKS_KEYS)
             self.assertEqual((unscoped["ok"], unscoped["holdout_scenarios"]), (True, _prose(4)))
             self.assertFalse(marker.exists())
 
     def test_missing_unit_in_partitioned_dir_is_unclassified(self):
-        from factonio.harness import run_blackbox_layer_a
+        from factonio.harness import run_mechanical_checks
         from factonio.vocabulary import contains_holdout_reference, scrub_public
 
         with isolated_hermes_home() as home:
             repo = _harnessed_repo(home)
             marker = home / "ran.txt"
             top = _scenarios(home, {"web/check_web.py": _marker_script(marker)})
-            res = run_blackbox_layer_a(str(repo), holdout_dir=top, unit="api")
+            res = run_mechanical_checks(str(repo), holdout_dir=top, unit="api")
             self.assertEqual((res["ok"], res["unit"], res["holdout_scenarios"], res["errors"]),
                              (True, "api", None, []))
             self.assertFalse(marker.exists(), "no other unit's script may run")
@@ -468,13 +468,13 @@ class TestUnitScopedHoldoutDirs(unittest.TestCase):
             self.assertNotIn("web", json.dumps(res))
 
     def test_flat_dir_with_unit_falls_back_to_every_scenario(self):
-        from factonio.harness import run_blackbox_layer_a
+        from factonio.harness import run_mechanical_checks
 
         with isolated_hermes_home() as home:
             repo = _harnessed_repo(home)
             top = _scenarios(home, {"check_one.py": _PASS, "check_two.py": _PASS, "__pycache__/x.pyc": "",
                                     ".pytest_cache/README.md": "x"})
-            res = run_blackbox_layer_a(str(repo), holdout_dir=top, unit="api")
+            res = run_mechanical_checks(str(repo), holdout_dir=top, unit="api")
             self.assertTrue(res["ok"], res["errors"])
             self.assertEqual((res["unit"], res["holdout_scenarios"]), ("api", _prose(2)))
 
@@ -484,7 +484,7 @@ class TestUnitScopedHoldoutDirs(unittest.TestCase):
         with isolated_hermes_home() as home:
             repo = _harnessed_repo(home)
             top = _scenarios(home, {"api/check_api.py": _PASS, "web/check_web.py": _FAIL})
-            base = ("harness", "run-layer-a", str(repo), "--holdout-dir", str(top))
+            base = ("harness", "run-mechanical-checks", str(repo), "--holdout-dir", str(top))
             code, out, _ = _run_cli(*base, "--unit", "api", "--json")
             self.assertEqual((code, json.loads(out)["ok"], json.loads(out)["unit"]), (0, True, "api"))
             self.assertEqual(json.loads(out)["holdout_scenarios"], _prose(1))
@@ -499,7 +499,7 @@ class TestUnitScopedHoldoutDirs(unittest.TestCase):
             code, out, _ = _run_cli(*base, "--json")
             self.assertEqual((code, json.loads(out)["holdout_scenarios"]), (0, _prose(2)))
             self.assertNotIn("unit", json.loads(out))
-            args = {"action": "run-layer-a", "repo": str(repo), "holdout_dir": str(top)}
+            args = {"action": "run-mechanical-checks", "repo": str(repo), "holdout_dir": str(top)}
             res = _tool_bootstrap_verify({**args, "unit": "api"})
             self.assertEqual((res["ok"], res["unit"]), (True, "api"))
             for bad in (None, "", "Web/x", 3):
@@ -513,7 +513,7 @@ def _eligible_fast_path(**over: Any) -> dict[str, Any]:
         "required_hooks": [{"name": "arch", "kind": "architecture", "optional": False},
                            {"name": "props", "kind": "property_test", "optional": False}],
         "hook_results": [{"name": "arch", "ok": True}, {"name": "props", "ok": True}],
-        "layer_a_result": dict(PASSING_RECEIPT), "holdout_scenarios": [],
+        "mechanical_checks_result": dict(PASSING_RECEIPT), "holdout_scenarios": [],
         "has_ui": False, "formal_specs_in_sync": True, **over,
     }
 
@@ -532,7 +532,7 @@ def _spawn_rows(tenant: str = "t-la") -> list[dict[str, Any]]:
     return [r for r in query_decisions(tenant=tenant, phase="verify") if r["decision"] == "spawn_verify"]
 
 
-class TestDeterministicSingleCard(unittest.TestCase):
+class TestMechanicalOnlySingleCard(unittest.TestCase):
     def test_clean_receipt_spawns_only_the_diff_card(self):
         from factonio.vocabulary import contains_holdout_reference
         from tests._repo_fixtures import _get_task
@@ -543,20 +543,20 @@ class TestDeterministicSingleCard(unittest.TestCase):
             self.assertEqual(_task_count(), 1)
             self.assertEqual((res["verify_blackbox_task_id"], res["blackbox_card_id"], res["blackbox_model"]),
                              (None, None, None))
-            self.assertEqual(res["blackbox_mode"], "layer_a_deterministic")
-            self.assertEqual(res["layer_a_receipt"], PASSING_RECEIPT)
+            self.assertEqual(res["blackbox_mode"], "mechanical_only")
+            self.assertEqual(res["mechanical_checks_receipt"], PASSING_RECEIPT)
             self.assertEqual(res["verification_mode"]["diff_mode"], "fast_path")
             diff = _get_task(res["verify_diff_task_id"])
             self.assertEqual(diff.title, "[verify:code] acme/svc#5")
             self.assertIn("- Diff mode: `fast_path`", diff.body)
             self.assertNotIn("scenario-01", diff.body)
-            self.assertNotIn("Layer B", diff.body)
+            self.assertNotIn("Exploratory Checks", diff.body)
             row = _spawn_rows()[0]
             ev = row["evidence"]
             self.assertEqual((ev["blackbox_mode"], ev["verify_blackbox_task_id"], ev["blackbox_card_id"],
                               ev["diff_mode"], ev["verify_diff_task_id"]),
-                             ("layer_a_deterministic", None, None, "fast_path", res["verify_diff_task_id"]))
-            self.assertEqual(ev["layer_a_receipt"], PASSING_RECEIPT)
+                             ("mechanical_only", None, None, "fast_path", res["verify_diff_task_id"]))
+            self.assertEqual(ev["mechanical_checks_receipt"], PASSING_RECEIPT)
             self.assertFalse(contains_holdout_reference(json.dumps(ev)))
 
     def test_anything_short_of_a_clean_standard_fast_path_keeps_both_cards(self):
@@ -564,28 +564,28 @@ class TestDeterministicSingleCard(unittest.TestCase):
 
         cases = {
             "no fast_path": {},
-            "failing receipt": {"fast_path": _eligible_fast_path(layer_a_result={**PASSING_RECEIPT, "ok": False})},
-            "none sub-flag": {"fast_path": _eligible_fast_path(layer_a_result={**PASSING_RECEIPT, "repo_clean": None})},
-            "holdout reference": {"fast_path": _eligible_fast_path(layer_a_result={**PASSING_RECEIPT,
+            "failing receipt": {"fast_path": _eligible_fast_path(mechanical_checks_result={**PASSING_RECEIPT, "ok": False})},
+            "none sub-flag": {"fast_path": _eligible_fast_path(mechanical_checks_result={**PASSING_RECEIPT, "repo_clean": None})},
+            "holdout reference": {"fast_path": _eligible_fast_path(mechanical_checks_result={**PASSING_RECEIPT,
                                                                                     "note": "holdout/s1.md"})},
             "prose scenario": {"fast_path": _eligible_fast_path(holdout_scenarios=[{"executable": False}])},
             "stale executable scenario": {"fast_path": _eligible_fast_path(holdout_scenarios=[{"executable": True}])},
             "unclassified scenarios": {"fast_path": _eligible_fast_path(holdout_scenarios=None)},
             "full diff": {"fast_path": _eligible_fast_path(changed_files=["commands.py"])},
-            "not a mapping": {"fast_path": _eligible_fast_path(layer_a_result=[True])},
+            "not a mapping": {"fast_path": _eligible_fast_path(mechanical_checks_result=[True])},
         }
         for label, kwargs in cases.items():
             with self.subTest(label), isolated_hermes_home() as home:
                 res = _spawn(home, **kwargs)
                 self.assertEqual(_task_count(), 2)
-                self.assertEqual(res["blackbox_mode"], "layer_a_and_b")
+                self.assertEqual(res["blackbox_mode"], "full")
                 self.assertEqual(res["blackbox_card_id"], res["verify_blackbox_task_id"])
                 self.assertIsNotNone(res["verify_blackbox_task_id"])
-                self.assertNotIn("layer_a_receipt", res)
+                self.assertNotIn("mechanical_checks_receipt", res)
                 ev = _spawn_rows()[0]["evidence"]
                 self.assertEqual((ev["blackbox_mode"], ev["blackbox_card_id"]),
-                                 ("layer_a_and_b", res["verify_blackbox_task_id"]))
-                self.assertNotIn("layer_a_receipt", ev)
+                                 ("full", res["verify_blackbox_task_id"]))
+                self.assertNotIn("mechanical_checks_receipt", ev)
 
     def test_high_rigor_panel_never_skips_blackbox(self):
         from tests.test_verify_panel import _task_count
@@ -596,10 +596,10 @@ class TestDeterministicSingleCard(unittest.TestCase):
             self.assertEqual(_task_count(), 4)
             self.assertEqual(res["verification_mode"]["diff_mode"], "full")
             self.assertEqual((res["blackbox_mode"], res["blackbox_card_id"]),
-                             ("layer_a_and_b", res["verify_blackbox_task_id"]))
+                             ("full", res["verify_blackbox_task_id"]))
             ev = _spawn_rows()[0]["evidence"]
             self.assertEqual((ev["blackbox_mode"], ev["blackbox_card_id"]),
-                             ("layer_a_and_b", res["verify_blackbox_task_id"]))
+                             ("full", res["verify_blackbox_task_id"]))
 
     def test_tool_forwards_fast_path_raw(self):
         from factonio.agent_tools import _SPAWN_VERIFY_TOOL, _tool_spawn_verify
@@ -614,20 +614,20 @@ class TestDeterministicSingleCard(unittest.TestCase):
             _register(home)
             res = _tool_spawn_verify({"repo": "acme/svc", "tenant": "t-la", "pr_number": 5, "head_sha": SHA,
                                       "fast_path": _eligible_fast_path()})
-            self.assertEqual((res["blackbox_mode"], _task_count()), ("layer_a_deterministic", 1))
+            self.assertEqual((res["blackbox_mode"], _task_count()), ("mechanical_only", 1))
             for bad in ({**_eligible_fast_path(), "surprise": 1}, ["enabled"], "yes"):
                 with self.assertRaises(ValueError):
                     _tool_spawn_verify({"repo": "acme/svc", "tenant": "t-la", "pr_number": 6, "fast_path": bad})
             self.assertEqual(_task_count(), 1)
             weak = _tool_spawn_verify({"repo": "acme/svc", "tenant": "t-la", "pr_number": 7,
                                        "fast_path": _eligible_fast_path(enabled="true")})
-            self.assertEqual((weak["blackbox_mode"], weak["verification_mode"]["diff_mode"]), ("layer_a_and_b", "full"))
+            self.assertEqual((weak["blackbox_mode"], weak["verification_mode"]["diff_mode"]), ("full", "full"))
 
 
 class TestDownstreamConsumers(unittest.TestCase):
     def _local(self, home: Path, *, receipt: Any = PASSING_RECEIPT, verdict: str = "pass") -> tuple[dict, Path]:
         res = _spawn_local(home, verdict=verdict)
-        self.assertEqual(res["blackbox_mode"], "layer_a_deterministic")
+        self.assertEqual(res["blackbox_mode"], "mechanical_only")
         if receipt is not PASSING_RECEIPT:
             _supersede_with_receipt(res, receipt)
         return res, home / ".hermes" / "kanban.db"
@@ -641,10 +641,10 @@ class TestDownstreamConsumers(unittest.TestCase):
             db = Path(os.environ["HERMES_KANBAN_DB"])
             status = local_branch_verification_status(db, repo="acme/svc", branch="feat", head_sha=res["sha"])
             self.assertEqual((status["verified"], status["mode"], status["consensus"], status["blackbox_mode"]),
-                             (True, "standard", "pass", "layer_a_deterministic"))
-            self.assertEqual(status["reason"], f"verify-diff and deterministic Black-Box Layer A passed at {res['sha']}.")
+                             (True, "standard", "pass", "mechanical_only"))
+            self.assertEqual(status["reason"], f"verify-diff and Mechanical Checks passed at {res['sha']}.")
             bb = compute_metrics(db)["verification"]["blackbox"]
-            self.assertEqual((bb["pass"], bb["deterministic_layer_a"], bb["inconclusive"], bb["pass_rate"]),
+            self.assertEqual((bb["pass"], bb["mechanical_only"], bb["inconclusive"], bb["pass_rate"]),
                              (1, 1, 0, 1.0))
 
     def test_local_status_and_metrics_fail_closed_on_a_bad_receipt(self):
@@ -658,10 +658,10 @@ class TestDownstreamConsumers(unittest.TestCase):
                 db = Path(os.environ["HERMES_KANBAN_DB"])
                 status = local_branch_verification_status(db, repo="acme/svc", branch="feat", head_sha=res["sha"])
                 self.assertEqual((status["verified"], status["consensus"], status["blackbox_mode"]),
-                                 (False, "pending", "layer_a_deterministic"))
-                self.assertIn("Deterministic Black-Box Layer A receipt", status["reason"])
+                                 (False, "pending", "mechanical_only"))
+                self.assertIn("Mechanical Checks receipt", status["reason"])
                 bb = compute_metrics(db)["verification"]["blackbox"]
-                self.assertEqual((bb["pass"], bb["deterministic_layer_a"], bb["inconclusive"]), (0, 0, 1))
+                self.assertEqual((bb["pass"], bb["mechanical_only"], bb["inconclusive"]), (0, 0, 1))
 
     def test_pending_diff_card_keeps_local_status_pending(self):
         from factonio.verification import local_branch_verification_status
@@ -674,12 +674,12 @@ class TestDownstreamConsumers(unittest.TestCase):
             self.assertEqual(status["reason"], "Local verification incomplete: missing a done explicit pass for "
                                                "verify-diff.")
 
-    def test_metrics_cli_prints_deterministic_layer_a(self):
+    def test_metrics_cli_prints_mechanical_only(self):
         with isolated_hermes_home() as home:
             self._local(home)
             code, out, _ = _run_cli("metrics")
             self.assertEqual(code, 0)
-            self.assertIn("Behavior Check: pass=1 reject=0 inconclusive=0 pass_rate=100.0% deterministic_layer_a=1",
+            self.assertIn("Behavior Check: pass=1 reject=0 inconclusive=0 pass_rate=100.0% mechanical_only=1",
                           out)
 
 
@@ -692,7 +692,7 @@ def _spawn_local(home: Path, *, verdict: str) -> dict[str, Any]:
     sha = subprocess.run(["git", "-C", str(home / "dev" / "svc"), "rev-parse", "HEAD"], capture_output=True,
                          text=True, check=True).stdout.strip()
     res = spawn_verification_pair("acme/svc", "t-loc", branch="feat", head_sha=sha,
-                                  fast_path=_eligible_fast_path(layer_a_result=dict(PASSING_RECEIPT)))
+                                  fast_path=_eligible_fast_path(mechanical_checks_result=dict(PASSING_RECEIPT)))
     _complete(res["verify_diff_task_id"], verdict)
     return {**res, "sha": sha}
 
@@ -708,22 +708,22 @@ def _supersede_with_receipt(res: dict[str, Any], receipt: Any) -> None:
     from factonio.trail import log_decision, query_decisions
 
     prior = [r for r in query_decisions(tenant="t-loc", phase="verify") if r["decision"] == "spawn_verify"][0]
-    evidence = {**prior["evidence"], "layer_a_receipt": receipt}
+    evidence = {**prior["evidence"], "mechanical_checks_receipt": receipt}
     log_decision("spawn_verify", tenant="t-loc", phase="verify", evidence=evidence, supersedes_id=prior["id"],
                  why="re-recorded receipt")
 
 
-class TestLayerAMetricsTargetMatching(unittest.TestCase):
-    """`compute_metrics` counts a deterministic Layer A pass only when its target matches the named Diff card."""
+class TestMechanicalChecksMetricsTargetMatching(unittest.TestCase):
+    """`compute_metrics` counts a Mechanical Checks pass only when its target matches the named Diff card."""
 
     def _local(self, home: Path) -> dict[str, Any]:
         res = _spawn_local(home, verdict="")
-        self.assertEqual(res["blackbox_mode"], "layer_a_deterministic")
+        self.assertEqual(res["blackbox_mode"], "mechanical_only")
         return res
 
     def _pr(self, home: Path) -> dict[str, Any]:
         res = _spawn(home, fast_path=_eligible_fast_path())
-        self.assertEqual(res["blackbox_mode"], "layer_a_deterministic")
+        self.assertEqual(res["blackbox_mode"], "mechanical_only")
         return res
 
     def _assert_counts(self, *, passed: int) -> None:
@@ -732,7 +732,7 @@ class TestLayerAMetricsTargetMatching(unittest.TestCase):
         for label, out in (("api", compute_metrics(Path(os.environ["HERMES_KANBAN_DB"]))), ("cli", _metrics_json())):
             with self.subTest(label):
                 bb = out["verification"]["blackbox"]
-                self.assertEqual((bb["pass"], bb["inconclusive"], bb.get("deterministic_layer_a", 0)),
+                self.assertEqual((bb["pass"], bb["inconclusive"], bb.get("mechanical_only", 0)),
                                  (passed, 1 - passed, passed))
                 self.assertEqual(out["escapes"]["verified_total"], passed)
 
@@ -741,6 +741,15 @@ class TestLayerAMetricsTargetMatching(unittest.TestCase):
             with self.subTest(label), isolated_hermes_home() as home:
                 make(home)
                 self._assert_counts(passed=1)
+
+    def test_historical_spawn_rows_count_identically(self):
+        legacy = {"blackbox_mode": "layer_a_deterministic", "layer_a_receipt": dict(PASSING_RECEIPT)}
+        for label, make, tenant in (("local", self._local, "t-loc"), ("pr", self._pr, "t-la")):
+            for receipt, passed in ((PASSING_RECEIPT, 1), ({**PASSING_RECEIPT, "cqs_ok": False}, 0)):
+                with self.subTest(label, passed=passed), isolated_hermes_home() as home:
+                    make(home)
+                    _supersede(tenant, drop=("mechanical_checks_receipt",), **{**legacy, "layer_a_receipt": receipt})
+                    self._assert_counts(passed=passed)
 
     def test_any_target_mismatch_is_inconclusive(self):
         cases = {
@@ -784,7 +793,7 @@ class TestLayerAMetricsTargetMatching(unittest.TestCase):
             with self.subTest(label), isolated_hermes_home() as home:
                 _register(home)
                 res = spawn_verification_pair("acme/svc", "t-la", 5, head_sha=head, fast_path=_eligible_fast_path())
-                self.assertEqual((res["blackbox_mode"], _task_count()), ("layer_a_and_b", 2))
+                self.assertEqual((res["blackbox_mode"], _task_count()), ("full", 2))
                 self.assertIsNotNone(res["verify_blackbox_task_id"])
 
     def test_diff_card_expected_head_stamp_is_parsed_strictly(self):
@@ -814,8 +823,8 @@ class TestLayerAMetricsTargetMatching(unittest.TestCase):
             self.assertEqual((bb["pass"], bb["inconclusive"]), (0, 1))
 
 
-class TestLayerAMetricsAssigneeScope(unittest.TestCase):
-    """`compute_metrics(assignee=...)` scopes deterministic Layer A rows by the named Diff card's assignee."""
+class TestMechanicalChecksMetricsAssigneeScope(unittest.TestCase):
+    """`compute_metrics(assignee=...)` scopes Mechanical Checks rows by the named Diff card's assignee."""
 
     def _counts(self, **kwargs: Any) -> tuple[int, int, int, int, int, int]:
         from factonio.metrics import compute_metrics
@@ -823,7 +832,7 @@ class TestLayerAMetricsAssigneeScope(unittest.TestCase):
         out = compute_metrics(Path(os.environ["HERMES_KANBAN_DB"]), **kwargs)
         bb, diff = out["verification"]["blackbox"], out["verification"]["diff"]
         return (out["totals"]["cards"], diff["pass"], bb["pass"], bb["inconclusive"],
-                bb.get("deterministic_layer_a", 0), out["escapes"]["verified_total"])
+                bb.get("mechanical_only", 0), out["escapes"]["verified_total"])
 
     def test_matching_assignee_counts_the_pass(self):
         with isolated_hermes_home() as home:
@@ -854,8 +863,8 @@ class TestLayerAMetricsAssigneeScope(unittest.TestCase):
             self.assertEqual(self._counts()[2:5], (0, 1, 0))
 
 
-class TestLayerATempDirCleanup(unittest.TestCase):
-    """`_remove_temp_dir` (Phase 3a worktree teardown) never follows a symlink."""
+class TestMechanicalChecksTempDirCleanup(unittest.TestCase):
+    """`_remove_temp_dir` (Mechanical Verification worktree teardown) never follows a symlink."""
 
     def test_tmpdir_replaced_by_a_symlink_is_unlinked_not_followed(self):
         from factonio.harness import _remove_temp_dir
@@ -895,31 +904,31 @@ def _supersede(tenant: str, *, new_tenant: str = "", drop: tuple[str, ...] = (),
 
 
 MALFORMED_FLAG_VALUES: tuple[Any, ...] = (0, 1, "yes", "true", [], {}, False, None)
-STRICT_LAYER_A_FLAGS: tuple[str, ...] = ("cqs_ok", "doctor_ok", "hooks_ok", "formal_specs_in_sync", "scripts_ok",
+STRICT_MECHANICAL_CHECKS_FLAGS: tuple[str, ...] = ("cqs_ok", "doctor_ok", "hooks_ok", "formal_specs_in_sync", "scripts_ok",
                                          "repo_clean", "ran", "ok", "harness_valid", "executable_holdouts_ok",
                                          "custom_ok")
 
 
 def _malformed_receipts() -> list[tuple[str, Any, dict[str, Any]]]:
     return [(flag, value, {**PASSING_RECEIPT, flag: value})
-            for flag in STRICT_LAYER_A_FLAGS for value in MALFORMED_FLAG_VALUES]
+            for flag in STRICT_MECHANICAL_CHECKS_FLAGS for value in MALFORMED_FLAG_VALUES]
 
 
-class TestStrictLayerABooleanFlags(unittest.TestCase):
-    """Every Layer A boolean sub-flag must be exactly ``True``: truthy or falsy non-bools never earn the fast path."""
+class TestStrictMechanicalChecksBooleanFlags(unittest.TestCase):
+    """Every Mechanical Checks boolean sub-flag must be exactly ``True``: truthy or falsy non-bools never earn the fast path."""
 
     def test_fast_path_and_receipt_validation_fail_closed(self):
         from factonio.formal_verification import evaluate_verification_fast_path
-        from factonio.verification import valid_layer_a_receipt
+        from factonio.verification import valid_mechanical_checks_receipt
 
         self.assertEqual(evaluate_verification_fast_path(**_eligible_fast_path())["diff_mode"], "fast_path")
-        self.assertTrue(valid_layer_a_receipt(PASSING_RECEIPT))
+        self.assertTrue(valid_mechanical_checks_receipt(PASSING_RECEIPT))
         for flag, value, receipt in _malformed_receipts():
             with self.subTest(flag=flag, value=value):
-                mode = evaluate_verification_fast_path(**_eligible_fast_path(layer_a_result=receipt))
-                self.assertEqual((mode["diff_mode"], mode["blackbox_layer_b_required"]), ("full", True))
-                self.assertTrue(any("Layer A" in r for r in mode["diff_escalation_reasons"]), mode)
-                self.assertFalse(valid_layer_a_receipt(receipt))
+                mode = evaluate_verification_fast_path(**_eligible_fast_path(mechanical_checks_result=receipt))
+                self.assertEqual((mode["diff_mode"], mode["exploratory_checks_required"]), ("full", True))
+                self.assertTrue(any("Mechanical Checks" in r for r in mode["diff_escalation_reasons"]), mode)
+                self.assertFalse(valid_mechanical_checks_receipt(receipt))
 
     def test_spawn_keeps_both_cards(self):
         from factonio.agent_tools import _tool_spawn_verify
@@ -932,18 +941,18 @@ class TestStrictLayerABooleanFlags(unittest.TestCase):
             for pr, (flag, value, receipt) in enumerate(_malformed_receipts(), start=10):
                 with self.subTest(flag=flag, value=value):
                     before = _task_count()
-                    fast_path = _eligible_fast_path(layer_a_result=receipt)
+                    fast_path = _eligible_fast_path(mechanical_checks_result=receipt)
                     res = (_tool_spawn_verify({"repo": "acme/svc", "tenant": "t-la", "pr_number": pr, "head_sha": SHA,
                                                "fast_path": fast_path})
                            if pr % 2 else spawn_verification_pair("acme/svc", "t-la", pr, head_sha=SHA,
                                                                   fast_path=fast_path))
                     self.assertEqual(_task_count() - before, 2)
-                    self.assertEqual(res["blackbox_mode"], "layer_a_and_b")
+                    self.assertEqual(res["blackbox_mode"], "full")
                     self.assertIsNotNone(res["verify_blackbox_task_id"])
-                    self.assertNotIn("layer_a_receipt", res)
+                    self.assertNotIn("mechanical_checks_receipt", res)
                     ev = _spawn_rows()[0]["evidence"]
-                    self.assertEqual((ev["pr_number"], ev["blackbox_mode"]), (pr, "layer_a_and_b"))
-                    self.assertNotIn("layer_a_receipt", ev)
+                    self.assertEqual((ev["pr_number"], ev["blackbox_mode"]), (pr, "full"))
+                    self.assertNotIn("mechanical_checks_receipt", ev)
 
     def test_local_status_and_metrics_count_malformed_receipts_inconclusive(self):
         from factonio.metrics import compute_metrics
@@ -951,7 +960,7 @@ class TestStrictLayerABooleanFlags(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             res = _spawn_local(home, verdict="pass")
-            self.assertEqual(res["blackbox_mode"], "layer_a_deterministic")
+            self.assertEqual(res["blackbox_mode"], "mechanical_only")
             db = Path(os.environ["HERMES_KANBAN_DB"])
             for i, (flag, value, receipt) in enumerate(_malformed_receipts()):
                 with self.subTest(flag=flag, value=value):
@@ -959,10 +968,10 @@ class TestStrictLayerABooleanFlags(unittest.TestCase):
                     status = local_branch_verification_status(db, repo="acme/svc", branch="feat", head_sha=res["sha"])
                     self.assertEqual((status["verified"], status["consensus"]), (False, "pending"))
                     bb = compute_metrics(db)["verification"]["blackbox"]
-                    self.assertEqual((bb["pass"], bb.get("deterministic_layer_a", 0), bb["inconclusive"]), (0, 0, 1))
-                    if i % len(STRICT_LAYER_A_FLAGS) == 0:
+                    self.assertEqual((bb["pass"], bb.get("mechanical_only", 0), bb["inconclusive"]), (0, 0, 1))
+                    if i % len(STRICT_MECHANICAL_CHECKS_FLAGS) == 0:
                         cli = _metrics_json()["verification"]["blackbox"]
-                        self.assertEqual((cli["pass"], cli.get("deterministic_layer_a", 0), cli["inconclusive"]),
+                        self.assertEqual((cli["pass"], cli.get("mechanical_only", 0), cli["inconclusive"]),
                                          (0, 0, 1))
 
 

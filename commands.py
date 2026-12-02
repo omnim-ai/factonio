@@ -42,7 +42,7 @@ from .harness import (
     check_harness,
     prove_probe_sensitivity,
     prove_red_before_green,
-    run_blackbox_layer_a,
+    run_mechanical_checks,
     show_harness,
     verify_formal_trace,
 )
@@ -321,11 +321,11 @@ def _print_harness_verify_trace(res: dict[str, Any]) -> None:
         print(f"  Error: {err}")
 
 
-def _print_harness_run_layer_a(res: dict[str, Any]) -> None:
-    la = res.get("layer_a_result") or {}
+def _print_harness_run_mechanical_checks(res: dict[str, Any]) -> None:
+    la = res.get("mechanical_checks_result") or {}
     scenarios = res.get("holdout_scenarios")
     inventory = "unclassified" if scenarios is None else f"{len(scenarios)} prose scenario(s)"
-    print(f"{'PASS' if res.get('ok') else 'FAIL'}: {res['repo']} deterministic Layer A Repository checks "
+    print(f"{'PASS' if res.get('ok') else 'FAIL'}: {res['repo']} Mechanical Checks Repository checks "
           f"(hidden scenarios: {inventory}; never executed)")
     if res.get("unit"):
         print(f"  unit: {res['unit']}")
@@ -373,7 +373,7 @@ _HARNESS_PRINTERS: dict[str, Callable[[dict[str, Any]], None]] = {
     "prove-red": _print_harness_prove_red,
     "prove-sensitivity": _print_harness_prove_sensitivity,
     "verify-trace": _print_harness_verify_trace,
-    "run-layer-a": _print_harness_run_layer_a,
+    "run-mechanical-checks": _print_harness_run_mechanical_checks,
 }
 
 
@@ -426,9 +426,9 @@ def _print_metrics(m: dict[str, Any]) -> None:
     )
     for label, key in (("Code Check", "diff"), ("Behavior Check", "blackbox")):
         b = v[key]
-        layer_a = f" deterministic_layer_a={b['deterministic_layer_a']}" if b.get("deterministic_layer_a") else ""
+        mechanical_checks = f" mechanical_only={b['mechanical_only']}" if b.get("mechanical_only") else ""
         print(f"  {label}: pass={b['pass']} reject={b['reject']} inconclusive={b['inconclusive']} "
-              f"pass_rate={_rate(b['pass_rate'])}{layer_a}")
+              f"pass_rate={_rate(b['pass_rate'])}{mechanical_checks}")
     print(
         f"  Rework: cards_with_rework={rw['cards_with_rework']} avg_runs={rw['avg_runs_per_implement_card'] or '-'}"
         f" first_pass_rate={_rate(rw.get('first_pass_rate'))}"
@@ -695,7 +695,7 @@ _POLICY_HELP = "Publish Policy: 'ask' keeps each Unit on a verified local branch
 _MERGE_METHOD_HELP = "Merge method `gh pr merge` uses at the Merge Gate (default: settings.default_merge_method)"
 _GATE_CI_HELP = (
     "Remote CI pre-gate before the AI Code Check and Behavior Check: 'auto' (green CI before a high-Rigor "
-    "Verification Panel on PRs), 'always' (before every PR Verify) or 'never' (local deterministic gate only)."
+    "Verification Panel on PRs), 'always' (before every PR Verify) or 'never' (local Mechanical Verification only)."
 )
 
 
@@ -1216,7 +1216,7 @@ def _handle_status(args: Any, as_json: bool, plugin_dir: Path) -> None:
 def _parser_verify(sub: Any) -> Any:
     p = sub.add_parser(
         "verify",
-        help="Run the zero-LLM deterministic gate, then spawn the Code Check and Behavior Check Cards.",
+        help="Run the zero-LLM Mechanical Verification, then spawn the Code Check and Behavior Check Cards.",
     )
     p.add_argument("repo", help="Registered Repository slug or 'owner/repo'.")
     p.add_argument("--tenant", required=True, help="Workstream tenant.")
@@ -1224,18 +1224,18 @@ def _parser_verify(sub: Any) -> Any:
     p.add_argument("--branch", default=None, help="Unpublished local branch (local target; needs --head-sha).")
     p.add_argument("--head-sha", default=None, help="Expected full head commit SHA.")
     p.add_argument("--base-branch", default=None, help="Local target only: base branch (default: the Repository default).")
-    p.add_argument("--deterministic-only", action="store_true", help="Run the deterministic gate only; spawn no Cards.")
+    p.add_argument("--mechanical-only", action="store_true", help="Run the Mechanical Verification only; spawn no Cards.")
     p.add_argument("--rigor", choices=["standard", "high"], default=None, help="Verify Rigor override.")
     p.add_argument("--gate-verify-on-ci", choices=["auto", "always", "never"], default=None, help=_GATE_CI_HELP)
     ui = p.add_mutually_exclusive_group()
     ui.add_argument("--has-ui", dest="has_ui", action="store_const", const=True, default=None,
                     help="The change touches UI: always full Verify (Code Check + Behavior Check).")
     ui.add_argument("--no-ui", dest="has_ui", action="store_const", const=False,
-                    help="The change touches no UI: a passing pure-core deterministic gate receipt may earn the fast path.")
+                    help="The change touches no UI: a passing pure-core Mechanical Verification receipt may earn the fast path.")
     p.add_argument("--impl-card-id", default=None, help="Parent Build Card id.")
     p.add_argument("--run-hint", default=None, help="Build/run/preview hint for the Behavior Check Card.")
     p.add_argument("--unit", default=None,
-                   help="Unit slug: scope the deterministic gate and the Behavior Check Card to holdout/<unit>/ and stamp "
+                   help="Unit slug: scope the Mechanical Verification and the Behavior Check Card to holdout/<unit>/ and stamp "
                    "`- Unit:`.")
     return p
 
@@ -1243,11 +1243,11 @@ def _parser_verify(sub: Any) -> Any:
 def _print_verify(res: dict[str, Any]) -> None:
     target = f"PR #{res.get('pr_number')}" if res.get("pr_number") is not None else f"branch {res.get('branch')}"
     sha = (res.get("head_sha") or "")[:12] or "unpinned"
-    print(f"Phase 3a: {res.get('phase_3a_status')} for {res.get('repo')} {target} at {sha}"
-          f" (receipt {res.get('phase_3a_decision_id') or 'none'}, CI pre-gate {res.get('gate_verify_on_ci')})")
+    print(f"Mechanical Verification: {res.get('mechanical_verify_status')} for {res.get('repo')} {target} at {sha}"
+          f" (receipt {res.get('mechanical_verify_decision_id') or 'none'}, CI pre-gate {res.get('gate_verify_on_ci')})")
     if res.get("unit"):
         print(f"  unit: {res['unit']}")
-    for reason in res.get("phase_3a_reasons") or res.get("reasons") or []:
+    for reason in res.get("mechanical_verify_reasons") or res.get("reasons") or []:
         print(f"  - {reason}")
     for err in res.get("public_errors") or []:
         print(f"  ! {err}")
@@ -1265,7 +1265,7 @@ def _handle_verify(args: Any, as_json: bool, plugin_dir: Path) -> None:
         res = spawn_verification_pair(
             args.repo, args.tenant, args.pr_number, branch=args.branch, base_branch=args.base_branch,
             head_sha=args.head_sha, impl_card_id=args.impl_card_id, run_hint=args.run_hint, rigor=args.rigor,
-            gate_verify_on_ci=args.gate_verify_on_ci, deterministic_only=bool(args.deterministic_only),
+            gate_verify_on_ci=args.gate_verify_on_ci, mechanical_only=bool(args.mechanical_only),
             has_ui=args.has_ui, unit=getattr(args, "unit", None),
         )
     except ValueError as exc:
@@ -1711,10 +1711,10 @@ def _parser_harness(sub: Any) -> Any:
     p = sub.add_parser(
         "harness",
         help="Bootstrap, validate, show, drift-audit, prove red-before-green, prove probe sensitivity, replay a "
-        "formal JSONL trace, or run the deterministic Behavior Check Layer A against a Repository's .factonio/ harness.",
+        "formal JSONL trace, or run the zero-LLM Mechanical Checks against a Repository's .factonio/ harness.",
     )
     p.add_argument("action", choices=["init", "check", "show", "audit", "prove-red", "prove-sensitivity",
-                                      "verify-trace", "run-layer-a"],
+                                      "verify-trace", "run-mechanical-checks"],
                    help="Harness action.")
     p.add_argument("repo", help="Repository slug, 'owner/repo', or local checkout path.")
     p.add_argument("--force", action="store_true", help="init: overwrite an existing harness (hooks are kept).")
@@ -1724,7 +1724,7 @@ def _parser_harness(sub: Any) -> Any:
         dest="base_ref",
         default=None,
         help="audit: git ref to compare against (default: harness base_commit); "
-        "check / run-layer-a: git ref whose committed harness gates must not be loosened (default: HEAD); "
+        "check / run-mechanical-checks: git ref whose committed harness gates must not be loosened (default: HEAD); "
         "prove-red: required base ref at which --cmd must fail.",
     )
     p.add_argument(
@@ -1752,13 +1752,13 @@ def _parser_harness(sub: Any) -> Any:
     p.add_argument("--spec", dest="spec_path", default=None,
                    help="verify-trace: override the config's Repository-relative `.qnt` spec_path.")
     p.add_argument("--holdout-dir", dest="holdout_dir", default=None,
-                   help="run-layer-a: optional hidden scenario directory, only listed read-only (never executed) "
+                   help="run-mechanical-checks: optional hidden scenario directory, only listed read-only (never executed) "
                    "into an opaque prose inventory.")
     p.add_argument("--unit", default=None,
-                   help="run-layer-a: Unit slug; list only <holdout-dir>/<unit>/ (flat dirs whole; an unresolvable "
+                   help="run-mechanical-checks: Unit slug; list only <holdout-dir>/<unit>/ (flat dirs whole; an unresolvable "
                    "scope leaves the inventory unclassified).")
     p.add_argument("--timeout", type=int, default=DEFAULT_HOOK_TIMEOUT,
-                   help="prove-red / prove-sensitivity / verify-trace / run-layer-a: per-run timeout in seconds.")
+                   help="prove-red / prove-sensitivity / verify-trace / run-mechanical-checks: per-run timeout in seconds.")
     return p
 
 
@@ -1786,8 +1786,8 @@ def _run_harness_verify_trace(args: Any) -> dict[str, Any]:
                                timeout=getattr(args, "timeout", DEFAULT_HOOK_TIMEOUT))
 
 
-def _run_harness_run_layer_a(args: Any) -> dict[str, Any]:
-    return run_blackbox_layer_a(args.repo, holdout_dir=getattr(args, "holdout_dir", None), base_ref=args.base_ref,
+def _run_harness_run_mechanical_checks(args: Any) -> dict[str, Any]:
+    return run_mechanical_checks(args.repo, holdout_dir=getattr(args, "holdout_dir", None), base_ref=args.base_ref,
                                 timeout=getattr(args, "timeout", DEFAULT_HOOK_TIMEOUT), unit=getattr(args, "unit", None))
 
 
@@ -1795,7 +1795,7 @@ _HARNESS_RUNNERS: dict[str, Callable[[Any], dict[str, Any]]] = {
     "prove-red": _run_harness_prove_red,
     "prove-sensitivity": _run_harness_prove_sensitivity,
     "verify-trace": _run_harness_verify_trace,
-    "run-layer-a": _run_harness_run_layer_a,
+    "run-mechanical-checks": _run_harness_run_mechanical_checks,
 }
 
 

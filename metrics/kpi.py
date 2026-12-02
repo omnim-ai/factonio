@@ -1,5 +1,5 @@
 """Factory KPIs over `kanban.db` + `trail.db`: phase durations, verification pass rates, rework, escapes,
-deterministic Black-Box Layer A tallies, and best-effort `metric_snapshots` capture (read-only on `kanban.db`).
+Mechanical Checks tallies, and best-effort `metric_snapshots` capture (read-only on `kanban.db`).
 
 Patchable seams (``record_metric_snapshot``, ``compute_metrics``, ``default_kanban_db_path``, ``query_decisions``,
 ``summarize_trail``, ``summarize_metric_snapshots``, ``best_effort``, ``_open_ro``, ``logger``) are looked up on the
@@ -22,7 +22,6 @@ from ..store_kanban import chunked_in_query, resolve_kanban_db_path
 from ..trail import BEST_EFFORT_BUDGET_S
 from ..validators import is_full_sha
 from ..verification import (
-    BLACKBOX_MODE_LAYER_A_DETERMINISTIC,
     aggregate_panel_verdicts,
     card_targets,
     card_verdict,
@@ -31,9 +30,16 @@ from ..verification import (
     parse_panel_tag,
     parse_unit_slug,
     summarize_unit_retries,
-    valid_layer_a_receipt,
+    valid_mechanical_checks_receipt,
 )
-from ..vocabulary import INCONCLUSIVE_VERDICTS, REJECT_VERDICTS, VERIFY_PHASES, WORKER_PROFILE
+from ..vocabulary import (
+    BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY,
+    INCONCLUSIVE_VERDICTS,
+    REJECT_VERDICTS,
+    VERIFY_PHASES,
+    WORKER_PROFILE,
+    canonical_or_legacy,
+)
 
 
 def _facade() -> ModuleType:
@@ -103,8 +109,8 @@ def _evidence_id(ev: Mapping[str, Any], keys: tuple[str, ...]) -> Any:
     return next((ev[key] for key in keys if ev.get(key) is not None), None)
 
 
-def _layer_a_rows(*, tenant: Optional[str], since: Optional[str], trail_db: Optional[Path]) -> list[dict[str, Any]]:
-    """Active `spawn_verify` rows that replaced the Black-Box card with a deterministic Layer A (read-only);
+def _mechanical_checks_rows(*, tenant: Optional[str], since: Optional[str], trail_db: Optional[Path]) -> list[dict[str, Any]]:
+    """Active `spawn_verify` rows that replaced the Behavior Check card with Mechanical Checks only (read-only);
     each is its evidence plus the row's ``tenant`` under ``_row_tenant``."""
     try:
         rows = _facade().query_decisions(tenant=tenant, phase="verify", since=since, limit=500, db_path=trail_db,
@@ -114,13 +120,13 @@ def _layer_a_rows(*, tenant: Optional[str], since: Optional[str], trail_db: Opti
     out: list[dict[str, Any]] = []
     for r in rows:
         ev = r.get("evidence") or {}
-        if (r.get("decision") == "spawn_verify" and ev.get("blackbox_mode") == BLACKBOX_MODE_LAYER_A_DETERMINISTIC
+        if (r.get("decision") == "spawn_verify" and ev.get("blackbox_mode") in BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY
                 and _evidence_id(ev, _BEHAVIOR_TASK_KEYS) is None):
             out.append({**ev, "_row_tenant": r.get("tenant")})
     return out
 
 
-def _layer_a_diff_cards(db_path: Path, rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+def _mechanical_checks_diff_cards(db_path: Path, rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """The Code Check (``verify_code_task_id`` / ``verify_diff_task_id``) cards the rows name, by id (read-only;
     unreadable -> none, so fail closed)."""
     named = (_evidence_id(ev, _CODE_TASK_KEYS) for ev in rows)
@@ -137,7 +143,7 @@ def _layer_a_diff_cards(db_path: Path, rows: list[dict[str, Any]]) -> dict[str, 
     return {str(r["id"]): dict(r) for r in found}
 
 
-def _layer_a_target_mode(ev: Mapping[str, Any]) -> Optional[str]:
+def _mechanical_checks_target_mode(ev: Mapping[str, Any]) -> Optional[str]:
     """``local`` / ``pr`` when the row names exactly one target kind consistent with ``target_mode``, else None."""
     has_local = ev.get("branch") is not None or ev.get("base_branch") is not None
     inferred = {(True, False): "local", (False, True): "pr"}.get((has_local, ev.get("pr_number") is not None))
@@ -177,11 +183,12 @@ def _pr_target_matches(ev: Mapping[str, Any], pr: Optional[dict[str, Any]], card
     return num == pr["number"] and _same_repo(ev, pr.get("repo"))
 
 
-def _layer_a_row_verified(ev: Mapping[str, Any], diff_cards: Mapping[str, dict[str, Any]]) -> bool:
-    """A Layer A row counts as a pass only with a valid receipt, no Black-Box card, and a target that matches the
+def _mechanical_checks_row_verified(ev: Mapping[str, Any], diff_cards: Mapping[str, dict[str, Any]]) -> bool:
+    """A Mechanical Checks row counts as a pass only with a valid receipt, no Black-Box card, and a target that matches the
     named ``verify-diff`` card (same tenant) exactly, PR targets including the card's expected full HEAD SHA;
     anything else fails closed."""
-    if not valid_layer_a_receipt(ev.get("layer_a_receipt")) or _evidence_id(ev, _BEHAVIOR_CARD_KEYS) is not None:
+    receipt = canonical_or_legacy(ev, "mechanical_checks_receipt", "layer_a_receipt")
+    if not valid_mechanical_checks_receipt(receipt) or _evidence_id(ev, _BEHAVIOR_CARD_KEYS) is not None:
         return False
     card = diff_cards.get(str(_evidence_id(ev, _CODE_TASK_KEYS)))
     if card is None or classify_phase(card) != "verify-diff":
@@ -189,26 +196,26 @@ def _layer_a_row_verified(ev: Mapping[str, Any], diff_cards: Mapping[str, dict[s
     if ev.get("_row_tenant") and card.get("tenant") != ev.get("_row_tenant"):
         return False
     pr, local = card_targets(card, [])
-    mode = _layer_a_target_mode(ev)
+    mode = _mechanical_checks_target_mode(ev)
     return (mode == "local" and _local_target_matches(ev, local)) or (mode == "pr" and _pr_target_matches(ev, pr, card))
 
 
 def _in_assignee_scope(ev: Mapping[str, Any], diff_cards: Mapping[str, dict[str, Any]], assignee: str) -> bool:
-    """A Layer A row belongs to ``assignee`` unless its named Diff card exists under another assignee; a missing
+    """A Mechanical Checks row belongs to ``assignee`` unless its named Diff card exists under another assignee; a missing
     card stays in scope so a tampered receipt still counts as ``inconclusive`` (fail closed)."""
     card = diff_cards.get(str(_evidence_id(ev, _CODE_TASK_KEYS)))
     return card is None or card.get("assignee") == assignee
 
 
-def _apply_layer_a_metrics(result: dict[str, Any], rows: list[dict[str, Any]],
+def _apply_mechanical_checks_metrics(result: dict[str, Any], rows: list[dict[str, Any]],
                            diff_cards: Mapping[str, dict[str, Any]]) -> None:
-    """Count each deterministic Layer A as a Black-Box pass only when `_layer_a_row_verified`, else `inconclusive`;
-    additive ``deterministic_layer_a`` (the verified count) appears only when such rows exist."""
+    """Count each Mechanical-Checks-only row as a Behavior Check pass only when `_mechanical_checks_row_verified`, else `inconclusive`;
+    additive ``mechanical_only`` (the verified count) appears only when such rows exist."""
     if not rows:
         return
     bb = result["verification"]["blackbox"]
-    passed = sum(1 for ev in rows if _layer_a_row_verified(ev, diff_cards))
-    bb["deterministic_layer_a"] = passed
+    passed = sum(1 for ev in rows if _mechanical_checks_row_verified(ev, diff_cards))
+    bb["mechanical_only"] = passed
     bb["pass"] += passed
     bb["inconclusive"] += len(rows) - passed
     total = bb["pass"] + bb["reject"] + bb["inconclusive"]
@@ -233,10 +240,10 @@ def compute_metrics(
     now_ts = float(now if now is not None else time.time())
     cutoff = (now_ts - window) if window is not None else None
     result["trail"] = _trail_metrics(tenant=tenant, cutoff=cutoff, trail_db=trail_db)
-    rows = _layer_a_rows(tenant=tenant, since=_since_iso(cutoff), trail_db=trail_db)
-    diff_cards = _layer_a_diff_cards(db_path, rows)
+    rows = _mechanical_checks_rows(tenant=tenant, since=_since_iso(cutoff), trail_db=trail_db)
+    diff_cards = _mechanical_checks_diff_cards(db_path, rows)
     rows = [ev for ev in rows if _in_assignee_scope(ev, diff_cards, assignee)]
-    _apply_layer_a_metrics(result, rows, diff_cards)
+    _apply_mechanical_checks_metrics(result, rows, diff_cards)
     result["history"] = _history_metrics(tenant=tenant, trail_db=trail_db)
     return result
 

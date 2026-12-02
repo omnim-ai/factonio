@@ -50,8 +50,8 @@ if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
 
 
-# Phase 3b-focused suite: the Phase 3a gate is stubbed to `skipped` (covered in tests/test_deterministic_verify_gate.py).
-from tests._phase3a import start_legacy_gate_stub, stop_legacy_gate_stub
+# AI Verification-focused suite: the Mechanical Verification gate is stubbed to `skipped` (covered in tests/test_mechanical_verify_gate.py).
+from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub
 
 setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
 
@@ -693,7 +693,7 @@ class TestSurfaces(unittest.TestCase):
             tool = ctx.tools["factonio_bootstrap_verify"]
             props = tool["schema"]["parameters"]["properties"]
             self.assertEqual(props["action"]["enum"], ["init", "check", "show", "audit", "prove-red", "prove-sensitivity",
-                                                       "verify-trace", "run-layer-a"])
+                                                       "verify-trace", "run-mechanical-checks"])
             for key in ("repo", "force", "dry_run", "hooks", "base_ref", "run_doctor", "run_hooks"):
                 self.assertIn(key, props)
             handler = tool["handler"]
@@ -1948,21 +1948,21 @@ class TestNonStringFormalSpecNames(unittest.TestCase):
 
 # -- `harness/` package: facade parity, call-time seam resolution and alternate package roots ----------
 
-SUBMODULES = ("schema", "markdown", "runtime", "detect", "cqs", "loosening", "check", "layer_a", "phase_3a", "prove",
+SUBMODULES = ("schema", "markdown", "runtime", "detect", "cqs", "loosening", "check", "mechanical_checks", "mechanical_verify", "prove",
               "audit")
 
 
 PUBLIC = (
     "CODE_HEALTH_META_KEYS", "DEFAULT_HOOK_TIMEOUT", "EXTRA_SECTIONS", "FORMAL_SPEC_META_KEYS",
     "FORMAL_SPEC_OPTIONAL_META_KEYS", "HARNESS_DIR_NAME", "HARNESS_JSON_NAME", "HARNESS_SCHEMA_VERSION", "HOOK_KINDS",
-    "HOOK_META_KEYS", "LAYER_A_MAX_ENTRIES", "MAX_DEPTH", "MAX_FILE_BYTES", "MAX_OUTPUT_CHARS", "MAX_SCAN_FILES",
+    "HOOK_META_KEYS", "MECHANICAL_CHECKS_MAX_ENTRIES", "MAX_DEPTH", "MAX_FILE_BYTES", "MAX_OUTPUT_CHARS", "MAX_SCAN_FILES",
     "MUTATION_META_KEYS", "MUTATION_PROOF_KEYS", "PHASE_KEYS", "REQUIRED_SECTIONS", "SCAN_EXTS",
     "SCHEMA_MIGRATION_HINT", "SENSITIVITY_PROBE_KEYS", "SKIP_DIRS", "SOURCE_EXTS", "VERIFY_MD_NAME",
     "VISUAL_META_KEYS", "audit_harness", "bootstrap_verify_harness", "check_formal_specs_at_commit", "check_harness",
     "classify_harness_drift", "detect_harness_gate_loosening", "detect_repo_profile", "discover_harness",
     "effective_hooks_and_phases", "glob_matches", "prove_probe_sensitivity", "prove_red_before_green",
-    "render_verify_md", "resolve_holdout_scope", "resolve_parallel_hooks", "run_blackbox_layer_a", "run_cqs_checks",
-    "run_harness_hooks", "run_phase_3a_local", "show_harness", "split_sections", "summarize_harness_readonly",
+    "render_verify_md", "resolve_holdout_scope", "resolve_parallel_hooks", "run_mechanical_checks", "run_cqs_checks",
+    "run_harness_hooks", "run_mechanical_verify_local", "show_harness", "split_sections", "summarize_harness_readonly",
     "summarize_hook_results", "validate_hooks", "validate_sensitivity_probes",
     "verify_formal_trace", "DEFAULT_SETUP_TIMEOUT", "MAX_SETUP_TIMEOUT", "normalize_setup_receipt",
     "validate_setup_command", "validate_setup_timeout",
@@ -1985,7 +1985,7 @@ LEGACY_PRIVATE = {
     "_list_repo_files": ("runtime", "list_repo_files"), "_live_symlinks": ("loosening", "live_symlinks"),
     "_live_walk_exposes": ("loosening", "live_walk_exposes"), "_merge_gate": ("loosening", "merge_gate"),
     "_mutation_loosening": ("loosening", "mutation_loosening"), "_parse_md_hooks": ("markdown", "parse_md_hooks"),
-    "_phases_for": ("detect", "phases_for"), "_remove_temp_dir": ("layer_a", "remove_temp_dir"),
+    "_phases_for": ("detect", "phases_for"), "_remove_temp_dir": ("mechanical_checks", "remove_temp_dir"),
     "_run_command": ("runtime", "run_command_default"), "_run_doctor": ("runtime", "run_doctor_default"),
     "_snapshot_cqs_state": ("cqs", "snapshot_cqs_state"), "_snapshot_tree": ("runtime", "snapshot_tree"),
     "_toolchain_prober": ("prove", "toolchain_prober"), "_unchecked_gate": ("schema", "unchecked_gate"),

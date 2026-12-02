@@ -47,7 +47,7 @@ def _fv_fast_inputs() -> dict[str, Any]:
                            {"name": "props", "kind": "property_test"},
                            {"name": "vis", "kind": "visual_diff", "optional": True}],
         "hook_results": [{"name": "arch", "ok": True}, {"name": "props", "ok": True}],
-        "layer_a_result": {"ran": True, "ok": True, "hooks_ok": True},
+        "mechanical_checks_result": {"ran": True, "ok": True, "hooks_ok": True},
         "holdout_scenarios": [], "has_ui": False, "formal_specs_in_sync": True,
     }
 
@@ -323,13 +323,13 @@ class TestFormalVerificationGlobHardening(unittest.TestCase):
 class TestFormalVerificationFastPathHardening(unittest.TestCase):
     def test_earned_fast_path(self):
         res = _fv_fast()
-        self.assertEqual((res["diff_mode"], res["blackbox_layer_a_required"], res["blackbox_layer_b_required"],
+        self.assertEqual((res["diff_mode"], res["mechanical_checks_required"], res["exploratory_checks_required"],
                           res["fast_path_enabled"]), ("fast_path", True, False, True))
         self.assertEqual((res["active_rungs"], res["covered_pure_core_files"], res["uncovered_files"],
                           res["high_risk_files"]), (["architecture", "property_test"], ["validators.py"], [], []))
         self.assertEqual((res["diff_escalation_reasons"], res["blackbox_escalation_reasons"]), ([], []))
         default = fv.evaluate_verification_fast_path()
-        self.assertEqual((default["fast_path_enabled"], default["diff_mode"], default["blackbox_layer_b_required"]),
+        self.assertEqual((default["fast_path_enabled"], default["diff_mode"], default["exploratory_checks_required"]),
                          (False, "full", True))
         implicit = fv.evaluate_verification_fast_path(**{k: v for k, v in _fv_fast_inputs().items()
                                                          if k not in ("has_ui", "formal_specs_in_sync")})
@@ -343,7 +343,7 @@ class TestFormalVerificationFastPathHardening(unittest.TestCase):
                  ({"formal_specs_in_sync": 1}, ["formal_spec hooks are stale or unchecked"])]
         for over, reasons in cases:
             res = _fv_fast(**over)
-            self.assertEqual((res["diff_mode"], res["diff_escalation_reasons"], res["blackbox_layer_b_required"]),
+            self.assertEqual((res["diff_mode"], res["diff_escalation_reasons"], res["exploratory_checks_required"]),
                              ("full", reasons, True), over)
 
     def test_file_reasons(self):
@@ -405,29 +405,29 @@ class TestFormalVerificationFastPathHardening(unittest.TestCase):
         self.assertEqual((optional["diff_mode"], optional["active_rungs"]), ("fast_path", ["architecture",
                                                                                           "formal_spec"]))
 
-    def test_layer_a_and_blackbox_reasons(self):
+    def test_mechanical_checks_and_blackbox_reasons(self):
         cases: list[tuple[Any, list[str]]] = [
-            (None, ["Black-Box Layer A has not run"]), ([], ["Black-Box Layer A has not run"]),
-            ({"ran": True}, ["Black-Box Layer A did not run cleanly"]),
-            ({"ran": 1, "ok": True}, ["Black-Box Layer A did not run cleanly"]),
+            (None, ["Mechanical Checks have not run"]), ([], ["Mechanical Checks have not run"]),
+            ({"ran": True}, ["Mechanical Checks did not run cleanly"]),
+            ({"ran": 1, "ok": True}, ["Mechanical Checks did not run cleanly"]),
             ({"ran": True, "ok": True, "scripts_ok": 1, "detail": None, "x": False},
-             ["Black-Box Layer A sub-check(s) failed: detail, scripts_ok, x"]),
-            ({"ran": True, "ok": True, "repo_clean": 1}, ["Black-Box Layer A sub-check(s) failed: repo_clean"]),
+             ["Mechanical Checks sub-check(s) failed: detail, scripts_ok, x"]),
+            ({"ran": True, "ok": True, "repo_clean": 1}, ["Mechanical Checks sub-check(s) failed: repo_clean"]),
         ]
-        for layer_a, reasons in cases:
-            self.assertEqual(_fv_fast(layer_a_result=layer_a)["diff_escalation_reasons"], reasons, layer_a)
+        for mechanical_checks, reasons in cases:
+            self.assertEqual(_fv_fast(mechanical_checks_result=mechanical_checks)["diff_escalation_reasons"], reasons, mechanical_checks)
         for holdouts, reasons in (
                 (None, ["holdout scenarios were not checked"]),
                 ("x", ["holdout scenarios were not checked"]),
                 ({"name": "scenario-01"}, ["holdout scenarios were not checked"]),
                 (["x"], ["malformed holdout scenario entry"]),
                 ([{"name": "scenario-01"}, None], ["malformed holdout scenario entry"]),
-                ([{"executable": True}], ["1 holdout scenario(s) require Layer B"]),
+                ([{"executable": True}], ["1 holdout scenario(s) require Exploratory Checks"]),
                 ([{"executable": False}, {"executable": True}, {}],
-                 ["3 holdout scenario(s) require Layer B"]),
+                 ["3 holdout scenario(s) require Exploratory Checks"]),
                 ((), []), ([], [])):
             res = _fv_fast(holdout_scenarios=holdouts)
-            self.assertEqual((res["diff_mode"], res["blackbox_escalation_reasons"], res["blackbox_layer_b_required"]),
+            self.assertEqual((res["diff_mode"], res["blackbox_escalation_reasons"], res["exploratory_checks_required"]),
                              ("fast_path", reasons, bool(reasons)), holdouts)
 
 
@@ -2838,28 +2838,28 @@ if __name__ == "__main__":
 
 
 
-P3A_SHA = "a" * 40
-P3A_LAYER_A: dict[str, Any] = {
+MV_SHA = "a" * 40
+MV_MECHANICAL_CHECKS: dict[str, Any] = {
     "status": "pass", "ran": True, "ok": True, "harness_valid": True, "doctor_ok": True, "hooks_ok": True,
     "cqs_ok": True, "formal_specs_in_sync": True,
 }
-P3A_FORMAL: dict[str, Any] = {"status": "pass", "in_sync": True, "checked": True, "hook_count": 1,
+MV_FORMAL: dict[str, Any] = {"status": "pass", "in_sync": True, "checked": True, "hook_count": 1,
                               "stale_count": 0, "errors": []}
-P3A_GREEN_GATE: dict[str, Any] = {
-    "ok": True, "head_sha": P3A_SHA, "checks": {"passed": ["lint", "test"], "failed": [], "pending": []},
+MV_GREEN_GATE: dict[str, Any] = {
+    "ok": True, "head_sha": MV_SHA, "checks": {"passed": ["lint", "test"], "failed": [], "pending": []},
     "head_rollup_state": "SUCCESS", "approval_gates": [], "review_automation_running": False,
 }
 
 
-def _p3a_skipped_ci() -> dict[str, Any]:
+def _mv_skipped_ci() -> dict[str, Any]:
     return fv.evaluate_ci_pre_gate(policy="auto", rigor="standard", target_mode="pr")
 
 
-def _p3a_receipt(**over: Any) -> dict[str, Any]:
+def _mv_receipt(**over: Any) -> dict[str, Any]:
     kwargs: dict[str, Any] = {
-        "target_mode": "pr", "repo": "acme/sample", "head_sha": P3A_SHA.upper(), "pr_number": 7,
-        "base_branch": "main", "base_ref": "origin/main", "harness_present": True, "local_layer_a": P3A_LAYER_A,
-        "formal_spec": P3A_FORMAL, "ci_gate": _p3a_skipped_ci(),
+        "target_mode": "pr", "repo": "acme/sample", "head_sha": MV_SHA.upper(), "pr_number": 7,
+        "base_branch": "main", "base_ref": "origin/main", "harness_present": True, "mechanical_checks": MV_MECHANICAL_CHECKS,
+        "formal_spec": MV_FORMAL, "ci_gate": _mv_skipped_ci(),
         "gate_loosening": {"checked": True, "loosened": False, "findings": []},
         "required_hooks": [{"name": "arch", "kind": "architecture", "optional": False, "extra": 1},
                            {"name": "props", "kind": "property_test", "optional": False}],
@@ -2869,10 +2869,10 @@ def _p3a_receipt(**over: Any) -> dict[str, Any]:
         "changed_files": ["validators.py"], "pure_core_globs": ["validators.py"], "has_ui": False,
     }
     kwargs.update(over)
-    return fv.build_deterministic_verify_evidence(**kwargs)
+    return fv.build_mechanical_verify_evidence(**kwargs)
 
 
-class TestPhase3aCiPreGateHardening(unittest.TestCase):
+class TestMechanicalVerifyCiPreGateHardening(unittest.TestCase):
     def test_full_sha_and_choice(self):
         self.assertEqual(fv._full_sha(" " + "AB" * 20 + " "), "ab" * 20)
         self.assertEqual(fv._full_sha("c" * 64), "c" * 64)
@@ -2901,41 +2901,41 @@ class TestPhase3aCiPreGateHardening(unittest.TestCase):
         self.assertEqual(fv._check_list({}, "failed"), [])
         self.assertIsNone(fv._check_list({"failed": "a"}, "failed"))
         self.assertIsNone(fv._check_list(None, "failed"))
-        self.assertEqual(fv._ci_counts(P3A_GREEN_GATE), {"checks_passed": 2, "checks_failed": 0, "checks_pending": 0})
+        self.assertEqual(fv._ci_counts(MV_GREEN_GATE), {"checks_passed": 2, "checks_failed": 0, "checks_pending": 0})
         self.assertEqual(fv._ci_counts({"checks": {"passed": "x", "failed": [1], "pending": [1, 2]}}),
                          {"checks_passed": 0, "checks_failed": 1, "checks_pending": 2})
         self.assertEqual(fv._ci_counts(None), {"checks_passed": 0, "checks_failed": 0, "checks_pending": 0})
 
     def test_head_reasons(self):
-        self.assertEqual(fv._ci_head_reasons(P3A_GREEN_GATE, P3A_SHA.upper()), [])
-        self.assertEqual(fv._ci_head_reasons(P3A_GREEN_GATE, None), [])
-        self.assertEqual(fv._ci_head_reasons({**P3A_GREEN_GATE, "ok": 1}, None),
+        self.assertEqual(fv._ci_head_reasons(MV_GREEN_GATE, MV_SHA.upper()), [])
+        self.assertEqual(fv._ci_head_reasons(MV_GREEN_GATE, None), [])
+        self.assertEqual(fv._ci_head_reasons({**MV_GREEN_GATE, "ok": 1}, None),
                          ["the PR gate query did not succeed"])
-        self.assertEqual(fv._ci_head_reasons({**P3A_GREEN_GATE, "head_sha": "abc"}, P3A_SHA),
+        self.assertEqual(fv._ci_head_reasons({**MV_GREEN_GATE, "head_sha": "abc"}, MV_SHA),
                          ["the PR gate reported no full head SHA"])
-        self.assertEqual(fv._ci_head_reasons(P3A_GREEN_GATE, "b" * 40),
+        self.assertEqual(fv._ci_head_reasons(MV_GREEN_GATE, "b" * 40),
                          ["the PR head SHA does not match the expected head_sha"])
-        self.assertEqual(fv._ci_head_reasons({**P3A_GREEN_GATE, "contexts_truncated": True}, None),
+        self.assertEqual(fv._ci_head_reasons({**MV_GREEN_GATE, "contexts_truncated": True}, None),
                          ["CI check contexts were truncated; remote CI state is incomplete"])
 
     def test_gate_reasons(self):
         self.assertEqual(fv._ci_gate_reasons(None, None), (["remote CI state is unavailable (no PR gate result)"], []))
-        self.assertEqual(fv._ci_gate_reasons(P3A_GREEN_GATE, None), ([], []))
-        self.assertEqual(fv._ci_gate_reasons({**P3A_GREEN_GATE, "checks": {"failed": "x"}}, None),
+        self.assertEqual(fv._ci_gate_reasons(MV_GREEN_GATE, None), ([], []))
+        self.assertEqual(fv._ci_gate_reasons({**MV_GREEN_GATE, "checks": {"failed": "x"}}, None),
                          (["malformed PR gate checks (failed/pending must be lists)"], []))
-        self.assertEqual(fv._ci_gate_reasons({**P3A_GREEN_GATE, "checks": {"pending": None}}, None),
+        self.assertEqual(fv._ci_gate_reasons({**MV_GREEN_GATE, "checks": {"pending": None}}, None),
                          (["malformed PR gate checks (failed/pending must be lists)"], []))
-        failing = {**P3A_GREEN_GATE, "checks": {"failed": ["a", "b"], "pending": ["c"]},
+        failing = {**MV_GREEN_GATE, "checks": {"failed": ["a", "b"], "pending": ["c"]},
                    "head_rollup_state": "failure", "review_automation_running": True}
         self.assertEqual(fv._ci_gate_reasons(failing, None),
                          (["2 failed CI check(s): a, b", "head statusCheckRollup is FAILURE"],
                           ["1 pending CI check(s): c", "review automation is still running"]))
         for state in ("ERROR", "FAILURE"):
-            self.assertEqual(fv._ci_gate_reasons({**P3A_GREEN_GATE, "head_rollup_state": state}, None),
+            self.assertEqual(fv._ci_gate_reasons({**MV_GREEN_GATE, "head_rollup_state": state}, None),
                              ([f"head statusCheckRollup is {state}"], []))
-        self.assertEqual(fv._ci_gate_reasons({**P3A_GREEN_GATE, "head_rollup_state": "PENDING"}, None),
+        self.assertEqual(fv._ci_gate_reasons({**MV_GREEN_GATE, "head_rollup_state": "PENDING"}, None),
                          ([], ["head statusCheckRollup is PENDING"]))
-        approval = {**P3A_GREEN_GATE, "approval_gates": ["review"]}
+        approval = {**MV_GREEN_GATE, "approval_gates": ["review"]}
         for state in ("FAILURE", "PENDING"):
             self.assertEqual(fv._ci_gate_reasons({**approval, "head_rollup_state": state}, None), ([], []))
         truncated = {**approval, "head_rollup_state": "FAILURE", "contexts_truncated": True}
@@ -2950,18 +2950,18 @@ class TestPhase3aCiPreGateHardening(unittest.TestCase):
                          (["1 failed CI check(s): x", "head statusCheckRollup is ERROR"], []))
 
     def test_evaluate(self):
-        self.assertEqual(_p3a_skipped_ci(), {"policy": "auto", "required": False, "status": "skipped", "ok": True,
+        self.assertEqual(_mv_skipped_ci(), {"policy": "auto", "required": False, "status": "skipped", "ok": True,
                                              "checks_passed": 0, "checks_failed": 0, "checks_pending": 0,
                                              "reasons": []})
         green = fv.evaluate_ci_pre_gate(policy="always", rigor="standard", target_mode="pr",
-                                        pr_gate_result=P3A_GREEN_GATE, expected_head_sha=P3A_SHA)
+                                        pr_gate_result=MV_GREEN_GATE, expected_head_sha=MV_SHA)
         self.assertEqual((green["status"], green["ok"], green["required"], green["checks_passed"]),
                          ("pass", True, True, 2))
         pending = fv.evaluate_ci_pre_gate(policy="auto", rigor="high", target_mode="pr",
-                                          pr_gate_result={**P3A_GREEN_GATE, "review_automation_running": True})
+                                          pr_gate_result={**MV_GREEN_GATE, "review_automation_running": True})
         self.assertEqual((pending["status"], pending["ok"], pending["reasons"]),
                          ("pending", False, ["review automation is still running"]))
-        both = {**P3A_GREEN_GATE, "checks": {"failed": ["f"], "pending": ["p"]}}
+        both = {**MV_GREEN_GATE, "checks": {"failed": ["f"], "pending": ["p"]}}
         failed = fv.evaluate_ci_pre_gate(policy="always", rigor="high", target_mode="pr", pr_gate_result=both)
         self.assertEqual((failed["status"], failed["ok"], failed["reasons"]),
                          ("fail", False, ["1 failed CI check(s): f", "1 pending CI check(s): p"]))
@@ -2970,7 +2970,7 @@ class TestPhase3aCiPreGateHardening(unittest.TestCase):
                          ("skipped", True, [], 1))
 
 
-class TestPhase3aNormalizationHardening(unittest.TestCase):
+class TestMechanicalVerifyNormalizationHardening(unittest.TestCase):
     def test_scalar_helpers(self):
         self.assertIs(fv._strict_bool(True), True)
         for bad in (1, "true", None, False):
@@ -2987,37 +2987,37 @@ class TestPhase3aNormalizationHardening(unittest.TestCase):
         for bad in ("", "  ", "a\x00b", "a\nb", None, 3):
             self.assertFalse(fv._clean_str(bad), repr(bad))
 
-    def test_layer_a_projection(self):
-        self.assertEqual(fv._norm_local_layer_a(P3A_LAYER_A), {**P3A_LAYER_A, "failed_sub_checks": []})
-        self.assertEqual(fv._norm_local_layer_a(None),
-                         {"status": "fail", **{k: False for k in fv.LOCAL_LAYER_A_FLAGS}, "failed_sub_checks": []})
-        self.assertEqual(fv.LOCAL_LAYER_A_FLAGS, ("ran", "ok", "harness_valid", "doctor_ok", "hooks_ok", "cqs_ok",
+    def test_mechanical_checks_projection(self):
+        self.assertEqual(fv._norm_mechanical_checks(MV_MECHANICAL_CHECKS), {**MV_MECHANICAL_CHECKS, "failed_sub_checks": []})
+        self.assertEqual(fv._norm_mechanical_checks(None),
+                         {"status": "fail", **{k: False for k in fv.MECHANICAL_CHECKS_FLAGS}, "failed_sub_checks": []})
+        self.assertEqual(fv.MECHANICAL_CHECKS_FLAGS, ("ran", "ok", "harness_valid", "doctor_ok", "hooks_ok", "cqs_ok",
                                                   "formal_specs_in_sync"))
-        raw = {**P3A_LAYER_A, "status": "bogus", "custom_ok": 0, "hooks_ok": 1, "scripts_run": -2}
-        out = fv._norm_local_layer_a(raw)
+        raw = {**MV_MECHANICAL_CHECKS, "status": "bogus", "custom_ok": 0, "hooks_ok": 1, "scripts_run": -2}
+        out = fv._norm_mechanical_checks(raw)
         self.assertEqual((out["status"], out["hooks_ok"], out["failed_sub_checks"]), ("fail", False, ["custom_ok"]))
         self.assertNotIn("scripts_run", out)
-        legacy = fv._norm_local_layer_a({**P3A_LAYER_A, "scripts_ok": False, "repo_clean": None, "scripts_run": 2})
+        legacy = fv._norm_mechanical_checks({**MV_MECHANICAL_CHECKS, "scripts_ok": False, "repo_clean": None, "scripts_run": 2})
         self.assertEqual((legacy["status"], legacy["failed_sub_checks"]), ("fail", ["repo_clean", "scripts_ok"]))
-        self.assertEqual(set(legacy), {"status", *fv.LOCAL_LAYER_A_FLAGS, "failed_sub_checks"})
-        clean = fv._norm_local_layer_a({**P3A_LAYER_A, "scripts_ok": True, "repo_clean": True})
+        self.assertEqual(set(legacy), {"status", *fv.MECHANICAL_CHECKS_FLAGS, "failed_sub_checks"})
+        clean = fv._norm_mechanical_checks({**MV_MECHANICAL_CHECKS, "scripts_ok": True, "repo_clean": True})
         self.assertEqual((clean["status"], clean["failed_sub_checks"]), ("pass", []))
-        self.assertEqual(fv._norm_local_layer_a({**P3A_LAYER_A, "status": "bogus"})["status"], "pass")
-        self.assertEqual(fv._norm_local_layer_a({**P3A_LAYER_A, "status": "skipped"})["status"], "skipped")
-        self.assertEqual(fv._norm_local_layer_a({**P3A_LAYER_A, "status": "pass", "x_ok": None})["status"], "fail")
+        self.assertEqual(fv._norm_mechanical_checks({**MV_MECHANICAL_CHECKS, "status": "bogus"})["status"], "pass")
+        self.assertEqual(fv._norm_mechanical_checks({**MV_MECHANICAL_CHECKS, "status": "skipped"})["status"], "skipped")
+        self.assertEqual(fv._norm_mechanical_checks({**MV_MECHANICAL_CHECKS, "status": "pass", "x_ok": None})["status"], "fail")
 
     def test_other_projections(self):
         self.assertEqual(fv._norm_formal_spec(None), {"status": "skipped", "in_sync": False, "checked": False,
                                                       "hook_count": 0, "stale_count": 0, "errors": []})
         self.assertEqual(fv._norm_formal_spec({"errors": ("e",), "hook_count": 2})["status"], "fail")
-        self.assertEqual(fv._norm_formal_spec({**P3A_FORMAL, "errors": ["e"]}), {**P3A_FORMAL, "errors": ["e"]})
+        self.assertEqual(fv._norm_formal_spec({**MV_FORMAL, "errors": ["e"]}), {**MV_FORMAL, "errors": ["e"]})
         with self.assertRaisesRegex(ValueError, "ci_gate must be"):
             fv._norm_ci_gate(None)
         self.assertEqual(fv._norm_ci_gate({"policy": "bogus", "required": 1, "ok": True, "checks_failed": 2,
                                            "reasons": ("r",)}),
                          {"policy": None, "required": False, "status": "fail", "ok": True, "checks_passed": 0,
                           "checks_failed": 2, "checks_pending": 0, "reasons": ["r"]})
-        self.assertEqual(fv._norm_ci_gate(_p3a_skipped_ci())["policy"], "auto")
+        self.assertEqual(fv._norm_ci_gate(_mv_skipped_ci())["policy"], "auto")
         self.assertEqual(fv._norm_ci_gate({"policy": 3})["policy"], None)
         self.assertEqual(fv._norm_gate_loosening(None), {"checked": False, "loosened": False, "findings": []})
         self.assertEqual(fv._norm_gate_loosening({"checked": True, "loosened": "no", "findings": ("f",)}),
@@ -3050,7 +3050,7 @@ class TestPhase3aNormalizationHardening(unittest.TestCase):
                 fv._receipt_identity(*args)
 
 
-class TestPhase3aReasonsHardening(unittest.TestCase):
+class TestMechanicalVerifyReasonsHardening(unittest.TestCase):
     def test_sub_status_and_formal(self):
         self.assertEqual(fv._sub_status_reasons({"status": "pass"}, "x"), ([], []))
         self.assertEqual(fv._sub_status_reasons({"status": "skipped"}, "x"), ([], []))
@@ -3061,42 +3061,42 @@ class TestPhase3aReasonsHardening(unittest.TestCase):
                          (["formal spec passed without in_sync evidence"], []))
         self.assertEqual(fv._formal_reasons({"status": "skipped"}), ([], []))
 
-    def test_layer_a_reasons(self):
-        self.assertEqual(fv._local_layer_a_reasons(P3A_LAYER_A, True), [])
-        self.assertEqual(fv._local_layer_a_flag_failures({"scripts_ok": True, "repo_clean": True, "x_ok": 0}, False),
+    def test_mechanical_checks_reasons(self):
+        self.assertEqual(fv._mechanical_checks_receipt_reasons(MV_MECHANICAL_CHECKS, True), [])
+        self.assertEqual(fv._mechanical_checks_flag_failures({"scripts_ok": True, "repo_clean": True, "x_ok": 0}, False),
                          set())
-        self.assertEqual(fv._local_layer_a_flag_failures({}, False), set())
-        self.assertEqual(fv._local_layer_a_flag_failures({"ok": None, "ran": False}, False), set())
-        self.assertEqual(fv._local_layer_a_flag_failures({"ok": False}, False), {"ok"})
-        self.assertEqual(fv._local_layer_a_flag_failures({"scripts_ok": 1, "repo_clean": None}, False),
+        self.assertEqual(fv._mechanical_checks_flag_failures({}, False), set())
+        self.assertEqual(fv._mechanical_checks_flag_failures({"ok": None, "ran": False}, False), set())
+        self.assertEqual(fv._mechanical_checks_flag_failures({"ok": False}, False), {"ok"})
+        self.assertEqual(fv._mechanical_checks_flag_failures({"scripts_ok": 1, "repo_clean": None}, False),
                          {"scripts_ok", "repo_clean"})
-        self.assertEqual(fv._local_layer_a_flag_failures({"scripts_ok": False, "ok": False}, "yes"),
+        self.assertEqual(fv._mechanical_checks_flag_failures({"scripts_ok": False, "ok": False}, "yes"),
                          {"scripts_ok", "ok"})
-        self.assertEqual(fv._local_layer_a_flag_failures({**P3A_LAYER_A, "x_ok": 0}, True), {"x_ok"})
-        self.assertEqual(fv._local_layer_a_flag_failures({**P3A_LAYER_A, "repo_clean": 0}, True), {"repo_clean"})
-        self.assertEqual(fv._local_layer_a_flag_failures({"ok": True}, True),
+        self.assertEqual(fv._mechanical_checks_flag_failures({**MV_MECHANICAL_CHECKS, "x_ok": 0}, True), {"x_ok"})
+        self.assertEqual(fv._mechanical_checks_flag_failures({**MV_MECHANICAL_CHECKS, "repo_clean": 0}, True), {"repo_clean"})
+        self.assertEqual(fv._mechanical_checks_flag_failures({"ok": True}, True),
                          {"ran", "harness_valid", "doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync"})
-        self.assertEqual(fv._local_layer_a_reasons({"status": "fail", "ok": True}, None),
-                         ["local Layer A status is 'fail'", "harness_present must be a boolean"])
-        self.assertEqual(fv._local_layer_a_reasons({**P3A_LAYER_A, "status": "skipped"}, True),
-                         ["local Layer A was skipped on a harnessed repository"])
-        self.assertEqual(fv._local_layer_a_reasons({"status": "skipped", "ran": False, "ok": True}, False), [])
-        self.assertEqual(fv._local_layer_a_reasons({"status": "skipped", "ok": True, "repo_clean": False}, False),
-                         ["local Layer A sub-check(s) failed: repo_clean"])
-        self.assertEqual(fv._local_layer_a_reasons({**P3A_LAYER_A, "hooks_ok": False, "cqs_ok": None}, True),
-                         ["local Layer A sub-check(s) failed: cqs_ok, hooks_ok"])
+        self.assertEqual(fv._mechanical_checks_receipt_reasons({"status": "fail", "ok": True}, None),
+                         ["local Mechanical Checks status is 'fail'", "harness_present must be a boolean"])
+        self.assertEqual(fv._mechanical_checks_receipt_reasons({**MV_MECHANICAL_CHECKS, "status": "skipped"}, True),
+                         ["local Mechanical Checks were skipped on a harnessed repository"])
+        self.assertEqual(fv._mechanical_checks_receipt_reasons({"status": "skipped", "ran": False, "ok": True}, False), [])
+        self.assertEqual(fv._mechanical_checks_receipt_reasons({"status": "skipped", "ok": True, "repo_clean": False}, False),
+                         ["local Mechanical Checks sub-check(s) failed: repo_clean"])
+        self.assertEqual(fv._mechanical_checks_receipt_reasons({**MV_MECHANICAL_CHECKS, "hooks_ok": False, "cqs_ok": None}, True),
+                         ["local Mechanical Checks sub-check(s) failed: cqs_ok, hooks_ok"])
 
     def test_failed_sub_checks(self):
         self.assertEqual(fv._failed_sub_checks_reasons({}), [])
         self.assertEqual(fv._failed_sub_checks_reasons({"failed_sub_checks": []}), [])
         self.assertEqual(fv._failed_sub_checks_reasons({"failed_sub_checks": None}),
-                         ["local Layer A failed_sub_checks must be a list"])
+                         ["local Mechanical Checks failed_sub_checks must be a list"])
         self.assertEqual(fv._failed_sub_checks_reasons({"failed_sub_checks": ("a",)}),
-                         ["local Layer A failed_sub_checks must be a list"])
+                         ["local Mechanical Checks failed_sub_checks must be a list"])
         self.assertEqual(fv._failed_sub_checks_reasons({"failed_sub_checks": ["a", "b"]}),
-                         ["2 other local Layer A sub-check(s) failed"])
-        self.assertEqual(fv._local_layer_a_reasons({**P3A_LAYER_A, "failed_sub_checks": ["a"]}, True),
-                         ["1 other local Layer A sub-check(s) failed"])
+                         ["2 other local Mechanical Checks sub-check(s) failed"])
+        self.assertEqual(fv._mechanical_checks_receipt_reasons({**MV_MECHANICAL_CHECKS, "failed_sub_checks": ["a"]}, True),
+                         ["1 other local Mechanical Checks sub-check(s) failed"])
 
     def test_error_lists(self):
         self.assertEqual(fv._error_list_reasons({"public_errors": []}), [])
@@ -3108,20 +3108,20 @@ class TestPhase3aReasonsHardening(unittest.TestCase):
                          ["2 public_errors", "scenario_symptom_errors must be a list"])
 
     def test_blocking_reasons(self):
-        receipt = _p3a_receipt()
-        self.assertEqual(fv.phase_3a_blocking_reasons(receipt), ([], []))
-        pending_ci = {**receipt, "ci_gate": {"status": "pending", "ok": False}, "local_layer_a": {}}
-        self.assertEqual(fv.phase_3a_blocking_reasons(pending_ci), ([], ["remote CI pre-gate is pending"]))
-        not_ok = {**receipt, "ci_gate": {"status": "pass", "ok": 1}, "local_layer_a": {}}
-        self.assertEqual(fv.phase_3a_blocking_reasons(not_ok), (["remote CI pre-gate is not ok"], []))
+        receipt = _mv_receipt()
+        self.assertEqual(fv.mechanical_verify_blocking_reasons(receipt), ([], []))
+        pending_ci = {**receipt, "ci_gate": {"status": "pending", "ok": False}, "mechanical_checks": {}}
+        self.assertEqual(fv.mechanical_verify_blocking_reasons(pending_ci), ([], ["remote CI pre-gate is pending"]))
+        not_ok = {**receipt, "ci_gate": {"status": "pass", "ok": 1}, "mechanical_checks": {}}
+        self.assertEqual(fv.mechanical_verify_blocking_reasons(not_ok), (["remote CI pre-gate is not ok"], []))
         failed_ci = {**receipt, "ci_gate": {"status": "fail", "ok": False}}
-        self.assertEqual(fv.phase_3a_blocking_reasons(failed_ci), (["remote CI pre-gate status is 'fail'"], []))
+        self.assertEqual(fv.mechanical_verify_blocking_reasons(failed_ci), (["remote CI pre-gate status is 'fail'"], []))
         loose = {**receipt, "gate_loosening": {"loosened": None}, "formal_spec": {"status": "pending"},
                  "public_errors": ["e"]}
-        self.assertEqual(fv.phase_3a_blocking_reasons(loose),
+        self.assertEqual(fv.mechanical_verify_blocking_reasons(loose),
                          (["gate loosening detected against the base ref", "1 public_errors"],
                           ["formal spec is pending"]))
-        self.assertEqual(fv.phase_3a_blocking_reasons({**receipt, "gate_loosening": None})[0],
+        self.assertEqual(fv.mechanical_verify_blocking_reasons({**receipt, "gate_loosening": None})[0],
                          ["gate loosening detected against the base ref"])
 
     def test_barrier_clean(self):
@@ -3132,11 +3132,11 @@ class TestPhase3aReasonsHardening(unittest.TestCase):
         self.assertFalse(fv._barrier_clean({"a": "\uff48\uff4f\uff4c\uff44\uff4f\uff55\uff54/x"}))
 
 
-class TestPhase3aReceiptHardening(unittest.TestCase):
+class TestMechanicalVerifyReceiptHardening(unittest.TestCase):
     def test_build_shape(self):
-        r = _p3a_receipt()
+        r = _mv_receipt()
         self.assertEqual((r["schema_version"], r["status"], r["ok"], r["head_sha"], r["pr_number"]),
-                         (1, "pass", True, P3A_SHA, 7))
+                         (1, "pass", True, MV_SHA, 7))
         self.assertEqual(r["required_hooks"], [{"name": "arch", "kind": "architecture", "optional": False},
                                                {"name": "props", "kind": "property_test", "optional": False}])
         self.assertEqual(r["hook_results"], [{"name": "arch", "kind": "architecture", "ok": True},
@@ -3147,19 +3147,19 @@ class TestPhase3aReceiptHardening(unittest.TestCase):
                          (["validators.py"], ["validators.py"], False, True))
         self.assertEqual(r["public_errors"], [])
         self.assertNotIn("scenario_symptom_errors", r)
-        odd = _p3a_receipt(changed_files="x", has_ui=1, harness_present=1, public_errors=("e",))
+        odd = _mv_receipt(changed_files="x", has_ui=1, harness_present=1, public_errors=("e",))
         self.assertEqual((odd["changed_files"], odd["has_ui"], odd["harness_present"], odd["public_errors"],
                           odd["status"], odd["ok"]),
                          ([], None, False, ["e"], "fail", False))
-        default = fv.build_deterministic_verify_evidence(target_mode="pr", repo="o/r", head_sha=P3A_SHA, pr_number=1,
-                                                         ci_gate=_p3a_skipped_ci())
+        default = fv.build_mechanical_verify_evidence(target_mode="pr", repo="o/r", head_sha=MV_SHA, pr_number=1,
+                                                         ci_gate=_mv_skipped_ci())
         self.assertEqual((default["harness_present"], default["status"], default["has_ui"]), (False, "fail", None))
-        pending = _p3a_receipt(formal_spec={"status": "pending"})
+        pending = _mv_receipt(formal_spec={"status": "pending"})
         self.assertEqual((pending["status"], pending["ok"]), ("pending", False))
-        self.assertEqual(_p3a_receipt(changed_files=("a.py",))["changed_files"], ["a.py"])
+        self.assertEqual(_mv_receipt(changed_files=("a.py",))["changed_files"], ["a.py"])
 
     def test_target_errors(self):
-        r = _p3a_receipt()
+        r = _mv_receipt()
         self.assertEqual(fv._receipt_target_errors(r, "pr", 7, None, None), [])
         self.assertEqual(fv._receipt_target_errors(r, "pr", 7, None, "main"), [])
         self.assertEqual(fv._receipt_target_errors(r, "local", None, "x", None),
@@ -3180,7 +3180,7 @@ class TestPhase3aReceiptHardening(unittest.TestCase):
                          ["receipt branch ' ' does not match ' '"])
 
     def test_ci_errors(self):
-        r = _p3a_receipt()
+        r = _mv_receipt()
         self.assertEqual(fv._receipt_ci_errors(r, False), [])
         self.assertEqual(fv._receipt_ci_errors(r, True),
                          ["remote CI pre-gate must pass on this head; the receipt's CI status is 'skipped'"])
@@ -3188,33 +3188,33 @@ class TestPhase3aReceiptHardening(unittest.TestCase):
         self.assertEqual(len(fv._receipt_ci_errors({"ci_gate": {"status": "pass", "ok": 1}}, True)), 1)
 
     def test_validate(self):
-        r = _p3a_receipt()
-        kw: dict[str, Any] = {"target_mode": "pr", "head_sha": P3A_SHA.upper(), "pr_number": 7}
-        self.assertEqual(fv.validate_deterministic_verify_receipt(r, **kw), (True, []))
-        self.assertEqual(fv.validate_deterministic_verify_receipt([], **kw), (False, ["receipt must be an object"]))
-        self.assertEqual(fv.validate_deterministic_verify_receipt({**r, "schema_version": True}, **kw),
+        r = _mv_receipt()
+        kw: dict[str, Any] = {"target_mode": "pr", "head_sha": MV_SHA.upper(), "pr_number": 7}
+        self.assertEqual(fv.validate_mechanical_verify_receipt(r, **kw), (True, []))
+        self.assertEqual(fv.validate_mechanical_verify_receipt([], **kw), (False, ["receipt must be an object"]))
+        self.assertEqual(fv.validate_mechanical_verify_receipt({**r, "schema_version": True}, **kw),
                          (False, ["receipt schema_version must be 1"]))
-        self.assertEqual(fv.validate_deterministic_verify_receipt({**r, "schema_version": 2}, **kw),
+        self.assertEqual(fv.validate_mechanical_verify_receipt({**r, "schema_version": 2}, **kw),
                          (False, ["receipt schema_version must be 1"]))
-        self.assertEqual(fv.validate_deterministic_verify_receipt(r, **{**kw, "head_sha": "b" * 40}),
+        self.assertEqual(fv.validate_mechanical_verify_receipt(r, **{**kw, "head_sha": "b" * 40}),
                          (False, ["receipt head_sha does not match the target head_sha"]))
-        self.assertEqual(fv.validate_deterministic_verify_receipt(r, **{**kw, "head_sha": "abc"}),
+        self.assertEqual(fv.validate_mechanical_verify_receipt(r, **{**kw, "head_sha": "abc"}),
                          (False, ["receipt head_sha does not match the target head_sha"]))
-        self.assertEqual(fv.validate_deterministic_verify_receipt({**r, "ok": 1}, **kw),
+        self.assertEqual(fv.validate_mechanical_verify_receipt({**r, "ok": 1}, **kw),
                          (False, ["receipt status is 'pass', not a passing gate"]))
-        self.assertEqual(fv.validate_deterministic_verify_receipt({**r, "status": "fail"}, **kw),
+        self.assertEqual(fv.validate_mechanical_verify_receipt({**r, "status": "fail"}, **kw),
                          (False, ["receipt status is 'fail', not a passing gate"]))
-        self.assertEqual(fv.validate_deterministic_verify_receipt(r, **kw, require_ci_pass=True)[0], False)
-        self.assertEqual(fv.validate_deterministic_verify_receipt(r, **kw, require_ci_pass=1), (True, []))
-        self.assertEqual(fv.validate_deterministic_verify_receipt({**r, "note": "holdout/a.py"}, **kw),
+        self.assertEqual(fv.validate_mechanical_verify_receipt(r, **kw, require_ci_pass=True)[0], False)
+        self.assertEqual(fv.validate_mechanical_verify_receipt(r, **kw, require_ci_pass=1), (True, []))
+        self.assertEqual(fv.validate_mechanical_verify_receipt({**r, "note": "holdout/a.py"}, **kw),
                          (False, ["receipt is not barrier-safe (hidden-scenario reference or unserializable value)"]))
-        ok, errors = fv.validate_deterministic_verify_receipt({**r, "public_errors": ["x"]}, **kw)
+        ok, errors = fv.validate_mechanical_verify_receipt({**r, "public_errors": ["x"]}, **kw)
         self.assertEqual((ok, errors), (False, ["1 public_errors"]))
-        ok, errors = fv.validate_deterministic_verify_receipt({**r, "formal_spec": {"status": "pending"}}, **kw)
+        ok, errors = fv.validate_mechanical_verify_receipt({**r, "formal_spec": {"status": "pending"}}, **kw)
         self.assertEqual((ok, errors), (False, ["formal spec is pending"]))
 
     def test_derive_fast_path(self):
-        r = _p3a_receipt()
+        r = _mv_receipt()
 
         def mode(receipt: Any, **kw: Any) -> tuple[bool, str]:
             out = fv.derive_fast_path_from_receipt(receipt, **{"rigor": "standard", **kw})
@@ -3227,7 +3227,7 @@ class TestPhase3aReceiptHardening(unittest.TestCase):
                     {**r, "formal_spec": {"status": "pending"}})
         for receipt in disabled:
             self.assertEqual(mode(receipt), (False, "full"))
-        escalated = ({**r, "has_ui": None}, {**r, "has_ui": True}, {**r, "local_layer_a": None},
+        escalated = ({**r, "has_ui": None}, {**r, "has_ui": True}, {**r, "mechanical_checks": None},
                      {**r, "pure_core_globs": None}, {**r, "required_hooks": None}, {**r, "hook_results": None},
                      {**r, "formal_spec": {"status": "skipped", "in_sync": False}},
                      {**r, "changed_files": ["other.py"]})
@@ -3249,7 +3249,7 @@ class TestTraceValueDepthHardening(unittest.TestCase):
 
 
 
-class TestPhase3aTimingHardening(unittest.TestCase):
+class TestMechanicalVerifyTimingHardening(unittest.TestCase):
     def test_with_duration_keeps_only_valid_durations(self):
         self.assertEqual(fv._with_duration({"a": 1}, {"duration_s": 2}), {"a": 1, "duration_s": 2.0})
         self.assertEqual(fv._with_duration({"a": 1}, {"duration_s": 0}), {"a": 1, "duration_s": 0.0})
@@ -3276,14 +3276,14 @@ class TestPhase3aTimingHardening(unittest.TestCase):
         self.assertFalse(fv._bad_timing([("duration_s", -1)], "duration_s", fv._duration_or_none))
 
     def test_timing_errors(self):
-        r = _p3a_receipt()
+        r = _mv_receipt()
         self.assertEqual(fv._timing_errors(r), [])
-        self.assertEqual(fv._timing_errors({**r, "duration_s": -1}),
-                         ["receipt duration_s must be a finite non-negative number"])
-        self.assertEqual(fv._timing_errors({**r, "ci_gate": {"duration_s": "1"}}),
-                         ["ci_gate duration_s must be a finite non-negative number"])
-        self.assertEqual(fv._timing_errors({**r, "local_layer_a": {"duration_s": True}, "formal_spec": "x"}),
-                         ["local_layer_a duration_s must be a finite non-negative number"])
+        self.assertEqual(fv._timing_errors({**r, "duration_s": -1, "ci_gate": {"duration_s": "1"}}), [
+            "receipt duration_s must be a finite non-negative number", "ci_gate duration_s must be a finite non-negative number"])
+        legacy = {**{k: v for k, v in r.items() if k != "mechanical_checks"}, "local_layer_a": {"duration_s": -1}}
+        self.assertEqual(fv._timing_errors(legacy), ["local_layer_a duration_s must be a finite non-negative number"])
+        self.assertEqual(fv._timing_errors({**r, "mechanical_checks": {"duration_s": True}, "formal_spec": "x"}),
+                         ["mechanical_checks duration_s must be a finite non-negative number"])
         hooks = [{"name": "a", "ok": True, "duration_s": 1.0, "timeout_s": 1},
                  {"name": "b", "ok": True, "duration_s": -2, "timeout_s": 0}, "junk"]
         self.assertEqual(fv._timing_errors({**r, "hook_results": hooks}),
@@ -3293,16 +3293,16 @@ class TestPhase3aTimingHardening(unittest.TestCase):
         self.assertEqual(fv._timing_errors({**r, "ci_gate": {"timeout_s": 0}}), [])
 
     def test_build_and_validate_timings(self):
-        r = _p3a_receipt(duration_s=1.5)
+        r = _mv_receipt(duration_s=1.5)
         self.assertEqual(r["duration_s"], 1.5)
-        self.assertNotIn("duration_s", _p3a_receipt())
-        self.assertNotIn("duration_s", _p3a_receipt(duration_s=float("nan")))
-        kw = {"target_mode": "pr", "head_sha": P3A_SHA, "pr_number": 7}
-        self.assertTrue(fv.validate_deterministic_verify_receipt(r, **kw)[0])
-        ok, errors = fv.validate_deterministic_verify_receipt({**r, "duration_s": -1}, **kw)
+        self.assertNotIn("duration_s", _mv_receipt())
+        self.assertNotIn("duration_s", _mv_receipt(duration_s=float("nan")))
+        kw = {"target_mode": "pr", "head_sha": MV_SHA, "pr_number": 7}
+        self.assertTrue(fv.validate_mechanical_verify_receipt(r, **kw)[0])
+        ok, errors = fv.validate_mechanical_verify_receipt({**r, "duration_s": -1}, **kw)
         self.assertEqual((ok, errors), (False, ["receipt duration_s must be a finite non-negative number"]))
-        self.assertNotIn("duration_s", _p3a_receipt(duration_s=10 ** 400))
-        ok, errors = fv.validate_deterministic_verify_receipt({**r, "duration_s": 10 ** 400}, **kw)
+        self.assertNotIn("duration_s", _mv_receipt(duration_s=10 ** 400))
+        ok, errors = fv.validate_mechanical_verify_receipt({**r, "duration_s": 10 ** 400}, **kw)
         self.assertEqual((ok, errors), (False, ["receipt duration_s must be a finite non-negative number"]))
 
     def test_optional_hook_results(self):
@@ -3315,25 +3315,25 @@ class TestPhase3aTimingHardening(unittest.TestCase):
         for bad in ({}, "ab", None, [{"name": "a"}], [{"name": "a", "ok": True}, 3]):
             self.assertEqual(fv._optional_hook_errors({"optional_hook_results": bad}), msg, bad)
         good = {"name": "lint", "kind": "static_check", "ok": False, "duration_s": 1, "timeout_s": 5, "stdout": "x"}
-        r = _p3a_receipt(optional_hook_results=[good, {"name": " x", "ok": True}, None])
+        r = _mv_receipt(optional_hook_results=[good, {"name": " x", "ok": True}, None])
         self.assertEqual(r["optional_hook_results"],
                          [{"name": "lint", "kind": "static_check", "ok": False, "duration_s": 1.0, "timeout_s": 5}])
         self.assertEqual((r["status"], r["ok"]), ("pass", True))
-        self.assertNotIn("optional_hook_results", _p3a_receipt(optional_hook_results=[None]))
-        kw = {"target_mode": "pr", "head_sha": P3A_SHA, "pr_number": 7}
-        self.assertEqual(fv.validate_deterministic_verify_receipt(r, **kw), (True, []))
+        self.assertNotIn("optional_hook_results", _mv_receipt(optional_hook_results=[None]))
+        kw = {"target_mode": "pr", "head_sha": MV_SHA, "pr_number": 7}
+        self.assertEqual(fv.validate_mechanical_verify_receipt(r, **kw), (True, []))
         bad_timing = {**r, "optional_hook_results": [{"name": "a", "ok": True, "duration_s": -1, "timeout_s": 0}]}
         self.assertEqual(fv._timing_errors(bad_timing),
                          ["optional_hook_results[0] duration_s must be a finite non-negative number",
                           "optional_hook_results[0] timeout_s must be a positive integer"])
-        self.assertEqual(fv.validate_deterministic_verify_receipt({**r, "optional_hook_results": {}}, **kw),
+        self.assertEqual(fv.validate_mechanical_verify_receipt({**r, "optional_hook_results": {}}, **kw),
                          (False, msg))
 
 
-class TestPhase3aPublicHookNameHardening(unittest.TestCase):
-    """Path-like or surrogate hook names and unknown hook kinds fail closed in Phase 3a receipts."""
+class TestMechanicalVerifyPublicHookNameHardening(unittest.TestCase):
+    """Path-like or surrogate hook names and unknown hook kinds fail closed in Mechanical Verification receipts."""
 
-    KW: dict[str, Any] = {"target_mode": "pr", "head_sha": P3A_SHA, "pr_number": 7}
+    KW: dict[str, Any] = {"target_mode": "pr", "head_sha": MV_SHA, "pr_number": 7}
     ENTRY_MSG = ["{} must be a list of hook entries with a public, path-free `name` and a known `kind`"]
 
     def test_hook_entry_validity(self):
@@ -3346,7 +3346,7 @@ class TestPhase3aPublicHookNameHardening(unittest.TestCase):
         self.assertFalse(fv._valid_required_hook({"name": "a/b", "kind": "mutation"}))
 
     def test_hook_entry_errors(self):
-        r = _p3a_receipt()
+        r = _mv_receipt()
         self.assertEqual(fv._hook_entry_errors(r), [])
         self.assertEqual(fv._hook_entry_errors({**r, "required_hooks": [], "hook_results": []}), [])
         req, res = (m.format(k) for m in self.ENTRY_MSG for k in ("required_hooks", "hook_results"))
@@ -3355,11 +3355,11 @@ class TestPhase3aPublicHookNameHardening(unittest.TestCase):
         self.assertEqual(fv._hook_entry_errors({**r, "hook_results": [{"name": "x/y", "ok": True}]}), [res])
         self.assertEqual(fv._hook_entry_errors({**r, "hook_results": [{"name": "y", "ok": True, "kind": "z"}]}),
                          [res])
-        self.assertEqual(fv.phase_3a_blocking_reasons({**r, "hook_results": [None]}), ([res], []))
-        ok, errors = fv.validate_deterministic_verify_receipt({**r, "required_hooks": [None]}, **self.KW)
+        self.assertEqual(fv.mechanical_verify_blocking_reasons({**r, "hook_results": [None]}), ([res], []))
+        ok, errors = fv.validate_mechanical_verify_receipt({**r, "required_hooks": [None]}, **self.KW)
         self.assertEqual((ok, errors), (False, [req]))
         bad_kind = {**r, "optional_hook_results": [{"name": "o", "ok": True, "kind": "nope"}]}
-        self.assertEqual(fv.validate_deterministic_verify_receipt(bad_kind, **self.KW),
+        self.assertEqual(fv.validate_mechanical_verify_receipt(bad_kind, **self.KW),
                          (False, ["optional_hook_results must be a list of hook results (canonical `name`, bool `ok`)"]))
 
     def test_public_named_and_builder(self):
@@ -3367,7 +3367,7 @@ class TestPhase3aPublicHookNameHardening(unittest.TestCase):
         self.assertEqual(fv._public_named({"name": "/a", "ok": True}), {"name": None, "ok": True})
         self.assertEqual(fv._public_named({"ok": True}), {"ok": True})
         self.assertEqual((fv._public_named(None), fv._public_named("a/b")), (None, "a/b"))
-        r = _p3a_receipt(required_hooks=[{"name": "C:\\x", "kind": "architecture", "optional": False}],
+        r = _mv_receipt(required_hooks=[{"name": "C:\\x", "kind": "architecture", "optional": False}],
                          hook_results=[{"name": "C:\\x", "kind": "architecture", "ok": True}],
                          optional_hook_results=[{"name": "a/b", "ok": True}, {"name": "ok", "ok": True}])
         self.assertEqual((r["required_hooks"][0]["name"], r["hook_results"][0]["name"]), (None, None))
@@ -3382,15 +3382,15 @@ class TestPhase3aPublicHookNameHardening(unittest.TestCase):
         self.assertFalse(fv._barrier_clean({"a": "\ud800"}))
         self.assertFalse(fv._barrier_clean({"a": "holdout/x"}))
         with self.assertRaises(ValueError):
-            _p3a_receipt(base_branch="main\ud800")
-        r = _p3a_receipt()
-        self.assertFalse(fv.validate_deterministic_verify_receipt({**r, "base_branch": "\ud800"}, **self.KW)[0])
+            _mv_receipt(base_branch="main\ud800")
+        r = _mv_receipt()
+        self.assertFalse(fv.validate_mechanical_verify_receipt({**r, "base_branch": "\ud800"}, **self.KW)[0])
 
 
-class TestPhase3aPublicDiagnosticsHardening(unittest.TestCase):
+class TestMechanicalVerifyPublicDiagnosticsHardening(unittest.TestCase):
     """`harness.schema` temp-path scrubbing, excerpt-only barrier redaction and per-path mutation sanitizing."""
 
-    PREFIX = "setup_command exited with code 4; Phase 3a failed fast before Doctor, hooks and CQS"
+    PREFIX = "setup_command exited with code 4; Mechanical Verification failed fast before Doctor, hooks and CQS"
 
     def test_constants(self):
         self.assertEqual((hs.WORKTREE_PLACEHOLDER, hs.SCENARIO_DIR_PLACEHOLDER), ("[worktree]", "[scenario-dir]"))
@@ -3447,12 +3447,12 @@ class TestPhase3aPublicDiagnosticsHardening(unittest.TestCase):
         self.assertEqual(f(exit_code=4, timed_out=False, timeout=300, first_output_line="y" * 300),
                          f"{self.PREFIX} (first output line: {'y' * 200})")
         self.assertEqual(f(exit_code=None, timed_out=True, timeout=1.5),
-                         "setup_command timed out after 1.5s; Phase 3a failed fast before Doctor, hooks and CQS")
+                         "setup_command timed out after 1.5s; Mechanical Verification failed fast before Doctor, hooks and CQS")
         self.assertEqual(f(exit_code=9, timed_out=True, timeout=300, first_output_line="z"),
-                         "setup_command timed out after 300s; Phase 3a failed fast before Doctor, hooks and CQS "
+                         "setup_command timed out after 300s; Mechanical Verification failed fast before Doctor, hooks and CQS "
                          "(first output line: z)")
         self.assertEqual(f(exit_code=None, timed_out=False, timeout=300),
-                         "setup_command exited with code None; Phase 3a failed fast before Doctor, hooks and CQS")
+                         "setup_command exited with code None; Mechanical Verification failed fast before Doctor, hooks and CQS")
 
     def test_sanitize_mutation_paths(self):
         m = hs.sanitize_mutation_paths

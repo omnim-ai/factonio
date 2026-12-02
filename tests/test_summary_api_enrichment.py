@@ -126,7 +126,7 @@ class TestCardsEnrichment(unittest.TestCase):
             self.assertEqual(ws["panel_summaries"][PANEL]["headline"], "Reviewers disagree on retries")
             self.assertEqual(ws["gate_summaries"], {"acme/api#9": {"headline": "CI is still red",
                                                                    "detail": "Fix CI, then merge."}})
-            self.assertEqual(ws["deterministic_gates"], [])
+            self.assertEqual(ws["mechanical_verifications"], [])
             self.assertEqual((body["workstreams"][OTHER]["display_name"], body["workstreams"][OTHER]["unit_names"]),
                              (None, {}))
             cards = {c["id"]: c for c in body["cards"]}

@@ -34,8 +34,8 @@ from tests.test_watchdog_metrics_api import _api, _pr_meta, _seed_kanban_db, _se
 _V1_META = "INSERT INTO schema_meta(key, value, updated_at) VALUES ('schema_version', ?, '2026-01-01T00:00:00.000000Z')"
 
 
-# Phase 3b-focused suite: the Phase 3a gate is stubbed to `skipped` (covered in tests/test_deterministic_verify_gate.py).
-from tests._phase3a import start_legacy_gate_stub, stop_legacy_gate_stub
+# AI Verification-focused suite: the Mechanical Verification gate is stubbed to `skipped` (covered in tests/test_mechanical_verify_gate.py).
+from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub
 
 setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
 
@@ -1123,7 +1123,7 @@ SEAMS = {
     "record_metric_snapshot", "compute_metrics", "default_kanban_db_path", "query_decisions", "summarize_trail",
     "summarize_metric_snapshots", "best_effort", "list_repos", "resolve_default_max_fix_rounds",
     "get_root_hermes_home_path", "list_arena_summaries", "workstream_modes_from_trail",
-    "workstream_repos_from_trail", "merged_prs_from_trail", "deterministic_verify_from_trail",
+    "workstream_repos_from_trail", "merged_prs_from_trail", "mechanical_verify_from_trail",
     "read_live_check_progress", "_open_ro", "_table_columns", "logger", "read_summary_details",
 }
 OWNED = {
@@ -1137,16 +1137,16 @@ LEGACY_REEXPORTS = {
     "config": ("PLUGIN_ID", "WORKER_PROFILE", "get_root_hermes_home_path", "list_repos",
                "resolve_default_max_fix_rounds"),
     "store_kanban": ("chunked_in_query", "open_kanban_ro", "resolve_kanban_db_path", "table_columns"),
-    "trail": ("BEST_EFFORT_BUDGET_S", "best_effort", "contains_holdout_reference", "deterministic_verify_from_trail",
+    "trail": ("BEST_EFFORT_BUDGET_S", "best_effort", "contains_holdout_reference", "mechanical_verify_from_trail",
               "merged_prs_from_trail",
               "query_decisions", "read_live_check_progress", "record_metric_snapshot", "summarize_metric_snapshots",
               "summarize_trail", "workstream_modes_from_trail", "workstream_repos_from_trail"),
     "validators": ("OWNER_REPO_RE", "SLUG_RE", "is_full_sha", "safe_tenant_dirname"),
-    "verification": ("BLACKBOX_MODE_LAYER_A_DETERMINISTIC", "aggregate_panel_verdicts", "card_targets",
+    "verification": ("BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY", "aggregate_panel_verdicts", "card_targets",
                      "card_verdict", "classify_phase", "expected_panel_lane_ids", "extract_local_target",
                      "load_panel_lanes", "load_runs_by_task", "local_branch_verification_status",
                      "local_target_from_metadata", "panel_lane", "parse_arena_tag", "parse_panel_tag",
-                     "parse_workstream_mode", "summarize_panel", "text_or_none", "valid_layer_a_receipt"),
+                     "parse_workstream_mode", "summarize_panel", "text_or_none", "valid_mechanical_checks_receipt"),
     "vocabulary": ("INCONCLUSIVE_VERDICTS", "REJECT_VERDICTS", "VERIFY_PHASES"),
 }
 LEGACY_PRIVATE = {

@@ -515,7 +515,7 @@ SETUP_STATUSES: tuple[str, ...] = ("skipped", "pass", "fail")
 
 
 def validate_setup_command(value: Any) -> list[str]:
-    """The opt-in Phase 3a ``setup_command`` argv, kept verbatim (never stripped or lowercased); run with
+    """The opt-in Mechanical Verification ``setup_command`` argv, kept verbatim (never stripped or lowercased); run with
     ``shell=False``, so it is never parsed as shell grammar."""
     if not isinstance(value, list) or not value:
         raise ValueError(f"setup_command must be a non-empty list of strings (an argv); got {value!r}")
@@ -879,7 +879,7 @@ def resolve_unit_scenario_scope(
                                            f"unit-partitioned scenario directory"))
 
 
-# --- Phase 3a public diagnostics: temp-path scrubbing and excerpt-only barrier redaction ----------------------------
+# --- Mechanical Verification public diagnostics: temp-path scrubbing and excerpt-only barrier redaction ----------------------------
 
 WORKTREE_PLACEHOLDER = "[worktree]"
 SCENARIO_DIR_PLACEHOLDER = "[scenario-dir]"
@@ -918,7 +918,7 @@ def format_setup_failure_error(*, exit_code: Optional[int], timed_out: bool, tim
     """The public error of a ``setup_command`` that exited nonzero or timed out; only the first-output-line excerpt
     is ever redacted, so the exit-code / timeout diagnostic always survives."""
     why = f"timed out after {timeout:g}s" if timed_out else f"exited with code {exit_code}"
-    text = f"setup_command {why}; Phase 3a failed fast before Doctor, hooks and CQS"
+    text = f"setup_command {why}; Mechanical Verification failed fast before Doctor, hooks and CQS"
     if not str(first_output_line).strip():
         return text
     excerpt = sanitize_public_excerpt(str(first_output_line).strip(), worktree_paths=worktree_paths, hidden=hidden,

@@ -503,7 +503,7 @@ def _eligible_fast_path(**over: Any) -> dict[str, Any]:
             "pure_core_globs": ["*.py", "**"], "required_hooks": [{"name": "a", "kind": "architecture"},
                                                                   {"name": "p", "kind": "property_test"}],
             "hook_results": [{"name": "a", "ok": True}, {"name": "p", "ok": True}],
-            "layer_a_result": {"ran": True, "ok": True}, "holdout_scenarios": [],
+            "mechanical_checks_result": {"ran": True, "ok": True}, "holdout_scenarios": [],
             "has_ui": False, "formal_specs_in_sync": True, **over}
 
 
@@ -545,19 +545,19 @@ class TestFormalVerificationProperties(unittest.TestCase):
     @BOUNDED
     @given(extra=st.lists(HIGH_RISK_FILE, min_size=1, max_size=3), rigor=st.sampled_from(["standard", "high"]),
            scenarios=st.lists(st.fixed_dictionaries({"executable": FLAG}), max_size=3))
-    def test_escalation_is_monotonic_and_layer_a_always_runs(self, extra: list[str], rigor: str,
+    def test_escalation_is_monotonic_and_mechanical_checks_always_runs(self, extra: list[str], rigor: str,
                                                              scenarios: list[dict[str, Any]]) -> None:
         base = formal.evaluate_verification_fast_path(**_eligible_fast_path())
-        self.assertEqual((base["diff_mode"], base["blackbox_layer_b_required"]), ("fast_path", False))
+        self.assertEqual((base["diff_mode"], base["exploratory_checks_required"]), ("fast_path", False))
         res = formal.evaluate_verification_fast_path(**_eligible_fast_path(
             changed_files=["validators.py", *extra], rigor=rigor, holdout_scenarios=scenarios))
         self.assertEqual(res["diff_mode"], "full")
-        self.assertTrue(res["blackbox_layer_a_required"])
-        self.assertTrue(res["blackbox_layer_b_required"])
+        self.assertTrue(res["mechanical_checks_required"])
+        self.assertTrue(res["exploratory_checks_required"])
         self.assertTrue({h["file"] for h in res["high_risk_files"]} >= set(extra))
         holdouts_only = formal.evaluate_verification_fast_path(**_eligible_fast_path(holdout_scenarios=scenarios))
         self.assertEqual(holdouts_only["diff_mode"], "fast_path")
-        self.assertEqual(holdouts_only["blackbox_layer_b_required"], bool(scenarios))
+        self.assertEqual(holdouts_only["exploratory_checks_required"], bool(scenarios))
 
     @BOUNDED
     @given(inventory=st.one_of(st.none(), st.text(max_size=3), st.integers(),
@@ -565,7 +565,7 @@ class TestFormalVerificationProperties(unittest.TestCase):
                                                   st.none()), min_size=1, max_size=4)))
     def test_any_hidden_scenario_or_unclassified_inventory_requires_behavior_check(self, inventory: Any) -> None:
         res = formal.evaluate_verification_fast_path(**_eligible_fast_path(holdout_scenarios=inventory))
-        self.assertEqual((res["diff_mode"], res["blackbox_layer_b_required"]), ("fast_path", True))
+        self.assertEqual((res["diff_mode"], res["exploratory_checks_required"]), ("fast_path", True))
         self.assertTrue(res["blackbox_escalation_reasons"])
 
     @BOUNDED
@@ -612,22 +612,22 @@ POLICY = st.sampled_from(["auto", "always", "never"])
 RIGOR = st.sampled_from(["standard", "high"])
 TARGET_MODE = st.sampled_from(["pr", "local"])
 NON_TRUE = st.sampled_from([False, None, 1, 0, "true", "yes", [], {}])
-LAYER_A_PASS = {"status": "pass", **{k: True for k in ("ran", "ok", "harness_valid", "doctor_ok", "hooks_ok", "cqs_ok",
+MECHANICAL_CHECKS_PASS = {"status": "pass", **{k: True for k in ("ran", "ok", "harness_valid", "doctor_ok", "hooks_ok", "cqs_ok",
                                                          "formal_specs_in_sync")}}
 
 
-def _phase_3a_receipt(**over: Any) -> dict[str, Any]:
+def _mechanical_verify_receipt(**over: Any) -> dict[str, Any]:
     kwargs: dict[str, Any] = {
         "target_mode": "pr", "repo": "acme/sample", "head_sha": "c" * 40, "pr_number": 3, "harness_present": True,
-        "local_layer_a": LAYER_A_PASS, "formal_spec": {"status": "skipped"},
+        "mechanical_checks": MECHANICAL_CHECKS_PASS, "formal_spec": {"status": "skipped"},
         "ci_gate": formal.evaluate_ci_pre_gate(policy="auto", rigor="standard", target_mode="pr"),
         "gate_loosening": {"checked": True, "loosened": False, "findings": []},
     }
     kwargs.update(over)
-    return formal.build_deterministic_verify_evidence(**kwargs)
+    return formal.build_mechanical_verify_evidence(**kwargs)
 
 
-class TestPhase3aProperties(unittest.TestCase):
+class TestMechanicalVerifyProperties(unittest.TestCase):
     @BOUNDED
     @given(policy=POLICY, rigor=RIGOR, mode=TARGET_MODE, gate=st.one_of(st.none(), CI_GATE_RESULT))
     def test_ci_pre_gate_matrix_is_total_and_fail_closed(self, policy: str, rigor: str, mode: str,
@@ -635,7 +635,7 @@ class TestPhase3aProperties(unittest.TestCase):
         out = formal.evaluate_ci_pre_gate(policy=policy, rigor=rigor, target_mode=mode, pr_gate_result=gate)
         required = mode == "pr" and (policy == "always" or (policy == "auto" and rigor == "high"))
         self.assertEqual(out["required"], required)
-        self.assertIn(out["status"], vocabulary.PHASE_3A_STATUSES)
+        self.assertIn(out["status"], vocabulary.MECHANICAL_VERIFY_STATUSES)
         self.assertEqual(out["ok"], out["status"] in ("pass", "skipped"))
         self.assertEqual(out["status"] == "skipped", not required)
         if out["status"] == "pass":
@@ -667,7 +667,7 @@ class TestPhase3aProperties(unittest.TestCase):
     @given(prefix=SAFE_TEXT, marker=HOLDOUT_SPELLINGS, suffix=SAFE_TEXT, n=st.integers(min_value=0, max_value=4))
     def test_receipts_never_leak_holdout_references(self, prefix: str, marker: str, suffix: str, n: int) -> None:
         text = prefix + marker + suffix
-        receipt = _phase_3a_receipt(
+        receipt = _mechanical_verify_receipt(
             public_errors=[text],
             scenarios=[{"name": text, "path": text, "executable": True}] * n,
             gate_loosening={"checked": True, "loosened": False, "findings": [text, {text: text}]},
@@ -679,11 +679,11 @@ class TestPhase3aProperties(unittest.TestCase):
         self.assertEqual(receipt["status"], "fail")
 
     @BOUNDED
-    @given(flag=st.sampled_from(sorted(formal.LOCAL_LAYER_A_FLAGS)), value=NON_TRUE)
-    def test_any_non_true_layer_a_flag_fails_the_receipt(self, flag: str, value: Any) -> None:
-        receipt = _phase_3a_receipt(local_layer_a={**LAYER_A_PASS, flag: value})
+    @given(flag=st.sampled_from(sorted(formal.MECHANICAL_CHECKS_FLAGS)), value=NON_TRUE)
+    def test_any_non_true_mechanical_checks_flag_fails_the_receipt(self, flag: str, value: Any) -> None:
+        receipt = _mechanical_verify_receipt(mechanical_checks={**MECHANICAL_CHECKS_PASS, flag: value})
         self.assertEqual((receipt["status"], receipt["ok"]), ("fail", False))
-        ok, errors = formal.validate_deterministic_verify_receipt(receipt, target_mode="pr", head_sha="c" * 40,
+        ok, errors = formal.validate_mechanical_verify_receipt(receipt, target_mode="pr", head_sha="c" * 40,
                                                                   pr_number=3)
         self.assertFalse(ok)
         self.assertTrue(errors)
@@ -694,18 +694,18 @@ class TestPhase3aProperties(unittest.TestCase):
            symptoms=st.lists(st.text(alphabet="abc -", max_size=6), max_size=2))
     def test_historical_legacy_fields_fail_closed_when_not_clean(self, flag: str, value: Any, harness: bool,
                                                                  symptoms: list[str]) -> None:
-        receipt = _phase_3a_receipt(harness_present=harness, scenarios=[])
-        clean = {**receipt, "local_layer_a": {**receipt["local_layer_a"], "scripts_ok": True, "repo_clean": True,
+        receipt = _mechanical_verify_receipt(harness_present=harness, scenarios=[])
+        clean = {**receipt, "mechanical_checks": {**receipt["mechanical_checks"], "scripts_ok": True, "repo_clean": True,
                                               "scripts_run": 1}, "scenario_symptom_errors": []}
         if harness:
-            self.assertTrue(formal.validate_deterministic_verify_receipt(clean, target_mode="pr", head_sha="c" * 40,
+            self.assertTrue(formal.validate_mechanical_verify_receipt(clean, target_mode="pr", head_sha="c" * 40,
                                                                          pr_number=3)[0])
-        dirty = {**clean, "local_layer_a": {**clean["local_layer_a"], flag: value}}
+        dirty = {**clean, "mechanical_checks": {**clean["mechanical_checks"], flag: value}}
         if symptoms:
             dirty = {**clean, "scenario_symptom_errors": symptoms}
-        self.assertFalse(formal.validate_deterministic_verify_receipt(dirty, target_mode="pr", head_sha="c" * 40,
+        self.assertFalse(formal.validate_mechanical_verify_receipt(dirty, target_mode="pr", head_sha="c" * 40,
                                                                       pr_number=3)[0])
-        self.assertTrue(formal.phase_3a_blocking_reasons(dirty)[0])
+        self.assertTrue(formal.mechanical_verify_blocking_reasons(dirty)[0])
         self.assertFalse(formal.derive_fast_path_from_receipt(dirty, rigor="standard")["fast_path_enabled"])
 
     @BOUNDED
@@ -713,20 +713,20 @@ class TestPhase3aProperties(unittest.TestCase):
            harness=st.booleans())
     def test_failing_extra_ok_flag_is_never_projected_away(self, stem: str, value: Any, harness: bool) -> None:
         flag = f"{stem}_ok"
-        receipt = _phase_3a_receipt(harness_present=harness, local_layer_a={**LAYER_A_PASS, flag: value})
+        receipt = _mechanical_verify_receipt(harness_present=harness, mechanical_checks={**MECHANICAL_CHECKS_PASS, flag: value})
         self.assertEqual((receipt["status"], receipt["ok"]), ("fail", False))
         forged = {**receipt, "status": "pass", "ok": True}
-        self.assertFalse(formal.validate_deterministic_verify_receipt(forged, target_mode="pr", head_sha="c" * 40,
+        self.assertFalse(formal.validate_mechanical_verify_receipt(forged, target_mode="pr", head_sha="c" * 40,
                                                                       pr_number=3)[0])
         self.assertFalse(formal.derive_fast_path_from_receipt(forged, rigor="standard")["fast_path_enabled"])
 
     @BOUNDED
-    @given(missing=st.sets(st.sampled_from(sorted(formal.LOCAL_LAYER_A_FLAGS)), min_size=1))
+    @given(missing=st.sets(st.sampled_from(sorted(formal.MECHANICAL_CHECKS_FLAGS)), min_size=1))
     def test_harnessed_receipt_missing_any_canonical_flag_is_invalid(self, missing: set[str]) -> None:
-        receipt = _phase_3a_receipt()
-        layer_a = {k: v for k, v in receipt["local_layer_a"].items() if k not in missing}
-        forged = {**receipt, "local_layer_a": layer_a}
-        self.assertFalse(formal.validate_deterministic_verify_receipt(forged, target_mode="pr", head_sha="c" * 40,
+        receipt = _mechanical_verify_receipt()
+        mechanical_checks = {k: v for k, v in receipt["mechanical_checks"].items() if k not in missing}
+        forged = {**receipt, "mechanical_checks": mechanical_checks}
+        self.assertFalse(formal.validate_mechanical_verify_receipt(forged, target_mode="pr", head_sha="c" * 40,
                                                                       pr_number=3)[0])
         self.assertFalse(formal.derive_fast_path_from_receipt(forged, rigor="standard")["fast_path_enabled"])
 
@@ -737,15 +737,15 @@ class TestPhase3aProperties(unittest.TestCase):
                                                       gate: Any) -> None:
         policy = "always" if gate is not None else "never"
         ci = formal.evaluate_ci_pre_gate(policy=policy, rigor="standard", target_mode="pr", pr_gate_result=gate)
-        receipt = _phase_3a_receipt(head_sha=sha, pr_number=pr, ci_gate=ci)
-        ok, _ = formal.validate_deterministic_verify_receipt(receipt, target_mode="pr", head_sha=sha, pr_number=pr,
+        receipt = _mechanical_verify_receipt(head_sha=sha, pr_number=pr, ci_gate=ci)
+        ok, _ = formal.validate_mechanical_verify_receipt(receipt, target_mode="pr", head_sha=sha, pr_number=pr,
                                                              require_ci_pass=require_ci)
         self.assertEqual(ok, receipt["status"] == "pass" and (not require_ci or ci["status"] == "pass"))
         self.assertEqual(receipt["status"] == "pass", ci["status"] in ("pass", "skipped"))
         if other.lower() != sha.lower():
-            self.assertFalse(formal.validate_deterministic_verify_receipt(
+            self.assertFalse(formal.validate_mechanical_verify_receipt(
                 receipt, target_mode="pr", head_sha=other, pr_number=pr)[0])
-        self.assertFalse(formal.validate_deterministic_verify_receipt(
+        self.assertFalse(formal.validate_mechanical_verify_receipt(
             receipt, target_mode="pr", head_sha=sha, pr_number=pr + 1)[0])
 
     @BOUNDED
@@ -1240,7 +1240,7 @@ BAD_ARGV_ITEM = st.one_of(st.just(""), st.text(alphabet=" \t\n\r", min_size=1, m
 
 
 class TestSetupCommandProperties(unittest.TestCase):
-    """`harness.schema` opt-in Phase 3a `setup_command` / `setup_timeout` validation and the `setup` receipt."""
+    """`harness.schema` opt-in Mechanical Verification `setup_command` / `setup_timeout` validation and the `setup` receipt."""
 
     schema = _load("harness.schema")
 
@@ -1297,7 +1297,7 @@ LIVE_HOOK = st.fixed_dictionaries({"name": st.sampled_from(["arch", "props", "mo
                                    "optional": st.booleans(), "timeout_s": st.integers(min_value=1, max_value=4000)})
 
 
-class TestPhase3aTimingProperties(unittest.TestCase):
+class TestMechanicalVerifyTimingProperties(unittest.TestCase):
     @BOUNDED
     @given(value=TIMING_VALUE)
     def test_duration_normalization_is_finite_non_negative_and_idempotent(self, value: Any) -> None:
@@ -1315,13 +1315,13 @@ class TestPhase3aTimingProperties(unittest.TestCase):
                                                                        hook_d: Any, hook_t: Any) -> None:
         hooks = [{"name": "arch", "kind": "architecture", "ok": True, "duration_s": hook_d, "timeout_s": hook_t},
                  {"name": "props", "kind": "property_test", "ok": True}]
-        plain = _phase_3a_receipt(hook_results=[{k: v for k, v in h.items() if k in ("name", "kind", "ok")}
+        plain = _mechanical_verify_receipt(hook_results=[{k: v for k, v in h.items() if k in ("name", "kind", "ok")}
                                                 for h in hooks])
-        timed = _phase_3a_receipt(duration_s=overall, hook_results=hooks,
-                                  local_layer_a={**LAYER_A_PASS, "duration_s": local})
+        timed = _mechanical_verify_receipt(duration_s=overall, hook_results=hooks,
+                                  mechanical_checks={**MECHANICAL_CHECKS_PASS, "duration_s": local})
         self.assertEqual((timed["status"], timed["ok"]), (plain["status"], plain["ok"]))
         self.assertEqual(formal._timing_errors(timed), [])
-        for holder in (timed, timed["local_layer_a"], *timed["hook_results"]):
+        for holder in (timed, timed["mechanical_checks"], *timed["hook_results"]):
             if "duration_s" in holder:
                 self.assertIsNotNone(vocabulary.duration_or_none(holder["duration_s"]))
         json.dumps(timed, allow_nan=False)
@@ -1373,21 +1373,21 @@ class TestPhase3aTimingProperties(unittest.TestCase):
             self.assertEqual(g["live"], g["pr_number"] in live_prs and expect_live)
 
 
-WT_PATH = st.builds(lambda a, b: f"/tmp/{a}/factonio-phase3a-wt-{b}", SEGMENT, SEGMENT)
+WT_PATH = st.builds(lambda a, b: f"/tmp/{a}/factonio-mechanical-verify-wt-{b}", SEGMENT, SEGMENT)
 EXCERPT_TEXT = st.one_of(SAFE_TEXT, st.text(max_size=300), HOLDOUT_SPELLINGS,
                          st.builds(lambda a, h, b: f"{a}{h}{b}", st.text(max_size=250), HOLDOUT_SPELLINGS,
                                    st.text(max_size=20)))
 
 
-class TestPhase3aPublicDiagnosticsProperties(unittest.TestCase):
-    """`harness.schema` temp-path scrubbing and excerpt-only barrier redaction of Phase 3a public errors."""
+class TestMechanicalVerifyPublicDiagnosticsProperties(unittest.TestCase):
+    """`harness.schema` temp-path scrubbing and excerpt-only barrier redaction of Mechanical Verification public errors."""
 
     schema = _load("harness.schema")
 
     def _assert_public(self, out: str) -> None:
         self.assertTrue(vocabulary.is_utf8_text(out), repr(out))
         self.assertFalse(vocabulary.contains_holdout_reference(out), repr(out))
-        self.assertNotIn("factonio-phase3a-wt-", out)
+        self.assertNotIn("factonio-mechanical-verify-wt-", out)
 
     @BOUNDED
     @given(paths=st.lists(WT_PATH, min_size=1, max_size=4), parts=st.lists(SAFE_TEXT, min_size=1, max_size=4))
@@ -1395,7 +1395,7 @@ class TestPhase3aPublicDiagnosticsProperties(unittest.TestCase):
         nested = [*paths, *(f"{p}/wt" for p in paths)]
         text = "".join(f"{part}{nested[i % len(nested)]}" for i, part in enumerate(parts))
         out = self.schema.scrub_worktree_paths(text, nested)
-        self.assertNotIn("factonio-phase3a-wt-", out)
+        self.assertNotIn("factonio-mechanical-verify-wt-", out)
         self.assertEqual(self.schema.scrub_worktree_paths(out, nested), out)
 
     @BOUNDED
@@ -1427,7 +1427,7 @@ class TestPhase3aPublicDiagnosticsProperties(unittest.TestCase):
         out = self.schema.format_setup_failure_error(exit_code=code, timed_out=timed_out, timeout=timeout,
                                                      first_output_line=line + "".join(paths), worktree_paths=paths)
         why = f"timed out after {timeout:g}s" if timed_out else f"exited with code {code}"
-        self.assertTrue(out.startswith(f"setup_command {why}; Phase 3a failed fast before Doctor, hooks and CQS"))
+        self.assertTrue(out.startswith(f"setup_command {why}; Mechanical Verification failed fast before Doctor, hooks and CQS"))
         self._assert_public(out)
         self.assertEqual(" (first output line: " in out, bool((line + "".join(paths)).strip()))
 

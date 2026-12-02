@@ -2,8 +2,8 @@
 
 Public facade for the ``orchestrator/`` subpackage. Every public name, legacy re-export and legacy test
 seam of the former monolithic ``orchestrator.py`` is importable from here. Submodules resolve the
-patchable seams (``run_deterministic_verify``, ``acceptance_file_path``, ``get_repo``,
-``_format_impl_verification_contract``, ``_format_harness_section``, ``_closure_snapshot``, ``_p3a_log``,
+patchable seams (``run_mechanical_verify``, ``acceptance_file_path``, ``get_repo``,
+``_format_impl_verification_contract``, ``_format_harness_section``, ``_closure_snapshot``, ``_mv_log``,
 ``render_recall_markdown``, ``load_panel_lanes``, ``summarize_panel``, ``expected_panel_lane_ids``,
 ``discover_harness``, ``auto_subscribe_task``, ``logger``) on this module at call time through
 ``common.facade()``, so ``mock.patch("factonio.orchestrator.get_repo", ...)`` reaches every submodule caller.
@@ -56,13 +56,13 @@ from ..config import (
     spec_file_path,
 )
 from ..formal_verification import (
-    build_deterministic_verify_evidence,
+    build_mechanical_verify_evidence,
     ci_pre_gate_required,
     derive_fast_path_from_receipt,
     evaluate_ci_pre_gate,
     evaluate_verification_fast_path,
-    phase_3a_blocking_reasons,
-    validate_deterministic_verify_receipt,
+    mechanical_verify_blocking_reasons,
+    validate_mechanical_verify_receipt,
 )
 from ..git_cli import run_git
 from ..harness import (
@@ -74,7 +74,7 @@ from ..harness import (
     discover_harness,
     normalize_setup_receipt,
     resolve_holdout_scope,
-    run_phase_3a_local,
+    run_mechanical_verify_local,
 )
 from ..metrics import capture_metrics_snapshot, merged_prs_from_trail, thread_cards, workstream_modes_from_trail
 from ..store_kanban import (
@@ -88,7 +88,7 @@ from ..summaries import enqueue_best_effort, stable_unit_key, unit_entity_key
 from ..trail import (
     LiveCheckTracker,
     contains_holdout_reference,
-    find_deterministic_verify_receipt,
+    find_mechanical_verify_receipt,
     log_decision,
     query_decisions,
     recall_decisions,
@@ -110,8 +110,8 @@ from ..validators import (
     validate_unit_slug,
 )
 from ..verification import (
-    BLACKBOX_MODE_LAYER_A_AND_B,
-    BLACKBOX_MODE_LAYER_A_DETERMINISTIC,
+    BEHAVIOR_CHECK_MODE_FULL,
+    BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY,
     aggregate_panel_verdicts,
     card_targets,
     check_unit_retry_budget,
@@ -122,10 +122,10 @@ from ..verification import (
     parse_workstream_mode,
     summarize_panel,
     summarize_unit_retries,
-    valid_layer_a_receipt,
+    valid_mechanical_checks_receipt,
 )
-from ..vocabulary import DETERMINISTIC_VERIFY_DECISION, canonical_glossary_phase
-from . import common, contracts, guards, panel, phase3a, start, verify_cards
+from ..vocabulary import MECHANICAL_VERIFY_DECISION, canonical_glossary_phase
+from . import common, contracts, guards, panel, mechanical_verify, start, verify_cards
 from .build import spawn_implementation_card
 from .common import (
     BENCHMARK_MEASUREMENT_MANTRAS,
@@ -139,11 +139,11 @@ from .contracts import IMPL_PREFLIGHT_COMMANDS, FormalContractEntry
 from .design import spawn_design_card
 from .guards import workstream_closure_status
 from .panel import evaluate_verification_panel, workstream_status
-from .phase3a import run_deterministic_verify
+from .mechanical_verify import run_mechanical_verify
 from .start import RECALL_SECTION_MAX_CHARS, start_workstream
 from .verify import spawn_verification_pair
 
-run_deterministic_verification = run_deterministic_verify
+run_mechanical_verification = run_mechanical_verify
 
 __all__ = [
     "BENCHMARK_MEASUREMENT_MANTRAS",
@@ -155,8 +155,8 @@ __all__ = [
     "local_only_delivery_section",
     "logger",
     "mode_contract_section",
-    "run_deterministic_verification",
-    "run_deterministic_verify",
+    "run_mechanical_verification",
+    "run_mechanical_verify",
     "spawn_design_card",
     "spawn_implementation_card",
     "spawn_verification_pair",
@@ -165,10 +165,10 @@ __all__ = [
     "workstream_closure_status",
     "workstream_status",
     # Re-exports of the former ``orchestrator.py`` imports, kept for ``from factonio.orchestrator import ...`` callers.
-    "BLACKBOX_MODE_LAYER_A_AND_B",
-    "BLACKBOX_MODE_LAYER_A_DETERMINISTIC",
+    "BEHAVIOR_CHECK_MODE_FULL",
+    "BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY",
     "DEFAULT_HOOK_TIMEOUT",
-    "DETERMINISTIC_VERIFY_DECISION",
+    "MECHANICAL_VERIFY_DECISION",
     "HARNESS_DIR_NAME",
     "HOOK_KINDS",
     "LiveCheckTracker",
@@ -180,7 +180,7 @@ __all__ = [
     "acceptance_file_path",
     "aggregate_panel_verdicts",
     "auto_subscribe_task",
-    "build_deterministic_verify_evidence",
+    "build_mechanical_verify_evidence",
     "canonical_glossary_phase",
     "capture_metrics_snapshot",
     "card_targets",
@@ -195,7 +195,7 @@ __all__ = [
     "evaluate_verification_fast_path",
     "evaluate_workstream_closure",
     "expected_panel_lane_ids",
-    "find_deterministic_verify_receipt",
+    "find_mechanical_verify_receipt",
     "find_idempotent_task",
     "get_repo",
     "get_root_hermes_home_path",
@@ -212,7 +212,7 @@ __all__ = [
     "normalize_setup_receipt",
     "parse_unit_slug",
     "parse_workstream_mode",
-    "phase_3a_blocking_reasons",
+    "mechanical_verify_blocking_reasons",
     "query_decisions",
     "query_tenant_cards",
     "recall_decisions",
@@ -235,7 +235,7 @@ __all__ = [
     "resolve_verify_panel",
     "run_data_dir",
     "run_git",
-    "run_phase_3a_local",
+    "run_mechanical_verify_local",
     "safe_tenant_dirname",
     "scrub_public",
     "spec_file_path",
@@ -245,10 +245,10 @@ __all__ = [
     "summarize_unit_retries",
     "thread_cards",
     "unit_entity_key",
-    "valid_layer_a_receipt",
+    "valid_mechanical_checks_receipt",
     "validate_branch_field",
     "validate_default_branch",
-    "validate_deterministic_verify_receipt",
+    "validate_mechanical_verify_receipt",
     "validate_full_sha",
     "validate_git_ref_name",
     "validate_pr_number",
@@ -277,7 +277,7 @@ __all__ = [
 _format_impl_verification_contract = contracts.format_impl_verification_contract
 _format_harness_section = verify_cards.format_harness_section
 _closure_snapshot = guards.closure_snapshot
-_p3a_log = phase3a.p3a_log
+_mv_log = mechanical_verify.mv_log
 
 # Legacy private names of the former ``orchestrator.py`` that callers and tests still import.
 _FAST_PATH_KEYS = verify_cards.FAST_PATH_KEYS

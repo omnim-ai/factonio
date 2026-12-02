@@ -410,26 +410,26 @@ class TestCanonicalEvidenceKeys(unittest.TestCase):
             self.assertEqual(verification.expected_panel_lane_ids("vp_1", []), ["c1", "b1", "c2", "b2", "c3"])
             self.assertIsNone(verification.expected_panel_lane_ids("vp_2", []))
 
-    def test_layer_a_row_matches_and_status_with_canonical_keys(self):
+    def test_mechanical_checks_row_matches_and_status_with_canonical_keys(self):
         target = {"branch": "f", "base_branch": "main", "head_sha": "a" * 40}
-        match = verification._layer_a_row_matches
+        match = verification._mechanical_checks_row_matches
         self.assertTrue(match(target, branch="f", base_branch="main", sha="a" * 40))
         for key in ("verify_blackbox_task_id", "verify_behavior_task_id", "blackbox_card_id", "behavior_card_id"):
             self.assertFalse(match({**target, key: "x"}, branch="f", base_branch="main", sha="a" * 40), key)
         receipt = {"ran": True, "ok": True, "hooks_ok": True}
-        row = {"decision": "spawn_verify", "evidence": {"blackbox_mode": "layer_a_deterministic",
-                                                        "verify_code_task_id": "d1", "layer_a_receipt": receipt,
+        row = {"decision": "spawn_verify", "evidence": {"blackbox_mode": "mechanical_only",
+                                                        "verify_code_task_id": "d1", "mechanical_checks_receipt": receipt,
                                                         **target}}
         standard = [{"task_id": "d1", "phase": "verify-diff"}]
         with mock.patch.object(verification, "query_decisions_safe", return_value=[row]):
-            self.assertEqual(verification._deterministic_layer_a_status(
+            self.assertEqual(verification._mechanical_only_status(
                 standard, branch="f", base_branch="main", sha="a" * 40, tenant="t", trail_db=None), "pass")
-            self.assertEqual(verification._deterministic_layer_a_status(
+            self.assertEqual(verification._mechanical_only_status(
                 [{"task_id": "zz", "phase": "verify-diff"}], branch="f", base_branch="main", sha="a" * 40,
                 tenant="t", trail_db=None), "none")
         bad = {**row, "evidence": {**row["evidence"], "behavior_card_id": "b9"}}
         with mock.patch.object(verification, "query_decisions_safe", return_value=[bad]):
-            self.assertEqual(verification._deterministic_layer_a_status(
+            self.assertEqual(verification._mechanical_only_status(
                 standard, branch="f", base_branch="main", sha="a" * 40, tenant="t", trail_db=None), "failed")
 
 
@@ -1076,6 +1076,82 @@ class TestDropControlsCodepointParity(unittest.TestCase):
             self.assertEqual(vocabulary._drop_controls("".join(every), keep), "".join(expected))
             ascii_text = "".join(every[:128]) * 3
             self.assertEqual(vocabulary._drop_controls(ascii_text, keep), _reference_drop_controls(ascii_text, keep))
+
+class TestMechanicalVerifyHistoricalReceipts(unittest.TestCase):
+    """Pre-rename `trail.db` receipts and live snapshots read exactly like canonical ones (fail closed)."""
+
+    @staticmethod
+    def _legacy(receipt: dict[str, Any]) -> dict[str, Any]:
+        return {("local_layer_a" if k == "mechanical_checks" else k): v for k, v in receipt.items()}
+
+    def test_receipt_validation_blocking_and_fast_path_have_zero_drift(self):
+        from factonio import formal_verification as fv
+        from tests._mechanical_verify import MECHANICAL_CHECKS, SHA, _receipt
+
+        kw = {"target_mode": "pr", "head_sha": SHA, "pr_number": 7, "base_branch": "main"}
+        failing = {**MECHANICAL_CHECKS, "cqs_ok": False, "scripts_ok": False, "status": "fail"}
+        for receipt in (_receipt(), _receipt(scenarios=[]), _receipt(mechanical_checks=failing),
+                        _receipt(harness_present=False, mechanical_checks={"status": "skipped", "ran": False})):
+            legacy = self._legacy(receipt)
+            self.assertNotIn("mechanical_checks", legacy)
+            self.assertEqual(fv.validate_mechanical_verify_receipt(legacy, **kw),
+                             fv.validate_mechanical_verify_receipt(receipt, **kw))
+            self.assertEqual(fv.mechanical_verify_blocking_reasons(legacy), fv.mechanical_verify_blocking_reasons(receipt))
+            self.assertEqual(fv.derive_fast_path_from_receipt(legacy, rigor="standard"),
+                             fv.derive_fast_path_from_receipt(receipt, rigor="standard"))
+        self.assertTrue(fv.validate_mechanical_verify_receipt(self._legacy(_receipt()), **kw)[0])
+        mixed = {**_receipt(), "mechanical_checks": None, "local_layer_a": dict(MECHANICAL_CHECKS)}
+        ok, errors = fv.validate_mechanical_verify_receipt(mixed, **kw)
+        self.assertFalse(ok)
+        self.assertIn("local Mechanical Checks status is None", errors)
+        timed = self._legacy(_receipt(mechanical_checks={**MECHANICAL_CHECKS, "duration_s": 1.0}))
+        timed["local_layer_a"]["duration_s"] = -1
+        ok, errors = fv.validate_mechanical_verify_receipt(timed, **kw)
+        self.assertFalse(ok)
+        self.assertIn("local_layer_a duration_s must be a finite non-negative number", errors)
+        canonical_timed = {**_receipt(), "mechanical_checks": {**MECHANICAL_CHECKS, "duration_s": -1}}
+        self.assertIn("mechanical_checks duration_s must be a finite non-negative number",
+                      fv.validate_mechanical_verify_receipt(canonical_timed, **kw)[1])
+        self.assertNotIn("local_layer_a", fv.build_mechanical_verify_evidence(
+            target_mode="pr", repo="a/b", head_sha=SHA, pr_number=1, ci_gate=_receipt()["ci_gate"]))
+
+    def test_reused_legacy_receipts_are_canonicalized(self):
+        from factonio.orchestrator.mechanical_verify import canonical_receipt
+
+        self.assertEqual(canonical_receipt({"local_layer_a": {"ok": True}, "x": 1}), {"mechanical_checks": {"ok": True}, "x": 1})
+        self.assertEqual(canonical_receipt({"mechanical_checks": None, "local_layer_a": {"ok": True}}),
+                         {"mechanical_checks": None})
+        self.assertEqual(canonical_receipt({"x": 1}), {"x": 1})
+        for bad in (None, [], "receipt"):
+            self.assertEqual(canonical_receipt(bad), {})
+
+    def test_legacy_live_snapshot_check_groups_normalize_identically(self):
+        from factonio.trail.live_progress import new_live_snapshot, normalize_live_snapshot, set_check_group
+
+        snap = new_live_snapshot(tenant="t1", repo="acme-sample", repo_slug="acme-sample", target_mode="pr",
+                                 pr_number=7, branch=None, base_branch="main", head_sha="a" * 40, ci_policy="auto",
+                                 ci_required=False, writer_pid=os.getpid(), now_iso="2026-01-01T00:00:00Z")
+        snap = set_check_group(snap, "harness", "running", "2026-01-01T00:00:01Z")
+        legacy = {("pillars" if k == "check_groups" else k): v for k, v in snap.items()}
+        self.assertEqual(normalize_live_snapshot(legacy), normalize_live_snapshot(snap))
+        self.assertIsNotNone(normalize_live_snapshot(legacy))
+        self.assertIsNone(normalize_live_snapshot({**legacy, "check_groups": None}))
+
+    def test_local_status_accepts_legacy_spawn_rows(self):
+        target = {"branch": "f", "base_branch": "main", "head_sha": "a" * 40}
+        receipt = {"ran": True, "ok": True, "hooks_ok": True}
+        standard = [{"task_id": "d1", "phase": "verify-diff"}]
+        cases = (({"blackbox_mode": "layer_a_deterministic", "layer_a_receipt": receipt}, "pass"),
+                 ({"blackbox_mode": "layer_a_deterministic", "layer_a_receipt": {**receipt, "hooks_ok": False}}, "failed"),
+                 ({"blackbox_mode": "mechanical_only", "mechanical_checks_receipt": None, "layer_a_receipt": receipt},
+                  "failed"),
+                 ({"blackbox_mode": "layer_a_and_b", "layer_a_receipt": receipt}, "none"))
+        for extra, want in cases:
+            row = {"decision": "spawn_verify", "evidence": {"verify_code_task_id": "d1", **target, **extra}}
+            with mock.patch.object(verification, "query_decisions_safe", return_value=[row]):
+                self.assertEqual(verification._mechanical_only_status(
+                    standard, branch="f", base_branch="main", sha="a" * 40, tenant="t", trail_db=None), want, extra)
+
 
 if __name__ == "__main__":
     unittest.main()

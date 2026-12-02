@@ -11,7 +11,7 @@ base ref, classifies drift (`doc_drift` / `harness_gap` / `product_regression`),
 
 This package is the public facade over `schema` and `markdown` (pure core: constants, validation, glob
 matching, playbook rendering / parsing), `runtime` (git / filesystem / subprocess primitives), `detect`, `cqs`,
-`loosening`, `check`, `layer_a`, `phase_3a`, `prove` and `audit`. It is also the single home of every patchable seam: the
+`loosening`, `check`, `mechanical_checks`, `mechanical_verify`, `prove` and `audit`. It is also the single home of every patchable seam: the
 submodules look `_git_ro`, `_run_command`, `_run_doctor`, `_toolchain_prober`, `_phases_for`,
 `_ARCHITECTURE_TEMPLATE`, `_MAX_LIVE_SCAN`, `run_git`, `shutil` and `subprocess` up here at
 call time (`runtime.facade()`), so `mock.patch("factonio.harness.<name>")` reaches them.
@@ -84,13 +84,13 @@ from .loosening import (
 from .check import (
     check_harness as check_harness,
 )
-from .layer_a import (
-    LAYER_A_MAX_ENTRIES as LAYER_A_MAX_ENTRIES,
+from .mechanical_checks import (
+    MECHANICAL_CHECKS_MAX_ENTRIES as MECHANICAL_CHECKS_MAX_ENTRIES,
     resolve_holdout_scope as resolve_holdout_scope,
-    run_blackbox_layer_a as run_blackbox_layer_a,
+    run_mechanical_checks as run_mechanical_checks,
 )
-from .phase_3a import (
-    run_phase_3a_local as run_phase_3a_local,
+from .mechanical_verify import (
+    run_mechanical_verify_local as run_mechanical_verify_local,
 )
 from .prove import (
     bootstrap_verify_harness as bootstrap_verify_harness,
@@ -113,7 +113,7 @@ from . import (
     detect as _detect,
     cqs as _cqs,
     loosening as _loosening,
-    layer_a as _layer_a,
+    mechanical_checks as _mechanical_checks,
     prove as _prove,
 )
 
@@ -141,7 +141,7 @@ _merge_gate = _loosening.merge_gate
 _mutation_loosening = _loosening.mutation_loosening
 _parse_md_hooks = _markdown.parse_md_hooks
 _phases_for = _detect.phases_for
-_remove_temp_dir = _layer_a.remove_temp_dir
+_remove_temp_dir = _mechanical_checks.remove_temp_dir
 _run_command = _runtime.run_command_default
 _run_doctor = _runtime.run_doctor_default
 _snapshot_cqs_state = _cqs.snapshot_cqs_state
@@ -163,7 +163,7 @@ __all__ = [
     "HARNESS_SCHEMA_VERSION",
     "HOOK_KINDS",
     "HOOK_META_KEYS",
-    "LAYER_A_MAX_ENTRIES",
+    "MECHANICAL_CHECKS_MAX_ENTRIES",
     "MAX_DEPTH",
     "MAX_FILE_BYTES",
     "MAX_OUTPUT_CHARS",
@@ -196,9 +196,9 @@ __all__ = [
     "render_verify_md",
     "resolve_holdout_scope",
     "resolve_parallel_hooks",
-    "run_blackbox_layer_a",
+    "run_mechanical_checks",
     "run_cqs_checks",
-    "run_phase_3a_local",
+    "run_mechanical_verify_local",
     "run_harness_hooks",
     "show_harness",
     "split_sections",

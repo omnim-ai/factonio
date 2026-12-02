@@ -1,12 +1,12 @@
 """Read-only SQLite metrics and Thread Cards queries over Hermes kanban.db.
 
-Public facade for the ``metrics/`` subpackage: `kpi` (factory KPIs, Layer A tallies, `metric_snapshots`
+Public facade for the ``metrics/`` subpackage: `kpi` (factory KPIs, Mechanical Checks tallies, `metric_snapshots`
 capture) and `cards` (Thread Cards and their workstream / arena enrichment). Every public name, re-export and
 legacy private alias of the former monolithic ``metrics.py`` is importable from here, and this module is the
 single home of every patchable seam: the submodules look ``record_metric_snapshot``, ``compute_metrics``,
 ``default_kanban_db_path``, ``query_decisions``, ``summarize_trail``, ``summarize_metric_snapshots``,
 ``best_effort``, ``list_repos``, ``resolve_default_max_fix_rounds``, ``get_root_hermes_home_path``,
-``list_arena_summaries``, ``workstream_modes_from_trail``, ``workstream_repos_from_trail``, ``deterministic_verify_from_trail``,
+``list_arena_summaries``, ``workstream_modes_from_trail``, ``workstream_repos_from_trail``, ``mechanical_verify_from_trail``,
 ``merged_prs_from_trail``, ``read_summary_details``, ``_open_ro``, ``_table_columns`` and ``logger`` up here at call time, so
 ``mock.patch("factonio.metrics.<name>")`` reaches every caller.
 """
@@ -43,7 +43,7 @@ from ..trail import (
     BEST_EFFORT_BUDGET_S,
     best_effort,
     contains_holdout_reference,
-    deterministic_verify_from_trail,
+    mechanical_verify_from_trail,
     merged_prs_from_trail,
     query_decisions,
     read_live_check_progress,
@@ -55,7 +55,7 @@ from ..trail import (
 )
 from ..validators import OWNER_REPO_RE, SLUG_RE, is_full_sha, safe_tenant_dirname
 from ..verification import (  # public re-exports: verification projections moved out of metrics
-    BLACKBOX_MODE_LAYER_A_DETERMINISTIC,
+    BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY,
     aggregate_panel_verdicts,
     card_targets,
     card_verdict,
@@ -72,7 +72,7 @@ from ..verification import (  # public re-exports: verification projections move
     parse_workstream_mode,
     summarize_panel,
     text_or_none,
-    valid_layer_a_receipt,
+    valid_mechanical_checks_receipt,
 )
 from ..vocabulary import INCONCLUSIVE_VERDICTS, REJECT_VERDICTS, VERIFY_PHASES
 
@@ -104,7 +104,7 @@ _VERIFY_PHASES = VERIFY_PHASES
 
 __all__ = [
     "BEST_EFFORT_BUDGET_S",
-    "BLACKBOX_MODE_LAYER_A_DETERMINISTIC",
+    "BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY",
     "INCONCLUSIVE_VERDICTS",
     "OWNER_REPO_RE",
     "PLUGIN_ID",
@@ -124,7 +124,7 @@ __all__ = [
     "compute_metrics",
     "contains_holdout_reference",
     "default_kanban_db_path",
-    "deterministic_verify_from_trail",
+    "mechanical_verify_from_trail",
     "expected_panel_lane_ids",
     "extract_local_target",
     "get_root_hermes_home_path",
@@ -154,7 +154,7 @@ __all__ = [
     "table_columns",
     "text_or_none",
     "thread_cards",
-    "valid_layer_a_receipt",
+    "valid_mechanical_checks_receipt",
     "workstream_modes_from_trail",
     "workstream_repos_from_trail",
 ]

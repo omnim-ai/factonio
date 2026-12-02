@@ -1,9 +1,9 @@
-"""Live Phase 3a progress: one atomic JSON snapshot per running target, outside every git checkout.
+"""Live Mechanical Verification progress: one atomic JSON snapshot per running target, outside every git checkout.
 
 `<root HERMES_HOME>/plugin-data/factonio/live-checks/<sha256>.json`, keyed by the canonical
 ``(tenant, repo_slug, target_mode, pr_number | branch)`` so same-number PRs or same-name branches in distinct
 repositories or Workstreams never share a file. The writer (`LiveCheckTracker`, driven by
-`orchestrator.run_deterministic_verify`) replaces the file atomically (temp file + `os.replace`) and removes it in a
+`orchestrator.run_mechanical_verify`) replaces the file atomically (temp file + `os.replace`) and removes it in a
 ``finally``; `read_live_check_progress` is strictly read-only (never ``mkdir``) and fails closed on a missing
 directory, symlinks, malformed or barrier-tainted JSON, a dead writer PID or a stale ``updated_at``.
 
@@ -32,9 +32,10 @@ from ..validators import SLUG_RE, is_full_sha
 from ..vocabulary import (
     GATE_VERIFY_ON_CI_POLICIES,
     HOOK_KINDS,
-    PHASE_3A_HOOK_STATUSES,
-    PHASE_3A_PILLAR_STATES,
-    PHASE_3A_PILLARS,
+    MECHANICAL_CHECK_GROUPS,
+    MECHANICAL_CHECK_STATES,
+    MECHANICAL_HOOK_STATUSES,
+    canonical_or_legacy,
     contains_holdout_reference,
     duration_or_none,
     is_public_hook_name,
@@ -115,8 +116,8 @@ def _opt_timeout(value: Any) -> bool:
     return value is None or timeout_or_none(value) is not None
 
 
-def _norm_pillar(raw: Any) -> Optional[dict[str, Any]]:
-    if not isinstance(raw, Mapping) or raw.get("state") not in PHASE_3A_PILLAR_STATES:
+def _norm_check_group(raw: Any) -> Optional[dict[str, Any]]:
+    if not isinstance(raw, Mapping) or raw.get("state") not in MECHANICAL_CHECK_STATES:
         return None
     if not _opt_iso(raw.get("started_at")) or not _opt_duration(raw.get("duration_s")):
         return None
@@ -124,7 +125,7 @@ def _norm_pillar(raw: Any) -> Optional[dict[str, Any]]:
 
 
 def _norm_hook(raw: Any) -> Optional[dict[str, Any]]:
-    if not isinstance(raw, Mapping) or raw.get("status") not in PHASE_3A_HOOK_STATUSES:
+    if not isinstance(raw, Mapping) or raw.get("status") not in MECHANICAL_HOOK_STATUSES:
         return None
     if not (_clean_str(raw.get("name")) and is_public_hook_name(raw["name"])):
         return None
@@ -176,17 +177,17 @@ def _norm_flags(raw: Mapping[str, Any]) -> Optional[dict[str, Any]]:
 
 
 def _norm_parts(raw: Mapping[str, Any]) -> Optional[tuple[dict[str, Any], list[dict[str, Any]]]]:
-    pillars_raw, hooks_raw = raw.get("pillars"), raw.get("hooks")
-    if not isinstance(pillars_raw, Mapping) or not isinstance(hooks_raw, list) or len(hooks_raw) > MAX_LIVE_HOOKS:
+    check_groups_raw, hooks_raw = canonical_or_legacy(raw, "check_groups", "pillars"), raw.get("hooks")
+    if not isinstance(check_groups_raw, Mapping) or not isinstance(hooks_raw, list) or len(hooks_raw) > MAX_LIVE_HOOKS:
         return None
-    pillars = {p: _norm_pillar(pillars_raw.get(p)) for p in PHASE_3A_PILLARS}
+    check_groups = {p: _norm_check_group(check_groups_raw.get(p)) for p in MECHANICAL_CHECK_GROUPS}
     hooks = [_norm_hook(h) for h in hooks_raw]
-    if any(v is None for v in pillars.values()) or any(h is None for h in hooks):
+    if any(v is None for v in check_groups.values()) or any(h is None for h in hooks):
         return None
     names = [h["name"] for h in hooks if h is not None]
     if len(set(names)) != len(names):
         return None
-    return {p: v for p, v in pillars.items() if v is not None}, [h for h in hooks if h is not None]
+    return {p: v for p, v in check_groups.items() if v is not None}, [h for h in hooks if h is not None]
 
 
 def normalize_live_snapshot(raw: Any) -> Optional[dict[str, Any]]:
@@ -199,7 +200,7 @@ def normalize_live_snapshot(raw: Any) -> Optional[dict[str, Any]]:
     if identity is None or target is None or flags is None or parts is None:
         return None
     return {"schema_version": LIVE_SNAPSHOT_SCHEMA_VERSION, **identity, **target, **flags,
-            "pillars": parts[0], "hooks": parts[1]}
+            "check_groups": parts[0], "hooks": parts[1]}
 
 
 def snapshot_target(snapshot: Mapping[str, Any]) -> Any:
@@ -242,17 +243,17 @@ def _planned_hooks(event: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 def _formal_rollup(snap: dict[str, Any], now_iso: str) -> None:
-    """The ``formal`` pillar follows the `formal_spec` hooks: running from the first start, final once all ended."""
+    """The ``formal`` check_group follows the `formal_spec` hooks: running from the first start, final once all ended."""
     formal = [h for h in snap["hooks"] if h["kind"] == "formal_spec"]
-    pillar = dict(snap["pillars"]["formal"])
+    check_group = dict(snap["check_groups"]["formal"])
     if not formal:
-        pillar.update(state="skipped")
+        check_group.update(state="skipped")
     elif all(h["status"] in _TERMINAL_HOOK for h in formal):
-        pillar.update(state="pass" if all(h["status"] == "pass" for h in formal) else "fail",
+        check_group.update(state="pass" if all(h["status"] == "pass" for h in formal) else "fail",
                       duration_s=round(sum(h["duration_s"] or 0.0 for h in formal), 3))
     elif any(h["status"] != "pending" for h in formal):
-        pillar.update(state="running", started_at=pillar["started_at"] or now_iso)
-    snap["pillars"] = {**snap["pillars"], "formal": pillar}
+        check_group.update(state="running", started_at=check_group["started_at"] or now_iso)
+    snap["check_groups"] = {**snap["check_groups"], "formal": check_group}
 
 
 def _on_hook_event(snap: dict[str, Any], event: Mapping[str, Any], now_iso: str) -> None:
@@ -283,31 +284,31 @@ def apply_progress_event(snapshot: Mapping[str, Any], event: Any, now_iso: str) 
     return snap
 
 
-def set_pillar(snapshot: Mapping[str, Any], name: str, state: str, now_iso: str,
+def set_check_group(snapshot: Mapping[str, Any], name: str, state: str, now_iso: str,
                duration_s: Optional[float] = None) -> dict[str, Any]:
-    """The snapshot with pillar ``name`` moved to ``state`` (``running`` stamps ``started_at`` once)."""
-    if name not in PHASE_3A_PILLARS or state not in PHASE_3A_PILLAR_STATES:
+    """The snapshot with check_group ``name`` moved to ``state`` (``running`` stamps ``started_at`` once)."""
+    if name not in MECHANICAL_CHECK_GROUPS or state not in MECHANICAL_CHECK_STATES:
         return {**snapshot}
-    pillar = dict(snapshot["pillars"][name])
-    pillar["state"] = state
+    check_group = dict(snapshot["check_groups"][name])
+    check_group["state"] = state
     if state == "running":
-        pillar["started_at"] = pillar["started_at"] or now_iso
+        check_group["started_at"] = check_group["started_at"] or now_iso
     elif duration_or_none(duration_s) is not None:
-        pillar["duration_s"] = duration_or_none(duration_s)
-    return {**snapshot, "updated_at": now_iso, "pillars": {**snapshot["pillars"], name: pillar}}
+        check_group["duration_s"] = duration_or_none(duration_s)
+    return {**snapshot, "updated_at": now_iso, "check_groups": {**snapshot["check_groups"], name: check_group}}
 
 
 def new_live_snapshot(*, tenant: str, repo: str, repo_slug: str, target_mode: str, pr_number: Optional[int],
                       branch: Optional[str], base_branch: Optional[str], head_sha: Optional[str],
                       ci_policy: Optional[str], ci_required: bool, writer_pid: int, now_iso: str) -> dict[str, Any]:
-    """A fresh snapshot: every pillar ``queued``, no hooks yet."""
+    """A fresh snapshot: every check_group ``queued``, no hooks yet."""
     return {
         "schema_version": LIVE_SNAPSHOT_SCHEMA_VERSION, "writer_pid": writer_pid, "tenant": tenant, "repo": repo,
         "repo_slug": canonical_repo_key(repo_slug), "target_mode": target_mode,
         "pr_number": pr_number if target_mode == "pr" else None, "branch": branch, "base_branch": base_branch,
         "head_sha": head_sha, "started_at": now_iso, "updated_at": now_iso, "ci_policy": ci_policy,
         "ci_required": ci_required is True, "harness_present": False, "active_timeout_s": None,
-        "pillars": {p: {"state": "queued", "started_at": None, "duration_s": None} for p in PHASE_3A_PILLARS},
+        "check_groups": {p: {"state": "queued", "started_at": None, "duration_s": None} for p in MECHANICAL_CHECK_GROUPS},
         "hooks": [],
     }
 
@@ -320,27 +321,27 @@ def _live_counts(hooks: list[dict[str, Any]]) -> dict[str, int]:
 
 
 def live_gate_entry(snapshot: Mapping[str, Any]) -> dict[str, Any]:
-    """The `GET /cards` ``deterministic_gates`` entry of a normalized live snapshot (``live: true``)."""
-    pillars = {p: dict(snapshot["pillars"][p]) for p in PHASE_3A_PILLARS}
+    """The `GET /cards` ``mechanical_verifications`` entry of a normalized live snapshot (``live: true``)."""
+    check_groups = {p: dict(snapshot["check_groups"][p]) for p in MECHANICAL_CHECK_GROUPS}
     return {
         "decision_id": None, "live": True, "ts": snapshot["started_at"], "started_at": snapshot["started_at"],
         "updated_at": snapshot["updated_at"], "repo": snapshot["repo"], "repo_slug": snapshot["repo_slug"],
         "target_mode": snapshot["target_mode"], "pr_number": snapshot["pr_number"], "branch": snapshot["branch"],
         "base_branch": snapshot["base_branch"], "head_sha": snapshot["head_sha"], "status": "running", "ok": False,
-        "harness_present": snapshot["harness_present"], "local_layer_a": pillars["harness"]["state"],
-        "formal_spec": pillars["formal"]["state"],
+        "harness_present": snapshot["harness_present"], "mechanical_checks": check_groups["harness"]["state"],
+        "formal_spec": check_groups["formal"]["state"],
         "ci_gate": {"policy": snapshot["ci_policy"], "required": snapshot["ci_required"],
-                    "status": pillars["ci"]["state"]},
-        "gate_loosening": False, "formal_in_sync": pillars["formal"]["state"] == "pass",
+                    "status": check_groups["ci"]["state"]},
+        "gate_loosening": False, "formal_in_sync": check_groups["formal"]["state"] == "pass",
         "counts": _live_counts(list(snapshot["hooks"])), "blackbox_mode": None, "scenario_count": 0,
-        "public_error_count": 0, "scenario_symptom_error_count": 0, "duration_s": None, "pillars": pillars,
-        "pillar_durations": {p: pillars[p]["duration_s"] for p in PHASE_3A_PILLARS},
+        "public_error_count": 0, "scenario_symptom_error_count": 0, "duration_s": None, "check_groups": check_groups,
+        "check_group_durations": {p: check_groups[p]["duration_s"] for p in MECHANICAL_CHECK_GROUPS},
         "hooks": [dict(h) for h in snapshot["hooks"]],
     }
 
 
 def gate_target_key(gate: Mapping[str, Any]) -> tuple[str, Any, Any]:
-    """``(repo_slug, target_mode, pr_number | branch)`` of a ``deterministic_gates`` entry."""
+    """``(repo_slug, target_mode, pr_number | branch)`` of a ``mechanical_verifications`` entry."""
     mode = gate.get("target_mode")
     return (canonical_repo_key(gate.get("repo_slug")), mode, gate.get("pr_number") if mode == "pr" else gate.get("branch"))
 
@@ -390,7 +391,7 @@ def write_live_check_progress(snapshot: Mapping[str, Any]) -> Path:
     ``OSError`` when the live directory is not a real directory or the write fails (the temp file is removed)."""
     clean = normalize_live_snapshot(snapshot)
     if clean is None:
-        raise ValueError("live Phase 3a snapshot is malformed or barrier-tainted")
+        raise ValueError("live Mechanical Verification snapshot is malformed or barrier-tainted")
     directory = live_checks_dir()
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     if not _real_dir(directory):
@@ -467,7 +468,7 @@ def clear_live_check_progress(snapshot: Mapping[str, Any]) -> bool:
 
 def read_live_check_progress(tenants: Iterable[Any], *, now: Optional[datetime] = None,
                              pid_alive: Callable[[int], bool] = _pid_alive) -> dict[str, list[dict[str, Any]]]:
-    """``{tenant: [live deterministic_gates entry, ...]}`` of every active, non-stale live snapshot.
+    """``{tenant: [live mechanical_verifications entry, ...]}`` of every active, non-stale live snapshot.
 
     Strictly read-only: never creates the live directory. Symlinked directories or files, malformed or barrier-tainted
     JSON, a file whose name is not its own canonical key, a dead writer PID and a stale ``updated_at`` are all
@@ -495,7 +496,7 @@ def read_live_check_progress(tenants: Iterable[Any], *, now: Optional[datetime] 
 
 
 class LiveCheckTracker:
-    """Best-effort writer of one Phase 3a run's live snapshot: no method ever raises or changes the gate outcome.
+    """Best-effort writer of one Mechanical Verification run's live snapshot: no method ever raises or changes the gate outcome.
 
     ``snapshot`` only ever holds a state that normalizes (a candidate that does not is dropped before it replaces
     it), and `clear` removes exactly the last snapshot this tracker successfully published."""
@@ -538,15 +539,15 @@ class LiveCheckTracker:
         self._accept({**self.snapshot, "updated_at": _now_iso()})
         self.publish()
 
-    def pillar(self, name: str, state: str) -> None:
-        """Move pillar ``name`` to ``state``; leaving ``running`` records its monotonic wall duration."""
+    def check_group(self, name: str, state: str) -> None:
+        """Move check_group ``name`` to ``state``; leaving ``running`` records its monotonic wall duration."""
         now = self._clock()
         duration = None
         if state == "running":
             self._marks.setdefault(name, now)
         elif name in self._marks:
             duration = round(now - self._marks.pop(name), 3)
-        if self._accept(set_pillar(self.snapshot, name, state, _now_iso(), duration)):
+        if self._accept(set_check_group(self.snapshot, name, state, _now_iso(), duration)):
             self.publish()
 
     def progress(self, event: dict[str, Any]) -> None:

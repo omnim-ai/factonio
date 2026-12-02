@@ -1,7 +1,7 @@
 """Local-only Git repositories and GitHub Enterprise Server (GHES) hosts (Wave 5 Unit 3).
 
 Covers the pure host / repo-spec validators, `git_cli.run_gh` ``GH_HOST`` routing, local-only registration and
-its fail-closed refusal of every remote-forge operation, an offline Build -> Phase 3a -> Phase 3b local-branch
+its fail-closed refusal of every remote-forge operation, an offline Build -> Mechanical Verification -> AI Verification local-branch
 flow, and GHES ``host`` persistence and propagation across `gh` calls.
 """
 
@@ -16,7 +16,7 @@ from typing import Any
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
-from tests._phase3a import start_legacy_gate_stub, stop_legacy_gate_stub
+from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub
 from tests._repo_fixtures import _cli, _commit, _get_task, _git, _git_env, _set_repo_field, _tools
 
 if str(PLUGIN_ROOT.parent) not in sys.path:
@@ -461,9 +461,9 @@ class TestLocalOnlyRemoteOpsFailClosed(unittest.TestCase):
 
 
 class TestOfflineLocalFlow(unittest.TestCase):
-    def test_build_phase3a_and_verify_run_without_gh_or_network(self):
+    def test_build_mechanical_verify_and_verify_run_without_gh_or_network(self):
         from factonio import git_cli
-        from factonio.orchestrator import run_deterministic_verify, spawn_implementation_card, spawn_verification_pair
+        from factonio.orchestrator import run_mechanical_verify, spawn_implementation_card, spawn_verification_pair
         from factonio.repos import add_repo
 
         with isolated_hermes_home() as home:
@@ -487,7 +487,7 @@ class TestOfflineLocalFlow(unittest.TestCase):
                     _git(repo, "checkout", "-q", "-b", "feat/x")
                     sha = _commit(repo, {"x.txt": "x\n"}, "feat")
                     _git(repo, "checkout", "-q", "trunk")
-                gate = run_deterministic_verify("local-app", "t-off", branch="feat/x", head_sha=sha)
+                gate = run_mechanical_verify("local-app", "t-off", branch="feat/x", head_sha=sha)
                 self.assertTrue(gate["ok"], gate)
                 self.assertEqual(gate["receipt"]["ci_gate"]["status"], "skipped")
                 res = spawn_verification_pair("local-app", "t-off", branch="feat/x", head_sha=sha)

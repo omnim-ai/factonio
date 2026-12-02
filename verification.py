@@ -24,8 +24,9 @@ from .trail import query_decisions as query_decisions, query_decisions_safe as q
 from .validators import FULL_SHA_LOWER_PATTERN, FULL_SHA_RE, validate_unit_slug
 from .vocabulary import (
     ARENA_TARGETS,
-    BLACKBOX_MODE_LAYER_A_DETERMINISTIC,
-    BLACKBOX_MODE_LAYER_A_AND_B as BLACKBOX_MODE_LAYER_A_AND_B,  # public re-export (orchestrator, metrics)
+    BEHAVIOR_CHECK_MODE_FULL as BEHAVIOR_CHECK_MODE_FULL,  # public re-export (orchestrator, metrics)
+    BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY,
+    BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY,
     INACTIVE_CARD_STATUSES,
     INCONCLUSIVE_VERDICTS,
     PASS_VERDICTS,
@@ -33,8 +34,9 @@ from .vocabulary import (
     VERIFY_PHASES,
     WORKER_PROFILE,
     WORKSTREAM_KINDS,
+    canonical_or_legacy,
     contains_holdout_reference,
-    layer_a_failed_flags,
+    mechanical_check_failed_flags,
     normalize_card_phase,
 )
 
@@ -679,14 +681,14 @@ def _apply_panel_status(
         out.update(verified=True, reason=f"Panel {pid} passed with every expected lane at {sha}.")
 
 
-def valid_layer_a_receipt(receipt: Any) -> bool:
-    """A clean, passing deterministic Black-Box Layer A receipt (`harness.run_blackbox_layer_a` `layer_a_result`).
+def valid_mechanical_checks_receipt(receipt: Any) -> bool:
+    """A clean, passing Mechanical Checks receipt (`harness.run_mechanical_checks` `mechanical_checks_result`).
 
-    Fail closed: a mapping with ``ran is True`` and ``ok is True``, every boolean sub-flag (`layer_a_failed_flags`)
+    Fail closed: a mapping with ``ran is True`` and ``ok is True``, every boolean sub-flag (`mechanical_check_failed_flags`)
     exactly ``True``, no ``False`` / ``None`` value, and no holdout reference in any key or value."""
     if not isinstance(receipt, Mapping) or receipt.get("ran") is not True or receipt.get("ok") is not True:
         return False
-    if layer_a_failed_flags(receipt) or any(v is False or v is None for v in receipt.values()):
+    if mechanical_check_failed_flags(receipt) or any(v is False or v is None for v in receipt.values()):
         return False
     return not contains_holdout_reference(json.dumps(receipt, sort_keys=True, default=str))
 
@@ -696,12 +698,12 @@ def _evidence_id(ev: Mapping[str, Any], keys: tuple[str, ...]) -> Any:
     return next((ev[key] for key in keys if ev.get(key) is not None), None)
 
 
-def _layer_a_row_matches(ev: Mapping[str, Any], *, branch: str, base_branch: str, sha: str) -> bool:
+def _mechanical_checks_row_matches(ev: Mapping[str, Any], *, branch: str, base_branch: str, sha: str) -> bool:
     return (_evidence_id(ev, _BEHAVIOR_CARD_KEYS) is None
             and (ev.get("branch"), ev.get("base_branch"), ev.get("head_sha")) == (branch, base_branch, sha))
 
 
-def _deterministic_layer_a_status(
+def _mechanical_only_status(
     standard: list[dict[str, Any]],
     *,
     branch: str,
@@ -710,11 +712,11 @@ def _deterministic_layer_a_status(
     tenant: Optional[str],
     trail_db: Optional[Path],
 ) -> str:
-    """``pass`` / ``failed`` / ``none`` for the zero-LLM Black-Box Layer A recorded on `spawn_verify` (read-only).
+    """``pass`` / ``failed`` / ``none`` for the zero-LLM Mechanical Checks recorded on `spawn_verify` (read-only).
 
-    Only the newest non-superseded ``layer_a_deterministic`` row naming one of ``standard``'s ``verify-diff`` cards
+    Only the newest non-superseded ``mechanical_only`` (or historical ``layer_a_deterministic``) row naming one of ``standard``'s ``verify-diff`` cards
     counts. It passes only with no Black-Box card ids, the exact ``(branch, base_branch, head_sha)`` target and a
-    `valid_layer_a_receipt`; any mismatch or malformed receipt is ``failed`` (fail closed)."""
+    `valid_mechanical_checks_receipt`; any mismatch or malformed receipt is ``failed`` (fail closed)."""
     diff_ids = {str(c["task_id"]) for c in standard if c["phase"] == "verify-diff"}
     rows = query_decisions_safe(tenant=tenant or None, phase="verify", limit=500, db_path=trail_db,
                                 include_superseded=False, query_fn=query_decisions)
@@ -722,12 +724,13 @@ def _deterministic_layer_a_status(
         return "none"
     for row in rows:
         ev = row.get("evidence") or {}
-        if row.get("decision") != "spawn_verify" or ev.get("blackbox_mode") != BLACKBOX_MODE_LAYER_A_DETERMINISTIC:
+        if row.get("decision") != "spawn_verify" or ev.get("blackbox_mode") not in BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY:
             continue
         if str(_evidence_id(ev, _CODE_TASK_KEYS)) not in diff_ids:
             continue
-        target_ok = _layer_a_row_matches(ev, branch=branch, base_branch=base_branch, sha=sha)
-        return "pass" if target_ok and valid_layer_a_receipt(ev.get("layer_a_receipt")) else "failed"
+        target_ok = _mechanical_checks_row_matches(ev, branch=branch, base_branch=base_branch, sha=sha)
+        receipt = canonical_or_legacy(ev, "mechanical_checks_receipt", "layer_a_receipt")
+        return "pass" if target_ok and valid_mechanical_checks_receipt(receipt) else "failed"
     return "none"
 
 
@@ -742,26 +745,26 @@ def _apply_standard_status(
     blockers: list[dict[str, Any]],
     blocker_note: str,
     sha: str,
-    layer_a: str,
+    mechanical_checks: str,
 ) -> None:
-    """Standard-pair decision: blockers refuse; a passing deterministic Layer A (``layer_a``) stands in for the
-    missing Black-Box card, a failed one refuses; otherwise every card must be a done explicit pass."""
+    """Standard-pair decision: blockers refuse; passing Mechanical Checks (``mechanical_checks``) stand in for the
+    missing Behavior Check card, failed ones refuse; otherwise every card must be a done explicit pass."""
     out["mode"] = "standard"
     if blockers:
         rejected = any(verdict_bucket(b["verdict"]) == "reject" for b in blockers)
         out.update(consensus="reject" if rejected else "inconclusive", reason=blocker_note)
         return
-    if layer_a != "none":
-        out["blackbox_mode"] = BLACKBOX_MODE_LAYER_A_DETERMINISTIC
-    if layer_a == "failed":
-        out.update(consensus="pending", reason="Deterministic Black-Box Layer A receipt is missing, malformed, "
+    if mechanical_checks != "none":
+        out["blackbox_mode"] = BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY
+    if mechanical_checks == "failed":
+        out.update(consensus="pending", reason="Mechanical Checks receipt is missing, malformed, "
                    "mismatched or not passing: the target cannot be verified without a Black-Box card.")
         return
     diff_ok = _phase_passed(standard, "verify-diff")
-    bb_ok = layer_a == "pass" or _phase_passed(standard, "verify-blackbox")
+    bb_ok = mechanical_checks == "pass" or _phase_passed(standard, "verify-blackbox")
     all_ok = all(c["status"] == "done" and c["verdict"] == "pass" for c in standard)
     if diff_ok and bb_ok and all_ok:
-        bb_label = "deterministic Black-Box Layer A" if layer_a == "pass" else "verify-blackbox"
+        bb_label = "Mechanical Checks" if mechanical_checks == "pass" else "verify-blackbox"
         out.update(verified=True, consensus="pass", reason=f"verify-diff and {bb_label} passed at {sha}.")
         return
     missing = [p for p, ok in (("verify-diff", diff_ok), ("verify-blackbox", bb_ok)) if not ok]
@@ -796,11 +799,11 @@ def local_branch_verification_status(
     ``consensus: pass`` with ``merge_allowed`` and no missing lane (an unknown roster fails closed).
     Otherwise the standard pair needs a ``done`` ``verify-diff`` and a ``done`` ``verify-blackbox``
     card, every matching card ``done`` with an explicit ``pass`` verdict. Without any ``verify-blackbox`` card,
-    a ``spawn_verify`` row recording a passing deterministic Black-Box Layer A receipt for that exact target and
-    ``verify-diff`` card stands in for it (``blackbox_mode: layer_a_deterministic``); a missing, malformed,
+    a ``spawn_verify`` row recording passing Mechanical Checks receipt for that exact target and
+    ``verify-diff`` card stands in for it (``blackbox_mode: mechanical_only``); a missing, malformed,
     mismatched or failing receipt refuses. Any rejecting or inconclusive standard card at that SHA refuses in
     both modes. Returns ``{verified, mode, consensus, reason, panel_id, base_branch, lanes}`` (plus
-    ``blackbox_mode`` for a deterministic Layer A); `kanban.db` is opened ``mode=ro`` and never created.
+    ``blackbox_mode`` for Mechanical Checks only); `kanban.db` is opened ``mode=ro`` and never created.
     """
     sha = head_sha.strip().lower() if isinstance(head_sha, str) else ""
     repo_key = repo.strip().lower() if isinstance(repo, str) else ""
@@ -833,9 +836,10 @@ def local_branch_verification_status(
         _apply_panel_status(out, panels, blockers=blockers, blocker_note=blocker_note, sha=sha, trail_db=trail_db)
         return out
     has_bb_card = any(c["phase"] == "verify-blackbox" for c in standard)
-    layer_a = "none" if has_bb_card else _deterministic_layer_a_status(
+    mechanical_checks = "none" if has_bb_card else _mechanical_only_status(
         standard, branch=branch, base_branch=bases[0], sha=sha, tenant=tenant, trail_db=trail_db)
-    _apply_standard_status(out, standard, blockers=blockers, blocker_note=blocker_note, sha=sha, layer_a=layer_a)
+    _apply_standard_status(out, standard, blockers=blockers, blocker_note=blocker_note, sha=sha,
+                           mechanical_checks=mechanical_checks)
     return out
 
 

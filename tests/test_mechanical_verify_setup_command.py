@@ -1,4 +1,4 @@
-"""Opt-in schema-v2 `setup_command` / `setup_timeout`: pure validation, Phase 3a ephemeral worktree execution
+"""Opt-in schema-v2 `setup_command` / `setup_timeout`: pure validation, Mechanical Verification ephemeral worktree execution
 (before Doctor / hooks / CQS, fail fast), the `setup` receipt, read-only `check` / `audit` / summary and
 `init --force` preservation."""
 
@@ -19,7 +19,7 @@ from unittest import mock
 
 from tests._env import isolated_hermes_home
 from tests._harness_fixtures import _make_repo
-from tests.test_blackbox_layer_a import _harnessed_repo
+from tests.test_mechanical_checks import _harnessed_repo
 from tests.test_verify_harness import _commit_all, _git, _write
 
 TENANT = "t-setup"
@@ -67,10 +67,10 @@ def _py(code: str) -> list[str]:
     return [PY, "-c", code]
 
 
-def _phase_3a(repo: Path, head: str) -> dict[str, Any]:
-    from factonio.harness import run_phase_3a_local
+def _mechanical_verify(repo: Path, head: str) -> dict[str, Any]:
+    from factonio.harness import run_mechanical_verify_local
 
-    return run_phase_3a_local(str(repo), head_sha=head, base_ref="refs/heads/main")
+    return run_mechanical_verify_local(str(repo), head_sha=head, base_ref="refs/heads/main")
 
 
 def _worktrees(repo: Path) -> str:
@@ -79,7 +79,7 @@ def _worktrees(repo: Path) -> str:
 
 def _git_state(repo: Path) -> dict[str, Any]:
     """Exact identity (type, mode, inode, mtime, bytes / link target) of everything in the registered checkout's
-    ``.git/`` except the ``index`` (which a plain `git status` by the test itself may refresh): Phase 3a must write
+    ``.git/`` except the ``index`` (which a plain `git status` by the test itself may refresh): Mechanical Verification must write
     none of it (`config`, `info/`, `hooks/`, `worktrees/`, `packed-refs`, refs, objects)."""
     git = repo / ".git"
     state: dict[str, Any] = {}
@@ -99,7 +99,7 @@ def _git_state(repo: Path) -> dict[str, Any]:
 
 def _quiesce(repo: Path) -> None:
     """Turn off git's own background auto-maintenance (triggered by the fixture's commits) and wait for a running one
-    to finish, so `_git_state` only sees Phase 3a's writes."""
+    to finish, so `_git_state` only sees Mechanical Verification's writes."""
     _git(repo, "config", "maintenance.auto", "false")
     _git(repo, "config", "gc.auto", "0")
     lock = repo / ".git" / "objects" / "maintenance.lock"
@@ -184,13 +184,13 @@ class TestSetupSchema(unittest.TestCase):
         self.assertIsInstance(normalize_setup_receipt({**ok, "duration_s": 2})["duration_s"], float)
 
 
-class TestPhase3aSetup(unittest.TestCase):
+class TestMechanicalVerifySetup(unittest.TestCase):
     def test_omitted_setup_is_zero_install_and_skipped(self):
         with isolated_hermes_home() as home:
             repo, head = _setup_repo(home)
-            res = _phase_3a(repo, head)
+            res = _mechanical_verify(repo, head)
             self.assertEqual(res["setup"], SKIPPED)
-            self.assertEqual(res["local_layer_a"]["status"], "pass")
+            self.assertEqual(res["mechanical_checks"]["status"], "pass")
 
     def test_setup_runs_first_in_the_worktree_and_hooks_see_its_artifacts(self):
         with isolated_hermes_home() as home:
@@ -202,11 +202,11 @@ class TestPhase3aSetup(unittest.TestCase):
                                    "sys.exit(0 if pathlib.Path('.deps_ready').is_file() else 9)")}
             repo, head = _setup_repo(home, hooks=[hook], setup_command=setup, setup_timeout=60)
             before = (_worktrees(repo), _git(repo, "status", "--porcelain", "--ignored"))
-            res = _phase_3a(repo, head)
+            res = _mechanical_verify(repo, head)
             self.assertEqual(before, (_worktrees(repo), _git(repo, "status", "--porcelain", "--ignored")))
             self.assertFalse((repo / ".deps_ready").exists(), "the registered checkout is never touched")
             self.assertEqual(res["public_errors"], [])
-            self.assertEqual(res["local_layer_a"]["status"], "pass")
+            self.assertEqual(res["mechanical_checks"]["status"], "pass")
             setup_rec = res["setup"]
             self.assertEqual({k: setup_rec[k] for k in ("ran", "status", "ok", "exit_code", "timed_out")},
                              {"ran": True, "status": "pass", "ok": True, "exit_code": 0, "timed_out": False})
@@ -222,12 +222,12 @@ class TestPhase3aSetup(unittest.TestCase):
             pwned = home / "pwned"
             setup = [PY, "-c", "pass", "&&", "touch", str(pwned), ";", "touch", str(pwned)]
             repo, head = _setup_repo(home, setup_command=setup)
-            res = _phase_3a(repo, head)
+            res = _mechanical_verify(repo, head)
             self.assertEqual(res["setup"]["status"], "pass")
             self.assertFalse(pwned.exists())
             shell_string = ["true && touch " + str(pwned)]
             repo2, head2 = _setup_repo(home / "b", setup_command=shell_string)
-            res2 = _phase_3a(repo2, head2)
+            res2 = _mechanical_verify(repo2, head2)
             self.assertEqual((res2["setup"]["status"], res2["setup"]["exit_code"]), ("fail", 127))
             self.assertFalse(pwned.exists())
 
@@ -239,14 +239,14 @@ class TestPhase3aSetup(unittest.TestCase):
             setup = _py("import sys; print('resolving'); sys.stderr.write('\\n  E: no lockfile found\\n'); sys.exit(3)")
             repo, head = _setup_repo(home, hooks=[hook], setup_command=setup)
             before = _worktrees(repo)
-            res = _phase_3a(repo, head)
+            res = _mechanical_verify(repo, head)
             self.assertEqual(_worktrees(repo), before, "the throwaway clone is still removed")
             self.assertFalse(marker.exists(), "no hook runs after a failed setup")
             self.assertEqual({k: res["setup"][k] for k in ("ran", "status", "ok", "exit_code", "timed_out")},
                              {"ran": True, "status": "fail", "ok": False, "exit_code": 3, "timed_out": False})
-            duration = res["local_layer_a"].pop("duration_s")  # additive Phase 3a wall-clock timing
+            duration = res["mechanical_checks"].pop("duration_s")  # additive Mechanical Verification wall-clock timing
             self.assertTrue(isinstance(duration, float) and duration >= 0, duration)
-            self.assertEqual(res["local_layer_a"], {"status": "fail", "ran": True, "ok": False, "harness_valid": False,
+            self.assertEqual(res["mechanical_checks"], {"status": "fail", "ran": True, "ok": False, "harness_valid": False,
                                                     "doctor_ok": False, "hooks_ok": False, "cqs_ok": False,
                                                     "formal_specs_in_sync": False})
             self.assertEqual((res["hook_results"], res["required_hooks"]), ([], []))
@@ -264,19 +264,19 @@ class TestPhase3aSetup(unittest.TestCase):
             repo, head = _setup_repo(home, hooks=[hook], setup_command=_py("import time; time.sleep(30)"),
                                      setup_timeout=0.5)
             before = _worktrees(repo)
-            res = _phase_3a(repo, head)
+            res = _mechanical_verify(repo, head)
             self.assertEqual(_worktrees(repo), before)
             self.assertFalse(marker.exists())
             self.assertEqual({k: res["setup"][k] for k in ("ran", "status", "ok", "timed_out")},
                              {"ran": True, "status": "fail", "ok": False, "timed_out": True})
             self.assertLess(res["setup"]["duration_s"], 20)
-            self.assertEqual(res["local_layer_a"]["status"], "fail")
+            self.assertEqual(res["mechanical_checks"]["status"], "fail")
             self.assertIn("setup_command timed out after 0.5s", res["public_errors"][0])
 
     def test_missing_executable_fails_closed(self):
         with isolated_hermes_home() as home:
             repo, head = _setup_repo(home, setup_command=["factonio-no-such-setup-binary"])
-            res = _phase_3a(repo, head)
+            res = _mechanical_verify(repo, head)
             self.assertEqual((res["setup"]["status"], res["setup"]["exit_code"]), ("fail", 127))
             self.assertIn("exited with code 127", res["public_errors"][0])
 
@@ -285,9 +285,9 @@ class TestPhase3aSetup(unittest.TestCase):
             drop = _py("import json, pathlib; p = pathlib.Path('.factonio/harness.json'); d = json.loads(p.read_text()); "
                        "d['hooks'] = [h for h in d['hooks'] if h['name'] != 'arch']; p.write_text(json.dumps(d))")
             repo, head = _setup_repo(home, setup_command=drop)
-            res = _phase_3a(repo, head)
+            res = _mechanical_verify(repo, head)
             self.assertEqual(res["setup"]["status"], "fail")
-            self.assertEqual(res["local_layer_a"]["status"], "fail")
+            self.assertEqual(res["mechanical_checks"]["status"], "fail")
             self.assertIn(".factonio/harness.json", res["public_errors"][0])
             self.assertTrue(res["gate_loosening"]["checked"])
             self.assertTrue(res["gate_loosening"]["loosened"])
@@ -300,8 +300,8 @@ class TestPhase3aSetup(unittest.TestCase):
                       "baseline_paths": ["snapshots/**"]}
             repo, head = _setup_repo(home, hooks=[pixels], files={"snapshots/home.png": "frozen"},
                                      setup_command=_py("open('snapshots/home.png', 'w').write('thawed')"))
-            res = _phase_3a(repo, head)
-            self.assertEqual((res["setup"]["status"], res["local_layer_a"]["status"]), ("fail", "fail"))
+            res = _mechanical_verify(repo, head)
+            self.assertEqual((res["setup"]["status"], res["mechanical_checks"]["status"]), ("fail", "fail"))
             self.assertIn("snapshots/home.png", res["public_errors"][0])
             self.assertTrue(res["gate_loosening"]["loosened"], res["gate_loosening"])
             self.assertTrue(any("snapshots/home.png" in f for f in res["gate_loosening"]["findings"]))
@@ -312,10 +312,10 @@ class TestPhase3aSetup(unittest.TestCase):
             marker = home / "setup_ran"
             repo, head = _setup_repo(home, setup_command=_py(f"open({str(marker)!r}, 'w').write('x')"),
                                      setup_timeout=0)
-            res = _phase_3a(repo, head)
+            res = _mechanical_verify(repo, head)
             self.assertFalse(marker.exists())
             self.assertEqual(res["setup"], SKIPPED)
-            self.assertEqual(res["local_layer_a"]["status"], "fail")
+            self.assertEqual(res["mechanical_checks"]["status"], "fail")
             self.assertTrue(any("setup_timeout" in e for e in res["public_errors"]))
 
 
@@ -336,16 +336,16 @@ def _feat_commit(repo: Path, **fields: Any) -> str:
 
 class TestSetupMustNotMutateTheCommit(unittest.TestCase):
     """`setup_command` may only add untracked / ignored files: any change to a tracked file, the index, `HEAD` or
-    anything under `.factonio/` fails Phase 3a closed before Doctor, hooks and CQS run."""
+    anything under `.factonio/` fails Mechanical Verification closed before Doctor, hooks and CQS run."""
 
     def _assert_mutation_fails_closed(self, res: dict[str, Any], needle: str, loosened: Optional[str] = None
                                       ) -> None:
         """``loosened``: the gate a read-only gate-loosening check must still name (else nothing loosened)."""
         self.assertEqual({k: res["setup"][k] for k in ("ran", "status", "ok", "exit_code", "timed_out")},
                          {"ran": True, "status": "fail", "ok": False, "exit_code": 0, "timed_out": False})
-        duration = res["local_layer_a"].pop("duration_s")  # additive Phase 3a wall-clock timing
+        duration = res["mechanical_checks"].pop("duration_s")  # additive Mechanical Verification wall-clock timing
         self.assertTrue(isinstance(duration, float) and duration >= 0, duration)
-        self.assertEqual(res["local_layer_a"], {"status": "fail", "ran": True, "ok": False, "harness_valid": False,
+        self.assertEqual(res["mechanical_checks"], {"status": "fail", "ran": True, "ok": False, "harness_valid": False,
                                                 "doctor_ok": False, "hooks_ok": False, "cqs_ok": False,
                                                 "formal_specs_in_sync": False})
         self.assertEqual((res["hook_results"], res["required_hooks"]), ([], []))
@@ -364,7 +364,7 @@ class TestSetupMustNotMutateTheCommit(unittest.TestCase):
         _quiesce(repo)
         before = (_worktrees(repo), _git(repo, "status", "--porcelain", "--ignored"))
         git_before = _git_state(repo)
-        res = _phase_3a(repo, head)
+        res = _mechanical_verify(repo, head)
         self.assertEqual(_git_state(repo), git_before, "zero writes to the registered checkout's .git/")
         self.assertEqual(before, (_worktrees(repo), _git(repo, "status", "--porcelain", "--ignored")),
                          "the clone is removed and the registered checkout untouched")
@@ -390,7 +390,7 @@ class TestSetupMustNotMutateTheCommit(unittest.TestCase):
             head = _feat_commit(repo, feature_map=[*(data.get("feature_map") or []), feature],
                                 setup_command=_rewrite_manifest(
                                     "[f.update(read_only=False) for f in d['feature_map'] if f['id'] == 'cqs-probe']"))
-            self._assert_mutation_fails_closed(_phase_3a(repo, head), ".factonio/harness.json")
+            self._assert_mutation_fails_closed(_mechanical_verify(repo, head), ".factonio/harness.json")
 
     def test_removing_a_required_hook_added_at_the_target_commit_fails_closed(self):
         with isolated_hermes_home() as home:
@@ -400,7 +400,7 @@ class TestSetupMustNotMutateTheCommit(unittest.TestCase):
                         "command": _py("raise SystemExit(42)")}
             head = _feat_commit(repo, hooks=[*data["hooks"], new_hook], setup_command=_rewrite_manifest(
                 "d['hooks'] = [h for h in d['hooks'] if h['name'] != 'new-security-check']"))
-            res = _phase_3a(repo, head)
+            res = _mechanical_verify(repo, head)
             self._assert_mutation_fails_closed(res, ".factonio/harness.json", "required hook 'new-security-check'")
             self.assertNotIn("new-security-check", json.dumps(res["required_hooks"]))
 
@@ -411,7 +411,7 @@ class TestSetupMustNotMutateTheCommit(unittest.TestCase):
             head = _feat_commit(repo, phases={**phases, "doctor": [*phases.get("doctor", []), "exit 1"]},
                                 setup_command=_rewrite_manifest(
                                     "d['phases']['doctor'] = [c for c in d['phases']['doctor'] if c != 'exit 1']"))
-            self._assert_mutation_fails_closed(_phase_3a(repo, head), ".factonio/harness.json",
+            self._assert_mutation_fails_closed(_mechanical_verify(repo, head), ".factonio/harness.json",
                                                "Doctor command `exit 1`")
 
     def test_overwriting_a_tracked_source_file_fails_closed(self):
@@ -467,9 +467,9 @@ class TestSetupMustNotMutateTheCommit(unittest.TestCase):
             head = _feat_commit(repo, setup_command=_py(
                 "import pathlib\nfor p in ('node_modules/a/index.js', '.venv/bin/x', 'target/out.bin', 'build/gen.py'):\n"
                 "    pathlib.Path(p).parent.mkdir(parents=True, exist_ok=True); pathlib.Path(p).write_text('x')"))
-            res = _phase_3a(repo, head)
+            res = _mechanical_verify(repo, head)
             self.assertEqual(res["public_errors"], [])
-            self.assertEqual((res["setup"]["status"], res["local_layer_a"]["status"]), ("pass", "pass"))
+            self.assertEqual((res["setup"]["status"], res["mechanical_checks"]["status"]), ("pass", "pass"))
 
 
 def _git_dir_py(body: str, *, exit_code: int = 0) -> list[str]:
@@ -499,7 +499,7 @@ class _CloneCase(unittest.TestCase):
     def setUp(self) -> None:
         self._home_cm = isolated_hermes_home()
         self.home = self._home_cm.__enter__()
-        self.tmp = self.home / "phase3a-tmp"
+        self.tmp = self.home / "mechanical-verify-tmp"
         self.tmp.mkdir()
         patcher = mock.patch.object(tempfile, "tempdir", str(self.tmp))
         patcher.start()
@@ -510,31 +510,31 @@ class _CloneCase(unittest.TestCase):
 
     def _phase(self, repo: Path, head: str, *, base_ref: str = "refs/heads/main", git_dir: Optional[Path] = None
                ) -> dict[str, Any]:
-        """Phase 3a on ``head`` asserting zero writes to the registered ``.git/`` (``git_dir``'s repository when the
+        """Mechanical Verification on ``head`` asserting zero writes to the registered ``.git/`` (``git_dir``'s repository when the
         checkout is a linked worktree), zero leftover temp dirs and no temp path in any public field."""
-        from factonio.harness import run_phase_3a_local
+        from factonio.harness import run_mechanical_verify_local
 
         owner = git_dir or repo
         _quiesce(owner)
         before = (_worktrees(repo), _git(repo, "status", "--porcelain", "--ignored"))
         git_before = _git_state(owner)
-        res = run_phase_3a_local(str(repo), head_sha=head, base_ref=base_ref)
+        res = run_mechanical_verify_local(str(repo), head_sha=head, base_ref=base_ref)
         self.assertEqual(_git_state(owner), git_before, "zero writes to the registered checkout's .git/")
         self.assertEqual(before, (_worktrees(repo), _git(repo, "status", "--porcelain", "--ignored")))
         self.assertEqual(list(self.tmp.iterdir()), [], "no leftover temp clone directory")
         self.assertNotIn("prunable", _worktrees(repo))
         public = json.dumps([res["public_errors"], res["gate_loosening"]["findings"], res["formal_spec"]["errors"]])
-        self.assertNotIn("factonio-phase3a-wt-", public)
+        self.assertNotIn("factonio-mechanical-verify-wt-", public)
         self.assertNotIn(str(self.tmp), public)
         return res
 
     def _assert_pass(self, res: dict[str, Any], setup: str = "pass") -> None:
-        self.assertEqual((res["setup"]["status"], res["local_layer_a"]["status"], res["public_errors"]),
+        self.assertEqual((res["setup"]["status"], res["mechanical_checks"]["status"], res["public_errors"]),
                          (setup, "pass", []))
 
 
 class TestPrivateCloneIsolation(_CloneCase):
-    """Phase 3a runs in a private alternates-backed clone: repository commands may write the clone's own git state
+    """Mechanical Verification runs in a private alternates-backed clone: repository commands may write the clone's own git state
     (Husky, `info/exclude`, `hooks/`) and pass, while nothing is ever written to the registered checkout's `.git/`."""
 
     def test_private_git_state_writes_by_setup_pass_with_zero_registered_writes(self):
@@ -558,7 +558,7 @@ class TestPrivateCloneIsolation(_CloneCase):
         self._assert_pass(self._phase(repo, head), setup="skipped")
 
     def test_concurrent_writes_to_the_registered_checkout_persist(self):
-        """Another Build worker's `git config` / `git push -u` while Phase 3a runs is neither reverted nor blamed."""
+        """Another Build worker's `git config` / `git push -u` while Mechanical Verification runs is neither reverted nor blamed."""
         script = self.home / "other_worker.py"
         argv = [PY, str(script)]
         repo, head = _setup_repo(self.home, hooks=[{"name": "worker", "kind": "static_check", "command": argv}],
@@ -570,9 +570,9 @@ class TestPrivateCloneIsolation(_CloneCase):
             "subprocess.check_call(['git', '-C', r, 'config', 'branch.other-worker.merge', 'refs/heads/other-worker'])\n"
             "subprocess.check_call(['git', '-C', r, 'update-ref', 'refs/remotes/origin/other-worker', 'main'])\n",
             encoding="utf-8")
-        from factonio.harness import run_phase_3a_local
+        from factonio.harness import run_mechanical_verify_local
 
-        res = run_phase_3a_local(str(repo), head_sha=head, base_ref="refs/heads/main")
+        res = run_mechanical_verify_local(str(repo), head_sha=head, base_ref="refs/heads/main")
         self._assert_pass(res)
         self.assertEqual(_git(repo, "config", "--get", "branch.other-worker.remote").strip(), "origin")
         self.assertEqual(_git(repo, "config", "--get", "branch.other-worker.merge").strip(), "refs/heads/other-worker")
@@ -618,7 +618,7 @@ class TestPrivateCloneIsolation(_CloneCase):
                 gate = res["gate_loosening"]
                 self.assertTrue(gate["loosened"], gate)
                 self.assertTrue(any("required hook 'newgate'" in f for f in gate["findings"]), gate)
-                self.assertEqual(res["local_layer_a"]["status"], "fail")
+                self.assertEqual(res["mechanical_checks"]["status"], "fail")
         for base_ref in ("main", "refs/heads/main"):
             with self.subTest(base_ref=base_ref):
                 res = self._phase(repo, head, base_ref=base_ref)
@@ -655,7 +655,7 @@ class TestPrivateCloneIsolation(_CloneCase):
         _git(self.home, "clone", "-q", "--no-local", "--filter=blob:none", "-b", "main", f"file://{src}", str(part))
         self.assertEqual(_git(part, "rev-parse", "origin/feat").strip(), head)
         res = self._phase(part, head, base_ref="origin/main")
-        self.assertEqual((res["local_layer_a"]["status"], res["public_errors"]),
+        self.assertEqual((res["mechanical_checks"]["status"], res["public_errors"]),
                          ("fail", [f"could not check out {head[:12]} in a private throwaway clone"]))
         present = _git(part, "rev-parse", "origin/main").strip()
         self._assert_pass(self._phase(part, present, base_ref="origin/main"), setup="skipped")
@@ -692,7 +692,7 @@ class TestPrivateCloneIsolation(_CloneCase):
             with self.subTest(label):
                 part, head = self._partial_pr_clone(label, filt, edit)
                 res = self._phase(part, head, base_ref="origin/main")
-                self.assertEqual((res["local_layer_a"]["status"], res["public_errors"]),
+                self.assertEqual((res["mechanical_checks"]["status"], res["public_errors"]),
                                  ("fail", [f"could not check out {head[:12]} in a private throwaway clone"]))
 
     def test_partial_checkout_with_an_unchanged_harness_still_passes(self):
@@ -717,7 +717,7 @@ class TestPrivateCloneIsolation(_CloneCase):
                 self.assertRegex(_git(repo, "ls-files", "--eol", "legacy.txt"), r"^i/crlf\s+w/crlf\s+attr/text\s")
                 _git(repo, "checkout", "-q", "-f", "main")
                 res = self._phase(repo, head)
-                self.assertEqual((res["setup"]["status"], res["local_layer_a"]["status"], res["public_errors"]),
+                self.assertEqual((res["setup"]["status"], res["mechanical_checks"]["status"], res["public_errors"]),
                                  ("skipped", status, []))
 
     def test_directory_file_ref_names_never_collide_in_the_private_clone(self):
@@ -737,16 +737,16 @@ class TestPrivateCloneIsolation(_CloneCase):
         head = _feat_commit(repo, hooks=[h for h in json.loads(_manifest(repo).read_text(encoding="utf-8"))["hooks"]
                                          if h["name"] != "arch"])
         res = self._phase(repo, head)
-        self.assertEqual((res["setup"]["status"], res["local_layer_a"]["status"]), ("fail", "fail"))
+        self.assertEqual((res["setup"]["status"], res["mechanical_checks"]["status"]), ("fail", "fail"))
         self.assertTrue(res["public_errors"][0].startswith(
             "setup_command moved the pinned base ref refs/heads/main away from "), res["public_errors"])
-        self.assertTrue(res["public_errors"][0].endswith("; Phase 3a failed closed before Doctor, hooks and CQS"))
+        self.assertTrue(res["public_errors"][0].endswith("; Mechanical Verification failed closed before Doctor, hooks and CQS"))
         self.assertTrue(res["gate_loosening"]["loosened"])
         self.assertTrue(any("'arch'" in f for f in res["gate_loosening"]["findings"]), res["gate_loosening"])
         repo, head = _setup_repo(self.home / "hook", hooks=[{"name": "mover", "kind": "static_check",
                                                              "command": retarget}])
         res = self._phase(repo, head)
-        self.assertEqual(res["local_layer_a"]["status"], "fail")
+        self.assertEqual(res["mechanical_checks"]["status"], "fail")
         self.assertTrue(res["gate_loosening"]["loosened"])
         moved = [e for e in res["public_errors"]
                  if e.startswith("a Doctor command, hook or CQS command moved the pinned base ref")]
@@ -757,12 +757,12 @@ class TestPrivateCloneIsolation(_CloneCase):
 class TestExcerptOnlyRedaction(_CloneCase):
     """Only the first-output-line excerpt (or one unsafe path) is redacted; the diagnostic itself survives."""
 
-    PREFIX = "setup_command exited with code 4; Phase 3a failed fast before Doctor, hooks and CQS"
+    PREFIX = "setup_command exited with code 4; Mechanical Verification failed fast before Doctor, hooks and CQS"
 
     def _setup_error(self, label: str, code: str) -> dict[str, Any]:
         repo, head = _setup_repo(self.home / label, setup_command=_py(code))
         res = self._phase(repo, head)
-        self.assertEqual((res["setup"]["status"], res["local_layer_a"]["status"]), ("fail", "fail"))
+        self.assertEqual((res["setup"]["status"], res["mechanical_checks"]["status"]), ("fail", "fail"))
         return res
 
     def test_barrier_sensitive_stderr_keeps_the_exit_code(self):
@@ -808,7 +808,7 @@ class TestUnreadableHarness(_CloneCase):
                     res = self._phase(repo, head)
                     self.assertEqual({k: res["setup"][k] for k in ("ran", "status", "ok", "exit_code")},
                                      {"ran": True, "status": "fail", "ok": False, "exit_code": code})
-                    self.assertEqual(res["local_layer_a"]["status"], "fail")
+                    self.assertEqual(res["mechanical_checks"]["status"], "fail")
                     self.assertTrue(res["gate_loosening"]["loosened"], res["gate_loosening"])
                     self.assertTrue(res["gate_loosening"]["findings"])
 
@@ -825,7 +825,7 @@ class TestUnreadableHarness(_CloneCase):
                             "command": _py(f"import os, sys; {body}; sys.exit({code})")}
                     repo, head = _setup_repo(self.home / f"{label.replace(' ', '-')}-{code}", hooks=[hook])
                     res = self._phase(repo, head)
-                    self.assertEqual(res["local_layer_a"]["status"], "fail")
+                    self.assertEqual(res["mechanical_checks"]["status"], "fail")
                     self.assertTrue(res["gate_loosening"]["loosened"], res["gate_loosening"])
 
     @_no_root
@@ -846,15 +846,15 @@ class TestUnreadableHarness(_CloneCase):
                 res = self._phase(repo, head)
                 gate = res["gate_loosening"]
                 if label == "control":
-                    self.assertEqual((res["local_layer_a"]["status"], gate["loosened"]), ("pass", False), res)
+                    self.assertEqual((res["mechanical_checks"]["status"], gate["loosened"]), ("pass", False), res)
                     continue
-                self.assertEqual((res["local_layer_a"]["status"], res["local_layer_a"]["ok"]), ("fail", False))
+                self.assertEqual((res["mechanical_checks"]["status"], res["mechanical_checks"]["ok"]), ("fail", False))
                 self.assertEqual((gate["checked"], gate["loosened"]), (True, True), gate)
                 self.assertTrue(any(f.startswith("Gate loosening: .factonio/") for f in gate["findings"]), gate)
 
     def test_os_error_while_comparing_after_setup_is_a_fixed_finding(self):
         repo, head = _setup_repo(self.home, setup_command=_py("open('svc/core.py', 'w').write('X = 9\\n')"))
-        boom = OSError(13, "Permission denied", str(self.tmp / "factonio-phase3a-wt-secret" / "wt"))
+        boom = OSError(13, "Permission denied", str(self.tmp / "factonio-mechanical-verify-wt-secret" / "wt"))
         with mock.patch("factonio.harness.detect_harness_gate_loosening", side_effect=boom):
             res = self._phase(repo, head)
         gate = res["gate_loosening"]
@@ -941,10 +941,10 @@ class TestUnreadableFormalAndSubdirs(_CloneCase):
                     ".factonio/formal/model.qnt": "module m {}\n", "spec/model.md": "x\n"})
                 res = self._phase(repo, head)
                 if label == "control":  # the formal_spec is in sync before any hook runs
-                    self.assertEqual((res["local_layer_a"]["status"], res["formal_spec"]["in_sync"]), ("pass", True),
+                    self.assertEqual((res["mechanical_checks"]["status"], res["formal_spec"]["in_sync"]), ("pass", True),
                                      res)
                     continue
-                self.assertEqual((res["local_layer_a"]["status"], res["local_layer_a"]["ok"]), ("fail", False))
+                self.assertEqual((res["mechanical_checks"]["status"], res["mechanical_checks"]["ok"]), ("fail", False))
                 self.assertTrue(res["gate_loosening"]["loosened"], res["gate_loosening"])
 
     @_no_root
@@ -981,13 +981,13 @@ class TestUnreadableFormalAndSubdirs(_CloneCase):
 
 class TestReceipt(unittest.TestCase):
     def _verify(self, home: Path, **fields: Any) -> dict[str, Any]:
-        from factonio.orchestrator import run_deterministic_verify
+        from factonio.orchestrator import run_mechanical_verify
         from factonio.repos import add_repo
 
         repo, head = _setup_repo(home, **fields)
         add_repo("acme/svc", local_path=str(repo), clone=False, inspect_remote=False, publish_policy="ask")
         _git(repo, "branch", "-f", "feat", head)
-        return run_deterministic_verify("acme/svc", TENANT, branch="feat", head_sha=head)
+        return run_mechanical_verify("acme/svc", TENANT, branch="feat", head_sha=head)
 
     def test_receipt_records_skipped_pass_and_fail(self):
         with isolated_hermes_home() as home:
@@ -1012,7 +1012,7 @@ _DROP_ARCH = ("import json, pathlib; p = pathlib.Path('.factonio/harness.json');
 
 
 class TestSetupBreakingGitMetadata(unittest.TestCase):
-    """A `setup_command` that deletes or re-initialises the worktree's `.git` (exit 0 or not) never crashes Phase 3a:
+    """A `setup_command` that deletes or re-initialises the worktree's `.git` (exit 0 or not) never crashes Mechanical Verification:
     setup stays failed with its exit code, gate loosening fails closed, and the temp worktree path never leaks."""
 
     CASES: tuple[tuple[str, list[str], int], ...] = (
@@ -1029,20 +1029,20 @@ class TestSetupBreakingGitMetadata(unittest.TestCase):
                          {"ran": True, "status": "fail", "ok": False, "exit_code": code, "timed_out": False})
         self.assertTrue(gate["loosened"], gate)
         self.assertTrue(any("after setup_command broke git metadata" in f for f in gate["findings"]), gate)
-        self.assertTrue(errors and all("factonio-phase3a-wt-" not in e for e in errors), errors)
+        self.assertTrue(errors and all("factonio-mechanical-verify-wt-" not in e for e in errors), errors)
 
-    def test_phase_3a_local_fails_closed_without_leaking_the_worktree(self):
+    def test_mechanical_verify_local_fails_closed_without_leaking_the_worktree(self):
         for label, argv, code in self.CASES:
             with self.subTest(label), isolated_hermes_home() as home:
                 repo, head = _setup_repo(home, setup_command=argv)
                 before = _worktrees(repo)
-                res = _phase_3a(repo, head)
+                res = _mechanical_verify(repo, head)
                 self.assertEqual(_worktrees(repo), before)
-                self.assertEqual(res["local_layer_a"]["status"], "fail")
+                self.assertEqual(res["mechanical_checks"]["status"], "fail")
                 self._assert_failed_closed(res["setup"], res["gate_loosening"], res["public_errors"], code)
 
-    def test_deterministic_verify_records_the_failed_setup(self):
-        from factonio.orchestrator import run_deterministic_verify
+    def test_mechanical_verify_records_the_failed_setup(self):
+        from factonio.orchestrator import run_mechanical_verify
         from factonio.repos import add_repo
 
         for label, argv, code in self.CASES:
@@ -1050,7 +1050,7 @@ class TestSetupBreakingGitMetadata(unittest.TestCase):
                 repo, head = _setup_repo(home, setup_command=argv)
                 add_repo("acme/svc", local_path=str(repo), clone=False, inspect_remote=False, publish_policy="ask")
                 _git(repo, "branch", "-f", "feat", head)
-                res = run_deterministic_verify("acme/svc", TENANT, branch="feat", head_sha=head)
+                res = run_mechanical_verify("acme/svc", TENANT, branch="feat", head_sha=head)
                 self.assertEqual(res["status"], "fail")
                 receipt = res["receipt"]
                 self._assert_failed_closed(receipt["setup"], receipt["gate_loosening"], receipt["public_errors"],

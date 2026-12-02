@@ -28,7 +28,7 @@ from .contracts import contract_hooks_line, safe_inline_token
 def format_harness_section(repo_path: str | Path, *, checkout: str = "the PR head", fallback: str = "the PR",
                            proven: bool = False) -> str:
     """Black-Box-only card section pointing at the repo's `.factonio/` harness ("" when absent). ``proven``: a
-    passing Phase 3a receipt already ran Doctor, every hook and CQS on this head, so they are not re-run."""
+    passing Mechanical Verification receipt already ran Doctor, every hook and CQS on this head, so they are not re-run."""
     try:
         info = facade().discover_harness(repo_path)
     except Exception:
@@ -47,8 +47,8 @@ def format_harness_section(repo_path: str | Path, *, checkout: str = "the PR hea
     if hooks_line:
         lines.append(hooks_line)
     run_hooks = (
-        f"Phase 3a already ran Doctor, every declared hook ({', '.join(HOOK_KINDS)}) and CQS on this exact head (see "
-        f"the Phase 3a receipt): do not re-run them; use the playbook only to launch, drive and clean up Layer B. "
+        f"Mechanical Verification already ran Doctor, every declared hook ({', '.join(HOOK_KINDS)}) and CQS on this exact head (see "
+        f"the Mechanical Verification receipt): do not re-run them; use the playbook only to launch, drive and clean up Exploratory Checks. "
         if proven else
         f"Run every declared hook ({', '.join(HOOK_KINDS)}) or `hermes factonio harness check <repo> --run-doctor "
         f"--run-hooks --json` from the checkout: a failing required hook is a `reject`, a failing optional hook is a "
@@ -344,7 +344,7 @@ def panel_card_line(panel_id: str, entry: dict[str, Any]) -> str:
 
 
 FAST_PATH_KEYS = frozenset({
-    "enabled", "changed_files", "pure_core_globs", "required_hooks", "hook_results", "layer_a_result",
+    "enabled", "changed_files", "pure_core_globs", "required_hooks", "hook_results", "mechanical_checks_result",
     "holdout_scenarios", "has_ui", "formal_specs_in_sync",
 })
 
@@ -377,11 +377,11 @@ def mode_sections(mode: Optional[dict[str, Any]]) -> tuple[str, str]:
             + (" (earned fast path: run the Gate-Integrity + Intent pass from `factonio:verify-code`)\n" if fast
                else " (run the full Code Check)\n")
             + bullets([f"Escalation: {r}" for r in mode["diff_escalation_reasons"]]))
-    layer_b = "required" if mode["blackbox_layer_b_required"] else "skipped (every prerequisite holds)"
+    exploratory_checks = "required" if mode["exploratory_checks_required"] else "skipped (every prerequisite holds)"
     reasons = mode["diff_escalation_reasons"] + mode["blackbox_escalation_reasons"]
-    bb = ("\n## Black-Box Execution Layers\n"
-          "- Layer A (Repository Harness Drive & deterministic hooks): required\n"
-          f"- Layer B (prose / exploratory scenarios): {layer_b}\n"
+    bb = ("\n## Behavior Check Execution\n"
+          "- Mechanical Checks (Repository Harness Drive & deterministic hooks): required\n"
+          f"- Exploratory Checks (prose / exploratory scenarios): {exploratory_checks}\n"
           + bullets([f"Escalation: {r}" for r in reasons]))
     return diff, bb
 

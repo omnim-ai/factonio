@@ -23,17 +23,19 @@ from ..validators import (
     validate_unit_slug,
 )
 from ..vocabulary import (
-    BLACKBOX_MODE_LAYER_A_DETERMINISTIC,
-    DETERMINISTIC_VERIFY_DECISION,
+    BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY,
+    BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY,
     GATE_VERIFY_ON_CI_POLICIES,
     HOOK_KINDS,
-    PHASE_3A_STATUSES,
+    MECHANICAL_VERIFY_DECISIONS,
+    MECHANICAL_VERIFY_STATUSES,
     TRAIL_SIGNALS,
+    canonical_or_legacy,
     contains_holdout_reference,
     duration_or_none,
     is_public_hook_name,
     is_utf8_text,
-    layer_a_failed_flags,
+    mechanical_check_failed_flags,
     scrub_public,
     timeout_or_none,
 )
@@ -590,13 +592,14 @@ def merged_prs_from_trail(
     return {t: _dedupe_merged(v) for t, v in out.items()}
 
 
-# --- Phase 3a `deterministic_verify` receipts (read-only) ----------------------------------------
+# --- Mechanical Verification `mechanical_verify` receipts (read-only) ----------------------------------------
 
 _ACTIVE_DV_SQL = (
-    "SELECT d.* FROM decisions d WHERE d.decision = ? {where} "
+    "SELECT d.* FROM decisions d WHERE d.decision IN ({decisions}) {where} "
     "AND NOT EXISTS (SELECT 1 FROM decisions s WHERE s.supersedes_id = d.id) ORDER BY d.ts DESC, d.rowid DESC"
 )
-_RESULT_STATUSES = tuple(s for s in PHASE_3A_STATUSES if s != "skipped")
+_RECEIPT_DECISIONS = ",".join("?" for _ in MECHANICAL_VERIFY_DECISIONS)
+_RESULT_STATUSES = tuple(s for s in MECHANICAL_VERIFY_STATUSES if s != "skipped")
 _GateKey = tuple[str, str, tuple[str, Any]]  # (tenant, canonical repo slug, (target_mode, pr_number | branch))
 
 
@@ -621,7 +624,7 @@ def _receipt_lookup_target(
     return target
 
 
-def find_deterministic_verify_receipt(
+def find_mechanical_verify_receipt(
     *,
     tenant: str,
     repo_slug: str,
@@ -633,10 +636,10 @@ def find_deterministic_verify_receipt(
     db_path: Optional[Path] = None,
     unit: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
-    """The newest non-superseded ``deterministic_verify`` row for exactly ``(tenant, repo, target, head_sha, unit)``.
+    """The newest non-superseded ``mechanical_verify`` row for exactly ``(tenant, repo, target, head_sha, unit)``.
 
-    Its ``evidence`` is the Phase 3a receipt; whether it *passes* is for
-    `formal_verification.validate_deterministic_verify_receipt`. Strictly read-only (``mode=ro``): an absent or
+    Its ``evidence`` is the Mechanical Verification receipt; whether it *passes* is for
+    `formal_verification.validate_mechanical_verify_receipt`. Strictly read-only (``mode=ro``): an absent or
     unreadable `trail.db` yields ``None`` and is never created. ``unit`` matches strictly: a ``unit="a"`` lookup never
     returns a ``"b"`` or unscoped receipt, and ``unit=None`` only an unscoped one. ``ValueError`` on a malformed
     tenant / repo / target / unit.
@@ -647,8 +650,8 @@ def find_deterministic_verify_receipt(
     raw_slug = repo_slug.strip()
     rows = _read_rows_ro(
         resolve_db_path(db_path),
-        _ACTIVE_DV_SQL.format(where="AND d.tenant = ? AND d.repo_slug IN (?, ?)"),
-        [DETERMINISTIC_VERIFY_DECISION, tenant.strip(), raw_slug, resolve_repo_slug(raw_slug)],
+        _ACTIVE_DV_SQL.format(decisions=_RECEIPT_DECISIONS, where="AND d.tenant = ? AND d.repo_slug IN (?, ?)"),
+        [*MECHANICAL_VERIFY_DECISIONS, tenant.strip(), raw_slug, resolve_repo_slug(raw_slug)],
     )
     for row in rows or []:
         found = row_to_dict(row)
@@ -660,7 +663,7 @@ def find_deterministic_verify_receipt(
 
 def _status_of(value: Any) -> Optional[str]:
     status = value.get("status") if isinstance(value, Mapping) else None
-    return status if isinstance(status, str) and status in PHASE_3A_STATUSES else None
+    return status if isinstance(status, str) and status in MECHANICAL_VERIFY_STATUSES else None
 
 
 def _list_len(value: Any) -> int:
@@ -675,28 +678,33 @@ def _as_mapping(value: Any) -> Mapping[str, Any]:
     return value if isinstance(value, Mapping) else {}
 
 
-# Failing non-hook Layer A sub-checks → fixed public tokens (never raw keys); order is the canonical display order.
-_LAYER_A_HARNESS_FLAGS: tuple[tuple[str, str], ...] = (
+def _mechanical_checks(ev: Mapping[str, Any]) -> Any:
+    """A receipt's ``mechanical_checks`` block, or a historical row's ``local_layer_a`` when it is absent."""
+    return canonical_or_legacy(ev, "mechanical_checks", "local_layer_a")
+
+
+# Failing non-hook Mechanical Checks sub-checks → fixed public tokens (never raw keys); order is the canonical display order.
+_MECHANICAL_CHECKS_HARNESS_FLAGS: tuple[tuple[str, str], ...] = (
     ("harness_valid", "harness_valid"), ("doctor_ok", "doctor"), ("cqs_ok", "cqs"),
     ("formal_specs_in_sync", "formal_specs_in_sync"),
 )
-_LAYER_A_COMMON_FLAGS: tuple[tuple[str, str], ...] = (("scripts_ok", "scripts"), ("repo_clean", "repo_clean"))
-_LAYER_A_TOKEN_ORDER: tuple[str, ...] = (
+_MECHANICAL_CHECKS_COMMON_FLAGS: tuple[tuple[str, str], ...] = (("scripts_ok", "scripts"), ("repo_clean", "repo_clean"))
+_MECHANICAL_CHECKS_TOKEN_ORDER: tuple[str, ...] = (
     "harness_valid", "doctor", "cqs", "formal_specs_in_sync", "scripts", "repo_clean", "not_run", "other",
 )
-_LAYER_A_HARNESS_TOKENS = frozenset(token for _, token in _LAYER_A_HARNESS_FLAGS)
-_LAYER_A_TOKEN_MAP: dict[str, str] = {
-    **{flag: token for flag, token in (*_LAYER_A_HARNESS_FLAGS, *_LAYER_A_COMMON_FLAGS)},
-    **{token: token for _, token in (*_LAYER_A_HARNESS_FLAGS, *_LAYER_A_COMMON_FLAGS)},
+_MECHANICAL_CHECKS_HARNESS_TOKENS = frozenset(token for _, token in _MECHANICAL_CHECKS_HARNESS_FLAGS)
+_MECHANICAL_CHECKS_TOKEN_MAP: dict[str, str] = {
+    **{flag: token for flag, token in (*_MECHANICAL_CHECKS_HARNESS_FLAGS, *_MECHANICAL_CHECKS_COMMON_FLAGS)},
+    **{token: token for _, token in (*_MECHANICAL_CHECKS_HARNESS_FLAGS, *_MECHANICAL_CHECKS_COMMON_FLAGS)},
 }
-_LAYER_A_KNOWN_BOOL_KEYS = frozenset({
+_MECHANICAL_CHECKS_KNOWN_BOOL_KEYS = frozenset({
     "ran", "ok", "hooks_ok", "harness_valid", "doctor_ok", "cqs_ok", "formal_specs_in_sync", "scripts_ok", "repo_clean",
 })
 
 
 def _sub_check_token(entry: Any, harness_present: bool) -> str:
-    token = _LAYER_A_TOKEN_MAP.get(entry, "other") if isinstance(entry, str) else "other"
-    return "other" if token in _LAYER_A_HARNESS_TOKENS and not harness_present else token
+    token = _MECHANICAL_CHECKS_TOKEN_MAP.get(entry, "other") if isinstance(entry, str) else "other"
+    return "other" if token in _MECHANICAL_CHECKS_HARNESS_TOKENS and not harness_present else token
 
 
 def _failed_sub_check_tokens(local: Mapping[str, Any], harness_present: bool) -> list[str]:
@@ -708,33 +716,33 @@ def _failed_sub_check_tokens(local: Mapping[str, Any], harness_present: bool) ->
     return [_sub_check_token(entry, harness_present) for entry in extra]
 
 
-def _local_layer_a_failed(ev: Mapping[str, Any]) -> list[str]:
-    """Allowlisted tokens naming each failing non-hook Layer A sub-check of a failing receipt (``[]`` otherwise).
+def _mechanical_checks_failed(ev: Mapping[str, Any]) -> list[str]:
+    """Allowlisted tokens naming each failing non-hook Mechanical Checks sub-check of a failing receipt (``[]`` otherwise).
 
     Unknown or malformed sub-checks fail closed to ``"other"``; raw keys never reach the public summary."""
-    local = _as_mapping(ev.get("local_layer_a"))
+    local = _as_mapping(_mechanical_checks(ev))
     if _status_of(local) != "fail":
         return []
-    failed = set(layer_a_failed_flags(local))
+    failed = set(mechanical_check_failed_flags(local))
     if "ran" in failed:
         return ["not_run"]
     harness_present = ev.get("harness_present") is True
-    pairs = (*_LAYER_A_HARNESS_FLAGS, *_LAYER_A_COMMON_FLAGS) if harness_present else _LAYER_A_COMMON_FLAGS
+    pairs = (*_MECHANICAL_CHECKS_HARNESS_FLAGS, *_MECHANICAL_CHECKS_COMMON_FLAGS) if harness_present else _MECHANICAL_CHECKS_COMMON_FLAGS
     found = {token for flag, token in pairs if flag in failed}
     found.update(_failed_sub_check_tokens(local, harness_present))
-    if failed - _LAYER_A_KNOWN_BOOL_KEYS:
+    if failed - _MECHANICAL_CHECKS_KNOWN_BOOL_KEYS:
         found.add("other")
-    return [token for token in _LAYER_A_TOKEN_ORDER if token in found]
+    return [token for token in _MECHANICAL_CHECKS_TOKEN_ORDER if token in found]
 
 
 def _script_counts(ev: Mapping[str, Any]) -> dict[str, int]:
-    local = _as_mapping(ev.get("local_layer_a"))
+    local = _as_mapping(_mechanical_checks(ev))
     run = _int_count(local.get("scripts_run"))
     return {"scripts_passed": min(_int_count(local.get("scripts_passed")), run), "scripts_run": run} if run else {}
 
 
 def _gate_counts(ev: Mapping[str, Any]) -> dict[str, int]:
-    """Bare counts for the Desktop Automated Checks view: Harness hooks, Formal Check hooks, GitHub CI checks and,
+    """Bare counts for the Desktop Mechanical Verification view: Harness hooks, Formal Check hooks, GitHub CI checks and,
     when any ran, verification scripts."""
     hooks = ev.get("hook_results")
     entries = hooks if isinstance(hooks, list) else []
@@ -799,10 +807,10 @@ def _public_hooks(ev: Mapping[str, Any]) -> list[dict[str, Any]]:
     return out
 
 
-def _pillar_durations(ev: Mapping[str, Any]) -> dict[str, Optional[float]]:
-    """``{harness, formal, ci}`` wall durations of a receipt's ``local_layer_a`` / ``formal_spec`` / ``ci_gate``."""
-    return {pillar: duration_or_none(_as_mapping(ev.get(key)).get("duration_s"))
-            for pillar, key in (("harness", "local_layer_a"), ("formal", "formal_spec"), ("ci", "ci_gate"))}
+def _check_group_durations(ev: Mapping[str, Any]) -> dict[str, Optional[float]]:
+    """``{harness, formal, ci}`` wall durations of a receipt's ``mechanical_checks`` / ``formal_spec`` / ``ci_gate``."""
+    blocks = (("harness", _mechanical_checks(ev)), ("formal", ev.get("formal_spec")), ("ci", ev.get("ci_gate")))
+    return {group: duration_or_none(_as_mapping(block).get("duration_s")) for group, block in blocks}
 
 
 def _gate_summary(row: sqlite3.Row, ev: Mapping[str, Any]) -> dict[str, Any]:
@@ -824,8 +832,8 @@ def _gate_summary(row: sqlite3.Row, ev: Mapping[str, Any]) -> dict[str, Any]:
         "status": status,
         "ok": status == "pass" and ev.get("ok") is True,
         "harness_present": ev.get("harness_present") is True,
-        "local_layer_a": _status_of(ev.get("local_layer_a")),
-        "local_layer_a_failed": _local_layer_a_failed(ev),
+        "mechanical_checks": _status_of(_mechanical_checks(ev)),
+        "mechanical_checks_failed": _mechanical_checks_failed(ev),
         "formal_spec": _status_of(ev.get("formal_spec")),
         "ci_gate": {
             "policy": policy if isinstance(policy, str) and policy in GATE_VERIFY_ON_CI_POLICIES else None,
@@ -841,7 +849,7 @@ def _gate_summary(row: sqlite3.Row, ev: Mapping[str, Any]) -> dict[str, Any]:
         "scenario_symptom_error_count": _list_len(ev.get("scenario_symptom_errors")),
         "live": False,
         "duration_s": duration_or_none(ev.get("duration_s")),
-        "pillar_durations": _pillar_durations(ev),
+        "check_group_durations": _check_group_durations(ev),
         "hooks": _public_hooks(ev),
     }
 
@@ -858,10 +866,10 @@ def _public_gate(row: sqlite3.Row) -> Optional[tuple[tuple[str, Any], dict[str, 
     return target, summary
 
 
-def deterministic_verify_from_trail(
+def mechanical_verify_from_trail(
     tenants: Iterable[str], *, db_path: Optional[Path] = None
 ) -> dict[str, list[dict[str, Any]]]:
-    """``{tenant: [gate summary, ...]}``: the newest active Phase 3a receipt per repository and target.
+    """``{tenant: [gate summary, ...]}``: the newest active Mechanical Verification receipt per repository and target.
 
     Same-number PRs (or same-name branches) in distinct repositories keep separate receipts and fast-path
     spawns, keyed by the canonical ``owner-repo`` slug (``repo_slug`` on each summary).
@@ -876,8 +884,9 @@ def deterministic_verify_from_trail(
     path = resolve_db_path(db_path)
     rows = _read_rows_ro(
         path,
-        _ACTIVE_DV_SQL.format(where=f"AND d.tenant IN ({','.join('?' for _ in wanted)})"),
-        [DETERMINISTIC_VERIFY_DECISION, *wanted],
+        _ACTIVE_DV_SQL.format(decisions=_RECEIPT_DECISIONS,
+                              where=f"AND d.tenant IN ({','.join('?' for _ in wanted)})"),
+        [*MECHANICAL_VERIFY_DECISIONS, *wanted],
     )
     if rows is None:
         return {}
@@ -894,7 +903,7 @@ def deterministic_verify_from_trail(
             continue
         seen.add(key)
         if _earned_fast_path(gate[1], spawns.get(key)):
-            gate[1]["blackbox_mode"] = BLACKBOX_MODE_LAYER_A_DETERMINISTIC
+            gate[1]["blackbox_mode"] = BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY
         out[tenant].append(gate[1])
     return out
 
@@ -903,7 +912,7 @@ def _fast_path_spawns(path: Path, tenants: list[str]) -> dict[_GateKey, dict[str
     """``{(tenant, repo_key, target): newest active spawn_verify}`` (``ts``, ``blackbox_mode``, ``head_sha``, id)."""
     rows = _read_rows_ro(
         path,
-        _ACTIVE_DV_SQL.format(where=f"AND d.tenant IN ({','.join('?' for _ in tenants)})"),
+        _ACTIVE_DV_SQL.format(decisions="?", where=f"AND d.tenant IN ({','.join('?' for _ in tenants)})"),
         ["spawn_verify", *tenants],
     )
     out: dict[_GateKey, dict[str, Any]] = {}
@@ -916,17 +925,18 @@ def _fast_path_spawns(path: Path, tenants: list[str]) -> dict[_GateKey, dict[str
         if key is None or key in out:
             continue
         out[key] = {"ts": str(row["ts"]), "blackbox_mode": ev.get("blackbox_mode"), "head_sha": ev.get("head_sha"),
-                    "phase_3a_decision_id": ev.get("phase_3a_decision_id")}
+                    "mechanical_verify_decision_id": canonical_or_legacy(
+                        ev, "mechanical_verify_decision_id", "phase_3a_decision_id")}
     return out
 
 
 def _earned_fast_path(gate: Mapping[str, Any], spawn: Optional[Mapping[str, Any]]) -> bool:
-    """A passing receipt whose newest ``spawn_verify`` ran with Black-Box covered by Harness and is pinned to
+    """A passing receipt whose newest ``spawn_verify`` ran Mechanical Checks only and is pinned to
     it: by the receipt's decision id, or by the same full head SHA at or after the receipt. An unpinned
     spawn (no id and a missing, empty or partial SHA) is never a fast path (fail closed)."""
-    if gate["status"] != "pass" or spawn is None or spawn["blackbox_mode"] != BLACKBOX_MODE_LAYER_A_DETERMINISTIC:
+    if gate["status"] != "pass" or spawn is None or spawn["blackbox_mode"] not in BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY:
         return False
-    if spawn["phase_3a_decision_id"] is not None:
-        return bool(spawn["phase_3a_decision_id"] == gate["decision_id"])
+    if spawn["mechanical_verify_decision_id"] is not None:
+        return bool(spawn["mechanical_verify_decision_id"] == gate["decision_id"])
     sha = spawn["head_sha"]
     return is_full_sha(sha) and str(sha).lower() == gate["head_sha"] and spawn["ts"] >= gate["ts"]

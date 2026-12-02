@@ -46,8 +46,8 @@ _FAILURE_LINE_RE = re.compile(r"^(?:FAILED|ERROR|Traceback)\b", re.MULTILINE)
 # Longest-running modules start at t=0 so tail latency stays bounded on 4-core CI runners.
 _PRIORITY_MODULES: tuple[str, ...] = (
     "tests.test_harness_gates_and_baselines",
-    "tests.test_blackbox_layer_a",
-    "tests.test_deterministic_verify_gate",
+    "tests.test_mechanical_checks",
+    "tests.test_mechanical_verify_gate",
     "tests.test_formal_verification",
     "tests.test_verify_harness",
     "tests.test_arena",
@@ -60,8 +60,8 @@ _PRIORITY_RANK: dict[str, int] = {name: idx for idx, name in enumerate(_PRIORITY
 
 # Modules large enough to dominate a worker or CI shard on their own; split per TestCase class.
 _EXPAND_MODULES: frozenset[str] = frozenset({
-    "tests.test_blackbox_layer_a",
-    "tests.test_deterministic_verify_gate",
+    "tests.test_mechanical_checks",
+    "tests.test_mechanical_verify_gate",
     "tests.test_harness_gates_and_baselines",
     "tests.test_verify_harness",
     "tests.test_watchdog_metrics_api",
@@ -85,13 +85,13 @@ _PRIORITY_TARGETS: tuple[str, ...] = (
     "tests.test_mutation_hardening",
     "tests.test_harness_gates_and_baselines.TestFrozenBaselinesAreRegularFiles",
     "tests.test_harness_gates_and_baselines.TestVisualDiffByteIdenticalCommandAndMaxDiff",
-    "tests.test_blackbox_layer_a.TestLayerAMetricsTargetMatching",
+    "tests.test_mechanical_checks.TestMechanicalChecksMetricsTargetMatching",
     "tests.test_summary_triggers",
-    "tests.test_phase3a_setup_command",
+    "tests.test_mechanical_verify_setup_command",
     "tests.test_orchestrator_unit_guards",
-    "tests.test_deterministic_verify_gate.TestSpawnGate",
-    "tests.test_deterministic_verify_gate.TestRunDeterministicVerify",
-    "tests.test_deterministic_verify_gate.TestRunPhase3aLocal",
+    "tests.test_mechanical_verify_gate.TestSpawnGate",
+    "tests.test_mechanical_verify_gate.TestRunMechanicalVerify",
+    "tests.test_mechanical_verify_gate.TestRunMechanicalVerifyLocal",
 )
 _PRIORITY_TARGET_RANK: dict[str, int] = {name: idx for idx, name in enumerate(_PRIORITY_TARGETS)}
 _EXPAND_TIMEOUT_S = 120

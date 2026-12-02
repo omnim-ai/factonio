@@ -14,7 +14,7 @@ from typing import Any, Mapping, NamedTuple, Optional
 from ..vocabulary import (
     AUDIT_FINDING_KINDS,
     CLOSE_PR_REASONS,
-    DETERMINISTIC_VERIFY_DECISION,
+    MECHANICAL_VERIFY_DECISIONS,
     GATE_LOOSENING_TOKENS,
     norm_token_text,
 )
@@ -33,13 +33,13 @@ _ESCALATION_RESULTS = frozenset(
 _RESOLVING_RESULTS = frozenset({
     "pass", "merged", "resolved", "adopted", "continuous", "ready", "published", "superseded", "abandoned", "archived",
 })
-# A `fail` row (e.g. a blocking Phase 3a receipt) is closed only by a later row that passed, merged or published
+# A `fail` row (e.g. a blocking Mechanical Verification receipt) is closed only by a later row that passed, merged or published
 # the exact same target in the same tenant and repo: never by an unrelated PR or branch logged in the tenant.
 _FAIL_RESOLVING_RESULTS = frozenset({"pass", "merged", "published"})
 # Dispatch rows only *describe* work (a card title may be "fix the gate_loosening detector"), and
 # rejection/refusal rows quote the defect they blocked; neither enacts a loosening, so their prose is
 # not scanned. They are flagged only when evidence carries a truthy override key. A failing or pending
-# Phase 3a `deterministic_verify` receipt *blocked* the PR (possibly for gate_loosening), so it is one too.
+# Mechanical Verification `mechanical_verify` receipt *blocked* the PR (possibly for gate_loosening), so it is one too.
 _NON_ENACTING_DECISIONS = frozenset({"start", "spawn_design", "spawn_implement", "spawn_build", "spawn_verify"})
 _BASE_KEYS = ("ts", "tenant", "repo_slug", "phase", "card_id", "actor", "decision", "result")
 
@@ -71,7 +71,7 @@ def _is_non_enacting(decision: str, result: str) -> bool:
         decision in _NON_ENACTING_DECISIONS
         or result == "refused"
         or (decision == "verify_panel_consensus" and result == "reject")
-        or (decision == DETERMINISTIC_VERIFY_DECISION and result in ("fail", "pending"))
+        or (decision in MECHANICAL_VERIFY_DECISIONS and result in ("fail", "pending"))
     )
 
 
@@ -274,12 +274,12 @@ def _unclosed_escalation_finding(
 
 
 def _receipt_gate_check_exempt(evidence: Mapping[str, Any], decision_l: str, result_l: str) -> bool:
-    """A Phase 3a receipt's structured ``gate_loosening`` check result is not an override when it found no
+    """A Mechanical Verification receipt's structured ``gate_loosening`` check result is not an override when it found no
     loosening, or when the receipt failed / is pending (it *blocked* the PR). A boolean or scalar value, or a
     passing receipt whose check reports anything but ``loosened: False``, is still audited as a loosening."""
     check = evidence.get("gate_loosening")
     return (
-        decision_l.strip() == DETERMINISTIC_VERIFY_DECISION
+        decision_l.strip() in MECHANICAL_VERIFY_DECISIONS
         and isinstance(check, dict)
         and (check.get("loosened") is False or result_l in ("fail", "pending"))
     )
@@ -361,8 +361,8 @@ def audit_trail_evidence(
       target, only by one on the same card.
     - ``gate_loosening``: a gate-loosening token in ``decision``/``why``/``result``/``evidence``.
       Non-enacting rows (``start`` / ``spawn_*`` dispatches, ``refused`` results, rejecting
-      ``verify_panel_consensus``, failing / pending ``deterministic_verify`` receipts) are flagged only for a
-      truthy override key in ``evidence``. A ``deterministic_verify`` receipt's structured ``gate_loosening``
+      ``verify_panel_consensus``, failing / pending ``mechanical_verify`` receipts) are flagged only for a
+      truthy override key in ``evidence``. A ``mechanical_verify`` receipt's structured ``gate_loosening``
       check object is exempt only when it reports ``loosened: False`` or the receipt failed / is pending.
 
     Resolution rows are looked up across every phase, so ``--phase verify`` still sees a later

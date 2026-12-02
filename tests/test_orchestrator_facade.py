@@ -15,11 +15,11 @@ from unittest import mock
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
 SUBMODULES = (
-    "common", "contracts", "guards", "start", "design", "build", "verify_cards", "phase3a", "verify", "panel",
+    "common", "contracts", "guards", "start", "design", "build", "verify_cards", "mechanical_verify", "verify", "panel",
 )
 SEAMS = {
-    "run_deterministic_verify", "acceptance_file_path", "get_repo", "_format_impl_verification_contract",
-    "_format_harness_section", "_closure_snapshot", "_p3a_log", "render_recall_markdown", "load_panel_lanes",
+    "run_mechanical_verify", "acceptance_file_path", "get_repo", "_format_impl_verification_contract",
+    "_format_harness_section", "_closure_snapshot", "_mv_log", "render_recall_markdown", "load_panel_lanes",
     "summarize_panel", "expected_panel_lane_ids", "discover_harness", "auto_subscribe_task", "logger",
 }
 # Legacy private name -> (owning submodule, public definition).
@@ -36,7 +36,7 @@ LEGACY_PRIVATE = {
     "_format_harness_section": ("verify_cards", "format_harness_section"),
     "_format_impl_verification_contract": ("contracts", "format_impl_verification_contract"),
     "_has_acceptance_file": ("verify_cards", "has_acceptance_file"),
-    "_p3a_log": ("phase3a", "p3a_log"),
+    "_mv_log": ("mechanical_verify", "mv_log"),
     "_render_impl_repro_section": ("contracts", "render_impl_repro_section"),
     "_render_impl_verification_contract": ("contracts", "render_impl_verification_contract"),
     "_safe_inline_token": ("contracts", "safe_inline_token"),
@@ -46,8 +46,8 @@ PUBLIC = {
     "BENCHMARK_MEASUREMENT_MANTRAS": "common", "BENCHMARK_PRE_OPT_QUESTIONS": "common",
     "FormalContractEntry": "contracts", "IMPL_PREFLIGHT_COMMANDS": "contracts", "RECALL_SECTION_MAX_CHARS": "start",
     "evaluate_verification_panel": "panel", "local_only_delivery_section": "common", "logger": "common",
-    "mode_contract_section": "common", "run_deterministic_verification": "phase3a",
-    "run_deterministic_verify": "phase3a", "spawn_design_card": "design", "spawn_implementation_card": "build",
+    "mode_contract_section": "common", "run_mechanical_verification": "mechanical_verify",
+    "run_mechanical_verify": "mechanical_verify", "spawn_design_card": "design", "spawn_implementation_card": "build",
     "spawn_verification_pair": "verify", "start_workstream": "start", "verification_gap_section": "common",
     "workstream_closure_status": "guards", "workstream_status": "panel",
 }
@@ -62,14 +62,14 @@ LEGACY_REEXPORTS = {
         "resolve_rigor", "resolve_verify_panel", "run_data_dir", "spec_file_path",
     ),
     "formal_verification": (
-        "build_deterministic_verify_evidence", "ci_pre_gate_required", "derive_fast_path_from_receipt",
-        "evaluate_ci_pre_gate", "evaluate_verification_fast_path", "phase_3a_blocking_reasons",
-        "validate_deterministic_verify_receipt",
+        "build_mechanical_verify_evidence", "ci_pre_gate_required", "derive_fast_path_from_receipt",
+        "evaluate_ci_pre_gate", "evaluate_verification_fast_path", "mechanical_verify_blocking_reasons",
+        "validate_mechanical_verify_receipt",
     ),
     "git_cli": ("run_git",),
     "harness": (
         "DEFAULT_HOOK_TIMEOUT", "HARNESS_DIR_NAME", "HOOK_KINDS", "REQUIRED_SECTIONS", "VERIFY_MD_NAME",
-        "discover_harness", "normalize_setup_receipt", "resolve_holdout_scope", "run_phase_3a_local",
+        "discover_harness", "normalize_setup_receipt", "resolve_holdout_scope", "run_mechanical_verify_local",
     ),
     "metrics": ("capture_metrics_snapshot", "merged_prs_from_trail", "thread_cards", "workstream_modes_from_trail"),
     "store_kanban": (
@@ -78,7 +78,7 @@ LEGACY_REEXPORTS = {
     ),
     "summaries": ("enqueue_best_effort", "stable_unit_key", "unit_entity_key"),
     "trail": (
-        "LiveCheckTracker", "contains_holdout_reference", "find_deterministic_verify_receipt", "log_decision",
+        "LiveCheckTracker", "contains_holdout_reference", "find_mechanical_verify_receipt", "log_decision",
         "query_decisions", "recall_decisions", "record_transition", "render_recall_markdown", "scrub_public",
     ),
     "validators": (
@@ -87,12 +87,12 @@ LEGACY_REEXPORTS = {
         "validate_pr_number", "validate_unit_slug",
     ),
     "verification": (
-        "BLACKBOX_MODE_LAYER_A_AND_B", "BLACKBOX_MODE_LAYER_A_DETERMINISTIC", "aggregate_panel_verdicts",
+        "BEHAVIOR_CHECK_MODE_FULL", "BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY", "aggregate_panel_verdicts",
         "card_targets", "check_unit_retry_budget", "evaluate_workstream_closure", "expected_panel_lane_ids",
         "load_panel_lanes", "parse_unit_slug", "parse_workstream_mode", "summarize_panel", "summarize_unit_retries",
-        "valid_layer_a_receipt",
+        "valid_mechanical_checks_receipt",
     ),
-    "vocabulary": ("DETERMINISTIC_VERIFY_DECISION", "canonical_glossary_phase"),
+    "vocabulary": ("MECHANICAL_VERIFY_DECISION", "canonical_glossary_phase"),
 }
 LEGACY_STDLIB = {
     "inspect": "inspect", "json": "json", "logging": "logging", "os": "os", "re": "re", "stat": "stat",
@@ -131,7 +131,7 @@ class TestFacadeSurface(unittest.TestCase):
         self.assertEqual(len(orchestrator.__all__), 123)
         for name, sub in PUBLIC.items():
             owner = importlib.import_module(f"factonio.orchestrator.{sub}")
-            target = "run_deterministic_verify" if name == "run_deterministic_verification" else name
+            target = "run_mechanical_verify" if name == "run_mechanical_verification" else name
             self.assertIs(getattr(orchestrator, name), getattr(owner, target), name)
 
     def test_legacy_reexports_are_the_source_objects(self):
@@ -206,7 +206,7 @@ class TestSeamsGoThroughTheFacade(unittest.TestCase):
                 for name in names:
                     if name in SEAMS:
                         bound.setdefault(name, []).append(mod)
-        self.assertEqual(bound, {"logger": ["common"], "run_deterministic_verify": ["phase3a"]})
+        self.assertEqual(bound, {"logger": ["common"], "run_mechanical_verify": ["mechanical_verify"]})
 
     def test_facade_attributes_are_seams_and_resolve_on_the_package(self):
         from factonio import orchestrator
@@ -235,7 +235,7 @@ class TestSeamsReachEverySubmodule(unittest.TestCase):
             "start": lambda: orchestrator.start_workstream("acme/svc", "req"),
             "design": lambda: orchestrator.spawn_design_card("acme/svc", "t-seam"),
             "build": lambda: orchestrator.spawn_implementation_card("acme/svc", "t-seam", "U", "body"),
-            "phase3a": lambda: orchestrator.run_deterministic_verify("acme/svc", "t-seam", 1),
+            "mechanical_verify": lambda: orchestrator.run_mechanical_verify("acme/svc", "t-seam", 1),
             "verify": lambda: orchestrator.spawn_verification_pair("acme/svc", "t-seam", 1),
         }
         with isolated_hermes_home(), mock.patch("factonio.orchestrator.get_repo", side_effect=_seam_error()) as seam:
@@ -308,13 +308,13 @@ class TestSeamsReachEverySubmodule(unittest.TestCase):
 
     def test_spawn_seams_reach_start_design_build_and_verify(self):
         from factonio import orchestrator
-        from tests._phase3a import skipped_phase_3a
+        from tests._mechanical_verify import skipped_mechanical_verify
         from tests.test_verify_panel import _register
 
         with isolated_hermes_home() as home:
             _register(home)
             with mock.patch("factonio.orchestrator.auto_subscribe_task", return_value=True) as sub, \
-                    mock.patch("factonio.orchestrator.run_deterministic_verify", side_effect=skipped_phase_3a) as gate, \
+                    mock.patch("factonio.orchestrator.run_mechanical_verify", side_effect=skipped_mechanical_verify) as gate, \
                     mock.patch.object(orchestrator, "_format_impl_verification_contract", return_value="") as contract:
                 started = orchestrator.start_workstream("acme/svc", "req", session_id="s")
                 tenant = started["tenant"]
@@ -329,17 +329,17 @@ class TestSeamsReachEverySubmodule(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("git"), "git is required")
-class TestPhase3aLogSeam(unittest.TestCase):
-    def test_p3a_log_patch_reaches_phase3a(self):
-        from factonio.orchestrator import run_deterministic_verify
-        from tests._phase3a import TENANT, _feature_repo, _register_repo
+class TestMechanicalVerifyLogSeam(unittest.TestCase):
+    def test_mv_log_patch_reaches_mechanical_verify(self):
+        from factonio.orchestrator import run_mechanical_verify
+        from tests._mechanical_verify import TENANT, _feature_repo, _register_repo
 
         with isolated_hermes_home() as home:
             repo, _, head = _feature_repo(home)
             _register_repo(repo)
-            with mock.patch("factonio.orchestrator._p3a_log", side_effect=_seam_error()) as seam:
+            with mock.patch("factonio.orchestrator._mv_log", side_effect=_seam_error()) as seam:
                 with self.assertRaisesRegex(RuntimeError, SENTINEL):
-                    run_deterministic_verify("acme/svc", TENANT, branch="feat", head_sha=head)
+                    run_mechanical_verify("acme/svc", TENANT, branch="feat", head_sha=head)
         seam.assert_called_once()
 
 

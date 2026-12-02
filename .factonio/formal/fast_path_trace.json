@@ -15,13 +15,13 @@
     "hook_count",
     "hook_evidence_ok",
     "missing_required_hook_count",
-    "layer_a_status",
+    "mechanical_checks_status",
     "holdout_status",
     "active_rungs",
     "fast_path_enabled",
     "diff_mode",
-    "blackbox_layer_a_required",
-    "blackbox_layer_b_required"
+    "mechanical_checks_required",
+    "exploratory_checks_required"
   ],
   "set_vars": [
     "active_rungs"
@@ -41,7 +41,7 @@
       "kind",
       "outcome"
     ],
-    "set_layer_a": [
+    "set_mechanical_checks": [
       "status"
     ],
     "set_holdouts": [

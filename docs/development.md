@@ -23,7 +23,7 @@ orchestrator/                Workstream lifecycle, Kanban DAG creation, holdout/
   design.py                  Phase 1b Design Card spawning
   build.py                   Phase 2 Build Card spawning (including stacked Units)
   verify_cards.py            Verify target validation, Code Check / Behavior Check card bodies, verification mode sections
-  phase3a.py                 Phase 3a Deterministic Verification Gate (local Layer A + CI pre-gate, receipts)
+  mechanical_verify.py       Mechanical Verification (local Mechanical Checks + CI pre-gate, receipts)
   verify.py                  Phase 3b Verify orchestration: standard Verify pairs and high-rigor panels
   panel.py                   High-rigor panel consensus evaluation and Workstream status
 arena.py                     Opt-in Arena: cross-vendor Define/Design candidate fan-out, dependent judge, read-only progress
@@ -36,7 +36,7 @@ harness/                     Repository-local `.factonio/` Harness (facade `__in
   cqs.py                     `read_only` feature-command CQS probes
   loosening.py               Stale `formal_spec`, frozen-baseline and gate-loosening detection
   check.py                   `harness check`
-  layer_a.py                 Deterministic Behavior Check Layer A scenario runner
+  mechanical_checks.py       Mechanical Checks runner (Repository checks; hidden scenarios only listed)
   prove.py                   `init` / `--prove`, `prove-red`, probe sensitivity, `verify-trace`
   audit.py                   Read-only drift audit and drift classification
 repos/                       GitHub Repository operations; `__init__.py` is the public facade and patch-seam owner
@@ -89,7 +89,7 @@ tests/                       29 `test_*.py` modules (992 tests), all inside `iso
   _env.py                    Clean-room `isolated_hermes_home()` context manager
   _harness_fixtures.py       Shared real-git harness fixtures (`_git`, `_make_repo`, `_copy_tracked_checkout`, `_FakeCtx`, `harness_cli`, read-only `setUpClass` `TemplateRepo`); re-exported by `test_verify_harness.py`
   _repo_fixtures.py          Shared git / GitHub fixtures for Repository, PR gate and publish suites (`FakeGh`, `Gh`, `PublishGh`, `Repo`, `PublishFixture`, `_git`, `_git_env`, `_pr_node`, `_register`, Kanban / trail readers, in-process `_cli` / `_tools`)
-  _phase3a.py                Legacy Phase 3a gate stub plus shared receipt / CI pre-gate / registry builders
+  _mechanical_verify.py      Legacy Mechanical Verification gate stub plus shared receipt / CI pre-gate / registry builders
   test_architecture_invariants.py  AST-checked 5-layer acyclic import DAG, no cross-module private imports, single kanban.db opener / SHA regex / git seam, `pyproject.toml` quality floor, stdlib-only `-S` eval closure
   test_foundation_layer.py   vocabulary / validators / git_cli / store_kanban / verification units, batched watchdog queries
   test_glossary_read_compat.py  Canonical + legacy glossary read-compat, Unit / Retry / Workstream closure, `max_retries` alias and GLOSSARY.md copy on every surface
@@ -116,10 +116,10 @@ tests/                       29 `test_*.py` modules (992 tests), all inside `iso
   test_worktree_audit.py     Real-git worktree safety buckets, --prune-safe, `worktrees` CLI
   test_verify_harness.py     Real-git `.factonio/` harness detection, init/check/hooks, read-only drift audit, CLI/tool/blueprint, Behavior Check Harness + Build Card contract injection, `harness/` facade parity and call-time seams, fast read-only dogfood check of the committed Harness (hooks run in CI)
   test_harness_gates_and_baselines.py  Gate loosening, schema v1 -> v2 migration, `formal_spec` drift and commit checks, CQS, `prove-red` / `mutation_proof` / `prove`, `visual_diff` byte-identical + `max_diff` contract, frozen baselines and symlink safety
-  test_deterministic_verify_gate.py  Phase 3a Automated Checks: CI pre-gate matrix, receipt build/validate, earned fast path, fail-closed Layer A, `gate_verify_on_ci`, Decision Trail receipts/audit, end-to-end gate on real git worktrees (spawn gating, stacked bases, Unit-scoped Holdouts, CLI/tool)
+  test_mechanical_verify_gate.py  Mechanical Verification: CI pre-gate matrix, receipt build/validate, earned fast path, fail-closed Mechanical Checks, `gate_verify_on_ci`, Decision Trail receipts/audit, end-to-end gate on real git worktrees (spawn gating, stacked bases, Unit-scoped Holdouts, CLI/tool)
   test_stacked_prs.py        Real-git stacked spawn/seeding, true-base gate & merge, `--onto` restack continuity, `restack` CLI/tool
   test_verify_panel.py       Rigor / `verify_panel` config + vendor diversity, per-Repository default_rigor (tool/CLI/API/doctor), high-Rigor Verification Panel fan-out, fail-closed consensus, panel CLI/tool, additive metrics
-  test_blackbox_layer_a.py   Deterministic Behavior Check Layer A (`harness run-layer-a`, Repository checks only; hidden scenarios never executed), single-card fast path, local status / metrics consumers, Quint scaffold command, squash-merge provenance, hyphenated-checkout `uvx mypy`
+  test_mechanical_checks.py  Mechanical Checks (`harness run-mechanical-checks`, Repository checks only; hidden scenarios never executed), single-card fast path, local status / metrics consumers, Quint scaffold command, squash-merge provenance, hyphenated-checkout `uvx mypy`
   test_trail.py              Decision Trail trail.db store, transition hooks, CLI/API/tool, retro, cross-vendor warning
   test_metrics_history.py    trail.db v1 -> v2 migration (incl. concurrent cold start), append-only metric_snapshots, capture hooks, `/metrics/history`, `metrics` CLI, read-only `trail.db` GET paths, `metrics/` facade seams
   test_desktop_plugin.py     Desktop bundle contract (node --check, Desktop SDK surface lint, imports/theme tokens, manifest id) + README capture harness

@@ -1052,7 +1052,7 @@ def resolve_gate_verify_on_ci(
     repo: Optional[Mapping[str, Any]] = None,
     override: Optional[str] = None,
 ) -> str:
-    """Resolve the remote CI pre-gate policy applied before Phase 3b AI verification.
+    """Resolve the remote CI pre-gate policy applied before AI Verification.
 
     Precedence: explicit ``override`` -> ``repo["gate_verify_on_ci"]`` (``repo`` or the entry registered as
     ``repo_slug``) -> `resolve_default_gate_verify_on_ci`. Only an entry that omits the key inherits; a
