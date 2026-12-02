@@ -47,9 +47,9 @@ from factonio import formal_verification as fv
 TOOL = PLUGIN_ROOT / "tools" / "formal_trace_check.py"
 FORMAL = PLUGIN_ROOT / ".factonio" / "formal"
 PANEL_CONFIG_REL = ".factonio/formal/panel_consensus_trace.json"
-PANEL_SYNC_COMMIT = "161e3bfb6fc16ddff6723ad8c6b4c912451975e4"
+PANEL_SYNC_COMMIT = "51aa571684c6ec9171dfe5fd655a278c941d59c8"
 FAST_PATH_CONFIG_REL = ".factonio/formal/fast_path_trace.json"
-FAST_PATH_SYNC_COMMIT = "e855f7d8254f0ed91f5b2f4d5ded3c9888f19bbe"
+FAST_PATH_SYNC_COMMIT = "51aa571684c6ec9171dfe5fd655a278c941d59c8"
 HAS_NPX = shutil.which("npx") is not None
 
 

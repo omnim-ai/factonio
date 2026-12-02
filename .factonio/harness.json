@@ -461,12 +461,12 @@
       "covers": [
         "verification.py"
       ],
-      "sync_commit": "161e3bfb6fc16ddff6723ad8c6b4c912451975e4",
+      "sync_commit": "51aa571684c6ec9171dfe5fd655a278c941d59c8",
       "bounds": "<= 4 lanes over vendors openai/anthropic/google/unknown; lanes are complete (done + pass/reject/inconclusive) or pending (running, no verdict) and may resolve; quint run --backend typescript --max-samples 500 --max-steps 8 --seed 42",
       "mutation_proof": {
         "command": "python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --spec .factonio/formal/panel_consensus_broken.qnt --module panel_consensus_broken --json",
-        "verified_commit": "4652050bc39925af582d0958df41ada77621c745",
-        "verified_at": "2026-11-29T12:36:52Z",
+        "verified_commit": "51aa571684c6ec9171dfe5fd655a278c941d59c8",
+        "verified_at": "2026-12-02T14:23:06Z",
         "exit_code": 1
       },
       "trace_config": ".factonio/formal/panel_consensus_trace.json"
@@ -481,12 +481,12 @@
       "covers": [
         "formal_verification.py"
       ],
-      "sync_commit": "e855f7d8254f0ed91f5b2f4d5ded3c9888f19bbe",
-      "bounds": "<= 4 hooks (architecture/property_test/mutation/formal_spec/static_check; pass/fail/missing/duplicate); rigor standard/high/bogus; files none/pure_core/uncovered/high_risk; Layer A not_run/not_clean/subflag_bad/passed; holdouts unclassified/has_holdouts/none; quint run --backend typescript --max-samples 500 --max-steps 12 --seed 42",
+      "sync_commit": "51aa571684c6ec9171dfe5fd655a278c941d59c8",
+      "bounds": "<= 4 hooks (architecture/property_test/mutation/formal_spec/static_check; pass/fail/missing/duplicate); rigor standard/high/bogus; files none/pure_core/uncovered/high_risk; Mechanical Checks not_run/not_clean/subflag_bad/passed; holdouts unclassified/has_holdouts/none; quint run --backend typescript --max-samples 500 --max-steps 12 --seed 42",
       "mutation_proof": {
         "command": "python3 tools/formal_trace_check.py --config .factonio/formal/fast_path_trace.json --spec .factonio/formal/fast_path_broken.qnt --module fast_path_broken --json",
-        "verified_commit": "5ef86260c39878486705e2420e8196bbf316beef",
-        "verified_at": "2026-12-01T17:00:27Z",
+        "verified_commit": "51aa571684c6ec9171dfe5fd655a278c941d59c8",
+        "verified_at": "2026-12-02T14:23:06Z",
         "exit_code": 1
       },
       "trace_config": ".factonio/formal/fast_path_trace.json"
@@ -583,8 +583,8 @@
       "negative_command": "python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --skip-model-check --trace .factonio/formal/panel_consensus_invalid_trace.jsonl --json",
       "timeout": 300,
       "description": "The Quint trace replay passes on 5 real verification.aggregate_panel_verdicts traces and rejects a forged single-vendor pass trace (read-only, temp dir only).",
-      "verified_commit": "4652050bc39925af582d0958df41ada77621c745",
-      "verified_at": "2026-11-29T12:36:52Z",
+      "verified_commit": "51aa571684c6ec9171dfe5fd655a278c941d59c8",
+      "verified_at": "2026-12-02T14:23:06Z",
       "exit_code": 1
     },
     {
@@ -592,9 +592,9 @@
       "command": "python3 tools/formal_trace_check.py --config .factonio/formal/fast_path_trace.json --self-trace-fast-path --json",
       "negative_command": "python3 tools/formal_trace_check.py --config .factonio/formal/fast_path_trace.json --skip-model-check --trace .factonio/formal/fast_path_invalid_trace.jsonl --json",
       "timeout": 300,
-      "description": "The Quint trace replay passes on 5 real formal_verification.evaluate_verification_fast_path traces and rejects a forged trace claiming fast_path / Layer B skipped with a subflag_bad Layer A (read-only, temp dir only).",
-      "verified_commit": "5ef86260c39878486705e2420e8196bbf316beef",
-      "verified_at": "2026-12-01T17:00:27Z",
+      "description": "The Quint trace replay passes on 5 real formal_verification.evaluate_verification_fast_path traces and rejects a forged trace claiming fast_path / Exploratory Checks skipped with subflag_bad Mechanical Checks (read-only, temp dir only).",
+      "verified_commit": "51aa571684c6ec9171dfe5fd655a278c941d59c8",
+      "verified_at": "2026-12-02T14:23:06Z",
       "exit_code": 1
     },
     {
