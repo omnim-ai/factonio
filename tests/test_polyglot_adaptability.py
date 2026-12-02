@@ -301,22 +301,29 @@ UNSAFE_SCOPES = (
 )
 
 
+def _verify_drive(files: dict[str, str], ci_script: str = "") -> tuple[list[str], list[str], str]:
+    """``(Drive commands running tools/verify.py, their stdout, stdout of ``ci_script`` run by ``sh -ec`` as CI
+    would)`` for a scratch repo holding ``files``."""
+    import subprocess
+
+    from factonio.harness.detect import phases_for
+
+    with isolated_hermes_home() as home:
+        repo = _repo(home, "scoped", files, git=False)
+        drive = [c for c in phases_for(_profile(repo))["drive"] if "tools/verify.py" in c]
+        outputs = [subprocess.run(cmd, shell=True, cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+                   for cmd in drive]
+        ci = subprocess.run(["sh", "-ec", ci_script], cwd=repo, capture_output=True, text=True, check=True).stdout
+    return drive, outputs, ci.strip()
+
+
 class TestCiWorkingDirectoryScope(unittest.TestCase):
     """Negative control: a CI step that verifies `backend/` must never be relocated to the root suite."""
 
     SUITES = {"tools/verify.py": "print('ROOT_TEST_SUITE')\n", "backend/tools/verify.py": "print('BACKEND_TEST_SUITE')\n"}
 
     def _drive_outputs(self, files: dict[str, str]) -> tuple[list[str], list[str]]:
-        import subprocess
-
-        from factonio.harness.detect import phases_for
-
-        with isolated_hermes_home() as home:
-            repo = _repo(home, "scoped", {**self.SUITES, **files}, git=False)
-            drive = [c for c in phases_for(_profile(repo))["drive"] if "tools/verify.py" in c]
-            outputs = [subprocess.run(cmd, shell=True, cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
-                       for cmd in drive]
-        return drive, outputs
+        return _verify_drive({**self.SUITES, **files})[:2]
 
     def test_multiline_cd_and_working_directory_target_backend(self) -> None:
         for name, files in (("github", {".github/workflows/ci.yml": SCOPED_WORKFLOW}),
@@ -334,6 +341,44 @@ class TestCiWorkingDirectoryScope(unittest.TestCase):
         defaults = ("defaults:\n  run:\n    working-directory: backend\njobs:\n  t:\n    steps:\n"
                     "      - run: python3 tools/verify.py\n")
         self.assertEqual(self._drive_outputs({".github/workflows/ci.yml": defaults}), ([], []))
+
+
+MULTILINE_TEXT_SCRIPTS = {
+    "heredoc": "cat > generated.sh <<EOF\npython3 tools/verify.py\nEOF\necho GENERATED_ONLY\n",
+    "quoted heredoc": "cat > generated.sh <<'EOF'\npython3 tools/verify.py\nEOF\necho GENERATED_ONLY\n",
+    "tab heredoc": "cat > generated.sh <<-\"EOF\"\npython3 tools/verify.py\nEOF\necho GENERATED_ONLY\n",
+    "unclosed quote": "echo \"GENERATED_ONLY\npython3 tools/verify.py\n\"\n",
+}
+
+
+def _ci_files(script: str) -> dict[str, dict[str, str]]:
+    body = "".join(f"          {line}\n" for line in script.splitlines())
+    gitlab = "".join(f"      {line}\n" for line in script.splitlines())
+    return {"github": {".github/workflows/ci.yml": "jobs:\n  t:\n    steps:\n      - run: |\n" + body},
+            "gitlab": {".gitlab-ci.yml": "test:\n  script:\n    - |\n" + gitlab}}
+
+
+class TestCiMultilineShellText(unittest.TestCase):
+    """Negative control: heredoc bodies and multi-line quoted text are data CI never runs, so they never reach Drive."""
+
+    SUITES = {"tools/verify.py": "print('VERIFY_SUITE_RAN')\n"}
+
+    def test_heredoc_and_unclosed_quote_bodies_never_reach_drive(self) -> None:
+        for name, script in MULTILINE_TEXT_SCRIPTS.items():
+            for ci, files in _ci_files(script).items():
+                with self.subTest(script=name, ci=ci):
+                    drive, outputs, ci_stdout = _verify_drive({**self.SUITES, **files}, script)
+                    self.assertIn("GENERATED_ONLY", ci_stdout)
+                    self.assertNotIn("VERIFY_SUITE_RAN", ci_stdout)
+                    self.assertEqual((drive, outputs), ([], []))
+
+    def test_plain_multiline_block_still_extracts_verification(self) -> None:
+        script = "set -e\necho start\npython3 tools/verify.py \\\n  --quiet\n"
+        for ci, files in _ci_files(script).items():
+            with self.subTest(ci=ci):
+                drive, outputs, ci_stdout = _verify_drive({**self.SUITES, **files}, script)
+                self.assertEqual(ci_stdout, "start\nVERIFY_SUITE_RAN")
+                self.assertEqual((drive, outputs), (["python3 tools/verify.py --quiet"], ["VERIFY_SUITE_RAN"]))
 
 
 class TestCiCommandExtraction(unittest.TestCase):

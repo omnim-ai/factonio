@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import json
 import re
+import shlex
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from typing import Any, Callable, Iterable, Mapping, Optional
@@ -870,15 +871,29 @@ def scoped_command_body(command: str) -> Optional[str]:
     return match.group(2) if scoped_directory("", match.group(1)) is not None else None
 
 
+def _spans_lines(command: str) -> bool:
+    """``command`` opens shell text that continues on later lines: a heredoc (any ``<<``) or an unclosed quote."""
+    if "<<" in command:
+        return True
+    try:
+        shlex.split(command)
+    except ValueError:
+        return True
+    return False
+
+
 def _shell_commands(lines: Iterable[str], cwd: str = "") -> list[str]:
     """Shell lines (``\\`` continuations joined) minus blanks, comments, ``${{ }}`` expressions and boilerplate,
     each run from ``cwd`` (``cd <dir> && <cmd>``). A literal safe ``cd <dir>`` line moves ``cwd``; any other working
-    directory change (unsafe / dynamic ``cd``, ``pushd`` / ``popd``, ``cd`` inside a command) or control flow
-    (``if`` / ``for`` / ``while`` / ``case``, subshell, group) ends the block: later lines are never relocated."""
+    directory change (unsafe / dynamic ``cd``, ``pushd`` / ``popd``, ``cd`` inside a command), control flow
+    (``if`` / ``for`` / ``while`` / ``case``, subshell, group) or multi-line text (heredoc, unclosed quote) ends the
+    block: later lines are never relocated or run as commands."""
     out: list[str] = []
     for command in _joined_lines(lines):
         if not command or command.startswith("#"):
             continue
+        if _spans_lines(command):
+            break
         cd = _CD_RE.fullmatch(command)
         if cd is not None:
             moved = scoped_directory(cwd, cd.group(1))

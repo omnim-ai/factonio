@@ -1307,7 +1307,8 @@ class TestHarnessProfilesCiParsersHardening(unittest.TestCase):
         stops = ["cd ..", "cd", "cd -", "cd ~/x", "cd /abs", "cd $DIR", "cd 'my dir'", "cd .git",
                  "cd backend # c", "cd backend && make", "pushd x", "popd", "(cd x; make)", "{ make; }", "if x; then",
                  "for x in a; do", "while true; do", "until x; do", "case x in", "select x in a", "function f",
-                 "make && cd x", "echo `cd x`", "x;cd y", "a|cd b", "$(cd x)", "x\tcd"]
+                 "make && cd x", "echo `cd x`", "x;cd y", "a|cd b", "$(cd x)", "x\tcd",
+                 "cat <<EOF", "cat > f <<-'E'", "x <<< y", "echo $((1<<2))", "echo \"a", "echo 'a"]
         for stop in stops:
             with self.subTest(stop=stop):
                 self.assertEqual(sc(["make a", stop, "make b"]), ["make a"])
