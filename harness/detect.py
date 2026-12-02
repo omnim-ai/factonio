@@ -10,12 +10,14 @@ from typing import Any, Callable
 from ..harness_profiles import (
     LOCAL_INSTALL_PATHS,
     STACK_PROFILES,
+    STACK_DOC_NAMES,
     TIER2_STACKS,
     detect_capabilities,
     detect_node_package_manager,
     detect_python_setup_command,
     detect_stack_profiles,
     detect_subdir_polyglot,
+    dir_markers,
     discover_file_routes,
     discover_workspace_packages,
     extract_gitlab_ci_commands,
@@ -28,6 +30,7 @@ from ..harness_profiles import (
     parse_go_work_uses,
     parse_package_json_workspaces,
     parse_pnpm_workspace_yaml,
+    scoped_command_body,
     stack_commands,
 )
 from .runtime import facade, list_repo_files, load_json, load_toml, path_is_file, read_text
@@ -103,7 +106,7 @@ CI_SETUP_SUBCMD_RE = re.compile(
 
 def is_ci_verification_command(cmd: str) -> bool:
     """Return True only for verification/test/lint/build CI steps."""
-    text = cmd.strip()
+    text = scoped_command_body(cmd.strip())
     if not text or not CI_VERIFY_RE.match(text):
         return False
     return CI_SETUP_SUBCMD_RE.search(text) is None
@@ -282,7 +285,7 @@ def profile_other_manifests(root: Path, file_set: set[str], manifests: list[str]
         add_cmd("build", "go build ./...")
         add_cmd("test", "go test ./...")
 
-    profile_tier2_manifests(file_set, manifests, add_stack, add_cmd)
+    profile_tier2_manifests(root, file_set, manifests, add_stack, add_cmd)
 
     if "Makefile" in file_set:
         manifests.append("Makefile")
@@ -310,16 +313,25 @@ def add_target_commands(runner: str, targets: list[str], add_cmd: Any) -> None:
             add_cmd(kind, f"{runner} {target}")
 
 
-def profile_tier2_manifests(file_set: set[str], manifests: list[str], add_stack: Any, add_cmd: Any) -> None:
+def load_stack_doc(path: Path) -> Any:
+    """One pre-read `STACK_DOC_NAMES` file: parsed JSON / TOML, else bounded text."""
+    if path.suffix == ".json":
+        return load_json(path)
+    return load_toml(path) if path.suffix == ".toml" else read_text(path, CAPABILITY_TEXT_BYTES)
+
+
+def profile_tier2_manifests(root: Path, file_set: set[str], manifests: list[str], add_stack: Any,
+                            add_cmd: Any) -> None:
     """Root JVM / .NET / Ruby / PHP / Elixir / C++ manifests: stack token and setup / build / test / lint."""
-    root_names = {f for f in file_set if "/" not in f}
+    root_names = {f for f in file_set if "/" not in f} | dir_markers(file_set, "")
+    docs = {name: load_stack_doc(root / name) for name in STACK_DOC_NAMES if name in root_names}
     for profile in STACK_PROFILES:
         found = matched_manifests(profile, root_names) if profile.id in TIER2_STACKS else []
         if not found:
             continue
         manifests.extend(m for m in found if m not in manifests)
         add_stack(profile.stack_tokens[0])
-        for kind, commands in stack_commands(profile.id, root_names).items():
+        for kind, commands in stack_commands(profile.id, root_names, docs).items():
             for cmd in commands:
                 add_cmd(kind, cmd)
 
@@ -333,19 +345,16 @@ def profile_workspace_bins(root: Path, file_set: set[str], workspaces: list[str]
                 cli_commands.setdefault(name, rel)
 
 
-POLYGLOT_DOC_NAMES: tuple[str, ...] = ("package.json", "pyproject.toml")
 MAX_POLYGLOT_DOCS = 100
 
 
 def profile_polyglot_subdirs(root: Path, file_set: set[str], workspaces: list[str], manifests: list[str],
                              add_stack: Any, add_cmd: Any) -> list[dict[str, Any]]:
     """Split-folder subprojects (`harness_profiles.detect_subdir_polyglot`) over a bounded set of pre-read
-    subdirectory ``package.json`` / ``pyproject.toml`` files; their manifests, stacks and scoped commands join
-    the profile."""
+    subdirectory `STACK_DOC_NAMES` files; their manifests, stacks and scoped commands join the profile."""
     dirs = sorted({rel.split("/", 1)[0] for rel in file_set if rel.count("/") == 1} | set(workspaces))
-    rels = [f"{d}/{n}" for d in dirs for n in POLYGLOT_DOC_NAMES if f"{d}/{n}" in file_set][:MAX_POLYGLOT_DOCS]
-    docs: dict[str, Any] = {rel: load_json(root / rel) if rel.endswith(".json") else load_toml(root / rel)
-                            for rel in rels}
+    rels = [f"{d}/{n}" for d in dirs for n in STACK_DOC_NAMES if f"{d}/{n}" in file_set][:MAX_POLYGLOT_DOCS]
+    docs: dict[str, Any] = {rel: load_stack_doc(root / rel) for rel in rels}
     tokens = {p.id: p.stack_tokens[0] for p in STACK_PROFILES if p.stack_tokens}
     subdirs = detect_subdir_polyglot(file_set, workspaces, docs)
     for entry in subdirs:
@@ -508,6 +517,7 @@ def detect_repo_profile(repo_path: str | Path) -> dict[str, Any]:
     cargo = profile_cargo(root, file_set, manifests, entrypoints, cli_commands, add_stack, add_cmd)
     profile_other_manifests(root, file_set, manifests, entrypoints, add_stack, add_cmd)
     workspaces = profile_workspaces(root, file_set, pkg, cargo, manifests)
+    root_tested = bool(commands["test"])  # subproject `cd <dir> && ...` tests never replace root Python defaults
     polyglot = profile_polyglot_subdirs(root, file_set, workspaces, manifests, add_stack, add_cmd)
     profile_workspace_bins(root, file_set, sorted({*workspaces, *(e["dir"] for e in polyglot)}), cli_commands)
 
@@ -515,7 +525,7 @@ def detect_repo_profile(repo_path: str | Path) -> dict[str, Any]:
     ci_commands = profile_ci_commands(root, workflows, GITLAB_CI in file_set, add_stack)
 
     source_files = profile_scan_sources(root, files, routes, cli_commands, add_stack)
-    if "python" in stack and not commands["test"]:
+    if "python" in stack and not root_tested:
         profile_python_defaults(files, pyproject, add_cmd)
     profile_entrypoint_files(files, entrypoints)
     stack_profiles = detect_stack_profiles(stack, file_set)

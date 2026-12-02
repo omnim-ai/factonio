@@ -605,12 +605,28 @@ _SAFE_SHELL_WORD = re.compile(r"[A-Za-z0-9_@%+=:,./-]+")
 _Commands = dict[str, list[str]]
 
 
+TEST_DIR_MARKERS: tuple[str, ...] = ("tests/", "spec/")
+_GEM_RE = re.compile(r"""^[ \t]*gem[ \t(]+['"]([A-Za-z0-9_.-]+)['"]""", re.MULTILINE)
+
+
+def dir_markers(file_set: Iterable[str], directory: str) -> set[str]:
+    """`TEST_DIR_MARKERS` (``tests/``, ``spec/``) that hold a file under ``directory`` (``""``: the root)."""
+    prefix = f"{directory}/" if directory else ""
+    return {m for m in TEST_DIR_MARKERS if any(rel.startswith(prefix + m) for rel in file_set)}
+
+
+def _doc_text(docs: Mapping[str, Any], name: str) -> str:
+    value = docs.get(name)
+    return value if isinstance(value, str) else ""
+
+
 def _python_commands(names: set[str], docs: Mapping[str, Any]) -> _Commands:
     setup = detect_python_setup_command(names)
     pytest = bool(names & {"pytest.ini", "conftest.py"}) or "pytest" in _dependency_names(
         {"pyproject": docs.get("pyproject.toml")})
+    test = "python3 -m pytest -q" if pytest else "python3 -m unittest discover -s tests -q"
     return {"setup": [setup] if setup else [], "build": ["python3 -W error -m compileall -q ."],
-            "test": ["python3 -m pytest -q"] if pytest else []}
+            "test": [test] if pytest or "tests/" in names else []}
 
 
 def _node_commands(names: set[str], docs: Mapping[str, Any]) -> _Commands:
@@ -634,19 +650,30 @@ def _jvm_commands(names: set[str], docs: Mapping[str, Any]) -> _Commands:
 
 def _cpp_commands(names: set[str], docs: Mapping[str, Any]) -> _Commands:
     if "CMakeLists.txt" in names:
-        return {"setup": ["cmake -S . -B build"], "build": ["cmake --build build"], "test": ["ctest --test-dir build"]}
+        return {"setup": ["cmake -S . -B build"], "build": ["cmake --build build"], "test": ["ctest --test-dir build --output-on-failure"]}
     return {"setup": ["meson setup build"], "build": ["meson compile -C build"], "test": ["meson test -C build"]}
 
 
 def _ruby_commands(names: set[str], docs: Mapping[str, Any]) -> _Commands:
+    gems = {gem.split("-")[0].lower() for gem in _GEM_RE.findall(_doc_text(docs, "Gemfile"))}
+    rspec = bool(names & {".rspec", "spec/"}) or "rspec" in gems
     return {"setup": ["bundle install"] if "Gemfile" in names else [],
-            "test": ["bundle exec rspec" if ".rspec" in names else "bundle exec rake test"],
-            "lint": ["bundle exec rubocop"] if ".rubocop.yml" in names else []}
+            "test": ["bundle exec rspec" if rspec else "bundle exec rake test"],
+            "lint": ["bundle exec rubocop"] if ".rubocop.yml" in names or "rubocop" in gems else []}
 
 
 def _php_commands(names: set[str], docs: Mapping[str, Any]) -> _Commands:
-    phpunit = bool(names & {"phpunit.xml", "phpunit.xml.dist"})
-    return {"setup": ["composer install"], "test": ["vendor/bin/phpunit"] if phpunit else []}
+    deps = _dependency_names({"composer_json": docs.get("composer.json")})
+    phpunit = bool(names & {"phpunit.xml", "phpunit.xml.dist"}) or "phpunit/phpunit" in deps
+    phpstan = bool(names & {"phpstan.neon", "phpstan.neon.dist", "phpstan.dist.neon"}) or "phpstan/phpstan" in deps
+    return {"setup": ["composer install"], "test": ["vendor/bin/phpunit"] if phpunit else [],
+            "lint": ["vendor/bin/phpstan analyse"] if phpstan else []}
+
+
+def _elixir_commands(names: set[str], docs: Mapping[str, Any]) -> _Commands:
+    credo = ".credo.exs" in names or ":credo" in _doc_text(docs, "mix.exs")
+    return {"setup": ["mix deps.get"], "build": ["mix compile"], "test": ["mix test"],
+            "lint": ["mix format --check-formatted", *(["mix credo"] if credo else [])]}
 
 
 def _fixed(**commands: str) -> Callable[[set[str], Mapping[str, Any]], _Commands]:
@@ -660,20 +687,23 @@ _STACK_COMMANDS: dict[str, Callable[[set[str], Mapping[str, Any]], _Commands]] =
     "dotnet": _fixed(setup="dotnet restore", build="dotnet build", test="dotnet test",
                      lint="dotnet format --verify-no-changes"),
     "ruby": _ruby_commands, "php": _php_commands,
-    "elixir": _fixed(setup="mix deps.get", build="mix compile", test="mix test", lint="mix format --check-formatted"),
+    "elixir": _elixir_commands,
     "cpp": _cpp_commands,
 }
 
 
 def stack_commands(stack_id: str, names: Iterable[str], docs: Optional[Mapping[str, Any]] = None) -> _Commands:
-    """``{setup, build, test, lint}`` commands of one stack profile for a directory holding ``names`` (``docs``:
-    its pre-read ``package.json`` / ``pyproject.toml`` by file name), or ``{}`` when no manifest of it is there."""
+    """``{setup, build, test, lint}`` commands of one stack profile for a directory holding ``names`` (plus its
+    `dir_markers`; ``docs``: its pre-read `STACK_DOC_NAMES` by file name), or ``{}`` when no manifest of it is there."""
     profile = next((p for p in STACK_PROFILES if p.id == stack_id), None)
     name_set = set(names)
     if profile is None or stack_id not in _STACK_COMMANDS or not matched_manifests(profile, name_set):
         return {}
     raw = _STACK_COMMANDS[stack_id](name_set, docs or {})
     return {kind: list(raw.get(kind) or []) for kind in COMMAND_KINDS}
+
+
+STACK_DOC_NAMES: tuple[str, ...] = ("package.json", "pyproject.toml", "Gemfile", "composer.json", "mix.exs")
 
 
 def posix_quote(word: str) -> str:
@@ -705,7 +735,7 @@ def _subdir_entry(directory: str, names: set[str], root_stacks: set[str],
     stacks = [p for p in STACK_PROFILES if p.id != "generic" and matched_manifests(p, names)]
     if not stacks or not ({p.id for p in stacks} - root_stacks or names & LOCKFILES):
         return None
-    docs = {name: manifests.get(f"{directory}/{name}") for name in ("package.json", "pyproject.toml")}
+    docs = {name: manifests.get(f"{directory}/{name}") for name in STACK_DOC_NAMES}
     scoped: _Commands = {kind: [] for kind in COMMAND_KINDS}
     for profile in stacks:
         for kind, commands in stack_commands(profile.id, names, docs).items():
@@ -730,7 +760,8 @@ def detect_subdir_polyglot(file_set: Iterable[str], workspaces: Iterable[str] = 
             by_dir[safe] = _dir_names(files, safe)
     out: list[dict[str, Any]] = []
     for directory in sorted(d for d in by_dir if _safe_subdir(d) is not None):
-        entry = _subdir_entry(directory, by_dir[directory], root_stacks, subdir_manifests or {})
+        names = by_dir[directory] | dir_markers(files, directory)
+        entry = _subdir_entry(directory, names, root_stacks, subdir_manifests or {})
         if entry is not None:
             out.append(entry)
     return out[:MAX_POLYGLOT_DIRS]
@@ -742,11 +773,16 @@ def detect_subdir_polyglot(file_set: Iterable[str], workspaces: Iterable[str] = 
 
 MAX_CI_LINES = 2000
 _RUN_KEY_RE = re.compile(r"[ \t]*(?:-[ \t]+)?run:(?:[ \t]+(.*))?")
-_GITLAB_SCRIPT_RE = re.compile(r"([ \t]*)script:(?:[ \t]+(.*))?")
+_GITLAB_SCRIPT_RE = re.compile(r"([ \t]*)(before_)?script:(?:[ \t]+(.*))?")
 _BLOCK_HEADER_RE = re.compile(r"([|>])(?:[-+]?[1-9]?|[1-9][-+])(?:[ \t]+#.*)?")
 _SHELL_BOILERPLATE_RE = re.compile(
-    r"(?:set|echo|printf|export|cd|source|shopt|trap|exit|if|then|else|elif|fi|for|do|done|while|case|esac|true"
-    r"|false|[:.{}])(?:[\s;]|\Z)")
+    r"(?:set|echo|printf|export|source|shopt|trap|exit|then|else|elif|fi|do|done|esac|true|false|[:.}])(?:[\s;]|\Z)")
+_CD_RE = re.compile(r"cd[ \t]+(\S+)")
+_SCOPED_RE = re.compile(r"cd[ \t]+(\S+)[ \t]+&&[ \t]+(\S.*)", re.DOTALL)
+# A working-directory change or control flow the extractor cannot follow: stop reading the block (fail closed).
+_CWD_CHANGE_RE = re.compile(r"(?:\A|[\s;&|(){}`])(?:cd|pushd|popd)(?=[\s;&|(){}`]|\Z)")
+_SHELL_CONTROL_RE = re.compile(r"(?:if|for|while|until|case|select|function)(?:[\s;]|\Z)|[({]")
+_WORKDIR_RE = re.compile(r"[ \t]*(?:-[ \t]+)?working-directory:[ \t]*(.*)")
 _JUST_RECIPE_RE = re.compile(r"@?([A-Za-z_][A-Za-z0-9_-]*)(?:[ \t]+[^:\n]*)?:(?!=)")
 _JUST_KEYWORDS = frozenset({"alias", "set", "export", "import", "mod"})
 
@@ -802,8 +838,7 @@ def _fold(body: list[str]) -> list[str]:
     return out + ([" ".join(paragraph)] if paragraph else [])
 
 
-def _shell_commands(lines: Iterable[str]) -> list[str]:
-    """Shell lines (``\\`` continuations joined) minus blanks, comments, ``${{ }}`` expressions and boilerplate."""
+def _joined_lines(lines: Iterable[str]) -> list[str]:
     joined: list[str] = []
     pending = ""
     for raw in lines:
@@ -814,7 +849,48 @@ def _shell_commands(lines: Iterable[str]) -> list[str]:
         joined.append((pending + line).strip())
         pending = ""
     joined.append(pending.strip())
-    return [c for c in joined if c and not c.startswith("#") and "${{" not in c and not _SHELL_BOILERPLATE_RE.match(c)]
+    return joined
+
+
+def scoped_directory(cwd: str, target: str) -> Optional[str]:
+    """The directory a literal ``cd <target>`` from ``cwd`` (``""``: the root) enters, or None unless it is a plain
+    shell word naming a `_safe_subdir` (no ``..``, ``$VAR``, ``-``, ``~``, absolute, quoted or hidden path)."""
+    target = target.rstrip("/")
+    if not _SAFE_SHELL_WORD.fullmatch(target):
+        return None
+    return _safe_subdir(f"{cwd}/{target}" if cwd else target)
+
+
+def scoped_command_body(command: str) -> Optional[str]:
+    """``command`` without a leading ``cd <safe dir> && `` scope (unchanged when it has none), or None when that
+    scope is unsafe (`scoped_directory`)."""
+    match = _SCOPED_RE.fullmatch(command)
+    if match is None:
+        return command
+    return match.group(2) if scoped_directory("", match.group(1)) is not None else None
+
+
+def _shell_commands(lines: Iterable[str], cwd: str = "") -> list[str]:
+    """Shell lines (``\\`` continuations joined) minus blanks, comments, ``${{ }}`` expressions and boilerplate,
+    each run from ``cwd`` (``cd <dir> && <cmd>``). A literal safe ``cd <dir>`` line moves ``cwd``; any other working
+    directory change (unsafe / dynamic ``cd``, ``pushd`` / ``popd``, ``cd`` inside a command) or control flow
+    (``if`` / ``for`` / ``while`` / ``case``, subshell, group) ends the block: later lines are never relocated."""
+    out: list[str] = []
+    for command in _joined_lines(lines):
+        if not command or command.startswith("#"):
+            continue
+        cd = _CD_RE.fullmatch(command)
+        if cd is not None:
+            moved = scoped_directory(cwd, cd.group(1))
+            if moved is None:
+                break
+            cwd = moved
+            continue
+        if _SHELL_CONTROL_RE.match(command) or _CWD_CHANGE_RE.search(command):
+            break
+        if "${{" not in command and not _SHELL_BOILERPLATE_RE.match(command):
+            out.append(f"cd {posix_quote(cwd)} && {command}" if cwd else command)
+    return out
 
 
 def _extend_unique(out: list[str], items: Iterable[str]) -> None:
@@ -830,11 +906,50 @@ def _scalar_or_block(lines: list[str], index: int, value: str, parent: int) -> t
     return _block_scalar(lines, index, parent, header.group(1) == ">")
 
 
+def _key_col(line: str) -> int:
+    return len(line) - len(line.lstrip(" \t-"))
+
+
+def _step_item(line: str, col: int) -> bool:
+    """``line`` starts the ``- key:`` sequence item whose keys sit at column ``col``."""
+    return line.lstrip().startswith("-") and _indent(line) < col
+
+
+def _outside_step(line: str, col: int) -> bool:
+    stripped = line.strip()
+    return bool(stripped) and not stripped.startswith("#") and _indent(line) < col
+
+
+def _step_range(lines: list[str], index: int, col: int) -> range:
+    """Line indices of the step mapping whose ``run:`` key sits at column ``col`` on line ``index``."""
+    start = index
+    while start > 0 and not _step_item(lines[start], col) and not (
+            _outside_step(lines[start - 1], col) and not _step_item(lines[start - 1], col)):
+        start -= 1
+    end = index + 1
+    while end < len(lines) and not _outside_step(lines[end], col):
+        end += 1
+    return range(start, end)
+
+
+def _step_workdir(lines: list[str], index: int, col: int) -> tuple[Optional[int], str]:
+    """``(line index, directory)`` of the step's ``working-directory:`` sibling key (``(None, "")`` without one);
+    the directory is ``""`` when unsafe (`scoped_directory`)."""
+    for j in _step_range(lines, index, col):
+        match = _WORKDIR_RE.fullmatch(lines[j].rstrip())
+        if match is not None and _key_col(lines[j]) == col:
+            return j, scoped_directory("", _unquote(match.group(1))) or ""
+    return None, ""
+
+
 def extract_workflow_run_commands(text: Any) -> list[str]:
     """Unique GitHub Actions ``run:`` commands in order: one-line values and ``|`` / ``|-`` / ``|+`` / ``>`` /
-    ``>-`` / ``>+`` block scalars line by line (bounded to `MAX_CI_LINES`)."""
+    ``>-`` / ``>+`` block scalars line by line (bounded to `MAX_CI_LINES`), scoped to a safe literal step
+    ``working-directory:``. A step with an unsafe one is skipped, and any other ``working-directory`` (``defaults:``,
+    ``with:``) drops the whole workflow (fail closed)."""
     lines = _ci_lines(text)
     out: list[str] = []
+    seen: set[int] = set()
     index = 0
     while index < len(lines):
         line = lines[index]
@@ -842,9 +957,15 @@ def extract_workflow_run_commands(text: Any) -> list[str]:
         index += 1
         if match is None:
             continue
-        key_col = len(line) - len(line.lstrip(" \t-"))
+        key_col = _key_col(line)
+        workdir_line, cwd = _step_workdir(lines, index - 1, key_col)
         commands, index = _scalar_or_block(lines, index, (match.group(1) or "").strip(), key_col)
-        _extend_unique(out, _shell_commands(commands))
+        if workdir_line is not None:
+            seen.add(workdir_line)
+            commands = commands if cwd else []
+        _extend_unique(out, _shell_commands(commands, cwd))
+    if any("working-directory" in line for j, line in enumerate(lines) if j not in seen):
+        return []
     return out
 
 
@@ -874,7 +995,8 @@ def _gitlab_script(lines: list[str], index: int, col: int, value: str) -> tuple[
 
 def extract_gitlab_ci_commands(text: Any) -> list[str]:
     """Unique ``.gitlab-ci.yml`` job ``script:`` commands in order (a one-line value, a flow list or a ``- item``
-    sequence with ``- |`` / ``- >`` blocks); ``before_script:`` / ``after_script:`` are never read."""
+    sequence with ``- |`` / ``- >`` blocks); ``before_script:`` / ``after_script:`` commands are never extracted,
+    and a ``before_script:`` that changes directory drops the whole file (fail closed)."""
     lines = _ci_lines(text)
     out: list[str] = []
     index = 0
@@ -883,8 +1005,10 @@ def extract_gitlab_ci_commands(text: Any) -> list[str]:
         index += 1
         if match is None:
             continue
-        commands, index = _gitlab_script(lines, index, len(match.group(1)), (match.group(2) or "").strip())
-        _extend_unique(out, _shell_commands(commands))
+        commands, index = _gitlab_script(lines, index, len(match.group(1)), (match.group(3) or "").strip())
+        if match.group(2) and any(_CWD_CHANGE_RE.search(c) for c in commands):
+            return []
+        _extend_unique(out, [] if match.group(2) else _shell_commands(commands))
     return out
 
 

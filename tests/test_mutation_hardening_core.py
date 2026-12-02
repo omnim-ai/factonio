@@ -1134,8 +1134,7 @@ class TestHarnessProfilesStackCommandsHardening(unittest.TestCase):
             ("elixir", {"mix.exs"}, {"setup": ["mix deps.get"], "build": ["mix compile"], "test": ["mix test"],
                                      "lint": ["mix format --check-formatted"]}),
             ("cpp", {"CMakeLists.txt", "meson.build"},
-             {"setup": ["cmake -S . -B build"], "build": ["cmake --build build"], "test": ["ctest --test-dir build"],
-              "lint": []}),
+             {"setup": ["cmake -S . -B build"], "build": ["cmake --build build"], "test": ["ctest --test-dir build --output-on-failure"], "lint": []}),
             ("cpp", {"meson.build"}, {"setup": ["meson setup build"], "build": ["meson compile -C build"],
                                       "test": ["meson test -C build"], "lint": []}),
             ("go", {"go.mod"}, {"setup": [], "build": ["go build ./..."], "test": ["go test ./..."], "lint": []}),
@@ -1164,6 +1163,53 @@ class TestHarnessProfilesStackCommandsHardening(unittest.TestCase):
                          {"setup": ["pnpm install"], "build": [], "test": ["pnpm test"], "lint": ["pnpm run lint"]})
         self.assertEqual(hp.stack_commands("js_ts", {"package.json"}, {"package.json": {"scripts": ["build"]}})["build"],
                          [])
+
+    def test_declared_tier2_tools_and_test_dirs(self) -> None:
+        self.assertEqual(hp.TEST_DIR_MARKERS, ("tests/", "spec/"))
+        self.assertEqual(hp.STACK_DOC_NAMES, ("package.json", "pyproject.toml", "Gemfile", "composer.json", "mix.exs"))
+        files = {"tests/a.py", "spec/x", "a/tests/b", "atests/x", "a/spec", "b/spec/c/d"}
+        self.assertEqual(hp.dir_markers(files, ""), {"tests/", "spec/"})
+        self.assertEqual(hp.dir_markers(files, "a"), {"tests/"})
+        self.assertEqual(hp.dir_markers(files, "b"), {"spec/"})
+        self.assertEqual(hp.dir_markers(files, "c"), set())
+        self.assertEqual(hp._doc_text({"a": "x", "b": 3}, "a"), "x")
+        self.assertEqual(hp._doc_text({"a": "x", "b": 3}, "b"), "")
+        ruby = [
+            ({"Gemfile"}, "gem 'rspec-rails'\n  gem \"RuboCop\", require: false\n", "bundle exec rspec",
+             ["bundle exec rubocop"]),
+            ({"Gemfile"}, "gem('rspec')\n", "bundle exec rspec", []),
+            ({"Gemfile", "spec/"}, None, "bundle exec rspec", []),
+            ({"Gemfile"}, "gem 'rake'\n# gem 'rspec'\nx gem 'rspec'\ngem 'rspecx'\ngem 'rubocops'\n",
+             "bundle exec rake test", []),
+            ({"Gemfile"}, 7, "bundle exec rake test", []),
+        ]
+        for names, gemfile, test, lint in ruby:
+            with self.subTest(gemfile=gemfile):
+                out = hp.stack_commands("ruby", names, {"Gemfile": gemfile})
+                self.assertEqual((out["test"], out["lint"]), ([test], lint))
+        php = [
+            ({}, {"require-dev": {"phpstan/phpstan": "^1", "phpunit/phpunit": "^10"}}, ["vendor/bin/phpunit"],
+             ["vendor/bin/phpstan analyse"]),
+            ({}, {"require": {"PHPUnit/PHPUnit": "^10"}}, ["vendor/bin/phpunit"], []),
+            ({"phpstan.neon"}, None, [], ["vendor/bin/phpstan analyse"]),
+            ({"phpstan.neon.dist"}, ["x"], [], ["vendor/bin/phpstan analyse"]),
+            ({"phpstan.dist.neon"}, {}, [], ["vendor/bin/phpstan analyse"]),
+            ({"phpstan.yml"}, {"require": {"phpstan/extension": "1"}}, [], []),
+        ]
+        for extra, composer, test, lint in php:
+            with self.subTest(composer=composer, extra=extra):
+                out = hp.stack_commands("php", {"composer.json", *extra}, {"composer.json": composer})
+                self.assertEqual((out["test"], out["lint"]), (test, lint))
+        mix = "defp deps, do: [{:credo, \"~> 1.7\"}]"
+        for names, text, lint in (({"mix.exs"}, mix, ["mix format --check-formatted", "mix credo"]),
+                                  ({"mix.exs", ".credo.exs"}, None, ["mix format --check-formatted", "mix credo"]),
+                                  ({"mix.exs"}, "credo", ["mix format --check-formatted"])):
+            with self.subTest(mix=text):
+                self.assertEqual(hp.stack_commands("elixir", names, {"mix.exs": text})["lint"], lint)
+        self.assertEqual(hp.stack_commands("python", {"pyproject.toml", "tests/"})["test"],
+                         ["python3 -m unittest discover -s tests -q"])
+        self.assertEqual(hp.stack_commands("python", {"requirements.txt", "conftest.py", "tests/"})["test"], ["python3 -m pytest -q"])
+        self.assertEqual(hp.stack_commands("python", {"pyproject.toml", "spec/"})["test"], [])
 
     def test_posix_quote_and_safe_subdir(self) -> None:
         self.assertEqual(hp.posix_quote("apps/web-1.2_x@y+z"), "apps/web-1.2_x@y+z")
@@ -1201,6 +1247,15 @@ class TestHarnessProfilesSubdirPolyglotHardening(unittest.TestCase):
         self.assertEqual(out[1]["manifests"], ["backend/pyproject.toml", "backend/uv.lock"])
         self.assertEqual(out[2]["commands"]["setup"], ["cd frontend && pnpm install --frozen-lockfile"])
         self.assertEqual(out[2]["commands"]["build"], ["cd frontend && pnpm run build"])
+
+    def test_subproject_test_dir_and_stack_docs(self) -> None:
+        files = {"pyproject.toml", "api/pyproject.toml", "api/tests/test_a.py", "rb/Gemfile", "rb/Gemfile.lock"}
+        out = hp.detect_subdir_polyglot(files, (), {"rb/Gemfile": "gem 'rspec'\n"})
+        self.assertEqual([e["dir"] for e in out], ["rb"])
+        self.assertEqual(out[0]["commands"]["test"], ["cd rb && bundle exec rspec"])
+        out = hp.detect_subdir_polyglot(files | {"api/uv.lock"})
+        self.assertEqual(out[0]["commands"]["test"], ["cd api && python3 -m unittest discover -s tests -q"])
+        self.assertEqual(out[0]["manifests"], ["api/pyproject.toml", "api/uv.lock"])
 
     def test_root_stack_needs_own_lockfile(self) -> None:
         root = {"package.json", "pnpm-lock.yaml"}
@@ -1240,6 +1295,80 @@ class TestHarnessProfilesCiParsersHardening(unittest.TestCase):
         self.assertEqual(hp._shell_commands(["a \\", "  b", "", "# c", "set -e", "echo x", "x ${{ y }}", "z \\"]),
                          ["a b", "z"])
         self.assertEqual(hp._shell_commands(["setup.sh", "true", "make"]), ["setup.sh", "make"])
+        self.assertEqual(hp._joined_lines(["a \\", " b ", "c"]), ["a b", "c", ""])
+
+    def test_shell_working_directory(self) -> None:
+        sc = hp._shell_commands
+        self.assertEqual(sc(["cd backend", "make verify", "cd api/", "pytest", "# c", "echo x"]),
+                         ["cd backend && make verify", "cd backend/api && pytest"])
+        self.assertEqual(sc(["make"], "x y"), ["cd 'x y' && make"])
+        self.assertEqual(sc(["iffy", "cdk deploy", "abcd x", "format-cd x", "x${{ y }}", "fix"]),
+                         ["iffy", "cdk deploy", "abcd x", "format-cd x", "fix"])
+        stops = ["cd ..", "cd", "cd -", "cd ~/x", "cd /abs", "cd $DIR", "cd 'my dir'", "cd .git",
+                 "cd backend # c", "cd backend && make", "pushd x", "popd", "(cd x; make)", "{ make; }", "if x; then",
+                 "for x in a; do", "while true; do", "until x; do", "case x in", "select x in a", "function f",
+                 "make && cd x", "echo `cd x`", "x;cd y", "a|cd b", "$(cd x)", "x\tcd"]
+        for stop in stops:
+            with self.subTest(stop=stop):
+                self.assertEqual(sc(["make a", stop, "make b"]), ["make a"])
+                self.assertEqual(sc(["cd backend", stop, "make b"]), [])
+        self.assertEqual(sc(["cd backend", "cd ../x", "make"]), [])
+        self.assertEqual(sc(["cd tests", "make"]), [])
+        self.assertEqual(sc(["cd backend", "cd tests", "make"]), ["cd backend/tests && make"])
+        self.assertEqual(sc(["cd backend", "make"], "web"), ["cd web/backend && make"])
+
+    def test_scoped_directory_and_command_body(self) -> None:
+        for cwd, target, expected in (("", "backend", "backend"), ("backend", "api", "backend/api"),
+                                      ("", "backend/", "backend"), ("", "/", None), ("", "..", None), ("a", "..", None),
+                                      ("", "$X", None), ("", "-", None), ("", "node_modules", None), ("", ".git", None),
+                                      ("", "a*", None), ("", "a b", None), ("", "", None), ("a", "-x", None)):
+            with self.subTest(cwd=cwd, target=target):
+                self.assertEqual(hp.scoped_directory(cwd, target), expected)
+        for command, expected in (("make", "make"), ("cd backend && make test", "make test"),
+                                  ("cd backend\t&&\tmake test", "make test"), ("cd ../x && make", None),
+                                  ("cd $X && make", None), ("cd a &&make", "cd a &&make"), ("cd a && ", "cd a && "),
+                                  ("cd a && b\nc", "b\nc"), (" cd a && b", " cd a && b")):
+            with self.subTest(command=command):
+                self.assertEqual(hp.scoped_command_body(command), expected)
+
+    def test_step_range_and_workdir(self) -> None:
+        lines = ["steps:", "  - name: a", "    # c", "", "    working-directory: backend", "    run: |",
+                 "      make", "  - run: x", "    working-directory: ../up", "  - working-directory: web",
+                 "    with:", "      - item", "    run: y", "  - run: z", "other: 1"]
+        self.assertEqual(hp._step_range(lines, 5, 4), range(1, 7))
+        self.assertEqual(hp._step_range(lines, 7, 4), range(7, 9))
+        self.assertEqual(hp._step_range(lines, 12, 4), range(9, 13))
+        self.assertEqual(hp._step_range(lines, 13, 4), range(13, 14))
+        self.assertEqual(hp._step_range(["run: a"], 0, 0), range(0, 1))
+        self.assertEqual(hp._step_workdir(lines, 5, 4), (4, "backend"))
+        self.assertEqual(hp._step_workdir(lines, 7, 4), (8, ""))
+        self.assertEqual(hp._step_workdir(lines, 12, 4), (9, "web"))
+        self.assertEqual(hp._step_workdir(lines, 13, 4), (None, ""))
+        self.assertEqual(hp._step_workdir(["- run: a", "    working-directory: b"], 0, 2), (None, ""))
+        self.assertTrue(hp._step_item("  - a", 4))
+        self.assertFalse(hp._step_item("    - a", 4))
+        self.assertFalse(hp._step_item("  a", 4))
+        self.assertTrue(hp._outside_step("  a", 4))
+        self.assertFalse(hp._outside_step("  # a", 4))
+        self.assertFalse(hp._outside_step("    a", 4))
+        self.assertFalse(hp._outside_step("   ", 4))
+        self.assertEqual(hp._key_col("    - - run: x"), 8)
+
+    def test_workflow_working_directory(self) -> None:
+        text = (
+            "jobs:\n  t:\n    steps:\n      - name: a\n        working-directory: backend\n        run: |\n"
+            "          make verify\n      - run: make lint\n        working-directory: \"web\"\n"
+            "      - working-directory: ${{ matrix.dir }}\n        run: make bad\n      - run: make root\n"
+            "      - run: |\n          cd backend\n          make verify\n          cd ..\n          make after\n"
+            "steps:\n- run: x\n  working-directory: a\n- run: y\n"
+        )
+        self.assertEqual(hp.extract_workflow_run_commands(text),
+                         ["cd backend && make verify", "cd web && make lint", "make root", "cd a && x", "y"])
+        for wrapper in ("defaults:\n  run:\n    working-directory: backend\n",
+                        "defaults: {run: {working-directory: backend}}\n",
+                        "      - uses: a/b@v1\n        with:\n          working-directory: x\n"):
+            with self.subTest(wrapper=wrapper):
+                self.assertEqual(hp.extract_workflow_run_commands(wrapper + "      - run: make test\n"), [])
         out = ["a"]
         hp._extend_unique(out, ["b", "a", "b", "c"])
         self.assertEqual(out, ["a", "b", "c"])
@@ -1287,6 +1416,15 @@ class TestHarnessProfilesCiParsersHardening(unittest.TestCase):
                          ["bundle exec rspec", "mix test", "cmake --build build", "ctest", "vendor/bin/phpstan analyse",
                           "make lint", "go test", "dotnet test", "cargo clippy", "ruff check .", "a"])
         self.assertEqual(hp.extract_gitlab_ci_commands("before_script:\n  - make\nafter_script: make\n"), [])
+        self.assertEqual(hp.extract_gitlab_ci_commands("before_script:\n  - make\nt:\n  script: make test\n"),
+                         ["make test"])
+        for before in ("before_script:\n  - cd backend\n", "d:\n  before_script: pushd x\n",
+                       "d:\n  before_script:\n    - |\n      make\n      cd x\n"):
+            with self.subTest(before=before):
+                self.assertEqual(hp.extract_gitlab_ci_commands(before + "t:\n  script: make test\n"), [])
+                self.assertEqual(hp.extract_gitlab_ci_commands("t:\n  script: make test\n" + before), [])
+        self.assertEqual(hp.extract_gitlab_ci_commands("t:\n  script:\n    - cd backend\n    - make verify\n"),
+                         ["cd backend && make verify"])
         self.assertEqual(hp.extract_gitlab_ci_commands("t:\n  script: [unclosed\n"), [])
         self.assertEqual(hp._gitlab_sequence(["  - a", "  - b", " x", "  - c"], 0, 2), (["a", "b"], 2))
         self.assertEqual(hp._gitlab_sequence(["    - a", "  k: v"], 0, 2), (["a"], 1))

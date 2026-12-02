@@ -52,7 +52,7 @@ TIER2_REPOS: dict[str, tuple[dict[str, str], str, list[str], dict[str, list[str]
     "elixir": ({"mix.exs": "defmodule A.MixProject do\nend\n", "lib/a.ex": "defmodule A do\nend\n"}, "elixir",
                ["mix.exs"], {"setup": ["mix deps.get"], "test": ["mix test"]}),
     "cmake": ({"CMakeLists.txt": "project(a)\n", "src/a.cpp": "int main(){}\n"}, "cpp", ["CMakeLists.txt"],
-              {"setup": ["cmake -S . -B build"], "build": ["cmake --build build"], "test": ["ctest --test-dir build"]}),
+              {"setup": ["cmake -S . -B build"], "build": ["cmake --build build"], "test": ["ctest --test-dir build --output-on-failure"]}),
     "meson": ({"meson.build": "project('a', 'c')\n", "a.c": "int main(){}\n"}, "cpp", ["meson.build"],
               {"build": ["meson compile -C build"], "test": ["meson test -C build"]}),
 }
@@ -116,6 +116,34 @@ class TestTier2Stacks(unittest.TestCase):
                 str(home / "init-elixir"), dry_run=True, force=True)["manifest"]["hooks"]}
         self.assertTrue({"lint-elixir", "typecheck-elixir", "code-health", "mutation"} <= names)
 
+    def test_declared_rspec_rubocop_phpstan_phpunit_credo_reach_commands_and_drive(self) -> None:
+        from factonio import harness
+        from factonio.harness.detect import phases_for
+
+        repos = {
+            "rspec": ({"Gemfile": "source 'https://rubygems.org'\ngem 'rspec', group: :test\ngem \"rubocop\"\n",
+                       "lib/a.rb": "x = 1\n"}, {"test": ["bundle exec rspec"], "lint": ["bundle exec rubocop"]}),
+            "spec-dir": ({"Gemfile": "gem 'rails'\n", "spec/a_spec.rb": "x\n"}, {"test": ["bundle exec rspec"]}),
+            "phpstan": ({"composer.json": json.dumps({"require-dev": {"phpstan/phpstan": "^1",
+                                                                      "phpunit/phpunit": "^10"}})},
+                        {"test": ["vendor/bin/phpunit"], "lint": ["vendor/bin/phpstan analyse"]}),
+            "credo": ({"mix.exs": "defp deps, do: [{:credo, \"~> 1.7\", only: :dev}]\n"},
+                      {"test": ["mix test"], "lint": ["mix format --check-formatted", "mix credo"]}),
+        }
+        with isolated_hermes_home() as home:
+            for name, (files, commands) in repos.items():
+                with self.subTest(repo=name):
+                    repo = _repo(home, name, files)
+                    profile = _profile(repo)
+                    for kind, expected in commands.items():
+                        self.assertEqual(profile["commands"][kind], expected, kind)
+                    drive = phases_for(profile)["drive"]
+                    self.assertTrue(all(c in drive for cmds in commands.values() for c in cmds), drive)
+                    self.assertNotIn("bundle exec rake test", drive)
+                    with mock.patch("shutil.which", return_value=None):
+                        hooks = harness.bootstrap_verify_harness(str(repo), dry_run=True)["manifest"]["hooks"]
+                    self.assertTrue(hooks and all(h["optional"] for h in hooks), hooks)
+
     def test_doctor_checks_per_tier2_stack(self) -> None:
         from factonio.harness.detect import DOCTOR_TOOL_CHECKS, phases_for
 
@@ -169,6 +197,25 @@ class TestSplitFolderPolyglot(unittest.TestCase):
         self.assertEqual([e["dir"] for e in profile["polyglot_subdirs"]], ["ok dir"])
         self.assertIn("cd 'ok dir' && go test ./...", profile["commands"]["test"])
         self.assertFalse(any("-rf" in c for cmds in profile["commands"].values() for c in cmds))
+
+    def test_root_python_tests_survive_frontend_and_backend_subprojects(self) -> None:
+        from factonio.harness.detect import phases_for
+
+        files = {
+            "pyproject.toml": "[project]\nname = 'root'\n", "tests/test_root.py": "import unittest\n",
+            "frontend/package.json": json.dumps({"name": "f", "scripts": {"test": "vitest"}}),
+            "backend/pyproject.toml": "[project]\nname = 'b'\n", "backend/uv.lock": "",
+            "backend/tests/test_b.py": "import unittest\n",
+        }
+        with isolated_hermes_home() as home:
+            profile = _profile(_repo(home, "rootpy", files))
+        self.assertEqual(profile["commands"]["test"],
+                         ["cd backend && python3 -m unittest discover -s tests -q", "cd frontend && npm test",
+                          "python3 -m unittest discover -s tests -q"])
+        self.assertIn("python3 -W error -m compileall -q .", profile["commands"]["build"])
+        drive = phases_for(profile)["drive"]
+        self.assertIn("python3 -m unittest discover -s tests -q", drive)
+        self.assertIn("cd frontend && npm test", drive)
 
     def test_workspace_package_bin_entries(self) -> None:
         files = {
@@ -230,6 +277,65 @@ lint:
 """
 
 
+SCOPED_WORKFLOW = """jobs:
+  test:
+    steps:
+      - name: backend suite
+        run: |
+          set -e
+          cd backend
+          python3 tools/verify.py
+      - run: python3 tools/verify.py
+        working-directory: backend
+"""
+SCOPED_GITLAB = """test:
+  script:
+    - cd backend
+    - python3 tools/verify.py
+"""
+UNSAFE_SCOPES = (
+    ".github/workflows/ci.yml", "jobs:\n  t:\n    steps:\n      - run: |\n          cd ${{ matrix.dir }}\n"
+    "          python3 tools/verify.py\n      - run: |\n          if true; then cd backend; fi\n"
+    "          python3 tools/verify.py\n      - run: |\n          cd ../backend\n          python3 tools/verify.py\n"
+    "      - working-directory: ${{ matrix.dir }}\n        run: python3 tools/verify.py\n",
+)
+
+
+class TestCiWorkingDirectoryScope(unittest.TestCase):
+    """Negative control: a CI step that verifies `backend/` must never be relocated to the root suite."""
+
+    SUITES = {"tools/verify.py": "print('ROOT_TEST_SUITE')\n", "backend/tools/verify.py": "print('BACKEND_TEST_SUITE')\n"}
+
+    def _drive_outputs(self, files: dict[str, str]) -> tuple[list[str], list[str]]:
+        import subprocess
+
+        from factonio.harness.detect import phases_for
+
+        with isolated_hermes_home() as home:
+            repo = _repo(home, "scoped", {**self.SUITES, **files}, git=False)
+            drive = [c for c in phases_for(_profile(repo))["drive"] if "tools/verify.py" in c]
+            outputs = [subprocess.run(cmd, shell=True, cwd=repo, capture_output=True, text=True, check=True).stdout.strip()
+                       for cmd in drive]
+        return drive, outputs
+
+    def test_multiline_cd_and_working_directory_target_backend(self) -> None:
+        for name, files in (("github", {".github/workflows/ci.yml": SCOPED_WORKFLOW}),
+                            ("gitlab", {".gitlab-ci.yml": SCOPED_GITLAB})):
+            with self.subTest(ci=name):
+                drive, outputs = self._drive_outputs(files)
+                self.assertEqual(drive, ["cd backend && python3 tools/verify.py"])
+                self.assertEqual(outputs, ["BACKEND_TEST_SUITE"])
+
+    def test_unsafe_or_dynamic_scope_extracts_nothing(self) -> None:
+        drive, outputs = self._drive_outputs(dict([UNSAFE_SCOPES]))
+        self.assertEqual((drive, outputs), ([], []))
+        before = "default:\n  before_script:\n    - cd backend\ntest:\n  script:\n    - python3 tools/verify.py\n"
+        self.assertEqual(self._drive_outputs({".gitlab-ci.yml": before}), ([], []))
+        defaults = ("defaults:\n  run:\n    working-directory: backend\njobs:\n  t:\n    steps:\n"
+                    "      - run: python3 tools/verify.py\n")
+        self.assertEqual(self._drive_outputs({".github/workflows/ci.yml": defaults}), ([], []))
+
+
 class TestCiCommandExtraction(unittest.TestCase):
     def test_multiline_github_gitlab_and_justfile(self) -> None:
         from factonio.harness.detect import phases_for
@@ -260,13 +366,14 @@ class TestCiCommandExtraction(unittest.TestCase):
         for cmd in ("./mvnw -B verify", "./gradlew check", "dotnet test", "dotnet format --verify-no-changes",
                     "bundle exec rspec", "rubocop", "vendor/bin/phpstan analyse", "composer test", "mix test",
                     "mix credo --strict", "cmake --build build", "ctest --output-on-failure", "meson test -C build",
-                    "cppcheck --error-exitcode=1 .", "clang-tidy a.cpp", "ktlint"):
+                    "cppcheck --error-exitcode=1 .", "clang-tidy a.cpp", "ktlint", "cd backend && make verify"):
             with self.subTest(cmd=cmd):
                 self.assertTrue(_is_ci_verification_command(cmd))
         for cmd in ("bundle install", "composer install", "composer update", "mix deps.get", "dotnet restore",
                     "dotnet tool restore", "apt-get install -y cmake", "sudo apt install x", "brew install cmake",
                     "curl -sSf https://x", "wget https://x", "gem install bundler", "go mod download",
-                    "cargo install cargo-mutants", "make test && curl https://x", "bundle exec rake && gem install x"):
+                    "cargo install cargo-mutants", "make test && curl https://x", "bundle exec rake && gem install x",
+                    "cd .. && make verify", "cd $X && pytest", "cd backend && curl https://x", "cd backend && ls"):
             with self.subTest(cmd=cmd):
                 self.assertFalse(_is_ci_verification_command(cmd))
 
