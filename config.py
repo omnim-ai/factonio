@@ -679,13 +679,18 @@ def _read_aux_slot_from_yaml(task_key: str) -> tuple[str, str]:
 
 
 def _read_aux_slot(task_key: str) -> tuple[str, str]:
-    """Read configured (provider, model) for a Hermes auxiliary task slot."""
+    """Configured (provider, model) of the ``auxiliary.<task_key>`` slot (active config, else root YAML)."""
     try:
-        from agent.auxiliary_task_config import _get_auxiliary_task_config
+        from hermes_cli.config import load_config_readonly
 
-        return _normalize_aux_pair(_get_auxiliary_task_config(task_key) or {})
+        aux = (load_config_readonly() or {}).get("auxiliary")
+        slot = aux.get(task_key) if isinstance(aux, dict) else None
+        pair = _normalize_aux_pair(slot) if isinstance(slot, dict) else ("", "")
+        if any(pair):
+            return pair
     except Exception:
-        return _read_aux_slot_from_yaml(task_key)
+        pass
+    return _read_aux_slot_from_yaml(task_key)
 
 
 def _model_override(override: Any) -> Optional[tuple[Optional[str], str]]:
@@ -1021,6 +1026,89 @@ def resolve_publish_policy(
         field = f"repos.{entry.get('slug') or repo_slug or '?'}.publish_policy"
         return _strict_publish_policy(entry["publish_policy"], source=field)
     return resolve_default_publish_policy()
+
+
+def _ctx_profile_name(ctx: Any) -> Optional[str]:
+    """``ctx.profile_name``: a ``@property`` string on Hermes's ``PluginContext``, a method on older / mock contexts."""
+    try:
+        value = getattr(ctx, "profile_name", None)
+        value = value() if callable(value) else value
+    except Exception:
+        return None
+    return value.strip() if isinstance(value, str) else None
+
+
+def _current_profile_name() -> Optional[str]:
+    try:
+        from hermes_cli.profiles import current_profile_name
+
+        name = current_profile_name("")
+    except Exception:
+        return None
+    return name.strip() if isinstance(name, str) else None
+
+
+def _home_is_worker_profile() -> bool:
+    try:
+        home = get_hermes_home_path().resolve()
+        return home == (get_root_hermes_home_path() / "profiles" / WORKER_PROFILE).resolve()
+    except Exception:
+        return False
+
+
+def is_worker_profile(ctx: Any = None) -> bool:
+    """``True`` inside the dedicated ``factonio`` worker profile or any Kanban worker run.
+
+    Any one signal suffices: a non-empty ``HERMES_KANBAN_TASK``, ``ctx.profile_name``, ``HERMES_PROFILE``,
+    Hermes's ``current_profile_name``, or an active ``HERMES_HOME`` of ``<root>/profiles/factonio``.
+    """
+    if (os.environ.get("HERMES_KANBAN_TASK") or "").strip():
+        return True
+    names = (_ctx_profile_name(ctx), (os.environ.get("HERMES_PROFILE") or "").strip(), _current_profile_name())
+    return WORKER_PROFILE in names or _home_is_worker_profile()
+
+
+def _merge_policy_or_ask(value: Any) -> str:
+    """``"auto"`` only for an explicit ``"auto"``; anything else (``None``, blank, unknown, non-string) is ``"ask"``."""
+    return "auto" if isinstance(value, str) and value.strip().lower() == "auto" else "ask"
+
+
+def resolve_default_merge_policy() -> str:
+    """Global ``settings.default_merge_policy`` from the root config.yaml, failing closed to ``"ask"``.
+
+    ``"auto"`` only when a readable config explicitly says ``"auto"``; an absent key, a corrupt or unreadable
+    file, or any other value is ``"ask"``.
+    """
+    try:
+        raw = read_plugin_settings_strict()
+    except Exception:
+        return "ask"
+    return _merge_policy_or_ask(raw.get("default_merge_policy")) if isinstance(raw, dict) else "ask"
+
+
+def resolve_merge_policy(
+    *,
+    repo_slug: Optional[str] = None,
+    repo: Optional[Mapping[str, Any]] = None,
+    override: Optional[str] = None,
+) -> str:
+    """Effective Merge Gate policy, failing closed to ``"ask"``.
+
+    Precedence: ``override`` (when given) -> ``repo["merge_policy"]`` (``repo`` or the entry registered as
+    ``repo_slug``) -> ``resolve_default_merge_policy()`` for legacy entries without the key. No repository,
+    an unregistered ``repo_slug``, a store error, or any value other than an explicit ``"auto"`` is ``"ask"``.
+    """
+    if override is not None:
+        return _merge_policy_or_ask(override)
+    try:
+        entry: Any = repo if repo is not None else (get_repo(repo_slug) if repo_slug else None)
+    except Exception:
+        return "ask"
+    if not isinstance(entry, Mapping):
+        return "ask"
+    if "merge_policy" in entry:
+        return _merge_policy_or_ask(entry["merge_policy"])
+    return resolve_default_merge_policy()
 
 
 def strict_gate_verify_on_ci(value: Any, *, source: str) -> str:

@@ -36,7 +36,7 @@ from .store_kanban import (
     select_list,
     table_columns,
 )
-from .summaries import WATCHDOG_TIMEOUT_S, summarize_watchdog_alert_sync
+from .summaries import WATCHDOG_TIMEOUT_S, get_plugin_llm, plugin_llm_complete, summarize_watchdog_alert_sync
 from .verification import classify_phase, parse_unit_slug, summarize_unit_retries
 
 logger = logging.getLogger("factonio.watchdog")
@@ -285,22 +285,19 @@ _TRIAGE_SYSTEM_PROMPT = (
 )
 
 
-def _llm_triage_fn(model_info: dict[str, Any], timeout_s: float) -> TriageFn:
-    def _triage(context: dict[str, Any]) -> Any:
-        from agent.auxiliary_client import call_llm, extract_content_or_reasoning
+def _llm_triage_fn(model_info: dict[str, Any], timeout_s: float, llm: Any = None) -> Optional[TriageFn]:
+    """``ctx.llm`` triage on the ``factonio_watchdog`` slot, or ``None`` (deterministic) without a ``ctx.llm``."""
+    client = llm if llm is not None else get_plugin_llm()
+    if client is None:
+        return None
 
-        response = call_llm(
-            task=TRIAGE_TASK,
-            provider=model_info.get("provider") or None,
-            model=model_info.get("model") or None,
-            messages=[
-                {"role": "system", "content": _TRIAGE_SYSTEM_PROMPT},
-                {"role": "user", "content": json.dumps(context, default=str, sort_keys=True)},
-            ],
-            max_tokens=256,
-            timeout=timeout_s,
-        )
-        return extract_content_or_reasoning(response)
+    def _triage(context: dict[str, Any]) -> Any:
+        messages = [
+            {"role": "system", "content": _TRIAGE_SYSTEM_PROMPT},
+            {"role": "user", "content": json.dumps(context, default=str, sort_keys=True)},
+        ]
+        return plugin_llm_complete(client, model_info, messages, task=TRIAGE_TASK, max_tokens=256,
+                                   timeout_s=timeout_s, purpose="factonio_watchdog_triage")
 
     return _triage
 
@@ -527,13 +524,15 @@ def scan_stuck_cards(
     triage_cooldown_minutes: int = DEFAULT_TRIAGE_COOLDOWN_MINUTES,
     triage_timeout_s: float = MAX_TRIAGE_TIMEOUT_S,
     runs_root: Optional[Path] = None,
+    llm: Any = None,
 ) -> list[dict[str, Any]]:
     """Inspect kanban.db read-only and return structured alerts for stuck Factonio cards.
 
     Running cards are evaluated in strict order: dead PID, hard runtime cap, side-effect
     freshness against the full phase threshold, then the early ``silent_start`` window (no
     post-start side effect within ``initial_progress_minutes``; ``<= 0`` disables it). Ambiguous
-    stalls are optionally triaged by the ``factonio_watchdog`` model. Blocked cards hit ``max_fix_rounds`` (``None``
+    stalls are optionally triaged by the ``factonio_watchdog`` model through ``llm`` (``ctx.llm``, else the
+    bound plugin LLM; a ``PluginLlmTrustError`` or missing LLM falls back deterministically). Blocked cards hit ``max_fix_rounds`` (``None``
     = unknown, fail closed) on ``consecutive_failures`` or, for Unit-stamped Build cards, their Unit's unified retries.
     ``triage_cooldowns`` is mutated in place so callers can persist it between ticks.
     """
@@ -574,6 +573,7 @@ def scan_stuck_cards(
             now_ts=now_ts,
             cooldown_s=max(0, int(triage_cooldown_minutes)) * 60,
             timeout_s=min(MAX_TRIAGE_TIMEOUT_S, max(0.1, float(triage_timeout_s))),
+            llm=llm,
         )
     return findings
 
@@ -917,8 +917,9 @@ def _apply_triage(
     now_ts: float,
     cooldown_s: float,
     timeout_s: float,
+    llm: Any = None,
 ) -> list[dict[str, Any]]:
-    resolver_cache: dict[str, Any] = {"slugs": None, "resolvers": {}}
+    resolver_cache: dict[str, Any] = {"slugs": None, "resolvers": {}, "llm": llm}
     suppressed: set[str] = set()
 
     for finding, context in ambiguous:
@@ -950,7 +951,7 @@ def _resolve_triage_fn(finding: dict[str, Any], cache: dict[str, Any], timeout_s
     resolvers: dict[Optional[str], Optional[TriageFn]] = cache["resolvers"]
     if slug not in resolvers:
         model = _explicit_watchdog_model(slug)
-        resolvers[slug] = _llm_triage_fn(model, timeout_s) if model else None
+        resolvers[slug] = _llm_triage_fn(model, timeout_s, cache.get("llm")) if model else None
     return resolvers[slug]
 
 
@@ -1057,6 +1058,7 @@ def run_watchdog_tick(
             settings.get("watchdog_triage_cooldown_minutes") or DEFAULT_TRIAGE_COOLDOWN_MINUTES
         ),
         runs_root=runs_root,
+        llm=getattr(ctx, "llm", None),
     )
     ctx.state.set(STATE_KEY_TRIAGE_COOLDOWNS, cooldowns)
 

@@ -85,19 +85,49 @@ def facade() -> ModuleType:
     return sys.modules[__name__.rpartition(".")[0]]
 
 
-def call_summary_llm(model_info: Mapping[str, Any], messages: list[dict[str, str]], timeout_s: float) -> Any:
-    """One `factonio_summary` auxiliary call; returns the response text."""
-    from agent.auxiliary_client import call_llm, extract_content_or_reasoning
+class PluginLlmUnavailable(RuntimeError):
+    """No host ``ctx.llm`` is bound in this process (``register(ctx)`` never ran here)."""
 
-    response = call_llm(
-        task=SUMMARY_TASK,
-        provider=model_info.get("provider") or None,
-        model=model_info.get("model") or None,
-        messages=messages,
-        max_tokens=MAX_TOKENS,
-        timeout=timeout_s,
-    )
-    return extract_content_or_reasoning(response)
+
+_PLUGIN_LLM_LOCK = threading.Lock()
+_PLUGIN_LLM: dict[str, Any] = {"llm": None}
+
+
+def set_plugin_llm(llm: Any) -> None:
+    """Bind the host-owned ``ctx.llm`` facade (``None`` unbinds); called from ``register(ctx)``."""
+    with _PLUGIN_LLM_LOCK:
+        _PLUGIN_LLM["llm"] = llm
+
+
+def get_plugin_llm() -> Any:
+    """The bound ``ctx.llm`` facade, else ``None``."""
+    with _PLUGIN_LLM_LOCK:
+        return _PLUGIN_LLM["llm"]
+
+
+def plugin_llm_complete(llm: Any, model_info: Mapping[str, Any], messages: list[dict[str, str]], *, task: str,
+                        max_tokens: int, timeout_s: float, purpose: str) -> str:
+    """One ``llm.complete`` call on ``task``'s auxiliary slot; returns the response text.
+
+    Only a per-repository (``repo:``) model forwards ``provider`` / ``model`` overrides, which Hermes gates
+    behind ``plugins.entries.factonio.llm.allow_*_override`` (``PluginLlmTrustError`` when denied); an
+    ``auxiliary.`` slot is already applied by Hermes through ``task``. Raises ``PluginLlmUnavailable``
+    without ``llm``; every error propagates so callers fall back deterministically.
+    """
+    if llm is None:
+        raise PluginLlmUnavailable("ctx.llm is not available in this process")
+    overrides: dict[str, str] = {}
+    if str(model_info.get("source") or "").startswith("repo:"):
+        overrides = {k: str(model_info[k]) for k in ("provider", "model") if model_info.get(k)}
+    result = llm.complete(messages, task=task, max_tokens=max_tokens, timeout=timeout_s, purpose=purpose,
+                          **overrides)
+    return str(getattr(result, "text", "") or "")
+
+
+def call_summary_llm(model_info: Mapping[str, Any], messages: list[dict[str, str]], timeout_s: float) -> Any:
+    """One `factonio_summary` call through the bound ``ctx.llm``; returns the response text."""
+    return plugin_llm_complete(get_plugin_llm(), model_info, messages, task=SUMMARY_TASK, max_tokens=MAX_TOKENS,
+                               timeout_s=timeout_s, purpose=SUMMARY_TASK)
 
 
 def bounded_timeout(timeout_s: Any, cap: float) -> float:
@@ -157,14 +187,14 @@ def _summarize_row(row: Mapping[str, Any], model_info: Mapping[str, Any], call_f
                    now: Optional[float], db_path: Optional[Path]) -> str:
     """Summarize one leased row and record the outcome.
 
-    Returns ``ready``, ``pending`` (retry), ``failed``, or ``deferred`` (no free call slot: lease released,
-    no attempt counted).
+    Returns ``ready``, ``pending`` (retry), ``failed``, or ``deferred`` (no free call slot, or no ``ctx.llm``
+    bound in this process: lease released, no attempt counted).
     """
     key = (row["kind"], row["entity_key"], row["input_digest"])
     try:
         payload = _generate(row["kind"], row["input"], model_info, call_fn, timeout_s, DRAIN_SLOTS)
         error: Any = "invalid summary output"
-    except SlotsExhausted:
+    except (SlotsExhausted, PluginLlmUnavailable):
         store.release_claim(*key, db_path=db_path)
         return "deferred"
     except Exception as exc:
