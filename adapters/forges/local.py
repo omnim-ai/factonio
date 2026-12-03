@@ -1,8 +1,9 @@
 """Local Forge Adapter: Changes are branches of a local checkout and land on ``default_branch`` with plain ``git``.
 
 There is no remote: every URL is ``None``, there are no doctor checks, and every git call goes through
-`git_cli`. ``land_change`` lands only the exact verified ``expected_head_sha`` from a clean checkout on the base
-branch, verifies the landed tree against ``git merge-tree``, and rolls the base branch back on any failure.
+`git_cli`. ``land_change`` lands only the exact verified ``expected_head_sha`` from a clean checkout on any branch
+(switching to the base branch first), verifies the landed tree against ``git merge-tree``, and on any failure rolls the
+base branch back and restores the original checkout.
 """
 
 from __future__ import annotations
@@ -36,7 +37,11 @@ from ...validators import (
     validate_full_sha,
     validate_repo_path,
 )
+from ...vocabulary import MERGE_METHODS
 from .common import command_error, land_refusal, require_ok, shell_command, validated_close, validated_land
+
+# A local checkout can also land a pure fast-forward (`git merge --ff-only`); remote forges cannot.
+LOCAL_MERGE_METHODS: tuple[str, ...] = (*MERGE_METHODS, "fast-forward")
 
 
 def _cwd(checkout: Optional[Path]) -> Path:
@@ -60,11 +65,16 @@ def _branch_sha(cwd: Path, branch: str) -> str:
     return sha
 
 
-def _current_branch(cwd: Path) -> str:
+def _head_branch(cwd: Path) -> Optional[str]:
     proc = run_git_ro(["symbolic-ref", "--quiet", "--short", "HEAD"], cwd=cwd, capture_errors=True)
-    if proc.returncode != 0 or not proc.stdout.strip():
+    return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else None
+
+
+def _current_branch(cwd: Path) -> str:
+    branch = _head_branch(cwd)
+    if branch is None:
         raise ForgeError("the checkout is not on a branch (detached HEAD)")
-    return proc.stdout.strip()
+    return branch
 
 
 def _is_ancestor(cwd: Path, ancestor: str, descendant: str) -> bool:
@@ -84,10 +94,14 @@ def _git(cwd: Path, args: list[str], what: str) -> str:
     return require_ok(run_git(args, cwd=cwd, timeout=120), what)
 
 
-def _rollback(cwd: Path, base_sha: str) -> None:
+def _rollback(cwd: Path, base: str, base_sha: str, start: str) -> None:
+    """Undo a failed landing: reset ``base`` (only while it is checked out) and switch back to ``start``."""
     for args in (["cherry-pick", "--abort"], ["merge", "--abort"]):
         run_git(args, cwd=cwd, capture_errors=True)
-    run_git(["reset", "--hard", base_sha], cwd=cwd, capture_errors=True)
+    if _head_branch(cwd) == base:
+        run_git(["reset", "--hard", base_sha], cwd=cwd, capture_errors=True)
+    if start != base:
+        run_git(["switch", "--quiet", start], cwd=cwd, capture_errors=True)
 
 
 class LocalForgeAdapter:
@@ -154,7 +168,7 @@ class LocalForgeAdapter:
 
     def land_change(self, req: LandReq) -> LandResult:
         try:
-            branch, sha = validated_land(req, self.id)
+            branch, sha = validated_land(req, self.id, methods=LOCAL_MERGE_METHODS)
             if req.base_branch is None:
                 raise ValueError("base_branch is required to land a local change")
             base = validate_branch_field(req.base_branch, "base_branch")
@@ -162,13 +176,12 @@ class LocalForgeAdapter:
         except (ValueError, ForgeError) as exc:
             return land_refusal(req, req.change_id, str(exc))
 
-    def _land_precheck(self, cwd: Path, branch: str, base: str, sha: str) -> tuple[str, str]:
-        """``(base_sha, expected_tree)`` once the checkout is clean, on ``base`` and ``branch`` is exactly ``sha``
-        and merges into ``base`` without conflicts; otherwise `ForgeError` (nothing has been written)."""
+    def _land_precheck(self, cwd: Path, req: LandReq, branch: str, base: str, sha: str) -> tuple[str, str, str]:
+        """``(start_branch, base_sha, expected_tree)`` once the checkout is clean on a branch, ``branch`` is exactly
+        ``sha`` and lands on ``base`` without conflicts by ``req.method``; otherwise `ForgeError` (nothing written)."""
         if branch == base:
             raise ForgeError(f"cannot land {branch!r} onto itself")
-        if _current_branch(cwd) != base:
-            raise ForgeError(f"the checkout must be on {base!r} to land {branch!r}")
+        start = _current_branch(cwd)
         status = require_ok(run_git_ro(["status", "--porcelain=v1", "-z", "--untracked-files=no"], cwd=cwd,
                                        capture_errors=True), "git status")
         if status:
@@ -178,13 +191,15 @@ class LocalForgeAdapter:
             raise ForgeError(f"HEAD drift: branch {branch!r} is at {head}, not {sha}")
         if _is_ancestor(cwd, sha, base_sha):
             raise ForgeError(f"{branch!r} is already merged into {base!r}")
+        if req.method == "fast-forward" and not _is_ancestor(cwd, base_sha, sha):
+            raise ForgeError(f"{branch!r} is not a fast-forward of {base!r}")
         tree = _merge_tree(cwd, base_sha, sha)
         if tree is None:
             raise ForgeError(f"{branch!r} does not merge cleanly into {base!r}")
-        return base_sha, tree
+        return start, base_sha, tree
 
     def _apply(self, cwd: Path, req: LandReq, branch: str, sha: str, base_sha: str) -> None:
-        if req.method == "rebase" and _is_ancestor(cwd, base_sha, sha):
+        if req.method == "fast-forward" or (req.method == "rebase" and _is_ancestor(cwd, base_sha, sha)):
             _git(cwd, ["merge", "--ff-only", sha], "git merge --ff-only")
         elif req.method == "rebase":
             _git(cwd, ["cherry-pick", f"{base_sha}..{sha}"], "git cherry-pick")
@@ -195,13 +210,15 @@ class LocalForgeAdapter:
             _git(cwd, ["merge", "--no-ff", "-m", req.commit_title or f"Merge branch '{branch}'", sha], "git merge")
 
     def _land(self, req: LandReq, cwd: Path, branch: str, base: str, sha: str) -> LandResult:
-        base_sha, tree = self._land_precheck(cwd, branch, base, sha)
+        start, base_sha, tree = self._land_precheck(cwd, req, branch, base, sha)
         try:
+            if start != base:
+                _git(cwd, ["switch", "--quiet", base], "git switch")
             self._apply(cwd, req, branch, sha, base_sha)
             if _rev(cwd, "HEAD", "tree") != tree or _current_branch(cwd) != base:
                 raise ForgeError(f"landed tree on {base!r} does not match the verified merge of {sha}")
         except (ForgeError, OSError, subprocess.SubprocessError) as exc:
-            _rollback(cwd, base_sha)
+            _rollback(cwd, base, base_sha, start)
             return land_refusal(req, branch, f"{exc}; {base!r} was reset to {base_sha}")
         landed = _rev(cwd, "HEAD")
         error = None

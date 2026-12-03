@@ -61,17 +61,33 @@ MAX_PAGES = 50
 _MR_STATES = {"opened": "open", "merged": "merged", "closed": "closed", "locked": "closed"}
 # `detailed_merge_status` values with a definite answer; every other value (checking, ci_must_pass, ...) is unknown.
 _MERGE_STATUSES = {"mergeable": True, "conflict": False, "need_rebase": False, "broken_status": False}
-_JOB_STATUSES = {"success": "pass", "failed": "fail", "canceled": "fail", "skipped": "skipped", "manual": "skipped"}
+_JOB_STATUSES = {"success": "pass", "failed": "fail", "canceled": "fail", "skipped": "skipped"}
+# Aggregate `head_pipeline.status`es that are green; any other (failed, running, manual, ...) blocks the change.
+_GREEN_PIPELINE_STATUSES = ("success", "skipped")
 # Project `merge_method`s whose merge endpoint lands a linear (rebased / fast-forward) history.
 _LINEAR_MERGE_METHODS = ("ff", "rebase_merge")
 
 
 def check_from_job(job: Mapping[str, Any]) -> ChangeCheck:
-    """One pipeline job as a `ChangeCheck`; an allowed-to-fail job's failure is ``skipped``, never ``fail``."""
+    """One pipeline job as a `ChangeCheck`; an allowed-to-fail job's failure is ``skipped``, never ``fail``, and a
+    manual job is ``pending`` (it blocks the pipeline) unless it is explicitly allowed to fail."""
+    optional = job.get("allow_failure") is True
     status = _JOB_STATUSES.get(text_field(job, "status"), "pending")
-    if status == "fail" and job.get("allow_failure") is True:
+    if optional and (status == "fail" or text_field(job, "status") == "manual"):
         status = "skipped"
     return ChangeCheck(name=text_field(job, "name"), status=status, url=text_field(job, "web_url") or None)
+
+
+def pipeline_check(pipeline: Mapping[str, Any], checks: tuple[ChangeCheck, ...]) -> Optional[ChangeCheck]:
+    """A synthetic ``pipeline`` check when the aggregate ``head_pipeline.status`` blocks (failed, canceled, running,
+    manual, ...) but no job check already carries that state, e.g. a failed bridge / downstream trigger job."""
+    raw = text_field(pipeline, "status")
+    if not raw or raw in _GREEN_PIPELINE_STATUSES:
+        return None
+    status = "fail" if _JOB_STATUSES.get(raw) == "fail" else "pending"
+    if any(c.status in (status, "fail") for c in checks):
+        return None
+    return ChangeCheck(name="pipeline", status=status, url=text_field(pipeline, "web_url") or None)
 
 
 def threads_from_discussion(discussion: Mapping[str, Any]) -> list[ReviewThread]:
@@ -97,6 +113,16 @@ def _mr_summary(mr: Mapping[str, Any]) -> ChangeSummary:
         title=text_field(mr, "title"), draft=mr.get("draft") is True or mr.get("work_in_progress") is True,
         url=text_field(mr, "web_url") or None,
     )
+
+
+def _source_branch_path(mr: Mapping[str, Any], iid: int) -> str:
+    """``projects/<source_project_id>/repository/branches/<source_branch>``: the MR's source branch lives in the
+    *source* project (a fork for cross-project MRs), never in the target project; read before anything mutates."""
+    project = mr.get("source_project_id")
+    branch = text_field(mr, "source_branch")
+    if not isinstance(project, int) or isinstance(project, bool) or project <= 0 or not branch:
+        raise ForgeError(f"!{iid} has no valid source_project_id / source_branch; refusing to delete its branch")
+    return f"projects/{project}/repository/branches/{quote(branch, safe='')}"
 
 
 class GitLabForgeAdapter:
@@ -201,7 +227,9 @@ class GitLabForgeAdapter:
         pipeline_id = pipeline.get("id") if isinstance(pipeline, dict) else None
         if not isinstance(pipeline_id, int) or isinstance(pipeline_id, bool):
             return ()
-        return tuple(check_from_job(job) for job in self._paged(repo, f"/pipelines/{pipeline_id}/jobs", {}))
+        checks = tuple(check_from_job(job) for job in self._paged(repo, f"/pipelines/{pipeline_id}/jobs", {}))
+        aggregate = pipeline_check(pipeline, checks)
+        return checks if aggregate is None else (*checks, aggregate)
 
     def _approved(self, repo: RepoIdentity, iid: int) -> Optional[bool]:
         data = json_object(self._api(repo, f"/merge_requests/{iid}/approvals"), "glab api approvals")
@@ -281,14 +309,14 @@ class GitLabForgeAdapter:
         if sha is not None and head != sha:
             return CloseChangeResult(ok=False, change_id=iid, closed=False, head_sha=head,
                                      error=f"HEAD drift: !{iid} is at {head}, not {sha}")
+        source_branch = _source_branch_path(mr, iid) if req.delete_branch else None
         if req.comment:
             require_ok(self._api(req.repo, f"/merge_requests/{iid}/notes", "-f", f"body={req.comment}",
                                  method="POST"), "glab api notes")
         require_ok(self._api(req.repo, f"/merge_requests/{iid}", "-f", "state_event=close", method="PUT"),
                    "glab api close")
-        if req.delete_branch:
-            branch = quote(text_field(mr, "source_branch"), safe="")
-            require_ok(self._api(req.repo, f"/repository/branches/{branch}", method="DELETE"), "glab api branch")
+        if source_branch is not None:
+            require_ok(self._glab(req.repo, ["api", "--method", "DELETE", source_branch], timeout=60), "glab api branch")
         closed = self._mr(req.repo, iid).get("state") == "closed"
         return CloseChangeResult(ok=closed, change_id=iid, closed=closed, head_sha=head,
                                  error=None if closed else f"glab api close readback: !{iid} is not closed")

@@ -63,12 +63,13 @@ def list_field(data: Mapping[str, Any], key: str) -> list[Any]:
     return value if isinstance(value, list) else []
 
 
-def validated_land(req: LandReq, forge: str) -> tuple[ChangeId, str]:
-    """``(change_id, expected_head_sha)`` of a land request; an invalid field raises ``ValueError``."""
+def validated_land(req: LandReq, forge: str, *, methods: tuple[str, ...] = MERGE_METHODS) -> tuple[ChangeId, str]:
+    """``(change_id, expected_head_sha)`` of a land request whose ``method`` is one of ``methods``; an invalid field
+    raises ``ValueError``."""
     change_id = validate_change_id(req.change_id, forge=forge)
     sha = validate_full_sha(req.expected_head_sha)
-    if req.method not in MERGE_METHODS:
-        raise ValueError(f"method must be one of {', '.join(MERGE_METHODS)}; got {req.method!r}")
+    if req.method not in methods:
+        raise ValueError(f"method must be one of {', '.join(methods)}; got {req.method!r}")
     return change_id, sha
 
 

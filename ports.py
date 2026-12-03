@@ -111,7 +111,8 @@ class ChangeSummary:
 
 @dataclass(frozen=True)
 class LandReq:
-    """Land ``change_id`` only while its head is exactly ``expected_head_sha`` (``method``: merge / squash / rebase)."""
+    """Land ``change_id`` only while its head is exactly ``expected_head_sha`` (``method``: merge / squash / rebase;
+    the local forge also lands ``fast-forward``)."""
 
     repo: RepoIdentity
     change_id: ChangeId

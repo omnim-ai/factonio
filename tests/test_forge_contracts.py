@@ -250,7 +250,7 @@ MR = "projects/grp%2Fsub%2Fsvc/merge_requests/7"
 
 def _mr(state: str = "opened", sha: str = SHA, **extra: Any) -> dict[str, Any]:
     return {"iid": 7, "state": state, "sha": sha, "source_branch": "feat", "target_branch": "main",
-            "web_url": "https://gitlab.internal:8443/grp/sub/svc/-/merge_requests/7", **extra}
+            "source_project_id": 10, "target_project_id": 10, "web_url": "https://gitlab.internal:8443/grp/sub/svc/-/merge_requests/7", **extra}
 
 
 class TestGitLabAdapter(unittest.TestCase):
@@ -275,7 +275,8 @@ class TestGitLabAdapter(unittest.TestCase):
         mr = _mr(draft=True, detailed_merge_status="conflict", head_pipeline={"id": 9})
         jobs = [{"name": "unit", "status": "success"}, {"name": "lint", "status": "failed"},
                 {"name": "flaky", "status": "failed", "allow_failure": True}, {"name": "e2e", "status": "running"},
-                {"name": "deploy", "status": "manual"}]
+                {"name": "deploy", "status": "manual"}, {"name": "opt-deploy", "status": "manual", "allow_failure": True},
+                {"name": "gate", "status": "manual", "allow_failure": False}]
         discussions = [{"id": "d1", "notes": [{"id": 3, "resolvable": True, "resolved": False, "body": "fix",
                                                "author": {"username": "rev"}, "position": {"new_path": "a.py"}}]},
                        {"id": "d2", "notes": [{"id": 4, "resolvable": True, "resolved": True}]},
@@ -288,7 +289,7 @@ class TestGitLabAdapter(unittest.TestCase):
                          ("open", True, False, False, "feat"))
         self.assertEqual([(c.name, c.status) for c in state.checks],
                          [("unit", "pass"), ("lint", "fail"), ("flaky", "skipped"), ("e2e", "pending"),
-                          ("deploy", "skipped")])
+                          ("deploy", "pending"), ("opt-deploy", "skipped"), ("gate", "pending")])
         self.assertEqual([(t.thread_id, t.path, t.comment_id) for t in state.review_threads], [("d1", "a.py", 3)])
         self.assertTrue(all(kw["env"]["GITLAB_HOST"] == "gitlab.internal:8443" for _, kw in script.calls))
 
@@ -301,6 +302,22 @@ class TestGitLabAdapter(unittest.TestCase):
         for mr in (_mr("weird"), _mr(sha="abc")):
             with self.subTest(mr=mr), self.assertRaises(ForgeError):
                 Script((GLAB_API + [MR], mr)).run(self.gl.inspect_change, self.repo, 7)
+
+    def test_aggregate_pipeline_status_is_never_hidden_by_green_jobs(self) -> None:
+        green = [{"name": "unit", "status": "success"}, {"name": "opt", "status": "manual", "allow_failure": True}]
+        jobs_path = GLAB_API + ["projects/grp%2Fsub%2Fsvc/pipelines/9/jobs?per_page=100&page=1"]
+        cases = {"failed": ("fail", green), "canceled": ("fail", green), "running": ("pending", green),
+                 "manual": ("pending", green), "success": (None, green), "skipped": (None, green),
+                 "": (None, green), "created": (None, [*green, {"name": "e2e", "status": "pending"}]),
+                 "canceling": (None, [*green, {"name": "lint", "status": "failed"}])}
+        for status, (expected, jobs) in cases.items():
+            with self.subTest(status=status):
+                pipeline = {"id": 9, "status": status, "web_url": "https://p/9"}
+                script = Script((GLAB_API + [MR], _mr(head_pipeline=pipeline)), (GLAB_API, {"approved": True}),
+                                (jobs_path, jobs), (GLAB_API, []))
+                checks = script.run(self.gl.inspect_change, self.repo, 7).checks
+                aggregate = [(c.status, c.url) for c in checks if c.name == "pipeline"]
+                self.assertEqual(aggregate, [] if expected is None else [(expected, "https://p/9")])
 
     def test_pagination_reads_every_page_and_is_bounded(self) -> None:
         full = [{"iid": i, "sha": SHA, "source_branch": f"b{i}", "target_branch": "main"} for i in range(1, 101)]
@@ -350,11 +367,30 @@ class TestGitLabAdapter(unittest.TestCase):
                 self.assertFalse(res.ok)
                 self.assertIn(needle, res.error)
 
+    def test_close_deletes_a_fork_mr_branch_in_its_source_project(self) -> None:
+        req = CloseChangeReq(self.repo, 7, "abandoned", delete_branch=True)
+        fork = _mr(source_project_id=99, target_project_id=10, source_branch="release")
+        script = Script((GLAB_API, fork), (["glab", "api", "--method", "PUT", MR, "-f", "state_event=close"], {}),
+                        (["glab", "api", "--method", "DELETE", "projects/99/repository/branches/release"], ""),
+                        (GLAB_API, _mr("closed")))
+        self.assertEqual(script.run(self.gl.close_change, req).closed, True)
+        self.assertFalse(any("grp%2Fsub%2Fsvc/repository" in " ".join(argv) for argv, _ in script.calls))
+        for bad in (None, "99", True, 0):
+            with self.subTest(source_project_id=bad):
+                res = Script((GLAB_API, _mr(source_project_id=bad))).run(self.gl.close_change, req)
+                self.assertEqual((res.ok, res.closed), (False, False))
+                self.assertIn("refusing to delete", res.error)
+        res = Script((GLAB_API, _mr(source_branch=""))).run(self.gl.close_change, req)
+        self.assertIn("refusing to delete", res.error)
+        kept = Script((GLAB_API, _mr(source_project_id=None)), (["glab", "api", "--method", "PUT", MR], {}),
+                      (GLAB_API, _mr("closed"))).run(self.gl.close_change, CloseChangeReq(self.repo, 7, "abandoned"))
+        self.assertEqual((kept.ok, kept.closed), (True, True))
+
     def test_close_retarget_repo_and_snippets(self) -> None:
         req = CloseChangeReq(self.repo, 7, "abandoned", comment="bye", delete_branch=True)
         script = Script((GLAB_API, _mr()), (["glab", "api", "--method", "POST", MR + "/notes", "-f", "body=bye"], {}),
                         (["glab", "api", "--method", "PUT", MR, "-f", "state_event=close"], {}),
-                        (["glab", "api", "--method", "DELETE", "projects/grp%2Fsub%2Fsvc/repository/branches/feat"], ""),
+                        (["glab", "api", "--method", "DELETE", "projects/10/repository/branches/feat"], ""),
                         (GLAB_API, _mr("closed")))
         self.assertEqual(script.run(self.gl.close_change, req).closed, True)
         already = Script((GLAB_API, _mr("closed"))).run(self.gl.close_change, req)
@@ -453,6 +489,54 @@ class TestLocalAdapter(unittest.TestCase):
                 self.assertEqual(_git(self.cwd, "branch", "--list", "feat/x"), "")
                 self.assertEqual(self.local.list_open_changes(self.repo, checkout=self.cwd), ())
 
+    def test_land_from_a_clean_feature_or_other_branch_checkout(self) -> None:
+        for method, start in (("squash", "feat/x"), ("merge", "feat/x"), ("rebase", "feat/x"),
+                              ("fast-forward", "feat/x"), ("merge", "other")):
+            with self.subTest(method=method, start=start):
+                self.setUp()
+                _git(self.cwd, "switch", "-q", *(["-c"] if start == "other" else []), start)
+                res = self._land(method, delete_branch=True)
+                self.assertEqual((res.ok, res.merged, res.error), (True, True, None))
+                self.assertEqual(_git(self.cwd, "branch", "--show-current"), "main")
+                self.assertEqual(_git(self.cwd, "rev-parse", "main"), res.landed_sha)
+                self.assertEqual(_git(self.cwd, "show", "main:a.txt"), "a2")
+                self.assertEqual(_git(self.cwd, "status", "--porcelain"), "")
+                self.assertEqual(_git(self.cwd, "branch", "--list", "feat/x"), "")
+                if method in ("fast-forward", "rebase"):
+                    self.assertEqual(res.landed_sha, self.head)
+
+    def test_feature_checkout_refusals_restore_the_checkout(self) -> None:
+        _git(self.cwd, "switch", "-q", "feat/x")
+        (self.cwd / "a.txt").write_text("dirty\n", encoding="utf-8")
+        self.assertIn("uncommitted changes", self._land("merge").error)
+        _git(self.cwd, "checkout", "--", "a.txt")
+        self.assertIn("HEAD drift", self._land("merge", sha=SHA).error)
+        self.assertIn("does not exist", self.local.land_change(LandReq(
+            self.repo, "feat/x", self.head, "merge", base_branch="nope", checkout=self.cwd)).error)
+        real = sys.modules["factonio.adapters.forges.local"]._git
+
+        def failing_commit(cwd: Path, args: list[str], what: str) -> str:
+            if args[0] == "commit":
+                raise ForgeError("git commit failed: hook rejected")
+            return real(cwd, args, what)
+
+        with mock.patch("factonio.adapters.forges.local._git", failing_commit):
+            res = self._land("squash", delete_branch=True)
+        self.assertIn(f"'main' was reset to {self.base}", res.error)
+        self.assertEqual((_git(self.cwd, "branch", "--show-current"), _git(self.cwd, "rev-parse", "main")),
+                         ("feat/x", self.base))
+        self.assertEqual((_git(self.cwd, "rev-parse", "feat/x"), _git(self.cwd, "status", "--porcelain")),
+                         (self.head, ""))
+        _git(self.cwd, "switch", "-q", "main")
+        _commit(self.cwd, {"a.txt": "conflict\n"}, "main conflicts")
+        moved = _git(self.cwd, "rev-parse", "main")
+        _git(self.cwd, "switch", "-q", "feat/x")
+        self.assertIn("does not merge cleanly", self._land("merge").error)
+        self.assertEqual((_git(self.cwd, "branch", "--show-current"), _git(self.cwd, "rev-parse", "HEAD")),
+                         ("feat/x", self.head))
+        self.assertEqual(_git(self.cwd, "rev-parse", "main"), moved)
+        self.assertEqual(_git(self.cwd, "status", "--porcelain"), "")
+
     def test_land_refusals_leave_the_checkout_untouched(self) -> None:
         (self.cwd / "a.txt").write_text("dirty\n", encoding="utf-8")
         self.assertIn("uncommitted changes", self._land("merge").error)
@@ -462,9 +546,10 @@ class TestLocalAdapter(unittest.TestCase):
             LandReq(self.repo, "feat/x", self.head, "merge", checkout=self.cwd)).error)
         self.assertIn("onto itself", self.local.land_change(
             LandReq(self.repo, "main", self.base, "merge", base_branch="main", checkout=self.cwd)).error)
-        _git(self.cwd, "switch", "-q", "feat/x")
-        self.assertIn("must be on 'main'", self._land("merge").error)
-        _git(self.cwd, "switch", "-q", "main")
+        self._advance_main()
+        self.assertIn("not a fast-forward", self._land("fast-forward").error)
+        _git(self.cwd, "reset", "-q", "--hard", self.base)
+        self.assertIn("method must be one of", self._land("octopus").error)
         self.assertEqual(_git(self.cwd, "rev-parse", "HEAD"), self.base)
         self.assertTrue(self._land("merge").ok)
         self.assertIn("already merged", self._land("merge").error)
