@@ -220,7 +220,7 @@ def infer_merge_trail_context(repo: str, pr_number: int, task_runs: TaskRuns) ->
     tenants = {str(t["tenant"]).strip() for t in matches}
     if len(tenants) != 1:
         return None, None
-    impls = [t for t in matches if classify_phase(dict(t)) == "implement"]
+    impls = [t for t in matches if classify_phase(dict(t)) == "build"]
     return tenants.pop(), _newest_card_id(impls) or _newest_card_id(matches)
 
 
@@ -457,7 +457,7 @@ def _standard_round_refusal(evidence: Mapping[str, Any], cards: CardRuns) -> Opt
     return None
 
 
-_LEGACY_REQUIRED_PHASES = (("verify-diff", "Code Check"), ("verify-blackbox", "Behavior Check"))
+_LEGACY_REQUIRED_PHASES = (("verify-code", "Code Check"), ("verify-behavior", "Behavior Check"))
 
 
 def _newest_per_phase_refusal(cards: CardRuns) -> Optional[str]:

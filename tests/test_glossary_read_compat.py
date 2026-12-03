@@ -1,7 +1,8 @@
 """Glossary read-compat suite: canonical + legacy read-compatibility, the pure-core `Unit`, `Retry` and
 `Workstream` closure primitives (`vocabulary`, `validators`, `store_kanban`, `config`, `trail`, `eval_skills`,
-`verification`), the additive `max_retries` / `--max-retries` alias on every write surface, canonical
-`models --phase`, and GLOSSARY.md copy on CLI, tool, config and eval surfaces."""
+`verification`), canonical-only `max_retries` / `--max-retries` writes (historical `max_fix_rounds` read-only),
+the schema-v2 -> v3 `trail.db` upgrade, canonical `models --phase`, and GLOSSARY.md copy on CLI, tool, config and
+eval surfaces."""
 
 from __future__ import annotations
 
@@ -35,13 +36,16 @@ INVALID = (None, True, False, 0, -1, 1.5, "3", "abc", [3])
 
 
 class TestVocabularyAliases(unittest.TestCase):
-    def test_legacy_tables_unchanged(self):
-        self.assertEqual(vocabulary.PHASES, ("define", "design", "implement", "verify", "watchdog", "summary"))
-        self.assertEqual(vocabulary.VERIFY_PHASES, frozenset({"verify-diff", "verify-blackbox"}))
-        self.assertNotIn("build", vocabulary.TRAIL_PHASES)
+    def test_canonical_tables(self):
+        self.assertEqual(vocabulary.PHASES, ("define", "design", "build", "verify", "watchdog", "summary"))
+        self.assertEqual(vocabulary.VERIFY_PHASES, frozenset({"verify-code", "verify-behavior"}))
+        self.assertEqual(vocabulary.CARD_PHASES,
+                         ("define", "design", "build", "verify-code", "verify-behavior", "verify-formal"))
+        self.assertIn("build", vocabulary.TRAIL_PHASES)
+        self.assertNotIn("implement", vocabulary.TRAIL_PHASES)
 
     def test_normalize_phase(self):
-        for raw, want in (("build", "implement"), (" BUILD ", "implement"), ("implement", "implement"),
+        for raw, want in (("build", "build"), (" BUILD ", "build"), ("implement", "build"),
                           ("verify", "verify"), ("define", "define"), ("watchdog", "watchdog")):
             self.assertEqual(vocabulary.normalize_phase(raw), want, raw)
         for bad in ("", "  ", "verify-code", "builds", "implementation", "verify_diff", *NON_STRINGS):
@@ -50,10 +54,10 @@ class TestVocabularyAliases(unittest.TestCase):
 
     def test_normalize_card_phase_canonical_and_legacy(self):
         cases = {
-            "implement": ("build", "BUILD", "implement", "implementation"),
-            "verify-diff": ("verify-code", "verify_code", "verify:code", "code-check", "code_check",
+            "build": ("build", "BUILD", "implement", "implementation"),
+            "verify-code": ("verify-code", "verify_code", "verify:code", "code-check", "code_check",
                             "verify-diff", "verify_diff", "verify:diff", "diff"),
-            "verify-blackbox": ("verify-behavior", "verify_behavior", "verify:behavior", "behavior-check",
+            "verify-behavior": ("verify-behavior", "verify_behavior", "verify:behavior", "behavior-check",
                                 "behavior_check", "verify-blackbox", "verify_blackbox", "verify:blackbox",
                                 "blackbox", "black-box"),
             "verify-formal": ("verify-formal", "verify_formal", "verify:formal", "formal"),
@@ -79,16 +83,16 @@ class TestVocabularyAliases(unittest.TestCase):
                 vocabulary.normalize_verify_subphase_keys(bad)
 
     def test_trail_phase_normalization_and_filter_values(self):
-        self.assertEqual(vocabulary.normalize_trail_phase("build"), "implement")
+        self.assertEqual(vocabulary.normalize_trail_phase("implement"), "build")
         for phase in vocabulary.TRAIL_PHASES:
             self.assertEqual(vocabulary.normalize_trail_phase(phase.upper()), phase)
         for bad in ("", "verify-code", "nope", *NON_STRINGS):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 vocabulary.normalize_trail_phase(bad)
-        pairs = {"build": ("implement", "build"), "implement": ("implement", "build"),
-                 "verify-code": ("verify-diff", "verify-code"), "verify-diff": ("verify-diff", "verify-code"),
-                 "verify-behavior": ("verify-blackbox", "verify-behavior"),
-                 "Verify-Blackbox": ("verify-blackbox", "verify-behavior")}
+        pairs = {"build": ("build", "implement"), "implement": ("build", "implement"),
+                 "verify-code": ("verify-code", "verify-diff"), "verify-diff": ("verify-code", "verify-diff"),
+                 "verify-behavior": ("verify-behavior", "verify-blackbox"),
+                 "Verify-Blackbox": ("verify-behavior", "verify-blackbox")}
         for raw, want in pairs.items():
             self.assertEqual(vocabulary.trail_phase_filter_values(raw), want)
         self.assertEqual(vocabulary.trail_phase_filter_values(" merge "), ("merge",))
@@ -214,9 +218,13 @@ class TestRetryLimits(unittest.TestCase):
             self.assertIsNone(self._default({"default_max_retries": bad, "default_max_fix_rounds": 2}), bad)
             self.assertIsNone(self._default({"default_max_fix_rounds": bad}), bad)
 
-    def test_fix_rounds_delegates(self):
-        with mock.patch.object(config, "read_plugin_settings_strict", return_value={"default_max_retries": 7}):
-            self.assertEqual(config.resolve_default_max_fix_rounds(), 7)
+    def test_legacy_resolver_alias_and_default_setting_are_retired(self):
+        self.assertFalse(hasattr(config, "resolve_default_max_fix_rounds"))
+        self.assertFalse(hasattr(validators, "resolve_retry_limit_pair"))
+        self.assertEqual(config.DEFAULT_SETTINGS["default_max_retries"], 3)
+        self.assertNotIn("default_max_fix_rounds", config.DEFAULT_SETTINGS)
+        with self.assertRaisesRegex(ValueError, "^max_retries must be an integer >= 1; got 0$"):
+            validators.validate_retry_limit(0)
 
     def test_repo_precedence(self):
         resolve = config.resolve_repo_max_retries
@@ -250,7 +258,7 @@ class TestPhaseModelAndStaleCompat(unittest.TestCase):
         with mock.patch.object(config, "_read_aux_slot", return_value=("", "")), \
                 mock.patch.object(config, "_profile_default_model", return_value=("p", "m")):
             self.assertEqual(config.resolve_phase_model("build"), config.resolve_phase_model("implement"))
-            self.assertEqual(config.resolve_phase_model(" Build ")["phase"], "implement")
+            self.assertEqual(config.resolve_phase_model(" Implement ")["phase"], "build")
             for bad in ("verify-code", "", None, 3):
                 with self.assertRaises(ValueError):
                     config.resolve_phase_model(bad)  # type: ignore[arg-type]
@@ -337,7 +345,8 @@ class TestEvalSkillsPhaseCompat(unittest.TestCase):
                               ("code_check", "verify-diff"), ("verify-behavior", "verify-blackbox"),
                               ("verify_behavior", "verify-blackbox"), ("verify:behavior", "verify-blackbox"),
                               ("behavior-check", "verify-blackbox"), ("behavior_check", "verify-blackbox")):
-            self.assertEqual(ev.normalize_phase(canon), legacy)
+            self.assertEqual(ev.normalize_phase(legacy), ev.normalize_phase(canon))
+            self.assertIn(ev.normalize_phase(legacy), ("build", "verify-code", "verify-behavior"))
             self.assertEqual(ev.rubric_checks(canon), ev.rubric_checks(legacy))
         self.assertEqual(ev.normalize_phase("orchestrator"), "orchestrator")
         for bad in ("unknown", "", *NON_STRINGS):
@@ -367,15 +376,20 @@ def _card(cid: str, *, phase: str = "implement", status: str = "done", unit: Opt
 class TestClassifyAndUnitParsing(unittest.TestCase):
     def test_canonical_skills_and_titles(self):
         classify = verification.classify_phase
-        self.assertEqual(classify({"skills": '["factonio:verify-code"]'}), "verify-diff")
-        self.assertEqual(classify({"skills": '["factonio:verify-behavior"]'}), "verify-blackbox")
-        self.assertEqual(classify({"skills": '["factonio:build"]'}), "implement")
-        self.assertEqual(classify({"title": "[verify:code] acme#4"}), "verify-diff")
-        self.assertEqual(classify({"title": "Code Check acme#4"}), "verify-diff")
-        self.assertEqual(classify({"title": "[verify:behavior] acme#4"}), "verify-blackbox")
-        self.assertEqual(classify({"title": "Behavior Check acme#4"}), "verify-blackbox")
-        self.assertEqual(classify({"title": "[build] unit"}), "implement")
-        self.assertEqual(classify({"title": "[implement] unit"}), "implement")
+        self.assertEqual(classify({"skills": '["factonio:verify-code"]'}), "verify-code")
+        self.assertEqual(classify({"skills": '["factonio:verify-diff"]'}), "verify-code")
+        self.assertEqual(classify({"skills": '["factonio:verify-behavior"]'}), "verify-behavior")
+        self.assertEqual(classify({"skills": '["factonio:verify-blackbox"]'}), "verify-behavior")
+        self.assertEqual(classify({"skills": '["factonio:build"]'}), "build")
+        self.assertEqual(classify({"skills": '["factonio:implement"]'}), "build")
+        self.assertEqual(classify({"title": "[verify:code] acme#4"}), "verify-code")
+        self.assertEqual(classify({"title": "Code Check acme#4"}), "verify-code")
+        self.assertEqual(classify({"title": "[verify:diff] acme#4"}), "verify-code")
+        self.assertEqual(classify({"title": "[verify:behavior] acme#4"}), "verify-behavior")
+        self.assertEqual(classify({"title": "Behavior Check acme#4"}), "verify-behavior")
+        self.assertEqual(classify({"title": "[verify:blackbox] acme#4"}), "verify-behavior")
+        self.assertEqual(classify({"title": "[build] unit"}), "build")
+        self.assertEqual(classify({"title": "[implement] unit"}), "build")
         self.assertEqual(classify({"title": "rebuild things"}), "other")
 
     def test_parse_unit_slug(self):
@@ -421,12 +435,12 @@ class TestCanonicalEvidenceKeys(unittest.TestCase):
         row = {"decision": "spawn_verify", "evidence": {"blackbox_mode": "mechanical_only",
                                                         "verify_code_task_id": "d1", "mechanical_checks_receipt": receipt,
                                                         **target}}
-        standard = [{"task_id": "d1", "phase": "verify-diff"}]
+        standard = [{"task_id": "d1", "phase": "verify-code"}]
         with mock.patch.object(verification, "query_decisions_safe", return_value=[row]):
             self.assertEqual(verification._mechanical_only_status(
                 standard, branch="f", base_branch="main", sha="a" * 40, tenant="t", trail_db=None), "pass")
             self.assertEqual(verification._mechanical_only_status(
-                [{"task_id": "zz", "phase": "verify-diff"}], branch="f", base_branch="main", sha="a" * 40,
+                [{"task_id": "zz", "phase": "verify-code"}], branch="f", base_branch="main", sha="a" * 40,
                 tenant="t", trail_db=None), "none")
         bad = {**row, "evidence": {**row["evidence"], "behavior_card_id": "b9"}}
         with mock.patch.object(verification, "query_decisions_safe", return_value=[bad]):
@@ -559,7 +573,7 @@ class TestWorkstreamClosure(unittest.TestCase):
 
 
 
-# Additive `max_retries` alias, canonical `models --phase`, and GLOSSARY.md copy on every surface.
+# Canonical-only `max_retries` writes, canonical `models --phase`, and GLOSSARY.md copy on every surface.
 
 class _FakeCtx:
     def __init__(self) -> None:
@@ -598,10 +612,11 @@ def _entry(home: Path) -> dict:
     return json.loads(_store_path(home).read_text(encoding="utf-8"))["acme-sample"]
 
 
-def _seed_shadow(home: Path, max_retries: int = 9) -> None:
-    """Simulate an external edit that left a stale higher-precedence `max_retries` in repos.json."""
+def _seed_legacy(home: Path, limit: int = 9) -> None:
+    """Rewrite the entry as a historical repos.json row that persisted only `max_fix_rounds`."""
     data = json.loads(_store_path(home).read_text(encoding="utf-8"))
-    data["acme-sample"]["max_retries"] = max_retries
+    data["acme-sample"].pop("max_retries", None)
+    data["acme-sample"]["max_fix_rounds"] = limit
     _store_path(home).write_text(json.dumps(data), encoding="utf-8")
 
 
@@ -610,22 +625,24 @@ def _no_gh(*args: Any, **kwargs: Any) -> Any:
 
 
 class TestRegistryAlias(unittest.TestCase):
-    def test_update_accepts_either_alias_and_pops_shadow(self):
+    """`max_retries` is the only accepted Retry limit; a historical persisted `max_fix_rounds` still reads and is
+    rewritten as `max_retries` on the next write."""
+
+    def test_update_writes_canonical_key_and_migrates_legacy_entry(self):
         from factonio.config import resolve_repo_max_retries
         from factonio.repos import update_repo
 
         with isolated_hermes_home() as home:
             _register(home)
-            for kwargs, expected in (({"max_retries": 5}, 5), ({"max_fix_rounds": 6}, 6),
-                                     ({"max_fix_rounds": 7, "max_retries": 7}, 7)):
+            for kwargs, expected in (({"max_retries": 5}, 5), ({"merge_method": "rebase"}, 9)):
                 with self.subTest(kwargs=kwargs):
-                    _seed_shadow(home)
+                    _seed_legacy(home)
                     res = update_repo("acme/sample", **kwargs)
-                    self.assertEqual(res["updated_fields"], ["max_fix_rounds"])
+                    self.assertEqual(res["updated_fields"], sorted(kwargs))
                     entry = _entry(home)
-                    self.assertEqual(entry["max_fix_rounds"], expected)
-                    self.assertNotIn("max_retries", entry)
-                    self.assertNotIn("max_retries", res["repo"])
+                    self.assertEqual(entry["max_retries"], expected)
+                    self.assertNotIn("max_fix_rounds", entry)
+                    self.assertNotIn("max_fix_rounds", res["repo"])
                     self.assertEqual(resolve_repo_max_retries(entry), expected)
 
     def test_update_fails_closed_with_zero_writes(self):
@@ -634,57 +651,42 @@ class TestRegistryAlias(unittest.TestCase):
         with isolated_hermes_home() as home:
             _register(home)
             before = _store_bytes(home)
-            cases = [{"max_retries": bad} for bad in INVALID] + [{"max_fix_rounds": bad} for bad in INVALID]
-            cases += [{"max_fix_rounds": 2, "max_retries": 3}, {"max_fix_rounds": 2, "max_retries": None},
-                      {"merge_policy": "ask", "max_fix_rounds": 2, "max_retries": 4}]
-            for kwargs in cases:
-                with self.subTest(kwargs=kwargs), self.assertRaises(ValueError) as ctx:
+            for bad in INVALID:
+                with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "max_retries"):
+                    update_repo("acme/sample", max_retries=bad)
+            for kwargs in ({"max_fix_rounds": 2}, {"max_fix_rounds": 2, "max_retries": 2}):
+                with self.subTest(kwargs=kwargs), self.assertRaises(TypeError):
                     update_repo("acme/sample", **kwargs)
-                self.assertTrue(re.search(r"max_fix_rounds|max_retries", str(ctx.exception)))
             self.assertEqual(_store_bytes(home), before)
 
-    def test_conflict_message_names_both_fields(self):
-        from factonio.repos import update_repo
-
-        with isolated_hermes_home() as home:
-            _register(home)
-            with self.assertRaisesRegex(ValueError, r"max_fix_rounds \(2\) and max_retries \(3\) conflict"):
-                update_repo("acme/sample", max_fix_rounds=2, max_retries=3)
-
-    def test_add_accepts_alias_and_persists_canonical_key(self):
+    def test_add_persists_canonical_key_and_inherits_legacy_limit(self):
         with isolated_hermes_home() as home:
             res = _register(home, max_retries=4)
-            self.assertEqual(res["repo"]["max_fix_rounds"], 4)
-            self.assertNotIn("max_retries", _entry(home))
-            _seed_shadow(home)
-            _register(home, max_fix_rounds=5, max_retries=5)
-            entry = _entry(home)
-            self.assertEqual(entry["max_fix_rounds"], 5)
-            self.assertNotIn("max_retries", entry)
-
-    def test_add_without_alias_inherits_existing_limit(self):
-        with isolated_hermes_home() as home:
-            _register(home, max_fix_rounds=6)
-            self.assertEqual(_register(home)["repo"]["max_fix_rounds"], 6)
-            self.assertEqual(_register(home, merge_policy="ask")["repo"]["max_fix_rounds"], 6)
+            self.assertEqual(res["repo"]["max_retries"], 4)
+            self.assertNotIn("max_fix_rounds", _entry(home))
+            _seed_legacy(home, 6)
+            self.assertEqual(_register(home)["repo"]["max_retries"], 6)
+            self.assertNotIn("max_fix_rounds", _entry(home))
+            self.assertEqual(_register(home, merge_policy="ask")["repo"]["max_retries"], 6)
 
     def test_add_fails_closed_before_any_gh_call_or_write(self):
         from factonio.repos import add_repo
 
         with isolated_hermes_home() as home, mock.patch("factonio.repos._run_gh", side_effect=_no_gh):
             local = _local(home)
-            cases = [{"max_retries": bad} for bad in INVALID] + [{"max_fix_rounds": bad} for bad in INVALID]
-            cases.append({"max_fix_rounds": 2, "max_retries": 3})
-            for kwargs in cases:
-                with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
-                    add_repo("acme/sample", local_path=str(local), clone=True, inspect_remote=True, **kwargs)
+            for bad in INVALID:
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    add_repo("acme/sample", local_path=str(local), clone=True, inspect_remote=True, max_retries=bad)
+            with self.assertRaises(TypeError):
+                add_repo("acme/sample", local_path=str(local), clone=True, inspect_remote=True, max_fix_rounds=2)
             self.assertFalse(_store_path(home).exists())
 
-    def test_editable_fields_include_alias(self):
-        from factonio.repos import EDITABLE_REPO_FIELDS
+    def test_editable_fields_are_canonical(self):
+        from factonio.repos import AGENT_EDITABLE_REPO_FIELDS, EDITABLE_REPO_FIELDS
 
         self.assertIn("max_retries", EDITABLE_REPO_FIELDS)
-        self.assertIn("max_fix_rounds", EDITABLE_REPO_FIELDS)
+        self.assertNotIn("max_fix_rounds", EDITABLE_REPO_FIELDS)
+        self.assertEqual(AGENT_EDITABLE_REPO_FIELDS, ("merge_method", "max_retries", "default_branch", "design_provider"))
 
 
 def _tools() -> dict[str, dict[str, Any]]:
@@ -709,27 +711,30 @@ class TestAgentToolAlias(unittest.TestCase):
         self.assertEqual(len(manifest["provides_tools"]), 17)
         self.assertEqual(sorted(_tools()), sorted(manifest["provides_tools"]))
 
-    def test_schemas_expose_alias(self):
+    def test_schemas_expose_only_max_retries(self):
         tools = _tools()
+        self.assertIn("factonio_spawn_build", tools)
+        self.assertNotIn("factonio_spawn_implement", tools)
         for name in ("factonio_add_repo", "factonio_update_repo"):
             props = tools[name]["schema"]["parameters"]["properties"]
             self.assertEqual(props["max_retries"]["type"], "integer")
             self.assertEqual(props["max_retries"]["minimum"], 1)
-            self.assertIn("max_fix_rounds", props["max_retries"]["description"])
+            self.assertNotIn("max_fix_rounds", props)
+            self.assertNotIn("max_fix_rounds", json.dumps(tools[name]["schema"]))
 
     def test_update_tool_alias_and_fail_closed(self):
         tools = _tools()
         with isolated_hermes_home() as home:
             _register(home)
-            _seed_shadow(home)
+            _seed_legacy(home)
             res = _call(tools, "factonio_update_repo", {"repo": "acme/sample", "max_retries": 4})
             self.assertTrue(res["ok"], res)
-            self.assertEqual(res["updated_fields"], ["max_fix_rounds"])
-            self.assertEqual(_entry(home)["max_fix_rounds"], 4)
-            self.assertNotIn("max_retries", _entry(home))
+            self.assertEqual(res["updated_fields"], ["max_retries"])
+            self.assertEqual(_entry(home)["max_retries"], 4)
+            self.assertNotIn("max_fix_rounds", _entry(home))
             before = _store_bytes(home)
             cases = [{key: bad} for key in ("max_retries", "max_fix_rounds") for bad in INVALID]
-            cases += [{"max_fix_rounds": 2, "max_retries": 3}, {"max_fix_rounds": 4, "max_retries": None}]
+            cases += [{"max_fix_rounds": 4}, {"max_fix_rounds": 4, "max_retries": 4}]
             for extra in cases:
                 with self.subTest(extra=extra):
                     res = _call(tools, "factonio_update_repo", {"repo": "acme/sample", **extra})
@@ -742,7 +747,7 @@ class TestAgentToolAlias(unittest.TestCase):
         with isolated_hermes_home() as home, mock.patch("factonio.repos._run_gh", side_effect=_no_gh):
             local = str(_local(home))
             cases = [{"max_retries": bad} for bad in INVALID] + [{"max_fix_rounds": bad} for bad in INVALID]
-            cases.append({"max_fix_rounds": 2, "max_retries": 3})
+            cases += [{"max_fix_rounds": 2}, {"max_fix_rounds": 2, "max_retries": 2}]
             for extra in cases:
                 with self.subTest(extra=extra):
                     res = _call(tools, "factonio_add_repo", {"repo": "acme/sample", "local_path": local, **extra})
@@ -756,7 +761,7 @@ class TestAgentToolAlias(unittest.TestCase):
             res = _call(tools, "factonio_add_repo",
                         {"repo": "acme/sample", "local_path": str(_local(home)), "clone": False, "max_retries": 2})
             self.assertTrue(res["ok"], res)
-            self.assertEqual(_entry(home)["max_fix_rounds"], 2)
+            self.assertEqual(_entry(home)["max_retries"], 2)
 
     def test_tool_copy_uses_glossary_terms(self):
         def texts(node: Any) -> list[str]:
@@ -806,16 +811,16 @@ class TestCliAlias(unittest.TestCase):
         with isolated_hermes_home() as home:
             _register(home)
             run = _Cli()
-            _seed_shadow(home)
+            _seed_legacy(home)
             code, out, err = run("update", "acme/sample", "--max-retries", "5")
             self.assertEqual(code, 0, err)
             self.assertIn("Max retries: 5", out)
             self.assertNotIn("fix rounds", out)
-            self.assertEqual(_entry(home)["max_fix_rounds"], 5)
-            self.assertNotIn("max_retries", _entry(home))
-            code, out, _ = run("--json", "edit", "acme-sample", "--max-retries", "6", "--max-fix-rounds", "6")
+            self.assertEqual(_entry(home)["max_retries"], 5)
+            self.assertNotIn("max_fix_rounds", _entry(home))
+            code, out, _ = run("--json", "edit", "acme-sample", "--max-retries", "6")
             self.assertEqual(code, 0)
-            self.assertEqual(json.loads(out)["updated_fields"], ["max_fix_rounds"])
+            self.assertEqual(json.loads(out)["updated_fields"], ["max_retries"])
             code, out, _ = run("list")
             self.assertIn("max_retries=6", out)
 
@@ -825,7 +830,6 @@ class TestCliAlias(unittest.TestCase):
             run = _Cli()
             before = _store_bytes(home)
             bad_flags = [["--max-retries", v] for v in ("0", "-1", "abc", "1.5", "")]
-            bad_flags += [["--max-fix-rounds", "x"], ["--max-fix-rounds", "2", "--max-retries", "3"]]
             for cmd in ("update", "edit"):
                 for flags in bad_flags:
                     with self.subTest(cmd=cmd, flags=flags):
@@ -833,21 +837,27 @@ class TestCliAlias(unittest.TestCase):
                         self.assertEqual(code, 1)
                         res = json.loads(out)
                         self.assertFalse(res["ok"])
-                        self.assertRegex(res["error"], r"max_fix_rounds|max_retries")
+                        self.assertRegex(res["error"], r"max_retries")
                         code, _, err = run(cmd, "acme/sample", *flags)
                         self.assertEqual(code, 1)
                         self.assertIn("Error:", err)
+                for flags in (["--max-fix-rounds", "2"], ["--max-fix-rounds", "2", "--max-retries", "2"]):
+                    with self.subTest(cmd=cmd, retired=flags):
+                        code, _, err = run(cmd, "acme/sample", *flags)
+                        self.assertEqual(code, 2)
+                        self.assertIn("unrecognized arguments: --max-fix-rounds", err)
             self.assertEqual(_store_bytes(home), before)
 
     def test_add_alias_and_fail_closed(self):
         with isolated_hermes_home() as home, mock.patch("factonio.repos._run_gh", side_effect=_no_gh):
             run = _Cli()
             local = str(_local(home))
-            for flags in (["--max-retries", "0"], ["--max-retries", "two"], ["--max-fix-rounds", "2", "--max-retries", "3"]):
+            for flags in (["--max-retries", "0"], ["--max-retries", "two"], ["--max-fix-rounds", "2"]):
                 with self.subTest(flags=flags):
                     code, out, _ = run("--json", "add", "acme/sample", "--path", local, *flags)
-                    self.assertEqual(code, 1)
-                    self.assertFalse(json.loads(out)["ok"])
+                    self.assertEqual(code, 2 if "--max-fix-rounds" in flags else 1)
+                    if code == 1:
+                        self.assertFalse(json.loads(out)["ok"])
             self.assertFalse(_store_path(home).exists())
 
         with isolated_hermes_home() as home, mock.patch("factonio.repos.inspect_github_repo", return_value={
@@ -857,7 +867,7 @@ class TestCliAlias(unittest.TestCase):
             code, out, err = _Cli()("add", "acme/sample", "--path", str(_local(home)), "--no-clone", "--max-retries", "4")
             self.assertEqual(code, 0, err)
             self.assertIn("Max retries: 4", out)
-            self.assertEqual(_entry(home)["max_fix_rounds"], 4)
+            self.assertEqual(_entry(home)["max_retries"], 4)
 
     def test_subcommands_are_stable(self):
         expected = {"add", "update", "edit", "remove", "list", "models", "trail", "eval", "metrics", "status", "verify"}
@@ -876,7 +886,7 @@ class TestCliAlias(unittest.TestCase):
                 self.assertNotIn(retired, text, f"{name}: retired {retired!r}")
         update_help = action.choices["update"].format_help()
         self.assertIn("--max-retries", update_help)
-        self.assertIn("--max-fix-rounds", action.choices["add"].format_help())
+        self.assertNotIn("--max-fix-rounds", action.choices["add"].format_help())
         trail_help = next(a.help for a in action.choices["trail"]._actions if a.dest == "phase")
         for name in ("build", "verify-code", "verify-behavior"):
             self.assertIn(name, trail_help)
@@ -897,12 +907,12 @@ class TestModelsPhase(unittest.TestCase):
             self.assertEqual(code, 0)
             payload = json.loads(out)
             self.assertEqual(set(payload), {"models", "warning", "verify_panel", "default_rigor"})
-            self.assertEqual(list(payload["models"]), ["define", "design", "implement", "verify", "watchdog", "summary"])
+            self.assertEqual(list(payload["models"]), ["define", "design", "build", "verify", "watchdog", "summary"])
 
     def test_models_phase_accepts_canonical_and_legacy(self):
         cli = _Cli()
         with isolated_hermes_home():
-            for raw, key, label in (("build", "implement", "build"), ("implement", "implement", "build"),
+            for raw, key, label in (("build", "build", "build"), ("implement", "build", "build"),
                                     ("verify-code", "verify", "verify-code"), ("verify-diff", "verify", "verify-code"),
                                     ("verify-behavior", "verify", "verify-behavior"),
                                     ("verify-blackbox", "verify", "verify-behavior"),
@@ -966,10 +976,10 @@ class TestConfigAndEvalCopy(unittest.TestCase):
         from factonio.config import AUX_TASK_SPECS
 
         self.assertEqual([s["key"] for s in AUX_TASK_SPECS],
-                         ["factonio_define", "factonio_design", "factonio_implement", "factonio_verify",
+                         ["factonio_define", "factonio_design", "factonio_build", "factonio_verify",
                           "factonio_watchdog", "factonio_summary"])
         self.assertEqual([s["phase"] for s in AUX_TASK_SPECS],
-                         ["define", "design", "implement", "verify", "watchdog", "summary"])
+                         ["define", "design", "build", "verify", "watchdog", "summary"])
         self.assertEqual([s["display_name"] for s in AUX_TASK_SPECS],
                          ["Factonio: Define", "Factonio: Design", "Factonio: Build", "Factonio: Verify",
                           "Factonio: Watchdog", "Factonio: Summary"])
@@ -1001,8 +1011,8 @@ class TestConfigAndEvalCopy(unittest.TestCase):
                 self.assertIn("(build,", out.getvalue())
                 self.assertNotIn("(implement,", out.getvalue())
                 self.assertEqual(code, 0)
-            res = eval_skills.audit_barrier_leaks([], phase="build")
-            self.assertEqual(res["phase"], "implement")
+            res = eval_skills.audit_barrier_leaks([], phase="implement")
+            self.assertEqual(res["phase"], "build")
 
     TRACK1_RETIRED = re.compile(r"(?i)\bphase 3[ab]\b|deterministic gate|automated checks|\blayer[- ][ab]\b")
     TRACK1_AVOID = {"Mechanical Verification": ("Phase 3a", "Deterministic Gate", "Automated Checks"),
@@ -1048,28 +1058,31 @@ class TestDashboardPatchAlias(unittest.TestCase):
         app.include_router(mod.router, prefix="/api/plugins/factonio")
         return TestClient(app)
 
-    def test_patch_accepts_alias_and_fails_closed(self):
+    def test_patch_accepts_only_max_retries_and_fails_closed(self):
         with isolated_hermes_home() as home:
             _register(home)
             client = self._client()
             url = "/api/plugins/factonio/repos/acme-sample"
             keys_before = set(client.get("/api/plugins/factonio/repos").json())
-            _seed_shadow(home)
-            for body, expected in (({"max_retries": 5}, 5), ({"max_fix_rounds": 6, "max_retries": 6}, 6)):
-                r = client.patch(url, json={**body, "confirmed": True})
-                self.assertEqual(r.status_code, 200, r.text)
-                self.assertEqual(r.json()["repo"]["max_fix_rounds"], expected)
-                self.assertNotIn("max_retries", _entry(home))
+            _seed_legacy(home, 4)
+            self.assertEqual(client.get("/api/plugins/factonio/repos").json()["repos"][0]["max_retries"], 4)
+            self.assertEqual(client.patch(url, json={"max_retries": 5}).status_code, 422)
+            r = client.patch(url, json={"max_retries": 5, "confirmed": True})
+            self.assertEqual(r.status_code, 200, r.text)
+            self.assertEqual(r.json()["repo"]["max_retries"], 5)
+            self.assertNotIn("max_fix_rounds", r.json()["repo"])
+            self.assertNotIn("max_fix_rounds", _entry(home))
             before = _store_bytes(home)
             bodies = [{key: bad} for key in ("max_retries", "max_fix_rounds") for bad in INVALID]
-            for body in bodies + [{"max_fix_rounds": 2, "max_retries": 3}, {"max_fix_rounds": 5, "max_retries": None}]:
+            for body in bodies + [{"max_fix_rounds": 6}, {"max_fix_rounds": 6, "max_retries": 6}]:
                 with self.subTest(body=body):
                     r = client.patch(url, json={**body, "confirmed": True})
                     self.assertEqual(r.status_code, 422, r.text)
             self.assertEqual(_store_bytes(home), before)
             listing = client.get("/api/plugins/factonio/repos").json()
             self.assertEqual(set(listing), keys_before)
-            self.assertIn("max_fix_rounds", listing["defaults"])
+            self.assertEqual(listing["defaults"]["max_retries"], 3)
+            self.assertNotIn("max_fix_rounds", listing["defaults"])
 
 
 
@@ -1218,7 +1231,7 @@ class TestMechanicalVerifyHistoricalReceipts(unittest.TestCase):
     def test_local_status_accepts_legacy_spawn_rows(self):
         target = {"branch": "f", "base_branch": "main", "head_sha": "a" * 40}
         receipt = {"ran": True, "ok": True, "hooks_ok": True}
-        standard = [{"task_id": "d1", "phase": "verify-diff"}]
+        standard = [{"task_id": "d1", "phase": "verify-code"}]
         cases = (({"blackbox_mode": "layer_a_deterministic", "layer_a_receipt": receipt}, "pass"),
                  ({"blackbox_mode": "layer_a_deterministic", "layer_a_receipt": {**receipt, "hooks_ok": False}}, "failed"),
                  ({"blackbox_mode": "mechanical_only", "mechanical_checks_receipt": None, "layer_a_receipt": receipt},
@@ -1229,6 +1242,74 @@ class TestMechanicalVerifyHistoricalReceipts(unittest.TestCase):
             with mock.patch.object(verification, "query_decisions_safe", return_value=[row]):
                 self.assertEqual(verification._mechanical_only_status(
                     standard, branch="f", base_branch="main", sha="a" * 40, tenant="t", trail_db=None), want, extra)
+
+
+def _freeze_v2_store(db: Path) -> None:
+    """Rewrite a fresh store into the exact schema-v2 shape: legacy `metric_snapshots` KPI column names."""
+    from factonio.trail.store import SNAPSHOT_LEGACY_COLUMNS
+
+    with contextlib.closing(sqlite3.connect(str(db))) as conn:
+        conn.execute("PRAGMA journal_mode=DELETE")
+        for legacy, canonical in SNAPSHOT_LEGACY_COLUMNS.items():
+            conn.execute(f"ALTER TABLE metric_snapshots RENAME COLUMN {canonical} TO {legacy}")
+        conn.execute("UPDATE schema_meta SET value = '2' WHERE key = 'schema_version'")
+        conn.commit()
+
+
+class TestTrailSchemaV3(unittest.TestCase):
+    """A frozen schema-v2 `trail.db` reads under canonical keys without mutation, then upgrades to v3 in place."""
+
+    METRICS = {"cards_total": 4,
+               "phases": {"build": {"median_seconds": 30.0}, "verify-code": {"median_seconds": 10.0},
+                          "verify-behavior": {"median_seconds": 20.0}},
+               "verification": {"code": {"pass": 3, "reject": 1, "inconclusive": 0, "pass_rate": 0.75},
+                                "behavior": {"pass": 2, "reject": 0, "inconclusive": 1, "pass_rate": 0.667}},
+               "rework": {"avg_runs_per_build_card": 1.5}}
+    EXPECTED = {"code_pass": 3, "code_reject": 1, "code_pass_rate": 0.75, "behavior_pass": 2,
+                "behavior_inconclusive": 1, "avg_runs_per_build_card": 1.5, "median_build_s": 30.0,
+                "median_verify_code_s": 10.0, "median_verify_behavior_s": 20.0}
+
+    @staticmethod
+    def _columns(db: Path) -> list[str]:
+        with contextlib.closing(sqlite3.connect(str(db))) as conn:
+            return [str(r[1]) for r in conn.execute("PRAGMA table_info(metric_snapshots)")]
+
+    def _check(self, rows: list[dict[str, Any]]) -> None:
+        self.assertEqual(len(rows), 1)
+        self.assertEqual({k: rows[0][k] for k in self.EXPECTED}, self.EXPECTED)
+        for legacy in ("diff_pass", "blackbox_pass_rate", "avg_runs_per_implement_card", "median_implement_s"):
+            self.assertNotIn(legacy, rows[0])
+
+    def test_v2_store_reads_canonical_read_only_then_upgrades_idempotently(self):
+        from factonio import trail
+        from factonio.trail.store import SNAPSHOT_LEGACY_COLUMNS
+
+        with isolated_hermes_home() as home:
+            db = home / "trail.db"
+            trail.record_metric_snapshot(self.METRICS, source="cli", db_path=db)
+            _freeze_v2_store(db)
+            before = (db.read_bytes(), self._columns(db))
+            self.assertTrue(set(SNAPSHOT_LEGACY_COLUMNS) <= set(before[1]))
+            self._check(trail.query_metric_snapshots(db_path=db))
+            latest = trail.summarize_metric_snapshots(db_path=db)["latest"]
+            self.assertEqual({k: latest[k] for k in self.EXPECTED}, self.EXPECTED)
+            self.assertEqual((db.read_bytes(), self._columns(db)), before)
+
+            trail.log_decision("note", phase="build", why="upgrade", db_path=db)
+            cols = self._columns(db)
+            self.assertTrue(set(SNAPSHOT_LEGACY_COLUMNS.values()) <= set(cols))
+            self.assertFalse(set(SNAPSHOT_LEGACY_COLUMNS) & set(cols))
+            with contextlib.closing(sqlite3.connect(str(db))) as conn:
+                version = conn.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()[0]
+                self.assertEqual(version, "3")
+                for stmt in ("UPDATE metric_snapshots SET cards_total = 0", "DELETE FROM metric_snapshots"):
+                    with self.subTest(stmt=stmt), self.assertRaises(sqlite3.DatabaseError):
+                        conn.execute(stmt)
+            self._check(trail.query_metric_snapshots(db_path=db))
+            trail.log_decision("note2", phase="build", why="again", db_path=db)
+            self.assertEqual(self._columns(db), cols)
+            trail.record_metric_snapshot(self.METRICS, source="cli", db_path=db)
+            self.assertEqual(len(trail.query_metric_snapshots(db_path=db)), 2)
 
 
 class TestReadOnlyProbesCleanRename(unittest.TestCase):

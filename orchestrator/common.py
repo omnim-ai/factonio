@@ -13,7 +13,6 @@ from ..config import resolve_phase_model, resolve_publish_policy, run_data_dir
 from ..summaries import enqueue_best_effort, stable_unit_key, unit_entity_key
 from ..validators import validate_unit_slug
 from ..verification import parse_unit_slug, unit_slug_anywhere
-from ..vocabulary import canonical_glossary_phase
 
 
 def facade() -> ModuleType:
@@ -183,11 +182,6 @@ def local_only_delivery_section(base_branch: str) -> str:
         "The orchestrator verifies this exact local `head_sha` (`factonio_spawn_verify` with `branch` + `head_sha`) "
         "and publishes it only after explicit approval with `factonio_publish_pr`.\n"
     )
-
-
-def trail_phase(phase: str) -> str:
-    """Canonical GLOSSARY.md phase written to `trail.db` (``implement`` -> ``build``); readers accept both."""
-    return canonical_glossary_phase(phase)
 
 
 def unit_line(unit: Optional[str]) -> str:

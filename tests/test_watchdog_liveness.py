@@ -121,7 +121,7 @@ class TestPhaseThresholds(unittest.TestCase):
 
         self.assertEqual(
             PHASE_STALE_HEARTBEAT_MINUTES,
-            {"verify-diff": 10, "verify-blackbox": 15, "define": 20, "implement": 25, "design": 30},
+            {"verify-code": 10, "verify-behavior": 15, "define": 20, "build": 25, "design": 30},
         )
         for phase, minutes in PHASE_STALE_HEARTBEAT_MINUTES.items():
             self.assertEqual(r(phase), minutes)
@@ -247,7 +247,7 @@ class TestWatchdogLiveness(unittest.TestCase):
             found = _scan(db, now)
             self.assertEqual(set(found), {"t_vd", "t_vb", "t_def"})
             self.assertEqual(found["t_vd"]["threshold_minutes"], 10)
-            self.assertEqual(found["t_vd"]["phase"], "verify-diff")
+            self.assertEqual(found["t_vd"]["phase"], "verify-code")
             self.assertEqual(found["t_vd"]["kind"], "stale_running")
             self.assertEqual(found["t_vd"]["stall_signal"], "stale_heartbeat")
 
@@ -613,7 +613,7 @@ class TestWatchdogLiveness(unittest.TestCase):
             conn.close()
             found = _scan(db, now)
             self.assertEqual(found["t_old"]["kind"], "stale_running")
-            self.assertEqual(found["t_old"]["phase"], "verify-diff")
+            self.assertEqual(found["t_old"]["phase"], "verify-code")
             self.assertIsNone(found["t_old"]["pid_alive"])
             self.assertEqual(found["t_blk"]["kind"], "blocked_waiting")
 
@@ -636,7 +636,7 @@ class TestSilentStart(unittest.TestCase):
             f = found["t_silent"]
             self.assertEqual(f["kind"], "silent_start")
             self.assertEqual(f["stall_signal"], "silent_start")
-            self.assertEqual(f["phase"], "implement")
+            self.assertEqual(f["phase"], "build")
             self.assertEqual(f["initial_progress_minutes"], 10)
             self.assertEqual(f["threshold_minutes"], 25)
             self.assertIsNone(f["triage"])
@@ -770,7 +770,7 @@ class TestSilentStart(unittest.TestCase):
 
 
 class TestWatchdogUnitRetries(_SeededHome):
-    """A blocked Unit-stamped Build card reaches `fix_cap_reached` on its Unit's unified Retries."""
+    """A blocked Unit-stamped Build card reaches `retry_cap_reached` on its Unit's unified Retries."""
 
     @classmethod
     def seed_home(cls, home: Path, now_ts: float) -> None:
@@ -794,32 +794,32 @@ class TestWatchdogUnitRetries(_SeededHome):
     def test_unit_retries_reach_the_cap(self):
         db = self.home / "kanban.db"
         before = db.read_bytes()
-        found = self._scan(max_fix_rounds=2)
-        self.assertEqual(found["t_u2"]["kind"], "fix_cap_reached")
+        found = self._scan(max_retries=2)
+        self.assertEqual(found["t_u2"]["kind"], "retry_cap_reached")
         self.assertEqual(found["t_u2"]["reason"],
                          "Blocked after 1 consecutive failures, 2 Unit retries (cap 2): stuck")
-        self.assertNotEqual(found.get("t_l", {}).get("kind"), "fix_cap_reached")
-        self.assertNotEqual(found.get("t_v", {}).get("kind"), "fix_cap_reached")
-        self.assertNotEqual(self._scan(max_fix_rounds=3).get("t_u2", {}).get("kind"), "fix_cap_reached")
+        self.assertNotEqual(found.get("t_l", {}).get("kind"), "retry_cap_reached")
+        self.assertNotEqual(found.get("t_v", {}).get("kind"), "retry_cap_reached")
+        self.assertNotEqual(self._scan(max_retries=3).get("t_u2", {}).get("kind"), "retry_cap_reached")
         self.assertEqual(db.read_bytes(), before)
 
     def test_legacy_reason_unchanged(self):
-        found = self._scan(max_fix_rounds=1)
+        found = self._scan(max_retries=1)
         self.assertEqual(found["t_l"]["reason"], "Blocked after 1 consecutive failures (cap 1): no reason")
 
     def test_unknown_limit_fails_closed(self):
         for bad in (None, 0, True, "3"):
             with self.subTest(limit=bad):
-                found = self._scan(max_fix_rounds=bad)
-                self.assertEqual(found["t_u2"]["kind"], "fix_cap_reached")
+                found = self._scan(max_retries=bad)
+                self.assertEqual(found["t_u2"]["kind"], "retry_cap_reached")
                 self.assertIn("Retry limit unknown", found["t_u2"]["reason"])
-                self.assertEqual(found["t_l"]["kind"], "fix_cap_reached")
-                self.assertNotEqual(found.get("t_v", {}).get("kind"), "fix_cap_reached")
+                self.assertEqual(found["t_l"]["kind"], "retry_cap_reached")
+                self.assertNotEqual(found.get("t_v", {}).get("kind"), "retry_cap_reached")
 
     def test_unreadable_tenant_query_falls_back_to_failures(self):
         with mock.patch("factonio.watchdog.query_tenant_cards", return_value=("unreadable", [], {})):
-            found = self._scan(max_fix_rounds=2)
-        self.assertNotEqual(found.get("t_u2", {}).get("kind"), "fix_cap_reached")
+            found = self._scan(max_retries=2)
+        self.assertNotEqual(found.get("t_u2", {}).get("kind"), "retry_cap_reached")
 
     def test_tick_resolves_default_max_retries(self):
         from factonio import watchdog
@@ -836,7 +836,7 @@ class TestWatchdogUnitRetries(_SeededHome):
                 out = watchdog.run_watchdog_tick(_FakeCtx(), now=now, db_path_override=db,
                                                  pid_alive_fn=lambda pid: False, runs_root=home / "no-runs")
                 kinds = {a["task_id"]: a["kind"] for a in out["alerts"]}
-                self.assertEqual(kinds.get("t_l") == "fix_cap_reached", capped)
+                self.assertEqual(kinds.get("t_l") == "retry_cap_reached", capped)
 
 
 if __name__ == "__main__":

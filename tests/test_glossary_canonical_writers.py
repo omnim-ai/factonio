@@ -2,7 +2,7 @@
 
 New cards carry canonical skills, title prefixes and headers (`factonio:build` / `[build]` / `## Factonio Build
 Card`, Code Check, Behavior Check, Define, Design); `spawn_verification_pair` results and `spawn_verify` evidence
-carry canonical and legacy keys with equal values; `trail.db` records `phase="build"`. Every reader (`trail`,
+carry only the canonical keys; `trail.db` records `spawn_build` with `phase="build"`. Every reader (`trail`,
 `trail --audit`, `metrics`, `verification` parsers) projects historical and canonical boards identically.
 """
 
@@ -81,7 +81,7 @@ class TestCanonicalCardWriters(unittest.TestCase):
             _register(home)
             res = start_workstream("acme/svc", "Fix typo", kind="quick", unit="docs")
             task = _task(res["task_id"])
-            self.assertEqual(res["phase"], "implement")
+            self.assertEqual(res["phase"], "build")
             self.assertEqual(task["skills"], ["factonio:build"])
             self.assertEqual(task["title"], "[build] Fix typo")
             self.assertTrue(task["body"].startswith("## Factonio Build Card\n"))
@@ -114,20 +114,20 @@ class TestCanonicalCardWriters(unittest.TestCase):
                         self.assertIn("- Hidden Holdout directory: `", task["body"])
 
     def test_spawned_build_and_design_cards(self):
-        from factonio.orchestrator import spawn_design_card, spawn_implementation_card
+        from factonio.orchestrator import spawn_build_card, spawn_design_card
         from factonio.verification import parse_unit_slug
 
         with isolated_hermes_home() as home:
             _register(home)
-            res = spawn_implementation_card("acme/svc", "acme-svc-ws", "Unit A", "Do A", unit="unit-a")
+            res = spawn_build_card("acme/svc", "acme-svc-ws", "Unit A", "Do A", unit="unit-a")
             task = _task(res["task_id"])
-            self.assertEqual(res["phase"], "implement")
+            self.assertEqual(res["phase"], "build")
             self.assertEqual((task["skills"], task["title"]), (["factonio:build"], "[build] Unit A"))
             self.assertTrue(task["body"].startswith("## Factonio Build Card\n"))
             for line in ("- Specification: `", "- Max retries: `3`\n", "\n## Unit\nDo A\n"):
                 self.assertIn(line, task["body"])
             self.assertEqual(parse_unit_slug(task["body"]), "unit-a")
-            [row] = _rows("acme-svc-ws", "spawn_implement")
+            [row] = _rows("acme-svc-ws", "spawn_build")
             self.assertEqual(row["phase"], "build")
 
             design = spawn_design_card("acme/svc", "acme-svc-ws", provider="hermes")
@@ -143,7 +143,7 @@ class TestCanonicalCardWriters(unittest.TestCase):
             _register(home)
             res = spawn_verification_pair("acme/svc", "t-std", 5, head_sha=SHA)
             for canon, legacy in DUAL_IDS + DUAL_MODELS:
-                self.assertEqual(res[canon], res[legacy], canon)
+                self.assertNotIn(legacy, res, canon)
             code, behavior = _task(res["verify_code_task_id"]), _task(res["verify_behavior_task_id"])
             self.assertEqual((code["title"], code["skills"]), ("[verify:code] acme/svc#5", ["factonio:verify-code"]))
             self.assertEqual((behavior["title"], behavior["skills"]),
@@ -151,11 +151,11 @@ class TestCanonicalCardWriters(unittest.TestCase):
             self.assertTrue(code["body"].startswith("## Factonio Code Check Card\n"))
             self.assertTrue(behavior["body"].startswith("## Factonio Behavior Check Card\n"))
             self.assertIn(f"- Expected HEAD SHA: `{SHA}`", code["body"])
-            self.assertEqual([classify_phase(code), classify_phase(behavior)], ["verify-diff", "verify-blackbox"])
+            self.assertEqual([classify_phase(code), classify_phase(behavior)], ["verify-code", "verify-behavior"])
             [row] = _rows("t-std", "spawn_verify")
             for canon, legacy in DUAL_IDS + DUAL_MODELS:
                 self.assertEqual(row["evidence"][canon], res[canon])
-                self.assertEqual(row["evidence"][legacy], res[canon])
+                self.assertNotIn(legacy, row["evidence"])
             self.assertEqual(row["evidence"]["code_model"]["phase"], "verify")
             self.assertIsNotNone(row["evidence"]["behavior_model"])
 
@@ -180,15 +180,15 @@ class TestCanonicalCardWriters(unittest.TestCase):
             lanes = res["panel"]["lanes"]
             self.assertEqual(len(lanes), 2)
             for canon, legacy in DUAL_IDS + DUAL_MODELS:
-                self.assertEqual(res[canon], res[legacy], canon)
+                self.assertNotIn(legacy, res, canon)
             [row] = _rows("t-hi", "spawn_verify")
             for canon, legacy in DUAL_MODELS:
-                self.assertEqual((row["evidence"][canon], row["evidence"][legacy]), (res[canon], res[canon]))
+                self.assertEqual((row["evidence"][canon], legacy in row["evidence"]), (res[canon], False))
             recorded = row["evidence"]["panel_lanes"]
             for lane, ev_lane in zip(lanes, recorded, strict=True):
                 vendor = lane["vendor"]
                 for canon, legacy in DUAL_IDS + DUAL_MODELS:
-                    self.assertEqual((lane[canon], ev_lane[canon], ev_lane[legacy]), (lane[legacy],) * 3)
+                    self.assertEqual((ev_lane[canon], legacy in lane, legacy in ev_lane), (lane[canon], False, False))
                 self.assertEqual(lane["code_model"], lane["model_resolved"])
                 self.assertEqual(lane["behavior_model"]["model"], lane["model"])
                 code = _task(lane["verify_code_task_id"])
@@ -228,11 +228,11 @@ class TestMixedEraParity(unittest.TestCase):
     """`trail`, `trail --audit` and `metrics` count canonical, historical and mixed boards identically."""
 
     def _board(self, home: Path) -> list[str]:
-        from factonio.orchestrator import spawn_implementation_card, spawn_verification_pair, start_workstream
+        from factonio.orchestrator import spawn_build_card, spawn_verification_pair, start_workstream
 
         _register(home)
         quick = start_workstream("acme/svc", "Quick fix", kind="quick")
-        impl = spawn_implementation_card("acme/svc", "t-mix", "Unit A", "Do A", unit="unit-a")
+        impl = spawn_build_card("acme/svc", "t-mix", "Unit A", "Do A", unit="unit-a")
         _complete(impl["task_id"], pr_number=5, repo="acme/svc", head_sha=SHA)
         pair = spawn_verification_pair("acme/svc", "t-mix", 5, head_sha=SHA, impl_card_id=impl["task_id"])
         _complete(pair["verify_code_task_id"], verdict="pass")
@@ -260,15 +260,15 @@ class TestMixedEraParity(unittest.TestCase):
         with isolated_hermes_home() as home:
             ids = self._board(home)
             canonical = self._snapshot()
-            self.assertEqual(canonical["phases"]["implement"]["count"], 2)
-            self.assertEqual(canonical["phases"]["verify-diff"]["count"], 1)
+            self.assertEqual(canonical["phases"]["build"]["count"], 2)
+            self.assertEqual(canonical["phases"]["verify-code"]["count"], 1)
             self.assertEqual(canonical["trail:build"], canonical["trail:implement"])
             self.assertEqual(canonical["trail:build"][0], 2)
             _rewrite_legacy(ids[::2])
-            self.assertEqual(sorted(r["phase"] for r in _rows("t-mix", "spawn_implement")), ["build"])
+            self.assertEqual(sorted(r["phase"] for r in _rows("t-mix", "spawn_build")), ["build"])
             mixed = self._snapshot()
             _rewrite_legacy(ids)
-            self.assertEqual(sorted(r["phase"] for r in _rows("t-mix", "spawn_implement")), ["implement"])
+            self.assertEqual(sorted(r["phase"] for r in _rows("t-mix", "spawn_build")), ["implement"])
             self.assertEqual(_task(ids[2])["skills"], ["factonio:verify-diff"])
             historical = self._snapshot()
         self.assertEqual(mixed, canonical)

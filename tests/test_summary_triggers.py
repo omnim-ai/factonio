@@ -127,13 +127,13 @@ class TestEnqueueBestEffort(unittest.TestCase):
 
 class TestOrchestratorTriggers(unittest.TestCase):
     def test_off_by_default_creates_no_summaries_db(self):
-        from factonio.orchestrator import spawn_design_card, spawn_implementation_card, start_workstream
+        from factonio.orchestrator import spawn_design_card, spawn_build_card, start_workstream
 
         with isolated_hermes_home() as home:
             _register(home)
             started = start_workstream("acme/svc", "Add rate limiting", kind="feature")
             spawn_design_card("acme/svc", started["tenant"], title="Rate limit UI")
-            spawn_implementation_card("acme/svc", started["tenant"], "Token bucket", "Add a token bucket", unit="bucket")
+            spawn_build_card("acme/svc", started["tenant"], "Token bucket", "Add a token bucket", unit="bucket")
             start_workstream("acme/svc", "Fix typo", kind="quick")
             self.assertFalse(_db(home).exists())
 
@@ -166,16 +166,16 @@ class TestOrchestratorTriggers(unittest.TestCase):
             self.assertIn(("card_name", stamped["task_id"]), keys)
 
     def test_design_and_build_cards_are_named_and_verify_cards_are_not(self):
-        from factonio.orchestrator import spawn_design_card, spawn_implementation_card, spawn_verification_pair
+        from factonio.orchestrator import spawn_design_card, spawn_build_card, spawn_verification_pair
 
         with isolated_hermes_home() as home:
             _register(home)
             tenant = "acme-svc-ws"
             with _enabled():
                 design = spawn_design_card("acme/svc", tenant, title="Rate limit settings", brief="A settings panel")
-                impl = spawn_implementation_card("acme/svc", tenant, "Token bucket", "Add a token bucket",
+                impl = spawn_build_card("acme/svc", tenant, "Token bucket", "Add a token bucket",
                                                  unit="bucket")
-                loose = spawn_implementation_card("acme/svc", tenant, "Docs", "Document the limiter")
+                loose = spawn_build_card("acme/svc", tenant, "Docs", "Document the limiter")
                 ver = spawn_verification_pair("acme/svc", tenant, pr_number=7, impl_card_id=impl["task_id"],
                                               head_sha="deadbeef" * 5, run_hint="pytest -q")
             keys = _keys(home)
@@ -188,14 +188,14 @@ class TestOrchestratorTriggers(unittest.TestCase):
                 self.assertNotIn(verify_id, {k for _, k in keys})
 
     def test_idempotent_replay_does_not_duplicate_rows(self):
-        from factonio.orchestrator import spawn_implementation_card
+        from factonio.orchestrator import spawn_build_card
 
         with isolated_hermes_home() as home:
             _register(home)
             with _enabled():
-                first = spawn_implementation_card("acme/svc", "acme-svc-ws", "Token bucket", "Body", unit="bucket",
+                first = spawn_build_card("acme/svc", "acme-svc-ws", "Token bucket", "Body", unit="bucket",
                                                   idempotency_key="k1")
-                again = spawn_implementation_card("acme/svc", "acme-svc-ws", "Token bucket", "Body", unit="bucket",
+                again = spawn_build_card("acme/svc", "acme-svc-ws", "Token bucket", "Body", unit="bucket",
                                                   idempotency_key="k1")
             self.assertEqual(first["task_id"], again["task_id"])
             self.assertEqual(len(_rows(home)), 2)
@@ -474,7 +474,7 @@ class TestKanbanSummaryHooks(unittest.TestCase):
             self.assertEqual(_keys(home), [("card_attention", tid)])
             fields = _input(home, "card_attention", tid)
             self.assertEqual((fields["event"], fields["phase"], fields["reason"]),
-                             ("blocked", "implement", "Which rate limit should I use?"))
+                             ("blocked", "build", "Which rate limit should I use?"))
 
     def test_blocked_observer_enqueue_kicks_the_real_drainer_to_ready_without_a_tick(self):
         from factonio.summary_hooks import on_task_blocked

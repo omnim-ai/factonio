@@ -217,19 +217,19 @@ class TestSeedAndStackedSpawn(unittest.TestCase):
     def test_stacked_spawn_seeds_branch_and_unstacked_is_unchanged(self):
         from hermes_cli import kanban_db as kb
         from hermes_cli.kanban_db_connect import connect_closing
-        from factonio.orchestrator import spawn_implementation_card
+        from factonio.orchestrator import spawn_build_card
 
         with isolated_hermes_home() as home, _git_env():
             fx = StackFixture(home)
             _register(fx.local)
 
-            plain = spawn_implementation_card("acme/sample", "acme-sample-t1", "Unit A", "Do A")
+            plain = spawn_build_card("acme/sample", "acme-sample-t1", "Unit A", "Do A")
             self.assertEqual(
                 (plain["base_branch"], plain["is_stacked"], plain["stack_parent_pr"], plain["branch_seeded"]),
                 ("main", False, None, False),
             )
 
-            stacked = spawn_implementation_card(
+            stacked = spawn_build_card(
                 "acme/sample", "acme-sample-t1", "Unit B", "Do B", base_branch="feat/parent", stack_parent_pr=5,
             )
             self.assertEqual(
@@ -254,7 +254,7 @@ class TestSeedAndStackedSpawn(unittest.TestCase):
             self.assertIn("gh pr create --base feat/parent", stacked_task.body)
             self.assertIn("origin/feat/parent...HEAD", stacked_task.body)
 
-            rows = {r["card_id"]: r for r in _trail_rows("spawn_implement")}
+            rows = {r["card_id"]: r for r in _trail_rows("spawn_build")}
             ev = rows[stacked["task_id"]]["evidence"]
             self.assertEqual(
                 (ev["base_branch"], ev["is_stacked"], ev["stack_parent_pr"], ev["branch_seeded"]),
@@ -263,18 +263,18 @@ class TestSeedAndStackedSpawn(unittest.TestCase):
             self.assertEqual(rows[plain["task_id"]]["evidence"]["is_stacked"], False)
 
     def test_stacked_spawn_without_resolvable_base_does_not_pin_branch(self):
-        from factonio.orchestrator import spawn_implementation_card
+        from factonio.orchestrator import spawn_build_card
         from factonio.repos import add_repo
 
         with isolated_hermes_home() as home:
             local = home / "dev" / "fake"
             (local / ".git").mkdir(parents=True)
             add_repo("acme/fake", local_path=str(local), clone=False, inspect_remote=False)
-            res = spawn_implementation_card("acme/fake", "acme-fake-t", "Unit", "Body", base_branch="feat/x")
+            res = spawn_build_card("acme/fake", "acme-fake-t", "Unit", "Body", base_branch="feat/x")
             self.assertEqual((res["is_stacked"], res["branch_seeded"], res["branch_name"]), (True, False, None))
             for bad in ({"stack_parent_pr": 0}, {"stack_parent_pr": True}, {"base_branch": "a..b"}):
                 with self.assertRaises(ValueError):
-                    spawn_implementation_card("acme/fake", "acme-fake-t", "Unit", "Body", **bad)
+                    spawn_build_card("acme/fake", "acme-fake-t", "Unit", "Body", **bad)
 
 
 @unittest.skipUnless(shutil.which("git"), "git is required")
@@ -640,7 +640,7 @@ class TestRestackCliAndTools(unittest.TestCase):
         manifest = yaml.safe_load((PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8"))
         self.assertIn("factonio_restack_pr", manifest["provides_tools"])
         self.assertEqual(sorted(manifest["provides_tools"]), sorted(ctx.tools))
-        props = ctx.tools["factonio_spawn_implement"]["schema"]["parameters"]["properties"]
+        props = ctx.tools["factonio_spawn_build"]["schema"]["parameters"]["properties"]
         self.assertIn("base_branch", props)
         self.assertEqual(props["stack_parent_pr"]["type"], "integer")
         rs_props = ctx.tools["factonio_restack_pr"]["schema"]["parameters"]["properties"]
@@ -658,7 +658,7 @@ class TestRestackCliAndTools(unittest.TestCase):
         with isolated_hermes_home() as home, _git_env():
             fx = StackFixture(home)
             _register(fx.local)
-            spawn = ctx.tools["factonio_spawn_implement"]["handler"]
+            spawn = ctx.tools["factonio_spawn_build"]["handler"]
             bad = json.loads(spawn({"repo": "acme/sample", "tenant": "t", "title": "x", "body": "y", "stack_parent_pr": -1}))
             self.assertFalse(bad["ok"])
             good = json.loads(spawn({

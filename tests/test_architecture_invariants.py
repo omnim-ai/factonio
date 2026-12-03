@@ -415,7 +415,7 @@ def _layer(mod: str) -> int:
 # formal-spec-covered modules keep theirs until a re-proof touches them (shrink-only ratchet).
 _RETIRED_LABEL_RE = re.compile(r"\bLayer [0-4]\b|Verification Stack Phase|\bWave [2-5]\b|\bIA v2\b|Calm Signal Spine|"
                                r"DESIGN\.md Part 2")
-RETIRED_LABEL_RATCHET: frozenset[str] = frozenset({"formal_verification.py", "verification.py"})
+RETIRED_LABEL_RATCHET: frozenset[str] = frozenset({"formal_verification.py"})
 
 
 def _label_surfaces() -> list[Path]:

@@ -1,4 +1,4 @@
-"""Read-only verification projections over Hermes `kanban.db` (Layer 2: vocabulary, validators, store, trail).
+"""Read-only verification projections over Hermes `kanban.db` (Pure Core: vocabulary, validators, store, trail).
 
 Card phase classification, verification panel / arena / workstream-mode stamp parsing, card targets
 and verdicts, fail-closed panel consensus, and local-branch verification status. `metrics` and
@@ -34,6 +34,7 @@ from .vocabulary import (
     VERIFY_PHASES,
     WORKER_PROFILE,
     WORKSTREAM_KINDS,
+    canonical_glossary_phase,
     canonical_or_legacy,
     contains_holdout_reference,
     mechanical_check_failed_flags,
@@ -127,7 +128,7 @@ def card_verdict(phase: str, status: str, runs: list[dict[str, Any]]) -> Optiona
     `pass` is only inferred for a done verify card that recorded no verdict at all (legacy
     display/metrics behavior; panel consensus uses `explicit_verify_verdict` instead).
     """
-    if phase not in VERIFY_PHASES:
+    if canonical_glossary_phase(phase) not in VERIFY_PHASES:
         return _metadata_verdict(runs)
     verdict = explicit_verify_verdict(runs)
     if verdict:
@@ -755,10 +756,10 @@ def _mechanical_only_status(
 ) -> str:
     """``pass`` / ``failed`` / ``none`` for the zero-LLM Mechanical Checks recorded on `spawn_verify` (read-only).
 
-    Only the newest non-superseded ``mechanical_only`` (or historical ``layer_a_deterministic``) row naming one of ``standard``'s ``verify-diff`` cards
+    Only the newest non-superseded ``mechanical_only`` (or historical ``layer_a_deterministic``) row naming one of ``standard``'s ``verify-code`` cards
     counts. It passes only with no Black-Box card ids, the exact ``(branch, base_branch, head_sha)`` target and a
     `valid_mechanical_checks_receipt`; any mismatch or malformed receipt is ``failed`` (fail closed)."""
-    diff_ids = {str(c["task_id"]) for c in standard if c["phase"] == "verify-diff"}
+    code_ids = {str(c["task_id"]) for c in standard if c["phase"] == "verify-code"}
     rows = query_decisions_safe(tenant=tenant or None, phase="verify", limit=500, db_path=trail_db,
                                 include_superseded=False, query_fn=query_decisions)
     if rows is None:
@@ -767,7 +768,7 @@ def _mechanical_only_status(
         ev = row.get("evidence") or {}
         if row.get("decision") != "spawn_verify" or ev.get("blackbox_mode") not in BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY:
             continue
-        if str(_evidence_id(ev, _CODE_TASK_KEYS)) not in diff_ids:
+        if str(_evidence_id(ev, _CODE_TASK_KEYS)) not in code_ids:
             continue
         target_ok = _mechanical_checks_row_matches(ev, branch=branch, base_branch=base_branch, sha=sha)
         receipt = canonical_or_legacy(ev, "mechanical_checks_receipt", "layer_a_receipt")
@@ -801,14 +802,14 @@ def _apply_standard_status(
         out.update(consensus="pending", reason="Mechanical Checks receipt is missing, malformed, "
                    "mismatched or not passing: the target cannot be verified without a Black-Box card.")
         return
-    diff_ok = _phase_passed(standard, "verify-diff")
-    bb_ok = mechanical_checks == "pass" or _phase_passed(standard, "verify-blackbox")
+    code_ok = _phase_passed(standard, "verify-code")
+    behavior_ok = mechanical_checks == "pass" or _phase_passed(standard, "verify-behavior")
     all_ok = all(c["status"] == "done" and c["verdict"] == "pass" for c in standard)
-    if diff_ok and bb_ok and all_ok:
-        bb_label = "Mechanical Checks" if mechanical_checks == "pass" else "verify-blackbox"
-        out.update(verified=True, consensus="pass", reason=f"verify-diff and {bb_label} passed at {sha}.")
+    if code_ok and behavior_ok and all_ok:
+        behavior_label = "Mechanical Checks" if mechanical_checks == "pass" else "verify-behavior"
+        out.update(verified=True, consensus="pass", reason=f"verify-code and {behavior_label} passed at {sha}.")
         return
-    missing = [p for p, ok in (("verify-diff", diff_ok), ("verify-blackbox", bb_ok)) if not ok]
+    missing = [p for p, ok in (("verify-code", code_ok), ("verify-behavior", behavior_ok)) if not ok]
     detail = f"missing a done explicit pass for {', '.join(missing)}" if missing else "a card is not done with an explicit pass"
     out.update(consensus="pending", reason=f"Local verification incomplete: {detail}.")
 
@@ -838,10 +839,10 @@ def local_branch_verification_status(
     branch and full SHA (and ``- Repository:`` line for ``repo``) count. When a high-rigor panel exists
     its newest round decides: ``summarize_panel`` with the lane roster from ``spawn_verify`` must reach
     ``consensus: pass`` with ``merge_allowed`` and no missing lane (an unknown roster fails closed).
-    Otherwise the standard pair needs a ``done`` ``verify-diff`` and a ``done`` ``verify-blackbox``
-    card, every matching card ``done`` with an explicit ``pass`` verdict. Without any ``verify-blackbox`` card,
+    Otherwise the standard pair needs a ``done`` ``verify-code`` and a ``done`` ``verify-behavior``
+    card, every matching card ``done`` with an explicit ``pass`` verdict. Without any ``verify-behavior`` card,
     a ``spawn_verify`` row recording passing Mechanical Checks receipt for that exact target and
-    ``verify-diff`` card stands in for it (``blackbox_mode: mechanical_only``); a missing, malformed,
+    ``verify-code`` card stands in for it (``blackbox_mode: mechanical_only``); a missing, malformed,
     mismatched or failing receipt refuses. Any rejecting or inconclusive standard card at that SHA refuses in
     both modes. Returns ``{verified, mode, consensus, reason, panel_id, base_branch, lanes}`` (plus
     ``blackbox_mode`` for Mechanical Checks only); `kanban.db` is opened ``mode=ro`` and never created.
@@ -876,8 +877,8 @@ def local_branch_verification_status(
     if panels:
         _apply_panel_status(out, panels, blockers=blockers, blocker_note=blocker_note, sha=sha, trail_db=trail_db)
         return out
-    has_bb_card = any(c["phase"] == "verify-blackbox" for c in standard)
-    mechanical_checks = "none" if has_bb_card else _mechanical_only_status(
+    has_behavior_card = any(c["phase"] == "verify-behavior" for c in standard)
+    mechanical_checks = "none" if has_behavior_card else _mechanical_only_status(
         standard, branch=branch, base_branch=bases[0], sha=sha, tenant=tenant, trail_db=trail_db)
     _apply_standard_status(out, standard, blockers=blockers, blocker_note=blocker_note, sha=sha,
                            mechanical_checks=mechanical_checks)
@@ -885,26 +886,26 @@ def local_branch_verification_status(
 
 
 # Exact precedence order: skills win over titles; first match wins within each table.
-# Canonical GLOSSARY.md names (Code Check, Behavior Check, Build) classify into the legacy internal phases.
+# Historical skills and title prefixes (implement, verify-diff, verify-blackbox) classify into the canonical phases.
 _SKILL_PHASE_ORDER: tuple[tuple[str, str], ...] = (
-    ("factonio:verify-diff", "verify-diff"),
-    ("factonio:verify-code", "verify-diff"),
-    ("factonio:verify-blackbox", "verify-blackbox"),
-    ("factonio:verify-behavior", "verify-blackbox"),
+    ("factonio:verify-diff", "verify-code"),
+    ("factonio:verify-code", "verify-code"),
+    ("factonio:verify-blackbox", "verify-behavior"),
+    ("factonio:verify-behavior", "verify-behavior"),
     ("factonio:define", "define"),
     ("factonio:design", "design"),
-    ("factonio:implement", "implement"),
-    ("factonio:build", "implement"),
+    ("factonio:implement", "build"),
+    ("factonio:build", "build"),
 )
 _TITLE_PHASE_RULES: tuple[tuple[str, Optional[str], str], ...] = (
     ("[define]", "definition:", "define"),
     ("[design]", "design:", "design"),
-    ("[verify:diff]", "diff check", "verify-diff"),
-    ("[verify:code]", "code check", "verify-diff"),
-    ("[verify:blackbox]", "black-box", "verify-blackbox"),
-    ("[verify:behavior]", "behavior check", "verify-blackbox"),
-    ("[implement]", None, "implement"),
-    ("[build]", None, "implement"),
+    ("[verify:diff]", "diff check", "verify-code"),
+    ("[verify:code]", "code check", "verify-code"),
+    ("[verify:blackbox]", "black-box", "verify-behavior"),
+    ("[verify:behavior]", "behavior check", "verify-behavior"),
+    ("[implement]", None, "build"),
+    ("[build]", None, "build"),
 )
 
 
@@ -1029,7 +1030,7 @@ def summarize_unit_retries(
 ) -> dict[str, Any]:
     """Unified `Retry` accounting: ``task_runs`` attempts plus repeat Build cards on one ``(tenant, unit)``.
 
-    Build (``implement``) cards with a valid Unit (a ``unit`` field, else a `parse_unit_slug` stamp) group into one
+    Build cards with a valid Unit (a ``unit`` field, else a `parse_unit_slug` stamp) group into one
     Unit per ``(tenant, unit)``; ``executions = sum(max(runs, 1))`` and ``retries = max(0, executions - 1)``, budgeted
     against a
     positive-int ``max_retries`` (else ``None``). ``by_unit`` is keyed by slug when every Unit shares one
@@ -1042,7 +1043,7 @@ def summarize_unit_retries(
     by_card: dict[str, int] = {}
     for task in _counted_cards(tasks, runs):
         by_card[str(task["id"])] = max(0, _run_count(runs, task["id"]) - 1)
-        unit = _card_unit(task) if classify_phase_from_card(task) == "implement" else None
+        unit = _card_unit(task) if classify_phase_from_card(task) == "build" else None
         if unit is not None:
             groups.setdefault((str(task.get("tenant") or ""), unit), []).append(task["id"])
     single_tenant = len({tenant for tenant, _ in groups}) <= 1
@@ -1086,7 +1087,7 @@ def check_unit_retry_budget(existing_unit_entry: Optional[Mapping[str, Any]], ma
 
 
 def classify_phase_from_card(card: Mapping[str, Any]) -> str:
-    """A card's internal phase: its own valid ``phase`` field (canonical or legacy), else `classify_phase`."""
+    """A card's canonical phase: its own valid ``phase`` field (canonical or legacy), else `classify_phase`."""
     phase = card.get("phase")
     if isinstance(phase, str):
         try:
@@ -1171,7 +1172,7 @@ def evaluate_workstream_closure(
     keyed, repo_less = _merged_keys(merged_prs)
     units: dict[tuple[Any, ...], bool] = {}
     for card in rows:
-        if classify_phase_from_card(card) != "implement" or _card_status(card) in ("archived", "cancelled"):
+        if classify_phase_from_card(card) != "build" or _card_status(card) in ("archived", "cancelled"):
             continue
         pr = _card_pr_key(card)
         merged = pr is not None and (pr in keyed or pr[1] in repo_less)

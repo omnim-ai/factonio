@@ -418,16 +418,10 @@ def scoped_holdout_dir(tenant: str, unit: Optional[str]) -> Path:
 
 
 def verify_task_ids(code_id: Optional[str], behavior_id: Optional[str]) -> dict[str, Optional[str]]:
-    """Canonical Code Check / Behavior Check card ids plus the matching legacy keys (same values)."""
-    return {
-        "verify_code_task_id": code_id,
-        "verify_behavior_task_id": behavior_id,
-        "verify_diff_task_id": code_id,
-        "verify_blackbox_task_id": behavior_id,
-    }
+    """Canonical Code Check / Behavior Check card ids."""
+    return {"verify_code_task_id": code_id, "verify_behavior_task_id": behavior_id}
 
 
 def verify_models(code_model: Any, behavior_model: Any) -> dict[str, Any]:
-    """Canonical ``code_model`` / ``behavior_model`` plus the matching legacy ``diff_model`` / ``blackbox_model``."""
-    return {"code_model": code_model, "behavior_model": behavior_model,
-            "diff_model": code_model, "blackbox_model": behavior_model}
+    """Canonical ``code_model`` / ``behavior_model``."""
+    return {"code_model": code_model, "behavior_model": behavior_model}

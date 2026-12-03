@@ -177,10 +177,10 @@ def record_spawn_verify(ctx: dict[str, Any], *, why: str, evidence: dict[str, An
     )
 
 
-LANE_ID_KEYS = ("verify_code_task_id", "verify_behavior_task_id", "verify_diff_task_id", "verify_blackbox_task_id")
+LANE_ID_KEYS = ("verify_code_task_id", "verify_behavior_task_id")
 
 
-LANE_MODEL_KEYS = ("code_model", "behavior_model", "diff_model", "blackbox_model")
+LANE_MODEL_KEYS = ("code_model", "behavior_model")
 
 
 def blackbox_fields(bb_id: Optional[str], receipt: Optional[dict[str, Any]]) -> dict[str, Any]:
@@ -196,25 +196,25 @@ def spawn_standard_verify(ctx: dict[str, Any], mode: Optional[dict[str, Any]],
 
     diff_suffix, bb_suffix = mode_sections(mode)
     diff_suffix, bb_suffix = ctx["mv_stamps"][0] + diff_suffix, ctx["mv_stamps"][1] + bb_suffix
-    diff_model = phase_model_kwargs("verify", ctx["slug"], subphase="verify_diff")
-    bb_model = None if receipt is not None else phase_model_kwargs("verify", ctx["slug"], subphase="verify_blackbox")
+    code_lane_model = phase_model_kwargs("verify", ctx["slug"], subphase="verify_code")
+    behavior_lane_model = None if receipt is not None else phase_model_kwargs("verify", ctx["slug"], subphase="verify_behavior")
     bb_id: Optional[str] = None
     diff_body = diff_card_body(**ctx["common"], **ctx["diff_forge"]) + diff_suffix
-    bb_body = None if bb_model is None else blackbox_card_body(
+    bb_body = None if behavior_lane_model is None else blackbox_card_body(
         **ctx["common"], holdout_dir=ctx["holdout_dir"], hint_section=ctx["hint_section"],
         acceptance_path=ctx["acceptance_path"]) + bb_suffix
     require_verify_unit_stamps(ctx, [diff_body] + ([bb_body] if bb_body is not None else []))
     with connect_closing(board=ctx["board"]) as conn:
         diff_id = create_verify_card(ctx, conn, title=f"[verify:code] {ctx['pr_ref']}", body=diff_body,
-                                     skill="factonio:verify-code", model=diff_model)
-        if bb_model is not None and bb_body is not None:
+                                     skill="factonio:verify-code", model=code_lane_model)
+        if behavior_lane_model is not None and bb_body is not None:
             bb_id = create_verify_card(ctx, conn, title=f"[verify:behavior] {ctx['pr_ref']}", body=bb_body,
-                                       skill="factonio:verify-behavior", model=bb_model)
+                                       skill="factonio:verify-behavior", model=behavior_lane_model)
         # A list, not a generator: every card is subscribed even after one subscription fails.
         subscribed = all([facade().auto_subscribe_task(conn, tid, session_id=ctx["session_id"]) for tid in (diff_id, bb_id) if tid])
     fields = blackbox_fields(bb_id, receipt)
     diff_mode = {"diff_mode": mode["diff_mode"]} if mode is not None else {}
-    models = verify_models(diff_model["resolved"], bb_model["resolved"] if bb_model is not None else None)
+    models = verify_models(code_lane_model["resolved"], behavior_lane_model["resolved"] if behavior_lane_model is not None else None)
     record_spawn_verify(ctx, why=ctx["target_why"], evidence={
         **verify_task_ids(diff_id, bb_id), **models, "rigor": "standard", **fields, **diff_mode,
     })
@@ -384,7 +384,6 @@ def spawn_verification_pair(
     ``verification_mode``. When a standard-rigor fast path earns ``diff_mode: fast_path`` with Exploratory Checks skipped, no
     escalation reason and a clean passing Mechanical Checks receipt, only the Diff card is created: the result and the
     `spawn_verify` row carry ``blackbox_mode: mechanical_only``, ``verify_behavior_task_id`` /
-    ``verify_blackbox_task_id`` /
     ``blackbox_card_id`` ``None`` and the scrubbed ``mechanical_checks_receipt``. Otherwise ``blackbox_mode`` is
     ``full``.
 

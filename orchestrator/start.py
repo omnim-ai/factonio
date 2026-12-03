@@ -13,6 +13,7 @@ from ..config import (
     investigation_report_path,
     repro_dir_path,
     resolve_publish_policy,
+    resolve_repo_max_retries,
     spec_file_path,
 )
 from ..store_kanban import resolve_calling_session_id
@@ -29,7 +30,6 @@ from .common import (
     phase_model_kwargs,
     require_supplied_unit_stamp,
     require_unit_stamp,
-    trail_phase,
     unit_field,
     unit_line,
     verification_gap_section,
@@ -69,7 +69,7 @@ def build_direct_impl_card(ctx: dict[str, Any], *, publish_policy: str) -> tuple
         f"{unit_line(ctx.get('unit'))}"
         f"- Merge policy: `{repo.get('merge_policy', 'ask')}`\n"
         f"- Publish policy: `{publish_policy}`\n"
-        f"- Max retries: `{repo.get('max_fix_rounds', 3)}`\n"
+        f"- Max retries: `{resolve_repo_max_retries(repo) or 3}`\n"
         f"{ctx['issue_line']}{ctx['escape_line']}\n"
         f"## Task\n{ctx['request'].strip()}\n\n"
         f"## Instructions\n"
@@ -260,7 +260,7 @@ def start_workstream(
     )
     publish_policy = resolve_publish_policy(repo=repo)
     recall_count = 0
-    phase = "implement" if go_direct else "define"
+    phase = "build" if go_direct else "define"
     model_info = phase_model_kwargs(phase, slug)
     acceptance_path = facade().acceptance_file_path(tenant) if not (go_direct or read_only) else None
     ctx = {
@@ -324,7 +324,7 @@ def start_workstream(
         "start_workstream",
         tenant=tenant,
         repo_slug=slug,
-        phase=trail_phase(phase),
+        phase=phase,
         card_id=task_id,
         why=short_title,
         evidence={

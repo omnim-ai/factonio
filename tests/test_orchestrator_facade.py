@@ -47,7 +47,7 @@ PUBLIC = {
     "FormalContractEntry": "contracts", "IMPL_PREFLIGHT_COMMANDS": "contracts", "RECALL_SECTION_MAX_CHARS": "start",
     "evaluate_verification_panel": "panel", "local_only_delivery_section": "common", "logger": "common",
     "mode_contract_section": "common", "run_mechanical_verification": "mechanical_verify",
-    "run_mechanical_verify": "mechanical_verify", "spawn_design_card": "design", "spawn_implementation_card": "build",
+    "run_mechanical_verify": "mechanical_verify", "spawn_design_card": "design", "spawn_build_card": "build",
     "spawn_verification_pair": "verify", "start_workstream": "start", "verification_gap_section": "common",
     "workstream_closure_status": "guards", "workstream_status": "panel",
 }
@@ -234,7 +234,7 @@ class TestSeamsReachEverySubmodule(unittest.TestCase):
         calls = {
             "start": lambda: orchestrator.start_workstream("acme/svc", "req"),
             "design": lambda: orchestrator.spawn_design_card("acme/svc", "t-seam"),
-            "build": lambda: orchestrator.spawn_implementation_card("acme/svc", "t-seam", "U", "body"),
+            "build": lambda: orchestrator.spawn_build_card("acme/svc", "t-seam", "U", "body"),
             "mechanical_verify": lambda: orchestrator.run_mechanical_verify("acme/svc", "t-seam", 1),
             "verify": lambda: orchestrator.spawn_verification_pair("acme/svc", "t-seam", 1),
         }
@@ -319,13 +319,13 @@ class TestSeamsReachEverySubmodule(unittest.TestCase):
                 started = orchestrator.start_workstream("acme/svc", "req", session_id="s")
                 tenant = started["tenant"]
                 orchestrator.spawn_design_card("acme/svc", tenant, session_id="s")
-                orchestrator.spawn_implementation_card("acme/svc", tenant, "U", "body", session_id="s")
+                orchestrator.spawn_build_card("acme/svc", tenant, "U", "body", session_id="s")
                 pair = orchestrator.spawn_verification_pair("acme/svc", tenant, 5, session_id="s")
         gate.assert_called_once()
         contract.assert_called_once()
         subscribed = [c.args[1] for c in sub.call_args_list]
         self.assertEqual(len(subscribed), 5)
-        self.assertEqual(subscribed[-2:], [pair["verify_diff_task_id"], pair["verify_blackbox_task_id"]])
+        self.assertEqual(subscribed[-2:], [pair["verify_code_task_id"], pair["verify_behavior_task_id"]])
 
 
 @unittest.skipUnless(shutil.which("git"), "git is required")

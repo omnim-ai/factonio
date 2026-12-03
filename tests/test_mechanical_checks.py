@@ -542,21 +542,21 @@ class TestMechanicalOnlySingleCard(unittest.TestCase):
         with isolated_hermes_home() as home:
             res = _spawn(home, fast_path=_eligible_fast_path())
             self.assertEqual(_task_count(), 1)
-            self.assertEqual((res["verify_blackbox_task_id"], res["blackbox_card_id"], res["blackbox_model"]),
+            self.assertEqual((res["verify_behavior_task_id"], res["blackbox_card_id"], res["behavior_model"]),
                              (None, None, None))
             self.assertEqual(res["blackbox_mode"], "mechanical_only")
             self.assertEqual(res["mechanical_checks_receipt"], PASSING_RECEIPT)
             self.assertEqual(res["verification_mode"]["diff_mode"], "fast_path")
-            diff = _get_task(res["verify_diff_task_id"])
+            diff = _get_task(res["verify_code_task_id"])
             self.assertEqual(diff.title, "[verify:code] acme/svc#5")
             self.assertIn("- Diff mode: `fast_path`", diff.body)
             self.assertNotIn("scenario-01", diff.body)
             self.assertNotIn("Exploratory Checks", diff.body)
             row = _spawn_rows()[0]
             ev = row["evidence"]
-            self.assertEqual((ev["blackbox_mode"], ev["verify_blackbox_task_id"], ev["blackbox_card_id"],
-                              ev["diff_mode"], ev["verify_diff_task_id"]),
-                             ("mechanical_only", None, None, "fast_path", res["verify_diff_task_id"]))
+            self.assertEqual((ev["blackbox_mode"], ev["verify_behavior_task_id"], ev["blackbox_card_id"],
+                              ev["diff_mode"], ev["verify_code_task_id"]),
+                             ("mechanical_only", None, None, "fast_path", res["verify_code_task_id"]))
             self.assertEqual(ev["mechanical_checks_receipt"], PASSING_RECEIPT)
             self.assertFalse(contains_holdout_reference(json.dumps(ev)))
 
@@ -580,12 +580,12 @@ class TestMechanicalOnlySingleCard(unittest.TestCase):
                 res = _spawn(home, **kwargs)
                 self.assertEqual(_task_count(), 2)
                 self.assertEqual(res["blackbox_mode"], "full")
-                self.assertEqual(res["blackbox_card_id"], res["verify_blackbox_task_id"])
-                self.assertIsNotNone(res["verify_blackbox_task_id"])
+                self.assertEqual(res["blackbox_card_id"], res["verify_behavior_task_id"])
+                self.assertIsNotNone(res["verify_behavior_task_id"])
                 self.assertNotIn("mechanical_checks_receipt", res)
                 ev = _spawn_rows()[0]["evidence"]
                 self.assertEqual((ev["blackbox_mode"], ev["blackbox_card_id"]),
-                                 ("full", res["verify_blackbox_task_id"]))
+                                 ("full", res["verify_behavior_task_id"]))
                 self.assertNotIn("mechanical_checks_receipt", ev)
 
     def test_high_rigor_panel_never_skips_blackbox(self):
@@ -597,10 +597,10 @@ class TestMechanicalOnlySingleCard(unittest.TestCase):
             self.assertEqual(_task_count(), 4)
             self.assertEqual(res["verification_mode"]["diff_mode"], "full")
             self.assertEqual((res["blackbox_mode"], res["blackbox_card_id"]),
-                             ("full", res["verify_blackbox_task_id"]))
+                             ("full", res["verify_behavior_task_id"]))
             ev = _spawn_rows()[0]["evidence"]
             self.assertEqual((ev["blackbox_mode"], ev["blackbox_card_id"]),
-                             ("full", res["verify_blackbox_task_id"]))
+                             ("full", res["verify_behavior_task_id"]))
 
     def test_tool_forwards_fast_path_raw(self):
         from factonio.agent_tools import _SPAWN_VERIFY_TOOL, _tool_spawn_verify
@@ -643,8 +643,8 @@ class TestDownstreamConsumers(unittest.TestCase):
             status = local_branch_verification_status(db, repo="acme/svc", branch="feat", head_sha=res["sha"])
             self.assertEqual((status["verified"], status["mode"], status["consensus"], status["blackbox_mode"]),
                              (True, "standard", "pass", "mechanical_only"))
-            self.assertEqual(status["reason"], f"verify-diff and Mechanical Checks passed at {res['sha']}.")
-            bb = compute_metrics(db)["verification"]["blackbox"]
+            self.assertEqual(status["reason"], f"verify-code and Mechanical Checks passed at {res['sha']}.")
+            bb = compute_metrics(db)["verification"]["behavior"]
             self.assertEqual((bb["pass"], bb["mechanical_only"], bb["inconclusive"], bb["pass_rate"]),
                              (1, 1, 0, 1.0))
 
@@ -661,7 +661,7 @@ class TestDownstreamConsumers(unittest.TestCase):
                 self.assertEqual((status["verified"], status["consensus"], status["blackbox_mode"]),
                                  (False, "pending", "mechanical_only"))
                 self.assertIn("Mechanical Checks receipt", status["reason"])
-                bb = compute_metrics(db)["verification"]["blackbox"]
+                bb = compute_metrics(db)["verification"]["behavior"]
                 self.assertEqual((bb["pass"], bb["mechanical_only"], bb["inconclusive"]), (0, 0, 1))
 
     def test_pending_diff_card_keeps_local_status_pending(self):
@@ -673,7 +673,7 @@ class TestDownstreamConsumers(unittest.TestCase):
             status = local_branch_verification_status(db, repo="acme/svc", branch="feat", head_sha=res["sha"])
             self.assertEqual((status["verified"], status["consensus"]), (False, "pending"))
             self.assertEqual(status["reason"], "Local verification incomplete: missing a done explicit pass for "
-                                               "verify-diff.")
+                                               "verify-code.")
 
     def test_metrics_cli_prints_mechanical_only(self):
         with isolated_hermes_home() as home:
@@ -694,7 +694,7 @@ def _spawn_local(home: Path, *, verdict: str) -> dict[str, Any]:
                          text=True, check=True).stdout.strip()
     res = spawn_verification_pair("acme/svc", "t-loc", branch="feat", head_sha=sha,
                                   fast_path=_eligible_fast_path(mechanical_checks_result=dict(PASSING_RECEIPT)))
-    _complete(res["verify_diff_task_id"], verdict)
+    _complete(res["verify_code_task_id"], verdict)
     return {**res, "sha": sha}
 
 
@@ -734,7 +734,7 @@ class TestMechanicalChecksMetricsTargetMatching(unittest.TestCase):
 
         for label, out in (("api", compute_metrics(Path(os.environ["HERMES_KANBAN_DB"]))), ("cli", _metrics_json())):
             with self.subTest(label):
-                bb = out["verification"]["blackbox"]
+                bb = out["verification"]["behavior"]
                 self.assertEqual((bb["pass"], bb["inconclusive"], bb.get("mechanical_only", 0)),
                                  (passed, 1 - passed, passed))
                 self.assertEqual(out["escapes"]["verified_total"], passed)
@@ -797,7 +797,7 @@ class TestMechanicalChecksMetricsTargetMatching(unittest.TestCase):
                 _register(home)
                 res = spawn_verification_pair("acme/svc", "t-la", 5, head_sha=head, fast_path=_eligible_fast_path())
                 self.assertEqual((res["blackbox_mode"], _task_count()), ("full", 2))
-                self.assertIsNotNone(res["verify_blackbox_task_id"])
+                self.assertIsNotNone(res["verify_behavior_task_id"])
 
     def test_diff_card_expected_head_stamp_is_parsed_strictly(self):
         from factonio.metrics import _card_expected_head
@@ -819,10 +819,10 @@ class TestMechanicalChecksMetricsTargetMatching(unittest.TestCase):
                 self._assert_counts(passed=0)
         with self.subTest("tenant"), isolated_hermes_home() as home:
             res = self._pr(home)
-            _supersede("t-la", new_tenant="t-other", verify_diff_task_id=res["verify_diff_task_id"])
+            _supersede("t-la", new_tenant="t-other", verify_diff_task_id=res["verify_code_task_id"])
             from factonio.metrics import compute_metrics
 
-            bb = compute_metrics(Path(os.environ["HERMES_KANBAN_DB"]), tenant="t-other")["verification"]["blackbox"]
+            bb = compute_metrics(Path(os.environ["HERMES_KANBAN_DB"]), tenant="t-other")["verification"]["behavior"]
             self.assertEqual((bb["pass"], bb["inconclusive"]), (0, 1))
 
 
@@ -833,7 +833,7 @@ class TestMechanicalChecksMetricsAssigneeScope(unittest.TestCase):
         from factonio.metrics import compute_metrics
 
         out = compute_metrics(Path(os.environ["HERMES_KANBAN_DB"]), **kwargs)
-        bb, diff = out["verification"]["blackbox"], out["verification"]["diff"]
+        bb, diff = out["verification"]["behavior"], out["verification"]["code"]
         return (out["totals"]["cards"], diff["pass"], bb["pass"], bb["inconclusive"],
                 bb.get("mechanical_only", 0), out["escapes"]["verified_total"])
 
@@ -855,7 +855,7 @@ class TestMechanicalChecksMetricsAssigneeScope(unittest.TestCase):
         with isolated_hermes_home() as home:
             res = _spawn_local(home, verdict="pass")
             with closing(sqlite3.connect(os.environ["HERMES_KANBAN_DB"])) as conn, conn:
-                conn.execute("UPDATE tasks SET assignee = 'someone-else' WHERE id = ?", (res["verify_diff_task_id"],))
+                conn.execute("UPDATE tasks SET assignee = 'someone-else' WHERE id = ?", (res["verify_code_task_id"],))
             self.assertEqual(self._counts(), (0, 0, 0, 0, 0, 0))
             self.assertEqual(self._counts(assignee="someone-else"), (1, 1, 1, 0, 1, 1))
 
@@ -951,7 +951,7 @@ class TestStrictMechanicalChecksBooleanFlags(unittest.TestCase):
                                                                   fast_path=fast_path))
                     self.assertEqual(_task_count() - before, 2)
                     self.assertEqual(res["blackbox_mode"], "full")
-                    self.assertIsNotNone(res["verify_blackbox_task_id"])
+                    self.assertIsNotNone(res["verify_behavior_task_id"])
                     self.assertNotIn("mechanical_checks_receipt", res)
                     ev = _spawn_rows()[0]["evidence"]
                     self.assertEqual((ev["pr_number"], ev["blackbox_mode"]), (pr, "full"))
@@ -970,10 +970,10 @@ class TestStrictMechanicalChecksBooleanFlags(unittest.TestCase):
                     _supersede_with_receipt(res, receipt)
                     status = local_branch_verification_status(db, repo="acme/svc", branch="feat", head_sha=res["sha"])
                     self.assertEqual((status["verified"], status["consensus"]), (False, "pending"))
-                    bb = compute_metrics(db)["verification"]["blackbox"]
+                    bb = compute_metrics(db)["verification"]["behavior"]
                     self.assertEqual((bb["pass"], bb.get("mechanical_only", 0), bb["inconclusive"]), (0, 0, 1))
                     if i % len(STRICT_MECHANICAL_CHECKS_FLAGS) == 0:
-                        cli = _metrics_json()["verification"]["blackbox"]
+                        cli = _metrics_json()["verification"]["behavior"]
                         self.assertEqual((cli["pass"], cli.get("mechanical_only", 0), cli["inconclusive"]),
                                          (0, 0, 1))
 

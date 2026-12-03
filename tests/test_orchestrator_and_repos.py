@@ -55,7 +55,7 @@ class TestOrchestratorAndRepos(unittest.TestCase):
     def test_workstream_and_isolated_verification_information_barrier(self):
         from hermes_cli import kanban_db as kb
         from hermes_cli.kanban_db_connect import connect_closing
-        from factonio.orchestrator import spawn_implementation_card, spawn_verification_pair, start_workstream
+        from factonio.orchestrator import spawn_build_card, spawn_verification_pair, start_workstream
         from factonio.repos import add_repo
 
         with isolated_hermes_home() as home:
@@ -85,7 +85,7 @@ class TestOrchestratorAndRepos(unittest.TestCase):
             self.assertTrue(Path(started["holdout_dir"]).is_dir())
 
             # 2. Spawn implementation unit -> never references holdout
-            impl = spawn_implementation_card(
+            impl = spawn_build_card(
                 "acme/sample",
                 started["tenant"],
                 "Implement token bucket middleware",
@@ -108,8 +108,8 @@ class TestOrchestratorAndRepos(unittest.TestCase):
             with connect_closing() as conn:
                 def_task = kb.get_task(conn, started["task_id"])
                 impl_task = kb.get_task(conn, impl["task_id"])
-                diff_task = kb.get_task(conn, ver["verify_diff_task_id"])
-                bb_task = kb.get_task(conn, ver["verify_blackbox_task_id"])
+                diff_task = kb.get_task(conn, ver["verify_code_task_id"])
+                bb_task = kb.get_task(conn, ver["verify_behavior_task_id"])
 
             assert def_task and impl_task and diff_task and bb_task
             self.assertTrue(def_task.goal_mode)
@@ -136,7 +136,7 @@ class TestOrchestratorAndRepos(unittest.TestCase):
             from factonio.orchestrator import workstream_status
 
             with connect_closing() as conn:
-                for tid in (started["task_id"], impl["task_id"], ver["verify_diff_task_id"], ver["verify_blackbox_task_id"]):
+                for tid in (started["task_id"], impl["task_id"], ver["verify_code_task_id"], ver["verify_behavior_task_id"]):
                     subs = kbn.list_notify_subs(conn, tid)
                     self.assertTrue(
                         any(s["chat_id"] == "sess_abc" and s["delivery_mode"] == "notify+wake" for s in subs),
@@ -146,8 +146,8 @@ class TestOrchestratorAndRepos(unittest.TestCase):
             by_id = {c["id"]: c for c in ws["cards"]}
             self.assertEqual(len(by_id), 4)
             self.assertIn(started["task_id"], by_id[impl["task_id"]]["parents"])
-            self.assertIn(impl["task_id"], by_id[ver["verify_diff_task_id"]]["parents"])
-            self.assertIn(impl["task_id"], by_id[ver["verify_blackbox_task_id"]]["parents"])
+            self.assertIn(impl["task_id"], by_id[ver["verify_code_task_id"]]["parents"])
+            self.assertIn(impl["task_id"], by_id[ver["verify_behavior_task_id"]]["parents"])
 
     def test_phase_1b_design_provider_fallback_and_artifact_linkage(self):
         from hermes_cli import kanban_db as kb
@@ -156,7 +156,7 @@ class TestOrchestratorAndRepos(unittest.TestCase):
         from factonio.orchestrator import (
             design_dir_path,
             spawn_design_card,
-            spawn_implementation_card,
+            spawn_build_card,
             spawn_verification_pair,
             start_workstream,
         )
@@ -226,7 +226,7 @@ class TestOrchestratorAndRepos(unittest.TestCase):
             ddir = design_dir_path(tenant)
             (ddir / "DESIGN.md").write_text("# Approved Design\n", encoding="utf-8")
 
-            impl = spawn_implementation_card(
+            impl = spawn_build_card(
                 "acme/uiapp",
                 tenant,
                 "Implement refreshed dashboard",
@@ -245,8 +245,8 @@ class TestOrchestratorAndRepos(unittest.TestCase):
             with connect_closing() as conn:
                 des_task = kb.get_task(conn, cd_res["task_id"])
                 imp_task = kb.get_task(conn, impl["task_id"])
-                diff_task = kb.get_task(conn, ver["verify_diff_task_id"])
-                bb_task = kb.get_task(conn, ver["verify_blackbox_task_id"])
+                diff_task = kb.get_task(conn, ver["verify_code_task_id"])
+                bb_task = kb.get_task(conn, ver["verify_behavior_task_id"])
 
             assert des_task and imp_task and diff_task and bb_task
             self.assertTrue(des_task.goal_mode)
@@ -337,8 +337,8 @@ class TestAcceptanceIsolation(unittest.TestCase):
 
         lanes = (ver.get("panel") or {}).get("lanes") or [ver]
         with connect_closing() as conn:
-            diffs = [kb.get_task(conn, lane["verify_diff_task_id"]).body or "" for lane in lanes]
-            bbs = [kb.get_task(conn, lane["verify_blackbox_task_id"]).body or "" for lane in lanes]
+            diffs = [kb.get_task(conn, lane["verify_code_task_id"]).body or "" for lane in lanes]
+            bbs = [kb.get_task(conn, lane["verify_behavior_task_id"]).body or "" for lane in lanes]
         return diffs, bbs
 
     def _repo(self, home: Path) -> Path:
@@ -473,13 +473,13 @@ class TestAcceptanceIsolation(unittest.TestCase):
     def test_implementation_cards_keep_spec_md_when_acceptance_exists(self):
         from hermes_cli import kanban_db as kb
         from hermes_cli.kanban_db_connect import connect_closing
-        from factonio.orchestrator import acceptance_file_path, spawn_implementation_card, spec_file_path
+        from factonio.orchestrator import acceptance_file_path, spawn_build_card, spec_file_path
 
         with isolated_hermes_home() as home:
             self._repo(home)
             tenant = "acme-acc-i5"
             acceptance_file_path(tenant).write_text("## Goals\n- x\n", encoding="utf-8")
-            impl = spawn_implementation_card("acme/acc", tenant, "Unit", "Body", session_id="s")
+            impl = spawn_build_card("acme/acc", tenant, "Unit", "Body", session_id="s")
             with connect_closing() as conn:
                 body = kb.get_task(conn, impl["task_id"]).body or ""
             self.assertIn(f"- Specification: `{spec_file_path(tenant)}`", body)
@@ -535,14 +535,14 @@ class TestRepoUpdate(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             self._register(home)
-            res = update_repo("acme/sample", merge_policy=" ASK ", max_fix_rounds=5)
+            res = update_repo("acme/sample", merge_policy=" ASK ", max_retries=5)
             self.assertTrue(res["ok"])
-            self.assertEqual(res["updated_fields"], ["max_fix_rounds", "merge_policy"])
+            self.assertEqual(res["updated_fields"], ["max_retries", "merge_policy"])
             self.assertEqual(res["repo"]["merge_policy"], "ask")
-            self.assertEqual(res["repo"]["max_fix_rounds"], 5)
+            self.assertEqual(res["repo"]["max_retries"], 5)
             stored = self._store(home)["acme-sample"]
             self.assertEqual(stored["merge_policy"], "ask")
-            self.assertEqual(stored["max_fix_rounds"], 5)
+            self.assertEqual(stored["max_retries"], 5)
             self.assertEqual(stored["default_branch"], "main")
 
             res2 = update_repo("acme-sample", default_branch="develop", design_provider="Hermes", design_approval="auto")
@@ -570,12 +570,12 @@ class TestRepoUpdate(unittest.TestCase):
                 {"merge_policy": None},
                 {"merge_policy": ""},
                 {"merge_policy": "always"},
-                {"max_fix_rounds": True},
-                {"max_fix_rounds": 2.0},
-                {"max_fix_rounds": None},
-                {"max_fix_rounds": "3"},
-                {"max_fix_rounds": 0},
-                {"max_fix_rounds": -1},
+                {"max_retries": True},
+                {"max_retries": 2.0},
+                {"max_retries": None},
+                {"max_retries": "3"},
+                {"max_retries": 0},
+                {"max_retries": -1},
                 {"default_branch": None},
                 {"default_branch": "   "},
                 {"default_branch": "-main"},
@@ -586,7 +586,7 @@ class TestRepoUpdate(unittest.TestCase):
                 {"design_provider": 3},
                 {"design_approval": "never"},
                 # Valid field + invalid field: nothing must be written.
-                {"merge_policy": "ask", "max_fix_rounds": 0},
+                {"merge_policy": "ask", "max_retries": 0},
             ]
             for kwargs in bad_cases:
                 with self.subTest(kwargs=kwargs):
@@ -624,11 +624,11 @@ class TestRepoUpdate(unittest.TestCase):
             self.assertFalse((home / "plugin-data" / "factonio" / "repos.json").exists())
             original = list_repos()["acme-legacy"]
 
-            res = update_repo("acme/legacy", max_fix_rounds=7, design_provider="inherit")
-            self.assertEqual(res["updated_fields"], ["design_provider", "max_fix_rounds"])
+            res = update_repo("acme/legacy", max_retries=7, design_provider="inherit")
+            self.assertEqual(res["updated_fields"], ["design_provider", "max_retries"])
             stored = self._store(home)["acme-legacy"]
-            expected = {k: v for k, v in original.items() if k != "design_provider"}
-            expected["max_fix_rounds"] = 7
+            expected = {k: v for k, v in original.items() if k not in ("design_provider", "max_fix_rounds")}
+            expected["max_retries"] = 7
             self.assertEqual(stored, expected)
             self.assertEqual(stored["required_checks"], ["ci", "lint"])
             self.assertEqual(stored["models"], {"implement": {"provider": "anthropic", "model": "claude-x"}})
@@ -664,7 +664,7 @@ class TestRepoUpdate(unittest.TestCase):
             update_repo(
                 "acme/sample",
                 merge_policy="ask",
-                max_fix_rounds=6,
+                max_retries=6,
                 default_branch="develop",
                 design_provider="off",
                 design_approval="auto",
@@ -677,7 +677,7 @@ class TestRepoUpdate(unittest.TestCase):
             res = self._register(home)
             r = res["repo"]
             self.assertEqual(r["merge_policy"], "ask")
-            self.assertEqual(r["max_fix_rounds"], 6)
+            self.assertEqual(r["max_retries"], 6)
             self.assertEqual(r["default_branch"], "develop")
             self.assertEqual(r["design_provider"], "off")
             self.assertEqual(r["design_approval"], "auto")
@@ -687,13 +687,13 @@ class TestRepoUpdate(unittest.TestCase):
             res = self._register(
                 home,
                 merge_policy="auto",
-                max_fix_rounds=2,
+                max_retries=2,
                 default_branch="release",
                 design_provider="inherit",
                 design_approval="ask",
             )
             r = res["repo"]
-            self.assertEqual((r["merge_policy"], r["max_fix_rounds"], r["default_branch"]), ("auto", 2, "release"))
+            self.assertEqual((r["merge_policy"], r["max_retries"], r["default_branch"]), ("auto", 2, "release"))
             self.assertNotIn("design_provider", r)
             self.assertEqual(r["design_approval"], "ask")
 
@@ -701,8 +701,8 @@ class TestRepoUpdate(unittest.TestCase):
         with isolated_hermes_home() as home:
             for kwargs in (
                 {"merge_policy": "always"},
-                {"max_fix_rounds": 0},
-                {"max_fix_rounds": True},
+                {"max_retries": 0},
+                {"max_retries": True},
                 {"default_branch": "bad branch"},
                 {"design_provider": "nope"},
                 {"design_approval": "never"},
@@ -717,7 +717,7 @@ class TestRepoUpdate(unittest.TestCase):
             self.assertEqual(r["design_provider"], "hermes")
             self.assertNotIn("design_approval", r)
             self.assertEqual(r["merge_policy"], "ask")
-            self.assertEqual(r["max_fix_rounds"], 3)
+            self.assertEqual(r["max_retries"], 3)
 
 
 def _mp_update_worker(barrier, kwargs, queue):
@@ -764,7 +764,7 @@ class TestRepoStoreConcurrency(unittest.TestCase):
 
             jobs = [
                 ("acme/sample", {"merge_policy": "auto"}),
-                ("acme/sample", {"max_fix_rounds": 7}),
+                ("acme/sample", {"max_retries": 7}),
                 ("acme/other", {"default_branch": "develop"}),
                 ("acme/other", {"design_provider": "hermes"}),
             ]
@@ -790,11 +790,11 @@ class TestRepoStoreConcurrency(unittest.TestCase):
                 self.assertTrue(res["ok"])
             store = json.loads(self._store_path(home).read_text(encoding="utf-8"))
             self.assertEqual(store["acme-sample"]["merge_policy"], "auto")
-            self.assertEqual(store["acme-sample"]["max_fix_rounds"], 7)
+            self.assertEqual(store["acme-sample"]["max_retries"], 7)
             self.assertEqual(store["acme-other"]["default_branch"], "develop")
             self.assertEqual(store["acme-other"]["design_provider"], "hermes")
             self.assertEqual(store["acme-other"]["merge_policy"], "ask")
-            self.assertEqual(store["acme-other"]["max_fix_rounds"], 3)
+            self.assertEqual(store["acme-other"]["max_retries"], 3)
             leftovers = [p.name for p in self._store_path(home).parent.glob("*.tmp")]
             self.assertEqual(leftovers, [])
 
@@ -816,7 +816,7 @@ class TestRepoStoreConcurrency(unittest.TestCase):
                 queue = ctx.Queue()
                 procs = [
                     ctx.Process(target=_mp_update_worker, args=(barrier, {"merge_policy": "auto"}, queue)),
-                    ctx.Process(target=_mp_update_worker, args=(barrier, {"max_fix_rounds": 9}, queue)),
+                    ctx.Process(target=_mp_update_worker, args=(barrier, {"max_retries": 9}, queue)),
                 ]
                 with warnings.catch_warnings():
                     warnings.simplefilter("ignore", DeprecationWarning)
@@ -831,7 +831,7 @@ class TestRepoStoreConcurrency(unittest.TestCase):
                 raw = self._store_path(home).read_text(encoding="utf-8")
                 store = json.loads(raw)  # must be well-formed JSON
                 self.assertEqual(store["acme-sample"]["merge_policy"], "auto")
-                self.assertEqual(store["acme-sample"]["max_fix_rounds"], 9)
+                self.assertEqual(store["acme-sample"]["max_retries"], 9)
                 repo = get_repo("acme/sample")
                 self.assertIsNotNone(repo)
                 leftovers = [p.name for p in self._store_path(home).parent.glob("*.tmp")]
@@ -903,7 +903,7 @@ class TestDesignProviderResolution(unittest.TestCase):
             store.write_text(json.dumps(data), encoding="utf-8")
             with mock.patch("factonio.config.detect_claude_design_support") as probe:
                 d = resolve_design_provider(repo_slug="acme-sample")
-                update_repo("acme/sample", max_fix_rounds=4)
+                update_repo("acme/sample", max_retries=4)
             probe.assert_not_called()
             self.assertEqual((d["configured"], d["effective"]), ("auto", "hermes"))
             with self.assertRaises(ValueError):

@@ -31,7 +31,7 @@ except ImportError:  # non-POSIX: fall back to the in-process lock plus retry
 from ..config import PLUGIN_ID, get_root_hermes_home_path
 from ..vocabulary import contains_holdout_reference, trail_phase_filter_values
 
-SCHEMA_VERSION = "2"
+SCHEMA_VERSION = "3"
 DEFAULT_LIMIT = 100
 MAX_LIMIT = 1000
 
@@ -108,12 +108,12 @@ SNAPSHOT_INT_COLUMNS = (
     "cards_done",
     "cards_active",
     "cards_blocked",
-    "diff_pass",
-    "diff_reject",
-    "diff_inconclusive",
-    "blackbox_pass",
-    "blackbox_reject",
-    "blackbox_inconclusive",
+    "code_pass",
+    "code_reject",
+    "code_inconclusive",
+    "behavior_pass",
+    "behavior_reject",
+    "behavior_inconclusive",
     "escape_count",
     "verified_total",
     "rework_cards",
@@ -126,16 +126,16 @@ SNAPSHOT_INT_COLUMNS = (
     "trail_decisions_total",
 )
 SNAPSHOT_REAL_COLUMNS = (
-    "diff_pass_rate",
-    "blackbox_pass_rate",
+    "code_pass_rate",
+    "behavior_pass_rate",
     "first_pass_rate",
     "escape_rate",
-    "avg_runs_per_implement_card",
+    "avg_runs_per_build_card",
     "median_define_s",
     "median_design_s",
-    "median_implement_s",
-    "median_verify_diff_s",
-    "median_verify_blackbox_s",
+    "median_build_s",
+    "median_verify_code_s",
+    "median_verify_behavior_s",
 )
 # Physical column order of `metric_snapshots` (and the key order of returned snapshot rows).
 SNAPSHOT_COLUMNS = (
@@ -150,25 +150,25 @@ SNAPSHOT_COLUMNS = (
     "cards_done",
     "cards_active",
     "cards_blocked",
-    "diff_pass",
-    "diff_reject",
-    "diff_inconclusive",
-    "diff_pass_rate",
-    "blackbox_pass",
-    "blackbox_reject",
-    "blackbox_inconclusive",
-    "blackbox_pass_rate",
+    "code_pass",
+    "code_reject",
+    "code_inconclusive",
+    "code_pass_rate",
+    "behavior_pass",
+    "behavior_reject",
+    "behavior_inconclusive",
+    "behavior_pass_rate",
     "first_pass_rate",
     "escape_count",
     "verified_total",
     "escape_rate",
     "rework_cards",
-    "avg_runs_per_implement_card",
+    "avg_runs_per_build_card",
     "median_define_s",
     "median_design_s",
-    "median_implement_s",
-    "median_verify_diff_s",
-    "median_verify_blackbox_s",
+    "median_build_s",
+    "median_verify_code_s",
+    "median_verify_behavior_s",
     "panels_total",
     "panels_pass",
     "panels_reject",
@@ -178,6 +178,22 @@ SNAPSHOT_COLUMNS = (
     "trail_decisions_total",
     "payload_json",
 )
+# Schema-v2 `metric_snapshots` column -> its canonical schema-v3 name (renamed in place by `_migrate`; projected on
+# read-only queries of a store that has not been migrated yet).
+SNAPSHOT_LEGACY_COLUMNS: dict[str, str] = {
+    "diff_pass": "code_pass",
+    "diff_reject": "code_reject",
+    "diff_inconclusive": "code_inconclusive",
+    "diff_pass_rate": "code_pass_rate",
+    "blackbox_pass": "behavior_pass",
+    "blackbox_reject": "behavior_reject",
+    "blackbox_inconclusive": "behavior_inconclusive",
+    "blackbox_pass_rate": "behavior_pass_rate",
+    "avg_runs_per_implement_card": "avg_runs_per_build_card",
+    "median_implement_s": "median_build_s",
+    "median_verify_diff_s": "median_verify_code_s",
+    "median_verify_blackbox_s": "median_verify_behavior_s",
+}
 SNAPSHOT_KPI_COLUMNS = tuple(c for c in SNAPSHOT_COLUMNS if c in SNAPSHOT_INT_COLUMNS or c in SNAPSHOT_REAL_COLUMNS)
 
 
@@ -199,7 +215,7 @@ def _snapshot_column_ddl(name: str) -> str:
     return f"{name} REAL NULL"
 
 
-# Applied in one transaction by the v1 -> v2 migration; every statement is idempotent.
+# Applied in one transaction by the v1 -> v3 migration; every statement is idempotent.
 MIGRATION_V2_STATEMENTS = (
     "CREATE TABLE IF NOT EXISTS metric_snapshots (\n    "
     + ",\n    ".join(_snapshot_column_ddl(c) for c in SNAPSHOT_COLUMNS)
@@ -392,8 +408,18 @@ def _schema_version(conn: sqlite3.Connection) -> int:
         return 0
 
 
+def _rename_legacy_snapshot_columns(conn: sqlite3.Connection) -> None:
+    present = {str(row[1]) for row in conn.execute("PRAGMA table_info(metric_snapshots)")}
+    for legacy, canonical in SNAPSHOT_LEGACY_COLUMNS.items():
+        if legacy in present and canonical not in present:
+            conn.execute(f"ALTER TABLE metric_snapshots RENAME COLUMN {legacy} TO {canonical}")
+
+
 def _migrate(conn: sqlite3.Connection) -> None:
-    """Bring the store up to `SCHEMA_VERSION` (v1 -> v2) atomically; never downgrade a newer store."""
+    """Bring the store up to `SCHEMA_VERSION` (v1 -> v2 -> v3) atomically; never downgrade a newer store.
+
+    v3 renames the schema-v2 `metric_snapshots` KPI columns to their canonical names in place (rows, indexes and the
+    append-only triggers are preserved)."""
     target = int(SCHEMA_VERSION)
     if _schema_version(conn) >= target:
         return
@@ -403,6 +429,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
         if _schema_version(conn) < target:
             for stmt in MIGRATION_V2_STATEMENTS:
                 conn.execute(stmt)
+            _rename_legacy_snapshot_columns(conn)
             conn.execute(
                 """
                 INSERT INTO schema_meta(key, value, updated_at) VALUES ('schema_version', ?, ?)

@@ -48,7 +48,7 @@ from factonio import formal_verification as fv
 TOOL = PLUGIN_ROOT / "tools" / "formal_trace_check.py"
 FORMAL = PLUGIN_ROOT / ".factonio" / "formal"
 PANEL_CONFIG_REL = ".factonio/formal/panel_consensus_trace.json"
-PANEL_SYNC_COMMIT = "6620eb69aee861eb6e7dee9d4c54be6634e4c6f0"
+PANEL_SYNC_COMMIT = "cbd49403df01c49b549dc41fcaecff9ec69aee75"
 FAST_PATH_CONFIG_REL = ".factonio/formal/fast_path_trace.json"
 FAST_PATH_SYNC_COMMIT = "c99022fff97958e2cbb5fd5e51fd870a9931e7ef"
 HAS_NPX = shutil.which("npx") is not None
@@ -1044,8 +1044,8 @@ class TestSpawnVerificationFastPath(unittest.TestCase):
             _register(home)
         kwargs.setdefault("pr_gate_fn", lambda repo, pr, **kw: {"ok": True, "head_sha": SHA, "base_branch": "main"})
         res = spawn_verification_pair("acme/svc", "t-fast", pr, head_sha=SHA, **kwargs)
-        bb_id = res["verify_blackbox_task_id"]
-        return res, _get_task(res["verify_diff_task_id"]), _get_task(bb_id) if bb_id else None
+        bb_id = res["verify_behavior_task_id"]
+        return res, _get_task(res["verify_code_task_id"]), _get_task(bb_id) if bb_id else None
 
     def test_default_is_byte_identical_full_verification(self):
         with isolated_hermes_home() as home:

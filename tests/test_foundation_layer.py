@@ -29,7 +29,7 @@ class TestVocabulary(unittest.TestCase):
 
         self.assertEqual(
             TRAIL_PHASES,
-            ("define", "design", "implement", "verify", "publish", "gate", "merge", "intake", "harness", "eval",
+            ("define", "design", "build", "verify", "publish", "gate", "merge", "intake", "harness", "eval",
              "escape", "watchdog", "retro"),
         )
         self.assertEqual(len(set(TRAIL_PHASES)), 13)
@@ -459,7 +459,7 @@ class TestVerificationExtract(unittest.TestCase):
             "- Verification panel: `vp_ab12` (rigor=`high`, vendor=`openai`, model=`gpt-5`)\n"
         )
         task = {"title": "[verify:diff] o/r@feat/x", "skills": json.dumps(["factonio:verify-diff"]), "body": body}
-        self.assertEqual(classify_phase(task), "verify-diff")
+        self.assertEqual(classify_phase(task), "verify-code")
         self.assertEqual(parse_panel_tag(body), {"panel_id": "vp_ab12", "rigor": "high", "vendor": "openai", "model": "gpt-5"})
         pr, local = card_targets(task, [])
         self.assertIsNone(pr)
@@ -500,9 +500,9 @@ class TestVerificationExtract(unittest.TestCase):
             conn.commit()
             conn.close()
             result = compute_metrics(db, range_key="all", trail_db=home / "trail.db", now=now)
-        self.assertEqual(result["phases"]["implement"]["count"], n)
+        self.assertEqual(result["phases"]["build"]["count"], n)
         self.assertEqual(result["rework"]["cards_with_rework"], 1)
-        self.assertEqual(result["rework"]["avg_runs_per_implement_card"], round((n + 1) / n, 2))
+        self.assertEqual(result["rework"]["avg_runs_per_build_card"], round((n + 1) / n, 2))
 
 
 def _seed_board(db_path: Path, now: float, count: int) -> None:
@@ -567,7 +567,7 @@ class TestWatchdogBatchedQueries(unittest.TestCase):
         self.assertEqual(len(big_findings), 40)
         kinds = {f["task_id"]: f["kind"] for f in big_findings}
         self.assertEqual(kinds["t_0000"], "dead_worker")
-        self.assertEqual(kinds["t_0001"], "fix_cap_reached")
+        self.assertEqual(kinds["t_0001"], "retry_cap_reached")
         self.assertEqual({f["run_id"] is not None for f in big_findings}, {True})
 
     def test_batched_comments_keep_newest_first_window(self):

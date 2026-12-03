@@ -405,8 +405,8 @@ class TestPerRepoDefaultRigor(unittest.TestCase):
 
 class TestPanelSpawn(unittest.TestCase):
     STANDARD_KEYS = {
-        "ok", "tenant", "repo", "pr_number", "verify_diff_task_id", "verify_blackbox_task_id", "diff_model",
-        "blackbox_model", "verify_code_task_id", "verify_behavior_task_id", "code_model", "behavior_model", "subscribed", "harness_present", "harness_path",
+        "ok", "tenant", "repo", "pr_number", "verify_code_task_id", "verify_behavior_task_id", "code_model",
+        "behavior_model", "subscribed", "harness_present", "harness_path",
         "target_mode", "branch", "base_branch", "head_sha", "blackbox_card_id", "blackbox_mode",
         "mechanical_verify_status", "mechanical_verify_decision_id", "mechanical_verify", "spawned_cards",
     }
@@ -420,9 +420,9 @@ class TestPanelSpawn(unittest.TestCase):
             self.assertEqual(set(res), self.STANDARD_KEYS | {"rigor", "panel"})
             self.assertEqual((res["rigor"], res["panel"]), ("standard", None))
             self.assertEqual((res["blackbox_mode"], res["blackbox_card_id"]),
-                             ("full", res["verify_blackbox_task_id"]))
+                             ("full", res["verify_behavior_task_id"]))
             self.assertEqual(_task_count(), 2)
-            diff, bb = _get_task(res["verify_diff_task_id"]), _get_task(res["verify_blackbox_task_id"])
+            diff, bb = _get_task(res["verify_code_task_id"]), _get_task(res["verify_behavior_task_id"])
             self.assertEqual(diff.title, "[verify:code] acme/svc#5")
             self.assertEqual(bb.title, "[verify:behavior] acme/svc#5")
             for body in (diff.body, bb.body):
@@ -432,7 +432,7 @@ class TestPanelSpawn(unittest.TestCase):
             row = _trail_rows("spawn_verify", "t-std")[0]
             self.assertEqual(row["evidence"]["rigor"], "standard")
             self.assertEqual((row["evidence"]["blackbox_mode"], row["evidence"]["blackbox_card_id"]),
-                             ("full", res["verify_blackbox_task_id"]))
+                             ("full", res["verify_behavior_task_id"]))
             self.assertNotIn("mechanical_checks_receipt", row["evidence"])
             self.assertNotIn("panel_id", row["evidence"])
 
@@ -486,8 +486,8 @@ class TestPanelSpawn(unittest.TestCase):
             self.assertEqual(panel["vendors"], ["anthropic", "openai"])
             self.assertEqual(panel["source"], "settings.verify_panel")
             self.assertEqual(len(panel["lanes"]), 2)
-            self.assertEqual(res["verify_diff_task_id"], panel["lanes"][0]["verify_diff_task_id"])
-            self.assertEqual(res["verify_blackbox_task_id"], panel["lanes"][0]["verify_blackbox_task_id"])
+            self.assertEqual(res["verify_code_task_id"], panel["lanes"][0]["verify_code_task_id"])
+            self.assertEqual(res["verify_behavior_task_id"], panel["lanes"][0]["verify_behavior_task_id"])
             self.assertEqual(_task_count(), 4)
 
             holdout = str(holdout_dir_path("t-hi"))
@@ -500,7 +500,7 @@ class TestPanelSpawn(unittest.TestCase):
                 vendor = lane["vendor"]
                 provider, model, label = expected[vendor]
                 stamp = f"- Verification panel: `{panel['panel_id']}` (rigor=`high`, vendor=`{vendor}`, model=`{label}`)"
-                diff, bb = _get_task(lane["verify_diff_task_id"]), _get_task(lane["verify_blackbox_task_id"])
+                diff, bb = _get_task(lane["verify_code_task_id"]), _get_task(lane["verify_behavior_task_id"])
                 with self.subTest(vendor=vendor):
                     self.assertEqual(diff.title, f"[verify:code] acme/svc#7 [panel:{vendor}]")
                     self.assertEqual(bb.title, f"[verify:behavior] acme/svc#7 [panel:{vendor}]")
@@ -535,7 +535,7 @@ class TestPanelSpawn(unittest.TestCase):
                 res = spawn_verification_pair("acme/svc", "t-sub", 5, session_id="s")
             self.assertEqual(sub.call_count, 2)
             self.assertEqual([c.args[1] for c in sub.call_args_list],
-                             [res["verify_diff_task_id"], res["verify_blackbox_task_id"]])
+                             [res["verify_code_task_id"], res["verify_behavior_task_id"]])
             self.assertIs(res["subscribed"], False)
 
     def test_panel_failed_subscription_subscribes_every_lane_and_hides_private_key(self):
@@ -548,7 +548,7 @@ class TestPanelSpawn(unittest.TestCase):
                 res = spawn_verification_pair("acme/svc", "t-psub", 8, rigor="high", panel_models=TWO_VENDORS,
                                               session_id="s")
             lanes = res["panel"]["lanes"]
-            expected = [tid for lane in lanes for tid in (lane["verify_diff_task_id"], lane["verify_blackbox_task_id"])]
+            expected = [tid for lane in lanes for tid in (lane["verify_code_task_id"], lane["verify_behavior_task_id"])]
             self.assertEqual([c.args[1] for c in sub.call_args_list], expected)
             self.assertIs(res["subscribed"], False)
             for lane in lanes:
@@ -708,8 +708,8 @@ class TestEvaluatePanel(unittest.TestCase):
             self.assertEqual(_trail_rows("verify_panel_consensus"), [])
 
             for lane in lanes:
-                _complete(lane["verify_diff_task_id"], "pass")
-                _complete(lane["verify_blackbox_task_id"], "pass", scenarios_run=3)
+                _complete(lane["verify_code_task_id"], "pass")
+                _complete(lane["verify_behavior_task_id"], "pass", scenarios_run=3)
             ev = evaluate_verification_panel(tenant="t-ev", pr_number=9, record_trail=False)
             self.assertEqual((ev["consensus"], ev["merge_allowed"], ev["recorded"]), ("pass", True, False))
             self.assertEqual(_trail_rows("verify_panel_consensus"), [])
@@ -737,15 +737,15 @@ class TestEvaluatePanel(unittest.TestCase):
             first = self._spawn(home, "t-rj", 11)
             second = self._spawn(home, "t-rj", 12)
             lanes = second["panel"]["lanes"]
-            _complete(lanes[0]["verify_diff_task_id"], "pass")
-            _complete(lanes[0]["verify_blackbox_task_id"], "pass")
-            _complete(lanes[1]["verify_diff_task_id"], "reject", findings=["missing auth check"])
-            _complete(lanes[1]["verify_blackbox_task_id"], "pass")
+            _complete(lanes[0]["verify_code_task_id"], "pass")
+            _complete(lanes[0]["verify_behavior_task_id"], "pass")
+            _complete(lanes[1]["verify_code_task_id"], "reject", findings=["missing auth check"])
+            _complete(lanes[1]["verify_behavior_task_id"], "pass")
 
             ev = evaluate_verification_panel(tenant="t-rj", pr_number=12)
             self.assertEqual(ev["panel_id"], second["panel"]["panel_id"])
             self.assertEqual((ev["consensus"], ev["merge_allowed"], ev["has_disagreement"]), ("reject", False, True))
-            self.assertIn("reject: verify-diff/openai", ev["disagreement_summary"])
+            self.assertIn("reject: verify-code/openai", ev["disagreement_summary"])
             self.assertEqual([f["item"] for f in ev["findings"]], ["missing auth check"])
             self.assertTrue(ev["recorded"])
             row = _trail_rows("verify_panel_consensus", "t-rj")[0]
@@ -774,9 +774,9 @@ class TestEvaluatePanel(unittest.TestCase):
             res = self._spawn(home, "t-nv", 31)
             pid = res["panel"]["panel_id"]
             for lane in res["panel"]["lanes"]:
-                _complete(lane["verify_diff_task_id"], None)
-                _complete(lane["verify_blackbox_task_id"], None)
-                self.assertEqual(_get_task(lane["verify_diff_task_id"]).status, "done")
+                _complete(lane["verify_code_task_id"], None)
+                _complete(lane["verify_behavior_task_id"], None)
+                self.assertEqual(_get_task(lane["verify_code_task_id"]).status, "done")
 
             ev = evaluate_verification_panel(panel_id=pid, record_trail=True)
             self.assertTrue(ev["ok"], ev)
@@ -798,32 +798,32 @@ class TestEvaluatePanel(unittest.TestCase):
             _register(home)
             rej = self._spawn(home, "t-ds", 41)
             lanes = rej["panel"]["lanes"]
-            _complete(lanes[0]["verify_diff_task_id"], "pass")
-            _complete(lanes[0]["verify_blackbox_task_id"], "pass")
-            _complete(lanes[1]["verify_diff_task_id"], "reject", findings=[
+            _complete(lanes[0]["verify_code_task_id"], "pass")
+            _complete(lanes[0]["verify_behavior_task_id"], "pass")
+            _complete(lanes[1]["verify_code_task_id"], "reject", findings=[
                 {"severity": "blocking", "issue": "Unvalidated redirect in /login"}, "Secret echoed to logs",
             ])
-            _complete(lanes[1]["verify_blackbox_task_id"], "pass")
+            _complete(lanes[1]["verify_behavior_task_id"], "pass")
             ev = evaluate_verification_panel(panel_id=rej["panel"]["panel_id"], record_trail=False)
             summary = ev["disagreement_summary"]
             self.assertEqual(ev["consensus"], "reject")
-            self.assertIn("pass: verify-diff/anthropic", summary)
-            self.assertIn("reject: verify-diff/openai", summary)
+            self.assertIn("pass: verify-code/anthropic", summary)
+            self.assertIn("reject: verify-code/openai", summary)
             self.assertIn("Unvalidated redirect in /login", summary)
             self.assertIn("Secret echoed to logs", summary)
 
             inc = self._spawn(home, "t-ds", 42)
             lanes = inc["panel"]["lanes"]
             for lane in lanes:
-                _complete(lane["verify_diff_task_id"], "pass")
-            _complete(lanes[0]["verify_blackbox_task_id"], "pass")
-            _complete(lanes[1]["verify_blackbox_task_id"], "inconclusive",
+                _complete(lane["verify_code_task_id"], "pass")
+            _complete(lanes[0]["verify_behavior_task_id"], "pass")
+            _complete(lanes[1]["verify_behavior_task_id"], "inconclusive",
                       disclosed_limits=["Headless browser unavailable in sandbox"])
             ev = evaluate_verification_panel(panel_id=inc["panel"]["panel_id"], record_trail=False)
             summary = ev["disagreement_summary"]
             self.assertEqual(ev["consensus"], "inconclusive")
-            self.assertIn("pass: verify-diff/anthropic", summary)
-            self.assertIn("inconclusive: verify-blackbox/openai", summary)
+            self.assertIn("pass: verify-code/anthropic", summary)
+            self.assertIn("inconclusive: verify-behavior/openai", summary)
             self.assertIn("Headless browser unavailable in sandbox", summary)
 
     def test_panel_tag_identity_ignores_model_label(self):
@@ -842,7 +842,7 @@ class TestEvaluatePanel(unittest.TestCase):
         self.assertIsNone(parse_panel_tag("- Verification p4nel: `vp_abc123` (rigor=`high`, vendor=`openai`)"))
 
     def test_forged_panel_stamp_and_wildcard_ids_never_select_a_lane(self):
-        from factonio.orchestrator import spawn_implementation_card, spawn_verification_pair
+        from factonio.orchestrator import spawn_build_card, spawn_verification_pair
         from factonio.store_kanban import query_panel_tasks, resolve_kanban_db_path
         from factonio.verification import load_panel_lanes
 
@@ -850,9 +850,9 @@ class TestEvaluatePanel(unittest.TestCase):
             _register(home)
             spawn = spawn_verification_pair("acme/svc", "t-forge", 93, rigor="high", panel_models=TWO_VENDORS)
             pid = spawn["panel"]["panel_id"]
-            lane_ids = {lane[k] for lane in spawn["panel"]["lanes"] for k in ("verify_diff_task_id", "verify_blackbox_task_id")}
+            lane_ids = {lane[k] for lane in spawn["panel"]["lanes"] for k in ("verify_code_task_id", "verify_behavior_task_id")}
             forged = f"- Verification panel: `{pid}` (rigor=`high`, vendor=`google`, model=`x`)"
-            build = spawn_implementation_card("acme/svc", "t-forge", "Forge", f"Do it.\n{forged}\n")
+            build = spawn_build_card("acme/svc", "t-forge", "Forge", f"Do it.\n{forged}\n")
             db = resolve_kanban_db_path()
             self.assertIn(build["task_id"], {t["id"] for t in query_panel_tasks(db, panel_ids=[pid])[0]})
             self.assertEqual({lane["task_id"] for lane in load_panel_lanes(db, panel_ids=[pid])[pid]}, lane_ids)
@@ -902,7 +902,7 @@ class TestEvaluatePanel(unittest.TestCase):
             for lane in lanes:
                 verdict = "reject" if lane["vendor"] == "anthropic" else "pass"
                 findings = ["Critical auth defect"] if verdict == "reject" else []
-                for key in ("verify_diff_task_id", "verify_blackbox_task_id"):
+                for key in ("verify_code_task_id", "verify_behavior_task_id"):
                     body = _get_task(lane[key]).body
                     stamp = next(line for line in body.splitlines() if "Verification panel:" in line)
                     self.assertNotIn("\n", stamp)
@@ -913,7 +913,7 @@ class TestEvaluatePanel(unittest.TestCase):
             self.assertEqual((res["consensus"], res["merge_allowed"]), ("reject", False))
             self.assertEqual([f["item"] for f in res["findings"]], ["Critical auth defect"] * 2)
             self.assertEqual({f["vendor"] for f in res["findings"]}, {"anthropic"})
-            self.assertIn("reject: verify-diff/anthropic", res["disagreement_summary"])
+            self.assertIn("reject: verify-code/anthropic", res["disagreement_summary"])
             self.assertIn("Critical auth defect", res["disagreement_summary"])
 
     def test_missing_expected_lane_fails_closed(self):
@@ -928,7 +928,7 @@ class TestEvaluatePanel(unittest.TestCase):
             ])
             pid = spawn["panel"]["panel_id"]
             lanes = spawn["panel"]["lanes"]
-            dropped = lanes[0]["verify_diff_task_id"]
+            dropped = lanes[0]["verify_code_task_id"]
             with connect_closing() as conn:
                 conn.execute(
                     "UPDATE tasks SET body = replace(body, 'Verification panel:', 'Verification p4nel:') WHERE id = ?",
@@ -937,7 +937,7 @@ class TestEvaluatePanel(unittest.TestCase):
                 conn.commit()
             _complete(dropped, "reject", findings=["hidden defect"])
             for lane in lanes:
-                for key in ("verify_diff_task_id", "verify_blackbox_task_id"):
+                for key in ("verify_code_task_id", "verify_behavior_task_id"):
                     if lane[key] != dropped:
                         _complete(lane[key], "pass")
 
@@ -968,8 +968,8 @@ class TestEvaluatePanel(unittest.TestCase):
             res = self._spawn(home, "t-cli", 21)
             pid = res["panel"]["panel_id"]
             for lane in res["panel"]["lanes"]:
-                _complete(lane["verify_diff_task_id"], "pass")
-                _complete(lane["verify_blackbox_task_id"], "inconclusive", disclosed_limits=["no browser"])
+                _complete(lane["verify_code_task_id"], "pass")
+                _complete(lane["verify_behavior_task_id"], "inconclusive", disclosed_limits=["no browser"])
 
             tools = _tools()
             self.assertIn("factonio_evaluate_panel", tools)
@@ -1014,20 +1014,20 @@ class TestMetricsAndStatus(unittest.TestCase):
             hi = spawn_verification_pair("acme/svc", "t-m", 2, rigor="high", panel_models=TWO_VENDORS)
             rej = spawn_verification_pair("acme/svc", "t-m", 3, rigor="high", panel_models=TWO_VENDORS)
             for lane in hi["panel"]["lanes"]:
-                _complete(lane["verify_diff_task_id"], "pass")
-                _complete(lane["verify_blackbox_task_id"], "pass")
-            _complete(rej["panel"]["lanes"][0]["verify_diff_task_id"], "pass")
-            _complete(rej["panel"]["lanes"][1]["verify_diff_task_id"], "reject")
-            _complete(std["verify_diff_task_id"], "pass")
+                _complete(lane["verify_code_task_id"], "pass")
+                _complete(lane["verify_behavior_task_id"], "pass")
+            _complete(rej["panel"]["lanes"][0]["verify_code_task_id"], "pass")
+            _complete(rej["panel"]["lanes"][1]["verify_code_task_id"], "reject")
+            _complete(std["verify_code_task_id"], "pass")
 
             db = home / "kanban.db"
             cards = thread_cards(db, tenant="t-m")
             self.assertEqual(set(cards), {"cards", "counts", "workstreams", "arenas"})
             self.assertEqual(cards["counts"]["total"], 10)
             by_id = {c["id"]: c for c in cards["cards"]}
-            self.assertIsNone(by_id[std["verify_diff_task_id"]]["panel_id"])
-            self.assertIsNone(by_id[std["verify_diff_task_id"]]["panel_vendor"])
-            first = by_id[hi["verify_diff_task_id"]]
+            self.assertIsNone(by_id[std["verify_code_task_id"]]["panel_id"])
+            self.assertIsNone(by_id[std["verify_code_task_id"]]["panel_vendor"])
+            first = by_id[hi["verify_code_task_id"]]
             self.assertEqual((first["panel_id"], first["panel_vendor"]), (hi["panel"]["panel_id"], "anthropic"))
             for key in ("id", "title", "status", "phase", "verdict", "pr", "runs", "summary", "last_error"):
                 self.assertIn(key, first)
@@ -1045,9 +1045,9 @@ class TestMetricsAndStatus(unittest.TestCase):
             m = compute_metrics(db, range_key="all", tenant="t-m")
             for key in ("range", "tenant", "totals", "phases", "verification", "rework", "escapes", "trail"):
                 self.assertIn(key, m)
-            self.assertEqual(set(m["verification"]), {"diff", "blackbox"})
-            self.assertEqual(m["verification"]["diff"]["pass"], 4)
-            self.assertEqual(m["verification"]["diff"]["reject"], 1)
+            self.assertEqual(set(m["verification"]), {"code", "behavior"})
+            self.assertEqual(m["verification"]["code"]["pass"], 4)
+            self.assertEqual(m["verification"]["code"]["reject"], 1)
             self.assertEqual(
                 m["verification_panels"],
                 {"total": 2, "pass": 1, "reject": 1, "inconclusive": 0, "pending": 0, "disagreements": 1},

@@ -189,7 +189,7 @@ def _panel_state(result: dict[str, Any]) -> dict[str, Any]:
 def _apply_panel_step(lanes: list[dict[str, Any]], event: str, args: dict[str, str]) -> None:
     if event == "add_lane":
         done = args["status"] == "done"
-        lanes.append({"phase": "verify-diff", "task_id": f"t_lane{len(lanes) + 1}", "vendor": args["vendor"],
+        lanes.append({"phase": "verify-code", "task_id": f"t_lane{len(lanes) + 1}", "vendor": args["vendor"],
                       "status": args["status"], "verdict": args["bucket"] if done else None})
         return
     pending = next(lane for lane in lanes if lane["status"] != "done")

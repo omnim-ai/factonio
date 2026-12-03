@@ -44,7 +44,7 @@ from .orchestrator import (
     WORKSTREAM_KINDS,
     evaluate_verification_panel,
     spawn_design_card,
-    spawn_implementation_card,
+    spawn_build_card,
     spawn_verification_pair,
     start_workstream,
     workstream_status,
@@ -153,23 +153,25 @@ _MERGE_METHOD_HELP = (
     "Merge method factonio_merge_pr passes to `gh pr merge` when the call omits one (global default: "
     "settings.default_merge_method, squash)."
 )
-_MAX_FIX_ROUNDS_HELP = "Max Retries per Unit before escalating (persisted key; alias: max_retries)."
-_MAX_RETRIES_HELP = "Alias of max_fix_rounds; passing both with different values fails closed."
+_MAX_RETRIES_HELP = "Max Retries per Unit before escalating (>= 1)."
 
 
 def _refuse_owner_only_fields(args: dict[str, Any]) -> None:
-    """Agents never set the safety/policy fields in ``OWNER_ONLY_REPO_FIELDS`` (even to ``null``)."""
+    """Agents never set the safety/policy fields in ``OWNER_ONLY_REPO_FIELDS`` (even to ``null``), nor the retired
+    ``max_fix_rounds`` spelling of ``max_retries``."""
     error = owner_only_fields_error(args)
     if error:
         raise ValueError(error)
+    if "max_fix_rounds" in args:
+        raise ValueError("max_fix_rounds is no longer accepted: pass max_retries.")
 
 
 def _tool_add_repo(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     _refuse_owner_only_fields(args)
     # An omitted merge_method / Retry limit inherits; a present one (even null) is forwarded raw so add_repo fails
-    # closed on null, invalid or conflicting values. An explicit merge_method must be a concrete value (null /
+    # closed on null or invalid values. An explicit merge_method must be a concrete value (null /
     # "inherit" clear only on update), checked here before add_repo touches gh or disk.
-    policy_kwargs = {k: args[k] for k in ("merge_method", "max_fix_rounds", "max_retries") if k in args}
+    policy_kwargs = {k: args[k] for k in ("merge_method", "max_retries") if k in args}
     if "merge_method" in policy_kwargs:
         strict_merge_method(policy_kwargs["merge_method"], source="merge_method")
     forge_kwargs = {k: args[k] for k in ("host", "local_only") if args.get(k) is not None}
@@ -220,7 +222,6 @@ _ADD_REPO_TOOL = ToolSpec(
             "merge_method": {
                 "type": "string", "enum": list(MERGE_METHODS), "description": _MERGE_METHOD_HELP + " Omit to inherit.",
             },
-            "max_fix_rounds": {"type": "integer", "minimum": 1, "description": _MAX_FIX_ROUNDS_HELP},
             "max_retries": {"type": "integer", "minimum": 1, "description": _MAX_RETRIES_HELP},
             "clone": {"type": "boolean", "default": True, "description": "Clone via gh if not present locally."},
         },
@@ -245,7 +246,7 @@ _UPDATE_REPO_TOOL = ToolSpec(
     name="factonio_update_repo",
     description=(
         "Update settings of an already-registered Factonio Repository. Only fields you pass are changed: "
-        "merge_method, max_fix_rounds (alias max_retries), default_branch, design_provider. Pass 'inherit' (or null) "
+        "merge_method, max_retries, default_branch, design_provider. Pass 'inherit' (or null) "
         "for merge_method/design_provider to clear the per-Repository override and use the global default. The "
         "owner-only policy fields (merge_policy, publish_policy, design_approval, default_rigor, overlap_rebase_policy, "
         "gate_verify_on_ci, generated_rebuild_command) are refused: the owner sets them with `hermes factonio update` "
@@ -260,7 +261,6 @@ _UPDATE_REPO_TOOL = ToolSpec(
                 "enum": [*MERGE_METHODS, "inherit"],
                 "description": _MERGE_METHOD_HELP + " 'inherit' (or null) clears it.",
             },
-            "max_fix_rounds": {"type": "integer", "minimum": 1, "description": _MAX_FIX_ROUNDS_HELP},
             "max_retries": {"type": "integer", "minimum": 1, "description": _MAX_RETRIES_HELP},
             "default_branch": {"type": "string", "description": "Base branch for PRs and worktrees."},
             "design_provider": {
@@ -381,11 +381,11 @@ _SPAWN_DESIGN_TOOL = ToolSpec(
 )
 
 
-def _tool_spawn_implement(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-    # repro_test_path passes through raw so spawn_implementation_card fails closed on bad input.
+def _tool_spawn_build(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    # repro_test_path passes through raw so spawn_build_card fails closed on bad input.
     extra = {**_passthrough(args, "repro_test_path", "unit"),
              **_present(args, "allow_retry_overflow", "allow_closed_workstream")}
-    return spawn_implementation_card(
+    return spawn_build_card(
         str(args["repo"]),
         str(args["tenant"]),
         str(args["title"]),
@@ -399,8 +399,8 @@ def _tool_spawn_implement(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]
     )
 
 
-_SPAWN_IMPLEMENT_TOOL = ToolSpec(
-    name="factonio_spawn_implement",
+_SPAWN_BUILD_TOOL = ToolSpec(
+    name="factonio_spawn_build",
     description=(
         "Create one scoped Build Card (isolated Worktree) for one Unit in an existing Factonio Workstream, "
         "linked to the Specification (`spec.md`) without exposing `holdout/`, using the configured Build model. "
@@ -440,7 +440,7 @@ _SPAWN_IMPLEMENT_TOOL = ToolSpec(
         },
         "required": ["repo", "tenant", "title", "body"],
     },
-    handler=_tool_spawn_implement,
+    handler=_tool_spawn_build,
 )
 
 
@@ -1699,7 +1699,7 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     _UPDATE_REPO_TOOL,
     _START_TOOL,
     _SPAWN_DESIGN_TOOL,
-    _SPAWN_IMPLEMENT_TOOL,
+    _SPAWN_BUILD_TOOL,
     _SPAWN_VERIFY_TOOL,
     _EVALUATE_PANEL_TOOL,
     _SPAWN_ARENA_TOOL,

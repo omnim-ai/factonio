@@ -100,7 +100,7 @@ class TestSchemaV2Migration(unittest.TestCase):
         with isolated_hermes_home():
             trail.record_metric_snapshot(_snapshot_metrics(), source="manual")
             path = trail.trail_db_path()
-            self.assertEqual(_meta(path)["schema_version"], "2")
+            self.assertEqual(_meta(path)["schema_version"], "3")
             with contextlib.closing(trail._connect()) as conn:
                 cols = [r[1] for r in conn.execute("PRAGMA table_info(metric_snapshots)").fetchall()]
                 self.assertEqual(tuple(cols), trail.SNAPSHOT_COLUMNS)
@@ -119,8 +119,8 @@ class TestSchemaV2Migration(unittest.TestCase):
                 self.assertEqual(indexed, {("ts",), ("repo_slug", "ts"), ("tenant", "ts"), ("source", "ts")})
                 types = {r[1]: r[2] for r in conn.execute("PRAGMA table_info(metric_snapshots)").fetchall()}
                 self.assertEqual(types["cards_total"], "INTEGER")
-                self.assertEqual(types["diff_pass_rate"], "REAL")
-                self.assertEqual(types["median_verify_blackbox_s"], "REAL")
+                self.assertEqual(types["code_pass_rate"], "REAL")
+                self.assertEqual(types["median_verify_behavior_s"], "REAL")
 
     def test_v1_store_migrates_preserving_every_decision_idempotently(self):
         from factonio import trail
@@ -135,7 +135,7 @@ class TestSchemaV2Migration(unittest.TestCase):
             self.assertEqual(_meta(db)["schema_version"], "1", "read-only queries never migrate trail.db")
             with contextlib.closing(trail._connect(db)):
                 pass
-            self.assertEqual(_meta(db)["schema_version"], "2")
+            self.assertEqual(_meta(db)["schema_version"], "3")
             with contextlib.closing(sqlite3.connect(str(db))) as conn:
                 self.assertEqual(_dump_decisions(conn), before)
                 stamp = conn.execute("SELECT updated_at FROM schema_meta WHERE key='schema_version'").fetchone()[0]
@@ -162,18 +162,18 @@ class TestSchemaV2Migration(unittest.TestCase):
             with contextlib.closing(sqlite3.connect(str(unversioned))) as conn:
                 conn.executescript(trail._SCHEMA_SQL)
             trail.record_metric_snapshot(_snapshot_metrics(), db_path=unversioned)
-            self.assertEqual(_meta(unversioned)["schema_version"], "2")
+            self.assertEqual(_meta(unversioned)["schema_version"], "3")
 
             newer = home / "newer" / "trail.db"
             newer.parent.mkdir(parents=True)
             with contextlib.closing(sqlite3.connect(str(newer))) as conn:
                 conn.executescript(trail._SCHEMA_SQL)
                 conn.executescript(trail._MIGRATION_V2_SQL)
-                conn.execute(_V1_META, ("3",))
+                conn.execute(_V1_META, ("4",))
                 conn.commit()
             trail.log_decision("on_newer", db_path=newer)
             trail.record_metric_snapshot(_snapshot_metrics(), db_path=newer)
-            self.assertEqual(_meta(newer)["schema_version"], "3")
+            self.assertEqual(_meta(newer)["schema_version"], "4")
 
     def test_concurrent_cold_v1_migration_with_snapshot_writes_across_processes(self):
         from factonio import trail
@@ -200,7 +200,7 @@ class TestSchemaV2Migration(unittest.TestCase):
             failed = [r for r in results if r[0] != 0]
             self.assertEqual(failed, [], f"{len(failed)}/{len(procs)} concurrent migrate+write children failed")
             for db in stores:
-                self.assertEqual(_meta(db)["schema_version"], "2")
+                self.assertEqual(_meta(db)["schema_version"], "3")
                 self.assertEqual(len(trail.query_metric_snapshots(db_path=db, limit=1000)), 4, db)
                 self.assertEqual(trail.summarize_trail(db_path=db)["total"], 14, db)
                 with contextlib.closing(sqlite3.connect(str(db))) as conn:
@@ -267,10 +267,10 @@ class TestSnapshotStore(unittest.TestCase):
         metrics = {
             "range": "30d",
             "totals": {"cards": 9, "done": 5, "running": 2, "blocked": 1, "triage": 1, "workstreams": 3},
-            "phases": {"define": {"median_seconds": 120.0}, "verify-blackbox": {"median_seconds": 80.5}},
-            "verification": {"diff": {"pass": 3, "reject": 1, "inconclusive": 0, "pass_rate": 0.75},
-                             "blackbox": {"pass": 2, "reject": 0, "inconclusive": 1, "pass_rate": 0.667}},
-            "rework": {"avg_runs_per_implement_card": 1.5, "cards_with_rework": 1, "first_pass_rate": 0.5},
+            "phases": {"define": {"median_seconds": 120.0}, "verify-behavior": {"median_seconds": 80.5}},
+            "verification": {"code": {"pass": 3, "reject": 1, "inconclusive": 0, "pass_rate": 0.75},
+                             "behavior": {"pass": 2, "reject": 0, "inconclusive": 1, "pass_rate": 0.667}},
+            "rework": {"avg_runs_per_build_card": 1.5, "cards_with_rework": 1, "first_pass_rate": 0.5},
             "escapes": {"count": 1, "verified_total": 3, "escape_rate": 0.333},
             "verification_panels": {"total": 2, "pass": 1, "reject": 1, "inconclusive": 0, "pending": 0,
                                     "disagreements": 1},
@@ -308,12 +308,12 @@ class TestSnapshotStore(unittest.TestCase):
             expected = {
                 "source": "merge", "range_key": "30d", "repo_slug": "acme-api", "tenant": "acme-api-i1",
                 "workstreams_total": 3, "cards_total": 9, "cards_done": 5, "cards_active": 2, "cards_blocked": 1,
-                "diff_pass": 3, "diff_reject": 1, "diff_inconclusive": 0, "diff_pass_rate": 0.75,
-                "blackbox_pass": 2, "blackbox_reject": 0, "blackbox_inconclusive": 1, "blackbox_pass_rate": 0.667,
+                "code_pass": 3, "code_reject": 1, "code_inconclusive": 0, "code_pass_rate": 0.75,
+                "behavior_pass": 2, "behavior_reject": 0, "behavior_inconclusive": 1, "behavior_pass_rate": 0.667,
                 "first_pass_rate": 0.5, "escape_count": 1, "verified_total": 3, "escape_rate": 0.333,
-                "rework_cards": 1, "avg_runs_per_implement_card": 1.5, "median_define_s": 120.0,
-                "median_design_s": None, "median_implement_s": None, "median_verify_diff_s": None,
-                "median_verify_blackbox_s": 80.5, "panels_total": 2, "panels_pass": 1, "panels_reject": 1,
+                "rework_cards": 1, "avg_runs_per_build_card": 1.5, "median_define_s": 120.0,
+                "median_design_s": None, "median_build_s": None, "median_verify_code_s": None,
+                "median_verify_behavior_s": 80.5, "panels_total": 2, "panels_pass": 1, "panels_reject": 1,
                 "panels_inconclusive": 0, "panels_pending": 0, "panels_disagreements": 1,
                 "trail_decisions_total": 17,
             }
@@ -411,7 +411,7 @@ class TestCaptureAndMetrics(unittest.TestCase):
                         "verification_panels", "trail", "history"):
                 self.assertIn(key, m)
             self.assertEqual(m["rework"]["cards_with_rework"], 1)
-            self.assertEqual(m["rework"]["avg_runs_per_implement_card"], 1.5)
+            self.assertEqual(m["rework"]["avg_runs_per_build_card"], 1.5)
             self.assertEqual(m["rework"]["first_pass_rate"], 0.5)
 
     def test_capture_snapshot_survives_kanban_db_reset(self):
@@ -424,7 +424,7 @@ class TestCaptureAndMetrics(unittest.TestCase):
             snap = capture_metrics_snapshot(kanban, source="manual", tenant="acme-api-i1", repo_slug="acme/api")
             self.assertIsNotNone(snap)
             self.assertEqual(
-                (snap["workstreams_total"], snap["cards_total"], snap["diff_pass"], snap["blackbox_pass"]), (3, 6, 1, 1)
+                (snap["workstreams_total"], snap["cards_total"], snap["code_pass"], snap["behavior_pass"]), (3, 6, 1, 1)
             )
             self.assertEqual((snap["rework_cards"], snap["first_pass_rate"], snap["escape_count"]), (1, 0.5, 1))
             self.assertEqual(snap["median_define_s"], 120.0)
@@ -579,8 +579,8 @@ class TestMilestoneHooks(unittest.TestCase):
             self.assertEqual(trail.query_metric_snapshots(), [])
 
             for lane in res["panel"]["lanes"]:
-                _complete(lane["verify_diff_task_id"], "pass")
-                _complete(lane["verify_blackbox_task_id"], "pass")
+                _complete(lane["verify_code_task_id"], "pass")
+                _complete(lane["verify_behavior_task_id"], "pass")
             unrecorded = evaluate_verification_panel(panel_id=pid, record_trail=False)
             self.assertEqual((unrecorded["consensus"], unrecorded["metrics_snapshot_id"]), ("pass", None))
             self.assertEqual(trail.query_metric_snapshots(), [])
@@ -609,7 +609,7 @@ class TestMilestoneHooks(unittest.TestCase):
             _register(home, "acme/api")
             tools = _tools()
             handler = tools["factonio_log_decision"]["handler"]
-            plain = json.loads(handler({"decision": "pivot", "phase": "implement", "tenant": "acme-api-i9"}))
+            plain = json.loads(handler({"decision": "pivot", "phase": "build", "tenant": "acme-api-i9"}))
             self.assertTrue(plain["ok"])
             self.assertNotIn("metrics_snapshot_id", plain)
             self.assertEqual(trail.query_metric_snapshots(), [])
@@ -656,7 +656,7 @@ class TestHistoryApiAndCli(unittest.TestCase):
         ]):
             ts = time.strftime("%Y-%m-%dT%H:%M:%S.000000Z", time.gmtime(now - age_days * 86400))
             rows.append(trail.record_metric_snapshot(
-                {"cards_total": i, "diff_pass_rate": 0.5 + i / 10}, source=source, repo_slug=repo, tenant=tenant, ts=ts))
+                {"cards_total": i, "code_pass_rate": 0.5 + i / 10}, source=source, repo_slug=repo, tenant=tenant, ts=ts))
         return rows
 
     def test_history_api_filters_order_limits_and_metrics_history_block(self):
@@ -675,7 +675,7 @@ class TestHistoryApiAndCli(unittest.TestCase):
             data = client.get(base).json()
             self.assertEqual(set(data), {"snapshots", "summary", "filters"})
             self.assertEqual([s["id"] for s in data["snapshots"]], [r["id"] for r in seeded])
-            self.assertEqual([s["diff_pass_rate"] for s in data["snapshots"]], [0.5, 0.6, 0.7, 0.8])
+            self.assertEqual([s["code_pass_rate"] for s in data["snapshots"]], [0.5, 0.6, 0.7, 0.8])
             self.assertEqual(data["summary"]["total"], 4)
             self.assertEqual(data["filters"],
                              {"tenant": None, "repo": None, "source": None, "since": None, "since_ts": None, "limit": 100})
@@ -1154,7 +1154,7 @@ class TestTrailReadPathsKeepJournalMode(unittest.TestCase):
 SUBMODULES = ("kpi", "cards", "card_summaries")
 SEAMS = {
     "record_metric_snapshot", "compute_metrics", "default_kanban_db_path", "query_decisions", "summarize_trail",
-    "summarize_metric_snapshots", "best_effort", "list_repos", "resolve_default_max_fix_rounds",
+    "summarize_metric_snapshots", "best_effort", "list_repos", "resolve_default_max_retries",
     "get_root_hermes_home_path", "list_arena_summaries", "workstream_modes_from_trail",
     "workstream_repos_from_trail", "merged_prs_from_trail", "mechanical_verify_from_trail",
     "read_live_check_progress", "_open_ro", "_table_columns", "logger", "read_summary_details",
@@ -1168,7 +1168,7 @@ OWNED = {
 LEGACY_REEXPORTS = {
     "arena": ("list_arena_summaries",),
     "config": ("PLUGIN_ID", "WORKER_PROFILE", "get_root_hermes_home_path", "list_repos",
-               "resolve_default_max_fix_rounds"),
+               "resolve_default_max_retries"),
     "store_kanban": ("chunked_in_query", "open_kanban_ro", "resolve_kanban_db_path", "table_columns"),
     "trail": ("BEST_EFFORT_BUDGET_S", "best_effort", "contains_holdout_reference", "mechanical_verify_from_trail",
               "merged_prs_from_trail",
@@ -1356,7 +1356,7 @@ class TestSeamsReachEverySubmodule(unittest.TestCase):
             report.parent.mkdir(parents=True)
             report.write_text("# Root cause\n", encoding="utf-8")
             with mock.patch.object(metrics, "list_repos", return_value={"acme": {"repo": "o/acme", "max_fix_rounds": 4}}), \
-                    mock.patch.object(metrics, "resolve_default_max_fix_rounds", return_value=2), \
+                    mock.patch.object(metrics, "resolve_default_max_retries", return_value=2), \
                     mock.patch.object(metrics, "list_arena_summaries", return_value=arenas) as arena, \
                     mock.patch.object(metrics, "workstream_modes_from_trail", return_value={"acme": {"kind": "investigate"}}), \
                     mock.patch.object(metrics, "workstream_repos_from_trail", return_value={}), \
@@ -1366,7 +1366,7 @@ class TestSeamsReachEverySubmodule(unittest.TestCase):
             self.assertEqual(out["arenas"], arenas)
             arena.assert_called_once_with(tenants=["acme"], db_path=db)
             ws = out["workstreams"]["acme"]
-            self.assertEqual((ws["kind"], ws["max_fix_rounds"], ws["merged_prs"]), ("investigate", 4, ["m"]))
+            self.assertEqual((ws["kind"], ws["max_retries"], ws["merged_prs"]), ("investigate", 4, ["m"]))
             self.assertEqual((ws["report_exists"], "report_path" in ws), (True, False))
             with mock.patch.object(metrics, "list_repos", side_effect=OSError("io")), \
                     mock.patch.object(metrics, "logger") as log:
