@@ -1102,7 +1102,8 @@ describe('Log Human Decision modal', () => {
     await Promise.all(modalAction(tree, 'append-decision').results)
     tree = m.render()
     const body = must(decisionPosts(m)[0], 'supersede POST')
-    expect([body['supersedes_id'], body['confirmed']]).toEqual(['d_2d67a4e8f012', true])
+    // The target's workstream goes out as canonical `workstream`, never the retired `tenant`.
+    expect([body['supersedes_id'], body['confirmed'], body['workstream'], 'tenant' in body]).toEqual(['d_2d67a4e8f012', true, W2, false])
     // The original folds under its correction.
     expect(rowIds(tree)).not.toContain('d_2d67a4e8f012')
     const top = must(rows(tree)[0], 'top row')

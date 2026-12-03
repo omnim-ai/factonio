@@ -584,15 +584,16 @@ export function validateDecisionDraft(f: LooseDecisionDraft | null | undefined):
   return errors
 }
 
-const OPTIONAL_BODY_FIELDS = ['result', 'repo', 'tenant', 'card_id'] as const
+// Draft field -> body field: the draft's Workstream (`tenant`) goes out as canonical `workstream`.
+const OPTIONAL_BODY_FIELDS = [['result', 'result'], ['repo', 'repo'], ['tenant', 'workstream'], ['card_id', 'card_id']] as const
 
 // POST /trail/decisions body. `actor` is never sent: the server always records `human`.
 export function humanDecisionBody(f: LooseDecisionDraft | null | undefined, target: Decision, idempotencyKey?: string | null): HumanDecisionBody {
   const v: LooseDecisionDraft = f || {}
   const body: HumanDecisionBody = { decision: String(v.decision).trim(), phase: v.phase, why: String(v.why).trim(), confirmed: true }
-  for (const k of OPTIONAL_BODY_FIELDS) {
-    const s = String(v[k] ?? '').trim()
-    if (s) body[k] = s
+  for (const [from, to] of OPTIONAL_BODY_FIELDS) {
+    const s = String(v[from] ?? '').trim()
+    if (s) body[to] = s
   }
   if (target?.id) body.supersedes_id = String(target.id)
   const ev = String(v.evidence ?? '').trim()

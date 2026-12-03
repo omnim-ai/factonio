@@ -24,7 +24,7 @@ interface DesignDecisionBody {
   phase: 'design'
   why: string
   confirmed: true
-  tenant?: string
+  workstream?: string
   card_id?: string
 }
 
@@ -52,7 +52,7 @@ function designDecisionBody(card: DesignCard, code: string, note: string) {
     why: note.trim() || 'Design approved from the Factonio sidebar.',
     confirmed: true
   }
-  if (typeof card.tenant === 'string' && TENANT_SLUG_RE.test(card.tenant)) body.tenant = card.tenant
+  if (typeof card.tenant === 'string' && TENANT_SLUG_RE.test(card.tenant)) body.workstream = card.tenant
   if (card.id) body.card_id = card.id
   return body
 }

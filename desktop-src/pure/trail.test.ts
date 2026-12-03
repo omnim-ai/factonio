@@ -699,7 +699,7 @@ describe('humanDecisionBody / decisionDraftFor', () => {
   test('confirmed body without actor; optional fields trimmed and dropped when empty', () => {
     const f = { decision: ' override_gate ', phase: 'gate', why: ' why ', result: ' ok ', repo: '', tenant: 't', card_id: '  ', evidence: ' {"a":1} ', confirm: true }
     const body = humanDecisionBody(f, dec('d1'))
-    expect(body).toStrictEqual({ decision: 'override_gate', phase: 'gate', why: 'why', confirmed: true, result: 'ok', tenant: 't', supersedes_id: 'd1', evidence: { a: 1 } })
+    expect(body).toStrictEqual({ decision: 'override_gate', phase: 'gate', why: 'why', confirmed: true, result: 'ok', workstream: 't', supersedes_id: 'd1', evidence: { a: 1 } })
     expect('actor' in body).toBe(false)
     expect(humanDecisionBody({ decision: 'x', phase: 'gate', why: 'y', repo: 'r', card_id: 'c' }, null)).toStrictEqual({ decision: 'x', phase: 'gate', why: 'y', confirmed: true, repo: 'r', card_id: 'c' })
     expect(humanDecisionBody({ decision: 'x', phase: 'gate', why: 'y', evidence: '  ' }, dec(''))).toStrictEqual({ decision: 'x', phase: 'gate', why: 'y', confirmed: true })
@@ -837,6 +837,7 @@ describe('isUnknownIdempotencyKeyError', () => {
     expect(isUnknownIdempotencyKeyError(restErr(409, OLD))).toBe(false)
     expect(isUnknownIdempotencyKeyError(restErr(500, OLD))).toBe(false)
     expect(isUnknownIdempotencyKeyError(restErr(422, 'Unknown field(s): foo. Allowed fields: idempotency_key'))).toBe(false)
+    expect(isUnknownIdempotencyKeyError(restErr(422, 'Unknown field(s): tenant. Allowed fields: idempotency_key, workstream'))).toBe(false)
     expect(isUnknownIdempotencyKeyError(restErr(422, 'Unknown field(s): idempotency_keys. Allowed fields: x'))).toBe(false)
     expect(isUnknownIdempotencyKeyError(restErr(422, 'idempotency_key must be at most 128 characters.'))).toBe(false)
     expect(isUnknownIdempotencyKeyError(restErr(422, 'Note: Unknown field(s): idempotency_key.'))).toBe(false)

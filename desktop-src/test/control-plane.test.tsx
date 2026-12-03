@@ -728,7 +728,7 @@ describe('design approval strip', () => {
     expect(normText(s)).toBe('approved Design approved by you · just now · d_appr0001 logged to the Decision Trail')
     const bodies = rig.m.rests.filter(x => x.path === '/trail/decisions').map(x => x.opts?.body as Rec)
     expect(String(bodies[0]?.['idempotency_key'])).toMatch(/^dk_[0-9a-f-]{36}$/)
-    expect(bodies).toEqual([{ decision: 'approve_design', phase: 'design', why: 'Ship it.', confirmed: true, tenant: DEST, card_id: 't_dsg', idempotency_key: bodies[0]?.['idempotency_key'] }])
+    expect(bodies).toEqual([{ decision: 'approve_design', phase: 'design', why: 'Ship it.', confirmed: true, workstream: DEST, card_id: 't_dsg', idempotency_key: bodies[0]?.['idempotency_key'] }])
     expect(rig.m.client.invalidated.slice(-1)).toEqual(['factonio/trail'])
   })
 })

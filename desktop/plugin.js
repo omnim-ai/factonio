@@ -3258,14 +3258,14 @@ function validateDecisionDraft(f) {
     errors.evidence = evidenceErr;
   return errors;
 }
-var OPTIONAL_BODY_FIELDS = ["result", "repo", "tenant", "card_id"];
+var OPTIONAL_BODY_FIELDS = [["result", "result"], ["repo", "repo"], ["tenant", "workstream"], ["card_id", "card_id"]];
 function humanDecisionBody(f, target, idempotencyKey) {
   const v = f || {};
   const body = { decision: String(v.decision).trim(), phase: v.phase, why: String(v.why).trim(), confirmed: true };
-  for (const k of OPTIONAL_BODY_FIELDS) {
-    const s = String(v[k] ?? "").trim();
+  for (const [from, to] of OPTIONAL_BODY_FIELDS) {
+    const s = String(v[from] ?? "").trim();
     if (s)
-      body[k] = s;
+      body[to] = s;
   }
   if (target?.id)
     body.supersedes_id = String(target.id);
@@ -12179,7 +12179,7 @@ function designDecisionBody(card, code, note) {
     confirmed: true
   };
   if (typeof card.tenant === "string" && TENANT_SLUG_RE.test(card.tenant))
-    body.tenant = card.tenant;
+    body.workstream = card.tenant;
   if (card.id)
     body.card_id = card.id;
   return body;
