@@ -219,7 +219,7 @@ function safeHttpsUrl(raw) {
     return null;
   }
   const clean = url.protocol === "https:" && url.username === "" && url.password === "" && url.hostname !== "";
-  return clean ? url.href : null;
+  return clean && !mentionsHoldout(url.href) ? url.href : null;
 }
 var safePrUrl = (pr) => safeHttpsUrl(pr?.url);
 var GH_PR_URL = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/\d+/i;
@@ -13399,7 +13399,7 @@ function publishFacts(target, verification, sha, copyButton) {
     ["Local verification", verificationPills(verification)]
   ];
 }
-var publishedPrUrl = (done) => typeof done.url === "string" && /^https:\/\//i.test(done.url) ? done.url : null;
+var publishedPrUrl = (done) => safeHttpsUrl(done.url);
 function publishedModal(v, done, onClose) {
   const { ctx, target, form, sha, titleRef } = v;
   const url = publishedPrUrl(done);
@@ -13724,14 +13724,7 @@ var MD_TABLE_SEP_RE = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
 var MD_INLINE_RE = /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(\*[^*\s][^*\n]*\*)|(\[[^\]\n]+\]\([^)\s]+\))/g;
 function safeMarkdownHref(raw) {
   const s = String(raw ?? "").trim();
-  if (!/^https:\/\/[^\s"'<>\\`]+$/i.test(s) || mentionsHoldout(s))
-    return null;
-  try {
-    const u = new URL(s);
-    return u.protocol === "https:" && u.hostname && !u.username && !u.password ? u.href : null;
-  } catch {
-    return null;
-  }
+  return /["'<>\\`]/.test(s) ? null : safeHttpsUrl(s);
 }
 function inlineToken(m) {
   const t = m[0];

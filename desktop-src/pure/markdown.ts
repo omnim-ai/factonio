@@ -1,5 +1,5 @@
 import type { InlineToken, MarkdownBlock, ReportView } from '../types/domain'
-import { isPlainRecord, mentionsHoldout } from './barrier'
+import { isPlainRecord, mentionsHoldout, safeHttpsUrl } from './barrier'
 import { fmtTrailClock, utf8Bytes } from './formatters'
 
 const MD_LIST_RE = /^\s*([-*+]|\d+[.)])\s+/
@@ -8,16 +8,11 @@ const MD_TABLE_SEP_RE = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/
 
 const MD_INLINE_RE = /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(\*[^*\s][^*\n]*\*)|(\[[^\]\n]+\]\([^)\s]+\))/g
 
-// Only absolute https:// URLs become links; javascript:, data:, relative and file paths stay text.
+// Only absolute https:// URLs become links (via the shared `safeHttpsUrl` barrier); javascript:, data:, relative
+// and file paths, and URLs carrying quote/angle/backslash/backtick characters stay text.
 export function safeMarkdownHref(raw: unknown) {
   const s = String(raw ?? '').trim()
-  if (!/^https:\/\/[^\s"'<>\\`]+$/i.test(s) || mentionsHoldout(s)) return null
-  try {
-    const u = new URL(s)
-    return u.protocol === 'https:' && u.hostname && !u.username && !u.password ? u.href : null
-  } catch {
-    return null
-  }
+  return /["'<>\\`]/.test(s) ? null : safeHttpsUrl(s)
 }
 
 function inlineToken(m: RegExpExecArray): InlineToken {

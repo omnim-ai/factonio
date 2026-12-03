@@ -272,6 +272,12 @@ describe('safeHttpsUrl', () => {
     ]
     for (const raw of bad) expect([JSON.stringify(raw), safeHttpsUrl(raw)]).toEqual([JSON.stringify(raw), null])
   })
+  test('a holdout reference that only appears after URL canonicalization is refused', () => {
+    expect(mentionsHoldout('https://%68oldout.example/a')).toBe(false)
+    expect(new URL('https://%68oldout.example/a').href).toBe('https://holdout.example/a')
+    for (const raw of ['https://%68oldout.example/a', 'https://HOLD%4fUT.example/']) expect([raw, safeHttpsUrl(raw)]).toEqual([raw, null])
+    expect(safeHttpsUrl('https://%68ello.example/a')).toBe('https://hello.example/a')
+  })
 })
 
 describe('safePrUrl', () => {

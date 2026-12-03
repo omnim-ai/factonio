@@ -22,6 +22,7 @@ describe('safeMarkdownHref', () => {
     expect(safeMarkdownHref('xhttps://a.b')).toBeNull()
     expect(safeMarkdownHref('https://')).toBeNull()
     expect(safeMarkdownHref('https:/a.b')).toBeNull()
+    expect(safeMarkdownHref('https://%68oldout.example/a')).toBeNull()
   })
   test('non-https schemes, relative and file paths are rejected', () => {
     for (const bad of ['http://a.b', 'javascript:alert(1)', 'data:text/html,<b>x</b>', '/relative', 'a.b/c', 'file:///etc/passwd', 'ftp://a.b', '//a.b', 'mailto:x@y.z']) expect(safeMarkdownHref(bad)).toBeNull()

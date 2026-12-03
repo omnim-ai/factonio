@@ -537,6 +537,18 @@ describe('Publish PR flow', () => {
     expect(modalOf(rig.m.render())).toBeNull()
   })
 
+  test('the published PR link goes through safeHttpsUrl: unsafe wire URLs render #<n> without an anchor', async () => {
+    const unsafe = ['https://user:pass@evil.example/pull/1', 'https://github.com/o/r/pull/1?x=hold-out/case', 'https://', 'https://evil.example/a b', 'https://%68oldout.example/a']
+    for (const url of [...unsafe, PR_URL]) {
+      const { rig, tree: t0 } = mountCp()
+      rig.pub.impl = () => Promise.resolve({ ...PUB_OK, url })
+      const tree = await publishGo(rig, openPublish(rig, t0).tree)
+      const links = findAll(modal(tree), byAttr('data-action', 'open-pr')).map(h => h.node.props['href'])
+      const row = { url, pr: readModal(tree).facts?.[0], links, leaks: allStrings(modal(tree)).filter(x => /hold-?out|evil\.example/i.test(x)) }
+      expect(row).toEqual(url === PR_URL ? { url, pr: 'github.com/omnim-ai/factonio/pull/47', links: [PR_URL], leaks: [] } : { url, pr: '#47', links: [], leaks: [] })
+    }
+  })
+
   test('an older host without local_target or design approval renders neither control', () => {
     env.queryData = { cards: ready({ cards: [card({ id: 't_old', tenant: 'old-ws', phase: 'implement', status: 'running', title: '[implement] old' })], counts: {} }), trail: ready({ decisions: [], summary: {} }) }
     const tree = mountPane({ focused: 'sess_demo', ctx: { os: makeOs() } }).render()

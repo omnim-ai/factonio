@@ -104,7 +104,7 @@ export const HEX_SHA = /^[0-9a-f]{7,40}$/i
 export const stripTag = (t: unknown) => String(t || '').replace(/^\s*\[[^\]]+\]\s*/, '')
 
 // An external link the Desktop may render or open: literally `https://` + non-whitespace, parsing as an `https:`
-// URL with a host, no userinfo and no holdout reference; returned as the parser's normalized href (else null).
+// URL with a host, no userinfo and no holdout reference (raw or canonical); returned as the parser's normalized href (else null).
 const HTTPS_PREFIX_RE = /^https:\/\/\S+$/i
 
 export function safeHttpsUrl(raw: unknown): string | null {
@@ -116,7 +116,8 @@ export function safeHttpsUrl(raw: unknown): string | null {
     return null
   }
   const clean = url.protocol === 'https:' && url.username === '' && url.password === '' && url.hostname !== ''
-  return clean ? url.href : null
+  // Canonicalization can decode a hidden reference (`%68oldout` -> `holdout`), so the returned href is re-checked.
+  return clean && !mentionsHoldout(url.href) ? url.href : null
 }
 
 export const safePrUrl = (pr: PrRef | null | undefined) => safeHttpsUrl(pr?.url)
