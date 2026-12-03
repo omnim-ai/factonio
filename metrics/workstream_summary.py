@@ -9,6 +9,7 @@ with `metrics.cards`.
 
 from __future__ import annotations
 
+import math
 import re
 import unicodedata
 from datetime import datetime
@@ -1040,54 +1041,101 @@ def session_counts(workstreams: Sequence[Mapping[str, Any]]) -> dict[str, int]:
 
 # --- Public governing-trail projection (`GET /cards` ``workstreams[ws].governing_trail``) ---------------------
 
-# Exactly the row / evidence keys the panel (`compute_panels`, Desktop `panels.ts`), design-approval
-# (`design_awaiting`, `designApprovalState`) and merged-PR (`isUnitMerged`) readers use; everything else (host paths
-# such as ``repo_path`` / ``spec_path`` / ``design_dir``, free-form ``why``) never leaves the server.
-_GOVERNING_ROW_KEYS = ("id", "ts", "workstream", "repo_slug", "phase", "decision", "result", "card_id",
-                       "supersedes_id", "is_superseded")
-_GOVERNING_SCALAR_EVIDENCE = ("panel_id", "pr_number", "repo", "url", "expected_lane_count", "lane_count",
-                              "has_disagreement", "disagreement_summary")
-_GOVERNING_LANE_LISTS = ("lanes", "lane_fingerprint", "expected_lane_ids", "missing_lane_ids")
-_GOVERNING_LANE_KEYS = ("task_id", "id", "verdict")
-_SPAWN_LANE_ID_KEYS = ("verify_code_task_id", "verify_behavior_task_id", "verify_diff_task_id",
-                       "verify_blackbox_task_id", "task_id")
-_HOST_PATH_RE = re.compile(r"^(?:[/~\\]|[A-Za-z]:[/\\])")
+# Exactly the row keys and the per-decision ``evidence`` keys the panel (`compute_panels`, Desktop `panels.ts`),
+# design-approval (`design_awaiting`, `designApprovalState`) and merged-PR (`isUnitMerged`) readers use. Every value
+# must also pass a strict grammar (safe ID, path-free text, non-negative count, canonical repo / PR URL); anything
+# else (``why``, ``actor``, supersession links, host paths anywhere inside a string) never leaves the server.
+_GOVERNING_ROW_KEYS = ("id", "ts", "workstream", "repo_slug", "phase", "card_id", "decision", "result")
+_SAFE_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
+# Any slash, backslash or tilde (``/srv/x``, ``file://``, ``~/``, ``C:\``, ``\\host``) or control character.
+_UNSAFE_TEXT_RE = re.compile(r"[/\\~\x00-\x1f\x7f-\x9f\u2028\u2029]")
+_GITHUB_PR_URL_RE = re.compile(r"\Ahttps://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]{0,9}\Z")
+_LANE_REF_KEYS = ("task_id", "id")
 
 
-def _public_scalar(value: Any) -> bool:
-    """A JSON scalar that is not a host filesystem path (absolute, home-relative or drive-letter)."""
-    if isinstance(value, str):
-        return not _HOST_PATH_RE.match(value.strip())
-    return value is None or isinstance(value, (bool, int, float))
+def _pub_id(value: Any) -> Optional[str]:
+    return value if isinstance(value, str) and _SAFE_ID_RE.match(value) else None
 
 
-def _public_lane(lane: Any, keys: Sequence[str]) -> Any:
-    if isinstance(lane, Mapping):
-        return {k: lane[k] for k in keys if k in lane and _public_scalar(lane[k])}
-    if isinstance(lane, list):
-        return [x for x in lane if _public_scalar(x)]
-    return lane if _public_scalar(lane) else None
+def _pub_text(value: Any) -> Optional[str]:
+    ok = isinstance(value, str) and value.strip() and len(value) <= 500 and not _UNSAFE_TEXT_RE.search(value)
+    return value if ok else None
 
 
-def _public_governing_evidence(ev: Any) -> dict[str, Any]:
+def _pub_count(value: Any) -> Optional[int]:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
+
+
+def _pub_bool(value: Any) -> Optional[bool]:
+    return value if isinstance(value, bool) else None
+
+
+def _pub_pr_number(value: Any) -> Optional[int]:
+    return value if _pub_count(value) else None
+
+
+def _pub_repo(value: Any) -> Optional[str]:
+    return value if isinstance(value, str) and OWNER_REPO_RE.match(value) else None
+
+
+def _pub_pr_url(value: Any) -> Optional[str]:
+    return value if isinstance(value, str) and _GITHUB_PR_URL_RE.match(value) else None
+
+
+def _pub_ids(value: Any) -> Optional[list[str]]:
+    return [x for x in value if _pub_id(x)] if isinstance(value, list) else None
+
+
+def _pub_keyed(lane: Any, keys: Sequence[str]) -> dict[str, str]:
+    return {k: lane[k] for k in keys if _pub_id(lane.get(k))} if isinstance(lane, Mapping) else {}
+
+
+def _pub_lanes(value: Any) -> Optional[list[Any]]:
+    """Lane references projected to a safe scalar ID or ``{task_id, id}``; unusable lanes are dropped."""
+    if not isinstance(value, list):
+        return None
+    refs = [_pub_id(lane) or _pub_keyed(lane, _LANE_REF_KEYS) for lane in value]
+    return [r for r in refs if r]
+
+
+def _pub_panel_lanes(value: Any) -> Optional[list[dict[str, str]]]:
+    if not isinstance(value, list):
+        return None
+    lanes = [_pub_keyed(lane, _SPAWN_LANE_KEYS) for lane in value]
+    return [lane for lane in lanes if lane]
+
+
+_EVIDENCE_PROJECTIONS: dict[str, dict[str, Any]] = {
+    "spawn_verify": {"panel_id": _pub_id, "panel_lanes": _pub_panel_lanes, "expected_lane_ids": _pub_ids,
+                     "expected_lane_count": _pub_count, "lanes": _pub_lanes},
+    "verify_panel_consensus": {"panel_id": _pub_id, "lanes": _pub_lanes, "lane_fingerprint": _pub_text,
+                               "expected_lane_ids": _pub_ids, "expected_lane_count": _pub_count,
+                               "lane_count": _pub_count, "missing_lane_ids": _pub_ids,
+                               "has_disagreement": _pub_bool, "disagreement_summary": _pub_text},
+    "merge_pr": {"pr_number": _pub_pr_number, "repo": _pub_repo, "url": _pub_pr_url},
+}
+
+
+def _public_governing_evidence(decision: Any, ev: Any) -> dict[str, Any]:
+    """Decision-specific evidence allowlist; design and every other decision expose ``{}``."""
+    fields = _EVIDENCE_PROJECTIONS.get(decision, {}) if isinstance(decision, str) else {}
     if not isinstance(ev, Mapping):
         return {}
-    out = {k: ev[k] for k in _GOVERNING_SCALAR_EVIDENCE if k in ev and _public_scalar(ev[k])}
-    for key in _GOVERNING_LANE_LISTS:
-        if isinstance(ev.get(key), list):
-            out[key] = [_public_lane(lane, _GOVERNING_LANE_KEYS) for lane in ev[key]]
-    if isinstance(ev.get("panel_lanes"), list):
-        out["panel_lanes"] = [_public_lane(lane, _SPAWN_LANE_ID_KEYS) for lane in ev["panel_lanes"]]
-    return out
+    projected = {key: project(ev.get(key)) for key, project in fields.items()}
+    return {key: value for key, value in projected.items() if value is not None}
+
+
+def _pub_row_value(value: Any) -> Any:
+    finite = isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+    return value if finite or value == "" or _pub_text(value) is not None else None
 
 
 def public_governing_row(row: Mapping[str, Any]) -> dict[str, Any]:
-    """The allowlisted public shape of one governing `trail.db` row: `_GOVERNING_ROW_KEYS` scalars plus the
-    panel / merged-PR ``evidence`` keys the sidebar reads; host paths never survive, whatever key carries them."""
-    out = {k: row[k] for k in _GOVERNING_ROW_KEYS if k in row and _public_scalar(row[k])}
-    if isinstance(row.get("superseded_by"), list):
-        out["superseded_by"] = [x for x in row["superseded_by"] if _public_scalar(x)]
-    out["evidence"] = _public_governing_evidence(row.get("evidence"))
+    """The allowlisted public shape of one governing `trail.db` row: `_GOVERNING_ROW_KEYS` path-free scalars,
+    (``None`` when missing or unsafe), ``is_superseded`` and the decision-specific ``evidence``."""
+    out = {k: _pub_row_value(row.get(k)) for k in _GOVERNING_ROW_KEYS}
+    out["is_superseded"] = row.get("is_superseded") is True
+    out["evidence"] = _public_governing_evidence(row.get("decision"), row.get("evidence"))
     return out
 
 

@@ -768,6 +768,10 @@ class TestLightweightStatusCounts(unittest.TestCase):
                 db.rmdir() if shape == "dir" else db.unlink()
 
 
+_PUBLIC_GOVERNING_KEYS = ("id", "ts", "workstream", "repo_slug", "phase", "card_id", "decision", "result",
+                          "is_superseded", "evidence")
+
+
 class TestEmbeddedGoverningTrail(unittest.TestCase):
     T = "acme-api-governed"
 
@@ -832,12 +836,11 @@ class TestEmbeddedGoverningTrail(unittest.TestCase):
             self.assertEqual(rows["spawn_verify"]["evidence"], {
                 "panel_id": "vp_abc", "panel_lanes": [{"verify_code_task_id": "t_v0"}, {"verify_code_task_id": "t_v1"}]})
             consensus = rows["verify_panel_consensus"]
-            self.assertEqual((consensus["result"], consensus["is_superseded"], consensus["superseded_by"]),
-                             ("pass", False, []))
-            self.assertEqual(consensus["evidence"]["lanes"], [{"task_id": "t_v0", "verdict": "pass"},
-                                                              {"task_id": "t_v1", "verdict": "pass"}])
-            self.assertEqual(consensus["evidence"]["lane_fingerprint"], [["t_v0", "pass"], ["t_v1", "pass"]])
-            self.assertNotIn("disagreement_summary", consensus["evidence"])
+            self.assertEqual((consensus["result"], consensus["is_superseded"]), ("pass", False))
+            self.assertEqual(consensus["evidence"], {"panel_id": "vp_abc",
+                                                     "lanes": [{"task_id": "t_v0"}, {"task_id": "t_v1"}]})
+            for row in rows.values():
+                self.assertEqual(set(row), set(_PUBLIC_GOVERNING_KEYS), row["decision"])
             self.assertEqual((rows["design_approved"]["card_id"], rows["design_approved"]["phase"],
                               rows["design_approved"]["evidence"]), ("t_g", "design", {}))
             self.assertEqual(rows["merge_pr"]["evidence"], {"repo": "omnim-ai/factonio", "pr_number": 7,
@@ -847,6 +850,69 @@ class TestEmbeddedGoverningTrail(unittest.TestCase):
             summary = client.get("/api/plugins/factonio/workstreams?session_id=s_gov")
             self.assertEqual(summary.json()["workstreams"][0]["state"], "completed")
             self.assertNotIn("/srv/private", summary.text)
+
+    def _governing(self, *decisions: tuple[str, dict[str, Any]]) -> tuple[str, dict[str, list[dict[str, Any]]]]:
+        """Log ``decisions`` (a ``supersedes_id`` of ``"<prev>"`` links to the previous row), then project `/cards`."""
+        from factonio import trail
+
+        with isolated_hermes_home() as home:
+            _seed_governed(home / "kanban.db", self.T)
+            prev: dict[str, Any] = {}
+            for decision, kwargs in decisions:
+                if kwargs.get("supersedes_id") == "<prev>":
+                    kwargs = {**kwargs, "supersedes_id": prev["id"]}
+                prev = trail.log_decision(decision, workstream=self.T, **kwargs)
+            body = _api_client().get(f"/api/plugins/factonio/cards?workstream={self.T}")
+        self.assertEqual(body.status_code, 200, body.text)
+        rows: dict[str, list[dict[str, Any]]] = {}
+        for row in body.json()["workstreams"][self.T]["governing_trail"]:
+            self.assertEqual(set(row), set(_PUBLIC_GOVERNING_KEYS))
+            rows.setdefault(row["decision"], []).append(row)
+        return body.text, rows
+
+    def test_design_rows_never_expose_evidence_or_supersession_links(self):
+        text, rows = self._governing(
+            ("request_design_revision", {"phase": "design", "card_id": "t_g", "evidence": {"panel_id": "vp_abc"}}),
+            ("design_approved", {"phase": "design", "card_id": "t_g", "supersedes_id": "<prev>",
+                                 "evidence": {"repo": "file:///srv/private/repo", "url": "file:///srv/private/report",
+                                              "pr_number": -1, "panel_id": "vp_deadbeef"}}),
+        )
+        self.assertEqual([r["evidence"] for r in rows["design_approved"] + rows["request_design_revision"]], [{}, {}])
+        self.assertEqual([r["is_superseded"] for r in rows["request_design_revision"]], [True])
+        for needle in ("file://", "/srv/private", "supersedes_id", "superseded_by", "vp_deadbeef"):
+            self.assertNotIn(needle, text)
+
+    def test_consensus_disagreement_summary_drops_embedded_paths_anywhere(self):
+        unsafe = ("Report at /srv/private/panel/notes.md", "see file://x", "see ~/notes", r"see C:\notes",
+                  r"see \\host\share", "a\x00b", "   ")
+        text, rows = self._governing(*[
+            ("verify_panel_consensus", {"phase": "verify", "result": "reject", "evidence": {
+                "panel_id": f"vp_{i:06x}", "has_disagreement": True, "disagreement_summary": summary,
+                "lane_count": 2, "expected_lane_count": True, "missing_lane_ids": ["t_ok", "/srv/private/x"]}})
+            for i, summary in enumerate((*unsafe, "code=pass, behavior=reject"))
+        ])
+        self.assertNotIn("/srv/private", text)
+        by_panel = {r["evidence"]["panel_id"]: r["evidence"] for r in rows["verify_panel_consensus"]}
+        safe = by_panel.pop(f"vp_{len(unsafe):06x}")
+        self.assertEqual(safe, {"panel_id": f"vp_{len(unsafe):06x}", "has_disagreement": True, "lane_count": 2,
+                                "disagreement_summary": "code=pass, behavior=reject", "missing_lane_ids": ["t_ok"]})
+        self.assertEqual([("disagreement_summary" in ev) for ev in by_panel.values()], [False] * len(unsafe))
+
+    def test_merge_pr_evidence_keeps_only_positive_prs_canonical_repos_and_github_urls(self):
+        bad = {"pr_number": -1, "repo": "file:///srv/private/repo", "url": "file:///srv/private/report", "why": "x"}
+        text, rows = self._governing(
+            ("merge_pr", {"phase": "merge", "result": "merged", "card_id": "t_bad", "evidence": bad}),
+            ("merge_pr", {"phase": "merge", "result": "merged", "card_id": "t_bool", "evidence": {
+                "pr_number": True, "repo": "omnim-ai/factonio", "url": "http://github.com/omnim-ai/factonio/pull/7"}}),
+            ("merge_pr", {"phase": "merge", "result": "merged", "card_id": "t_ok", "evidence": {
+                "pr_number": 7, "repo": "omnim-ai/factonio", "url": "https://github.com/omnim-ai/factonio/pull/7"}}),
+        )
+        self.assertNotIn("/srv/private", text)
+        self.assertNotIn("file://", text)
+        self.assertEqual({r["card_id"]: r["evidence"] for r in rows["merge_pr"]}, {
+            "t_bad": {}, "t_bool": {"repo": "omnim-ai/factonio"},
+            "t_ok": {"pr_number": 7, "repo": "omnim-ai/factonio", "url": "https://github.com/omnim-ai/factonio/pull/7"},
+        })
 
 
 class TestStatusCountsParseVerdictJson(unittest.TestCase):
