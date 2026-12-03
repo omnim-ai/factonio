@@ -88,7 +88,7 @@ Complete with `kanban_complete`: a short `summary` and this `metadata` shape (fu
 
 ```json
 {
-  "phase": "verify-diff", "verdict": "pass", "repo": "owner/repo", "pr_number": 42,
+  "phase": "verify-code", "verdict": "pass", "repo": "owner/repo", "pr_number": 42,
   "head_sha": "<40-char commit sha>", "gate_integrity": "clean", "mechanical_verify_receipt": "d_<id>",
   "blast_radius": [{"change": "...", "safe_because": "...", "proof": "<command -> output>", "level": 4}],
   "dropped": [{"hypothesis": "...", "cleared_because": "..."}],

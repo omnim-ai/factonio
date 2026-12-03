@@ -135,7 +135,7 @@ Before each scenario, establish the preconditions a real user or caller would ha
 
 ```json
 {
-  "phase": "verify-blackbox",
+  "phase": "verify-behavior",
   "verdict": "inconclusive",
   "repo": "owner/repo",
   "pr_number": 42,

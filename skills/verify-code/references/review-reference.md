@@ -171,7 +171,7 @@ Applicability checks:
 
 ```json
 {
-  "phase": "verify-diff",
+  "phase": "verify-code",
   "verdict": "pass",
   "repo": "owner/repo",
   "pr_number": 42,

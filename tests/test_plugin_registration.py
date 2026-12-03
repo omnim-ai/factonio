@@ -1348,23 +1348,34 @@ class TestCanonicalSkillsAndGlossaryCopy(unittest.TestCase):
         for skill in ("build", "verify-code", "verify-behavior"):
             self.assertRegex(layout, rf"\n  {re.escape(skill)}/SKILL\.md ")
 
-    def test_repo_docs_document_retry_aliases_canonical_phases_and_legacy_names(self):
+    def test_repo_docs_document_canonical_contracts_and_historical_read_compat(self):
         docs = self._repo_docs()
         arch = "\n".join(docs[rel] for rel in docs if rel.startswith("docs/architecture/"))
         for label, text, needles in (("README.md", docs["README.md"], (
-            "--max-retries N", "`max_retries`", "`max_fix_rounds`", "`factonio_add_repo`", "`factonio_update_repo`",
+            "--max-retries N", "`max_retries`", "`default_max_retries`", "`factonio_add_repo`", "`factonio_update_repo`",
             "`PATCH /repos/{slug}`", "hermes factonio models [--repo SLUG] [--phase P]", "--phase build",
             "`factonio:build`", "`factonio:verify-code`", "`factonio:verify-behavior`",
-            "`[build]`", "`[verify:code]`", "`[verify:behavior]`",
-            "`default_max_fix_rounds`", "`factonio_implement`", "`factonio_spawn_build`",
-            "all 17 agent tool names", "all 23 CLI subcommands", "historical `trail.db` rows",
+            "`[build]`", "`[verify:code]`", "`[verify:behavior]`", "`factonio_build`", "`factonio_spawn_build`",
+            "`verify_code_task_id` / `verify_behavior_task_id` / `code_model` / `behavior_model`",
+            "all 17 agent tool names", "all 24 CLI subcommands", "historical `trail.db` rows",
+            "Historical read compatibility (read-only)", "`default_max_fix_rounds`", "`factonio_implement`",
         )), ("docs/architecture/", arch, (
-            "`validators.resolve_retry_limit_pair`", "`max_retries`", "`default_max_fix_rounds`",
-            "`verify_code_task_id`", "`verify_blackbox_task_id`", "`phase=\"build\"`", "`normalizeWirePhase`",
+            "`validators.validate_retry_limit`", "`max_retries`", "`default_max_retries`", "`default_max_fix_rounds`",
+            "`verify_code_task_id`", "`verify_behavior_task_id`", "`phase=\"build\"`", "`normalizeWirePhase`",
+            "`spawn_build_card`", "`retry_cap_reached`", "`avg_runs_per_build_card`",
         ))):
             for needle in needles:
                 with self.subTest(doc=label, needle=needle):
                     self.assertIn(needle, text)
+        retired = ("resolve_retry_limit_pair", "factonio_spawn_implement", "spawn_implementation_card",
+                   "resolve_default_max_fix_rounds", "fix_cap_reached",
+                   "[--max-fix-rounds N]", "alias of `--max-fix-rounds`", "persisted as `max_fix_rounds`")
+        skills = {str(p.relative_to(PLUGIN_ROOT)): p.read_text(encoding="utf-8") for p in (PLUGIN_ROOT / "skills").rglob("*.md")}
+        for rel, text in {**docs, **skills}.items():
+            stale = retired + (('"implement"', '"verify-diff"', '"verify-blackbox"') if rel in skills else ())
+            for phrase in stale:
+                with self.subTest(doc=rel, retired=phrase):
+                    self.assertNotIn(phrase, text)
 
 
 class TestMarketplaceCatalogReadiness(unittest.TestCase):

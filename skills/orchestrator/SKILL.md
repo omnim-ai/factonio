@@ -23,7 +23,7 @@ license: MIT
 
 1. Confirm registration with `factonio_status` (else `factonio_add_repo`). Ask one batch of clarifying questions only on ambiguous scope.
    - **"No is an acceptable answer":** push back with evidence and an alternative when a request is unsafe, solved, contradicted, or not worth its cost.
-2. Change `merge_method`, `max_fix_rounds`, `default_branch` or `design_provider` with `factonio_update_repo(repo, <only changed fields>)`, never by re-adding. Policy fields are owner-only (`hermes factonio update <repo> --publish-policy ask ...` or the Dashboard). `publish_policy` is `auto` (Build opens the PR) or `ask` (local-only until the user approves, §4b).
+2. Change `merge_method`, `max_retries`, `default_branch` or `design_provider` with `factonio_update_repo(repo, <only changed fields>)`, never by re-adding. Policy fields are owner-only (`hermes factonio update <repo> --publish-policy ask ...` or the Dashboard). `publish_policy` is `auto` (Build opens the PR) or `ask` (local-only until the user approves, §4b).
 3. Workstream Modes: **Feature (`kind="feature"`):** Define -> optional Design -> Build -> Verify -> Merge; **Bug (`kind="bug"`):** diagnosis first; **Quick (`kind="quick"`):** Build first; **Refactor (`kind="refactor"`):** characterization tests, zero drift; **Performance (`kind="perf"`):** 7 pre-optimization questions plus `benchmark-checklist`; **Investigation (`kind="investigate"`):** one read-only Card writes `investigation.md` at `report_path`, `skip_define` is rejected (`hermes factonio start <repo> '<request>' --kind investigate`).
 4. For an Escaped Regression, pass `escaped_from="<verify_card_id>"` to `factonio_start` (Define then owes a `Verification Gap Analysis`).
 
@@ -39,7 +39,7 @@ When Define reports `has_ui: true` (or the user asks) and `design_provider` is n
 
 1. Inspect `spec.md` and metadata. Never open or quote `holdout/` files in Build briefs or summaries.
    - **Verification-contract disclosure boundary:** with `.factonio/`, Build Cards carry a holdout-free `## Repo Verification Contract`; Behavior Check gets `## Repo Verification Harness` + `acceptance.md` (or `spec.md` criteria) + `holdout/`; Code Check gets `spec.md` only.
-2. Dispatch independent Units in parallel with `factonio_spawn_implement` (dependencies via `parents`); then end your turn (no sleep-polling).
+2. Dispatch independent Units in parallel with `factonio_spawn_build` (dependencies via `parents`); then end your turn (no sleep-polling).
 3. **Stacked Units:** pass `base_branch=<parent head branch>`, `stack_parent_pr=<parent PR>`, `parents=[<parent impl card>]`.
 4. **Local-only Units (`publish_policy: ask`):** workers never push; they report `branch`, `base_branch`, `head_sha`, `pr_title`, `pr_body`.
 
@@ -52,7 +52,7 @@ When Define reports `has_ui: true` (or the user asks) and `design_provider` is n
    - **Formal upkeep:** on `stale_formal_specs`, run a `factonio:verify-formal` upkeep pass before trusting it.
    - **Earned fast path:** derived from the passing receipt (or explicit `fast_path`) by `evaluate_verification_fast_path`; Mechanical Checks always run, only a clean pass skips Behavior Check.
 3. **High-Rigor Verification Panel:** `rigor: "high"` **fails closed** without >= 2 vendor families in `verify_panel`; only `factonio_evaluate_panel` `consensus: pass` counts (quote `disagreement_summary`).
-4. On `reject`, spawn a Retry within `max_fix_rounds` (Behavior Check findings as symptoms only); over budget, escalate.
+4. On `reject`, spawn a Retry within `max_retries` (Behavior Check findings as symptoms only); over budget, escalate.
 5. Behavior Check `verdict: inconclusive` is **not passed**: it blocks auto-merge; fix `disclosed_limits` or ask.
 6. **Fresh worker by default:** every Retry is a new Card carrying the findings.
 7. **Attack the Premise on Retry 3:** after 2 failed Retries on the same gate or module, the Card probes the shared assumption and sweeps the whole defect class (`factonio:build` §3c), then escalate.

@@ -186,7 +186,7 @@ When the Card says `Publish policy: ask` (or carries a `## Local-Only Delivery (
    ```
    If updating an existing PR for a Retry, push the fix commits to the same branch and leave a brief comment summarizing what changed.
 4. Capture the live PR number, URL, and `head_sha` once via `factonio_pr_gate(repo, pr_number)`.
-5. **Never sleep-poll pending CI:** once local tests and `.factonio/` pre-flight pass and the branch is pushed, complete the Card immediately so the worker slot is freed (the orchestrator tracks pending GitHub CI via `factonio_pr_gate` and Mechanical Verification). Only inspect `gh run view <id> --log-failed`, fix, and push when CI has already failed or on a CI-fix Retry (up to `max_fix_rounds`).
+5. **Never sleep-poll pending CI:** once local tests and `.factonio/` pre-flight pass and the branch is pushed, complete the Card immediately so the worker slot is freed (the orchestrator tracks pending GitHub CI via `factonio_pr_gate` and Mechanical Verification). Only inspect `gh run view <id> --log-failed`, fix, and push when CI has already failed or on a CI-fix Retry (up to `max_retries`).
 
 Keep the PR body a crisp briefing of at most 40 lines that a reviewer can read in one pass. Drop any heading that would be empty. Put verbose logs, full test output, or long traces in a PR comment or a linked file, not in the body.
 
@@ -245,7 +245,7 @@ Published PR:
 
 ```json
 {
-  "phase": "implement",
+  "phase": "build",
   "repo": "owner/repo",
   "pr_number": 42,
   "published_pr": "https://github.com/owner/repo/pull/42",
@@ -261,7 +261,7 @@ Local-only (`publish_policy: ask`): omit `pr_number` / `published_pr` and report
 
 ```json
 {
-  "phase": "implement",
+  "phase": "build",
   "repo": "owner/repo",
   "publish_policy": "ask",
   "branch": "<local worktree branch>",

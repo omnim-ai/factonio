@@ -41,7 +41,7 @@ harness/                     Repository-local `.factonio/` Harness (facade `__in
   approval.py                Owner approval: canonical SHA-256 command digest, locked `harness_approvals.json`, fail-closed guards
   audit.py                   Read-only drift audit and drift classification
 repos/                       GitHub Repository operations; `__init__.py` is the public facade and patch-seam owner
-  registry.py                Repository registration, validation, `gh` inspection, registry CRUD, `max_retries` / `max_fix_rounds` alias reconciliation
+  registry.py                Repository registration, validation, `gh` inspection, registry CRUD, `max_retries` validation (historical `max_fix_rounds` read-only)
   git_ops.py                 Pure git helpers: patch-id continuity, trunk drift, default-branch sync, stacked-branch seeding
   pr_gate.py                 Exact-HEAD GraphQL Merge Gate (`pr_gate`) and stack gate (pagination, retry, tiers, trail rows)
   publish_merge.py           Exact-HEAD `merge_pr` and exact-SHA `publish_pr`
