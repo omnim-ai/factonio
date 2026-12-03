@@ -555,5 +555,82 @@ class TestWorkstreamsApi(unittest.TestCase):
                 db.rmdir() if shape == "dir" else db.unlink()
 
 
+def _seed_governed(db_path: Path, tenant: str) -> None:
+    """One PR unit verified by a two-lane panel `vp_abc`, plus a done shared design card `t_g`."""
+    now = time.time() - 1_000.0
+    pr = {"repo": "omnim-ai/factonio", "pr_number": 7}
+    with contextlib.closing(_init_kanban_db(db_path)) as conn:
+        _insert_card(conn, task_id="t_g", title="[design] D", tenant=tenant, session_id="s_gov",
+                     skill="factonio:design", created_at=now - 10)
+        _insert_card(conn, task_id="t_b", title="[build] U", tenant=tenant, session_id="s_gov",
+                     skill="factonio:build", created_at=now, body="- Unit: `u1`\n", run_meta=pr, parents=("t_g",))
+        for i, vendor in enumerate(("openai", "anthropic")):
+            _insert_card(conn, task_id=f"t_v{i}", title="[verify:code] omnim-ai/factonio#7", tenant=tenant,
+                         session_id="s_gov", skill="factonio:verify-code", created_at=now + 2 + i,
+                         body=f"- Unit: `u1`\n- Verification panel: `vp_abc` (rigor=`high`, vendor=`{vendor}`, "
+                              "model=`m`)\n", run_meta={**pr, "verdict": "pass"}, parents=("t_b",))
+        conn.commit()
+
+
+class TestGoverningTrailRowsSurviveUnrelatedActivity(unittest.TestCase):
+    """`GET /workstreams` reads governing panel / design decisions regardless of later unrelated trail rows."""
+
+    T = "acme-api-governed"
+
+    def _summary(self, client: TestClient) -> dict[str, Any]:
+        body = client.get("/api/plugins/factonio/workstreams?session_id=s_gov").json()
+        self.assertEqual([w["tenant"] for w in body["workstreams"]], [self.T])
+        return body["workstreams"][0]
+
+    def _noise(self, count: int = 205) -> None:
+        from factonio import trail
+
+        for _ in range(count):
+            trail.log_decision("pr_gate", tenant=self.T, phase="verify", actor="orchestrator", why="poll",
+                               evidence={"repo": "omnim-ai/factonio", "pr_number": 7}, result="pending")
+
+    def test_panel_consensus_pass_survives_205_unrelated_rows_until_superseded(self):
+        from factonio import trail
+
+        with isolated_hermes_home() as home:
+            _seed_governed(home / "kanban.db", self.T)
+            consensus = trail.log_decision("verify_panel_consensus", tenant=self.T, phase="verify",
+                                           actor="orchestrator", why="ok", result="pass",
+                                           evidence={"panel_id": "vp_abc", "lanes": ["t_v0", "t_v1"]})
+            client = _api_client()
+            expected = ("completed", [("Passed", True)])
+            ws = self._summary(client)
+            self.assertEqual((ws["state"], [(u["badge"], u["is_complete"]) for u in ws["units"]]), expected)
+            self._noise()
+            ws = self._summary(client)
+            self.assertEqual((ws["state"], [(u["badge"], u["is_complete"]) for u in ws["units"]]), expected)
+            trail.log_decision("note", tenant=self.T, phase="verify", actor="human", why="reopen",
+                               supersedes_id=consensus["id"])
+            ws = self._summary(client)
+            self.assertEqual((ws["state"], [(u["badge"], u["is_complete"]) for u in ws["units"]]),
+                             ("active", [("Pending", False)]))
+
+    def test_design_approval_survives_205_unrelated_rows_until_superseded(self):
+        from factonio import trail
+
+        with isolated_hermes_home() as home:
+            _seed_governed(home / "kanban.db", self.T)
+            with contextlib.closing(sqlite3.connect(str(home / "kanban.db"))) as conn:
+                conn.execute("DELETE FROM tasks WHERE id != 't_g'")
+                conn.commit()
+            client = _api_client()
+            self.assertEqual(self._summary(client)["framing"]["design"], "awaiting")
+            approval = trail.log_decision("design_approved", tenant=self.T, phase="design", card_id="t_g",
+                                          actor="human", why="ship it")
+            self._noise()
+            ws = self._summary(client)
+            self.assertEqual((ws["framing"]["design"], ws["human_badge"], ws["human_turn"]), ("done", None, False))
+            trail.log_decision("note", tenant=self.T, phase="design", actor="human", why="redo",
+                               supersedes_id=approval["id"])
+            ws = self._summary(client)
+            self.assertEqual((ws["framing"]["design"], ws["human_badge"], ws["human_turn"]),
+                             ("awaiting", "Approve design", True))
+
+
 if __name__ == "__main__":
     unittest.main()
