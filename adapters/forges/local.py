@@ -100,11 +100,6 @@ def _git(cwd: Path, args: list[str], what: str) -> str:
     return require_ok(run_git(args, cwd=cwd, timeout=120), what)
 
 
-def _is_clean(cwd: Path) -> bool:
-    proc = run_git_ro(["status", "--porcelain=v1", "-z", "--untracked-files=no"], cwd=cwd, capture_errors=True)
-    return proc.returncode == 0 and not proc.stdout
-
-
 def _worktrees_on(cwd: Path, branch: str) -> list[Path]:
     """The (resolved) worktrees that have ``branch`` checked out."""
     proc = run_git_ro(["worktree", "list", "--porcelain", "-z"], cwd=cwd, capture_errors=True)
@@ -224,8 +219,7 @@ class LocalForgeAdapter:
         if branch == base:
             raise ForgeError(f"cannot land {branch!r} onto itself")
         _current_branch(cwd)
-        status = require_ok(run_git_ro(["status", "--porcelain=v1", "-z", "--untracked-files=no"], cwd=cwd,
-                                       capture_errors=True), "git status")
+        status = require_ok(run_git_ro(["status", "--porcelain=v1", "-z"], cwd=cwd, capture_errors=True), "git status")
         if status:
             raise ForgeError("the checkout has uncommitted changes")
         head, base_sha = _branch_sha(cwd, branch), _branch_sha(cwd, base)

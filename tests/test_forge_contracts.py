@@ -739,6 +739,27 @@ class TestLocalAdapter(unittest.TestCase):
         self.assertIn("already merged", self._land("merge").error)
         self.assertEqual(self.local.inspect_change(self.repo, "feat/x", checkout=self.cwd).state, "merged")
 
+    def test_an_untracked_file_colliding_with_the_change_refuses_before_publishing(self) -> None:
+        _git(self.cwd, "switch", "-q", "feat/x")
+        self.head = _commit(self.cwd, {"new.txt": "verified feature\n"}, "add new.txt")
+        _git(self.cwd, "switch", "-q", "main")
+        (self.cwd / "new.txt").write_text("operator untracked work\n", encoding="utf-8")
+        res = self._land("merge", delete_branch=True)
+        self.assertEqual((res.ok, res.merged, res.landed_sha), (False, False, None))
+        self.assertIn("uncommitted changes", res.error)
+        self.assertEqual((_git(self.cwd, "rev-parse", "main"), _git(self.cwd, "rev-parse", "feat/x")),
+                         (self.base, self.head))
+        self.assertEqual(_git(self.cwd, "status", "--porcelain"), "?? new.txt")
+        self.assertEqual((self.cwd / "new.txt").read_text(encoding="utf-8"), "operator untracked work\n")
+        (self.cwd / "new.txt").unlink()
+        (self.cwd / ".git" / "info" / "exclude").write_text("*.log\n", encoding="utf-8")
+        (self.cwd / "scratch.log").write_text("ignored\n", encoding="utf-8")
+        res = self._land("merge")
+        self.assertEqual((res.ok, res.merged, res.error), (True, True, None))
+        self.assertEqual((_git(self.cwd, "show", "main:new.txt"), _git(self.cwd, "status", "--porcelain")),
+                         ("verified feature", ""))
+        self.assertEqual((self.cwd / "scratch.log").read_text(encoding="utf-8"), "ignored\n")
+
     def test_a_failed_landing_leaves_the_base_untouched(self) -> None:
         real = sys.modules["factonio.adapters.forges.local"]._git
 
