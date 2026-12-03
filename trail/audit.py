@@ -18,7 +18,7 @@ from ..vocabulary import (
     GATE_LOOSENING_TOKENS,
     norm_token_text,
 )
-from .store import facade, filter_sql, resolve_db_path, row_to_dict, row_workstream, workstream_column
+from .store import facade, filter_sql, read_trail_snapshot, resolve_db_path, row_to_dict, row_workstream, workstream_column
 
 _HIGH_STAKES_PHASES = frozenset({"verify", "escape", "retro", "merge", "publish"})
 _OVERRIDE_DECISION_TOKENS = ("override", "countersign")
@@ -405,30 +405,56 @@ def audit_trail_evidence(
     try:
         with closing(seams._open_trail_ro(path)) as conn:
             conn.execute(f"PRAGMA busy_timeout={seams._BUSY_TIMEOUT_MS}")
-            where_sql, params = filter_sql(workstream=workstream, repo=repo, phase=phase, card_id=card_id, since=None,
-                                           workstream_col=workstream_column(conn, "decisions"))
-            rows = conn.execute(
-                f"SELECT rowid AS _seq, * FROM decisions{where_sql} ORDER BY ts ASC, rowid ASC", params
-            ).fetchall()
-            superseded = {
-                r[0]
-                for r in conn.execute("SELECT supersedes_id FROM decisions WHERE supersedes_id IS NOT NULL")
-            }
-            marks = ", ".join("?" for _ in _RESOLVING_RESULTS)
-            archive_marks = ", ".join("?" for _ in _ARCHIVING_RESULTS)
-            partial_marks = ", ".join("?" for _ in _PARTIAL_ARCHIVE_RESULTS)
-            resolvers = [
-                _resolver(r)
-                for r in conn.execute(
-                    f"SELECT rowid AS _seq, * FROM decisions"
-                    f" WHERE lower(trim(result)) IN ({marks})"
-                    f" OR (trim(decision) IN ({archive_marks}) AND lower(trim(result)) IN ({partial_marks}))",
-                    [*sorted(_RESOLVING_RESULTS), *sorted(_ARCHIVING_RESULTS), *_PARTIAL_ARCHIVE_RESULTS],
-                ).fetchall()
-                if r["id"] not in superseded
-            ]
+            return audit_trail_on_conn(conn, workstream=workstream, repo=repo, phase=phase, card_id=card_id)
     except (sqlite3.Error, OSError) as exc:
         return _unreadable(str(exc))
+
+
+def _active_resolvers(conn: sqlite3.Connection, superseded: set[Any]) -> list[_Resolver]:
+    marks = ", ".join("?" for _ in _RESOLVING_RESULTS)
+    archive_marks = ", ".join("?" for _ in _ARCHIVING_RESULTS)
+    partial_marks = ", ".join("?" for _ in _PARTIAL_ARCHIVE_RESULTS)
+    return [
+        _resolver(r)
+        for r in conn.execute(
+            f"SELECT rowid AS _seq, * FROM decisions"
+            f" WHERE lower(trim(result)) IN ({marks})"
+            f" OR (trim(decision) IN ({archive_marks}) AND lower(trim(result)) IN ({partial_marks}))",
+            [*sorted(_RESOLVING_RESULTS), *sorted(_ARCHIVING_RESULTS), *_PARTIAL_ARCHIVE_RESULTS],
+        ).fetchall()
+        if r["id"] not in superseded
+    ]
+
+
+def audit_trail_on_conn(
+    conn: sqlite3.Connection,
+    *,
+    workstream: Optional[str] = None,
+    repo: Optional[str] = None,
+    phase: Optional[str] = None,
+    card_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """`audit_trail_evidence` over the caller's open read-only ``conn``: its rows, supersession set and resolvers
+    are read inside one `read_trail_snapshot` (joining the caller's snapshot when one is already open).
+
+    Raises ``sqlite3.Error`` on an unreadable store; the path-validating wrapper maps it to ``ok=False``.
+    """
+    filters = {
+        "workstream": workstream or None,
+        "repo": repo or None,
+        "phase": phase or None,
+        "card_id": card_id or None,
+    }
+    with read_trail_snapshot(conn):
+        where_sql, params = filter_sql(workstream=workstream, repo=repo, phase=phase, card_id=card_id, since=None,
+                                       workstream_col=workstream_column(conn, "decisions"))
+        rows = conn.execute(
+            f"SELECT rowid AS _seq, * FROM decisions{where_sql} ORDER BY ts ASC, rowid ASC", params
+        ).fetchall()
+        superseded = {
+            r[0] for r in conn.execute("SELECT supersedes_id FROM decisions WHERE supersedes_id IS NOT NULL")
+        }
+        resolvers = _active_resolvers(conn, superseded)
 
     findings: list[dict[str, Any]] = []
     active = 0

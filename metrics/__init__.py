@@ -4,7 +4,7 @@ Public facade for the ``metrics/`` subpackage: `kpi` (factory KPIs, Mechanical C
 capture) and `cards` (Thread Cards and their workstream / arena enrichment). Every public name, re-export and
 legacy private alias of the former monolithic ``metrics.py`` is importable from here, and this module is the
 single home of every patchable seam: the submodules look ``record_metric_snapshot``, ``compute_metrics``,
-``default_kanban_db_path``, ``query_decisions``, ``summarize_trail``, ``summarize_metric_snapshots``,
+``default_kanban_db_path``, ``query_decisions``, ``query_decisions_by_name``, ``summarize_trail``, ``summarize_metric_snapshots``,
 ``best_effort``, ``list_repos``, ``resolve_default_max_retries``, ``get_root_hermes_home_path``,
 ``list_arena_summaries``, ``workstream_modes_from_trail``, ``workstream_repos_from_trail``, ``mechanical_verify_from_trail``,
 ``merged_prs_from_trail``, ``governing_decisions_from_trail``, ``read_summary_details``, ``_open_ro``, ``_table_columns`` and ``logger`` up here at call time, so
@@ -47,6 +47,7 @@ from ..trail import (
     mechanical_verify_from_trail,
     merged_prs_from_trail,
     query_decisions,
+    query_decisions_by_name,
     read_live_check_progress,
     record_metric_snapshot,
     summarize_metric_snapshots,
@@ -77,7 +78,7 @@ from ..verification import (  # public re-exports: verification projections move
 )
 from ..vocabulary import INCONCLUSIVE_VERDICTS, REJECT_VERDICTS, VERIFY_PHASES
 
-from .cards import session_workstreams, thread_cards
+from .cards import session_workstreams, status_counts, thread_cards
 from .kpi import (
     RANGE_SECONDS,
     capture_metrics_snapshot,
@@ -145,12 +146,14 @@ __all__ = [
     "parse_panel_tag",
     "parse_workstream_mode",
     "query_decisions",
+    "query_decisions_by_name",
     "read_live_check_progress",
     "record_metric_snapshot",
     "resolve_default_max_retries",
     "resolve_kanban_db_path",
     "safe_workstream_dirname",
     "session_workstreams",
+    "status_counts",
     "summarize_metric_snapshots",
     "summarize_panel",
     "summarize_trail",

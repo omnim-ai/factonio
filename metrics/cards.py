@@ -65,6 +65,7 @@ from .workstream_summary import (
     key_is_merged,
     order_workstreams,
     positive_int,
+    public_governing_row,
     session_counts,
     summarize_workstream,
     workstream_unresolved_attention,
@@ -411,8 +412,10 @@ def _resolve_workstreams(
     snapshots: Optional[Mapping[str, WorkstreamSnapshot]] = None,
 ) -> dict[str, dict[str, Any]]:
     """``{workstream: {mode, read_only, report_exists, max_retries, merged_prs,
-    mechanical_verifications, closed, closed_reason, units, planned_units}}``; ``mechanical_verifications`` merges completed receipts with
-    active live Mechanical Verification progress per ``(repo_slug, target)`` (`merge_live_gates`).
+    mechanical_verifications, closed, closed_reason, units, planned_units, governing_trail}}``; ``mechanical_verifications`` merges completed receipts with
+    active live Mechanical Verification progress per ``(repo_slug, target)`` (`merge_live_gates`); ``governing_trail``
+    is every panel, design and merged-PR `trail.db` row of the workstream, unwindowed and projected to its allowlisted
+    public shape (`public_governing_row`; ``None``: `trail.db` unreadable).
 
     ``snapshots`` are the workstreams' full snapshots preloaded on the caller's connection; when omitted they are
     batch-loaded over one fresh connection. Strictly read-only (never mkdir, never creates `kanban.db` /
@@ -433,6 +436,7 @@ def _resolve_workstreams(
         repo_aliases=_repo_aliases(repos), db_path=trail_db,
     )
     gates = _facade().mechanical_verify_from_trail(workstream_ids, db_path=trail_db)
+    governing = _facade().governing_decisions_from_trail(workstream_ids, db_path=trail_db)
     live = _facade().read_live_check_progress(workstream_ids)
     page_by_workstream: dict[Any, list[Mapping[str, Any]]] = {}
     for c in cards:
@@ -456,6 +460,8 @@ def _resolve_workstreams(
             max_retries=entry["max_retries"], merged_prs=entry["merged_prs"],
         ))
         entry["planned_units"] = _define_planned_units(snapshot, mode)
+        rows = governing.get(workstream, [])
+        entry["governing_trail"] = None if rows is None else [public_governing_row(r) for r in rows]
         out[workstream] = entry
     return out
 
@@ -545,23 +551,156 @@ def session_workstreams(
     sid = session_id.strip() if isinstance(session_id, str) else ""
     if not sid:
         return empty_session()
-    result, workstreams, workstream_ids, run_starts = _load_thread_cards(
+    result, workstreams, _workstream_ids, run_starts = _load_thread_cards(
         db_path, session_id=sid, workstream=None, assignee=assignee, limit=None, ungrouped=False, trail_db=trail_db
     )
     cards = result["cards"]
     enrich_with_summaries(cards, workstreams, run_starts)
-    trail_rows = _facade().governing_decisions_from_trail(workstream_ids, db_path=trail_db)
     repos = sorted({str(c["pr"]["repo"]) for c in cards if isinstance(c.get("pr"), dict) and c["pr"].get("repo")})
     by_workstream: dict[str, list[dict[str, Any]]] = {}
     for card in cards:
         workstream = card.get("workstream")
         by_workstream.setdefault(workstream if isinstance(workstream, str) and workstream.strip() else "", []).append(card)
     summaries = [
-        summarize_workstream(t, group, workstreams.get(t), trail_rows.get(t, []), repos=repos)
+        summarize_workstream(t, group, workstreams.get(t), (workstreams.get(t) or {}).get("governing_trail", []),
+                             repos=repos)
         for t, group in by_workstream.items()
     ]
     ordered = order_workstreams(summaries)
     return {"session_id": sid, "workstreams": ordered, "counts": session_counts(ordered)}
+
+
+# Latest run of every live card whose verdict could be reject / inconclusive: any non-empty run metadata (parsed
+# by `card_verdict`'s exact JSON parser, so an escaped ``verdict`` key still counts) or a fail-closed run outcome
+# (`explicit_verify_verdict`). `card_verdict` re-decides each candidate exactly.
+_VERDICT_OUTCOMES = tuple(sorted({"changes_requested", *INCONCLUSIVE_VERDICTS}))
+_VERDICT_CANDIDATES_SQL = (
+    f"SELECT t.id, t.title, t.status, t.{WORKSTREAM_SELECT}, t.skills, r.outcome, r.metadata FROM tasks t "
+    "JOIN task_runs r ON r.id = (SELECT MAX(r2.id) FROM task_runs r2 WHERE r2.task_id = t.id) "
+    "WHERE t.assignee = ? AND t.status != 'archived' AND (coalesce(r.metadata, '') != ''"
+    + "".join(" OR instr(lower(coalesce(r.outcome, '')), ?) > 0" for _ in _VERDICT_OUTCOMES) + ")"
+)
+
+
+def _status_tally(conn: sqlite3.Connection, assignee: str) -> dict[str, int]:
+    """`_empty_counts` with exact per-status and ``total`` counts over every live card of ``assignee`` (no clip)."""
+    counts = _empty_counts()
+    for r in conn.execute(
+        "SELECT status, COUNT(*) AS n FROM tasks WHERE assignee = ? AND status != 'archived' GROUP BY status",
+        (assignee,),
+    ):
+        st, n = str(r["status"] or ""), int(r["n"])
+        if st in _COUNT_KEYS:
+            counts[st] += n
+        counts["total"] += n
+    return counts
+
+
+def _verdict_tally(conn: sqlite3.Connection, assignee: str) -> tuple[int, int, set[str]]:
+    """``(rejected, inconclusive, their workstream keys)`` over every live card's latest-run verdict."""
+    rejected = inconclusive = 0
+    keys: set[str] = set()
+    for r in conn.execute(_VERDICT_CANDIDATES_SQL, (assignee, *_VERDICT_OUTCOMES)):
+        row = dict(r)
+        verdict = card_verdict(classify_phase(row), str(row["status"] or ""), [row])
+        if verdict in REJECT_VERDICTS:
+            rejected += 1
+        elif verdict in INCONCLUSIVE_VERDICTS:
+            inconclusive += 1
+        else:
+            continue
+        keys.add(str(row["workstream"] or ""))
+    return rejected, inconclusive, keys
+
+
+def _held_workstream_keys(conn: sqlite3.Connection, assignee: str) -> set[str]:
+    rows = conn.execute(
+        f"SELECT DISTINCT {WORKSTREAM_SELECT} FROM tasks WHERE assignee = ? AND status IN ('blocked', 'triage')",
+        (assignee,),
+    ).fetchall()
+    return {str(r["workstream"] or "") for r in rows}
+
+
+def _workstream_key_cards(conn: sqlite3.Connection, keys: list[str], assignee: str) -> list[dict[str, Any]]:
+    """Every live Thread Card of the ``keys`` groups (``""``: the workstream-less cards), unclipped."""
+    cols, live, col = _task_columns(conn), "assignee = ? AND status != 'archived'", KANBAN_WORKSTREAM_COLUMN
+    named = [k for k in keys if k]
+    rows = [dict(r) for r in chunked_in_query(
+        conn, f"SELECT {cols} FROM tasks WHERE {live} AND {col} IN ({{placeholders}}) ORDER BY created_at DESC",
+        named, prefix_params=(assignee,),
+    )]
+    if "" in keys:
+        rows += [dict(r) for r in conn.execute(
+            f"SELECT {cols} FROM tasks WHERE {live} AND ({col} IS NULL OR {col} = '') ORDER BY created_at DESC",
+            (assignee,),
+        )]
+    ids = [r["id"] for r in rows]
+    runs = load_runs_by_task(conn, ids) if ids else {}
+    parents = _card_parents(conn, ids) if ids else {}
+    cards: list[dict[str, Any]] = _build_thread_cards(rows, runs, parents)["cards"]
+    return cards
+
+
+def _status_unresolved(
+    conn: sqlite3.Connection, db_path: Path, keys: list[str], *, assignee: str,
+    repos: Optional[Mapping[str, Any]], trail_db: Optional[Path],
+) -> int:
+    """`_unresolved_attention_count` over every live card of the attention ``keys`` groups, merged PR units settled
+    from `trail.db` (read only when a named workstream needs attention)."""
+    cards = _workstream_key_cards(conn, keys, assignee)
+    named = [k for k in keys if k]
+    merged: Mapping[str, Sequence[Any]] = {}
+    if named:
+        snapshots = _load_snapshots(conn, db_path, named, assignee)
+        snapshot_rows = [row for snap in snapshots.values() if snap is not None for row in snap[0]]
+        registry = repos if repos is not None else _registry_snapshot()[0]
+        merged = _facade().merged_prs_from_trail(
+            named, card_prs_by_workstream=_collect_card_prs_by_workstream([*cards, *snapshot_rows]),
+            repo_aliases=_repo_aliases(registry), db_path=trail_db,
+        )
+    return _unresolved_attention_count(cards, merged_prs_by_workstream=merged)
+
+
+def _status_counts_on_conn(
+    conn: sqlite3.Connection, db_path: Path, *, assignee: str, repos: Optional[Mapping[str, Any]],
+    trail_db: Optional[Path],
+) -> dict[str, int]:
+    counts = _status_tally(conn, assignee)
+    if not counts["total"]:
+        return counts
+    rejected, inconclusive, keys = _verdict_tally(conn, assignee)
+    counts["rejected"], counts["inconclusive"] = rejected, inconclusive
+    counts["attention"] = counts["blocked"] + counts["triage"] + rejected + inconclusive
+    keys |= _held_workstream_keys(conn, assignee)
+    if keys:
+        counts["unresolved_attention"] = _status_unresolved(
+            conn, db_path, sorted(keys), assignee=assignee, repos=repos, trail_db=trail_db
+        )
+    return counts
+
+
+def status_counts(
+    db_path: Path,
+    *,
+    assignee: str = WORKER_PROFILE,
+    repos: Optional[Mapping[str, Any]] = None,
+    trail_db: Optional[Path] = None,
+) -> dict[str, int]:
+    """Exact, unclipped `GET /status` ``counts`` (every `thread_cards` ``counts`` key) over all live cards.
+
+    One read-only `kanban.db` connection and read snapshot: SQL ``GROUP BY status`` for the status / ``total``
+    counts and a latest-run projection for ``rejected`` / ``inconclusive``. Only attention-bearing workstreams
+    load their cards (and read `trail.db` merged PRs, ``repos`` registry aliases) for ``unresolved_attention``;
+    no `summaries.db`, arena or live-progress I/O ever. A missing, unreadable or corrupt `kanban.db` yields zeros.
+    """
+    conn = _open_ro_safe(db_path)
+    if conn is None:
+        return _empty_counts()
+    try:
+        with closing(conn), read_snapshot(conn):
+            return _status_counts_on_conn(conn, db_path, assignee=assignee, repos=repos, trail_db=trail_db)
+    except sqlite3.Error:
+        return _empty_counts()
 
 
 def _arena_summaries(workstream_ids: list[str], db_path: Path) -> list[dict[str, Any]]:
@@ -745,21 +884,19 @@ def _query_thread_task_rows(
     elif not workstream and limit is None:
         limit = _UNSCOPED_LIMIT
 
-    task_cols = _facade()._table_columns(conn, "tasks")
-    task_extra = ", last_failure_error" if "last_failure_error" in task_cols else ""
     clip = " LIMIT ?" if limit is not None else ""
     rows = conn.execute(
-        f"""
-        SELECT id, title, assignee, status, {WORKSTREAM_SELECT}, session_id, skills,
-               model_override, provider_override, block_kind,
-               created_at, started_at, completed_at, result, body{task_extra}
-          FROM tasks
-         WHERE {' AND '.join(where)}
-         ORDER BY created_at DESC{clip}
-        """,
+        f"SELECT {_task_columns(conn)} FROM tasks WHERE {' AND '.join(where)} ORDER BY created_at DESC{clip}",
         [*params, int(limit)] if limit is not None else params,
     ).fetchall()
     return [dict(r) for r in rows], ([] if workstream or ungrouped else workstream_ids)
+
+
+def _task_columns(conn: sqlite3.Connection) -> str:
+    """The `tasks` columns a Thread Card is built from (``last_failure_error`` only when the schema has it)."""
+    task_extra = ", last_failure_error" if "last_failure_error" in _facade()._table_columns(conn, "tasks") else ""
+    return (f"id, title, assignee, status, {WORKSTREAM_SELECT}, session_id, skills, model_override, provider_override, "
+            f"block_kind, created_at, started_at, completed_at, result, body{task_extra}")
 
 
 def _build_thread_cards(

@@ -219,13 +219,13 @@ def _registered_repo(slug: str) -> Optional[dict[str, Any]]:
 def status(profile: Optional[str] = Query(None)):
     """High-level status pill and readiness summary."""
     repos = _registered_repos()
-    cards = _metrics.thread_cards(_kanban_db(), limit=200)
+    counts = _metrics.status_counts(_kanban_db(), repos=repos)
     models = _config.resolve_all_phase_models()
     warning = _config.check_cross_model_warning()
     return {
         "ok": True,
         "repos_count": len(repos),
-        "counts": cards["counts"],
+        "counts": counts,
         "models": models,
         "cross_model_warning": warning,
     }
@@ -471,7 +471,9 @@ def cards(
     view keeps the newest 100 by default.
 
     ``workstreams[workstream].mechanical_verifications`` (read-only Mechanical Verification summaries: completed receipts with
-    timings, merged with active live Mechanical Verification progress) are re-scrubbed here, and the opt-in `summaries.db` fields
+    timings, merged with active live Mechanical Verification progress) and ``workstreams[workstream].governing_trail``
+    (unwindowed panel / design / merged-PR `trail.db` rows, projected to an allowlisted public shape; ``null`` when
+    unreadable) are re-scrubbed here, and the opt-in `summaries.db` fields
     are re-checked against the barrier (tainted values are dropped); the whole payload then goes through the public
     serializer. Due `pending` summaries kick the background drainer without blocking; nothing is ever enqueued here.
     """
@@ -480,8 +482,9 @@ def cards(
         _kanban_db(), session_id=session_id, workstream=workstream, limit=limit, ungrouped=ungrouped
     )
     for entry in (result.get("workstreams") or {}).values():
-        if isinstance(entry, dict) and "mechanical_verifications" in entry:
-            entry["mechanical_verifications"] = _scrub_public(entry["mechanical_verifications"])
+        for key in ("mechanical_verifications", "governing_trail"):
+            if isinstance(entry, dict) and key in entry:
+                entry[key] = _scrub_public(entry[key])
         if isinstance(entry, dict):
             _recheck_workstream_summaries(entry)
     for card in result.get("cards") or []:
@@ -515,7 +518,7 @@ def workstreams(
 
 
 _SUMMARY_TEXT_FIELDS = ("display_name", "attention_subtitle")
-_SUMMARY_FORBIDDEN_KEYS = ("cards", "mechanical_verifications", "report_path")
+_SUMMARY_FORBIDDEN_KEYS = ("cards", "mechanical_verifications", "report_path", "governing_trail")
 _CARD_SUMMARY_FIELDS = ("display_title", "attention_summary", "watchdog_alert")
 _WORKSTREAM_SUMMARY_MAPS = ("unit_names", "panel_summaries", "gate_summaries")
 
