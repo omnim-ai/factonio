@@ -115,6 +115,8 @@ interface SidebarTrailBase {
   byTenant: Map<string, TrailDecision[]>
   byCard: Map<string, TrailDecision[]>
   retry: () => unknown
+  /** Summary mode: a rendered card drawer registers here so the on-demand trail loads; returns its release. */
+  drawerShown?: () => () => void
 }
 
 /** One `{ status, byTenant, byCard, retry }` view of the shared trail query. */

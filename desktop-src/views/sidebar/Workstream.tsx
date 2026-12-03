@@ -401,14 +401,25 @@ function useDetailLiveReport(setLiveDetail: Dispatch<SetStateAction<LiveDetail>>
 
 const withRetry = (view: TrailView, retry: () => unknown): SidebarTrail => ({ ...view, retry })
 
-const anyDrawerOpen = (detail: CardsPayload | undefined, cardOpen: OpenMap) => (Array.isArray(detail?.cards) ? detail.cards : []).some((c: Card) => !!cardOpen[c.id])
+// How many card drawers are actually rendered: each mounted drawer registers until it unmounts, so a
+// drawer hidden by a collapsed unit, framing strip or workstream never keeps the trail loading.
+function useShownDrawers() {
+  const [count, setCount] = useState(0)
+  const shown = useRef<(() => () => void) | null>(null)
+  shown.current ??= () => {
+    setCount((n: number) => n + 1)
+    return () => setCount((n: number) => n - 1)
+  }
+  return { anyShown: count > 0, drawerShown: shown.current }
+}
 
 // Summary mode: governing_trail drives panels, design approval and settlement (fail closed when null);
-// the full workstream trail loads only while its TrailStrip or a card drawer is open, or when an
-// older backend omits governing_trail.
+// the full workstream trail loads only while its TrailStrip or a rendered card drawer is open, or when
+// an older backend omits governing_trail.
 function useSummaryTrails(ctx: PluginContext, tenant: string, detail: CardsPayload | undefined, ui: SidebarUi, key: string, poll: number | false, retryDetail: () => unknown) {
   const gov = governingTrailFromMeta(detail ? workstreamMeta(detail.workstreams, tenant) : null)
-  const req = workstreamTrailRequest(tenant, detail != null && (!!ui.trailOpen[key] || anyDrawerOpen(detail, ui.cardOpen) || !gov.present), TRAIL_LIMIT)
+  const drawers = useShownDrawers()
+  const req = workstreamTrailRequest(tenant, detail != null && (!!ui.trailOpen[key] || drawers.anyShown || !gov.present), TRAIL_LIMIT)
   const query = useQuery({
     queryKey: [...req.queryKey],
     queryFn: () => (req.path ? ctx.rest<TrailPayload>(req.path) : Promise.resolve<TrailPayload>({ decisions: [] })),
@@ -417,7 +428,7 @@ function useSummaryTrails(ctx: PluginContext, tenant: string, detail: CardsPaylo
   })
   const queryClient = useQueryClient()
   const rows = query.data == null ? null : trailDecisions(query.data)
-  const lazy = withRetry(workstreamTrailView(rows, !!query.isError, tenant), () => retryQuery(query, queryClient, [...req.queryKey]))
+  const lazy: SidebarTrail = { ...workstreamTrailView(rows, !!query.isError, tenant), retry: () => retryQuery(query, queryClient, [...req.queryKey]), drawerShown: drawers.drawerShown }
   const governing = gov.present ? withRetry(workstreamTrailView(gov.rows, gov.rows == null, tenant), retryDetail) : lazy
   return { governing, lazy: tenant ? lazy : null }
 }

@@ -2,6 +2,7 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import type { MouseEvent, ReactElement, ReactNode } from 'react'
 import type { sidebarTrail } from '../../api/queries'
 import { copyCardId } from '../../api/host'
+import { useEffect } from '../../api/runtime'
 import { CardDuration } from '../../components/CardTimer'
 import { Icon } from '../../components/Icons'
 import { ModePill, VendorChip } from '../../components/PrLink'
@@ -161,6 +162,8 @@ function rawRows(raw: RawDiagnostics) {
 }
 
 export function CardDrawer({ ctx, card: c, id, trail, panel, mode, arena, publish, onReport, cardAnchorMs = null }: { ctx: PluginContext; card: Card; id: string; trail: ReturnType<typeof sidebarTrail> | null; panel: DrawerPanel | null; mode: DrawerMode | null; arena: DrawerArena | null; publish: DrawerPublish | null; onReport: (() => void) | null; cardAnchorMs?: number | null }) {
+  const shown = trail?.drawerShown
+  useEffect(() => shown?.(), [shown])
   const running = isCardRunning(c)
   const rework = stageOfPhase(c.phase) === 'build' && Number(c.runs) > 1
   const raw = rawDiagnostics(c)

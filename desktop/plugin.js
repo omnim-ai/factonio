@@ -11808,6 +11808,35 @@ function trailStripList(ds, tenant, listId) {
   }, "list");
 }
 var trailListId = (tenant) => `fc-sb-trail-${domSafe(tenant || "__ungrouped")}`;
+function trailRetryRow(key, text, retry, id) {
+  return /* @__PURE__ */ jsxs29("div", {
+    className: "fc-sb-trail-more",
+    id,
+    role: "status",
+    "data-role": key,
+    children: [
+      /* @__PURE__ */ jsx32("span", {
+        className: "fc-sb-tone-attention",
+        children: /* @__PURE__ */ jsx32(Icon, {
+          name: "attention"
+        })
+      }),
+      /* @__PURE__ */ jsx32("span", {
+        style: { flex: 1, minWidth: 0 },
+        children: text
+      }),
+      /* @__PURE__ */ jsx32("button", {
+        type: "button",
+        "data-action": "retry-trail",
+        title: "Retry loading decisions",
+        onClick: () => {
+          retry();
+        },
+        children: "Retry"
+      })
+    ]
+  }, key);
+}
 function lazyTrailBody(trail, tenant, listId) {
   if (trail.status === "loading")
     return /* @__PURE__ */ jsx32("p", {
@@ -11817,34 +11846,8 @@ function lazyTrailBody(trail, tenant, listId) {
       "aria-busy": "true",
       children: "Loading decisions…"
     }, "body");
-  if (trail.status === "error") {
-    return /* @__PURE__ */ jsxs29("div", {
-      className: "fc-sb-trail-more",
-      id: listId,
-      role: "status",
-      children: [
-        /* @__PURE__ */ jsx32("span", {
-          className: "fc-sb-tone-attention",
-          children: /* @__PURE__ */ jsx32(Icon, {
-            name: "attention"
-          })
-        }),
-        /* @__PURE__ */ jsx32("span", {
-          style: { flex: 1, minWidth: 0 },
-          children: "Decisions unavailable"
-        }),
-        /* @__PURE__ */ jsx32("button", {
-          type: "button",
-          "data-action": "retry-trail",
-          title: "Retry loading decisions",
-          onClick: () => {
-            trail.retry();
-          },
-          children: "Retry"
-        })
-      ]
-    }, "body");
-  }
+  if (trail.status === "error")
+    return trailRetryRow("trail-error", "Decisions unavailable", trail.retry, listId);
   return /* @__PURE__ */ jsxs29("div", {
     className: "fc-sb-trail-more",
     id: listId,
@@ -11856,10 +11859,12 @@ function lazyTrailBody(trail, tenant, listId) {
     ]
   }, "body");
 }
+var staleTrailNotice = (trail, open) => open && trail.status === "ready" && trail.stale ? trailRetryRow("trail-stale", "Couldn’t refresh decisions. Showing earlier results.", trail.retry) : null;
 function LazyTrailStrip({ tenant, trail, open, onToggle }) {
   const ds = trail.status === "ready" ? trail.byTenant.get(tenant || "") || [] : [];
+  const notice = staleTrailNotice(trail, open);
   if (open && ds.length)
-    return populatedTrailStrip(ds, tenant, open, onToggle);
+    return populatedTrailStrip(ds, tenant, open, onToggle, notice);
   const listId = trailListId(tenant);
   return /* @__PURE__ */ jsxs29("div", {
     className: "fc-sb-trail",
@@ -11885,7 +11890,7 @@ function LazyTrailStrip({ tenant, trail, open, onToggle }) {
           })
         ]
       }, "toggle"),
-      open ? lazyTrailBody(trail, tenant, listId) : null
+      open ? [notice, lazyTrailBody(trail, tenant, listId)] : null
     ]
   });
 }
@@ -11906,7 +11911,7 @@ function TrailStrip({ tenant, trail, open, onToggle, lazy = false }) {
     return null;
   return populatedTrailStrip(ds, tenant, open, onToggle);
 }
-function populatedTrailStrip(ds, tenant, open, onToggle) {
+function populatedTrailStrip(ds, tenant, open, onToggle, notice = null) {
   const listId = trailListId(tenant);
   const bad = ds.filter((d) => resultTone(d.result) === "bad" && !d.is_superseded);
   const phases = trailPhaseSummary(ds);
@@ -11945,7 +11950,7 @@ function populatedTrailStrip(ds, tenant, open, onToggle) {
           trailBadFlag(bad)
         ]
       }, "toggle"),
-      open ? trailStripList(ds, tenant, listId) : null
+      open ? [notice, trailStripList(ds, tenant, listId)] : null
     ]
   });
 }
@@ -12208,6 +12213,8 @@ function rawRows(raw) {
   }, "raw")];
 }
 function CardDrawer({ ctx, card: c, id, trail, panel, mode, arena, publish, onReport, cardAnchorMs = null }) {
+  const shown = trail?.drawerShown;
+  useEffect(() => shown?.(), [shown]);
   const running = isCardRunning(c);
   const rework = stageOfPhase(c.phase) === "build" && Number(c.runs) > 1;
   const raw = rawDiagnostics(c);
@@ -15527,10 +15534,19 @@ function useDetailLiveReport(setLiveDetail, sessionId, tenant, live) {
   }, [setLiveDetail, sessionId, tenant, live]);
 }
 var withRetry = (view, retry) => ({ ...view, retry });
-var anyDrawerOpen = (detail, cardOpen) => (Array.isArray(detail?.cards) ? detail.cards : []).some((c) => !!cardOpen[c.id]);
+function useShownDrawers() {
+  const [count, setCount] = useState(0);
+  const shown = useRef(null);
+  shown.current ??= () => {
+    setCount((n) => n + 1);
+    return () => setCount((n) => n - 1);
+  };
+  return { anyShown: count > 0, drawerShown: shown.current };
+}
 function useSummaryTrails(ctx, tenant, detail, ui, key, poll, retryDetail) {
   const gov = governingTrailFromMeta(detail ? workstreamMeta(detail.workstreams, tenant) : null);
-  const req = workstreamTrailRequest(tenant, detail != null && (!!ui.trailOpen[key] || anyDrawerOpen(detail, ui.cardOpen) || !gov.present), TRAIL_LIMIT);
+  const drawers = useShownDrawers();
+  const req = workstreamTrailRequest(tenant, detail != null && (!!ui.trailOpen[key] || drawers.anyShown || !gov.present), TRAIL_LIMIT);
   const query = useQuery({
     queryKey: [...req.queryKey],
     queryFn: () => req.path ? ctx.rest(req.path) : Promise.resolve({ decisions: [] }),
@@ -15539,7 +15555,7 @@ function useSummaryTrails(ctx, tenant, detail, ui, key, poll, retryDetail) {
   });
   const queryClient = useQueryClient();
   const rows = query.data == null ? null : trailDecisions(query.data);
-  const lazy = withRetry(workstreamTrailView(rows, !!query.isError, tenant), () => retryQuery(query, queryClient, [...req.queryKey]));
+  const lazy = { ...workstreamTrailView(rows, !!query.isError, tenant), retry: () => retryQuery(query, queryClient, [...req.queryKey]), drawerShown: drawers.drawerShown };
   const governing = gov.present ? withRetry(workstreamTrailView(gov.rows, gov.rows == null, tenant), retryDetail) : lazy;
   return { governing, lazy: tenant ? lazy : null };
 }

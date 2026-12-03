@@ -360,13 +360,51 @@ describe('summary-mode governing trail and lazy workstream trail', () => {
     tree = toggleTrail(m, tree)
     expect([normText(trailStrip(tree)), wsTrailQueries()[0]?.[1]]).toEqual(['Decisions', false])
   })
+  // Each step: cached rows load, a background refresh fails (stale), Retry invalidates, recovery clears the notice.
+  const staleCycle = (decisions: Rec[], bodyText: string) => {
+    let answer: QueryResult = ok({ decisions })
+    const m = mountTrails({ governing_trail: [] }, () => answer)
+    let tree = toggleTrail(m, m.render())
+    const notice = () => find(trailStrip(tree), byAttr('data-role', 'trail-stale'))
+    const fresh = normText(trailStrip(tree))
+    expect([fresh.includes(bodyText), notice()]).toEqual([true, null])
+    answer = { ...ok({ decisions }), isError: true }
+    tree = m.render()
+    const n = get(trailStrip(tree), byAttr('data-role', 'trail-stale'))
+    expect([n.props['role'], normText(n), normText(trailStrip(tree)).includes(bodyText)]).toEqual(['status', 'Couldn’t refresh decisions. Showing earlier results. Retry', true])
+    fire(find(n, byAttr('data-action', 'retry-trail')))
+    expect(m.client.invalidated).toEqual([`factonio/workstream-trail/${T}/200`])
+    answer = ok({ decisions })
+    tree = m.render()
+    expect([notice(), normText(trailStrip(tree))]).toEqual([null, fresh])
+    return tree
+  }
+  test('a failed refresh over a cached empty trail keeps "No decisions recorded" beside a retryable notice', () => {
+    staleCycle([], 'No decisions recorded')
+  })
+  test('a failed refresh over cached decisions keeps the rows beside a retryable notice', () => {
+    const tree = staleCycle([ROW, MERGE_150], '2 decisions')
+    expect(findAll(trailStrip(tree), byCls('fc-sb-trail-item')).map(h => h.node.props['data-id'])).toEqual(['d_note', 'd_m150'])
+  })
   test('opening a card drawer lazy-loads the workstream trail for its Decisions', () => {
     const m = mountTrails({ governing_trail: [] }, () => ok({ decisions: [{ ...ROW, card_id: 'b150' }] }))
     let tree = revealCard(m, m.render(), 'b150')
     expect(wsTrailQueries()[0]?.[1]).toBe(false)
-    tree = openDrawer(m, tree, 'b150')
+    openDrawer(m, tree, 'b150')
+    tree = m.render()
     expect(wsTrailQueries()[0]?.[1]).toBe(true)
     expect(findAll(get(sec(tree, T), byAttr('data-field', 'decisions')), byCls('fc-sb-trail-item')).map(h => h.node.props['data-id'])).toEqual(['d_note'])
+  })
+  test('an open drawer hidden by its collapsed unit stops the workstream trail; re-expanding resumes it', () => {
+    const m = mountTrails({ governing_trail: [] }, () => ok({ decisions: [] }))
+    openDrawer(m, revealCard(m, m.render(), 'b150'), 'b150')
+    let tree = m.render()
+    expect(wsTrailQueries()).toEqual([[`factonio/workstream-trail/${T}/200`, true, 15000]])
+    const toggleUnit = () => { fire(find(unitByKey(tree, 'pr:acme/api#150'), byAttr('data-action', 'toggle-unit'))); m.render(); tree = m.render() }
+    toggleUnit()
+    expect([find(sec(tree, T), n => n.type === 'article' && n.props['data-id'] === 'b150'), wsTrailQueries()]).toEqual([null, [[`factonio/workstream-trail/${T}/200`, false, false]]])
+    toggleUnit()
+    expect(wsTrailQueries()[0]?.[1]).toBe(true)
   })
 })
 
