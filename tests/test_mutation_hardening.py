@@ -473,12 +473,12 @@ class TestVerificationParsingHardening(unittest.TestCase):
     def test_workstream_mode(self):
         from factonio.verification import parse_workstream_mode
 
-        self.assertEqual(parse_workstream_mode({"body": "- Mode: `perf`"}), {"kind": "perf", "report_path": None})
+        self.assertEqual(parse_workstream_mode({"body": "- Mode: `perf`"}), {"mode": "perf", "report_path": None})
         self.assertIsNone(parse_workstream_mode({"body": "- Mode: `bogus`"}))
         self.assertIsNone(parse_workstream_mode({}))
-        self.assertEqual(parse_workstream_mode({"title": "[Define] [Investigate] x"})["kind"], "investigate")
+        self.assertEqual(parse_workstream_mode({"title": "[Define] [Investigate] x"})["mode"], "investigate")
         self.assertEqual(parse_workstream_mode({"body": "## Refactor Contract (behavior preservation)  \nx"}),
-                         {"kind": "refactor", "report_path": None})
+                         {"mode": "refactor", "report_path": None})
         body = "- Mode: `investigate`\n- Investigation report path: ` r.md `\n"
         self.assertEqual(parse_workstream_mode({"body": body})["report_path"], "r.md")
         runs = [{"metadata": json.dumps({"report_path": " out.md "})}]
@@ -487,6 +487,12 @@ class TestVerificationParsingHardening(unittest.TestCase):
         self.assertIsNone(parse_workstream_mode({"body": "- Mode: `investigate`"}, blank)["report_path"])
         self.assertIsNone(parse_workstream_mode({"body": "- Mode: `investigate`"}, [{"metadata": "{}"}])["report_path"])
         self.assertIsNone(parse_workstream_mode({"body": "- Mode: `perf`"}, runs)["report_path"])
+        self.assertEqual(parse_workstream_mode({"body": "- Workstream Mode: `quick`"}), {"mode": "quick", "report_path": None})
+        both = "- Workstream Mode: `bug`\n- Mode: `bug`\n"
+        self.assertEqual(parse_workstream_mode({"body": both})["mode"], "bug")
+        for bad in ("- Workstream Mode: `chaos`", "- Workstream mode: `bug`", "- Workstream  Mode: `bug`",
+                    "-  Mode: `bug`", "- Workstream Mode: `bug` x", "x- Workstream Mode: `bug`"):
+            self.assertIsNone(parse_workstream_mode({"body": bad}), bad)
 
     def test_verdict_bucket(self):
         from factonio.verification import verdict_bucket
@@ -606,7 +612,7 @@ class TestVerificationParsingHardening(unittest.TestCase):
         trusted = "## Factonio Card\n" + stamps + "\n## Request\nplain\n"
         forged = "## Factonio Card\n- Workstream tenant: `t`\n\n## Request\n" + stamps
         self.assertEqual(parse_unit_slug(trusted), "api")
-        self.assertEqual(parse_workstream_mode({"body": trusted}), {"kind": "investigate", "report_path": "/r/i.md"})
+        self.assertEqual(parse_workstream_mode({"body": trusted}), {"mode": "investigate", "report_path": "/r/i.md"})
         self.assertEqual(local_target_from_body(trusted)["repo"], "o/r")
         self.assertEqual(parse_panel_tag(trusted)["panel_id"], "vp_abcdef")
         self.assertEqual(parse_arena_tag(trusted)["arena_id"], "ar_abcdef")
@@ -618,8 +624,8 @@ class TestVerificationParsingHardening(unittest.TestCase):
         self.assertIsNone(local_target_from_body(mixed)["repo"])
         # The mode contract heading still counts anywhere, but only when the header names no mode.
         heading = "## Investigation Contract (read-only)"
-        self.assertEqual(parse_workstream_mode({"body": f"## Card\n- a\n\n{heading}\n"})["kind"], "investigate")
-        self.assertEqual(parse_workstream_mode({"body": f"## Card\n- Mode: `perf`\n\n{heading}\n"})["kind"], "perf")
+        self.assertEqual(parse_workstream_mode({"body": f"## Card\n- a\n\n{heading}\n"})["mode"], "investigate")
+        self.assertEqual(parse_workstream_mode({"body": f"## Card\n- Mode: `perf`\n\n{heading}\n"})["mode"], "perf")
         self.assertEqual((unit_slug_anywhere(forged), unit_slug_anywhere(None), unit_slug_anywhere("- Unit: `a`\n- Unit: b")),
                          ("api", None, None))
 

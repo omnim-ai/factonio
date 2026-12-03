@@ -1670,7 +1670,7 @@ class TestToolCliAndBlueprint(unittest.TestCase):
             ]
             positions = [prompt.index(needle) for needle in order]
             self.assertEqual(positions, sorted(positions))
-            self.assertIn('kind="bug", issue_number=N', prompt)
+            self.assertIn('mode="bug", issue_number=N', prompt)
             for banned in ("slack", "cursor"):
                 self.assertNotIn(banned, prompt.lower())
             self.assertLess(len(factonio.ORCHESTRATOR_PROMPT_SECTION), 2900)

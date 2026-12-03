@@ -1358,7 +1358,7 @@ class TestSeamsReachEverySubmodule(unittest.TestCase):
             with mock.patch.object(metrics, "list_repos", return_value={"acme": {"repo": "o/acme", "max_fix_rounds": 4}}), \
                     mock.patch.object(metrics, "resolve_default_max_retries", return_value=2), \
                     mock.patch.object(metrics, "list_arena_summaries", return_value=arenas) as arena, \
-                    mock.patch.object(metrics, "workstream_modes_from_trail", return_value={"acme": {"kind": "investigate"}}), \
+                    mock.patch.object(metrics, "workstream_modes_from_trail", return_value={"acme": {"mode": "investigate"}}), \
                     mock.patch.object(metrics, "workstream_repos_from_trail", return_value={}), \
                     mock.patch.object(metrics, "merged_prs_from_trail", return_value={"acme": ["m"]}), \
                     mock.patch.object(metrics, "get_root_hermes_home_path", return_value=home / "root"):
@@ -1366,7 +1366,7 @@ class TestSeamsReachEverySubmodule(unittest.TestCase):
             self.assertEqual(out["arenas"], arenas)
             arena.assert_called_once_with(tenants=["acme"], db_path=db)
             ws = out["workstreams"]["acme"]
-            self.assertEqual((ws["kind"], ws["max_retries"], ws["merged_prs"]), ("investigate", 4, ["m"]))
+            self.assertEqual((ws["mode"], ws["max_retries"], ws["merged_prs"]), ("investigate", 4, ["m"]))
             self.assertEqual((ws["report_exists"], "report_path" in ws), (True, False))
             with mock.patch.object(metrics, "list_repos", side_effect=OSError("io")), \
                     mock.patch.object(metrics, "logger") as log:
@@ -1380,7 +1380,7 @@ class TestConfinedReportExists(unittest.TestCase):
     def _exists(self, home: Path, db: Path, body: str = "") -> bool:
         from factonio import metrics
 
-        with mock.patch.object(metrics, "workstream_modes_from_trail", return_value={"acme": {"kind": "investigate"}}), \
+        with mock.patch.object(metrics, "workstream_modes_from_trail", return_value={"acme": {"mode": "investigate"}}), \
                 mock.patch.object(metrics, "get_root_hermes_home_path", return_value=home / "root"):
             if body:
                 with contextlib.closing(sqlite3.connect(db)) as conn, conn:

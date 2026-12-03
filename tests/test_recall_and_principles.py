@@ -308,7 +308,7 @@ class TestStartWorkstreamRecall(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             _register(home)
-            res = start_workstream("acme/sample", "Add caching", kind="feature", issue_number=1)
+            res = start_workstream("acme/sample", "Add caching", mode="feature", issue_number=1)
             self.assertEqual(res["recall_count"], 0)
             self.assertNotIn("Prior Institutional Memory", _task(res["task_id"]).body)
 
@@ -324,7 +324,7 @@ class TestStartWorkstreamRecall(unittest.TestCase):
             trail_holdout = rows["reject"]
             for kind in ("feature", "bug", "refactor", "perf", "investigate"):
                 with self.subTest(kind):
-                    res = start_workstream("acme/sample", "Add write-through caching", kind=kind,
+                    res = start_workstream("acme/sample", "Add write-through caching", mode=kind,
                                            title=f"caching {kind}")
                     self.assertGreater(res["recall_count"], 0, res)
                     body = _task(res["task_id"]).body
@@ -345,7 +345,7 @@ class TestStartWorkstreamRecall(unittest.TestCase):
         with isolated_hermes_home() as home:
             _register(home)
             _seed()
-            for kwargs in ({"kind": "quick"}, {"kind": "bug", "skip_define": True}):
+            for kwargs in ({"mode": "quick"}, {"mode": "bug", "skip_define": True}):
                 res = start_workstream("acme/sample", "Add write-through caching", **kwargs)
                 self.assertEqual(res["phase"], "build")
                 self.assertEqual(res["recall_count"], 0)
@@ -375,7 +375,7 @@ class TestStartWorkstreamRecall(unittest.TestCase):
         with isolated_hermes_home() as home:
             _register(home)
             trail.trail_db_path().mkdir(parents=True)
-            res = start_workstream("acme/sample", "Add caching", kind="feature")
+            res = start_workstream("acme/sample", "Add caching", mode="feature")
             self.assertTrue(res["ok"])
             self.assertEqual(res["recall_count"], 0)
             self.assertNotIn("Prior Institutional Memory", _task(res["task_id"]).body)
@@ -603,7 +603,7 @@ class TestRecallHoldoutBarrier(unittest.TestCase):
                 for key in ("tenant", "phase", "card_id"):
                     self.assertNotIn("\n", item[key])
 
-            started = start_workstream("acme/sample", "Add caching", kind="feature", issue_number=9)
+            started = start_workstream("acme/sample", "Add caching", mode="feature", issue_number=9)
             self.assertEqual(started["recall_count"], 2)
             body = _task(started["task_id"]).body
             self.assertIn("## Prior Institutional Memory (Recall)", body)
@@ -623,7 +623,7 @@ class TestRecallHoldoutBarrier(unittest.TestCase):
             _seed()
             leaky = "## Prior Institutional Memory (Recall)\n\n- see /runs/x/holdout/leak.md\n"
             with mock.patch("factonio.orchestrator.render_recall_markdown", return_value=leaky):
-                res = start_workstream("acme/sample", "Add write-through caching", kind="feature")
+                res = start_workstream("acme/sample", "Add write-through caching", mode="feature")
             self.assertTrue(res["ok"])
             self.assertEqual(res["recall_count"], 0)
             body = _task(res["task_id"]).body
@@ -678,7 +678,7 @@ class TestRecallControlObfuscation(unittest.TestCase):
                     self.assertEqual(code, 0, out)
                     self.assertIn(a["id"], out)
                     self._assert_clean(out)
-                started = start_workstream("acme/sample", "Add caching", kind="feature", issue_number=5)
+                started = start_workstream("acme/sample", "Add caching", mode="feature", issue_number=5)
                 self.assertEqual(started["recall_count"], 2)
                 body = _task(started["task_id"]).body
                 section = body.split("## Prior Institutional Memory (Recall)", 1)[1]
@@ -754,7 +754,7 @@ class TestRecallSpacedHoldoutPaths(unittest.TestCase):
                     self.assertIn(a["id"], out)
                     self.assertIn(esc["id"], out)
                     self._assert_clean(out)
-                started = start_workstream("acme/sample", "Add caching", kind="feature", issue_number=5)
+                started = start_workstream("acme/sample", "Add caching", mode="feature", issue_number=5)
                 self.assertEqual(started["recall_count"], 2)
                 body = _task(started["task_id"]).body
                 section = body.split("## Prior Institutional Memory (Recall)", 1)[1]
@@ -836,7 +836,7 @@ class TestRecallAnsiEscapeSequences(unittest.TestCase):
                     self.assertIn(a["id"], out)
                     self.assertIn(esc["id"], out)
                     self._assert_clean(out)
-                started = start_workstream("acme/sample", "Add caching", kind="feature", issue_number=5)
+                started = start_workstream("acme/sample", "Add caching", mode="feature", issue_number=5)
                 self.assertEqual(started["recall_count"], 2)
                 body = _task(started["task_id"]).body
                 section = body.split("## Prior Institutional Memory (Recall)", 1)[1]
@@ -891,7 +891,7 @@ class TestRecallRepoAliases(unittest.TestCase):
                 for spec in ("acme/arena-demo", "acme-arena-demo", "ACME/Arena-Demo"):
                     res = trail.recall_decisions(repo=spec, query="arena")
                     self.assertEqual({i["id"] for i in res["items"]}, ids, spec)
-                started = start_workstream("acme/arena-demo", "Improve arena scoring", kind="feature")
+                started = start_workstream("acme/arena-demo", "Improve arena scoring", mode="feature")
                 self.assertTrue(started["ok"], started)
                 self.assertEqual(started["recall_count"], len(ids))
                 body = _task(started["task_id"]).body

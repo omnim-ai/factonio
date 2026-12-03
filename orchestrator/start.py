@@ -8,7 +8,7 @@ from typing import Any, Mapping, Optional
 from ..config import (
     PLUGIN_ID,
     WORKER_PROFILE,
-    WORKSTREAM_KINDS,
+    WORKSTREAM_MODES,
     holdout_dir_path,
     investigation_report_path,
     repro_dir_path,
@@ -94,17 +94,17 @@ def build_direct_impl_card(ctx: dict[str, Any], *, publish_policy: str) -> tuple
     return f"{ctx['escape_prefix']}[build] {ctx['short_title']}", body
 
 
-def mode_lines(kind: str) -> str:
-    """Canonical ``- Workstream Mode:`` field plus the ``- Mode:`` stamp `verification.parse_workstream_mode` reads."""
-    return f"- Workstream Mode: `{kind}`\n- Mode: `{kind}`\n"
+def mode_lines(mode: str) -> str:
+    """Canonical ``- Workstream Mode:`` field plus the ``- Mode:`` stamp; `verification.parse_workstream_mode` reads both."""
+    return f"- Workstream Mode: `{mode}`\n- Mode: `{mode}`\n"
 
 
-def build_investigate_card(ctx: dict[str, Any], *, kind: str, report_path: Optional[Path]) -> tuple[str, str]:
+def build_investigate_card(ctx: dict[str, Any], *, mode: str, report_path: Optional[Path]) -> tuple[str, str]:
     body = (
         f"## Factonio Define Card (read-only investigation)\n"
         f"- Repository: `{ctx['full_repo']}` (`{ctx['repo_path']}`)\n"
         f"- Workstream tenant: `{ctx['tenant']}`\n"
-        f"{mode_lines(kind)}"
+        f"{mode_lines(mode)}"
         f"- Investigation report path: `{report_path}`\n"
         f"{ctx['issue_line']}{ctx['escape_line']}\n"
         f"## Request\n{ctx['request'].strip()}\n\n"
@@ -146,7 +146,7 @@ def acceptance_instructions(acceptance_path: Path) -> str:
 def build_define_card(
     ctx: dict[str, Any],
     *,
-    kind: str,
+    mode: str,
     spec_path: Path,
     holdout_dir: Path,
     report_path: Optional[Path],
@@ -155,12 +155,12 @@ def build_define_card(
 ) -> tuple[str, str]:
     """``(title, body)`` of a Define card (read-only ``investigate`` or spec-writing)."""
     if acceptance_path is None:
-        return build_investigate_card(ctx, kind=kind, report_path=report_path)
+        return build_investigate_card(ctx, mode=mode, report_path=report_path)
     body = (
-        f"## Factonio Define Card ({DEFINE_MODE_LABELS.get(kind, 'feature definition')})\n"
+        f"## Factonio Define Card ({DEFINE_MODE_LABELS.get(mode, 'feature definition')})\n"
         f"- Repository: `{ctx['full_repo']}` (`{ctx['repo_path']}`)\n"
         f"- Workstream tenant: `{ctx['tenant']}`\n"
-        f"{mode_lines(kind)}"
+        f"{mode_lines(mode)}"
         f"- Specification output path: `{spec_path}`\n"
         f"- Acceptance Contract output path: `{acceptance_path}`\n"
         f"- Hidden Holdout directory: `{holdout_dir}`\n"
@@ -185,7 +185,7 @@ def build_define_card(
 
 def direct_unit(unit: Any, go_direct: bool) -> Optional[str]:
     if unit is not None and not go_direct:
-        raise ValueError("unit applies only to direct Build workstreams (kind='quick' or skip_define=True)")
+        raise ValueError("unit applies only to direct Build workstreams (mode='quick' or skip_define=True)")
     return optional_unit(unit)
 
 
@@ -206,7 +206,7 @@ def start_workstream(
     repo_spec: str,
     request: str,
     *,
-    kind: str = "feature",
+    mode: str = "feature",
     title: Optional[str] = None,
     issue_number: Optional[int] = None,
     skip_define: bool = False,
@@ -222,17 +222,17 @@ def start_workstream(
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
 
-    canon_kind = (kind or "feature").strip().lower()
-    if canon_kind not in WORKSTREAM_KINDS:
-        raise ValueError(f"kind must be one of {', '.join(repr(k) for k in WORKSTREAM_KINDS)}, got {kind!r}")
-    read_only = canon_kind == "investigate"
+    canon_mode = mode.strip().lower() if isinstance(mode, str) else ""
+    if canon_mode not in WORKSTREAM_MODES:
+        raise ValueError(f"mode must be one of {', '.join(repr(k) for k in WORKSTREAM_MODES)}, got {mode!r}")
+    read_only = canon_mode == "investigate"
     if read_only and skip_define:
         raise ValueError(
-            "kind='investigate' is a read-only Definition-phase workstream and cannot skip_define; "
-            "use kind='bug' or 'quick' for a code change."
+            "mode='investigate' is a read-only Definition-phase workstream and cannot skip_define; "
+            "use mode='bug' or 'quick' for a code change."
         )
-    clean_unit = direct_unit(unit, bool(skip_define) or canon_kind == "quick")
-    if skip_define or canon_kind == "quick":
+    clean_unit = direct_unit(unit, bool(skip_define) or canon_mode == "quick")
+    if skip_define or canon_mode == "quick":
         require_supplied_unit_stamp(clean_unit, request, escaped_from)
 
     repo = facade().get_repo(repo_spec)
@@ -252,11 +252,11 @@ def start_workstream(
     spec_path = spec_file_path(tenant)
     holdout_dir = holdout_dir_path(tenant)
     report_path = investigation_report_path(tenant) if read_only else None
-    go_direct = skip_define or canon_kind == "quick"
-    repro_dir = repro_dir_path(tenant) if canon_kind == "bug" and not go_direct else None
+    go_direct = skip_define or canon_mode == "quick"
+    repro_dir = repro_dir_path(tenant) if canon_mode == "bug" and not go_direct else None
     # The bug contract is Definition-only: a direct Implementation card has no `[define]` to author the test.
-    mode_section = "" if go_direct and canon_kind == "bug" else mode_contract_section(
-        canon_kind, report_path=report_path, repro_dir=repro_dir
+    mode_section = "" if go_direct and canon_mode == "bug" else mode_contract_section(
+        canon_mode, report_path=report_path, repro_dir=repro_dir
     )
     publish_policy = resolve_publish_policy(repo=repo)
     recall_count = 0
@@ -286,7 +286,7 @@ def start_workstream(
         contract = completion_contract_for_repo(repo)
     else:
         card_title, card_body = build_define_card(
-            ctx, kind=canon_kind, spec_path=spec_path, holdout_dir=holdout_dir,
+            ctx, mode=canon_mode, spec_path=spec_path, holdout_dir=holdout_dir,
             report_path=report_path, acceptance_path=acceptance_path, repro_dir=repro_dir,
         )
         recall_section, recall_count = definition_recall([full_repo, slug], request, tenant)
@@ -328,7 +328,7 @@ def start_workstream(
         card_id=task_id,
         why=short_title,
         evidence={
-            "kind": canon_kind,
+            "mode": canon_mode,
             "skill": skill_name,
             "issue_number": issue_number,
             "skip_define": bool(go_direct),
@@ -367,7 +367,7 @@ def start_workstream(
         "completion_contract": contract,
         "publish_policy": publish_policy,
         "subscribed": subscribed,
-        "kind": canon_kind,
+        "mode": canon_mode,
         "read_only": read_only,
         "report_path": str(report_path) if report_path is not None else None,
         "acceptance_path": str(acceptance_path) if acceptance_path is not None else None,

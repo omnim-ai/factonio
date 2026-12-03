@@ -1502,7 +1502,7 @@ class TestImplementationVerificationContract(unittest.TestCase):
             plain = spawn_build_card("acme/bare", "acme-bare-c1", "Unit", "Do it.", session_id="s")
             self.assertEqual((plain["harness_present"], plain["harness_path"]), (False, None))
             self.assertNotIn("Repo Verification Contract", self._task(plain["task_id"]).body or "")
-            quick = start_workstream("acme/bare", "Fix typo", kind="quick", session_id="s")
+            quick = start_workstream("acme/bare", "Fix typo", mode="quick", session_id="s")
             self.assertNotIn("Repo Verification Contract", self._task(quick["task_id"]).body or "")
 
             repo = self._formal_repo(home)
@@ -1530,7 +1530,7 @@ class TestImplementationVerificationContract(unittest.TestCase):
             direct_body = self._task(direct["task_id"]).body or ""
             self.assertIn("## Repo Verification Contract", direct_body)
             self.assertIsNone(direct["acceptance_path"])
-            defined = start_workstream("acme/svc", "Add a feature", kind="feature", session_id="s")
+            defined = start_workstream("acme/svc", "Add a feature", mode="feature", session_id="s")
             self.assertNotIn("Repo Verification Contract", self._task(defined["task_id"]).body or "")
 
             ver = spawn_verification_pair("acme/svc", "acme-svc-c1", pr_number=4, session_id="s")
@@ -1671,7 +1671,7 @@ class TestImplementationVerificationContract(unittest.TestCase):
             )
             impl = spawn_build_card("acme/svc", "acme-svc-u1", "Unit", "Do it.", session_id="s")
             self.assertEqual(impl["harness_path"], str(repo / ".factonio" / "verify.md"))
-            quick = start_workstream("acme/svc", "Fix typo", kind="quick", session_id="s")
+            quick = start_workstream("acme/svc", "Fix typo", mode="quick", session_id="s")
             for task_id in (impl["task_id"], quick["task_id"]):
                 contract = self._contract(task_id)
                 self.assertIn("`unit` (static_check, required)", contract)
@@ -1934,7 +1934,7 @@ class TestNonStringFormalSpecNames(unittest.TestCase):
             manifest["hooks"].extend(self._hooks())
             path.write_text(json.dumps(manifest), encoding="utf-8")
             impl = spawn_build_card("acme/svc", "acme-svc-fn1", "Unit", "Do it.", session_id="s")
-            quick = start_workstream("acme/svc", "Fix typo", kind="quick", session_id="s")
+            quick = start_workstream("acme/svc", "Fix typo", mode="quick", session_id="s")
             direct = start_workstream("acme/svc", "Fix the CLI", skip_define=True, session_id="s")
             for task_id in (impl["task_id"], quick["task_id"], direct["task_id"]):
                 body = _task_body(task_id)

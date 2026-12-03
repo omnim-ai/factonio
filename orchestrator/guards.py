@@ -56,11 +56,11 @@ def registry_repo_aliases() -> dict[str, str]:
 
 def workstream_mode(tenant: str, cards: list[dict[str, Any]], runs_by_task: Mapping[str, Any],
                     trail_db: Optional[Path]) -> tuple[Optional[str], Optional[str]]:
-    """``(kind, stamped report_path)``: the newest ``start_workstream`` row wins over the card stamp."""
+    """``(mode, stamped report_path)``: the newest ``start_workstream`` row wins over the card stamp."""
     stamped = next((m for m in (parse_workstream_mode(c, list(runs_by_task.get(c["id"]) or [])) for c in cards) if m),
                    None) or {}
-    trail_kind = (workstream_modes_from_trail([tenant], db_path=trail_db).get(tenant) or {}).get("kind")
-    return trail_kind or stamped.get("kind"), stamped.get("report_path")
+    trail_mode = (workstream_modes_from_trail([tenant], db_path=trail_db).get(tenant) or {}).get("mode")
+    return trail_mode or stamped.get("mode"), stamped.get("report_path")
 
 
 def report_file_exists(tenant: str, stamped_path: Optional[str]) -> bool:
@@ -85,14 +85,14 @@ def closure_snapshot(tenant: str, board: Optional[str], trail_db: Optional[Path]
         return {"ok": False, "tenant": tenant, "closed": False, "closed_reason": None,
                 "error": f"kanban.db at {db_path} is unreadable; workstream closure cannot be determined"}, [], {}
     cards = closure_cards(tasks, runs)
-    kind, report_path = workstream_mode(tenant, cards, runs, trail_db)
+    mode, report_path = workstream_mode(tenant, cards, runs, trail_db)
     merged = merged_prs_from_trail(
         [tenant], card_prs_by_tenant={tenant: card_pr_keys(cards)}, repo_aliases=registry_repo_aliases(),
         db_path=trail_db,
     ).get(tenant, [])
-    report_exists = kind == "investigate" and report_file_exists(tenant, report_path)
-    closure = evaluate_workstream_closure(kind, cards, merged, report_exists=report_exists)
-    return {"ok": True, "tenant": tenant, "kind": kind, **closure, "closed_reason": closure["reason"],
+    report_exists = mode == "investigate" and report_file_exists(tenant, report_path)
+    closure = evaluate_workstream_closure(mode, cards, merged, report_exists=report_exists)
+    return {"ok": True, "tenant": tenant, "mode": mode, **closure, "closed_reason": closure["reason"],
             "merged_prs": merged, "report_exists": report_exists}, tasks, runs
 
 
@@ -102,7 +102,7 @@ def workstream_closure_status(
     board: Optional[str] = None,
     trail_db: Optional[Path] = None,
 ) -> dict[str, Any]:
-    """Read-only `Workstream` closure: ``{ok, tenant, kind, closed, reason, closed_reason, units_total,
+    """Read-only `Workstream` closure: ``{ok, tenant, mode, closed, reason, closed_reason, units_total,
     merged_units, active_cards, merged_prs, report_exists}``.
 
     Projects `query_tenant_cards` + `workstream_modes_from_trail` + `merged_prs_from_trail` through

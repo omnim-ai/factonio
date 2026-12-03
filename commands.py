@@ -51,7 +51,7 @@ from .harness import (
 from .issues import triage_repo_issues
 from .metrics import RANGE_SECONDS, capture_metrics_snapshot, compute_metrics, default_kanban_db_path
 from .orchestrator import (
-    WORKSTREAM_KINDS,
+    WORKSTREAM_MODES,
     evaluate_verification_panel,
     spawn_verification_pair,
     start_workstream,
@@ -1175,19 +1175,19 @@ def _parser_start(sub: Any) -> Any:
     )
     p.add_argument("repo", help="Registered Repository slug or 'owner/repo'.")
     p.add_argument("request", help="Full problem statement, goal, or issue context.")
-    p.add_argument("--kind", choices=list(WORKSTREAM_KINDS), default="feature", help="Workstream Mode.")
+    p.add_argument("--mode", choices=list(WORKSTREAM_MODES), default="feature", help="Workstream Mode.")
     p.add_argument("--title", default=None, help="Short Workstream title.")
     p.add_argument("--issue", dest="issue_number", type=int, default=None, help="GitHub issue number.")
     p.add_argument(
         "--skip-define",
         action="store_true",
-        help="Skip Define and open a Build Card (rejected for --kind investigate).",
+        help="Skip Define and open a Build Card (rejected for --mode investigate).",
     )
     p.add_argument("--escaped-from", default=None, help="Verify Card id the Escaped Regression escaped from.")
     p.add_argument(
         "--unit",
         default=None,
-        help="Unit slug stamped on the direct Build Card (only with --kind quick or --skip-define).",
+        help="Unit slug stamped on the direct Build Card (only with --mode quick or --skip-define).",
     )
     return p
 
@@ -1197,7 +1197,7 @@ def _handle_start(args: Any, as_json: bool, plugin_dir: Path) -> None:
         res = start_workstream(
             args.repo,
             args.request,
-            kind=args.kind,
+            mode=args.mode,
             title=args.title,
             issue_number=args.issue_number,
             skip_define=bool(args.skip_define),
@@ -1209,7 +1209,7 @@ def _handle_start(args: Any, as_json: bool, plugin_dir: Path) -> None:
     if as_json:
         _emit_json(res)
         return
-    print(f"Started {res['kind']} workstream {res['tenant']} on {res['repo']}")
+    print(f"Started {res['mode']} workstream {res['tenant']} on {res['repo']}")
     print(f"  Card: {res['task_id']} ({res['phase']}, skill {res['skill']})")
     if res.get("unit"):
         print(f"  Unit: {res['unit']}")

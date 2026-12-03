@@ -79,7 +79,7 @@ class TestCanonicalCardWriters(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             _register(home)
-            res = start_workstream("acme/svc", "Fix typo", kind="quick", unit="docs")
+            res = start_workstream("acme/svc", "Fix typo", mode="quick", unit="docs")
             task = _task(res["task_id"])
             self.assertEqual(res["phase"], "build")
             self.assertEqual(task["skills"], ["factonio:build"])
@@ -100,12 +100,12 @@ class TestCanonicalCardWriters(unittest.TestCase):
             for kind, label in (("feature", "feature definition"), ("bug", "bug diagnosis"),
                                 ("investigate", "read-only investigation")):
                 with self.subTest(kind=kind):
-                    res = start_workstream("acme/svc", f"Look at {kind}", kind=kind)
+                    res = start_workstream("acme/svc", f"Look at {kind}", mode=kind)
                     task = _task(res["task_id"])
                     self.assertEqual(task["skills"], ["factonio:define"])
                     self.assertTrue(task["body"].startswith(f"## Factonio Define Card ({label})\n"))
                     self.assertIn(f"- Workstream Mode: `{kind}`\n- Mode: `{kind}`\n", task["body"])
-                    self.assertEqual(parse_workstream_mode(task)["kind"], kind)
+                    self.assertEqual(parse_workstream_mode(task)["mode"], kind)
                     [row] = _rows(res["tenant"], "start_workstream")
                     self.assertEqual(row["phase"], "define")
                     if kind != "investigate":
@@ -231,7 +231,7 @@ class TestMixedEraParity(unittest.TestCase):
         from factonio.orchestrator import spawn_build_card, spawn_verification_pair, start_workstream
 
         _register(home)
-        quick = start_workstream("acme/svc", "Quick fix", kind="quick")
+        quick = start_workstream("acme/svc", "Quick fix", mode="quick")
         impl = spawn_build_card("acme/svc", "t-mix", "Unit A", "Do A", unit="unit-a")
         _complete(impl["task_id"], pr_number=5, repo="acme/svc", head_sha=SHA)
         pair = spawn_verification_pair("acme/svc", "t-mix", 5, head_sha=SHA, impl_card_id=impl["task_id"])

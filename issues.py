@@ -846,7 +846,7 @@ _FIX_RECOMMENDATIONS = {
     ),
     "fix_incomplete": (
         "The existing PR does not fix the bug at its exact head. Write the fix: "
-        "`factonio_start(kind=\"bug\", issue_number=N)` citing the PR and both before/after run sets."
+        "`factonio_start(mode=\"bug\", issue_number=N)` citing the PR and both before/after run sets."
     ),
     "not_reproduced": (
         "The bug did not reproduce on the base branch: do not write a fix; ask the reporter for a reproduction."
@@ -1314,7 +1314,7 @@ def _stop_the_line_disposition(allow: Mapping[str, Any], dedup: Mapping[str, Any
         ), False
     return "stop_the_line", (
         "STOP THE LINE: escalate now and pre-empt other intake; reproduce 2x on fresh state, then "
-        "`factonio_start(kind=\"bug\", issue_number=N)`."
+        "`factonio_start(mode=\"bug\", issue_number=N)`."
     ), True
 
 
@@ -1348,7 +1348,7 @@ def _disposition(
         return "duplicate", "Skip: duplicate of an older open issue; comment-link it for a human to close.", False
     return "ready", (
         "Reproduce 2x on independent fresh state via the `.factonio/` commands; only when reproduced, "
-        "`factonio_start(kind=\"bug\", issue_number=N)`."
+        "`factonio_start(mode=\"bug\", issue_number=N)`."
     ), True
 
 

@@ -46,7 +46,7 @@ from typing import (
 
 from ..config import (
     PLUGIN_ID as PLUGIN_ID,
-    WORKSTREAM_KINDS as WORKSTREAM_KINDS,
+    WORKSTREAM_MODES as WORKSTREAM_MODES,
     get_root_hermes_home_path as get_root_hermes_home_path,
 )
 from ..validators import normalize_repo as normalize_repo
@@ -171,7 +171,7 @@ __all__ = [
     "SNAPSHOT_KPI_COLUMNS",
     "TRAIL_PHASES",
     "TRAIL_SIGNALS",
-    "WORKSTREAM_KINDS",
+    "WORKSTREAM_MODES",
     "audit_trail_evidence",
     "best_effort",
     "contains_holdout_reference",

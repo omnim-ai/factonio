@@ -334,6 +334,18 @@ class TestPanelVerdictProperties(unittest.TestCase):
         self.assertEqual(verification.aggregate_panel_verdicts(shuffled)["consensus"], out["consensus"])
 
 
+class TestWorkstreamModeProperties(unittest.TestCase):
+    @BOUNDED
+    @given(mode=st.sampled_from(vocabulary.WORKSTREAM_MODES), canonical=st.booleans(), legacy=st.booleans(),
+           word=st.text(alphabet="abcdefghijklmnopqrstuvwxyz", min_size=1, max_size=12))
+    def test_mode_stamps_parse_only_known_modes(self, mode: str, canonical: bool, legacy: bool, word: str) -> None:
+        lines = ([f"- Workstream Mode: `{mode}`"] if canonical else []) + ([f"- Mode: `{mode}`"] if legacy else [])
+        parsed = verification.parse_workstream_mode({"body": "\n".join(lines)})
+        self.assertEqual(parsed, {"mode": mode, "report_path": None} if lines else None)
+        unknown = verification.parse_workstream_mode({"body": f"- Workstream Mode: `{word}`\n- Mode: `{word}`"})
+        self.assertEqual(unknown, {"mode": word, "report_path": None} if word in vocabulary.WORKSTREAM_MODES else None)
+
+
 MODULE_GRAPH = st.dictionaries(st.sampled_from([f"m{i}" for i in range(7)]),
                                st.sets(st.sampled_from([f"m{i}" for i in range(7)]), max_size=3), max_size=7)
 
