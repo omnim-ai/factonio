@@ -145,38 +145,60 @@ def _next_unit_parent(
     return None
 
 
-def _card_unit_key(card: Mapping[str, Any], cards_by_id: Mapping[str, Mapping[str, Any]]) -> str:
+def _accept_inherited_key(node: Mapping[str, Any], key: str, merged_prs: Sequence[Any]) -> bool:
+    """May ``node`` take ``key`` from a parent? Never ``unlinked``, and a targetless implement card
+    never folds into an already-merged PR unit (desktop ``canUseInheritedKey``)."""
+    if key == "unlinked":
+        return False
+    return not (_norm_phase(node) == "implement" and _key_is_merged(key, merged_prs))
+
+
+def _exhausted_unit_key(node: Mapping[str, Any]) -> str:
+    return f"card:{node.get('id')}" if _norm_phase(node) == "implement" else "unlinked"
+
+
+def _card_unit_key(
+    card: Mapping[str, Any], cards_by_id: Mapping[str, Mapping[str, Any]], *, merged_prs: Iterable[Any] = ()
+) -> str:
     """Delivery unit of ``card``: target key -> cycle-safe parent unit -> ``card:<id>`` (implement) -> ``unlinked``.
 
-    Iterative depth-first walk over ``parents`` with one shared ``seen`` set (no recursion limit); the
-    first card with a target, or the first exhausted implement card, names the unit. Each hop must pass
-    ``_can_inherit_parent`` against the first ``unit`` slug on the walk. Non-unit phases get
-    ``other:<phase>`` so they never share a unit with delivery cards.
+    Iterative depth-first walk over ``parents`` with one shared ``seen`` set (no recursion limit). A
+    card's key is its target, else the first parent key it accepts (``_accept_inherited_key`` against
+    ``merged_prs``), else ``_exhausted_unit_key``; each hop must pass ``_can_inherit_parent`` against the
+    first ``unit`` slug on the walk. Non-unit phases get ``other:<phase>`` so they never share a unit
+    with delivery cards.
     """
     if _norm_phase(card) not in _UNIT_PHASES:
         return f"other:{card.get('phase')}"
+    merged = tuple(merged_prs) if merged_prs else ()
     seen: set[str] = set()
     stack: list[tuple[Mapping[str, Any], Optional[Iterable[Any]], Optional[str]]] = [
         (card, None, _unit_slug(card))
     ]
+    resolved: Optional[str] = None
     while stack:
         node, parents, active_unit = stack[-1]
         if parents is None:
-            key = _target_unit_key(node)
-            if key:
-                return key
+            resolved = _target_unit_key(node)
+            if resolved:
+                stack.pop()
+                continue
             seen.add(str(node.get("id")))
             raw = node.get("parents")
             parents = iter(raw if isinstance(raw, list) else ())
             stack[-1] = (node, parents, active_unit)
+        elif resolved is not None:
+            if _accept_inherited_key(node, resolved, merged):
+                stack.pop()
+                continue
+            resolved = None
         parent = _next_unit_parent(node, parents, cards_by_id, seen, active_unit)
         if parent is not None:
             stack.append((parent, None, active_unit or _unit_slug(parent)))
             continue
         stack.pop()
-        if _norm_phase(node) == "implement":
-            return f"card:{node.get('id')}"
-    return "unlinked"
+        resolved = _exhausted_unit_key(node)
+    return resolved or "unlinked"
 
 
 def _chrono_key(card: Mapping[str, Any]) -> tuple[float, str]:
@@ -270,7 +292,7 @@ def _card_needs_attention(card: Mapping[str, Any], unit_key: str, unit_cards: Se
 
 def _tenant_unresolved_attention(tenant_cards: Sequence[Mapping[str, Any]], merged_prs: Sequence[Any] = ()) -> int:
     by_id = {str(c.get("id")): c for c in tenant_cards}
-    keyed = [(c, _card_unit_key(c, by_id)) for c in tenant_cards]
+    keyed = [(c, _card_unit_key(c, by_id, merged_prs=merged_prs)) for c in tenant_cards]
     units: dict[str, list[Mapping[str, Any]]] = {}
     for card, key in keyed:
         units.setdefault(key, []).append(card)

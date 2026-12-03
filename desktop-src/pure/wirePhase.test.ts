@@ -11,7 +11,8 @@ import { localVerification, publishEligibility } from './publish'
 import { cardsOfStage, laneMarks, stageOfPhase } from './sidebar'
 import type { LaneMark } from './sidebar'
 import { decisionDraftFor, designApprovalState, trailFilterPredicate } from './trail'
-import { cardTitle, computeUnitFlow, computeUnitRounds, deliveryUnitKey, filterCards, isSupersededVerdict, isUnresolvedReject, partitionWorkstreamUnits, sortCards, spotlightCardTitle } from './workstreams'
+import { cardTitle, computeUnitFlow, computeUnitRounds, deliveryUnitKey, effectiveWsState, filterCards, isActiveUnit, isAttention, isCardInMergedUnit, isSupersededVerdict, isUnresolvedBlock, isUnresolvedInconclusive, isUnresolvedReject, matchStatus, partitionWorkstreamUnits, sortCards, spotlightCardTitle, statusBucket, statusCounts, wsBadge, wsState } from './workstreams'
+import type { DeliveryUnitMergeContext } from './workstreams'
 
 // Canonical GLOSSARY.md wire phases (`build`, `verify-code`, `verify-behavior`) and their legacy twins
 // (`implement`, `verify-diff`, `verify-blackbox`) must read identically everywhere (zero shadowing).
@@ -229,6 +230,132 @@ describe('Build-to-Build Unit ownership: targetless Build children across eras',
       const child = C({ id: 'c', phase: cPhase, parents: ['p'], created_at: 2 })
       const byId = new Map([parent, child].map(c => [c.id, c]))
       expect([pPhase, cPhase, deliveryUnitKey(child, byId)]).toEqual([pPhase, cPhase, 'card:p'])
+    }
+  })
+})
+
+describe('Merged PR Units: a targetless Build never inherits a merged PR key across eras', () => {
+  const PR = { repo: 'Acme/API', number: 9 }
+  const KEY = 'pr:acme/api#9'
+  const META = { merged_prs: [{ repo: 'acme/api', number: 9 }] }
+  const TRAIL = [{ id: 'm', decision: 'merge_pr', result: 'merged', evidence: { repo: 'acme/api', pr_number: 9 } }] as unknown as TrailDecision[]
+  const MERGES: ReadonlyArray<DeliveryUnitMergeContext & { wsTrail?: TrailDecision[] }> = [{ wsMeta: META }, { wsTrail: TRAIL }, { wsMeta: META, wsTrail: TRAIL }]
+  const BUILDS = ['implement', 'build'] as const
+  const CODES = ['verify-diff', 'verify-code'] as const
+  // Merged Build `b`, its passing Code Check `vc`, and a targetless Build `k` spawned after the merge.
+  const board = (b: string, v: string, kid: Partial<Card> = {}, unit?: string) => [
+    C({ id: 'b', phase: b, status: 'done', pr: PR, created_at: 1, ...(unit ? { unit } : {}) }),
+    C({ id: 'vc', phase: v, status: 'done', verdict: 'pass', pr: PR, parents: ['b'], created_at: 2, ...(unit ? { unit } : {}) }),
+    C({ id: 'k', phase: b, status: 'running', pr: null, local_target: null, parents: ['vc'], created_at: 3, ...(unit ? { unit } : {}), ...kid })
+  ]
+  const idx = (cards: readonly Card[]) => new Map(cards.map(c => [c.id, c]))
+  const keyOf = (id: string, cards: readonly Card[], merge?: DeliveryUnitMergeContext) => deliveryUnitKey(idx(cards).get(id), idx(cards), new Set(), merge)
+
+  test('verify and Build parents, stamped or not: merge evidence makes the child its own pre-PR Unit', () => {
+    for (const b of BUILDS) for (const v of CODES) for (const unit of [undefined, 'u1']) {
+      for (const kid of [{}, { parents: ['b'] }]) {
+        const cards = board(b, v, kid, unit)
+        const ctx = `${b}/${v}/${String(unit)}/${JSON.stringify(kid)}`
+        const legacy = 'parents' in kid && !unit ? 'card:k' : KEY
+        expect([ctx, deliveryUnitKey(cards[2], idx(cards)), deliveryUnitKey(cards[2], idx(cards), new Set())]).toEqual([ctx, legacy, legacy])
+        for (const merge of MERGES) expect([ctx, keyOf('k', cards, merge)]).toEqual([ctx, 'card:k'])
+        expect([ctx, keyOf('k', cards, {}), keyOf('k', cards, { wsMeta: { merged_prs: [10] } })]).toEqual([ctx, legacy, legacy])
+      }
+    }
+  })
+  test('targetless Verify cards still settle with the merged PR; a Verify of the child joins the child', () => {
+    for (const b of BUILDS) for (const v of CODES) {
+      const tv = C({ id: 'tv', phase: v, status: 'blocked', parents: ['b'], created_at: 4 })
+      const kv = C({ id: 'kv', phase: v, status: 'done', verdict: 'reject', parents: ['k'], created_at: 5 })
+      const cards = [...board(b, v), tv, kv]
+      for (const merge of MERGES) expect([keyOf('tv', cards, merge), keyOf('kv', cards, merge)]).toEqual([KEY, 'card:k'])
+      expect(isCardInMergedUnit(tv, cards, META)).toBe(true)
+      expect(statusBucket(tv, cards, META)).toBe('done')
+      expect([isCardInMergedUnit(kv, cards, META), statusBucket(kv, cards, META), isUnresolvedReject(kv, cards, META)]).toEqual([false, 'attention', true])
+    }
+  })
+  test('multi-hop chains and multiple parents fall through to the first non-merged Unit', () => {
+    const open = C({ id: 'o', phase: 'verify-code', status: 'done', verdict: 'reject', pr: { repo: 'acme/api', number: 10 }, created_at: 1 })
+    const hop = C({ id: 'h', phase: 'verify-code', status: 'done', verdict: 'pass', parents: ['b'], created_at: 2 })
+    const dangling = C({ id: 'd', phase: 'verify-code', status: 'done', created_at: 2 })
+    const base = board('build', 'verify-code').slice(0, 2)
+    const with_ = (parents: string[]) => [...base, open, hop, dangling, C({ id: 'k', phase: 'build', status: 'running', parents, created_at: 3 })]
+    for (const merge of MERGES) {
+      expect(keyOf('k', with_(['h']), merge)).toBe('card:k')
+      expect(keyOf('k', with_(['vc', 'o']), merge)).toBe('pr:acme/api#10')
+      expect(keyOf('k', with_(['o', 'vc']), merge)).toBe('pr:acme/api#10')
+      expect(keyOf('k', with_(['d', 'vc', 'h']), merge)).toBe('card:k')
+    }
+    expect(keyOf('k', with_(['h']))).toBe(KEY)
+    expect(keyOf('k', with_(['d', 'o']))).toBe('pr:acme/api#10')
+  })
+  test('an open PR keeps Retry inheritance through its verify cards', () => {
+    for (const verdict of ['reject', 'pass']) {
+      const cards = board('build', 'verify-code').map(c => (c.id === 'vc' ? { ...c, verdict } : c))
+      for (const wsMeta of [{ merged_prs: [] }, { merged_prs: [{ repo: 'acme/api', number: 8 }] }, { merged_prs: [{ repo: 'other/repo', number: 9 }] }]) {
+        expect(keyOf('k', cards, { wsMeta })).toBe(KEY)
+        expect(statusBucket(cards[1]!, cards, wsMeta)).toBe('done')
+      }
+    }
+  })
+  test('a blocked, triage or needs_input child needs action instead of settling with the merged PR', () => {
+    const kids: Partial<Card>[] = [{ status: 'blocked', block_kind: 'transient' }, { status: 'triage' }, { status: 'blocked', block_kind: 'needs_input' }]
+    for (const kid of kids) for (const b of BUILDS) for (const merge of MERGES) {
+      const cards = board(b, 'verify-code', kid)
+      const k = cards[2]!
+      const ctx = JSON.stringify([kid, b, merge])
+      expect([ctx, isCardInMergedUnit(k, cards, merge.wsMeta, merge.wsTrail), statusBucket(k, cards, merge.wsMeta, merge.wsTrail)]).toEqual([ctx, false, 'attention'])
+      expect([ctx, isAttention(k, cards, merge.wsMeta, merge.wsTrail), isUnresolvedBlock(k, cards, merge.wsMeta, merge.wsTrail)]).toEqual([ctx, true, true])
+      expect([ctx, wsState(cards, merge.wsMeta, merge.wsTrail), matchStatus(k, 'attention', cards, merge.wsMeta, merge.wsTrail), matchStatus(k, 'done', cards, merge.wsMeta, merge.wsTrail)]).toEqual([ctx, 'attention', true, false])
+      expect([ctx, statusCounts(cards, new Map([['', cards]]), { '': merge.wsMeta }, new Map([['', merge.wsTrail ?? []]]))]).toEqual([ctx, { all: 3, active: 0, attention: 1, done: 2 }])
+      expect([ctx, effectiveWsState(cards, merge.wsMeta, merge.wsTrail ?? [])]).toEqual([ctx, 'attention'])
+    }
+    const asks = board('build', 'verify-code', kids[2])
+    const no = () => false
+    expect(wsBadge({ wsCards: asks }, no, no, META)).toEqual({ tone: 'warn', text: 'needs reply' })
+    expect(wsBadge({ wsCards: board('build', 'verify-code', { ...kids[2], parents: ['vc'], pr: PR }) }, no, no, META)).toBeNull()
+  })
+  test('partition: the merged Unit stays settled beside the running pre-PR Unit', () => {
+    for (const b of BUILDS) for (const merge of MERGES) {
+      const cards = board(b, 'verify-code')
+      const part = partitionWorkstreamUnits(cards, cards, merge.wsMeta, merge.wsTrail, [])
+      expect(part.units.map(u => [u.key, u.state, u.fixRounds, u.isComplete, u.flow.impl])).toEqual([[KEY, 'merged', 0, true, 'done'], ['card:k', 'running', 0, false, 'running']])
+      expect(part.units.map(u => isActiveUnit(u, cards, merge.wsMeta, merge.wsTrail))).toEqual([false, true])
+      expect(wsState(cards, merge.wsMeta, merge.wsTrail)).toBe('active')
+      expect(effectiveWsState(cards, merge.wsMeta, merge.wsTrail ?? [])).toBe('active')
+    }
+  })
+  test('pre-PR child Units read Rejected / Inconclusive from their own verify cards', () => {
+    for (const [verdict, badge] of [['reject', 'Rejected'], ['inconclusive', 'Inconclusive']] as const) {
+      const cards = [...board('build', 'verify-code', { status: 'done' }), C({ id: 'kv', phase: 'verify-code', status: 'done', verdict, parents: ['k'], created_at: 5 })]
+      const unit = partitionWorkstreamUnits(cards, cards, META, [], []).units.find(u => u.key === 'card:k')
+      expect([unit?.state, unit?.badge, isUnresolvedInconclusive(cards[3], cards, META)]).toEqual(['attention', badge, verdict === 'inconclusive'])
+    }
+  })
+  test('merge-aware keys never share the merge-unaware per-render cache (either call order)', () => {
+    const cards = board('build', 'verify-code', { status: 'blocked', block_kind: 'transient' })
+    const k = cards[2]!
+    const keys = (meta?: unknown, trail?: TrailDecision[]) => partitionWorkstreamUnits(cards, cards, meta, trail, []).units.map(u => u.key)
+    expect(keys()).toEqual([KEY])
+    expect(keys(META)).toEqual([KEY, 'card:k'])
+    expect(keys(undefined, TRAIL)).toEqual([KEY, 'card:k'])
+    expect(keys({})).toEqual([KEY])
+    expect([keys(META), keys({ merged_prs: [] }), keys(META, []), keys(META, TRAIL), keys(undefined, TRAIL), keys(undefined, [])]).toEqual([
+      [KEY, 'card:k'], [KEY], [KEY, 'card:k'], [KEY, 'card:k'], [KEY, 'card:k'], [KEY]
+    ])
+    expect([isCardInMergedUnit(k, cards, META), statusBucket(k, cards, META), statusBucket(k, cards)]).toEqual([false, 'attention', 'attention'])
+    const fresh = board('build', 'verify-code')
+    expect(statusBucket(fresh[2]!, fresh, META)).toBe('active')
+    expect(partitionWorkstreamUnits(fresh, fresh, null, null, []).units.map(u => u.key)).toEqual([KEY])
+  })
+  test('cards outside the workstream list resolve merge-aware too', () => {
+    const cards = board('build', 'verify-code')
+    const outKid = C({ id: 'x', phase: 'build', status: 'blocked', parents: ['vc'], created_at: 6 })
+    const outVerify = C({ id: 'y', phase: 'verify-code', status: 'running', parents: ['b'], created_at: 6 })
+    for (const merge of MERGES) {
+      expect(isCardInMergedUnit(outKid, cards, merge.wsMeta, merge.wsTrail)).toBe(false)
+      expect(isCardInMergedUnit(outVerify, cards, merge.wsMeta, merge.wsTrail)).toBe(true)
+      expect(statusBucket(outKid, cards, merge.wsMeta, merge.wsTrail)).toBe('attention')
     }
   })
 })

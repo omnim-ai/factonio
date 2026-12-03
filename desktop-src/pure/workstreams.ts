@@ -21,14 +21,14 @@ const isCardObj = (c: unknown): c is Card => !!c && typeof c === 'object'
 
 // A reject / inconclusive is unresolved until it is superseded inside its own delivery unit
 // (isSupersededVerdict): a pass or fix round on another PR never clears it.
-export function isUnresolvedVerdict(c: LooseCard, wsCards: LooseCards, tone: string) {
+export function isUnresolvedVerdict(c: LooseCard, wsCards: LooseCards, tone: string, wsMeta?: unknown, wsTrail?: WsTrail) {
   if (verdictTone(c?.verdict) !== tone) return false
-  return !isSupersededVerdict(c, unitCardsOf(c, wsCards))
+  return !isSupersededVerdict(c, unitCardsOf(c, wsCards, wsMeta, wsTrail))
 }
 
-export const isUnresolvedReject = (c: LooseCard, wsCards: LooseCards) => isUnresolvedVerdict(c, wsCards, 'reject')
+export const isUnresolvedReject = (c: LooseCard, wsCards: LooseCards, wsMeta?: unknown, wsTrail?: WsTrail) => isUnresolvedVerdict(c, wsCards, 'reject', wsMeta, wsTrail)
 
-export const isUnresolvedInconclusive = (c: LooseCard, wsCards: LooseCards) => isUnresolvedVerdict(c, wsCards, 'warn')
+export const isUnresolvedInconclusive = (c: LooseCard, wsCards: LooseCards, wsMeta?: unknown, wsTrail?: WsTrail) => isUnresolvedVerdict(c, wsCards, 'warn', wsMeta, wsTrail)
 
 // A hard block: a non-`needs_input` block or a triage card (a newer round can supersede it).
 const isHardBlock = (c: LooseCard): c is Card => isCardObj(c) && ((c.status === 'blocked' && !needsInput(c)) || c.status === 'triage')
@@ -45,18 +45,19 @@ const isBlockPeerSlug = (peer: string | null, mine: string | null, unlinked: boo
   unlinked ? mine !== null && peer === mine : peer === null || mine === null || peer === mine
 
 // The cards that may supersede hard block `c`: its delivery unit, within explicit `unit` boundaries.
-function blockPeersOf(c: Card, wsCards: LooseCards) {
+function blockPeersOf(c: Card, wsCards: LooseCards, wsMeta?: unknown, wsTrail?: WsTrail) {
   const mine = unitSlug(c)
-  const unlinked = unitKeyOf(c, wsCards) === 'unlinked'
-  return unitCardsOf(c, wsCards).filter(o => isCardObj(o) && isBlockPeerSlug(unitSlug(o), mine, unlinked))
+  const unlinked = unitKeyOf(c, wsCards, wsMeta, wsTrail) === 'unlinked'
+  return unitCardsOf(c, wsCards, wsMeta, wsTrail).filter(o => isCardObj(o) && isBlockPeerSlug(unitSlug(o), mine, unlinked))
 }
 
 // A block that still needs the user: any `needs_input`, or a hard block no newer round superseded.
-export function isUnresolvedBlock(c: LooseCard, wsCards: LooseCards) {
-  return needsInput(c) || (isHardBlock(c) && !isSupersededBlock(c, blockPeersOf(c, wsCards)))
+export function isUnresolvedBlock(c: LooseCard, wsCards: LooseCards, wsMeta?: unknown, wsTrail?: WsTrail) {
+  return needsInput(c) || (isHardBlock(c) && !isSupersededBlock(c, blockPeersOf(c, wsCards, wsMeta, wsTrail)))
 }
 
-export const isAttention = (c: Card, wsCards: LooseCards) => isUnresolvedBlock(c, wsCards) || isUnresolvedReject(c, wsCards) || isUnresolvedInconclusive(c, wsCards)
+export const isAttention = (c: Card, wsCards: LooseCards, wsMeta?: unknown, wsTrail?: WsTrail) =>
+  isUnresolvedBlock(c, wsCards, wsMeta, wsTrail) || isUnresolvedReject(c, wsCards, wsMeta, wsTrail) || isUnresolvedInconclusive(c, wsCards, wsMeta, wsTrail)
 
 function cardRank(c: Card, wsCards: LooseCards) {
   if (isAttention(c, wsCards)) return 0
@@ -118,60 +119,95 @@ function canInheritParent(node: Card, parent: Card, active: string | null) {
   return targetUnitKey(parent) === null
 }
 
-// The first linked parent's unit key (a parent already on the path is skipped).
-function parentUnitKey(card: Card, byId: Map<string, Card>, seen: Set<string>, active: string | null) {
+/** The workstream's merge evidence (GET /cards meta, /trail rows) a delivery unit key is judged against. */
+export interface DeliveryUnitMergeContext {
+  wsMeta?: unknown
+  wsTrail?: WsTrail
+}
+
+const isMergedPrKey = (key: string, merge?: DeliveryUnitMergeContext) => !!merge && isUnitMerged(prRefFromUnitKey(key), merge.wsMeta, merge.wsTrail)
+
+// A targetless implement card never folds into an already-merged PR unit (a new Build after the
+// merge is its own pre-PR unit); verify cards still settle with the merged PR they check.
+const canUseInheritedKey = (card: Card, key: string, merge?: DeliveryUnitMergeContext) =>
+  key !== 'unlinked' && !(phaseOf(card) === 'implement' && isMergedPrKey(key, merge))
+
+// The first linked parent's usable unit key (a parent already on the path is skipped).
+function parentUnitKey(card: Card, byId: Map<string, Card>, seen: Set<string>, active: string | null, merge?: DeliveryUnitMergeContext) {
   for (const p of Array.isArray(card.parents) ? card.parents : []) {
     const parent = byId.get(String(p))
     if (!isUnitCard(parent) || seen.has(String(parent.id)) || !canInheritParent(card, parent, active)) continue
-    const k = resolveUnitKey(parent, byId, seen, active ?? unitSlug(parent))
-    if (k !== 'unlinked') return k
+    const k = resolveUnitKey(parent, byId, seen, active ?? unitSlug(parent), merge)
+    if (canUseInheritedKey(card, k, merge)) return k
   }
   return null
 }
 
-function resolveUnitKey(card: Card, byId: Map<string, Card>, seen: Set<string>, active: string | null): string {
+function resolveUnitKey(card: Card, byId: Map<string, Card>, seen: Set<string>, active: string | null, merge?: DeliveryUnitMergeContext): string {
   const target = targetUnitKey(card)
   if (target) return target
   seen.add(String(card.id))
-  const inherited = parentUnitKey(card, byId, seen, active)
+  const inherited = parentUnitKey(card, byId, seen, active, merge)
   if (inherited) return inherited
   return phaseOf(card) === 'implement' ? `card:${card.id}` : 'unlinked'
 }
 
 // `pr:<repo_lower>#<n>` → `local:<branch>` → (a targetless card inherits a parent unit card's
-// key across the `unit` boundary of canInheritParent) → `card:<id>` for a pre-PR implement
-// card → `unlinked`. Non-unit phases return null.
-export function deliveryUnitKey(card: LooseCard, cardsById: CardsById, seen = new Set<string>()): string | null {
+// key across the `unit` boundary of canInheritParent, never a merged PR's key for an implement
+// card when `merge` is given) → `card:<id>` for a pre-PR implement card → `unlinked`. Non-unit
+// phases return null.
+export function deliveryUnitKey(card: LooseCard, cardsById: CardsById, seen = new Set<string>(), merge?: DeliveryUnitMergeContext): string | null {
   if (!isUnitCard(card)) return null
-  return resolveUnitKey(card, asCardIndex(cardsById), seen, unitSlug(card))
+  return resolveUnitKey(card, asCardIndex(cardsById), seen, unitSlug(card), merge)
 }
 
 type UnitKeys = Map<LooseCard, string | null>
 
-// Per-render cache: wsCards arrays are rebuilt from every poll, so identity keys are safe.
+// Per-render caches: wsCards arrays are rebuilt from every poll, so identity keys are safe.
+// Merge-unaware keys live in UNIT_KEYS; merge-aware keys live apart, reused only for the very same
+// (wsMeta, wsTrail) objects, so callers with different or absent merge context never share keys.
 const UNIT_KEYS = new WeakMap<LooseCard[], UnitKeys>()
+const MERGE_UNIT_KEYS = new WeakMap<LooseCard[], { merge: DeliveryUnitMergeContext; keys: UnitKeys }>()
 
-function unitKeysOf(wsCards: LooseCards): UnitKeys {
+function computeUnitKeys(wsCards: LooseCard[], merge?: DeliveryUnitMergeContext): UnitKeys {
+  const byId = cardIndex(wsCards)
+  return new Map(wsCards.filter(isCardObj).map(c => [c, deliveryUnitKey(c, byId, new Set<string>(), merge)]))
+}
+
+function mergeUnitKeysOf(wsCards: LooseCard[], wsMeta: unknown, wsTrail: WsTrail): UnitKeys {
+  const hit = MERGE_UNIT_KEYS.get(wsCards)
+  if (hit && hit.merge.wsMeta === wsMeta && hit.merge.wsTrail === wsTrail) return hit.keys
+  const merge = { wsMeta, wsTrail }
+  const keys = computeUnitKeys(wsCards, merge)
+  MERGE_UNIT_KEYS.set(wsCards, { merge, keys })
+  return keys
+}
+
+function unitKeysOf(wsCards: LooseCards, wsMeta?: unknown, wsTrail?: WsTrail): UnitKeys {
   if (!Array.isArray(wsCards)) return new Map()
+  if (wsMeta != null || wsTrail != null) return mergeUnitKeysOf(wsCards, wsMeta, wsTrail)
   let keys = UNIT_KEYS.get(wsCards)
   if (!keys) {
-    const byId = cardIndex(wsCards)
-    keys = new Map(wsCards.filter(isCardObj).map(c => [c, deliveryUnitKey(c, byId)]))
+    keys = computeUnitKeys(wsCards)
     UNIT_KEYS.set(wsCards, keys)
   }
   return keys
 }
 
-function unitKeyOf(c: LooseCard, wsCards: LooseCards) {
-  const list = Array.isArray(wsCards) ? wsCards : []
-  const keys = unitKeysOf(list)
-  return keys.has(c) ? keys.get(c) : deliveryUnitKey(c, cardIndex(list))
+// `c`'s key from `keys`, else resolved against `list` (a card outside the workstream).
+function keyIn(keys: UnitKeys, c: LooseCard, list: LooseCard[], wsMeta?: unknown, wsTrail?: WsTrail) {
+  return keys.has(c) ? keys.get(c) : deliveryUnitKey(c, cardIndex(list), new Set<string>(), { wsMeta, wsTrail })
 }
 
-function unitCardsOf(c: LooseCard, wsCards: LooseCards) {
+function unitKeyOf(c: LooseCard, wsCards: LooseCards, wsMeta?: unknown, wsTrail?: WsTrail) {
   const list = Array.isArray(wsCards) ? wsCards : []
-  const keys = unitKeysOf(list)
-  const k = unitKeyOf(c, list)
+  return keyIn(unitKeysOf(list, wsMeta, wsTrail), c, list, wsMeta, wsTrail)
+}
+
+function unitCardsOf(c: LooseCard, wsCards: LooseCards, wsMeta?: unknown, wsTrail?: WsTrail) {
+  const list = Array.isArray(wsCards) ? wsCards : []
+  const keys = unitKeysOf(list, wsMeta, wsTrail)
+  const k = keyIn(keys, c, list, wsMeta, wsTrail)
   return list.filter(o => keys.get(o) === k)
 }
 
@@ -436,10 +472,10 @@ interface UnitFacts {
 }
 
 // Worst unresolved attention on an unmerged unit: Rejected > Blocked (both red) > Inconclusive (amber).
-function attentionStatus(cards: readonly Card[], wsCards: LooseCards): UnitStatusView | null {
-  if (cards.some(c => isUnresolvedReject(c, wsCards))) return { state: 'attention', tone: 'bad', badge: 'Rejected', word: 'rejected' }
-  if (cards.some(c => isUnresolvedBlock(c, wsCards))) return { state: 'attention', tone: 'bad', badge: 'Blocked', word: 'blocked' }
-  if (cards.some(c => isUnresolvedInconclusive(c, wsCards))) return { state: 'attention', tone: 'warn', badge: 'Inconclusive', word: 'inconclusive' }
+function attentionStatus(cards: readonly Card[], wsCards: LooseCards, wsMeta?: unknown, wsTrail?: WsTrail): UnitStatusView | null {
+  if (cards.some(c => isUnresolvedReject(c, wsCards, wsMeta, wsTrail))) return { state: 'attention', tone: 'bad', badge: 'Rejected', word: 'rejected' }
+  if (cards.some(c => isUnresolvedBlock(c, wsCards, wsMeta, wsTrail))) return { state: 'attention', tone: 'bad', badge: 'Blocked', word: 'blocked' }
+  if (cards.some(c => isUnresolvedInconclusive(c, wsCards, wsMeta, wsTrail))) return { state: 'attention', tone: 'warn', badge: 'Inconclusive', word: 'inconclusive' }
   return null
 }
 
@@ -475,12 +511,12 @@ function idleStatus(f: UnitFacts): UnitStatusView {
   return { state: 'queued', tone: undefined, badge: 'Queued', word: f.allDone ? 'awaiting verify' : 'queued' }
 }
 
-function unitStatus(cards: readonly Card[], wsCards: LooseCards, f: UnitFacts): UnitStatusView {
+function unitStatus(cards: readonly Card[], wsCards: LooseCards, f: UnitFacts, wsMeta?: unknown, wsTrail?: WsTrail): UnitStatusView {
   if (f.human) return { state: 'human', tone: 'info', badge: 'Ready', word: 'ready to publish' }
   // A confirmed merge settles the unit: earlier-round blocks, triage and verdicts are history.
   if (f.merged) return { state: 'merged', tone: 'ok', badge: 'Merged', word: 'merged' }
   if (cards.some(needsInput)) return { state: 'needs_input', tone: 'warn', badge: 'Needs reply', word: 'needs your reply' }
-  return attentionStatus(cards, wsCards) ?? settledStatus(cards, f)
+  return attentionStatus(cards, wsCards, wsMeta, wsTrail) ?? settledStatus(cards, f)
 }
 
 interface UnitBuildOpts {
@@ -533,7 +569,7 @@ function buildUnit(key: string, cards: Card[], wsCards: LooseCards, o: UnitBuild
   const branch = kind === 'local' ? key.slice('local:'.length) : null
   const checks = resolveUnitMechanicalVerification({ kind, number: pr.number, repo: pr.repo, branch, cards }, workstreamMechanicalVerifications(o.wsMeta), o.trailRows)
   const facts: UnitFacts = { human, merged, allDone, panelHold, ...checkFacts(rounds, merged, checks) }
-  const status = unitStatus(cards, wsCards, facts)
+  const status = unitStatus(cards, wsCards, facts, o.wsMeta, o.trailRows)
   const unit: UnitCore = {
     key,
     kind,
@@ -643,10 +679,10 @@ const metaMaxFixRounds = (wsMeta: unknown) => {
 // one workstream. Units sort by their earliest card so lanes never jump between polls.
 export function partitionWorkstreamUnits(wsCards: LooseCards, visibleCards: LooseCards, wsMeta: unknown, wsTrail: TrailDecision[] | null | undefined, panels: UnitPanels): WorkstreamUnits {
   const all = (Array.isArray(wsCards) ? wsCards : []).filter(isCardObj)
-  const keys = unitKeysOf(Array.isArray(wsCards) ? wsCards : all)
+  const trailRows = Array.isArray(wsTrail) ? wsTrail : null
+  const keys = unitKeysOf(Array.isArray(wsCards) ? wsCards : all, wsMeta, trailRows)
   const visibleSet = new Set<LooseCard>(Array.isArray(visibleCards) ? visibleCards : all)
   const sharedCards = all.filter(c => keys.get(c) == null)
-  const trailRows = Array.isArray(wsTrail) ? wsTrail : null
   const maxFixRounds = metaMaxFixRounds(wsMeta)
   const o: UnitBuildOpts = { wsMeta, trailRows, panels, maxFixRounds, visibleSet }
   const groups = groupBy(all.filter(c => keys.get(c) != null).sort(byChrono), c => String(keys.get(c)))
@@ -676,8 +712,7 @@ function prRefFromUnitKey(key: string | null | undefined) {
 
 // The card belongs to a PR unit that GET /cards `merged_prs` or an unsuperseded `merge_pr` row confirms merged.
 export function isCardInMergedUnit(c: LooseCard, wsCards: LooseCards, wsMeta?: unknown, wsTrail?: WsTrail) {
-  const keys = unitKeysOf(wsCards)
-  const key = keys.has(c) ? keys.get(c) : deliveryUnitKey(c, cardIndex(wsCards))
+  const key = unitKeyOf(c, wsCards, wsMeta, wsTrail)
   return isUnitMerged(prRefFromUnitKey(key), wsMeta, wsTrail)
 }
 
@@ -693,22 +728,22 @@ export function wsState(wsCards: Card[], wsMeta?: unknown, wsTrail?: WsTrail) {
 /** A Unit the sidebar `Active` filter keeps, whatever its siblings do: unfinished (Building,
  *  Verifying, Blocked, Queued, Ready, Needs reply) or, unless merged (settled), with a card that
  *  is not cleanly done. */
-export const isActiveUnit = (u: Pick<Unit, 'isComplete' | 'cards'> & { merged?: boolean }, wsCards: LooseCards): boolean =>
-  !u.isComplete || (u.merged !== true && u.cards.some(c => statusBucket(c, wsCards) !== 'done'))
+export const isActiveUnit = (u: Pick<Unit, 'isComplete' | 'cards'> & { merged?: boolean }, wsCards: LooseCards, wsMeta?: unknown, wsTrail?: WsTrail): boolean =>
+  !u.isComplete || (u.merged !== true && u.cards.some(c => statusBucket(c, wsCards, wsMeta, wsTrail) !== 'done'))
 
 // Strict partition of every card into exactly one status tile: a card of a merged PR unit is
 // settled (`done`), then Needs action (`attention`) wins, then a done or superseded hard-block card
 // (`done`), and everything else is `active`, so Active + Needs action + Done always equals All.
 export function statusBucket(c: Card, wsCards: LooseCards, wsMeta?: unknown, wsTrail?: WsTrail): StatusBucket {
   if (isCardInMergedUnit(c, wsCards, wsMeta, wsTrail)) return 'done'
-  if (isAttention(c, wsCards)) return 'attention'
+  if (isAttention(c, wsCards, wsMeta, wsTrail)) return 'attention'
   // A hard block that needs no action here is one a newer round superseded.
   if (c.status === 'done' || isHardBlock(c)) return 'done'
   return 'active'
 }
 
-export function matchStatus(c: Card, f: string, wsCards: LooseCards) {
-  return f === 'all' || !STATUS_FILTERS.includes(f) || statusBucket(c, wsCards) === f
+export function matchStatus(c: Card, f: string, wsCards: LooseCards, wsMeta?: unknown, wsTrail?: WsTrail) {
+  return f === 'all' || !STATUS_FILTERS.includes(f) || statusBucket(c, wsCards, wsMeta, wsTrail) === f
 }
 
 function matchPhase(c: Card, f: string) {

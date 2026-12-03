@@ -1486,5 +1486,254 @@ def _broken() -> sqlite3.Connection:
     return conn  # no `tasks` table: every query raises sqlite3.OperationalError
 
 
+
+# Ported verbatim from the Define `repro/test_merged_pr_verify_parent_folding.py` (module imports shared).
+def _load_plugin_api(name: str):
+    spec = importlib.util.spec_from_file_location(name, PLUGIN_ROOT / "dashboard" / "plugin_api.py")
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def _client(mod):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    app = FastAPI()
+    app.include_router(mod.router, prefix="/api/plugins/factonio")
+    return TestClient(app)
+
+
+def _seed_merged_verify_parent_cards(
+    db_path: Path,
+    tenant: str,
+    *,
+    child_status: str = "blocked",
+    child_block_kind: str | None = "transient",
+    child_result: str | None = "Build failed before opening PR",
+    verify_verdict: str = "pass",
+    child_body: str = "",
+) -> None:
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    now_ts = time.time()
+    rows: list[dict[str, Any]] = [
+        {
+            "id": "t_b5f745bb",
+            "title": "[build] Unit 2",
+            "status": "done",
+            "skill": "factonio:build",
+            "offset": 0,
+            "meta": {"repo": "omnim-ai/factonio", "pr_number": 192},
+        },
+        {
+            "id": "t_22df9d0f",
+            "title": "[verify:code] omnim-ai/factonio#192",
+            "status": "done",
+            "skill": "factonio:verify-code",
+            "offset": 10,
+            "meta": {"verdict": verify_verdict},
+        },
+        {
+            "id": "t_4a95dc08",
+            "title": "[verify:behavior] omnim-ai/factonio#192",
+            "status": "done",
+            "skill": "factonio:verify-behavior",
+            "offset": 15,
+            "meta": {"verdict": "pass"},
+        },
+        {
+            "id": "t_87e621d3",
+            "title": "[build] Unit 3",
+            "status": child_status,
+            "block_kind": child_block_kind,
+            "result": child_result,
+            "skill": "factonio:build",
+            "offset": 60,
+            "body": child_body,
+        },
+    ]
+    links = [
+        ("t_b5f745bb", "t_22df9d0f"),
+        ("t_b5f745bb", "t_4a95dc08"),
+        ("t_22df9d0f", "t_87e621d3"),
+        ("t_4a95dc08", "t_87e621d3"),
+    ]
+    with connect_closing(db_path=db_path) as conn:
+        for row in rows:
+            created = now_ts - 1000 + row["offset"]
+            conn.execute(
+                "INSERT INTO tasks (id, title, assignee, status, tenant, session_id, skills,"
+                " block_kind, result, created_at, started_at, body)"
+                " VALUES (?, ?, 'factonio', ?, ?, 'sess_repro_vp', ?, ?, ?, ?, ?, ?)",
+                (
+                    row["id"],
+                    row["title"],
+                    row["status"],
+                    tenant,
+                    json.dumps([row["skill"]]),
+                    row.get("block_kind"),
+                    row.get("result"),
+                    created,
+                    created,
+                    row.get("body", ""),
+                ),
+            )
+            meta = row.get("meta")
+            if meta is not None:
+                conn.execute(
+                    "INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata)"
+                    " VALUES (?, 'factonio', 'completed', ?, ?, 'completed', ?)",
+                    (row["id"], created, created + 5, json.dumps(meta)),
+                )
+        for parent_id, child_id in links:
+            conn.execute(
+                "INSERT INTO task_links (parent_id, child_id) VALUES (?, ?)",
+                (parent_id, child_id),
+            )
+        conn.commit()
+
+
+class TestMergedPrVerifyParentFolding(unittest.TestCase):
+    """A pre-PR Build child of a merged PR's verify cards must not fold into the merged PR unit."""
+
+    def test_blocked_pre_pr_child_of_merged_pr_verify_cards_counts_as_unresolved_attention(self):
+        from factonio import metrics, trail
+
+        with isolated_hermes_home() as home:
+            tenant = "ws-merged-vp"
+            _seed_merged_verify_parent_cards(home / "kanban.db", tenant)
+            trail.log_decision(
+                "merge_pr",
+                tenant=tenant,
+                repo_slug="omnim-ai/factonio",
+                evidence={"repo": "omnim-ai/factonio", "pr_number": 192},
+                result="merged",
+            )
+            res = metrics.thread_cards(home / "kanban.db", tenant=tenant)
+            self.assertEqual(res["workstreams"][tenant]["merged_prs"], [{"repo": "omnim-ai/factonio", "number": 192}])
+            self.assertEqual(res["counts"]["unresolved_attention"], 1)
+
+            client = _client(_load_plugin_api("factonio_repro_merged_vp"))
+            r_cards = client.get(f"/api/plugins/factonio/cards?tenant={tenant}")
+            self.assertEqual(r_cards.status_code, 200, r_cards.text)
+            self.assertEqual(r_cards.json()["counts"]["unresolved_attention"], 1)
+
+            r_status = client.get("/api/plugins/factonio/status")
+            self.assertEqual(r_status.status_code, 200, r_status.text)
+            self.assertEqual(r_status.json()["counts"]["unresolved_attention"], 1)
+
+    def test_open_pr_verify_parent_fix_round_still_inherits_and_supersedes_reject(self):
+        from factonio import metrics
+
+        with isolated_hermes_home() as home:
+            tenant = "ws-open-vp"
+            _seed_merged_verify_parent_cards(
+                home / "kanban.db",
+                tenant,
+                child_status="running",
+                child_block_kind=None,
+                child_result=None,
+                verify_verdict="reject",
+            )
+            res = metrics.thread_cards(home / "kanban.db", tenant=tenant)
+            self.assertEqual(res["workstreams"][tenant]["merged_prs"], [])
+            self.assertEqual(res["counts"]["unresolved_attention"], 0)
+
+
+
+def _mp_card(cid: str, phase: str, *, pr: int | None = None, parents: tuple[str, ...] = (), **extra: Any) -> dict[str, Any]:
+    card: dict[str, Any] = {"id": cid, "phase": phase, "status": "done", "tenant": "ws", "parents": list(parents), **extra}
+    if pr is not None:
+        card["pr"] = {"repo": "Acme/API", "number": pr}
+    return card
+
+
+class TestMergedPrParentInheritanceCore(unittest.TestCase):
+    """Pure-core parity with desktop ``canUseInheritedKey``: targetless Build never joins a merged PR unit."""
+
+    MERGED = ({"repo": "acme/api", "number": 9},)
+
+    def _key(self, card_id: str, cards: list[dict[str, Any]], merged: Any = ()) -> str:
+        from factonio.metrics.cards import _card_unit_key
+
+        by_id = {c["id"]: c for c in cards}
+        return _card_unit_key(by_id[card_id], by_id, merged_prs=merged)
+
+    def _board(self, build: str, code: str, unit: str | None = None, **kid: Any) -> list[dict[str, Any]]:
+        stamp = {"unit": unit} if unit else {}
+        kid.setdefault("parents", ("vc",))
+        return [
+            _mp_card("b", build, pr=9, created_at=1, **stamp),
+            _mp_card("vc", code, pr=9, created_at=2, verdict="pass", parents=("b",), **stamp),
+            _mp_card("k", build, created_at=3, **{"status": "running", **stamp, **kid}),
+        ]
+
+    def test_verify_and_build_parents_across_eras_and_stamps(self):
+        for build in ("implement", "build"):
+            for code in ("verify-diff", "verify-code"):
+                for unit in (None, "u1"):
+                    for parents in (("vc",), ("b",)):
+                        with self.subTest(build=build, code=code, unit=unit, parents=parents):
+                            cards = self._board(build, code, unit, parents=parents)
+                            legacy = "card:k" if parents == ("b",) and not unit else "pr:acme/api#9"
+                            self.assertEqual(self._key("k", cards), legacy)
+                            self.assertEqual(self._key("k", cards, self.MERGED), "card:k")
+                            self.assertEqual(self._key("k", cards, iter(self.MERGED)), "card:k")
+                            self.assertEqual(self._key("k", cards, [{"repo": "acme/api", "number": 8}]), legacy)
+
+    def test_targetless_verify_settles_and_verify_of_child_joins_child(self):
+        cards = self._board("build", "verify-code") + [
+            _mp_card("tv", "verify-behavior", created_at=4, status="blocked", parents=("b",)),
+            _mp_card("kv", "verify-code", created_at=5, verdict="reject", parents=("k",)),
+        ]
+        self.assertEqual(self._key("tv", cards, self.MERGED), "pr:acme/api#9")
+        self.assertEqual(self._key("kv", cards, self.MERGED), "card:k")
+
+    def test_multi_hop_and_multi_parent_fall_through(self):
+        base = self._board("build", "verify-code")[:2] + [
+            _mp_card("o", "verify-code", pr=10, created_at=1, verdict="reject"),
+            _mp_card("h", "verify-code", created_at=2, parents=("b",)),
+            _mp_card("d", "verify-code", created_at=2),
+        ]
+
+        def with_parents(*parents: str) -> list[dict[str, Any]]:
+            return base + [_mp_card("k", "build", created_at=3, status="running", parents=parents)]
+
+        self.assertEqual(self._key("k", with_parents("h"), self.MERGED), "card:k")
+        self.assertEqual(self._key("k", with_parents("h")), "pr:acme/api#9")
+        self.assertEqual(self._key("k", with_parents("vc", "o"), self.MERGED), "pr:acme/api#10")
+        self.assertEqual(self._key("k", with_parents("o", "vc"), self.MERGED), "pr:acme/api#10")
+        self.assertEqual(self._key("k", with_parents("d", "vc", "h"), self.MERGED), "card:k")
+        self.assertEqual(self._key("k", with_parents("d", "o")), "pr:acme/api#10")
+
+    def test_deep_and_cyclic_chains_stay_iterative(self):
+        chain = [_mp_card(f"t_{i}", "verify-code", parents=(f"t_{i + 1}",)) for i in range(3000)]
+        chain.append(_mp_card("t_3000", "build", pr=9))
+        chain.insert(0, _mp_card("kid", "build", parents=("t_0",)))
+        self.assertEqual(self._key("kid", chain), "pr:acme/api#9")
+        self.assertEqual(self._key("kid", chain, self.MERGED), "card:kid")
+        self.assertEqual(self._key("t_0", chain, self.MERGED), "pr:acme/api#9")
+        cyc = [_mp_card("x", "build", parents=("y",)), _mp_card("y", "verify-code", parents=("x",))]
+        self.assertEqual((self._key("x", cyc, self.MERGED), self._key("y", cyc, self.MERGED)), ("card:x", "card:x"))
+
+    def test_unresolved_attention_counts_blocked_triage_needs_input_children(self):
+        from factonio.metrics.cards import _unresolved_attention_count
+
+        kids = ({"status": "blocked", "block_kind": "transient"}, {"status": "triage"}, {"status": "blocked", "block_kind": "needs_input"})
+        for build in ("implement", "build"):
+            for kid in kids:
+                for parents in (("vc",), ("b",)):
+                    with self.subTest(build=build, kid=kid, parents=parents):
+                        cards = self._board(build, "verify-code", "u1", parents=parents, **kid)
+                        merged = {"ws": self.MERGED}
+                        self.assertEqual(_unresolved_attention_count(cards, merged_prs_by_tenant=merged), 1)
+        open_retry = self._board("build", "verify-code")
+        open_retry[1]["verdict"] = "reject"
+        self.assertEqual(_unresolved_attention_count(open_retry, merged_prs_by_tenant={"ws": ()}), 0)
+        self.assertEqual(_unresolved_attention_count(open_retry, merged_prs_by_tenant={"ws": self.MERGED}), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

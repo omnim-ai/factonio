@@ -6577,27 +6577,27 @@ function publishDrift(info, verifiedSha) {
 // desktop-src/pure/workstreams.ts
 var QUEUED_STATUS = QUEUED;
 var isCardObj = (c) => !!c && typeof c === "object";
-function isUnresolvedVerdict(c, wsCards, tone) {
+function isUnresolvedVerdict(c, wsCards, tone, wsMeta, wsTrail) {
   if (verdictTone(c?.verdict) !== tone)
     return false;
-  return !isSupersededVerdict(c, unitCardsOf(c, wsCards));
+  return !isSupersededVerdict(c, unitCardsOf(c, wsCards, wsMeta, wsTrail));
 }
-var isUnresolvedReject = (c, wsCards) => isUnresolvedVerdict(c, wsCards, "reject");
-var isUnresolvedInconclusive = (c, wsCards) => isUnresolvedVerdict(c, wsCards, "warn");
+var isUnresolvedReject = (c, wsCards, wsMeta, wsTrail) => isUnresolvedVerdict(c, wsCards, "reject", wsMeta, wsTrail);
+var isUnresolvedInconclusive = (c, wsCards, wsMeta, wsTrail) => isUnresolvedVerdict(c, wsCards, "warn", wsMeta, wsTrail);
 var isHardBlock = (c) => isCardObj(c) && (c.status === "blocked" && !needsInput(c) || c.status === "triage");
 function isSupersededBlock(card, unitCards) {
   return isHardBlock(card) && isUnitCard(card) && arrayOr(unitCards).some((o) => supersedes(o, card));
 }
 var isBlockPeerSlug = (peer, mine, unlinked) => unlinked ? mine !== null && peer === mine : peer === null || mine === null || peer === mine;
-function blockPeersOf(c, wsCards) {
+function blockPeersOf(c, wsCards, wsMeta, wsTrail) {
   const mine = unitSlug(c);
-  const unlinked = unitKeyOf(c, wsCards) === "unlinked";
-  return unitCardsOf(c, wsCards).filter((o) => isCardObj(o) && isBlockPeerSlug(unitSlug(o), mine, unlinked));
+  const unlinked = unitKeyOf(c, wsCards, wsMeta, wsTrail) === "unlinked";
+  return unitCardsOf(c, wsCards, wsMeta, wsTrail).filter((o) => isCardObj(o) && isBlockPeerSlug(unitSlug(o), mine, unlinked));
 }
-function isUnresolvedBlock(c, wsCards) {
-  return needsInput(c) || isHardBlock(c) && !isSupersededBlock(c, blockPeersOf(c, wsCards));
+function isUnresolvedBlock(c, wsCards, wsMeta, wsTrail) {
+  return needsInput(c) || isHardBlock(c) && !isSupersededBlock(c, blockPeersOf(c, wsCards, wsMeta, wsTrail));
 }
-var isAttention = (c, wsCards) => isUnresolvedBlock(c, wsCards) || isUnresolvedReject(c, wsCards) || isUnresolvedInconclusive(c, wsCards);
+var isAttention = (c, wsCards, wsMeta, wsTrail) => isUnresolvedBlock(c, wsCards, wsMeta, wsTrail) || isUnresolvedReject(c, wsCards, wsMeta, wsTrail) || isUnresolvedInconclusive(c, wsCards, wsMeta, wsTrail);
 function cardRank(c, wsCards) {
   if (isAttention(c, wsCards))
     return 0;
@@ -6646,53 +6646,72 @@ function canInheritParent(node, parent, active) {
     return active === parentUnit;
   return targetUnitKey(parent) === null;
 }
-function parentUnitKey(card, byId, seen, active) {
+var isMergedPrKey = (key, merge) => !!merge && isUnitMerged(prRefFromUnitKey(key), merge.wsMeta, merge.wsTrail);
+var canUseInheritedKey = (card, key, merge) => key !== "unlinked" && !(phaseOf(card) === "implement" && isMergedPrKey(key, merge));
+function parentUnitKey(card, byId, seen, active, merge) {
   for (const p of Array.isArray(card.parents) ? card.parents : []) {
     const parent = byId.get(String(p));
     if (!isUnitCard(parent) || seen.has(String(parent.id)) || !canInheritParent(card, parent, active))
       continue;
-    const k = resolveUnitKey(parent, byId, seen, active ?? unitSlug(parent));
-    if (k !== "unlinked")
+    const k = resolveUnitKey(parent, byId, seen, active ?? unitSlug(parent), merge);
+    if (canUseInheritedKey(card, k, merge))
       return k;
   }
   return null;
 }
-function resolveUnitKey(card, byId, seen, active) {
+function resolveUnitKey(card, byId, seen, active, merge) {
   const target = targetUnitKey(card);
   if (target)
     return target;
   seen.add(String(card.id));
-  const inherited = parentUnitKey(card, byId, seen, active);
+  const inherited = parentUnitKey(card, byId, seen, active, merge);
   if (inherited)
     return inherited;
   return phaseOf(card) === "implement" ? `card:${card.id}` : "unlinked";
 }
-function deliveryUnitKey(card, cardsById, seen = new Set) {
+function deliveryUnitKey(card, cardsById, seen = new Set, merge) {
   if (!isUnitCard(card))
     return null;
-  return resolveUnitKey(card, asCardIndex(cardsById), seen, unitSlug(card));
+  return resolveUnitKey(card, asCardIndex(cardsById), seen, unitSlug(card), merge);
 }
 var UNIT_KEYS = new WeakMap;
-function unitKeysOf(wsCards) {
+var MERGE_UNIT_KEYS = new WeakMap;
+function computeUnitKeys(wsCards, merge) {
+  const byId = cardIndex(wsCards);
+  return new Map(wsCards.filter(isCardObj).map((c) => [c, deliveryUnitKey(c, byId, new Set, merge)]));
+}
+function mergeUnitKeysOf(wsCards, wsMeta, wsTrail) {
+  const hit = MERGE_UNIT_KEYS.get(wsCards);
+  if (hit && hit.merge.wsMeta === wsMeta && hit.merge.wsTrail === wsTrail)
+    return hit.keys;
+  const merge = { wsMeta, wsTrail };
+  const keys = computeUnitKeys(wsCards, merge);
+  MERGE_UNIT_KEYS.set(wsCards, { merge, keys });
+  return keys;
+}
+function unitKeysOf(wsCards, wsMeta, wsTrail) {
   if (!Array.isArray(wsCards))
     return new Map;
+  if (wsMeta != null || wsTrail != null)
+    return mergeUnitKeysOf(wsCards, wsMeta, wsTrail);
   let keys = UNIT_KEYS.get(wsCards);
   if (!keys) {
-    const byId = cardIndex(wsCards);
-    keys = new Map(wsCards.filter(isCardObj).map((c) => [c, deliveryUnitKey(c, byId)]));
+    keys = computeUnitKeys(wsCards);
     UNIT_KEYS.set(wsCards, keys);
   }
   return keys;
 }
-function unitKeyOf(c, wsCards) {
-  const list = Array.isArray(wsCards) ? wsCards : [];
-  const keys = unitKeysOf(list);
-  return keys.has(c) ? keys.get(c) : deliveryUnitKey(c, cardIndex(list));
+function keyIn(keys, c, list, wsMeta, wsTrail) {
+  return keys.has(c) ? keys.get(c) : deliveryUnitKey(c, cardIndex(list), new Set, { wsMeta, wsTrail });
 }
-function unitCardsOf(c, wsCards) {
+function unitKeyOf(c, wsCards, wsMeta, wsTrail) {
   const list = Array.isArray(wsCards) ? wsCards : [];
-  const keys = unitKeysOf(list);
-  const k = unitKeyOf(c, list);
+  return keyIn(unitKeysOf(list, wsMeta, wsTrail), c, list, wsMeta, wsTrail);
+}
+function unitCardsOf(c, wsCards, wsMeta, wsTrail) {
+  const list = Array.isArray(wsCards) ? wsCards : [];
+  const keys = unitKeysOf(list, wsMeta, wsTrail);
+  const k = keyIn(keys, c, list, wsMeta, wsTrail);
   return list.filter((o) => keys.get(o) === k);
 }
 function supersedes(o, card) {
@@ -6891,12 +6910,12 @@ function unitPanelHold(rounds, panels) {
   }
   return hold;
 }
-function attentionStatus(cards, wsCards) {
-  if (cards.some((c) => isUnresolvedReject(c, wsCards)))
+function attentionStatus(cards, wsCards, wsMeta, wsTrail) {
+  if (cards.some((c) => isUnresolvedReject(c, wsCards, wsMeta, wsTrail)))
     return { state: "attention", tone: "bad", badge: "Rejected", word: "rejected" };
-  if (cards.some((c) => isUnresolvedBlock(c, wsCards)))
+  if (cards.some((c) => isUnresolvedBlock(c, wsCards, wsMeta, wsTrail)))
     return { state: "attention", tone: "bad", badge: "Blocked", word: "blocked" };
-  if (cards.some((c) => isUnresolvedInconclusive(c, wsCards)))
+  if (cards.some((c) => isUnresolvedInconclusive(c, wsCards, wsMeta, wsTrail)))
     return { state: "attention", tone: "warn", badge: "Inconclusive", word: "inconclusive" };
   return null;
 }
@@ -6932,14 +6951,14 @@ function idleStatus(f) {
     return { state: "done", tone: "ok", badge: "Passed", word: "passed" };
   return { state: "queued", tone: undefined, badge: "Queued", word: f.allDone ? "awaiting verify" : "queued" };
 }
-function unitStatus(cards, wsCards, f) {
+function unitStatus(cards, wsCards, f, wsMeta, wsTrail) {
   if (f.human)
     return { state: "human", tone: "info", badge: "Ready", word: "ready to publish" };
   if (f.merged)
     return { state: "merged", tone: "ok", badge: "Merged", word: "merged" };
   if (cards.some(needsInput))
     return { state: "needs_input", tone: "warn", badge: "Needs reply", word: "needs your reply" };
-  return attentionStatus(cards, wsCards) ?? settledStatus(cards, f);
+  return attentionStatus(cards, wsCards, wsMeta, wsTrail) ?? settledStatus(cards, f);
 }
 var unitKindOf = (key) => key.includes(":") ? key.slice(0, key.indexOf(":")) : key;
 function unitPr(key, cards) {
@@ -6974,7 +6993,7 @@ function buildUnit(key, cards, wsCards, o) {
   const branch = kind === "local" ? key.slice("local:".length) : null;
   const checks = resolveUnitMechanicalVerification({ kind, number: pr.number, repo: pr.repo, branch, cards }, workstreamMechanicalVerifications(o.wsMeta), o.trailRows);
   const facts = { human, merged, allDone, panelHold, ...checkFacts(rounds, merged, checks) };
-  const status = unitStatus(cards, wsCards, facts);
+  const status = unitStatus(cards, wsCards, facts, o.wsMeta, o.trailRows);
   const unit = {
     key,
     kind,
@@ -7084,10 +7103,10 @@ var metaMaxFixRounds = (wsMeta) => {
 };
 function partitionWorkstreamUnits(wsCards, visibleCards, wsMeta, wsTrail, panels) {
   const all = (Array.isArray(wsCards) ? wsCards : []).filter(isCardObj);
-  const keys = unitKeysOf(Array.isArray(wsCards) ? wsCards : all);
+  const trailRows = Array.isArray(wsTrail) ? wsTrail : null;
+  const keys = unitKeysOf(Array.isArray(wsCards) ? wsCards : all, wsMeta, trailRows);
   const visibleSet = new Set(Array.isArray(visibleCards) ? visibleCards : all);
   const sharedCards = all.filter((c) => keys.get(c) == null);
-  const trailRows = Array.isArray(wsTrail) ? wsTrail : null;
   const maxFixRounds = metaMaxFixRounds(wsMeta);
   const o = { wsMeta, trailRows, panels, maxFixRounds, visibleSet };
   const groups = groupBy(all.filter((c) => keys.get(c) != null).sort(byChrono), (c) => String(keys.get(c)));
@@ -7111,8 +7130,7 @@ function prRefFromUnitKey(key) {
   return m ? { number: Number(m[2]), repo: m[1] } : null;
 }
 function isCardInMergedUnit(c, wsCards, wsMeta, wsTrail) {
-  const keys = unitKeysOf(wsCards);
-  const key = keys.has(c) ? keys.get(c) : deliveryUnitKey(c, cardIndex(wsCards));
+  const key = unitKeyOf(c, wsCards, wsMeta, wsTrail);
   return isUnitMerged(prRefFromUnitKey(key), wsMeta, wsTrail);
 }
 function wsState(wsCards, wsMeta, wsTrail) {
@@ -7123,18 +7141,18 @@ function wsState(wsCards, wsMeta, wsTrail) {
     return "active";
   return "completed";
 }
-var isActiveUnit = (u, wsCards) => !u.isComplete || u.merged !== true && u.cards.some((c) => statusBucket(c, wsCards) !== "done");
+var isActiveUnit = (u, wsCards, wsMeta, wsTrail) => !u.isComplete || u.merged !== true && u.cards.some((c) => statusBucket(c, wsCards, wsMeta, wsTrail) !== "done");
 function statusBucket(c, wsCards, wsMeta, wsTrail) {
   if (isCardInMergedUnit(c, wsCards, wsMeta, wsTrail))
     return "done";
-  if (isAttention(c, wsCards))
+  if (isAttention(c, wsCards, wsMeta, wsTrail))
     return "attention";
   if (c.status === "done" || isHardBlock(c))
     return "done";
   return "active";
 }
-function matchStatus(c, f, wsCards) {
-  return f === "all" || !STATUS_FILTERS.includes(f) || statusBucket(c, wsCards) === f;
+function matchStatus(c, f, wsCards, wsMeta, wsTrail) {
+  return f === "all" || !STATUS_FILTERS.includes(f) || statusBucket(c, wsCards, wsMeta, wsTrail) === f;
 }
 function matchPhase(c, f) {
   if (f === "all")
