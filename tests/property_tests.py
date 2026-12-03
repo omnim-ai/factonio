@@ -105,29 +105,14 @@ class TestValidatorsProperties(unittest.TestCase):
         self.assertEqual(validators.safe_tenant_dirname(tenant), tenant)
 
     @BOUNDED
-    @given(rounds=st.one_of(st.just("omit"), st.integers(-3, 50)), retries=st.one_of(st.just("omit"), st.integers(-3, 50)))
-    def test_retry_limit_pair_resolves_or_fails_closed(self, rounds: Any, retries: Any) -> None:
-        unset = object()
-        pair = (unset if rounds == "omit" else rounds, unset if retries == "omit" else retries)
-        supplied: list[int] = [v for v in (rounds, retries) if v != "omit"]
-        valid = all(v >= 1 for v in supplied) and len(set(supplied)) <= 1
-        if not valid:
-            with self.assertRaises(ValueError):
-                validators.resolve_retry_limit_pair(*pair, unset=unset)
+    @given(value=st.one_of(st.integers(-3, 50), st.none(), st.booleans(), st.floats(), st.text(max_size=5),
+                           st.lists(st.integers(), max_size=2)))
+    def test_retry_limit_accepts_only_positive_ints(self, value: Any) -> None:
+        if type(value) is int and value >= 1:
+            self.assertEqual(validators.validate_retry_limit(value), value)
             return
-        limit, present = validators.resolve_retry_limit_pair(*pair, unset=unset)
-        self.assertIs(present, bool(supplied))
-        self.assertEqual(limit, supplied[0] if supplied else unset)
-        self.assertEqual(validators.resolve_retry_limit_pair(pair[1], pair[0], unset=unset), (limit, present))
-
-    @BOUNDED
-    @given(bad=st.one_of(st.none(), st.booleans(), st.floats(), st.text(max_size=5), st.lists(st.integers(), max_size=2)),
-           alias=st.booleans())
-    def test_retry_limit_pair_rejects_non_integers(self, bad: Any, alias: bool) -> None:
-        unset = object()
-        args = (unset, bad) if alias else (bad, unset)
-        with self.assertRaises(ValueError):
-            validators.resolve_retry_limit_pair(*args, unset=unset)
+        with self.assertRaisesRegex(ValueError, r"\Amax_retries must be"):
+            validators.validate_retry_limit(value)
 
     @BOUNDED
     @given(name=st.sampled_from(sorted(validators.MODEL_PHASE_SELECTORS)), pad=st.sampled_from(["", " ", "\t"]),
