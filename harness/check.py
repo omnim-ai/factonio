@@ -115,7 +115,7 @@ def check_approval(root: Path, info: dict[str, Any], runs: tuple[bool, bool, boo
     run_doctor, run_hooks, run_cqs = runs
     try:
         return require_harness_approved(
-            root, approval_key=approval_key,
+            root, approval_key=approval_key, snapshot=(info["manifest"], info.get("verify_md_text")),
             doctor_commands=(info["phases"].get("doctor") or []) if run_doctor else None,
             hooks=info["hooks"] if run_hooks else None,
             cqs_commands=read_only_commands(str_feature_map(info["manifest"])) if run_cqs else None,
