@@ -63,6 +63,7 @@ formal = _load("formal_verification")
 live_progress = _load("trail.live_progress")
 config = _load("config")
 summaries_core = _load("summaries.core")
+registries = _load("registries")
 template = _load_template()
 
 BOUNDED = settings(max_examples=60, deadline=None, derandomize=True, database=None)
@@ -1534,6 +1535,101 @@ DIR_NAME = st.one_of(SEGMENT, st.text(alphabet="ab .-_'$*\\\n\x00/", min_size=1,
 POLY_MANIFEST = st.sampled_from(["uv.lock", "pyproject.toml", "package.json", "pnpm-lock.yaml", "go.mod", "Cargo.toml",
                                  "pom.xml", "App.csproj", "Gemfile", "composer.json", "mix.exs", "CMakeLists.txt",
                                  "README.md"])
+
+
+LABEL = st.text(alphabet="abcdefghijklmnopqrstuvwxyz0123456789", min_size=1, max_size=12)
+HOST = st.lists(LABEL, min_size=2, max_size=4).map(".".join).filter(lambda h: "holdout" not in h)
+PATH_SEGMENT = st.text(alphabet="abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_", min_size=1, max_size=10)
+REPO_PATH = st.lists(PATH_SEGMENT, min_size=2, max_size=5).map("/".join).filter(
+    lambda p: "holdout" not in p.lower() and any(c.isalnum() for c in p))
+
+
+class TestForgePortProperties(unittest.TestCase):
+    @BOUNDED
+    @given(host=HOST, port=st.integers(-5, 70000))
+    def test_forge_host_port_range_is_exactly_1_to_65535(self, host: str, port: int) -> None:
+        self.assertEqual(validators.validate_forge_host(host), host)
+        value = f"{host}:{port}"
+        if 1 <= port <= 65535:
+            self.assertEqual(validators.validate_forge_host(value), value)
+        else:
+            with self.assertRaises(ValueError):
+                validators.validate_forge_host(value)
+        with self.assertRaises(ValueError):
+            validators.validate_forge_host(value.upper() if value != value.upper() else f"https://{value}")
+
+    @BOUNDED
+    @given(path=REPO_PATH, host=HOST, port=st.one_of(st.none(), st.integers(1, 65535)), form=st.sampled_from(
+        ["https", "http", "ssh", "scp", "bare"]), git=st.booleans())
+    def test_forge_spec_round_trips_every_url_form(self, path: str, host: str, port: Any, form: str, git: bool) -> None:
+        netloc = host if port is None or form == "scp" else f"{host}:{port}"
+        suffix = ".git" if git else ""
+        spec = {"https": f"https://{netloc}/{path}{suffix}", "http": f"http://{netloc}/{path}{suffix}",
+                "ssh": f"ssh://git@{netloc}/{path}{suffix}", "scp": f"git@{host}:{path}{suffix}",
+                "bare": f"{path}{suffix}"}[form]
+        parsed, slug, resolved = validators.parse_forge_repo_spec(spec, default_host="gitlab.com")
+        self.assertEqual(parsed, path)
+        self.assertEqual(resolved, None if form == "bare" else netloc)
+        self.assertRegex(slug, r"\A[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\Z")
+        self.assertLessEqual(len(slug), 64)
+        self.assertEqual(validators.parse_forge_repo_spec(spec, default_host=netloc)[2], None)
+        if path.count("/") == 1:
+            self.assertEqual(slug, validators.normalize_repo(path)[1])
+
+    @BOUNDED
+    @given(segments=st.lists(st.sampled_from(["a", "B9", "_x", ".", "..", "-a", "", "a b", "é"]), min_size=1,
+                             max_size=4))
+    def test_repo_path_accepts_only_safe_multi_segment_paths(self, segments: list[str]) -> None:
+        path = "/".join(segments)
+        safe = len(segments) >= 2 and all(s in ("a", "B9", "_x") for s in segments)
+        if safe:
+            self.assertEqual(validators.validate_repo_path(path), path)
+        else:
+            with self.assertRaises(ValueError):
+                validators.validate_repo_path(path)
+
+    @BOUNDED
+    @given(value=st.one_of(st.integers(-3, 10**12), st.booleans(), st.floats(), st.text(max_size=12), st.none()),
+           forge=st.sampled_from(["github", "gitlab"]))
+    def test_numbered_change_ids_are_strict_positive_ints(self, value: Any, forge: str) -> None:
+        canonical = (type(value) is int and value >= 1) or (
+            isinstance(value, str) and value.isascii() and value.isdigit() and value[0] != "0" and len(value) <= 10)
+        if canonical:
+            self.assertEqual(validators.validate_change_id(value, forge=forge), int(value))
+        else:
+            with self.assertRaises(ValueError):
+                validators.validate_change_id(value, forge=forge)
+
+    @BOUNDED
+    @given(ids=st.lists(st.sampled_from(["github", "gitlab", "local", "x-1", "Bad", "", "a_b"]), max_size=8))
+    def test_registry_keeps_first_registration_and_rejects_duplicates(self, ids: list[str]) -> None:
+        reg: Any = registries.Registry("forge")
+        accepted: list[str] = []
+        for n, item_id in enumerate(ids):
+            valid = registries.ADAPTER_ID_RE.fullmatch(item_id) is not None and item_id not in accepted
+            if valid:
+                self.assertEqual(reg.register(item_id, n), n)
+                accepted.append(item_id)
+            else:
+                with self.assertRaises(ValueError):
+                    reg.register(item_id, n)
+        self.assertEqual(reg.ids(), tuple(accepted))
+        for item_id in accepted:
+            self.assertEqual(reg.register_once(item_id, -1), reg.get(item_id))
+
+    @BOUNDED
+    @given(forge=st.one_of(st.none(), st.sampled_from(["github", "gitlab", "local", "GitHub", ""])),
+           local_only=st.booleans(), owner=st.sampled_from(["acme", "local", "LOCAL"]))
+    def test_resolve_repo_forge_id_is_explicit_or_legacy(self, forge: Any, local_only: bool, owner: str) -> None:
+        entry = {"repo": f"{owner}/svc", "local_only": local_only, **({} if forge is None else {"forge": forge})}
+        if forge is None:
+            legacy = "local" if local_only or owner.lower() == "local" else "github"
+            self.assertEqual(registries.resolve_repo_forge_id(entry), legacy)
+        elif forge in vocabulary.FORGE_IDS:
+            self.assertEqual(registries.resolve_repo_forge_id(entry), forge)
+        else:
+            with self.assertRaises(ValueError):
+                registries.resolve_repo_forge_id(entry)
 
 
 class TestPolyglotProperties(unittest.TestCase):

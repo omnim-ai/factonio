@@ -1,6 +1,6 @@
-"""Foundation-layer `git` / `gh` subprocess seam (stdlib only).
+"""Foundation-layer `git` / `gh` / `glab` subprocess seam (stdlib only).
 
-Every Factonio git/gh call funnels through `run_command`, which resolves its runner at call time:
+Every Factonio git/gh/glab call funnels through `run_command`, which resolves its runner at call time:
 an explicit ``runner=``, else the `use_runner` override, else ``subprocess.run``. Looking
 ``subprocess.run`` up per call keeps ``mock.patch("subprocess.run")`` test seams working, and
 modules keep their own patchable wrappers (``factonio.repos._run_gh`` / ``_run_git``).
@@ -160,6 +160,25 @@ def run_gh(
     else:
         env = None
     return run_command(["gh", *args], cwd=cwd, timeout=timeout, runner=runner, env=env)
+
+
+def run_glab(
+    args: list[str],
+    *,
+    cwd: Optional[PathLike] = None,
+    timeout: float = 30,
+    runner: Optional[Runner] = None,
+    host: Optional[str] = None,
+) -> subprocess.CompletedProcess:
+    """Run ``glab``; a non-empty ``host`` other than ``gitlab.com`` routes it via ``GITLAB_HOST`` (self-managed
+    GitLab, optionally ``host:port``), while a ``gitlab.com`` call scrubs any ambient ``GITLAB_HOST``."""
+    if isinstance(host, str) and host and host.lower() != "gitlab.com":
+        env: Optional[dict[str, str]] = {**os.environ, "GITLAB_HOST": host}
+    elif "GITLAB_HOST" in os.environ:
+        env = {k: v for k, v in os.environ.items() if k != "GITLAB_HOST"}
+    else:
+        env = None
+    return run_command(["glab", *args], cwd=cwd, timeout=timeout, runner=runner, env=env)
 
 
 def is_git_repo(path: PathLike, *, runner: Optional[Runner] = None) -> bool:

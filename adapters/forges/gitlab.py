@@ -1,0 +1,350 @@
+"""GitLab (gitlab.com and self-managed, optionally ``host:port``) Forge Adapter over the ``glab`` CLI.
+
+Supports nested subgroup paths (``group/subgroup/.../repo``, URL-encoded for ``glab api projects/<id>``).
+Translation only: every call goes through `git_cli.run_glab` (``GITLAB_HOST`` routing, never a shell) and every
+result is normalized into `ports` shapes; policy, trail rows and the Information Barrier stay in the core.
+"""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+from typing import Any, Mapping, Optional
+from urllib.parse import quote, urlencode
+
+from ...git_cli import run_glab
+from ...ports import (
+    ChangeCheck,
+    ChangeId,
+    ChangeState,
+    ChangeSummary,
+    CloseChangeReq,
+    CloseChangeResult,
+    CreateChangeReq,
+    DoctorCheck,
+    ForgeCardSnippets,
+    ForgeError,
+    IssueSummary,
+    LandReq,
+    LandResult,
+    RepoIdentity,
+    RepoMetadata,
+    ReviewThread,
+)
+from ...registries import infer_forge_from_url_host
+from ...validators import (
+    has_local_owner,
+    is_network_remote_url,
+    parse_forge_repo_spec,
+    require_clean_str,
+    validate_branch_field,
+    validate_change_id,
+    validate_full_sha,
+)
+from .common import (
+    command_error,
+    dict_field,
+    json_list,
+    json_object,
+    list_field,
+    land_refusal,
+    require_ok,
+    shell_command,
+    text_field,
+    validated_close,
+    validated_land,
+)
+
+DEFAULT_GITLAB_HOST = "gitlab.com"
+PAGE_SIZE = 100
+MAX_PAGES = 50
+_MR_STATES = {"opened": "open", "merged": "merged", "closed": "closed", "locked": "closed"}
+# `detailed_merge_status` values with a definite answer; every other value (checking, ci_must_pass, ...) is unknown.
+_MERGE_STATUSES = {"mergeable": True, "conflict": False, "need_rebase": False, "broken_status": False}
+_JOB_STATUSES = {"success": "pass", "failed": "fail", "canceled": "fail", "skipped": "skipped", "manual": "skipped"}
+# Project `merge_method`s whose merge endpoint lands a linear (rebased / fast-forward) history.
+_LINEAR_MERGE_METHODS = ("ff", "rebase_merge")
+
+
+def check_from_job(job: Mapping[str, Any]) -> ChangeCheck:
+    """One pipeline job as a `ChangeCheck`; an allowed-to-fail job's failure is ``skipped``, never ``fail``."""
+    status = _JOB_STATUSES.get(text_field(job, "status"), "pending")
+    if status == "fail" and job.get("allow_failure") is True:
+        status = "skipped"
+    return ChangeCheck(name=text_field(job, "name"), status=status, url=text_field(job, "web_url") or None)
+
+
+def threads_from_discussion(discussion: Mapping[str, Any]) -> list[ReviewThread]:
+    """The discussion's first unresolved resolvable note as a `ReviewThread` (``[]`` when it is resolved)."""
+    for note in list_field(discussion, "notes"):
+        if isinstance(note, dict) and note.get("resolvable") is True and note.get("resolved") is not True:
+            author = dict_field(note, "author")
+            position = dict_field(note, "position")
+            note_id = note.get("id")
+            return [ReviewThread(
+                thread_id=text_field(discussion, "id"), author=text_field(author, "username"),
+                body=text_field(note, "body"), path=text_field(position, "new_path") or None,
+                is_review_bot=author.get("bot") is True,
+                comment_id=note_id if isinstance(note_id, int) and not isinstance(note_id, bool) else None,
+            )]
+    return []
+
+
+def _mr_summary(mr: Mapping[str, Any]) -> ChangeSummary:
+    return ChangeSummary(
+        change_id=validate_change_id(mr.get("iid"), forge="gitlab"), head_branch=text_field(mr, "source_branch"),
+        base_branch=text_field(mr, "target_branch"), head_sha=text_field(mr, "sha").lower(),
+        title=text_field(mr, "title"), draft=mr.get("draft") is True or mr.get("work_in_progress") is True,
+        url=text_field(mr, "web_url") or None,
+    )
+
+
+class GitLabForgeAdapter:
+    id = "gitlab"
+    default_host: Optional[str] = DEFAULT_GITLAB_HOST
+    workflow_globs: tuple[str, ...] = (".gitlab-ci.yml",)
+
+    # --- identity & URLs -----------------------------------------------------------------------------------
+    def parse_spec(self, spec: str, *, host: Optional[str] = None) -> RepoIdentity:
+        path, slug, resolved = parse_forge_repo_spec(spec, default_host=self.default_host, host=host)
+        if has_local_owner(path):
+            raise ValueError(f"{path!r} is a local repository; register it on the local forge")
+        return RepoIdentity(forge=self.id, host=resolved, path=path, slug=slug)
+
+    def repo_url(self, repo: RepoIdentity) -> Optional[str]:
+        return f"https://{repo.host or self.default_host}/{repo.path}"
+
+    def change_url(self, repo: RepoIdentity, change_id: ChangeId) -> Optional[str]:
+        return f"{self.repo_url(repo)}/-/merge_requests/{validate_change_id(change_id, forge=self.id)}"
+
+    def issue_url(self, repo: RepoIdentity, number: int) -> Optional[str]:
+        return f"{self.repo_url(repo)}/-/issues/{validate_change_id(number, forge=self.id, field='issue')}"
+
+    def parse_origin_url(self, url: str) -> Optional[RepoIdentity]:
+        if not is_network_remote_url(url):
+            return None
+        try:
+            ident = self.parse_spec(url.strip())
+        except ValueError:
+            return None
+        return None if infer_forge_from_url_host(ident.host) not in (None, self.id) else ident
+
+    # --- glab plumbing ---------------------------------------------------------------------------------------
+    def _glab(self, repo: RepoIdentity, args: list[str], *, timeout: float = 30) -> subprocess.CompletedProcess:
+        return run_glab(args, host=repo.host, timeout=timeout)
+
+    @staticmethod
+    def _project(repo: RepoIdentity) -> str:
+        return f"projects/{quote(repo.path, safe='')}"
+
+    def _api(self, repo: RepoIdentity, path: str, *fields: str, method: str = "GET") -> subprocess.CompletedProcess:
+        return self._glab(repo, ["api", "--method", method, f"{self._project(repo)}{path}", *fields], timeout=60)
+
+    def _paged(self, repo: RepoIdentity, path: str, query: Mapping[str, str], *, limit: int = 0) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for page in range(1, MAX_PAGES + 1):
+            params = urlencode({**query, "per_page": str(PAGE_SIZE), "page": str(page)})
+            batch = json_list(self._api(repo, f"{path}?{params}"), f"glab api {path}")
+            rows += batch
+            if len(batch) < PAGE_SIZE or (limit and len(rows) >= limit):
+                return rows[:limit] if limit else rows
+        raise ForgeError(f"glab api {path} exceeds {MAX_PAGES} pages")
+
+    def _mr(self, repo: RepoIdentity, iid: int) -> dict[str, Any]:
+        return json_object(self._api(repo, f"/merge_requests/{iid}"), "glab api merge_requests")
+
+    def _iid(self, change_id: ChangeId) -> int:
+        return int(validate_change_id(change_id, forge=self.id))
+
+    # --- repository ----------------------------------------------------------------------------------------
+    def inspect_repo(self, repo: RepoIdentity, *, checkout: Optional[Path] = None) -> RepoMetadata:
+        data = json_object(self._api(repo, ""), "glab api projects")
+        branch = text_field(data, "default_branch")
+        if not branch:
+            raise ForgeError(f"glab api returned no default branch for {repo.path}")
+        gated = data.get("only_allow_merge_if_pipeline_succeeds")
+        return RepoMetadata(
+            default_branch=branch, visibility=text_field(data, "visibility") or None,
+            url=text_field(data, "web_url") or None, has_required_checks=gated if isinstance(gated, bool) else None,
+            merge_method=text_field(data, "merge_method") or None,
+        )
+
+    def clone_repo(self, repo: RepoIdentity, dest: Path) -> None:
+        require_ok(self._glab(repo, ["repo", "clone", repo.path, str(dest)], timeout=600), "glab repo clone")
+
+    # --- changes -------------------------------------------------------------------------------------------
+    def inspect_change(
+        self, repo: RepoIdentity, change_id: ChangeId, *, checkout: Optional[Path] = None,
+        base_branch: Optional[str] = None,
+    ) -> ChangeState:
+        iid = self._iid(change_id)
+        mr = self._mr(repo, iid)
+        state = _MR_STATES.get(text_field(mr, "state"))
+        if state is None:
+            raise ForgeError(f"glab api returned an unknown merge request state {mr.get('state')!r}")
+        try:
+            head_sha = validate_full_sha(mr.get("sha"), "sha")
+        except ValueError as exc:
+            raise ForgeError(str(exc)) from None
+        summary = _mr_summary(mr)
+        return ChangeState(
+            forge=self.id, change_id=iid, state=state, head_sha=head_sha, head_branch=summary.head_branch,
+            base_branch=summary.base_branch, draft=summary.draft,
+            mergeable=_MERGE_STATUSES.get(text_field(mr, "detailed_merge_status")),
+            approved=self._approved(repo, iid), checks=self._pipeline_checks(repo, mr.get("head_pipeline")),
+            review_threads=tuple(t for d in self._paged(repo, f"/merge_requests/{iid}/discussions", {})
+                                 for t in threads_from_discussion(d)),
+            url=summary.url or self.change_url(repo, iid),
+        )
+
+    def _pipeline_checks(self, repo: RepoIdentity, pipeline: Any) -> tuple[ChangeCheck, ...]:
+        pipeline_id = pipeline.get("id") if isinstance(pipeline, dict) else None
+        if not isinstance(pipeline_id, int) or isinstance(pipeline_id, bool):
+            return ()
+        return tuple(check_from_job(job) for job in self._paged(repo, f"/pipelines/{pipeline_id}/jobs", {}))
+
+    def _approved(self, repo: RepoIdentity, iid: int) -> Optional[bool]:
+        data = json_object(self._api(repo, f"/merge_requests/{iid}/approvals"), "glab api approvals")
+        approved = data.get("approved")
+        return approved if isinstance(approved, bool) else None
+
+    def create_change(self, req: CreateChangeReq) -> ChangeSummary:
+        head = validate_branch_field(req.head_branch, "head_branch")
+        base = validate_branch_field(req.base_branch, "base_branch")
+        sha = validate_full_sha(req.head_sha, "head_sha")
+        require_clean_str(req.title, "title", non_empty=True)
+        require_clean_str(req.body, "body")
+        args = ["mr", "create", "--repo", req.repo.path, "--source-branch", head, "--target-branch", base,
+                "--title", req.title, "--description", req.body, "--yes", *(["--draft"] if req.draft else [])]
+        require_ok(self._glab(req.repo, args, timeout=60), "glab mr create")
+        rows = self._paged(req.repo, "/merge_requests",
+                           {"state": "opened", "source_branch": head, "target_branch": base})
+        if len(rows) != 1:
+            raise ForgeError(f"glab mr create readback found {len(rows)} open merge requests for {head!r} -> {base!r}")
+        summary = _mr_summary(rows[0])
+        if summary.head_sha != sha:
+            raise ForgeError(f"glab mr create readback mismatch: head {summary.head_sha}, expected {sha}")
+        return summary
+
+    def land_change(self, req: LandReq) -> LandResult:
+        try:
+            iid, sha = validated_land(req, self.id)
+            return self._land(req, int(iid), sha, self.change_url(req.repo, iid))
+        except (ValueError, ForgeError) as exc:
+            return land_refusal(req, req.change_id, str(exc))
+
+    def _land_precheck(self, req: LandReq, iid: int, sha: str) -> Optional[str]:
+        mr = self._mr(req.repo, iid)
+        if mr.get("state") != "opened":
+            return f"!{iid} is {text_field(mr, 'state') or 'unknown'}, not open"
+        if text_field(mr, "sha").lower() != sha:
+            return f"HEAD drift: !{iid} is at {mr.get('sha')}, not {sha}"
+        if req.method == "rebase":
+            merge_method = self.inspect_repo(req.repo).merge_method
+            if merge_method not in _LINEAR_MERGE_METHODS:
+                return (f"project merge method {merge_method!r} cannot land a rebase; configure fast-forward or "
+                        "semi-linear merges, or land with merge / squash")
+        return None
+
+    def _land(self, req: LandReq, iid: int, sha: str, url: Optional[str]) -> LandResult:
+        refusal = self._land_precheck(req, iid, sha)
+        if refusal:
+            return land_refusal(req, iid, refusal, url)
+        squash = req.method == "squash"
+        message_key = "squash_commit_message" if squash else "merge_commit_message"
+        fields = ["-f", f"sha={sha}", "-F", f"squash={str(squash).lower()}",
+                  "-F", f"should_remove_source_branch={str(req.delete_branch).lower()}",
+                  *(["-f", f"{message_key}={req.commit_title}"] if req.commit_title else [])]
+        proc = self._api(req.repo, f"/merge_requests/{iid}/merge", *fields, method="PUT")
+        if proc.returncode != 0:
+            return land_refusal(req, iid, command_error(proc, "glab api merge"), url)
+        after = self._mr(req.repo, iid)
+        if after.get("state") != "merged":
+            return land_refusal(req, iid, f"glab api merge readback: !{iid} is not merged", url)
+        landed = text_field(after, "merge_commit_sha") or text_field(after, "squash_commit_sha") or sha
+        return LandResult(ok=True, change_id=iid, method=req.method, merged=True, landed_sha=landed.lower(), url=url)
+
+    def close_change(self, req: CloseChangeReq) -> CloseChangeResult:
+        try:
+            iid, sha = validated_close(req, self.id)
+            return self._close(req, int(iid), sha)
+        except (ValueError, ForgeError) as exc:
+            return CloseChangeResult(ok=False, change_id=req.change_id, closed=False, error=str(exc))
+
+    def _close(self, req: CloseChangeReq, iid: int, sha: Optional[str]) -> CloseChangeResult:
+        mr = self._mr(req.repo, iid)
+        head = text_field(mr, "sha").lower() or None
+        if mr.get("state") != "opened":
+            ok = mr.get("state") == "closed"
+            error = None if ok else f"!{iid} is {text_field(mr, 'state') or 'unknown'}; nothing to close"
+            return CloseChangeResult(ok=ok, change_id=iid, closed=False, already_closed=ok, head_sha=head, error=error)
+        if sha is not None and head != sha:
+            return CloseChangeResult(ok=False, change_id=iid, closed=False, head_sha=head,
+                                     error=f"HEAD drift: !{iid} is at {head}, not {sha}")
+        if req.comment:
+            require_ok(self._api(req.repo, f"/merge_requests/{iid}/notes", "-f", f"body={req.comment}",
+                                 method="POST"), "glab api notes")
+        require_ok(self._api(req.repo, f"/merge_requests/{iid}", "-f", "state_event=close", method="PUT"),
+                   "glab api close")
+        if req.delete_branch:
+            branch = quote(text_field(mr, "source_branch"), safe="")
+            require_ok(self._api(req.repo, f"/repository/branches/{branch}", method="DELETE"), "glab api branch")
+        closed = self._mr(req.repo, iid).get("state") == "closed"
+        return CloseChangeResult(ok=closed, change_id=iid, closed=closed, head_sha=head,
+                                 error=None if closed else f"glab api close readback: !{iid} is not closed")
+
+    def retarget_change(self, repo: RepoIdentity, change_id: ChangeId, base_branch: str) -> None:
+        iid = self._iid(change_id)
+        base = validate_branch_field(base_branch, "base_branch")
+        require_ok(self._api(repo, f"/merge_requests/{iid}", "-f", f"target_branch={base}", method="PUT"),
+                   "glab api retarget")
+        if self._mr(repo, iid).get("target_branch") != base:
+            raise ForgeError(f"glab api retarget readback: !{iid} does not target {base!r}")
+
+    def list_open_changes(
+        self, repo: RepoIdentity, *, checkout: Optional[Path] = None, base_branch: Optional[str] = None,
+    ) -> tuple[ChangeSummary, ...]:
+        query = {"state": "opened"}
+        if base_branch is not None:
+            query["target_branch"] = validate_branch_field(base_branch, "base_branch")
+        return tuple(_mr_summary(mr) for mr in self._paged(repo, "/merge_requests", query))
+
+    def fetch_change_refspec(self, repo: RepoIdentity, change_id: ChangeId) -> Optional[str]:
+        iid = self._iid(change_id)
+        return f"+refs/merge-requests/{iid}/head:refs/factonio/change/{iid}/head"
+
+    def list_open_issues(self, repo: RepoIdentity, *, limit: int = 100) -> tuple[IssueSummary, ...]:
+        count = int(validate_change_id(limit, forge=self.id, field="limit"))
+        return tuple(
+            IssueSummary(
+                number=int(validate_change_id(row.get("iid"), forge=self.id, field="issue")),
+                title=text_field(row, "title"), body=text_field(row, "description"),
+                labels=tuple(lb for lb in list_field(row, "labels") if isinstance(lb, str)),
+                url=text_field(row, "web_url") or None,
+            )
+            for row in self._paged(repo, "/issues", {"state": "opened"}, limit=count)
+        )
+
+    # --- operator surfaces ---------------------------------------------------------------------------------
+    def card_snippets(
+        self, repo: RepoIdentity, *, change_id: Optional[ChangeId] = None, branch: Optional[str] = None,
+        base_branch: Optional[str] = None,
+    ) -> ForgeCardSnippets:
+        env = {"GITLAB_HOST": repo.host} if repo.host else None
+        iid = None if change_id is None else str(self._iid(change_id))
+        create = ""
+        if branch is not None and base_branch is not None:
+            create = shell_command("glab", ["mr", "create", "--repo", repo.path, "--source-branch",
+                                            validate_branch_field(branch, "branch"), "--target-branch",
+                                            validate_branch_field(base_branch, "base_branch"), "--fill", "--yes"], env)
+        return ForgeCardSnippets(
+            view_diff=shell_command("glab", ["mr", "diff", iid, "--repo", repo.path], env) if iid else "",
+            checkout=shell_command("glab", ["mr", "checkout", iid, "--repo", repo.path], env) if iid else "",
+            create_change=create,
+        )
+
+    def doctor_checks(self) -> tuple[DoctorCheck, ...]:
+        return (
+            DoctorCheck(name="glab", tool="glab", args=("--version",), hint="Install the GitLab CLI: https://gitlab.com/gitlab-org/cli"),
+            DoctorCheck(name="glab-auth", tool="glab", args=("auth", "status"), hint="Run `glab auth login`."),
+        )

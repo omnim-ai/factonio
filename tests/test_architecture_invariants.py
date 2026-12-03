@@ -231,6 +231,8 @@ class TestImportGraph(unittest.TestCase):
             "git_cli": set(),
             "validators": {"vocabulary"},
             "store_kanban": {"vocabulary"},
+            "ports": set(),
+            "registries": {"ports", "validators", "vocabulary"},
         }
         for mod, deps in allowed.items():
             edges = set(SCANS[mod].top) | set(SCANS[mod].lazy)
@@ -253,6 +255,23 @@ class TestImportGraph(unittest.TestCase):
         for mod, bad in forbidden.items():
             edges = set(SCANS[mod].top) | set(SCANS[mod].lazy)
             self.assertEqual(edges & bad, set(), mod)
+
+
+    def test_only_the_package_init_imports_concrete_adapters(self):
+        importers = sorted(mod or "__init__" for mod, scan in SCANS.items() if mod.split(".")[0] != "adapters"
+                           for dep in scan.top | scan.lazy if dep.split(".")[0] == "adapters")
+        self.assertEqual(importers, ["__init__"], "core modules reach adapters through registries.FORGE_REGISTRY")
+
+    def test_adapters_import_only_foundation(self):
+        foundation = {m for m, layer in MODULE_LAYERS.items() if layer == "Foundation"}
+        for mod, scan in SCANS.items():
+            if mod.split(".")[0] == "adapters":
+                outside = {d for d in scan.top | scan.lazy if d.split(".")[0] not in foundation | {"adapters"}}
+                self.assertEqual(outside, set(), mod)
+
+    def test_no_runtime_plugin_loaders(self):
+        loader = re.compile(r"\bentry_points\s*\(|^\s*(?:import|from)\s+pluggy\b", re.MULTILINE)
+        self.assertEqual(sorted(m for m in MODULES if loader.search(_source(m))), [])
 
 
 class TestSingleSources(unittest.TestCase):
@@ -282,10 +301,11 @@ class TestSingleSources(unittest.TestCase):
         # eval_skills keeps a rubric *text detector* (`\b[0-9a-f]{40}\b|head_sha`), not a validator.
         self.assertEqual(offenders, [])
 
-    def test_single_git_and_gh_subprocess_seam(self):
-        raw_argv = re.compile(r"""\[\s*["'](?:git|gh)["']\s*,""")
+    def test_single_git_gh_and_glab_subprocess_seam(self):
+        raw_argv = re.compile(r"""\[\s*["'](?:git|gh|glab)["']\s*,""")
         offenders = [m for m in MODULES if m != "git_cli" and raw_argv.search(_source(m))]
-        self.assertEqual(offenders, [], "git/gh argv must be built by git_cli")
+        self.assertEqual(offenders, [], "git/gh/glab argv must be built by git_cli")
+        self.assertTrue(raw_argv.search('run(["glab", "api"])'))
 
     def test_hermes_tenant_contract_confined_to_store_kanban(self):
         # Hermes still spells a card's Workstream `tenant` (`HERMES_TENANT`, `create_task(..., tenant=...)`);
@@ -405,12 +425,12 @@ class TestHermesCoreHygiene(unittest.TestCase):
 LAYER_ORDER: tuple[str, ...] = ("Foundation", "Config & Storage", "Pure Core", "Domain Operations", "Adapters")
 LAYER_RANK: dict[str, int] = {name: i for i, name in enumerate(LAYER_ORDER)}
 MODULE_LAYERS: dict[str, str] = {
-    **dict.fromkeys(("vocabulary", "validators", "git_cli", "store_kanban"), "Foundation"),
+    **dict.fromkeys(("vocabulary", "validators", "git_cli", "store_kanban", "ports", "registries"), "Foundation"),
     **dict.fromkeys(("config", "trail", "summaries"), "Config & Storage"),
     **dict.fromkeys(("verification", "formal_verification", "harness", "harness_profiles", "arena", "metrics",
                      "profile_setup", "eval_skills"), "Pure Core"),
     **dict.fromkeys(("repos", "watchdog", "issues", "orchestrator", "summary_hooks"), "Domain Operations"),
-    **dict.fromkeys(("commands", "agent_tools", "dashboard", ""), "Adapters"),
+    **dict.fromkeys(("commands", "agent_tools", "dashboard", "adapters", ""), "Adapters"),
 }
 
 
@@ -483,6 +503,8 @@ PURE_CORE_RATCHET: dict[str, frozenset[str]] = {
     "harness.schema": frozenset(),
     "harness.markdown": frozenset(),
     "summaries.core": frozenset(),
+    "ports": frozenset(),
+    "registries": frozenset(),
 }
 
 
@@ -684,7 +706,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("repo-tooling", "repo_integrity", "run_tests"),
     **_domain("repos", "close_archive", "generated_drift_restack", "local_and_ghes_repos", "merge_method_and_ask_defaults",
               "overlap_rebase_policy", "pr_gate_and_git", "publish_pr", "registry_rulesets_and_clone_paths",
-              "repos_facade", "stacked_prs", "worktree_audit"),
+              "repos_facade", "stacked_prs", "worktree_audit", "forge_contracts"),
     **_domain("setup", "profile_and_models"),
     **_domain("skills", "skill_debias_behavior", "skill_debias_build_code"),
     **_domain("summaries", "summaries", "summary_api_enrichment", "summary_triggers"),

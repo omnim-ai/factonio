@@ -54,9 +54,10 @@ FULL = {"manifest_path": ".factonio/mutation_manifest.json", "min_kill_rate": 80
         "changed_only": True}
 # Manifest order: the 3 SQLite-fixture targets (tests.test_mutation_hardening), then the 5 zero-I/O ones
 # (tests.test_mutation_hardening_core, plus tests.test_mutation_hardening_profiles for the polyglot targets).
-PURE_CORE_TARGETS = ["validators.py", "vocabulary.py", "verification.py", "formal_verification.py",
-                     "harness_profiles.py", "trail/render.py", "harness/schema.py", "harness/markdown.py",
-                     "summaries/core.py"]
+PURE_CORE_TARGETS = ["ports.py", "registries.py", "validators.py", "vocabulary.py", "verification.py",
+                     "formal_verification.py", "harness_profiles.py", "trail/render.py", "harness/schema.py",
+                     "harness/markdown.py", "summaries/core.py"]
+_HARDENING_TARGETS = PURE_CORE_TARGETS[:5]
 
 
 class TestMutationHookContract(unittest.TestCase):
@@ -960,7 +961,7 @@ class TestMutationManifestWiring(unittest.TestCase):
                          {"min_kill_rate": 80, "max_mutants": 60, "workers": 4, "per_mutant_timeout_s": 20})
         polyglot = {"harness_profiles.py", "harness/schema.py"}
         self.assertEqual({t["path"]: t["tests"] for t in mutants["targets"]},
-                         {p: ["tests.test_mutation_hardening"] if p in PURE_CORE_TARGETS[:3]
+                         {p: ["tests.test_mutation_hardening"] if p in _HARDENING_TARGETS
                           else ["tests.test_mutation_hardening_core", *(["tests.test_mutation_hardening_profiles"]
                                                                          if p in polyglot else [])]
                           for p in PURE_CORE_TARGETS})

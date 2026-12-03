@@ -103,7 +103,9 @@
         "validators.py",
         "git_cli.py",
         "store_kanban.py",
-        "verification.py"
+        "verification.py",
+        "ports.py",
+        "registries.py"
       ],
       "commands": [
         "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_foundation_layer tests.test_architecture_invariants tests.test_glossary_read_compat -v'",
@@ -177,10 +179,11 @@
       "id": "repos",
       "surface": "PR gate, merge, stacked PRs & worktrees",
       "paths": [
-        "repos/**"
+        "repos/**",
+        "adapters/**"
       ],
       "commands": [
-        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_pr_gate_and_git tests.test_stacked_prs tests.test_worktree_audit tests.test_publish_pr tests.test_unified_trail_recording tests.test_repos_facade tests.test_close_archive tests.test_overlap_rebase_policy tests.test_watchdog_metrics_api -v'"
+        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_pr_gate_and_git tests.test_stacked_prs tests.test_worktree_audit tests.test_publish_pr tests.test_unified_trail_recording tests.test_repos_facade tests.test_close_archive tests.test_overlap_rebase_policy tests.test_watchdog_metrics_api tests.test_forge_contracts -v'"
       ],
       "scenarios": [
         "`pr-gate` queries live GitHub state and classifies blockers in priority tiers (conflicts/drift -> unresolved threads -> CI -> merge gates), respecting `overlap_rebase_policy`.",
@@ -445,7 +448,7 @@
       "kind": "mutation",
       "command": "python3 tools/mutation_check.py",
       "optional": false,
-      "description": "Differential AST mutation of changed functions in all 9 Pure Core modules (validators, vocabulary, verification via tests/test_mutation_hardening.py; formal_verification, harness_profiles, trail/render, harness/schema, harness/markdown, summaries/core via the zero-I/O tests/test_mutation_hardening_core.py) vs FACTONIO_BASE_REF; the targeted tests must kill >= min_kill_rate percent.",
+      "description": "Differential AST mutation of changed functions in all 11 Pure Core modules (ports, registries, validators, vocabulary, verification via tests/test_mutation_hardening.py; formal_verification, harness_profiles, trail/render, harness/schema, harness/markdown, summaries/core via the zero-I/O tests/test_mutation_hardening_core.py) vs FACTONIO_BASE_REF; the targeted tests must kill >= min_kill_rate percent.",
       "manifest_path": ".factonio/mutation_manifest.json",
       "min_kill_rate": 80,
       "max_mutants": 60,

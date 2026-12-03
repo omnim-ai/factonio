@@ -169,6 +169,77 @@ class TestValidators(unittest.TestCase):
                 validate_git_ref_name(Path("."), bad, "branch", run_git=lambda a, *, cwd: subprocess.CompletedProcess(a, 0))
 
 
+class TestForgeFoundation(unittest.TestCase):
+    def test_forge_host_repo_path_and_spec_parsing(self):
+        from factonio.validators import parse_forge_repo_spec, validate_forge_host, validate_repo_path
+
+        for good in ("gitlab.com", "gitlab.internal:8443", "a.b:1", "a.b:65535"):
+            self.assertEqual(validate_forge_host(good), good)
+        for bad in ("gitlab.internal:0", "a.b:65536", "a.b:", "a.b:08", "a.b:+1", "a.b:1:2", "https://a.b",
+                    "user@a.b", "A.b", "a.b/x", " a.b", "local", None):
+            with self.subTest(host=bad), self.assertRaisesRegex(ValueError, "optional :port"):
+                validate_forge_host(bad)
+        self.assertEqual(validate_repo_path("g/s/t/r"), "g/s/t/r")
+        for bad in ("r", "g//r", "g/../r", "-g/r", "g/r ", "g/holdout", "g/r\x00"):
+            with self.subTest(path=bad), self.assertRaises(ValueError):
+                validate_repo_path(bad)
+        with self.assertRaises(ValueError):
+            validate_repo_path("a/b/c", max_segments=2)
+        self.assertEqual(parse_forge_repo_spec("https://GitLab.com/G/s/R.git", default_host="gitlab.com"),
+                         ("G/s/R", "g-s-r", None))
+        self.assertEqual(parse_forge_repo_spec("ssh://git@h.io:2222/g/r", default_host="gitlab.com"),
+                         ("g/r", "g-r", "h.io:2222"))
+        self.assertEqual(parse_forge_repo_spec("g/s/r.git", default_host="gitlab.com", host="h.io"),
+                         ("g/s/r", "g-s-r", "h.io"))
+        with self.assertRaisesRegex(ValueError, "conflicts with the repository URL host"):
+            parse_forge_repo_spec("https://h.io/g/r", default_host="gitlab.com", host="x.io")
+
+    def test_change_ids_per_forge(self):
+        from factonio.validators import validate_change_id
+
+        self.assertEqual(validate_change_id(7), 7)
+        self.assertEqual(validate_change_id("12", forge="gitlab"), 12)
+        self.assertEqual(validate_change_id("feat/x", forge="local"), "feat/x")
+        for bad in (0, -3, True, 2.0, "012", " 1", "x", None):
+            with self.subTest(value=bad), self.assertRaisesRegex(ValueError, "positive integer on the gitlab forge"):
+                validate_change_id(bad, forge="gitlab")
+        for bad in ("HEAD", "@", "a..b", "-x", "x holdout"):
+            with self.subTest(value=bad), self.assertRaises(ValueError):
+                validate_change_id(bad, forge="local")
+        with self.assertRaisesRegex(ValueError, "unknown forge 'bitbucket'"):
+            validate_change_id(1, forge="bitbucket")
+
+    def test_registry_rejects_duplicates_and_resolves_forges(self):
+        from factonio.registries import (
+            FORGE_REGISTRY,
+            Registry,
+            UnknownAdapterError,
+            infer_forge_from_url_host,
+            resolve_repo_forge_id,
+        )
+
+        reg: Registry[object] = Registry("demo")
+        first = object()
+        self.assertIs(reg.register("one", first), first)
+        with self.assertRaisesRegex(ValueError, "duplicate demo adapter id 'one'"):
+            reg.register("one", object())
+        with self.assertRaisesRegex(ValueError, "conflicting demo adapter"):
+            reg.register_once("one", 3)
+        self.assertIs(reg.register_once("one", object()), first)
+        with self.assertRaises(UnknownAdapterError):
+            reg.get("two")
+        self.assertEqual((reg.ids(), reg.has("one"), reg.has(["one"])), (("one",), True, False))
+        self.assertEqual(sorted(FORGE_REGISTRY.ids()), ["github", "gitlab", "local"])
+        self.assertEqual(resolve_repo_forge_id({"repo": "a/b"}), "github")
+        self.assertEqual(resolve_repo_forge_id({"repo": "local/x"}), "local")
+        self.assertEqual(resolve_repo_forge_id({"repo": "a/b", "local_only": True}), "local")
+        self.assertEqual(resolve_repo_forge_id({"repo": "a/b", "forge": "gitlab"}), "gitlab")
+        with self.assertRaisesRegex(ValueError, "forge must be one of github, gitlab, local"):
+            resolve_repo_forge_id({"forge": "GitHub"})
+        self.assertEqual([infer_forge_from_url_host(h) for h in ("github.com", "gitlab.com", "ghe.io", None)],
+                         ["github", "gitlab", None, None])
+
+
 class TestHarnessGlobs(unittest.TestCase):
     def test_glob_matches_linear_nfa_agrees_with_regex(self):
         from factonio.harness import schema as hs
@@ -255,6 +326,29 @@ class TestGitCli(unittest.TestCase):
             os.environ.pop("GH_HOST", None)
             git_cli.run_gh(["api", "user"], runner=runner)
         self.assertIsNone(envs[5])
+
+    def test_gitlab_com_scrubs_an_ambient_gitlab_host_and_self_managed_routes_it(self):
+        from factonio import git_cli
+
+        envs: list[Any] = []
+
+        def runner(argv, **kwargs):
+            envs.append((argv, kwargs.get("env")))
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with mock.patch.dict(os.environ, {"GITLAB_HOST": "evil.example.com"}):
+            for host in (None, "gitlab.com", "GitLab.com", ""):
+                git_cli.run_glab(["api", "user"], runner=runner, host=host)
+            git_cli.run_glab(["api", "user"], runner=runner, host="gitlab.internal:8443")
+            self.assertEqual(os.environ["GITLAB_HOST"], "evil.example.com")
+        self.assertEqual(envs[0][0], ["glab", "api", "user"])
+        self.assertTrue(all("GITLAB_HOST" not in env for _, env in envs[:4]))
+        self.assertEqual(envs[4][1]["GITLAB_HOST"], "gitlab.internal:8443")
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GITLAB_HOST", None)
+            with git_cli.use_runner(runner):
+                git_cli.run_glab(["version"])
+        self.assertIsNone(envs[5][1])
 
     def test_capture_errors_never_raises(self):
         from factonio import git_cli
