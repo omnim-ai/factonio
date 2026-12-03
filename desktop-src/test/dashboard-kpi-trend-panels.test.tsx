@@ -922,18 +922,19 @@ describe('sidebar card vendor badges and inconclusive tone', () => {
 })
 
 describe('card drawer panel rows', () => {
-  test('a lane drawer lists Panel, Vendor and Peers after Model', () => {
+  test('a lane drawer lists Panel, Lane and Peers after Model', () => {
     const d = sidebar().drawer
-    expect(d.order.slice(0, 4)).toEqual(['model', 'panel', 'vendor', 'peers'])
-    expect(d.labels.slice(0, 4)).toEqual(['Model', 'Panel', 'Vendor', 'Peers'])
+    expect(d.order.slice(0, 4)).toEqual(['model', 'panel', 'lane', 'peers'])
+    expect(d.labels.slice(0, 4)).toEqual(['Model', 'Panel', 'Lane', 'Peers'])
     expect(d.labels.slice(1, 4).every(l => l.length <= 7)).toBe(true)
     expect(d.fields['panel']).toBe('vp_9a4c1e reject')
     expect(d.panelTone).toBe('reject')
-    expect(d.fields['vendor']).toBe('gemini-3-pro lane 1/3')
+    expect(d.fields['lane']).toBe('gemini-3-pro lane 1/3')
     expect(d.fields['peers']).toBe('gpt-5.4 claude-opus-5-5')
     expect(d.peers).toEqual(['pass', 'inconclusive'])
-    for (const f of ['panel', 'vendor', 'peers']) expect(sidebar().nonPanelDrawer).not.toContain(f)
+    for (const f of ['panel', 'lane', 'vendor', 'peers']) expect(sidebar().nonPanelDrawer).not.toContain(f)
     expect(Object.keys(d.fields)).not.toContain('missing')
+    expect(Object.keys(d.fields)).not.toContain('vendor')
   })
 })
 

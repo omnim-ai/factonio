@@ -623,7 +623,7 @@ describe('sidebar arena card tags and drawer rows', () => {
     expect(d.chips['judge']).toEqual([{ text: 'judge · google', run: 'running', cross: 'true', icon: 'spin' }])
     expect(drawer('t_p_j').fields['role']).toBe('judge')
     // Panel lanes keep their panel rows after Mode / Model; no arena rows.
-    expect(drawer('t_p_v1').order.slice(0, 4)).toEqual(['mode', 'model', 'panel', 'vendor'])
+    expect(drawer('t_p_v1').order.slice(0, 4)).toEqual(['mode', 'model', 'panel', 'lane'])
   })
 
   test('drawers show the mode pill without a suffix and the investigation report basename', () => {
