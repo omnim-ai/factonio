@@ -601,6 +601,31 @@ class TestMergePrHardening(unittest.TestCase):
         self._refused(res, gh, "no Behavior Check card was found")
         self.assertEqual(res["check"], "verify_state")
 
+    def test_a_same_second_legacy_reject_is_never_hidden_by_task_id_order(self):
+        from hermes_cli.kanban_db_connect import connect_closing
+        from tests._repo_fixtures import _complete
+
+        def card(kind: str, verdict: str, task_id: str, created_at: int) -> None:
+            with connect_closing() as conn:
+                conn.execute("INSERT INTO tasks (id,title,assignee,status,tenant,skills,created_at) "
+                             "VALUES (?,?,'factonio','running','t-m',?,?)",
+                             (task_id, f"[verify:{kind}] {REPO}#21", json.dumps([f"factonio:verify-{kind}"]),
+                              created_at))
+                conn.commit()
+            _complete(task_id, verdict)
+            with connect_closing() as conn:
+                conn.execute("UPDATE tasks SET created_at=? WHERE id=?", (created_at, task_id))
+                conn.commit()
+
+        card("code", "pass", "t_ffffffff", 2000000000)
+        card("behavior", "pass", "t_dddddddd", 2000000000)
+        card("code", "reject", "t_00000000", 2000000000)
+        res, gh = self._merge(tenant="t-m")
+        self._refused(res, gh, "Verify card t_00000000 is done with verdict reject")
+        self.assertEqual(res["check"], "verify_state")
+        card("code", "pass", "t_11111111", 2000000001)  # a strictly newer passing re-run decides
+        self.assertTrue(self._merge(tenant="t-m")[0]["merged"])
+
     def test_the_active_panel_row_alone_supplies_the_roster(self):
         from factonio import trail
         from factonio.repos.publish_merge import verify_state_refusal

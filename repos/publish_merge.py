@@ -460,17 +460,17 @@ _LEGACY_REQUIRED_PHASES = (("verify-diff", "Code Check"), ("verify-blackbox", "B
 
 def _newest_per_phase_refusal(cards: CardRuns) -> Optional[str]:
     """Legacy (no ``spawn_verify`` roster): both a Code Check and a Behavior Check are required, and the newest card
-    of each must be ``done`` with an explicit ``pass``."""
-    newest: dict[str, tuple[dict[str, Any], list[dict[str, Any]]]] = {}
-    for task, runs in sorted(cards, key=lambda c: (_created_at(c[0]), str(c[0].get("id") or ""))):
-        newest[classify_phase(task)] = (task, runs)
+    of each must be ``done`` with an explicit ``pass``. Every card tied at a phase's newest ``created_at`` must pass:
+    random task ids never order cards created in the same second."""
     for phase, label in _LEGACY_REQUIRED_PHASES:
-        if phase not in newest:
+        phase_cards = [c for c in cards if classify_phase(c[0]) == phase]
+        if not phase_cards:
             return f"Verification is incomplete: no {label} card was found for this PR"
-    for task, runs in newest.values():
-        refusal = _card_verdict_refusal(task, runs)
-        if refusal is not None:
-            return refusal
+        newest_at = max(_created_at(task) for task, _ in phase_cards)
+        for task, runs in sorted(phase_cards, key=lambda c: str(c[0].get("id") or "")):
+            refusal = _card_verdict_refusal(task, runs) if _created_at(task) == newest_at else None
+            if refusal is not None:
+                return refusal
     return None
 
 
