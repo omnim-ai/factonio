@@ -1,10 +1,10 @@
 ---
 name: design
-description: "Use inside a Factonio Phase 1b Design Kanban Card to produce UI/UX design specifications, static HTML previews, and screenshots via interactive Claude Design (/design) or pure-Hermes prototyping. Do not use for writing production code or opening pull requests."
+description: "Use inside a Factonio Design Kanban Card to produce UI/UX design specifications, static HTML previews, and screenshots via interactive Claude Design (/design) or pure-Hermes prototyping. Do not use for writing production code or opening pull requests."
 license: MIT
 ---
 
-# Factonio Design Phase (Phase 1b)
+# Factonio Design Phase
 
 Produce an approved, binding UI/UX design specification (`DESIGN.md`), static HTML previews, and rendered screenshots before Build writes UI code.
 

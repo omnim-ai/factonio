@@ -827,7 +827,7 @@ def resolve_design_provider(
     repo_slug: Optional[str] = None,
     override: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Resolve the effective Phase 1b design provider and approval policy."""
+    """Resolve the effective Design provider and approval policy."""
     settings = load_settings(use_root=True)
     repo = get_repo(repo_slug) if repo_slug else None
 

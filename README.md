@@ -32,10 +32,10 @@ Factonio runs autonomous software delivery on a dedicated headless `factonio` wo
 
 ![Factonio pipeline: Define, optional Design, parallel Build, isolated Code Check and Behavior Check behind an Information Barrier, then the exact-HEAD Merge Gate](docs/images/architecture.svg)
 
-1. **Phase 1 — Define (`factonio:define`)** explores the Repository, writes the **Specification** `spec.md` (acceptance criteria, technical plan, and a parallel Unit DAG) and the public **Acceptance Contract** `acceptance.md`, and authors hidden prose **Holdouts** (behavioral scenarios) under `holdout/`.
-2. **Phase 1b — Optional UI/UX Design (`factonio:design`)** runs when a Unit touches UI (`has_ui: true` or on request). By default (`design_provider: hermes`) it builds pure-Hermes HTML/CSS previews; set `design_provider: claude-design` to opt in to supervising interactive Claude Design (`/design`) through the `claude` CLI on `PATH`.
-3. **Phase 2 — Parallel Build (`factonio:build`)** dispatches independent Specification Units as `[build]` Cards in parallel git Worktrees (reading `spec.md` and approved `design/` only — never `holdout/`), runs Repository tests, and opens GitHub pull requests.
-4. **Phase 3 — Isolated Parallel Verify (`factonio:verify-code` + `factonio:verify-behavior`)** verifies every PR in two stages:
+1. **Define (`factonio:define`)** explores the Repository, writes the **Specification** `spec.md` (acceptance criteria, technical plan, and a parallel Unit DAG) and the public **Acceptance Contract** `acceptance.md`, and authors hidden prose **Holdouts** (behavioral scenarios) under `holdout/`.
+2. **Design — Optional UI/UX (`factonio:design`)** runs when a Unit touches UI (`has_ui: true` or on request). By default (`design_provider: hermes`) it builds pure-Hermes HTML/CSS previews; set `design_provider: claude-design` to opt in to supervising interactive Claude Design (`/design`) through the `claude` CLI on `PATH`.
+3. **Build — Parallel (`factonio:build`)** dispatches independent Specification Units as `[build]` Cards in parallel git Worktrees (reading `spec.md` and approved `design/` only — never `holdout/`), runs Repository tests, and opens GitHub pull requests.
+4. **Verify — Isolated & Parallel (`factonio:verify-code` + `factonio:verify-behavior`)** verifies every PR in two stages:
    - **Mechanical Verification (zero-LLM):** before any AI check runs, Factonio runs the Repository's **Harness** (Doctor, required hooks, read-only probes and Gate Loosening checks; hidden `holdout/` Holdouts are prose and never executed) and **Formal Check** on the exact `head_sha` in a throwaway worktree, plus an optional remote CI pre-gate set by `gate_verify_on_ci` (`auto`: wait for green CI only before `rigor: high` Verification Panels; `always`: wait for green CI before every AI check; `never`: local checks only, CI still enforced at the **Merge Gate**). It records a `head_sha`-pinned `mechanical_verify` receipt in the Decision Trail and spawns no AI check when it fails or is pending. A passing receipt also earns the fast path automatically (Behavior Check is skipped only when zero Holdouts exist).
    - **AI Verification** launches two concurrent, mutually isolated checks that never repeat what Mechanical Verification already proved on that commit:
      - **Code Check** (`[verify:code]`) inspects the Specification (`spec.md`) and `git diff` without ever seeing `holdout/`, spending its turns on Specification fidelity, semantics, blast radius and gate integrity (including `.factonio/formal/` models) instead of re-running tests, lint or type checks.
@@ -67,7 +67,7 @@ Monitor active Workstreams beside your chat transcript in the hideable **Factoni
 
 | Docked Factonio Sidebar Tab | Settings → Plugins → Factonio |
 |:---:|:---:|
-| ![Factonio Right Sidebar tab beside Files with a compact All / Active header and Dashboard button, a collapsible Phase 1 strip, delivery Units on a static hairline spine (Build with a Retry chip, Mechanical Verification, a unified AI Verification card with Code and Behavior cells, Merge Gate with a Git icon), one contextual detail strip with a needs-input card and Reply in chat, and an amber Ready to publish Unit with a Publish PR action](docs/images/sidebar.png) | ![Settings Plugins Factonio landing page showing the Verification Panel status above Phase Models (with the opt-in Summary row Off (not configured)), and Agent settings](docs/images/settings.png) |
+| ![Factonio Right Sidebar tab beside Files with a compact All / Active header and Dashboard button, a collapsible framing strip, delivery Units on a static hairline spine (Build with a Retry chip, Mechanical Verification, a unified AI Verification card with Code and Behavior cells, Merge Gate with a Git icon), one contextual detail strip with a needs-input card and Reply in chat, and an amber Ready to publish Unit with a Publish PR action](docs/images/sidebar.png) | ![Settings Plugins Factonio landing page showing the Verification Panel status above Phase Models (with the opt-in Summary row Off (not configured)), and Agent settings](docs/images/settings.png) |
 
 ## Quick start
 
@@ -75,7 +75,7 @@ Monitor active Workstreams beside your chat transcript in the hideable **Factoni
 
 - [Hermes Agent](https://github.com/NousResearch/hermes-agent) installed and configured
 - `git` and GitHub CLI (`gh`), authenticated via `gh auth login`
-- Optional: the `claude` CLI on `PATH`, only if you explicitly opt in to interactive Claude Design (`/design`) for Phase 1b with `design_provider: claude-design`; the default `design_provider: hermes` needs nothing beyond Hermes
+- Optional: the `claude` CLI on `PATH`, only if you explicitly opt in to interactive Claude Design (`/design`) for Design with `design_provider: claude-design`; the default `design_provider: hermes` needs nothing beyond Hermes
 
 ### 1. Install and enable the plugin
 
@@ -102,7 +102,7 @@ Factonio registers six native Hermes Auxiliary Model slots:
 | Slot | Phase | Recommendation |
 |---|---|---|
 | `factonio_define` | Define | Strong reasoning/planning model |
-| `factonio_design` | Phase 1b Design (optional) | UI/frontend-capable model |
+| `factonio_design` | Design (optional) | UI/frontend-capable model |
 | `factonio_implement` | Build (frozen legacy slot key) | Fast, accurate coding model |
 | `factonio_verify` | Verify (Code Check + Behavior Check) | **Different vendor family from Build** for cross-model independence (e.g. Claude vs GPT or Gemini) |
 | `factonio_watchdog` | Ambiguous stall triage (optional) | Low-cost fast model |
@@ -179,7 +179,7 @@ Owner and Orchestrator sessions register all 17 tools below; inside the `factoni
 - `factonio_add_repo` — register a GitHub repository as a Repository and anchor its Hermes Project (optional `max_fix_rounds` / `max_retries` Retry limit)
 - `factonio_update_repo` — update agent-editable per-Repository settings (`merge_method`, `max_fix_rounds` or its alias `max_retries`, `default_branch`, `design_provider`); owner-only policy fields are refused
 - `factonio_start` — start a Workstream (`feature`, `bug`, `quick`, behavior-preserving `refactor`, benchmark-checked `perf`, read-only `investigate`, or `escaped_from` for Escaped Regressions); CLI: `hermes factonio start <repo> "<request>" --kind ...`
-- `factonio_spawn_design` — spawn a Phase 1b UI/UX Design Card (pure-Hermes `hermes` by default; `claude-design` only on explicit opt-in)
+- `factonio_spawn_design` — spawn an optional UI/UX Design Card (pure-Hermes `hermes` by default; `claude-design` only on explicit opt-in)
 - `factonio_spawn_implement` — spawn a scoped git-Worktree `[build]` Build Card (frozen legacy tool name; optionally stacked on a parent PR via `base_branch` / `stack_parent_pr`; optional `unit` enforces the unified Retry budget, and closed Workstreams are refused unless `allow_closed_workstream`)
 - `factonio_spawn_verify` — run the zero-LLM Mechanical Verification (Harness, Formal Check and the `gate_verify_on_ci` CI pre-gate on the exact `head_sha`; fails fast with no Cards) and then spawn mutually isolated `[verify:code]` Code Check and `[verify:behavior]` Behavior Check Cards in parallel for a PR (`pr_number`) or an unpublished local branch (`branch` + `head_sha` [+ `base_branch`]); `rigor: "high"` (or a Repository's `default_rigor: high`) fans out one isolated pair per model of a multi-vendor `verify_panel`, failing closed unless it spans >= 2 vendor families
 - `factonio_evaluate_panel` — aggregate a high-Rigor Verification Panel's lanes into a fail-closed consensus (`merge_allowed` only on unanimous `pass`), with `disagreement_summary` and aggregated findings, and log `verify_panel_consensus` to `trail.db`

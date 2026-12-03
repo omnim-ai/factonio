@@ -47,7 +47,7 @@ BENCHMARK_MEASUREMENT_MANTRAS: tuple[str, ...] = (
 
 
 def has_design_artifacts(tenant: str) -> Optional[Path]:
-    """Return the run's design/ directory if Phase 1b produced files there, else None."""
+    """Return the run's design/ directory if Design produced files there, else None."""
     d = run_data_dir(tenant) / "design"
     if d.is_dir():
         try:

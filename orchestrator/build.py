@@ -1,4 +1,4 @@
-"""Phase 2 Build Card spawning (including stacked Units)."""
+"""Build Card spawning (including stacked Units)."""
 
 from __future__ import annotations
 
