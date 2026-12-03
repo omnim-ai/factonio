@@ -481,12 +481,12 @@
       "covers": [
         "formal_verification.py"
       ],
-      "sync_commit": "fa443b78df339d1727871c0f764895ad6e3263a3",
+      "sync_commit": "c99022fff97958e2cbb5fd5e51fd870a9931e7ef",
       "bounds": "<= 4 hooks (architecture/property_test/mutation/formal_spec/static_check; pass/fail/missing/duplicate); rigor standard/high/bogus; files none/pure_core/uncovered/high_risk; Mechanical Checks not_run/not_clean/subflag_bad/passed; holdouts unclassified/has_holdouts/none; quint run --backend typescript --max-samples 500 --max-steps 12 --seed 42",
       "mutation_proof": {
         "command": "python3 tools/formal_trace_check.py --config .factonio/formal/fast_path_trace.json --spec .factonio/formal/fast_path_broken.qnt --module fast_path_broken --json",
-        "verified_commit": "fa443b78df339d1727871c0f764895ad6e3263a3",
-        "verified_at": "2026-12-03T13:36:14Z",
+        "verified_commit": "c99022fff97958e2cbb5fd5e51fd870a9931e7ef",
+        "verified_at": "2026-12-03T14:00:43Z",
         "exit_code": 1
       },
       "trace_config": ".factonio/formal/fast_path_trace.json"
@@ -593,8 +593,8 @@
       "negative_command": "python3 tools/formal_trace_check.py --config .factonio/formal/fast_path_trace.json --skip-model-check --trace .factonio/formal/fast_path_invalid_trace.jsonl --json",
       "timeout": 300,
       "description": "The Quint trace replay passes on 5 real formal_verification.evaluate_verification_fast_path traces and rejects a forged trace claiming fast_path / Exploratory Checks skipped with subflag_bad Mechanical Checks (read-only, temp dir only).",
-      "verified_commit": "fa443b78df339d1727871c0f764895ad6e3263a3",
-      "verified_at": "2026-12-03T13:36:14Z",
+      "verified_commit": "c99022fff97958e2cbb5fd5e51fd870a9931e7ef",
+      "verified_at": "2026-12-03T14:00:43Z",
       "exit_code": 1
     },
     {
