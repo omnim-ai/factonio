@@ -109,6 +109,16 @@ Before each scenario, establish the preconditions a real user or caller would ha
 - **Observe, don't assume:** confirm exit codes, response bodies, files on disk, and rendered UI yourself. A command that prints nothing is not a pass until you check its exit code and side effects.
 - **Common gotchas:** inherited env vars (proxies, plus `HERMES_HOME` and `HERMES_KANBAN_DB` when verifying Hermes Agent or a Hermes plugin), stale `PATH` entries, missing `--json`, relative paths resolved from the wrong directory, timezones/clocks, and pagination or truncation hiding later rows.
 
+## API and Client Behavioral Probes
+
+Apply when the Acceptance Contract or Holdouts involve APIs or client data flows. Every probe is strictly public-surface: drive only documented routes, CLI commands, and UI, and judge only observable responses. The Strict Information Barrier still holds: never read source files, `git diff`, or the PR diff to find limits or field names; take them from the Acceptance Contract, documented output, and responses.
+
+- **Past default limits across parents:** seed data through public entrypoints so several parent entities together exceed the default page/row limit (for example `>100` child rows spread across parents), then confirm no parent or child silently disappears: either explicit pagination/truncation metadata is returned and following it yields every row, or per-parent detail is complete.
+- **Summary vs. detail:** summary responses omit raw nested detail arrays and internal filesystem/storage paths, and their counts, badges, and status match the per-entity detail responses for the same state.
+- **Empty, error, and unreadable-store responses:** an empty store returns a well-formed empty result; invalid input and an unreadable or missing store fail closed with the documented error envelope and an appropriate HTTP status, never leaked internals or a fake empty success. In the client, a transient refresh failure keeps the existing cached content visible and surfaces the error.
+- **Repeated and concurrent mutations:** repeat the same mutation and fire concurrent duplicates; observable effects happen once (single-flight/idempotent), and the guard survives a background refresh or late detail arrival.
+- **Backward-compatible client fallback (when declared):** with the newer endpoint unavailable (`404`/`405`), the client falls back per poll as documented; with `5xx` or network errors, the error is surfaced rather than masked as a fallback.
+
 ## Prose Holdouts (long form)
 
 - Holdouts are prose `.md` scenarios (Setup, Action, Expected result, Failure signal). Drive each through the documented CLI, HTTP API, or UI exactly as described, from the checkout.

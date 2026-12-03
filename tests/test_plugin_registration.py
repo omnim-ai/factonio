@@ -1202,6 +1202,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             with self.subTest(skill=skill):
                 res = measure_skill_bloat(PLUGIN_ROOT / "skills" / skill / "SKILL.md")
                 self.assertEqual(res["status"], "ok", res)
+                self.assertEqual(res["soft_tokens"], 3000)  # "ok" status = within the soft ceiling
                 self.assertLessEqual(res["estimated_tokens"], 2850)
                 self.assertLessEqual(res["chars"], 11400)
                 self.assertFalse(res.get("over_budget"))
@@ -1214,6 +1215,91 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
                     self._assert_reference_file(skill, rel)
                 if skill in disclosed:
                     self.assertTrue(viewed & linked, f"{skill} must link a reference via skill_view and markdown")
+
+    _API_REF = "references/api-and-client-design.md"
+
+    def test_define_api_and_client_design_reference_and_trigger(self):
+        define = self._read("skills/define/SKILL.md")
+        architect = define.split("### 1b. Architect Before Locking the Approach", 1)[1].split("\n### ", 1)[0]
+        self._assert_all_in(architect, (
+            "HTTP/RPC/IPC API, wire payload, or client data-fetching flow", f"[{self._API_REF}]({self._API_REF})",
+            f'skill_view(name="factonio:define", file_path="{self._API_REF}")', "`### API & Client Contract`",
+            "`acceptance.md` checks", "prose edge-case Holdouts",
+        ), "define 1b API trigger")
+        ref = self._read(f"skills/define/{self._API_REF}")
+        self._assert_all_in(ref, (
+            "## 1. Contract-first and evolution", "Hyrum's Law and the One-Version Rule", "open enums", "tolerant readers",
+            "idempotency key", "error envelope", "## 2. View-shaped read models (Summary vs. Detail)",
+            "zero raw nested child dumps", "## 3. Pagination grain and no silent truncation", "cursor/keyset pagination",
+            "truncation metadata", "## 4. Query and snapshot consistency", "one read transaction/snapshot",
+            "chunked `IN (...)` queries", "recent-N window", "## 5. Client data fetching, state, and rollout skew",
+            "`AbortController`", "single-flight", "`loading`, `error`, `empty`, and `content`", "non-destructive",
+            "`404`/`405`", "never mask `5xx`", "## `### API & Client Contract` template for `spec.md`",
+        ), "define API reference")
+        self.assertIn("```markdown\n### API & Client Contract\n", ref)
+        template = self._read("skills/define/references/spec-and-modes-reference.md").split(
+            "## Full `spec.md` template", 1)[1]
+        technical = template.split("## Technical approach", 1)[1].split("## Verification commands", 1)[0]
+        self.assertIn("### API & Client Contract", technical)
+        self.assertIn(f'skill_view(name="factonio:define", file_path="{self._API_REF}")', template)
+
+    def test_code_and_behavior_checks_pair_api_and_client_sections(self):
+        code = self._read("skills/verify-code/SKILL.md")
+        checklist = code.split("## Review Checklist", 1)[1].split("\n## ", 1)[0]
+        item15 = checklist.split("\n15. **API and client contracts (conditional):**", 1)[1]
+        self._assert_all_in(item15, ("`## API and Client Contract Audit`",
+                                     'skill_view(name="factonio:verify-code", file_path="references/review-reference.md")'),
+                            "verify-code item 15")
+        ref = self._read("skills/verify-code/references/review-reference.md")
+        self.assertLess(ref.index("### Brownfield and external Repositories"), ref.index("## API and Client Contract Audit"))
+        self.assertLess(ref.index("## API and Client Contract Audit"), ref.index("## Run-proven findings (long form)"))
+        audit = ref.split("## API and Client Contract Audit", 1)[1].split("\n## ", 1)[0]
+        self._assert_all_in(audit, (
+            "`### API & Client Contract`", "**Pagination grain and silent truncation:**", "**Summary vs. detail boundaries:**",
+            "internal filesystem or storage paths", "**Single-connection, single-snapshot consistency:**", "N+1",
+            "recent-N window", "**Backward compatibility and rollout skew:**", "without masking `5xx`",
+            "**Client races and mutation safety:**", "`AbortController`", "single-flight", "**Brownfield guardrail:**",
+        ), "verify-code API audit")
+        self.assertNotIn("holdout", ref.lower())
+        behavior = self._read("skills/verify-behavior/SKILL.md")
+        step2 = behavior.split("### 2. Run Acceptance and Holdout Scenarios", 1)[1].split("\n### ", 1)[0]
+        self._assert_all_in(step2, ("**API and client flows (conditional):**", "`## API and Client Behavioral Probes`",
+                                    'skill_view(name="factonio:verify-behavior", '
+                                    'file_path="references/harness-and-verdict-reference.md")'), "verify-behavior 2")
+        probes = self._read("skills/verify-behavior/references/harness-and-verdict-reference.md").split(
+            "## API and Client Behavioral Probes", 1)[1].split("\n## ", 1)[0]
+        self._assert_all_in(probes, (
+            "strictly public-surface", "never read source files, `git diff`", "`>100` child rows spread across parents",
+            "**Summary vs. detail:**", "internal filesystem/storage paths", "unreadable or missing store fail closed",
+            "transient refresh failure keeps the existing cached content", "single-flight/idempotent",
+            "**Backward-compatible client fallback (when declared):**", "`404`/`405`",
+        ), "verify-behavior API probes")
+
+    def test_no_foreign_skill_view_in_any_skill_or_reference_file(self):
+        for path in sorted((PLUGIN_ROOT / "skills").rglob("*.md")):
+            skill = path.relative_to(PLUGIN_ROOT / "skills").parts[0]
+            views = self._SKILL_VIEW_REF.findall(path.read_text(encoding="utf-8"))
+            with self.subTest(path=str(path.relative_to(PLUGIN_ROOT))):
+                self.assertEqual([n for n, _ in views if n != f"factonio:{skill}"], [])
+
+    def test_third_party_notices_attribute_api_and_client_sources(self):
+        notices = self._read("THIRD_PARTY_NOTICES.md")
+        self.assertLess(notices.index("\n## pstack\n"), notices.index("\n## ponytail\n"))
+        pstack_license = notices.split("\n## pstack\n", 1)[1].split("```text\n", 1)[1].split("```", 1)[0]
+        for name, author, copyright_line in (
+            ("addyosmani/agent-skills", "Addy Osmani", "Copyright (c) 2025 Addy Osmani"),
+            ("affaan-m/ECC", "Affaan Mustafa", "Copyright (c) 2026 Affaan Mustafa"),
+            ("wshobson/agents", "Seth Hobson", "Copyright (c) 2024 Seth Hobson"),
+            ("vercel-labs/agent-skills", "Vercel", "Copyright (c) Vercel"),
+            ("expo/skills", "650 Industries, Inc. (aka Expo)", "Copyright (c) 2025-present 650 Industries, Inc. (aka Expo)"),
+        ):
+            with self.subTest(name=name):
+                self.assertLess(notices.index("\n## ponytail\n"), notices.index(f"\n## {name}\n"))
+                section = notices.split(f"\n## {name}\n", 1)[1].split("\n## ", 1)[0]
+                self._assert_all_in(section, (f"- Source: https://github.com/{name}\n", f"- Author: {author}\n",
+                                              "- License: MIT\n", "- Used in:", "- Adapted patterns:"), name)
+                license_text = section.split("```text\n", 1)[1].split("```", 1)[0]
+                self.assertEqual(license_text, pstack_license.replace("Copyright (c) 2026 Lauren Tan", copyright_line))
 
 
 class TestCanonicalSkillsAndGlossaryCopy(unittest.TestCase):

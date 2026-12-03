@@ -161,6 +161,18 @@ Applicability checks:
 - **git `-z` plumbing:** only when the diff shells out to `git` or parses its output.
 - **Missing `AGENTS.md` clean-Worktree setup:** not blocking on its own; note it when the diff adds setup steps (env vars, ports, services) without documenting them.
 
+## API and Client Contract Audit
+
+Apply when the PR touches API routes, wire projections, or client data fetchers (checklist item 15). Judge against `spec.md`'s `### API & Client Contract` when present, and run-prove each blocking finding like any other.
+
+- **Contract fidelity:** routes, fields, status codes, and the error envelope match `spec.md`'s `### API & Client Contract`; an undocumented field, status, or route is scope creep, and a missing one is a Specification gap.
+- **Pagination grain and silent truncation:** pagination follows the entity grain the client renders; no global `LIMIT` clips a cross-parent child list that clients aggregate across parents. Prove with a fixture above the default limit spread across several parents: either explicit pagination/truncation metadata (`next_cursor`, `has_more`, `truncated`) is returned or per-parent detail is unclipped. Growing collections use cursor/keyset pagination; offset is acceptable only for small bounded tables.
+- **Summary vs. detail boundaries:** summary payloads carry no raw nested detail arrays and no internal filesystem or storage paths; their counts, badges, and status agree with the matching detail endpoint.
+- **Single-connection, single-snapshot consistency:** paired projections are read over one connection inside one read transaction/snapshot; multi-entity reads use chunked `IN (...)` batching, not N+1 connection opens or per-entity queries; governing state rows are fetched by targeted queries, never through an arbitrary recent-N window that can drop superseding rows.
+- **Backward compatibility and rollout skew:** evolution is additive (new optional fields, open enums, tolerant readers); no rename or removal breaks an existing client without an authorized version step. When UI and backend deploy independently, the declared fallback works (for example per-poll fallback on `404`/`405`) without masking `5xx` or network errors.
+- **Client races and mutation safety:** stale in-flight fetches are cancelled (`AbortController` or a request epoch) so older responses never overwrite newer ones; refresh errors over cached content are non-destructive; mutations are single-flight/idempotent and stay locked across background refreshes and late detail arrival; concurrent reads are deduplicated.
+- **Brownfield guardrail:** apply these checks idiomatically to the target Repository's stack and conventions (its router, ORM, data-fetching library, and cache); never reject an idiomatic framework pattern because Factonio would lay it out differently.
+
 ## Run-proven findings (long form)
 
 - Every blocking finding includes an executable repro or test command and its observed output (exit code, assertion, stderr). When the code path genuinely cannot be run in your workspace, give the exact trace instead (input -> `file:line` -> `file:line` -> wrong result) and say why it was unrunnable.
