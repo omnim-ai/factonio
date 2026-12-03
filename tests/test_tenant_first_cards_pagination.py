@@ -344,6 +344,7 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
         self.assertEqual((ws["framing"], ws["repo"], ws["display_name"]),
                          ({"define": "done", "design": "skipped"}, "acme/api", "Auth rework"))
         self.assertTrue(ws["can_archive"])
+        self.assertEqual((ws["human_badge"], ws["human_turn"]), (None, False))
         for leaked in ("mechanical_verifications", "report_path", "cards"):
             self.assertNotIn(leaked, ws)
 
@@ -352,7 +353,9 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
         blocked = _wire("b2", "build", at=3, status="blocked", block_kind="needs_input", unit="pay",
                         block_reason="Which DB?")
         ws = self._ws([_wire("b1", "build", at=1, pr=_pr(3)), reject, blocked], {"merged_prs": []})
-        self.assertEqual((ws["state"], ws["human_badge"], ws["human_turn"]), ("attention", "Needs reply", False))
+        self.assertEqual((ws["state"], ws["human_badge"], ws["human_turn"]), ("attention", "Needs reply", True))
+        merged = self._ws([blocked | {"pr": _pr(3)}, _wire("b1", "build", at=1, pr=_pr(3))], {"merged_prs": [{"number": 3}]})
+        self.assertEqual((merged["human_badge"], merged["human_turn"]), (None, False), "a merged unit is settled")
         self.assertEqual([u["badge"] for u in ws["units"]], ["Rejected", "Needs reply"])
         self.assertEqual(ws["attention_subtitle"], {"text": "Which DB?", "tone": "bad"})
         self.assertEqual(ws["unresolved_attention"], 2)
@@ -378,7 +381,8 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
                          ("awaiting", "Approve design", True))
         approved = [{"decision": "approve_design", "card_id": "g", "ts": "2026-01-01T00:00:00Z"}]
         self.assertEqual(self._ws([_wire("g", "design", at=2)], trail=approved)["framing"]["design"], "done")
-        self.assertIsNone(self._ws([_wire("g", "design", at=2)], trail=None)["human_badge"])
+        unknown = self._ws([_wire("g", "design", at=2)], trail=None)
+        self.assertEqual((unknown["human_badge"], unknown["human_turn"]), (None, False))
         stray = self._ws([_wire("x", "verify-formal", at=1, status="running")], tenant="")
         self.assertEqual((stray["has_stray_running"], stray["can_archive"], stray["state"]), (True, False, "active"))
         self.assertEqual(empty_session()["counts"]["total_cards"], 0)
@@ -499,8 +503,10 @@ class TestWorkstreamsApi(unittest.TestCase):
             self.assertEqual([w["tenant"] for w in body["workstreams"]],
                              ["acme-api-alpha", "acme-api-sub", "", "acme-api-beta"])
             alpha = body["workstreams"][0]
-            self.assertEqual((alpha["state"], alpha["human_badge"], alpha["attention_subtitle"]),
-                             ("attention", "Needs reply", {"text": "Pick a DB", "tone": "warn"}))
+            self.assertEqual((alpha["state"], alpha["human_badge"], alpha["human_turn"], alpha["attention_subtitle"]),
+                             ("attention", "Needs reply", True, {"text": "Pick a DB", "tone": "warn"}))
+            self.assertEqual([(w["human_badge"], w["human_turn"]) for w in body["workstreams"][1:]],
+                             [(None, False)] * 3)
             self.assertEqual(body["counts"], {"all": 4, "active": 4, "attention": 1, "done": 0,
                                               "unresolved_attention": 1, "total_cards": 4})
             self.assertNotIn("mechanical_verifications", json.dumps(body))

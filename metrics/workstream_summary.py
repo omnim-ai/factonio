@@ -987,7 +987,7 @@ def summarize_workstream(tenant: str, cards: Sequence[Card], meta: Optional[Mapp
     shared, units = _partition(scope, meta, panels)
     raw_state = _ws_state(scope)
     state = initiative_state(raw_state, units)
-    publishable, awaiting = _human_turn(scope, panels, trail_rows)
+    human_badge = _human_badge(scope, *_human_turn(scope, panels, trail_rows))
     running = sum(1 for c in scope.cards if c.get("status") == "running")
     settled = {id(c) for u in units if u["merged"] for c in u["cards"]}
     held_attention = int(state != raw_state and state == "attention")
@@ -1006,8 +1006,8 @@ def summarize_workstream(tenant: str, cards: Sequence[Card], meta: Optional[Mapp
         "latest_activity_at": _latest_activity(scope.cards),
         "has_live_checks": has_live_checks(meta),
         "state": state,
-        "human_turn": publishable or awaiting,
-        "human_badge": _human_badge(scope, publishable, awaiting),
+        "human_turn": human_badge is not None,
+        "human_badge": human_badge,
         "unresolved_attention": tenant_unresolved_attention(scope.cards, merged_prs) + held_attention,
         "attention_subtitle": attention_subtitle(scope, state, units, meta, panels),
         "framing": _framing(scope, shared, bool(units), trail_rows),
