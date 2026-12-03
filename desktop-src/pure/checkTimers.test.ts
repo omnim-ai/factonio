@@ -135,18 +135,18 @@ describe('workstreamMechanicalVerifications', () => {
   })
 })
 
-describe('expanded tenant live detail', () => {
-  test('tenants add and withdraw their contribution within one session', () => {
+describe('expanded workstream live detail', () => {
+  test('workstreams add and withdraw their contribution within one session', () => {
     const a = nextLiveDetail(NO_LIVE_DETAIL, 's1', 'acme', true)
-    expect([a.session, [...a.tenants]]).toEqual(['s1', ['acme']])
+    expect([a.session, [...a.expanded]]).toEqual(['s1', ['acme']])
     expect(liveDetailActive(a, 's1')).toBe(true)
     const b = nextLiveDetail(a, 's1', 'beta', true)
-    expect([...b.tenants].sort()).toEqual(['acme', 'beta'])
+    expect([...b.expanded].sort()).toEqual(['acme', 'beta'])
     const c = nextLiveDetail(b, 's1', 'acme', false)
-    expect([c.session, [...c.tenants]]).toEqual(['s1', ['beta']])
-    expect(b.tenants.has('acme')).toBe(true)
+    expect([c.session, [...c.expanded]]).toEqual(['s1', ['beta']])
+    expect(b.expanded.has('acme')).toBe(true)
     const d = nextLiveDetail(c, 's1', 'beta', false)
-    expect(d.tenants.size).toBe(0)
+    expect(d.expanded.size).toBe(0)
     expect(liveDetailActive(d, 's1')).toBe(false)
   })
   test('an unchanged contribution keeps the same state object', () => {
@@ -159,7 +159,7 @@ describe('expanded tenant live detail', () => {
     expect(liveDetailActive(a, 's2')).toBe(false)
     expect(nextLiveDetail(a, 's2', 'acme', false)).toBe(a)
     const b = nextLiveDetail(a, 's2', 'gamma', true)
-    expect([b.session, [...b.tenants]]).toEqual(['s2', ['gamma']])
+    expect([b.session, [...b.expanded]]).toEqual(['s2', ['gamma']])
     expect(nextLiveDetail(b, 's1', 'gamma', false)).toBe(b)
     expect(liveDetailActive(b, 's2')).toBe(true)
     expect(liveDetailActive(b, 's1')).toBe(false)

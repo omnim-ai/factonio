@@ -15,7 +15,7 @@ const at = (s: number) => 1_800_000_000 + s
 const base = { provider: 'anthropic', model: 'claude-sonnet-4-5', parents: [], block_kind: null, block_reason: null, runs: 1, verdict: null, last_outcome: null, last_error: null, summary: null, completed_at: null, session_id: 'sess_t' }
 const pr = (n: number) => ({ repo: 'acme/api', number: n, url: `https://github.com/acme/api/pull/${n}` })
 type Wire = Record<string, unknown>
-const c = (o: Wire & { at?: number }): Wire => ({ ...base, tenant: T, status: 'done', created_at: at(o.at ?? 0), ...o })
+const c = (o: Wire & { at?: number }): Wire => ({ ...base, workstream: T, status: 'done', created_at: at(o.at ?? 0), ...o })
 
 // #80: round 1 Build + rejecting Code Check, a still-running round-1 Behavior Check (history), and a
 // round-2 Build done with both checks running. #81: a running Build reporting exactly 0s.
@@ -76,7 +76,7 @@ interface Snapshot { cards: readonly unknown[]; anchor?: number; isError?: boole
 
 function serve(s: Snapshot): void {
   env.queryData = {
-    cards: { data: { cards: s.cards, workstreams: { [T]: { kind: 'feature', max_fix_rounds: 3, merged_prs: [] } } }, isLoading: false, isError: s.isError ?? false, dataUpdatedAt: s.anchor ?? ANCHOR },
+    cards: { data: { cards: s.cards, workstreams: { [T]: { mode: 'feature', max_fix_rounds: 3, merged_prs: [] } } }, isLoading: false, isError: s.isError ?? false, dataUpdatedAt: s.anchor ?? ANCHOR },
     trail: { data: { decisions: [] }, isLoading: false, isError: false },
   }
 }

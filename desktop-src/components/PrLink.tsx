@@ -30,18 +30,18 @@ export function VendorChip({ lane, mixed }: { lane: VendorLane; mixed: boolean }
 
 /** Workstream mode badge input (`workstreamMode`). */
 export interface ModeBadge {
-  kind?: string | null
+  mode?: string | null
   reportExists?: boolean | null
 }
 
 // `quiet` renders the borderless muted label of the sidebar Workstream header, so the status badge
 // owns the badge channel there; the Card drawer keeps the default pill.
 export function ModePill({ mode, quiet }: { mode: ModeBadge | null | undefined; quiet?: boolean }) {
-  const kind = mode?.kind
-  if (!kind || !BADGED_MODES.has(kind)) return null
-  return <span className={quiet ? 'fc-sb-mode fc-sb-mode--quiet' : 'fc-sb-mode'} data-mode={kind} title={MODE_TITLE[kind]}>
-    <Icon key="i" name={MODE_GLYPH[kind]} size={10} />
-    {kind}
+  const m = mode?.mode
+  if (!m || !BADGED_MODES.has(m)) return null
+  return <span className={quiet ? 'fc-sb-mode fc-sb-mode--quiet' : 'fc-sb-mode'} data-mode={m} title={MODE_TITLE[m]}>
+    <Icon key="i" name={MODE_GLYPH[m]} size={10} />
+    {m}
   </span>
 }
 

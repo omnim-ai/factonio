@@ -1144,7 +1144,7 @@ describe('repository editor: default rigor', () => {
 // --- Decision Trail publish rows -----------------------------------------------------------------
 
 const W2 = 'omnim-ai-factonio-wave-2-watchdog-liveness'
-const dec = (o: Rec): Rec => ({ tenant: W2, repo_slug: 'omnim-ai-factonio', supersedes_id: null, superseded_by: [], is_superseded: false, evidence: {}, ...o })
+const dec = (o: Rec): Rec => ({ workstream: W2, repo_slug: 'omnim-ai-factonio', supersedes_id: null, superseded_by: [], is_superseded: false, evidence: {}, ...o })
 const AUDIT_CLEAN = { ok: true, clean: true, inspected: 8, active_inspected: 7, counts: {}, findings: [], filters: {} }
 const PUB = [
   dec({ id: 'dec_9a8c4f10b2', ts: '2026-11-25T17:10:00.000000Z', phase: 'publish', card_id: 't_pub1', actor: 'human', decision: 'publish_pr', why: 'Published the verified branch.', evidence: { pr_number: 42, head_sha: '8f2c1a9e77', branch: 'feat/publish-policy', base_branch: 'main', draft: false }, result: 'published', supersedes_id: 'dec_7f2e1d84c1' }),
@@ -1183,7 +1183,7 @@ const trailRows = (tree: unknown) => findAll(trailSec(tree), hasC('fc-dh-row')).
 
 describe('Decision Trail publish rows', () => {
   test('publish phase tone, the branch → base pill and the publish-only filter', () => {
-    const trail = { decisions: PUB, summary: { total: PUB.length, active: PUB.length - 1, superseded: 1, by_tenant: { [W2]: PUB.length } }, filters: {} }
+    const trail = { decisions: PUB, summary: { total: PUB.length, active: PUB.length - 1, superseded: 1, by_workstream: { [W2]: PUB.length } }, filters: {} }
     env.queryData = {
       trail: opts => ({ data: opts.queryKey[2] === 'audit' ? AUDIT_CLEAN : trail, isLoading: false, isError: false }),
     }

@@ -7,7 +7,7 @@ import type { UseQueryOptions } from '@hermes/plugin-sdk'
 import { env, find, findAll, mountPane, normText, text } from './harness'
 
 const OTHER = [{
-  id: 't_other_1', tenant: 'acme-api-other-session', session_id: 'sess_other', phase: 'implement', status: 'running',
+  id: 't_other_1', workstream: 'acme-api-other-session', session_id: 'sess_other', phase: 'implement', status: 'running',
   title: '[implement] Unrelated workstream', parents: [], created_at: 1_800_000_000, started_at: 1_800_000_010,
   completed_at: null, runs: 1, elapsed_seconds: 30, active_duration_seconds: 30,
 }]
@@ -33,7 +33,7 @@ async function renderFor(focused: string | null) {
   const empty = find(tree, n => n.props['className'] === 'fc-sb-empty')
   return {
     rests: m.rests.map(r => r.path),
-    sections: findAll(tree, n => n.type === 'section' && Boolean(n.props['data-tenant'])).map(h => h.node.props['data-tenant']),
+    sections: findAll(tree, n => n.type === 'section' && Boolean(n.props['data-workstream'])).map(h => h.node.props['data-workstream']),
     emptyTitle: empty ? normText(find(empty.node, n => n.type === 'h3')?.node) : null,
     emptyCta: empty ? find(empty.node, n => n.type === 'button') : null,
     skeleton: find(tree, n => n.props['className'] === 'fc-sb-skel') !== null,

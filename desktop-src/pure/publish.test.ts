@@ -176,12 +176,12 @@ describe('publishRequestBody', () => {
   const t: PublishTarget = { ...FULL_TARGET, base_branch: null }
   test('minimal body', () => {
     expect(publishRequestBody(t, null, null)).toStrictEqual({ repo: 'acme/app', branch: 'feat/x', expected_head_sha: SHA, title: '', draft: false, confirmed: true })
-    expect(publishRequestBody(t, { body: '   ', title: null }, { id: '', tenant: '-bad' } as Card)).toStrictEqual({ repo: 'acme/app', branch: 'feat/x', expected_head_sha: SHA, title: '', draft: false, confirmed: true })
-    expect(publishRequestBody(t, {}, { id: 5, tenant: 5 } as unknown as Card)).toStrictEqual({ repo: 'acme/app', branch: 'feat/x', expected_head_sha: SHA, title: '', draft: false, confirmed: true })
+    expect(publishRequestBody(t, { body: '   ', title: null }, { id: '', workstream: '-bad' } as Card)).toStrictEqual({ repo: 'acme/app', branch: 'feat/x', expected_head_sha: SHA, title: '', draft: false, confirmed: true })
+    expect(publishRequestBody(t, {}, { id: 5, workstream: 5 } as unknown as Card)).toStrictEqual({ repo: 'acme/app', branch: 'feat/x', expected_head_sha: SHA, title: '', draft: false, confirmed: true })
   })
   test('full body', () => {
-    expect(publishRequestBody(FULL_TARGET, { title: '  Hi  ', body: ' text \n', draft: 1 }, { id: 'c1', tenant: 'acme' } as Card)).toStrictEqual({
-      repo: 'acme/app', branch: 'feat/x', expected_head_sha: SHA, title: 'Hi', draft: true, confirmed: true, body: 'text', base_branch: 'main', tenant: 'acme', card_id: 'c1'
+    expect(publishRequestBody(FULL_TARGET, { title: '  Hi  ', body: ' text \n', draft: 1 }, { id: 'c1', workstream: 'acme' } as Card)).toStrictEqual({
+      repo: 'acme/app', branch: 'feat/x', expected_head_sha: SHA, title: 'Hi', draft: true, confirmed: true, body: 'text', base_branch: 'main', workstream: 'acme', card_id: 'c1'
     })
     expect(publishRequestBody(t, { title: 0, body: 0 }, null)).toStrictEqual({ repo: 'acme/app', branch: 'feat/x', expected_head_sha: SHA, title: '0', draft: false, confirmed: true, body: '0' })
   })

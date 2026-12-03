@@ -408,47 +408,47 @@ describe('newestFirst', () => {
 })
 
 describe('workstreamMode', () => {
-  const NONE = { kind: null, readOnly: false, reportName: null, reportExists: false }
+  const NONE = { mode: null, readOnly: false, reportName: null, reportExists: false }
   test('GET /cards workstreams first', () => {
-    const ws = { t: { kind: 'investigate', read_only: false, report_path: '/a/b/report.md', report_exists: true } }
-    expect(workstreamMode('t', ws, [], [])).toEqual({ kind: 'investigate', readOnly: true, reportName: 'report.md', reportExists: true })
-    expect(workstreamMode('t', { t: { kind: 'investigate', report_exists: 'yes' } }, [], [])).toEqual({ kind: 'investigate', readOnly: true, reportName: null, reportExists: false })
-    expect(workstreamMode('t', { t: { kind: 'feature', read_only: true, report_path: 'r.md', report_exists: true } }, [], [])).toEqual({ kind: 'feature', readOnly: true, reportName: null, reportExists: false })
-    expect(workstreamMode('t', { t: { kind: 'feature', read_only: 'true' } }, [], [])).toEqual({ kind: 'feature', readOnly: false, reportName: null, reportExists: false })
+    const ws = { t: { mode: 'investigate', read_only: false, report_path: '/a/b/report.md', report_exists: true } }
+    expect(workstreamMode('t', ws, [], [])).toEqual({ mode: 'investigate', readOnly: true, reportName: 'report.md', reportExists: true })
+    expect(workstreamMode('t', { t: { mode: 'investigate', report_exists: 'yes' } }, [], [])).toEqual({ mode: 'investigate', readOnly: true, reportName: null, reportExists: false })
+    expect(workstreamMode('t', { t: { mode: 'feature', read_only: true, report_path: 'r.md', report_exists: true } }, [], [])).toEqual({ mode: 'feature', readOnly: true, reportName: null, reportExists: false })
+    expect(workstreamMode('t', { t: { mode: 'feature', read_only: 'true' } }, [], [])).toEqual({ mode: 'feature', readOnly: false, reportName: null, reportExists: false })
   })
   test('invalid API sources fall through', () => {
-    const cards = [card('c', { workstream_kind: 'bug' })]
-    const bug = { kind: 'bug', readOnly: false, reportName: null, reportExists: false }
-    expect(workstreamMode('t', { t: { kind: 'nope' } }, cards, [])).toEqual(bug)
+    const cards = [card('c', { workstream_mode: 'bug' })]
+    const bug = { mode: 'bug', readOnly: false, reportName: null, reportExists: false }
+    expect(workstreamMode('t', { t: { mode: 'nope' } }, cards, [])).toEqual(bug)
     expect(workstreamMode('t', { t: 'feature' }, cards, [])).toEqual(bug)
-    expect(workstreamMode('t', { u: { kind: 'feature' } }, cards, [])).toEqual(bug)
-    expect(workstreamMode('t', [{ kind: 'feature' }], cards, [])).toEqual(bug)
-    expect(workstreamMode('', { '': { kind: 'feature' } }, cards, [])).toEqual(bug)
+    expect(workstreamMode('t', { u: { mode: 'feature' } }, cards, [])).toEqual(bug)
+    expect(workstreamMode('t', [{ mode: 'feature' }], cards, [])).toEqual(bug)
+    expect(workstreamMode('', { '': { mode: 'feature' } }, cards, [])).toEqual(bug)
     expect(workstreamMode(null, null, null, null)).toEqual(NONE)
-    expect(workstreamMode('t', { t: { kind: 5 } }, 'x' as unknown as LooseCards, 'x' as unknown as TrailDecision[])).toEqual(NONE)
+    expect(workstreamMode('t', { t: { mode: 5 } }, 'x' as unknown as LooseCards, 'x' as unknown as TrailDecision[])).toEqual(NONE)
   })
-  test('newest card workstream_kind', () => {
-    const cards = [null, card('a', { workstream_kind: 'refactor', created_at: 1 }), card('b', { workstream_kind: 'perf', created_at: 2 }), card('c', { workstream_kind: 'bogus', created_at: 3 }), card('d', { created_at: 4 })]
-    expect(workstreamMode('t', {}, cards, [])).toEqual({ kind: 'perf', readOnly: false, reportName: null, reportExists: false })
-    expect(workstreamMode('t', {}, [card('i', { workstream_kind: 'investigate' })], [])).toEqual({ kind: 'investigate', readOnly: true, reportName: null, reportExists: false })
+  test('newest card workstream_mode', () => {
+    const cards = [null, card('a', { workstream_mode: 'refactor', created_at: 1 }), card('b', { workstream_mode: 'perf', created_at: 2 }), card('c', { workstream_mode: 'bogus', created_at: 3 }), card('d', { created_at: 4 })]
+    expect(workstreamMode('t', {}, cards, [])).toEqual({ mode: 'perf', readOnly: false, reportName: null, reportExists: false })
+    expect(workstreamMode('t', {}, [card('i', { workstream_mode: 'investigate' })], [])).toEqual({ mode: 'investigate', readOnly: true, reportName: null, reportExists: false })
   })
-  test('newest start_workstream trail row of the tenant', () => {
-    const start = (kind: unknown, extra: Record<string, unknown> = {}) => row('start_workstream', { kind, ...extra }, { tenant: 't', ...extra })
+  test('newest start_workstream trail row of the workstream', () => {
+    const start = (mode: unknown, extra: Record<string, unknown> = {}) => row('start_workstream', { mode, ...extra }, { workstream: 't', ...extra })
     const rows = [
       null,
       start('feature', { ts: '2026-01-01T00:00:00Z' }),
       start('quick', { ts: '2026-01-03T00:00:00Z', read_only: true }),
-      start('bug', { ts: '2026-01-05T00:00:00Z', tenant: 'u' }),
+      start('bug', { ts: '2026-01-05T00:00:00Z', workstream: 'u' }),
       start('nope', { ts: '2026-01-06T00:00:00Z' }),
-      row('other', { kind: 'perf' }, { tenant: 't', ts: '2026-01-07T00:00:00Z' }),
-      row('start_workstream', null, { tenant: 't', ts: '2026-01-08T00:00:00Z' })
+      row('other', { mode: 'perf' }, { workstream: 't', ts: '2026-01-07T00:00:00Z' }),
+      row('start_workstream', null, { workstream: 't', ts: '2026-01-08T00:00:00Z' })
     ]
-    expect(workstreamMode('t', {}, [], rows)).toEqual({ kind: 'quick', readOnly: true, reportName: null, reportExists: false })
-    expect(workstreamMode('t', {}, [], [...rows].reverse())).toEqual({ kind: 'quick', readOnly: true, reportName: null, reportExists: false })
-    expect(workstreamMode('', {}, [], rows)).toEqual({ kind: 'bug', readOnly: false, reportName: null, reportExists: false })
-    expect(workstreamMode('t', {}, [], [row('start_workstream', { kind: 'investigate', read_only: 'yes' })])).toEqual({ kind: 'investigate', readOnly: true, reportName: null, reportExists: false })
-    expect(workstreamMode('t', {}, [], [row('start_workstream', { kind: 'feature', read_only: 'yes' })])).toEqual({ kind: 'feature', readOnly: false, reportName: null, reportExists: false })
-    expect(workstreamMode('t', {}, [], [start('bug', { tenant: 'u' })])).toEqual(NONE)
+    expect(workstreamMode('t', {}, [], rows)).toEqual({ mode: 'quick', readOnly: true, reportName: null, reportExists: false })
+    expect(workstreamMode('t', {}, [], [...rows].reverse())).toEqual({ mode: 'quick', readOnly: true, reportName: null, reportExists: false })
+    expect(workstreamMode('', {}, [], rows)).toEqual({ mode: 'bug', readOnly: false, reportName: null, reportExists: false })
+    expect(workstreamMode('t', {}, [], [row('start_workstream', { mode: 'investigate', read_only: 'yes' })])).toEqual({ mode: 'investigate', readOnly: true, reportName: null, reportExists: false })
+    expect(workstreamMode('t', {}, [], [row('start_workstream', { mode: 'feature', read_only: 'yes' })])).toEqual({ mode: 'feature', readOnly: false, reportName: null, reportExists: false })
+    expect(workstreamMode('t', {}, [], [start('bug', { workstream: 'u' })])).toEqual(NONE)
   })
 })
 
@@ -471,24 +471,24 @@ describe('arenaRunState', () => {
 })
 
 describe('computeWorkstreamArenas: API', () => {
-  test('no tenant yields nothing', () => {
-    expect(computeWorkstreamArenas('', [], [{ tenant: '', arena_id: 'a' }])).toEqual([])
+  test('no workstream yields nothing', () => {
+    expect(computeWorkstreamArenas('', [], [{ workstream: '', arena_id: 'a' }])).toEqual([])
     expect(computeWorkstreamArenas(null, [], [])).toEqual([])
     expect(computeWorkstreamArenas('', [card('c', { arena_id: 'A', arena_role: 'judge' })], null)).toEqual([])
   })
-  test('maps API arenas in order, filtering tenant and id', () => {
+  test('maps API arenas in order, filtering workstream and id', () => {
     const api = [
-      { tenant: 't', arena_id: 'a1', title: 'T', target: 'spec', status: 'judging', created_at: 5, candidates: [{ slot: 's1', vendor: 'v', model: 'm', task_id: 'k1', status: 'done', artifact_ready: true }, null, 'x', { artifact_ready: 'yes' }], judge: { task_id: 'j', status: 'running', vendor: 'w', model: 'mm', cross_vendor: true }, advisories: ['adv', '', ' ', 3, 'see holdout/x'] },
-      { tenant: 't', arena_id: 'a2', created_at: Number.NaN, judge: 'j', candidates: 'x', advisories: null },
-      { tenant: 'u', arena_id: 'a3' },
-      { tenant: 't', arena_id: '  ' },
-      { tenant: 't', arena_id: 7 },
+      { workstream: 't', arena_id: 'a1', title: 'T', target: 'spec', status: 'judging', created_at: 5, candidates: [{ slot: 's1', vendor: 'v', model: 'm', task_id: 'k1', status: 'done', artifact_ready: true }, null, 'x', { artifact_ready: 'yes' }], judge: { task_id: 'j', status: 'running', vendor: 'w', model: 'mm', cross_vendor: true }, advisories: ['adv', '', ' ', 3, 'see holdout/x'] },
+      { workstream: 't', arena_id: 'a2', created_at: Number.NaN, judge: 'j', candidates: 'x', advisories: null },
+      { workstream: 'u', arena_id: 'a3' },
+      { workstream: 't', arena_id: '  ' },
+      { workstream: 't', arena_id: 7 },
       null,
-      { tenant: 't', arena_id: 'a4', created_at: Number.POSITIVE_INFINITY, title: 'holdout', judge: [] }
+      { workstream: 't', arena_id: 'a4', created_at: Number.POSITIVE_INFINITY, title: 'holdout', judge: [] }
     ]
     expect(computeWorkstreamArenas('t', [card('c', { arena_id: 'z', arena_role: 'judge' })], api)).toStrictEqual([
       {
-        arena_id: 'a1', tenant: 't', title: 'T', target: 'spec', status: 'judging', legacy: false, created_at: 5,
+        arena_id: 'a1', workstream: 't', title: 'T', target: 'spec', status: 'judging', legacy: false, created_at: 5,
         candidates: [
           { slot: 's1', vendor: 'v', model: 'm', task_id: 'k1', status: 'done', artifact_ready: true },
           { slot: null, vendor: null, model: null, task_id: null, status: null, artifact_ready: null }
@@ -496,11 +496,11 @@ describe('computeWorkstreamArenas: API', () => {
         judge: { task_id: 'j', status: 'running', vendor: 'w', model: 'mm', cross_vendor: true },
         advisories: ['adv']
       },
-      { arena_id: 'a2', tenant: 't', title: null, target: null, status: null, legacy: false, created_at: null, candidates: [], judge: null, advisories: [] },
-      { arena_id: 'a4', tenant: 't', title: null, target: null, status: null, legacy: false, created_at: null, candidates: [], judge: { task_id: null, status: null, vendor: null, model: null, cross_vendor: null }, advisories: [] }
+      { arena_id: 'a2', workstream: 't', title: null, target: null, status: null, legacy: false, created_at: null, candidates: [], judge: null, advisories: [] },
+      { arena_id: 'a4', workstream: 't', title: null, target: null, status: null, legacy: false, created_at: null, candidates: [], judge: { task_id: null, status: null, vendor: null, model: null, cross_vendor: null }, advisories: [] }
     ])
-    expect(computeWorkstreamArenas('t', [], [{ tenant: 't', arena_id: 'a', created_at: '5' }])[0]?.created_at).toBeNull()
-    expect(computeWorkstreamArenas('t', [], [{ tenant: 't', arena_id: 'a', created_at: 0 }])[0]?.created_at).toBe(0)
+    expect(computeWorkstreamArenas('t', [], [{ workstream: 't', arena_id: 'a', created_at: '5' }])[0]?.created_at).toBeNull()
+    expect(computeWorkstreamArenas('t', [], [{ workstream: 't', arena_id: 'a', created_at: 0 }])[0]?.created_at).toBe(0)
   })
 })
 
@@ -518,7 +518,7 @@ describe('computeWorkstreamArenas: legacy from card tags', () => {
       null
     ]
     expect(computeWorkstreamArenas('t', cards, undefined)).toStrictEqual([{
-      arena_id: 'A', tenant: 't', title: null, target: 'design', status: null, legacy: true, created_at: 4,
+      arena_id: 'A', workstream: 't', title: null, target: 'design', status: null, legacy: true, created_at: 4,
       candidates: [
         { slot: null, vendor: 'v1', model: '(profile default)', task_id: 'c1', status: 'done', artifact_ready: null },
         { slot: 's2', vendor: 'v2', model: 'p/m', task_id: 'c2', status: 'running', artifact_ready: null }
@@ -543,7 +543,7 @@ describe('computeWorkstreamArenas: legacy from card tags', () => {
 })
 
 describe('arena status, counts and callouts', () => {
-  const arena = (extra: Partial<WorkstreamArena> = {}): WorkstreamArena => ({ arena_id: 'a', tenant: 't', title: null, target: null, status: 'synthesized', legacy: false, created_at: null, candidates: [], judge: { task_id: 'j', status: 'done', vendor: 'v', model: 'm', cross_vendor: true }, advisories: [], ...extra })
+  const arena = (extra: Partial<WorkstreamArena> = {}): WorkstreamArena => ({ arena_id: 'a', workstream: 't', title: null, target: null, status: 'synthesized', legacy: false, created_at: null, candidates: [], judge: { task_id: 'j', status: 'done', vendor: 'v', model: 'm', cross_vendor: true }, advisories: [], ...extra })
   const cand = (status: string | null, artifact_ready: boolean | null) => ({ slot: null, vendor: null, model: null, task_id: null, status, artifact_ready })
   test('arenaStatusInfo', () => {
     const legacy = { label: 'from cards', tone: undefined, title: 'Older backend: rebuilt from card tags; arena status and artifact readiness unknown' }
@@ -611,5 +611,33 @@ describe('arena status, counts and callouts', () => {
     // An id no unit can name (guards the empty-list fallback).
     expect(panelOfUnit([{ ...p1, id: 'Stryker was here' }], {})).toBeNull()
     expect(panelOfUnit([], { activePanelIds: ['p1'] })).toBeNull()
+  })
+})
+
+describe('mixed-era workstream mode and arena reads (canonical first, legacy read-only)', () => {
+  const RO = { readOnly: false, reportName: null, reportExists: false }
+  test('GET /cards meta: mode first, historical kind only when mode is absent; a present invalid mode fails closed', () => {
+    expect(workstreamMode('t', { t: { kind: 'bug' } }, [], [])).toEqual({ mode: 'bug', ...RO })
+    expect(workstreamMode('t', { t: { mode: 'perf', kind: 'bug' } }, [], [])).toEqual({ mode: 'perf', ...RO })
+    expect(workstreamMode('t', { t: { mode: null, kind: 'bug' } }, [], [])).toEqual({ mode: null, ...RO })
+    expect(workstreamMode('t', { t: { mode: 'nope', kind: 'bug' } }, [], [])).toEqual({ mode: null, ...RO })
+  })
+  test('cards: workstream_mode first, historical workstream_kind only when absent', () => {
+    expect(workstreamMode('t', {}, [card('a', { workstream_kind: 'refactor' })], [])).toEqual({ mode: 'refactor', ...RO })
+    expect(workstreamMode('t', {}, [card('a', { workstream_mode: 'perf', workstream_kind: 'refactor' })], [])).toEqual({ mode: 'perf', ...RO })
+    expect(workstreamMode('t', {}, [card('a', { workstream_mode: null, workstream_kind: 'refactor' })], [])).toEqual({ mode: null, ...RO })
+  })
+  test('start_workstream rows: evidence mode first, historical kind only when absent', () => {
+    const start = (evidence: unknown) => row('start_workstream', evidence, { workstream: 't' })
+    expect(workstreamMode('t', {}, [], [start({ kind: 'investigate', read_only: true })])).toEqual({ mode: 'investigate', readOnly: true, reportName: null, reportExists: false })
+    expect(workstreamMode('t', {}, [], [start({ mode: 'quick', kind: 'bug' })])).toEqual({ mode: 'quick', ...RO })
+    expect(workstreamMode('t', {}, [], [start({ mode: null, kind: 'bug' })])).toEqual({ mode: null, ...RO })
+    expect(workstreamMode('t', {}, [], [start('bug')])).toEqual({ mode: null, ...RO })
+  })
+  test('GET /cards arenas: workstream first, historical tenant only when absent', () => {
+    const ids = (arenas: unknown[]) => computeWorkstreamArenas('t', [], arenas).map(a => a.arena_id)
+    expect(ids([{ tenant: 't', arena_id: 'a' }, { tenant: 'u', arena_id: 'b' }])).toEqual(['a'])
+    expect(ids([{ workstream: 't', tenant: 'u', arena_id: 'a' }, { workstream: 'u', tenant: 't', arena_id: 'b' }])).toEqual(['a'])
+    expect(ids([{ workstream: null, tenant: 't', arena_id: 'a' }])).toEqual([])
   })
 })

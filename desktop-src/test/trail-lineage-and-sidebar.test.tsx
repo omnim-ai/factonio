@@ -1,5 +1,5 @@
 // Decision History lineage (supersession priors outside the loaded window / server scope), Show
-// decision deep jumps, the 30s base poll, global audit inspection vs `?tenant=` scoping, the
+// decision deep jumps, the 30s base poll, global audit inspection vs `?workstream=` scoping, the
 // superseded-hidden count, memoized ledger transforms, the split-backtick barrier, server-filtered
 // pages, and the sidebar workstream trail strip + card-drawer decisions. Ported from the
 // tests/test_desktop_plugin.py SMOKE harness; the lineage payloads mirror trail.trail_payload /
@@ -58,19 +58,19 @@ afterEach(() => {
 
 const W2 = 'omnim-ai-factonio-wave-2-watchdog-liveness'
 const ACME_T = 'acme-api-i42'
-const dec = (o: Rec): Rec => ({ tenant: W2, repo_slug: 'omnim-ai-factonio', supersedes_id: null, superseded_by: [], is_superseded: false, evidence: {}, ...o })
+const dec = (o: Rec): Rec => ({ workstream: W2, repo_slug: 'omnim-ai-factonio', supersedes_id: null, superseded_by: [], is_superseded: false, evidence: {}, ...o })
 const TRAIL = [
   dec({ id: 'd_f012c8a47b99', ts: '2026-11-25T16:40:00.000000Z', phase: 'merge', card_id: 't_bcf5502a', actor: 'orchestrator', decision: 'pr_merged', why: 'Squash-merged PR #12 after GraphQL readback confirmed all four gate tiers green.', evidence: { pr_number: 12, head_sha: '5d178304', tests_passed: 114 }, result: 'merged' }),
   dec({ id: 'd_7e30f91b5c04', ts: '2026-11-25T16:25:00.000000Z', phase: 'escape', card_id: 't_1658b10a', actor: 'orchestrator', decision: 'escape_gap_opened', why: 'A liveness bug from #9 reached main despite a passing verify.', evidence: { escaped_from: 'omnim-ai/factonio#9', card_id: 't_1658b10a' }, result: 'recorded' }),
   dec({ id: 'd_c4f08e2a91b7', ts: '2026-11-25T16:12:00.000000Z', phase: 'verify', card_id: 't_bcf5502a', actor: 'orchestrator', decision: 'verify_carryover', why: 'Reused the prior verify-diff pass after git patch-id matched the unchanged hunks.', evidence: { pr_number: 12, head_sha: '5d178304', patch_id: '91e4f0a2c7b1', tests_passed: 114, tests_failed: 0 }, result: 'pass', supersedes_id: 'd_9a1e4c0b2f31' }),
   dec({ id: 'd_2d67a4e8f012', ts: '2026-11-25T15:58:00.000000Z', phase: 'watchdog', card_id: 't_caf57a3b', actor: 'watchdog', decision: 'stall_detected', why: 'Worker 48219 is alive but has made no side effect for 27 minutes.', evidence: { card_id: 't_caf57a3b', worker_pid: 48219, side_effect_age_s: 1620 }, result: 'stalled' }),
   dec({ id: 'd_9a1e4c0b2f31', ts: '2026-11-25T15:41:00.000000Z', phase: 'verify', card_id: 't_bcf5502a', actor: 'orchestrator', decision: 'pr_gate_wait', why: 'Held the PR gate: e2e-linux failed once on a known-flaky timeout.', evidence: { pr_number: 12, head_sha: '5d178304', failing_check: 'e2e-linux', nested: { a: 1 } }, result: 'inconclusive', superseded_by: ['d_c4f08e2a91b7'], is_superseded: true }),
-  dec({ id: 'd_11aa82b90c3e', ts: '2026-11-25T15:02:00.000000Z', tenant: ACME_T, repo_slug: 'acme-api', phase: 'implement', card_id: 't_77d0e3a1', actor: 'worker', decision: 'spawn_implement', why: 'Spawned the implement worker for issue #42.', evidence: { card_id: 't_77d0e3a1', pr_number: 7 }, result: 'spawned' }),
+  dec({ id: 'd_11aa82b90c3e', ts: '2026-11-25T15:02:00.000000Z', workstream: ACME_T, repo_slug: 'acme-api', phase: 'implement', card_id: 't_77d0e3a1', actor: 'worker', decision: 'spawn_implement', why: 'Spawned the implement worker for issue #42.', evidence: { card_id: 't_77d0e3a1', pr_number: 7 }, result: 'spawned' }),
   dec({ id: 'd_6f19b3d28e45', ts: '2026-11-25T14:38:00.000000Z', phase: 'design', card_id: 't_8bee4979', actor: 'human', decision: 'design_approved', why: 'Approved the Decision Trail UI.', evidence: { card_id: 't_8bee4979', design_provider: 'claude-design' }, result: 'approved' }),
   dec({ id: 'd_4b81e2c0a119', ts: '2026-11-25T14:05:00.123456Z', phase: 'define', card_id: 't_5a2c91e0', actor: 'worker', decision: 'attack_the_premise_pivot', why: 'Pivoted to a dedicated append-only trail.db.', evidence: { card_id: 't_5a2c91e0', rejected: 'kanban.db table' }, result: 'pivot' }),
 ]
-const TRAIL_SUMMARY = { total: 8, active: 7, superseded: 1, by_phase: {}, by_actor: {}, by_tenant: { [W2]: 7, [ACME_T]: 1 }, latest_ts: '2026-11-25T16:40:00.000000Z' }
-const TRAIL_DATA = { decisions: TRAIL, summary: TRAIL_SUMMARY, filters: { tenant: null, repo: null, phase: null, card_id: null, limit: 200 } }
+const TRAIL_SUMMARY = { total: 8, active: 7, superseded: 1, by_phase: {}, by_actor: {}, by_workstream: { [W2]: 7, [ACME_T]: 1 }, latest_ts: '2026-11-25T16:40:00.000000Z' }
+const TRAIL_DATA = { decisions: TRAIL, summary: TRAIL_SUMMARY, filters: { workstream: null, repo: null, phase: null, card_id: null, limit: 200 } }
 const AUDIT_CLEAN = { ok: true, clean: true, inspected: 8, active_inspected: 7, counts: {}, findings: [], filters: {} }
 const AUDIT_FINDINGS = {
   ok: true, clean: false, inspected: 8, active_inspected: 7, counts: { gate_loosening: 1, missing_evidence: 1, weak_evidence: 1 }, filters: {},
@@ -89,7 +89,7 @@ const repoRow = (slug: string, repo: string): Rec => ({
   resolved_design_provider: 'hermes', has_required_checks: false, models: {}, generated_rebuild_command: null,
 })
 const TRAIL_REPOS = [repoRow('omnim-ai-factonio', 'omnim-ai/factonio'), repoRow('acme-api', 'acme/api')]
-const summaryOf = (total: number, superseded: number, tenant = W2) => ({ total, active: total - superseded, superseded, by_tenant: { [tenant]: total } })
+const summaryOf = (total: number, superseded: number, workstream = W2) => ({ total, active: total - superseded, superseded, by_workstream: { [workstream]: total } })
 
 // --- /factonio page mount (Decisions tab, or an explicit hash route) -----------------------------
 
@@ -155,7 +155,7 @@ const auditClean = (tree: unknown) => optText(sec(tree), byAttr('data-field', 'a
 const live = (tree: unknown) => normText(get(sec(tree), n => n.props['className'] === 'fc-trail-sr' && n.props['aria-live'] === 'polite'))
 const shownMeta = (tree: unknown) => normText(get(sec(tree), byAttr('data-field', 'shown')))
 const selectNode = (tree: unknown, filter: string) => get(sec(tree), n => n.type === 'select' && n.props['data-filter'] === filter)
-const tenantValue = (tree: unknown) => selectNode(tree, 'tenant').props['value']
+const workstreamValue = (tree: unknown) => selectNode(tree, 'workstream').props['value']
 
 type Change = (e: { target: { value?: string; checked?: boolean } }) => void
 const change = (n: HostNode): Change => n.props['onChange'] as Change
@@ -214,18 +214,18 @@ function mockRest(responses: Rec, extra: Record<string, () => unknown> = {}): Re
 
 const tsAt = (s: number) => new Date(Date.UTC(2026, 11, 1, 18) + s * 1000).toISOString().replace('Z', '000Z')
 const wire = (o: Rec): Rec => ({ card_id: '', actor: 'orchestrator', why: '', evidence: {}, supersedes_id: null, superseded_by: [], is_superseded: false, ...o })
-const filters = (o: Rec = {}) => ({ tenant: null, repo: null, phase: null, card_id: null, limit: 200, ...o })
+const filters = (o: Rec = {}) => ({ workstream: null, repo: null, phase: null, card_id: null, limit: 200, ...o })
 
 function windowFixture() {
   const T = 'lineage-window'
   const original = 'd_9766370cf3ea'
   const correction = 'd_316f2c31721a'
-  const row = (o: Rec) => wire({ tenant: T, repo_slug: 'omnim-ai-factonio', ...o })
+  const row = (o: Rec) => wire({ workstream: T, repo_slug: 'omnim-ai-factonio', ...o })
   const beats = Array.from({ length: 200 }, (_, i) => row({ id: `d_${(0xbe0000000000 + i).toString(16)}`, ts: tsAt(1 + i), phase: 'watchdog', decision: 'heartbeat_ok', evidence: { n: i }, result: 'recorded' }))
   const orig = row({ id: original, ts: tsAt(0), phase: 'verify', decision: 'pr_gate_wait', why: 'Held the gate on a flaky check.', evidence: { pr_number: 16 }, result: 'inconclusive', superseded_by: [correction], is_superseded: true })
   const fix = row({ id: correction, ts: tsAt(201), phase: 'verify', decision: 'verify_carryover', why: 'Re-ran the flaky check green.', result: 'pass', supersedes_id: original })
   const all = [fix, ...beats.reverse(), orig]
-  const summary = { total: 202, active: 201, superseded: 1, by_phase: { verify: 2, watchdog: 200 }, by_actor: { orchestrator: 202 }, by_tenant: { [T]: 202 }, latest_ts: fix['ts'] }
+  const summary = { total: 202, active: 201, superseded: 1, by_phase: { verify: 2, watchdog: 200 }, by_actor: { orchestrator: 202 }, by_workstream: { [T]: 202 }, latest_ts: fix['ts'] }
   const page = { decisions: all.slice(0, 200), summary, filters: filters() }
   return {
     original, correction, page,
@@ -237,12 +237,12 @@ function scopeFixture() {
   const original = 'd_d8529a27c807'
   const correction = 'd_e2b6df0185e5'
   const row = (o: Rec) => wire({ repo_slug: 'acme-api', ...o })
-  const other = row({ id: original, ts: tsAt(0), tenant: 'lineage-a', phase: 'gate', decision: 'pr_gate_wait', result: 'blocked', superseded_by: [correction], is_superseded: true })
-  const spawn = row({ id: 'd_a1f84e1d215a', ts: tsAt(1), tenant: 'lineage-a', phase: 'implement', actor: 'worker', decision: 'spawn_implement', result: 'spawned' })
-  const fix = row({ id: correction, ts: tsAt(2), tenant: 'lineage-b', phase: 'gate', actor: 'human', decision: 'pr_gate', why: 'Override recorded in the follow-up workstream.', result: 'ready', supersedes_id: original })
-  const scoped = { decisions: [fix], summary: { total: 1, active: 1, superseded: 0, by_tenant: { 'lineage-b': 1 } }, filters: filters({ tenant: 'lineage-b' }) }
-  const unscoped = { decisions: [fix, spawn, other], summary: { total: 3, active: 2, superseded: 1, by_tenant: { 'lineage-a': 2, 'lineage-b': 1 } }, filters: filters() }
-  return { tenant: 'lineage-b', original, correction, scoped, responses: { '/trail?tenant=lineage-b&limit=200': scoped, '/trail?limit=200': unscoped, [`/trail/${original}`]: { decision: other } } as Rec }
+  const other = row({ id: original, ts: tsAt(0), workstream: 'lineage-a', phase: 'gate', decision: 'pr_gate_wait', result: 'blocked', superseded_by: [correction], is_superseded: true })
+  const spawn = row({ id: 'd_a1f84e1d215a', ts: tsAt(1), workstream: 'lineage-a', phase: 'implement', actor: 'worker', decision: 'spawn_implement', result: 'spawned' })
+  const fix = row({ id: correction, ts: tsAt(2), workstream: 'lineage-b', phase: 'gate', actor: 'human', decision: 'pr_gate', why: 'Override recorded in the follow-up workstream.', result: 'ready', supersedes_id: original })
+  const scoped = { decisions: [fix], summary: { total: 1, active: 1, superseded: 0, by_workstream: { 'lineage-b': 1 } }, filters: filters({ workstream: 'lineage-b' }) }
+  const unscoped = { decisions: [fix, spawn, other], summary: { total: 3, active: 2, superseded: 1, by_workstream: { 'lineage-a': 2, 'lineage-b': 1 } }, filters: filters() }
+  return { workstream: 'lineage-b', original, correction, scoped, responses: { '/trail?workstream=lineage-b&limit=200': scoped, '/trail?limit=200': unscoped, [`/trail/${original}`]: { decision: other } } as Rec }
 }
 
 const chainSnap = (m: Mounted, tree: unknown, id: string) => ({ chain: chainOf(tree, id), rows: rowsOf(tree).length, rests: m.rests.map(r => r.path), query: baseQ() })
@@ -314,14 +314,14 @@ describe('Decision History lineage', () => {
     expect([n.rests, n.live]).toEqual([[`/trail/${n.original}`], `Could not load prior decision ${n.original}: the Decision Trail could not be reached.`])
   })
 
-  test('a prior in another tenant resolves without leaving the server scope', async () => {
+  test('a prior in another workstream resolves without leaving the server scope', async () => {
     const s = scopeFixture()
     expect(s.scoped.decisions.map(d => d['id'])).not.toContain(s.original)
-    answerTrail(opts => ok(opts.queryKey.includes('tenant') ? s.responses['/trail?tenant=lineage-b&limit=200'] : s.responses['/trail?limit=200']))
+    answerTrail(opts => ok(opts.queryKey.includes('workstream') ? s.responses['/trail?workstream=lineage-b&limit=200'] : s.responses['/trail?limit=200']))
     const m = mountDash(mockRest(s.responses))
-    let tree = m.at(`#/factonio?tenant=${encodeURIComponent(s.tenant)}`)
-    expect(baseQ().key).toEqual(['factonio', 'trail', 200, 'tenant', 'lineage-b'])
-    expect(tenantValue(tree)).toBe('lineage-b')
+    let tree = m.at(`#/factonio?workstream=${encodeURIComponent(s.workstream)}`)
+    expect(baseQ().key).toEqual(['factonio', 'trail', 200, 'workstream', 'lineage-b'])
+    expect(workstreamValue(tree)).toBe('lineage-b')
     m.rests.length = 0
     await toggleChain(tree, s.correction)
     await tick()
@@ -329,8 +329,8 @@ describe('Decision History lineage', () => {
     const a = chainSnap(m, tree, s.correction)
     expect(a.rests).toEqual([`/trail/${s.original}`])
     expect(must(a.chain).items.map(i => i.id)).toEqual([s.original])
-    expect(a.query.key).toEqual(['factonio', 'trail', 200, 'tenant', 'lineage-b'])
-    expect(tenantValue(tree)).toBe('lineage-b')
+    expect(a.query.key).toEqual(['factonio', 'trail', 200, 'workstream', 'lineage-b'])
+    expect(workstreamValue(tree)).toBe('lineage-b')
   })
 
   test('a genuinely missing prior (404) announces cleanly without a wide refetch', async () => {
@@ -540,9 +540,9 @@ describe('base poll', () => {
   })
 })
 
-// --- global audit inspection vs. tenant scope -------------------------------------------------------
+// --- global audit inspection vs. workstream scope -------------------------------------------------------
 
-const CLEAN_T = 'clean-tenant'
+const CLEAN_T = 'clean-workstream'
 const GOV_INSPECT = (tree: unknown) => fire(find(get(tree, hasCls('fc-gov'), 'governance bar'), byAttr('data-action', 'inspect-audit')))
 
 async function snapTrail(m: Mounted, tree: unknown) {
@@ -553,7 +553,7 @@ async function snapTrail(m: Mounted, tree: unknown) {
     base: baseQ().key,
     audit: lastQ(isAuditQ).key,
     auditRest: await runQ(m, isAuditQ),
-    tenant: t === null ? null : tenantValue(tree),
+    workstream: t === null ? null : workstreamValue(tree),
     expanded: audit === null ? null : audit.expanded,
     items: audit === null ? null : audit.items,
   }
@@ -561,10 +561,10 @@ async function snapTrail(m: Mounted, tree: unknown) {
 
 function mountScoped(): Dash {
   env.queryData['models'] = ok({ models: {}, cross_model_warning: null })
-  const scopedData = { decisions: [], summary: { total: 0, active: 0, superseded: 0, by_tenant: {} }, filters: { tenant: CLEAN_T } }
+  const scopedData = { decisions: [], summary: { total: 0, active: 0, superseded: 0, by_workstream: {} }, filters: { workstream: CLEAN_T } }
   answerTrail(opts => (opts.queryKey[2] === 'audit'
     ? ok(opts.queryKey[3] === 'all' ? AUDIT_FINDINGS : AUDIT_CLEAN)
-    : ok(opts.queryKey.includes('tenant') ? scopedData : TRAIL_DATA)))
+    : ok(opts.queryKey.includes('workstream') ? scopedData : TRAIL_DATA)))
   return mountDash()
 }
 
@@ -574,13 +574,13 @@ const renderAt = (m: Dash, hash: string, times: number): unknown => {
   return tree
 }
 
-const UNSCOPED = { base: ['factonio', 'trail', 200], audit: ['factonio', 'trail', 'audit', 'all'], auditRest: ['/trail/audit'], tenant: '', expanded: 'true', items: FINDING_IDS }
-const CLEAN_SCOPED = { base: ['factonio', 'trail', 200, 'tenant', CLEAN_T], audit: ['factonio', 'trail', 'audit', CLEAN_T], auditRest: [`/trail/audit?tenant=${CLEAN_T}`], tenant: CLEAN_T, items: null }
+const UNSCOPED = { base: ['factonio', 'trail', 200], audit: ['factonio', 'trail', 'audit', 'all'], auditRest: ['/trail/audit'], workstream: '', expanded: 'true', items: FINDING_IDS }
+const CLEAN_SCOPED = { base: ['factonio', 'trail', 200, 'workstream', CLEAN_T], audit: ['factonio', 'trail', 'audit', CLEAN_T], auditRest: [`/trail/audit?workstream=${CLEAN_T}`], workstream: CLEAN_T, items: null }
 
 describe('global audit inspection', () => {
   test('from a scoped route opens the unscoped audit findings', async () => {
     const m = mountScoped()
-    const hash = `#/factonio?tab=overview&tenant=${CLEAN_T}`
+    const hash = `#/factonio?tab=overview&workstream=${CLEAN_T}`
     let tree = m.at(hash)
     expect([activeTab(tree), find(tree, hasCls('fc-gov')) !== null]).toEqual(['overview', true])
     GOV_INSPECT(tree)
@@ -590,28 +590,28 @@ describe('global audit inspection', () => {
     expect(await snapTrail(m, tree)).toEqual({ active: 'decisions', ...UNSCOPED })
   })
 
-  test('a tenant deep link still scopes until a global inspect; a route change re-scopes', async () => {
+  test('a workstream deep link still scopes until a global inspect; a route change re-scopes', async () => {
     const m = mountScoped()
-    const clean = `#/factonio?tenant=${CLEAN_T}`
+    const clean = `#/factonio?workstream=${CLEAN_T}`
     let tree = renderAt(m, clean, 2)
     // A clean scoped audit shows no findings list.
     expect(await snapTrail(m, tree)).toMatchObject({ active: 'decisions', ...CLEAN_SCOPED })
     GOV_INSPECT(tree)
     tree = renderAt(m, clean, 2)
     expect(await snapTrail(m, tree)).toMatchObject(UNSCOPED)
-    tree = renderAt(m, `#/factonio?tenant=${encodeURIComponent(ACME_T)}`, 2)
+    tree = renderAt(m, `#/factonio?workstream=${encodeURIComponent(ACME_T)}`, 2)
     const c = await snapTrail(m, tree)
-    expect([c.base, c.tenant]).toEqual([['factonio', 'trail', 200, 'tenant', ACME_T], ACME_T])
+    expect([c.base, c.workstream]).toEqual([['factonio', 'trail', 200, 'workstream', ACME_T], ACME_T])
   })
 
-  test('is not replayed when Decisions remounts for a new tenant', async () => {
+  test('is not replayed when Decisions remounts for a new workstream', async () => {
     const m = mountScoped()
-    const clean = `#/factonio?tenant=${CLEAN_T}`
+    const clean = `#/factonio?workstream=${CLEAN_T}`
     let tree = renderAt(m, clean, 2)
     GOV_INSPECT(tree)
     renderAt(m, clean, 2)
-    renderAt(m, `#/factonio?tenant=${encodeURIComponent(ACME_T)}`, 2)
-    tree = renderAt(m, `#/factonio?tab=overview&tenant=${encodeURIComponent(ACME_T)}`, 2)
+    renderAt(m, `#/factonio?workstream=${encodeURIComponent(ACME_T)}`, 2)
+    tree = renderAt(m, `#/factonio?tab=overview&workstream=${encodeURIComponent(ACME_T)}`, 2)
     expect({ active: activeTab(tree), trail: dhOf(tree) !== null }).toEqual({ active: 'overview', trail: false })
     trailQs.length = 0
     tree = renderAt(m, clean, 3)
@@ -816,13 +816,13 @@ const SB_META = 'tozes-factonio-enrich-cards-metadata'
 
 describe('split-backtick barrier', () => {
   const SPLIT = 'See `hold`out/scenarios.json'
-  const meta = { tenant: SB_META, repo_slug: 'tozes-factonio', phase: 'verify', card_id: 't_a1b2c3d4', actor: 'orchestrator' }
+  const meta = { workstream: SB_META, repo_slug: 'tozes-factonio', phase: 'verify', card_id: 't_a1b2c3d4', actor: 'orchestrator' }
   const rows = [
     dec({ ...meta, id: 'd_split0000001', ts: '2026-11-25T18:00:00.000000Z', decision: SPLIT, why: SPLIT, result: 'pass', supersedes_id: 'd_split0000000' }),
     dec({ ...meta, id: 'd_split0000000', ts: '2026-11-25T17:30:00.000000Z', decision: 'check `hold`out', why: SPLIT, result: 'reject', superseded_by: ['d_split0000001'], is_superseded: true }),
     dec({ ...meta, id: 'd_split0000002', ts: '2026-11-25T17:00:00.000000Z', decision: 'rerun_ci_pre_gate after `npm test`', why: 'Ran `npm test`.', result: 'pass' }),
   ]
-  const data = { decisions: rows, summary: { total: 3, active: 2, superseded: 1, by_tenant: { [SB_META]: 3 } }, filters: {} }
+  const data = { decisions: rows, summary: { total: 3, active: 2, superseded: 1, by_workstream: { [SB_META]: 3 } }, filters: {} }
   const pick = (tree: unknown, id: string) => {
     const r = must(rowOf(tree, id))
     const t = h3Title(r)
@@ -887,9 +887,9 @@ describe('split-backtick barrier', () => {
 describe('scale filtering', () => {
   test('a workstream, repository or phase filter loads its server page; the polled base stays unscoped', async () => {
     const OLD = 'omnim-ai-older-workstream'
-    const oldRow = { id: 'd_old0000000a1', ts: '2026-10-01T10:00:00Z', decision: 'escape_gap_analysis_t_9e7cc799', phase: 'verify', actor: 'orchestrator', tenant: OLD, repo_slug: 'acme-api', result: 'pass', why: 'Ran `npm test` twice; stray ` tick', evidence: {} }
+    const oldRow = { id: 'd_old0000000a1', ts: '2026-10-01T10:00:00Z', decision: 'escape_gap_analysis_t_9e7cc799', phase: 'verify', actor: 'orchestrator', workstream: OLD, repo_slug: 'acme-api', result: 'pass', why: 'Ran `npm test` twice; stray ` tick', evidence: {} }
     const codeRow = { ...oldRow, id: 'd_old0000000b2', ts: '2026-10-01T09:00:00Z', decision: 'rerun_ci_pre_gate after `npm test`', why: '' }
-    const base = { ...TRAIL_DATA, summary: { ...TRAIL_SUMMARY, by_tenant: { ...TRAIL_SUMMARY.by_tenant, [OLD]: 1 } } }
+    const base = { ...TRAIL_DATA, summary: { ...TRAIL_SUMMARY, by_workstream: { ...TRAIL_SUMMARY.by_workstream, [OLD]: 1 } } }
     const refetches: number[] = []
     let sig: Rec = { ...LOADING, isFetching: true }
     answerTrail(opts => {
@@ -900,13 +900,13 @@ describe('scale filtering', () => {
     let tree = m.render()
     trailPreset(tree, 'all')
     tree = m.render()
-    // The polled base page stays unscoped, so older workstreams from summary.by_tenant stay selectable.
-    expect(findAll(selectNode(tree, 'tenant'), n => n.type === 'option').map(o => o.node.props['value'])).toContain(OLD)
-    trailSelect(tree, 'tenant', OLD)
+    // The polled base page stays unscoped, so older workstreams from summary.by_workstream stay selectable.
+    expect(findAll(selectNode(tree, 'workstream'), n => n.type === 'option').map(o => o.node.props['value'])).toContain(OLD)
+    trailSelect(tree, 'workstream', OLD)
     tree = m.render()
     const pendingKey = lastQ(isSignalQ).key
-    expect(await runQ(m, isSignalQ)).toEqual([`/trail?tenant=${OLD}&limit=200`])
-    expect(pendingKey).toEqual(['factonio', 'trail', 200, 'signal', 'all', 'tenant', OLD])
+    expect(await runQ(m, isSignalQ)).toEqual([`/trail?workstream=${OLD}&limit=200`])
+    expect(pendingKey).toEqual(['factonio', 'trail', 200, 'signal', 'all', 'workstream', OLD])
     expect(baseQ()).toEqual({ key: ['factonio', 'trail', 200], interval: 30000 })
     // In flight with zero local matches: skeleton, never a false "No decisions match".
     const s = sec(tree)
@@ -925,7 +925,7 @@ describe('scale filtering', () => {
     expect(code).toEqual({ title: 'Rerun CI pre-gate after npm test', tooltip: 'rerun_ci_pre_gate after npm test', codes: ['npm test'] })
     // A failed filtered page surfaces a retryable alert; the ledger falls back to loaded matches.
     sig = { data: undefined, isLoading: false, isError: true, error: new Error('503: {"detail":"trail.db unreadable"}'), refetch: () => { refetches.push(1); return Promise.resolve() } }
-    trailSelect(tree, 'tenant', '')
+    trailSelect(tree, 'workstream', '')
     tree = m.render()
     trailSelect(tree, 'repo', 'acme-web')
     tree = m.render()
@@ -959,24 +959,24 @@ const cardBase = { provider: 'anthropic', model: 'claude-sonnet-4-5', parents: [
 const card = (o: Rec): Rec => ({ ...cardBase, ...o })
 // Same fixture as the approved design/preview.html.
 const CARDS = [
-  card({ id: 't_4ab36a09', tenant: SB_SIDEBAR, session_id: 'sess_9c41e2', phase: 'define', status: 'done', title: '[define] Spec: hideable Factonio tab in the left sidebar', model: 'claude-opus-4-1', created_at: ago(9000), started_at: ago(8980), completed_at: ago(8420), elapsed_seconds: 560, active_duration_seconds: 318, summary: 'Acceptance criteria written.' }),
-  card({ id: 't_4ab36a0b', tenant: SB_SIDEBAR, session_id: 'sess_9c41e2', phase: 'design', status: 'done', title: '[design] sidebar previews', parents: ['t_4ab36a09'], created_at: ago(8400), started_at: ago(8390), completed_at: ago(7100), elapsed_seconds: 1290, active_duration_seconds: 744 }),
-  card({ id: 't_4ab36a0d', tenant: SB_SIDEBAR, session_id: 'sess_9c41e2', phase: 'implement', status: 'done', title: '[implement] Tabbed sidebar pane with scope, status and phase filters', parents: ['t_4ab36a0b'], pr: PR44, created_at: ago(7000), started_at: ago(6990), completed_at: ago(4600), elapsed_seconds: 2390, active_duration_seconds: 1505 }),
-  card({ id: 't_4ab36a10', tenant: SB_SIDEBAR, session_id: 'sess_9c41e2', phase: 'verify-diff', status: 'done', verdict: 'pass', title: '[verify-diff] Review PR #44 against SPEC.md', model: 'gpt-5', provider: 'openai', parents: ['t_4ab36a0d'], pr: PR44, created_at: ago(4500), started_at: ago(4490), completed_at: ago(4010), elapsed_seconds: 480, active_duration_seconds: 402 }),
-  card({ id: 't_4ab36a11', tenant: SB_SIDEBAR, session_id: 'sess_9c41e2', phase: 'verify-blackbox', status: 'done', verdict: 'reject', last_outcome: 'changes_requested', title: '[verify-blackbox] Keyboard and theme acceptance run', model: 'gpt-5', provider: 'openai', parents: ['t_4ab36a0d'], pr: PR44, created_at: ago(4500), started_at: ago(4480), completed_at: ago(3300), elapsed_seconds: 1180, active_duration_seconds: 960, summary: 'Collapsed workstream header is skipped by Tab.' }),
-  card({ id: 't_4ab36a14', tenant: SB_SIDEBAR, session_id: 'sess_9c41e2', phase: 'implement', status: 'blocked', block_kind: 'needs_input', block_reason: 'Should expanded/collapsed workstreams persist across app restarts?', last_outcome: null, title: '[implement] Fix round 1: focus order and callout contrast', parents: ['t_4ab36a11'], created_at: ago(3200), started_at: ago(3190), elapsed_seconds: 3190, active_duration_seconds: 212 }),
-  card({ id: 't_7d21c0e5', tenant: SB_META, session_id: 'sess_51d0aa', phase: 'define', status: 'done', title: '[define] Spec: additive /cards metadata fields', created_at: ago(6200), started_at: ago(6190), completed_at: ago(5900), elapsed_seconds: 290, active_duration_seconds: 240 }),
-  card({ id: 't_7d21c0e6', tenant: SB_META, session_id: 'sess_51d0aa', phase: 'implement', status: 'done', title: '[implement] Add tenant index to kanban card query', parents: ['t_7d21c0e5'], pr: PR42, created_at: ago(5800), started_at: ago(5790), completed_at: ago(5200), elapsed_seconds: 590, active_duration_seconds: 410 }),
-  card({ id: 't_a1b2c3d4', tenant: SB_META, session_id: 'sess_51d0aa', phase: 'implement', status: 'review', runs: 2, title: '[implement] Enrich /cards metadata in metrics.py', parents: ['t_7d21c0e5', 't_7d21c0e6'], pr: PR42, created_at: ago(5100), started_at: ago(1200), completed_at: null, elapsed_seconds: 412, active_duration_seconds: 185, summary: 'Added additive card fields and updated unit tests.', last_outcome: 'review_requested' }),
-  card({ id: 't_a1b2c3e0', tenant: SB_META, session_id: 'sess_51d0aa', phase: 'verify-diff', status: 'running', runs: 2, last_outcome: 'failed', last_error: 'Run 1 exited: GitHub API 502 while fetching the PR diff.', title: '[verify-diff] Re-check PR #42 after rework', model: 'gpt-5', provider: 'openai', parents: ['t_a1b2c3d4'], pr: PR42, created_at: ago(700), started_at: ago(220), elapsed_seconds: 700, active_duration_seconds: 96 }),
-  card({ id: 't_a1b2c3e1', tenant: SB_META, session_id: 'sess_51d0aa', phase: 'verify-blackbox', status: 'todo', last_outcome: null, title: '[verify-blackbox] API contract run for /cards', model: null, provider: null, parents: ['t_a1b2c3d4'], created_at: ago(700), started_at: null, elapsed_seconds: 0, active_duration_seconds: 0 }),
-  card({ id: 't_39c1aa01', tenant: SB_PILL, session_id: 'sess_0b77f3', phase: 'define', status: 'done', title: '[define] Status pill counts spec', created_at: ago(90000), started_at: ago(89990), completed_at: ago(89700), elapsed_seconds: 290, active_duration_seconds: 210 }),
-  card({ id: 't_39c1aa02', tenant: SB_PILL, session_id: 'sess_0b77f3', phase: 'design', status: 'done', title: '[design] Status pill states', created_at: ago(89600), started_at: ago(89590), completed_at: ago(89000), elapsed_seconds: 590, active_duration_seconds: 380 }),
-  card({ id: 't_39c1aa03', tenant: SB_PILL, session_id: 'sess_0b77f3', phase: 'implement', status: 'done', pr: PR39, title: '[implement] Running/blocked counts in the status bar', created_at: ago(88900), started_at: ago(88890), completed_at: ago(87000), elapsed_seconds: 1890, active_duration_seconds: 1220 }),
-  card({ id: 't_39c1aa04', tenant: SB_PILL, session_id: 'sess_0b77f3', phase: 'verify-diff', status: 'done', verdict: 'pass', pr: PR39, title: '[verify-diff] Review PR #39', created_at: ago(86900), started_at: ago(86890), completed_at: ago(86500), elapsed_seconds: 390, active_duration_seconds: 330 }),
-  card({ id: 't_39c1aa05', tenant: SB_PILL, session_id: 'sess_0b77f3', phase: 'verify-blackbox', status: 'done', verdict: 'pass', pr: PR39, title: '[verify-blackbox] Status pill acceptance run', created_at: ago(86900), started_at: ago(86880), completed_at: ago(86100), elapsed_seconds: 780, active_duration_seconds: 640 }),
+  card({ id: 't_4ab36a09', workstream: SB_SIDEBAR, session_id: 'sess_9c41e2', phase: 'define', status: 'done', title: '[define] Spec: hideable Factonio tab in the left sidebar', model: 'claude-opus-4-1', created_at: ago(9000), started_at: ago(8980), completed_at: ago(8420), elapsed_seconds: 560, active_duration_seconds: 318, summary: 'Acceptance criteria written.' }),
+  card({ id: 't_4ab36a0b', workstream: SB_SIDEBAR, session_id: 'sess_9c41e2', phase: 'design', status: 'done', title: '[design] sidebar previews', parents: ['t_4ab36a09'], created_at: ago(8400), started_at: ago(8390), completed_at: ago(7100), elapsed_seconds: 1290, active_duration_seconds: 744 }),
+  card({ id: 't_4ab36a0d', workstream: SB_SIDEBAR, session_id: 'sess_9c41e2', phase: 'implement', status: 'done', title: '[implement] Tabbed sidebar pane with scope, status and phase filters', parents: ['t_4ab36a0b'], pr: PR44, created_at: ago(7000), started_at: ago(6990), completed_at: ago(4600), elapsed_seconds: 2390, active_duration_seconds: 1505 }),
+  card({ id: 't_4ab36a10', workstream: SB_SIDEBAR, session_id: 'sess_9c41e2', phase: 'verify-diff', status: 'done', verdict: 'pass', title: '[verify-diff] Review PR #44 against SPEC.md', model: 'gpt-5', provider: 'openai', parents: ['t_4ab36a0d'], pr: PR44, created_at: ago(4500), started_at: ago(4490), completed_at: ago(4010), elapsed_seconds: 480, active_duration_seconds: 402 }),
+  card({ id: 't_4ab36a11', workstream: SB_SIDEBAR, session_id: 'sess_9c41e2', phase: 'verify-blackbox', status: 'done', verdict: 'reject', last_outcome: 'changes_requested', title: '[verify-blackbox] Keyboard and theme acceptance run', model: 'gpt-5', provider: 'openai', parents: ['t_4ab36a0d'], pr: PR44, created_at: ago(4500), started_at: ago(4480), completed_at: ago(3300), elapsed_seconds: 1180, active_duration_seconds: 960, summary: 'Collapsed workstream header is skipped by Tab.' }),
+  card({ id: 't_4ab36a14', workstream: SB_SIDEBAR, session_id: 'sess_9c41e2', phase: 'implement', status: 'blocked', block_kind: 'needs_input', block_reason: 'Should expanded/collapsed workstreams persist across app restarts?', last_outcome: null, title: '[implement] Fix round 1: focus order and callout contrast', parents: ['t_4ab36a11'], created_at: ago(3200), started_at: ago(3190), elapsed_seconds: 3190, active_duration_seconds: 212 }),
+  card({ id: 't_7d21c0e5', workstream: SB_META, session_id: 'sess_51d0aa', phase: 'define', status: 'done', title: '[define] Spec: additive /cards metadata fields', created_at: ago(6200), started_at: ago(6190), completed_at: ago(5900), elapsed_seconds: 290, active_duration_seconds: 240 }),
+  card({ id: 't_7d21c0e6', workstream: SB_META, session_id: 'sess_51d0aa', phase: 'implement', status: 'done', title: '[implement] Add workstream index to kanban card query', parents: ['t_7d21c0e5'], pr: PR42, created_at: ago(5800), started_at: ago(5790), completed_at: ago(5200), elapsed_seconds: 590, active_duration_seconds: 410 }),
+  card({ id: 't_a1b2c3d4', workstream: SB_META, session_id: 'sess_51d0aa', phase: 'implement', status: 'review', runs: 2, title: '[implement] Enrich /cards metadata in metrics.py', parents: ['t_7d21c0e5', 't_7d21c0e6'], pr: PR42, created_at: ago(5100), started_at: ago(1200), completed_at: null, elapsed_seconds: 412, active_duration_seconds: 185, summary: 'Added additive card fields and updated unit tests.', last_outcome: 'review_requested' }),
+  card({ id: 't_a1b2c3e0', workstream: SB_META, session_id: 'sess_51d0aa', phase: 'verify-diff', status: 'running', runs: 2, last_outcome: 'failed', last_error: 'Run 1 exited: GitHub API 502 while fetching the PR diff.', title: '[verify-diff] Re-check PR #42 after rework', model: 'gpt-5', provider: 'openai', parents: ['t_a1b2c3d4'], pr: PR42, created_at: ago(700), started_at: ago(220), elapsed_seconds: 700, active_duration_seconds: 96 }),
+  card({ id: 't_a1b2c3e1', workstream: SB_META, session_id: 'sess_51d0aa', phase: 'verify-blackbox', status: 'todo', last_outcome: null, title: '[verify-blackbox] API contract run for /cards', model: null, provider: null, parents: ['t_a1b2c3d4'], created_at: ago(700), started_at: null, elapsed_seconds: 0, active_duration_seconds: 0 }),
+  card({ id: 't_39c1aa01', workstream: SB_PILL, session_id: 'sess_0b77f3', phase: 'define', status: 'done', title: '[define] Status pill counts spec', created_at: ago(90000), started_at: ago(89990), completed_at: ago(89700), elapsed_seconds: 290, active_duration_seconds: 210 }),
+  card({ id: 't_39c1aa02', workstream: SB_PILL, session_id: 'sess_0b77f3', phase: 'design', status: 'done', title: '[design] Status pill states', created_at: ago(89600), started_at: ago(89590), completed_at: ago(89000), elapsed_seconds: 590, active_duration_seconds: 380 }),
+  card({ id: 't_39c1aa03', workstream: SB_PILL, session_id: 'sess_0b77f3', phase: 'implement', status: 'done', pr: PR39, title: '[implement] Running/blocked counts in the status bar', created_at: ago(88900), started_at: ago(88890), completed_at: ago(87000), elapsed_seconds: 1890, active_duration_seconds: 1220 }),
+  card({ id: 't_39c1aa04', workstream: SB_PILL, session_id: 'sess_0b77f3', phase: 'verify-diff', status: 'done', verdict: 'pass', pr: PR39, title: '[verify-diff] Review PR #39', created_at: ago(86900), started_at: ago(86890), completed_at: ago(86500), elapsed_seconds: 390, active_duration_seconds: 330 }),
+  card({ id: 't_39c1aa05', workstream: SB_PILL, session_id: 'sess_0b77f3', phase: 'verify-blackbox', status: 'done', verdict: 'pass', pr: PR39, title: '[verify-blackbox] Status pill acceptance run', created_at: ago(86900), started_at: ago(86880), completed_at: ago(86100), elapsed_seconds: 780, active_duration_seconds: 640 }),
 ]
-const sbDec = (o: Rec): Rec => dec({ tenant: SB_META, repo_slug: 'tozes-factonio', ...o })
+const sbDec = (o: Rec): Rec => dec({ workstream: SB_META, repo_slug: 'tozes-factonio', ...o })
 const SB_TRAIL = [
   sbDec({ id: 'd_m7', ts: '2026-11-25T16:40:00.000000Z', phase: 'verify', card_id: 't_a1b2c3e0', actor: 'watchdog', decision: 'stall_detected', why: 'No side effect for 27 minutes.', evidence: { worker_pid: 4821, side_effect_age_s: 1620, card_id: 't_a1b2c3e0' }, result: 'stalled' }),
   sbDec({ id: 'd_m6', ts: '2026-11-25T16:30:00.000000Z', phase: 'gate', card_id: 't_a1b2c3d4', actor: 'orchestrator', decision: 'pr_gate', why: 'All merge gate tiers clear.', evidence: { pr_number: 42, head_sha: 'abcdef1234', patch_id: '91e4f0a2c7', tests_passed: 88, card_id: 't_a1b2c3d4' }, result: 'ready', supersedes_id: 'd_m3' }),
@@ -985,11 +985,11 @@ const SB_TRAIL = [
   sbDec({ id: 'd_m3', ts: '2026-11-25T16:00:00.000000Z', phase: 'gate', card_id: 't_a1b2c3d4', actor: 'orchestrator', decision: 'pr_gate', why: 'e2e flaked.', evidence: { pr_number: 42 }, result: 'blocked', superseded_by: ['d_m6'], is_superseded: true }),
   sbDec({ id: 'd_m2', ts: '2026-11-25T15:50:00.000000Z', phase: 'define', card_id: 't_7d21c0e5', actor: 'orchestrator', decision: 'start_workstream', why: 'Started.', evidence: {}, result: 'spawned' }),
   sbDec({ id: 'd_m1', ts: '2026-11-25T15:40:00.000000Z', phase: 'define', card_id: 't_7d21c0e5', actor: 'orchestrator', decision: 'escape_noted', why: '', evidence: {}, result: 'recorded' }),
-  sbDec({ id: 'd_s1', ts: '2026-11-25T14:00:00.000000Z', tenant: SB_SIDEBAR, phase: 'verify', card_id: 't_4ab36a11', actor: 'orchestrator', decision: 'spawn_verify', why: 'PR #44 opened.', evidence: { pr_number: 44 }, result: 'spawned' }),
+  sbDec({ id: 'd_s1', ts: '2026-11-25T14:00:00.000000Z', workstream: SB_SIDEBAR, phase: 'verify', card_id: 't_4ab36a11', actor: 'orchestrator', decision: 'spawn_verify', why: 'PR #44 opened.', evidence: { pr_number: 44 }, result: 'spawned' }),
 ]
 const SB_DATA = { decisions: SB_TRAIL, summary: { total: 8 }, filters: {} }
 
-const secOf = (tree: unknown, tenant: string): HostNode | null => find(tree, n => n.type === 'section' && n.props['data-tenant'] === tenant)?.node ?? null
+const secOf = (tree: unknown, workstream: string): HostNode | null => find(tree, n => n.type === 'section' && n.props['data-workstream'] === workstream)?.node ?? null
 
 function flatKids(v: unknown, out: unknown[] = []): unknown[] {
   if (Array.isArray(v)) for (const x of v) flatKids(x, out)
@@ -1017,8 +1017,8 @@ function readSbList(list: HostNode) {
   return { id: list.props['id'], label: list.props['aria-label'], items: findAll(list, byCls('fc-sb-trail-item')).map(h => readSbItem(h.node)), more: optText(list, byCls('fc-sb-trail-more')) }
 }
 
-function stripOf(tree: unknown, tenant: string) {
-  const s = secOf(tree, tenant)
+function stripOf(tree: unknown, workstream: string) {
+  const s = secOf(tree, workstream)
   const st = s === null ? null : find(s, byCls('fc-sb-trail'))
   if (s === null || st === null) return null
   const btn = get(st.node, byCls('fc-sb-trail-toggle'))
@@ -1054,7 +1054,7 @@ function mountSidebar(trail: Rec, cards: unknown = CARDS): Mounted {
   return mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
 }
 
-const fireIn = (tree: unknown, tenant: string, action: string) => fire(find(must(secOf(tree, tenant), tenant), byAttr('data-action', action)))
+const fireIn = (tree: unknown, workstream: string, action: string) => fire(find(must(secOf(tree, workstream), workstream), byAttr('data-action', action)))
 
 describe('sidebar trail strip', () => {
   test('the trail query is visibility aware', async () => {
@@ -1121,7 +1121,7 @@ describe('sidebar trail strip', () => {
     expect(m5.title).toBe('Retry')
     env.navigations.length = 0
     fireIn(tree, SB_META, 'open-trail')
-    expect(env.navigations).toEqual([`/factonio?tenant=${SB_META}`])
+    expect(env.navigations).toEqual([`/factonio?workstream=${SB_META}`])
     fireIn(tree, SB_SIDEBAR, 'toggle-trail')
     tree = m.render()
     expect(must(must(stripOf(tree, SB_SIDEBAR)).list).more).toBe('Full ledger Open in Decision Trail ›')
@@ -1162,7 +1162,7 @@ describe('sidebar trail strip', () => {
     fire(find(tree, n => n.props['className'] === 'fc-sb-pill' && n.props['data-value'] === 'open'))
     tree = m.render()
     expect(stripOf(tree, SB_META)).toBeNull()
-    env.queryData['cards'] = ok({ cards: CARDS.filter(c => c['tenant'] === SB_PILL) })
+    env.queryData['cards'] = ok({ cards: CARDS.filter(c => c['workstream'] === SB_PILL) })
     tree = m.render()
     expect(normText(get(get(tree, byCls('fc-sb-empty')), n => n.type === 'h3'))).toBe('No active workstreams')
     expect(findAll(tree, byCls('fc-sb-trail')).length).toBe(0)

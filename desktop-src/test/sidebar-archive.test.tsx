@@ -1,6 +1,6 @@
 // Rendered sidebar one-click workstream Archive control: trigger visibility, click isolation from
 // the workstream toggle, the inline confirmation strip (Cancel / Escape send nothing), the single
-// `POST /workstreams/{tenant}/archive` with `{ confirmed: true }`, cache invalidation on success
+// `POST /workstreams/{workstream}/archive` with `{ confirmed: true }`, cache invalidation on success
 // and 409, and inline barrier-scrubbed errors. Pure eligibility / error text live in pure/workstreams.test.ts.
 import { describe, expect, test } from 'bun:test'
 import type { HostNode, Mounted, RestHandler } from './harness'
@@ -14,16 +14,16 @@ const base = { provider: 'anthropic', model: 'm', parents: [], block_kind: null,
 const mk = (o: Record<string, unknown>): Record<string, unknown> => ({ ...base, ...o })
 const pr = { repo: 'acme/api', number: 5, url: 'https://github.com/acme/api/pull/5' }
 const CARDS = [
-  mk({ id: 't_a1', tenant: DONE_T, phase: 'implement', status: 'done', title: '[implement] a', pr, created_at: 100 }),
-  mk({ id: 't_a2', tenant: DONE_T, phase: 'verify-blackbox', status: 'done', verdict: 'reject', title: '[verify-blackbox] a', pr, parents: ['t_a1'], created_at: 110 }),
-  mk({ id: 't_a3', tenant: DONE_T, phase: 'implement', status: 'blocked', block_kind: 'capability', block_reason: 'no access', title: '[implement] fix', pr, created_at: 120 }),
-  mk({ id: 't_r1', tenant: RUN_T, phase: 'implement', status: 'running', title: '[implement] r', created_at: 200 }),
-  mk({ id: 't_r2', tenant: RUN_T, phase: 'define', status: 'done', title: '[define] r', created_at: 150 }),
-  mk({ id: 't_u1', tenant: null, phase: 'other', status: 'done', title: 'Loose card', created_at: 90 }),
-  mk({ id: 't_c1', tenant: CLEAN_T, phase: 'define', status: 'done', title: '[define] c', created_at: 10 }),
-  mk({ id: 't_c2', tenant: CLEAN_T, phase: 'implement', status: 'done', title: '[implement] c', created_at: 20 }),
+  mk({ id: 't_a1', workstream: DONE_T, phase: 'implement', status: 'done', title: '[implement] a', pr, created_at: 100 }),
+  mk({ id: 't_a2', workstream: DONE_T, phase: 'verify-blackbox', status: 'done', verdict: 'reject', title: '[verify-blackbox] a', pr, parents: ['t_a1'], created_at: 110 }),
+  mk({ id: 't_a3', workstream: DONE_T, phase: 'implement', status: 'blocked', block_kind: 'capability', block_reason: 'no access', title: '[implement] fix', pr, created_at: 120 }),
+  mk({ id: 't_r1', workstream: RUN_T, phase: 'implement', status: 'running', title: '[implement] r', created_at: 200 }),
+  mk({ id: 't_r2', workstream: RUN_T, phase: 'define', status: 'done', title: '[define] r', created_at: 150 }),
+  mk({ id: 't_u1', workstream: null, phase: 'other', status: 'done', title: 'Loose card', created_at: 90 }),
+  mk({ id: 't_c1', workstream: CLEAN_T, phase: 'define', status: 'done', title: '[define] c', created_at: 10 }),
+  mk({ id: 't_c2', workstream: CLEAN_T, phase: 'implement', status: 'done', title: '[implement] c', created_at: 20 }),
   // Verified: a Build alone is pre-verify `Queued` and keeps its workstream open.
-  mk({ id: 't_c3', tenant: CLEAN_T, phase: 'verify-diff', status: 'done', verdict: 'pass', title: '[verify-diff] c', parents: ['t_c2'], created_at: 30 }),
+  mk({ id: 't_c3', workstream: CLEAN_T, phase: 'verify-diff', status: 'done', verdict: 'pass', title: '[verify-diff] c', parents: ['t_c2'], created_at: 30 }),
 ]
 const withA3Running = () => CARDS.map(c => (c.id === 't_a3' ? { ...c, status: 'running' } : c))
 const conflict = () => new Error(`409: ${JSON.stringify({ detail: { refused: true, running_card_ids: ['t_a3'] } })}`)
@@ -37,7 +37,7 @@ function mount(rest: RestHandler): Mounted {
   return mountPane({ focused: 'sess_demo', storage: makeStorage({ 'sidebar.scope': 'all' }), rest })
 }
 
-const sec = (tree: unknown, t: string) => find(tree, n => n.type === 'section' && n.props['data-tenant'] === t)
+const sec = (tree: unknown, t: string) => find(tree, n => n.type === 'section' && n.props['data-workstream'] === t)
 const inSec = (tree: unknown, t: string, action: string) => {
   const s = sec(tree, t)
   return s === null ? null : find(s.node, byAttr('data-action', action))
@@ -60,7 +60,7 @@ function readBtn(st: HostNode, action: string) {
   return { text: normText(b), disabled: b.props['disabled'] === true, cls: b.props['className'] }
 }
 
-/** The open confirmation strip of tenant `t`; a closed strip fails the test. */
+/** The open confirmation strip of workstream `t`; a closed strip fails the test. */
 function readStrip(tree: unknown, t: string) {
   const st = stripNode(tree, t)
   return {
@@ -77,7 +77,7 @@ function headKids(tree: unknown, t: string): unknown[] {
   return (Array.isArray(kids) ? kids : [kids]).filter(Boolean).map(c => (c as HostNode).props['data-role'] ?? (c as HostNode).props['className'])
 }
 
-const sections = (tree: unknown) => findAll(tree, n => n.type === 'section').map(h => h.node.props['data-tenant'])
+const sections = (tree: unknown) => findAll(tree, n => n.type === 'section').map(h => h.node.props['data-workstream'])
 const messages = () => env.notifications.map(n => (n as { message: string }).message)
 
 async function confirmAndSettle(m: Mounted, t: string): Promise<unknown> {
@@ -186,7 +186,7 @@ describe('archive request', () => {
     fire(stripBtn(tree, DONE_T, 'archive-ws-confirm'))
     expect(m.posts().length).toBe(1)
 
-    d.resolve({ ok: true, archived: true, tenant: DONE_T, archived_count: 3 })
+    d.resolve({ ok: true, archived: true, workstream: DONE_T, archived_count: 3 })
     await Promise.all(p.results)
     await tick()
     tree = m.render()
@@ -196,7 +196,7 @@ describe('archive request', () => {
     expect(sections(tree)).toContain(RUN_T)
     expect(messages()).toEqual(['Workstream archived'])
 
-    setCards([...CARDS, mk({ id: 't_a9', tenant: DONE_T, phase: 'define', status: 'todo', title: '[define] new', created_at: 300 })])
+    setCards([...CARDS, mk({ id: 't_a9', workstream: DONE_T, phase: 'define', status: 'todo', title: '[define] new', created_at: 300 })])
     expect(sec(m.render(), DONE_T)).not.toBeNull()
   })
 

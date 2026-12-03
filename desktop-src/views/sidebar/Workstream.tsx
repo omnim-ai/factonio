@@ -13,7 +13,7 @@ import { arenaOfCards, computeWorkstreamArenas, computeWorkstreamPanels, newestF
 import { publishEligibility } from '../../pure/publish'
 import { designApprovalState } from '../../pure/trail'
 import { wsName } from '../../pure/formatters'
-import { collapsedWorkstreamHeader, initiativeBadge, sidebarCards, spinePartition, summaryCollapsedHeader, tenantCardsRequest } from '../../pure/sidebar'
+import { canonicalSidebarPayload, collapsedWorkstreamHeader, initiativeBadge, sidebarCards, spinePartition, summaryCollapsedHeader, workstreamCardsRequest } from '../../pure/sidebar'
 import { collapsedWorkstreamAttentionSubtitle, unitActivePanels, workstreamDisplayName } from '../../pure/summaries'
 import { archiveWorkstreamPath, canArchiveWorkstream, effectiveWsState, initiativeState, isActiveUnit, partitionWorkstreamUnits, sortCards, wsBadge, wsState } from '../../pure/workstreams'
 import type { groupWorkstreams } from '../../pure/workstreams'
@@ -61,27 +61,27 @@ export interface SidebarUi {
   cardAnchorMs: number | null
 }
 
-export function workstreamTrail(trail: SidebarUi['trail'], tenant: string) {
-  const wsTrail: TrailDecision[] = trail?.status === 'ready' ? trail.byTenant.get(tenant || '') || [] : []
+export function workstreamTrail(trail: SidebarUi['trail'], workstream: string) {
+  const wsTrail: TrailDecision[] = trail?.status === 'ready' ? trail.byWorkstream.get(workstream || '') || [] : []
   const trailRows = trail?.status === 'ready' ? wsTrail : null
   return { wsTrail, trailRows }
 }
 
-export function workstreamMeta(workstreams: SidebarUi['workstreams'], tenant: string) {
-  return workstreams && typeof workstreams === 'object' && !Array.isArray(workstreams) ? workstreams[tenant || ''] : null
+export function workstreamMeta(workstreams: SidebarUi['workstreams'], workstream: string) {
+  return workstreams && typeof workstreams === 'object' && !Array.isArray(workstreams) ? workstreams[workstream || ''] : null
 }
 
 // The workstream's trail rows, verify panels and delivery-unit partition.
 function workstreamParts(ws: WorkstreamGroup, ui: SidebarUi) {
-  const { wsTrail, trailRows } = workstreamTrail(ui.trail, ws.tenant)
+  const { wsTrail, trailRows } = workstreamTrail(ui.trail, ws.workstream)
   const panels = computeWorkstreamPanels(ws.wsCards, wsTrail)
-  const part = spinePartition(partitionWorkstreamUnits(ws.wsCards, ws.visible, workstreamMeta(ui.workstreams, ws.tenant), trailRows || wsTrail, panels), ws.wsCards)
+  const part = spinePartition(partitionWorkstreamUnits(ws.wsCards, ws.visible, workstreamMeta(ui.workstreams, ws.workstream), trailRows || wsTrail, panels), ws.wsCards)
   return { wsTrail, trailRows, panels, part }
 }
 
 // Only a named investigate workstream opens its read-only report.
-function reportOpener(mode: WsMode, tenant: string, open: () => void) {
-  return mode.kind === 'investigate' && tenant ? open : null
+function reportOpener(mode: WsMode, workstream: string, open: () => void) {
+  return mode.mode === 'investigate' && workstream ? open : null
 }
 
 // Cards waiting on a human (publish or design approval) keep their workstream open.
@@ -108,17 +108,17 @@ function archiveTriggerOf(canArchive: boolean, trigger: ArchiveTrigger): Archive
   return canArchive ? trigger : null
 }
 
-function wsSectionProps(ws: Pick<WorkstreamGroup, 'tenant' | 'state'>, mode: WsMode, humanTurn: boolean, open: boolean, label: string) {
-  const badged = !!mode.kind && BADGED_MODES.has(mode.kind)
-  const investigate = mode.kind === 'investigate'
+function wsSectionProps(ws: Pick<WorkstreamGroup, 'workstream' | 'state'>, mode: WsMode, humanTurn: boolean, open: boolean, label: string) {
+  const badged = !!mode.mode && BADGED_MODES.has(mode.mode)
+  const investigate = mode.mode === 'investigate'
   return {
     className: 'fc-sb-ws',
     'data-state': ws.state,
     'data-human': humanTurn ? 'true' : undefined,
-    'data-tenant': ws.tenant || '',
+    'data-workstream': ws.workstream || '',
     'data-open': String(open),
-    'aria-label': `${label} workstream, ${ws.state}${badged ? `, ${mode.kind} mode` : ''}${investigate ? `, read-only, report ${mode.reportExists ? 'ready' : 'pending'}` : ''}`,
-    'data-mode': badged ? mode.kind : undefined
+    'aria-label': `${label} workstream, ${ws.state}${badged ? `, ${mode.mode} mode` : ''}${investigate ? `, read-only, report ${mode.reportExists ? 'ready' : 'pending'}` : ''}`,
+    'data-mode': badged ? mode.mode : undefined
   }
 }
 
@@ -126,7 +126,7 @@ function wsModalEl(ctx: PluginContext, ws: WorkstreamGroup, modal: WsModal | nul
   return !modal
     ? null
     : modal.kind === 'report'
-      ? <ReportModal key="modal" ctx={ctx} tenant={ws.tenant} label={ws.name.slug} onClose={onClose} />
+      ? <ReportModal key="modal" ctx={ctx} workstream={ws.workstream} label={ws.name.slug} onClose={onClose} />
       : <PublishModal key="modal" ctx={ctx} card={modal.card} target={modal.publish.target} verification={modal.publish.verification} onClose={onClose} />
 }
 
@@ -163,14 +163,14 @@ interface WorkstreamBodyArgs {
 // The shared framing strip shows whenever the workstream has framing cards or is an investigation.
 function framingStrip(a: WorkstreamBodyArgs, arenas: WsArenas, renderCard: RenderCard, designAwaiting: Card | null, fo: { open: boolean; toggle: () => void }) {
   const { ctx, ws, part, mode } = a
-  return part.sharedCards.length || mode.kind === 'investigate'
+  return part.sharedCards.length || mode.mode === 'investigate'
     ? <InitiativeFramingStrip key="frame" ws={ws} part={part} mode={mode} ctx={ctx} open={fo.open} onToggle={fo.toggle} cards={sortCards(part.sharedCards, ws.wsCards).map((c: Card) => renderCard(c, 0))} arena={sharedArenaOf(arenas, part)} designCard={designAwaiting} designState="awaiting" onReport={a.onReport} />
     : null
 }
 
 function workstreamBody(a: WorkstreamBodyArgs) {
   const { ctx, ws, ui, wsKey: key, part, panels, mode, filtering, designOf, needsHuman } = a
-  const arenas = computeWorkstreamArenas(ws.tenant, ws.wsCards, ui.arenas)
+  const arenas = computeWorkstreamArenas(ws.workstream, ws.wsCards, ui.arenas)
   const toggleCard = (id: string) => ui.setCardOpen({ ...ui.cardOpen, [id]: !ui.cardOpen[id] })
   const disc = (k: string, dflt: boolean) => {
     const isOpen = ui.discOpen[k] ?? dflt
@@ -181,7 +181,7 @@ function workstreamBody(a: WorkstreamBodyArgs) {
   const renderCard = (c: Card, round: number, spot: SpotlightOpts = {}) => <CardRow key={c.id} ctx={ctx} card={c} wsCards={ws.wsCards} open={!!ui.cardOpen[c.id]} onToggle={() => toggleCard(c.id)} trail={ui.trail} panel={cardPanelOf(c, panels)} mode={mode} arena={cardArenaOf(c, arenas)} publish={c.local_target ? publishEligibility(c, ws.wsCards, panels) : null} design={c === designAwaiting ? null : designOf(c)} human={needsHuman(c)} round={round} calmRunning={!!spot.calmRunning} hidePhaseTag={!!spot.hidePhaseTag} titleOverride={spot.titleOverride || null} hidePrLink={!!spot.hidePrLink} onPublish={(card: Card, publish: EligiblePublish) => a.setModal({ kind: 'publish', card, publish })} onReport={a.onReport} cardAnchorMs={ui.cardAnchorMs} />
   renderCard.toggle = toggleCard
 
-  const unitUi: SidebarUi & UnitUi = { ...ui, ctx, tenant: ws.tenant, wsCards: ws.wsCards, meta: workstreamMeta(ui.workstreams, ws.tenant) || null }
+  const unitUi: SidebarUi & UnitUi = { ...ui, ctx, workstream: ws.workstream, wsCards: ws.wsCards, meta: workstreamMeta(ui.workstreams, ws.workstream) || null }
   const units = part.units.filter((u: WsPart['units'][number]) => !filtering || isActiveUnit(u, ws.wsCards)).map((u: WsPart['units'][number]) => {
     const ids = new Set(u.cards.map((c: Card) => c.id))
     const uo = disc(`unit:${key}:${u.key}`, !u.isComplete)
@@ -196,7 +196,7 @@ function workstreamBody(a: WorkstreamBodyArgs) {
       a.stale,
       framingStrip(a, arenas, renderCard, designAwaiting, fo),
       ...units,
-      filtering ? null : <TrailStrip key="trail" tenant={ws.tenant || ''} trail={ui.trail} open={!!ui.trailOpen[key]} onToggle={() => ui.setTrailOpen({ ...ui.trailOpen, [key]: !ui.trailOpen[key] })} />
+      filtering ? null : <TrailStrip key="trail" workstream={ws.workstream || ''} trail={ui.trail} open={!!ui.trailOpen[key]} onToggle={() => ui.setTrailOpen({ ...ui.trailOpen, [key]: !ui.trailOpen[key] })} />
     ]}
   </div>
 }
@@ -204,14 +204,14 @@ function workstreamBody(a: WorkstreamBodyArgs) {
 /** The Archive trigger and confirmation strip of one workstream (single-flight POST). */
 interface ArchiveArgs {
   ctx: PluginContext
-  tenant: string
+  workstream: string
   bodyId: string
   canArchive: boolean
   count: number
   onArchived: () => void
 }
 
-function useWorkstreamArchive({ ctx, tenant, bodyId, canArchive, count, onArchived }: ArchiveArgs) {
+function useWorkstreamArchive({ ctx, workstream, bodyId, canArchive, count, onArchived }: ArchiveArgs) {
   const [archiveOpen, setArchiveOpen] = useState(false)
   const [archivePinned, setArchivePinned] = useState(false)
   const archiveRef = useRef<HTMLButtonElement>(null)
@@ -236,7 +236,7 @@ function useWorkstreamArchive({ ctx, tenant, bodyId, canArchive, count, onArchiv
     if (archiveInflight.current || !canArchive) return
     archiveInflight.current = true
     setArchivePinned(true)
-    const res = await runArchive(() => ctx.rest(archiveWorkstreamPath(tenant), { method: 'POST', body: { confirmed: true } }))
+    const res = await runArchive(() => ctx.rest(archiveWorkstreamPath(workstream), { method: 'POST', body: { confirmed: true } }))
     archiveInflight.current = false
     if (res.ok) {
       host.notify?.({ kind: 'info', message: 'Workstream archived' })
@@ -263,7 +263,7 @@ const wsBodyId = (key: string) => `fc-sb-ws-${domToken(key)}`
 export function Workstream({ ctx, ws, ui }: { ctx: PluginContext; ws: WorkstreamGroup; ui: SidebarUi }) {
   const [archivedIds, setArchivedIds] = useState<Set<string> | null>(null)
   const canArchive = canArchiveWorkstream(ws)
-  const archive = useWorkstreamArchive({ ctx, tenant: ws.tenant, bodyId: wsBodyId(ws.tenant || '__ungrouped'), canArchive, count: ws.wsCards.length, onArchived: () => setArchivedIds(new Set(ws.wsCards.map((c: Card) => c.id))) })
+  const archive = useWorkstreamArchive({ ctx, workstream: ws.workstream, bodyId: wsBodyId(ws.workstream || '__ungrouped'), canArchive, count: ws.wsCards.length, onArchived: () => setArchivedIds(new Set(ws.wsCards.map((c: Card) => c.id))) })
   // Hidden as soon as the archive succeeds; a card created afterwards brings the workstream back.
   if (archivedIds && ws.wsCards.every((c: Card) => archivedIds.has(c.id))) return null
   return <WorkstreamSection ctx={ctx} ws={ws} ui={ui} archive={archive} stale={null} />
@@ -273,7 +273,7 @@ export function Workstream({ ctx, ws, ui }: { ctx: PluginContext; ws: Workstream
 // single-flight guard) survives a summary workstream's switch from loading to loaded detail.
 function WorkstreamSection({ ctx, ws: wsIn, ui, archive, stale }: { ctx: PluginContext; ws: WorkstreamGroup; ui: SidebarUi; archive: WsArchive; stale: ReactNode }) {
   const [modal, setModal] = useState<WsModal | null>(null)
-  const key = wsIn.tenant || '__ungrouped'
+  const key = wsIn.workstream || '__ungrouped'
   const bodyId = wsBodyId(key)
   const { wsTrail, trailRows, panels, part } = workstreamParts(wsIn, ui)
   const ws: WorkstreamGroup = { ...wsIn, state: initiativeState(wsIn.state, part.units) }
@@ -281,11 +281,11 @@ function WorkstreamSection({ ctx, ws: wsIn, ui, archive, stale }: { ctx: PluginC
   const humanTurn = ws.wsCards.some(needsHuman)
   const filtering = ui.status !== 'all'
   const open = ui.wsOpen[key] ?? wsDefaultOpen(ws.state, humanTurn)
-  const mode = workstreamMode(ws.tenant, ui.workstreams, ws.wsCards, wsTrail)
-  const onReport = reportOpener(mode, ws.tenant, () => setModal({ kind: 'report' }))
-  const displayName = workstreamDisplayName(ui.workstreams, ws.tenant)
-  const subtitle = collapsedWorkstreamAttentionSubtitle({ open, state: ws.state, wsCards: ws.wsCards, meta: workstreamMeta(ui.workstreams, ws.tenant), units: part.units, panels })
-  const meta = workstreamMeta(ui.workstreams, ws.tenant)
+  const mode = workstreamMode(ws.workstream, ui.workstreams, ws.wsCards, wsTrail)
+  const onReport = reportOpener(mode, ws.workstream, () => setModal({ kind: 'report' }))
+  const displayName = workstreamDisplayName(ui.workstreams, ws.workstream)
+  const subtitle = collapsedWorkstreamAttentionSubtitle({ open, state: ws.state, wsCards: ws.wsCards, meta: workstreamMeta(ui.workstreams, ws.workstream), units: part.units, panels })
+  const meta = workstreamMeta(ui.workstreams, ws.workstream)
   const humanBadge = initiativeBadge(wsBadge(ws, canPublish, awaitsDesign, meta, trailRows || wsTrail))
   const view = collapsedWorkstreamHeader({ wsState: ws.state, wsCards: ws.wsCards, part, mode, meta, humanBadge })
   const head = InitiativeHeader({ ws, open, bodyId, view, mode, archive: archive.trigger, displayName, subtitle, onToggle: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }) })
@@ -304,32 +304,33 @@ function WorkstreamSection({ ctx, ws: wsIn, ui, archive, stale }: { ctx: PluginC
 
 // --- tier 2: a `GET /workstreams` summary, its cards lazy-loaded only while expanded ---------
 
-/** /trail rows by tenant once the trail is ready (merged PR settlement); none while loading or failed. */
-export const readyTrail = (trail: SidebarUi['trail']) => (trail?.status === 'ready' ? trail.byTenant : undefined)
+/** /trail rows by workstream once the trail is ready (merged PR settlement); none while loading or failed. */
+export const readyTrail = (trail: SidebarUi['trail']) => (trail?.status === 'ready' ? trail.byWorkstream : undefined)
 
-/** Each tenant's effective state and the tenants whose all-done cards are still held by a unit. */
-export interface WsStates { byTenant: Map<string, string>; held: Set<string> }
+/** Each workstream's effective state and the workstreams whose all-done cards are still held by a unit. */
+export interface WsStates { byWorkstream: Map<string, string>; held: Set<string> }
 
-export function workstreamStates(byTenant: ReadonlyMap<string, Card[]>, workstreams: SidebarUi['workstreams'], trail: SidebarUi['trail']): WsStates {
-  const states: WsStates = { byTenant: new Map(), held: new Set() }
-  for (const [t, cs] of byTenant) {
+export function workstreamStates(byWorkstream: ReadonlyMap<string, Card[]>, workstreams: SidebarUi['workstreams'], trail: SidebarUi['trail']): WsStates {
+  const states: WsStates = { byWorkstream: new Map(), held: new Set() }
+  for (const [t, cs] of byWorkstream) {
     const meta = workstreamMeta(workstreams, t)
     const { wsTrail } = workstreamTrail(trail, t)
     const state = effectiveWsState(cs, meta, wsTrail)
-    states.byTenant.set(t, state)
+    states.byWorkstream.set(t, state)
     if (state !== wsState(cs, meta, wsTrail)) states.held.add(t)
   }
   return states
 }
 
-// The expanded workstream's group, rebuilt from its own `GET /cards?tenant=` detail payload.
-function detailGroup(detail: CardsPayload, tenant: string, repo: unknown, ui: SidebarUi): WorkstreamGroup {
-  const wsCards = (Array.isArray(detail.cards) ? detail.cards : []).filter((c: Card) => (c.tenant || '') === tenant)
-  const byTenant = new Map([[tenant, wsCards]])
-  const states = workstreamStates(byTenant, detail.workstreams, ui.trail)
-  const visible = sidebarCards(wsCards, byTenant, ui.status, states.held, detail.workstreams ?? undefined, readyTrail(ui.trail))
+// The expanded workstream's group, rebuilt from its own `GET /cards?workstream=` detail payload.
+function detailGroup(detail: CardsPayload, workstream: string, repo: unknown, ui: SidebarUi): WorkstreamGroup {
+  const { cards } = canonicalSidebarPayload(detail)
+  const wsCards = (Array.isArray(cards) ? cards : []).filter((c: Card) => (c.workstream || '') === workstream)
+  const byWorkstream = new Map([[workstream, wsCards]])
+  const states = workstreamStates(byWorkstream, detail.workstreams, ui.trail)
+  const visible = sidebarCards(wsCards, byWorkstream, ui.status, states.held, detail.workstreams ?? undefined, readyTrail(ui.trail))
   const repos = [repo, ...wsCards.filter((c: Card) => c.pr?.repo).map((c: Card) => c.pr!.repo)]
-  return { tenant, wsCards, visible, state: states.byTenant.get(tenant) ?? 'active', name: wsName(tenant, repos) }
+  return { workstream, wsCards, visible, state: states.byWorkstream.get(workstream) ?? 'active', name: wsName(workstream, repos) }
 }
 
 /** A summary workstream's pane-level inputs: session scope, poll cadence and visibility. */
@@ -371,8 +372,8 @@ function detailStale(dataUpdatedAt: number, retry: () => unknown) {
 }
 
 // Tier 2: an expanded workstream's cards; collapsed ones never fetch, and collapsing pauses the poll.
-function useTenantDetail(ctx: PluginContext, tenant: string, sessionId: unknown, open: boolean, poll: number | false) {
-  const req = tenantCardsRequest(tenant, sessionId)
+function useWorkstreamDetail(ctx: PluginContext, workstream: string, sessionId: unknown, open: boolean, poll: number | false) {
+  const req = workstreamCardsRequest(workstream, sessionId)
   const active = open && req.enabled
   const query = useQuery({
     queryKey: [...req.queryKey],
@@ -384,13 +385,13 @@ function useTenantDetail(ctx: PluginContext, tenant: string, sessionId: unknown,
   return { query, retry: () => retryQuery(query, queryClient, [...req.queryKey]) }
 }
 
-// Reports whether this expanded tenant's detail carries a live run; withdrawn on change, collapse and unmount.
-function useDetailLiveReport(setLiveDetail: Dispatch<SetStateAction<LiveDetail>>, sessionId: unknown, tenant: string, live: boolean) {
+// Reports whether this expanded workstream's detail carries a live run; withdrawn on change, collapse and unmount.
+function useDetailLiveReport(setLiveDetail: Dispatch<SetStateAction<LiveDetail>>, sessionId: unknown, workstream: string, live: boolean) {
   useEffect(() => {
-    const report = (on: boolean) => setLiveDetail((prev: LiveDetail) => nextLiveDetail(prev, sessionId, tenant, on))
+    const report = (on: boolean) => setLiveDetail((prev: LiveDetail) => nextLiveDetail(prev, sessionId, workstream, on))
     report(live)
     return () => report(false)
-  }, [setLiveDetail, sessionId, tenant, live])
+  }, [setLiveDetail, sessionId, workstream, live])
 }
 
 type SummaryHeader = ReturnType<typeof summaryCollapsedHeader>
@@ -416,23 +417,23 @@ function summarySection({ h, open, humanTurn, bodyId, archive, body, onToggle }:
 export function SummaryWorkstream({ ctx, summary, sessionId, ui, poll, visible, setLiveDetail }: SummaryWorkstreamProps) {
   const [archivedAt, setArchivedAt] = useState<string | null>(null)
   const h = summaryCollapsedHeader(summary)
-  const key = h.tenant || '__ungrouped'
+  const key = h.workstream || '__ungrouped'
   const bodyId = wsBodyId(key)
   const humanTurn = summary.human_turn === true
   const open = ui.wsOpen[key] ?? wsDefaultOpen(h.head.state, humanTurn)
-  const detail = useTenantDetail(ctx, h.tenant, sessionId, open, poll)
+  const detail = useWorkstreamDetail(ctx, h.workstream, sessionId, open, poll)
   const stamp = `${h.cardCount}:${String(summary.latest_activity_at)}`
-  const archive = useWorkstreamArchive({ ctx, tenant: h.tenant, bodyId, canArchive: h.canArchive, count: h.cardCount, onArchived: () => setArchivedAt(stamp) })
+  const archive = useWorkstreamArchive({ ctx, workstream: h.workstream, bodyId, canArchive: h.canArchive, count: h.cardCount, onArchived: () => setArchivedAt(stamp) })
   const archived = archivedAt === stamp
   const data = open && !archived ? detail.query.data : undefined
-  useDetailLiveReport(setLiveDetail, sessionId, h.tenant, data != null && hasLiveChecks(data.workstreams))
+  useDetailLiveReport(setLiveDetail, sessionId, h.workstream, data != null && hasLiveChecks(data.workstreams))
   // Hidden once archived until the summary changes (a new card brings the workstream back).
   if (archived) return null
   if (data != null) {
     const cardAnchorMs = cardTimerAnchorMs(visible, !!detail.query.isError, detail.query.dataUpdatedAt)
     const detailUi: SidebarUi = { ...ui, wsOpen: { ...ui.wsOpen, [key]: true }, workstreams: data.workstreams, arenas: data.arenas, cardAnchorMs }
     const stale = detail.query.isError ? detailStale(detail.query.dataUpdatedAt, detail.retry) : null
-    return <WorkstreamSection ctx={ctx} ws={detailGroup(data, h.tenant, summary.repo, detailUi)} ui={detailUi} archive={archive} stale={stale} />
+    return <WorkstreamSection ctx={ctx} ws={detailGroup(data, h.workstream, summary.repo, detailUi)} ui={detailUi} archive={archive} stale={stale} />
   }
   const body = detail.query.isError ? detailFailed(bodyId, detail.retry) : detailPending(bodyId)
   return summarySection({ h, open, humanTurn, bodyId, archive, body, onToggle: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }) })

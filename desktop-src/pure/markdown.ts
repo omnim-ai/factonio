@@ -125,7 +125,7 @@ export function parseMarkdownBlocks(src: unknown): MarkdownBlock[] {
   return blocks
 }
 
-// GET /workstreams/{tenant}/report -> view model. Lines that still mention holdout are withheld client
+// GET /workstreams/{workstream}/report -> view model. Lines that still mention holdout are withheld client
 // side too; the filename is always the bare `investigation.md`, never a path.
 export function reportView(data: unknown): ReportView {
   const r = isPlainRecord(data) ? data : {}

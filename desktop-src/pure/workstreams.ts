@@ -3,7 +3,7 @@ import { ANSI_RE, GH_PR_URL, GH_SLUG, arrayOr, barrierStr, cardText, fieldOf, ne
 import { latestCard, posInt } from './cards'
 import { workstreamMechanicalVerifications } from './checkTimers'
 import { resolveUnitMechanicalVerification } from './checks'
-import { ARCHIVE_DETAIL_MAX, PHASE_LABEL, PHASE_RANK, QUEUED, STATUS_FILTERS, TENANT_SLUG_RE, WS_RANK } from './constants'
+import { ARCHIVE_DETAIL_MAX, PHASE_LABEL, PHASE_RANK, QUEUED, STATUS_FILTERS, WORKSTREAM_SLUG_RE, WS_RANK } from './constants'
 import { groupBy, low, normalizeWirePhase, plural, verdictTone, wsName } from './formatters'
 import { PANEL_NODE, computeWorkstreamPanels } from './panels'
 import { publishEligibility } from './publish'
@@ -754,38 +754,38 @@ function matchPhase(c: Card, f: string) {
   return p === normalizeWirePhase(f)
 }
 
-/** Workstream cards by tenant (`''` for untenanted cards). */
-type CardsByTenant = ReadonlyMap<string, LooseCard[]>
+/** Cards keyed by workstream id (`''` for ungrouped cards). */
+type CardsByWorkstream = ReadonlyMap<string, LooseCard[]>
 
-/** GET /cards `workstreams` meta and /trail rows by tenant (both optional). */
-export type TenantMeta = Readonly<Record<string, unknown>> | null | undefined
-export type TrailByTenant = ReadonlyMap<string, readonly TrailDecision[]> | null | undefined
+/** GET /cards `workstreams` meta and /trail rows by workstream (both optional). */
+export type WorkstreamsMeta = Readonly<Record<string, unknown>> | null | undefined
+export type TrailByWorkstream = ReadonlyMap<string, readonly TrailDecision[]> | null | undefined
 
 /** `statusBucket` of a scoped card against its own workstream's cards, meta and trail rows. */
-export function scopedBucket(c: Card, byTenant: CardsByTenant, workstreams?: TenantMeta, trailByTenant?: TrailByTenant) {
-  const t = c.tenant || ''
-  return statusBucket(c, byTenant.get(t) || [], recordOr(workstreams)[t], trailByTenant?.get(t))
+export function scopedBucket(c: Card, byWorkstream: CardsByWorkstream, workstreams?: WorkstreamsMeta, trailByWorkstream?: TrailByWorkstream) {
+  const t = c.workstream || ''
+  return statusBucket(c, byWorkstream.get(t) || [], recordOr(workstreams)[t], trailByWorkstream?.get(t))
 }
 
-export function statusCounts(scoped: readonly Card[], byTenant: CardsByTenant, workstreams?: TenantMeta, trailByTenant?: TrailByTenant) {
+export function statusCounts(scoped: readonly Card[], byWorkstream: CardsByWorkstream, workstreams?: WorkstreamsMeta, trailByWorkstream?: TrailByWorkstream) {
   const n = { all: scoped.length, active: 0, attention: 0, done: 0 }
-  for (const c of scoped) n[scopedBucket(c, byTenant, workstreams, trailByTenant)]++
+  for (const c of scoped) n[scopedBucket(c, byWorkstream, workstreams, trailByWorkstream)]++
   return n
 }
 
-export function filterCards(scoped: readonly Card[], byTenant: CardsByTenant, status: string, phase: string) {
-  return scoped.filter(c => matchStatus(c, status, byTenant.get(c.tenant || '') || []) && matchPhase(c, phase))
+export function filterCards(scoped: readonly Card[], byWorkstream: CardsByWorkstream, status: string, phase: string) {
+  return scoped.filter(c => matchStatus(c, status, byWorkstream.get(c.workstream || '') || []) && matchPhase(c, phase))
 }
 
 // Visible workstreams (>= 1 card passes the filters), ordered attention → active → completed,
 // ties by most recent max(started_at || created_at). Pipelines use every scoped card.
 // `states` overrides a workstream's card-derived state (e.g. `effectiveWsState`) for its badge and rank.
-export function groupWorkstreams(byTenant: ReadonlyMap<string, Card[]>, visible: readonly Card[], repos: Iterable<unknown>, states?: ReadonlyMap<string, string>): WorkstreamGroup[] {
-  const vis = groupBy(visible, c => c.tenant || '')
+export function groupWorkstreams(byWorkstream: ReadonlyMap<string, Card[]>, visible: readonly Card[], repos: Iterable<unknown>, states?: ReadonlyMap<string, string>): WorkstreamGroup[] {
+  const vis = groupBy(visible, c => c.workstream || '')
   const latest = (cs: readonly Card[]) => Math.max(0, ...cs.map(c => c.started_at || c.created_at || 0))
   return [...vis].map(([t, cards]): WorkstreamGroup => {
-    const wsCards = byTenant.get(t) || []
-    return { tenant: t, wsCards, visible: cards, state: states?.get(t) ?? wsState(wsCards), name: wsName(t, repos) }
+    const wsCards = byWorkstream.get(t) || []
+    return { workstream: t, wsCards, visible: cards, state: states?.get(t) ?? wsState(wsCards), name: wsName(t, repos) }
   }).sort((a, b) => WS_RANK[a.state]! - WS_RANK[b.state]! || latest(b.wsCards) - latest(a.wsCards))
 }
 
@@ -915,13 +915,13 @@ function idleCards(cards: unknown) {
 // server re-checks under its write lock and answers 409 when a card started running meanwhile.
 export function canArchiveWorkstream(ws: unknown): boolean {
   if (!ws || typeof ws !== 'object') return false
-  const tenant = fieldOf(ws, 'tenant')
-  if (typeof tenant !== 'string' || !TENANT_SLUG_RE.test(tenant)) return false
+  const workstream = fieldOf(ws, 'workstream')
+  if (typeof workstream !== 'string' || !WORKSTREAM_SLUG_RE.test(workstream)) return false
   if (Number(fieldOf(ws, 'running')) > 0) return false
   return idleCards(fieldOf(ws, 'wsCards'))
 }
 
-export const archiveWorkstreamPath = (tenant: string) => `/workstreams/${encodeURIComponent(tenant)}/archive`
+export const archiveWorkstreamPath = (workstream: string) => `/workstreams/${encodeURIComponent(workstream)}/archive`
 
 /** An archive failure as surfaced by `useAction` (`status: null` for network errors). */
 interface ArchiveError {

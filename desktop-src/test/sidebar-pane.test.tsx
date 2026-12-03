@@ -24,9 +24,9 @@ const PR42 = pr(42)
 const PR39 = pr(39)
 const base: Card = { provider: 'anthropic', model: 'claude-sonnet-4-5', parents: [], block_kind: null, block_reason: null, pr: null, runs: 1, verdict: null, last_outcome: 'completed', last_error: null, summary: null, completed_at: null }
 const card = (o: Card): Card => ({ ...base, ...o })
-const sb = (o: Card) => card({ tenant: SIDEBAR, session_id: 'sess_9c41e2', ...o })
-const meta = (o: Card) => card({ tenant: META, session_id: 'sess_51d0aa', ...o })
-const pillWs = (o: Card) => card({ tenant: PILL, session_id: 'sess_0b77f3', ...o })
+const sb = (o: Card) => card({ workstream: SIDEBAR, session_id: 'sess_9c41e2', ...o })
+const meta = (o: Card) => card({ workstream: META, session_id: 'sess_51d0aa', ...o })
+const pillWs = (o: Card) => card({ workstream: PILL, session_id: 'sess_0b77f3', ...o })
 const gpt = { model: 'gpt-5', provider: 'openai' }
 
 const CARDS: Card[] = [
@@ -37,7 +37,7 @@ const CARDS: Card[] = [
   sb({ id: 't_4ab36a11', phase: 'verify-blackbox', status: 'done', verdict: 'reject', last_outcome: 'changes_requested', title: '[verify-blackbox] Keyboard and theme acceptance run', ...gpt, parents: ['t_4ab36a0d'], pr: PR44, created_at: T(4500), started_at: T(4480), completed_at: T(3300), elapsed_seconds: 1180, active_duration_seconds: 960, summary: 'Collapsed workstream header is skipped by Tab.' }),
   sb({ id: 't_4ab36a14', phase: 'implement', status: 'blocked', block_kind: 'needs_input', block_reason: 'Should expanded/collapsed workstreams persist across app restarts?', last_outcome: null, title: '[implement] Fix round 1: focus order and callout contrast', parents: ['t_4ab36a11'], created_at: T(3200), started_at: T(3190), elapsed_seconds: 3190, active_duration_seconds: 212 }),
   meta({ id: 't_7d21c0e5', phase: 'define', status: 'done', title: '[define] Spec: additive /cards metadata fields', created_at: T(6200), started_at: T(6190), completed_at: T(5900), elapsed_seconds: 290, active_duration_seconds: 240 }),
-  meta({ id: 't_7d21c0e6', phase: 'implement', status: 'done', title: '[implement] Add tenant index to kanban card query', parents: ['t_7d21c0e5'], pr: PR42, created_at: T(5800), started_at: T(5790), completed_at: T(5200), elapsed_seconds: 590, active_duration_seconds: 410 }),
+  meta({ id: 't_7d21c0e6', phase: 'implement', status: 'done', title: '[implement] Add workstream index to kanban card query', parents: ['t_7d21c0e5'], pr: PR42, created_at: T(5800), started_at: T(5790), completed_at: T(5200), elapsed_seconds: 590, active_duration_seconds: 410 }),
   meta({ id: 't_a1b2c3d4', phase: 'implement', status: 'review', runs: 2, title: '[implement] Enrich /cards metadata in metrics.py', parents: ['t_7d21c0e5', 't_7d21c0e6'], pr: PR42, created_at: T(5100), started_at: T(1200), completed_at: null, elapsed_seconds: 412, active_duration_seconds: 185, summary: 'Added additive card fields and updated unit tests.', last_outcome: 'review_requested' }),
   meta({ id: 't_a1b2c3e0', phase: 'verify-diff', status: 'running', runs: 2, last_outcome: 'failed', last_error: 'Run 1 exited: GitHub API 502 while fetching the PR diff.', title: '[verify-diff] Re-check PR #42 after rework', ...gpt, parents: ['t_a1b2c3d4'], pr: PR42, created_at: T(700), started_at: T(220), elapsed_seconds: 700, active_duration_seconds: 96 }),
   meta({ id: 't_a1b2c3e1', phase: 'verify-blackbox', status: 'todo', last_outcome: null, title: '[verify-blackbox] API contract run for /cards', model: null, provider: null, parents: ['t_a1b2c3d4'], created_at: T(700), started_at: null, elapsed_seconds: 0, active_duration_seconds: 0 }),
@@ -48,27 +48,27 @@ const CARDS: Card[] = [
   pillWs({ id: 't_39c1aa05', phase: 'verify-blackbox', status: 'done', verdict: 'pass', pr: PR39, title: '[verify-blackbox] Status pill acceptance run', created_at: T(86900), started_at: T(86880), completed_at: T(86100), elapsed_seconds: 780, active_duration_seconds: 640 }),
 ]
 
-// Multi-round fix loop (BB round 1 rejected, fix, BB round 2 passed) plus unsafe PR URLs and a null tenant.
+// Multi-round fix loop (BB round 1 rejected, fix, BB round 2 passed) plus unsafe PR URLs and a null workstream.
 const REC = 'tozes-factonio-recover'
 const RECOVERY: Card[] = [
-  card({ id: 't_r1', tenant: REC, phase: 'define', status: 'done', title: '[define] d', created_at: 100 }),
-  card({ id: 't_r2', tenant: REC, phase: 'implement', status: 'done', title: '[implement] i', pr: PR42, created_at: 200 }),
-  card({ id: 't_r3', tenant: REC, phase: 'verify-diff', status: 'done', verdict: 'pass', title: '[verify:diff] d', created_at: 300 }),
-  card({ id: 't_r4', tenant: REC, phase: 'verify-blackbox', status: 'done', verdict: 'reject', last_outcome: 'changes_requested', title: '[verify:blackbox] round 1', created_at: 300 }),
-  card({ id: 't_r5', tenant: REC, phase: 'implement', status: 'done', runs: 2, title: '[implement] fix round 1', created_at: 400 }),
-  card({ id: 't_r6', tenant: REC, phase: 'verify-blackbox', status: 'done', verdict: 'pass', title: '[verify:blackbox] round 2', created_at: 500 }),
-  card({ id: 't_u1', tenant: null, phase: 'other', status: 'triage', title: 'Loose card', pr: { repo: 'evil/x', number: 1, url: 'javascript:alert(1)' }, created_at: 600 }),
-  card({ id: 't_u2', tenant: null, phase: 'implement', status: 'running', title: '[implement] http pr', pr: { repo: 'evil/y', number: 2, url: 'http://example.com/pull/2' }, created_at: 650 }),
+  card({ id: 't_r1', workstream: REC, phase: 'define', status: 'done', title: '[define] d', created_at: 100 }),
+  card({ id: 't_r2', workstream: REC, phase: 'implement', status: 'done', title: '[implement] i', pr: PR42, created_at: 200 }),
+  card({ id: 't_r3', workstream: REC, phase: 'verify-diff', status: 'done', verdict: 'pass', title: '[verify:diff] d', created_at: 300 }),
+  card({ id: 't_r4', workstream: REC, phase: 'verify-blackbox', status: 'done', verdict: 'reject', last_outcome: 'changes_requested', title: '[verify:blackbox] round 1', created_at: 300 }),
+  card({ id: 't_r5', workstream: REC, phase: 'implement', status: 'done', runs: 2, title: '[implement] fix round 1', created_at: 400 }),
+  card({ id: 't_r6', workstream: REC, phase: 'verify-blackbox', status: 'done', verdict: 'pass', title: '[verify:blackbox] round 2', created_at: 500 }),
+  card({ id: 't_u1', workstream: null, phase: 'other', status: 'triage', title: 'Loose card', pr: { repo: 'evil/x', number: 1, url: 'javascript:alert(1)' }, created_at: 600 }),
+  card({ id: 't_u2', workstream: null, phase: 'implement', status: 'running', title: '[implement] http pr', pr: { repo: 'evil/y', number: 2, url: 'http://example.com/pull/2' }, created_at: 650 }),
 ]
 
 // Superseded phase cards: each pipeline stage resolves from its latest card.
 const SUP = 'tozes-factonio-sup-'
 const supRound = (t: string, latest: Card): Card[] => [
-  card({ id: `t_${t}1`, tenant: SUP + t, phase: 'define', status: 'done', title: '[define] d', created_at: 100 }),
-  card({ id: `t_${t}2`, tenant: SUP + t, phase: 'implement', status: 'done', title: '[implement] i', created_at: 200 }),
-  card({ id: `t_${t}3`, tenant: SUP + t, phase: 'verify-diff', status: 'done', verdict: 'pass', title: '[verify:diff] r1', created_at: 300 }),
-  card({ id: `t_${t}4`, tenant: SUP + t, phase: 'verify-blackbox', status: 'done', verdict: 'reject', last_outcome: 'changes_requested', title: '[verify:blackbox] r1', created_at: 300 }),
-  card({ id: `t_${t}5`, tenant: SUP + t, phase: 'verify-blackbox', title: '[verify:blackbox] r2', created_at: 500, ...latest }),
+  card({ id: `t_${t}1`, workstream: SUP + t, phase: 'define', status: 'done', title: '[define] d', created_at: 100 }),
+  card({ id: `t_${t}2`, workstream: SUP + t, phase: 'implement', status: 'done', title: '[implement] i', created_at: 200 }),
+  card({ id: `t_${t}3`, workstream: SUP + t, phase: 'verify-diff', status: 'done', verdict: 'pass', title: '[verify:diff] r1', created_at: 300 }),
+  card({ id: `t_${t}4`, workstream: SUP + t, phase: 'verify-blackbox', status: 'done', verdict: 'reject', last_outcome: 'changes_requested', title: '[verify:blackbox] r1', created_at: 300 }),
+  card({ id: `t_${t}5`, workstream: SUP + t, phase: 'verify-blackbox', title: '[verify:blackbox] r2', created_at: 500, ...latest }),
 ]
 const SUPERSEDED: Card[] = [
   ...supRound('rq', { status: 'todo', last_outcome: null }),
@@ -76,28 +76,28 @@ const SUPERSEDED: Card[] = [
   ...supRound('rp', { status: 'done', verdict: 'pass' }),
   ...supRound('rj', { status: 'done', verdict: 'reject', last_outcome: 'changes_requested' }),
   // Same created_at: the deterministic id tie-break (t_tie9 > t_tie1) picks the running card.
-  card({ id: 't_tie1', tenant: `${SUP}tie`, phase: 'verify-diff', status: 'done', verdict: 'reject', title: '[verify:diff] a', created_at: 700 }),
-  card({ id: 't_tie9', tenant: `${SUP}tie`, phase: 'verify-diff', status: 'running', title: '[verify:diff] b', created_at: 700 }),
-  card({ id: 't_ib1', tenant: `${SUP}ibr`, phase: 'implement', status: 'blocked', block_kind: 'needs_input', block_reason: 'q', title: '[implement] old', created_at: 200 }),
-  card({ id: 't_ib2', tenant: `${SUP}ibr`, phase: 'implement', status: 'running', title: '[implement] new', created_at: 400 }),
-  card({ id: 't_id1', tenant: `${SUP}ibd`, phase: 'implement', status: 'triage', title: '[implement] old', created_at: 200 }),
-  card({ id: 't_id2', tenant: `${SUP}ibd`, phase: 'implement', status: 'done', title: '[implement] new', created_at: 400 }),
-  card({ id: 't_ir1', tenant: `${SUP}irb`, phase: 'implement', status: 'done', title: '[implement] old', created_at: 200 }),
-  card({ id: 't_ir2', tenant: `${SUP}irb`, phase: 'implement', status: 'blocked', block_kind: 'capability', block_reason: 'no access', title: '[implement] new', created_at: 400 }),
+  card({ id: 't_tie1', workstream: `${SUP}tie`, phase: 'verify-diff', status: 'done', verdict: 'reject', title: '[verify:diff] a', created_at: 700 }),
+  card({ id: 't_tie9', workstream: `${SUP}tie`, phase: 'verify-diff', status: 'running', title: '[verify:diff] b', created_at: 700 }),
+  card({ id: 't_ib1', workstream: `${SUP}ibr`, phase: 'implement', status: 'blocked', block_kind: 'needs_input', block_reason: 'q', title: '[implement] old', created_at: 200 }),
+  card({ id: 't_ib2', workstream: `${SUP}ibr`, phase: 'implement', status: 'running', title: '[implement] new', created_at: 400 }),
+  card({ id: 't_id1', workstream: `${SUP}ibd`, phase: 'implement', status: 'triage', title: '[implement] old', created_at: 200 }),
+  card({ id: 't_id2', workstream: `${SUP}ibd`, phase: 'implement', status: 'done', title: '[implement] new', created_at: 400 }),
+  card({ id: 't_ir1', workstream: `${SUP}irb`, phase: 'implement', status: 'done', title: '[implement] old', created_at: 200 }),
+  card({ id: 't_ir2', workstream: `${SUP}irb`, phase: 'implement', status: 'blocked', block_kind: 'capability', block_reason: 'no access', title: '[implement] new', created_at: 400 }),
 ]
 
 // Duration fallback: active=0 is a valid value; only null / missing falls back to wall time.
 const DUR = 'tozes-factonio-dur'
 const missingActive = (): Card => {
-  const c = card({ id: 't_dm', tenant: DUR, phase: 'implement', status: 'running', title: '[implement] missing', created_at: 120, elapsed_seconds: 125 })
+  const c = card({ id: 't_dm', workstream: DUR, phase: 'implement', status: 'running', title: '[implement] missing', created_at: 120, elapsed_seconds: 125 })
   Reflect.deleteProperty(c, 'active_duration_seconds')
   return c
 }
 const DURATION: Card[] = [
-  card({ id: 't_dz', tenant: DUR, phase: 'implement', status: 'running', title: '[implement] zero', created_at: 100, active_duration_seconds: 0, elapsed_seconds: 3600 }),
-  card({ id: 't_dn', tenant: DUR, phase: 'implement', status: 'running', title: '[implement] null', created_at: 110, active_duration_seconds: null, elapsed_seconds: 3600 }),
+  card({ id: 't_dz', workstream: DUR, phase: 'implement', status: 'running', title: '[implement] zero', created_at: 100, active_duration_seconds: 0, elapsed_seconds: 3600 }),
+  card({ id: 't_dn', workstream: DUR, phase: 'implement', status: 'running', title: '[implement] null', created_at: 110, active_duration_seconds: null, elapsed_seconds: 3600 }),
   missingActive(),
-  card({ id: 't_dp', tenant: DUR, phase: 'implement', status: 'running', title: '[implement] positive', created_at: 130, active_duration_seconds: 65, elapsed_seconds: 3600 }),
+  card({ id: 't_dp', workstream: DUR, phase: 'implement', status: 'running', title: '[implement] positive', created_at: 130, active_duration_seconds: 65, elapsed_seconds: 3600 }),
 ]
 
 // --- readers ------------------------------------------------------------------------------------
@@ -140,7 +140,7 @@ function sectionsOf(tree: unknown) {
   return findAll(tree, n => n.type === 'section').map(h => ({
     label: prop(h.node, 'aria-label'),
     state: prop(h.node, 'data-state'),
-    tenant: prop(h.node, 'data-tenant'),
+    workstream: prop(h.node, 'data-workstream'),
     expanded: find(h.node, byAttr('data-action', 'toggle-ws'))?.node.props['aria-expanded'],
     frame: frameOf(h.node),
     units: unitsOf(h.node),
@@ -152,7 +152,7 @@ function sectionsOf(tree: unknown) {
   }))
 }
 type Section = ReturnType<typeof sectionsOf>[number]
-const sectionOf = (tree: unknown, tenant: string): Section => must(sectionsOf(tree).find(s => s.tenant === tenant), `section ${tenant}`)
+const sectionOf = (tree: unknown, workstream: string): Section => must(sectionsOf(tree).find(s => s.workstream === workstream), `section ${workstream}`)
 
 function pillsOf(node: unknown) {
   return Object.fromEntries(findAll(node, byCls('fc-sb-pill')).map(h => [String(prop(h.node, 'data-value')), {
@@ -193,7 +193,7 @@ function emptyOf(tree: unknown) {
 }
 
 const art = (tree: unknown, id: string): HostNode => get(tree, n => n.type === 'article' && n.props['data-id'] === id, `card ${id}`)
-const section = (tree: unknown, tenant: string): HostNode => get(tree, n => n.type === 'section' && n.props['data-tenant'] === tenant, `section ${tenant}`)
+const section = (tree: unknown, workstream: string): HostNode => get(tree, n => n.type === 'section' && n.props['data-workstream'] === workstream, `section ${workstream}`)
 const drawerFields = (a: HostNode) => Object.fromEntries(findAll(get(a, n => n.type === 'dl'), n => n.type === 'dd').map(h => [String(prop(h.node, 'data-field')), normText(h.node)]))
 const calloutsOf = (a: HostNode) => findAll(a, byCls('fc-sb-callout')).map(c => ({ tone: prop(c.node, 'data-tone'), kind: prop(c.node, 'data-kind'), role: prop(c.node, 'role'), text: normText(c.node) }))
 const buttonLabels = (tree: unknown) => findAll(tree, n => n.type === 'button').map(h => text(h.node).trim())
@@ -254,7 +254,7 @@ async function enabledRests(m: Mounted): Promise<string[]> {
 /** Run every cards and trail query function, disabled ones included. */
 async function forcedRests(m: Mounted): Promise<string[]> {
   m.rests.length = 0
-  for (const q of env.queries.filter(x => x.key[1] === 'workstreams' || x.key[1] === 'tenant-cards' || x.key[1] === 'trail')) await q.fn({ queryKey: q.key, signal })
+  for (const q of env.queries.filter(x => x.key[1] === 'workstreams' || x.key[1] === 'workstream-cards' || x.key[1] === 'trail')) await q.fn({ queryKey: q.key, signal })
   return m.rests.map(r => r.path)
 }
 
@@ -455,10 +455,10 @@ describe('session scope', () => {
 // --- header & filters -----------------------------------------------------------------------------
 
 const ALL_PILL = { n: '3', pressed: 'true', hot: null, dot: false, label: 'All' }
-const tenantsOf = (tree: unknown) => sectionsOf(tree).map(s => s.tenant)
+const workstreamsOf = (tree: unknown) => sectionsOf(tree).map(s => s.workstream)
 
 describe('summary-mode pane (GET /workstreams)', () => {
-  const ws = (tenant: string, state: string) => ({ tenant, state, kind: 'feature', card_count: 70, units: [], framing: { define: 'done', design: null } })
+  const ws = (workstream: string, state: string) => ({ workstream, state, mode: 'feature', card_count: 70, units: [], framing: { define: 'done', design: null } })
   const mountSummaries = (workstreams: unknown[], counts: Record<string, unknown>, status = 'all') => {
     env.queryData = { workstreams: ok({ workstreams, counts }), trail: ok({ decisions: [] }) }
     return mountPane({ storage: makeStorage({ 'sidebar.status': status }), focused: 'sess_9c41e2' }).render()
@@ -468,9 +468,34 @@ describe('summary-mode pane (GET /workstreams)', () => {
     const tree = mountSummaries(done, { unresolved_attention: 2, total_cards: 140 }, 'open')
     expect([pillOf(tree, 'all').n, pillOf(tree, 'open').n, pillOf(tree, 'open').dot]).toEqual(['2', '0', true])
     expect(emptyOf(tree)).toEqual({ title: 'No active workstreams', text: 'No active workstreams Every workstream in this scope is complete (140 cards). Show all', cta: 'Show all' })
-    expect(tenantsOf(mountSummaries(done, {}))).toEqual([SIDEBAR, META])
+    expect(workstreamsOf(mountSummaries(done, {}))).toEqual([SIDEBAR, META])
     const none = mountSummaries([], { unresolved_attention: 4 })
     expect([emptyOf(none)?.title, pillOf(none, 'open').dot]).toEqual(['No Factonio cards yet', false])
+  })
+  test('pre-rename summary rows (tenant, kind) still render; a present canonical workstream or mode wins', () => {
+    const legacy = { tenant: META, state: 'active', kind: 'perf', card_count: 2, units: [], framing: { define: 'done', design: null } }
+    const both = { ...ws(SIDEBAR, 'active'), tenant: 'ignored', kind: 'bug' }
+    const tree = mountSummaries([legacy, both], {})
+    expect(findAll(tree, n => n.type === 'section').map(h => [prop(h.node, 'data-workstream'), prop(h.node, 'data-mode') ?? null])).toEqual([[META, 'perf'], [SIDEBAR, null]])
+  })
+  test('a summary row with a non-string canonical workstream is dropped, never read as its tenant', () => {
+    const row = (o: Record<string, unknown>) => ({ state: 'active', card_count: 1, units: [], framing: { define: 'done', design: null }, repo: 'owner/name', ...o })
+    const tree = mountSummaries([row({ workstream: 7, tenant: 'acme' }), row({ workstream: null, tenant: 'acme' }), row({ tenant: 'acme' })], {})
+    expect(workstreamsOf(tree)).toEqual(['acme'])
+  })
+})
+
+describe('malformed canonical workstream cards (GET /cards)', () => {
+  test('a non-string workstream reads as ungrouped without crashing; a tenant-only card still groups under its tenant', () => {
+    const repoPr = { repo: 'owner/name', number: 1, url: 'https://github.com/owner/name/pull/1' }
+    const rows = [
+      card({ id: 'c1', workstream: 7, tenant: 'acme', status: 'running', phase: 'implement', title: '[implement] a', pr: repoPr, created_at: 100 }),
+      card({ id: 'c2', tenant: 'acme', status: 'running', phase: 'implement', title: '[implement] b', pr: repoPr, created_at: 200 }),
+    ]
+    let tree: unknown = null
+    expect(() => { tree = mountCards(cardsOk(rows), { focused: 'sess_9c41e2' }).render() }).not.toThrow()
+    // c1 alone would never form an ungrouped section if it fell back to `acme`, or a `7` one if kept raw.
+    expect(workstreamsOf(tree).sort()).toEqual(['', 'acme'])
   })
 })
 
@@ -499,17 +524,17 @@ describe('header and All / Active filters', () => {
     fire(pillHit(m.render(), 'open'))
     let tree = m.render()
     expect(pillOf(tree, 'open')).toEqual({ n: '2', pressed: 'true', hot: 'true', dot: true, label: 'Active' })
-    expect(sectionsOf(tree).map(s => ({ tenant: s.tenant, units: s.units.map(u => u.key) }))).toEqual([
-      { tenant: SIDEBAR, units: ['pr:tozes/factonio#44'] }, { tenant: META, units: ['pr:tozes/factonio#42'] },
+    expect(sectionsOf(tree).map(s => ({ workstream: s.workstream, units: s.units.map(u => u.key) }))).toEqual([
+      { workstream: SIDEBAR, units: ['pr:tozes/factonio#44'] }, { workstream: META, units: ['pr:tozes/factonio#42'] },
     ])
     expect(sets).toEqual([['sidebar.status', 'open']])
     m = mountPane({ storage, focused: 'sess_9c41e2' })
     tree = m.render()
     expect(pillOf(tree, 'open').pressed).toBe('true')
-    expect(tenantsOf(tree)).toEqual([SIDEBAR, META])
+    expect(workstreamsOf(tree)).toEqual([SIDEBAR, META])
     fire(pillHit(tree, 'all'))
     tree = m.render()
-    expect(tenantsOf(tree)).toEqual([SIDEBAR, META, PILL])
+    expect(workstreamsOf(tree)).toEqual([SIDEBAR, META, PILL])
     expect(storage.data['sidebar.status']).toBe('all')
   })
 
@@ -521,12 +546,12 @@ describe('header and All / Active filters', () => {
 
   test('the Active hot dot follows counts.unresolved_attention over the local count, both ways', () => {
     expect(pillOf(mountCards(cardsOk(CARDS, { counts: { unresolved_attention: 0 } })).render(), 'open')).toMatchObject({ hot: null, dot: false })
-    const done = CARDS.filter(c => c['tenant'] === PILL)
+    const done = CARDS.filter(c => c['workstream'] === PILL)
     expect(pillOf(mountCards(cardsOk(done, { counts: { unresolved_attention: 4 } })).render(), 'open')).toMatchObject({ n: '0', hot: 'true', dot: true })
   })
 
   test('Active with every workstream complete shows a filter-mismatch empty state with Show all', () => {
-    const m = mountCards(cardsOk(CARDS.filter(c => c['tenant'] === PILL)), { storage: makeStorage({ 'sidebar.status': 'open' }) })
+    const m = mountCards(cardsOk(CARDS.filter(c => c['workstream'] === PILL)), { storage: makeStorage({ 'sidebar.status': 'open' }) })
     let tree = m.render()
     const empty = must(emptyOf(tree), 'empty state')
     expect([empty.title, empty.cta]).toEqual(['No active workstreams', 'Show all'])
@@ -715,7 +740,7 @@ describe('workstreams and delivery units', () => {
     const read = () => {
       const m = mountCards(cardsOk(SUPERSEDED))
       const tree = expandDisclosures(m, m.render())
-      return Object.fromEntries(sectionsOf(tree).map(s => [String(s.tenant).slice(SUP.length), { state: s.state, units: s.units.map(u => ({ state: u.state, flow: String(u.flow) })) }]))
+      return Object.fromEntries(sectionsOf(tree).map(s => [String(s.workstream).slice(SUP.length), { state: s.state, units: s.units.map(u => ({ state: u.state, flow: String(u.flow) })) }]))
     }
     const flowOf = (sup: ReturnType<typeof read>, ws: string, i: number) => must(sup[ws]?.units[i], `${ws} unit ${i}`).flow
 
@@ -931,20 +956,20 @@ const PUBT = 'omnim-ai-factonio-local-publish'
 const DEST = 'omnim-ai-factonio-design-review'
 const LT = { repo: 'omnim-ai/factonio', branch: 'feat/x', base_branch: 'main', head_sha: SHA, source: 'metadata', pr_title: 'Add X', pr_body: 'Body' }
 const CP_CARDS: Card[] = [
-  card({ id: 't_pimpl', tenant: PUBT, phase: 'implement', status: 'done', title: '[implement] Control-plane desktop UI', local_target: { ...LT, pr_title: 'feat(desktop): control-plane actions', pr_body: 'Verified locally.' }, created_at: 100 }),
-  card({ id: 't_pvd', tenant: PUBT, phase: 'verify-diff', status: 'done', verdict: 'pass', local_target: { ...LT }, panel_id: 'vp_9a1', panel_vendor: 'openai', created_at: 110 }),
-  card({ id: 't_pvb', tenant: PUBT, phase: 'verify-blackbox', status: 'done', verdict: 'pass', local_target: { ...LT }, panel_id: 'vp_9a1', panel_vendor: 'google', created_at: 111 }),
-  card({ id: 't_dsd', tenant: DEST, phase: 'define', status: 'done', title: '[define] Spec', created_at: 150 }),
-  card({ id: 't_dsg', tenant: DEST, phase: 'design', status: 'done', title: '[design] Decision History redesign', created_at: 200 }),
-  card({ id: 't_ac1', tenant: DEST, phase: 'design', status: 'done', title: '[design] Candidate', created_at: 160, arena_id: 'ar_7f2c9a10', arena_role: 'candidate', arena_slot: 'c1-anthropic', arena_vendor: 'anthropic', arena_target: 'design' }),
+  card({ id: 't_pimpl', workstream: PUBT, phase: 'implement', status: 'done', title: '[implement] Control-plane desktop UI', local_target: { ...LT, pr_title: 'feat(desktop): control-plane actions', pr_body: 'Verified locally.' }, created_at: 100 }),
+  card({ id: 't_pvd', workstream: PUBT, phase: 'verify-diff', status: 'done', verdict: 'pass', local_target: { ...LT }, panel_id: 'vp_9a1', panel_vendor: 'openai', created_at: 110 }),
+  card({ id: 't_pvb', workstream: PUBT, phase: 'verify-blackbox', status: 'done', verdict: 'pass', local_target: { ...LT }, panel_id: 'vp_9a1', panel_vendor: 'google', created_at: 111 }),
+  card({ id: 't_dsd', workstream: DEST, phase: 'define', status: 'done', title: '[define] Spec', created_at: 150 }),
+  card({ id: 't_dsg', workstream: DEST, phase: 'design', status: 'done', title: '[design] Decision History redesign', created_at: 200 }),
+  card({ id: 't_ac1', workstream: DEST, phase: 'design', status: 'done', title: '[design] Candidate', created_at: 160, arena_id: 'ar_7f2c9a10', arena_role: 'candidate', arena_slot: 'c1-anthropic', arena_vendor: 'anthropic', arena_target: 'design' }),
 ]
 const ARENAS = [{
-  arena_id: 'ar_7f2c9a10', tenant: DEST, repo: 'omnim-ai/factonio', target: 'design', title: 'Decision History', status: 'judging', created_at: 100,
+  arena_id: 'ar_7f2c9a10', workstream: DEST, repo: 'omnim-ai/factonio', target: 'design', title: 'Decision History', status: 'judging', created_at: 100,
   candidates: [{ slot: 'c1-anthropic', vendor: 'anthropic', model: 'm', task_id: 't_ac1', status: 'done', artifact_ready: true }],
   judge: { task_id: 't_j', status: 'running', vendor: 'google', model: 'g', cross_vendor: true }, ready_for_synthesis: false, synthesized: false, canonical_artifact_exists: false, advisories: [],
 }]
 const CONSENSUS = {
-  id: 'd_vpc_vp_9a1_pass', ts: '2026-11-25T17:00:00.000000Z', tenant: PUBT, repo_slug: 'omnim-ai-factonio', supersedes_id: null, superseded_by: [], is_superseded: false,
+  id: 'd_vpc_vp_9a1_pass', ts: '2026-11-25T17:00:00.000000Z', workstream: PUBT, repo_slug: 'omnim-ai-factonio', supersedes_id: null, superseded_by: [], is_superseded: false,
   phase: 'verify', actor: 'orchestrator', decision: 'verify_panel_consensus', why: 'panel', result: 'pass', evidence: { panel_id: 'vp_9a1', has_disagreement: false, disagreement_summary: null },
 }
 
@@ -963,7 +988,7 @@ function bodyItem(n: HostNode): string {
 }
 const bodyItemsOf = (node: HostNode): string[] =>
   findAll(node, n => n.type === 'article' || BODY_ITEMS.includes(String(n.props['className'] ?? '').split(' ')[0] ?? '')).map(h => bodyItem(h.node))
-const wsBody = (tree: unknown, tenant: string): HostNode => get(section(tree, tenant), byCls('fc-sb-ws-body'))
+const wsBody = (tree: unknown, workstream: string): HostNode => get(section(tree, workstream), byCls('fc-sb-ws-body'))
 
 describe('control-plane strips in the pane', () => {
   test('a completed human-turn workstream spotlights only the actionable card', () => {

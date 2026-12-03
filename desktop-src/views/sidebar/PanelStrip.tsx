@@ -7,7 +7,7 @@ import { PrLink, VendorChip } from '../../components/PrLink'
 import { SummaryText } from '../../components/SummaryText'
 import type { ActionState } from '../../api/queries'
 import { domSafe } from '../../pure/barrier'
-import { TENANT_SLUG_RE } from '../../pure/constants'
+import { WORKSTREAM_SLUG_RE } from '../../pure/constants'
 import { PANEL_TONE, isCompactPanel, mixedPhases, panelSummary } from '../../pure/panels'
 import type { computeWorkstreamPanels } from '../../pure/panels'
 import { calloutKindLabel, verdictLabel } from '../../pure/sidebar'
@@ -100,7 +100,7 @@ function InlinePanelFoot({ ctx, panel: p, label, summary, plain, unitPr, action,
 export interface PanelStripProps {
   ctx: PluginContext
   panel: StripPanel
-  tenant: string
+  workstream: string
   showQuote?: boolean
   inline?: boolean
   unitPr?: UnitPrRef | null
@@ -108,13 +108,13 @@ export interface PanelStripProps {
   summary?: AttentionLine | null
 }
 
-export function PanelStrip({ ctx, panel: p, tenant, showQuote = true, inline = false, unitPr = null, summary: served }: PanelStripProps) {
+export function PanelStrip({ ctx, panel: p, workstream, showQuote = true, inline = false, unitPr = null, summary: served }: PanelStripProps) {
   const summary = currentPanelSummary(p, served)
   const queryClient = useQueryClient()
   const [action, run] = useAction()
   const reeval = () => run(async () => {
     const body: Record<string, string> = { panel_id: p.id }
-    if (typeof tenant === 'string' && TENANT_SLUG_RE.test(tenant)) body.tenant = tenant
+    if (typeof workstream === 'string' && WORKSTREAM_SLUG_RE.test(workstream)) body.workstream = workstream
     const res = await ctx.rest<unknown>('/panels/evaluate', { method: 'POST', body })
     invalidateKeys(queryClient, [['factonio', 'cards'], ['factonio', 'trail']])
     return res

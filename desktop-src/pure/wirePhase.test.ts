@@ -60,7 +60,7 @@ describe('normalizeWirePhase', () => {
 })
 
 describe('Decision Trail: mixed-era rows', () => {
-  const F = (o: Partial<TrailFilters> = {}): TrailFilters => ({ repo: '', tenant: '', phase: '', showSup: true, preset: 'all', q: '', ...o })
+  const F = (o: Partial<TrailFilters> = {}): TrailFilters => ({ repo: '', workstream: '', phase: '', showSup: true, preset: 'all', q: '', ...o })
   const rows = ['implement', 'build', 'verify-diff', 'verify-code', 'verify-blackbox', 'verify-behavior', 'verify', 'define', 'design']
     .map((phase, i) => ({ id: `d${i}`, phase, decision: 'spawn', ts: '2026-11-01T00:00:00Z' }) as TrailDecision)
   const pass = trailFilterPredicate(new Set(), null)
@@ -108,13 +108,13 @@ describe('Build / Code Check / Behavior Check cards: mixed-era parity', () => {
   const SHA = 'a'.repeat(40)
   const TARGET: LocalTarget = { branch: 'feat/x', base_branch: 'main', head_sha: SHA, repo: 'acme/api' }
   const unit = [
-    C({ id: 'i1', phase: 'implement', status: 'done', created_at: 2, pr: PR, title: '[build] Add thing', tenant: 'ws' }),
-    C({ id: 'vd', phase: 'verify-diff', status: 'done', verdict: 'reject', created_at: 3, parents: ['i1'], pr: PR, tenant: 'ws' }),
-    C({ id: 'vb', phase: 'verify-blackbox', status: 'done', verdict: 'pass', created_at: 4, parents: ['i1'], pr: PR, tenant: 'ws' }),
-    C({ id: 'i2', phase: 'implement', status: 'done', created_at: 5, pr: PR, parents: ['vd'], tenant: 'ws' }),
-    C({ id: 'vd2', phase: 'verify-diff', status: 'running', created_at: 6, parents: ['i2'], pr: PR, tenant: 'ws' })
+    C({ id: 'i1', phase: 'implement', status: 'done', created_at: 2, pr: PR, title: '[build] Add thing', workstream: 'ws' }),
+    C({ id: 'vd', phase: 'verify-diff', status: 'done', verdict: 'reject', created_at: 3, parents: ['i1'], pr: PR, workstream: 'ws' }),
+    C({ id: 'vb', phase: 'verify-blackbox', status: 'done', verdict: 'pass', created_at: 4, parents: ['i1'], pr: PR, workstream: 'ws' }),
+    C({ id: 'i2', phase: 'implement', status: 'done', created_at: 5, pr: PR, parents: ['vd'], workstream: 'ws' }),
+    C({ id: 'vd2', phase: 'verify-diff', status: 'running', created_at: 6, parents: ['i2'], pr: PR, workstream: 'ws' })
   ]
-  const ws = [C({ id: 'def', phase: 'define', status: 'done', created_at: 1, tenant: 'ws' }), ...unit]
+  const ws = [C({ id: 'def', phase: 'define', status: 'done', created_at: 1, workstream: 'ws' }), ...unit]
   const local = [
     C({ id: 'li', phase: 'implement', status: 'done', created_at: 1, local_target: TARGET }),
     C({ id: 'ld', phase: 'verify-diff', status: 'done', verdict: 'pass', created_at: 2, local_target: TARGET }),
@@ -123,7 +123,7 @@ describe('Build / Code Check / Behavior Check cards: mixed-era parity', () => {
   const panels: PublishPanel[] = []
   // A passing receipt recorded after the first Build (created_at 2s) but before the Retry (5s).
   const GATE = { target_mode: 'pr', pr_number: 7, status: 'pass', harness_present: true, mechanical_checks: 'pass', gate_loosening: false, ts: '1970-01-01T00:00:03Z' }
-  const byTenant = new Map([['ws', ws]])
+  const byWorkstream = new Map([['ws', ws]])
   const snapshot = (cards: Card[], lcards: Card[]) => folded({
     rounds: computeUnitRounds(cards.slice(1)),
     flow: computeUnitFlow({ kind: 'pr', publishReady: false, cards: cards.slice(1) }, panels, false, 3),
@@ -137,7 +137,7 @@ describe('Build / Code Check / Behavior Check cards: mixed-era parity', () => {
   })
   test('fixtures exercise every legacy phase', () => {
     expect(new Set([...ws, ...local].map(c => c.phase))).toEqual(new Set(['define', 'implement', 'verify-diff', 'verify-blackbox']))
-    expect(byTenant.get('ws')).toHaveLength(6)
+    expect(byWorkstream.get('ws')).toHaveLength(6)
     expect(publishEligibility(local[0], local, panels).eligible).toBe(true)
     expect(publishEligibility(canonical(local[1]!), local, panels)).toEqual({ eligible: false, reason: 'verify-card' })
     expect(resolveUnitMechanicalVerification({ kind: 'pr', number: 7, cards: ws }, [GATE])).toBeNull()

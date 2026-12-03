@@ -107,7 +107,7 @@ var TRAIL_PHASE_OPTGROUPS = [["Delivery", TRAIL_PHASE_GROUPS[0]], ["Factory", TR
 var SIGNAL_PRESETS = [["key", "Key Decisions"], ["attention", "Flagged"], ["all", "All"]];
 var DECISION_PRESETS = ["approve_design", "request_design_revision", "override_gate", "accept_risk", "start_workstream"];
 var EVIDENCE_MAX_BYTES = 16 * 1024;
-var TENANT_SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+var WORKSTREAM_SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 var DH_PAGE = 60;
 var DH_MAX_LIMIT = 1000;
 var SHA_SHORT = 12;
@@ -121,7 +121,7 @@ var PHASE_RANK = { define: 0, design: 1, build: 2, "verify-code": 3, "verify-beh
 var WS_RANK = { attention: 0, active: 1, completed: 2 };
 var REJECT_VERDICTS = new Set(["reject", "fail", "block", "changes_requested"]);
 var STATUS_FILTERS = ["all", "active", "attention", "done"];
-var WORKSTREAM_KINDS = new Set(["feature", "bug", "quick", "refactor", "perf", "investigate"]);
+var WORKSTREAM_MODES = new Set(["feature", "bug", "quick", "refactor", "perf", "investigate"]);
 var BADGED_MODES = new Set(["refactor", "perf", "investigate"]);
 var MODE_GLYPH = { perf: "trend", refactor: "retry", investigate: "eye" };
 var MODE_TITLE = {
@@ -147,6 +147,15 @@ function withCanonicalKey(r, key, legacy) {
   delete out[legacy];
   if (Object.hasOwn(r, key) || Object.hasOwn(r, legacy))
     out[key] = canonicalField(r, key, legacy);
+  return out;
+}
+var needsCanonicalWorkstream = (r) => isPlainRecord(r) && (Object.hasOwn(r, "tenant") || Object.hasOwn(r, "workstream") && typeof r["workstream"] !== "string");
+function canonicalWorkstreamRow(r) {
+  if (!needsCanonicalWorkstream(r))
+    return r;
+  const out = withCanonicalKey(r, "workstream", "tenant");
+  if (typeof out["workstream"] !== "string")
+    out["workstream"] = null;
   return out;
 }
 var arrayOr = (v) => Array.isArray(v) ? v : [];
@@ -253,6 +262,206 @@ ${ask ? `> ${ask.trim().replace(/\s*\n\s*/g, " ")}
 My answer: `;
 }
 
+// desktop-src/pure/formatters.ts
+function auxModelRoute(phase) {
+  return `/settings?tab=config:model&aux=factonio_${phase}`;
+}
+function normalizeWirePhase(phase) {
+  const s = typeof phase === "string" ? phase : "";
+  return Object.hasOwn(WIRE_PHASE_ALIASES, s) ? WIRE_PHASE_ALIASES[s] : s;
+}
+function phaseDisplayLabel(phase) {
+  const s = normalizeWirePhase(phase);
+  return Object.hasOwn(PHASE_DISPLAY, s) ? PHASE_DISPLAY[s] : s;
+}
+var DEFAULT_AUX_MODEL_ROUTE = auxModelRoute("define");
+var canonicalParam = (params, key, legacy) => (params.has(key) ? params.get(key) : params.get(legacy)) || null;
+function resolvePageTab(tabParam, workstreamParam) {
+  const t = typeof tabParam === "string" ? tabParam.trim().toLowerCase() : "";
+  if (PAGE_TABS.includes(t))
+    return t;
+  return typeof workstreamParam === "string" && workstreamParam.trim() ? "decisions" : "overview";
+}
+function formatPhaseModelLabel(info) {
+  const i = info || {};
+  return i.provider && i.model ? `${i.provider}/${i.model}` : i.model || "(profile default)";
+}
+var LEGACY_AUX_SLOT = { build: "auxiliary.factonio_implement" };
+function isStandardModelSource(phase, source) {
+  const s = typeof source === "string" ? source.trim() : "";
+  return !s || s === "unset" || s === "off" || s.startsWith("profile:") || s === `auxiliary.factonio_${phase}` || s === LEGACY_AUX_SLOT[phase];
+}
+function hasCustomModelSource(models) {
+  const map = recordOr(models);
+  return PHASE_ORDER.some((phase) => !isStandardModelSource(phase, fieldOf(map[phase], "source")));
+}
+function panelMemberVendorPill(entry, duplicateVendors) {
+  const vendor = entry?.vendor ? String(entry.vendor) : "";
+  if (!vendor)
+    return { text: "unknown", warn: true };
+  if ((Array.isArray(duplicateVendors) ? duplicateVendors : []).includes(vendor))
+    return { text: `${vendor} · dup`, warn: true };
+  const label = String(entry?.label ?? "").toLowerCase();
+  if (label.startsWith(`${vendor.toLowerCase()}/`))
+    return null;
+  return { text: vendor, warn: false };
+}
+function fmtDur(seconds) {
+  if (seconds == null || Number.isNaN(seconds))
+    return "—";
+  const s = Math.round(seconds);
+  if (s < 60)
+    return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60)
+    return `${m}m ${s % 60}s`;
+  return `${Math.floor(m / 60)}h ${m % 60}m`;
+}
+function fmtPct(ratio) {
+  if (ratio == null || Number.isNaN(ratio))
+    return "—";
+  return `${Math.round(ratio * 100)}%`;
+}
+var plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+function trailMs(ts) {
+  const ms = Date.parse(String(ts || "").replace(/(\.\d{3})\d+/, "$1"));
+  return Number.isNaN(ms) ? null : ms;
+}
+function fmtTrailClock(ts) {
+  const ms = trailMs(ts);
+  return ms == null ? "—" : new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
+}
+function fmtAgo(ts, now = Date.now()) {
+  const ms = trailMs(ts);
+  if (ms == null)
+    return "";
+  const m = Math.round((now - ms) / 60000);
+  if (m < 1)
+    return "just now";
+  if (m < 60)
+    return `${m}m ago`;
+  if (m < 1440)
+    return `${Math.floor(m / 60)}h ${m % 60}m ago`;
+  return `${Math.floor(m / 1440)}d ago`;
+}
+function fmtIdle(seconds) {
+  const s = Math.max(0, Math.round(Number(seconds) || 0));
+  if (s < 60)
+    return `${s}s`;
+  if (s < 3600)
+    return `${Math.round(s / 60)}m`;
+  return `${Math.floor(s / 3600)}h ${Math.round(s % 3600 / 60)}m`;
+}
+var low = (v) => String(v ?? "").trim().toLowerCase();
+var utf8Bytes = (s) => typeof TextEncoder === "function" ? new TextEncoder().encode(String(s)).length : unescape(encodeURIComponent(String(s))).length;
+var pad2 = (n) => String(n).padStart(2, "0");
+function dayKeyOfMs(ms) {
+  const t = new Date(ms);
+  return `${t.getFullYear()}-${pad2(t.getMonth() + 1)}-${pad2(t.getDate())}`;
+}
+var shortSha = (s) => String(s || "").slice(0, SHA_SHORT);
+var fmtKiB = (n) => `${(Math.max(0, Number(n) || 0) / 1024).toFixed(1)} KiB`;
+var SPARK = { W: 240, H: 56, PX: 4, PT: 6, PB: 6 };
+var finiteOrNull = (v) => typeof v === "number" && Number.isFinite(v) ? v : null;
+function sparkX(i, n) {
+  return n === 1 ? SPARK.W / 2 : SPARK.PX + i * (SPARK.W - 2 * SPARK.PX) / (n - 1);
+}
+function sparkY(v, lo, hi) {
+  return SPARK.PT + (1 - (v - lo) / (hi - lo || 1)) * (SPARK.H - SPARK.PT - SPARK.PB);
+}
+function sparkPoints(values, lo, hi) {
+  const n = values.length;
+  return values.map((raw, i) => {
+    const v = finiteOrNull(raw);
+    return v == null ? null : [Number(sparkX(i, n).toFixed(1)), Number(sparkY(v, lo, hi).toFixed(1))];
+  });
+}
+function sparkPath(points) {
+  let d = "";
+  let pen = false;
+  for (const p of points) {
+    if (!p) {
+      pen = false;
+      continue;
+    }
+    d += `${d ? " " : ""}${pen ? "L" : "M"}${p[0]},${p[1]}`;
+    pen = true;
+  }
+  return d;
+}
+var fmtCount = (v) => finiteOrNull(v) == null ? "—" : String(v);
+var fmtShortDate = (ts) => {
+  const ms = trailMs(ts);
+  return ms == null ? "—" : new Date(ms).toLocaleDateString([], { month: "short", day: "numeric" });
+};
+var ptsDelta = (d) => `${Math.round(Math.abs(d) * 100)} pts`;
+var passDomain = (vals) => vals.some((v) => v != null && v < 0.6) ? [0, 1] : [0.6, 1];
+var maxOf = (vals) => Math.max(0, ...vals.filter((v) => v != null));
+function fmtTime(ts) {
+  if (!ts)
+    return "—";
+  return new Date(ts * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+}
+function verdictTone(v) {
+  const s = String(v || "").toLowerCase();
+  if (!s)
+    return null;
+  if (REJECT_VERDICTS.has(s))
+    return "reject";
+  if (s === "pass")
+    return "pass";
+  if (s === "inconclusive")
+    return "warn";
+  return null;
+}
+function groupBy(list, key) {
+  const m = new Map;
+  for (const x of list) {
+    const k = key(x);
+    let bucket = m.get(k);
+    if (!bucket) {
+      bucket = [];
+      m.set(k, bucket);
+    }
+    bucket.push(x);
+  }
+  return m;
+}
+function wsName(workstream, repos) {
+  if (!workstream)
+    return { repo: null, slug: "Ungrouped" };
+  for (const r of repos) {
+    const [owner, name] = String(r).split("/");
+    if (!owner || !name)
+      continue;
+    const p = `${owner}-${name}-`;
+    if (workstream.startsWith(p) && workstream.length > p.length)
+      return { repo: name, slug: workstream.slice(p.length) };
+  }
+  return { repo: null, slug: workstream };
+}
+var countOrNull = (v) => typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : null;
+var attentionCount = (c) => countOrNull(c.unresolved_attention) ?? (countOrNull(c.blocked) ?? 0) + (countOrNull(c.triage) ?? 0);
+var statusPillDot = (running, attention) => attention ? "red" : running ? "green" : "muted";
+function statusPillSummary(counts) {
+  const c = counts && typeof counts === "object" ? counts : {};
+  const running = countOrNull(c.running) ?? 0;
+  const attention = attentionCount(c);
+  const label = running || attention ? `Factonio ${running} run · ${attention} attn` : "Factonio idle";
+  return { running, attention, dot: statusPillDot(running, attention), label };
+}
+var STATUS_PILL_TITLE = "Show Factonio sidebar";
+var statusFailureText = (error) => error?.status ? `GET /status returned ${error.status}` : "GET /status could not be reached";
+function statusPillView(data, isError, error) {
+  const s = statusPillSummary(data?.counts);
+  if (!isError)
+    return { dot: s.dot, label: s.label, title: STATUS_PILL_TITLE, state: "ok" };
+  const why = statusFailureText(error);
+  if (data == null)
+    return { dot: "amber", label: "Factonio unavailable", title: `Factonio status unavailable: ${why}. ${STATUS_PILL_TITLE}`, state: "error" };
+  return { dot: s.attention ? "red" : "amber", label: `${s.label} · stale`, title: `Couldn’t refresh Factonio status: ${why}; showing the last known counts. ${STATUS_PILL_TITLE}`, state: "stale" };
+}
+
 // desktop-src/api/runtime.ts
 import { useEffect, useMemo, useRef, useState } from "react";
 import { EmptyState, PALETTE_AREA, PANES_AREA, ROUTES_AREA, SIDEBAR_NAV_AREA, STATUSBAR_AREAS, TRANSCRIPT_DIRECTIVE_AREA, host, useQuery, useQueryClient, useValue } from "@hermes/plugin-sdk";
@@ -269,12 +478,12 @@ var prefersReducedMotion = () => {
     return false;
   }
 };
-function routeQueryParam(name) {
+function routeQueryParam(name, legacy = name) {
   try {
     const loc = globalThis.location;
     const hash = String(loc?.hash || "");
     const q = hash.includes("?") ? hash.slice(hash.indexOf("?") + 1) : String(loc?.search || "").replace(/^\?/, "");
-    return new URLSearchParams(q).get(name) || null;
+    return canonicalParam(new URLSearchParams(q), name, legacy);
   } catch {
     return null;
   }
@@ -1581,209 +1790,10 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 .fc-sb-raw-dl { margin: 5px 0 0; padding: 6px 8px; border-radius: 5px; background: var(--ui-row-hover-background); display: flex; flex-direction: column; gap: 6px; }
 .fc-sb-raw-dl > dt { font-size: 10px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--ui-text-tertiary); }
 .fc-sb-raw-dl > dd { margin: 1px 0 0; font-family: var(--dt-font-mono); font-size: 10.5px; line-height: 1.4; color: var(--ui-text-secondary); overflow-wrap: anywhere; white-space: pre-wrap; }
-.fc-chip[data-ev="tenant"][data-human-name="true"] { font-family: var(--dt-font-sans); color: var(--ui-text-primary); max-width: 280px; }
+.fc-chip[data-ev="workstream"][data-human-name="true"] { font-family: var(--dt-font-sans); color: var(--ui-text-primary); max-width: 280px; }
 .fc-chip[data-human-name="true"] > .fc-chip-k { flex: none; }
 .fc-chip-t { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 `;
-
-// desktop-src/pure/formatters.ts
-function auxModelRoute(phase) {
-  return `/settings?tab=config:model&aux=factonio_${phase}`;
-}
-function normalizeWirePhase(phase) {
-  const s = typeof phase === "string" ? phase : "";
-  return Object.hasOwn(WIRE_PHASE_ALIASES, s) ? WIRE_PHASE_ALIASES[s] : s;
-}
-function phaseDisplayLabel(phase) {
-  const s = normalizeWirePhase(phase);
-  return Object.hasOwn(PHASE_DISPLAY, s) ? PHASE_DISPLAY[s] : s;
-}
-var DEFAULT_AUX_MODEL_ROUTE = auxModelRoute("define");
-function resolvePageTab(tabParam, tenantParam) {
-  const t = typeof tabParam === "string" ? tabParam.trim().toLowerCase() : "";
-  if (PAGE_TABS.includes(t))
-    return t;
-  return typeof tenantParam === "string" && tenantParam.trim() ? "decisions" : "overview";
-}
-function formatPhaseModelLabel(info) {
-  const i = info || {};
-  return i.provider && i.model ? `${i.provider}/${i.model}` : i.model || "(profile default)";
-}
-var LEGACY_AUX_SLOT = { build: "auxiliary.factonio_implement" };
-function isStandardModelSource(phase, source) {
-  const s = typeof source === "string" ? source.trim() : "";
-  return !s || s === "unset" || s === "off" || s.startsWith("profile:") || s === `auxiliary.factonio_${phase}` || s === LEGACY_AUX_SLOT[phase];
-}
-function hasCustomModelSource(models) {
-  const map = recordOr(models);
-  return PHASE_ORDER.some((phase) => !isStandardModelSource(phase, fieldOf(map[phase], "source")));
-}
-function panelMemberVendorPill(entry, duplicateVendors) {
-  const vendor = entry?.vendor ? String(entry.vendor) : "";
-  if (!vendor)
-    return { text: "unknown", warn: true };
-  if ((Array.isArray(duplicateVendors) ? duplicateVendors : []).includes(vendor))
-    return { text: `${vendor} · dup`, warn: true };
-  const label = String(entry?.label ?? "").toLowerCase();
-  if (label.startsWith(`${vendor.toLowerCase()}/`))
-    return null;
-  return { text: vendor, warn: false };
-}
-function fmtDur(seconds) {
-  if (seconds == null || Number.isNaN(seconds))
-    return "—";
-  const s = Math.round(seconds);
-  if (s < 60)
-    return `${s}s`;
-  const m = Math.floor(s / 60);
-  if (m < 60)
-    return `${m}m ${s % 60}s`;
-  return `${Math.floor(m / 60)}h ${m % 60}m`;
-}
-function fmtPct(ratio) {
-  if (ratio == null || Number.isNaN(ratio))
-    return "—";
-  return `${Math.round(ratio * 100)}%`;
-}
-var plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
-function trailMs(ts) {
-  const ms = Date.parse(String(ts || "").replace(/(\.\d{3})\d+/, "$1"));
-  return Number.isNaN(ms) ? null : ms;
-}
-function fmtTrailClock(ts) {
-  const ms = trailMs(ts);
-  return ms == null ? "—" : new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: false });
-}
-function fmtAgo(ts, now = Date.now()) {
-  const ms = trailMs(ts);
-  if (ms == null)
-    return "";
-  const m = Math.round((now - ms) / 60000);
-  if (m < 1)
-    return "just now";
-  if (m < 60)
-    return `${m}m ago`;
-  if (m < 1440)
-    return `${Math.floor(m / 60)}h ${m % 60}m ago`;
-  return `${Math.floor(m / 1440)}d ago`;
-}
-function fmtIdle(seconds) {
-  const s = Math.max(0, Math.round(Number(seconds) || 0));
-  if (s < 60)
-    return `${s}s`;
-  if (s < 3600)
-    return `${Math.round(s / 60)}m`;
-  return `${Math.floor(s / 3600)}h ${Math.round(s % 3600 / 60)}m`;
-}
-var low = (v) => String(v ?? "").trim().toLowerCase();
-var utf8Bytes = (s) => typeof TextEncoder === "function" ? new TextEncoder().encode(String(s)).length : unescape(encodeURIComponent(String(s))).length;
-var pad2 = (n) => String(n).padStart(2, "0");
-function dayKeyOfMs(ms) {
-  const t = new Date(ms);
-  return `${t.getFullYear()}-${pad2(t.getMonth() + 1)}-${pad2(t.getDate())}`;
-}
-var shortSha = (s) => String(s || "").slice(0, SHA_SHORT);
-var fmtKiB = (n) => `${(Math.max(0, Number(n) || 0) / 1024).toFixed(1)} KiB`;
-var SPARK = { W: 240, H: 56, PX: 4, PT: 6, PB: 6 };
-var finiteOrNull = (v) => typeof v === "number" && Number.isFinite(v) ? v : null;
-function sparkX(i, n) {
-  return n === 1 ? SPARK.W / 2 : SPARK.PX + i * (SPARK.W - 2 * SPARK.PX) / (n - 1);
-}
-function sparkY(v, lo, hi) {
-  return SPARK.PT + (1 - (v - lo) / (hi - lo || 1)) * (SPARK.H - SPARK.PT - SPARK.PB);
-}
-function sparkPoints(values, lo, hi) {
-  const n = values.length;
-  return values.map((raw, i) => {
-    const v = finiteOrNull(raw);
-    return v == null ? null : [Number(sparkX(i, n).toFixed(1)), Number(sparkY(v, lo, hi).toFixed(1))];
-  });
-}
-function sparkPath(points) {
-  let d = "";
-  let pen = false;
-  for (const p of points) {
-    if (!p) {
-      pen = false;
-      continue;
-    }
-    d += `${d ? " " : ""}${pen ? "L" : "M"}${p[0]},${p[1]}`;
-    pen = true;
-  }
-  return d;
-}
-var fmtCount = (v) => finiteOrNull(v) == null ? "—" : String(v);
-var fmtShortDate = (ts) => {
-  const ms = trailMs(ts);
-  return ms == null ? "—" : new Date(ms).toLocaleDateString([], { month: "short", day: "numeric" });
-};
-var ptsDelta = (d) => `${Math.round(Math.abs(d) * 100)} pts`;
-var passDomain = (vals) => vals.some((v) => v != null && v < 0.6) ? [0, 1] : [0.6, 1];
-var maxOf = (vals) => Math.max(0, ...vals.filter((v) => v != null));
-function fmtTime(ts) {
-  if (!ts)
-    return "—";
-  return new Date(ts * 1000).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
-}
-function verdictTone(v) {
-  const s = String(v || "").toLowerCase();
-  if (!s)
-    return null;
-  if (REJECT_VERDICTS.has(s))
-    return "reject";
-  if (s === "pass")
-    return "pass";
-  if (s === "inconclusive")
-    return "warn";
-  return null;
-}
-function groupBy(list, key) {
-  const m = new Map;
-  for (const x of list) {
-    const k = key(x);
-    let bucket = m.get(k);
-    if (!bucket) {
-      bucket = [];
-      m.set(k, bucket);
-    }
-    bucket.push(x);
-  }
-  return m;
-}
-function wsName(tenant, repos) {
-  if (!tenant)
-    return { repo: null, slug: "Ungrouped" };
-  for (const r of repos) {
-    const [owner, name] = String(r).split("/");
-    if (!owner || !name)
-      continue;
-    const p = `${owner}-${name}-`;
-    if (tenant.startsWith(p) && tenant.length > p.length)
-      return { repo: name, slug: tenant.slice(p.length) };
-  }
-  return { repo: null, slug: tenant };
-}
-var countOrNull = (v) => typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : null;
-var attentionCount = (c) => countOrNull(c.unresolved_attention) ?? (countOrNull(c.blocked) ?? 0) + (countOrNull(c.triage) ?? 0);
-var statusPillDot = (running, attention) => attention ? "red" : running ? "green" : "muted";
-function statusPillSummary(counts) {
-  const c = counts && typeof counts === "object" ? counts : {};
-  const running = countOrNull(c.running) ?? 0;
-  const attention = attentionCount(c);
-  const label = running || attention ? `Factonio ${running} run · ${attention} attn` : "Factonio idle";
-  return { running, attention, dot: statusPillDot(running, attention), label };
-}
-var STATUS_PILL_TITLE = "Show Factonio sidebar";
-var statusFailureText = (error) => error?.status ? `GET /status returned ${error.status}` : "GET /status could not be reached";
-function statusPillView(data, isError, error) {
-  const s = statusPillSummary(data?.counts);
-  if (!isError)
-    return { dot: s.dot, label: s.label, title: STATUS_PILL_TITLE, state: "ok" };
-  const why = statusFailureText(error);
-  if (data == null)
-    return { dot: "amber", label: "Factonio unavailable", title: `Factonio status unavailable: ${why}. ${STATUS_PILL_TITLE}`, state: "error" };
-  return { dot: s.attention ? "red" : "amber", label: `${s.label} · stale`, title: `Couldn’t refresh Factonio status: ${why}; showing the last known counts. ${STATUS_PILL_TITLE}`, state: "stale" };
-}
 
 // desktop-src/pure/cards.ts
 var posInt = (n) => typeof n === "number" && Number.isInteger(n) && n > 0;
@@ -1839,21 +1849,21 @@ function hasLiveChecks(workstreams) {
   }
   return false;
 }
-var NO_LIVE_DETAIL = { session: null, tenants: new Set };
-function nextLiveDetail(prev, session, tenant, live) {
+var NO_LIVE_DETAIL = { session: null, expanded: new Set };
+function nextLiveDetail(prev, session, workstream, live) {
   const same = Object.is(prev.session, session);
   if (!same && !live)
     return prev;
-  if (same && prev.tenants.has(tenant) === live)
+  if (same && prev.expanded.has(workstream) === live)
     return prev;
-  const tenants = new Set(same ? prev.tenants : []);
+  const expanded = new Set(same ? prev.expanded : []);
   if (live)
-    tenants.add(tenant);
+    expanded.add(workstream);
   else
-    tenants.delete(tenant);
-  return { session, tenants };
+    expanded.delete(workstream);
+  return { session, expanded };
 }
-var liveDetailActive = (d, session) => Object.is(d.session, session) && d.tenants.size > 0;
+var liveDetailActive = (d, session) => Object.is(d.session, session) && d.expanded.size > 0;
 var NO_TIMER = new Set(["queued", "skipped"]);
 function checkTimer(t, state, nowMs, timeoutS = null) {
   if (NO_TIMER.has(state))
@@ -2759,9 +2769,14 @@ function humanDecision(code) {
   return (s.charAt(0).toUpperCase() + s.slice(1)).replace(/\b(pr|Pr)\b/g, "PR");
 }
 var isDecisionRow = (d) => !!d && typeof d === "object" && typeof fieldOf(d, "id") === "string" && fieldOf(d, "id") !== "";
+var canonicalDecision = (d) => canonicalWorkstreamRow(d);
+function trailWorkstreamCounts(summary) {
+  const counts = canonicalField(summary, "by_workstream", "by_tenant");
+  return isPlainRecord(counts) ? counts : {};
+}
 function trailDecisions(data) {
   const decisions = fieldOf(data, "decisions");
-  const list = Array.isArray(decisions) ? decisions.filter(isDecisionRow) : [];
+  const list = Array.isArray(decisions) ? decisions.filter(isDecisionRow).map(canonicalDecision) : [];
   return list.map((d, i) => [d, i]).sort((a, b) => (trailMs(b[0].ts) ?? 0) - (trailMs(a[0].ts) ?? 0) || a[1] - b[1]).map((x) => x[0]);
 }
 function trailGithubRepo(slug, ghBySlug) {
@@ -2787,10 +2802,13 @@ function startWorkstreamPills(d, ctx) {
   if (d?.decision !== "start_workstream")
     return;
   const { e, used } = ctx;
+  used.add("mode");
   used.add("kind");
   used.add("read_only");
-  if (evHas(e, "kind") && typeof e.kind === "string")
-    addPill(ctx, "kind", { label: "mode", text: shortEvidence(e.kind), tone: "info" });
+  const key = Object.hasOwn(e, "mode") ? "mode" : "kind";
+  const mode = e[key];
+  if (evHas(e, key) && typeof mode === "string")
+    addPill(ctx, key, { label: "mode", text: shortEvidence(mode), tone: "info" });
   if (e.read_only === true)
     addPill(ctx, "read_only", { text: "read-only", tone: "warn" });
 }
@@ -2977,10 +2995,16 @@ function mechanicalVerifyPills(e, gh) {
     out.push({ key: "head_sha", text: e.head_sha.slice(0, 7), title: "Commit" });
   return out;
 }
+function startWorkstreamModeSelected(d, e) {
+  if (d?.decision !== "start_workstream" || !Object.hasOwn(e, "mode"))
+    return e;
+  const { kind: _legacy, ...rest } = e;
+  return rest;
+}
 function evidencePills(d, gh) {
   if (isMechanicalVerifyDecision(d?.decision))
     return mechanicalVerifyPills(safeEvidence(withCanonicalKey(decisionEvidence(d), "mechanical_checks", "local_layer_a")), gh);
-  const e = safeEvidence(decisionEvidence(d));
+  const e = safeEvidence(startWorkstreamModeSelected(d, decisionEvidence(d)));
   const out = [];
   deliveryPills(e, gh, out);
   signalPills(e, out);
@@ -2989,8 +3013,8 @@ function evidencePills(d, gh) {
   otherEvidencePills(e, used, out);
   return out;
 }
-function trailWsLabel(tenant, ghRepos) {
-  return wsName(tenant, ghRepos).slug;
+function trailWsLabel(workstream, ghRepos) {
+  return wsName(workstream, ghRepos).slug;
 }
 function isRoutineDecision(d) {
   return !!d && ROUTINE_DECISIONS.has(low(d.decision)) && low(d.actor) !== "human" && !d.supersedes_id && low(d.phase) !== "escape" && low(d.phase) !== "retro" && !ROUTINE_KEEP_RESULTS.has(low(d.result));
@@ -3024,7 +3048,7 @@ function decisionMatchesQuery(d, q) {
   } catch {
     ev = "";
   }
-  const fields = [d.decision, humanDecision(d.decision), d.why, d.result, d.card_id, d.tenant, d.repo_slug, d.id, d.phase, phaseDisplayLabel(d.phase), d.actor, ev];
+  const fields = [d.decision, humanDecision(d.decision), d.why, d.result, d.card_id, d.workstream, d.repo_slug, d.id, d.phase, phaseDisplayLabel(d.phase), d.actor, ev];
   return fields.some((v) => typeof v === "string" && !mentionsHoldout(v) && v.toLowerCase().includes(needle));
 }
 function trailDayKey(ts) {
@@ -3182,10 +3206,10 @@ function summarizeTrailAudit(data, error) {
   const inspected = typeof data.inspected === "number" && Number.isSafeInteger(data.inspected) && data.inspected >= 0 ? data.inspected : null;
   return { available: true, clean: findings.length === 0, findings, counts, inspected, ids: new Set(byId.keys()), byId };
 }
-function trailPath({ tenant, limit = TRAIL_LIMIT, signal, q } = {}) {
+function trailPath({ workstream, limit = TRAIL_LIMIT, signal, q } = {}) {
   const parts = [];
-  if (tenant)
-    parts.push(`tenant=${encodeURIComponent(tenant)}`);
+  if (workstream)
+    parts.push(`workstream=${encodeURIComponent(workstream)}`);
   parts.push(`limit=${limit}`);
   if (signal && signal !== "all")
     parts.push(`signal=${encodeURIComponent(signal)}`);
@@ -3219,8 +3243,8 @@ function decisionCodeError(decision) {
     return "Use a short code without spaces, e.g. override_gate.";
   return null;
 }
-function tenantSlugError(tenant) {
-  return tenant && (!TENANT_SLUG_RE.test(tenant) || tenant.includes("..")) ? "Workstream must be a tenant slug (letters, digits, . _ -)." : null;
+function workstreamSlugError(workstream) {
+  return workstream && (!WORKSTREAM_SLUG_RE.test(workstream) || workstream.includes("..")) ? "Workstream must be a tenant slug (letters, digits, . _ -)." : null;
 }
 function evidenceJsonError(ev) {
   if (!ev)
@@ -3250,22 +3274,22 @@ function validateDecisionDraft(f) {
     errors.why = "Explain why; a future reader needs it.";
   if (!isHumanDecisionPhase(v.phase))
     errors.phase = "Choose a phase.";
-  const tenantErr = tenantSlugError(String(v.tenant ?? "").trim());
-  if (tenantErr)
-    errors.tenant = tenantErr;
+  const workstreamErr = workstreamSlugError(String(v.workstream ?? "").trim());
+  if (workstreamErr)
+    errors.workstream = workstreamErr;
   const evidenceErr = evidenceJsonError(String(v.evidence ?? "").trim());
   if (evidenceErr)
     errors.evidence = evidenceErr;
   return errors;
 }
-var OPTIONAL_BODY_FIELDS = [["result", "result"], ["repo", "repo"], ["tenant", "workstream"], ["card_id", "card_id"]];
+var OPTIONAL_BODY_FIELDS = ["result", "repo", "workstream", "card_id"];
 function humanDecisionBody(f, target, idempotencyKey) {
   const v = f || {};
   const body = { decision: String(v.decision).trim(), phase: v.phase, why: String(v.why).trim(), confirmed: true };
-  for (const [from, to] of OPTIONAL_BODY_FIELDS) {
-    const s = String(v[from] ?? "").trim();
+  for (const k of OPTIONAL_BODY_FIELDS) {
+    const s = String(v[k] ?? "").trim();
     if (s)
-      body[to] = s;
+      body[k] = s;
   }
   if (target?.id)
     body.supersedes_id = String(target.id);
@@ -3290,26 +3314,26 @@ function classifyDecisionLookupError(err) {
     return "error";
   return DECISION_NOT_FOUND_RE.test(e.detail) ? "not_found" : "fallback";
 }
-function decisionDraftFor(target, tenant) {
+function decisionDraftFor(target, workstream) {
   if (!target)
-    return { phase: "gate", decision: "", why: "", result: "", repo: "", tenant: tenant || "", card_id: "", evidence: "", confirm: false };
+    return { phase: "gate", decision: "", why: "", result: "", repo: "", workstream: workstream || "", card_id: "", evidence: "", confirm: false };
   return {
     phase: isHumanDecisionPhase(normalizeWirePhase(target.phase)) ? normalizeWirePhase(target.phase) : "gate",
     decision: `override_${String(target.decision || "decision").replace(/^override_/, "")}`,
     why: "",
     result: "",
     repo: barrierStr(target.repo_slug) || "",
-    tenant: barrierStr(target.tenant) || "",
+    workstream: barrierStr(target.workstream) || "",
     card_id: barrierStr(target.card_id) || "",
     evidence: "",
     confirm: false
   };
 }
-var OPTIONAL_DECISION_FIELDS = ["result", "repo", "tenant", "card_id", "evidence"];
+var OPTIONAL_DECISION_FIELDS = ["result", "repo", "workstream", "card_id", "evidence"];
 var presetMatches = (d, preset, superseded, auditIds) => preset === "all" ? true : preset === "key" ? !isRoutineDecision(d) : isAttentionDecision({ ...d, is_superseded: superseded }, auditIds);
 function trailFilterPredicate(supersededIds, auditIds) {
   const isSup = (d) => supersededIds.has(d.id);
-  return (d, f) => (!f.repo || d.repo_slug === f.repo) && (!f.tenant || d.tenant === f.tenant) && (!f.phase || normalizeWirePhase(d.phase) === normalizeWirePhase(f.phase)) && (f.showSup || !isSup(d)) && presetMatches(d, f.preset, isSup(d), auditIds) && decisionMatchesQuery(d, f.q);
+  return (d, f) => (!f.repo || d.repo_slug === f.repo) && (!f.workstream || d.workstream === f.workstream) && (!f.phase || normalizeWirePhase(d.phase) === normalizeWirePhase(f.phase)) && (f.showSup || !isSup(d)) && presetMatches(d, f.preset, isSup(d), auditIds) && decisionMatchesQuery(d, f.q);
 }
 var APPROVE_DESIGN_CODES = new Set(["approve_design", "design_approved"]);
 var REVISE_DESIGN_CODES = new Set(["request_design_revision", "design_revision_requested"]);
@@ -3405,9 +3429,9 @@ function sidebarTrail(query, queryClient) {
   const isError = !!query?.isError;
   const retry = () => retryQuery(query, queryClient, TRAIL_QUERY_KEY);
   if (data == null)
-    return { status: isError ? "error" : "loading", byTenant: new Map, byCard: new Map, retry };
+    return { status: isError ? "error" : "loading", byWorkstream: new Map, byCard: new Map, retry };
   const all = trailDecisions(data);
-  return { status: "ready", stale: isError, byTenant: groupBy(all, (d) => d.tenant || ""), byCard: groupBy(all.filter((d) => d.card_id), (d) => d.card_id ?? ""), retry };
+  return { status: "ready", stale: isError, byWorkstream: groupBy(all, (d) => d.workstream || ""), byCard: groupBy(all.filter((d) => d.card_id), (d) => d.card_id ?? ""), retry };
 }
 var ARCHIVE_INVALIDATE = [["factonio", "workstreams"], ["factonio", "cards"], ["factonio", "trail"], ["factonio", "status"]];
 
@@ -4057,33 +4081,34 @@ function panelSummary(p, total) {
     return `Pass · ${p.decided} of ${total} lanes agree`;
   return `${p.consensus[0].toUpperCase()}${p.consensus.slice(1)} · ${p.decided} of ${total} lanes`;
 }
-var isWsKind = (k) => typeof k === "string" && WORKSTREAM_KINDS.has(k);
+var isWsMode = (m) => typeof m === "string" && WORKSTREAM_MODES.has(m);
 var newestFirst = (a, b) => (b.created_at || 0) - (a.created_at || 0) || String(b.id || "").localeCompare(String(a.id || ""));
 function apiModeSource(t, workstreams) {
   const ws = t && isPlainRecord(workstreams) ? workstreams[t] : null;
   if (!ws || typeof ws !== "object")
     return null;
-  const kind = fieldOf(ws, "kind");
-  if (!isWsKind(kind))
+  const mode = canonicalField(ws, "mode", "kind");
+  if (!isWsMode(mode))
     return null;
-  return { kind, readOnly: fieldOf(ws, "read_only") === true, reportPath: fieldOf(ws, "report_path"), reportExists: fieldOf(ws, "report_exists") === true };
+  return { mode, readOnly: fieldOf(ws, "read_only") === true, reportPath: fieldOf(ws, "report_path"), reportExists: fieldOf(ws, "report_exists") === true };
 }
+var cardMode = (c) => canonicalField(c, "workstream_mode", "workstream_kind");
 function cardModeSource(wsCards) {
-  const card = (Array.isArray(wsCards) ? wsCards : []).filter((c) => !!c && isWsKind(c.workstream_kind)).sort(newestFirst)[0];
-  return card ? { kind: card.workstream_kind ?? null, readOnly: false, reportPath: null, reportExists: false } : null;
+  const card = (Array.isArray(wsCards) ? wsCards : []).filter((c) => !!c && isWsMode(cardMode(c))).sort(newestFirst)[0];
+  return card ? { mode: String(cardMode(card)), readOnly: false, reportPath: null, reportExists: false } : null;
 }
-var isStartRow = (d, t) => !!d && d.decision === "start_workstream" && (!t || !d.tenant || d.tenant === t) && !!d.evidence && isWsKind(d.evidence.kind);
+var evidenceMode = (d) => canonicalField(d.evidence, "mode", "kind");
+var isStartRow = (d, t) => !!d && d.decision === "start_workstream" && (!t || !d.workstream || d.workstream === t) && isWsMode(evidenceMode(d));
 function trailModeSource(trailRows, t) {
   const row = (Array.isArray(trailRows) ? trailRows : []).filter((d) => isStartRow(d, t)).sort(byTrailTsDesc)[0];
-  const ev = row?.evidence;
-  return ev ? { kind: String(ev.kind), readOnly: ev.read_only === true, reportPath: null, reportExists: false } : null;
+  return row ? { mode: String(evidenceMode(row)), readOnly: fieldOf(row.evidence, "read_only") === true, reportPath: null, reportExists: false } : null;
 }
-var NO_MODE = { kind: null, readOnly: false, reportPath: null, reportExists: false };
-function workstreamMode(tenant, workstreams, wsCards, trailRows) {
-  const t = String(tenant || "");
+var NO_MODE = { mode: null, readOnly: false, reportPath: null, reportExists: false };
+function workstreamMode(workstream, workstreams, wsCards, trailRows) {
+  const t = String(workstream || "");
   const src = apiModeSource(t, workstreams) ?? cardModeSource(wsCards) ?? trailModeSource(trailRows, t) ?? NO_MODE;
-  const investigate = src.kind === "investigate";
-  return { kind: src.kind, readOnly: src.readOnly || investigate, reportName: investigate ? safeBasename(src.reportPath) : null, reportExists: investigate && src.reportExists };
+  const investigate = src.mode === "investigate";
+  return { mode: src.mode, readOnly: src.readOnly || investigate, reportName: investigate ? safeBasename(src.reportPath) : null, reportExists: investigate && src.reportExists };
 }
 var ARENA_STATUS = {
   candidates_in_progress: { label: "in progress", tone: "info" },
@@ -4133,7 +4158,7 @@ var arenaJudge = (j) => isArenaObj(j) ? arenaJudgeOf(j) : null;
 function apiArena(a, t) {
   return {
     arena_id: String(a.arena_id),
-    tenant: t,
+    workstream: t,
     title: arenaStr(a.title),
     target: arenaStr(a.target),
     status: arenaStr(a.status),
@@ -4149,7 +4174,7 @@ function legacyArena(id, cards, t) {
   const judgeCard = ordered.filter((c) => c.arena_role === "judge").sort(newestFirst)[0];
   return {
     arena_id: id,
-    tenant: t,
+    workstream: t,
     title: null,
     target: arenaStr(ordered.find((c) => arenaStr(c.arena_target))?.arena_target),
     status: null,
@@ -4161,12 +4186,12 @@ function legacyArena(id, cards, t) {
   };
 }
 var isArenaTagged = (c) => !!c && !!arenaStr(c.arena_id) && (c.arena_role === "candidate" || c.arena_role === "judge");
-function computeWorkstreamArenas(tenant, wsCards, apiArenas) {
-  const t = String(tenant || "");
+function computeWorkstreamArenas(workstream, wsCards, apiArenas) {
+  const t = String(workstream || "");
   if (!t)
     return [];
   if (Array.isArray(apiArenas)) {
-    return arrayOr(apiArenas).filter((a) => isArenaObj(a) && a.tenant === t && !!arenaStr(a.arena_id)).map((a) => apiArena(a, t));
+    return arrayOr(apiArenas).filter((a) => isArenaObj(a) && canonicalField(a, "workstream", "tenant") === t && !!arenaStr(a.arena_id)).map((a) => apiArena(a, t));
   }
   const tagged = (Array.isArray(wsCards) ? wsCards : []).filter(isArenaTagged);
   const out = [...groupBy(tagged, (c) => String(c.arena_id))].map(([id, cards]) => legacyArena(id, cards, t));
@@ -6650,11 +6675,11 @@ var isDecisionPreset = (code) => typeof code === "string" && DECISION_PRESETS.in
 var isRiskyDecision = (code) => typeof code === "string" && (code.trim().startsWith("override_") || code.trim() === "accept_risk");
 var trimmed = (v) => typeof v === "string" ? v.trim() : "";
 function decisionAttribution(form) {
-  const scope = [trimmed(form.repo), trimmed(form.tenant)].filter(Boolean).join(" / ");
+  const scope = [trimmed(form.repo), trimmed(form.workstream)].filter(Boolean).join(" / ");
   return `Logging as human · ${scope || "no repository or workstream"}`;
 }
-function logDecisionDraft(target, tenant) {
-  const draft = decisionDraftFor(target, tenant);
+function logDecisionDraft(target, workstream) {
+  const draft = decisionDraftFor(target, workstream);
   const keep = !!target && HUMAN_DECISION_PHASES.includes(normalizeWirePhase(target.phase));
   return { ...draft, phase: keep ? draft.phase : "" };
 }
@@ -6669,25 +6694,25 @@ function formatDecisionCountMeta({ shown, routineHidden, supersededHidden } = {}
 }
 var sendable = (v) => barrierStr(v) ?? "";
 var facetParam = (key, v) => sendable(v) ? [`${key}=${encodeURIComponent(sendable(v))}`] : [];
-function trailFilterPath({ tenant, repo, phase, limit, signal, q } = {}) {
-  const base = trailPath({ tenant: sendable(tenant), limit, signal, q: sendable(q) });
+function trailFilterPath({ workstream, repo, phase, limit, signal, q } = {}) {
+  const base = trailPath({ workstream: sendable(workstream), limit, signal, q: sendable(q) });
   return [base, ...facetParam("repo", repo), ...facetParam("phase", phase)].join("&");
 }
 var orBlank = (v) => v || "";
-function planFilter({ scoped, tenant, repo, phase, q }) {
-  return { tenant: orBlank(tenant) || orBlank(scoped), repo: orBlank(repo), phase: orBlank(phase), q: orBlank(q) };
+function planFilter({ scoped, workstream, repo, phase, q }) {
+  return { workstream: orBlank(workstream) || orBlank(scoped), repo: orBlank(repo), phase: orBlank(phase), q: orBlank(q) };
 }
 function trailQueryPlan(input = {}) {
   const { scoped, limit = TRAIL_LIMIT } = input;
   const signal = orBlank(input.preset) || "all";
   const filter = planFilter(input);
-  const signalOn = signal !== "all" || [filter.repo, filter.phase, filter.q].some(Boolean) || filter.tenant !== orBlank(scoped);
+  const signalOn = signal !== "all" || [filter.repo, filter.phase, filter.q].some(Boolean) || filter.workstream !== orBlank(scoped);
   return {
-    basePath: trailPath({ tenant: scoped, limit }),
+    basePath: trailPath({ workstream: scoped, limit }),
     signalOn,
     signalPath: trailFilterPath({ ...filter, limit, signal }),
     signalKey: [signal, ...Object.entries(filter).flatMap(([k, v]) => v ? [k, v] : [])],
-    auditPath: scoped ? `/trail/audit?tenant=${encodeURIComponent(scoped)}` : "/trail/audit"
+    auditPath: scoped ? `/trail/audit?workstream=${encodeURIComponent(scoped)}` : "/trail/audit"
   };
 }
 function mergeDecisionPages(pages) {
@@ -6708,7 +6733,7 @@ var INSPECTOR_META = [
   ["actor", "Actor"],
   ["card_id", "Card ID"],
   ["repo_slug", "Repository"],
-  ["tenant", "Workstream"],
+  ["workstream", "Workstream"],
   ["ts", "Timestamp"],
   ["supersedes_id", "Supersedes"]
 ];
@@ -6809,8 +6834,8 @@ function addPublishText(body, target, form) {
     body.base_branch = target.base_branch;
 }
 function addPublishScope(body, card) {
-  if (typeof card?.tenant === "string" && TENANT_SLUG_RE.test(card.tenant))
-    body.tenant = card.tenant;
+  if (typeof card?.workstream === "string" && WORKSTREAM_SLUG_RE.test(card.workstream))
+    body.workstream = card.workstream;
   if (typeof card?.id === "string" && card.id)
     body.card_id = card.id;
 }
@@ -7459,25 +7484,25 @@ function matchPhase(c, f) {
     return p === "verify-code" || p === "verify-behavior";
   return p === normalizeWirePhase(f);
 }
-function scopedBucket(c, byTenant, workstreams, trailByTenant) {
-  const t = c.tenant || "";
-  return statusBucket(c, byTenant.get(t) || [], recordOr(workstreams)[t], trailByTenant?.get(t));
+function scopedBucket(c, byWorkstream, workstreams, trailByWorkstream) {
+  const t = c.workstream || "";
+  return statusBucket(c, byWorkstream.get(t) || [], recordOr(workstreams)[t], trailByWorkstream?.get(t));
 }
-function statusCounts(scoped, byTenant, workstreams, trailByTenant) {
+function statusCounts(scoped, byWorkstream, workstreams, trailByWorkstream) {
   const n = { all: scoped.length, active: 0, attention: 0, done: 0 };
   for (const c of scoped)
-    n[scopedBucket(c, byTenant, workstreams, trailByTenant)]++;
+    n[scopedBucket(c, byWorkstream, workstreams, trailByWorkstream)]++;
   return n;
 }
-function filterCards(scoped, byTenant, status, phase) {
-  return scoped.filter((c) => matchStatus(c, status, byTenant.get(c.tenant || "") || []) && matchPhase(c, phase));
+function filterCards(scoped, byWorkstream, status, phase) {
+  return scoped.filter((c) => matchStatus(c, status, byWorkstream.get(c.workstream || "") || []) && matchPhase(c, phase));
 }
-function groupWorkstreams(byTenant, visible, repos, states) {
-  const vis = groupBy(visible, (c) => c.tenant || "");
+function groupWorkstreams(byWorkstream, visible, repos, states) {
+  const vis = groupBy(visible, (c) => c.workstream || "");
   const latest = (cs) => Math.max(0, ...cs.map((c) => c.started_at || c.created_at || 0));
   return [...vis].map(([t, cards]) => {
-    const wsCards = byTenant.get(t) || [];
-    return { tenant: t, wsCards, visible: cards, state: states?.get(t) ?? wsState(wsCards), name: wsName(t, repos) };
+    const wsCards = byWorkstream.get(t) || [];
+    return { workstream: t, wsCards, visible: cards, state: states?.get(t) ?? wsState(wsCards), name: wsName(t, repos) };
   }).sort((a, b) => WS_RANK[a.state] - WS_RANK[b.state] || latest(b.wsCards) - latest(a.wsCards));
 }
 function sortCards(list, wsCards) {
@@ -7593,14 +7618,14 @@ function idleCards(cards) {
 function canArchiveWorkstream(ws) {
   if (!ws || typeof ws !== "object")
     return false;
-  const tenant = fieldOf(ws, "tenant");
-  if (typeof tenant !== "string" || !TENANT_SLUG_RE.test(tenant))
+  const workstream = fieldOf(ws, "workstream");
+  if (typeof workstream !== "string" || !WORKSTREAM_SLUG_RE.test(workstream))
     return false;
   if (Number(fieldOf(ws, "running")) > 0)
     return false;
   return idleCards(fieldOf(ws, "wsCards"));
 }
-var archiveWorkstreamPath = (tenant) => `/workstreams/${encodeURIComponent(tenant)}/archive`;
+var archiveWorkstreamPath = (workstream) => `/workstreams/${encodeURIComponent(workstream)}/archive`;
 function archiveErrorText(err) {
   if (!err?.status)
     return "Network error. Try again.";
@@ -7660,8 +7685,8 @@ function formatSlotModelLabel(phase, info) {
     return { text: SUMMARY_OFF_LABEL, off: true };
   return { text: formatPhaseModelLabel(i), off: false };
 }
-function workstreamDisplayName(workstreams, tenant) {
-  return servedLine(fieldOf(own(workstreams, tenant), "display_name"), MAX_NAME_CHARS);
+function workstreamDisplayName(workstreams, workstream) {
+  return servedLine(fieldOf(own(workstreams, workstream), "display_name"), MAX_NAME_CHARS);
 }
 var token = (v) => typeof v === "string" && v.trim() && !NOT_A_TOKEN.test(v.trim()) ? v.trim() : null;
 function rootBuild(cards) {
@@ -7792,8 +7817,8 @@ function collapsedWorkstreamAttentionSubtitle(p) {
 function workstreamNamesOf(...payloads) {
   return Object.assign({}, ...payloads.map((p) => fieldOf(p, "workstream_names")).filter(isPlainRecord));
 }
-function trailWorkstreamLabel(tenant, names, fallback) {
-  return tenant && servedLine(own(names, tenant), MAX_NAME_CHARS) || fallback;
+function trailWorkstreamLabel(workstream, names, fallback) {
+  return workstream && servedLine(own(names, workstream), MAX_NAME_CHARS) || fallback;
 }
 function matchesTrailQueryWithNames(d, q, names) {
   if (matchesTrailQuery(d, q))
@@ -7801,7 +7826,7 @@ function matchesTrailQueryWithNames(d, q, names) {
   const needle = String(q ?? "").trim().toLowerCase();
   if (!d || mentionsHoldout(needle) || [d.decision, d.why, d.result].some(renderedMentionsHoldout))
     return false;
-  const name = trailWorkstreamLabel(d.tenant, names, "");
+  const name = trailWorkstreamLabel(d.workstream, names, "");
   return !!name && name.toLowerCase().includes(needle);
 }
 function withNameSearch(pred, names) {
@@ -7871,7 +7896,7 @@ var kvRows = (rows, sep) => rows.flatMap((r, i) => {
     }, `${r.key}-d`)
   ];
 });
-var withWsName = (rows, wsName) => wsName ? rows.map((r) => r.key === "tenant" ? { ...r, value: `${wsName} · ${r.value}` } : r) : rows;
+var withWsName = (rows, wsName) => wsName ? rows.map((r) => r.key === "workstream" ? { ...r, value: `${wsName} · ${r.value}` } : r) : rows;
 function inspectorKv(d, wsName) {
   const { evidence, meta } = inspectorRows(d);
   return /* @__PURE__ */ jsx12("dl", {
@@ -8125,14 +8150,14 @@ function renderMoreEvidenceChip(more, inspId, onOpen) {
     children: `+${more} more`
   }, "more");
 }
-function renderWorkstreamChip(d, showWs, wsLabel, wsKind, wsHuman) {
-  if (!(showWs && d.tenant))
+function renderWorkstreamChip(d, showWs, wsLabel, wsMode, wsHuman) {
+  if (!(showWs && d.workstream))
     return null;
   return /* @__PURE__ */ jsxs11("span", {
     className: "fc-chip",
-    "data-ev": "tenant",
+    "data-ev": "workstream",
     "data-human-name": wsHuman ? "true" : undefined,
-    title: d.tenant,
+    title: d.workstream,
     children: [
       /* @__PURE__ */ jsx12("span", {
         className: "fc-chip-k",
@@ -8142,17 +8167,17 @@ function renderWorkstreamChip(d, showWs, wsLabel, wsKind, wsHuman) {
         className: "fc-chip-t",
         children: wsLabel
       }, "t") : wsLabel,
-      isBadgedMode(wsKind) && d.decision !== "start_workstream" ? /* @__PURE__ */ jsx12("span", {
+      isBadgedMode(wsMode) && d.decision !== "start_workstream" ? /* @__PURE__ */ jsx12("span", {
         className: "fc-dh-mode",
-        children: wsKind
+        children: wsMode
       }, "m") : null
     ]
   }, "ws");
 }
-function renderRowEvidence({ ctx, d, findings, supBy, scan, showWs, wsLabel, wsKind, wsHuman, inspId, onJump, onOpen }) {
+function renderRowEvidence({ ctx, d, findings, supBy, scan, showWs, wsLabel, wsMode, wsHuman, inspId, onJump, onOpen }) {
   if (!(findings.length || supBy || scan.top.length || showWs))
     return null;
-  const wsShown = showWs && !!d.tenant;
+  const wsShown = showWs && !!d.workstream;
   return /* @__PURE__ */ jsx12("div", {
     className: "fc-dh-ev",
     children: [
@@ -8169,12 +8194,12 @@ function renderRowEvidence({ ctx, d, findings, supBy, scan, showWs, wsLabel, wsK
         ]
       }, `a:${f.kind}`)),
       renderSupersededByChip(supBy, onJump),
-      ...scan.top.filter((p) => !(wsShown && p.key === "tenant")).map((p) => /* @__PURE__ */ jsx12(DhPill, {
+      ...scan.top.filter((p) => !(wsShown && (p.key === "workstream" || p.key === "tenant"))).map((p) => /* @__PURE__ */ jsx12(DhPill, {
         ctx,
         pill: p
       }, p.key)),
       renderMoreEvidenceChip(scan.more, inspId, onOpen),
-      renderWorkstreamChip(d, showWs, wsLabel, wsKind, wsHuman)
+      renderWorkstreamChip(d, showWs, wsLabel, wsMode, wsHuman)
     ]
   });
 }
@@ -8226,7 +8251,7 @@ function renderRowChain(p) {
   }, "chain");
 }
 function DecisionRow(props) {
-  const { ctx, d, gh, importance, findings, open, tab, flash, superseded, showWs, wsLabel, wsKind, wsHuman = false, onToggle, onTab, onSupersede, onJump, rowRef, chevRef } = props;
+  const { ctx, d, gh, importance, findings, open, tab, flash, superseded, showWs, wsLabel, wsMode, wsHuman = false, onToggle, onTab, onSupersede, onJump, rowRef, chevRef } = props;
   const human = low(d.actor) === "human";
   const accent = decisionAccent(d, importance, findings);
   const title = decisionTitle(d.decision);
@@ -8285,7 +8310,7 @@ function DecisionRow(props) {
                   spans: inlineTextSpans(why)
                 })
               }) : null,
-              renderRowEvidence({ ctx, d, findings, supBy, scan, showWs, wsLabel, wsKind, wsHuman, inspId, onJump, onOpen })
+              renderRowEvidence({ ctx, d, findings, supBy, scan, showWs, wsLabel, wsMode, wsHuman, inspId, onJump, onOpen })
             ]
           }, "b"),
           renderRowEnd(d, open, inspId, title, chevRef, toggle)
@@ -8540,9 +8565,9 @@ function DecisionPicker({ value, custom, disabled, error, onPick, onCode }) {
     ]
   });
 }
-var hasDecisionContext = (target) => !!(target && (target.repo_slug || target.tenant || target.card_id));
-function LogDecisionModal({ ctx, target, tenant, repoOpts, tenantOpts, onClose, onAppended }) {
-  const [form, setForm] = useState(() => logDecisionDraft(target, tenant));
+var hasDecisionContext = (target) => !!(target && (target.repo_slug || target.workstream || target.card_id));
+function LogDecisionModal({ ctx, target, workstream, repoOpts, workstreamOpts, onClose, onAppended }) {
+  const [form, setForm] = useState(() => logDecisionDraft(target, workstream));
   const [tried, setTried] = useState(false);
   const [moreOpen, setMoreOpen] = useState(() => hasDecisionContext(target));
   const [custom, setCustom] = useState(() => !!form.decision && !isDecisionPreset(form.decision));
@@ -8764,7 +8789,7 @@ function LogDecisionModal({ ctx, target, tenant, repoOpts, tenantOpts, onClose, 
                 field("result", "Result", input({ placeholder: "approved", ref: refFor("result") })),
                 field("card_id", "Card ID", input({ mono: true, placeholder: "t_…", ref: refFor("card_id") })),
                 field("repo", "Repository", choice(repoOpts, form.repo, (o) => o, "None")),
-                field("tenant", "Workstream", choice(tenantOpts, form.tenant, (o) => o, "None")),
+                field("workstream", "Workstream", choice(workstreamOpts, form.workstream, (o) => o, "None")),
                 field("evidence", "Evidence JSON", textarea(3, { mono: true, placeholder: '{"pr_number": 44}', ref: refFor("evidence") }), { hint: "A JSON object, up to 16 KB.", full: true })
               ]
             }, "b")
@@ -8909,7 +8934,7 @@ var optionGroup = (label, opts) => opts.length ? /* @__PURE__ */ jsx16("optgroup
   children: opts
 }, label) : null;
 function TrailFilterBar({ filters, controlsOff, hasData, loading, counts, facets, wsOptionLabel, onPreset, onQuery, onFilter, onShowSup }) {
-  const { preset, q, repo, tenant, phase, showSup } = filters;
+  const { preset, q, repo, workstream, phase, showSup } = filters;
   const { visible, routineHidden, supersededHidden, attnN, scopeN, phaseN } = counts;
   const select = (id, key, label, children, value) => /* @__PURE__ */ jsxs15("span", {
     className: "fc-trail-sel",
@@ -8923,7 +8948,7 @@ function TrailFilterBar({ filters, controlsOff, hasData, loading, counts, facets
         className: "fc-input",
         "data-filter": key,
         "data-set": String(!!value),
-        title: key === "tenant" && value ? value : undefined,
+        title: key === "workstream" && value ? value : undefined,
         disabled: controlsOff,
         value,
         onChange: (ev) => onFilter(key, ev?.target?.value),
@@ -9023,7 +9048,7 @@ function TrailFilterBar({ filters, controlsOff, hasData, loading, counts, facets
             optionGroup("Registered", repoGroups.registered.map((r) => opt(r, r))),
             optionGroup("Other in trail", repoGroups.other.map((r) => opt(r, r)))
           ], repo),
-          select("fc-trail-ws", "tenant", "Workstream", [opt("", "All workstreams"), ...facets.tenantOpts.map((t) => opt(t, wsOptionLabel(t), { title: t }))], tenant),
+          select("fc-trail-ws", "workstream", "Workstream", [opt("", "All workstreams"), ...facets.workstreamOpts.map((t) => opt(t, wsOptionLabel(t), { title: t }))], workstream),
           select("fc-trail-phase", "phase", "Phase", [
             opt("", `All phases (${scopeN})`),
             ...phaseGroups.map(([g, ps]) => /* @__PURE__ */ jsx16("optgroup", {
@@ -9328,15 +9353,15 @@ function TrailLedger({ state, visible, shown, limit, total, loadedN, allN, folds
 }
 
 // desktop-src/views/dashboard/useTrailState.ts
-function useTrailState(routeTenant) {
+function useTrailState(routeWorkstream) {
   const [preset, setPreset] = useState("key");
   const [q, setQ] = useState("");
   const [qServer, setQServer] = useState("");
   const [repo, setRepo] = useState("");
-  const [tenant, setTenant] = useState(routeTenant || "");
+  const [workstream, setWorkstream] = useState(routeWorkstream || "");
   const [phase, setPhase] = useState("");
   const [showSup, setShowSup] = useState(false);
-  const [scoped, setScoped] = useState(routeTenant || null);
+  const [scoped, setScoped] = useState(routeWorkstream || null);
   const [limit, setLimit] = useState(TRAIL_LIMIT);
   const [shown, setShown] = useState(DH_PAGE);
   const [open, setOpen] = useState({});
@@ -9359,20 +9384,28 @@ function useTrailState(routeTenant) {
   const flashTimer = useRef(undefined);
   const qTimer = useRef(undefined);
   const jumpSeq = useRef(0);
+  const prevRouteWorkstreamRef = useRef(routeWorkstream);
   useEffect(() => {
-    if (!routeTenant)
+    const prev = prevRouteWorkstreamRef.current;
+    prevRouteWorkstreamRef.current = routeWorkstream;
+    if (!routeWorkstream) {
+      if (prev) {
+        setWorkstream("");
+        setScoped(null);
+      }
       return;
-    setTenant(routeTenant);
-    setScoped(routeTenant);
+    }
+    setWorkstream(routeWorkstream);
+    setScoped(routeWorkstream);
     setRepo("");
     setPhase("");
     headingRef.current?.scrollIntoView?.({ block: "start", behavior: prefersReducedMotion() ? "auto" : "smooth" });
-  }, [routeTenant]);
+  }, [routeWorkstream]);
   const actions = useMemo(() => {
     const resetFilters = () => {
       jumpSeq.current += 1;
       setRepo("");
-      setTenant("");
+      setWorkstream("");
       setPhase("");
       setQ("");
       setQServer("");
@@ -9405,8 +9438,8 @@ function useTrailState(routeTenant) {
     qServer,
     repo,
     setRepo,
-    tenant,
-    setTenant,
+    workstream,
+    setWorkstream,
     phase,
     setPhase,
     showSup,
@@ -9456,7 +9489,7 @@ function useTrailState(routeTenant) {
 // desktop-src/views/dashboard/TrailSection.tsx
 import { jsx as jsx19, jsxs as jsxs18 } from "react/jsx-runtime";
 function trailQueryKeys(scoped, limit, signalParts) {
-  const baseKey = scoped ? [...TRAIL_QUERY_KEY, "tenant", scoped] : TRAIL_QUERY_KEY;
+  const baseKey = scoped ? [...TRAIL_QUERY_KEY, "workstream", scoped] : TRAIL_QUERY_KEY;
   const queryKey = limit === TRAIL_LIMIT ? baseKey : [...baseKey, "limit", limit];
   const signalKey = [...queryKey, "signal", ...signalParts];
   const auditKey = ["factonio", "trail", "audit", scoped || "all"];
@@ -9498,14 +9531,14 @@ function trailSectionStateOf(loading, isError, hasData, empty, visibleN) {
     return "empty";
   return hasData && !visibleN ? "filtered" : "populated";
 }
-function trailFilterChips(f, wsLabel, modeKind) {
+function trailFilterChips(f, wsLabel, modeOf) {
   const chips = [
     f.preset !== "all" ? ["preset", `preset: ${SIGNAL_PRESETS.find((x) => x[0] === f.preset)?.[1]}`] : null,
     f.q ? ["q", `“${mentionsHoldout(f.q) ? "[redacted]" : f.q}”`] : null,
     f.repo ? ["repo", `repository ${f.repo}`] : null,
-    f.tenant ? ["ws", [`workstream ${wsLabel(f.tenant)}`, isBadgedMode(modeKind(f.tenant)) ? /* @__PURE__ */ jsx19("span", {
+    f.workstream ? ["ws", [`workstream ${wsLabel(f.workstream)}`, isBadgedMode(modeOf(f.workstream)) ? /* @__PURE__ */ jsx19("span", {
       className: "fc-dh-mode",
-      children: modeKind(f.tenant)
+      children: modeOf(f.workstream)
     }, "m") : null]] : null,
     f.phase ? ["phase", `phase ${phaseDisplayLabel(f.phase)}`] : null
   ];
@@ -9601,8 +9634,8 @@ function lookupFailedMsg(what, id, failure) {
 var trailBusyAttrs = (loading) => loading ? { "aria-busy": "true", "aria-label": "Loading decisions" } : {};
 var auditQueryInputs = (auditQ) => ({ auditData: auditQ?.data, auditErr: auditQ?.isError });
 var reposOfQuery = (reposQ) => reposQ?.data?.repos;
-function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQueryParam("tenant") }) {
-  const s = useTrailState(routeTenant);
+function TrailSection({ ctx, reposQ, openAuditTick, routeWorkstream = routeQueryParam("workstream", "tenant") }) {
+  const s = useTrailState(routeWorkstream);
   const { resetFilters, openAuditList } = s;
   useEffect(() => {
     if (!openAuditTick)
@@ -9610,9 +9643,9 @@ function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQueryPara
     resetFilters();
     openAuditList();
   }, [openAuditTick, resetFilters, openAuditList]);
-  const { preset, q, qServer, repo, tenant, phase, showSup, scoped, limit, shown, pinned, modal } = s;
+  const { preset, q, qServer, repo, workstream, phase, showSup, scoped, limit, shown, pinned, modal } = s;
   const queryClient = useQueryClient();
-  const plan = trailQueryPlan({ scoped, tenant, repo, phase, limit, preset, q: qServer });
+  const plan = trailQueryPlan({ scoped, workstream, repo, phase, limit, preset, q: qServer });
   const { signalOn } = plan;
   const { queryKey, signalKey, auditKey } = trailQueryKeys(scoped, limit, plan.signalKey);
   const query = useQuery({
@@ -9676,39 +9709,39 @@ function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQueryPara
   const { summary, total } = trailSummaryTotal(data, all.length);
   const facets = useMemo(() => {
     const repoOpts = [...new Set([...all.map((d) => d.repo_slug).filter(isTruthyText), ...registered.map((r) => r?.slug).filter(isTruthyText), ...repo ? [repo] : []])].sort();
-    const tenantOpts = [...new Set([
-      ...Object.keys(summary.by_tenant && typeof summary.by_tenant === "object" ? summary.by_tenant : {}).filter((t) => t && t !== "unknown"),
-      ...all.map((d) => d.tenant).filter(isTruthyText),
-      ...tenant ? [tenant] : []
+    const workstreamOpts = [...new Set([
+      ...Object.keys(trailWorkstreamCounts(summary)).filter((t) => t && t !== "unknown"),
+      ...all.map((d) => d.workstream).filter(isTruthyText),
+      ...workstream ? [workstream] : []
     ])].filter((t) => !mentionsHoldout(t)).sort();
     const knownPhases = new Set(TRAIL_PHASE_ORDER);
     const extraPhases = [...new Set([...all.map((d) => normalizeWirePhase(d.phase)).filter(isTruthyText), ...phase ? [normalizeWirePhase(phase)] : []])].filter((p) => !knownPhases.has(p) && !mentionsHoldout(p)).sort();
-    return { repoOpts, registeredRepos: registered.map((r) => r?.slug).filter(isTruthyText), tenantOpts, extraPhases };
-  }, [all, registered, summary.by_tenant, repo, tenant, phase]);
-  const byTenantRows = useMemo(() => groupBy(all.filter((d) => d.tenant), (d) => d.tenant), [all]);
-  const modeKind = useMemo(() => {
+    return { repoOpts, registeredRepos: registered.map((r) => r?.slug).filter(isTruthyText), workstreamOpts, extraPhases };
+  }, [all, registered, summary, repo, workstream, phase]);
+  const byWorkstreamRows = useMemo(() => groupBy(all.filter((d) => d.workstream), (d) => d.workstream), [all]);
+  const modeOf = useMemo(() => {
     const cache = new Map;
     return (t) => {
       if (!cache.has(t))
-        cache.set(t, workstreamMode(t, null, [], byTenantRows.get(t) || []).kind);
+        cache.set(t, workstreamMode(t, null, [], byWorkstreamRows.get(t) || []).mode);
       return cache.get(t) ?? null;
     };
-  }, [byTenantRows]);
+  }, [byWorkstreamRows]);
   const namesKey = JSON.stringify(workstreamNamesOf(data, signalData));
   const names = useMemo(() => JSON.parse(namesKey), [namesKey]);
   const wsLabelOf = (t) => trailWorkstreamLabel(t, names, trailWsLabel(t, ghRepos));
   const wsOptionLabel = (t) => {
-    const k = modeKind(t);
+    const k = modeOf(t);
     const slug = wsLabelOf(t);
     if (!isBadgedMode(k))
       return slug;
     return k === "investigate" ? `${slug} · investigate · read-only` : `${slug} · ${k}`;
   };
   const passes = useMemo(() => withNameSearch(trailRowPredicate(supersededIds, audit.ids), names), [supersededIds, audit, names]);
-  const filters = { repo, tenant, phase, showSup, preset, q };
-  const visible = useMemo(() => all.filter((d) => passes(d, { repo, tenant, phase, showSup, preset, q })), [all, passes, repo, tenant, phase, showSup, preset, q]);
+  const filters = { repo, workstream, phase, showSup, preset, q };
+  const visible = useMemo(() => all.filter((d) => passes(d, { repo, workstream, phase, showSup, preset, q })), [all, passes, repo, workstream, phase, showSup, preset, q]);
   const scope = useMemo(() => {
-    const rows = all.filter((d) => (!repo || d.repo_slug === repo) && (!tenant || d.tenant === tenant));
+    const rows = all.filter((d) => (!repo || d.repo_slug === repo) && (!workstream || d.workstream === workstream));
     const phases = new Map;
     for (const d of rows) {
       const p = normalizeWirePhase(d.phase);
@@ -9720,8 +9753,8 @@ function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQueryPara
       routineHidden: preset === "key" ? rows.filter((d) => isRoutineDecision(d) && (showSup || !supersededIds.has(d.id))).length : 0,
       attnN: rows.filter((d) => isAttentionDecision({ ...d, is_superseded: supersededIds.has(d.id) }, audit.ids)).length
     };
-  }, [all, repo, tenant, preset, showSup, supersededIds, audit]);
-  const hiddenSupIds = useMemo(() => new Set(showSup ? [] : all.filter((d) => supersededIds.has(d.id) && passes(d, { repo, tenant, phase, showSup: true, preset, q })).map((d) => d.id)), [all, supersededIds, passes, repo, tenant, phase, showSup, preset, q]);
+  }, [all, repo, workstream, preset, showSup, supersededIds, audit]);
+  const hiddenSupIds = useMemo(() => new Set(showSup ? [] : all.filter((d) => supersededIds.has(d.id) && passes(d, { repo, workstream, phase, showSup: true, preset, q })).map((d) => d.id)), [all, supersededIds, passes, repo, workstream, phase, showSup, preset, q]);
   const chainsOpen = s.chains;
   const revealedN = useMemo(() => {
     if (!hiddenSupIds.size)
@@ -9766,8 +9799,8 @@ function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQueryPara
       s.setRepo(v);
     if (key === "phase")
       s.setPhase(v);
-    if (key === "tenant") {
-      s.setTenant(v);
+    if (key === "workstream") {
+      s.setWorkstream(v);
       if (scoped && v !== scoped)
         s.setScoped(null);
     }
@@ -9791,7 +9824,7 @@ function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQueryPara
     }
     const found = res?.decision;
     if (found?.id === id)
-      return found;
+      return canonicalDecision(found);
     return mayBeOutside ? wideLookup(id) : null;
   };
   const lookupForJump = async (id, seq, announce) => {
@@ -9888,9 +9921,9 @@ function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQueryPara
   const lookupAlert = jumpAlert(s.jumpError, (jump) => jumpTo(jump.id, jump.announce));
   const ledgerLoading = isLedgerLoading(loading, hasData, visible.length, signalOn, signalQ);
   const rowWsProps = (d) => {
-    const wsLabel = wsLabelOf(d.tenant);
-    const wsHuman = wsLabel !== trailWsLabel(d.tenant, ghRepos);
-    return { showWs: wsHuman || !tenant && (!!repo || !!phase || !!q), wsLabel, wsHuman, wsKind: d.tenant ? modeKind(d.tenant) : null };
+    const wsLabel = wsLabelOf(d.workstream);
+    const wsHuman = wsLabel !== trailWsLabel(d.workstream, ghRepos);
+    return { showWs: wsHuman || !workstream && (!!repo || !!phase || !!q), wsLabel, wsHuman, wsMode: d.workstream ? modeOf(d.workstream) : null };
   };
   const rowProps = (d) => ({
     ctx,
@@ -9920,7 +9953,7 @@ function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQueryPara
     }
   });
   const ledgerState = trailLedgerStateOf(ledgerLoading, hasData, empty, visible.length);
-  const chips = ledgerState === "filtered" ? trailFilterChips(filters, wsLabelOf, modeKind) : [];
+  const chips = ledgerState === "filtered" ? trailFilterChips(filters, wsLabelOf, modeOf) : [];
   const body = ledgerState ? /* @__PURE__ */ jsx19("div", {
     className: "fc-dh-scroll",
     ...trailBusyAttrs(ledgerLoading),
@@ -9992,9 +10025,9 @@ function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQueryPara
       modal ? /* @__PURE__ */ jsx19(LogDecisionModal, {
         ctx,
         target: modal.target,
-        tenant: tenant || scoped || "",
+        workstream: workstream || scoped || "",
         repoOpts: facets.repoOpts,
-        tenantOpts: facets.tenantOpts,
+        workstreamOpts: facets.workstreamOpts,
         onClose: () => s.setModal(null),
         onAppended
       }, "modal") : null
@@ -10101,17 +10134,17 @@ function PageTabs({ tab, onSelect, findings }) {
 }
 function FactonioPage({ ctx }) {
   const tabParam = routeQueryParam("tab");
-  const tenantParam = routeQueryParam("tenant");
-  const [tab, setTab] = useState(() => resolvePageTab(tabParam, tenantParam));
+  const workstreamParam = routeQueryParam("workstream", "tenant");
+  const [tab, setTab] = useState(() => resolvePageTab(tabParam, workstreamParam));
   const [range, setRange] = useState("30d");
   const [openAuditTick, setOpenAuditTick] = useState(0);
   const [inspectedRoute, setInspectedRoute] = useState(undefined);
-  const routeTenant = inspectedRoute === tenantParam ? null : tenantParam;
+  const routeWorkstream = inspectedRoute === workstreamParam ? null : workstreamParam;
   useEffect(() => {
-    setTab(resolvePageTab(tabParam, tenantParam));
+    setTab(resolvePageTab(tabParam, workstreamParam));
     setInspectedRoute(undefined);
     setOpenAuditTick(0);
-  }, [tabParam, tenantParam]);
+  }, [tabParam, workstreamParam]);
   const reposQ = useQuery({
     queryKey: REPOS_QUERY_KEY,
     queryFn: () => ctx.rest("/repos"),
@@ -10138,7 +10171,7 @@ function FactonioPage({ ctx }) {
       ctx,
       reposQ,
       openAuditTick,
-      routeTenant
+      routeWorkstream
     });
   else if (tab === "repositories")
     panel = /* @__PURE__ */ jsx20(ReposSection, {
@@ -10183,9 +10216,9 @@ function FactonioPage({ ctx }) {
         /* @__PURE__ */ jsx20(GovernanceAlertBar, {
           audit,
           warning: modelsQ.data?.cross_model_warning,
-          hideAudit: tab === "decisions" && !routeTenant,
+          hideAudit: tab === "decisions" && !routeWorkstream,
           onInspect: () => {
-            setInspectedRoute(tenantParam);
+            setInspectedRoute(workstreamParam);
             setTab("decisions");
             setOpenAuditTick((n) => n + 1);
           }
@@ -10745,7 +10778,7 @@ function framingItems(define, design) {
 function framingStrip(framing, mode) {
   const define = framing?.define ?? null;
   const design = framing?.design ?? null;
-  if (mode?.kind === "investigate")
+  if (mode?.mode === "investigate")
     return { items: [reportItem(define, mode.reportExists)], attn: false };
   return { items: framingItems(define, design), attn: design === "awaiting" };
 }
@@ -10782,17 +10815,34 @@ function sidebarWorkstreamsRequest(sessionId) {
   const q = encodeURIComponent(id);
   return { enabled: true, queryKey: ["factonio", "workstreams", id], path: `/workstreams?session_id=${q}`, fallbackPath: `/cards?session_id=${q}` };
 }
-var UNFOCUSED_TENANT = { enabled: false, queryKey: ["factonio", "tenant-cards", "__unfocused__", ""], path: null };
-function tenantCardsRequest(tenant, sessionId) {
+var UNFOCUSED_WORKSTREAM = { enabled: false, queryKey: ["factonio", "workstream-cards", "__unfocused__", ""], path: null };
+function workstreamCardsRequest(workstream, sessionId) {
   const sid = sessionOf(sessionId);
-  if (!sid || tenant != null && typeof tenant !== "string")
-    return UNFOCUSED_TENANT;
-  const t = sessionOf(tenant);
+  if (!sid || workstream != null && typeof workstream !== "string")
+    return UNFOCUSED_WORKSTREAM;
+  const t = sessionOf(workstream);
   const s = encodeURIComponent(sid);
-  const path = t ? `/cards?tenant=${encodeURIComponent(t)}&session_id=${s}` : `/cards?ungrouped=true&session_id=${s}`;
-  return { enabled: true, queryKey: ["factonio", "tenant-cards", sid, t], path };
+  const path = t ? `/cards?workstream=${encodeURIComponent(t)}&session_id=${s}` : `/cards?ungrouped=true&session_id=${s}`;
+  return { enabled: true, queryKey: ["factonio", "workstream-cards", sid, t], path };
 }
 var isWorkstreamsSummaryPayload = (data) => isPlainRecord(data) && Array.isArray(data["workstreams"]) && !Array.isArray(data["cards"]);
+var isMalformedSummary = (r) => {
+  const ws = canonicalField(r, "workstream", "tenant");
+  return ws !== undefined && typeof ws !== "string";
+};
+function canonicalSidebarPayload(data) {
+  if (!isPlainRecord(data))
+    return data;
+  let out = null;
+  for (const key of ["cards", "workstreams"]) {
+    const rows = data[key];
+    if (!Array.isArray(rows) || !rows.some(needsCanonicalWorkstream))
+      continue;
+    const kept = key === "workstreams" ? rows.filter((r) => !isMalformedSummary(r)) : rows;
+    out = { ...out ?? data, [key]: kept.map(canonicalWorkstreamRow) };
+  }
+  return out ?? data;
+}
 function shouldFallbackToCards(err) {
   const status = describeSaveError(err).status;
   return status === 404 || status === 405;
@@ -10815,25 +10865,25 @@ function summarySubtitle(ws) {
     return null;
   return { text, tone: fieldOf(sub, "tone") === "warn" ? "warn" : "bad" };
 }
-function summaryCanArchive(ws, tenant) {
-  return ws.can_archive === true && TENANT_SLUG_RE.test(tenant) && !(Number(ws.running_count) > 0);
+function summaryCanArchive(ws, workstream) {
+  return ws.can_archive === true && WORKSTREAM_SLUG_RE.test(workstream) && !(Number(ws.running_count) > 0);
 }
 function summaryCollapsedHeader(ws) {
-  const tenant = sessionOf(ws.tenant);
+  const workstream = sessionOf(ws.workstream);
   const state = strOr(ws.state);
-  const metaOf = { [tenant]: ws };
-  const mode = workstreamMode(tenant, metaOf, [], null);
+  const metaOf = { [workstream]: ws };
+  const mode = workstreamMode(workstream, metaOf, [], null);
   const framing = { define: strOrNull(fieldOf(ws.framing, "define")), design: strOrNull(fieldOf(ws.framing, "design")) };
   const part = { units: plainRecords(ws.units).map(summaryUnit), sharedCards: [], framing };
   const view = collapsedWorkstreamHeader({ wsState: state, wsCards: [], part, mode, meta: ws, humanBadge: summaryHumanBadge(ws), sharedAttention: ws.shared_attention, strayRunning: ws.has_stray_running === true });
   return {
-    tenant,
+    workstream,
     view,
     mode,
-    head: { tenant, state, name: wsName(tenant, [ws.repo]) },
-    displayName: workstreamDisplayName(metaOf, tenant),
+    head: { workstream, state, name: wsName(workstream, [ws.repo]) },
+    displayName: workstreamDisplayName(metaOf, workstream),
     subtitle: summarySubtitle(ws),
-    canArchive: summaryCanArchive(ws, tenant),
+    canArchive: summaryCanArchive(ws, workstream),
     cardCount: isCount(ws.card_count) ? ws.card_count : 0
   };
 }
@@ -10853,10 +10903,10 @@ function filterWorkstreamSummaries(workstreams, filter) {
 }
 var summaryHasLiveChecks = (workstreams) => plainRecords(workstreams).some((w) => w["has_live_checks"] === true);
 var SIDEBAR_FILTERS = ["all", "open"];
-function sidebarCards(scoped, byTenant, filter, held = new Set, workstreams, trailByTenant) {
+function sidebarCards(scoped, byWorkstream, filter, held = new Set, workstreams, trailByWorkstream) {
   if (filter !== "open")
     return [...scoped];
-  return scoped.filter((c) => held.has(c.tenant || "") || scopedBucket(c, byTenant, workstreams, trailByTenant) !== "done");
+  return scoped.filter((c) => held.has(c.workstream || "") || scopedBucket(c, byWorkstream, workstreams, trailByWorkstream) !== "done");
 }
 var capitalize2 = (text) => text.charAt(0).toUpperCase() + text.slice(1);
 var initiativeBadge = (badge) => badge ? { tone: "warn", text: capitalize2(badge.text) } : null;
@@ -10921,8 +10971,8 @@ var KIND_LABEL = {
 };
 var calloutKindLabel = (kind) => own2(KIND_LABEL, typeof kind === "string" ? kind.trim().toLowerCase() : kind) ?? firstUpper(kind);
 var isPlannedCount = (v) => posInt(v) && Number.isSafeInteger(v);
-function validPlannedUnits(wsMeta, modeKind) {
-  if (modeKind === "investigate")
+function validPlannedUnits(wsMeta, mode) {
+  if (mode === "investigate")
     return null;
   const v = fieldOf(wsMeta, "planned_units");
   return isPlannedCount(v) ? v : null;
@@ -10961,9 +11011,9 @@ function runningTierStatus(i) {
   return running ? collapsed("In progress", "run") : null;
 }
 function isDefinedOnly(i) {
-  return i.mode?.kind !== "investigate" && !i.part.units.length && i.part.framing.define === "done";
+  return i.mode?.mode !== "investigate" && !i.part.units.length && i.part.framing.define === "done";
 }
-var hasUnspawned = (i) => (validPlannedUnits(i.meta, i.mode?.kind) ?? 0) > i.part.units.length;
+var hasUnspawned = (i) => (validPlannedUnits(i.meta, i.mode?.mode) ?? 0) > i.part.units.length;
 function isQueued(i) {
   const { units, framing } = i.part;
   return units.some((u) => u.state === "queued") || framing.define === "queued" || framing.design === "queued" || i.wsState === "active" || hasUnspawned(i);
@@ -11009,10 +11059,10 @@ function unitSegments(units, unspawned) {
   const spawned = units.map((u) => ({ tone: unitSegmentTone(u), label: u.title ? `${u.title}: ${u.badge}` : u.badge }));
   return [...spawned, ...Array.from({ length: unspawned }, () => ({ tone: "unspawned", label: "Awaiting build" }))];
 }
-function collapsedWorkstreamProgress(units, plannedUnits, modeKind) {
+function collapsedWorkstreamProgress(units, plannedUnits, mode) {
   const doneUnits = units.filter((u) => u.isComplete === true).length;
   const planned = isPlannedCount(plannedUnits) ? plannedUnits : 0;
-  const totalUnits = modeKind === "investigate" ? 0 : Math.max(units.length, planned);
+  const totalUnits = mode === "investigate" ? 0 : Math.max(units.length, planned);
   const unspawned = Math.max(0, totalUnits - units.length);
   const allDone = totalUnits > 0 && doneUnits === totalUnits;
   const barMode = barModeOf(totalUnits);
@@ -11041,8 +11091,8 @@ function investigationNote(framing, reportExists) {
     return "Report ready";
   return framing?.define === "running" ? "Investigation running" : "No code changes";
 }
-function collapsedFramingNote(framing, modeKind, reportExists) {
-  if (modeKind === "investigate")
+function collapsedFramingNote(framing, mode, reportExists) {
+  if (mode === "investigate")
     return investigationNote(framing, reportExists);
   for (const [step, state, note] of FRAMING_NOTES)
     if (framing?.[step] === state)
@@ -11050,9 +11100,9 @@ function collapsedFramingNote(framing, modeKind, reportExists) {
   return "No units yet";
 }
 function collapsedWorkstreamHeader(i) {
-  const kind = i.mode?.kind;
-  const progress = collapsedWorkstreamProgress(i.part.units, validPlannedUnits(i.meta, kind), kind);
-  return { status: collapsedWorkstreamStatus(i), progress, note: progress.totalUnits === 0 ? collapsedFramingNote(i.part.framing, kind, i.mode?.reportExists) : null };
+  const mode = i.mode?.mode;
+  const progress = collapsedWorkstreamProgress(i.part.units, validPlannedUnits(i.meta, mode), mode);
+  return { status: collapsedWorkstreamStatus(i), progress, note: progress.totalUnits === 0 ? collapsedFramingNote(i.part.framing, mode, i.mode?.reportExists) : null };
 }
 
 // desktop-src/views/sidebar/SidebarHeader.tsx
@@ -11253,19 +11303,19 @@ function VendorChip({ lane, mixed }) {
   });
 }
 function ModePill({ mode, quiet }) {
-  const kind = mode?.kind;
-  if (!kind || !BADGED_MODES.has(kind))
+  const m = mode?.mode;
+  if (!m || !BADGED_MODES.has(m))
     return null;
   return /* @__PURE__ */ jsxs26("span", {
     className: quiet ? "fc-sb-mode fc-sb-mode--quiet" : "fc-sb-mode",
-    "data-mode": kind,
-    title: MODE_TITLE[kind],
+    "data-mode": m,
+    title: MODE_TITLE[m],
     children: [
       /* @__PURE__ */ jsx28(Icon, {
-        name: MODE_GLYPH[kind],
+        name: MODE_GLYPH[m],
         size: 10
       }, "i"),
-      kind
+      m
     ]
   });
 }
@@ -11482,8 +11532,8 @@ function ArenaJudgeChip({ judge }) {
 }
 function arenaEvaluateBody(a) {
   const body = { arena_id: a.arena_id };
-  if (typeof a.tenant === "string" && TENANT_SLUG_RE.test(a.tenant))
-    body.tenant = a.tenant;
+  if (typeof a.workstream === "string" && WORKSTREAM_SLUG_RE.test(a.workstream))
+    body.workstream = a.workstream;
   return body;
 }
 function arenaJudgeLabel(judge) {
@@ -11751,7 +11801,7 @@ function trailBadFlag(bad) {
     ]
   }) : null;
 }
-function trailStripList(ds, tenant, listId) {
+function trailStripList(ds, workstream, listId) {
   const cap = 5;
   return /* @__PURE__ */ jsx32("ul", {
     className: "fc-sb-trail-list",
@@ -11770,7 +11820,7 @@ function trailStripList(ds, tenant, listId) {
           /* @__PURE__ */ jsx32("button", {
             type: "button",
             "data-action": "open-trail",
-            onClick: () => host.navigate(`${ROUTE_PATH}?tenant=${encodeURIComponent(tenant || "")}`),
+            onClick: () => host.navigate(`${ROUTE_PATH}?workstream=${encodeURIComponent(workstream || "")}`),
             children: "Open in Decision Trail ›"
           })
         ]
@@ -11778,20 +11828,20 @@ function trailStripList(ds, tenant, listId) {
     ]
   }, "list");
 }
-function TrailStrip({ tenant, trail, open, onToggle }) {
+function TrailStrip({ workstream, trail, open, onToggle }) {
   if (!trail)
     return null;
   if (trail.status !== "ready")
     return trailStripPlaceholder(trail);
-  const ds = trail.byTenant.get(tenant || "") || [];
+  const ds = trail.byWorkstream.get(workstream || "") || [];
   if (!ds.length)
     return null;
-  const listId = `fc-sb-trail-${domSafe(tenant || "__ungrouped")}`;
+  const listId = `fc-sb-trail-${domSafe(workstream || "__ungrouped")}`;
   const bad = ds.filter((d) => resultTone(d.result) === "bad" && !d.is_superseded);
   const phases = trailPhaseSummary(ds);
   return /* @__PURE__ */ jsxs29("div", {
     className: "fc-sb-trail",
-    "data-tenant": tenant || "",
+    "data-workstream": workstream || "",
     children: [
       /* @__PURE__ */ jsxs29("button", {
         type: "button",
@@ -11824,7 +11874,7 @@ function TrailStrip({ tenant, trail, open, onToggle }) {
           trailBadFlag(bad)
         ]
       }, "toggle"),
-      open ? trailStripList(ds, tenant, listId) : null
+      open ? trailStripList(ds, workstream, listId) : null
     ]
   });
 }
@@ -11946,15 +11996,15 @@ function reportRows(mode, row, onReport) {
   ]);
 }
 function modeRows(mode, row, onReport) {
-  if (!mode?.kind)
+  if (!mode?.mode)
     return [];
-  const out = row("mode", "Mode", BADGED_MODES.has(mode.kind) ? [/* @__PURE__ */ jsx33(ModePill, {
+  const out = row("mode", "Mode", BADGED_MODES.has(mode.mode) ? [/* @__PURE__ */ jsx33(ModePill, {
     mode
   }, "p"), modeReadOnlyTag(mode)] : [/* @__PURE__ */ jsx33("span", {
     className: "fc-sb-mono",
-    children: mode.kind
+    children: mode.mode
   }, "k"), modeReadOnlyTag(mode)]);
-  if (mode.kind !== "investigate")
+  if (mode.mode !== "investigate")
     return out;
   return [...out, ...reportRows(mode, row, onReport)];
 }
@@ -12178,8 +12228,8 @@ function designDecisionBody(card, code, note) {
     why: note.trim() || "Design approved from the Factonio sidebar.",
     confirmed: true
   };
-  if (typeof card.tenant === "string" && TENANT_SLUG_RE.test(card.tenant))
-    body.workstream = card.tenant;
+  if (typeof card.workstream === "string" && WORKSTREAM_SLUG_RE.test(card.workstream))
+    body.workstream = card.workstream;
   if (card.id)
     body.card_id = card.id;
   return body;
@@ -12784,7 +12834,7 @@ function AttentionSubtitleLine({ id, sub, onToggle }) {
   }, "attn");
 }
 function headerTitle(ws, displayName) {
-  const raw = [ws.tenant || "Ungrouped", ws.name.repo].filter(Boolean).join(" · ");
+  const raw = [ws.workstream || "Ungrouped", ws.name.repo].filter(Boolean).join(" · ");
   return displayName ? `${displayName} · ${raw}` : raw;
 }
 function statusBadge({ text, tone }) {
@@ -13052,14 +13102,14 @@ function InlinePanelFoot({ ctx, panel: p, label, summary, plain, unitPr, action,
     ]
   });
 }
-function PanelStrip({ ctx, panel: p, tenant, showQuote = true, inline = false, unitPr = null, summary: served }) {
+function PanelStrip({ ctx, panel: p, workstream, showQuote = true, inline = false, unitPr = null, summary: served }) {
   const summary = currentPanelSummary(p, served);
   const queryClient = useQueryClient();
   const [action, run] = useAction();
   const reeval = () => run(async () => {
     const body = { panel_id: p.id };
-    if (typeof tenant === "string" && TENANT_SLUG_RE.test(tenant))
-      body.tenant = tenant;
+    if (typeof workstream === "string" && WORKSTREAM_SLUG_RE.test(workstream))
+      body.workstream = workstream;
     const res = await ctx.rest("/panels/evaluate", { method: "POST", body });
     invalidateKeys(queryClient, [["factonio", "cards"], ["factonio", "trail"]]);
     return res;
@@ -13490,7 +13540,7 @@ function verifyView(a, stage) {
     panel ? /* @__PURE__ */ jsx39(PanelStrip, {
       ctx: a.ui.ctx,
       panel,
-      tenant: a.ui.tenant,
+      workstream: a.ui.workstream,
       showQuote: shouldShowPanelQuote(panel, cards),
       inline,
       unitPr,
@@ -14154,7 +14204,7 @@ function stripSteps(p) {
 }
 function reportButton(p) {
   const open = p.onReport;
-  return p.mode.kind === "investigate" && p.mode.reportExists && open ? /* @__PURE__ */ jsx42("div", {
+  return p.mode.mode === "investigate" && p.mode.reportExists && open ? /* @__PURE__ */ jsx42("div", {
     className: "fc-sb-frame-acts",
     children: /* @__PURE__ */ jsxs39("button", {
       type: "button",
@@ -14177,7 +14227,7 @@ function reportButton(p) {
   }, "report") : null;
 }
 function InitiativeFramingStrip(p) {
-  const bodyId = `fc-sb-frame-${domToken(p.ws.tenant || "__ungrouped")}`;
+  const bodyId = `fc-sb-frame-${domToken(p.ws.workstream || "__ungrouped")}`;
   const { items, attn } = framingStrip(p.part.framing, p.mode);
   const run = isFramingRunning(items);
   return /* @__PURE__ */ jsxs39("div", {
@@ -14994,13 +15044,13 @@ function ReportCopyButton({ ctx, text }) {
     ]
   });
 }
-function ReportModal({ ctx, tenant, label, onClose }) {
+function ReportModal({ ctx, workstream, label, onClose }) {
   const queryClient = useQueryClient();
   const closeRef = useRef(null);
-  const key = ["factonio", "report", tenant];
+  const key = ["factonio", "report", workstream];
   const q = useQuery({
     queryKey: key,
-    queryFn: () => ctx.rest(`/workstreams/${encodeURIComponent(tenant)}/report`),
+    queryFn: () => ctx.rest(`/workstreams/${encodeURIComponent(workstream)}/report`),
     staleTime: 60000,
     retry: false
   });
@@ -15054,22 +15104,22 @@ function ReportModal({ ctx, tenant, label, onClose }) {
 
 // desktop-src/views/sidebar/Workstream.tsx
 import { jsx as jsx46, jsxs as jsxs43 } from "react/jsx-runtime";
-function workstreamTrail(trail, tenant) {
-  const wsTrail = trail?.status === "ready" ? trail.byTenant.get(tenant || "") || [] : [];
+function workstreamTrail(trail, workstream) {
+  const wsTrail = trail?.status === "ready" ? trail.byWorkstream.get(workstream || "") || [] : [];
   const trailRows = trail?.status === "ready" ? wsTrail : null;
   return { wsTrail, trailRows };
 }
-function workstreamMeta(workstreams, tenant) {
-  return workstreams && typeof workstreams === "object" && !Array.isArray(workstreams) ? workstreams[tenant || ""] : null;
+function workstreamMeta(workstreams, workstream) {
+  return workstreams && typeof workstreams === "object" && !Array.isArray(workstreams) ? workstreams[workstream || ""] : null;
 }
 function workstreamParts(ws, ui) {
-  const { wsTrail, trailRows } = workstreamTrail(ui.trail, ws.tenant);
+  const { wsTrail, trailRows } = workstreamTrail(ui.trail, ws.workstream);
   const panels = computeWorkstreamPanels(ws.wsCards, wsTrail);
-  const part = spinePartition(partitionWorkstreamUnits(ws.wsCards, ws.visible, workstreamMeta(ui.workstreams, ws.tenant), trailRows || wsTrail, panels), ws.wsCards);
+  const part = spinePartition(partitionWorkstreamUnits(ws.wsCards, ws.visible, workstreamMeta(ui.workstreams, ws.workstream), trailRows || wsTrail, panels), ws.wsCards);
   return { wsTrail, trailRows, panels, part };
 }
-function reportOpener(mode, tenant, open) {
-  return mode.kind === "investigate" && tenant ? open : null;
+function reportOpener(mode, workstream, open) {
+  return mode.mode === "investigate" && workstream ? open : null;
 }
 function humanChecks(wsCards, panels, trailRows) {
   const canPublish = (c) => c.local_target ? !!publishEligibility(c, wsCards, panels).eligible : false;
@@ -15088,22 +15138,22 @@ function archiveTriggerOf(canArchive, trigger) {
   return canArchive ? trigger : null;
 }
 function wsSectionProps(ws, mode, humanTurn, open, label) {
-  const badged = !!mode.kind && BADGED_MODES.has(mode.kind);
-  const investigate = mode.kind === "investigate";
+  const badged = !!mode.mode && BADGED_MODES.has(mode.mode);
+  const investigate = mode.mode === "investigate";
   return {
     className: "fc-sb-ws",
     "data-state": ws.state,
     "data-human": humanTurn ? "true" : undefined,
-    "data-tenant": ws.tenant || "",
+    "data-workstream": ws.workstream || "",
     "data-open": String(open),
-    "aria-label": `${label} workstream, ${ws.state}${badged ? `, ${mode.kind} mode` : ""}${investigate ? `, read-only, report ${mode.reportExists ? "ready" : "pending"}` : ""}`,
-    "data-mode": badged ? mode.kind : undefined
+    "aria-label": `${label} workstream, ${ws.state}${badged ? `, ${mode.mode} mode` : ""}${investigate ? `, read-only, report ${mode.reportExists ? "ready" : "pending"}` : ""}`,
+    "data-mode": badged ? mode.mode : undefined
   };
 }
 function wsModalEl(ctx, ws, modal, onClose) {
   return !modal ? null : modal.kind === "report" ? /* @__PURE__ */ jsx46(ReportModal, {
     ctx,
-    tenant: ws.tenant,
+    workstream: ws.workstream,
     label: ws.name.slug,
     onClose
   }, "modal") : /* @__PURE__ */ jsx46(PublishModal, {
@@ -15122,7 +15172,7 @@ function designAwaitingCard(part, trailRows, designOf) {
 }
 function framingStrip2(a, arenas, renderCard, designAwaiting, fo) {
   const { ctx, ws, part, mode } = a;
-  return part.sharedCards.length || mode.kind === "investigate" ? /* @__PURE__ */ jsx46(InitiativeFramingStrip, {
+  return part.sharedCards.length || mode.mode === "investigate" ? /* @__PURE__ */ jsx46(InitiativeFramingStrip, {
     ws,
     part,
     mode,
@@ -15138,7 +15188,7 @@ function framingStrip2(a, arenas, renderCard, designAwaiting, fo) {
 }
 function workstreamBody(a) {
   const { ctx, ws, ui, wsKey: key, part, panels, mode, filtering, designOf, needsHuman } = a;
-  const arenas = computeWorkstreamArenas(ws.tenant, ws.wsCards, ui.arenas);
+  const arenas = computeWorkstreamArenas(ws.workstream, ws.wsCards, ui.arenas);
   const toggleCard = (id) => ui.setCardOpen({ ...ui.cardOpen, [id]: !ui.cardOpen[id] });
   const disc = (k, dflt) => {
     const isOpen = ui.discOpen[k] ?? dflt;
@@ -15168,7 +15218,7 @@ function workstreamBody(a) {
     cardAnchorMs: ui.cardAnchorMs
   }, c.id);
   renderCard.toggle = toggleCard;
-  const unitUi = { ...ui, ctx, tenant: ws.tenant, wsCards: ws.wsCards, meta: workstreamMeta(ui.workstreams, ws.tenant) || null };
+  const unitUi = { ...ui, ctx, workstream: ws.workstream, wsCards: ws.wsCards, meta: workstreamMeta(ui.workstreams, ws.workstream) || null };
   const units = part.units.filter((u) => !filtering || isActiveUnit(u, ws.wsCards)).map((u) => {
     const ids = new Set(u.cards.map((c) => c.id));
     const uo = disc(`unit:${key}:${u.key}`, !u.isComplete);
@@ -15200,7 +15250,7 @@ function workstreamBody(a) {
       framingStrip2(a, arenas, renderCard, designAwaiting, fo),
       ...units,
       filtering ? null : /* @__PURE__ */ jsx46(TrailStrip, {
-        tenant: ws.tenant || "",
+        workstream: ws.workstream || "",
         trail: ui.trail,
         open: !!ui.trailOpen[key],
         onToggle: () => ui.setTrailOpen({ ...ui.trailOpen, [key]: !ui.trailOpen[key] })
@@ -15208,7 +15258,7 @@ function workstreamBody(a) {
     ]
   }, "body");
 }
-function useWorkstreamArchive({ ctx, tenant, bodyId, canArchive, count, onArchived }) {
+function useWorkstreamArchive({ ctx, workstream, bodyId, canArchive, count, onArchived }) {
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [archivePinned, setArchivePinned] = useState(false);
   const archiveRef = useRef(null);
@@ -15237,7 +15287,7 @@ function useWorkstreamArchive({ ctx, tenant, bodyId, canArchive, count, onArchiv
       return;
     archiveInflight.current = true;
     setArchivePinned(true);
-    const res = await runArchive(() => ctx.rest(archiveWorkstreamPath(tenant), { method: "POST", body: { confirmed: true } }));
+    const res = await runArchive(() => ctx.rest(archiveWorkstreamPath(workstream), { method: "POST", body: { confirmed: true } }));
     archiveInflight.current = false;
     if (res.ok) {
       host.notify?.({ kind: "info", message: "Workstream archived" });
@@ -15267,7 +15317,7 @@ var wsBodyId = (key) => `fc-sb-ws-${domToken(key)}`;
 function Workstream({ ctx, ws, ui }) {
   const [archivedIds, setArchivedIds] = useState(null);
   const canArchive = canArchiveWorkstream(ws);
-  const archive = useWorkstreamArchive({ ctx, tenant: ws.tenant, bodyId: wsBodyId(ws.tenant || "__ungrouped"), canArchive, count: ws.wsCards.length, onArchived: () => setArchivedIds(new Set(ws.wsCards.map((c) => c.id))) });
+  const archive = useWorkstreamArchive({ ctx, workstream: ws.workstream, bodyId: wsBodyId(ws.workstream || "__ungrouped"), canArchive, count: ws.wsCards.length, onArchived: () => setArchivedIds(new Set(ws.wsCards.map((c) => c.id))) });
   if (archivedIds && ws.wsCards.every((c) => archivedIds.has(c.id)))
     return null;
   return /* @__PURE__ */ jsx46(WorkstreamSection, {
@@ -15280,7 +15330,7 @@ function Workstream({ ctx, ws, ui }) {
 }
 function WorkstreamSection({ ctx, ws: wsIn, ui, archive, stale }) {
   const [modal, setModal] = useState(null);
-  const key = wsIn.tenant || "__ungrouped";
+  const key = wsIn.workstream || "__ungrouped";
   const bodyId = wsBodyId(key);
   const { wsTrail, trailRows, panels, part } = workstreamParts(wsIn, ui);
   const ws = { ...wsIn, state: initiativeState(wsIn.state, part.units) };
@@ -15288,11 +15338,11 @@ function WorkstreamSection({ ctx, ws: wsIn, ui, archive, stale }) {
   const humanTurn = ws.wsCards.some(needsHuman);
   const filtering = ui.status !== "all";
   const open = ui.wsOpen[key] ?? wsDefaultOpen(ws.state, humanTurn);
-  const mode = workstreamMode(ws.tenant, ui.workstreams, ws.wsCards, wsTrail);
-  const onReport = reportOpener(mode, ws.tenant, () => setModal({ kind: "report" }));
-  const displayName = workstreamDisplayName(ui.workstreams, ws.tenant);
-  const subtitle = collapsedWorkstreamAttentionSubtitle({ open, state: ws.state, wsCards: ws.wsCards, meta: workstreamMeta(ui.workstreams, ws.tenant), units: part.units, panels });
-  const meta = workstreamMeta(ui.workstreams, ws.tenant);
+  const mode = workstreamMode(ws.workstream, ui.workstreams, ws.wsCards, wsTrail);
+  const onReport = reportOpener(mode, ws.workstream, () => setModal({ kind: "report" }));
+  const displayName = workstreamDisplayName(ui.workstreams, ws.workstream);
+  const subtitle = collapsedWorkstreamAttentionSubtitle({ open, state: ws.state, wsCards: ws.wsCards, meta: workstreamMeta(ui.workstreams, ws.workstream), units: part.units, panels });
+  const meta = workstreamMeta(ui.workstreams, ws.workstream);
   const humanBadge = initiativeBadge(wsBadge(ws, canPublish, awaitsDesign, meta, trailRows || wsTrail));
   const view = collapsedWorkstreamHeader({ wsState: ws.state, wsCards: ws.wsCards, part, mode, meta, humanBadge });
   const head = InitiativeHeader({ ws, open, bodyId, view, mode, archive: archive.trigger, displayName, subtitle, onToggle: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }) });
@@ -15314,26 +15364,27 @@ function WorkstreamSection({ ctx, ws: wsIn, ui, archive, stale }) {
     ]
   });
 }
-var readyTrail = (trail) => trail?.status === "ready" ? trail.byTenant : undefined;
-function workstreamStates(byTenant, workstreams, trail) {
-  const states = { byTenant: new Map, held: new Set };
-  for (const [t, cs] of byTenant) {
+var readyTrail = (trail) => trail?.status === "ready" ? trail.byWorkstream : undefined;
+function workstreamStates(byWorkstream, workstreams, trail) {
+  const states = { byWorkstream: new Map, held: new Set };
+  for (const [t, cs] of byWorkstream) {
     const meta = workstreamMeta(workstreams, t);
     const { wsTrail } = workstreamTrail(trail, t);
     const state = effectiveWsState(cs, meta, wsTrail);
-    states.byTenant.set(t, state);
+    states.byWorkstream.set(t, state);
     if (state !== wsState(cs, meta, wsTrail))
       states.held.add(t);
   }
   return states;
 }
-function detailGroup(detail, tenant, repo, ui) {
-  const wsCards = (Array.isArray(detail.cards) ? detail.cards : []).filter((c) => (c.tenant || "") === tenant);
-  const byTenant = new Map([[tenant, wsCards]]);
-  const states = workstreamStates(byTenant, detail.workstreams, ui.trail);
-  const visible = sidebarCards(wsCards, byTenant, ui.status, states.held, detail.workstreams ?? undefined, readyTrail(ui.trail));
+function detailGroup(detail, workstream, repo, ui) {
+  const { cards } = canonicalSidebarPayload(detail);
+  const wsCards = (Array.isArray(cards) ? cards : []).filter((c) => (c.workstream || "") === workstream);
+  const byWorkstream = new Map([[workstream, wsCards]]);
+  const states = workstreamStates(byWorkstream, detail.workstreams, ui.trail);
+  const visible = sidebarCards(wsCards, byWorkstream, ui.status, states.held, detail.workstreams ?? undefined, readyTrail(ui.trail));
   const repos = [repo, ...wsCards.filter((c) => c.pr?.repo).map((c) => c.pr.repo)];
-  return { tenant, wsCards, visible, state: states.byTenant.get(tenant) ?? "active", name: wsName(tenant, repos) };
+  return { workstream, wsCards, visible, state: states.byWorkstream.get(workstream) ?? "active", name: wsName(workstream, repos) };
 }
 function detailPending(bodyId) {
   return /* @__PURE__ */ jsx46("div", {
@@ -15383,8 +15434,8 @@ function detailStale(dataUpdatedAt, retry) {
   const mins = updated ? Math.max(0, Math.round((Date.now() - updated) / 60000)) : null;
   return detailBanner("ws-detail-stale", `Couldn’t refresh this workstream’s cards. Showing results from ${mins == null ? "earlier" : `${mins} min ago`}.`, retry);
 }
-function useTenantDetail(ctx, tenant, sessionId, open, poll) {
-  const req = tenantCardsRequest(tenant, sessionId);
+function useWorkstreamDetail(ctx, workstream, sessionId, open, poll) {
+  const req = workstreamCardsRequest(workstream, sessionId);
   const active = open && req.enabled;
   const query = useQuery({
     queryKey: [...req.queryKey],
@@ -15395,12 +15446,12 @@ function useTenantDetail(ctx, tenant, sessionId, open, poll) {
   const queryClient = useQueryClient();
   return { query, retry: () => retryQuery(query, queryClient, [...req.queryKey]) };
 }
-function useDetailLiveReport(setLiveDetail, sessionId, tenant, live) {
+function useDetailLiveReport(setLiveDetail, sessionId, workstream, live) {
   useEffect(() => {
-    const report = (on) => setLiveDetail((prev) => nextLiveDetail(prev, sessionId, tenant, on));
+    const report = (on) => setLiveDetail((prev) => nextLiveDetail(prev, sessionId, workstream, on));
     report(live);
     return () => report(false);
-  }, [setLiveDetail, sessionId, tenant, live]);
+  }, [setLiveDetail, sessionId, workstream, live]);
 }
 function summarySection({ h, open, humanTurn, bodyId, archive, body, onToggle }) {
   const head = InitiativeHeader({ ws: h.head, open, bodyId, view: h.view, mode: h.mode, archive: archive.trigger, displayName: h.displayName, subtitle: open ? null : h.subtitle, onToggle });
@@ -15415,16 +15466,16 @@ function summarySection({ h, open, humanTurn, bodyId, archive, body, onToggle })
 function SummaryWorkstream({ ctx, summary, sessionId, ui, poll, visible, setLiveDetail }) {
   const [archivedAt, setArchivedAt] = useState(null);
   const h = summaryCollapsedHeader(summary);
-  const key = h.tenant || "__ungrouped";
+  const key = h.workstream || "__ungrouped";
   const bodyId = wsBodyId(key);
   const humanTurn = summary.human_turn === true;
   const open = ui.wsOpen[key] ?? wsDefaultOpen(h.head.state, humanTurn);
-  const detail = useTenantDetail(ctx, h.tenant, sessionId, open, poll);
+  const detail = useWorkstreamDetail(ctx, h.workstream, sessionId, open, poll);
   const stamp = `${h.cardCount}:${String(summary.latest_activity_at)}`;
-  const archive = useWorkstreamArchive({ ctx, tenant: h.tenant, bodyId, canArchive: h.canArchive, count: h.cardCount, onArchived: () => setArchivedAt(stamp) });
+  const archive = useWorkstreamArchive({ ctx, workstream: h.workstream, bodyId, canArchive: h.canArchive, count: h.cardCount, onArchived: () => setArchivedAt(stamp) });
   const archived = archivedAt === stamp;
   const data = open && !archived ? detail.query.data : undefined;
-  useDetailLiveReport(setLiveDetail, sessionId, h.tenant, data != null && hasLiveChecks(data.workstreams));
+  useDetailLiveReport(setLiveDetail, sessionId, h.workstream, data != null && hasLiveChecks(data.workstreams));
   if (archived)
     return null;
   if (data != null) {
@@ -15433,7 +15484,7 @@ function SummaryWorkstream({ ctx, summary, sessionId, ui, poll, visible, setLive
     const stale = detail.query.isError ? detailStale(detail.query.dataUpdatedAt, detail.retry) : null;
     return /* @__PURE__ */ jsx46(WorkstreamSection, {
       ctx,
-      ws: detailGroup(data, h.tenant, summary.repo, detailUi),
+      ws: detailGroup(data, h.workstream, summary.repo, detailUi),
       ui: detailUi,
       archive,
       stale
@@ -15482,7 +15533,7 @@ var DISABLED_CARDS = { data: undefined, summary: null, scoped: [], isError: fals
 function paneCards(enabled, query) {
   if (!enabled)
     return DISABLED_CARDS;
-  const raw = query.data;
+  const raw = canonicalSidebarPayload(query.data);
   const summary = isWorkstreamsSummaryPayload(raw) ? raw : null;
   const data = summary ? undefined : raw;
   const scoped = Array.isArray(data?.cards) ? data.cards : [];
@@ -15490,7 +15541,7 @@ function paneCards(enabled, query) {
   const loading = raw == null && !isError;
   return { data, summary, scoped, isError, loading };
 }
-var summaryKey = (ws) => typeof ws.tenant === "string" && ws.tenant.trim() || "__ungrouped";
+var summaryKey = (ws) => typeof ws.workstream === "string" && ws.workstream.trim() || "__ungrouped";
 function summaryBody(a) {
   const n = summaryFilterCounts(a.summary.workstreams, a.summary.counts);
   if (!n.all)
@@ -15520,8 +15571,8 @@ function summaryBody(a) {
   }, summaryKey(ws)));
 }
 function paneWorkstreams(a) {
-  const { ctx, scoped, byTenant, states, status, data } = a;
-  const visibleCards = sidebarCards(scoped, byTenant, status, states.held, data?.workstreams, readyTrail(a.ui.trail));
+  const { ctx, scoped, byWorkstream, states, status, data } = a;
+  const visibleCards = sidebarCards(scoped, byWorkstream, status, states.held, data?.workstreams, readyTrail(a.ui.trail));
   if (!visibleCards.length) {
     return /* @__PURE__ */ jsx47(SidebarEmpty, {
       icon: "filter",
@@ -15533,11 +15584,11 @@ function paneWorkstreams(a) {
   }
   const repos = [...new Set(scoped.filter((c) => c.pr?.repo).map((c) => c.pr.repo))];
   const ui = { ...a.ui, workstreams: data?.workstreams, arenas: data?.arenas };
-  return groupWorkstreams(byTenant, visibleCards, repos, states.byTenant).map((ws) => /* @__PURE__ */ jsx47(Workstream, {
+  return groupWorkstreams(byWorkstream, visibleCards, repos, states.byWorkstream).map((ws) => /* @__PURE__ */ jsx47(Workstream, {
     ctx,
     ws,
     ui
-  }, ws.tenant || "__ungrouped"));
+  }, ws.workstream || "__ungrouped"));
 }
 function paneBody(a) {
   if (a.loading)
@@ -15571,16 +15622,16 @@ function staleCardsBanner(isError, dataUpdatedAt, hasData) {
     ]
   });
 }
-function headerCounts(loading, summary, scoped, byTenant, states, data, trail) {
+function headerCounts(loading, summary, scoped, byWorkstream, states, data, trail) {
   if (loading)
     return null;
   if (summary) {
     const { all, active, hot } = summaryFilterCounts(summary.workstreams, summary.counts);
     return { all, active, hot };
   }
-  const ws = workstreamFilterCounts([...states.byTenant.values()]);
-  const heldAttention = [...states.held].filter((t) => states.byTenant.get(t) === "attention").length;
-  const hot = scoped.length ? hotAttention(data?.counts?.unresolved_attention, statusCounts(scoped, byTenant, data?.workstreams, readyTrail(trail)).attention) + heldAttention : 0;
+  const ws = workstreamFilterCounts([...states.byWorkstream.values()]);
+  const heldAttention = [...states.held].filter((t) => states.byWorkstream.get(t) === "attention").length;
+  const hot = scoped.length ? hotAttention(data?.counts?.unresolved_attention, statusCounts(scoped, byWorkstream, data?.workstreams, readyTrail(trail)).attention) + heldAttention : 0;
   return { ...ws, hot };
 }
 function ThreadCardsPane({ ctx, visible = true }) {
@@ -15610,11 +15661,11 @@ function ThreadCardsPane({ ctx, visible = true }) {
   const isLive = !!visible && paneHasLiveChecks(summary, data);
   if (isLive !== live)
     setLive(isLive);
-  const byTenant = groupBy(scoped, (c) => c.tenant || "");
-  const states = workstreamStates(byTenant, data?.workstreams, trail);
+  const byWorkstream = groupBy(scoped, (c) => c.workstream || "");
+  const states = workstreamStates(byWorkstream, data?.workstreams, trail);
   const cardAnchorMs = cardTimerAnchorMs(!!visible && req.enabled, isError, query.dataUpdatedAt);
   const ui = { status, wsOpen, setWsOpen, discOpen, setDiscOpen, cardOpen, setCardOpen, stageOpen, setStageOpen, trail, trailOpen, setTrailOpen, nowMs, cardAnchorMs };
-  const body = paneBody({ ctx, loading, scoped, byTenant, states, status, data, showAll: () => setStatus("all"), ui, summary, sessionId, poll, visible: !!visible, setLiveDetail });
+  const body = paneBody({ ctx, loading, scoped, byWorkstream, states, status, data, showAll: () => setStatus("all"), ui, summary, sessionId, poll, visible: !!visible, setLiveDetail });
   const banner = staleCardsBanner(isError, query.dataUpdatedAt, query.data != null);
   return /* @__PURE__ */ jsxs44("div", {
     className: "fc-sb",
@@ -15622,7 +15673,7 @@ function ThreadCardsPane({ ctx, visible = true }) {
     "data-visible": String(!!visible),
     children: [
       /* @__PURE__ */ jsx47(SidebarHeader, {
-        n: headerCounts(loading, summary, scoped, byTenant, states, data, trail),
+        n: headerCounts(loading, summary, scoped, byWorkstream, states, data, trail),
         status,
         setStatus
       }),

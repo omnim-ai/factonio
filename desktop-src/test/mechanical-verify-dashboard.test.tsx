@@ -21,7 +21,7 @@ const SHA = 'a'.repeat(40)
 const at = (s: number) => 1_800_000_000 + s
 const base = { provider: 'anthropic', model: 'claude-sonnet-4-5', parents: [], block_kind: null, block_reason: null, pr: null, runs: 1, verdict: null, last_outcome: 'completed', last_error: null, summary: null, completed_at: null }
 const pr = (n: number, repo = 'acme/api') => ({ repo, number: n, url: `https://github.com/${repo}/pull/${n}` })
-const c = (o: Rec & { at?: number }): Rec => ({ ...base, tenant: T, status: 'done', created_at: at(o.at ?? 0), ...o })
+const c = (o: Rec & { at?: number }): Rec => ({ ...base, workstream: T, status: 'done', created_at: at(o.at ?? 0), ...o })
 const counts = (o: Rec = {}) => ({ harness_passed: 3, harness_total: 3, formal_hooks: 1, formal_stale: 0, ci_passed: 0, ci_failed: 0, ci_pending: 0, gate_loosening_findings: 0, ...o })
 const gate = (o: Rec): Rec => ({
   decision_id: 'd_aaaaaaaaaaaa', ts: TS, repo: 'acme-api', target_mode: 'pr', branch: null, base_branch: 'main',
@@ -359,7 +359,7 @@ describe('rendered sidebar pipeline', () => {
   const legacyGates = gates.map(({ mechanical_checks, blackbox_mode, ...g }) => ({ ...g, local_layer_a: mechanical_checks, blackbox_mode: blackbox_mode === 'mechanical_only' ? 'layer_a_deterministic' : blackbox_mode }))
   const render = (meta: Rec = { mechanical_verifications: gates }) => {
     env.queryData = {
-      cards: { data: { cards, workstreams: { [T]: { kind: 'feature', max_retries: 3, merged_prs: [], ...meta } } }, isLoading: false, isError: false },
+      cards: { data: { cards, workstreams: { [T]: { mode: 'feature', max_retries: 3, merged_prs: [], ...meta } } }, isLoading: false, isError: false },
       trail: { data: { decisions: [] }, isLoading: false, isError: false },
     }
     const m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })

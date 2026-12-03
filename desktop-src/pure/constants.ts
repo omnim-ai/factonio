@@ -141,7 +141,7 @@ export const DECISION_PRESETS = ['approve_design', 'request_design_revision', 'o
 
 export const EVIDENCE_MAX_BYTES = 16 * 1024
 
-export const TENANT_SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
+export const WORKSTREAM_SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/
 
 export const DH_PAGE = 60
 
@@ -181,7 +181,7 @@ export const STATUS_FILTERS = ['all', 'active', 'attention', 'done']
 export const PHASE_FILTERS = ['all', 'define', 'design', 'build', 'verify']
 
 // --- Workstream modes and /arena ---------------------------------------------
-export const WORKSTREAM_KINDS = new Set(['feature', 'bug', 'quick', 'refactor', 'perf', 'investigate'])
+export const WORKSTREAM_MODES = new Set(['feature', 'bug', 'quick', 'refactor', 'perf', 'investigate'])
 
 export const BADGED_MODES = new Set(['refactor', 'perf', 'investigate'])
 

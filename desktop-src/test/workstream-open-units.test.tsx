@@ -12,7 +12,7 @@ type Rec = Record<string, unknown>
 const T = 'acme-api-open-units'
 const base = { provider: 'anthropic', model: 'm', parents: [], block_kind: null, block_reason: null, runs: 1, verdict: null, last_outcome: 'completed', last_error: null, summary: null, completed_at: null }
 const pr = { repo: 'acme/api', number: 140, url: 'https://github.com/acme/api/pull/140' }
-const c = (o: Rec): Rec => ({ ...base, tenant: T, status: 'done', pr, ...o })
+const c = (o: Rec): Rec => ({ ...base, workstream: T, status: 'done', pr, ...o })
 const BUILD = [c({ id: 'd1', phase: 'define', pr: null, title: '[define] x', created_at: 1 }), c({ id: 'b1', phase: 'implement', title: '[implement] x', created_at: 2 })]
 const VERIFIED = [...BUILD, c({ id: 'v1', phase: 'verify-diff', verdict: 'pass', parents: ['b1'], title: '[verify-diff] x', created_at: 3 }), c({ id: 'v2', phase: 'verify-blackbox', verdict: 'pass', parents: ['b1'], title: '[verify-blackbox] x', created_at: 4 })]
 
@@ -31,7 +31,7 @@ const GATES: Record<string, Rec | null> = {
 
 function render(cards: Rec[], g: Rec | null, filter = 'all') {
   env.queryData = {
-    cards: { data: { cards, workstreams: { [T]: { kind: 'feature', max_retries: 3, merged_prs: [], mechanical_verifications: g ? [g] : [] } } }, isLoading: false, isError: false },
+    cards: { data: { cards, workstreams: { [T]: { mode: 'feature', max_retries: 3, merged_prs: [], mechanical_verifications: g ? [g] : [] } } }, isLoading: false, isError: false },
     trail: { data: { decisions: [] }, isLoading: false, isError: false },
   }
   const m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
@@ -42,7 +42,7 @@ function render(cards: Rec[], g: Rec | null, filter = 'all') {
     fire(find(tree, byAttr('data-value', filter)))
     tree = m.render()
   }
-  const sec = find(tree, n => n.type === 'section' && n.props['data-tenant'] === T)?.node
+  const sec = find(tree, n => n.type === 'section' && n.props['data-workstream'] === T)?.node
   const badge = find(tree, byCls('fc-sb-badge'))
   return { pills: all, state: sec?.props['data-state'] ?? null, open: sec?.props['data-open'] ?? null, badge: badge ? normText(badge.node) : null }
 }
@@ -63,7 +63,7 @@ describe('a workstream with an unfinished Delivery Unit', () => {
   test('a merged unit with a stale live gate stays completed and out of the Active filter', () => {
     const merged = (filter = 'all') => {
       env.queryData = {
-        cards: { data: { cards: BUILD, workstreams: { [T]: { kind: 'feature', max_retries: 3, merged_prs: [140], mechanical_verifications: [GATES.verifying] } } }, isLoading: false, isError: false },
+        cards: { data: { cards: BUILD, workstreams: { [T]: { mode: 'feature', max_retries: 3, merged_prs: [140], mechanical_verifications: [GATES.verifying] } } }, isLoading: false, isError: false },
         trail: { data: { decisions: [] }, isLoading: false, isError: false },
       }
       const m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
@@ -73,7 +73,7 @@ describe('a workstream with an unfinished Delivery Unit', () => {
         fire(find(tree, byAttr('data-value', filter)))
         tree = m.render()
       }
-      const sec = find(tree, n => n.type === 'section' && n.props['data-tenant'] === T)?.node
+      const sec = find(tree, n => n.type === 'section' && n.props['data-workstream'] === T)?.node
       return { pills, state: sec?.props['data-state'] ?? null, open: sec?.props['data-open'] ?? null, units: findAll(tree, byCls('fc-sb-unit')).length }
     }
     expect(merged()).toEqual({ pills: ['All 1', 'Active 0'], state: 'completed', open: 'false', units: 0 })
@@ -95,7 +95,7 @@ const unitCards = (n: number, status = 'done', verified = false): Rec[] => {
 
 function renderUnits(cards: Rec[], gates: Rec[], merged: number[], filter: string) {
   env.queryData = {
-    cards: { data: { cards, workstreams: { [T]: { kind: 'feature', max_retries: 3, merged_prs: merged, mechanical_verifications: gates } } }, isLoading: false, isError: false },
+    cards: { data: { cards, workstreams: { [T]: { mode: 'feature', max_retries: 3, merged_prs: merged, mechanical_verifications: gates } } }, isLoading: false, isError: false },
     trail: { data: { decisions: [] }, isLoading: false, isError: false },
   }
   const m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
@@ -145,31 +145,31 @@ const DONE_T = 'acme-api-done-two-units'
 const ok = (data: unknown): QueryResult => ({ data, isLoading: false, isError: false, dataUpdatedAt: Date.now() })
 const SU = (n: number, merged: boolean) => ({ key: `pr:acme/api#${n}`, kind: 'pr', title: `unit ${n}`, state: merged ? 'merged' : 'running', badge: merged ? 'Merged' : 'Building', tone: merged ? 'ok' : 'info', merged, is_complete: merged })
 const SUMMARIES = [
-  { tenant: T, repo: 'acme/api', kind: 'feature', state: 'active', planned_units: 1, card_count: 1, running_count: 1, framing: { define: 'done', design: null }, units: [SU(141, false)] },
-  { tenant: DONE_T, repo: 'acme/api', kind: 'feature', state: 'completed', planned_units: 2, closed: true, card_count: 140, running_count: 0, can_archive: true, latest_activity_at: 5, framing: { define: 'done', design: null }, units: [SU(1, true), SU(2, true)] },
+  { workstream: T, repo: 'acme/api', mode: 'feature', state: 'active', planned_units: 1, card_count: 1, running_count: 1, framing: { define: 'done', design: null }, units: [SU(141, false)] },
+  { workstream: DONE_T, repo: 'acme/api', mode: 'feature', state: 'completed', planned_units: 2, closed: true, card_count: 140, running_count: 0, can_archive: true, latest_activity_at: 5, framing: { define: 'done', design: null }, units: [SU(1, true), SU(2, true)] },
 ]
-const DETAIL = { cards: unitCards(141, 'running'), workstreams: { [T]: { kind: 'feature', max_retries: 3, merged_prs: [], mechanical_verifications: [] } } }
+const DETAIL = { cards: unitCards(141, 'running'), workstreams: { [T]: { mode: 'feature', max_retries: 3, merged_prs: [], mechanical_verifications: [] } } }
 
 function mountSummary(detail: (o: UseQueryOptions<unknown>) => QueryResult, summary: Record<string, unknown> = {}, rest?: (p: string) => unknown): Mounted {
   env.queryData = {
     workstreams: ok({ workstreams: SUMMARIES, counts: { unresolved_attention: 0, total_cards: 141 }, ...summary }),
-    'tenant-cards': detail,
+    'workstream-cards': detail,
     trail: ok({ decisions: [] }),
   }
   return mountPane({ storage: makeStorage({}), focused: 'sess_demo', ...(rest ? { rest } : {}) })
 }
-const sec = (tree: unknown, t: string): HostNode => get(tree, n => n.type === 'section' && n.props['data-tenant'] === t, `section ${t}`)
-const detailQueries = (t: string) => env.queries.filter(q => q.key[1] === 'tenant-cards' && q.key[3] === t).map(q => [q.key.join('/'), q.enabled, q.interval])
+const sec = (tree: unknown, t: string): HostNode => get(tree, n => n.type === 'section' && n.props['data-workstream'] === t, `section ${t}`)
+const detailQueries = (t: string) => env.queries.filter(q => q.key[1] === 'workstream-cards' && q.key[3] === t).map(q => [q.key.join('/'), q.enabled, q.interval])
 const LOADING_DETAIL = (): QueryResult => ({ data: undefined, isLoading: true, isError: false })
 
 describe('two-tier summary polling', () => {
-  test('collapsed workstreams render from the summary alone: Done 2/2, pills, and no tenant card request', () => {
+  test('collapsed workstreams render from the summary alone: Done 2/2, pills, and no workstream card request', () => {
     const tree = mountSummary(LOADING_DETAIL).render()
     const done = sec(tree, DONE_T)
     expect([done.props['data-open'], done.props['data-state'], normText(get(done, byCls('fc-sb-badge'))), normText(get(done, byCls('fc-sb-ws-frac')))]).toEqual(['false', 'completed', 'Done', '2 /2 units'])
     expect(find(done, byCls('fc-sb-ws-breakdown'))).toBeNull()
     expect(findAll(tree, byCls('fc-sb-pill')).map(h => normText(h.node))).toEqual(['All 2', 'Active 1'])
-    expect(detailQueries(DONE_T)).toEqual([[`factonio/tenant-cards/sess_demo/${DONE_T}`, false, false]])
+    expect(detailQueries(DONE_T)).toEqual([[`factonio/workstream-cards/sess_demo/${DONE_T}`, false, false]])
     expect(env.queries.filter(q => q.key[1] === 'workstreams').map(q => [q.key.join('/'), q.interval])).toEqual([['factonio/workstreams/sess_demo', 15000]])
   })
   test('a default-open workstream lazy-loads its cards with a calm loading state, then renders its units', async () => {
@@ -177,19 +177,19 @@ describe('two-tier summary polling', () => {
     let tree = m.render()
     const open = sec(tree, T)
     expect([open.props['data-open'], find(open, byAttr('role', 'progressbar')) !== null, findAll(open, byCls('fc-sb-unit')).length]).toEqual(['true', true, 0])
-    expect(detailQueries(T)).toEqual([[`factonio/tenant-cards/sess_demo/${T}`, true, 15000]])
+    expect(detailQueries(T)).toEqual([[`factonio/workstream-cards/sess_demo/${T}`, true, 15000]])
     m.rests.length = 0
-    for (const q of env.queries.filter(x => x.key[1] === 'tenant-cards' && x.enabled)) await q.fn({ queryKey: q.key, signal: new AbortController().signal })
-    expect(m.rests.map(r => r.path)).toEqual([`/cards?tenant=${T}&session_id=sess_demo`])
+    for (const q of env.queries.filter(x => x.key[1] === 'workstream-cards' && x.enabled)) await q.fn({ queryKey: q.key, signal: new AbortController().signal })
+    expect(m.rests.map(r => r.path)).toEqual([`/cards?workstream=${T}&session_id=sess_demo`])
     m = mountSummary(o => (o.queryKey[3] === T ? ok(DETAIL) : LOADING_DETAIL()))
     tree = m.render()
     expect(findAll(sec(tree, T), byCls('fc-sb-unit')).map(u => normText(get(u.node, byCls('fc-sb-badge'))))).toEqual(['Building'])
     fire(find(sec(tree, T), byAttr('data-action', 'toggle-ws')))
     tree = m.render()
-    expect([sec(tree, T).props['data-open'], detailQueries(T)]).toEqual(['false', [[`factonio/tenant-cards/sess_demo/${T}`, false, false]]])
+    expect([sec(tree, T).props['data-open'], detailQueries(T)]).toEqual(['false', [[`factonio/workstream-cards/sess_demo/${T}`, false, false]]])
     fire(find(sec(tree, DONE_T), byAttr('data-action', 'toggle-ws')))
     m.render()
-    expect(detailQueries(DONE_T)).toEqual([[`factonio/tenant-cards/sess_demo/${DONE_T}`, true, 15000]])
+    expect(detailQueries(DONE_T)).toEqual([[`factonio/workstream-cards/sess_demo/${DONE_T}`, true, 15000]])
   })
   test('a failed detail fetch shows a retryable error inside the expanded workstream', () => {
     const m = mountSummary(() => ({ data: undefined, isLoading: false, isError: true }))
@@ -197,7 +197,7 @@ describe('two-tier summary polling', () => {
     const err = get(sec(tree, T), byAttr('data-role', 'ws-detail-error'))
     expect(normText(err)).toBe('Couldn’t load this workstream’s cards. Retry')
     fire(find(err, byAttr('data-action', 'retry-ws')))
-    expect(m.client.invalidated).toEqual([`factonio/tenant-cards/sess_demo/${T}`])
+    expect(m.client.invalidated).toEqual([`factonio/workstream-cards/sess_demo/${T}`])
   })
   test('a failed background refresh keeps the cached cards beneath a retryable stale banner', () => {
     const mount = (isError: boolean) => mountSummary(o => (o.queryKey[3] === T ? { ...ok(DETAIL), isError, dataUpdatedAt: Date.now() - 3 * 60000 } : LOADING_DETAIL()))
@@ -207,7 +207,7 @@ describe('two-tier summary polling', () => {
     expect([banner.props['role'], banner.props['className'], normText(banner)]).toEqual(['status', 'fc-sb-banner', 'Couldn’t refresh this workstream’s cards. Showing results from 3 min ago. Retry'])
     expect([s.props['data-open'], find(s, byAttr('data-role', 'ws-detail-error')), findAll(s, byCls('fc-sb-unit')).length]).toEqual(['true', null, 1])
     fire(find(banner, byAttr('data-action', 'retry-ws')))
-    expect(m.client.invalidated).toEqual([`factonio/tenant-cards/sess_demo/${T}`])
+    expect(m.client.invalidated).toEqual([`factonio/workstream-cards/sess_demo/${T}`])
     expect(find(sec(mount(false).render(), T), byAttr('data-role', 'ws-detail-stale'))).toBeNull()
   })
   test('expanded running cards tick from the detail snapshot and freeze while it fails to refresh', () => {
@@ -227,9 +227,9 @@ describe('two-tier summary polling', () => {
   })
   test('an expanded live detail polls every 3s while the summary is older, until collapsed, settled or switched away', () => {
     let gates: Rec[] = [GATES['verifying']!]
-    const detail = (o: UseQueryOptions<unknown>) => (o.queryKey[2] === 'sess_demo' && o.queryKey[3] === T ? ok({ ...DETAIL, workstreams: { [T]: { kind: 'feature', merged_prs: [], mechanical_verifications: gates } } }) : LOADING_DETAIL())
-    const intervals = () => env.queries.filter(q => q.enabled && ['workstreams', 'trail', 'tenant-cards'].includes(String(q.key[1]))).map(q => [q.key[1], q.interval])
-    const FAST = [['workstreams', 3000], ['trail', 3000], ['tenant-cards', 3000]]
+    const detail = (o: UseQueryOptions<unknown>) => (o.queryKey[2] === 'sess_demo' && o.queryKey[3] === T ? ok({ ...DETAIL, workstreams: { [T]: { mode: 'feature', merged_prs: [], mechanical_verifications: gates } } }) : LOADING_DETAIL())
+    const intervals = () => env.queries.filter(q => q.enabled && ['workstreams', 'trail', 'workstream-cards'].includes(String(q.key[1]))).map(q => [q.key[1], q.interval])
+    const FAST = [['workstreams', 3000], ['trail', 3000], ['workstream-cards', 3000]]
     const m = mountSummary(detail)
     m.render()
     let tree = m.render()
@@ -245,18 +245,18 @@ describe('two-tier summary polling', () => {
     gates = []
     m.render()
     m.render()
-    expect(intervals()).toEqual([['workstreams', 15000], ['trail', 15000], ['tenant-cards', 15000]])
+    expect(intervals()).toEqual([['workstreams', 15000], ['trail', 15000], ['workstream-cards', 15000]])
     gates = [GATES['verifying']!]
     m.render()
     m.render()
     expect(intervals()).toEqual(FAST)
     env.focused = 'sess_other'
     m.render()
-    expect(intervals()).toEqual([['workstreams', 15000], ['trail', 15000], ['tenant-cards', 15000]])
+    expect(intervals()).toEqual([['workstreams', 15000], ['trail', 15000], ['workstream-cards', 15000]])
   })
   test('archive stays single-flight with its confirmation when the expanded detail arrives mid-POST', async () => {
     let loaded = false
-    const done = { cards: unitCards(1, 'done').map(x => ({ ...x, tenant: DONE_T })), workstreams: { [DONE_T]: { kind: 'feature', merged_prs: [], mechanical_verifications: [] } } }
+    const done = { cards: unitCards(1, 'done').map(x => ({ ...x, workstream: DONE_T })), workstreams: { [DONE_T]: { mode: 'feature', merged_prs: [], mechanical_verifications: [] } } }
     const post = Promise.withResolvers<unknown>()
     const m = mountSummary(o => (o.queryKey[3] === DONE_T && loaded ? ok(done) : LOADING_DETAIL()), {}, p => (p.endsWith('/archive') ? post.promise : {}))
     let tree = m.render()
@@ -279,7 +279,7 @@ describe('two-tier summary polling', () => {
     post.resolve({ ok: true })
     await tick()
     tree = m.render()
-    expect([m.posts().length, find(tree, n => n.type === 'section' && n.props['data-tenant'] === DONE_T)]).toEqual([1, null])
+    expect([m.posts().length, find(tree, n => n.type === 'section' && n.props['data-workstream'] === DONE_T)]).toEqual([1, null])
   })
   test('archiving a collapsed summary posts once, hides it and invalidates the summaries', async () => {
     const m = mountSummary(LOADING_DETAIL)
@@ -291,7 +291,7 @@ describe('two-tier summary polling', () => {
     await tick()
     tree = m.render()
     expect(m.posts().map(r => r.path)).toEqual([`/workstreams/${DONE_T}/archive`])
-    expect(find(tree, n => n.type === 'section' && n.props['data-tenant'] === DONE_T)).toBeNull()
+    expect(find(tree, n => n.type === 'section' && n.props['data-workstream'] === DONE_T)).toBeNull()
     expect(m.client.invalidated).toEqual(['factonio/workstreams', 'factonio/cards', 'factonio/trail', 'factonio/status'])
   })
 })

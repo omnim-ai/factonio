@@ -194,7 +194,7 @@ const PANEL_NONE = {
   source: 'unset', advisories: [],
 }
 const POLISH_METRICS = (vp: unknown) => ({
-  range: '30d', tenant: null,
+  range: '30d', workstream: null,
   totals: { cards: 9, done: 7, running: 1, blocked: 1, triage: 0, workstreams: 3 },
   phases: {},
   verification: { code: { pass: 4, reject: 1, inconclusive: 0, pass_rate: 0.8 }, behavior: { pass: 3, reject: 1, inconclusive: 1, pass_rate: 0.6 } },
@@ -547,16 +547,16 @@ describe('sparkline math and verdictTone', () => {
 const BASE = { provider: 'anthropic', model: 'claude-sonnet-4-5', parents: [], block_kind: null, block_reason: null, pr: null, runs: 1, verdict: null, last_outcome: 'completed', last_error: null, summary: null, completed_at: null }
 const card = (o: Rec): Rec => ({ ...BASE, ...o })
 const lane = (o: Rec): Rec => card({ status: 'done', phase: 'verify-diff', title: '[verify-diff] lane', created_at: 500, ...o })
-const dec = (o: Rec): Rec => ({ tenant: 'omnim-ai-factonio-wave-2-watchdog-liveness', repo_slug: 'omnim-ai-factonio', supersedes_id: null, superseded_by: [], is_superseded: false, evidence: {}, ...o })
-const consensusRow = (tenant: string, panelId: string, result: string, evidence: Rec = {}, extra: Rec = {}): Rec => dec({
-  id: `d_vpc_${panelId}_${result}`, ts: '2026-11-25T17:00:00.000000Z', tenant, phase: 'verify', actor: 'orchestrator', decision: 'verify_panel_consensus',
+const dec = (o: Rec): Rec => ({ workstream: 'omnim-ai-factonio-wave-2-watchdog-liveness', repo_slug: 'omnim-ai-factonio', supersedes_id: null, superseded_by: [], is_superseded: false, evidence: {}, ...o })
+const consensusRow = (workstream: string, panelId: string, result: string, evidence: Rec = {}, extra: Rec = {}): Rec => dec({
+  id: `d_vpc_${panelId}_${result}`, ts: '2026-11-25T17:00:00.000000Z', workstream, phase: 'verify', actor: 'orchestrator', decision: 'verify_panel_consensus',
   why: 'panel', result, evidence: { panel_id: panelId, has_disagreement: false, disagreement_summary: null, ...evidence }, ...extra,
 })
 
 const T0 = 'acme-api-panel'
 const two = (a: Rec, b: Rec): Rec[] => [
-  lane({ id: 't_l1', tenant: T0, panel_id: 'vp_aa', panel_vendor: 'openai', provider: 'openai', model: 'gpt-5.4', ...a }),
-  lane({ id: 't_l2', tenant: T0, panel_id: 'vp_aa', panel_vendor: 'google', provider: 'google', model: 'gemini-3-pro', ...b }),
+  lane({ id: 't_l1', workstream: T0, panel_id: 'vp_aa', panel_vendor: 'openai', provider: 'openai', model: 'gpt-5.4', ...a }),
+  lane({ id: 't_l2', workstream: T0, panel_id: 'vp_aa', panel_vendor: 'google', provider: 'google', model: 'gemini-3-pro', ...b }),
 ]
 const cw = (cards: unknown, trail: unknown) => computeWorkstreamPanels(cards as never, trail)
 const first = (cards: unknown, trail: unknown) => must(cw(cards, trail)[0], 'panel')
@@ -566,9 +566,9 @@ describe('computeWorkstreamPanels fail-closed consensus', () => {
     expect(first(two({ verdict: 'pass' }, { verdict: 'pass' }), []).consensus).toBe('pending')
     const rec = first(two({ verdict: 'pass' }, { verdict: 'pass' }), [consensusRow(T0, 'vp_aa', 'pass')])
     expect([rec.consensus, rec.vendors]).toEqual(['pass', ['openai', 'google']])
-    const rj = first(two({ verdict: 'pass' }, { verdict: 'reject', summary: 'migration drops idx_cards_tenant without a backfill' }), [])
+    const rj = first(two({ verdict: 'pass' }, { verdict: 'reject', summary: 'migration drops idx_cards_workstream without a backfill' }), [])
     expect([rj.consensus, rj.hasDisagreement]).toEqual(['reject', true])
-    expect(rj.dissent).toEqual({ lead: 'google reject vs openai pass', quote: 'migration drops idx_cards_tenant without a backfill' })
+    expect(rj.dissent).toEqual({ lead: 'google reject vs openai pass', quote: 'migration drops idx_cards_workstream without a backfill' })
     const inc = first(two({ verdict: 'pass' }, { verdict: 'inconclusive', summary: 'No browser available' }), [])
     expect([inc.consensus, inc.hasDisagreement, inc.dissent?.lead]).toEqual(['inconclusive', true, 'google inconclusive vs openai pass'])
   })
@@ -586,19 +586,19 @@ describe('computeWorkstreamPanels fail-closed consensus', () => {
     expect(first(two({ verdict: 'pass' }, { verdict: 'pass' }), [consensusRow(T0, 'vp_aa', 'pass', {}, { is_superseded: true })]).consensus).toBe('pending')
     const newer = lane({ id: 't_n1', panel_id: 'vp_bb', panel_vendor: 'openai', verdict: null, status: 'running', created_at: 900 })
     expect(cw([...two({ verdict: 'pass' }, { verdict: 'pass' }), newer], []).map(p => p.id)).toEqual(['vp_bb', 'vp_aa'])
-    expect(cw([card({ id: 't_x', tenant: T0, phase: 'implement', status: 'done' })], [])).toEqual([])
+    expect(cw([card({ id: 't_x', workstream: T0, phase: 'implement', status: 'done' })], [])).toEqual([])
     expect(cw(null, null)).toEqual([])
   })
 })
 
 // Expected-lane membership: a recorded/spawned 4-lane panel shrunk to its 2 diff lanes.
-const FOUR = ['openai', 'google', 'openai', 'google'].map((v, i) => lane({ id: `t_${i}`, tenant: T0, panel_id: 'vp_m4', panel_vendor: v, phase: i < 2 ? 'verify-diff' : 'verify-blackbox', verdict: 'pass' }))
+const FOUR = ['openai', 'google', 'openai', 'google'].map((v, i) => lane({ id: `t_${i}`, workstream: T0, panel_id: 'vp_m4', panel_vendor: v, phase: i < 2 ? 'verify-diff' : 'verify-blackbox', verdict: 'pass' }))
 const rec4 = (result = 'pass', ev: Rec = {}) => consensusRow(T0, 'vp_m4', result, {
   lanes: FOUR.map(c => ({ task_id: c['id'], phase: c['phase'], vendor: c['panel_vendor'], status: 'done', verdict: 'pass' })),
   lane_fingerprint: FOUR.map(c => [c['id'], 'pass']), ...ev,
 })
 const SPAWN4 = dec({
-  id: 'd_sv_m4', ts: '2026-11-25T16:00:00.000000Z', tenant: T0, phase: 'verify', actor: 'orchestrator', decision: 'spawn_verify', why: 'panel', result: 'spawned',
+  id: 'd_sv_m4', ts: '2026-11-25T16:00:00.000000Z', workstream: T0, phase: 'verify', actor: 'orchestrator', decision: 'spawn_verify', why: 'panel', result: 'spawned',
   evidence: { panel_id: 'vp_m4', panel_lanes: [
     { vendor: 'openai', label: 'openai', verify_diff_task_id: 't_0', verify_blackbox_task_id: 't_2' },
     { vendor: 'google', label: 'google', verify_diff_task_id: 't_1', verify_blackbox_task_id: 't_3' },
@@ -635,7 +635,7 @@ describe('computeWorkstreamPanels missing expected lanes', () => {
     const full = first(FOUR, [SPAWN4, rec4()])
     expect([full.consensus, full.missingLaneIds, full.expectedLaneCount, full.reason]).toEqual(['pass', [], 4, null])
     // A recorded pass covers only the lanes it evaluated; a new lane waits for re-evaluation.
-    const grown = [...FOUR, lane({ id: 't_9', tenant: T0, panel_id: 'vp_m4', panel_vendor: 'openai', verdict: 'pass' })]
+    const grown = [...FOUR, lane({ id: 't_9', workstream: T0, panel_id: 'vp_m4', panel_vendor: 'openai', verdict: 'pass' })]
     expect(first(grown, [rec4()]).consensus).toBe('pending')
     expect(first(two({ verdict: 'pass' }, { verdict: 'pass' }), [consensusRow(T0, 'vp_aa', 'pass')]).expectedLaneCount).toBeNull()
   })
@@ -643,36 +643,36 @@ describe('computeWorkstreamPanels missing expected lanes', () => {
 
 // --- sidebar verification panels ----------------------------------------------------------------
 
-const WS_DIS = 'omnim-ai-factonio-tenant-card-index'
+const WS_DIS = 'omnim-ai-factonio-workstream-card-index'
 const WS_PEND = 'omnim-ai-factonio-watchdog-liveness'
 const WS_REC = 'omnim-ai-factonio-recorded-panel'
 const WS_MISS = 'omnim-ai-factonio-shrunk-panel'
 // The same disagreeing panel plus a still-running Behavior lane: a mixed-phase panel keeps the full strip.
 const WS_DISM = 'omnim-ai-factonio-mixed-panel'
 const PR214 = { repo: 'omnim-ai/factonio', number: 214, url: 'https://github.com/omnim-ai/factonio/pull/214' }
-const REASON = 'migration drops idx_cards_tenant without a backfill; rollback leaves orphaned rows'
+const REASON = 'migration drops idx_cards_workstream without a backfill; rollback leaves orphaned rows'
 const google = { panel_vendor: 'google', provider: 'google', model: 'gemini-3-pro' }
 const openai = { panel_vendor: 'openai', provider: 'openai', model: 'gpt-5.4' }
 const anthropic = { panel_vendor: 'anthropic', provider: 'anthropic', model: 'claude-opus-5-5' }
 const PANEL_CARDS = [
-  card({ id: 't_imp', tenant: WS_DIS, phase: 'implement', status: 'done', title: '[implement] index migration', pr: PR214, created_at: 100 }),
-  lane({ id: 't_8f2a', tenant: WS_DIS, panel_id: 'vp_9a4c1e', ...google, verdict: 'reject', pr: PR214, title: '[verify-diff] lane google', summary: REASON }),
-  lane({ id: 't_8f2b', tenant: WS_DIS, panel_id: 'vp_9a4c1e', ...openai, verdict: 'pass', pr: PR214, title: '[verify-diff] lane openai' }),
-  lane({ id: 't_8f2c', tenant: WS_DIS, panel_id: 'vp_9a4c1e', ...anthropic, verdict: 'inconclusive', pr: PR214, title: '[verify-diff] lane anthropic', summary: 'Could not reproduce locally', created_at: 501 }),
-  card({ id: 't_w1', tenant: WS_PEND, phase: 'implement', status: 'done', title: '[implement] liveness', created_at: 100 }),
-  lane({ id: 't_w2', tenant: WS_PEND, panel_id: 'vp_c20d55', ...openai, verdict: 'pass', title: '[verify-blackbox] lane openai', phase: 'verify-blackbox' }),
-  lane({ id: 't_w3', tenant: WS_PEND, panel_id: 'vp_c20d55', ...google, verdict: null, status: 'running', title: '[verify-blackbox] lane google', phase: 'verify-blackbox' }),
-  lane({ id: 't_r1', tenant: WS_REC, panel_id: 'vp_3f71b0', panel_vendor: 'openai', verdict: 'pass' }),
-  lane({ id: 't_r2', tenant: WS_REC, panel_id: 'vp_3f71b0', panel_vendor: 'google', verdict: 'pass' }),
-  lane({ id: 't_r3', tenant: WS_REC, panel_id: 'vp_3f71b0', panel_vendor: 'openai', verdict: 'pass', phase: 'verify-blackbox' }),
-  lane({ id: 't_r4', tenant: WS_REC, panel_id: 'vp_3f71b0', panel_vendor: 'google', verdict: 'pass', phase: 'verify-blackbox' }),
-  lane({ id: 't_m0', tenant: WS_MISS, panel_id: 'vp_5e0d12', panel_vendor: 'openai', verdict: 'pass' }),
-  lane({ id: 't_m1', tenant: WS_MISS, panel_id: 'vp_5e0d12', panel_vendor: 'google', verdict: 'pass' }),
-  card({ id: 't_ximp', tenant: WS_DISM, phase: 'implement', status: 'done', title: '[implement] index migration', created_at: 100 }),
-  lane({ id: 't_9f2a', tenant: WS_DISM, panel_id: 'vp_9a4c2f', ...google, verdict: 'reject', title: '[verify-diff] lane google', summary: REASON }),
-  lane({ id: 't_9f2b', tenant: WS_DISM, panel_id: 'vp_9a4c2f', ...openai, verdict: 'pass', title: '[verify-diff] lane openai' }),
-  lane({ id: 't_9f2c', tenant: WS_DISM, panel_id: 'vp_9a4c2f', ...anthropic, verdict: 'inconclusive', title: '[verify-diff] lane anthropic', summary: 'Could not reproduce locally', created_at: 501 }),
-  lane({ id: 't_9f2d', tenant: WS_DISM, panel_id: 'vp_9a4c2f', ...openai, verdict: null, status: 'running', title: '[verify-blackbox] lane openai', phase: 'verify-blackbox', created_at: 502 }),
+  card({ id: 't_imp', workstream: WS_DIS, phase: 'implement', status: 'done', title: '[implement] index migration', pr: PR214, created_at: 100 }),
+  lane({ id: 't_8f2a', workstream: WS_DIS, panel_id: 'vp_9a4c1e', ...google, verdict: 'reject', pr: PR214, title: '[verify-diff] lane google', summary: REASON }),
+  lane({ id: 't_8f2b', workstream: WS_DIS, panel_id: 'vp_9a4c1e', ...openai, verdict: 'pass', pr: PR214, title: '[verify-diff] lane openai' }),
+  lane({ id: 't_8f2c', workstream: WS_DIS, panel_id: 'vp_9a4c1e', ...anthropic, verdict: 'inconclusive', pr: PR214, title: '[verify-diff] lane anthropic', summary: 'Could not reproduce locally', created_at: 501 }),
+  card({ id: 't_w1', workstream: WS_PEND, phase: 'implement', status: 'done', title: '[implement] liveness', created_at: 100 }),
+  lane({ id: 't_w2', workstream: WS_PEND, panel_id: 'vp_c20d55', ...openai, verdict: 'pass', title: '[verify-blackbox] lane openai', phase: 'verify-blackbox' }),
+  lane({ id: 't_w3', workstream: WS_PEND, panel_id: 'vp_c20d55', ...google, verdict: null, status: 'running', title: '[verify-blackbox] lane google', phase: 'verify-blackbox' }),
+  lane({ id: 't_r1', workstream: WS_REC, panel_id: 'vp_3f71b0', panel_vendor: 'openai', verdict: 'pass' }),
+  lane({ id: 't_r2', workstream: WS_REC, panel_id: 'vp_3f71b0', panel_vendor: 'google', verdict: 'pass' }),
+  lane({ id: 't_r3', workstream: WS_REC, panel_id: 'vp_3f71b0', panel_vendor: 'openai', verdict: 'pass', phase: 'verify-blackbox' }),
+  lane({ id: 't_r4', workstream: WS_REC, panel_id: 'vp_3f71b0', panel_vendor: 'google', verdict: 'pass', phase: 'verify-blackbox' }),
+  lane({ id: 't_m0', workstream: WS_MISS, panel_id: 'vp_5e0d12', panel_vendor: 'openai', verdict: 'pass' }),
+  lane({ id: 't_m1', workstream: WS_MISS, panel_id: 'vp_5e0d12', panel_vendor: 'google', verdict: 'pass' }),
+  card({ id: 't_ximp', workstream: WS_DISM, phase: 'implement', status: 'done', title: '[implement] index migration', created_at: 100 }),
+  lane({ id: 't_9f2a', workstream: WS_DISM, panel_id: 'vp_9a4c2f', ...google, verdict: 'reject', title: '[verify-diff] lane google', summary: REASON }),
+  lane({ id: 't_9f2b', workstream: WS_DISM, panel_id: 'vp_9a4c2f', ...openai, verdict: 'pass', title: '[verify-diff] lane openai' }),
+  lane({ id: 't_9f2c', workstream: WS_DISM, panel_id: 'vp_9a4c2f', ...anthropic, verdict: 'inconclusive', title: '[verify-diff] lane anthropic', summary: 'Could not reproduce locally', created_at: 501 }),
+  lane({ id: 't_9f2d', workstream: WS_DISM, panel_id: 'vp_9a4c2f', ...openai, verdict: null, status: 'running', title: '[verify-blackbox] lane openai', phase: 'verify-blackbox', created_at: 502 }),
 ]
 const MISS_LANES = ['t_m0', 't_m1', 't_m2', 't_m3'].map(task_id => ({ task_id, status: 'done', verdict: 'pass' }))
 const PANEL_TRAIL = { decisions: [consensusRow(WS_REC, 'vp_3f71b0', 'pass'), consensusRow(WS_MISS, 'vp_5e0d12', 'pass', { lanes: MISS_LANES })], summary: { total: 2 }, filters: {} }
@@ -681,7 +681,7 @@ const isPanelStrip = (n: HostNode): boolean => { const c = cls(n).split(/\s+/); 
 const isPanelFoot = clsIs('fc-sb-panel-foot')
 const isAnyPanel = (n: HostNode): boolean => isPanelStrip(n) || isPanelFoot(n)
 const RAW_ID = /\b(?:vp|ar|t)_[a-z0-9_]+\b/gi
-const section = (tree: unknown, tenant: string): Hit | null => find(tree, n => n.type === 'section' && n.props['data-tenant'] === tenant)
+const section = (tree: unknown, workstream: string): Hit | null => find(tree, n => n.type === 'section' && n.props['data-workstream'] === workstream)
 const articles = (ns: readonly HostNode[]): HostNode[] => ns.filter(ch => ch.type === 'article')
 
 /** The panel's host list: the lane cards rendered beside it, then the strip / footer itself. */
@@ -699,8 +699,8 @@ const nested = (st: HostNode) => ({ vendors: findAll(st, clsIs('fc-sb-vendors'))
 const panelAttrs = (st: HostNode) => ({ label: prop(st, 'aria-label'), role: prop(st, 'role'), consensus: prop(st, 'data-consensus'), disagree: prop(st, 'data-disagree') })
 
 // Every lane card renders above the panel: the flat inline footer replaces the full strip.
-function readFoot(tree: unknown, tenant: string) {
-  const sec = section(tree, tenant)
+function readFoot(tree: unknown, workstream: string) {
+  const sec = section(tree, workstream)
   const st = sec === null ? null : find(sec.node, isPanelFoot)
   if (sec === null || st === null) return null
   const detail = find(sec.node, clsIs('fc-sb-detail-f'))
@@ -727,8 +727,8 @@ function readCallout(c: HostNode) {
 
 interface StripInit { compact: unknown; open: unknown; expanded: unknown; bar: string; body: boolean }
 
-function readStrip(tree: unknown, tenant: string, init: Record<string, StripInit>) {
-  const sec = section(tree, tenant)
+function readStrip(tree: unknown, workstream: string, init: Record<string, StripInit>) {
+  const sec = section(tree, workstream)
   const st = sec === null ? null : find(sec.node, isPanelStrip)
   if (sec === null || st === null) return null
   const bar = get(st.node, clsIs('fc-sb-strip-bar'))
@@ -736,7 +736,7 @@ function readStrip(tree: unknown, tenant: string, init: Record<string, StripInit
   return {
     ...panelAttrs(st.node),
     ...hostCards(st),
-    init: init[tenant] ?? null,
+    init: init[workstream] ?? null,
     tone: prop(st.node, 'data-tone'),
     tag: { tone: prop(tag, 'data-tone'), text: normText(tag) },
     summary: normText(get(bar, clsIs('fc-sb-strip-sum'))),
@@ -774,16 +774,16 @@ function openPanels(m: Mounted, tree: unknown): unknown {
   return t
 }
 
-const tenants = (tree: unknown): string[] => findAll(tree, n => n.type === 'section').map(h => String(h.node.props['data-tenant']))
+const workstreamsOf = (tree: unknown): string[] => findAll(tree, n => n.type === 'section').map(h => String(h.node.props['data-workstream']))
 
 // Record each panel strip's default fold state, then expand folded (clean-pass) strips to read their body.
 function unfoldStrips(m: Mounted, tree: unknown, init: Record<string, StripInit>): unknown {
   let t = tree
-  for (const tenant of tenants(t)) {
-    const st = opt(section(t, tenant), s => find(s, isPanelStrip))
+  for (const workstream of workstreamsOf(t)) {
+    const st = opt(section(t, workstream), s => find(s, isPanelStrip))
     if (st === null || st === undefined) continue
     const bar = get(st.node, clsIs('fc-sb-strip-bar'))
-    init[tenant] = { compact: prop(st.node, 'data-compact'), open: prop(st.node, 'data-open'), expanded: prop(bar, 'aria-expanded'), bar: normText(bar), body: find(st.node, clsIs('fc-sb-strip-body')) !== null }
+    init[workstream] = { compact: prop(st.node, 'data-compact'), open: prop(st.node, 'data-open'), expanded: prop(bar, 'aria-expanded'), bar: normText(bar), body: find(st.node, clsIs('fc-sb-strip-body')) !== null }
     if (st.node.props['data-open'] !== 'false') continue
     fire(find(st.node, byAttr('data-action', 'toggle-strip')))
     t = m.render()
@@ -814,7 +814,7 @@ function headerOpenPill(tree: unknown) {
 }
 
 const flowsOf = (tree: unknown): Record<string, unknown> => Object.fromEntries(findAll(tree, n => n.type === 'section').map(h =>
-  [String(h.node.props['data-tenant']), opt(find(h.node, clsIs('fc-vf')), n => prop(n, 'aria-label'))]))
+  [String(h.node.props['data-workstream']), opt(find(h.node, clsIs('fc-vf')), n => prop(n, 'aria-label'))]))
 
 function mountPanels(trail: QueryResult): Mounted {
   env.queryData = { cards: ok({ cards: PANEL_CARDS }), trail }
