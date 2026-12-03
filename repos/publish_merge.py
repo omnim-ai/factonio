@@ -24,7 +24,7 @@ from ..store_kanban import (
     select_list,
     table_columns,
 )
-from ..trail import MAX_LIMIT, query_decisions
+from ..trail import find_active_spawn_verify
 from ..validators import (
     OWNER_REPO_RE,
     normalize_repo,
@@ -402,20 +402,15 @@ def _read_verify_cards() -> Optional[CardRuns]:
     return [(t, runs.get(t["id"], [])) for t in tasks]
 
 
-def _latest_spawn_verify(repo_spec: str, pr_number: int) -> tuple[bool, Optional[dict[str, Any]]]:
+def _latest_spawn_verify(full_repo: str, pr_number: int) -> tuple[bool, Optional[dict[str, Any]]]:
     """``(readable, newest active spawn_verify row for the PR across every tenant)`` from `trail.db` (read-only)."""
     try:
-        rows = query_decisions(repo=repo_spec, phase="verify", limit=MAX_LIMIT)
+        return True, find_active_spawn_verify(full_repo, pr_number)
     except sqlite3.OperationalError as exc:
         # A `trail.db` whose schema is not created yet holds no rows (deliberately narrow: any other error refuses).
         return (True, None) if str(exc).startswith("no such table") else (False, None)
     except (sqlite3.Error, OSError, ValueError):
         return False, None
-    for row in rows:
-        ev = row.get("evidence") or {}
-        if row.get("decision") == "spawn_verify" and not row.get("is_superseded") and ev.get("pr_number") == pr_number:
-            return True, row
-    return True, None
 
 
 def _card_verdict_refusal(task: Mapping[str, Any], runs: list[dict[str, Any]]) -> Optional[str]:
@@ -468,7 +463,7 @@ def _card_panel_ids(cards: CardRuns) -> list[str]:
     return sorted({str(tag["panel_id"]) for t, _ in cards if (tag := parse_panel_tag(t.get("body"))) is not None})
 
 
-def verify_state_refusal(repo_spec: str, full_repo: str, pr_number: int) -> Optional[str]:
+def verify_state_refusal(full_repo: str, pr_number: int) -> Optional[str]:
     """Why existing Verify / Panel state for ``full_repo#pr_number`` forbids a merge, or ``None`` when there is none
     or it passes. Cards and ``spawn_verify`` rows are matched by the PR identity alone, never by a caller tenant.
     Any active Verification card is pending; the newest active ``spawn_verify`` round decides (a panel by
@@ -476,7 +471,7 @@ def verify_state_refusal(repo_spec: str, full_repo: str, pr_number: int) -> Opti
     active round, panel-stamped cards refuse (no roster proves consensus) and only unpaneled legacy cards fall back
     to newest-per-phase; unreadable state refuses. Strictly read-only."""
     cards = _read_verify_cards()
-    readable, row = _latest_spawn_verify(repo_spec, pr_number)
+    readable, row = _latest_spawn_verify(full_repo, pr_number)
     if cards is None or not readable:
         return "Verification state for this PR could not be read; refusing to merge"
     key = full_repo.lower()
@@ -619,11 +614,11 @@ def _merge_pr(
     )
     if refusal is not None:
         return refusal
-    verify_refusal = verify_state_refusal(repo_spec, str(gate["repo"]), int(pr_number))
+    verify_refusal = verify_state_refusal(str(gate["repo"]), int(pr_number))
     if verify_refusal is not None:
         return {"ok": False, "merged": False, "queued": False, "refused": True, "check": "verify_state",
                 "error": f"PR #{int(pr_number)} failed the Verify gate: {verify_refusal}", "gate": gate}
-    host = repo_host(get_repo(repo_spec))
+    host = repo_host(get_repo(str(gate["repo"])))
     try:
         proc = _run_gh_merge(gate, pr_number, resolved, delete_branch, host)
     except ValueError as exc:

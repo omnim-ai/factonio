@@ -400,11 +400,14 @@ def _verify_card(kind: str, tenant: str = "t-m", panel: str = "") -> str:
                               assignee="factonio", tenant=tenant, skills=[f"factonio:verify-{kind}"])
 
 
-def _spawn_row(tenant: str = "t-m", **evidence: Any) -> None:
+def _spawn_row(tenant: str = "t-m", repo_slug: str = "acme-sample", **evidence: Any) -> None:
     from factonio import trail
 
-    trail.log_decision("spawn_verify", tenant=tenant, repo_slug="acme-sample", phase="verify", why="spawned",
+    trail.log_decision("spawn_verify", tenant=tenant, repo_slug=repo_slug, phase="verify", why="spawned",
                        evidence={"pr_number": 21, **evidence}, result="spawned")
+
+
+SPELLINGS = ("https://github.com/acme/sample", "acme/sample.git", "git@github.com:acme/sample.git", "ACME/Sample")
 
 
 class TestMergePrHardening(unittest.TestCase):
@@ -493,6 +496,68 @@ class TestMergePrHardening(unittest.TestCase):
         _spawn_row(panel_id="vp_def456", panel_lanes=[])
         res, gh = self._merge(tenant="t-m")
         self._refused(res, gh, "no recorded lane roster")
+
+    def _merge_as(self, spec: str) -> tuple[dict[str, Any], FakeGh]:
+        from factonio.repos import merge_pr
+
+        gh = FakeGh()
+        with mock.patch("factonio.repos._run_gh", gh):
+            return merge_pr(spec, 21, expected_head_sha=SHA), gh
+
+    def _passing_then_incomplete_round(self, repo_slug: str = "acme-sample") -> None:
+        from tests._repo_fixtures import _complete
+
+        code, behavior = _verify_card("code"), _verify_card("behavior")
+        _complete(code, "pass")
+        _complete(behavior, "pass")
+        _spawn_row(repo_slug=repo_slug, verify_code_task_id=code, verify_behavior_task_id=behavior)
+        _spawn_row(repo_slug=repo_slug, verify_code_task_id=code, verify_behavior_task_id="t_gone")
+
+    def test_unrelated_trail_volume_never_evicts_the_authoritative_round(self):
+        from factonio import trail
+
+        self._passing_then_incomplete_round()
+        for i in range(1005):
+            trail.log_decision("note", tenant="t-m", repo_slug="acme-sample", phase="verify", why=f"n{i}",
+                               evidence={"pr_number": 21 + i % 2})
+        res, gh = self._merge()
+        self._refused(res, gh, "the behavior check card t_gone was not found")
+        self.assertEqual(res["check"], "verify_state")
+
+    def test_every_repo_spelling_reaches_the_same_verify_state(self):
+        self._passing_then_incomplete_round()
+        for spec in SPELLINGS:
+            with self.subTest(spec=spec):
+                res, gh = self._merge_as(spec)
+                self._refused(res, gh, "the behavior check card t_gone was not found")
+                self.assertEqual((res["check"], res["gate"]["repo"]), ("verify_state", REPO))
+        _spawn_row(panel_id="vp_url001", panel_lanes=[{"verify_code_task_id": "t_lost"}])
+        for spec in SPELLINGS:
+            with self.subTest(panel=spec):
+                self._refused(*self._merge_as(spec), "Verification panel vp_url001 consensus is")
+
+    def test_unregistered_repo_spellings_match_the_spawned_slug(self):
+        self._passing_then_incomplete_round(repo_slug="org-plain")
+        for spec in ("org/plain", "https://github.com/org/plain", "org/plain.git"):
+            with self.subTest(spec=spec):
+                res, gh = self._merge_as(spec)  # the acme/sample cards never satisfy an org/plain round
+                self._refused(res, gh, "Verification is incomplete: the code check card")
+                self.assertEqual(res["gate"]["repo"], "org/plain")
+
+    def test_every_repo_spelling_runs_the_pinned_formal_spec_gate(self):
+        from factonio.repos import pr_gate
+
+        with mock.patch.object(pr_gate, "verify_commit", return_value=None), \
+                mock.patch.object(pr_gate, "is_git_repo", return_value=True), \
+                mock.patch.object(pr_gate, "check_formal_specs_at_commit", return_value={"formal_specs": ["f"]}), \
+                mock.patch.object(pr_gate, "_fetch_gate_refs") as fetch:
+            for spec in (REPO, *SPELLINGS):
+                with self.subTest(spec=spec):
+                    res, gh = self._merge_as(spec)
+                    self.assertEqual((res["merged"], res.get("refused")), (False, True), res)
+                    self.assertIn("required formal_spec hooks cannot be verified", json.dumps(res))
+                    self.assertFalse([c for c in gh.calls if c[:2] == ["pr", "merge"]])
+        self.assertEqual(fetch.call_count, 1 + len(SPELLINGS))
 
     def test_unreadable_verification_state_fails_closed(self):
         Path(os.environ["HERMES_KANBAN_DB"]).mkdir()
@@ -709,6 +774,18 @@ class TestPolicyGate(unittest.TestCase):
                 want = "approve" if key == "policy" else "block"
                 self.assertEqual(decide(**{**base, key: value}), want)
         self.assertEqual(decide(**{**base, "is_worker": True, "policy": "auto"}), "block")
+
+    def test_every_repo_spelling_binds_the_same_policy_and_escalation(self):
+        from factonio.repos import update_repo
+
+        want = self.gate.escalation_key("factonio_merge_pr", self.merge_args)
+        self.assertIsNotNone(want)
+        update_repo(REPO, merge_policy="auto")
+        for spec in SPELLINGS:
+            with self.subTest(spec=spec):
+                self.assertEqual(self.gate.effective_tool_policy("factonio_merge_pr", spec), "auto")
+                key = self.gate.escalation_key("factonio_merge_pr", {**self.merge_args, "repo": spec})
+                self.assertEqual(key, want)
 
     def test_other_tools_fast_return_none_without_any_policy_work(self):
         with mock.patch.object(self.gate, "is_worker_profile", side_effect=AssertionError("not fast")):

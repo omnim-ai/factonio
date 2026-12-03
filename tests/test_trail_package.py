@@ -37,7 +37,7 @@ LEGACY_PUBLIC = (
 # Public names added after the package split.
 ADDED_PUBLIC = ("merged_prs_from_trail", "workstream_repos_from_trail", "deterministic_verify_from_trail",
                 "find_deterministic_verify_receipt", "LiveCheckTracker", "merge_live_gates", "read_live_check_progress",
-                "RESERVED_SYSTEM_DECISIONS", "validate_user_decision")
+                "RESERVED_SYSTEM_DECISIONS", "validate_user_decision", "find_active_spawn_verify")
 # Stdlib/typing names `trail.py` had at module scope (reachable as `factonio.trail.<name>`, e.g. by `mock.patch`).
 LEGACY_MODULE_SCOPE = (
     "Any", "Callable", "ContextVar", "Counter", "Iterable", "Iterator", "Mapping", "Optional", "Path", "TypeVar",

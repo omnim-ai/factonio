@@ -696,6 +696,30 @@ def find_deterministic_verify_receipt(
     return None
 
 
+def find_active_spawn_verify(repo: str, pr_number: int, *, db_path: Optional[Path] = None) -> Optional[dict[str, Any]]:
+    """The newest non-superseded ``spawn_verify`` row for ``repo#pr_number`` across every tenant, or ``None``.
+
+    Selected at the storage boundary (decision, repository spellings and supersession in SQL, the PR over every
+    remaining row) with no display cap, so unrelated trail rows can never push the authoritative round out of view.
+    Read-only (``mode=ro``): an absent `trail.db` yields ``None``; ``sqlite3.Error`` / ``OSError`` propagate so the
+    caller can fail closed. ``ValueError`` on a malformed repo or PR number.
+    """
+    require_clean_str(repo, "repo", non_empty=True)
+    pr = validate_pr_number(pr_number)
+    path = resolve_db_path(db_path)
+    if not path.is_file():
+        return None
+    raw = repo.strip()
+    slugs = [raw, resolve_repo_slug(raw), normalize_repo(raw)[1]]
+    with closing(query_trail_ro(path)) as conn:
+        cursor = conn.execute(_ACTIVE_DV_SQL.format(where="AND d.repo_slug IN (?, ?, ?)"), ["spawn_verify", *slugs])
+        for row in cursor:
+            found = row_to_dict(row)
+            if found["evidence"].get("pr_number") == pr:
+                return {**found, "superseded_by": [], "is_superseded": False}
+    return None
+
+
 def _status_of(value: Any) -> Optional[str]:
     status = value.get("status") if isinstance(value, Mapping) else None
     return status if isinstance(status, str) and status in PHASE_3A_STATUSES else None

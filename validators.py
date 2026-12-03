@@ -27,15 +27,17 @@ _GITHUB_URL_RE = re.compile(
     r"\A(?:https?://github\.com/|git@github\.com:)([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?\Z"
 )
 OWNER_REPO_RE = re.compile(r"\A([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)\Z")
+_OWNER_REPO_SPEC_RE = re.compile(r"\A([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?\Z")
 _CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]+")
 
 RunGit = Callable[..., Any]  # (args, *, cwd) -> CompletedProcess
 
 
 def normalize_repo(repo_spec: str) -> tuple[str, str]:
-    """Normalize `owner/repo` or GitHub URL into (`owner/repo`, `slug`)."""
+    """Normalize `owner/repo` (optionally ``.git``-suffixed, like a clone URL) or a GitHub URL into
+    (`owner/repo`, `slug`)."""
     raw = repo_spec or ""
-    m = _GITHUB_URL_RE.fullmatch(raw) or OWNER_REPO_RE.fullmatch(raw)
+    m = _GITHUB_URL_RE.fullmatch(raw) or _OWNER_REPO_SPEC_RE.fullmatch(raw)
     if not m or _CONTROL_CHARS_RE.search(repo_spec):
         raise ValueError(
             f"Invalid GitHub repository {repo_spec!r}; expected 'owner/repo' or a GitHub HTTPS/SSH URL."

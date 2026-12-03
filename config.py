@@ -20,7 +20,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback (in-process lock on
 
 from .store_kanban import get_hermes_home_path as get_hermes_home_path  # re-export
 from .store_kanban import get_root_hermes_home_path as get_root_hermes_home_path  # re-export
-from .validators import is_local_only_entry, safe_tenant_dirname
+from .validators import is_local_only_entry, normalize_repo, safe_tenant_dirname
 from .validators import single_line as single_line  # re-export
 from .vocabulary import (  # re-exports: canonical vocabularies live in `vocabulary`
     DESIGN_APPROVAL_POLICIES as DESIGN_APPROVAL_POLICIES,
@@ -612,11 +612,23 @@ def list_repos() -> dict[str, dict[str, Any]]:
 
 
 def get_repo(slug_or_full: str) -> Optional[dict[str, Any]]:
-    """Find a registered repository by slug or owner/repo name."""
+    """Find a registered repository by slug, owner/repo name, or any spelling `normalize_repo` canonicalizes to it
+    (a GitHub URL or a ``.git`` suffix), so every caller resolves one canonical entry."""
     needle = (slug_or_full or "").strip().lower()
     if not needle:
         return None
     repos = list_repos()
+    entry = _registered_entry(repos, needle)
+    if entry is not None:
+        return entry
+    try:
+        canonical = normalize_repo(needle)[0]
+    except ValueError:
+        return None
+    return _registered_entry(repos, canonical) if canonical != needle else None
+
+
+def _registered_entry(repos: Mapping[str, Any], needle: str) -> Optional[dict[str, Any]]:
     if needle in repos:
         entry = dict(repos[needle])
         entry.setdefault("slug", needle)
