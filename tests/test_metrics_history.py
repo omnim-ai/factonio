@@ -1156,7 +1156,7 @@ SEAMS = {
     "record_metric_snapshot", "compute_metrics", "default_kanban_db_path", "query_decisions", "summarize_trail",
     "summarize_metric_snapshots", "best_effort", "list_repos", "resolve_default_max_retries",
     "get_root_hermes_home_path", "list_arena_summaries", "workstream_modes_from_trail",
-    "workstream_repos_from_trail", "merged_prs_from_trail", "mechanical_verify_from_trail",
+    "workstream_repos_from_trail", "merged_prs_from_trail", "mechanical_verify_from_trail", "governing_decisions_from_trail",
     "read_live_check_progress", "_open_ro", "_table_columns", "logger", "read_summary_details",
 }
 OWNED = {
@@ -1171,7 +1171,7 @@ LEGACY_REEXPORTS = {
                "resolve_default_max_retries"),
     "store_kanban": ("chunked_in_query", "open_kanban_ro", "resolve_kanban_db_path", "table_columns"),
     "trail": ("BEST_EFFORT_BUDGET_S", "best_effort", "contains_holdout_reference", "mechanical_verify_from_trail",
-              "merged_prs_from_trail",
+              "merged_prs_from_trail", "governing_decisions_from_trail",
               "query_decisions", "read_live_check_progress", "record_metric_snapshot", "summarize_metric_snapshots",
               "summarize_trail", "workstream_modes_from_trail", "workstream_repos_from_trail"),
     "validators": ("OWNER_REPO_RE", "SLUG_RE", "is_full_sha", "safe_tenant_dirname"),

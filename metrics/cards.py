@@ -3,7 +3,7 @@ additive workstream (mode, report, fix-round budget, merged PRs) and `/arena` su
 
 Patchable seams (``list_repos``, ``resolve_default_max_retries``, ``get_root_hermes_home_path``,
 ``list_arena_summaries``, ``workstream_modes_from_trail``, ``workstream_repos_from_trail``, ``merged_prs_from_trail``,
-``mechanical_verify_from_trail``,
+``mechanical_verify_from_trail``, ``governing_decisions_from_trail``,
 ``read_live_check_progress``, ``_open_ro``, ``_table_columns``, ``logger``) are looked up on the `metrics` facade at call time, so
 ``mock.patch("factonio.metrics.<name>")`` reaches them.
 """
@@ -522,20 +522,6 @@ def thread_cards(
     return result
 
 
-_TRAIL_ROWS_PER_TENANT = 200
-
-
-def _trail_rows(tenants: Sequence[str], trail_db: Optional[Path]) -> dict[str, Optional[list[dict[str, Any]]]]:
-    """Each tenant's newest `trail.db` rows (``None``: unreadable, so trail-only signals stay unknown)."""
-    out: dict[str, Optional[list[dict[str, Any]]]] = {}
-    for tenant in tenants:
-        try:
-            out[tenant] = _facade().query_decisions(tenant=tenant, limit=_TRAIL_ROWS_PER_TENANT, db_path=trail_db)
-        except (sqlite3.Error, OSError, ValueError):
-            out[tenant] = None
-    return out
-
-
 def session_workstreams(
     db_path: Path,
     *,
@@ -558,7 +544,7 @@ def session_workstreams(
     )
     cards = result["cards"]
     enrich_with_summaries(cards, workstreams, run_starts)
-    trail_rows = _trail_rows(tenants, trail_db)
+    trail_rows = _facade().governing_decisions_from_trail(tenants, db_path=trail_db)
     repos = sorted({str(c["pr"]["repo"]) for c in cards if isinstance(c.get("pr"), dict) and c["pr"].get("repo")})
     by_tenant: dict[str, list[dict[str, Any]]] = {}
     for card in cards:

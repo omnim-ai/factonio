@@ -631,6 +631,24 @@ class TestGoverningTrailRowsSurviveUnrelatedActivity(unittest.TestCase):
             self.assertEqual((ws["framing"]["design"], ws["human_badge"], ws["human_turn"]),
                              ("awaiting", "Approve design", True))
 
+    def test_governing_reader_is_read_only_and_fails_closed(self):
+        from factonio import trail
+
+        with isolated_hermes_home() as home:
+            db = home / "trail.db"
+            self.assertEqual(trail.governing_decisions_from_trail([self.T, "", 3], db_path=db), {self.T: []})
+            self.assertFalse(db.exists(), "a missing trail.db is never created")
+            trail.log_decision("Design_Approved", tenant=self.T, phase="design", card_id="t_g", db_path=db)
+            trail.log_decision("spawn_verify", tenant="other", phase="verify", db_path=db)
+            rows = trail.governing_decisions_from_trail([self.T, "other"], db_path=db)
+            self.assertEqual({t: [r["decision"] for r in v or ()] for t, v in rows.items()},
+                             {self.T: ["Design_Approved"], "other": ["spawn_verify"]})
+            db.unlink()
+            for shape in ("dir", "corrupt"):
+                db.mkdir() if shape == "dir" else db.write_bytes(b"not a database" * 100)
+                self.assertEqual(trail.governing_decisions_from_trail([self.T], db_path=db), {self.T: None}, shape)
+                db.rmdir() if shape == "dir" else db.unlink()
+
 
 if __name__ == "__main__":
     unittest.main()

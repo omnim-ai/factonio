@@ -7,7 +7,7 @@ single home of every patchable seam: the submodules look ``record_metric_snapsho
 ``default_kanban_db_path``, ``query_decisions``, ``summarize_trail``, ``summarize_metric_snapshots``,
 ``best_effort``, ``list_repos``, ``resolve_default_max_retries``, ``get_root_hermes_home_path``,
 ``list_arena_summaries``, ``workstream_modes_from_trail``, ``workstream_repos_from_trail``, ``mechanical_verify_from_trail``,
-``merged_prs_from_trail``, ``read_summary_details``, ``_open_ro``, ``_table_columns`` and ``logger`` up here at call time, so
+``merged_prs_from_trail``, ``governing_decisions_from_trail``, ``read_summary_details``, ``_open_ro``, ``_table_columns`` and ``logger`` up here at call time, so
 ``mock.patch("factonio.metrics.<name>")`` reaches every caller.
 """
 
@@ -43,6 +43,7 @@ from ..trail import (
     BEST_EFFORT_BUDGET_S,
     best_effort,
     contains_holdout_reference,
+    governing_decisions_from_trail,
     mechanical_verify_from_trail,
     merged_prs_from_trail,
     query_decisions,
@@ -128,6 +129,7 @@ __all__ = [
     "expected_panel_lane_ids",
     "extract_local_target",
     "get_root_hermes_home_path",
+    "governing_decisions_from_trail",
     "is_full_sha",
     "list_arena_summaries",
     "list_repos",

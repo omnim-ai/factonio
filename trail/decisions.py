@@ -638,6 +638,43 @@ def merged_prs_from_trail(
     return {t: _dedupe_merged(v) for t, v in out.items()}
 
 
+# Every panel / design decision the workstream summary reads: the exact `spawn_verify` / `verify_panel_consensus`
+# names plus a case-insensitive ``design`` superset of the design approval / revision names (consumers re-filter).
+_GOVERNING_SQL = (
+    "SELECT * FROM decisions WHERE tenant IN ({tenants}) AND (decision IN ('spawn_verify', 'verify_panel_consensus') "
+    "OR decision LIKE '%design%') ORDER BY ts DESC, rowid DESC"
+)
+
+
+def governing_decisions_from_trail(
+    tenants: Iterable[str], *, db_path: Optional[Path] = None
+) -> dict[str, Optional[list[dict[str, Any]]]]:
+    """``{tenant: rows}``: every panel and design decision of each tenant, newest first, never windowed.
+
+    Rows are enriched like `query_decisions`, so supersession counts any later row whatever its decision.
+    One read-only connection for all tenants: an absent `trail.db` yields ``[]`` per tenant and is never
+    created; an unreadable, non-regular or corrupt one yields ``None`` per tenant (trail unknown).
+    """
+    wanted = _wanted_tenants(tenants)
+    if not wanted:
+        return {}
+    out: dict[str, Optional[list[dict[str, Any]]]] = {t: [] for t in wanted}
+    try:
+        path = resolve_db_path(db_path)
+        if not trail_db_exists(path):
+            return out
+        with closing(query_trail_ro(path)) as conn:
+            sql = _GOVERNING_SQL.format(tenants=",".join("?" for _ in wanted))
+            items = enrich(conn, conn.execute(sql, wanted).fetchall())
+    except (sqlite3.Error, OSError):
+        return dict.fromkeys(wanted)
+    for item in items:
+        rows = out.get(item["tenant"])
+        if rows is not None:
+            rows.append(item)
+    return out
+
+
 # --- Mechanical Verification `mechanical_verify` receipts (read-only) ----------------------------------------
 
 _ACTIVE_DV_SQL = (
