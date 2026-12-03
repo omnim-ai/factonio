@@ -1383,7 +1383,8 @@ class TestConfinedReportExists(unittest.TestCase):
         with mock.patch.object(metrics, "workstream_modes_from_trail", return_value={"acme": {"kind": "investigate"}}), \
                 mock.patch.object(metrics, "get_root_hermes_home_path", return_value=home / "root"):
             if body:
-                sqlite3.connect(db).execute("UPDATE tasks SET body = ?", (body,)).connection.commit()
+                with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+                    conn.execute("UPDATE tasks SET body = ?", (body,))
             ws = metrics.thread_cards(db, trail_db=home / "t.db")["workstreams"]["acme"]
         self.assertNotIn("report_path", ws)
         return ws["report_exists"]
@@ -1399,8 +1400,8 @@ class TestConfinedReportExists(unittest.TestCase):
             (home / "root" / "plugin-data" / "factonio" / "runs").symlink_to(real_runs, target_is_directory=True)
             outside = home / "elsewhere.md"
             outside.write_text("# forged\n", encoding="utf-8")
+            self.assertFalse(self._exists(home, db))  # warm-up: one-off lazy imports/handles are not a per-call leak
             fds = len(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else None
-            self.assertFalse(self._exists(home, db))
             forged = f"- Mode: `investigate`\n- Investigation report path: `{outside}`\n"
             self.assertFalse(self._exists(home, db, forged))  # a card-stamped path is never consulted
             report = run / "investigation.md"
