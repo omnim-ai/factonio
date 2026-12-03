@@ -113,6 +113,8 @@ export interface WorkstreamMeta {
   panel_summaries?: Dict<AttentionText> | null
   /** Merge Gate hold summaries keyed by `<repo_lower>#<pr_number>`. */
   gate_summaries?: Dict<AttentionText> | null
+  /** Define's planned Unit count (`int >= 1`; null when absent, invalid or an investigation). */
+  planned_units?: number | null
 }
 
 /** Arena summary row (`list_arena_summaries`). */

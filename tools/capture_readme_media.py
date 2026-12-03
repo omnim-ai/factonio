@@ -1236,13 +1236,13 @@ SIDEBAR_HTML = f"""<!doctype html>
       [META]: [gate({{ target_mode: 'local', pr_number: null, branch: 'feat/cards-enrichment', ts: iso(4800), formal_spec: 'skipped', counts: counts({{ formal_hooks: 0 }}) }})],
       [CHK]: [gate({{ pr_number: 68, ts: iso(3000), duration_s: 96.7, check_group_durations: {{ harness: 71.4, formal: 25.3, ci: null }} }}), gate({{ pr_number: 70, ts: iso(1000), status: 'fail', ok: false, formal_spec: 'fail', formal_in_sync: false, counts: counts({{ formal_stale: 1 }}), hooks: HOOKS70 }})],
     }};
-    // GET /cards additive context: modes, max_fix_rounds, merged_prs and mechanical_verifications per workstream.
+    // GET /cards additive context: modes, max_fix_rounds, planned_units, merged_prs and mechanical_verifications per workstream.
     // Opt-in factonio_summary enrichment: human-readable workstream / unit names and panel summaries.
     const WORKSTREAMS = {{
-      [IA]: {{ kind: 'feature', read_only: false, report_path: null, report_exists: false, max_fix_rounds: 3, merged_prs: [{{ repo: 'omnim-ai/factonio', number: 63 }}], mechanical_verifications: GATES[IA],
+      [IA]: {{ kind: 'feature', read_only: false, report_path: null, report_exists: false, max_fix_rounds: 3, planned_units: 3, merged_prs: [{{ repo: 'omnim-ai/factonio', number: 63 }}], mechanical_verifications: GATES[IA],
         display_name: 'Sidebar IA v2: multi-PR delivery units', unit_names: {{ 'card:t_63r1i': 'Settings tab and repositories table', 'card:t_65r1i': 'Delivery units with live cues' }} }},
-      [META]: {{ kind: 'feature', read_only: false, report_path: null, report_exists: false, max_fix_rounds: 3, merged_prs: [], mechanical_verifications: GATES[META], display_name: 'Richer /cards metadata' }},
-      [CHK]: {{ kind: 'refactor', read_only: false, report_path: null, report_exists: false, max_fix_rounds: 3, merged_prs: [], mechanical_verifications: GATES[CHK],
+      [META]: {{ kind: 'feature', read_only: false, report_path: null, report_exists: false, max_fix_rounds: 3, planned_units: 1, merged_prs: [], mechanical_verifications: GATES[META], display_name: 'Richer /cards metadata' }},
+      [CHK]: {{ kind: 'refactor', read_only: false, report_path: null, report_exists: false, max_fix_rounds: 3, planned_units: 3, merged_prs: [], mechanical_verifications: GATES[CHK],
         display_name: 'Idempotent checkout retries', unit_names: {{ 'card:t_68i': 'Retry declined card captures', 'card:t_70i': 'Ledger rows for declined captures', 'card:t_idem': 'Idempotency keys for capture retries' }},
         panel_summaries: {{ vp_3c19e0: {{ headline: 'Vendors split on capture idempotency', detail: 'Anthropic passed while OpenAI found the retry loop re-captures without the idempotency key. Fix the retry path and re-check the panel.' }} }} }},
       [INV]: {{ kind: 'investigate', read_only: true, report_path: '~/.hermes/plugin-data/factonio/runs/omnim-ai-factonio-cache-miss-spike/investigation.md', report_exists: true, max_fix_rounds: null, merged_prs: [] }},

@@ -3,7 +3,8 @@
 // breakdown (the blocking check group holds, validated head SHA), and popover card rows keep a chevron.
 import { describe, expect, test } from 'bun:test'
 import type { HostNode, Mounted } from './harness'
-import { byCls, env, expandDisclosures, find, findAll, fire, get, hasCls, makeStorage, mountPane, normText, selectStage, unitByKey } from './harness'
+import { byAttr, byCls, env, expandDisclosures, find, findAll, fire, get, hasCls, makeStorage, mountPane, normText, selectStage, textContent, unitByKey } from './harness'
+import { STYLES } from '../styles/styles'
 
 const T = 'acme-api-spine'
 const at = (s: number) => 1_800_000_000 + s
@@ -19,9 +20,9 @@ const gate = (o: Record<string, unknown>) => ({
   counts: counts(), blackbox_mode: null, ...o,
 })
 
-function mountWith(kind: string, cards: unknown[], gates: unknown[] = []): Mounted {
+function mountWith(kind: string, cards: unknown[], gates: unknown[] = [], meta: Record<string, unknown> = {}): Mounted {
   env.queryData = {
-    cards: { data: { cards, workstreams: { [T]: { kind, max_fix_rounds: 3, merged_prs: [], mechanical_verifications: gates } } }, isLoading: false, isError: false },
+    cards: { data: { cards, workstreams: { [T]: { kind, max_fix_rounds: 3, merged_prs: [], mechanical_verifications: gates, ...meta } } }, isLoading: false, isError: false },
     trail: { data: { decisions: [] }, isLoading: false, isError: false },
   }
   return mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
@@ -264,5 +265,118 @@ describe('framing strip', () => {
     expect(frameOf('feature', [define(), design('running')])).toEqual(running)
     expect(frameOf('investigate', [define('running')])).toEqual(running)
     expect(frameOf('feature', [define(), design('queued')])).toEqual([null, []])
+  })
+})
+
+describe('collapsed Two-Line Signal Header', () => {
+  const ws = (tree: unknown) => get(tree, n => n.type === 'section', 'workstream')
+  const toggle = (m: Mounted) => {
+    fire(find(m.render(), byAttr('data-action', 'toggle-ws')))
+    return m.render()
+  }
+  // Row 2 text of one class: null with no Row 2 (expanded), '' when Row 2 lacks that part.
+  const row2Text = (sec: HostNode, cls: string) => {
+    const r2 = find(sec, byCls('fc-sb-ws-r2'))
+    return r2 === null ? null : textContent(find(r2.node, byCls(cls))?.node ?? null)
+  }
+  const optNorm = (sec: HostNode, cls: string) => {
+    const hit = find(sec, byCls(cls))
+    return hit === null ? null : normText(hit.node)
+  }
+  const badgeOf = (badge: HostNode | undefined) => (badge ? [normText(badge), badge.props['data-tone'], find(badge, byCls('fc-sb-sdot')) !== null] : null)
+  function header(tree: unknown) {
+    const sec = ws(tree)
+    return {
+      open: sec.props['data-open'],
+      row1: findAll(get(sec, byCls('fc-sb-ws-r1')), () => true).filter(h => h.anc.length === 1).map(h => String(h.node.props['className'])),
+      badge: badgeOf(find(get(sec, byCls('fc-sb-ws-head')), byCls('fc-sb-badge'))?.node),
+      segs: findAll(sec, byCls('fc-sb-ws-seg')).map(h => h.node.props['data-tone']),
+      frac: row2Text(sec, 'fc-sb-ws-frac'),
+      note: row2Text(sec, 'fc-sb-ws-phase-note'),
+      breakdown: row2Text(sec, 'fc-sb-ws-breakdown'),
+      modes: findAll(sec, hasCls('fc-sb-mode')).map(h => [h.node.props['className'], h.node.props['data-mode']]),
+      sweep: findAll(sec, byCls('fc-sb-ws-sweep-wrap')).map(h => [h.node.props['aria-hidden'], find(h.node, byCls('fc-sb-ws-sweep')) !== null]),
+      attn: optNorm(sec, 'fc-sb-attn-sub'),
+      count: find(sec, byCls('fc-sb-ws-count')) !== null,
+    }
+  }
+  const rejected = [
+    c({ id: 'i1', phase: 'implement', title: '[implement] glossary', pr: pr(171), at: 1 }),
+    c({ id: 'v1', phase: 'verify-diff', verdict: 'reject', last_error: 'Code Check rejected #171: missing alias guard', title: '[verify-diff] glossary', pr: pr(171), parents: ['i1'], at: 2 }),
+    c({ id: 'i2', phase: 'implement', status: 'running', title: '[implement] backend', pr: pr(172), at: 3 }),
+  ]
+
+  test('a collapsed rejected workstream: red badge, unit segments, planned tracks, breakdown, quiet mode and attention line', () => {
+    const m = mountWith('refactor', rejected, [], { planned_units: 3 })
+    const tree = toggle(m)
+    expect(header(tree)).toEqual({
+      open: 'false', row1: ['fc-sb-ico fc-sb-chev', 'fc-sb-ws-label', 'fc-sb-badge'], badge: ['Rejected', 'bad', false],
+      segs: ['bad', 'run', 'unspawned'], frac: '0/3 units', note: '', breakdown: '1 rejected · 1 building · 1 awaiting build',
+      modes: [['fc-sb-mode fc-sb-mode--quiet', 'refactor']], sweep: [], attn: 'Code Check rejected #171: missing alias guard', count: false,
+    })
+    // The attention subtitle still expands the workstream.
+    fire(find(tree, byCls('fc-sb-attn-sub')))
+    expect(header(m.render()).open).toBe('true')
+  })
+
+  test('Summary Off: a rejected Code Check with only a worker summary or a partial headline still leads a clickable attention line', () => {
+    const line = 'Code Check rejected #171: missing glossary alias guard'
+    for (const extra of [{ summary: line }, { attention_summary: { headline: line } }]) {
+      const m = mountWith('refactor', [rejected[0], c({ ...rejected[1], last_error: null, ...extra }), rejected[2]], [], { planned_units: 3 })
+      const tree = toggle(m)
+      const h = header(tree)
+      expect([h.open, h.badge, h.sweep, h.attn]).toEqual(['false', ['Rejected', 'bad', false], [], line])
+      expect(find(tree, byCls('fc-sb-attn-sub'))?.node.props['data-tone']).toBe('bad')
+      fire(find(tree, byCls('fc-sb-attn-sub')))
+      expect(header(m.render()).open).toBe('true')
+    }
+  })
+
+  test('a running workstream breathes in its badge and sweeps; expanding folds Row 2, badge and sweep away', () => {
+    const m = mountWith('refactor', [rejected[2]], [], { planned_units: null })
+    const tree = toggle(m)
+    expect(header(tree)).toMatchObject({ open: 'false', badge: ['Building', 'run', true], segs: ['run'], frac: '0/1 unit', breakdown: '1 building', sweep: [['true', true]] })
+    expect(header(toggle(m))).toEqual({
+      open: 'true', row1: ['fc-sb-ico fc-sb-chev', 'fc-sb-ws-label', 'fc-sb-mode fc-sb-mode--quiet'], badge: null, segs: [], frac: null, note: null, breakdown: null,
+      modes: [['fc-sb-mode fc-sb-mode--quiet', 'refactor']], sweep: [], attn: null, count: false,
+    })
+  })
+
+  test('unitless workstreams show framing copy; invalid planned_units degrade to no progress', () => {
+    const define = c({ id: 'df', phase: 'define', title: '[define] x' })
+    const defined = header(mountWith('feature', [define], [], { planned_units: '2' }).render())
+    expect([defined.open, defined.badge, defined.segs, defined.frac, defined.note, defined.modes]).toEqual(['false', ['Defined', 'wait', false], [], '', 'Define done · awaiting units', []])
+    const planned = header(mountWith('feature', [define], [], { planned_units: 2 }).render())
+    expect([planned.badge, planned.segs, planned.frac, planned.breakdown]).toEqual([['Defined', 'wait', false], ['unspawned', 'unspawned'], '0/2 units', '2 awaiting build'])
+    const running = header(toggle(mountWith('feature', [c({ ...define, status: 'running' })])))
+    expect([running.badge, running.note, running.sweep.length]).toEqual([['Defining', 'run', true], 'Define running · no units yet', 1])
+  })
+
+  test('the idle Archive trigger stays in the header; host-token CSS reveals it on hover, focus, open confirm and touch', () => {
+    const sec = ws(mountWith('feature', [c({ id: 'df', phase: 'define', title: '[define] x' })]).render())
+    const archive = get(get(sec, byCls('fc-sb-ws-head')), byAttr('data-action', 'archive-ws'))
+    expect([archive.props['aria-expanded'], archive.props['aria-label']]).toEqual(['false', 'Archive workstream'])
+    const css = STYLES.replace(/\/\*[\s\S]*?\*\//g, '')
+    expect(css).toContain('.fc-sb-ws-head > .fc-sb-ws-archive[aria-expanded="false"] { width: 0; padding: 0; margin-left: -4px; opacity: 0; overflow: hidden;')
+    expect(css).toContain('.fc-sb-ws:hover > .fc-sb-ws-head > .fc-sb-ws-archive, .fc-sb-ws:focus-within > .fc-sb-ws-head > .fc-sb-ws-archive { width: 22px;')
+    expect(css).toMatch(/@media \(hover: none\) \{ \.fc-sb-ws-head > \.fc-sb-ws-archive\[aria-expanded="false"\] \{ width: 22px;/)
+    expect(css).toMatch(/\.fc-sb-badge\[data-tone="run"\] \{[^}]*var\(--fc-sb-run\)[^}]*\}/)
+    expect(css).toMatch(/prefers-reduced-motion: reduce\) \{[^@]*\.fc-sb \.fc-sb-ws-sweep::after, \.fc-sb \.fc-sb-badge > \.fc-sb-sdot \{ animation: none; \}/)
+    expect(css.match(/\.fc-sb-ws[-\w]*[^{]*\{[^}]*ui-accent/g)).toBeNull()
+  })
+
+  test('collapsed Row 2 reserves the progress width; only the breakdown and phase note shrink and ellipsize', () => {
+    const rule = (sel: string) => {
+      const open = `\n${sel} {`
+      const start = STYLES.indexOf(open)
+      const end = start < 0 ? -1 : STYLES.indexOf('}', start + open.length)
+      return end < 0 ? '' : STYLES.slice(start + open.length, end)
+    }
+    expect(rule('.fc-sb-ws-prog')).toContain('flex: none;')
+    expect(rule('.fc-sb-ws-r2-right')).toContain('flex: 0 1 auto; min-width: 0; overflow: hidden;')
+    expect(rule('.fc-sb-ws-breakdown')).toContain('flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;')
+    expect(rule('.fc-sb-ws-breakdown')).toContain('white-space: nowrap;')
+    expect(rule('.fc-sb-ws-phase-note')).toContain('flex: 1 1 auto; min-width: 0;')
+    expect(rule('.fc-sb-mode')).toContain('flex: none;')
   })
 })

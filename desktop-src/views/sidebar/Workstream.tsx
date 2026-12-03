@@ -7,7 +7,7 @@ import { BADGED_MODES } from '../../pure/constants'
 import { arenaOfCards, computeWorkstreamArenas, computeWorkstreamPanels, newestFirst, panelOfUnit, workstreamMode } from '../../pure/panels'
 import { publishEligibility } from '../../pure/publish'
 import { designApprovalState } from '../../pure/trail'
-import { initiativeBadge, spinePartition } from '../../pure/sidebar'
+import { collapsedWorkstreamHeader, initiativeBadge, spinePartition } from '../../pure/sidebar'
 import { collapsedWorkstreamAttentionSubtitle, unitActivePanels, workstreamDisplayName } from '../../pure/summaries'
 import { archiveWorkstreamPath, canArchiveWorkstream, initiativeState, isActiveUnit, partitionWorkstreamUnits, sortCards, wsBadge } from '../../pure/workstreams'
 import type { groupWorkstreams } from '../../pure/workstreams'
@@ -244,7 +244,10 @@ export function Workstream({ ctx, ws: wsIn, ui }: { ctx: PluginContext; ws: Work
   const archive = archiveTriggerOf(canArchive, { open: archiveOpen, id: archiveId, ref: archiveRef, busy: archiveBusy, onToggle: () => (archiveOpen ? closeArchive() : setArchiveOpen(true)) })
   const displayName = workstreamDisplayName(ui.workstreams, ws.tenant)
   const subtitle = collapsedWorkstreamAttentionSubtitle({ open, state: ws.state, wsCards: ws.wsCards, meta: workstreamMeta(ui.workstreams, ws.tenant), units: part.units, panels })
-  const head = InitiativeHeader({ ws, open, bodyId, badge: initiativeBadge(wsBadge(ws, canPublish, awaitsDesign, workstreamMeta(ui.workstreams, ws.tenant), trailRows || wsTrail)), mode, unitCount: part.units.length, archive, displayName, subtitle, onToggle: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }) })
+  const meta = workstreamMeta(ui.workstreams, ws.tenant)
+  const humanBadge = initiativeBadge(wsBadge(ws, canPublish, awaitsDesign, meta, trailRows || wsTrail))
+  const view = collapsedWorkstreamHeader({ wsState: ws.state, wsCards: ws.wsCards, part, mode, meta, humanBadge })
+  const head = InitiativeHeader({ ws, open, bodyId, view, mode, archive, displayName, subtitle, onToggle: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }) })
   const { showArchive, closeStale } = archiveVisibility(archiveOpen, canArchive, archivePinned)
   if (closeStale) setArchiveOpen(false)
   if (showArchive) {

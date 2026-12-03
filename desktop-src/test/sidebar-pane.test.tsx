@@ -7,7 +7,7 @@ import type { PluginContribution, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { Hit, HostNode, Mounted, MountOptions, QueryAnswer, QueryResult, RecordedQuery, Storage } from './harness'
 import {
   byAttr, byCls, env, expandDisclosures, find, findAll, fire, get, isCardNode, makeStorage, mountArea, mountPage, mountPane,
-  must, normText, patchHost, registerPlugin, revealCard, selectStage, text, tick,
+  must, normText, patchHost, registerPlugin, revealCard, selectStage, text, textContent, tick,
 } from './harness'
 
 // --- fixtures (the approved design/preview.html data) -----------------------------------------
@@ -104,9 +104,9 @@ const DURATION: Card[] = [
 
 const ok = (data: unknown): QueryResult => ({ data, isLoading: false, isError: false })
 const cardsOk = (cards: Card[], extra: Record<string, unknown> = {}) => ok({ cards, ...extra })
-const optText = (node: HostNode, pred: (n: HostNode) => boolean): string | null => {
+const optText = (node: HostNode, pred: (n: HostNode) => boolean, read: (n: HostNode) => string = normText): string | null => {
   const hit = find(node, pred)
-  return hit === null ? null : normText(hit.node)
+  return hit === null ? null : read(hit.node)
 }
 const prop = (n: HostNode, k: string): unknown => n.props[k]
 
@@ -145,7 +145,9 @@ function sectionsOf(tree: unknown) {
     frame: frameOf(h.node),
     units: unitsOf(h.node),
     cards: findAll(h.node, isCardNode).map(a => a.node.props['data-id']),
-    count: optText(h.node, byCls('fc-sb-ws-count')),
+    // Collapsed Row 2 progress fraction; expanded workstreams fold Row 2 away (and no `Nu` chip remains).
+    count: optText(h.node, byCls('fc-sb-ws-frac'), textContent),
+    row2: find(h.node, byCls('fc-sb-ws-r2')) !== null || find(h.node, byCls('fc-sb-ws-count')) !== null,
     text: text(h.node).replace(/\s+/g, ' '),
   }))
 }
@@ -591,7 +593,7 @@ describe('workstreams and delivery units', () => {
     // Shared Phase 1 / 1b strip: folded when done, Define plus Design (never a skipped Design).
     expect(s0.frame).toEqual({ open: 'false', attn: null, steps: ['Define:ok', 'Design:ok'] })
     expect(s1.frame).toEqual({ open: 'false', attn: null, steps: ['Define:ok'] })
-    expect(secs.map(s => s.count)).toEqual(['1u', '1u', '1u'])
+    expect(secs.map(s => [s.expanded, s.row2, s.count])).toEqual([['true', false, null], ['true', false, null], ['false', true, '1/1 unit']])
     const u44 = must(s0.units[0])
     expect([u44.key, u44.state, u44.open]).toEqual([U44, 'needs_input', 'true'])
     // Expanded header: title, then the Git icon + ref; one Sentence case badge, no retry counter.
@@ -613,7 +615,7 @@ describe('workstreams and delivery units', () => {
   test('a completed workstream is collapsed by default and expands to a folded merged unit', () => {
     const { m, tree } = populated()
     const done = must(sectionsOf(tree)[2])
-    expect([done.expanded, done.cards, done.units, done.count]).toEqual(['false', [], [], '1u'])
+    expect([done.expanded, done.cards, done.units, done.count]).toEqual(['false', [], [], '1/1 unit'])
     fire(find(section(tree, PILL), byAttr('data-action', 'toggle-ws')))
     const exp = sectionOf(m.render(), PILL)
     expect(exp.expanded).toBe('true')
@@ -687,7 +689,9 @@ describe('workstreams and delivery units', () => {
     const rec = sectionOf(tree, REC)
     // Build-only units (no verification cards in their round) await verify: Queued, never Passed.
     expect(rec.units.map(u => [u.key, u.state])).toEqual([['pr:tozes/factonio#42', 'queued'], ['unlinked', 'done'], ['card:t_r5', 'queued']])
-    expect(rec.count).toBe('3u')
+    expect([rec.expanded, rec.row2, rec.count]).toEqual(['true', false, null])
+    fire(find(section(tree, REC), byAttr('data-action', 'toggle-ws')))
+    expect(sectionOf(m.render(), REC).count).toBe('1/3 units')
   })
 
   describe('superseded phase cards', () => {

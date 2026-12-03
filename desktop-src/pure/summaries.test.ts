@@ -435,6 +435,39 @@ describe('collapsedWorkstreamAttentionSubtitle', () => {
       expect(ws({ state: 'completed', wsCards: [done], units: [prUnit()], panels: [dissent()] })).toBeNull()
     })
   })
+  describe('Summary Off: a rejected / inconclusive Verify card leads with its own text', () => {
+    const line = 'Code Check rejected #171: missing glossary alias guard'
+    const pr = { repo: 'A/B', number: 1, url: 'https://github.com/A/B/pull/1' }
+    const verify = (o: Partial<Card> = {}) => card({ id: 't_v', phase: 'verify-diff', status: 'done', verdict: 'reject', summary: line, pr, parents: ['t_i'], created_at: 2, ...o })
+    const build = card({ id: 't_i', phase: 'implement', status: 'done', pr, created_at: 1 })
+    test('a done reject reads bad and an inconclusive reads warn; long summaries clip to one line', () => {
+      expect(ws({ wsCards: [build, verify()] })).toEqual({ text: line, tone: 'bad' })
+      expect(ws({ wsCards: [build, verify({ verdict: 'inconclusive' })] })).toEqual({ text: line, tone: 'warn' })
+      const long = verify({ summary: `Rejected:\n${'x'.repeat(200)}` })
+      expect(ws({ wsCards: [build, long] })).toEqual({ text: `Rejected: ${'x'.repeat(MAX_HEADLINE_CHARS - 11)}…`, tone: 'bad' })
+      // The Unit subtitle shares the same fallback.
+      expect(collapsedUnitAttentionSubtitle({ open: false, unit: { state: 'attention', tone: 'bad', cards: [build, verify()] }, wsCards: [build, verify()], panelSummaries: [], gateSummary: null, fallbacks: [] })).toEqual({ text: line, tone: 'bad' })
+    })
+    test('a headline-only attention_summary beats the worker summary; complete summaries, raw reasons and leads beat both', () => {
+      expect(ws({ wsCards: [build, verify({ attention_summary: { headline: 'Alias guard missing' } as never })] })).toEqual({ text: 'Alias guard missing', tone: 'bad' })
+      expect(ws({ wsCards: [build, verify({ attention_summary: att('Alias guard missing') })] })).toEqual({ text: 'Alias guard missing', tone: 'bad' })
+      expect(ws({ wsCards: [build, verify({ last_error: 'exit 1' })] })).toEqual({ text: 'exit 1', tone: 'bad' })
+      expect(ws({ wsCards: [ask, build, verify()] })).toEqual({ text: 'Design paused: choose fallback', tone: 'bad' })
+      expect(ws({ wsCards: [build, verify()], meta: { panel_summaries: { vp_a: att('Panel rejected') } }, units: [prUnit()], panels: [rejected] })).toEqual({ text: 'Panel rejected', tone: 'bad' })
+      expect(ws({ wsCards: [build, verify()], units: [prUnit({ activePanelIds: [], checks: { status: 'fail', lead: 'CI failed' } })] })).toEqual({ text: 'CI failed', tone: 'bad' })
+    })
+    test('superseded, merged, passing or barrier-tainted verdict text never renders', () => {
+      const fix = card({ id: 't_f', phase: 'implement', status: 'running', pr, created_at: 3 })
+      expect(ws({ wsCards: [build, verify(), fix] })).toBeNull()
+      const v = verify()
+      expect(ws({ wsCards: [build, v], units: [prUnit({ merged: true, cards: [build, v] })] })).toBeNull()
+      for (const verdict of ['pass', null, 'unknown']) expect(ws({ wsCards: [build, verify({ verdict })] })).toBeNull()
+      expect(ws({ wsCards: [build, verify({ summary: `${H} scenario 3 failed`, attention_summary: { headline: `${H} s3` } as never })] })).toBeNull()
+      expect(ws({ wsCards: [build, verify({ summary: '   ' })] })).toBeNull()
+      // Only verdict cards fall back to their worker summary: a bare block keeps no subtitle.
+      expect(ws({ wsCards: [card({ id: 't_b', status: 'blocked', summary: line, attention_summary: { headline: line } as never })] })).toBeNull()
+    })
+  })
 })
 
 describe('trail workstream names', () => {
