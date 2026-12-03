@@ -351,6 +351,7 @@ def _seed_board(db_path: Path, cards: list[tuple[str, str, str, int, dict[str, A
     with connect_closing(db_path=db_path) as conn:
         for card_id, title, tenant, created, meta in cards:
             skill = "factonio:implement" if title.startswith("[implement]") else "factonio:verify-diff"
+            skill = "factonio:verify-blackbox" if title.startswith("[verify:blackbox]") else skill
             conn.execute(
                 "INSERT INTO tasks (id, title, assignee, status, tenant, skills, created_at) VALUES (?, ?, 'factonio', 'done', ?, ?, ?)",
                 (card_id, title, tenant, json.dumps([skill]), created),
@@ -385,6 +386,7 @@ class TestMergeTenantInference(_Base):
         _seed_board(self._board(), [
             ("t_imp69", "[implement] sample feature", self.WS, 100, self.PR21),
             ("t_vd69", "[verify:diff] acme/sample#21", self.WS, 200, {"verdict": "pass"}),
+            ("t_vb69", "[verify:blackbox] acme/sample#21", self.WS, 250, {"verdict": "pass"}),
             ("t_other", "[implement] other PR", "acme-sample-other", 300, {"repo": REPO, "pr_number": 99}),
         ])
         for blank in (None, "", "   "):

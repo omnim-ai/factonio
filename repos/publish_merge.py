@@ -35,7 +35,6 @@ from ..validators import (
     validate_pr_number,
 )
 from ..verification import (
-    expected_panel_lane_ids,
     explicit_verify_verdict,
     load_panel_lanes,
     local_branch_verification_status,
@@ -420,9 +419,19 @@ def _card_verdict_refusal(task: Mapping[str, Any], runs: list[dict[str, Any]]) -
     return f"Verify card {task.get('id')} is {task.get('status') or 'unknown'} with verdict {verdict or 'none'}"
 
 
-def _panel_refusal(panel_id: str) -> Optional[str]:
+def _roster_lane_ids(evidence: Mapping[str, Any]) -> list[str]:
+    """Non-empty string Code / Behavior Check task ids recorded in the active row's ``panel_lanes`` (deduplicated)."""
+    lanes = evidence.get("panel_lanes")
+    ids = [lane[key].strip() for lane in (lanes if isinstance(lanes, list) else []) if isinstance(lane, dict)
+           for key in (*_LANE_KEYS["code"], *_LANE_KEYS["behavior"])
+           if isinstance(lane.get(key), str) and lane[key].strip()]
+    return list(dict.fromkeys(ids))
+
+
+def _panel_refusal(panel_id: str, evidence: Mapping[str, Any]) -> Optional[str]:
+    """Fail-closed consensus over the roster of the active ``spawn_verify`` row itself (never re-queried)."""
     lanes = load_panel_lanes(resolve_kanban_db_path(), panel_ids=[panel_id]).get(panel_id, [])
-    expected = expected_panel_lane_ids(panel_id, lanes)
+    expected = _roster_lane_ids(evidence)
     if not expected:
         return f"Verification panel {panel_id} has no recorded lane roster; consensus cannot be proven"
     summary = summarize_panel(panel_id, lanes, expected_lane_ids=expected)
@@ -446,11 +455,18 @@ def _standard_round_refusal(evidence: Mapping[str, Any], cards: CardRuns) -> Opt
     return None
 
 
+_LEGACY_REQUIRED_PHASES = (("verify-diff", "Code Check"), ("verify-blackbox", "Behavior Check"))
+
+
 def _newest_per_phase_refusal(cards: CardRuns) -> Optional[str]:
-    """Legacy (no ``spawn_verify`` row): the newest card of each Verify phase must be ``done`` with a ``pass``."""
+    """Legacy (no ``spawn_verify`` roster): both a Code Check and a Behavior Check are required, and the newest card
+    of each must be ``done`` with an explicit ``pass``."""
     newest: dict[str, tuple[dict[str, Any], list[dict[str, Any]]]] = {}
     for task, runs in sorted(cards, key=lambda c: (_created_at(c[0]), str(c[0].get("id") or ""))):
         newest[classify_phase(task)] = (task, runs)
+    for phase, label in _LEGACY_REQUIRED_PHASES:
+        if phase not in newest:
+            return f"Verification is incomplete: no {label} card was found for this PR"
     for task, runs in newest.values():
         refusal = _card_verdict_refusal(task, runs)
         if refusal is not None:
@@ -468,8 +484,8 @@ def verify_state_refusal(full_repo: str, pr_number: int) -> Optional[str]:
     or it passes. Cards and ``spawn_verify`` rows are matched by the PR identity alone, never by a caller tenant.
     Any active Verification card is pending; the newest active ``spawn_verify`` round decides (a panel by
     fail-closed consensus over its recorded roster, a standard pair by each card's explicit verdict). Without an
-    active round, panel-stamped cards refuse (no roster proves consensus) and only unpaneled legacy cards fall back
-    to newest-per-phase; unreadable state refuses. Strictly read-only."""
+    active round, panel-stamped cards refuse (no roster proves consensus) and unpaneled legacy cards need a newest
+    passing Code Check and Behavior Check; no matching cards at all is no state. Unreadable state refuses. Strictly read-only."""
     cards = _read_verify_cards()
     readable, row = _latest_spawn_verify(full_repo, pr_number)
     if cards is None or not readable:
@@ -481,13 +497,14 @@ def verify_state_refusal(full_repo: str, pr_number: int) -> Optional[str]:
         return f"Verification is pending: card(s) {', '.join(active)} are still active"
     if row is not None:
         panel_id = row["evidence"].get("panel_id")
-        return _panel_refusal(str(panel_id)) if panel_id else _standard_round_refusal(row["evidence"], mine)
+        return _panel_refusal(str(panel_id), row["evidence"]) if panel_id else _standard_round_refusal(row["evidence"], mine)
     panels = _card_panel_ids(mine)
     if panels:
         return (f"Verification panel(s) {', '.join(panels)} have no active spawn_verify roster for this PR; "
                 "consensus cannot be proven")
-    live = [(t, r) for t, r in mine if t.get("status") == "done"]
-    return _newest_per_phase_refusal(live) if live else None
+    if not mine:
+        return None
+    return _newest_per_phase_refusal([(t, r) for t, r in mine if t.get("status") == "done"])
 
 
 def _merge_base_result(

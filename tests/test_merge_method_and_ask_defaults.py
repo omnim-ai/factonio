@@ -564,6 +564,61 @@ class TestMergePrHardening(unittest.TestCase):
         res, gh = self._merge(tenant="t-m")
         self._refused(res, gh, "could not be read")
 
+    def test_a_non_regular_trail_db_never_falls_back_to_older_passing_cards(self):
+        from factonio import trail
+        from tests._repo_fixtures import _complete
+
+        _complete(_verify_card("code"), "pass")
+        _complete(_verify_card("behavior"), "pass")
+        db = trail.trail_db_path()
+        db.unlink(missing_ok=True)
+        for make in (db.mkdir, lambda: db.symlink_to(db.with_name("missing-trail.db"))):
+            make()
+            with self.subTest(kind="dir" if db.is_dir() else "dangling"):
+                with self.assertRaises(OSError):
+                    trail.find_active_spawn_verify(REPO, 21)
+                res, gh = self._merge(tenant="t-m")
+                self._refused(res, gh, "could not be read")
+                self.assertEqual(res["check"], "verify_state")
+            db.rmdir() if db.is_dir() else db.unlink()
+
+    def test_legacy_cards_without_a_roster_need_both_a_code_and_a_behavior_pass(self):
+        from tests._repo_fixtures import _complete
+
+        _complete(_verify_card("behavior"), "pass")
+        res, gh = self._merge(tenant="t-m")
+        self._refused(res, gh, "no Code Check card was found")
+        self.assertEqual(res["check"], "verify_state")
+        code = _verify_card("code")
+        _complete(code, "pass")
+        self.assertTrue(self._merge(tenant="t-m")[0]["merged"])
+
+    def test_a_sole_legacy_code_check_pass_refuses(self):
+        from tests._repo_fixtures import _complete
+
+        _complete(_verify_card("code"), "pass")
+        res, gh = self._merge(tenant="t-m")
+        self._refused(res, gh, "no Behavior Check card was found")
+        self.assertEqual(res["check"], "verify_state")
+
+    def test_the_active_panel_row_alone_supplies_the_roster(self):
+        from factonio import trail
+        from factonio.repos.publish_merge import verify_state_refusal
+
+        lanes = self._panel("vp_big001", {"openai": "pass", "google": "pass"})
+        _spawn_row(panel_id="vp_big001", panel_lanes=lanes)
+        for i in range(505):
+            trail.log_decision("note", tenant="t-m", repo_slug="acme-sample", phase="verify", why=f"n{i}")
+        self.assertIsNone(verify_state_refusal(REPO, 21))
+        self.assertTrue(self._merge(tenant="t-m")[0]["merged"])
+        _spawn_row(panel_id="vp_big001", panel_lanes=[*lanes, {"verify_code_task_id": "t_lost"}])
+        _spawn_row(panel_id="vp_big001", panel_lanes=lanes)
+        newest = next(r for r in trail.query_decisions(limit=1000) if r["decision"] == "spawn_verify")
+        trail.log_decision("note", why="internal correction", supersedes_id=newest["id"])
+        res, gh = self._merge(tenant="t-m")
+        self._refused(res, gh, "Verification panel vp_big001 consensus is")
+        self.assertEqual(res["check"], "verify_state")
+
     def _panel(self, panel_id: str, verdicts: dict[str, str]) -> list[dict[str, Any]]:
         from tests._repo_fixtures import _complete
 

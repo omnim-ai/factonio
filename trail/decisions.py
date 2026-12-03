@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import sqlite3
+import stat
 import uuid
 from collections import Counter
 from contextlib import closing
@@ -701,14 +703,18 @@ def find_active_spawn_verify(repo: str, pr_number: int, *, db_path: Optional[Pat
 
     Selected at the storage boundary (decision, repository spellings and supersession in SQL, the PR over every
     remaining row) with no display cap, so unrelated trail rows can never push the authoritative round out of view.
-    Read-only (``mode=ro``): an absent `trail.db` yields ``None``; ``sqlite3.Error`` / ``OSError`` propagate so the
-    caller can fail closed. ``ValueError`` on a malformed repo or PR number.
+    Read-only (``mode=ro``): only a genuinely missing `trail.db` yields ``None``; a dangling symlink or non-regular
+    file raises ``OSError`` and ``sqlite3.Error`` / ``OSError`` propagate so the caller can fail closed. ``ValueError`` on a malformed repo or PR number.
     """
     require_clean_str(repo, "repo", non_empty=True)
     pr = validate_pr_number(pr_number)
     path = resolve_db_path(db_path)
-    if not path.is_file():
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
         return None
+    if not stat.S_ISREG(os.stat(path).st_mode):
+        raise OSError(f"{path} is not a regular file")
     raw = repo.strip()
     slugs = [raw, resolve_repo_slug(raw), normalize_repo(raw)[1]]
     with closing(query_trail_ro(path)) as conn:

@@ -146,6 +146,17 @@ class TestSeamsResolveThroughFacade(unittest.TestCase):
                 self.assertEqual(trail.query_decisions(signal="attention", db_path=db), [])
             audit.assert_called_once()
 
+    def test_find_active_spawn_verify_fails_closed_on_a_non_regular_trail_db(self):
+        from factonio import trail
+
+        with isolated_hermes_home() as home:
+            self.assertIsNone(trail.find_active_spawn_verify("acme/sample", 21, db_path=home / "absent.db"))
+            (home / "dir.db").mkdir()
+            (home / "dangling.db").symlink_to(home / "missing-target.db")
+            for name in ("dir.db", "dangling.db"):
+                with self.subTest(name=name), self.assertRaises(OSError):
+                    trail.find_active_spawn_verify("acme/sample", 21, db_path=home / name)
+
 
 def _imports(path: Path) -> set[str]:
     """Resolved relative-import targets of one `trail/*.py` file (`..x` -> `x`, `.x` -> `trail.x`)."""
