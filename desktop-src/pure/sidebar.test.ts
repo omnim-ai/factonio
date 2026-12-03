@@ -4,9 +4,9 @@ import {
   UNIT_STAGES, checksTone, defaultUnitStage, flowUrgentPhases, gateTone, hotAttention, isUnitStage, laneMarks, framingStrip, retryChip,
   SIDEBAR_FILTERS, initiativeBadge, shouldShowPanelQuote, sidebarCards, sidebarCardsRequest, spinePartition, splitTone, stageOfPhase, stageTone, unitGitKind, unitGitTone,
   workstreamFilterCounts, calloutKindLabel, isFramingRunning, shouldHideCardPrLink, shouldInlinePanelFooter, verdictLabel,
-  collapsedFramingNote, collapsedWorkstreamHeader, collapsedWorkstreamProgress, collapsedWorkstreamStatus, unitSegmentTone, validPlannedUnits,
+  COLLAPSED_STATUS_LABELS, collapsedFramingNote, collapsedWorkstreamHeader, collapsedWorkstreamProgress, collapsedWorkstreamStatus, unitSegmentTone, validPlannedUnits,
 } from './sidebar'
-import type { CollapsedHeaderInput, CollapsedUnit } from './sidebar'
+import type { CollapsedHeaderInput, CollapsedStatusText, CollapsedUnit } from './sidebar'
 import { partitionWorkstreamUnits, wsBadge } from './workstreams'
 import type { Card, LooseCard, PanelLane, Unit, WorkstreamPanel, WorkstreamUnits } from '../types/domain'
 
@@ -513,63 +513,70 @@ const st = (o: HeadIn) => {
 }
 
 describe('collapsedWorkstreamStatus', () => {
-  test('tier 1: the human turn wins over everything, amber', () => {
-    expect(st({ humanBadge: { text: 'Needs reply' }, units: [REJECTED_U, BUILDING_U] })).toEqual(['Needs reply', 'warn', false])
-    expect(st({ humanBadge: { text: 'Ready to publish' }, units: [BUILDING_U] })).toEqual(['Ready to publish', 'warn', false])
-    expect(st({ design: 'awaiting', units: [REJECTED_U] })).toEqual(['Approve design', 'warn', false])
-    expect(st({ humanBadge: { text: '' }, units: [BUILDING_U] })).toEqual(['Building', 'run', true])
+  test('tier 1: the human turn (reply, publish, Design approval) wins over everything as amber Needs you', () => {
+    expect(st({ humanBadge: { text: 'Needs reply' }, units: [REJECTED_U, BUILDING_U] })).toEqual(['Needs you', 'warn', false])
+    expect(st({ humanBadge: { text: 'Ready to publish' }, units: [BUILDING_U] })).toEqual(['Needs you', 'warn', false])
+    expect(st({ design: 'awaiting', units: [REJECTED_U] })).toEqual(['Needs you', 'warn', false])
+    expect(st({ humanBadge: { text: '' }, units: [BUILDING_U] })).toEqual(['In progress', 'run', true])
   })
-  test('tier 2: Rejected > Blocked (red) > Inconclusive (amber) on unmerged units and shared cards', () => {
-    expect(st({ units: [INCONCLUSIVE_U, BLOCKED_U, REJECTED_U, BUILDING_U] })).toEqual(['Rejected', 'bad', false])
-    expect(st({ units: [INCONCLUSIVE_U, BLOCKED_U, BUILDING_U] })).toEqual(['Blocked', 'bad', false])
-    expect(st({ units: [INCONCLUSIVE_U, BUILDING_U, CI_U] })).toEqual(['Inconclusive', 'warn', false])
-    expect(st({ units: [{ ...REJECTED_U, merged: true }] })).toEqual(['Merged', 'ok', false])
+  test('tier 2: Attention is red for reject / block / workstream attention, amber for inconclusive only', () => {
+    expect(st({ units: [INCONCLUSIVE_U, BLOCKED_U, REJECTED_U, BUILDING_U] })).toEqual(['Attention', 'bad', false])
+    expect(st({ units: [REJECTED_U] })).toEqual(['Attention', 'bad', false])
+    expect(st({ units: [INCONCLUSIVE_U, BLOCKED_U, BUILDING_U] })).toEqual(['Attention', 'bad', false])
+    expect(st({ units: [BLOCKED_U] })).toEqual(['Attention', 'bad', false])
+    expect(st({ units: [INCONCLUSIVE_U, BUILDING_U, CI_U] })).toEqual(['Attention', 'warn', false])
+    expect(st({ units: [INCONCLUSIVE_U], wsState: 'attention' })).toEqual(['Attention', 'warn', false])
+    expect(st({ units: [{ ...REJECTED_U, merged: true }] })).toEqual(['Done', 'ok', false])
+    expect(st({ units: [{ ...INCONCLUSIVE_U, merged: true }] })).toEqual(['Done', 'ok', false])
     const blockedDefine = card({ id: 'd', phase: 'define', status: 'blocked', block_kind: 'error' })
-    expect(st({ shared: [blockedDefine], define: 'attention' })).toEqual(['Blocked', 'bad', false])
-    expect(st({ shared: [card({ id: 'g', phase: 'design', status: 'done', verdict: 'reject' })] })).toEqual(['Rejected', 'bad', false])
-    expect(st({ shared: [card({ id: 'g', phase: 'design', status: 'done', verdict: 'inconclusive' })] })).toEqual(['Inconclusive', 'warn', false])
-    expect(st({ wsState: 'attention', units: [BUILDING_U] })).toEqual(['Blocked', 'bad', false])
+    expect(st({ shared: [blockedDefine], define: 'attention' })).toEqual(['Attention', 'bad', false])
+    expect(st({ shared: [card({ id: 'g', phase: 'design', status: 'done', verdict: 'reject' })] })).toEqual(['Attention', 'bad', false])
+    expect(st({ shared: [card({ id: 'g', phase: 'design', status: 'done', verdict: 'inconclusive' })] })).toEqual(['Attention', 'warn', false])
+    expect(st({ wsState: 'attention', units: [BUILDING_U] })).toEqual(['Attention', 'bad', false])
   })
-  test('tier 3: running units, then the running framing step, then a stray running card', () => {
-    expect(st({ units: [VERIFYING_U, BUILDING_U, CI_U], define: 'running' })).toEqual(['Building', 'run', true])
-    expect(st({ units: [VERIFYING_U, CI_U] })).toEqual(['Verifying', 'run', true])
-    expect(st({ define: 'running', kind: 'investigate' })).toEqual(['Investigating', 'run', true])
-    expect(st({ define: 'done', design: 'running' })).toEqual(['Designing', 'run', true])
-    expect(st({ define: 'running', design: 'queued' })).toEqual(['Defining', 'run', true])
+  test('tier 3: a running unit, framing step (investigations too) or stray running card reads In progress', () => {
+    expect(st({ units: [VERIFYING_U, BUILDING_U, CI_U], define: 'running' })).toEqual(['In progress', 'run', true])
+    expect(st({ units: [VERIFYING_U, CI_U] })).toEqual(['In progress', 'run', true])
+    expect(st({ define: 'running', kind: 'investigate' })).toEqual(['In progress', 'run', true])
+    expect(st({ define: 'done', design: 'running' })).toEqual(['In progress', 'run', true])
+    expect(st({ define: 'running', design: 'queued' })).toEqual(['In progress', 'run', true])
     const run = card({ id: 'r', status: 'running' })
-    expect(st({ wsCards: [run], units: [MERGED_U] })).toEqual(['Building', 'run', true])
-    expect(st({ wsCards: [run], units: [{ ...MERGED_U, cards: [run] }] })).toEqual(['Merged', 'ok', false])
-    expect(st({ wsCards: [run], units: [{ ...PASSED_U, cards: [run] }] })).toEqual(['Building', 'run', true])
+    expect(st({ wsCards: [run], units: [MERGED_U] })).toEqual(['In progress', 'run', true])
+    expect(st({ wsCards: [run], units: [{ ...MERGED_U, cards: [run] }] })).toEqual(['Done', 'ok', false])
+    expect(st({ wsCards: [run], units: [{ ...PASSED_U, cards: [run] }] })).toEqual(['In progress', 'run', true])
     expect(st({ wsCards: [card({ id: 'x', status: 'done' })] })).toEqual(['Done', 'ok', false])
   })
-  test('tier 4: Waiting on CI > Defined > Queued', () => {
-    expect(st({ units: [CI_U, cu()] })).toEqual(['Waiting on CI', 'warn', false])
-    expect(st({ units: [{ ...CI_U, merged: true }] })).toEqual(['Merged', 'ok', false])
-    expect(st({ define: 'done' })).toEqual(['Defined', 'wait', false])
-    expect(st({ define: 'done', design: 'done' })).toEqual(['Defined', 'wait', false])
-    expect(st({ define: 'done', design: 'queued' })).toEqual(['Queued', 'wait', false])
+  test('tier 4: Waiting is amber on an unmerged CI gate, muted when defined, queued, active or planned units remain', () => {
+    expect(st({ units: [CI_U, cu()] })).toEqual(['Waiting', 'warn', false])
+    expect(st({ units: [{ ...CI_U, merged: true }] })).toEqual(['Done', 'ok', false])
+    expect(st({ define: 'done' })).toEqual(['Waiting', 'wait', false])
+    expect(st({ define: 'done', design: 'done' })).toEqual(['Waiting', 'wait', false])
+    expect(st({ define: 'done', design: 'queued' })).toEqual(['Waiting', 'wait', false])
     expect(st({ define: 'done', kind: 'investigate' })).toEqual(['Done', 'ok', false])
     expect(st({ define: 'done', units: [PASSED_U] })).toEqual(['Done', 'ok', false])
-    expect(st({ units: [cu()] })).toEqual(['Queued', 'wait', false])
-    expect(st({ define: 'queued' })).toEqual(['Queued', 'wait', false])
-    expect(st({ design: 'queued' })).toEqual(['Queued', 'wait', false])
-    expect(st({ wsState: 'active', units: [PASSED_U] })).toEqual(['Queued', 'wait', false])
-    expect(st({ units: [PASSED_U], meta: { planned_units: 2 } })).toEqual(['Queued', 'wait', false])
-    expect(st({ define: 'done', meta: { planned_units: 2 } })).toEqual(['Defined', 'wait', false])
-    expect(st({ units: [MERGED_U], kind: 'investigate', meta: { planned_units: 3 } })).toEqual(['Merged', 'ok', false])
+    expect(st({ units: [cu()] })).toEqual(['Waiting', 'wait', false])
+    expect(st({ define: 'queued' })).toEqual(['Waiting', 'wait', false])
+    expect(st({ design: 'queued' })).toEqual(['Waiting', 'wait', false])
+    expect(st({ wsState: 'active', units: [PASSED_U] })).toEqual(['Waiting', 'wait', false])
+    expect(st({ units: [PASSED_U], meta: { planned_units: 2 } })).toEqual(['Waiting', 'wait', false])
+    expect(st({ units: [MERGED_U], meta: { planned_units: 4 } })).toEqual(['Waiting', 'wait', false])
+    expect(st({ define: 'done', meta: { planned_units: 2 } })).toEqual(['Waiting', 'wait', false])
+    expect(st({ units: [MERGED_U], kind: 'investigate', meta: { planned_units: 3 } })).toEqual(['Done', 'ok', false])
   })
-  test('tier 5: Report ready > Merged > Done', () => {
-    expect(st({ kind: 'investigate', report: true, define: 'done' })).toEqual(['Report ready', 'ok', false])
+  test('tier 5: everything settled reads Done (merged units, a reported investigation or nothing open)', () => {
+    expect(st({ kind: 'investigate', report: true, define: 'done' })).toEqual(['Done', 'ok', false])
+    expect(st({ kind: 'investigate', define: 'done' })).toEqual(['Done', 'ok', false])
     expect(st({ kind: 'feature', report: true })).toEqual(['Done', 'ok', false])
-    expect(st({ units: [MERGED_U, MERGED_U] })).toEqual(['Merged', 'ok', false])
+    expect(st({ units: [MERGED_U, MERGED_U] })).toEqual(['Done', 'ok', false])
     expect(st({ units: [MERGED_U, PASSED_U] })).toEqual(['Done', 'ok', false])
     expect(st({})).toEqual(['Done', 'ok', false])
   })
   test('a missing mode reads as a non-investigation', () => {
     const noMode = (o: HeadIn) => collapsedWorkstreamStatus({ ...hin(o), mode: null }).text
-    expect([noMode({ define: 'done' }), noMode({ define: 'running' }), noMode({ units: [MERGED_U] })]).toEqual(['Defined', 'Defining', 'Merged'])
+    expect([noMode({ define: 'done' }), noMode({ define: 'running' }), noMode({ units: [MERGED_U] })]).toEqual(['Waiting', 'In progress', 'Done'])
     const v = collapsedWorkstreamHeader({ ...hin({ define: 'done', meta: { planned_units: 2 } }), mode: undefined })
     expect([v.progress.totalUnits, v.note]).toEqual([2, null])
+    expect(collapsedWorkstreamHeader({ ...hin({ define: 'done' }), mode: null }).note).toBe('Define done · awaiting units')
   })
 })
 
@@ -622,27 +629,42 @@ describe('collapsedFramingNote', () => {
       [null, 'queued', 'Design queued · no units yet'], [null, null, 'No units yet'], ['weird', 'skipped', 'No units yet'],
     ]
     for (const [define, design, want] of cases) expect([define, design, collapsedFramingNote({ define, design }, 'feature')]).toEqual([define, design, want])
-    expect(collapsedFramingNote({ define: 'running', design: null }, 'investigate')).toBe('No code changes')
     expect(collapsedFramingNote(null, undefined)).toBe('No units yet')
+    expect(collapsedFramingNote({ define: 'done', design: null }, 'feature', true)).toBe('Define done · awaiting units')
+    expect(collapsedFramingNote(null, 'feature', true)).toBe('No units yet')
+  })
+  test('investigations: Report ready > Investigation running > No code changes', () => {
+    const inv = (define: string | null, report?: unknown) => collapsedFramingNote({ define, design: null }, 'investigate', report)
+    expect(inv('done', true)).toBe('Report ready')
+    expect(inv('running', true)).toBe('Report ready')
+    expect(inv('running')).toBe('Investigation running')
+    expect(inv('running', false)).toBe('Investigation running')
+    for (const report of [undefined, false, 'true', 1, null]) expect([report, inv('done', report)]).toEqual([report, 'No code changes'])
+    expect(inv('queued', 'true')).toBe('No code changes')
+    expect(collapsedFramingNote(null, 'investigate')).toBe('No code changes')
   })
 })
 
 describe('collapsedWorkstreamHeader', () => {
   test('reads planned_units from the meta and shows framing copy only with nothing to count', () => {
     const v = collapsedWorkstreamHeader(hin({ units: [BUILDING_U], define: 'done', meta: { planned_units: 3 } }))
-    expect([v.status.text, v.progress.totalUnits, v.progress.breakdown, v.note]).toEqual(['Building', 3, '1 building · 2 awaiting build', null])
+    expect([v.status.text, v.progress.totalUnits, v.progress.breakdown, v.note]).toEqual(['In progress', 3, '1 building · 2 awaiting build', null])
     const d = collapsedWorkstreamHeader(hin({ define: 'done', meta: { planned_units: 'x' } }))
-    expect([d.status.text, d.progress.barMode, d.note]).toEqual(['Defined', 'none', 'Define done · awaiting units'])
+    expect([d.status.text, d.progress.barMode, d.note]).toEqual(['Waiting', 'none', 'Define done · awaiting units'])
     const inv = collapsedWorkstreamHeader(hin({ kind: 'investigate', report: true, define: 'done', meta: { planned_units: 2 } }))
-    expect([inv.status.text, inv.progress.totalUnits, inv.note]).toEqual(['Report ready', 0, 'No code changes'])
+    expect([inv.status.text, inv.progress.totalUnits, inv.note]).toEqual(['Done', 0, 'Report ready'])
+    const running = collapsedWorkstreamHeader(hin({ kind: 'investigate', define: 'running' }))
+    expect([running.status.text, running.status.tone, running.note]).toEqual(['In progress', 'run', 'Investigation running'])
+    const bare = collapsedWorkstreamHeader(hin({ kind: 'investigate', define: 'done' }))
+    expect([bare.status.text, bare.note]).toEqual(['Done', 'No code changes'])
   })
   test('Row 1 never reads complete while planned units remain unspawned', () => {
     const part = collapsedWorkstreamHeader(hin({ units: [MERGED_U], define: 'done', meta: { planned_units: 3 } }))
     expect([part.status, part.progress.doneUnits, part.progress.totalUnits, part.progress.breakdown])
-      .toEqual([{ text: 'Queued', tone: 'wait', running: false }, 1, 3, '1 merged · 2 awaiting build'])
+      .toEqual([{ text: 'Waiting', tone: 'wait', running: false }, 1, 3, '1 merged · 2 awaiting build'])
     const all = collapsedWorkstreamHeader(hin({ units: [MERGED_U, MERGED_U, MERGED_U], define: 'done', meta: { planned_units: 3 } }))
     expect([all.status, all.progress.doneUnits, all.progress.totalUnits, all.progress.allDone])
-      .toEqual([{ text: 'Merged', tone: 'ok', running: false }, 3, 3, true])
+      .toEqual([{ text: 'Done', tone: 'ok', running: false }, 3, 3, true])
   })
   const unitArb = fc.constantFrom(MERGED_U, BUILDING_U, VERIFYING_U, REJECTED_U, BLOCKED_U, INCONCLUSIVE_U, CI_U, PASSED_U, cu())
   const stepArb = fc.constantFrom(null, 'done', 'running', 'queued', 'attention', 'awaiting', 'skipped')
@@ -658,12 +680,22 @@ describe('collapsedWorkstreamHeader', () => {
       expect((p.breakdown ?? '').split(' · ').length).toBeLessThanOrEqual(3)
     }), FC)
   })
-  test('property: the human turn always wins, and only running statuses run', () => {
-    fc.assert(fc.property(fc.array(unitArb, { maxLength: 6 }), stepArb, stepArb, fc.constantFrom('attention', 'active', 'completed'), fc.boolean(), (units, define, design, wsState, human) => {
-      const s = collapsedWorkstreamStatus(hin({ units, define, design, wsState, humanBadge: human ? { text: 'Needs reply' } : null }))
+  // The tier any input must land in when one of the top 3 triggers holds (null: Waiting or Done).
+  function expectedTier(units: CollapsedUnit[], define: string | null, design: string | null, wsState: string, human: boolean): CollapsedStatusText | null {
+    if (human || design === 'awaiting') return 'Needs you'
+    if (wsState === 'attention' || units.some(u => !u.merged && u.state === 'attention')) return 'Attention'
+    return units.some(u => u.state === 'running') || define === 'running' || design === 'running' ? 'In progress' : null
+  }
+  test('property: a closed 5-label set in strict tier precedence; only In progress runs', () => {
+    const TONES: Record<CollapsedStatusText, readonly string[]> = { 'Needs you': ['warn'], Attention: ['bad', 'warn'], 'In progress': ['run'], Waiting: ['warn', 'wait'], Done: ['ok'] }
+    fc.assert(fc.property(fc.array(unitArb, { maxLength: 6 }), stepArb, stepArb, fc.constantFrom('attention', 'active', 'completed'), fc.boolean(), fc.constantFrom('feature', 'investigate'), (units, define, design, wsState, human, kind) => {
+      const s = collapsedWorkstreamStatus(hin({ units, define, design, wsState, kind, humanBadge: human ? { text: 'Needs reply' } : null }))
+      expect(COLLAPSED_STATUS_LABELS).toContain(s.text)
+      expect(TONES[s.text]).toContain(s.tone)
       expect(s.running).toBe(s.tone === 'run')
-      if (human) expect([s.text, s.tone]).toEqual(['Needs reply', 'warn'])
-      if (!human && design !== 'awaiting' && units.some(u => !u.merged && u.badge === 'Rejected')) expect(s.text).toBe('Rejected')
+      const tier = expectedTier(units, define, design, wsState, human)
+      if (tier) expect(s.text).toBe(tier)
+      if (!tier && units.some(u => !u.merged && u.state === 'gate_wait')) expect([s.text, s.tone]).toEqual(['Waiting', 'warn'])
     }), FC)
   })
 })

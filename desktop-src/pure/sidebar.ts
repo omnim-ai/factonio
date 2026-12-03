@@ -259,9 +259,15 @@ export const calloutKindLabel = (kind: unknown): string => own(KIND_LABEL, typeo
 // Option B collapsed Workstream Two-Line Signal Header: Row 1 carries one status badge (the worst /
 // most actionable state), Row 2 the unit progress (or framing copy) and the quiet mode label.
 
+/** The 5-state Workstream lifecycle vocabulary of the collapsed Row 1 badge (never a Unit verb). */
+export type CollapsedStatusText = 'Needs you' | 'Attention' | 'In progress' | 'Waiting' | 'Done'
+
+/** Every collapsed Row 1 label, in tier precedence order. */
+export const COLLAPSED_STATUS_LABELS: readonly CollapsedStatusText[] = ['Needs you', 'Attention', 'In progress', 'Waiting', 'Done']
+
 /** The collapsed Row 1 status badge. */
 export interface CollapsedStatus {
-  text: string
+  text: CollapsedStatusText
   tone: StageTone
   running: boolean
 }
@@ -316,12 +322,11 @@ export function validPlannedUnits(wsMeta: unknown, modeKind: unknown): number | 
 /** A unit's progress segment tone: its badge tone, `info` running reads blue, anything else waits. */
 export const unitSegmentTone = (unit: Pick<Unit, 'tone'>): StageTone => own(GIT_TONE, unit.tone) ?? 'wait'
 
-const collapsed = (text: string, tone: StageTone): CollapsedStatus => ({ text, tone, running: tone === 'run' })
+const collapsed = (text: CollapsedStatusText, tone: StageTone): CollapsedStatus => ({ text, tone, running: tone === 'run' })
 
-// Tier 1: the human's turn (`Needs reply` > `Ready to publish` > `Approve design`).
+// Tier 1 `Needs you`: the human's turn (a reply, a publish or a Design approval).
 function humanTurnStatus(i: CollapsedHeaderInput): CollapsedStatus | null {
-  if (i.humanBadge?.text) return collapsed(i.humanBadge.text, 'warn')
-  return i.part.framing.design === 'awaiting' ? collapsed('Approve design', 'warn') : null
+  return i.humanBadge?.text || i.part.framing.design === 'awaiting' ? collapsed('Needs you', 'warn') : null
 }
 
 type CardTest = (c: Card, wsCards: Card[]) => boolean
@@ -330,39 +335,32 @@ const ATTENTION_TIERS: ReadonlyArray<readonly [string, StageTone, CardTest]> = [
   ['Rejected', 'bad', isUnresolvedReject], ['Blocked', 'bad', isUnresolvedBlock], ['Inconclusive', 'warn', isUnresolvedInconclusive]
 ]
 
-// Tier 2: unresolved attention on an unmerged unit or a shared framing card; merged units are settled.
+// Tier 2 `Attention`: unresolved attention on an unmerged unit or a shared framing card; merged units are settled.
 function attentionTierStatus(i: CollapsedHeaderInput): CollapsedStatus | null {
   const open = i.part.units.filter(u => !u.merged)
-  for (const [text, tone, test] of ATTENTION_TIERS) {
-    if (open.some(u => u.badge === text) || i.part.sharedCards.some(c => test(c, i.wsCards))) return collapsed(text, tone)
+  for (const [badge, tone, test] of ATTENTION_TIERS) {
+    if (open.some(u => u.badge === badge) || i.part.sharedCards.some(c => test(c, i.wsCards))) return collapsed('Attention', tone)
   }
-  return i.wsState === 'attention' ? collapsed('Blocked', 'bad') : null
+  return i.wsState === 'attention' ? collapsed('Attention', 'bad') : null
 }
 
-function framingRunningStatus(framing: CollapsedHeaderInput['part']['framing'], kind: unknown): CollapsedStatus | null {
-  if (framing.define !== 'running' && framing.design !== 'running') return null
-  if (kind === 'investigate') return collapsed('Investigating', 'run')
-  return collapsed(framing.design === 'running' ? 'Designing' : 'Defining', 'run')
-}
-
-// A running card outside any merged unit still reads `Building` (defensive: an unpartitioned card).
-function strayRunningStatus(i: CollapsedHeaderInput): CollapsedStatus | null {
+// A running card outside any merged unit (defensive: an unpartitioned card).
+function hasStrayRunning(i: CollapsedHeaderInput): boolean {
   const settled = new Set<string>()
   for (const u of i.part.units) if (u.merged) for (const c of u.cards) settled.add(c.id)
-  return i.wsCards.some(c => c.status === 'running' && !settled.has(c.id)) ? collapsed('Building', 'run') : null
+  return i.wsCards.some(c => c.status === 'running' && !settled.has(c.id))
 }
 
-// Tier 3: running units (`Building` > `Verifying`), then the running framing step.
+// Tier 3 `In progress`: a running unit, framing step (investigations included) or stray card.
 function runningTierStatus(i: CollapsedHeaderInput): CollapsedStatus | null {
-  const running = i.part.units.filter(u => u.state === 'running')
-  if (running.length) return collapsed(running.some(u => u.badge === 'Building') ? 'Building' : 'Verifying', 'run')
-  return framingRunningStatus(i.part.framing, i.mode?.kind) ?? strayRunningStatus(i)
+  const { units, framing } = i.part
+  const running = units.some(u => u.state === 'running') || framing.define === 'running' || framing.design === 'running' || hasStrayRunning(i)
+  return running ? collapsed('In progress', 'run') : null
 }
 
-// Define finished, no unit spawned yet and no Design still queued (never for investigations).
+// Define finished with no unit spawned yet (never for investigations).
 function isDefinedOnly(i: CollapsedHeaderInput): boolean {
-  const { units, framing } = i.part
-  return i.mode?.kind !== 'investigate' && !units.length && framing.define === 'done' && framing.design !== 'queued'
+  return i.mode?.kind !== 'investigate' && !i.part.units.length && i.part.framing.define === 'done'
 }
 
 // Planned units not spawned yet keep the workstream out of Tier 5, so Row 1 agrees with Row 2's `n/total`.
@@ -373,23 +371,15 @@ function isQueued(i: CollapsedHeaderInput): boolean {
   return units.some(u => u.state === 'queued') || framing.define === 'queued' || framing.design === 'queued' || i.wsState === 'active' || hasUnspawned(i)
 }
 
-// Tier 4: waiting (`Waiting on CI` > `Defined` > `Queued`).
+// Tier 4 `Waiting`: amber on an unmerged unit's CI gate, muted otherwise.
 function waitingTierStatus(i: CollapsedHeaderInput): CollapsedStatus | null {
-  if (i.part.units.some(u => !u.merged && u.state === 'gate_wait')) return collapsed('Waiting on CI', 'warn')
-  if (isDefinedOnly(i)) return collapsed('Defined', 'wait')
-  return isQueued(i) ? collapsed('Queued', 'wait') : null
+  if (i.part.units.some(u => !u.merged && u.state === 'gate_wait')) return collapsed('Waiting', 'warn')
+  return isDefinedOnly(i) || isQueued(i) ? collapsed('Waiting', 'wait') : null
 }
 
-// Tier 5: completed (`Report ready` > `Merged` > `Done`).
-function completedTierStatus(i: CollapsedHeaderInput): CollapsedStatus {
-  if (i.mode?.kind === 'investigate' && i.mode.reportExists === true) return collapsed('Report ready', 'ok')
-  const { units } = i.part
-  return collapsed(units.length && units.every(u => u.merged) ? 'Merged' : 'Done', 'ok')
-}
-
-/** The collapsed Row 1 badge in strict 5-tier precedence: human turn, attention, running, waiting, completed. */
+/** The collapsed Row 1 badge in strict 5-tier precedence: `Needs you` > `Attention` > `In progress` > `Waiting` > `Done`. */
 export function collapsedWorkstreamStatus(i: CollapsedHeaderInput): CollapsedStatus {
-  return humanTurnStatus(i) ?? attentionTierStatus(i) ?? runningTierStatus(i) ?? waitingTierStatus(i) ?? completedTierStatus(i)
+  return humanTurnStatus(i) ?? attentionTierStatus(i) ?? runningTierStatus(i) ?? waitingTierStatus(i) ?? collapsed('Done', 'ok')
 }
 
 // Breakdown words in signal order; badges outside the table (`Pending`) read `queued`.
@@ -446,9 +436,14 @@ const FRAMING_NOTES: ReadonlyArray<readonly ['define' | 'design', string, string
   ['define', 'queued', 'Define queued · no units yet'], ['design', 'queued', 'Design queued · no units yet']
 ]
 
-/** Row 2 copy of a workstream with no units to count. */
-export function collapsedFramingNote(framing: Pick<FramingSteps, 'define' | 'design'> | null | undefined, modeKind: unknown): string {
-  if (modeKind === 'investigate') return 'No code changes'
+function investigationNote(framing: Pick<FramingSteps, 'define'> | null | undefined, reportExists: unknown): string {
+  if (reportExists === true) return 'Report ready'
+  return framing?.define === 'running' ? 'Investigation running' : 'No code changes'
+}
+
+/** Row 2 copy of a workstream with no units to count (`reportExists` only reads for investigations). */
+export function collapsedFramingNote(framing: Pick<FramingSteps, 'define' | 'design'> | null | undefined, modeKind: unknown, reportExists?: unknown): string {
+  if (modeKind === 'investigate') return investigationNote(framing, reportExists)
   for (const [step, state, note] of FRAMING_NOTES) if (framing?.[step] === state) return note
   return 'No units yet'
 }
@@ -457,5 +452,5 @@ export function collapsedFramingNote(framing: Pick<FramingSteps, 'define' | 'des
 export function collapsedWorkstreamHeader(i: CollapsedHeaderInput): CollapsedWorkstreamView {
   const kind = i.mode?.kind
   const progress = collapsedWorkstreamProgress(i.part.units, validPlannedUnits(i.meta, kind), kind)
-  return { status: collapsedWorkstreamStatus(i), progress, note: progress.totalUnits === 0 ? collapsedFramingNote(i.part.framing, kind) : null }
+  return { status: collapsedWorkstreamStatus(i), progress, note: progress.totalUnits === 0 ? collapsedFramingNote(i.part.framing, kind, i.mode?.reportExists) : null }
 }
