@@ -130,7 +130,7 @@ export function PanelStrip({ ctx, panel: p, tenant, showQuote = true, inline = f
     </span>} summary={panelSummary(p, total)} tag={<span key="t" className="fc-sb-tag" data-tone={PANEL_TONE[p.consensus]} data-consensus={p.consensus}>
       {verdictLabel(p.consensus)}
     </span>}>
-    <div key="v" className="fc-sb-vendors" aria-label="Lanes by vendor">
+    <div key="v" className="fc-sb-vendors" aria-label="Panel lanes">
       {p.lanes.map((l) => <VendorChip key={l.cardId} lane={l} mixed={mixed} />)}
     </div>
     {panelMissingCallout(p)}

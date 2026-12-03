@@ -13,7 +13,7 @@ import type { computeWorkstreamArenas, computeWorkstreamPanels, workstreamMode }
 import type { publishEligibility } from '../../pure/publish'
 import { calloutKindLabel, stageOfPhase, verdictLabel } from '../../pure/sidebar'
 import { cardDisplayTitle, enhanceCardCallouts } from '../../pure/summaries'
-import { verifyCardVendorBadge } from '../../pure/vendor'
+import { verifyCardModelBadge } from '../../pure/vendor'
 import type { SummaryCallout } from '../../pure/summaries'
 import type { designApprovalState } from '../../pure/trail'
 import { cardArenaTag, cardAttn, cardCallouts, cardTitle, isAttention, isUnresolvedInconclusive, isUnresolvedReject } from '../../pure/workstreams'
@@ -69,10 +69,10 @@ function cardStatusWord(c: Card, f: CardFlags) {
   return f.ask ? 'needs input' : f.rej ? 'rejected' : f.inc ? 'inconclusive' : c.status
 }
 
-// Spotlight rows drop the phase pill; a row with no vendor or verdict keeps a quiet phase label so its dot never sits alone.
+// Spotlight rows drop the phase pill; a row with no model chip or verdict keeps a quiet phase label so its dot never sits alone.
 const vendorBadge = (c: Card) => {
   const stage = stageOfPhase(c.phase)
-  return verifyCardVendorBadge(c, stage === 'code' || stage === 'behavior')
+  return verifyCardModelBadge(c, stage === 'code' || stage === 'behavior')
 }
 
 function cardPhaseTag(c: Card, hidePhaseTag: boolean) {
@@ -91,8 +91,8 @@ function cardVendorTag(c: Card) {
   const badge = vendorBadge(c)
   if (!badge) return null
   return badge.kind === 'panel'
-      ? <span className="fc-sb-vendor" data-panel-vendor={badge.vendor} title="Panel lane vendor">{badge.vendor}</span>
-      : <span className="fc-sb-vendor" data-verify-vendor={badge.vendor} title="Verification model vendor">{badge.vendor}</span>
+      ? <span className="fc-sb-vendor" data-panel-vendor={badge.vendor ?? undefined} data-panel-model={badge.model ?? undefined} title={badge.title}>{badge.label}</span>
+      : <span className="fc-sb-vendor" data-verify-model={badge.label} title={badge.title}>{badge.label}</span>
 }
 
 function cardVerdictTag(c: Card) {

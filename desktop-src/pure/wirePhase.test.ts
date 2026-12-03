@@ -180,7 +180,7 @@ describe('Sidebar stage drawers: canonical cards read like legacy ones (unfolded
     expect(canon.map(l => stageOfPhase(l.phase))).toEqual(legacy.map(l => stageOfPhase(l.phase)))
     expect(canon.map(l => stageOfPhase(l.phase))).toEqual(['code', 'code', 'behavior'])
     for (const ph of ['verify-diff', 'verify-blackbox', 'verify-code', 'verify-behavior']) expect(laneMarks(canon, ph)).toEqual(laneMarks(legacy, ph))
-    expect(laneMarks(canon, 'verify-diff').map(m => m.vendor)).toEqual(['A', 'B'])
+    expect(laneMarks(canon, 'verify-diff').map(m => m.label)).toEqual(['A', 'B'])
     expect(mixedPhases(canon)).toBe(true)
     expect(mixedPhases(canon.slice(0, 2))).toBe(false)
     expect(mixedPhases(legacy)).toBe(true)
@@ -188,10 +188,10 @@ describe('Sidebar stage drawers: canonical cards read like legacy ones (unfolded
     expect(mixedPhases([{ phase: 'verify-code' }, { phase: 'verify-behavior' }])).toBe(true)
     expect(mixedPhases([{ phase: 'build' }, {}])).toBe(true)
     const rawLanes = [{ phase: 'verify-code', vendor: 'A', status: 'done', bucket: 'pass' }, { phase: 'verify-diff', vendor: 'B', status: 'done', bucket: 'reject' }, { phase: 'verify-behavior', vendor: 'C', status: 'running' }]
-    const bare = { duration: null, durationSeconds: null, status: 'done', startedAt: null }
-    const marks: LaneMark[] = [{ vendor: 'A', mark: '✓', tone: 'ok', ...bare }, { vendor: 'B', mark: '✕', tone: 'bad', ...bare }]
+    const bare = { title: null, duration: null, durationSeconds: null, status: 'done', startedAt: null }
+    const marks: LaneMark[] = [{ label: 'A', mark: '✓', tone: 'ok', ...bare }, { label: 'B', mark: '✕', tone: 'bad', ...bare }]
     expect(laneMarks(rawLanes, 'verify-diff')).toEqual(laneMarks(rawLanes, 'verify-code'))
-    expect(laneMarks(rawLanes, 'verify-blackbox')).toEqual([{ vendor: 'C', mark: '…', tone: 'run', ...bare, status: 'running' }])
+    expect(laneMarks(rawLanes, 'verify-blackbox')).toEqual([{ label: 'C', mark: '…', tone: 'run', ...bare, status: 'running' }])
     expect(laneMarks(rawLanes, 'verify-diff')).toEqual(marks)
     expect(laneMarks([{ phase: 7 }, null], 'verify-diff')).toEqual([])
   })

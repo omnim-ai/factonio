@@ -135,7 +135,7 @@ describe('retryChip', () => {
 
 describe('laneMarks', () => {
   const lane = (o: Record<string, unknown>) => ({ vendor: 'openai', phase: 'verify-diff', status: 'done', bucket: 'pass', ...o })
-  const mark = (vendor: string, m: string, tone: StageTone, status: string | null = 'done'): LaneMark => ({ vendor, mark: m, tone, duration: null, durationSeconds: null, status, startedAt: null })
+  const mark = (label: string, m: string, tone: StageTone, status: string | null = 'done', title: string | null = null): LaneMark => ({ label, title, mark: m, tone, duration: null, durationSeconds: null, status, startedAt: null })
   test('decided lanes of one phase only', () => {
     expect(laneMarks([
       lane({}),
@@ -143,6 +143,14 @@ describe('laneMarks', () => {
       lane({ vendor: 'xai', bucket: 'inconclusive' }),
       lane({ vendor: 'anthropic', phase: 'verify-blackbox' }),
     ], 'verify-diff')).toEqual([mark('openai', '✓', 'ok'), mark('google', '✕', 'bad'), mark('xai', '?', 'warn')])
+  })
+  test('a lane shows its short model with the full model as title; a tainted model reads unknown, never its vendor', () => {
+    expect(laneMarks([lane({ model: 'vertex/google/gemini-4-neon' }), lane({ model: 'openai/holdout' }), lane({ model: 'Unknown' }), lane({ model: '(profile default)' })], 'verify-diff')).toEqual([
+      mark('gemini-4-neon', '✓', 'ok', 'done', 'vertex/google/gemini-4-neon'),
+      mark('unknown', '✓', 'ok'),
+      mark('unknown', '✓', 'ok'),
+      mark('openai', '✓', 'ok'),
+    ])
   })
   test('unfinished or unknown lanes read as running; a blank, non-string or tainted vendor reads unknown', () => {
     expect(laneMarks([lane({ status: 'running' }), lane({ bucket: null }), lane({ bucket: 'hasOwnProperty' }), lane({ vendor: '' }), lane({ vendor: '  ' }), lane({ vendor: 7 }), lane({ vendor: 'holdout/x' }), lane({ vendor: ' google ', status: 4 })], 'verify-diff')).toEqual([
@@ -180,14 +188,15 @@ describe('laneMarks', () => {
     expect(t({ durationSeconds: -1, activeDurationSeconds: Number.NaN, startedAt: 0 })).toEqual([null, null, null])
     expect(t({ durationSeconds: '9', elapsedSeconds: Number.POSITIVE_INFINITY, startedAt: -3 })).toEqual([null, null, null])
   })
-  test('property: one row per lane of the phase, never a tainted vendor, duration iff seconds', () => {
-    const arb = fc.array(fc.record({ phase: fc.constantFrom('verify-code', 'verify-diff', 'verify-behavior', 'build'), vendor: fc.oneof(fc.string(), fc.constant('holdout')), status: fc.constantFrom('done', 'running', 'ready', 'todo'), bucket: fc.constantFrom('pass', 'reject', 'inconclusive', null), activeDurationSeconds: fc.option(fc.integer({ min: -5, max: 5000 })), elapsedSeconds: fc.option(fc.double()) }), { maxLength: 6 })
+  test('property: one row per lane of the phase, never a tainted label or title, duration iff seconds', () => {
+    const arb = fc.array(fc.record({ phase: fc.constantFrom('verify-code', 'verify-diff', 'verify-behavior', 'build'), vendor: fc.oneof(fc.string(), fc.constant('holdout')), model: fc.option(fc.oneof(fc.string(), fc.constantFrom('holdout/x', 'google/gemini-4-neon', '(profile default)'))), status: fc.constantFrom('done', 'running', 'ready', 'todo'), bucket: fc.constantFrom('pass', 'reject', 'inconclusive', null), activeDurationSeconds: fc.option(fc.integer({ min: -5, max: 5000 })), elapsedSeconds: fc.option(fc.double()) }), { maxLength: 6 })
     fc.assert(fc.property(arb, lanes => {
       const marks = laneMarks(lanes, 'verify-code')
       expect(marks.length).toBe(lanes.filter(l => l.phase === 'verify-code' || l.phase === 'verify-diff').length)
       for (const m of marks) {
-        expect(m.vendor.toLowerCase().includes('holdout')).toBe(false)
-        expect(m.vendor.trim()).toBe(m.vendor)
+        expect(m.label.toLowerCase().includes('holdout')).toBe(false)
+        expect(m.label.trim() === m.label && m.label.length > 0).toBe(true)
+        expect(m.title === null || !m.title.toLowerCase().includes('holdout')).toBe(true)
         expect(m.duration === null).toBe(m.durationSeconds === null)
         if (m.durationSeconds !== null) expect(Number.isFinite(m.durationSeconds) && m.durationSeconds >= 0).toBe(true)
       }
@@ -197,28 +206,30 @@ describe('laneMarks', () => {
 
 describe('standardVerifyMark / verifyCellMarks', () => {
   const vc = (o: Record<string, unknown> = {}): Card => ({ id: 'v1', phase: 'verify-code', status: 'running', provider: 'openai', model: 'gpt-6.1', created_at: 10, active_duration_seconds: 252, elapsed_seconds: 300, started_at: 1700, ...o }) as Card
-  const row = (vendor: string, m: string, tone: StageTone, status: string | null, secs: number | null, duration: string | null, startedAt: number | null = 1700): LaneMark => ({ vendor, mark: m, tone, duration, durationSeconds: secs, status, startedAt })
+  const row = (label: string, m: string, tone: StageTone, status: string | null, secs: number | null, duration: string | null, startedAt: number | null = 1700): LaneMark => ({ label, title: `openai/${label}`, mark: m, tone, duration, durationSeconds: secs, status, startedAt })
   test('a cell state maps to its mark; the newest card of the stage reads its vendor and timer', () => {
-    expect(standardVerifyMark([vc()], 'code', 'running')).toEqual([row('openai', '…', 'run', 'running', 252, '4m 12s')])
-    expect(standardVerifyMark([vc({ status: 'done', active_duration_seconds: null, elapsed_seconds: 336 })], 'code', 'done')).toEqual([row('openai', '✓', 'ok', 'done', 336, '5m 36s')])
+    expect(standardVerifyMark([vc()], 'code', 'running')).toEqual([row('gpt-6.1', '…', 'run', 'running', 252, '4m 12s')])
+    expect(standardVerifyMark([vc({ status: 'done', active_duration_seconds: null, elapsed_seconds: 336 })], 'code', 'done')).toEqual([row('gpt-6.1', '✓', 'ok', 'done', 336, '5m 36s')])
     expect(standardVerifyMark([vc({ status: 'done' })], 'code', 'attention')[0]?.mark).toBe('✕')
     expect(standardVerifyMark([vc({ status: 'done' })], 'code', 'attention')[0]?.tone).toBe('bad')
     expect(standardVerifyMark([vc({ status: 'done' })], 'code', 'needs_input')[0]?.mark).toBe('?')
     expect(standardVerifyMark([vc({ status: 'done' })], 'code', 'needs_input')[0]?.tone).toBe('warn')
     expect(standardVerifyMark([vc({ status: 'blocked' })], 'code', 'toString')[0]?.mark).toBe('…')
     const older = vc({ id: 'v0', created_at: 1, model: 'claude-opus' })
-    expect(standardVerifyMark([vc(), older], 'code', 'running')[0]?.vendor).toBe('openai')
-    expect(standardVerifyMark([vc({ phase: 'verify-blackbox', vendor: 'google' }), vc({ id: 'b', model: 'claude' })], 'behavior', 'done')[0]?.vendor).toBe('google')
+    expect(standardVerifyMark([vc(), older], 'code', 'running')[0]?.label).toBe('gpt-6.1')
+    const bb = standardVerifyMark([vc({ phase: 'verify-blackbox', provider: 'vertex', model: 'google/gemini-4-neon' }), vc({ id: 'b', model: 'claude' })], 'behavior', 'done')[0]
+    expect([bb?.label, bb?.title]).toEqual(['gemini-4-neon', 'vertex/google/gemini-4-neon'])
   })
-  test('word-only cells, no card or no vendor keep the status-word fallback', () => {
+  test('word-only cells, no card or no clean model keep the status-word fallback, never a vendor', () => {
     for (const st of ['queued', 'pending', 'held', 'fast']) expect(standardVerifyMark([vc()], 'code', st)).toEqual([])
     expect(standardVerifyMark([], 'code', 'running')).toEqual([])
     expect(standardVerifyMark([vc()], 'behavior', 'running')).toEqual([])
-    expect(standardVerifyMark([vc({ provider: 'openrouter', model: 'mystery-1' })], 'code', 'running')).toEqual([])
-    expect(standardVerifyMark([vc({ vendor: 'holdout', model: 'claude' })], 'code', 'running')).toEqual([])
+    for (const model of [undefined, '', '  ', '(profile default)', 'openai/', 'holdout/gpt']) expect(standardVerifyMark([vc({ model, vendor: 'openai' })], 'code', 'running')).toEqual([])
+    expect(standardVerifyMark([vc({ provider: 'holdout' })], 'code', 'running')).toEqual([])
+    expect(standardVerifyMark([vc({ provider: 'openrouter', model: 'mystery-1' })], 'code', 'running')[0]?.label).toBe('mystery-1')
   })
   test('an unstarted card omits the timer; a non-positive started_at reads null', () => {
-    expect(standardVerifyMark([vc({ status: 'ready', active_duration_seconds: null, started_at: 0 })], 'code', 'running')).toEqual([row('openai', '…', 'run', 'ready', null, null, null)])
+    expect(standardVerifyMark([vc({ status: 'ready', active_duration_seconds: null, started_at: 0 })], 'code', 'running')).toEqual([row('gpt-6.1', '…', 'run', 'ready', null, null, null)])
   })
   test('panel lanes win over the standard row; canonical and legacy phases render identically', () => {
     const lanes = [{ phase: 'verify-diff', vendor: 'anthropic', status: 'done', bucket: 'pass', durationSeconds: 384 }]

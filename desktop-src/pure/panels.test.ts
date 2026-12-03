@@ -103,6 +103,15 @@ describe('computeWorkstreamPanels: lanes', () => {
     expect(p.createdAt).toBe(0)
     expect(p.recorded).toBeNull()
   })
+  test('lane models are barrier-clean full labels; vendor-family consensus still reads panel_vendor', () => {
+    const p = one([
+      card('a', { panel_id: 'p', panel_vendor: 'google', provider: ' vertex ', model: ' google/gemini-4-neon ', created_at: 1 }),
+      card('b', { panel_id: 'p', panel_vendor: 'openai', provider: 'holdout', model: 'gpt', created_at: 2 }),
+      card('c', { panel_id: 'p', panel_vendor: 'openai', model: 'x/holdout', created_at: 3 }),
+      card('d', { panel_id: 'p', panel_vendor: 'openai', provider: 'holdout', created_at: 4 })
+    ])
+    expect(p.lanes.map(l => [l.vendor, l.model])).toEqual([['google', 'vertex/google/gemini-4-neon'], ['openai', 'unknown'], ['openai', 'unknown'], ['openai', 'unknown']])
+  })
   test('per-lane timing: active ?? elapsed, unstarted lanes omit the timer, invalid values fail closed', () => {
     const timing = (extra: Record<string, unknown>) => {
       const l = one([card('x', { panel_id: 'p', ...extra })]).lanes[0]

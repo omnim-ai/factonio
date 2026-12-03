@@ -967,7 +967,7 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 .fc-vf-cell-m { min-width: 0; padding-left: 14px; display: flex; flex-wrap: wrap; align-items: baseline; gap: 1px 6px; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10.5px; color: var(--ui-text-secondary); overflow-wrap: anywhere; }
 .fc-vf-cell-m > .v { font-weight: 600; color: var(--ui-text-primary); }
 .fc-vf-cell-dur { white-space: nowrap; color: var(--ui-text-secondary); }
-/* AI Verification lab rows: one vendor · mark · timer lane per row at every width (both Rigors) */
+/* AI Verification lab rows: one model · mark · timer lane per row at every width (both Rigors) */
 .fc-vf-cell-m[data-lanes="true"] { padding-left: 0; width: 100%; flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 2px; font-size: 10px; }
 .fc-vf-mark { display: flex; align-items: baseline; gap: 4px; min-width: 0; white-space: nowrap; }
 .fc-vf-mark-v { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
