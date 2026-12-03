@@ -347,7 +347,10 @@ class TestMergeReadbackAndLocalSync(unittest.TestCase):
         if local is not None:
             add_repo("acme/sample", local_path=str(local), clone=False, inspect_remote=False)
         fake = FakeGh(_pr(), merge_rc=merge_rc, readback=readback)
-        with mock.patch("factonio.repos._run_gh", fake):
+        # The fake PR head is absent from a real fixture checkout, which a pinned merge now refuses; these tests
+        # cover readback and local sync, so the formal_spec gate (pinned in TestMergePinnedFormalGate) is stubbed.
+        with mock.patch("factonio.repos._run_gh", fake), \
+                mock.patch("factonio.repos.pr_gate._local_formal_spec_gate", return_value=None):
             return merge_pr("acme/sample", 12, expected_head_sha=HEAD_SHA), fake
 
     def test_queued_closed_and_readback_failures(self):
@@ -1200,15 +1203,44 @@ class TestMergePinnedFormalGate(unittest.TestCase):
                 mock.patch.object(pr_gate, "_fetch_gate_refs") as fetch:
             return pr_gate._local_gates(Path("/checkout"), merge_pinned=pinned, **kw)[2], fetch
 
-    def test_missing_head_is_fetched_and_blocks_when_formal_specs_exist(self):
-        gate, fetch = self._gates(pinned=True, specs=["fast-path-formal"])
-        fetch.assert_called_once()
-        self.assertEqual((gate["blocking"], gate["ok"], gate["checked"]), (True, False, False))
-        self.assertIn("required formal_spec hooks cannot be verified at PR head", gate["findings"][0])
-        gate, fetch = self._gates(pinned=True, specs=[])
-        self.assertEqual((gate, fetch.call_count), (None, 1))
+    def test_missing_head_is_fetched_and_blocks_even_without_local_formal_specs(self):
+        for specs in (["fast-path-formal"], []):  # local HEAD's hooks never vouch for an unreadable PR head
+            with self.subTest(specs=specs):
+                gate, fetch = self._gates(pinned=True, specs=specs)
+                fetch.assert_called_once()
+                self.assertEqual((gate["blocking"], gate["ok"], gate["checked"]), (True, False, False))
+                self.assertIn("required formal_spec hooks cannot be verified at PR head", gate["findings"][0])
         gate, fetch = self._gates(pinned=False, specs=["fast-path-formal"])
         self.assertEqual((gate, fetch.call_count), (None, 0))
+
+    def test_listed_but_unreadable_harness_file_blocks_a_pinned_merge(self):
+        from factonio.harness import loosening
+        from factonio.repos import pr_gate
+
+        with isolated_hermes_home() as home, _git_env():
+            _, local, _seed = _make_origin(home)
+            head = _git(local, "rev-parse", "HEAD")
+            self.assertEqual(pr_gate._local_formal_spec_gate(local, head_sha=head, required=True)["blocking"], False)
+            (local / ".factonio").mkdir()
+            (local / ".factonio" / "harness.json").write_text('{"schema_version": 2, "hooks": []}\n')
+            pinned = _commit(local, {}, "harness")
+            real_git_ro = loosening.facade()._git_ro
+
+            def show_fails(root: Any, args: list[str], **kw: Any) -> Any:
+                if args[0] == "show" and args[1].endswith(":.factonio/harness.json"):
+                    return subprocess.CompletedProcess(args, 128, "", "fatal: missing promisor object")
+                return real_git_ro(root, args, **kw)
+
+            with mock.patch.object(loosening.facade(), "_git_ro", side_effect=show_fails):
+                gate = pr_gate._local_formal_spec_gate(local, head_sha=pinned, required=True)
+                self.assertEqual((gate["blocking"], gate["ok"]), (True, False))
+                self.assertIn("cannot be verified at PR head", gate["findings"][0])
+                categories: dict[str, list[str]] = {"ci_failed": [], "ci_pending": []}
+                pr_gate._gate_ci(categories, [], [], False, merge_blocked_by_rollup=False, head_rollup_state=None,
+                                 formal_spec_gate=gate)
+                self.assertEqual(len(categories["ci_failed"]), 1)
+                self.assertEqual(pr_gate._local_formal_spec_gate(local, head_sha=head, required=True)["blocking"],
+                                 False, "a readable commit without formal hooks still passes")
 
     def test_blocking_gate_is_a_ci_failed_blocker(self):
         from factonio.repos.pr_gate import _gate_ci

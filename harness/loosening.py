@@ -514,23 +514,39 @@ def visual_hook_loosening(base_hook: dict[str, Any], live_hook: dict[str, Any]) 
     return reasons
 
 
-def baseline_gates(root: Path, sha: str) -> Optional[dict[str, Any]]:
+def committed_text(root: Path, sha: str, rel: str, *, strict: bool = False) -> Optional[str]:
+    """``rel`` as committed at ``sha``, or None when it is not there. ``strict`` returns None only when
+    ``git ls-tree`` proves the path absent: a listed path (or an unreadable tree) whose ``git show`` fails (missing
+    promisor object, corrupt pack, I/O error) raises `OSError` instead of reading as absent."""
+    proc = facade()._git_ro(root, ["show", f"{sha}:{rel}"])
+    if proc.returncode == 0:
+        return str(proc.stdout)
+    if not strict:
+        return None
+    listed = facade()._git_ro(root, ["ls-tree", "-z", sha, "--", rel])
+    if listed.returncode == 0 and not listed.stdout:
+        return None
+    raise OSError(f"cannot read {rel} at {sha[:12]}: git show failed for a path the commit lists")
+
+
+def baseline_gates(root: Path, sha: str, *, strict: bool = False) -> Optional[dict[str, Any]]:
     """The effective hooks + Doctor commands committed at ``sha``, or None when no harness is committed there.
 
     Uses discovery's per-field fallback, so a committed harness.json without `hooks` (or `phases`) still
     inherits the required gates declared in the committed verify.md. The committed manifest is read raw (never
-    schema-validated), so a v1 base (`schema_version: 1`, `invariant` hooks) is compared like any other."""
-    json_proc = facade()._git_ro(root, ["show", f"{sha}:{HARNESS_DIR_NAME}/{HARNESS_JSON_NAME}"])
+    schema-validated), so a v1 base (`schema_version: 1`, `invariant` hooks) is compared like any other.
+    ``strict`` raises `OSError` for a committed harness file that cannot be read (`committed_text`)."""
+    json_text = committed_text(root, sha, f"{HARNESS_DIR_NAME}/{HARNESS_JSON_NAME}", strict=strict)
     manifest: Optional[dict[str, Any]] = None
-    if json_proc.returncode == 0:
+    if json_text is not None:
         try:
-            loaded = json.loads(json_proc.stdout)
+            loaded = json.loads(json_text)
         except ValueError:
             loaded = None
         if isinstance(loaded, dict):
             manifest = loaded
-    md_proc = facade()._git_ro(root, ["show", f"{sha}:{HARNESS_DIR_NAME}/{VERIFY_MD_NAME}"])
-    md_sections = split_sections(md_proc.stdout) if md_proc.returncode == 0 else None
+    md_text = committed_text(root, sha, f"{HARNESS_DIR_NAME}/{VERIFY_MD_NAME}", strict=strict)
+    md_sections = split_sections(md_text) if md_text is not None else None
     if manifest is None and md_sections is None:
         return None
     hooks, phases = effective_hooks_and_phases(manifest, md_sections)
@@ -950,7 +966,8 @@ def noncanonical_kind_findings(hooks: list[Any], head: str) -> list[str]:
 def check_formal_specs_at_commit(repo_path: str | Path, commit_ref: str) -> dict[str, Any]:
     """Strictly read-only: whether the required `formal_spec` hooks committed at ``commit_ref`` are in sync with
     that commit (live `covers`, resolvable `sync_commit`, no covered file changed in `sync_commit..commit`).
-    Reads only git objects (`_git_ro`), never the working tree or index; ``ValueError`` when the commit is unknown."""
+    Reads only git objects (`_git_ro`), never the working tree or index; ``ValueError`` when the commit is unknown,
+    `OSError` when a committed `.factonio/` file cannot be read (never mistaken for an absent harness)."""
     root = Path(repo_path).expanduser()
     ref = validate_ref(commit_ref)
     if not is_git_repo_path(root):
@@ -961,7 +978,7 @@ def check_formal_specs_at_commit(repo_path: str | Path, commit_ref: str) -> dict
     out: dict[str, Any] = {"checked": True, "ok": True, "blocking": False, "head_sha": head, "formal_specs": [],
                            "stale_formal_specs": [], "dead_cover_globs": [], "unresolved_sync_commits": [],
                            "findings": []}
-    committed = baseline_gates(root, head) or {"hooks": []}
+    committed = baseline_gates(root, head, strict=True) or {"hooks": []}
     out["findings"].extend(noncanonical_kind_findings(committed["hooks"], head))
     required = [h for h in committed["hooks"]
                 if isinstance(h, dict) and h.get("kind") == "formal_spec" and h.get("optional") is not True]

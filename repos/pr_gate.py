@@ -647,15 +647,10 @@ def _record_pr_gate(
 
 
 def _unverified_formal_spec_gate(cwd: Path, head: str, reason: str) -> Optional[dict[str, Any]]:
-    """A blocking gate when the PR head cannot be checked but the checkout's own ``HEAD`` commits required
-    `formal_spec` hooks (or cannot be read); ``None`` when the checkout declares none or is no git work tree."""
+    """A blocking gate whenever the pinned PR head cannot be checked in a git work tree (the checkout's own
+    ``HEAD`` never vouches for it: the PR head may add `formal_spec` hooks); ``None`` only outside a git work tree."""
     if not is_git_repo(cwd):
         return None
-    try:
-        if not check_formal_specs_at_commit(cwd, "HEAD").get("formal_specs"):
-            return None
-    except (ValueError, OSError, subprocess.SubprocessError):
-        pass
     finding = f"required formal_spec hooks cannot be verified at PR head {head}: {reason}"
     return {"checked": False, "ok": False, "blocking": True, "head_sha": head, "formal_specs": [],
             "stale_formal_specs": [], "dead_cover_globs": [], "unresolved_sync_commits": [], "findings": [finding]}
@@ -666,8 +661,8 @@ def _local_formal_spec_gate(
 ) -> Optional[dict[str, Any]]:
     """Read-only `formal_spec` gate at the PR head when the local checkout resolves it, else ``None``.
 
-    ``required`` (a merge pinned to a verified head) never skips silently: an unresolvable head or a failed check
-    is a blocking gate whenever the checkout commits required `formal_spec` hooks (`_unverified_formal_spec_gate`).
+    ``required`` (a merge pinned to a verified head) never skips silently: an unresolvable head, an unreadable
+    committed `.factonio/` file or a failed check is a blocking gate in any git work tree (`_unverified_formal_spec_gate`).
     """
     if cwd is None or not head_sha:
         return None
