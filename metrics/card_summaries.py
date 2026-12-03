@@ -6,7 +6,7 @@ row that `summaries.read_ready_details` has already re-validated against the inf
 missing, unreadable or corrupt store yields ``None`` / ``{}``. Never creates `summaries.db`, never enqueues
 (no backfill) and never starts a thread. Raw card fields are left untouched.
 
-Entity keys: ``workstream_name`` -> tenant; ``unit_name`` -> ``<tenant>::<stable_unit_key>``; ``card_name`` /
+Entity keys: ``workstream_name`` -> workstream; ``unit_name`` -> ``<workstream>::<stable_unit_key>``; ``card_name`` /
 ``card_attention`` / ``watchdog_alert`` -> card id; ``panel_disagreement`` -> panel id; ``gate_hold`` ->
 ``<repo_lower>#<pr_number>``. The seam ``read_summary_details`` is looked up on the `metrics` facade.
 """
@@ -129,11 +129,11 @@ def _payloads(details: Details, keys: Mapping[str, str]) -> dict[str, Any]:
     return {pub: details[ent]["payload"] for pub, ent in sorted(keys.items()) if ent in details}
 
 
-def _tenant_keys(cards: list[dict[str, Any]], tenant: str) -> dict[str, dict[str, str]]:
-    mine = [c for c in cards if c.get("tenant") == tenant]
+def _workstream_keys(cards: list[dict[str, Any]], workstream: str) -> dict[str, dict[str, str]]:
+    mine = [c for c in cards if c.get("workstream") == workstream]
     units = {key for c in mine for key in unit_key_candidates(c)}
     return {
-        "unit_names": {key: unit_entity_key(tenant, key) for key in units},
+        "unit_names": {key: unit_entity_key(workstream, key) for key in units},
         "panel_summaries": {str(c["panel_id"]): str(c["panel_id"]) for c in mine if _text(c.get("panel_id"))},
         "gate_summaries": {key: key for key in (gate_key(c) for c in mine) if key},
     }
@@ -144,16 +144,16 @@ _WORKSTREAM_KINDS = {"unit_names": "unit_name", "panel_summaries": "panel_disagr
 
 
 def _enrich_workstreams(cards: list[dict[str, Any]], workstreams: dict[str, dict[str, Any]]) -> None:
-    keys = {tenant: _tenant_keys(cards, tenant) for tenant in workstreams}
+    keys = {workstream: _workstream_keys(cards, workstream) for workstream in workstreams}
     names = _read("workstream_name", workstreams)
     details = {
         field: _read(kind, (ent for per in keys.values() for ent in per[field].values()))
         for field, kind in _WORKSTREAM_KINDS.items()
     }
-    for tenant, entry in workstreams.items():
-        entry["display_name"] = (names.get(tenant) or {}).get("payload")
+    for workstream, entry in workstreams.items():
+        entry["display_name"] = (names.get(workstream) or {}).get("payload")
         for field in _WORKSTREAM_KINDS:
-            entry[field] = _payloads(details[field], keys[tenant][field])
+            entry[field] = _payloads(details[field], keys[workstream][field])
 
 
 def _enrich_cards(cards: list[dict[str, Any]], run_starts: Mapping[str, Optional[float]]) -> None:

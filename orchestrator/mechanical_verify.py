@@ -19,7 +19,7 @@ from ..formal_verification import (
 from ..git_cli import run_git
 from ..harness import DEFAULT_HOOK_TIMEOUT, normalize_setup_receipt, run_mechanical_verify_local
 from ..trail import LiveCheckTracker, find_mechanical_verify_receipt, log_decision, scrub_public
-from ..validators import is_full_sha, require_clean_str, stamp_token, validate_branch_field, validate_tenant_slug
+from ..validators import is_full_sha, require_clean_str, stamp_token, validate_branch_field, validate_workstream_slug
 from ..vocabulary import MECHANICAL_VERIFY_DECISION
 from .common import facade, mapping_or_empty, optional_unit, unit_field
 from .verify_cards import resolve_verify_target, verification_mode, verify_task_ids
@@ -71,11 +71,11 @@ def safe_pr_gate(pr_gate_fn: Any, full_repo: str, pr: int) -> dict[str, Any]:
     return gate if isinstance(gate, dict) else {"ok": False, "error": "malformed PR gate result"}
 
 
-def mv_target(repo: dict[str, Any], tenant: Any, pr_number: Any, branch: Any, base_branch: Any, head_sha: Any,
+def mv_target(repo: dict[str, Any], workstream: Any, pr_number: Any, branch: Any, base_branch: Any, head_sha: Any,
                rigor: Any, gate_verify_on_ci: Any, unit: Any = None) -> dict[str, Any]:
     """Validated Mechanical Verification target and policy; ``ValueError`` (fail closed) before anything runs."""
     clean_unit = optional_unit(unit)
-    require_clean_str(tenant, "tenant", non_empty=True)
+    require_clean_str(workstream, "workstream", non_empty=True)
     pr, local = resolve_verify_target(repo, pr_number, branch, base_branch, head_sha)
     slug = str(repo["slug"])
     eff_rigor = resolve_rigor(repo_slug=slug, override=rigor)
@@ -84,7 +84,7 @@ def mv_target(repo: dict[str, Any], tenant: Any, pr_number: Any, branch: Any, ba
     sha = local["head_sha"] if local else (head_sha.strip().lower() if is_full_sha(head_sha) else None)
     base = local["base_branch"] if local else None  # a PR's actual base is resolved from live PR metadata
     return {
-        "tenant": str(tenant).strip(), "slug": slug, "full_repo": str(repo["repo"]), "path": str(repo.get("path") or ""),
+        "workstream": str(workstream).strip(), "slug": slug, "full_repo": str(repo["repo"]), "path": str(repo.get("path") or ""),
         "pr": pr, "local": local, "target_mode": mode, "rigor": eff_rigor, "policy": policy, "head_sha": sha,
         "base_branch": base, "branch": local["branch"] if local else None,
         "ci_required": ci_pre_gate_required(policy=policy, rigor=eff_rigor, target_mode=mode), "unit": clean_unit,
@@ -105,7 +105,7 @@ def mv_result(t: dict[str, Any], status: str, *, receipt: Optional[dict[str, Any
         "reasons": list(reasons or []),
         "public_errors": list(rec.get("public_errors") or []),
         "verification_mode": mode,
-        "tenant": t["tenant"],
+        "workstream": t["workstream"],
         "repo": t["full_repo"],
         "target_mode": t["target_mode"],
         "pr_number": t["pr"],
@@ -131,7 +131,7 @@ def mv_log(t: dict[str, Any], receipt: dict[str, Any], *, impl_card_id: Optional
     if t["unit"] is not None:
         target += f" (unit {t['unit']})"
     row = log_decision(
-        MECHANICAL_VERIFY_DECISION, tenant=t["tenant"], repo_slug=t["slug"], phase="verify",
+        MECHANICAL_VERIFY_DECISION, workstream=t["workstream"], repo_slug=t["slug"], phase="verify",
         card_id=impl_card_id or "", actor=actor, evidence=receipt, result=receipt["status"],
         why=f"Mechanical Verification {receipt['status']} for {target} at {receipt['head_sha'][:12]}",
     )
@@ -166,7 +166,7 @@ def mv_reuse(t: dict[str, Any], ci: Optional[dict[str, Any]]) -> Optional[tuple[
     A receipt whose local checks passed but whose CI pre-gate was ``skipped`` / ``pending`` is re-evaluated with the
     live CI result (``fresh``: a new receipt row must be logged) instead of re-running the local checks."""
     row = find_mechanical_verify_receipt(
-        tenant=t["tenant"], repo_slug=t["slug"], target_mode=t["target_mode"], head_sha=t["head_sha"],
+        workstream=t["workstream"], repo_slug=t["slug"], target_mode=t["target_mode"], head_sha=t["head_sha"],
         pr_number=t["pr"], branch=t["branch"], base_branch=t["base_branch"], unit=t["unit"],
     )
     raw = row["evidence"] if row is not None else {}
@@ -232,7 +232,7 @@ def mv_local(t: dict[str, Any], *, run_mechanical_checks_fn: Any, timeout: int, 
     started = time.monotonic()
     try:
         fields = runner(t["path"] or t["slug"], head_sha=t["head_sha"], base_ref=mv_base_ref(t),
-                        holdout_dir=holdout_dir_path(t["tenant"]), timeout=timeout, **unit_field(t["unit"]), **extra)
+                        holdout_dir=holdout_dir_path(t["workstream"]), timeout=timeout, **unit_field(t["unit"]), **extra)
     except Exception as exc:  # any runner crash fails the gate closed, with a barrier-scrubbed reason
         return {"mechanical_checks": {**MV_SKIPPED_LOCAL, "status": "fail", "ok": False},
                 "public_errors": [f"Mechanical Verification local checks could not run: {scrub_public(str(exc))}"]}
@@ -288,7 +288,7 @@ def mv_unpinned(t: dict[str, Any], ci: dict[str, Any], fields: Mapping[str, Any]
 
 def run_mechanical_verify(
     repo_spec: str,
-    tenant: str,
+    workstream: str,
     pr_number: Optional[int] = None,
     *,
     branch: Optional[str] = None,
@@ -325,12 +325,12 @@ def run_mechanical_verify(
     timings) is published for `GET /cards` and always removed in a ``finally``; the receipt records the overall,
     CI pre-gate, Mechanical Checks, formal and per-hook wall ``duration_s`` (plus hook ``timeout_s``).
     """
-    validate_tenant_slug(tenant)
+    validate_workstream_slug(workstream)
     clean_unit = optional_unit(unit)
     repo = facade().get_repo(repo_spec)
     if repo is None:
         raise ValueError(f"Repository {repo_spec!r} is not registered with Factonio.")
-    t = mv_target(repo, tenant, pr_number, branch, base_branch, head_sha, rigor, gate_verify_on_ci, clean_unit)
+    t = mv_target(repo, workstream, pr_number, branch, base_branch, head_sha, rigor, gate_verify_on_ci, clean_unit)
     live = mv_live_tracker(t)
     try:
         return mv_run(t, live, head_sha=head_sha, impl_card_id=impl_card_id, has_ui=has_ui,
@@ -343,7 +343,7 @@ def run_mechanical_verify(
 def mv_live_tracker(t: dict[str, Any]) -> LiveCheckTracker:
     """Publish this run's live Mechanical Verification progress snapshot (best effort; removed by the caller's ``finally``)."""
     return LiveCheckTracker.start(
-        tenant=t["tenant"], repo=t["slug"], repo_slug=t["slug"], target_mode=t["target_mode"], pr_number=t["pr"],
+        workstream=t["workstream"], repo=t["slug"], repo_slug=t["slug"], target_mode=t["target_mode"], pr_number=t["pr"],
         branch=t["branch"], base_branch=t["base_branch"], head_sha=t["head_sha"], ci_policy=t["policy"],
         ci_required=t["ci_required"],
     )

@@ -65,11 +65,11 @@ def _store(home: Path) -> dict[str, Any]:
     return json.loads((home / "plugin-data" / "factonio" / "repos.json").read_text(encoding="utf-8"))
 
 
-def skipped_mechanical_verify(repo_spec: str, tenant: str, pr_number: Optional[int] = None, **kwargs: Any) -> dict[str, Any]:
+def skipped_mechanical_verify(repo_spec: str, workstream: str, pr_number: Optional[int] = None, **kwargs: Any) -> dict[str, Any]:
     return {
         "ok": True, "status": "skipped", "mechanical_verify_status": "skipped", "decision_id": None, "receipt": None,
         "reused": False, "reasons": [], "public_errors": [],
-        "verification_mode": None, "tenant": tenant, "pr_number": pr_number, "head_sha": kwargs.get("head_sha"),
+        "verification_mode": None, "workstream": workstream, "pr_number": pr_number, "head_sha": kwargs.get("head_sha"),
         "gate_verify_on_ci": kwargs.get("gate_verify_on_ci"),
     }
 
@@ -89,7 +89,7 @@ def stop_legacy_gate_stub() -> None:
     _ACTIVE.pop().stop()
 
 
-TENANT = "t-mv"
+WORKSTREAM = "t-mv"
 
 
 def _feature_repo(home: Path, *, harness: bool = True, globs: Optional[list[str]] = None) -> tuple[Path, str, str]:

@@ -129,10 +129,10 @@ def _task_count() -> int:
         return int(conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0])
 
 
-def _trail_rows(decision: str, tenant: Optional[str] = None) -> list[dict[str, Any]]:
+def _trail_rows(decision: str, workstream: Optional[str] = None) -> list[dict[str, Any]]:
     from factonio.trail import query_decisions
 
-    return [r for r in query_decisions(tenant=tenant, limit=500) if r["decision"] == decision]
+    return [r for r in query_decisions(workstream=workstream, limit=500) if r["decision"] == decision]
 
 
 def _lane(status: str, verdict: Optional[str], vendor: Optional[str], phase: str = "verify-diff", **extra: Any) -> dict:
@@ -405,7 +405,7 @@ class TestPerRepoDefaultRigor(unittest.TestCase):
 
 class TestPanelSpawn(unittest.TestCase):
     STANDARD_KEYS = {
-        "ok", "tenant", "repo", "pr_number", "verify_code_task_id", "verify_behavior_task_id", "code_model",
+        "ok", "workstream", "repo", "pr_number", "verify_code_task_id", "verify_behavior_task_id", "code_model",
         "behavior_model", "subscribed", "harness_present", "harness_path",
         "target_mode", "branch", "base_branch", "head_sha", "blackbox_card_id", "blackbox_mode",
         "mechanical_verify_status", "mechanical_verify_decision_id", "mechanical_verify", "spawned_cards",
@@ -563,19 +563,19 @@ class TestPanelSpawn(unittest.TestCase):
             self.assertIn("panel_models", props)
             handler = tools["factonio_spawn_verify"]["handler"]
             bad = json.loads(handler({
-                "repo": "acme/svc", "tenant": "t-tool", "pr_number": 3, "rigor": "high",
+                "repo": "acme/svc", "workstream": "t-tool", "pr_number": 3, "rigor": "high",
                 "panel_models": ROUTED_SAME_VENDOR,
             }))
             self.assertFalse(bad["ok"])
             self.assertIn("single vendor family", bad["error"])
             res = json.loads(handler({
-                "repo": "acme/svc", "tenant": "t-tool", "pr_number": 3, "rigor": "high",
+                "repo": "acme/svc", "workstream": "t-tool", "pr_number": 3, "rigor": "high",
                 "panel_models": ["anthropic/claude-opus-4-6", {"provider": "google", "model": "gemini-2.5-pro"}],
             }))
             self.assertTrue(res["ok"], res)
             self.assertEqual(res["panel"]["vendors"], ["anthropic", "google"])
             self.assertEqual(res["panel"]["source"], "override")
-            std = json.loads(handler({"repo": "acme/svc", "tenant": "t-tool", "pr_number": 4}))
+            std = json.loads(handler({"repo": "acme/svc", "workstream": "t-tool", "pr_number": 4}))
             self.assertEqual((std["rigor"], std["panel"]), ("standard", None))
 
 
@@ -685,10 +685,10 @@ class TestAggregatePanelVerdicts(unittest.TestCase):
 
 
 class TestEvaluatePanel(unittest.TestCase):
-    def _spawn(self, home: Path, tenant: str, pr: int) -> dict[str, Any]:
+    def _spawn(self, home: Path, workstream: str, pr: int) -> dict[str, Any]:
         from factonio.orchestrator import spawn_verification_pair
 
-        return spawn_verification_pair("acme/svc", tenant, pr, rigor="high", panel_models=TWO_VENDORS)
+        return spawn_verification_pair("acme/svc", workstream, pr, rigor="high", panel_models=TWO_VENDORS)
 
     def test_pending_then_pass_records_once(self):
         from factonio.orchestrator import evaluate_verification_panel
@@ -703,14 +703,14 @@ class TestEvaluatePanel(unittest.TestCase):
             self.assertTrue(ev["ok"], ev)
             self.assertEqual((ev["consensus"], ev["merge_allowed"], ev["recorded"]), ("pending", False, False))
             self.assertEqual(ev["lane_count"], 4)
-            self.assertEqual(ev["tenant"], "t-ev")
+            self.assertEqual(ev["workstream"], "t-ev")
             self.assertEqual(ev["pr"]["number"], 9)
             self.assertEqual(_trail_rows("verify_panel_consensus"), [])
 
             for lane in lanes:
                 _complete(lane["verify_code_task_id"], "pass")
                 _complete(lane["verify_behavior_task_id"], "pass", scenarios_run=3)
-            ev = evaluate_verification_panel(tenant="t-ev", pr_number=9, record_trail=False)
+            ev = evaluate_verification_panel(workstream="t-ev", pr_number=9, record_trail=False)
             self.assertEqual((ev["consensus"], ev["merge_allowed"], ev["recorded"]), ("pass", True, False))
             self.assertEqual(_trail_rows("verify_panel_consensus"), [])
 
@@ -742,7 +742,7 @@ class TestEvaluatePanel(unittest.TestCase):
             _complete(lanes[1]["verify_code_task_id"], "reject", findings=["missing auth check"])
             _complete(lanes[1]["verify_behavior_task_id"], "pass")
 
-            ev = evaluate_verification_panel(tenant="t-rj", pr_number=12)
+            ev = evaluate_verification_panel(workstream="t-rj", pr_number=12)
             self.assertEqual(ev["panel_id"], second["panel"]["panel_id"])
             self.assertEqual((ev["consensus"], ev["merge_allowed"], ev["has_disagreement"]), ("reject", False, True))
             self.assertIn("reject: verify-code/openai", ev["disagreement_summary"])
@@ -753,10 +753,10 @@ class TestEvaluatePanel(unittest.TestCase):
             self.assertTrue(row["evidence"]["has_disagreement"])
             self.assertIn("disagree", row["why"])
 
-            latest = evaluate_verification_panel(tenant="t-rj", record_trail=False)
+            latest = evaluate_verification_panel(workstream="t-rj", record_trail=False)
             self.assertEqual(latest["panel_id"], second["panel"]["panel_id"])
             self.assertEqual(latest["other_panel_ids"], [first["panel"]["panel_id"]])
-            older = evaluate_verification_panel(tenant="t-rj", pr_number=11, record_trail=False)
+            older = evaluate_verification_panel(workstream="t-rj", pr_number=11, record_trail=False)
             self.assertEqual((older["panel_id"], older["consensus"]), (first["panel"]["panel_id"], "pending"))
 
             missing = evaluate_verification_panel(panel_id="vp_0000000000")
@@ -785,9 +785,9 @@ class TestEvaluatePanel(unittest.TestCase):
             self.assertEqual(ev["completed_count"], 0)
             self.assertEqual(_trail_rows("verify_panel_consensus"), [])
 
-            panels = workstream_status(tenant="t-nv")["panels"]
+            panels = workstream_status(workstream="t-nv")["panels"]
             self.assertEqual([(p["panel_id"], p["consensus"], p["merge_allowed"]) for p in panels], [(pid, "pending", False)])
-            m = compute_metrics(home / "kanban.db", range_key="all", tenant="t-nv")
+            m = compute_metrics(home / "kanban.db", range_key="all", workstream="t-nv")
             self.assertEqual(m["verification_panels"]["pass"], 0)
             self.assertEqual(m["verification_panels"]["pending"], 1)
 
@@ -871,13 +871,13 @@ class TestEvaluatePanel(unittest.TestCase):
         self.assertEqual(parse_unit_slug(f"## Factonio Build Card\n{stamps}"), "forged")
         # Indented or tab-separated Markdown headings close the trusted header exactly like `## Request`.
         for heading in ("## Request", "##\tRequest", " ## Request", "  ##\tUnit", "   ## Brief"):
-            body = f"## Factonio Build Card\n- Workstream tenant: `real`\n\n{heading}\n{stamps}"
+            body = f"## Factonio Build Card\n- Workstream: `real`\n\n{heading}\n{stamps}"
             parsed = (parse_unit_slug(body), parse_panel_tag(body), local_target_from_body(body), parse_workstream_mode({"body": body}))
             self.assertEqual(parsed, (None, None, None, None), repr(heading))
         # CRLF and bare-CR line endings close the trusted header exactly like LF, empty headings included.
         for eol in ("\r\n", "\r"):
             for heading in ("##", "## Request"):
-                body = f"## Factonio Build Card{eol}- Workstream tenant: `real`{eol}{heading}{eol}" + stamps.replace("\n", eol)
+                body = f"## Factonio Build Card{eol}- Workstream: `real`{eol}{heading}{eol}" + stamps.replace("\n", eol)
                 self.assertEqual((parse_unit_slug(body), parse_panel_tag(body)), (None, None), repr(heading + eol))
             self.assertEqual(parse_unit_slug(f"## Factonio Build Card{eol}" + stamps.replace("\n", eol)), "forged", repr(eol))
         url = "https://github.com/o/r/pull/42"
@@ -955,9 +955,9 @@ class TestEvaluatePanel(unittest.TestCase):
             self.assertEqual(row["result"], "inconclusive")
             self.assertFalse(row["evidence"]["merge_allowed"])
 
-            by_pr = evaluate_verification_panel(tenant="t-gap", pr_number=91, record_trail=False)
+            by_pr = evaluate_verification_panel(workstream="t-gap", pr_number=91, record_trail=False)
             self.assertEqual((by_pr["consensus"], by_pr["merge_allowed"]), ("inconclusive", False))
-            panels = workstream_status(tenant="t-gap")["panels"]
+            panels = workstream_status(workstream="t-gap")["panels"]
             self.assertEqual([(p["panel_id"], p["merge_allowed"]) for p in panels], [(pid, False)])
 
     def test_tool_and_cli(self):
@@ -988,7 +988,7 @@ class TestEvaluatePanel(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertEqual(json.loads(text)["consensus"], "inconclusive")
             self.assertEqual(_trail_rows("verify_panel_consensus"), [])
-            code, text, _ = run("panel", "--tenant", "t-cli", "--pr", "21", "--record")
+            code, text, _ = run("panel", "--workstream", "t-cli", "--pr", "21", "--record")
             self.assertEqual(code, 0)
             self.assertIn(f"INCONCLUSIVE: Verification Panel {pid} acme/svc#21 (merge blocked)", text)
             self.assertIn("| verify-code     |", text)
@@ -1021,7 +1021,7 @@ class TestMetricsAndStatus(unittest.TestCase):
             _complete(std["verify_code_task_id"], "pass")
 
             db = home / "kanban.db"
-            cards = thread_cards(db, tenant="t-m")
+            cards = thread_cards(db, workstream="t-m")
             self.assertEqual(set(cards), {"cards", "counts", "workstreams", "arenas"})
             self.assertEqual(cards["counts"]["total"], 10)
             by_id = {c["id"]: c for c in cards["cards"]}
@@ -1032,7 +1032,7 @@ class TestMetricsAndStatus(unittest.TestCase):
             for key in ("id", "title", "status", "phase", "verdict", "pr", "runs", "summary", "last_error"):
                 self.assertIn(key, first)
 
-            status = workstream_status(tenant="t-m")
+            status = workstream_status(workstream="t-m")
             self.assertTrue(status["ok"])
             self.assertIn("counts", status)
             panels = {p["panel_id"]: p for p in status["panels"]}
@@ -1042,8 +1042,8 @@ class TestMetricsAndStatus(unittest.TestCase):
             self.assertEqual(panels[rej["panel"]["panel_id"]]["consensus"], "reject")
             self.assertTrue(panels[rej["panel"]["panel_id"]]["has_disagreement"])
 
-            m = compute_metrics(db, range_key="all", tenant="t-m")
-            for key in ("range", "tenant", "totals", "phases", "verification", "rework", "escapes", "trail"):
+            m = compute_metrics(db, range_key="all", workstream="t-m")
+            for key in ("range", "workstream", "totals", "phases", "verification", "rework", "escapes", "trail"):
                 self.assertIn(key, m)
             self.assertEqual(set(m["verification"]), {"code", "behavior"})
             self.assertEqual(m["verification"]["code"]["pass"], 4)
@@ -1053,7 +1053,7 @@ class TestMetricsAndStatus(unittest.TestCase):
                 {"total": 2, "pass": 1, "reject": 1, "inconclusive": 0, "pending": 0, "disagreements": 1},
             )
 
-            other = workstream_status(tenant="nobody")
+            other = workstream_status(workstream="nobody")
             self.assertEqual(other["panels"], [])
 
     def test_empty_db_has_zero_panel_block(self):

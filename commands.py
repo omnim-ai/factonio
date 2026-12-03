@@ -75,6 +75,7 @@ from .repos import (
     restack_stack,
     update_repo,
 )
+from .store_kanban import resolve_env_workstream
 from .trail import (
     RECALL_DEFAULT_LIMIT,
     audit_trail_evidence,
@@ -94,10 +95,10 @@ from .vocabulary import CLOSE_PR_REASONS, canonical_glossary_phase
 
 
 def _cli_trail_context() -> dict[str, Any]:
-    """Trail tenant/card/actor for CLI-originated rows, from the Kanban worker env when present."""
+    """Trail workstream/card/actor for CLI-originated rows, from the Kanban worker env when present."""
     card = os.environ.get("HERMES_KANBAN_TASK") or None
     return {
-        "tenant": os.environ.get("HERMES_TENANT") or None,
+        "workstream": resolve_env_workstream(),
         "card_id": card,
         "actor": "worker" if card else "orchestrator",
     }
@@ -450,7 +451,7 @@ def _rate(value: Any) -> str:
 
 def _print_metrics(m: dict[str, Any]) -> None:
     t, v, rw, esc = m["totals"], m["verification"], m["rework"], m["escapes"]
-    print(f"Factonio metrics (range={m['range']}" + (f", tenant={m['tenant']}" if m.get("tenant") else "") + ")")
+    print(f"Factonio metrics (range={m['range']}" + (f", workstream={m['workstream']}" if m.get("workstream") else "") + ")")
     print(
         f"  Cards: total={t['cards']} done={t['done']} running={t['running']} blocked={t['blocked']}"
         f" triage={t['triage']} | workstreams={t['workstreams']}"
@@ -532,7 +533,7 @@ def _print_restack_generated(r: dict[str, Any]) -> None:
 def _metrics_history_or_fail(args: Any, as_json: bool) -> dict[str, Any]:
     try:
         return metrics_history_payload(
-            tenant=args.tenant,
+            workstream=args.workstream,
             repo=args.repo,
             source=args.source,
             since=args.since if args.since is not None else args.range_key,
@@ -549,7 +550,7 @@ def _capture_manual_snapshot(args: Any, as_json: bool) -> dict[str, Any]:
         source="manual",
         range_key=args.range_key or "all",
         repo_slug=args.repo,
-        tenant=args.tenant,
+        workstream=args.workstream,
         extra={"trigger": "cli"},
         lock_budget_s=None,
     )
@@ -589,7 +590,7 @@ def _handle_metrics(args: Any, as_json: bool, plugin_dir: Path) -> None:
     if snapshot is not None:
         _emit_metrics_snapshot(snapshot, as_json)
         return
-    metrics = compute_metrics(default_kanban_db_path(), range_key=args.range_key or "30d", tenant=args.tenant)
+    metrics = compute_metrics(default_kanban_db_path(), range_key=args.range_key or "30d", workstream=args.workstream)
     if as_json:
         _emit_json(metrics)
     else:
@@ -624,7 +625,7 @@ def _print_stack_gate(stack: dict) -> None:
 def _print_arena(action: str, res: dict[str, Any]) -> None:
     if action == "spawn":
         judge = res.get("judge") or {}
-        print(f"Spawned arena {res['arena_id']} ({res['target']}) in tenant {res['tenant']} for {res['repo']}")
+        print(f"Spawned arena {res['arena_id']} ({res['target']}) in workstream {res['workstream']} for {res['repo']}")
         for cand in res["candidates"]:
             print(f"  candidate {cand['slot']:<16} {cand['task_id']}  {cand['label']} [{cand.get('vendor') or 'unknown'}]")
         if res.get("judge_task_id"):
@@ -633,7 +634,7 @@ def _print_arena(action: str, res: dict[str, Any]) -> None:
         else:
             print("  judge     (not spawned; run `hermes factonio arena status --arena-id ... --spawn-judge`)")
     else:
-        print(f"{str(res['status']).upper()}: arena {res['arena_id']} ({res['target']}, tenant {res['tenant']})")
+        print(f"{str(res['status']).upper()}: arena {res['arena_id']} ({res['target']}, workstream {res['workstream']})")
         for cand in res["candidates"]:
             art = cand["artifact"]
             size = f"{art['size_bytes']}B" if art["exists"] else "missing"
@@ -654,7 +655,7 @@ def _run_arena(args: Any) -> dict[str, Any]:
             raise ValueError("arena spawn needs a repo and --request")
         return spawn_arena(
             args.repo,
-            args.tenant,
+            args.workstream,
             args.request,
             target=args.target,
             title=args.title,
@@ -666,7 +667,7 @@ def _run_arena(args: Any) -> dict[str, Any]:
         )
     return evaluate_arena(
         arena_id=args.arena_id,
-        tenant=args.tenant,
+        workstream=args.workstream,
         spawn_judge=bool(args.spawn_judge),
         judge_model=args.judge_model,
         strict_cross_vendor=bool(args.strict_cross_vendor),
@@ -1137,7 +1138,7 @@ def _parser_panel(sub: Any) -> Any:
         help="Evaluate a high-rigor Verification Panel's fail-closed consensus (read-only Kanban).",
     )
     p.add_argument("panel_id", nargs="?", default=None, help="Panel id (vp_...); default: latest match.")
-    p.add_argument("--tenant", default=None, help="Workstream tenant (latest Verification Panel when panel_id is omitted).")
+    p.add_argument("--workstream", default=None, help="Workstream (latest Verification Panel when panel_id is omitted).")
     p.add_argument("--pr", dest="pr_number", type=int, default=None, help="PR number filter.")
     p.add_argument("--branch", default=None, help="Unpublished local branch target filter (publish_policy: ask).")
     p.add_argument(
@@ -1152,7 +1153,7 @@ def _handle_panel(args: Any, as_json: bool, plugin_dir: Path) -> None:
     try:
         res = evaluate_verification_panel(
             panel_id=args.panel_id,
-            tenant=args.tenant,
+            workstream=args.workstream,
             pr_number=args.pr_number,
             branch=args.branch,
             record_trail=bool(args.record),
@@ -1209,7 +1210,7 @@ def _handle_start(args: Any, as_json: bool, plugin_dir: Path) -> None:
     if as_json:
         _emit_json(res)
         return
-    print(f"Started {res['mode']} workstream {res['tenant']} on {res['repo']}")
+    print(f"Started {res['mode']} workstream {res['workstream']} on {res['repo']}")
     print(f"  Card: {res['task_id']} ({res['phase']}, skill {res['skill']})")
     if res.get("unit"):
         print(f"  Unit: {res['unit']}")
@@ -1221,7 +1222,7 @@ def _handle_start(args: Any, as_json: bool, plugin_dir: Path) -> None:
 
 def _parser_status(sub: Any) -> Any:
     p = sub.add_parser("status", help="Show active Factonio Workstreams and their Kanban Cards.")
-    p.add_argument("--tenant", default=None, help="Filter by Workstream tenant.")
+    p.add_argument("--workstream", default=None, help="Filter by Workstream.")
     return p
 
 
@@ -1253,7 +1254,7 @@ def _print_status(res: dict[str, Any]) -> None:
 
 
 def _handle_status(args: Any, as_json: bool, plugin_dir: Path) -> None:
-    res = workstream_status(tenant=args.tenant)
+    res = workstream_status(workstream=args.workstream)
     if as_json:
         _emit_json(res)
     else:
@@ -1266,7 +1267,7 @@ def _parser_verify(sub: Any) -> Any:
         help="Run the zero-LLM Mechanical Verification, then spawn the Code Check and Behavior Check Cards.",
     )
     p.add_argument("repo", help="Registered Repository slug or 'owner/repo'.")
-    p.add_argument("--tenant", required=True, help="Workstream tenant.")
+    p.add_argument("--workstream", required=True, help="Workstream.")
     p.add_argument("--pr", dest="pr_number", type=int, default=None, help="Pull request number (PR target).")
     p.add_argument("--branch", default=None, help="Unpublished local branch (local target; needs --head-sha).")
     p.add_argument("--head-sha", default=None, help="Expected full head commit SHA.")
@@ -1310,7 +1311,7 @@ def _print_verify(res: dict[str, Any]) -> None:
 def _handle_verify(args: Any, as_json: bool, plugin_dir: Path) -> None:
     try:
         res = spawn_verification_pair(
-            args.repo, args.tenant, args.pr_number, branch=args.branch, base_branch=args.base_branch,
+            args.repo, args.workstream, args.pr_number, branch=args.branch, base_branch=args.base_branch,
             head_sha=args.head_sha, impl_card_id=args.impl_card_id, run_hint=args.run_hint, rigor=args.rigor,
             gate_verify_on_ci=args.gate_verify_on_ci, mechanical_only=bool(args.mechanical_only),
             has_ui=args.has_ui, unit=getattr(args, "unit", None),
@@ -1500,7 +1501,7 @@ def _parser_publish_pr(sub: Any) -> Any:
     p.add_argument("--base", dest="base_branch", default=None, help="PR base branch (default: the Repository default).")
     p.add_argument("--draft", action="store_true", help="Open the PR as a draft.")
     p.add_argument("--remote", default="origin", help="Git remote to push to (default: origin).")
-    p.add_argument("--tenant", default=None, help="Workstream tenant for the Decision Trail.")
+    p.add_argument("--workstream", default=None, help="Workstream for the Decision Trail.")
     p.add_argument("--card-id", default=None, help="Kanban Card id for the Decision Trail.")
     return p
 
@@ -1528,7 +1529,7 @@ def _handle_publish_pr(args: Any, as_json: bool, plugin_dir: Path) -> None:
         base_branch=args.base_branch,
         draft=bool(args.draft),
         remote=args.remote,
-        tenant=args.tenant,
+        workstream=args.workstream,
         card_id=args.card_id,
         actor="cli",
     )
@@ -1554,7 +1555,7 @@ def _parser_merge_pr(sub: Any) -> Any:
                    help="Accept a live head whose `git patch-id --stable` matches the verified patch.")
     p.add_argument("--allow-stacked-merge", action="store_true", help="Merge a stacked PR into its parent branch.")
     p.add_argument("--fetch", action="store_true", help="Fetch base/head into the registered checkout first.")
-    p.add_argument("--tenant", default=None, help="Workstream tenant for the Decision Trail.")
+    p.add_argument("--workstream", default=None, help="Workstream for the Decision Trail.")
     p.add_argument("--card-id", default=None, help="Kanban Card id for the Decision Trail.")
     return p
 
@@ -1575,7 +1576,7 @@ def _handle_merge_pr(args: Any, as_json: bool, plugin_dir: Path) -> None:
             method=args.method, delete_branch=not args.keep_branch,
             allow_patch_continuity=bool(args.allow_patch_continuity),
             allow_stacked_merge=bool(args.allow_stacked_merge), fetch=bool(args.fetch),
-            tenant=args.tenant, card_id=args.card_id, actor="cli",
+            workstream=args.workstream, card_id=args.card_id, actor="cli",
         )
     except (RepoNotFoundError, ValueError) as exc:
         _emit_error_and_exit(exc, as_json)
@@ -1599,7 +1600,7 @@ def _parser_close_pr(sub: Any) -> Any:
     p.add_argument("--delete-branch", action="store_true", help="Delete the PR head branch when closing it.")
     p.add_argument("--archive-workstream", action="store_true",
                    help="Archive every Card of the PR's Workstream, not only the Cards targeting this PR.")
-    p.add_argument("--tenant", default=None, help="Workstream tenant (default: inferred from kanban.db).")
+    p.add_argument("--workstream", default=None, help="Workstream (default: inferred from kanban.db).")
     p.add_argument("--card-id", default=None, help="Kanban Card id for the Decision Trail.")
     p.add_argument("--why", default=None, help="Rationale recorded in the Decision Trail.")
     return p
@@ -1624,7 +1625,7 @@ def _handle_close_pr(args: Any, as_json: bool, plugin_dir: Path) -> None:
         superseded_by_pr=args.superseded_by,
         delete_branch=bool(args.delete_branch),
         archive_workstream=bool(args.archive_workstream),
-        tenant=args.tenant,
+        workstream=args.workstream,
         card_id=args.card_id,
         why=args.why,
         actor="cli",
@@ -1641,7 +1642,7 @@ def _parser_archive(sub: Any) -> Any:
         "archive",
         help="Archive every Factonio Kanban Card of a Workstream (refuses while any Card is running).",
     )
-    p.add_argument("tenant", help="Workstream tenant to archive.")
+    p.add_argument("workstream", help="Workstream to archive.")
     p.add_argument("--repo", default=None, help="Repository slug or 'owner/repo' for the Decision Trail.")
     p.add_argument("--why", default=None, help="Rationale recorded in the Decision Trail.")
     return p
@@ -1650,16 +1651,16 @@ def _parser_archive(sub: Any) -> Any:
 def _print_archive(res: dict[str, Any]) -> None:
     if res.get("ok"):
         if res.get("already_archived"):
-            print(f"Workstream {res['tenant']} is already archived.")
+            print(f"Workstream {res['workstream']} is already archived.")
         else:
-            print(f"Archived {res['archived_count']} Card(s) in Workstream {res['tenant']}.")
+            print(f"Archived {res['archived_count']} Card(s) in Workstream {res['workstream']}.")
         return
     label = "Refused" if res.get("refused") else "Error"
     print(f"{label}: {res.get('error')}", file=sys.stderr)
 
 
 def _handle_archive(args: Any, as_json: bool, plugin_dir: Path) -> None:
-    res = archive_workstream(args.tenant, why=args.why, repo_spec=args.repo, actor="cli")
+    res = archive_workstream(args.workstream, why=args.why, repo_spec=args.repo, actor="cli")
     if as_json:
         _emit_json(res)
     else:
@@ -1705,7 +1706,7 @@ _TRAIL_PHASE_HELP = (
 
 def _parser_trail(sub: Any) -> Any:
     p = sub.add_parser("trail", help="Show the append-only Factonio Decision Trail (trail.db).")
-    p.add_argument("--tenant", default=None, help="Filter by Workstream tenant.")
+    p.add_argument("--workstream", default=None, help="Filter by Workstream.")
     p.add_argument("--repo", default=None, help="Filter by Repository slug or 'owner/repo'.")
     p.add_argument("--phase", default=None, help=_TRAIL_PHASE_HELP)
     p.add_argument("--card", dest="card_id", default=None, help="Filter by Kanban Card id.")
@@ -1723,7 +1724,7 @@ def _parser_trail(sub: Any) -> Any:
         "--recall",
         action="store_true",
         help="Read-only cross-workstream recall: prior escapes, superseded dead ends, rejects/blocks, "
-        "and --query-relevant decisions (scope with --repo; --tenant is excluded).",
+        "and --query-relevant decisions (scope with --repo; --workstream is excluded).",
     )
     p.add_argument("--query", default=None, help="recall: free-text request to match relevant decisions.")
     return p
@@ -1744,7 +1745,7 @@ def _handle_trail_recall(args: Any, as_json: bool) -> None:
     recall = recall_decisions(
         repo=args.repo,
         query=args.query,
-        exclude_tenant=args.tenant,
+        exclude_workstream=args.workstream,
         limit=args.limit if args.limit is not None else RECALL_DEFAULT_LIMIT,
     )
     _emit_rendered(recall, as_json, args.markdown, render_recall_markdown, render_recall_text)
@@ -1752,7 +1753,7 @@ def _handle_trail_recall(args: Any, as_json: bool) -> None:
 
 
 def _handle_trail_audit(args: Any, as_json: bool) -> None:
-    audit = audit_trail_evidence(tenant=args.tenant, repo=args.repo, phase=args.phase, card_id=args.card_id)
+    audit = audit_trail_evidence(workstream=args.workstream, repo=args.repo, phase=args.phase, card_id=args.card_id)
     _emit_rendered(audit, as_json, args.markdown, render_trail_audit_markdown, render_trail_audit_text)
     _exit_unless(audit.get("clean"))
 
@@ -1774,7 +1775,7 @@ def _handle_trail(args: Any, as_json: bool, plugin_dir: Path) -> None:
         _handle_trail_audit(args, as_json)
         return
     payload = trail_payload(
-        tenant=args.tenant,
+        workstream=args.workstream,
         repo=args.repo,
         phase=args.phase,
         card_id=args.card_id,
@@ -1794,7 +1795,7 @@ def _parser_metrics(sub: Any) -> Any:
         "--range", dest="range_key", choices=list(RANGE_SECONDS), default=None,
         help="KPI window (default 30d; --snapshot defaults to all; with --history it is the --since fallback).",
     )
-    p.add_argument("--tenant", default=None, help="Filter KPIs/history by tenant; tags a --snapshot.")
+    p.add_argument("--workstream", default=None, help="Filter KPIs/history by workstream; tags a --snapshot.")
     p.add_argument("--repo", default=None, help="Filter history by Repository slug or 'owner/repo'; tags a --snapshot.")
     p.add_argument("--history", action="store_true", help="Show long-term metric snapshots (oldest first).")
     p.add_argument("--snapshot", action="store_true", help="Capture a factory-wide snapshot into trail.db now.")
@@ -2026,7 +2027,7 @@ def _parser_arena(sub: Any) -> Any:
     p.add_argument("repo", nargs="?", default=None, help="spawn: Repository slug or 'owner/repo'.")
     p.add_argument("--request", default=None, help="spawn: problem statement or design brief for every candidate.")
     p.add_argument("--target", choices=list(ARENA_TARGETS), default="define", help="spawn: define or design.")
-    p.add_argument("--tenant", default=None, help="Workstream tenant (spawn: omit to derive; status: latest arena).")
+    p.add_argument("--workstream", default=None, help="Workstream (spawn: omit to derive; status: latest arena).")
     p.add_argument("--title", default=None, help="spawn: short arena title.")
     p.add_argument(
         "--candidate",

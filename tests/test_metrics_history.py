@@ -52,7 +52,7 @@ def _make_v1_store(db: Path, decisions: int = 0) -> list[tuple]:
         for i in range(decisions):
             row_id = f"d_{i:012x}"
             conn.execute(
-                "INSERT INTO decisions(id, ts, tenant, repo_slug, phase, card_id, actor, decision, why, evidence_json, "
+                "INSERT INTO decisions(id, ts, workstream, repo_slug, phase, card_id, actor, decision, why, evidence_json, "
                 "result, supersedes_id) VALUES (?, ?, ?, 'acme-api', 'verify', ?, 'orchestrator', ?, 'why', ?, 'ok', ?)",
                 (row_id, f"2026-01-01T00:00:{i % 60:02d}.{i:06d}Z", f"t{i % 3}", f"t_{i}", f"decision_{i}",
                  json.dumps({"n": i}), prev if i % 5 == 4 else None),
@@ -84,9 +84,9 @@ while not go.exists():
     time.sleep(0.001)
 try:
     if tag.endswith("s"):
-        trail.record_metric_snapshot({"cards_total": 1}, source="mp", tenant=tag, db_path=db)
+        trail.record_metric_snapshot({"cards_total": 1}, source="mp", workstream=tag, db_path=db)
     else:
-        trail.log_decision("explicit:" + tag, tenant="mp", db_path=db)
+        trail.log_decision("explicit:" + tag, workstream="mp", db_path=db)
 except Exception as exc:
     print(repr(exc), file=sys.stderr)
     sys.exit(3)
@@ -100,7 +100,7 @@ class TestSchemaV2Migration(unittest.TestCase):
         with isolated_hermes_home():
             trail.record_metric_snapshot(_snapshot_metrics(), source="manual")
             path = trail.trail_db_path()
-            self.assertEqual(_meta(path)["schema_version"], "3")
+            self.assertEqual(_meta(path)["schema_version"], "4")
             with contextlib.closing(trail._connect()) as conn:
                 cols = [r[1] for r in conn.execute("PRAGMA table_info(metric_snapshots)").fetchall()]
                 self.assertEqual(tuple(cols), trail.SNAPSHOT_COLUMNS)
@@ -116,7 +116,7 @@ class TestSchemaV2Migration(unittest.TestCase):
                     "SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='metric_snapshots' AND sql IS NOT NULL"
                 ):
                     indexed.add(tuple(r[2] for r in conn.execute(f"PRAGMA index_info({idx})")))
-                self.assertEqual(indexed, {("ts",), ("repo_slug", "ts"), ("tenant", "ts"), ("source", "ts")})
+                self.assertEqual(indexed, {("ts",), ("repo_slug", "ts"), ("workstream", "ts"), ("source", "ts")})
                 types = {r[1]: r[2] for r in conn.execute("PRAGMA table_info(metric_snapshots)").fetchall()}
                 self.assertEqual(types["cards_total"], "INTEGER")
                 self.assertEqual(types["code_pass_rate"], "REAL")
@@ -135,7 +135,7 @@ class TestSchemaV2Migration(unittest.TestCase):
             self.assertEqual(_meta(db)["schema_version"], "1", "read-only queries never migrate trail.db")
             with contextlib.closing(trail._connect(db)):
                 pass
-            self.assertEqual(_meta(db)["schema_version"], "3")
+            self.assertEqual(_meta(db)["schema_version"], "4")
             with contextlib.closing(sqlite3.connect(str(db))) as conn:
                 self.assertEqual(_dump_decisions(conn), before)
                 stamp = conn.execute("SELECT updated_at FROM schema_meta WHERE key='schema_version'").fetchone()[0]
@@ -162,18 +162,18 @@ class TestSchemaV2Migration(unittest.TestCase):
             with contextlib.closing(sqlite3.connect(str(unversioned))) as conn:
                 conn.executescript(trail._SCHEMA_SQL)
             trail.record_metric_snapshot(_snapshot_metrics(), db_path=unversioned)
-            self.assertEqual(_meta(unversioned)["schema_version"], "3")
+            self.assertEqual(_meta(unversioned)["schema_version"], "4")
 
             newer = home / "newer" / "trail.db"
             newer.parent.mkdir(parents=True)
             with contextlib.closing(sqlite3.connect(str(newer))) as conn:
                 conn.executescript(trail._SCHEMA_SQL)
                 conn.executescript(trail._MIGRATION_V2_SQL)
-                conn.execute(_V1_META, ("4",))
+                conn.execute(_V1_META, ("5",))
                 conn.commit()
             trail.log_decision("on_newer", db_path=newer)
             trail.record_metric_snapshot(_snapshot_metrics(), db_path=newer)
-            self.assertEqual(_meta(newer)["schema_version"], "4")
+            self.assertEqual(_meta(newer)["schema_version"], "5")
 
     def test_concurrent_cold_v1_migration_with_snapshot_writes_across_processes(self):
         from factonio import trail
@@ -200,7 +200,7 @@ class TestSchemaV2Migration(unittest.TestCase):
             failed = [r for r in results if r[0] != 0]
             self.assertEqual(failed, [], f"{len(failed)}/{len(procs)} concurrent migrate+write children failed")
             for db in stores:
-                self.assertEqual(_meta(db)["schema_version"], "3")
+                self.assertEqual(_meta(db)["schema_version"], "4")
                 self.assertEqual(len(trail.query_metric_snapshots(db_path=db, limit=1000)), 4, db)
                 self.assertEqual(trail.summarize_trail(db_path=db)["total"], 14, db)
                 with contextlib.closing(sqlite3.connect(str(db))) as conn:
@@ -301,12 +301,12 @@ class TestSnapshotStore(unittest.TestCase):
 
             with mock.patch.object(trail, "_connect", side_effect=flaky_connect):
                 snap = trail.record_metric_snapshot(
-                    metrics, source="merge", repo_slug="acme/api", tenant="acme-api-i1", extra={"pr_number": 9}
+                    metrics, source="merge", repo_slug="acme/api", workstream="acme-api-i1", extra={"pr_number": 9}
                 )
             self.assertEqual(calls["n"], 2)
             self.assertEqual(len(trail.query_metric_snapshots()), 1)
             expected = {
-                "source": "merge", "range_key": "30d", "repo_slug": "acme-api", "tenant": "acme-api-i1",
+                "source": "merge", "range_key": "30d", "repo_slug": "acme-api", "workstream": "acme-api-i1",
                 "workstreams_total": 3, "cards_total": 9, "cards_done": 5, "cards_active": 2, "cards_blocked": 1,
                 "code_pass": 3, "code_reject": 1, "code_inconclusive": 0, "code_pass_rate": 0.75,
                 "behavior_pass": 2, "behavior_reject": 0, "behavior_inconclusive": 1, "behavior_pass_rate": 0.667,
@@ -339,7 +339,7 @@ class TestSnapshotStore(unittest.TestCase):
             _register(home, "acme/api")
             now = time.time()
             seeded = []
-            for i, (age_days, source, repo, tenant) in enumerate([
+            for i, (age_days, source, repo, workstream) in enumerate([
                 (120, "merge", "acme/api", "t1"),
                 (45, "merge", "acme/api", "t1"),
                 (20, "panel_consensus", "acme/web", "t2"),
@@ -349,7 +349,7 @@ class TestSnapshotStore(unittest.TestCase):
             ]):
                 ts = time.strftime("%Y-%m-%dT%H:%M:%S.000000Z", time.gmtime(now - age_days * 86400 - 60))
                 seeded.append(trail.record_metric_snapshot(
-                    {"cards_total": i}, source=source, repo_slug=repo or None, tenant=tenant, ts=ts))
+                    {"cards_total": i}, source=source, repo_slug=repo or None, workstream=workstream, ts=ts))
 
             rows = trail.query_metric_snapshots()
             self.assertEqual([r["cards_total"] for r in rows], [0, 1, 2, 3, 4, 5])
@@ -367,10 +367,10 @@ class TestSnapshotStore(unittest.TestCase):
             self.assertEqual([r["cards_total"] for r in trail.query_metric_snapshots(since=naive)], [4, 5])
             self.assertEqual([r["cards_total"] for r in trail.query_metric_snapshots(repo="acme/api")], [0, 1, 5])
             self.assertEqual([r["cards_total"] for r in trail.query_metric_snapshots(repo="acme-api")], [0, 1, 5])
-            self.assertEqual([r["cards_total"] for r in trail.query_metric_snapshots(tenant="t2")], [2, 4])
+            self.assertEqual([r["cards_total"] for r in trail.query_metric_snapshots(workstream="t2")], [2, 4])
             self.assertEqual([r["cards_total"] for r in trail.query_metric_snapshots(source="merge")], [0, 1, 4])
             self.assertEqual(
-                [r["cards_total"] for r in trail.query_metric_snapshots(source="merge", tenant="t1", since="90d")], [1]
+                [r["cards_total"] for r in trail.query_metric_snapshots(source="merge", workstream="t1", since="90d")], [1]
             )
             self.assertNotIn("payload", trail.query_metric_snapshots(include_payload=False)[0])
             with self.assertRaisesRegex(ValueError, "Invalid since"):
@@ -407,7 +407,7 @@ class TestCaptureAndMetrics(unittest.TestCase):
 
             _seed_kanban_db(home / "kanban.db", time.time())
             m = compute_metrics(home / "kanban.db", range_key="30d")
-            for key in ("range", "tenant", "totals", "phases", "verification", "rework", "escapes",
+            for key in ("range", "workstream", "totals", "phases", "verification", "rework", "escapes",
                         "verification_panels", "trail", "history"):
                 self.assertIn(key, m)
             self.assertEqual(m["rework"]["cards_with_rework"], 1)
@@ -421,17 +421,17 @@ class TestCaptureAndMetrics(unittest.TestCase):
         with isolated_hermes_home() as home:
             kanban = home / "kanban.db"
             _seed_kanban_db(kanban, time.time())
-            snap = capture_metrics_snapshot(kanban, source="manual", tenant="acme-api-i1", repo_slug="acme/api")
+            snap = capture_metrics_snapshot(kanban, source="manual", workstream="acme-api-i1", repo_slug="acme/api")
             self.assertIsNotNone(snap)
             self.assertEqual(
                 (snap["workstreams_total"], snap["cards_total"], snap["code_pass"], snap["behavior_pass"]), (3, 6, 1, 1)
             )
             self.assertEqual((snap["rework_cards"], snap["first_pass_rate"], snap["escape_count"]), (1, 0.5, 1))
             self.assertEqual(snap["median_define_s"], 120.0)
-            self.assertEqual((snap["tenant"], snap["range_key"]), ("acme-api-i1", "all"))
+            self.assertEqual((snap["workstream"], snap["range_key"]), ("acme-api-i1", "all"))
             self.assertEqual(snap["payload"]["metrics"]["totals"]["cards"], 6)
 
-            scoped = capture_metrics_snapshot(kanban, tenant="acme-api-i2", scope_to_tenant=True)
+            scoped = capture_metrics_snapshot(kanban, workstream="acme-api-i2", scope_to_workstream=True)
             self.assertEqual((scoped["workstreams_total"], scoped["cards_total"]), (1, 1))
 
             for suffix in ("", "-wal", "-shm"):
@@ -440,7 +440,7 @@ class TestCaptureAndMetrics(unittest.TestCase):
             self.assertEqual(after_reset["totals"]["cards"], 0)
             self.assertEqual(after_reset["history"]["snapshot_count"], 2)
             self.assertEqual(after_reset["history"]["latest_ts"], scoped["ts"])
-            self.assertEqual(compute_metrics(kanban, tenant="acme-api-i1")["history"]["snapshot_count"], 1)
+            self.assertEqual(compute_metrics(kanban, workstream="acme-api-i1")["history"]["snapshot_count"], 1)
 
             fresh = capture_metrics_snapshot(kanban, source="manual")
             history = trail.query_metric_snapshots()
@@ -536,32 +536,32 @@ class TestMilestoneHooks(unittest.TestCase):
             queued = FakeGh(_pr(), readback={"state": "OPEN", "mergedAt": None, "baseRefName": "main"})
             with mock.patch("factonio.repos._run_gh", queued):
                 out = json.loads(tools["factonio_merge_pr"]["handler"](
-                    {"repo": "acme/sample", "pr_number": 12, "expected_head_sha": HEAD_SHA, "tenant": "acme-sample-i3"}))
+                    {"repo": "acme/sample", "pr_number": 12, "expected_head_sha": HEAD_SHA, "workstream": "acme-sample-i3"}))
             self.assertTrue(out["queued"])
             self.assertEqual(trail.query_metric_snapshots(), [])
 
             merged = FakeGh(_pr(), readback={"state": "MERGED", "mergedAt": "2026-11-25T12:00:00Z", "baseRefName": "main"})
             with mock.patch("factonio.repos._run_gh", merged):
                 out = json.loads(tools["factonio_merge_pr"]["handler"](
-                    {"repo": "acme/sample", "pr_number": 12, "expected_head_sha": HEAD_SHA, "tenant": "acme-sample-i3"}))
+                    {"repo": "acme/sample", "pr_number": 12, "expected_head_sha": HEAD_SHA, "workstream": "acme-sample-i3"}))
             self.assertTrue(out["merged"])
             snaps = trail.query_metric_snapshots()
             self.assertEqual(len(snaps), 1)
             snap = snaps[0]
             self.assertEqual(out["metrics_snapshot_id"], snap["id"])
-            self.assertEqual((snap["source"], snap["repo_slug"], snap["tenant"]), ("merge", "acme-sample", "acme-sample-i3"))
+            self.assertEqual((snap["source"], snap["repo_slug"], snap["workstream"]), ("merge", "acme-sample", "acme-sample-i3"))
             self.assertEqual(snap["payload"]["extra"]["pr_number"], 12)
             self.assertEqual(snap["payload"]["extra"]["head_sha"], HEAD_SHA)
-            # Factory-wide KPIs, not scoped to the triggering tenant.
+            # Factory-wide KPIs, not scoped to the triggering workstream.
             self.assertEqual(snap["workstreams_total"], 3)
-            merge_rows = [r for r in trail.query_decisions(tenant="acme-sample-i3") if r["decision"] == "merge_pr"]
+            merge_rows = [r for r in trail.query_decisions(workstream="acme-sample-i3") if r["decision"] == "merge_pr"]
             self.assertEqual([r["result"] for r in merge_rows], ["merged", "queued"])
 
             with mock.patch("factonio.trail._connect", side_effect=sqlite3.DatabaseError("file is not a database")):
                 with mock.patch("factonio.repos._run_gh", merged), self.assertLogs("factonio.metrics", level="WARNING"):
                     from factonio.repos import merge_pr
 
-                    res = merge_pr("acme/sample", 12, expected_head_sha=HEAD_SHA, tenant="acme-sample-i3")
+                    res = merge_pr("acme/sample", 12, expected_head_sha=HEAD_SHA, workstream="acme-sample-i3")
             self.assertTrue(res["merged"])
             self.assertIsNone(res["metrics_snapshot_id"])
 
@@ -590,7 +590,7 @@ class TestMilestoneHooks(unittest.TestCase):
             snaps = trail.query_metric_snapshots(source="panel_consensus")
             self.assertEqual(len(snaps), 1)
             self.assertEqual(ev["metrics_snapshot_id"], snaps[0]["id"])
-            self.assertEqual((snaps[0]["tenant"], snaps[0]["repo_slug"]), ("t-snap", "acme-svc"))
+            self.assertEqual((snaps[0]["workstream"], snaps[0]["repo_slug"]), ("t-snap", "acme-svc"))
             self.assertEqual(snaps[0]["payload"]["extra"]["panel_id"], pid)
             self.assertEqual(snaps[0]["payload"]["extra"]["consensus"], "pass")
             self.assertEqual(snaps[0]["payload"]["extra"]["pr_number"], 9)
@@ -609,13 +609,13 @@ class TestMilestoneHooks(unittest.TestCase):
             _register(home, "acme/api")
             tools = _tools()
             handler = tools["factonio_log_decision"]["handler"]
-            plain = json.loads(handler({"decision": "pivot", "phase": "build", "tenant": "acme-api-i9"}))
+            plain = json.loads(handler({"decision": "pivot", "phase": "build", "workstream": "acme-api-i9"}))
             self.assertTrue(plain["ok"])
             self.assertNotIn("metrics_snapshot_id", plain)
             self.assertEqual(trail.query_metric_snapshots(), [])
 
             retro = json.loads(handler({
-                "decision": "adopt_lint_rule", "phase": "retro", "repo": "acme/api", "tenant": "acme-api-i9",
+                "decision": "adopt_lint_rule", "phase": "retro", "repo": "acme/api", "workstream": "acme-api-i9",
                 "evidence": {"occurrences": 2},
             }))
             self.assertTrue(retro["ok"])
@@ -623,7 +623,7 @@ class TestMilestoneHooks(unittest.TestCase):
             self.assertEqual(len(snaps), 1)
             self.assertEqual(retro["metrics_snapshot_id"], snaps[0]["id"])
             self.assertEqual(
-                (snaps[0]["source"], snaps[0]["repo_slug"], snaps[0]["tenant"]), ("retro", "acme-api", "acme-api-i9")
+                (snaps[0]["source"], snaps[0]["repo_slug"], snaps[0]["workstream"]), ("retro", "acme-api", "acme-api-i9")
             )
             self.assertEqual(snaps[0]["payload"]["extra"],
                              {"decision_id": retro["decision"]["id"], "decision": "adopt_lint_rule"})
@@ -650,13 +650,13 @@ class TestHistoryApiAndCli(unittest.TestCase):
 
         now = time.time()
         rows = []
-        for i, (age_days, source, repo, tenant) in enumerate([
+        for i, (age_days, source, repo, workstream) in enumerate([
             (60, "merge", "acme/api", "t1"), (10, "panel_consensus", "acme/api", "t1"),
             (3, "merge", "acme/web", "t2"), (1, "retro", "acme/api", "t1"),
         ]):
             ts = time.strftime("%Y-%m-%dT%H:%M:%S.000000Z", time.gmtime(now - age_days * 86400))
             rows.append(trail.record_metric_snapshot(
-                {"cards_total": i, "code_pass_rate": 0.5 + i / 10}, source=source, repo_slug=repo, tenant=tenant, ts=ts))
+                {"cards_total": i, "code_pass_rate": 0.5 + i / 10}, source=source, repo_slug=repo, workstream=workstream, ts=ts))
         return rows
 
     def test_history_api_filters_order_limits_and_metrics_history_block(self):
@@ -678,7 +678,7 @@ class TestHistoryApiAndCli(unittest.TestCase):
             self.assertEqual([s["code_pass_rate"] for s in data["snapshots"]], [0.5, 0.6, 0.7, 0.8])
             self.assertEqual(data["summary"]["total"], 4)
             self.assertEqual(data["filters"],
-                             {"tenant": None, "repo": None, "source": None, "since": None, "since_ts": None, "limit": 100})
+                             {"workstream": None, "repo": None, "source": None, "since": None, "since_ts": None, "limit": 100})
 
             limited = client.get(base, params={"limit": 2}).json()
             self.assertEqual([s["id"] for s in limited["snapshots"]], [seeded[2]["id"], seeded[3]["id"]])
@@ -688,7 +688,7 @@ class TestHistoryApiAndCli(unittest.TestCase):
                 [seeded[0]["id"], seeded[1]["id"], seeded[3]["id"]],
             )
             self.assertEqual(
-                [s["id"] for s in client.get(base, params={"tenant": "t2"}).json()["snapshots"]], [seeded[2]["id"]]
+                [s["id"] for s in client.get(base, params={"workstream": "t2"}).json()["snapshots"]], [seeded[2]["id"]]
             )
             self.assertEqual(
                 [s["id"] for s in client.get(base, params={"source": "merge", "since": "30d"}).json()["snapshots"]],
@@ -703,14 +703,14 @@ class TestHistoryApiAndCli(unittest.TestCase):
             self.assertEqual(client.get(base, params={"limit": 1000}).status_code, 200)
 
             m = client.get("/api/plugins/factonio/metrics?range=30d").json()
-            for key in ("range", "tenant", "totals", "phases", "verification", "rework", "escapes",
+            for key in ("range", "workstream", "totals", "phases", "verification", "rework", "escapes",
                         "verification_panels", "trail"):
                 self.assertIn(key, m)
             self.assertEqual(m["totals"]["workstreams"], 3)
             self.assertEqual(m["rework"]["cards_with_rework"], 1)
             self.assertEqual(m["rework"]["first_pass_rate"], 0.5)
             self.assertEqual(m["history"], {"snapshot_count": 4, "latest_ts": seeded[3]["ts"]})
-            self.assertEqual(client.get("/api/plugins/factonio/metrics?tenant=t2").json()["history"]["snapshot_count"], 1)
+            self.assertEqual(client.get("/api/plugins/factonio/metrics?workstream=t2").json()["history"]["snapshot_count"], 1)
             self.assertEqual(client.get("/api/plugins/factonio/trail").status_code, 200)
 
     def test_cli_metrics_json_snapshot_and_history(self):
@@ -734,12 +734,12 @@ class TestHistoryApiAndCli(unittest.TestCase):
             self.assertIn("first_pass_rate=50.0%", out)
             self.assertIn("History: 0 snapshot(s)", out)
 
-            code, out, _ = run("metrics", "--snapshot", "--repo", "acme/api", "--tenant", "acme-api-i1", "--json")
+            code, out, _ = run("metrics", "--snapshot", "--repo", "acme/api", "--workstream", "acme-api-i1", "--json")
             self.assertEqual(code, 0)
             snap = json.loads(out)
             self.assertTrue(snap["ok"])
             self.assertEqual(
-                (snap["snapshot"]["source"], snap["snapshot"]["repo_slug"], snap["snapshot"]["tenant"]),
+                (snap["snapshot"]["source"], snap["snapshot"]["repo_slug"], snap["snapshot"]["workstream"]),
                 ("manual", "acme-api", "acme-api-i1"),
             )
             self.assertEqual(snap["snapshot"]["range_key"], "all")
@@ -764,7 +764,7 @@ class TestHistoryApiAndCli(unittest.TestCase):
             code, out, _ = run("metrics", "--history", "--repo", "acme/api", "--json")
             self.assertEqual([s["id"] for s in json.loads(out)["snapshots"]], [snap["snapshot"]["id"]])
 
-            code, out, _ = run("metrics", "--history", "--snapshot", "--tenant", "acme-api-i1", "--json")
+            code, out, _ = run("metrics", "--history", "--snapshot", "--workstream", "acme-api-i1", "--json")
             self.assertEqual(code, 0)
             both = json.loads(out)
             self.assertEqual(both["snapshot"]["id"], both["snapshots"][-1]["id"])
@@ -851,7 +851,7 @@ class TestShortRangeHistoryAndCli(unittest.TestCase):
         now = time.time()
         return [
             trail.record_metric_snapshot(
-                {"cards_total": i}, source="merge", repo_slug="acme/api", tenant="t1",
+                {"cards_total": i}, source="merge", repo_slug="acme/api", workstream="t1",
                 ts=time.strftime("%Y-%m-%dT%H:%M:%S.000000Z", time.gmtime(now - age * 86400)),
             )
             for i, age in enumerate(self._AGES)
@@ -928,13 +928,13 @@ class TestBestEffortLockBudget(unittest.TestCase):
             with _flock_held_by_child(db.with_name(db.name + ".lock")):
                 start = time.monotonic()
                 with self.assertLogs("factonio.metrics", level="WARNING"):
-                    snap = capture_metrics_snapshot(source="merge", repo_slug="acme-sample", tenant="t1")
+                    snap = capture_metrics_snapshot(source="merge", repo_slug="acme-sample", workstream="t1")
                 self.assertLess(time.monotonic() - start, 2.0)
                 self.assertIsNone(snap)
 
                 start = time.monotonic()
                 with mock.patch("factonio.repos._run_gh", merged), self.assertLogs("factonio.metrics", level="WARNING"):
-                    res = merge_pr("acme/sample", 12, expected_head_sha=HEAD_SHA, tenant="t1")
+                    res = merge_pr("acme/sample", 12, expected_head_sha=HEAD_SHA, workstream="t1")
                 self.assertLess(time.monotonic() - start, 2.0)
                 self.assertTrue(res["merged"])
                 self.assertIsNone(res["metrics_snapshot_id"])
@@ -943,14 +943,14 @@ class TestBestEffortLockBudget(unittest.TestCase):
                 with mock.patch.object(trail, "_DURABLE_DEADLINE_S", 0.3):
                     start = time.monotonic()
                     with self.assertRaisesRegex(sqlite3.OperationalError, "locked"):
-                        trail.log_decision("durable_but_bounded", tenant="t1")
+                        trail.log_decision("durable_but_bounded", workstream="t1")
                     self.assertLess(time.monotonic() - start, 2.0)
 
-            self.assertIsNotNone(capture_metrics_snapshot(source="merge", tenant="t1"))
+            self.assertIsNotNone(capture_metrics_snapshot(source="merge", workstream="t1"))
             # Once the store is initialized, a held init lock no longer matters at all.
             with _flock_held_by_child(db.with_name(db.name + ".lock")):
                 start = time.monotonic()
-                self.assertIsNotNone(capture_metrics_snapshot(source="merge", tenant="t1"))
+                self.assertIsNotNone(capture_metrics_snapshot(source="merge", workstream="t1"))
                 self.assertLess(time.monotonic() - start, 2.0)
             self.assertEqual(len(trail.query_metric_snapshots()), 2)
 
@@ -972,11 +972,11 @@ class TestBestEffortLockBudget(unittest.TestCase):
             lock = db.with_name(db.name + ".lock")
             with _flock_held_by_child(lock), self.assertLogs("factonio.metrics", level="WARNING") as logs:
                 start = time.monotonic()
-                self.assertIsNone(capture_metrics_snapshot(source="merge", tenant="t1", lock_budget_s=0.0))
+                self.assertIsNone(capture_metrics_snapshot(source="merge", workstream="t1", lock_budget_s=0.0))
                 self.assertLess(time.monotonic() - start, 1.0)
             self.assertIn("locked", "\n".join(logs.output))
 
-            snap = capture_metrics_snapshot(source="merge", tenant="t1", lock_budget_s=0.0)
+            snap = capture_metrics_snapshot(source="merge", workstream="t1", lock_budget_s=0.0)
             self.assertIsNotNone(snap)
             self.assertEqual([r["id"] for r in trail.query_metric_snapshots()], [snap["id"]])
 
@@ -1040,16 +1040,16 @@ class TestHistoryContractFixes(unittest.TestCase):
             self.assertEqual(json.loads(out)["summary"]["snapshot_count"], 0)
 
             for i in range(5):
-                trail.record_metric_snapshot(_snapshot_metrics(cards_total=i), source="merge", tenant="t1")
-            trail.record_metric_snapshot(_snapshot_metrics(), source="retro", tenant="t2")
+                trail.record_metric_snapshot(_snapshot_metrics(cards_total=i), source="merge", workstream="t1")
+            trail.record_metric_snapshot(_snapshot_metrics(), source="retro", workstream="t2")
 
-            api = client.get(base, params={"tenant": "t1", "limit": 2}).json()
+            api = client.get(base, params={"workstream": "t1", "limit": 2}).json()
             self.assertEqual(len(api["snapshots"]), 2)
             self.assertEqual((api["summary"]["snapshot_count"], api["summary"]["total"]), (5, 5))
-            payload = trail.metrics_history_payload(tenant="t1", limit=2)
+            payload = trail.metrics_history_payload(workstream="t1", limit=2)
             self.assertEqual((len(payload["snapshots"]), payload["summary"]["snapshot_count"]), (2, 5))
             self.assertEqual(trail.metrics_history_payload(limit=2)["summary"]["snapshot_count"], 6)
-            code, out, _ = run("metrics", "--history", "--json", "--tenant", "t1", "--limit", "2")
+            code, out, _ = run("metrics", "--history", "--json", "--workstream", "t1", "--limit", "2")
             self.assertEqual(code, 0)
             cli = json.loads(out)
             self.assertEqual((len(cli["snapshots"]), cli["summary"]["snapshot_count"]), (2, 5))
@@ -1094,9 +1094,9 @@ class TestTrailReadPathsKeepJournalMode(unittest.TestCase):
 
         from factonio import trail
 
-        trail.log_decision("merge_pr", tenant="ws-u", repo_slug="acme/api", phase="merge",
+        trail.log_decision("merge_pr", workstream="ws-u", repo_slug="acme/api", phase="merge",
                            evidence={"pr_number": 7}, result="merged")
-        trail.record_metric_snapshot({"trail": {}}, source="manual", tenant="ws-u")
+        trail.record_metric_snapshot({"trail": {}}, source="manual", workstream="ws-u")
         path = trail.trail_db_path()
         conn = sqlite3.connect(str(path))
         try:
@@ -1129,8 +1129,8 @@ class TestTrailReadPathsKeepJournalMode(unittest.TestCase):
             path = self._delete_journal_store()
             before, files = path.read_bytes(), set(path.parent.iterdir())
             client = _api()
-            for url in ("/metrics?range=all", "/metrics?range=all&tenant=ws-u", "/cards?tenant=ws-u",
-                        "/cards", "/metrics/history", "/trail?tenant=ws-u"):
+            for url in ("/metrics?range=all", "/metrics?range=all&workstream=ws-u", "/cards?workstream=ws-u",
+                        "/cards", "/metrics/history", "/trail?workstream=ws-u"):
                 with self.subTest(url=url):
                     resp = client.get(f"/api/plugins/factonio{url}")
                     self.assertEqual(resp.status_code, 200, resp.text)
@@ -1174,7 +1174,7 @@ LEGACY_REEXPORTS = {
               "merged_prs_from_trail",
               "query_decisions", "read_live_check_progress", "record_metric_snapshot", "summarize_metric_snapshots",
               "summarize_trail", "workstream_modes_from_trail", "workstream_repos_from_trail"),
-    "validators": ("OWNER_REPO_RE", "SLUG_RE", "is_full_sha", "safe_tenant_dirname"),
+    "validators": ("OWNER_REPO_RE", "SLUG_RE", "is_full_sha", "safe_workstream_dirname"),
     "verification": ("BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY", "aggregate_panel_verdicts", "card_targets",
                      "card_verdict", "classify_phase", "expected_panel_lane_ids", "extract_local_target",
                      "load_panel_lanes", "load_runs_by_task", "local_branch_verification_status",
@@ -1364,7 +1364,7 @@ class TestSeamsReachEverySubmodule(unittest.TestCase):
                     mock.patch.object(metrics, "get_root_hermes_home_path", return_value=home / "root"):
                 out = metrics.thread_cards(db, trail_db=home / "t.db")
             self.assertEqual(out["arenas"], arenas)
-            arena.assert_called_once_with(tenants=["acme"], db_path=db)
+            arena.assert_called_once_with(workstreams=["acme"], db_path=db)
             ws = out["workstreams"]["acme"]
             self.assertEqual((ws["mode"], ws["max_retries"], ws["merged_prs"]), ("investigate", 4, ["m"]))
             self.assertEqual((ws["report_exists"], "report_path" in ws), (True, False))
@@ -1375,7 +1375,7 @@ class TestSeamsReachEverySubmodule(unittest.TestCase):
 
 
 class TestConfinedReportExists(unittest.TestCase):
-    """`/cards` ``report_exists`` reads only ``<runs>/<safe tenant>/investigation.md`` through pinned no-follow fds."""
+    """`/cards` ``report_exists`` reads only ``<runs>/<safe workstream>/investigation.md`` through pinned no-follow fds."""
 
     def _exists(self, home: Path, db: Path, body: str = "") -> bool:
         from factonio import metrics
@@ -1453,8 +1453,8 @@ class TestVerificationSeams(unittest.TestCase):
         rows = [{"decision": "spawn_verify", "evidence": {"panel_id": "vp_x", "panel_lanes": [
             {"verify_diff_task_id": "d1", "verify_blackbox_task_id": "b1"}]}}]
         with mock.patch("factonio.verification.query_decisions", return_value=rows) as q:
-            self.assertEqual(verification.expected_panel_lane_ids("vp_x", [{"tenant": "t"}]), ["d1", "b1"])
-        self.assertEqual(q.call_args.kwargs["tenant"], "t")
+            self.assertEqual(verification.expected_panel_lane_ids("vp_x", [{"workstream": "t"}]), ["d1", "b1"])
+        self.assertEqual(q.call_args.kwargs["workstream"], "t")
         for exc in (sqlite3.OperationalError("x"), OSError("x"), ValueError("x")):
             with mock.patch("factonio.verification.query_decisions", side_effect=exc):
                 self.assertIsNone(verification.expected_panel_lane_ids("vp_x", []))
@@ -1473,7 +1473,7 @@ class TestVerificationSeams(unittest.TestCase):
 
         with mock.patch("factonio.trail.query_decisions", return_value=["sentinel"]) as q:
             self.assertEqual(trail.query_decisions_safe(phase="verify", limit=5), ["sentinel"])
-        q.assert_called_once_with(tenant=None, phase="verify", limit=5, db_path=None, include_superseded=None)
+        q.assert_called_once_with(workstream=None, phase="verify", limit=5, db_path=None, include_superseded=None)
         with mock.patch("factonio.trail.query_decisions", side_effect=sqlite3.DatabaseError("x")):
             self.assertIsNone(trail.query_decisions_safe())
         with mock.patch("factonio.trail.query_decisions", side_effect=KeyError("x")), self.assertRaises(KeyError):
@@ -1507,7 +1507,7 @@ def _client(mod):
 
 def _seed_merged_verify_parent_cards(
     db_path: Path,
-    tenant: str,
+    workstream: str,
     *,
     child_status: str = "blocked",
     child_block_kind: str | None = "transient",
@@ -1571,7 +1571,7 @@ def _seed_merged_verify_parent_cards(
                     row["id"],
                     row["title"],
                     row["status"],
-                    tenant,
+                    workstream,
                     json.dumps([row["skill"]]),
                     row.get("block_kind"),
                     row.get("result"),
@@ -1602,21 +1602,21 @@ class TestMergedPrVerifyParentFolding(unittest.TestCase):
         from factonio import metrics, trail
 
         with isolated_hermes_home() as home:
-            tenant = "ws-merged-vp"
-            _seed_merged_verify_parent_cards(home / "kanban.db", tenant)
+            workstream = "ws-merged-vp"
+            _seed_merged_verify_parent_cards(home / "kanban.db", workstream)
             trail.log_decision(
                 "merge_pr",
-                tenant=tenant,
+                workstream=workstream,
                 repo_slug="omnim-ai/factonio",
                 evidence={"repo": "omnim-ai/factonio", "pr_number": 192},
                 result="merged",
             )
-            res = metrics.thread_cards(home / "kanban.db", tenant=tenant)
-            self.assertEqual(res["workstreams"][tenant]["merged_prs"], [{"repo": "omnim-ai/factonio", "number": 192}])
+            res = metrics.thread_cards(home / "kanban.db", workstream=workstream)
+            self.assertEqual(res["workstreams"][workstream]["merged_prs"], [{"repo": "omnim-ai/factonio", "number": 192}])
             self.assertEqual(res["counts"]["unresolved_attention"], 1)
 
             client = _client(_load_plugin_api("factonio_repro_merged_vp"))
-            r_cards = client.get(f"/api/plugins/factonio/cards?tenant={tenant}")
+            r_cards = client.get(f"/api/plugins/factonio/cards?workstream={workstream}")
             self.assertEqual(r_cards.status_code, 200, r_cards.text)
             self.assertEqual(r_cards.json()["counts"]["unresolved_attention"], 1)
 
@@ -1628,23 +1628,23 @@ class TestMergedPrVerifyParentFolding(unittest.TestCase):
         from factonio import metrics
 
         with isolated_hermes_home() as home:
-            tenant = "ws-open-vp"
+            workstream = "ws-open-vp"
             _seed_merged_verify_parent_cards(
                 home / "kanban.db",
-                tenant,
+                workstream,
                 child_status="running",
                 child_block_kind=None,
                 child_result=None,
                 verify_verdict="reject",
             )
-            res = metrics.thread_cards(home / "kanban.db", tenant=tenant)
-            self.assertEqual(res["workstreams"][tenant]["merged_prs"], [])
+            res = metrics.thread_cards(home / "kanban.db", workstream=workstream)
+            self.assertEqual(res["workstreams"][workstream]["merged_prs"], [])
             self.assertEqual(res["counts"]["unresolved_attention"], 0)
 
 
 
 def _mp_card(cid: str, phase: str, *, pr: int | None = None, parents: tuple[str, ...] = (), **extra: Any) -> dict[str, Any]:
-    card: dict[str, Any] = {"id": cid, "phase": phase, "status": "done", "tenant": "ws", "parents": list(parents), **extra}
+    card: dict[str, Any] = {"id": cid, "phase": phase, "status": "done", "workstream": "ws", "parents": list(parents), **extra}
     if pr is not None:
         card["pr"] = {"repo": "Acme/API", "number": pr}
     return card
@@ -1728,11 +1728,11 @@ class TestMergedPrParentInheritanceCore(unittest.TestCase):
                     with self.subTest(build=build, kid=kid, parents=parents):
                         cards = self._board(build, "verify-code", "u1", parents=parents, **kid)
                         merged = {"ws": self.MERGED}
-                        self.assertEqual(_unresolved_attention_count(cards, merged_prs_by_tenant=merged), 1)
+                        self.assertEqual(_unresolved_attention_count(cards, merged_prs_by_workstream=merged), 1)
         open_retry = self._board("build", "verify-code")
         open_retry[1]["verdict"] = "reject"
-        self.assertEqual(_unresolved_attention_count(open_retry, merged_prs_by_tenant={"ws": ()}), 0)
-        self.assertEqual(_unresolved_attention_count(open_retry, merged_prs_by_tenant={"ws": self.MERGED}), 0)
+        self.assertEqual(_unresolved_attention_count(open_retry, merged_prs_by_workstream={"ws": ()}), 0)
+        self.assertEqual(_unresolved_attention_count(open_retry, merged_prs_by_workstream={"ws": self.MERGED}), 0)
 
 
 def _panel_body(vendor: str) -> str:
@@ -1804,8 +1804,8 @@ class TestCardVendorField(unittest.TestCase):
         }
         with isolated_hermes_home() as home:
             self._seed(home / "kanban.db", time.time())
-            direct = {c["id"]: c for c in metrics.thread_cards(home / "kanban.db", tenant="ws-v")["cards"]}
-            resp = _api().get("/api/plugins/factonio/cards?tenant=ws-v")
+            direct = {c["id"]: c for c in metrics.thread_cards(home / "kanban.db", workstream="ws-v")["cards"]}
+            resp = _api().get("/api/plugins/factonio/cards?workstream=ws-v")
             self.assertEqual(resp.status_code, 200, resp.text)
             served = {c["id"]: c for c in resp.json()["cards"]}
         for tid, (vendor, panel_vendor, provider, model) in want.items():

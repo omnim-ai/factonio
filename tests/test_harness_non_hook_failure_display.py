@@ -86,7 +86,7 @@ class TestHarnessNonHookFailureDisplay(unittest.TestCase):
             for evidence in (receipt, historical):
                 trail.log_decision(
                     "mechanical_verify",
-                    tenant="t1",
+                    workstream="t1",
                     repo_slug="acme-sample",
                     phase="verify",
                     why="Mechanical Verification on exact head",
@@ -94,7 +94,7 @@ class TestHarnessNonHookFailureDisplay(unittest.TestCase):
                     result=evidence["status"],
                 )
             client = _client(_load_plugin_api("factonio_test_repro_non_hook_fail"))
-            body = client.get(f"{BASE}/cards?tenant=t1").json()
+            body = client.get(f"{BASE}/cards?workstream=t1").json()
             gates = {g["pr_number"]: g for g in body["workstreams"]["t1"]["mechanical_verifications"]}
             self.assertEqual(sorted(gates), [42, 43])
             gate = gates[42]

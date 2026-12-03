@@ -171,7 +171,7 @@ def _resolve_old_base(
     )
 
 
-def _record_restack(result: dict[str, Any], *, repo_slug: str, tenant: Optional[str],
+def _record_restack(result: dict[str, Any], *, repo_slug: str, workstream: Optional[str],
                     card_id: Optional[str], actor: Optional[str]) -> None:
     from ..trail import record_transition
 
@@ -194,7 +194,7 @@ def _record_restack(result: dict[str, Any], *, repo_slug: str, tenant: Optional[
     )
     record_transition(
         "restack_pr",
-        tenant=tenant or "",
+        workstream=workstream or "",
         repo_slug=repo_slug,
         phase="gate",
         card_id=card_id or "",
@@ -489,7 +489,7 @@ def restack_pr(
     push: bool = True,
     retarget: bool = True,
     dry_run: bool = False,
-    tenant: Optional[str] = None,
+    workstream: Optional[str] = None,
     card_id: Optional[str] = None,
     actor: Optional[str] = None,
 ) -> dict[str, Any]:
@@ -519,7 +519,7 @@ def restack_pr(
 
     def finish(**updates: Any) -> dict[str, Any]:
         result.update(updates)
-        _record_restack(result, repo_slug=repo_slug, tenant=tenant, card_id=card_id, actor=actor)
+        _record_restack(result, repo_slug=repo_slug, workstream=workstream, card_id=card_id, actor=actor)
         return result
 
     gate_error, checkout, (head_branch, old_head, target_base) = _validate_restack_gate(

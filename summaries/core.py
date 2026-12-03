@@ -105,9 +105,9 @@ def stable_unit_key(
     return None if local is None else f"local:{local}"
 
 
-def unit_entity_key(tenant: str, unit_key: str) -> str:
-    """``<tenant>::<stable_unit_key>``: the `unit_name` entity key."""
-    return f"{tenant}::{unit_key}"
+def unit_entity_key(workstream: str, unit_key: str) -> str:
+    """``<workstream>::<stable_unit_key>``: the `unit_name` entity key."""
+    return f"{workstream}::{unit_key}"
 
 
 def validate_entity_key(entity_key: Any) -> str:

@@ -239,7 +239,7 @@ class TestPublishPr(unittest.TestCase):
         from factonio import repos
 
         args = {"expected_head_sha": fx.sha, "title": "Add x", "body": "## Why\nbecause\n",
-                "tenant": "t-pub", "card_id": "t_card"}
+                "workstream": "t-pub", "card_id": "t_card"}
         args.update(kw)
         repo = args.pop("repo", "acme/sample")
         branch = args.pop("branch", "feat/x")
@@ -289,7 +289,7 @@ class TestPublishPr(unittest.TestCase):
             self.assertEqual(len(rows), 1)
             row = rows[0]
             self.assertEqual(
-                (row["phase"], row["result"], row["tenant"], row["card_id"], row["repo_slug"]),
+                (row["phase"], row["result"], row["workstream"], row["card_id"], row["repo_slug"]),
                 ("publish", "published", "t-pub", "t_card", "acme-sample"),
             )
             ev = row["evidence"]
@@ -499,9 +499,9 @@ class TestPublishPr(unittest.TestCase):
         with isolated_hermes_home() as home, _git_env():
             fx = PublishFixture(home)
             cases = {
-                "tenant surrogate": {"tenant": "ten\ud800"},
-                "tenant NUL": {"tenant": "ten\x00ant"},
-                "tenant non-str": {"tenant": 5},
+                "workstream surrogate": {"workstream": "ten\ud800"},
+                "workstream NUL": {"workstream": "ten\x00ant"},
+                "workstream non-str": {"workstream": 5},
                 "card surrogate": {"card_id": "t_\udfff"},
                 "card NUL": {"card_id": "t_\x00c"},
                 "card non-str": {"card_id": ["t_c"]},
@@ -509,7 +509,7 @@ class TestPublishPr(unittest.TestCase):
                 "actor NUL": {"actor": "bot\x00"},
                 "actor empty": {"actor": "  "},
                 "actor non-str": {"actor": 3},
-                "all bad": {"tenant": "\ud800\x00", "card_id": "\x00", "actor": "\udc00\x00"},
+                "all bad": {"workstream": "\ud800\x00", "card_id": "\x00", "actor": "\udc00\x00"},
             }
             with self.assertNoLogs("factonio.trail", level="WARNING"):
                 for name, kw in cases.items():
@@ -522,7 +522,7 @@ class TestPublishPr(unittest.TestCase):
             self.assertEqual(len(rows), len(cases))
             self.assertEqual({r["result"] for r in rows}, {"refused"})
             for r in rows:
-                for key in ("tenant", "card_id", "actor"):
+                for key in ("workstream", "card_id", "actor"):
                     self.assertNotIn("\x00", r[key] or "")
                     (r[key] or "").encode("utf-8")
                 self.assertTrue(r["actor"])
@@ -684,19 +684,19 @@ class TestPublishPr(unittest.TestCase):
         with isolated_hermes_home() as home, _git_env():
             fx = PublishFixture(home)
             trail.log_decision(
-                "verify_local", tenant="t-pub", card_id="t_card", phase="verify", why="awaiting publish approval",
+                "verify_local", workstream="t-pub", card_id="t_card", phase="verify", why="awaiting publish approval",
                 evidence={"head_sha": fx.sha}, result="needs_input",
             )
             self._publish(fx, PublishGh(head=fx.sha), expected_head_sha="0" * 40)
-            self.assertFalse(trail.audit_trail_evidence(tenant="t-pub")["clean"])
+            self.assertFalse(trail.audit_trail_evidence(workstream="t-pub")["clean"])
             res, _ = self._publish(fx, PublishGh(head=fx.sha))
             self.assertTrue(res["published"])
-            audit = trail.audit_trail_evidence(tenant="t-pub")
+            audit = trail.audit_trail_evidence(workstream="t-pub")
             self.assertTrue(audit["clean"], audit["findings"])
 
-            trail.log_decision("publish_pr", tenant="t-weak", phase="publish", why="no artifact",
+            trail.log_decision("publish_pr", workstream="t-weak", phase="publish", why="no artifact",
                                evidence={"note": "x"}, result="published")
-            kinds = {f["kind"] for f in trail.audit_trail_evidence(tenant="t-weak")["findings"]}
+            kinds = {f["kind"] for f in trail.audit_trail_evidence(workstream="t-weak")["findings"]}
             self.assertEqual(kinds, {"weak_evidence"})
 
 
@@ -720,7 +720,7 @@ class TestPublishToolAndCli(unittest.TestCase):
         self.assertEqual(sorted(manifest["provides_tools"]), sorted(ctx.tools))
         schema = ctx.tools["factonio_publish_pr"]["schema"]["parameters"]
         self.assertEqual(schema["required"], ["repo", "branch", "expected_head_sha", "title"])
-        self.assertTrue({"body", "base_branch", "draft", "remote", "tenant", "card_id"} <= set(schema["properties"]))
+        self.assertTrue({"body", "base_branch", "draft", "remote", "workstream", "card_id"} <= set(schema["properties"]))
         self.assertNotIn("body_file", schema["properties"])  # an agent never names a local file to publish
         for tool in ("factonio_add_repo", "factonio_update_repo"):  # owner-only field
             self.assertNotIn("publish_policy", ctx.tools[tool]["schema"]["parameters"]["properties"])
@@ -742,7 +742,7 @@ class TestPublishToolAndCli(unittest.TestCase):
         self.assertEqual(pub.call_args.args, ("acme/sample", "feat/x"))
         kw = pub.call_args.kwargs
         self.assertEqual(
-            (kw["expected_head_sha"], kw["title"], kw["body"], kw["draft"], kw["remote"], kw["tenant"],
+            (kw["expected_head_sha"], kw["title"], kw["body"], kw["draft"], kw["remote"], kw["workstream"],
              kw["card_id"], kw["actor"]),
             ("a" * 40, "T", "B", True, "origin", "ten", "t_card", "orchestrator"),
         )
@@ -888,7 +888,7 @@ class TestPublishToolAndCli(unittest.TestCase):
             tool_cases = {
                 "body": {**good, "body": "Hello\x00World"},
                 "title": {**good, "title": "Hello\x00Title"},
-                "tenant": {**good, "tenant": "t\ud800"},
+                "workstream": {**good, "workstream": "t\ud800"},
                 "card_id": {**good, "card_id": "c\x00"},
             }
             cli_cases = {
@@ -983,13 +983,13 @@ class TestPublishToolAndCli(unittest.TestCase):
                 self.assertIsNone(fx.origin_ref("feat/x"))
 
                 code, out, _ = _run_cli("publish-pr", "acme/sample", "feat/x", "--expected-head-sha", fx.sha,
-                                        "--title", "T", "--draft", "--json", "--card-id", "t_c", "--tenant", "t-pub")
+                                        "--title", "T", "--draft", "--json", "--card-id", "t_c", "--workstream", "t-pub")
             self.assertEqual(code, 0, out)
             data = json.loads(out)
             self.assertEqual((data["published"], data["draft"], data["pr_number"]), (True, True, 42))
             self.assertEqual(fx.origin_ref("feat/x"), fx.sha)
             row = [r for r in _publish_rows() if r["result"] == "published"][0]
-            self.assertEqual((row["actor"], row["tenant"], row["card_id"]), ("cli", "t-pub", "t_c"))
+            self.assertEqual((row["actor"], row["workstream"], row["card_id"]), ("cli", "t-pub", "t_c"))
 
             fx.verify(branch="feat/y")
             with mock.patch("factonio.repos._run_gh", PublishGh(head=fx.sha, number=43)):
@@ -1060,7 +1060,7 @@ class TestLocalOnlyImplementation(unittest.TestCase):
                     task = _get_task(res["task_id"])
                     self._assert_local_only(task.body, "main")
                     self.assertNotIn("push the branch, open a PR", task.body)
-                    row = next(r for r in _trail_rows("start_workstream", res["tenant"]))
+                    row = next(r for r in _trail_rows("start_workstream", res["workstream"]))
                     self.assertEqual(row["evidence"]["publish_policy"], "ask")
                     self.assertEqual(row["evidence"]["completion_contract"], "local-only")
 
@@ -1171,7 +1171,7 @@ class TestLocalVerifyTargetValidation(unittest.TestCase):
             _register(home)
             tool = _tools()["factonio_spawn_verify"]
             params = tool["schema"]["parameters"]
-            self.assertEqual(params["required"], ["repo", "tenant"])
+            self.assertEqual(params["required"], ["repo", "workstream"])
             for key in ("pr_number", "branch", "base_branch", "head_sha"):
                 self.assertIn(key, params["properties"])
             handler = tool["handler"]
@@ -1182,14 +1182,14 @@ class TestLocalVerifyTargetValidation(unittest.TestCase):
                 {"branch": "feat/x", "head_sha": SHA, "base_branch": "HEAD"},
             ):
                 with self.subTest(args=args):
-                    out = json.loads(handler({"repo": "acme/svc", "tenant": "t-tool", **args}))
+                    out = json.loads(handler({"repo": "acme/svc", "workstream": "t-tool", **args}))
                     self.assertFalse(out["ok"], out)
             self.assertEqual(_task_count(), 0)
-            ok = json.loads(handler({"repo": "acme/svc", "tenant": "t-tool", "branch": "feat/x", "head_sha": SHA.upper()}))
+            ok = json.loads(handler({"repo": "acme/svc", "workstream": "t-tool", "branch": "feat/x", "head_sha": SHA.upper()}))
             self.assertTrue(ok["ok"], ok)
             self.assertEqual((ok["target_mode"], ok["branch"], ok["base_branch"]), ("local", "feat/x", "main"))
             self.assertEqual((ok["head_sha"], ok["pr_number"]), (SHA, None))
-            pr = json.loads(handler({"repo": "acme/svc", "tenant": "t-tool", "pr_number": 4}))
+            pr = json.loads(handler({"repo": "acme/svc", "workstream": "t-tool", "pr_number": 4}))
             self.assertEqual((pr["target_mode"], pr["pr_number"], pr["branch"]), ("pr", 4, None))
 
 
@@ -1434,7 +1434,7 @@ class TestLocalTargetMetrics(unittest.TestCase):
                 "acme/svc", "t-lp", branch="feat/other", head_sha=SHA256, rigor="high", panel_models=TWO_VENDORS,
             )
             pid = loc["panel"]["panel_id"]
-            ev = evaluate_verification_panel(tenant="t-lp", branch="feat/x#12", record_trail=False)
+            ev = evaluate_verification_panel(workstream="t-lp", branch="feat/x#12", record_trail=False)
             self.assertTrue(ev["ok"], ev)
             self.assertEqual((ev["panel_id"], ev["consensus"], ev["pr"]), (pid, "pending", None))
             self.assertEqual(ev["local_target"]["branch"], "feat/x#12")
@@ -1444,7 +1444,7 @@ class TestLocalTargetMetrics(unittest.TestCase):
                 self.assertIsNone(lane["pr"])
                 self.assertEqual(lane["local_target"]["repo"], "acme/svc")
 
-            by_pr = evaluate_verification_panel(tenant="t-lp", pr_number=9, record_trail=False)
+            by_pr = evaluate_verification_panel(workstream="t-lp", pr_number=9, record_trail=False)
             self.assertEqual(by_pr["panel_id"], pr_panel["panel"]["panel_id"])
             self.assertIsNone(by_pr["local_target"])
             missing = evaluate_verification_panel(branch="nope", record_trail=False)
@@ -1467,7 +1467,7 @@ class TestLocalTargetMetrics(unittest.TestCase):
                              (pid, "feat/x#12", "main", SHA))
             self.assertIsNone(evidence["pr_number"])
             self.assertEqual(rows[0]["repo_slug"], "acme-svc")
-            audit = trail.audit_trail_evidence(tenant="t-lp")
+            audit = trail.audit_trail_evidence(workstream="t-lp")
             self.assertTrue(audit["clean"], audit["findings"])
             self.assertFalse(evaluate_verification_panel(branch="feat/x#12")["recorded"])
 
@@ -1476,7 +1476,7 @@ class TestLocalTargetMetrics(unittest.TestCase):
             rej = evaluate_verification_panel(branch="feat/other")
             self.assertEqual((rej["consensus"], rej["merge_allowed"]), ("reject", False))
             # A rejected local panel is a real open escalation, never weak evidence.
-            findings = trail.audit_trail_evidence(tenant="t-lp")["findings"]
+            findings = trail.audit_trail_evidence(workstream="t-lp")["findings"]
             self.assertEqual([(f["kind"], f["result"]) for f in findings], [("unclosed_escalation", "reject")])
             self.assertEqual(_trail_rows("verify_panel_consensus", "t-lp")[0]["evidence"]["branch"], "feat/other")
 
@@ -1488,14 +1488,14 @@ class TestLocalTargetMetrics(unittest.TestCase):
             self.assertEqual((out["panel_id"], out["consensus"]), (pid, "pass"))
             self.assertFalse(json.loads(tools["factonio_evaluate_panel"]["handler"]({"branch": "zzz"}))["ok"])
 
-            cards = {c["id"]: c for c in thread_cards(home / "kanban.db", tenant="t-lp")["cards"]}
+            cards = {c["id"]: c for c in thread_cards(home / "kanban.db", workstream="t-lp")["cards"]}
             card = cards[loc["verify_code_task_id"]]
             self.assertIsNone(card["pr"])
             self.assertEqual((card["local_target"]["branch"], card["local_target"]["source"]), ("feat/x#12", "card"))
             self.assertIsNone(cards[pr_panel["verify_code_task_id"]]["local_target"])
             self.assertEqual(cards[pr_panel["verify_code_task_id"]]["pr"]["number"], 9)
 
-            status = workstream_status(tenant="t-lp")
+            status = workstream_status(workstream="t-lp")
             self.assertEqual(status["settings_publish_policy"], "ask")
             panels = {p["panel_id"]: p for p in status["panels"]}
             self.assertEqual(panels[pid]["local_target"]["branch"], "feat/x#12")
@@ -1514,13 +1514,13 @@ class TestLocalTargetMetrics(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("not both", err)
 
-            code, text, _ = run("status", "--tenant", "t-lp")
+            code, text, _ = run("status", "--workstream", "t-lp")
             self.assertEqual(code, 0)
             self.assertIn("[acme/svc@feat/x#12]", text)
             self.assertIn("[acme/svc#9]", text)
             self.assertIn(f"Panel {pid}: pass (4/4 lanes done) [acme/svc@feat/x#12]", text)
             self.assertIn("Merge method (default_merge_method): squash", text)
-            code, text, _ = run("--json", "status", "--tenant", "t-lp")
+            code, text, _ = run("--json", "status", "--workstream", "t-lp")
             self.assertEqual(code, 0)
             self.assertEqual(json.loads(text)["settings_publish_policy"], "ask")
 
@@ -1540,21 +1540,21 @@ class TestLocalTargetMetrics(unittest.TestCase):
             leaked = pr["panel"]["lanes"][0]["verify_code_task_id"]
             _complete(leaked, "pass", branch="feat/x", head_sha=SHA)
 
-            ev = evaluate_verification_panel(tenant="t-sh2", branch="feat/x", record_trail=False)
+            ev = evaluate_verification_panel(workstream="t-sh2", branch="feat/x", record_trail=False)
             self.assertTrue(ev["ok"], ev)
             self.assertEqual((ev["panel_id"], ev["consensus"], ev["pr"]), (loc["panel"]["panel_id"], "pass", None))
             self.assertEqual(ev["missing_lane_ids"], [])
 
-            grouped = load_panel_lanes(home / "kanban.db", tenant="t-sh2")
+            grouped = load_panel_lanes(home / "kanban.db", workstream="t-sh2")
             pr_lanes = grouped[pr["panel"]["panel_id"]]
             self.assertEqual(len(pr_lanes), 4)
             for lane in pr_lanes:
                 self.assertEqual(lane["pr"]["number"], 9)
                 self.assertIsNone(lane["local_target"])
             self.assertEqual(
-                set(load_panel_lanes(home / "kanban.db", tenant="t-sh2", branch="feat/x")), {loc["panel"]["panel_id"]}
+                set(load_panel_lanes(home / "kanban.db", workstream="t-sh2", branch="feat/x")), {loc["panel"]["panel_id"]}
             )
-            card = next(c for c in thread_cards(home / "kanban.db", tenant="t-sh2")["cards"] if c["id"] == leaked)
+            card = next(c for c in thread_cards(home / "kanban.db", workstream="t-sh2")["cards"] if c["id"] == leaked)
             self.assertEqual((card["pr"]["number"], card["local_target"]), (9, None))
 
     def test_newer_published_run_hides_stale_local_target(self):
@@ -1577,7 +1577,7 @@ class TestLocalTargetMetrics(unittest.TestCase):
         self.assertIsNone(pr)
         self.assertEqual((local["branch"], local["source"]), ("feat/x", "metadata"))
 
-    def _assert_local_handoff_wins(self, home: Path, tenant: str, task_id: str, branch: str, phantom: str) -> None:
+    def _assert_local_handoff_wins(self, home: Path, workstream: str, task_id: str, branch: str, phantom: str) -> None:
         from factonio.metrics import thread_cards
         from factonio.orchestrator import workstream_status
 
@@ -1585,13 +1585,13 @@ class TestLocalTargetMetrics(unittest.TestCase):
                   pr_title="Fix widget", pr_body="## Why\nx", repo="acme/svc")
         want = {"repo": "acme/svc", "branch": branch, "base_branch": "main", "head_sha": SHA, "source": "metadata",
                 "pr_title": "Fix widget", "pr_body": "## Why\nx"}
-        card = next(c for c in thread_cards(home / "kanban.db", tenant=tenant)["cards"] if c["id"] == task_id)
+        card = next(c for c in thread_cards(home / "kanban.db", workstream=workstream)["cards"] if c["id"] == task_id)
         self.assertIsNone(card["pr"])
         self.assertEqual(card["local_target"], want)
-        status_card = next(c for c in workstream_status(tenant=tenant)["cards"] if c["id"] == task_id)
+        status_card = next(c for c in workstream_status(workstream=workstream)["cards"] if c["id"] == task_id)
         self.assertIsNone(status_card["pr"])
         self.assertEqual(status_card["local_target"], want)
-        code, text, err = _cli()("status", "--tenant", tenant)
+        code, text, err = _cli()("status", "--workstream", workstream)
         self.assertEqual(code, 0, err)
         self.assertIn(f"[acme/svc@{branch}]", text)
         self.assertNotIn(phantom, text)
@@ -1603,7 +1603,7 @@ class TestLocalTargetMetrics(unittest.TestCase):
             _register(home, publish_policy="ask")
             res = start_workstream("acme/svc", "Fix widget", mode="quick", issue_number=42)
             self.assertIn("- GitHub Issue: acme/svc#42", _get_task(res["task_id"]).body)
-            self._assert_local_handoff_wins(home, res["tenant"], res["task_id"], "factonio/fix-42", "[acme/svc#42]")
+            self._assert_local_handoff_wins(home, res["workstream"], res["task_id"], "factonio/fix-42", "[acme/svc#42]")
 
     def test_structured_local_handoff_beats_stack_parent_pr_in_body(self):
         from factonio.orchestrator import spawn_build_card
@@ -1637,7 +1637,7 @@ class TestLocalTargetMetrics(unittest.TestCase):
         with isolated_hermes_home() as home:
             _register(home, publish_policy="ask")
             run = _cli()
-            for argv in (("status", "--tenant", "t-js", "--json"), ("--json", "status", "--tenant", "t-js")):
+            for argv in (("status", "--workstream", "t-js", "--json"), ("--json", "status", "--workstream", "t-js")):
                 with self.subTest(argv=argv):
                     code, text, err = run(*argv)
                     self.assertEqual(code, 0, err)
@@ -1656,21 +1656,21 @@ class TestLocalTargetMetrics(unittest.TestCase):
             impl = spawn_build_card("acme/svc", "t-hand", "Unit", "Do it")
             _complete(impl["task_id"], None, branch="factonio/t_1", base_branch="main", head_sha=SHA,
                       pr_title="Add x", pr_body="## Why\nx", repo="acme/svc")
-            card = next(c for c in thread_cards(home / "kanban.db", tenant="t-hand")["cards"] if c["id"] == impl["task_id"])
+            card = next(c for c in thread_cards(home / "kanban.db", workstream="t-hand")["cards"] if c["id"] == impl["task_id"])
             self.assertEqual(card["local_target"], {"repo": "acme/svc", "branch": "factonio/t_1", "base_branch": "main",
                                                     "head_sha": SHA, "source": "metadata",
                                                     "pr_title": "Add x", "pr_body": "## Why\nx"})
             self.assertIsNone(card["pr"])
             run = _cli()
-            code, text, _ = run("status", "--tenant", "t-hand")
+            code, text, _ = run("status", "--workstream", "t-hand")
             self.assertIn("[acme/svc@factonio/t_1]", text)
 
             save_settings({"default_publish_policy": "ask"})
-            self.assertEqual(workstream_status(tenant="t-hand")["settings_publish_policy"], "ask")
-            tool = json.loads(_tools()["factonio_status"]["handler"]({"tenant": "t-hand"}))
+            self.assertEqual(workstream_status(workstream="t-hand")["settings_publish_policy"], "ask")
+            tool = json.loads(_tools()["factonio_status"]["handler"]({"workstream": "t-hand"}))
             self.assertEqual(tool["settings_publish_policy"], "ask")
             save_settings({"default_publish_policy": "bogus"})
-            status = workstream_status(tenant="t-hand")
+            status = workstream_status(workstream="t-hand")
             self.assertIsNone(status["settings_publish_policy"])
             self.assertIn("default_publish_policy", status["settings_publish_policy_error"])
 

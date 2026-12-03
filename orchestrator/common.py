@@ -45,9 +45,9 @@ BENCHMARK_MEASUREMENT_MANTRAS: tuple[str, ...] = (
 )
 
 
-def has_design_artifacts(tenant: str) -> Optional[Path]:
+def has_design_artifacts(workstream: str) -> Optional[Path]:
     """Return the run's design/ directory if Design produced files there, else None."""
-    d = run_data_dir(tenant) / "design"
+    d = run_data_dir(workstream) / "design"
     if d.is_dir():
         try:
             if any(p.name != ".gitkeep" for p in d.iterdir()):
@@ -91,7 +91,7 @@ def verification_gap_section(escaped_from: str) -> str:
 
 def bug_repro_contract(repro_dir: Optional[Path]) -> str:
     """Pure: the Definition-only `## Bug Regression Contract` (failing public-boundary test in `repro/`)."""
-    target = f"`{repro_dir}`" if repro_dir is not None else "`runs/<tenant>/repro/`"
+    target = f"`{repro_dir}`" if repro_dir is not None else "`runs/<workstream>/repro/`"
     return (
         "## Bug Regression Contract\n"
         f"1. Author ONE self-contained failing regression test into {target} that exercises the bug through a "
@@ -227,12 +227,12 @@ def require_supplied_unit_stamp(unit: Optional[str], *texts: Any) -> None:
     require_unit_stamp(unit_line(unit) + supplied, unit, "Supplied card text")
 
 
-def enqueue_unit_name(repo_slug: str, tenant: str, *, unit: Optional[str], card_id: str, title: str,
+def enqueue_unit_name(repo_slug: str, workstream: str, *, unit: Optional[str], card_id: str, title: str,
                       work: str) -> None:
     """Opt-in `unit_name` keyed by the Build card's `stable_unit_key` (``unit:<slug>``, else ``card:<id>``)."""
     key = stable_unit_key(unit_slug=unit, earliest_impl_card_id=card_id)
     if key is not None:
-        enqueue_best_effort("unit_name", unit_entity_key(tenant, key), {"title": title, "unit": unit, "work": work},
+        enqueue_best_effort("unit_name", unit_entity_key(workstream, key), {"title": title, "unit": unit, "work": work},
                             repo_slug=repo_slug)
 
 

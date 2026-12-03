@@ -61,6 +61,7 @@ from .repos import (
     restack_stack,
     update_repo,
 )
+from .store_kanban import resolve_env_workstream
 from .trail import log_decision
 from .validators import is_full_sha, validate_default_branch
 
@@ -81,21 +82,21 @@ def runtime_actor(ctx: Any = None) -> str:
 
 
 def _trail_context(args: dict[str, Any], ctx: Any = None) -> dict[str, Any]:
-    """Tenant/card/actor for tool-originated trail rows, defaulting to the Kanban worker env; ``actor`` is always
+    """Workstream/card/actor for tool-originated trail rows, defaulting to the Kanban worker env; ``actor`` is always
     `runtime_actor` of the registering ``ctx`` (a model-supplied ``actor`` argument is ignored here and refused by
     ``factonio_log_decision``)."""
     worker_card = os.environ.get("HERMES_KANBAN_TASK") or ""
     return {
-        "tenant": args.get("tenant") or os.environ.get("HERMES_TENANT") or "",
+        "workstream": args.get("workstream") or resolve_env_workstream() or "",
         "card_id": args.get("card_id") or worker_card,
         "actor": runtime_actor(ctx),
     }
 
 
 def _domain_trail_kwargs(args: dict[str, Any], plugin_ctx: Any = None) -> dict[str, Any]:
-    """`_trail_context` as domain keyword arguments (empty tenant/card become ``None``)."""
+    """`_trail_context` as domain keyword arguments (empty workstream/card become ``None``)."""
     ctx = _trail_context(args, plugin_ctx)
-    return {"tenant": ctx["tenant"] or None, "card_id": ctx["card_id"] or None, "actor": ctx["actor"]}
+    return {"workstream": ctx["workstream"] or None, "card_id": ctx["card_id"] or None, "actor": ctx["actor"]}
 
 
 def _strict_int(value: Any, name: str, *, default: Optional[int] = None, minimum: int = 1) -> Optional[int]:
@@ -343,7 +344,7 @@ _START_TOOL = ToolSpec(
 def _tool_spawn_design(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     return spawn_design_card(
         str(args["repo"]),
-        str(args["tenant"]),
+        str(args["workstream"]),
         title=args.get("title"),
         brief=args.get("brief"),
         provider=args.get("provider"),
@@ -365,7 +366,7 @@ _SPAWN_DESIGN_TOOL = ToolSpec(
         "type": "object",
         "properties": {
             "repo": {"type": "string", "description": "Registered Repository slug or 'owner/repo'."},
-            "tenant": {"type": "string", "description": "Workstream tenant slug."},
+            "workstream": {"type": "string", "description": "Workstream slug."},
             "title": {"type": "string", "description": "Short design task title."},
             "brief": {"type": "string", "description": "UI/UX design brief, constraints, and surface scope."},
             "provider": {
@@ -377,7 +378,7 @@ _SPAWN_DESIGN_TOOL = ToolSpec(
             "idempotency_key": {"type": "string", "description": "Optional retry-safe key."},
             "allow_closed_workstream": _ALLOW_CLOSED_SCHEMA,
         },
-        "required": ["repo", "tenant"],
+        "required": ["repo", "workstream"],
     },
     handler=_tool_spawn_design,
 )
@@ -389,7 +390,7 @@ def _tool_spawn_build(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
              **_present(args, "allow_retry_overflow", "allow_closed_workstream")}
     return spawn_build_card(
         str(args["repo"]),
-        str(args["tenant"]),
+        str(args["workstream"]),
         str(args["title"]),
         str(args["body"]),
         parents=args.get("parents"),
@@ -412,7 +413,7 @@ _SPAWN_BUILD_TOOL = ToolSpec(
         "type": "object",
         "properties": {
             "repo": {"type": "string", "description": "Registered Repository slug or 'owner/repo'."},
-            "tenant": {"type": "string", "description": "Workstream tenant slug."},
+            "workstream": {"type": "string", "description": "Workstream slug."},
             "title": {"type": "string", "description": "Short Card title."},
             "body": {"type": "string", "description": "Scoped Unit instructions and acceptance criteria."},
             "parents": {"type": "array", "items": {"type": "string"}, "description": "Parent Card ids."},
@@ -440,7 +441,7 @@ _SPAWN_BUILD_TOOL = ToolSpec(
             },
             "allow_closed_workstream": _ALLOW_CLOSED_SCHEMA,
         },
-        "required": ["repo", "tenant", "title", "body"],
+        "required": ["repo", "workstream", "title", "body"],
     },
     handler=_tool_spawn_build,
 )
@@ -450,7 +451,7 @@ def _tool_spawn_verify(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     # Target fields pass through raw so spawn_verification_pair fails closed on bad input.
     return spawn_verification_pair(
         str(args["repo"]),
-        str(args["tenant"]),
+        str(args["workstream"]),
         args.get("pr_number"),
         branch=args.get("branch"),
         base_branch=args.get("base_branch"),
@@ -527,7 +528,7 @@ _SPAWN_VERIFY_TOOL = ToolSpec(
         "type": "object",
         "properties": {
             "repo": {"type": "string", "description": "Registered Repository slug or 'owner/repo'."},
-            "tenant": {"type": "string", "description": "Workstream tenant slug."},
+            "workstream": {"type": "string", "description": "Workstream slug."},
             "pr_number": {
                 "type": "integer",
                 "description": "GitHub pull request number (PR target; mutually exclusive with branch).",
@@ -586,7 +587,7 @@ _SPAWN_VERIFY_TOOL = ToolSpec(
             },
             "unit": _UNIT_SCHEMA,
         },
-        "required": ["repo", "tenant"],
+        "required": ["repo", "workstream"],
     },
     handler=_tool_spawn_verify,
 )
@@ -596,7 +597,7 @@ def _tool_evaluate_panel(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     pr_number = args.get("pr_number")
     return evaluate_verification_panel(
         panel_id=args.get("panel_id") or None,
-        tenant=args.get("tenant") or None,
+        workstream=args.get("workstream") or None,
         pr_number=int(pr_number) if pr_number is not None else None,
         branch=args.get("branch"),
         record_trail=bool(args.get("record", True)),
@@ -615,7 +616,7 @@ _EVALUATE_PANEL_TOOL = ToolSpec(
         "type": "object",
         "properties": {
             "panel_id": {"type": "string", "description": "Panel id (vp_...) from factonio_spawn_verify."},
-            "tenant": {"type": "string", "description": "Workstream tenant (latest Verification Panel when panel_id is omitted)."},
+            "workstream": {"type": "string", "description": "Workstream (latest Verification Panel when panel_id is omitted)."},
             "pr_number": {"type": "integer", "description": "PR number (latest Verification Panel when panel_id is omitted)."},
             "branch": {
                 "type": "string",
@@ -635,7 +636,7 @@ _EVALUATE_PANEL_TOOL = ToolSpec(
 def _tool_spawn_arena(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     return spawn_arena(
         str(args["repo"]),
-        args.get("tenant") or None,
+        args.get("workstream") or None,
         str(args["request"]),
         target=str(args.get("target") or "define"),
         title=args.get("title"),
@@ -653,7 +654,7 @@ _SPAWN_ARENA_TOOL = ToolSpec(
     description=(
         "Opt-in Arena for a contested Specification or Design: fan out one isolated Define (target='define') or "
         "Design (target='design') candidate Card per model across >= 2 vendor families (fails closed, no "
-        "Cards, otherwise), each writing only to runs/<tenant>/arena/<arena_id>/candidates/<slot>/, plus a "
+        "Cards, otherwise), each writing only to runs/<workstream>/arena/<arena_id>/candidates/<slot>/, plus a "
         "dependent cross-vendor judge Card that hand-grafts the canonical spec.md or design/ and logs "
         "arena_synthesis. Track it with factonio_evaluate_arena."
     ),
@@ -661,7 +662,7 @@ _SPAWN_ARENA_TOOL = ToolSpec(
         "type": "object",
         "properties": {
             "repo": {"type": "string", "description": "Registered Repository slug or 'owner/repo'."},
-            "tenant": {"type": "string", "description": "Workstream tenant (omit to derive a new one)."},
+            "workstream": {"type": "string", "description": "Workstream (omit to derive a new one)."},
             "request": {"type": "string", "description": "Problem statement or design brief every candidate gets."},
             "target": {"type": "string", "enum": list(ARENA_TARGETS), "default": "define"},
             "title": {"type": "string", "description": "Short arena title."},
@@ -691,7 +692,7 @@ _SPAWN_ARENA_TOOL = ToolSpec(
 def _tool_evaluate_arena(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     return evaluate_arena(
         arena_id=args.get("arena_id") or None,
-        tenant=args.get("tenant") or None,
+        workstream=args.get("workstream") or None,
         spawn_judge=bool(args.get("spawn_judge", False)),
         judge_model=args.get("judge_model") or None,
         strict_cross_vendor=bool(args.get("strict_cross_vendor", False)),
@@ -710,7 +711,7 @@ _EVALUATE_ARENA_TOOL = ToolSpec(
         "type": "object",
         "properties": {
             "arena_id": {"type": "string", "description": "Arena id (ar_...) from factonio_spawn_arena."},
-            "tenant": {"type": "string", "description": "Workstream tenant (latest arena when arena_id is omitted)."},
+            "workstream": {"type": "string", "description": "Workstream (latest arena when arena_id is omitted)."},
             "spawn_judge": {"type": "boolean", "default": False, "description": "Create the judge Card if missing."},
             "judge_model": {**_MODEL_ENTRY_SCHEMA, "description": "spawn_judge: judge model override."},
             "strict_cross_vendor": {
@@ -726,9 +727,9 @@ _EVALUATE_ARENA_TOOL = ToolSpec(
 
 def _tool_status(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     res = workstream_status(
-        tenant=args.get("tenant"),
-        # An explicit tenant inspects that workstream from any chat; the session scope applies otherwise.
-        session_id=None if args.get("all") or args.get("tenant") else kwargs.get("session_id"),
+        workstream=args.get("workstream"),
+        # An explicit workstream inspects that workstream from any chat; the session scope applies otherwise.
+        session_id=None if args.get("all") or args.get("workstream") else kwargs.get("session_id"),
     )
     res["repos"] = list(list_repos().keys())
     res["models"] = resolve_all_phase_models(repo_slug=args.get("repo"))
@@ -746,7 +747,7 @@ _STATUS_TOOL = ToolSpec(
     parameters={
         "type": "object",
         "properties": {
-            "tenant": {"type": "string", "description": "Optional workstream tenant filter."},
+            "workstream": {"type": "string", "description": "Optional workstream filter."},
             "repo": {"type": "string", "description": "Optional Repository slug to inspect per-Repository model overrides."},
             "all": {"type": "boolean", "default": False, "description": "Include Cards from all sessions."},
         },
@@ -804,7 +805,7 @@ _PR_GATE_TOOL = ToolSpec(
                 "default": False,
                 "description": "Fetch the base branch and PR head into the registered checkout before drift checks.",
             },
-            "tenant": {"type": "string", "description": "Workstream tenant for the Decision Trail (defaults to the worker's tenant)."},
+            "workstream": {"type": "string", "description": "Workstream for the Decision Trail (defaults to the worker's workstream)."},
             "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail (defaults to the worker's Card)."},
         },
         "required": ["repo"],
@@ -1201,7 +1202,7 @@ _MERGE_PR_TOOL = ToolSpec(
                 "default": False,
                 "description": "Fetch base/head into the registered checkout before drift and continuity checks.",
             },
-            "tenant": {"type": "string", "description": "Workstream tenant for the Decision Trail (defaults to the worker's tenant)."},
+            "workstream": {"type": "string", "description": "Workstream for the Decision Trail (defaults to the worker's workstream)."},
             "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail (defaults to the worker's Card)."},
         },
         "required": ["repo", "pr_number"],
@@ -1227,7 +1228,7 @@ def _tool_publish_pr(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         base_branch=base_branch,
         draft=args["draft"] if "draft" in args else False,
         remote=args["remote"] if "remote" in args else "origin",
-        tenant=ctx_args["tenant"] or None,
+        workstream=ctx_args["workstream"] or None,
         card_id=ctx_args["card_id"] or None,
         actor=ctx_args["actor"],
     )
@@ -1254,7 +1255,7 @@ _PUBLISH_PR_TOOL = ToolSpec(
             "base_branch": {"type": "string", "description": "PR base branch (defaults to the Repository default branch)."},
             "draft": {"type": "boolean", "default": False, "description": "Open the PR as a draft."},
             "remote": {"type": "string", "default": "origin", "description": "Git remote to push to."},
-            "tenant": {"type": "string", "description": "Workstream tenant for the Decision Trail (defaults to the worker's tenant)."},
+            "workstream": {"type": "string", "description": "Workstream for the Decision Trail (defaults to the worker's workstream)."},
             "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail (defaults to the worker's Card)."},
         },
         "required": ["repo", "branch", "expected_head_sha", "title"],
@@ -1275,7 +1276,7 @@ def _harness_init(repo: str, args: dict[str, Any]) -> dict[str, Any]:
         force=bool(args.get("force", False)),
         hooks=args.get("hooks"),
         dry_run=bool(args.get("dry_run", False)),
-        tenant=ctx_args["tenant"] or None,
+        workstream=ctx_args["workstream"] or None,
         card_id=ctx_args["card_id"] or None,
         prove=bool(args.get("prove", False)),
         sensitivity_probes=args.get("sensitivity_probes"),
@@ -1484,7 +1485,7 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
                      "unclassified)."},
             "timeout": {"type": "integer", "minimum": 1,
                         "description": "verify-trace / run-mechanical-checks: per-run timeout in seconds."},
-            "tenant": {"type": "string", "description": "Workstream tenant for the Decision Trail (defaults to the worker's tenant)."},
+            "workstream": {"type": "string", "description": "Workstream for the Decision Trail (defaults to the worker's workstream)."},
             "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail (defaults to the worker's Card)."},
         },
         "required": ["repo"],
@@ -1502,7 +1503,7 @@ def _tool_restack(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         "push": bool(args.get("push", True)),
         "retarget": bool(args.get("retarget", True)),
         "dry_run": bool(args.get("dry_run", False)),
-        "tenant": trail["tenant"],
+        "workstream": trail["workstream"],
         "card_id": trail["card_id"],
         "actor": trail["actor"],
     }
@@ -1536,7 +1537,7 @@ _RESTACK_PR_TOOL = ToolSpec(
             "push": {"type": "boolean", "default": True, "description": "Force-with-lease push the rebased head."},
             "retarget": {"type": "boolean", "default": True, "description": "Retarget the PR base via gh pr edit."},
             "dry_run": {"type": "boolean", "default": False, "description": "Rebase and compare only; no push/retarget."},
-            "tenant": {"type": "string", "description": "Workstream tenant for the Decision Trail."},
+            "workstream": {"type": "string", "description": "Workstream for the Decision Trail."},
             "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail."},
         },
         "required": ["repo"],
@@ -1568,7 +1569,7 @@ def _tool_log_decision(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         snapshot = capture_metrics_snapshot(
             source="retro",
             repo_slug=row.get("repo_slug") or None,
-            tenant=row.get("tenant") or None,
+            workstream=row.get("workstream") or None,
             extra={"decision_id": row["id"], "decision": row["decision"]},
         )
         out["metrics_snapshot_id"] = (snapshot or {}).get("id")
@@ -1598,7 +1599,7 @@ _LOG_DECISION_TOOL = ToolSpec(
                 "description": "Structured evidence (pr_number, head_sha, patch_id, tests_passed, command, ...).",
             },
             "repo": {"type": "string", "description": "Registered Repository slug or 'owner/repo'."},
-            "tenant": {"type": "string", "description": "Workstream tenant (defaults to the worker's tenant)."},
+            "workstream": {"type": "string", "description": "Workstream (defaults to the worker's workstream)."},
             "card_id": {"type": "string", "description": "Kanban Card id (defaults to the worker's Card)."},
             "supersedes_id": {"type": "string", "description": "Id (d_...) of an earlier decision this row corrects."},
         },
@@ -1687,7 +1688,7 @@ _TRIAGE_ISSUES_TOOL = ToolSpec(
                 "description": "verify_existing_fix: >= 2 runs at the PR head, each {reproduced|passed, head_sha: full 40-char PR head SHA, run_id, fresh_state: true}; run_ids distinct from before_runs.",
             },
             "required_runs": {"type": "integer", "minimum": 2, "default": 2},
-            "tenant": {"type": "string", "description": "Workstream tenant for the Decision Trail."},
+            "workstream": {"type": "string", "description": "Workstream for the Decision Trail."},
             "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail."},
         },
         "required": [],
@@ -1725,6 +1726,8 @@ def _json_tool_handler(spec: ToolSpec, ctx: Any = None) -> Callable[..., str]:
         if ctx is not None:
             kwargs["plugin_ctx"] = ctx
         try:
+            if "tenant" in args:  # retired spelling: fail closed before any side effect, even with `workstream`
+                raise ValueError("tenant is no longer accepted: pass workstream.")
             payload = spec.handler(args, **kwargs)
         except Exception as exc:
             return _json_err(exc)

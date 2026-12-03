@@ -15,6 +15,7 @@ from typing import Any, Mapping, Optional
 from ..vocabulary import canonical_or_legacy
 from .store import (
     DEFAULT_LIMIT,
+    LEGACY_WORKSTREAM_COLUMN,
     SNAPSHOT_COLUMNS,
     SNAPSHOT_INT_COLUMNS,
     SNAPSHOT_KPI_COLUMNS,
@@ -29,6 +30,7 @@ from .store import (
     resolve_repo_slug,
     trail_db_exists,
     with_retry,
+    workstream_column,
 )
 
 _SINCE_REL_RE = re.compile(r"^(\d{1,5})d$")
@@ -133,11 +135,13 @@ def _typed_kpis(raw: Mapping[str, Any]) -> dict[str, Any]:
             for key in SNAPSHOT_KPI_COLUMNS}
 
 
-_CANONICAL_TO_LEGACY = {canon: legacy for legacy, canon in SNAPSHOT_LEGACY_COLUMNS.items()}
+_CANONICAL_TO_LEGACY = {
+    **{canon: legacy for legacy, canon in SNAPSHOT_LEGACY_COLUMNS.items()}, "workstream": LEGACY_WORKSTREAM_COLUMN,
+}
 
 
 def _snapshot_to_dict(row: sqlite3.Row, *, include_payload: bool = True) -> dict[str, Any]:
-    """A snapshot row under canonical keys; a read-only query of an unmigrated schema-v2 store projects its legacy
+    """A snapshot row under canonical keys; a read-only query of an unmigrated pre-v4 store projects its legacy
     column names onto them (never writes)."""
     present = set(row.keys())
     out: dict[str, Any] = {}
@@ -163,7 +167,7 @@ def record_metric_snapshot(
     source: str = "manual",
     range_key: Optional[str] = None,
     repo_slug: Optional[str] = None,
-    tenant: Optional[str] = None,
+    workstream: Optional[str] = None,
     extra: Optional[Mapping[str, Any]] = None,
     ts: Optional[str] = None,
     db_path: Optional[Path] = None,
@@ -193,7 +197,7 @@ def record_metric_snapshot(
         "source": _clean_text(source, "manual"),
         "range_key": rk,
         "repo_slug": resolve_repo_slug(repo_slug),
-        "tenant": _clean_text(tenant),
+        "workstream": _clean_text(workstream),
         **kpis,
         "payload_json": payload_json,
     }
@@ -216,13 +220,14 @@ def record_metric_snapshot(
 
 
 def _snapshot_filter_sql(
-    *, tenant: Optional[str], repo: Optional[str], source: Optional[str], since_ts: Optional[str]
+    *, workstream: Optional[str], repo: Optional[str], source: Optional[str], since_ts: Optional[str],
+    workstream_col: str,
 ) -> tuple[str, list[Any]]:
     where: list[str] = []
     params: list[Any] = []
-    if tenant:
-        where.append("tenant = ?")
-        params.append(str(tenant).strip())
+    if workstream:
+        where.append(f"{workstream_col} = ?")
+        params.append(str(workstream).strip())
     if repo:
         raw = str(repo).strip()
         where.append("repo_slug IN (?, ?)")
@@ -249,7 +254,7 @@ def _has_snapshot_table(conn: sqlite3.Connection) -> bool:
 
 def query_metric_snapshots(
     *,
-    tenant: Optional[str] = None,
+    workstream: Optional[str] = None,
     repo: Optional[str] = None,
     source: Optional[str] = None,
     since: Any = None,
@@ -269,11 +274,12 @@ def query_metric_snapshots(
     path = _snapshot_store(db_path)
     if path is None:
         return []
-    where_sql, params = _snapshot_filter_sql(tenant=tenant, repo=repo, source=source, since_ts=since_ts)
     # mode=ro: a query never creates, migrates, or re-journals (e.g. DELETE -> WAL) an existing store.
     with closing(query_trail_ro(path)) as conn:
         if not _has_snapshot_table(conn):
             return []
+        where_sql, params = _snapshot_filter_sql(workstream=workstream, repo=repo, source=source, since_ts=since_ts,
+                                                 workstream_col=workstream_column(conn, "metric_snapshots"))
         rows = conn.execute(
             f"SELECT * FROM metric_snapshots{where_sql} ORDER BY ts DESC, rowid DESC LIMIT ?",
             [*params, clamp_limit(limit)],
@@ -290,14 +296,14 @@ def _empty_snapshot_summary() -> dict[str, Any]:
         "latest_ts": None,
         "by_source": {},
         "by_repo": {},
-        "by_tenant": {},
+        "by_workstream": {},
         "latest": None,
     }
 
 
 def summarize_metric_snapshots(
     *,
-    tenant: Optional[str] = None,
+    workstream: Optional[str] = None,
     repo: Optional[str] = None,
     source: Optional[str] = None,
     since: Any = None,
@@ -311,12 +317,14 @@ def summarize_metric_snapshots(
     path = _snapshot_store(db_path)
     if path is None:
         return _empty_snapshot_summary()
-    where_sql, params = _snapshot_filter_sql(tenant=tenant, repo=repo, source=source, since_ts=since_ts)
     with closing(query_trail_ro(path)) as conn:
         if not _has_snapshot_table(conn):
             return _empty_snapshot_summary()
+        col = workstream_column(conn, "metric_snapshots")
+        where_sql, params = _snapshot_filter_sql(workstream=workstream, repo=repo, source=source, since_ts=since_ts,
+                                                 workstream_col=col)
         rows = conn.execute(
-            f"SELECT ts, source, repo_slug, tenant FROM metric_snapshots{where_sql}", params
+            f"SELECT ts, source, repo_slug, {col} AS workstream FROM metric_snapshots{where_sql}", params
         ).fetchall()
         if not rows:
             return _empty_snapshot_summary()
@@ -330,14 +338,14 @@ def summarize_metric_snapshots(
         "latest_ts": max(r["ts"] for r in rows),
         "by_source": dict(sorted(Counter(r["source"] or "unknown" for r in rows).items())),
         "by_repo": dict(sorted(Counter(r["repo_slug"] or "unscoped" for r in rows).items())),
-        "by_tenant": dict(sorted(Counter(r["tenant"] or "unscoped" for r in rows).items())),
+        "by_workstream": dict(sorted(Counter(r["workstream"] or "unscoped" for r in rows).items())),
         "latest": _snapshot_to_dict(latest, include_payload=False) if latest is not None else None,
     }
 
 
 def metrics_history_payload(
     *,
-    tenant: Optional[str] = None,
+    workstream: Optional[str] = None,
     repo: Optional[str] = None,
     source: Optional[str] = None,
     since: Any = None,
@@ -349,14 +357,14 @@ def metrics_history_payload(
     clamped = clamp_limit(limit)
     since_ts = resolve_since(since)
     filters = {
-        "tenant": tenant or None,
+        "workstream": workstream or None,
         "repo": repo or None,
         "source": source or None,
         "since": (str(since).strip() or None) if since is not None else None,
         "since_ts": since_ts,
         "limit": clamped,
     }
-    query = {"tenant": tenant, "repo": repo, "source": source, "since": since_ts, "db_path": db_path}
+    query = {"workstream": workstream, "repo": repo, "source": source, "since": since_ts, "db_path": db_path}
     seams = facade()
     return {
         "snapshots": seams.query_metric_snapshots(limit=clamped, include_payload=include_payload, **query),

@@ -1533,7 +1533,7 @@ class TestTrailRenderTrailTextHardening(unittest.TestCase):
 
     def test_full_row(self) -> None:
         row = {
-            "is_superseded": 1, "tenant": "acme", "phase": "define", "card_id": "c1", "ts": "T1", "id": "d1",
+            "is_superseded": 1, "workstream": "acme", "phase": "define", "card_id": "c1", "ts": "T1", "id": "d1",
             "actor": "bot", "decision": "do it", "result": "ok", "why": "because", "evidence": {"k": "v"},
             "supersedes_id": "d0", "superseded_by": ["d2"],
         }
@@ -1556,7 +1556,7 @@ class TestTrailRenderTrailTextHardening(unittest.TestCase):
 class TestTrailRenderTrailMarkdownHardening(unittest.TestCase):
     _HEAD = (
         "## Decision Trail\n\n"
-        "| Time (UTC) | Tenant | Phase | Card | Actor | Decision | Why | Evidence | Result | Lineage |\n"
+        "| Time (UTC) | Workstream | Phase | Card | Actor | Decision | Why | Evidence | Result | Lineage |\n"
         "|---|---|---|---|---|---|---|---|---|---|\n"
     )
 
@@ -1565,7 +1565,7 @@ class TestTrailRenderTrailMarkdownHardening(unittest.TestCase):
 
     def test_full_row(self) -> None:
         row = {
-            "is_superseded": True, "tenant": "acme", "phase": "define", "card_id": "c|1", "ts": "T1",
+            "is_superseded": True, "workstream": "acme", "phase": "define", "card_id": "c|1", "ts": "T1",
             "actor": "bot", "decision": "a|b", "why": "w\nx", "evidence": {"k": [1]}, "result": "ok",
             "supersedes_id": "d0",
         }
@@ -1599,7 +1599,7 @@ class TestTrailRenderAuditHardening(unittest.TestCase):
 
     def test_text_findings(self) -> None:
         findings = [
-            {"kind": "weak_evidence", "decision_id": "d1", "ts": "T1", "tenant": "acme", "phase": "build",
+            {"kind": "weak_evidence", "decision_id": "d1", "ts": "T1", "workstream": "acme", "phase": "build",
              "card_id": "c1", "decision": "x", "result": "ok", "message": "msg1"},
             {"kind": "gate_loosening", "decision_id": "d2", "ts": "T2", "decision": "y", "message": "msg2"},
         ]
@@ -1633,7 +1633,7 @@ class TestTrailRenderAuditHardening(unittest.TestCase):
 
     def test_markdown_findings(self) -> None:
         findings = [
-            {"kind": "weak_evidence", "decision_id": "d1", "ts": "T1", "tenant": "acme", "phase": "build",
+            {"kind": "weak_evidence", "decision_id": "d1", "ts": "T1", "workstream": "acme", "phase": "build",
              "card_id": "c1", "decision": "x|y", "result": "ok", "message": "m\r\nn"},
             {"kind": "gate_loosening", "decision_id": "d2"},
         ]
@@ -1641,7 +1641,7 @@ class TestTrailRenderAuditHardening(unittest.TestCase):
             "## Trail Audit\n\n**Attention:** 2 finding(s) across 0 active of 0 inspected decisions.\n\n"
             "| Finding | Count |\n|---|---|\n| missing_evidence | 0 |\n| weak_evidence | 0 |\n"
             "| unclosed_escalation | 0 |\n| gate_loosening | 0 |\n\n"
-            "| Finding | Decision | Time (UTC) | Tenant | Phase | Card | Decision text | Result | Detail |\n"
+            "| Finding | Decision | Time (UTC) | Workstream | Phase | Card | Decision text | Result | Detail |\n"
             "|---|---|---|---|---|---|---|---|---|\n"
             "| `weak_evidence` | `d1` | T1 | acme | build | `c1` | x\\|y | ok | m n |\n"
             "| `gate_loosening` | `d2` |  |  |  |  |  |  |  |\n"
@@ -1655,10 +1655,10 @@ class TestTrailRenderSnapshotsHardening(unittest.TestCase):
 
     def test_rows(self) -> None:
         rows: list[Any] = [
-            {"ts": "T1", "id": 1, "source": "cron", "repo_slug": "o/r", "tenant": "acme", "workstreams_total": 2,
+            {"ts": "T1", "id": 1, "source": "cron", "repo_slug": "o/r", "workstream": "acme", "workstreams_total": 2,
              "cards_done": 3, "cards_total": 4, "diff_pass_rate": 0.5, "blackbox_pass_rate": 1,
              "first_pass_rate": 0, "escape_rate": None, "panels_total": 7, "trail_decisions_total": 8},
-            {"ts": "T2", "id": 2, "source": "cli", "tenant": "solo", "code_pass_rate": 0, "diff_pass_rate": 1},
+            {"ts": "T2", "id": 2, "source": "cli", "workstream": "solo", "code_pass_rate": 0, "diff_pass_rate": 1},
             {"ts": "T3", "id": 3, "source": "cli"},
         ]
         expected = (
@@ -1675,7 +1675,7 @@ class TestTrailRenderSnapshotsHardening(unittest.TestCase):
 class TestTrailRenderRecallLineHardening(unittest.TestCase):
     def test_full_line(self) -> None:
         item = {
-            "category": "escapes", "id": "d1", "tenant": "acme", "phase": "verify", "ts": "2026-01-02T03:04:05",
+            "category": "escapes", "id": "d1", "workstream": "acme", "phase": "verify", "ts": "2026-01-02T03:04:05",
             "decision": "ship", "why": "tests", "result": "fail",
             "corrections": [{"id": "d2", "decision": "fix", "why": "bug"}, {"id": "d3", "decision": "redo"}],
             "correction": {"id": "ignored", "decision": "nope"}, "correction_out_of_scope": True,
@@ -1775,7 +1775,7 @@ class TestTrailRenderRecallTextHardening(unittest.TestCase):
         recall = {
             "ok": True,
             "items": [
-                {"category": "escapes", "id": "d1", "decision": "x", "tenant": "acme"},
+                {"category": "escapes", "id": "d1", "decision": "x", "workstream": "acme"},
                 {"category": "keyword", "id": "d2", "decision": "holdout/secret"},
             ],
             "counts": {"escapes": 1, "keyword": 1},

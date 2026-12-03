@@ -8,9 +8,9 @@ from typing import Any, Mapping, Optional
 
 from ..config import PLUGIN_ID, WORKER_PROFILE, resolve_rigor, resolve_verify_panel, spec_file_path
 from ..harness import HARNESS_DIR_NAME, VERIFY_MD_NAME
-from ..store_kanban import resolve_calling_session_id
+from ..store_kanban import create_workstream_task, resolve_calling_session_id
 from ..trail import record_transition, scrub_public
-from ..validators import is_full_sha, validate_tenant_slug
+from ..validators import is_full_sha, validate_workstream_slug
 from ..verification import BEHAVIOR_CHECK_MODE_FULL, BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY, valid_mechanical_checks_receipt
 from .common import (
     facade,
@@ -69,9 +69,7 @@ def mechanical_only_receipt(
 
 def create_verify_card(ctx: dict[str, Any], conn: Any, *, title: str, body: str, skill: str,
                        model: dict[str, Any]) -> str:
-    from hermes_cli import kanban_db as kb
-
-    return kb.create_task(
+    return create_workstream_task(
         conn,
         title=title,
         body=body,
@@ -79,7 +77,7 @@ def create_verify_card(ctx: dict[str, Any], conn: Any, *, title: str, body: str,
         created_by=PLUGIN_ID,
         workspace_kind="scratch",
         project_id="",
-        tenant=ctx["tenant"],
+        workstream=ctx["workstream"],
         parents=ctx["parents"],
         skills=[skill],
         model_override=model["model_override"],
@@ -91,7 +89,7 @@ def create_verify_card(ctx: dict[str, Any], conn: Any, *, title: str, body: str,
     )
 
 
-def verify_context(repo: dict[str, Any], tenant: str, pr: Optional[int], local: Optional[dict[str, str]], *,
+def verify_context(repo: dict[str, Any], workstream: str, pr: Optional[int], local: Optional[dict[str, str]], *,
                    head_sha: Optional[str], impl_card_id: Optional[str], run_hint: Optional[str],
                    session_id: Optional[str], board: Optional[str],
                    gate: Optional[dict[str, Any]] = None, unit: Optional[str] = None) -> dict[str, Any]:
@@ -107,7 +105,7 @@ def verify_context(repo: dict[str, Any], tenant: str, pr: Optional[int], local: 
         else f"PR #{pr} opened" + (f" at {head_sha[:12]}" if head_sha else "")
     )
     return {
-        "tenant": tenant,
+        "workstream": workstream,
         "slug": str(repo["slug"]),
         "full_repo": full_repo,
         "pr": pr,
@@ -116,8 +114,8 @@ def verify_context(repo: dict[str, Any], tenant: str, pr: Optional[int], local: 
         "parents": [impl_card_id] if impl_card_id else [],
         "session_id": resolve_calling_session_id(session_id),
         "board": board,
-        "holdout_dir": scoped_holdout_dir(tenant, unit),
-        "acceptance_path": has_acceptance_file(tenant),
+        "holdout_dir": scoped_holdout_dir(workstream, unit),
+        "acceptance_path": has_acceptance_file(workstream),
         "hint_section": hint_section,
         "harness_present": bool(harness_section),
         "harness_path": str(Path(repo_path) / HARNESS_DIR_NAME / VERIFY_MD_NAME) if harness_section else None,
@@ -132,9 +130,9 @@ def verify_context(repo: dict[str, Any], tenant: str, pr: Optional[int], local: 
             "pr_ref": pr_ref,
             "pr_number": pr,
             "sha_line": f"- Expected HEAD SHA: `{head_sha}`\n" if head_sha else "",
-            "tenant": tenant,
-            "spec_path": spec_file_path(tenant),
-            "design_dir": has_design_artifacts(tenant),
+            "workstream": workstream,
+            "spec_path": spec_file_path(workstream),
+            "design_dir": has_design_artifacts(workstream),
             "local": local,
             "unit_line": unit_line(unit),
         },
@@ -150,7 +148,7 @@ def verify_context(repo: dict[str, Any], tenant: str, pr: Optional[int], local: 
 def base_result(ctx: dict[str, Any], rigor: str) -> dict[str, Any]:
     return {
         "ok": True,
-        "tenant": ctx["tenant"],
+        "workstream": ctx["workstream"],
         "repo": ctx["full_repo"],
         "pr_number": ctx["pr"],
         **ctx["target_info"],
@@ -165,7 +163,7 @@ def base_result(ctx: dict[str, Any], rigor: str) -> dict[str, Any]:
 def record_spawn_verify(ctx: dict[str, Any], *, why: str, evidence: dict[str, Any]) -> None:
     record_transition(
         "spawn_verify",
-        tenant=ctx["tenant"],
+        workstream=ctx["workstream"],
         repo_slug=ctx["slug"],
         phase="verify",
         card_id=ctx["impl_card_id"] or "",
@@ -335,7 +333,7 @@ def spawn_panel_verify(ctx: dict[str, Any], panel: dict[str, Any], mode: Optiona
 
 def spawn_verification_pair(
     repo_spec: str,
-    tenant: str,
+    workstream: str,
     pr_number: Optional[int] = None,
     *,
     branch: Optional[str] = None,
@@ -391,9 +389,9 @@ def spawn_verification_pair(
     and recorded in the ``spawn_verify`` row additively. It also scopes Mechanical Verification and points every Black-Box card's
     hidden scenario directory at ``holdout/<unit>`` when that directory exists (Diff cards stay holdout-blind).
     """
-    validate_tenant_slug(tenant)
+    validate_workstream_slug(workstream)
     clean_unit = optional_unit(unit)
-    require_supplied_unit_stamp(clean_unit, tenant, run_hint)
+    require_supplied_unit_stamp(clean_unit, workstream, run_hint)
     repo = facade().get_repo(repo_spec)
     if repo is None:
         raise ValueError(f"Repository {repo_spec!r} is not registered with Factonio.")
@@ -408,9 +406,9 @@ def spawn_verification_pair(
         panel = resolve_verify_panel(repo_slug=slug, override=panel_models)
         if not panel["valid"]:
             raise ValueError(panel["warning"])
-    ui = has_ui if has_ui is not None else (True if has_design_artifacts(tenant) else None)
+    ui = has_ui if has_ui is not None else (True if has_design_artifacts(workstream) else None)
     gate = facade().run_mechanical_verify(
-        repo_spec, tenant, pr, branch=branch, base_branch=base_branch, head_sha=head_sha, impl_card_id=impl_card_id,
+        repo_spec, workstream, pr, branch=branch, base_branch=base_branch, head_sha=head_sha, impl_card_id=impl_card_id,
         rigor=effective_rigor, gate_verify_on_ci=gate_verify_on_ci, has_ui=ui, run_mechanical_checks_fn=run_mechanical_checks_fn,
         pr_gate_fn=pr_gate_fn, unit=clean_unit,
     )
@@ -423,7 +421,7 @@ def spawn_verification_pair(
         return mv_blocked(gate)
     pinned = local["head_sha"] if local is not None else (head_sha or gate["head_sha"])
     mode, evidence = mv_spawn_inputs(gate, fast_path, effective_rigor)
-    ctx = verify_context(repo, tenant, pr, local, head_sha=pinned, impl_card_id=impl_card_id, run_hint=run_hint,
+    ctx = verify_context(repo, workstream, pr, local, head_sha=pinned, impl_card_id=impl_card_id, run_hint=run_hint,
                          session_id=session_id, board=board, gate=gate if gate["decision_id"] else None,
                          unit=clean_unit)
     if panel is not None:

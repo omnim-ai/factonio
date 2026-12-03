@@ -48,12 +48,12 @@ def _db_fingerprint(home: Path) -> tuple[str, ...]:
     return tuple(out)
 
 
-def _spawn(target: str = "define", tenant: Optional[str] = "acme-svc-arena", **kw: Any) -> dict[str, Any]:
+def _spawn(target: str = "define", workstream: Optional[str] = "acme-svc-arena", **kw: Any) -> dict[str, Any]:
     from factonio.arena import spawn_arena
 
     kw.setdefault("candidate_models", TWO_VENDORS)
     kw.setdefault("judge_model", GOOGLE_JUDGE)
-    return spawn_arena("acme/svc", tenant, "Design the webhook retry policy.", target=target, title="Retry policy", **kw)
+    return spawn_arena("acme/svc", workstream, "Design the webhook retry policy.", target=target, title="Retry policy", **kw)
 
 
 class TestArenaFailsClosed(unittest.TestCase):
@@ -131,15 +131,15 @@ class TestDefineArena(unittest.TestCase):
             _register(home)
             res = _spawn()
             self.assertTrue(res["ok"])
-            arena_id, tenant = res["arena_id"], res["tenant"]
+            arena_id, workstream = res["arena_id"], res["workstream"]
             self.assertRegex(arena_id, r"^ar_[0-9a-f]{10}$")
-            self.assertEqual(tenant, "acme-svc-arena")
+            self.assertEqual(workstream, "acme-svc-arena")
             self.assertEqual([c["slot"] for c in res["candidates"]], ["c1-anthropic", "c2-openai"])
             self.assertEqual(_task_count(), 3)
 
-            arena_dir = _arena_root(home) / tenant / "arena" / arena_id
+            arena_dir = _arena_root(home) / workstream / "arena" / arena_id
             self.assertEqual(Path(res["arena_dir"]), arena_dir)
-            canonical_holdout = str(holdout_dir_path(tenant))
+            canonical_holdout = str(holdout_dir_path(workstream))
             for cand in res["candidates"]:
                 slot_dir = arena_dir / "candidates" / cand["slot"]
                 self.assertTrue((slot_dir / "holdout").is_dir())
@@ -147,7 +147,7 @@ class TestDefineArena(unittest.TestCase):
                 task = _get_task(cand["task_id"])
                 self.assertEqual(task.title, f"[define] [arena:{cand['vendor']}] Retry policy")
                 self.assertEqual(task.model_override, cand["model"])
-                self.assertEqual(task.tenant, tenant)
+                self.assertEqual(task.tenant, workstream)
                 self.assertIn("factonio:define", task.skills)
                 self.assertIn(
                     f"- Arena: `{arena_id}` (role=`candidate`, target=`define`, slot=`{cand['slot']}`, "
@@ -168,7 +168,7 @@ class TestDefineArena(unittest.TestCase):
             self.assertEqual(judge.provider_override, "google")
             self.assertIn(f"- Arena: `{arena_id}` (role=`judge`, target=`define`, vendor=`google`", judge.body)
             for needle in ("Hand-Grafted Synthesis", "strength", "risk", "arena_synthesis", "factonio_log_decision",
-                           str(spec_file_path(tenant)), canonical_holdout, "Do not pick one candidate"):
+                           str(spec_file_path(workstream)), canonical_holdout, "Do not pick one candidate"):
                 self.assertIn(needle, judge.body)
             for cand in res["candidates"]:
                 self.assertIn(cand["spec_path"], judge.body)
@@ -179,7 +179,7 @@ class TestDefineArena(unittest.TestCase):
             self.assertEqual([c["task_id"] for c in manifest["candidates"]], res["candidate_task_ids"])
             self.assertEqual(list(arena_dir.glob(".manifest.json.*")), [])
 
-            rows = _trail_rows("spawn_arena", tenant)
+            rows = _trail_rows("spawn_arena", workstream)
             self.assertEqual(len(rows), 1)
             ev = rows[0]["evidence"]
             self.assertEqual(rows[0]["phase"], "define")
@@ -196,12 +196,12 @@ class TestDefineArena(unittest.TestCase):
             self.assertTrue(res["judge"]["cross_vendor"])
             self.assertEqual(res["judge"]["source"], "repo:acme-svc.models.verify")
 
-    def test_parents_and_derived_tenant(self):
+    def test_parents_and_derived_workstream(self):
         with isolated_hermes_home() as home:
             _register(home)
-            parent = _spawn(tenant="acme-svc-parent", auto_judge=False)["candidate_task_ids"][0]
-            res = _spawn(tenant=None, parents=[parent])
-            self.assertTrue(res["tenant"].startswith("acme-svc-retry-policy"))
+            parent = _spawn(workstream="acme-svc-parent", auto_judge=False)["candidate_task_ids"][0]
+            res = _spawn(workstream=None, parents=[parent])
+            self.assertTrue(res["workstream"].startswith("acme-svc-retry-policy"))
             for task_id in res["candidate_task_ids"]:
                 self.assertEqual(_parents(task_id), [parent])
 
@@ -213,10 +213,10 @@ class TestDesignArena(unittest.TestCase):
         with isolated_hermes_home() as home:
             _register(home)
             res = _spawn(target="design")
-            tenant = res["tenant"]
+            workstream = res["workstream"]
             arena_dir = Path(res["arena_dir"])
             self.assertEqual(list(arena_dir.rglob("holdout")), [])
-            self.assertFalse((run_data_dir(tenant) / "holdout").exists())
+            self.assertFalse((run_data_dir(workstream) / "holdout").exists())
             bodies = []
             for cand in res["candidates"]:
                 self.assertTrue(Path(cand["design_dir"]).is_dir())
@@ -228,12 +228,12 @@ class TestDesignArena(unittest.TestCase):
                 bodies.append(task.body)
             judge = _get_task(res["judge_task_id"])
             self.assertIn("factonio:design", judge.skills)
-            self.assertIn(str(design_dir_path(tenant)), judge.body)
+            self.assertIn(str(design_dir_path(workstream)), judge.body)
             bodies.append(judge.body)
             for body in bodies:
                 self.assertNotIn("/holdout", body)
                 self.assertIn("Do not search for or read any `holdout/` files.", body)
-            self.assertEqual(res["canonical"]["design_dir"], str(design_dir_path(tenant)))
+            self.assertEqual(res["canonical"]["design_dir"], str(design_dir_path(workstream)))
             self.assertNotIn("holdout_dir", res["canonical"])
 
     def test_design_judge_emits_multi_variant_preview_switcher(self):
@@ -242,7 +242,7 @@ class TestDesignArena(unittest.TestCase):
         with isolated_hermes_home() as home:
             _register(home)
             res = _spawn(target="design")
-            design_dir = design_dir_path(res["tenant"])
+            design_dir = design_dir_path(res["workstream"])
             body = _get_task(res["judge_task_id"]).body
             synthesis = body.split("## Hand-Grafted Synthesis", 1)[1]
             for needle in (f"`{design_dir}/preview.html`", f"`{design_dir}/DESIGN.md`", "self-contained zero-build static HTML variant switcher",
@@ -295,7 +295,7 @@ class TestEvaluateArena(unittest.TestCase):
             self.assertEqual(ev["candidates"][0]["artifact"]["size_bytes"], len("# Spec A\n"))
 
             Path(c2["spec_path"]).write_text("# Spec B\n", encoding="utf-8")
-            ev = evaluate_arena(tenant=res["tenant"])
+            ev = evaluate_arena(workstream=res["workstream"])
             self.assertEqual((ev["status"], ev["ready_for_synthesis"]), ("judging", True))
 
             _complete(res["judge_task_id"], None)
@@ -335,7 +335,7 @@ class TestEvaluateArena(unittest.TestCase):
             self.assertIn("Design the webhook retry policy.", _get_task(judge_id).body)
             manifest = json.loads(Path(res["manifest_path"]).read_text(encoding="utf-8"))
             self.assertEqual(manifest["judge"]["task_id"], judge_id)
-            self.assertEqual(len(_trail_rows("spawn_arena_judge", res["tenant"])), 1)
+            self.assertEqual(len(_trail_rows("spawn_arena_judge", res["workstream"])), 1)
 
             again = evaluate_arena(arena_id=res["arena_id"], spawn_judge=True)
             self.assertFalse(again["spawned_judge"])
@@ -351,7 +351,7 @@ class TestEvaluateArena(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Invalid arena_id"):
                 evaluate_arena(arena_id="../../etc")
             self.assertFalse(evaluate_arena(arena_id="ar_ffffffffff")["ok"])
-            self.assertFalse(evaluate_arena(tenant="nobody")["ok"])
+            self.assertFalse(evaluate_arena(workstream="nobody")["ok"])
             self.assertFalse(evaluate_arena()["ok"])
 
             res = _spawn()
@@ -402,7 +402,7 @@ class TestArenaFixRound1(unittest.TestCase):
             self.assertEqual(manifest["judge"]["source"], "manifest")
             self.assertTrue(manifest["judge"]["cross_vendor"])
             self.assertTrue(manifest["strict_cross_vendor"])
-            ev_row = _trail_rows("spawn_arena_judge", res["tenant"])[0]["evidence"]
+            ev_row = _trail_rows("spawn_arena_judge", res["workstream"])[0]["evidence"]
             self.assertTrue(ev_row["strict_cross_vendor"])
             self.assertEqual(ev_row["judge_model"], GOOGLE_JUDGE)
 
@@ -415,7 +415,7 @@ class TestArenaFixRound1(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "shares vendor family anthropic"):
                 evaluate_arena(arena_id=res["arena_id"], spawn_judge=True, judge_model="anthropic/claude-haiku-4-5")
             self.assertEqual(_task_count(), 2)
-            self.assertEqual(_trail_rows("spawn_arena_judge", res["tenant"]), [])
+            self.assertEqual(_trail_rows("spawn_arena_judge", res["workstream"]), [])
             self.assertTrue(_manifest(res)["strict_cross_vendor"])
             self.assertEqual(_manifest(res)["judge"]["label"], GOOGLE_JUDGE)
 
@@ -496,14 +496,14 @@ class TestArenaFixRound1(unittest.TestCase):
         for target in ("define", "design"):
             with self.subTest(target=target), isolated_hermes_home() as home:
                 _register(home)
-                tenant = f"acme-svc-stale-{target}"
-                canonical = spec_file_path(tenant) if target == "define" else design_dir_path(tenant) / "DESIGN.md"
+                workstream = f"acme-svc-stale-{target}"
+                canonical = spec_file_path(workstream) if target == "define" else design_dir_path(workstream) / "DESIGN.md"
                 canonical.parent.mkdir(parents=True, exist_ok=True)
                 canonical.write_text("# Old canonical\n", encoding="utf-8")
                 old = canonical.stat().st_mtime_ns - 3600 * 1_000_000_000
                 os.utime(canonical, ns=(old, old))
 
-                res = _spawn(target=target, tenant=tenant)
+                res = _spawn(target=target, workstream=workstream)
                 baseline = _manifest(res)["canonical_baseline"]
                 self.assertTrue(baseline["existed"])
                 self.assertEqual(baseline["sha256"], hashlib.sha256(b"# Old canonical\n").hexdigest())
@@ -552,7 +552,7 @@ class TestArenaFixRound1(unittest.TestCase):
             self.assertEqual(ev["judge"]["status"], "ready")
             self.assertEqual(_get_task(ev["judge"]["task_id"]).status, "ready")
 
-    def test_same_second_tenant_lookup_is_deterministic(self):
+    def test_same_second_workstream_lookup_is_deterministic(self):
         from factonio.arena import evaluate_arena
 
         with isolated_hermes_home() as home:
@@ -565,7 +565,7 @@ class TestArenaFixRound1(unittest.TestCase):
                 Path(res["manifest_path"]).write_text(json.dumps(manifest), encoding="utf-8")
             os.utime(first["manifest_path"], ns=(1, 1))
             for _ in range(3):
-                self.assertEqual(evaluate_arena(tenant="acme-svc-arena")["arena_id"], first["arena_id"])
+                self.assertEqual(evaluate_arena(workstream="acme-svc-arena")["arena_id"], first["arena_id"])
             self.assertGreater(_manifest(second)["created_at_ns"], 0)
 
     def test_auto_provider_is_stripped_from_judge(self):
@@ -574,7 +574,7 @@ class TestArenaFixRound1(unittest.TestCase):
             _set_repo_field("acme-svc", models={"define": {"provider": "auto", "model": "gemini-2.5-pro"}})
             for judge_model in (None, "auto/gemini-2.5-pro", {"provider": "AUTO", "model": "gemini-2.5-pro"}):
                 with self.subTest(judge_model=judge_model):
-                    res = _spawn(tenant=None, judge_model=judge_model)
+                    res = _spawn(workstream=None, judge_model=judge_model)
                     self.assertIsNone(res["judge"]["provider"])
                     self.assertEqual(res["judge"]["label"], "gemini-2.5-pro")
                     task = _get_task(res["judge_task_id"])
@@ -607,7 +607,7 @@ class TestArenaFixRound2(unittest.TestCase):
         self.assertEqual(manifest["judge"]["task_id"], ev["judge"]["task_id"])
         self.assertEqual(manifest["judge"]["label"], GOOGLE_JUDGE)
         self.assertTrue(manifest["strict_cross_vendor"])
-        rows = _trail_rows("spawn_arena_judge", res["tenant"])
+        rows = _trail_rows("spawn_arena_judge", res["workstream"])
         self.assertEqual(len(rows), 1)
         self.assertTrue(rows[0]["evidence"]["strict_cross_vendor"])
 
@@ -678,11 +678,11 @@ class TestArenaFixRound2(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             _register(home)
-            tenant = "acme-svc-unreadable"
-            canonical = spec_file_path(tenant)
+            workstream = "acme-svc-unreadable"
+            canonical = spec_file_path(workstream)
             canonical.parent.mkdir(parents=True, exist_ok=True)
             canonical.write_text("# Old canonical\n", encoding="utf-8")
-            res = _spawn(tenant=tenant)
+            res = _spawn(workstream=workstream)
             _finish_candidates(res)
             _complete(res["judge_task_id"], None)
             # A newer mtime alone must not count as synthesis when the content cannot be read.
@@ -734,15 +734,15 @@ class TestArenaDashboardSummaries(unittest.TestCase):
         with isolated_hermes_home() as home:
             _register(home)
             res = _spawn()
-            tenant, aid = res["tenant"], res["arena_id"]
+            workstream, aid = res["workstream"], res["arena_id"]
             c1, c2 = res["candidates"]
             (Path(c1["holdout_dir"]) / "scenario-secret.md").write_text("hidden", encoding="utf-8")
             manifest_before = Path(res["manifest_path"]).read_bytes()
 
             def check(expected_status: str) -> dict[str, Any]:
                 before = (_db_fingerprint(home), _task_count())
-                summaries = list_arena_summaries(tenants=[tenant], db_path=home / "kanban.db")
-                cards = thread_cards(home / "kanban.db", tenant=tenant)
+                summaries = list_arena_summaries(workstreams=[workstream], db_path=home / "kanban.db")
+                cards = thread_cards(home / "kanban.db", workstream=workstream)
                 self.assertEqual((_db_fingerprint(home), _task_count()), before)
                 self.assertEqual(Path(res["manifest_path"]).read_bytes(), manifest_before)
                 self.assertEqual(len(summaries), 1)
@@ -752,8 +752,8 @@ class TestArenaDashboardSummaries(unittest.TestCase):
                 self.assertEqual(summary["status"], expected_status)
                 self.assertEqual({k: summary[k] for k in _summary_view(ev)}, _summary_view(ev))
                 self.assertEqual(
-                    {k: summary[k] for k in ("arena_id", "tenant", "repo", "target", "title")},
-                    {"arena_id": aid, "tenant": tenant, "repo": "acme/svc", "target": "define", "title": "Retry policy"},
+                    {k: summary[k] for k in ("arena_id", "workstream", "repo", "target", "title")},
+                    {"arena_id": aid, "workstream": workstream, "repo": "acme/svc", "target": "define", "title": "Retry policy"},
                 )
                 self.assertIsInstance(summary["created_at"], int)
                 _assert_barrier(self, cards["arenas"], home)
@@ -813,7 +813,7 @@ class TestArenaDashboardSummaries(unittest.TestCase):
                 return real_connect(target, *a, **k)
 
             with mock.patch.object(arena.sqlite3, "connect", counting):
-                out = list_arena_summaries(tenants=["acme-svc-arena", "acme-svc-arena", "", "nobody"],
+                out = list_arena_summaries(workstreams=["acme-svc-arena", "acme-svc-arena", "", "nobody"],
                                            db_path=home / "kanban.db")
             self.assertEqual(len(calls), 1)
             self.assertTrue(calls[0].endswith("?mode=ro"))
@@ -825,8 +825,8 @@ class TestArenaDashboardSummaries(unittest.TestCase):
             self.assertEqual(out[0]["target"], "design")
             _assert_barrier(self, out, home)
 
-            self.assertEqual(list_arena_summaries(tenants=[]), [])
-            self.assertEqual(list_arena_summaries(tenants=["nobody"]), [])
+            self.assertEqual(list_arena_summaries(workstreams=[]), [])
+            self.assertEqual(list_arena_summaries(workstreams=["nobody"]), [])
             self.assertFalse((_arena_root(home) / "nobody").exists())
 
     def test_missing_kanban_db_and_holdout_strings_fail_closed(self):
@@ -837,7 +837,7 @@ class TestArenaDashboardSummaries(unittest.TestCase):
             arena_dir.mkdir(parents=True)
             (arena_dir / "manifest.json").write_text(json.dumps({
                 "arena_id": "ar_1234567890",
-                "tenant": "ws-h",
+                "workstream": "ws-h",
                 "target": "define",
                 "title": "Copy holdout/scenario-1.md into spec",
                 "created_at_ns": 1,
@@ -850,7 +850,7 @@ class TestArenaDashboardSummaries(unittest.TestCase):
                 "judge": {"task_id": "t_judge", "vendor": "google"},
             }), encoding="utf-8")
             missing = home / "elsewhere" / "kanban.db"
-            out = list_arena_summaries(tenants=["ws-h"], db_path=missing)
+            out = list_arena_summaries(workstreams=["ws-h"], db_path=missing)
             self.assertFalse(missing.parent.exists())
             self.assertEqual(len(out), 1)
             self.assertEqual(out[0]["status"], "degraded")
@@ -881,12 +881,12 @@ class TestArenaToolsAndCli(unittest.TestCase):
             self.assertEqual(_task_count(), 0)
 
             ok = json.loads(tools["factonio_spawn_arena"]["handler"]({
-                "repo": "acme/svc", "tenant": "acme-svc-tool", "request": "Pick a cache design", "target": "design",
+                "repo": "acme/svc", "workstream": "acme-svc-tool", "request": "Pick a cache design", "target": "design",
                 "candidate_models": TWO_VENDORS, "judge_model": GOOGLE_JUDGE, "strict_cross_vendor": True,
             }))
             self.assertTrue(ok["ok"], ok)
             self.assertEqual(ok["target"], "design")
-            ev = json.loads(tools["factonio_evaluate_arena"]["handler"]({"tenant": "acme-svc-tool"}))
+            ev = json.loads(tools["factonio_evaluate_arena"]["handler"]({"workstream": "acme-svc-tool"}))
             self.assertEqual((ev["ok"], ev["arena_id"]), (True, ok["arena_id"]))
 
     def test_cli_spawn_and_status(self):
@@ -899,7 +899,7 @@ class TestArenaToolsAndCli(unittest.TestCase):
             self.assertFalse(json.loads(out)["ok"])
             self.assertEqual(_task_count(), 0)
 
-            code, out, _ = run("arena", "spawn", "acme/svc", "--request", "Contested spec", "--tenant", "acme-svc-cli",
+            code, out, _ = run("arena", "spawn", "acme/svc", "--request", "Contested spec", "--workstream", "acme-svc-cli",
                                "--candidate", TWO_VENDORS[0], "--candidate", TWO_VENDORS[1],
                                "--judge-model", GOOGLE_JUDGE, "--strict-cross-vendor", "--no-judge", "--json")
             self.assertEqual(code, 0, out)
@@ -909,7 +909,7 @@ class TestArenaToolsAndCli(unittest.TestCase):
             code, out, _ = run("arena", "status", "--arena-id", spawned["arena_id"])
             self.assertEqual(code, 0)
             self.assertIn("CANDIDATES_IN_PROGRESS", out)
-            code, out, _ = run("arena", "status", "--tenant", "acme-svc-cli", "--spawn-judge", "--judge-model",
+            code, out, _ = run("arena", "status", "--workstream", "acme-svc-cli", "--spawn-judge", "--judge-model",
                                GOOGLE_JUDGE, "--json")
             self.assertEqual(code, 0)
             self.assertTrue(json.loads(out)["spawned_judge"])
@@ -922,7 +922,7 @@ class TestArenaToolsAndCli(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("--request", err)
 
-    def test_padded_or_newline_arena_ids_and_tenants_fail_closed_on_every_entrypoint(self):
+    def test_padded_or_newline_arena_ids_and_workstreams_fail_closed_on_every_entrypoint(self):
         from factonio.arena import evaluate_arena
 
         with isolated_hermes_home() as home:
@@ -939,21 +939,21 @@ class TestArenaToolsAndCli(unittest.TestCase):
                     code, _, err = run("arena", "status", "--arena-id", bad)
                     self.assertEqual(code, 1)
                     self.assertIn("Invalid arena_id", err)
-            for bad in ("acme-svc-arena\n", " acme-svc-arena", "my-arena-tenant\n", "clean-arena-tenant "):
-                with self.subTest(tenant=bad):
-                    with self.assertRaisesRegex(ValueError, "tenant must match"):
-                        evaluate_arena(tenant=bad)
-                    with self.assertRaisesRegex(ValueError, "tenant must match"):
-                        _spawn(tenant=bad)
+            for bad in ("acme-svc-arena\n", " acme-svc-arena", "my-arena-workstream\n", "clean-arena-workstream "):
+                with self.subTest(workstream=bad):
+                    with self.assertRaisesRegex(ValueError, "workstream must match"):
+                        evaluate_arena(workstream=bad)
+                    with self.assertRaisesRegex(ValueError, "workstream must match"):
+                        _spawn(workstream=bad)
                     spawned = json.loads(tools["factonio_spawn_arena"]["handler"](
-                        {"repo": "acme/svc", "tenant": bad, "request": "x", "candidate_models": TWO_VENDORS}))
+                        {"repo": "acme/svc", "workstream": bad, "request": "x", "candidate_models": TWO_VENDORS}))
                     self.assertNotEqual(spawned.get("ok"), True, spawned)
-                    for argv in (("arena", "status", "--tenant", bad),
-                                 ("arena", "spawn", "acme/svc", "--request", "x", "--tenant", bad, "--candidate",
+                    for argv in (("arena", "status", "--workstream", bad),
+                                 ("arena", "spawn", "acme/svc", "--request", "x", "--workstream", bad, "--candidate",
                                   TWO_VENDORS[0], "--candidate", TWO_VENDORS[1], "--no-judge")):
                         self.assertEqual(run(*argv)[0], 1, argv)
             self.assertEqual((_task_count(), _arena_dirs(home)), before)
-            self.assertEqual(evaluate_arena(arena_id=aid, tenant="acme-svc-arena")["arena_id"], aid)
+            self.assertEqual(evaluate_arena(arena_id=aid, workstream="acme-svc-arena")["arena_id"], aid)
 
 
 class TestArenaDocs(unittest.TestCase):

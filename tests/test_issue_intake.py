@@ -301,7 +301,7 @@ class TestDedupAndLinkedPrs(unittest.TestCase):
                                                    repo_slug="acme-sample", open_issues=others)
             self.assertFalse(res["is_duplicate"], "the oldest issue is canonical, never a duplicate")
 
-    def test_active_kanban_tenant_read_only(self):
+    def test_active_kanban_workstream_read_only(self):
         from factonio.issues import detect_duplicates_and_linked_prs
 
         with isolated_hermes_home() as home:
@@ -310,7 +310,7 @@ class TestDedupAndLinkedPrs(unittest.TestCase):
                                 ("t_3", "ready", "[define] z", "acme-sample-i70")])
             before = db.read_bytes()
             res = detect_duplicates_and_linked_prs(_issue(7), repo_slug="acme-sample", kanban_db_path=db)
-            self.assertEqual(res["tenant"], "acme-sample-i7")
+            self.assertEqual(res["workstream"], "acme-sample-i7")
             self.assertEqual([c["id"] for c in res["active_workstreams"]], ["t_1"])
             self.assertTrue(res["in_progress"])
             self.assertFalse(detect_duplicates_and_linked_prs(_issue(8), repo_slug="acme-sample", kanban_db_path=db)["in_progress"])

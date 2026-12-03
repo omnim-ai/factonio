@@ -29,9 +29,9 @@ from .harness import (
     effective_hooks_and_phases,
     split_sections,
 )
-from .store_kanban import open_kanban_ro, resolve_kanban_db_path
+from .store_kanban import KANBAN_WORKSTREAM_COLUMN, open_kanban_ro, resolve_kanban_db_path, select_list
 from .trail import record_transition
-from .validators import is_full_sha, make_tenant, normalize_repo
+from .validators import is_full_sha, make_workstream, normalize_repo
 from .vocabulary import FIX_VERDICTS as FIX_VERDICTS  # public re-export
 from .vocabulary import INACTIVE_CARD_STATUSES
 from .vocabulary import TRIAGE_ACTIONS as TRIAGE_ACTIONS  # public re-export
@@ -320,12 +320,12 @@ def _default_kanban_db() -> Optional[Path]:
         return None
 
 
-def issue_tenant(repo_slug: str, issue_number: int) -> str:
-    return make_tenant(repo_slug, issue_number=int(issue_number))
+def issue_workstream(repo_slug: str, issue_number: int) -> str:
+    return make_workstream(repo_slug, issue_number=int(issue_number))
 
 
-def _active_workstream_cards(kanban_db_path: Optional[Path], tenant: str) -> tuple[list[dict[str, Any]], Optional[str]]:
-    """Active cards for `tenant`. Only a genuinely absent kanban.db is an empty result; any other failure
+def _active_workstream_cards(kanban_db_path: Optional[Path], workstream: str) -> tuple[list[dict[str, Any]], Optional[str]]:
+    """Active cards for `workstream`. Only a genuinely absent kanban.db is an empty result; any other failure
     (unresolvable path, directory, dangling symlink, unreadable or corrupt file, missing `tasks` schema)
     returns an error so callers fail closed instead of treating the issue as unclaimed."""
     if kanban_db_path is None:
@@ -340,13 +340,13 @@ def _active_workstream_cards(kanban_db_path: Optional[Path], tenant: str) -> tup
     try:
         with closing(conn):
             cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(tasks)").fetchall()}
-            if not {"id", "status", "tenant"} <= cols:
+            if not {"id", "status", KANBAN_WORKSTREAM_COLUMN} <= cols:
                 return [], f"{path} has no Kanban tasks table"
-            select = ", ".join(c if c in cols else f"NULL AS {c}" for c in ("id", "status", "title", "tenant", "assignee"))
+            select = select_list(("id", "status", "title", "workstream", "assignee"), cols)
             marks = ", ".join("?" for _ in _INACTIVE_CARD_STATUSES)
             rows = conn.execute(
-                f"SELECT {select} FROM tasks WHERE tenant = ? AND status NOT IN ({marks}) ORDER BY id",
-                (tenant, *_INACTIVE_CARD_STATUSES),
+                f"SELECT {select} FROM tasks WHERE {KANBAN_WORKSTREAM_COLUMN} = ? AND status NOT IN ({marks}) ORDER BY id",
+                (workstream, *_INACTIVE_CARD_STATUSES),
             ).fetchall()
             return [dict(r) for r in rows], None
     except sqlite3.Error as exc:
@@ -461,9 +461,9 @@ def detect_duplicates_and_linked_prs(
     if not 0.0 < threshold <= 1.0:
         raise ValueError("similarity_threshold must be in (0, 1]")
 
-    tenant = issue_tenant(repo_slug, number) if repo_slug else None
+    workstream = issue_workstream(repo_slug, number) if repo_slug else None
     db = Path(kanban_db_path) if kanban_db_path else _default_kanban_db()
-    cards, kanban_error = _active_workstream_cards(db, tenant) if tenant else ([], None)
+    cards, kanban_error = _active_workstream_cards(db, workstream) if workstream else ([], None)
 
     linked = _collect_linked_prs(open_prs or [], number, full_repo)
     duplicate_of = _explicit_duplicates(str(issue.get("body") or ""), number, full_repo)
@@ -473,7 +473,7 @@ def detect_duplicates_and_linked_prs(
 
     return {
         "number": number,
-        "tenant": tenant,
+        "workstream": workstream,
         "active_workstreams": cards,
         "in_progress": bool(cards),
         "kanban_error": kanban_error,
@@ -1299,7 +1299,7 @@ def _stop_the_line_disposition(allow: Mapping[str, Any], dedup: Mapping[str, Any
     if incomplete:
         blockers.append(incomplete)
     if dedup["in_progress"]:
-        blockers.append(f"workstream `{dedup['tenant']}` already has active cards")
+        blockers.append(f"workstream `{dedup['workstream']}` already has active cards")
     if dedup["is_duplicate"]:
         blockers.append("it duplicates an older open issue")
     if blockers:
@@ -1338,7 +1338,7 @@ def _disposition(
             "automated work."
         ), False
     if dedup["in_progress"]:
-        return "in_progress", f"Skip: workstream `{dedup['tenant']}` already has active cards.", False
+        return "in_progress", f"Skip: workstream `{dedup['workstream']}` already has active cards.", False
     if dedup["has_linked_pr"]:
         return "verify_existing_fix", (
             "Run verify-existing-fix on the linked PR (2x before on base, 2x after at exact head_sha); write a "
@@ -1419,7 +1419,7 @@ def triage_issue(
         "disposition": disposition,
         "automate": automate,
         "next_action": next_action,
-        "tenant": dedup["tenant"],
+        "workstream": dedup["workstream"],
         "required_reproductions": 2,
     }
 
@@ -1438,7 +1438,7 @@ def triage_repo_issues(
     kanban_db_path: Optional[str | Path] = None,
     similarity_threshold: float = DEFAULT_SIMILARITY_THRESHOLD,
     record_trail: bool = True,
-    tenant: Optional[str] = None,
+    workstream: Optional[str] = None,
     card_id: Optional[str] = None,
     actor: Optional[str] = None,
 ) -> dict[str, Any]:
@@ -1546,7 +1546,7 @@ def triage_repo_issues(
     if record_trail:
         row = record_transition(
             "issue_intake_triage",
-            tenant=tenant or "",
+            workstream=workstream or "",
             repo_slug=slug,
             phase="intake",
             card_id=card_id,
@@ -1583,7 +1583,7 @@ def verify_existing_fix(
     repo: Optional[str] = None,
     issue_number: Optional[int] = None,
     record_trail: bool = True,
-    tenant: Optional[str] = None,
+    workstream: Optional[str] = None,
     card_id: Optional[str] = None,
     actor: Optional[str] = None,
 ) -> dict[str, Any]:
@@ -1602,7 +1602,7 @@ def verify_existing_fix(
                 slug = None  # never record an unvalidated repository name
         row = record_transition(
             "issue_intake_verify_fix",
-            tenant=tenant or "",
+            workstream=workstream or "",
             repo_slug=slug,
             phase="intake",
             card_id=card_id,

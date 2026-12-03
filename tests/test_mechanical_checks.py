@@ -527,10 +527,10 @@ def _spawn(home: Path, **kwargs: Any) -> dict[str, Any]:
     return spawn_verification_pair("acme/svc", "t-la", 5, head_sha=SHA, **kwargs)
 
 
-def _spawn_rows(tenant: str = "t-la") -> list[dict[str, Any]]:
+def _spawn_rows(workstream: str = "t-la") -> list[dict[str, Any]]:
     from factonio.trail import query_decisions
 
-    return [r for r in query_decisions(tenant=tenant, phase="verify") if r["decision"] == "spawn_verify"]
+    return [r for r in query_decisions(workstream=workstream, phase="verify") if r["decision"] == "spawn_verify"]
 
 
 class TestMechanicalOnlySingleCard(unittest.TestCase):
@@ -613,14 +613,14 @@ class TestMechanicalOnlySingleCard(unittest.TestCase):
         self.assertNotIn("fast_path", _SPAWN_VERIFY_TOOL.parameters["required"])
         with isolated_hermes_home() as home:
             _register(home)
-            res = _tool_spawn_verify({"repo": "acme/svc", "tenant": "t-la", "pr_number": 5, "head_sha": SHA,
+            res = _tool_spawn_verify({"repo": "acme/svc", "workstream": "t-la", "pr_number": 5, "head_sha": SHA,
                                       "fast_path": _eligible_fast_path()})
             self.assertEqual((res["blackbox_mode"], _task_count()), ("mechanical_only", 1))
             for bad in ({**_eligible_fast_path(), "surprise": 1}, ["enabled"], "yes"):
                 with self.assertRaises(ValueError):
-                    _tool_spawn_verify({"repo": "acme/svc", "tenant": "t-la", "pr_number": 6, "fast_path": bad})
+                    _tool_spawn_verify({"repo": "acme/svc", "workstream": "t-la", "pr_number": 6, "fast_path": bad})
             self.assertEqual(_task_count(), 1)
-            weak = _tool_spawn_verify({"repo": "acme/svc", "tenant": "t-la", "pr_number": 7,
+            weak = _tool_spawn_verify({"repo": "acme/svc", "workstream": "t-la", "pr_number": 7,
                                        "fast_path": _eligible_fast_path(enabled="true")})
             self.assertEqual((weak["blackbox_mode"], weak["verification_mode"]["diff_mode"]), ("full", "full"))
 
@@ -709,10 +709,10 @@ def _supersede_with_receipt(res: dict[str, Any], receipt: Any) -> None:
     """Re-record the row as a legacy (pre-persistence-scrub) row, so consumers' own barrier checks stay tested."""
     from factonio.trail import log_decision, query_decisions
 
-    prior = [r for r in query_decisions(tenant="t-loc", phase="verify") if r["decision"] == "spawn_verify"][0]
+    prior = [r for r in query_decisions(workstream="t-loc", phase="verify") if r["decision"] == "spawn_verify"][0]
     evidence = {**prior["evidence"], "mechanical_checks_receipt": receipt}
     with mock.patch("factonio.trail.decisions.scrub_public", side_effect=lambda value: value):
-        log_decision("spawn_verify", tenant="t-loc", phase="verify", evidence=evidence, supersedes_id=prior["id"],
+        log_decision("spawn_verify", workstream="t-loc", phase="verify", evidence=evidence, supersedes_id=prior["id"],
                      why="re-recorded receipt")
 
 
@@ -747,11 +747,11 @@ class TestMechanicalChecksMetricsTargetMatching(unittest.TestCase):
 
     def test_historical_spawn_rows_count_identically(self):
         legacy = {"blackbox_mode": "layer_a_deterministic", "layer_a_receipt": dict(PASSING_RECEIPT)}
-        for label, make, tenant in (("local", self._local, "t-loc"), ("pr", self._pr, "t-la")):
+        for label, make, workstream in (("local", self._local, "t-loc"), ("pr", self._pr, "t-la")):
             for receipt, passed in ((PASSING_RECEIPT, 1), ({**PASSING_RECEIPT, "read_only_probes_ok": False}, 0)):
                 with self.subTest(label, passed=passed), isolated_hermes_home() as home:
                     make(home)
-                    _supersede(tenant, drop=("mechanical_checks_receipt",), **{**legacy, "layer_a_receipt": receipt})
+                    _supersede(workstream, drop=("mechanical_checks_receipt",), **{**legacy, "layer_a_receipt": receipt})
                     self._assert_counts(passed=passed)
 
     def test_any_target_mismatch_is_inconclusive(self):
@@ -762,12 +762,12 @@ class TestMechanicalChecksMetricsTargetMatching(unittest.TestCase):
             "pr": (self._pr, "t-la", {"pr_number": 6, "verify_code_task_id": "t_missing",
                                       "verify_diff_task_id": "t_missing", "target_mode": "local", "branch": "feat"}),
         }
-        for kind, (make, tenant, changes) in cases.items():
+        for kind, (make, workstream, changes) in cases.items():
             for field, value in changes.items():
                 with self.subTest(kind=kind, field=field), isolated_hermes_home() as home:
                     make(home)
                     # A legacy-only row (no canonical key) is matched through `verify_diff_task_id`.
-                    _supersede(tenant, drop=_LEGACY_ONLY_DROP.get(field, ()), **{field: value})
+                    _supersede(workstream, drop=_LEGACY_ONLY_DROP.get(field, ()), **{field: value})
                     self._assert_counts(passed=0)
 
     def test_pr_head_sha_must_match_the_diff_card_expected_head(self):
@@ -811,18 +811,18 @@ class TestMechanicalChecksMetricsTargetMatching(unittest.TestCase):
             with self.subTest(body=body):
                 self.assertIsNone(_card_expected_head({"body": body}))
 
-    def test_pr_number_must_be_an_exact_int_and_tenant_must_match(self):
+    def test_pr_number_must_be_an_exact_int_and_workstream_must_match(self):
         for label, changes in (("bool", {"pr_number": True}), ("str", {"pr_number": "5"})):
             with self.subTest(label), isolated_hermes_home() as home:
                 self._pr(home)
                 _supersede("t-la", **changes)
                 self._assert_counts(passed=0)
-        with self.subTest("tenant"), isolated_hermes_home() as home:
+        with self.subTest("workstream"), isolated_hermes_home() as home:
             res = self._pr(home)
-            _supersede("t-la", new_tenant="t-other", verify_diff_task_id=res["verify_code_task_id"])
+            _supersede("t-la", new_workstream="t-other", verify_diff_task_id=res["verify_code_task_id"])
             from factonio.metrics import compute_metrics
 
-            bb = compute_metrics(Path(os.environ["HERMES_KANBAN_DB"]), tenant="t-other")["verification"]["behavior"]
+            bb = compute_metrics(Path(os.environ["HERMES_KANBAN_DB"]), workstream="t-other")["verification"]["behavior"]
             self.assertEqual((bb["pass"], bb["inconclusive"]), (0, 1))
 
 
@@ -897,12 +897,12 @@ def _metrics_json() -> dict[str, Any]:
 _LEGACY_ONLY_DROP: dict[str, tuple[str, ...]] = {"verify_diff_task_id": ("verify_code_task_id",)}
 
 
-def _supersede(tenant: str, *, new_tenant: str = "", drop: tuple[str, ...] = (), **changes: Any) -> None:
+def _supersede(workstream: str, *, new_workstream: str = "", drop: tuple[str, ...] = (), **changes: Any) -> None:
     from factonio.trail import log_decision, query_decisions
 
-    prior = [r for r in query_decisions(tenant=tenant, phase="verify") if r["decision"] == "spawn_verify"][0]
+    prior = [r for r in query_decisions(workstream=workstream, phase="verify") if r["decision"] == "spawn_verify"][0]
     evidence = {k: v for k, v in {**prior["evidence"], **changes}.items() if k not in drop}
-    log_decision("spawn_verify", tenant=new_tenant or tenant, phase="verify", evidence=evidence,
+    log_decision("spawn_verify", workstream=new_workstream or workstream, phase="verify", evidence=evidence,
                  supersedes_id=prior["id"], why="re-recorded target")
 
 
@@ -945,7 +945,7 @@ class TestStrictMechanicalChecksBooleanFlags(unittest.TestCase):
                 with self.subTest(flag=flag, value=value):
                     before = _task_count()
                     fast_path = _eligible_fast_path(mechanical_checks_result=receipt)
-                    res = (_tool_spawn_verify({"repo": "acme/svc", "tenant": "t-la", "pr_number": pr, "head_sha": SHA,
+                    res = (_tool_spawn_verify({"repo": "acme/svc", "workstream": "t-la", "pr_number": pr, "head_sha": SHA,
                                                "fast_path": fast_path})
                            if pr % 2 else spawn_verification_pair("acme/svc", "t-la", pr, head_sha=SHA,
                                                                   fast_path=fast_path))

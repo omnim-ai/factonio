@@ -24,10 +24,10 @@ if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
 
 REPO = "acme/sample"
-TENANT = "acme-sample-par"
+WORKSTREAM = "acme-sample-par"
 SHA_A = "a" * 40
 SHA_B = "b" * 40
-TRAIL_KEYS = {"decision", "phase", "result", "evidence", "why", "actor", "tenant", "card_id", "repo_slug"}
+TRAIL_KEYS = {"decision", "phase", "result", "evidence", "why", "actor", "workstream", "card_id", "repo_slug"}
 
 
 @contextlib.contextmanager
@@ -176,11 +176,11 @@ class TestPrGateParity(_Base):
 
         gh = FakeGh(failed=("unit",))
         with mock.patch("factonio.repos._run_gh", gh):
-            gate = inspect_pr_gate(REPO, 21, tenant=TENANT, card_id="t_dom", actor="orchestrator")
+            gate = inspect_pr_gate(REPO, 21, workstream=WORKSTREAM, card_id="t_dom", actor="orchestrator")
             self.assertEqual(len(_rows("pr_gate")), 1)
             code, _ = _cli("--json", "pr-gate", REPO, "21")
             self.assertEqual(len(_rows("pr_gate")), 2)
-            with mock.patch.dict(os.environ, {"HERMES_TENANT": TENANT, "HERMES_KANBAN_TASK": "t_tool"}):
+            with mock.patch.dict(os.environ, {"HERMES_TENANT": WORKSTREAM, "HERMES_KANBAN_TASK": "t_tool"}):
                 out = _tool("factonio_pr_gate")({"repo": REPO, "pr_number": 21})
         self.assertFalse(gate["ready_to_merge"])
         self.assertEqual(code, 1, "a blocked gate still exits 1")
@@ -198,9 +198,9 @@ class TestPrGateParity(_Base):
             "pr_number": 21, "head_sha": SHA_A, "blocker_category": "ci_failed",
             "checks_passed": 1, "checks_failed": 1, "checks_pending": 0,
         })
-        self.assertEqual((domain["tenant"], domain["card_id"], domain["actor"]), (TENANT, "t_dom", "orchestrator"))
-        self.assertEqual((cli["tenant"], cli["card_id"], cli["actor"]), ("", "", "orchestrator"))
-        self.assertEqual((tool["tenant"], tool["card_id"], tool["actor"]), (TENANT, "t_tool", "worker"))
+        self.assertEqual((domain["workstream"], domain["card_id"], domain["actor"]), (WORKSTREAM, "t_dom", "orchestrator"))
+        self.assertEqual((cli["workstream"], cli["card_id"], cli["actor"]), ("", "", "orchestrator"))
+        self.assertEqual((tool["workstream"], tool["card_id"], tool["actor"]), (WORKSTREAM, "t_tool", "worker"))
         self.assert_audit_has_no_gate_loosening()
 
     def test_record_trail_false_writes_nothing(self):
@@ -215,9 +215,9 @@ class TestPrGateParity(_Base):
         from factonio.repos import inspect_stack_gate
 
         with mock.patch("factonio.repos._run_gh", FakeGh()):
-            stack = inspect_stack_gate(REPO, [22, 21], tenant=TENANT)
+            stack = inspect_stack_gate(REPO, [22, 21], workstream=WORKSTREAM)
             code, _ = _cli("--json", "pr-gate", REPO, "--stack", "22,21")
-            tool = _tool("factonio_pr_gate")({"repo": REPO, "stack_pr_numbers": [22, 21], "tenant": TENANT})
+            tool = _tool("factonio_pr_gate")({"repo": REPO, "stack_pr_numbers": [22, 21], "workstream": WORKSTREAM})
         self.assertEqual(stack["order"], [21, 22])
         self.assertEqual((code, tool["order"]), (0, [21, 22]))
         rows = _rows("pr_gate")
@@ -227,7 +227,7 @@ class TestPrGateParity(_Base):
             self.assertEqual(row["why"], "All stacked PRs clear every merge gate category")
             self.assertEqual(row["evidence"]["stack_pr_numbers"], [22, 21])
             self.assertEqual(row["evidence"]["order"], [21, 22])
-        self.assertEqual([r["tenant"] for r in rows], [TENANT, "", TENANT])
+        self.assertEqual([r["workstream"] for r in rows], [WORKSTREAM, "", WORKSTREAM])
 
     def test_invalid_input_records_nothing(self):
         from factonio.repos import inspect_stack_gate
@@ -243,8 +243,8 @@ class TestMergeParity(_Base):
         from factonio.repos import merge_pr
 
         with mock.patch("factonio.repos._run_gh", FakeGh()), auto_policy_gate():
-            res = merge_pr(REPO, 21, expected_head_sha=SHA_A, tenant=TENANT, card_id="t_m", actor="orchestrator")
-            tool = _tool("factonio_merge_pr")({"repo": REPO, "pr_number": 21, "expected_head_sha": SHA_A, "tenant": TENANT})
+            res = merge_pr(REPO, 21, expected_head_sha=SHA_A, workstream=WORKSTREAM, card_id="t_m", actor="orchestrator")
+            tool = _tool("factonio_merge_pr")({"repo": REPO, "pr_number": 21, "expected_head_sha": SHA_A, "workstream": WORKSTREAM})
         self.assertTrue(res["merged"] and tool["merged"])
         self.assertEqual(_rows("pr_gate"), [], "merge's internal gate inspection never records a pr_gate row")
         domain, via_tool = _rows("merge_pr")
@@ -263,11 +263,11 @@ class TestMergeParity(_Base):
         from factonio.repos import merge_pr
 
         with mock.patch("factonio.repos._run_gh", FakeGh()):
-            stacked = merge_pr(REPO, 22, tenant=TENANT)
-            stale = merge_pr(REPO, 21, expected_head_sha=SHA_B, allow_patch_continuity=False, tenant=TENANT)
+            stacked = merge_pr(REPO, 22, workstream=WORKSTREAM)
+            stale = merge_pr(REPO, 21, expected_head_sha=SHA_B, allow_patch_continuity=False, workstream=WORKSTREAM)
         bogus_gh = FakeGh()
         with mock.patch("factonio.repos._run_gh", bogus_gh):
-            bogus = merge_pr(REPO, 21, method="octopus; rm -rf", tenant=TENANT, record_trail=True)
+            bogus = merge_pr(REPO, 21, method="octopus; rm -rf", workstream=WORKSTREAM, record_trail=True)
         self.assertIn("allow_stacked_merge=True", stacked["error"], "the caller still sees the override hint")
         self.assertFalse(stale["ok"])
         self.assertEqual((bogus["ok"], bogus["merged"], bogus["queued"]), (False, False, False))
@@ -284,7 +284,7 @@ class TestMergeParity(_Base):
         self.assert_audit_has_no_gate_loosening()
 
         with mock.patch("factonio.repos._run_gh", FakeGh()):
-            forced = merge_pr(REPO, 22, allow_stacked_merge=True, tenant=TENANT)
+            forced = merge_pr(REPO, 22, allow_stacked_merge=True, workstream=WORKSTREAM)
         self.assertTrue(forced["merged"])
         override = _rows("merge_pr")[-1]
         self.assertIs(override["evidence"]["allow_stacked_merge"], True)
@@ -297,7 +297,7 @@ class TestMergeParity(_Base):
         with mock.patch("factonio.repos._run_gh", FakeGh()):
             inspect_pr_patch_id(REPO, 21)
             self.assertEqual(_rows("pr_gate"), [])
-            restacked = restack_pr(REPO, 21, dry_run=True, tenant=TENANT)
+            restacked = restack_pr(REPO, 21, dry_run=True, workstream=WORKSTREAM)
         self.assertEqual(restacked["old_head_sha"], SHA_A, "restack inspected the live PR gate")
         self.assertEqual(len(_rows("restack_pr")), 1, "restack records only its own row")
         self.assertEqual(_rows("pr_gate"), [])
@@ -307,12 +307,12 @@ class TestHarnessAuditParity(_Base):
     def test_domain_cli_tool_and_dashboard_record_one_row_each(self):
         from factonio.harness import audit_harness
 
-        domain = audit_harness(REPO, tenant=TENANT, card_id="t_h")
+        domain = audit_harness(REPO, workstream=WORKSTREAM, card_id="t_h")
         self.assertEqual(len(_rows("harness_audit")), 1)
         code, out = _cli("--json", "harness", "audit", REPO)
         self.assertEqual(len(_rows("harness_audit")), 2)
         audit_tool = _tool("factonio_bootstrap_verify")  # registered outside the worker run (owner-only there)
-        with mock.patch.dict(os.environ, {"HERMES_TENANT": TENANT, "HERMES_KANBAN_TASK": "t_w"}):
+        with mock.patch.dict(os.environ, {"HERMES_TENANT": WORKSTREAM, "HERMES_KANBAN_TASK": "t_w"}):
             tool = audit_tool({"action": "audit", "repo": REPO})
         self.assertEqual(len(_rows("harness_audit")), 3)
         r = _api_client().post("/api/plugins/factonio/repos/acme-sample/harness/audit", json={})
@@ -333,8 +333,8 @@ class TestHarnessAuditParity(_Base):
                  "stale_invariants", "manifest_errors"},
             )
         self.assertEqual(
-            [(row["actor"], row["tenant"], row["card_id"]) for row in rows],
-            [("orchestrator", TENANT, "t_h"), ("orchestrator", "", ""), ("worker", TENANT, "t_w"), ("human", "", "")],
+            [(row["actor"], row["workstream"], row["card_id"]) for row in rows],
+            [("orchestrator", WORKSTREAM, "t_h"), ("orchestrator", "", ""), ("worker", WORKSTREAM, "t_w"), ("human", "", "")],
         )
         self.assert_audit_has_no_gate_loosening()
 
@@ -348,16 +348,16 @@ class TestHarnessAuditParity(_Base):
 
 
 def _seed_board(db_path: Path, cards: list[tuple[str, str, str, int, dict[str, Any]]]) -> None:
-    """Seed Hermes's real kanban schema with ``(id, title, tenant, created_at, run_metadata)`` cards."""
+    """Seed Hermes's real kanban schema with ``(id, title, workstream, created_at, run_metadata)`` cards."""
     from hermes_cli.kanban_db_connect import connect_closing
 
     with connect_closing(db_path=db_path) as conn:
-        for card_id, title, tenant, created, meta in cards:
+        for card_id, title, workstream, created, meta in cards:
             skill = "factonio:implement" if title.startswith("[implement]") else "factonio:verify-diff"
             skill = "factonio:verify-blackbox" if title.startswith("[verify:blackbox]") else skill
             conn.execute(
                 "INSERT INTO tasks (id, title, assignee, status, tenant, skills, created_at) VALUES (?, ?, 'factonio', 'done', ?, ?, ?)",
-                (card_id, title, tenant, json.dumps([skill]), created),
+                (card_id, title, workstream, json.dumps([skill]), created),
             )
             conn.execute(
                 "INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata) "
@@ -389,7 +389,7 @@ class TestUpdateRepoTrail(_Base):
             ("human", {"updated_fields": ["generated_rebuild_command"], "repo": REPO}),
         ])
         for row in rows:
-            self.assertEqual((row["phase"], row["result"], row["repo_slug"], row["tenant"]), ("gate", "updated", "acme-sample", ""))
+            self.assertEqual((row["phase"], row["result"], row["repo_slug"], row["workstream"]), ("gate", "updated", "acme-sample", ""))
         self.assertEqual(rows[0]["why"], "Updated repository settings: max_retries, merge_policy")
         self.assertNotIn("secret-gen", json.dumps(rows))
         self.assert_audit_has_no_gate_loosening()
@@ -417,8 +417,8 @@ class TestUpdateRepoTrail(_Base):
         self.assertEqual(_rows("update_repo"), [])
 
 
-class TestMergeTenantInference(_Base):
-    """`merge_pr(..., tenant=None)` recovers its workstream from kanban.db, read-only and fail-closed."""
+class TestMergeWorkstreamInference(_Base):
+    """`merge_pr(..., workstream=None)` recovers its workstream from kanban.db, read-only and fail-closed."""
 
     WS = "acme-sample-workstream"
     PR21 = {"repo": REPO, "pr_number": 21}
@@ -434,7 +434,7 @@ class TestMergeTenantInference(_Base):
     def _board(self) -> Path:
         return Path(os.environ["HERMES_KANBAN_DB"])
 
-    def test_blank_tenant_is_inferred_for_trail_row_and_metrics_snapshot(self):
+    def test_blank_workstream_is_inferred_for_trail_row_and_metrics_snapshot(self):
         from factonio import trail
 
         _seed_board(self._board(), [
@@ -444,57 +444,57 @@ class TestMergeTenantInference(_Base):
             ("t_other", "[implement] other PR", "acme-sample-other", 300, {"repo": REPO, "pr_number": 99}),
         ])
         for blank in (None, "", "   "):
-            res, row, snap = self._merge(tenant=blank)
+            res, row, snap = self._merge(workstream=blank)
             self.assertTrue(res["merged"])
-            self.assertEqual((row["tenant"], row["card_id"]), (self.WS, "t_imp69"), repr(blank))
-            self.assertEqual(snap.call_args.kwargs["tenant"], self.WS, "the merge metrics snapshot gets it too")
-        visible = [r for r in trail.query_decisions(limit=50, tenant=self.WS) if r["decision"] == "merge_pr"]
-        self.assertEqual(len(visible), 3, "rows are visible to /trail?tenant=<ws>")
+            self.assertEqual((row["workstream"], row["card_id"]), (self.WS, "t_imp69"), repr(blank))
+            self.assertEqual(snap.call_args.kwargs["workstream"], self.WS, "the merge metrics snapshot gets it too")
+        visible = [r for r in trail.query_decisions(limit=50, workstream=self.WS) if r["decision"] == "merge_pr"]
+        self.assertEqual(len(visible), 3, "rows are visible to /trail?workstream=<ws>")
 
-    def test_explicit_card_id_is_kept_when_tenant_is_inferred(self):
+    def test_explicit_card_id_is_kept_when_workstream_is_inferred(self):
         _seed_board(self._board(), [("t_imp69", "[implement] sample", self.WS, 100, self.PR21)])
-        _res, row, _snap = self._merge(tenant=None, card_id="t_mine")
-        self.assertEqual((row["tenant"], row["card_id"]), (self.WS, "t_mine"))
+        _res, row, _snap = self._merge(workstream=None, card_id="t_mine")
+        self.assertEqual((row["workstream"], row["card_id"]), (self.WS, "t_mine"))
 
-    def test_explicit_tenant_is_never_overridden(self):
+    def test_explicit_workstream_is_never_overridden(self):
         _seed_board(self._board(), [("t_imp69", "[implement] sample", self.WS, 100, self.PR21)])
-        _res, row, snap = self._merge(tenant="explicit-ws", card_id=None)
-        self.assertEqual((row["tenant"], row["card_id"]), ("explicit-ws", ""))
-        self.assertEqual(snap.call_args.kwargs["tenant"], "explicit-ws")
+        _res, row, snap = self._merge(workstream="explicit-ws", card_id=None)
+        self.assertEqual((row["workstream"], row["card_id"]), ("explicit-ws", ""))
+        self.assertEqual(snap.call_args.kwargs["workstream"], "explicit-ws")
 
     def test_ambiguous_zero_and_absent_board_fail_closed_without_creating_kanban_db(self):
         board = self._board()
         self.assertFalse(board.exists())
-        _res, row, snap = self._merge(tenant=None)
-        self.assertEqual((row["tenant"], row["card_id"]), ("", ""))
-        self.assertIsNone(snap.call_args.kwargs["tenant"])
+        _res, row, snap = self._merge(workstream=None)
+        self.assertEqual((row["workstream"], row["card_id"]), ("", ""))
+        self.assertIsNone(snap.call_args.kwargs["workstream"])
         self.assertFalse(board.exists(), "inference never creates kanban.db")
 
         _seed_board(board, [("t_x", "[implement] other", self.WS, 100, {"repo": REPO, "pr_number": 99})])
-        _res, row, _snap = self._merge(tenant=None)
-        self.assertEqual((row["tenant"], row["card_id"]), ("", ""), "zero matches")
+        _res, row, _snap = self._merge(workstream=None)
+        self.assertEqual((row["workstream"], row["card_id"]), ("", ""), "zero matches")
 
         _seed_board(board, [
             ("t_a", "[implement] a", self.WS, 100, self.PR21),
             ("t_b", "[implement] b", "acme-sample-rival", 200, self.PR21),
         ])
-        _res, row, _snap = self._merge(tenant=None)
-        self.assertEqual((row["tenant"], row["card_id"]), ("", ""), "ambiguous multi-tenant match")
+        _res, row, _snap = self._merge(workstream=None)
+        self.assertEqual((row["workstream"], row["card_id"]), ("", ""), "ambiguous multi-workstream match")
 
     def test_unreadable_board_fails_closed(self):
         self._board().write_bytes(b"not a sqlite database at all" * 64)
-        _res, row, _snap = self._merge(tenant=None)
-        self.assertEqual((row["tenant"], row["card_id"]), ("", ""))
+        _res, row, _snap = self._merge(workstream=None)
+        self.assertEqual((row["workstream"], row["card_id"]), ("", ""))
 
 
 class TestInferMergeTrailContext(unittest.TestCase):
-    """Pure core: deterministic tenant/card selection over (task, runs) pairs."""
+    """Pure core: deterministic workstream/card selection over (task, runs) pairs."""
 
     @staticmethod
-    def _card(card_id: str, tenant: Any, created: Any, *, phase: str = "implement", number: int = 21,
+    def _card(card_id: str, workstream: Any, created: Any, *, phase: str = "implement", number: int = 21,
               repo: str = REPO) -> tuple[dict[str, Any], list[dict[str, Any]]]:
         title = "[implement] x" if phase == "implement" else "[verify:diff] x"
-        task = {"id": card_id, "title": title, "tenant": tenant, "skills": json.dumps([f"factonio:{phase}"]),
+        task = {"id": card_id, "title": title, "workstream": workstream, "skills": json.dumps([f"factonio:{phase}"]),
                 "body": "", "result": "", "created_at": created}
         return task, [{"metadata": json.dumps({"repo": repo, "pr_number": number})}]
 
@@ -510,7 +510,7 @@ class TestInferMergeTrailContext(unittest.TestCase):
         self.assertEqual(infer(REPO, 21, only_verify), ("ws", "t_v2"))
         self.assertEqual(infer(REPO, 21, [self._card("t_n", "ws", float("nan"))]), ("ws", "t_n"))
 
-    def test_fails_closed_on_bad_inputs_blank_tenants_and_ambiguity(self):
+    def test_fails_closed_on_bad_inputs_blank_workstreams_and_ambiguity(self):
         from factonio.repos.publish_merge import infer_merge_trail_context as infer
 
         cards = [self._card("t_i", "ws", 1)]

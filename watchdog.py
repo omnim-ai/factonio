@@ -31,7 +31,7 @@ from .git_cli import parse_status_z, run_git_ro
 from .store_kanban import (
     chunked_in_query,
     open_kanban_ro,
-    query_tenant_cards,
+    query_workstream_cards,
     resolve_kanban_db_path,
     select_list,
     table_columns,
@@ -226,13 +226,13 @@ def _default_runs_root() -> Optional[Path]:
         return None
 
 
-def _run_dir_activity_ts(runs_root: Optional[Path], tenant: Any) -> Optional[float]:
-    if runs_root is None or not tenant:
+def _run_dir_activity_ts(runs_root: Optional[Path], workstream: Any) -> Optional[float]:
+    if runs_root is None or not workstream:
         return None
-    tenant_s = str(tenant)
-    if "/" in tenant_s or tenant_s in (".", ".."):
+    workstream_s = str(workstream)
+    if "/" in workstream_s or workstream_s in (".", ".."):
         return None
-    run_dir = Path(runs_root) / tenant_s
+    run_dir = Path(runs_root) / workstream_s
     if not run_dir.is_dir():
         return None
     return _walk_max_mtime(run_dir)
@@ -315,8 +315,8 @@ def _explicit_watchdog_model(repo_slug: Optional[str]) -> Optional[dict[str, Any
     return None
 
 
-def repo_slug_for_tenant(tenant: Any, slugs: list[str]) -> Optional[str]:
-    text = str(tenant or "").strip().lower()
+def repo_slug_for_workstream(workstream: Any, slugs: list[str]) -> Optional[str]:
+    text = str(workstream or "").strip().lower()
     if not text:
         return None
     matches = [s for s in slugs if text == s or text.startswith(f"{s}-")]
@@ -582,24 +582,24 @@ def scan_stuck_cards(
 
 
 def _blocked_unit_targets(rows: list[Any]) -> dict[str, list[tuple[Any, str]]]:
-    """``{tenant: [(task_id, unit)]}`` for blocked Build cards stamped with a valid Unit."""
+    """``{workstream: [(task_id, unit)]}`` for blocked Build cards stamped with a valid Unit."""
     out: dict[str, list[tuple[Any, str]]] = {}
     for row in rows:
         task = dict(row)
-        unit = parse_unit_slug(task.get("body")) if task.get("status") == "blocked" and task.get("tenant") else None
+        unit = parse_unit_slug(task.get("body")) if task.get("status") == "blocked" and task.get("workstream") else None
         if unit is not None and classify_phase(task) == "build":
-            out.setdefault(str(task["tenant"]), []).append((task["id"], unit))
+            out.setdefault(str(task["workstream"]), []).append((task["id"], unit))
     return out
 
 
 def _blocked_unit_retries(db_path: Path, rows: list[Any], assignee: str) -> dict[Any, int]:
     """Unified Unit retries (``task_runs`` + repeat Build cards) per blocked Unit-stamped Build card, read-only.
 
-    A tenant whose cards cannot be read contributes nothing (``consecutive_failures`` still applies).
+    A workstream whose cards cannot be read contributes nothing (``consecutive_failures`` still applies).
     """
     out: dict[Any, int] = {}
-    for tenant, targets in _blocked_unit_targets(rows).items():
-        status, tasks, runs = query_tenant_cards(db_path, tenant=tenant, assignee=assignee)
+    for workstream, targets in _blocked_unit_targets(rows).items():
+        status, tasks, runs = query_workstream_cards(db_path, workstream=workstream, assignee=assignee)
         by_unit = summarize_unit_retries(tasks, runs)["by_unit"] if status == "ok" else {}
         for task_id, unit in targets:
             if unit in by_unit:
@@ -616,7 +616,7 @@ def _load_watched_cards(conn: sqlite3.Connection, assignee: str) -> tuple[list[A
 
     task_select = select_list(
         (
-            "id", "title", "assignee", "status", "tenant", "session_id", "skills",
+            "id", "title", "assignee", "status", "workstream", "session_id", "skills",
             "block_kind", "result", "consecutive_failures", "block_recurrences",
             "last_heartbeat_at", "started_at", "created_at", "worker_pid", "claim_lock",
             "max_runtime_seconds", "workspace_path", "body",
@@ -676,7 +676,7 @@ def _evaluate_card(
     base = {
         "task_id": tid,
         "title": task.get("title") or "",
-        "tenant": task.get("tenant") or "",
+        "workstream": task.get("workstream") or "",
         "session_id": task.get("session_id") or "",
         "status": status,
         "digest": _card_revision_digest(task, comments),
@@ -781,7 +781,7 @@ def _side_effect_signals(
     progress_event_ts = _float_or_none(activity["progress_event_ts"].get(tid))
     comment_ts = _max_ts(*(c.get("created_at") for c in comments if c.get("author") != WATCHDOG_AUTHOR))
     workspace_ts = _workspace_activity_ts(task.get("workspace_path"))
-    run_dir_ts = _run_dir_activity_ts(opts["runs_root"], task.get("tenant"))
+    run_dir_ts = _run_dir_activity_ts(opts["runs_root"], task.get("workstream"))
     last_side_effect_at = _max_ts(
         event_ts, comment_ts, workspace_ts, run_dir_ts,
         started_at, task.get("created_at"),
@@ -950,7 +950,7 @@ def _apply_triage(
 
 def _resolve_triage_fn(finding: dict[str, Any], cache: dict[str, Any], timeout_s: float) -> Optional[TriageFn]:
     """Per-repo explicit watchdog model triage fn, memoized in ``cache`` (repo slugs listed lazily once)."""
-    slug = repo_slug_for_tenant(finding.get("tenant"), _registered_slugs(cache))
+    slug = repo_slug_for_workstream(finding.get("workstream"), _registered_slugs(cache))
     resolvers: dict[Optional[str], Optional[TriageFn]] = cache["resolvers"]
     if slug not in resolvers:
         model = _explicit_watchdog_model(slug)
@@ -1000,7 +1000,7 @@ def _summarize_alert(item: dict[str, Any], cache: dict[str, Any], deadline: floa
     if remaining <= 0:
         return
     try:
-        slug = repo_slug_for_tenant(item.get("tenant"), _registered_slugs(cache))
+        slug = repo_slug_for_workstream(item.get("workstream"), _registered_slugs(cache))
         fields = {key: item.get(key) for key in _ALERT_SUMMARY_FIELDS}
         summary = summarize_watchdog_alert_sync(str(item.get("task_id") or ""), fields, repo_slug=slug,
                                                 timeout_s=min(WATCHDOG_TIMEOUT_S, remaining))

@@ -40,7 +40,7 @@ class _FakeCtx:
 
 @contextlib.contextmanager
 def _no_worker_env():
-    """Hide the outer Kanban worker's tenant/card so tests observe their own defaults."""
+    """Hide the outer Kanban worker's workstream/card so tests observe their own defaults."""
     saved = {k: os.environ.pop(k, None) for k in ("HERMES_TENANT", "HERMES_KANBAN_TASK")}
     try:
         yield
@@ -89,7 +89,7 @@ class TestTrailStore(unittest.TestCase):
             with mock.patch.dict(os.environ, {"HERMES_HOME": str(profile_home)}):
                 path = trail.trail_db_path()
                 self.assertEqual(path, home / "plugin-data" / "factonio" / "trail.db")
-                trail.log_decision("probe", tenant="t1")
+                trail.log_decision("probe", workstream="t1")
             self.assertTrue(path.is_file())
 
             with contextlib.closing(trail._connect()) as conn:
@@ -97,11 +97,11 @@ class TestTrailStore(unittest.TestCase):
                 self.assertEqual(conn.execute("PRAGMA busy_timeout").fetchone()[0], 5000)
                 self.assertEqual(conn.execute("PRAGMA foreign_keys").fetchone()[0], 1)
                 meta = dict(conn.execute("SELECT key, value FROM schema_meta").fetchall())
-                self.assertEqual(meta["schema_version"], "3")
+                self.assertEqual(meta["schema_version"], "4")
                 cols = [r[1] for r in conn.execute("PRAGMA table_info(decisions)").fetchall()]
                 self.assertEqual(
                     cols,
-                    ["id", "ts", "tenant", "repo_slug", "phase", "card_id", "actor", "decision", "why",
+                    ["id", "ts", "workstream", "repo_slug", "phase", "card_id", "actor", "decision", "why",
                      "evidence_json", "result", "supersedes_id"],
                 )
                 triggers = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'")}
@@ -115,7 +115,7 @@ class TestTrailStore(unittest.TestCase):
                 ):
                     indexed.add(tuple(r[2] for r in conn.execute(f"PRAGMA index_info({idx})")))
                 self.assertTrue(
-                    {("tenant", "ts"), ("repo_slug", "ts"), ("card_id",), ("supersedes_id",)} <= indexed, indexed
+                    {("workstream", "ts"), ("repo_slug", "ts"), ("card_id",), ("supersedes_id",)} <= indexed, indexed
                 )
 
     def test_rows_are_immutable_and_corrections_supersede(self):
@@ -123,7 +123,7 @@ class TestTrailStore(unittest.TestCase):
 
         with isolated_hermes_home():
             first = trail.log_decision(
-                "choose_store", tenant="t1", phase="define", why="kanban.db is fenced", evidence={"pr_number": 3}
+                "choose_store", workstream="t1", phase="define", why="kanban.db is fenced", evidence={"pr_number": 3}
             )
             self.assertRegex(first["id"], r"^d_[0-9a-f]{12}$")
             self.assertRegex(first["ts"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z$")
@@ -149,15 +149,15 @@ class TestTrailStore(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "JSON object"):
                 trail.log_decision("x", evidence=["not", "a", "dict"])  # type: ignore[arg-type]
 
-            fix = trail.log_decision("choose_store_v2", tenant="t1", phase="define", supersedes_id=first["id"])
-            rows = {r["id"]: r for r in trail.query_decisions(tenant="t1")}
+            fix = trail.log_decision("choose_store_v2", workstream="t1", phase="define", supersedes_id=first["id"])
+            rows = {r["id"]: r for r in trail.query_decisions(workstream="t1")}
             self.assertEqual(rows[first["id"]]["why"], "kanban.db is fenced")
             self.assertEqual(rows[first["id"]]["superseded_by"], [fix["id"]])
             self.assertTrue(rows[first["id"]]["is_superseded"])
             self.assertEqual(rows[fix["id"]]["supersedes_id"], first["id"])
             self.assertFalse(rows[fix["id"]]["is_superseded"])
 
-            summary = trail.summarize_trail(tenant="t1")
+            summary = trail.summarize_trail(workstream="t1")
             self.assertEqual((summary["total"], summary["active"], summary["superseded"]), (2, 1, 1))
 
     def test_query_filters_limit_summary_and_renderers(self):
@@ -169,25 +169,25 @@ class TestTrailStore(unittest.TestCase):
             self.assertFalse(trail.trail_db_path().exists(), "reads must not create trail.db")
 
             _register_repo(home)
-            trail.log_decision("a", tenant="t1", repo_slug="acme/sample", phase="define", card_id="t_1")
-            trail.log_decision("b", tenant="t1", repo_slug="acme-sample", phase="implement", card_id="t_2",
+            trail.log_decision("a", workstream="t1", repo_slug="acme/sample", phase="define", card_id="t_1")
+            trail.log_decision("b", workstream="t1", repo_slug="acme-sample", phase="implement", card_id="t_2",
                                actor="worker", evidence={"head_sha": "abc"}, result="spawned")
-            trail.log_decision("c|pipe", tenant="t2", repo_slug="other", phase="implement", why="line1\nline2")
+            trail.log_decision("c|pipe", workstream="t2", repo_slug="other", phase="implement", why="line1\nline2")
 
             self.assertEqual([r["decision"] for r in trail.query_decisions()], ["c|pipe", "b", "a"])
             self.assertEqual({r["repo_slug"] for r in trail.query_decisions(repo="acme/sample")}, {"acme-sample"})
             self.assertEqual(len(trail.query_decisions(repo="acme-sample")), 2)
-            self.assertEqual([r["decision"] for r in trail.query_decisions(phase="implement", tenant="t1")], ["b"])
+            self.assertEqual([r["decision"] for r in trail.query_decisions(phase="implement", workstream="t1")], ["b"])
             self.assertEqual([r["decision"] for r in trail.query_decisions(card_id="t_1")], ["a"])
             self.assertEqual(len(trail.query_decisions(limit=1)), 1)
 
-            payload = trail.trail_payload(tenant="t1", limit=1)
+            payload = trail.trail_payload(workstream="t1", limit=1)
             self.assertEqual(set(payload), {"decisions", "summary", "filters"})
             self.assertEqual(len(payload["decisions"]), 1)
             self.assertEqual(payload["summary"]["total"], 2, "summary is not truncated by limit")
             self.assertEqual(payload["summary"]["by_phase"], {"define": 1, "implement": 1})
             self.assertEqual(payload["summary"]["by_actor"], {"orchestrator": 1, "worker": 1})
-            self.assertEqual(payload["filters"], {"tenant": "t1", "repo": None, "phase": None, "card_id": None, "limit": 1})
+            self.assertEqual(payload["filters"], {"workstream": "t1", "repo": None, "phase": None, "card_id": None, "limit": 1})
 
             rows = trail.query_decisions()
             text = trail.render_trail_text(rows)
@@ -210,10 +210,10 @@ db, go, tag = Path(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
 while not go.exists():
     time.sleep(0.001)
 if tag.endswith("a"):
-    ok = trail.record_transition("auto:" + tag, tenant="mp", db_path=db) is not None
+    ok = trail.record_transition("auto:" + tag, workstream="mp", db_path=db) is not None
 else:
     try:
-        trail.log_decision("explicit:" + tag, tenant="mp", db_path=db)
+        trail.log_decision("explicit:" + tag, workstream="mp", db_path=db)
         ok = True
     except Exception as exc:
         print(repr(exc), file=sys.stderr)
@@ -243,11 +243,11 @@ class TestConcurrentColdStart(unittest.TestCase):
                 barrier.wait()
                 tag = f"{db.parent.name}-{n}"
                 if n % 2:
-                    ok = trail.record_transition(f"auto:{tag}", tenant="cold", db_path=db) is not None
+                    ok = trail.record_transition(f"auto:{tag}", workstream="cold", db_path=db) is not None
                     err = "record_transition dropped the decision"
                 else:
                     try:
-                        trail.log_decision(f"explicit:{tag}", tenant="cold", db_path=db)
+                        trail.log_decision(f"explicit:{tag}", workstream="cold", db_path=db)
                         ok, err = True, ""
                     except Exception as exc:  # collected and asserted below
                         ok, err = False, repr(exc)
@@ -370,15 +370,15 @@ class TestAutomaticTransitions(unittest.TestCase):
             self.assertIn("2. Why Behavior Check missed the bug", body)
             self.assertIn("fails against the original escaped failure before the fix", body)
             self.assertNotIn("Names the gate that should have caught it", body)
-            tenant = started["tenant"]
+            workstream = started["workstream"]
 
-            design = spawn_design_card("acme/sample", tenant, provider="hermes", parents=[started["task_id"]])
-            impl = spawn_build_card("acme/sample", tenant, "Idempotency keys", "Dedupe by delivery id")
-            ver = spawn_verification_pair("acme/sample", tenant, 21, impl_card_id=impl["task_id"], head_sha="abc1234def",
+            design = spawn_design_card("acme/sample", workstream, provider="hermes", parents=[started["task_id"]])
+            impl = spawn_build_card("acme/sample", workstream, "Idempotency keys", "Dedupe by delivery id")
+            ver = spawn_verification_pair("acme/sample", workstream, 21, impl_card_id=impl["task_id"], head_sha="abc1234def",
                                           pr_gate_fn=lambda repo, pr, **kw: {"ok": True, "base_branch": "main"})
-            spawn_design_card("acme/sample", tenant, provider="off")
+            spawn_design_card("acme/sample", workstream, provider="off")
 
-            rows = list(reversed(trail.query_decisions(tenant=tenant)))
+            rows = list(reversed(trail.query_decisions(workstream=workstream)))
             self.assertEqual(
                 [(r["decision"], r["phase"]) for r in rows],
                 [
@@ -399,7 +399,7 @@ class TestAutomaticTransitions(unittest.TestCase):
             self.assertEqual(rows[4]["evidence"]["pr_number"], 21)
             self.assertEqual(rows[4]["evidence"]["verify_code_task_id"], ver["verify_code_task_id"])
             self.assertEqual(rows[5]["result"], "skipped")
-            self.assertEqual(len(trail.query_decisions(tenant=plain["tenant"])), 1)
+            self.assertEqual(len(trail.query_decisions(workstream=plain["workstream"])), 1)
 
     def test_trail_failure_never_breaks_card_creation(self):
         from factonio.orchestrator import start_workstream
@@ -426,17 +426,17 @@ class TestAutomaticTransitions(unittest.TestCase):
             tools = _tools()
             with mock.patch("factonio.repos._run_gh", _FakeGh(gate_blocked)):
                 out = json.loads(tools["factonio_pr_gate"]["handler"](
-                    {"repo": "acme/sample", "pr_number": 21, "tenant": "acme-sample-i18", "card_id": "t_impl"}))
+                    {"repo": "acme/sample", "pr_number": 21, "workstream": "acme-sample-i18", "card_id": "t_impl"}))
             self.assertEqual(out["blocker_category"], "ci_failed")
             with mock.patch("factonio.repos._run_gh", _FakeGh(gate_blocked)), auto_policy_gate():
                 tools["factonio_merge_pr"]["handler"](
-                    {"repo": "acme/sample", "pr_number": 21, "expected_head_sha": "b" * 40, "tenant": "acme-sample-i18"})
+                    {"repo": "acme/sample", "pr_number": 21, "expected_head_sha": "b" * 40, "workstream": "acme-sample-i18"})
             with mock.patch("factonio.repos._run_gh", _FakeGh(green)), auto_policy_gate():
                 with mock.patch.dict(os.environ, {"HERMES_TENANT": "acme-sample-i18"}):
                     tools["factonio_merge_pr"]["handler"]({"repo": "acme/sample", "pr_number": 21,
                                                            "expected_head_sha": head, "card_id": "t_w"})
 
-            rows = list(reversed(trail.query_decisions(tenant="acme-sample-i18")))
+            rows = list(reversed(trail.query_decisions(workstream="acme-sample-i18")))
             self.assertEqual([(r["decision"], r["phase"], r["result"]) for r in rows], [
                 ("pr_gate", "gate", "blocked"),
                 ("merge_pr", "merge", "refused"),
@@ -509,7 +509,7 @@ class TestLogDecisionTool(unittest.TestCase):
             handler = _tools()["factonio_log_decision"]["handler"]
             first = json.loads(handler({
                 "decision": "attack_the_premise", "why": "Both fixes assumed network access", "phase": "implement",
-                "tenant": "t1", "card_id": "t_9", "evidence": {"probe": "curl -I https://x", "exit_code": 6},
+                "workstream": "t1", "card_id": "t_9", "evidence": {"probe": "curl -I https://x", "exit_code": 6},
                 "result": "premise_false",
             }))
             self.assertTrue(first["ok"], first)
@@ -529,8 +529,8 @@ class TestLogDecisionTool(unittest.TestCase):
 
             with mock.patch.dict(os.environ, {"HERMES_TENANT": "t-env", "HERMES_KANBAN_TASK": "t_card"}):
                 env_row = json.loads(handler({"decision": "countersign", "why": "both verdicts pass"}))["decision"]
-            self.assertEqual((env_row["tenant"], env_row["card_id"], env_row["actor"]), ("t-env", "t_card", "worker"))
-            self.assertTrue(next(r for r in trail.query_decisions(tenant="t1"))["is_superseded"])
+            self.assertEqual((env_row["workstream"], env_row["card_id"], env_row["actor"]), ("t-env", "t_card", "worker"))
+            self.assertTrue(next(r for r in trail.query_decisions(workstream="t1"))["is_superseded"])
 
 
 class TestReservedDecisionsAndRuntimeActor(unittest.TestCase):
@@ -642,13 +642,13 @@ class TestTrailCliAndApi(unittest.TestCase):
     def _seed(self) -> dict[str, Any]:
         from factonio import trail
 
-        a = trail.log_decision("spawn_verify", tenant="acme-api-i42", repo_slug="acme-api", phase="verify",
+        a = trail.log_decision("spawn_verify", workstream="acme-api-i42", repo_slug="acme-api", phase="verify",
                                card_id="t_abc123", why="PR #42 opened at abc1234",
                                evidence={"pr_number": 42, "head_sha": "abc1234"}, result="spawned")
-        trail.log_decision("pr_gate", tenant="acme-api-i42", repo_slug="acme-api", phase="gate", result="blocked")
-        trail.log_decision("spawn_verify", tenant="acme-api-i42", repo_slug="acme-api", phase="verify",
+        trail.log_decision("pr_gate", workstream="acme-api-i42", repo_slug="acme-api", phase="gate", result="blocked")
+        trail.log_decision("spawn_verify", workstream="acme-api-i42", repo_slug="acme-api", phase="verify",
                            card_id="t_abc123", why="re-verify after rebase", supersedes_id=a["id"])
-        trail.log_decision("start_workstream", tenant="other-i1", repo_slug="other", phase="define")
+        trail.log_decision("start_workstream", workstream="other-i1", repo_slug="other", phase="define")
         return a
 
     def test_cli_trail_text_markdown_json(self):
@@ -659,7 +659,7 @@ class TestTrailCliAndApi(unittest.TestCase):
             self.assertIn("total=0", out)
 
             first = self._seed()
-            code, out = run("trail", "--tenant", "acme-api-i42")
+            code, out = run("trail", "--workstream", "acme-api-i42")
             self.assertEqual(code, 0)
             self.assertIn("total=3 active=2 superseded=1", out)
             self.assertIn("superseded by", out)
@@ -710,7 +710,7 @@ class TestTrailCliAndApi(unittest.TestCase):
             self.assertEqual(api_row, row)
             self.assertEqual(
                 list(api_row),
-                ["id", "ts", "tenant", "repo_slug", "phase", "card_id", "actor", "decision", "why", "evidence",
+                ["id", "ts", "workstream", "repo_slug", "phase", "card_id", "actor", "decision", "why", "evidence",
                  "result", "supersedes_id", "superseded_by", "is_superseded"],
             )
             missing = client.get("/api/plugins/factonio/trail/d_missing")
@@ -720,39 +720,39 @@ class TestTrailCliAndApi(unittest.TestCase):
             listing = client.get("/api/plugins/factonio/trail").json()
             self.assertEqual(set(listing), {"decisions", "summary", "filters", "workstream_names"})
             self.assertEqual(listing["workstream_names"], {})
-            self.assertEqual(listing["filters"], {"tenant": None, "repo": None, "phase": None, "card_id": None, "limit": 100})
+            self.assertEqual(listing["filters"], {"workstream": None, "repo": None, "phase": None, "card_id": None, "limit": 100})
 
     def test_trail_api_contract_and_metrics_summary(self):
         with isolated_hermes_home():
             client = _api_client("factonio_test_plugin_api_trail")
             empty = client.get("/api/plugins/factonio/trail").json()
             self.assertEqual(empty["decisions"], [])
-            self.assertEqual(empty["filters"], {"tenant": None, "repo": None, "phase": None, "card_id": None, "limit": 100})
+            self.assertEqual(empty["filters"], {"workstream": None, "repo": None, "phase": None, "card_id": None, "limit": 100})
             self.assertEqual(empty["summary"]["total"], 0)
             m_empty = client.get("/api/plugins/factonio/metrics").json()
             self.assertEqual(
                 m_empty["trail"],
-                {"decision_count": 0, "active_count": 0, "superseded_count": 0, "by_tenant": {}, "by_phase": {}},
+                {"decision_count": 0, "active_count": 0, "superseded_count": 0, "by_workstream": {}, "by_phase": {}},
             )
 
             first = self._seed()
-            resp = client.get("/api/plugins/factonio/trail", params={"tenant": "acme-api-i42", "phase": "verify"})
+            resp = client.get("/api/plugins/factonio/trail", params={"workstream": "acme-api-i42", "phase": "verify"})
             self.assertEqual(resp.status_code, 200)
             body = resp.json()
             self.assertEqual(set(body), {"decisions", "summary", "filters", "workstream_names"})
             row = next(d for d in body["decisions"] if d["id"] == first["id"])
             self.assertEqual(
                 list(row),
-                ["id", "ts", "tenant", "repo_slug", "phase", "card_id", "actor", "decision", "why", "evidence",
+                ["id", "ts", "workstream", "repo_slug", "phase", "card_id", "actor", "decision", "why", "evidence",
                  "result", "supersedes_id", "superseded_by", "is_superseded"],
             )
             self.assertEqual(row["evidence"], {"head_sha": "abc1234", "pr_number": 42})
             self.assertTrue(row["is_superseded"])
             self.assertEqual(len(row["superseded_by"]), 1)
             self.assertEqual(
-                {k: body["summary"][k] for k in ("total", "active", "superseded", "by_phase", "by_actor", "by_tenant")},
+                {k: body["summary"][k] for k in ("total", "active", "superseded", "by_phase", "by_actor", "by_workstream")},
                 {"total": 2, "active": 1, "superseded": 1, "by_phase": {"verify": 2},
-                 "by_actor": {"orchestrator": 2}, "by_tenant": {"acme-api-i42": 2}},
+                 "by_actor": {"orchestrator": 2}, "by_workstream": {"acme-api-i42": 2}},
             )
             self.assertTrue(body["summary"]["latest_ts"].endswith("Z"))
             self.assertEqual(body["filters"]["phase"], "verify")
@@ -762,16 +762,16 @@ class TestTrailCliAndApi(unittest.TestCase):
             self.assertEqual(client.get("/api/plugins/factonio/trail?limit=0").status_code, 422)
 
             metrics = client.get("/api/plugins/factonio/metrics?range=30d").json()
-            for key in ("range", "tenant", "totals", "phases", "verification", "rework", "escapes"):
+            for key in ("range", "workstream", "totals", "phases", "verification", "rework", "escapes"):
                 self.assertIn(key, metrics)
             self.assertEqual(
                 metrics["trail"],
                 {"decision_count": 4, "active_count": 3, "superseded_count": 1,
-                 "by_tenant": {"acme-api-i42": 3, "other-i1": 1},
+                 "by_workstream": {"acme-api-i42": 3, "other-i1": 1},
                  "by_phase": {"define": 1, "gate": 1, "verify": 2}},
             )
-            scoped = client.get("/api/plugins/factonio/metrics?tenant=other-i1").json()["trail"]
-            self.assertEqual((scoped["decision_count"], scoped["by_tenant"]), (1, {"other-i1": 1}))
+            scoped = client.get("/api/plugins/factonio/metrics?workstream=other-i1").json()["trail"]
+            self.assertEqual((scoped["decision_count"], scoped["by_workstream"]), (1, {"other-i1": 1}))
             cards = client.get("/api/plugins/factonio/cards").json()
             self.assertEqual(set(cards), {"cards", "counts", "workstreams", "arenas"})
 
@@ -858,7 +858,7 @@ class TestTrailAudit(unittest.TestCase):
             self.assertFalse(os.path.lexists(trail.trail_db_path()))
 
         with isolated_hermes_home() as home:
-            trail.log_decision("spawn_verify", tenant="w", phase="verify", card_id="t_v", why="PR opened",
+            trail.log_decision("spawn_verify", workstream="w", phase="verify", card_id="t_v", why="PR opened",
                                evidence={"pr_number": 3}, result="spawned")
             link = home / "linked" / "trail.db"
             link.parent.mkdir()
@@ -872,26 +872,26 @@ class TestTrailAudit(unittest.TestCase):
 
         with isolated_hermes_home():
             log = trail.log_decision
-            good = log("spawn_verify", tenant="w", phase="verify", card_id="t_v", why="PR opened",
+            good = log("spawn_verify", workstream="w", phase="verify", card_id="t_v", why="PR opened",
                        evidence={"pr_number": 7, "head_sha": "abc"}, result="spawned")
-            blank = log("note", tenant="w", phase="implement", card_id="t_i", why="", evidence={"files": ["a.py"]})
-            nulls = log("note", tenant="w", phase="define", card_id="t_d", why="scoped", evidence={"x": None, "y": ""})
-            weak = log("verify_verdict", tenant="w", phase="verify-diff", card_id="t_v", why="looked fine",
+            blank = log("note", workstream="w", phase="implement", card_id="t_i", why="", evidence={"files": ["a.py"]})
+            nulls = log("note", workstream="w", phase="define", card_id="t_d", why="scoped", evidence={"x": None, "y": ""})
+            weak = log("verify_verdict", workstream="w", phase="verify-diff", card_id="t_v", why="looked fine",
                        evidence={"notes": "lgtm"}, result="spawned")
-            override = log("countersign override", tenant="w", phase="gate", card_id="t_g", why="human ok",
+            override = log("countersign override", workstream="w", phase="gate", card_id="t_g", why="human ok",
                            evidence={"approver": "alice"})
-            loosen = log("relax ci", tenant="w", phase="implement", card_id="t_l", why="Skip test for flaky suite",
+            loosen = log("relax ci", workstream="w", phase="implement", card_id="t_l", why="Skip test for flaky suite",
                          evidence={"files": ["ci.yml"]})
-            flagged_ev = log("merge_pr", tenant="w", phase="merge", card_id="t_m", why="stacked tip",
+            flagged_ev = log("merge_pr", workstream="w", phase="merge", card_id="t_m", why="stacked tip",
                              evidence={"pr_number": 9, "allow_stacked_merge": True}, result="merged")
-            unflagged_ev = log("merge_pr", tenant="w", phase="merge", card_id="t_m2", why="bottom of stack",
+            unflagged_ev = log("merge_pr", workstream="w", phase="merge", card_id="t_m2", why="bottom of stack",
                                evidence={"pr_number": 8, "allow_stacked_merge": False}, result="merged")
             # A weak row corrected by a well-evidenced superseding row is not reported.
-            old = log("verify_verdict", tenant="w", phase="verify", card_id="t_s", why="", evidence={})
-            fixed = log("verify_verdict", tenant="w", phase="verify", card_id="t_s", why="re-ran suite",
+            old = log("verify_verdict", workstream="w", phase="verify", card_id="t_s", why="", evidence={})
+            fixed = log("verify_verdict", workstream="w", phase="verify", card_id="t_s", why="re-ran suite",
                         evidence={"tests_run": 12, "verdict": "pass"}, result="pass", supersedes_id=old["id"])
 
-            audit = trail.audit_trail_evidence(tenant="w")
+            audit = trail.audit_trail_evidence(workstream="w")
             kinds = self._kinds(audit)
             self.assertEqual(kinds["missing_evidence"], {blank["id"], nulls["id"]})
             self.assertEqual(kinds["weak_evidence"], {weak["id"], override["id"]})
@@ -909,7 +909,7 @@ class TestTrailAudit(unittest.TestCase):
             self.assertTrue(audit["ok"])
             loose = next(f for f in audit["findings"] if f["decision_id"] == loosen["id"])
             self.assertEqual(loose["tokens"], ["skip_test"])
-            self.assertEqual((loose["tenant"], loose["phase"], loose["card_id"]), ("w", "implement", "t_l"))
+            self.assertEqual((loose["workstream"], loose["phase"], loose["card_id"]), ("w", "implement", "t_l"))
 
     def test_unclosed_escalations_respect_scope_order_and_phase_filter(self):
         from factonio import trail
@@ -917,81 +917,81 @@ class TestTrailAudit(unittest.TestCase):
         with isolated_hermes_home():
             log = trail.log_decision
             ev = {"pr_number": 1}
-            closed = log("verify_verdict", tenant="w", phase="verify", card_id="t_a", why="bug", evidence=ev,
+            closed = log("verify_verdict", workstream="w", phase="verify", card_id="t_a", why="bug", evidence=ev,
                          result="reject")
-            log("merge_pr", tenant="w", phase="merge", card_id="t_a", why="fixed", evidence=ev, result="merged")
+            log("merge_pr", workstream="w", phase="merge", card_id="t_a", why="fixed", evidence=ev, result="merged")
             # A different PR, so the later PR #1 `ready` row cannot close it via PR-scoped closure.
-            other_card = log("verify_verdict", tenant="w", phase="verify", card_id="t_b", why="bug",
+            other_card = log("verify_verdict", workstream="w", phase="verify", card_id="t_b", why="bug",
                              evidence={"pr_number": 2}, result="inconclusive")
-            tenant_wide = log("pr_gate", tenant="w", phase="gate", why="conflict", evidence=ev, result="blocked")
-            log("pr_gate", tenant="w", phase="gate", card_id="t_c", why="green", evidence=ev, result="ready")
+            workstream_wide = log("pr_gate", workstream="w", phase="gate", why="conflict", evidence=ev, result="blocked")
+            log("pr_gate", workstream="w", phase="gate", card_id="t_c", why="green", evidence=ev, result="ready")
             # A resolution logged before the escalation does not close it.
-            log("pr_gate", tenant="x", phase="gate", why="green", evidence=ev, result="ready")
-            late = log("harness_init", tenant="x", phase="harness", why="doctor failed", evidence=ev,
+            log("pr_gate", workstream="x", phase="gate", why="green", evidence=ev, result="ready")
+            late = log("harness_init", workstream="x", phase="harness", why="doctor failed", evidence=ev,
                        result="proof_failed")
-            escape = log("escaped_regression", tenant="x", phase="escape", card_id="t_fix", why="escaped",
+            escape = log("escaped_regression", workstream="x", phase="escape", card_id="t_fix", why="escaped",
                          evidence={"escaped_from": "t_v", "fix_card_id": "t_fix"}, result="recorded")
 
             audit = trail.audit_trail_evidence()
             unclosed = self._kinds(audit)["unclosed_escalation"]
             self.assertEqual(unclosed, {other_card["id"], late["id"], escape["id"]})
             self.assertNotIn(closed["id"], unclosed)
-            self.assertNotIn(tenant_wide["id"], unclosed)
+            self.assertNotIn(workstream_wide["id"], unclosed)
             # Escape rows also need a verifiable artifact.
             self.assertIn(escape["id"], self._kinds(audit)["weak_evidence"])
 
             # --phase verify still sees the later `merged` row from the merge phase.
-            scoped = trail.audit_trail_evidence(tenant="w", phase="verify")
+            scoped = trail.audit_trail_evidence(workstream="w", phase="verify")
             self.assertEqual(scoped["inspected"], 2)
             self.assertEqual(self._kinds(scoped)["unclosed_escalation"], {other_card["id"]})
-            self.assertEqual(scoped["filters"], {"tenant": "w", "repo": None, "phase": "verify", "card_id": None})
+            self.assertEqual(scoped["filters"], {"workstream": "w", "repo": None, "phase": "verify", "card_id": None})
 
-            log("verify_verdict", tenant="w", phase="verify", card_id="t_b", why="fixed", evidence={"pr_number": 2},
+            log("verify_verdict", workstream="w", phase="verify", card_id="t_b", why="fixed", evidence={"pr_number": 2},
                 result="pass")
-            self.assertTrue(trail.audit_trail_evidence(tenant="w", card_id="t_b")["clean"])
+            self.assertTrue(trail.audit_trail_evidence(workstream="w", card_id="t_b")["clean"])
 
     def test_pr_scoped_escalations_close_across_cards_only_for_the_same_pr(self):
         from factonio import trail
 
         with isolated_hermes_home():
             log = trail.log_decision
-            gate = log("pr_gate", tenant="w", phase="gate", card_id="t_verify", why="CI red",
+            gate = log("pr_gate", workstream="w", phase="gate", card_id="t_verify", why="CI red",
                        evidence={"pr_number": 26, "head_sha": "a" * 40}, result="blocked")
-            nested = log("verify_verdict", tenant="w", phase="verify", card_id="t_panel", why="bug",
+            nested = log("verify_verdict", workstream="w", phase="verify", card_id="t_panel", why="bug",
                          evidence={"gate": {"pr_number": 27}}, result="reject")
-            other_pr = log("pr_gate", tenant="w", phase="gate", card_id="t_other", why="CI red",
+            other_pr = log("pr_gate", workstream="w", phase="gate", card_id="t_other", why="CI red",
                            evidence={"pr_number": 28}, result="blocked")
-            no_pr = log("verify_verdict", tenant="w", phase="verify", card_id="t_nopr", why="bug",
+            no_pr = log("verify_verdict", workstream="w", phase="verify", card_id="t_nopr", why="bug",
                         evidence={"tests_run": 3}, result="reject")
-            cross_tenant = log("pr_gate", tenant="v", phase="gate", card_id="t_v", why="CI red",
+            cross_workstream = log("pr_gate", workstream="v", phase="gate", card_id="t_v", why="CI red",
                                evidence={"pr_number": 26}, result="blocked")
-            stale = log("pr_gate", tenant="w", phase="gate", card_id="t_stale", why="CI red",
+            stale = log("pr_gate", workstream="w", phase="gate", card_id="t_stale", why="CI red",
                         evidence={"pr_number": 29}, result="blocked")
-            wrong = log("merge_pr", tenant="w", phase="merge", card_id="t_rebase", why="merged",
+            wrong = log("merge_pr", workstream="w", phase="merge", card_id="t_rebase", why="merged",
                         evidence={"pr_number": 29}, result="merged")
-            log("merge_pr", tenant="w", phase="merge", card_id="t_rebase", why="merged",
+            log("merge_pr", workstream="w", phase="merge", card_id="t_rebase", why="merged",
                 evidence={"pr_number": 29, "head_sha": "b" * 40}, result="blocked", supersedes_id=wrong["id"])
 
-            # Later rebase/merge cards and a tenant-wide row resolve PRs 26/27 (plus a no-PR resolver).
-            log("merge_pr", tenant="w", phase="merge", card_id="t_rebase", why="merged",
+            # Later rebase/merge cards and a workstream-wide row resolve PRs 26/27 (plus a no-PR resolver).
+            log("merge_pr", workstream="w", phase="merge", card_id="t_rebase", why="merged",
                 evidence={"pr_number": 26, "head_sha": "c" * 40}, result="merged")
-            log("pr_gate", tenant="w", phase="gate", why="green", evidence={"pr_number": "27"}, result="ready")
-            log("merge_pr", tenant="w", phase="merge", card_id="t_x", why="merged", evidence={"tests_run": 3},
+            log("pr_gate", workstream="w", phase="gate", why="green", evidence={"pr_number": "27"}, result="ready")
+            log("merge_pr", workstream="w", phase="merge", card_id="t_x", why="merged", evidence={"tests_run": 3},
                 result="merged")
-            log("merge_pr", tenant="w", phase="merge", card_id="t_y", why="merged",
+            log("merge_pr", workstream="w", phase="merge", card_id="t_y", why="merged",
                 evidence={"pr_number": True}, result="merged")
 
             unclosed = self._kinds(trail.audit_trail_evidence())["unclosed_escalation"]
             self.assertNotIn(gate["id"], unclosed)
             self.assertNotIn(nested["id"], unclosed)
-            # Different PR, no PR (strict card scope), other tenant, superseded resolver: all stay open.
-            self.assertEqual(unclosed, {other_pr["id"], no_pr["id"], cross_tenant["id"], stale["id"]})
+            # Different PR, no PR (strict card scope), other workstream, superseded resolver: all stay open.
+            self.assertEqual(unclosed, {other_pr["id"], no_pr["id"], cross_workstream["id"], stale["id"]})
 
         # A resolution logged before the escalation never closes it, even for the same PR.
         with isolated_hermes_home():
-            trail.log_decision("merge_pr", tenant="w", phase="merge", card_id="t_m", why="merged",
+            trail.log_decision("merge_pr", workstream="w", phase="merge", card_id="t_m", why="merged",
                                evidence={"pr_number": 30}, result="merged")
-            late = trail.log_decision("pr_gate", tenant="w", phase="gate", card_id="t_g", why="CI red",
+            late = trail.log_decision("pr_gate", workstream="w", phase="gate", card_id="t_g", why="CI red",
                                       evidence={"pr_number": 30}, result="blocked")
             self.assertEqual(self._kinds(trail.audit_trail_evidence())["unclosed_escalation"], {late["id"]})
 
@@ -1000,22 +1000,22 @@ class TestTrailAudit(unittest.TestCase):
 
         for bad in ("²", "9" * 5000, "١٢", " 0 ", "-3"):
             with self.subTest(pr_number=bad[:8]), isolated_hermes_home():
-                esc = trail.log_decision("pr_gate", tenant="w", phase="gate", card_id="t_g", why="CI red",
+                esc = trail.log_decision("pr_gate", workstream="w", phase="gate", card_id="t_g", why="CI red",
                                          evidence={"pr_number": bad}, result="blocked")
-                trail.log_decision("merge_pr", tenant="w", phase="merge", card_id="t_m", why="merged",
+                trail.log_decision("merge_pr", workstream="w", phase="merge", card_id="t_m", why="merged",
                                    evidence={"gate": {"pr_number": bad}}, result="merged")
                 audit = trail.audit_trail_evidence()
                 self.assertTrue(audit["ok"])
                 self.assertEqual(audit["counts"]["unclosed_escalation"], 1)
                 self.assertEqual(self._kinds(audit)["unclosed_escalation"], {esc["id"]})
 
-        # A malformed resolver in an unrelated tenant must not break a scoped audit.
+        # A malformed resolver in an unrelated workstream must not break a scoped audit.
         with isolated_hermes_home():
-            trail.log_decision("merge_pr", tenant="w", phase="merge", card_id="t_m", why="merged",
+            trail.log_decision("merge_pr", workstream="w", phase="merge", card_id="t_m", why="merged",
                                evidence={"pr_number": "²"}, result="merged")
-            esc = trail.log_decision("pr_gate", tenant="other", phase="gate", card_id="t_o", why="CI red",
+            esc = trail.log_decision("pr_gate", workstream="other", phase="gate", card_id="t_o", why="CI red",
                                      evidence={"pr_number": 5}, result="blocked")
-            audit = trail.audit_trail_evidence(tenant="other")
+            audit = trail.audit_trail_evidence(workstream="other")
             self.assertTrue(audit["ok"])
             self.assertEqual(self._kinds(audit)["unclosed_escalation"], {esc["id"]})
 
@@ -1025,40 +1025,40 @@ class TestTrailAudit(unittest.TestCase):
         with isolated_hermes_home():
             log = trail.log_decision
             quiet = [
-                log("start", tenant="w", phase="define", why="Wave 4: harden gate_loosening detection",
+                log("start", workstream="w", phase="define", why="Wave 4: harden gate_loosening detection",
                     evidence={"request": "fix gate_loosening and allow_stacked_merge false positives"},
                     result="started"),
-                log("spawn_implement", tenant="w", phase="implement", card_id="t_i",
+                log("spawn_implement", workstream="w", phase="implement", card_id="t_i",
                     why="Implement gate-loosening detector", evidence={"title": "gate_loosening audit",
                                                                      "allow_stacked_merge": False},
                     result="spawned"),
-                log("spawn_design", tenant="w", phase="design", card_id="t_d", why="skip test UI",
+                log("spawn_design", workstream="w", phase="design", card_id="t_d", why="skip test UI",
                     evidence={"title": "design"}, result="spawned"),
-                log("spawn_verify", tenant="w", phase="verify", card_id="t_v", why="verify force_merge fix",
+                log("spawn_verify", workstream="w", phase="verify", card_id="t_v", why="verify force_merge fix",
                     evidence={"pr_number": 5, "skip_test": "false"}, result="spawned"),
-                log("verify_panel_consensus", tenant="w", phase="verify", card_id="t_p",
+                log("verify_panel_consensus", workstream="w", phase="verify", card_id="t_p",
                     why="Blocked: refused merge still logs allow_stacked_merge=True (gate_loosening)",
                     evidence={"pr_number": 5, "findings": ["allow_stacked_merge hint in why"]}, result="reject"),
-                log("merge_pr", tenant="w", phase="merge", card_id="t_m", why="needs allow_stacked_merge",
+                log("merge_pr", workstream="w", phase="merge", card_id="t_m", why="needs allow_stacked_merge",
                     evidence={"pr_number": 5, "error": "pass allow_stacked_merge=True"}, result="refused"),
             ]
             loud = [
-                log("spawn_implement", tenant="w", phase="implement", card_id="t_i2", why="dispatch",
+                log("spawn_implement", workstream="w", phase="implement", card_id="t_i2", why="dispatch",
                     evidence={"title": "x", "bypass_gate": True}, result="spawned"),
-                log("verify_panel_consensus", tenant="w", phase="verify", card_id="t_p2", why="reject",
+                log("verify_panel_consensus", workstream="w", phase="verify", card_id="t_p2", why="reject",
                     evidence={"pr_number": 6, "skip-gate": "yes"}, result="reject"),
-                log("merge_pr", tenant="w", phase="merge", card_id="t_m2", why="refused",
+                log("merge_pr", workstream="w", phase="merge", card_id="t_m2", why="refused",
                     evidence={"pr_number": 6, "allow_patch_continuity": True}, result="refused"),
                 # Enacting rows keep full prose + evidence scanning.
-                log("verify_panel_consensus", tenant="w", phase="verify", card_id="t_p3", why="ok to force merge",
+                log("verify_panel_consensus", workstream="w", phase="verify", card_id="t_p3", why="ok to force merge",
                     evidence={"pr_number": 7}, result="pass"),
-                log("note", tenant="w", phase="implement", card_id="t_n", why="raise timeout for CI",
+                log("note", workstream="w", phase="implement", card_id="t_n", why="raise timeout for CI",
                     evidence={"files": ["ci.yml"]}),
-                log("merge_pr", tenant="w", phase="merge", card_id="t_m3", why="continuity",
+                log("merge_pr", workstream="w", phase="merge", card_id="t_m3", why="continuity",
                     evidence={"pr_number": 8, "allow_patch_continuity": True}, result="merged"),
             ]
 
-            audit = trail.audit_trail_evidence(tenant="w")
+            audit = trail.audit_trail_evidence(workstream="w")
             flagged = {f["decision_id"]: f["tokens"] for f in audit["findings"] if f["kind"] == "gate_loosening"}
             self.assertEqual(set(flagged), {r["id"] for r in loud}, flagged)
             for row in quiet:
@@ -1074,23 +1074,23 @@ class TestTrailAudit(unittest.TestCase):
         from factonio import trail
 
         with isolated_hermes_home():
-            trail.log_decision("seed", tenant="bulk", phase="define", why="seed", evidence={"files": ["x"]})
+            trail.log_decision("seed", workstream="bulk", phase="define", why="seed", evidence={"files": ["x"]})
             path = trail.trail_db_path()
             total = trail.MAX_LIMIT + 25
             with contextlib.closing(sqlite3.connect(path)) as conn:
                 conn.executemany(
-                    "INSERT INTO decisions(id, ts, tenant, phase, decision, why, evidence_json)"
+                    "INSERT INTO decisions(id, ts, workstream, phase, decision, why, evidence_json)"
                     " VALUES (?, ?, 'bulk', 'define', 'note', '', '{}')",
                     [(f"d_bulk{i:07d}", f"2026-01-01T00:00:00.{i:06d}Z") for i in range(total)],
                 )
                 conn.commit()
             before = hashlib.sha256(path.read_bytes()).hexdigest()
-            audit = trail.audit_trail_evidence(tenant="bulk")
+            audit = trail.audit_trail_evidence(workstream="bulk")
             self.assertEqual(audit["inspected"], total + 1)
             self.assertEqual(audit["counts"]["missing_evidence"], total)
             # Opened mode=ro: the store itself is byte-identical (SQLite may add WAL sidecars only).
             self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(), before)
-            self.assertEqual(len(trail.query_decisions(tenant="bulk", limit=trail.MAX_LIMIT)), trail.MAX_LIMIT)
+            self.assertEqual(len(trail.query_decisions(workstream="bulk", limit=trail.MAX_LIMIT)), trail.MAX_LIMIT)
 
     def test_legacy_tier_pr_gate_rows_read_audit_render_and_recall_without_mutation(self):
         import copy
@@ -1110,13 +1110,13 @@ class TestTrailAudit(unittest.TestCase):
             for evidence, why, result in ((legacy_single, "Pending checks: ci", "blocked"),
                                           (legacy_stack, "next_action=human_gate", "blocked"),
                                           (legacy_ready, "All stacked PRs clear every merge gate tier", "ready")):
-                trail.log_decision("pr_gate", tenant="legacy", repo_slug="acme-sample", phase="gate",
+                trail.log_decision("pr_gate", workstream="legacy", repo_slug="acme-sample", phase="gate",
                                    why=why, evidence=evidence, result=result)
             path = trail.trail_db_path()
             before = hashlib.sha256(path.read_bytes()).hexdigest()
-            rows = trail.query_decisions(tenant="legacy")[1:]
+            rows = trail.query_decisions(workstream="legacy")[1:]
             self.assertEqual([r["evidence"] for r in rows], [legacy_stack, legacy_single], "raw provenance as stored")
-            audit = trail.audit_trail_evidence(tenant="legacy")
+            audit = trail.audit_trail_evidence(workstream="legacy")
             self.assertTrue(audit["ok"] and audit["clean"], audit["findings"])
             self.assertEqual(audit["inspected"], 3)
             self.assertIn("blocker_tier=3", trail.render_trail_text(rows))
@@ -1191,7 +1191,7 @@ class TestTrailAudit(unittest.TestCase):
             self.assertIn("**Clean:** no findings", md)
             self.assertIn("| gate_loosening | 0 |", md)
 
-            row = trail.log_decision("force-merge | now", tenant="w", phase="merge", card_id="t_m", why="")
+            row = trail.log_decision("force-merge | now", workstream="w", phase="merge", card_id="t_m", why="")
             audit = trail.audit_trail_evidence()
             text = trail.render_trail_audit_text(audit)
             self.assertIn("ATTENTION - 3 finding(s)", text)
@@ -1210,11 +1210,11 @@ class TestTrailAudit(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertIn("Trail audit: CLEAN", out)
 
-            trail.log_decision("spawn_verify", tenant="good", phase="verify", card_id="t_ok", why="PR opened",
+            trail.log_decision("spawn_verify", workstream="good", phase="verify", card_id="t_ok", why="PR opened",
                                evidence={"pr_number": 3}, result="spawned")
-            bad = trail.log_decision("verify_verdict", tenant="bad", phase="verify", card_id="t_bad",
+            bad = trail.log_decision("verify_verdict", workstream="bad", phase="verify", card_id="t_bad",
                                      why="", evidence={}, result="reject")
-            code, out = run("trail", "--audit", "--tenant", "good")
+            code, out = run("trail", "--audit", "--workstream", "good")
             self.assertEqual(code, 0, out)
 
             code, out = run("trail", "--audit")
@@ -1234,7 +1234,7 @@ class TestTrailAudit(unittest.TestCase):
                     {"missing_evidence": 1, "weak_evidence": 1, "unclosed_escalation": 1, "gate_loosening": 0},
                 )
 
-            code, out = run("trail", "--audit", "--markdown", "--tenant", "bad")
+            code, out = run("trail", "--audit", "--markdown", "--workstream", "bad")
             self.assertEqual(code, 1)
             self.assertTrue(out.startswith("## Trail Audit"))
             self.assertIn("`unclosed_escalation`", out)
@@ -1409,7 +1409,7 @@ def _trail_api(name: str):
     return TestClient(app)
 
 
-_LEGACY_FILTERS = {"tenant": None, "repo": None, "phase": None, "card_id": None, "limit": 100}
+_LEGACY_FILTERS = {"workstream": None, "repo": None, "phase": None, "card_id": None, "limit": 100}
 
 
 class TestTrailSignalFilters(unittest.TestCase):
@@ -1419,24 +1419,24 @@ class TestTrailSignalFilters(unittest.TestCase):
         from factonio import trail
 
         rows: dict[str, dict[str, Any]] = {}
-        rows["tick1"] = trail.log_decision("pr_gate", tenant="w", phase="gate", why="CI pending",
+        rows["tick1"] = trail.log_decision("pr_gate", workstream="w", phase="gate", why="CI pending",
                                            evidence={"pr_number": 7}, result="pending")
-        rows["tick2"] = trail.log_decision("bootstrap_verify", tenant="w", phase="harness", why="harness ok",
+        rows["tick2"] = trail.log_decision("bootstrap_verify", workstream="w", phase="harness", why="harness ok",
                                            evidence={"files": 2}, result="clean")
-        rows["human_gate"] = trail.log_decision("pr_gate", tenant="w", phase="gate", actor="human",
+        rows["human_gate"] = trail.log_decision("pr_gate", workstream="w", phase="gate", actor="human",
                                                 why="Manual gate check", evidence={"pr_number": 7}, result="ready")
-        rows["gate_err"] = trail.log_decision("pr_gate", tenant="w", phase="gate", why="gh failed",
+        rows["gate_err"] = trail.log_decision("pr_gate", workstream="w", phase="gate", why="gh failed",
                                               evidence={"pr_number": 7}, result="error")
-        rows["spawn"] = trail.log_decision("spawn_verify", tenant="w", phase="verify", card_id="t_v1",
+        rows["spawn"] = trail.log_decision("spawn_verify", workstream="w", phase="verify", card_id="t_v1",
                                            why="Spawn Webhook Retry checks", evidence={"pr_number": 7})
-        rows["orig"] = trail.log_decision("merge_strategy", tenant="w", phase="merge", why="squash",
+        rows["orig"] = trail.log_decision("merge_strategy", workstream="w", phase="merge", why="squash",
                                           evidence={"pr_number": 7})
-        rows["fix"] = trail.log_decision("merge_strategy", tenant="w", phase="merge", why="rebase instead",
+        rows["fix"] = trail.log_decision("merge_strategy", workstream="w", phase="merge", why="rebase instead",
                                          evidence={"pr_number": 7}, supersedes_id=rows["orig"]["id"])
-        rows["escape"] = trail.log_decision("escape", tenant="w", phase="escape", why="bug escaped",
+        rows["escape"] = trail.log_decision("escape", workstream="w", phase="escape", why="bug escaped",
                                             evidence={"pr_number": 7})
-        rows["blank"] = trail.log_decision("note", tenant="w", phase="define", why="", evidence={})
-        rows["secret"] = trail.log_decision("arena_synthesis", tenant="w", phase="define", why="read holdout/scenario-9.md",
+        rows["blank"] = trail.log_decision("note", workstream="w", phase="define", why="", evidence={})
+        rows["secret"] = trail.log_decision("arena_synthesis", workstream="w", phase="define", why="read holdout/scenario-9.md",
                                             evidence={"winner": "c1"})
         return rows
 
@@ -1497,7 +1497,7 @@ class TestTrailSignalFilters(unittest.TestCase):
 
         with isolated_hermes_home():
             rows = self._seed()
-            pct = trail.log_decision("note", tenant="w", phase="define", why="coverage at 100% now", evidence={"k": "v"})
+            pct = trail.log_decision("note", workstream="w", phase="define", why="coverage at 100% now", evidence={"k": "v"})
             client = _trail_api("factonio_test_trail_filters_q")
             base = "/api/plugins/factonio/trail"
 
@@ -1528,14 +1528,14 @@ class TestTrailSignalFilters(unittest.TestCase):
         from factonio import trail
 
         with isolated_hermes_home():
-            escape = trail.log_decision("escape", tenant="w", phase="escape", card_id="t_e", why="bug escaped",
+            escape = trail.log_decision("escape", workstream="w", phase="escape", card_id="t_e", why="bug escaped",
                                         evidence={"pr_number": 3}, result="escalated")
-            weak = trail.log_decision("verify_verdict", tenant="w", phase="verify", card_id="t_v", why="looked fine",
+            weak = trail.log_decision("verify_verdict", workstream="w", phase="verify", card_id="t_v", why="looked fine",
                                       evidence={"note": "eyeballed"}, result="pass")
-            blocked = trail.log_decision("spawn_implement", tenant="w", phase="implement", card_id="t_b",
+            blocked = trail.log_decision("spawn_implement", workstream="w", phase="implement", card_id="t_b",
                                          why="needs creds", evidence={"pr_number": 4}, result="blocked")
             for i in range(60):
-                trail.log_decision("pr_gate", tenant="w", phase="gate", why=f"CI pending {i}",
+                trail.log_decision("pr_gate", workstream="w", phase="gate", why=f"CI pending {i}",
                                    evidence={"pr_number": 7, "poll": i}, result="blocked")
             client = _trail_api("factonio_test_trail_attention_drown")
             body = client.get("/api/plugins/factonio/trail?signal=attention&limit=50").json()
@@ -1550,11 +1550,11 @@ class TestTrailSignalFilters(unittest.TestCase):
         from factonio import trail
 
         with isolated_hermes_home():
-            upper = trail.log_decision("note", tenant="w", phase="define", why="CAF\u00c9 opened", evidence={"k": 1})
-            cafe = trail.log_decision("note", tenant="w", phase="define", why="x", evidence={"note": "caf\u00e9"})
-            quoted = trail.log_decision("note", tenant="w", phase="define", why="y",
+            upper = trail.log_decision("note", workstream="w", phase="define", why="CAF\u00c9 opened", evidence={"k": 1})
+            cafe = trail.log_decision("note", workstream="w", phase="define", why="x", evidence={"note": "caf\u00e9"})
+            quoted = trail.log_decision("note", workstream="w", phase="define", why="y",
                                         evidence={"note": 'alpha"beta', "path": "a\\b", "nested": [{"Stra\u00dfe": True}]})
-            trail.log_decision("note", tenant="w", phase="define", why="z", evidence={"holdout_note": "zebra-secret",
+            trail.log_decision("note", workstream="w", phase="define", why="z", evidence={"holdout_note": "zebra-secret",
                                                                                      "x": "see holdout/s.md quokka"})
             client = _trail_api("factonio_test_trail_unicode_q")
 
@@ -1577,7 +1577,7 @@ class TestTrailSignalFilters(unittest.TestCase):
         from factonio import trail
 
         with isolated_hermes_home():
-            row = trail.log_decision("note", tenant="w", phase="eval", why="score", evidence={"score": float("nan"),
+            row = trail.log_decision("note", workstream="w", phase="eval", why="score", evidence={"score": float("nan"),
                                                                                               "hi": float("inf")})
             client = _trail_api("factonio_test_trail_filters_nan")
             r = client.get("/api/plugins/factonio/trail")
@@ -1597,13 +1597,13 @@ class TestTrailAuditApi(unittest.TestCase):
             self.assertEqual(empty.status_code, 200, empty.text)
             self.assertEqual((empty.json()["clean"], empty.json()["inspected"]), (True, 0))
             self.assertFalse(trail.trail_db_path().exists())
-            bad = trail.log_decision("merge_pr", tenant="w", phase="merge", why="holdout/s1.md said ok",
+            bad = trail.log_decision("merge_pr", workstream="w", phase="merge", why="holdout/s1.md said ok",
                                      evidence={"holdout_files": 3}, result="merged")
-            trail.log_decision("note", tenant="other", phase="define", why="", evidence={})
-            r = client.get(base, params={"tenant": "w"})
+            trail.log_decision("note", workstream="other", phase="define", why="", evidence={})
+            r = client.get(base, params={"workstream": "w"})
             self.assertEqual(r.status_code, 200, r.text)
             body = r.json()
-            self.assertEqual(body["filters"], {"tenant": "w", "repo": None, "phase": None, "card_id": None})
+            self.assertEqual(body["filters"], {"workstream": "w", "repo": None, "phase": None, "card_id": None})
             self.assertFalse(body["clean"])
             self.assertEqual({f["decision_id"] for f in body["findings"]}, {bad["id"]})
             self.assertNotIn("holdout", r.text.lower())
@@ -1648,8 +1648,8 @@ class TestHumanDecisionsApi(unittest.TestCase):
                 {**self.OK, "why": {"a": 1}},
                 {**self.OK, "phase": "verify-diff"},
                 {**self.OK, "phase": "DESIGN"},
-                {**self.OK, "tenant": "../x"},
-                {**self.OK, "tenant": 5},
+                {**self.OK, "workstream": "../x"},
+                {**self.OK, "workstream": 5},
                 {**self.OK, "repo": False},
                 {**self.OK, "card_id": "t\x00x"},
                 {**self.OK, "evidence": ["a"]},
@@ -1671,12 +1671,12 @@ class TestHumanDecisionsApi(unittest.TestCase):
 
         with isolated_hermes_home():
             client = _trail_api("factonio_test_human_decisions_ok")
-            first = client.post(self.URL, json={**self.OK, "tenant": "ws-1", "card_id": "t_d1", "result": "approved",
+            first = client.post(self.URL, json={**self.OK, "workstream": "ws-1", "card_id": "t_d1", "result": "approved",
                                                 "evidence": {"design_dir": "runs/ws-1/design", "previews": 2}})
             self.assertEqual(first.status_code, 201, first.text)
             row = first.json()["decision"]
             self.assertTrue(first.json()["ok"])
-            self.assertEqual((row["actor"], row["decision"], row["phase"], row["tenant"], row["result"]),
+            self.assertEqual((row["actor"], row["decision"], row["phase"], row["workstream"], row["result"]),
                              ("human", "approve_design", "design", "ws-1", "approved"))
             fix = client.post(self.URL, json={"decision": "request_revision", "phase": "design", "confirmed": True,
                                               "why": "Contrast too low\nsee holdout/a.md", "supersedes_id": row["id"],

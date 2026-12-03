@@ -287,6 +287,17 @@ class TestSingleSources(unittest.TestCase):
         offenders = [m for m in MODULES if m != "git_cli" and raw_argv.search(_source(m))]
         self.assertEqual(offenders, [], "git/gh argv must be built by git_cli")
 
+    def test_hermes_tenant_contract_confined_to_store_kanban(self):
+        # Hermes still spells a card's Workstream `tenant` (`HERMES_TENANT`, `create_task(..., tenant=...)`);
+        # `store_kanban.py` is the only module that translates it.
+        env_readers = sorted(m for m in MODULES if "HERMES_TENANT" in _source(m))
+        self.assertEqual(env_readers, ["store_kanban"])
+        tenant_kwargs = sorted({
+            m for m in MODULES for node in ast.walk(ast.parse(_source(m)))
+            if isinstance(node, ast.Call) and any(k.arg == "tenant" for k in node.keywords)
+        })
+        self.assertEqual(tenant_kwargs, ["store_kanban"])
+
 
 # Hermes core hygiene: production code uses only public Hermes APIs (`ctx.llm`, public `hermes_cli` functions) and
 # never writes `kanban.db` with raw DML (Hermes's `kanban_db` owns every Kanban state transition).

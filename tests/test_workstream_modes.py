@@ -194,7 +194,7 @@ class TestStartWorkstreamModes(unittest.TestCase):
             self.assertEqual(res["phase"], "define")
             self.assertEqual(res["skill"], "factonio:define")
             self.assertTrue(res["read_only"])
-            self.assertEqual(res["report_path"], str(investigation_report_path(res["tenant"])))
+            self.assertEqual(res["report_path"], str(investigation_report_path(res["workstream"])))
             self.assertTrue(res["report_path"].endswith("investigation.md"))
             self.assertEqual(res["completion_contract"], "local-only")
 
@@ -230,7 +230,7 @@ class TestStartWorkstreamModes(unittest.TestCase):
         with isolated_hermes_home() as home:
             _register(home)
             res = start_workstream("acme/sample", "Root-cause flaky CI", mode="investigate", issue_number=13)
-            rows = trail.query_decisions(tenant=res["tenant"])
+            rows = trail.query_decisions(workstream=res["workstream"])
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0]["decision"], "start_workstream")
             self.assertEqual(rows[0]["phase"], "define")
@@ -339,7 +339,7 @@ class TestStartCli(unittest.TestCase):
                 self.assertEqual(code, 0, err)
                 res = json.loads(out)
                 self.assertEqual(res["mode"], kind)
-                self.assertEqual(res["tenant"], f"acme-sample-i{100 + n}")
+                self.assertEqual(res["workstream"], f"acme-sample-i{100 + n}")
                 self.assertEqual(res["read_only"], kind == "investigate")
                 self.assertEqual(res["phase"], "build" if kind == "quick" else "define")
             self.assertEqual(_task_count(), len(WORKSTREAM_MODES))
@@ -448,7 +448,7 @@ def _snapshot(*cards: tuple[dict, list]) -> tuple[list, dict]:
 
 
 class TestDefinePlannedUnits(unittest.TestCase):
-    """`workstreams[tenant].planned_units`: latest done canonical Define run, fail closed to ``None``."""
+    """`workstreams[workstream].planned_units`: latest done canonical Define run, fail closed to ``None``."""
 
     def _planned(self, *cards: tuple[dict, list], mode: Any = "feature") -> Any:
         from factonio.metrics.cards import _define_planned_units
@@ -497,25 +497,25 @@ class TestDefinePlannedUnits(unittest.TestCase):
         with isolated_hermes_home() as home:
             db = home / "kanban.db"
             with connect_closing(db_path=db) as conn:
-                for i, (tid, tenant, meta) in enumerate((("t_a", "ws-a", {"planned_units": 3}),
+                for i, (tid, workstream, meta) in enumerate((("t_a", "ws-a", {"planned_units": 3}),
                                                          ("t_b", "ws-b", {"planned_units": True}))):
                     conn.execute("INSERT INTO tasks (id, title, assignee, status, tenant, skills, created_at)"
                                  " VALUES (?, ?, 'factonio', 'done', ?, '[\"factonio:define\"]', ?)",
-                                 (tid, f"[define] {tid}", tenant, 1000 + i))
+                                 (tid, f"[define] {tid}", workstream, 1000 + i))
                     conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, outcome, metadata)"
                                  " VALUES (?, 'factonio', 'completed', ?, 'completed', ?)",
                                  (tid, 1000 + i, json.dumps(meta)))
                 conn.commit()
             before = db.read_bytes()
-            first = metrics.thread_cards(db, tenant="ws-a")["workstreams"]["ws-a"]["planned_units"]
+            first = metrics.thread_cards(db, workstream="ws-a")["workstreams"]["ws-a"]["planned_units"]
             self.assertEqual(first, 3)
             client = _client(_load_plugin_api("factonio_planned_units_api"))
-            for tenant, want in (("ws-a", 3), ("ws-b", None), ("ws-missing", None)):
-                body = client.get(f"/api/plugins/factonio/cards?tenant={tenant}").json()
-                self.assertIs(type(body["workstreams"][tenant]["planned_units"]), type(want), tenant)
-                self.assertEqual(body["workstreams"][tenant]["planned_units"], want, tenant)
+            for workstream, want in (("ws-a", 3), ("ws-b", None), ("ws-missing", None)):
+                body = client.get(f"/api/plugins/factonio/cards?workstream={workstream}").json()
+                self.assertIs(type(body["workstreams"][workstream]["planned_units"]), type(want), workstream)
+                self.assertEqual(body["workstreams"][workstream]["planned_units"], want, workstream)
             self.assertEqual(db.read_bytes(), before)
-            self.assertIsNone(metrics.thread_cards(home / "absent.db", tenant="ws-a")["workstreams"]["ws-a"]
+            self.assertIsNone(metrics.thread_cards(home / "absent.db", workstream="ws-a")["workstreams"]["ws-a"]
                               ["planned_units"])
 
     @unittest.skipIf(os.geteuid() == 0, "root reads mode-000 files")
@@ -539,9 +539,9 @@ class TestDefinePlannedUnits(unittest.TestCase):
             self.addCleanup(lambda: db.exists() and db.chmod(0o600))
             with self.assertRaises(PermissionError):
                 db.read_bytes()
-            result = metrics.thread_cards(db, tenant="ws-a")
+            result = metrics.thread_cards(db, workstream="ws-a")
             self.assertEqual((result["cards"], result["workstreams"]["ws-a"]["planned_units"]), ([], None))
-            response = client.get("/api/plugins/factonio/cards?tenant=ws-a")
+            response = client.get("/api/plugins/factonio/cards?workstream=ws-a")
             self.assertEqual(response.status_code, 200)
             self.assertEqual(response.json()["cards"], [])
             self.assertIsNone(response.json()["workstreams"]["ws-a"]["planned_units"])

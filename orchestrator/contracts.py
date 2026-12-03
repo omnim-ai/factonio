@@ -262,10 +262,10 @@ def validate_explicit_repro_file(raw_path: str) -> str:
     return raw_path
 
 
-def discover_repro_files(tenant: str) -> tuple[Optional[Path], list[str]]:
+def discover_repro_files(workstream: str) -> tuple[Optional[Path], list[str]]:
     """Read-only: ``(repro dir, sorted direct regular non-symlink files)``; ``(None, [])`` on anything unsafe."""
     try:
-        repro_dir = repro_dir_path(tenant)
+        repro_dir = repro_dir_path(workstream)
         unsafe = repro_dir.parent.is_symlink() or repro_dir.is_symlink() or not contract_token(str(repro_dir))
         if unsafe or not repro_dir.is_dir():
             return None, []
@@ -301,7 +301,7 @@ def render_impl_repro_section(repro_dir: Optional[str], files: list[str], repro_
     return "" if contains_holdout_reference(rendered) else rendered
 
 
-def format_impl_repro_section(tenant: str, repro_test_path: Optional[str]) -> tuple[str, str, Optional[str]]:
+def format_impl_repro_section(workstream: str, repro_test_path: Optional[str]) -> tuple[str, str, Optional[str]]:
     """Thin shell: ``(section block, barrier note, repro dir)`` for an Implementation card.
 
     An explicit invalid ``repro_test_path`` raises ``ValueError`` (before any card exists); discovery
@@ -310,7 +310,7 @@ def format_impl_repro_section(tenant: str, repro_test_path: Optional[str]) -> tu
     explicit = validate_repro_test_path(repro_test_path)
     if explicit is not None:
         explicit = validate_explicit_repro_file(explicit)
-    repro_dir, files = discover_repro_files(tenant)
+    repro_dir, files = discover_repro_files(workstream)
     dir_ref = str(repro_dir) if repro_dir else None
     section = render_impl_repro_section(dir_ref, files, explicit)
     if not section:

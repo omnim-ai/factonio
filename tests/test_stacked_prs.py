@@ -406,7 +406,7 @@ class TestRestack(unittest.TestCase):
             before, tmp_before = _checkout_state(fx.local), _restack_dirs()
             gh = _child_gh(fx)
             with mock.patch("factonio.repos._run_gh", gh):
-                res = restack_pr("acme/sample", 7, parent_pr=5, tenant="acme-sample-t1", card_id="t_orch")
+                res = restack_pr("acme/sample", 7, parent_pr=5, workstream="acme-sample-t1", card_id="t_orch")
 
             self.assertTrue(res["ok"], res)
             self.assertEqual((res["rebase_mode"], res["old_base_commit"], res["old_base_source"]), ("onto", fx.parent_tip, "parent_pr #5"))
@@ -423,7 +423,7 @@ class TestRestack(unittest.TestCase):
             self._assert_clean(fx, before, tmp_before)
 
             row = _trail_rows("restack_pr")[0]
-            self.assertEqual((row["result"], row["phase"], row["tenant"], row["card_id"]), ("continuous", "gate", "acme-sample-t1", "t_orch"))
+            self.assertEqual((row["result"], row["phase"], row["workstream"], row["card_id"]), ("continuous", "gate", "acme-sample-t1", "t_orch"))
             self.assertEqual(row["evidence"]["after_patch_id"], res["after_patch_id"])
             generated = {"generated_conflict_files": [], "generated_only_conflict": False,
                          "generated_overlapping_files": [], "generated_overlap_checked": True, "generated_rebuilt": False}
@@ -649,20 +649,20 @@ class TestRestackCliAndTools(unittest.TestCase):
         handler = ctx.tools["factonio_restack_pr"]["handler"]
         with mock.patch("factonio.agent_tools.restack_pr", return_value={"ok": True, "pr_number": 7}) as one, \
                 mock.patch("factonio.agent_tools.restack_stack", return_value={"ok": True, "results": []}) as many:
-            self.assertTrue(json.loads(handler({"repo": "acme/sample", "pr_number": 7, "dry_run": True, "tenant": "t1"}))["ok"])
+            self.assertTrue(json.loads(handler({"repo": "acme/sample", "pr_number": 7, "dry_run": True, "workstream": "t1"}))["ok"])
             self.assertTrue(json.loads(handler({"repo": "acme/sample", "parent_pr": 5}))["ok"])
         self.assertEqual(one.call_args.args, ("acme/sample", 7))
-        self.assertEqual((one.call_args.kwargs["dry_run"], one.call_args.kwargs["tenant"]), (True, "t1"))
+        self.assertEqual((one.call_args.kwargs["dry_run"], one.call_args.kwargs["workstream"]), (True, "t1"))
         self.assertEqual(many.call_args.kwargs["parent_pr"], 5)
 
         with isolated_hermes_home() as home, _git_env():
             fx = StackFixture(home)
             _register(fx.local)
             spawn = ctx.tools["factonio_spawn_build"]["handler"]
-            bad = json.loads(spawn({"repo": "acme/sample", "tenant": "t", "title": "x", "body": "y", "stack_parent_pr": -1}))
+            bad = json.loads(spawn({"repo": "acme/sample", "workstream": "t", "title": "x", "body": "y", "stack_parent_pr": -1}))
             self.assertFalse(bad["ok"])
             good = json.loads(spawn({
-                "repo": "acme/sample", "tenant": "t", "title": "x", "body": "y",
+                "repo": "acme/sample", "workstream": "t", "title": "x", "body": "y",
                 "base_branch": "feat/parent", "stack_parent_pr": 5,
             }))
             self.assertEqual((good["is_stacked"], good["branch_seeded"], good["stack_parent_pr"]), (True, True, 5))

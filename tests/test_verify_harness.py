@@ -370,7 +370,7 @@ class TestBootstrap(unittest.TestCase):
             self.assertFalse((repo / ".factonio").exists())
             self.assertIn("## Launch", dry["verify_md_content"])
 
-            res = harness.bootstrap_verify_harness(str(repo), hooks=hooks, tenant="t-h", card_id="t_card")
+            res = harness.bootstrap_verify_harness(str(repo), hooks=hooks, workstream="t-h", card_id="t_card")
             self.assertTrue(res["written"])
             md = (repo / ".factonio" / "verify.md").read_text(encoding="utf-8")
             for section in ("Launch", "Doctor", "Drive", "Evidence", "Cleanup", "Feature Map", "Hooks"):
@@ -392,7 +392,7 @@ class TestBootstrap(unittest.TestCase):
             rows = query_decisions(phase="harness")
             self.assertEqual(len(rows), 1)
             self.assertEqual(
-                (rows[0]["decision"], rows[0]["result"], rows[0]["tenant"], rows[0]["card_id"]),
+                (rows[0]["decision"], rows[0]["result"], rows[0]["workstream"], rows[0]["card_id"]),
                 ("bootstrap_verify", "written", "t-h", "t_card"),
             )
 
@@ -1425,9 +1425,9 @@ class TestVerificationHarnessInjection(unittest.TestCase):
         with isolated_hermes_home() as home:
             repo = _make_repo(home)
             add_repo("acme/svc", local_path=str(repo), clone=False, inspect_remote=False)
-            tenant = "acme-svc-h1"
+            workstream = "acme-svc-h1"
 
-            plain = spawn_verification_pair("acme/svc", tenant, pr_number=1, session_id="s")
+            plain = spawn_verification_pair("acme/svc", workstream, pr_number=1, session_id="s")
             self.assertEqual((plain["harness_present"], plain["harness_path"]), (False, None))
             self.assertEqual(_format_harness_section(repo), "")
             with connect_closing() as conn:
@@ -1438,7 +1438,7 @@ class TestVerificationHarnessInjection(unittest.TestCase):
             bootstrap_verify_harness("acme/svc", hooks=[
                 {"name": "pixels", "kind": "visual_diff", "command": "true", "optional": True},
             ])
-            ver = spawn_verification_pair("acme/svc", tenant, pr_number=2, session_id="s")
+            ver = spawn_verification_pair("acme/svc", workstream, pr_number=2, session_id="s")
             self.assertTrue(ver["harness_present"])
             self.assertEqual(ver["harness_path"], str(repo / ".factonio" / "verify.md"))
             with connect_closing() as conn:
@@ -1546,7 +1546,7 @@ class TestImplementationVerificationContract(unittest.TestCase):
         with isolated_hermes_home() as home:
             self._formal_repo(home)
             impl = spawn_build_card("acme/svc", "acme-svc-c2", "Unit", "Do it.", session_id="s")
-            rows = [r for r in query_decisions(tenant="acme-svc-c2") if r["decision"] == "spawn_build"]
+            rows = [r for r in query_decisions(workstream="acme-svc-c2") if r["decision"] == "spawn_build"]
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0]["card_id"], impl["task_id"])
             self.assertIs(rows[0]["evidence"]["harness_present"], True)

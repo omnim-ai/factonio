@@ -897,7 +897,7 @@ _TOOL_SCRIPT_RE = re.compile(r"tools/[\w.-]+\.py")
 
 def _bb_holdout_script(path: str) -> bool:
     """A normalized file path strictly inside the hidden verification directory: `holdout/<subpath>` or
-    `/runs/<tenant>/holdout/<subpath>`, with no backslash, `..` segment, leading `~`, `@` or wildcard."""
+    `/runs/<workstream>/holdout/<subpath>`, with no backslash, `..` segment, leading `~`, `@` or wildcard."""
     if not path or any(c in path for c in "\\@*?[") or path.startswith("~") or ".." in path.split("/"):
         return False
     norm = _norm_path(path)
@@ -1810,7 +1810,7 @@ def evaluate_blind_ab(
     strict_vendor: bool = False,
     judge_fn: Optional[Callable[[dict[str, Any]], Any]] = None,
     record_trail: bool = False,
-    tenant: Optional[str] = None,
+    workstream: Optional[str] = None,
     repo: Optional[str] = None,
     judge_provider: Optional[str] = None,
     dry_run: bool = False,
@@ -1905,7 +1905,7 @@ def evaluate_blind_ab(
 
         row = record_transition(
             "skill_eval",
-            tenant=tenant,
+            workstream=workstream,
             repo_slug=repo,
             phase="eval",
             actor="eval",

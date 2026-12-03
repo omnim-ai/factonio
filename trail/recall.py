@@ -15,7 +15,7 @@ from typing import Any, Iterable, Mapping, Optional, Union
 from ..validators import normalize_repo
 from ..vocabulary import RECALL_CATEGORIES, has_holdout_reference, redact_holdout_text
 from .audit import phase_family
-from .store import facade, resolve_db_path, resolve_repo_slug, row_to_dict
+from .store import facade, resolve_db_path, resolve_repo_slug, row_to_dict, row_workstream, workstream_column
 
 RECALL_DEFAULT_LIMIT = 12
 RECALL_MAX_LIMIT = 100
@@ -71,7 +71,7 @@ def _recall_brief(row: Union[Mapping[str, Any], sqlite3.Row]) -> dict[str, Any]:
     return {
         "id": _recall_clip(row["id"], 80),
         "ts": _recall_clip(row["ts"], 40),
-        "tenant": _recall_clip(row["tenant"], 120),
+        "workstream": _recall_clip(row_workstream(row), 120),
         "phase": _recall_clip(row["phase"], 60),
         "card_id": _recall_clip(row["card_id"], 80),
         "decision": _recall_clip(row["decision"]),
@@ -135,23 +135,24 @@ def _recall_stat_problem(path: Path) -> Optional[str]:
     return None
 
 
-def _recall_where(repo_keys: set[str], excluded: str) -> tuple[str, list[Any]]:
+def _recall_where(repo_keys: set[str], excluded: str, workstream_col: str) -> tuple[str, list[Any]]:
     where: list[str] = []
     params: list[Any] = []
     if repo_keys:
         where.append(f"lower(repo_slug) IN ({', '.join('?' * len(repo_keys))})")
         params.extend(sorted(repo_keys))
     if excluded:
-        where.append("tenant != ?")
+        where.append(f"{workstream_col} != ?")
         params.append(excluded)
     return (" WHERE " + " AND ".join(where)) if where else "", params
 
 
 def _recall_fetch(
-    seams: ModuleType, path: Path, where_sql: str, params: list[Any]
+    seams: ModuleType, path: Path, repo_keys: set[str], excluded: str
 ) -> tuple[list[sqlite3.Row], list[sqlite3.Row]]:
     with closing(seams._open_trail_ro(path)) as conn:
         conn.execute(f"PRAGMA busy_timeout={seams._BUSY_TIMEOUT_MS}")
+        where_sql, params = _recall_where(repo_keys, excluded, workstream_column(conn, "decisions"))
         rows = conn.execute(
             f"SELECT rowid AS _seq, * FROM decisions{where_sql} ORDER BY ts DESC, rowid DESC LIMIT ?",
             [*params, _RECALL_SCAN_ROWS],
@@ -164,7 +165,7 @@ def _recall_fetch(
 
 
 def _recall_in_scope(r: sqlite3.Row, excluded: str, repo_keys: set[str]) -> bool:
-    if excluded and str(r["tenant"] or "") == excluded:
+    if excluded and str(row_workstream(r) or "") == excluded:
         return False
     return not repo_keys or str(r["repo_slug"] or "").strip().lower() in repo_keys
 
@@ -250,10 +251,9 @@ def _load_recall_rows(
     if problem is not None:
         return _unreadable(problem)
 
-    where_sql, params = _recall_where(repo_keys, excluded)
     seams = facade()
     try:
-        return _recall_fetch(seams, path, where_sql, params)
+        return _recall_fetch(seams, path, repo_keys, excluded)
     except (sqlite3.Error, OSError) as exc:
         return _unreadable(str(exc))
 
@@ -275,7 +275,7 @@ def _recall_item(
         "matched_terms": _recall_scrub(hits),
         "correction": corrections[0] if corrections else None,
         "corrections": corrections,
-        # Superseded, but every current correction lies outside this recall's repo/tenant scope.
+        # Superseded, but every current correction lies outside this recall's repo/workstream scope.
         "correction_out_of_scope": is_superseded and not corrections,
     }
 
@@ -314,7 +314,7 @@ def recall_decisions(
     *,
     repo: Union[str, Iterable[str], None] = None,
     query: Optional[str] = None,
-    exclude_tenant: Optional[str] = None,
+    exclude_workstream: Optional[str] = None,
     limit: Any = RECALL_DEFAULT_LIMIT,
     db_path: Optional[Path] = None,
 ) -> dict[str, Any]:
@@ -322,7 +322,7 @@ def recall_decisions(
 
     Strictly read-only: an absent `trail.db` yields an empty ``ok`` result and is never created or
     migrated; a path that is not a readable regular SQLite store fails closed with ``ok=False,
-    items=[]`` and an ``error``. Rows from ``exclude_tenant`` (the workstream being started) are
+    items=[]`` and an ``error``. Rows from ``exclude_workstream`` (the workstream being started) are
     skipped. Each row lands in at most one category, checked in this order:
 
     - ``superseded``: a corrected dead end, carrying its latest superseding ``correction``.
@@ -337,7 +337,7 @@ def recall_decisions(
     corrections newest first (``correction`` is the newest); intermediate links are never presented
     as current. ``repo`` is one identifier or several aliases of the same repository; ``owner/repo``
     and its registered (or derived) slug match each other, case-insensitively, while distinct
-    repositories stay isolated. Only rows inside the requested ``repo`` and outside ``exclude_tenant`` are ever
+    repositories stay isolated. Only rows inside the requested ``repo`` and outside ``exclude_workstream`` are ever
     emitted, inline corrections included; when every current correction is out of scope the item
     carries ``correction_out_of_scope: true`` and no correction content. Every emitted string is
     single-lined, clipped, and any ``holdout`` reference is redacted. Returns
@@ -345,13 +345,13 @@ def recall_decisions(
     """
     cap = _recall_cap(limit)
     terms = _recall_terms(query)
-    excluded = str(exclude_tenant or "").strip()
+    excluded = str(exclude_workstream or "").strip()
     repo_inputs = _recall_repo_inputs(repo)
     repo_keys = _recall_repo_keys(repo_inputs)
     filters = {
         "repo": (repo_inputs[0] if len(repo_inputs) == 1 else repo_inputs) or None,
         "query": query or None,
-        "exclude_tenant": excluded or None,
+        "exclude_workstream": excluded or None,
         "limit": cap,
     }
     path = resolve_db_path(db_path)

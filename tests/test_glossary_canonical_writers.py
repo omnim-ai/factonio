@@ -52,10 +52,10 @@ def _task(task_id: str) -> dict[str, Any]:
     return {**dict(row), "skills": json.loads(row["skills"] or "[]")}
 
 
-def _rows(tenant: str, decision: str) -> list[dict[str, Any]]:
+def _rows(workstream: str, decision: str) -> list[dict[str, Any]]:
     from factonio.trail import query_decisions
 
-    return [r for r in query_decisions(tenant=tenant, limit=500) if r["decision"] == decision]
+    return [r for r in query_decisions(workstream=workstream, limit=500) if r["decision"] == decision]
 
 
 def _complete(task_id: str, **meta: Any) -> None:
@@ -88,7 +88,7 @@ class TestCanonicalCardWriters(unittest.TestCase):
             self.assertIn("- Max retries: `3`\n", task["body"])
             self.assertIn("preloaded `factonio:build` skill", task["body"])
             self.assertNotIn("factonio:implement", task["body"])
-            [row] = _rows(res["tenant"], "start_workstream")
+            [row] = _rows(res["workstream"], "start_workstream")
             self.assertEqual((row["phase"], row["evidence"]["skill"]), ("build", "factonio:build"))
 
     def test_define_cards_keep_the_mode_stamp_parser(self):
@@ -106,7 +106,7 @@ class TestCanonicalCardWriters(unittest.TestCase):
                     self.assertTrue(task["body"].startswith(f"## Factonio Define Card ({label})\n"))
                     self.assertIn(f"- Workstream Mode: `{kind}`\n- Mode: `{kind}`\n", task["body"])
                     self.assertEqual(parse_workstream_mode(task)["mode"], kind)
-                    [row] = _rows(res["tenant"], "start_workstream")
+                    [row] = _rows(res["workstream"], "start_workstream")
                     self.assertEqual(row["phase"], "define")
                     if kind != "investigate":
                         self.assertIn(f"- Specification output path: `{res['spec_path']}`\n", task["body"])
@@ -133,7 +133,7 @@ class TestCanonicalCardWriters(unittest.TestCase):
             design = spawn_design_card("acme/svc", "acme-svc-ws", provider="hermes")
             body = _task(design["task_id"])["body"]
             self.assertTrue(body.startswith("## Factonio Design Card\n- Repository: `acme/svc` ("))
-            self.assertIn("- Workstream tenant: `acme-svc-ws`\n- Specification: `", body)
+            self.assertIn("- Workstream: `acme-svc-ws`\n- Specification: `", body)
 
     def test_standard_pair_titles_headers_and_dual_keys(self):
         from factonio.orchestrator import spawn_verification_pair
@@ -197,7 +197,7 @@ class TestCanonicalCardWriters(unittest.TestCase):
                                  f"[verify:behavior] acme/svc#7 [panel:{vendor}]")
                 self.assertEqual(parse_panel_tag(code["body"])["panel_id"], res["panel"]["panel_id"])
             ids = [lane[k] for lane in lanes for k in ("verify_code_task_id", "verify_behavior_task_id")]
-            self.assertEqual(sorted(expected_panel_lane_ids(res["panel"]["panel_id"], [{"tenant": "t-hi"}]) or []),
+            self.assertEqual(sorted(expected_panel_lane_ids(res["panel"]["panel_id"], [{"workstream": "t-hi"}]) or []),
                              sorted(ids))
 
 

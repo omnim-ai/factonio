@@ -15,9 +15,13 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Optional, Sequence, Union
 
 from .vocabulary import INACTIVE_CARD_STATUSES as INACTIVE_CARD_STATUSES  # re-export for callers
-from .vocabulary import WORKER_PROFILE
+from .vocabulary import WORKER_PROFILE, canonical_or_legacy
 
 PathLike = Union[str, Path]
+# Hermes Agent's external `kanban.db` contract: its `tasks` column (and `create_task` kwarg / `HERMES_TENANT` env var)
+# is still spelled `tenant`. Factonio names it Workstream everywhere else; only this module translates.
+KANBAN_WORKSTREAM_COLUMN = "tenant"
+WORKSTREAM_SELECT = f"{KANBAN_WORKSTREAM_COLUMN} AS workstream"
 DEFAULT_CHUNK_SIZE = 500  # well under SQLite's historical 999 SQLITE_MAX_VARIABLE_NUMBER
 
 
@@ -120,12 +124,36 @@ def table_columns(conn: sqlite3.Connection, table: str, *, strict: bool = False)
 
 
 def select_list(wanted: tuple[str, ...], available: set[str]) -> str:
-    return ", ".join(c if c in available else f"NULL AS {c}" for c in wanted)
+    """``wanted`` columns of ``available`` (``NULL AS <c>`` when absent); ``workstream`` reads Hermes's `tasks.tenant`."""
+    return ", ".join(_select_column(c, available) for c in wanted)
+
+
+def _select_column(name: str, available: set[str]) -> str:
+    if name == "workstream" and "workstream" not in available:
+        return WORKSTREAM_SELECT if KANBAN_WORKSTREAM_COLUMN in available else "NULL AS workstream"
+    return name if name in available else f"NULL AS {name}"
+
+
+def resolve_env_workstream() -> Optional[str]:
+    """The worker's Workstream from Hermes's ``HERMES_TENANT`` env var (the only reader), else ``None``."""
+    return os.environ.get("HERMES_TENANT") or None
+
+
+def create_workstream_task(conn: Any, *, workstream: str, **kwargs: Any) -> str:
+    """Hermes ``kanban_db.create_task`` for one Workstream (Hermes spells the kwarg ``tenant``)."""
+    from hermes_cli import kanban_db as kb
+
+    return kb.create_task(conn, tenant=workstream, **kwargs)
+
+
+def task_workstream(task: Any) -> str:
+    """A card's Workstream (canonical ``workstream``, else Hermes's raw ``tenant``), stripped; ``""`` when unset."""
+    return str(canonical_or_legacy(task, "workstream", KANBAN_WORKSTREAM_COLUMN) or "").strip()
 
 
 RoOpener = Callable[[PathLike], Optional[sqlite3.Connection]]
 RunsByTask = dict[str, list[dict[str, Any]]]
-_CARD_COLUMNS = "rowid AS seq, id, title, status, tenant, skills, created_at, result, body"
+_CARD_COLUMNS = f"rowid AS seq, id, title, status, {WORKSTREAM_SELECT}, skills, created_at, result, body"
 
 
 def load_runs_by_task(conn: sqlite3.Connection, task_ids: list[Any]) -> dict[str, list[dict[str, Any]]]:
@@ -155,7 +183,7 @@ def query_panel_tasks(
     db_path: Path,
     *,
     assignee: str = WORKER_PROFILE,
-    tenant: Optional[str] = None,
+    workstream: Optional[str] = None,
     panel_ids: Optional[list[str]] = None,
     open_ro: Optional[RoOpener] = None,
 ) -> tuple[list[dict[str, Any]], RunsByTask]:
@@ -166,9 +194,9 @@ def query_panel_tasks(
     # instr(), never LIKE: a panel id is matched literally, so `%` / `_` cannot widen the lookup.
     where = ["assignee = ?", "instr(body, ?) > 0"]
     params: list[Any] = [assignee, "Verification panel: `vp_"]
-    if tenant:
-        where.append("tenant = ?")
-        params.append(tenant)
+    if workstream:
+        where.append(f"{KANBAN_WORKSTREAM_COLUMN} = ?")
+        params.append(workstream)
     if panel_ids:
         where.append("(" + " OR ".join("instr(body, ?) > 0" for _ in panel_ids) + ")")
         params.extend(f"`{pid}`" for pid in panel_ids)
@@ -186,7 +214,7 @@ def query_local_verify_cards(
     db_path: Path,
     *,
     branch: str,
-    tenant: Optional[str] = None,
+    workstream: Optional[str] = None,
     assignee: str = WORKER_PROFILE,
     open_ro: Optional[RoOpener] = None,
 ) -> tuple[str, list[dict[str, Any]], RunsByTask]:
@@ -200,9 +228,9 @@ def query_local_verify_cards(
         return "missing", [], {}
     where = ["assignee = ?", "status != 'archived'", "instr(body, ?) > 0"]
     params: list[Any] = [assignee, f"- Local branch target: `{branch}` (base=`"]
-    if tenant:
-        where.append("tenant = ?")
-        params.append(tenant)
+    if workstream:
+        where.append(f"{KANBAN_WORKSTREAM_COLUMN} = ?")
+        params.append(workstream)
     try:
         with closing(conn):
             tasks = _card_rows(conn, where, params)
@@ -211,20 +239,20 @@ def query_local_verify_cards(
         return "unreadable", [], {}
 
 
-def query_tenant_cards(
+def query_workstream_cards(
     db_path: Path,
     *,
-    tenant: str,
+    workstream: str,
     assignee: str = WORKER_PROFILE,
     open_ro: Optional[RoOpener] = None,
 ) -> tuple[str, list[dict[str, Any]], RunsByTask]:
-    """Every card of one workstream ``tenant`` (chronological) plus their runs, strictly read-only.
+    """Every card of one ``workstream`` (chronological) plus their runs, strictly read-only.
 
     Returns ``("ok", tasks, runs_by_task)``, ``("missing", [], {})`` when `kanban.db` is absent (never
     created), or ``("unreadable", [], {})`` for a corrupt, directory, dangling or otherwise unopenable DB.
     """
-    if not isinstance(tenant, str):
-        raise ValueError(f"tenant must be a string; got {type(tenant).__name__}")
+    if not isinstance(workstream, str):
+        raise ValueError(f"workstream must be a string; got {type(workstream).__name__}")
     try:
         conn = open_ro(db_path) if open_ro is not None else open_kanban_ro(Path(db_path), strict=True)
     except (sqlite3.Error, OSError):
@@ -233,7 +261,7 @@ def query_tenant_cards(
         return "missing", [], {}
     try:
         with closing(conn):
-            tasks = _card_rows(conn, ["assignee = ?", "tenant = ?"], [assignee, tenant])
+            tasks = _card_rows(conn, ["assignee = ?", f"{KANBAN_WORKSTREAM_COLUMN} = ?"], [assignee, workstream])
             return "ok", tasks, (load_runs_by_task(conn, [t["id"] for t in tasks]) if tasks else {})
     except sqlite3.Error:
         return "unreadable", [], {}

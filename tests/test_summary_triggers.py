@@ -74,13 +74,13 @@ def _wait_status(home: Path, kind: str, entity_key: str, status: str, timeout_s:
         time.sleep(0.02)
 
 
-def _create_card(title: str, skill: str, *, tenant: str = "acme-svc-ws", assignee: str = "factonio") -> str:
+def _create_card(title: str, skill: str, *, workstream: str = "acme-svc-ws", assignee: str = "factonio") -> str:
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
 
     with connect_closing() as conn:
         return kb.create_task(conn, title=title, body="body", assignee=assignee, created_by="factonio",
-                              tenant=tenant, skills=[skill])
+                              tenant=workstream, skills=[skill])
 
 
 def _complete(task_id: str, verdict: str, summary: str) -> None:
@@ -132,8 +132,8 @@ class TestOrchestratorTriggers(unittest.TestCase):
         with isolated_hermes_home() as home:
             _register(home)
             started = start_workstream("acme/svc", "Add rate limiting", mode="feature")
-            spawn_design_card("acme/svc", started["tenant"], title="Rate limit UI")
-            spawn_build_card("acme/svc", started["tenant"], "Token bucket", "Add a token bucket", unit="bucket")
+            spawn_design_card("acme/svc", started["workstream"], title="Rate limit UI")
+            spawn_build_card("acme/svc", started["workstream"], "Token bucket", "Add a token bucket", unit="bucket")
             start_workstream("acme/svc", "Fix typo", mode="quick")
             self.assertFalse(_db(home).exists())
 
@@ -144,9 +144,9 @@ class TestOrchestratorTriggers(unittest.TestCase):
             _register(home)
             with _enabled() as kick:
                 started = start_workstream("acme/svc", "Add rate limiting to POST /v1/events", mode="feature")
-            tenant, tid = started["tenant"], started["task_id"]
-            self.assertEqual(_keys(home), sorted([("workstream_name", tenant), ("card_name", tid)]))
-            self.assertEqual(_input(home, "workstream_name", tenant)["request"],
+            workstream, tid = started["workstream"], started["task_id"]
+            self.assertEqual(_keys(home), sorted([("workstream_name", workstream), ("card_name", tid)]))
+            self.assertEqual(_input(home, "workstream_name", workstream)["request"],
                              "Add rate limiting to POST /v1/events")
             self.assertEqual(_input(home, "card_name", tid)["phase"], "define")
             self.assertTrue(kick.called)
@@ -161,8 +161,8 @@ class TestOrchestratorTriggers(unittest.TestCase):
                 stamped = start_workstream("acme/svc", "Fix the typo", mode="quick", unit="typo-fix")
                 plain = start_workstream("acme/svc", "Bump the version", mode="quick")
             keys = _keys(home)
-            self.assertIn(("unit_name", f"{stamped['tenant']}::unit:typo-fix"), keys)
-            self.assertIn(("unit_name", f"{plain['tenant']}::card:{plain['task_id']}"), keys)
+            self.assertIn(("unit_name", f"{stamped['workstream']}::unit:typo-fix"), keys)
+            self.assertIn(("unit_name", f"{plain['workstream']}::card:{plain['task_id']}"), keys)
             self.assertIn(("card_name", stamped["task_id"]), keys)
 
     def test_design_and_build_cards_are_named_and_verify_cards_are_not(self):
@@ -170,20 +170,20 @@ class TestOrchestratorTriggers(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             _register(home)
-            tenant = "acme-svc-ws"
+            workstream = "acme-svc-ws"
             with _enabled():
-                design = spawn_design_card("acme/svc", tenant, title="Rate limit settings", brief="A settings panel")
-                impl = spawn_build_card("acme/svc", tenant, "Token bucket", "Add a token bucket",
+                design = spawn_design_card("acme/svc", workstream, title="Rate limit settings", brief="A settings panel")
+                impl = spawn_build_card("acme/svc", workstream, "Token bucket", "Add a token bucket",
                                                  unit="bucket")
-                loose = spawn_build_card("acme/svc", tenant, "Docs", "Document the limiter")
-                ver = spawn_verification_pair("acme/svc", tenant, pr_number=7, impl_card_id=impl["task_id"],
+                loose = spawn_build_card("acme/svc", workstream, "Docs", "Document the limiter")
+                ver = spawn_verification_pair("acme/svc", workstream, pr_number=7, impl_card_id=impl["task_id"],
                                               head_sha="deadbeef" * 5, run_hint="pytest -q")
             keys = _keys(home)
             self.assertIn(("card_name", design["task_id"]), keys)
             self.assertEqual(_input(home, "card_name", design["task_id"])["brief"], "A settings panel")
             self.assertIn(("card_name", impl["task_id"]), keys)
-            self.assertIn(("unit_name", f"{tenant}::unit:bucket"), keys)
-            self.assertIn(("unit_name", f"{tenant}::card:{loose['task_id']}"), keys)
+            self.assertIn(("unit_name", f"{workstream}::unit:bucket"), keys)
+            self.assertIn(("unit_name", f"{workstream}::card:{loose['task_id']}"), keys)
             for verify_id in (ver.get("verify_diff_task_id"), ver.get("verify_blackbox_task_id")):
                 self.assertNotIn(verify_id, {k for _, k in keys})
 
@@ -271,14 +271,14 @@ class TestArenaTriggers(unittest.TestCase):
         with isolated_hermes_home() as home:
             _register(home)
             with _enabled():
-                res = _spawn(tenant=None)
+                res = _spawn(workstream=None)
             keys = _keys(home)
-            self.assertIn(("workstream_name", res["tenant"]), keys)
+            self.assertIn(("workstream_name", res["workstream"]), keys)
             for tid in res["candidate_task_ids"] + [res["judge_task_id"]]:
                 self.assertIn(("card_name", tid), keys)
             self.assertEqual(_input(home, "card_name", res["judge_task_id"])["role"], "arena judge")
 
-    def test_existing_tenant_is_not_renamed_and_listener_errors_are_contained(self):
+    def test_existing_workstream_is_not_renamed_and_listener_errors_are_contained(self):
         from factonio import arena
         from tests.test_arena import _spawn
 
@@ -288,17 +288,17 @@ class TestArenaTriggers(unittest.TestCase):
         seen: list[dict] = []
         with isolated_hermes_home() as home, mock.patch.object(arena, "_SPAWN_LISTENERS", [_boom, seen.append]):
             _register(home)
-            res = _spawn(tenant="acme-svc-arena")
+            res = _spawn(workstream="acme-svc-arena")
         self.assertTrue(res["ok"])
         self.assertEqual(len(seen), 1)
-        self.assertFalse(seen[0]["new_tenant"])
+        self.assertFalse(seen[0]["new_workstream"])
         self.assertEqual(len(seen[0]["cards"]), 3)
 
     def test_listener_is_silent_when_off(self):
         from factonio.summary_hooks import on_arena_spawned
 
         with isolated_hermes_home() as home:
-            on_arena_spawned({"repo_slug": "acme-svc", "tenant": "t", "new_tenant": True, "cards": [("t_1", "x")]})
+            on_arena_spawned({"repo_slug": "acme-svc", "workstream": "t", "new_workstream": True, "cards": [("t_1", "x")]})
             self.assertFalse(_db(home).exists())
 
 
@@ -404,14 +404,14 @@ class TestGateTriggers(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             with _enabled():
-                _record_pr_gate("acme/svc", 12, _gate(), tenant=None, card_id=None, actor=None)
+                _record_pr_gate("acme/svc", 12, _gate(), workstream=None, card_id=None, actor=None)
                 _record_pr_gate("acme/svc", 13, _gate(pr_number=13, ready_to_merge=True, blockers=[]),
-                                tenant=None, card_id=None, actor=None)
+                                workstream=None, card_id=None, actor=None)
                 _record_pr_gate("acme/svc", 14, _gate(pr_number=14, blockers=["Pending checks: ci"]),
-                                tenant=None, card_id=None, actor=None)
+                                workstream=None, card_id=None, actor=None)
                 _record_pr_gate("acme/svc", 15, {"ok": False, "repo": "acme/svc", "pr_number": 15,
                                                  "error": "gh api graphql failed"},
-                                tenant=None, card_id=None, actor=None)
+                                workstream=None, card_id=None, actor=None)
             self.assertEqual(_keys(home), [("gate_hold", "acme/svc#12"), ("gate_hold", "acme/svc#15")])
             fields = _input(home, "gate_hold", "acme/svc#12")
             self.assertEqual((fields["decision"], fields["result"], fields["blockers"]),
@@ -430,7 +430,7 @@ class TestGateTriggers(unittest.TestCase):
         from factonio.repos.publish_merge import _record_merge
 
         common = dict(expected_head_sha=None, method="squash", allow_patch_continuity=False,
-                      allow_stacked_merge=False, tenant=None, card_id=None, actor=None)
+                      allow_stacked_merge=False, workstream=None, card_id=None, actor=None)
         with isolated_hermes_home() as home:
             with _enabled():
                 _record_merge("acme/svc", 12, {"ok": False, "error": "PR failed merge gate: Failed checks: ci",
@@ -643,7 +643,7 @@ class TestWatchdogAlertSummaries(unittest.TestCase):
 
         now = time.time()
         db = home / "kanban.db"
-        _add_task(db, "t_a", now=now, started_ago=3600, heartbeat_ago=3000, pid=1, tenant="acme-svc-i9")
+        _add_task(db, "t_a", now=now, started_ago=3600, heartbeat_ago=3000, pid=1, workstream="acme-svc-i9")
         ctx = _FakeCtx()
         res = run_watchdog_tick(ctx, now=now, db_path_override=db, pid_alive_fn=lambda p: False,
                                 runs_root=home / "none", **kw)
@@ -685,16 +685,16 @@ class TestWatchdogAlertSummaries(unittest.TestCase):
     def test_exhausted_tick_budget_skips_the_call(self):
         from factonio.watchdog import _summarize_alert
 
-        item = {"task_id": "t_a", "kind": "dead_worker", "reason": "raw", "tenant": "acme-svc-i9"}
+        item = {"task_id": "t_a", "kind": "dead_worker", "reason": "raw", "workstream": "acme-svc-i9"}
         with isolated_hermes_home(), _enabled(), mock.patch("factonio.summaries.call_summary_llm") as llm:
             _summarize_alert(item, {"slugs": None}, time.monotonic() - 1)
             llm.assert_not_called()
-        self.assertEqual(item, {"task_id": "t_a", "kind": "dead_worker", "reason": "raw", "tenant": "acme-svc-i9"})
+        self.assertEqual(item, {"task_id": "t_a", "kind": "dead_worker", "reason": "raw", "workstream": "acme-svc-i9"})
 
     def test_per_call_timeout_is_the_remaining_budget_capped_at_ten_seconds(self):
         from factonio import watchdog
 
-        item = {"task_id": "t_a", "kind": "dead_worker", "reason": "raw", "tenant": "acme-svc-i9"}
+        item = {"task_id": "t_a", "kind": "dead_worker", "reason": "raw", "workstream": "acme-svc-i9"}
         with mock.patch.object(watchdog, "summarize_watchdog_alert_sync", return_value=None) as sync, \
                 mock.patch.object(watchdog, "list_repos", return_value={"acme-svc": {}}):
             watchdog._summarize_alert(dict(item), {"slugs": None}, time.monotonic() + 60)

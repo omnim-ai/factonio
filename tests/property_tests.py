@@ -96,13 +96,13 @@ class TestValidatorsProperties(unittest.TestCase):
 
     @BOUNDED
     @given(text=st.text(max_size=60))
-    def test_single_line_and_tenant_dirname_are_idempotent(self, text: str) -> None:
+    def test_single_line_and_workstream_dirname_are_idempotent(self, text: str) -> None:
         line = validators.single_line(text)
         self.assertNotIn("\n", line)
         self.assertEqual(validators.single_line(line), line)
-        tenant = validators.safe_tenant_dirname(text)
-        self.assertRegex(tenant, r"\A[a-z0-9-]+\Z")
-        self.assertEqual(validators.safe_tenant_dirname(tenant), tenant)
+        workstream = validators.safe_workstream_dirname(text)
+        self.assertRegex(workstream, r"\A[a-z0-9-]+\Z")
+        self.assertEqual(validators.safe_workstream_dirname(workstream), workstream)
 
     @BOUNDED
     @given(value=st.one_of(st.integers(-3, 50), st.none(), st.booleans(), st.floats(), st.text(max_size=5),
@@ -164,10 +164,10 @@ class TestVocabularyProperties(unittest.TestCase):
 RECALL_ITEM = st.fixed_dictionaries({
     "category": st.sampled_from(["escapes", "superseded", "rejects_and_blocks", "keyword"]),
     "id": SAFE_TEXT, "decision": st.one_of(SAFE_TEXT, HOLDOUT_SPELLINGS), "why": st.one_of(SAFE_TEXT, HOLDOUT_SPELLINGS),
-    "tenant": SAFE_TEXT, "phase": SAFE_TEXT,
+    "workstream": SAFE_TEXT, "phase": SAFE_TEXT,
 })
 TRAIL_ROW = st.fixed_dictionaries({
-    "ts": SAFE_TEXT, "tenant": SAFE_TEXT, "phase": SAFE_TEXT, "card_id": SAFE_TEXT, "actor": SAFE_TEXT,
+    "ts": SAFE_TEXT, "workstream": SAFE_TEXT, "phase": SAFE_TEXT, "card_id": SAFE_TEXT, "actor": SAFE_TEXT,
     "decision": LINE_BREAKING_TEXT, "why": LINE_BREAKING_TEXT, "result": SAFE_TEXT,
 })
 
@@ -949,14 +949,14 @@ RETRY_CARD = st.fixed_dictionaries({
     "unit": st.one_of(st.none(), st.sampled_from(["u1", "u2"])),
     "phase": st.sampled_from(["build", "implement", "verify-diff", "define"]),
     "status": st.sampled_from(["done", "running", "cancelled", "archived", "blocked"]),
-    "tenant": st.sampled_from(["t1", "t2"]),
+    "workstream": st.sampled_from(["t1", "t2"]),
     "runs": st.integers(0, 4),
     "pr": st.one_of(st.none(), st.integers(1, 3)),
 })
 
 
 def _retry_inputs(cards: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]:
-    tasks = [{"id": f"c{i}", "phase": c["phase"], "status": c["status"], "tenant": c["tenant"],
+    tasks = [{"id": f"c{i}", "phase": c["phase"], "status": c["status"], "workstream": c["workstream"],
               "body": f"- Unit: `{c['unit']}`" if c["unit"] else "",
               "pr": {"repo": "a/b", "number": c["pr"]} if c["pr"] else None} for i, c in enumerate(cards)]
     return tasks, {f"c{i}": [{}] * c["runs"] for i, c in enumerate(cards)}
@@ -1051,7 +1051,7 @@ CARD_STATUSES = st.sampled_from(["todo", "ready", "running", "blocked", "done", 
 ARCHIVE_TASK = st.fixed_dictionaries({
     "id": st.sampled_from([f"t_{i}" for i in range(8)]),
     "status": CARD_STATUSES,
-    "tenant": st.sampled_from(["ws-a", "ws-b"]),
+    "workstream": st.sampled_from(["ws-a", "ws-b"]),
     "assignee": st.sampled_from(["factonio", "other"]),
 })
 PR_CARD = st.tuples(ARCHIVE_TASK, st.integers(20, 22)).map(lambda tn: (
@@ -1065,7 +1065,7 @@ class TestCloseArchiveProperties(unittest.TestCase):
     @given(tasks=st.lists(ARCHIVE_TASK, max_size=10))
     def test_workstream_plan_refuses_any_running_card_and_never_rearchives(self, tasks: list[dict[str, Any]]) -> None:
         plan = close_archive.plan_workstream_archive("ws-a", tasks)
-        scoped = [t for t in tasks if t["tenant"] == "ws-a" and t["assignee"] == "factonio"]
+        scoped = [t for t in tasks if t["workstream"] == "ws-a" and t["assignee"] == "factonio"]
         running = {t["id"] for t in scoped if t["status"] == "running"}
         self.assertEqual(set(plan["running_card_ids"]), running)
         self.assertEqual(plan["refused"], bool(running))
@@ -1077,9 +1077,9 @@ class TestCloseArchiveProperties(unittest.TestCase):
         self.assertEqual(plan, close_archive.plan_workstream_archive("ws-a", list(reversed(tasks))))
 
     @BOUNDED
-    @given(cards=st.lists(PR_CARD, max_size=8), ws=st.booleans(), tenant=st.sampled_from([None, "ws-a"]))
-    def test_pr_scope_never_touches_running_or_foreign_cards(self, cards: list[Any], ws: bool, tenant: Any) -> None:
-        plan = close_archive.plan_pr_close_scope("ACME/X", 21, cards, tenant=tenant, archive_workstream=ws)
+    @given(cards=st.lists(PR_CARD, max_size=8), ws=st.booleans(), workstream=st.sampled_from([None, "ws-a"]))
+    def test_pr_scope_never_touches_running_or_foreign_cards(self, cards: list[Any], ws: bool, workstream: Any) -> None:
+        plan = close_archive.plan_pr_close_scope("ACME/X", 21, cards, workstream=workstream, archive_workstream=ws)
         self.assertEqual(set(plan["archivable_card_ids"]) & set(plan["running_card_ids"]), set())
         if plan["refused"]:
             self.assertTrue(plan["error"])
@@ -1090,8 +1090,8 @@ class TestCloseArchiveProperties(unittest.TestCase):
                     and t["status"] not in ("archived", "running")]
             if not ws:
                 live = [(t, runs) for t, runs in live if json.loads(runs[0]["metadata"])["pr_number"] == 21]
-            if plan["tenant"]:
-                live = [(t, runs) for t, runs in live if t["tenant"] == plan["tenant"]]
+            if plan["workstream"]:
+                live = [(t, runs) for t, runs in live if t["workstream"] == plan["workstream"]]
             self.assertTrue(live, card_id)
 
     @BOUNDED
@@ -1103,7 +1103,7 @@ class TestCloseArchiveProperties(unittest.TestCase):
         valid_sup = sup is None or (reason == "superseded" and type(sup) is int and sup >= 1 and sup != pr)
         valid = valid_pr and reason in ("superseded", "abandoned") and valid_sup
         kwargs = dict(reason=reason, superseded_by_pr=sup, delete_branch=False, archive_workstream=False,
-                      tenant=None, card_id=None, why=None, actor="cli")
+                      workstream=None, card_id=None, why=None, actor="cli")
         if valid:
             got = close_archive._validate_close_pr_inputs("acme/x", pr, **kwargs)
             self.assertEqual((got["pr_number"], got["reason"], got["superseded_by_pr"]), (pr, reason, sup))
@@ -1351,7 +1351,7 @@ class TestMechanicalVerifyTimingProperties(unittest.TestCase):
                                                                 finished: list[tuple[int, bool]]) -> None:
         now = "2026-12-01T12:00:00.000000Z"
         snap = live_progress.new_live_snapshot(
-            tenant="t1", repo="acme-sample", repo_slug="acme-sample", target_mode="pr", pr_number=7, branch=None,
+            workstream="t1", repo="acme-sample", repo_slug="acme-sample", target_mode="pr", pr_number=7, branch=None,
             base_branch="main", head_sha="a" * 40, ci_policy="auto", ci_required=False, writer_pid=1, now_iso=now)
         snap = live_progress.apply_progress_event(snap, {"event": "hooks_planned", "hooks": hooks}, now)
         for idx, ok in finished:

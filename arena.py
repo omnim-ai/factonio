@@ -2,7 +2,7 @@
 
 `spawn_arena` fans one isolated candidate card out per member of a multi-vendor model panel
 (reusing `config.resolve_verify_panel`), each writing only inside its own
-`runs/<tenant>/arena/<arena_id>/candidates/<slot>/` directory, and a dependent judge card that
+`runs/<workstream>/arena/<arena_id>/candidates/<slot>/` directory, and a dependent judge card that
 hand-grafts the canonical `spec.md` (+ `holdout/`) or `design/` from every candidate.
 `evaluate_arena` reports progress from a read-only `kanban.db` connection plus on-disk artifacts.
 """
@@ -37,10 +37,16 @@ from .config import (
     single_line,
     spec_file_path,
 )
-from .store_kanban import auto_subscribe_task, open_kanban_ro, resolve_calling_session_id, resolve_kanban_db_path
+from .store_kanban import (
+    auto_subscribe_task,
+    create_workstream_task,
+    open_kanban_ro,
+    resolve_calling_session_id,
+    resolve_kanban_db_path,
+)
 from .trail import contains_holdout_reference, record_transition
 from .validators import ARENA_ID_RE as ARENA_ID_RE  # public re-export
-from .validators import SLUG_RE, make_tenant, safe_tenant_dirname, stamp_token, validate_tenant_slug
+from .validators import SLUG_RE, make_workstream, safe_workstream_dirname, stamp_token, validate_workstream_slug
 from .vocabulary import ARENA_TARGETS as ARENA_TARGETS  # public re-export
 
 logger = logging.getLogger("factonio.arena")
@@ -58,14 +64,14 @@ def _runs_root() -> Path:
     return get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / "runs"
 
 
-def _safe_tenant(tenant: str) -> str:
-    return safe_tenant_dirname(tenant)
+def _safe_workstream(workstream: str) -> str:
+    return safe_workstream_dirname(workstream)
 
 
-def _optional_tenant(tenant: Any) -> Optional[str]:
-    """``None`` for an omitted (``None`` / ``""``) tenant, else the exact `validate_tenant_slug` value (never stripped:
-    a padded or newline-carrying tenant raises ``ValueError``)."""
-    return None if tenant is None or tenant == "" else validate_tenant_slug(tenant)
+def _optional_workstream(workstream: Any) -> Optional[str]:
+    """``None`` for an omitted (``None`` / ``""``) workstream, else the exact `validate_workstream_slug` value (never stripped:
+    a padded or newline-carrying workstream raises ``ValueError``)."""
+    return None if workstream is None or workstream == "" else validate_workstream_slug(workstream)
 
 
 def _optional_arena_id(arena_id: Any) -> Optional[str]:
@@ -77,8 +83,8 @@ def _optional_arena_id(arena_id: Any) -> Optional[str]:
     return arena_id
 
 
-def _arena_dir(tenant: str, arena_id: str) -> Path:
-    return run_data_dir(tenant) / "arena" / arena_id
+def _arena_dir(workstream: str, arena_id: str) -> Path:
+    return run_data_dir(workstream) / "arena" / arena_id
 
 
 def _stamp(arena_id: str, *, role: str, target: str, vendor: Any, model: Any, slot: Optional[str] = None) -> str:
@@ -234,7 +240,7 @@ def _candidate_body(
     cand: dict[str, Any],
     full_repo: str,
     repo_path: str,
-    tenant: str,
+    workstream: str,
     arena_dir: Path,
     request: str,
     canonical_spec: Path,
@@ -251,7 +257,7 @@ def _candidate_body(
         return (
             f"## Factonio Arena Candidate Card (define)\n"
             f"- Repository: `{full_repo}` (`{repo_path}`)\n"
-            f"- Workstream tenant: `{tenant}`\n"
+            f"- Workstream: `{workstream}`\n"
             f"{stamp}"
             f"- Candidate spec output path: `{cand['spec_path']}`\n"
             f"- Candidate hidden holdout directory: `{cand['holdout_dir']}`\n\n"
@@ -266,7 +272,7 @@ def _candidate_body(
     return (
         f"## Factonio Arena Candidate Card (design)\n"
         f"- Repository: `{full_repo}` (`{repo_path}`)\n"
-        f"- Workstream tenant: `{tenant}`\n"
+        f"- Workstream: `{workstream}`\n"
         f"{stamp}"
         f"- Spec: `{canonical_spec}`\n"
         f"- Candidate design output directory: `{cand['design_dir']}`\n"
@@ -291,7 +297,7 @@ def _judge_body(
     candidates: list[dict[str, Any]],
     full_repo: str,
     repo_path: str,
-    tenant: str,
+    workstream: str,
     manifest_path: Path,
     request: str,
     canonical_spec: Path,
@@ -341,7 +347,7 @@ def _judge_body(
     return (
         f"## Factonio Arena Judge Card ({target} synthesis)\n"
         f"- Repository: `{full_repo}` (`{repo_path}`)\n"
-        f"- Workstream tenant: `{tenant}`\n"
+        f"- Workstream: `{workstream}`\n"
         f"{stamp}"
         f"- Arena manifest: `{manifest_path}`\n"
         f"{outputs}\n"
@@ -358,8 +364,8 @@ def _judge_body(
         f"4. Write {canonical}, ending with an `## Arena Synthesis` section that lists each candidate's strengths "
         f"and risks and which candidate every grafted section came from.\n"
         f"{switcher}"
-        f"5. Log the outcome with `factonio_log_decision` (decision `arena_synthesis`, phase `{target}`, tenant "
-        f"`{tenant}`, result `synthesized`, evidence: `arena_id`, `candidates`, `grafted_from`, `strengths`, "
+        f"5. Log the outcome with `factonio_log_decision` (decision `arena_synthesis`, phase `{target}`, workstream "
+        f"`{workstream}`, result `synthesized`, evidence: `arena_id`, `candidates`, `grafted_from`, `strengths`, "
         f"`risks`, `canonical_path`).\n"
         f"6. Complete with metadata `arena_id: {arena_id}`, `canonical_path: {canonical_path}`, and the "
         f"`arena_synthesis` decision id.\n"
@@ -374,16 +380,14 @@ def _create_judge_card(
     judge: dict[str, Any],
     candidates: list[dict[str, Any]],
     repo: dict[str, Any],
-    tenant: str,
+    workstream: str,
     manifest_path: Path,
     request: str,
     short_title: str,
     session_id: Optional[str],
     board: Optional[str],
 ) -> str:
-    from hermes_cli import kanban_db as kb
-
-    canonical_spec = spec_file_path(tenant)
+    canonical_spec = spec_file_path(workstream)
     body = _judge_body(
         target=target,
         arena_id=arena_id,
@@ -391,14 +395,14 @@ def _create_judge_card(
         candidates=candidates,
         full_repo=str(repo["repo"]),
         repo_path=str(repo["path"]),
-        tenant=tenant,
+        workstream=workstream,
         manifest_path=manifest_path,
         request=request,
         canonical_spec=canonical_spec,
-        canonical_holdout=holdout_dir_path(tenant) if target == "define" else None,
-        canonical_design=design_dir_path(tenant) if target == "design" else None,
+        canonical_holdout=holdout_dir_path(workstream) if target == "define" else None,
+        canonical_design=design_dir_path(workstream) if target == "design" else None,
     )
-    return kb.create_task(
+    return create_workstream_task(
         conn,
         title=f"[{target}] [arena:judge] {short_title}"[:120],
         body=body,
@@ -407,7 +411,7 @@ def _create_judge_card(
         workspace_kind="dir",
         workspace_path=str(repo["path"]),
         project_id="",
-        tenant=tenant,
+        workstream=workstream,
         parents=[c["task_id"] for c in candidates],
         idempotency_key=f"arena:{arena_id}:judge",
         skills=[f"factonio:{target}"],
@@ -420,8 +424,8 @@ def _create_judge_card(
     )
 
 
-def _canonical_artifact_path(tenant: str, target: str) -> Path:
-    runs = _runs_root() / _safe_tenant(tenant)
+def _canonical_artifact_path(workstream: str, target: str) -> Path:
+    runs = _runs_root() / _safe_workstream(workstream)
     return runs / "spec.md" if target == "define" else runs / "design" / "DESIGN.md"
 
 
@@ -492,12 +496,12 @@ def _validate_spawn_arena(
     }
 
 
-def _arena_canonical(tenant: str, canon_target: str) -> dict[str, Any]:
-    canonical: dict[str, Any] = {"spec_path": str(spec_file_path(tenant))}
+def _arena_canonical(workstream: str, canon_target: str) -> dict[str, Any]:
+    canonical: dict[str, Any] = {"spec_path": str(spec_file_path(workstream))}
     if canon_target == "define":
-        canonical["holdout_dir"] = str(holdout_dir_path(tenant))
+        canonical["holdout_dir"] = str(holdout_dir_path(workstream))
     else:
-        canonical["design_dir"] = str(design_dir_path(tenant))
+        canonical["design_dir"] = str(design_dir_path(workstream))
     return canonical
 
 
@@ -531,7 +535,7 @@ def _commit_arena_spawn(
     *,
     spec: dict[str, Any],
     candidates: list[dict[str, Any]],
-    tenant: str,
+    workstream: str,
     arena_id: str,
     arena_dir: Path,
     manifest_path: Path,
@@ -543,13 +547,11 @@ def _commit_arena_spawn(
     manifest_extra: dict[str, Any],
 ) -> dict[str, Any]:
     """Create every candidate card, the optional judge card, and the manifest inside one transaction."""
-    from hermes_cli import kanban_db as kb
-
     canon_target = spec["target"]
     repo = spec["repo"]
     judge = spec["judge"]
     repo_path = str(repo["path"])
-    canonical_spec = spec_file_path(tenant)
+    canonical_spec = spec_file_path(workstream)
     for cand in candidates:
         body = _candidate_body(
             target=canon_target,
@@ -557,13 +559,13 @@ def _commit_arena_spawn(
             cand=cand,
             full_repo=str(repo["repo"]),
             repo_path=repo_path,
-            tenant=tenant,
+            workstream=workstream,
             arena_dir=arena_dir,
             request=spec["request"],
             canonical_spec=canonical_spec,
         )
         vendor_tag = stamp_token(cand["vendor"], "unknown")
-        cand["task_id"] = kb.create_task(
+        cand["task_id"] = create_workstream_task(
             conn,
             title=f"[{canon_target}] [arena:{vendor_tag}] {short_title}"[:120],
             body=body,
@@ -572,7 +574,7 @@ def _commit_arena_spawn(
             workspace_kind="dir",
             workspace_path=repo_path,
             project_id="",
-            tenant=tenant,
+            workstream=workstream,
             parents=list(parents),
             idempotency_key=f"arena:{arena_id}:{cand['slot']}",
             skills=[f"factonio:{canon_target}"],
@@ -592,7 +594,7 @@ def _commit_arena_spawn(
             judge=judge,
             candidates=candidates,
             repo=repo,
-            tenant=tenant,
+            workstream=workstream,
             manifest_path=manifest_path,
             request=spec["request"],
             short_title=short_title,
@@ -604,7 +606,7 @@ def _commit_arena_spawn(
     panel = spec["panel"]
     manifest = {
         "arena_id": arena_id,
-        "tenant": tenant,
+        "workstream": workstream,
         "repo": str(repo["repo"]),
         "repo_slug": spec["slug"],
         "target": canon_target,
@@ -634,7 +636,7 @@ def _subscribe_arena_tasks(conn: Any, task_ids: list[str], session_id: Optional[
 
 
 # Observers of newly created Arena cards (e.g. the opt-in `factonio_summary` hooks). Each receives
-# ``{"repo_slug", "tenant", "new_tenant", "target", "title", "request", "cards": [(task_id, role), ...]}``
+# ``{"repo_slug", "workstream", "new_workstream", "target", "title", "request", "cards": [(task_id, role), ...]}``
 # after the cards are committed; an observer failure never affects the Arena.
 SpawnListener = Callable[[dict[str, Any]], None]  # also the `add_evaluate_listener` observer type
 _SPAWN_LISTENERS: list[SpawnListener] = []
@@ -686,7 +688,7 @@ def _notify_evaluated(
 
 def spawn_arena(
     repo_spec: str,
-    tenant: Optional[str],
+    workstream: Optional[str],
     request: str,
     *,
     target: str = "define",
@@ -704,11 +706,11 @@ def spawn_arena(
     Fails closed with ``ValueError`` before any directory or card is created when ``target`` is
     unknown, the repo is unregistered, the candidate panel has fewer than 2 members across 2
     distinct known vendor families, or ``strict_cross_vendor`` and the judge is not provably from
-    another vendor family. ``tenant`` may be empty to derive a new workstream tenant.
+    another vendor family. ``workstream`` may be empty to derive a new workstream.
     """
     from hermes_cli.kanban_db_connect import connect_closing
 
-    tenant = _optional_tenant(tenant)
+    workstream = _optional_workstream(workstream)
     spec = _validate_spawn_arena(
         repo_spec,
         target=target,
@@ -721,16 +723,16 @@ def spawn_arena(
     panel, judge = spec["panel"], spec["judge"]
 
     short_title = single_line(title or request_text.splitlines()[0])[:72].strip() or "arena"
-    tenant_arg = tenant
-    tenant = tenant or validate_tenant_slug(make_tenant(slug, label=short_title))
+    workstream_arg = workstream
+    workstream = workstream or validate_workstream_slug(make_workstream(slug, label=short_title))
     arena_id = f"ar_{uuid.uuid4().hex[:10]}"
-    arena_dir = _arena_dir(tenant, arena_id)
+    arena_dir = _arena_dir(workstream, arena_id)
     manifest_path = arena_dir / MANIFEST_NAME
     full_repo = str(repo["repo"])
 
     created_at_ns = time.time_ns()
-    canonical = _arena_canonical(tenant, canon_target)
-    canonical_baseline = _canonical_baseline(_canonical_artifact_path(tenant, canon_target))
+    canonical = _arena_canonical(workstream, canon_target)
+    canonical_baseline = _canonical_baseline(_canonical_artifact_path(workstream, canon_target))
 
     advisories = list(panel.get("advisories") or [])
     if judge.get("advisory"):
@@ -751,7 +753,7 @@ def spawn_arena(
                     conn,
                     spec=spec,
                     candidates=candidates,
-                    tenant=tenant,
+                    workstream=workstream,
                     arena_id=arena_id,
                     arena_dir=arena_dir,
                     manifest_path=manifest_path,
@@ -784,7 +786,7 @@ def spawn_arena(
 
     record_transition(
         "spawn_arena",
-        tenant=tenant,
+        workstream=workstream,
         repo_slug=slug,
         phase=canon_target,
         card_id=judge_task_id or candidates[0]["task_id"],
@@ -805,7 +807,7 @@ def spawn_arena(
         result="spawned",
     )
     _notify_spawned({
-        "repo_slug": slug, "tenant": tenant, "new_tenant": not str(tenant_arg or "").strip(),
+        "repo_slug": slug, "workstream": workstream, "new_workstream": not str(workstream_arg or "").strip(),
         "target": canon_target, "title": short_title, "request": request_text,
         "cards": [(c["task_id"], f"arena candidate ({c.get('vendor') or 'unknown'})") for c in candidates]
         + ([(judge_task_id, "arena judge")] if judge_task_id else []),
@@ -814,7 +816,7 @@ def spawn_arena(
     return {
         "ok": True,
         "arena_id": arena_id,
-        "tenant": tenant,
+        "workstream": workstream,
         "repo": full_repo,
         "repo_slug": slug,
         "target": canon_target,
@@ -840,23 +842,27 @@ def _load_manifest(path: Path) -> Optional[dict[str, Any]]:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    return data if isinstance(data, dict) and data.get("arena_id") else None
+    if not isinstance(data, dict) or not data.get("arena_id"):
+        return None
+    if "workstream" not in data and "tenant" in data:  # pre-rename manifest: read its Workstream under canonical key
+        data["workstream"] = data.pop("tenant")
+    return data
 
 
-def _find_manifest_by_id(root: Path, arena_id: str, tenant: Optional[str]) -> tuple[Optional[Path], Optional[str]]:
+def _find_manifest_by_id(root: Path, arena_id: str, workstream: Optional[str]) -> tuple[Optional[Path], Optional[str]]:
     if not ARENA_ID_RE.match(arena_id):
         return None, f"Invalid arena_id {arena_id!r} (expected ar_<hex>)."
-    tenants = [_safe_tenant(tenant)] if tenant else sorted(p.name for p in root.glob("*") if p.is_dir())
-    for name in tenants:
+    workstreams = [_safe_workstream(workstream)] if workstream else sorted(p.name for p in root.glob("*") if p.is_dir())
+    for name in workstreams:
         path = root / name / "arena" / arena_id / MANIFEST_NAME
         if path.is_file():
             return path, None
     return None, f"No arena found for {arena_id}."
 
 
-def _find_newest_tenant_manifest(root: Path, tenant: str) -> tuple[Optional[Path], Optional[str]]:
+def _find_newest_workstream_manifest(root: Path, workstream: str) -> tuple[Optional[Path], Optional[str]]:
     newest: Optional[tuple[tuple[int, int, str], Path]] = None
-    for path in (root / _safe_tenant(tenant) / "arena").glob(f"ar_*/{MANIFEST_NAME}"):
+    for path in (root / _safe_workstream(workstream) / "arena").glob(f"ar_*/{MANIFEST_NAME}"):
         data = _load_manifest(path)
         if data is None:
             continue
@@ -868,18 +874,18 @@ def _find_newest_tenant_manifest(root: Path, tenant: str) -> tuple[Optional[Path
         if newest is None or key > newest[0]:
             newest = (key, path)
     if newest is None:
-        return None, f"No arena found for tenant={tenant}."
+        return None, f"No arena found for workstream={workstream}."
     return newest[1], None
 
 
-def _find_manifest(arena_id: Optional[str], tenant: Optional[str]) -> tuple[Optional[Path], Optional[str]]:
-    """Locate a manifest by id (optionally within a tenant) or the newest one for a tenant."""
+def _find_manifest(arena_id: Optional[str], workstream: Optional[str]) -> tuple[Optional[Path], Optional[str]]:
+    """Locate a manifest by id (optionally within a workstream) or the newest one for a workstream."""
     root = _runs_root()
     if arena_id:
-        return _find_manifest_by_id(root, arena_id, tenant)
-    if not tenant:
-        return None, "Pass arena_id and/or tenant to select an arena."
-    return _find_newest_tenant_manifest(root, tenant)
+        return _find_manifest_by_id(root, arena_id, workstream)
+    if not workstream:
+        return None, "Pass arena_id and/or workstream to select an arena."
+    return _find_newest_workstream_manifest(root, workstream)
 
 
 def _manifest_candidates(manifest: dict[str, Any]) -> list[dict[str, Any]]:
@@ -1072,7 +1078,7 @@ def _evaluate_manifest_state(
     path-bearing advisory, so it is safe for Dashboard payloads.
     """
     target = str(manifest.get("target") or "define")
-    arena_tenant = str(manifest.get("tenant") or "")
+    arena_workstream = str(manifest.get("workstream") or "")
     cand_meta = _manifest_candidates(manifest)
     advisories: list[str] = [db_error] if db_error else []
 
@@ -1090,7 +1096,7 @@ def _evaluate_manifest_state(
 
     judge_out = _judge_state(judge_row, manifest_judge, advisories)
 
-    canonical_path = _canonical_artifact_path(arena_tenant, target)
+    canonical_path = _canonical_artifact_path(arena_workstream, target)
     canonical_info = _file_info(canonical_path)
     canonical_exists = bool(canonical_info["exists"] and canonical_info["size_bytes"] > 0)
     canonical_fresh = canonical_exists and _canonical_changed(canonical_path, manifest)
@@ -1151,7 +1157,7 @@ def _spawn_judge_card_txn(
     judge: dict[str, Any],
     cand_meta: list[dict[str, Any]],
     repo: dict[str, Any],
-    arena_tenant: str,
+    arena_workstream: str,
     effective_strict: bool,
     session_id: Optional[str],
     board: Optional[str],
@@ -1181,7 +1187,7 @@ def _spawn_judge_card_txn(
                     judge=judge,
                     candidates=cand_meta,
                     repo=repo,
-                    tenant=arena_tenant,
+                    workstream=arena_workstream,
                     manifest_path=manifest_path,
                     request=str(manifest.get("request") or manifest.get("title") or "").strip(),
                     short_title=str(manifest.get("title") or "arena"),
@@ -1228,7 +1234,7 @@ def _maybe_spawn_deferred_judge(
     board: Optional[str],
 ) -> dict[str, Any]:
     """Create the on-demand judge card unless one already exists; ``{error}`` if the repo is gone."""
-    arena_tenant = str(manifest.get("tenant") or "")
+    arena_workstream = str(manifest.get("workstream") or "")
     raw_judge = manifest.get("judge")
     manifest_judge: dict[str, Any] = raw_judge if isinstance(raw_judge, dict) else {}
     repo = get_repo(str(manifest.get("repo_slug") or manifest.get("repo") or ""))
@@ -1253,7 +1259,7 @@ def _maybe_spawn_deferred_judge(
         judge=judge,
         cand_meta=cand_meta,
         repo=repo,
-        arena_tenant=arena_tenant,
+        arena_workstream=arena_workstream,
         effective_strict=effective_strict,
         session_id=session_id,
         board=board,
@@ -1268,7 +1274,7 @@ def _maybe_spawn_deferred_judge(
         }
     record_transition(
         "spawn_arena_judge",
-        tenant=arena_tenant,
+        workstream=arena_workstream,
         repo_slug=str(repo["slug"]),
         phase=target,
         card_id=judge_id,
@@ -1286,7 +1292,7 @@ def _maybe_spawn_deferred_judge(
         result="spawned",
     )
     _notify_spawned({
-        "repo_slug": str(repo["slug"]), "tenant": arena_tenant, "new_tenant": False, "target": target,
+        "repo_slug": str(repo["slug"]), "workstream": arena_workstream, "new_workstream": False, "target": target,
         "title": str(manifest.get("title") or "arena"), "request": str(manifest.get("request") or ""),
         "cards": [(judge_id, "arena judge")],
     })
@@ -1301,7 +1307,7 @@ def _maybe_spawn_deferred_judge(
 def evaluate_arena(
     *,
     arena_id: Optional[str] = None,
-    tenant: Optional[str] = None,
+    workstream: Optional[str] = None,
     spawn_judge: bool = False,
     judge_model: Any = None,
     strict_cross_vendor: bool = False,
@@ -1316,7 +1322,7 @@ def evaluate_arena(
     outcome is passed to every `add_evaluate_listener` observer.
     """
     aid = _optional_arena_id(arena_id)
-    manifest_path, error = _find_manifest(aid, _optional_tenant(tenant))
+    manifest_path, error = _find_manifest(aid, _optional_workstream(workstream))
     if manifest_path is None:
         return {"ok": False, "error": error, "arena_id": aid}
     manifest = _load_manifest(manifest_path)
@@ -1328,7 +1334,7 @@ def evaluate_arena(
 
     aid = str(manifest["arena_id"])
     target = str(manifest.get("target") or "define")
-    arena_tenant = str(manifest.get("tenant") or "")
+    arena_workstream = str(manifest.get("workstream") or "")
     cand_meta = _manifest_candidates(manifest)
     ids = [str(c["task_id"]) for c in cand_meta if c.get("task_id")]
     db_path = resolve_kanban_db_path(board)
@@ -1373,7 +1379,7 @@ def evaluate_arena(
     return {
         "ok": True,
         "arena_id": aid,
-        "tenant": arena_tenant,
+        "workstream": arena_workstream,
         "repo": manifest.get("repo"),
         "target": target,
         "status": state["status"],
@@ -1473,26 +1479,26 @@ def _public_judge(judge: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
 _MANIFEST_ERRORS = (TypeError, ValueError, KeyError, AttributeError, OSError, OverflowError)
 
 
-def _public_manifest_ok(manifest: dict[str, Any], tenant: str, arena_id: str) -> bool:
-    """Only manifests whose identity matches their ``<tenant>/arena/<arena_id>`` directory reach Dashboard payloads."""
-    raw_tenant = manifest.get("tenant")
+def _public_manifest_ok(manifest: dict[str, Any], workstream: str, arena_id: str) -> bool:
+    """Only manifests whose identity matches their ``<workstream>/arena/<arena_id>`` directory reach Dashboard payloads."""
+    raw_workstream = manifest.get("workstream")
     return (
         str(manifest.get("arena_id")) == arena_id
-        and isinstance(raw_tenant, str)
-        and bool(raw_tenant)
-        and _safe_tenant(raw_tenant) == tenant
+        and isinstance(raw_workstream, str)
+        and bool(raw_workstream)
+        and _safe_workstream(raw_workstream) == workstream
         and (manifest.get("target") or "define") in ARENA_TARGETS
         and not any(isinstance(manifest.get(k), float) and not math.isfinite(manifest[k]) for k in ("created_at_ns", "created_at"))
-        and not contains_holdout_reference(raw_tenant)
+        and not contains_holdout_reference(raw_workstream)
         and not contains_holdout_reference(arena_id)
     )
 
 
-def _discover_public_manifests(tenants: Iterable[str]) -> list[dict[str, Any]]:
-    """Every Dashboard-safe manifest of ``tenants``, newest first; unreadable or corrupt ones are skipped."""
+def _discover_public_manifests(workstreams: Iterable[str]) -> list[dict[str, Any]]:
+    """Every Dashboard-safe manifest of ``workstreams``, newest first; unreadable or corrupt ones are skipped."""
     root = _runs_root()
     found: list[tuple[tuple[int, int, str], dict[str, Any]]] = []
-    for name in sorted({_safe_tenant(str(t)) for t in tenants if t}):
+    for name in sorted({_safe_workstream(str(t)) for t in workstreams if t}):
         arena_root = root / name / "arena"
         try:
             if not arena_root.is_dir():
@@ -1527,15 +1533,15 @@ def _candidate_task_ids(manifests: Iterable[dict[str, Any]]) -> list[str]:
 
 
 def list_arena_summaries(
-    *, tenants: Iterable[str], db_path: Optional[Path] = None, board: Optional[str] = None
+    *, workstreams: Iterable[str], db_path: Optional[Path] = None, board: Optional[str] = None
 ) -> list[dict[str, Any]]:
-    """Dashboard-safe summaries of every arena of ``tenants``, newest first.
+    """Dashboard-safe summaries of every arena of ``workstreams``, newest first.
 
     Strictly read-only: never creates directories, `kanban.db`, or manifests, and reads `kanban.db`
     with a single ``mode=ro`` query. Corrupt or unreadable manifests are skipped. Summaries never
     carry filesystem paths, holdout counts, or any string that references holdout.
     """
-    found = _discover_public_manifests(tenants)
+    found = _discover_public_manifests(workstreams)
     if not found:
         return []
     arena_ids = [m["arena_id"] for m in found]
@@ -1558,7 +1564,7 @@ def _public_summary(manifest: dict[str, Any], state: dict[str, Any]) -> dict[str
     """Path-free, strictly typed, holdout-scrubbed arena projection shared by every Dashboard payload."""
     return {
         "arena_id": str(manifest["arena_id"]),
-        "tenant": str(manifest["tenant"]),
+        "workstream": str(manifest["workstream"]),
         "repo": _scrub(manifest.get("repo")),
         "target": str(manifest.get("target") or "define"),
         "title": _scrub(manifest.get("title")),
@@ -1574,7 +1580,7 @@ def _public_summary(manifest: dict[str, Any], state: dict[str, Any]) -> dict[str
 
 
 def evaluate_arena_public(
-    *, arena_id: Optional[str] = None, tenant: Optional[str] = None, board: Optional[str] = None
+    *, arena_id: Optional[str] = None, workstream: Optional[str] = None, board: Optional[str] = None
 ) -> dict[str, Any]:
     """`evaluate_arena` with ``spawn_judge=False`` (never writes), projected like `list_arena_summaries`.
 
@@ -1583,7 +1589,7 @@ def evaluate_arena_public(
     """
     not_found = {"ok": False, "error": "No readable arena found for the given selector."}
     try:
-        res = evaluate_arena(arena_id=arena_id, tenant=tenant, spawn_judge=False, board=board, notify=False)
+        res = evaluate_arena(arena_id=arena_id, workstream=workstream, spawn_judge=False, board=board, notify=False)
         if not res.get("ok") or not res.get("manifest_path"):
             return not_found
         path = Path(str(res["manifest_path"]))

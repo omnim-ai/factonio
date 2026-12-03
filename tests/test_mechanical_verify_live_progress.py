@@ -20,7 +20,7 @@ from unittest import mock
 
 from tests._env import isolated_hermes_home
 from tests._harness_fixtures import approval_stub
-from tests._mechanical_verify import MECHANICAL_CHECKS, SHA, TENANT, _ci, _feature_repo, _receipt, _register_repo
+from tests._mechanical_verify import MECHANICAL_CHECKS, SHA, WORKSTREAM, _ci, _feature_repo, _receipt, _register_repo
 from tests.test_verify_harness import _make_repo
 
 NOW = datetime(2026, 12, 1, 12, 0, 0, tzinfo=timezone.utc)
@@ -35,7 +35,7 @@ def _iso(dt: datetime) -> str:
 def _snap(**over: Any) -> dict[str, Any]:
     from factonio.trail.live_progress import new_live_snapshot
 
-    kw: dict[str, Any] = {"tenant": "t1", "repo": "acme-sample", "repo_slug": "acme-sample", "target_mode": "pr",
+    kw: dict[str, Any] = {"workstream": "t1", "repo": "acme-sample", "repo_slug": "acme-sample", "target_mode": "pr",
                           "pr_number": 7, "branch": None, "base_branch": "main", "head_sha": SHA, "ci_policy": "auto",
                           "ci_required": False, "writer_pid": os.getpid(), "now_iso": _iso(NOW)}
     kw.update(over)
@@ -123,7 +123,7 @@ class TestReceiptTimings(unittest.TestCase):
 
 
 class TestLiveSnapshotCore(unittest.TestCase):
-    def test_keys_are_distinct_per_tenant_repo_and_target(self):
+    def test_keys_are_distinct_per_workstream_repo_and_target(self):
         from factonio.trail.live_progress import live_check_key
 
         keys = {
@@ -143,7 +143,7 @@ class TestLiveSnapshotCore(unittest.TestCase):
         self.assertEqual(normalize_live_snapshot(good), good)
         bad_cases = [
             None, [], {**good, "schema_version": 2}, {**good, "schema_version": True}, {**good, "writer_pid": 0},
-            {**good, "writer_pid": True}, {**good, "tenant": ""}, {**good, "tenant": "holdout-x"},
+            {**good, "writer_pid": True}, {**good, "workstream": ""}, {**good, "workstream": "holdout-x"},
             {**good, "repo": " x"}, {**good, "repo_slug": ""}, {**good, "target_mode": "branch"},
             {**good, "pr_number": 0}, {**good, "pr_number": True}, {**good, "target_mode": "local", "branch": None},
             {**good, "head_sha": "abc"}, {**good, "started_at": "yesterday"}, {**good, "updated_at": None},
@@ -259,13 +259,13 @@ class TestLiveSnapshotFiles(unittest.TestCase):
             with self.assertRaises(ValueError):
                 write_live_check_progress({**_snap(), "hooks": [{"name": "holdout/s1.py"}]})
 
-    def test_same_number_targets_in_distinct_repos_and_tenants_never_overwrite(self):
+    def test_same_number_targets_in_distinct_repos_and_workstreams_never_overwrite(self):
         from factonio.trail.live_progress import live_checks_dir, read_live_check_progress, write_live_check_progress
 
         with isolated_hermes_home():
             now = _iso(datetime.now(timezone.utc))
-            for tenant, repo in (("t1", "acme-api"), ("t1", "acme-web"), ("t2", "acme-api")):
-                write_live_check_progress(_snap(tenant=tenant, repo=repo, repo_slug=repo, now_iso=now))
+            for workstream, repo in (("t1", "acme-api"), ("t1", "acme-web"), ("t2", "acme-api")):
+                write_live_check_progress(_snap(workstream=workstream, repo=repo, repo_slug=repo, now_iso=now))
             self.assertEqual(len(list(live_checks_dir().iterdir())), 3)
             out = read_live_check_progress(["t1", "t2"])
             self.assertEqual(sorted(g["repo_slug"] for g in out["t1"]), ["acme-api", "acme-web"])
@@ -318,7 +318,7 @@ class TestLiveSnapshotFiles(unittest.TestCase):
     def test_tracker_clears_only_its_own_snapshot_and_never_raises(self):
         from factonio.trail.live_progress import LiveCheckTracker, live_checks_dir, write_live_check_progress
 
-        target = {"tenant": "t1", "repo": "acme-sample", "repo_slug": "acme-sample", "target_mode": "pr",
+        target = {"workstream": "t1", "repo": "acme-sample", "repo_slug": "acme-sample", "target_mode": "pr",
                   "pr_number": 7, "branch": None, "base_branch": None, "head_sha": None, "ci_policy": "auto",
                   "ci_required": True}
         with isolated_hermes_home():
@@ -388,7 +388,7 @@ class _Observer:
         def spy(event: dict[str, Any]) -> None:
             if inner is not None:
                 inner(event)
-            self.seen.append(read_live_check_progress([TENANT])[TENANT])
+            self.seen.append(read_live_check_progress([WORKSTREAM])[WORKSTREAM])
 
         return run_mechanical_verify_local(repo_spec, **{**kw, "progress_cb": spy})
 
@@ -402,7 +402,7 @@ class TestOrchestratorLifecycle(unittest.TestCase):
             repo, _, head = _feature_repo(home)
             _register_repo(repo)
             observer = _Observer()
-            res = run_mechanical_verify("acme/svc", TENANT, branch="feat", head_sha=head, run_mechanical_checks_fn=observer)
+            res = run_mechanical_verify("acme/svc", WORKSTREAM, branch="feat", head_sha=head, run_mechanical_checks_fn=observer)
             self.assertEqual(res["status"], "pass")
             self.assertTrue(observer.got_progress_cb)
             self.assertTrue(observer.seen and all(len(view) == 1 for view in observer.seen))
@@ -434,7 +434,7 @@ class TestOrchestratorLifecycle(unittest.TestCase):
         with isolated_hermes_home() as home:
             repo, _, head = _feature_repo(home)
             _register_repo(repo)
-            res = run_mechanical_verify("acme/svc", TENANT, branch="feat", head_sha=head, run_mechanical_checks_fn=fixed)
+            res = run_mechanical_verify("acme/svc", WORKSTREAM, branch="feat", head_sha=head, run_mechanical_checks_fn=fixed)
             self.assertEqual((res["status"], len(calls)), ("pass", 1))
             self.assertIsInstance(res["receipt"]["mechanical_checks"]["duration_s"], float)
 
@@ -447,7 +447,7 @@ class TestOrchestratorLifecycle(unittest.TestCase):
             _register_repo(repo)
             with mock.patch("factonio.orchestrator._mv_log", side_effect=RuntimeError("trail down")):
                 with self.assertRaises(RuntimeError):
-                    run_mechanical_verify("acme/svc", TENANT, branch="feat", head_sha=head)
+                    run_mechanical_verify("acme/svc", WORKSTREAM, branch="feat", head_sha=head)
             self.assertTrue(live_checks_dir().is_dir())
             self.assertEqual(list(live_checks_dir().iterdir()), [])
 
@@ -461,7 +461,7 @@ class TestOrchestratorLifecycle(unittest.TestCase):
         with isolated_hermes_home() as home:
             repo, _, _ = _feature_repo(home)
             _register_repo(repo)
-            res = run_mechanical_verify("acme/svc", TENANT, 7, head_sha=SHA, gate_verify_on_ci="always",
+            res = run_mechanical_verify("acme/svc", WORKSTREAM, 7, head_sha=SHA, gate_verify_on_ci="always",
                                            pr_gate_fn=pending_gate)
             self.assertEqual(res["status"], "pending")
             self.assertIsInstance(res["receipt"]["ci_gate"]["duration_s"], float)
@@ -492,7 +492,7 @@ class TestOversizedNumbersFailClosed(unittest.TestCase):
         from factonio.trail.live_progress import LiveCheckTracker, live_checks_dir
 
         tracker = LiveCheckTracker.start(
-            tenant="t1", repo="acme-sample", repo_slug="acme-sample", target_mode="pr", pr_number=7, branch=None,
+            workstream="t1", repo="acme-sample", repo_slug="acme-sample", target_mode="pr", pr_number=7, branch=None,
             base_branch="main", head_sha=SHA, ci_policy="auto", ci_required=True)
         tracker.check_group("ci", "running")
         tracker.check_group("ci", "pass")
@@ -521,7 +521,7 @@ class TestOversizedNumbersFailClosed(unittest.TestCase):
                 self._plant(mutate)
                 self.assertEqual(read_live_check_progress(["t1"]), {"t1": []})
                 client = _client(_load_plugin_api(f"factonio_test_mv_overflow_{i}"))
-                resp = client.get(f"{BASE}/cards?tenant=t1")
+                resp = client.get(f"{BASE}/cards?workstream=t1")
                 self.assertEqual(resp.status_code, 200)
                 self.assertEqual(resp.json()["workstreams"]["t1"]["mechanical_verifications"], [])
 
@@ -560,7 +560,7 @@ class TestTrackerNeverPoisonsCleanup(unittest.TestCase):
 
         with isolated_hermes_home():
             tracker = LiveCheckTracker.start(
-                tenant="t1", repo="acme-sample", repo_slug="acme-sample", target_mode="pr", pr_number=7, branch=None,
+                workstream="t1", repo="acme-sample", repo_slug="acme-sample", target_mode="pr", pr_number=7, branch=None,
                 base_branch=None, head_sha=None, ci_policy="auto", ci_required=False)
             tracker.update(head_sha=SHA, base_branch=TAINTED_BASE)
             self.assertEqual((tracker.snapshot["head_sha"], tracker.snapshot["base_branch"]), (SHA, None))
@@ -581,9 +581,9 @@ class TestTrackerNeverPoisonsCleanup(unittest.TestCase):
 
         self.assertEqual(list(live_checks_dir().iterdir()), [])
         client = _client(_load_plugin_api(f"factonio_test_mv_tainted_{id(home)}"))
-        resp = client.get(f"{BASE}/cards?tenant={TENANT}")
+        resp = client.get(f"{BASE}/cards?workstream={WORKSTREAM}")
         self.assertEqual(resp.status_code, 200)
-        gates = resp.json()["workstreams"][TENANT]["mechanical_verifications"]
+        gates = resp.json()["workstreams"][WORKSTREAM]["mechanical_verifications"]
         self.assertFalse(any(g.get("live") or g.get("status") == "running" for g in gates), gates)
 
     def test_run_with_a_holdout_named_stacked_base_leaks_nothing(self):
@@ -592,7 +592,7 @@ class TestTrackerNeverPoisonsCleanup(unittest.TestCase):
         with isolated_hermes_home() as home:
             repo, _, head = _feature_repo(home)
             _register_repo(repo)
-            res = run_mechanical_verify("acme/svc", TENANT, 7, head_sha=head, gate_verify_on_ci="never",
+            res = run_mechanical_verify("acme/svc", WORKSTREAM, 7, head_sha=head, gate_verify_on_ci="never",
                                            pr_gate_fn=_tainted_base_gate(head))
             self.assertIn(res["status"], ("pass", "fail", "pending"))
             self._assert_not_stuck_running(home)
@@ -605,7 +605,7 @@ class TestTrackerNeverPoisonsCleanup(unittest.TestCase):
             _register_repo(repo)
             with mock.patch("factonio.orchestrator._mv_log", side_effect=RuntimeError("trail down")):
                 with self.assertRaises(RuntimeError):
-                    run_mechanical_verify("acme/svc", TENANT, 7, head_sha=head, gate_verify_on_ci="never",
+                    run_mechanical_verify("acme/svc", WORKSTREAM, 7, head_sha=head, gate_verify_on_ci="never",
                                              pr_gate_fn=_tainted_base_gate(head))
             self._assert_not_stuck_running(home)
 
@@ -644,7 +644,7 @@ class TestOptionalHooksLiveToCompleted(unittest.TestCase):
             repo, head = _optional_hooks_repo(home)
             _register_repo(repo)
             observer = _Observer()
-            res = run_mechanical_verify("acme/svc", TENANT, branch="feat", head_sha=head, run_mechanical_checks_fn=observer)
+            res = run_mechanical_verify("acme/svc", WORKSTREAM, branch="feat", head_sha=head, run_mechanical_checks_fn=observer)
             self.assertEqual(res["status"], "pass")  # (a) a failing optional hook never fails the gate
             live = {h["name"]: h for h in observer.seen[-1][0]["hooks"]}
             self.assertEqual({n: (h["optional"], h["status"]) for n, h in live.items()},
@@ -658,7 +658,7 @@ class TestOptionalHooksLiveToCompleted(unittest.TestCase):
             self.assertEqual(derive_fast_path_from_receipt(receipt, rigor="standard"),
                              derive_fast_path_from_receipt(without, rigor="standard"))
             client = _client(_load_plugin_api("factonio_test_mv_optional_hooks"))
-            (gate,) = client.get(f"{BASE}/cards?tenant={TENANT}").json()["workstreams"][TENANT]["mechanical_verifications"]
+            (gate,) = client.get(f"{BASE}/cards?workstream={WORKSTREAM}").json()["workstreams"][WORKSTREAM]["mechanical_verifications"]
             self.assertEqual((gate["live"], gate["status"]), (False, "pass"))
             # (b) the harness counts stay required-only
             self.assertEqual((gate["counts"]["harness_passed"], gate["counts"]["harness_total"]), (2, 2))
@@ -692,7 +692,7 @@ def _cards(name: str) -> Any:
     from tests.test_mechanical_verify_dashboard import BASE
     from tests.test_watchdog_metrics_api import _client, _load_plugin_api
 
-    resp = _client(_load_plugin_api(name)).get(f"{BASE}/cards?tenant=t1")
+    resp = _client(_load_plugin_api(name)).get(f"{BASE}/cards?workstream=t1")
     resp.content.decode("utf-8")  # strictly valid UTF-8 JSON
     return resp
 
@@ -708,7 +708,7 @@ class TestUnicodeAndPathBarrier(unittest.TestCase):
             lambda d: d["hooks"][0].update(name="lint" + SURROGATE),
             lambda d: d.update(repo="acme" + SURROGATE),
             lambda d: d.update(base_branch="main" + SURROGATE),
-            lambda d: d.update(tenant="t1" + SURROGATE),
+            lambda d: d.update(workstream="t1" + SURROGATE),
             lambda d: d.update(updated_at=d["updated_at"][:-1] + SURROGATE),
             lambda d: d["check_groups"]["ci"].update(started_at=SURROGATE),
             *(lambda d, n=n: d["hooks"][0].update(name=n) for n in PATH_NAMES),
@@ -727,7 +727,7 @@ class TestUnicodeAndPathBarrier(unittest.TestCase):
     def test_tracker_never_publishes_surrogates_and_drops_path_like_planned_hooks(self):
         from factonio.trail.live_progress import LiveCheckTracker, live_checks_dir
 
-        base = {"tenant": "t1", "repo": "acme-sample", "repo_slug": "acme-sample", "target_mode": "pr",
+        base = {"workstream": "t1", "repo": "acme-sample", "repo_slug": "acme-sample", "target_mode": "pr",
                 "pr_number": 7, "branch": None, "base_branch": "main", "head_sha": SHA, "ci_policy": "auto",
                 "ci_required": False}
         for i, over in enumerate(({"repo": "acme" + SURROGATE}, {"branch": "feat" + SURROGATE},
@@ -773,7 +773,7 @@ class TestUnicodeAndPathBarrier(unittest.TestCase):
             from tests.test_mechanical_verify_dashboard import BASE
             from tests.test_watchdog_metrics_api import _client, _load_plugin_api
 
-            trail_resp = _client(_load_plugin_api("factonio_test_mv_unicode_trail")).get(f"{BASE}/trail?tenant=t1")
+            trail_resp = _client(_load_plugin_api("factonio_test_mv_unicode_trail")).get(f"{BASE}/trail?workstream=t1")
             self.assertEqual(trail_resp.status_code, 200)
             trail_resp.content.decode("utf-8")
 
@@ -831,13 +831,13 @@ class TestUnicodeAndPathBarrier(unittest.TestCase):
             head = _commit_all(repo, "feature")
             _git(repo, "checkout", "-q", "main")
             _register_repo(repo)
-            out = run_mechanical_verify("acme/svc", TENANT, branch="feat", head_sha=head)
+            out = run_mechanical_verify("acme/svc", WORKSTREAM, branch="feat", head_sha=head)
             self.assertEqual(out["status"], "fail")
             self.assertNotIn("passwd", json.dumps(out["receipt"]))
             from tests.test_mechanical_verify_dashboard import BASE
             from tests.test_watchdog_metrics_api import _client, _load_plugin_api
 
-            resp = _client(_load_plugin_api("factonio_test_mv_path_hook")).get(f"{BASE}/cards?tenant={TENANT}")
+            resp = _client(_load_plugin_api("factonio_test_mv_path_hook")).get(f"{BASE}/cards?workstream={WORKSTREAM}")
             self.assertEqual(resp.status_code, 200)
             self.assertNotIn("passwd", resp.text)
 
@@ -870,7 +870,7 @@ class TestFifoSnapshotNeverBlocks(unittest.TestCase):
     """A FIFO planted under a canonical 64-hex snapshot name is skipped without blocking: the reader, the real
     ``GET /cards`` route and ``LiveCheckTracker.clear`` all return promptly while regular snapshots still load."""
 
-    TARGET = {"tenant": "t1", "repo": "acme-sample", "repo_slug": "acme-sample", "target_mode": "pr",
+    TARGET = {"workstream": "t1", "repo": "acme-sample", "repo_slug": "acme-sample", "target_mode": "pr",
               "pr_number": 7, "branch": None, "base_branch": "main", "head_sha": SHA, "ci_policy": "auto",
               "ci_required": False}
 

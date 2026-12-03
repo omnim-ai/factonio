@@ -54,23 +54,23 @@ def _tasks() -> dict[str, dict[str, Any]]:
         return {r["id"]: dict(r) for r in conn.execute("SELECT id, title, body, tenant, status FROM tasks")}
 
 
-def _rows(decision: str, tenant: Optional[str] = None) -> list[dict[str, Any]]:
+def _rows(decision: str, workstream: Optional[str] = None) -> list[dict[str, Any]]:
     from factonio import trail
 
-    return [r for r in trail.query_decisions(tenant=tenant, limit=500) if r["decision"] == decision]
+    return [r for r in trail.query_decisions(workstream=workstream, limit=500) if r["decision"] == decision]
 
 
 def _seed(cards: list[tuple[str, str, str, str, Optional[dict[str, Any]]]], *, body: str = "") -> None:
-    """``(id, title, tenant, status, run_metadata)`` cards on Hermes's real schema (via a first real spawn)."""
+    """``(id, title, workstream, status, run_metadata)`` cards on Hermes's real schema (via a first real spawn)."""
     from hermes_cli.kanban_db_connect import connect_closing
 
     with connect_closing(db_path=_board()) as conn:
-        for i, (card_id, title, tenant, status, meta) in enumerate(cards):
+        for i, (card_id, title, workstream, status, meta) in enumerate(cards):
             skill = "factonio:define" if title.startswith("[define]") else "factonio:implement"
             conn.execute(
                 "INSERT INTO tasks (id, title, body, assignee, status, tenant, skills, created_at) "
                 "VALUES (?, ?, ?, 'factonio', ?, ?, ?, ?)",
-                (card_id, title, body, status, tenant, json.dumps([skill]), 100 + i),
+                (card_id, title, body, status, workstream, json.dumps([skill]), 100 + i),
             )
             if meta is not None:
                 conn.execute(
@@ -80,10 +80,10 @@ def _seed(cards: list[tuple[str, str, str, str, Optional[dict[str, Any]]]], *, b
                 )
 
 
-def _merged(number: int, tenant: str = WS) -> None:
+def _merged(number: int, workstream: str = WS) -> None:
     from factonio import trail
 
-    trail.log_decision("merge_pr", tenant=tenant, repo_slug=REPO, phase="merge", why="merged",
+    trail.log_decision("merge_pr", workstream=workstream, repo_slug=REPO, phase="merge", why="merged",
                        evidence={"pr_number": number}, result="merged")
 
 
@@ -444,16 +444,16 @@ class TestToolsAndCli(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             _register(home, max_retries=1)
-            ok = call("factonio_spawn_build", repo=REPO, tenant=WS, title="A", body="Do", unit="api-guards")
+            ok = call("factonio_spawn_build", repo=REPO, workstream=WS, title="A", body="Do", unit="api-guards")
             self.assertEqual(ok["unit"], "api-guards")
             n = len(_tasks())
             for args in ({"unit": "Bad Unit"}, {"allow_retry_overflow": "yes"}, {"allow_closed_workstream": 1}):
-                out = call("factonio_spawn_build", repo=REPO, tenant=WS, title="A", body="Do", **args)
+                out = call("factonio_spawn_build", repo=REPO, workstream=WS, title="A", body="Do", **args)
                 self.assertFalse(out.get("ok", True), out)
             self.assertEqual(len(_tasks()), n)
             out = call("factonio_start", repo=REPO, request="Plan", mode="feature", unit="api-guards")
             self.assertFalse(out.get("ok", True), out)
-            out = call("factonio_spawn_verify", repo=REPO, tenant=WS, pr_number=5, unit="api-guards")
+            out = call("factonio_spawn_verify", repo=REPO, workstream=WS, pr_number=5, unit="api-guards")
             self.assertEqual(out["unit"], "api-guards")
 
     def test_cli_start_unit_and_resolved_limit_output(self):
@@ -490,11 +490,11 @@ class TestUnitStampConflicts(unittest.TestCase):
             _register(home, max_retries=2)
             for body in self.CONFLICTS:
                 with self.subTest(body=body):
-                    out = _call_tool(tools, "factonio_spawn_build", repo=REPO, tenant=WS, title="A", body=body,
+                    out = _call_tool(tools, "factonio_spawn_build", repo=REPO, workstream=WS, title="A", body=body,
                                      unit="auth")
                     self.assertIs(out.get("ok"), False, out)
             # Omitting `unit` cannot smuggle a valid stamp past the Retry guard either.
-            out = _call_tool(tools, "factonio_spawn_build", repo=REPO, tenant=WS, title="A",
+            out = _call_tool(tools, "factonio_spawn_build", repo=REPO, workstream=WS, title="A",
                              body="- Unit: `other`\n")
             self.assertIs(out.get("ok"), False, out)
             self.assertEqual(_tasks(), {})
@@ -509,13 +509,13 @@ class TestUnitStampConflicts(unittest.TestCase):
             _register(home, max_retries=2)
             ids = []
             for i in range(3):  # the initial Build plus max_retries=2 repeat Builds
-                out = _call_tool(tools, "factonio_spawn_build", repo=REPO, tenant=WS, title=f"A{i}",
+                out = _call_tool(tools, "factonio_spawn_build", repo=REPO, workstream=WS, title=f"A{i}",
                                  body="- Unit: `auth`\nDo A", unit="auth")
                 self.assertIs(out.get("ok"), True, out)
                 ids.append(out["task_id"])
             self.assertEqual({parse_unit_slug(_tasks()[t]["body"]) for t in ids}, {"auth"})
             for body in ("Do A", "- Unit: `other`\n"):
-                out = _call_tool(tools, "factonio_spawn_build", repo=REPO, tenant=WS, title="A4", body=body,
+                out = _call_tool(tools, "factonio_spawn_build", repo=REPO, workstream=WS, title="A4", body=body,
                                  unit="auth")
                 self.assertIs(out.get("ok"), False, out)
             self.assertEqual(set(_tasks()), set(ids))
@@ -652,8 +652,8 @@ class TestSpawnSerialization(unittest.TestCase):
             self.assertEqual(set(_tasks()), {first["task_id"], "t_done"})
 
 
-class TestTenantSlugAndShellQuoting(unittest.TestCase):
-    def test_every_entrypoint_rejects_a_tenant_that_is_not_one_path_component(self):
+class TestWorkstreamSlugAndShellQuoting(unittest.TestCase):
+    def test_every_entrypoint_rejects_a_workstream_that_is_not_one_path_component(self):
         from factonio.arena import spawn_arena
         from factonio.orchestrator import spawn_design_card, spawn_build_card, spawn_verification_pair
         from factonio.orchestrator.mechanical_verify import run_mechanical_verify  # the real gate (this module stubs it)
@@ -669,7 +669,7 @@ class TestTenantSlugAndShellQuoting(unittest.TestCase):
             _register(home)
             for name, call in calls.items():
                 for bad in ("foo/bar", "../x", "a\nb", " ws", "holdout-x", *(() if name == "arena" else ("",))):
-                    with self.subTest(name=name, tenant=bad), self.assertRaisesRegex(ValueError, "tenant"):
+                    with self.subTest(name=name, workstream=bad), self.assertRaisesRegex(ValueError, "workstream"):
                         call(bad)
             self.assertEqual(_tasks(), {})
             self.assertFalse((home / "plugin-data" / "factonio" / "runs" / "foo-bar").exists())
@@ -693,14 +693,14 @@ class TestToolNullFlags(unittest.TestCase):
         with isolated_hermes_home() as home:
             _register(home)
             for flag in ("allow_retry_overflow", "allow_closed_workstream"):
-                out = _call_tool(tools, "factonio_spawn_build", repo=REPO, tenant=WS, title="A", body="Do",
+                out = _call_tool(tools, "factonio_spawn_build", repo=REPO, workstream=WS, title="A", body="Do",
                                  **{flag: None})
                 self.assertIs(out.get("ok"), False, out)
                 self.assertIn(f"{flag} must be a boolean", out.get("error", ""))
-            out = _call_tool(tools, "factonio_spawn_design", repo=REPO, tenant=WS, allow_closed_workstream=None)
+            out = _call_tool(tools, "factonio_spawn_design", repo=REPO, workstream=WS, allow_closed_workstream=None)
             self.assertIs(out.get("ok"), False, out)
             self.assertEqual(_tasks(), {})
-            ok = _call_tool(tools, "factonio_spawn_build", repo=REPO, tenant=WS, title="A", body="Do")
+            ok = _call_tool(tools, "factonio_spawn_build", repo=REPO, workstream=WS, title="A", body="Do")
             self.assertIs(ok.get("ok"), True, ok)  # an omitted flag keeps its False default
 
 

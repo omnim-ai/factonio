@@ -1496,7 +1496,7 @@ class TestCliAndTools(unittest.TestCase):
 class TestMergeTrailAudit(unittest.TestCase):
     """Cross-unit: refused merges must not read as gate loosening in `trail --audit`."""
 
-    CTX = {"repo": "acme/sample", "tenant": "demo-stack", "card_id": "t_demo", "actor": "orchestrator"}
+    CTX = {"repo": "acme/sample", "workstream": "demo-stack", "card_id": "t_demo", "actor": "orchestrator"}
 
     def setUp(self) -> None:
         gate = auto_policy_gate()  # exercise the merge domain behind factonio_merge_pr
@@ -1521,7 +1521,7 @@ class TestMergeTrailAudit(unittest.TestCase):
     def _audit(self) -> dict:
         from factonio import trail
 
-        return trail.audit_trail_evidence(tenant=self.CTX["tenant"])
+        return trail.audit_trail_evidence(workstream=self.CTX["workstream"])
 
     def test_refused_stacked_merge_then_bottom_up_is_clean(self):
         with isolated_hermes_home():

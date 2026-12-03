@@ -465,9 +465,9 @@ class TestWatchdogMetricsAndApi(unittest.TestCase):
 
 def _seed_enrichment_db(db_path: Path, now_ts: float) -> None:
     """Cards exercising enriched /cards metadata: recovery, rejects, live runs, statuses."""
-    def task(conn, tid, title, status, tenant, session, skill, created, **extra):
+    def task(conn, tid, title, status, workstream, session, skill, created, **extra):
         cols = ["id", "title", "assignee", "status", "tenant", "session_id", "skills", "created_at", *extra]
-        vals = [tid, title, "factonio", status, tenant, session, json.dumps([skill]), created, *extra.values()]
+        vals = [tid, title, "factonio", status, workstream, session, json.dumps([skill]), created, *extra.values()]
         conn.execute(
             f"INSERT INTO tasks ({', '.join(cols)}) VALUES ({', '.join('?' for _ in cols)})", vals
         )
@@ -534,7 +534,7 @@ class TestCardsEnrichment(_SeededHome):
             for field in self.NEW_FIELDS:
                 self.assertIn(field, c, f"{c['id']} missing {field}")
             # Legacy keys preserved.
-            for legacy in ("id", "title", "status", "phase", "tenant", "parents", "model", "provider",
+            for legacy in ("id", "title", "status", "phase", "workstream", "parents", "model", "provider",
                            "block_kind", "block_reason", "pr", "runs", "elapsed_seconds", "created_at",
                            "completed_at"):
                 self.assertIn(legacy, c)
@@ -755,7 +755,7 @@ class TestTriStateVerdicts(_SeededHome):
         r = client.get("/api/plugins/factonio/metrics?range=7d")
         self.assertEqual(r.status_code, 200)
         self._assert_metrics(r.json())
-        r = client.get("/api/plugins/factonio/cards?tenant=ws-tri")
+        r = client.get("/api/plugins/factonio/cards?workstream=ws-tri")
         self.assertEqual(r.status_code, 200)
         self._assert_cards(r.json())
         r = client.get("/api/plugins/factonio/status")
@@ -809,7 +809,7 @@ class TestShortRanges(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             logged = time.time()
-            trail.log_decision("explicit:window", tenant="ws-win")
+            trail.log_decision("explicit:window", workstream="ws-win")
             db = home / "kanban.db"
 
             def count(r: str, later: float) -> int:
@@ -848,16 +848,16 @@ def _seed_mode_cards(db_path: Path, now_ts: float, report: Path) -> None:
     """Workstream cards stamped the way `orchestrator.start_workstream` stamps them."""
     from factonio.orchestrator import mode_contract_section
 
-    def task(conn, tid, title, tenant, skill, created, body, status="done"):
+    def task(conn, tid, title, workstream, skill, created, body, status="done"):
         conn.execute(
             "INSERT INTO tasks (id, title, assignee, status, tenant, session_id, skills, created_at, body)"
             " VALUES (?, ?, 'factonio', ?, ?, 'sess_m', ?, ?, ?)",
-            (tid, title, status, tenant, json.dumps([skill]), created, body),
+            (tid, title, status, workstream, json.dumps([skill]), created, body),
         )
 
     with _kanban_conn(db_path) as conn:
         task(conn, "t_legacy", "[define] Old work", "ws-legacy", "factonio:define", now_ts - 900,
-             "## Factonio Definition Card\n- Workstream tenant: `ws-legacy`\n")
+             "## Factonio Definition Card\n- Workstream: `ws-legacy`\n")
         task(conn, "t_legacy_impl", "[implement] Old impl", "ws-legacy", "factonio:implement", now_ts - 800, "body")
         task(conn, "t_inv", "[define] [investigate] Why slow", "ws-inv", "factonio:define", now_ts - 700,
              f"- Mode: `investigate`\n- Investigation report path: `{report}`\n\n" + mode_contract_section(
@@ -920,12 +920,12 @@ class TestWorkstreamModes(unittest.TestCase):
             db = trail.trail_db_path()
             self.assertEqual(trail.workstream_modes_from_trail(["ws"]), {})
             self.assertFalse(db.exists())
-            trail.log_decision("start_workstream", tenant="ws", evidence={"mode": "perf"})
-            trail.log_decision("start_workstream", tenant="ws", evidence={"mode": "bogus", "kind": "bug"})
-            trail.log_decision("start_workstream", tenant="ws-inv", evidence={"mode": "investigate"})
-            trail.log_decision("start_workstream", tenant="ws-old", evidence={"kind": "feature"})
-            trail.log_decision("start_workstream", tenant="ws-old", evidence={"kind": "refactor", "read_only": True})
-            trail.log_decision("merge", tenant="ws-x", evidence={"kind": "bug"})
+            trail.log_decision("start_workstream", workstream="ws", evidence={"mode": "perf"})
+            trail.log_decision("start_workstream", workstream="ws", evidence={"mode": "bogus", "kind": "bug"})
+            trail.log_decision("start_workstream", workstream="ws-inv", evidence={"mode": "investigate"})
+            trail.log_decision("start_workstream", workstream="ws-old", evidence={"kind": "feature"})
+            trail.log_decision("start_workstream", workstream="ws-old", evidence={"kind": "refactor", "read_only": True})
+            trail.log_decision("merge", workstream="ws-x", evidence={"kind": "bug"})
             before = db.read_bytes()
             modes = trail.workstream_modes_from_trail(["ws", "ws-inv", "ws-old", "ws-x", "", "ws-none"])
             self.assertEqual(modes, {
@@ -953,7 +953,7 @@ class TestWorkstreamModes(unittest.TestCase):
             report.parent.mkdir()
             report.write_text("# Root cause\n", encoding="utf-8")
             _seed_mode_cards(home / "kanban.db", now_ts, report)
-            trail.log_decision("start_workstream", tenant="ws-trail", evidence={"mode": "perf", "read_only": False})
+            trail.log_decision("start_workstream", workstream="ws-trail", evidence={"mode": "perf", "read_only": False})
             runs_dir = home / "plugin-data" / "factonio" / "runs"
 
             data = metrics.thread_cards(home / "kanban.db", session_id="sess_m")
@@ -961,7 +961,7 @@ class TestWorkstreamModes(unittest.TestCase):
             self.assertEqual(set(ws), {"ws-legacy", "ws-inv", "ws-inv-tag", "ws-inv-hold", "ws-feat", "ws-refactor",
                                        "ws-perf", "ws-trail"})
             self.assertEqual(ws["ws-legacy"], _LEGACY_MODE)
-            # A card-stamped report path is never trusted or exposed: only runs/<tenant>/investigation.md counts.
+            # A card-stamped report path is never trusted or exposed: only runs/<workstream>/investigation.md counts.
             for t in ("ws-inv", "ws-inv-tag", "ws-inv-hold"):
                 self.assertEqual(ws[t], {"mode": "investigate", "read_only": True, "report_exists": False, **_UNENRICHED})
             fallback = runs_dir / "ws-inv-tag" / "investigation.md"
@@ -984,18 +984,18 @@ class TestWorkstreamModes(unittest.TestCase):
             # An empty (but present) report is not ready.
             fallback.parent.mkdir(parents=True)
             fallback.write_text("", encoding="utf-8")
-            self.assertFalse(metrics.thread_cards(home / "kanban.db", tenant="ws-inv-tag")["workstreams"]["ws-inv-tag"]
+            self.assertFalse(metrics.thread_cards(home / "kanban.db", workstream="ws-inv-tag")["workstreams"]["ws-inv-tag"]
                              ["report_exists"])
             fallback.write_text("# Findings\n", encoding="utf-8")
-            self.assertTrue(metrics.thread_cards(home / "kanban.db", tenant="ws-inv-tag")["workstreams"]["ws-inv-tag"]
+            self.assertTrue(metrics.thread_cards(home / "kanban.db", workstream="ws-inv-tag")["workstreams"]["ws-inv-tag"]
                             ["report_exists"])
             (runs_dir / "ws-inv").mkdir()
             (runs_dir / "ws-inv" / "investigation.md").write_text("# Root cause\n", encoding="utf-8")
-            inv = metrics.thread_cards(home / "kanban.db", tenant="ws-inv")["workstreams"]["ws-inv"]
+            inv = metrics.thread_cards(home / "kanban.db", workstream="ws-inv")["workstreams"]["ws-inv"]
             self.assertEqual((inv["report_exists"], inv["closed_reason"]), (True, "investigation_complete"))
 
-            # An explicitly queried tenant with no cards still gets a (legacy) entry.
-            only = metrics.thread_cards(home / "kanban.db", tenant="ws-empty")
+            # An explicitly queried workstream with no cards still gets a (legacy) entry.
+            only = metrics.thread_cards(home / "kanban.db", workstream="ws-empty")
             self.assertEqual((only["cards"], only["workstreams"], only["arenas"]), ([], {"ws-empty": _LEGACY_MODE}, []))
 
     def test_cards_never_create_kanban_trail_or_runs(self):
@@ -1004,14 +1004,14 @@ class TestWorkstreamModes(unittest.TestCase):
         with isolated_hermes_home() as home:
             data_dir = home / "plugin-data"
             client = _api()
-            for url in ("/api/plugins/factonio/cards", "/api/plugins/factonio/cards?tenant=ws-x",
+            for url in ("/api/plugins/factonio/cards", "/api/plugins/factonio/cards?workstream=ws-x",
                         "/api/plugins/factonio/cards?session_id=s1"):
                 r = client.get(url)
                 self.assertEqual(r.status_code, 200, r.text)
-            body = client.get("/api/plugins/factonio/cards?tenant=ws-x").json()
+            body = client.get("/api/plugins/factonio/cards?workstream=ws-x").json()
             self.assertEqual(body["workstreams"], {"ws-x": _LEGACY_MODE})
             self.assertEqual(body["arenas"], [])
-            direct = metrics.thread_cards(home / "kanban.db", tenant="ws-y")
+            direct = metrics.thread_cards(home / "kanban.db", workstream="ws-y")
             self.assertEqual(direct["workstreams"], {"ws-y": _LEGACY_MODE})
             self.assertFalse((home / "kanban.db").exists())
             self.assertFalse(data_dir.exists())
@@ -1022,24 +1022,24 @@ class TestWorkstreamModes(unittest.TestCase):
         with isolated_hermes_home() as home:
             now_ts = time.time()
             _seed_mode_cards(home / "kanban.db", now_ts, home / "nowhere.md")
-            trail.log_decision("start_workstream", tenant="ws-legacy", evidence={"mode": "quick"})
+            trail.log_decision("start_workstream", workstream="ws-legacy", evidence={"mode": "quick"})
             client = _api()
-            body = client.get("/api/plugins/factonio/cards?tenant=ws-legacy").json()
+            body = client.get("/api/plugins/factonio/cards?workstream=ws-legacy").json()
             self.assertEqual(body["workstreams"], {"ws-legacy": {**_LEGACY_MODE, "mode": "quick"}})
             self.assertEqual({c["workstream_mode"] for c in body["cards"]}, {"quick"})
-            inv = client.get("/api/plugins/factonio/cards?tenant=ws-inv").json()["workstreams"]["ws-inv"]
+            inv = client.get("/api/plugins/factonio/cards?workstream=ws-inv").json()["workstreams"]["ws-inv"]
             self.assertEqual((inv["mode"], inv["report_exists"]), ("investigate", False))
             self.assertFalse((home / "plugin-data" / "factonio" / "runs").exists())
 
 
 def _seed_pr_cards(db_path: Path, now_ts: float, cards: list[tuple[str, str, dict | None]]) -> None:
-    """``(task_id, tenant, run metadata)`` implement cards; metadata ``repo`` / ``pr_number`` becomes ``card.pr``."""
+    """``(task_id, workstream, run metadata)`` implement cards; metadata ``repo`` / ``pr_number`` becomes ``card.pr``."""
     with _kanban_conn(db_path) as conn:
-        for i, (tid, tenant, meta) in enumerate(cards):
+        for i, (tid, workstream, meta) in enumerate(cards):
             conn.execute(
                 "INSERT INTO tasks (id, title, assignee, status, tenant, session_id, skills, created_at, body)"
                 " VALUES (?, ?, 'factonio', 'done', ?, 'sess_e', ?, ?, 'body')",
-                (tid, f"[implement] {tid}", tenant, json.dumps(["factonio:implement"]), now_ts - 1000 + i),
+                (tid, f"[implement] {tid}", workstream, json.dumps(["factonio:implement"]), now_ts - 1000 + i),
             )
             if meta is not None:
                 conn.execute(
@@ -1064,7 +1064,7 @@ def _append_filler_decisions(db: Path, count: int) -> None:
     with contextlib.closing(sqlite3.connect(db)) as conn, conn:
         ts = conn.execute("SELECT MAX(ts) FROM decisions").fetchone()[0]
         conn.executemany(
-            "INSERT INTO decisions(id, ts, tenant, decision, why) VALUES (?, ?, 'noise', 'tick', ?)",
+            "INSERT INTO decisions(id, ts, workstream, decision, why) VALUES (?, ?, 'noise', 'tick', ?)",
             [(f"d_{i:012x}", ts, f"filler {i}") for i in range(count)],
         )
 
@@ -1072,8 +1072,8 @@ def _append_filler_decisions(db: Path, count: int) -> None:
 class TestWorkstreamEnrichment(unittest.TestCase):
     """Additive ``max_retries`` / ``merged_prs`` on ``thread_cards()`` ``workstreams`` (read-only, fail-closed)."""
 
-    def _merge(self, trail, number, *, tenant="", repo="acme/api", result="merged", **evidence):
-        return trail.log_decision("merge_pr", tenant=tenant, repo_slug=repo, phase="merge",
+    def _merge(self, trail, number, *, workstream="", repo="acme/api", result="merged", **evidence):
+        return trail.log_decision("merge_pr", workstream=workstream, repo_slug=repo, phase="merge",
                                   evidence={"pr_number": number, **evidence}, result=result)
 
     def test_workstream_repos_newest_public_slug_and_read_only(self):
@@ -1083,12 +1083,12 @@ class TestWorkstreamEnrichment(unittest.TestCase):
             db = trail.trail_db_path()
             self.assertEqual(trail.workstream_repos_from_trail(["ws"]), {})
             self.assertFalse(db.exists())
-            trail.log_decision("start_workstream", tenant="ws", repo_slug="acme-old")
-            trail.log_decision("start_workstream", tenant="ws", repo_slug="acme-api")
-            trail.log_decision("start_workstream", tenant="ws", repo_slug="")
-            trail.log_decision("start_workstream", tenant="ws-leak", repo_slug="acme-ok")
-            trail.log_decision("start_workstream", tenant="ws-leak", repo_slug="acme/holdout-x")
-            trail.log_decision("merge_pr", tenant="ws-merge", repo_slug="acme-api")
+            trail.log_decision("start_workstream", workstream="ws", repo_slug="acme-old")
+            trail.log_decision("start_workstream", workstream="ws", repo_slug="acme-api")
+            trail.log_decision("start_workstream", workstream="ws", repo_slug="")
+            trail.log_decision("start_workstream", workstream="ws-leak", repo_slug="acme-ok")
+            trail.log_decision("start_workstream", workstream="ws-leak", repo_slug="acme/holdout-x")
+            trail.log_decision("merge_pr", workstream="ws-merge", repo_slug="acme-api")
             before = db.read_bytes()
             self.assertEqual(trail.workstream_repos_from_trail(["ws", "ws-leak", "ws-merge", "", "ws-none"]),
                              {"ws": "acme-api", "ws-leak": "acme-ok"})
@@ -1109,33 +1109,33 @@ class TestWorkstreamEnrichment(unittest.TestCase):
             db = trail.trail_db_path()
             self.assertEqual(trail.merged_prs_from_trail(["ws-a"]), {})
             self.assertFalse(db.exists())
-            self._merge(trail, 5, tenant="ws-a")                       # by tenant
-            self._merge(trail, 5, tenant="ws-a")                       # duplicate
-            self._merge(trail, 5, tenant="ws-a", repo="ACME/api")      # case-insensitive duplicate
-            self._merge(trail, 7)                                      # blank tenant, matched by card PR
-            self._merge(trail, 7, tenant="ws-a", repo="")              # repo-less duplicate of #7
+            self._merge(trail, 5, workstream="ws-a")                       # by workstream
+            self._merge(trail, 5, workstream="ws-a")                       # duplicate
+            self._merge(trail, 5, workstream="ws-a", repo="ACME/api")      # case-insensitive duplicate
+            self._merge(trail, 7)                                      # blank workstream, matched by card PR
+            self._merge(trail, 7, workstream="ws-a", repo="")              # repo-less duplicate of #7
             self._merge(trail, 8, repo="acme-api")                     # registry slug alias
-            self._merge(trail, 3, tenant="ws-a", repo="weird slug", url="https://github.com/acme/web/pull/3")
-            self._merge(trail, 4, tenant="ws-a", repo="", url="https://github.com/acme/web/pull/40")
-            self._merge(trail, 12, tenant="ws-a", repo="acme/holdout-api")
-            self._merge(trail, 13, tenant="ws-a", repo="", url="https://github.com/acme/holdouts/pull/13")
-            self._merge(trail, 9, tenant="ws-a", result="refused")
-            self._merge(trail, 10, tenant="ws-a", result="queued")
-            sup = self._merge(trail, 11, tenant="ws-a")
-            trail.log_decision("merge_pr", tenant="ws-a", repo_slug="acme/api", evidence={"pr_number": 11},
+            self._merge(trail, 3, workstream="ws-a", repo="weird slug", url="https://github.com/acme/web/pull/3")
+            self._merge(trail, 4, workstream="ws-a", repo="", url="https://github.com/acme/web/pull/40")
+            self._merge(trail, 12, workstream="ws-a", repo="acme/holdout-api")
+            self._merge(trail, 13, workstream="ws-a", repo="", url="https://github.com/acme/holdouts/pull/13")
+            self._merge(trail, 9, workstream="ws-a", result="refused")
+            self._merge(trail, 10, workstream="ws-a", result="queued")
+            sup = self._merge(trail, 11, workstream="ws-a")
+            trail.log_decision("merge_pr", workstream="ws-a", repo_slug="acme/api", evidence={"pr_number": 11},
                                result="refused", supersedes_id=sup["id"])
             for bad in (True, "6", 0, -1, 6.0, None):
-                self._merge(trail, bad, tenant="ws-a")
-            self._merge(trail, 20, tenant="ws-b")
-            self._merge(trail, 21, repo="acme/other")                  # blank tenant, on no card
-            trail.log_decision("merge_pr", tenant="ws-a", repo_slug="acme/api", evidence=None, result="merged")
-            trail.log_decision("pr_gate", tenant="ws-a", repo_slug="acme/api", evidence={"pr_number": 30},
+                self._merge(trail, bad, workstream="ws-a")
+            self._merge(trail, 20, workstream="ws-b")
+            self._merge(trail, 21, repo="acme/other")                  # blank workstream, on no card
+            trail.log_decision("merge_pr", workstream="ws-a", repo_slug="acme/api", evidence=None, result="merged")
+            trail.log_decision("pr_gate", workstream="ws-a", repo_slug="acme/api", evidence={"pr_number": 30},
                                result="merged")
             before = db.read_bytes()
 
             out = trail.merged_prs_from_trail(
                 ["ws-a", "ws-b", "ws-empty", ""],
-                card_prs_by_tenant={"ws-a": [("acme/api", 7), ("Acme/API", 8), ("bad", True), "junk"]},
+                card_prs_by_workstream={"ws-a": [("acme/api", 7), ("Acme/API", 8), ("bad", True), "junk"]},
                 repo_aliases={"acme-api": "acme/api", "acme/api": "acme/api"},
             )
             self.assertEqual(out["ws-a"], [
@@ -1154,7 +1154,7 @@ class TestWorkstreamEnrichment(unittest.TestCase):
             self.assertEqual(db.read_bytes(), before)
 
             # Without the alias map the slug-only row still matches a card PR via the card repo's slug.
-            plain = trail.merged_prs_from_trail(["ws-c"], card_prs_by_tenant={"ws-c": [("acme/api", 8)]})
+            plain = trail.merged_prs_from_trail(["ws-c"], card_prs_by_workstream={"ws-c": [("acme/api", 8)]})
             self.assertEqual(plain, {"ws-c": [{"repo": None, "number": 8}]})
             self.assertEqual(trail.merged_prs_from_trail([]), {})
             corrupt = home / "corrupt.db"
@@ -1187,9 +1187,9 @@ class TestWorkstreamEnrichment(unittest.TestCase):
         with isolated_hermes_home() as home:
             _write_registry(home, repos, {"default_max_fix_rounds": 4})
             _seed_pr_cards(home / "kanban.db", time.time(), cards)
-            trail.log_decision("start_workstream", tenant="ws-web", repo_slug="acme-web")
-            self._merge(trail, 7, repo="acme/api")                     # blank tenant, stored under slug acme-api
-            self._merge(trail, 6, tenant="acme-api-i1", result="refused")
+            trail.log_decision("start_workstream", workstream="ws-web", repo_slug="acme-web")
+            self._merge(trail, 7, repo="acme/api")                     # blank workstream, stored under slug acme-api
+            self._merge(trail, 6, workstream="acme-api-i1", result="refused")
             _append_filler_decisions(trail.trail_db_path(), 101)       # push the merge outside /trail's window
             stores = [home / "plugin-data" / "factonio" / "repos.json", home / "config.yaml", trail.trail_db_path(),
                       home / "kanban.db"]
@@ -1199,7 +1199,7 @@ class TestWorkstreamEnrichment(unittest.TestCase):
             self.assertEqual({t: ws[t]["max_retries"] for t in ws}, {
                 "acme-api-i1": 5,        # repos.json override (card PR repo)
                 "ws-web": 4,             # config default (start_workstream repo_slug)
-                "acme-web-feature": 4,   # config default (tenant prefix)
+                "acme-web-feature": 4,   # config default (workstream prefix)
                 "acme-bad-x": None, "acme-zero-x": None, "acme-str-x": None,  # invalid stored values
                 "ws-unreg": None, "ws-none": None,                           # unknown / unregistered repo
             })
@@ -1211,7 +1211,7 @@ class TestWorkstreamEnrichment(unittest.TestCase):
 
             # Global default when config.yaml sets none, and fail-closed on an invalid default.
             (home / "config.yaml").unlink()
-            self.assertEqual(metrics.thread_cards(home / "kanban.db", tenant="ws-web")["workstreams"]["ws-web"]
+            self.assertEqual(metrics.thread_cards(home / "kanban.db", workstream="ws-web")["workstreams"]["ws-web"]
                              ["max_retries"], 3)
             _write_registry(home, None, {"default_max_fix_rounds": "x"})
             ws = metrics.thread_cards(home / "kanban.db", session_id="sess_e")["workstreams"]
@@ -1228,7 +1228,7 @@ class TestWorkstreamEnrichment(unittest.TestCase):
             (home / "config.yaml").write_text(": : bad yaml [", encoding="utf-8")
             before = sorted((p.name, p.read_bytes()) for p in [*data_dir.iterdir(), home / "config.yaml"])
             client = _api()
-            r = client.get("/api/plugins/factonio/cards?tenant=acme-api-i1")
+            r = client.get("/api/plugins/factonio/cards?workstream=acme-api-i1")
             self.assertEqual(r.status_code, 200, r.text)
             entry = r.json()["workstreams"]["acme-api-i1"]
             self.assertEqual((entry["max_retries"], entry["merged_prs"]), (None, []))
@@ -1243,7 +1243,7 @@ class TestWorkstreamEnrichment(unittest.TestCase):
         with isolated_hermes_home() as home:
             _write_registry(home, {"acme-api": {"repo": "acme/api", "max_fix_rounds": 5}}, None)
             def cards():
-                return metrics.thread_cards(home / "kanban.db", tenant="acme-api-i1")["workstreams"]
+                return metrics.thread_cards(home / "kanban.db", workstream="acme-api-i1")["workstreams"]
 
             self.assertEqual(cards()["acme-api-i1"]["max_retries"], 5)
             with mock.patch.object(metrics, "list_repos", side_effect=OSError("io")):
@@ -1259,23 +1259,23 @@ class TestWorkstreamEnrichmentFailClosed(unittest.TestCase):
         """``workstreams["acme-api-i1"]`` via ``thread_cards()`` and via HTTP ``GET /cards``."""
         from factonio import metrics
 
-        direct = metrics.thread_cards(home / "kanban.db", tenant="acme-api-i1")["workstreams"]["acme-api-i1"]
-        r = _api().get("/api/plugins/factonio/cards?tenant=acme-api-i1")
+        direct = metrics.thread_cards(home / "kanban.db", workstream="acme-api-i1")["workstreams"]["acme-api-i1"]
+        r = _api().get("/api/plugins/factonio/cards?workstream=acme-api-i1")
         self.assertEqual(r.status_code, 200, r.text)
         return direct, r.json()["workstreams"]["acme-api-i1"]
 
-    def test_oversized_url_pr_number_on_unrelated_tenant_never_crashes_cards(self):
+    def test_oversized_url_pr_number_on_unrelated_workstream_never_crashes_cards(self):
         from factonio import trail
 
         with isolated_hermes_home() as home:
             _write_registry(home, {"acme-api": {"repo": "acme/api"}}, None)
             _seed_pr_cards(home / "kanban.db", time.time(), self._CARDS)
-            trail.log_decision("merge_pr", tenant="other-unrelated-workstream", repo_slug="", phase="merge",
+            trail.log_decision("merge_pr", workstream="other-unrelated-workstream", repo_slug="", phase="merge",
                                result="merged",
                                evidence={"pr_number": 7, "url": "https://github.com/acme/api/pull/" + "7" * 4400})
-            trail.log_decision("merge_pr", tenant="acme-api-i1", repo_slug="acme/api", phase="merge",
+            trail.log_decision("merge_pr", workstream="acme-api-i1", repo_slug="acme/api", phase="merge",
                                result="merged", evidence={"pr_number": 7})
-            trail.log_decision("merge_pr", tenant="ws-other", repo_slug="", phase="merge", result="merged",
+            trail.log_decision("merge_pr", workstream="ws-other", repo_slug="", phase="merge", result="merged",
                                evidence={"pr_number": 9, "url": "https://github.com/acme/web/pull/9"})
             for direct in self._both(home):
                 self.assertEqual(direct["merged_prs"], [{"repo": "acme/api", "number": 7}])
@@ -1293,7 +1293,7 @@ class TestWorkstreamEnrichmentFailClosed(unittest.TestCase):
         with isolated_hermes_home() as home:
             _write_registry(home, {"acme-api": {"repo": "acme/api"}}, None)
             _seed_pr_cards(home / "kanban.db", time.time(), self._CARDS)
-            trail.log_decision("start_workstream", tenant="acme-api-i1", repo_slug="acme-api")
+            trail.log_decision("start_workstream", workstream="acme-api-i1", repo_slug="acme-api")
             cfg = home / "config.yaml"
             for label, raw in cases:
                 with self.subTest(label=label):
@@ -1527,18 +1527,18 @@ class TestHarnessSummary(unittest.TestCase):
             self.assertEqual(r.json()["repo"]["harness"]["required_hooks"], 4)
 
 
-def _seed_arena_cards(db_path: Path, now_ts: float, bodies: dict[str, str], tenant: str = "ws-arena") -> None:
+def _seed_arena_cards(db_path: Path, now_ts: float, bodies: dict[str, str], workstream: str = "ws-arena") -> None:
     with _kanban_conn(db_path) as conn:
         for i, (tid, body) in enumerate(bodies.items()):
             conn.execute(
                 "INSERT INTO tasks (id, title, assignee, status, tenant, session_id, skills, created_at, body)"
                 " VALUES (?, ?, 'factonio', 'running', ?, 'sess_a', ?, ?, ?)",
-                (tid, f"[define] Arena card {i}", tenant, json.dumps(["factonio:define"]), now_ts - 100 + i, body),
+                (tid, f"[define] Arena card {i}", workstream, json.dumps(["factonio:define"]), now_ts - 100 + i, body),
             )
 
 
-def _write_arena_manifest(home: Path, tenant: str, arena_id: str, manifest: object, *, raw: str | None = None) -> None:
-    adir = home / "plugin-data" / "factonio" / "runs" / tenant / "arena" / arena_id
+def _write_arena_manifest(home: Path, workstream: str, arena_id: str, manifest: object, *, raw: str | None = None) -> None:
+    adir = home / "plugin-data" / "factonio" / "runs" / workstream / "arena" / arena_id
     adir.mkdir(parents=True, exist_ok=True)
     (adir / "manifest.json").write_text(raw if raw is not None else json.dumps(manifest), encoding="utf-8")
 
@@ -1560,7 +1560,7 @@ class TestArenaInformationBarrierApi(unittest.TestCase):
                 "t_a5": _arena_stamp("ar_2222222222", "reviewer", "build", "openai"),
             })
             _write_arena_manifest(home, "ws-arena", aid, {
-                "arena_id": aid, "tenant": "ws-arena", "repo": "acme/holdout/repo", "target": "define",
+                "arena_id": aid, "workstream": "ws-arena", "repo": "acme/holdout/repo", "target": "define",
                 "title": "Copy holdout/scenario-1.md", "created_at_ns": 2,
                 "candidates": [
                     {"slot": "c1-holdout-slot", "vendor": "holdout-vendor", "model": "holdout/model", "task_id": "t_a1"},
@@ -1570,20 +1570,20 @@ class TestArenaInformationBarrierApi(unittest.TestCase):
                 "judge": {"task_id": "t_a3", "vendor": "holdout-judge", "model": "holdout/judge-model"},
             })
             for bad_id, manifest in (
-                ("ar_3333333333", {"tenant": "holdout/ws", "target": "define"}),
-                ("ar_4444444444", {"tenant": "other-ws", "target": "define"}),
-                ("ar_5555555555", {"tenant": "ws-arena", "target": "holdout"}),
-                ("ar_6666666666", {"tenant": "ws-arena", "target": "build"}),
+                ("ar_3333333333", {"workstream": "holdout/ws", "target": "define"}),
+                ("ar_4444444444", {"workstream": "other-ws", "target": "define"}),
+                ("ar_5555555555", {"workstream": "ws-arena", "target": "holdout"}),
+                ("ar_6666666666", {"workstream": "ws-arena", "target": "build"}),
             ):
                 _write_arena_manifest(home, "ws-arena", bad_id, {"arena_id": bad_id, "created_at_ns": 1, **manifest})
 
-            r = _api().get("/api/plugins/factonio/cards?tenant=ws-arena")
+            r = _api().get("/api/plugins/factonio/cards?workstream=ws-arena")
             self.assertEqual(r.status_code, 200, r.text)
             self.assertNotIn("holdout", r.text.lower())
             body = r.json()
             self.assertEqual([a["arena_id"] for a in body["arenas"]], [aid])
             arena = body["arenas"][0]
-            self.assertEqual((arena["tenant"], arena["repo"], arena["target"], arena["title"]),
+            self.assertEqual((arena["workstream"], arena["repo"], arena["target"], arena["title"]),
                              ("ws-arena", None, "define", None))
             self.assertEqual([{k: c[k] for k in ("slot", "vendor", "model", "task_id")} for c in arena["candidates"]], [
                 {"slot": None, "vendor": None, "model": None, "task_id": "t_a1"},
@@ -1615,14 +1615,14 @@ class TestArenaInformationBarrierApi(unittest.TestCase):
         self.assertEqual(_created_ns({"created_at_ns": True}), 0)
         with isolated_hermes_home() as home:
             _seed_arena_cards(home / "kanban.db", time.time(), {"t_c1": "plain body"})
-            good = {"arena_id": "ar_aaaaaaaaaa", "tenant": "ws-arena", "target": "define", "title": "Good",
+            good = {"arena_id": "ar_aaaaaaaaaa", "workstream": "ws-arena", "target": "define", "title": "Good",
                     "created_at_ns": 5_000_000_000, "candidates": []}
             _write_arena_manifest(home, "ws-arena", "ar_aaaaaaaaaa", good)
             _write_arena_manifest(home, "ws-arena", "ar_bbbbbbbbbb", None, raw=(
-                '{"arena_id": "ar_bbbbbbbbbb", "tenant": "ws-arena", "target": "define", "created_at_ns": 1e309}'))
+                '{"arena_id": "ar_bbbbbbbbbb", "workstream": "ws-arena", "target": "define", "created_at_ns": 1e309}'))
             _write_arena_manifest(home, "ws-arena", "ar_cccccccccc", None, raw=(
-                '{"arena_id": "ar_cccccccccc", "tenant": "ws-arena", "target": "define", "created_at": -1e309}'))
-            r = _api().get("/api/plugins/factonio/cards?tenant=ws-arena")
+                '{"arena_id": "ar_cccccccccc", "workstream": "ws-arena", "target": "define", "created_at": -1e309}'))
+            r = _api().get("/api/plugins/factonio/cards?workstream=ws-arena")
             self.assertEqual(r.status_code, 200, r.text)
             arenas = r.json()["arenas"]
             self.assertEqual([(a["arena_id"], a["title"], a["created_at"]) for a in arenas], [("ar_aaaaaaaaaa", "Good", 5)])
@@ -1643,14 +1643,14 @@ class TestArenaInformationBarrierApi(unittest.TestCase):
             aid = "ar_dddddddddd"
             _seed_arena_cards(home / "kanban.db", time.time(), {
                 "t_j1": _arena_stamp(aid, "judge", "define", "google"),
-            }, tenant="ws-cv")
+            }, workstream="ws-cv")
             for raw_cv, expected in cases:
                 with self.subTest(cross_vendor=raw_cv):
                     _write_arena_manifest(home, "ws-cv", aid, None, raw=(
-                        '{"arena_id": "ar_dddddddddd", "tenant": "ws-cv", "target": "define", "created_at_ns": 7,'
+                        '{"arena_id": "ar_dddddddddd", "workstream": "ws-cv", "target": "define", "created_at_ns": 7,'
                         ' "candidates": [], "judge": {"task_id": "t_j1", "vendor": "google", "model": "gemini",'
                         f' "cross_vendor": {raw_cv}}}}}'))
-                    r = _api().get("/api/plugins/factonio/cards?tenant=ws-cv")
+                    r = _api().get("/api/plugins/factonio/cards?workstream=ws-cv")
                     self.assertEqual(r.status_code, 200, r.text)
                     self.assertNotIn("holdout", r.text.lower())
                     judge = r.json()["arenas"][0]["judge"]
@@ -1664,13 +1664,13 @@ class TestArenaInformationBarrierApi(unittest.TestCase):
             _seed_arena_cards(home / "kanban.db", time.time(), {
                 "t_c1": _arena_stamp(aid, "candidate", "define", "openai", slot="c1"),
                 "t_j1": _arena_stamp(aid, "judge", "define", "google"),
-            }, tenant="ws-typed")
+            }, workstream="ws-typed")
             _write_arena_manifest(home, "ws-typed", aid, None, raw=(
-                '{"arena_id": "ar_eeeeeeeeee", "tenant": "ws-typed", "target": "define", "created_at_ns": 9e9,'
+                '{"arena_id": "ar_eeeeeeeeee", "workstream": "ws-typed", "target": "define", "created_at_ns": 9e9,'
                 ' "repo": {"p": "holdout/r"}, "title": 1e309,'
                 ' "candidates": [{"slot": ["holdout"], "vendor": 1e309, "model": {"x": "holdout/m"}, "task_id": "t_c1"}],'
                 ' "judge": {"task_id": "t_j1", "vendor": ["holdout/v"], "label": 1e309, "cross_vendor": true}}'))
-            r = _api().get("/api/plugins/factonio/cards?tenant=ws-typed")
+            r = _api().get("/api/plugins/factonio/cards?workstream=ws-typed")
             self.assertEqual(r.status_code, 200, r.text)
             self.assertNotIn("holdout", r.text.lower())
             arena = r.json()["arenas"][0]
@@ -1690,7 +1690,7 @@ class TestTrailInformationBarrierApi(unittest.TestCase):
 
         with isolated_hermes_home():
             leak = trail.log_decision(
-                "arena_synthesis", tenant="ws-t", phase="define", actor="judge",
+                "arena_synthesis", workstream="ws-t", phase="define", actor="judge",
                 why="Judge read holdout/scenario-1.md before synthesis",
                 result="merged spec; see runs/ws-t/holdout/",
                 evidence={
@@ -1700,11 +1700,11 @@ class TestTrailInformationBarrierApi(unittest.TestCase):
                                "holdout_dir": "/x"},
                 },
             )
-            normal = trail.log_decision("merge", tenant="ws-t", phase="merge", actor="orchestrator", why="CI green",
+            normal = trail.log_decision("merge", workstream="ws-t", phase="merge", actor="orchestrator", why="CI green",
                                         evidence={"pr": 7, "checks": ["unit", "lint"]})
             client = _api()
             base = "/api/plugins/factonio"
-            listing = client.get(f"{base}/trail?tenant=ws-t")
+            listing = client.get(f"{base}/trail?workstream=ws-t")
             detail = client.get(f"{base}/trail/{leak['id']}")
             for r in (listing, detail):
                 self.assertEqual(r.status_code, 200, r.text)
@@ -1713,7 +1713,7 @@ class TestTrailInformationBarrierApi(unittest.TestCase):
             row = detail.json()["decision"]
             self.assertEqual(row["evidence"], {"kind": "define", "winner": "c1",
                                                "nested": {"note": "[redacted]", "items": ["ok", "[redacted]", 7]}})
-            self.assertEqual((row["why"], row["result"], row["decision"], row["tenant"]),
+            self.assertEqual((row["why"], row["result"], row["decision"], row["workstream"]),
                              ("[redacted]", "[redacted]", "arena_synthesis", "ws-t"))
             by_id = {d["id"]: d for d in listing.json()["decisions"]}
             self.assertEqual(by_id[leak["id"]], row)
@@ -1793,9 +1793,9 @@ class TestLocalBranchVerificationStatus(unittest.TestCase):
             ok = status(db, repo="acme/svc", branch="feat/x", head_sha=_SHA.upper())
             self.assertEqual((ok["verified"], ok["mode"], ok["consensus"], ok["base_branch"]),
                              (True, "standard", "pass", "main"))
-            self.assertTrue(status(db, repo="ACME/svc", branch="feat/x", head_sha=_SHA, tenant="ws-loc")["verified"])
+            self.assertTrue(status(db, repo="ACME/svc", branch="feat/x", head_sha=_SHA, workstream="ws-loc")["verified"])
             for kwargs in ({"head_sha": "cd" * 20}, {"branch": "feat/x2"}, {"repo": "acme/other"},
-                           {"tenant": "ws-other"}, {"head_sha": _SHA[:12]}):
+                           {"workstream": "ws-other"}, {"head_sha": _SHA[:12]}):
                 with self.subTest(kwargs=kwargs):
                     args = {"repo": "acme/svc", "branch": "feat/x", "head_sha": _SHA, **kwargs}
                     self.assertFalse(status(db, **args)["verified"])
@@ -1864,8 +1864,8 @@ class TestPublishPrApi(unittest.TestCase):
                 {**self.OK, "title": None}, {**self.OK, "branch": True}, {**self.OK, "branch": 12},
                 {**self.OK, "branch": {"x": 1}}, {**self.OK, "repo": ["acme/svc"]}, {**self.OK, "draft": "true"},
                 {**self.OK, "draft": 1}, {**self.OK, "draft": None}, {**self.OK, "body": 5},
-                {**self.OK, "body": "x\x00"}, {**self.OK, "base_branch": False}, {**self.OK, "tenant": "../ws"},
-                {**self.OK, "tenant": "ws/a"}, {**self.OK, "card_id": 3},
+                {**self.OK, "body": "x\x00"}, {**self.OK, "base_branch": False}, {**self.OK, "workstream": "../ws"},
+                {**self.OK, "workstream": "ws/a"}, {**self.OK, "card_id": 3},
             ]
             with mock.patch.object(mod._repos, "publish_pr", side_effect=AssertionError("must not publish")):
                 for payload in bad:
@@ -1918,15 +1918,15 @@ class TestPublishPrApi(unittest.TestCase):
                          "url": "https://github.com/acme/svc/pull/12", "head_sha": _SHA}
             with mock.patch.object(mod._repos, "publish_pr", return_value=published) as pub:
                 r = client.post(f"{_CP}/publish-pr", json={**self.OK, "expected_head_sha": _SHA.upper(),
-                                                           "body": "## Why\nx", "draft": True, "tenant": "ws-pub"})
+                                                           "body": "## Why\nx", "draft": True, "workstream": "ws-pub"})
             self.assertEqual(r.status_code, 200, r.text)
             self.assertEqual((r.json()["pr_number"], r.json()["verification"]["mode"]), (12, "standard"))
             args, kwargs = pub.call_args
             self.assertEqual(args, ("acme/svc", "feat/x"))
             self.assertEqual(
-                {k: kwargs[k] for k in ("expected_head_sha", "remote", "actor", "base_branch", "draft", "body", "tenant")},
+                {k: kwargs[k] for k in ("expected_head_sha", "remote", "actor", "base_branch", "draft", "body", "workstream")},
                 {"expected_head_sha": _SHA, "remote": "origin", "actor": "human", "base_branch": "main",
-                 "draft": True, "body": "## Why\nx", "tenant": "ws-pub"},
+                 "draft": True, "body": "## Why\nx", "workstream": "ws-pub"},
             )
             self.assertNotIn("body_file", kwargs)
             for res, code in (({"ok": False, "refused": True, "error": "HEAD drift"}, 409),
@@ -1967,7 +1967,7 @@ class TestInvestigationReportApi(unittest.TestCase):
             client = _api()
             r = client.get(f"{_CP}/workstreams/ws-inv/report")
             self.assertEqual(r.status_code, 200, r.text)
-            self.assertEqual(r.json(), {"ok": True, "exists": False, "tenant": "ws-inv", "filename": "investigation.md",
+            self.assertEqual(r.json(), {"ok": True, "exists": False, "workstream": "ws-inv", "filename": "investigation.md",
                                         "content": None, "updated_at": None, "size_bytes": 0, "truncated": False,
                                         "redacted": False})
             self.assertFalse(self._runs(home).exists(), "the viewer never creates runs/ directories")
@@ -1979,7 +1979,7 @@ class TestInvestigationReportApi(unittest.TestCase):
                              (True, "# Findings\n\nSlow query in `db.py`.\n", False, False))
             self.assertTrue(body["updated_at"].endswith("Z"))
             self.assertEqual(body["size_bytes"], len("# Findings\n\nSlow query in `db.py`.\n"))
-            # Mixed-case tenants resolve to the same safe run directory the orchestrator writes.
+            # Mixed-case workstreams resolve to the same safe run directory the orchestrator writes.
             self.assertEqual(client.get(f"{_CP}/workstreams/WS-Inv/report").json()["content"], body["content"])
             (run / "investigation.md").write_text("ok line\nsee holdout/scenario-1.md\nend\n", encoding="utf-8")
             scrubbed = client.get(f"{_CP}/workstreams/ws-inv/report")
@@ -1998,15 +1998,15 @@ class TestInvestigationReportApi(unittest.TestCase):
             (run / "investigation.md").write_bytes(b"PK\x00\x01binary")
             self.assertEqual(client.get(f"{_CP}/workstreams/ws-inv/report").status_code, 422)
 
-    def test_tenant_validation_and_confinement(self):
+    def test_workstream_validation_and_confinement(self):
         import os as _os
 
         with isolated_hermes_home() as home:
             client = _api()
-            for tenant in ("..", ".hidden", "-x", "a..b", "holdout", "ws-holdout-1", "a%00b", "a%0Ab", "a b",
+            for workstream in ("..", ".hidden", "-x", "a..b", "holdout", "ws-holdout-1", "a%00b", "a%0Ab", "a b",
                            "x" * 129, "%2E%2E", "ws%5Cx", "ws~1"):
-                with self.subTest(tenant=tenant):
-                    r = client.get(f"{_CP}/workstreams/{tenant}/report")
+                with self.subTest(workstream=workstream):
+                    r = client.get(f"{_CP}/workstreams/{workstream}/report")
                     self.assertIn(r.status_code, (404, 422), r.text)
                     self.assertNotEqual(r.status_code, 200)
             self.assertEqual(client.get(f"{_CP}/workstreams/a%2Fb/report").status_code, 404)
@@ -2020,9 +2020,9 @@ class TestInvestigationReportApi(unittest.TestCase):
             (runs / "ws-dir" / "investigation.md").mkdir(parents=True)
             (runs / "ws-fifo").mkdir()
             _os.mkfifo(runs / "ws-fifo" / "investigation.md")
-            for tenant in ("ws-link", "ws-dirlink", "ws-dir", "ws-fifo"):
-                with self.subTest(tenant=tenant):
-                    r = client.get(f"{_CP}/workstreams/{tenant}/report")
+            for workstream in ("ws-link", "ws-dirlink", "ws-dir", "ws-fifo"):
+                with self.subTest(workstream=workstream):
+                    r = client.get(f"{_CP}/workstreams/{workstream}/report")
                     self.assertEqual(r.status_code, 403, r.text)
                     self.assertNotIn("SECRET", r.text)
                     self.assertNotIn("ESCAPED", r.text)
@@ -2250,8 +2250,8 @@ class TestPanelAndArenaEvaluateApi(unittest.TestCase):
             url = f"{_CP}/panels/evaluate"
             for payload in (None, [], {}, {"pr_number": 3, "branch": "feat/x"}, {"pr_number": True},
                             {"pr_number": "3"}, {"pr_number": 0}, {"pr_number": 2.0}, {"branch": ""},
-                            {"branch": 5}, {"panel_id": None}, {"tenant": "../x"}, {"record": False},
-                            {"tenant": "ws", "board": "x"}):
+                            {"branch": 5}, {"panel_id": None}, {"workstream": "../x"}, {"record": False},
+                            {"workstream": "ws", "board": "x"}):
                 with self.subTest(payload=payload):
                     self.assertEqual(client.post(url, json=payload).status_code, 422)
             self.assertEqual(client.post(url, json={"pr_number": 9}).status_code, 404)
@@ -2259,7 +2259,7 @@ class TestPanelAndArenaEvaluateApi(unittest.TestCase):
             for lane in res["panel"]["lanes"]:
                 _cp_complete(lane["verify_code_task_id"], "pass", findings=["see holdout/s.md"])
                 _cp_complete(lane["verify_behavior_task_id"], "pass")
-            r = client.post(url, json={"tenant": "ws-pan", "pr_number": 9})
+            r = client.post(url, json={"workstream": "ws-pan", "pr_number": 9})
             self.assertEqual(r.status_code, 200, r.text)
             self.assertEqual((r.json()["consensus"], r.json()["merge_allowed"]), ("pass", True))
             self.assertNotIn("holdout", r.text.lower())
@@ -2273,8 +2273,8 @@ class TestPanelAndArenaEvaluateApi(unittest.TestCase):
             client = _api()
             url = f"{_CP}/arenas/evaluate"
             for payload in (None, [], {}, {"arena_id": "ar_1111111111", "spawn_judge": True}, {"arena_id": 5},
-                            {"arena_id": "../ar_1"}, {"arena_id": "AR_11111111"}, {"tenant": "../x"},
-                            {"tenant": "ws", "judge_model": "x"}):
+                            {"arena_id": "../ar_1"}, {"arena_id": "AR_11111111"}, {"workstream": "../x"},
+                            {"workstream": "ws", "judge_model": "x"}):
                 with self.subTest(payload=payload):
                     self.assertEqual(client.post(url, json=payload).status_code, 422)
             self.assertEqual(client.post(url, json={"arena_id": "ar_1111111111"}).status_code, 404)
@@ -2284,7 +2284,7 @@ class TestPanelAndArenaEvaluateApi(unittest.TestCase):
                 "t_a2": _arena_stamp(aid, "candidate", "define", "openai", slot="c2"),
             })
             _write_arena_manifest(home, "ws-arena", aid, {
-                "arena_id": aid, "tenant": "ws-arena", "repo": "acme/svc", "target": "define",
+                "arena_id": aid, "workstream": "ws-arena", "repo": "acme/svc", "target": "define",
                 "title": "Pick a spec", "created_at_ns": 5,
                 "candidates": [
                     {"slot": "c1", "vendor": "anthropic", "model": "holdout/m", "task_id": "t_a1",
@@ -2298,7 +2298,7 @@ class TestPanelAndArenaEvaluateApi(unittest.TestCase):
                 return sorted((str(p), p.stat().st_mtime_ns) for p in data_dir.rglob("*"))
 
             before = snapshot()
-            for payload in ({"arena_id": aid}, {"tenant": "ws-arena"}, {"arena_id": aid, "tenant": "ws-arena"}):
+            for payload in ({"arena_id": aid}, {"workstream": "ws-arena"}, {"arena_id": aid, "workstream": "ws-arena"}):
                 with self.subTest(payload=payload):
                     r = client.post(url, json=payload)
                     self.assertEqual(r.status_code, 200, r.text)
@@ -2306,7 +2306,7 @@ class TestPanelAndArenaEvaluateApi(unittest.TestCase):
                     self.assertNotIn("holdout", r.text.lower())
                     self.assertNotIn(str(home), r.text)
                     self.assertNotIn("manifest_path", body)
-                    self.assertEqual((body["ok"], body["arena_id"], body["tenant"], body["repo"]),
+                    self.assertEqual((body["ok"], body["arena_id"], body["workstream"], body["repo"]),
                                      (True, aid, "ws-arena", "acme/svc"))
                     self.assertEqual([c["model"] for c in body["candidates"]], [None, "gpt"])
                     self.assertIsNone(body["judge"])
@@ -2325,33 +2325,33 @@ class TestPanelAndArenaEvaluateApi(unittest.TestCase):
             for i, bad in enumerate((123, True, "c1", {"slot": "c1"})):
                 aid = f"ar_{i + 2}{i + 2}{i + 2}{i + 2}222222"
                 with self.subTest(candidates=bad):
-                    _write_arena_manifest(home, "ws-c", aid, {"arena_id": aid, "tenant": "ws-c", "candidates": bad,
+                    _write_arena_manifest(home, "ws-c", aid, {"arena_id": aid, "workstream": "ws-c", "candidates": bad,
                                                                "created_at_ns": 10 + i})
-                    r = client.post(url, json={"arena_id": aid, "tenant": "ws-c"})
+                    r = client.post(url, json={"arena_id": aid, "workstream": "ws-c"})
                     self.assertEqual(r.status_code, 404, r.text)
-                    self.assertEqual(client.post(url, json={"tenant": "ws-c"}).status_code, 404)
+                    self.assertEqual(client.post(url, json={"workstream": "ws-c"}).status_code, 404)
                     cards = client.get(f"{_CP}/cards")
                     self.assertEqual(cards.status_code, 200, cards.text)
             good = "ar_9999999999"
-            _write_arena_manifest(home, "ws-c", good, {"arena_id": good, "tenant": "ws-c", "candidates": [],
+            _write_arena_manifest(home, "ws-c", good, {"arena_id": good, "workstream": "ws-c", "candidates": [],
                                                         "created_at_ns": 1})
             self.assertEqual(client.post(url, json={"arena_id": good}).status_code, 200)
-            self.assertEqual(client.post(url, json={"tenant": "ws-c"}).status_code, 404, "newest manifest is corrupt")
+            self.assertEqual(client.post(url, json={"workstream": "ws-c"}).status_code, 404, "newest manifest is corrupt")
 
 
 def _seed_archive_cards(db_path: Path, cards: list[tuple[str, str, str]]) -> None:
-    """``(id, tenant, status)`` Factonio implement cards."""
+    """``(id, workstream, status)`` Factonio implement cards."""
     with _kanban_conn(db_path) as conn:
-        for i, (card_id, tenant, status) in enumerate(cards):
+        for i, (card_id, workstream, status) in enumerate(cards):
             conn.execute(
                 "INSERT INTO tasks (id, title, assignee, status, tenant, skills, created_at) "
                 "VALUES (?, ?, 'factonio', ?, ?, ?, ?)",
-                (card_id, f"[implement] {card_id}", status, tenant, json.dumps(["factonio:implement"]), 100 + i),
+                (card_id, f"[implement] {card_id}", status, workstream, json.dumps(["factonio:implement"]), 100 + i),
             )
 
 
 class TestWorkstreamArchiveApi(unittest.TestCase):
-    """`POST /workstreams/{tenant}/archive`: fail-closed validation and status mapping."""
+    """`POST /workstreams/{workstream}/archive`: fail-closed validation and status mapping."""
 
     def test_validation_rejects_before_touching_kanban(self):
         with isolated_hermes_home() as home:
@@ -2364,9 +2364,9 @@ class TestWorkstreamArchiveApi(unittest.TestCase):
                 with self.subTest(body=body):
                     r = client.post(url, json=body) if body is not None else client.post(url)
                     self.assertEqual(r.status_code, 422, r.text)
-            for tenant in ("a..b", "-x", "x" * 200, "ws%20a", "holdout-ws"):
-                with self.subTest(tenant=tenant):
-                    r = client.post(f"{_CP}/workstreams/{tenant}/archive", json={"confirmed": True})
+            for workstream in ("a..b", "-x", "x" * 200, "ws%20a", "holdout-ws"):
+                with self.subTest(workstream=workstream):
+                    r = client.post(f"{_CP}/workstreams/{workstream}/archive", json={"confirmed": True})
                     self.assertEqual(r.status_code, 422, r.text)
             self.assertFalse((home / "kanban.db").exists())
 
@@ -2395,7 +2395,7 @@ class TestWorkstreamArchiveApi(unittest.TestCase):
             self.assertEqual((body["ok"], body["archived"], body["archived_count"]), (True, True, 2))
             cards = client.get(f"{_CP}/cards").json()["cards"]
             self.assertEqual(sorted(c["id"] for c in cards), ["t_b1", "t_b2"])
-            self.assertEqual(client.get(f"{_CP}/cards", params={"tenant": "ws-a"}).json()["cards"], [])
+            self.assertEqual(client.get(f"{_CP}/cards", params={"workstream": "ws-a"}).json()["cards"], [])
             again = client.post(url, json={"confirmed": True})
             self.assertEqual(again.status_code, 200, again.text)
             self.assertEqual((again.json()["already_archived"], again.json()["archived_count"]), (True, 0))
@@ -2439,10 +2439,10 @@ class TestWorkstreamArchiveApi(unittest.TestCase):
             self.assertNotIn("holdout", r.text.lower())
 
 
-def _ua_card(cid, phase, *, status="done", verdict=None, created: object = 0, tenant: object = "ws", pr=None,
+def _ua_card(cid, phase, *, status="done", verdict=None, created: object = 0, workstream: object = "ws", pr=None,
              branch=None, parents=(), panel_id=None, unit=None):
     return {
-        "id": cid, "phase": phase, "status": status, "verdict": verdict, "created_at": created, "tenant": tenant,
+        "id": cid, "phase": phase, "status": status, "verdict": verdict, "created_at": created, "workstream": workstream,
         "pr": {"repo": pr[0], "number": pr[1]} if pr else None,
         "local_target": {"branch": branch} if branch else None,
         "parents": list(parents), "panel_id": panel_id, "unit": unit,
@@ -2538,7 +2538,7 @@ class TestUnresolvedAttentionCore(unittest.TestCase):
         self.assertEqual(self._count([blk, older]), 1)
         for other in (
             _ua_card("t_x", "implement", pr=("a/b", 2), created=20),
-            _ua_card("t_x", "implement", pr=("a/b", 1), created=20, tenant="ws-2"),
+            _ua_card("t_x", "implement", pr=("a/b", 1), created=20, workstream="ws-2"),
             _ua_card("t_x", "implement", branch="feat", created=20),
         ):
             self.assertEqual(self._count([blk, other]), 1, other)
@@ -2598,15 +2598,15 @@ class TestUnresolvedAttentionCore(unittest.TestCase):
         open_rej = _ua_card("t_r", "verify-diff", verdict="reject", pr=("acme/api", 8))
         cards = [ask, inc, open_rej]
 
-        def count(merged, tenant="ws"):
-            return _unresolved_attention_count(cards, merged_prs_by_tenant={tenant: merged})
+        def count(merged, workstream="ws"):
+            return _unresolved_attention_count(cards, merged_prs_by_workstream={workstream: merged})
 
         self.assertEqual(_unresolved_attention_count(cards), 3)
         self.assertEqual(count([{"repo": "acme/api", "number": 7}]), 1)
         self.assertEqual(count([{"repo": "ACME/Api", "number": 7}]), 1)
         self.assertEqual(count([{"repo": "", "number": 7}]), 1)
         self.assertEqual(count([{"number": 7}]), 1)
-        self.assertEqual(count([{"repo": "acme/api", "number": 7}], tenant="ws-2"), 3)  # other tenant
+        self.assertEqual(count([{"repo": "acme/api", "number": 7}], workstream="ws-2"), 3)  # other workstream
         for bad in ([{"repo": "other/api", "number": 7}], [{"repo": "acme/api", "number": "7"}],
                     [{"repo": "acme/api", "number": True}], [7], [None], [{"repo": "acme/api", "number": 0}], []):
             self.assertEqual(count(bad), 3, bad)
@@ -2635,19 +2635,19 @@ class TestUnresolvedAttentionCore(unittest.TestCase):
         nan = _ua_card("t_y", "implement", pr=("a/b", 1), created=float("nan"))
         self.assertEqual(self._count([rej, nan]), 1)
 
-    def test_cross_unit_and_cross_tenant_never_supersede(self):
+    def test_cross_unit_and_cross_workstream_never_supersede(self):
         rej = _ua_card("t_r", "verify-diff", verdict="reject", pr=("a/b", 1), created=10)
         other_pr = _ua_card("t_fix", "implement", pr=("a/b", 2), created=20)
         other_repo = _ua_card("t_fix2", "implement", pr=("c/d", 1), created=20)
-        other_tenant = _ua_card("t_fix3", "implement", pr=("a/b", 1), created=20, tenant="ws-2")
+        other_workstream = _ua_card("t_fix3", "implement", pr=("a/b", 1), created=20, workstream="ws-2")
         define = _ua_card("t_def", "define", created=20)
-        self.assertEqual(self._count([rej, other_pr, other_repo, other_tenant, define]), 1)
+        self.assertEqual(self._count([rej, other_pr, other_repo, other_workstream, define]), 1)
         local_rej = _ua_card("t_lr", "verify-diff", verdict="reject", branch="feat", created=10)
         other_branch = _ua_card("t_lf", "implement", branch="feat-2", created=20)
         self.assertEqual(self._count([local_rej, other_branch]), 1)
-        none_tenant = _ua_card("t_nt", "verify-diff", verdict="reject", pr=("a/b", 1), created=10, tenant=None)
-        empty_tenant = _ua_card("t_et", "implement", pr=("a/b", 1), created=20, tenant="")
-        self.assertEqual(self._count([none_tenant, empty_tenant]), 0)  # `tenant or ""` groups them
+        none_workstream = _ua_card("t_nt", "verify-diff", verdict="reject", pr=("a/b", 1), created=10, workstream=None)
+        empty_workstream = _ua_card("t_et", "implement", pr=("a/b", 1), created=20, workstream="")
+        self.assertEqual(self._count([none_workstream, empty_workstream]), 0)  # `workstream or ""` groups them
 
     def test_panel_peers_never_supersede_each_other(self):
         a = _ua_card("t_pa", "verify-diff", verdict="reject", pr=("a/b", 1), created=10, panel_id="vp_1")
@@ -2797,7 +2797,7 @@ class TestUnresolvedAttentionApi(_SeededHome):
         r_status = client.get("/api/plugins/factonio/status")
         self.assertEqual(r_status.status_code, 200, r_status.text)
         self._assert_counts(r_status.json()["counts"])
-        r_cards = client.get("/api/plugins/factonio/cards?tenant=ws-ua")
+        r_cards = client.get("/api/plugins/factonio/cards?workstream=ws-ua")
         self.assertEqual(r_cards.status_code, 200, r_cards.text)
         self._assert_counts(r_cards.json()["counts"])
         self.assertNotIn("t_arch", {c["id"] for c in r_cards.json()["cards"]})
@@ -2833,13 +2833,13 @@ class TestUnresolvedAttentionApi(_SeededHome):
 
 def _seed_session_scope_cards(db_path: Path, cards: list[tuple[str, str, str, str, str | None]],
                               subs: list[tuple[str, str]]) -> None:
-    """``(id, assignee, status, tenant, session_id)`` cards plus ``(task_id, chat_id)`` notify subscriptions."""
+    """``(id, assignee, status, workstream, session_id)`` cards plus ``(task_id, chat_id)`` notify subscriptions."""
     with _kanban_conn(db_path) as conn:
-        for i, (card_id, assignee, status, tenant, session_id) in enumerate(cards):
+        for i, (card_id, assignee, status, workstream, session_id) in enumerate(cards):
             conn.execute(
                 "INSERT INTO tasks (id, title, assignee, status, tenant, session_id, skills, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (card_id, f"[implement] {card_id}", assignee, status, tenant, session_id,
+                (card_id, f"[implement] {card_id}", assignee, status, workstream, session_id,
                  json.dumps(["factonio:implement"]), 100 + i),
             )
         for task_id, chat_id in subs:
@@ -2853,13 +2853,13 @@ class TestCardsStrictSessionScope(_SeededHome):
     """`GET /cards?session_id=` never leaks another session's live workstream."""
 
     CARDS = [
-        # An archived card in sess_old reuses the tenant that sess_new is live in.
+        # An archived card in sess_old reuses the workstream that sess_new is live in.
         ("t_arch", "factonio", "archived", "ws-reused", "sess_old"),
         ("t_new", "factonio", "running", "ws-reused", "sess_new"),
-        # A non-Factonio task in sess_other shares a live Factonio tenant of sess_b.
+        # A non-Factonio task in sess_other shares a live Factonio workstream of sess_b.
         ("t_foreign", "other-agent", "running", "ws-shared", "sess_other"),
         ("t_fact", "factonio", "running", "ws-shared", "sess_b"),
-        # Subscriptions: an archived subscribed card must not seed; a live one keeps its tenant siblings.
+        # Subscriptions: an archived subscribed card must not seed; a live one keeps its workstream siblings.
         ("t_sub_arch", "factonio", "archived", "ws-sub-old", None),
         ("t_sub_new", "factonio", "running", "ws-sub-old", "sess_y"),
         ("t_sub_live", "factonio", "running", "ws-sub-live", None),
@@ -2878,12 +2878,12 @@ class TestCardsStrictSessionScope(_SeededHome):
         self.assertEqual(r.status_code, 200, r.text)
         return sorted(c["id"] for c in r.json()["cards"]), r.json()["counts"]["total"]
 
-    def test_archived_and_foreign_tasks_never_seed_a_tenant(self):
+    def test_archived_and_foreign_tasks_never_seed_a_workstream(self):
         client = _api()
         for session_id in ("sess_old", "sess_other", "sess_sub_old", "sess_sub_foreign", "sess_unknown"):
             with self.subTest(session_id=session_id):
                 self.assertEqual(self._scoped_ids(client, session_id), ([], 0))
-        # Live Factonio cards keep direct, tenant-sibling and subscription discovery.
+        # Live Factonio cards keep direct, workstream-sibling and subscription discovery.
         self.assertEqual(self._scoped_ids(client, "sess_new"), (["t_new"], 1))
         self.assertEqual(self._scoped_ids(client, "sess_b"), (["t_fact"], 1))
         self.assertEqual(self._scoped_ids(client, "sess_sub_live"), (["t_sub_live", "t_sub_sib"], 2))
@@ -2904,13 +2904,13 @@ class TestCardsStrictSessionScope(_SeededHome):
         self.assertEqual(self._scoped_ids(client, "  sess_new "), (["t_new"], 1))
 
 
-class TestCardsSessionAndTenantEdges(_SeededHome):
-    """`session_id` stays enforced next to `tenant`, and blank tenants never seed a session scope."""
+class TestCardsSessionAndWorkstreamEdges(_SeededHome):
+    """`session_id` stays enforced next to `workstream`, and blank workstreams never seed a session scope."""
 
     CARDS = [
         ("t_a", "factonio", "running", "ws-a", "sess_a"),
         ("t_b", "factonio", "running", "ws-b", "sess_b"),
-        # Live cards with a whitespace-only tenant in two different sessions.
+        # Live cards with a whitespace-only workstream in two different sessions.
         ("t_blank_q", "factonio", "running", "   ", "sess_q"),
         ("t_blank_r", "factonio", "running", "   ", "sess_r"),
     ]
@@ -2925,31 +2925,31 @@ class TestCardsSessionAndTenantEdges(_SeededHome):
         body = r.json()
         return sorted(c["id"] for c in body["cards"]), body
 
-    def test_session_id_and_tenant_are_both_enforced(self):
+    def test_session_id_and_workstream_are_both_enforced(self):
         client = _api()
-        ids, body = self._get(client, session_id="sess_a", tenant="ws-b")
+        ids, body = self._get(client, session_id="sess_a", workstream="ws-b")
         self.assertEqual(ids, [])
         self.assertEqual(body["counts"]["total"], 0)
-        self.assertEqual(body["workstreams"], {}, "a foreign tenant's context must not ride along")
+        self.assertEqual(body["workstreams"], {}, "a foreign workstream's context must not ride along")
         self.assertEqual(body["arenas"], [])
-        self.assertEqual(self._get(client, session_id="sess_a", tenant="ws-a")[0], ["t_a"])
-        # A blank session_id fails closed even next to a tenant.
-        ids, body = self._get(client, session_id="  ", tenant="ws-a")
+        self.assertEqual(self._get(client, session_id="sess_a", workstream="ws-a")[0], ["t_a"])
+        # A blank session_id fails closed even next to a workstream.
+        ids, body = self._get(client, session_id="  ", workstream="ws-a")
         self.assertEqual((ids, body["workstreams"], body["arenas"]), ([], {}, []))
-        # Without session_id, tenant alone keeps its Dashboard contract.
-        ids, body = self._get(client, tenant="ws-b")
+        # Without session_id, workstream alone keeps its Dashboard contract.
+        ids, body = self._get(client, workstream="ws-b")
         self.assertEqual(ids, ["t_b"])
         self.assertIn("ws-b", body["workstreams"])
 
-    def test_blank_tenant_never_seeds_cross_session_siblings(self):
+    def test_blank_workstream_never_seeds_cross_session_siblings(self):
         client = _api()
         self.assertEqual(self._get(client, session_id="sess_q")[0], ["t_blank_q"])
         self.assertEqual(self._get(client, session_id="sess_r")[0], ["t_blank_r"])
 
-    def test_status_tool_with_explicit_tenant_ignores_the_calling_session(self):
+    def test_status_tool_with_explicit_workstream_ignores_the_calling_session(self):
         from factonio import agent_tools
 
-        res = agent_tools._tool_status({"tenant": "ws-b"}, session_id="sess_a")
+        res = agent_tools._tool_status({"workstream": "ws-b"}, session_id="sess_a")
         self.assertEqual([c["id"] for c in res["cards"]], ["t_b"])
         res = agent_tools._tool_status({}, session_id="sess_a")
         self.assertEqual([c["id"] for c in res["cards"]], ["t_a"])
@@ -2965,13 +2965,13 @@ def _unit_body(unit: str | None, extra: str = "") -> str:
 
 
 def _seed_unit_cards(db: Path, cards: list[dict[str, Any]], now: float) -> None:
-    """Implement cards: ``{id, tenant, status, unit|body, runs: [metadata...], created, failures}``."""
+    """Implement cards: ``{id, workstream, status, unit|body, runs: [metadata...], created, failures}``."""
     with _kanban_conn(db) as conn:
         for i, c in enumerate(cards):
             conn.execute(
                 "INSERT INTO tasks (id, title, assignee, status, tenant, session_id, skills, created_at, body,"
                 " consecutive_failures, result) VALUES (?, ?, 'factonio', ?, ?, 'sess_u', ?, ?, ?, ?, ?)",
-                (c["id"], c.get("title", f"[implement] {c['id']}"), c.get("status", "done"), c.get("tenant", "ws-u"),
+                (c["id"], c.get("title", f"[implement] {c['id']}"), c.get("status", "done"), c.get("workstream", "ws-u"),
                  c.get("skills", IMPL_SKILLS), c.get("created", now - 5000 + i),
                  c.get("body", _unit_body(c.get("unit"))), c.get("failures", 0), c.get("result")),
             )
@@ -3001,7 +3001,7 @@ class TestThreadCardUnitFields(unittest.TestCase):
                 {"id": "t_conflict", "body": "- Unit: `a`\n- Unit: `b`\n"},
                 {"id": "t_hold", "body": "- Unit: `holdout`\n", "runs": [{}, {}]},
             ], now)
-            cards = {c["id"]: c for c in metrics.thread_cards(db, tenant="ws-u")["cards"]}
+            cards = {c["id"]: c for c in metrics.thread_cards(db, workstream="ws-u")["cards"]}
             self.assertEqual((cards["t_a"]["unit"], cards["t_a"]["retries"], cards["t_a"]["runs"]), ("auth-flow", 2, 3))
             self.assertEqual((cards["t_legacy"]["unit"], cards["t_legacy"]["retries"]), (None, 0))
             self.assertEqual((cards["t_bad"]["unit"], cards["t_bad"]["retries"]), (None, 0))
@@ -3013,7 +3013,7 @@ class TestThreadCardUnitFields(unittest.TestCase):
         with isolated_hermes_home() as home:
             _seed_unit_cards(home / "kanban.db", [{"id": "t_a", "unit": "u1", "runs": [{}, {}]}], now)
             client = _api()
-            body = client.get("/api/plugins/factonio/cards?tenant=ws-u").json()
+            body = client.get("/api/plugins/factonio/cards?workstream=ws-u").json()
             self.assertEqual(body["cards"][0]["unit"], "u1")
             self.assertEqual(body["cards"][0]["retries"], 1)
             ws = body["workstreams"]["ws-u"]
@@ -3024,10 +3024,10 @@ class TestThreadCardUnitFields(unittest.TestCase):
 class TestWorkstreamUnitProjection(unittest.TestCase):
     REPOS = {"acme-api": {"repo": "acme/api", "slug": "acme-api", "max_retries": 2, "max_fix_rounds": 5}}
 
-    def _merge(self, number: int, tenant: str = "ws-u") -> None:
+    def _merge(self, number: int, workstream: str = "ws-u") -> None:
         from factonio import trail
 
-        trail.log_decision("merge_pr", tenant=tenant, repo_slug="acme/api", phase="merge",
+        trail.log_decision("merge_pr", workstream=workstream, repo_slug="acme/api", phase="merge",
                            evidence={"pr_number": number}, result="merged")
 
     def test_units_unify_repeat_build_cards_and_runs(self):
@@ -3044,7 +3044,7 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
                 {"id": "t_4", "unit": "billing", "status": "running", "runs": [_pr_meta(8)]},
                 {"id": "t_5", "body": "legacy\n", "runs": [_pr_meta(9)]},
             ], now)
-            ws = metrics.thread_cards(db, tenant="ws-u")["workstreams"]["ws-u"]
+            ws = metrics.thread_cards(db, workstream="ws-u")["workstreams"]["ws-u"]
             self.assertEqual((ws["max_retries"], "max_fix_rounds" in ws), (2, False))
             self.assertEqual(set(ws["units"]), {"auth", "billing"})
             self.assertEqual(ws["units"]["auth"], {
@@ -3069,10 +3069,10 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
                 {"id": "t_2", "body": "legacy\n", "runs": [_pr_meta(9)]},
             ], now)
             self._merge(7)
-            ws = metrics.thread_cards(db, tenant="ws-u")["workstreams"]["ws-u"]
+            ws = metrics.thread_cards(db, workstream="ws-u")["workstreams"]["ws-u"]
             self.assertEqual((ws["closed"], ws["closed_reason"]), (False, None))  # PR 9 not merged yet
             self._merge(9)
-            ws = metrics.thread_cards(db, tenant="ws-u")["workstreams"]["ws-u"]
+            ws = metrics.thread_cards(db, workstream="ws-u")["workstreams"]["ws-u"]
             self.assertEqual((ws["closed"], ws["closed_reason"]), (True, "all_units_merged"))
             self.assertEqual(ws["units"]["auth"]["retries"], 0)
 
@@ -3084,14 +3084,14 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
             db = home / "kanban.db"
             _seed_unit_cards(db, [{"id": "t_1", "body": "legacy\n", "runs": [{}]}], now)
             before = db.read_bytes()
-            ws = metrics.thread_cards(db, tenant="ws-u")["workstreams"]["ws-u"]
+            ws = metrics.thread_cards(db, workstream="ws-u")["workstreams"]["ws-u"]
             self.assertEqual((ws["units"], ws["closed"], ws["max_retries"]), ({}, False, None))
             self.assertEqual(db.read_bytes(), before)
             self.assertFalse(trail.trail_db_path().exists())
             self.assertFalse((home / "config.yaml").exists())
             self.assertFalse((home / "plugin-data" / "factonio" / "repos.json").exists())
 
-    def test_unreadable_tenant_query_fails_closed(self):
+    def test_unreadable_workstream_query_fails_closed(self):
         from factonio import metrics
 
         now = time.time()
@@ -3102,10 +3102,10 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
             self._merge(7)
             for state in ("unreadable", "missing"):
                 with self.subTest(state=state), \
-                        mock.patch("factonio.metrics.cards.query_tenant_cards", return_value=(state, [], {})):
-                    ws = metrics.thread_cards(db, tenant="ws-u")["workstreams"]["ws-u"]
+                        mock.patch("factonio.metrics.cards.query_workstream_cards", return_value=(state, [], {})):
+                    ws = metrics.thread_cards(db, workstream="ws-u")["workstreams"]["ws-u"]
                     self.assertEqual((ws["closed"], ws["closed_reason"], ws["units"]), (False, None, {}))
-            ws = metrics.thread_cards(db, tenant="ws-u")["workstreams"]["ws-u"]
+            ws = metrics.thread_cards(db, workstream="ws-u")["workstreams"]["ws-u"]
             self.assertEqual((ws["closed"], ws["closed_reason"]), (True, "all_units_merged"))
 
     def test_closure_and_merges_independent_of_card_page(self):
@@ -3119,13 +3119,13 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
                 {"id": "t_2", "unit": "billing", "runs": [_pr_meta(8)]},
                 {"id": "t_3", "unit": "search", "runs": [_pr_meta(9)]},
             ], now)
-            for number in (7, 8, 9):  # tenant-less rows: correlated only through a card's PR
+            for number in (7, 8, 9):  # workstream-less rows: correlated only through a card's PR
                 trail.log_decision("merge_pr", repo_slug="acme/api", phase="merge",
                                    evidence={"pr_number": number}, result="merged")
             expected = [{"repo": "acme/api", "number": n} for n in (7, 8, 9)]
             for limit in (1, 2, 100):
                 with self.subTest(limit=limit):
-                    out = metrics.thread_cards(db, tenant="ws-u", limit=limit)
+                    out = metrics.thread_cards(db, workstream="ws-u", limit=limit)
                     self.assertEqual(len(out["cards"]), min(limit, 3))
                     ws = out["workstreams"]["ws-u"]
                     self.assertEqual((ws["closed"], ws["closed_reason"]), (True, "all_units_merged"))
@@ -3139,14 +3139,14 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
             db = home / "kanban.db"
             _write_registry(home, {"acme-api": {"repo": "acme/api", "slug": "acme-api", "max_retries": 2}}, None)
             _seed_unit_cards(db, [
-                {"id": "t_1", "tenant": "ws-retry", "unit": "auth", "runs": [_pr_meta(10), _pr_meta(10)]},
-                {"id": "t_2", "tenant": "ws-retry", "unit": "auth", "runs": [_pr_meta(10)]},
-                {"id": "t_3", "tenant": "ws-retry", "status": "blocked", "body": _unit_body("auth", stamp)},
+                {"id": "t_1", "workstream": "ws-retry", "unit": "auth", "runs": [_pr_meta(10), _pr_meta(10)]},
+                {"id": "t_2", "workstream": "ws-retry", "unit": "auth", "runs": [_pr_meta(10)]},
+                {"id": "t_3", "workstream": "ws-retry", "status": "blocked", "body": _unit_body("auth", stamp)},
             ], now)
             client = _api()
             for limit in (1, 100):
                 with self.subTest(limit=limit):
-                    body = client.get(f"/api/plugins/factonio/cards?tenant=ws-retry&limit={limit}").json()
+                    body = client.get(f"/api/plugins/factonio/cards?workstream=ws-retry&limit={limit}").json()
                     self.assertEqual(body["cards"][0]["id"], "t_3")
                     self.assertIsNone(body["cards"][0]["pr"])
                     ws = body["workstreams"]["ws-retry"]
@@ -3166,11 +3166,11 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
             db = home / "kanban.db"
             _write_registry(home, {"acme-api": {"repo": "acme/api", "slug": "acme-api", "max_fix_rounds": 7}}, None)
             _seed_unit_cards(db, [
-                {"id": "t_local", "tenant": "zz-local", "unit": "auth", "runs": [handoff], "created": now - 500},
-                {"id": "t_newer", "tenant": "zz-local", "body": "Plain follow-up.\n", "created": now - 100},
+                {"id": "t_local", "workstream": "zz-local", "unit": "auth", "runs": [handoff], "created": now - 500},
+                {"id": "t_newer", "workstream": "zz-local", "body": "Plain follow-up.\n", "created": now - 100},
             ], now)
             before = db.read_bytes()
-            pages = {limit: metrics.thread_cards(db, tenant="zz-local", limit=limit) for limit in (1, 100)}
+            pages = {limit: metrics.thread_cards(db, workstream="zz-local", limit=limit) for limit in (1, 100)}
             self.assertEqual([c["id"] for c in pages[1]["cards"]], ["t_newer"])
             local = {c["id"]: c for c in pages[100]["cards"]}["t_local"]
             self.assertIsNone(local["pr"])
@@ -3188,10 +3188,10 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
         with isolated_hermes_home() as home:
             db = home / "kanban.db"
             _seed_unit_cards(db, [
-                {"id": "t_pr", "tenant": "zz-t", "runs": [_pr_meta(7)]},
-                {"id": "t_loc", "tenant": "zz-t", "runs": [handoff]},
+                {"id": "t_pr", "workstream": "zz-t", "runs": [_pr_meta(7)]},
+                {"id": "t_loc", "workstream": "zz-t", "runs": [handoff]},
             ], now)
-            snapshot = metric_cards._tenant_snapshot(db, "zz-t", "factonio")
+            snapshot = metric_cards._workstream_snapshot(db, "zz-t", "factonio")
             assert snapshot is not None
             rows = {r["id"]: r for r in snapshot[0]}
             self.assertEqual((rows["t_pr"]["pr"]["number"], rows["t_pr"]["local_target"]), (7, None))
@@ -3209,12 +3209,12 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
             report.parent.mkdir(parents=True)
             report.write_text("# Findings\n", encoding="utf-8")
             _seed_unit_cards(db, [
-                {"id": "t_old", "tenant": "ws-inv", "skills": define, "title": "[define] [investigate] why slow",
+                {"id": "t_old", "workstream": "ws-inv", "skills": define, "title": "[define] [investigate] why slow",
                  "body": "- Mode: `investigate`\nInvestigate.\n", "created": now - 500},
-                {"id": "t_new", "tenant": "ws-inv", "skills": define, "title": "[define] follow-up",
+                {"id": "t_new", "workstream": "ws-inv", "skills": define, "title": "[define] follow-up",
                  "body": "Plain follow-up.\n", "created": now - 100},
             ], now)
-            pages = {limit: metrics.thread_cards(db, tenant="ws-inv", limit=limit) for limit in (1, 100)}
+            pages = {limit: metrics.thread_cards(db, workstream="ws-inv", limit=limit) for limit in (1, 100)}
             self.assertEqual([c["id"] for c in pages[1]["cards"]], ["t_new"])
             self.assertEqual(len(pages[100]["cards"]), 2)
             ws = pages[1]["workstreams"]["ws-inv"]
@@ -3224,8 +3224,8 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
             self.assertEqual((ws["closed"], ws["closed_reason"]), (True, "investigation_complete"))
             self.assertEqual(pages[1]["cards"][0]["workstream_mode"], "investigate")
 
-            trail.log_decision("start_workstream", tenant="ws-inv", evidence={"mode": "feature"})
-            pages = {limit: metrics.thread_cards(db, tenant="ws-inv", limit=limit) for limit in (1, 100)}
+            trail.log_decision("start_workstream", workstream="ws-inv", evidence={"mode": "feature"})
+            pages = {limit: metrics.thread_cards(db, workstream="ws-inv", limit=limit) for limit in (1, 100)}
             ws = pages[1]["workstreams"]["ws-inv"]
             self.assertEqual(ws, pages[100]["workstreams"]["ws-inv"])
             self.assertEqual((ws["mode"], ws["read_only"], ws["report_exists"]), ("feature", False, False))
@@ -3239,22 +3239,22 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
             db = home / "kanban.db"
             _write_registry(home, {"acme-api": {"repo": "acme/api", "max_retries": 3}}, None)
             _seed_unit_cards(db, [
-                {"id": "t_1", "tenant": "ws-x", "unit": "auth", "body": _unit_body("auth", "- Repository: `acme/api`\n")},
-                {"id": "t_2", "tenant": "ws-x", "body": "- Repository: `ghost/nope`\n"},
-                {"id": "t_3", "tenant": "ws-x", "body": "Repository: `acme/api` mentioned in prose\n"},
+                {"id": "t_1", "workstream": "ws-x", "unit": "auth", "body": _unit_body("auth", "- Repository: `acme/api`\n")},
+                {"id": "t_2", "workstream": "ws-x", "body": "- Repository: `ghost/nope`\n"},
+                {"id": "t_3", "workstream": "ws-x", "body": "Repository: `acme/api` mentioned in prose\n"},
             ], now)
             for limit in (1, 100):
-                ws = metrics.thread_cards(db, tenant="ws-x", limit=limit)["workstreams"]["ws-x"]
+                ws = metrics.thread_cards(db, workstream="ws-x", limit=limit)["workstreams"]["ws-x"]
                 self.assertEqual(ws["max_retries"], 3)
-            _seed_unit_cards(db, [{"id": "t_9", "tenant": "ws-y", "body": "- Repository: `ghost/nope`\n"}], now)
-            self.assertIsNone(metrics.thread_cards(db, tenant="ws-y")["workstreams"]["ws-y"]["max_retries"])
+            _seed_unit_cards(db, [{"id": "t_9", "workstream": "ws-y", "body": "- Repository: `ghost/nope`\n"}], now)
+            self.assertIsNone(metrics.thread_cards(db, workstream="ws-y")["workstreams"]["ws-y"]["max_retries"])
 
-    def test_missing_db_for_queried_tenant(self):
+    def test_missing_db_for_queried_workstream(self):
         from factonio import metrics
 
         with isolated_hermes_home() as home:
             db = home / "nope" / "kanban.db"
-            ws = metrics.thread_cards(db, tenant="ws-u")["workstreams"]["ws-u"]
+            ws = metrics.thread_cards(db, workstream="ws-u")["workstreams"]["ws-u"]
             self.assertEqual((ws["closed"], ws["units"]), (False, {}))
             self.assertFalse(db.parent.exists())
 
@@ -3278,7 +3278,7 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
                 with self.subTest(overrides=overrides, settings=settings):
                     (home / "config.yaml").unlink(missing_ok=True)
                     _write_registry(home, {"acme-api": {"repo": "acme/api", **overrides}}, settings)
-                    ws = metrics.thread_cards(db, tenant="ws-u")["workstreams"]["ws-u"]
+                    ws = metrics.thread_cards(db, workstream="ws-u")["workstreams"]["ws-u"]
                     self.assertEqual((ws["max_retries"], "max_fix_rounds" in ws), (expected, False))
                     unit = ws["units"]["auth"]
                     self.assertEqual(unit["max_retries"], expected)
@@ -3294,7 +3294,7 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
             _write_registry(home, {"acme-api": {"repo": "acme/api"}}, None)
             (home / "config.yaml").write_text("plugins: [unclosed\n", encoding="utf-8")
             _seed_unit_cards(db, [{"id": "t_1", "unit": "auth", "runs": [_pr_meta(7)]}], now)
-            ws = metrics.thread_cards(db, tenant="ws-u")["workstreams"]["ws-u"]
+            ws = metrics.thread_cards(db, workstream="ws-u")["workstreams"]["ws-u"]
             self.assertEqual((ws["max_retries"], "max_fix_rounds" in ws, ws["units"]["auth"]["max_retries"]),
                              (None, False, None))
             self.assertEqual((home / "config.yaml").read_text(encoding="utf-8"), "plugins: [unclosed\n")
@@ -3310,7 +3310,7 @@ class TestReworkUnits(unittest.TestCase):
             _seed_unit_cards(db, [
                 {"id": "t_a1", "unit": "auth", "runs": [{}]},
                 {"id": "t_a2", "unit": "auth", "runs": [{}, {}]},
-                {"id": "t_b1", "tenant": "ws-v", "unit": "auth", "runs": [{}]},  # same slug, other tenant
+                {"id": "t_b1", "workstream": "ws-v", "unit": "auth", "runs": [{}]},  # same slug, other workstream
                 {"id": "t_l1", "body": "legacy\n", "runs": [{}]},
                 {"id": "t_l2", "body": "legacy\n"},  # never ran: not a Unit
                 {"id": "t_s1", "unit": "solo", "status": "todo"},  # stamped but never ran: not counted
@@ -3363,7 +3363,7 @@ class TestReworkUnits(unittest.TestCase):
                 _seed_unit_cards(db, cards, now)
                 rework = metrics.compute_metrics(db, range_key="all", now=now)["rework"]
                 self.assertEqual({k: rework[k] for k in expected}, expected)
-                units = metrics.thread_cards(db, tenant="ws-u")["workstreams"]["ws-u"]["units"]
+                units = metrics.thread_cards(db, workstream="ws-u")["workstreams"]["ws-u"]["units"]
                 self.assertEqual(sum(u["retries"] for u in units.values()), rework["total_retries"])
 
     def test_empty_board_has_additive_keys(self):
@@ -3383,10 +3383,10 @@ class TestMechanicalChecksCanonicalKeys(unittest.TestCase):
         from factonio import metrics
         from factonio.metrics import kpi
 
-        row = {"decision": "spawn_verify", "tenant": "ws", "evidence": {"blackbox_mode": "mechanical_only",
+        row = {"decision": "spawn_verify", "workstream": "ws", "evidence": {"blackbox_mode": "mechanical_only",
                                                                          **evidence}}
         with mock.patch.object(metrics, "query_decisions", return_value=[row]):
-            return kpi._mechanical_checks_rows(tenant=None, since=None, trail_db=None)
+            return kpi._mechanical_checks_rows(workstream=None, since=None, trail_db=None)
 
     def test_rows_skip_canonical_behavior_task(self):
         self.assertEqual(len(self._rows({"verify_code_task_id": "t_d"})), 1)
@@ -3397,12 +3397,12 @@ class TestMechanicalChecksCanonicalKeys(unittest.TestCase):
         from factonio.metrics import kpi
 
         sha = "a" * 40
-        card = {"id": "t_d", "title": "[verify:diff] x", "assignee": "factonio", "tenant": "ws",
+        card = {"id": "t_d", "title": "[verify:diff] x", "assignee": "factonio", "workstream": "ws",
                 "skills": json.dumps(["factonio:verify-diff"]), "result": None,
                 "body": f"- Local branch target: `feat` (base=`main`, head=`{sha}`)\n"}
         receipt = {"ran": True, "ok": True}
         base = {"mechanical_checks_receipt": receipt, "branch": "feat", "base_branch": "main", "head_sha": sha,
-                "_row_tenant": "ws"}
+                "_row_workstream": "ws"}
         diff_cards = {"t_d": card}
         self.assertTrue(kpi._mechanical_checks_row_verified({**base, "verify_code_task_id": "t_d"}, diff_cards))
         self.assertTrue(kpi._mechanical_checks_row_verified({**base, "verify_diff_task_id": "t_d"}, diff_cards))

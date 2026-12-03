@@ -47,7 +47,7 @@ def audit_harness(
     *,
     base_ref: Optional[str] = None,
     record_trail: bool = True,
-    tenant: Optional[str] = None,
+    workstream: Optional[str] = None,
     card_id: Optional[str] = None,
     actor: str = "orchestrator",
 ) -> dict[str, Any]:
@@ -57,13 +57,13 @@ def audit_harness(
     """
     audit = audit_harness_impl(repo_spec, base_ref=base_ref)
     if record_trail:
-        record_harness_audit(audit, base_ref=base_ref, tenant=tenant, card_id=card_id, actor=actor)
+        record_harness_audit(audit, base_ref=base_ref, workstream=workstream, card_id=card_id, actor=actor)
     return audit
 
 
 def record_harness_audit(
     audit: dict[str, Any], *, base_ref: Optional[str],
-    tenant: Optional[str], card_id: Optional[str], actor: Optional[str],
+    workstream: Optional[str], card_id: Optional[str], actor: Optional[str],
 ) -> None:
     from ..trail import best_effort, record_transition
 
@@ -83,7 +83,7 @@ def record_harness_audit(
     with best_effort():
         record_transition(
             "harness_audit",
-            tenant=tenant or "",
+            workstream=workstream or "",
             repo_slug=str(audit.get("repo") or ""),
             phase="harness",
             card_id=card_id or "",

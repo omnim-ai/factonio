@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sqlite3
@@ -104,7 +105,7 @@ class TestValidators(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "head_sha"):
             _validate_head_sha("a" * 41)
 
-    def test_normalize_repo_and_tenants(self):
+    def test_normalize_repo_and_workstreams(self):
         from factonio import repos, validators
 
         self.assertIs(repos.normalize_repo, validators.normalize_repo)
@@ -112,14 +113,14 @@ class TestValidators(unittest.TestCase):
             self.assertEqual(validators.normalize_repo(spec), ("Omnim-AI/Factonio", "omnim-ai-factonio"))
         with self.assertRaises(ValueError):
             validators.normalize_repo("not a repo")
-        self.assertEqual(validators.make_tenant("Acme_API", issue_number=7), "acme-api-i7")
-        self.assertEqual(validators.make_tenant("acme", label="Fix: the Bug!"), "acme-fix-the-bug")
-        self.assertEqual(validators.safe_tenant_dirname("A/B..c"), "a-b-c")
-        self.assertEqual(validators.safe_tenant_dirname(""), "default")
-        self.assertEqual(validators.validate_tenant_slug("acme-1.x"), "acme-1.x")
+        self.assertEqual(validators.make_workstream("Acme_API", issue_number=7), "acme-api-i7")
+        self.assertEqual(validators.make_workstream("acme", label="Fix: the Bug!"), "acme-fix-the-bug")
+        self.assertEqual(validators.safe_workstream_dirname("A/B..c"), "a-b-c")
+        self.assertEqual(validators.safe_workstream_dirname(""), "default")
+        self.assertEqual(validators.validate_workstream_slug("acme-1.x"), "acme-1.x")
         for bad in ("../x", "a/b", "", "holdout-x", 3):
-            with self.assertRaisesRegex(ValueError, "tenant must match"):
-                validators.validate_tenant_slug(bad)
+            with self.assertRaisesRegex(ValueError, "workstream must match"):
+                validators.validate_workstream_slug(bad)
 
     def test_branch_pr_and_string_validators(self):
         from factonio.validators import (
@@ -385,6 +386,32 @@ class TestStoreKanban(unittest.TestCase):
         self.assertEqual(table_columns(conn, "missing"), set())
         self.assertEqual(select_list(("a", "c"), {"a", "b"}), "a, NULL AS c")
         conn.close()
+
+    def test_hermes_tenant_contract_translates_to_workstream(self):
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        from factonio import store_kanban as sk
+
+        self.assertEqual(sk.select_list(("id", "workstream"), {"id", "tenant"}), "id, tenant AS workstream")
+        self.assertEqual(sk.select_list(("workstream",), {"id"}), "NULL AS workstream")
+        self.assertEqual(sk.select_list(("workstream",), {"workstream", "tenant"}), "workstream")
+        for task, want in (({"workstream": " ws-a "}, "ws-a"), ({"tenant": "ws-b"}, "ws-b"),
+                           ({"workstream": None, "tenant": "ws-b"}, ""), ({}, "")):
+            self.assertEqual(sk.task_workstream(task), want)
+        with mock.patch.dict(os.environ, {"HERMES_TENANT": "ws-env"}):
+            self.assertEqual(sk.resolve_env_workstream(), "ws-env")
+        with mock.patch.dict(os.environ, {"HERMES_TENANT": ""}):
+            self.assertIsNone(sk.resolve_env_workstream())
+        with isolated_hermes_home() as home:
+            db = home / "kanban.db"
+            with connect_closing(db_path=db) as conn:
+                tid = sk.create_workstream_task(conn, workstream="ws-a", title="[build] x", assignee="factonio")
+            with contextlib.closing(sqlite3.connect(db)) as raw:
+                self.assertEqual(raw.execute("SELECT tenant FROM tasks WHERE id = ?", (tid,)).fetchone(), ("ws-a",))
+            state, tasks, _ = sk.query_workstream_cards(db, workstream="ws-a")
+            self.assertEqual((state, [(t["id"], t["workstream"]) for t in tasks]), ("ok", [(tid, "ws-a")]))
+            self.assertNotIn("tenant", tasks[0])
+            self.assertEqual(sk.query_workstream_cards(db, workstream="ws-b")[1], [])
 
 
 class TestAutoSubscribe(unittest.TestCase):

@@ -46,7 +46,7 @@ def _add_task(
     claim_lock: str | None = None,
     max_runtime: int | None = None,
     workspace: str | None = None,
-    tenant: str = "acme-api-i9",
+    workstream: str = "acme-api-i9",
     events: tuple[tuple[str, float], ...] = (),
     comments: tuple[tuple[str, str, float], ...] = (),
 ) -> None:
@@ -59,7 +59,7 @@ def _add_task(
                                workspace_path)
             VALUES (?, ?, 'factonio', 'running', ?, 'sess', ?, ?, ?, ?, ?, ?, ?, ?)
             """,
-            (tid, f"[card] {tid}", tenant, json.dumps([skill]), now - started_ago, now - started_ago,
+            (tid, f"[card] {tid}", workstream, json.dumps([skill]), now - started_ago, now - started_ago,
              beat, pid, claim_lock, max_runtime, workspace),
         )
         cur = conn.execute(
@@ -292,9 +292,9 @@ class TestWatchdogLiveness(unittest.TestCase):
             _add_task(db, "t_git", now=now, started_ago=3600, heartbeat_ago=3000, pid=1, workspace=str(ws))
 
             runs_root = home / "plugin-data" / "factonio" / "runs"
-            (runs_root / "tenant-fresh").mkdir(parents=True)
-            (runs_root / "tenant-fresh" / "spec.md").write_text("spec", encoding="utf-8")
-            _add_task(db, "t_rundir", now=now, started_ago=3600, heartbeat_ago=3000, pid=1, tenant="tenant-fresh")
+            (runs_root / "workstream-fresh").mkdir(parents=True)
+            (runs_root / "workstream-fresh" / "spec.md").write_text("spec", encoding="utf-8")
+            _add_task(db, "t_rundir", now=now, started_ago=3600, heartbeat_ago=3000, pid=1, workstream="workstream-fresh")
 
             stale_ws = home / "stale-ws"
             stale_ws.mkdir()
@@ -446,8 +446,8 @@ class TestWatchdogLiveness(unittest.TestCase):
             db = home / "kanban.db"
             save_repos_store({"acme-api": {"repo": "acme/api", "path": str(home),
                                            "models": {"watchdog": {"provider": "openrouter", "model": "cheap-1"}}}})
-            _add_task(db, "t_a", now=now, started_ago=3600, heartbeat_ago=3000, pid=1, tenant="acme-api-i7")
-            _add_task(db, "t_other", now=now, started_ago=3600, heartbeat_ago=3000, pid=1, tenant="zzz-i1")
+            _add_task(db, "t_a", now=now, started_ago=3600, heartbeat_ago=3000, pid=1, workstream="acme-api-i7")
+            _add_task(db, "t_other", now=now, started_ago=3600, heartbeat_ago=3000, pid=1, workstream="zzz-i1")
             ctx = _FakeCtx()
             ctx.llm = mock.Mock()
             ctx.llm.complete.return_value = mock.Mock(text='{"classification": "needs_input", "rationale": "asked"}')
@@ -816,8 +816,8 @@ class TestWatchdogUnitRetries(_SeededHome):
                 self.assertEqual(found["t_l"]["kind"], "retry_cap_reached")
                 self.assertNotEqual(found.get("t_v", {}).get("kind"), "retry_cap_reached")
 
-    def test_unreadable_tenant_query_falls_back_to_failures(self):
-        with mock.patch("factonio.watchdog.query_tenant_cards", return_value=("unreadable", [], {})):
+    def test_unreadable_workstream_query_falls_back_to_failures(self):
+        with mock.patch("factonio.watchdog.query_workstream_cards", return_value=("unreadable", [], {})):
             found = self._scan(max_retries=2)
         self.assertNotEqual(found.get("t_u2", {}).get("kind"), "retry_cap_reached")
 

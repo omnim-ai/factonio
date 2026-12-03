@@ -18,7 +18,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Mapping, Optional
 
-from ..store_kanban import chunked_in_query, resolve_kanban_db_path
+from ..store_kanban import KANBAN_WORKSTREAM_COLUMN, WORKSTREAM_SELECT, chunked_in_query, resolve_kanban_db_path
 from ..trail import BEST_EFFORT_BUDGET_S
 from ..validators import is_full_sha
 from ..verification import (
@@ -70,12 +70,12 @@ def _since_iso(cutoff: Optional[float]) -> Optional[str]:
 
 
 def _trail_metrics(
-    *, tenant: Optional[str], cutoff: Optional[float], trail_db: Optional[Path] = None
+    *, workstream: Optional[str], cutoff: Optional[float], trail_db: Optional[Path] = None
 ) -> dict[str, Any]:
-    """Additive `trail` block summarizing `trail.db` decisions for the same tenant/range window."""
+    """Additive `trail` block summarizing `trail.db` decisions for the same workstream/range window."""
     since = _since_iso(cutoff)
     try:
-        summary = _facade().summarize_trail(tenant=tenant, since=since, db_path=trail_db)
+        summary = _facade().summarize_trail(workstream=workstream, since=since, db_path=trail_db)
     except (sqlite3.Error, OSError):
         # An unreadable trail.db must not take down the Kanban KPIs it is appended to.
         summary = {}
@@ -83,15 +83,15 @@ def _trail_metrics(
         "decision_count": int(summary.get("total") or 0),
         "active_count": int(summary.get("active") or 0),
         "superseded_count": int(summary.get("superseded") or 0),
-        "by_tenant": dict(summary.get("by_tenant") or {}),
+        "by_workstream": dict(summary.get("by_workstream") or {}),
         "by_phase": dict(summary.get("by_phase") or {}),
     }
 
 
-def _history_metrics(*, tenant: Optional[str], trail_db: Optional[Path] = None) -> dict[str, Any]:
-    """Additive `history` block: how many long-term `metric_snapshots` exist (all time) for ``tenant``."""
+def _history_metrics(*, workstream: Optional[str], trail_db: Optional[Path] = None) -> dict[str, Any]:
+    """Additive `history` block: how many long-term `metric_snapshots` exist (all time) for ``workstream``."""
     try:
-        summary = _facade().summarize_metric_snapshots(tenant=tenant, db_path=trail_db)
+        summary = _facade().summarize_metric_snapshots(workstream=workstream, db_path=trail_db)
     except (sqlite3.Error, OSError, ValueError):
         # A missing or unreadable trail.db must not take down the Kanban KPIs.
         summary = {}
@@ -109,11 +109,11 @@ def _evidence_id(ev: Mapping[str, Any], keys: tuple[str, ...]) -> Any:
     return next((ev[key] for key in keys if ev.get(key) is not None), None)
 
 
-def _mechanical_checks_rows(*, tenant: Optional[str], since: Optional[str], trail_db: Optional[Path]) -> list[dict[str, Any]]:
+def _mechanical_checks_rows(*, workstream: Optional[str], since: Optional[str], trail_db: Optional[Path]) -> list[dict[str, Any]]:
     """Active `spawn_verify` rows that replaced the Behavior Check card with Mechanical Checks only (read-only);
-    each is its evidence plus the row's ``tenant`` under ``_row_tenant``."""
+    each is its evidence plus the row's ``workstream`` under ``_row_workstream``."""
     try:
-        rows = _facade().query_decisions(tenant=tenant, phase="verify", since=since, limit=500, db_path=trail_db,
+        rows = _facade().query_decisions(workstream=workstream, phase="verify", since=since, limit=500, db_path=trail_db,
                                include_superseded=False)
     except (sqlite3.Error, OSError, ValueError):
         return []
@@ -122,7 +122,7 @@ def _mechanical_checks_rows(*, tenant: Optional[str], since: Optional[str], trai
         ev = r.get("evidence") or {}
         if (r.get("decision") == "spawn_verify" and ev.get("blackbox_mode") in BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY
                 and _evidence_id(ev, _BEHAVIOR_TASK_KEYS) is None):
-            out.append({**ev, "_row_tenant": r.get("tenant")})
+            out.append({**ev, "_row_workstream": r.get("workstream")})
     return out
 
 
@@ -136,7 +136,7 @@ def _mechanical_checks_diff_cards(db_path: Path, rows: list[dict[str, Any]]) -> 
         return {}
     try:
         with closing(conn):
-            found = chunked_in_query(conn, "SELECT id, title, assignee, tenant, skills, body, result FROM tasks "
+            found = chunked_in_query(conn, f"SELECT id, title, assignee, {WORKSTREAM_SELECT}, skills, body, result FROM tasks "
                                            "WHERE id IN ({placeholders})", ids)
     except sqlite3.Error:
         return {}
@@ -185,7 +185,7 @@ def _pr_target_matches(ev: Mapping[str, Any], pr: Optional[dict[str, Any]], card
 
 def _mechanical_checks_row_verified(ev: Mapping[str, Any], diff_cards: Mapping[str, dict[str, Any]]) -> bool:
     """A Mechanical Checks row counts as a pass only with a valid receipt, no Black-Box card, and a target that matches the
-    named ``verify-code`` card (same tenant) exactly, PR targets including the card's expected full HEAD SHA;
+    named ``verify-code`` card (same workstream) exactly, PR targets including the card's expected full HEAD SHA;
     anything else fails closed."""
     receipt = canonical_or_legacy(ev, "mechanical_checks_receipt", "layer_a_receipt")
     if not valid_mechanical_checks_receipt(receipt) or _evidence_id(ev, _BEHAVIOR_CARD_KEYS) is not None:
@@ -193,7 +193,7 @@ def _mechanical_checks_row_verified(ev: Mapping[str, Any], diff_cards: Mapping[s
     card = diff_cards.get(str(_evidence_id(ev, _CODE_TASK_KEYS)))
     if card is None or classify_phase(card) != "verify-code":
         return False
-    if ev.get("_row_tenant") and card.get("tenant") != ev.get("_row_tenant"):
+    if ev.get("_row_workstream") and card.get("workstream") != ev.get("_row_workstream"):
         return False
     pr, local = card_targets(card, [])
     mode = _mechanical_checks_target_mode(ev)
@@ -229,22 +229,22 @@ def compute_metrics(
     db_path: Path,
     *,
     range_key: str = "30d",
-    tenant: Optional[str] = None,
+    workstream: Optional[str] = None,
     assignee: str = WORKER_PROFILE,
     now: Optional[float] = None,
     trail_db: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Compute phase durations, verification pass rates, rework, escape rate, trail and history counts."""
-    result = _compute_kanban_metrics(db_path, range_key=range_key, tenant=tenant, assignee=assignee, now=now)
+    result = _compute_kanban_metrics(db_path, range_key=range_key, workstream=workstream, assignee=assignee, now=now)
     window = RANGE_SECONDS[range_key]
     now_ts = float(now if now is not None else time.time())
     cutoff = (now_ts - window) if window is not None else None
-    result["trail"] = _trail_metrics(tenant=tenant, cutoff=cutoff, trail_db=trail_db)
-    rows = _mechanical_checks_rows(tenant=tenant, since=_since_iso(cutoff), trail_db=trail_db)
+    result["trail"] = _trail_metrics(workstream=workstream, cutoff=cutoff, trail_db=trail_db)
+    rows = _mechanical_checks_rows(workstream=workstream, since=_since_iso(cutoff), trail_db=trail_db)
     diff_cards = _mechanical_checks_diff_cards(db_path, rows)
     rows = [ev for ev in rows if _in_assignee_scope(ev, diff_cards, assignee)]
     _apply_mechanical_checks_metrics(result, rows, diff_cards)
-    result["history"] = _history_metrics(tenant=tenant, trail_db=trail_db)
+    result["history"] = _history_metrics(workstream=workstream, trail_db=trail_db)
     return result
 
 
@@ -259,16 +259,16 @@ def capture_metrics_snapshot(
     source: str = "manual",
     range_key: str = "all",
     repo_slug: Optional[str] = None,
-    tenant: Optional[str] = None,
-    scope_to_tenant: bool = False,
+    workstream: Optional[str] = None,
+    scope_to_workstream: bool = False,
     extra: Optional[Mapping[str, Any]] = None,
     trail_db: Optional[Path] = None,
     lock_budget_s: Optional[float] = BEST_EFFORT_BUDGET_S,
 ) -> Optional[dict[str, Any]]:
     """Best-effort: compute metrics and append them to `trail.db` `metric_snapshots`.
 
-    Metrics are factory-wide (``scope_to_tenant=False``) so milestone trends stay cumulative,
-    while ``repo_slug`` / ``tenant`` tag the triggering scope for filtering. Returns the stored
+    Metrics are factory-wide (``scope_to_workstream=False``) so milestone trends stay cumulative,
+    while ``repo_slug`` / ``workstream`` tag the triggering scope for filtering. Returns the stored
     snapshot, or ``None`` on any failure; it never raises, so it cannot break factory execution.
     Every `trail.db` read and write here shares one ``lock_budget_s`` wall-clock budget, so lock
     contention skips the snapshot instead of stalling the caller; ``None`` (an explicit capture)
@@ -281,7 +281,7 @@ def capture_metrics_snapshot(
             metrics = _facade().compute_metrics(
                 kanban,
                 range_key=range_key,
-                tenant=tenant if scope_to_tenant and tenant else None,
+                workstream=workstream if scope_to_workstream and workstream else None,
                 trail_db=trail_db,
             )
             return _facade().record_metric_snapshot(
@@ -289,7 +289,7 @@ def capture_metrics_snapshot(
                 source=source,
                 range_key=range_key,
                 repo_slug=repo_slug,
-                tenant=tenant,
+                workstream=workstream,
                 extra=extra,
                 db_path=trail_db,
             )
@@ -305,10 +305,10 @@ def _empty_panel_counts() -> dict[str, int]:
 _METRIC_PHASES = ("define", "design", "build", "verify-code", "verify-behavior")
 
 
-def _empty_kanban_metrics(range_key: str, tenant: Optional[str]) -> dict[str, Any]:
+def _empty_kanban_metrics(range_key: str, workstream: Optional[str]) -> dict[str, Any]:
     return {
         "range": range_key,
-        "tenant": tenant,
+        "workstream": workstream,
         "totals": {"cards": 0, "done": 0, "running": 0, "blocked": 0, "triage": 0, "workstreams": 0},
         "phases": {
             p: {"count": 0, "done": 0, "median_seconds": None, "p90_seconds": None}
@@ -325,13 +325,13 @@ def _empty_kanban_metrics(range_key: str, tenant: Optional[str]) -> dict[str, An
 
 
 def _metric_tasks(
-    conn: sqlite3.Connection, *, assignee: str, tenant: Optional[str], cutoff: Optional[float]
+    conn: sqlite3.Connection, *, assignee: str, workstream: Optional[str], cutoff: Optional[float]
 ) -> list[dict[str, Any]]:
     where = ["assignee = ?"]
     params: list[Any] = [assignee]
-    if tenant:
-        where.append("tenant = ?")
-        params.append(tenant)
+    if workstream:
+        where.append(f"{KANBAN_WORKSTREAM_COLUMN} = ?")
+        params.append(workstream)
     if cutoff is not None:
         where.append("created_at >= ?")
         params.append(cutoff)
@@ -340,7 +340,7 @@ def _metric_tasks(
         dict(r)
         for r in conn.execute(
             f"""
-            SELECT id, title, status, tenant, skills, created_at, completed_at, consecutive_failures, result, body
+            SELECT id, title, status, {WORKSTREAM_SELECT}, skills, created_at, completed_at, consecutive_failures, result, body
               FROM tasks
              WHERE {' AND '.join(where)}
              ORDER BY created_at ASC
@@ -449,7 +449,7 @@ def _ratio(numerator: int, denominator: int, digits: int) -> Optional[float]:
 def _rework_block(impl_run_counts: list[int], unit_executions: list[int]) -> dict[str, Any]:
     """Legacy per-card rework keys plus unified `Retry` keys over executed Build Units.
 
-    ``cards_with_rework`` / ``first_pass_rate`` count Units (a stamped ``(tenant, unit)`` group, else one card), so
+    ``cards_with_rework`` / ``first_pass_rate`` count Units (a stamped ``(workstream, unit)`` group, else one card), so
     they equal the legacy per-card counts when no Unit stamps exist.
     """
     retries = [max(0, n - 1) for n in unit_executions]
@@ -468,7 +468,7 @@ def _rework_block(impl_run_counts: list[int], unit_executions: list[int]) -> dic
 
 
 def _unit_executions(impl_tasks: list[dict[str, Any]], runs_by_task: Mapping[str, list[dict[str, Any]]]) -> list[int]:
-    """Executions per Build Unit: a stamped ``(tenant, unit)`` group that ran or holds repeat cards (every counted
+    """Executions per Build Unit: a stamped ``(workstream, unit)`` group that ran or holds repeat cards (every counted
     card in it), else one Unit per unstamped Build card that ran (unstarted singletons never count)."""
     stamped = [t for t in impl_tasks if parse_unit_slug(t.get("body")) is not None]
     groups = summarize_unit_retries(stamped, runs_by_task)["by_unit"].values()
@@ -539,7 +539,7 @@ def _compute_kanban_metrics(
     db_path: Path,
     *,
     range_key: str,
-    tenant: Optional[str],
+    workstream: Optional[str],
     assignee: str,
     now: Optional[float],
 ) -> dict[str, Any]:
@@ -550,7 +550,7 @@ def _compute_kanban_metrics(
     window = RANGE_SECONDS[range_key]
     cutoff = (now_ts - window) if window is not None else None
 
-    empty = _empty_kanban_metrics(range_key, tenant)
+    empty = _empty_kanban_metrics(range_key, workstream)
 
     conn = _facade()._open_ro(db_path)
     if conn is None:
@@ -558,7 +558,7 @@ def _compute_kanban_metrics(
 
     try:
         with closing(conn):
-            tasks = _metric_tasks(conn, assignee=assignee, tenant=tenant, cutoff=cutoff)
+            tasks = _metric_tasks(conn, assignee=assignee, workstream=workstream, cutoff=cutoff)
             if not tasks:
                 return empty
 
@@ -568,7 +568,7 @@ def _compute_kanban_metrics(
             phase_durations, phase_counts, verdicts = acc["phase_durations"], acc["phase_counts"], acc["verdicts"]
             impl_run_counts, escape_count = acc["impl_run_counts"], acc["escape_count"]
 
-            empty["totals"]["workstreams"] = len({str(t["tenant"]) for t in tasks if t.get("tenant")})
+            empty["totals"]["workstreams"] = len({str(t["workstream"]) for t in tasks if t.get("workstream")})
             _fill_phases(empty["phases"], phase_durations, phase_counts)
             empty["verification"] = _verification_block(verdicts)
 

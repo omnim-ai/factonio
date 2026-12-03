@@ -120,6 +120,12 @@ def _require_json_object(payload: Any, *, optional: bool = False) -> dict[str, A
     return payload
 
 
+def _reject_retired_tenant(tenant: Optional[str]) -> None:
+    """Fail closed (422) on the retired ``?tenant=`` query parameter instead of silently ignoring it."""
+    if tenant is not None:
+        raise _unprocessable("Query parameter 'tenant' is no longer accepted: pass 'workstream'.")
+
+
 def _reject_unknown_keys(payload: dict[str, Any], allowed: tuple[str, ...]) -> None:
     unknown = sorted(str(k) for k in payload if k not in allowed)
     if unknown:
@@ -177,10 +183,10 @@ def _require_strict_pos_int(payload: dict[str, Any], key: str) -> Optional[int]:
     return value
 
 
-def _validate_tenant_slug(value: Any, field: str = "tenant") -> str:
-    """A workstream tenant usable as one path component: no separators, ``..``, controls or holdout."""
+def _validate_workstream_slug(value: Any, field: str = "workstream") -> str:
+    """A workstream usable as one path component: no separators, ``..``, controls or holdout."""
     try:
-        return _validators.validate_tenant_slug(value, field)
+        return _validators.validate_workstream_slug(value, field)
     except ValueError as exc:
         raise _unprocessable(str(exc)) from None
 
@@ -417,12 +423,14 @@ def models(repo: Optional[str] = Query(None), profile: Optional[str] = Query(Non
 @router.get("/metrics")
 def metrics(
     range: Range = Query("30d"),
-    tenant: Optional[str] = Query(None),
+    workstream: Optional[str] = Query(None),
     profile: Optional[str] = Query(None),
+    tenant: Optional[str] = Query(None, include_in_schema=False),
 ):
     """Phase durations, Code Check vs Behavior Check pass rates, rework, and escape rate."""
+    _reject_retired_tenant(tenant)
     try:
-        return _metrics.compute_metrics(_kanban_db(), range_key=range, tenant=tenant)
+        return _metrics.compute_metrics(_kanban_db(), range_key=range, workstream=workstream)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
@@ -430,15 +438,17 @@ def metrics(
 @router.get("/metrics/history")
 def metrics_history(
     repo: Optional[str] = Query(None),
-    tenant: Optional[str] = Query(None),
+    workstream: Optional[str] = Query(None),
     source: Optional[str] = Query(None),
     since: Optional[str] = Query(None),
     limit: int = Query(100, ge=1, le=1000),
     profile: Optional[str] = Query(None),
+    tenant: Optional[str] = Query(None, include_in_schema=False),
 ):
     """Long-term `trail.db` metric snapshots, oldest -> newest: `{snapshots, summary, filters}`."""
+    _reject_retired_tenant(tenant)
     try:
-        return _trail.metrics_history_payload(tenant=tenant, repo=repo, source=source, since=since, limit=limit)
+        return _trail.metrics_history_payload(workstream=workstream, repo=repo, source=source, since=since, limit=limit)
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except (sqlite3.Error, OSError) as exc:
@@ -448,18 +458,20 @@ def metrics_history(
 @router.get("/cards")
 def cards(
     session_id: Optional[str] = Query(None),
-    tenant: Optional[str] = Query(None),
+    workstream: Optional[str] = Query(None),
     limit: int = Query(100, ge=1, le=200),
     profile: Optional[str] = Query(None),
+    tenant: Optional[str] = Query(None, include_in_schema=False),
 ):
-    """Kanban cards for the focused chat session or workstream tenant.
+    """Kanban cards for the focused chat session or workstream.
 
-    ``workstreams[tenant].mechanical_verifications`` (read-only Mechanical Verification summaries: completed receipts with
+    ``workstreams[workstream].mechanical_verifications`` (read-only Mechanical Verification summaries: completed receipts with
     timings, merged with active live Mechanical Verification progress) are re-scrubbed here, and the opt-in `summaries.db` fields
     are re-checked against the barrier (tainted values are dropped); the whole payload then goes through the public
     serializer. Due `pending` summaries kick the background drainer without blocking; nothing is ever enqueued here.
     """
-    result = _metrics.thread_cards(_kanban_db(), session_id=session_id, tenant=tenant, limit=limit)
+    _reject_retired_tenant(tenant)
+    result = _metrics.thread_cards(_kanban_db(), session_id=session_id, workstream=workstream, limit=limit)
     for entry in (result.get("workstreams") or {}).values():
         if isinstance(entry, dict) and "mechanical_verifications" in entry:
             entry["mechanical_verifications"] = _scrub_public(entry["mechanical_verifications"])
@@ -506,7 +518,7 @@ def _kick_summary_drainer() -> None:
 
 
 def _workstream_names() -> dict[str, str]:
-    """``{tenant: human name}`` of every ready, barrier-clean `workstream_name` row (``{}`` on any failure)."""
+    """``{workstream: human name}`` of every ready, barrier-clean `workstream_name` row (``{}`` on any failure)."""
     names = _summaries.read_ready("workstream_name")
     return {k: v for k, v in names.items() if isinstance(k, str) and isinstance(v, str) and _barrier_clean({k: v})}
 
@@ -520,7 +532,7 @@ def _scrub_public(value: Any) -> Any:
 
 @router.get("/trail")
 def trail(
-    tenant: Optional[str] = Query(None),
+    workstream: Optional[str] = Query(None),
     repo: Optional[str] = Query(None),
     phase: Optional[str] = Query(None),
     card_id: Optional[str] = Query(None),
@@ -530,16 +542,18 @@ def trail(
     signal: Optional[str] = Query(None),
     include_superseded: Optional[bool] = Query(None),
     profile: Optional[str] = Query(None),
+    tenant: Optional[str] = Query(None, include_in_schema=False),
 ):
     """Append-only decision trail from `trail.db` (read-only): `{decisions, summary, filters, workstream_names}`.
 
-    ``q`` also matches a workstream's human name from `summaries.db` (``workstream_names``, keyed by tenant).
+    ``q`` also matches a workstream's human name from `summaries.db` (``workstream_names``, keyed by workstream).
     """
+    _reject_retired_tenant(tenant)
     names = _workstream_names()
     try:
         payload = _trail.trail_payload(
-            tenant=tenant, repo=repo, phase=phase, card_id=card_id, limit=limit,
-            actor=actor, q=q, signal=signal, include_superseded=include_superseded, extra_tenant_names=names,
+            workstream=workstream, repo=repo, phase=phase, card_id=card_id, limit=limit,
+            actor=actor, q=q, signal=signal, include_superseded=include_superseded, extra_workstream_names=names,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
@@ -551,14 +565,16 @@ def trail(
 
 @router.get("/trail/audit")
 def trail_audit(
-    tenant: Optional[str] = Query(None),
+    workstream: Optional[str] = Query(None),
     repo: Optional[str] = Query(None),
     phase: Optional[str] = Query(None),
     card_id: Optional[str] = Query(None),
     profile: Optional[str] = Query(None),
+    tenant: Optional[str] = Query(None, include_in_schema=False),
 ):
     """Read-only `trail --audit` findings (`mode=ro`); `503` when `trail.db` is unreadable."""
-    audit = _trail.audit_trail_evidence(tenant=tenant, repo=repo, phase=phase, card_id=card_id)
+    _reject_retired_tenant(tenant)
+    audit = _trail.audit_trail_evidence(workstream=workstream, repo=repo, phase=phase, card_id=card_id)
     if not audit.get("ok"):
         raise HTTPException(status_code=503, detail="trail.db unreadable: the decision trail cannot be audited.")
     return _scrub_public(audit)
@@ -578,7 +594,7 @@ def trail_decision(decision_id: str, profile: Optional[str] = Query(None)):
 
 _HUMAN_DECISION_PHASES = _vocabulary.TRAIL_PHASES
 _HUMAN_DECISION_FIELDS = (
-    "decision", "phase", "why", "confirmed", "tenant", "repo", "card_id", "result", "supersedes_id", "evidence",
+    "decision", "phase", "why", "confirmed", "workstream", "repo", "card_id", "result", "supersedes_id", "evidence",
 )
 _EVIDENCE_MAX_BYTES = 16 * 1024
 
@@ -597,7 +613,7 @@ def log_human_decision(payload: Any = Body(None), profile: Optional[str] = Query
     # Exact canonical spellings only (no case folding, no historical ``implement`` alias).
     if phase not in _HUMAN_DECISION_PHASES:
         raise _unprocessable(f"phase must be one of {', '.join(_HUMAN_DECISION_PHASES)}.")
-    tenant = _validate_tenant_slug(body["tenant"]) if "tenant" in body else None
+    workstream = _validate_workstream_slug(body["workstream"]) if "workstream" in body else None
     repo = _require_clean_str(body, "repo")
     card_id = _require_clean_str(body, "card_id")
     result = _require_clean_str(body, "result")
@@ -616,7 +632,7 @@ def log_human_decision(payload: Any = Body(None), profile: Optional[str] = Query
         if supersedes_id is not None and _trail.get_decision(supersedes_id) is None:
             raise HTTPException(status_code=404, detail="supersedes_id does not reference an existing decision.")
         row = _trail.log_decision(
-            decision, tenant=tenant, repo_slug=repo, phase=phase, card_id=card_id, actor="human", why=why,
+            decision, workstream=workstream, repo_slug=repo, phase=phase, card_id=card_id, actor="human", why=why,
             evidence=evidence, result=result, supersedes_id=supersedes_id, reject_reserved=True,
         )
     except ValueError as exc:
@@ -685,14 +701,14 @@ def _redact_report(text: str) -> tuple[str, bool]:
     return out, kept != lines
 
 
-def _read_confined_report(tenant_dir: str) -> Optional[tuple[bytes, os.stat_result]]:
-    """Read ``<hermes_home>/plugin-data/factonio/runs/<tenant>/investigation.md`` through pinned dir fds.
+def _read_confined_report(workstream_dir: str) -> Optional[tuple[bytes, os.stat_result]]:
+    """Read ``<hermes_home>/plugin-data/factonio/runs/<workstream>/investigation.md`` through pinned dir fds.
 
     No component below the Hermes home may be a symlink or change identity mid-walk (``403``); a
     missing component returns ``None``. Every descriptor is closed before returning.
     """
     forbidden = HTTPException(status_code=403, detail="The investigation report is not a regular file.")
-    parts = ("plugin-data", _config.PLUGIN_ID, "runs", tenant_dir)
+    parts = ("plugin-data", _config.PLUGIN_ID, "runs", workstream_dir)
     fds: list[int] = []
     try:
         try:
@@ -723,12 +739,12 @@ def _read_confined_report(tenant_dir: str) -> Optional[tuple[bytes, os.stat_resu
             os.close(fd)
 
 
-@router.get("/workstreams/{tenant}/report")
-def workstream_report(tenant: str, profile: Optional[str] = Query(None)):
-    """`<runs>/<tenant>/investigation.md` as bounded, holdout-scrubbed text; never a path, never a write."""
-    safe = _validators.safe_tenant_dirname(_validate_tenant_slug(tenant))
+@router.get("/workstreams/{workstream}/report")
+def workstream_report(workstream: str, profile: Optional[str] = Query(None)):
+    """`<runs>/<workstream>/investigation.md` as bounded, holdout-scrubbed text; never a path, never a write."""
+    safe = _validators.safe_workstream_dirname(_validate_workstream_slug(workstream))
     result: dict[str, Any] = {
-        "ok": True, "exists": False, "tenant": tenant, "filename": _REPORT_NAME, "content": None,
+        "ok": True, "exists": False, "workstream": workstream, "filename": _REPORT_NAME, "content": None,
         "updated_at": None, "size_bytes": 0, "truncated": False, "redacted": False,
     }
     read = _read_confined_report(safe)
@@ -766,16 +782,16 @@ def _archive_status(res: dict[str, Any]) -> int:
     return 200 if res.get("ok") else 422
 
 
-@router.post("/workstreams/{tenant}/archive")
-def archive_workstream_route(tenant: str, payload: Any = Body(None), profile: Optional[str] = Query(None)):
-    """Archive every Factonio card of ``tenant`` (explicit human confirmation; refuses while any card runs)."""
-    tenant = _validate_tenant_slug(tenant)
+@router.post("/workstreams/{workstream}/archive")
+def archive_workstream_route(workstream: str, payload: Any = Body(None), profile: Optional[str] = Query(None)):
+    """Archive every Factonio card of ``workstream`` (explicit human confirmation; refuses while any card runs)."""
+    workstream = _validate_workstream_slug(workstream)
     body = _require_json_object(payload)
     _reject_unknown_keys(body, ("confirmed", "why", "repo"))
     _require_confirmed(body)
     why = _require_clean_str(body, "why", max_len=500)
     repo = _require_clean_str(body, "repo")
-    res = _repos.archive_workstream(tenant, why=why, repo_spec=repo, actor="human", db_path=_kanban_db())
+    res = _repos.archive_workstream(workstream, why=why, repo_spec=repo, actor="human", db_path=_kanban_db())
     code = _archive_status(res)
     if code == 200:
         return _scrub_public(res)
@@ -866,7 +882,7 @@ def approve_repo_harness(slug: str, payload: Any = Body(None), profile: Optional
 
 
 _PUBLISH_FIELDS = (
-    "repo", "branch", "expected_head_sha", "title", "body", "base_branch", "draft", "tenant", "card_id", "confirmed",
+    "repo", "branch", "expected_head_sha", "title", "body", "base_branch", "draft", "workstream", "card_id", "confirmed",
 )
 
 
@@ -886,7 +902,7 @@ def publish_pr_route(payload: Any = Body(None), profile: Optional[str] = Query(N
     pr_body = _require_clean_str(body, "body", max_len=65536, multiline=True)
     base_branch = _require_clean_str(body, "base_branch")
     draft = _require_strict_bool(body, "draft", default=False)
-    tenant = _validate_tenant_slug(body["tenant"]) if "tenant" in body else None
+    workstream = _validate_workstream_slug(body["workstream"]) if "workstream" in body else None
     card_id = _require_clean_str(body, "card_id")
 
     entry = _registered_repo(str(repo))
@@ -894,7 +910,7 @@ def publish_pr_route(payload: Any = Body(None), profile: Optional[str] = Query(N
         raise HTTPException(status_code=404, detail=_scrub_public(f"Repository {repo!r} is not registered."))
     full_repo, repo_slug = str(entry["repo"]), str(entry.get("slug") or "")
     status = _metrics.local_branch_verification_status(
-        _kanban_db(), repo=full_repo, branch=str(branch), head_sha=sha, tenant=tenant
+        _kanban_db(), repo=full_repo, branch=str(branch), head_sha=sha, workstream=workstream
     )
     refusal: Optional[str] = None
     if status.get("verified") is not True:
@@ -905,7 +921,7 @@ def publish_pr_route(payload: Any = Body(None), profile: Optional[str] = Query(N
     if refusal is not None:
         _trail.record_transition(
             "publish_pr",
-            tenant=tenant or "",
+            workstream=workstream or "",
             repo_slug=repo_slug,
             phase="publish",
             card_id=card_id or "",
@@ -929,7 +945,7 @@ def publish_pr_route(payload: Any = Body(None), profile: Optional[str] = Query(N
     res = _repos.publish_pr(
         full_repo, str(branch), expected_head_sha=sha, title=str(title), body=pr_body,
         base_branch=base_branch or status.get("base_branch"), draft=bool(draft), remote="origin",
-        tenant=tenant, card_id=card_id, actor="human",
+        workstream=workstream, card_id=card_id, actor="human",
     )
     public = _scrub_public({**res, "verification": verification})
     if res.get("ok") and res.get("published"):
@@ -939,7 +955,7 @@ def publish_pr_route(payload: Any = Body(None), profile: Optional[str] = Query(N
 
 _MERGE_FIELDS = (
     "repo", "pr_number", "expected_head_sha", "method", "delete_branch", "allow_patch_continuity",
-    "allow_stacked_merge", "fetch", "tenant", "card_id", "confirmed",
+    "allow_stacked_merge", "fetch", "workstream", "card_id", "confirmed",
 )
 
 
@@ -964,11 +980,11 @@ def merge_pr_route(payload: Any = Body(None), profile: Optional[str] = Query(Non
         raise _unprocessable(f"method must be one of {', '.join(_config.MERGE_METHODS)}.")
     flags = {k: bool(_require_strict_bool(body, k, default=d)) for k, d in (
         ("delete_branch", True), ("allow_patch_continuity", False), ("allow_stacked_merge", False), ("fetch", False))}
-    tenant = _validate_tenant_slug(body["tenant"]) if "tenant" in body else None
+    workstream = _validate_workstream_slug(body["workstream"]) if "workstream" in body else None
     card_id = _require_clean_str(body, "card_id")
     res = _repos.merge_pr(
         str(entry["slug"]), pr_number, expected_head_sha=str(sha_raw).lower(), method=method,
-        tenant=tenant, card_id=card_id, actor="human", **flags,
+        workstream=workstream, card_id=card_id, actor="human", **flags,
     )
     public = _scrub_public(res)
     if res.get("merged") or res.get("queued"):
@@ -984,20 +1000,20 @@ PANEL_ID_RE = re.compile(r"\Avp_[0-9a-f]{6,32}\Z")
 def evaluate_panel(payload: Any = Body(None), profile: Optional[str] = Query(None)):
     """Re-aggregate a verification panel from read-only `kanban.db`; logs a terminal consensus once."""
     body = _require_json_object(payload)
-    _reject_unknown_keys(body, ("panel_id", "tenant", "pr_number", "branch"))
+    _reject_unknown_keys(body, ("panel_id", "workstream", "pr_number", "branch"))
     panel_id = _require_clean_str(body, "panel_id")
     if panel_id is not None and not PANEL_ID_RE.fullmatch(panel_id):
         raise _unprocessable("panel_id must look like vp_<6-32 lowercase hex>.")
-    tenant = _validate_tenant_slug(body["tenant"]) if "tenant" in body else None
+    workstream = _validate_workstream_slug(body["workstream"]) if "workstream" in body else None
     pr_number = _require_strict_pos_int(body, "pr_number")
     branch = _require_clean_str(body, "branch")
     if pr_number is not None and branch is not None:
         raise _unprocessable("Pass either pr_number or branch, not both.")
-    if panel_id is None and tenant is None and pr_number is None and branch is None:
-        raise _unprocessable("Pass panel_id, tenant, pr_number or branch to select a verification panel.")
+    if panel_id is None and workstream is None and pr_number is None and branch is None:
+        raise _unprocessable("Pass panel_id, workstream, pr_number or branch to select a verification panel.")
     try:
         res = _orchestrator.evaluate_verification_panel(
-            panel_id=panel_id, tenant=tenant, pr_number=pr_number, branch=branch, record_trail=True
+            panel_id=panel_id, workstream=workstream, pr_number=pr_number, branch=branch, record_trail=True
         )
     except ValueError as exc:
         raise _unprocessable(_scrub_public(str(exc))) from exc
@@ -1010,14 +1026,14 @@ def evaluate_panel(payload: Any = Body(None), profile: Optional[str] = Query(Non
 def evaluate_arena_route(payload: Any = Body(None), profile: Optional[str] = Query(None)):
     """Read-only arena progress (never spawns a judge), as a path-free public arena summary."""
     body = _require_json_object(payload)
-    _reject_unknown_keys(body, ("arena_id", "tenant"))
+    _reject_unknown_keys(body, ("arena_id", "workstream"))
     arena_id = _require_clean_str(body, "arena_id")
-    tenant = _validate_tenant_slug(body["tenant"]) if "tenant" in body else None
+    workstream = _validate_workstream_slug(body["workstream"]) if "workstream" in body else None
     if arena_id is not None and not _arena.ARENA_ID_RE.fullmatch(arena_id):
         raise _unprocessable("arena_id must look like ar_<hex>.")
-    if arena_id is None and tenant is None:
-        raise _unprocessable("Pass arena_id and/or tenant to select an arena.")
-    res = _arena.evaluate_arena_public(arena_id=arena_id, tenant=tenant)
+    if arena_id is None and workstream is None:
+        raise _unprocessable("Pass arena_id and/or workstream to select an arena.")
+    res = _arena.evaluate_arena_public(arena_id=arena_id, workstream=workstream)
     if not res.get("ok"):
         raise HTTPException(status_code=404, detail=str(res.get("error") or "No arena found."))
     return _scrub_public({"ok": True, **res["arena"]})

@@ -71,7 +71,7 @@ def diff_card_body(
     pr_ref: str,
     pr_number: Optional[int],
     sha_line: str,
-    tenant: str,
+    workstream: str,
     spec_path: Path,
     design_dir: Optional[Path],
     panel_line: str = "",
@@ -100,7 +100,7 @@ def diff_card_body(
             f"- Repository: `{full_repo}` (`{repo_path}`)\n"
             f"{local_target_lines(local)}"
             f"{sha_line}"
-            f"- Workstream tenant: `{tenant}`\n"
+            f"- Workstream: `{workstream}`\n"
             f"{unit_line}"
             f"{panel_line}"
             f"- Specification: `{spec_path}`\n"
@@ -122,7 +122,7 @@ def diff_card_body(
         f"- Repository: `{full_repo}` (`{repo_path}`)\n"
         f"- Pull Request: `{pr_ref}`\n"
         f"{sha_line}"
-        f"- Workstream tenant: `{tenant}`\n"
+        f"- Workstream: `{workstream}`\n"
         f"{unit_line}"
         f"{panel_line}"
         f"- Specification: `{spec_path}`\n"
@@ -152,14 +152,14 @@ def bb_acceptance_line(spec_path: Path, acceptance_path: Optional[Path]) -> str:
 ACCEPTANCE_MAX_BYTES = 1 << 20
 
 
-def has_acceptance_file(tenant: str) -> Optional[Path]:
+def has_acceptance_file(workstream: str) -> Optional[Path]:
     """The run's `acceptance.md` when it is a regular non-symlink file with non-blank UTF-8 text, else ``None``.
 
     Opened with ``O_NOFOLLOW`` and checked with ``fstat``, so a symlink (or symlinked run dir), directory, FIFO,
     unreadable, malformed-path, empty, whitespace-only, oversized or non-UTF-8 file falls back to `spec.md`
     (fail closed to legacy behavior).
     """
-    path = facade().acceptance_file_path(tenant)
+    path = facade().acceptance_file_path(workstream)
     try:
         if path.parent.is_symlink():
             return None
@@ -193,7 +193,7 @@ def blackbox_card_body(
     pr_ref: str,
     pr_number: Optional[int],
     sha_line: str,
-    tenant: str,
+    workstream: str,
     spec_path: Path,
     design_dir: Optional[Path],
     holdout_dir: Path,
@@ -216,7 +216,7 @@ def blackbox_card_body(
             f"- Repository: `{full_repo}` (`{repo_path}`)\n"
             f"{local_target_lines(local)}"
             f"{sha_line}"
-            f"- Workstream tenant: `{tenant}`\n"
+            f"- Workstream: `{workstream}`\n"
             f"{unit_line}"
             f"{panel_line}"
             f"{acceptance_line}"
@@ -240,7 +240,7 @@ def blackbox_card_body(
         f"- Repository: `{full_repo}` (`{repo_path}`)\n"
         f"- Pull Request: `{pr_ref}`\n"
         f"{sha_line}"
-        f"- Workstream tenant: `{tenant}`\n"
+        f"- Workstream: `{workstream}`\n"
         f"{unit_line}"
         f"{panel_line}"
         f"{acceptance_line}"
@@ -404,10 +404,10 @@ def verify_harness_hint(repo_path: str, local: Optional[dict[str, str]], run_hin
     return hint_section, harness_section
 
 
-def scoped_holdout_dir(tenant: str, unit: Optional[str]) -> Path:
+def scoped_holdout_dir(workstream: str, unit: Optional[str]) -> Path:
     """The Black-Box card's hidden scenario directory: ``holdout/<unit>`` when that unit directory exists, else
     ``holdout/`` (`harness.resolve_holdout_scope`; an absent or malformed root stays ``holdout/``)."""
-    root = holdout_dir_path(tenant)
+    root = holdout_dir_path(workstream)
     if unit is None:
         return root
     try:

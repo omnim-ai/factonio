@@ -73,7 +73,7 @@ LEGACY_REEXPORTS = {
     ),
     "metrics": ("capture_metrics_snapshot", "merged_prs_from_trail", "thread_cards", "workstream_modes_from_trail"),
     "store_kanban": (
-        "auto_subscribe_task", "find_idempotent_task", "query_tenant_cards", "resolve_calling_session_id",
+        "auto_subscribe_task", "find_idempotent_task", "query_workstream_cards", "resolve_calling_session_id",
         "resolve_kanban_db_path",
     ),
     "summaries": ("enqueue_best_effort", "stable_unit_key", "unit_entity_key"),
@@ -82,7 +82,7 @@ LEGACY_REEXPORTS = {
         "query_decisions", "recall_decisions", "record_transition", "render_recall_markdown", "scrub_public",
     ),
     "validators": (
-        "is_full_sha", "make_tenant", "require_clean_str", "safe_tenant_dirname", "stamp_token",
+        "is_full_sha", "make_workstream", "require_clean_str", "safe_workstream_dirname", "stamp_token",
         "validate_branch_field", "validate_default_branch", "validate_full_sha", "validate_git_ref_name",
         "validate_pr_number", "validate_unit_slug",
     ),
@@ -143,7 +143,7 @@ class TestFacadeSurface(unittest.TestCase):
                 self.assertIs(getattr(orchestrator, name), getattr(source, name), name)
         self.assertIs(orchestrator.repro_dir_path, config.repro_dir_path)
         self.assertIs(orchestrator.aggregate_panel_verdicts, verification.aggregate_panel_verdicts)
-        self.assertIs(orchestrator.make_tenant, validators.make_tenant)
+        self.assertIs(orchestrator.make_workstream, validators.make_workstream)
 
     def test_star_import_and_stdlib_attributes(self):
         from factonio import orchestrator
@@ -317,10 +317,10 @@ class TestSeamsReachEverySubmodule(unittest.TestCase):
                     mock.patch("factonio.orchestrator.run_mechanical_verify", side_effect=skipped_mechanical_verify) as gate, \
                     mock.patch.object(orchestrator, "_format_impl_verification_contract", return_value="") as contract:
                 started = orchestrator.start_workstream("acme/svc", "req", session_id="s")
-                tenant = started["tenant"]
-                orchestrator.spawn_design_card("acme/svc", tenant, session_id="s")
-                orchestrator.spawn_build_card("acme/svc", tenant, "U", "body", session_id="s")
-                pair = orchestrator.spawn_verification_pair("acme/svc", tenant, 5, session_id="s")
+                workstream = started["workstream"]
+                orchestrator.spawn_design_card("acme/svc", workstream, session_id="s")
+                orchestrator.spawn_build_card("acme/svc", workstream, "U", "body", session_id="s")
+                pair = orchestrator.spawn_verification_pair("acme/svc", workstream, 5, session_id="s")
         gate.assert_called_once()
         contract.assert_called_once()
         subscribed = [c.args[1] for c in sub.call_args_list]
@@ -332,14 +332,14 @@ class TestSeamsReachEverySubmodule(unittest.TestCase):
 class TestMechanicalVerifyLogSeam(unittest.TestCase):
     def test_mv_log_patch_reaches_mechanical_verify(self):
         from factonio.orchestrator import run_mechanical_verify
-        from tests._mechanical_verify import TENANT, _feature_repo, _register_repo
+        from tests._mechanical_verify import WORKSTREAM, _feature_repo, _register_repo
 
         with isolated_hermes_home() as home:
             repo, _, head = _feature_repo(home)
             _register_repo(repo)
             with mock.patch("factonio.orchestrator._mv_log", side_effect=_seam_error()) as seam:
                 with self.assertRaisesRegex(RuntimeError, SENTINEL):
-                    run_mechanical_verify("acme/svc", TENANT, branch="feat", head_sha=head)
+                    run_mechanical_verify("acme/svc", WORKSTREAM, branch="feat", head_sha=head)
         seam.assert_called_once()
 
 
