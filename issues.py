@@ -192,7 +192,14 @@ def _str_items(value: Any) -> list[str]:
 
 
 def _same_repo(ref: Optional[str], full_repo: Optional[str]) -> bool:
-    return not ref or not full_repo or ref.lower() == full_repo.lower()
+    """An unqualified reference is this repository; a qualified one must normalize (`normalize_repo`) onto it, so an
+    invalid ``owner/repo`` (``..``, leading ``-``, junk) never matches (fail closed)."""
+    if not ref or not full_repo:
+        return True
+    try:
+        return normalize_repo(ref)[0].lower() == full_repo.lower()
+    except ValueError:
+        return False
 
 
 def _title_tokens(title: Any) -> set[str]:
@@ -1592,7 +1599,7 @@ def verify_existing_fix(
             try:
                 slug = normalize_repo(str(repo))[1]
             except ValueError:
-                slug = str(repo)
+                slug = None  # never record an unvalidated repository name
         row = record_transition(
             "issue_intake_verify_fix",
             tenant=tenant or "",

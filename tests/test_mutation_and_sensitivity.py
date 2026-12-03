@@ -20,7 +20,10 @@ from unittest import mock
 
 from tests import test_verify_harness
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._harness_fixtures import start_approval_stub
 from tests.test_verify_harness import _commit_all, _FakeCtx, _git, _index_fingerprint, _make_repo, _write
+
+setUpModule = start_approval_stub
 
 if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
@@ -203,6 +206,139 @@ class TestMutationHookContract(unittest.TestCase):
         self.assertEqual((merged["findings"], merged["loosened"]), (["f1", "f2"], True))
         self.assertEqual(_merge_gate(first, _unchecked_gate(None)), first)
 
+
+_SHA = "a" * 40
+_FORMAL = {"name": "model", "kind": "formal_spec", "command": "true", "optional": False, "covers": ["svc/**"],
+           "sync_commit": _SHA, "bounds": "<= 3 lanes", "mutation_proof": {
+               "command": "false", "verified_commit": _SHA, "verified_at": "2026-01-01T00:00:00Z", "exit_code": 1}}
+_HEALTH = {"name": "health", "kind": "code_health", "command": "true", "optional": False, "changed_only": False}
+
+
+class TestGateLooseningCoversEveryCommittedGate(unittest.TestCase):
+    """Edited committed commands (any hook kind, `setup_command`, sensitivity probes), formal `bounds` /
+    `mutation_proof`, narrowed scopes, new threshold overrides and a corrupt live harness are all gate loosening."""
+
+    def _repo(self, home: Path) -> tuple[Path, dict[str, Any]]:
+        from factonio.harness import bootstrap_verify_harness
+
+        repo = _make_repo(home)
+        bootstrap_verify_harness(str(repo), hooks=[{"name": "lint", "kind": "static_check", "command": "true"}])
+        path = repo / ".factonio" / "harness.json"
+        committed = {**json.loads(path.read_text(encoding="utf-8")), "setup_command": ["true"],
+                     "sensitivity_probes": [{"name": "p", "command": "true", "negative_command": "exit 3"}]}
+        committed["hooks"] = [*committed["hooks"], _FORMAL, _HEALTH, _mut(changed_only=False)]
+        path.write_text(json.dumps(committed), encoding="utf-8")
+        _commit_all(repo, "harness")
+        return repo, committed
+
+    def test_every_weakened_gate_is_flagged(self):
+        from factonio.harness import detect_harness_gate_loosening
+
+        with isolated_hermes_home() as home:
+            repo, committed = self._repo(home)
+            path = repo / ".factonio" / "harness.json"
+            self.assertFalse(detect_harness_gate_loosening(repo)["loosened"])
+
+            def live(edit: Any) -> dict[str, Any]:
+                data = json.loads(json.dumps(committed))
+                edit(data)
+                path.write_text(json.dumps(data), encoding="utf-8")
+                return detect_harness_gate_loosening(repo)
+
+            def hook(data: dict[str, Any], name: str) -> dict[str, Any]:
+                return next(h for h in data["hooks"] if h["name"] == name)
+
+            cases = (
+                (lambda d: hook(d, "lint").update(command="true # ok"), "loosened_hook_commands", "lint",
+                 "hook 'lint' edits its committed command"),
+                (lambda d: hook(d, "model").update(command="exit 0"), "loosened_hook_commands", "model", "'model'"),
+                (lambda d: d.update(setup_command=["false"]), "changed_setup_command", "setup_command", "edits"),
+                (lambda d: d.pop("setup_command"), "changed_setup_command", "setup_command", "removes"),
+                (lambda d: d["sensitivity_probes"][0].update(command="exit 0"), "loosened_sensitivity_probes", "p",
+                 "edits its committed `command`"),
+                (lambda d: d["sensitivity_probes"][0].update(negative_command="false"), "loosened_sensitivity_probes",
+                 "p", "edits its committed `negative_command`"),
+                (lambda d: hook(d, "model").update(bounds="<= 1 lane"), "loosened_formal_hooks", "model",
+                 "changes its committed `bounds`"),
+                (lambda d: hook(d, "model").pop("bounds"), "loosened_formal_hooks", "model", "removes its committed"),
+                (lambda d: hook(d, "model")["mutation_proof"].update(command="true"), "loosened_formal_hooks", "model",
+                 "`mutation_proof.command`"),
+                (lambda d: hook(d, "model")["mutation_proof"].pop("exit_code"), "loosened_formal_hooks", "model",
+                 "`mutation_proof.exit_code`"),
+                (lambda d: hook(d, "model")["mutation_proof"].pop("verified_commit"), "loosened_formal_hooks",
+                 "model", "removes its committed `mutation_proof.verified_commit`"),
+                (lambda d: hook(d, "model").pop("mutation_proof"), "loosened_formal_hooks", "model",
+                 "removes its committed `mutation_proof`"),
+                (lambda d: hook(d, "health").update(changed_only=True), "loosened_code_health_hooks", "health",
+                 "narrows `changed_only`"),
+                (lambda d: hook(d, "health").update(max_crap=1), "loosened_code_health_hooks", "health",
+                 "adds `max_crap` (1)"),
+                (lambda d: hook(d, "health").update(max_clone_percent=0), "loosened_code_health_hooks", "health",
+                 "adds `max_clone_percent`"),
+                (lambda d: hook(d, "mutants").update(min_kill_rate=99), "loosened_mutation_hooks", "mutants",
+                 "adds `min_kill_rate` (99)"),
+                (lambda d: hook(d, "mutants").update(max_mutants=5), "loosened_mutation_hooks", "mutants",
+                 "adds `max_mutants`"),
+            )
+            for edit, key, name, why in cases:
+                res = live(edit)
+                self.assertTrue(res["loosened"], why)
+                self.assertEqual(res[key], [name], (why, res["findings"]))
+                self.assertTrue(any(why in f for f in res["findings"]), (why, res["findings"]))
+            # re-proving the formal model at a new commit is no loosening
+            fresh = live(lambda d: hook(d, "model")["mutation_proof"].update(verified_commit="b" * 40,
+                                                                              verified_at="2027-01-01T00:00:00Z"))
+            self.assertFalse(fresh["loosened"], fresh["findings"])
+            path.write_text("{not json", encoding="utf-8")
+            res = detect_harness_gate_loosening(repo)
+            self.assertTrue(res["loosened"] and any("not valid JSON" in f for f in res["findings"]), res)
+
+    def test_added_setup_command_and_a_corrupt_first_harness_fail_closed(self):
+        from factonio.harness import bootstrap_verify_harness, detect_harness_gate_loosening
+
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            bootstrap_verify_harness(str(repo), hooks=[{"name": "lint", "kind": "static_check", "command": "true"}])
+            path = repo / ".factonio" / "harness.json"
+            committed = json.loads(path.read_text(encoding="utf-8"))
+            _commit_all(repo, "harness")
+            path.write_text(json.dumps({**committed, "setup_command": ["true"]}), encoding="utf-8")
+            res = detect_harness_gate_loosening(repo)
+            self.assertEqual(res["changed_setup_command"], ["setup_command"])
+            self.assertTrue(any("adds the committed `setup_command`" in f for f in res["findings"]), res["findings"])
+            fresh = _make_repo(home / "fresh")
+            (fresh / ".factonio").mkdir()
+            (fresh / ".factonio" / "harness.json").write_text("[]", encoding="utf-8")
+            res = detect_harness_gate_loosening(fresh)  # nothing committed yet, but corrupt: fails closed
+            self.assertTrue(res["checked"] and res["loosened"], res)
+
+    def test_check_runs_no_repository_command_on_a_loosened_gate_or_corrupt_manifest(self):
+        from factonio.harness import check_harness
+
+        with isolated_hermes_home() as home:
+            repo, committed = self._repo(home)
+            marks = home / "marks"
+            marks.mkdir()
+            path = repo / ".factonio" / "harness.json"
+            data = {**committed, "phases": {**committed["phases"], "doctor": [f"touch {marks}/doctor"]},
+                    "hooks": [{"name": "lint", "kind": "static_check", "command": f"touch {marks}/hook"}]}
+            path.write_text(json.dumps(data), encoding="utf-8")
+            with mock.patch("factonio.harness.check.require_harness_approved") as approval:
+                res = check_harness(str(repo), run_doctor=True, run_hooks=True, run_cqs=True)
+            approval.assert_not_called()
+            self.assertEqual((res["ok"], res["doctor"], res["hook_results"], res["cqs_results"]),
+                             (False, None, None, None))
+            self.assertTrue(any("edits its committed command" in e for e in res["errors"]), res["errors"])
+            self.assertEqual(sorted(p.name for p in marks.iterdir()), [])
+            (repo / ".factonio" / "verify.md").write_text(
+                (repo / ".factonio" / "verify.md").read_text(encoding="utf-8").replace(
+                    "## Doctor", f"## Doctor\n\n- `touch {marks}/md`\n", 1), encoding="utf-8")
+            _commit_all(repo, "md doctor")
+            path.write_text("{not json", encoding="utf-8")
+            res = check_harness(str(repo), run_doctor=True, run_hooks=True, run_cqs=True)
+            self.assertEqual((res["ok"], res["doctor"], res["hook_results"]), (False, None, None))
+            self.assertTrue(any("not valid JSON" in e for e in res["manifest_errors"]), res)
+            self.assertEqual(sorted(p.name for p in marks.iterdir()), [])
 
 @contextlib.contextmanager
 def _which(found: bool) -> Iterator[None]:
@@ -401,14 +537,12 @@ class TestSensitivityProbes(unittest.TestCase):
             register_tools(ctx)
             tool = ctx.tools["factonio_bootstrap_verify"]
             props = tool["schema"]["parameters"]["properties"]
-            self.assertIn("negative_cmd", props)
+            self.assertEqual([k for k in ("cmd", "negative_cmd", "test_files") if k in props], [])
             self.assertIn("sensitivity_probes", props)
             res = json.loads(tool["handler"]({"action": "prove-sensitivity", "repo": str(repo), "cmd": "true",
                                               "negative_cmd": "exit 5", "timeout": 30}))
-            self.assertEqual((res["action"], res["sensitive"], res["negative_result"]["exit_code"]),
-                             ("prove-sensitivity", True, 5))
-            res = json.loads(tool["handler"]({"action": "prove-sensitivity", "repo": str(repo), "cmd": "true"}))
-            self.assertEqual(res, {"ok": False, "error": "action=prove-sensitivity requires cmd and negative_cmd"})
+            self.assertFalse(res["ok"])
+            self.assertIn("`hermes factonio harness prove-sensitivity <repo> ...` from the terminal", res["error"])
 
 
 class TestSensitivityInitProve(unittest.TestCase):

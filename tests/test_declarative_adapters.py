@@ -20,7 +20,7 @@ if str(PLUGIN_ROOT.parent) not in sys.path:
 
 CLI_COMMANDS = [
     "init", "add", "update", "remove", "list", "models", "panel", "start", "status", "verify", "pr-gate",
-    "restack", "publish-pr", "close-pr", "archive", "worktrees", "trail", "metrics", "harness", "issues", "eval", "doctor", "arena",
+    "restack", "publish-pr", "merge-pr", "close-pr", "archive", "worktrees", "trail", "metrics", "harness", "issues", "eval", "doctor", "arena",
 ]
 
 
@@ -71,12 +71,12 @@ def _cli() -> tuple[argparse.ArgumentParser, Any]:
 
 
 class TestCommandSpecRegistry(unittest.TestCase):
-    def test_registry_lists_twenty_three_commands_with_literal_add_parser_calls(self):
+    def test_registry_lists_twenty_four_commands_with_literal_add_parser_calls(self):
         from factonio import commands
 
         names = [spec.name for spec in commands.COMMAND_SPECS]
         self.assertEqual(names, CLI_COMMANDS)
-        self.assertEqual(len(set(names)), 23)
+        self.assertEqual(len(set(names)), 24)
         update = next(s for s in commands.COMMAND_SPECS if s.name == "update")
         self.assertEqual(update.aliases, ("edit",))
         with self.assertRaises(FrozenInstanceError):
@@ -166,7 +166,7 @@ class TestToolSpecRegistry(unittest.TestCase):
         ctx = _FakeCtx()
         register_tools(ctx)
         res = json.loads(ctx.tools["factonio_bootstrap_verify"]["handler"]({"repo": "x", "action": "bogus"}))
-        self.assertEqual(res, {"ok": False, "error": "action must be one of init, check, show, audit, prove-red, prove-sensitivity, verify-trace, run-mechanical-checks; got 'bogus'"})
+        self.assertEqual(res, {"ok": False, "error": "action must be one of init, check, show, audit, verify-trace, run-mechanical-checks; got 'bogus'"})
         res = json.loads(ctx.tools["factonio_add_repo"]["handler"]({}))
         self.assertFalse(res["ok"])
 
@@ -184,8 +184,10 @@ class TestToolSpecRegistry(unittest.TestCase):
             ("restack_pr", "factonio_restack_pr", {"repo": "acme/x", "pr_number": 3}),
             ("restack_stack", "factonio_restack_pr", {"repo": "acme/x", "parent_pr": 2}),
         ]
+        auto = mock.patch("factonio.agent_tools.effective_tool_policy", return_value="auto")  # merge/publish gate
         for attr, tool, args in cases:
-            with self.subTest(attr=attr), mock.patch(f"factonio.agent_tools.{attr}", return_value={"ok": True, "seam": attr}) as fake:
+            with self.subTest(attr=attr), isolated_hermes_home(), auto, \
+                    mock.patch(f"factonio.agent_tools.{attr}", return_value={"ok": True, "seam": attr}) as fake:
                 self.assertEqual(json.loads(tools[tool](args)), {"ok": True, "seam": attr})
                 self.assertEqual(fake.call_count, 1)
 

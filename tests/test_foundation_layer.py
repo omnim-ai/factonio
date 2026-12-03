@@ -11,6 +11,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
@@ -89,7 +90,10 @@ class TestValidators(unittest.TestCase):
             self.assertTrue(is_full_sha(good))
         for bad in ("a" * 39, "a" * 41, "a" * 63, "a" * 65, "g" * 40, "", " " + SHA40, 40):
             self.assertFalse(is_full_sha(bad), repr(bad))
-        self.assertEqual(validate_full_sha(f"  {SHA40.upper()} "), SHA40)
+        self.assertEqual(validate_full_sha(SHA40.upper()), SHA40)
+        for padded in (f"{SHA40}\n", f" {SHA40}", f"{SHA40}\r", f"\n{SHA64}", f"{SHA40}\x00", f"  {SHA40} "):
+            with self.assertRaises(ValueError, msg=repr(padded)):
+                validate_full_sha(padded)
         with self.assertRaisesRegex(ValueError, "head_sha must be a full 40- or 64-character"):
             validate_full_sha("abc1234", "head_sha")
 
@@ -127,7 +131,12 @@ class TestValidators(unittest.TestCase):
             validate_pr_number,
         )
 
-        self.assertEqual(validate_default_branch(" main "), "main")
+        self.assertEqual(validate_default_branch("main"), "main")
+        for padded in (" main", "main ", "\u00a0main", "main\u2000", " main "):
+            with self.subTest(padded=padded), self.assertRaisesRegex(ValueError, "whitespace"):
+                validate_default_branch(padded)
+            with self.assertRaisesRegex(ValueError, "^branch must not contain whitespace"):
+                validate_branch_field(padded, "branch")
         with self.assertRaisesRegex(ValueError, "^branch must not contain '..'"):
             validate_branch_field("a..b", "branch")
         for bad in (0, -1, True, 1.5, "x"):
@@ -159,6 +168,48 @@ class TestValidators(unittest.TestCase):
                 validate_git_ref_name(Path("."), bad, "branch", run_git=lambda a, *, cwd: subprocess.CompletedProcess(a, 0))
 
 
+class TestHarnessGlobs(unittest.TestCase):
+    def test_glob_matches_linear_nfa_agrees_with_regex(self):
+        from factonio.harness import schema as hs
+
+        cases = [
+            ("**/a/**/b/*.py", "a/b/x.py", True), ("**/a/**/b/*.py", "p/a/q/r/b/x.py", True),
+            ("**/a/**/b/*.py", "a/b/c/x.py", False), ("**/a/**/b/*.py", "xa/b/x.py", False),
+            ("*/*/*", "a/b/c", True), ("*/*/*", "a/b", False), ("*/*/*", "a/b/c/d", False),
+            ("a*b*c*d", "axbyczd", True), ("a*b*c*d", "ab/cd", False), ("a?*?*?", "abcde", True),
+            ("a?*?*?", "a/cde", False), ("**/*.md*", "x/y/z.md", True), ("x/**/*/*.py", "x/a/b.py", True),
+            ("*/*/*", "a\nb/c/d\ne", True), ("**/n/*/*", "q\n/n/a/b", True), ("lit*/x*/y*", "lit/x/z", False),
+            ("**/**/*/*", "a/b", True), ("*" * 3 + "/a/*/*", "z/a/b/c", True), ("*a" * 50 + "b", "a" * 500, False),
+        ]
+        for pattern, path, expected in cases:
+            self.assertIs(hs.glob_matches(pattern, path), expected, (pattern, path))
+            tokens = hs.glob_tokens(pattern)
+            if hs._star_count(tokens) <= hs.MAX_GLOB_WILDCARDS:
+                self.assertIs(hs._nfa_glob_match(tokens, path), hs.glob_to_regex(pattern).fullmatch(path) is not None)
+
+    def test_manifest_rejects_over_wildcard_globs_everywhere(self):
+        from factonio.harness import schema as hs
+
+        bad = "*a" * 12 + "b"
+        self.assertEqual(hs.validate_glob_pattern("*/*.py"), hs.glob_tokens("*/*.py"))
+        with self.assertRaisesRegex(ValueError, "more than 8 wildcards"):
+            hs.validate_glob_pattern(bad)
+        from tests._harness_fixtures import _formal
+
+        base: dict[str, Any] = {"schema_version": 2, "hooks": []}
+        visual = {"name": "vd", "kind": "visual_diff", "command": "true", "baseline_paths": [bad]}
+        manifests = {
+            "feature_map": {**base, "feature_map": [{"id": "f", "paths": ["src/*.py", bad]}]},
+            "covers": {**base, "hooks": [_formal("fs", [bad], SHA40)]},
+            "baseline_paths": {**base, "hooks": [visual]},
+        }
+        for where, manifest in manifests.items():
+            errors = hs.validate_manifest(manifest)
+            self.assertTrue(any("more than 8 wildcards" in e for e in errors), (where, errors))
+        ok = {**base, "feature_map": [{"id": "f", "paths": ["src/**/*.py"]}]}
+        self.assertFalse([e for e in hs.validate_manifest(ok) if "wildcards" in e])
+
+
 class TestGitCli(unittest.TestCase):
     def test_injectable_runner_and_read_only_flag(self):
         from factonio import git_cli
@@ -180,6 +231,29 @@ class TestGitCli(unittest.TestCase):
         self.assertEqual((seen[2][1]["input"], seen[2][1]["timeout"], seen[2][1]["check"]), ("patch", 5, False))
         explicit = git_cli.run_gh(["auth"], runner=lambda argv, **kw: subprocess.CompletedProcess(argv, 3, "", "x"))
         self.assertEqual(explicit.returncode, 3)
+
+    def test_github_com_calls_scrub_an_ambient_gh_host(self):
+        from factonio import git_cli
+
+        envs: list[Any] = []
+
+        def runner(argv, **kwargs):
+            envs.append(kwargs.get("env"))
+            return subprocess.CompletedProcess(argv, 0, "", "")
+
+        with mock.patch.dict(os.environ, {"GH_HOST": "evil.example.com"}):
+            for host in (None, "github.com", "GitHub.com", ""):
+                git_cli.run_gh(["api", "user"], runner=runner, host=host)
+            git_cli.run_gh(["api", "user"], runner=runner, host="ghe.example.com")
+            self.assertEqual(os.environ["GH_HOST"], "evil.example.com")  # the parent env is never mutated
+        for env in envs[:4]:
+            self.assertIsInstance(env, dict)
+            self.assertNotIn("GH_HOST", env)
+        self.assertEqual(envs[4]["GH_HOST"], "ghe.example.com")
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("GH_HOST", None)
+            git_cli.run_gh(["api", "user"], runner=runner)
+        self.assertIsNone(envs[5])
 
     def test_capture_errors_never_raises(self):
         from factonio import git_cli
@@ -311,6 +385,38 @@ class TestStoreKanban(unittest.TestCase):
         self.assertEqual(table_columns(conn, "missing"), set())
         self.assertEqual(select_list(("a", "c"), {"a", "b"}), "a, NULL AS c")
         conn.close()
+
+
+class TestAutoSubscribe(unittest.TestCase):
+    def _subs(self, conn: sqlite3.Connection) -> list[tuple]:
+        return [tuple(r) for r in conn.execute(
+            "SELECT platform, chat_id, thread_id, notifier_profile FROM kanban_notify_subs ORDER BY platform, chat_id")]
+
+    def test_subscribes_the_calling_session_once_through_public_hermes_apis(self):
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        from factonio.store_kanban import auto_subscribe_task
+
+        gateway = {"HERMES_SESSION_PLATFORM": "telegram", "HERMES_SESSION_CHAT_ID": "c1",
+                   "HERMES_SESSION_THREAD_ID": "7", "HERMES_SESSION_PROFILE": "owner"}
+        with isolated_hermes_home() as home, mock.patch.dict(sys.modules, {"tools.kanban_tools": None}), \
+                connect_closing(db_path=home / "kanban.db") as conn:
+            conn.execute("INSERT INTO tasks (id, title, assignee, status, created_at) VALUES ('t_1', 'x', 'a', 'ready', 1)")
+            self.assertFalse(auto_subscribe_task(conn, "t_1"), "CLI / cron: no session, no row")
+            with mock.patch.dict(os.environ, {"HERMES_SESSION_ID": "cli-1"}):
+                self.assertFalse(auto_subscribe_task(conn, "t_1"), "HERMES_SESSION_ID is never a target")
+            with mock.patch.dict(os.environ, gateway):
+                self.assertTrue(auto_subscribe_task(conn, "t_1"))
+                self.assertTrue(auto_subscribe_task(conn, "t_1"), "idempotent")
+            with mock.patch.dict(os.environ, {"HERMES_SESSION_KEY": "tui-key"}):
+                self.assertTrue(auto_subscribe_task(conn, "t_1"))
+            self.assertTrue(auto_subscribe_task(conn, "t_1", session_id="sess-9"), "explicit session_id fallback")
+            self.assertEqual(self._subs(conn), [("local", "sess-9", "", "default"), ("telegram", "c1", "7", "owner"),
+                                                ("tui", "tui-key", "", "default")])
+            (home / "config.yaml").write_text("kanban:\n  auto_subscribe_on_create: false\n", encoding="utf-8")
+            with mock.patch.dict(os.environ, {"HERMES_SESSION_KEY": "other"}):
+                self.assertFalse(auto_subscribe_task(conn, "t_1"), "kanban.auto_subscribe_on_create: false")
+            self.assertEqual(len(self._subs(conn)), 3)
 
 
 class TestVerificationExtract(unittest.TestCase):

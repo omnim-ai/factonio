@@ -10,8 +10,10 @@ import sys
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._harness_fixtures import _commit_all, _make_repo, harness_cli
 
 if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
@@ -133,6 +135,59 @@ class TestUpdateCli(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertIn("update", out)
 
+    def test_worker_profile_cli_refuses_owner_only_fields_and_owner_commands(self):
+        sha = "a" * 40
+        with isolated_hermes_home() as home, mock.patch.dict("os.environ", {"HERMES_KANBAN_TASK": "t_worker"}):
+            _register(home)
+            run = self._cli()
+            before = _store(home)
+            for argv in (("update", "acme/sample", "--merge-policy", "auto"),
+                         ("update", "acme/sample", "--publish-policy", "auto", "--max-fix-rounds", "4"),
+                         ("update", "acme/sample", "--clear-generated-rebuild-command"),
+                         ("update", "acme/sample", "--default-rigor", "inherit"),
+                         ("add", "acme/sample", "--no-clone", "--gate-verify-on-ci", "never"),
+                         ("add", "acme/sample", "--no-clone", "--merge-policy", "auto"),
+                         ("merge-pr", "acme/sample", "7", "--expected-head-sha", sha),
+                         ("publish-pr", "acme/sample", "feat", "--expected-head-sha", sha, "--title", "t")):
+                with self.subTest(argv=argv), mock.patch("factonio.repos._run_gh") as gh, \
+                        mock.patch("factonio.repos._run_git") as git:
+                    code, out, _ = run("--json", *argv)
+                    self.assertEqual(code, 1, out)
+                    self.assertRegex(json.loads(out)["error"], "Owner-only|owner-only")
+                    gh.assert_not_called()
+                    git.assert_not_called()
+            self.assertEqual(_store(home), before)
+            code, out, _ = run("update", "acme/sample", "--max-fix-rounds", "4", "--default-branch", "develop")
+            self.assertEqual(code, 0, out)
+            self.assertEqual(_store(home)["acme-sample"]["max_fix_rounds"], 4)
+
+    def test_owner_merge_pr_cli_forwards_every_flag_and_exit_code(self):
+        sha = "B" * 40
+        with isolated_hermes_home() as home:
+            _register(home)
+            run = self._cli()
+            merged = {"ok": True, "merged": True, "queued": False, "head_sha": sha.lower(), "method": "rebase"}
+            with mock.patch("factonio.commands.merge_pr", return_value=merged) as merge:
+                code, out, _ = run("merge-pr", "acme/sample", "7", "--expected-head-sha", sha, "--method", "rebase",
+                                   "--keep-branch", "--allow-patch-continuity", "--allow-stacked-merge", "--fetch",
+                                   "--tenant", "ten", "--card-id", "t_1")
+            self.assertEqual(code, 0, out)
+            self.assertIn("Merged acme/sample#7", out)
+            merge.assert_called_once_with(
+                "acme/sample", 7, expected_head_sha=sha.lower(), method="rebase", delete_branch=False,
+                allow_patch_continuity=True, allow_stacked_merge=True, fetch=True, tenant="ten", card_id="t_1",
+                actor="cli",
+            )
+            refused = {"ok": False, "merged": False, "queued": False, "refused": True, "error": "PR failed merge gate"}
+            with mock.patch("factonio.commands.merge_pr", return_value=refused):
+                code, out, _ = run("merge-pr", "acme/sample", "7", "--expected-head-sha", sha, "--json")
+            self.assertEqual((code, json.loads(out)["refused"]), (1, True))
+            with mock.patch("factonio.commands.merge_pr") as merge:
+                code, out, _ = run("--json", "merge-pr", "acme/sample", "7", "--expected-head-sha", "abc123")
+                merge.assert_not_called()
+            self.assertEqual(code, 1)
+            self.assertIn("expected_head_sha", json.loads(out)["error"])
+
 
 class TestUpdateRepoTool(unittest.TestCase):
     def _tools(self) -> dict[str, dict[str, Any]]:
@@ -143,30 +198,20 @@ class TestUpdateRepoTool(unittest.TestCase):
         return ctx.tools
 
     def test_tool_schema(self):
+        from factonio.repos import AGENT_EDITABLE_REPO_FIELDS, EDITABLE_REPO_FIELDS, OWNER_ONLY_REPO_FIELDS
+
+        self.assertEqual(set(AGENT_EDITABLE_REPO_FIELDS) | OWNER_ONLY_REPO_FIELDS, set(EDITABLE_REPO_FIELDS))
+        self.assertFalse(set(AGENT_EDITABLE_REPO_FIELDS) & OWNER_ONLY_REPO_FIELDS)
         tools = self._tools()
-        self.assertIn("factonio_update_repo", tools)
         schema = tools["factonio_update_repo"]["schema"]
         props = schema["parameters"]["properties"]
         self.assertEqual(schema["parameters"]["required"], ["repo"])
-        self.assertEqual(
-            set(props),
-            {"repo", "merge_policy", "merge_method", "publish_policy", "max_fix_rounds", "max_retries", "default_branch",
-             "design_provider",
-             "design_approval", "default_rigor", "overlap_rebase_policy", "gate_verify_on_ci",
-             "generated_rebuild_command"},
-        )
-        self.assertEqual(props["generated_rebuild_command"]["type"], ["array", "null"])
-        self.assertEqual(props["generated_rebuild_command"]["items"]["type"], "string")
+        self.assertEqual(set(props), {"repo", *AGENT_EDITABLE_REPO_FIELDS})
         add_props = tools["factonio_add_repo"]["schema"]["parameters"]["properties"]
-        self.assertEqual((add_props["generated_rebuild_command"]["type"], add_props["generated_rebuild_command"]["minItems"]),
-                         ("array", 1))
-        self.assertEqual(props["default_rigor"]["enum"], ["standard", "high", "inherit"])
-        self.assertEqual(props["overlap_rebase_policy"]["enum"], ["strict", "conflicts_only", "inherit"])
-        self.assertEqual(props["gate_verify_on_ci"]["enum"], ["auto", "always", "never", "inherit"])
+        self.assertFalse(OWNER_ONLY_REPO_FIELDS & set(add_props))
         self.assertEqual(props["merge_method"]["enum"], ["squash", "merge", "rebase", "inherit"])
         self.assertEqual(add_props["merge_method"]["enum"], ["squash", "merge", "rebase"])
         self.assertIn("inherit", props["design_provider"]["enum"])
-        self.assertIn("inherit", props["design_approval"]["enum"])
 
     def test_tool_updates_only_supplied_fields_and_clears(self):
         with isolated_hermes_home() as home:
@@ -180,13 +225,32 @@ class TestUpdateRepoTool(unittest.TestCase):
             self.assertEqual(stored["merge_policy"], "ask")
             self.assertEqual(stored["design_provider"], "off")
 
-            res = json.loads(handler({"repo": "acme-sample", "design_provider": None}))
+            res = json.loads(handler({"repo": "acme-sample", "design_provider": None, "default_branch": "develop",
+                                      "merge_method": "rebase", "max_retries": 2}))
             self.assertTrue(res["ok"], res)
-            self.assertNotIn("design_provider", _store(home)["acme-sample"])
+            stored = _store(home)["acme-sample"]
+            self.assertNotIn("design_provider", stored)
+            self.assertEqual((stored["default_branch"], stored["merge_method"]), ("develop", "rebase"))
 
-            res = json.loads(handler({"repo": "acme/sample", "design_approval": "inherit", "merge_policy": "ask"}))
-            self.assertTrue(res["ok"], res)
-            self.assertEqual(_store(home)["acme-sample"]["merge_policy"], "ask")
+    def test_agent_tools_refuse_every_owner_only_field_with_zero_writes(self):
+        from factonio.repos import OWNER_ONLY_REPO_FIELDS
+
+        with isolated_hermes_home() as home:
+            _register(home)
+            tools = self._tools()
+            update, add = tools["factonio_update_repo"]["handler"], tools["factonio_add_repo"]["handler"]
+            before = _store(home)
+            for field in sorted(OWNER_ONLY_REPO_FIELDS):
+                for value in ("auto", None, ["make"]):
+                    with self.subTest(field=field, value=value), mock.patch("factonio.repos._run_gh") as gh:
+                        for handler, args in ((update, {"repo": "acme/sample"}),
+                                              (add, {"repo": "acme/sample", "clone": True})):
+                            res = json.loads(handler({**args, field: value, "max_fix_rounds": 4}))
+                            self.assertFalse(res["ok"])
+                            self.assertIn(f"Owner-only field(s) {field}", res["error"])
+                            self.assertIn("hermes factonio add|update", res["error"])
+                        gh.assert_not_called()
+            self.assertEqual(_store(home), before)
 
     def test_tool_errors(self):
         with isolated_hermes_home() as home:
@@ -322,30 +386,6 @@ class TestGeneratedRebuildCommandConfig(unittest.TestCase):
                         self.assertIn("leading or trailing whitespace", err)
             self.assertEqual(_store(home)["acme-sample"]["generated_rebuild_command"], ["npm", "run", "gen"])
 
-    def test_agent_tools_validate_and_persist(self):
-        from unittest import mock
-
-        with isolated_hermes_home() as home:
-            _register(home)
-            tools = TestUpdateRepoTool()._tools()
-            update, add = tools["factonio_update_repo"]["handler"], tools["factonio_add_repo"]["handler"]
-            res = json.loads(update({"repo": "acme/sample", "generated_rebuild_command": ["make", "gen"]}))
-            self.assertTrue(res["ok"], res)
-            self.assertEqual(_store(home)["acme-sample"]["generated_rebuild_command"], ["make", "gen"])
-            before = _store(home)
-            for bad in ("make gen", [], [""], ["-x"], "inherit", ["/path/build "], [" bun", "run"]):
-                with self.subTest(bad=bad):
-                    res = json.loads(update({"repo": "acme/sample", "generated_rebuild_command": bad}))
-                    self.assertFalse(res.get("ok", False), res)
-                    with mock.patch("factonio.repos._run_gh") as gh:
-                        res = json.loads(add({"repo": "acme/sample", "generated_rebuild_command": bad}))
-                    self.assertFalse(res.get("ok", False), res)
-                    gh.assert_not_called()
-            self.assertEqual(_store(home), before)
-            res = json.loads(update({"repo": "acme/sample", "generated_rebuild_command": None}))
-            self.assertTrue(res["ok"], res)
-            self.assertNotIn("generated_rebuild_command", _store(home)["acme-sample"])
-
     def test_dashboard_serializes_validates_and_is_atomic(self):
         from fastapi import HTTPException
 
@@ -356,13 +396,13 @@ class TestGeneratedRebuildCommandConfig(unittest.TestCase):
             _register(home)
             repo = plugin_api._serialize_repo("acme-sample", _store(home)["acme-sample"], load_settings())
             self.assertIsNone(repo["generated_rebuild_command"])
-            res = plugin_api.patch_repo("acme-sample", payload={"generated_rebuild_command": ["make", "gen"]},
+            res = plugin_api.patch_repo("acme-sample", payload={"confirmed": True, "generated_rebuild_command": ["make", "gen"]},
                                         profile=None)
             self.assertEqual(res["repo"]["generated_rebuild_command"], ["make", "gen"])
             before = _store(home)
             for bad in ("make gen", [], [""], ["-x"], [1], ["a\nb"], ["/path/build "], [" bun", "run"]):
                 with self.subTest(bad=bad), self.assertRaises(HTTPException) as ctx:
-                    plugin_api.patch_repo("acme-sample", payload={"generated_rebuild_command": bad,
+                    plugin_api.patch_repo("acme-sample", payload={"confirmed": True, "generated_rebuild_command": bad,
                                                                   "merge_policy": "ask"}, profile=None)
                 self.assertEqual(ctx.exception.status_code, 422)
             self.assertEqual(_store(home), before)
@@ -371,7 +411,7 @@ class TestGeneratedRebuildCommandConfig(unittest.TestCase):
             save_settings({"repos": repos})
             repo = plugin_api._serialize_repo("acme-sample", _store(home)["acme-sample"], load_settings())
             self.assertIsNone(repo["generated_rebuild_command"])
-            plugin_api.patch_repo("acme-sample", payload={"generated_rebuild_command": None}, profile=None)
+            plugin_api.patch_repo("acme-sample", payload={"confirmed": True, "generated_rebuild_command": None}, profile=None)
             self.assertNotIn("generated_rebuild_command", _store(home)["acme-sample"])
 
     def test_dashboard_get_single_repo_route(self):
@@ -386,7 +426,7 @@ class TestGeneratedRebuildCommandConfig(unittest.TestCase):
             app.include_router(plugin_api.router, prefix="/api/plugins/factonio")
             client = TestClient(app)
             base = "/api/plugins/factonio/repos"
-            self.assertEqual(client.patch(f"{base}/acme-sample", json={"generated_rebuild_command": ["make", "gen"]})
+            self.assertEqual(client.patch(f"{base}/acme-sample", json={"confirmed": True, "generated_rebuild_command": ["make", "gen"]})
                              .status_code, 200)
             listed = {r["slug"]: r for r in client.get(base).json()["repos"]}
             resp = client.get(f"{base}/acme-sample")
@@ -398,6 +438,76 @@ class TestGeneratedRebuildCommandConfig(unittest.TestCase):
             missing = client.get(f"{base}/nope-missing")
             self.assertEqual(missing.status_code, 404)
             self.assertIn("nope-missing", missing.json()["detail"])
+
+
+class TestHarnessApprovalSurfaces(unittest.TestCase):
+    """Owner-only `harness approve` CLI and the hardened `factonio_bootstrap_verify` agent tool."""
+
+    def _repo(self, home: Path) -> tuple[Path, Path]:
+        from factonio.harness import bootstrap_verify_harness
+
+        marks = home / "marks"
+        marks.mkdir()
+        repo = _make_repo(home)
+        bootstrap_verify_harness(str(repo), hooks=[{"name": "arch", "kind": "architecture",
+                                                    "command": f"touch {marks}/hook"}])
+        _commit_all(repo, "harness")
+        return repo, marks
+
+    def test_cli_approve_prints_commands_and_digest_revokes_and_refuses_workers(self):
+        run = harness_cli()
+        with isolated_hermes_home() as home:
+            repo, marks = self._repo(home)
+            store = home / "plugin-data" / "factonio" / "harness_approvals.json"
+            with mock.patch.dict("os.environ", {"HERMES_KANBAN_TASK": "t_worker"}):
+                code, out, err = run("harness", "approve", str(repo), "--json")
+            self.assertEqual((code, json.loads(out)["ok"], store.exists()), (1, False, False))
+            self.assertIn("owner-only", json.loads(out)["error"])
+            code, out, _ = run("harness", "approve", str(repo))
+            self.assertEqual(code, 0, out)
+            self.assertIn("APPROVED:", out)
+            self.assertIn(f"hooks: touch {marks}/hook", out)
+            digest = json.loads(store.read_text(encoding="utf-8"))["approvals"][f"path:{repo.resolve()}"]["digest"]
+            self.assertIn(f"sha256: {digest}", out)
+            code, out, _ = run("harness", "approve", str(repo), "--ref", "HEAD", "--json")
+            payload = json.loads(out)
+            self.assertEqual((code, payload["action"], payload["digest"], payload["ref"]), (0, "approve", digest, "HEAD"))
+            self.assertEqual(run("harness", "check", str(repo), "--run-hooks")[0], 0)
+            code, out, _ = run("harness", "approve", str(repo), "--revoke")
+            self.assertEqual(code, 0)
+            self.assertIn("REVOKED:", out)
+            code, out, _ = run("harness", "check", str(repo), "--run-hooks", "--json")
+            self.assertEqual(code, 1)
+            self.assertIn("not approved by the owner", " ".join(json.loads(out)["errors"]))
+
+    def test_bootstrap_tool_drops_arbitrary_command_actions_and_model_supplied_proofs(self):
+        from factonio.agent_tools import register_tools
+
+        with isolated_hermes_home() as home:
+            repo, marks = self._repo(home)
+            ctx = _FakeCtx()
+            register_tools(ctx)
+            tool = ctx.tools["factonio_bootstrap_verify"]
+            props = tool["schema"]["parameters"]["properties"]
+            self.assertEqual([k for k in ("cmd", "negative_cmd", "test_files") if k in props], [])
+            self.assertNotIn("prove-red", props["action"]["enum"])
+            for action, extra in (("prove-red", {"base_ref": "HEAD", "cmd": f"touch {marks}/red"}),
+                                  ("prove-sensitivity", {"cmd": f"touch {marks}/a", "negative_cmd": "false"})):
+                res = json.loads(tool["handler"]({"action": action, "repo": str(repo), **extra}))
+                self.assertFalse(res["ok"])
+                self.assertIn(f"`hermes factonio harness {action} <repo> ...` from the terminal", res["error"])
+            fresh = home / "fresh"
+            fresh.mkdir()
+            hooks = [{"name": "x", "kind": "custom", "command": f"touch {marks}/init"}]
+            probes = [{"name": "p", "command": f"touch {marks}/probe", "negative_command": "false"}]
+            for args in ({"hooks": hooks}, {"sensitivity_probes": probes}):
+                res = json.loads(tool["handler"]({"action": "init", "repo": str(fresh), "prove": True, **args}))
+                self.assertFalse(res["ok"])
+                self.assertIn("refuses prove=true with model-supplied hooks or sensitivity_probes", res["error"])
+            res = json.loads(tool["handler"]({"action": "check", "repo": str(repo), "run_hooks": True}))
+            self.assertFalse(res["ok"])
+            self.assertEqual((list(marks.iterdir()), list(fresh.iterdir())), ([], []))
+            self.assertFalse((home / "plugin-data" / "factonio" / "harness_approvals.json").exists())
 
 
 if __name__ == "__main__":

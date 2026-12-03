@@ -4,7 +4,7 @@
 // Repositories harness audit drawer. The pure-helper parity block pins the scenario fixtures of the
 // former Python smoke suite; broader pure contracts live in pure/*.test.ts.
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test'
-import type { UseQueryOptions } from '@hermes/plugin-sdk'
+import type { PluginContext, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { Hit, HostNode, Mounted, QueryResult, RestHandler } from './harness'
 import {
   byAttr, deferred, env, expandDisclosures, find, findAll, fire, get, hasCls, makeStorage, mountPage, mountPane, must, normText,
@@ -536,6 +536,18 @@ describe('Publish PR flow', () => {
     expect(modalOf(rig.m.render())).toBeNull()
   })
 
+  test('the published PR link goes through safeHttpsUrl: unsafe wire URLs render #<n> without an anchor', async () => {
+    const unsafe = ['https://user:pass@evil.example/pull/1', 'https://github.com/o/r/pull/1?x=hold-out/case', 'https://', 'https://evil.example/a b', 'https://%68oldout.example/a']
+    for (const url of [...unsafe, PR_URL]) {
+      const { rig, tree: t0 } = mountCp()
+      rig.pub.impl = () => Promise.resolve({ ...PUB_OK, url })
+      const tree = await publishGo(rig, openPublish(rig, t0).tree)
+      const links = findAll(modal(tree), byAttr('data-action', 'open-pr')).map(h => h.node.props['href'])
+      const row = { url, pr: readModal(tree).facts?.[0], links, leaks: allStrings(modal(tree)).filter(x => /hold-?out|evil\.example/i.test(x)) }
+      expect(row).toEqual(url === PR_URL ? { url, pr: 'github.com/omnim-ai/factonio/pull/47', links: [PR_URL], leaks: [] } : { url, pr: '#47', links: [], leaks: [] })
+    }
+  })
+
   test('an older host without local_target or design approval renders neither control', () => {
     env.queryData = { cards: ready({ cards: [card({ id: 't_old', tenant: 'old-ws', phase: 'implement', status: 'running', title: '[implement] old' })], counts: {} }), trail: ready({ decisions: [], summary: {} }) }
     const tree = mountPane({ focused: 'sess_demo', ctx: { os: makeOs() } }).render()
@@ -607,6 +619,26 @@ describe('investigation report viewer', () => {
     fire(must(find(get(modal(tree), hasCls('fc-md')), n => n.type === 'a')))
     await tick()
     expect(rig.os.opened.slice(-1)).toEqual([RUN_URL])
+  })
+
+  test('openExternalUrl opens only barrier-clean https URLs (normalized); unsafe ones reach neither the OS nor window.open', async () => {
+    // Loaded lazily: ../api/host pulls in 'react', which ./harness mocks only once it has been evaluated.
+    const { openExternalUrl } = await import('../api/host')
+    const os = makeOs()
+    const opens: unknown[] = []
+    const g = globalThis as { window?: unknown }
+    const saved = g.window
+    g.window = { open: (u: unknown) => { opens.push(u) } }
+    try {
+      const ctx = { os } as unknown as PluginContext
+      const unsafe = ['javascript:alert(1)', 'http://x.test/a', 'file:///etc/passwd', 'data:text/html,x', 'https://u:p@x.test/', 'https://u@x.test/', 'https://x.test/hold-out/a', ' https://x.test']
+      for (const u of unsafe) openExternalUrl(ctx, u)
+      openExternalUrl({} as PluginContext, 'javascript:alert(1)')
+      openExternalUrl(ctx, 'HTTPS://X.test')
+      await tick()
+      await tick()
+      expect([os.opened, opens]).toEqual([['https://x.test/'], []])
+    } finally { g.window = saved }
   })
 
   test('Copy copies the shown Markdown source; one jargon-free read-only footer', async () => {

@@ -8,6 +8,7 @@ import importlib.util
 import io
 import json
 import os
+import shlex
 import shutil
 import sys
 import types
@@ -17,7 +18,10 @@ from typing import Any, Iterator
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._harness_fixtures import start_approval_stub
 from tests.test_verify_harness import _commit_all, _git, _index_fingerprint, _make_repo, _write
+
+setUpModule = start_approval_stub
 
 if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
@@ -716,6 +720,79 @@ class TestCodeHealthHookContract(unittest.TestCase):
             chk = check_harness(str(repo))
             self.assertFalse(chk["valid"])
             self.assertEqual(chk["gate_loosening"]["loosened_code_health_hooks"], ["health"])
+
+
+SECRET_ENV = {"OPENAI_API_KEY": "sk-fake", "ANTHROPIC_API_KEY": "sk-ant-fake", "OPENROUTER_API_KEY": "or-fake",
+              "GH_TOKEN": "ghp_fake", "GITHUB_TOKEN": "ghs_fake", "AWS_SECRET_ACCESS_KEY": "aws-fake",
+              "AWS_ACCESS_KEY_ID": "AKIAFAKE", "HTTPS_PROXY": "http://u:p@proxy", "SSH_AUTH_SOCK": "/tmp/agent",
+              "HERMES_HOME": "/fake/hermes", "HERMES_KANBAN_DB": "/fake/kanban.db", "HERMES_KANBAN_TASK": "t_fake",
+              "HERMES_DELEGATED_CHILD_CONTEXT": "1", "FACTONIO_MUTANT_FILE": "x.py"}
+ALLOWED_ENV = {"LC_ALL": "C.UTF-8", "LC_CTYPE": "C.UTF-8", "TZ": "UTC", "SSL_CERT_FILE": "/fake/ca.pem",
+               "FACTONIO_FORMAL_TRACE_JSONL": "/ci/trace.jsonl", "FACTONIO_PARALLEL_HOOKS": "0"}
+ENV_DUMP = f"{shlex.quote(sys.executable)} -c \"import json, os; print(json.dumps(dict(os.environ)))\""
+LEAK_EXIT = f"{shlex.quote(sys.executable)} -c \"import os, sys; sys.exit(3 if set({sorted(SECRET_ENV)!r}) " \
+            "& set(os.environ) else 0)\""
+
+
+class TestMinimalSubprocessEnv(unittest.TestCase):
+    """Target-repository commands inherit only `SUBPROCESS_ENV_ALLOWLIST` + `LC_*` (+ explicit extras)."""
+
+    def assert_minimal(self, env: dict[str, str]) -> None:
+        self.assertFalse(set(SECRET_ENV) & set(env), sorted(set(SECRET_ENV) & set(env)))
+        self.assertLessEqual(ALLOWED_ENV.items(), env.items())
+        self.assertEqual(env.get("PATH"), os.environ.get("PATH"))
+
+    def test_pure_filter_over_an_explicit_base(self):
+        from factonio.git_cli import SUBPROCESS_ENV_ALLOWLIST, minimal_subprocess_env
+        from factonio.harness import SUBPROCESS_ENV_ALLOWLIST as reexported, minimal_subprocess_env as fn
+
+        self.assertIs(reexported, SUBPROCESS_ENV_ALLOWLIST)
+        self.assertIs(fn, minimal_subprocess_env)
+        self.assertFalse(set(SECRET_ENV) & SUBPROCESS_ENV_ALLOWLIST)
+        self.assertFalse({k for k in SUBPROCESS_ENV_ALLOWLIST if k.startswith("HERMES_")})
+        base = {**SECRET_ENV, **ALLOWED_ENV, "PATH": "/bin", "LC": "x", "lc_all": "x", "Path": "y"}
+        self.assertEqual(minimal_subprocess_env(base=base), {**ALLOWED_ENV, "PATH": "/bin"})
+        self.assertEqual(minimal_subprocess_env({"PATH": "/x", "NEW": "1"}, base=base),
+                         {**ALLOWED_ENV, "PATH": "/x", "NEW": "1"})
+        self.assertEqual(minimal_subprocess_env(base={}), {})
+        self.assertEqual(base["GH_TOKEN"], "ghp_fake")  # the input mapping is never mutated
+        with mock.patch.dict(os.environ, {**SECRET_ENV, **ALLOWED_ENV}):
+            self.assert_minimal(minimal_subprocess_env())
+
+    def test_hooks_doctor_cqs_and_default_runs_never_leak_secrets(self):
+        from factonio.harness import _runtime, cqs, run_cqs_checks, run_harness_hooks
+
+        with isolated_hermes_home() as home, mock.patch.dict(os.environ, {**SECRET_ENV, **ALLOWED_ENV}):
+            for hook in ({"name": "plain", "kind": "static_check", "command": ENV_DUMP},
+                         {**_health(max_crap=4), "command": ENV_DUMP}):
+                res = run_harness_hooks(home, hooks=[hook], base_ref="HEAD")
+                env = json.loads(res["results"][0]["stdout"])
+                self.assert_minimal(env)
+                self.assertEqual((env["FACTONIO_BASE_REF"], env["PYTHONDONTWRITEBYTECODE"]), ("HEAD", "1"))
+            self.assertEqual(json.loads(run_harness_hooks(home, hooks=[{**_health(), "command": ENV_DUMP}])
+                                        ["results"][0]["stdout"])["FACTONIO_CHANGED_ONLY"], "1")
+            hook_env = _runtime.hook_env({"name": "p", "kind": "static_check", "command": "true"}, None)
+            self.assertIsInstance(hook_env, dict)
+            self.assert_minimal(hook_env)
+            doctor = _runtime.run_doctor_default(home, [ENV_DUMP])
+            self.assert_minimal(json.loads(doctor["results"][0]["stdout"]))
+            self.assert_minimal(json.loads(_runtime.run_command_default(ENV_DUMP, home, 30)["stdout"]))
+            explicit = _runtime.run_command_default(ENV_DUMP, home, 30, {"ONLY": "1"})
+            self.assertEqual(json.loads(explicit["stdout"])["ONLY"], "1")
+            fmap = [{"id": "q", "read_only": True, "commands": [LEAK_EXIT]}]
+            cqs_res = run_cqs_checks(home, feature_map=fmap)
+            self.assertTrue(cqs_res["ok"], cqs_res["errors"])
+            self.assertEqual(cqs_res["ran"], 1)
+            probe = cqs.cqs_probe(home, ENV_DUMP, [], False, 30)
+            self.assertTrue(probe["ok"], probe)
+
+    def test_proofs_inherit_the_minimal_env(self):
+        from factonio.harness import prove_probe_sensitivity
+
+        with isolated_hermes_home() as home, mock.patch.dict(os.environ, {**SECRET_ENV, **ALLOWED_ENV}):
+            res = prove_probe_sensitivity(str(home), command=LEAK_EXIT, negative_command="exit 1")
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(res["positive_result"]["exit_code"], 0)
 
 
 def _transcript(cmd: str) -> list[dict[str, Any]]:

@@ -8,8 +8,10 @@ Patchable seams (`_connect`, `_open`, `_open_trail_ro`, `trail_db_path`, `_BUSY_
 from __future__ import annotations
 
 import json
+import os
 import random
 import sqlite3
+import stat
 import sys
 import threading
 import time
@@ -473,6 +475,21 @@ def query_trail_ro(path: Path) -> sqlite3.Connection:
         conn.close()
         raise
     return conn
+
+
+def trail_db_exists(path: Path) -> bool:
+    """``False`` only when `trail.db` is genuinely absent; ``True`` for a regular file (symlinks followed).
+
+    Anything else that exists there (directory, FIFO, dangling symlink) raises ``OSError`` so read paths fail
+    closed instead of reading an unusable store as an empty one.
+    """
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISREG(os.stat(path).st_mode):
+        raise OSError("trail.db is not a regular file")
+    return True
 
 
 def resolve_db_path(db_path: Optional[Path]) -> Path:

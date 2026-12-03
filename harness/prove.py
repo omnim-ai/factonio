@@ -24,6 +24,7 @@ from ..harness_profiles import (
     python_source_paths,
     scaffold_hooks_for_profile,
 )
+from .approval import enforce_harness_approval
 from .detect import DOCTOR_TOOL_CHECKS, build_feature_map, detect_repo_profile
 from .markdown import render_verify_md
 from .runtime import (
@@ -34,6 +35,7 @@ from .runtime import (
     head_commit,
     is_git_repo_path,
     is_real_file_under,
+    read_confined_file,
     list_repo_files,
     load_json,
     now_iso,
@@ -97,15 +99,31 @@ def prove_evidence_survives() -> dict[str, Any]:
     return {"ok": survived, "error": error, "temp_root_removed": not root.exists()}
 
 
-def run_harness_proof(repo_path: Path, manifest: dict[str, Any]) -> dict[str, Any]:
+def proof_extra_commands(manifest: dict[str, Any]) -> list[Any]:
+    """The `formal_spec` ``mutation_proof`` and `sensitivity_probes` commands `run_harness_proof` runs."""
+    proofs = [as_dict(h.get("mutation_proof")).get("command") for h in manifest["hooks"]
+              if h.get("kind") == "formal_spec"]
+    probes = [c for p in manifest.get("sensitivity_probes") or [] for c in (p["command"], p["negative_command"])]
+    return [*proofs, *probes]
+
+
+def run_harness_proof(repo_path: Path, manifest: dict[str, Any], *, approval_key: Optional[str] = None
+                      ) -> dict[str, Any]:
     """Run Doctor, every required hook, every `formal_spec` mutation_proof, every `sensitivity_probes` entry and
-    the evidence-survival probe; ``ok`` only when all pass (receipts are recorded in ``manifest`` then)."""
+    the evidence-survival probe; ``ok`` only when all pass (receipts are recorded in ``manifest`` then). Raises
+    `HarnessApprovalError` before running anything unless the owner approved ``manifest``'s command digest for
+    ``approval_key`` (default: the checkout's key)."""
     errors: list[str] = []
-    doctor = facade()._run_doctor(repo_path, list(manifest["phases"].get("doctor") or []))
+    required = [h for h in manifest["hooks"] if not h.get("optional")]
+    doctor_cmds = list(manifest["phases"].get("doctor") or [])
+    approval = enforce_harness_approval(repo_path, approval_key=approval_key, manifest=manifest,
+                                        doctor_commands=doctor_cmds, hooks=required,
+                                        extra_commands=proof_extra_commands(manifest))
+    doctor = facade()._run_doctor(repo_path, doctor_cmds, approval=approval)
     for r in doctor["results"]:
         if not r["ok"]:
             errors.append(f"Doctor command failed: `{fmt_cmd(r['command'])}` (exit {r['exit_code']})")
-    hooks = run_harness_hooks(repo_path, hooks=[h for h in manifest["hooks"] if not h.get("optional")])
+    hooks = run_harness_hooks(repo_path, hooks=required, approval=approval)
     for name in hooks["failed_required"]:
         errors.append(f"Required hook {name!r} failed")
     mutation = run_mutation_proofs(repo_path, manifest["hooks"])
@@ -685,36 +703,55 @@ def prove_probe_sensitivity(
             "timeout": timeout, **proof, "sensitive": proof["ok"]}
 
 
+def _confined_text(root: Path, rel: str, what: str) -> str:
+    """UTF-8 text of the regular, non-symlink repo file ``rel`` (`read_confined_file`); ``ValueError`` otherwise."""
+    try:
+        return read_confined_file(root, rel).decode("utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ValueError(f"{what} {rel} is unreadable, a symlink or not a regular file in the repository: {exc}") \
+            from exc
+
+
 def load_trace_config(root: Path, config_path: Any, spec_path: Optional[str]) -> dict[str, Any]:
     rel = validate_repo_file_path(config_path, "config_path")
     try:
-        raw = json.loads((root / rel).read_text(encoding="utf-8"))
-    except (OSError, ValueError) as exc:
+        raw = json.loads(_confined_text(root, rel, "trace config"))
+    except ValueError as exc:
         raise ValueError(f"trace config {rel} is unreadable: {exc}") from exc
     if isinstance(raw, dict) and spec_path is not None:
         raw = {**raw, "spec_path": spec_path}
     return validate_trace_config(raw)
 
 
-def formal_replay_source(root: Path, config: dict[str, Any], trace_file: Path) -> tuple[dict[str, Any], str]:
-    """``(parsed trace, replay module)``; ``ValueError`` on an unreadable or invalid trace."""
+def quint_sources(root: Path, spec_rel: str) -> dict[str, str]:
+    """name -> text of the spec and every sibling `*.qnt` (imports resolve among them), each a regular non-symlink
+    file inside the repository (`ValueError` on a missing spec or any symlinked / special sibling)."""
+    parent, _, name = spec_rel.rpartition("/")
+    sources = {name: _confined_text(root, spec_rel, "spec")}
     try:
-        text = trace_file.read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        raise ValueError(f"trace {trace_file} is unreadable: {exc}") from exc
+        names = sorted(n for n in os.listdir(Path(os.path.realpath(root)) / parent) if n.endswith(".qnt"))
+    except OSError as exc:
+        raise ValueError(f"spec directory of {spec_rel} is unreadable: {exc}") from exc
+    for sibling in names:
+        sources.setdefault(sibling, _confined_text(root, f"{parent}/{sibling}" if parent else sibling, "spec"))
+    return sources
+
+
+def formal_replay_source(root: Path, config: dict[str, Any], trace_rel: str) -> tuple[dict[str, Any], str]:
+    """``(parsed trace, replay module)``; ``ValueError`` on an unreadable, symlinked or invalid trace."""
     parsed = parse_and_validate_trace(
-        text, allowed_events=config["event_actions"], state_vars=config["state_vars"])
-    if not (root / config["spec_path"]).is_file():
-        raise ValueError(f"spec {config['spec_path']} does not exist")
+        _confined_text(root, trace_rel, "trace"), allowed_events=config["event_actions"],
+        state_vars=config["state_vars"])
     return parsed, generate_quint_trace_replay(parsed, config)
 
 
-def run_quint_replay(root: Path, config: dict[str, Any], replay: str, timeout: int) -> dict[str, Any]:
-    """`quint test --backend typescript` on ``replay`` in a throwaway temp dir (the checkout is never written)."""
+def run_quint_replay(sources: dict[str, str], replay: str, timeout: int) -> dict[str, Any]:
+    """`quint test --backend typescript` on ``replay`` with the staged ``sources`` in a throwaway temp dir (the
+    checkout is never written or read here)."""
     tmp = Path(tempfile.mkdtemp(prefix="factonio-quint-"))
     try:
-        for qnt in (root / config["spec_path"]).parent.glob("*.qnt"):
-            facade().shutil.copyfile(qnt, tmp / qnt.name)
+        for name, text in sources.items():
+            (tmp / name).write_text(text, encoding="utf-8")
         (tmp / "_factonio_trace_replay.qnt").write_text(replay, encoding="utf-8")
         return facade()._run_command(quint_argv("test", "_factonio_trace_replay.qnt"), tmp, timeout)
     finally:
@@ -731,8 +768,9 @@ def verify_formal_trace(
 ) -> dict[str, Any]:
     """Replay a schema-v1 JSONL boundary trace against the repo's Quint spec (`harness verify-trace`).
 
-    ``config_path`` is the repo-relative trace config (``spec_path`` overrides its spec); a relative
-    ``trace_path`` resolves against the repo. The trace is validated fail-closed by `formal_verification`, then
+    ``config_path`` (``spec_path`` overrides its spec) and ``trace_path`` are normalized repo-relative paths (an
+    absolute or ``..`` path raises ``ValueError``); the config, spec, sibling `*.qnt` files and trace must be regular
+    non-symlink files inside the repository. The trace is validated fail-closed by `formal_verification`, then
     `quint test --backend typescript` (pinned `npx --yes @informalsystems/quint@0.35.0`) replays it in a temp
     dir. ``ValueError`` on an invalid repo / config / timeout; an invalid trace or failed replay is ``ok: False``.
     """
@@ -740,18 +778,19 @@ def verify_formal_trace(
     root: Path = target["path"]
     timeout = validate_timeout(timeout)
     config = load_trace_config(root, config_path, spec_path)
-    trace_file = root / Path(str(trace_path)).expanduser()
+    trace_rel = validate_repo_file_path(trace_path, "trace_path")
     out: dict[str, Any] = {"ok": False, "repo": target["repo"], "spec": config["spec_path"], "module": config["module"],
-                           "backend": QUINT_BACKEND, "trace_path": str(trace_file),
+                           "backend": QUINT_BACKEND, "trace_path": str(root / trace_rel),
                            "trace_count": 0, "record_count": 0, "exit_code": None, "timed_out": False,
                            "unrunnable": False, "stdout": "", "stderr": "", "errors": []}
     try:
-        parsed, replay = formal_replay_source(root, config, trace_file)
+        parsed, replay = formal_replay_source(root, config, trace_rel)
+        sources = quint_sources(root, config["spec_path"])
     except ValueError as exc:
         out["errors"].append(f"invalid trace: {exc}")
         return out
     out.update({"trace_count": parsed["trace_count"], "record_count": parsed["record_count"]})
-    res = run_quint_replay(root, config, replay, timeout)
+    res = run_quint_replay(sources, replay, timeout)
     unrunnable = bool(res["timed_out"]) or res["exit_code"] in (126, 127)
     out.update({"ok": bool(res["ok"]), "exit_code": res["exit_code"], "timed_out": res["timed_out"],
                 "unrunnable": unrunnable, "stdout": res["stdout"], "stderr": res["stderr"]})

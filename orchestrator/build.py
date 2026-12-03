@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shlex
 import uuid
 from pathlib import Path
 from typing import Any, Mapping, Optional
@@ -18,7 +19,7 @@ from ..harness import HARNESS_DIR_NAME, VERIFY_MD_NAME
 from ..store_kanban import find_idempotent_task, resolve_calling_session_id, resolve_kanban_db_path
 from ..summaries import enqueue_best_effort
 from ..trail import record_transition
-from ..validators import validate_default_branch, validate_pr_number
+from ..validators import validate_default_branch, validate_pr_number, validate_tenant_slug
 from .common import (
     completion_contract_for_repo,
     enqueue_unit_name,
@@ -51,11 +52,12 @@ def stack_sections(
             f"`{target_base}` locally and report `base_branch: {target_base}`; the orchestrator opens the PR "
             f"against `{target_base}` with `factonio_publish_pr` after approval.\n"
         )
+    q = shlex.quote
     return stack_lines, (
         f"\n## Stacked PR\n"
-        f"This unit stacks on `{target_base}`, not `{default_branch}`. Run `git fetch origin {target_base}`, "
-        f"rebase onto and diff against `origin/{target_base}...HEAD`, and open the PR with "
-        f"`gh pr create --base {target_base}`. After the parent lands, the orchestrator restacks this PR "
+        f"This unit stacks on `{target_base}`, not `{default_branch}`. Run `git fetch origin {q(target_base)}`, "
+        f"rebase onto and diff against `{q(f'origin/{target_base}...HEAD')}`, and open the PR with "
+        f"`gh pr create --base {q(target_base)}`. After the parent lands, the orchestrator restacks this PR "
         f"with `factonio_restack_pr`.\n"
     )
 
@@ -112,6 +114,7 @@ def spawn_implementation_card(
     card: a local branch is pre-seeded at the base tip when resolvable so the dispatcher's worktree
     starts on the parent, and the body instructs the worker to open the PR with ``--base``.
     """
+    validate_tenant_slug(tenant)
     clean_unit = optional_unit(unit)
     allow_overflow = strict_flag(allow_retry_overflow, "allow_retry_overflow")
     allow_closed = strict_flag(allow_closed_workstream, "allow_closed_workstream")

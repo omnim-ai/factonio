@@ -2,7 +2,7 @@
 
 Pure planning (``plan_workstream_archive``, ``plan_pr_close_scope``, ``_validate_close_pr_inputs``) decides
 the scope; the shell pre-reads ``kanban.db`` strictly read-only, calls ``gh`` through the package facade
-seam, and archives cards in ONE ``BEGIN IMMEDIATE`` transaction that refuses if any scoped card is
+seam, and archives cards through Hermes's ``kanban_db.archive_task``, refusing if any scoped card is
 ``running``. An absent ``kanban.db`` is never created.
 """
 
@@ -12,9 +12,9 @@ import json
 import sqlite3
 import subprocess
 import sys
-import time
 from contextlib import closing
 from pathlib import Path
+from types import ModuleType
 from typing import Any, Mapping, Optional, Sequence
 
 from ..config import get_repo
@@ -30,7 +30,6 @@ _facade = sys.modules[__package__]
 TaskRuns = Sequence[tuple[Mapping[str, Any], Sequence[Mapping[str, Any]]]]
 
 _TASK_COLUMNS = ("id", "title", "assignee", "status", "tenant", "skills", "body", "result", "created_at")
-_CLAIM_COLUMNS = ("claim_lock", "claim_expires", "worker_pid", "worker_started_at", "current_run_id")
 _DB_ERRORS = (sqlite3.Error, OSError, RuntimeError)
 
 
@@ -253,7 +252,7 @@ def _read_worker_cards(db_path: Path, *, tenant: Optional[str]) -> Optional[list
     return [(t, runs.get(str(t["id"]), [])) for t in tasks]
 
 
-# --- atomic archive shell -------------------------------------------------------------------------------
+# --- archive shell -----------------------------------------------------------------------------------
 
 
 def owned_scope_rows(rows: Sequence[Mapping[str, Any]], card_tenants: Mapping[str, str]) -> list[Mapping[str, Any]]:
@@ -275,58 +274,103 @@ def _scope_rows(
     return owned_scope_rows([dict(r) for r in rows], card_tenants)
 
 
-def _apply_archive(conn: sqlite3.Connection, ids: list[str], payload: str) -> None:
-    clear = [c for c in _CLAIM_COLUMNS if c in table_columns(conn, "tasks")]
-    assignments = ", ".join(["status = 'archived'", *(f"{c} = NULL" for c in clear)])
-    chunked_in_query(
-        conn, f"UPDATE tasks SET {assignments} WHERE status != 'archived' AND id IN ({{placeholders}})", ids,
-    )
-    if _has_table(conn, "task_events"):
-        now = int(time.time())
-        conn.executemany(
-            "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES (?, NULL, 'archived', ?, ?)",
-            [(i, payload, now) for i in ids],
-        )
-
-
-def _recompute_ready(conn: sqlite3.Connection) -> None:
-    """Best-effort: archived parents no longer block children (Hermes opens its own transaction)."""
+def _committed_archived(conn: sqlite3.Connection, card_id: str) -> bool:
+    """Whether ``card_id`` is durably ``archived``; a secondary DB error reads as not archived."""
     try:
-        from hermes_cli import kanban_db
+        row = conn.execute("SELECT status FROM tasks WHERE id = ?", (card_id,)).fetchone()
+    except _DB_ERRORS:
+        return False
+    return row is not None and row["status"] == "archived"
 
-        kanban_db.recompute_ready(conn)
-    except Exception:
-        pass  # promotion is advisory: the archive already committed
+
+def _archive_one(kanban_db: ModuleType, conn: sqlite3.Connection, card_id: str, archived: list[str]) -> None:
+    """``archive_task`` one card, appending it to ``archived`` once its archive is committed.
+
+    ``archive_task`` commits the status flip before its ready promotion and workspace cleanup, so on a
+    ``sqlite3.Error`` / ``OSError`` the card is reconciled against the board before the error propagates.
+    """
+    try:
+        done = kanban_db.archive_task(conn, card_id)
+    except _DB_ERRORS:
+        if _committed_archived(conn, card_id):
+            archived.append(card_id)
+        raise
+    if done:
+        archived.append(card_id)
 
 
-def _archive_cards_atomic(
-    db_path: Path, *, tenant: Optional[str], card_tenants: Optional[Mapping[str, str]], reason: str, actor: str,
+def _archive_owned(
+    kanban_db: ModuleType, conn: sqlite3.Connection, owners: Mapping[str, str], archived: list[str],
+) -> list[str]:
+    """Archive each still-owned card, appending to ``archived``; ``[card_id]`` of the first card found ``running``.
+
+    Each card is rechecked live right before its ``archive_task``: one that vanished, is archived, was
+    reassigned or moved to another tenant is skipped untouched (whatever its status there); a still-owned
+    ``running`` one stops the loop and refuses the rest. Nothing but ``archive_task`` ever writes (no
+    ``assign_task``, no direct SQL).
+    """
+    for card_id, owner in owners.items():
+        row = conn.execute("SELECT status, assignee, tenant FROM tasks WHERE id = ?", (card_id,)).fetchone()
+        if row is None or row["status"] == "archived" or row["assignee"] != WORKER_PROFILE:
+            continue
+        if _card_tenant(dict(row)) != owner:
+            continue
+        if row["status"] == "running":
+            return [card_id]
+        _archive_one(kanban_db, conn, card_id, archived)
+    return []
+
+
+def _archive_cards(
+    db_path: Path, *, tenant: Optional[str], card_tenants: Optional[Mapping[str, str]],
 ) -> dict[str, Any]:
-    """Archive the scope in ONE ``BEGIN IMMEDIATE`` transaction.
+    """Archive the scope through Hermes's public ``kanban_db.archive_task`` only, fail closed on ``running``.
 
     The scope is ``card_tenants`` (card id -> tenant seen at preflight, ``""`` for tenant-less) or, when
-    ``None``, every card of ``tenant``. Re-selects it under the write lock, dropping cards whose tenant
-    drifted since preflight, and refuses with zero ``UPDATE``s when any scoped card is ``running``
-    (closing the TOCTOU window against the dispatcher). Never creates an absent ``kanban.db``.
+    ``None``, every card of ``tenant``. It is re-selected live (dropping cards whose tenant drifted) and any
+    ``running`` card refuses with zero writes. Each archivable card is then rechecked live right before its
+    ``archive_task`` (status flip, ``archived`` event, ready promotion, workspace cleanup): a missing,
+    archived, reassigned or moved card is skipped untouched, a still-owned card found ``running`` stops the
+    loop (``refused``, earlier archives kept and reported). A ``sqlite3.Error`` / ``OSError`` mid-loop returns
+    ``db_error`` with the cards durably archived so far (including one whose ``archive_task`` committed
+    before failing); a retry archives the rest.
+
+    shortcut: the recheck and ``archive_task`` are separate transactions, so a claim landing in between can
+    still be archived. Closing that window (an atomic cross-card archive, or a conditional "archive only if
+    not running / still owned" precondition) needs Hermes Core ``kanban_db.archive_task`` support: raw SQL
+    writes to the Kanban tasks table are forbidden here and ``write_txn`` forbids nesting. The caller records reason /
+    actor in ``trail.db``. Never creates an absent ``kanban.db``.
     """
-    out: dict[str, Any] = {"archived_card_ids": [], "running_card_ids": [], "refused": False, "error": ""}
+    out: dict[str, Any] = {
+        "archived_card_ids": [], "running_card_ids": [], "refused": False, "db_error": False, "error": "",
+    }
     if not db_path.is_file():
         return out
-    from hermes_cli.kanban_db_connect import connect_closing, write_txn
+    from hermes_cli import kanban_db
+    from hermes_cli.kanban_db_connect import connect_closing
 
-    payload = json.dumps({"reason": reason, "actor": actor}, sort_keys=True)
+    archived: list[str] = []
     with connect_closing(db_path=db_path) as conn:
-        with write_txn(conn):
-            rows = [{"id": str(r["id"]), "status": r["status"]} for r in _scope_rows(conn, tenant, card_tenants)]
-            running, archivable = _partition(rows)
-            if running:
-                return {**out, "running_card_ids": running, "refused": True,
-                        "error": f"running card(s) in scope: {', '.join(running)}"}
-            if archivable:
-                _apply_archive(conn, archivable, payload)
-        if archivable:
-            _recompute_ready(conn)
-    return {**out, "archived_card_ids": archivable}
+        rows = [{"id": str(r["id"]), "status": r["status"]} for r in _scope_rows(conn, tenant, card_tenants)]
+        running, archivable = _partition(rows)
+        owners = {c: card_tenants[c] if card_tenants is not None else str(tenant or "") for c in archivable}
+        if not running:
+            try:
+                running = _archive_owned(kanban_db, conn, owners, archived)
+            except _DB_ERRORS as exc:
+                return {**out, "archived_card_ids": archived, "db_error": True, "error": str(exc)}
+    if running:
+        return {**out, "archived_card_ids": archived, "running_card_ids": running, "refused": True,
+                "error": f"running card(s) in scope: {', '.join(running)}"}
+    return {**out, "archived_card_ids": archived}
+
+
+def _archive_outcome(path: Path, *, tenant: Optional[str], card_tenants: Optional[Mapping[str, str]]) -> dict[str, Any]:
+    """``_archive_cards``, folding a connect-time ``kanban.db`` failure into the same ``db_error`` shape."""
+    try:
+        return _archive_cards(path, tenant=tenant, card_tenants=card_tenants)
+    except _DB_ERRORS as exc:
+        return {"archived_card_ids": [], "running_card_ids": [], "refused": False, "db_error": True, "error": str(exc)}
 
 
 # --- trail ---------------------------------------------------------------------------------------------
@@ -437,15 +481,17 @@ def _archive_planned(
 ) -> dict[str, Any]:
     if plan["already_archived"]:
         return {**res, "ok": True, "archived": True, "already_archived": True}
-    try:
-        atomic = _archive_cards_atomic(path, tenant=res["tenant"], card_tenants=None, reason="archive_workstream", actor=actor)
-    except _DB_ERRORS as exc:
-        return {**res, "db_error": True, "error": f"kanban.db archive failed: {exc}"}
-    if atomic["refused"]:
-        return _refuse_running(res, atomic["running_card_ids"], why=why, actor=actor, record_trail=record_trail)
-    archived = atomic["archived_card_ids"]
-    res.update(ok=True, archived=True, archived_card_ids=archived, archived_count=len(archived),
-               already_archived=not archived)
+    outcome = _archive_outcome(path, tenant=res["tenant"], card_tenants=None)
+    archived = outcome["archived_card_ids"]
+    res.update(archived_card_ids=archived, archived_count=len(archived))
+    if outcome["db_error"]:
+        res.update(db_error=True, error=f"kanban.db archive failed after {len(archived)} card(s): {outcome['error']}")
+        if record_trail:
+            _record_archive(res, result="error", why=why, actor=actor)
+        return res
+    if outcome["refused"]:
+        return _refuse_running(res, outcome["running_card_ids"], why=why, actor=actor, record_trail=record_trail)
+    res.update(ok=True, archived=True, already_archived=not archived)
     if archived and record_trail:
         _record_archive(res, result="archived", why=why, actor=actor)
     return res
@@ -461,11 +507,12 @@ def archive_workstream(
     db_path: Optional[Path] = None,
     record_trail: bool = True,
 ) -> dict[str, Any]:
-    """Atomically archive every non-archived Factonio card of ``tenant`` (fail closed on any ``running`` card).
+    """Archive every non-archived Factonio card of ``tenant`` (fail closed on any ``running`` card).
 
     ``not_found`` when ``kanban.db`` is absent (never created) or holds no Factonio card for ``tenant``;
     ``db_error`` when it is unreadable or corrupt; idempotent ``already_archived`` when nothing is left.
-    Archiving and running-card refusals append one ``archive_workstream`` row (phase ``gate``).
+    Archiving, running-card refusals and mid-archive ``db_error`` failures (reporting the cards archived
+    so far) append one ``archive_workstream`` row (phase ``gate``).
     """
     res = _archive_result(tenant)
     try:
@@ -645,18 +692,15 @@ def _archive_scope(run: _CloseRun, path: Path, clean: dict[str, Any]) -> dict[st
     ws = clean["archive_workstream"]
     if not (plan["archivable_card_ids"] or ws):
         return run.finish(clean["reason"], "closed")
-    try:
-        atomic = _archive_cards_atomic(
-            path, tenant=plan["tenant"], card_tenants=None if ws else plan["archivable_card_tenants"],
-            reason=clean["reason"], actor=clean["actor"],
-        )
-    except _DB_ERRORS as exc:
+    outcome = _archive_outcome(path, tenant=plan["tenant"], card_tenants=None if ws else plan["archivable_card_tenants"])
+    res.update(archived_card_ids=outcome["archived_card_ids"], archived_count=len(outcome["archived_card_ids"]))
+    if outcome["db_error"]:
         res["db_error"] = True
-        return run.finish("error", "archive_failed", f"PR closed but kanban.db archive failed: {exc}")
-    if atomic["refused"]:
-        res["running_card_ids"] = atomic["running_card_ids"]
-        return run.finish("refused", "no_running_cards", f"PR closed but {atomic['error']}; cards left unarchived")
-    res.update(archived_card_ids=atomic["archived_card_ids"], archived_count=len(atomic["archived_card_ids"]))
+        return run.finish("error", "archive_failed", f"PR closed but kanban.db archive failed after "
+                          f"{res['archived_count']} card(s): {outcome['error']}")
+    if outcome["refused"]:
+        res["running_card_ids"] = outcome["running_card_ids"]
+        return run.finish("refused", "no_running_cards", f"PR closed but {outcome['error']}; other cards left unarchived")
     return run.finish(clean["reason"], "closed")
 
 
@@ -681,7 +725,7 @@ def close_pr(
     Order: validate inputs; strictly read ``kanban.db`` (a corrupt board, an unresolvable tenant for
     ``archive_workstream``, or any ``running`` card in scope refuses with zero ``gh`` calls and zero
     writes); read the live PR (``MERGED`` refuses, ``CLOSED`` is idempotent, ``OPEN`` is closed via
-    ``gh pr close`` and must read back ``CLOSED``); then archive the scoped cards atomically. Sibling PR
+    ``gh pr close`` and must read back ``CLOSED``); then archive the scoped cards (a mid-archive failure reports the cards archived so far). Sibling PR
     cards stay untouched unless ``archive_workstream``. Appends one ``close_pr`` row (phase ``merge``).
     """
     res = _close_result(repo_spec, pr_number, reason, superseded_by_pr)

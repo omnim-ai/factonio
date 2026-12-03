@@ -44,14 +44,14 @@ class TestReposGateVerifyOnCiApi(unittest.TestCase):
         with isolated_hermes_home() as home:
             _register(home)
             client = self._client("factonio_test_mv_repos_patch")
-            r = client.patch(f"{BASE}/repos/acme-sample", json={"gate_verify_on_ci": "always"})
+            r = client.patch(f"{BASE}/repos/acme-sample", json={"confirmed": True, "gate_verify_on_ci": "always"})
             self.assertEqual(r.status_code, 200, r.text)
             self.assertEqual((r.json()["repo"]["gate_verify_on_ci"], r.json()["repo"]["effective_gate_verify_on_ci"]),
                              ("always", "always"))
             self.assertEqual(_store(home)["acme-sample"]["gate_verify_on_ci"], "always")
             for clear in (None, "inherit"):
-                client.patch(f"{BASE}/repos/acme-sample", json={"gate_verify_on_ci": "never"})
-                r = client.patch(f"{BASE}/repos/acme-sample", json={"gate_verify_on_ci": clear})
+                client.patch(f"{BASE}/repos/acme-sample", json={"confirmed": True, "gate_verify_on_ci": "never"})
+                r = client.patch(f"{BASE}/repos/acme-sample", json={"confirmed": True, "gate_verify_on_ci": clear})
                 self.assertEqual(r.status_code, 200, r.text)
                 self.assertIsNone(r.json()["repo"]["gate_verify_on_ci"])
                 self.assertEqual(r.json()["repo"]["effective_gate_verify_on_ci"], "auto")
@@ -61,13 +61,13 @@ class TestReposGateVerifyOnCiApi(unittest.TestCase):
         with isolated_hermes_home() as home:
             _register(home)
             client = self._client("factonio_test_mv_repos_422")
-            client.patch(f"{BASE}/repos/acme-sample", json={"gate_verify_on_ci": "always"})
+            client.patch(f"{BASE}/repos/acme-sample", json={"confirmed": True, "gate_verify_on_ci": "always"})
             path = home / "plugin-data" / "factonio" / "repos.json"
             before = path.read_bytes()
             for bad in ("", "  ", "sometimes", 5, True, ["auto"], {"policy": "auto"}, "auto\x00"):
-                r = client.patch(f"{BASE}/repos/acme-sample", json={"gate_verify_on_ci": bad})
+                r = client.patch(f"{BASE}/repos/acme-sample", json={"confirmed": True, "gate_verify_on_ci": bad})
                 self.assertEqual(r.status_code, 422, (bad, r.text))
-                r = client.patch(f"{BASE}/repos/acme-sample", json={"merge_policy": "ask", "gate_verify_on_ci": bad})
+                r = client.patch(f"{BASE}/repos/acme-sample", json={"confirmed": True, "merge_policy": "ask", "gate_verify_on_ci": bad})
                 self.assertEqual(r.status_code, 422, (bad, r.text))
                 self.assertEqual(path.read_bytes(), before, bad)
 

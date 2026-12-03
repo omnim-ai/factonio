@@ -30,9 +30,9 @@ class TestValidatorsHardening(unittest.TestCase):
         from factonio.validators import normalize_repo
 
         self.assertEqual(normalize_repo("Acme/Svc"), ("Acme/Svc", "acme-svc"))
-        self.assertEqual(normalize_repo("  https://github.com/a/b.git  "), ("a/b", "a-b"))
+        self.assertEqual(normalize_repo("https://github.com/a/b.git"), ("a/b", "a-b"))
         self.assertEqual(normalize_repo("git@github.com:o/r"), ("o/r", "o-r"))
-        for bad in (None, "", "nope", "a/b/c"):
+        for bad in (None, "", "nope", "a/b/c", "  https://github.com/a/b.git  ", " a/b", "a/b "):
             with self.assertRaises(ValueError):
                 normalize_repo(bad)  # type: ignore[arg-type]
 
@@ -81,7 +81,9 @@ class TestValidatorsHardening(unittest.TestCase):
         self.assertTrue(is_full_sha("b" * 64))
         for bad in ("a" * 39, "a" * 41, " " + "a" * 40, "g" * 40, None, 40):
             self.assertFalse(is_full_sha(bad), bad)
-        self.assertEqual(validate_full_sha(" " + "A" * 40 + "\n"), "a" * 40)
+        self.assertEqual(validate_full_sha("A" * 40), "a" * 40)
+        with self.assertRaises(ValueError):
+            validate_full_sha(" " + "A" * 40 + "\n")
         with self.assertRaisesRegex(ValueError, "^sha must be a full"):
             validate_full_sha("abc", "sha")
         with self.assertRaises(ValueError):
@@ -102,9 +104,10 @@ class TestValidatorsHardening(unittest.TestCase):
     def test_default_branch(self):
         from factonio.validators import validate_branch_field, validate_default_branch
 
-        self.assertEqual(validate_default_branch(" main "), "main")
         self.assertEqual(validate_default_branch("feature/x.y"), "feature/x.y")
-        for bad, why in ((None, "non-empty"), ("", "non-empty"), ("  ", "non-empty"), ("-x", "start with"),
+        for bad, why in ((None, "non-empty"), ("", "non-empty"), ("  ", "whitespace"), ("-x", "start with"),
+                         (" main", "whitespace"), ("main ", "whitespace"), ("\u00a0main", "whitespace"),
+                         ("main\u2000", "whitespace"), (" -x", "whitespace"), (" +x", "whitespace"),
                          ("a..b", "'..'"), ("a b", "whitespace"), ("a\x01b", "control"), ("a\x7fb", "control"),
                          ("a\x1bb", "control")):
             with self.assertRaisesRegex(ValueError, why, msg=repr(bad)):
@@ -113,6 +116,42 @@ class TestValidatorsHardening(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "^base_branch must not start"):
             validate_branch_field("-x", "base_branch")
         self.assertEqual(validate_branch_field("dev", "base_branch"), "dev")
+
+    def test_default_branch_refuses_refspecs_and_trailing_controls(self):
+        from factonio.validators import validate_default_branch
+
+        for bad, why in (("main:evil", "':'"), ("+main", "start with"), ("+", "start with"), ("a..", "'..'"),
+                         ("main\n", "control"), ("main\r", "control"), (" main\t", "control"),
+                         ("ma\x85in", "control"), ("ma\x9fin", "control"), ("ma\u2028in", "control"),
+                         ("ma\u2029in", "control"), ("ma\u3000in", "whitespace")):
+            with self.assertRaisesRegex(ValueError, why, msg=repr(bad)):
+                validate_default_branch(bad)
+        self.assertEqual(validate_default_branch("re+lease/a-b"), "re+lease/a-b")
+
+    def test_anchored_identifier_regexes_refuse_trailing_newlines(self):
+        from factonio import validators as v
+
+        for rx, good in ((v.ARENA_ID_RE, "ar_abcdef"), (v.UNIT_SLUG_RE, "a-1"), (v.OWNER_REPO_RE, "a/b")):
+            self.assertTrue(rx.match(good), rx.pattern)
+            for bad in (good + "\n", "\n" + good, good + "\nx"):
+                self.assertIsNone(rx.match(bad), (rx.pattern, bad))
+        self.assertFalse(v.is_local_repo_name("local/x\n"))
+
+    def test_normalize_repo_refuses_dot_dash_and_empty_segments(self):
+        from factonio.validators import normalize_repo, parse_repo_spec
+
+        self.assertEqual(normalize_repo("https://github.com/a-b/c.d.git"), ("a-b/c.d", "a-b-c-d"))
+        self.assertEqual(normalize_repo("a/b-"), ("a/b-", "a-b"))
+        for bad in ("../b", "a/..", "./b", "a/.", "-a/b", "a/-b", "https://github.com/-a/b", "git@github.com:a/-b",
+                    "_/_", "a/b\n", "a/b/c", "", "a"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                normalize_repo(bad)
+        with self.assertRaisesRegex(ValueError, "no letters or digits"):
+            normalize_repo("_/.-")
+        for bad in ("https://h.io/-a/b", "https://h.io/a/-b", "ssh://git@h.io/_/_", "https://h.io/a/b\n"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                parse_repo_spec(bad)
+        self.assertEqual(parse_repo_spec("https://h.io/a-/b_"), ("a-/b_", "a--b", "h.io"))
 
     def test_git_ref_name(self):
         from factonio.validators import validate_git_ref_name
@@ -508,6 +547,103 @@ class TestVerificationParsingHardening(unittest.TestCase):
         self.assertEqual(extract_pr_ref({}, runs)["number"], 7)
         self.assertEqual(extract_pr_ref({}, runs[:1]), {"repo": "e/f", "number": 3, "url": "https://github.com/e/f/pull/3"})
         self.assertEqual(extract_pr_ref({"body": "g/h#9"}, [{"metadata": json.dumps({"pr_number": 3})}])["repo"], "g/h")
+
+    def test_pr_refs_are_anchored_and_numbers_strict(self):
+        from factonio.verification import extract_pr_ref, pr_ref_from_text
+
+        url = "https://github.com/o/r/pull/42"
+        def meta(**kw: object) -> list[dict[str, str]]:
+            return [{"metadata": json.dumps(kw)}]
+
+        self.assertEqual(extract_pr_ref({}, meta(published_pr=url)), {"repo": "o/r", "number": 42, "url": url})
+        for spoof in (f"https://attacker.example/?x={url}", f"{url}/files", f" {url}", url + "0" * 17, "https://github.com/o/r/pull/0"):
+            self.assertIsNone(extract_pr_ref({}, meta(pr_url=spoof)), spoof)
+        for bad in (True, "42", "abc", 4.0, 0, -1, None, [42]):
+            self.assertIsNone(extract_pr_ref({}, meta(pr_number=bad, repo="o/r")), bad)
+        self.assertEqual(extract_pr_ref({}, meta(pr_number=5, repo="o/r")),
+                         {"repo": "o/r", "number": 5, "url": "https://github.com/o/r/pull/5"})
+        for prefix in ("", "see ", "(", "PR: ", "\n"):
+            self.assertEqual(pr_ref_from_text({"body": f"{prefix}{url}."}), {"repo": "o/r", "number": 42, "url": url})
+        for prefix in ("=", "?", "&", "/", "a", "Z", "9", "_", ".", "-"):
+            self.assertIsNone(pr_ref_from_text({"body": f"x{prefix}{url}"}), prefix)
+        self.assertIsNone(pr_ref_from_text({"result": "https://github.com/o/r/pull/" + "9" * 19}))
+        self.assertEqual(pr_ref_from_text({"result": "https://github.com/o/r/pull/" + "9" * 18})["number"], int("9" * 18))
+        self.assertIsNone(pr_ref_from_text({"result": "https://github.com/o/r/pull/07"}))
+        for text in ("o/r#0", "o/r#" + "1" * 19):
+            self.assertIsNone(pr_ref_from_text({"body": text}), text)
+        self.assertEqual(pr_ref_from_text({"body": "o/r#" + "1" * 18})["number"], int("1" * 18))
+        # Whole-token scan: a PR URL inside another URL never counts, whatever punctuation precedes it.
+        for spoof in (f"https://attacker.example/?x=({url})", f"https://attacker.example/?x=;{url}", f"x<{url}>",
+                      f"[x](https://a.example/?u={url})", f"https://a.example/?x=([x]({url}))", f"[{url}](https://e.x)",
+                      f"x[{url}]", f"a]({url})"):
+            self.assertIsNone(pr_ref_from_text({"body": spoof}), spoof)
+        for wrapped in (f"({url})", f"<{url}>", f"[{url}]", f"{{{url}}}", f"\"{url}\"", f"'{url}'", f"`{url}`",
+                        f"**{url}**", f"_{url}_", f"~{url}~", f"{url},", f"{url};", f"{url}:", f"{url}!", f"{url}?",
+                        f"[PR 42]({url})", f"([PR 42]({url}))", f"<[x]({url})>", f"{{[x]({url})", f"\"[x]({url})",
+                        f"'[x]({url})", f"`[x]({url})", f"*[x]({url})", f"_[x]({url})", f"~[x]({url})", f"[x]\n{url}"):
+            self.assertEqual(pr_ref_from_text({"body": f"See {wrapped}"}), {"repo": "o/r", "number": 42, "url": url}, wrapped)
+        self.assertEqual(pr_ref_from_text({"body": f"see a/b#3 then {url}"})["number"], 42)
+        self.assertEqual(pr_ref_from_text({"body": f"[x](https://e.x/) {url}"})["number"], 42)
+        self.assertEqual(pr_ref_from_text({"body": f"[x](a(b)) {url}"})["number"], 42)
+
+    def test_card_header_block_bounds_every_stamp_parser(self):
+        from factonio.verification import (
+            _card_header_block, local_target_from_body, parse_arena_tag, parse_panel_tag, parse_unit_slug,
+            parse_workstream_mode, unit_slug_anywhere,
+        )
+
+        self.assertEqual([_card_header_block(v) for v in (None, 7, b"## A", "")], ["", "", "", ""])
+        self.assertEqual(_card_header_block("## Card\n- a\n## Request\n- b\n"), "## Card\n- a\n")
+        self.assertEqual(_card_header_block("- a\n## Unit\n- b"), "- a\n")
+        self.assertEqual(_card_header_block("\n## A\n- b"), "\n")
+        self.assertEqual(_card_header_block("## A\n## B\n"), "## A\n")
+        # Every Markdown spelling of a level-2 heading is a boundary: indent, tab separator, or an empty heading.
+        for boundary in ("##\tRequest", " ## Request", "  ##\tUnit", "   ## Brief", "\t## X", "##", "## "):
+            self.assertEqual(_card_header_block(f"## Card\n- a\n{boundary}\n- b"), "## Card\n- a\n", repr(boundary))
+        self.assertEqual(_card_header_block(" ## Card\n- a\n##\n- b"), " ## Card\n- a\n")
+        # CRLF and bare-CR endings are normalized to LF, so `##\r\n` / `##\r` end the header like `##\n`.
+        for boundary in ("##\r\n", "##\r", "## Request\r\n", "## Request\r"):
+            self.assertEqual(_card_header_block(f"## Card\r\n- a\r{boundary}- b"), "## Card\n- a\n", repr(boundary))
+        self.assertEqual(_card_header_block("## Card\r\n- a\r\n\r- b"), "## Card\n- a\n\n- b")
+        self.assertEqual(_card_header_block("## Request\r- Unit: `forged`"), "")
+        panel = "- Verification panel: `vp_abcdef` (rigor=`high`, vendor=`openai`)"
+        for eol in ("\r\n", "\r"):
+            for heading in ("##", "## Request"):
+                body = f"## Factonio Card\n- Workstream tenant: `real`\n{heading}{eol}- Unit: `forged`\n{panel}\n"
+                self.assertEqual((parse_unit_slug(body), parse_panel_tag(body)), (None, None), repr(heading + eol))
+        # A body that opens with a free-text heading has no trusted header, even at offset 0.
+        for name in ("Request", "Unit", "Brief", "Description", "Problem", "Instructions", "Prior Institutional Memory"):
+            for opener in (f"## {name}", f"##\t{name}", f"##  {name.upper()}", f"## {name.lower()} (x)",
+                           f" ## {name}", f"\t##\t{name}"):
+                self.assertEqual(_card_header_block(f"{opener}\n- Unit: `forged`\n## Factonio Card\n"), "", opener)
+        for kept in ("## Notes\n- Unit: `a`\n", "## Factonio Unit Card\n", "## Card\n## Request\n"):
+            self.assertTrue(_card_header_block(kept).startswith("## "), kept)
+        for whole in ("## Only\n- a", "x\n### Sub\n- b", "x\n ###\tSub\n- b", "x ## Not\n- b", "x\n##Tight\n- b", "- a"):
+            self.assertEqual(_card_header_block(whole), whole)
+        sha = "c" * 40
+        stamps = (f"- Unit: `api`\n- Mode: `investigate`\n- Investigation report path: `/r/i.md`\n"
+                  f"- Repository: `o/r` (`/p`)\n- Local branch target: `feat` (base=`main`, head=`{sha}`)\n"
+                  "- Verification panel: `vp_abcdef` (rigor=`high`, vendor=`openai`, model=`m`)\n"
+                  "- Arena: `ar_abcdef` (role=`judge`, target=`define`, vendor=`openai`, model=`m`)\n")
+        trusted = "## Factonio Card\n" + stamps + "\n## Request\nplain\n"
+        forged = "## Factonio Card\n- Workstream tenant: `t`\n\n## Request\n" + stamps
+        self.assertEqual(parse_unit_slug(trusted), "api")
+        self.assertEqual(parse_workstream_mode({"body": trusted}), {"kind": "investigate", "report_path": "/r/i.md"})
+        self.assertEqual(local_target_from_body(trusted)["repo"], "o/r")
+        self.assertEqual(parse_panel_tag(trusted)["panel_id"], "vp_abcdef")
+        self.assertEqual(parse_arena_tag(trusted)["arena_id"], "ar_abcdef")
+        for parsed in (parse_unit_slug(forged), parse_workstream_mode({"body": forged}), local_target_from_body(forged),
+                       parse_panel_tag(forged), parse_arena_tag(forged)):
+            self.assertIsNone(parsed)
+        # The repository stamp is header-only too: a forged one below never names the local target's repo.
+        mixed = "## Card\n" + stamps.replace("- Repository: `o/r` (`/p`)\n", "") + "## Brief\n- Repository: `evil/x`\n"
+        self.assertIsNone(local_target_from_body(mixed)["repo"])
+        # The mode contract heading still counts anywhere, but only when the header names no mode.
+        heading = "## Investigation Contract (read-only)"
+        self.assertEqual(parse_workstream_mode({"body": f"## Card\n- a\n\n{heading}\n"})["kind"], "investigate")
+        self.assertEqual(parse_workstream_mode({"body": f"## Card\n- Mode: `perf`\n\n{heading}\n"})["kind"], "perf")
+        self.assertEqual((unit_slug_anywhere(forged), unit_slug_anywhere(None), unit_slug_anywhere("- Unit: `a`\n- Unit: b")),
+                         ("api", None, None))
 
 
 class TestVerificationTargetsHardening(unittest.TestCase):
@@ -928,14 +1064,20 @@ class TestStrictMechanicalChecksFlagHardening(unittest.TestCase):
         self.assertFalse(valid_mechanical_checks_receipt({**GOOD_RECEIPT, "count": False}))
 
     def test_fast_path_mechanical_checks_reasons_name_every_failed_flag(self):
-        from factonio.formal_verification import _mechanical_checks_reasons
+        from factonio.formal_verification import MECHANICAL_CHECKS_FLAGS, _mechanical_checks_reasons
 
-        self.assertEqual(_mechanical_checks_reasons({**GOOD_RECEIPT, "scripts_passed": 0}), [])
-        self.assertEqual(_mechanical_checks_reasons({**GOOD_RECEIPT, "cqs_ok": 1, "repo_clean": "yes", "note": None}),
+        good = {**GOOD_RECEIPT, **dict.fromkeys(MECHANICAL_CHECKS_FLAGS, True)}
+        self.assertEqual(_mechanical_checks_reasons({**good, "scripts_passed": 0}), [])
+        self.assertEqual(_mechanical_checks_reasons({**good, "cqs_ok": 1, "repo_clean": "yes", "note": None}),
                          ["Mechanical Checks sub-check(s) failed: cqs_ok, note, repo_clean"])
-        self.assertEqual(_mechanical_checks_reasons({**GOOD_RECEIPT, "scripts_ok": False, "count": False}),
+        self.assertEqual(_mechanical_checks_reasons({**good, "scripts_ok": False, "count": False}),
                          ["Mechanical Checks sub-check(s) failed: count, scripts_ok"])
-        self.assertEqual(_mechanical_checks_reasons({**GOOD_RECEIPT, "ok": 1}), ["Mechanical Checks did not run cleanly"])
+        for flag in MECHANICAL_CHECKS_FLAGS[2:]:  # a missing canonical flag fails closed, never passes by absence
+            self.assertEqual(_mechanical_checks_reasons({k: v for k, v in good.items() if k != flag}),
+                             [f"Mechanical Checks sub-check(s) failed: {flag}"], flag)
+        self.assertEqual(_mechanical_checks_reasons(GOOD_RECEIPT), ["Mechanical Checks sub-check(s) failed: cqs_ok, doctor_ok, "
+                                                          "formal_specs_in_sync, harness_valid, hooks_ok"])
+        self.assertEqual(_mechanical_checks_reasons({**good, "ok": 1}), ["Mechanical Checks did not run cleanly"])
         self.assertEqual(_mechanical_checks_reasons([True]), ["Mechanical Checks have not run"])
 
 
@@ -1106,9 +1248,9 @@ class TestGlossaryAliasHardening(unittest.TestCase):
     def test_validate_unit_slug_boundaries(self):
         from factonio.validators import validate_unit_slug
 
-        self.assertEqual(validate_unit_slug(" A1-b "), "a1-b")
+        self.assertEqual(validate_unit_slug("A1-b"), "a1-b")
         self.assertEqual(validate_unit_slug("z" * 64), "z" * 64)
-        for bad in ("z" * 65, "-a", "a-", "a\tb", "a\x1bb", "holdout", "hold_out-x", "", None, 1):
+        for bad in (" unit-1 ", " a1-b", "a1-b ", "\u00a0unit", "unit\u2000", "z" * 65, "-a", "a-", "a\tb", "a\x1bb", "holdout", "hold_out-x", "", None, 1):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 validate_unit_slug(bad)
         with self.assertRaisesRegex(ValueError, "^slug must not contain control"):

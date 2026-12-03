@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
 from contextlib import closing
@@ -15,16 +16,40 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 from ..config import get_repo, resolve_merge_method, single_line
 from ..git_cli import git_err
 from ..metrics import capture_metrics_snapshot, card_targets, classify_phase
-from ..store_kanban import chunked_in_query, open_kanban_ro, resolve_kanban_db_path, select_list, table_columns
+from ..store_kanban import (
+    chunked_in_query,
+    load_runs_by_task,
+    open_kanban_ro,
+    resolve_kanban_db_path,
+    select_list,
+    table_columns,
+)
+from ..trail import find_active_spawn_verify
 from ..validators import (
     OWNER_REPO_RE,
+    is_full_sha,
     normalize_repo,
     validate_branch_field,
     validate_default_branch,
     validate_full_sha,
     validate_git_ref_name,
+    validate_pr_number,
 )
-from ..vocabulary import MERGE_METHODS
+from ..verification import (
+    explicit_verify_verdict,
+    load_panel_lanes,
+    local_branch_verification_status,
+    parse_panel_tag,
+    summarize_panel,
+    verdict_bucket,
+)
+from ..vocabulary import (
+    BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY,
+    INACTIVE_CARD_STATUSES,
+    MERGE_METHODS,
+    VERIFY_PHASES,
+    contains_holdout_reference,
+)
 from .git_ops import (
     gh_call_kwargs,
     gh_repo_arg,
@@ -35,6 +60,7 @@ from .git_ops import (
     sync_local_default_branch,
     validate_remote,
     verify_commit,
+    verify_patch_continuity,
 )
 from .pr_gate import comment_id, enqueue_gate_hold, inspect_pr_gate, record_gate_row
 from .registry import registered_checkout
@@ -51,7 +77,7 @@ def _resolve_merge_method_or_refuse(repo_spec: str, method: Any) -> str | dict[s
     try:
         return resolve_merge_method(repo_slug=repo_spec, override=method)
     except ValueError as exc:
-        return {"ok": False, "merged": False, "queued": False, "error": str(exc)}
+        return {"ok": False, "merged": False, "queued": False, "refused": True, "error": str(exc)}
 
 
 def _record_merge(
@@ -117,8 +143,14 @@ def merge_pr(
     for both the trail row and the merge metrics snapshot. An omitted ``method`` resolves through
     ``resolve_merge_method``; an invalid one refuses with zero ``gh`` calls.
     """
+    if not isinstance(pr_number, int):
+        raise ValueError(f"pr_number must be a positive integer; got {pr_number!r}")
+    pr_number = validate_pr_number(pr_number)
     tenant, card_id = _resolve_merge_trail_context(repo_spec, pr_number, tenant=tenant, card_id=card_id)
-    outcome = _resolve_merge_method_or_refuse(repo_spec, method)
+    outcome = _validate_expected_head_or_refuse(expected_head_sha)
+    if isinstance(outcome, str) or outcome is None:
+        expected_head_sha = outcome
+        outcome = _resolve_merge_method_or_refuse(repo_spec, method)
     resolved = outcome if isinstance(outcome, str) else None
     res = outcome if isinstance(outcome, dict) else _merge_pr(
         repo_spec, pr_number, expected_head_sha=expected_head_sha, method=resolved, delete_branch=delete_branch,
@@ -127,18 +159,34 @@ def merge_pr(
     )
     if record_trail:
         _record_merge(
-            repo_spec, pr_number, res, expected_head_sha=expected_head_sha, method=resolved,
+            repo_spec, pr_number, res, expected_head_sha=expected_head_sha if res.get("check") != "expected_head_sha"
+            else None, method=resolved,
             allow_patch_continuity=bool(allow_patch_continuity), allow_stacked_merge=bool(allow_stacked_merge),
             tenant=tenant, card_id=card_id, actor=actor,
         )
     return res
 
 
+def _validate_expected_head_or_refuse(expected_head_sha: Any) -> Optional[str] | dict[str, Any]:
+    """``None`` (not pinned), the strict full lowercase SHA, or a refusal for a blank, padded, partial or non-hex
+    ``expected_head_sha`` (never stripped or coerced)."""
+    if expected_head_sha is None:
+        return None
+    try:
+        return validate_full_sha(expected_head_sha)
+    except ValueError as exc:
+        return {"ok": False, "merged": False, "queued": False, "refused": True, "check": "expected_head_sha",
+                "error": str(exc)}
+
+
 TaskRuns = Sequence[tuple[Mapping[str, Any], Sequence[Mapping[str, Any]]]]
 
 
 def _card_pr_matches(task: Mapping[str, Any], runs: Sequence[Mapping[str, Any]], repo: str, number: int) -> bool:
-    pr, _local = card_targets(dict(task), [dict(r) for r in runs])
+    try:
+        pr, _local = card_targets(dict(task), [dict(r) for r in runs])
+    except (TypeError, ValueError):
+        return False  # malformed run metadata names no PR
     return bool(pr) and str(pr.get("repo") or "").lower() == repo and pr.get("number") == number
 
 
@@ -240,6 +288,7 @@ def _merge_refusal(
             "ok": False,
             "merged": False,
             "queued": False,
+            "refused": True,
             "error": (
                 f"PR #{int(pr_number)} is stacked on {gate.get('base_branch')!r} "
                 f"(default branch {gate.get('default_branch')!r}); merge the stack bottom-up and restack, "
@@ -257,6 +306,7 @@ def _merge_refusal(
                 "ok": False,
                 "merged": False,
                 "queued": False,
+            "refused": True,
                 "error": (
                     f"HEAD mismatch: expected {expected_head_sha}, live PR is at {gate.get('head_sha')}{detail}"
                 ),
@@ -268,6 +318,7 @@ def _merge_refusal(
             "ok": False,
             "merged": False,
             "queued": False,
+            "refused": True,
             "error": "PR failed merge gate: " + "; ".join(gate.get("blockers") or []),
             "gate": gate,
         }
@@ -313,13 +364,264 @@ def _merge_confirmed(
 def _run_gh_merge(
     gate: dict[str, Any], pr_number: int, method: str, delete_branch: bool, host: Optional[str] = None,
 ) -> subprocess.CompletedProcess[str]:
+    """`gh pr merge` always pinned with ``--match-head-commit`` to the live full head SHA (``ValueError`` when the
+    gate carries none: the merge is never sent unpinned)."""
+    verified_sha = validate_full_sha(gate.get("head_sha"), "live head_sha")
     flag = {"squash": "--squash", "merge": "--merge", "rebase": "--rebase"}[method]
     args = ["pr", "merge", str(int(pr_number)), "--repo", gh_repo_arg(str(gate["repo"]), host), flag]
     if delete_branch:
         args.append("--delete-branch")
-    if gate.get("head_sha"):
-        args.extend(["--match-head-commit", str(gate["head_sha"])])
+    args.extend(["--match-head-commit", verified_sha])
     return _facade._run_gh(args, **gh_call_kwargs(host, timeout=60))
+
+
+# --- fail-closed Verify / Panel state for a PR (read-only kanban.db + trail.db) --------------------------------
+
+_VERIFY_CARD_COLUMNS = ("id", "title", "status", "tenant", "skills", "body", "result", "created_at")
+_LANE_KEYS = {"code": ("verify_code_task_id", "verify_diff_task_id"),
+              "behavior": ("verify_behavior_task_id", "verify_blackbox_task_id")}
+CardRuns = list[tuple[dict[str, Any], list[dict[str, Any]]]]
+
+
+def _read_verify_cards() -> Optional[CardRuns]:
+    """Every Verification card on the board (never filtered by a caller-supplied tenant) with its runs; ``[]``
+    without a board, ``None`` when the board cannot be read (fail closed). Strictly read-only."""
+    try:
+        conn = open_kanban_ro(resolve_kanban_db_path(), strict=True)
+        if conn is None:
+            return []
+        with closing(conn):
+            available = table_columns(conn, "tasks", strict=True)
+            if not available:
+                return []
+            cols = select_list(_VERIFY_CARD_COLUMNS, available)
+            tasks = [t for t in (dict(r) for r in conn.execute(f"SELECT {cols} FROM tasks"))
+                     if classify_phase(t) in VERIFY_PHASES]
+            runs = load_runs_by_task(conn, [t["id"] for t in tasks]) if tasks else {}
+    except (sqlite3.Error, OSError):
+        return None
+    return [(t, runs.get(t["id"], [])) for t in tasks]
+
+
+def _latest_spawn_verify(full_repo: str, pr_number: int) -> tuple[bool, Optional[dict[str, Any]]]:
+    """``(readable, newest active spawn_verify row for the PR across every tenant)`` from `trail.db` (read-only)."""
+    try:
+        return True, find_active_spawn_verify(full_repo, pr_number)
+    except sqlite3.OperationalError as exc:
+        # A `trail.db` whose schema is not created yet holds no rows (deliberately narrow: any other error refuses).
+        return (True, None) if str(exc).startswith("no such table") else (False, None)
+    except (sqlite3.Error, OSError, ValueError):
+        return False, None
+
+
+def _card_verdict_refusal(task: Mapping[str, Any], runs: list[dict[str, Any]]) -> Optional[str]:
+    verdict = verdict_bucket(explicit_verify_verdict(runs))
+    if task.get("status") == "done" and verdict == "pass":
+        return None
+    return f"Verify card {task.get('id')} is {task.get('status') or 'unknown'} with verdict {verdict or 'none'}"
+
+
+def _roster_lane_ids(evidence: Mapping[str, Any]) -> list[str]:
+    """Non-empty string Code / Behavior Check task ids recorded in the active row's ``panel_lanes`` (deduplicated)."""
+    lanes = evidence.get("panel_lanes")
+    ids = [lane[key].strip() for lane in (lanes if isinstance(lanes, list) else []) if isinstance(lane, dict)
+           for key in (*_LANE_KEYS["code"], *_LANE_KEYS["behavior"])
+           if isinstance(lane.get(key), str) and lane[key].strip()]
+    return list(dict.fromkeys(ids))
+
+
+def _panel_refusal(panel_id: str, evidence: Mapping[str, Any]) -> Optional[str]:
+    """Fail-closed consensus over the roster of the active ``spawn_verify`` row itself (never re-queried)."""
+    lanes = load_panel_lanes(resolve_kanban_db_path(), panel_ids=[panel_id]).get(panel_id, [])
+    expected = _roster_lane_ids(evidence)
+    if not expected:
+        return f"Verification panel {panel_id} has no recorded lane roster; consensus cannot be proven"
+    summary = summarize_panel(panel_id, lanes, expected_lane_ids=expected)
+    if summary.get("consensus") == "pass" and summary.get("merge_allowed") is True:
+        return None
+    return f"Verification panel {panel_id} consensus is {summary.get('consensus')}: {summary.get('reason')}"
+
+
+def _standard_round_refusal(evidence: Mapping[str, Any], cards: CardRuns) -> Optional[str]:
+    """Every card the newest standard round spawned is ``done`` with an explicit ``pass`` (Behavior Check only when
+    a Mechanical Checks receipt did not replace it)."""
+    by_id = {str(t["id"]): (t, runs) for t, runs in cards}
+    lanes = ["code"] if evidence.get("blackbox_mode") in BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY else ["code", "behavior"]
+    for lane in lanes:
+        task_id = next((evidence[k] for k in _LANE_KEYS[lane] if evidence.get(k)), None)
+        if task_id is None or str(task_id) not in by_id:
+            return f"Verification is incomplete: the {lane} check card {task_id or '(none)'} was not found"
+        refusal = _card_verdict_refusal(*by_id[str(task_id)])
+        if refusal is not None:
+            return refusal
+    return None
+
+
+_LEGACY_REQUIRED_PHASES = (("verify-diff", "Code Check"), ("verify-blackbox", "Behavior Check"))
+
+
+def _newest_per_phase_refusal(cards: CardRuns) -> Optional[str]:
+    """Legacy (no ``spawn_verify`` roster): both a Code Check and a Behavior Check are required, and the newest card
+    of each must be ``done`` with an explicit ``pass``. Every card tied at a phase's newest ``created_at`` must pass:
+    random task ids never order cards created in the same second."""
+    for phase, label in _LEGACY_REQUIRED_PHASES:
+        phase_cards = [c for c in cards if classify_phase(c[0]) == phase]
+        if not phase_cards:
+            return f"Verification is incomplete: no {label} card was found for this PR"
+        newest_at = max(_created_at(task) for task, _ in phase_cards)
+        for task, runs in sorted(phase_cards, key=lambda c: str(c[0].get("id") or "")):
+            refusal = _card_verdict_refusal(task, runs) if _created_at(task) == newest_at else None
+            if refusal is not None:
+                return refusal
+    return None
+
+
+def _card_panel_ids(cards: CardRuns) -> list[str]:
+    """Sorted Verification panel ids stamped on ``cards`` (`parse_panel_tag`)."""
+    return sorted({str(tag["panel_id"]) for t, _ in cards if (tag := parse_panel_tag(t.get("body"))) is not None})
+
+
+HeadBinding = Callable[[Any], Optional[str]]
+
+
+def _verified_head_refusal(
+    recorded: Any, *, live_head: Optional[str], allow_patch_continuity: bool, cwd: Optional[Path],
+    base_branch: Optional[str],
+) -> Optional[str]:
+    """Why a Verify verdict recorded for head ``recorded`` cannot vouch for the live PR head (``None`` when it can,
+    or when nothing is recorded). A different head passes only with ``allow_patch_continuity`` and a local
+    `git patch-id --stable` proof that it carries the identical verified patch."""
+    if not isinstance(recorded, str) or not recorded.strip() or not live_head:
+        return None
+    verified, live = recorded.strip().lower(), str(live_head).lower()
+    if verified == live:
+        return None
+    mismatch = f"the verdict was recorded for head {verified} but the live PR head is {live}"
+    if not allow_patch_continuity:
+        return f"{mismatch}; re-verify, or pass allow_patch_continuity=True for a mechanical rebase"
+    if cwd is None:
+        return f"{mismatch}; patch continuity needs a registered local checkout"
+    base_ref = f"origin/{base_branch}" if base_branch else None
+    continuity = verify_patch_continuity(cwd, verified, live, base_ref=base_ref)
+    if continuity.get("continuous") is True:
+        return None
+    return f"{mismatch}; patch continuity not proven: {continuity.get('reason') or continuity.get('error')}"
+
+
+def _run_head_sha(runs: Sequence[Mapping[str, Any]]) -> Optional[str]:
+    """Full ``head_sha`` of the latest run, the one ``explicit_verify_verdict`` reads (never an earlier run's)."""
+    meta = runs[-1].get("metadata") if runs else None
+    try:
+        meta = json.loads(meta) if isinstance(meta, str) else meta
+    except ValueError:
+        return None
+    sha = meta.get("head_sha") if isinstance(meta, dict) else None
+    return str(sha) if is_full_sha(sha) else None
+
+
+# shortcut: mirrors the private, formal-pinned `verification._card_header_block` (pinned by a parity test);
+# export a public helper from verification.py at its next formal sync and import that instead.
+_SECTION_HEADING_RE = re.compile(r"^[ \t]*##(?:[ \t]|$)", re.MULTILINE)
+_UNTRUSTED_HEADING_RE = re.compile(
+    r"[ \t]*##[ \t]+(?:Request|Unit|Brief|Description|Problem|Instructions|Prior Institutional Memory)", re.IGNORECASE
+)
+_EXPECTED_HEAD_LABEL = "- Expected HEAD SHA:"
+
+
+def _card_header(body: Any) -> str:
+    """The orchestrator-written card header: everything before the first ``##`` heading after the leading one
+    (``""`` for non-strings or a body opening with a free-text heading)."""
+    if not isinstance(body, str):
+        return ""
+    text = body.replace("\r\n", "\n").replace("\r", "\n")
+    if _UNTRUSTED_HEADING_RE.match(text):
+        return ""
+    cut = next((m.start() for m in _SECTION_HEADING_RE.finditer(text) if m.start() > 0), len(text))
+    return text[:cut]
+
+
+def _header_expected_head(body: Any) -> tuple[bool, Optional[str]]:
+    """``(stamped, sha)`` from the trusted header's ``- Expected HEAD SHA:`` lines only: ``(False, None)`` when
+    there are none, the one lowercased full SHA they all name, else ``(True, None)`` (malformed or conflicting)."""
+    values = [line.strip()[len(_EXPECTED_HEAD_LABEL):].strip() for line in _card_header(body).splitlines()
+              if line.strip().startswith(_EXPECTED_HEAD_LABEL)]
+    if not values:
+        return False, None
+    shas = {v[1:-1].lower() if len(v) > 2 and v[0] == v[-1] == "`" else v.lower() for v in values}
+    sha = shas.pop() if len(shas) == 1 else None
+    return True, sha if is_full_sha(sha) else None
+
+
+def _legacy_card_head_refusal(
+    task: Mapping[str, Any], runs: Sequence[Mapping[str, Any]], bind: HeadBinding,
+) -> Optional[str]:
+    """A header ``- Expected HEAD SHA:`` stamp binds the card (malformed or conflicting stamps refuse); an
+    unstamped card binds its latest run's ``head_sha``, and one recording neither stays accepted."""
+    stamped, head = _header_expected_head(task.get("body"))
+    if stamped and head is None:
+        return f"Verify card {task.get('id')}: ambiguous or malformed Expected HEAD SHA stamp in card header"
+    refusal = bind(head if stamped else _run_head_sha(runs))
+    return f"Verify card {task.get('id')}: {refusal}" if refusal is not None else None
+
+
+def _legacy_head_refusal(cards: CardRuns, bind: HeadBinding) -> Optional[str]:
+    """Each phase's newest legacy Code / Behavior Check that records a head must vouch for the live PR head."""
+    for phase, _label in _LEGACY_REQUIRED_PHASES:
+        phase_cards = [c for c in cards if classify_phase(c[0]) == phase]
+        newest_at = max((_created_at(task) for task, _ in phase_cards), default=None)
+        for task, runs in phase_cards:
+            refusal = _legacy_card_head_refusal(task, runs, bind) if _created_at(task) == newest_at else None
+            if refusal is not None:
+                return refusal
+    return None
+
+
+def _active_round_refusal(row: Mapping[str, Any], cards: CardRuns, bind: HeadBinding) -> Optional[str]:
+    evidence = row["evidence"]
+    panel_id = evidence.get("panel_id")
+    verdict = _panel_refusal(str(panel_id), evidence) if panel_id else _standard_round_refusal(evidence, cards)
+    if verdict is not None:
+        return verdict
+    head = bind(evidence.get("head_sha"))
+    return f"Verification round: {head}" if head is not None else None
+
+
+def verify_state_refusal(
+    full_repo: str, pr_number: int, *, head_sha: Optional[str] = None, allow_patch_continuity: bool = False,
+    cwd: Optional[Path] = None, base_branch: Optional[str] = None,
+) -> Optional[str]:
+    """Why existing Verify / Panel state for ``full_repo#pr_number`` forbids a merge, or ``None`` when there is none
+    or it passes. Cards and ``spawn_verify`` rows are matched by the PR identity alone, never by a caller tenant.
+    Any active Verification card is pending; the newest active ``spawn_verify`` round decides (a panel by
+    fail-closed consensus over its recorded roster, a standard pair by each card's explicit verdict). Without an
+    active round, panel-stamped cards refuse (no roster proves consensus) and unpaneled legacy cards need the newest
+    Code Check and Behavior Check (whatever their status) to be ``done`` passes; no matching cards at all is no
+    state. A verdict that records a head SHA (the round's ``head_sha``, a legacy card's stamp or run metadata) must
+    match the live ``head_sha`` unless ``allow_patch_continuity`` proves a mechanical rebase in ``cwd``. Unreadable
+    state refuses. Strictly read-only."""
+    cards = _read_verify_cards()
+    readable, row = _latest_spawn_verify(full_repo, pr_number)
+    if cards is None or not readable:
+        return "Verification state for this PR could not be read; refusing to merge"
+    key = full_repo.lower()
+    mine = [(t, r) for t, r in cards if _card_pr_matches(t, r, key, pr_number)]
+    active = sorted(str(t["id"]) for t, _ in mine if t.get("status") not in INACTIVE_CARD_STATUSES)
+    if active:
+        return f"Verification is pending: card(s) {', '.join(active)} are still active"
+
+    def bind(recorded: Any) -> Optional[str]:
+        return _verified_head_refusal(recorded, live_head=head_sha, allow_patch_continuity=allow_patch_continuity,
+                                      cwd=cwd, base_branch=base_branch)
+
+    if row is not None:
+        return _active_round_refusal(row, mine, bind)
+    panels = _card_panel_ids(mine)
+    if panels:
+        return (f"Verification panel(s) {', '.join(panels)} have no active spawn_verify roster for this PR; "
+                "consensus cannot be proven")
+    if not mine:
+        return None
+    return _newest_per_phase_refusal(mine) or _legacy_head_refusal(mine, bind)
 
 
 def _merge_base_result(
@@ -434,17 +736,31 @@ def _merge_pr(
         check_trunk_drift=check_trunk_drift,
         fetch=fetch,
         record_trail=False,
+        merge_pinned=bool(expected_head_sha),
     )
     if not gate.get("ok"):
-        return {**gate, "merged": False, "queued": False}
+        # A local-only repository is a deliberate refusal; gh/network gate failures stay errors.
+        refused = {"refused": True} if gate.get("local_only") else {}
+        return {**gate, "merged": False, "queued": False, **refused}
     refusal = _merge_refusal(
         gate, pr_number, expected_head_sha=expected_head_sha,
         allow_patch_continuity=allow_patch_continuity, allow_stacked_merge=allow_stacked_merge,
     )
     if refusal is not None:
         return refusal
-    host = repo_host(get_repo(repo_spec))
-    proc = _run_gh_merge(gate, pr_number, resolved, delete_branch, host)
+    _entry, cwd = registered_checkout(str(gate["repo"]))
+    verify_refusal = verify_state_refusal(
+        str(gate["repo"]), int(pr_number), head_sha=str(gate["head_sha"]),
+        allow_patch_continuity=allow_patch_continuity, cwd=cwd, base_branch=gate.get("base_branch"),
+    )
+    if verify_refusal is not None:
+        return {"ok": False, "merged": False, "queued": False, "refused": True, "check": "verify_state",
+                "error": f"PR #{int(pr_number)} failed the Verify gate: {verify_refusal}", "gate": gate}
+    host = repo_host(get_repo(str(gate["repo"])))
+    try:
+        proc = _run_gh_merge(gate, pr_number, resolved, delete_branch, host)
+    except ValueError as exc:
+        return {"ok": False, "merged": False, "queued": False, "refused": True, "error": str(exc), "gate": gate}
     if proc.returncode != 0:
         return {
             "ok": False,
@@ -559,16 +875,59 @@ def _publish_preflight(
     return spec, clean_branch, clean_remote, sha, clean_title, clean_base
 
 
+_BODY_FILE_MAX_BYTES = 1024 * 1024
+_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
+
+def _body_file_parts(body_file: str) -> list[str]:
+    """The relative path components of a ``body_file`` confined to the checkout; ``ValueError`` for an absolute
+    path, an empty / ``.`` / ``..`` component, a dotfile or dot-directory (``.env``, ``.ssh``, ``.git``) or a
+    barrier-tainted path."""
+    parts = body_file.split("/")
+    if os.path.isabs(body_file) or "\\" in body_file or contains_holdout_reference(body_file):
+        raise ValueError("body_file must be a relative, barrier-clean path inside the repository checkout")
+    if any(part in ("", ".", "..") or part.startswith(".") for part in parts):
+        raise ValueError("body_file must not contain empty, '.', '..' or hidden (dot-prefixed) path components")
+    return parts
+
+
+def _read_confined_body_file(cwd: Path, body_file: str) -> str:
+    """UTF-8 text of the regular file ``body_file`` below ``cwd``, opened component by component relative to each
+    parent descriptor with ``O_NOFOLLOW`` (a symlink at any component, a FIFO or a directory is refused)."""
+    parts = _body_file_parts(body_file)
+    walk = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | _NOFOLLOW
+    fds = [os.open(os.path.realpath(cwd), walk)]
+    try:
+        for name in parts[:-1]:
+            fds.append(os.open(name, walk, dir_fd=fds[-1]))
+        fds.append(os.open(parts[-1], os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0), dir_fd=fds[-1]))
+        if not stat.S_ISREG(os.fstat(fds[-1]).st_mode):
+            raise ValueError("body_file is not a regular file")
+        fh = os.fdopen(fds[-1], "rb")
+        fds.pop()  # ownership moved to ``fh`` only once it exists
+    finally:
+        for fd in fds:
+            os.close(fd)
+    with fh:
+        data = fh.read(_BODY_FILE_MAX_BYTES + 1)
+    if len(data) > _BODY_FILE_MAX_BYTES:
+        raise ValueError(f"body_file is larger than {_BODY_FILE_MAX_BYTES} bytes")
+    return data.decode("utf-8")
+
+
 def _publish_body_text(
-    finish: _Finish, body: Optional[str], body_file: Optional[str],
+    finish: _Finish, body: Optional[str], body_file: Optional[str], cwd: Path,
 ) -> tuple[str, Optional[dict[str, Any]]]:
+    """The PR body: inline ``body``, or (CLI ``--body-file``) a regular non-symlink, non-hidden file confined to the
+    registered checkout ``cwd`` (a relative path below it)."""
     if body_file is not None:
         if not (isinstance(body_file, str) and body_file.strip()):
             return "", finish("refused", "invalid_input", f"body_file must be a non-empty path; got {_echo(body_file)!r}")
         try:
-            body_text = Path(body_file).expanduser().read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError, ValueError) as exc:
-            return "", finish("refused", "body_file_unreadable", f"cannot read body_file {body_file[:200]!r}: {exc}")
+            body_text = _read_confined_body_file(cwd, body_file)
+        except (OSError, ValueError) as exc:
+            return "", finish("refused", "body_file_unreadable",
+                              f"cannot read body_file {_echo(body_file)!r} inside the repository checkout: {exc}")
     else:
         body_text = body or ""
     try:
@@ -576,6 +935,33 @@ def _publish_body_text(
     except ValueError as exc:
         return "", finish("refused", "invalid_input", str(exc))
     return body_text, None
+
+
+def _publish_barrier_refusal(finish: _Finish, title: str, body_text: str) -> Optional[dict[str, Any]]:
+    """Refuse a PR title or body that references Holdouts before anything is pushed or created."""
+    if contains_holdout_reference(title) or contains_holdout_reference(body_text):
+        return finish("refused", "information_barrier",
+                      "PR title or body references hidden verification scenarios (Information Barrier); refusing to "
+                      "publish")
+    return None
+
+
+def _publish_verification_refusal(
+    finish: _Finish, result: dict[str, Any], *, full_repo: str, branch: str, sha: str, target_base: str,
+    tenant: Optional[str],
+) -> Optional[dict[str, Any]]:
+    """Refuse unless the exact ``(repo, branch, head_sha)`` passed local verification against ``target_base``."""
+    status = local_branch_verification_status(
+        resolve_kanban_db_path(), repo=full_repo, branch=branch, head_sha=sha, tenant=tenant,
+    )
+    result["verification"] = {k: status.get(k) for k in ("verified", "mode", "consensus", "reason", "panel_id",
+                                                          "base_branch")}
+    if status.get("verified") is not True:
+        return finish("refused", "local_verification", f"Not locally verified at {sha}: {status.get('reason')}")
+    if target_base != status.get("base_branch"):
+        return finish("refused", "local_verification",
+                      f"base_branch {target_base!r} differs from the verified base {status.get('base_branch')!r}")
+    return None
 
 
 def _apply_normalized_repo(result: dict[str, Any], spec: str, repo_slug: str) -> str:
@@ -728,6 +1114,8 @@ def _publish_finisher(
         if error:
             result["error"] = error
         result["refused"] = outcome == "refused"
+        if outcome == "refused":
+            result["check"] = reason
         _record_publish(result, outcome=outcome, reason=reason, repo_slug=slug[0],
                         tenant=tenant, card_id=card_id, actor=actor)
         return result
@@ -823,9 +1211,12 @@ def publish_pr(
 
     Every precondition is checked before any remote call: valid inputs, a registered repo with a
     local checkout, ``branch`` distinct from the target base, and ``refs/heads/<branch>`` resolving
-    to exactly ``expected_head_sha``. Any failure returns ``ok: False`` with ``refused: True`` and
-    nothing pushed. The push sends ``<expected_head_sha>:refs/heads/<branch>`` (never the moving
-    branch name), the body travels via a temporary ``--body-file`` that is always removed, and
+    to exactly ``expected_head_sha``, which must have passed local verification
+    (`verification.local_branch_verification_status`) against the target base (``check: local_verification``),
+    and a title / body free of Holdout references (``information_barrier``). ``body_file`` (CLI only) is a
+    relative, non-hidden, regular non-symlink file inside the registered checkout. Any failure returns
+    ``ok: False`` with ``refused: True`` and nothing pushed. The push sends
+    ``<expected_head_sha>:refs/heads/<branch>`` (never the moving branch name), the body travels via a temporary ``--body-file`` that is always removed, and
     success is reported only after ``gh pr view`` confirms the live PR head and base. Each call
     appends a ``publish_pr`` row (``phase="publish"``) to ``trail.db``.
     """
@@ -858,18 +1249,23 @@ def publish_pr(
     except ValueError as exc:
         return finish("refused", "invalid_input", str(exc))
 
-    body_text, stop = _publish_body_text(finish, body, body_file)
-    if stop is not None:
-        return stop
-
     entry, cwd, full_repo, stop = _resolve_publish_checkout(finish, result, spec, slug)
     if stop is not None or cwd is None:
         return stop or result
+    body_text, stop = _publish_body_text(finish, body, body_file, cwd)
+    if stop is not None:
+        return stop
+    stop = _publish_barrier_refusal(finish, clean_title, body_text)
+    if stop is not None:
+        return stop
     target_base, stop = _publish_target_base(finish, result, entry, cwd, clean_branch, clean_base)
     if stop is not None:
         return stop
-
     stop = _publish_check_local(finish, result, cwd, clean_branch, clean_remote, sha)
+    if stop is not None:
+        return stop
+    stop = _publish_verification_refusal(finish, result, full_repo=full_repo, branch=clean_branch, sha=sha,
+                                         target_base=target_base, tenant=tenant)
     if stop is not None:
         return stop
 

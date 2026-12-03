@@ -20,7 +20,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback (in-process lock on
 
 from .store_kanban import get_hermes_home_path as get_hermes_home_path  # re-export
 from .store_kanban import get_root_hermes_home_path as get_root_hermes_home_path  # re-export
-from .validators import is_local_only_entry, safe_tenant_dirname
+from .validators import is_local_only_entry, normalize_repo, safe_tenant_dirname
 from .validators import single_line as single_line  # re-export
 from .vocabulary import (  # re-exports: canonical vocabularies live in `vocabulary`
     DESIGN_APPROVAL_POLICIES as DESIGN_APPROVAL_POLICIES,
@@ -346,16 +346,20 @@ def _repos_store_path() -> Path:
 
 
 def _read_repos_store() -> dict[str, dict[str, Any]]:
+    """The durable ``repos.json`` registry (``{}`` when absent). An existing but unreadable, non-JSON or non-object
+    store raises ``ValueError`` (fail closed) so a read-modify-write can never replace it with an empty registry."""
     import json
 
     path = _repos_store_path()
-    if not path.is_file():
+    if not os.path.lexists(path):
         return {}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        return dict(data) if isinstance(data, dict) else {}
-    except Exception:
-        return {}
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        raise ValueError(f"repository registry {path.name} is unreadable or not valid JSON: {exc}") from None
+    if not isinstance(data, dict):
+        raise ValueError(f"repository registry {path.name} must contain a JSON object")
+    return dict(data)
 
 
 _REPOS_STORE_THREAD_LOCK = threading.RLock()
@@ -388,7 +392,7 @@ def repos_store_lock() -> Iterator[None]:
 
         lock_path = _repos_store_lock_path()
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o644)
+        fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
         try:
             if _fcntl is not None:
                 _fcntl.flock(fd, _fcntl.LOCK_EX)
@@ -502,7 +506,7 @@ def settings_lock(config_path: Optional[Path] = None) -> Iterator[None]:
             return
 
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(key, os.O_RDWR | os.O_CREAT, 0o644)
+        fd = os.open(key, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
         try:
             if _fcntl is not None:
                 _fcntl.flock(fd, _fcntl.LOCK_EX)
@@ -608,11 +612,23 @@ def list_repos() -> dict[str, dict[str, Any]]:
 
 
 def get_repo(slug_or_full: str) -> Optional[dict[str, Any]]:
-    """Find a registered repository by slug or owner/repo name."""
+    """Find a registered repository by slug, owner/repo name, or any spelling `normalize_repo` canonicalizes to it
+    (a GitHub URL or a ``.git`` suffix), so every caller resolves one canonical entry."""
     needle = (slug_or_full or "").strip().lower()
     if not needle:
         return None
     repos = list_repos()
+    entry = _registered_entry(repos, needle)
+    if entry is not None:
+        return entry
+    try:
+        canonical = normalize_repo(needle)[0]
+    except ValueError:
+        return None
+    return _registered_entry(repos, canonical) if canonical != needle else None
+
+
+def _registered_entry(repos: Mapping[str, Any], needle: str) -> Optional[dict[str, Any]]:
     if needle in repos:
         entry = dict(repos[needle])
         entry.setdefault("slug", needle)
@@ -679,13 +695,18 @@ def _read_aux_slot_from_yaml(task_key: str) -> tuple[str, str]:
 
 
 def _read_aux_slot(task_key: str) -> tuple[str, str]:
-    """Read configured (provider, model) for a Hermes auxiliary task slot."""
+    """Configured (provider, model) of the ``auxiliary.<task_key>`` slot (active config, else root YAML)."""
     try:
-        from agent.auxiliary_task_config import _get_auxiliary_task_config
+        from hermes_cli.config import load_config_readonly
 
-        return _normalize_aux_pair(_get_auxiliary_task_config(task_key) or {})
+        aux = (load_config_readonly() or {}).get("auxiliary")
+        slot = aux.get(task_key) if isinstance(aux, dict) else None
+        pair = _normalize_aux_pair(slot) if isinstance(slot, dict) else ("", "")
+        if any(pair):
+            return pair
     except Exception:
-        return _read_aux_slot_from_yaml(task_key)
+        pass
+    return _read_aux_slot_from_yaml(task_key)
 
 
 def _model_override(override: Any) -> Optional[tuple[Optional[str], str]]:
@@ -967,7 +988,11 @@ def resolve_rigor(*, repo_slug: Optional[str] = None, override: Optional[str] = 
             per_repo = _normalize_rigor(repo.get("default_rigor"), source=field)
             if per_repo:
                 return per_repo
-    configured = _normalize_rigor(load_settings(use_root=True).get("default_rigor"), source="settings.default_rigor")
+    settings = read_plugin_settings_strict()
+    if settings is None:
+        raise ValueError("config.yaml is unreadable or invalid: cannot resolve settings.default_rigor (refusing to "
+                         "fall back to 'standard')")
+    configured = _normalize_rigor(settings.get("default_rigor"), source="settings.default_rigor")
     return configured or "standard"
 
 
@@ -1021,6 +1046,89 @@ def resolve_publish_policy(
         field = f"repos.{entry.get('slug') or repo_slug or '?'}.publish_policy"
         return _strict_publish_policy(entry["publish_policy"], source=field)
     return resolve_default_publish_policy()
+
+
+def _ctx_profile_name(ctx: Any) -> Optional[str]:
+    """``ctx.profile_name``: a ``@property`` string on Hermes's ``PluginContext``, a method on older / mock contexts."""
+    try:
+        value = getattr(ctx, "profile_name", None)
+        value = value() if callable(value) else value
+    except Exception:
+        return None
+    return value.strip() if isinstance(value, str) else None
+
+
+def _current_profile_name() -> Optional[str]:
+    try:
+        from hermes_cli.profiles import current_profile_name
+
+        name = current_profile_name("")
+    except Exception:
+        return None
+    return name.strip() if isinstance(name, str) else None
+
+
+def _home_is_worker_profile() -> bool:
+    try:
+        home = get_hermes_home_path().resolve()
+        return home == (get_root_hermes_home_path() / "profiles" / WORKER_PROFILE).resolve()
+    except Exception:
+        return False
+
+
+def is_worker_profile(ctx: Any = None) -> bool:
+    """``True`` inside the dedicated ``factonio`` worker profile or any Kanban worker run.
+
+    Any one signal suffices: a non-empty ``HERMES_KANBAN_TASK``, ``ctx.profile_name``, ``HERMES_PROFILE``,
+    Hermes's ``current_profile_name``, or an active ``HERMES_HOME`` of ``<root>/profiles/factonio``.
+    """
+    if (os.environ.get("HERMES_KANBAN_TASK") or "").strip():
+        return True
+    names = (_ctx_profile_name(ctx), (os.environ.get("HERMES_PROFILE") or "").strip(), _current_profile_name())
+    return WORKER_PROFILE in names or _home_is_worker_profile()
+
+
+def _merge_policy_or_ask(value: Any) -> str:
+    """``"auto"`` only for an explicit ``"auto"``; anything else (``None``, blank, unknown, non-string) is ``"ask"``."""
+    return "auto" if isinstance(value, str) and value.strip().lower() == "auto" else "ask"
+
+
+def resolve_default_merge_policy() -> str:
+    """Global ``settings.default_merge_policy`` from the root config.yaml, failing closed to ``"ask"``.
+
+    ``"auto"`` only when a readable config explicitly says ``"auto"``; an absent key, a corrupt or unreadable
+    file, or any other value is ``"ask"``.
+    """
+    try:
+        raw = read_plugin_settings_strict()
+    except Exception:
+        return "ask"
+    return _merge_policy_or_ask(raw.get("default_merge_policy")) if isinstance(raw, dict) else "ask"
+
+
+def resolve_merge_policy(
+    *,
+    repo_slug: Optional[str] = None,
+    repo: Optional[Mapping[str, Any]] = None,
+    override: Optional[str] = None,
+) -> str:
+    """Effective Merge Gate policy, failing closed to ``"ask"``.
+
+    Precedence: ``override`` (when given) -> ``repo["merge_policy"]`` (``repo`` or the entry registered as
+    ``repo_slug``) -> ``resolve_default_merge_policy()`` for legacy entries without the key. No repository,
+    an unregistered ``repo_slug``, a store error, or any value other than an explicit ``"auto"`` is ``"ask"``.
+    """
+    if override is not None:
+        return _merge_policy_or_ask(override)
+    try:
+        entry: Any = repo if repo is not None else (get_repo(repo_slug) if repo_slug else None)
+    except Exception:
+        return "ask"
+    if not isinstance(entry, Mapping):
+        return "ask"
+    if "merge_policy" in entry:
+        return _merge_policy_or_ask(entry["merge_policy"])
+    return resolve_default_merge_policy()
 
 
 def strict_gate_verify_on_ci(value: Any, *, source: str) -> str:

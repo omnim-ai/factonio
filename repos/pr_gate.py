@@ -645,17 +645,42 @@ def _record_pr_gate(
         enqueue_gate_hold(repo_spec, gate, decision="pr_gate", result=result, reason=why)
 
 
-def _local_formal_spec_gate(cwd: Optional[Path], *, head_sha: Optional[str]) -> Optional[dict[str, Any]]:
-    """Read-only `formal_spec` gate at the PR head when the local checkout resolves it, else ``None``."""
+def _unverified_formal_spec_gate(head: str, reason: str) -> dict[str, Any]:
+    """A blocking gate whenever the pinned PR head cannot be checked in the registered checkout (the checkout's
+    own ``HEAD`` never vouches for it: the PR head may add `formal_spec` hooks), including an unreadable one."""
+    finding = f"required formal_spec hooks cannot be verified at PR head {head}: {reason}"
+    return {"checked": False, "ok": False, "blocking": True, "head_sha": head, "formal_specs": [],
+            "stale_formal_specs": [], "dead_cover_globs": [], "unresolved_sync_commits": [], "findings": [finding]}
+
+
+def _local_formal_spec_gate(
+    cwd: Optional[Path], *, head_sha: Optional[str], required: bool = False,
+) -> Optional[dict[str, Any]]:
+    """Read-only `formal_spec` gate at the PR head when the local checkout resolves it, else ``None``.
+
+    ``required`` (a merge pinned to a verified head) never skips silently: an unresolvable head, an unreadable
+    committed `.factonio/` file, an unreadable checkout or a failed check is a blocking gate (`_unverified_formal_spec_gate`).
+    """
     if cwd is None or not head_sha:
         return None
+    head = str(head_sha)
     try:
-        head = validate_git_ref(str(head_sha), "head_sha")
+        head = validate_git_ref(head, "head_sha")
         if not verify_commit(cwd, head):
-            return None
+            return _unverified_formal_spec_gate(head, "the commit is not in the local checkout") if required \
+                else None
         return check_formal_specs_at_commit(cwd, head)
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        return _unverified_formal_spec_gate(head, str(exc)) if required else None
+
+
+def _head_missing_locally(cwd: Optional[Path], head_sha: Optional[str]) -> bool:
+    if cwd is None or not head_sha:
+        return False
+    try:
+        return not verify_commit(cwd, validate_git_ref(str(head_sha), "head_sha"))
     except (ValueError, OSError, subprocess.SubprocessError):
-        return None
+        return True
 
 
 def _local_gates(
@@ -671,11 +696,16 @@ def _local_gates(
     default_branch: str,
     pr_number: int,
     remote: str,
+    merge_pinned: bool = False,
 ) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]], Optional[dict[str, Any]]]:
-    """``(trunk_drift, patch_continuity, formal_spec_gate)`` computed from the registered local checkout."""
+    """``(trunk_drift, patch_continuity, formal_spec_gate)`` computed from the registered local checkout.
+
+    ``merge_pinned`` (a merge with a verified head) fetches a locally missing PR head even without ``fetch`` and
+    never lets the `formal_spec` gate skip silently (`_local_formal_spec_gate` ``required``)."""
     is_open = state_u == "OPEN"
     want_drift = check_trunk_drift and is_open
-    if fetch and (is_open or verified_head_sha):
+    pinned_missing = merge_pinned and is_open and _head_missing_locally(cwd, head_sha)
+    if (fetch and (is_open or verified_head_sha)) or pinned_missing:
         _fetch_gate_refs(
             cwd, head_sha=head_sha, head_branch=head_branch, base_branch=true_base, pr_number=pr_number,
             remote=remote,
@@ -690,7 +720,7 @@ def _local_gates(
         patch_continuity = _gate_patch_continuity(
             cwd, str(verified_head_sha), head_sha, base_branch=true_base, remote=remote,
         )
-    formal_spec_gate = _local_formal_spec_gate(cwd, head_sha=head_sha) if is_open else None
+    formal_spec_gate = _local_formal_spec_gate(cwd, head_sha=head_sha, required=merge_pinned) if is_open else None
     return trunk_drift, patch_continuity, formal_spec_gate
 
 
@@ -706,6 +736,7 @@ def inspect_pr_gate(
     tenant: Optional[str] = None,
     card_id: Optional[str] = None,
     actor: str = "orchestrator",
+    merge_pinned: bool = False,
 ) -> dict[str, Any]:
     """Inspect a PR's merge gate; with ``record_trail`` append one ``pr_gate`` row to ``trail.db``.
 
@@ -714,7 +745,7 @@ def inspect_pr_gate(
     """
     gate = _inspect_pr_gate(
         repo_spec, pr_number, verified_head_sha=verified_head_sha, check_trunk_drift=check_trunk_drift,
-        fetch=fetch, remote=remote,
+        fetch=fetch, remote=remote, merge_pinned=merge_pinned,
     )
     if record_trail:
         _record_pr_gate(repo_spec, pr_number, gate, tenant=tenant, card_id=card_id, actor=actor)
@@ -936,6 +967,7 @@ def _inspect_pr_gate(
     check_trunk_drift: bool = True,
     fetch: bool = False,
     remote: str = "origin",
+    merge_pinned: bool = False,
 ) -> dict[str, Any]:
     """Inspect a GitHub PR's exact HEAD, merge state, review threads, and CI checks via GraphQL.
 
@@ -952,7 +984,9 @@ def _inspect_pr_gate(
     otherwise it is ``None``. ``patch_continuity`` is computed when ``verified_head_sha``
     is supplied. ``formal_spec_gate`` is the read-only `check_formal_specs_at_commit` result at
     the head of an open PR whose checkout resolves it (else ``None``); blocking findings
-    (stale, dead-cover or unresolved required `formal_spec` hooks) are ``ci_failed`` blockers.
+    (stale, dead-cover or unresolved required `formal_spec` hooks) are ``ci_failed`` blockers. With ``merge_pinned`` (the
+    merge path) a PR head missing locally is fetched, and one that stays unresolvable while the checkout declares
+    required `formal_spec` hooks is a ``ci_failed`` blocker instead of a silent skip.
     """
     remote = validate_remote(remote)
     repo_entry = get_repo(repo_spec)
@@ -989,7 +1023,7 @@ def _inspect_pr_gate(
     trunk_drift, patch_continuity, formal_spec_gate = _local_gates(
         cwd, state_u=state_u, head_sha=head_sha, head_branch=data.get("headRefName"),
         verified_head_sha=verified_head_sha, check_trunk_drift=check_trunk_drift, fetch=fetch, true_base=true_base,
-        default_branch=default_branch, pr_number=int(pr_number), remote=remote,
+        default_branch=default_branch, pr_number=int(pr_number), remote=remote, merge_pinned=merge_pinned,
     )
 
     overlap_rebase_policy = _resolve_gate_overlap_policy(repo_entry)

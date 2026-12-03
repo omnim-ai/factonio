@@ -6,7 +6,8 @@ import json
 from pathlib import Path
 from typing import Any, Optional
 
-from .cqs import run_cqs_checks
+from .approval import HarnessApprovalError, require_harness_approved, resolve_approval_key
+from .cqs import read_only_commands, run_cqs_checks
 from .loosening import (
     audit_formal_invariants,
     detect_harness_gate_loosening,
@@ -50,9 +51,10 @@ def check_sections(info: dict[str, Any], errors: list[str], warnings: list[str])
             warnings.append(f"verify.md has no `## {section}` section")
 
 
-def check_run_doctor(root: Path, info: dict[str, Any], errors: list[str], warnings: list[str]) -> dict[str, Any]:
+def check_run_doctor(root: Path, info: dict[str, Any], errors: list[str], warnings: list[str],
+                     approval: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     cmds = info["phases"].get("doctor") or []
-    doctor = facade()._run_doctor(root, cmds)
+    doctor = facade()._run_doctor(root, cmds, approval=approval)
     if not cmds:
         warnings.append("Doctor section declares no commands")
     for r in doctor["results"]:
@@ -64,11 +66,12 @@ def check_run_doctor(root: Path, info: dict[str, Any], errors: list[str], warnin
 def check_run_hooks(root: Path, info: dict[str, Any], md_hook_errors: list[str], errors: list[str],
                      warnings: list[str], base_ref: Optional[str] = None,
                      progress_cb: Optional[ProgressCallback] = None,
-                     parallel_hooks: bool = False) -> Optional[dict[str, Any]]:
+                     parallel_hooks: bool = False,
+                     approval: Optional[dict[str, Any]] = None) -> Optional[dict[str, Any]]:
     hooks_res = None
     try:
         hooks_res = run_harness_hooks(root, hooks=info["hooks"], base_ref=base_ref, progress_cb=progress_cb,
-                                      parallel_hooks=parallel_hooks)
+                                      parallel_hooks=parallel_hooks, approval=approval)
         warnings.extend(hooks_res["warnings"])
         for name in hooks_res["failed_required"]:
             errors.append(f"Required hook {name!r} failed")
@@ -84,6 +87,8 @@ def check_manifest(root: Path, info: dict[str, Any], errors: list[str],
     manifest_errors: list[str] = []
     globs = find_dead_globs(root, None)
     if info["manifest_error"]:
+        # Blocking: a corrupt harness.json must never fall back to running verify.md's commands.
+        manifest_errors = [info["manifest_error"]]
         errors.append(info["manifest_error"])
     elif info["manifest"] is not None:
         manifest_errors = validate_manifest(info["manifest"])
@@ -97,20 +102,46 @@ def check_manifest(root: Path, info: dict[str, Any], errors: list[str],
     return manifest_errors, globs
 
 
-def check_run_cqs(root: Path, info: dict[str, Any], errors: list[str]) -> dict[str, Any]:
-    cqs = run_cqs_checks(root, feature_map=str_feature_map(info["manifest"]))
+def check_run_cqs(root: Path, info: dict[str, Any], errors: list[str],
+                  approval: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    cqs = run_cqs_checks(root, feature_map=str_feature_map(info["manifest"]), approval=approval)
     errors.extend(cqs["errors"])
     return cqs
+
+
+def check_approval(root: Path, info: dict[str, Any], runs: tuple[bool, bool, bool],
+                   approval_key: str) -> dict[str, Any]:
+    """One owner-approval verdict covering every Doctor command, hook and CQS command ``runs`` would execute."""
+    run_doctor, run_hooks, run_cqs = runs
+    try:
+        return require_harness_approved(
+            root, approval_key=approval_key, snapshot=(info["manifest"], info.get("verify_md_text")),
+            doctor_commands=(info["phases"].get("doctor") or []) if run_doctor else None,
+            hooks=info["hooks"] if run_hooks else None,
+            cqs_commands=read_only_commands(str_feature_map(info["manifest"])) if run_cqs else None,
+        )
+    except HarnessApprovalError as exc:
+        return {"approved": False, "approval_key": approval_key, "error": str(exc)}
+
+
+def execution_blocker(manifest_errors: list[str], gate: dict[str, Any]) -> Optional[str]:
+    """Why no repository command may run (checked before owner approval), or None: a malformed or corrupt
+    harness.json, or a gate loosened vs the base (a loosened gate executes zero commands)."""
+    if manifest_errors:
+        return "harness.json is malformed"
+    return "the harness gate is loosened vs the base" if gate["loosened"] else None
 
 
 def check_harness(
     repo_spec: str, *, run_doctor: bool = False, run_hooks: bool = False, base_ref: Optional[str] = None,
     run_cqs: bool = False, progress_cb: Optional[ProgressCallback] = None, parallel_hooks: bool = False,
+    approval_key: Optional[str] = None,
 ) -> dict[str, Any]:
     """Validate presence, required sections, manifest schema (v2 only), live globs, `formal_spec` staleness and
     gate loosening vs ``base_ref`` (default ``HEAD``); optionally run Doctor/hooks (concurrently with
     ``parallel_hooks``) and the CQS read-only checks. ``progress_cb`` receives `run_harness_hooks`'s best-effort
-    per-hook progress events."""
+    per-hook progress events. Execution needs the owner's approval of the live command digest for
+    ``approval_key`` (default: ``repo_spec``'s key); without it nothing runs and the check fails."""
     target = resolve_repo(repo_spec)
     root: Path = target["path"]
     gate = detect_harness_gate_loosening(root, base_ref)
@@ -129,21 +160,29 @@ def check_harness(
     doctor = None
     hooks_res = None
     cqs = None
-    if manifest_errors and (run_doctor or run_hooks or run_cqs):
-        warnings.append("Skipped Doctor commands, hooks and CQS checks: harness.json is malformed")
+    skipped = execution_blocker(manifest_errors, gate)
+    if skipped and (run_doctor or run_hooks or run_cqs):
+        warnings.append(f"Skipped Doctor commands, hooks and CQS checks: {skipped}")
         run_doctor = run_hooks = run_cqs = False
     # Unresolved sync_commits and malformed verify.md hooks are harness gaps too, but they must not mask a real
     # hook failure.
     manifest_errors = manifest_errors + md_hook_errors + formal["manifest_errors"]
+    approval = None
+    if run_doctor or run_hooks or run_cqs:
+        approval = check_approval(root, info, (run_doctor, run_hooks, run_cqs),
+                                  approval_key or resolve_approval_key(repo_spec))
+        if not approval["approved"]:
+            errors.append(approval["error"])
+            run_doctor = run_hooks = run_cqs = False
     executes = run_doctor or run_hooks or run_cqs
     pre_sha, pre_frozen = pre_execution_frozen_contract(root, gate, info["hooks"]) if executes else (None, {})
     if run_doctor:
-        doctor = check_run_doctor(root, info, errors, warnings)
+        doctor = check_run_doctor(root, info, errors, warnings, approval)
     if run_hooks:
         hooks_res = check_run_hooks(root, info, md_hook_errors, errors, warnings, base_ref, progress_cb,
-                                    parallel_hooks)
+                                    parallel_hooks, approval)
     if run_cqs:
-        cqs = check_run_cqs(root, info, errors)
+        cqs = check_run_cqs(root, info, errors, approval)
     if executes:
         formal = recheck_formal_invariants(root, info, harness_base, formal, errors, warnings)
         gate = recheck_gate(root, base_ref, gate, pre_sha, pre_frozen)
@@ -166,7 +205,7 @@ def check_harness(
         "dead_globs": globs["dead"],
         "scan_truncated": globs["scan_truncated"],
         "unverified_globs": globs["unverified"],
-        "manifest_errors": ([info["manifest_error"]] if info["manifest_error"] else []) + manifest_errors,
+        "manifest_errors": manifest_errors,
         "hooks": info["hooks"],
         "errors": errors,
         "warnings": warnings,

@@ -24,6 +24,12 @@ SHA256 = "cd" * 32
 TWO_VENDORS = ["anthropic/claude-opus-4-6", "openai/gpt-5"]
 
 
+def auto_policy_gate() -> Any:
+    """Run `factonio_merge_pr` / `factonio_publish_pr` handlers as under an explicit `auto` policy (no `ask` escalation
+    token needed), for tests that exercise the domain behind the tool; the worker-profile refusal still applies."""
+    return mock.patch("factonio.agent_tools.effective_tool_policy", return_value="auto")
+
+
 # ---------------------------------------------------------------------------
 # Fake `gh`
 # ---------------------------------------------------------------------------
@@ -321,9 +327,10 @@ class Repo:
 
 
 class PublishFixture:
-    """Bare `origin` + registered operator clone `local` with an unpublished `feat/x` branch."""
+    """Bare `origin` + registered operator clone `local` with an unpublished `feat/x` branch, locally verified against
+    ``verified_base`` (``None``: never verified)."""
 
-    def __init__(self, home: Path) -> None:
+    def __init__(self, home: Path, verified_base: Optional[str] = "main") -> None:
         self.origin = home / "origin.git"
         _git(home, "init", "-q", "--bare", "-b", "main", str(self.origin))
         seed = home / "seed"
@@ -341,6 +348,12 @@ class PublishFixture:
         from factonio.repos import add_repo
 
         add_repo("acme/sample", local_path=str(self.local), clone=False, inspect_remote=False)
+        if verified_base is not None:
+            self.verify(verified_base)
+
+    def verify(self, base: str = "main", *, branch: str = "feat/x", sha: Optional[str] = None) -> list[str]:
+        """Record a passing local verification (done Code + Behavior Check cards) for ``branch`` at ``sha``."""
+        return seed_local_verification("acme/sample", branch, sha or self.sha, base)
 
     def origin_ref(self, branch: str) -> Optional[str]:
         proc = subprocess.run(
@@ -400,6 +413,21 @@ def _complete(task_id: str, verdict: Optional[str], **meta: Any) -> None:
     metadata = dict(meta) if verdict is None else {"verdict": verdict, **meta}
     with connect_closing() as conn:
         assert kb.complete_task(conn, task_id, summary=f"verdict {verdict}", metadata=metadata), task_id
+
+
+def seed_local_verification(repo: str, branch: str, sha: str, base: str = "main", *, verdict: str = "pass",
+                            tenant: str = "t-pub") -> list[str]:
+    """Done Code Check + Behavior Check cards stamped for the unpublished ``repo@branch`` at ``sha`` (``verdict``)."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    body = f"- Repository: `{repo}`\n- Local branch target: `{branch}` (base=`{base}`, head=`{sha}`)\n"
+    with connect_closing() as conn:
+        ids = [kb.create_task(conn, title=f"[verify:{kind}] {repo}@{branch}", body=body, assignee="factonio",
+                              tenant=tenant, skills=[f"factonio:verify-{kind}"]) for kind in ("code", "behavior")]
+    for task_id in ids:
+        _complete(task_id, verdict)
+    return ids
 
 
 def _task_count() -> int:

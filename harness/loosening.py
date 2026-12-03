@@ -514,23 +514,39 @@ def visual_hook_loosening(base_hook: dict[str, Any], live_hook: dict[str, Any]) 
     return reasons
 
 
-def baseline_gates(root: Path, sha: str) -> Optional[dict[str, Any]]:
+def committed_text(root: Path, sha: str, rel: str, *, strict: bool = False) -> Optional[str]:
+    """``rel`` as committed at ``sha``, or None when it is not there. ``strict`` returns None only when
+    ``git ls-tree`` proves the path absent: a listed path (or an unreadable tree) whose ``git show`` fails (missing
+    promisor object, corrupt pack, I/O error) raises `OSError` instead of reading as absent."""
+    proc = facade()._git_ro(root, ["show", f"{sha}:{rel}"])
+    if proc.returncode == 0:
+        return str(proc.stdout)
+    if not strict:
+        return None
+    listed = facade()._git_ro(root, ["ls-tree", "-z", sha, "--", rel])
+    if listed.returncode == 0 and not listed.stdout:
+        return None
+    raise OSError(f"cannot read {rel} at {sha[:12]}: git show failed for a path the commit lists")
+
+
+def baseline_gates(root: Path, sha: str, *, strict: bool = False) -> Optional[dict[str, Any]]:
     """The effective hooks + Doctor commands committed at ``sha``, or None when no harness is committed there.
 
     Uses discovery's per-field fallback, so a committed harness.json without `hooks` (or `phases`) still
     inherits the required gates declared in the committed verify.md. The committed manifest is read raw (never
-    schema-validated), so a v1 base (`schema_version: 1`, `invariant` hooks) is compared like any other."""
-    json_proc = facade()._git_ro(root, ["show", f"{sha}:{HARNESS_DIR_NAME}/{HARNESS_JSON_NAME}"])
+    schema-validated), so a v1 base (`schema_version: 1`, `invariant` hooks) is compared like any other.
+    ``strict`` raises `OSError` for a committed harness file that cannot be read (`committed_text`)."""
+    json_text = committed_text(root, sha, f"{HARNESS_DIR_NAME}/{HARNESS_JSON_NAME}", strict=strict)
     manifest: Optional[dict[str, Any]] = None
-    if json_proc.returncode == 0:
+    if json_text is not None:
         try:
-            loaded = json.loads(json_proc.stdout)
+            loaded = json.loads(json_text)
         except ValueError:
             loaded = None
         if isinstance(loaded, dict):
             manifest = loaded
-    md_proc = facade()._git_ro(root, ["show", f"{sha}:{HARNESS_DIR_NAME}/{VERIFY_MD_NAME}"])
-    md_sections = split_sections(md_proc.stdout) if md_proc.returncode == 0 else None
+    md_text = committed_text(root, sha, f"{HARNESS_DIR_NAME}/{VERIFY_MD_NAME}", strict=strict)
+    md_sections = split_sections(md_text) if md_text is not None else None
     if manifest is None and md_sections is None:
         return None
     hooks, phases = effective_hooks_and_phases(manifest, md_sections)
@@ -539,6 +555,7 @@ def baseline_gates(root: Path, sha: str) -> Optional[dict[str, Any]]:
         "hooks": hooks,
         "doctor": list(phases.get("doctor") or []),
         "sensitivity_probes": (manifest or {}).get("sensitivity_probes"),
+        "setup_command": (manifest or {}).get("setup_command", _ABSENT),
     }
 
 
@@ -593,10 +610,24 @@ def formal_loosening(base_hook: dict[str, Any], live_hook: dict[str, Any]) -> li
     live_covers = {c.strip() for c in str_list(live_hook.get("covers"))}
     dropped = [g for g in str_list(base_hook.get("covers")) if g.strip() not in live_covers]
     reasons = ["drops covers glob(s) " + ", ".join(f"`{g}`" for g in dropped)] if dropped else []
-    if "trace_config" in base_hook and live_hook.get("trace_config") != base_hook["trace_config"]:
-        how = "removes" if "trace_config" not in live_hook else "changes"
-        reasons.append(f"{how} its committed `trace_config` ({base_hook['trace_config']!r} -> "
-                       f"{live_hook.get('trace_config')!r})")
+    for key in ("trace_config", "bounds"):
+        if key in base_hook and live_hook.get(key) != base_hook[key]:
+            how = "removes" if key not in live_hook else "changes"
+            reasons.append(f"{how} its committed `{key}` ({base_hook[key]!r} -> {live_hook.get(key)!r})")
+    return reasons + mutation_proof_loosening(base_hook.get("mutation_proof"), live_hook.get("mutation_proof"))
+
+
+def mutation_proof_loosening(base: Any, live: Any) -> list[str]:
+    """Ways a live `mutation_proof` weakens the committed one: removed, its `command` or `exit_code` changed or
+    removed, or its `verified_commit` receipt removed (re-proving at a new commit and `verified_at` are free)."""
+    if not isinstance(base, dict):
+        return []
+    if not isinstance(live, dict):
+        return ["removes its committed `mutation_proof`"]
+    reasons = [f"changes its committed `mutation_proof.{key}` ({base[key]!r} -> {live.get(key)!r})"
+               for key in ("command", "exit_code") if key in base and live.get(key) != base[key]]
+    if "verified_commit" in base and "verified_commit" not in live:
+        reasons.append("removes its committed `mutation_proof.verified_commit` receipt")
     return reasons
 
 
@@ -614,7 +645,8 @@ def code_health_loosening(base_hook: dict[str, Any], live_hook: dict[str, Any]) 
     `max_crap` / `max_clone_percent` that is removed, invalidated or raised (equal or lower is tightening)."""
     if live_hook.get("kind") != "code_health":
         return [f"changes its kind from `code_health` to {live_hook.get('kind')!r}"]
-    reasons: list[str] = []
+    reasons = [*new_threshold_overrides(base_hook, live_hook, ("max_crap", "max_clone_percent")),
+               *changed_only_narrowing(base_hook, live_hook)]
     for key, valid in (("max_crap", valid_positive_number), ("max_clone_percent", valid_percent)):
         base_v, live_v = base_hook.get(key), live_hook.get(key)
         if key not in base_hook:
@@ -624,6 +656,20 @@ def code_health_loosening(base_hook: dict[str, Any], live_hook: dict[str, Any]) 
         elif not valid(live_v) or (valid(base_v) and live_v > base_v):
             reasons.append(f"raises `{key}` from {base_v!r} to {live_v!r}")
     return reasons
+
+
+def new_threshold_overrides(base_hook: dict[str, Any], live_hook: dict[str, Any], keys: Iterable[str]) -> list[str]:
+    """Threshold ``keys`` the live hook adds to a committed hook that had none: the value reaches the committed
+    command (``FACTONIO_*``) and may override a stricter built-in default, so it cannot be proven to tighten."""
+    return [f"adds `{key}` ({live_hook[key]!r}) to a committed hook that had none (cannot prove it tightens the "
+            "committed bar)" for key in keys if key in live_hook and key not in base_hook]
+
+
+def changed_only_narrowing(base_hook: dict[str, Any], live_hook: dict[str, Any]) -> list[str]:
+    """A committed whole-repository scope (`changed_only: false`) narrowed to changed files (`true` or omitted)."""
+    if base_hook.get("changed_only") is False and live_hook.get("changed_only") is not False:
+        return ["narrows `changed_only` from false to changed files only"]
+    return []
 
 
 def gate_kind_hook_findings(result: dict[str, Any], baseline_hooks: list[Any], live_by_name: dict[str, Any],
@@ -668,12 +714,11 @@ def mutation_loosening(base_hook: dict[str, Any], live_hook: dict[str, Any]) -> 
         return [f"changes its kind from `mutation` to {live_hook.get('kind')!r}"]
     reasons = threshold_loosening(base_hook, live_hook, "min_kill_rate", valid_percent)
     reasons += threshold_loosening(base_hook, live_hook, "max_mutants", positive_int)
+    reasons += new_threshold_overrides(base_hook, live_hook, ("min_kill_rate", "max_mutants"))
     if "manifest_path" in base_hook and live_hook.get("manifest_path") != base_hook["manifest_path"]:
         reasons.append(f"changes its committed `manifest_path` from {base_hook['manifest_path']!r} to "
                        f"{live_hook.get('manifest_path')!r}")
-    if base_hook.get("changed_only") is False and live_hook.get("changed_only") is not False:
-        reasons.append("narrows `changed_only` from false to changed files only")
-    return reasons
+    return reasons + changed_only_narrowing(base_hook, live_hook)
 
 
 def gate_mutation_hook_findings(result: dict[str, Any], baseline_hooks: list[Any],
@@ -687,13 +732,67 @@ def probe_names(probes: Any) -> list[str]:
     return list(dict.fromkeys(n for n in names if n))
 
 
+def probes_by_name(probes: Any) -> dict[str, dict[str, Any]]:
+    items = probes if isinstance(probes, list) else []
+    out: dict[str, dict[str, Any]] = {}
+    for probe in items:
+        name = str(probe.get("name") or "").strip() if isinstance(probe, dict) else ""
+        if name:
+            out.setdefault(name, probe)
+    return out
+
+
 def gate_sensitivity_probe_findings(result: dict[str, Any], baseline_probes: Any, live_probes: Any,
                                      short: str) -> None:
-    live = set(probe_names(live_probes))
-    for name in probe_names(baseline_probes):
-        if name not in live:
+    """A committed sensitivity probe may not be removed, nor its `command` / `negative_command` edited (an edited
+    negative control can be made to fail for an unrelated reason, proving nothing)."""
+    live = probes_by_name(live_probes)
+    for name, probe in probes_by_name(baseline_probes).items():
+        current = live.get(name)
+        if current is None:
             result["removed_sensitivity_probes"].append(name)
             result["findings"].append(f"Gate loosening: sensitivity probe {name!r} (committed at {short}) was removed")
+            continue
+        edited = [key for key in ("command", "negative_command") if _norm_cmd(current.get(key)) != _norm_cmd(probe.get(key))]
+        if edited:
+            result["loosened_sensitivity_probes"].append(name)
+            result["findings"].extend(f"Gate loosening: sensitivity probe {name!r} edits its committed `{key}` "
+                                      f"(vs {short})" for key in edited)
+
+
+def _norm_cmd(command: Any) -> Any:
+    """A hook / probe command compared modulo surrounding whitespace of a shell string (schema normalization)."""
+    return command.strip() if isinstance(command, str) else command
+
+
+def gate_hook_command_findings(result: dict[str, Any], baseline_hooks: list[Any], live_by_name: dict[str, Any],
+                                short: str) -> None:
+    """Every committed hook command must stay byte-identical (whatever the kind): proving that an edited command
+    keeps its bar is undecidable. `visual_diff` hooks report it through `visual_hook_loosening`."""
+    for hook in baseline_hooks:
+        name = str(hook.get("name") or "").strip() if isinstance(hook, dict) else ""
+        current = live_by_name.get(name)
+        if not name or current is None or hook.get("kind") == "visual_diff" or name in result["loosened_hook_commands"]:
+            continue
+        if _norm_cmd(current.get("command")) != _norm_cmd(hook.get("command")):
+            result["loosened_hook_commands"].append(name)
+            result["findings"].append(f"Gate loosening: hook {name!r} edits its committed command (vs {short}); a "
+                                      "committed hook command must stay byte-identical")
+
+
+_ABSENT: Any = object()
+
+
+def gate_setup_command_findings(result: dict[str, Any], baseline: dict[str, Any], live_manifest: Any,
+                                 short: str) -> None:
+    """The opt-in Mechanical Verification ``setup_command`` runs before every gate, so adding, editing or removing it is flagged."""
+    base_cmd = baseline.get("setup_command", _ABSENT)
+    live_cmd = live_manifest.get("setup_command", _ABSENT) if isinstance(live_manifest, dict) else _ABSENT
+    if base_cmd == live_cmd or (base_cmd is _ABSENT and live_cmd is _ABSENT):
+        return
+    how = "adds" if base_cmd is _ABSENT else ("removes" if live_cmd is _ABSENT else "edits")
+    result["changed_setup_command"].append("setup_command")
+    result["findings"].append(f"Gate loosening: harness.json {how} the committed `setup_command` (vs {short})")
 
 
 def detect_harness_gate_loosening(repo_path: str | Path, base_ref: Optional[str] = None) -> dict[str, Any]:
@@ -702,7 +801,9 @@ def detect_harness_gate_loosening(repo_path: str | Path, base_ref: Optional[str]
     unfrozen, committed `formal_spec` hooks whose kind changes or `covers` shrink, committed `code_health` hooks whose
     kind changes or whose `max_crap` / `max_clone_percent` is raised or removed, committed `mutation` hooks whose
     kind, `manifest_path` or `changed_only: false` scope changes or whose `min_kill_rate` / `max_mutants` is lowered
-    or removed, removed committed `sensitivity_probes`, and frozen
+    or removed, newly added `code_health` / `mutation` threshold overrides, committed `formal_spec` `bounds` /
+    `mutation_proof` edits, any edited committed hook command, an added / edited / removed `setup_command`, removed
+    or edited committed `sensitivity_probes`, an unreadable or corrupt live harness, and frozen
     baseline files modified since ``base_ref`` (default ``HEAD``: working-tree edits only), comparing the live
     `.factonio/` with the harness committed at ``base_ref``. A committed schema v1 base (`invariant` hooks) is
     read as-is, so migrating it to v2 kinds is no loosening while dropped or downgraded gates still are."""
@@ -723,41 +824,51 @@ def detect_harness_gate_loosening(repo_path: str | Path, base_ref: Optional[str]
     result["base_commit"] = sha
     baseline = baseline_gates(root, sha)
     live = discover_harness(root)
-    live_hooks, live_doctor = live["hooks"], list(live["phases"].get("doctor") or [])
+    live_hooks = live["hooks"]
+    broken = bool(live.get("unreadable") or live.get("manifest_error"))
     if baseline is None:
         result["reason"] = f"no {HARNESS_DIR_NAME}/ harness committed at {sha[:12]}"
         # A first, not-yet-committed harness has no committed gates to compare, but its frozen baselines that
-        # already exist at ``sha`` are still protected (`baseline_source: live`), and an unreadable one fails closed.
-        if not live.get("unreadable") and not any(frozen_baseline_globs(h) for h in live_hooks
-                                                  if isinstance(h, dict) and str(h.get("name") or "").strip()):
+        # already exist at ``sha`` are still protected (`baseline_source: live`), and an unreadable or corrupt one
+        # fails closed.
+        if not broken and not any(frozen_baseline_globs(h) for h in live_hooks
+                                  if isinstance(h, dict) and str(h.get("name") or "").strip()):
             return result
         baseline = {"source": "live", "hooks": [], "doctor": [], "sensitivity_probes": None}
     result["checked"] = True
     result["baseline_source"] = baseline["source"]
-    if live.get("unreadable"):
+    if broken:
         result["findings"].append(f"Gate loosening: {live.get('manifest_error') or UNREADABLE_HARNESS_ERROR}")
-
-    live_by_name = {str(h.get("name") or "").strip(): h for h in live_hooks}
-    short = sha[:12]
-    gate_required_hook_findings(result, baseline["hooks"], live_by_name, short)
-    gate_doctor_findings(result, baseline["doctor"], live_doctor, short)
-    frozen: dict[str, list[str]] = {}
-    gate_visual_hook_findings(result, baseline["hooks"], live_by_name, short)
-    gate_formal_hook_findings(result, baseline["hooks"], live_by_name, short)
-    gate_code_health_hook_findings(result, baseline["hooks"], live_by_name, short)
-    gate_mutation_hook_findings(result, baseline["hooks"], live_by_name, short)
-    gate_sensitivity_probe_findings(result, baseline["sensitivity_probes"],
-                                     (live["manifest"] or {}).get("sensitivity_probes"), short)
+    committed_gate_findings(result, baseline, live, sha[:12])
     # A live hook may freeze more files than the committed one (or be new): its existing baselines count too.
     frozen = collect_frozen_globs(baseline["hooks"], live_hooks)
     result["visual_baseline_changes"] = frozen_baseline_changes(root, frozen, sha)
     for change in result["visual_baseline_changes"]:
         files = ", ".join(change["changed_files"][:5])
         result["findings"].append(
-            f"Gate loosening: frozen baseline of visual_diff hook {change['name']!r} was modified since {short}: {files}"
+            f"Gate loosening: frozen baseline of visual_diff hook {change['name']!r} was modified since {sha[:12]}: "
+            f"{files}"
         )
     result["loosened"] = bool(result["findings"])
     return result
+
+
+def committed_gate_findings(result: dict[str, Any], baseline: dict[str, Any], live: dict[str, Any],
+                             short: str) -> None:
+    """Every way the live harness weakens the ``baseline`` gates committed at ``short`` (recorded in ``result``)."""
+    live_by_name = {str(h.get("name") or "").strip(): h for h in live["hooks"]}
+    hooks = baseline["hooks"]
+    gate_required_hook_findings(result, hooks, live_by_name, short)
+    gate_doctor_findings(result, baseline["doctor"], list(live["phases"].get("doctor") or []), short)
+    gate_hook_command_findings(result, hooks, live_by_name, short)
+    gate_visual_hook_findings(result, hooks, live_by_name, short)
+    gate_formal_hook_findings(result, hooks, live_by_name, short)
+    gate_code_health_hook_findings(result, hooks, live_by_name, short)
+    gate_mutation_hook_findings(result, hooks, live_by_name, short)
+    gate_sensitivity_probe_findings(result, baseline["sensitivity_probes"],
+                                     (live["manifest"] or {}).get("sensitivity_probes"), short)
+    if baseline["source"] != "live":
+        gate_setup_command_findings(result, baseline, live["manifest"], short)
 
 
 def collect_frozen_globs(committed_hooks: Iterable[Any], live_hooks: Iterable[Any]) -> dict[str, list[str]]:
@@ -855,7 +966,8 @@ def noncanonical_kind_findings(hooks: list[Any], head: str) -> list[str]:
 def check_formal_specs_at_commit(repo_path: str | Path, commit_ref: str) -> dict[str, Any]:
     """Strictly read-only: whether the required `formal_spec` hooks committed at ``commit_ref`` are in sync with
     that commit (live `covers`, resolvable `sync_commit`, no covered file changed in `sync_commit..commit`).
-    Reads only git objects (`_git_ro`), never the working tree or index; ``ValueError`` when the commit is unknown."""
+    Reads only git objects (`_git_ro`), never the working tree or index; ``ValueError`` when the commit is unknown,
+    `OSError` when a committed `.factonio/` file cannot be read (never mistaken for an absent harness)."""
     root = Path(repo_path).expanduser()
     ref = validate_ref(commit_ref)
     if not is_git_repo_path(root):
@@ -866,7 +978,7 @@ def check_formal_specs_at_commit(repo_path: str | Path, commit_ref: str) -> dict
     out: dict[str, Any] = {"checked": True, "ok": True, "blocking": False, "head_sha": head, "formal_specs": [],
                            "stale_formal_specs": [], "dead_cover_globs": [], "unresolved_sync_commits": [],
                            "findings": []}
-    committed = baseline_gates(root, head) or {"hooks": []}
+    committed = baseline_gates(root, head, strict=True) or {"hooks": []}
     out["findings"].extend(noncanonical_kind_findings(committed["hooks"], head))
     required = [h for h in committed["hooks"]
                 if isinstance(h, dict) and h.get("kind") == "formal_spec" and h.get("optional") is not True]

@@ -313,7 +313,7 @@
         "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_watchdog_metrics_api tests.test_orchestrator_and_repos tests.test_metrics_history tests.test_dashboard_identity_and_settings tests.test_unified_trail_recording -v'"
       ],
       "scenarios": [
-        "All `/api/plugins/factonio/*` read routes stay read-only and barrier-scrubbed; write routes (`PATCH /repos/{slug}`, `POST /publish-pr`, `POST /workstreams/{tenant}/archive`, `POST /trail/decisions`) validate inputs fail-closed.",
+        "All `/api/plugins/factonio/*` read routes stay read-only and barrier-scrubbed; write routes (`PATCH /repos/{slug}`, `POST /publish-pr`, `POST /merge-pr`, `POST /workstreams/{tenant}/archive`, `POST /trail/decisions`) validate inputs fail-closed.",
         "`GET /repos` resolves `max_fix_rounds` via `max_retries` > `max_fix_rounds` > `default_max_retries` > `default_max_fix_rounds` > 3 (`null` when invalid or `config.yaml` is corrupt); `POST /trail/decisions` accepts the exact phase `build`, stored as `implement` (tests.test_watchdog_metrics_api)"
       ]
     },
@@ -461,12 +461,12 @@
       "covers": [
         "verification.py"
       ],
-      "sync_commit": "af34be78ef9a3861dadf30eacd82cdf8ae4be82c",
+      "sync_commit": "6620eb69aee861eb6e7dee9d4c54be6634e4c6f0",
       "bounds": "<= 4 lanes over vendors openai/anthropic/google/unknown; lanes are complete (done + pass/reject/inconclusive) or pending (running, no verdict) and may resolve; quint run --backend typescript --max-samples 500 --max-steps 8 --seed 42",
       "mutation_proof": {
         "command": "python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --spec .factonio/formal/panel_consensus_broken.qnt --module panel_consensus_broken --json",
-        "verified_commit": "af34be78ef9a3861dadf30eacd82cdf8ae4be82c",
-        "verified_at": "2026-12-02T16:09:47Z",
+        "verified_commit": "6620eb69aee861eb6e7dee9d4c54be6634e4c6f0",
+        "verified_at": "2026-12-03T08:00:27Z",
         "exit_code": 1
       },
       "trace_config": ".factonio/formal/panel_consensus_trace.json"
@@ -481,12 +481,12 @@
       "covers": [
         "formal_verification.py"
       ],
-      "sync_commit": "af34be78ef9a3861dadf30eacd82cdf8ae4be82c",
+      "sync_commit": "2d920fdcd011a523b433ab6c49ddbb5ec263bfe9",
       "bounds": "<= 4 hooks (architecture/property_test/mutation/formal_spec/static_check; pass/fail/missing/duplicate); rigor standard/high/bogus; files none/pure_core/uncovered/high_risk; Mechanical Checks not_run/not_clean/subflag_bad/passed; holdouts unclassified/has_holdouts/none; quint run --backend typescript --max-samples 500 --max-steps 12 --seed 42",
       "mutation_proof": {
         "command": "python3 tools/formal_trace_check.py --config .factonio/formal/fast_path_trace.json --spec .factonio/formal/fast_path_broken.qnt --module fast_path_broken --json",
-        "verified_commit": "af34be78ef9a3861dadf30eacd82cdf8ae4be82c",
-        "verified_at": "2026-12-02T16:09:47Z",
+        "verified_commit": "2d920fdcd011a523b433ab6c49ddbb5ec263bfe9",
+        "verified_at": "2026-12-03T07:44:03Z",
         "exit_code": 1
       },
       "trace_config": ".factonio/formal/fast_path_trace.json"
@@ -583,8 +583,8 @@
       "negative_command": "python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --skip-model-check --trace .factonio/formal/panel_consensus_invalid_trace.jsonl --json",
       "timeout": 300,
       "description": "The Quint trace replay passes on 5 real verification.aggregate_panel_verdicts traces and rejects a forged single-vendor pass trace (read-only, temp dir only).",
-      "verified_commit": "af34be78ef9a3861dadf30eacd82cdf8ae4be82c",
-      "verified_at": "2026-12-02T16:09:47Z",
+      "verified_commit": "6620eb69aee861eb6e7dee9d4c54be6634e4c6f0",
+      "verified_at": "2026-12-03T08:00:27Z",
       "exit_code": 1
     },
     {
@@ -593,8 +593,8 @@
       "negative_command": "python3 tools/formal_trace_check.py --config .factonio/formal/fast_path_trace.json --skip-model-check --trace .factonio/formal/fast_path_invalid_trace.jsonl --json",
       "timeout": 300,
       "description": "The Quint trace replay passes on 5 real formal_verification.evaluate_verification_fast_path traces and rejects a forged trace claiming fast_path / Exploratory Checks skipped with subflag_bad Mechanical Checks (read-only, temp dir only).",
-      "verified_commit": "af34be78ef9a3861dadf30eacd82cdf8ae4be82c",
-      "verified_at": "2026-12-02T16:09:47Z",
+      "verified_commit": "2d920fdcd011a523b433ab6c49ddbb5ec263bfe9",
+      "verified_at": "2026-12-03T07:44:03Z",
       "exit_code": 1
     },
     {
@@ -627,6 +627,7 @@
       "GET /models",
       "GET /repos",
       "GET /repos/{slug}",
+      "GET /repos/{slug}/harness/approval",
       "GET /status",
       "GET /trail",
       "GET /trail/audit",
@@ -634,8 +635,10 @@
       "GET /workstreams/{tenant}/report",
       "PATCH /repos/{slug}",
       "POST /arenas/evaluate",
+      "POST /merge-pr",
       "POST /panels/evaluate",
       "POST /publish-pr",
+      "POST /repos/{slug}/harness/approve",
       "POST /repos/{slug}/harness/audit",
       "POST /trail/decisions",
       "POST /workstreams/{tenant}/archive"
@@ -651,6 +654,7 @@
       "init",
       "issues",
       "list",
+      "merge-pr",
       "metrics",
       "models",
       "panel",

@@ -1,6 +1,6 @@
 name: factonio
 label: Factonio
-version: 0.4.0
+version: 0.4.1
 manifest_version: 2
 description: >
   Pure-Hermes, phase-based software factory plugin for any GitHub Repository.
@@ -40,6 +40,8 @@ provides_hooks:
   - kanban_task_blocked
   - kanban_task_completed
   - on_kanban_worker_exited
+  - pre_tool_call
+  - post_approval_response
 config_schema:
   repos_root:
     type: str

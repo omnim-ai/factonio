@@ -18,6 +18,7 @@ from typing import Any, Iterator
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._repo_fixtures import auto_policy_gate
 
 if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
@@ -154,6 +155,9 @@ class _Base(unittest.TestCase):
 
         self.checkout = _git_repo(self.home / "dev" / "sample")
         add_repo(REPO, local_path=str(self.checkout), clone=False, inspect_remote=False)
+        # The fake PR heads are absent from this real checkout, which a pinned merge refuses; trail parity is the
+        # subject here, so the formal_spec gate (pinned in tests/test_pr_gate_and_git.py) is stubbed.
+        stack.enter_context(mock.patch("factonio.repos.pr_gate._local_formal_spec_gate", return_value=None))
 
     def assert_audit_has_no_gate_loosening(self) -> None:
         from factonio import trail
@@ -238,7 +242,7 @@ class TestMergeParity(_Base):
     def test_merge_records_exactly_one_merge_row_and_no_gate_row(self):
         from factonio.repos import merge_pr
 
-        with mock.patch("factonio.repos._run_gh", FakeGh()):
+        with mock.patch("factonio.repos._run_gh", FakeGh()), auto_policy_gate():
             res = merge_pr(REPO, 21, expected_head_sha=SHA_A, tenant=TENANT, card_id="t_m", actor="orchestrator")
             tool = _tool("factonio_merge_pr")({"repo": REPO, "pr_number": 21, "expected_head_sha": SHA_A, "tenant": TENANT})
         self.assertTrue(res["merged"] and tool["merged"])
@@ -307,8 +311,9 @@ class TestHarnessAuditParity(_Base):
         self.assertEqual(len(_rows("harness_audit")), 1)
         code, out = _cli("--json", "harness", "audit", REPO)
         self.assertEqual(len(_rows("harness_audit")), 2)
+        audit_tool = _tool("factonio_bootstrap_verify")  # registered outside the worker run (owner-only there)
         with mock.patch.dict(os.environ, {"HERMES_TENANT": TENANT, "HERMES_KANBAN_TASK": "t_w"}):
-            tool = _tool("factonio_bootstrap_verify")({"action": "audit", "repo": REPO})
+            tool = audit_tool({"action": "audit", "repo": REPO})
         self.assertEqual(len(_rows("harness_audit")), 3)
         r = _api_client().post("/api/plugins/factonio/repos/acme-sample/harness/audit", json={})
         self.assertEqual(r.status_code, 200, r.text)
@@ -349,6 +354,7 @@ def _seed_board(db_path: Path, cards: list[tuple[str, str, str, int, dict[str, A
     with connect_closing(db_path=db_path) as conn:
         for card_id, title, tenant, created, meta in cards:
             skill = "factonio:implement" if title.startswith("[implement]") else "factonio:verify-diff"
+            skill = "factonio:verify-blackbox" if title.startswith("[verify:blackbox]") else skill
             conn.execute(
                 "INSERT INTO tasks (id, title, assignee, status, tenant, skills, created_at) VALUES (?, ?, 'factonio', 'done', ?, ?, ?)",
                 (card_id, title, tenant, json.dumps([skill]), created),
@@ -358,6 +364,57 @@ def _seed_board(db_path: Path, cards: list[tuple[str, str, str, int, dict[str, A
                 "VALUES (?, 'factonio', 'completed', ?, ?, 'completed', ?)",
                 (card_id, created, created + 1, json.dumps(meta)),
             )
+
+
+class TestUpdateRepoTrail(_Base):
+    """Every successful `update_repo` (domain, CLI, Agent Tool, Dashboard) appends one immutable row naming its actor."""
+
+    URL = "/api/plugins/factonio/repos/acme-sample"
+
+    def test_each_surface_records_one_row_with_its_actor_and_field_names_only(self):
+        from factonio.repos import update_repo
+
+        update_repo(REPO, merge_policy="auto", max_fix_rounds=4)
+        code, _ = _cli("--json", "update", REPO, "--merge-policy", "ask")
+        self.assertEqual(code, 0)
+        self.assertEqual(_tool("factonio_update_repo")({"repo": REPO, "design_provider": "off"})["updated_fields"],
+                         ["design_provider"])
+        r = _api_client().patch(self.URL, json={"confirmed": True, "generated_rebuild_command": ["make", "secret-gen"]})
+        self.assertEqual(r.status_code, 200, r.text)
+        rows = _rows("update_repo")
+        self.assertEqual([(row["actor"], row["evidence"]) for row in rows], [
+            ("orchestrator", {"updated_fields": ["max_fix_rounds", "merge_policy"], "repo": REPO}),
+            ("cli", {"updated_fields": ["merge_policy"], "repo": REPO}),
+            ("orchestrator", {"updated_fields": ["design_provider"], "repo": REPO}),
+            ("human", {"updated_fields": ["generated_rebuild_command"], "repo": REPO}),
+        ])
+        for row in rows:
+            self.assertEqual((row["phase"], row["result"], row["repo_slug"], row["tenant"]), ("gate", "updated", "acme-sample", ""))
+        self.assertEqual(rows[0]["why"], "Updated repository settings: max_fix_rounds, merge_policy")
+        self.assertNotIn("secret-gen", json.dumps(rows))
+        self.assert_audit_has_no_gate_loosening()
+
+    def test_refused_unconfirmed_and_failed_updates_write_no_row(self):
+        from factonio.repos import RepoNotFoundError, update_repo
+
+        client = _api_client()
+        before = (self.home / "plugin-data" / "factonio" / "repos.json").read_bytes()
+        for body in ({"merge_policy": "ask"}, {"confirmed": False, "merge_policy": "ask"}, {"confirmed": "true", "merge_policy": "ask"},
+                     {"confirmed": 1, "merge_policy": "ask"}, {"confirmed": None, "merge_policy": "ask"}, {"confirmed": True},
+                     {"confirmed": True, "merge_policy": "always"}, {"confirmed": True, "actor": "cli", "merge_policy": "ask"},
+                     {"confirmed": True, "repo": "evil/x"}, ["confirmed"]):
+            with self.subTest(body=body):
+                self.assertEqual(client.patch(self.URL, json=body).status_code, 422)
+        self.assertEqual(client.patch("/api/plugins/factonio/repos/nope", json={"confirmed": True, "merge_policy": "ask"}).status_code, 404)
+        with self.assertRaises(ValueError):
+            update_repo(REPO, merge_policy="always")
+        with self.assertRaises(RepoNotFoundError):
+            update_repo("nope/missing", merge_policy="ask")
+        with self.assertRaises(ValueError):
+            update_repo(REPO)
+        self.assertNotEqual(_cli("--json", "update", REPO, "--max-fix-rounds", "0")[0], 0)
+        self.assertEqual((self.home / "plugin-data" / "factonio" / "repos.json").read_bytes(), before)
+        self.assertEqual(_rows("update_repo"), [])
 
 
 class TestMergeTenantInference(_Base):
@@ -383,6 +440,7 @@ class TestMergeTenantInference(_Base):
         _seed_board(self._board(), [
             ("t_imp69", "[implement] sample feature", self.WS, 100, self.PR21),
             ("t_vd69", "[verify:diff] acme/sample#21", self.WS, 200, {"verdict": "pass"}),
+            ("t_vb69", "[verify:blackbox] acme/sample#21", self.WS, 250, {"verdict": "pass"}),
             ("t_other", "[implement] other PR", "acme-sample-other", 300, {"repo": REPO, "pr_number": 99}),
         ])
         for blank in (None, "", "   "):

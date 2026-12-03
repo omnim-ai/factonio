@@ -19,7 +19,7 @@ from ..formal_verification import (
 from ..git_cli import run_git
 from ..harness import DEFAULT_HOOK_TIMEOUT, normalize_setup_receipt, run_mechanical_verify_local
 from ..trail import LiveCheckTracker, find_mechanical_verify_receipt, log_decision, scrub_public
-from ..validators import is_full_sha, require_clean_str, stamp_token, validate_branch_field
+from ..validators import is_full_sha, require_clean_str, stamp_token, validate_branch_field, validate_tenant_slug
 from ..vocabulary import MECHANICAL_VERIFY_DECISION
 from .common import facade, mapping_or_empty, optional_unit, unit_field
 from .verify_cards import resolve_verify_target, verification_mode, verify_task_ids
@@ -325,6 +325,7 @@ def run_mechanical_verify(
     timings) is published for `GET /cards` and always removed in a ``finally``; the receipt records the overall,
     CI pre-gate, Mechanical Checks, formal and per-hook wall ``duration_s`` (plus hook ``timeout_s``).
     """
+    validate_tenant_slug(tenant)
     clean_unit = optional_unit(unit)
     repo = facade().get_repo(repo_spec)
     if repo is None:
@@ -477,13 +478,15 @@ def mv_summary(gate: Mapping[str, Any]) -> dict[str, Any]:
 
 def mv_spawn_inputs(gate: dict[str, Any], fast_path: Optional[Mapping[str, Any]], rigor: str
                      ) -> tuple[Optional[dict[str, Any]], Optional[Mapping[str, Any]]]:
-    """``(mode, mechanical_checks_evidence)``: the caller's ``fast_path`` wins (backward compatible); otherwise the earned
-    fast path derived from the passing pinned receipt."""
-    if fast_path is not None:
+    """``(mode, mechanical_checks_evidence)``. A real Mechanical Verification receipt is authoritative: the mode and
+    Mechanical Checks evidence come only from it (a caller's ``fast_path`` can never override it). Without a receipt
+    the caller's ``fast_path`` still applies (backward compatible)."""
+    receipt = gate.get("receipt")
+    if fast_path is not None and not receipt:
         return verification_mode(fast_path, rigor), fast_path
     mode = gate.get("verification_mode")
-    receipt = gate.get("receipt") or {}
-    return mode, ({"mechanical_checks_result": receipt.get("mechanical_checks")} if mode is not None else None)
+    local = mapping_or_empty(receipt).get("mechanical_checks")
+    return mode, ({"mechanical_checks_result": local} if mode is not None else None)
 
 
 def mv_spawned(res: dict[str, Any], gate: dict[str, Any]) -> dict[str, Any]:

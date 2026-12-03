@@ -122,20 +122,20 @@ def _sync_checked_out_branch(repo_path: Path, branch: str) -> tuple[bool, str]:
         return False, "skipped: " + git_err(status, "status")
     if status.stdout.strip():
         return False, f"skipped: working tree on '{branch}' is dirty"
-    fetch = _facade._run_git(["fetch", "origin", branch], cwd=repo_path, timeout=120)
+    fetch = _facade._run_git(["fetch", "--", "origin", branch], cwd=repo_path, timeout=120)
     if fetch.returncode != 0:
         return False, "skipped: " + git_err(fetch, "fetch")
-    ff = _facade._run_git(["merge", "--ff-only", f"origin/{branch}"], cwd=repo_path, timeout=60)
+    ff = _facade._run_git(["merge", "--ff-only", "--end-of-options", f"origin/{branch}"], cwd=repo_path, timeout=60)
     if ff.returncode != 0:
         return False, "skipped: " + git_err(ff, "merge --ff-only")
     return True, f"fast-forwarded checked-out '{branch}' to origin/{branch}"
 
 
 def _sync_via_refspec(repo_path: Path, branch: str, current: str) -> tuple[bool, str]:
-    fetch = _facade._run_git(["fetch", "origin", branch], cwd=repo_path, timeout=120)
+    fetch = _facade._run_git(["fetch", "--", "origin", branch], cwd=repo_path, timeout=120)
     if fetch.returncode != 0:
         return False, "skipped: " + git_err(fetch, "fetch")
-    upd = _facade._run_git(["fetch", "origin", f"{branch}:{branch}"], cwd=repo_path, timeout=120)
+    upd = _facade._run_git(["fetch", "--", "origin", f"{branch}:{branch}"], cwd=repo_path, timeout=120)
     if upd.returncode != 0:
         return False, "skipped: " + git_err(upd, "fetch (fast-forward refspec)")
     return True, f"fast-forwarded local '{branch}' to origin/{branch} (checkout on '{current}' untouched)"
@@ -194,7 +194,7 @@ def compute_patch_id(repo_path: str | Path, rev: str, *, base_ref: Optional[str]
 
 
 def _resolve_commit(cwd: Path, rev: str) -> str:
-    proc = _facade._run_git(["rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"], cwd=cwd)
+    proc = _facade._run_git(["rev-parse", "--verify", "--quiet", "--end-of-options", f"{rev}^{{commit}}"], cwd=cwd)
     if proc.returncode != 0 or not proc.stdout.strip():
         raise RuntimeError(f"git rev-parse: unknown commit {rev!r}")
     return proc.stdout.strip()
@@ -405,7 +405,7 @@ def _collect_drift_inputs(
     cwd: Path, trunk_ref: str, head_ref: str, remote: str, branch: str, fetch: bool
 ) -> tuple[str, int, set[bytes], set[bytes]]:
     if fetch:
-        proc = _facade._run_git(["fetch", remote, branch], cwd=cwd, timeout=120)
+        proc = _facade._run_git(["fetch", "--", remote, branch], cwd=cwd, timeout=120)
         if proc.returncode != 0:
             raise RuntimeError(git_err(proc, "fetch"))
     proc = _facade._run_git(["merge-base", trunk_ref, head_ref], cwd=cwd)
@@ -482,13 +482,13 @@ def assess_trunk_drift(
 
 
 def verify_commit(cwd: Path, rev: str) -> Optional[str]:
-    proc = _facade._run_git(["rev-parse", "--verify", "--quiet", f"{rev}^{{commit}}"], cwd=cwd)
+    proc = _facade._run_git(["rev-parse", "--verify", "--quiet", "--end-of-options", f"{rev}^{{commit}}"], cwd=cwd)
     sha = proc.stdout.strip() if proc.returncode == 0 else ""
     return sha or None
 
 
 def fetch_refspec(cwd: Path, remote: str, refspec: str) -> bool:
-    return _facade._run_git(["fetch", "--no-tags", remote, refspec], cwd=cwd, timeout=120).returncode == 0
+    return _facade._run_git(["fetch", "--no-tags", "--", remote, refspec], cwd=cwd, timeout=120).returncode == 0
 
 
 def fetch_branch(cwd: Path, remote: str, branch: str) -> bool:
@@ -538,7 +538,7 @@ def seed_stacked_branch(
         for ref in (f"refs/heads/{base}", f"refs/remotes/{remote}/{base}"):
             sha = verify_commit(cwd, ref)
             if sha:
-                made = _facade._run_git(["branch", "--no-track", branch, sha], cwd=cwd)
+                made = _facade._run_git(["branch", "--no-track", "--", branch, sha], cwd=cwd)
                 if made.returncode != 0:
                     return {**out, "reason": git_err(made, "branch")}
                 return {**out, "ok": True, "seeded": True, "base_commit": sha, "base_ref": ref}

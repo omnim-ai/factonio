@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import logging
-import os
 from pathlib import Path
 from typing import Any
 
 from .commands import register_cli
-from .config import AUX_TASK_SPECS, PLUGIN_ID, WORKER_PROFILE
-from .agent_tools import register_tools
+from .config import AUX_TASK_SPECS, PLUGIN_ID, is_worker_profile
+from .agent_tools import make_pre_tool_call_hook, post_approval_response, register_tools
 from .arena import add_evaluate_listener, add_spawn_listener
+from .summaries import set_plugin_llm
 from .summary_hooks import (
     on_arena_evaluated,
     on_arena_spawned,
@@ -40,9 +40,9 @@ ORCHESTRATOR_PROMPT_SECTION = """## Factonio Software Factory
 Factonio delivers changes into registered GitHub Repositories through Phases: Define, optional Design (Claude Design or pure-Hermes), Build, and isolated Verify on the headless `factonio` worker profile.
 
 - For Repository work through Factonio, load `factonio:orchestrator` via `skill_view(name="factonio:orchestrator")` for the full workflow.
-- Register a Repository with `factonio_add_repo` (or `hermes factonio add owner/repo`). Change its merge_policy, publish_policy, max_fix_rounds (Retry limit), default_branch, design_provider, design_approval, default_rigor, or gate_verify_on_ci with `factonio_update_repo` (or `hermes factonio update <repo>`); pass `inherit` to clear design overrides.
+- Register a Repository with `factonio_add_repo` (or `hermes factonio add owner/repo`); change its merge_method, max_fix_rounds (Retry limit), default_branch or design_provider with `factonio_update_repo`. Policy fields (merge_policy, publish_policy, default_rigor, ...) are owner-only: `hermes factonio update <repo>` or the Dashboard.
 - Start a Workstream with `factonio_start`, spawn Design with `factonio_spawn_design` for UI work (or on request), fan out parallel Build Units in Worktrees with `factonio_spawn_implement`, and always Verify with `factonio_spawn_verify`: zero-LLM Mechanical Verification (Harness, Formal Check, CI pre-gate per `gate_verify_on_ci` `auto|always|never`) fails fast before AI Verification: parallel Code Check and Behavior Check (mutually exclusive inputs) that never repeat its checks.
-- Merge Gate: before calling a PR ready or merging, check live HEAD and CI via `factonio_pr_gate`. Auto-merge with `factonio_merge_pr` only when CI and both Verdicts pass (unless `merge_policy: ask`).
+- Merge Gate: before calling a PR ready or merging, check live HEAD and CI via `factonio_pr_gate`. Merge with `factonio_merge_pr` only when CI and both Verdicts pass; `merge_policy: ask` needs a one-shot human approval of that exact PR and SHA (or the owner's `hermes factonio merge-pr`).
 - With `publish_policy: ask`, Build is local-only (no push/PR): Verify the local branch with `factonio_spawn_verify(branch=..., head_sha=...)`, then publish with `factonio_publish_pr` only after explicit human approval.
 - Stack a Unit on an unmerged parent PR with `factonio_spawn_implement(base_branch=..., stack_parent_pr=...)`; after the parent merges, run `factonio_restack_pr` and re-Verify only when it reports `reverify_required`.
 - For risky PRs, `factonio_spawn_verify(rigor="high")` (or `default_rigor: high`) fans out a multi-vendor Verification Panel; merge only when `factonio_evaluate_panel` returns `consensus: pass`.
@@ -189,14 +189,7 @@ def _register_prompt_section(ctx: Any) -> None:
     """Slim orchestrator prompt section (only on interactive/non-worker sessions)."""
 
     def _prompt_section(session_info: Any) -> str:
-        if os.environ.get("HERMES_KANBAN_TASK"):
-            return ""
-        try:
-            if ctx.profile_name() == WORKER_PROFILE:
-                return ""
-        except Exception:
-            pass
-        return ORCHESTRATOR_PROMPT_SECTION
+        return "" if is_worker_profile(ctx) else ORCHESTRATOR_PROMPT_SECTION
 
     ctx.register_system_prompt_section(
         f"{PLUGIN_ID}-routing",
@@ -249,11 +242,15 @@ def _register_blueprints(ctx: Any) -> None:
 
 
 def register(ctx: Any) -> None:
-    """Register Factonio's auxiliary model slots, skills, tools, CLI, watchdog, summary hooks, and blueprints."""
+    """Register Factonio's auxiliary model slots, skills, tools, merge/publish policy gate, CLI, watchdog, summary hooks,
+    and blueprints."""
     _register_auxiliary_tasks(ctx)
+    set_plugin_llm(getattr(ctx, "llm", None))
     _register_skills(ctx)
     _register_prompt_section(ctx)
     register_tools(ctx)
+    ctx.register_hook("pre_tool_call", make_pre_tool_call_hook(ctx))
+    ctx.register_hook("post_approval_response", post_approval_response)
     register_cli(ctx, PLUGIN_DIR)
     _register_watchdog(ctx)
     _register_summary_hooks(ctx)

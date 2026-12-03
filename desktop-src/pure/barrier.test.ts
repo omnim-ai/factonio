@@ -3,8 +3,8 @@ import fc from 'fast-check'
 import type { Card, PrRef } from '../types/domain'
 import {
   ANSI_RE, FULL_SHA_RE, GH_PR_URL, GH_SLUG, HEX_SHA, WITHHELD, arrayOr, barrierStr, cardText, domSafe, domToken, fieldOf,
-  formatReplyPrompt, isPlainRecord, mentionsHoldout, needsInput, recordOr, safeBasename, safeEvidence, safePrUrl, stripHoldout, stripTag,
-  withCanonicalKey,
+  formatReplyPrompt, isPlainRecord, mentionsHoldout, needsInput, recordOr, safeBasename, safeEvidence, safeHttpsUrl, safePrUrl,
+  stripHoldout, stripTag, withCanonicalKey,
 } from './barrier'
 
 // Deterministic: every property runs with a fixed seed.
@@ -75,7 +75,7 @@ describe('ANSI_RE', () => {
 describe('mentionsHoldout', () => {
   test('plain, case-insensitive spellings', () => {
     for (const s of ['holdout', 'HOLDOUT', 'HoLdOuT', 'x holdout/y', 'holdouts', 'see_holdout_1']) expect(mentionsHoldout(s)).toBe(true)
-    for (const s of ['', ' ', 'hold out', 'hold-out', 'holdou', 'oldout', 'hodlout', 'h0ldout']) expect(mentionsHoldout(s)).toBe(false)
+    for (const s of ['', ' ', 'hold out', 'holdou', 'oldout', 'hodlout', 'h0ldout']) expect(mentionsHoldout(s)).toBe(false)
   })
   test('fullwidth and compatibility forms fold via NFKC', () => {
     expect(mentionsHoldout('ｈｏｌｄｏｕｔ')).toBe(true)
@@ -99,6 +99,35 @@ describe('mentionsHoldout', () => {
     expect(mentionsHoldout('hold\x1b[?25lout')).toBe(true)
     expect(mentionsHoldout('hold\x1bout')).toBe(true)
     expect(mentionsHoldout('ｈｏｌｄ\x1b[31m\u200bｏｕｔ')).toBe(true)
+  })
+  test('separator spellings and spaced paths match vocabulary.HOLDOUT_RE', () => {
+    for (const s of ['hold-out', 'hold_out', 'hold.out', 'hold/out', 'hold\\out', 'HOLD-_./OUTS', 'x/hold-outs/y', 'h o l d / o u t /', 'h o l d o u t s \\', 'H O L D-O U T/'])
+      expect([s, mentionsHoldout(s)]).toEqual([s, true])
+    for (const s of ['hold out', 'hold out for review', 'h o l d o u t', 'h o l d o u t x/', 'hold-ou', 'holdut', 'hol-dout'])
+      expect([s, mentionsHoldout(s)]).toEqual([s, false])
+  })
+  test('every escape-sequence family is stripped (7-bit and 8-bit), repeatedly until stable', () => {
+    const split = [
+      'hold\x1b[<1;2Mout', 'hold\x1b[1 qout', 'hold\x9b31mout', 'hold\x9b?25lout',
+      'hold\x1b]0;title\x07out', 'hold\x1b]8;;u\x1b\\out', 'hold\x9d0;t\x07out', 'hold\x9d0;t\x9cout',
+      'hold\x1bPq#0\x1b\\out', 'hold\x1bXsos\x1b\\out', 'hold\x1b^pm\x1b\\out', 'hold\x1b_apc\x1b\\out',
+      'hold\x90dcs\x9cout', 'hold\x98sos\x9cout', 'hold\x9epm\x9cout', 'hold\x9fapc\x9cout',
+      'hold\x1b(Bout', 'hold\x1b=out', 'hold\x1b#8out',
+      'hold\x1b\x1b[0m[31mout', 'hold\x1b[3\x001mout', 'hold\x1b\uff3b31mout',
+    ]
+    for (const s of split) expect([JSON.stringify(s), mentionsHoldout(s)]).toEqual([JSON.stringify(s), true])
+    // Escapes alone never invent a marker.
+    for (const s of ['a\x1b[31mb', 'x\x9d0;t\x07y', 'x\x90q\x9cy', 'h\x1b(Bold', 'hol\x1b]x\x07d'])
+      expect([JSON.stringify(s), mentionsHoldout(s)]).toEqual([JSON.stringify(s), false])
+  })
+  test('fails closed when either reading (sequence-stripped or byte-deleted) names holdout', () => {
+    // An unterminated OSC / DCS swallows the rest after stripping; the byte-deleted reading still sees it.
+    for (const s of ['x\x1b]8;;holdout', 'x\x1bPholdout', 'x\x9dhold-out', 'x\x90hold_out/']) expect(mentionsHoldout(s)).toBe(true)
+  })
+  test('variation selectors and default-ignorable invisibles are stripped', () => {
+    for (const cp of [0x34f, 0x115f, 0x1160, 0x17b4, 0x17b5, 0x3164, 0xffa0, 0x180b, 0x180f, 0xfe00, 0xfe0f, 0xe0100, 0xe01ef])
+      expect([cp, mentionsHoldout(`hold${String.fromCodePoint(cp)}out`)]).toEqual([cp, true])
+    expect(mentionsHoldout('hold\u00e9out')).toBe(false)
   })
   test('primitives', () => {
     for (const v of [null, undefined, true, false, 0, 1, -1, Number.NaN, Number.POSITIVE_INFINITY, 12n]) expect(mentionsHoldout(v)).toBe(false)
@@ -236,10 +265,35 @@ describe('stripTag', () => {
   })
 })
 
+describe('safeHttpsUrl', () => {
+  test('a clean https URL returns its normalized href', () => {
+    expect(safeHttpsUrl('https://github.com/o/r/pull/1')).toBe('https://github.com/o/r/pull/1')
+    expect(safeHttpsUrl('HTTPS://Example.TEST')).toBe('https://example.test/')
+    expect(safeHttpsUrl('https://x.test:8443/a?b=1#c')).toBe('https://x.test:8443/a?b=1#c')
+  })
+  test('non-https schemes, userinfo, malformed, whitespace and holdout-tainted URLs are refused', () => {
+    const bad: unknown[] = [
+      null, undefined, 5, {}, ['https://x.test'], '', 'https://', 'https:/x.test', 'https:x.test', ' https://x.test', 'https://x.test ',
+      'https://x .test', 'https://\nx.test', 'http://x.test', 'javascript:alert(1)', 'file:///etc/passwd', 'data:text/html,x',
+      'ftp://x.test', 'https://u@x.test', 'https://:p@x.test', 'https://u:p@x.test', 'https://x.test/holdout/a', 'https://x.test/?q=hold-out',
+      'https://x.test/hold\u200bout', 'https://[bad/', 'https://x.test%2F',
+    ]
+    for (const raw of bad) expect([JSON.stringify(raw), safeHttpsUrl(raw)]).toEqual([JSON.stringify(raw), null])
+  })
+  test('a holdout reference that only appears after URL canonicalization is refused', () => {
+    expect(mentionsHoldout('https://%68oldout.example/a')).toBe(false)
+    expect(new URL('https://%68oldout.example/a').href).toBe('https://holdout.example/a')
+    for (const raw of ['https://%68oldout.example/a', 'https://HOLD%4fUT.example/']) expect([raw, safeHttpsUrl(raw)]).toEqual([raw, null])
+    expect(safeHttpsUrl('https://%68ello.example/a')).toBe('https://hello.example/a')
+  })
+})
+
 describe('safePrUrl', () => {
   test('https only', () => {
     expect(safePrUrl({ url: 'https://x/y' })).toBe('https://x/y')
-    expect(safePrUrl({ url: 'HTTPS://x' })).toBe('HTTPS://x')
+    expect(safePrUrl({ url: 'HTTPS://x' })).toBe('https://x/')
+    expect(safePrUrl({ url: 'https://u:p@x/y' })).toBeNull()
+    expect(safePrUrl({ url: 'https://x/holdout' })).toBeNull()
     for (const pr of [null, undefined, {}, { url: null }, { url: 5 }, { url: 'http://x' }, { url: ' https://x' }, { url: 'javascript:https://' }, { url: 'https:/x' }, { url: ['https://x'] }]) expect(safePrUrl(pr as PrRef | null | undefined)).toBeNull()
   })
 })

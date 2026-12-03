@@ -98,7 +98,7 @@ class TestStartWorkstreamUnit(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             _register(home)
-            res = start_workstream(REPO, "Fix it", kind="quick", unit="  API-Guards ")
+            res = start_workstream(REPO, "Fix it", kind="quick", unit="API-Guards")
             self.assertEqual(res["unit"], "api-guards")
             self.assertIn(UNIT_STAMP, _tasks()[res["task_id"]]["body"])
             self.assertEqual(_rows("start_workstream")[0]["evidence"]["unit"], "api-guards")
@@ -650,6 +650,41 @@ class TestSpawnSerialization(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "is closed"):
                 spawn_design_card(REPO, WS, title="Design", idempotency_key="d2")
             self.assertEqual(set(_tasks()), {first["task_id"], "t_done"})
+
+
+class TestTenantSlugAndShellQuoting(unittest.TestCase):
+    def test_every_entrypoint_rejects_a_tenant_that_is_not_one_path_component(self):
+        from factonio.arena import spawn_arena
+        from factonio.orchestrator import spawn_design_card, spawn_implementation_card, spawn_verification_pair
+        from factonio.orchestrator.mechanical_verify import run_mechanical_verify  # the real gate (this module stubs it)
+
+        calls = {
+            "design": lambda t: spawn_design_card(REPO, t),
+            "build": lambda t: spawn_implementation_card(REPO, t, "Unit", "Body"),
+            "verify": lambda t: spawn_verification_pair(REPO, t, 5, head_sha=SHA),
+            "mechanical verify": lambda t: run_mechanical_verify(REPO, t, 5, head_sha=SHA),
+            "arena": lambda t: spawn_arena(REPO, t, "Build it", candidate_models=TWO_VENDORS),
+        }
+        with isolated_hermes_home() as home:
+            _register(home)
+            for name, call in calls.items():
+                for bad in ("foo/bar", "../x", "a\nb", " ws", "holdout-x", *(() if name == "arena" else ("",))):
+                    with self.subTest(name=name, tenant=bad), self.assertRaisesRegex(ValueError, "tenant"):
+                        call(bad)
+            self.assertEqual(_tasks(), {})
+            self.assertFalse((home / "plugin-data" / "factonio" / "runs" / "foo-bar").exists())
+
+    def test_stacked_build_shell_snippets_quote_the_target_base(self):
+        from factonio.orchestrator.build import stack_sections
+
+        _, plain = stack_sections(full_repo=REPO, target_base="release/0.4.x", default_branch="main",
+                                  stack_parent_pr=7, publish_policy="auto")
+        self.assertIn("`git fetch origin release/0.4.x`", plain)
+        _, odd = stack_sections(full_repo=REPO, target_base="feat;rm -rf $HOME", default_branch="main",
+                                stack_parent_pr=None, publish_policy="auto")
+        for snippet in ("git fetch origin 'feat;rm -rf $HOME'", "'origin/feat;rm -rf $HOME...HEAD'",
+                        "gh pr create --base 'feat;rm -rf $HOME'"):
+            self.assertIn(snippet, odd)
 
 
 class TestToolNullFlags(unittest.TestCase):

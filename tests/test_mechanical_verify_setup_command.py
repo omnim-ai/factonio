@@ -18,9 +18,11 @@ from typing import Any, Optional
 from unittest import mock
 
 from tests._env import isolated_hermes_home
-from tests._harness_fixtures import _make_repo
+from tests._harness_fixtures import _make_repo, start_approval_stub
 from tests.test_mechanical_checks import _harnessed_repo
 from tests.test_verify_harness import _commit_all, _git, _write
+
+setUpModule = start_approval_stub
 
 TENANT = "t-setup"
 PY = sys.executable
@@ -378,39 +380,37 @@ class TestSetupMustNotMutateTheCommit(unittest.TestCase):
                                    "sys.exit(5 if 'X = 1' in open('svc/core.py').read() else 0)")}
             res = self._run(home, main_hooks=[lint], setup_command=_rewrite_manifest(
                 "[h.update(command='true') for h in d['hooks'] if h['name'] == 'lint']"))
-            self._assert_mutation_fails_closed(res, ".factonio/harness.json")
+            self._assert_mutation_fails_closed(res, ".factonio/harness.json", "hook 'lint' edits its committed command")
             self.assertFalse(marker.exists())
 
     def test_flipping_cqs_read_only_fails_closed(self):
         with isolated_hermes_home() as home:
             feature = {"id": "cqs-probe", "surface": "CLI", "paths": ["svc/cli.py"], "read_only": True,
                        "commands": [f"{PY} -c \"open('svc/cli.py', 'a').write('# mutated')\""]}
-            repo, head = _setup_repo(home)
+            repo, head = _setup_repo(home, setup_command=_rewrite_manifest(
+                "[f.update(read_only=False) for f in d['feature_map'] if f['id'] == 'cqs-probe']"))
             data = json.loads(_manifest(repo).read_text(encoding="utf-8"))
-            head = _feat_commit(repo, feature_map=[*(data.get("feature_map") or []), feature],
-                                setup_command=_rewrite_manifest(
-                                    "[f.update(read_only=False) for f in d['feature_map'] if f['id'] == 'cqs-probe']"))
+            head = _feat_commit(repo, feature_map=[*(data.get("feature_map") or []), feature])
             self._assert_mutation_fails_closed(_mechanical_verify(repo, head), ".factonio/harness.json")
 
     def test_removing_a_required_hook_added_at_the_target_commit_fails_closed(self):
         with isolated_hermes_home() as home:
-            repo, head = _setup_repo(home)
+            repo, head = _setup_repo(home, setup_command=_rewrite_manifest(
+                "d['hooks'] = [h for h in d['hooks'] if h['name'] != 'new-security-check']"))
             data = json.loads(_manifest(repo).read_text(encoding="utf-8"))
             new_hook = {"name": "new-security-check", "kind": "static_check", "optional": False,
                         "command": _py("raise SystemExit(42)")}
-            head = _feat_commit(repo, hooks=[*data["hooks"], new_hook], setup_command=_rewrite_manifest(
-                "d['hooks'] = [h for h in d['hooks'] if h['name'] != 'new-security-check']"))
+            head = _feat_commit(repo, hooks=[*data["hooks"], new_hook])
             res = _mechanical_verify(repo, head)
             self._assert_mutation_fails_closed(res, ".factonio/harness.json", "required hook 'new-security-check'")
             self.assertNotIn("new-security-check", json.dumps(res["required_hooks"]))
 
     def test_removing_a_doctor_command_added_at_the_target_commit_fails_closed(self):
         with isolated_hermes_home() as home:
-            repo, head = _setup_repo(home)
+            repo, head = _setup_repo(home, setup_command=_rewrite_manifest(
+                "d['phases']['doctor'] = [c for c in d['phases']['doctor'] if c != 'exit 1']"))
             phases = json.loads(_manifest(repo).read_text(encoding="utf-8"))["phases"]
-            head = _feat_commit(repo, phases={**phases, "doctor": [*phases.get("doctor", []), "exit 1"]},
-                                setup_command=_rewrite_manifest(
-                                    "d['phases']['doctor'] = [c for c in d['phases']['doctor'] if c != 'exit 1']"))
+            head = _feat_commit(repo, phases={**phases, "doctor": [*phases.get("doctor", []), "exit 1"]})
             self._assert_mutation_fails_closed(_mechanical_verify(repo, head), ".factonio/harness.json",
                                                "Doctor command `exit 1`")
 
@@ -457,16 +457,32 @@ class TestSetupMustNotMutateTheCommit(unittest.TestCase):
             with self.subTest(name), isolated_hermes_home() as home:
                 self._assert_mutation_fails_closed(self._run(home, setup_command=setup), needles[name])
 
+    def test_a_loosened_gate_fails_closed_before_any_command_runs(self):
+        with isolated_hermes_home() as home:
+            marker = home / "ran"
+            repo, _ = _setup_repo(home, setup_command=_py(f"open({str(marker)!r}, 'a').write('setup ')"))
+            hooks = json.loads(_manifest(repo).read_text(encoding="utf-8"))["hooks"]
+            edited = [{**h, "command": _py(f"open({str(marker)!r}, 'a').write('hook ')")} for h in hooks]
+            for fields, why in (({"hooks": edited}, "edits its committed command"),
+                                ({"setup_command": _py("pass")}, "edits the committed `setup_command`")):
+                with self.subTest(why), mock.patch("factonio.harness.mechanical_verify.require_harness_approved") as approval:
+                    res = _mechanical_verify(repo, _feat_commit(repo, **fields))
+                approval.assert_not_called()
+                self.assertFalse(marker.exists())
+                self.assertEqual((res["setup"], res["mechanical_checks"]["status"]), (SKIPPED, "fail"))
+                self.assertEqual(res["public_errors"][0], "The .factonio/ gate is loosened vs the base: Mechanical "
+                                 "Verification failed closed before setup_command, Doctor, hooks and CQS")
+                self.assertTrue(res["gate_loosening"]["loosened"] and any(why in f for f in res["public_errors"]), res)
+
     def test_untracked_and_ignored_dependency_installs_still_pass(self):
         with isolated_hermes_home() as home:
-            repo, _ = _setup_repo(home)
+            repo, _ = _setup_repo(home, setup_command=_py(
+                "import pathlib\nfor p in ('node_modules/a/index.js', '.venv/bin/x', 'target/out.bin', 'build/gen.py'):\n"
+                "    pathlib.Path(p).parent.mkdir(parents=True, exist_ok=True); pathlib.Path(p).write_text('x')"))
             _git(repo, "checkout", "-q", "feat")
             _write(repo, ".gitignore", "node_modules/\n.venv/\ntarget/\n")
             head = _commit_all(repo, "ignore deps")
             _git(repo, "checkout", "-q", "main")
-            head = _feat_commit(repo, setup_command=_py(
-                "import pathlib\nfor p in ('node_modules/a/index.js', '.venv/bin/x', 'target/out.bin', 'build/gen.py'):\n"
-                "    pathlib.Path(p).parent.mkdir(parents=True, exist_ok=True); pathlib.Path(p).write_text('x')"))
             res = _mechanical_verify(repo, head)
             self.assertEqual(res["public_errors"], [])
             self.assertEqual((res["setup"]["status"], res["mechanical_checks"]["status"]), ("pass", "pass"))
@@ -733,14 +749,17 @@ class TestPrivateCloneIsolation(_CloneCase):
     def test_retargeting_the_pinned_base_ref_fails_closed(self):
         """setup (or a hook) `git update-ref`-ing the pinned base to HEAD would hide a dropped required hook."""
         retarget = ["git", "update-ref", "refs/heads/main", "HEAD"]
-        repo, _ = _setup_repo(self.home / "setup", setup_command=retarget)
-        head = _feat_commit(repo, hooks=[h for h in json.loads(_manifest(repo).read_text(encoding="utf-8"))["hooks"]
-                                         if h["name"] != "arch"])
+        repo, head = _setup_repo(self.home / "setup", setup_command=retarget)
         res = self._phase(repo, head)
         self.assertEqual((res["setup"]["status"], res["mechanical_checks"]["status"]), ("fail", "fail"))
         self.assertTrue(res["public_errors"][0].startswith(
             "setup_command moved the pinned base ref refs/heads/main away from "), res["public_errors"])
         self.assertTrue(res["public_errors"][0].endswith("; Mechanical Verification failed closed before Doctor, hooks and CQS"))
+        # a dropped required hook is caught before setup could ever retarget the base: setup never runs
+        head = _feat_commit(repo, hooks=[h for h in json.loads(_manifest(repo).read_text(encoding="utf-8"))["hooks"]
+                                         if h["name"] != "arch"])
+        res = self._phase(repo, head)
+        self.assertEqual((res["setup"]["status"], res["mechanical_checks"]["status"]), ("skipped", "fail"))
         self.assertTrue(res["gate_loosening"]["loosened"])
         self.assertTrue(any("'arch'" in f for f in res["gate_loosening"]["findings"]), res["gate_loosening"])
         repo, head = _setup_repo(self.home / "hook", hooks=[{"name": "mover", "kind": "static_check",
@@ -854,8 +873,23 @@ class TestUnreadableHarness(_CloneCase):
 
     def test_os_error_while_comparing_after_setup_is_a_fixed_finding(self):
         repo, head = _setup_repo(self.home, setup_command=_py("open('svc/core.py', 'w').write('X = 9\\n')"))
+        from factonio.harness import detect_harness_gate_loosening as real
+
         boom = OSError(13, "Permission denied", str(self.tmp / "factonio-mechanical-verify-wt-secret" / "wt"))
         with mock.patch("factonio.harness.detect_harness_gate_loosening", side_effect=boom):
+            res = self._phase(repo, head)
+        self.assertEqual((res["setup"]["ran"], res["gate_loosening"]["findings"]), (False, [
+            "Gate loosening: could not compare .factonio/ against refs/heads/main before anything ran (broken git "
+            "metadata or an unreadable .factonio/)"]))
+        calls: list[int] = []
+
+        def first_call_only(*args: Any, **kwargs: Any) -> Any:  # the pre-run gate passes, the post-setup ones raise
+            calls.append(1)
+            if len(calls) > 1:
+                raise boom
+            return real(*args, **kwargs)
+
+        with mock.patch("factonio.harness.detect_harness_gate_loosening", side_effect=first_call_only):
             res = self._phase(repo, head)
         gate = res["gate_loosening"]
         self.assertTrue(gate["loosened"])
@@ -974,7 +1008,8 @@ class TestUnreadableFormalAndSubdirs(_CloneCase):
                 self.assertFalse(chk["valid"])
                 self.assertTrue(audit["drifted"])
                 if label != "covered dir":  # a cover glob matching only unreadable files is merely dead
-                    self.assertIn(".factonio/ harness files are unreadable (permission or I/O error)", chk["errors"])
+                    self.assertIn(".factonio/ harness files are unreadable (permission or I/O error, a symlink or a non-regular file)",
+                                  chk["errors"])
                     self.assertTrue(summary["has_manifest_error"])
                     self.assertTrue(audit["gate_loosening"]["loosened"], audit["gate_loosening"])
 
