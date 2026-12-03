@@ -140,6 +140,64 @@ export interface CardsPayload {
   arenas?: ArenaSummary[] | null
 }
 
+/** One compact delivery unit of a `GET /workstreams` summary (no cards). */
+export interface CompactUnitSummary {
+  key?: string | null
+  kind?: string | null
+  title?: string | null
+  state?: string | null
+  badge?: string | null
+  tone?: string | null
+  merged?: boolean | null
+  is_complete?: boolean | null
+}
+
+/** One collapsed workstream of `GET /workstreams?session_id=<sid>` (no `cards[]`, no `report_path`). */
+export interface WorkstreamSummary {
+  tenant?: string | null
+  display_name?: string | null
+  repo?: string | null
+  kind?: string | null
+  read_only?: boolean | null
+  report_exists?: boolean | null
+  planned_units?: number | null
+  max_retries?: number | null
+  closed?: boolean | null
+  closed_reason?: string | null
+  merged_prs?: number[] | null
+  card_count?: number | null
+  running_count?: number | null
+  can_archive?: boolean | null
+  latest_activity_at?: number | null
+  has_live_checks?: boolean | null
+  state?: string | null
+  human_turn?: boolean | null
+  human_badge?: string | null
+  unresolved_attention?: number | null
+  attention_subtitle?: { text?: string | null; tone?: string | null } | null
+  framing?: { define?: string | null; design?: string | null } | null
+  shared_attention?: 'reject' | 'block' | 'inconclusive' | null
+  has_stray_running?: boolean | null
+  units?: CompactUnitSummary[] | null
+}
+
+/** Session-level counts of `GET /workstreams`. */
+export interface WorkstreamsSummaryCounts {
+  all?: number | null
+  active?: number | null
+  attention?: number | null
+  done?: number | null
+  unresolved_attention?: number | null
+  total_cards?: number | null
+}
+
+/** `GET /workstreams?session_id=<sid>`: the sidebar's lightweight tenant-first poll. */
+export interface WorkstreamsSummaryPayload {
+  session_id?: string | null
+  workstreams: WorkstreamSummary[]
+  counts?: WorkstreamsSummaryCounts | null
+}
+
 // ---------------------------------------------------------------------------------------------
 // Decision trail (`GET /trail`, `GET /trail/audit`, `POST /trail/decisions`)
 // ---------------------------------------------------------------------------------------------

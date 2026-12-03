@@ -5,10 +5,11 @@ import {
   SIDEBAR_FILTERS, initiativeBadge, shouldShowPanelQuote, sidebarCards, sidebarCardsRequest, spinePartition, splitTone, stageOfPhase, stageTone, unitGitKind, unitGitTone,
   standardVerifyMark, verifyCellMarks, workstreamFilterCounts, calloutKindLabel, isFramingRunning, shouldHideCardPrLink, shouldInlinePanelFooter, verdictLabel,
   COLLAPSED_STATUS_LABELS, collapsedFramingNote, collapsedWorkstreamHeader, collapsedWorkstreamProgress, collapsedWorkstreamStatus, unitSegmentTone, validPlannedUnits,
+  filterWorkstreamSummaries, isWorkstreamsSummaryPayload, shouldFallbackToCards, sidebarWorkstreamsRequest, summaryCollapsedHeader, summaryFilterCounts, summaryHasLiveChecks, tenantCardsRequest,
 } from './sidebar'
 import type { CollapsedHeaderInput, CollapsedStatusText, CollapsedUnit, LaneMark, StageTone } from './sidebar'
 import { partitionWorkstreamUnits, wsBadge } from './workstreams'
-import type { Card, LooseCard, PanelLane, Unit, WorkstreamPanel, WorkstreamUnits } from '../types/domain'
+import type { Card, LooseCard, PanelLane, Unit, WorkstreamPanel, WorkstreamSummary, WorkstreamUnits } from '../types/domain'
 
 // Deterministic: every property runs with a fixed seed.
 const FC = { seed: 1307, numRuns: 100 } as const
@@ -769,5 +770,127 @@ describe('collapsedWorkstreamHeader', () => {
       if (tier) expect(s.text).toBe(tier)
       if (!tier && units.some(u => !u.merged && u.state === 'gate_wait')) expect([s.text, s.tone]).toEqual(['Waiting', 'warn'])
     }), FC)
+  })
+})
+
+// --- tier-1 `GET /workstreams` summaries and tier-2 lazy tenant detail ------------------------
+
+describe('sidebarWorkstreamsRequest', () => {
+  const UNFOCUSED = { enabled: false, queryKey: ['factonio', 'workstreams', '__unfocused__'], path: null, fallbackPath: null } as const
+  test('blank, missing or non-string sessions disable the poll with no path at all', () => {
+    for (const v of [null, undefined, '', ' ', '\t\n ', 0, true, {}, ['sess'], { toString: () => 'sess' }]) expect(sidebarWorkstreamsRequest(v)).toEqual(UNFOCUSED)
+  })
+  test('a focused session is trimmed and URI-encoded into the summary path and the legacy fallback', () => {
+    expect(sidebarWorkstreamsRequest('  sess b&c=d#e?f/ ')).toEqual({
+      enabled: true, queryKey: ['factonio', 'workstreams', 'sess b&c=d#e?f/'],
+      path: '/workstreams?session_id=sess%20b%26c%3Dd%23e%3Ff%2F', fallbackPath: '/cards?session_id=sess%20b%26c%3Dd%23e%3Ff%2F',
+    })
+  })
+  test('property: every request is disabled or scoped to the trimmed session on both paths', () => {
+    fc.assert(fc.property(fc.oneof(fc.string(), fc.anything()), (v: unknown) => {
+      const req = sidebarWorkstreamsRequest(v)
+      const id = typeof v === 'string' ? v.trim() : ''
+      if (!id) return expect(req).toEqual(UNFOCUSED)
+      expect(req.queryKey).toEqual(['factonio', 'workstreams', id])
+      expect(req.path).toBe(`/workstreams?session_id=${encodeURIComponent(id)}`)
+      expect(req.fallbackPath).toBe(`/cards?session_id=${encodeURIComponent(id)}`)
+    }), FC)
+  })
+})
+
+describe('tenantCardsRequest', () => {
+  const OFF = { enabled: false, queryKey: ['factonio', 'tenant-cards', '__unfocused__', ''], path: null } as const
+  test('never unscoped: a blank session or a non-string tenant disables the detail fetch', () => {
+    for (const sid of [null, undefined, '', '  ', 7]) expect(tenantCardsRequest('acme-api-x', sid)).toEqual(OFF)
+    for (const t of [7, true, {}, ['acme']]) expect(tenantCardsRequest(t, 'sess')).toEqual(OFF)
+  })
+  test('a tenant reads its own cards; a blank or missing tenant reads the ungrouped ones', () => {
+    expect(tenantCardsRequest(' acme a&b ', ' s 1 ')).toEqual({ enabled: true, queryKey: ['factonio', 'tenant-cards', 's 1', 'acme a&b'], path: '/cards?tenant=acme%20a%26b&session_id=s%201' })
+    for (const t of [null, undefined, '', '   ']) {
+      expect(tenantCardsRequest(t, 'sess')).toEqual({ enabled: true, queryKey: ['factonio', 'tenant-cards', 'sess', ''], path: '/cards?ungrouped=true&session_id=sess' })
+    }
+  })
+})
+
+describe('isWorkstreamsSummaryPayload / shouldFallbackToCards', () => {
+  test('only a plain object with a workstreams array and no cards array is a summary', () => {
+    expect(isWorkstreamsSummaryPayload({ workstreams: [] })).toBe(true)
+    expect(isWorkstreamsSummaryPayload({ workstreams: [{ tenant: 'a' }], counts: {}, cards: null })).toBe(true)
+    for (const v of [null, undefined, [], 'x', { cards: [] }, { workstreams: {} }, { workstreams: [], cards: [] }, {}]) expect(isWorkstreamsSummaryPayload(v)).toBe(false)
+  })
+  test('only HTTP 404 / 405 fall back to /cards; 5xx, 4xx and network errors stay errors', () => {
+    for (const e of [{ status: 404 }, { statusCode: 405 }, { response: { status: 404 } }, new Error('HTTP 405: Method Not Allowed')]) expect(shouldFallbackToCards(e)).toBe(true)
+    for (const e of [{ status: 500 }, { status: 403 }, { status: 400 }, { status: 406 }, new Error('network down'), null, undefined, 'x']) expect(shouldFallbackToCards(e)).toBe(false)
+  })
+})
+
+const wsum = (o: Partial<WorkstreamSummary> = {}): WorkstreamSummary => ({ tenant: 'acme-api-x', state: 'active', kind: 'feature', framing: { define: 'done', design: null }, units: [], ...o })
+const MERGED_SU = { key: 'pr:acme/api#1', kind: 'pr', title: 'one', state: 'merged', badge: 'Merged', tone: 'ok', merged: true, is_complete: true }
+const BUILDING_SU = { key: 'pr:acme/api#2', kind: 'pr', title: 'two', state: 'running', badge: 'Building', tone: 'info', merged: false, is_complete: false }
+
+describe('summaryCollapsedHeader', () => {
+  test('a closed 2-unit workstream past any card limit reads Done with 2/2 units and no breakdown', () => {
+    const h = summaryCollapsedHeader(wsum({ state: 'completed', planned_units: 2, closed: true, units: [MERGED_SU, { ...MERGED_SU, key: 'pr:acme/api#3' }] }))
+    expect([h.view.status.text, h.view.status.tone, h.view.progress.doneUnits, h.view.progress.totalUnits, h.view.progress.allDone, h.view.progress.breakdown, h.view.note]).toEqual(['Done', 'ok', 2, 2, true, null, null])
+    expect(h.view.progress.segments.map(sg => [sg.tone, sg.label])).toEqual([['ok', 'one: Merged'], ['ok', 'one: Merged']])
+  })
+  test('unspawned planned units keep it Waiting with an awaiting-build breakdown', () => {
+    const h = summaryCollapsedHeader(wsum({ state: 'completed', planned_units: 3, units: [MERGED_SU] }))
+    expect([h.view.status.text, h.view.progress.totalUnits, h.view.progress.breakdown]).toEqual(['Waiting', 3, '1 merged · 2 awaiting build'])
+    expect(summaryCollapsedHeader(wsum({ units: [BUILDING_SU] })).view.status).toEqual({ text: 'In progress', tone: 'run', running: true })
+  })
+  test('shared framing attention and stray running cards rank like their card-backed tiers', () => {
+    const tier = (o: Partial<WorkstreamSummary>) => { const v = summaryCollapsedHeader(wsum({ state: 'completed', framing: null, ...o })).view.status; return [v.text, v.tone] }
+    expect(tier({ shared_attention: 'reject' })).toEqual(['Attention', 'bad'])
+    expect(tier({ shared_attention: 'block' })).toEqual(['Attention', 'bad'])
+    expect(tier({ shared_attention: 'inconclusive', state: 'attention' })).toEqual(['Attention', 'warn'])
+    expect(tier({ shared_attention: 'bogus' as never })).toEqual(['Done', 'ok'])
+    expect(tier({ has_stray_running: true })).toEqual(['In progress', 'run'])
+    expect(tier({ has_stray_running: 'yes' as never })).toEqual(['Done', 'ok'])
+    expect(tier({ human_badge: 'Ready to publish', shared_attention: 'reject' })).toEqual(['Needs you', 'warn'])
+    expect(tier({ human_turn: true })).toEqual(['Needs you', 'warn'])
+    expect(tier({ human_badge: '  ', human_turn: false })).toEqual(['Done', 'ok'])
+  })
+  test('units map defensively: malformed entries drop, wrong-typed fields read empty', () => {
+    const h = summaryCollapsedHeader(wsum({ state: 'completed', units: [null, 'x', { badge: 7, tone: 3, title: null, merged: 'yes', is_complete: 1 }] as never }))
+    expect([h.view.progress.doneUnits, h.view.progress.totalUnits, h.view.progress.segments]).toEqual([0, 1, [{ tone: 'wait', label: '' }]])
+    expect(summaryCollapsedHeader(wsum({ units: [{ badge: 'Rejected', state: 'attention', tone: 'bad', merged: false }] })).view.status.text).toBe('Attention')
+  })
+  test('framing, mode and investigation copy come from the summary alone', () => {
+    const inv = summaryCollapsedHeader(wsum({ kind: 'investigate', read_only: true, report_exists: true, planned_units: 2, state: 'completed' }))
+    expect([inv.mode, inv.view.progress.totalUnits, inv.view.note]).toEqual([{ kind: 'investigate', readOnly: true, reportName: null, reportExists: true }, 0, 'Report ready'])
+    const design = summaryCollapsedHeader(wsum({ framing: { define: 'done', design: 'awaiting' }, state: 'completed' }))
+    expect([design.view.status.text, design.view.note]).toEqual(['Needs you', 'Design preview waiting for review'])
+    expect(summaryCollapsedHeader(wsum({ framing: { define: 3, design: [] } as never, kind: 'nope' })).mode).toEqual({ kind: null, readOnly: false, reportName: null, reportExists: false })
+    expect(summaryCollapsedHeader(wsum({ framing: null, state: 'completed' })).view.note).toBe('No units yet')
+    expect(summaryCollapsedHeader(wsum({ framing: { define: 'running', design: null } })).view.note).toBe('Define running · no units yet')
+  })
+  test('names, subtitle, archive and card count are re-checked on read', () => {
+    const h = summaryCollapsedHeader(wsum({ tenant: ' acme-api-x ', repo: 'acme/api', display_name: 'Sidebar rewrite', state: 'attention', attention_subtitle: { text: 'Code Check rejected', tone: 'warn' }, can_archive: true, running_count: 0, card_count: 12 }))
+    expect([h.tenant, h.head, h.displayName, h.subtitle, h.canArchive, h.cardCount]).toEqual(['acme-api-x', { tenant: 'acme-api-x', state: 'attention', name: { repo: 'api', slug: 'x' } }, 'Sidebar rewrite', { text: 'Code Check rejected', tone: 'warn' }, true, 12])
+    const bad = summaryCollapsedHeader(wsum({ tenant: null, state: 'attention', display_name: 'see holdout/x', attention_subtitle: { text: 'two\nlines', tone: 'warn' }, can_archive: true, card_count: -1 }))
+    expect([bad.tenant, bad.head.name.slug, bad.displayName, bad.subtitle, bad.canArchive, bad.cardCount]).toEqual(['', 'Ungrouped', null, null, false, 0])
+    expect(summaryCollapsedHeader(wsum({ state: 'attention', attention_subtitle: { text: 'x', tone: 'loud' } })).subtitle).toEqual({ text: 'x', tone: 'bad' })
+    expect(summaryCollapsedHeader(wsum({ state: 'active', attention_subtitle: { text: 'x', tone: 'bad' } })).subtitle).toBeNull()
+    for (const o of [{ can_archive: false }, { running_count: 1 }, { tenant: '-bad slug' }]) expect(summaryCollapsedHeader(wsum({ can_archive: true, ...o })).canArchive).toBe(false)
+    expect(summaryCollapsedHeader(wsum({ can_archive: true, running_count: null })).canArchive).toBe(true)
+  })
+})
+
+describe('summaryFilterCounts / filterWorkstreamSummaries / summaryHasLiveChecks', () => {
+  const list = [wsum({ state: 'attention', unresolved_attention: 2, card_count: 4 }), wsum({ state: 'active', unresolved_attention: 1.5, card_count: 3 }), wsum({ state: 'completed', card_count: 140 })]
+  test('All / Active pills, the backend hot count when valid (else the local sum) and total cards', () => {
+    expect(summaryFilterCounts(list, { unresolved_attention: 5, total_cards: 200 })).toEqual({ all: 3, active: 2, hot: 5, cards: 200 })
+    expect(summaryFilterCounts(list, { unresolved_attention: -1, total_cards: 'x' } as never)).toEqual({ all: 3, active: 2, hot: 2, cards: 147 })
+    expect(summaryFilterCounts([null, ...list] as never, null)).toEqual({ all: 3, active: 2, hot: 2, cards: 147 })
+    expect(summaryFilterCounts([], { unresolved_attention: 3, total_cards: 0 })).toEqual({ all: 0, active: 0, hot: 0, cards: 0 })
+  })
+  test('Active drops completed workstreams; any other filter keeps every summary in order', () => {
+    expect(filterWorkstreamSummaries(list, 'open').map(w => w.state)).toEqual(['attention', 'active'])
+    expect(filterWorkstreamSummaries([...list, 'x'] as never, 'all').map(w => w.state)).toEqual(['attention', 'active', 'completed'])
+  })
+  test('the 3s live poll follows any summary with has_live_checks === true', () => {
+    expect(summaryHasLiveChecks([wsum(), wsum({ has_live_checks: true })])).toBe(true)
+    for (const v of [[wsum({ has_live_checks: 'true' as never })], [], null, {}]) expect(summaryHasLiveChecks(v)).toBe(false)
   })
 })
