@@ -897,9 +897,9 @@ describe('sidebar panel strip, footer and disagreement callout', () => {
     expect(must(readStrip(tree, WS_REC, {})).consensus).toBe('pending')
     m.render()
     const keys = (k: string) => env.queries.filter(x => x.key[1] === k)
-    expect(keys('cards').filter(x => x.enabled).map(x => x.key.join('/'))).toEqual(['factonio/cards/sess_demo'])
+    expect(keys('workstreams').filter(x => x.enabled).map(x => x.key.join('/'))).toEqual(['factonio/workstreams/sess_demo'])
     expect(keys('trail').map(x => x.key.join('/'))).toEqual(['factonio/trail/200'])
-    expect(env.queries.filter(x => x.key[1] !== 'cards' && x.key[1] !== 'trail').map(x => x.key.join('/'))).toEqual([])
+    expect(env.queries.filter(x => x.key[1] !== 'workstreams' && x.key[1] !== 'trail').map(x => x.key.join('/'))).toEqual([])
   })
 })
 

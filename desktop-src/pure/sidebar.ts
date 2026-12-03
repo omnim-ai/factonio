@@ -1,12 +1,16 @@
 // Sidebar Signal Spine (DESIGN.md sidebar addendum): stage tones, default detail stage, Git icon
 // kind / tone, retry chip, lane glyphs, the shared framing strip and panel-quote dedup.
-import type { Card, FramingSteps, LooseCard, PrRef, Unit, UnitFlow, UnitGate, WorkstreamPanel, WorkstreamUnits } from '../types/domain'
-import { arrayOr, barrierStr, fieldOf } from './barrier'
+import type { Card, FramingSteps, LooseCard, PrRef, Unit, UnitFlow, UnitGate, WorkstreamMode, WorkstreamPanel, WorkstreamSummary, WorkstreamsSummaryCounts, WorkstreamsSummaryPayload, WorkstreamUnits } from '../types/domain'
+import { arrayOr, barrierStr, fieldOf, isPlainRecord } from './barrier'
 import { positiveTs, startedDurationSeconds } from './cardTimers'
 import { latestCard, posInt } from './cards'
 import { durationOrNull } from './checkTimers'
-import { REJECT_VERDICTS } from './constants'
-import { fmtDur, normalizeWirePhase } from './formatters'
+import { REJECT_VERDICTS, TENANT_SLUG_RE } from './constants'
+import { fmtDur, normalizeWirePhase, wsName } from './formatters'
+import { workstreamMode } from './panels'
+import { describeSaveError } from './repos'
+import { MAX_DETAIL_CHARS, MAX_NAME_CHARS, servedLine, workstreamDisplayName } from './summaries'
+import type { AttentionSubtitle } from './summaries'
 import { resolveCardVendor } from './vendor'
 import { isUnresolvedBlock, isUnresolvedInconclusive, isUnresolvedReject, scopedBucket, statusBucket } from './workstreams'
 import type { TenantMeta, TrailByTenant } from './workstreams'
@@ -215,12 +219,138 @@ export interface SidebarCardsRequest {
 
 const UNFOCUSED_CARDS: SidebarCardsRequest = { enabled: false, queryKey: ['factonio', 'cards', '__unfocused__'], path: null }
 
+const sessionOf = (sessionId: unknown): string => (typeof sessionId === 'string' ? sessionId.trim() : '')
+
 /** A blank, missing or non-string session disables the query instead of widening it to every session. */
 export function sidebarCardsRequest(sessionId: unknown): SidebarCardsRequest {
-  const id = typeof sessionId === 'string' ? sessionId.trim() : ''
+  const id = sessionOf(sessionId)
   if (!id) return UNFOCUSED_CARDS
   return { enabled: true, queryKey: ['factonio', 'cards', id], path: `/cards?session_id=${encodeURIComponent(id)}` }
 }
+
+/** The sidebar's tier-1 poll (`GET /workstreams` summaries), with the legacy `/cards` path for older gateways. */
+export interface SidebarWorkstreamsRequest {
+  readonly enabled: boolean
+  readonly queryKey: readonly ['factonio', 'workstreams', string]
+  readonly path: `/workstreams?session_id=${string}` | null
+  readonly fallbackPath: `/cards?session_id=${string}` | null
+}
+
+const UNFOCUSED_WORKSTREAMS: SidebarWorkstreamsRequest = { enabled: false, queryKey: ['factonio', 'workstreams', '__unfocused__'], path: null, fallbackPath: null }
+
+/** Strictly session-scoped like `sidebarCardsRequest`: no focused session, no request. */
+export function sidebarWorkstreamsRequest(sessionId: unknown): SidebarWorkstreamsRequest {
+  const id = sessionOf(sessionId)
+  if (!id) return UNFOCUSED_WORKSTREAMS
+  const q = encodeURIComponent(id)
+  return { enabled: true, queryKey: ['factonio', 'workstreams', id], path: `/workstreams?session_id=${q}`, fallbackPath: `/cards?session_id=${q}` }
+}
+
+/** The tier-2 detail fetch of one expanded workstream (`''` is the Ungrouped section). */
+export interface TenantCardsRequest {
+  readonly enabled: boolean
+  readonly queryKey: readonly ['factonio', 'tenant-cards', string, string]
+  readonly path: string | null
+}
+
+const UNFOCUSED_TENANT: TenantCardsRequest = { enabled: false, queryKey: ['factonio', 'tenant-cards', '__unfocused__', ''], path: null }
+
+/** Never unscoped: a blank session or a non-string tenant disables it; a blank tenant asks for the ungrouped cards. */
+export function tenantCardsRequest(tenant: unknown, sessionId: unknown): TenantCardsRequest {
+  const sid = sessionOf(sessionId)
+  if (!sid || (tenant != null && typeof tenant !== 'string')) return UNFOCUSED_TENANT
+  const t = sessionOf(tenant)
+  const s = encodeURIComponent(sid)
+  const path = t ? `/cards?tenant=${encodeURIComponent(t)}&session_id=${s}` : `/cards?ungrouped=true&session_id=${s}`
+  return { enabled: true, queryKey: ['factonio', 'tenant-cards', sid, t], path }
+}
+
+/** A `GET /workstreams` summary payload; a legacy `GET /cards` payload (or anything else) is not one. */
+export const isWorkstreamsSummaryPayload = (data: unknown): data is WorkstreamsSummaryPayload =>
+  isPlainRecord(data) && Array.isArray(data['workstreams']) && !Array.isArray(data['cards'])
+
+/** Only a gateway without the route (HTTP 404 / 405) falls back to `/cards`; 5xx and network errors stay errors. */
+export function shouldFallbackToCards(err: unknown): boolean {
+  const status = describeSaveError(err).status
+  return status === 404 || status === 405
+}
+
+const strOr = (v: unknown): string => (typeof v === 'string' ? v : '')
+
+function summaryUnit(u: Readonly<Record<string, unknown>>): CollapsedUnit {
+  return { state: strOr(u['state']), badge: strOr(u['badge']), tone: strOrNull(u['tone']) ?? undefined, merged: u['merged'] === true, isComplete: u['is_complete'] === true, title: strOr(u['title']), cards: [] }
+}
+
+const plainRecords = (v: unknown): Readonly<Record<string, unknown>>[] => arrayOr(v).filter(isPlainRecord)
+
+function summaryHumanBadge(ws: WorkstreamSummary): { text: string } | null {
+  const text = servedLine(ws.human_badge, MAX_NAME_CHARS)
+  if (text) return { text }
+  return ws.human_turn === true ? { text: 'Needs you' } : null
+}
+
+// Calm invariant (as `collapsedWorkstreamAttentionSubtitle`): only an `attention` workstream gets one.
+function summarySubtitle(ws: WorkstreamSummary): AttentionSubtitle | null {
+  const sub = ws.attention_subtitle
+  const text = servedLine(fieldOf(sub, 'text'), MAX_DETAIL_CHARS)
+  if (ws.state !== 'attention' || !text) return null
+  return { text, tone: fieldOf(sub, 'tone') === 'warn' ? 'warn' : 'bad' }
+}
+
+/** Everything a collapsed summary workstream renders from (no cards). */
+export interface SummaryHeaderView {
+  tenant: string
+  head: { tenant: string; state: string; name: { repo: string | null; slug: string } }
+  view: CollapsedWorkstreamView
+  mode: WorkstreamMode
+  displayName: string | null
+  subtitle: AttentionSubtitle | null
+  canArchive: boolean
+  cardCount: number
+}
+
+function summaryCanArchive(ws: WorkstreamSummary, tenant: string): boolean {
+  return ws.can_archive === true && TENANT_SLUG_RE.test(tenant) && !(Number(ws.running_count) > 0)
+}
+
+/** The collapsed header of one `GET /workstreams` summary, via the same 5-tier `collapsedWorkstreamHeader` as full cards. */
+export function summaryCollapsedHeader(ws: WorkstreamSummary): SummaryHeaderView {
+  const tenant = sessionOf(ws.tenant)
+  const state = strOr(ws.state)
+  const metaOf = { [tenant]: ws }
+  const mode = workstreamMode(tenant, metaOf, [], null)
+  const framing = { define: strOrNull(fieldOf(ws.framing, 'define')), design: strOrNull(fieldOf(ws.framing, 'design')) }
+  const part = { units: plainRecords(ws.units).map(summaryUnit), sharedCards: [], framing }
+  const view = collapsedWorkstreamHeader({ wsState: state, wsCards: [], part, mode, meta: ws, humanBadge: summaryHumanBadge(ws), sharedAttention: ws.shared_attention, strayRunning: ws.has_stray_running === true })
+  return {
+    tenant, view, mode,
+    head: { tenant, state, name: wsName(tenant, [ws.repo]) },
+    displayName: workstreamDisplayName(metaOf, tenant),
+    subtitle: summarySubtitle(ws),
+    canArchive: summaryCanArchive(ws, tenant),
+    cardCount: isCount(ws.card_count) ? ws.card_count : 0
+  }
+}
+
+/** The pane's `All` / `Active` pills, hot dot (the backend attention count when valid) and total cards from summaries. */
+export function summaryFilterCounts(workstreams: readonly WorkstreamSummary[], counts: WorkstreamsSummaryCounts | null | undefined) {
+  const list = plainRecords(workstreams)
+  let local = 0
+  for (const w of list) local += isCount(w['unresolved_attention']) ? w['unresolved_attention'] : 0
+  const { all, active } = workstreamFilterCounts(list.map(w => w['state']))
+  const total = fieldOf(counts, 'total_cards')
+  const cards = isCount(total) ? total : list.reduce((n, w) => n + (isCount(w['card_count']) ? w['card_count'] : 0), 0)
+  return { all, active, hot: all ? hotAttention(fieldOf(counts, 'unresolved_attention'), local) : 0, cards }
+}
+
+/** Summaries under a sidebar pill: `open` drops completed workstreams, anything else keeps all. */
+export function filterWorkstreamSummaries(workstreams: readonly WorkstreamSummary[], filter: string): WorkstreamSummary[] {
+  const list = plainRecords(workstreams) as WorkstreamSummary[]
+  return filter === 'open' ? list.filter(w => w.state !== 'completed') : list
+}
+
+/** A live Mechanical Verification run anywhere in the session (drives the 3s poll). */
+export const summaryHasLiveChecks = (workstreams: unknown): boolean => plainRecords(workstreams).some(w => w['has_live_checks'] === true)
 
 // The sidebar's `All` / `Active` pills: `open` keeps every card that is not cleanly done.
 export const SIDEBAR_FILTERS = ['all', 'open']
@@ -349,6 +479,9 @@ export interface CollapsedHeaderInput {
   mode: { kind?: unknown; reportExists?: unknown } | null | undefined
   meta?: unknown
   humanBadge: { text: string } | null | undefined
+  /** `GET /workstreams` summaries carry no cards: the shared framing attention and stray running facts. */
+  sharedAttention?: unknown
+  strayRunning?: boolean
 }
 
 const isPlannedCount = (v: unknown): v is number => posInt(v) && Number.isSafeInteger(v)
@@ -372,21 +505,22 @@ function humanTurnStatus(i: CollapsedHeaderInput): CollapsedStatus | null {
 
 type CardTest = (c: Card, wsCards: Card[]) => boolean
 
-const ATTENTION_TIERS: ReadonlyArray<readonly [string, StageTone, CardTest]> = [
-  ['Rejected', 'bad', isUnresolvedReject], ['Blocked', 'bad', isUnresolvedBlock], ['Inconclusive', 'warn', isUnresolvedInconclusive]
+const ATTENTION_TIERS: ReadonlyArray<readonly [string, StageTone, CardTest, string]> = [
+  ['Rejected', 'bad', isUnresolvedReject, 'reject'], ['Blocked', 'bad', isUnresolvedBlock, 'block'], ['Inconclusive', 'warn', isUnresolvedInconclusive, 'inconclusive']
 ]
 
 // Tier 2 `Attention`: unresolved attention on an unmerged unit or a shared framing card; merged units are settled.
 function attentionTierStatus(i: CollapsedHeaderInput): CollapsedStatus | null {
   const open = i.part.units.filter(u => !u.merged)
-  for (const [badge, tone, test] of ATTENTION_TIERS) {
-    if (open.some(u => u.badge === badge) || i.part.sharedCards.some(c => test(c, i.wsCards))) return collapsed('Attention', tone)
+  for (const [badge, tone, test, shared] of ATTENTION_TIERS) {
+    if (open.some(u => u.badge === badge) || i.sharedAttention === shared || i.part.sharedCards.some(c => test(c, i.wsCards))) return collapsed('Attention', tone)
   }
   return i.wsState === 'attention' ? collapsed('Attention', 'bad') : null
 }
 
 // A running card outside any merged unit (defensive: an unpartitioned card).
 function hasStrayRunning(i: CollapsedHeaderInput): boolean {
+  if (i.strayRunning === true) return true
   const settled = new Set<string>()
   for (const u of i.part.units) if (u.merged) for (const c of u.cards) settled.add(c.id)
   return i.wsCards.some(c => c.status === 'running' && !settled.has(c.id))

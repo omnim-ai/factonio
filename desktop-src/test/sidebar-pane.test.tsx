@@ -244,8 +244,8 @@ function recordingAnswer(seen: SeenQuery[], answer: (opts: UseQueryOptions<unkno
 const lastEnabled = (seen: readonly SeenQuery[]): SeenQuery | undefined => seen.filter(q => q.enabled).at(-1) ?? seen.at(-1)
 
 const signal = new AbortController().signal
-const cardQueries = (): RecordedQuery[] => env.queries.filter(q => q.key[1] === 'cards')
-/** Run the enabled cards query functions (what the host would poll) and return the requested paths. */
+const cardQueries = (): RecordedQuery[] => env.queries.filter(q => q.key[1] === 'workstreams')
+/** Run the enabled pane query functions (`/workstreams`, falling back to `/cards` on a legacy answer) (what the host would poll) and return the requested paths. */
 async function enabledRests(m: Mounted): Promise<string[]> {
   m.rests.length = 0
   for (const q of cardQueries().filter(x => x.enabled)) await q.fn({ queryKey: q.key, signal })
@@ -254,7 +254,7 @@ async function enabledRests(m: Mounted): Promise<string[]> {
 /** Run every cards and trail query function, disabled ones included. */
 async function forcedRests(m: Mounted): Promise<string[]> {
   m.rests.length = 0
-  for (const q of env.queries.filter(x => x.key[1] === 'cards' || x.key[1] === 'trail')) await q.fn({ queryKey: q.key, signal })
+  for (const q of env.queries.filter(x => x.key[1] === 'workstreams' || x.key[1] === 'tenant-cards' || x.key[1] === 'trail')) await q.fn({ queryKey: q.key, signal })
   return m.rests.map(r => r.path)
 }
 
@@ -365,9 +365,9 @@ describe('session scope', () => {
     const m = mountCards(recordingAnswer(seen, () => cardsOk(CARDS)), { storage: SCOPE_ALL(), focused: 'sess_9c41e2' })
     const tree = m.render()
     expect(scopeOf(tree)).toBe('thread')
-    expect(lastEnabled(seen)?.key).toEqual(['factonio', 'cards', 'sess_9c41e2'])
-    expect(seen.map(q => [q.key, q.enabled])).toEqual([[['factonio', 'cards', 'sess_9c41e2'], true]])
-    expect(await enabledRests(m)).toEqual(['/cards?session_id=sess_9c41e2'])
+    expect(lastEnabled(seen)?.key).toEqual(['factonio', 'workstreams', 'sess_9c41e2'])
+    expect(seen.map(q => [q.key, q.enabled])).toEqual([[['factonio', 'workstreams', 'sess_9c41e2'], true]])
+    expect(await enabledRests(m)).toEqual(['/workstreams?session_id=sess_9c41e2', '/cards?session_id=sess_9c41e2'])
   })
 
   for (const [name, focused] of UNFOCUSED) {
@@ -379,7 +379,7 @@ describe('session scope', () => {
       const m = mountPane({ storage: SCOPE_ALL(), focused })
       const tree = m.render()
       expect(scopeOf(tree)).toBe('thread')
-      expect(seen.map(q => [q.key, q.enabled, q.interval])).toEqual([[['factonio', 'cards', '__unfocused__'], false, false]])
+      expect(seen.map(q => [q.key, q.enabled, q.interval])).toEqual([[['factonio', 'workstreams', '__unfocused__'], false, false]])
       expect(trail.slice(-1).map(q => q.interval)).toEqual([false])
       expectCalmEmpty(tree)
       expect(emptyOf(tree)?.cta).toBeNull()
@@ -397,15 +397,15 @@ describe('session scope', () => {
     expect(scopeOf(tree)).toBe('thread')
     expect(sectionsOf(tree).length).toBe(0)
     expect(emptyOf(tree)).toMatchObject({ title: 'No Factonio cards yet', cta: null })
-    expect(await enabledRests(m)).toEqual(['/cards?session_id=sess_e0e0e0'])
+    expect(await enabledRests(m)).toEqual(['/workstreams?session_id=sess_e0e0e0', '/cards?session_id=sess_e0e0e0'])
   })
 
   test('reserved characters in the session ID are URI-encoded', async () => {
     const seen: SeenQuery[] = []
     const m = mountCards(recordingAnswer(seen, () => cardsOk(CARDS)), { storage: SCOPE_ALL(), focused: 'sess a&b=c' })
     m.render()
-    expect(lastEnabled(seen)?.key).toEqual(['factonio', 'cards', 'sess a&b=c'])
-    expect(await enabledRests(m)).toEqual(['/cards?session_id=sess%20a%26b%3Dc'])
+    expect(lastEnabled(seen)?.key).toEqual(['factonio', 'workstreams', 'sess a&b=c'])
+    expect(await enabledRests(m)).toEqual(['/workstreams?session_id=sess%20a%26b%3Dc', '/cards?session_id=sess%20a%26b%3Dc'])
   })
 
   test('a host without host.state reads as unfocused', async () => {
@@ -437,7 +437,7 @@ describe('session scope', () => {
       expectCalmEmpty(tree)
       const rests = await enabledRests(m)
       expect(rests).not.toContain('/cards')
-      expect(rests.filter(r => !r.startsWith('/cards?session_id='))).toEqual([])
+      expect(rests.filter(r => !r.startsWith('/cards?session_id=') && !r.startsWith('/workstreams?session_id='))).toEqual([])
       if (focused === null) expect(rests).toEqual([])
       if (focused === 'sess_err') expect(find(tree, byCls('fc-sb-banner'))).not.toBeNull()
     }
@@ -456,6 +456,23 @@ describe('session scope', () => {
 
 const ALL_PILL = { n: '3', pressed: 'true', hot: null, dot: false, label: 'All' }
 const tenantsOf = (tree: unknown) => sectionsOf(tree).map(s => s.tenant)
+
+describe('summary-mode pane (GET /workstreams)', () => {
+  const ws = (tenant: string, state: string) => ({ tenant, state, kind: 'feature', card_count: 70, units: [], framing: { define: 'done', design: null } })
+  const mountSummaries = (workstreams: unknown[], counts: Record<string, unknown>, status = 'all') => {
+    env.queryData = { workstreams: ok({ workstreams, counts }), trail: ok({ decisions: [] }) }
+    return mountPane({ storage: makeStorage({ 'sidebar.status': status }), focused: 'sess_9c41e2' }).render()
+  }
+  test('pills, hot dot and empty states come from the summaries, never from cards', () => {
+    const done = [ws(SIDEBAR, 'completed'), ws(META, 'completed')]
+    const tree = mountSummaries(done, { unresolved_attention: 2, total_cards: 140 }, 'open')
+    expect([pillOf(tree, 'all').n, pillOf(tree, 'open').n, pillOf(tree, 'open').dot]).toEqual(['2', '0', true])
+    expect(emptyOf(tree)).toEqual({ title: 'No active workstreams', text: 'No active workstreams Every workstream in this scope is complete (140 cards). Show all', cta: 'Show all' })
+    expect(tenantsOf(mountSummaries(done, {}))).toEqual([SIDEBAR, META])
+    const none = mountSummaries([], { unresolved_attention: 4 })
+    expect([emptyOf(none)?.title, pillOf(none, 'open').dot]).toEqual(['No Factonio cards yet', false])
+  })
+})
 
 describe('header and All / Active filters', () => {
   test('one compact bar: All / Active workstream counts, a hot dot and the Dashboard button', () => {
@@ -539,7 +556,7 @@ describe('empty, loading and error states', () => {
     const seen: SeenQuery[] = []
     const tree = mountCards(recordingAnswer(seen, () => cardsOk([], { counts: {} })), { focused: 'sess_e0e0e0' }).render()
     expectHeader(tree)
-    expect(lastEnabled(seen)?.key).toEqual(['factonio', 'cards', 'sess_e0e0e0'])
+    expect(lastEnabled(seen)?.key).toEqual(['factonio', 'workstreams', 'sess_e0e0e0'])
     const empty = must(emptyOf(tree), 'empty state')
     expect([empty.title, empty.cta]).toEqual(['No Factonio cards yet', null])
     expect(empty.text).toContain('Workstreams started in this session appear here.')

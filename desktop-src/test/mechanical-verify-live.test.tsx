@@ -124,7 +124,7 @@ function mountWith(g: Rec[]): Mounted {
   return mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
 }
 
-const cardsIntervals = () => env.queries.filter(q => q.key[1] === 'cards').map(q => q.interval)
+const cardsIntervals = () => env.queries.filter(q => q.key[1] === 'workstreams').map(q => q.interval)
 const key = (n: number) => `pr:acme/api#${n}`
 
 interface Rendered {

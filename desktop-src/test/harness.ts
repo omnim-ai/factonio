@@ -222,7 +222,9 @@ export function patchHost(over: Record<string, unknown>): () => void {
 
 function useQuery(opts: UseQueryOptions<unknown>): QueryResult {
   env.queries.push({ key: opts.queryKey, enabled: opts.enabled !== false, fn: opts.queryFn, interval: opts.refetchInterval })
-  const answer = env.queryData[String(opts.queryKey[1])]
+  const name = String(opts.queryKey[1])
+  // A suite injecting only legacy `cards` keeps exercising the pre-`/workstreams` fallback path.
+  const answer = env.queryData[name] ?? (name === 'workstreams' ? env.queryData['cards'] : undefined)
   if (answer === undefined) return LOADING
   return typeof answer === 'function' ? answer(opts) : answer
 }

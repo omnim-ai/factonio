@@ -466,7 +466,7 @@ function readMain() {
   return {
     sections: sectionsOf(p.tree, p.strips),
     drawers: Object.fromEntries(MAIN_DRAWERS.map(id => [id, readDrawer(p.tree, id)])),
-    queries: { cards: keys(q => kind(q) === 'cards'), trail: keys(q => kind(q) === 'trail'), other: keys(q => !['cards', 'trail'].includes(kind(q))) },
+    queries: { cards: keys(q => kind(q) === 'workstreams'), trail: keys(q => kind(q) === 'trail'), other: keys(q => !['workstreams', 'trail'].includes(kind(q))) },
   }
 }
 let mainCache: ReturnType<typeof readMain> | null = null
@@ -533,7 +533,7 @@ describe('sidebar workstream mode badges and the investigation report', () => {
   })
 
   test('adds no polling: the pane only queries /cards and /trail', () => {
-    expect(main().queries).toEqual({ cards: ['factonio/cards/sess_demo'], trail: ['factonio/trail/200'], other: [] })
+    expect(main().queries).toEqual({ cards: ['factonio/workstreams/sess_demo'], trail: ['factonio/trail/200'], other: [] })
   })
 })
 
