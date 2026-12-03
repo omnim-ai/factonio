@@ -15,7 +15,7 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 
 from ..config import get_repo, resolve_merge_method, single_line
 from ..git_cli import git_err
-from ..metrics import capture_metrics_snapshot, card_expected_head, card_targets, classify_phase
+from ..metrics import capture_metrics_snapshot, card_targets, classify_phase
 from ..store_kanban import (
     chunked_in_query,
     load_runs_by_task,
@@ -519,17 +519,60 @@ def _run_head_sha(runs: Sequence[Mapping[str, Any]]) -> Optional[str]:
     return str(sha) if is_full_sha(sha) else None
 
 
+# shortcut: mirrors the private, formal-pinned `verification._card_header_block` (pinned by a parity test);
+# export a public helper from verification.py at its next formal sync and import that instead.
+_SECTION_HEADING_RE = re.compile(r"^[ \t]*##(?:[ \t]|$)", re.MULTILINE)
+_UNTRUSTED_HEADING_RE = re.compile(
+    r"[ \t]*##[ \t]+(?:Request|Unit|Brief|Description|Problem|Instructions|Prior Institutional Memory)", re.IGNORECASE
+)
+_EXPECTED_HEAD_LABEL = "- Expected HEAD SHA:"
+
+
+def _card_header(body: Any) -> str:
+    """The orchestrator-written card header: everything before the first ``##`` heading after the leading one
+    (``""`` for non-strings or a body opening with a free-text heading)."""
+    if not isinstance(body, str):
+        return ""
+    text = body.replace("\r\n", "\n").replace("\r", "\n")
+    if _UNTRUSTED_HEADING_RE.match(text):
+        return ""
+    cut = next((m.start() for m in _SECTION_HEADING_RE.finditer(text) if m.start() > 0), len(text))
+    return text[:cut]
+
+
+def _header_expected_head(body: Any) -> tuple[bool, Optional[str]]:
+    """``(stamped, sha)`` from the trusted header's ``- Expected HEAD SHA:`` lines only: ``(False, None)`` when
+    there are none, the one lowercased full SHA they all name, else ``(True, None)`` (malformed or conflicting)."""
+    values = [line.strip()[len(_EXPECTED_HEAD_LABEL):].strip() for line in _card_header(body).splitlines()
+              if line.strip().startswith(_EXPECTED_HEAD_LABEL)]
+    if not values:
+        return False, None
+    shas = {v[1:-1].lower() if len(v) > 2 and v[0] == v[-1] == "`" else v.lower() for v in values}
+    sha = shas.pop() if len(shas) == 1 else None
+    return True, sha if is_full_sha(sha) else None
+
+
+def _legacy_card_head_refusal(
+    task: Mapping[str, Any], runs: Sequence[Mapping[str, Any]], bind: HeadBinding,
+) -> Optional[str]:
+    """A header ``- Expected HEAD SHA:`` stamp binds the card (malformed or conflicting stamps refuse); an
+    unstamped card binds its latest run's ``head_sha``, and one recording neither stays accepted."""
+    stamped, head = _header_expected_head(task.get("body"))
+    if stamped and head is None:
+        return f"Verify card {task.get('id')}: ambiguous or malformed Expected HEAD SHA stamp in card header"
+    refusal = bind(head if stamped else _run_head_sha(runs))
+    return f"Verify card {task.get('id')}: {refusal}" if refusal is not None else None
+
+
 def _legacy_head_refusal(cards: CardRuns, bind: HeadBinding) -> Optional[str]:
-    """Each phase's newest legacy Code / Behavior Check that records a head (``- Expected HEAD SHA:`` stamp, else
-    its latest run's ``head_sha``) must vouch for the live PR head; cards recording none stay accepted."""
+    """Each phase's newest legacy Code / Behavior Check that records a head must vouch for the live PR head."""
     for phase, _label in _LEGACY_REQUIRED_PHASES:
         phase_cards = [c for c in cards if classify_phase(c[0]) == phase]
         newest_at = max((_created_at(task) for task, _ in phase_cards), default=None)
         for task, runs in phase_cards:
-            if _created_at(task) == newest_at:
-                refusal = bind(card_expected_head(task) or _run_head_sha(runs))
-                if refusal is not None:
-                    return f"Verify card {task.get('id')}: {refusal}"
+            refusal = _legacy_card_head_refusal(task, runs, bind) if _created_at(task) == newest_at else None
+            if refusal is not None:
+                return refusal
     return None
 
 

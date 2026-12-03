@@ -727,6 +727,51 @@ class TestMergePrHardening(unittest.TestCase):
         with newest_first:
             self.assertTrue(self._merge(tenant="t-m")[0]["merged"], "an unstamped newest pass still merges")
 
+    def test_legacy_head_stamps_bind_only_from_the_card_header_and_fail_closed(self):
+        from tests._repo_fixtures import _complete
+
+        stale, order = "b" * 40, {}
+        _complete(_verify_card("behavior"), "pass")
+
+        def stamp(code_body: str) -> str:  # each stamped Code Check is the newest one
+            code = _verify_card("code", panel=code_body)
+            _complete(code, "pass")
+            order[code] = float(len(order) + 1)
+            return code
+
+        newest_last = mock.patch("factonio.repos.publish_merge._created_at",
+                                 side_effect=lambda t: order.get(str(t.get("id")), 0.0))
+        newest_last.start()
+        self.addCleanup(newest_last.stop)
+
+        for header, notes, merged in ((SHA, stale, True), (stale, SHA, False)):
+            with self.subTest(header=header[:1], notes=notes[:1]):  # free-text stamps never bind or conflict
+                code = stamp(f"- Expected HEAD SHA: `{header}`\n## Notes\n- Expected HEAD SHA: `{notes}`\n")
+                res, gh = self._merge(tenant="t-m")
+                if merged:
+                    self.assertTrue(res["merged"], res)
+                else:
+                    self._refused(res, gh, f"Verify card {code}: the verdict was recorded for head {stale}")
+        for bad in (f"`{SHA}`\n- Expected HEAD SHA: `{stale}`", "not-a-sha", "", f"`{SHA[:12]}`"):
+            with self.subTest(bad=bad):  # conflicting or malformed header stamps refuse, never pass unbound
+                code = stamp(f"- Expected HEAD SHA: {bad}\n")
+                res, gh = self._merge(tenant="t-m")
+                self._refused(res, gh, f"Verify card {code}: ambiguous or malformed Expected HEAD SHA stamp in card header")
+                self.assertEqual(res["check"], "verify_state")
+        stamp(f"- Expected HEAD SHA: `{SHA.upper()}`\n- Expected HEAD SHA: {SHA}\n")
+        self.assertTrue(self._merge(tenant="t-m")[0]["merged"], "identical header stamps bind their one SHA")
+        stamp("## Unit\n- Expected HEAD SHA: `" + stale + "`\n")  # no header and no run head: unstamped passes
+        self.assertTrue(self._merge(tenant="t-m")[0]["merged"])
+
+    def test_the_header_reader_mirrors_the_verification_card_header(self):
+        from factonio import verification
+        from factonio.repos import publish_merge
+
+        for body in ("- A\n## Notes\n- B", "## Unit\n- A", "## Panel\n- A\n  ##\n- B", "- A\r\n##\r\n- B",
+                     "- A\r## Request\r- B", "#- A\n##x\n- B", None, 7, "", "\t## brief\n- A"):
+            with self.subTest(body=body):
+                self.assertEqual(publish_merge._card_header(body), verification._card_header_block(body))
+
     def test_a_legacy_head_is_read_only_from_the_run_that_supplied_the_verdict(self):
         from factonio.repos import publish_merge
         from tests._repo_fixtures import _complete
@@ -1177,6 +1222,22 @@ class TestPolicyGate(unittest.TestCase):
             res, gh = self._merge_tool(self.merge_args)
         self.assertTrue(res["merged"], res)
         self.assertEqual(gh.merge_flags(), ["--rebase"])
+
+    def test_approved_publish_runs_the_clearance_time_base_after_a_default_branch_change(self):
+        from factonio.repos import update_repo
+
+        self._approve("factonio_publish_pr", self.publish_args)  # base_branch omitted: resolved to main
+        real_consume = self.gate.consume_authorized_escalation
+
+        def consume_then_owner_edits(key: Any) -> bool:
+            ok = real_consume(key)
+            update_repo(REPO, default_branch="release")
+            return ok
+
+        with mock.patch.object(self.gate, "consume_authorized_escalation", side_effect=consume_then_owner_edits), \
+                mock.patch("factonio.agent_tools.publish_pr", return_value={"ok": True, "published": True}) as fake:
+            self.assertTrue(_tool("factonio_publish_pr")(self.publish_args)["published"])
+        self.assertEqual(fake.call_args.kwargs["base_branch"], "main")
 
     def test_e2e_hermes_denial_timeout_or_cancel_leaves_handlers_closed(self):
         for answer in ("deny", "timeout", "cancelled"):
