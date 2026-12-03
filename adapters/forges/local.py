@@ -1,14 +1,17 @@
 """Local Forge Adapter: Changes are branches of a local checkout and land on ``default_branch`` with plain ``git``.
 
 There is no remote: every URL is ``None``, there are no doctor checks, and every git call goes through
-`git_cli`. ``land_change`` lands only the exact verified ``expected_head_sha`` from a clean checkout on any branch
-(switching to the base branch first), verifies the landed tree against ``git merge-tree``, and on any failure rolls the
-base branch back and restores the original checkout.
+`git_cli`. ``land_change`` lands only the exact verified ``expected_head_sha`` from a clean checkout on any branch: it builds
+the landing commit in a throwaway detached worktree, verifies its tree against ``git merge-tree``, publishes it with
+an atomic compare-and-swap of the base branch (so a concurrent writer makes it refuse instead of being overwritten),
+and only then moves the caller's checkout onto the landed base branch. A failure never touches the base branch.
 """
 
 from __future__ import annotations
 
+import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Optional
 
@@ -102,31 +105,42 @@ def _is_clean(cwd: Path) -> bool:
     return proc.returncode == 0 and not proc.stdout
 
 
-def _rollback(cwd: Path, base: str, base_sha: str, start: str, ours: Optional[str] = None) -> str:
-    """Undo a failed landing: reset ``base`` (only while it is checked out, never another branch, and only while its
-    tip is ``base_sha`` or ``ours``, the commit this landing made) and switch back to ``start``; returns what was
-    restored, or the manual recovery needed when the readback disagrees or ``base`` moved under us."""
-    for args in (["cherry-pick", "--abort"], ["merge", "--abort"]):
-        run_git(args, cwd=cwd, capture_errors=True)
-    tip = _rev(cwd, f"refs/heads/{base}")
-    if tip is None or tip not in (base_sha, ours):
-        return (f"ROLLBACK INCOMPLETE: {base!r} moved from {base_sha} to {tip}, a commit this landing did not make, "
-                f"so it was left untouched; reconcile it and check out {start!r} by hand")
-    if _head_branch(cwd) == base:
-        run_git(["reset", "--hard", base_sha], cwd=cwd, capture_errors=True)
-    if start != base and _head_branch(cwd) == base and _is_clean(cwd):
-        run_git(["switch", "--quiet", start], cwd=cwd, capture_errors=True)
-    if _rev(cwd, f"refs/heads/{base}") == base_sha and _head_branch(cwd) == start and _is_clean(cwd):
-        return f"{base!r} was reset to {base_sha}"
-    return (f"ROLLBACK INCOMPLETE: restore {base!r} to {base_sha} and check out {start!r} by hand "
-            "(`git status` shows the leftover state)")
+def _worktrees_on(cwd: Path, branch: str) -> list[Path]:
+    """The (resolved) worktrees that have ``branch`` checked out."""
+    proc = run_git_ro(["worktree", "list", "--porcelain", "-z"], cwd=cwd, capture_errors=True)
+    paths: list[Path] = []
+    current: Optional[Path] = None
+    for field in require_ok(proc, "git worktree list").split("\0"):
+        if field.startswith("worktree "):
+            current = Path(field.removeprefix("worktree ")).resolve()
+        elif field == f"branch refs/heads/{branch}" and current is not None:
+            paths.append(current)
+    return paths
+
+
+def _toplevel(cwd: Path) -> Path:
+    proc = run_git_ro(["rev-parse", "--show-toplevel"], cwd=cwd, capture_errors=True)
+    return Path(require_ok(proc, "git rev-parse --show-toplevel").strip()).resolve()
+
+
+def _sync_checkout(cwd: Path, base: str, base_sha: str, landed: str) -> Optional[str]:
+    """Move the caller's checkout onto the already-published ``landed`` tip of ``base``: a checkout still on ``base``
+    advances its index and files (``read-tree -m -u`` keeps, or refuses to clobber, local edits); any other checkout
+    switches to ``base``. Returns why the checkout could not follow, else ``None``."""
+    try:
+        if _head_branch(cwd) == base:
+            _git(cwd, ["read-tree", "-m", "-u", base_sha, landed], "git read-tree")
+        else:
+            _git(cwd, ["switch", "--quiet", base], "git switch")
+    except (ForgeError, OSError, subprocess.SubprocessError) as exc:
+        return f"the checkout was not moved onto {base!r}: {exc}"
+    return None
 
 
 def _delete_branch(cwd: Path, branch: str, sha: str) -> None:
     """Delete ``branch`` only while it still points at ``sha`` (atomic compare-and-delete) and no worktree has it
     checked out, so commits added after the verification are never dropped."""
-    proc = run_git_ro(["worktree", "list", "--porcelain", "-z"], cwd=cwd, capture_errors=True)
-    if f"branch refs/heads/{branch}" in require_ok(proc, "git worktree list").split("\0"):
+    if _worktrees_on(cwd, branch):
         raise ForgeError(f"branch {branch!r} is checked out in a worktree")
     _git(cwd, ["update-ref", "-d", f"refs/heads/{branch}", sha], "git update-ref -d")
 
@@ -203,12 +217,13 @@ class LocalForgeAdapter:
         except (ValueError, ForgeError) as exc:
             return land_refusal(req, req.change_id, str(exc))
 
-    def _land_precheck(self, cwd: Path, req: LandReq, branch: str, base: str, sha: str) -> tuple[str, str, str]:
-        """``(start_branch, base_sha, expected_tree)`` once the checkout is clean on a branch, ``branch`` is exactly
-        ``sha`` and lands on ``base`` without conflicts by ``req.method``; otherwise `ForgeError` (nothing written)."""
+    def _land_precheck(self, cwd: Path, req: LandReq, branch: str, base: str, sha: str) -> tuple[str, str]:
+        """``(base_sha, expected_tree)`` once the checkout is clean on a branch, ``base`` is checked out in no other
+        worktree, ``branch`` is exactly ``sha`` and lands on ``base`` without conflicts by ``req.method``; otherwise
+        `ForgeError` (nothing written)."""
         if branch == base:
             raise ForgeError(f"cannot land {branch!r} onto itself")
-        start = _current_branch(cwd)
+        _current_branch(cwd)
         status = require_ok(run_git_ro(["status", "--porcelain=v1", "-z", "--untracked-files=no"], cwd=cwd,
                                        capture_errors=True), "git status")
         if status:
@@ -223,7 +238,9 @@ class LocalForgeAdapter:
         tree = _merge_tree(cwd, base_sha, sha)
         if tree is None:
             raise ForgeError(f"{branch!r} does not merge cleanly into {base!r}")
-        return start, base_sha, tree
+        if set(_worktrees_on(cwd, base)) - {_toplevel(cwd)}:
+            raise ForgeError(f"{base!r} is checked out in another worktree")
+        return base_sha, tree
 
     def _apply(self, cwd: Path, req: LandReq, branch: str, sha: str, base_sha: str) -> None:
         if req.method == "fast-forward" or (req.method == "rebase" and _is_ancestor(cwd, base_sha, sha)):
@@ -236,28 +253,42 @@ class LocalForgeAdapter:
         else:
             _git(cwd, ["merge", "--no-ff", "-m", req.commit_title or f"Merge branch '{branch}'", sha], "git merge")
 
-    def _land(self, req: LandReq, cwd: Path, branch: str, base: str, sha: str) -> LandResult:
-        start, base_sha, tree = self._land_precheck(cwd, req, branch, base, sha)
-        ours: Optional[str] = None
+    def _build_landing(self, cwd: Path, req: LandReq, branch: str, sha: str, base_sha: str, tree: str) -> str:
+        """Create the landing commit in a throwaway detached worktree at ``base_sha`` and return its exact OID; no
+        branch, the caller's index or its files are touched, and the worktree is always removed."""
+        tmp = Path(tempfile.mkdtemp(prefix="factonio-land-"))
+        work = tmp / "worktree"
         try:
-            if start != base:
-                _git(cwd, ["switch", "--quiet", base], "git switch")
-            if _rev(cwd, "HEAD") != base_sha:
-                raise ForgeError(f"{base!r} moved from {base_sha} after the precheck")
-            self._apply(cwd, req, branch, sha, base_sha)
-            ours = _rev(cwd, f"refs/heads/{base}")
-            if _rev(cwd, "HEAD", "tree") != tree or _current_branch(cwd) != base:
-                raise ForgeError(f"landed tree on {base!r} does not match the verified merge of {sha}")
+            _git(cwd, ["worktree", "add", "--quiet", "--detach", str(work), base_sha], "git worktree add")
+            self._apply(work, req, branch, sha, base_sha)
+            landed = _rev(work, "HEAD")
+            if landed is None or _rev(work, "HEAD", "tree") != tree:
+                raise ForgeError(f"the landing commit does not match the verified merge of {sha}")
+            return landed
+        finally:
+            run_git(["worktree", "remove", "--force", str(work)], cwd=cwd, capture_errors=True)
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def _land(self, req: LandReq, cwd: Path, branch: str, base: str, sha: str) -> LandResult:
+        base_sha, tree = self._land_precheck(cwd, req, branch, base, sha)
+        try:
+            landed = self._build_landing(cwd, req, branch, sha, base_sha, tree)
         except (ForgeError, OSError, subprocess.SubprocessError) as exc:
-            return land_refusal(req, branch, f"{exc}; {_rollback(cwd, base, base_sha, start, ours)}")
-        landed = _rev(cwd, "HEAD")
-        error = None
+            return land_refusal(req, branch, f"{exc}; {base!r} and the checkout were left untouched")
+        cas = run_git(["update-ref", "-m", f"factonio: land {branch}", f"refs/heads/{base}", landed, base_sha],
+                      cwd=cwd, capture_errors=True)
+        if cas.returncode != 0:
+            return land_refusal(req, branch, f"{base!r} moved from {base_sha} during the landing, so nothing was "
+                                             f"published and the new tip was kept: {cas.stderr.strip()}")
+        problems = [_sync_checkout(cwd, base, base_sha, landed)]
         if req.delete_branch:
             try:
                 _delete_branch(cwd, branch, sha)
             except ForgeError as exc:
-                error = f"landed, but {exc}"
-        return LandResult(ok=True, change_id=branch, method=req.method, merged=True, landed_sha=landed, error=error)
+                problems.append(str(exc))
+        found = "; ".join(p for p in problems if p)
+        return LandResult(ok=True, change_id=branch, method=req.method, merged=True, landed_sha=landed,
+                          error=f"landed, but {found}" if found else None)
 
     def close_change(self, req: CloseChangeReq) -> CloseChangeResult:
         """A local Change closes by deleting its branch (``delete_branch`` must be set); a missing branch is

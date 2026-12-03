@@ -580,46 +580,58 @@ class TestLocalAdapter(unittest.TestCase):
         res = self.local.close_change(CloseChangeReq(self.repo, "wip", "abandoned", delete_branch=True, checkout=self.cwd))
         self.assertEqual((res.ok, res.error), (False, "branch 'wip' is checked out in a worktree"))
 
-    def test_an_incomplete_rollback_is_reported_not_claimed(self) -> None:
+    def test_a_concurrent_base_writer_is_never_overwritten_or_reset(self) -> None:
         mod = sys.modules["factonio.adapters.forges.local"]
-        real_git, real_run = mod._git, mod.run_git
+        real_precheck, real_apply = mod.LocalForgeAdapter._land_precheck, mod.LocalForgeAdapter._apply
+        foreign: list[str] = []
 
-        def failing_commit(cwd: Path, args: list[str], what: str) -> str:
-            if args[0] == "commit":
-                raise ForgeError("git commit failed: hook rejected")
-            return real_git(cwd, args, what)
-
-        def no_reset(args: list[str], **kw: Any) -> Any:
-            return subprocess.CompletedProcess(args, 1, "", "locked") if args[0] == "reset" else real_run(args, **kw)
-
-        with mock.patch.object(mod, "_git", failing_commit), mock.patch.object(mod, "run_git", no_reset):
-            res = self._land("squash")
-        self.assertFalse(res.ok)
-        self.assertIn("ROLLBACK INCOMPLETE: restore 'main' to", res.error)
-        self.assertNotIn("was reset", res.error)
-
-    def test_rollback_never_resets_a_base_that_moved_under_the_landing(self) -> None:
-        mod = sys.modules["factonio.adapters.forges.local"]
-        real_precheck = mod.LocalForgeAdapter._land_precheck
-        drifted: list[str] = []
-
-        def drifting_precheck(adapter: Any, *args: Any) -> Any:
+        def precheck_then_writer(adapter: Any, *args: Any) -> Any:
             out = real_precheck(adapter, *args)
-            drifted.append(self._advance_main())
+            foreign.append(_commit(self.cwd, {"other.txt": "other writer\n"}, "external writer"))
             return out
 
-        def drifting_apply(adapter: Any, cwd: Path, *args: Any) -> None:
-            drifted.append(self._advance_main())
-            raise ForgeError("git merge failed: rejected")
+        def apply_then_writer(adapter: Any, *args: Any) -> None:
+            real_apply(adapter, *args)
+            foreign.append(_commit(self.cwd, {"other.txt": "other writer\n"}, "external writer"))
 
-        for name, patch in (("_land_precheck", drifting_precheck), ("_apply", drifting_apply)):
-            with self.subTest(drift=name), mock.patch.object(mod.LocalForgeAdapter, name, patch):
-                res = self._land("fast-forward")
-                self.assertFalse(res.ok)
-                self.assertIn(f"ROLLBACK INCOMPLETE: 'main' moved from {self.base} to {drifted[-1]}", res.error)
-                self.assertNotIn("was reset", res.error)
-                self.assertEqual(_git(self.cwd, "rev-parse", "main"), drifted[-1])
-                _git(self.cwd, "reset", "-q", "--hard", self.base)
+        for name, patch in (("_land_precheck", precheck_then_writer), ("_apply", apply_then_writer)):
+            for method in ("merge", "squash", "rebase", "fast-forward"):
+                with self.subTest(after=name, method=method), mock.patch.object(mod.LocalForgeAdapter, name, patch):
+                    self.setUp()
+                    res = self._land(method, delete_branch=True)
+                    self.assertEqual((res.ok, res.merged, res.landed_sha), (False, False, None))
+                    self.assertIn(f"'main' moved from {self.base} during the landing", res.error)
+                    self.assertEqual(_git(self.cwd, "rev-parse", "main"), foreign[-1])
+                    self.assertEqual((self.cwd / "other.txt").read_text(encoding="utf-8"), "other writer\n")
+                    self.assertEqual(_git(self.cwd, "show", "main:a.txt"), "a")
+                    self.assertEqual(_git(self.cwd, "rev-parse", "feat/x"), self.head)
+                    self.assertEqual((_git(self.cwd, "status", "--porcelain"), _git(self.cwd, "worktree", "list",
+                                                                                     "--porcelain").count("worktree ")), ("", 1))
+
+    def test_landing_never_moves_a_base_checked_out_elsewhere_and_reports_an_unsynced_checkout(self) -> None:
+        other = self.cwd.parent / "other"
+        _git(self.cwd, "switch", "-q", "feat/x")
+        _git(self.cwd, "worktree", "add", "-q", str(other), "main")
+        self.assertIn("'main' is checked out in another worktree", self._land("merge").error)
+        self.assertEqual(_git(self.cwd, "rev-parse", "main"), self.base)
+        _git(self.cwd, "worktree", "remove", str(other))
+        mod = sys.modules["factonio.adapters.forges.local"]
+        real = mod._git
+
+        def failing_sync(cwd: Path, args: list[str], what: str) -> str:
+            if args[0] in ("read-tree", "switch"):
+                raise ForgeError(f"{what} failed: locked")
+            return real(cwd, args, what)
+
+        for start in ("main", "feat/x"):
+            with self.subTest(start=start), mock.patch.object(mod, "_git", failing_sync):
+                self.setUp()
+                _git(self.cwd, "switch", "-q", start)
+                res = self._land("merge")
+                self.assertEqual((res.ok, res.merged), (True, True))
+                self.assertEqual(_git(self.cwd, "rev-parse", "main"), res.landed_sha)
+                self.assertIn("landed, but the checkout was not moved onto 'main'", res.error)
+                self.assertEqual(_git(self.cwd, "branch", "--show-current"), start)
 
     def test_feature_checkout_refusals_restore_the_checkout(self) -> None:
         _git(self.cwd, "switch", "-q", "feat/x")
@@ -638,7 +650,7 @@ class TestLocalAdapter(unittest.TestCase):
 
         with mock.patch("factonio.adapters.forges.local._git", failing_commit):
             res = self._land("squash", delete_branch=True)
-        self.assertIn(f"'main' was reset to {self.base}", res.error)
+        self.assertIn("'main' and the checkout were left untouched", res.error)
         self.assertEqual((_git(self.cwd, "branch", "--show-current"), _git(self.cwd, "rev-parse", "main")),
                          ("feat/x", self.base))
         self.assertEqual((_git(self.cwd, "rev-parse", "feat/x"), _git(self.cwd, "status", "--porcelain")),
@@ -671,7 +683,7 @@ class TestLocalAdapter(unittest.TestCase):
         self.assertIn("already merged", self._land("merge").error)
         self.assertEqual(self.local.inspect_change(self.repo, "feat/x", checkout=self.cwd).state, "merged")
 
-    def test_a_failed_landing_rolls_the_base_back(self) -> None:
+    def test_a_failed_landing_leaves_the_base_untouched(self) -> None:
         real = sys.modules["factonio.adapters.forges.local"]._git
 
         def failing_commit(cwd: Path, args: list[str], what: str) -> str:
@@ -682,7 +694,7 @@ class TestLocalAdapter(unittest.TestCase):
         with mock.patch("factonio.adapters.forges.local._git", failing_commit):
             res = self._land("squash")
         self.assertFalse(res.ok)
-        self.assertIn(f"'main' was reset to {self.base}", res.error)
+        self.assertIn("'main' and the checkout were left untouched", res.error)
         self.assertEqual(_git(self.cwd, "rev-parse", "HEAD"), self.base)
         self.assertEqual(_git(self.cwd, "status", "--porcelain", "--untracked-files=no"), "")
 
