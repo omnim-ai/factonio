@@ -365,9 +365,12 @@ function isDefinedOnly(i: CollapsedHeaderInput): boolean {
   return i.mode?.kind !== 'investigate' && !units.length && framing.define === 'done' && framing.design !== 'queued'
 }
 
+// Planned units not spawned yet keep the workstream out of Tier 5, so Row 1 agrees with Row 2's `n/total`.
+const hasUnspawned = (i: CollapsedHeaderInput): boolean => (validPlannedUnits(i.meta, i.mode?.kind) ?? 0) > i.part.units.length
+
 function isQueued(i: CollapsedHeaderInput): boolean {
   const { units, framing } = i.part
-  return units.some(u => u.state === 'queued') || framing.define === 'queued' || framing.design === 'queued' || i.wsState === 'active'
+  return units.some(u => u.state === 'queued') || framing.define === 'queued' || framing.design === 'queued' || i.wsState === 'active' || hasUnspawned(i)
 }
 
 // Tier 4: waiting (`Waiting on CI` > `Defined` > `Queued`).
@@ -438,8 +441,8 @@ export function collapsedWorkstreamProgress(units: readonly CollapsedUnit[], pla
 
 const FRAMING_NOTES: ReadonlyArray<readonly ['define' | 'design', string, string]> = [
   ['design', 'awaiting', 'Design preview waiting for review'], ['design', 'running', 'Design running · no units yet'],
-  ['define', 'running', 'Define running · no units yet'], ['define', 'done', 'Define done · awaiting units'],
-  ['define', 'attention', 'Define needs attention'], ['design', 'attention', 'Design needs attention'],
+  ['define', 'running', 'Define running · no units yet'], ['define', 'attention', 'Define needs attention'],
+  ['design', 'attention', 'Design needs attention'], ['define', 'done', 'Define done · awaiting units'],
   ['define', 'queued', 'Define queued · no units yet'], ['design', 'queued', 'Design queued · no units yet']
 ]
 

@@ -554,6 +554,9 @@ describe('collapsedWorkstreamStatus', () => {
     expect(st({ define: 'queued' })).toEqual(['Queued', 'wait', false])
     expect(st({ design: 'queued' })).toEqual(['Queued', 'wait', false])
     expect(st({ wsState: 'active', units: [PASSED_U] })).toEqual(['Queued', 'wait', false])
+    expect(st({ units: [PASSED_U], meta: { planned_units: 2 } })).toEqual(['Queued', 'wait', false])
+    expect(st({ define: 'done', meta: { planned_units: 2 } })).toEqual(['Defined', 'wait', false])
+    expect(st({ units: [MERGED_U], kind: 'investigate', meta: { planned_units: 3 } })).toEqual(['Merged', 'ok', false])
   })
   test('tier 5: Report ready > Merged > Done', () => {
     expect(st({ kind: 'investigate', report: true, define: 'done' })).toEqual(['Report ready', 'ok', false])
@@ -614,7 +617,8 @@ describe('collapsedFramingNote', () => {
     const cases: [string | null, string | null, string][] = [
       ['running', 'awaiting', 'Design preview waiting for review'], ['done', 'running', 'Design running · no units yet'],
       ['running', 'queued', 'Define running · no units yet'], ['done', 'queued', 'Define done · awaiting units'], ['done', null, 'Define done · awaiting units'],
-      ['attention', 'queued', 'Define needs attention'], ['queued', 'attention', 'Design needs attention'], ['queued', null, 'Define queued · no units yet'],
+      ['attention', 'queued', 'Define needs attention'], ['queued', 'attention', 'Design needs attention'], ['done', 'attention', 'Design needs attention'],
+      ['attention', 'done', 'Define needs attention'], ['queued', null, 'Define queued · no units yet'],
       [null, 'queued', 'Design queued · no units yet'], [null, null, 'No units yet'], ['weird', 'skipped', 'No units yet'],
     ]
     for (const [define, design, want] of cases) expect([define, design, collapsedFramingNote({ define, design }, 'feature')]).toEqual([define, design, want])
@@ -631,6 +635,14 @@ describe('collapsedWorkstreamHeader', () => {
     expect([d.status.text, d.progress.barMode, d.note]).toEqual(['Defined', 'none', 'Define done · awaiting units'])
     const inv = collapsedWorkstreamHeader(hin({ kind: 'investigate', report: true, define: 'done', meta: { planned_units: 2 } }))
     expect([inv.status.text, inv.progress.totalUnits, inv.note]).toEqual(['Report ready', 0, 'No code changes'])
+  })
+  test('Row 1 never reads complete while planned units remain unspawned', () => {
+    const part = collapsedWorkstreamHeader(hin({ units: [MERGED_U], define: 'done', meta: { planned_units: 3 } }))
+    expect([part.status, part.progress.doneUnits, part.progress.totalUnits, part.progress.breakdown])
+      .toEqual([{ text: 'Queued', tone: 'wait', running: false }, 1, 3, '1 merged · 2 awaiting build'])
+    const all = collapsedWorkstreamHeader(hin({ units: [MERGED_U, MERGED_U, MERGED_U], define: 'done', meta: { planned_units: 3 } }))
+    expect([all.status, all.progress.doneUnits, all.progress.totalUnits, all.progress.allDone])
+      .toEqual([{ text: 'Merged', tone: 'ok', running: false }, 3, 3, true])
   })
   const unitArb = fc.constantFrom(MERGED_U, BUILDING_U, VERIFYING_U, REJECTED_U, BLOCKED_U, INCONCLUSIVE_U, CI_U, PASSED_U, cu())
   const stepArb = fc.constantFrom(null, 'done', 'running', 'queued', 'attention', 'awaiting', 'skipped')
