@@ -2976,10 +2976,16 @@ function mechanicalVerifyPills(e, gh) {
     out.push({ key: "head_sha", text: e.head_sha.slice(0, 7), title: "Commit" });
   return out;
 }
+function startWorkstreamModeSelected(d, e) {
+  if (d?.decision !== "start_workstream" || !Object.hasOwn(e, "mode"))
+    return e;
+  const { kind: _legacy, ...rest } = e;
+  return rest;
+}
 function evidencePills(d, gh) {
   if (isMechanicalVerifyDecision(d?.decision))
     return mechanicalVerifyPills(safeEvidence(withCanonicalKey(decisionEvidence(d), "mechanical_checks", "local_layer_a")), gh);
-  const e = safeEvidence(decisionEvidence(d));
+  const e = safeEvidence(startWorkstreamModeSelected(d, decisionEvidence(d)));
   const out = [];
   deliveryPills(e, gh, out);
   signalPills(e, out);
@@ -3219,7 +3225,7 @@ function decisionCodeError(decision) {
   return null;
 }
 function workstreamSlugError(workstream) {
-  return workstream && (!WORKSTREAM_SLUG_RE.test(workstream) || workstream.includes("..")) ? "Workstream must be a slug (letters, digits, . _ -)." : null;
+  return workstream && (!WORKSTREAM_SLUG_RE.test(workstream) || workstream.includes("..")) ? "Workstream must be a tenant slug (letters, digits, . _ -)." : null;
 }
 function evidenceJsonError(ev) {
   if (!ev)

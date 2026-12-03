@@ -287,10 +287,18 @@ function mechanicalVerifyPills(e: Evidence, gh: string | null | undefined): Evid
   return out
 }
 
+/** start_workstream evidence with the historical `kind` dropped whenever a raw `mode` is present, so selecting
+ *  before redaction keeps a scrubbed canonical mode from resurrecting the legacy one. */
+function startWorkstreamModeSelected(d: Decision, e: Evidence): Evidence {
+  if (d?.decision !== 'start_workstream' || !Object.hasOwn(e, 'mode')) return e
+  const { kind: _legacy, ...rest } = e
+  return rest
+}
+
 // Ordered evidence pills: { key, text, label?, tone?, href?, title }.
 export function evidencePills(d: Decision, gh: string | null | undefined): EvidencePill[] {
   if (isMechanicalVerifyDecision(d?.decision)) return mechanicalVerifyPills(safeEvidence(withCanonicalKey(decisionEvidence(d), 'mechanical_checks', 'local_layer_a')), gh)
-  const e = safeEvidence(decisionEvidence(d))
+  const e = safeEvidence(startWorkstreamModeSelected(d, decisionEvidence(d)))
   const out: EvidencePill[] = []
   deliveryPills(e, gh, out)
   signalPills(e, out)
@@ -563,7 +571,7 @@ function decisionCodeError(decision: unknown) {
 }
 
 function workstreamSlugError(workstream: string) {
-  return workstream && (!WORKSTREAM_SLUG_RE.test(workstream) || workstream.includes('..')) ? 'Workstream must be a slug (letters, digits, . _ -).' : null
+  return workstream && (!WORKSTREAM_SLUG_RE.test(workstream) || workstream.includes('..')) ? 'Workstream must be a tenant slug (letters, digits, . _ -).' : null
 }
 
 // Optional evidence must be a JSON object of at most 16 KiB; empty text is valid.

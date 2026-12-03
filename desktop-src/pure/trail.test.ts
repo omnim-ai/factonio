@@ -671,7 +671,7 @@ describe('validateDecisionDraft', () => {
     for (const decision of ['a b', 'a\tb']) expect(validateDecisionDraft({ ...ok, decision })).toEqual({ decision: 'Use a short code without spaces, e.g. override_gate.' })
   })
   test('workstream slug', () => {
-    const err = { workstream: 'Workstream must be a slug (letters, digits, . _ -).' }
+    const err = { workstream: 'Workstream must be a tenant slug (letters, digits, . _ -).' }
     for (const workstream of ['ok-1.x_y', '  ', '', 'a'.repeat(128), ' t ']) expect(validateDecisionDraft({ ...ok, workstream })).toEqual({})
     for (const workstream of ['-bad', 'a..b', 'a'.repeat(129), 'a b', 'é']) expect(validateDecisionDraft({ ...ok, workstream })).toEqual(err)
   })
@@ -850,5 +850,11 @@ describe('mixed-era /trail wire reads (canonical workstream / mode first, legacy
     expect(modePill({ mode: null, kind: 'bug' })).toEqual([])
     expect(modePill({ mode: 3, kind: 'bug' })).toEqual([])
     expect(evidencePills(raw({ decision: 'start_workstream', evidence: { mode: null, kind: 'bug' } }), null)).toEqual([])
+  })
+  test('a redacted canonical start_workstream mode never resurrects the historical kind', () => {
+    expect(evidencePills({ id: 'd', decision: 'start_workstream', evidence: { mode: 'holdout/x', kind: 'bug' } }, null)).toEqual([])
+    expect(evidencePills({ id: 'd', decision: 'start_workstream', evidence: { kind: 'bug' } }, null).map(p => p.text)).toEqual(['bug'])
+    expect(evidencePills({ id: 'd', decision: 'start_workstream', evidence: { mode: 'bug' } }, null).map(p => p.text)).toEqual(['bug'])
+    expect(evidencePills({ id: 'd', decision: 'note', evidence: { mode: 'holdout/x', kind: 'bug' } }, null).map(p => p.key)).toEqual(['kind'])
   })
 })
