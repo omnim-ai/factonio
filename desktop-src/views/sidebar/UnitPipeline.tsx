@@ -24,7 +24,7 @@ export interface SpineProps {
   checks: UnitChecks | null | undefined
   /** Current-round lanes of every active Verification Panel of the unit. */
   lanes: readonly PanelLane[]
-  /** Current-round cards: a standard-Rigor Code / Behavior cell's lab row reads its newest Verify Card. */
+  /** Current-round cards: a standard-Rigor Code / Behavior cell's model row reads its newest Verify Card. */
   currentCards?: readonly Card[]
   durations: Readonly<Record<'build' | 'code' | 'behavior', CardTimerTarget | null>>
   git: GitKind
@@ -116,10 +116,10 @@ function checksStage(p: SpineProps, c: UnitChecks) {
   </div>
 }
 
-// Lane rows stack vertically, one `<vendor> <mark> <timer>` per row; a running lane's timer ticks in its own leaf.
+// Lane rows stack vertically, one `<model> <mark> <timer>` per row (full `provider/model` on hover); a running lane's timer ticks in its own leaf.
 function laneRow(m: LaneMark, i: number, anchorMs: number | null) {
-  return <span key={`m${i}`} className="fc-vf-mark" data-tone={m.tone} data-status={m.status ?? undefined}>
-    <span key="v" className="fc-vf-mark-v">{m.vendor}</span>
+  return <span key={`m${i}`} className="fc-vf-mark" data-tone={m.tone} data-status={m.status ?? undefined} title={m.title ?? undefined}>
+    <span key="v" className="fc-vf-mark-v">{m.label}</span>
     <b key="g" className="fc-vf-mark-g">{m.mark}</b>
     {m.durationSeconds !== null ? <CardDuration key="d" baseSeconds={m.durationSeconds} running={m.status === 'running'} anchorMs={anchorMs} className="fc-vf-cell-dur" /> : null}
   </span>

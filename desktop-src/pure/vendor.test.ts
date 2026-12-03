@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import fc from 'fast-check'
-import { ROUTER_PROVIDERS, VENDOR_ALIASES, inferModelVendor, resolveCardVendor, verifyCardVendorBadge } from './vendor'
+import { ROUTER_PROVIDERS, VENDOR_ALIASES, inferModelVendor, panelLaneModel, resolveCardModel, resolveCardVendor, resolveLaneModel, shortModelName, verifyCardModelBadge } from './vendor'
 
 // Deterministic: every property runs with a fixed seed.
 const FC = { seed: 1409, numRuns: 100 } as const
@@ -116,19 +116,100 @@ describe('resolveCardVendor', () => {
   })
 })
 
-describe('verifyCardVendorBadge', () => {
-  test('a panel lane keeps its panel chip on any phase', () => {
-    expect(verifyCardVendorBadge({ panel_vendor: ' openai ', model: 'claude' }, false)).toEqual({ vendor: 'openai', kind: 'panel' })
-    expect(verifyCardVendorBadge({ panel_vendor: 'unknown' }, true)).toEqual({ vendor: 'unknown', kind: 'panel' })
+describe('shortModelName', () => {
+  test('strips every leading provider/vendor prefix', () => {
+    expect(['vertex/google/gemini-4-neon', 'google/gemini-4-neon', 'openai-codex/gpt-6.1-sol', 'anthropic/claude-opus-5', ' gpt-6.1-sol ', 'a / b '].map(shortModelName))
+      .toEqual(['gemini-4-neon', 'gemini-4-neon', 'gpt-6.1-sol', 'claude-opus-5', 'gpt-6.1-sol', 'b'])
   })
-  test('a standard Verify Card shows its resolved vendor; other Cards stay unchanged', () => {
-    expect(verifyCardVendorBadge({ provider: 'openai', model: 'gpt-6' }, true)).toEqual({ vendor: 'openai', kind: 'verify' })
-    expect(verifyCardVendorBadge({ vendor: 'google' }, true)).toEqual({ vendor: 'google', kind: 'verify' })
-    expect(verifyCardVendorBadge({ provider: 'openai', model: 'gpt-6' }, false)).toBeNull()
-    expect(verifyCardVendorBadge({ provider: 'openrouter', model: 'mystery' }, true)).toBeNull()
+  test('absent, placeholder, malformed or tainted models fail closed to null', () => {
+    for (const raw of [undefined, null, 7, '', '   ', '(profile default)', ' (Profile Default) ', 'anthropic/', 'x/ ', 'a/(profile default)', 'holdout/claude', 'claude-holdout', 'hold_out/x/claude']) expect(shortModelName(raw)).toBeNull()
   })
-  test('a tainted panel stamp yields no chip at all', () => {
-    expect(verifyCardVendorBadge({ panel_vendor: 'holdout', model: 'claude' }, true)).toBeNull()
-    expect(verifyCardVendorBadge({ panel_vendor: '  ', model: 'claude' }, true)).toEqual({ vendor: 'anthropic', kind: 'verify' })
+  test('property: a result is trimmed, slash-free, non-blank and barrier-clean', () => {
+    const seg = fc.oneof(fc.string(), fc.constantFrom('holdout', 'anthropic', ' gpt-6 ', '(profile default)', ''))
+    fc.assert(fc.property(fc.array(seg, { minLength: 1, maxLength: 4 }), parts => {
+      const raw = parts.join('/')
+      const s = shortModelName(raw)
+      if (s === null) return
+      expect(s.trim()).toBe(s)
+      expect(s.length > 0 && !s.includes('/')).toBe(true)
+      expect(s.toLowerCase().includes('holdout')).toBe(false)
+      expect(raw.trim().endsWith(s)).toBe(true)
+    }), FC)
+  })
+})
+
+describe('resolveCardModel / panelLaneModel', () => {
+  test('short name plus full provider/model without duplicating the prefix', () => {
+    expect(resolveCardModel({ provider: 'anthropic', model: 'claude-opus-5' })).toEqual({ short: 'claude-opus-5', full: 'anthropic/claude-opus-5' })
+    expect(resolveCardModel({ provider: ' google ', model: 'google/gemini-4-neon' })).toEqual({ short: 'gemini-4-neon', full: 'google/gemini-4-neon' })
+    expect(resolveCardModel({ provider: 'vertex', model: 'google/gemini-4-neon' })).toEqual({ short: 'gemini-4-neon', full: 'vertex/google/gemini-4-neon' })
+    expect(resolveCardModel({ provider: '  ', model: ' gpt-6.1-sol ' })).toEqual({ short: 'gpt-6.1-sol', full: 'gpt-6.1-sol' })
+    expect(resolveCardModel({ provider: 3, model: 'gpt-6.1-sol' })).toEqual({ short: 'gpt-6.1-sol', full: 'gpt-6.1-sol' })
+  })
+  test('an absent, malformed or tainted model or provider fails closed', () => {
+    expect(resolveCardModel({ provider: 'anthropic', model: '(profile default)' })).toBeNull()
+    expect(resolveCardModel({ provider: 'anthropic', model: 'anthropic/' })).toBeNull()
+    expect(resolveCardModel({ provider: 'holdout', model: 'claude' })).toBeNull()
+    expect(resolveCardModel({ provider: 'openai', model: 'holdout/gpt' })).toBeNull()
+    expect(resolveCardModel(null)).toBeNull()
+  })
+  test('panel lanes store the full clean model, (profile default) when absent, unknown when tainted', () => {
+    expect(panelLaneModel({ provider: 'openai', model: 'gpt-6.1-sol' })).toBe('openai/gpt-6.1-sol')
+    expect(panelLaneModel({ provider: 'openai' })).toBe('(profile default)')
+    expect(panelLaneModel({ provider: ' ', model: ' ' })).toBe('(profile default)')
+    expect(panelLaneModel({ provider: 'holdout' })).toBe('unknown')
+    expect(panelLaneModel({ provider: 'holdout', model: 'gpt' })).toBe('unknown')
+    expect(panelLaneModel({ model: 'x/holdout' })).toBe('unknown')
+  })
+})
+
+describe('resolveLaneModel', () => {
+  test('a lane shows its short model with the full model on hover', () => {
+    expect(resolveLaneModel({ vendor: 'google', model: 'vertex/google/gemini-4-neon' })).toEqual({ label: 'gemini-4-neon', full: 'vertex/google/gemini-4-neon' })
+    expect(resolveLaneModel({ vendor: 'openai', provider: 'openai-codex', model: 'gpt-6.1-sol' })).toEqual({ label: 'gpt-6.1-sol', full: 'openai-codex/gpt-6.1-sol' })
+  })
+  test('a legacy model-less lane falls back to its clean vendor, else unknown', () => {
+    expect(resolveLaneModel({ vendor: ' openai ', model: '(profile default)' })).toEqual({ label: 'openai', full: null })
+    expect(resolveLaneModel({ vendor: 'openai' })).toEqual({ label: 'openai', full: null })
+    for (const vendor of ['', '  ', 7, 'holdout/x', undefined]) expect(resolveLaneModel({ vendor })).toEqual({ label: 'unknown', full: null })
+    expect(resolveLaneModel({ vendor: 'openai', provider: 'holdout' })).toEqual({ label: 'unknown', full: null })
+  })
+  test('an unknown or tainted model reads unknown, never its vendor', () => {
+    expect(resolveLaneModel({ vendor: 'openai', model: 'Unknown' })).toEqual({ label: 'unknown', full: null })
+    expect(resolveLaneModel({ vendor: 'openai', model: 'holdout/gpt' })).toEqual({ label: 'unknown', full: null })
+    expect(resolveLaneModel({ vendor: 'openai', provider: 'holdout', model: 'gpt' })).toEqual({ label: 'unknown', full: null })
+    expect(resolveLaneModel({ vendor: 'openai', model: 'openai/' })).toEqual({ label: 'unknown', full: null })
+  })
+  test('property: the label is never blank or tainted, the tooltip never tainted', () => {
+    const word = fc.oneof(fc.string(), fc.constantFrom('holdout', 'a/holdout', '(profile default)', 'unknown', 'anthropic/claude-opus-5', ' openai '))
+    fc.assert(fc.property(fc.record({ vendor: fc.option(word), provider: fc.option(word), model: fc.option(word) }), lane => {
+      const { label, full } = resolveLaneModel(lane)
+      expect(label.trim().length > 0 && label.trim() === label).toBe(true)
+      expect(label.toLowerCase().includes('holdout')).toBe(false)
+      expect(full === null || !full.toLowerCase().includes('holdout')).toBe(true)
+    }), FC)
+  })
+})
+
+describe('verifyCardModelBadge', () => {
+  test('a panel lane chip shows its short model on any phase; a legacy lane its vendor', () => {
+    expect(verifyCardModelBadge({ panel_vendor: ' openai ', provider: 'openai', model: 'gpt-6.1-sol' }, false)).toEqual({ label: 'gpt-6.1-sol', title: 'openai/gpt-6.1-sol', kind: 'panel', vendor: 'openai', model: 'gpt-6.1-sol' })
+    expect(verifyCardModelBadge({ panel_id: 'p1', model: 'google/gemini-4-neon' }, true)).toEqual({ label: 'gemini-4-neon', title: 'google/gemini-4-neon', kind: 'panel', vendor: null, model: 'gemini-4-neon' })
+    expect(verifyCardModelBadge({ panel_vendor: 'unknown' }, true)).toEqual({ label: 'unknown', title: 'Panel lane', kind: 'panel', vendor: 'unknown', model: null })
+    expect(verifyCardModelBadge({ panel_id: 'p1' }, true)).toBeNull()
+  })
+  test('a standard Verify Card shows its short model; other Cards stay unchanged', () => {
+    expect(verifyCardModelBadge({ provider: 'anthropic', model: 'claude-opus-5' }, true)).toEqual({ label: 'claude-opus-5', title: 'anthropic/claude-opus-5', kind: 'verify', vendor: null, model: 'claude-opus-5' })
+    expect(verifyCardModelBadge({ provider: 'openai', model: 'gpt-6' }, false)).toBeNull()
+    expect(verifyCardModelBadge({ vendor: 'google' }, true)).toBeNull()
+    expect(verifyCardModelBadge({ panel_vendor: '  ', model: 'claude' }, true)).toEqual({ label: 'claude', title: 'claude', kind: 'verify', vendor: null, model: 'claude' })
+  })
+  test('a tainted stamp, model or provider yields no chip at all', () => {
+    expect(verifyCardModelBadge({ panel_vendor: 'holdout', model: 'claude' }, true)).toBeNull()
+    expect(verifyCardModelBadge({ panel_id: 'holdout/p', model: 'claude' }, true)).toBeNull()
+    expect(verifyCardModelBadge({ panel_vendor: 'openai', model: 'holdout/gpt' }, true)).toBeNull()
+    expect(verifyCardModelBadge({ panel_vendor: 'openai', provider: 'holdout', model: 'gpt' }, true)).toBeNull()
+    expect(verifyCardModelBadge({ panel_vendor: 'openai', provider: 'holdout' }, true)).toBeNull()
+    expect(verifyCardModelBadge({ provider: 'holdout', model: 'gpt' }, true)).toBeNull()
   })
 })

@@ -1382,7 +1382,7 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 .fc-vf-cell-m { min-width: 0; padding-left: 14px; display: flex; flex-wrap: wrap; align-items: baseline; gap: 1px 6px; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10.5px; color: var(--ui-text-secondary); overflow-wrap: anywhere; }
 .fc-vf-cell-m > .v { font-weight: 600; color: var(--ui-text-primary); }
 .fc-vf-cell-dur { white-space: nowrap; color: var(--ui-text-secondary); }
-/* AI Verification lab rows: one vendor · mark · timer lane per row at every width (both Rigors) */
+/* AI Verification lab rows: one model · mark · timer lane per row at every width (both Rigors) */
 .fc-vf-cell-m[data-lanes="true"] { padding-left: 0; width: 100%; flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 2px; font-size: 10px; }
 .fc-vf-mark { display: flex; align-items: baseline; gap: 4px; min-width: 0; white-space: nowrap; }
 .fc-vf-mark-v { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
@@ -3600,6 +3600,142 @@ function cardRowDurationView(card, anchorMs, nowMs) {
   };
 }
 
+// desktop-src/pure/vendor.ts
+var FAMILIES = {
+  anthropic: "anthropic claude",
+  openai: "openai gpt chatgpt codex o1 o3 o4 azure",
+  google: "google gemini gemma palm",
+  meta: "meta llama",
+  mistral: "mistral mistralai mixtral codestral devstral magistral ministral pixtral",
+  xai: "xai x-ai grok",
+  deepseek: "deepseek",
+  qwen: "qwen qwq alibaba dashscope",
+  moonshot: "moonshot moonshotai kimi",
+  zhipu: "zai z-ai zhipu glm",
+  cohere: "cohere command",
+  amazon: "amazon nova",
+  nous: "nous nousresearch hermes",
+  minimax: "minimax",
+  microsoft: "microsoft phi",
+  xiaomi: "xiaomi mimo",
+  tencent: "tencent hunyuan hy3 hy4",
+  stepfun: "stepfun step",
+  nvidia: "nvidia nemotron",
+  sakana: "sakana fugu",
+  upstage: "upstage solar",
+  arcee: "arcee trinity"
+};
+var VENDOR_ALIASES = new Map(Object.entries(FAMILIES).flatMap(([family, aliases]) => aliases.split(" ").map((a) => [a, family])));
+var ROUTER_PROVIDERS = new Set([
+  "nous",
+  "nous-portal",
+  "openrouter",
+  "vertex",
+  "vertex-ai",
+  "vertexai",
+  "google-vertex",
+  "bedrock",
+  "aws-bedrock",
+  "azure-foundry",
+  "together",
+  "fireworks",
+  "groq",
+  "deepinfra",
+  "huggingface",
+  "nebius",
+  "nvidia",
+  "kilocode",
+  "gmi",
+  "novita",
+  "opencode-go",
+  "opencode-zen",
+  "chutes",
+  "cerebras",
+  "sambanova",
+  "siliconflow",
+  "portkey",
+  "ollama",
+  "lmstudio",
+  "litellm",
+  "requesty",
+  "copilot",
+  "github-copilot",
+  "ai-gateway",
+  "vercel",
+  "custom"
+]);
+var PREFIXES = [...VENDOR_ALIASES.keys()].filter((a) => a.length >= 4).sort((a, b) => b.length - a.length);
+var PLACEHOLDERS = new Set(["unknown", "none"]);
+function stamp(raw) {
+  if (typeof raw !== "string" || !raw.trim())
+    return;
+  return barrierStr(raw.trim());
+}
+var PROFILE_DEFAULT = "(profile default)";
+var isAbsentModel = (raw) => typeof raw !== "string" || !raw.trim() || raw.trim().toLowerCase() === PROFILE_DEFAULT;
+var taintedProvider = (raw) => typeof raw === "string" && !!raw.trim() && !barrierStr(raw.trim());
+function shortModelName(raw) {
+  if (isAbsentModel(raw))
+    return null;
+  const clean = barrierStr(String(raw).trim());
+  if (!clean)
+    return null;
+  const leaf = clean.slice(clean.lastIndexOf("/") + 1).trim();
+  return leaf.toLowerCase() === PROFILE_DEFAULT ? null : barrierStr(leaf);
+}
+function resolveCardModel(card) {
+  const provider = fieldOf(card, "provider");
+  const model = fieldOf(card, "model");
+  const short = shortModelName(model);
+  if (!short)
+    return null;
+  const cleanModel = barrierStr(String(model).trim());
+  if (!cleanModel)
+    return null;
+  if (typeof provider !== "string" || !provider.trim())
+    return { short, full: cleanModel };
+  const cleanProv = barrierStr(provider.trim());
+  if (!cleanProv)
+    return null;
+  const full = barrierStr(cleanModel.startsWith(`${cleanProv}/`) ? cleanModel : `${cleanProv}/${cleanModel}`);
+  return full ? { short, full } : null;
+}
+function panelLaneModel(card) {
+  if (!isAbsentModel(fieldOf(card, "model")))
+    return resolveCardModel(card)?.full ?? "unknown";
+  return taintedProvider(fieldOf(card, "provider")) ? "unknown" : PROFILE_DEFAULT;
+}
+function resolveLaneModel(lane) {
+  const model = fieldOf(lane, "model");
+  const provider = fieldOf(lane, "provider");
+  if (isAbsentModel(model)) {
+    const vendor = fieldOf(lane, "vendor");
+    const v = !taintedProvider(provider) && typeof vendor === "string" ? barrierStr(vendor.trim()) : null;
+    return { label: v ?? "unknown", full: null };
+  }
+  const m = String(model).trim().toLowerCase() === "unknown" ? null : resolveCardModel({ provider, model });
+  return m ? { label: m.short, full: m.full } : { label: "unknown", full: null };
+}
+function panelCardBadge(card, panelVendor) {
+  if (isAbsentModel(fieldOf(card, "model"))) {
+    if (taintedProvider(fieldOf(card, "provider")) || !panelVendor)
+      return null;
+    return { label: panelVendor, title: "Panel lane", kind: "panel", vendor: panelVendor, model: null };
+  }
+  const m = resolveCardModel(card);
+  return m ? { label: m.short, title: m.full, kind: "panel", vendor: panelVendor ?? null, model: m.short } : null;
+}
+function verifyCardModelBadge(card, isVerifyPhase) {
+  const panelVendor = stamp(fieldOf(card, "panel_vendor"));
+  const panelId = stamp(fieldOf(card, "panel_id"));
+  if (panelVendor === null || panelId === null)
+    return null;
+  if (panelVendor !== undefined || panelId !== undefined)
+    return panelCardBadge(card, panelVendor);
+  const m = isVerifyPhase ? resolveCardModel(card) : null;
+  return m ? { label: m.short, title: m.full, kind: "verify", vendor: null, model: m.short } : null;
+}
+
 // desktop-src/pure/panels.ts
 function panelReadiness(data) {
   const p = data?.verify_panel;
@@ -3727,7 +3863,7 @@ function panelLaneOf(c) {
   return {
     cardId: c.id,
     vendor: c.panel_vendor ? String(c.panel_vendor) : "unknown",
-    model: formatPhaseModelLabel(c),
+    model: panelLaneModel(c),
     phase: c.phase,
     status: c.status,
     verdict: c.verdict ? String(c.verdict).toLowerCase() : null,
@@ -10366,111 +10502,6 @@ function FactonioSettingsPage({ ctx }) {
   });
 }
 
-// desktop-src/pure/vendor.ts
-var FAMILIES = {
-  anthropic: "anthropic claude",
-  openai: "openai gpt chatgpt codex o1 o3 o4 azure",
-  google: "google gemini gemma palm",
-  meta: "meta llama",
-  mistral: "mistral mistralai mixtral codestral devstral magistral ministral pixtral",
-  xai: "xai x-ai grok",
-  deepseek: "deepseek",
-  qwen: "qwen qwq alibaba dashscope",
-  moonshot: "moonshot moonshotai kimi",
-  zhipu: "zai z-ai zhipu glm",
-  cohere: "cohere command",
-  amazon: "amazon nova",
-  nous: "nous nousresearch hermes",
-  minimax: "minimax",
-  microsoft: "microsoft phi",
-  xiaomi: "xiaomi mimo",
-  tencent: "tencent hunyuan hy3 hy4",
-  stepfun: "stepfun step",
-  nvidia: "nvidia nemotron",
-  sakana: "sakana fugu",
-  upstage: "upstage solar",
-  arcee: "arcee trinity"
-};
-var VENDOR_ALIASES = new Map(Object.entries(FAMILIES).flatMap(([family, aliases]) => aliases.split(" ").map((a) => [a, family])));
-var ROUTER_PROVIDERS = new Set([
-  "nous",
-  "nous-portal",
-  "openrouter",
-  "vertex",
-  "vertex-ai",
-  "vertexai",
-  "google-vertex",
-  "bedrock",
-  "aws-bedrock",
-  "azure-foundry",
-  "together",
-  "fireworks",
-  "groq",
-  "deepinfra",
-  "huggingface",
-  "nebius",
-  "nvidia",
-  "kilocode",
-  "gmi",
-  "novita",
-  "opencode-go",
-  "opencode-zen",
-  "chutes",
-  "cerebras",
-  "sambanova",
-  "siliconflow",
-  "portkey",
-  "ollama",
-  "lmstudio",
-  "litellm",
-  "requesty",
-  "copilot",
-  "github-copilot",
-  "ai-gateway",
-  "vercel",
-  "custom"
-]);
-var PREFIXES = [...VENDOR_ALIASES.keys()].filter((a) => a.length >= 4).sort((a, b) => b.length - a.length);
-var str = (v) => typeof v === "string" ? v : "";
-function vendorFromToken(raw) {
-  const token = raw.toLowerCase();
-  const stem = String(token.split(/[-_]/)[0]);
-  const prefix = PREFIXES.find((a) => token.startsWith(a));
-  return VENDOR_ALIASES.get(token) ?? VENDOR_ALIASES.get(stem) ?? (prefix === undefined ? null : VENDOR_ALIASES.get(prefix) ?? null);
-}
-function inferModelVendor(provider, model) {
-  for (const token of str(model).split(/[/.:@\s]+/)) {
-    const vendor = vendorFromToken(token);
-    if (vendor)
-      return barrierStr(vendor);
-  }
-  const prov = str(provider).trim().toLowerCase();
-  return ROUTER_PROVIDERS.has(prov) ? null : barrierStr(vendorFromToken(prov));
-}
-var PLACEHOLDERS = new Set(["unknown", "none"]);
-function stamp(raw) {
-  if (typeof raw !== "string" || !raw.trim())
-    return;
-  return barrierStr(raw.trim());
-}
-function resolveCardVendor(card) {
-  for (const key of ["panel_vendor", "vendor"]) {
-    const v = stamp(fieldOf(card, key));
-    if (v === null)
-      return null;
-    if (v !== undefined && !PLACEHOLDERS.has(v.toLowerCase()))
-      return v;
-  }
-  return inferModelVendor(fieldOf(card, "provider"), fieldOf(card, "model"));
-}
-function verifyCardVendorBadge(card, isVerifyPhase) {
-  const panel = stamp(fieldOf(card, "panel_vendor"));
-  if (panel)
-    return { vendor: panel, kind: "panel" };
-  const vendor = isVerifyPhase ? resolveCardVendor(card) : null;
-  return vendor ? { vendor, kind: "verify" } : null;
-}
-
 // desktop-src/pure/sidebar.ts
 var UNIT_STAGES = ["build", "checks", "code", "behavior", "gate", "history"];
 var STAGE_TONE = { done: "ok", merged: "ok", fast: "ok", attention: "bad", needs_input: "warn", ready: "warn", running: "run" };
@@ -10517,16 +10548,15 @@ var unitGitTone = (badgeTone) => own2(GIT_TONE, badgeTone) ?? "muted";
 var retryChip = (r) => `↻ ${r.n}${r.max ? `/${r.max}` : ""}`;
 var LANE_MARK = { pass: ["✓", "ok"], reject: ["✕", "bad"], inconclusive: ["?", "warn"] };
 var strOrNull = (v) => typeof v === "string" ? v : null;
-function timedMark(vendor, [mark, tone], seconds, status, startedAt) {
-  return { vendor, mark, tone, duration: seconds === null ? null : fmtDur(seconds), durationSeconds: seconds, status: barrierStr(status), startedAt: positiveTs(startedAt) };
+function timedMark({ label, full }, [mark, tone], seconds, status, startedAt) {
+  return { label, title: full, mark, tone, duration: seconds === null ? null : fmtDur(seconds), durationSeconds: seconds, status: barrierStr(status), startedAt: positiveTs(startedAt) };
 }
 var laneSeconds = (l) => l !== null && typeof l === "object" && Object.hasOwn(l, "durationSeconds") ? durationOrNull(fieldOf(l, "durationSeconds")) : startedDurationSeconds(fieldOf(l, "status"), fieldOf(l, "activeDurationSeconds"), fieldOf(l, "elapsedSeconds"));
 function laneMarks(lanes, phase) {
   return arrayOr(lanes).filter((l) => normalizeWirePhase(fieldOf(l, "phase")) === normalizeWirePhase(phase)).map((l) => {
     const status = fieldOf(l, "status");
     const decided = status === "done" ? own2(LANE_MARK, fieldOf(l, "bucket")) : undefined;
-    const vendor = barrierStr(strOrNull(fieldOf(l, "vendor"))?.trim()) ?? "unknown";
-    return timedMark(vendor, decided ?? ["…", "run"], laneSeconds(l), status, fieldOf(l, "startedAt"));
+    return timedMark(resolveLaneModel(l), decided ?? ["…", "run"], laneSeconds(l), status, fieldOf(l, "startedAt"));
   });
 }
 var WORD_ONLY_CELLS = new Set(["queued", "pending", "held", "fast"]);
@@ -10535,12 +10565,12 @@ function standardVerifyMark(cards, stage, state) {
   if (WORD_ONLY_CELLS.has(state))
     return [];
   const card = latestCard(cardsOfStage(cards, stage));
-  const vendor = resolveCardVendor(card);
-  if (!vendor)
+  const model = resolveCardModel(card);
+  if (!model)
     return [];
   const status = fieldOf(card, "status");
   const seconds = startedDurationSeconds(status, fieldOf(card, "active_duration_seconds"), fieldOf(card, "elapsed_seconds"));
-  return [timedMark(vendor, own2(CELL_MARK, state) ?? ["…", "run"], seconds, status, fieldOf(card, "started_at"))];
+  return [timedMark({ label: model.short, full: model.full }, own2(CELL_MARK, state) ?? ["…", "run"], seconds, status, fieldOf(card, "started_at"))];
 }
 function verifyCellMarks(panelLanes, currentCards, stage, phase, state) {
   const lanes = laneMarks(panelLanes, phase);
@@ -11053,17 +11083,20 @@ function CardRowDuration({ card, anchorMs }) {
 // desktop-src/components/PrLink.tsx
 import { jsx as jsx27, jsxs as jsxs25 } from "react/jsx-runtime";
 function VendorChip({ lane, mixed }) {
-  const verdict = lane.bucket || "pending";
+  const { label, full } = resolveLaneModel(lane);
+  const verdict = barrierStr(lane.bucket) ?? "pending";
+  const phase = PHASE_LABEL[String(lane.phase)] || barrierStr(lane.phase) || "lane";
+  const verdictWord = barrierStr(lane.verdict) ?? "running";
   return /* @__PURE__ */ jsxs25("span", {
     className: "fc-sb-vendor",
     "data-verdict": verdict,
-    title: `${PHASE_LABEL[String(lane.phase)] || lane.phase || "lane"} · ${lane.model}: ${lane.verdict || "running"}`,
+    title: barrierStr(`${phase} · ${full ?? label}: ${verdictWord}`) ?? undefined,
     children: [
       /* @__PURE__ */ jsx27(Icon, {
         name: PANEL_GLYPH[verdict],
         size: 10
       }),
-      mixed ? `${lane.vendor} · ${PHASE_LABEL[String(lane.phase)] || lane.phase}` : lane.vendor
+      barrierStr(mixed ? `${label} · ${phase}` : label) ?? "unknown"
     ]
   });
 }
@@ -12204,7 +12237,7 @@ function cardStatusWord(c, f) {
 }
 var vendorBadge = (c) => {
   const stage = stageOfPhase(c.phase);
-  return verifyCardVendorBadge(c, stage === "code" || stage === "behavior");
+  return verifyCardModelBadge(c, stage === "code" || stage === "behavior");
 };
 function cardPhaseTag(c, hidePhaseTag) {
   const label = PHASE_LABEL[String(c.phase)] || barrierStr(c.phase) || "other";
@@ -12234,14 +12267,15 @@ function cardVendorTag(c) {
     return null;
   return badge.kind === "panel" ? /* @__PURE__ */ jsx34("span", {
     className: "fc-sb-vendor",
-    "data-panel-vendor": badge.vendor,
-    title: "Panel lane vendor",
-    children: badge.vendor
+    "data-panel-vendor": badge.vendor ?? undefined,
+    "data-panel-model": badge.model ?? undefined,
+    title: badge.title,
+    children: badge.label
   }) : /* @__PURE__ */ jsx34("span", {
     className: "fc-sb-vendor",
-    "data-verify-vendor": badge.vendor,
-    title: "Verification model vendor",
-    children: badge.vendor
+    "data-verify-model": badge.label,
+    title: badge.title,
+    children: badge.label
   });
 }
 function cardVerdictTag(c) {
@@ -12914,7 +12948,7 @@ function PanelStrip({ ctx, panel: p, tenant, showQuote = true, inline = false, u
     children: [
       /* @__PURE__ */ jsx36("div", {
         className: "fc-sb-vendors",
-        "aria-label": "Lanes by vendor",
+        "aria-label": "Panel lanes",
         children: p.lanes.map((l) => /* @__PURE__ */ jsx36(VendorChip, {
           lane: l,
           mixed
@@ -13628,10 +13662,11 @@ function laneRow(m, i, anchorMs) {
     className: "fc-vf-mark",
     "data-tone": m.tone,
     "data-status": m.status ?? undefined,
+    title: m.title ?? undefined,
     children: [
       /* @__PURE__ */ jsx39("span", {
         className: "fc-vf-mark-v",
-        children: m.vendor
+        children: m.label
       }, "v"),
       /* @__PURE__ */ jsx39("b", {
         className: "fc-vf-mark-g",

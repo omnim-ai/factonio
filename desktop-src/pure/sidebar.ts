@@ -11,7 +11,8 @@ import { workstreamMode } from './panels'
 import { describeSaveError } from './repos'
 import { MAX_DETAIL_CHARS, MAX_NAME_CHARS, servedLine, workstreamDisplayName } from './summaries'
 import type { AttentionSubtitle } from './summaries'
-import { resolveCardVendor } from './vendor'
+import { resolveCardModel, resolveLaneModel } from './vendor'
+import type { LaneModelDisplay } from './vendor'
 import { isUnresolvedBlock, isUnresolvedInconclusive, isUnresolvedReject, scopedBucket, statusBucket } from './workstreams'
 import type { TenantMeta, TrailByTenant } from './workstreams'
 
@@ -93,9 +94,12 @@ export const unitGitTone = (badgeTone: unknown): StageTone | 'muted' => own(GIT_
 /** The single home of a unit's retry count: the `↻ n/m` chip on the Build stage. */
 export const retryChip = (r: Pick<NonNullable<UnitFlow['retry']>, 'n' | 'max'>) => `↻ ${r.n}${r.max ? `/${r.max}` : ''}`
 
-/** One AI Verification lane row on a Code / Behavior cell: `<vendor> <mark> <timer>`. */
+/** One AI Verification lane row on a Code / Behavior cell: `<model> <mark> <timer>`. */
 export interface LaneMark {
-  vendor: string
+  /** The short model name (a legacy lane's vendor, else `unknown`). */
+  label: string
+  /** The full `provider/model` hover tooltip, or null when unknown. */
+  title: string | null
   mark: string
   tone: StageTone
   /** `fmtDur(durationSeconds)`, or null when the lane has no timer. */
@@ -109,38 +113,37 @@ const LANE_MARK: Readonly<Record<string, readonly [string, StageTone]>> = { pass
 
 const strOrNull = (v: unknown) => (typeof v === 'string' ? v : null)
 
-function timedMark(vendor: string, [mark, tone]: readonly [string, StageTone], seconds: number | null, status: unknown, startedAt: unknown): LaneMark {
-  return { vendor, mark, tone, duration: seconds === null ? null : fmtDur(seconds), durationSeconds: seconds, status: barrierStr(status), startedAt: positiveTs(startedAt) }
+function timedMark({ label, full }: LaneModelDisplay, [mark, tone]: readonly [string, StageTone], seconds: number | null, status: unknown, startedAt: unknown): LaneMark {
+  return { label, title: full, mark, tone, duration: seconds === null ? null : fmtDur(seconds), durationSeconds: seconds, status: barrierStr(status), startedAt: positiveTs(startedAt) }
 }
 
 // A present `durationSeconds` (even a normalized null) is authoritative; only legacy lanes omitting it fall back.
 const laneSeconds = (l: unknown) => (l !== null && typeof l === 'object' && Object.hasOwn(l, 'durationSeconds') ? durationOrNull(fieldOf(l, 'durationSeconds')) : startedDurationSeconds(fieldOf(l, 'status'), fieldOf(l, 'activeDurationSeconds'), fieldOf(l, 'elapsedSeconds')))
 
 // A lane counts as decided only once its card is done; anything else is still running (`…`).
-// A blank or barrier-tainted vendor reads `unknown`.
+// A lane shows its short model; a legacy model-less lane its clean vendor; anything tainted reads `unknown`.
 export function laneMarks(lanes: unknown, phase: string): LaneMark[] {
   return arrayOr(lanes).filter(l => normalizeWirePhase(fieldOf(l, 'phase')) === normalizeWirePhase(phase)).map((l): LaneMark => {
     const status = fieldOf(l, 'status')
     const decided = status === 'done' ? own(LANE_MARK, fieldOf(l, 'bucket')) : undefined
-    const vendor = barrierStr(strOrNull(fieldOf(l, 'vendor'))?.trim()) ?? 'unknown'
-    return timedMark(vendor, decided ?? ['…', 'run'], laneSeconds(l), status, fieldOf(l, 'startedAt'))
+    return timedMark(resolveLaneModel(l), decided ?? ['…', 'run'], laneSeconds(l), status, fieldOf(l, 'startedAt'))
   })
 }
 
-// Cells whose status word stays (`Queued`, `Held`, `Covered by Harness`) never wear a lab row.
+// Cells whose status word stays (`Queued`, `Held`, `Covered by Harness`) never wear a model row.
 const WORD_ONLY_CELLS = new Set(['queued', 'pending', 'held', 'fast'])
 
 const CELL_MARK: Readonly<Record<string, readonly [string, StageTone]>> = { done: ['✓', 'ok'], attention: ['✕', 'bad'], needs_input: ['?', 'warn'] }
 
-/** A standard-Rigor Code / Behavior cell's one lab row: the newest current-round Card of the stage with a resolvable vendor. */
+/** A standard-Rigor Code / Behavior cell's one model row: the newest current-round Card of the stage, when its model is clean. */
 export function standardVerifyMark(cards: readonly Card[], stage: 'code' | 'behavior', state: string): LaneMark[] {
   if (WORD_ONLY_CELLS.has(state)) return []
   const card = latestCard(cardsOfStage(cards, stage))
-  const vendor = resolveCardVendor(card)
-  if (!vendor) return []
+  const model = resolveCardModel(card)
+  if (!model) return []
   const status = fieldOf(card, 'status')
   const seconds = startedDurationSeconds(status, fieldOf(card, 'active_duration_seconds'), fieldOf(card, 'elapsed_seconds'))
-  return [timedMark(vendor, own(CELL_MARK, state) ?? ['…', 'run'], seconds, status, fieldOf(card, 'started_at'))]
+  return [timedMark({ label: model.short, full: model.full }, own(CELL_MARK, state) ?? ['…', 'run'], seconds, status, fieldOf(card, 'started_at'))]
 }
 
 /** One lane grammar for both Rigors: the panel's lanes when it has any, else the standard Verify Card's row. */

@@ -1,12 +1,13 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { MouseEvent, ReactNode } from 'react'
 import { openExternalUrl } from '../api/host'
-import { safePrUrl } from '../pure/barrier'
+import { barrierStr, safePrUrl } from '../pure/barrier'
 import { BADGED_MODES, MODE_GLYPH, MODE_TITLE, PHASE_LABEL } from '../pure/constants'
 import { PANEL_GLYPH } from '../pure/panels'
+import { resolveLaneModel } from '../pure/vendor'
 import { Icon } from './Icons'
 
-/** One verify-panel lane as rendered on a vendor chip. */
+/** One verify-panel lane as rendered on a model chip. */
 export interface VendorLane {
   vendor?: string | null
   model?: string | null
@@ -15,11 +16,15 @@ export interface VendorLane {
   bucket?: string | null
 }
 
+// The chip shows the lane's short model name; the hover title carries the full `provider/model`.
 export function VendorChip({ lane, mixed }: { lane: VendorLane; mixed: boolean }) {
-  const verdict = lane.bucket || 'pending'
-  return <span className="fc-sb-vendor" data-verdict={verdict} title={`${PHASE_LABEL[String(lane.phase)] || lane.phase || 'lane'} · ${lane.model}: ${lane.verdict || 'running'}`}>
+  const { label, full } = resolveLaneModel(lane)
+  const verdict = barrierStr(lane.bucket) ?? 'pending'
+  const phase = PHASE_LABEL[String(lane.phase)] || barrierStr(lane.phase) || 'lane'
+  const verdictWord = barrierStr(lane.verdict) ?? 'running'
+  return <span className="fc-sb-vendor" data-verdict={verdict} title={barrierStr(`${phase} · ${full ?? label}: ${verdictWord}`) ?? undefined}>
     <Icon name={PANEL_GLYPH[verdict]} size={10} />
-    {mixed ? `${lane.vendor} · ${PHASE_LABEL[String(lane.phase)] || lane.phase}` : lane.vendor}
+    {barrierStr(mixed ? `${label} · ${phase}` : label) ?? 'unknown'}
   </span>
 }
 

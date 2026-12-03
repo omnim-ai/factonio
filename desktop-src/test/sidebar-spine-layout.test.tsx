@@ -351,7 +351,7 @@ describe('panel consensus on the rendered unit', () => {
         expect(flow).not.toContain('Code Check Passed')
         expect(flow).toContain(ws.tenant.includes('-local-') ? 'Publish PR Waiting' : 'Merge Gate Waiting')
         // Lane glyphs on the Code tile; the panel strip opens in the Code detail strip.
-        expect(u.marks).toEqual([['anthropic ✓', 'ok'], ['openai ✓', 'ok']])
+        expect(u.marks).toEqual([['claude-sonnet-4-5 ✓', 'ok'], ['claude-sonnet-4-5 ✓', 'ok']])
         expect(must(r.panels[ws.tenant]).panelStrip).toBe(true)
       }
     }

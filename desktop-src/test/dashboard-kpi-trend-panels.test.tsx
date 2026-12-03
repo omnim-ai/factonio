@@ -841,7 +841,7 @@ describe('sidebar panel strip, footer and disagreement callout', () => {
     expect([dis.cardPrChips, dis.footPr]).toEqual([[0, 0, 0], 0])
   })
 
-  test('a mixed-phase panel keeps the full diagnostic strip with vendor chips and a disagree callout', () => {
+  test('a mixed-phase panel keeps the full diagnostic strip with short model chips and a vendor disagree callout', () => {
     const full = must(sidebar().disFull, 'mixed-phase strip')
     expect(full.cardsOrder).toEqual(['fc-sb-card', 'fc-sb-card', 'fc-sb-card', 'fc-sb-panel'])
     expect(full.cardIds).toEqual(['t_9f2a', 't_9f2b', 't_9f2c'])
@@ -856,7 +856,7 @@ describe('sidebar panel strip, footer and disagreement callout', () => {
     expect(full.summary).toBe('Vendors disagree')
     expect(init.bar).not.toContain('vp_')
     expect(full.rawIds).toEqual([])
-    expect(full.vendors.map(v => v.slice(0, 2))).toEqual([['reject', 'google · code check'], ['pass', 'openai · code check'], ['inconclusive', 'anthropic · code check'], ['pending', 'openai · behavior check']])
+    expect(full.vendors.map(v => v.slice(0, 2))).toEqual([['reject', 'gemini-3-pro · code check'], ['pass', 'gpt-5.4 · code check'], ['inconclusive', 'claude-opus-5-5 · code check'], ['pending', 'gpt-5.4 · behavior check']])
     expect(full.vendors[0]?.[2]).toBe('code check · google/gemini-3-pro: reject')
     const co = must(full.callout)
     expect([co.tone, co.kind, co.role]).toEqual(['warn', 'disagree', 'note'])
@@ -881,7 +881,7 @@ describe('sidebar panel strip, footer and disagreement callout', () => {
     expect([init.compact, init.open, init.expanded, init.body]).toEqual(['true', 'false', 'false', false])
     expect(init.bar).toBe('Panel Pass · 4 of 4 lanes agree Passed')
     // Mixed diff + black-box lanes name the phase on each chip.
-    expect(rec.vendors.map(v => v[1])).toEqual(['openai · code check', 'google · code check', 'openai · behavior check', 'google · behavior check'])
+    expect(rec.vendors.map(v => v[1])).toEqual(['claude-sonnet-4-5 · code check', 'claude-sonnet-4-5 · code check', 'claude-sonnet-4-5 · behavior check', 'claude-sonnet-4-5 · behavior check'])
   })
 
   test('pipeline flows: rejected Code Check and a short panel reads inconclusive', () => {
@@ -904,9 +904,9 @@ describe('sidebar panel strip, footer and disagreement callout', () => {
 })
 
 describe('sidebar card vendor badges and inconclusive tone', () => {
-  test('lane cards carry a vendor badge, attention and verdict tones', () => {
+  test('lane cards carry a short model badge, attention and verdict tones', () => {
     const c = sidebar().cards
-    expect(c['t_8f2a']?.vendor).toEqual({ text: 'google', title: 'Panel lane vendor' })
+    expect(c['t_8f2a']?.vendor).toEqual({ text: 'gemini-3-pro', title: 'google/gemini-3-pro' })
     expect([c['t_8f2a']?.attn, c['t_8f2a']?.dot, c['t_8f2a']?.verdictTone]).toEqual(['bad', 'reject', 'reject'])
     expect([c['t_8f2b']?.attn, c['t_8f2b']?.verdictTone]).toEqual(['false', 'pass'])
     const inc = must(c['t_8f2c'])
@@ -929,8 +929,8 @@ describe('card drawer panel rows', () => {
     expect(d.labels.slice(1, 4).every(l => l.length <= 7)).toBe(true)
     expect(d.fields['panel']).toBe('vp_9a4c1e reject')
     expect(d.panelTone).toBe('reject')
-    expect(d.fields['vendor']).toBe('google lane 1/3')
-    expect(d.fields['peers']).toBe('openai anthropic')
+    expect(d.fields['vendor']).toBe('gemini-3-pro lane 1/3')
+    expect(d.fields['peers']).toBe('gpt-5.4 claude-opus-5-5')
     expect(d.peers).toEqual(['pass', 'inconclusive'])
     for (const f of ['panel', 'vendor', 'peers']) expect(sidebar().nonPanelDrawer).not.toContain(f)
     expect(Object.keys(d.fields)).not.toContain('missing')

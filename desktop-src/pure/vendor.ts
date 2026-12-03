@@ -80,10 +80,96 @@ export function resolveCardVendor(card: unknown): string | null {
   return inferModelVendor(fieldOf(card, 'provider'), fieldOf(card, 'model'))
 }
 
-/** The popover vendor chip: a panel lane's stamp, else a Verify Card's resolved vendor; null leaves other Cards unchanged. */
-export function verifyCardVendorBadge(card: unknown, isVerifyPhase: boolean): { vendor: string; kind: 'panel' | 'verify' } | null {
-  const panel = stamp(fieldOf(card, 'panel_vendor'))
-  if (panel) return { vendor: panel, kind: 'panel' }
-  const vendor = isVerifyPhase ? resolveCardVendor(card) : null
-  return vendor ? { vendor, kind: 'verify' } : null
+// --- AI Verification model display ---------------------------------------------
+// Short model names with their leading `provider/` prefixes stripped, the full `provider/model` for tooltips.
+// Every displayed string passes the Information Barrier both before and after stripping (fail closed).
+
+/** A model's short name and full `provider/model` label, both trimmed and barrier-clean. */
+export interface ModelDisplay {
+  readonly short: string
+  readonly full: string
+}
+
+/** One lane's displayed label (never blank) and its full model tooltip, when known. */
+export interface LaneModelDisplay {
+  readonly label: string
+  readonly full: string | null
+}
+
+/** The popover chip of a Verify Card or panel lane card. */
+export interface VerifyCardBadge {
+  readonly label: string
+  readonly title: string
+  readonly kind: 'panel' | 'verify'
+  readonly vendor: string | null
+  readonly model: string | null
+}
+
+const PROFILE_DEFAULT = '(profile default)'
+
+const isAbsentModel = (raw: unknown): boolean => typeof raw !== 'string' || !raw.trim() || raw.trim().toLowerCase() === PROFILE_DEFAULT
+
+// A present provider that fails the barrier: its model must not render at all.
+const taintedProvider = (raw: unknown): boolean => typeof raw === 'string' && !!raw.trim() && !barrierStr(raw.trim())
+
+/** The model id with every leading `provider/` prefix stripped; null when absent, malformed or tainted. */
+export function shortModelName(raw: unknown): string | null {
+  if (isAbsentModel(raw)) return null
+  const clean = barrierStr(String(raw).trim())
+  if (!clean) return null
+  const leaf = clean.slice(clean.lastIndexOf('/') + 1).trim()
+  return leaf.toLowerCase() === PROFILE_DEFAULT ? null : barrierStr(leaf)
+}
+
+/** A Card's `(provider, model)` as `{ short, full }`; null when the model is absent or either field is tainted. */
+export function resolveCardModel(card: unknown): ModelDisplay | null {
+  const provider = fieldOf(card, 'provider')
+  const model = fieldOf(card, 'model')
+  const short = shortModelName(model)
+  if (!short) return null
+  const cleanModel = barrierStr(String(model).trim())
+  if (!cleanModel) return null
+  if (typeof provider !== 'string' || !provider.trim()) return { short, full: cleanModel }
+  const cleanProv = barrierStr(provider.trim())
+  if (!cleanProv) return null
+  const full = barrierStr(cleanModel.startsWith(`${cleanProv}/`) ? cleanModel : `${cleanProv}/${cleanModel}`)
+  return full ? { short, full } : null
+}
+
+/** A panel lane's stored model: the full barrier-clean label, `(profile default)` when absent, else `unknown`. */
+export function panelLaneModel(card: unknown): string {
+  if (!isAbsentModel(fieldOf(card, 'model'))) return resolveCardModel(card)?.full ?? 'unknown'
+  return taintedProvider(fieldOf(card, 'provider')) ? 'unknown' : PROFILE_DEFAULT
+}
+
+/** A lane's short model name; a legacy lane without a model shows its clean vendor; tainted fields read `unknown`. */
+export function resolveLaneModel(lane: unknown): LaneModelDisplay {
+  const model = fieldOf(lane, 'model')
+  const provider = fieldOf(lane, 'provider')
+  if (isAbsentModel(model)) {
+    const vendor = fieldOf(lane, 'vendor')
+    const v = !taintedProvider(provider) && typeof vendor === 'string' ? barrierStr(vendor.trim()) : null
+    return { label: v ?? 'unknown', full: null }
+  }
+  const m = String(model).trim().toLowerCase() === 'unknown' ? null : resolveCardModel({ provider, model })
+  return m ? { label: m.short, full: m.full } : { label: 'unknown', full: null }
+}
+
+function panelCardBadge(card: unknown, panelVendor: string | undefined): VerifyCardBadge | null {
+  if (isAbsentModel(fieldOf(card, 'model'))) {
+    if (taintedProvider(fieldOf(card, 'provider')) || !panelVendor) return null
+    return { label: panelVendor, title: 'Panel lane', kind: 'panel', vendor: panelVendor, model: null }
+  }
+  const m = resolveCardModel(card)
+  return m ? { label: m.short, title: m.full, kind: 'panel', vendor: panelVendor ?? null, model: m.short } : null
+}
+
+/** The popover model chip: a panel lane's (or a Verify Card's) short model; null leaves other Cards unchanged. */
+export function verifyCardModelBadge(card: unknown, isVerifyPhase: boolean): VerifyCardBadge | null {
+  const panelVendor = stamp(fieldOf(card, 'panel_vendor'))
+  const panelId = stamp(fieldOf(card, 'panel_id'))
+  if (panelVendor === null || panelId === null) return null
+  if (panelVendor !== undefined || panelId !== undefined) return panelCardBadge(card, panelVendor)
+  const m = isVerifyPhase ? resolveCardModel(card) : null
+  return m ? { label: m.short, title: m.full, kind: 'verify', vendor: null, model: m.short } : null
 }

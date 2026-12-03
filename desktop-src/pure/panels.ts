@@ -4,6 +4,7 @@ import { positiveTs, startedDurationSeconds } from './cardTimers'
 import { durationOrNull } from './checkTimers'
 import { REJECT_VERDICTS, WORKSTREAM_KINDS } from './constants'
 import { formatPhaseModelLabel, groupBy, normalizeWirePhase, plural, trailMs } from './formatters'
+import { panelLaneModel } from './vendor'
 
 // GET /models verify_panel readiness: ready | incomplete | unconfigured (null when absent).
 export function panelReadiness(data: ModelsStatusPayload | null | undefined): PanelReadiness | null {
@@ -155,7 +156,7 @@ function panelLaneOf(c: Card): PanelLane {
   return {
     cardId: c.id,
     vendor: c.panel_vendor ? String(c.panel_vendor) : 'unknown',
-    model: formatPhaseModelLabel(c),
+    model: panelLaneModel(c),
     phase: c.phase,
     status: c.status,
     verdict: c.verdict ? String(c.verdict).toLowerCase() : null,
