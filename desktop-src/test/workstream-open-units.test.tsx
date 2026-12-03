@@ -29,7 +29,7 @@ const GATES: Record<string, Rec | null> = {
 
 function render(cards: Rec[], g: Rec | null, filter = 'all') {
   env.queryData = {
-    cards: { data: { cards, workstreams: { [T]: { kind: 'feature', max_fix_rounds: 3, merged_prs: [], mechanical_verifications: g ? [g] : [] } } }, isLoading: false, isError: false },
+    cards: { data: { cards, workstreams: { [T]: { kind: 'feature', max_retries: 3, merged_prs: [], mechanical_verifications: g ? [g] : [] } } }, isLoading: false, isError: false },
     trail: { data: { decisions: [] }, isLoading: false, isError: false },
   }
   const m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
@@ -61,7 +61,7 @@ describe('a workstream with an unfinished Delivery Unit', () => {
   test('a merged unit with a stale live gate stays completed and out of the Active filter', () => {
     const merged = (filter = 'all') => {
       env.queryData = {
-        cards: { data: { cards: BUILD, workstreams: { [T]: { kind: 'feature', max_fix_rounds: 3, merged_prs: [140], mechanical_verifications: [GATES.verifying] } } }, isLoading: false, isError: false },
+        cards: { data: { cards: BUILD, workstreams: { [T]: { kind: 'feature', max_retries: 3, merged_prs: [140], mechanical_verifications: [GATES.verifying] } } }, isLoading: false, isError: false },
         trail: { data: { decisions: [] }, isLoading: false, isError: false },
       }
       const m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
@@ -93,7 +93,7 @@ const unitCards = (n: number, status = 'done', verified = false): Rec[] => {
 
 function renderUnits(cards: Rec[], gates: Rec[], merged: number[], filter: string) {
   env.queryData = {
-    cards: { data: { cards, workstreams: { [T]: { kind: 'feature', max_fix_rounds: 3, merged_prs: merged, mechanical_verifications: gates } } }, isLoading: false, isError: false },
+    cards: { data: { cards, workstreams: { [T]: { kind: 'feature', max_retries: 3, merged_prs: merged, mechanical_verifications: gates } } }, isLoading: false, isError: false },
     trail: { data: { decisions: [] }, isLoading: false, isError: false },
   }
   const m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })

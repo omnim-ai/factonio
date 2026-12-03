@@ -18,16 +18,16 @@ const TREND_METRICS: readonly TrendMetric[] = [
   {
     metric: 'pass',
     title: 'Verification Pass Rate',
-    a: s => finiteOrNull(s.diff_pass_rate),
-    b: s => finiteOrNull(s.blackbox_pass_rate),
+    a: s => finiteOrNull(s.code_pass_rate),
+    b: s => finiteOrNull(s.behavior_pass_rate),
     domains: (as, bs) => { const d = asSparkDomain(passDomain([...as, ...bs])); return [d, d] },
     upGood: true,
     fmt: fmtPct,
     delta: ptsDelta,
     flat: d => Math.round(d * 100) === 0,
-    sub: s => `Behavior ${fmtPct(finiteOrNull(s.blackbox_pass_rate))}`,
+    sub: s => `Behavior ${fmtPct(finiteOrNull(s.behavior_pass_rate))}`,
     legend: ['Code Check', 'Behavior Check'],
-    read: s => [['Code', fmtPct(finiteOrNull(s.diff_pass_rate))], ['Behavior', fmtPct(finiteOrNull(s.blackbox_pass_rate))]]
+    read: s => [['Code', fmtPct(finiteOrNull(s.code_pass_rate))], ['Behavior', fmtPct(finiteOrNull(s.behavior_pass_rate))]]
   },
   {
     metric: 'escape',

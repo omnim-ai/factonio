@@ -43,7 +43,7 @@ const GATES = [
 
 function mount(): Mounted {
   env.queryData = {
-    cards: { data: { cards: CARDS, workstreams: { [T]: { kind: 'feature', max_fix_rounds: 3, merged_prs: [], mechanical_verifications: GATES } } }, isLoading: false, isError: false },
+    cards: { data: { cards: CARDS, workstreams: { [T]: { kind: 'feature', max_retries: 3, merged_prs: [], mechanical_verifications: GATES } } }, isLoading: false, isError: false },
     trail: { data: { decisions: [] }, isLoading: false, isError: false },
   }
   return mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })

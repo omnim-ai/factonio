@@ -115,6 +115,10 @@ export interface WorkstreamMeta {
   gate_summaries?: Dict<AttentionText> | null
   /** Define's planned Unit count (`int >= 1`; null when absent, invalid or an investigation). */
   planned_units?: number | null
+  /** The workstream's retry limit (`int >= 1`). */
+  max_retries?: number | null
+  /** Historical name of `max_retries`, read only when the canonical key is absent. */
+  max_fix_rounds?: number | null
 }
 
 /** Arena summary row (`list_arena_summaries`). */
@@ -191,7 +195,7 @@ export interface TrailAuditPayload {
 export interface RepoDefaults {
   merge_policy?: string | null
   publish_policy?: string | null
-  max_fix_rounds?: number | null
+  max_retries?: number | null
   design_provider?: string | null
   design_approval?: string | null
   default_rigor?: string | null
@@ -226,7 +230,7 @@ export interface Repo {
   merge_method?: string | null
   effective_merge_method?: string | null
   publish_policy?: string | null
-  max_fix_rounds?: number | null
+  max_retries?: number | null
   design_provider?: string | null
   design_approval?: string | null
   effective_design_provider?: string | null
@@ -254,7 +258,7 @@ export interface RepoDraft {
   merge_policy: string
   merge_method: string
   publish_policy: string
-  max_fix_rounds: string
+  max_retries: string
   design_provider: string
   design_approval: string
   default_rigor: string
@@ -355,7 +359,7 @@ export interface RebuildCellView {
   title: string
 }
 
-/** `repoDraftChanges`: the PATCH body (changed fields only; `max_fix_rounds` as a number). */
+/** `repoDraftChanges`: the PATCH body (changed fields only; `max_retries` as a number). */
 export type RepoPatchBody = Partial<Record<RepoField, unknown>>
 
 /** Read-only `.factonio/` harness badge (`summarizeHarnessBadge`). */
@@ -564,7 +568,7 @@ export interface PublishRequestBody {
 
 // --- group D ---
 
-/** `GET /metrics` pass/reject counters for one check kind (`verification.diff` / `.blackbox`). */
+/** `GET /metrics` pass/reject counters for one check kind (`verification.code` / `.behavior`). */
 export interface KpiCheckStats {
   pass_rate?: number | null
   pass?: number | null
@@ -587,9 +591,9 @@ export interface KpiPhaseStats {
  */
 export interface KpiMetrics {
   totals: { workstreams?: number | null; done?: number | null; running?: number | null; blocked?: number | null }
-  verification: { diff: KpiCheckStats; blackbox: KpiCheckStats }
+  verification: { code: KpiCheckStats; behavior: KpiCheckStats }
   escapes: { escape_rate?: number | null; count: number; verified_total?: number | null }
-  rework: { avg_runs_per_implement_card?: number | null; cards_with_rework?: number | null }
+  rework: { avg_runs_per_build_card?: number | null; cards_with_rework?: number | null }
   verification_panels?: unknown
   phases?: Dict<KpiPhaseStats> | null
 }
@@ -598,8 +602,8 @@ export interface KpiMetrics {
 export interface TrendSnapshot {
   ts?: string | null
   source?: string | null
-  diff_pass_rate?: number | null
-  blackbox_pass_rate?: number | null
+  code_pass_rate?: number | null
+  behavior_pass_rate?: number | null
   escape_rate?: number | null
   workstreams_total?: number | null
   cards_done?: number | null
@@ -697,7 +701,7 @@ export type LooseCard = Card | null | undefined
 export type LooseCards = LooseCard[] | null | undefined
 
 /** The two verify phases a delivery unit's flow chart and panel strip read. */
-export type VerifyPhase = 'verify-diff' | 'verify-blackbox'
+export type VerifyPhase = 'verify-code' | 'verify-behavior'
 
 /** `activeVerifyLanes`: the governing lanes of each verify phase in one round. */
 export type VerifyLanes = Record<VerifyPhase, Card[]>

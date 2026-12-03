@@ -6,9 +6,9 @@ var PANE_ID = "factonio:pane";
 var CARDS_POLL_MS = 15000;
 var LIVE_CHECKS_POLL_MS = 3000;
 var LIVE_TICK_MS = 1000;
-var PHASE_ORDER = ["define", "design", "implement", "verify", "watchdog", "summary"];
-var PHASE_DISPLAY = { implement: "build", "verify-diff": "code check", "verify-blackbox": "behavior check" };
-var WIRE_PHASE_ALIASES = { build: "implement", "verify-code": "verify-diff", "verify-behavior": "verify-blackbox" };
+var PHASE_ORDER = ["define", "design", "build", "verify", "watchdog", "summary"];
+var PHASE_DISPLAY = { build: "build", "verify-code": "code check", "verify-behavior": "behavior check" };
+var WIRE_PHASE_ALIASES = { implement: "build", "verify-diff": "verify-code", "verify-blackbox": "verify-behavior" };
 var PLUGIN_SETTINGS_ROUTE = "/settings?tab=plugins&plugin=factonio";
 var PAGE_TABS = ["overview", "decisions", "repositories"];
 var PAGE_TAB_LABELS = { overview: "Overview", decisions: "Decisions", repositories: "Repositories" };
@@ -31,13 +31,13 @@ var RIGOR_HINT = {
   standard: "Single cross-model code check + behavior check.",
   high: "Multi-vendor panel: needs ≥2 verify models from distinct vendor families; fails closed on disagreement."
 };
-var REPO_FIELD_ORDER = ["default_branch", "merge_policy", "merge_method", "publish_policy", "max_fix_rounds", "design_provider", "design_approval", "default_rigor", "gate_verify_on_ci", "generated_rebuild_command"];
+var REPO_FIELD_ORDER = ["default_branch", "merge_policy", "merge_method", "publish_policy", "max_retries", "design_provider", "design_approval", "default_rigor", "gate_verify_on_ci", "generated_rebuild_command"];
 var REPO_FIELD_LABELS = {
   default_branch: "default branch",
   merge_policy: "merge policy",
   merge_method: "merge method",
   publish_policy: "publish policy",
-  max_fix_rounds: "max retries",
+  max_retries: "max retries",
   design_provider: "design provider",
   design_approval: "design approval",
   default_rigor: "rigor",
@@ -51,8 +51,8 @@ var CI_PREGATE_TITLES = {
   never: "never: automated checks run locally only"
 };
 var TRAIL_LIMIT = 200;
-var TRAIL_PHASE_ORDER = ["define", "design", "implement", "verify", "publish", "gate", "merge", "intake", "harness", "eval", "escape", "watchdog"];
-var TRAIL_PHASE_GROUPS = [["define", "design", "implement", "verify", "publish", "gate", "merge"], ["intake", "harness", "eval"], ["escape", "watchdog"]];
+var TRAIL_PHASE_ORDER = ["define", "design", "build", "verify", "publish", "gate", "merge", "intake", "harness", "eval", "escape", "watchdog"];
+var TRAIL_PHASE_GROUPS = [["define", "design", "build", "verify", "publish", "gate", "merge"], ["intake", "harness", "eval"], ["escape", "watchdog"]];
 var TRAIL_TONE = {
   merged: "ok",
   pass: "ok",
@@ -102,7 +102,7 @@ var ATTENTION_IMPORTANCE_RESULTS = new Set(["fail", "reject", "product_regressio
 var AUDIT_KINDS = ["gate_loosening", "unclosed_escalation", "weak_evidence", "missing_evidence"];
 var AUDIT_KIND_LABEL = { gate_loosening: "gate loosening", missing_evidence: "missing evidence", weak_evidence: "weak evidence", unclosed_escalation: "unclosed escalation" };
 var AUDIT_SEVERITY = { gate_loosening: "high", unclosed_escalation: "medium", weak_evidence: "medium", missing_evidence: "low" };
-var HUMAN_DECISION_PHASES = ["define", "design", "implement", "verify", "publish", "gate", "merge", "intake", "harness", "eval", "escape", "watchdog", "retro"];
+var HUMAN_DECISION_PHASES = ["define", "design", "build", "verify", "publish", "gate", "merge", "intake", "harness", "eval", "escape", "watchdog", "retro"];
 var TRAIL_PHASE_OPTGROUPS = [["Delivery", TRAIL_PHASE_GROUPS[0]], ["Factory", TRAIL_PHASE_GROUPS[1]], ["Signals", TRAIL_PHASE_GROUPS[2]]];
 var SIGNAL_PRESETS = [["key", "Key Decisions"], ["attention", "Flagged"], ["all", "All"]];
 var DECISION_PRESETS = ["approve_design", "request_design_revision", "override_gate", "accept_risk", "start_workstream"];
@@ -114,10 +114,10 @@ var SHA_SHORT = 12;
 var HISTORY_LIMIT = 100;
 var RANGES = ["1d", "3d", "7d", "30d", "90d", "all"];
 var RANGE_LABEL = { "1d": "Last 24 hours", "3d": "Last 3 days", "7d": "Last 7 days", "30d": "Last 30 days", "90d": "Last 90 days", all: "All time" };
-var PHASE_DURATION_ROWS = ["define", "design", "implement", "verify-diff", "verify-blackbox"];
+var PHASE_DURATION_ROWS = ["define", "design", "build", "verify-code", "verify-behavior"];
 var QUEUED = new Set(["ready", "todo", "review"]);
-var PHASE_LABEL = { define: "define", design: "design", implement: "build", "verify-diff": "code check", "verify-blackbox": "behavior check", other: "other", build: "build", "verify-code": "code check", "verify-behavior": "behavior check" };
-var PHASE_RANK = { define: 0, design: 1, implement: 2, "verify-diff": 3, "verify-blackbox": 4, other: 5 };
+var PHASE_LABEL = { define: "define", design: "design", build: "build", "verify-code": "code check", "verify-behavior": "behavior check", other: "other", implement: "build", "verify-diff": "code check", "verify-blackbox": "behavior check" };
+var PHASE_RANK = { define: 0, design: 1, build: 2, "verify-code": 3, "verify-behavior": 4, other: 5 };
 var WS_RANK = { attention: 0, active: 1, completed: 2 };
 var REJECT_VERDICTS = new Set(["reject", "fail", "block", "changes_requested"]);
 var STATUS_FILTERS = ["all", "active", "attention", "done"];
@@ -129,8 +129,8 @@ var MODE_TITLE = {
   refactor: "Refactor mode: behaviour-preservation contract",
   investigate: "Investigate mode · read-only: workers may not change the repository"
 };
-var HIST_KIND = { implement: "BUILD", "verify-diff": "CODE", "verify-blackbox": "BEHAVIOR" };
-var HIST_NAME = { implement: "Build", "verify-diff": "Code Check", "verify-blackbox": "Behavior Check" };
+var HIST_KIND = { build: "BUILD", "verify-code": "CODE", "verify-behavior": "BEHAVIOR" };
+var HIST_NAME = { build: "Build", "verify-code": "Code Check", "verify-behavior": "Behavior Check" };
 var ARCHIVE_DETAIL_MAX = 160;
 
 // desktop-src/pure/barrier.ts
@@ -1604,9 +1604,10 @@ function formatPhaseModelLabel(info) {
   const i = info || {};
   return i.provider && i.model ? `${i.provider}/${i.model}` : i.model || "(profile default)";
 }
+var LEGACY_AUX_SLOT = { build: "auxiliary.factonio_implement" };
 function isStandardModelSource(phase, source) {
   const s = typeof source === "string" ? source.trim() : "";
-  return !s || s === "unset" || s === "off" || s.startsWith("profile:") || s === `auxiliary.factonio_${phase}`;
+  return !s || s === "unset" || s === "off" || s.startsWith("profile:") || s === `auxiliary.factonio_${phase}` || s === LEGACY_AUX_SLOT[phase];
 }
 function hasCustomModelSource(models) {
   const map = recordOr(models);
@@ -2204,7 +2205,7 @@ function ciCheckGroup(n, state) {
 }
 function buildAfterGate(unit, n) {
   const gateAt = trailMs(n.ts);
-  const impl = latestCard(arrayOr(unit.cards).filter((c) => isPlainRecord(c) && normalizeWirePhase(c.phase) === "implement"));
+  const impl = latestCard(arrayOr(unit.cards).filter((c) => isPlainRecord(c) && normalizeWirePhase(c.phase) === "build"));
   return !!impl && gateAt !== null && Number.isFinite(gateAt) && Number(impl.created_at) * 1000 > gateAt;
 }
 function checksLead(n, status, fastPath, groups) {
@@ -2425,9 +2426,9 @@ function validateRepoDraft(draft) {
     errors.default_branch = "Branch can’t start with “-”.";
   else if (controlChars(branch))
     errors.default_branch = "Branch has invalid characters.";
-  const roundsErr = validateRounds(d.max_fix_rounds);
+  const roundsErr = validateRounds(d.max_retries);
   if (roundsErr)
-    errors.max_fix_rounds = roundsErr;
+    errors.max_retries = roundsErr;
   const cmd = parseRebuildCommand(d.generated_rebuild_command);
   if (!cmd.ok)
     errors.generated_rebuild_command = cmd.error;
@@ -2497,7 +2498,7 @@ function seedRepoDraft(repo, defaults) {
     merge_policy: String(repo.merge_policy ?? "auto"),
     merge_method: inheritsMergeMethod(repo.merge_method) ? "" : String(repo.merge_method),
     publish_policy: resolvePublishPolicy(repo, defaults),
-    max_fix_rounds: repo.max_fix_rounds == null ? "" : String(repo.max_fix_rounds),
+    max_retries: repo.max_retries == null ? "" : String(repo.max_retries),
     design_provider: repo.design_provider ? String(repo.design_provider) : "",
     design_approval: repo.design_approval ? String(repo.design_approval) : "",
     default_rigor: repo.default_rigor ? String(repo.default_rigor) : "",
@@ -2507,7 +2508,7 @@ function seedRepoDraft(repo, defaults) {
 }
 var orNull = (v) => v || null;
 function normalizeRepoDraft(d) {
-  const rounds = String(d.max_fix_rounds ?? "").trim();
+  const rounds = String(d.max_retries ?? "").trim();
   const n = /^[0-9]+$/.test(rounds) ? Number(rounds) : NaN;
   const cmd = parseRebuildCommand(d.generated_rebuild_command);
   return {
@@ -2515,7 +2516,7 @@ function normalizeRepoDraft(d) {
     merge_policy: String(d.merge_policy ?? ""),
     merge_method: inheritsMergeMethod(d.merge_method) ? "inherit" : String(d.merge_method),
     publish_policy: String(d.publish_policy ?? ""),
-    max_fix_rounds: Number.isSafeInteger(n) ? String(n) : rounds,
+    max_retries: Number.isSafeInteger(n) ? String(n) : rounds,
     design_provider: orNull(d.design_provider),
     design_approval: orNull(d.design_approval),
     default_rigor: orNull(d.default_rigor),
@@ -2531,7 +2532,7 @@ function repoDraftChanges(edits, repo, defaults) {
   for (const k of REPO_FIELD_ORDER) {
     if (!Object.prototype.hasOwnProperty.call(own, k) || sameDraftValue(next[k], base[k]))
       continue;
-    body[k] = k === "max_fix_rounds" ? Number(next[k]) : next[k];
+    body[k] = k === "max_retries" ? Number(next[k]) : next[k];
   }
   return body;
 }
@@ -2702,12 +2703,15 @@ var DECISION_TITLES = {
   start_workstream: "Start workstream",
   approve_design: "Design approved",
   request_design_revision: "Design revision requested",
+  verify_code_verdict: "Code check verdict",
+  verify_behavior_verdict: "Behavior check verdict",
   verify_diff_verdict: "Code check verdict",
   verify_blackbox_verdict: "Behavior check verdict",
   verify_panel_consensus: "Panel consensus",
   escape_detected: "Escape detected",
   harness_audit: "Harness audit",
   spawn_verify: "Spawn verification",
+  spawn_build: "Spawn build",
   spawn_implement: "Spawn build",
   arena_synthesis: "Arena synthesis",
   gate_policy_change: "Gate policy change",
@@ -3272,7 +3276,7 @@ function designApprovalState(card, wsCards, trailRows) {
   const newest = designDecisionRows(card, trailRows).sort((a, b) => (trailMs(b.ts) ?? 0) - (trailMs(a.ts) ?? 0))[0];
   if (newest)
     return APPROVE_DESIGN_CODES.has(low(newest.decision)) ? "approved" : "revising";
-  if ((Array.isArray(wsCards) ? wsCards : []).some((c) => c && normalizeWirePhase(c.phase) === "implement" && (c.created_at || 0) >= (card.created_at || 0) && c.id !== card.id))
+  if ((Array.isArray(wsCards) ? wsCards : []).some((c) => c && normalizeWirePhase(c.phase) === "build" && (c.created_at || 0) >= (card.created_at || 0) && c.id !== card.id))
     return null;
   return "awaiting";
 }
@@ -4340,8 +4344,8 @@ var TREND_METRICS = [
   {
     metric: "pass",
     title: "Verification Pass Rate",
-    a: (s) => finiteOrNull(s.diff_pass_rate),
-    b: (s) => finiteOrNull(s.blackbox_pass_rate),
+    a: (s) => finiteOrNull(s.code_pass_rate),
+    b: (s) => finiteOrNull(s.behavior_pass_rate),
     domains: (as, bs) => {
       const d = asSparkDomain(passDomain([...as, ...bs]));
       return [d, d];
@@ -4350,9 +4354,9 @@ var TREND_METRICS = [
     fmt: fmtPct,
     delta: ptsDelta,
     flat: (d) => Math.round(d * 100) === 0,
-    sub: (s) => `Behavior ${fmtPct(finiteOrNull(s.blackbox_pass_rate))}`,
+    sub: (s) => `Behavior ${fmtPct(finiteOrNull(s.behavior_pass_rate))}`,
     legend: ["Code Check", "Behavior Check"],
-    read: (s) => [["Code", fmtPct(finiteOrNull(s.diff_pass_rate))], ["Behavior", fmtPct(finiteOrNull(s.blackbox_pass_rate))]]
+    read: (s) => [["Code", fmtPct(finiteOrNull(s.code_pass_rate))], ["Behavior", fmtPct(finiteOrNull(s.behavior_pass_rate))]]
   },
   {
     metric: "escape",
@@ -4705,22 +4709,19 @@ function KpiCard({ label, value, hint }) {
 function workstreamsKpi(m) {
   return { value: m?.totals?.workstreams ?? "—", hint: m ? `${m.totals.done} done · ${m.totals.running} running · ${m.totals.blocked} blocked` : "Loading" };
 }
-function codeCheckKpi(m) {
-  return { value: fmtPct(m?.verification?.diff?.pass_rate), hint: m ? `${m.verification.diff.pass} pass · ${m.verification.diff.reject} reject` : "—" };
-}
-function behaviorCheckKpi(m) {
-  return { value: fmtPct(m?.verification?.blackbox?.pass_rate), hint: m ? `${m.verification.blackbox.pass} pass · ${m.verification.blackbox.reject} reject` : "—" };
+function checkKpi(m, s) {
+  return { value: fmtPct(s?.pass_rate), hint: m && s ? `${s.pass} pass · ${s.reject} reject` : "—" };
 }
 function escapeKpi(m) {
   return { value: fmtPct(m?.escapes?.escape_rate), hint: m ? `${plural(m.escapes.count, "escape", "escapes")} / ${m.escapes.verified_total} verified` : "—" };
 }
 function retriesKpi(m) {
-  return { value: m?.rework?.avg_runs_per_implement_card ?? "—", hint: m ? `avg Build runs · ${m.rework.cards_with_rework} retried` : "—" };
+  return { value: m?.rework?.avg_runs_per_build_card ?? "—", hint: m?.rework ? `avg Build runs · ${m.rework.cards_with_rework} retried` : "—" };
 }
 function KpiGrid({ m }) {
   const ws = workstreamsKpi(m);
-  const diff = codeCheckKpi(m);
-  const bb = behaviorCheckKpi(m);
+  const diff = checkKpi(m, m?.verification?.code);
+  const bb = checkKpi(m, m?.verification?.behavior);
   const esc = escapeKpi(m);
   const rw = retriesKpi(m);
   return /* @__PURE__ */ jsxs5("div", {
@@ -4990,8 +4991,8 @@ function OverviewTab({ ctx, range, setRange, modelsQ }) {
 // desktop-src/pure/repoCells.ts
 var retriesText = (n) => posInt(n) ? String(n) : "—";
 function retriesView(repo, defaults) {
-  const own = repo.max_fix_rounds;
-  const global = defaults?.max_fix_rounds;
+  const own = repo.max_retries;
+  const global = defaults?.max_retries;
   if (!posInt(own))
     return { text: retriesText(global), source: "inherit" };
   return { text: retriesText(own), source: own === global ? "inherit" : "set" };
@@ -5304,7 +5305,7 @@ function providerHint(draft, defaults) {
 function focusFirstInvalid(found, refs) {
   if (found.default_branch)
     refs.branch.current?.focus?.();
-  else if (found.max_fix_rounds)
+  else if (found.max_retries)
     refs.rounds.current?.focus?.();
   else if (found.generated_rebuild_command)
     refs.rebuild.current?.focus?.();
@@ -5411,7 +5412,7 @@ function repoEdPolicyRow(field, select, { methodHint, inheritMethod, branchRef, 
         control: select(PUBLISH_POLICY_OPTIONS, null, "unknown — pick one")
       }),
       field({
-        name: "max_fix_rounds",
+        name: "max_retries",
         label: "Max retries",
         hint: "Retries before a Unit needs you (whole number, 1 or more).",
         control: (props) => /* @__PURE__ */ jsx8("input", {
@@ -5549,7 +5550,7 @@ function RepoEditor({ ctx, repo, defaults, reposQ, editorId, saving, setSaving, 
     setErrors((prev) => {
       if (!prev[name])
         return prev;
-      const fresh = validateRepoDraft({ default_branch: "main", max_fix_rounds: 1, [name]: value })[name];
+      const fresh = validateRepoDraft({ default_branch: "main", max_retries: 1, [name]: value })[name];
       const next = { ...prev };
       if (fresh)
         next[name] = fresh;
@@ -5753,7 +5754,7 @@ function RetriesValue({ repo, defaults }) {
   const set = v.source === "set";
   return /* @__PURE__ */ jsxs9("span", {
     className: set ? "fc-tag fc-tag--set" : "fc-inh",
-    "data-field": "max_fix_rounds",
+    "data-field": "max_retries",
     "data-src": v.source,
     title: set ? "Max retries · repository override" : "Max retries · inherited from global default",
     children: [
@@ -6087,7 +6088,7 @@ function defaultsMergeMethod(defaults) {
   }, "mm")];
 }
 function repoDefaultsLine(defaults) {
-  const roundsDefault = defaults.max_fix_rounds;
+  const roundsDefault = defaults.max_retries;
   return /* @__PURE__ */ jsxs9("p", {
     className: "fc-sec-sub",
     "data-field": "defaults",
@@ -6429,7 +6430,7 @@ function inspectorRows(d) {
 // desktop-src/pure/publish.ts
 var isVerifyPhase = (phase) => {
   const p = normalizeWirePhase(phase);
-  return p === "verify-diff" || p === "verify-blackbox";
+  return p === "verify-code" || p === "verify-behavior";
 };
 function isLocalLaneFor(c, target, sha, repo) {
   if (!c)
@@ -6449,7 +6450,7 @@ function panelVerification(panelIds, panels, lanes) {
 function standardVerification(standard, lanes) {
   const passed = (ph) => standard.some((c) => normalizeWirePhase(c.phase) === ph && c.status === "done" && verdictTone(c.verdict) === "pass");
   const allDone = standard.every((c) => c.status === "done" && verdictTone(c.verdict) === "pass");
-  if (passed("verify-diff") && passed("verify-blackbox") && allDone)
+  if (passed("verify-code") && passed("verify-behavior") && allDone)
     return { verified: true, mode: "standard", label: "Code Check PASS · Behavior Check PASS", reason: "", lanes };
   return { verified: false, mode: "standard", label: "verifying", reason: "Code Check and Behavior Check must both pass at this head.", lanes };
 }
@@ -6607,7 +6608,7 @@ function cardRank(c, wsCards) {
     return 2;
   return 3;
 }
-var UNIT_PHASES = new Set(["implement", "verify-diff", "verify-blackbox"]);
+var UNIT_PHASES = new Set(["build", "verify-code", "verify-behavior"]);
 var phaseOf = (c) => normalizeWirePhase(c?.phase);
 var byChrono = (a, b) => (a.created_at || 0) - (b.created_at || 0) || String(a.id ?? "").localeCompare(String(b.id ?? ""));
 function cardIndex(cards) {
@@ -6640,14 +6641,14 @@ function canInheritParent(node, parent, active) {
   const parentUnit = unitSlug(parent);
   if (active && parentUnit && active !== parentUnit)
     return false;
-  if (phaseOf(node) !== "implement" || phaseOf(parent) !== "implement")
+  if (phaseOf(node) !== "build" || phaseOf(parent) !== "build")
     return true;
   if (active || parentUnit)
     return active === parentUnit;
   return targetUnitKey(parent) === null;
 }
 var isMergedPrKey = (key, merge) => !!merge && isUnitMerged(prRefFromUnitKey(key), merge.wsMeta, merge.wsTrail);
-var canUseInheritedKey = (card, key, merge) => key !== "unlinked" && !(phaseOf(card) === "implement" && isMergedPrKey(key, merge));
+var canUseInheritedKey = (card, key, merge) => key !== "unlinked" && !(phaseOf(card) === "build" && isMergedPrKey(key, merge));
 function parentUnitKey(card, byId, seen, active, merge) {
   for (const p of Array.isArray(card.parents) ? card.parents : []) {
     const parent = byId.get(String(p));
@@ -6667,7 +6668,7 @@ function resolveUnitKey(card, byId, seen, active, merge) {
   const inherited = parentUnitKey(card, byId, seen, active, merge);
   if (inherited)
     return inherited;
-  return phaseOf(card) === "implement" ? `card:${card.id}` : "unlinked";
+  return phaseOf(card) === "build" ? `card:${card.id}` : "unlinked";
 }
 function deliveryUnitKey(card, cardsById, seen = new Set, merge) {
   if (!isUnitCard(card))
@@ -6715,7 +6716,7 @@ function unitCardsOf(c, wsCards, wsMeta, wsTrail) {
   return list.filter((o) => keys.get(o) === k);
 }
 function supersedes(o, card) {
-  return isCardObj(o) && o !== card && o.id !== card.id && (phaseOf(o) === "implement" || phaseOf(o) === phaseOf(card)) && byChrono(o, card) > 0 && !(card.panel_id && o.panel_id === card.panel_id);
+  return isCardObj(o) && o !== card && o.id !== card.id && (phaseOf(o) === "build" || phaseOf(o) === phaseOf(card)) && byChrono(o, card) > 0 && !(card.panel_id && o.panel_id === card.panel_id);
 }
 function isSupersededVerdict(card, unitCards) {
   if (!card)
@@ -6771,13 +6772,13 @@ function roundIndexOf(c, roundOf, impls) {
 }
 function computeUnitRounds(unitCards) {
   const cards = (Array.isArray(unitCards) ? unitCards : []).filter(isCardObj).sort(byChrono);
-  const impls = cards.filter((c) => phaseOf(c) === "implement");
+  const impls = cards.filter((c) => phaseOf(c) === "build");
   if (!impls.length)
     return cards.length ? [{ index: 0, label: "Round 1", implCard: null, verifyCards: cards, cards }] : [];
   const rounds = impls.map((implCard, index) => ({ index, label: index === 0 ? "Round 1" : `Retry ${index}`, implCard, verifyCards: [], cards: [implCard] }));
   const roundOf = new Map(impls.map((c, i) => [String(c.id), i]));
   for (const c of cards) {
-    if (phaseOf(c) === "implement")
+    if (phaseOf(c) === "build")
       continue;
     const i = roundIndexOf(c, roundOf, impls);
     rounds[i].verifyCards.push(c);
@@ -6794,7 +6795,7 @@ function phaseLanes(cs) {
 function activeVerifyLanes(round) {
   const vc = arrayOr(fieldOf(round, "verifyCards")).filter(isCardObj);
   const lanesOf = (ph) => phaseLanes(vc.filter((c) => phaseOf(c) === ph));
-  return { "verify-diff": lanesOf("verify-diff"), "verify-blackbox": lanesOf("verify-blackbox") };
+  return { "verify-code": lanesOf("verify-code"), "verify-behavior": lanesOf("verify-behavior") };
 }
 var lanesPanelId = (lanes) => lanes.length && lanes[0].panel_id ? String(lanes[0].panel_id) : null;
 function activePanelIds(rounds) {
@@ -6863,7 +6864,7 @@ function verifyNodeState(ph, x) {
     return mergedVerifyFallback(x.rounds, ph, x.panels);
   if (x.ck?.blocked)
     return "held";
-  return x.ck?.fastPath && ph === "verify-blackbox" ? "fast" : "pending";
+  return x.ck?.fastPath && ph === "verify-behavior" ? "fast" : "pending";
 }
 function flowCards(unit) {
   const cards = Array.isArray(unit?.cards) ? unit.cards : [];
@@ -6876,12 +6877,12 @@ function buildNodeState(impls, cards, panels) {
 function computeUnitFlow(unit, panels, isMerged, maxFixRounds, checks = null) {
   const { cards, rounds } = flowCards(unit);
   const active = activeVerifyLanes(rounds[rounds.length - 1]);
-  const impls = cards.filter((c) => !!c && phaseOf(c) === "implement");
+  const impls = cards.filter((c) => !!c && phaseOf(c) === "build");
   const ck = checks && typeof checks === "object" ? checks : null;
   const x = { active, cards, rounds, panels, isMerged, ck };
-  const diff = verifyNodeState("verify-diff", x);
-  const bb = verifyNodeState("verify-blackbox", x);
-  const panelHeld = [["verify-diff", diff], ["verify-blackbox", bb]].some(([ph, s]) => s !== "done" && lanesPanelId(active[ph]));
+  const diff = verifyNodeState("verify-code", x);
+  const bb = verifyNodeState("verify-behavior", x);
+  const panelHeld = [["verify-code", diff], ["verify-behavior", bb]].some(([ph, s]) => s !== "done" && lanesPanelId(active[ph]));
   const fixLoop = fixLoopOf(Math.max(0, impls.length - 1), maxFixRounds, !!isMerged || !!unit?.isComplete);
   return {
     impl: buildNodeState(impls, cards, panels),
@@ -6920,7 +6921,7 @@ function attentionStatus(cards, wsCards, wsMeta, wsTrail) {
   return null;
 }
 function runningStatus(running) {
-  const impl = phaseOf(running) === "implement";
+  const impl = phaseOf(running) === "build";
   return { state: "running", tone: "info", badge: impl ? "Building" : "Verifying", word: impl ? "building" : "verifying" };
 }
 function checksHoldStatus(checks) {
@@ -6982,7 +6983,7 @@ function checkFacts(rounds, merged, checks) {
 function buildUnit(key, cards, wsCards, o) {
   const kind = unitKindOf(key);
   const pr = unitPr(key, cards);
-  const impls = cards.filter((c) => phaseOf(c) === "implement");
+  const impls = cards.filter((c) => phaseOf(c) === "build");
   const titleCard = impls[0] || cards[0];
   const rounds = computeUnitRounds(cards);
   const merged = kind === "pr" && isUnitMerged({ number: pr.number, repo: pr.repo }, o.wsMeta, o.trailRows);
@@ -7098,7 +7099,8 @@ function prChip(u) {
   return { key: u.key, number: u.number, repo: u.repo, url: u.url, state, fixRounds: u.fixRounds, words: `${PR_CHIP_WORDS[state]}${fix}` };
 }
 var metaMaxFixRounds = (wsMeta) => {
-  const m = recordOr(wsMeta).max_fix_rounds;
+  const meta = recordOr(wsMeta);
+  const m = meta.max_retries ?? meta.max_fix_rounds;
   return posInt(m) ? m : null;
 };
 function partitionWorkstreamUnits(wsCards, visibleCards, wsMeta, wsTrail, panels) {
@@ -7159,8 +7161,8 @@ function matchPhase(c, f) {
     return true;
   const p = phaseOf(c);
   if (f === "verify")
-    return p === "verify-diff" || p === "verify-blackbox";
-  return p === f;
+    return p === "verify-code" || p === "verify-behavior";
+  return p === normalizeWirePhase(f);
 }
 function scopedBucket(c, byTenant, workstreams, trailByTenant) {
   const t = c.tenant || "";
@@ -7187,7 +7189,7 @@ function sortCards(list, wsCards) {
   return [...list].sort((a, b) => cardRank(a, wsCards) - cardRank(b, wsCards) || (PHASE_RANK[phaseOf(a)] ?? 5) - (PHASE_RANK[phaseOf(b)] ?? 5) || (a.created_at || 0) - (b.created_at || 0));
 }
 var cardTitle = (c) => barrierStr(stripTag(c.title)) || PHASE_LABEL[String(c.phase)] || "task";
-var VERIFY_SPOTLIGHT_LABEL = { "verify-diff": "Code Check", "verify-blackbox": "Behavior Check" };
+var VERIFY_SPOTLIGHT_LABEL = { "verify-code": "Code Check", "verify-behavior": "Behavior Check" };
 var PANEL_SUFFIX = /\s*\[panel:[^\]]+\]\s*$/i;
 var verifySpotLabel = (phase) => {
   const p = normalizeWirePhase(phase);
@@ -7342,8 +7344,8 @@ var MAX_NAME_CHARS = 55;
 var MAX_HEADLINE_CHARS = 80;
 var MAX_DETAIL_CHARS = 320;
 var SUMMARY_OFF_LABEL = "Off (not configured)";
-var VERIFY_PHASES = new Set(["verify-diff", "verify-blackbox", "verify-formal"]);
-var UNIT_PHASES2 = new Set(["implement", "verify-diff", "verify-blackbox"]);
+var VERIFY_PHASES = new Set(["verify-code", "verify-behavior", "verify-formal"]);
+var UNIT_PHASES2 = new Set(["build", "verify-code", "verify-behavior"]);
 var ATTENTION_UNIT_STATES = new Set(["attention", "needs_input"]);
 var NOT_ONE_LINE = /(?! )[\p{C}\p{Z}]/u;
 var NOT_A_TOKEN = /[\s\p{C}]/u;
@@ -7370,7 +7372,7 @@ var token = (v) => typeof v === "string" && v.trim() && !NOT_A_TOKEN.test(v.trim
 function rootBuild(cards) {
   let root = null;
   for (const c of cards) {
-    if (normalizeWirePhase(c.phase) === "implement" && (!root || Number(c.created_at) < Number(root.created_at)))
+    if (normalizeWirePhase(c.phase) === "build" && (!root || Number(c.created_at) < Number(root.created_at)))
       root = c;
   }
   return root;
@@ -10307,7 +10309,7 @@ var CHECKS_TONE = { pass: "ok", fail: "bad", pending: "run", running: "run", que
 var checksTone = (status, fastPath) => fastPath === true ? "ok" : own2(CHECKS_TONE, status) ?? "wait";
 var GATE_TONE = { merged: "ok", ready: "warn", running: "run" };
 var gateTone = (gate) => own2(GATE_TONE, gate?.state) ?? "wait";
-var PHASE_STAGE = { implement: "build", "verify-diff": "code", "verify-blackbox": "behavior" };
+var PHASE_STAGE = { build: "build", "verify-code": "code", "verify-behavior": "behavior" };
 var stageOfPhase = (phase) => own2(PHASE_STAGE, normalizeWirePhase(phase)) ?? null;
 var cardsOfStage = (cards, stage) => cards.filter((c) => stageOfPhase(c?.phase) === stage);
 var isUnitStage = (v) => typeof v === "string" && UNIT_STAGES.includes(v);
@@ -10325,7 +10327,7 @@ var URGENT_FLOW = new Set(["attention", "needs_input"]);
 function flowUrgentPhases(flow) {
   if (!flow)
     return [];
-  const nodes = [["implement", flow.impl], ["verify-diff", flow.diff], ["verify-blackbox", flow.bb]];
+  const nodes = [["build", flow.impl], ["verify-code", flow.diff], ["verify-behavior", flow.bb]];
   return nodes.filter(([, state]) => typeof state === "string" && URGENT_FLOW.has(state)).map(([phase]) => phase);
 }
 function unitGitKind(unit) {
@@ -13328,7 +13330,7 @@ function verifyStage(p) {
         className: "fc-vf-vf-grid",
         role: "group",
         "aria-label": "AI Verification",
-        children: [verifyCell(p, "code", diff, "verify-diff"), verifyCell(p, "behavior", bb, "verify-blackbox")]
+        children: [verifyCell(p, "code", diff, "verify-code"), verifyCell(p, "behavior", bb, "verify-behavior")]
       }, "g"),
       sweep(run)
     ]

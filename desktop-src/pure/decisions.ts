@@ -8,7 +8,7 @@ import { decisionDraftFor, trailDecisions, trailPath } from './trail'
 
 const titleCase = (s: string) => s.replace(/\b\w/g, ch => ch.toUpperCase())
 
-/** `[wire value, Title Case label]` per phase a human may log (`implement` reads `Build`). */
+/** `[wire value, Title Case label]` per phase a human may log (`build` reads `Build`). */
 export const HUMAN_PHASE_OPTIONS: ReadonlyArray<readonly [string, string]> = HUMAN_DECISION_PHASES.map(p => [p, titleCase(phaseDisplayLabel(p))] as const)
 
 const DECISION_PRESET_LABELS: Readonly<Record<string, string>> = {

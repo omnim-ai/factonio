@@ -118,7 +118,7 @@ const realClearInterval = globalThis.clearInterval
 
 function mountWith(g: Rec[]): Mounted {
   env.queryData = {
-    cards: { data: { cards, workstreams: { [T]: { kind: 'feature', max_fix_rounds: 3, merged_prs: [], mechanical_verifications: g } } }, isLoading: false, isError: false },
+    cards: { data: { cards, workstreams: { [T]: { kind: 'feature', max_retries: 3, merged_prs: [], mechanical_verifications: g } } }, isLoading: false, isError: false },
     trail: { data: { decisions: [] }, isLoading: false, isError: false },
   }
   return mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
@@ -160,7 +160,7 @@ function renderAll(): Rendered {
   tree = m.render()
   const preOpened = popView(unitByKey(tree, key(140))).subs
   // Leaving the live run (the workstream no longer reports it) stops the clock and the fast poll.
-  env.queryData['cards'] = { data: { cards, workstreams: { [T]: { kind: 'feature', max_fix_rounds: 3, merged_prs: [], mechanical_verifications: gates.slice(1) } } }, isLoading: false, isError: false }
+  env.queryData['cards'] = { data: { cards, workstreams: { [T]: { kind: 'feature', max_retries: 3, merged_prs: [], mechanical_verifications: gates.slice(1) } } }, isLoading: false, isError: false }
   m.render()
   m.render()
   const after = { queries: cardsIntervals(), intervals: [...intervals], cleared: [...cleared] }

@@ -687,7 +687,7 @@ describe('validateDecisionDraft', () => {
     expect(errOf(`{"a":"${'é'.repeat(8188)}"}`)).toBeUndefined()
   })
   test('property: a valid draft has no errors', () => {
-    const phases = ['define', 'design', 'implement', 'verify', 'publish', 'gate', 'merge', 'intake', 'harness', 'eval', 'escape', 'watchdog', 'retro']
+    const phases = ['define', 'design', 'build', 'verify', 'publish', 'gate', 'merge', 'intake', 'harness', 'eval', 'escape', 'watchdog', 'retro']
     fc.assert(fc.property(fc.stringMatching(/^[a-z_]{1,10}$/), fc.constantFrom(...phases), fc.stringMatching(/^\S.{0,8}$/), (decision, phase, why) => {
       expect(validateDecisionDraft({ decision, phase, why })).toEqual({})
     }), FC)
@@ -713,7 +713,7 @@ describe('humanDecisionBody / decisionDraftFor', () => {
     const t = dec('x', { phase: 'merge', decision: 'override_gate', repo_slug: 'acme-api', tenant: 't', card_id: 'c' })
     expect(decisionDraftFor(t, 'ignored')).toEqual({ ...blank, phase: 'merge', decision: 'override_gate', repo: 'acme-api', tenant: 't', card_id: 'c' })
     expect(decisionDraftFor(dec('x', { phase: 'verify-diff', decision: 'pr_gate', tenant: '  ', repo_slug: 'holdout-x' }), 't')).toEqual({ ...blank, tenant: '', decision: 'override_pr_gate' })
-    expect(decisionDraftFor(dec('x', { phase: 'implement' }), 't')).toEqual({ ...blank, tenant: '', phase: 'implement', decision: 'override_decision' })
+    expect(decisionDraftFor(dec('x', { phase: 'implement' }), 't')).toEqual({ ...blank, tenant: '', phase: 'build', decision: 'override_decision' })
     expect(decisionDraftFor(dec('x', { decision: 'x_override_y' }), 't').decision).toBe('override_x_override_y')
     expect(OPTIONAL_DECISION_FIELDS).toEqual(['result', 'repo', 'tenant', 'card_id', 'evidence'])
   })

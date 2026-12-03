@@ -14,13 +14,13 @@ export const LIVE_TICK_MS = 1000
 
 // Factonio phase models live in Hermes Auxiliary Models (Settings → Model →
 // Auxiliary) under the `factonio_<phase>` aux task keys.
-export const PHASE_ORDER = ['define', 'design', 'implement', 'verify', 'watchdog', 'summary']
+export const PHASE_ORDER = ['define', 'design', 'build', 'verify', 'watchdog', 'summary']
 
-// Display-only phase glossary: wire slugs stay `implement` / `verify-diff` / `verify-blackbox`.
-export const PHASE_DISPLAY: Readonly<Record<string, string>> = { implement: 'build', 'verify-diff': 'code check', 'verify-blackbox': 'behavior check' }
+// Display-only phase glossary over the canonical wire phases.
+export const PHASE_DISPLAY: Readonly<Record<string, string>> = { build: 'build', 'verify-code': 'code check', 'verify-behavior': 'behavior check' }
 
-// Canonical GLOSSARY.md wire phases (new cards and `trail.db` rows) -> the legacy internal phase both eras share.
-export const WIRE_PHASE_ALIASES: Readonly<Record<string, string>> = { build: 'implement', 'verify-code': 'verify-diff', 'verify-behavior': 'verify-blackbox' }
+// Historical wire phases (older cards and `trail.db` rows) -> the canonical GLOSSARY.md phase both eras share.
+export const WIRE_PHASE_ALIASES: Readonly<Record<string, string>> = { implement: 'build', 'verify-diff': 'verify-code', 'verify-blackbox': 'verify-behavior' }
 
 // Hermes `pluginSettingsHref('factonio')`: Settings → Plugins → Factonio.
 export const PLUGIN_SETTINGS_ROUTE = '/settings?tab=plugins&plugin=factonio'
@@ -62,10 +62,10 @@ export const RIGOR_HINT: Readonly<Record<string, string>> = {
   high: 'Multi-vendor panel: needs ≥2 verify models from distinct vendor families; fails closed on disagreement.'
 }
 
-export const REPO_FIELD_ORDER: RepoField[] = ['default_branch', 'merge_policy', 'merge_method', 'publish_policy', 'max_fix_rounds', 'design_provider', 'design_approval', 'default_rigor', 'gate_verify_on_ci', 'generated_rebuild_command']
+export const REPO_FIELD_ORDER: RepoField[] = ['default_branch', 'merge_policy', 'merge_method', 'publish_policy', 'max_retries', 'design_provider', 'design_approval', 'default_rigor', 'gate_verify_on_ci', 'generated_rebuild_command']
 
 export const REPO_FIELD_LABELS: Readonly<Record<string, string>> = {
-  default_branch: 'default branch', merge_policy: 'merge policy', merge_method: 'merge method', publish_policy: 'publish policy', max_fix_rounds: 'max retries',
+  default_branch: 'default branch', merge_policy: 'merge policy', merge_method: 'merge method', publish_policy: 'publish policy', max_retries: 'max retries',
   design_provider: 'design provider', design_approval: 'design approval', default_rigor: 'rigor', gate_verify_on_ci: 'CI pre-gate',
   generated_rebuild_command: 'rebuild command'
 }
@@ -89,10 +89,10 @@ export const REPO_COLS = 7
 
 export const TRAIL_LIMIT = 200
 
-export const TRAIL_PHASE_ORDER = ['define', 'design', 'implement', 'verify', 'publish', 'gate', 'merge', 'intake', 'harness', 'eval', 'escape', 'watchdog']
+export const TRAIL_PHASE_ORDER = ['define', 'design', 'build', 'verify', 'publish', 'gate', 'merge', 'intake', 'harness', 'eval', 'escape', 'watchdog']
 
 // Phase filter runs (delivery | intake & harness | safety), separated in the bar.
-const TRAIL_PHASE_GROUPS: [string[], string[], string[]] = [['define', 'design', 'implement', 'verify', 'publish', 'gate', 'merge'], ['intake', 'harness', 'eval'], ['escape', 'watchdog']]
+const TRAIL_PHASE_GROUPS: [string[], string[], string[]] = [['define', 'design', 'build', 'verify', 'publish', 'gate', 'merge'], ['intake', 'harness', 'eval'], ['escape', 'watchdog']]
 
 export const TRAIL_TONE: Readonly<Record<string, string>> = {
   merged: 'ok', pass: 'ok', approved: 'ok', ready: 'ok', published: 'ok',
@@ -130,7 +130,7 @@ export const AUDIT_KIND_LABEL: Readonly<Record<string, string>> = { gate_looseni
 
 export const AUDIT_SEVERITY: Readonly<Record<string, string>> = { gate_loosening: 'high', unclosed_escalation: 'medium', weak_evidence: 'medium', missing_evidence: 'low' }
 
-export const HUMAN_DECISION_PHASES = ['define', 'design', 'implement', 'verify', 'publish', 'gate', 'merge', 'intake', 'harness', 'eval', 'escape', 'watchdog', 'retro']
+export const HUMAN_DECISION_PHASES = ['define', 'design', 'build', 'verify', 'publish', 'gate', 'merge', 'intake', 'harness', 'eval', 'escape', 'watchdog', 'retro']
 
 export const TRAIL_PHASE_OPTGROUPS: [string, string[]][] = [['Delivery', TRAIL_PHASE_GROUPS[0]], ['Factory', TRAIL_PHASE_GROUPS[1]], ['Signals', TRAIL_PHASE_GROUPS[2]]]
 
@@ -160,13 +160,14 @@ export const RANGES = ['1d', '3d', '7d', '30d', '90d', 'all']
 
 export const RANGE_LABEL: Readonly<Record<string, string>> = { '1d': 'Last 24 hours', '3d': 'Last 3 days', '7d': 'Last 7 days', '30d': 'Last 30 days', '90d': 'Last 90 days', all: 'All time' }
 
-export const PHASE_DURATION_ROWS = ['define', 'design', 'implement', 'verify-diff', 'verify-blackbox']
+export const PHASE_DURATION_ROWS = ['define', 'design', 'build', 'verify-code', 'verify-behavior']
 
 export const QUEUED = new Set(['ready', 'todo', 'review'])
 
-export const PHASE_LABEL: Readonly<Record<string, string>> = { define: 'define', design: 'design', implement: 'build', 'verify-diff': 'code check', 'verify-blackbox': 'behavior check', other: 'other', build: 'build', 'verify-code': 'code check', 'verify-behavior': 'behavior check' }
+// Canonical keys first; historical `implement` / `verify-diff` / `verify-blackbox` keep labelling raw mixed-era phases.
+export const PHASE_LABEL: Readonly<Record<string, string>> = { define: 'define', design: 'design', build: 'build', 'verify-code': 'code check', 'verify-behavior': 'behavior check', other: 'other', implement: 'build', 'verify-diff': 'code check', 'verify-blackbox': 'behavior check' }
 
-export const PHASE_RANK: Readonly<Record<string, number>> = { define: 0, design: 1, implement: 2, 'verify-diff': 3, 'verify-blackbox': 4, other: 5 }
+export const PHASE_RANK: Readonly<Record<string, number>> = { define: 0, design: 1, build: 2, 'verify-code': 3, 'verify-behavior': 4, other: 5 }
 
 export const WS_RANK: Readonly<Record<string, number>> = { attention: 0, active: 1, completed: 2 }
 
@@ -177,7 +178,7 @@ export const SCOPES = ['thread', 'all']
 
 export const STATUS_FILTERS = ['all', 'active', 'attention', 'done']
 
-export const PHASE_FILTERS = ['all', 'define', 'design', 'implement', 'verify']
+export const PHASE_FILTERS = ['all', 'define', 'design', 'build', 'verify']
 
 // --- Workstream modes and /arena ---------------------------------------------
 export const WORKSTREAM_KINDS = new Set(['feature', 'bug', 'quick', 'refactor', 'perf', 'investigate'])
@@ -194,11 +195,11 @@ export const MODE_TITLE: Readonly<Record<string, string>> = {
 
 export const STATUS_TILES: [string, string, string][] = [['all', 'All', 'All cards in scope'], ['active', 'Active', 'Running, queued and in review'], ['attention', 'Needs action', 'Active blockers and human actions'], ['done', 'Done', 'Cleanly completed']]
 
-export const PHASE_OPTIONS: [string, string][] = [['all', 'All phases'], ['define', 'Define'], ['design', 'Design'], ['implement', 'Build'], ['verify', 'Verify']]
+export const PHASE_OPTIONS: [string, string][] = [['all', 'All phases'], ['define', 'Define'], ['design', 'Design'], ['build', 'Build'], ['verify', 'Verify']]
 
-export const HIST_KIND: Readonly<Record<string, string>> = { implement: 'BUILD', 'verify-diff': 'CODE', 'verify-blackbox': 'BEHAVIOR' }
+export const HIST_KIND: Readonly<Record<string, string>> = { build: 'BUILD', 'verify-code': 'CODE', 'verify-behavior': 'BEHAVIOR' }
 
-export const HIST_NAME: Readonly<Record<string, string>> = { implement: 'Build', 'verify-diff': 'Code Check', 'verify-blackbox': 'Behavior Check' }
+export const HIST_NAME: Readonly<Record<string, string>> = { build: 'Build', 'verify-code': 'Code Check', 'verify-behavior': 'Behavior Check' }
 
 export const WS_GLYPH: Readonly<Record<string, string>> = { attention: 'attention', active: 'running', completed: 'check' }
 

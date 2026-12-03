@@ -181,7 +181,7 @@ describe('cross-repository isolation: acme/api#7 and acme/web#7 share one workst
   const partition = (meta: unknown, trail: unknown[] = []) => Object.fromEntries(partitionWorkstreamUnits(cards as never, cards as never, meta, trail as never, []).units.map(u => [u.key, {
     state: u.state, badge: u.badge, checks: u.checks ? u.checks.status : null, fast: u.checks ? u.checks.fastPath : null, diff: u.flow.diff, bb: u.flow.bb,
   }]))
-  const meta = (gates: Rec[]) => ({ max_fix_rounds: 3, merged_prs: [], mechanical_verifications: gates })
+  const meta = (gates: Rec[]) => ({ max_retries: 3, merged_prs: [], mechanical_verifications: gates })
   const api = { repo: 'acme-api', repo_slug: 'acme-api', pr_number: 7 }
   const API = 'pr:acme/api#7'
   const WEB = 'pr:acme/web#7'
@@ -359,7 +359,7 @@ describe('rendered sidebar pipeline', () => {
   const legacyGates = gates.map(({ mechanical_checks, blackbox_mode, ...g }) => ({ ...g, local_layer_a: mechanical_checks, blackbox_mode: blackbox_mode === 'mechanical_only' ? 'layer_a_deterministic' : blackbox_mode }))
   const render = (meta: Rec = { mechanical_verifications: gates }) => {
     env.queryData = {
-      cards: { data: { cards, workstreams: { [T]: { kind: 'feature', max_fix_rounds: 3, merged_prs: [], ...meta } } }, isLoading: false, isError: false },
+      cards: { data: { cards, workstreams: { [T]: { kind: 'feature', max_retries: 3, merged_prs: [], ...meta } } }, isLoading: false, isError: false },
       trail: { data: { decisions: [] }, isLoading: false, isError: false },
     }
     const m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
@@ -439,12 +439,12 @@ describe('rendered sidebar pipeline', () => {
 describe('Repositories CI pre-gate', () => {
   const repo = (slug: string, own: string | null, eff: string | null, rigor: string | null = null) => ({
     slug, repo: `acme/${slug}`, path: `/w/${slug}`, default_branch: 'main', merge_policy: 'auto', publish_policy: 'auto',
-    max_fix_rounds: 3, design_provider: null, design_approval: null, effective_design_provider: 'auto', effective_design_approval: 'ask',
+    max_retries: 3, design_provider: null, design_approval: null, effective_design_provider: 'auto', effective_design_approval: 'ask',
     default_rigor: rigor, effective_default_rigor: rigor ?? 'standard', gate_verify_on_ci: own, effective_gate_verify_on_ci: eff, models: {},
   })
   const data = {
     repos: [repo('aa', null, 'auto', 'high'), repo('bb', 'always', 'always'), repo('cc', 'never', 'never'), repo('dd', null, null)],
-    defaults: { merge_policy: 'auto', publish_policy: 'auto', max_fix_rounds: 3, design_provider: 'auto', design_approval: 'ask', default_rigor: 'standard', gate_verify_on_ci: 'auto' },
+    defaults: { merge_policy: 'auto', publish_policy: 'auto', max_retries: 3, design_provider: 'auto', design_approval: 'ask', default_rigor: 'standard', gate_verify_on_ci: 'auto' },
   }
 
   test('the Merge Gate cell, the defaults line and the editor field', () => {

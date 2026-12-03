@@ -23,22 +23,22 @@ describe('rebuildCommandView', () => {
 
 describe('retriesView', () => {
   test('a limit equal to the global default reads as inherited; any other as an override', () => {
-    expect(retriesView({ max_fix_rounds: 3 }, { max_fix_rounds: 3 })).toEqual({ text: '3', source: 'inherit' })
-    expect(retriesView({ max_fix_rounds: 5 }, { max_fix_rounds: 3 })).toEqual({ text: '5', source: 'set' })
-    expect(retriesView({ max_fix_rounds: 1 }, { max_fix_rounds: 2 })).toEqual({ text: '1', source: 'set' })
-    expect(retriesView({ max_fix_rounds: 4 }, {})).toEqual({ text: '4', source: 'set' })
-    expect(retriesView({ max_fix_rounds: 4 }, null)).toEqual({ text: '4', source: 'set' })
+    expect(retriesView({ max_retries: 3 }, { max_retries: 3 })).toEqual({ text: '3', source: 'inherit' })
+    expect(retriesView({ max_retries: 5 }, { max_retries: 3 })).toEqual({ text: '5', source: 'set' })
+    expect(retriesView({ max_retries: 1 }, { max_retries: 2 })).toEqual({ text: '1', source: 'set' })
+    expect(retriesView({ max_retries: 4 }, {})).toEqual({ text: '4', source: 'set' })
+    expect(retriesView({ max_retries: 4 }, null)).toEqual({ text: '4', source: 'set' })
   })
   test('a missing or malformed limit falls back to the global default, inherited', () => {
-    expect(retriesView({ max_fix_rounds: null }, { max_fix_rounds: 3 })).toEqual({ text: '3', source: 'inherit' })
-    expect(retriesView({}, { max_fix_rounds: 2 })).toEqual({ text: '2', source: 'inherit' })
-    expect(retriesView({ max_fix_rounds: 0 }, { max_fix_rounds: 3 })).toEqual({ text: '3', source: 'inherit' })
-    expect(retriesView({ max_fix_rounds: 1.5 }, undefined)).toEqual({ text: '—', source: 'inherit' })
-    expect(retriesView({ max_fix_rounds: null }, { max_fix_rounds: -1 })).toEqual({ text: '—', source: 'inherit' })
+    expect(retriesView({ max_retries: null }, { max_retries: 3 })).toEqual({ text: '3', source: 'inherit' })
+    expect(retriesView({}, { max_retries: 2 })).toEqual({ text: '2', source: 'inherit' })
+    expect(retriesView({ max_retries: 0 }, { max_retries: 3 })).toEqual({ text: '3', source: 'inherit' })
+    expect(retriesView({ max_retries: 1.5 }, undefined)).toEqual({ text: '—', source: 'inherit' })
+    expect(retriesView({ max_retries: null }, { max_retries: -1 })).toEqual({ text: '—', source: 'inherit' })
   })
   test('property: the text is the shown positive integer or —', () => {
     fc.assert(fc.property(fc.option(fc.integer({ min: -3, max: 9 })), fc.option(fc.integer({ min: -3, max: 9 })), (own, global) => {
-      const v = retriesView({ max_fix_rounds: own }, { max_fix_rounds: global })
+      const v = retriesView({ max_retries: own }, { max_retries: global })
       const shown = own != null && own > 0 ? own : global != null && global > 0 ? global : null
       return v.text === (shown == null ? '—' : String(shown)) && v.source === (own != null && own > 0 && own !== global ? 'set' : 'inherit')
     }), FC)

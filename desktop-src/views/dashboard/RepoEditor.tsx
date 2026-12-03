@@ -58,7 +58,7 @@ interface RepoEdRefs {
 // Client-side validation failed: focus the first invalid text control (branch, rounds, rebuild).
 function focusFirstInvalid(found: RepoDraftErrors, refs: RepoEdRefs) {
   if (found.default_branch) refs.branch.current?.focus?.()
-  else if (found.max_fix_rounds) refs.rounds.current?.focus?.()
+  else if (found.max_retries) refs.rounds.current?.focus?.()
   else if (found.generated_rebuild_command) refs.rebuild.current?.focus?.()
 }
 
@@ -139,7 +139,7 @@ function repoEdPolicyRow(field: RepoFieldRenderer, select: RepoSelectFactory, { 
         control: select(PUBLISH_POLICY_OPTIONS, null, 'unknown — pick one')
       })}
     {field({
-        name: 'max_fix_rounds',
+        name: 'max_retries',
         label: 'Max retries',
         hint: 'Retries before a Unit needs you (whole number, 1 or more).',
         control: (props: RepoControlProps) => <input {...props} ref={roundsRef} className="fc-input" type="number" min={1} step={1} inputMode="numeric" />
@@ -272,7 +272,7 @@ export function RepoEditor({ ctx, repo, defaults, reposQ, editorId, saving, setS
     // Live re-validation only for fields already flagged (each rule is per-field).
     setErrors(prev => {
       if (!prev[name]) return prev
-      const fresh = validateRepoDraft({ default_branch: 'main', max_fix_rounds: 1, [name]: value })[name]
+      const fresh = validateRepoDraft({ default_branch: 'main', max_retries: 1, [name]: value })[name]
       const next: RepoDraftErrors = { ...prev }
       if (fresh) next[name] = fresh
       else delete next[name]

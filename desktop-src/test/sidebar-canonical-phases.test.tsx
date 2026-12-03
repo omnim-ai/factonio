@@ -27,7 +27,7 @@ const canonical = LEGACY.map((card: Record<string, unknown>) => ({ ...card, phas
 
 function mount(cards: unknown[]) {
   env.queryData = {
-    cards: { data: { cards, workstreams: { [T]: { kind: 'feature', max_fix_rounds: 3, merged_prs: [] } } }, isLoading: false, isError: false },
+    cards: { data: { cards, workstreams: { [T]: { kind: 'feature', max_retries: 3, merged_prs: [] } } }, isLoading: false, isError: false },
     trail: { data: { decisions: [] }, isLoading: false, isError: false },
   }
   const m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })

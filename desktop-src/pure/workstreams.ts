@@ -69,9 +69,9 @@ function cardRank(c: Card, wsCards: LooseCards) {
 // --- Sidebar spine layout: Initiative → Delivery Units (pure core) ----------
 // Structural partition only: PR number, local branch, parent links and card order.
 // No title parsing anywhere (spec non-goal).
-const UNIT_PHASES: ReadonlySet<unknown> = new Set(['implement', 'verify-diff', 'verify-blackbox'])
+const UNIT_PHASES: ReadonlySet<unknown> = new Set(['build', 'verify-code', 'verify-behavior'])
 
-// A card's phase with canonical wire names (`build`, `verify-code`, `verify-behavior`) folded onto legacy ones.
+// A card's canonical phase: historical wire names (`implement`, `verify-diff`, `verify-blackbox`) fold onto `build` / `verify-code` / `verify-behavior`.
 const phaseOf = (c: { phase?: unknown } | null | undefined) => normalizeWirePhase(c?.phase)
 
 const byChrono = (a: Card, b: Card) => (a.created_at || 0) - (b.created_at || 0) || String(a.id ?? '').localeCompare(String(b.id ?? ''))
@@ -109,12 +109,12 @@ function unitSlug(card: Card) {
 }
 
 // May targetless `node` inherit `parent`'s unit? `active` is the first unit slug on the walk.
-// Distinct slugs never fold; implement → implement needs equal slugs, or (both unstamped)
+// Distinct slugs never fold; Build → Build needs equal slugs, or (both unstamped)
 // a parent that owns no PR / local branch yet.
 function canInheritParent(node: Card, parent: Card, active: string | null) {
   const parentUnit = unitSlug(parent)
   if (active && parentUnit && active !== parentUnit) return false
-  if (phaseOf(node) !== 'implement' || phaseOf(parent) !== 'implement') return true
+  if (phaseOf(node) !== 'build' || phaseOf(parent) !== 'build') return true
   if (active || parentUnit) return active === parentUnit
   return targetUnitKey(parent) === null
 }
@@ -127,10 +127,10 @@ export interface DeliveryUnitMergeContext {
 
 const isMergedPrKey = (key: string, merge?: DeliveryUnitMergeContext) => !!merge && isUnitMerged(prRefFromUnitKey(key), merge.wsMeta, merge.wsTrail)
 
-// A targetless implement card never folds into an already-merged PR unit (a new Build after the
+// A targetless Build card never folds into an already-merged PR unit (a new Build after the
 // merge is its own pre-PR unit); verify cards still settle with the merged PR they check.
 const canUseInheritedKey = (card: Card, key: string, merge?: DeliveryUnitMergeContext) =>
-  key !== 'unlinked' && !(phaseOf(card) === 'implement' && isMergedPrKey(key, merge))
+  key !== 'unlinked' && !(phaseOf(card) === 'build' && isMergedPrKey(key, merge))
 
 // The first linked parent's usable unit key (a parent already on the path is skipped).
 function parentUnitKey(card: Card, byId: Map<string, Card>, seen: Set<string>, active: string | null, merge?: DeliveryUnitMergeContext) {
@@ -149,12 +149,12 @@ function resolveUnitKey(card: Card, byId: Map<string, Card>, seen: Set<string>, 
   seen.add(String(card.id))
   const inherited = parentUnitKey(card, byId, seen, active, merge)
   if (inherited) return inherited
-  return phaseOf(card) === 'implement' ? `card:${card.id}` : 'unlinked'
+  return phaseOf(card) === 'build' ? `card:${card.id}` : 'unlinked'
 }
 
 // `pr:<repo_lower>#<n>` → `local:<branch>` → (a targetless card inherits a parent unit card's
-// key across the `unit` boundary of canInheritParent, never a merged PR's key for an implement
-// card when `merge` is given) → `card:<id>` for a pre-PR implement card → `unlinked`. Non-unit
+// key across the `unit` boundary of canInheritParent, never a merged PR's key for a Build
+// card when `merge` is given) → `card:<id>` for a pre-PR Build card → `unlinked`. Non-unit
 // phases return null.
 export function deliveryUnitKey(card: LooseCard, cardsById: CardsById, seen = new Set<string>(), merge?: DeliveryUnitMergeContext): string | null {
   if (!isUnitCard(card)) return null
@@ -211,14 +211,14 @@ function unitCardsOf(c: LooseCard, wsCards: LooseCards, wsMeta?: unknown, wsTrai
   return list.filter(o => keys.get(o) === k)
 }
 
-// `o` supersedes `card`'s verdict: a strictly newer implement card or same-phase card, never a panel peer.
+// `o` supersedes `card`'s verdict: a strictly newer Build card or same-phase card, never a panel peer.
 function supersedes(o: unknown, card: Card) {
   return isCardObj(o) && o !== card && o.id !== card.id &&
-    (phaseOf(o) === 'implement' || phaseOf(o) === phaseOf(card)) && byChrono(o, card) > 0 &&
+    (phaseOf(o) === 'build' || phaseOf(o) === phaseOf(card)) && byChrono(o, card) > 0 &&
     !(card.panel_id && o.panel_id === card.panel_id)
 }
 
-// A reject / inconclusive verify card is superseded by a strictly newer implement card (fix
+// A reject / inconclusive verify card is superseded by a strictly newer Build card (fix
 // round) or a newer card of the same phase in the same unit. Panel peers never supersede.
 export function isSupersededVerdict(card: LooseCard, unitCards: unknown) {
   if (!card) return false
@@ -270,8 +270,8 @@ export function isUnitMerged(unit: UnitRef | null | undefined, wsMeta: unknown, 
   return (Array.isArray(wsTrail) ? wsTrail : []).some(d => trailMergesPr(d, n, mine))
 }
 
-// The round a verify card joins: the newest implement card it links to, else the newest
-// implement card created at or before it (round 0 when none).
+// The round a verify card joins: the newest Build card it links to, else the newest
+// Build card created at or before it (round 0 when none).
 function roundIndexOf(c: Card, roundOf: Map<string, number>, impls: readonly Card[]) {
   const linked = (Array.isArray(c.parents) ? c.parents : []).map(p => roundOf.get(String(p))).filter((i): i is number => i != null)
   let i = linked.length ? Math.max(...linked) : 0
@@ -279,16 +279,16 @@ function roundIndexOf(c: Card, roundOf: Map<string, number>, impls: readonly Car
   return i
 }
 
-// Rounds in order: `Round 1`, `Retry 1`, `Retry 2`… Each verify card joins the implement card it
-// links to via `parents`, else the newest implement card created before it.
+// Rounds in order: `Round 1`, `Retry 1`, `Retry 2`… Each verify card joins the Build card it
+// links to via `parents`, else the newest Build card created before it.
 export function computeUnitRounds(unitCards: LooseCards): UnitRound[] {
   const cards = (Array.isArray(unitCards) ? unitCards : []).filter(isCardObj).sort(byChrono)
-  const impls = cards.filter(c => phaseOf(c) === 'implement')
+  const impls = cards.filter(c => phaseOf(c) === 'build')
   if (!impls.length) return cards.length ? [{ index: 0, label: 'Round 1', implCard: null, verifyCards: cards, cards }] : []
   const rounds: UnitRound[] = impls.map((implCard, index) => ({ index, label: index === 0 ? 'Round 1' : `Retry ${index}`, implCard, verifyCards: [], cards: [implCard] }))
   const roundOf = new Map(impls.map((c, i) => [String(c.id), i]))
   for (const c of cards) {
-    if (phaseOf(c) === 'implement') continue
+    if (phaseOf(c) === 'build') continue
     const i = roundIndexOf(c, roundOf, impls)
     rounds[i]!.verifyCards.push(c)
     rounds[i]!.cards.push(c)
@@ -304,12 +304,12 @@ function phaseLanes(cs: Card[]): Card[] {
   return last.panel_id ? cs.filter(c => c.panel_id === last.panel_id) : [last]
 }
 
-// { 'verify-diff': lanes, 'verify-blackbox': lanes } for one round: the single selection
+// { 'verify-code': lanes, 'verify-behavior': lanes } for one round: the single selection
 // shared by the flow chart, the unit's panel hold and its panel strip.
 export function activeVerifyLanes(round: unknown): VerifyLanes {
   const vc = arrayOr(fieldOf(round, 'verifyCards')).filter(isCardObj)
   const lanesOf = (ph: VerifyPhase) => phaseLanes(vc.filter(c => phaseOf(c) === ph))
-  return { 'verify-diff': lanesOf('verify-diff'), 'verify-blackbox': lanesOf('verify-blackbox') }
+  return { 'verify-code': lanesOf('verify-code'), 'verify-behavior': lanesOf('verify-behavior') }
 }
 
 const lanesPanelId = (lanes: readonly Card[]) => (lanes.length && lanes[0]!.panel_id ? String(lanes[0]!.panel_id) : null)
@@ -351,7 +351,7 @@ function flowNodeState(lanes: readonly Card[], unitCards: unknown, panels: UnitP
 
 // A merged unit whose newest round has no `phase` verify cards (e.g. a rebase-only fix round)
 // reads that phase from the latest earlier round that ran it: `done` only on a real pass judged
-// against that round's own cards (a later implement card never masks its reject), else `pending`.
+// against that round's own cards (a later Build card never masks its reject), else `pending`.
 export function mergedVerifyFallback(rounds: unknown, phase: VerifyPhase, panels: UnitPanels) {
   const rs = arrayOr(rounds)
   for (let i = rs.length - 2; i >= 0; i--) {
@@ -397,7 +397,7 @@ function verifyNodeState(ph: VerifyPhase, x: VerifyNodeCtx) {
   if (x.active[ph].length) return flowNodeState(x.active[ph], x.cards, x.panels)
   if (x.isMerged) return mergedVerifyFallback(x.rounds, ph, x.panels)
   if (x.ck?.blocked) return 'held'
-  return x.ck?.fastPath && ph === 'verify-blackbox' ? 'fast' : 'pending'
+  return x.ck?.fastPath && ph === 'verify-behavior' ? 'fast' : 'pending'
 }
 
 // { impl, diff, bb, gate: { label, state }, fixLoop: { count, max, state }, checks, retry }. Code and
@@ -418,12 +418,12 @@ function buildNodeState(impls: readonly Card[], cards: readonly LooseCard[], pan
 export function computeUnitFlow(unit: UnitFlowInput | null | undefined, panels: UnitPanels, isMerged: unknown, maxFixRounds: unknown, checks: UnitChecks | null = null): UnitFlow {
   const { cards, rounds } = flowCards(unit)
   const active = activeVerifyLanes(rounds[rounds.length - 1])
-  const impls = cards.filter((c): c is Card => !!c && phaseOf(c) === 'implement')
+  const impls = cards.filter((c): c is Card => !!c && phaseOf(c) === 'build')
   const ck = checks && typeof checks === 'object' ? checks : null
   const x: VerifyNodeCtx = { active, cards, rounds, panels, isMerged, ck }
-  const diff = verifyNodeState('verify-diff', x)
-  const bb = verifyNodeState('verify-blackbox', x)
-  const panelHeld = ([['verify-diff', diff], ['verify-blackbox', bb]] as const).some(([ph, s]) => s !== 'done' && lanesPanelId(active[ph]))
+  const diff = verifyNodeState('verify-code', x)
+  const bb = verifyNodeState('verify-behavior', x)
+  const panelHeld = ([['verify-code', diff], ['verify-behavior', bb]] as const).some(([ph, s]) => s !== 'done' && lanesPanelId(active[ph]))
   const fixLoop = fixLoopOf(Math.max(0, impls.length - 1), maxFixRounds, !!isMerged || !!unit?.isComplete)
   return {
     impl: buildNodeState(impls, cards, panels),
@@ -480,7 +480,7 @@ function attentionStatus(cards: readonly Card[], wsCards: LooseCards, wsMeta?: u
 }
 
 function runningStatus(running: Card): UnitStatusView {
-  const impl = phaseOf(running) === 'implement'
+  const impl = phaseOf(running) === 'build'
   return { state: 'running', tone: 'info', badge: impl ? 'Building' : 'Verifying', word: impl ? 'building' : 'verifying' }
 }
 
@@ -558,7 +558,7 @@ function checkFacts(rounds: readonly UnitRound[], merged: boolean, checks: UnitC
 function buildUnit(key: string, cards: Card[], wsCards: LooseCards, o: UnitBuildOpts): Unit {
   const kind = unitKindOf(key)
   const pr = unitPr(key, cards)
-  const impls = cards.filter(c => phaseOf(c) === 'implement')
+  const impls = cards.filter(c => phaseOf(c) === 'build')
   const titleCard = impls[0] || cards[0]
   const rounds = computeUnitRounds(cards)
   const merged = kind === 'pr' && isUnitMerged({ number: pr.number, repo: pr.repo }, o.wsMeta, o.trailRows)
@@ -671,7 +671,8 @@ function prChip(u: Unit): UnitPrChip {
 }
 
 const metaMaxFixRounds = (wsMeta: unknown) => {
-  const m = recordOr(wsMeta).max_fix_rounds
+  const meta = recordOr(wsMeta)
+  const m = meta.max_retries ?? meta.max_fix_rounds
   return posInt(m) ? m : null
 }
 
@@ -749,8 +750,8 @@ export function matchStatus(c: Card, f: string, wsCards: LooseCards, wsMeta?: un
 function matchPhase(c: Card, f: string) {
   if (f === 'all') return true
   const p = phaseOf(c)
-  if (f === 'verify') return p === 'verify-diff' || p === 'verify-blackbox'
-  return p === f
+  if (f === 'verify') return p === 'verify-code' || p === 'verify-behavior'
+  return p === normalizeWirePhase(f)
 }
 
 /** Workstream cards by tenant (`''` for untenanted cards). */
@@ -801,7 +802,7 @@ export const cardTitle = (c: Card) => barrierStr(stripTag(c.title)) || PHASE_LAB
 // Spotlight rows drop the phase pill, so a verify card titled only by the unit's own target ref
 // (`owner/repo#76`, `#76`, `owner/repo@feat/x`, optionally `[panel:<vendor>]`) reads as its check
 // name, and parallel verify cards sharing any other title get a check-name prefix.
-const VERIFY_SPOTLIGHT_LABEL: Readonly<Record<string, string>> = { 'verify-diff': 'Code Check', 'verify-blackbox': 'Behavior Check' }
+const VERIFY_SPOTLIGHT_LABEL: Readonly<Record<string, string>> = { 'verify-code': 'Code Check', 'verify-behavior': 'Behavior Check' }
 
 const PANEL_SUFFIX = /\s*\[panel:[^\]]+\]\s*$/i
 

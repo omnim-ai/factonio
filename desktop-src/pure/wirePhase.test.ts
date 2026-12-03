@@ -23,20 +23,20 @@ const FC = { seed: 1201, numRuns: 100 } as const
 const CANON: Readonly<Record<string, string>> = { implement: 'build', 'verify-diff': 'verify-code', 'verify-blackbox': 'verify-behavior' }
 const C = (o: Partial<Card> & { id: string }): Card => o as Card
 const canonical = (c: Card): Card => (typeof c.phase === 'string' && Object.hasOwn(CANON, c.phase) ? { ...c, phase: CANON[c.phase]! } : c)
-// JSON with every `phase` folded to its legacy key, so outputs embedding cards compare across eras.
+// JSON with every `phase` folded to its canonical key, so outputs embedding cards compare across eras.
 const folded = (v: unknown) => JSON.stringify(v, (k, x: unknown) => (k === 'phase' ? normalizeWirePhase(x) : x))
 const mixes = (cards: readonly Card[]) => fc.array(fc.boolean(), { minLength: cards.length, maxLength: cards.length })
   .map(flags => cards.map((c, i) => (flags[i] ? canonical(c) : c)))
 
 describe('normalizeWirePhase', () => {
-  test('canonical names fold onto legacy keys; legacy and other phases pass through', () => {
-    expect(normalizeWirePhase('build')).toBe('implement')
-    expect(normalizeWirePhase('verify-code')).toBe('verify-diff')
-    expect(normalizeWirePhase('verify-behavior')).toBe('verify-blackbox')
-    for (const p of ['implement', 'verify-diff', 'verify-blackbox', 'define', 'design', 'verify', 'gate', 'Build', ' build', '']) expect(normalizeWirePhase(p)).toBe(p)
+  test('legacy names fold onto canonical keys; canonical and other phases pass through', () => {
+    expect(normalizeWirePhase('implement')).toBe('build')
+    expect(normalizeWirePhase('verify-diff')).toBe('verify-code')
+    expect(normalizeWirePhase('verify-blackbox')).toBe('verify-behavior')
+    for (const p of ['build', 'verify-code', 'verify-behavior', 'define', 'design', 'verify', 'gate', 'Implement', ' implement', '']) expect(normalizeWirePhase(p)).toBe(p)
   })
   test('non-strings and prototype keys never resolve to an alias', () => {
-    for (const v of [null, undefined, 7, true, {}, ['build']]) expect(normalizeWirePhase(v)).toBe('')
+    for (const v of [null, undefined, 7, true, {}, ['implement']]) expect(normalizeWirePhase(v)).toBe('')
     for (const k of ['constructor', 'toString', '__proto__', 'hasOwnProperty']) expect(normalizeWirePhase(k)).toBe(k)
   })
   test('property: idempotent, and only the three aliases change a string', () => {
@@ -74,11 +74,13 @@ describe('Decision Trail: mixed-era rows', () => {
     expect(shown('design')).toEqual(['design'])
     expect(shown('')).toEqual(rows.map(d => d.phase))
   })
-  test('correction drafts keep a canonical target phase as its human-loggable legacy option', () => {
-    const target = { id: 'x', phase: 'build', decision: 'spawn_implement' } as TrailDecision
-    expect(decisionDraftFor(target, 't').phase).toBe('implement')
-    expect(logDecisionDraft(target, 't').phase).toBe('implement')
-    expect(decisionDraftFor({ ...target, phase: 'verify-code' }, 't').phase).toBe('gate')
+  test('correction drafts post a legacy or canonical target phase as its canonical human-loggable option', () => {
+    const target = { id: 'x', phase: 'implement', decision: 'spawn_implement' } as TrailDecision
+    for (const phase of ['implement', 'build']) {
+      expect(decisionDraftFor({ ...target, phase }, 't').phase).toBe('build')
+      expect(logDecisionDraft({ ...target, phase }, 't').phase).toBe('build')
+    }
+    expect(decisionDraftFor({ ...target, phase: 'verify-diff' }, 't').phase).toBe('gate')
     expect(logDecisionDraft({ ...target, phase: 'verify-code' }, 't').phase).toBe('')
     expect(logDecisionDraft({ ...target, phase: 7 } as unknown as TrailDecision, 't').phase).toBe('')
   })

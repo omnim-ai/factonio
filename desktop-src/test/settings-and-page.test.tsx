@@ -17,8 +17,8 @@ type Opts = UseQueryOptions<unknown>
 
 // --- fixtures ----------------------------------------------------------------------------------
 
-const PHASES = ['define', 'design', 'implement', 'verify', 'watchdog', 'summary']
-const DISPLAY: Record<string, string> = { implement: 'build' }
+const PHASES = ['define', 'design', 'build', 'verify', 'watchdog', 'summary']
+const DISPLAY: Record<string, string> = { build: 'build' }
 const auxRoute = (phase: string) => `/settings?tab=config:model&aux=factonio_${phase}`
 const SETTINGS_ROUTE = '/settings?tab=plugins&plugin=factonio'
 const WARNING = 'Verification uses the same model as Implementation!'
@@ -27,7 +27,7 @@ const MODELS = {
   models: {
     define: { provider: 'anthropic', model: 'claude-x', source: 'auxiliary.factonio_define' },
     design: { provider: 'anthropic', model: 'claude-design-m', source: 'auxiliary.factonio_design' },
-    implement: { provider: 'openai', model: 'gpt-y', source: 'auxiliary.factonio_implement' },
+    build: { provider: 'openai', model: 'gpt-y', source: 'auxiliary.factonio_build' },
     verify: { provider: '', model: 'solo-model', source: 'auxiliary.factonio_verify' },
     watchdog: {},
   },
@@ -41,17 +41,17 @@ const MODELS_OK = { ...MODELS, verify_panel: PANEL_OK, default_rigor: 'standard'
 const PAGE_METRICS = {
   range: '30d', tenant: null,
   totals: { cards: 9, done: 7, running: 1, blocked: 1, triage: 0, workstreams: 3 },
-  phases: { define: { count: 18, done: 18, median_seconds: 370, p90_seconds: 842 }, implement: { count: 7, done: 6, median_seconds: 600, p90_seconds: 900 } },
-  verification: { diff: { pass: 4, reject: 1, inconclusive: 0, pass_rate: 0.8 }, blackbox: { pass: 3, reject: 1, inconclusive: 1, pass_rate: 0.6 } },
-  rework: { avg_runs_per_implement_card: 1.2, cards_with_rework: 1, first_pass_rate: 0.8 },
+  phases: { define: { count: 18, done: 18, median_seconds: 370, p90_seconds: 842 }, build: { count: 7, done: 6, median_seconds: 600, p90_seconds: 900 } },
+  verification: { code: { pass: 4, reject: 1, inconclusive: 0, pass_rate: 0.8 }, behavior: { pass: 3, reject: 1, inconclusive: 1, pass_rate: 0.6 } },
+  rework: { avg_runs_per_build_card: 1.2, cards_with_rework: 1, first_pass_rate: 0.8 },
   escapes: { count: 1, verified_total: 20, escape_rate: 0.05 },
 }
 
-const REPO_DEFAULTS = { merge_policy: 'auto', publish_policy: 'ask', max_fix_rounds: 3, design_provider: 'hermes', design_approval: 'ask' }
+const REPO_DEFAULTS = { merge_policy: 'auto', publish_policy: 'ask', max_retries: 3, design_provider: 'hermes', design_approval: 'ask' }
 const REPOS_DATA = {
   repos: [
-    { slug: 'omnim-ai-factonio', repo: 'omnim-ai/factonio', url: 'https://github.com/tozes/factonio', path: '/home/tozes/dev/factonio', default_branch: 'main', merge_policy: 'auto', publish_policy: 'auto', max_fix_rounds: 3, design_provider: null, design_approval: null, effective_design_provider: 'hermes', effective_design_approval: 'ask', resolved_design_provider: 'hermes', has_required_checks: false, models: {}, generated_rebuild_command: null },
-    { slug: 'acme-api', repo: 'acme/api', url: 'https://github.com/acme/web-dashboard', path: '/home/tozes/workspace/projects/acme-web-dashboard', default_branch: 'develop', merge_policy: 'ask', publish_policy: 'ask', max_fix_rounds: 5, design_provider: 'hermes', design_approval: 'auto', effective_design_provider: 'hermes', effective_design_approval: 'auto', resolved_design_provider: 'hermes', has_required_checks: true, models: {}, generated_rebuild_command: ['bun', 'run', 'build:desktop'] },
+    { slug: 'omnim-ai-factonio', repo: 'omnim-ai/factonio', url: 'https://github.com/tozes/factonio', path: '/home/tozes/dev/factonio', default_branch: 'main', merge_policy: 'auto', publish_policy: 'auto', max_retries: 3, design_provider: null, design_approval: null, effective_design_provider: 'hermes', effective_design_approval: 'ask', resolved_design_provider: 'hermes', has_required_checks: false, models: {}, generated_rebuild_command: null },
+    { slug: 'acme-api', repo: 'acme/api', url: 'https://github.com/acme/web-dashboard', path: '/home/tozes/workspace/projects/acme-web-dashboard', default_branch: 'develop', merge_policy: 'ask', publish_policy: 'ask', max_retries: 5, design_provider: 'hermes', design_approval: 'auto', effective_design_provider: 'hermes', effective_design_approval: 'auto', resolved_design_provider: 'hermes', has_required_checks: true, models: {}, generated_rebuild_command: ['bun', 'run', 'build:desktop'] },
   ],
   defaults: REPO_DEFAULTS,
 }
@@ -277,7 +277,7 @@ describe('Settings → Plugins → Factonio page', () => {
     expect(text(settingsTree(ok({ models: MODELS.models, cross_model_warning: null })))).not.toContain('Verification uses the same model')
   })
 
-  test('the phase models table says build but routes to the implement slot in every state', () => {
+  test('the phase models table says build and routes to the factonio_build slot in every state', () => {
     for (const [state, models] of Object.entries(STATES)) {
       const tree = settingsTree(models)
       const rows = modelRows(tree)
@@ -286,9 +286,12 @@ describe('Settings → Plugins → Factonio page', () => {
       const b = must(rows[2])
       expect([b.title, b.aria]).toEqual(['Configure the build phase model in Auxiliary Models', 'Configure build model'])
       expect(`${String(b.title)}${String(b.aria)}`).not.toContain('implement')
-      expect(clickAll(tree).map(c => c.navigated)).toContainEqual(['/settings?tab=config:model&aux=factonio_implement'])
+      expect(clickAll(tree).map(c => c.navigated)).toContainEqual(['/settings?tab=config:model&aux=factonio_build'])
     }
-    expect(modelRows(settingsTree(ok(MODELS)))[2]?.source).toBe('auxiliary.factonio_implement')
+    expect(modelRows(settingsTree(ok(MODELS)))[2]?.source).toBe('auxiliary.factonio_build')
+    // An existing user's historical `auxiliary.factonio_implement` route still reads as standard (no Source column).
+    const legacy = readSettings(settingsTree(ok({ ...MODELS_OK, models: { ...MODELS.models, build: { provider: 'openai', model: 'gpt-y', source: 'auxiliary.factonio_implement' } } })))
+    expect([legacy.sourceCol, legacy.titles[2]]).toEqual(['false', 'auxiliary.factonio_implement'])
   })
 
   test('the /models query polls every 30s with a query function', () => {
@@ -328,12 +331,12 @@ describe('Settings → Plugins → Factonio page', () => {
     expect(std.buttons).toEqual(['Auxiliary Models ↗', ...Array<string>(6).fill('Configure ↗')])
     expect(std.gov).toEqual([{ text: `Same vendor ${WARNING}`, buttons: 0 }])
     expect([std.headers, std.sourceCol]).toEqual([['Phase', 'Provider / Model', 'Configure'], 'false'])
-    expect(std.titles).toEqual(['auxiliary.factonio_define', 'auxiliary.factonio_design', 'auxiliary.factonio_implement', 'auxiliary.factonio_verify', 'profile default', 'off'])
+    expect(std.titles).toEqual(['auxiliary.factonio_define', 'auxiliary.factonio_design', 'auxiliary.factonio_build', 'auxiliary.factonio_verify', 'profile default', 'off'])
     // Redundant vendor pills are stripped; routed aliases keep a subtle pill.
     expect(std.members).toEqual([['openai/gpt-5.4', null, null], ['google/gemini-3-pro', null, null], ['openrouter/claude-opus', 'anthropic', 'false']])
     const bad = readSettings(settingsTree(ok({ ...MODELS_OK, verify_panel: PANEL_BAD })))
     expect(bad.members).toEqual([['openai/gpt-5.4', 'openai · dup', 'true'], ['openai/o4-mini', 'openai · dup', 'true'], ['mystery-model', 'unknown', 'true']])
-    const custom = readSettings(settingsTree(ok({ ...MODELS_OK, models: { ...MODELS.models, implement: { provider: 'openai', model: 'gpt-y', source: 'repo:omnim-ai/factonio' } } })))
+    const custom = readSettings(settingsTree(ok({ ...MODELS_OK, models: { ...MODELS.models, build: { provider: 'openai', model: 'gpt-y', source: 'repo:omnim-ai/factonio' } } })))
     expect([custom.headers, custom.sourceCol]).toEqual([['Phase', 'Provider / Model', 'Source', 'Configure'], 'true'])
     expect(custom.text).toContain('repo:omnim-ai/factonio')
     const err = readSettings(settingsTree(ERRORED))
@@ -465,8 +468,8 @@ describe('/factonio 3-tab IA', () => {
     const trs = findAll(get(dur, n => n.type === 'tbody'), n => n.type === 'tr').map(h => h.node)
     expect(kids(must(trs[0])).map(td => td.props['className'] ?? null)).toEqual([null, 'fc-num', 'fc-num', 'fc-num', 'fc-num'])
     const rows = new Map(trs.map(tr => [tr.key, kids(tr).map(td => normText(td))]))
-    expect([...rows.keys()]).toEqual(['define', 'design', 'implement', 'verify-diff', 'verify-blackbox'])
-    expect(rows.get('implement')?.slice(0, 3)).toEqual(['build', '7', '6'])
+    expect([...rows.keys()]).toEqual(['define', 'design', 'build', 'verify-code', 'verify-behavior'])
+    expect(rows.get('build')?.slice(0, 3)).toEqual(['build', '7', '6'])
     expect([...rows.values()].map(r => r[0])).not.toContain('implement')
   })
 
@@ -574,7 +577,7 @@ describe('page pure helpers', () => {
     expect([
       hasCustomModelSource(MODELS.models),
       hasCustomModelSource({ define: { source: 'profile:default' }, verify: { source: 'unset' } }),
-      hasCustomModelSource({ ...MODELS.models, implement: { source: 'repo:omnim-ai/factonio' } }),
+      hasCustomModelSource({ ...MODELS.models, build: { source: 'repo:omnim-ai/factonio' } }),
       hasCustomModelSource({ define: { source: 'auxiliary.factonio_verify' } }),
       hasCustomModelSource(null),
     ]).toEqual([false, false, true, true, false])
@@ -745,8 +748,8 @@ describe('tri-state inconclusive verdicts', () => {
         range: '30d', tenant: null,
         totals: { cards: 6, done: 5, running: 0, blocked: 1, triage: 0, workstreams: 1 },
         phases: { define: { count: 0, done: 0, median_seconds: null, p90_seconds: null } },
-        verification: { diff: { pass: 1, reject: 0, inconclusive: 2, pass_rate: 0.333 }, blackbox: { pass: 1, reject: 1, inconclusive: 1, pass_rate: 0.333 } },
-        rework: { avg_runs_per_implement_card: null, cards_with_rework: 0 },
+        verification: { code: { pass: 1, reject: 0, inconclusive: 2, pass_rate: 0.333 }, behavior: { pass: 1, reject: 1, inconclusive: 1, pass_rate: 0.333 } },
+        rework: { avg_runs_per_build_card: null, cards_with_rework: 0 },
         escapes: { count: 0, verified_total: 1, escape_rate: 0 },
       }),
     }
@@ -759,6 +762,15 @@ describe('tri-state inconclusive verdicts', () => {
     expect(t).toContain('Phase Cards Done Median P90 define 0 0 — — design 0 0 — — build 0 0 — — code check 0 0 — — behavior check 0 0 — —')
     expect(t).toContain('33%')
     expect(t).toContain('1 pass · 1 reject')
+  })
+
+  test('a historical /metrics payload without the canonical verification and rework keys reads — and never throws', () => {
+    const legacy = { ...PAGE_METRICS, verification: { diff: { pass: 4, reject: 1, pass_rate: 0.8 }, blackbox: { pass: 3, reject: 1, pass_rate: 0.6 } }, rework: undefined }
+    env.queryData = { models: ok(MODELS), metrics: ok(legacy) }
+    const kpis = kids(get(mountPage('overview').render(), hasCls('fc-grid--6'))).map(k => normText(k))
+    expect(kpis.filter(k => /^(Code Check Pass|Behavior Check Pass|Retries)/.test(k))).toEqual(['Code Check Pass — —', 'Behavior Check Pass — —', 'Retries — —'])
+    env.queryData = { models: ok(MODELS), metrics: ok(PAGE_METRICS) }
+    expect(normText(get(mountPage('overview').render(), hasCls('fc-grid--6')))).toContain('80% 4 pass · 1 reject')
   })
 
   test('a /cards inconclusive verdict renders as a neutral, never pass-toned, tag', () => {

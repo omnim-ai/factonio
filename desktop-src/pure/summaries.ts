@@ -14,9 +14,9 @@ export const MAX_HEADLINE_CHARS = 80
 export const MAX_DETAIL_CHARS = 320
 export const SUMMARY_OFF_LABEL = 'Off (not configured)'
 
-// Legacy wire phases: canonical `build` / `verify-code` / `verify-behavior` fold onto them via `normalizeWirePhase`.
-const VERIFY_PHASES: ReadonlySet<string> = new Set(['verify-diff', 'verify-blackbox', 'verify-formal'])
-const UNIT_PHASES: ReadonlySet<string> = new Set(['implement', 'verify-diff', 'verify-blackbox'])
+// Canonical wire phases: historical `implement` / `verify-diff` / `verify-blackbox` fold onto them via `normalizeWirePhase`.
+const VERIFY_PHASES: ReadonlySet<string> = new Set(['verify-code', 'verify-behavior', 'verify-formal'])
+const UNIT_PHASES: ReadonlySet<string> = new Set(['build', 'verify-code', 'verify-behavior'])
 const ATTENTION_UNIT_STATES: ReadonlySet<unknown> = new Set(['attention', 'needs_input'])
 // `summaries/core.py` `clean_line`: no control / separator characters other than the plain space.
 const NOT_ONE_LINE = /(?! )[\p{C}\p{Z}]/u
@@ -55,7 +55,7 @@ const token = (v: unknown): string | null => (typeof v === 'string' && v.trim() 
 function rootBuild(cards: readonly Card[]): Card | null {
   let root: Card | null = null
   for (const c of cards) {
-    if (normalizeWirePhase(c.phase) === 'implement' && (!root || Number(c.created_at) < Number(root.created_at))) root = c
+    if (normalizeWirePhase(c.phase) === 'build' && (!root || Number(c.created_at) < Number(root.created_at))) root = c
   }
   return root
 }

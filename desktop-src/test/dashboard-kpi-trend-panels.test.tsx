@@ -151,8 +151,8 @@ const ESC = [0.15, 0.14, 0.14, 0.13, 0.12, 0.12, 0.11, 0.11, 0.1, 0.1, 0.09, 0.0
 const WS = [4, 4, 5, 6, 6, 7, 8, 8, 9, 10, 10, 11, 12, 12]
 const DONE = [12, 14, 17, 19, 21, 29, 34, 36, 39, 48, 52, 55, 58, 61]
 const SNAPS: Rec[] = DIFF.map((d, i) => ({
-  id: `ms_${String(i).padStart(12, '0')}`, ts: TREND_TS(i), source: SNAP_SRC[i], diff_pass_rate: d,
-  blackbox_pass_rate: BB[i], escape_rate: ESC[i], workstreams_total: WS[i], cards_done: DONE[i],
+  id: `ms_${String(i).padStart(12, '0')}`, ts: TREND_TS(i), source: SNAP_SRC[i], code_pass_rate: d,
+  behavior_pass_rate: BB[i], escape_rate: ESC[i], workstreams_total: WS[i], cards_done: DONE[i],
 }))
 
 function bySource(snaps: readonly Rec[]): Record<string, number> {
@@ -171,7 +171,7 @@ const MODELS = {
   models: {
     define: { provider: 'anthropic', model: 'claude-x', source: 'auxiliary.factonio_define' },
     design: { provider: 'anthropic', model: 'claude-design-m', source: 'auxiliary.factonio_design' },
-    implement: { provider: 'openai', model: 'gpt-y', source: 'auxiliary.factonio_implement' },
+    build: { provider: 'openai', model: 'gpt-y', source: 'auxiliary.factonio_build' },
     verify: { provider: '', model: 'solo-model', source: 'auxiliary.factonio_verify' },
     watchdog: {},
   },
@@ -197,8 +197,8 @@ const POLISH_METRICS = (vp: unknown) => ({
   range: '30d', tenant: null,
   totals: { cards: 9, done: 7, running: 1, blocked: 1, triage: 0, workstreams: 3 },
   phases: {},
-  verification: { diff: { pass: 4, reject: 1, inconclusive: 0, pass_rate: 0.8 }, blackbox: { pass: 3, reject: 1, inconclusive: 1, pass_rate: 0.6 } },
-  rework: { avg_runs_per_implement_card: 1.2, cards_with_rework: 1, first_pass_rate: 0.8 },
+  verification: { code: { pass: 4, reject: 1, inconclusive: 0, pass_rate: 0.8 }, behavior: { pass: 3, reject: 1, inconclusive: 1, pass_rate: 0.6 } },
+  rework: { avg_runs_per_build_card: 1.2, cards_with_rework: 1, first_pass_rate: 0.8 },
   escapes: { count: 0, verified_total: 4, escape_rate: 0 },
   ...(vp === undefined ? {} : { verification_panels: vp }),
 })
@@ -239,8 +239,8 @@ const errorStaleDash = () => dash(
 )
 // Partial / null KPI values and unsorted snapshots never crash the strip.
 const PARTIAL = [
-  { id: 'ms_c', ts: '2026-11-20T00:00:00Z', source: 'retro', diff_pass_rate: null, blackbox_pass_rate: 0.5, escape_rate: null, workstreams_total: 3, cards_done: null },
-  { id: 'ms_a', ts: '2026-11-10T00:00:00Z', source: 'merge', diff_pass_rate: 0.9, blackbox_pass_rate: null, escape_rate: 0.25, workstreams_total: null, cards_done: 4 },
+  { id: 'ms_c', ts: '2026-11-20T00:00:00Z', source: 'retro', code_pass_rate: null, behavior_pass_rate: 0.5, escape_rate: null, workstreams_total: 3, cards_done: null },
+  { id: 'ms_a', ts: '2026-11-10T00:00:00Z', source: 'merge', code_pass_rate: 0.9, behavior_pass_rate: null, escape_rate: 0.25, workstreams_total: null, cards_done: 4 },
   { id: 'ms_b', ts: '2026-11-15T00:00:00Z', source: 'merge' },
 ]
 const partialDash = () => dash(ok(POLISH_METRICS(null)), ok({ ...MODELS, verify_panel: null }), ok({ snapshots: PARTIAL, summary: {}, filters: {} }))

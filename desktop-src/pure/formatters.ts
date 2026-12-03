@@ -6,7 +6,7 @@ export function auxModelRoute(phase: string) {
   return `/settings?tab=config:model&aux=factonio_${phase}`
 }
 
-/** Canonical wire phase (`build`, `verify-code`, `verify-behavior`) -> its legacy key; other strings unchanged, non-strings ''. */
+/** Historical wire phase (`implement`, `verify-diff`, `verify-blackbox`) -> its canonical key; other strings unchanged, non-strings ''. */
 export function normalizeWirePhase(phase: unknown): string {
   const s = typeof phase === 'string' ? phase : ''
   return Object.hasOwn(WIRE_PHASE_ALIASES, s) ? WIRE_PHASE_ALIASES[s]! : s
@@ -31,10 +31,13 @@ export function formatPhaseModelLabel(info: PhaseModel | null | undefined) {
   return i.provider && i.model ? `${i.provider}/${i.model}` : (i.model || '(profile default)')
 }
 
+// Historical aux slots still read as standard: Build's `auxiliary.factonio_implement` route.
+const LEGACY_AUX_SLOT: Readonly<Record<string, string>> = { build: 'auxiliary.factonio_implement' }
+
 // Standard sources: unset, off (the opt-in Summary slot), profile:*, or the phase's own auxiliary.factonio_<phase> slot.
 export function isStandardModelSource(phase: string, source: unknown) {
   const s = typeof source === 'string' ? source.trim() : ''
-  return !s || s === 'unset' || s === 'off' || s.startsWith('profile:') || s === `auxiliary.factonio_${phase}`
+  return !s || s === 'unset' || s === 'off' || s.startsWith('profile:') || s === `auxiliary.factonio_${phase}` || s === LEGACY_AUX_SLOT[phase]
 }
 
 export function hasCustomModelSource(models: unknown) {

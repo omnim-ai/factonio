@@ -41,7 +41,7 @@ const GATE_TONE: Readonly<Record<string, StageTone>> = { merged: 'ok', ready: 'w
 /** Merged reads green, a local branch ready to publish amber (human action), a running gate blue, anything else waits. */
 export const gateTone = (gate: Pick<UnitGate, 'state'> | null | undefined): StageTone => own(GATE_TONE, gate?.state) ?? 'wait'
 
-const PHASE_STAGE: Readonly<Record<string, UnitStage>> = { implement: 'build', 'verify-diff': 'code', 'verify-blackbox': 'behavior' }
+const PHASE_STAGE: Readonly<Record<string, UnitStage>> = { build: 'build', 'verify-code': 'code', 'verify-behavior': 'behavior' }
 
 export const stageOfPhase = (phase: unknown): UnitStage | null => own(PHASE_STAGE, normalizeWirePhase(phase)) ?? null
 
@@ -66,7 +66,7 @@ const URGENT_FLOW = new Set(['attention', 'needs_input'])
 /** Phases whose spine node is rejected / blocked or waits for the user, in spine order. */
 export function flowUrgentPhases(flow: Pick<UnitFlow, 'impl' | 'diff' | 'bb'> | null | undefined): string[] {
   if (!flow) return []
-  const nodes: Array<[string, unknown]> = [['implement', flow.impl], ['verify-diff', flow.diff], ['verify-blackbox', flow.bb]]
+  const nodes: Array<[string, unknown]> = [['build', flow.impl], ['verify-code', flow.diff], ['verify-behavior', flow.bb]]
   return nodes.filter(([, state]) => typeof state === 'string' && URGENT_FLOW.has(state)).map(([phase]) => phase)
 }
 

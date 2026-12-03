@@ -27,14 +27,14 @@ const TRAIL: Rec[] = [
 ]
 const TRAIL_SUMMARY = { total: 8, active: 7, superseded: 1, by_phase: {}, by_actor: {}, by_tenant: { [W2]: 7, [ACME_T]: 1 }, latest_ts: TRAIL[0]?.['ts'] }
 const TRAIL_DATA = { decisions: TRAIL, summary: TRAIL_SUMMARY, filters: { tenant: null, repo: null, phase: null, card_id: null, limit: 200 } }
-const REPO_DEFAULTS = { merge_policy: 'auto', publish_policy: 'ask', max_fix_rounds: 3, design_provider: 'hermes', design_approval: 'ask' }
+const REPO_DEFAULTS = { merge_policy: 'auto', publish_policy: 'ask', max_retries: 3, design_provider: 'hermes', design_approval: 'ask' }
 const repo = (slug: string, full: string, o: Rec): Rec => ({
-  slug, repo: full, url: `https://github.com/${full}`, path: `/home/tozes/dev/${slug}`, max_fix_rounds: 3, design_provider: null, design_approval: null,
+  slug, repo: full, url: `https://github.com/${full}`, path: `/home/tozes/dev/${slug}`, max_retries: 3, design_provider: null, design_approval: null,
   effective_design_provider: 'hermes', effective_design_approval: 'ask', resolved_design_provider: 'hermes', has_required_checks: false, models: {}, ...o,
 })
 const TRAIL_REPOS = [
   repo('omnim-ai-factonio', 'omnim-ai/factonio', { default_branch: 'main', merge_policy: 'auto', publish_policy: 'auto', generated_rebuild_command: null }),
-  repo('acme-api', 'acme/api', { default_branch: 'develop', merge_policy: 'ask', publish_policy: 'ask', max_fix_rounds: 5, design_provider: 'hermes', design_approval: 'auto', effective_design_approval: 'auto', has_required_checks: true }),
+  repo('acme-api', 'acme/api', { default_branch: 'develop', merge_policy: 'ask', publish_policy: 'ask', max_retries: 5, design_provider: 'hermes', design_approval: 'auto', effective_design_approval: 'auto', has_required_checks: true }),
 ]
 const AUDIT_CLEAN = { ok: true, clean: true, inspected: 8, active_inspected: 7, counts: {}, findings: [], filters: {} }
 const AUDIT_FINDINGS = {
@@ -437,7 +437,7 @@ describe('Decision Trail signal presets, search and grouped phase filter', () =>
     // 12 phases grouped into a compact <select>, never a 12-button wall; empty phases are disabled.
     const phase = must(b.selects['phase'], 'phase select')
     expect(phase.groups.map(g => g[0])).toEqual(['Delivery', 'Factory', 'Signals'])
-    expect(phase.groups.flatMap(g => (g[1] as unknown[][]).map(o => o[0]))).toEqual(['define', 'design', 'implement', 'verify', 'publish', 'gate', 'merge', 'intake', 'harness', 'eval', 'escape', 'watchdog'])
+    expect(phase.groups.flatMap(g => (g[1] as unknown[][]).map(o => o[0]))).toEqual(['define', 'design', 'build', 'verify', 'publish', 'gate', 'merge', 'intake', 'harness', 'eval', 'escape', 'watchdog'])
     expect(phase.groups[0]?.[1]).toContainEqual(['verify', 'verify (2)', false])
     expect(phase.groups[0]?.[1]).toContainEqual(['publish', 'publish (0)', true])
     expect(phase.options[0]).toEqual(['', 'All phases (8)'])
@@ -649,7 +649,7 @@ describe('Decision Trail filters and no-match', () => {
   })
 })
 
-describe('Build vocabulary keeps the implement wire slug', () => {
+describe('Build vocabulary reads historical implement rows under the canonical build slug', () => {
   test('rows, filters and empty-state chips say build', () => {
     const { m, tree: t0 } = populated()
     pickPreset(t0, 'all')
@@ -661,12 +661,12 @@ describe('Build vocabulary keeps the implement wire slug', () => {
     }
     search(tree, '')
     tree = m.render()
-    select(tree, 'phase', 'implement')
+    select(tree, 'phase', 'build')
     tree = m.render()
     expect(rowIds(tree)).toEqual(['d_11aa82b90c3e'])
     const phase = must(bar(tree).selects['phase'], 'phase select')
-    expect(phase.value).toBe('implement')
-    expect(phase.options).toContainEqual(['implement', 'build (1)'])
+    expect(phase.value).toBe('build')
+    expect(phase.options).toContainEqual(['build', 'build (1)'])
     expect(phase.options.map(o => String(o[1]).split(' (')[0])).not.toContain('implement')
     const pill = get(rowHit(tree, 'd_11aa82b90c3e').node, hasCls('fc-dh-phase'))
     expect({ text: normText(pill), title: pill.props['title'], phase: pill.props['data-phase'] }).toEqual({ text: 'build', title: 'build', phase: 'implement' })
@@ -674,23 +674,24 @@ describe('Build vocabulary keeps the implement wire slug', () => {
     expect(box(m.render())?.chips).toEqual(['workstream wave-2-watchdog-liveness', 'phase build'])
   })
 
-  test('the Log modal labels Build in Title Case and posts implement', async () => {
+  test('the Log modal labels Build in Title Case and posts the canonical build phase', async () => {
     const { m, tree: t0 } = populated()
     action(t0, 'log-decision')
     let tree = m.render()
     const options = findAll(get(modal(tree), n => n.type === 'select' && n.props['name'] === 'phase'), isType('option')).map(o => [o.node.props['value'], normText(o.node)])
     // Title Case labels over canonical lowercase wire values; the Phase starts empty.
     expect(options[0]).toEqual(['', 'Select phase…'])
-    expect(options).toContainEqual(['implement', 'Build'])
+    expect(options).toContainEqual(['build', 'Build'])
+    expect(options.map(o => o[0])).not.toContain('implement')
     expect(options).toContainEqual(['gate', 'Gate'])
     expect(options.map(o => o[1])).not.toContain('implement')
     setField(tree, 'decision_preset', '__custom')
     tree = m.render()
-    for (const [k, v] of [['phase', 'implement'], ['decision', 'note'], ['why', 'Build context.'], ['confirm', true]] as const) setField(tree, k, v)
+    for (const [k, v] of [['phase', 'build'], ['decision', 'note'], ['why', 'Build context.'], ['confirm', true]] as const) setField(tree, k, v)
     tree = m.render()
     m.setRest(async (p, o) => (p === '/trail/decisions' ? { ok: true, decision: dec({ id: 'd_human00003', ts: '2026-11-25T18:02:00.000000Z', ...bodyOf(o), actor: 'human', result: 'noted' }) } : {}))
     await Promise.all(modalAction(tree, 'append-decision').results)
-    expect(decisionPosts(m).map(b => b['phase'])).toEqual(['implement'])
+    expect(decisionPosts(m).map(b => b['phase'])).toEqual(['build'])
   })
 
   test('the Supersede quote names the Build phase', () => {
