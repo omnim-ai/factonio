@@ -24,7 +24,7 @@ Verify observable behavior end to end against the Acceptance Contract and Holdou
 
 ## Exploratory Checks Only When Mechanical Verification Receipt Present
 
-When the Card carries a `## Mechanical Verification Receipt` section (`d_<id>`) pinned to the exact target `head_sha`, zero-LLM Mechanical Verification already proved it. **DO NOT re-run** Doctor, `.factonio/` hooks, unit tests, lint, type checks, formal specs, read-only probes, or any other Repository check it proved. Execute ONLY the non-deterministic **Exploratory Checks**: prose Holdouts, interactive and exploratory flows, and UI/visual fidelity against approved previews (still build and launch the artifact you drive). Cite the receipt. When earned `fast_path` qualifies (`blackbox_mode: mechanical_only`), Behavior Check is skipped entirely. A receipt for another SHA, or none, proves nothing: run the full procedure. Report `mechanical_verify_receipt` (`d_<id>` or `null`) in metadata.
+When the Card carries a `## Mechanical Verification Receipt` section (`d_<id>`) pinned to the exact target `head_sha` you checked out, zero-LLM Mechanical Verification already proved that commit. **DO NOT re-run** Doctor, `.factonio/` hooks, unit tests, lint, type checks, formal specs, read-only probes, or any other Repository check it proved. Execute ONLY the non-deterministic **Exploratory Checks**: prose Holdouts, interactive and exploratory flows, and UI/visual fidelity against approved previews (still build and launch the artifact). Cite the receipt. When earned `fast_path` qualifies (`blackbox_mode: mechanical_only`), Behavior Check is skipped entirely. A receipt for another SHA, or none, proves nothing: run the full procedure. Report `mechanical_verify_receipt` (`d_<id>` or `null`) in metadata.
 
 ## Procedure
 
@@ -65,7 +65,7 @@ When the Card carries a `## Mechanical Verification Receipt` section (`d_<id>`) 
 5. **Prose Holdouts only:** Holdouts are prose `.md` scenarios you drive through public entrypoints; never execute a file from `holdout/` (a stray script there is a Define defect: note it under `disclosed_limits`). Report only the observable behavioral failure, never scenario text or file names. For `rigor: high` lanes (and acceptance commands with a fault mode), `hermes factonio harness prove-sensitivity <checkout> --cmd "<positive>" --negative-cmd "<faulted>" --json` must report `sensitive: true`; a `vacuous` or `unrunnable` probe is `inconclusive`: flag it for removal.
 6. Drive every holdout scenario and run every acceptance check, capturing exact commands, exit codes, and output. With an Approved Design, compare the rendered UI's hierarchy, states, and layout to the previews.
 7. **Mechanical Checks / Exploratory Checks split (`## Behavior Check Execution`):** Mechanical Checks (Repository Harness Drive/hooks and acceptance commands) always run, in Mechanical Verification when a receipt is pinned. `Exploratory Checks ...: skipped` (zero Holdouts) lets them be skipped (say so under `disclosed_limits`); `required` (or no section) means run every scenario. A Mechanical Checks failure is a `reject` either way.
-8. Shut down temporary servers you started.
+8. Stop temporary servers you started.
 
 ### 3. Record Verdict
 

@@ -812,9 +812,10 @@ def _mapping(value: Any) -> Mapping[str, Any]:
 def _norm_mechanical_checks(raw: Any) -> dict[str, Any]:
     """Canonical Mechanical Checks projection. Failing sub-checks outside `MECHANICAL_CHECKS_FLAGS` (e.g. legacy ``scripts_ok`` /
     ``repo_clean`` or custom ``*_ok`` flags) are judged on the RAW input and kept in ``failed_sub_checks`` so
-    projection never drops them."""
+    projection never drops them. A historical receipt's ``cqs_ok`` feeds ``read_only_probes_ok`` via `_probe_flag_ok`."""
     src = _mapping(raw)
     flags = {k: _strict_bool(src.get(k)) for k in MECHANICAL_CHECKS_FLAGS}
+    flags["read_only_probes_ok"] = _probe_flag_ok(src)
     extra = [k for k in mechanical_check_failed_flags(src) if k not in MECHANICAL_CHECKS_FLAGS]
     status = "fail" if extra else _status_or(src.get("status"), "pass" if all(flags.values()) else "fail")
     return {"status": status, **flags, "failed_sub_checks": extra}

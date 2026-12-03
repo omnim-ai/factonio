@@ -1281,6 +1281,8 @@ def _harness_init(repo: str, args: dict[str, Any]) -> dict[str, Any]:
 
 
 def _harness_check(repo: str, args: dict[str, Any]) -> dict[str, Any]:
+    if "run_cqs" in args:
+        raise ValueError("run_cqs was renamed to run_read_only_probes; pass run_read_only_probes instead")
     return check_harness(
         repo,
         run_doctor=bool(args.get("run_doctor", False)),
