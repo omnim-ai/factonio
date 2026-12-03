@@ -4,12 +4,13 @@
 // Repositories harness audit drawer. The pure-helper parity block pins the scenario fixtures of the
 // former Python smoke suite; broader pure contracts live in pure/*.test.ts.
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test'
-import type { UseQueryOptions } from '@hermes/plugin-sdk'
+import type { PluginContext, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { Hit, HostNode, Mounted, QueryResult, RestHandler } from './harness'
 import {
   byAttr, deferred, env, expandDisclosures, find, findAll, fire, get, hasCls, makeStorage, mountPage, mountPane, must, normText,
   revealCard, selectStage, text, tick, walk,
 } from './harness'
+import { openExternalUrl } from '../api/host'
 import { stripHoldout } from '../pure/barrier'
 import { trailFilterPath as trailPath } from '../pure/decisions'
 import { parseInlineMarkdown, parseMarkdownBlocks, reportView, safeMarkdownHref } from '../pure/markdown'
@@ -607,6 +608,24 @@ describe('investigation report viewer', () => {
     fire(must(find(get(modal(tree), hasCls('fc-md')), n => n.type === 'a')))
     await tick()
     expect(rig.os.opened.slice(-1)).toEqual([RUN_URL])
+  })
+
+  test('openExternalUrl opens only barrier-clean https URLs (normalized); unsafe ones reach neither the OS nor window.open', async () => {
+    const os = makeOs()
+    const opens: unknown[] = []
+    const g = globalThis as { window?: unknown }
+    const saved = g.window
+    g.window = { open: (u: unknown) => { opens.push(u) } }
+    try {
+      const ctx = { os } as unknown as PluginContext
+      const unsafe = ['javascript:alert(1)', 'http://x.test/a', 'file:///etc/passwd', 'data:text/html,x', 'https://u:p@x.test/', 'https://u@x.test/', 'https://x.test/hold-out/a', ' https://x.test']
+      for (const u of unsafe) openExternalUrl(ctx, u)
+      openExternalUrl({} as PluginContext, 'javascript:alert(1)')
+      openExternalUrl(ctx, 'HTTPS://X.test')
+      await tick()
+      await tick()
+      expect([os.opened, opens]).toEqual([['https://x.test/'], []])
+    } finally { g.window = saved }
   })
 
   test('Copy copies the shown Markdown source; one jargon-free read-only footer', async () => {

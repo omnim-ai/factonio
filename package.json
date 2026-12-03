@@ -21,5 +21,9 @@
     "oxlint": "1.96.0",
     "tsrs": "7.1.0-beta.tsrs6",
     "typescript": "5.9.3"
+  },
+  "overrides": {
+    "minimatch": "11.0.8",
+    "qs": "6.16.1"
   }
 }

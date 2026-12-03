@@ -17,18 +17,43 @@ export const fieldOf = (v: unknown, k: string): unknown => (v == null ? undefine
 /** `Array.isArray(v) ? v : []`. */
 export const arrayOr = (v: unknown): readonly unknown[] => (Array.isArray(v) ? v : [])
 
-// Information barrier, client side: drop anything that mentions holdout scenarios. Text is
-// NFKC-folded and stripped of ANSI escapes and control/format characters first, so fullwidth,
-// zero-width or escape-split spellings cannot slip past the match. Fails closed on nesting.
-const HOLDOUT_RE = /holdout/i
+// Information barrier, client side (mirrors `vocabulary.has_holdout_reference`): drop anything that
+// mentions holdout scenarios. Text is NFKC-folded and stripped of terminal escape sequences, control /
+// format characters and invisible variation selectors first, so fullwidth, zero-width or escape-split
+// spellings cannot slip past the match. Fails closed on nesting.
+const HOLDOUT_RE = /hold[_./\\-]*outs?|h\s*o\s*l\s*d[\s_./\\-]*o\s*u\s*t\s*s?\s*[/\\]/i
 
 export const ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g
 
-const barrierText = (s: unknown) => String(s).normalize('NFKC').replace(ANSI_RE, '').replace(/[\p{Cc}\p{Cf}]/gu, '')
+// Complete 7-bit / 8-bit CSI, OSC, DCS / SOS / PM / APC and other ESC sequences (`vocabulary._ANSI_ESCAPE_RE`).
+const ANSI_SEQ_RE = /\x1b\[[0-?]*[ -/]*[@-~]|\x9b[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|$)|\x9d[^\x07\x9c]*(?:\x07|\x9c|$)|\x1b[PX^_][^\x1b]*(?:\x1b\\|$)|[\x90\x98\x9e\x9f][^\x9c]*(?:\x9c|$)|\x1b[ -/]*[0-~]/g
+// Control / format characters and every Default_Ignorable_Code_Point (`\p{DI}`: variation selectors, Hangul
+// fillers, Mongolian FVS, ...; a superset of `vocabulary._INVISIBLE`).
+// Deleting `\t \n \r` too is stricter than the server (fails closed); the keep-syntax variant keeps the bytes
+// that introduce or terminate escape sequences until those sequences are stripped.
+const DROP_RE = /[\p{Cc}\p{Cf}\p{DI}]/gu
+const DROP_KEEP_SYNTAX_RE = /(?![\x07\x1b\x90\x98\x9b-\x9f])[\p{Cc}\p{Cf}\p{DI}]/gu
+
+// Repeat until stable: removing one sequence (or an interleaved control) can complete another.
+function stripAnsi(s: string): string {
+  let cur = ''
+  let next = s
+  while (next !== cur) {
+    cur = next
+    next = cur.replace(DROP_KEEP_SYNTAX_RE, '').replace(ANSI_SEQ_RE, '')
+  }
+  return cur
+}
+
+const foldText = (s: string) => stripAnsi(stripAnsi(s).normalize('NFKC')).replace(DROP_RE, '')
+const foldPlain = (s: string) => s.normalize('NFKC').replace(DROP_RE, '')
+
+// Fail closed if EITHER reading names holdout: stripping a sequence must never hide a marker.
+const textMentionsHoldout = (s: string) => HOLDOUT_RE.test(foldText(s)) || HOLDOUT_RE.test(foldPlain(s))
 
 export function mentionsHoldout(v: unknown, depth = 0): boolean {
   if (v == null || typeof v === 'boolean') return false
-  if (typeof v === 'string' || typeof v === 'number' || typeof v === 'bigint') return HOLDOUT_RE.test(barrierText(v))
+  if (typeof v === 'string' || typeof v === 'number' || typeof v === 'bigint') return textMentionsHoldout(String(v))
   if (depth > 6) return true
   if (Array.isArray(v)) return v.some((x: unknown) => mentionsHoldout(x, depth + 1))
   if (typeof v === 'object') return Object.entries(v).some(([k, x]: [string, unknown]) => mentionsHoldout(k, depth + 1) || mentionsHoldout(x, depth + 1))
@@ -78,7 +103,23 @@ export const HEX_SHA = /^[0-9a-f]{7,40}$/i
 
 export const stripTag = (t: unknown) => String(t || '').replace(/^\s*\[[^\]]+\]\s*/, '')
 
-export const safePrUrl = (pr: PrRef | null | undefined) => (pr && typeof pr.url === 'string' && /^https:\/\//i.test(pr.url)) ? pr.url : null
+// An external link the Desktop may render or open: literally `https://` + non-whitespace, parsing as an `https:`
+// URL with a host, no userinfo and no holdout reference; returned as the parser's normalized href (else null).
+const HTTPS_PREFIX_RE = /^https:\/\/\S+$/i
+
+export function safeHttpsUrl(raw: unknown): string | null {
+  if (typeof raw !== 'string' || !HTTPS_PREFIX_RE.test(raw) || mentionsHoldout(raw)) return null
+  let url: URL
+  try {
+    url = new URL(raw)
+  } catch {
+    return null
+  }
+  const clean = url.protocol === 'https:' && url.username === '' && url.password === '' && url.hostname !== ''
+  return clean ? url.href : null
+}
+
+export const safePrUrl = (pr: PrRef | null | undefined) => safeHttpsUrl(pr?.url)
 
 export const GH_PR_URL = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/\d+/i
 
