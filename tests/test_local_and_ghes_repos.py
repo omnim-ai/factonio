@@ -773,7 +773,8 @@ class TestGhesPropagation(unittest.TestCase):
                 "pr view": {"state": "MERGED", "mergedAt": "now", "baseRefName": "trunk"},
             })
             with mock.patch("factonio.repos._run_gh", gh), \
-                    mock.patch("factonio.repos.publish_merge.sync_local_default_branch", return_value=(False, "skip")):
+                    mock.patch("factonio.repos.publish_merge.sync_local_default_branch", return_value=(False, "skip")), \
+                    mock.patch("factonio.repos.pr_gate._local_formal_spec_gate", return_value=None):  # fake head
                 gate = inspect_pr_gate("acme-app", 4, check_trunk_drift=False, record_trail=False)
                 self.assertTrue(gate["ok"], gate)
                 merged = merge_pr("acme-app", 4, expected_head_sha=sha, check_trunk_drift=False, record_trail=False,
