@@ -30,6 +30,11 @@ export function withCanonicalKey<T>(r: Readonly<Record<string, T>>, key: string,
   return out
 }
 
+/** A wire row reading `workstream` across eras: the same object unless it carries the historical `tenant`, which
+ *  `withCanonicalKey` folds in (a present canonical `workstream` wins, even null or malformed: fail closed). */
+export const canonicalWorkstreamRow = <T>(r: T): T =>
+  (isPlainRecord(r) && Object.hasOwn(r, 'tenant') ? (withCanonicalKey(r, 'workstream', 'tenant') as T) : r)
+
 /** `Array.isArray(v) ? v : []`. */
 export const arrayOr = (v: unknown): readonly unknown[] => (Array.isArray(v) ? v : [])
 

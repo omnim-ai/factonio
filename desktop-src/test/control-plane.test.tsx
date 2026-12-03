@@ -98,7 +98,7 @@ describe('control-plane pure helpers (smoke parity)', () => {
   })
 
   test('search never matches holdout; holdout is stripped; the trail audit fails closed and scrubs findings', () => {
-    const qd = { id: 'd_1', decision: 'pr_gate', why: 'Flaky E2E', result: 'pass', card_id: 't_9', tenant: 'ws-a', repo_slug: 'acme', evidence: { head_sha: 'abc1234', note: 'see holdout/x.md' } }
+    const qd = { id: 'd_1', decision: 'pr_gate', why: 'Flaky E2E', result: 'pass', card_id: 't_9', workstream: 'ws-a', repo_slug: 'acme', evidence: { head_sha: 'abc1234', note: 'see holdout/x.md' } }
     expect(['flaky', 'ABC1234', 't_9', 'Merge Gate check', 'holdout', 'nothing', '', 'see holdout'].map(q => decisionMatchesQuery(qd as never, q)))
       .toEqual([true, true, true, true, false, false, true, false])
     expect(J(stripHoldout({ a: 1, holdout_files: 2, b: ['ok', 'holdout/x'], c: { d: 'HOLDOUT', e: 'fine' } }))).toEqual({ a: 1, b: ['ok'], c: { e: 'fine' } })
@@ -131,18 +131,18 @@ describe('control-plane pure helpers (smoke parity)', () => {
       ['pr_number', null, 'PR #65', 'Open omnim-ai/factonio#65'], ['fix_round', 'retry', '2', 'fix_round 2'], ['max_fix_rounds', 'max retries', '3', 'max_fix_rounds 3'],
     ])
     expect(['retry 2', 'fix round 2', 'max retries 3', 'spawn retry', 'retries 2'].map(q => decisionMatchesQuery(retryRow as never, q))).toEqual([true, true, true, true, false])
-    expect([trailPath({}), trailPath({ tenant: 'a b', limit: 250, signal: 'key', q: 'x&y' }), trailPath({ signal: 'all' }), trailPath({ tenant: 'ws', repo: 'o/r', phase: 'gate', q: 'holdout' })])
-      .toEqual(['/trail?limit=200', '/trail?tenant=a%20b&limit=250&signal=key&q=x%26y', '/trail?limit=200', '/trail?tenant=ws&limit=200&repo=o%2Fr&phase=gate'])
+    expect([trailPath({}), trailPath({ workstream: 'a b', limit: 250, signal: 'key', q: 'x&y' }), trailPath({ signal: 'all' }), trailPath({ workstream: 'ws', repo: 'o/r', phase: 'gate', q: 'holdout' })])
+      .toEqual(['/trail?limit=200', '/trail?workstream=a%20b&limit=250&signal=key&q=x%26y', '/trail?limit=200', '/trail?workstream=ws&limit=200&repo=o%2Fr&phase=gate'])
   })
 
   test('human decision drafts validate fail-closed and the body drops actor and empty fields', () => {
     expect(Object.keys(validateDecisionDraft({})).sort()).toEqual(['decision', 'phase', 'why'])
     expect(Object.keys(validateDecisionDraft({ decision: 'two words', why: 'w', phase: 'gate' }))).toContain('decision')
-    expect(Object.keys(validateDecisionDraft({ decision: 'x', why: 'w', phase: 'gate', tenant: '../etc' }))).toContain('tenant')
+    expect(Object.keys(validateDecisionDraft({ decision: 'x', why: 'w', phase: 'gate', workstream: '../etc' }))).toContain('workstream')
     expect(validateDecisionDraft({ decision: 'x', why: 'w', phase: 'gate', evidence: '[1]' })).toEqual({ evidence: 'Evidence must be a JSON object.' })
     expect(validateDecisionDraft({ decision: 'x', why: 'w', phase: 'gate', evidence: JSON.stringify({ a: 'x'.repeat(17000) }) })).toEqual({ evidence: 'Evidence must be 16 KiB or less.' })
     expect(validateDecisionDraft({ decision: 'override_gate', why: 'w', phase: 'retro', evidence: '{"a":1}' })).toEqual({})
-    const body = humanDecisionBody({ decision: ' override_gate ', why: ' because ', phase: 'gate', result: '', repo: 'acme', tenant: '', card_id: 't_1', evidence: '{"pr_number":1}', actor: 'robot' } as never, { id: 'd_old' } as never)
+    const body = humanDecisionBody({ decision: ' override_gate ', why: ' because ', phase: 'gate', result: '', repo: 'acme', workstream: '', card_id: 't_1', evidence: '{"pr_number":1}', actor: 'robot' } as never, { id: 'd_old' } as never)
     expect(J(body)).toEqual({ decision: 'override_gate', phase: 'gate', why: 'because', confirmed: true, repo: 'acme', card_id: 't_1', supersedes_id: 'd_old', evidence: { pr_number: 1 } })
   })
 
@@ -172,9 +172,9 @@ describe('control-plane pure helpers (smoke parity)', () => {
   })
 
   test('publish eligibility fails closed; the request body pins the exact verified head', () => {
-    const impl = card({ id: 't_impl', tenant: 'ws-pub', phase: 'implement', status: 'done', title: '[implement] X', local_target: LT, created_at: 10 })
-    const vd = (o: Rec = {}) => card({ id: 't_vd', tenant: 'ws-pub', phase: 'verify-diff', status: 'done', verdict: 'pass', local_target: { ...LT }, created_at: 20, ...o })
-    const vb = (o: Rec = {}) => card({ id: 't_vb', tenant: 'ws-pub', phase: 'verify-blackbox', status: 'done', verdict: 'pass', local_target: { ...LT }, created_at: 21, ...o })
+    const impl = card({ id: 't_impl', workstream: 'ws-pub', phase: 'implement', status: 'done', title: '[implement] X', local_target: LT, created_at: 10 })
+    const vd = (o: Rec = {}) => card({ id: 't_vd', workstream: 'ws-pub', phase: 'verify-diff', status: 'done', verdict: 'pass', local_target: { ...LT }, created_at: 20, ...o })
+    const vb = (o: Rec = {}) => card({ id: 't_vb', workstream: 'ws-pub', phase: 'verify-blackbox', status: 'done', verdict: 'pass', local_target: { ...LT }, created_at: 21, ...o })
     const el = (c: Rec, ws: Rec[], panels: Rec[] = []) => {
       const e = publishEligibility(c as never, ws as never, panels as never)
       return { eligible: e.eligible, reason: e.reason, label: e.verification?.label ?? null }
@@ -196,8 +196,8 @@ describe('control-plane pure helpers (smoke parity)', () => {
     ]
     for (const [reason, got] of refused) expect([got.eligible, got.reason]).toEqual([false, reason])
     expect(el(impl, [impl, vd(), vb({ verdict: 'reject' })]).label).toBe('rejected')
-    const body = J(publishRequestBody({ repo: 'omnim-ai/factonio', branch: 'feat/x', base_branch: 'main', head_sha: SHA } as never, { title: ' T ', body: '', draft: true }, { id: 't_impl', tenant: 'ws-pub' } as never))
-    expect(body).toEqual({ repo: 'omnim-ai/factonio', branch: 'feat/x', expected_head_sha: SHA, title: 'T', draft: true, confirmed: true, base_branch: 'main', tenant: 'ws-pub', card_id: 't_impl' })
+    const body = J(publishRequestBody({ repo: 'omnim-ai/factonio', branch: 'feat/x', base_branch: 'main', head_sha: SHA } as never, { title: ' T ', body: '', draft: true }, { id: 't_impl', workstream: 'ws-pub' } as never))
+    expect(body).toEqual({ repo: 'omnim-ai/factonio', branch: 'feat/x', expected_head_sha: SHA, title: 'T', draft: true, confirmed: true, base_branch: 'main', workstream: 'ws-pub', card_id: 't_impl' })
     expect(body).not.toHaveProperty('body_file')
     expect(body).not.toHaveProperty('remote')
   })
@@ -222,8 +222,8 @@ describe('control-plane pure helpers (smoke parity)', () => {
   })
 
   test('design approval state: only finished, non-candidate design cards; the newest active row decides', () => {
-    const des = card({ id: 't_des', tenant: 'ws-d', phase: 'design', status: 'done', title: '[design] Previews', created_at: 50 })
-    const appr = (decision: string, o: Rec = {}) => ({ id: `d_${decision}`, ts: '2026-11-27T10:00:00Z', tenant: 'ws-d', phase: 'design', card_id: 't_des', decision, actor: 'human', is_superseded: false, ...o })
+    const des = card({ id: 't_des', workstream: 'ws-d', phase: 'design', status: 'done', title: '[design] Previews', created_at: 50 })
+    const appr = (decision: string, o: Rec = {}) => ({ id: `d_${decision}`, ts: '2026-11-27T10:00:00Z', workstream: 'ws-d', phase: 'design', card_id: 't_des', decision, actor: 'human', is_superseded: false, ...o })
     const state = (c: Rec, ws: Rec[], rows: Rec[]) => designApprovalState(c as never, ws as never, rows as never)
     expect({
       awaiting: state(des, [des], []),
@@ -247,23 +247,23 @@ const PR_URL = 'https://github.com/omnim-ai/factonio/pull/47'
 const RUN_URL = 'https://github.com/omnim-ai/factonio/actions/runs/1'
 const CP_CARDS = {
   cards: [
-    card({ id: 't_pimpl', tenant: PUBT, phase: 'implement', status: 'done', title: '[implement] Control-plane desktop UI', local_target: { ...LT, pr_title: 'feat(desktop): control-plane actions', pr_body: 'Verified locally.' }, created_at: 100 }),
-    card({ id: 't_pvd', tenant: PUBT, phase: 'verify-diff', status: 'done', verdict: 'pass', local_target: { ...LT }, panel_id: 'vp_9a1', panel_vendor: 'openai', created_at: 110 }),
-    card({ id: 't_pvb', tenant: PUBT, phase: 'verify-blackbox', status: 'done', verdict: 'pass', local_target: { ...LT }, panel_id: 'vp_9a1', panel_vendor: 'google', created_at: 111 }),
-    card({ id: 't_dsd', tenant: DEST, phase: 'define', status: 'done', title: '[define] Spec', created_at: 150 }),
-    card({ id: 't_dsg', tenant: DEST, phase: 'design', status: 'done', title: '[design] Decision History redesign', created_at: 200 }),
-    card({ id: 't_ac1', tenant: DEST, phase: 'design', status: 'done', title: '[design] Candidate', created_at: 160, arena_id: 'ar_7f2c9a10', arena_role: 'candidate', arena_slot: 'c1-anthropic', arena_vendor: 'anthropic', arena_target: 'design' }),
-    card({ id: 't_inv', tenant: INV, phase: 'define', status: 'done', title: '[define] [investigate] Why do cache misses spike?', created_at: 300, workstream_kind: 'investigate' }),
+    card({ id: 't_pimpl', workstream: PUBT, phase: 'implement', status: 'done', title: '[implement] Control-plane desktop UI', local_target: { ...LT, pr_title: 'feat(desktop): control-plane actions', pr_body: 'Verified locally.' }, created_at: 100 }),
+    card({ id: 't_pvd', workstream: PUBT, phase: 'verify-diff', status: 'done', verdict: 'pass', local_target: { ...LT }, panel_id: 'vp_9a1', panel_vendor: 'openai', created_at: 110 }),
+    card({ id: 't_pvb', workstream: PUBT, phase: 'verify-blackbox', status: 'done', verdict: 'pass', local_target: { ...LT }, panel_id: 'vp_9a1', panel_vendor: 'google', created_at: 111 }),
+    card({ id: 't_dsd', workstream: DEST, phase: 'define', status: 'done', title: '[define] Spec', created_at: 150 }),
+    card({ id: 't_dsg', workstream: DEST, phase: 'design', status: 'done', title: '[design] Decision History redesign', created_at: 200 }),
+    card({ id: 't_ac1', workstream: DEST, phase: 'design', status: 'done', title: '[design] Candidate', created_at: 160, arena_id: 'ar_7f2c9a10', arena_role: 'candidate', arena_slot: 'c1-anthropic', arena_vendor: 'anthropic', arena_target: 'design' }),
+    card({ id: 't_inv', workstream: INV, phase: 'define', status: 'done', title: '[define] [investigate] Why do cache misses spike?', created_at: 300, workstream_mode: 'investigate' }),
   ],
   counts: {},
-  arenas: [{ arena_id: 'ar_7f2c9a10', tenant: DEST, repo: 'omnim-ai/factonio', target: 'design', title: 'Decision History', status: 'judging', created_at: 100,
+  arenas: [{ arena_id: 'ar_7f2c9a10', workstream: DEST, repo: 'omnim-ai/factonio', target: 'design', title: 'Decision History', status: 'judging', created_at: 100,
     candidates: [{ slot: 'c1-anthropic', vendor: 'anthropic', model: 'm', task_id: 't_ac1', status: 'done', artifact_ready: true }],
     judge: { task_id: 't_j', status: 'running', vendor: 'google', model: 'g', cross_vendor: true }, ready_for_synthesis: false, synthesized: false, canonical_artifact_exists: false, advisories: [] }],
-  workstreams: { [INV]: { kind: 'investigate', read_only: true, report_path: '/home/u/.hermes/plugin-data/factonio/runs/x/investigation.md', report_exists: true } },
+  workstreams: { [INV]: { mode: 'investigate', read_only: true, report_path: '/home/u/.hermes/plugin-data/factonio/runs/x/investigation.md', report_exists: true } },
 }
-const REPORT = { ok: true, exists: true, tenant: INV, filename: 'investigation.md', updated_at: '2026-11-27T10:00:00Z', size_bytes: 262144 + 4000, truncated: true, redacted: true,
+const REPORT = { ok: true, exists: true, workstream: INV, filename: 'investigation.md', updated_at: '2026-11-27T10:00:00Z', size_bytes: 262144 + 4000, truncated: true, redacted: true,
   content: `# Cache-miss spike\n\n## Findings\n- Misses follow deploys\n- See [run](${RUN_URL}) and [bad](javascript:alert(1))\n\n| metric | value |\n|---|---|\n| p95 | \`41ms\` |\n\n\`\`\`\n<script>alert(1)</script>\n\`\`\`\n\n> Root cause: cold cache\n\nSee holdout/s1.md for proof\n<img src=x onerror=alert(1)>` }
-const CONSENSUS = { id: 'd_vpc_vp_9a1_pass', ts: '2026-11-25T17:00:00.000000Z', tenant: PUBT, repo_slug: 'omnim-ai-factonio', supersedes_id: null, superseded_by: [], is_superseded: false,
+const CONSENSUS = { id: 'd_vpc_vp_9a1_pass', ts: '2026-11-25T17:00:00.000000Z', workstream: PUBT, repo_slug: 'omnim-ai-factonio', supersedes_id: null, superseded_by: [], is_superseded: false,
   phase: 'verify', actor: 'orchestrator', decision: 'verify_panel_consensus', why: 'panel', result: 'pass', evidence: { panel_id: 'vp_9a1', has_disagreement: false, disagreement_summary: null } }
 const PUB_OK = { ok: true, published: true, pr_number: 47, url: PR_URL, head_sha: SHA }
 
@@ -324,7 +324,7 @@ function mountCp(): { rig: CpRig; tree: unknown } {
 afterEach(() => { env.queryData = {} })
 
 const byClass = (c: string) => (n: HostNode): boolean => n.props['className'] === c
-const secOf = (tree: unknown, t: string): Hit | null => find(tree, n => n.type === 'section' && n.props['data-tenant'] === t)
+const secOf = (tree: unknown, t: string): Hit | null => find(tree, n => n.type === 'section' && n.props['data-workstream'] === t)
 const artOf = (tree: unknown, id: string): HostNode => get(tree, n => n.type === 'article' && n.props['data-id'] === id, `card ${id}`)
 const modalOf = (tree: unknown): Hit | null => find(tree, hasCls('fc-m'))
 const modal = (tree: unknown): HostNode => must(modalOf(tree), 'modal').node
@@ -526,7 +526,7 @@ describe('Publish PR flow', () => {
     expect(d.facts).toEqual(['github.com/omnim-ai/factonio/pull/47', 'aaaaaaaaaaaa (unchanged)', 'publish_pr · actor human'])
     expect(rig.pubBodies).toHaveLength(4)
     for (const body of rig.pubBodies) {
-      expect(body).toEqual({ repo: 'omnim-ai/factonio', branch: 'feat/x', expected_head_sha: SHA, title: EDITED.title, draft: true, confirmed: true, body: EDITED.body, base_branch: 'main', tenant: PUBT, card_id: 't_pimpl' })
+      expect(body).toEqual({ repo: 'omnim-ai/factonio', branch: 'feat/x', expected_head_sha: SHA, title: EDITED.title, draft: true, confirmed: true, body: EDITED.body, base_branch: 'main', workstream: PUBT, card_id: 't_pimpl' })
     }
     expect(rig.m.client.invalidated).toEqual(['factonio/cards', 'factonio/trail'])
     fire(action(modal(tree), 'open-pr'))
@@ -549,7 +549,7 @@ describe('Publish PR flow', () => {
   })
 
   test('an older host without local_target or design approval renders neither control', () => {
-    env.queryData = { cards: ready({ cards: [card({ id: 't_old', tenant: 'old-ws', phase: 'implement', status: 'running', title: '[implement] old' })], counts: {} }), trail: ready({ decisions: [], summary: {} }) }
+    env.queryData = { cards: ready({ cards: [card({ id: 't_old', workstream: 'old-ws', phase: 'implement', status: 'running', title: '[implement] old' })], counts: {} }), trail: ready({ decisions: [], summary: {} }) }
     const tree = mountPane({ focused: 'sess_demo', ctx: { os: makeOs() } }).render()
     expect({ publish: findAll(tree, byAttr('data-action', 'publish-pr')).length, appr: findAll(tree, hasCls('fc-sb-appr')).length }).toEqual({ publish: 0, appr: 0 })
   })
@@ -725,7 +725,7 @@ describe('design approval strip', () => {
     expect(s.props['data-state']).toBe('approved')
     expect(normText(s)).toBe('approved Design approved by you · just now · d_appr0001 logged to the Decision Trail')
     expect(rig.m.rests.filter(x => x.path === '/trail/decisions').map(x => x.opts?.body))
-      .toEqual([{ decision: 'approve_design', phase: 'design', why: 'Ship it.', confirmed: true, tenant: DEST, card_id: 't_dsg' }])
+      .toEqual([{ decision: 'approve_design', phase: 'design', why: 'Ship it.', confirmed: true, workstream: DEST, card_id: 't_dsg' }])
     expect(rig.m.client.invalidated.slice(-1)).toEqual(['factonio/trail'])
   })
 })
@@ -759,7 +759,7 @@ describe('panel and arena Re-evaluate', () => {
     await Promise.all(ra.results)
     tree = rig.m.render()
     expect({ msg: normText(get(arenaStrip(tree), hasCls('fc-sb-strip-msg'))), rests: restLog(rig.m) })
-      .toEqual({ msg: 'Updated just now', rests: [{ path: '/arenas/evaluate', body: { arena_id: 'ar_7f2c9a10', tenant: DEST } }] })
+      .toEqual({ msg: 'Updated just now', rests: [{ path: '/arenas/evaluate', body: { arena_id: 'ar_7f2c9a10', workstream: DEST } }] })
   })
 
   test('a failed panel Re-evaluate shows an inline alert with Retry; no new polled queries; no barrier strings', async () => {
@@ -771,7 +771,7 @@ describe('panel and arena Re-evaluate', () => {
     tree = rig.m.render()
     const msg = get(panelStrip(tree), hasCls('fc-sb-strip-msg'))
     expect({ text: normText(msg), role: msg.props['role'], retry: find(msg, byAttr('data-action', 're-evaluate-retry')) !== null, rests: restLog(rig.m) })
-      .toEqual({ text: 'Evaluate failed (404: panel not found). Retry', role: 'alert', retry: true, rests: [{ path: '/panels/evaluate', body: { panel_id: 'vp_9a1', tenant: PUBT } }] })
+      .toEqual({ text: 'Evaluate failed (404: panel not found). Retry', role: 'alert', retry: true, rests: [{ path: '/panels/evaluate', body: { panel_id: 'vp_9a1', workstream: PUBT } }] })
     const keys = new Set(env.queries.map(q => String(q.key[1])))
     expect([...keys].filter(k => !['models', 'workstreams', 'trail', 'metrics-history'].includes(k))).toEqual([])
     expect([...new Set(rig.polled)]).toEqual(['factonio/workstreams/sess_demo'])

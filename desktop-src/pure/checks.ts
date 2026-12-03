@@ -1,5 +1,5 @@
 // --- Mechanical Verification (`mechanical_verify`) view -----------------------------------------
-// GET /cards `workstreams[tenant].mechanical_verifications` (newest per target) or, on older backends, the
+// GET /cards `workstreams[workstream].mechanical_verifications` (newest per target) or, on older backends, the
 // newest active `mechanical_verify` /trail row → one Unit's scrubbed view. Only enums, counts and the
 // fixed phrases below ever reach the sidebar: never errors, paths, filenames or raw output.
 import type { Card, CheckHook, CheckGroup, CheckGroupKey, CheckGroupRow, CheckTiming, CiPreGateView, TrailDecision, UnitChecks, UnitCheckTarget } from '../types/domain'

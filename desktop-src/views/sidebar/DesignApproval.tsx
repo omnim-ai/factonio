@@ -5,7 +5,7 @@ import { invalidateKeys, useAction } from '../../api/queries'
 import { host, useQueryClient, useState } from '../../api/runtime'
 import { Banner } from '../../components/Banner'
 import { Icon } from '../../components/Icons'
-import { TENANT_SLUG_RE } from '../../pure/constants'
+import { WORKSTREAM_SLUG_RE } from '../../pure/constants'
 import type { Card, TrailDecision } from '../../types/domain'
 
 type DesignKind = 'approve' | 'revise'
@@ -22,11 +22,11 @@ interface DesignDecisionBody {
   phase: 'design'
   why: string
   confirmed: true
-  tenant?: string
+  workstream?: string
   card_id?: string
 }
 
-type DesignCard = Pick<Card, 'id' | 'tenant'>
+type DesignCard = Pick<Card, 'id' | 'workstream'>
 
 interface DesignControlView {
   recorded: DesignRecord | null
@@ -50,7 +50,7 @@ function designDecisionBody(card: DesignCard, code: string, note: string) {
     why: note.trim() || 'Design approved from the Factonio sidebar.',
     confirmed: true
   }
-  if (typeof card.tenant === 'string' && TENANT_SLUG_RE.test(card.tenant)) body.tenant = card.tenant
+  if (typeof card.workstream === 'string' && WORKSTREAM_SLUG_RE.test(card.workstream)) body.workstream = card.workstream
   if (card.id) body.card_id = card.id
   return body
 }

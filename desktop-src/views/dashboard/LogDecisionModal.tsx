@@ -20,7 +20,7 @@ type DecisionFormDraft = {
   why: string
   result: string
   repo: string
-  tenant: string
+  workstream: string
   card_id: string
   evidence: string
   confirm: boolean
@@ -112,10 +112,10 @@ function DecisionPicker({ value, custom, disabled, error, onPick, onCode }: Deci
   </div>
 }
 
-const hasDecisionContext = (target: TrailDecision | null) => !!(target && (target.repo_slug || target.tenant || target.card_id))
+const hasDecisionContext = (target: TrailDecision | null) => !!(target && (target.repo_slug || target.workstream || target.card_id))
 
-export function LogDecisionModal({ ctx, target, tenant, repoOpts, tenantOpts, onClose, onAppended }: { ctx: PluginContext; target: TrailDecision | null; tenant: string; repoOpts: string[]; tenantOpts: string[]; onClose: () => void; onAppended: (row: TrailDecision | null, target: TrailDecision | null) => void }) {
-  const [form, setForm] = useState<DecisionFormDraft>(() => logDecisionDraft(target, tenant))
+export function LogDecisionModal({ ctx, target, workstream, repoOpts, workstreamOpts, onClose, onAppended }: { ctx: PluginContext; target: TrailDecision | null; workstream: string; repoOpts: string[]; workstreamOpts: string[]; onClose: () => void; onAppended: (row: TrailDecision | null, target: TrailDecision | null) => void }) {
+  const [form, setForm] = useState<DecisionFormDraft>(() => logDecisionDraft(target, workstream))
   const [tried, setTried] = useState(false)
   const [moreOpen, setMoreOpen] = useState(() => hasDecisionContext(target))
   const [custom, setCustom] = useState(() => !!form.decision && !isDecisionPreset(form.decision))
@@ -211,7 +211,7 @@ export function LogDecisionModal({ ctx, target, tenant, repoOpts, tenantOpts, on
           {field('result', 'Result', input({ placeholder: 'approved', ref: refFor('result') }))}
           {field('card_id', 'Card ID', input({ mono: true, placeholder: 't_…', ref: refFor('card_id') }))}
           {field('repo', 'Repository', choice(repoOpts, form.repo, (o: string) => o, 'None'))}
-          {field('tenant', 'Workstream', choice(tenantOpts, form.tenant, (o: string) => o, 'None'))}
+          {field('workstream', 'Workstream', choice(workstreamOpts, form.workstream, (o: string) => o, 'None'))}
           {field('evidence', 'Evidence JSON', textarea(3, { mono: true, placeholder: '{"pr_number": 44}', ref: refFor('evidence') }), { hint: 'A JSON object, up to 16 KB.', full: true })}
         </div>
       </details>

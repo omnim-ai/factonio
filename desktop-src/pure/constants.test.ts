@@ -140,20 +140,20 @@ describe('decision trail', () => {
   })
 })
 
-describe('TENANT_SLUG_RE', () => {
+describe('WORKSTREAM_SLUG_RE', () => {
   test('accepts alnum-led slugs of 1..128 chars', () => {
-    for (const s of ['a', 'Z', '0', '9', 'A9', 'a.b_c-d', 'repo-1.x', `a${'b'.repeat(127)}`, `Z${'-'.repeat(127)}`]) expect(C.TENANT_SLUG_RE.test(s)).toBe(true)
+    for (const s of ['a', 'Z', '0', '9', 'A9', 'a.b_c-d', 'repo-1.x', `a${'b'.repeat(127)}`, `Z${'-'.repeat(127)}`]) expect(C.WORKSTREAM_SLUG_RE.test(s)).toBe(true)
   })
   test('rejects empty, bad leading char, bad inner char and over-length', () => {
     const bad = ['', ' ', '-a', '.a', '_a', 'a b', ' a', 'a ', 'a/b', 'xa!', '!a', 'é', 'aé', `a${'b'.repeat(128)}`, 'a\n', '\na']
-    for (const s of bad) expect(C.TENANT_SLUG_RE.test(s)).toBe(false)
+    for (const s of bad) expect(C.WORKSTREAM_SLUG_RE.test(s)).toBe(false)
   })
   test('property: matches exactly the documented grammar', () => {
     const ch = fc.constantFrom('a', 'Z', '5', '.', '_', '-', ' ', '/', 'é', '!')
     fc.assert(fc.property(fc.array(ch, { maxLength: 6 }), xs => {
       const s = xs.join('')
       const ok = s.length >= 1 && /[A-Za-z0-9]/.test(s[0] ?? '') && [...s].every(c => 'aZ5._-'.includes(c))
-      expect(C.TENANT_SLUG_RE.test(s)).toBe(ok)
+      expect(C.WORKSTREAM_SLUG_RE.test(s)).toBe(ok)
     }), FC)
   })
 })
@@ -169,7 +169,7 @@ describe('metrics, filters and modes', () => {
     expect(C.PHASE_OPTIONS).toEqual([['all', 'All phases'], ['define', 'Define'], ['design', 'Design'], ['build', 'Build'], ['verify', 'Verify']])
   })
   test('workstream modes', () => {
-    expect([...C.WORKSTREAM_KINDS]).toEqual(['feature', 'bug', 'quick', 'refactor', 'perf', 'investigate'])
+    expect([...C.WORKSTREAM_MODES]).toEqual(['feature', 'bug', 'quick', 'refactor', 'perf', 'investigate'])
     expect([...C.BADGED_MODES]).toEqual(['refactor', 'perf', 'investigate'])
     expect(C.MODE_GLYPH).toEqual({ perf: 'trend', refactor: 'retry', investigate: 'eye' })
     expect(C.MODE_TITLE).toEqual({

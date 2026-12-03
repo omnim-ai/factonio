@@ -4,7 +4,7 @@ import { useQueryClient } from '../../api/runtime'
 import { DiagStrip, ReevalButton, ReevalMessage, stripActs } from '../../components/DiagStrip'
 import { Icon } from '../../components/Icons'
 import { domSafe } from '../../pure/barrier'
-import { TENANT_SLUG_RE } from '../../pure/constants'
+import { WORKSTREAM_SLUG_RE } from '../../pure/constants'
 import { ARENA_RUN_ICON, arenaCallout, arenaCounts, arenaRunState, arenaStatusInfo, computeWorkstreamArenas, isCompactArena } from '../../pure/panels'
 import { calloutKindLabel } from '../../pure/sidebar'
 
@@ -33,7 +33,7 @@ export interface ArenaJudgeInfo {
 /** `POST /arenas/evaluate` body. */
 interface ArenaEvaluateBody {
   arena_id: ArenaView['arena_id']
-  tenant?: string
+  workstream?: string
 }
 
 export function ArenaCandidateChip({ cand }: { cand: ArenaCandidateInfo }) {
@@ -67,7 +67,7 @@ export function ArenaJudgeChip({ judge }: { judge: ArenaJudgeInfo | null | undef
 
 function arenaEvaluateBody(a: ArenaView) {
   const body: ArenaEvaluateBody = { arena_id: a.arena_id }
-  if (typeof a.tenant === 'string' && TENANT_SLUG_RE.test(a.tenant)) body.tenant = a.tenant
+  if (typeof a.workstream === 'string' && WORKSTREAM_SLUG_RE.test(a.workstream)) body.workstream = a.workstream
   return body
 }
 

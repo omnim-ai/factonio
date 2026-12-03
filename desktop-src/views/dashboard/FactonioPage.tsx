@@ -17,7 +17,7 @@ type TrailAuditSummary = ReturnType<typeof summarizeTrailAudit>
 
 // Above-the-fold amber rows for confirmed audit findings and cross-model routing warnings.
 // `hideAudit` drops the audit row where the unscoped Decisions audit banner already shows the same
-// global findings; a `?tenant=`-scoped Decisions view keeps it as the way into the global audit.
+// global findings; a `?workstream=`-scoped Decisions view keeps it as the way into the global audit.
 function GovernanceAlertBar({ audit, warning, hideAudit, onInspect }: { audit: TrailAuditSummary; warning: string | null | undefined; hideAudit: boolean; onInspect: () => void }) {
   const findings = !hideAudit && audit?.available && !audit.clean ? audit.findings.length : 0
   if (!findings && !warning) return null
@@ -60,20 +60,20 @@ function PageTabs({ tab, onSelect, findings }: { tab: string; onSelect: (tab: st
 
 export function FactonioPage({ ctx }: { ctx: PluginContext }) {
   const tabParam = routeQueryParam('tab')
-  const tenantParam = routeQueryParam('tenant')
-  const [tab, setTab] = useState(() => resolvePageTab(tabParam, tenantParam))
+  const workstreamParam = routeQueryParam('workstream', 'tenant')
+  const [tab, setTab] = useState(() => resolvePageTab(tabParam, workstreamParam))
   const [range, setRange] = useState('30d')
   const [openAuditTick, setOpenAuditTick] = useState(0)
-  // Global audit inspection overrides the route `?tenant=` scope it was clicked under; any route
+  // Global audit inspection overrides the route `?workstream=` scope it was clicked under; any route
   // change re-applies route scoping and retires the inspection trigger, so a later Decisions
   // remount never replays it.
-  const [inspectedRoute, setInspectedRoute] = useState<typeof tenantParam | undefined>(undefined)
-  const routeTenant = inspectedRoute === tenantParam ? null : tenantParam
+  const [inspectedRoute, setInspectedRoute] = useState<typeof workstreamParam | undefined>(undefined)
+  const routeWorkstream = inspectedRoute === workstreamParam ? null : workstreamParam
   useEffect(() => {
-    setTab(resolvePageTab(tabParam, tenantParam))
+    setTab(resolvePageTab(tabParam, workstreamParam))
     setInspectedRoute(undefined)
     setOpenAuditTick(0)
-  }, [tabParam, tenantParam])
+  }, [tabParam, workstreamParam])
   const reposQ = useQuery({
     queryKey: REPOS_QUERY_KEY,
     queryFn: () => ctx.rest<ReposPayload>('/repos'),
@@ -97,7 +97,7 @@ export function FactonioPage({ ctx }: { ctx: PluginContext }) {
   const findings = audit.available && !audit.clean ? audit.findings.length : 0
 
   let panel
-  if (tab === 'decisions') panel = <TrailSection ctx={ctx} reposQ={reposQ} openAuditTick={openAuditTick} routeTenant={routeTenant} />
+  if (tab === 'decisions') panel = <TrailSection ctx={ctx} reposQ={reposQ} openAuditTick={openAuditTick} routeWorkstream={routeWorkstream} />
   else if (tab === 'repositories') panel = <ReposSection ctx={ctx} reposQ={reposQ} />
   else panel = <OverviewTab ctx={ctx} range={range} setRange={setRange} modelsQ={modelsQ} />
 
@@ -110,8 +110,8 @@ export function FactonioPage({ ctx }: { ctx: PluginContext }) {
         </div>
         <PageTabs key="tabs" tab={tab} onSelect={setTab} findings={findings} />
       </header>
-      <GovernanceAlertBar key="gov" audit={audit} warning={modelsQ.data?.cross_model_warning} hideAudit={tab === 'decisions' && !routeTenant} onInspect={() => {
-            setInspectedRoute(tenantParam)
+      <GovernanceAlertBar key="gov" audit={audit} warning={modelsQ.data?.cross_model_warning} hideAudit={tab === 'decisions' && !routeWorkstream} onInspect={() => {
+            setInspectedRoute(workstreamParam)
             setTab('decisions')
             setOpenAuditTick(n => n + 1)
           }} />

@@ -71,10 +71,10 @@ describe('merged PR #192: a Build child of its verify cards stays out of the mer
     mechanical_checks: 'pass', gate_loosening: false, ts: new Date((NOW - 1000 + 20) * 1000).toISOString(),
   }
   const board = (child: Record<string, unknown> = {}): Card[] => [
-    card('t_b5f745bb', 'build', { tenant: T, pr: PR192, at: 0 }),
-    card('t_22df9d0f', 'verify-code', { tenant: T, pr: PR192, verdict: 'pass', parents: ['t_b5f745bb'], at: 10 }),
-    card('t_4a95dc08', 'verify-behavior', { tenant: T, pr: PR192, verdict: 'pass', parents: ['t_b5f745bb'], at: 15 }),
-    card('t_87e621d3', 'build', { tenant: T, status: 'running', pr: null, local_target: null, parents: ['t_22df9d0f', 't_4a95dc08'], at: 60, ...child }),
+    card('t_b5f745bb', 'build', { workstream: T, pr: PR192, at: 0 }),
+    card('t_22df9d0f', 'verify-code', { workstream: T, pr: PR192, verdict: 'pass', parents: ['t_b5f745bb'], at: 10 }),
+    card('t_4a95dc08', 'verify-behavior', { workstream: T, pr: PR192, verdict: 'pass', parents: ['t_b5f745bb'], at: 15 }),
+    card('t_87e621d3', 'build', { workstream: T, status: 'running', pr: null, local_target: null, parents: ['t_22df9d0f', 't_4a95dc08'], at: 60, ...child }),
   ]
   const merged = { merged_prs: [{ repo: 'omnim-ai/factonio', number: 192 }] }
   const mergeRow = { id: 'd_merge', decision: 'merge_pr', result: 'merged', repo_slug: 'omnim-ai/factonio', evidence: { repo: 'omnim-ai/factonio', pr_number: 192 } } as unknown as TrailDecision

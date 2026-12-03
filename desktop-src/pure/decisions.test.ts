@@ -40,20 +40,20 @@ describe('decisionAttribution', () => {
   test('names the actor and the target scope', () => {
     expect(decisionAttribution({})).toBe('Logging as human · no repository or workstream')
     expect(decisionAttribution({ repo: ' acme-api ' })).toBe('Logging as human · acme-api')
-    expect(decisionAttribution({ tenant: 'ws-1' })).toBe('Logging as human · ws-1')
-    expect(decisionAttribution({ repo: 'acme-api', tenant: 'ws-1' })).toBe('Logging as human · acme-api / ws-1')
-    expect(decisionAttribution({ repo: '  ', tenant: 5 })).toBe('Logging as human · no repository or workstream')
+    expect(decisionAttribution({ workstream: 'ws-1' })).toBe('Logging as human · ws-1')
+    expect(decisionAttribution({ repo: 'acme-api', workstream: 'ws-1' })).toBe('Logging as human · acme-api / ws-1')
+    expect(decisionAttribution({ repo: '  ', workstream: 5 })).toBe('Logging as human · no repository or workstream')
   })
 })
 
 describe('logDecisionDraft', () => {
   test('a new decision starts with an empty phase and the scoped workstream', () => {
-    expect(logDecisionDraft(null, 'ws-1')).toEqual({ phase: '', decision: '', why: '', result: '', repo: '', tenant: 'ws-1', card_id: '', evidence: '', confirm: false })
-    expect(logDecisionDraft(null, null).tenant).toBe('')
+    expect(logDecisionDraft(null, 'ws-1')).toEqual({ phase: '', decision: '', why: '', result: '', repo: '', workstream: 'ws-1', card_id: '', evidence: '', confirm: false })
+    expect(logDecisionDraft(null, null).workstream).toBe('')
   })
   test('a correction keeps a loggable target phase and drops any other', () => {
-    const target = (phase: unknown): TrailDecision => ({ id: 'd_1', phase: phase as string, decision: 'stall_detected', repo_slug: 'acme', tenant: 'ws', card_id: 't_1' })
-    expect(logDecisionDraft(target('watchdog'), '')).toMatchObject({ phase: 'watchdog', decision: 'override_stall_detected', repo: 'acme', tenant: 'ws', card_id: 't_1' })
+    const target = (phase: unknown): TrailDecision => ({ id: 'd_1', phase: phase as string, decision: 'stall_detected', repo_slug: 'acme', workstream: 'ws', card_id: 't_1' })
+    expect(logDecisionDraft(target('watchdog'), '')).toMatchObject({ phase: 'watchdog', decision: 'override_stall_detected', repo: 'acme', workstream: 'ws', card_id: 't_1' })
     expect(logDecisionDraft(target('verify-diff'), '').phase).toBe('')
     expect(logDecisionDraft(target(null), '').phase).toBe('')
     expect(logDecisionDraft(target(7), '').phase).toBe('')
@@ -93,7 +93,7 @@ describe('formatDecisionCountMeta', () => {
 
 describe('inspectorRows', () => {
   const d: TrailDecision = {
-    id: 'd_1', ts: '2026-11-30T19:42:07Z', tenant: 'ws', repo_slug: 'acme', phase: 'merge', card_id: '', actor: 'human',
+    id: 'd_1', ts: '2026-11-30T19:42:07Z', workstream: 'ws', repo_slug: 'acme', phase: 'merge', card_id: '', actor: 'human',
     decision: 'override_gate', why: 'Because.', result: 'approved', supersedes_id: null,
     evidence: { pr_number: 68, head_sha: 'abc', nested: { a: 1, b: [2] }, tainted: { holdout_x: 2 }, blank: '  ', none: null, holdout_case: 'x', note: 'see holdout/a' }
   }
@@ -109,17 +109,17 @@ describe('inspectorRows', () => {
       { key: 'decision', label: 'Decision', value: 'override_gate' },
       { key: 'actor', label: 'Actor', value: 'human' },
       { key: 'repo_slug', label: 'Repository', value: 'acme' },
-      { key: 'tenant', label: 'Workstream', value: 'ws' },
+      { key: 'workstream', label: 'Workstream', value: 'ws' },
       { key: 'ts', label: 'Timestamp', value: '2026-11-30T19:42:07Z' }
     ])
   })
   test('card and supersedes rows appear when set; holdout values are redacted', () => {
-    const rows = inspectorRows({ id: 'd_2', card_id: 't_9', supersedes_id: 'd_1', tenant: 'holdout-ws', evidence: null })
+    const rows = inspectorRows({ id: 'd_2', card_id: 't_9', supersedes_id: 'd_1', workstream: 'holdout-ws', evidence: null })
     expect(rows.evidence).toEqual([])
     expect(rows.meta).toEqual([
       { key: 'id', label: 'Decision ID', value: 'd_2' },
       { key: 'card_id', label: 'Card ID', value: 't_9' },
-      { key: 'tenant', label: 'Workstream', value: '[redacted]' },
+      { key: 'workstream', label: 'Workstream', value: '[redacted]' },
       { key: 'supersedes_id', label: 'Supersedes', value: 'd_1' }
     ])
   })
@@ -132,21 +132,21 @@ describe('inspectorRows', () => {
 describe('trailFilterPath', () => {
   test('repo and phase are appended, encoded; without them it is exactly trailPath', () => {
     expect(trailFilterPath()).toBe('/trail?limit=200')
-    expect(trailFilterPath({ tenant: 'a b', limit: 5, signal: 'key', q: 'x&y' })).toBe(trailPath({ tenant: 'a b', limit: 5, signal: 'key', q: 'x&y' }))
-    expect(trailFilterPath({ tenant: 'ws', repo: 'o/r', phase: 'gate', limit: 200, signal: 'all', q: 'pr' })).toBe('/trail?tenant=ws&limit=200&q=pr&repo=o%2Fr&phase=gate')
+    expect(trailFilterPath({ workstream: 'a b', limit: 5, signal: 'key', q: 'x&y' })).toBe(trailPath({ workstream: 'a b', limit: 5, signal: 'key', q: 'x&y' }))
+    expect(trailFilterPath({ workstream: 'ws', repo: 'o/r', phase: 'gate', limit: 200, signal: 'all', q: 'pr' })).toBe('/trail?workstream=ws&limit=200&q=pr&repo=o%2Fr&phase=gate')
     expect(trailFilterPath({ repo: '', phase: null })).toBe('/trail?limit=200')
     expect(trailFilterPath({ phase: 'merge' })).toBe('/trail?limit=200&phase=merge')
     expect(trailFilterPath({ repo: 'r' })).toBe('/trail?limit=200&repo=r')
   })
   test('holdout-mentioning or blank filter values are never sent', () => {
-    expect(trailFilterPath({ tenant: 'holdout-ws', repo: 'HOLDOUT/x', phase: 'hold\u200bout', q: 'holdout scenario' })).toBe('/trail?limit=200')
-    expect(trailFilterPath({ tenant: '  ', q: ' ' })).toBe('/trail?limit=200')
+    expect(trailFilterPath({ workstream: 'holdout-ws', repo: 'HOLDOUT/x', phase: 'hold\u200bout', q: 'holdout scenario' })).toBe('/trail?limit=200')
+    expect(trailFilterPath({ workstream: '  ', q: ' ' })).toBe('/trail?limit=200')
   })
   test('property: every safe filter round-trips through the query string', () => {
     const safe = fc.string({ minLength: 1, maxLength: 8 }).filter(v => !!v.trim() && !/holdout/i.test(v))
-    fc.assert(fc.property(safe, safe, safe, safe, (tenant, repo, phase, q) => {
-      const p = new URLSearchParams(trailFilterPath({ tenant, repo, phase, q, signal: 'attention', limit: 50 }).slice('/trail?'.length))
-      expect([p.get('tenant'), p.get('repo'), p.get('phase'), p.get('q'), p.get('signal'), p.get('limit')]).toEqual([tenant, repo, phase, q, 'attention', '50'])
+    fc.assert(fc.property(safe, safe, safe, safe, (workstream, repo, phase, q) => {
+      const p = new URLSearchParams(trailFilterPath({ workstream, repo, phase, q, signal: 'attention', limit: 50 }).slice('/trail?'.length))
+      expect([p.get('workstream'), p.get('repo'), p.get('phase'), p.get('q'), p.get('signal'), p.get('limit')]).toEqual([workstream, repo, phase, q, 'attention', '50'])
     }), FC)
   })
 })
@@ -156,33 +156,33 @@ describe('trailQueryPlan', () => {
     const plan = trailQueryPlan({ preset: 'all' })
     expect(plan).toEqual({ basePath: '/trail?limit=200', signalOn: false, signalPath: '/trail?limit=200', signalKey: ['all'], auditPath: '/trail/audit' })
     expect(trailQueryPlan().signalOn).toBe(false)
-    expect(trailQueryPlan({ preset: '', tenant: '', repo: null }).signalOn).toBe(false)
+    expect(trailQueryPlan({ preset: '', workstream: '', repo: null }).signalOn).toBe(false)
   })
   test('any preset, search, other workstream, repository or phase filter adds the server-filtered page', () => {
     expect(trailQueryPlan({ preset: 'key' })).toMatchObject({ signalOn: true, signalPath: '/trail?limit=200&signal=key' })
     expect(trailQueryPlan({ preset: 'all', q: 'pr' })).toMatchObject({ signalOn: true, signalPath: '/trail?limit=200&q=pr' })
-    expect(trailQueryPlan({ preset: 'all', tenant: 'old-ws' })).toMatchObject({ signalOn: true, basePath: '/trail?limit=200', signalPath: '/trail?tenant=old-ws&limit=200' })
+    expect(trailQueryPlan({ preset: 'all', workstream: 'old-ws' })).toMatchObject({ signalOn: true, basePath: '/trail?limit=200', signalPath: '/trail?workstream=old-ws&limit=200' })
     expect(trailQueryPlan({ preset: 'all', repo: 'o-r' })).toMatchObject({ signalOn: true, signalPath: '/trail?limit=200&repo=o-r' })
     expect(trailQueryPlan({ preset: 'all', phase: 'gate' })).toMatchObject({ signalOn: true, signalPath: '/trail?limit=200&phase=gate' })
-    expect(trailQueryPlan({ preset: 'attention', tenant: 'ws', repo: 'r', phase: 'merge', q: 'x', limit: 250 })).toEqual({
-      basePath: '/trail?limit=250', signalOn: true, signalPath: '/trail?tenant=ws&limit=250&signal=attention&q=x&repo=r&phase=merge',
-      signalKey: ['attention', 'tenant', 'ws', 'repo', 'r', 'phase', 'merge', 'q', 'x'], auditPath: '/trail/audit'
+    expect(trailQueryPlan({ preset: 'attention', workstream: 'ws', repo: 'r', phase: 'merge', q: 'x', limit: 250 })).toEqual({
+      basePath: '/trail?limit=250', signalOn: true, signalPath: '/trail?workstream=ws&limit=250&signal=attention&q=x&repo=r&phase=merge',
+      signalKey: ['attention', 'workstream', 'ws', 'repo', 'r', 'phase', 'merge', 'q', 'x'], auditPath: '/trail/audit'
     })
   })
   test('a route-scoped workstream scopes the base page and audit; the same workstream filter adds nothing', () => {
-    const plan = trailQueryPlan({ scoped: 'w s', tenant: 'w s', preset: 'all' })
-    expect(plan).toMatchObject({ basePath: '/trail?tenant=w%20s&limit=200', signalOn: false, auditPath: '/trail/audit?tenant=w%20s' })
-    expect(plan.signalKey).toEqual(['all', 'tenant', 'w s'])
+    const plan = trailQueryPlan({ scoped: 'w s', workstream: 'w s', preset: 'all' })
+    expect(plan).toMatchObject({ basePath: '/trail?workstream=w%20s&limit=200', signalOn: false, auditPath: '/trail/audit?workstream=w%20s' })
+    expect(plan.signalKey).toEqual(['all', 'workstream', 'w s'])
     expect(trailQueryPlan({ preset: 'key', q: 'graphql' }).signalKey).toEqual(['key', 'q', 'graphql'])
     expect(trailQueryPlan({ scoped: 'ws', preset: 'all' }).signalOn).toBe(false)
-    expect(trailQueryPlan({ scoped: 'ws', tenant: 'other', preset: 'all' })).toMatchObject({ signalOn: true, signalPath: '/trail?tenant=other&limit=200' })
-    expect(trailQueryPlan({ scoped: 'ws', preset: 'key' }).signalPath).toBe('/trail?tenant=ws&limit=200&signal=key')
+    expect(trailQueryPlan({ scoped: 'ws', workstream: 'other', preset: 'all' })).toMatchObject({ signalOn: true, signalPath: '/trail?workstream=other&limit=200' })
+    expect(trailQueryPlan({ scoped: 'ws', preset: 'key' }).signalPath).toBe('/trail?workstream=ws&limit=200&signal=key')
   })
   test('property: distinct filter tuples get distinct keys; the base path ignores every filter', () => {
     const v = fc.constantFrom('', 'a', 'b')
     fc.assert(fc.property(v, v, v, v, v, v, v, v, (t1, r1, p1, q1, t2, r2, p2, q2) => {
-      const a = trailQueryPlan({ tenant: t1, repo: r1, phase: p1, q: q1, preset: 'all' })
-      const b = trailQueryPlan({ tenant: t2, repo: r2, phase: p2, q: q2, preset: 'all' })
+      const a = trailQueryPlan({ workstream: t1, repo: r1, phase: p1, q: q1, preset: 'all' })
+      const b = trailQueryPlan({ workstream: t2, repo: r2, phase: p2, q: q2, preset: 'all' })
       expect(a.basePath).toBe('/trail?limit=200')
       expect(JSON.stringify(a.signalKey) === JSON.stringify(b.signalKey)).toBe(t1 === t2 && r1 === r2 && p1 === p2 && q1 === q2)
       expect(a.signalOn).toBe(!!(t1 || r1 || p1 || q1))

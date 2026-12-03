@@ -1,8 +1,8 @@
 import type { ArenaCandidate, ArenaJudge, Card, Evidence, LooseCard, LooseCards, ModelsStatusPayload, PanelBucket, PanelDissent, PanelLane, PanelReadiness, TrailDecision, WorkstreamArena, WorkstreamMode, WorkstreamPanel } from '../types/domain'
-import { arrayOr, barrierStr, fieldOf, isPlainRecord, safeBasename } from './barrier'
+import { arrayOr, barrierStr, canonicalField, fieldOf, isPlainRecord, safeBasename } from './barrier'
 import { positiveTs, startedDurationSeconds } from './cardTimers'
 import { durationOrNull } from './checkTimers'
-import { REJECT_VERDICTS, WORKSTREAM_KINDS } from './constants'
+import { REJECT_VERDICTS, WORKSTREAM_MODES } from './constants'
 import { formatPhaseModelLabel, groupBy, normalizeWirePhase, plural, trailMs } from './formatters'
 import { panelLaneModel } from './vendor'
 
@@ -236,7 +236,7 @@ function buildPanel(id: string, cards: readonly Card[], rows: PanelRows): Workst
 
 // Panels of one workstream, newest first: [{ id, consensus, lanes, decided, vendors,
 // hasDisagreement, dissent, recorded, missingLaneIds, expectedLaneCount, reason, createdAt }].
-// `trailDecisions` are that tenant's /trail rows (any order).
+// `trailDecisions` are that workstream's /trail rows (any order).
 export function computeWorkstreamPanels(wsCards: LooseCards, trailDecisions: unknown): WorkstreamPanel[] {
   const groups = groupBy((wsCards || []).filter((c): c is Card => !!c && !!c.panel_id), c => String(c.panel_id))
   const rows = arrayOr(trailDecisions).filter(hasEvidence)
@@ -266,51 +266,55 @@ export function panelSummary(p: WorkstreamPanel, total: number) {
   return `${p.consensus[0]!.toUpperCase()}${p.consensus.slice(1)} · ${p.decided} of ${total} lanes`
 }
 
-const isWsKind = (k: unknown): k is string => typeof k === 'string' && WORKSTREAM_KINDS.has(k)
+const isWsMode = (m: unknown): m is string => typeof m === 'string' && WORKSTREAM_MODES.has(m)
 
 export const newestFirst = (a: Card, b: Card) => (b.created_at || 0) - (a.created_at || 0) || String(b.id || '').localeCompare(String(a.id || ''))
 
 interface ModeSource {
-  kind: string | null
+  mode: string | null
   readOnly: boolean
   reportPath: unknown
   reportExists: boolean
 }
 
-// GET /cards `workstreams[tenant]` when it names a known kind.
+// GET /cards `workstreams[workstream]` when it names a known mode (historical `kind` only when `mode` is absent).
 function apiModeSource(t: string, workstreams: unknown): ModeSource | null {
   const ws: unknown = t && isPlainRecord(workstreams) ? workstreams[t] : null
   if (!ws || typeof ws !== 'object') return null
-  const kind = fieldOf(ws, 'kind')
-  if (!isWsKind(kind)) return null
-  return { kind, readOnly: fieldOf(ws, 'read_only') === true, reportPath: fieldOf(ws, 'report_path'), reportExists: fieldOf(ws, 'report_exists') === true }
+  const mode = canonicalField(ws, 'mode', 'kind')
+  if (!isWsMode(mode)) return null
+  return { mode, readOnly: fieldOf(ws, 'read_only') === true, reportPath: fieldOf(ws, 'report_path'), reportExists: fieldOf(ws, 'report_exists') === true }
 }
 
-// The newest card's `workstream_kind` (older backend).
+const cardMode = (c: Card | null | undefined): unknown => canonicalField(c, 'workstream_mode', 'workstream_kind')
+
+// The newest card's `workstream_mode` (older backend; historical `workstream_kind` only when absent).
 function cardModeSource(wsCards: LooseCards): ModeSource | null {
-  const card = (Array.isArray(wsCards) ? wsCards : []).filter((c): c is Card => !!c && isWsKind(c.workstream_kind)).sort(newestFirst)[0]
-  return card ? { kind: card.workstream_kind ?? null, readOnly: false, reportPath: null, reportExists: false } : null
+  const card = (Array.isArray(wsCards) ? wsCards : []).filter((c): c is Card => !!c && isWsMode(cardMode(c))).sort(newestFirst)[0]
+  return card ? { mode: String(cardMode(card)), readOnly: false, reportPath: null, reportExists: false } : null
 }
+
+/** A start_workstream row's evidence `mode`, else the historical `kind` when `mode` is absent. */
+const evidenceMode = (d: TrailDecision): unknown => canonicalField(d.evidence, 'mode', 'kind')
 
 const isStartRow = (d: TrailDecision | null | undefined, t: string): d is TrailDecision =>
-  !!d && d.decision === 'start_workstream' && (!t || !d.tenant || d.tenant === t) && !!d.evidence && isWsKind(d.evidence.kind)
+  !!d && d.decision === 'start_workstream' && (!t || !d.workstream || d.workstream === t) && isWsMode(evidenceMode(d))
 
-// The newest start_workstream /trail row of the tenant.
+// The newest start_workstream /trail row of the workstream.
 function trailModeSource(trailRows: readonly (TrailDecision | null | undefined)[] | null | undefined, t: string): ModeSource | null {
   const row = (Array.isArray(trailRows) ? trailRows : []).filter((d): d is TrailDecision => isStartRow(d, t)).sort(byTrailTsDesc)[0]
-  const ev = row?.evidence
-  return ev ? { kind: String(ev.kind), readOnly: ev.read_only === true, reportPath: null, reportExists: false } : null
+  return row ? { mode: String(evidenceMode(row)), readOnly: fieldOf(row.evidence, 'read_only') === true, reportPath: null, reportExists: false } : null
 }
 
-const NO_MODE: ModeSource = { kind: null, readOnly: false, reportPath: null, reportExists: false }
+const NO_MODE: ModeSource = { mode: null, readOnly: false, reportPath: null, reportExists: false }
 
-// { kind, readOnly, reportName, reportExists } for one workstream. Sources, in order: GET /cards
-// `workstreams`, the newest card `workstream_kind` (older backend), the newest start_workstream row.
-export function workstreamMode(tenant: unknown, workstreams: unknown, wsCards: LooseCards, trailRows: readonly (TrailDecision | null | undefined)[] | null | undefined): WorkstreamMode {
-  const t = String(tenant || '')
+// { mode, readOnly, reportName, reportExists } for one workstream. Sources, in order: GET /cards
+// `workstreams`, the newest card `workstream_mode` (older backend), the newest start_workstream row.
+export function workstreamMode(workstream: unknown, workstreams: unknown, wsCards: LooseCards, trailRows: readonly (TrailDecision | null | undefined)[] | null | undefined): WorkstreamMode {
+  const t = String(workstream || '')
   const src = apiModeSource(t, workstreams) ?? cardModeSource(wsCards) ?? trailModeSource(trailRows, t) ?? NO_MODE
-  const investigate = src.kind === 'investigate'
-  return { kind: src.kind, readOnly: src.readOnly || investigate, reportName: investigate ? safeBasename(src.reportPath) : null, reportExists: investigate && src.reportExists }
+  const investigate = src.mode === 'investigate'
+  return { mode: src.mode, readOnly: src.readOnly || investigate, reportName: investigate ? safeBasename(src.reportPath) : null, reportExists: investigate && src.reportExists }
 }
 
 interface ArenaStatusInfo { label: string; tone: string; callout?: string; copy?: string }
@@ -372,7 +376,7 @@ const arenaJudge = (j: unknown) => (isArenaObj(j) ? arenaJudgeOf(j) : null)
 function apiArena(a: Readonly<Record<string, unknown>>, t: string): WorkstreamArena {
   return {
     arena_id: String(a.arena_id),
-    tenant: t,
+    workstream: t,
     title: arenaStr(a.title),
     target: arenaStr(a.target),
     status: arenaStr(a.status),
@@ -390,7 +394,7 @@ function legacyArena(id: string, cards: readonly Card[], t: string): WorkstreamA
   const judgeCard = ordered.filter(c => c.arena_role === 'judge').sort(newestFirst)[0]
   return {
     arena_id: id,
-    tenant: t,
+    workstream: t,
     title: null,
     target: arenaStr(ordered.find(c => arenaStr(c.arena_target))?.arena_target),
     status: null,
@@ -406,12 +410,12 @@ const isArenaTagged = (c: LooseCard): c is Card => !!c && !!arenaStr(c.arena_id)
 
 // Newest-first arenas of one workstream from GET /cards `arenas`; when an older backend omits
 // `arenas`, rebuilt from card `arena_*` tags (status unknown, marked `legacy`).
-export function computeWorkstreamArenas(tenant: unknown, wsCards: LooseCards, apiArenas: unknown): WorkstreamArena[] {
-  const t = String(tenant || '')
+export function computeWorkstreamArenas(workstream: unknown, wsCards: LooseCards, apiArenas: unknown): WorkstreamArena[] {
+  const t = String(workstream || '')
   if (!t) return []
   if (Array.isArray(apiArenas)) {
     return arrayOr(apiArenas)
-      .filter((a): a is Readonly<Record<string, unknown>> => isArenaObj(a) && a.tenant === t && !!arenaStr(a.arena_id))
+      .filter((a): a is Readonly<Record<string, unknown>> => isArenaObj(a) && canonicalField(a, 'workstream', 'tenant') === t && !!arenaStr(a.arena_id))
       .map(a => apiArena(a, t))
   }
   const tagged = (Array.isArray(wsCards) ? wsCards : []).filter(isArenaTagged)

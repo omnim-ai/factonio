@@ -7,14 +7,14 @@ import { formatDecisionCountMeta, groupRepoFilterOptions } from '../../pure/deci
 /** Decision Trail filters (repository / workstream / phase selects, preset, keyword, superseded). */
 export interface TrailViewFilters {
   repo: string
-  tenant: string
+  workstream: string
   phase: string
   showSup: boolean
   preset: string
   q: string
 }
 
-export type TrailFilterKey = 'repo' | 'tenant' | 'phase'
+export type TrailFilterKey = 'repo' | 'workstream' | 'phase'
 
 export interface TrailFilterCounts {
   visible: number
@@ -29,7 +29,7 @@ export interface TrailFacets {
   repoOpts: string[]
   /** Registered repository slugs: listed first in the Repository filter. */
   registeredRepos: string[]
-  tenantOpts: string[]
+  workstreamOpts: string[]
   extraPhases: string[]
 }
 
@@ -40,7 +40,7 @@ interface TrailFilterBarProps {
   loading: boolean
   counts: TrailFilterCounts
   facets: TrailFacets
-  wsOptionLabel: (tenant: string) => string
+  wsOptionLabel: (workstream: string) => string
   onPreset: (preset: string) => void
   onQuery: (q: string) => void
   onFilter: (key: TrailFilterKey, value: string) => void
@@ -59,11 +59,11 @@ const optionGroup = (label: string, opts: ReactNode[]) => (opts.length ? <optgro
 // Signal presets, keyword search and the inline count meta; then repository / workstream / phase
 // selects and the Show superseded toggle.
 export function TrailFilterBar({ filters, controlsOff, hasData, loading, counts, facets, wsOptionLabel, onPreset, onQuery, onFilter, onShowSup }: TrailFilterBarProps) {
-  const { preset, q, repo, tenant, phase, showSup } = filters
+  const { preset, q, repo, workstream, phase, showSup } = filters
   const { visible, routineHidden, supersededHidden, attnN, scopeN, phaseN } = counts
   const select = (id: string, key: TrailFilterKey, label: string, children: ReactNode, value: string) => <span key={key} className="fc-trail-sel">
     <label htmlFor={id}>{label}</label>
-    <select id={id} className="fc-input" data-filter={key} data-set={String(!!value)} title={key === 'tenant' && value ? value : undefined} disabled={controlsOff} value={value} onChange={(ev: ChangeEvent<HTMLSelectElement>) => onFilter(key, ev?.target?.value)}>
+    <select id={id} className="fc-input" data-filter={key} data-set={String(!!value)} title={key === 'workstream' && value ? value : undefined} disabled={controlsOff} value={value} onChange={(ev: ChangeEvent<HTMLSelectElement>) => onFilter(key, ev?.target?.value)}>
       {children}
     </select>
   </span>
@@ -95,7 +95,7 @@ export function TrailFilterBar({ filters, controlsOff, hasData, loading, counts,
             optionGroup('Registered', repoGroups.registered.map(r => opt(r, r))),
             optionGroup('Other in trail', repoGroups.other.map(r => opt(r, r)))
           ], repo)}
-      {select('fc-trail-ws', 'tenant', 'Workstream', [opt('', 'All workstreams'), ...facets.tenantOpts.map(t => opt(t, wsOptionLabel(t), { title: t }))], tenant)}
+      {select('fc-trail-ws', 'workstream', 'Workstream', [opt('', 'All workstreams'), ...facets.workstreamOpts.map(t => opt(t, wsOptionLabel(t), { title: t }))], workstream)}
       {select('fc-trail-phase', 'phase', 'Phase', [
             opt('', `All phases (${scopeN})`),
             ...phaseGroups.map(([g, ps]) => <optgroup key={g} label={g}>

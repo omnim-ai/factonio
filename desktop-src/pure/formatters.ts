@@ -19,11 +19,15 @@ export function phaseDisplayLabel(phase: unknown): string {
 
 export const DEFAULT_AUX_MODEL_ROUTE = auxModelRoute('define')
 
-// `?tab=` wins when it names a known tab; otherwise `?tenant=` opens Decisions, else Overview.
-export function resolvePageTab(tabParam: unknown, tenantParam: unknown) {
+/** Route query `key`, else its historical spelling `legacy` only when `key` is absent (a present blank `key` fails closed). */
+export const canonicalParam = (params: URLSearchParams, key: string, legacy: string): string | null =>
+  (params.has(key) ? params.get(key) : params.get(legacy)) || null
+
+// `?tab=` wins when it names a known tab; otherwise `?workstream=` opens Decisions, else Overview.
+export function resolvePageTab(tabParam: unknown, workstreamParam: unknown) {
   const t = typeof tabParam === 'string' ? tabParam.trim().toLowerCase() : ''
   if (PAGE_TABS.includes(t)) return t
-  return typeof tenantParam === 'string' && tenantParam.trim() ? 'decisions' : 'overview'
+  return typeof workstreamParam === 'string' && workstreamParam.trim() ? 'decisions' : 'overview'
 }
 
 export function formatPhaseModelLabel(info: PhaseModel | null | undefined) {
@@ -195,15 +199,15 @@ export function groupBy<T, K>(list: Iterable<T>, key: (x: T) => K): Map<K, T[]> 
 }
 
 // "tozes-factonio-improve-factonio-sidebar" + repo "tozes/factonio" -> { repo: "factonio", slug: "improve-factonio-sidebar" }
-export function wsName(tenant: string | null | undefined, repos: Iterable<unknown>): { repo: string | null; slug: string } {
-  if (!tenant) return { repo: null, slug: 'Ungrouped' }
+export function wsName(workstream: string | null | undefined, repos: Iterable<unknown>): { repo: string | null; slug: string } {
+  if (!workstream) return { repo: null, slug: 'Ungrouped' }
   for (const r of repos) {
     const [owner, name] = String(r).split('/')
     if (!owner || !name) continue
     const p = `${owner}-${name}-`
-    if (tenant.startsWith(p) && tenant.length > p.length) return { repo: name, slug: tenant.slice(p.length) }
+    if (workstream.startsWith(p) && workstream.length > p.length) return { repo: name, slug: workstream.slice(p.length) }
   }
-  return { repo: null, slug: tenant }
+  return { repo: null, slug: workstream }
 }
 
 /** Status-bar counts as served by `GET /status`; any field may be missing on older backends. */

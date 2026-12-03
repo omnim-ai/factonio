@@ -11,7 +11,7 @@ const at = (s: number) => 1_800_000_000 + s
 const TS = '2027-03-01T00:00:00Z'
 const base = { provider: 'anthropic', model: 'claude-sonnet-4-5', parents: [], block_kind: null, block_reason: null, pr: null, runs: 1, verdict: null, last_outcome: 'completed', last_error: null, summary: null, completed_at: null }
 const pr = (n: number) => ({ repo: 'acme/api', number: n, url: `https://github.com/acme/api/pull/${n}` })
-const c = (o: Record<string, unknown> & { at?: number }) => ({ ...base, tenant: T, status: 'done', created_at: at(o.at ?? 0), ...o })
+const c = (o: Record<string, unknown> & { at?: number }) => ({ ...base, workstream: T, status: 'done', created_at: at(o.at ?? 0), ...o })
 const counts = (o: Record<string, number> = {}) => ({ harness_passed: 3, harness_total: 3, formal_hooks: 1, formal_stale: 0, ci_passed: 0, ci_failed: 0, ci_pending: 0, gate_loosening_findings: 0, ...o })
 const gate = (o: Record<string, unknown>) => ({
   decision_id: 'd_aaaaaaaaaaaa', ts: TS, repo: 'acme-api', target_mode: 'pr', branch: null, base_branch: 'main',

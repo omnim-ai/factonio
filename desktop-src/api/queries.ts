@@ -64,12 +64,12 @@ export function useAction<R = unknown>() {
 export type SidebarTrailQuery = Pick<UseQueryResult<Parameters<typeof trailDecisions>[0]>, 'data' | 'isError' | 'refetch'>
 
 interface SidebarTrailBase {
-  byTenant: Map<string, TrailDecision[]>
+  byWorkstream: Map<string, TrailDecision[]>
   byCard: Map<string, TrailDecision[]>
   retry: () => unknown
 }
 
-/** One `{ status, byTenant, byCard, retry }` view of the shared trail query. */
+/** One `{ status, byWorkstream, byCard, retry }` view of the shared trail query. */
 export type SidebarTrail =
   | (SidebarTrailBase & { status: 'loading' | 'error' })
   | (SidebarTrailBase & { status: 'ready'; stale: boolean })
@@ -78,9 +78,9 @@ export function sidebarTrail(query: SidebarTrailQuery | null | undefined, queryC
   const data = query?.data
   const isError = !!query?.isError
   const retry = () => retryQuery(query, queryClient, TRAIL_QUERY_KEY)
-  if (data == null) return { status: isError ? 'error' : 'loading', byTenant: new Map<string, TrailDecision[]>(), byCard: new Map<string, TrailDecision[]>(), retry }
+  if (data == null) return { status: isError ? 'error' : 'loading', byWorkstream: new Map<string, TrailDecision[]>(), byCard: new Map<string, TrailDecision[]>(), retry }
   const all: TrailDecision[] = trailDecisions(data)
-  return { status: 'ready', stale: isError, byTenant: groupBy(all, (d: TrailDecision) => d.tenant || ''), byCard: groupBy(all.filter((d: TrailDecision) => d.card_id), (d: TrailDecision) => d.card_id ?? ''), retry }
+  return { status: 'ready', stale: isError, byWorkstream: groupBy(all, (d: TrailDecision) => d.workstream || ''), byCard: groupBy(all.filter((d: TrailDecision) => d.card_id), (d: TrailDecision) => d.card_id ?? ''), retry }
 }
 
 export const ARCHIVE_INVALIDATE: readonly (readonly string[])[] = [['factonio', 'workstreams'], ['factonio', 'cards'], ['factonio', 'trail'], ['factonio', 'status']]

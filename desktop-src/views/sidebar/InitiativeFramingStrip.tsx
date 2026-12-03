@@ -15,7 +15,7 @@ type FramingMode = ReturnType<typeof workstreamMode>
 type FramingArena = ReturnType<typeof computeWorkstreamArenas>[number]
 
 export interface FramingStripProps {
-  ws: { tenant: string }
+  ws: { workstream: string }
   part: FramingPart
   mode: FramingMode
   open: boolean
@@ -39,7 +39,7 @@ function stripSteps(p: FramingStripProps) {
 
 function reportButton(p: FramingStripProps) {
   const open = p.onReport
-  return p.mode.kind === 'investigate' && p.mode.reportExists && open
+  return p.mode.mode === 'investigate' && p.mode.reportExists && open
     ? <div key="report" className="fc-sb-frame-acts">
       <button type="button" className="fc-sb-btn" data-action="open-report" aria-haspopup="dialog" title="Open investigation.md (read-only)" onClick={(e: MouseEvent) => { e?.stopPropagation?.(); open() }}>
         <Icon key="i" name="doc" size={11} />
@@ -52,7 +52,7 @@ function reportButton(p: FramingStripProps) {
 // The collapsible 1-line shared framing strip: `Define` plus an optional `Design` (or `Report
 // ready` for investigations), tinted amber and opened by default while Design awaits approval.
 export function InitiativeFramingStrip(p: FramingStripProps) {
-  const bodyId = `fc-sb-frame-${domToken(p.ws.tenant || '__ungrouped')}`
+  const bodyId = `fc-sb-frame-${domToken(p.ws.workstream || '__ungrouped')}`
   const { items, attn } = framingStrip(p.part.framing, p.mode)
   const run = isFramingRunning(items)
   return <div className="fc-sb-frame" data-open={String(p.open)} data-attn={attn ? 'true' : undefined} data-running={run ? 'true' : undefined}>

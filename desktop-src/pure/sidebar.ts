@@ -1,11 +1,11 @@
 // Sidebar Signal Spine (DESIGN.md sidebar addendum): stage tones, default detail stage, Git icon
 // kind / tone, retry chip, lane glyphs, the shared framing strip and panel-quote dedup.
 import type { Card, FramingSteps, LooseCard, PrRef, Unit, UnitFlow, UnitGate, WorkstreamMode, WorkstreamPanel, WorkstreamSummary, WorkstreamsSummaryCounts, WorkstreamsSummaryPayload, WorkstreamUnits } from '../types/domain'
-import { arrayOr, barrierStr, fieldOf, isPlainRecord } from './barrier'
+import { arrayOr, barrierStr, canonicalWorkstreamRow, fieldOf, isPlainRecord } from './barrier'
 import { positiveTs, startedDurationSeconds } from './cardTimers'
 import { latestCard, posInt } from './cards'
 import { durationOrNull } from './checkTimers'
-import { REJECT_VERDICTS, TENANT_SLUG_RE } from './constants'
+import { REJECT_VERDICTS, WORKSTREAM_SLUG_RE } from './constants'
 import { fmtDur, normalizeWirePhase, wsName } from './formatters'
 import { workstreamMode } from './panels'
 import { describeSaveError } from './repos'
@@ -14,7 +14,7 @@ import type { AttentionSubtitle } from './summaries'
 import { resolveCardModel, resolveLaneModel } from './vendor'
 import type { LaneModelDisplay } from './vendor'
 import { isUnresolvedBlock, isUnresolvedInconclusive, isUnresolvedReject, scopedBucket, statusBucket } from './workstreams'
-import type { TenantMeta, TrailByTenant } from './workstreams'
+import type { WorkstreamsMeta, TrailByWorkstream } from './workstreams'
 
 /** Semantic tone of one spine stage: green pass, red reject, amber human action, blue running. */
 export type StageTone = 'ok' | 'bad' | 'warn' | 'run' | 'wait'
@@ -177,10 +177,10 @@ function framingItems(define: string | null, design: string | null): FramingStri
 
 // Investigations show `Report ready` / `Report pending`; everything else shows `Define` plus an
 // optional `Design` (never a skipped one). `attn` tints the strip amber while Design awaits approval.
-export function framingStrip(framing: Pick<FramingSteps, 'define' | 'design'> | null | undefined, mode: { kind?: unknown; reportExists?: unknown } | null | undefined) {
+export function framingStrip(framing: Pick<FramingSteps, 'define' | 'design'> | null | undefined, mode: { mode?: unknown; reportExists?: unknown } | null | undefined) {
   const define = framing?.define ?? null
   const design = framing?.design ?? null
-  if (mode?.kind === 'investigate') return { items: [reportItem(define, mode.reportExists)], attn: false }
+  if (mode?.mode === 'investigate') return { items: [reportItem(define, mode.reportExists)], attn: false }
   return { items: framingItems(define, design), attn: design === 'awaiting' }
 }
 
@@ -250,27 +250,41 @@ export function sidebarWorkstreamsRequest(sessionId: unknown): SidebarWorkstream
 }
 
 /** The tier-2 detail fetch of one expanded workstream (`''` is the Ungrouped section). */
-export interface TenantCardsRequest {
+export interface WorkstreamCardsRequest {
   readonly enabled: boolean
-  readonly queryKey: readonly ['factonio', 'tenant-cards', string, string]
+  readonly queryKey: readonly ['factonio', 'workstream-cards', string, string]
   readonly path: string | null
 }
 
-const UNFOCUSED_TENANT: TenantCardsRequest = { enabled: false, queryKey: ['factonio', 'tenant-cards', '__unfocused__', ''], path: null }
+const UNFOCUSED_WORKSTREAM: WorkstreamCardsRequest = { enabled: false, queryKey: ['factonio', 'workstream-cards', '__unfocused__', ''], path: null }
 
-/** Never unscoped: a blank session or a non-string tenant disables it; a blank tenant asks for the ungrouped cards. */
-export function tenantCardsRequest(tenant: unknown, sessionId: unknown): TenantCardsRequest {
+/** Never unscoped: a blank session or a non-string workstream disables it; a blank workstream asks for the ungrouped cards. */
+export function workstreamCardsRequest(workstream: unknown, sessionId: unknown): WorkstreamCardsRequest {
   const sid = sessionOf(sessionId)
-  if (!sid || (tenant != null && typeof tenant !== 'string')) return UNFOCUSED_TENANT
-  const t = sessionOf(tenant)
+  if (!sid || (workstream != null && typeof workstream !== 'string')) return UNFOCUSED_WORKSTREAM
+  const t = sessionOf(workstream)
   const s = encodeURIComponent(sid)
-  const path = t ? `/cards?tenant=${encodeURIComponent(t)}&session_id=${s}` : `/cards?ungrouped=true&session_id=${s}`
-  return { enabled: true, queryKey: ['factonio', 'tenant-cards', sid, t], path }
+  const path = t ? `/cards?workstream=${encodeURIComponent(t)}&session_id=${s}` : `/cards?ungrouped=true&session_id=${s}`
+  return { enabled: true, queryKey: ['factonio', 'workstream-cards', sid, t], path }
 }
 
 /** A `GET /workstreams` summary payload; a legacy `GET /cards` payload (or anything else) is not one. */
 export const isWorkstreamsSummaryPayload = (data: unknown): data is WorkstreamsSummaryPayload =>
   isPlainRecord(data) && Array.isArray(data['workstreams']) && !Array.isArray(data['cards'])
+
+const hasLegacyWorkstream = (r: unknown): boolean => isPlainRecord(r) && Object.hasOwn(r, 'tenant')
+
+/** A `GET /cards` or `GET /workstreams` payload whose `cards` / summary rows read `workstream` across eras
+ *  (`canonicalWorkstreamRow`); a payload without historical `tenant` rows is returned as is. */
+export function canonicalSidebarPayload<T>(data: T): T {
+  if (!isPlainRecord(data)) return data
+  let out: Record<string, unknown> | null = null
+  for (const key of ['cards', 'workstreams']) {
+    const rows = data[key]
+    if (Array.isArray(rows) && rows.some(hasLegacyWorkstream)) out = { ...(out ?? data), [key]: rows.map(canonicalWorkstreamRow) }
+  }
+  return (out ?? data) as T
+}
 
 /** Only a gateway without the route (HTTP 404 / 405) falls back to `/cards`; 5xx and network errors stay errors. */
 export function shouldFallbackToCards(err: unknown): boolean {
@@ -302,8 +316,8 @@ function summarySubtitle(ws: WorkstreamSummary): AttentionSubtitle | null {
 
 /** Everything a collapsed summary workstream renders from (no cards). */
 export interface SummaryHeaderView {
-  tenant: string
-  head: { tenant: string; state: string; name: { repo: string | null; slug: string } }
+  workstream: string
+  head: { workstream: string; state: string; name: { repo: string | null; slug: string } }
   view: CollapsedWorkstreamView
   mode: WorkstreamMode
   displayName: string | null
@@ -312,25 +326,25 @@ export interface SummaryHeaderView {
   cardCount: number
 }
 
-function summaryCanArchive(ws: WorkstreamSummary, tenant: string): boolean {
-  return ws.can_archive === true && TENANT_SLUG_RE.test(tenant) && !(Number(ws.running_count) > 0)
+function summaryCanArchive(ws: WorkstreamSummary, workstream: string): boolean {
+  return ws.can_archive === true && WORKSTREAM_SLUG_RE.test(workstream) && !(Number(ws.running_count) > 0)
 }
 
 /** The collapsed header of one `GET /workstreams` summary, via the same 5-tier `collapsedWorkstreamHeader` as full cards. */
 export function summaryCollapsedHeader(ws: WorkstreamSummary): SummaryHeaderView {
-  const tenant = sessionOf(ws.tenant)
+  const workstream = sessionOf(ws.workstream)
   const state = strOr(ws.state)
-  const metaOf = { [tenant]: ws }
-  const mode = workstreamMode(tenant, metaOf, [], null)
+  const metaOf = { [workstream]: ws }
+  const mode = workstreamMode(workstream, metaOf, [], null)
   const framing = { define: strOrNull(fieldOf(ws.framing, 'define')), design: strOrNull(fieldOf(ws.framing, 'design')) }
   const part = { units: plainRecords(ws.units).map(summaryUnit), sharedCards: [], framing }
   const view = collapsedWorkstreamHeader({ wsState: state, wsCards: [], part, mode, meta: ws, humanBadge: summaryHumanBadge(ws), sharedAttention: ws.shared_attention, strayRunning: ws.has_stray_running === true })
   return {
-    tenant, view, mode,
-    head: { tenant, state, name: wsName(tenant, [ws.repo]) },
-    displayName: workstreamDisplayName(metaOf, tenant),
+    workstream, view, mode,
+    head: { workstream, state, name: wsName(workstream, [ws.repo]) },
+    displayName: workstreamDisplayName(metaOf, workstream),
     subtitle: summarySubtitle(ws),
-    canArchive: summaryCanArchive(ws, tenant),
+    canArchive: summaryCanArchive(ws, workstream),
     cardCount: isCount(ws.card_count) ? ws.card_count : 0
   }
 }
@@ -360,12 +374,12 @@ export const SIDEBAR_FILTERS = ['all', 'open']
 
 /**
  * Cards the pane shows under a sidebar pill: `open` drops cleanly done cards, anything else keeps all.
- * `held` tenants (all cards done, yet a unit is still held by a panel or Mechanical Verification) stay whole.
- * Each tenant's GET /cards `workstreams` meta and /trail rows settle cards of merged PR units.
+ * `held` workstreams (all cards done, yet a unit is still held by a panel or Mechanical Verification) stay whole.
+ * Each workstream's GET /cards `workstreams` meta and /trail rows settle cards of merged PR units.
  */
-export function sidebarCards(scoped: readonly Card[], byTenant: ReadonlyMap<string, LooseCard[]>, filter: string, held: ReadonlySet<string> = new Set(), workstreams?: TenantMeta, trailByTenant?: TrailByTenant): Card[] {
+export function sidebarCards(scoped: readonly Card[], byWorkstream: ReadonlyMap<string, LooseCard[]>, filter: string, held: ReadonlySet<string> = new Set(), workstreams?: WorkstreamsMeta, trailByWorkstream?: TrailByWorkstream): Card[] {
   if (filter !== 'open') return [...scoped]
-  return scoped.filter(c => held.has(c.tenant || '') || scopedBucket(c, byTenant, workstreams, trailByTenant) !== 'done')
+  return scoped.filter(c => held.has(c.workstream || '') || scopedBucket(c, byWorkstream, workstreams, trailByWorkstream) !== 'done')
 }
 
 const capitalize = (text: string) => text.charAt(0).toUpperCase() + text.slice(1)
@@ -479,7 +493,7 @@ export interface CollapsedHeaderInput {
   wsState: string
   wsCards: Card[]
   part: { units: readonly CollapsedUnit[]; sharedCards: readonly Card[]; framing: Pick<FramingSteps, 'define' | 'design'> }
-  mode: { kind?: unknown; reportExists?: unknown } | null | undefined
+  mode: { mode?: unknown; reportExists?: unknown } | null | undefined
   meta?: unknown
   humanBadge: { text: string } | null | undefined
   /** `GET /workstreams` summaries carry no cards: the shared framing attention and stray running facts. */
@@ -490,8 +504,8 @@ export interface CollapsedHeaderInput {
 const isPlannedCount = (v: unknown): v is number => posInt(v) && Number.isSafeInteger(v)
 
 /** GET /cards `planned_units`: a strict positive safe integer, never for read-only investigations. */
-export function validPlannedUnits(wsMeta: unknown, modeKind: unknown): number | null {
-  if (modeKind === 'investigate') return null
+export function validPlannedUnits(wsMeta: unknown, mode: unknown): number | null {
+  if (mode === 'investigate') return null
   const v = fieldOf(wsMeta, 'planned_units')
   return isPlannedCount(v) ? v : null
 }
@@ -538,11 +552,11 @@ function runningTierStatus(i: CollapsedHeaderInput): CollapsedStatus | null {
 
 // Define finished with no unit spawned yet (never for investigations).
 function isDefinedOnly(i: CollapsedHeaderInput): boolean {
-  return i.mode?.kind !== 'investigate' && !i.part.units.length && i.part.framing.define === 'done'
+  return i.mode?.mode !== 'investigate' && !i.part.units.length && i.part.framing.define === 'done'
 }
 
 // Planned units not spawned yet keep the workstream out of Tier 5, so Row 1 agrees with Row 2's `n/total`.
-const hasUnspawned = (i: CollapsedHeaderInput): boolean => (validPlannedUnits(i.meta, i.mode?.kind) ?? 0) > i.part.units.length
+const hasUnspawned = (i: CollapsedHeaderInput): boolean => (validPlannedUnits(i.meta, i.mode?.mode) ?? 0) > i.part.units.length
 
 function isQueued(i: CollapsedHeaderInput): boolean {
   const { units, framing } = i.part
@@ -592,10 +606,10 @@ function unitSegments(units: readonly CollapsedUnit[], unspawned: number): Colla
 }
 
 /** Row 2 progress: done / total units (`max(spawned, planned)`; 0 for investigations), bar and breakdown. */
-export function collapsedWorkstreamProgress(units: readonly CollapsedUnit[], plannedUnits: number | null, modeKind: unknown): CollapsedProgress {
+export function collapsedWorkstreamProgress(units: readonly CollapsedUnit[], plannedUnits: number | null, mode: unknown): CollapsedProgress {
   const doneUnits = units.filter(u => u.isComplete === true).length
   const planned = isPlannedCount(plannedUnits) ? plannedUnits : 0
-  const totalUnits = modeKind === 'investigate' ? 0 : Math.max(units.length, planned)
+  const totalUnits = mode === 'investigate' ? 0 : Math.max(units.length, planned)
   const unspawned = Math.max(0, totalUnits - units.length)
   const allDone = totalUnits > 0 && doneUnits === totalUnits
   const barMode = barModeOf(totalUnits)
@@ -620,15 +634,15 @@ function investigationNote(framing: Pick<FramingSteps, 'define'> | null | undefi
 }
 
 /** Row 2 copy of a workstream with no units to count (`reportExists` only reads for investigations). */
-export function collapsedFramingNote(framing: Pick<FramingSteps, 'define' | 'design'> | null | undefined, modeKind: unknown, reportExists?: unknown): string {
-  if (modeKind === 'investigate') return investigationNote(framing, reportExists)
+export function collapsedFramingNote(framing: Pick<FramingSteps, 'define' | 'design'> | null | undefined, mode: unknown, reportExists?: unknown): string {
+  if (mode === 'investigate') return investigationNote(framing, reportExists)
   for (const [step, state, note] of FRAMING_NOTES) if (framing?.[step] === state) return note
   return 'No units yet'
 }
 
 /** The collapsed Two-Line Signal Header view model (no React: `InitiativeHeader` only renders it). */
 export function collapsedWorkstreamHeader(i: CollapsedHeaderInput): CollapsedWorkstreamView {
-  const kind = i.mode?.kind
-  const progress = collapsedWorkstreamProgress(i.part.units, validPlannedUnits(i.meta, kind), kind)
-  return { status: collapsedWorkstreamStatus(i), progress, note: progress.totalUnits === 0 ? collapsedFramingNote(i.part.framing, kind, i.mode?.reportExists) : null }
+  const mode = i.mode?.mode
+  const progress = collapsedWorkstreamProgress(i.part.units, validPlannedUnits(i.meta, mode), mode)
+  return { status: collapsedWorkstreamStatus(i), progress, note: progress.totalUnits === 0 ? collapsedFramingNote(i.part.framing, mode, i.mode?.reportExists) : null }
 }

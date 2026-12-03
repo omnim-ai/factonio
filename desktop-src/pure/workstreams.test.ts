@@ -746,17 +746,17 @@ describe('status buckets', () => {
     expect(matchStatus(blk, 'attention', [])).toBe(true)
   })
   test('statusCounts and filterCards read each card in its own workstream', () => {
-    const rej = C({ id: 'x', status: 'done', verdict: 'reject', phase: 'verify-diff', tenant: 't', created_at: 1, pr: { number: 1 } })
-    const fix = C({ id: 'y', status: 'done', phase: 'implement', tenant: 't', created_at: 2, pr: { number: 1 } })
+    const rej = C({ id: 'x', status: 'done', verdict: 'reject', phase: 'verify-diff', workstream: 't', created_at: 1, pr: { number: 1 } })
+    const fix = C({ id: 'y', status: 'done', phase: 'implement', workstream: 't', created_at: 2, pr: { number: 1 } })
     const lone = C({ id: 'z', status: 'done', verdict: 'reject', phase: 'verify-diff', created_at: 1, pr: { number: 1 } })
-    const byTenant = new Map<string, LooseCard[]>([['t', [rej, fix]], ['', [lone]]])
+    const byWorkstream = new Map<string, LooseCard[]>([['t', [rej, fix]], ['', [lone]]])
     const scoped = [rej, fix, lone, run]
-    expect(statusCounts(scoped, byTenant)).toEqual({ all: 4, active: 1, attention: 1, done: 2 })
-    expect(statusCounts([], byTenant)).toEqual({ all: 0, active: 0, attention: 0, done: 0 })
-    expect(ids(filterCards(scoped, byTenant, 'done', 'all'))).toEqual(['x', 'y'])
-    expect(ids(filterCards(scoped, byTenant, 'all', 'verify'))).toEqual(['x', 'z'])
-    expect(ids(filterCards(scoped, byTenant, 'attention', 'verify'))).toEqual(['z'])
-    expect(['implement', 'build'].map(f => ids(filterCards(scoped, byTenant, 'all', f)))).toEqual([['y'], ['y']])
+    expect(statusCounts(scoped, byWorkstream)).toEqual({ all: 4, active: 1, attention: 1, done: 2 })
+    expect(statusCounts([], byWorkstream)).toEqual({ all: 0, active: 0, attention: 0, done: 0 })
+    expect(ids(filterCards(scoped, byWorkstream, 'done', 'all'))).toEqual(['x', 'y'])
+    expect(ids(filterCards(scoped, byWorkstream, 'all', 'verify'))).toEqual(['x', 'z'])
+    expect(ids(filterCards(scoped, byWorkstream, 'attention', 'verify'))).toEqual(['z'])
+    expect(['implement', 'build'].map(f => ids(filterCards(scoped, byWorkstream, 'all', f)))).toEqual([['y'], ['y']])
     expect(ids(filterCards([...scoped, C({ id: 'b', phase: 'verify-blackbox' })], new Map(), 'active', 'verify'))).toEqual(['b'])
   })
   test('property: Active + Needs action + Done = All', () => {
@@ -773,16 +773,16 @@ describe('status buckets', () => {
 
 describe('groupWorkstreams / sortCards / cardTitle', () => {
   test('attention, then active, then completed; ties by most recent activity', () => {
-    const t = (tenant: string, status: string, at: number, started?: number) => C({ id: `${tenant}${at}`, tenant, status, verdict: 'pass', created_at: at, ...(started ? { started_at: started } : {}) })
+    const t = (workstream: string, status: string, at: number, started?: number) => C({ id: `${workstream}${at}`, workstream, status, verdict: 'pass', created_at: at, ...(started ? { started_at: started } : {}) })
     const a = [t('acme-api-a', 'done', 1)]
     const b = [t('b', 'done', 5)]
     const c = [t('c', 'running', 1), t('c', 'done', 2, 3)]
     const d = [t('d', 'blocked', 0)]
     const e = [t('e', 'running', 4)]
     const all = [...a, ...b, ...c, ...d, ...e, t('', 'done', 9)]
-    const byTenant = new Map<string, Card[]>([['acme-api-a', a], ['b', b], ['c', c], ['d', d], ['e', e]])
-    const groups = groupWorkstreams(byTenant, all, ['acme/api'])
-    expect(groups.map(g => [g.tenant, g.state, g.name])).toEqual([
+    const byWorkstream = new Map<string, Card[]>([['acme-api-a', a], ['b', b], ['c', c], ['d', d], ['e', e]])
+    const groups = groupWorkstreams(byWorkstream, all, ['acme/api'])
+    expect(groups.map(g => [g.workstream, g.state, g.name])).toEqual([
       ['d', 'attention', { repo: null, slug: 'd' }],
       ['e', 'active', { repo: null, slug: 'e' }],
       ['c', 'active', { repo: null, slug: 'c' }],
@@ -794,8 +794,8 @@ describe('groupWorkstreams / sortCards / cardTitle', () => {
     expect(groups[5]?.wsCards).toEqual([])
     expect(groupWorkstreams(new Map(), [], [])).toEqual([])
     // Effective (unit-aware) states override the card-level state and re-sort.
-    const eff = groupWorkstreams(byTenant, all, ['acme/api'], new Map([['b', 'attention'], ['acme-api-a', 'active']]))
-    expect(eff.map(g => [g.tenant, g.state])).toEqual([['b', 'attention'], ['d', 'attention'], ['e', 'active'], ['c', 'active'], ['acme-api-a', 'active'], ['', 'completed']])
+    const eff = groupWorkstreams(byWorkstream, all, ['acme/api'], new Map([['b', 'attention'], ['acme-api-a', 'active']]))
+    expect(eff.map(g => [g.workstream, g.state])).toEqual([['b', 'attention'], ['d', 'attention'], ['e', 'active'], ['c', 'active'], ['acme-api-a', 'active'], ['', 'completed']])
   })
   test('sortCards: attention, running, queued, rest; then phase, then age', () => {
     const cs = [
@@ -929,20 +929,20 @@ describe('card decorations', () => {
 describe('archiving', () => {
   const idle = [C({ id: 'a', status: 'done' })]
   test('canArchiveWorkstream', () => {
-    expect(canArchiveWorkstream({ tenant: 'acme-x', running: 0, wsCards: idle })).toBe(true)
-    expect(canArchiveWorkstream({ tenant: 'acme-x', running: 'abc', wsCards: idle })).toBe(true)
-    expect(canArchiveWorkstream({ tenant: 'acme-x', wsCards: idle })).toBe(true)
+    expect(canArchiveWorkstream({ workstream: 'acme-x', running: 0, wsCards: idle })).toBe(true)
+    expect(canArchiveWorkstream({ workstream: 'acme-x', running: 'abc', wsCards: idle })).toBe(true)
+    expect(canArchiveWorkstream({ workstream: 'acme-x', wsCards: idle })).toBe(true)
     expect(canArchiveWorkstream(null)).toBe(false)
     expect(canArchiveWorkstream('acme-x')).toBe(false)
-    expect(canArchiveWorkstream({ tenant: '', wsCards: idle })).toBe(false)
-    expect(canArchiveWorkstream({ tenant: '-x', wsCards: idle })).toBe(false)
-    expect(canArchiveWorkstream({ tenant: 5, wsCards: idle })).toBe(false)
-    expect(canArchiveWorkstream({ tenant: 'acme-x', running: 1, wsCards: idle })).toBe(false)
-    expect(canArchiveWorkstream({ tenant: 'acme-x', running: '2', wsCards: idle })).toBe(false)
-    expect(canArchiveWorkstream({ tenant: 'acme-x', wsCards: [] })).toBe(false)
-    expect(canArchiveWorkstream({ tenant: 'acme-x', wsCards: 'x' })).toBe(false)
-    expect(canArchiveWorkstream({ tenant: 'acme-x', wsCards: [...idle, null] })).toBe(false)
-    expect(canArchiveWorkstream({ tenant: 'acme-x', wsCards: [...idle, C({ id: 'r', status: 'running' })] })).toBe(false)
+    expect(canArchiveWorkstream({ workstream: '', wsCards: idle })).toBe(false)
+    expect(canArchiveWorkstream({ workstream: '-x', wsCards: idle })).toBe(false)
+    expect(canArchiveWorkstream({ workstream: 5, wsCards: idle })).toBe(false)
+    expect(canArchiveWorkstream({ workstream: 'acme-x', running: 1, wsCards: idle })).toBe(false)
+    expect(canArchiveWorkstream({ workstream: 'acme-x', running: '2', wsCards: idle })).toBe(false)
+    expect(canArchiveWorkstream({ workstream: 'acme-x', wsCards: [] })).toBe(false)
+    expect(canArchiveWorkstream({ workstream: 'acme-x', wsCards: 'x' })).toBe(false)
+    expect(canArchiveWorkstream({ workstream: 'acme-x', wsCards: [...idle, null] })).toBe(false)
+    expect(canArchiveWorkstream({ workstream: 'acme-x', wsCards: [...idle, C({ id: 'r', status: 'running' })] })).toBe(false)
   })
   test('archive path and error text', () => {
     expect(archiveWorkstreamPath('a b/c')).toBe('/workstreams/a%20b%2Fc/archive')
@@ -1147,7 +1147,7 @@ describe('superseded hard blocks and merged PR settlement', () => {
     expect(isUnresolvedBlock(null, ws)).toBe(false)
     expect(isUnresolvedBlock(v('d'), ws)).toBe(false)
     expect([isAttention(blk, ws), isAttention(tri, ws), isAttention(ask, ws)]).toEqual([false, false, true])
-    // A Build on another PR, branch or tenant never supersedes.
+    // A Build on another PR, branch or workstream never supersedes.
     const other = C({ id: 'o', phase: 'implement', status: 'running', created_at: 9, pr: { repo: 'acme/api', number: 8 } })
     const branch = C({ id: 'b', phase: 'implement', status: 'running', created_at: 9, local_target: { branch: 'feat' } })
     expect(isAttention(blk, [i1, blk, other, branch])).toBe(true)
@@ -1212,7 +1212,7 @@ describe('superseded hard blocks and merged PR settlement', () => {
     const p = partitionWorkstreamUnits([i1, inc, ask], null, merged, [], null)
     expect(p.summaryText).toBe('1 PR · 1 merged')
   })
-  test('isCardInMergedUnit and scopedBucket read each tenant\'s own meta and trail', () => {
+  test('isCardInMergedUnit and scopedBucket read each workstream\'s own meta and trail', () => {
     const def = C({ id: 'def', phase: 'define', status: 'blocked', created_at: 0 })
     const ws = [def, i1, ask]
     expect(isCardInMergedUnit(ask, ws, merged, null)).toBe(true)
@@ -1224,15 +1224,15 @@ describe('superseded hard blocks and merged PR settlement', () => {
     expect(isCardInMergedUnit({ ...ask, pr: PR }, [], merged)).toBe(true)
     expect(isCardInMergedUnit(C({ id: 'l', phase: 'implement', local_target: { branch: 'x' } }), [], { merged_prs: [7] })).toBe(false)
     expect(statusBucket(def, ws, merged)).toBe('attention')
-    const t = (c: Card) => ({ ...c, tenant: 't' })
+    const t = (c: Card) => ({ ...c, workstream: 't' })
     const tc = [t(i1), t(ask)]
-    const byTenant = new Map<string, LooseCard[]>([['t', tc]])
-    expect(scopedBucket(tc[1] as Card, byTenant)).toBe('attention')
-    expect(scopedBucket(tc[1] as Card, byTenant, { t: merged })).toBe('done')
-    expect(scopedBucket(tc[1] as Card, byTenant, { other: merged })).toBe('attention')
+    const byWorkstream = new Map<string, LooseCard[]>([['t', tc]])
+    expect(scopedBucket(tc[1] as Card, byWorkstream)).toBe('attention')
+    expect(scopedBucket(tc[1] as Card, byWorkstream, { t: merged })).toBe('done')
+    expect(scopedBucket(tc[1] as Card, byWorkstream, { other: merged })).toBe('attention')
     const mergeRow = row({ decision: 'merge_pr', result: 'merged', evidence: { pr_number: 7 } })
-    expect(scopedBucket(tc[1] as Card, byTenant, null, new Map([['t', [mergeRow]]]))).toBe('done')
-    expect(scopedBucket(tc[1] as Card, byTenant, null, new Map([['x', [mergeRow]]]))).toBe('attention')
+    expect(scopedBucket(tc[1] as Card, byWorkstream, null, new Map([['t', [mergeRow]]]))).toBe('done')
+    expect(scopedBucket(tc[1] as Card, byWorkstream, null, new Map([['x', [mergeRow]]]))).toBe('attention')
     expect(scopedBucket(C({ id: 'n', status: 'running' }), new Map())).toBe('active')
   })
   test('wsBadge ignores a needs-input card inside a merged PR unit', () => {
@@ -1247,10 +1247,10 @@ describe('superseded hard blocks and merged PR settlement', () => {
     const arb = fc.array(fc.record({ status: fc.constantFrom('done', 'running', 'blocked', 'triage', 'todo'), kind: fc.constantFrom('needs_input', 'transient', null), verdict: fc.constantFrom('pass', 'reject', 'inconclusive', null), phase: fc.constantFrom('implement', 'build', 'verify-diff', 'verify-code', 'verify-behavior'), at: fc.nat(4) }), { maxLength: 8 })
     fc.assert(fc.property(arb, specs => {
       const cards = specs.map((s, i) => C({ id: `c${i}`, status: s.status, block_kind: s.kind, verdict: s.verdict, phase: s.phase, created_at: s.at, pr: { number: 1 } }))
-      const byTenant = new Map([['', cards]])
-      const n = statusCounts(cards, byTenant, { '': { merged_prs: [1] } })
+      const byWorkstream = new Map([['', cards]])
+      const n = statusCounts(cards, byWorkstream, { '': { merged_prs: [1] } })
       expect(n).toEqual({ all: cards.length, active: 0, attention: 0, done: cards.length })
-      const open = statusCounts(cards, byTenant)
+      const open = statusCounts(cards, byWorkstream)
       expect(open.active + open.attention + open.done).toBe(open.all)
     }), FC)
   })

@@ -1,7 +1,7 @@
 import type { AuditFindingView, Card, AuditSummary, DecisionDraft, DecisionDraftErrors, Evidence, EvidencePill, HumanDecisionBody, LooseDecisionDraft, SupersessionChainView, TrailDayGroup, TrailDecision, TrailFilters, TrailFold, TrailImportance, TrailListItem } from '../types/domain'
-import { GH_SLUG, barrierStr, fieldOf, isPlainRecord, mentionsHoldout, safeEvidence, stripHoldout, withCanonicalKey } from './barrier'
+import { GH_SLUG, barrierStr, canonicalField, canonicalWorkstreamRow, fieldOf, isPlainRecord, mentionsHoldout, safeEvidence, stripHoldout, withCanonicalKey } from './barrier'
 import { isCheckStatus, isCiPreGate, isMechanicalOnlyMode, isMechanicalVerifyDecision, statusOf } from './checks'
-import { ATTENTION_IMPORTANCE_RESULTS, ATTENTION_RESULTS, AUDIT_KINDS, AUDIT_KIND_LABEL, AUDIT_SEVERITY, EVIDENCE_MAX_BYTES, HUMAN_DECISION_PHASES, ROUTINE_DECISIONS, ROUTINE_KEEP_RESULTS, TENANT_SLUG_RE, TRAIL_KNOWN_EVIDENCE, TRAIL_LIMIT, TRAIL_TONE } from './constants'
+import { ATTENTION_IMPORTANCE_RESULTS, ATTENTION_RESULTS, AUDIT_KINDS, AUDIT_KIND_LABEL, AUDIT_SEVERITY, EVIDENCE_MAX_BYTES, HUMAN_DECISION_PHASES, ROUTINE_DECISIONS, ROUTINE_KEEP_RESULTS, WORKSTREAM_SLUG_RE, TRAIL_KNOWN_EVIDENCE, TRAIL_LIMIT, TRAIL_TONE } from './constants'
 import { dayKeyOfMs, fmtIdle, fmtTrailClock, low, normalizeWirePhase, phaseDisplayLabel, trailMs, utf8Bytes, wsName } from './formatters'
 
 type Decision = TrailDecision | null | undefined
@@ -31,10 +31,19 @@ export function humanDecision(code: unknown): string {
 
 const isDecisionRow = (d: unknown): d is TrailDecision => !!d && typeof d === 'object' && !!fieldOf(d, 'id')
 
+/** A `/trail` row read across eras: canonical `workstream` when present (even null: fail closed), else historical `tenant`. */
+export const canonicalDecision = (d: TrailDecision): TrailDecision => canonicalWorkstreamRow(d)
+
+/** `/trail` `summary.by_workstream`, else the historical `by_tenant`; anything but an object reads as none. */
+export function trailWorkstreamCounts(summary: unknown): Readonly<Record<string, unknown>> {
+  const counts = canonicalField(summary, 'by_workstream', 'by_tenant')
+  return isPlainRecord(counts) ? counts : {}
+}
+
 // Newest first; ties keep the API order (already newest-first by ts, rowid).
 export function trailDecisions(data: unknown): TrailDecision[] {
   const decisions = fieldOf(data, 'decisions')
-  const list = Array.isArray(decisions) ? decisions.filter(isDecisionRow) : []
+  const list = Array.isArray(decisions) ? decisions.filter(isDecisionRow).map(canonicalDecision) : []
   return list.map((d, i): [TrailDecision, number] => [d, i]).sort((a, b) => (trailMs(b[0].ts) ?? 0) - (trailMs(a[0].ts) ?? 0) || a[1] - b[1]).map(x => x[0])
 }
 
@@ -81,8 +90,11 @@ function addPill(ctx: PillCtx, key: string, pill: PillBody, keys: readonly strin
 function startWorkstreamPills(d: Decision, ctx: PillCtx) {
   if (d?.decision !== 'start_workstream') return
   const { e, used } = ctx
-  used.add('kind'); used.add('read_only')
-  if (evHas(e, 'kind') && typeof e.kind === 'string') addPill(ctx, 'kind', { label: 'mode', text: shortEvidence(e.kind), tone: 'info' })
+  used.add('mode'); used.add('kind'); used.add('read_only')
+  // Historical rows spell the mode `kind`; a present `mode` wins even when malformed (fail closed).
+  const key = Object.hasOwn(e, 'mode') ? 'mode' : 'kind'
+  const mode = e[key]
+  if (evHas(e, key) && typeof mode === 'string') addPill(ctx, key, { label: 'mode', text: shortEvidence(mode), tone: 'info' })
   if (e.read_only === true) addPill(ctx, 'read_only', { text: 'read-only', tone: 'warn' })
 }
 
@@ -288,8 +300,8 @@ export function evidencePills(d: Decision, gh: string | null | undefined): Evide
   return out
 }
 
-export function trailWsLabel(tenant: string | null | undefined, ghRepos: Iterable<unknown>) {
-  return wsName(tenant, ghRepos).slug
+export function trailWsLabel(workstream: string | null | undefined, ghRepos: Iterable<unknown>) {
+  return wsName(workstream, ghRepos).slug
 }
 
 // Routine tick (the server `signal=key` exclusion): a non-human pr_gate / bootstrap_verify row that
@@ -324,7 +336,7 @@ export function decisionMatchesQuery(d: Decision, q: unknown): boolean {
   if (!d || mentionsHoldout(needle)) return false
   let ev = ''
   try { ev = JSON.stringify(stripHoldout(d.evidence ?? {})) } catch { ev = '' }
-  const fields: unknown[] = [d.decision, humanDecision(d.decision), d.why, d.result, d.card_id, d.tenant, d.repo_slug, d.id, d.phase, phaseDisplayLabel(d.phase), d.actor, ev]
+  const fields: unknown[] = [d.decision, humanDecision(d.decision), d.why, d.result, d.card_id, d.workstream, d.repo_slug, d.id, d.phase, phaseDisplayLabel(d.phase), d.actor, ev]
   return fields.some(v => typeof v === 'string' && !mentionsHoldout(v) && v.toLowerCase().includes(needle))
 }
 
@@ -505,15 +517,15 @@ export function formatDecisionCountMeta({ shown, routineHidden, supersededHidden
 }
 
 interface TrailQuery {
-  tenant?: string | null | undefined
+  workstream?: string | null | undefined
   limit?: number | undefined
   signal?: string | null | undefined
   q?: string | null | undefined
 }
 
-export function trailPath({ tenant, limit = TRAIL_LIMIT, signal, q }: TrailQuery = {}) {
+export function trailPath({ workstream, limit = TRAIL_LIMIT, signal, q }: TrailQuery = {}) {
   const parts = []
-  if (tenant) parts.push(`tenant=${encodeURIComponent(tenant)}`)
+  if (workstream) parts.push(`workstream=${encodeURIComponent(workstream)}`)
   parts.push(`limit=${limit}`)
   if (signal && signal !== 'all') parts.push(`signal=${encodeURIComponent(signal)}`)
   if (q) parts.push(`q=${encodeURIComponent(q)}`)
@@ -550,8 +562,8 @@ function decisionCodeError(decision: unknown) {
   return null
 }
 
-function tenantSlugError(tenant: string) {
-  return tenant && (!TENANT_SLUG_RE.test(tenant) || tenant.includes('..')) ? 'Workstream must be a tenant slug (letters, digits, . _ -).' : null
+function workstreamSlugError(workstream: string) {
+  return workstream && (!WORKSTREAM_SLUG_RE.test(workstream) || workstream.includes('..')) ? 'Workstream must be a slug (letters, digits, . _ -).' : null
 }
 
 // Optional evidence must be a JSON object of at most 16 KiB; empty text is valid.
@@ -575,14 +587,14 @@ export function validateDecisionDraft(f: LooseDecisionDraft | null | undefined):
   if (decisionErr) errors.decision = decisionErr
   if (!String(v.why ?? '').trim()) errors.why = 'Explain why; a future reader needs it.'
   if (!isHumanDecisionPhase(v.phase)) errors.phase = 'Choose a phase.'
-  const tenantErr = tenantSlugError(String(v.tenant ?? '').trim())
-  if (tenantErr) errors.tenant = tenantErr
+  const workstreamErr = workstreamSlugError(String(v.workstream ?? '').trim())
+  if (workstreamErr) errors.workstream = workstreamErr
   const evidenceErr = evidenceJsonError(String(v.evidence ?? '').trim())
   if (evidenceErr) errors.evidence = evidenceErr
   return errors
 }
 
-const OPTIONAL_BODY_FIELDS = ['result', 'repo', 'tenant', 'card_id'] as const
+const OPTIONAL_BODY_FIELDS = ['result', 'repo', 'workstream', 'card_id'] as const
 
 // POST /trail/decisions body. `actor` is never sent: the server always records `human`.
 export function humanDecisionBody(f: LooseDecisionDraft | null | undefined, target: Decision): HumanDecisionBody {
@@ -598,22 +610,22 @@ export function humanDecisionBody(f: LooseDecisionDraft | null | undefined, targ
   return body
 }
 
-export function decisionDraftFor(target: Decision, tenant: string | null | undefined): DecisionDraft {
-  if (!target) return { phase: 'gate', decision: '', why: '', result: '', repo: '', tenant: tenant || '', card_id: '', evidence: '', confirm: false }
+export function decisionDraftFor(target: Decision, workstream: string | null | undefined): DecisionDraft {
+  if (!target) return { phase: 'gate', decision: '', why: '', result: '', repo: '', workstream: workstream || '', card_id: '', evidence: '', confirm: false }
   return {
     phase: isHumanDecisionPhase(normalizeWirePhase(target.phase)) ? normalizeWirePhase(target.phase) : 'gate',
     decision: `override_${String(target.decision || 'decision').replace(/^override_/, '')}`,
     why: '',
     result: '',
     repo: barrierStr(target.repo_slug) || '',
-    tenant: barrierStr(target.tenant) || '',
+    workstream: barrierStr(target.workstream) || '',
     card_id: barrierStr(target.card_id) || '',
     evidence: '',
     confirm: false
   }
 }
 
-export const OPTIONAL_DECISION_FIELDS: (keyof DecisionDraft)[] = ['result', 'repo', 'tenant', 'card_id', 'evidence']
+export const OPTIONAL_DECISION_FIELDS: (keyof DecisionDraft)[] = ['result', 'repo', 'workstream', 'card_id', 'evidence']
 
 const presetMatches = (d: TrailDecision, preset: unknown, superseded: boolean, auditIds: AuditIds) =>
   (preset === 'all' ? true : preset === 'key' ? !isRoutineDecision(d) : isAttentionDecision({ ...d, is_superseded: superseded }, auditIds))
@@ -621,7 +633,7 @@ const presetMatches = (d: TrailDecision, preset: unknown, superseded: boolean, a
 // (decision, filters) -> shown? for one superseded-id set and audit-flagged id set.
 export function trailFilterPredicate(supersededIds: ReadonlySet<unknown>, auditIds: AuditIds): (d: TrailDecision, f: TrailFilters) => boolean {
   const isSup = (d: TrailDecision) => supersededIds.has(d.id)
-  return (d, f) => (!f.repo || d.repo_slug === f.repo) && (!f.tenant || d.tenant === f.tenant) && (!f.phase || normalizeWirePhase(d.phase) === normalizeWirePhase(f.phase)) &&
+  return (d, f) => (!f.repo || d.repo_slug === f.repo) && (!f.workstream || d.workstream === f.workstream) && (!f.phase || normalizeWirePhase(d.phase) === normalizeWirePhase(f.phase)) &&
     (f.showSup || !isSup(d)) && presetMatches(d, f.preset, isSup(d), auditIds) && decisionMatchesQuery(d, f.q)
 }
 

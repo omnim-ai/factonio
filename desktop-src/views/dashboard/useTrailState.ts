@@ -10,15 +10,15 @@ export interface TrailModalState {
 
 // Decision History view state: filters, pagination, per-row disclosure, supersession chains, deep
 // jumps and the Log Human Decision modal. State-only actions live here; data-dependent ones in TrailSection.
-export function useTrailState(routeTenant: string | null) {
+export function useTrailState(routeWorkstream: string | null) {
   const [preset, setPreset] = useState('key')
   const [q, setQ] = useState('')
   const [qServer, setQServer] = useState('')
   const [repo, setRepo] = useState('')
-  const [tenant, setTenant] = useState(routeTenant || '')
+  const [workstream, setWorkstream] = useState(routeWorkstream || '')
   const [phase, setPhase] = useState('')
   const [showSup, setShowSup] = useState(false)
-  const [scoped, setScoped] = useState(routeTenant || null)
+  const [scoped, setScoped] = useState(routeWorkstream || null)
   const [limit, setLimit] = useState(TRAIL_LIMIT)
   const [shown, setShown] = useState(DH_PAGE)
   const [open, setOpen] = useState<Record<string, boolean>>({})
@@ -42,19 +42,19 @@ export function useTrailState(routeTenant: string | null) {
   const jumpSeq = useRef(0)
 
   useEffect(() => {
-    if (!routeTenant) return
-    setTenant(routeTenant)
-    setScoped(routeTenant)
+    if (!routeWorkstream) return
+    setWorkstream(routeWorkstream)
+    setScoped(routeWorkstream)
     setRepo('')
     setPhase('')
     headingRef.current?.scrollIntoView?.({ block: 'start', behavior: prefersReducedMotion() ? 'auto' : 'smooth' })
-  }, [routeTenant])
+  }, [routeWorkstream])
 
   // State-only actions touch nothing but state setters and refs, so one stable identity serves every
   // render: effects can depend on them without re-running.
   const actions = useMemo(() => {
     const resetFilters = () => {
-      setRepo(''); setTenant(''); setPhase(''); setQ(''); setQServer(''); setScoped(null)
+      setRepo(''); setWorkstream(''); setPhase(''); setQ(''); setQServer(''); setScoped(null)
     }
     const clearAll = () => {
       resetFilters()
@@ -77,7 +77,7 @@ export function useTrailState(routeTenant: string | null) {
   }, [])
 
   return {
-    preset, setPreset, q, qServer, repo, setRepo, tenant, setTenant, phase, setPhase, showSup, setShowSup,
+    preset, setPreset, q, qServer, repo, setRepo, workstream, setWorkstream, phase, setPhase, showSup, setShowSup,
     scoped, setScoped, limit, setLimit, shown, setShown, open, setOpen, tabs, setTabs, folds, setFolds,
     chains, setChains, chainLoading, setChainLoading, chainFailed, setChainFailed, auditOpen, setAuditOpen,
     reveal, setReveal, flash, setFlash, msg, setMsg, pinned, setPinned, modal, setModal,

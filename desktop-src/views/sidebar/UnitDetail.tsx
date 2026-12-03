@@ -30,7 +30,7 @@ type DetailArena = ReturnType<typeof computeWorkstreamArenas>[number]
 /** The slice of the sidebar state a delivery unit reads. */
 export interface UnitUi {
   ctx: PluginContext
-  tenant: string
+  workstream: string
   wsCards: Card[]
   cardOpen: Readonly<Record<string, boolean>>
   /** The workstream's `GET /cards` meta (opt-in panel / gate summaries, unit names). */
@@ -197,7 +197,7 @@ function verifyView(a: DetailArgs, stage: 'code' | 'behavior'): DetailView {
   const unitPr = unitPrOf(a.unit)
   const body = [
     ...spotCards(a, cards),
-    panel ? <PanelStrip key={`panel:${panel.id}`} ctx={a.ui.ctx} panel={panel} tenant={a.ui.tenant} showQuote={shouldShowPanelQuote(panel, cards)} inline={inline} unitPr={unitPr} summary={panelAttentionSummary(a.ui.meta?.panel_summaries, panel)} /> : null,
+    panel ? <PanelStrip key={`panel:${panel.id}`} ctx={a.ui.ctx} panel={panel} workstream={a.ui.workstream} showQuote={shouldShowPanelQuote(panel, cards)} inline={inline} unitPr={unitPr} summary={panelAttentionSummary(a.ui.meta?.panel_summaries, panel)} /> : null,
     cards.length || panel ? null : emptyVerifyNote(state)
   ]
   return { title: `${stage === 'code' ? 'Code' : 'Behavior'} Check · ${wordOf(VF_WORD, state) ?? state}`, tone: stageTone(state), body, prInBody: inline && !!unitPr }

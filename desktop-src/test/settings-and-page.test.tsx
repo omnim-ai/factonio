@@ -39,7 +39,7 @@ const PANEL_NONE = { entries: [], vendors: [], distinct_vendor_count: 0, duplica
 const MODELS_OK = { ...MODELS, verify_panel: PANEL_OK, default_rigor: 'standard' }
 
 const PAGE_METRICS = {
-  range: '30d', tenant: null,
+  range: '30d', workstream: null,
   totals: { cards: 9, done: 7, running: 1, blocked: 1, triage: 0, workstreams: 3 },
   phases: { define: { count: 18, done: 18, median_seconds: 370, p90_seconds: 842 }, build: { count: 7, done: 6, median_seconds: 600, p90_seconds: 900 } },
   verification: { code: { pass: 4, reject: 1, inconclusive: 0, pass_rate: 0.8 }, behavior: { pass: 3, reject: 1, inconclusive: 1, pass_rate: 0.6 } },
@@ -58,19 +58,19 @@ const REPOS_DATA = {
 
 const W2 = 'omnim-ai-factonio-wave-2-watchdog-liveness'
 const ACME_T = 'acme-api-i42'
-const dec = (o: Rec): Rec => ({ tenant: W2, repo_slug: 'omnim-ai-factonio', supersedes_id: null, superseded_by: [], is_superseded: false, evidence: {}, ...o })
+const dec = (o: Rec): Rec => ({ workstream: W2, repo_slug: 'omnim-ai-factonio', supersedes_id: null, superseded_by: [], is_superseded: false, evidence: {}, ...o })
 const TRAIL = [
   dec({ id: 'd_f012c8a47b99', ts: '2026-11-25T16:40:00.000000Z', phase: 'merge', card_id: 't_bcf5502a', actor: 'orchestrator', decision: 'pr_merged', why: 'Squash-merged PR #12 after GraphQL readback confirmed all four gate tiers green.', evidence: { pr_number: 12, head_sha: '5d178304', tests_passed: 114 }, result: 'merged' }),
   dec({ id: 'd_c4f08e2a91b7', ts: '2026-11-25T16:12:00.000000Z', phase: 'verify', card_id: 't_bcf5502a', actor: 'orchestrator', decision: 'verify_carryover', why: 'Reused the prior verify-diff pass after git patch-id matched the unchanged hunks.', evidence: { pr_number: 12, head_sha: '5d178304', patch_id: '91e4f0a2c7b1' }, result: 'pass', supersedes_id: 'd_9a1e4c0b2f31' }),
   dec({ id: 'd_9a1e4c0b2f31', ts: '2026-11-25T15:41:00.000000Z', phase: 'verify', card_id: 't_bcf5502a', actor: 'orchestrator', decision: 'pr_gate_wait', why: 'Held the PR gate: e2e-linux failed once on a known-flaky timeout.', evidence: { pr_number: 12, head_sha: '5d178304', failing_check: 'e2e-linux' }, result: 'inconclusive', superseded_by: ['d_c4f08e2a91b7'], is_superseded: true }),
-  dec({ id: 'd_11aa82b90c3e', ts: '2026-11-25T15:02:00.000000Z', tenant: ACME_T, repo_slug: 'acme-api', phase: 'implement', card_id: 't_77d0e3a1', actor: 'worker', decision: 'spawn_implement', why: 'Spawned the implement worker for issue #42.', evidence: { card_id: 't_77d0e3a1', pr_number: 7 }, result: 'spawned' }),
+  dec({ id: 'd_11aa82b90c3e', ts: '2026-11-25T15:02:00.000000Z', workstream: ACME_T, repo_slug: 'acme-api', phase: 'implement', card_id: 't_77d0e3a1', actor: 'worker', decision: 'spawn_implement', why: 'Spawned the implement worker for issue #42.', evidence: { card_id: 't_77d0e3a1', pr_number: 7 }, result: 'spawned' }),
   dec({ id: 'd_6f19b3d28e45', ts: '2026-11-25T14:38:00.000000Z', phase: 'design', card_id: 't_8bee4979', actor: 'human', decision: 'design_approved', why: 'Approved the Decision Trail UI.', evidence: { card_id: 't_8bee4979', design_provider: 'claude-design' }, result: 'approved' }),
   dec({ id: 'd_4b81e2c0a119', ts: '2026-11-25T14:05:00.123456Z', phase: 'define', card_id: 't_5a2c91e0', actor: 'worker', decision: 'attack_the_premise_pivot', why: 'Pivoted to a dedicated append-only trail.db.', evidence: { card_id: 't_5a2c91e0' }, result: 'pivot' }),
 ]
 const TRAIL_DATA = {
   decisions: TRAIL,
-  summary: { total: 6, active: 5, superseded: 1, by_phase: {}, by_actor: {}, by_tenant: { [W2]: 5, [ACME_T]: 1 }, latest_ts: '2026-11-25T16:40:00.000000Z' },
-  filters: { tenant: null, repo: null, phase: null, card_id: null, limit: 200 },
+  summary: { total: 6, active: 5, superseded: 1, by_phase: {}, by_actor: {}, by_workstream: { [W2]: 5, [ACME_T]: 1 }, latest_ts: '2026-11-25T16:40:00.000000Z' },
+  filters: { workstream: null, repo: null, phase: null, card_id: null, limit: 200 },
 }
 const AUDIT_CLEAN = { ok: true, clean: true, inspected: 8, active_inspected: 7, counts: {}, findings: [], filters: {} }
 const AUDIT_FINDINGS = {
@@ -543,14 +543,14 @@ describe('governance alert bar', () => {
     expect(govKinds(mountPage('overview').render())).toEqual(['audit'])
   })
 
-  test('a tenant-scoped Decisions deep link keeps the global audit row until it is inspected', () => {
-    const CLEAN_T = 'clean-tenant'
-    const scoped = { decisions: [], summary: { total: 0, active: 0, superseded: 0, by_tenant: {} }, filters: { tenant: CLEAN_T } }
+  test('a workstream-scoped Decisions deep link keeps the global audit row until it is inspected', () => {
+    const CLEAN_T = 'clean-workstream'
+    const scoped = { decisions: [], summary: { total: 0, active: 0, superseded: 0, by_workstream: {} }, filters: { workstream: CLEAN_T } }
     pageEnv(ok({ ...MODELS, cross_model_warning: null }), (o: Opts) => {
       if (isAudit(o)) return ok(o.queryKey[3] === 'all' ? AUDIT_FINDINGS : AUDIT_CLEAN)
-      return ok(o.queryKey.includes('tenant') ? scoped : TRAIL_DATA)
+      return ok(o.queryKey.includes('workstream') ? scoped : TRAIL_DATA)
     })
-    const hash = `#/factonio?tenant=${CLEAN_T}`
+    const hash = `#/factonio?workstream=${CLEAN_T}`
     const m = mountArea('page')
     let tree = renderAt(m, hash)
     expect(activeTab(tree)).toBe('decisions')
@@ -570,7 +570,7 @@ describe('page pure helpers', () => {
       [' Repositories ', null, 'repositories'], [null, 'acme-api-i42', 'decisions'], ['repositories', 'acme', 'repositories'],
       ['bogus', null, 'overview'], ['bogus', 'acme', 'decisions'], [null, '  ', 'overview'], [42, {}, 'overview'],
     ]
-    for (const [tab, tenant, want] of cases) expect([tab, tenant, resolvePageTab(tab, tenant)]).toEqual([tab, tenant, want])
+    for (const [tab, workstream, want] of cases) expect([tab, workstream, resolvePageTab(tab, workstream)]).toEqual([tab, workstream, want])
   })
 
   test('custom model sources, vendor pills and decision count meta', () => {
@@ -739,13 +739,13 @@ describe('::your-turn Mark Done', () => {
 describe('tri-state inconclusive verdicts', () => {
   const TRI = 'acme-api-tri-state'
   const base = { provider: 'anthropic', model: 'claude-sonnet-4-5', parents: [], block_kind: null, block_reason: null, pr: null, runs: 1, verdict: null, last_outcome: 'completed', last_error: null, summary: null, completed_at: null }
-  const card = (o: Rec): Rec => ({ ...base, tenant: TRI, status: 'done', ...o })
+  const card = (o: Rec): Rec => ({ ...base, workstream: TRI, status: 'done', ...o })
 
   test('additive /metrics inconclusive counts render cleanly on the dashboard', () => {
     env.queryData = {
       models: ok(MODELS),
       metrics: ok({
-        range: '30d', tenant: null,
+        range: '30d', workstream: null,
         totals: { cards: 6, done: 5, running: 0, blocked: 1, triage: 0, workstreams: 1 },
         phases: { define: { count: 0, done: 0, median_seconds: null, p90_seconds: null } },
         verification: { code: { pass: 1, reject: 0, inconclusive: 2, pass_rate: 0.333 }, behavior: { pass: 1, reject: 1, inconclusive: 1, pass_rate: 0.333 } },

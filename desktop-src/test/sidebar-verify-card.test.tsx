@@ -12,7 +12,7 @@ const TS = '2027-03-01T00:00:00Z'
 // A profile-default model renders no model row, so anatomy fixtures read their status words.
 const base = { provider: 'custom', model: '(profile default)', parents: [], block_kind: null, block_reason: null, pr: null, runs: 1, verdict: null, last_outcome: 'completed', last_error: null, summary: null, completed_at: null }
 const pr = (n: number) => ({ repo: 'acme/api', number: n, url: `https://github.com/acme/api/pull/${n}` })
-const c = (o: Record<string, unknown> & { at?: number }) => ({ ...base, tenant: T, status: 'done', created_at: at(o.at ?? 0), ...o })
+const c = (o: Record<string, unknown> & { at?: number }) => ({ ...base, workstream: T, status: 'done', created_at: at(o.at ?? 0), ...o })
 const counts = (o: Record<string, number> = {}) => ({ harness_passed: 3, harness_total: 3, formal_hooks: 1, formal_stale: 0, ci_passed: 0, ci_failed: 0, ci_pending: 0, gate_loosening_findings: 0, ...o })
 const gate = (o: Record<string, unknown>) => ({
   decision_id: 'd_aaaaaaaaaaaa', ts: TS, repo: 'acme-api', target_mode: 'pr', branch: null, base_branch: 'main',
@@ -44,7 +44,7 @@ const GATES = [
 
 function mount(): Mounted {
   env.queryData = {
-    cards: { data: { cards: CARDS, workstreams: { [T]: { kind: 'feature', max_retries: 3, merged_prs: [], mechanical_verifications: GATES } } }, isLoading: false, isError: false },
+    cards: { data: { cards: CARDS, workstreams: { [T]: { mode: 'feature', max_retries: 3, merged_prs: [], mechanical_verifications: GATES } } }, isLoading: false, isError: false },
     trail: { data: { decisions: [] }, isLoading: false, isError: false },
   }
   return mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
@@ -163,7 +163,7 @@ describe('Verify cells select their own detail', () => {
 // routed pass, prefixes stripped); #22 a high-Rigor unit with a Code and a Behavior Verification Panel (one
 // legacy model-less lane); #23 tainted / absent models fall back to words; #24 is #21 in canonical phases.
 const L = 'acme-api-labs'
-const lc = (o: Record<string, unknown> & { at?: number }) => c({ tenant: L, ...o })
+const lc = (o: Record<string, unknown> & { at?: number }) => c({ workstream: L, ...o })
 const gpt = { provider: 'openai', model: 'gpt-6.1-sol' }
 const li = (n: number) => lc({ id: `li${n}`, phase: 'implement', title: `[implement] u${n}`, pr: pr(n), at: n * 10 })
 const lv = (n: number, id: string, phase: string, o: Record<string, unknown>) => lc({ id, phase, title: `[${phase}] u${n} ${id}`, pr: pr(n), parents: [`li${n}`], at: n * 10 + 1, ...o })
@@ -182,7 +182,7 @@ const LAB_CARDS = [
 
 function mountLabs(): { m: Mounted; tree: unknown } {
   env.queryData = {
-    cards: { data: { cards: LAB_CARDS, workstreams: { [L]: { kind: 'feature', max_retries: 3, merged_prs: [], mechanical_verifications: [] } } }, isLoading: false, isError: false },
+    cards: { data: { cards: LAB_CARDS, workstreams: { [L]: { mode: 'feature', max_retries: 3, merged_prs: [], mechanical_verifications: [] } } }, isLoading: false, isError: false },
     trail: { data: { decisions: [] }, isLoading: false, isError: false },
   }
   const m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })

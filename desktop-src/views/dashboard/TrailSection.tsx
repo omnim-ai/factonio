@@ -12,7 +12,7 @@ import { workstreamMode } from '../../pure/panels'
 import { mergeDecisionPages, trailQueryPlan, withFilteredPage } from '../../pure/decisions'
 import { describeSaveError } from '../../pure/repos'
 import { trailWorkstreamLabel, withNameSearch, workstreamNamesOf } from '../../pure/summaries'
-import { buildSupersessionChains, isAttentionDecision, isRoutineDecision, summarizeTrailAudit, trailDecisions, trailGithubRepo, trailImportance, trailWsLabel } from '../../pure/trail'
+import { buildSupersessionChains, canonicalDecision, isAttentionDecision, isRoutineDecision, summarizeTrailAudit, trailDecisions, trailGithubRepo, trailImportance, trailWorkstreamCounts, trailWsLabel } from '../../pure/trail'
 import type { Repo, ReposPayload, TrailAuditPayload, TrailDecision, TrailPayload } from '../../types/domain'
 import { type DecisionRowProps, isBadgedMode } from './DecisionRow'
 import { LogDecisionModal } from './LogDecisionModal'
@@ -29,7 +29,7 @@ type Refetchers = { auditQ: AuditQuery; signalQ: TrailQuery; signalOn: boolean }
 
 // Base / server-filtered / audit query keys for one scope and window; `signalKey` carries every active filter.
 function trailQueryKeys(scoped: string | null, limit: number, signalParts: readonly string[]) {
-  const baseKey = scoped ? [...TRAIL_QUERY_KEY, 'tenant', scoped] : TRAIL_QUERY_KEY
+  const baseKey = scoped ? [...TRAIL_QUERY_KEY, 'workstream', scoped] : TRAIL_QUERY_KEY
   const queryKey = limit === TRAIL_LIMIT ? baseKey : [...baseKey, 'limit', limit]
   const signalKey = [...queryKey, 'signal', ...signalParts]
   const auditKey = ['factonio', 'trail', 'audit', scoped || 'all']
@@ -78,12 +78,12 @@ function trailSectionStateOf(loading: boolean, isError: boolean, hasData: boolea
 }
 
 // Active-filter chips of the "No decisions match" state.
-function trailFilterChips(f: TrailViewFilters, wsLabel: (t: string) => string, modeKind: (t: string) => string | null) {
+function trailFilterChips(f: TrailViewFilters, wsLabel: (t: string) => string, modeOf: (t: string) => string | null) {
   const chips: Array<TrailLedgerChip | null> = [
     f.preset !== 'all' ? ['preset', `preset: ${SIGNAL_PRESETS.find(x => x[0] === f.preset)?.[1]}`] : null,
     f.q ? ['q', `“${mentionsHoldout(f.q) ? '[redacted]' : f.q}”`] : null,
     f.repo ? ['repo', `repository ${f.repo}`] : null,
-    f.tenant ? ['ws', [`workstream ${wsLabel(f.tenant)}`, isBadgedMode(modeKind(f.tenant)) ? <span key="m" className="fc-dh-mode">{modeKind(f.tenant)}</span> : null]] : null,
+    f.workstream ? ['ws', [`workstream ${wsLabel(f.workstream)}`, isBadgedMode(modeOf(f.workstream)) ? <span key="m" className="fc-dh-mode">{modeOf(f.workstream)}</span> : null]] : null,
     f.phase ? ['phase', `phase ${phaseDisplayLabel(f.phase)}`] : null
   ]
   return chips.filter((c): c is TrailLedgerChip => !!c)
@@ -130,8 +130,8 @@ const auditQueryInputs = (auditQ: AuditQuery) => ({ auditData: auditQ?.data, aud
 
 const reposOfQuery = (reposQ: Pick<UseQueryResult<ReposPayload>, 'data'> | undefined) => reposQ?.data?.repos
 
-export function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQueryParam('tenant') }: { ctx: PluginContext; reposQ: Pick<UseQueryResult<ReposPayload>, 'data'> | undefined; openAuditTick: number; routeTenant?: string | null }) {
-  const s = useTrailState(routeTenant)
+export function TrailSection({ ctx, reposQ, openAuditTick, routeWorkstream = routeQueryParam('workstream', 'tenant') }: { ctx: PluginContext; reposQ: Pick<UseQueryResult<ReposPayload>, 'data'> | undefined; openAuditTick: number; routeWorkstream?: string | null }) {
+  const s = useTrailState(routeWorkstream)
   // GovernanceAlertBar "Inspect in Decisions" bumps the tick; the global findings it advertises are
   // unscoped, so each bump drops every local scope/filter and opens the unscoped findings list.
   const { resetFilters, openAuditList } = s
@@ -140,10 +140,10 @@ export function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQu
     resetFilters()
     openAuditList()
   }, [openAuditTick, resetFilters, openAuditList])
-  const { preset, q, qServer, repo, tenant, phase, showSup, scoped, limit, shown, pinned, modal } = s
+  const { preset, q, qServer, repo, workstream, phase, showSup, scoped, limit, shown, pinned, modal } = s
   const queryClient = useQueryClient()
 
-  const plan = trailQueryPlan({ scoped, tenant, repo, phase, limit, preset, q: qServer })
+  const plan = trailQueryPlan({ scoped, workstream, repo, phase, limit, preset, q: qServer })
   const { signalOn } = plan
   const { queryKey, signalKey, auditKey } = trailQueryKeys(scoped, limit, plan.signalKey)
   const query = useQuery({
@@ -153,7 +153,7 @@ export function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQu
   })
   // Server-filtered page (signal, keyword, workstream, repository, phase) beyond the base window;
   // refreshed on key change or invalidation, never on a timer of its own (the base query's 30s
-  // interval stays the only one, so the Workstream select keeps every `summary.by_tenant` option).
+  // interval stays the only one, so the Workstream select keeps every `summary.by_workstream` option).
   const signalQ = useQuery({
     queryKey: signalKey,
     queryFn: () => ctx.rest<TrailPayload>(plan.signalPath),
@@ -218,40 +218,40 @@ export function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQu
 
   const facets = useMemo(() => {
     const repoOpts = [...new Set([...all.map(d => d.repo_slug).filter(isTruthyText), ...registered.map(r => r?.slug).filter(isTruthyText), ...(repo ? [repo] : [])])].sort()
-    const tenantOpts = [...new Set([
-      ...Object.keys(summary.by_tenant && typeof summary.by_tenant === 'object' ? summary.by_tenant : {}).filter(t => t && t !== 'unknown'),
-      ...all.map(d => d.tenant).filter(isTruthyText),
-      ...(tenant ? [tenant] : [])
+    const workstreamOpts = [...new Set([
+      ...Object.keys(trailWorkstreamCounts(summary)).filter(t => t && t !== 'unknown'),
+      ...all.map(d => d.workstream).filter(isTruthyText),
+      ...(workstream ? [workstream] : [])
     ])].filter(t => !mentionsHoldout(t)).sort()
     const knownPhases = new Set<unknown>(TRAIL_PHASE_ORDER)
     // Canonical wire phases (`build`, ...) fold into their legacy option instead of a duplicate "Other" entry.
     const extraPhases = [...new Set([...all.map(d => normalizeWirePhase(d.phase)).filter(isTruthyText), ...(phase ? [normalizeWirePhase(phase)] : [])])].filter(p => !knownPhases.has(p) && !mentionsHoldout(p)).sort()
-    return { repoOpts, registeredRepos: registered.map(r => r?.slug).filter(isTruthyText), tenantOpts, extraPhases }
-  }, [all, registered, summary.by_tenant, repo, tenant, phase])
-  const byTenantRows = useMemo(() => groupBy(all.filter(d => d.tenant), (d: TrailDecision) => d.tenant), [all])
-  const modeKind = useMemo(() => {
+    return { repoOpts, registeredRepos: registered.map(r => r?.slug).filter(isTruthyText), workstreamOpts, extraPhases }
+  }, [all, registered, summary, repo, workstream, phase])
+  const byWorkstreamRows = useMemo(() => groupBy(all.filter(d => d.workstream), (d: TrailDecision) => d.workstream), [all])
+  const modeOf = useMemo(() => {
     const cache = new Map<string, string | null>()
     return (t: string): string | null => {
-      if (!cache.has(t)) cache.set(t, workstreamMode(t, null, [], byTenantRows.get(t) || []).kind)
+      if (!cache.has(t)) cache.set(t, workstreamMode(t, null, [], byWorkstreamRows.get(t) || []).mode)
       return cache.get(t) ?? null
     }
-  }, [byTenantRows])
+  }, [byWorkstreamRows])
   // Opt-in human-readable workstream names (`GET /trail` `workstream_names`); the raw slug is the fallback.
   // Keyed by content, so a new filtered page with the same names keeps the row predicate memoized.
   const namesKey = JSON.stringify(workstreamNamesOf(data, signalData))
   const names = useMemo((): Record<string, unknown> => JSON.parse(namesKey), [namesKey])
   const wsLabelOf = (t: string | null | undefined) => trailWorkstreamLabel(t, names, trailWsLabel(t, ghRepos))
   const wsOptionLabel = (t: string) => {
-    const k = modeKind(t)
+    const k = modeOf(t)
     const slug = wsLabelOf(t)
     if (!isBadgedMode(k)) return slug
     return k === 'investigate' ? `${slug} · investigate · read-only` : `${slug} · ${k}`
   }
   const passes = useMemo(() => withNameSearch(trailRowPredicate(supersededIds, audit.ids), names), [supersededIds, audit, names])
-  const filters: TrailViewFilters = { repo, tenant, phase, showSup, preset, q }
-  const visible = useMemo(() => all.filter(d => passes(d, { repo, tenant, phase, showSup, preset, q })), [all, passes, repo, tenant, phase, showSup, preset, q])
+  const filters: TrailViewFilters = { repo, workstream, phase, showSup, preset, q }
+  const visible = useMemo(() => all.filter(d => passes(d, { repo, workstream, phase, showSup, preset, q })), [all, passes, repo, workstream, phase, showSup, preset, q])
   const scope = useMemo(() => {
-    const rows = all.filter(d => (!repo || d.repo_slug === repo) && (!tenant || d.tenant === tenant))
+    const rows = all.filter(d => (!repo || d.repo_slug === repo) && (!workstream || d.workstream === workstream))
     const phases = new Map<unknown, number>()
     for (const d of rows) {
       const p = normalizeWirePhase(d.phase)
@@ -263,10 +263,10 @@ export function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQu
       routineHidden: preset === 'key' ? rows.filter(d => isRoutineDecision(d) && (showSup || !supersededIds.has(d.id))).length : 0,
       attnN: rows.filter(d => isAttentionDecision({ ...d, is_superseded: supersededIds.has(d.id) }, audit.ids)).length
     }
-  }, [all, repo, tenant, preset, showSup, supersededIds, audit])
+  }, [all, repo, workstream, preset, showSup, supersededIds, audit])
   const hiddenSupIds = useMemo(
-    () => new Set(showSup ? [] : all.filter(d => supersededIds.has(d.id) && passes(d, { repo, tenant, phase, showSup: true, preset, q })).map(d => d.id)),
-    [all, supersededIds, passes, repo, tenant, phase, showSup, preset, q]
+    () => new Set(showSup ? [] : all.filter(d => supersededIds.has(d.id) && passes(d, { repo, workstream, phase, showSup: true, preset, q })).map(d => d.id)),
+    [all, supersededIds, passes, repo, workstream, phase, showSup, preset, q]
   )
   // Hidden predecessors rendered inline by an expanded chain on the rendered page count as shown, once
   // each even when chains share an ancestor.
@@ -310,8 +310,8 @@ export function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQu
     const v = value || ''
     if (key === 'repo') s.setRepo(v)
     if (key === 'phase') s.setPhase(v)
-    if (key === 'tenant') {
-      s.setTenant(v)
+    if (key === 'workstream') {
+      s.setWorkstream(v)
       if (scoped && v !== scoped) s.setScoped(null)
     }
     s.setMsg(`${shownMsg({ ...filters, [key]: v })} shown.`)
@@ -327,7 +327,7 @@ export function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQu
     try {
       const res = await ctx.rest<{ decision?: TrailDecision | null } | null>(`/trail/${encodeURIComponent(id)}`)
       const found = res?.decision
-      if (found?.id === id) return found
+      if (found?.id === id) return canonicalDecision(found)
     } catch (err) {
       if (describeSaveError(err).status === 404) return null
     }
@@ -408,9 +408,9 @@ export function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQu
 
   // A row with a ready human Workstream name always shows it; slug-only chips stay behind the filters.
   const rowWsProps = (d: TrailDecision) => {
-    const wsLabel = wsLabelOf(d.tenant)
-    const wsHuman = wsLabel !== trailWsLabel(d.tenant, ghRepos)
-    return { showWs: wsHuman || (!tenant && (!!repo || !!phase || !!q)), wsLabel, wsHuman, wsKind: d.tenant ? modeKind(d.tenant) : null }
+    const wsLabel = wsLabelOf(d.workstream)
+    const wsHuman = wsLabel !== trailWsLabel(d.workstream, ghRepos)
+    return { showWs: wsHuman || (!workstream && (!!repo || !!phase || !!q)), wsLabel, wsHuman, wsMode: d.workstream ? modeOf(d.workstream) : null }
   }
   const rowProps = (d: TrailDecision): DecisionRowProps => ({
     ctx,
@@ -437,7 +437,7 @@ export function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQu
   })
 
   const ledgerState = trailLedgerStateOf(ledgerLoading, hasData, empty, visible.length)
-  const chips = ledgerState === 'filtered' ? trailFilterChips(filters, wsLabelOf, modeKind) : []
+  const chips = ledgerState === 'filtered' ? trailFilterChips(filters, wsLabelOf, modeOf) : []
   const body = ledgerState
     ? <div key="body" className="fc-dh-scroll" {...trailBusyAttrs(ledgerLoading)}>
       <TrailLedger state={ledgerState} visible={visible} shown={shown} limit={limit} total={total} loadedN={loaded.length} allN={all.length} folds={s.folds} reveal={s.reveal} chips={chips} rowProps={rowProps} onFold={(item: TrailFoldItem) => s.setFolds(cur => ({ ...cur, [item.key]: !(cur[item.key] || item.rows.some((r: TrailDecision) => r.id === s.reveal)) }))} onMore={(moreServer: boolean) => {
@@ -458,7 +458,7 @@ export function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQu
     {body}
     <p key="live" className="fc-trail-sr" aria-live="polite">{s.msg}</p>
     {modal
-        ? <LogDecisionModal key="modal" ctx={ctx} target={modal.target} tenant={tenant || scoped || ''} repoOpts={facets.repoOpts} tenantOpts={facets.tenantOpts} onClose={() => s.setModal(null)} onAppended={onAppended} />
+        ? <LogDecisionModal key="modal" ctx={ctx} target={modal.target} workstream={workstream || scoped || ''} repoOpts={facets.repoOpts} workstreamOpts={facets.workstreamOpts} onClose={() => s.setModal(null)} onAppended={onAppended} />
         : null}
   </section>
 }

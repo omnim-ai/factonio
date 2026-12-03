@@ -103,14 +103,14 @@ function trailBadFlag(bad: readonly TrailDecision[]) {
     : null
 }
 
-function trailStripList(ds: readonly TrailDecision[], tenant: string | null | undefined, listId: string) {
+function trailStripList(ds: readonly TrailDecision[], workstream: string | null | undefined, listId: string) {
   const cap = 5
   return <ul key="list" className="fc-sb-trail-list" id={listId} aria-label="Decisions for this workstream, newest first">
     {[
         ...ds.slice(0, cap).map(d => <TrailItem key={d.id} d={d} />),
         <li key="more" className="fc-sb-trail-more">
           <span>{ds.length > cap ? `+${ds.length - cap} older` : 'Full ledger'}</span>
-          <button type="button" data-action="open-trail" onClick={() => host.navigate(`${ROUTE_PATH}?tenant=${encodeURIComponent(tenant || '')}`)}>
+          <button type="button" data-action="open-trail" onClick={() => host.navigate(`${ROUTE_PATH}?workstream=${encodeURIComponent(workstream || '')}`)}>
             {'Open in Decision Trail ›'}
           </button>
         </li>
@@ -118,15 +118,15 @@ function trailStripList(ds: readonly TrailDecision[], tenant: string | null | un
   </ul>
 }
 
-export function TrailStrip({ tenant, trail, open, onToggle }: { tenant: string | null | undefined; trail: SidebarTrail | null | undefined; open: boolean; onToggle: () => void }) {
+export function TrailStrip({ workstream, trail, open, onToggle }: { workstream: string | null | undefined; trail: SidebarTrail | null | undefined; open: boolean; onToggle: () => void }) {
   if (!trail) return null
   if (trail.status !== 'ready') return trailStripPlaceholder(trail)
-  const ds = trail.byTenant.get(tenant || '') || []
+  const ds = trail.byWorkstream.get(workstream || '') || []
   if (!ds.length) return null
-  const listId = `fc-sb-trail-${domSafe(tenant || '__ungrouped')}`
+  const listId = `fc-sb-trail-${domSafe(workstream || '__ungrouped')}`
   const bad = ds.filter(d => resultTone(d.result) === 'bad' && !d.is_superseded)
   const phases = trailPhaseSummary(ds)
-  return <div className="fc-sb-trail" data-tenant={tenant || ''}>
+  return <div className="fc-sb-trail" data-workstream={workstream || ''}>
     <button key="toggle" type="button" className="fc-sb-trail-toggle" data-action="toggle-trail" aria-expanded={ariaBool(open)} aria-controls={listId} onClick={onToggle}>
       <Icon name="chev" className="fc-sb-chev" />
       <Icon name="trail" />
@@ -134,7 +134,7 @@ export function TrailStrip({ tenant, trail, open, onToggle }: { tenant: string |
       <span className="fc-sb-trail-phases">{phases}</span>
       {trailBadFlag(bad)}
     </button>
-    {open ? trailStripList(ds, tenant, listId) : null}
+    {open ? trailStripList(ds, workstream, listId) : null}
   </div>
 }
 
