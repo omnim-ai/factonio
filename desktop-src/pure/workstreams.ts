@@ -754,7 +754,7 @@ function matchPhase(c: Card, f: string) {
   return p === normalizeWirePhase(f)
 }
 
-/** Workstream cards by workstream (`''` for ungrouped cards). */
+/** Cards keyed by workstream id (`''` for ungrouped cards). */
 type CardsByWorkstream = ReadonlyMap<string, LooseCard[]>
 
 /** GET /cards `workstreams` meta and /trail rows by workstream (both optional). */
