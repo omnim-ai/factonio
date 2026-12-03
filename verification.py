@@ -42,8 +42,11 @@ _PR_REF_RE = re.compile(r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]{0,17})(?
 _PR_URL_PATTERN = r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]{0,17})"
 # Structured `published_pr` / `pr_url` values must be exactly one PR URL (fullmatch).
 _PR_URL_RE = re.compile(_PR_URL_PATTERN)
-# Free text: a PR URL that starts a token, never one embedded in another URL's path or query string.
-_PR_URL_TEXT_RE = re.compile(r"(?<![/?=&A-Za-z0-9_.-])" + _PR_URL_PATTERN + r"(?![0-9])")
+# Free text is scanned token by token: a whitespace-delimited token, or a markdown link `[label](target)` that
+# starts one. Only a token / link target that, once its outer wrappers are stripped, is exactly one PR URL counts,
+# so a PR URL embedded in another URL's path or query string never does.
+_TEXT_TOKEN_RE = re.compile(r"(?<!\S)[(<{\"'`*_~]*\[[^\]\n]*\]\(([^\s()]+)\)|\S+")
+_TOKEN_WRAPPERS = "()<>[]{}\"'`*_~.,;:!?"
 
 # Panel identity (id, rigor, vendor) is parsed independently of the free-form display `model=` label,
 # so no label content can make a lane vanish from aggregation.
@@ -72,6 +75,10 @@ _REPO_LINE_RE = re.compile(r"^- Repository: `([^`\n]+)`", re.MULTILINE)
 _UNIT_STAMP_RE = re.compile(r"^- Unit: `([^`\n]*)`[ \t\r]*$", re.MULTILINE)
 _UNIT_BARE_RE = re.compile(r"^- Unit: ([^\s`]+)[ \t\r]*$", re.MULTILINE)
 _SECTION_HEADING_RE = re.compile(r"^## ", re.MULTILINE)
+# Free-text sections a card body may carry; a body that opens with one has no trusted header at all.
+_UNTRUSTED_HEADING_RE = re.compile(
+    r"##[ \t]+(?:Request|Unit|Brief|Description|Problem|Instructions|Prior Institutional Memory)", re.IGNORECASE
+)
 # Evidence keys naming a spawned Code Check / Behavior Check card: canonical first, then legacy.
 _CODE_TASK_KEYS: tuple[str, ...] = ("verify_code_task_id", "verify_diff_task_id")
 _BEHAVIOR_TASK_KEYS: tuple[str, ...] = ("verify_behavior_task_id", "verify_blackbox_task_id")
@@ -155,9 +162,10 @@ def _trusted_header(body: Any) -> str:
     """The orchestrator-written card header: everything before the first ``## `` section after the leading one.
 
     Card stamps live in this header; free text (``## Request``, ``## Unit``, ``## Brief``, ...) follows it, so
-    stamp parsers read only the header and untrusted prose can never forge a stamp. Non-strings read as ``""``.
+    stamp parsers read only the header and untrusted prose can never forge a stamp. A body that opens with
+    such a free-text heading has no header, and non-strings read as ``""`` too.
     """
-    if not isinstance(body, str):
+    if not isinstance(body, str) or _UNTRUSTED_HEADING_RE.match(body):
         return ""
     cut = next((m.start() for m in _SECTION_HEADING_RE.finditer(body) if m.start() > 0), len(body))
     return body[:cut]
@@ -925,9 +933,10 @@ def extract_pr_ref(task: dict[str, Any], runs: list[dict[str, Any]]) -> Optional
 
 def pr_ref_from_text(task: dict[str, Any]) -> Optional[dict[str, Any]]:
     blob = f"{task.get('title') or ''}\n{task.get('body') or ''}\n{task.get('result') or ''}"
-    m_url = _PR_URL_TEXT_RE.search(blob)
-    if m_url:
-        return {"repo": m_url.group(1), "number": int(m_url.group(2)), "url": m_url.group(0)}
+    for tok in _TEXT_TOKEN_RE.finditer(blob):
+        m_url = _PR_URL_RE.fullmatch((tok.group(1) or tok.group(0)).strip(_TOKEN_WRAPPERS))
+        if m_url:
+            return {"repo": m_url.group(1), "number": int(m_url.group(2)), "url": m_url.group(0)}
     m_ref = _PR_REF_RE.search(blob)
     if m_ref:
         return {

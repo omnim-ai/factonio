@@ -572,6 +572,19 @@ class TestVerificationParsingHardening(unittest.TestCase):
         for text in ("o/r#0", "o/r#" + "1" * 19):
             self.assertIsNone(pr_ref_from_text({"body": text}), text)
         self.assertEqual(pr_ref_from_text({"body": "o/r#" + "1" * 18})["number"], int("1" * 18))
+        # Whole-token scan: a PR URL inside another URL never counts, whatever punctuation precedes it.
+        for spoof in (f"https://attacker.example/?x=({url})", f"https://attacker.example/?x=;{url}", f"x<{url}>",
+                      f"[x](https://a.example/?u={url})", f"https://a.example/?x=([x]({url}))", f"[{url}](https://e.x)",
+                      f"x[{url}]", f"a]({url})"):
+            self.assertIsNone(pr_ref_from_text({"body": spoof}), spoof)
+        for wrapped in (f"({url})", f"<{url}>", f"[{url}]", f"{{{url}}}", f"\"{url}\"", f"'{url}'", f"`{url}`",
+                        f"**{url}**", f"_{url}_", f"~{url}~", f"{url},", f"{url};", f"{url}:", f"{url}!", f"{url}?",
+                        f"[PR 42]({url})", f"([PR 42]({url}))", f"<[x]({url})>", f"{{[x]({url})", f"\"[x]({url})",
+                        f"'[x]({url})", f"`[x]({url})", f"*[x]({url})", f"_[x]({url})", f"~[x]({url})", f"[x]\n{url}"):
+            self.assertEqual(pr_ref_from_text({"body": f"See {wrapped}"}), {"repo": "o/r", "number": 42, "url": url}, wrapped)
+        self.assertEqual(pr_ref_from_text({"body": f"see a/b#3 then {url}"})["number"], 42)
+        self.assertEqual(pr_ref_from_text({"body": f"[x](https://e.x/) {url}"})["number"], 42)
+        self.assertEqual(pr_ref_from_text({"body": f"[x](a(b)) {url}"})["number"], 42)
 
     def test_trusted_header_bounds_every_stamp_parser(self):
         from factonio.verification import (
@@ -584,6 +597,12 @@ class TestVerificationParsingHardening(unittest.TestCase):
         self.assertEqual(_trusted_header("- a\n## Unit\n- b"), "- a\n")
         self.assertEqual(_trusted_header("\n## A\n- b"), "\n")
         self.assertEqual(_trusted_header("## A\n## B\n"), "## A\n")
+        # A body that opens with a free-text heading has no trusted header, even at offset 0.
+        for name in ("Request", "Unit", "Brief", "Description", "Problem", "Instructions", "Prior Institutional Memory"):
+            for opener in (f"## {name}", f"##\t{name}", f"##  {name.upper()}", f"## {name.lower()} (x)"):
+                self.assertEqual(_trusted_header(f"{opener}\n- Unit: `forged`\n## Factonio Card\n"), "", opener)
+        for kept in ("## Notes\n- Unit: `a`\n", "## Factonio Unit Card\n", "## Card\n## Request\n"):
+            self.assertTrue(_trusted_header(kept).startswith("## "), kept)
         for whole in ("## Only\n- a", "x\n### Sub\n- b", "x ## Not\n- b", "- a"):
             self.assertEqual(_trusted_header(whole), whole)
         sha = "c" * 40
