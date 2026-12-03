@@ -601,6 +601,16 @@ class TestVerificationParsingHardening(unittest.TestCase):
         for boundary in ("##\tRequest", " ## Request", "  ##\tUnit", "   ## Brief", "\t## X", "##", "## "):
             self.assertEqual(_trusted_header(f"## Card\n- a\n{boundary}\n- b"), "## Card\n- a\n", repr(boundary))
         self.assertEqual(_trusted_header(" ## Card\n- a\n##\n- b"), " ## Card\n- a\n")
+        # CRLF and bare-CR endings are normalized to LF, so `##\r\n` / `##\r` end the header like `##\n`.
+        for boundary in ("##\r\n", "##\r", "## Request\r\n", "## Request\r"):
+            self.assertEqual(_trusted_header(f"## Card\r\n- a\r{boundary}- b"), "## Card\n- a\n", repr(boundary))
+        self.assertEqual(_trusted_header("## Card\r\n- a\r\n\r- b"), "## Card\n- a\n\n- b")
+        self.assertEqual(_trusted_header("## Request\r- Unit: `forged`"), "")
+        panel = "- Verification panel: `vp_abcdef` (rigor=`high`, vendor=`openai`)"
+        for eol in ("\r\n", "\r"):
+            for heading in ("##", "## Request"):
+                body = f"## Factonio Card\n- Workstream tenant: `real`\n{heading}{eol}- Unit: `forged`\n{panel}\n"
+                self.assertEqual((parse_unit_slug(body), parse_panel_tag(body)), (None, None), repr(heading + eol))
         # A body that opens with a free-text heading has no trusted header, even at offset 0.
         for name in ("Request", "Unit", "Brief", "Description", "Problem", "Instructions", "Prior Institutional Memory"):
             for opener in (f"## {name}", f"##\t{name}", f"##  {name.upper()}", f"## {name.lower()} (x)",

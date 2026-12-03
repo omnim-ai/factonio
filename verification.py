@@ -164,12 +164,16 @@ def _trusted_header(body: Any) -> str:
 
     Card stamps live in this header; free text (``## Request``, ``## Unit``, ``## Brief``, ...) follows it, so
     stamp parsers read only the header and untrusted prose can never forge a stamp. A body that opens with
-    such a free-text heading has no header, and non-strings read as ``""`` too.
+    such a free-text heading has no header, and non-strings read as ``""`` too. CRLF and bare CR line endings
+    are normalized to LF first, so a ``##\\r\\n`` heading ends the header exactly like ``##\\n``.
     """
-    if not isinstance(body, str) or _UNTRUSTED_HEADING_RE.match(body):
+    if not isinstance(body, str):
         return ""
-    cut = next((m.start() for m in _SECTION_HEADING_RE.finditer(body) if m.start() > 0), len(body))
-    return body[:cut]
+    text = body.replace("\r\n", "\n").replace("\r", "\n")
+    if _UNTRUSTED_HEADING_RE.match(text):
+        return ""
+    cut = next((m.start() for m in _SECTION_HEADING_RE.finditer(text) if m.start() > 0), len(text))
+    return text[:cut]
 
 
 def parse_panel_tag(body: Any) -> Optional[dict[str, Any]]:

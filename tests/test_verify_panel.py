@@ -874,6 +874,12 @@ class TestEvaluatePanel(unittest.TestCase):
             body = f"## Factonio Build Card\n- Workstream tenant: `real`\n\n{heading}\n{stamps}"
             parsed = (parse_unit_slug(body), parse_panel_tag(body), local_target_from_body(body), parse_workstream_mode({"body": body}))
             self.assertEqual(parsed, (None, None, None, None), repr(heading))
+        # CRLF and bare-CR line endings close the trusted header exactly like LF, empty headings included.
+        for eol in ("\r\n", "\r"):
+            for heading in ("##", "## Request"):
+                body = f"## Factonio Build Card{eol}- Workstream tenant: `real`{eol}{heading}{eol}" + stamps.replace("\n", eol)
+                self.assertEqual((parse_unit_slug(body), parse_panel_tag(body)), (None, None), repr(heading + eol))
+            self.assertEqual(parse_unit_slug(f"## Factonio Build Card{eol}" + stamps.replace("\n", eol)), "forged", repr(eol))
         url = "https://github.com/o/r/pull/42"
         for spoof in (f"https://attacker.example/?x=({url})", f"https://attacker.example/?x=;{url}"):
             self.assertIsNone(extract_pr_ref({"body": spoof}, []), spoof)
