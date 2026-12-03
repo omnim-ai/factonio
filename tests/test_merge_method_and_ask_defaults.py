@@ -626,6 +626,95 @@ class TestMergePrHardening(unittest.TestCase):
         card("code", "pass", "t_11111111", 2000000001)  # a strictly newer passing re-run decides
         self.assertTrue(self._merge(tenant="t-m")[0]["merged"])
 
+    def test_a_newer_archived_or_cancelled_legacy_check_is_never_hidden_by_an_older_pass(self):
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+        from tests._repo_fixtures import _complete
+
+        _complete(_verify_card("code"), "pass")
+        _complete(_verify_card("behavior"), "pass")
+        newer = _verify_card("code")
+        with connect_closing() as conn:
+            conn.execute("UPDATE tasks SET created_at = created_at + 10 WHERE id = ?", (newer,))
+            conn.commit()
+            self.assertTrue(kb.archive_task(conn, newer))
+        res, gh = self._merge(tenant="t-m")
+        self._refused(res, gh, f"Verify card {newer} is archived")
+        self.assertEqual(res["check"], "verify_state")
+
+    def test_a_corrupt_kanban_db_refuses_while_an_empty_board_is_no_state(self):
+        board = Path(os.environ["HERMES_KANBAN_DB"])
+        board.write_bytes(b"definitely not sqlite" * 64)
+        res, gh = self._merge(tenant="t-m")
+        self._refused(res, gh, "could not be read")
+        self.assertEqual(res["check"], "verify_state")
+        board.unlink()
+        import sqlite3
+
+        with contextlib.closing(sqlite3.connect(board)) as conn:
+            conn.execute("CREATE TABLE other (x)")
+        self.assertTrue(self._merge(tenant="t-m")[0]["merged"], "a readable board without tasks is no state")
+
+    def _round_for(self, head: str) -> None:
+        from tests._repo_fixtures import _complete
+
+        code, behavior = _verify_card("code"), _verify_card("behavior")
+        _complete(code, "pass")
+        _complete(behavior, "pass")
+        _spawn_row(verify_code_task_id=code, verify_behavior_task_id=behavior, head_sha=head)
+
+    def test_an_active_round_binds_its_verdict_to_the_live_pr_head(self):
+        from factonio.repos import publish_merge
+
+        self._round_for(SHA.upper())
+        self.assertTrue(self._merge(tenant="t-m")[0]["merged"], "verified head == live head")
+        self._round_for("b" * 40)
+        for allow in (False, True):  # a different patch, or no checkout able to prove continuity
+            with self.subTest(allow=allow):
+                res, gh = self._merge(tenant="t-m", allow_patch_continuity=allow)
+                self._refused(res, gh, f"recorded for head {'b' * 40} but the live PR head is {SHA}")
+                self.assertEqual(res["check"], "verify_state")
+        for continuous, merged in ((True, True), (False, False)):
+            proof = {"ok": True, "continuous": continuous, "reason": "patch-id mismatch"}
+            with self.subTest(continuous=continuous), \
+                    mock.patch.object(publish_merge, "verify_patch_continuity", return_value=proof) as prove:
+                res, _ = self._merge(tenant="t-m", allow_patch_continuity=True)
+                self.assertEqual(res["merged"], merged, res)
+                self.assertEqual(prove.call_args.args[1:], ("b" * 40, SHA))
+                self.assertEqual(prove.call_args.kwargs, {"base_ref": "origin/main"})
+
+    def test_legacy_cards_bind_a_recorded_head_and_unstamped_cards_still_pass(self):
+        from tests._repo_fixtures import _complete
+
+        code = _verify_card("code", panel=f"- Expected HEAD SHA: `{'b' * 40}`\n")
+        _complete(code, "pass")
+        _complete(_verify_card("behavior"), "pass")
+        res, gh = self._merge(tenant="t-m")
+        self._refused(res, gh, f"Verify card {code}: the verdict was recorded for head {'b' * 40}")
+        order = {code: 1.0}
+        newest_first = mock.patch("factonio.repos.publish_merge._created_at",
+                                  side_effect=lambda t: order.get(str(t.get("id")), 0.0))
+        rerun = _verify_card("code")
+        _complete(rerun, "pass", head_sha="c" * 40)  # a head recorded only in the run metadata binds too
+        order[rerun] = 2.0
+        with newest_first:
+            self._refused(*self._merge(tenant="t-m"), f"Verify card {rerun}: the verdict was recorded for head")
+        fresh = _verify_card("code")
+        _complete(fresh, "pass")
+        order[fresh] = 3.0
+        with newest_first:
+            self.assertTrue(self._merge(tenant="t-m")[0]["merged"], "an unstamped newest pass still merges")
+
+    def test_a_pinned_merge_refuses_a_missing_pr_head_without_local_formal_hooks(self):
+        from tests._repo_fixtures import _git_env, _make_origin
+
+        (self.home / "git").mkdir()
+        with _git_env():
+            _, local, _seed = _make_origin(self.home / "git")
+            _set_repo_field("acme-sample", path=str(local))  # a real checkout whose HEAD has no formal hooks
+            res, gh = self._merge(tenant="t-m")
+        self._refused(res, gh, "required formal_spec hooks cannot be verified at PR head")
+
     def test_the_active_panel_row_alone_supplies_the_roster(self):
         from factonio import trail
         from factonio.repos.publish_merge import verify_state_refusal
