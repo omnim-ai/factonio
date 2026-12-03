@@ -226,6 +226,9 @@ jobs:
           # the checkout ($RUNNER_TEMP/factonio-formal); the required `panel-consensus-formal` hook replays it.
           mkdir -p "$FORMAL_DIR"
           python3 tools/formal_trace_check.py --emit-panel-trace "$FORMAL_DIR/panel_trace.jsonl" --json
+          # Owner approval of the exact .factonio/ command digest (isolated HERMES_HOME), required before any
+          # Doctor command, hook or CQS command runs.
+          HERMES_HOME="$d" HERMES_KANBAN_DB="$d/kanban.db" hermes factonio harness approve . --json
           # Hooks run concurrently (--parallel-hooks); the required `mutation-core` hook mutates the pure-core
           # functions changed since $BASE (FACTONIO_BASE_REF). Coverage-backed CRAP runs in `code-health` below.
           FACTONIO_FORMAL_TRACE_JSONL="$FORMAL_DIR/panel_trace.jsonl" HERMES_HOME="$d" HERMES_KANBAN_DB="$d/kanban.db" \

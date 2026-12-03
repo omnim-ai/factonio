@@ -1334,6 +1334,14 @@ class TestNestedClosingReferences(unittest.TestCase):
                         self.assertEqual(got, [(self.PR, "closing_keyword")] if linked else [])
                         self.assertEqual(item["disposition"] == "verify_existing_fix", linked)
 
+    def test_qualified_references_must_normalize_onto_the_repository(self):
+        from factonio.issues import _same_repo
+
+        self.assertTrue(_same_repo(None, "acme/sample") and _same_repo("ACME/Sample", "acme/sample"))
+        self.assertTrue(_same_repo("https://github.com/acme/sample", "acme/sample"))
+        for ref in ("acme/sample\n", "../sample", "-acme/sample", "acme/..", "acme/sample/x", "other/sample"):
+            self.assertFalse(_same_repo(ref, "acme/sample"), ref)
+
 
 _MALFORMED_PR_NODES = (None, 1, "invalid", {"title": "missing number"}, {"number": True}, {"number": 0},
                        {"number": "9"}, {"number": 9, "title": 5}, {"number": 9, "body": ["x"]})

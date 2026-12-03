@@ -614,12 +614,15 @@ def _hook_reasons(required_hooks: Sequence[Mapping[str, Any]],
 
 
 def _mechanical_checks_reasons(mechanical_checks_result: Optional[Mapping[str, Any]]) -> list[str]:
+    """Mechanical Checks earn the fast path only when EVERY canonical `MECHANICAL_CHECKS_FLAGS` flag is present and
+    exactly ``True`` (a missing flag fails closed, listed as failed) and no other sub-check failed."""
     if not isinstance(mechanical_checks_result, Mapping):
         return ["Mechanical Checks have not run"]
     if mechanical_checks_result.get("ran") is not True or mechanical_checks_result.get("ok") is not True:
         return ["Mechanical Checks did not run cleanly"]
     failing = sorted({*mechanical_check_failed_flags(mechanical_checks_result),
-                      *(str(k) for k, v in mechanical_checks_result.items() if v is False or v is None)})
+                      *(str(k) for k, v in mechanical_checks_result.items() if v is False or v is None),
+                      *(k for k in MECHANICAL_CHECKS_FLAGS if mechanical_checks_result.get(k) is not True)})
     return [f"Mechanical Checks sub-check(s) failed: {', '.join(failing)}"] if failing else []
 
 

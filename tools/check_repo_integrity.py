@@ -4,7 +4,7 @@
 Validates:
 - plugin.yaml manifest structure, required keys, and declared skills/tools
 - plugin.yaml `provides_hooks` in exact parity with the hooks `__init__.py` registers
-- dashboard/manifest.json structure
+- dashboard/manifest.json structure and version parity with plugin.yaml
 - All bundled skills/*/SKILL.md YAML frontmatter
 - Local Markdown links and image paths in README.md, GLOSSARY.md, CONTRIBUTING.md, SECURITY.md, THREAT_MODEL.md, AGENTS.md, and docs/*.md
 - Standalone reference templates (templates/*.py) exist and parse
@@ -105,6 +105,11 @@ def check_dashboard_manifest(errors: list[str]) -> None:
     for key in ("name", "version"):
         if not data.get(key):
             errors.append(f"dashboard/manifest.json missing required field: {key}")
+    plugin_yaml = REPO_ROOT / "plugin.yaml"
+    plugin = safe_load(plugin_yaml.read_text(encoding="utf-8")) if plugin_yaml.is_file() else None
+    plugin_version = plugin.get("version") if isinstance(plugin, dict) else None
+    if plugin_version and data.get("version") and str(data["version"]) != str(plugin_version):
+        errors.append(f"dashboard/manifest.json version {data['version']!r} != plugin.yaml version {plugin_version!r}")
     api_path = REPO_ROOT / "dashboard" / "plugin_api.py"
     if not api_path.is_file():
         errors.append("Missing dashboard/plugin_api.py")

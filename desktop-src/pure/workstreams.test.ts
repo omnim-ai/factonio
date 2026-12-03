@@ -1060,7 +1060,7 @@ describe('edge cases pinned against mutation', () => {
     const v = C({ id: 'v', phase: 'verify-diff', status: 'done', verdict: 'pass', created_at: 1, parents: ['i'] })
     const i = C({ id: 'i', phase: 'implement', status: 'done', created_at: 2, pr: { repo: 'a/b', number: 7, url: 'https://u' } })
     const u = partitionWorkstreamUnits([v, i], null, {}, [], null).units[0] as Unit
-    expect([u.key, u.number, u.repo, u.url]).toEqual(['pr:a/b#7', 7, 'a/b', 'https://u'])
+    expect([u.key, u.number, u.repo, u.url]).toEqual(['pr:a/b#7', 7, 'a/b', 'https://u/'])
     const pv = C({ id: 'pv', phase: 'verify-diff', status: 'done', verdict: 'pass', created_at: 3, parents: ['i'], panel_id: 'P' })
     const held = partitionWorkstreamUnits([i, pv], null, {}, [], [panel('P', 'inconclusive'), panel('Q', 'reject')]).units[0] as Unit
     expect(held.panelHold).toBe('inconclusive')

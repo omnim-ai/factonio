@@ -503,7 +503,7 @@ def _eligible_fast_path(**over: Any) -> dict[str, Any]:
             "pure_core_globs": ["*.py", "**"], "required_hooks": [{"name": "a", "kind": "architecture"},
                                                                   {"name": "p", "kind": "property_test"}],
             "hook_results": [{"name": "a", "ok": True}, {"name": "p", "ok": True}],
-            "mechanical_checks_result": {"ran": True, "ok": True}, "holdout_scenarios": [],
+            "mechanical_checks_result": dict.fromkeys(formal.MECHANICAL_CHECKS_FLAGS, True), "holdout_scenarios": [],
             "has_ui": False, "formal_specs_in_sync": True, **over}
 
 
@@ -567,6 +567,16 @@ class TestFormalVerificationProperties(unittest.TestCase):
         res = formal.evaluate_verification_fast_path(**_eligible_fast_path(holdout_scenarios=inventory))
         self.assertEqual((res["diff_mode"], res["exploratory_checks_required"]), ("fast_path", True))
         self.assertTrue(res["blackbox_escalation_reasons"])
+
+    @BOUNDED
+    @given(missing=st.sets(st.sampled_from(formal.MECHANICAL_CHECKS_FLAGS[2:]), min_size=1),
+           bad=st.sampled_from([None, False, 1, "true"]))
+    def test_a_missing_or_non_true_canonical_mechanical_checks_flag_never_earns_the_fast_path(
+            self, missing: set[str], bad: Any) -> None:
+        full = dict.fromkeys(formal.MECHANICAL_CHECKS_FLAGS, True)
+        for checks in ({k: v for k, v in full.items() if k not in missing}, {**full, **dict.fromkeys(missing, bad)}):
+            res = formal.evaluate_verification_fast_path(**_eligible_fast_path(mechanical_checks_result=checks))
+            self.assertEqual((res["diff_mode"], res["exploratory_checks_required"]), ("full", True))
 
     @BOUNDED
     @given(values=st.lists(st.text(alphabet="abcdef", max_size=4), max_size=6))
@@ -959,10 +969,13 @@ class TestGlossaryUnitRetryProperties(unittest.TestCase):
     @BOUNDED
     @given(slug=UNIT_SLUG, pad=st.sampled_from(["", " ", "  "]), upper=st.booleans())
     def test_unit_slug_round_trips_through_validator_and_stamp(self, slug: str, pad: str, upper: bool) -> None:
-        raw = pad + (slug.upper() if upper else slug) + pad
+        raw = slug.upper() if upper else slug
         self.assertEqual(validators.validate_unit_slug(raw), slug)
         self.assertEqual(validators.validate_unit_slug(validators.validate_unit_slug(raw)), slug)
-        self.assertEqual(verification.parse_unit_slug(f"# Card\n- Unit: `{raw.strip()}`\nbody"), slug)
+        self.assertEqual(verification.parse_unit_slug(f"# Card\n- Unit: `{raw}`\nbody"), slug)
+        if pad:
+            with self.assertRaises(ValueError):
+                validators.validate_unit_slug(pad + raw + pad)
 
     @BOUNDED
     @given(text=st.text(max_size=20))
@@ -973,7 +986,7 @@ class TestGlossaryUnitRetryProperties(unittest.TestCase):
             return
         self.assertRegex(slug, validators.UNIT_SLUG_RE)
         self.assertFalse(vocabulary.contains_holdout_reference(slug))
-        self.assertEqual(slug, text.strip().lower())
+        self.assertEqual(slug, text.lower())
 
     @BOUNDED
     @given(phase=PHASE_SPELLINGS)

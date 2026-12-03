@@ -11,7 +11,8 @@ base ref, classifies drift (`doc_drift` / `harness_gap` / `product_regression`),
 
 This package is the public facade over `schema` and `markdown` (pure core: constants, validation, glob
 matching, playbook rendering / parsing), `runtime` (git / filesystem / subprocess primitives), `detect`, `cqs`,
-`loosening`, `check`, `mechanical_checks`, `mechanical_verify`, `prove` and `audit`. It is also the single home of every patchable seam: the
+`loosening`, `check`, `mechanical_checks`, `mechanical_verify`, `prove`, `audit` and `approval` (owner approval of the
+auto-executed `.factonio/` commands, pinned by a SHA-256 digest). It is also the single home of every patchable seam: the
 submodules look `_git_ro`, `_run_command`, `_run_doctor`, `_toolchain_prober`, `_phases_for`,
 `_ARCHITECTURE_TEMPLATE`, `_MAX_LIVE_SCAN`, `run_git`, `shutil` and `subprocess` up here at
 call time (`runtime.facade()`), so `mock.patch("factonio.harness.<name>")` reaches them.
@@ -102,7 +103,21 @@ from .audit import (
     audit_harness as audit_harness,
     classify_harness_drift as classify_harness_drift,
 )
+from .approval import (
+    HarnessApprovalError as HarnessApprovalError,
+    approve_harness as approve_harness,
+    compute_harness_command_digest as compute_harness_command_digest,
+    enforce_harness_approval as enforce_harness_approval,
+    evaluate_approval_match as evaluate_approval_match,
+    extract_harness_commands as extract_harness_commands,
+    get_harness_approval_status as get_harness_approval_status,
+    read_harness_at_ref as read_harness_at_ref,
+    require_harness_approved as require_harness_approved,
+    resolve_approval_key as resolve_approval_key,
+)
 from .runtime import (
+    SUBPROCESS_ENV_ALLOWLIST as SUBPROCESS_ENV_ALLOWLIST,
+    minimal_subprocess_env as minimal_subprocess_env,
     run_git as run_git,
 )
 

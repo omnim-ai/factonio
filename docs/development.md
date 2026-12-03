@@ -8,7 +8,7 @@ This guide covers Repository layout, local development against Hermes Agent, run
 __init__.py                  Plugin entrypoint: registers aux models, skills, tools, CLI, watchdog, blueprint
 plugin.yaml                  Hermes plugin manifest (v2) and config_schema
 agent_tools.py               17 agent-callable tools (`factonio_*`) as a declarative `ToolSpec` registry (`TOOL_SPECS`), including `factonio_log_decision`, `factonio_bootstrap_verify`, `factonio_restack_pr`, `factonio_evaluate_panel` and `factonio_spawn_arena` / `factonio_evaluate_arena`
-commands.py                  CLI subcommands as a declarative `CommandSpec` registry (`COMMAND_SPECS`: `hermes factonio init|add|update|remove|list|models|start|status|panel|pr-gate|restack|publish-pr|worktrees|trail|metrics|harness|issues|eval|doctor|arena`)
+commands.py                  CLI subcommands as a declarative `CommandSpec` registry (`COMMAND_SPECS`: `hermes factonio init|add|update|remove|list|models|start|status|panel|pr-gate|restack|publish-pr|merge-pr|worktrees|trail|metrics|harness|issues|eval|doctor|arena`)
 vocabulary.py                Layer 0 canonical vocabularies (canonical + legacy phase aliases) + Holdout barrier / Gate Loosening text helpers (stdlib only)
 validators.py                Layer 0 validators: single `FULL_SHA_RE`, Repository/tenant/branch/PR checks, `normalize_repo`, `make_tenant`
 git_cli.py                   Layer 0 `git` / `gh` subprocess seam (`run_git`, `run_git_ro`, `run_gh`, injectable runner)
@@ -38,6 +38,7 @@ harness/                     Repository-local `.factonio/` Harness (facade `__in
   check.py                   `harness check`
   mechanical_checks.py       Mechanical Checks runner (Repository checks; hidden scenarios only listed)
   prove.py                   `init` / `--prove`, `prove-red`, probe sensitivity, `verify-trace`
+  approval.py                Owner approval: canonical SHA-256 command digest, locked `harness_approvals.json`, fail-closed guards
   audit.py                   Read-only drift audit and drift classification
 repos/                       GitHub Repository operations; `__init__.py` is the public facade and patch-seam owner
   registry.py                Repository registration, validation, `gh` inspection, registry CRUD, `max_retries` / `max_fix_rounds` alias reconciliation
@@ -115,6 +116,7 @@ tests/                       29 `test_*.py` modules (992 tests), all inside `iso
   test_summary_triggers.py   Opt-in summary enqueue triggers, Kanban summary hooks + hook parity, Watchdog alert rewriting
   test_worktree_audit.py     Real-git worktree safety buckets, --prune-safe, `worktrees` CLI
   test_verify_harness.py     Real-git `.factonio/` harness detection, init/check/hooks, read-only drift audit, CLI/tool/blueprint, Behavior Check Harness + Build Card contract injection, `harness/` facade parity and call-time seams, fast read-only dogfood check of the committed Harness (hooks run in CI)
+  test_harness_approval.py   Owner approval of `.factonio/` commands: command digest, approvals store, `--ref` / revoke, fail-closed enforcement at every execution entrypoint
   test_harness_gates_and_baselines.py  Gate loosening, schema v1 -> v2 migration, `formal_spec` drift and commit checks, CQS, `prove-red` / `mutation_proof` / `prove`, `visual_diff` byte-identical + `max_diff` contract, frozen baselines and symlink safety
   test_mechanical_verify_gate.py  Mechanical Verification: CI pre-gate matrix, receipt build/validate, earned fast path, fail-closed Mechanical Checks, `gate_verify_on_ci`, Decision Trail receipts/audit, end-to-end gate on real git worktrees (spawn gating, stacked bases, Unit-scoped Holdouts, CLI/tool)
   test_stacked_prs.py        Real-git stacked spawn/seeding, true-base gate & merge, `--onto` restack continuity, `restack` CLI/tool

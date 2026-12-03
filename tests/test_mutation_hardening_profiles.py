@@ -588,5 +588,76 @@ class TestHarnessSchemaTier2LanguagesHardening(unittest.TestCase):
         self.assertTrue(set(hs.LANG_BY_EXT) <= hs.SOURCE_EXTS)
 
 
+
+class TestHarnessSchemaGlobHardening(unittest.TestCase):
+    """`glob_tokens` / `glob_to_regex` / `glob_matches`: collapsed star runs, newline-safe and never exponential."""
+
+    def test_star_runs_collapse_to_one_equivalent_token(self) -> None:
+        cases = {"***": ("**",), "****/": ("**",), "**/**/a": ("**/", "a"), "**/**": ("**",), "a**/*": ("a", "**/", "*"),
+                 "**/*.p": ("**/", "*", ".", "p"), "*?*": ("*", "?", "*"), " ./d/ ": ("d", "/", "**"), "": (),
+                 "**/": ("**",), "?/": ("?", "/", "**"), "a/**/b/": ("a", "/", "**/", "b", "/", "**")}
+        for glob, tokens in cases.items():
+            self.assertEqual(hs.glob_tokens(glob), tokens, glob)
+        self.assertEqual(hs._merge_stars("*", "*"), "*")
+        self.assertEqual(hs._merge_stars("**/", "**/"), "**/")
+        for prev, tok in (("**/", "*"), ("*", "**/"), ("a", "*"), ("*", "a"), ("?", "*")):
+            self.assertIsNone(hs._merge_stars(prev, tok), (prev, tok))
+        for prev, tok in (("*", "**"), ("**", "*"), ("**", "**/"), ("**/", "**"), ("**", "**")):
+            self.assertEqual(hs._merge_stars(prev, tok), "**", (prev, tok))
+
+    def test_regex_is_dotall_and_capped(self) -> None:
+        rx = hs.glob_to_regex("src/*.py")
+        self.assertEqual(rx.flags & hs.re.DOTALL, hs.re.DOTALL)
+        self.assertTrue(rx.fullmatch("src/a\nb.py"))
+        self.assertEqual(hs.glob_to_regex("*a" * 8).pattern.count("[^/]*"), 8)
+        with self.assertRaisesRegex(ValueError, "more than 8 wildcards"):
+            hs.glob_to_regex("*a" * 9)
+        self.assertEqual(hs._star_count(("*", "a", "**", "?", "**/")), 3)
+
+    def test_newline_paths_match_consistently(self) -> None:
+        for glob, path in (("snap/*.png", "snap/a\n.png"), ("snap/**", "snap/x\n/y"), ("**/*.png", "a\nb/c.png"),
+                           ("*a*a*a*b", "\naa\nab"), ("a?b", "a\nb")):
+            self.assertTrue(hs.glob_matches(glob, path), (glob, path))
+            self.assertTrue(hs._nfa_glob_match(hs.glob_tokens(glob), path), (glob, path))
+        self.assertFalse(hs.glob_matches("a?b", "a/b"))
+
+    def test_nfa_agrees_with_the_regex_and_is_linear(self) -> None:
+        import itertools
+        import time
+
+        alphabet = ("a", "/", "*", "?", "**", "**/")
+        globs = ["".join(p) for n in range(4) for p in itertools.product(alphabet, repeat=n)]
+        paths = ["".join(p) for n in range(5) for p in itertools.product("a/\nb", repeat=n)]
+        for glob in globs:
+            tokens = hs.glob_tokens(glob)
+            rx = hs._tokens_regex(tokens)
+            for path in paths:
+                self.assertEqual(hs._nfa_glob_match(tokens, path), rx.fullmatch(path) is not None, (glob, path))
+        start = time.monotonic()
+        self.assertFalse(hs.glob_matches("*a" * 40 + "b", "a" * 4000))
+        self.assertTrue(hs.glob_matches("**/" * 30 + "*a" * 30, "x/" * 50 + "a" * 30))
+        self.assertLess(time.monotonic() - start, 10)
+
+    def test_nfa_states(self) -> None:
+        tokens = ("**/", "a")
+        self.assertEqual(hs._glob_closure(tokens, {0}), {0, 1})
+        self.assertEqual(hs._glob_closure(tokens, {~0}), {~0})
+        self.assertEqual(hs._glob_closure(("*", "**", "x"), {0}), {0, 1, 2})
+        self.assertEqual(hs._glob_step(tokens, {0, 1}, "b"), {~0})
+        self.assertEqual(hs._glob_step(tokens, {~0}, "/"), {~0, 1})
+        self.assertEqual(hs._glob_step(tokens, {1}, "a"), {2})
+        self.assertEqual(hs._glob_step(("*",), {0}, "/"), set())
+        self.assertEqual(hs._glob_step(("*",), {0, 1}, "x"), {0, 1})
+        self.assertEqual(hs._glob_step(("**",), {0}, "/"), {0, 1})
+        self.assertEqual(hs._glob_step(("?",), {0}, "/"), set())
+        self.assertEqual(hs._glob_step(("?", "a"), {0}, "x"), {1})
+        self.assertEqual(hs._glob_step(("*",), {0}, "*"), {0, 1})
+        self.assertEqual(hs._glob_step(("a",), {0}, "*"), set())
+        self.assertFalse(hs._nfa_glob_match(("a",), ""))
+        self.assertTrue(hs._nfa_glob_match((), ""))
+        self.assertFalse(hs._nfa_glob_match((), "a"))
+        self.assertTrue(hs.glob_matches("*a*b*c", "xaybzc"))  # 3 star runs: the linear path
+        self.assertFalse(hs.glob_matches("*a*b*c", "xay/bzc"))
+
 if __name__ == "__main__":
     unittest.main()

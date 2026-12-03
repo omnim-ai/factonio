@@ -53,6 +53,28 @@ def _aux_config(home: Path, *, summary: bool) -> None:
     (home / "config.yaml").write_text(text, encoding="utf-8")
 
 
+class _FakeLlm:
+    """``ctx.llm`` stand-in: records ``complete`` calls, replies with ``reply`` (raised when an exception)."""
+
+    def __init__(self, reply: Any) -> None:
+        self.reply, self.calls = reply, []
+
+    def complete(self, *args: Any, **kwargs: Any) -> Any:
+        self.calls.append((args, kwargs))
+        if isinstance(self.reply, BaseException):
+            raise self.reply
+        return mock.Mock(text=self.reply)
+
+
+@contextlib.contextmanager
+def _bound_llm(llm: Any) -> Iterator[None]:
+    summaries.set_plugin_llm(llm)
+    try:
+        yield
+    finally:
+        summaries.set_plugin_llm(None)
+
+
 class TestSummaryModelSlot(unittest.TestCase):
     def test_aux_slot_is_registered_separately_from_watchdog(self):
         from factonio.config import AUX_TASK_SPECS
@@ -644,14 +666,34 @@ class TestSummaryWorker(_WaitsForIdleSlots):
                 thread.join(10)
             self.assertEqual(len(fake.calls), 1)
 
-    def test_call_summary_llm_uses_the_factonio_summary_task(self):
-        with mock.patch("agent.auxiliary_client.call_llm", return_value="resp") as call, \
-                mock.patch("agent.auxiliary_client.extract_content_or_reasoning", return_value=NAME_OK):
-            text = summaries.call_summary_llm(MODEL, [{"role": "user", "content": "x"}], 15.0)
-        self.assertEqual(text, NAME_OK)
-        kwargs = call.call_args.kwargs
-        self.assertEqual(kwargs["task"], "factonio_summary")
-        self.assertEqual((kwargs["provider"], kwargs["model"], kwargs["timeout"]), ("openrouter", "cheap-1", 15.0))
+    def test_call_summary_llm_routes_through_ctx_llm_with_repo_only_overrides(self):
+        llm = _FakeLlm(NAME_OK)
+        messages = [{"role": "user", "content": "x"}]
+        with _bound_llm(llm):
+            self.assertEqual(summaries.call_summary_llm(MODEL, messages, 15.0), NAME_OK)
+            repo = {**MODEL, "source": "repo:acme.models.summary"}
+            self.assertEqual(summaries.call_summary_llm(repo, messages, 9.0), NAME_OK)
+        (aux_args, aux_kw), (_repo_args, repo_kw) = llm.calls
+        self.assertEqual(aux_args, (messages,))
+        self.assertEqual(aux_kw, {"task": "factonio_summary", "max_tokens": 300, "timeout": 15.0,
+                                  "purpose": "factonio_summary"})
+        self.assertEqual((repo_kw["provider"], repo_kw["model"], repo_kw["timeout"]), ("openrouter", "cheap-1", 9.0))
+
+    def test_missing_ctx_llm_defers_without_an_attempt_and_trust_errors_retry(self):
+        from agent.plugin_llm import PluginLlmTrustError
+
+        with isolated_hermes_home() as home, _enabled():
+            summaries.enqueue_summary("card_name", "t_1", {"title": "a"}, now=0.0)
+            with _bound_llm(None):
+                self.assertEqual(summaries.drain_pending_once(now=1.0)["deferred"], 1)
+                self.assertIsNone(summaries.summarize_watchdog_alert_sync("t_9", ALERT_FIELDS))
+            self.assertEqual((_rows(home)[0]["status"], _rows(home)[0]["attempts"]), ("pending", 0))
+            denied = _FakeLlm(PluginLlmTrustError("override denied"))
+            with _bound_llm(denied):
+                self.assertEqual(summaries.drain_pending_once(now=2.0)["pending"], 1)
+                self.assertIsNone(summaries.summarize_watchdog_alert_sync("t_9", ALERT_FIELDS))
+            self.assertEqual(_rows(home)[0]["attempts"], 1)
+            self.assertEqual(len(denied.calls), 2)
 
 
 class TestWatchdogAlertSync(_WaitsForIdleSlots):

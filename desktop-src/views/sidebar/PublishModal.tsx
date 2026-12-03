@@ -7,6 +7,7 @@ import { host, useQueryClient, useRef, useState } from '../../api/runtime'
 import { Banner } from '../../components/Banner'
 import { ConfirmModal } from '../../components/ConfirmModal'
 import { Icon } from '../../components/Icons'
+import { safeHttpsUrl } from '../../pure/barrier'
 import { shortSha } from '../../pure/formatters'
 import { splitVerificationBadges } from '../../pure/labels'
 import { PUBLISH_ERROR_TITLES, errorDetailObject, publishDefaults, publishDrift, publishErrorText, publishRequestBody } from '../../pure/publish'
@@ -63,7 +64,7 @@ function publishFacts(target: PublishTarget, verification: PublishVerification, 
   ]
 }
 
-const publishedPrUrl = (done: PublishPrResponse) => (typeof done.url === 'string' && /^https:\/\//i.test(done.url) ? done.url : null)
+const publishedPrUrl = (done: PublishPrResponse): string | null => safeHttpsUrl(done.url)
 
 function publishedModal(v: PublishFormView, done: PublishPrResponse, onClose: () => void) {
   const { ctx, target, form, sha, titleRef } = v

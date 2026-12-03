@@ -28,6 +28,7 @@ import importlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -100,6 +101,7 @@ FAST_PATH_SCENARIOS: tuple[tuple[str, tuple[tuple[str, dict[str, Any]], ...]], .
         ("set_holdouts", {"status": "none"}),
         ("set_mechanical_checks", {"status": "not_clean"}),
         ("set_mechanical_checks", {"status": "subflag_bad"}),
+        ("set_mechanical_checks", {"status": "subflag_bad", "case": "flag_missing"}),
         ("set_mechanical_checks", {"status": "passed"}),
         ("set_gate", {**_STANDARD_GATE, "level": "high"}),
         ("set_gate", {**_STANDARD_GATE, "level": "bogus"}),
@@ -135,11 +137,17 @@ FAST_PATH_FILES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "uncovered": (("orchestrator.py",), ("validators.py",)),
     "high_risk": ((".factonio/harness.json",), ("**",)),
 }
+# Model Mechanical Checks status (or a concrete `case` of it) -> the `mechanical_checks_result` input. `passed` carries
+# every canonical `MECHANICAL_CHECKS_FLAGS` flag; `flag_missing` is a `subflag_bad` subcase whose canonical `cqs_ok`
+# flag is absent.
+_MECHANICAL_CHECKS_PASSED: dict[str, bool] = {"ran": True, "ok": True, "harness_valid": True, "doctor_ok": True,
+                                              "hooks_ok": True, "cqs_ok": True, "formal_specs_in_sync": True}
 FAST_PATH_MECHANICAL_CHECKS: dict[str, Optional[dict[str, bool]]] = {
     "not_run": None,
     "not_clean": {"ran": True, "ok": False},
-    "subflag_bad": {"ran": True, "ok": True, "hooks_ok": False},
-    "passed": {"ran": True, "ok": True, "hooks_ok": True},
+    "subflag_bad": {**_MECHANICAL_CHECKS_PASSED, "hooks_ok": False},
+    "flag_missing": {k: v for k, v in _MECHANICAL_CHECKS_PASSED.items() if k != "cqs_ok"},
+    "passed": dict(_MECHANICAL_CHECKS_PASSED),
 }
 # Model holdout status -> the opaque hidden scenario inventory (None: never classified).
 FAST_PATH_HOLDOUTS: dict[str, Optional[tuple[dict[str, str], ...]]] = {
@@ -236,11 +244,19 @@ def _apply_fast_path_step(inputs: dict[str, Any], event: str, args: dict[str, An
     else:
         arg, key = _SCALAR_EVENTS[event]
         inputs[key] = args[arg]
+        if event == "set_mechanical_checks":
+            inputs["mechanical_checks_case"] = args.get("case", args[arg])
+
+
+def _model_args(args: dict[str, Any]) -> dict[str, Any]:
+    """A step's model action arguments (a concrete ``case`` only selects the implementation input)."""
+    return {k: v for k, v in args.items() if k != "case"}
 
 
 def _evaluate_fast_path(fv: types.ModuleType, inputs: dict[str, Any]) -> dict[str, Any]:
     changed, globs = FAST_PATH_FILES[inputs["file_scope"]]
-    mechanical_checks = FAST_PATH_MECHANICAL_CHECKS[inputs["mechanical_checks_status"]]
+    mechanical_checks = FAST_PATH_MECHANICAL_CHECKS[inputs.get("mechanical_checks_case",
+                                                                inputs["mechanical_checks_status"])]
     holdouts = FAST_PATH_HOLDOUTS[inputs["holdout_status"]]
     result: dict[str, Any] = fv.evaluate_verification_fast_path(
         enabled=inputs["gate_enabled"], rigor=inputs["rigor"], changed_files=list(changed),
@@ -274,7 +290,7 @@ def emit_fast_path_traces() -> str:
         records: list[_Record] = [("init", {}, _fast_path_state(inputs, _evaluate_fast_path(fv, inputs)))]
         for event, args in steps:
             _apply_fast_path_step(inputs, event, args)
-            records.append((event, dict(args), _fast_path_state(inputs, _evaluate_fast_path(fv, inputs))))
+            records.append((event, _model_args(args), _fast_path_state(inputs, _evaluate_fast_path(fv, inputs))))
         lines += _trace_lines(trace_id, records)
     return "\n".join(lines) + "\n"
 
@@ -325,12 +341,59 @@ class UsageError(Exception):
     """Invalid arguments or config: exit 2."""
 
 
+def _repo_path(value: str, what: str) -> str:
+    """``value`` as a normalized path relative to the repository root (the working directory): no absolute path, no
+    empty / ``.`` / ``..`` segment, no backslash or control character (`UsageError` otherwise)."""
+    parts = value.split("/")
+    if (not value or value.startswith("/") or "\\" in value or any(ord(ch) < 32 for ch in value)
+            or any(part in ("", ".", "..") for part in parts)):
+        raise UsageError(f"{what} must be a normalized path inside the repository; got {value!r}")
+    return value
+
+
+def _read_in_repo(rel: str) -> str:
+    """Text of the regular file ``rel`` below the real working directory, opened component by component with
+    ``O_NOFOLLOW`` against its parent's descriptor (a symlinked ancestor or leaf, a FIFO or a directory is refused
+    with ``OSError``, so nothing outside the repository is ever read)."""
+    try:
+        return _read_nofollow(rel)
+    except OSError as exc:
+        raise OSError(f"{rel} is missing, unreadable, a symlink or not a regular file in the repository ({exc})") \
+            from exc
+
+
+def _read_nofollow(rel: str) -> str:
+    nofollow, names = getattr(os, "O_NOFOLLOW", 0), rel.split("/")
+    walk = (getattr(os, "O_PATH", 0) or os.O_RDONLY) | getattr(os, "O_DIRECTORY", 0) | nofollow
+    descriptors = [os.open(os.path.realpath(os.getcwd()), walk)]
+    try:
+        for name in names[:-1]:
+            descriptors.append(os.open(name, walk, dir_fd=descriptors[-1]))
+        leaf = os.open(names[-1], os.O_RDONLY | nofollow | getattr(os, "O_NONBLOCK", 0), dir_fd=descriptors[-1])
+    finally:
+        for fd in descriptors:
+            os.close(fd)
+    with open(leaf, "rb") as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise OSError(f"{rel} is not a regular file")
+        return fh.read().decode("utf-8")
+
+
+def _read_outside_trace(path: str) -> str:
+    """An operator-supplied (``$FACTONIO_*_TRACE_JSONL``) trace may live outside the checkout (CI writes it to the
+    runner temp dir), but must still be a regular non-symlink file."""
+    with open(os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)), "rb") as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise OSError(f"{path} is not a regular file")
+        return fh.read().decode("utf-8")
+
+
 def _resolve_config(args: argparse.Namespace, fv: types.ModuleType) -> dict[str, Any]:
     path = args.config or os.environ.get("FACTONIO_FORMAL_TRACE_CONFIG")
     if not path:
         raise UsageError("--config (or $FACTONIO_FORMAL_TRACE_CONFIG) is required")
     try:
-        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+        raw = json.loads(_read_in_repo(_repo_path(path, "--config")))
         overrides = {"spec_path": args.spec, "module": args.module, "invariants": args.invariant,
                      "max_samples": args.max_samples, "max_steps": args.max_steps, "seed": args.seed}
         if isinstance(raw, dict):
@@ -346,7 +409,7 @@ def _trace_source(args: argparse.Namespace) -> Optional[str]:
     if args.self_trace_fast_path:
         return os.environ.get("FACTONIO_FAST_PATH_TRACE_JSONL") or "<self-trace-fast-path>"
     if args.trace:
-        return args.trace
+        return _repo_path(args.trace, "--trace")
     env = os.environ.get("FACTONIO_FORMAL_TRACE_JSONL")
     if env:
         return env
@@ -388,13 +451,20 @@ class _Receipt:
 
 
 def _stage(config: dict[str, Any], tmp: str) -> str:
-    """Copy the spec's sibling `.qnt` files into ``tmp`` (imports resolve there); return the staged spec name."""
-    spec = Path(config["spec_path"])
-    if not spec.is_file():
-        raise UsageError(f"spec {config['spec_path']} does not exist")
-    for qnt in spec.parent.glob("*.qnt"):
-        shutil.copyfile(qnt, Path(tmp) / qnt.name)
-    return spec.name
+    """Copy the spec and its sibling `.qnt` files (imports resolve there), each a regular non-symlink file inside the
+    repository, into ``tmp``; return the staged spec name."""
+    spec = _repo_path(config["spec_path"], "spec_path")
+    parent, _, name = spec.rpartition("/")
+    try:
+        texts = {name: _read_in_repo(spec)}
+        for sibling in sorted(n for n in os.listdir(os.path.join(os.getcwd(), parent)) if n.endswith(".qnt")):
+            texts.setdefault(sibling, _read_in_repo(f"{parent}/{sibling}" if parent else sibling))
+    except (OSError, UnicodeDecodeError) as exc:
+        raise UsageError(f"spec {config['spec_path']} (or a sibling .qnt) is missing, unreadable, a symlink or not a "
+                         f"regular file: {exc}") from exc
+    for staged, text in texts.items():
+        (Path(tmp) / staged).write_text(text, encoding="utf-8")
+    return name
 
 
 def _model_check(fv: types.ModuleType, config: dict[str, Any], receipt: _Receipt, tmp: str, spec_name: str,
@@ -406,13 +476,23 @@ def _model_check(fv: types.ModuleType, config: dict[str, Any], receipt: _Receipt
     return ok
 
 
+def _trace_text(trace_path: str) -> str:
+    """A self-trace emitter's output, an absolute operator trace (only `$FACTONIO_*_TRACE_JSONL` may be absolute:
+    `--trace` never is) or a regular non-symlink trace file inside the repository."""
+    emitter = SELF_TRACES.get(trace_path)
+    if emitter:
+        return emitter()
+    if os.path.isabs(trace_path):
+        return _read_outside_trace(trace_path)
+    return _read_in_repo(_repo_path(trace_path, "trace path"))
+
+
 def _trace_check(fv: types.ModuleType, config: dict[str, Any], receipt: _Receipt, tmp: str, trace_path: str,
                  timeout: int) -> bool:
     tv = receipt.data["trace_validation"]
     tv["ran"] = True
     try:
-        emitter = SELF_TRACES.get(trace_path)
-        text = emitter() if emitter else Path(trace_path).read_text(encoding="utf-8")
+        text = _trace_text(trace_path)
         parsed = fv.parse_and_validate_trace(text, allowed_events=config["event_actions"],
                                              state_vars=config["state_vars"])
         tv.update({"trace_count": parsed["trace_count"], "record_count": parsed["record_count"]})

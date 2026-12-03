@@ -25,7 +25,8 @@ LEGACY_PRIVATE = {
     "_gate_graphql", "_parse_worktree_porcelain",
 }
 PUBLIC = {
-    "RepoNotFoundError", "EDITABLE_REPO_FIELDS", "WORKTREE_BUCKETS", "normalize_repo", "parse_status_z",
+    "RepoNotFoundError", "EDITABLE_REPO_FIELDS", "OWNER_ONLY_REPO_FIELDS", "AGENT_EDITABLE_REPO_FIELDS",
+    "owner_only_fields_error", "WORKTREE_BUCKETS", "normalize_repo", "parse_status_z",
     "inspect_github_repo", "add_repo", "update_repo", "remove_repo", "inspect_pr_gate", "inspect_stack_gate",
     "compute_patch_id", "verify_patch_continuity", "assess_trunk_drift", "merge_pr", "publish_pr",
     "seed_stacked_branch", "inspect_pr_patch_id", "restack_pr", "restack_stack", "audit_worktrees",

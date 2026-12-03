@@ -475,17 +475,19 @@ def classify_harness_drift(
     if severity == "missing" or (check and check.get("present") is False):
         reasons["doc_drift"].append(f"No {HARNESS_DIR_NAME}/{VERIFY_MD_NAME}: the harness is missing")
     classify_audit_doc_drift(audit, reasons)
+    # A corrupt live harness.json is also a gate-loosening finding; it stays a harness gap, never doc drift.
+    known = {*manifest_errors, *(f"Gate loosening: {e}" for e in manifest_errors)}
     gate_findings: list[str] = []
     for source in (audit, check):
         gate = as_dict(source.get("gate_loosening"))
         if gate.get("loosened"):
-            gate_findings.extend(f for f in str_list(gate.get("findings")) if f not in gate_findings)
+            gate_findings.extend(f for f in str_list(gate.get("findings")) if f not in gate_findings and f not in known)
     reasons["doc_drift"].extend(gate_findings)
 
     classify_runtime_results(check, reasons)
     runtime_prefixes = ("Doctor command failed:", "Required hook ")
     for err in str_list(check.get("errors")):
-        if err.startswith(runtime_prefixes) or err in gate_findings or err in manifest_errors:
+        if err.startswith(runtime_prefixes) or err in gate_findings or err in known:
             continue
         if err not in reasons["doc_drift"]:
             reasons["doc_drift"].append(err)

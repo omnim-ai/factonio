@@ -20,6 +20,7 @@ from typing import Any
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._repo_fixtures import auto_policy_gate
 
 if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
@@ -415,8 +416,9 @@ class TestAutomaticTransitions(unittest.TestCase):
         from factonio import trail
 
         # Trail rows are recorded by the domain functions, so mock only the real `gh` boundary.
-        gate_blocked = _gh_pr_fixture(head_sha="abc", passed=["lint"], failed=["CI check failed: unit"])
-        green = _gh_pr_fixture(head_sha="abc", passed=["lint", "unit"], failed=[])
+        head = "a" * 40
+        gate_blocked = _gh_pr_fixture(head_sha=head, passed=["lint"], failed=["CI check failed: unit"])
+        green = _gh_pr_fixture(head_sha=head, passed=["lint", "unit"], failed=[])
 
         with isolated_hermes_home() as home, _no_worker_env():
             _register_repo(home)
@@ -425,12 +427,13 @@ class TestAutomaticTransitions(unittest.TestCase):
                 out = json.loads(tools["factonio_pr_gate"]["handler"](
                     {"repo": "acme/sample", "pr_number": 21, "tenant": "acme-sample-i18", "card_id": "t_impl"}))
             self.assertEqual(out["blocker_category"], "ci_failed")
-            with mock.patch("factonio.repos._run_gh", _FakeGh(gate_blocked)):
+            with mock.patch("factonio.repos._run_gh", _FakeGh(gate_blocked)), auto_policy_gate():
                 tools["factonio_merge_pr"]["handler"](
-                    {"repo": "acme/sample", "pr_number": 21, "expected_head_sha": "zzz", "tenant": "acme-sample-i18"})
-            with mock.patch("factonio.repos._run_gh", _FakeGh(green)):
-                with mock.patch.dict(os.environ, {"HERMES_TENANT": "acme-sample-i18", "HERMES_KANBAN_TASK": "t_w"}):
-                    tools["factonio_merge_pr"]["handler"]({"repo": "acme/sample", "pr_number": 21, "expected_head_sha": "abc"})
+                    {"repo": "acme/sample", "pr_number": 21, "expected_head_sha": "b" * 40, "tenant": "acme-sample-i18"})
+            with mock.patch("factonio.repos._run_gh", _FakeGh(green)), auto_policy_gate():
+                with mock.patch.dict(os.environ, {"HERMES_TENANT": "acme-sample-i18"}):
+                    tools["factonio_merge_pr"]["handler"]({"repo": "acme/sample", "pr_number": 21,
+                                                           "expected_head_sha": head, "card_id": "t_w"})
 
             rows = list(reversed(trail.query_decisions(tenant="acme-sample-i18")))
             self.assertEqual([(r["decision"], r["phase"], r["result"]) for r in rows], [
@@ -446,8 +449,8 @@ class TestAutomaticTransitions(unittest.TestCase):
                 (gate_row["evidence"]["checks_failed"], gate_row["evidence"]["blocker_category"]), (1, "ci_failed")
             )
             self.assertIn("HEAD mismatch", rows[1]["why"])
-            self.assertEqual(rows[1]["evidence"]["expected_head_sha"], "zzz")
-            self.assertEqual((rows[2]["actor"], rows[2]["card_id"]), ("worker", "t_w"))
+            self.assertEqual(rows[1]["evidence"]["expected_head_sha"], "b" * 40)
+            self.assertEqual((rows[2]["actor"], rows[2]["card_id"]), ("orchestrator", "t_w"))
 
 
 def _gh_pr_fixture(*, head_sha: str, passed: list[str], failed: list[str]) -> dict[str, Any]:
@@ -527,6 +530,84 @@ class TestLogDecisionTool(unittest.TestCase):
                 env_row = json.loads(handler({"decision": "countersign", "why": "both verdicts pass"}))["decision"]
             self.assertEqual((env_row["tenant"], env_row["card_id"], env_row["actor"]), ("t-env", "t_card", "worker"))
             self.assertTrue(next(r for r in trail.query_decisions(tenant="t1"))["is_superseded"])
+
+
+class TestReservedDecisionsAndRuntimeActor(unittest.TestCase):
+    def test_reserved_system_decisions_are_case_insensitive_and_human_decisions_pass(self):
+        from factonio import trail
+
+        self.assertEqual(trail.RESERVED_SYSTEM_DECISIONS, frozenset({
+            "deterministic_verify", "phase_3a", "mechanical_verify", "spawn_verify", "verify_panel",
+            "verify_panel_consensus", "merge_pr", "publish_pr", "pr_gate", "restack_pr", "close_pr",
+            "close_workstream", "archive_workstream", "start_workstream", "escaped_regression", "spawn_implement",
+            "spawn_design", "skip_design", "spawn_arena", "spawn_arena_judge", "evaluate_arena", "harness_approval",
+            "harness_audit", "bootstrap_verify", "update_repo", "issue_intake_triage", "issue_intake_verify_fix",
+            "skill_eval"}))
+        for name in ("merge_pr", "MERGE_PR", " Spawn_Verify ", "phase_3a\t"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "reserved"):
+                trail.validate_user_decision(name)
+        for name in ("pivot", "fork", "merge_countersign", "override", "note", "arena_synthesis", "harness_drift",
+                     "merge_pr_note"):
+            self.assertEqual(trail.validate_user_decision(name), name)
+        with self.assertRaises(ValueError):
+            trail.validate_user_decision(None)  # non-strings fail closed
+        with isolated_hermes_home():
+            self.assertEqual(trail.log_decision("merge_pr", why="system path")["decision"], "merge_pr")
+            with self.assertRaisesRegex(ValueError, "reserved"):
+                trail.log_decision("Merge_PR", why="forged", reject_reserved=True)
+            self.assertEqual(len(trail.query_decisions()), 1)
+
+    def test_tool_refuses_reserved_names_and_caller_actor_and_scrubs_the_barrier(self):
+        from factonio import trail
+
+        with isolated_hermes_home(), _no_worker_env():
+            handler = _tools()["factonio_log_decision"]["handler"]
+            self.assertNotIn("actor", _tools()["factonio_log_decision"]["schema"]["parameters"]["properties"])
+            for args in ({"decision": "Merge_PR", "why": "x"}, {"decision": "deterministic_verify", "why": "x"},
+                         {"decision": "note", "why": "x", "actor": "human"},
+                         {"decision": "note", "why": "x", "actor": "orchestrator"}):
+                with self.subTest(args=args):
+                    out = json.loads(handler(args))
+                    self.assertFalse(out["ok"], out)
+            self.assertEqual(trail.query_decisions(), [])
+            row = json.loads(handler({"decision": "note", "why": "see holdout/s1.md", "result": "hold-out ok",
+                                      "evidence": {"holdout_dir": "/x", "note": "HOLDOUT", "n": 1}}))["decision"]
+            self.assertEqual((row["actor"], row["why"], row["result"], row["evidence"]),
+                             ("orchestrator", "[redacted]", "[redacted]", {"note": "[redacted]", "n": 1}))
+            with mock.patch.dict(os.environ, {"HERMES_PROFILE": "factonio"}):
+                self.assertEqual(json.loads(handler({"decision": "note", "why": "w"}))["decision"]["actor"], "worker")
+
+    def test_public_corrections_never_supersede_reserved_system_rows(self):
+        from factonio import trail
+
+        with isolated_hermes_home(), _no_worker_env():
+            system = trail.log_decision("spawn_verify", phase="verify", why="system", evidence={"pr_number": 7})
+            user = trail.log_decision("pivot", why="user", reject_reserved=True)
+            for decision in ("note", "pivot", "fork"):
+                with self.subTest(decision=decision), self.assertRaisesRegex(ValueError, "reserved"):
+                    trail.log_decision(decision, why="hide it", supersedes_id=system["id"], reject_reserved=True)
+            out = json.loads(_tools()["factonio_log_decision"]["handler"](
+                {"decision": "note", "why": "hide it", "supersedes_id": system["id"]}))
+            self.assertFalse(out["ok"], out)
+            self.assertFalse(trail.get_decision(system["id"])["is_superseded"])
+            self.assertEqual(len(trail.query_decisions()), 2)
+            fixed = trail.log_decision("note", why="fix", supersedes_id=user["id"], reject_reserved=True)
+            self.assertEqual(fixed["supersedes_id"], user["id"])
+            internal = trail.log_decision("spawn_verify", why="re-spawn", supersedes_id=system["id"])
+            self.assertTrue(trail.get_decision(system["id"])["is_superseded"], internal)
+
+    def test_repo_and_phase_are_scrubbed_before_persistence(self):
+        from factonio import trail
+
+        with isolated_hermes_home(), _no_worker_env():
+            row = trail.log_decision("note", why="w", repo_slug="acme/holdout-x", phase="holdout/s1.md",
+                                     reject_reserved=True)
+            self.assertEqual((row["repo_slug"], row["phase"]), ("[redacted]", "[redacted]"))
+            with contextlib.closing(sqlite3.connect(trail.trail_db_path())) as conn:
+                stored = conn.execute("SELECT repo_slug, phase FROM decisions WHERE id = ?", (row["id"],)).fetchone()
+            self.assertEqual(stored, ("[redacted]", "[redacted]"))
+            clean = trail.log_decision("note", why="w", repo_slug="acme/sample", phase="implement")
+            self.assertEqual((clean["repo_slug"], clean["phase"]), ("acme/sample", "implement"))
 
 
 class TestTrailCliAndApi(unittest.TestCase):
@@ -1568,6 +1649,7 @@ class TestHumanDecisionsApi(unittest.TestCase):
                 {**self.OK, "evidence": "{}"},
                 {**self.OK, "evidence": {"blob": "x" * (17 * 1024)}},
                 {**self.OK, "spawn": True},
+                *({**self.OK, "decision": d} for d in ("merge_pr", "Spawn_Verify", "DETERMINISTIC_VERIFY", "skill_eval")),
             ]
             for payload in bad:
                 with self.subTest(payload=payload):
@@ -1600,6 +1682,8 @@ class TestHumanDecisionsApi(unittest.TestCase):
             self.assertEqual(stored["superseded_by"], [fix.json()["decision"]["id"]])
             self.assertEqual(stored["result"], "approved", "the original row is never mutated")
             self.assertEqual(trail.get_decision(fix.json()["decision"]["id"])["actor"], "human")
+            stored_fix = trail.get_decision(fix.json()["decision"]["id"])
+            self.assertEqual((stored_fix["why"], stored_fix["evidence"]), ("[redacted]", {"ok": 1}))  # scrubbed at rest
 
 
 if __name__ == "__main__":

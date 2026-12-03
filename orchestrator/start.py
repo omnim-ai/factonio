@@ -18,7 +18,7 @@ from ..config import (
 from ..store_kanban import resolve_calling_session_id
 from ..summaries import enqueue_best_effort
 from ..trail import contains_holdout_reference, recall_decisions, record_transition
-from ..validators import make_tenant
+from ..validators import make_tenant, validate_tenant_slug
 from .common import (
     completion_contract_for_repo,
     enqueue_unit_name,
@@ -247,7 +247,8 @@ def start_workstream(
     repo_path = str(repo["path"])
     project_slug = str(repo.get("project_slug") or slug)
     short_title = (title or request.strip().splitlines()[0])[:72].strip()
-    tenant = make_tenant(slug, issue_number=issue_number, label=short_title if issue_number is None else None)
+    tenant = validate_tenant_slug(
+        make_tenant(slug, issue_number=issue_number, label=short_title if issue_number is None else None))
     spec_path = spec_file_path(tenant)
     holdout_dir = holdout_dir_path(tenant)
     report_path = investigation_report_path(tenant) if read_only else None

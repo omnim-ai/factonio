@@ -34,6 +34,7 @@ from tests._repo_fixtures import (
     _proc,
     _status,
     _thread,
+    auto_policy_gate,
 )
 
 if str(PLUGIN_ROOT.parent) not in sys.path:
@@ -1184,6 +1185,40 @@ def _stack_prs(**overrides: dict) -> dict[int, dict]:
     return prs
 
 
+class TestMergePinnedFormalGate(unittest.TestCase):
+    """A merge pinned to a verified head fetches a missing PR head and never skips the `formal_spec` gate silently."""
+
+    def _gates(self, *, pinned: bool, specs: list[str]) -> tuple[Any, mock.Mock]:
+        from factonio.repos import pr_gate
+
+        kw = {"state_u": "OPEN", "head_sha": "a" * 40, "head_branch": "feat/x", "verified_head_sha": "a" * 40,
+              "check_trunk_drift": False, "fetch": False, "true_base": "main", "default_branch": "main",
+              "pr_number": 12, "remote": "origin"}
+        with mock.patch.object(pr_gate, "verify_commit", return_value=None), \
+                mock.patch.object(pr_gate, "is_git_repo", return_value=True), \
+                mock.patch.object(pr_gate, "check_formal_specs_at_commit", return_value={"formal_specs": specs}), \
+                mock.patch.object(pr_gate, "_fetch_gate_refs") as fetch:
+            return pr_gate._local_gates(Path("/checkout"), merge_pinned=pinned, **kw)[2], fetch
+
+    def test_missing_head_is_fetched_and_blocks_when_formal_specs_exist(self):
+        gate, fetch = self._gates(pinned=True, specs=["fast-path-formal"])
+        fetch.assert_called_once()
+        self.assertEqual((gate["blocking"], gate["ok"], gate["checked"]), (True, False, False))
+        self.assertIn("required formal_spec hooks cannot be verified at PR head", gate["findings"][0])
+        gate, fetch = self._gates(pinned=True, specs=[])
+        self.assertEqual((gate, fetch.call_count), (None, 1))
+        gate, fetch = self._gates(pinned=False, specs=["fast-path-formal"])
+        self.assertEqual((gate, fetch.call_count), (None, 0))
+
+    def test_blocking_gate_is_a_ci_failed_blocker(self):
+        from factonio.repos.pr_gate import _gate_ci
+
+        categories: dict[str, list[str]] = {"ci_failed": [], "ci_pending": []}
+        _gate_ci(categories, [], [], False, merge_blocked_by_rollup=False, head_rollup_state=None,
+                 formal_spec_gate={"blocking": True, "findings": ["cannot be verified"]})
+        self.assertEqual(categories["ci_failed"], ["formal_spec gate: cannot be verified"])
+
+
 class TestStackGate(unittest.TestCase):
     def _stack(self, prs: dict[int, dict], numbers: Any) -> dict:
         from factonio.repos import inspect_stack_gate
@@ -1305,6 +1340,11 @@ class TestStackGate(unittest.TestCase):
 
 
 class TestCliAndTools(unittest.TestCase):
+    def setUp(self) -> None:
+        gate = auto_policy_gate()  # exercise the merge domain behind factonio_merge_pr
+        gate.start()
+        self.addCleanup(gate.stop)
+
     def _cli(self, prs: dict[int, dict], *argv: str) -> tuple[int, str]:
         from factonio.commands import register_cli
 
@@ -1411,7 +1451,7 @@ class TestCliAndTools(unittest.TestCase):
             with mock.patch("factonio.repos._run_gh", gh):
                 refused = json.loads(handler({"repo": "acme/sample", "pr_number": 11}))
                 forced = json.loads(handler({"repo": "acme/sample", "pr_number": 11, "allow_stacked_merge": True}))
-            self.assertFalse(refused["ok"])
+            self.assertEqual((refused["ok"], refused["refused"]), (False, True))
             self.assertIn("stacked", refused["error"])
             self.assertTrue(forced["merged"], forced)
 
@@ -1426,6 +1466,11 @@ class TestMergeTrailAudit(unittest.TestCase):
     """Cross-unit: refused merges must not read as gate loosening in `trail --audit`."""
 
     CTX = {"repo": "acme/sample", "tenant": "demo-stack", "card_id": "t_demo", "actor": "orchestrator"}
+
+    def setUp(self) -> None:
+        gate = auto_policy_gate()  # exercise the merge domain behind factonio_merge_pr
+        gate.start()
+        self.addCleanup(gate.stop)
 
     def _handler(self):
         from factonio.agent_tools import register_tools

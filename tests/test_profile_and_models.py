@@ -46,6 +46,12 @@ class TestProfileAndModels(unittest.TestCase):
             self.assertIs(rcfg["kanban"]["auto_decompose"], False)
             self.assertEqual(rcfg["kanban"]["max_in_progress"], 4)
 
+            # Atomic owner-only writes under the settings lock: 0o600, a sibling lockfile, no leftover temp file
+            for cfg in (home / "profiles" / "factonio" / "config.yaml", home / "config.yaml"):
+                self.assertEqual(cfg.stat().st_mode & 0o777, 0o600, cfg)
+                self.assertTrue(cfg.with_name("config.yaml.lock").exists(), cfg)
+                self.assertEqual([p.name for p in cfg.parent.glob(".config.yaml.*.tmp")], [])
+
             # Second call is idempotent
             second = init_factonio_profile(PLUGIN_ROOT, apply_root_config=True)
             self.assertFalse(second["created"])
@@ -353,6 +359,100 @@ class TestWorkerPluginLinkGuard(unittest.TestCase):
             self.assertEqual(
                 (home / "profiles" / "factonio" / "plugins" / "factonio").resolve(), ephemeral.resolve()
             )
+
+
+@contextlib.contextmanager
+def _profile_env(home: Path, **env: str) -> Iterator[None]:
+    """Clean profile signals (``HERMES_KANBAN_TASK``, ``HERMES_PROFILE*``) plus ``env`` overrides."""
+    keys = ("HERMES_KANBAN_TASK", "HERMES_PROFILE", "HERMES_PROFILE_NAME", "HERMES_GATEWAY_PROFILE_PIN")
+    with mock.patch.dict(os.environ, {"HERMES_HOME": str(home)}):
+        for key in keys:
+            os.environ.pop(key, None)
+        os.environ.update(env)
+        yield
+
+
+def _plugin_settings(home: Path, body: str) -> None:
+    (home / "config.yaml").write_text(
+        "plugins:\n  entries:\n    factonio:\n      settings:\n" + body, encoding="utf-8")
+
+
+class TestPolicyPrimitives(unittest.TestCase):
+    def test_is_worker_profile_accepts_property_and_callable_profile_names(self):
+        from factonio.config import is_worker_profile
+
+        class _PropertyCtx:
+            def __init__(self, name: str) -> None:
+                self._name = name
+
+            @property
+            def profile_name(self) -> str:
+                if self._name == "boom":
+                    raise RuntimeError("host error")
+                return self._name
+
+        with isolated_hermes_home() as home:
+            with _profile_env(home):
+                self.assertFalse(is_worker_profile())
+                for ctx in (_PropertyCtx("default"), _PropertyCtx("boom"), mock.MagicMock(), object()):
+                    self.assertFalse(is_worker_profile(ctx), ctx)
+                for ctx in (_PropertyCtx("factonio"), mock.Mock(profile_name=lambda: "factonio")):
+                    self.assertTrue(is_worker_profile(ctx), ctx)
+            with _profile_env(home, HERMES_KANBAN_TASK="  "):
+                self.assertFalse(is_worker_profile())
+            for env in ({"HERMES_KANBAN_TASK": "t_1"}, {"HERMES_PROFILE": "factonio"}):
+                with _profile_env(home, **env):
+                    self.assertTrue(is_worker_profile(), env)
+            worker_home = home / "profiles" / "factonio"
+            worker_home.mkdir(parents=True)
+            with _profile_env(worker_home):
+                self.assertTrue(is_worker_profile())
+
+    def test_default_merge_policy_is_auto_only_when_explicitly_configured(self):
+        from factonio.config import resolve_default_merge_policy
+
+        cases = {"absent": None, "auto": "auto", "padded": "' AUTO '", "ask": "ask", "null": "null",
+                 "blank": "''", "unknown": "yolo", "list": "[auto]"}
+        expected = {"auto": "auto", "padded": "auto"}
+        with isolated_hermes_home() as home:
+            for label, value in cases.items():
+                _plugin_settings(home, f"        default_merge_policy: {value}\n" if value else "        x: 1\n")
+                self.assertEqual(resolve_default_merge_policy(), expected.get(label, "ask"), label)
+            (home / "config.yaml").write_text("plugins: [unclosed\n", encoding="utf-8")
+            self.assertEqual(resolve_default_merge_policy(), "ask")
+
+    def test_resolve_merge_policy_fails_closed_to_ask(self):
+        from factonio import config
+
+        with isolated_hermes_home() as home:
+            _plugin_settings(home, "        default_merge_policy: auto\n")
+            config.save_repos_store({"acme": {"repo": "acme/api", "path": str(home), "merge_policy": "auto"},
+                                     "legacy": {"repo": "acme/legacy", "path": str(home)}})
+            resolve = config.resolve_merge_policy
+            self.assertEqual(resolve(repo_slug="acme"), "auto")
+            self.assertEqual(resolve(repo_slug="legacy"), "auto", "a legacy entry inherits the global default")
+            self.assertEqual(resolve(repo={"merge_policy": "auto"}, override="ask"), "ask")
+            self.assertEqual(resolve(repo={"merge_policy": "ask"}, override="auto"), "auto")
+            for kwargs in ({}, {"repo_slug": "unknown"}, {"repo_slug": ""}, {"repo": {"merge_policy": None}},
+                           {"repo": {"merge_policy": "  "}}, {"repo": {"merge_policy": "maybe"}},
+                           {"override": ""}, {"override": "nope"}, {"repo": ["auto"]}):
+                self.assertEqual(resolve(**kwargs), "ask", kwargs)
+            with mock.patch.object(config, "get_repo", side_effect=RuntimeError("corrupt store")):
+                self.assertEqual(resolve(repo_slug="acme"), "ask")
+            (home / "config.yaml").write_text("plugins: [unclosed\n", encoding="utf-8")
+            self.assertEqual(resolve(repo={}), "ask", "corrupt config: legacy entries fail closed")
+
+    def test_aux_slot_reads_public_config_then_yaml_fallback(self):
+        from factonio.config import _read_aux_slot
+
+        with isolated_hermes_home() as home:
+            (home / "config.yaml").write_text(
+                "auxiliary:\n  factonio_define:\n    provider: auto\n    model: m-1\n", encoding="utf-8")
+            with mock.patch.dict(sys.modules, {"agent.auxiliary_task_config": None}):
+                self.assertEqual(_read_aux_slot("factonio_define"), ("", "m-1"))
+            with mock.patch("hermes_cli.config.load_config_readonly", side_effect=OSError("unreadable")):
+                self.assertEqual(_read_aux_slot("factonio_define"), ("", "m-1"))
+            self.assertEqual(_read_aux_slot("factonio_missing"), ("", ""))
 
 
 class TestMultiVendorRouterInference(unittest.TestCase):

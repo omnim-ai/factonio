@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib.util
+import json
 import os
 import subprocess
 import sys
@@ -375,5 +376,258 @@ class TestSettingsLockCanonicalPath(unittest.TestCase):
             self.assertIs(self._settings(cfg)["late"], True)
 
 
+class TestFailClosedRegistryRigorAndLocks(unittest.TestCase):
+    """A corrupt `config.yaml` never downgrades rigor, a corrupt `repos.json` is never read as (or replaced by) an
+    empty registry, and both lockfiles are owner-only and never opened through a symlink."""
+
+    def test_corrupt_config_yaml_fails_rigor_resolution_closed(self):
+        from factonio.config import resolve_rigor, save_settings
+
+        with isolated_hermes_home() as home:
+            self.assertEqual(resolve_rigor(), "standard")
+            save_settings({"default_rigor": "high"})
+            self.assertEqual(resolve_rigor(), "high")
+            (home / "config.yaml").write_text(": : bad yaml [", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "refusing to fall back to 'standard'"):
+                resolve_rigor()
+            self.assertEqual(resolve_rigor(override="high"), "high")
+
+    def test_corrupt_repos_json_raises_and_is_never_wiped(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from factonio.config import list_repos
+        from factonio.dashboard import plugin_api
+        from factonio.repos import add_repo
+
+        with isolated_hermes_home() as home:
+            store = home / "plugin-data" / "factonio" / "repos.json"
+            store.parent.mkdir(parents=True)
+            (home / "dev" / "sample" / ".git").mkdir(parents=True)
+            app = FastAPI()
+            app.include_router(plugin_api.router, prefix="/api/plugins/factonio")
+            client = TestClient(app)
+            for corrupt in ("{not json", "[]", "\xff"):
+                store.write_bytes(corrupt.encode("latin-1"))
+                with self.subTest(corrupt=corrupt):
+                    with self.assertRaisesRegex(ValueError, "repository registry repos.json"):
+                        list_repos()
+                    with self.assertRaises(ValueError):
+                        add_repo("acme/sample", local_path=str(home / "dev" / "sample"), clone=False,
+                                 inspect_remote=False)
+                    self.assertEqual(store.read_bytes(), corrupt.encode("latin-1"))
+                    for route in ("/status", "/repos", "/repos/acme-app", "/models?repo=acme-app"):
+                        res = client.get(f"/api/plugins/factonio{route}")
+                        self.assertEqual(res.status_code, 503, (route, res.text))
+                        self.assertNotIn(str(home), res.text)
+                    self.assertEqual(client.get("/api/plugins/factonio/models").status_code, 200)
+            with mock.patch("factonio.profile_setup._cmd_check", return_value={"name": "x", "ok": True, "detail": ""}):
+                res = client.get("/api/plugins/factonio/doctor")
+            self.assertEqual(res.status_code, 200, res.text)
+            self.assertTrue(any("repository registry repos.json" in w for w in res.json()["warnings"]), res.text)
+
+    def test_lockfiles_are_owner_only_and_never_follow_a_symlink(self):
+        from factonio.config import repos_store_lock, settings_lock
+
+        with isolated_hermes_home() as home:
+            with repos_store_lock(), settings_lock():
+                pass
+            locks = (home / "plugin-data" / "factonio" / "repos.json.lock", home / "config.yaml.lock")
+            for lock in locks:
+                self.assertEqual(lock.stat().st_mode & 0o777, 0o600, lock)
+                lock.unlink()
+                lock.symlink_to(home / f"{lock.name}.target")
+            for acquire in (repos_store_lock, settings_lock):
+                with self.subTest(acquire.__name__), self.assertRaises(OSError):
+                    with acquire():
+                        pass
+            self.assertFalse(any((home / f"{lock.name}.target").exists() for lock in locks))
+
+
+class TestHarnessApprovalRoutes(unittest.TestCase):
+    """`GET /repos/{slug}/harness/approval` (read-only) and confirmation-gated `POST /repos/{slug}/harness/approve`."""
+
+    def test_status_approve_toctou_revoke_and_validation(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from factonio.dashboard import plugin_api
+        from factonio.harness import bootstrap_verify_harness
+        from factonio.repos import add_repo
+        from tests._harness_fixtures import _commit_all, _make_repo
+
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            bootstrap_verify_harness(str(repo), hooks=[{"name": "arch", "kind": "architecture", "command": "true"}])
+            _commit_all(repo, "harness")
+            add_repo("acme/svc", local_path=str(repo), clone=False, inspect_remote=False)
+            app = FastAPI()
+            app.include_router(plugin_api.router, prefix="/api/plugins/factonio")
+            client = TestClient(app)
+            base = "/api/plugins/factonio/repos/acme-svc/harness"
+            store = home / "plugin-data" / "factonio" / "harness_approvals.json"
+            status = client.get(f"{base}/approval").json()
+            self.assertEqual((status["approved"], status["approval_key"], status["commands"]["hooks"]),
+                             (False, "repo:acme-svc", ["true"]))
+            self.assertNotIn("repo_path", status)
+            live = status["live_digest"]
+            bad_bodies = ({"expected_digest": live}, {"confirmed": "true", "expected_digest": live},
+                          {"confirmed": True}, {"confirmed": True, "expected_digest": live, "revoke": True},
+                          {"confirmed": True, "revoke": "yes"}, {"confirmed": True, "actor": "human", "revoke": True},
+                          {"confirmed": True, "expected_digest": "nothex"})
+            for body in bad_bodies:
+                with self.subTest(body=body):
+                    self.assertEqual(client.post(f"{base}/approve", json=body).status_code, 422)
+            stale = client.post(f"{base}/approve", json={"confirmed": True, "expected_digest": "b" * 64})
+            self.assertEqual((stale.status_code, stale.json()["detail"]["refused"], store.exists()), (409, True, False))
+            ok = client.post(f"{base}/approve", json={"confirmed": True, "expected_digest": live}).json()
+            self.assertEqual((ok["approved"], ok["actor"], ok["digest"], ok["approved_digest"]),
+                             (True, "human", live, live))
+            self.assertTrue(client.get(f"{base}/approval").json()["approved"])
+            revoked = client.post(f"{base}/approve", json={"confirmed": True, "revoke": True}).json()
+            self.assertEqual((revoked["revoked"], revoked["approved_digest"]), (True, None))
+            self.assertFalse(client.get(f"{base}/approval").json()["approved"])
+            missing = "/api/plugins/factonio/repos/nope/harness"
+            self.assertEqual(client.get(f"{missing}/approval").status_code, 404)
+            self.assertEqual(client.post(f"{missing}/approve", json={"confirmed": True, "revoke": True}).status_code,
+                             404)
+
+
+class TestMergePrRoute(unittest.TestCase):
+    """Confirmation-gated owner `POST /merge-pr` (actor human): strict validation and 404 / 409 / 502 / 200."""
+
+    def test_validation_status_codes_and_end_to_end_merge(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from factonio import trail
+        from factonio.dashboard import plugin_api
+        from factonio.repos import add_repo
+        from tests._repo_fixtures import HEAD_SHA, FakeGh, _pr
+
+        with isolated_hermes_home() as home:
+            (home / "dev" / "sample" / ".git").mkdir(parents=True)
+            add_repo("acme/sample", local_path=str(home / "dev" / "sample"), clone=False, inspect_remote=False)
+            app = FastAPI()
+            app.include_router(plugin_api.router, prefix="/api/plugins/factonio")
+            post = TestClient(app).post
+            url = "/api/plugins/factonio/merge-pr"
+            good = {"confirmed": True, "repo": "acme/sample", "pr_number": 12, "expected_head_sha": HEAD_SHA.upper()}
+            gh = FakeGh(_pr())
+            with mock.patch("factonio.repos._run_gh", gh):
+                for bad in ({**good, "confirmed": "true"}, {k: v for k, v in good.items() if k != "confirmed"},
+                            {**good, "actor": "orchestrator"}, {**good, "pr_number": "12"}, {**good, "pr_number": True},
+                            {**good, "expected_head_sha": "abc123"}, {**good, "method": "octopus"},
+                            {**good, "delete_branch": "no"}, {**good, "repo": "a\x00b"}, ["not", "an", "object"]):
+                    with self.subTest(bad=bad):
+                        self.assertEqual(post(url, json=bad).status_code, 422)
+                self.assertEqual(post(url, json={**good, "repo": "nope/missing"}).status_code, 404)
+                no_sha = {k: v for k, v in good.items() if k != "expected_head_sha"}
+                self.assertEqual(post(url, json={**no_sha, "repo": "nope/missing"}).status_code, 404)
+                self.assertEqual(post(url, json=no_sha).status_code, 422)
+                self.assertEqual(post(url, json={**good, "expected_head_sha": "  "}).status_code, 422)
+                self.assertEqual(gh.calls, [])
+                drift = post(url, json={**good, "expected_head_sha": "b" * 40})
+                self.assertEqual((drift.status_code, drift.json()["detail"]["refused"]), (409, True))
+            with mock.patch("factonio.repos._run_gh", FakeGh(_pr(), merge_rc=1)):
+                self.assertEqual(post(url, json=good).status_code, 502)
+            merged_view = {"state": "MERGED", "mergedAt": "2026-12-01T12:00:00Z", "baseRefName": "main"}
+            gh = FakeGh(_pr(), readback=merged_view)
+            with mock.patch("factonio.repos._run_gh", gh):
+                res = post(url, json={**good, "method": "rebase", "delete_branch": False})
+            self.assertEqual(res.status_code, 200, res.text)
+            self.assertTrue(res.json()["merged"])
+            merge_call = next(c for c in gh.calls if c[:2] == ["pr", "merge"])
+            self.assertIn("--rebase", merge_call)
+            self.assertNotIn("--delete-branch", merge_call)
+            rows = [r for r in trail.query_decisions(limit=20) if r["decision"] == "merge_pr"]
+            self.assertEqual(rows[0]["actor"], "human")
+            self.assertEqual(rows[0]["evidence"]["expected_head_sha"], HEAD_SHA)
+
+    def test_local_only_refusal_is_409_and_gh_failure_is_502(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from factonio.dashboard import plugin_api
+        from factonio.repos import add_repo
+        from tests._harness_fixtures import _make_repo
+        from tests._repo_fixtures import HEAD_SHA, FakeGh, _pr
+
+        with isolated_hermes_home() as home:
+            gh = FakeGh(_pr())
+            with mock.patch("factonio.repos._run_gh", gh):
+                slug = add_repo(local_only=True, local_path=str(_make_repo(home, "solo")))["repo"]["slug"]
+                (home / "dev" / "sample" / ".git").mkdir(parents=True)
+                add_repo("acme/sample", local_path=str(home / "dev" / "sample"), clone=False, inspect_remote=False)
+                post = TestClient(FastAPI(routes=plugin_api.router.routes)).post
+                local = post("/merge-pr", json={"confirmed": True, "repo": slug, "pr_number": 3,
+                                                "expected_head_sha": HEAD_SHA})
+            self.assertEqual(local.status_code, 409, local.text)
+            self.assertEqual((local.json()["detail"]["local_only"], local.json()["detail"]["refused"]), (True, True))
+            self.assertEqual(gh.calls, [])
+            down = subprocess.CompletedProcess([], 1, "", "gh: connection refused")
+            with mock.patch("factonio.repos._run_gh", return_value=down):
+                failed = post("/merge-pr", json={"confirmed": True, "repo": "acme/sample", "pr_number": 3,
+                                                 "expected_head_sha": HEAD_SHA})
+            self.assertEqual(failed.status_code, 502, failed.text)
+            self.assertNotIn("refused", failed.json()["detail"])
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCardsMetricsAndPanelRouteBarrier(unittest.TestCase):
+    """`GET /cards` scrubs its whole payload, `GET /metrics/history` errors are opaque, `panel_id` is strict."""
+
+    def _client(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from factonio.dashboard import plugin_api
+
+        app = FastAPI()
+        app.include_router(plugin_api.router, prefix="/api/plugins/factonio")
+        return plugin_api, TestClient(app)
+
+    def test_cards_scrubs_every_raw_kanban_field_and_keeps_ints(self):
+        tainted = "see /runs/x/hold-out/case.md"
+        card = {"id": "t_1", "title": tainted, "block_reason": tainted, "summary": tainted, "last_error": tainted,
+                "pr": {"repo": "o/r", "number": 7, "url": f"https://github.com/o/r/pull/7?{tainted}"},
+                "local_target": {"branch": tainted, "head_sha": "a" * 40}, "runs": 2, "duration": float("nan")}
+        payload = {"cards": [card], "counts": {"running": 1, "total": 3}, "arenas": [{"arena_id": "ar_1", "target": tainted}],
+                   "workstreams": {"ws": {"kind": "feature", "report_exists": False, "holdout_dir": "/x", "note": tainted}}}
+        with isolated_hermes_home():
+            api, client = self._client()
+            with mock.patch.object(api._metrics, "thread_cards", return_value=payload):
+                body = client.get("/api/plugins/factonio/cards").json()
+        self.assertNotIn("hold", json.dumps(body).lower())
+        self.assertEqual({k: body["cards"][0][k] for k in ("title", "block_reason", "summary", "last_error")},
+                         dict.fromkeys(("title", "block_reason", "summary", "last_error"), "[redacted]"))
+        self.assertEqual((body["cards"][0]["pr"]["url"], body["cards"][0]["local_target"]["branch"]), ("[redacted]", "[redacted]"))
+        self.assertEqual((body["counts"], body["cards"][0]["runs"], body["cards"][0]["duration"]), ({"running": 1, "total": 3}, 2, None))
+        self.assertEqual((body["arenas"][0]["target"], body["workstreams"]["ws"]), ("[redacted]", {"kind": "feature", "report_exists": False, "note": "[redacted]"}))
+
+    def test_metrics_history_failures_are_an_opaque_503(self):
+        import sqlite3
+
+        with isolated_hermes_home():
+            api, client = self._client()
+            for exc in (sqlite3.OperationalError("unable to open /home/u/.hermes/trail.db"), PermissionError("/secret/trail.db")):
+                with self.subTest(exc=type(exc).__name__), mock.patch.object(api._trail, "metrics_history_payload", side_effect=exc):
+                    r = client.get("/api/plugins/factonio/metrics/history")
+                    self.assertEqual((r.status_code, r.json()), (503, {"detail": "trail.db metric history unavailable"}))
+
+    def test_panel_id_must_be_vp_and_lowercase_hex(self):
+        with isolated_hermes_home():
+            api, client = self._client()
+            url = "/api/plugins/factonio/panels/evaluate"
+            with mock.patch.object(api._orchestrator, "evaluate_verification_panel", return_value={"ok": True}) as ev:
+                for bad in ("vp_%", "vp__", "vp_abc", "vp_" + "a" * 33, "vp_ABCDEF", "vp_abcdeg", "xp_abcdef", "vp_abcdef\n",
+                            " vp_abcdef", "vp_abc def", "vp_abcdef%", "ar_abcdef", 7):
+                    with self.subTest(bad=bad):
+                        self.assertEqual(client.post(url, json={"panel_id": bad}).status_code, 422)
+                ev.assert_not_called()
+                for good in ("vp_abcdef", "vp_8c9d16e48b", "vp_" + "0" * 32):
+                    self.assertEqual(client.post(url, json={"panel_id": good}).status_code, 200)
+            self.assertEqual([c.kwargs["panel_id"] for c in ev.call_args_list], ["vp_abcdef", "vp_8c9d16e48b", "vp_" + "0" * 32])

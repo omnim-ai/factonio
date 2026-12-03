@@ -25,7 +25,7 @@ if str(PLUGIN_ROOT.parent) not in sys.path:
 
 from factonio import formal_verification as fv
 from factonio import vocabulary
-from tests._harness_fixtures import _commit_all, _git, _harnessed_repo, _rendezvous_repo, _write
+from tests._harness_fixtures import _commit_all, _git, _harnessed_repo, _rendezvous_repo, _write, start_approval_stub
 from tests._mechanical_verify import (
     FORMAL,
     MECHANICAL_CHECKS,
@@ -40,6 +40,8 @@ from tests._mechanical_verify import (
 )
 from tests._repo_fixtures import SHA as PR_SHA
 from tests._repo_fixtures import TWO_VENDORS, _cli, _get_task, _task_count, _tools, _trail_rows
+
+setUpModule = start_approval_stub
 
 OTHER_SHA = "b" * 40
 GREEN_GATE: dict[str, Any] = {
@@ -683,11 +685,11 @@ class TestGateVerifyOnCiRegistry(unittest.TestCase):
             _register(home)
             for bad in ("", 3, "sometimes"):
                 with self.subTest(bad=bad), self.assertRaises(HTTPException) as ctx:
-                    plugin_api.patch_repo("acme-sample", payload={"gate_verify_on_ci": bad}, profile=None)
+                    plugin_api.patch_repo("acme-sample", payload={"confirmed": True, "gate_verify_on_ci": bad}, profile=None)
                 self.assertEqual(ctx.exception.status_code, 422)
-            plugin_api.patch_repo("acme-sample", payload={"gate_verify_on_ci": "always"}, profile=None)
+            plugin_api.patch_repo("acme-sample", payload={"confirmed": True, "gate_verify_on_ci": "always"}, profile=None)
             self.assertEqual(_store(home)["acme-sample"]["gate_verify_on_ci"], "always")
-            plugin_api.patch_repo("acme-sample", payload={"gate_verify_on_ci": None}, profile=None)
+            plugin_api.patch_repo("acme-sample", payload={"confirmed": True, "gate_verify_on_ci": None}, profile=None)
             self.assertNotIn("gate_verify_on_ci", _store(home)["acme-sample"])
 
 
@@ -738,7 +740,7 @@ class TestTrailReceipts(unittest.TestCase):
             api = _log(trail, db, {**_receipt(), "unit": "api"})
             unscoped = _log(trail, db, {**_receipt(), "unit": None})
             self.assertEqual(trail.find_mechanical_verify_receipt(**find, unit="api")["id"], api["id"])
-            self.assertEqual(trail.find_mechanical_verify_receipt(**find, unit=" API ")["id"], api["id"])
+            self.assertEqual(trail.find_mechanical_verify_receipt(**find, unit="API")["id"], api["id"])
             self.assertEqual(trail.find_mechanical_verify_receipt(**find)["id"], unscoped["id"])
             self.assertIsNone(trail.find_mechanical_verify_receipt(**find, unit="web"))
             only_api = home / "only-api.db"
@@ -1157,7 +1159,7 @@ class TestMechanicalVerifyParallelHooks(unittest.TestCase):
         seen: list[dict[str, Any]] = []
 
         def spy(repo_spec: str, **kwargs: Any) -> dict[str, Any]:
-            seen.append({k: v for k, v in kwargs.items() if k != "base_ref"})
+            seen.append({k: v for k, v in kwargs.items() if k not in ("base_ref", "approval_key")})
             return real(repo_spec, **kwargs)
 
         def fixed(repo_spec: str, *, run_doctor: bool, run_hooks: bool, run_cqs: bool, base_ref: Any,
@@ -1695,14 +1697,15 @@ class TestSpawnGate(unittest.TestCase):
             unknown_ui = spawn_verification_pair("acme/svc", TENANT + "-ui", branch="feat", head_sha=head)
             self.assertEqual(unknown_ui["blackbox_mode"], "full", "unknown has_ui never earns the fast path")
 
-    def test_caller_fast_path_still_wins(self):
+    def test_caller_fast_path_never_overrides_a_real_receipt(self):
         from factonio.orchestrator import spawn_verification_pair
+        from tests.test_mechanical_checks import _eligible_fast_path
 
         with isolated_hermes_home() as home:
             repo, _, head = _feature_repo(home, globs=["svc/*.py"])
             _register_repo(repo)
-            res = spawn_verification_pair("acme/svc", TENANT, branch="feat", head_sha=head, has_ui=False,
-                                          fast_path={"enabled": False})
+            res = spawn_verification_pair("acme/svc", TENANT, branch="feat", head_sha=head, has_ui=True,
+                                          fast_path=_eligible_fast_path())
             self.assertEqual((res["verification_mode"]["diff_mode"], res["blackbox_mode"]), ("full", "full"))
 
     def test_unharnessed_pass_stamps_only_what_was_proven(self):
@@ -2182,10 +2185,8 @@ class TestSurfaces(unittest.TestCase):
         verify = tools["factonio_spawn_verify"]["schema"]["parameters"]["properties"]
         self.assertEqual(verify["mechanical_only"]["type"], "boolean")
         self.assertEqual(verify["gate_verify_on_ci"]["enum"], ["auto", "always", "never"])
-        add = tools["factonio_add_repo"]["schema"]["parameters"]["properties"]
-        self.assertEqual(add["gate_verify_on_ci"]["enum"], ["auto", "always", "never"])
-        update = tools["factonio_update_repo"]["schema"]["parameters"]["properties"]
-        self.assertEqual(update["gate_verify_on_ci"]["enum"], ["auto", "always", "never", "inherit"])
+        for tool in ("factonio_add_repo", "factonio_update_repo"):  # owner-only: removed from agent schemas
+            self.assertNotIn("gate_verify_on_ci", tools[tool]["schema"]["parameters"]["properties"])
         self.assertNotIn("skip_mechanical_verify", verify)
 
     def test_add_update_status_tools(self):
@@ -2194,16 +2195,13 @@ class TestSurfaces(unittest.TestCase):
         tools = _tools()
         with isolated_hermes_home() as home, _offline():
             repo, _, head = _feature_repo(home)
-            add = tools["factonio_add_repo"]["handler"]
-            json.loads(add({"repo": "acme/svc", "local_path": str(repo), "clone": False, "gate_verify_on_ci": "always"}))
-            self.assertEqual(get_repo("acme/svc")["gate_verify_on_ci"], "always")
-            upd = tools["factonio_update_repo"]["handler"]
-            json.loads(upd({"repo": "acme/svc", "gate_verify_on_ci": "never"}))
-            self.assertEqual(get_repo("acme/svc")["gate_verify_on_ci"], "never")
-            json.loads(upd({"repo": "acme/svc", "gate_verify_on_ci": "inherit"}))
+            add, upd = tools["factonio_add_repo"]["handler"], tools["factonio_update_repo"]["handler"]
+            base = {"repo": "acme/svc", "local_path": str(repo), "clone": False}
+            self.assertIn("Owner-only", json.loads(add({**base, "gate_verify_on_ci": "always"}))["error"])
+            json.loads(add(base))
+            for value in ("never", "inherit", ""):
+                self.assertIn("Owner-only", json.loads(upd({"repo": "acme/svc", "gate_verify_on_ci": value}))["error"])
             self.assertNotIn("gate_verify_on_ci", get_repo("acme/svc"))
-            bad = json.loads(upd({"repo": "acme/svc", "gate_verify_on_ci": ""}))
-            self.assertIn("error", bad)
             status = json.loads(tools["factonio_status"]["handler"]({}))
             self.assertEqual(status["settings_gate_verify_on_ci"], "auto")
             spawn = tools["factonio_spawn_verify"]["handler"]

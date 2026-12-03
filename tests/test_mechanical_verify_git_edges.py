@@ -13,8 +13,11 @@ from typing import Any
 from unittest import mock
 
 from tests._env import isolated_hermes_home
+from tests._harness_fixtures import start_approval_stub
 from tests.test_mechanical_verify_setup_command import _CloneCase, _py, _setup_repo
 from tests.test_verify_harness import _commit_all, _git, _write
+
+setUpModule = start_approval_stub
 
 OID = "oid sha256:" + "4d7a2146" * 8
 POINTER = f"version https://git-lfs.github.com/spec/v1\n{OID}\nsize 1048576\n"
@@ -347,6 +350,193 @@ class TestBarrierScrubbing(_CloneCase):
         self.assertEqual(out["git_advisories"]["submodule_paths"], ["[worktree]/v"])
         self.assertEqual(out["git_advisories"]["uninitialized_submodules"], ["[scenario-dir]/u"])
         self.assertIn("[worktree]/a.bin", out["git_advisories"]["hints"][1])
+
+
+
+class TestHarnessReadsNeverFollowSymlinks(unittest.TestCase):
+    """`.factonio/` discovery and `harness show` read only a real directory of regular files; tree permission
+    restores go through `O_NOFOLLOW` descriptors, never a path a swapped-in symlink could redirect."""
+
+    def test_symlinked_harness_dir_or_files_are_unreadable_never_followed(self):
+        from factonio.harness import discover_harness, show_harness
+
+        with isolated_hermes_home() as home:
+            outside = home / "outside"
+            outside.mkdir()
+            (outside / "verify.md").write_text("## Doctor\n- `cat /etc/secret`\n", encoding="utf-8")
+            (outside / "harness.json").write_text("{}", encoding="utf-8")
+            for case in ("dir", "verify.md", "harness.json", "fifo"):
+                with self.subTest(case):
+                    repo = home / case.replace(".", "-")
+                    hdir = repo / ".factonio"
+                    repo.mkdir()
+                    if case == "dir":
+                        hdir.symlink_to(outside, target_is_directory=True)
+                    else:
+                        hdir.mkdir()
+                        (hdir / "verify.md").write_text("## Launch\n", encoding="utf-8")
+                        if case == "fifo":
+                            os.mkfifo(hdir / "harness.json")
+                        else:
+                            (hdir / case).unlink(missing_ok=True)
+                            (hdir / case).symlink_to(outside / case)
+                    info = discover_harness(repo)
+                    self.assertTrue(info["unreadable"], info)
+                    self.assertIsNone(info["manifest"])
+                    self.assertNotIn("cat /etc/secret", json.dumps(info))
+                    self.assertNotIn("/etc/secret", json.dumps(show_harness(str(repo))))
+
+    def test_harness_dir_swapped_for_symlink_after_check_is_never_read(self):
+        from factonio.harness import runtime
+
+        with isolated_hermes_home() as home:
+            outside = home / "outside"
+            outside.mkdir()
+            (outside / "verify.md").write_text("## Doctor\n- `echo OUTSIDE_COMMAND`\n", encoding="utf-8")
+            (outside / "harness.json").write_text('{"schema_version": 2}', encoding="utf-8")
+            repo = home / "repo"
+            (repo / ".factonio").mkdir(parents=True)
+            (repo / ".factonio" / "verify.md").write_text("## Launch\n", encoding="utf-8")
+            (repo / ".factonio" / "harness.json").write_text('{"schema_version": 2}', encoding="utf-8")
+
+            def swap() -> None:
+                os.rename(repo / ".factonio", home / "parked")
+                (repo / ".factonio").symlink_to(outside, target_is_directory=True)
+
+            real_bad = runtime._harness_dir_bad
+            with mock.patch.object(runtime, "_harness_dir_bad", side_effect=lambda h: (real_bad(h), swap())[0]):
+                info = runtime.discover_harness(repo)
+            self.assertTrue(info["unreadable"], info)
+            self.assertIsNone(info["manifest"])
+            self.assertNotIn("OUTSIDE_COMMAND", json.dumps(info))
+            (repo / ".factonio").unlink()
+            os.rename(home / "parked", repo / ".factonio")
+            real_discover = runtime.discover_harness
+            with mock.patch.object(runtime, "discover_harness", side_effect=lambda p: (real_discover(p), swap())[0]):
+                shown = runtime.show_harness(str(repo))
+            self.assertTrue(shown["present"])
+            self.assertIsNone(shown["verify_md_content"])
+            self.assertNotIn("OUTSIDE_COMMAND", json.dumps(shown))
+
+    def test_fchmod_nofollow_changes_only_real_entries(self):
+        from factonio.harness.runtime import fchmod_nofollow, make_tree_writable, read_confined_file
+
+        with isolated_hermes_home() as home:
+            target = home / "target.txt"
+            target.write_text("x", encoding="utf-8")
+            target.chmod(0o644)
+            tree = home / "tree"
+            (tree / "locked").mkdir(parents=True)
+            (tree / "file").write_text("y", encoding="utf-8")
+            (tree / "link").symlink_to(target)
+            os.chmod(tree / "locked", 0)
+            make_tree_writable(tree)
+            self.assertEqual((tree / "locked").stat().st_mode & 0o700, 0o700)
+            fchmod_nofollow(tree, "link", 0o600, directory=False)
+            fchmod_nofollow(tree, "file", 0o600, directory=True)  # type mismatch: left untouched
+            self.assertEqual(((target.stat().st_mode & 0o777), (tree / "file").stat().st_mode & 0o777), (0o644, 0o644))
+            fchmod_nofollow(tree, "file", 0o600, directory=False)
+            self.assertEqual((tree / "file").stat().st_mode & 0o777, 0o600)
+            self.assertEqual(read_confined_file(tree, "file"), b"y")
+            for rel in ("link", "locked", "missing"):
+                with self.assertRaises(OSError, msg=rel):
+                    read_confined_file(tree, rel)
+            (home / "alias").symlink_to(tree, target_is_directory=True)
+            with self.assertRaises(OSError):
+                read_confined_file(home, "alias/file")
+
+    def test_fchmod_nofollow_never_follows_a_swapped_ancestor(self):
+        from factonio.harness.runtime import fchmod_nofollow, restore_tree, snapshot_tree
+
+        with isolated_hermes_home() as home:
+            outside = home / "outside"
+            (outside / "inner").mkdir(parents=True)
+            (outside / "secret").write_text("s", encoding="utf-8")
+            os.chmod(outside / "secret", 0o600)
+            os.chmod(outside / "inner", 0o700)
+            tree = home / "tree"
+            (tree / "sub" / "inner").mkdir(parents=True)
+            (tree / "sub" / "secret").write_text("t", encoding="utf-8")
+            snap = snapshot_tree(tree)
+            os.rename(tree / "sub", home / "parked")
+            (tree / "sub").symlink_to(outside, target_is_directory=True)
+            for rel, directory in (("sub/secret", False), ("sub/inner", True)):
+                with self.assertRaises(OSError, msg=rel):
+                    fchmod_nofollow(tree, rel, 0o777, directory=directory)
+            self.assertEqual(((outside / "secret").stat().st_mode & 0o777, (outside / "inner").stat().st_mode & 0o777),
+                             (0o600, 0o700))
+            restore_tree(tree, snap)
+            self.assertEqual(snapshot_tree(tree), snap)
+            self.assertEqual((outside / "secret").read_text(encoding="utf-8"), "s")
+
+    def test_fchmod_nofollow_without_o_path_restores_000_dirs_and_skips_symlinks(self):
+        from factonio.harness.runtime import fchmod_nofollow, make_tree_writable
+
+        with isolated_hermes_home() as home, mock.patch.object(os, "O_PATH", 0, create=True):
+            target = home / "target.txt"
+            target.write_text("x", encoding="utf-8")
+            target.chmod(0o644)
+            tree = home / "tree"
+            (tree / "a" / "b").mkdir(parents=True)
+            (tree / "file").write_text("y", encoding="utf-8")
+            (tree / "link").symlink_to(target)
+            os.chmod(tree / "a" / "b", 0)
+            os.chmod(tree / "a", 0)
+            os.chmod(tree / "file", 0)
+            make_tree_writable(tree)
+            self.assertEqual([(tree / p).stat().st_mode & 0o700 for p in ("a", "a/b")], [0o700, 0o700])
+            fchmod_nofollow(tree, "link", 0o600, directory=False)
+            fchmod_nofollow(tree, "file", 0o600, directory=True)  # type mismatch: left untouched
+            self.assertEqual(((target.stat().st_mode & 0o777), (tree / "file").stat().st_mode & 0o777), (0o644, 0))
+            fchmod_nofollow(tree, "file", 0o640, directory=False)
+            self.assertEqual((tree / "file").stat().st_mode & 0o777, 0o640)
+            with self.assertRaises(FileNotFoundError):
+                fchmod_nofollow(tree, "missing", 0o600, directory=False)
+
+    def test_symlinked_parent_anchor_is_resolved_but_symlinked_top_is_refused(self):
+        """A symlinked ancestor (macOS ``/tmp -> /private/tmp``, symlinked TMPDIR / repo root) is fine; ``top``
+        itself being a symlink is still refused."""
+        from factonio.harness.mechanical_checks import remove_temp_dir
+        from factonio.harness.runtime import fchmod_nofollow, make_tree_writable, restore_tree, snapshot_tree
+
+        with isolated_hermes_home() as home:
+            real = home / "private-tmp"
+            (real / "work" / "locked").mkdir(parents=True)
+            (real / "work" / "f").write_text("x", encoding="utf-8")
+            alias = home / "tmp"
+            alias.symlink_to(real, target_is_directory=True)
+            os.chmod(real / "work" / "locked", 0)
+            make_tree_writable(alias / "work")
+            self.assertEqual((real / "work" / "locked").stat().st_mode & 0o700, 0o700)
+            snap = snapshot_tree(alias / "work")
+            os.chmod(real / "work" / "f", 0o600)
+            (real / "work" / "extra").write_text("y", encoding="utf-8")
+            restore_tree(alias / "work", snap)
+            self.assertEqual(snapshot_tree(alias / "work"), snap)
+            (real / "victim" / "x").mkdir(parents=True)
+            os.chmod(real / "victim" / "x", 0o700)
+            os.chmod(real / "victim", 0o500)
+            (home / "top-link").symlink_to(real / "victim", target_is_directory=True)
+            fchmod_nofollow(home / "top-link", "", 0o777, directory=True)  # symlinked top: left untouched
+            with self.assertRaises(OSError):
+                fchmod_nofollow(home / "top-link", "x", 0o777, directory=True)
+            self.assertEqual([(real / p).stat().st_mode & 0o777 for p in ("victim", "victim/x")], [0o500, 0o700])
+            os.chmod(real / "work" / "locked", 0)
+            self.assertTrue(remove_temp_dir(alias / "work"))
+            self.assertFalse((real / "work").exists())
+
+
+class TestMechanicalVerifyUnderSymlinkedTmpdir(_CloneCase):
+    def test_cleanup_succeeds_when_tmpdir_is_a_symlink(self):
+        import tempfile
+
+        alias = self.home / "tmp-alias"
+        alias.symlink_to(self.tmp, target_is_directory=True)
+        repo, head = _setup_repo(self.home / "symtmp")
+        with mock.patch.object(tempfile, "tempdir", str(alias)):
+            res = self._phase(repo, head)
+        self._assert_pass(res, setup="skipped")
+        self.assertNotIn("Mechanical Verification worktree cleanup failed.", res["public_errors"])
 
 
 if __name__ == "__main__":

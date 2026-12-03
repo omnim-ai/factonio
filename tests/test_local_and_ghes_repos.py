@@ -17,7 +17,7 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub
-from tests._repo_fixtures import _cli, _commit, _get_task, _git, _git_env, _set_repo_field, _tools
+from tests._repo_fixtures import _cli, _commit, _get_task, _git, _git_env, _set_repo_field, _tools, seed_local_verification
 
 if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
@@ -122,7 +122,9 @@ class TestParseRepoSpec(unittest.TestCase):
                      f"git@{GHE}:acme/app.git", f"ssh://git@{GHE}/acme/app", "https://GHE.Example.COM/acme/app"):
             with self.subTest(spec=spec):
                 self.assertEqual(parse_repo_spec(spec), ("acme/app", "acme-app", GHE))
-        self.assertEqual(parse_repo_spec(" acme/app ", host=GHE), ("acme/app", "acme-app", GHE))
+        self.assertEqual(parse_repo_spec("acme/app", host=GHE), ("acme/app", "acme-app", GHE))
+        with self.assertRaises(ValueError):
+            parse_repo_spec(" acme/app ", host=GHE)
         self.assertEqual(parse_repo_spec(f"https://{GHE}/acme/app", host=GHE)[2], GHE)
 
     def test_fails_closed(self):
@@ -322,6 +324,9 @@ class TestLocalRegistration(unittest.TestCase):
             for value in ("auto", " AUTO "):
                 with self.subTest(value=value), self.assertRaises(ValueError):
                     update_repo("local-app", publish_policy=value)
+            for branch in (" main", "main ", "\u00a0main"):
+                with self.subTest(branch=branch), self.assertRaisesRegex(ValueError, "whitespace"):
+                    update_repo("local-app", default_branch=branch)
             self.assertEqual(_store(home), before)
             _set_repo_field("local-app", local_only=None)
             with self.assertRaises(ValueError):  # the `local/` name alone still forbids auto
@@ -353,8 +358,55 @@ class TestLocalRegistration(unittest.TestCase):
             self.assertEqual(schema["properties"]["local_only"]["type"], "boolean")
             self.assertEqual(schema["properties"]["host"]["type"], "string")
 
+    def test_path_only_refuses_a_malformed_network_origin_instead_of_downgrading(self):
+        from factonio.repos import add_repo
+
+        with isolated_hermes_home() as home:
+            bare = home / "mirror.git"
+            _git(home, "init", "-q", "--bare", str(bare))
+            ok = {"none": None, "fs": str(bare), "gh": "https://github.com/acme/ok"}
+            for name, origin in ok.items():
+                entry = add_repo(None, local_path=str(_local_git(home, name, origin=origin)), clone=False,
+                                 inspect_remote=False)["repo"]
+                self.assertEqual((entry["repo"], entry["local_only"]), (f"local/{name}", True))
+            before = _store(home)
+            run = _cli()
+            for i, origin in enumerate(("https://github.com/not-a-repository", "git@github.com:solo",
+                                        "https://gitlab.com/acme/app", "https://user:tok@github.com/x")):
+                checkout = _local_git(home, f"bad{i}", origin=origin)
+                with self.subTest(origin=origin):
+                    with self.assertRaisesRegex(ValueError, "network origin"):
+                        add_repo(None, local_path=str(checkout), clone=False, inspect_remote=False)
+                    code, out, err = run("add", "--path", str(checkout), "--no-clone")
+                    self.assertNotEqual(code, 0, out)
+                    self.assertNotIn("tok", out + err)
+                    self.assertEqual(_store(home), before)
+            explicit = add_repo(None, local_only=True, local_path=str(home / "work" / "bad0"))["repo"]
+            self.assertEqual(explicit["repo"], "local/bad0")
+
 
 class TestForgeIdentitySeparation(unittest.TestCase):
+    def test_padded_repo_specs_fail_closed_on_every_registration_entrypoint(self):
+        from factonio.repos import add_repo
+
+        with isolated_hermes_home() as home:
+            repo = _local_git(home)
+            gh, git = _NoGh(), mock.MagicMock(side_effect=AssertionError("unexpected git call"))
+            run, handler = _cli(), _tools()["factonio_add_repo"]["handler"]
+            specs = ("org/repo\n", "\norg/repo", "https://github.com/org/repo\n", "local/demo\n", " org/repo",
+                     "org/repo ", "org/repo\r", "\tlocal/demo")
+            with mock.patch("factonio.repos._run_gh", gh), mock.patch("factonio.repos.inspect_github_repo", gh), \
+                    mock.patch("factonio.repos._run_git_ro", git):
+                for spec in specs:
+                    with self.subTest(spec=spec):
+                        with self.assertRaises(ValueError):
+                            add_repo(spec, local_path=str(repo), clone=False, inspect_remote=False)
+                        code, _, _ = run("add", spec, "--path", str(repo), "--no-clone", "--json")
+                        self.assertNotEqual(code, 0)
+                        res = json.loads(handler({"repo": spec, "local_path": str(repo), "clone": False}))
+                        self.assertIn("error", res)
+            self.assertEqual((gh.calls, git.call_count, _store(home)), ([], 0, {}))
+
     def test_remote_local_owner_never_overwrites_or_registers(self):
         from factonio.repos import add_repo
 
@@ -606,7 +658,8 @@ class TestGhesRegistration(unittest.TestCase):
 
         foreign = ("https://github.com.evil/acme/app.git", "https://gitlab.com/acme/app.git",
                    f"git@{GHE}:acme/app.git", "git@github.com.evil:acme/app.git", "github.com.evil:acme/app.git",
-                   "ssh://git@gitlab.com/acme/app")
+                   "ssh://git@gitlab.com/acme/app", "ssh://github.com/acme/app", "https://github.com/acme",
+                   "https://github.com/../app.git", "https://github.com/-acme/app.git", "https://github.com/acme/app?x")
         with isolated_hermes_home() as home:
             good = _local_git(home, "good", origin="https://github.com/acme/app.git")
             mirror = _local_git(home, "mirror", origin=str(home / "bare.git"))
@@ -633,8 +686,7 @@ class TestGhesRegistration(unittest.TestCase):
         from factonio.repos.registry import _parse_github_origin
 
         ok = ("https://alice@github.com/acme/app.git", "https://alice:tok@GitHub.com/acme/app.git",
-              "git://github.com/acme/app.git", "ssh://alice@github.com:22/acme/app", "ssh://github.com/acme/app",
-              "github.com:acme/app.git")
+              "git://github.com/acme/app.git", "ssh://alice@github.com:22/acme/app", "github.com:acme/app.git")
         with isolated_hermes_home() as home:
             repos = [_local_git(home, f"ok{i}", origin=url) for i, url in enumerate(ok)]
             with mock.patch("factonio.repos._run_gh", _NoGh()):
@@ -757,6 +809,7 @@ class TestGhesPropagation(unittest.TestCase):
                 "graphql": {"data": {"repository": {"pullRequests": {
                     "nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}}}},
             })
+            seed_local_verification("acme/app", "feat/x", sha, "trunk")
             with mock.patch("factonio.repos._run_gh", gh), mock.patch("factonio.issues._run_gh", gh):
                 pub = publish_pr("acme-app", "feat/x", expected_head_sha=sha, title="T", remote="pushme")
                 self.assertTrue(pub["published"], pub)

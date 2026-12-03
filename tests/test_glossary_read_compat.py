@@ -108,13 +108,13 @@ class TestVocabularyAliases(unittest.TestCase):
 
 class TestValidateUnitSlug(unittest.TestCase):
     def test_accepts_and_normalizes(self):
-        for raw, want in (("a", "a"), ("unit-1", "unit-1"), ("  Foundation-Read-Compat ", "foundation-read-compat"),
+        for raw, want in (("a", "a"), ("unit-1", "unit-1"), ("Foundation-Read-Compat", "foundation-read-compat"),
                           ("0", "0"), ("a" * 64, "a" * 64), ("a-b-c9", "a-b-c9")):
             self.assertEqual(validators.validate_unit_slug(raw), want)
             self.assertEqual(validators.validate_unit_slug(validators.validate_unit_slug(raw)), want)
 
     def test_fails_closed(self):
-        bad = ("", "   ", "-a", "a-", "a_b", "a b", "a.b", "a/b", "a" * 65, "unit\n", "u\x00n", "u\x1b[31mn",
+        bad = ("", "   ", " a", "a ", " unit-1 ", "\u00a0a", "-a", "a-", "a_b", "a b", "a.b", "a/b", "a" * 65, "unit\n", "u\x00n", "u\x1b[31mn",
                "u\u2028n", "u\x7fn", "\x9bx", "holdout", "my-holdout-unit", "hold-out", "h\u200bi", "ünit",
                "a`b", *NON_STRINGS)
         for value in bad:
@@ -124,7 +124,7 @@ class TestValidateUnitSlug(unittest.TestCase):
     def test_field_name_in_error(self):
         with self.assertRaisesRegex(ValueError, "^unit_slug "):
             validators.validate_unit_slug(None, field="unit_slug")
-        with self.assertRaisesRegex(ValueError, r"\^\[a-z0-9\]"):
+        with self.assertRaisesRegex(ValueError, r"\\A\[a-z0-9\]"):
             validators.validate_unit_slug("Bad Slug")
 
 
@@ -863,7 +863,7 @@ class TestCliAlias(unittest.TestCase):
         expected = {"add", "update", "edit", "remove", "list", "models", "trail", "eval", "metrics", "status", "verify"}
         self.assertTrue(expected <= set(_Cli().subcommands()))
         source = (PLUGIN_ROOT / "commands.py").read_text(encoding="utf-8")
-        self.assertEqual(len(re.findall(r"\badd_parser\(", source)), 23)
+        self.assertEqual(len(re.findall(r"\badd_parser\(", source)), 24)
 
     def test_help_text_uses_glossary_terms(self):
         cli = _Cli()
@@ -1056,7 +1056,7 @@ class TestDashboardPatchAlias(unittest.TestCase):
             keys_before = set(client.get("/api/plugins/factonio/repos").json())
             _seed_shadow(home)
             for body, expected in (({"max_retries": 5}, 5), ({"max_fix_rounds": 6, "max_retries": 6}, 6)):
-                r = client.patch(url, json=body)
+                r = client.patch(url, json={**body, "confirmed": True})
                 self.assertEqual(r.status_code, 200, r.text)
                 self.assertEqual(r.json()["repo"]["max_fix_rounds"], expected)
                 self.assertNotIn("max_retries", _entry(home))
@@ -1064,7 +1064,7 @@ class TestDashboardPatchAlias(unittest.TestCase):
             bodies = [{key: bad} for key in ("max_retries", "max_fix_rounds") for bad in INVALID]
             for body in bodies + [{"max_fix_rounds": 2, "max_retries": 3}, {"max_fix_rounds": 5, "max_retries": None}]:
                 with self.subTest(body=body):
-                    r = client.patch(url, json=body)
+                    r = client.patch(url, json={**body, "confirmed": True})
                     self.assertEqual(r.status_code, 422, r.text)
             self.assertEqual(_store_bytes(home), before)
             listing = client.get("/api/plugins/factonio/repos").json()

@@ -490,13 +490,46 @@ class TestCaptureAndMetrics(unittest.TestCase):
             finally:
                 locked.chmod(0o700)
 
+    def test_history_and_trail_fail_closed_on_an_unusable_trail_db_path(self):
+        from factonio import trail
+
+        def directory(p: Path) -> None:
+            p.mkdir()
+
+        def dangling(p: Path) -> None:
+            p.symlink_to(p.parent / "missing.db")
+
+        def corrupt(p: Path) -> None:
+            p.write_bytes(b"not sqlite" * 64)
+
+        cases = [("absent", None, 200), ("directory", directory, 503), ("dangling symlink", dangling, 503),
+                 ("corrupt", corrupt, 503)]
+        if hasattr(os, "mkfifo"):
+            cases.append(("fifo", os.mkfifo, 503))
+        for name, make, status in cases:
+            with self.subTest(name), isolated_hermes_home():
+                path = trail.trail_db_path()
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if make is not None:
+                    make(path)
+                client = _api_client("factonio_test_history_unusable")
+                r = client.get("/api/plugins/factonio/metrics/history")
+                self.assertEqual(r.status_code, status, r.text)
+                if status == 503:
+                    self.assertEqual(r.json(), {"detail": "trail.db metric history unavailable"})
+                    self.assertEqual(client.get("/api/plugins/factonio/trail").json(), {"detail": "trail.db unreadable"})
+                else:
+                    self.assertEqual((r.json()["snapshots"], r.json()["summary"]["total"]), ([], 0))
+                    self.assertEqual(client.get("/api/plugins/factonio/trail").status_code, 200)
+                    self.assertFalse(os.path.lexists(path))  # reads never create the store
+
 
 class TestMilestoneHooks(unittest.TestCase):
     def test_confirmed_merge_captures_snapshot_and_queued_merge_does_not(self):
         from factonio import trail
-        from tests._repo_fixtures import HEAD_SHA, FakeGh, _pr
+        from tests._repo_fixtures import HEAD_SHA, FakeGh, _pr, auto_policy_gate
 
-        with isolated_hermes_home() as home, _no_worker_env():
+        with isolated_hermes_home() as home, _no_worker_env(), auto_policy_gate():
             _register(home, "acme/sample")
             _seed_kanban_db(home / "kanban.db", time.time())
             tools = _tools()
@@ -1319,6 +1352,9 @@ class TestSeamsReachEverySubmodule(unittest.TestCase):
         with isolated_hermes_home() as home:
             db = _minimal_kanban(home / "kanban.db")
             arenas = [{"arena_id": "ar_1"}]
+            report = home / "root" / "plugin-data" / "factonio" / "runs" / "acme" / "investigation.md"
+            report.parent.mkdir(parents=True)
+            report.write_text("# Root cause\n", encoding="utf-8")
             with mock.patch.object(metrics, "list_repos", return_value={"acme": {"repo": "o/acme", "max_fix_rounds": 4}}), \
                     mock.patch.object(metrics, "resolve_default_max_fix_rounds", return_value=2), \
                     mock.patch.object(metrics, "list_arena_summaries", return_value=arenas) as arena, \
@@ -1331,11 +1367,64 @@ class TestSeamsReachEverySubmodule(unittest.TestCase):
             arena.assert_called_once_with(tenants=["acme"], db_path=db)
             ws = out["workstreams"]["acme"]
             self.assertEqual((ws["kind"], ws["max_fix_rounds"], ws["merged_prs"]), ("investigate", 4, ["m"]))
-            self.assertTrue(ws["report_path"].startswith(str(home / "root")))
+            self.assertEqual((ws["report_exists"], "report_path" in ws), (True, False))
             with mock.patch.object(metrics, "list_repos", side_effect=OSError("io")), \
                     mock.patch.object(metrics, "logger") as log:
                 metrics.thread_cards(db, trail_db=home / "t.db")
             log.debug.assert_called_once()
+
+
+class TestConfinedReportExists(unittest.TestCase):
+    """`/cards` ``report_exists`` reads only ``<runs>/<safe tenant>/investigation.md`` through pinned no-follow fds."""
+
+    def _exists(self, home: Path, db: Path, body: str = "") -> bool:
+        from factonio import metrics
+
+        with mock.patch.object(metrics, "workstream_modes_from_trail", return_value={"acme": {"kind": "investigate"}}), \
+                mock.patch.object(metrics, "get_root_hermes_home_path", return_value=home / "root"):
+            if body:
+                with contextlib.closing(sqlite3.connect(db)) as conn, conn:
+                    conn.execute("UPDATE tasks SET body = ?", (body,))
+            ws = metrics.thread_cards(db, trail_db=home / "t.db")["workstreams"]["acme"]
+        self.assertNotIn("report_path", ws)
+        return ws["report_exists"]
+
+    def test_only_a_regular_non_empty_file_under_the_run_dir_counts(self):
+        with isolated_hermes_home() as home:
+            db = _minimal_kanban(home / "kanban.db")
+            real_runs = home / "real-runs"
+            run = real_runs / "acme"
+            run.mkdir(parents=True)
+            (home / "root" / "plugin-data" / "factonio").mkdir(parents=True)
+            # A symlinked runs root is the trusted anchor (macOS /tmp -> /private/tmp): it resolves.
+            (home / "root" / "plugin-data" / "factonio" / "runs").symlink_to(real_runs, target_is_directory=True)
+            outside = home / "elsewhere.md"
+            outside.write_text("# forged\n", encoding="utf-8")
+            self.assertFalse(self._exists(home, db))  # warm-up: one-off lazy imports/handles are not a per-call leak
+            fds = len(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else None
+            forged = f"- Mode: `investigate`\n- Investigation report path: `{outside}`\n"
+            self.assertFalse(self._exists(home, db, forged))  # a card-stamped path is never consulted
+            report = run / "investigation.md"
+            report.write_text("", encoding="utf-8")
+            self.assertFalse(self._exists(home, db))
+            report.write_text("# Root cause\n", encoding="utf-8")
+            self.assertTrue(self._exists(home, db))
+            report.unlink()
+            report.symlink_to(outside)
+            self.assertFalse(self._exists(home, db))
+            report.unlink()
+            report.mkdir()
+            self.assertFalse(self._exists(home, db))
+            report.rmdir()
+            os.mkfifo(report)
+            self.assertFalse(self._exists(home, db))
+            report.unlink()
+            run.rename(home / "moved")
+            (home / "moved" / "investigation.md").write_text("# Root cause\n", encoding="utf-8")
+            run.symlink_to(home / "moved", target_is_directory=True)
+            self.assertFalse(self._exists(home, db))
+            if fds is not None:
+                self.assertEqual(len(os.listdir("/proc/self/fd")), fds)
 
 
 class TestVerificationSeams(unittest.TestCase):

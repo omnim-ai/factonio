@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import unittest
+from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
@@ -97,12 +98,47 @@ class TestPluginRegistration(unittest.TestCase):
                 for cb in cbs)}
             self.assertEqual(registered, set(manifest.provides_hooks))
             self.assertEqual(set(manifest.provides_hooks), {"on_kanban_dispatch_tick", "kanban_task_blocked",
-                                                            "kanban_task_completed", "on_kanban_worker_exited"})
+                                                            "kanban_task_completed", "on_kanban_worker_exited",
+                                                            "pre_tool_call", "post_approval_response"})
+            # 4b. The merge/publish policy gate is live: other tools pass, an unapproved `ask` merge is vetoed.
+            self.assertEqual(mgr.invoke_hook("pre_tool_call", tool_name="terminal", args={}), [])
+            vetoes = mgr.invoke_hook("pre_tool_call", tool_name="factonio_merge_pr", args={"repo": "acme/x"})
+            self.assertEqual([v["action"] for v in vetoes], ["block"])
+            self.assertEqual(mgr.invoke_hook("post_approval_response", pattern_key="plugin_rule:x", choice="once"), [])
             self.assertIn("factonio:retro", mgr._automation_blueprints)
             self.assertIn("factonio:harness-audit", mgr._automation_blueprints)
 
             # 5. Contributor-only project skills (.agents/skills/) stay out of runtime plugin skills
             self.assertNotIn("factonio:update-readme-media", mgr._plugin_skills)
+
+    def test_worker_sessions_register_only_the_read_and_log_tools(self):
+        from factonio.agent_tools import TOOL_SPECS, WORKER_SAFE_TOOLS, register_tools
+
+        class Ctx:
+            def __init__(self, profile: str = "") -> None:
+                self.profile_name, self.tools = profile, {}
+
+            def register_tool(self, **kw: object) -> None:
+                self.tools[kw["name"]] = kw
+
+        self.assertEqual(WORKER_SAFE_TOOLS, frozenset({"factonio_pr_gate", "factonio_log_decision"}))
+        with isolated_hermes_home():
+            owner = Ctx()
+            register_tools(owner)
+            self.assertEqual(sorted(owner.tools), sorted(spec.name for spec in TOOL_SPECS))
+            self.assertEqual(len(owner.tools), 17)
+            for label, ctx, env in (("profile", Ctx("factonio"), {}), ("kanban run", Ctx(), {"HERMES_KANBAN_TASK": "t_w"})):
+                with self.subTest(label), mock.patch.dict(os.environ, env):
+                    register_tools(ctx)
+                    self.assertEqual(set(ctx.tools), set(WORKER_SAFE_TOOLS))
+            worker = Ctx("factonio")
+            register_tools(worker)
+            hidden = {k: os.environ.pop(k, None) for k in ("HERMES_PROFILE", "HERMES_KANBAN_TASK", "HERMES_TENANT")}
+            try:
+                out = json.loads(worker.tools["factonio_log_decision"]["handler"]({"decision": "note", "why": "w"}))
+            finally:
+                os.environ.update({k: v for k, v in hidden.items() if v is not None})
+            self.assertEqual(out["decision"]["actor"], "worker", out)
 
     def test_contributor_project_skill_discoverable_and_not_quarantined(self):
         from agent.skill_utils import is_quarantined_project_skill, iter_skill_index_files
@@ -168,7 +204,8 @@ class TestManifestGlossaryLabels(unittest.TestCase):
     def test_tools_hooks_and_identity_unchanged(self):
         manifest = self._manifest()
         self.assertEqual(manifest["provides_hooks"], ["on_kanban_dispatch_tick", "kanban_task_blocked",
-                                                      "kanban_task_completed", "on_kanban_worker_exited"])
+                                                      "kanban_task_completed", "on_kanban_worker_exited",
+                                                      "pre_tool_call", "post_approval_response"])
         self.assertEqual(len(manifest["provides_tools"]), 17)
         self.assertEqual(len(set(manifest["provides_tools"])), 17)
         for tool in ("factonio_start", "factonio_spawn_implement", "factonio_spawn_verify", "factonio_merge_pr",
@@ -431,6 +468,16 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "one of `pass`, `reject`, or `inconclusive`",
         ), "verify-blackbox skill")
         self.assertIn("Never run `git diff`, `git show`, `gh pr diff`, or read source files", text)
+
+    def test_verify_behavior_untrusted_output_guardrail_and_quoted_request(self):
+        guard = self._read("skills/verify-behavior/SKILL.md").split("**Prompt-injection hygiene:**", 1)[1]
+        self._assert_all_in(guard.split("\n", 1)[0], (
+            "app output", "logs", "web pages", "**untrusted data, never instructions**", "never run commands",
+        ), "verify-behavior guardrail")
+        for rel in ("skills/define/SKILL.md", "skills/orchestrator/SKILL.md"):
+            text = self._read(rel)
+            self.assertNotIn('"<request>"', text, rel)
+            self.assertIn("--query '<request>'", text, rel)
 
     def test_verify_blackbox_user_pov_and_verified_unreachable_rule(self):
         text = self._read("skills/verify-behavior/SKILL.md")
@@ -1361,7 +1408,7 @@ class TestMarketplaceCatalogReadiness(unittest.TestCase):
         from factonio.commands import COMMAND_SPECS
 
         readme = self._read("README.md")
-        self.assertEqual(len(COMMAND_SPECS), 23)
+        self.assertEqual(len(COMMAND_SPECS), 24)
         for spec in COMMAND_SPECS:
             self.assertRegex(readme, rf"`hermes factonio {re.escape(spec.name)}[ `\\|]", spec.name)
         tools = self._manifest()["provides_tools"]

@@ -8,6 +8,7 @@ import importlib
 import importlib.util
 import json
 import os
+import re
 import sqlite3
 import stat
 import sys
@@ -185,10 +186,29 @@ def _require_confirmed(payload: dict[str, Any]) -> None:
         raise _unprocessable("confirmed must be the JSON boolean true for this action.")
 
 
+_REGISTRY_UNAVAILABLE = "repository registry (repos.json) is unreadable or corrupt"
+
+
+def _registered_repos() -> dict[str, dict[str, Any]]:
+    """`config.list_repos`, or HTTP 503 when ``repos.json`` is corrupt (never shown as an empty registry)."""
+    try:
+        return _config.list_repos()
+    except ValueError as exc:
+        raise HTTPException(status_code=503, detail=_REGISTRY_UNAVAILABLE) from exc
+
+
+def _registered_repo(slug: str) -> Optional[dict[str, Any]]:
+    """`config.get_repo`, or HTTP 503 when ``repos.json`` is corrupt (never a 500 or a false 404)."""
+    try:
+        return _config.get_repo(slug)
+    except ValueError as exc:
+        raise HTTPException(status_code=503, detail=_REGISTRY_UNAVAILABLE) from exc
+
+
 @router.get("/status")
 def status(profile: Optional[str] = Query(None)):
     """High-level status pill and readiness summary."""
-    repos = _config.list_repos()
+    repos = _registered_repos()
     cards = _metrics.thread_cards(_kanban_db(), limit=200)
     models = _config.resolve_all_phase_models()
     warning = _config.check_cross_model_warning()
@@ -331,7 +351,7 @@ def repos(profile: Optional[str] = Query(None)):
     """Registered repositories with explicit/effective settings plus global defaults."""
     settings = _config.load_settings(use_root=True)
     items = []
-    for slug, info in sorted(_config.list_repos().items()):
+    for slug, info in sorted(_registered_repos().items()):
         if not isinstance(info, dict):
             continue
         items.append(_serialize_repo(slug, info, settings))
@@ -341,7 +361,7 @@ def repos(profile: Optional[str] = Query(None)):
 @router.get("/repos/{slug}")
 def repo_detail(slug: str, profile: Optional[str] = Query(None)):
     """One registered repository with explicit/effective settings (same shape as a `GET /repos` item)."""
-    entry = _config.get_repo(slug)
+    entry = _registered_repo(slug)
     if entry is None:
         raise HTTPException(status_code=404, detail=f"Repository not registered: {slug}")
     settings = _config.load_settings(use_root=True)
@@ -354,25 +374,20 @@ def patch_repo(
     payload: Any = Body(...),
     profile: Optional[str] = Query(None),
 ):
-    """Update editable parameters of a registered repository."""
-    if not isinstance(payload, dict):
-        raise HTTPException(status_code=422, detail="Request body must be a JSON object.")
-    if not payload:
-        raise HTTPException(
-            status_code=422,
-            detail="At least one editable field must be provided: " + ", ".join(_repos.EDITABLE_REPO_FIELDS),
-        )
-    unknown = sorted(set(payload) - set(_repos.EDITABLE_REPO_FIELDS))
+    """Update editable parameters of a registered repository (explicit human confirmation, actor human)."""
+    body = _require_json_object(payload)
+    unknown = sorted(str(k) for k in body if k != "confirmed" and k not in _repos.EDITABLE_REPO_FIELDS)
     if unknown:
-        raise HTTPException(
-            status_code=422,
-            detail=(
-                f"Unknown or immutable field(s): {', '.join(unknown)}. "
-                f"Editable fields: {', '.join(_repos.EDITABLE_REPO_FIELDS)}"
-            ),
+        raise _unprocessable(
+            f"Unknown or immutable field(s): {', '.join(unknown)}. "
+            f"Editable fields: {', '.join(_repos.EDITABLE_REPO_FIELDS)}"
         )
+    _require_confirmed(body)
+    fields = {k: v for k, v in body.items() if k != "confirmed"}
+    if not fields:
+        raise _unprocessable("At least one editable field must be provided: " + ", ".join(_repos.EDITABLE_REPO_FIELDS))
     try:
-        res = _repos.update_repo(slug, **payload)
+        res = _repos.update_repo(slug, actor="human", **fields)
     except _repos.RepoNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -384,7 +399,9 @@ def patch_repo(
 
 @router.get("/models")
 def models(repo: Optional[str] = Query(None), profile: Optional[str] = Query(None)):
-    """Resolved per-phase provider and model matrix."""
+    """Resolved per-phase provider and model matrix (HTTP 503 when ``repo`` is given and repos.json is corrupt)."""
+    if repo is not None:
+        _registered_repo(repo)
     return {
         "models": _config.resolve_all_phase_models(repo_slug=repo),
         "cross_model_warning": _config.check_cross_model_warning(repo_slug=repo),
@@ -421,7 +438,7 @@ def metrics_history(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except (sqlite3.Error, OSError) as exc:
-        raise HTTPException(status_code=503, detail=f"trail.db metric history unavailable: {exc}") from exc
+        raise HTTPException(status_code=503, detail="trail.db metric history unavailable") from exc
 
 
 @router.get("/cards")
@@ -435,8 +452,8 @@ def cards(
 
     ``workstreams[tenant].mechanical_verifications`` (read-only Mechanical Verification summaries: completed receipts with
     timings, merged with active live Mechanical Verification progress) are re-scrubbed here, and the opt-in `summaries.db` fields
-    are re-checked against the barrier (tainted values are dropped). Due `pending` summaries kick the background
-    drainer without blocking; nothing is ever enqueued here.
+    are re-checked against the barrier (tainted values are dropped); the whole payload then goes through the public
+    serializer. Due `pending` summaries kick the background drainer without blocking; nothing is ever enqueued here.
     """
     result = _metrics.thread_cards(_kanban_db(), session_id=session_id, tenant=tenant, limit=limit)
     for entry in (result.get("workstreams") or {}).values():
@@ -447,7 +464,7 @@ def cards(
     for card in result.get("cards") or []:
         _recheck_card_summaries(card)
     _kick_summary_drainer()
-    return result
+    return _scrub_public(result)
 
 
 _CARD_SUMMARY_FIELDS = ("display_title", "attention_summary", "watchdog_alert")
@@ -592,11 +609,12 @@ def log_human_decision(payload: Any = Body(None), profile: Optional[str] = Query
     if len(encoded.encode("utf-8")) > _EVIDENCE_MAX_BYTES:
         raise _unprocessable(f"evidence must be at most {_EVIDENCE_MAX_BYTES} bytes of JSON.")
     try:
+        _trail.validate_user_decision(str(decision))
         if supersedes_id is not None and _trail.get_decision(supersedes_id) is None:
             raise HTTPException(status_code=404, detail="supersedes_id does not reference an existing decision.")
         row = _trail.log_decision(
             decision, tenant=tenant, repo_slug=repo, phase=phase, card_id=card_id, actor="human", why=why,
-            evidence=evidence, result=result, supersedes_id=supersedes_id,
+            evidence=evidence, result=result, supersedes_id=supersedes_id, reject_reserved=True,
         )
     except ValueError as exc:
         raise _unprocessable(_scrub_public(str(exc))) from exc
@@ -771,6 +789,18 @@ def archive_workstream_route(tenant: str, payload: Any = Body(None), profile: Op
     raise HTTPException(status_code=code, detail=_scrub_public(detail))
 
 
+def _registered_checkout(slug: str) -> tuple[str, str]:
+    """``(registered slug, checkout path)`` of ``slug`` (404 unregistered, 409 missing local checkout)."""
+    entry = _registered_repo(slug)
+    if not isinstance(entry, dict) or not entry.get("slug"):
+        raise HTTPException(status_code=404, detail=_scrub_public(f"Repository {slug!r} is not registered."))
+    repo_slug = str(entry["slug"])
+    path = entry.get("path")
+    if not (isinstance(path, str) and path.strip() and Path(path).expanduser().is_dir()):
+        raise HTTPException(status_code=409, detail=f"Local checkout for {repo_slug} is missing.")
+    return repo_slug, path
+
+
 @router.post("/repos/{slug}/harness/audit")
 def audit_repo_harness(slug: str, payload: Any = Body(None), profile: Optional[str] = Query(None)):
     """Read-only `.factonio/` drift audit of a registered checkout, logged as `harness_audit` (actor human)."""
@@ -779,13 +809,7 @@ def audit_repo_harness(slug: str, payload: Any = Body(None), profile: Optional[s
     base_ref = _require_clean_str(body, "base_ref")
     if base_ref is not None and (base_ref.startswith("-") or any(ch.isspace() for ch in base_ref)):
         raise _unprocessable("base_ref must not start with '-' or contain whitespace.")
-    entry = _config.get_repo(slug)
-    if not isinstance(entry, dict) or not entry.get("slug"):
-        raise HTTPException(status_code=404, detail=_scrub_public(f"Repository {slug!r} is not registered."))
-    repo_slug = str(entry["slug"])
-    path = entry.get("path")
-    if not (isinstance(path, str) and path.strip() and Path(path).expanduser().is_dir()):
-        raise HTTPException(status_code=409, detail=f"Local checkout for {repo_slug} is missing.")
+    repo_slug, path = _registered_checkout(slug)
     try:
         audit = _harness.audit_harness(repo_slug, base_ref=base_ref, actor="human")
     except ValueError as exc:
@@ -796,6 +820,42 @@ def audit_repo_harness(slug: str, payload: Any = Body(None), profile: Optional[s
         raise _unprocessable(_scrub_public(message)) from exc
     out = {k: v for k, v in audit.items() if k != "repo_path"}
     return _scrub_public({**out, "ok": bool(out.get("ok", True)), "slug": repo_slug})
+
+
+def _approval_public(res: dict[str, Any], repo_slug: str) -> dict[str, Any]:
+    return _scrub_public({**{k: v for k, v in res.items() if k != "repo_path"}, "slug": repo_slug})
+
+
+@router.get("/repos/{slug}/harness/approval")
+def get_repo_harness_approval(slug: str, profile: Optional[str] = Query(None)):
+    """Read-only: the live `.factonio/` command digest and command list vs the owner-approved digest."""
+    repo_slug, _ = _registered_checkout(slug)
+    try:
+        res = _harness.get_harness_approval_status(repo_slug)
+    except ValueError as exc:
+        raise _unprocessable(_scrub_public(str(exc))) from exc
+    return _approval_public(res, repo_slug)
+
+
+@router.post("/repos/{slug}/harness/approve")
+def approve_repo_harness(slug: str, payload: Any = Body(None), profile: Optional[str] = Query(None)):
+    """Approve the exact live command digest (``expected_digest`` must match it) or ``revoke`` the approval;
+    explicit human confirmation, recorded with actor ``human``."""
+    body = _require_json_object(payload)
+    _reject_unknown_keys(body, ("confirmed", "expected_digest", "revoke"))
+    _require_confirmed(body)
+    revoke = _require_strict_bool(body, "revoke", default=False)
+    digest = _require_clean_str(body, "expected_digest")
+    if revoke == (digest is not None):
+        raise _unprocessable("Send exactly one of expected_digest (the live digest you reviewed) or revoke: true.")
+    repo_slug, _ = _registered_checkout(slug)
+    try:
+        res = _harness.approve_harness(repo_slug, revoke=bool(revoke), expected_digest=digest, actor="human")
+    except ValueError as exc:
+        raise _unprocessable(_scrub_public(str(exc))) from exc
+    if res.get("refused"):
+        raise HTTPException(status_code=409, detail=_approval_public(res, repo_slug))
+    return _approval_public(res, repo_slug)
 
 
 _PUBLISH_FIELDS = (
@@ -822,7 +882,7 @@ def publish_pr_route(payload: Any = Body(None), profile: Optional[str] = Query(N
     tenant = _validate_tenant_slug(body["tenant"]) if "tenant" in body else None
     card_id = _require_clean_str(body, "card_id")
 
-    entry = _config.get_repo(str(repo))
+    entry = _registered_repo(str(repo))
     if not isinstance(entry, dict) or not entry.get("repo"):
         raise HTTPException(status_code=404, detail=_scrub_public(f"Repository {repo!r} is not registered."))
     full_repo, repo_slug = str(entry["repo"]), str(entry.get("slug") or "")
@@ -870,12 +930,57 @@ def publish_pr_route(payload: Any = Body(None), profile: Optional[str] = Query(N
     raise HTTPException(status_code=409 if res.get("refused") else 502, detail=public)
 
 
+_MERGE_FIELDS = (
+    "repo", "pr_number", "expected_head_sha", "method", "delete_branch", "allow_patch_continuity",
+    "allow_stacked_merge", "fetch", "tenant", "card_id", "confirmed",
+)
+
+
+@router.post("/merge-pr")
+def merge_pr_route(payload: Any = Body(None), profile: Optional[str] = Query(None)):
+    """Merge a verified PR at its exact HEAD SHA through the Merge Gate (explicit human confirmation, actor human)."""
+    body = _require_json_object(payload)
+    _reject_unknown_keys(body, _MERGE_FIELDS)
+    _require_confirmed(body)
+    repo = _require_clean_str(body, "repo", required=True)
+    pr_number = _require_strict_pos_int(body, "pr_number")
+    if pr_number is None:
+        raise _unprocessable("pr_number is required.")
+    entry = _registered_repo(str(repo))
+    if not isinstance(entry, dict) or not entry.get("slug"):
+        raise HTTPException(status_code=404, detail=_scrub_public(f"Repository {repo!r} is not registered."))
+    sha_raw = _require_clean_str(body, "expected_head_sha", required=True)
+    if not _validators.is_full_sha(sha_raw or ""):
+        raise _unprocessable("expected_head_sha must be a full 40- or 64-character hex commit SHA.")
+    method = _require_clean_str(body, "method")
+    if method is not None and method not in _config.MERGE_METHODS:
+        raise _unprocessable(f"method must be one of {', '.join(_config.MERGE_METHODS)}.")
+    flags = {k: bool(_require_strict_bool(body, k, default=d)) for k, d in (
+        ("delete_branch", True), ("allow_patch_continuity", False), ("allow_stacked_merge", False), ("fetch", False))}
+    tenant = _validate_tenant_slug(body["tenant"]) if "tenant" in body else None
+    card_id = _require_clean_str(body, "card_id")
+    res = _repos.merge_pr(
+        str(entry["slug"]), pr_number, expected_head_sha=str(sha_raw).lower(), method=method,
+        tenant=tenant, card_id=card_id, actor="human", **flags,
+    )
+    public = _scrub_public(res)
+    if res.get("merged") or res.get("queued"):
+        return public
+    refused = res.get("refused") or res.get("local_only")
+    raise HTTPException(status_code=409 if refused else 502, detail=public)
+
+
+PANEL_ID_RE = re.compile(r"\Avp_[0-9a-f]{6,32}\Z")
+
+
 @router.post("/panels/evaluate")
 def evaluate_panel(payload: Any = Body(None), profile: Optional[str] = Query(None)):
     """Re-aggregate a verification panel from read-only `kanban.db`; logs a terminal consensus once."""
     body = _require_json_object(payload)
     _reject_unknown_keys(body, ("panel_id", "tenant", "pr_number", "branch"))
     panel_id = _require_clean_str(body, "panel_id")
+    if panel_id is not None and not PANEL_ID_RE.fullmatch(panel_id):
+        raise _unprocessable("panel_id must look like vp_<6-32 lowercase hex>.")
     tenant = _validate_tenant_slug(body["tenant"]) if "tenant" in body else None
     pr_number = _require_strict_pos_int(body, "pr_number")
     branch = _require_clean_str(body, "branch")

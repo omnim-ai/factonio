@@ -120,6 +120,22 @@ class TestFetchRequiredChecks(unittest.TestCase):
         self.assertEqual(info["required_checks"], ["build"])
         self.assertTrue(info["has_required_checks"])
 
+    def test_untrusted_remote_default_branch_is_validated_before_any_api_call(self):
+        from factonio import repos
+
+        for name in ("main:refs/heads/evil", "-x", "+main", "a..b", "main\n", "a b", "../../x", " main ", " main",
+                     "main\u00a0"):
+            calls: list[list[str]] = []
+
+            def fake(args, _name=name, _calls=calls, **_kw):
+                _calls.append(list(args))
+                return _proc(json.dumps({"defaultBranchRef": {"name": _name}, "url": "https://github.com/o/r"}))
+
+            with self.subTest(name=name), mock.patch("factonio.repos._run_gh", side_effect=fake):
+                with self.assertRaises(ValueError):
+                    repos.inspect_github_repo("o/r")
+                self.assertEqual([c[:2] for c in calls], [["repo", "view"]])
+
 
 class TestParseGithubOrigin(unittest.TestCase):
     def test_standard_remote_forms(self):

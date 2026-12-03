@@ -104,6 +104,17 @@ class _CountingTriage:
         return self.response
 
 
+def _bind_guard_llm(case: unittest.TestCase) -> mock.Mock:
+    """Bind a plugin ``ctx.llm`` that fails the test when called (unbound again on cleanup)."""
+    from factonio.summaries import set_plugin_llm
+
+    llm = mock.Mock()
+    llm.complete.side_effect = AssertionError("LLM must not be called")
+    set_plugin_llm(llm)
+    case.addCleanup(set_plugin_llm, None)
+    return llm
+
+
 class TestPhaseThresholds(unittest.TestCase):
     def test_phase_defaults_floor_cap_and_overrides(self):
         from factonio.config import PHASE_STALE_HEARTBEAT_MINUTES, resolve_stale_heartbeat_minutes as r
@@ -163,9 +174,7 @@ class TestPhaseThresholds(unittest.TestCase):
 
 class TestWatchdogLiveness(unittest.TestCase):
     def setUp(self) -> None:
-        self._llm = mock.patch("agent.auxiliary_client.call_llm", side_effect=AssertionError("LLM must not be called"))
-        self.llm = self._llm.start()
-        self.addCleanup(self._llm.stop)
+        self.llm = _bind_guard_llm(self)
 
     def test_is_pid_alive_real_processes(self):
         from factonio.watchdog import _is_pid_alive
@@ -426,10 +435,11 @@ class TestWatchdogLiveness(unittest.TestCase):
             f = _scan(db, now, pid_alive_fn=lambda p: True)["t_a"]
             self.assertEqual(f["kind"], "stale_running")
             self.assertIsNone(f["triage"])
-            self.llm.assert_not_called()
+            self.llm.complete.assert_not_called()
 
-    def test_explicit_repo_watchdog_model_uses_auxiliary_client(self):
+    def test_explicit_repo_watchdog_model_uses_ctx_llm_with_repo_overrides(self):
         from factonio.config import save_repos_store
+        from factonio.watchdog import run_watchdog_tick
 
         with isolated_hermes_home() as home:
             now = time.time()
@@ -438,21 +448,40 @@ class TestWatchdogLiveness(unittest.TestCase):
                                            "models": {"watchdog": {"provider": "openrouter", "model": "cheap-1"}}}})
             _add_task(db, "t_a", now=now, started_ago=3600, heartbeat_ago=3000, pid=1, tenant="acme-api-i7")
             _add_task(db, "t_other", now=now, started_ago=3600, heartbeat_ago=3000, pid=1, tenant="zzz-i1")
-            self.llm.side_effect = None
-            self.llm.return_value = "resp"
-            with mock.patch(
-                "agent.auxiliary_client.extract_content_or_reasoning",
-                return_value='{"classification": "needs_input", "rationale": "asked a question"}',
-            ):
-                found = _scan(db, now, pid_alive_fn=lambda p: True)
-            self.assertEqual(found["t_a"]["kind"], "triage_needs_input")
-            self.assertEqual(found["t_other"]["kind"], "stale_running")
-            self.assertEqual(self.llm.call_count, 1)
-            kwargs = self.llm.call_args.kwargs
-            self.assertEqual(kwargs["task"], "factonio_watchdog")
+            ctx = _FakeCtx()
+            ctx.llm = mock.Mock()
+            ctx.llm.complete.return_value = mock.Mock(text='{"classification": "needs_input", "rationale": "asked"}')
+            out = run_watchdog_tick(ctx, now=now, db_path_override=db, pid_alive_fn=lambda p: True,
+                                    runs_root=home / "none")
+            self.assertEqual({a["task_id"]: a["kind"] for a in out["alerts"]},
+                             {"t_a": "triage_needs_input", "t_other": "stale_running"})
+            self.llm.complete.assert_not_called()
+            self.assertEqual(ctx.llm.complete.call_count, 1)
+            kwargs = ctx.llm.complete.call_args.kwargs
+            self.assertEqual((kwargs["task"], kwargs["purpose"]), ("factonio_watchdog", "factonio_watchdog_triage"))
             self.assertEqual((kwargs["provider"], kwargs["model"]), ("openrouter", "cheap-1"))
             self.assertLessEqual(kwargs["timeout"], 15.0)
             self.assertLessEqual(kwargs["max_tokens"], 256)
+
+    def test_triage_degrades_on_trust_error_missing_llm_and_skips_overrides_for_aux_slots(self):
+        from agent.plugin_llm import PluginLlmTrustError
+
+        from factonio.summaries import set_plugin_llm
+
+        with isolated_hermes_home() as home:
+            now = time.time()
+            db = home / "kanban.db"
+            (home / "config.yaml").write_text(
+                "auxiliary:\n  factonio_watchdog:\n    provider: openrouter\n    model: cheap-1\n", encoding="utf-8")
+            _add_task(db, "t_a", now=now, started_ago=3600, heartbeat_ago=3000, pid=1)
+            self.llm.complete.side_effect = PluginLlmTrustError("denied")
+            f = _scan(db, now, pid_alive_fn=lambda p: True)["t_a"]
+            self.assertEqual((f["kind"], f["triage"]), ("stale_running", None))
+            self.assertNotIn("provider", self.llm.complete.call_args.kwargs, "aux slot: Hermes applies it via task")
+            set_plugin_llm(None)
+            f = _scan(db, now + 3600, pid_alive_fn=lambda p: True)["t_a"]
+            self.assertEqual((f["kind"], f["triage"]), ("stale_running", None))
+            self.assertEqual(self.llm.complete.call_count, 1)
 
     def test_tick_persists_cooldowns_and_ignores_watchdog_comments_for_dedupe(self):
         from factonio.watchdog import STATE_KEY_TRIAGE_COOLDOWNS, run_watchdog_tick
@@ -486,6 +515,34 @@ class TestWatchdogLiveness(unittest.TestCase):
                 )
             third = run_watchdog_tick(ctx, now=now + 720, **kw)
             self.assertEqual(len(third["alerts"]), 1)
+
+    def test_alerts_notifications_and_triage_context_are_barrier_scrubbed(self):
+        from factonio.watchdog import run_watchdog_tick
+
+        with isolated_hermes_home() as home:
+            now = time.time()
+            db = home / "kanban.db"
+            leak = "see /runs/x/hold-out/case.md"
+            _add_task(db, "t_a", now=now, started_ago=3600, heartbeat_ago=3000, pid=1,
+                      comments=(("human", f"ping {leak}", 3500), (leak, "ok", 3400)))
+            _add_task(db, "t_b", now=now)
+            _add_task(db, "t_c", now=now)
+            with _kanban_conn(db) as conn:
+                conn.execute("UPDATE tasks SET title = ? WHERE id = 't_a'", (f"[build] {leak}",))
+                conn.execute("UPDATE tasks SET status = 'blocked', result = ?, consecutive_failures = 9 WHERE id = 't_b'", (leak,))
+                conn.execute("UPDATE tasks SET status = 'triage', result = ? WHERE id = 't_c'", (leak,))
+            triage = _CountingTriage({"classification": "stalled", "rationale": f"looped on {leak}"})
+            sent: list[dict] = []
+            out = run_watchdog_tick(_FakeCtx(), now=now, db_path_override=db, pid_alive_fn=lambda p: True,
+                                    triage_fn=triage, runs_root=home / "none", notify_fn=sent.append)
+        alerts = {a["task_id"]: a for a in out["alerts"]}
+        self.assertEqual((set(alerts), sent), ({"t_a", "t_b", "t_c"}, out["alerts"]))
+        self.assertNotIn("hold-out", json.dumps([out, triage.calls]))
+        self.assertEqual(triage.calls[0]["recent_comments"], [{"author": "[redacted]", "body": "ok"},
+                                                               {"author": "human", "body": "[redacted]"}])
+        self.assertEqual((triage.calls[0]["title"], alerts["t_a"]["title"], alerts["t_a"]["reason"], alerts["t_c"]["reason"]),
+                         ("[redacted]", "[redacted]", "[redacted]", "[redacted]"))
+        self.assertRegex(alerts["t_b"]["reason"], r"^Blocked after 9 consecutive failures \(cap \d+\): \[redacted\]$")
 
     def test_dedup_is_kind_aware_so_escalation_alerts_once(self):
         from factonio.watchdog import run_watchdog_tick
@@ -567,9 +624,7 @@ _STARTUP_EVENTS = (("created", 12 * 60), ("claimed", 12 * 60), ("spawned", 12 * 
 
 class TestSilentStart(unittest.TestCase):
     def setUp(self) -> None:
-        self._llm = mock.patch("agent.auxiliary_client.call_llm", side_effect=AssertionError("LLM must not be called"))
-        self._llm.start()
-        self.addCleanup(self._llm.stop)
+        self.llm = _bind_guard_llm(self)
 
     def test_startup_bookkeeping_and_heartbeats_alone_flag_silent_start(self):
         with isolated_hermes_home() as home:

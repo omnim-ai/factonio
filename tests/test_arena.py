@@ -348,7 +348,8 @@ class TestEvaluateArena(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             _register(home)
-            self.assertFalse(evaluate_arena(arena_id="../../etc")["ok"])
+            with self.assertRaisesRegex(ValueError, "Invalid arena_id"):
+                evaluate_arena(arena_id="../../etc")
             self.assertFalse(evaluate_arena(arena_id="ar_ffffffffff")["ok"])
             self.assertFalse(evaluate_arena(tenant="nobody")["ok"])
             self.assertFalse(evaluate_arena()["ok"])
@@ -920,6 +921,39 @@ class TestArenaToolsAndCli(unittest.TestCase):
             code, _, err = run("arena", "spawn", "acme/svc")
             self.assertEqual(code, 1)
             self.assertIn("--request", err)
+
+    def test_padded_or_newline_arena_ids_and_tenants_fail_closed_on_every_entrypoint(self):
+        from factonio.arena import evaluate_arena
+
+        with isolated_hermes_home() as home:
+            _register(home)
+            aid = _spawn(auto_judge=False)["arena_id"]
+            tools, run = _tools(), _cli()
+            before = (_task_count(), _arena_dirs(home))
+            for bad in (f"{aid}\n", f"\n{aid}", f"{aid} ", f" {aid}", "ar_abcdef12\n"):
+                with self.subTest(arena_id=bad):
+                    with self.assertRaisesRegex(ValueError, "Invalid arena_id"):
+                        evaluate_arena(arena_id=bad)
+                    res = json.loads(tools["factonio_evaluate_arena"]["handler"]({"arena_id": bad}))
+                    self.assertNotEqual(res.get("ok"), True, res)
+                    code, _, err = run("arena", "status", "--arena-id", bad)
+                    self.assertEqual(code, 1)
+                    self.assertIn("Invalid arena_id", err)
+            for bad in ("acme-svc-arena\n", " acme-svc-arena", "my-arena-tenant\n", "clean-arena-tenant "):
+                with self.subTest(tenant=bad):
+                    with self.assertRaisesRegex(ValueError, "tenant must match"):
+                        evaluate_arena(tenant=bad)
+                    with self.assertRaisesRegex(ValueError, "tenant must match"):
+                        _spawn(tenant=bad)
+                    spawned = json.loads(tools["factonio_spawn_arena"]["handler"](
+                        {"repo": "acme/svc", "tenant": bad, "request": "x", "candidate_models": TWO_VENDORS}))
+                    self.assertNotEqual(spawned.get("ok"), True, spawned)
+                    for argv in (("arena", "status", "--tenant", bad),
+                                 ("arena", "spawn", "acme/svc", "--request", "x", "--tenant", bad, "--candidate",
+                                  TWO_VENDORS[0], "--candidate", TWO_VENDORS[1], "--no-judge")):
+                        self.assertEqual(run(*argv)[0], 1, argv)
+            self.assertEqual((_task_count(), _arena_dirs(home)), before)
+            self.assertEqual(evaluate_arena(arena_id=aid, tenant="acme-svc-arena")["arena_id"], aid)
 
 
 class TestArenaDocs(unittest.TestCase):

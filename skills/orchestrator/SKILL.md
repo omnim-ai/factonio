@@ -6,27 +6,25 @@ license: MIT
 
 # Factonio Orchestrator
 
-Coordinate Define, optional Design, Build, and isolated Verify via the `factonio` worker profile.
-
 ## When to Use
 
-- The user asks Factonio to build a feature, fix a bug, or resolve a GitHub issue on a Repository.
+- The user asks Factonio to build a feature or fix a bug or GitHub issue on a Repository.
 - A Factonio Kanban Card completes, blocks with `needs_input`, or triggers a Watchdog alert.
 - Not for quick local edits or headless `factonio` worker Cards.
 
 ## Prerequisites
 
 - The Repository is registered (`factonio_add_repo` / `hermes factonio add owner/repo`) and the worker profile is initialized (`hermes factonio init`).
-- Long form, CLI equivalents and an example: [references/workflow-reference.md](references/workflow-reference.md): `skill_view(name="factonio:orchestrator", file_path="references/workflow-reference.md")`.
+- Details and CLI equivalents: [references/workflow-reference.md](references/workflow-reference.md): `skill_view(name="factonio:orchestrator", file_path="references/workflow-reference.md")`.
 
 ## Workflow
 
 ### 1. Intake and Clarification
 
-1. Confirm registration with `factonio_status` (else `factonio_add_repo`). Ask at most one batch of clarifying questions, only on ambiguous scope.
+1. Confirm registration with `factonio_status` (else `factonio_add_repo`). Ask one batch of clarifying questions only on ambiguous scope.
    - **"No is an acceptable answer":** push back with evidence and an alternative when a request is unsafe, solved, contradicted, or not worth its cost.
-2. Change settings with `factonio_update_repo(repo, <only changed fields>)` (CLI: `hermes factonio update <repo> --publish-policy ask ...`), never by re-adding. `publish_policy` is `auto` (Build opens the PR) or `ask` (local-only until the user approves, §4b).
-3. Workstream Modes: **Feature (`kind="feature"`):** Define -> optional Design -> Build -> Verify -> Merge; **Bug (`kind="bug"`):** diagnosis first; **Quick (`kind="quick"`):** Build first; **Refactor (`kind="refactor"`):** characterization tests, zero drift; **Performance (`kind="perf"`):** 7 pre-optimization questions plus `benchmark-checklist`; **Investigation (`kind="investigate"`):** one read-only Card writes `investigation.md` at `report_path`, `skip_define` is rejected (`hermes factonio start <repo> "<request>" --kind investigate`).
+2. Change `merge_method`, `max_fix_rounds`, `default_branch` or `design_provider` with `factonio_update_repo(repo, <only changed fields>)`, never by re-adding. Policy fields are owner-only (`hermes factonio update <repo> --publish-policy ask ...` or the Dashboard). `publish_policy` is `auto` (Build opens the PR) or `ask` (local-only until the user approves, §4b).
+3. Workstream Modes: **Feature (`kind="feature"`):** Define -> optional Design -> Build -> Verify -> Merge; **Bug (`kind="bug"`):** diagnosis first; **Quick (`kind="quick"`):** Build first; **Refactor (`kind="refactor"`):** characterization tests, zero drift; **Performance (`kind="perf"`):** 7 pre-optimization questions plus `benchmark-checklist`; **Investigation (`kind="investigate"`):** one read-only Card writes `investigation.md` at `report_path`, `skip_define` is rejected (`hermes factonio start <repo> '<request>' --kind investigate`).
 4. For an Escaped Regression, pass `escaped_from="<verify_card_id>"` to `factonio_start` (Define then owes a `Verification Gap Analysis`).
 
 ### 1b. Optional Arena (Contested Specifications or Designs)
@@ -57,7 +55,7 @@ When Define reports `has_ui: true` (or the user asks) and `design_provider` is n
 4. On `reject`, spawn a Retry within `max_fix_rounds` (Behavior Check findings as symptoms only); over budget, escalate.
 5. Behavior Check `verdict: inconclusive` is **not passed**: it blocks auto-merge; fix `disclosed_limits` or ask.
 6. **Fresh worker by default:** every Retry is a new Card carrying the findings.
-7. **Attack the Premise on Retry 3:** when round 3 hits the same gate as rounds 1-2, or follows 2 consecutive rejections in one module/subsystem, the Card says probe the shared assumption and sweep the defect class (`factonio:build` §3c), then escalate.
+7. **Attack the Premise on Retry 3:** after 2 failed Retries on the same gate or module, the Card probes the shared assumption and sweeps the whole defect class (`factonio:build` §3c), then escalate.
 8. **Smart Retry re-Verify (`rigor: "high"`):** log the cheapest proving tier with `factonio_log_decision`: **Identical `git patch-id --stable`** carry the panel Verdict over; **Minor non-behavioral fix or mechanical conflict resolution** a single cross-vendor re-check; **New behavior, redesign, contract change, or large diff** the full `rigor: "high"` panel.
 
 ### 4b. Local-First Verify and Publish (`publish_policy: ask`)
@@ -82,13 +80,13 @@ When Define reports `has_ui: true` (or the user asks) and `design_provider` is n
      - **Rebase escalation cap:** before a **3rd rebase on the same PR**, stop rebasing and escalate to the user.
      - **Merge-result check on disjoint drift:** test the merge result when trunk touched used APIs.
 5. **Stacked PRs:** merge the parent, then `factonio_restack_pr(repo, parent_pr=...)`; generated overlap forces re-verify. Gate stacks with `factonio_pr_gate(repo, stack_pr_numbers=[...])` (CLI `--stack 12,13,14`) and merge only the bottom of `contiguous_ready_run`; `allow_stacked_merge: true` only for a deliberate, logged parent-branch merge.
-6. `merge_policy` `auto` calls `factonio_merge_pr(repo, pr_number, expected_head_sha=...)` after both passes; `ask` presents PR, checks, Verdicts, limits and waits.
+6. `merge_policy` `auto` calls `factonio_merge_pr(repo, pr_number, expected_head_sha=...)` after both passes; `ask` presents PR, checks, Verdicts, limits, then needs a one-shot user approval of that PR and `head_sha` (or `hermes factonio merge-pr`).
 7. **Live merge readback:** report merged only on live `MERGED`, `queued` as queued, and `local_synced`.
 
 ## Decision Trail (Show Your Work)
 
 - Factory transitions (`start`, `spawn_*`, `publish_pr`, `pr_gate`, `merge_pr`, ...) land in `trail.db` automatically; log judgment calls with `factonio_log_decision` (checkable `evidence`).
-- **Pre-Workstream recall:** `factonio_start` injects `## Prior Institutional Memory (Recall)` (`recall_count`); for contested requests run `hermes factonio trail --recall --repo <repo> --query "<request>"`.
+- **Pre-Workstream recall:** `factonio_start` injects `## Prior Institutional Memory (Recall)` (`recall_count`); for contested requests run `hermes factonio trail --recall --repo <repo> --query '<request>'`.
 - **Pre-handoff Decision Trail audit (multi-PR and `rigor: "high"` runs):** run `hermes factonio trail --audit --tenant <t> --json`, ideally reviewed by a different vendor family; list `missing_evidence`, `weak_evidence`, `unclosed_escalation`, or `gate_loosening` findings in an **Attention** section.
 
 ## Human Handoffs (Ketchup)
@@ -97,7 +95,6 @@ When stopping for a user decision (`publish_policy: ask`, `merge_policy: ask`, d
 
 ## Error Handling
 
-- **Card blocks with `needs_input`:** decide routine in-scope choices; escalate product/policy ones with a recommendation.
-- **Closing or superseding a PR:** never raw `gh pr close` a Factonio PR; `hermes factonio close-pr` (or `hermes factonio archive <tenant>`) archives its Cards too (syntax: reference).
-- **Unregistered Repository or missing `gh` auth:** suggest `hermes factonio add owner/repo` or `gh auth login`.
-- **Crash pickup (reclaimed or crashed Card):** inspect runs, comments, branch and open PR; resume (`factonio:build` §1b) or cold-restart reusing the PR. Never duplicate a Card or PR.
+- **Card blocks with `needs_input`:** decide routine in-scope choices; escalate product/policy questions with a recommendation.
+- **Closing or superseding a PR:** never raw `gh pr close` a Factonio PR; use `hermes factonio close-pr` (or `hermes factonio archive <tenant>`) so its Cards are archived too.
+- **Crash pickup (reclaimed or crashed Card):** inspect runs, branch, and open PR; respawn to resume (`factonio:build` §1b) or cold-restart reusing the PR. Never duplicate a Card or PR.

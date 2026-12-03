@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
-from ..git_cli import run_command, run_git
+from ..git_cli import minimal_subprocess_env, run_command, run_git
 from .git_ops import classify_generated_paths, diff_name_bytes, display_paths
 
 MAX_REBUILD_STEPS = 20
@@ -274,7 +274,8 @@ def run_guarded_rebuild(
     before = snapshot_worktree(wt)
     if before is None:
         return "cannot snapshot the index before the rebuild", False
-    proc = run_command(list(command), cwd=wt, timeout=REBUILD_TIMEOUT, text=False, capture_errors=True)
+    proc = run_command(list(command), cwd=wt, timeout=REBUILD_TIMEOUT, text=False, capture_errors=True,
+                       env=minimal_subprocess_env())
     if proc.returncode != 0:
         return f"generated_rebuild_command exited {proc.returncode}: {_tail(proc)}", False
     error, recreated = _hidden_change_error(wt, before, recreatable)
