@@ -2,7 +2,7 @@
   "name": "factonio",
   "label": "Factonio",
   "description": "Factonio metrics, models, thread cards, decision trail and audit, investigation reports, registered repository settings, and confirmation-gated control-plane actions (publish PR, harness audit, panel and arena evaluation, human decisions) API for Hermes Desktop",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "tab": { "path": "/factonio", "hidden": true },
   "api": "plugin_api.py"
 }
