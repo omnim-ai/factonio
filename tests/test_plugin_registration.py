@@ -1229,7 +1229,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         ref = self._read(f"skills/define/{self._API_REF}")
         self._assert_all_in(ref, (
             "## 1. Contract-first and evolution", "Hyrum's Law and the One-Version Rule", "open enums", "tolerant readers",
-            "idempotency key", "error envelope", "## 2. View-shaped read models (Summary vs. Detail)",
+            "idempotency key", "error envelope", "unless the Workstream explicitly authorizes tightening them", "## 2. View-shaped read models (Summary vs. Detail)",
             "zero raw nested child dumps", "## 3. Pagination grain and no silent truncation", "cursor/keyset pagination",
             "truncation metadata", "## 4. Query and snapshot consistency", "one read transaction/snapshot",
             "chunked `IN (...)` queries", "recent-N window", "## 5. Client data fetching, state, and rollout skew",
@@ -1256,7 +1256,8 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         audit = ref.split("## API and Client Contract Audit", 1)[1].split("\n## ", 1)[0]
         self._assert_all_in(audit, (
             "`### API & Client Contract`", "**Pagination grain and silent truncation:**", "**Summary vs. detail boundaries:**",
-            "internal filesystem or storage paths", "**Single-connection, single-snapshot consistency:**", "N+1",
+            "internal filesystem or storage paths", "unless `spec.md`'s `### API & Client Contract` explicitly specifies them",
+            "**Single-connection, single-snapshot consistency:**", "N+1",
             "recent-N window", "**Backward compatibility and rollout skew:**", "without masking `5xx`",
             "**Client races and mutation safety:**", "`AbortController`", "single-flight", "**Brownfield guardrail:**",
         ), "verify-code API audit")
@@ -1270,8 +1271,10 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "## API and Client Behavioral Probes", 1)[1].split("\n## ", 1)[0]
         self._assert_all_in(probes, (
             "strictly public-surface", "never read source files, `git diff`", "`>100` child rows spread across parents",
-            "**Summary vs. detail:**", "internal filesystem/storage paths", "unreadable or missing store fail closed",
-            "transient refresh failure keeps the existing cached content", "single-flight/idempotent",
+            "**Summary vs. detail:**", "internal filesystem/storage paths", "explicitly declares a bounded window size",
+            "Undeclared silent truncation or dropped parents fail", "a missing store behaves as the Acceptance Contract declares",
+            "unreadable or corrupt store fail closed", "transient refresh failure keeps the existing cached content",
+            "for mutations that declare idempotency", "single-flight/double-submit guard survives a background refresh",
             "**Backward-compatible client fallback (when declared):**", "`404`/`405`",
         ), "verify-behavior API probes")
 

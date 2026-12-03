@@ -13,7 +13,7 @@ Load with `skill_view(name="factonio:define", file_path="references/api-and-clie
 - Write request, response, and error schemas before handlers; the schema is the contract, handlers implement it.
 - **Hyrum's Law and the One-Version Rule:** every observable field, ordering, and error text becomes depended on, and clients cannot all upgrade at once. Prefer additive evolution (new optional fields, new endpoints) over renames or removals; use open enums and tolerant readers that ignore unknown fields and unknown enum values.
 - One consistent error envelope (for example `{"error": {"code", "message"}}`) with honest HTTP status semantics: `400`/`422` for invalid input, `404` for unknown entities, `409` for conflicts, `5xx` only for server faults.
-- Validate strictly at the boundary: wrong types, empty or whitespace-only strings, `NaN`/`inf`, and out-of-range limits are rejected, not coerced.
+- Validate strictly at the boundary of new contracts or explicitly authorized breaking changes: wrong types, empty or whitespace-only strings, `NaN`/`inf`, and out-of-range limits are rejected, not coerced. When modifying an existing endpoint, preserve its currently accepted or coerced inputs unless the Workstream explicitly authorizes tightening them.
 - Non-idempotent writes accept an idempotency key (or are naturally idempotent) so a retried request never duplicates effects.
 - Zero leaks: responses never expose internal filesystem paths, storage schema, row ids that are not public identifiers, or stack traces.
 
