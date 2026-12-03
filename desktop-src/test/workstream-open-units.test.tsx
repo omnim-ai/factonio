@@ -395,6 +395,16 @@ describe('summary-mode governing trail and lazy workstream trail', () => {
     expect(wsTrailQueries()[0]?.[1]).toBe(true)
     expect(findAll(get(sec(tree, T), byAttr('data-field', 'decisions')), byCls('fc-sb-trail-item')).map(h => h.node.props['data-id'])).toEqual(['d_note'])
   })
+  test('an open Decisions strip hidden by the Active filter stops the workstream trail; All resumes it', () => {
+    const m = mountTrails({ governing_trail: [] }, () => ok({ decisions: [] }))
+    let tree = toggleTrail(m, m.render())
+    expect(wsTrailQueries()).toEqual([[`factonio/workstream-trail/${T}/200`, true, 15000]])
+    const pill = (v: string) => { fire(find(tree, n => n.props['className'] === 'fc-sb-pill' && n.props['data-value'] === v)); m.render(); tree = m.render() }
+    pill('open')
+    expect([find(sec(tree, T), byCls('fc-sb-trail')), wsTrailQueries()]).toEqual([null, [[`factonio/workstream-trail/${T}/200`, false, false]]])
+    pill('all')
+    expect([normText(trailStrip(tree)), wsTrailQueries()[0]?.[1]]).toEqual(['Decisions No decisions recorded Open in Decision Trail ›', true])
+  })
   test('an open drawer hidden by its collapsed unit stops the workstream trail; re-expanding resumes it', () => {
     const m = mountTrails({ governing_trail: [] }, () => ok({ decisions: [] }))
     openDrawer(m, revealCard(m, m.render(), 'b150'), 'b150')

@@ -15597,7 +15597,7 @@ function useShownDrawers() {
 function useSummaryTrails(ctx, workstream, detail, ui, key, poll, retryDetail) {
   const gov = governingTrailFromMeta(detail ? workstreamMeta(detail.workstreams, workstream) : null);
   const drawers = useShownDrawers();
-  const req = workstreamTrailRequest(workstream, detail != null && (!!ui.trailOpen[key] || drawers.anyShown || !gov.present), TRAIL_LIMIT);
+  const req = workstreamTrailRequest(workstream, detail != null && (ui.status === "all" && !!ui.trailOpen[key] || drawers.anyShown || !gov.present), TRAIL_LIMIT);
   const query = useQuery({
     queryKey: [...req.queryKey],
     queryFn: () => req.path ? ctx.rest(req.path) : Promise.resolve({ decisions: [] }),

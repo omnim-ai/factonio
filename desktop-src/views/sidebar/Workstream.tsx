@@ -420,7 +420,7 @@ function useShownDrawers() {
 function useSummaryTrails(ctx: PluginContext, workstream: string, detail: CardsPayload | undefined, ui: SidebarUi, key: string, poll: number | false, retryDetail: () => unknown) {
   const gov = governingTrailFromMeta(detail ? workstreamMeta(detail.workstreams, workstream) : null)
   const drawers = useShownDrawers()
-  const req = workstreamTrailRequest(workstream, detail != null && (!!ui.trailOpen[key] || drawers.anyShown || !gov.present), TRAIL_LIMIT)
+  const req = workstreamTrailRequest(workstream, detail != null && ((ui.status === 'all' && !!ui.trailOpen[key]) || drawers.anyShown || !gov.present), TRAIL_LIMIT)
   const query = useQuery({
     queryKey: [...req.queryKey],
     queryFn: () => (req.path ? ctx.rest<TrailPayload>(req.path) : Promise.resolve<TrailPayload>({ decisions: [] })),
