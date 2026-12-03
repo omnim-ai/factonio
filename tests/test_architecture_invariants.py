@@ -391,26 +391,56 @@ class TestHermesCoreHygiene(unittest.TestCase):
 
 
 # Strict 5-layer DAG (spec "Shape A"): a module may import only from its own layer or below.
-LAYERS: dict[str, int] = {
-    "vocabulary": 0, "validators": 0, "git_cli": 0, "store_kanban": 0,
-    "config": 1, "trail": 1, "summaries": 1,
-    "verification": 2, "formal_verification": 2, "harness": 2, "harness_profiles": 2, "arena": 2, "metrics": 2, "profile_setup": 2, "eval_skills": 2,
-    "repos": 3, "watchdog": 3, "issues": 3, "orchestrator": 3, "summary_hooks": 3,
-    "commands": 4, "agent_tools": 4, "dashboard": 4, "": 4,
+LAYER_ORDER: tuple[str, ...] = ("Foundation", "Config & Storage", "Pure Core", "Domain Operations", "Adapters")
+LAYER_RANK: dict[str, int] = {name: i for i, name in enumerate(LAYER_ORDER)}
+MODULE_LAYERS: dict[str, str] = {
+    **dict.fromkeys(("vocabulary", "validators", "git_cli", "store_kanban"), "Foundation"),
+    **dict.fromkeys(("config", "trail", "summaries"), "Config & Storage"),
+    **dict.fromkeys(("verification", "formal_verification", "harness", "harness_profiles", "arena", "metrics",
+                     "profile_setup", "eval_skills"), "Pure Core"),
+    **dict.fromkeys(("repos", "watchdog", "issues", "orchestrator", "summary_hooks"), "Domain Operations"),
+    **dict.fromkeys(("commands", "agent_tools", "dashboard", ""), "Adapters"),
 }
 
 
+def _layer_name(mod: str) -> str:
+    return MODULE_LAYERS[mod.split(".")[0]]
+
+
 def _layer(mod: str) -> int:
-    return LAYERS[mod.split(".")[0]]
+    return LAYER_RANK[_layer_name(mod)]
+
+
+# Numbered layers and leaked roadmap labels are retired in favour of the named layers above. The two
+# formal-spec-covered modules keep theirs until a re-proof touches them (shrink-only ratchet).
+_RETIRED_LABEL_RE = re.compile(r"\bLayer [0-4]\b|Verification Stack Phase|\bWave [2-5]\b|\bIA v2\b|Calm Signal Spine|"
+                               r"DESIGN\.md Part 2")
+RETIRED_LABEL_RATCHET: frozenset[str] = frozenset({"formal_verification.py", "verification.py"})
+
+
+def _label_surfaces() -> list[Path]:
+    docs = [p for p in ROOT.glob("*.md") if p.name != "THIRD_PARTY_NOTICES.md"]
+    desktop = [p for ext in ("*.ts", "*.tsx") for p in (ROOT / "desktop-src").rglob(ext)]
+    return [*docs, *(ROOT / "docs").rglob("*.md"), *(ROOT / ".factonio").glob("*.*"), *desktop, *MODULES.values()]
 
 
 class TestLayeredDag(unittest.TestCase):
     def test_every_production_module_has_a_layer(self):
-        self.assertEqual(sorted(m for m in MODULES if m.split(".")[0] not in LAYERS), [])
+        self.assertEqual(sorted(m for m in MODULES if m.split(".")[0] not in MODULE_LAYERS), [])
+
+    def test_layer_order_ranks_every_named_layer(self):
+        self.assertEqual(set(MODULE_LAYERS.values()), set(LAYER_ORDER))
+        self.assertEqual([LAYER_RANK[n] for n in LAYER_ORDER], list(range(5)))
+
+    def test_no_numbered_layer_or_roadmap_labels(self):
+        found = {p.relative_to(ROOT).as_posix() for p in _label_surfaces()
+                 if _RETIRED_LABEL_RE.search(p.read_text(encoding="utf-8"))}
+        self.assertEqual(found - RETIRED_LABEL_RATCHET, set())
+        self.assertEqual(RETIRED_LABEL_RATCHET - found, set(), "stale ratchet entry, tighten RETIRED_LABEL_RATCHET")
 
     def test_imports_never_point_up_a_layer(self):
         upward = sorted(
-            f"{mod} (L{_layer(mod)}) -> {dep} (L{_layer(dep)})"
+            f"{mod} ({_layer_name(mod)}) -> {dep} ({_layer_name(dep)})"
             for mod, scan in SCANS.items()
             for dep in scan.top | scan.lazy
             if _layer(dep) > _layer(mod)
@@ -502,7 +532,7 @@ class TestStableDependencies(unittest.TestCase):
         for mod, deps in self.graph.items():
             comp = mod.split(".")[0]
             components.setdefault(comp, set()).update(d.split(".")[0] for d in deps if d.split(".")[0] != comp)
-        self.assertEqual(set(components), set(LAYERS))
+        self.assertEqual(set(components), set(MODULE_LAYERS))
         self.assertEqual(_sdp_violations(components), set())
 
     def test_module_graph_sdp_is_ratcheted(self):

@@ -1,4 +1,4 @@
-"""Layer 0 input validators and identifier normalizers (stdlib + `vocabulary` only).
+"""Foundation-layer input validators and identifier normalizers (stdlib + `vocabulary` only).
 
 Each validator raises ``ValueError`` with a caller-facing message; adapters (CLI, tools, HTTP) map
 it to their own error surface. Every SHA check in Factonio goes through `FULL_SHA_RE`.

@@ -1,4 +1,4 @@
-"""Clean-room tests for Wave 5 workstream modes (refactor, perf, investigate) and `hermes factonio start`."""
+"""Clean-room tests for workstream modes (refactor, perf, investigate) and `hermes factonio start`."""
 
 from __future__ import annotations
 

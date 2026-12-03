@@ -9,7 +9,7 @@ import { checksTone, gateTone, laneMarks, retryChip, splitTone, stageTone } from
 import type { GitKind, LaneMark, UnitStage } from '../../pure/sidebar'
 import type { CheckTiming, PanelLane, UnitChecks, UnitFlow } from '../../types/domain'
 
-// A2 Calm Signal Spine (`.fc-vf`): a static 1px hairline rail down the left connecting Build (with
+// Sidebar Signal Spine (`.fc-vf`): a static 1px hairline rail down the left connecting Build (with
 // its `↻ n/m` Retry chip), always-visible Mechanical Verification [Harness · Formal · CI] (`Queued` until a
 // run or receipt applies, with live / final timers), the unified AI Verification card [Code | Behavior] and
 // Merge Gate / Publish PR / Merged. Every stage selects the one detail popover,

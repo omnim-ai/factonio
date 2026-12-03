@@ -374,7 +374,7 @@ describe('rendered sidebar pipeline', () => {
     const b = must(render().units['pr:acme/api#85'])
     const bc = must(b.checks)
     expect([b.state, b.badge, b.open, b.held]).toEqual(['attention', 'Blocked', 'true', 'fail'])
-    // The A2 spine puts the Mechanical Verification stage (status in `data-status`) between Build and the split.
+    // The Signal Spine puts the Mechanical Verification stage (status in `data-status`) between Build and the split.
     expect(b.nodes).toEqual([['build', 'done'], ['checks', null], ['verify', null], ['code', 'held'], ['behavior', 'held'], ['gate', 'pending']])
     expect(bc.rows).toEqual([['harness', 'fail', 'Harness 2/3 : failed'], ['formal', 'pass', 'Formal Passed : passed'], ['ci', 'skipped', 'CI Skipped : skipped']])
     // The inline breakdown: the blocking check group starts expanded and carries the `Held` callout.

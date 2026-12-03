@@ -868,7 +868,7 @@ button.fc-trail-pill { font: inherit; font-family: var(--dt-font-mono); font-siz
   .fc-trend-skel span, .fc-vp-skel { animation: none !important; }
 }
 
-/* v0.4.0 Wave 5 — workstream modes, /arena strip, 12-phase trail, harness badge: host tokens, transparent, currentColor and color-mix only. */
+/* Workstream modes, /arena strip, 12-phase trail, harness badge: host tokens, transparent, currentColor and color-mix only. */
 .fc-sb-mode { flex: none; display: inline-flex; align-items: center; gap: 3px; height: 16px; padding: 0 5px 0 4px; border: 1px solid transparent; border-radius: 4px; font-family: var(--dt-font-mono); font-size: 10px; font-weight: 500; line-height: 1; white-space: nowrap; color: var(--ui-text-secondary); background: var(--ui-row-active-background); }
 .fc-sb-mode[data-mode="perf"] { color: var(--fc-info-text); background: color-mix(in srgb, var(--ui-accent) 14%, transparent); }
 .fc-sb-mode[data-mode="investigate"] { color: var(--fc-info-text); background: transparent; border: 1px dashed color-mix(in srgb, var(--ui-accent) 55%, transparent); }
@@ -1239,7 +1239,7 @@ button.fc-harness .fc-spin { width: 9px; height: 9px; margin-right: 0; }
 @media (prefers-reduced-motion: reduce) {
   .fc-disc-chev { transition: none !important; }
 }
-/* Sidebar A2 Calm Signal Spine (DESIGN.md: .fc-sb-frame*, .fc-sb-unit*, .fc-vf*, .fc-sb-detail*, .fc-sb-hist*, .fc-sb-hrow): host tokens, transparent, currentColor and color-mix only. */
+/* Sidebar Signal Spine (DESIGN.md: .fc-sb-frame*, .fc-sb-unit*, .fc-vf*, .fc-sb-detail*, .fc-sb-hist*, .fc-sb-hrow): host tokens, transparent, currentColor and color-mix only. */
 .fc-sb { --fc-sb-accent-text: color-mix(in srgb, var(--ui-accent) 70%, var(--ui-text-primary)); }
 .fc-sb-i { flex: none; width: 10px; height: 10px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 .fc-sb-i--ok { color: var(--ui-success); }
@@ -1259,7 +1259,7 @@ button.fc-harness .fc-spin { width: 9px; height: 9px; margin-right: 0; }
 svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 .fc-sb-ws-body { display: flex; flex-direction: column; gap: 5px; padding: 0 8px 10px 10px; min-width: 0; }
 
-/* A2 Calm Signal Spine (DESIGN.md sidebar addendum): one tone variable per semantic state. */
+/* Signal Spine (DESIGN.md sidebar addendum): one tone variable per semantic state. */
 .fc-sb [data-tone="ok"] { --fc-tone: var(--ui-success); }
 .fc-sb [data-tone="bad"] { --fc-tone: var(--dt-destructive); }
 .fc-sb [data-tone="warn"] { --fc-tone: var(--fc-sb-warn); }
@@ -2849,7 +2849,7 @@ function skillEvalPills(d, ctx) {
   if (scalarEvidence(e, "decided_by"))
     addPill(ctx, "decided_by", { label: "decided by", text: shortEvidence(e.decided_by) });
 }
-function wave5Pills(d, e, gh, used) {
+function workflowEventPills(d, e, gh, used) {
   const ctx = { e, used, out: [] };
   startWorkstreamPills(d, ctx);
   arenaPills(d, ctx);
@@ -2950,7 +2950,7 @@ function evidencePills(d, gh) {
   deliveryPills(e, gh, out);
   signalPills(e, out);
   const used = new Set;
-  out.push(...wave5Pills(d, e, gh, used));
+  out.push(...workflowEventPills(d, e, gh, used));
   otherEvidencePills(e, used, out);
   return out;
 }

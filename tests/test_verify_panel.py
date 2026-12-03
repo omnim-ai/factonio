@@ -1,4 +1,4 @@
-"""Clean-room tests for the opt-in rigor="high" multi-vendor verification panel (Wave 3 Unit 3)."""
+"""Clean-room tests for the opt-in rigor="high" multi-vendor verification panel."""
 
 from __future__ import annotations
 

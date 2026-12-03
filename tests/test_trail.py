@@ -1,6 +1,6 @@
 """Clean-room tests for the append-only `trail.db` decision trail, its API/CLI/tool surfaces,
 automatic transition logging, the `/correct` retro prompt, escaped-regression gap analysis,
-vendor-family cross-model warnings, and Wave 2 attribution."""
+vendor-family cross-model warnings, and pstack attribution."""
 
 from __future__ import annotations
 

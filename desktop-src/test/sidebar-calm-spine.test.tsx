@@ -1,4 +1,4 @@
-// Rendered sidebar Calm Signal Spine v2: stage details open inline beneath their stage, running
+// Rendered sidebar Signal Spine: stage details open inline beneath their stage, running
 // stages wear a wrapped sweep, the Mechanical Verification stage is a 3-check-group grid with a structured
 // breakdown (the blocking check group holds, validated head SHA), and popover card rows keep a chevron.
 import { describe, expect, test } from 'bun:test'

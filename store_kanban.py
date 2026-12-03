@@ -1,4 +1,4 @@
-"""Layer 0 read-only access to Hermes's `kanban.db` (stdlib + `vocabulary`; Hermes imports stay lazy).
+"""Foundation-layer read-only access to Hermes's `kanban.db` (stdlib + `vocabulary`; Hermes imports stay lazy).
 
 `resolve_kanban_db_path` and `open_kanban_ro` are the only way Factonio locates and opens the
 board: the connection is always ``mode=ro`` on a ``file:`` URI built by ``Path.as_uri()``, so

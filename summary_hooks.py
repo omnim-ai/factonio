@@ -1,4 +1,4 @@
-"""Kanban observer hooks that queue opt-in `factonio_summary` attention summaries (Layer 3 thin adapter).
+"""Kanban observer hooks that queue opt-in `factonio_summary` attention summaries (Domain Operations layer thin adapter).
 
 `kanban_task_blocked`, `kanban_task_completed` (only a `reject` / `inconclusive` Code Check or Behavior Check
 verdict) and `on_kanban_worker_exited` (crash, timeout or `triage`) enqueue one `card_attention` row keyed by

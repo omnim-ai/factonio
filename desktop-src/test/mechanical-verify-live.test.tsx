@@ -301,7 +301,7 @@ describe('rendered Mechanical Verification stage', () => {
 
 // --- styles ------------------------------------------------------------------------------------------
 
-const CSS = STYLES.slice(STYLES.indexOf('/* Sidebar A2 Calm Signal Spine (DESIGN.md'))
+const CSS = STYLES.slice(STYLES.indexOf('/* Sidebar Signal Spine (DESIGN.md'))
 
 /** All declarations of every rule whose selector list contains exactly `selector`. */
 function rule(selector: string): string {
@@ -315,7 +315,7 @@ function rule(selector: string): string {
 
 describe('Mechanical Verification styles', () => {
   test('the slow highlight uses amber tokens without touching calm spine invariants', () => {
-    expect(STYLES.includes('/* Sidebar A2 Calm Signal Spine (DESIGN.md')).toBe(true)
+    expect(STYLES.includes('/* Sidebar Signal Spine (DESIGN.md')).toBe(true)
     expect(rule('.fc-vf-ck[data-slow="true"]')).toContain('var(--fc-sb-warn)')
     expect(rule('.fc-vf-hook[data-slow="true"]')).toContain('var(--fc-sb-warn)')
     expect(rule('.fc-vf-checks[data-slow="true"] .fc-vf-meta')).toContain('--fc-sb-warn-text')

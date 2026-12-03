@@ -56,7 +56,7 @@ export function Icon({ name, size = 12, className = '' }: { name: string | undef
   </svg>
 }
 
-// --- Sidebar IA v2 shell: Initiative header, framing strip, delivery units ----------------
+// --- Sidebar spine layout shell: Initiative header, framing strip, delivery units --------
 // Thin renderers over partitionWorkstreamUnits / computeUnitFlow. All paint comes from
 // `.fc-sb-*` classes (host tokens only); icons are inline stroke SVG, never glyphs.
 export const SB_ICON: Readonly<Record<string, string>> = {

@@ -1,4 +1,4 @@
-"""Compliance PR 1 (Part A): the deterministic zero-LLM Mechanical Checks (`harness.run_mechanical_checks`,
+"""The deterministic zero-LLM Mechanical Checks (`harness.run_mechanical_checks`,
 `harness run-mechanical-checks`, `factonio_bootstrap_verify(action="run-mechanical-checks")`), the single-card deterministic fast path in
 `spawn_verification_pair`, its downstream consumers (`local_branch_verification_status`, `compute_metrics`), the
 `fast_path` tool parameter, the pinned Quint scaffold command and hyphenated-checkout `uvx mypy`.

@@ -1,4 +1,4 @@
-"""Clean-room tests for the opt-in `/arena` competing-candidate mode (Wave 5 Unit 5)."""
+"""Clean-room tests for the opt-in `/arena` competing-candidate mode."""
 
 from __future__ import annotations
 

@@ -1,4 +1,4 @@
-"""Layer 0 canonical vocabularies and holdout-barrier text helpers (stdlib only, no package imports).
+"""Foundation-layer canonical vocabularies and holdout-barrier text helpers (stdlib only, no package imports).
 
 Every Factonio module (and the standalone ``python3 -S tools/eval_skills.py`` loader) imports these
 names from here, so each vocabulary has exactly one definition. Legacy modules re-export them.

@@ -1,4 +1,4 @@
-"""Pure decision core for stack-agnostic harness scaffolding (Layer 2, zero I/O imports).
+"""Pure decision core for stack-agnostic harness scaffolding (Pure Core layer, zero I/O imports).
 
 `harness/` (the I/O shell) pre-scans the repository and injects ``which``; this module only decides:
 which stack profiles match, which verification capabilities are configured / installed, which ratcheted

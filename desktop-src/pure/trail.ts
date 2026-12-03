@@ -59,7 +59,7 @@ const isIntakeDecision = (d: Decision) => /^issue_intake/.test(String(d?.decisio
 
 type PillBody = Omit<EvidencePill, 'key' | 'title'> & { title?: string }
 
-/** Wave 5 pill accumulator: the scrubbed evidence, the keys already rendered and the pills so far. */
+/** Workflow-event pill accumulator: the scrubbed evidence, the keys already rendered and the pills so far. */
 interface PillCtx {
   e: Evidence
   used: Set<string>
@@ -177,8 +177,8 @@ function skillEvalPills(d: Decision, ctx: PillCtx) {
   if (scalarEvidence(e, 'decided_by')) addPill(ctx, 'decided_by', { label: 'decided by', text: shortEvidence(e.decided_by) })
 }
 
-// Wave 5 structured pills (start_workstream, arena, issue intake, skill eval). Marks handled keys in `used`.
-function wave5Pills(d: Decision, e: Evidence, gh: string | null | undefined, used: Set<string>): EvidencePill[] {
+// Workflow-event structured pills (start_workstream, arena, issue intake, skill eval). Marks handled keys in `used`.
+function workflowEventPills(d: Decision, e: Evidence, gh: string | null | undefined, used: Set<string>): EvidencePill[] {
   const ctx: PillCtx = { e, used, out: [] }
   startWorkstreamPills(d, ctx)
   arenaPills(d, ctx)
@@ -283,7 +283,7 @@ export function evidencePills(d: Decision, gh: string | null | undefined): Evide
   deliveryPills(e, gh, out)
   signalPills(e, out)
   const used = new Set<string>()
-  out.push(...wave5Pills(d, e, gh, used))
+  out.push(...workflowEventPills(d, e, gh, used))
   otherEvidencePills(e, used, out)
   return out
 }

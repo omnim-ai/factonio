@@ -1099,25 +1099,25 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self.assertIn("isolated_hermes_home()", row("Isolated `HERMES_HOME`")[0])
         self.assertEqual(row("Bundled skill bloat budget")[1], "Harness")
         self.assertIn("`skill-bloat`", row("Bundled skill bloat budget")[0])
-        self.assertEqual(row("Wave 5 simplicity rule")[1:], ["Prose", "1", "2026-11-26"])
-        # Unit 9 quality floor and SOLID-refactor invariants each name a concrete enforcer.
+        self.assertEqual(row("Fail-closed contract simplicity rule")[1:], ["Prose", "1", "2026-11-26"])
+        # Lint/type quality floor and SOLID-refactor invariants each name a concrete enforcer.
         self.assertIn("uvx ruff check .", row("Lint & complexity floor")[0])
         self.assertIn("`ruff-static`", row("Lint & complexity floor")[0])
         self.assertIn("uvx mypy", row("Incremental `mypy`")[0])
         self.assertIn("`mypy-core`", row("Incremental `mypy`")[0])
         self.assertEqual(row("Incremental `mypy`")[1], "Types")
-        # Verification Stack Phase 2 ratchets and hooks each name their enforcer.
+        # Pure Core, property, code-health and hidden-script ratchets and hooks each name their enforcer.
         self.assertIn("`TestPureCore`", row("Pure Core")[0])
         self.assertEqual(row("Pure Core")[1], "Architecture + Test")
         self.assertIn("`property-tests`", row("Deterministic pure-core property suite")[0])
         self.assertIn("`code-health`", row("Changed-function CRAP")[0])
         self.assertEqual(row("Changed-function CRAP")[1], "Harness")
         self.assertIn("`TestBlackboxScriptAllowlist`", row("Hidden verification scripts")[0])
-        # Verification Stack Phase 3 mutation and probe-sensitivity gates.
+        # Differential mutation and probe-sensitivity gates.
         self.assertIn("`mutation-core`", row("Differential mutation kill rate")[0])
         self.assertEqual(row("Differential mutation kill rate")[1], "Harness")
         self.assertIn("`prove_probe_sensitivity`", row("Non-vacuous verification probes")[0])
-        # Verification Stack Phase 4 formal model + real-trace conformance.
+        # Formal model + real-trace conformance.
         self.assertIn("`panel-consensus-formal`", row("Formal model + real-trace conformance")[0])
         self.assertIn("`tools/formal_trace_check.py`", row("Formal model + real-trace conformance")[0])
         self.assertEqual(row("Formal model + real-trace conformance")[1], "Harness + Test")

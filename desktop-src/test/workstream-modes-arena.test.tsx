@@ -1,4 +1,4 @@
-// Wave 5 on the Desktop UI: workstream modes (perf / refactor / investigate + read-only report),
+// Workstream modes and Arena on the Desktop UI: workstream modes (perf / refactor / investigate + read-only report),
 // the `/arena` strip, arena card tags and drawer rows, Decision Trail evidence pills, the
 // Repositories harness badge, older backends without `workstreams` / `arenas`, a sidebar that
 // never renders private-barrier text, and the 12-phase Decision Trail bar with its result tones.
@@ -274,7 +274,7 @@ const startRow = (tenant: string, kind: string, readOnly: boolean, ts: string) =
 const mode = (ws: unknown, cards: unknown = [], rows: unknown = [], tenant = TN) => workstreamMode(tenant, ws, cards as never, rows as never)
 const api = (o: Rec) => ({ [TN]: o })
 
-// --- pure Wave 5 helpers --------------------------------------------------------------------------
+// --- pure workstream-mode helpers ----------------------------------------------------------------------
 
 describe('workstreamMode', () => {
   test('resolves the API mode and renders report_path as a basename (POSIX or Windows) for investigations only', () => {
@@ -352,7 +352,7 @@ const pills = (decision: string, evidence: Rec, gh: string | null = GH): PillRow
 const brief = (ps: readonly PillRow[]) => ps.map(x => [x.key, x.label, x.text, x.tone])
 const byKey = (ps: readonly PillRow[]): Record<string, PillRow> => Object.fromEntries(ps.map(p => [String(p.key), p]))
 
-describe('evidencePills for Wave 5 decisions', () => {
+describe('evidencePills for workstream-mode, arena, intake and eval decisions', () => {
   test('start_workstream shows the mode and a read-only pill only when read_only is true', () => {
     expect(brief(pills('start_workstream', { kind: 'investigate', read_only: true, skill: 'factonio:define', skip_define: false })).slice(0, 2))
       .toEqual([['kind', 'mode', 'investigate', 'info'], ['read_only', null, 'read-only', 'warn']])
@@ -524,7 +524,7 @@ describe('sidebar workstream mode badges and the investigation report', () => {
     expect(readStatuses().reportReady.report).toEqual({ tone: 'ok', text: 'Report ready', button: { text: 'Open report', title: 'Open investigation.md (read-only)' } })
   })
 
-  test('bug and pre-Wave-5 workstreams stay unbadged', () => {
+  test('bug and pre-workstream-mode workstreams stay unbadged', () => {
     const bug = section(BUG)
     expect([bug.mode, bug.report, bug.dataMode, bug.labelRow]).toEqual([null, null, null, ['fc-sb-ws-label']])
     expect(bug.label).toBe('fix-login workstream, active')
@@ -679,7 +679,7 @@ describe('sidebar on an older backend without workstreams or arenas', () => {
 })
 
 describe('sidebar private barrier', () => {
-  test('barrier strings in every Wave 5 input never reach the rendered sidebar, text or attributes', () => {
+  test('barrier strings in every workstream-mode and arena input never reach the rendered sidebar, text or attributes', () => {
     const HT = 'omnim-ai-factonio-barrier'
     const p = renderPane({
       cards: [wcard({ id: 't_h1', tenant: HT, phase: 'define', status: 'running', title: '[define] x', created_at: 10, arena_id: 'ar_bar01', arena_role: 'candidate', arena_slot: 'holdout-slot', arena_vendor: 'holdout', arena_target: 'define' })],
@@ -810,7 +810,7 @@ function readTrailRow(r: HostNode) {
 const trailRows = (tree: unknown) => findAll(trailSection(tree), hasCls('fc-dh-row')).map(h => readTrailRow(h.node))
 const tenantPill = (r: ReturnType<typeof readTrailRow>): unknown => r.pills.find(p => p.ev === 'tenant')?.text ?? null
 
-describe('dashboard Decision Trail: 12-phase bar, workstream modes and Wave 5 tones', () => {
+describe('dashboard Decision Trail: 12-phase bar, workstream modes and workflow-event tones', () => {
   test('the phase filter groups Delivery, Factory and Signals, disabling empty phases', () => {
     const tree = mountDashboard('decisions').render()
     expect(phaseGroups(tree)).toEqual([
@@ -847,7 +847,7 @@ describe('dashboard Decision Trail: 12-phase bar, workstream modes and Wave 5 to
     expect(barrierStrings(m.render())).toEqual([])
   })
 
-  test('Wave 5 result codes map to ok / bad / warn / info tones', () => {
+  test('workflow-event result codes map to ok / bad / warn / info tones', () => {
     const codes = ['synthesized', 'verified_fix', 'decided', 'clean', 'stop_the_line', 'fix_incomplete', 'no_winner', 'proof_failed', 'product_regression', 'flaky', 'not_reproduced', 'tie', 'harness_gap', 'doc_drift', 'actionable', 'no_action']
     const decisions = codes.map((r, i) => row(`d_t${i}`, `2026-11-26T10:${String(i).padStart(2, '0')}:00Z`, { tenant: TW, decision: 'wave5_result', phase: 'eval', result: r, evidence: {} }))
     const tones = Object.fromEntries(trailRows(mountDashboard('decisions', decisions).render()).map(r => [r.result, r.tone]))

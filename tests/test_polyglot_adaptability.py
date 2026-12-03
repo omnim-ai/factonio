@@ -1,4 +1,4 @@
-"""Wave 5 polyglot adaptability: Tier-2 stacks (JVM, .NET, Ruby, PHP, Elixir, C/C++), split-folder subprojects,
+"""Polyglot adaptability: Tier-2 stacks (JVM, .NET, Ruby, PHP, Elixir, C/C++), split-folder subprojects,
 multiline CI / GitLab / justfile commands and richer HTTP route / CLI discovery through `detect_repo_profile` and
 `harness init` (clean-room `HERMES_HOME`, never the operator's real `~/.hermes`)."""
 

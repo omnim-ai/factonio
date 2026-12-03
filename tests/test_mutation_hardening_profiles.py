@@ -1,4 +1,4 @@
-"""Zero-I/O mutation-hardening tests for the Wave 5 polyglot `harness_profiles` / `harness/schema` surface
+"""Zero-I/O mutation-hardening tests for the polyglot `harness_profiles` / `harness/schema` surface
 (Tier-2 stacks, split-folder subprojects, multiline CI / GitLab / justfile parsing, route and CLI discovery).
 
 Split from `tests/test_mutation_hardening_core.py` (whose LOC is ratcheted) and listed next to it for
