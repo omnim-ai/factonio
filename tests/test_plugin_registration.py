@@ -1275,6 +1275,8 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "Undeclared silent truncation or dropped parents fail", "a missing store behaves as the Acceptance Contract declares",
             "unreadable or corrupt store fail closed", "transient refresh failure keeps the existing cached content",
             "for mutations that declare idempotency", "single-flight/double-submit guard survives a background refresh",
+            "fire overlapping concurrent requests and confirm one in-flight effect",
+            "judging sequential repeats after completion against the declared Acceptance Contract",
             "**Backward-compatible client fallback (when declared):**", "`404`/`405`",
         ), "verify-behavior API probes")
 
