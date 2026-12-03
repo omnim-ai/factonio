@@ -1069,8 +1069,8 @@ def publish_pr(
     (`verification.local_branch_verification_status`) against the target base (``check: local_verification``),
     and a title / body free of Holdout references (``information_barrier``). ``body_file`` (CLI only) is a
     relative, non-hidden, regular non-symlink file inside the registered checkout. Any failure returns
-    ``ok: False`` with ``refused: True`` and nothing pushed. The push sends ``<expected_head_sha>:refs/heads/<branch>`` (never the moving
-    branch name), the body travels via a temporary ``--body-file`` that is always removed, and
+    ``ok: False`` with ``refused: True`` and nothing pushed. The push sends
+    ``<expected_head_sha>:refs/heads/<branch>`` (never the moving branch name), the body travels via a temporary ``--body-file`` that is always removed, and
     success is reported only after ``gh pr view`` confirms the live PR head and base. Each call
     appends a ``publish_pr`` row (``phase="publish"``) to ``trail.db``.
     """

@@ -378,8 +378,8 @@ def spawn_verification_pair(
     local commit (Diff: ``git diff <base_ref>...<head_sha>``; Black-Box: a ``--no-hardlinks`` clone
     detached at ``head_sha``) with the same barriers and panel fan-out as PR cards.
 
-    The receipt-derived evidence (or, without a receipt, ``fast_path``) feeds `formal_verification.evaluate_verification_fast_path`
-    (evaluated at the effective rigor): Diff cards get a `## Verification Mode` section, Black-Box cards a
+    The receipt-derived evidence (or, without a receipt, ``fast_path``) feeds
+    `formal_verification.evaluate_verification_fast_path` (evaluated at the effective rigor): Diff cards get a `## Verification Mode` section, Black-Box cards a
     `## Black-Box Execution Layers` section (Layer A always required), and the result is returned as
     ``verification_mode``. When a standard-rigor fast path earns ``diff_mode: fast_path`` with Layer B skipped, no
     escalation reason and a clean passing Layer A receipt, only the Diff card is created: the result and the
