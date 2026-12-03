@@ -11744,7 +11744,7 @@ function panelRows(c, panel, row) {
         children: panel.consensus
       }, "c")
     ]),
-    ...lane ? row("vendor", "Vendor", [
+    ...lane ? row("lane", "Lane", [
       /* @__PURE__ */ jsx32(VendorChip, {
         lane,
         mixed

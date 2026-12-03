@@ -41,7 +41,7 @@ function panelRows(c: Card, panel: DrawerPanel, row: DrawerRow) {
       </span>
     ]),
     ...(lane
-      ? row('vendor', 'Vendor', [
+      ? row('lane', 'Lane', [
           <VendorChip key="v" lane={lane} mixed={mixed} />,
           <span key="n" className="fc-sb-lane">{`lane ${pos}/${panel.lanes.length}`}</span>
         ])
