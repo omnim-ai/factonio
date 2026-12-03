@@ -222,7 +222,7 @@ def start_workstream(
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
 
-    canon_mode = (mode or "feature").strip().lower()
+    canon_mode = mode.strip().lower() if isinstance(mode, str) else ""
     if canon_mode not in WORKSTREAM_MODES:
         raise ValueError(f"mode must be one of {', '.join(repr(k) for k in WORKSTREAM_MODES)}, got {mode!r}")
     read_only = canon_mode == "investigate"

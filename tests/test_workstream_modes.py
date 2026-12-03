@@ -112,9 +112,10 @@ class TestStartWorkstreamModes(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             _register(home)
-            with self.assertRaises(ValueError) as ctx:
-                start_workstream("acme/sample", "Do it", mode="chore")
-            self.assertIn("investigate", str(ctx.exception))
+            for mode in ("chore", "", None, False):
+                with self.subTest(mode=mode), self.assertRaises(ValueError) as ctx:
+                    start_workstream("acme/sample", "Do it", mode=mode)  # type: ignore[arg-type]  # fail-closed probe
+                self.assertIn("investigate", str(ctx.exception))
             self.assertEqual(_task_count(), 0)
 
     def test_mode_is_canonicalized(self):
@@ -270,6 +271,24 @@ class TestStartToolSchema(unittest.TestCase):
             self.assertIn("skip_define", err["error"])
             bad = json.loads(handler({"repo": "acme/sample", "request": "x", "mode": "nope"}))
             self.assertFalse(bad["ok"])
+
+    def test_tool_rejects_explicit_invalid_mode_without_side_effects(self):
+        from factonio import trail
+
+        with isolated_hermes_home() as home:
+            _register(home)
+            handler = self._tools()["factonio_start"]["handler"]
+            for mode in (False, None, 0, "", "   ", ["feature"], {"mode": "feature"}, True):
+                with self.subTest(mode=mode):
+                    res = json.loads(handler({"repo": "acme/sample", "request": "Fix it", "issue_number": 3,
+                                              "mode": mode}))
+                    self.assertFalse(res["ok"])
+                    self.assertIn("mode must be one of", res["error"])
+            self.assertEqual(_task_count(), 0)
+            self.assertEqual(trail.query_decisions(repo="acme-sample"), [])
+            ok = json.loads(handler({"repo": "acme/sample", "request": "Fix it", "issue_number": 3}))
+            self.assertTrue(ok["ok"])
+            self.assertEqual(ok["mode"], "feature")
 
     def test_tool_rejects_legacy_kind_without_side_effects(self):
         from factonio import trail

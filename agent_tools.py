@@ -302,7 +302,7 @@ def _tool_start(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     return start_workstream(
         str(args["repo"]),
         str(args["request"]),
-        mode=str(args.get("mode") or "feature"),
+        mode=args.get("mode", "feature"),
         title=args.get("title"),
         issue_number=args.get("issue_number"),
         skip_define=bool(args.get("skip_define", False)),
