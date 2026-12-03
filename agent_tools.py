@@ -1119,16 +1119,17 @@ def make_pre_tool_call_hook(ctx: Any) -> Callable[..., Optional[dict[str, Any]]]
     return pre_tool_call
 
 
-def require_policy_clearance(tool_name: str, args: dict[str, Any]) -> None:
+def require_policy_clearance(tool_name: str, args: dict[str, Any]) -> Optional[EscalationKey]:
     """Handler-side guard, before any ``git`` / ``gh`` call: refuse workers, and under an ``ask`` policy consume the
     one-shot authorization a human approval armed for exactly this call (missing, denied, expired, reused or
-    mismatched authorizations fail closed)."""
+    mismatched authorizations fail closed). Returns the consumed escalation key (``None`` under ``auto``) so the
+    handler executes exactly what the human approved."""
     surface = _OWNER_SURFACE[tool_name]
     if is_worker_profile():
         raise PermissionError(f"{tool_name} is owner-only and refused in the factonio worker profile and Kanban "
                               f"worker runs; the owner runs {surface}.")
     if effective_tool_policy(tool_name, args.get("repo")) == "auto":
-        return
+        return None
     key = escalation_key(tool_name, args)
     if key is None or not consume_authorized_escalation(key):
         raise PermissionError(
@@ -1137,22 +1138,23 @@ def require_policy_clearance(tool_name: str, args: dict[str, Any]) -> None:
             f"and expire after "
             f"{int(ESCALATION_TTL_SECONDS)}s). The owner runs {surface}."
         )
+    return key
 
 
 def _tool_merge_pr(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-    require_policy_clearance("factonio_merge_pr", args)
+    cleared_key = require_policy_clearance("factonio_merge_pr", args)
+    flags = {name: _strict_flag(args, name, default) for name, default in _MERGE_FLAGS}
     pr_number = _strict_int(args.get("pr_number"), "pr_number")
     if pr_number is None:
         raise ValueError("pr_number is required")
+    # An approved call runs the method resolved at approval time, even if the repo's merge_method changed since.
+    method = cleared_key[4] if cleared_key is not None else args.get("method")
     return merge_pr(
         str(args["repo"]),
         pr_number,
         expected_head_sha=args.get("expected_head_sha"),
-        method=args.get("method"),
-        delete_branch=bool(args.get("delete_branch", True)),
-        allow_patch_continuity=bool(args.get("allow_patch_continuity", False)),
-        allow_stacked_merge=bool(args.get("allow_stacked_merge", False)),
-        fetch=bool(args.get("fetch", False)),
+        method=method,
+        **flags,
         **_domain_trail_kwargs(args),
     )
 

@@ -1003,6 +1003,46 @@ class TestPolicyGate(unittest.TestCase):
             self.assertFalse(publish(self.publish_args)["ok"])
         self.assertEqual(fake.call_count, 1)
 
+    def test_auto_policy_still_rejects_non_boolean_flags_before_the_domain_call(self):
+        from factonio.repos import update_repo
+
+        update_repo(REPO, merge_policy="auto", publish_policy="auto")
+        # publish_pr's own strict `draft` refusal (with its refused trail row) is pinned in tests/test_publish_pr.py.
+        for name in ("delete_branch", "allow_patch_continuity", "allow_stacked_merge", "fetch"):
+            for bad in ("false", "true", 0, None):
+                with self.subTest(flag=name, bad=bad), mock.patch("factonio.agent_tools.merge_pr") as spy:
+                    res = _tool("factonio_merge_pr")({**self.merge_args, name: bad})
+                    self.assertEqual((res["ok"], spy.call_count), (False, 0), res)
+                    self.assertIn(f"{name} must be a boolean", res["error"])
+        with mock.patch("factonio.agent_tools.merge_pr", return_value={"ok": True}) as fake:
+            _tool("factonio_merge_pr")(self.merge_args)
+            _tool("factonio_merge_pr")({**self.merge_args, "delete_branch": False, "fetch": False})
+        defaults, explicit = (c.kwargs for c in fake.call_args_list)
+        self.assertEqual({k: defaults[k] for k in ("delete_branch", "allow_patch_continuity", "allow_stacked_merge", "fetch")},
+                         {"delete_branch": True, "allow_patch_continuity": False, "allow_stacked_merge": False, "fetch": False})
+        self.assertEqual((explicit["delete_branch"], explicit["fetch"]), (False, False))
+        with mock.patch("factonio.agent_tools.publish_pr", return_value={"ok": True}) as fake:
+            _tool("factonio_publish_pr")(self.publish_args)
+            _tool("factonio_publish_pr")({**self.publish_args, "draft": False})
+        self.assertEqual([c.kwargs["draft"] for c in fake.call_args_list], [False, False])
+
+    def test_approved_merge_runs_the_clearance_time_method_after_a_repo_method_change(self):
+        from factonio.repos import update_repo
+
+        update_repo(REPO, merge_method="rebase")
+        self._approve("factonio_merge_pr", self.merge_args)
+        real_consume = self.gate.consume_authorized_escalation
+
+        def consume_then_owner_edits(key: Any) -> bool:
+            ok = real_consume(key)
+            update_repo(REPO, merge_method="merge")  # the owner changes merge_method right after clearance
+            return ok
+
+        with mock.patch.object(self.gate, "consume_authorized_escalation", side_effect=consume_then_owner_edits):
+            res, gh = self._merge_tool(self.merge_args)
+        self.assertTrue(res["merged"], res)
+        self.assertEqual(gh.merge_flags(), ["--rebase"])
+
     def test_e2e_hermes_denial_timeout_or_cancel_leaves_handlers_closed(self):
         for answer in ("deny", "timeout", "cancelled"):
             for tool, args in (("factonio_merge_pr", self.merge_args), ("factonio_publish_pr", self.publish_args)):
