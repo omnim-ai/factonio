@@ -461,7 +461,7 @@
       "covers": [
         "verification.py"
       ],
-      "sync_commit": "eee55f55ff9648cd67212f9b9320958fa26c9545",
+      "sync_commit": "51419bcdf16bb31d5b457eabc459f268ec8199fb",
       "bounds": "<= 4 lanes over vendors openai/anthropic/google/unknown; lanes are complete (done + pass/reject/inconclusive) or pending (running, no verdict) and may resolve; quint run --backend typescript --max-samples 500 --max-steps 8 --seed 42",
       "mutation_proof": {
         "command": "python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --spec .factonio/formal/panel_consensus_broken.qnt --module panel_consensus_broken --json",
