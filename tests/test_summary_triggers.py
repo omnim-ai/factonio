@@ -131,10 +131,10 @@ class TestOrchestratorTriggers(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             _register(home)
-            started = start_workstream("acme/svc", "Add rate limiting", kind="feature")
+            started = start_workstream("acme/svc", "Add rate limiting", mode="feature")
             spawn_design_card("acme/svc", started["tenant"], title="Rate limit UI")
             spawn_build_card("acme/svc", started["tenant"], "Token bucket", "Add a token bucket", unit="bucket")
-            start_workstream("acme/svc", "Fix typo", kind="quick")
+            start_workstream("acme/svc", "Fix typo", mode="quick")
             self.assertFalse(_db(home).exists())
 
     def test_define_workstream_names_workstream_and_card_but_no_unit(self):
@@ -143,7 +143,7 @@ class TestOrchestratorTriggers(unittest.TestCase):
         with isolated_hermes_home() as home:
             _register(home)
             with _enabled() as kick:
-                started = start_workstream("acme/svc", "Add rate limiting to POST /v1/events", kind="feature")
+                started = start_workstream("acme/svc", "Add rate limiting to POST /v1/events", mode="feature")
             tenant, tid = started["tenant"], started["task_id"]
             self.assertEqual(_keys(home), sorted([("workstream_name", tenant), ("card_name", tid)]))
             self.assertEqual(_input(home, "workstream_name", tenant)["request"],
@@ -158,8 +158,8 @@ class TestOrchestratorTriggers(unittest.TestCase):
         with isolated_hermes_home() as home:
             _register(home)
             with _enabled():
-                stamped = start_workstream("acme/svc", "Fix the typo", kind="quick", unit="typo-fix")
-                plain = start_workstream("acme/svc", "Bump the version", kind="quick")
+                stamped = start_workstream("acme/svc", "Fix the typo", mode="quick", unit="typo-fix")
+                plain = start_workstream("acme/svc", "Bump the version", mode="quick")
             keys = _keys(home)
             self.assertIn(("unit_name", f"{stamped['tenant']}::unit:typo-fix"), keys)
             self.assertIn(("unit_name", f"{plain['tenant']}::card:{plain['task_id']}"), keys)
@@ -206,7 +206,7 @@ class TestOrchestratorTriggers(unittest.TestCase):
         with isolated_hermes_home() as home:
             _register(home)
             with mock.patch("factonio.summaries.enqueue_if_enabled", side_effect=sqlite3.OperationalError("locked")):
-                started = start_workstream("acme/svc", "Add rate limiting", kind="quick", unit="limits")
+                started = start_workstream("acme/svc", "Add rate limiting", mode="quick", unit="limits")
             self.assertTrue(started["ok"])
 
     def test_holdout_references_in_inputs_are_redacted(self):

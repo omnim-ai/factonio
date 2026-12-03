@@ -57,14 +57,14 @@ def _task_count() -> int:
 
 
 class TestWorkstreamModeConstants(unittest.TestCase):
-    def test_kinds_and_benchmark_checklist(self):
+    def test_modes_and_benchmark_checklist(self):
         from factonio.orchestrator import (
             BENCHMARK_MEASUREMENT_MANTRAS,
             BENCHMARK_PRE_OPT_QUESTIONS,
-            WORKSTREAM_KINDS,
+            WORKSTREAM_MODES,
         )
 
-        self.assertEqual(WORKSTREAM_KINDS, ("feature", "bug", "quick", "refactor", "perf", "investigate"))
+        self.assertEqual(WORKSTREAM_MODES, ("feature", "bug", "quick", "refactor", "perf", "investigate"))
         for items in (BENCHMARK_PRE_OPT_QUESTIONS, BENCHMARK_MEASUREMENT_MANTRAS):
             self.assertIsInstance(items, tuple)
             self.assertEqual(len(items), 7)
@@ -82,18 +82,18 @@ class TestWorkstreamModeConstants(unittest.TestCase):
 
 
 class TestStartWorkstreamModes(unittest.TestCase):
-    def test_existing_kinds_unchanged_with_additive_keys(self):
+    def test_existing_modes_unchanged_with_additive_keys(self):
         from factonio.orchestrator import start_workstream
 
         with isolated_hermes_home() as home:
             _register(home)
-            feat = start_workstream("acme/sample", "Add caching", kind="feature", issue_number=1)
-            bug = start_workstream("acme/sample", "Crash on empty body", kind="bug", issue_number=2)
-            quick = start_workstream("acme/sample", "Fix typo", kind="quick", issue_number=3)
+            feat = start_workstream("acme/sample", "Add caching", mode="feature", issue_number=1)
+            bug = start_workstream("acme/sample", "Crash on empty body", mode="bug", issue_number=2)
+            quick = start_workstream("acme/sample", "Fix typo", mode="quick", issue_number=3)
 
             for res, kind, phase in ((feat, "feature", "define"), (bug, "bug", "define"), (quick, "quick", "build")):
                 self.assertTrue(res["ok"])
-                self.assertEqual(res["kind"], kind)
+                self.assertEqual(res["mode"], kind)
                 self.assertEqual(res["phase"], phase)
                 self.assertFalse(res["read_only"])
                 self.assertIsNone(res["report_path"])
@@ -107,31 +107,31 @@ class TestStartWorkstreamModes(unittest.TestCase):
             self.assertEqual(quick_task.title, "[build] Fix typo")
             self.assertEqual(quick_task.skills, ["factonio:build"])
 
-    def test_unknown_kind_rejected_before_any_card(self):
+    def test_unknown_mode_rejected_before_any_card(self):
         from factonio.orchestrator import start_workstream
 
         with isolated_hermes_home() as home:
             _register(home)
             with self.assertRaises(ValueError) as ctx:
-                start_workstream("acme/sample", "Do it", kind="chore")
+                start_workstream("acme/sample", "Do it", mode="chore")
             self.assertIn("investigate", str(ctx.exception))
             self.assertEqual(_task_count(), 0)
 
-    def test_kind_is_canonicalized(self):
+    def test_mode_is_canonicalized(self):
         from factonio.orchestrator import start_workstream
 
         with isolated_hermes_home() as home:
             _register(home)
-            res = start_workstream("acme/sample", "Speed up parse", kind="  PERF ", issue_number=4)
-            self.assertEqual(res["kind"], "perf")
+            res = start_workstream("acme/sample", "Speed up parse", mode="  PERF ", issue_number=4)
+            self.assertEqual(res["mode"], "perf")
 
     def test_refactor_embeds_behavior_preservation_pins(self):
         from factonio.orchestrator import start_workstream
 
         with isolated_hermes_home() as home:
             _register(home)
-            res = start_workstream("acme/sample", "Split repos.py into modules", kind="refactor", issue_number=7)
-            self.assertEqual((res["kind"], res["phase"], res["read_only"], res["report_path"]),
+            res = start_workstream("acme/sample", "Split repos.py into modules", mode="refactor", issue_number=7)
+            self.assertEqual((res["mode"], res["phase"], res["read_only"], res["report_path"]),
                              ("refactor", "define", False, None))
             task = _task(res["task_id"])
             self.assertEqual(task.title, "[define] Split repos.py into modules")
@@ -153,8 +153,8 @@ class TestStartWorkstreamModes(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             _register(home)
-            res = start_workstream("acme/sample", "Cut p95 of /v1/events", kind="perf", issue_number=8)
-            self.assertEqual(res["kind"], "perf")
+            res = start_workstream("acme/sample", "Cut p95 of /v1/events", mode="perf", issue_number=8)
+            self.assertEqual(res["mode"], "perf")
             self.assertEqual(res["phase"], "define")
             body = _task(res["task_id"]).body
             self.assertIn("## Performance Contract (benchmark-checklist)", body)
@@ -171,8 +171,8 @@ class TestStartWorkstreamModes(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             _register(home)
-            ref = start_workstream("acme/sample", "Rename helper", kind="refactor", skip_define=True, issue_number=10)
-            perf = start_workstream("acme/sample", "Cache regex", kind="perf", skip_define=True, issue_number=11)
+            ref = start_workstream("acme/sample", "Rename helper", mode="refactor", skip_define=True, issue_number=10)
+            perf = start_workstream("acme/sample", "Cache regex", mode="perf", skip_define=True, issue_number=11)
             self.assertEqual((ref["phase"], perf["phase"]), ("build", "build"))
             ref_task, perf_task = _task(ref["task_id"]), _task(perf["task_id"])
             self.assertTrue(ref_task.title.startswith("[build] "))
@@ -186,10 +186,10 @@ class TestStartWorkstreamModes(unittest.TestCase):
         with isolated_hermes_home() as home:
             _register(home)
             res = start_workstream(
-                "acme/sample", "Why do webhooks double-fire?\nSeen in prod.", kind="investigate", issue_number=12,
+                "acme/sample", "Why do webhooks double-fire?\nSeen in prod.", mode="investigate", issue_number=12,
             )
             self.assertTrue(res["ok"])
-            self.assertEqual(res["kind"], "investigate")
+            self.assertEqual(res["mode"], "investigate")
             self.assertEqual(res["phase"], "define")
             self.assertEqual(res["skill"], "factonio:define")
             self.assertTrue(res["read_only"])
@@ -217,7 +217,7 @@ class TestStartWorkstreamModes(unittest.TestCase):
         with isolated_hermes_home() as home:
             _register(home)
             with self.assertRaises(ValueError) as ctx:
-                start_workstream("acme/sample", "Look into it", kind="investigate", skip_define=True)
+                start_workstream("acme/sample", "Look into it", mode="investigate", skip_define=True)
             self.assertIn("skip_define", str(ctx.exception))
             self.assertEqual(_task_count(), 0)
             self.assertEqual(trail.query_decisions(repo="acme-sample"), [])
@@ -228,12 +228,12 @@ class TestStartWorkstreamModes(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             _register(home)
-            res = start_workstream("acme/sample", "Root-cause flaky CI", kind="investigate", issue_number=13)
+            res = start_workstream("acme/sample", "Root-cause flaky CI", mode="investigate", issue_number=13)
             rows = trail.query_decisions(tenant=res["tenant"])
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0]["decision"], "start_workstream")
             self.assertEqual(rows[0]["phase"], "define")
-            self.assertEqual(rows[0]["evidence"]["kind"], "investigate")
+            self.assertEqual(rows[0]["evidence"]["mode"], "investigate")
             self.assertTrue(rows[0]["evidence"]["read_only"])
 
 
@@ -245,30 +245,45 @@ class TestStartToolSchema(unittest.TestCase):
         register_tools(ctx)
         return ctx.tools
 
-    def test_kind_enum_matches_workstream_kinds(self):
-        from factonio.orchestrator import WORKSTREAM_KINDS
+    def test_mode_enum_matches_workstream_modes(self):
+        from factonio.orchestrator import WORKSTREAM_MODES
 
         with isolated_hermes_home():
             schema = self._tools()["factonio_start"]["schema"]
-        kind = schema["parameters"]["properties"]["kind"]
-        self.assertEqual(kind["enum"], list(WORKSTREAM_KINDS))
-        self.assertEqual(kind["default"], "feature")
+        mode = schema["parameters"]["properties"]["mode"]
+        self.assertEqual(mode["enum"], list(WORKSTREAM_MODES))
+        self.assertEqual(mode["default"], "feature")
+        self.assertNotIn("kind", schema["parameters"]["properties"])
 
     def test_tool_starts_investigate_and_reports_errors(self):
         with isolated_hermes_home() as home:
             _register(home)
             handler = self._tools()["factonio_start"]["handler"]
-            ok = json.loads(handler({"repo": "acme/sample", "request": "Trace leak", "kind": "investigate",
+            ok = json.loads(handler({"repo": "acme/sample", "request": "Trace leak", "mode": "investigate",
                                      "issue_number": 21}))
             self.assertTrue(ok["ok"])
             self.assertTrue(ok["read_only"])
             self.assertTrue(ok["report_path"].endswith("investigation.md"))
-            err = json.loads(handler({"repo": "acme/sample", "request": "x", "kind": "investigate",
+            err = json.loads(handler({"repo": "acme/sample", "request": "x", "mode": "investigate",
                                       "skip_define": True}))
             self.assertFalse(err["ok"])
             self.assertIn("skip_define", err["error"])
-            bad = json.loads(handler({"repo": "acme/sample", "request": "x", "kind": "nope"}))
+            bad = json.loads(handler({"repo": "acme/sample", "request": "x", "mode": "nope"}))
             self.assertFalse(bad["ok"])
+
+    def test_tool_rejects_legacy_kind_without_side_effects(self):
+        from factonio import trail
+
+        with isolated_hermes_home() as home:
+            _register(home)
+            handler = self._tools()["factonio_start"]["handler"]
+            for args in ({"kind": "bug"}, {"kind": "bug", "mode": "bug"}, {"kind": None}):
+                with self.subTest(args=args):
+                    res = json.loads(handler({"repo": "acme/sample", "request": "Fix it", "issue_number": 3, **args}))
+                    self.assertEqual(res, {"ok": False, "error": "kind is no longer accepted: pass mode."})
+            self.assertEqual(_task_count(), 0)
+            self.assertEqual(trail.query_decisions(repo="acme-sample"), [])
+            self.assertFalse((home / "plugin-data" / "factonio" / "runs" / "acme-sample-i3").exists())
 
 
 class TestStartCli(unittest.TestCase):
@@ -293,29 +308,29 @@ class TestStartCli(unittest.TestCase):
 
         return run
 
-    def test_start_json_for_every_kind(self):
-        from factonio.orchestrator import WORKSTREAM_KINDS
+    def test_start_json_for_every_mode(self):
+        from factonio.orchestrator import WORKSTREAM_MODES
 
         with isolated_hermes_home() as home:
             _register(home)
             run = self._cli()
-            for n, kind in enumerate(WORKSTREAM_KINDS, 1):
-                code, out, err = run("start", "acme/sample", f"Request {kind}", "--kind", kind,
+            for n, kind in enumerate(WORKSTREAM_MODES, 1):
+                code, out, err = run("start", "acme/sample", f"Request {kind}", "--mode", kind,
                                      "--issue", str(100 + n), "--json")
                 self.assertEqual(code, 0, err)
                 res = json.loads(out)
-                self.assertEqual(res["kind"], kind)
+                self.assertEqual(res["mode"], kind)
                 self.assertEqual(res["tenant"], f"acme-sample-i{100 + n}")
                 self.assertEqual(res["read_only"], kind == "investigate")
                 self.assertEqual(res["phase"], "build" if kind == "quick" else "define")
-            self.assertEqual(_task_count(), len(WORKSTREAM_KINDS))
+            self.assertEqual(_task_count(), len(WORKSTREAM_MODES))
 
     def test_start_flags_title_skip_define_and_escape(self):
         with isolated_hermes_home() as home:
             _register(home)
             run = self._cli()
             code, out, _ = run("--json", "start", "acme/sample", "Long request text", "--title", "Short",
-                               "--kind", "bug", "--skip-define", "--escaped-from", "t_verify1", "--issue", "9")
+                               "--mode", "bug", "--skip-define", "--escaped-from", "t_verify1", "--issue", "9")
             self.assertEqual(code, 0)
             res = json.loads(out)
             self.assertEqual(res["phase"], "build")
@@ -325,7 +340,7 @@ class TestStartCli(unittest.TestCase):
         with isolated_hermes_home() as home:
             _register(home)
             run = self._cli()
-            code, out, _ = run("start", "acme/sample", "Why slow?", "--kind", "investigate", "--issue", "5")
+            code, out, _ = run("start", "acme/sample", "Why slow?", "--mode", "investigate", "--issue", "5")
             self.assertEqual(code, 0)
             self.assertIn("Started investigate workstream acme-sample-i5", out)
             self.assertIn("investigation.md", out)
@@ -334,17 +349,22 @@ class TestStartCli(unittest.TestCase):
         with isolated_hermes_home() as home:
             _register(home)
             run = self._cli()
-            code, out, _ = run("start", "acme/sample", "x", "--kind", "investigate", "--skip-define", "--json")
+            code, out, _ = run("start", "acme/sample", "x", "--mode", "investigate", "--skip-define", "--json")
             self.assertEqual(code, 1)
             self.assertFalse(json.loads(out)["ok"])
-            code, _, err = run("start", "acme/sample", "x", "--kind", "investigate", "--skip-define")
+            code, _, err = run("start", "acme/sample", "x", "--mode", "investigate", "--skip-define")
             self.assertEqual(code, 1)
             self.assertIn("skip_define", err)
             code, out, _ = run("start", "acme/missing", "x", "--json")
             self.assertEqual(code, 1)
             self.assertIn("not registered", json.loads(out)["error"])
-            code, _, _ = run("start", "acme/sample", "x", "--kind", "chore")
+            code, _, _ = run("start", "acme/sample", "x", "--mode", "chore")
             self.assertEqual(code, 2)
+            for legacy in (("--kind", "bug"), ("--kind=quick",), ("--mode", "bug", "--kind", "bug")):
+                with self.subTest(argv=legacy):
+                    code, _, err = run("start", "acme/sample", "x", *legacy)
+                    self.assertEqual(code, 2)
+                    self.assertIn("--kind", err)
             self.assertEqual(_task_count(), 0)
 
     def test_usage_mentions_start(self):
@@ -411,10 +431,10 @@ def _snapshot(*cards: tuple[dict, list]) -> tuple[list, dict]:
 class TestDefinePlannedUnits(unittest.TestCase):
     """`workstreams[tenant].planned_units`: latest done canonical Define run, fail closed to ``None``."""
 
-    def _planned(self, *cards: tuple[dict, list], kind: Any = "feature") -> Any:
+    def _planned(self, *cards: tuple[dict, list], mode: Any = "feature") -> Any:
         from factonio.metrics.cards import _define_planned_units
 
-        return _define_planned_units(_snapshot(*cards), kind)
+        return _define_planned_units(_snapshot(*cards), mode)
 
     def test_positive_int_from_latest_run_metadata(self):
         self.assertEqual(self._planned(_define("t_d", {"planned_units": 3}, runs=2)), 3)
@@ -433,7 +453,7 @@ class TestDefinePlannedUnits(unittest.TestCase):
         from factonio.metrics.cards import _define_planned_units
 
         good = _define("t_d", {"planned_units": 2})
-        self.assertIsNone(self._planned(good, kind="investigate"))
+        self.assertIsNone(self._planned(good, mode="investigate"))
         self.assertIsNone(_define_planned_units(None, "feature"))
         build = ({"id": "t_b", "title": "[build] x", "status": "done", "skills": '["factonio:build"]'},
                  [{"metadata": {"planned_units": 4}}])

@@ -2171,7 +2171,7 @@ class TestUnitScopedMechanicalVerify(unittest.TestCase):
 
         ctx = {"full_repo": "acme/svc", "repo_path": "/r", "tenant": TENANT, "issue_line": "", "escape_line": "",
                "request": "x", "mode_section": "", "escaped_from": None, "escape_prefix": "", "short_title": "x"}
-        _, body = _build_define_card(ctx, kind="feature", spec_path=Path("/s/spec.md"), holdout_dir=Path("/h/holdout"),
+        _, body = _build_define_card(ctx, mode="feature", spec_path=Path("/s/spec.md"), holdout_dir=Path("/h/holdout"),
                                      report_path=None, acceptance_path=Path("/s/acceptance.md"))
         self.assertIn("A multi-unit Task DAG (>1 unit) puts each unit's scenarios in `/h/holdout/<unit-slug>/`", body)
         self.assertIn("`units[].slug`) so Behavior Check scopes to that unit", body)

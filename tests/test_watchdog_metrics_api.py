@@ -882,7 +882,7 @@ _UNENRICHED = {
     # Opt-in `summaries.db` fields: empty while no summary row exists.
     "display_name": None, "unit_names": {}, "panel_summaries": {}, "gate_summaries": {},
 }
-_LEGACY_MODE = {"kind": None, "read_only": False, "report_exists": False, **_UNENRICHED}
+_LEGACY_MODE = {"mode": None, "read_only": False, "report_exists": False, **_UNENRICHED}
 
 
 class TestWorkstreamModes(unittest.TestCase):
@@ -890,28 +890,28 @@ class TestWorkstreamModes(unittest.TestCase):
         from factonio.metrics import parse_workstream_mode
         from factonio.orchestrator import mode_contract_section
 
-        self.assertEqual(parse_workstream_mode({"body": "- Mode: `bug`\n"}), {"kind": "bug", "report_path": None})
+        self.assertEqual(parse_workstream_mode({"body": "- Mode: `bug`\n"}), {"mode": "bug", "report_path": None})
         self.assertIsNone(parse_workstream_mode({"body": "- Mode: `chaos`\n", "title": "[define] x"}))
         self.assertIsNone(parse_workstream_mode({"body": "plain", "title": "[implement] x"}))
         self.assertEqual(parse_workstream_mode({"title": "[define] [investigate] X", "body": ""}),
-                         {"kind": "investigate", "report_path": None})
+                         {"mode": "investigate", "report_path": None})
         runs = [{"metadata": json.dumps({"report_path": "/r/investigation.md"})}]
         self.assertEqual(parse_workstream_mode({"title": "[define] [investigate] X", "body": ""}, runs)["report_path"],
                          "/r/investigation.md")
-        self.assertEqual(parse_workstream_mode({"body": mode_contract_section("refactor")})["kind"], "refactor")
-        self.assertEqual(parse_workstream_mode({"body": "## Behavior-Preservation Contract (refactor)\nx"})["kind"], "refactor")
-        self.assertEqual(parse_workstream_mode({"body": mode_contract_section("perf")})["kind"], "perf")
+        self.assertEqual(parse_workstream_mode({"body": mode_contract_section("refactor")})["mode"], "refactor")
+        self.assertEqual(parse_workstream_mode({"body": "## Behavior-Preservation Contract (refactor)\nx"})["mode"], "refactor")
+        self.assertEqual(parse_workstream_mode({"body": mode_contract_section("perf")})["mode"], "perf")
         # A heading quoted mid-line is not a contract section.
         self.assertIsNone(parse_workstream_mode({"body": "see `## Performance Contract (benchmark-checklist)` docs"}))
         # report_path is only ever parsed for investigate.
         self.assertIsNone(parse_workstream_mode({"body": "- Mode: `feature`\n- Investigation report path: `/x`\n"},
                                                 runs)["report_path"])
 
-    def test_workstream_kinds_shared_constant(self):
+    def test_workstream_modes_shared_constant(self):
         from factonio import config, orchestrator
 
-        self.assertIs(orchestrator.WORKSTREAM_KINDS, config.WORKSTREAM_KINDS)
-        self.assertEqual(config.WORKSTREAM_KINDS, ("feature", "bug", "quick", "refactor", "perf", "investigate"))
+        self.assertIs(orchestrator.WORKSTREAM_MODES, config.WORKSTREAM_MODES)
+        self.assertEqual(config.WORKSTREAM_MODES, ("feature", "bug", "quick", "refactor", "perf", "investigate"))
 
     def test_trail_modes_newest_valid_row_and_read_only(self):
         from factonio import trail
@@ -920,18 +920,18 @@ class TestWorkstreamModes(unittest.TestCase):
             db = trail.trail_db_path()
             self.assertEqual(trail.workstream_modes_from_trail(["ws"]), {})
             self.assertFalse(db.exists())
-            trail.log_decision("start_workstream", tenant="ws", evidence={"kind": "perf"})
-            trail.log_decision("start_workstream", tenant="ws", evidence={"kind": "bogus"})
-            trail.log_decision("start_workstream", tenant="ws-inv", evidence={"kind": "investigate"})
+            trail.log_decision("start_workstream", tenant="ws", evidence={"mode": "perf"})
+            trail.log_decision("start_workstream", tenant="ws", evidence={"mode": "bogus", "kind": "bug"})
+            trail.log_decision("start_workstream", tenant="ws-inv", evidence={"mode": "investigate"})
             trail.log_decision("start_workstream", tenant="ws-old", evidence={"kind": "feature"})
             trail.log_decision("start_workstream", tenant="ws-old", evidence={"kind": "refactor", "read_only": True})
             trail.log_decision("merge", tenant="ws-x", evidence={"kind": "bug"})
             before = db.read_bytes()
             modes = trail.workstream_modes_from_trail(["ws", "ws-inv", "ws-old", "ws-x", "", "ws-none"])
             self.assertEqual(modes, {
-                "ws": {"kind": "perf", "read_only": False},
-                "ws-inv": {"kind": "investigate", "read_only": True},
-                "ws-old": {"kind": "refactor", "read_only": True},
+                "ws": {"mode": "perf", "read_only": False},
+                "ws-inv": {"mode": "investigate", "read_only": True},
+                "ws-old": {"mode": "refactor", "read_only": True},
             })
             self.assertEqual(db.read_bytes(), before)
             self.assertEqual(trail.workstream_modes_from_trail([]), {})
@@ -953,7 +953,7 @@ class TestWorkstreamModes(unittest.TestCase):
             report.parent.mkdir()
             report.write_text("# Root cause\n", encoding="utf-8")
             _seed_mode_cards(home / "kanban.db", now_ts, report)
-            trail.log_decision("start_workstream", tenant="ws-trail", evidence={"kind": "perf", "read_only": False})
+            trail.log_decision("start_workstream", tenant="ws-trail", evidence={"mode": "perf", "read_only": False})
             runs_dir = home / "plugin-data" / "factonio" / "runs"
 
             data = metrics.thread_cards(home / "kanban.db", session_id="sess_m")
@@ -963,19 +963,19 @@ class TestWorkstreamModes(unittest.TestCase):
             self.assertEqual(ws["ws-legacy"], _LEGACY_MODE)
             # A card-stamped report path is never trusted or exposed: only runs/<tenant>/investigation.md counts.
             for t in ("ws-inv", "ws-inv-tag", "ws-inv-hold"):
-                self.assertEqual(ws[t], {"kind": "investigate", "read_only": True, "report_exists": False, **_UNENRICHED})
+                self.assertEqual(ws[t], {"mode": "investigate", "read_only": True, "report_exists": False, **_UNENRICHED})
             fallback = runs_dir / "ws-inv-tag" / "investigation.md"
-            self.assertEqual(ws["ws-feat"], {"kind": "feature", "read_only": False, "report_exists": False, **_UNENRICHED})
-            self.assertEqual(ws["ws-refactor"]["kind"], "refactor")
-            self.assertEqual(ws["ws-perf"]["kind"], "perf")
-            self.assertEqual(ws["ws-trail"]["kind"], "perf")  # trail.db wins over the card header
+            self.assertEqual(ws["ws-feat"], {"mode": "feature", "read_only": False, "report_exists": False, **_UNENRICHED})
+            self.assertEqual(ws["ws-refactor"]["mode"], "refactor")
+            self.assertEqual(ws["ws-perf"]["mode"], "perf")
+            self.assertEqual(ws["ws-trail"]["mode"], "perf")  # trail.db wins over the card header
             for t in ("ws-refactor", "ws-perf", "ws-trail"):
                 self.assertEqual((ws[t]["read_only"], ws[t]["report_exists"]), (False, False))
             by_id = {c["id"]: c for c in data["cards"]}
-            self.assertIsNone(by_id["t_legacy"]["workstream_kind"])
-            self.assertIsNone(by_id["t_legacy_impl"]["workstream_kind"])
-            self.assertEqual(by_id["t_inv"]["workstream_kind"], "investigate")
-            self.assertEqual(by_id["t_trail"]["workstream_kind"], "perf")
+            self.assertIsNone(by_id["t_legacy"]["workstream_mode"])
+            self.assertIsNone(by_id["t_legacy_impl"]["workstream_mode"])
+            self.assertEqual(by_id["t_inv"]["workstream_mode"], "investigate")
+            self.assertEqual(by_id["t_trail"]["workstream_mode"], "perf")
             self.assertNotIn("holdout", json.dumps(data).lower())
             self.assertNotIn("should-not-leak", json.dumps(data))
             # Read-only: the fallback report path is computed, never created.
@@ -1016,19 +1016,19 @@ class TestWorkstreamModes(unittest.TestCase):
             self.assertFalse((home / "kanban.db").exists())
             self.assertFalse(data_dir.exists())
 
-    def test_cards_api_exposes_workstreams_and_card_kinds(self):
+    def test_cards_api_exposes_workstreams_and_card_modes(self):
         from factonio import trail
 
         with isolated_hermes_home() as home:
             now_ts = time.time()
             _seed_mode_cards(home / "kanban.db", now_ts, home / "nowhere.md")
-            trail.log_decision("start_workstream", tenant="ws-legacy", evidence={"kind": "quick"})
+            trail.log_decision("start_workstream", tenant="ws-legacy", evidence={"mode": "quick"})
             client = _api()
             body = client.get("/api/plugins/factonio/cards?tenant=ws-legacy").json()
-            self.assertEqual(body["workstreams"], {"ws-legacy": {**_LEGACY_MODE, "kind": "quick"}})
-            self.assertEqual({c["workstream_kind"] for c in body["cards"]}, {"quick"})
+            self.assertEqual(body["workstreams"], {"ws-legacy": {**_LEGACY_MODE, "mode": "quick"}})
+            self.assertEqual({c["workstream_mode"] for c in body["cards"]}, {"quick"})
             inv = client.get("/api/plugins/factonio/cards?tenant=ws-inv").json()["workstreams"]["ws-inv"]
-            self.assertEqual((inv["kind"], inv["report_exists"]), ("investigate", False))
+            self.assertEqual((inv["mode"], inv["report_exists"]), ("investigate", False))
             self.assertFalse((home / "plugin-data" / "factonio" / "runs").exists())
 
 
@@ -1205,7 +1205,7 @@ class TestWorkstreamEnrichment(unittest.TestCase):
             })
             self.assertEqual(ws["acme-api-i1"]["merged_prs"], [{"repo": "acme/api", "number": 7}])
             self.assertEqual({t for t in ws if ws[t]["merged_prs"]}, {"acme-api-i1"})
-            self.assertEqual(ws["ws-web"]["kind"], None)
+            self.assertEqual(ws["ws-web"]["mode"], None)
             self.assertEqual([p.read_bytes() for p in stores], before)
             self.assertFalse((home / "plugin-data" / "factonio" / "runs").exists())
 
@@ -3219,16 +3219,16 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
             self.assertEqual(len(pages[100]["cards"]), 2)
             ws = pages[1]["workstreams"]["ws-inv"]
             self.assertEqual(ws, pages[100]["workstreams"]["ws-inv"])
-            self.assertEqual((ws["kind"], ws["read_only"], ws["report_exists"]), ("investigate", True, True))
+            self.assertEqual((ws["mode"], ws["read_only"], ws["report_exists"]), ("investigate", True, True))
             self.assertNotIn("report_path", ws)
             self.assertEqual((ws["closed"], ws["closed_reason"]), (True, "investigation_complete"))
-            self.assertEqual(pages[1]["cards"][0]["workstream_kind"], "investigate")
+            self.assertEqual(pages[1]["cards"][0]["workstream_mode"], "investigate")
 
-            trail.log_decision("start_workstream", tenant="ws-inv", evidence={"kind": "feature"})
+            trail.log_decision("start_workstream", tenant="ws-inv", evidence={"mode": "feature"})
             pages = {limit: metrics.thread_cards(db, tenant="ws-inv", limit=limit) for limit in (1, 100)}
             ws = pages[1]["workstreams"]["ws-inv"]
             self.assertEqual(ws, pages[100]["workstreams"]["ws-inv"])
-            self.assertEqual((ws["kind"], ws["read_only"], ws["report_exists"]), ("feature", False, False))
+            self.assertEqual((ws["mode"], ws["read_only"], ws["report_exists"]), ("feature", False, False))
             self.assertFalse(ws["closed"])
 
     def test_retry_limit_from_body_repository_stamp_only(self):

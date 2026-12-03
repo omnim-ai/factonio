@@ -38,7 +38,7 @@ class TestVocabulary(unittest.TestCase):
         from factonio import arena, config, eval_skills, harness, issues, repos, trail, vocabulary
 
         pairs = [
-            (config.WORKSTREAM_KINDS, vocabulary.WORKSTREAM_KINDS),
+            (config.WORKSTREAM_MODES, vocabulary.WORKSTREAM_MODES),
             (config.PUBLISH_POLICIES, vocabulary.PUBLISH_POLICIES),
             (config.MERGE_METHODS, vocabulary.MERGE_METHODS),
             (config._VENDOR_ALIASES, vocabulary.VENDOR_ALIASES),

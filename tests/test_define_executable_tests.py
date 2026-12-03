@@ -148,7 +148,7 @@ class TestStartWorkstreamBug(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             _register(home)
-            res = start_workstream("acme/sample", "Crash on empty body", kind="bug", issue_number=9)
+            res = start_workstream("acme/sample", "Crash on empty body", mode="bug", issue_number=9)
             repro = repro_dir_path(res["tenant"])
             self.assertEqual((res["phase"], res["repro_dir"]), ("define", str(repro)))
             self.assertFalse(repro.exists())
@@ -166,7 +166,7 @@ class TestStartWorkstreamBug(unittest.TestCase):
             _register(home)
             for n, kind in enumerate(("feature", "refactor", "perf"), 1):
                 with self.subTest(kind=kind):
-                    res = start_workstream("acme/sample", f"Change {kind}", kind=kind, issue_number=n)
+                    res = start_workstream("acme/sample", f"Change {kind}", mode=kind, issue_number=n)
                     self.assertIsNone(res["repro_dir"])
                     body = _task(res["task_id"]).body
                     instructions = body.split("## Instructions", 1)[1]
@@ -175,7 +175,7 @@ class TestStartWorkstreamBug(unittest.TestCase):
                     self.assertNotIn("prefers executable", instructions)
                     self.assertNotIn("Regression test artifact directory", body)
                     self.assertNotIn("Bug Regression Contract", body)
-            inv = start_workstream("acme/sample", "Why slow", kind="investigate", issue_number=7)
+            inv = start_workstream("acme/sample", "Why slow", mode="investigate", issue_number=7)
             self.assertIsNone(inv["repro_dir"])
             self.assertNotIn("Hidden scenarios are prose `.md` files only", _task(inv["task_id"]).body)
 
@@ -184,7 +184,7 @@ class TestStartWorkstreamBug(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             _register(home)
-            res = start_workstream("acme/sample", "Crash on empty body", kind="bug", issue_number=8, skip_define=True)
+            res = start_workstream("acme/sample", "Crash on empty body", mode="bug", issue_number=8, skip_define=True)
             self.assertEqual((res["phase"], res["repro_dir"]), ("build", None))
             body = _task(res["task_id"]).body
             self.assertNotIn("Bug Regression Contract", body)

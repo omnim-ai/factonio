@@ -12,7 +12,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Union
 
-from ..config import WORKSTREAM_KINDS
+from ..config import WORKSTREAM_MODES
 from ..validators import (
     OWNER_REPO_RE,
     is_full_sha,
@@ -438,11 +438,18 @@ def trail_payload(
     }
 
 
+def _evidence_mode(ev: Mapping[str, Any]) -> Optional[str]:
+    raw = ev["mode"] if "mode" in ev else ev.get("kind")
+    mode = raw.strip().lower() if isinstance(raw, str) else ""
+    return mode if mode in WORKSTREAM_MODES else None
+
+
 def workstream_modes_from_trail(tenants: Iterable[str], *, db_path: Optional[Path] = None) -> dict[str, dict[str, Any]]:
-    """``{tenant: {kind, read_only}}`` from each tenant's newest valid ``start_workstream`` row.
+    """``{tenant: {mode, read_only}}`` from each tenant's newest valid ``start_workstream`` row.
 
     Strictly read-only: an absent, non-regular or unreadable `trail.db` yields ``{}`` and is never
-    created or migrated. Rows whose evidence ``kind`` is not a known workstream kind are skipped.
+    created or migrated. The row's evidence ``mode`` (historical rows: ``kind``) must be a known
+    Workstream Mode, else the row is skipped; a present ``mode`` never falls back to ``kind``.
     """
     wanted = sorted({str(t) for t in tenants if t})
     path = resolve_db_path(db_path)
@@ -468,9 +475,9 @@ def workstream_modes_from_trail(tenants: Iterable[str], *, db_path: Optional[Pat
             continue
         if not isinstance(ev, dict):
             continue
-        kind = str(ev.get("kind") or "").strip().lower()
-        if kind in WORKSTREAM_KINDS:
-            modes[tenant] = {"kind": kind, "read_only": bool(ev.get("read_only")) or kind == "investigate"}
+        mode = _evidence_mode(ev)
+        if mode is not None:
+            modes[tenant] = {"mode": mode, "read_only": bool(ev.get("read_only")) or mode == "investigate"}
     return modes
 
 

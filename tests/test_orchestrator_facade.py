@@ -54,7 +54,7 @@ PUBLIC = {
 # Names the former ``orchestrator.py`` imported from other factonio modules; still importable from the facade.
 LEGACY_REEXPORTS = {
     "config": (
-        "PLUGIN_ID", "WORKER_PROFILE", "WORKSTREAM_KINDS", "acceptance_file_path", "design_dir_path", "get_repo",
+        "PLUGIN_ID", "WORKER_PROFILE", "WORKSTREAM_MODES", "acceptance_file_path", "design_dir_path", "get_repo",
         "get_root_hermes_home_path", "holdout_dir_path", "investigation_report_path", "kanban_spawn_lock",
         "list_repos", "load_settings", "repro_dir_path", "resolve_default_gate_verify_on_ci",
         "resolve_default_merge_method", "resolve_default_publish_policy", "resolve_design_provider",

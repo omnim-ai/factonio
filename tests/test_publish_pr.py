@@ -1052,9 +1052,9 @@ class TestLocalOnlyImplementation(unittest.TestCase):
         with isolated_hermes_home() as home:
             _register(home, publish_policy="ask")
             _set_repo_field("acme-svc", ci_contract="github", has_required_checks=True)
-            for kwargs in ({"kind": "bug", "skip_define": True}, {"kind": "quick"}):
+            for kwargs in ({"mode": "bug", "skip_define": True}, {"mode": "quick"}):
                 with self.subTest(**kwargs):
-                    res = start_workstream("acme/svc", "Fix the widget", title=f"w {kwargs['kind']}", **kwargs)
+                    res = start_workstream("acme/svc", "Fix the widget", title=f"w {kwargs['mode']}", **kwargs)
                     self.assertEqual((res["phase"], res["publish_policy"]), ("build", "ask"))
                     self.assertEqual(res["completion_contract"], "local-only")
                     task = _get_task(res["task_id"])
@@ -1070,13 +1070,13 @@ class TestLocalOnlyImplementation(unittest.TestCase):
         with isolated_hermes_home() as home:
             _register(home, publish_policy="auto")
             _set_repo_field("acme-svc", ci_contract="github")
-            res = start_workstream("acme/svc", "Fix the widget", kind="quick")
+            res = start_workstream("acme/svc", "Fix the widget", mode="quick")
             self.assertEqual((res["publish_policy"], res["completion_contract"]), ("auto", "acme/svc"))
             body = _get_task(res["task_id"]).body
             self.assertIn("- Publish policy: `auto`", body)
             self.assertIn("push the branch, open a PR against `main`", body)
             self.assertNotIn(self.SECTION, body)
-            define = start_workstream("acme/svc", "Add a feature", kind="feature", title="feat")
+            define = start_workstream("acme/svc", "Add a feature", mode="feature", title="feat")
             self.assertEqual((define["phase"], define["publish_policy"]), ("define", "auto"))
             self.assertNotIn(self.SECTION, _get_task(define["task_id"]).body)
 
@@ -1087,7 +1087,7 @@ class TestLocalOnlyImplementation(unittest.TestCase):
             _register(home)
             _set_repo_field("acme-svc", publish_policy="sometimes")
             with self.assertRaisesRegex(ValueError, "publish_policy"):
-                start_workstream("acme/svc", "Fix", kind="quick")
+                start_workstream("acme/svc", "Fix", mode="quick")
             with self.assertRaisesRegex(ValueError, "publish_policy"):
                 spawn_build_card("acme/svc", "t-x", "Unit", "Do it")
             self.assertEqual(_task_count(), 0)
@@ -1601,7 +1601,7 @@ class TestLocalTargetMetrics(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             _register(home, publish_policy="ask")
-            res = start_workstream("acme/svc", "Fix widget", kind="quick", issue_number=42)
+            res = start_workstream("acme/svc", "Fix widget", mode="quick", issue_number=42)
             self.assertIn("- GitHub Issue: acme/svc#42", _get_task(res["task_id"]).body)
             self._assert_local_handoff_wins(home, res["tenant"], res["task_id"], "factonio/fix-42", "[acme/svc#42]")
 

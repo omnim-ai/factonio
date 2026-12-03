@@ -107,11 +107,11 @@ def bug_repro_contract(repro_dir: Optional[Path]) -> str:
     )
 
 
-def mode_contract_section(kind: str, *, report_path: Optional[Path] = None, repro_dir: Optional[Path] = None) -> str:
+def mode_contract_section(mode: str, *, report_path: Optional[Path] = None, repro_dir: Optional[Path] = None) -> str:
     """Mode-specific card section for `bug`, `refactor`, `perf`, and `investigate` workstreams ("" otherwise)."""
-    if kind == "bug":
+    if mode == "bug":
         return bug_repro_contract(repro_dir)
-    if kind == "refactor":
+    if mode == "refactor":
         return (
             "## Refactor Contract (behavior preservation)\n"
             "1. Pin current behavior BEFORE any internal edit: identify the existing contract/characterization "
@@ -122,7 +122,7 @@ def mode_contract_section(kind: str, *, report_path: Optional[Path] = None, repr
             "3. Code Check verifies zero unintended behavioral drift: same inputs give the same outputs, errors, "
             "and side effects before and after.\n"
         )
-    if kind == "perf":
+    if mode == "perf":
         questions = "\n".join(f"{i}. {q}" for i, q in enumerate(BENCHMARK_PRE_OPT_QUESTIONS, 1))
         mantras = "\n".join(f"{i}. {m}" for i, m in enumerate(BENCHMARK_MEASUREMENT_MANTRAS, 1))
         return (
@@ -133,7 +133,7 @@ def mode_contract_section(kind: str, *, report_path: Optional[Path] = None, repr
             f"### 7 Pre-Optimization Questions\n{questions}\n\n"
             f"### 7 Measurement Mantras\n{mantras}\n"
         )
-    if kind == "investigate":
+    if mode == "investigate":
         return (
             "## Investigation Contract (read-only)\n"
             "This is a strictly read-only forensic / root-cause investigation.\n"

@@ -1312,6 +1312,55 @@ class TestTrailSchemaV3(unittest.TestCase):
             self.assertEqual(len(trail.query_metric_snapshots(db_path=db)), 2)
 
 
+class TestWorkstreamModeCanonical(unittest.TestCase):
+    """Workstream Mode is written as canonical ``mode``; historical ``evidence.kind`` rows still read."""
+
+    def test_trail_reads_historical_kind_and_fails_closed_on_malformed_mode(self):
+        from factonio import trail
+
+        with isolated_hermes_home() as home:
+            db = home / "trail.db"
+            rows = {"old": {"kind": " Bug "}, "new": {"mode": "perf"}, "both": {"mode": "quick", "kind": "bug"},
+                    "inv": {"kind": "investigate"}, "bogus": {"mode": "chaos", "kind": "bug"},
+                    "null": {"mode": None, "kind": "bug"}, "blank": {"mode": "", "kind": "bug"},
+                    "num": {"mode": 3, "kind": "bug"}, "list": {"mode": ["bug"], "kind": "bug"}, "none": {}}
+            for tenant, evidence in rows.items():
+                trail.log_decision("start_workstream", tenant=tenant, evidence=evidence, db_path=db)
+            before = db.read_bytes()
+            got = trail.workstream_modes_from_trail(list(rows), db_path=db)
+            self.assertEqual(got, {"old": {"mode": "bug", "read_only": False}, "new": {"mode": "perf", "read_only": False},
+                                   "both": {"mode": "quick", "read_only": False},
+                                   "inv": {"mode": "investigate", "read_only": True}})
+            self.assertEqual(db.read_bytes(), before)
+
+    def test_start_writes_mode_and_cards_project_it_without_kind(self):
+        from factonio import metrics, trail
+        from factonio.orchestrator import start_workstream, workstream_closure_status
+
+        with isolated_hermes_home() as home:
+            _register(home)
+            res = start_workstream("acme/sample", "Speed it up", mode="perf", issue_number=4)
+            self.assertEqual(res["mode"], "perf")
+            self.assertNotIn("kind", res)
+            row = trail.query_decisions(tenant=res["tenant"])[0]
+            self.assertEqual(row["evidence"]["mode"], "perf")
+            self.assertNotIn("kind", row["evidence"])
+            closure = workstream_closure_status(res["tenant"])
+            self.assertEqual(closure["mode"], "perf")
+            self.assertNotIn("kind", closure)
+            with self.assertRaises(TypeError):
+                start_workstream("acme/sample", "x", kind="bug")  # type: ignore[call-arg]  # retired keyword
+            trail.log_decision("start_workstream", tenant="acme-legacy", evidence={"kind": "investigate"})
+            data = metrics.thread_cards(home / "kanban.db", tenant=res["tenant"])
+            card = data["cards"][0]
+            self.assertEqual(card["workstream_mode"], "perf")
+            self.assertNotIn("workstream_kind", card)
+            self.assertEqual(data["workstreams"][res["tenant"]]["mode"], "perf")
+            self.assertNotIn("kind", data["workstreams"][res["tenant"]])
+            legacy = metrics.thread_cards(home / "kanban.db", tenant="acme-legacy")["workstreams"]["acme-legacy"]
+            self.assertEqual((legacy["mode"], legacy["read_only"]), ("investigate", True))
+
+
 class TestReadOnlyProbesCleanRename(unittest.TestCase):
     """`CQS` -> Read-Only Probes is a clean breaking rename: no module shim, parameter, CLI flag or tool field."""
 

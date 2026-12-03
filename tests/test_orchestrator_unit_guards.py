@@ -98,11 +98,11 @@ class TestStartWorkstreamUnit(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             _register(home)
-            res = start_workstream(REPO, "Fix it", kind="quick", unit="API-Guards")
+            res = start_workstream(REPO, "Fix it", mode="quick", unit="API-Guards")
             self.assertEqual(res["unit"], "api-guards")
             self.assertIn(UNIT_STAMP, _tasks()[res["task_id"]]["body"])
             self.assertEqual(_rows("start_workstream")[0]["evidence"]["unit"], "api-guards")
-            skip = start_workstream(REPO, "Bug fix", kind="bug", skip_define=True, unit="api-guards")
+            skip = start_workstream(REPO, "Bug fix", mode="bug", skip_define=True, unit="api-guards")
             self.assertIn(UNIT_STAMP, _tasks()[skip["task_id"]]["body"])
 
     def test_omitted_unit_keeps_legacy_shape(self):
@@ -110,7 +110,7 @@ class TestStartWorkstreamUnit(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             _register(home)
-            res = start_workstream(REPO, "Fix it", kind="quick")
+            res = start_workstream(REPO, "Fix it", mode="quick")
             self.assertNotIn("unit", res)
             self.assertNotIn("- Unit:", _tasks()[res["task_id"]]["body"])
             self.assertNotIn("unit", _rows("start_workstream")[0]["evidence"])
@@ -122,10 +122,10 @@ class TestStartWorkstreamUnit(unittest.TestCase):
             _register(home)
             for kind in ("feature", "bug", "investigate", "refactor", "perf"):
                 with self.assertRaisesRegex(ValueError, "unit applies only to direct Build workstreams"):
-                    start_workstream(REPO, "Plan it", kind=kind, unit="api-guards")
+                    start_workstream(REPO, "Plan it", mode=kind, unit="api-guards")
             for bad in ("", "  ", "Bad Unit", "-x", "a\x00b", "holdout", 7, True, "a" * 65):
                 with self.assertRaises(ValueError):
-                    start_workstream(REPO, "Fix it", kind="quick", unit=bad)
+                    start_workstream(REPO, "Fix it", mode="quick", unit=bad)
             self.assertEqual(_tasks(), {})
             self.assertEqual(_rows("start_workstream"), [])
 
@@ -159,7 +159,7 @@ class TestWorkstreamClosureStatus(unittest.TestCase):
             run_dir = get_root_hermes_home_path() / "plugin-data" / "factonio" / "runs" / WS
             _seed([("t_def", "[define] [investigate] Why", WS, "done", None)], body="- Mode: `investigate`\n")
             st = workstream_closure_status(WS)
-            self.assertEqual((st["kind"], st["closed"], st["report_exists"]), ("investigate", False, False))
+            self.assertEqual((st["mode"], st["closed"], st["report_exists"]), ("investigate", False, False))
             self.assertFalse(run_dir.exists())  # read-only: never creates the run directory
             run_dir.mkdir(parents=True)
             (run_dir / "investigation.md").write_text("# Root cause\n", encoding="utf-8")
@@ -451,7 +451,7 @@ class TestToolsAndCli(unittest.TestCase):
                 out = call("factonio_spawn_build", repo=REPO, tenant=WS, title="A", body="Do", **args)
                 self.assertFalse(out.get("ok", True), out)
             self.assertEqual(len(_tasks()), n)
-            out = call("factonio_start", repo=REPO, request="Plan", kind="feature", unit="api-guards")
+            out = call("factonio_start", repo=REPO, request="Plan", mode="feature", unit="api-guards")
             self.assertFalse(out.get("ok", True), out)
             out = call("factonio_spawn_verify", repo=REPO, tenant=WS, pr_number=5, unit="api-guards")
             self.assertEqual(out["unit"], "api-guards")
@@ -459,7 +459,7 @@ class TestToolsAndCli(unittest.TestCase):
     def test_cli_start_unit_and_resolved_limit_output(self):
         with isolated_hermes_home() as home:
             _register(home, max_retries=4)
-            code, out = _run_cli("start", REPO, "Fix it", "--kind", "quick", "--unit", "api-guards")
+            code, out = _run_cli("start", REPO, "Fix it", "--mode", "quick", "--unit", "api-guards")
             self.assertEqual(code, 0, out)
             self.assertIn("Unit: api-guards", out)
             code, out = _run_cli("start", REPO, "Plan it", "--unit", "api-guards")
@@ -528,11 +528,11 @@ class TestUnitStampConflicts(unittest.TestCase):
             for text in self.CONFLICTS:
                 with self.subTest(text=text):
                     with self.assertRaisesRegex(ValueError, "`- Unit:` stamp"):
-                        start_workstream(REPO, "Fix it\n" + text, kind="quick", unit="auth")
+                        start_workstream(REPO, "Fix it\n" + text, mode="quick", unit="auth")
                     with self.assertRaisesRegex(ValueError, "`- Unit:` stamp"):
                         spawn_verification_pair(REPO, WS, 5, run_hint=text, unit="auth")
             with self.assertRaisesRegex(ValueError, "`- Unit:` stamp"):
-                start_workstream(REPO, "Fix it\n- Unit: `other`\n", kind="quick")
+                start_workstream(REPO, "Fix it\n- Unit: `other`\n", mode="quick")
             self.assertEqual(_tasks(), {})
             self.assertEqual(_rows("start_workstream") + _rows("spawn_verify"), [])
 

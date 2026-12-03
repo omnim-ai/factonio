@@ -76,7 +76,7 @@ class TestOrchestratorAndRepos(unittest.TestCase):
             started = start_workstream(
                 "acme/sample",
                 "Add rate limiting to POST /v1/events",
-                kind="feature",
+                mode="feature",
                 issue_number=42,
                 session_id="sess_abc",
             )
@@ -171,7 +171,7 @@ class TestOrchestratorAndRepos(unittest.TestCase):
             started = start_workstream(
                 "acme/uiapp",
                 "Redesign the dashboard cards and sidebar layout",
-                kind="feature",
+                mode="feature",
                 issue_number=9,
                 session_id="sess_ui",
             )
@@ -359,7 +359,7 @@ class TestAcceptanceIsolation(unittest.TestCase):
             self._repo(home)
             for kind in ("feature", "bug", "refactor", "perf"):
                 with self.subTest(kind=kind):
-                    res = start_workstream("acme/acc", f"Work {kind}", kind=kind, session_id="s")
+                    res = start_workstream("acme/acc", f"Work {kind}", mode=kind, session_id="s")
                     self.assertEqual(res["acceptance_path"], str(acceptance_file_path(res["tenant"])))
                     with connect_closing() as conn:
                         body = kb.get_task(conn, res["task_id"]).body or ""
@@ -367,7 +367,7 @@ class TestAcceptanceIsolation(unittest.TestCase):
                     self.assertIn("ONLY the Goals & Acceptance Criteria, the Non-goals", body)
                     self.assertIn("zero Technical approach", body)
                     self.assertFalse(Path(res["acceptance_path"]).exists())
-            for kwargs in ({"kind": "investigate"}, {"kind": "quick"}, {"kind": "bug", "skip_define": True}):
+            for kwargs in ({"mode": "investigate"}, {"mode": "quick"}, {"mode": "bug", "skip_define": True}):
                 with self.subTest(**kwargs):
                     res = start_workstream("acme/acc", f"Other {kwargs}", session_id="s", **kwargs)
                     self.assertIsNone(res["acceptance_path"])

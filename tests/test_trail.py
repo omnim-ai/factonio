@@ -346,7 +346,7 @@ class TestAutomaticTransitions(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             _register_repo(home)
-            plain = start_workstream("acme/sample", "Add caching", kind="feature", issue_number=5)
+            plain = start_workstream("acme/sample", "Add caching", mode="feature", issue_number=5)
             with connect_closing() as conn:
                 plain_task = kb.get_task(conn, plain["task_id"])
             assert plain_task is not None
@@ -354,7 +354,7 @@ class TestAutomaticTransitions(unittest.TestCase):
             self.assertNotIn("Verification Gap Analysis", plain_body)
 
             started = start_workstream(
-                "acme/sample", "Duplicate webhooks double-credit", kind="bug", issue_number=18,
+                "acme/sample", "Duplicate webhooks double-credit", mode="bug", issue_number=18,
                 escaped_from="t_verify9",
             )
             with connect_closing() as conn:
@@ -408,7 +408,7 @@ class TestAutomaticTransitions(unittest.TestCase):
             _register_repo(home)
             with mock.patch("factonio.trail.log_decision", side_effect=sqlite3.OperationalError("disk I/O error")):
                 with self.assertLogs("factonio.trail", level="WARNING") as logs:
-                    started = start_workstream("acme/sample", "Still works", kind="quick")
+                    started = start_workstream("acme/sample", "Still works", mode="quick")
             self.assertTrue(started["ok"])
             self.assertIn("disk I/O error", "\n".join(logs.output))
 

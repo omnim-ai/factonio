@@ -41,7 +41,7 @@ from .harness import (
 from .issues import TRIAGE_ACTIONS, triage_repo_issues, verify_existing_fix
 from .metrics import capture_metrics_snapshot
 from .orchestrator import (
-    WORKSTREAM_KINDS,
+    WORKSTREAM_MODES,
     evaluate_verification_panel,
     spawn_design_card,
     spawn_build_card,
@@ -297,10 +297,12 @@ _ALLOW_CLOSED_SCHEMA: dict[str, Any] = {
 
 
 def _tool_start(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    if "kind" in args:
+        raise ValueError("kind is no longer accepted: pass mode.")
     return start_workstream(
         str(args["repo"]),
         str(args["request"]),
-        kind=str(args.get("kind") or "feature"),
+        mode=str(args.get("mode") or "feature"),
         title=args.get("title"),
         issue_number=args.get("issue_number"),
         skip_define=bool(args.get("skip_define", False)),
@@ -324,12 +326,12 @@ _START_TOOL = ToolSpec(
         "properties": {
             "repo": {"type": "string", "description": "Registered Repository slug or 'owner/repo'."},
             "request": {"type": "string", "description": "Full problem statement, goal, or issue context."},
-            "kind": {"type": "string", "enum": list(WORKSTREAM_KINDS), "default": "feature"},
+            "mode": {"type": "string", "enum": list(WORKSTREAM_MODES), "default": "feature"},
             "title": {"type": "string", "description": "Short Workstream title."},
             "issue_number": {"type": "integer", "description": "Optional GitHub issue number."},
             "skip_define": {"type": "boolean", "default": False, "description": "Skip the Define Phase."},
             "escaped_from": {"type": "string", "description": "Prior verified Card id when recording an Escaped Regression."},
-            "unit": {**_UNIT_SCHEMA, "description": "Optional Unit slug for a direct Build Card (kind='quick' or "
+            "unit": {**_UNIT_SCHEMA, "description": "Optional Unit slug for a direct Build Card (mode='quick' or "
                      "skip_define=true only); stamped as `- Unit:` and recorded in trail.db."},
         },
         "required": ["repo", "request"],

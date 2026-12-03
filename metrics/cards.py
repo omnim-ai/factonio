@@ -527,7 +527,7 @@ def _snapshot_row(task: dict[str, Any], runs: list[dict[str, Any]]) -> dict[str,
 def _unit_projection(
     snapshot: TenantSnapshot,
     *,
-    kind: Optional[str],
+    mode: Optional[str],
     report_exists: bool,
     max_retries: Optional[int],
     merged_prs: Sequence[Mapping[str, Any]],
@@ -536,7 +536,7 @@ def _unit_projection(
     if snapshot is None:
         return {"closed": False, "closed_reason": None, "units": {}}
     rows, runs = snapshot
-    closure = evaluate_workstream_closure(kind, rows, merged_prs, report_exists=report_exists)
+    closure = evaluate_workstream_closure(mode, rows, merged_prs, report_exists=report_exists)
     by_unit = summarize_unit_retries(rows, runs, max_retries=max_retries)["by_unit"]
     return {
         "closed": closure["closed"] is True,
@@ -546,7 +546,7 @@ def _unit_projection(
 
 
 def _tenant_card_mode(snapshot: TenantSnapshot, page_mode: Optional[Mapping[str, Any]]) -> Mapping[str, Any]:
-    """Card-stamped ``{kind, report_path}`` from every live card of the full tenant snapshot (never the
+    """Card-stamped ``{mode, report_path}`` from every live card of the full tenant snapshot (never the
     ``limit`` page); only an unreadable snapshot falls back to the displayed page's stamp."""
     if snapshot is None:
         return page_mode or {}
@@ -555,10 +555,10 @@ def _tenant_card_mode(snapshot: TenantSnapshot, page_mode: Optional[Mapping[str,
     return next(iter(_stamp_card_modes(live_newest_first, runs).values()), {})
 
 
-def _define_planned_units(snapshot: TenantSnapshot, kind: Optional[str]) -> Optional[int]:
+def _define_planned_units(snapshot: TenantSnapshot, mode: Optional[str]) -> Optional[int]:
     """``planned_units`` from the latest done canonical (non-Arena-candidate) ``define`` card's latest run;
     ``None`` fails closed (unreadable snapshot, ``investigate``, or an absent / non-positive-int value)."""
-    if snapshot is None or kind == "investigate":
+    if snapshot is None or mode == "investigate":
         return None
     rows, runs_by_task = snapshot
     row = next((r for r in reversed(rows) if r.get("status") == "done" and classify_phase(r) == "define"
@@ -578,7 +578,7 @@ def _resolve_workstreams(
     db_path: Optional[Path] = None,
     assignee: str = WORKER_PROFILE,
 ) -> dict[str, dict[str, Any]]:
-    """``{tenant: {kind, read_only, report_exists, max_retries, merged_prs,
+    """``{tenant: {mode, read_only, report_exists, max_retries, merged_prs,
     mechanical_verifications, closed, closed_reason, units, planned_units}}``; ``mechanical_verifications`` merges completed receipts with
     active live Mechanical Verification progress per ``(repo_slug, target)`` (`merge_live_gates`).
 
@@ -600,9 +600,9 @@ def _resolve_workstreams(
     out: dict[str, dict[str, Any]] = {}
     for tenant in tenants:
         card = _tenant_card_mode(snapshots[tenant], card_modes.get(tenant))
-        kind = (trail_modes.get(tenant) or {}).get("kind") or card.get("kind")
-        entry: dict[str, Any] = {"kind": kind, "read_only": False, "report_exists": False}
-        if kind == "investigate":
+        mode = (trail_modes.get(tenant) or {}).get("mode") or card.get("mode")
+        entry: dict[str, Any] = {"mode": mode, "read_only": False, "report_exists": False}
+        if mode == "investigate":
             entry["read_only"] = True
             entry["report_exists"] = _report_exists(runs_root, tenant)
         page_cards = [c for c in cards if c.get("tenant") == tenant]
@@ -612,10 +612,10 @@ def _resolve_workstreams(
         entry["merged_prs"] = merged.get(tenant, [])
         entry["mechanical_verifications"] = merge_live_gates(gates.get(tenant, []), live.get(tenant, []))
         entry.update(_unit_projection(
-            snapshots[tenant], kind=kind, report_exists=entry["report_exists"],
+            snapshots[tenant], mode=mode, report_exists=entry["report_exists"],
             max_retries=entry["max_retries"], merged_prs=entry["merged_prs"],
         ))
-        entry["planned_units"] = _define_planned_units(snapshots[tenant], kind)
+        entry["planned_units"] = _define_planned_units(snapshots[tenant], mode)
         out[tenant] = entry
     return out
 
@@ -645,7 +645,7 @@ def thread_cards(
         tenants, card_modes, trail_db=trail_db, cards=result["cards"], db_path=db_path, assignee=assignee
     )
     for card in result["cards"]:
-        card["workstream_kind"] = (workstreams.get(str(card.get("tenant") or "")) or {}).get("kind")
+        card["workstream_mode"] = (workstreams.get(str(card.get("tenant") or "")) or {}).get("mode")
     result["workstreams"] = workstreams
     result["counts"]["unresolved_attention"] = _unresolved_attention_count(
         result["cards"], merged_prs_by_tenant={t: entry.get("merged_prs") or () for t, entry in workstreams.items()}
@@ -731,8 +731,8 @@ def _stamp_card_modes(
     for r in reversed(rows):
         mode = parse_workstream_mode(r, runs_by_task.get(r["id"], [])) if r.get("tenant") else None
         if mode is not None:
-            tenant_modes = card_modes.setdefault(str(r["tenant"]), {"kind": mode["kind"], "report_path": None})
-            if tenant_modes["kind"] == mode["kind"] and not tenant_modes["report_path"]:
+            tenant_modes = card_modes.setdefault(str(r["tenant"]), {"mode": mode["mode"], "report_path": None})
+            if tenant_modes["mode"] == mode["mode"] and not tenant_modes["report_path"]:
                 tenant_modes["report_path"] = mode["report_path"]
     return card_modes
 

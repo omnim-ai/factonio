@@ -31,7 +31,7 @@ from typing import Optional as Optional
 from ..config import (
     PLUGIN_ID,
     WORKER_PROFILE,
-    WORKSTREAM_KINDS,
+    WORKSTREAM_MODES,
     acceptance_file_path,
     design_dir_path,
     get_repo,
@@ -176,7 +176,7 @@ __all__ = [
     "REQUIRED_SECTIONS",
     "VERIFY_MD_NAME",
     "WORKER_PROFILE",
-    "WORKSTREAM_KINDS",
+    "WORKSTREAM_MODES",
     "acceptance_file_path",
     "aggregate_panel_verdicts",
     "auto_subscribe_task",

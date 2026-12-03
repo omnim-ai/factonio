@@ -33,7 +33,7 @@ from .vocabulary import (
     REJECT_VERDICTS,
     VERIFY_PHASES,
     WORKER_PROFILE,
-    WORKSTREAM_KINDS,
+    WORKSTREAM_MODES,
     canonical_glossary_phase,
     canonical_or_legacy,
     contains_holdout_reference,
@@ -60,7 +60,8 @@ _ARENA_TAG_RE = re.compile(
     r"- Arena: `(ar_[0-9a-f]{6,32})` \(role=`([^`\n]+)`, target=`([^`\n]+)`(?:, slot=`([^`\n]+)`)?, vendor=`([^`\n]+)`"
 )
 _ARENA_ROLES: tuple[str, ...] = ("candidate", "judge")
-_MODE_LINE_RE = re.compile(r"^- Mode: `([a-z]+)`$", re.MULTILINE)
+# Generated cards stamp both the canonical ``- Workstream Mode:`` field and the ``- Mode:`` line; either parses.
+_MODE_LINE_RE = re.compile(r"^- (?:Workstream )?Mode: `([a-z]+)`$", re.MULTILINE)
 _REPORT_LINE_RE = re.compile(r"^- Investigation report path: `([^`\n]+)`$", re.MULTILINE)
 # Mode contract headings stamped by `orchestrator.mode_contract_section` (incl. skip_define cards).
 _MODE_HEADINGS: tuple[tuple[str, str], ...] = (
@@ -214,34 +215,34 @@ def parse_arena_tag(body: Any) -> Optional[dict[str, Optional[str]]]:
 
 
 def parse_workstream_mode(task: Mapping[str, Any], runs: Optional[list[dict[str, Any]]] = None) -> Optional[dict[str, Any]]:
-    """``{kind, report_path}`` stamped on a workstream card, or ``None`` for cards without mode data.
+    """``{mode, report_path}`` stamped on a workstream card, or ``None`` for cards without mode data.
 
-    Sources, in order: the ``- Mode:`` header line, the ``[define] [investigate]`` title tag, then a
+    Sources, in order: the first ``- Workstream Mode:`` / ``- Mode:`` header line, the ``[define] [investigate]`` title tag, then a
     mode contract heading anywhere in the body. ``report_path`` is only set for ``investigate``: the header's
     ``- Investigation report path:`` line, else the latest run's ``metadata.report_path``.
     """
     body = str(task.get("body") or "")
     header = _card_header_block(body)
-    kind: Optional[str] = None
+    mode: Optional[str] = None
     m = _MODE_LINE_RE.search(header)
-    if m and m.group(1) in WORKSTREAM_KINDS:
-        kind = m.group(1)
+    if m and m.group(1) in WORKSTREAM_MODES:
+        mode = m.group(1)
     elif "[define] [investigate]" in str(task.get("title") or "").lower():
-        kind = "investigate"
+        mode = "investigate"
     else:
         lines = {line.rstrip() for line in body.splitlines()}
-        kind = next((k for heading, k in _MODE_HEADINGS if heading in lines), None)
-    if kind is None:
+        mode = next((k for heading, k in _MODE_HEADINGS if heading in lines), None)
+    if mode is None:
         return None
     report_path: Optional[str] = None
-    if kind == "investigate":
+    if mode == "investigate":
         rm = _REPORT_LINE_RE.search(header)
         if rm:
             report_path = rm.group(1).strip()
         elif runs:
             meta_path = parse_json_dict(runs[-1].get("metadata")).get("report_path")
             report_path = meta_path.strip() if isinstance(meta_path, str) and meta_path.strip() else None
-    return {"kind": kind, "report_path": report_path}
+    return {"mode": mode, "report_path": report_path}
 
 
 def _unit_or_none(raw: str) -> Optional[str]:
@@ -1150,7 +1151,7 @@ def _investigation_closed(cards: list[Mapping[str, Any]], report_exists: Any) ->
 
 
 def evaluate_workstream_closure(
-    kind: Optional[str],
+    mode: Optional[str],
     cards: Any,
     merged_prs: Any,
     *,
@@ -1166,7 +1167,7 @@ def evaluate_workstream_closure(
     """
     rows = [c for c in (cards if isinstance(cards, (list, tuple)) else []) if isinstance(c, Mapping)]
     active = sum(1 for c in rows if _card_status(c) not in INACTIVE_CARD_STATUSES)
-    if kind == "investigate":
+    if mode == "investigate":
         closed = active == 0 and _investigation_closed(rows, report_exists)
         return _closure(closed, "investigation_complete", units_total=0, merged_units=0, active=active)
     keyed, repo_less = _merged_keys(merged_prs)

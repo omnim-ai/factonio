@@ -42,7 +42,7 @@ MECHANICAL_HOOK_STATUSES: tuple[str, ...] = ("pending", "running", "pass", "fail
 MECHANICAL_VERIFY_DECISION = "mechanical_verify"
 # Every decision name a reader accepts: the canonical one, then the historical pre-rename `trail.db` name.
 MECHANICAL_VERIFY_DECISIONS: tuple[str, ...] = (MECHANICAL_VERIFY_DECISION, "deterministic_verify")
-WORKSTREAM_KINDS: tuple[str, ...] = ("feature", "bug", "quick", "refactor", "perf", "investigate")
+WORKSTREAM_MODES: tuple[str, ...] = ("feature", "bug", "quick", "refactor", "perf", "investigate")
 ARENA_TARGETS: tuple[str, ...] = ("define", "design")
 HOOK_KINDS: tuple[str, ...] = (
     "static_check", "architecture", "code_health", "property_test", "mutation", "formal_spec", "visual_diff", "custom",

@@ -38,7 +38,7 @@ from .vocabulary import (  # re-exports: canonical vocabularies live in `vocabul
     ROUTER_PROVIDERS,
     VENDOR_ALIASES,
     WORKER_PROFILE as WORKER_PROFILE,
-    WORKSTREAM_KINDS as WORKSTREAM_KINDS,
+    WORKSTREAM_MODES as WORKSTREAM_MODES,
     normalize_phase,
     normalize_verify_subphase_keys,
 )

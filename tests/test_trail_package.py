@@ -32,7 +32,7 @@ LEGACY_PUBLIC = (
     "render_recall_text", "render_trail_audit_markdown", "render_trail_audit_text", "render_trail_markdown",
     "render_trail_text", "resolve_since", "scrub_loosening_hints", "scrub_public", "summarize_metric_snapshots",
     "summarize_trail", "trail_db_path", "trail_payload", "workstream_modes_from_trail",
-    "PLUGIN_ID", "WORKSTREAM_KINDS", "get_root_hermes_home_path", "normalize_repo",
+    "PLUGIN_ID", "WORKSTREAM_MODES", "get_root_hermes_home_path", "normalize_repo",
 )
 # Public names added after the package split.
 ADDED_PUBLIC = ("merged_prs_from_trail", "workstream_repos_from_trail", "mechanical_verify_from_trail",
@@ -62,12 +62,12 @@ class TestFacadeParity(unittest.TestCase):
 
     def test_config_and_validators_names_import_from_facade(self):
         from factonio import config, validators
-        from factonio.trail import PLUGIN_ID, WORKSTREAM_KINDS, get_root_hermes_home_path, normalize_repo
+        from factonio.trail import PLUGIN_ID, WORKSTREAM_MODES, get_root_hermes_home_path, normalize_repo
 
         self.assertIs(normalize_repo, validators.normalize_repo)
         self.assertIs(get_root_hermes_home_path, config.get_root_hermes_home_path)
         self.assertIs(PLUGIN_ID, config.PLUGIN_ID)
-        self.assertIs(WORKSTREAM_KINDS, config.WORKSTREAM_KINDS)
+        self.assertIs(WORKSTREAM_MODES, config.WORKSTREAM_MODES)
         self.assertEqual(normalize_repo("Omnim-AI/Factonio"), ("Omnim-AI/Factonio", "omnim-ai-factonio"))
 
     def test_facade_names_are_the_submodule_objects(self):
