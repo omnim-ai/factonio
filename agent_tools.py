@@ -73,26 +73,28 @@ def _json_err(exc: Exception) -> str:
     return json.dumps({"ok": False, "error": str(exc)})
 
 
-def runtime_actor() -> str:
+def runtime_actor(ctx: Any = None) -> str:
     """The trail ``actor`` of a tool call, from runtime context only (never from tool arguments): ``"worker"``
-    inside the worker profile or a Kanban worker run, else ``"orchestrator"``."""
-    return "worker" if is_worker_profile() else "orchestrator"
+    inside the worker profile (including a `PluginContext` ``ctx`` naming it) or a Kanban worker run, else
+    ``"orchestrator"``."""
+    return "worker" if is_worker_profile(ctx) else "orchestrator"
 
 
-def _trail_context(args: dict[str, Any]) -> dict[str, Any]:
+def _trail_context(args: dict[str, Any], ctx: Any = None) -> dict[str, Any]:
     """Tenant/card/actor for tool-originated trail rows, defaulting to the Kanban worker env; ``actor`` is always
-    `runtime_actor` (a model-supplied ``actor`` argument is ignored here and refused by ``factonio_log_decision``)."""
+    `runtime_actor` of the registering ``ctx`` (a model-supplied ``actor`` argument is ignored here and refused by
+    ``factonio_log_decision``)."""
     worker_card = os.environ.get("HERMES_KANBAN_TASK") or ""
     return {
         "tenant": args.get("tenant") or os.environ.get("HERMES_TENANT") or "",
         "card_id": args.get("card_id") or worker_card,
-        "actor": runtime_actor(),
+        "actor": runtime_actor(ctx),
     }
 
 
-def _domain_trail_kwargs(args: dict[str, Any]) -> dict[str, Any]:
+def _domain_trail_kwargs(args: dict[str, Any], plugin_ctx: Any = None) -> dict[str, Any]:
     """`_trail_context` as domain keyword arguments (empty tenant/card become ``None``)."""
-    ctx = _trail_context(args)
+    ctx = _trail_context(args, plugin_ctx)
     return {"tenant": ctx["tenant"] or None, "card_id": ctx["card_id"] or None, "actor": ctx["actor"]}
 
 
@@ -758,7 +760,7 @@ def _tool_pr_gate(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
             raise ValueError("stack_pr_numbers must be a list of PR numbers")
         return inspect_stack_gate(
             str(args["repo"]), stack_numbers, fetch=bool(args.get("fetch", False)),
-            **_domain_trail_kwargs(args),
+            **_domain_trail_kwargs(args, kwargs.get("plugin_ctx")),
         )
     if args.get("pr_number") is not None:
         return inspect_pr_gate(
@@ -766,7 +768,7 @@ def _tool_pr_gate(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
             int(args["pr_number"]),
             verified_head_sha=args.get("verified_head_sha") or None,
             fetch=bool(args.get("fetch", False)),
-            **_domain_trail_kwargs(args),
+            **_domain_trail_kwargs(args, kwargs.get("plugin_ctx")),
         )
     raise ValueError("pass pr_number or stack_pr_numbers")
 
@@ -1549,7 +1551,7 @@ def _tool_log_decision(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         result=args.get("result"),
         supersedes_id=args.get("supersedes_id"),
         reject_reserved=True,
-        **_trail_context(args),
+        **_trail_context(args, kwargs.get("plugin_ctx")),
     )
     out: dict[str, Any] = {"ok": True, "decision": row}
     if str(row.get("phase") or "").lower() == "retro":
@@ -1705,10 +1707,13 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
 )
 
 
-def _json_tool_handler(spec: ToolSpec) -> Callable[..., str]:
-    """Shared wrapper: every tool returns its payload as JSON, or ``{"ok": false, "error": ...}`` on any exception."""
+def _json_tool_handler(spec: ToolSpec, ctx: Any = None) -> Callable[..., str]:
+    """Shared wrapper: every tool returns its payload as JSON, or ``{"ok": false, "error": ...}`` on any exception.
+    A registering `PluginContext` ``ctx`` reaches the tool as ``plugin_ctx`` (runtime actor attribution)."""
 
     def handler(args: dict[str, Any], **kwargs: Any) -> str:
+        if ctx is not None:
+            kwargs["plugin_ctx"] = ctx
         try:
             payload = spec.handler(args, **kwargs)
         except Exception as exc:
@@ -1730,4 +1735,4 @@ def register_tools(ctx: Any) -> None:
     for spec in TOOL_SPECS:
         if worker and spec.name not in WORKER_SAFE_TOOLS:
             continue
-        ctx.register_tool(name=spec.name, toolset=PLUGIN_ID, schema=spec.schema(), handler=_json_tool_handler(spec))
+        ctx.register_tool(name=spec.name, toolset=PLUGIN_ID, schema=spec.schema(), handler=_json_tool_handler(spec, ctx))

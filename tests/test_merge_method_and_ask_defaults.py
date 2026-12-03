@@ -499,6 +499,41 @@ class TestMergePrHardening(unittest.TestCase):
         res, gh = self._merge(tenant="t-m")
         self._refused(res, gh, "could not be read")
 
+    def _panel(self, panel_id: str, verdicts: dict[str, str]) -> list[dict[str, Any]]:
+        from tests._repo_fixtures import _complete
+
+        lanes = []
+        for vendor, verdict in verdicts.items():
+            stamp = f"- Verification panel: `{panel_id}` (rigor=`high`, vendor=`{vendor}`, model=`m`)\n"
+            lane = {"vendor": vendor, "verify_code_task_id": _verify_card("code", panel=stamp),
+                    "verify_behavior_task_id": _verify_card("behavior", panel=stamp)}
+            _complete(lane["verify_code_task_id"], verdict)
+            _complete(lane["verify_behavior_task_id"], "pass")
+            lanes.append(lane)
+        return lanes
+
+    def test_a_mismatched_caller_tenant_never_hides_verify_or_panel_state(self):
+        from tests._repo_fixtures import _complete
+
+        code, behavior = _verify_card("code"), _verify_card("behavior")
+        self._refused(*self._merge(tenant="t-other"), "Verification is pending")
+        _complete(code, "pass")
+        _complete(behavior, "reject")
+        self._refused(*self._merge(tenant="t-other"), f"Verify card {behavior} is done with verdict reject")
+        _spawn_row(panel_id="vp_rej001", panel_lanes=self._panel("vp_rej001", {"openai": "reject", "google": "pass"}))
+        self._refused(*self._merge(tenant="t-other"), "Verification panel vp_rej001 consensus is")
+
+    def test_panel_cards_without_an_active_roster_fail_closed(self):
+        from factonio import trail
+
+        lanes = self._panel("vp_miss01", {"openai": "reject", "google": "pass"})
+        self._refused(*self._merge(tenant="t-m"), "vp_miss01 have no active spawn_verify roster")
+        _spawn_row(panel_id="vp_miss01", panel_lanes=lanes)
+        row = next(r for r in trail.query_decisions() if r["decision"] == "spawn_verify")
+        trail.log_decision("note", why="internal correction", supersedes_id=row["id"])
+        self._refused(*self._merge(tenant="t-m"), "vp_miss01 have no active spawn_verify roster")
+        self.assertEqual({r["result"] for r in _merge_rows()}, {"refused"})
+
 
 class TestAdapters(unittest.TestCase):
     def test_add_and_update_tools(self):

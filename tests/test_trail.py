@@ -577,6 +577,38 @@ class TestReservedDecisionsAndRuntimeActor(unittest.TestCase):
             with mock.patch.dict(os.environ, {"HERMES_PROFILE": "factonio"}):
                 self.assertEqual(json.loads(handler({"decision": "note", "why": "w"}))["decision"]["actor"], "worker")
 
+    def test_public_corrections_never_supersede_reserved_system_rows(self):
+        from factonio import trail
+
+        with isolated_hermes_home(), _no_worker_env():
+            system = trail.log_decision("spawn_verify", phase="verify", why="system", evidence={"pr_number": 7})
+            user = trail.log_decision("pivot", why="user", reject_reserved=True)
+            for decision in ("note", "pivot", "fork"):
+                with self.subTest(decision=decision), self.assertRaisesRegex(ValueError, "reserved"):
+                    trail.log_decision(decision, why="hide it", supersedes_id=system["id"], reject_reserved=True)
+            out = json.loads(_tools()["factonio_log_decision"]["handler"](
+                {"decision": "note", "why": "hide it", "supersedes_id": system["id"]}))
+            self.assertFalse(out["ok"], out)
+            self.assertFalse(trail.get_decision(system["id"])["is_superseded"])
+            self.assertEqual(len(trail.query_decisions()), 2)
+            fixed = trail.log_decision("note", why="fix", supersedes_id=user["id"], reject_reserved=True)
+            self.assertEqual(fixed["supersedes_id"], user["id"])
+            internal = trail.log_decision("spawn_verify", why="re-spawn", supersedes_id=system["id"])
+            self.assertTrue(trail.get_decision(system["id"])["is_superseded"], internal)
+
+    def test_repo_and_phase_are_scrubbed_before_persistence(self):
+        from factonio import trail
+
+        with isolated_hermes_home(), _no_worker_env():
+            row = trail.log_decision("note", why="w", repo_slug="acme/holdout-x", phase="holdout/s1.md",
+                                     reject_reserved=True)
+            self.assertEqual((row["repo_slug"], row["phase"]), ("[redacted]", "[redacted]"))
+            with contextlib.closing(sqlite3.connect(trail.trail_db_path())) as conn:
+                stored = conn.execute("SELECT repo_slug, phase FROM decisions WHERE id = ?", (row["id"],)).fetchone()
+            self.assertEqual(stored, ("[redacted]", "[redacted]"))
+            clean = trail.log_decision("note", why="w", repo_slug="acme/sample", phase="implement")
+            self.assertEqual((clean["repo_slug"], clean["phase"]), ("acme/sample", "implement"))
+
 
 class TestTrailCliAndApi(unittest.TestCase):
     def _cli(self):

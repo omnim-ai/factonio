@@ -26,6 +26,7 @@ from ..vocabulary import (
     BLACKBOX_MODE_LAYER_A_DETERMINISTIC,
     DETERMINISTIC_VERIFY_DECISION,
     GATE_VERIFY_ON_CI_POLICIES,
+    HOLDOUT_REDACTED,
     HOOK_KINDS,
     PHASE_3A_STATUSES,
     TRAIL_SIGNALS,
@@ -77,6 +78,15 @@ def validate_user_decision(decision: str) -> str:
     return decision
 
 
+def _check_supersedes_target(conn: sqlite3.Connection, sup: str, *, reject_reserved: bool) -> None:
+    """``ValueError`` unless ``sup`` names an existing row that (``reject_reserved``) is not a reserved system decision."""
+    row = conn.execute("SELECT decision FROM decisions WHERE id = ?", (sup,)).fetchone()
+    if row is None:
+        raise ValueError(f"supersedes_id {sup!r} does not reference an existing decision")
+    if reject_reserved and str(row[0] or "").strip().lower() in RESERVED_SYSTEM_DECISIONS:
+        raise ValueError(f"supersedes_id {sup!r} references a reserved system decision and cannot be superseded")
+
+
 def log_decision(
     decision: str,
     *,
@@ -96,7 +106,8 @@ def log_decision(
 
     Raises ``ValueError`` for an empty decision, non-object evidence, a ``supersedes_id`` that does not
     reference an existing row, or (``reject_reserved``: user- and agent-facing surfaces) a reserved system
-    decision. Every free-text field and the evidence pass through `scrub_public` before they are persisted.
+    decision either logged or targeted by ``supersedes_id``. Every free-text field (including ``repo_slug`` and
+    ``phase``) and the evidence pass through `scrub_public` before they are persisted.
     """
     text = str(decision or "").strip()
     if not text:
@@ -121,8 +132,8 @@ def log_decision(
         row_id,
         now_iso(),
         public(tenant),
-        resolve_repo_slug(repo_slug),
-        str(phase or "").strip(),
+        public(resolve_repo_slug(repo_slug)),
+        public(phase),
         public(card_id),
         public(actor) or "orchestrator",
         public(text),
@@ -135,8 +146,7 @@ def log_decision(
     def _append() -> dict[str, Any]:
         with closing(facade()._connect(db_path, retry=False)) as conn:
             if sup is not None:
-                if conn.execute("SELECT 1 FROM decisions WHERE id = ?", (sup,)).fetchone() is None:
-                    raise ValueError(f"supersedes_id {sup!r} does not reference an existing decision")
+                _check_supersedes_target(conn, sup, reject_reserved=reject_reserved)
             # Idempotent under retry: a commit that landed before a transient error is not duplicated.
             if conn.execute("SELECT 1 FROM decisions WHERE id = ?", (row_id,)).fetchone() is None:
                 conn.execute(
@@ -489,7 +499,8 @@ def _read_rows_ro(path: Path, sql: str, params: list[Any]) -> Optional[list[sqli
 def workstream_repos_from_trail(tenants: Iterable[str], *, db_path: Optional[Path] = None) -> dict[str, str]:
     """``{tenant: repo_slug}`` from each tenant's newest ``start_workstream`` row with a public, non-empty slug.
 
-    Strictly read-only: an absent or unreadable `trail.db` yields ``{}``; barrier-tainted slugs are skipped.
+    Strictly read-only: an absent or unreadable `trail.db` yields ``{}``; barrier-tainted (or already redacted)
+    slugs are skipped.
     """
     wanted = _wanted_tenants(tenants)
     if not wanted:
@@ -503,7 +514,7 @@ def workstream_repos_from_trail(tenants: Iterable[str], *, db_path: Optional[Pat
     repos: dict[str, str] = {}
     for row in rows or []:
         tenant, slug = str(row["tenant"]), str(row["repo_slug"] or "").strip()
-        if tenant not in repos and slug and not contains_holdout_reference(slug):
+        if tenant not in repos and slug and slug != HOLDOUT_REDACTED and not contains_holdout_reference(slug):
             repos[tenant] = slug
     return repos
 

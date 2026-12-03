@@ -131,6 +131,14 @@ class TestPluginRegistration(unittest.TestCase):
                 with self.subTest(label), mock.patch.dict(os.environ, env):
                     register_tools(ctx)
                     self.assertEqual(set(ctx.tools), set(WORKER_SAFE_TOOLS))
+            worker = Ctx("factonio")
+            register_tools(worker)
+            hidden = {k: os.environ.pop(k, None) for k in ("HERMES_PROFILE", "HERMES_KANBAN_TASK", "HERMES_TENANT")}
+            try:
+                out = json.loads(worker.tools["factonio_log_decision"]["handler"]({"decision": "note", "why": "w"}))
+            finally:
+                os.environ.update({k: v for k, v in hidden.items() if v is not None})
+            self.assertEqual(out["decision"]["actor"], "worker", out)
 
     def test_contributor_project_skill_discoverable_and_not_quarantined(self):
         from agent.skill_utils import is_quarantined_project_skill, iter_skill_index_files

@@ -39,6 +39,7 @@ from ..verification import (
     explicit_verify_verdict,
     load_panel_lanes,
     local_branch_verification_status,
+    parse_panel_tag,
     summarize_panel,
     verdict_bucket,
 )
@@ -381,9 +382,9 @@ _LANE_KEYS = {"code": ("verify_code_task_id", "verify_diff_task_id"),
 CardRuns = list[tuple[dict[str, Any], list[dict[str, Any]]]]
 
 
-def _read_verify_cards(tenant: Optional[str]) -> Optional[CardRuns]:
-    """Every Verification card (of ``tenant`` when known) with its runs; ``[]`` without a board, ``None`` when the
-    board cannot be read (fail closed). Strictly read-only."""
+def _read_verify_cards() -> Optional[CardRuns]:
+    """Every Verification card on the board (never filtered by a caller-supplied tenant) with its runs; ``[]``
+    without a board, ``None`` when the board cannot be read (fail closed). Strictly read-only."""
     try:
         conn = open_kanban_ro(resolve_kanban_db_path(), strict=True)
         if conn is None:
@@ -393,8 +394,7 @@ def _read_verify_cards(tenant: Optional[str]) -> Optional[CardRuns]:
             if not available:
                 return []
             cols = select_list(_VERIFY_CARD_COLUMNS, available)
-            where, params = (" WHERE tenant = ?", [tenant]) if tenant else ("", [])
-            tasks = [t for t in (dict(r) for r in conn.execute(f"SELECT {cols} FROM tasks{where}", params))
+            tasks = [t for t in (dict(r) for r in conn.execute(f"SELECT {cols} FROM tasks"))
                      if classify_phase(t) in VERIFY_PHASES]
             runs = load_runs_by_task(conn, [t["id"] for t in tasks]) if tasks else {}
     except (sqlite3.Error, OSError):
@@ -402,10 +402,10 @@ def _read_verify_cards(tenant: Optional[str]) -> Optional[CardRuns]:
     return [(t, runs.get(t["id"], [])) for t in tasks]
 
 
-def _latest_spawn_verify(repo_spec: str, pr_number: int, tenant: Optional[str]) -> tuple[bool, Optional[dict[str, Any]]]:
-    """``(readable, newest active spawn_verify row for the PR)`` from `trail.db` (read-only)."""
+def _latest_spawn_verify(repo_spec: str, pr_number: int) -> tuple[bool, Optional[dict[str, Any]]]:
+    """``(readable, newest active spawn_verify row for the PR across every tenant)`` from `trail.db` (read-only)."""
     try:
-        rows = query_decisions(tenant=tenant or None, repo=repo_spec, phase="verify", limit=MAX_LIMIT)
+        rows = query_decisions(repo=repo_spec, phase="verify", limit=MAX_LIMIT)
     except sqlite3.OperationalError as exc:
         # A `trail.db` whose schema is not created yet holds no rows (deliberately narrow: any other error refuses).
         return (True, None) if str(exc).startswith("no such table") else (False, None)
@@ -463,13 +463,20 @@ def _newest_per_phase_refusal(cards: CardRuns) -> Optional[str]:
     return None
 
 
-def verify_state_refusal(repo_spec: str, full_repo: str, pr_number: int, tenant: Optional[str]) -> Optional[str]:
-    """Why existing Verify / Panel state for ``full_repo#pr_number`` (and ``tenant`` when known) forbids a merge, or
-    ``None`` when there is none or it passes. Any active Verification card is pending; the newest ``spawn_verify``
-    round decides (a panel by fail-closed consensus over its recorded roster, a standard pair by each card's
-    explicit verdict); unreadable state refuses. Strictly read-only."""
-    cards = _read_verify_cards(tenant)
-    readable, row = _latest_spawn_verify(repo_spec, pr_number, tenant)
+def _card_panel_ids(cards: CardRuns) -> list[str]:
+    """Sorted Verification panel ids stamped on ``cards`` (`parse_panel_tag`)."""
+    return sorted({str(tag["panel_id"]) for t, _ in cards if (tag := parse_panel_tag(t.get("body"))) is not None})
+
+
+def verify_state_refusal(repo_spec: str, full_repo: str, pr_number: int) -> Optional[str]:
+    """Why existing Verify / Panel state for ``full_repo#pr_number`` forbids a merge, or ``None`` when there is none
+    or it passes. Cards and ``spawn_verify`` rows are matched by the PR identity alone, never by a caller tenant.
+    Any active Verification card is pending; the newest active ``spawn_verify`` round decides (a panel by
+    fail-closed consensus over its recorded roster, a standard pair by each card's explicit verdict). Without an
+    active round, panel-stamped cards refuse (no roster proves consensus) and only unpaneled legacy cards fall back
+    to newest-per-phase; unreadable state refuses. Strictly read-only."""
+    cards = _read_verify_cards()
+    readable, row = _latest_spawn_verify(repo_spec, pr_number)
     if cards is None or not readable:
         return "Verification state for this PR could not be read; refusing to merge"
     key = full_repo.lower()
@@ -480,6 +487,10 @@ def verify_state_refusal(repo_spec: str, full_repo: str, pr_number: int, tenant:
     if row is not None:
         panel_id = row["evidence"].get("panel_id")
         return _panel_refusal(str(panel_id)) if panel_id else _standard_round_refusal(row["evidence"], mine)
+    panels = _card_panel_ids(mine)
+    if panels:
+        return (f"Verification panel(s) {', '.join(panels)} have no active spawn_verify roster for this PR; "
+                "consensus cannot be proven")
     live = [(t, r) for t, r in mine if t.get("status") == "done"]
     return _newest_per_phase_refusal(live) if live else None
 
@@ -608,7 +619,7 @@ def _merge_pr(
     )
     if refusal is not None:
         return refusal
-    verify_refusal = verify_state_refusal(repo_spec, str(gate["repo"]), int(pr_number), tenant)
+    verify_refusal = verify_state_refusal(repo_spec, str(gate["repo"]), int(pr_number))
     if verify_refusal is not None:
         return {"ok": False, "merged": False, "queued": False, "refused": True, "check": "verify_state",
                 "error": f"PR #{int(pr_number)} failed the Verify gate: {verify_refusal}", "gate": gate}
@@ -756,13 +767,15 @@ def _read_confined_body_file(cwd: Path, body_file: str) -> str:
     try:
         for name in parts[:-1]:
             fds.append(os.open(name, walk, dir_fd=fds[-1]))
-        leaf = os.open(parts[-1], os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0), dir_fd=fds[-1])
+        fds.append(os.open(parts[-1], os.O_RDONLY | _NOFOLLOW | getattr(os, "O_NONBLOCK", 0), dir_fd=fds[-1]))
+        if not stat.S_ISREG(os.fstat(fds[-1]).st_mode):
+            raise ValueError("body_file is not a regular file")
+        fh = os.fdopen(fds[-1], "rb")
+        fds.pop()  # ownership moved to ``fh`` only once it exists
     finally:
         for fd in fds:
             os.close(fd)
-    with open(leaf, "rb") as fh:
-        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
-            raise ValueError("body_file is not a regular file")
+    with fh:
         data = fh.read(_BODY_FILE_MAX_BYTES + 1)
     if len(data) > _BODY_FILE_MAX_BYTES:
         raise ValueError(f"body_file is larger than {_BODY_FILE_MAX_BYTES} bytes")

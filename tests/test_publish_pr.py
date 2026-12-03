@@ -668,6 +668,15 @@ class TestPublishPr(unittest.TestCase):
             res, _ = self._publish(fx, gh, body=None, body_file="docs/pr.md")
             self.assertTrue(res["published"], res)
             self.assertEqual(gh.body_text, "## Why\nok\n")
+            if Path("/proc/self/fd").is_dir():
+                from factonio.repos.publish_merge import _read_confined_body_file
+
+                before = len(os.listdir("/proc/self/fd"))
+                for bad in ("docs", "fifo.md") * 5:
+                    with self.assertRaises((OSError, ValueError)):
+                        _read_confined_body_file(fx.local, bad)
+                self.assertEqual(_read_confined_body_file(fx.local, "docs/pr.md"), "## Why\nok\n")
+                self.assertEqual(len(os.listdir("/proc/self/fd")), before)
 
     def test_publish_rows_audit_cleanly_and_close_escalations(self):
         from factonio import trail
