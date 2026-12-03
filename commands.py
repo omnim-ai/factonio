@@ -984,7 +984,7 @@ def _handle_update(args: Any, as_json: bool, plugin_dir: Path) -> None:
     try:
         kwargs.update(_rebuild_command_kwargs(args))
         _refuse_owner_only_in_worker(kwargs, as_json)
-        res = update_repo(args.repo, **kwargs)
+        res = update_repo(args.repo, actor="cli", **kwargs)
     except (RepoNotFoundError, ValueError) as exc:
         _emit_error_and_exit(exc, as_json)
     if as_json:

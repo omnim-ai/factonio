@@ -763,7 +763,7 @@ class TestAdapters(unittest.TestCase):
             item = body["repos"][0]
             self.assertEqual((item["merge_method"], item["effective_merge_method"]), (None, "squash"))
 
-            r = client.patch(f"{base}/acme-sample", json={"merge_method": "rebase"})
+            r = client.patch(f"{base}/acme-sample", json={"confirmed": True, "merge_method": "rebase"})
             self.assertEqual(r.status_code, 200, r.text)
             self.assertEqual((r.json()["repo"]["merge_method"], r.json()["repo"]["effective_merge_method"]),
                              ("rebase", "rebase"))
@@ -772,10 +772,10 @@ class TestAdapters(unittest.TestCase):
             before = _store(home)
             for bad in ("", "default", "octopus", 1, True, ["merge"]):
                 with self.subTest(bad=bad):
-                    r = client.patch(f"{base}/acme-sample", json={"merge_method": bad})
+                    r = client.patch(f"{base}/acme-sample", json={"confirmed": True, "merge_method": bad})
                     self.assertEqual(r.status_code, 422, r.text)
             self.assertEqual(_store(home), before)
-            r = client.patch(f"{base}/acme-sample", json={"merge_method": None})
+            r = client.patch(f"{base}/acme-sample", json={"confirmed": True, "merge_method": None})
             self.assertEqual(r.status_code, 200, r.text)
             self.assertEqual(r.json()["repo"]["effective_merge_method"], "squash")
             self.assertNotIn("merge_method", _store(home)["acme-sample"])

@@ -159,14 +159,15 @@ def query_panel_tasks(
     conn = (open_ro or open_kanban_ro)(db_path)
     if conn is None:
         return [], {}
-    where = ["assignee = ?", "body LIKE ?"]
-    params: list[Any] = [assignee, "%Verification panel: `vp_%"]
+    # instr(), never LIKE: a panel id is matched literally, so `%` / `_` cannot widen the lookup.
+    where = ["assignee = ?", "instr(body, ?) > 0"]
+    params: list[Any] = [assignee, "Verification panel: `vp_"]
     if tenant:
         where.append("tenant = ?")
         params.append(tenant)
     if panel_ids:
-        where.append("(" + " OR ".join("body LIKE ?" for _ in panel_ids) + ")")
-        params.extend(f"%`{pid}`%" for pid in panel_ids)
+        where.append("(" + " OR ".join("instr(body, ?) > 0" for _ in panel_ids) + ")")
+        params.extend(f"`{pid}`" for pid in panel_ids)
     try:
         with closing(conn):
             tasks = _card_rows(conn, where, params)

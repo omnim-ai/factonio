@@ -954,6 +954,7 @@ def update_repo(
     generated_rebuild_command: Any = _UNSET,
     max_retries: Any = _UNSET,
     merge_method: Any = _UNSET,
+    actor: str = "orchestrator",
 ) -> dict[str, Any]:
     """Update editable parameters of a registered repository (only fields explicitly supplied).
 
@@ -966,6 +967,9 @@ def update_repo(
     ``design_provider``, ``design_approval`` or ``default_rigor`` removes the per-repo override so
     the global default applies; ``gate_verify_on_ci``, ``overlap_rebase_policy`` and ``merge_method`` clear only
     on ``None`` / ``"inherit"`` (``""`` raises); ``generated_rebuild_command`` clears only on ``None``.
+
+    Every successful write appends one immutable ``update_repo`` `trail.db` row naming the changed fields and
+    ``actor`` (``human`` Dashboard, ``cli``, ``orchestrator`` agent tool); values are never recorded.
     """
     found = get_repo(slug_or_full)
     if found is None:
@@ -1015,7 +1019,19 @@ def update_repo(
         repos[slug] = entry
         save_settings({"repos": repos})
 
-    return {"ok": True, "repo": entry, "updated_fields": sorted(validated)}
+    from ..trail import record_transition
+
+    updated = sorted(validated)
+    record_transition(
+        "update_repo",
+        repo_slug=slug,
+        phase="gate",
+        actor=actor,
+        why=f"Updated repository settings: {', '.join(updated)}",
+        evidence={"updated_fields": updated, "repo": entry.get("repo")},
+        result="updated",
+    )
+    return {"ok": True, "repo": entry, "updated_fields": updated}
 
 
 def remove_repo(slug_or_full: str) -> dict[str, Any]:

@@ -674,11 +674,11 @@ class TestGateVerifyOnCiRegistry(unittest.TestCase):
             _register(home)
             for bad in ("", 3, "sometimes"):
                 with self.subTest(bad=bad), self.assertRaises(HTTPException) as ctx:
-                    plugin_api.patch_repo("acme-sample", payload={"gate_verify_on_ci": bad}, profile=None)
+                    plugin_api.patch_repo("acme-sample", payload={"confirmed": True, "gate_verify_on_ci": bad}, profile=None)
                 self.assertEqual(ctx.exception.status_code, 422)
-            plugin_api.patch_repo("acme-sample", payload={"gate_verify_on_ci": "always"}, profile=None)
+            plugin_api.patch_repo("acme-sample", payload={"confirmed": True, "gate_verify_on_ci": "always"}, profile=None)
             self.assertEqual(_store(home)["acme-sample"]["gate_verify_on_ci"], "always")
-            plugin_api.patch_repo("acme-sample", payload={"gate_verify_on_ci": None}, profile=None)
+            plugin_api.patch_repo("acme-sample", payload={"confirmed": True, "gate_verify_on_ci": None}, profile=None)
             self.assertNotIn("gate_verify_on_ci", _store(home)["acme-sample"])
 
 

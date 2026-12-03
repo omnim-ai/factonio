@@ -1025,7 +1025,7 @@ class TestDashboardPatchAlias(unittest.TestCase):
             keys_before = set(client.get("/api/plugins/factonio/repos").json())
             _seed_shadow(home)
             for body, expected in (({"max_retries": 5}, 5), ({"max_fix_rounds": 6, "max_retries": 6}, 6)):
-                r = client.patch(url, json=body)
+                r = client.patch(url, json={**body, "confirmed": True})
                 self.assertEqual(r.status_code, 200, r.text)
                 self.assertEqual(r.json()["repo"]["max_fix_rounds"], expected)
                 self.assertNotIn("max_retries", _entry(home))
@@ -1033,7 +1033,7 @@ class TestDashboardPatchAlias(unittest.TestCase):
             bodies = [{key: bad} for key in ("max_retries", "max_fix_rounds") for bad in INVALID]
             for body in bodies + [{"max_fix_rounds": 2, "max_retries": 3}, {"max_fix_rounds": 5, "max_retries": None}]:
                 with self.subTest(body=body):
-                    r = client.patch(url, json=body)
+                    r = client.patch(url, json={**body, "confirmed": True})
                     self.assertEqual(r.status_code, 422, r.text)
             self.assertEqual(_store_bytes(home), before)
             listing = client.get("/api/plugins/factonio/repos").json()

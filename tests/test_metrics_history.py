@@ -1319,6 +1319,9 @@ class TestSeamsReachEverySubmodule(unittest.TestCase):
         with isolated_hermes_home() as home:
             db = _minimal_kanban(home / "kanban.db")
             arenas = [{"arena_id": "ar_1"}]
+            report = home / "root" / "plugin-data" / "factonio" / "runs" / "acme" / "investigation.md"
+            report.parent.mkdir(parents=True)
+            report.write_text("# Root cause\n", encoding="utf-8")
             with mock.patch.object(metrics, "list_repos", return_value={"acme": {"repo": "o/acme", "max_fix_rounds": 4}}), \
                     mock.patch.object(metrics, "resolve_default_max_fix_rounds", return_value=2), \
                     mock.patch.object(metrics, "list_arena_summaries", return_value=arenas) as arena, \
@@ -1331,11 +1334,63 @@ class TestSeamsReachEverySubmodule(unittest.TestCase):
             arena.assert_called_once_with(tenants=["acme"], db_path=db)
             ws = out["workstreams"]["acme"]
             self.assertEqual((ws["kind"], ws["max_fix_rounds"], ws["merged_prs"]), ("investigate", 4, ["m"]))
-            self.assertTrue(ws["report_path"].startswith(str(home / "root")))
+            self.assertEqual((ws["report_exists"], "report_path" in ws), (True, False))
             with mock.patch.object(metrics, "list_repos", side_effect=OSError("io")), \
                     mock.patch.object(metrics, "logger") as log:
                 metrics.thread_cards(db, trail_db=home / "t.db")
             log.debug.assert_called_once()
+
+
+class TestConfinedReportExists(unittest.TestCase):
+    """`/cards` ``report_exists`` reads only ``<runs>/<safe tenant>/investigation.md`` through pinned no-follow fds."""
+
+    def _exists(self, home: Path, db: Path, body: str = "") -> bool:
+        from factonio import metrics
+
+        with mock.patch.object(metrics, "workstream_modes_from_trail", return_value={"acme": {"kind": "investigate"}}), \
+                mock.patch.object(metrics, "get_root_hermes_home_path", return_value=home / "root"):
+            if body:
+                sqlite3.connect(db).execute("UPDATE tasks SET body = ?", (body,)).connection.commit()
+            ws = metrics.thread_cards(db, trail_db=home / "t.db")["workstreams"]["acme"]
+        self.assertNotIn("report_path", ws)
+        return ws["report_exists"]
+
+    def test_only_a_regular_non_empty_file_under_the_run_dir_counts(self):
+        with isolated_hermes_home() as home:
+            db = _minimal_kanban(home / "kanban.db")
+            real_runs = home / "real-runs"
+            run = real_runs / "acme"
+            run.mkdir(parents=True)
+            (home / "root" / "plugin-data" / "factonio").mkdir(parents=True)
+            # A symlinked runs root is the trusted anchor (macOS /tmp -> /private/tmp): it resolves.
+            (home / "root" / "plugin-data" / "factonio" / "runs").symlink_to(real_runs, target_is_directory=True)
+            outside = home / "elsewhere.md"
+            outside.write_text("# forged\n", encoding="utf-8")
+            fds = len(os.listdir("/proc/self/fd")) if os.path.isdir("/proc/self/fd") else None
+            self.assertFalse(self._exists(home, db))
+            forged = f"- Mode: `investigate`\n- Investigation report path: `{outside}`\n"
+            self.assertFalse(self._exists(home, db, forged))  # a card-stamped path is never consulted
+            report = run / "investigation.md"
+            report.write_text("", encoding="utf-8")
+            self.assertFalse(self._exists(home, db))
+            report.write_text("# Root cause\n", encoding="utf-8")
+            self.assertTrue(self._exists(home, db))
+            report.unlink()
+            report.symlink_to(outside)
+            self.assertFalse(self._exists(home, db))
+            report.unlink()
+            report.mkdir()
+            self.assertFalse(self._exists(home, db))
+            report.rmdir()
+            os.mkfifo(report)
+            self.assertFalse(self._exists(home, db))
+            report.unlink()
+            run.rename(home / "moved")
+            (home / "moved" / "investigation.md").write_text("# Root cause\n", encoding="utf-8")
+            run.symlink_to(home / "moved", target_is_directory=True)
+            self.assertFalse(self._exists(home, db))
+            if fds is not None:
+                self.assertEqual(len(os.listdir("/proc/self/fd")), fds)
 
 
 class TestVerificationSeams(unittest.TestCase):

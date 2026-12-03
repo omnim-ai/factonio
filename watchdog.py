@@ -38,6 +38,7 @@ from .store_kanban import (
 )
 from .summaries import WATCHDOG_TIMEOUT_S, get_plugin_llm, plugin_llm_complete, summarize_watchdog_alert_sync
 from .verification import classify_phase, parse_unit_slug, summarize_unit_retries
+from .vocabulary import scrub_public
 
 logger = logging.getLogger("factonio.watchdog")
 
@@ -350,7 +351,8 @@ def _triage_ambiguous_stall(
 
     verdict: Optional[dict[str, Any]] = None
     try:
-        verdict = _parse_triage_verdict(_call_with_timeout(lambda: triage_fn(context), timeout_s))
+        public_context = scrub_public(context)
+        verdict = _parse_triage_verdict(_call_with_timeout(lambda: triage_fn(public_context), timeout_s))
         if verdict is None:
             logger.debug("factonio watchdog triage for %s returned invalid output", tid)
     except Exception as exc:
@@ -484,14 +486,14 @@ def _blocked_finding(
 ) -> Optional[dict[str, Any]]:
     cap = _fix_cap_reason(int(task.get("consecutive_failures") or 0), unit_retries, max_fix_rounds)
     if cap is not None:
-        return {**base, "kind": "fix_cap_reached", "reason": f"{cap}: {task.get('result') or 'no reason'}"}
+        return {**base, "kind": "fix_cap_reached", "reason": f"{cap}: {scrub_public(task.get('result') or 'no reason')}"}
     if last_activity and (now_ts - float(last_activity)) >= blocked_s:
         mins = int((now_ts - float(last_activity)) // 60)
         return {
             **base,
             "kind": "blocked_waiting",
             "reason": f"Blocked ({task.get('block_kind') or 'unknown'}) for {mins}m: "
-            f"{task.get('result') or 'waiting on input'}",
+            f"{scrub_public(task.get('result') or 'waiting on input')}",
         }
     return None
 
@@ -575,7 +577,8 @@ def scan_stuck_cards(
             timeout_s=min(MAX_TRIAGE_TIMEOUT_S, max(0.1, float(triage_timeout_s))),
             llm=llm,
         )
-    return findings
+    # Card titles, results and triage rationales are free text: findings leave the scan barrier-scrubbed.
+    return [scrub_public(f) for f in findings]
 
 
 def _blocked_unit_targets(rows: list[Any]) -> dict[str, list[tuple[Any, str]]]:
@@ -684,7 +687,7 @@ def _evaluate_card(
         findings.append({
             **base,
             "kind": "triage",
-            "reason": task.get("result") or "Card escalated to triage and needs intervention.",
+            "reason": scrub_public(task.get("result") or "Card escalated to triage and needs intervention."),
         })
         return
     if status == "blocked":
@@ -808,7 +811,7 @@ def _side_effect_signals(
 
 def _recent_comments(comments: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [
-        {"author": c.get("author"), "body": str(c.get("body") or "")[:300]}
+        {"author": scrub_public(c.get("author")), "body": scrub_public(str(c.get("body") or ""))[:300]}
         for c in comments
         if c.get("author") != WATCHDOG_AUTHOR
     ][:3]
@@ -1078,6 +1081,7 @@ def run_watchdog_tick(
             continue
         reported[tid] = key
         _summarize_alert(item, summary_cache, summary_deadline)
+        item = scrub_public(item)
         emitted.append(item)
         try:
             ctx.emit("watchdog_alert", item)

@@ -516,6 +516,34 @@ class TestWatchdogLiveness(unittest.TestCase):
             third = run_watchdog_tick(ctx, now=now + 720, **kw)
             self.assertEqual(len(third["alerts"]), 1)
 
+    def test_alerts_notifications_and_triage_context_are_barrier_scrubbed(self):
+        from factonio.watchdog import run_watchdog_tick
+
+        with isolated_hermes_home() as home:
+            now = time.time()
+            db = home / "kanban.db"
+            leak = "see /runs/x/hold-out/case.md"
+            _add_task(db, "t_a", now=now, started_ago=3600, heartbeat_ago=3000, pid=1,
+                      comments=(("human", f"ping {leak}", 3500), (leak, "ok", 3400)))
+            _add_task(db, "t_b", now=now)
+            _add_task(db, "t_c", now=now)
+            with _kanban_conn(db) as conn:
+                conn.execute("UPDATE tasks SET title = ? WHERE id = 't_a'", (f"[build] {leak}",))
+                conn.execute("UPDATE tasks SET status = 'blocked', result = ?, consecutive_failures = 9 WHERE id = 't_b'", (leak,))
+                conn.execute("UPDATE tasks SET status = 'triage', result = ? WHERE id = 't_c'", (leak,))
+            triage = _CountingTriage({"classification": "stalled", "rationale": f"looped on {leak}"})
+            sent: list[dict] = []
+            out = run_watchdog_tick(_FakeCtx(), now=now, db_path_override=db, pid_alive_fn=lambda p: True,
+                                    triage_fn=triage, runs_root=home / "none", notify_fn=sent.append)
+        alerts = {a["task_id"]: a for a in out["alerts"]}
+        self.assertEqual((set(alerts), sent), ({"t_a", "t_b", "t_c"}, out["alerts"]))
+        self.assertNotIn("hold-out", json.dumps([out, triage.calls]))
+        self.assertEqual(triage.calls[0]["recent_comments"], [{"author": "[redacted]", "body": "ok"},
+                                                               {"author": "human", "body": "[redacted]"}])
+        self.assertEqual((triage.calls[0]["title"], alerts["t_a"]["title"], alerts["t_a"]["reason"], alerts["t_c"]["reason"]),
+                         ("[redacted]", "[redacted]", "[redacted]", "[redacted]"))
+        self.assertRegex(alerts["t_b"]["reason"], r"^Blocked after 9 consecutive failures \(cap \d+\): \[redacted\]$")
+
     def test_dedup_is_kind_aware_so_escalation_alerts_once(self):
         from factonio.watchdog import run_watchdog_tick
 
