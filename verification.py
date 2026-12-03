@@ -74,10 +74,11 @@ _REPO_LINE_RE = re.compile(r"^- Repository: `([^`\n]+)`", re.MULTILINE)
 # `Unit` stamps: the orchestrator-written backticked line, or a strict single-token line (no prose).
 _UNIT_STAMP_RE = re.compile(r"^- Unit: `([^`\n]*)`[ \t\r]*$", re.MULTILINE)
 _UNIT_BARE_RE = re.compile(r"^- Unit: ([^\s`]+)[ \t\r]*$", re.MULTILINE)
-_SECTION_HEADING_RE = re.compile(r"^## ", re.MULTILINE)
+# Any level-2 Markdown heading line, however indented and whether `##` is followed by spaces, a tab or nothing.
+_SECTION_HEADING_RE = re.compile(r"^[ \t]*##(?:[ \t]|$)", re.MULTILINE)
 # Free-text sections a card body may carry; a body that opens with one has no trusted header at all.
 _UNTRUSTED_HEADING_RE = re.compile(
-    r"##[ \t]+(?:Request|Unit|Brief|Description|Problem|Instructions|Prior Institutional Memory)", re.IGNORECASE
+    r"[ \t]*##[ \t]+(?:Request|Unit|Brief|Description|Problem|Instructions|Prior Institutional Memory)", re.IGNORECASE
 )
 # Evidence keys naming a spawned Code Check / Behavior Check card: canonical first, then legacy.
 _CODE_TASK_KEYS: tuple[str, ...] = ("verify_code_task_id", "verify_diff_task_id")
@@ -159,7 +160,7 @@ def parse_json_dict(raw: Any) -> dict[str, Any]:
 
 
 def _trusted_header(body: Any) -> str:
-    """The orchestrator-written card header: everything before the first ``## `` section after the leading one.
+    """The orchestrator-written card header: everything before the first ``##`` heading after the leading one.
 
     Card stamps live in this header; free text (``## Request``, ``## Unit``, ``## Brief``, ...) follows it, so
     stamp parsers read only the header and untrusted prose can never forge a stamp. A body that opens with

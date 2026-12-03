@@ -869,6 +869,11 @@ class TestEvaluatePanel(unittest.TestCase):
             parsed = (parse_unit_slug(body), parse_panel_tag(body), local_target_from_body(body), parse_workstream_mode({"body": body}))
             self.assertEqual(parsed, (None, None, None, None), heading)
         self.assertEqual(parse_unit_slug(f"## Factonio Build Card\n{stamps}"), "forged")
+        # Indented or tab-separated Markdown headings close the trusted header exactly like `## Request`.
+        for heading in ("## Request", "##\tRequest", " ## Request", "  ##\tUnit", "   ## Brief"):
+            body = f"## Factonio Build Card\n- Workstream tenant: `real`\n\n{heading}\n{stamps}"
+            parsed = (parse_unit_slug(body), parse_panel_tag(body), local_target_from_body(body), parse_workstream_mode({"body": body}))
+            self.assertEqual(parsed, (None, None, None, None), repr(heading))
         url = "https://github.com/o/r/pull/42"
         for spoof in (f"https://attacker.example/?x=({url})", f"https://attacker.example/?x=;{url}"):
             self.assertIsNone(extract_pr_ref({"body": spoof}, []), spoof)

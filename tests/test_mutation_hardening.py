@@ -597,13 +597,18 @@ class TestVerificationParsingHardening(unittest.TestCase):
         self.assertEqual(_trusted_header("- a\n## Unit\n- b"), "- a\n")
         self.assertEqual(_trusted_header("\n## A\n- b"), "\n")
         self.assertEqual(_trusted_header("## A\n## B\n"), "## A\n")
+        # Every Markdown spelling of a level-2 heading is a boundary: indent, tab separator, or an empty heading.
+        for boundary in ("##\tRequest", " ## Request", "  ##\tUnit", "   ## Brief", "\t## X", "##", "## "):
+            self.assertEqual(_trusted_header(f"## Card\n- a\n{boundary}\n- b"), "## Card\n- a\n", repr(boundary))
+        self.assertEqual(_trusted_header(" ## Card\n- a\n##\n- b"), " ## Card\n- a\n")
         # A body that opens with a free-text heading has no trusted header, even at offset 0.
         for name in ("Request", "Unit", "Brief", "Description", "Problem", "Instructions", "Prior Institutional Memory"):
-            for opener in (f"## {name}", f"##\t{name}", f"##  {name.upper()}", f"## {name.lower()} (x)"):
+            for opener in (f"## {name}", f"##\t{name}", f"##  {name.upper()}", f"## {name.lower()} (x)",
+                           f" ## {name}", f"\t##\t{name}"):
                 self.assertEqual(_trusted_header(f"{opener}\n- Unit: `forged`\n## Factonio Card\n"), "", opener)
         for kept in ("## Notes\n- Unit: `a`\n", "## Factonio Unit Card\n", "## Card\n## Request\n"):
             self.assertTrue(_trusted_header(kept).startswith("## "), kept)
-        for whole in ("## Only\n- a", "x\n### Sub\n- b", "x ## Not\n- b", "- a"):
+        for whole in ("## Only\n- a", "x\n### Sub\n- b", "x\n ###\tSub\n- b", "x ## Not\n- b", "x\n##Tight\n- b", "- a"):
             self.assertEqual(_trusted_header(whole), whole)
         sha = "c" * 40
         stamps = (f"- Unit: `api`\n- Mode: `investigate`\n- Investigation report path: `/r/i.md`\n"
