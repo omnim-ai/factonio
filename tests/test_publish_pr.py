@@ -1055,7 +1055,7 @@ class TestLocalOnlyImplementation(unittest.TestCase):
             for kwargs in ({"kind": "bug", "skip_define": True}, {"kind": "quick"}):
                 with self.subTest(**kwargs):
                     res = start_workstream("acme/svc", "Fix the widget", title=f"w {kwargs['kind']}", **kwargs)
-                    self.assertEqual((res["phase"], res["publish_policy"]), ("implement", "ask"))
+                    self.assertEqual((res["phase"], res["publish_policy"]), ("build", "ask"))
                     self.assertEqual(res["completion_contract"], "local-only")
                     task = _get_task(res["task_id"])
                     self._assert_local_only(task.body, "main")
@@ -1081,7 +1081,7 @@ class TestLocalOnlyImplementation(unittest.TestCase):
             self.assertNotIn(self.SECTION, _get_task(define["task_id"]).body)
 
     def test_invalid_policy_fails_closed_before_any_card(self):
-        from factonio.orchestrator import spawn_implementation_card, start_workstream
+        from factonio.orchestrator import spawn_build_card, start_workstream
 
         with isolated_hermes_home() as home:
             _register(home)
@@ -1089,29 +1089,29 @@ class TestLocalOnlyImplementation(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "publish_policy"):
                 start_workstream("acme/svc", "Fix", kind="quick")
             with self.assertRaisesRegex(ValueError, "publish_policy"):
-                spawn_implementation_card("acme/svc", "t-x", "Unit", "Do it")
+                spawn_build_card("acme/svc", "t-x", "Unit", "Do it")
             self.assertEqual(_task_count(), 0)
 
-    def test_spawn_implementation_card_ask_auto_and_stacked(self):
-        from factonio.orchestrator import spawn_implementation_card
+    def test_spawn_build_card_ask_auto_and_stacked(self):
+        from factonio.orchestrator import spawn_build_card
 
         with isolated_hermes_home() as home:
             _register(home, publish_policy="ask")
             _set_repo_field("acme-svc", has_required_checks=True)
-            res = spawn_implementation_card("acme/svc", "t-ask", "Unit 1", "Do the thing")
+            res = spawn_build_card("acme/svc", "t-ask", "Unit 1", "Do the thing")
             self.assertEqual((res["publish_policy"], res["completion_contract"]), ("ask", "local-only"))
             self._assert_local_only(_get_task(res["task_id"]).body, "main")
-            row = _trail_rows("spawn_implement", "t-ask")[0]
+            row = _trail_rows("spawn_build", "t-ask")[0]
             self.assertEqual(row["evidence"]["publish_policy"], "ask")
 
-            stacked = spawn_implementation_card("acme/svc", "t-ask", "Unit 2", "Next", base_branch="feat/base")
+            stacked = spawn_build_card("acme/svc", "t-ask", "Unit 2", "Next", base_branch="feat/base")
             body = _get_task(stacked["task_id"]).body
             self._assert_local_only(body, "feat/base")
             self.assertIn("## Stacked PR", body)
             self.assertNotIn("gh pr create --base", body)
 
             _set_repo_field("acme-svc", publish_policy="auto")
-            auto = spawn_implementation_card("acme/svc", "t-auto", "Unit 1", "Do it", base_branch="feat/base")
+            auto = spawn_build_card("acme/svc", "t-auto", "Unit 1", "Do it", base_branch="feat/base")
             self.assertEqual((auto["publish_policy"], auto["completion_contract"]), ("auto", "acme/svc"))
             body = _get_task(auto["task_id"]).body
             self.assertIn("- Publish policy: `auto`", body)
@@ -1208,7 +1208,7 @@ class TestLocalVerifyCards(unittest.TestCase):
             self.assertEqual((res["target_mode"], res["pr_number"], res["rigor"]), ("local", None, "standard"))
             self.assertEqual((res["branch"], res["base_branch"], res["head_sha"]), ("feat/x", "develop", SHA256))
             self.assertTrue(res["harness_present"])
-            diff, bb = _get_task(res["verify_diff_task_id"]), _get_task(res["verify_blackbox_task_id"])
+            diff, bb = _get_task(res["verify_code_task_id"]), _get_task(res["verify_behavior_task_id"])
             self.assertEqual(diff.title, "[verify:code] acme/svc@feat/x")
             self.assertEqual(bb.title, "[verify:behavior] acme/svc@feat/x")
             stamp = f"- Local branch target: `feat/x` (base=`develop`, head=`{SHA256}`)"
@@ -1259,7 +1259,7 @@ class TestLocalVerifyCards(unittest.TestCase):
             _register(home)
             res = spawn_verification_pair("acme/svc", "t-pr", 5, head_sha=SHA)
             self.assertEqual((res["target_mode"], res["pr_number"], res["branch"], res["base_branch"]), ("pr", 5, None, None))
-            diff = _get_task(res["verify_diff_task_id"])
+            diff = _get_task(res["verify_code_task_id"])
             self.assertEqual(diff.title, "[verify:code] acme/svc#5")
             self.assertIn("gh pr diff 5 --repo acme/svc", diff.body)
             self.assertNotIn("Local branch target", diff.body)
@@ -1286,7 +1286,7 @@ class TestLocalVerifyCards(unittest.TestCase):
             self.assertEqual(_task_count(), 4)
             holdout = str(holdout_dir_path("t-hl"))
             for lane in panel["lanes"]:
-                diff, bb = _get_task(lane["verify_diff_task_id"]), _get_task(lane["verify_blackbox_task_id"])
+                diff, bb = _get_task(lane["verify_code_task_id"]), _get_task(lane["verify_behavior_task_id"])
                 with self.subTest(vendor=lane["vendor"]):
                     self.assertEqual(diff.title, f"[verify:code] acme/svc@feat/x [panel:{lane['vendor']}]")
                     self.assertEqual(bb.title, f"[verify:behavior] acme/svc@feat/x [panel:{lane['vendor']}]")
@@ -1333,8 +1333,8 @@ class TestLocalVerifyCards(unittest.TestCase):
             add_repo("acme/svc", local_path=str(repo), clone=False, inspect_remote=False)
 
             res = spawn_verification_pair("acme/svc", "t-sh", branch=branch, base_branch=base, head_sha=sha)
-            diff_body = _get_task(res["verify_diff_task_id"]).body
-            bb_body = _get_task(res["verify_blackbox_task_id"]).body
+            diff_body = _get_task(res["verify_code_task_id"]).body
+            bb_body = _get_task(res["verify_behavior_task_id"]).body
             diff_cmds, bb_cmds = fences.findall(diff_body), fences.findall(bb_body)
             self.assertEqual(len(diff_cmds), 3, diff_body)
             self.assertEqual(len(bb_cmds), 1, bb_body)
@@ -1456,8 +1456,8 @@ class TestLocalTargetMetrics(unittest.TestCase):
                 evaluate_verification_panel(branch="  ")
 
             for lane in loc["panel"]["lanes"]:
-                _complete(lane["verify_diff_task_id"], "pass", branch="feat/x#12", head_sha=SHA)
-                _complete(lane["verify_blackbox_task_id"], "pass", scenarios_run=2)
+                _complete(lane["verify_code_task_id"], "pass", branch="feat/x#12", head_sha=SHA)
+                _complete(lane["verify_behavior_task_id"], "pass", scenarios_run=2)
             ev = evaluate_verification_panel(branch="feat/x#12")
             self.assertEqual((ev["consensus"], ev["merge_allowed"], ev["recorded"]), ("pass", True, True))
             rows = _trail_rows("verify_panel_consensus", "t-lp")
@@ -1472,7 +1472,7 @@ class TestLocalTargetMetrics(unittest.TestCase):
             self.assertFalse(evaluate_verification_panel(branch="feat/x#12")["recorded"])
 
             for lane in other["panel"]["lanes"]:
-                _complete(lane["verify_diff_task_id"], "reject", findings=["bad"])
+                _complete(lane["verify_code_task_id"], "reject", findings=["bad"])
             rej = evaluate_verification_panel(branch="feat/other")
             self.assertEqual((rej["consensus"], rej["merge_allowed"]), ("reject", False))
             # A rejected local panel is a real open escalation, never weak evidence.
@@ -1489,11 +1489,11 @@ class TestLocalTargetMetrics(unittest.TestCase):
             self.assertFalse(json.loads(tools["factonio_evaluate_panel"]["handler"]({"branch": "zzz"}))["ok"])
 
             cards = {c["id"]: c for c in thread_cards(home / "kanban.db", tenant="t-lp")["cards"]}
-            card = cards[loc["verify_diff_task_id"]]
+            card = cards[loc["verify_code_task_id"]]
             self.assertIsNone(card["pr"])
             self.assertEqual((card["local_target"]["branch"], card["local_target"]["source"]), ("feat/x#12", "card"))
-            self.assertIsNone(cards[pr_panel["verify_diff_task_id"]]["local_target"])
-            self.assertEqual(cards[pr_panel["verify_diff_task_id"]]["pr"]["number"], 9)
+            self.assertIsNone(cards[pr_panel["verify_code_task_id"]]["local_target"])
+            self.assertEqual(cards[pr_panel["verify_code_task_id"]]["pr"]["number"], 9)
 
             status = workstream_status(tenant="t-lp")
             self.assertEqual(status["settings_publish_policy"], "ask")
@@ -1534,10 +1534,10 @@ class TestLocalTargetMetrics(unittest.TestCase):
                 "acme/svc", "t-sh2", branch="feat/x", head_sha=SHA, rigor="high", panel_models=TWO_VENDORS,
             )
             for lane in loc["panel"]["lanes"]:
-                _complete(lane["verify_diff_task_id"], "pass", branch="feat/x", head_sha=SHA)
-                _complete(lane["verify_blackbox_task_id"], "pass", scenarios_run=1)
+                _complete(lane["verify_code_task_id"], "pass", branch="feat/x", head_sha=SHA)
+                _complete(lane["verify_behavior_task_id"], "pass", scenarios_run=1)
             pr = spawn_verification_pair("acme/svc", "t-sh2", 9, head_sha=SHA, rigor="high", panel_models=TWO_VENDORS)
-            leaked = pr["panel"]["lanes"][0]["verify_diff_task_id"]
+            leaked = pr["panel"]["lanes"][0]["verify_code_task_id"]
             _complete(leaked, "pass", branch="feat/x", head_sha=SHA)
 
             ev = evaluate_verification_panel(tenant="t-sh2", branch="feat/x", record_trail=False)
@@ -1606,11 +1606,11 @@ class TestLocalTargetMetrics(unittest.TestCase):
             self._assert_local_handoff_wins(home, res["tenant"], res["task_id"], "factonio/fix-42", "[acme/svc#42]")
 
     def test_structured_local_handoff_beats_stack_parent_pr_in_body(self):
-        from factonio.orchestrator import spawn_implementation_card
+        from factonio.orchestrator import spawn_build_card
 
         with isolated_hermes_home() as home:
             _register(home, publish_policy="ask")
-            res = spawn_implementation_card("acme/svc", "t-stk", "Unit 2", "Next", base_branch="feat/u1",
+            res = spawn_build_card("acme/svc", "t-stk", "Unit 2", "Next", base_branch="feat/u1",
                                             stack_parent_pr=12)
             self.assertIn("- Stack parent PR: `acme/svc#12`", _get_task(res["task_id"]).body)
             self._assert_local_handoff_wins(home, "t-stk", res["task_id"], "factonio/u2", "[acme/svc#12]")
@@ -1649,11 +1649,11 @@ class TestLocalTargetMetrics(unittest.TestCase):
     def test_implementation_handoff_local_target_and_settings_policy(self):
         from factonio.config import save_settings
         from factonio.metrics import thread_cards
-        from factonio.orchestrator import spawn_implementation_card, workstream_status
+        from factonio.orchestrator import spawn_build_card, workstream_status
 
         with isolated_hermes_home() as home:
             _register(home, publish_policy="ask")
-            impl = spawn_implementation_card("acme/svc", "t-hand", "Unit", "Do it")
+            impl = spawn_build_card("acme/svc", "t-hand", "Unit", "Do it")
             _complete(impl["task_id"], None, branch="factonio/t_1", base_branch="main", head_sha=SHA,
                       pr_title="Add x", pr_body="## Why\nx", repo="acme/svc")
             card = next(c for c in thread_cards(home / "kanban.db", tenant="t-hand")["cards"] if c["id"] == impl["task_id"])

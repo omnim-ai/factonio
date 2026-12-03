@@ -1431,7 +1431,7 @@ class TestVerificationHarnessInjection(unittest.TestCase):
             self.assertEqual((plain["harness_present"], plain["harness_path"]), (False, None))
             self.assertEqual(_format_harness_section(repo), "")
             with connect_closing() as conn:
-                bb_plain = kb.get_task(conn, plain["verify_blackbox_task_id"])
+                bb_plain = kb.get_task(conn, plain["verify_behavior_task_id"])
             assert bb_plain is not None
             self.assertNotIn("Repo Verification Harness", bb_plain.body or "")
 
@@ -1442,8 +1442,8 @@ class TestVerificationHarnessInjection(unittest.TestCase):
             self.assertTrue(ver["harness_present"])
             self.assertEqual(ver["harness_path"], str(repo / ".factonio" / "verify.md"))
             with connect_closing() as conn:
-                diff_task = kb.get_task(conn, ver["verify_diff_task_id"])
-                bb_task = kb.get_task(conn, ver["verify_blackbox_task_id"])
+                diff_task = kb.get_task(conn, ver["verify_code_task_id"])
+                bb_task = kb.get_task(conn, ver["verify_behavior_task_id"])
             assert diff_task is not None and bb_task is not None
             bb_body = bb_task.body or ""
             self.assertIn("## Repo Verification Harness", bb_body)
@@ -1491,7 +1491,7 @@ class TestImplementationVerificationContract(unittest.TestCase):
         return repo
 
     def test_contract_reaches_implementation_cards_only_when_harness_present(self):
-        from factonio.orchestrator import spawn_implementation_card, spawn_verification_pair, start_workstream
+        from factonio.orchestrator import spawn_build_card, spawn_verification_pair, start_workstream
         from factonio.repos import add_repo
 
         with isolated_hermes_home() as home:
@@ -1499,14 +1499,14 @@ class TestImplementationVerificationContract(unittest.TestCase):
             bare.mkdir()
             (bare / ".git").mkdir()
             add_repo("acme/bare", local_path=str(bare), clone=False, inspect_remote=False)
-            plain = spawn_implementation_card("acme/bare", "acme-bare-c1", "Unit", "Do it.", session_id="s")
+            plain = spawn_build_card("acme/bare", "acme-bare-c1", "Unit", "Do it.", session_id="s")
             self.assertEqual((plain["harness_present"], plain["harness_path"]), (False, None))
             self.assertNotIn("Repo Verification Contract", self._task(plain["task_id"]).body or "")
             quick = start_workstream("acme/bare", "Fix typo", kind="quick", session_id="s")
             self.assertNotIn("Repo Verification Contract", self._task(quick["task_id"]).body or "")
 
             repo = self._formal_repo(home)
-            impl = spawn_implementation_card("acme/svc", "acme-svc-c1", "Unit", "Do it.", session_id="s")
+            impl = spawn_build_card("acme/svc", "acme-svc-c1", "Unit", "Do it.", session_id="s")
             self.assertTrue(impl["harness_present"])
             self.assertEqual(impl["harness_path"], str(repo / ".factonio" / "verify.md"))
             body = self._task(impl["task_id"]).body or ""
@@ -1534,19 +1534,19 @@ class TestImplementationVerificationContract(unittest.TestCase):
             self.assertNotIn("Repo Verification Contract", self._task(defined["task_id"]).body or "")
 
             ver = spawn_verification_pair("acme/svc", "acme-svc-c1", pr_number=4, session_id="s")
-            diff_body = self._task(ver["verify_diff_task_id"]).body or ""
+            diff_body = self._task(ver["verify_code_task_id"]).body or ""
             self.assertNotIn("Repo Verification Contract", diff_body)
             self.assertNotIn("Repo Verification Harness", diff_body)
-            self.assertNotIn("Repo Verification Contract", self._task(ver["verify_blackbox_task_id"]).body or "")
+            self.assertNotIn("Repo Verification Contract", self._task(ver["verify_behavior_task_id"]).body or "")
 
     def test_contract_trail_evidence_records_harness_presence(self):
-        from factonio.orchestrator import spawn_implementation_card
+        from factonio.orchestrator import spawn_build_card
         from factonio.trail import query_decisions
 
         with isolated_hermes_home() as home:
             self._formal_repo(home)
-            impl = spawn_implementation_card("acme/svc", "acme-svc-c2", "Unit", "Do it.", session_id="s")
-            rows = [r for r in query_decisions(tenant="acme-svc-c2") if r["decision"] == "spawn_implement"]
+            impl = spawn_build_card("acme/svc", "acme-svc-c2", "Unit", "Do it.", session_id="s")
+            rows = [r for r in query_decisions(tenant="acme-svc-c2") if r["decision"] == "spawn_build"]
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0]["card_id"], impl["task_id"])
             self.assertIs(rows[0]["evidence"]["harness_present"], True)
@@ -1655,7 +1655,7 @@ class TestImplementationVerificationContract(unittest.TestCase):
         self.assertEqual(_contract_relpath(".factonio/formal/model.qnt"), ".factonio/formal/model.qnt")
 
     def test_surrogate_and_bidi_hook_names_drop_cleanly_on_impl_and_quick_cards(self):
-        from factonio.orchestrator import spawn_implementation_card, start_workstream
+        from factonio.orchestrator import spawn_build_card, start_workstream
 
         with isolated_hermes_home() as home:
             repo = self._formal_repo(home)
@@ -1669,7 +1669,7 @@ class TestImplementationVerificationContract(unittest.TestCase):
                 {"name": "f-bidi", "kind": "formal_spec", "command": "true", "covers": ["b.py"],
                  "trace_config": ".factonio/formal/\u202etrace.json"},
             )
-            impl = spawn_implementation_card("acme/svc", "acme-svc-u1", "Unit", "Do it.", session_id="s")
+            impl = spawn_build_card("acme/svc", "acme-svc-u1", "Unit", "Do it.", session_id="s")
             self.assertEqual(impl["harness_path"], str(repo / ".factonio" / "verify.md"))
             quick = start_workstream("acme/svc", "Fix typo", kind="quick", session_id="s")
             for task_id in (impl["task_id"], quick["task_id"]):
@@ -1683,7 +1683,7 @@ class TestImplementationVerificationContract(unittest.TestCase):
                 self.assertFalse(any(0xD800 <= ord(ch) <= 0xDFFF for ch in contract))
 
     def test_nul_and_surrogate_trace_config_drop_only_that_trace(self):
-        from factonio.orchestrator import _discover_formal_contract_paths, spawn_implementation_card
+        from factonio.orchestrator import _discover_formal_contract_paths, spawn_build_card
 
         with isolated_hermes_home() as home:
             repo = self._formal_repo(home)
@@ -1694,7 +1694,7 @@ class TestImplementationVerificationContract(unittest.TestCase):
             entries, _ = _discover_formal_contract_paths(repo, [nul, sur])
             self.assertEqual([e[3] for e in entries], [None, None])
             self._add_hooks(repo, nul, sur)
-            impl = spawn_implementation_card("acme/svc", "acme-svc-u2", "Unit", "Do it.", session_id="s")
+            impl = spawn_build_card("acme/svc", "acme-svc-u2", "Unit", "Do it.", session_id="s")
             self.assertEqual((impl["harness_present"], impl["harness_path"]),
                              (True, str(repo / ".factonio" / "verify.md")))
             contract = self._contract(impl["task_id"])
@@ -1709,7 +1709,7 @@ class TestImplementationVerificationContract(unittest.TestCase):
             self.assertNotIn("\x00", contract)
 
     def test_escaping_or_absolute_trace_spec_path_is_omitted(self):
-        from factonio.orchestrator import _discover_formal_contract_paths, spawn_implementation_card
+        from factonio.orchestrator import _discover_formal_contract_paths, spawn_build_card
 
         with isolated_hermes_home() as home:
             repo = self._formal_repo(home)
@@ -1724,7 +1724,7 @@ class TestImplementationVerificationContract(unittest.TestCase):
             self.assertEqual([e[3] for e in entries], [None] * 5)
             self._add_hooks(repo, *hooks)
             contract = self._contract(
-                spawn_implementation_card("acme/svc", "acme-svc-u3", "Unit", "Do it.", session_id="s")["task_id"]
+                spawn_build_card("acme/svc", "acme-svc-u3", "Unit", "Do it.", session_id="s")["task_id"]
             )
             for i in range(4):
                 self.assertIn(f"- Formal spec `evil{i}` covers `e.py`; trace config `.factonio/formal/evil{i}.json`\n",
@@ -1818,7 +1818,7 @@ class TestBlackboxHarnessHookSanitization(unittest.TestCase):
     @staticmethod
     def _lanes(res: dict[str, Any]) -> list[tuple[str, str]]:
         lanes = (res.get("panel") or {}).get("lanes") or [res]
-        return [(lane["verify_diff_task_id"], lane["verify_blackbox_task_id"]) for lane in lanes]
+        return [(lane["verify_code_task_id"], lane["verify_behavior_task_id"]) for lane in lanes]
 
     def test_malformed_hooks_drop_and_valid_siblings_keep_exact_format_in_all_modes(self):
         from factonio.orchestrator import _format_harness_section
@@ -1925,7 +1925,7 @@ class TestNonStringFormalSpecNames(unittest.TestCase):
             self.assertEqual(_discover_formal_contract_paths(repo, named)[1], [".factonio/formal/model.qnt"])
 
     def test_impl_and_quick_cards_never_render_coerced_formal_names(self):
-        from factonio.orchestrator import spawn_implementation_card, start_workstream
+        from factonio.orchestrator import spawn_build_card, start_workstream
 
         with isolated_hermes_home() as home:
             repo = self._repo(home)
@@ -1933,7 +1933,7 @@ class TestNonStringFormalSpecNames(unittest.TestCase):
             manifest = json.loads(path.read_text(encoding="utf-8"))
             manifest["hooks"].extend(self._hooks())
             path.write_text(json.dumps(manifest), encoding="utf-8")
-            impl = spawn_implementation_card("acme/svc", "acme-svc-fn1", "Unit", "Do it.", session_id="s")
+            impl = spawn_build_card("acme/svc", "acme-svc-fn1", "Unit", "Do it.", session_id="s")
             quick = start_workstream("acme/svc", "Fix typo", kind="quick", session_id="s")
             direct = start_workstream("acme/svc", "Fix the CLI", skip_define=True, session_id="s")
             for task_id in (impl["task_id"], quick["task_id"], direct["task_id"]):

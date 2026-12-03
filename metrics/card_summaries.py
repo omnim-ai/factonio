@@ -21,9 +21,7 @@ from typing import Any, Iterable, Mapping, Optional
 from ..summaries import stable_unit_key, unit_entity_key
 from ..vocabulary import GLOSSARY_CANONICAL_PHASES, INCONCLUSIVE_VERDICTS, REJECT_VERDICTS, VERIFY_PHASES
 
-_UNIT_PHASES = frozenset({"implement", "verify-diff", "verify-blackbox"})
-# Canonical `build` / `verify-code` / `verify-behavior` -> the legacy keys above (Desktop `normalizeWirePhase`).
-_LEGACY_PHASES = {canon: legacy for legacy, canon in GLOSSARY_CANONICAL_PHASES.items()}
+_UNIT_PHASES = frozenset({"build", "verify-code", "verify-behavior"})
 _ATTENTION_STATUSES = frozenset({"blocked", "triage"})
 _SETTLED_STATUSES = frozenset({"done", "archived"})
 _OPEN_VERDICTS = REJECT_VERDICTS | INCONCLUSIVE_VERDICTS
@@ -51,9 +49,9 @@ def _read(kind: str, keys: Iterable[str]) -> Details:
 
 
 def card_phase(card: Mapping[str, Any]) -> Optional[str]:
-    """The card's legacy wire phase: canonical and legacy spellings of one phase compare equal."""
+    """The card's canonical wire phase: canonical and historical spellings of one phase compare equal."""
     phase = card.get("phase")
-    return _LEGACY_PHASES.get(phase, phase) if isinstance(phase, str) else None
+    return GLOSSARY_CANONICAL_PHASES.get(phase, phase) if isinstance(phase, str) else None
 
 
 def is_boilerplate_verify(card: Mapping[str, Any]) -> bool:
@@ -84,7 +82,7 @@ def unit_key_candidates(card: Mapping[str, Any]) -> set[str]:
     local = local if isinstance(local, Mapping) else {}
     forms: tuple[dict[str, Any], ...] = (
         {"unit_slug": card.get("unit")},
-        {"earliest_impl_card_id": card.get("id")} if phase == "implement" else {},
+        {"earliest_impl_card_id": card.get("id")} if phase == "build" else {},
         {"repo": pr.get("repo"), "pr_number": pr.get("number")},
         {"branch": local.get("branch")},
     )

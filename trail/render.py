@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any, Mapping
 
-from ..vocabulary import AUDIT_FINDING_KINDS, RECALL_CATEGORIES, redact_holdout_text
+from ..vocabulary import AUDIT_FINDING_KINDS, RECALL_CATEGORIES, canonical_or_legacy, redact_holdout_text
 
 
 def _evidence_inline(evidence: Mapping[str, Any]) -> str:
@@ -168,7 +168,8 @@ def render_metric_snapshots_text(rows: list[Mapping[str, Any]]) -> str:
         lines.append(
             f"{r.get('ts')} {r.get('id')} [{r.get('source')}] {scope}: "
             f"workstreams={r.get('workstreams_total')} done={r.get('cards_done')}/{r.get('cards_total')} "
-            f"diff={_fmt_rate(r.get('diff_pass_rate'))} blackbox={_fmt_rate(r.get('blackbox_pass_rate'))} "
+            f"code={_fmt_rate(canonical_or_legacy(r, 'code_pass_rate', 'diff_pass_rate'))} "
+            f"behavior={_fmt_rate(canonical_or_legacy(r, 'behavior_pass_rate', 'blackbox_pass_rate'))} "
             f"first_pass={_fmt_rate(r.get('first_pass_rate'))} escape={_fmt_rate(r.get('escape_rate'))} "
             f"panels={r.get('panels_total')} decisions={r.get('trail_decisions_total')}"
         )

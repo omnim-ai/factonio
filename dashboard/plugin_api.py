@@ -290,7 +290,7 @@ def _repo_defaults(settings: dict[str, Any]) -> dict[str, Any]:
         "merge_policy": settings.get("default_merge_policy") or "ask",
         "merge_method": _safe_merge_method(),
         "publish_policy": _safe_publish_policy(),
-        "max_fix_rounds": _config.resolve_default_max_retries(),
+        "max_retries": _config.resolve_default_max_retries(),
         "design_provider": settings.get("design_provider") or "hermes",
         "design_approval": settings.get("design_approval") or "ask",
         "default_rigor": settings.get("default_rigor") or "standard",
@@ -331,7 +331,7 @@ def _serialize_repo(slug: str, info: dict[str, Any], settings: dict[str, Any]) -
         "merge_method": _explicit_merge_method(info),
         "effective_merge_method": _safe_merge_method({**info, "slug": slug}),
         "publish_policy": _safe_publish_policy(info),
-        "max_fix_rounds": _config.resolve_repo_max_retries(info, default_max=defaults["max_fix_rounds"]),
+        "max_retries": _config.resolve_repo_max_retries(info, default_max=defaults["max_retries"]),
         "design_provider": explicit_provider,
         "design_approval": explicit_approval,
         "effective_design_provider": effective_provider,
@@ -420,7 +420,7 @@ def metrics(
     tenant: Optional[str] = Query(None),
     profile: Optional[str] = Query(None),
 ):
-    """3-phase durations, Diff vs Black-Box verification pass rates, rework, and escape rate."""
+    """Phase durations, Code Check vs Behavior Check pass rates, rework, and escape rate."""
     try:
         return _metrics.compute_metrics(_kanban_db(), range_key=range, tenant=tenant)
     except ValueError as exc:
@@ -594,10 +594,9 @@ def log_human_decision(payload: Any = Body(None), profile: Optional[str] = Query
     decision = _require_clean_str(body, "decision", required=True)
     why = _require_clean_str(body, "why", required=True, max_len=4000, multiline=True)
     phase = _require_clean_str(body, "phase", required=True)
-    # Exact spellings only (no case folding); the canonical ``build`` alias is stored as ``implement``.
-    if phase not in _HUMAN_DECISION_PHASES and phase not in _vocabulary.TRAIL_PHASE_ALIASES:
-        raise _unprocessable(f"phase must be one of {', '.join(_HUMAN_DECISION_PHASES)} (or build).")
-    phase = _vocabulary.normalize_trail_phase(phase)
+    # Exact canonical spellings only (no case folding, no historical ``implement`` alias).
+    if phase not in _HUMAN_DECISION_PHASES:
+        raise _unprocessable(f"phase must be one of {', '.join(_HUMAN_DECISION_PHASES)}.")
     tenant = _validate_tenant_slug(body["tenant"]) if "tenant" in body else None
     repo = _require_clean_str(body, "repo")
     card_id = _require_clean_str(body, "card_id")

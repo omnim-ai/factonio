@@ -191,44 +191,22 @@ class TestValidatorsHardening(unittest.TestCase):
         for bad in (0, -1, True, False, None, 1.0, "3", [3]):
             with self.assertRaisesRegex(ValueError, rf"^max_retries must be an integer >= 1; got {re.escape(repr(bad))}$", msg=bad):
                 validate_retry_limit(bad, "max_retries")
-        with self.assertRaisesRegex(ValueError, r"^max_fix_rounds must be"):
+        with self.assertRaisesRegex(ValueError, r"^max_retries must be"):
             validate_retry_limit(0)
-
-    def test_retry_limit_pair(self):
-        from factonio.validators import resolve_retry_limit_pair
-
-        unset = object()
-        self.assertEqual(resolve_retry_limit_pair(unset, unset, unset=unset), (unset, False))
-        self.assertEqual(resolve_retry_limit_pair(4, unset, unset=unset), (4, True))
-        self.assertEqual(resolve_retry_limit_pair(unset, 5, unset=unset), (5, True))
-        self.assertEqual(resolve_retry_limit_pair(6, 6, unset=unset), (6, True))
-        self.assertEqual(resolve_retry_limit_pair(1, 1, unset=unset), (1, True))
-        with self.assertRaisesRegex(
-            ValueError, r"^max_fix_rounds \(2\) and max_retries \(3\) conflict; pass one Retry limit or equal values$"
-        ):
-            resolve_retry_limit_pair(2, 3, unset=unset)
-        with self.assertRaisesRegex(ValueError, r"^max_fix_rounds must be an integer >= 1; got None$"):
-            resolve_retry_limit_pair(None, unset, unset=unset)
-        with self.assertRaisesRegex(ValueError, r"^max_retries must be an integer >= 1; got 0$"):
-            resolve_retry_limit_pair(3, 0, unset=unset)
-        with self.assertRaisesRegex(ValueError, r"^max_retries must be an integer >= 1; got True$"):
-            resolve_retry_limit_pair(unset, True, unset=unset)
-        # `None` is only "omitted" when it is the caller's sentinel.
-        self.assertEqual(resolve_retry_limit_pair(None, 2, unset=None), (2, True))
 
     def test_model_phase_selector(self):
         from factonio.validators import MODEL_PHASE_SELECTORS, resolve_model_phase_selector
 
         expected = {
-            "define": ("define", None), "design": ("design", None), "build": ("implement", None),
-            "implement": ("implement", None), "verify": ("verify", None), "verify-code": ("verify", "verify-code"),
+            "define": ("define", None), "design": ("design", None), "build": ("build", None),
+            "implement": ("build", None), "verify": ("verify", None), "verify-code": ("verify", "verify-code"),
             "verify-diff": ("verify", "verify-code"), "verify-behavior": ("verify", "verify-behavior"),
             "verify-blackbox": ("verify", "verify-behavior"), "watchdog": ("watchdog", None),
             "summary": ("summary", None),
         }
         self.assertEqual(MODEL_PHASE_SELECTORS, expected)
         self.assertEqual(list(MODEL_PHASE_SELECTORS), list(expected))
-        self.assertEqual(resolve_model_phase_selector("  Build "), ("implement", None))
+        self.assertEqual(resolve_model_phase_selector("  Build "), ("build", None))
         self.assertEqual(resolve_model_phase_selector("VERIFY-CODE"), ("verify", "verify-code"))
         for bad in ("", "gate", "verify-formal", "implementation", None, 3):
             with self.assertRaisesRegex(ValueError, rf"^Unknown phase {re.escape(repr(bad))} \(expected one of define, design, build, "
@@ -523,14 +501,14 @@ class TestVerificationParsingHardening(unittest.TestCase):
     def test_classify_phase(self):
         from factonio.verification import classify_phase
 
-        for skill, phase in (("factonio:verify-diff", "verify-diff"), ("factonio:verify-blackbox", "verify-blackbox"),
+        for skill, phase in (("factonio:verify-diff", "verify-code"), ("factonio:verify-blackbox", "verify-behavior"),
                              ("factonio:define", "define"), ("factonio:design", "design"),
-                             ("factonio:implement", "implement")):
+                             ("factonio:implement", "build")):
             self.assertEqual(classify_phase({"skills": json.dumps([skill.upper()])}), phase)
         for title, phase in (("[define] x", "define"), ("Definition: x", "define"), ("[design] y", "design"),
-                             ("UI design: z", "design"), ("[verify:diff] p", "verify-diff"),
-                             ("Diff check of", "verify-diff"), ("[verify:blackbox] q", "verify-blackbox"),
-                             ("Black-box run", "verify-blackbox"), ("[implement] w", "implement"),
+                             ("UI design: z", "design"), ("[verify:diff] p", "verify-code"),
+                             ("Diff check of", "verify-code"), ("[verify:blackbox] q", "verify-behavior"),
+                             ("Black-box run", "verify-behavior"), ("[implement] w", "build"),
                              ("misc", "other"), ("", "other")):
             self.assertEqual(classify_phase({"title": title}), phase, title)
         self.assertEqual(classify_phase({}), "other")
@@ -915,7 +893,7 @@ class TestLocalBranchStatusHardening(unittest.TestCase):
             res = _status(db, head_sha="A" * 40, repo=" ACME/svc ")
             self.assertEqual((res["verified"], res["mode"], res["consensus"], res["base_branch"]),
                              (True, "standard", "pass", "main"))
-            self.assertEqual(res["reason"], f"verify-diff and verify-blackbox passed at {SHA}.")
+            self.assertEqual(res["reason"], f"verify-code and verify-behavior passed at {SHA}.")
             self.assertEqual([lane["task_id"] for lane in res["lanes"]], ["d1", "b1"])
             self.assertNotIn("_base", res["lanes"][0])
             self.assertEqual(_status(db, branch="other")["reason"], f"No local verification cards found for other at {SHA}.")
@@ -929,10 +907,10 @@ class TestLocalBranchStatusHardening(unittest.TestCase):
             only_diff = _status(self._board(home, [("d1", DIFF, "done", "pass")]))
             self.assertEqual((only_diff["consensus"], only_diff["reason"]),
                              ("pending", "Local verification incomplete: missing a done explicit pass for "
-                                         "verify-blackbox."))
+                                         "verify-behavior."))
         with isolated_hermes_home() as home:
             only_bb = _status(self._board(home, [("b1", BB, "done", "pass")]))
-            self.assertIn("for verify-diff.", only_bb["reason"])
+            self.assertIn("for verify-code.", only_bb["reason"])
         with isolated_hermes_home() as home:
             extra = _status(self._board(home, [("d1", DIFF, "done", "pass"), ("b1", BB, "done", "pass"),
                                                ("d2", DIFF, "running", None)]))
@@ -1101,7 +1079,7 @@ class TestMechanicalOnlyStatusHardening(unittest.TestCase):
             res = _status(db, trail_db=trail, tenant="ten")
             self.assertEqual((res["verified"], res["mode"], res["consensus"], res["blackbox_mode"]),
                              (True, "standard", "pass", "mechanical_only"))
-            self.assertEqual(res["reason"], f"verify-diff and Mechanical Checks passed at {SHA}.")
+            self.assertEqual(res["reason"], f"verify-code and Mechanical Checks passed at {SHA}.")
             self.assertTrue(_status(db, trail_db=trail)["verified"])
             self.assertFalse(_status(db, trail_db=trail, tenant="other")["verified"])
 
@@ -1114,7 +1092,7 @@ class TestMechanicalOnlyStatusHardening(unittest.TestCase):
                 res = _status(db, trail_db=trail, tenant="ten")
                 self.assertEqual((res["verified"], res["consensus"]), (False, "pending"), over)
                 self.assertNotIn("blackbox_mode", res)
-                self.assertIn("missing a done explicit pass for verify-blackbox", res["reason"])
+                self.assertIn("missing a done explicit pass for verify-behavior", res["reason"])
 
     def test_mismatched_or_malformed_rows_fail_closed(self):
         for over in ({"branch": "other"}, {"base_branch": "dev"}, {"head_sha": SHA2}, {"verify_blackbox_task_id": "b9"},
@@ -1161,7 +1139,7 @@ class TestMechanicalOnlyStatusHardening(unittest.TestCase):
             _mechanical_checks_row(home / "trail.db")
             res = _status(db, trail_db=home / "trail.db")
             self.assertEqual((res["verified"], res["blackbox_mode"]), (False, "mechanical_only"))
-            self.assertEqual(res["reason"], "Local verification incomplete: missing a done explicit pass for verify-diff.")
+            self.assertEqual(res["reason"], "Local verification incomplete: missing a done explicit pass for verify-code.")
         with isolated_hermes_home() as home:
             db = self._board(home, [("d1", DIFF, "done", "pass"), ("d2", DIFF, "done", None)])
             _mechanical_checks_row(home / "trail.db")
@@ -1218,12 +1196,13 @@ class TestGlossaryAliasHardening(unittest.TestCase):
     def test_phase_normalizers_exact_outputs_and_rejections(self):
         from factonio import vocabulary as v
 
-        self.assertEqual(v.normalize_phase("build"), "implement")
+        self.assertEqual(v.normalize_phase("implement"), "build")
         self.assertEqual(v.normalize_phase(" Verify "), "verify")
-        self.assertEqual(v.normalize_card_phase("code_check"), "verify-diff")
-        self.assertEqual(v.normalize_card_phase("Behavior-Check"), "verify-blackbox")
+        self.assertEqual(v.normalize_card_phase("code_check"), "verify-code")
+        self.assertEqual(v.normalize_card_phase("Behavior-Check"), "verify-behavior")
+        self.assertEqual(v.normalize_card_phase("verify-diff"), "verify-code")
         self.assertEqual(v.normalize_card_phase("design"), "design")
-        self.assertEqual(v.normalize_trail_phase("build"), "implement")
+        self.assertEqual(v.normalize_trail_phase("implement"), "build")
         self.assertEqual(v.normalize_trail_phase("retro"), "retro")
         self.assertEqual(v.normalize_verify_subphase_keys("verify-diff")[0], "verify_code")
         self.assertEqual(v.normalize_verify_subphase_keys("verify_blackbox")[-1], "verify-blackbox")
@@ -1239,8 +1218,8 @@ class TestGlossaryAliasHardening(unittest.TestCase):
     def test_filter_values_and_canonical_names(self):
         from factonio import vocabulary as v
 
-        self.assertEqual(v.trail_phase_filter_values(" BUILD "), ("implement", "build"))
-        self.assertEqual(v.trail_phase_filter_values("verify-behavior"), ("verify-blackbox", "verify-behavior"))
+        self.assertEqual(v.trail_phase_filter_values(" BUILD "), ("build", "implement"))
+        self.assertEqual(v.trail_phase_filter_values("verify-blackbox"), ("verify-behavior", "verify-blackbox"))
         self.assertEqual(v.trail_phase_filter_values(" Gate "), ("Gate",))
         self.assertEqual(v.canonical_glossary_phase(" Implement "), "build")
         self.assertEqual(v.canonical_glossary_phase("Define"), "Define")
@@ -1275,12 +1254,12 @@ class TestGlossaryAliasHardening(unittest.TestCase):
     def test_canonical_classification(self):
         from factonio.verification import classify_phase
 
-        self.assertEqual(classify_phase({"skills": ["factonio:verify-code"]}), "verify-diff")
-        self.assertEqual(classify_phase({"skills": ["factonio:verify-behavior"]}), "verify-blackbox")
-        self.assertEqual(classify_phase({"skills": ["factonio:build"]}), "implement")
-        self.assertEqual(classify_phase({"title": "[verify:code] x"}), "verify-diff")
-        self.assertEqual(classify_phase({"title": "[verify:behavior] x"}), "verify-blackbox")
-        self.assertEqual(classify_phase({"title": "[build] x"}), "implement")
+        self.assertEqual(classify_phase({"skills": ["factonio:verify-code"]}), "verify-code")
+        self.assertEqual(classify_phase({"skills": ["factonio:verify-behavior"]}), "verify-behavior")
+        self.assertEqual(classify_phase({"skills": ["factonio:build"]}), "build")
+        self.assertEqual(classify_phase({"title": "[verify:code] x"}), "verify-code")
+        self.assertEqual(classify_phase({"title": "[verify:behavior] x"}), "verify-behavior")
+        self.assertEqual(classify_phase({"title": "[build] x"}), "build")
 
     def test_canonical_evidence_keys(self):
         from factonio import verification as ver
@@ -1356,9 +1335,9 @@ class TestUnitRetryClosureHardening(unittest.TestCase):
     def test_classify_phase_from_card(self):
         from factonio.verification import classify_phase_from_card as cls
 
-        self.assertEqual(cls({"phase": "build"}), "implement")
+        self.assertEqual(cls({"phase": "implement"}), "build")
         self.assertEqual(cls({"phase": "other", "title": "[define] x"}), "define")
-        self.assertEqual(cls({"phase": 3, "skills": ["factonio:build"]}), "implement")
+        self.assertEqual(cls({"phase": 3, "skills": ["factonio:build"]}), "build")
         self.assertEqual(cls({"title": "x"}), "other")
 
     def test_workstream_closure_boundaries(self):

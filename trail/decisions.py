@@ -65,8 +65,8 @@ MAX_QUERY_CHARS = 200
 RESERVED_SYSTEM_DECISIONS: frozenset[str] = frozenset({
     *MECHANICAL_VERIFY_DECISIONS, "phase_3a", "spawn_verify", "verify_panel",
     "verify_panel_consensus", "merge_pr", "publish_pr", "pr_gate", "restack_pr", "close_pr", "close_workstream",
-    "archive_workstream", "start_workstream", "escaped_regression", "spawn_implement", "spawn_design", "skip_design",
-    "spawn_arena", "spawn_arena_judge", "evaluate_arena", "harness_approval", "harness_audit", "bootstrap_verify",
+    "archive_workstream", "start_workstream", "escaped_regression", "spawn_implement", "spawn_build", "spawn_design",
+    "skip_design", "spawn_arena", "spawn_arena_judge", "evaluate_arena", "harness_approval", "harness_audit", "bootstrap_verify",
     "update_repo", "issue_intake_triage", "issue_intake_verify_fix", "skill_eval",
 })
 

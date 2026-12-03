@@ -70,11 +70,12 @@ class TestUpdateCli(unittest.TestCase):
             _register(home)
             run = self._cli()
 
-            code, out, _ = run("update", "acme/sample", "--merge-policy", "ask", "--max-fix-rounds", "5")
+            code, out, _ = run("update", "acme/sample", "--merge-policy", "ask", "--max-retries", "5")
             self.assertEqual(code, 0)
             self.assertIn("Updated acme/sample", out)
             stored = _store(home)["acme-sample"]
-            self.assertEqual((stored["merge_policy"], stored["max_fix_rounds"]), ("ask", 5))
+            self.assertEqual((stored["merge_policy"], stored["max_retries"]), ("ask", 5))
+            self.assertNotIn("max_fix_rounds", stored)
 
             code, out, _ = run(
                 "edit", "acme-sample", "--default-branch", "develop",
@@ -116,9 +117,16 @@ class TestUpdateCli(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("not registered", json.loads(out)["error"])
 
-            code, _, err = run("update", "acme/sample", "--max-fix-rounds", "0")
+            code, _, err = run("update", "acme/sample", "--max-retries", "0")
             self.assertEqual(code, 1)
-            self.assertIn("max_fix_rounds", err)
+            self.assertIn("max_retries", err)
+
+            for argv in (("update", "acme/sample", "--max-fix-rounds", "4"), ("add", "acme/sample", "--max-fix-rounds", "4")):
+                with self.subTest(argv=argv), mock.patch("factonio.repos._run_gh") as gh:
+                    code, _, err = run(*argv)
+                    self.assertEqual(code, 2)
+                    self.assertIn("unrecognized arguments: --max-fix-rounds", err)
+                    gh.assert_not_called()
 
             code, _, err = run("update", "acme/sample", "--default-branch", "a..b")
             self.assertEqual(code, 1)
@@ -142,7 +150,7 @@ class TestUpdateCli(unittest.TestCase):
             run = self._cli()
             before = _store(home)
             for argv in (("update", "acme/sample", "--merge-policy", "auto"),
-                         ("update", "acme/sample", "--publish-policy", "auto", "--max-fix-rounds", "4"),
+                         ("update", "acme/sample", "--publish-policy", "auto", "--max-retries", "4"),
                          ("update", "acme/sample", "--clear-generated-rebuild-command"),
                          ("update", "acme/sample", "--default-rigor", "inherit"),
                          ("add", "acme/sample", "--no-clone", "--gate-verify-on-ci", "never"),
@@ -157,9 +165,9 @@ class TestUpdateCli(unittest.TestCase):
                     gh.assert_not_called()
                     git.assert_not_called()
             self.assertEqual(_store(home), before)
-            code, out, _ = run("update", "acme/sample", "--max-fix-rounds", "4", "--default-branch", "develop")
+            code, out, _ = run("update", "acme/sample", "--max-retries", "4", "--default-branch", "develop")
             self.assertEqual(code, 0, out)
-            self.assertEqual(_store(home)["acme-sample"]["max_fix_rounds"], 4)
+            self.assertEqual(_store(home)["acme-sample"]["max_retries"], 4)
 
     def test_owner_merge_pr_cli_forwards_every_flag_and_exit_code(self):
         sha = "B" * 40
@@ -218,9 +226,9 @@ class TestUpdateRepoTool(unittest.TestCase):
             _register(home)
             handler = self._tools()["factonio_update_repo"]["handler"]
 
-            res = json.loads(handler({"repo": "acme/sample", "max_fix_rounds": 4, "design_provider": "off"}))
+            res = json.loads(handler({"repo": "acme/sample", "max_retries": 4, "design_provider": "off"}))
             self.assertTrue(res["ok"], res)
-            self.assertEqual(res["updated_fields"], ["design_provider", "max_fix_rounds"])
+            self.assertEqual(res["updated_fields"], ["design_provider", "max_retries"])
             stored = _store(home)["acme-sample"]
             self.assertEqual(stored["merge_policy"], "ask")
             self.assertEqual(stored["design_provider"], "off")
@@ -245,10 +253,30 @@ class TestUpdateRepoTool(unittest.TestCase):
                     with self.subTest(field=field, value=value), mock.patch("factonio.repos._run_gh") as gh:
                         for handler, args in ((update, {"repo": "acme/sample"}),
                                               (add, {"repo": "acme/sample", "clone": True})):
-                            res = json.loads(handler({**args, field: value, "max_fix_rounds": 4}))
+                            res = json.loads(handler({**args, field: value, "max_retries": 4}))
                             self.assertFalse(res["ok"])
                             self.assertIn(f"Owner-only field(s) {field}", res["error"])
                             self.assertIn("hermes factonio add|update", res["error"])
+                        gh.assert_not_called()
+            self.assertEqual(_store(home), before)
+
+    def test_agent_tools_reject_retired_max_fix_rounds_with_zero_writes(self):
+        from factonio.repos import AGENT_EDITABLE_REPO_FIELDS, OWNER_ONLY_REPO_FIELDS
+
+        self.assertEqual(AGENT_EDITABLE_REPO_FIELDS, ("merge_method", "max_retries", "default_branch", "design_provider"))
+        self.assertFalse(OWNER_ONLY_REPO_FIELDS & set(AGENT_EDITABLE_REPO_FIELDS))
+        with isolated_hermes_home() as home:
+            _register(home)
+            tools = self._tools()
+            for name in ("factonio_update_repo", "factonio_add_repo"):
+                self.assertNotIn("max_fix_rounds", tools[name]["schema"]["parameters"]["properties"])
+            before = _store(home)
+            for name, args in (("factonio_update_repo", {"repo": "acme/sample"}),
+                               ("factonio_add_repo", {"repo": "acme/sample", "clone": True})):
+                for extra in ({"max_fix_rounds": 4}, {"max_fix_rounds": 4, "max_retries": 4}):
+                    with self.subTest(tool=name, extra=extra), mock.patch("factonio.repos._run_gh") as gh:
+                        res = json.loads(tools[name]["handler"]({**args, **extra}))
+                        self.assertEqual(res, {"ok": False, "error": "max_fix_rounds is no longer accepted: pass max_retries."})
                         gh.assert_not_called()
             self.assertEqual(_store(home), before)
 
@@ -260,7 +288,8 @@ class TestUpdateRepoTool(unittest.TestCase):
             for args in (
                 {"repo": "acme/sample"},
                 {"repo": "nope/missing", "merge_policy": "ask"},
-                {"repo": "acme/sample", "max_fix_rounds": 0},
+                {"repo": "acme/sample", "max_retries": 0},
+                {"repo": "acme/sample", "max_fix_rounds": 4},
                 {"repo": "acme/sample", "path": "/tmp/evil"},
                 {"repo": "acme/sample", "merge_policy": "always"},
             ):
@@ -314,7 +343,7 @@ class TestGeneratedRebuildCommandConfig(unittest.TestCase):
                     add_repo("acme/sample", generated_rebuild_command=bad, clone=True)
                 gh.assert_not_called()
             with self.assertRaises(ValueError):
-                update_repo("acme/sample", generated_rebuild_command=["make"], max_fix_rounds=0)
+                update_repo("acme/sample", generated_rebuild_command=["make"], max_retries=0)
             self.assertEqual(_store(home), before)
 
             res = update_repo("acme/sample", generated_rebuild_command=["bun", "run", "build:desktop"])

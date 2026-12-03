@@ -49,9 +49,9 @@ def _task_count() -> int:
 
 
 def _spawn(**kwargs: Any) -> dict[str, Any]:
-    from factonio.orchestrator import spawn_implementation_card
+    from factonio.orchestrator import spawn_build_card
 
-    return spawn_implementation_card("acme/sample", TENANT, "Fix crash", "Fix the empty-body crash.", **kwargs)
+    return spawn_build_card("acme/sample", TENANT, "Fix crash", "Fix the empty-body crash.", **kwargs)
 
 
 def _seed_repro(names: tuple[str, ...] = ("test_repro_crash.py",)) -> Path:
@@ -77,7 +77,7 @@ def _spawn_tool() -> dict[str, Any]:
 
     ctx = _ToolCtx()
     register_tools(ctx)
-    return ctx.tools["factonio_spawn_implement"]
+    return ctx.tools["factonio_spawn_build"]
 
 
 class TestReproDirPath(unittest.TestCase):
@@ -185,7 +185,7 @@ class TestStartWorkstreamBug(unittest.TestCase):
         with isolated_hermes_home() as home:
             _register(home)
             res = start_workstream("acme/sample", "Crash on empty body", kind="bug", issue_number=8, skip_define=True)
-            self.assertEqual((res["phase"], res["repro_dir"]), ("implement", None))
+            self.assertEqual((res["phase"], res["repro_dir"]), ("build", None))
             body = _task(res["task_id"]).body
             self.assertNotIn("Bug Regression Contract", body)
             self.assertNotIn("Regression test artifact directory", body)
@@ -277,9 +277,9 @@ class TestSpawnImplementationRepro(unittest.TestCase):
             (real / "repro").mkdir()
             (real / "repro" / "test_y.py").write_text("y\n", encoding="utf-8")
             os.symlink(real, run_data_dir(TENANT).parent / other)
-            from factonio.orchestrator import spawn_implementation_card
+            from factonio.orchestrator import spawn_build_card
 
-            res = spawn_implementation_card("acme/sample", other, "Fix", "Fix it.")
+            res = spawn_build_card("acme/sample", other, "Fix", "Fix it.")
             self.assertFalse(res["repro_linked"])
 
     def test_holdout_tenant_or_names_never_rendered(self):
@@ -299,7 +299,7 @@ class TestSpawnImplementationRepro(unittest.TestCase):
         self.assertEqual(props["repro_test_path"]["type"], "string")
         self.assertNotIn("repro_test_path", tool["schema"]["parameters"]["required"])
         args = {"repo": "acme/sample", "tenant": TENANT, "title": "x", "body": "y"}
-        with mock.patch("factonio.agent_tools.spawn_implementation_card", return_value={"ok": True}) as spawn:
+        with mock.patch("factonio.agent_tools.spawn_build_card", return_value={"ok": True}) as spawn:
             tool["handler"](dict(args))
             tool["handler"]({**args, "repro_test_path": None})
             tool["handler"]({**args, "repro_test_path": 5})

@@ -126,7 +126,7 @@ from ..verification import (
 )
 from ..vocabulary import MECHANICAL_VERIFY_DECISION, canonical_glossary_phase
 from . import common, contracts, guards, panel, mechanical_verify, start, verify_cards
-from .build import spawn_implementation_card
+from .build import spawn_build_card
 from .common import (
     BENCHMARK_MEASUREMENT_MANTRAS,
     BENCHMARK_PRE_OPT_QUESTIONS,
@@ -158,7 +158,7 @@ __all__ = [
     "run_mechanical_verification",
     "run_mechanical_verify",
     "spawn_design_card",
-    "spawn_implementation_card",
+    "spawn_build_card",
     "spawn_verification_pair",
     "start_workstream",
     "verification_gap_section",

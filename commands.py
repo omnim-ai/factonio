@@ -455,13 +455,13 @@ def _print_metrics(m: dict[str, Any]) -> None:
         f"  Cards: total={t['cards']} done={t['done']} running={t['running']} blocked={t['blocked']}"
         f" triage={t['triage']} | workstreams={t['workstreams']}"
     )
-    for label, key in (("Code Check", "diff"), ("Behavior Check", "blackbox")):
+    for label, key in (("Code Check", "code"), ("Behavior Check", "behavior")):
         b = v[key]
         mechanical_checks = f" mechanical_only={b['mechanical_only']}" if b.get("mechanical_only") else ""
         print(f"  {label}: pass={b['pass']} reject={b['reject']} inconclusive={b['inconclusive']} "
               f"pass_rate={_rate(b['pass_rate'])}{mechanical_checks}")
     print(
-        f"  Rework: cards_with_rework={rw['cards_with_rework']} avg_runs={rw['avg_runs_per_implement_card'] or '-'}"
+        f"  Rework: cards_with_rework={rw['cards_with_rework']} avg_runs={rw['avg_runs_per_build_card'] or '-'}"
         f" first_pass_rate={_rate(rw.get('first_pass_rate'))}"
     )
     print(f"  Escapes: {esc['count']}/{esc['verified_total']} escape_rate={_rate(esc['escape_rate'])}")
@@ -812,17 +812,15 @@ _OVERLAP_HELP = (
 
 
 def _add_retry_limit_arguments(p: Any) -> None:
-    # Raw strings: the domain validates (and reconciles) both aliases, so bad values exit 1, not argparse's 2.
-    p.add_argument("--max-fix-rounds", default=None, metavar="N",
-                   help="Max Retries per Unit before escalating (>= 1; alias: --max-retries).")
+    # A raw string: the domain validates it, so a bad value exits 1, not argparse's 2.
     p.add_argument("--max-retries", default=None, metavar="N",
-                   help="Alias of --max-fix-rounds; both with different values fail closed.")
+                   help="Max Retries per Unit before escalating (>= 1).")
 
 
 def _retry_limit_kwargs(args: Any) -> dict[str, Any]:
-    """Supplied ``--max-fix-rounds`` / ``--max-retries`` values; ASCII decimal text becomes ``int``, the rest stays raw."""
-    supplied = {k: getattr(args, k, None) for k in ("max_fix_rounds", "max_retries")}
-    return {k: _cli_int(v) for k, v in supplied.items() if v is not None}
+    """A supplied ``--max-retries`` value; ASCII decimal text becomes ``int``, the rest stays raw."""
+    value = getattr(args, "max_retries", None)
+    return {} if value is None else {"max_retries": _cli_int(value)}
 
 
 def _cli_int(text: str) -> Any:

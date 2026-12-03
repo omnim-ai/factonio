@@ -62,9 +62,9 @@ def stack_sections(
     )
 
 
-def spawn_implement_guards(tenant: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
-                           allow_overflow: bool, allow_closed: bool,
-                           idempotency_key: Optional[str]) -> tuple[dict[str, bool], bool]:
+def spawn_build_guards(tenant: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
+                       allow_overflow: bool, allow_closed: bool,
+                       idempotency_key: Optional[str]) -> tuple[dict[str, bool], bool]:
     """``(override evidence actually used, replay)``: closed-workstream then Unit Retry budget guards.
 
     Must run under `kanban_spawn_lock`. Replaying an existing non-archived ``idempotency_key`` (``replay``) skips
@@ -80,7 +80,7 @@ def spawn_implement_guards(tenant: str, board: Optional[str], repo: Mapping[str,
     }, False
 
 
-def spawn_implementation_card(
+def spawn_build_card(
     repo_spec: str,
     tenant: str,
     unit_title: str,
@@ -97,12 +97,12 @@ def spawn_implementation_card(
     allow_retry_overflow: bool = False,
     allow_closed_workstream: bool = False,
 ) -> dict[str, Any]:
-    """Create one scoped Implementation worktree card (never exposes holdout/).
+    """Create one scoped Build worktree card (never exposes holdout/).
 
     ``unit`` stamps a validated `Unit` slug and enforces the unified `Retry` budget (``resolve_repo_max_retries``):
     a repeat Build card past the budget raises ``ValueError`` unless ``allow_retry_overflow=True``. A closed
     workstream raises unless ``allow_closed_workstream=True``. Both guards run read-only before any card,
-    directory or branch exists; used overrides are recorded in the ``spawn_implement`` trail row. Guards, branch
+    directory or branch exists; used overrides are recorded in the ``spawn_build`` trail row. Guards, branch
     seeding and card creation are serialized by `kanban_spawn_lock`; replaying an existing non-archived
     ``idempotency_key`` returns that card without spending a Retry. A ``- Unit:`` line in the supplied text or the
     generated body that does not parse back to ``unit`` raises ``ValueError`` before any side effect.
@@ -131,7 +131,7 @@ def spawn_implementation_card(
     if repo is None:
         raise ValueError(f"Repository {repo_spec!r} is not registered with Factonio.")
     with kanban_spawn_lock(resolve_kanban_db_path(board)):
-        return spawn_implement_locked(
+        return spawn_build_locked(
             repo, tenant, unit_title, unit_body, parents=parents, session_id=session_id, board=board,
             idempotency_key=idempotency_key, base_branch=base_branch, stack_parent_pr=stack_parent_pr,
             repro_test_path=repro_test_path, clean_unit=clean_unit, allow_overflow=allow_overflow,
@@ -139,7 +139,7 @@ def spawn_implementation_card(
         )
 
 
-def spawn_implement_locked(
+def spawn_build_locked(
     repo: dict[str, Any],
     tenant: str,
     unit_title: str,
@@ -156,14 +156,14 @@ def spawn_implement_locked(
     allow_overflow: bool,
     allow_closed: bool,
 ) -> dict[str, Any]:
-    """`spawn_implementation_card` after input validation, holding `kanban_spawn_lock`."""
+    """`spawn_build_card` after input validation, holding `kanban_spawn_lock`."""
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
 
     from ..repos import seed_stacked_branch
 
-    overrides, replay = spawn_implement_guards(tenant, board, repo, clean_unit, allow_overflow, allow_closed,
-                                               idempotency_key)
+    overrides, replay = spawn_build_guards(tenant, board, repo, clean_unit, allow_overflow, allow_closed,
+                                           idempotency_key)
     repro_block, repro_barrier_note, repro_dir = format_impl_repro_section(tenant, repro_test_path)
 
     slug = str(repo["slug"])
@@ -172,7 +172,7 @@ def spawn_implement_locked(
     project_slug = str(repo.get("project_slug") or slug)
     spec_path = spec_file_path(tenant)
     design_dir = has_design_artifacts(tenant)
-    model_info = phase_model_kwargs("implement", slug)
+    model_info = phase_model_kwargs("build", slug)
     publish_policy = resolve_publish_policy(repo=repo)
     contract = completion_contract_for_repo(repo)
     design_line = f"- Approved Design directory: `{design_dir}` (treat `DESIGN.md` and previews as binding UI acceptance)\n" if design_dir else ""
@@ -249,7 +249,7 @@ def spawn_implement_locked(
         subscribed = facade().auto_subscribe_task(conn, task_id, session_id=effective_session_id)
 
     record_transition(
-        "spawn_implement",
+        "spawn_build",
         tenant=tenant,
         repo_slug=slug,
         phase="build",
@@ -273,14 +273,14 @@ def spawn_implement_locked(
         },
         result="spawned",
     )
-    enqueue_best_effort("card_name", task_id, {"title": card_title, "phase": "implement", "work": unit_body},
+    enqueue_best_effort("card_name", task_id, {"title": card_title, "phase": "build", "work": unit_body},
                         repo_slug=slug)
     enqueue_unit_name(slug, tenant, unit=clean_unit, card_id=task_id, title=unit_title.strip(), work=unit_body)
 
     return {
         "ok": True,
         "task_id": task_id,
-        "phase": "implement",
+        "phase": "build",
         "tenant": tenant,
         "repo": full_repo,
         "model": model_info["resolved"],

@@ -2,8 +2,8 @@
 """Standalone blind skill & model eval harness (stdlib only, no Hermes install needed).
 
 Usage:
-    python3 tools/eval_skills.py ab A.json B.json --phase implement [--seed S] [--judge-model M] [--dry-run] [--json]
-    python3 tools/eval_skills.py audit transcript.json --phase verify-blackbox [--json]
+    python3 tools/eval_skills.py ab A.json B.json --phase build [--seed S] [--judge-model M] [--dry-run] [--json]
+    python3 tools/eval_skills.py audit transcript.json --phase verify-behavior [--json]
     python3 tools/eval_skills.py bloat skills [--baseline OLD.md] [--strict] [--json]   # file(s) or skill directories
 
 Same behavior as `hermes factonio eval ...`; exits 1 on errors or barrier leaks

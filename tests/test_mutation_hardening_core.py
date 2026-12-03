@@ -1658,15 +1658,15 @@ class TestTrailRenderSnapshotsHardening(unittest.TestCase):
             {"ts": "T1", "id": 1, "source": "cron", "repo_slug": "o/r", "tenant": "acme", "workstreams_total": 2,
              "cards_done": 3, "cards_total": 4, "diff_pass_rate": 0.5, "blackbox_pass_rate": 1,
              "first_pass_rate": 0, "escape_rate": None, "panels_total": 7, "trail_decisions_total": 8},
-            {"ts": "T2", "id": 2, "source": "cli", "tenant": "solo"},
+            {"ts": "T2", "id": 2, "source": "cli", "tenant": "solo", "code_pass_rate": 0, "diff_pass_rate": 1},
             {"ts": "T3", "id": 3, "source": "cli"},
         ]
         expected = (
-            "T1 1 [cron] o/r acme: workstreams=2 done=3/4 diff=50% blackbox=100% first_pass=0% escape=- "
+            "T1 1 [cron] o/r acme: workstreams=2 done=3/4 code=50% behavior=100% first_pass=0% escape=- "
             "panels=7 decisions=8\n"
-            "T2 2 [cli] solo: workstreams=None done=None/None diff=- blackbox=- first_pass=- escape=- "
+            "T2 2 [cli] solo: workstreams=None done=None/None code=0% behavior=- first_pass=- escape=- "
             "panels=None decisions=None\n"
-            "T3 3 [cli] -: workstreams=None done=None/None diff=- blackbox=- first_pass=- escape=- "
+            "T3 3 [cli] -: workstreams=None done=None/None code=- behavior=- first_pass=- escape=- "
             "panels=None decisions=None"
         )
         self.assertEqual(tr.render_metric_snapshots_text(rows), expected)

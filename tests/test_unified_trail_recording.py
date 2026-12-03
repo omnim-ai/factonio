@@ -374,7 +374,7 @@ class TestUpdateRepoTrail(_Base):
     def test_each_surface_records_one_row_with_its_actor_and_field_names_only(self):
         from factonio.repos import update_repo
 
-        update_repo(REPO, merge_policy="auto", max_fix_rounds=4)
+        update_repo(REPO, merge_policy="auto", max_retries=4)
         code, _ = _cli("--json", "update", REPO, "--merge-policy", "ask")
         self.assertEqual(code, 0)
         self.assertEqual(_tool("factonio_update_repo")({"repo": REPO, "design_provider": "off"})["updated_fields"],
@@ -383,14 +383,14 @@ class TestUpdateRepoTrail(_Base):
         self.assertEqual(r.status_code, 200, r.text)
         rows = _rows("update_repo")
         self.assertEqual([(row["actor"], row["evidence"]) for row in rows], [
-            ("orchestrator", {"updated_fields": ["max_fix_rounds", "merge_policy"], "repo": REPO}),
+            ("orchestrator", {"updated_fields": ["max_retries", "merge_policy"], "repo": REPO}),
             ("cli", {"updated_fields": ["merge_policy"], "repo": REPO}),
             ("orchestrator", {"updated_fields": ["design_provider"], "repo": REPO}),
             ("human", {"updated_fields": ["generated_rebuild_command"], "repo": REPO}),
         ])
         for row in rows:
             self.assertEqual((row["phase"], row["result"], row["repo_slug"], row["tenant"]), ("gate", "updated", "acme-sample", ""))
-        self.assertEqual(rows[0]["why"], "Updated repository settings: max_fix_rounds, merge_policy")
+        self.assertEqual(rows[0]["why"], "Updated repository settings: max_retries, merge_policy")
         self.assertNotIn("secret-gen", json.dumps(rows))
         self.assert_audit_has_no_gate_loosening()
 

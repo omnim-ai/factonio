@@ -459,7 +459,7 @@ def _collect_event_activity(
             out[key][e["task_id"]] = e["ts"]
 
 
-def _fix_cap_reason(failures: int, unit_retries: Optional[int], limit: Optional[int]) -> Optional[str]:
+def _retry_cap_reason(failures: int, unit_retries: Optional[int], limit: Optional[int]) -> Optional[str]:
     """Why a blocked card hit its Retry limit (consecutive failures or its Unit's unified retries), else None.
 
     An unknown limit (invalid or unreadable config) fails closed: any failure or retry escalates.
@@ -481,12 +481,12 @@ def _blocked_finding(
     *,
     now_ts: float,
     blocked_s: int,
-    max_fix_rounds: Optional[int],
+    max_retries: Optional[int],
     unit_retries: Optional[int] = None,
 ) -> Optional[dict[str, Any]]:
-    cap = _fix_cap_reason(int(task.get("consecutive_failures") or 0), unit_retries, max_fix_rounds)
+    cap = _retry_cap_reason(int(task.get("consecutive_failures") or 0), unit_retries, max_retries)
     if cap is not None:
-        return {**base, "kind": "fix_cap_reached", "reason": f"{cap}: {scrub_public(task.get('result') or 'no reason')}"}
+        return {**base, "kind": "retry_cap_reached", "reason": f"{cap}: {scrub_public(task.get('result') or 'no reason')}"}
     if last_activity and (now_ts - float(last_activity)) >= blocked_s:
         mins = int((now_ts - float(last_activity)) // 60)
         return {
@@ -517,7 +517,7 @@ def scan_stuck_cards(
     stale_heartbeat_minutes: int = DEFAULT_STALE_HEARTBEAT_MINUTES,
     initial_progress_minutes: Any = DEFAULT_INITIAL_PROGRESS_MINUTES,
     blocked_reminder_minutes: int = 45,
-    max_fix_rounds: Optional[int] = 3,
+    max_retries: Optional[int] = 3,
     assignee: str = WORKER_PROFILE,
     phase_overrides: Optional[dict[str, Any]] = None,
     pid_alive_fn: Optional[Callable[[int], Optional[bool]]] = None,
@@ -534,7 +534,7 @@ def scan_stuck_cards(
     freshness against the full phase threshold, then the early ``silent_start`` window (no
     post-start side effect within ``initial_progress_minutes``; ``<= 0`` disables it). Ambiguous
     stalls are optionally triaged by the ``factonio_watchdog`` model through ``llm`` (``ctx.llm``, else the
-    bound plugin LLM; a ``PluginLlmTrustError`` or missing LLM falls back deterministically). Blocked cards hit ``max_fix_rounds`` (``None``
+    bound plugin LLM; a ``PluginLlmTrustError`` or missing LLM falls back deterministically). Blocked cards hit ``max_retries`` (``None``
     = unknown, fail closed) on ``consecutive_failures`` or, for Unit-stamped Build cards, their Unit's unified retries.
     ``triage_cooldowns`` is mutated in place so callers can persist it between ticks.
     """
@@ -548,7 +548,7 @@ def scan_stuck_cards(
         "pid_probe": pid_alive_fn or _is_pid_alive,
         "blocked_s": max(60, int(blocked_reminder_minutes) * 60),
         "runs_root": Path(runs_root) if runs_root is not None else _default_runs_root(),
-        "max_fix_rounds": max_fix_rounds if type(max_fix_rounds) is int and max_fix_rounds >= 1 else None,
+        "max_retries": max_retries if type(max_retries) is int and max_retries >= 1 else None,
         "stale_heartbeat_minutes": stale_heartbeat_minutes,
         "initial_progress_minutes": initial_progress_minutes,
         "phase_overrides": phase_overrides,
@@ -587,7 +587,7 @@ def _blocked_unit_targets(rows: list[Any]) -> dict[str, list[tuple[Any, str]]]:
     for row in rows:
         task = dict(row)
         unit = parse_unit_slug(task.get("body")) if task.get("status") == "blocked" and task.get("tenant") else None
-        if unit is not None and classify_phase(task) == "implement":
+        if unit is not None and classify_phase(task) == "build":
             out.setdefault(str(task["tenant"]), []).append((task["id"], unit))
     return out
 
@@ -693,7 +693,7 @@ def _evaluate_card(
     if status == "blocked":
         blocked_finding = _blocked_finding(
             base, task, last_activity,
-            now_ts=opts["now_ts"], blocked_s=opts["blocked_s"], max_fix_rounds=opts["max_fix_rounds"],
+            now_ts=opts["now_ts"], blocked_s=opts["blocked_s"], max_retries=opts["max_retries"],
             unit_retries=opts.get("unit_retries", {}).get(tid),
         )
         if blocked_finding is not None:
@@ -1052,7 +1052,7 @@ def run_watchdog_tick(
         # Passed through raw: an explicit 0 must reach the resolver as the opt-out, not the default.
         initial_progress_minutes=settings.get("initial_progress_minutes", DEFAULT_INITIAL_PROGRESS_MINUTES),
         blocked_reminder_minutes=int(settings.get("blocked_reminder_minutes") or 45),
-        max_fix_rounds=resolve_default_max_retries(),
+        max_retries=resolve_default_max_retries(),
         phase_overrides=phase_overrides if isinstance(phase_overrides, dict) else None,
         pid_alive_fn=pid_alive_fn,
         triage_fn=triage_fn,

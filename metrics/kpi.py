@@ -185,13 +185,13 @@ def _pr_target_matches(ev: Mapping[str, Any], pr: Optional[dict[str, Any]], card
 
 def _mechanical_checks_row_verified(ev: Mapping[str, Any], diff_cards: Mapping[str, dict[str, Any]]) -> bool:
     """A Mechanical Checks row counts as a pass only with a valid receipt, no Black-Box card, and a target that matches the
-    named ``verify-diff`` card (same tenant) exactly, PR targets including the card's expected full HEAD SHA;
+    named ``verify-code`` card (same tenant) exactly, PR targets including the card's expected full HEAD SHA;
     anything else fails closed."""
     receipt = canonical_or_legacy(ev, "mechanical_checks_receipt", "layer_a_receipt")
     if not valid_mechanical_checks_receipt(receipt) or _evidence_id(ev, _BEHAVIOR_CARD_KEYS) is not None:
         return False
     card = diff_cards.get(str(_evidence_id(ev, _CODE_TASK_KEYS)))
-    if card is None or classify_phase(card) != "verify-diff":
+    if card is None or classify_phase(card) != "verify-code":
         return False
     if ev.get("_row_tenant") and card.get("tenant") != ev.get("_row_tenant"):
         return False
@@ -213,7 +213,7 @@ def _apply_mechanical_checks_metrics(result: dict[str, Any], rows: list[dict[str
     additive ``mechanical_only`` (the verified count) appears only when such rows exist."""
     if not rows:
         return
-    bb = result["verification"]["blackbox"]
+    bb = result["verification"]["behavior"]
     passed = sum(1 for ev in rows if _mechanical_checks_row_verified(ev, diff_cards))
     bb["mechanical_only"] = passed
     bb["pass"] += passed
@@ -221,7 +221,7 @@ def _apply_mechanical_checks_metrics(result: dict[str, Any], rows: list[dict[str
     total = bb["pass"] + bb["reject"] + bb["inconclusive"]
     bb["pass_rate"] = round(bb["pass"] / total, 3) if total else None
     esc = result["escapes"]
-    esc["verified_total"] = max(result["verification"]["diff"]["pass"], bb["pass"])
+    esc["verified_total"] = max(result["verification"]["code"]["pass"], bb["pass"])
     esc["escape_rate"] = round(esc["count"] / esc["verified_total"], 3) if esc["verified_total"] else None
 
 
@@ -302,7 +302,7 @@ def _empty_panel_counts() -> dict[str, int]:
     return {"total": 0, "pass": 0, "reject": 0, "inconclusive": 0, "pending": 0, "disagreements": 0}
 
 
-_METRIC_PHASES = ("define", "design", "implement", "verify-diff", "verify-blackbox")
+_METRIC_PHASES = ("define", "design", "build", "verify-code", "verify-behavior")
 
 
 def _empty_kanban_metrics(range_key: str, tenant: Optional[str]) -> dict[str, Any]:
@@ -315,8 +315,8 @@ def _empty_kanban_metrics(range_key: str, tenant: Optional[str]) -> dict[str, An
             for p in _METRIC_PHASES
         },
         "verification": {
-            "diff": {"pass": 0, "reject": 0, "inconclusive": 0, "pass_rate": None},
-            "blackbox": {"pass": 0, "reject": 0, "inconclusive": 0, "pass_rate": None},
+            "code": {"pass": 0, "reject": 0, "inconclusive": 0, "pass_rate": None},
+            "behavior": {"pass": 0, "reject": 0, "inconclusive": 0, "pass_rate": None},
         },
         "rework": _rework_block([], []),
         "escapes": {"count": 0, "verified_total": 0, "escape_rate": None},
@@ -412,7 +412,7 @@ def _tally_verify_card(
         panel_lanes.setdefault(tag["panel_id"], []).append(panel_lane(t, runs, tag))
     key = _verdict_key(card_verdict(phase, status, runs))
     if key is not None:
-        verdicts["diff" if phase == "verify-diff" else "blackbox"][key] += 1
+        verdicts["code" if phase == "verify-code" else "behavior"][key] += 1
 
 
 def _fill_phases(
@@ -430,7 +430,7 @@ def _fill_phases(
 def _verification_block(verdicts: dict[str, dict[str, int]]) -> dict[str, Any]:
     # `inconclusive` counts toward the denominator: it is neither a pass nor hidden.
     out: dict[str, Any] = {}
-    for name in ("diff", "blackbox"):
+    for name in ("code", "behavior"):
         c = verdicts[name]
         total = c["pass"] + c["reject"] + c["inconclusive"]
         out[name] = {
@@ -456,7 +456,7 @@ def _rework_block(impl_run_counts: list[int], unit_executions: list[int]) -> dic
     units_total = len(retries)
     with_retries = sum(1 for n in retries if n > 0)
     return {
-        "avg_runs_per_implement_card": _ratio(sum(impl_run_counts), len(impl_run_counts), 2),
+        "avg_runs_per_build_card": _ratio(sum(impl_run_counts), len(impl_run_counts), 2),
         "cards_with_rework": with_retries,
         "first_pass_rate": _ratio(units_total - with_retries, units_total, 3),
         "units_total": units_total,
@@ -496,7 +496,7 @@ def _tally_metric_tasks(
     """One pass over the windowed cards: status totals (into ``totals``), phases, verdicts, rework and escapes."""
     phase_durations: dict[str, list[float]] = {p: [] for p in _METRIC_PHASES}
     phase_counts = {p: {"count": 0, "done": 0} for p in phase_durations}
-    verdicts = {k: {"pass": 0, "reject": 0, "inconclusive": 0} for k in ("diff", "blackbox")}
+    verdicts = {k: {"pass": 0, "reject": 0, "inconclusive": 0} for k in ("code", "behavior")}
     impl_run_counts: list[int] = []
     impl_tasks: list[dict[str, Any]] = []
     escape_count = 0
@@ -517,7 +517,7 @@ def _tally_metric_tasks(
         if phase in phase_counts:
             _record_phase(phase_counts, phase_durations, phase, status, t, runs)
 
-        if phase == "implement":
+        if phase == "build":
             impl_tasks.append(t)
             if runs:
                 impl_run_counts.append(len(runs))
@@ -574,7 +574,7 @@ def _compute_kanban_metrics(
 
             empty["rework"] = _rework_block(impl_run_counts, acc["unit_executions"])
 
-            verified_total = max(verdicts["diff"]["pass"], verdicts["blackbox"]["pass"])
+            verified_total = max(verdicts["code"]["pass"], verdicts["behavior"]["pass"])
             empty["escapes"] = {
                 "count": escape_count,
                 "verified_total": verified_total,

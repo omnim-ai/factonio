@@ -515,7 +515,7 @@ class TestLocalOnlyRemoteOpsFailClosed(unittest.TestCase):
 class TestOfflineLocalFlow(unittest.TestCase):
     def test_build_mechanical_verify_and_verify_run_without_gh_or_network(self):
         from factonio import git_cli
-        from factonio.orchestrator import run_mechanical_verify, spawn_implementation_card, spawn_verification_pair
+        from factonio.orchestrator import run_mechanical_verify, spawn_build_card, spawn_verification_pair
         from factonio.repos import add_repo
 
         with isolated_hermes_home() as home:
@@ -530,7 +530,7 @@ class TestOfflineLocalFlow(unittest.TestCase):
                 return subprocess.run(argv, **kw)
 
             with git_cli.use_runner(runner), mock.patch("factonio.repos._run_gh", _NoGh()):
-                build = spawn_implementation_card("local-app", "t-off", "Unit 1", "Add x.txt")
+                build = spawn_build_card("local-app", "t-off", "Unit 1", "Add x.txt")
                 self.assertEqual((build["publish_policy"], build["completion_contract"]), ("ask", "local-only"))
                 body = _get_task(build["task_id"]).body
                 self.assertIn("Do NOT run `git push`", body)
@@ -836,7 +836,7 @@ class TestGhesPropagation(unittest.TestCase):
                     res = spawn_verification_pair("acme-app", "t-ghe", 5, head_sha="b" * 40)
             finally:
                 stop_legacy_gate_stub()
-            self.assertIn(f"gh pr diff 5 --repo {GHE}/acme/app", _get_task(res["verify_diff_task_id"]).body)
+            self.assertIn(f"gh pr diff 5 --repo {GHE}/acme/app", _get_task(res["verify_code_task_id"]).body)
 
     def test_malformed_persisted_host_fails_closed(self):
         from factonio.repos import inspect_pr_gate, publish_pr

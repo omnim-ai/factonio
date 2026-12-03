@@ -5,7 +5,7 @@ capture) and `cards` (Thread Cards and their workstream / arena enrichment). Eve
 legacy private alias of the former monolithic ``metrics.py`` is importable from here, and this module is the
 single home of every patchable seam: the submodules look ``record_metric_snapshot``, ``compute_metrics``,
 ``default_kanban_db_path``, ``query_decisions``, ``summarize_trail``, ``summarize_metric_snapshots``,
-``best_effort``, ``list_repos``, ``resolve_default_max_fix_rounds``, ``get_root_hermes_home_path``,
+``best_effort``, ``list_repos``, ``resolve_default_max_retries``, ``get_root_hermes_home_path``,
 ``list_arena_summaries``, ``workstream_modes_from_trail``, ``workstream_repos_from_trail``, ``mechanical_verify_from_trail``,
 ``merged_prs_from_trail``, ``read_summary_details``, ``_open_ro``, ``_table_columns`` and ``logger`` up here at call time, so
 ``mock.patch("factonio.metrics.<name>")`` reaches every caller.
@@ -35,7 +35,7 @@ from ..config import (
     WORKER_PROFILE,
     get_root_hermes_home_path,
     list_repos,
-    resolve_default_max_fix_rounds,
+    resolve_default_max_retries,
 )
 from ..store_kanban import chunked_in_query, open_kanban_ro, resolve_kanban_db_path, table_columns
 from ..summaries import read_ready_details
@@ -145,7 +145,7 @@ __all__ = [
     "query_decisions",
     "read_live_check_progress",
     "record_metric_snapshot",
-    "resolve_default_max_fix_rounds",
+    "resolve_default_max_retries",
     "resolve_kanban_db_path",
     "safe_tenant_dirname",
     "summarize_metric_snapshots",

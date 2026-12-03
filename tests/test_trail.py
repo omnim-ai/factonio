@@ -97,7 +97,7 @@ class TestTrailStore(unittest.TestCase):
                 self.assertEqual(conn.execute("PRAGMA busy_timeout").fetchone()[0], 5000)
                 self.assertEqual(conn.execute("PRAGMA foreign_keys").fetchone()[0], 1)
                 meta = dict(conn.execute("SELECT key, value FROM schema_meta").fetchall())
-                self.assertEqual(meta["schema_version"], "2")
+                self.assertEqual(meta["schema_version"], "3")
                 cols = [r[1] for r in conn.execute("PRAGMA table_info(decisions)").fetchall()]
                 self.assertEqual(
                     cols,
@@ -339,7 +339,7 @@ class TestAutomaticTransitions(unittest.TestCase):
         from factonio import trail
         from factonio.orchestrator import (
             spawn_design_card,
-            spawn_implementation_card,
+            spawn_build_card,
             spawn_verification_pair,
             start_workstream,
         )
@@ -373,7 +373,7 @@ class TestAutomaticTransitions(unittest.TestCase):
             tenant = started["tenant"]
 
             design = spawn_design_card("acme/sample", tenant, provider="hermes", parents=[started["task_id"]])
-            impl = spawn_implementation_card("acme/sample", tenant, "Idempotency keys", "Dedupe by delivery id")
+            impl = spawn_build_card("acme/sample", tenant, "Idempotency keys", "Dedupe by delivery id")
             ver = spawn_verification_pair("acme/sample", tenant, 21, impl_card_id=impl["task_id"], head_sha="abc1234def",
                                           pr_gate_fn=lambda repo, pr, **kw: {"ok": True, "base_branch": "main"})
             spawn_design_card("acme/sample", tenant, provider="off")
@@ -385,7 +385,7 @@ class TestAutomaticTransitions(unittest.TestCase):
                     ("start_workstream", "define"),
                     ("escaped_regression", "escape"),
                     ("spawn_design", "design"),
-                    ("spawn_implement", "build"),
+                    ("spawn_build", "build"),
                     ("spawn_verify", "verify"),
                     ("skip_design", "design"),
                 ],
@@ -397,7 +397,7 @@ class TestAutomaticTransitions(unittest.TestCase):
             self.assertEqual(rows[3]["card_id"], impl["task_id"])
             self.assertEqual(rows[4]["card_id"], impl["task_id"])
             self.assertEqual(rows[4]["evidence"]["pr_number"], 21)
-            self.assertEqual(rows[4]["evidence"]["verify_diff_task_id"], ver["verify_diff_task_id"])
+            self.assertEqual(rows[4]["evidence"]["verify_code_task_id"], ver["verify_code_task_id"])
             self.assertEqual(rows[5]["result"], "skipped")
             self.assertEqual(len(trail.query_decisions(tenant=plain["tenant"])), 1)
 
@@ -541,10 +541,11 @@ class TestReservedDecisionsAndRuntimeActor(unittest.TestCase):
             "deterministic_verify", "phase_3a", "mechanical_verify", "spawn_verify", "verify_panel",
             "verify_panel_consensus", "merge_pr", "publish_pr", "pr_gate", "restack_pr", "close_pr",
             "close_workstream", "archive_workstream", "start_workstream", "escaped_regression", "spawn_implement",
-            "spawn_design", "skip_design", "spawn_arena", "spawn_arena_judge", "evaluate_arena", "harness_approval",
+            "spawn_build", "spawn_design", "skip_design", "spawn_arena", "spawn_arena_judge", "evaluate_arena", "harness_approval",
             "harness_audit", "bootstrap_verify", "update_repo", "issue_intake_triage", "issue_intake_verify_fix",
             "skill_eval"}))
-        for name in ("merge_pr", "MERGE_PR", " Spawn_Verify ", "phase_3a\t"):
+        for name in ("merge_pr", "MERGE_PR", " Spawn_Verify ", "phase_3a\t", "spawn_build", " Spawn_Build ",
+                     "spawn_implement", "SPAWN_IMPLEMENT"):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "reserved"):
                 trail.validate_user_decision(name)
         for name in ("pivot", "fork", "merge_countersign", "override", "note", "arena_synthesis", "harness_drift",
@@ -556,7 +557,12 @@ class TestReservedDecisionsAndRuntimeActor(unittest.TestCase):
             self.assertEqual(trail.log_decision("merge_pr", why="system path")["decision"], "merge_pr")
             with self.assertRaisesRegex(ValueError, "reserved"):
                 trail.log_decision("Merge_PR", why="forged", reject_reserved=True)
-            self.assertEqual(len(trail.query_decisions()), 1)
+            for system in ("spawn_build", "spawn_implement"):
+                sys_id = trail.log_decision(system, phase="build", why="system path")["id"]
+                for kwargs in ({"decision": system}, {"decision": "note", "supersedes_id": sys_id}):
+                    with self.subTest(system=system, kwargs=kwargs), self.assertRaisesRegex(ValueError, "reserved"):
+                        trail.log_decision(**kwargs, why="forged", reject_reserved=True)
+            self.assertEqual(len(trail.query_decisions()), 3)
 
     def test_tool_refuses_reserved_names_and_caller_actor_and_scrubs_the_barrier(self):
         from factonio import trail

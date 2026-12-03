@@ -1,4 +1,4 @@
-"""`metric_snapshots` (schema v2): append-only long-term factory KPI time series."""
+"""`metric_snapshots` (schema v3): append-only long-term factory KPI time series."""
 
 from __future__ import annotations
 
@@ -12,11 +12,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
+from ..vocabulary import canonical_or_legacy
 from .store import (
     DEFAULT_LIMIT,
     SNAPSHOT_COLUMNS,
     SNAPSHOT_INT_COLUMNS,
     SNAPSHOT_KPI_COLUMNS,
+    SNAPSHOT_LEGACY_COLUMNS,
     clamp_limit,
     facade,
     iso,
@@ -64,11 +66,17 @@ def _num(value: Any, kind: type) -> Any:
         return None
 
 
+# Canonical `compute_metrics` phase key and the historical key read when the canonical one is absent.
+_METRIC_PHASE_KEYS = (("define", "define"), ("design", "design"), ("build", "implement"),
+                      ("verify-code", "verify-diff"), ("verify-behavior", "verify-blackbox"))
+
+
 def flatten_metrics(metrics: Mapping[str, Any]) -> dict[str, Any]:
     """Map a `compute_metrics` result onto the typed `metric_snapshots` KPI columns.
 
-    Top-level keys that already name a KPI column take precedence, so callers may pass
-    pre-flattened values. Missing counts are ``0``; missing rates/durations are ``None``.
+    Canonical metric keys (``verification.code``, ``phases.build``, ...) are read first, then their historical
+    spellings. Top-level keys that already name a KPI column (canonical, else schema-v2) take precedence, so callers
+    may pass pre-flattened values. Missing counts are ``0``; missing rates/durations are ``None``.
     """
     m = metrics if isinstance(metrics, Mapping) else {}
 
@@ -79,7 +87,8 @@ def flatten_metrics(metrics: Mapping[str, Any]) -> dict[str, Any]:
         return node if isinstance(node, Mapping) else {}
 
     totals, rework, escapes = sub("totals"), sub("rework"), sub("escapes")
-    diff, bb = sub("verification", "diff"), sub("verification", "blackbox")
+    code = sub("verification", "code") or sub("verification", "diff")
+    behavior = sub("verification", "behavior") or sub("verification", "blackbox")
     panels, trail_block = sub("verification_panels"), sub("trail")
     raw: dict[str, Any] = {
         "workstreams_total": totals.get("workstreams"),
@@ -87,20 +96,20 @@ def flatten_metrics(metrics: Mapping[str, Any]) -> dict[str, Any]:
         "cards_done": totals.get("done"),
         "cards_active": totals.get("running"),
         "cards_blocked": totals.get("blocked"),
-        "diff_pass": diff.get("pass"),
-        "diff_reject": diff.get("reject"),
-        "diff_inconclusive": diff.get("inconclusive"),
-        "diff_pass_rate": diff.get("pass_rate"),
-        "blackbox_pass": bb.get("pass"),
-        "blackbox_reject": bb.get("reject"),
-        "blackbox_inconclusive": bb.get("inconclusive"),
-        "blackbox_pass_rate": bb.get("pass_rate"),
+        "code_pass": code.get("pass"),
+        "code_reject": code.get("reject"),
+        "code_inconclusive": code.get("inconclusive"),
+        "code_pass_rate": code.get("pass_rate"),
+        "behavior_pass": behavior.get("pass"),
+        "behavior_reject": behavior.get("reject"),
+        "behavior_inconclusive": behavior.get("inconclusive"),
+        "behavior_pass_rate": behavior.get("pass_rate"),
         "first_pass_rate": rework.get("first_pass_rate"),
         "escape_count": escapes.get("count"),
         "verified_total": escapes.get("verified_total"),
         "escape_rate": escapes.get("escape_rate"),
         "rework_cards": rework.get("cards_with_rework"),
-        "avg_runs_per_implement_card": rework.get("avg_runs_per_implement_card"),
+        "avg_runs_per_build_card": canonical_or_legacy(rework, "avg_runs_per_build_card", "avg_runs_per_implement_card"),
         "panels_total": panels.get("total"),
         "panels_pass": panels.get("pass"),
         "panels_reject": panels.get("reject"),
@@ -109,8 +118,11 @@ def flatten_metrics(metrics: Mapping[str, Any]) -> dict[str, Any]:
         "panels_disagreements": panels.get("disagreements"),
         "trail_decisions_total": trail_block.get("decision_count"),
     }
-    for phase in ("define", "design", "implement", "verify-diff", "verify-blackbox"):
-        raw[f"median_{phase.replace('-', '_')}_s"] = sub("phases", phase).get("median_seconds")
+    for phase, legacy in _METRIC_PHASE_KEYS:
+        raw[f"median_{phase.replace('-', '_')}_s"] = (sub("phases", phase) or sub("phases", legacy)).get("median_seconds")
+    for legacy, key in SNAPSHOT_LEGACY_COLUMNS.items():
+        if legacy in m:
+            raw[key] = m[legacy]
     for key in SNAPSHOT_KPI_COLUMNS:
         if key in m:
             raw[key] = m[key]
@@ -123,11 +135,17 @@ def flatten_metrics(metrics: Mapping[str, Any]) -> dict[str, Any]:
     return out
 
 
+_CANONICAL_TO_LEGACY = {canon: legacy for legacy, canon in SNAPSHOT_LEGACY_COLUMNS.items()}
+
+
 def _snapshot_to_dict(row: sqlite3.Row, *, include_payload: bool = True) -> dict[str, Any]:
+    """A snapshot row under canonical keys; a read-only query of an unmigrated schema-v2 store projects its legacy
+    column names onto them (never writes)."""
+    present = set(row.keys())
     out: dict[str, Any] = {}
     for key in SNAPSHOT_COLUMNS:
         if key != "payload_json":
-            out[key] = row[key]
+            out[key] = row[key if key in present else _CANONICAL_TO_LEGACY.get(key, key)]
     if include_payload:
         try:
             payload = json.loads(row["payload_json"] or "{}")

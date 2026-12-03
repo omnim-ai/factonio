@@ -39,7 +39,6 @@ from .vocabulary import (  # re-exports: canonical vocabularies live in `vocabul
     VENDOR_ALIASES,
     WORKER_PROFILE as WORKER_PROFILE,
     WORKSTREAM_KINDS as WORKSTREAM_KINDS,
-    canonical_glossary_phase,
     normalize_phase,
     normalize_verify_subphase_keys,
 )
@@ -58,8 +57,8 @@ AUX_TASK_SPECS: tuple[dict[str, str], ...] = (
         "description": "Optional UI/UX Design Phase before Build: supervises interactive Claude Design (/design) or generates pure-Hermes HTML/CSS prototypes.",
     },
     {
-        "key": "factonio_implement",
-        "phase": "implement",
+        "key": "factonio_build",
+        "phase": "build",
         "display_name": "Factonio: Build",
         "description": "Scoped code and tests for one Unit, PR creation, and bounded Retries inside an isolated Worktree.",
     },
@@ -89,7 +88,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "default_merge_policy": "ask",
     "default_merge_method": "squash",
     "default_publish_policy": "ask",
-    "default_max_fix_rounds": 3,
+    "default_max_retries": 3,
     "design_provider": "hermes",
     "design_approval": "ask",
     "watchdog_interval_minutes": 5,
@@ -109,14 +108,15 @@ DEFAULT_INITIAL_PROGRESS_MINUTES = 10
 
 # Per-phase stale thresholds: verification cards are short-lived, design cards legitimately idle longer.
 PHASE_STALE_HEARTBEAT_MINUTES: dict[str, int] = {
-    "verify-diff": 10,
-    "verify-blackbox": 15,
+    "verify-code": 10,
+    "verify-behavior": 15,
     "define": 20,
-    "implement": 25,
+    "build": 25,
     "design": 30,
 }
-# Canonical GLOSSARY.md card phase -> legacy `PHASE_STALE_HEARTBEAT_MINUTES` key.
-_STALE_PHASE_ALIASES: dict[str, str] = {"build": "implement", "verify-code": "verify-diff", "verify-behavior": "verify-blackbox"}
+# Historical card phase -> canonical GLOSSARY.md `PHASE_STALE_HEARTBEAT_MINUTES` key.
+_STALE_PHASE_ALIASES: dict[str, str] = {"implement": "build", "verify-diff": "verify-code", "verify-blackbox": "verify-behavior"}
+_STALE_LEGACY_KEYS: dict[str, str] = {canon: legacy for legacy, canon in _STALE_PHASE_ALIASES.items()}
 
 
 def _positive_minutes(value: Any) -> Optional[int]:
@@ -137,8 +137,8 @@ def resolve_stale_heartbeat_minutes(
 ) -> int:
     """Return the effective stale threshold (minutes) for a card phase.
 
-    Canonical names read as their legacy keys (``build`` -> ``implement``, ``verify-code`` -> ``verify-diff``,
-    ``verify-behavior`` -> ``verify-blackbox``).
+    Historical names read as their canonical keys (``implement`` -> ``build``, ``verify-diff`` -> ``verify-code``,
+    ``verify-blackbox`` -> ``verify-behavior``).
 
     - ``phase_overrides[<canonical>]`` then ``phase_overrides[<legacy>]`` (a positive int) wins outright.
     - Otherwise the phase default applies (``DEFAULT_STALE_HEARTBEAT_MINUTES`` for unknown phases).
@@ -148,7 +148,7 @@ def resolve_stale_heartbeat_minutes(
     key = str(phase or "").strip().lower()
     key = _STALE_PHASE_ALIASES.get(key, key)
     if isinstance(phase_overrides, Mapping):
-        for override_key in (canonical_glossary_phase(key), key):
+        for override_key in (key, _STALE_LEGACY_KEYS.get(key, key)):
             override = _positive_minutes(phase_overrides.get(override_key))
             if override is not None:
                 return override
@@ -309,7 +309,7 @@ def _strict_positive_int(value: Any) -> Optional[int]:
 def resolve_default_max_retries() -> Optional[int]:
     """Global Retry limit from the root config.yaml (read-only), fail closed.
 
-    ``settings.default_max_retries`` wins over the persisted ``default_max_fix_rounds``; an explicitly
+    ``settings.default_max_retries`` wins over the historical persisted ``default_max_fix_rounds``; an explicitly
     present key is authoritative (an invalid value never falls back to the other alias). An absent file
     or both keys omitted yields the documented default; a corrupt or unreadable file, or an explicit
     invalid value (``null``, bool, non-int, ``<= 0``), yields ``None``.
@@ -320,16 +320,11 @@ def resolve_default_max_retries() -> Optional[int]:
     for key in ("default_max_retries", "default_max_fix_rounds"):
         if key in raw:
             return _strict_positive_int(raw[key])
-    return int(DEFAULT_SETTINGS["default_max_fix_rounds"])
-
-
-def resolve_default_max_fix_rounds() -> Optional[int]:
-    """Legacy name of `resolve_default_max_retries` (kept as the `metrics` patch seam)."""
-    return resolve_default_max_retries()
+    return int(DEFAULT_SETTINGS["default_max_retries"])
 
 
 def resolve_repo_max_retries(repo: Optional[Mapping[str, Any]], *, default_max: Any = _UNSET) -> Optional[int]:
-    """Per-repo Retry limit: ``repo.max_retries`` > ``repo.max_fix_rounds`` > ``default_max`` (else the global).
+    """Per-repo Retry limit: ``repo.max_retries`` > historical ``repo.max_fix_rounds`` > ``default_max`` (else the global).
 
     A present key is authoritative: ``null`` / bool / non-int / ``<= 0`` fails closed to ``None``.
     """
@@ -733,7 +728,7 @@ def _repo_phase_override(repo_slug: str, keys: tuple[str, ...], canon_phase: str
 
 
 def _aux_phase_override(canon_phase: str) -> Optional[dict[str, Any]]:
-    aux_keys = ("factonio_build", "factonio_implement") if canon_phase == "implement" else (f"factonio_{canon_phase}",)
+    aux_keys = ("factonio_build", "factonio_implement") if canon_phase == "build" else (f"factonio_{canon_phase}",)
     for aux_key in aux_keys:
         aux_provider, aux_model = _read_aux_slot(aux_key)
         if aux_model:
@@ -748,7 +743,7 @@ def resolve_phase_model(
     repo_slug: Optional[str] = None,
     subphase: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Resolve effective provider and model for a Factonio phase (canonical ``build`` reads as ``implement``).
+    """Resolve effective provider and model for a Factonio phase (historical ``implement`` reads as ``build``).
 
     Resolution order:
     1. Per-repo override (``repos.<slug>.models.<subphase>`` (canonical ``verify_code`` / ``verify_behavior``
@@ -762,7 +757,7 @@ def resolve_phase_model(
     """
     canon_phase = normalize_phase(phase)
     subphase_keys = normalize_verify_subphase_keys(subphase) if subphase is not None else ()
-    phase_keys = ("build", "implement") if canon_phase == "implement" else (canon_phase,)
+    phase_keys = ("build", "implement") if canon_phase == "build" else (canon_phase,)
 
     found = _repo_phase_override(repo_slug, (*subphase_keys, *phase_keys), canon_phase) if repo_slug else None
     found = found or _aux_phase_override(canon_phase)
@@ -886,7 +881,7 @@ def check_cross_model_warning(*, repo_slug: Optional[str] = None) -> Optional[st
     cross-vendor independence when Implementation and Verification pick models from different
     vendor families (e.g. ``anthropic/...`` vs ``openai/...`` or ``google/...``).
     """
-    impl = resolve_phase_model("implement", repo_slug=repo_slug)
+    impl = resolve_phase_model("build", repo_slug=repo_slug)
     verify = resolve_phase_model("verify", repo_slug=repo_slug)
     if not impl.get("model") or not verify.get("model"):
         return None

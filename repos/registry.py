@@ -36,7 +36,6 @@ from ..validators import (
     is_network_remote_url,
     normalize_repo,
     parse_repo_spec,
-    resolve_retry_limit_pair,
     validate_default_branch,
     validate_retry_limit,
 )
@@ -56,7 +55,6 @@ EDITABLE_REPO_FIELDS: tuple[str, ...] = (
     "merge_policy",
     "merge_method",
     "publish_policy",
-    "max_fix_rounds",
     "max_retries",
     "default_branch",
     "design_provider",
@@ -74,7 +72,7 @@ OWNER_ONLY_REPO_FIELDS: frozenset[str] = frozenset({
     "default_rigor", "design_approval",
 })
 AGENT_EDITABLE_REPO_FIELDS: tuple[str, ...] = (
-    "merge_method", "max_fix_rounds", "max_retries", "default_branch", "design_provider",
+    "merge_method", "max_retries", "default_branch", "design_provider",
 )
 
 
@@ -118,25 +116,21 @@ def validate_publish_policy(value: Any) -> str:
     raise ValueError(f"publish_policy must be one of {', '.join(PUBLISH_POLICIES)}; got {value!r}")
 
 
-def _validate_max_fix_rounds(value: Any, field: str = "max_fix_rounds") -> int:
-    return validate_retry_limit(value, field)
-
-
-def _existing_max_fix_rounds(existing: dict[str, Any]) -> Any:
+def _existing_max_retries(existing: dict[str, Any]) -> Any:
     """The entry's own Retry limit: a present ``max_retries`` wins and must be valid (fail closed), else the
-    persisted ``max_fix_rounds`` (``None`` when the entry has neither)."""
+    historical persisted ``max_fix_rounds`` (``None`` when the entry has neither)."""
     if "max_retries" in existing:
-        return _validate_max_fix_rounds(existing["max_retries"], "max_retries")
+        return validate_retry_limit(existing["max_retries"])
     return existing.get("max_fix_rounds")
 
 
-def _default_max_fix_rounds() -> int:
-    """Global Retry limit (``default_max_retries`` > ``default_max_fix_rounds`` > 3) read strictly from the root
-    config.yaml; an explicit invalid value (including ``null``) or an unreadable file fails closed."""
+def _default_max_retries() -> int:
+    """Global Retry limit (``default_max_retries`` > historical ``default_max_fix_rounds`` > 3) read strictly from the
+    root config.yaml; an explicit invalid value (including ``null``) or an unreadable file fails closed."""
     limit = resolve_default_max_retries()
     if limit is None:
-        raise ValueError("default_max_retries / default_max_fix_rounds must be an integer >= 1 in a readable "
-                         "config.yaml; pass max_fix_rounds explicitly")
+        raise ValueError("default_max_retries must be an integer >= 1 in a readable config.yaml; "
+                         "pass max_retries explicitly")
     return limit
 
 
@@ -207,7 +201,7 @@ _FIELD_VALIDATORS: dict[str, Callable[[Any], Any]] = {
     "merge_policy": _validate_merge_policy,
     "merge_method": validate_merge_method_override,
     "publish_policy": validate_publish_policy,
-    "max_fix_rounds": _validate_max_fix_rounds,
+    "max_retries": validate_retry_limit,
     "default_branch": validate_default_branch,
     "design_provider": lambda v: _validate_design_override("design_provider", v, DESIGN_PROVIDERS),
     "design_approval": lambda v: _validate_design_override("design_approval", v, DESIGN_APPROVAL_POLICIES),
@@ -338,9 +332,9 @@ def _resolve_add_repo_options(
     *,
     merge_policy: Optional[str],
     publish_policy: Any,
-    max_fix_rounds: Any,
+    max_retries: Any,
 ) -> tuple[str, str, Any]:
-    """``max_fix_rounds`` is the already-reconciled explicit Retry limit, or ``_UNSET`` to inherit."""
+    """``max_retries`` is the already-validated explicit Retry limit, or ``_UNSET`` to inherit."""
     if merge_policy is not None:
         policy = _validate_merge_policy(merge_policy)
     elif existing.get("merge_policy"):
@@ -355,12 +349,12 @@ def _resolve_add_repo_options(
     else:
         publish = validate_publish_policy(publish_policy)
 
-    if max_fix_rounds is not _UNSET:
-        rounds: Any = max_fix_rounds
+    if max_retries is not _UNSET:
+        rounds: Any = max_retries
     else:
-        rounds = _existing_max_fix_rounds(existing)
+        rounds = _existing_max_retries(existing)
         if rounds is None:
-            rounds = _default_max_fix_rounds()
+            rounds = _default_max_retries()
     return policy, publish, rounds
 
 
@@ -677,7 +671,7 @@ def _refresh_inherited_options(
     *,
     merge_policy: Optional[str],
     publish_policy: Any,
-    max_fix_rounds: Any,
+    max_retries: Any,
 ) -> tuple[str, str, Any]:
     """Re-apply inherited (non-explicit) options from the freshly re-read registry entry."""
     policy, publish, rounds = options
@@ -685,7 +679,7 @@ def _refresh_inherited_options(
         policy = str(existing["merge_policy"])
     if publish_policy is _UNSET and "publish_policy" in existing:
         publish = resolve_publish_policy(repo=existing)
-    inherited = _existing_max_fix_rounds(existing) if max_fix_rounds is _UNSET else None
+    inherited = _existing_max_retries(existing) if max_retries is _UNSET else None
     if inherited is not None:
         rounds = inherited
     return policy, publish, rounds
@@ -789,7 +783,7 @@ def add_repo(
     *,
     local_path: Optional[str] = None,
     merge_policy: Optional[str] = None,
-    max_fix_rounds: Any = _UNSET,
+    max_retries: Any = _UNSET,
     clone: bool = True,
     inspect_remote: bool = True,
     default_branch: Optional[str] = None,
@@ -799,7 +793,6 @@ def add_repo(
     gate_verify_on_ci: Any = _UNSET,
     overlap_rebase_policy: Any = _UNSET,
     generated_rebuild_command: Any = _UNSET,
-    max_retries: Any = _UNSET,
     merge_method: Any = _UNSET,
     host: Optional[str] = None,
     local_only: bool = False,
@@ -808,8 +801,9 @@ def add_repo(
 
     Re-running on an already-registered repository preserves existing per-repo overrides
     (merge policy, merge method, publish policy, Retry limit, default branch, design settings, CI contract, models)
-    unless explicitly overridden by the caller. ``max_retries`` is an alias of ``max_fix_rounds``: an omitted
-    pair inherits, while ``None``, an invalid value or two different values fail closed before any side effect.
+    unless explicitly overridden by the caller. An omitted ``max_retries`` inherits (a historical persisted
+    ``max_fix_rounds`` still reads), while ``None`` or an invalid value fails closed before any side effect; the
+    written entry carries only ``max_retries``.
 
     ``host`` (or a URL on a non-github.com host) registers a GitHub Enterprise repository: ``host`` is persisted
     only when it is not ``github.com`` and every ``gh`` call targets it. A local-only repository (``local_only``,
@@ -826,9 +820,10 @@ def add_repo(
     existing: dict[str, Any] = current_repos.get(slug) or {}
 
     # Validate every explicit argument before any side effects (clone, project, disk writes).
-    max_fix_rounds, _ = resolve_retry_limit_pair(max_fix_rounds, max_retries, unset=_UNSET)
+    if max_retries is not _UNSET:
+        max_retries = validate_retry_limit(max_retries)
     policy, publish, rounds = _resolve_add_repo_options(
-        existing, settings, merge_policy=merge_policy, publish_policy=publish_policy, max_fix_rounds=max_fix_rounds
+        existing, settings, merge_policy=merge_policy, publish_policy=publish_policy, max_retries=max_retries
     )
     options = (policy, _local_publish_policy(local_only, publish_policy, publish), rounds)
     explicit_branch = validate_default_branch(default_branch) if default_branch is not None else None
@@ -856,7 +851,7 @@ def add_repo(
         _assert_checkout_unclaimed(checkout, repos, slug)
         existing = repos.get(slug) or {}
         policy, publish, rounds = _refresh_inherited_options(
-            existing, options, merge_policy=merge_policy, publish_policy=publish_policy, max_fix_rounds=max_fix_rounds
+            existing, options, merge_policy=merge_policy, publish_policy=publish_policy, max_retries=max_retries
         )
         entry = _build_added_entry(
             existing,
@@ -872,9 +867,6 @@ def add_repo(
             publish_policy=_local_publish_policy(local_only, _UNSET, publish),
         )
         _apply_forge_identity(entry, host=host, local_only=local_only)
-        if max_fix_rounds is not _UNSET:
-            # An explicit Retry limit is authoritative: drop the stale higher-precedence alias.
-            entry.pop("max_retries", None)
         repos[slug] = entry
         save_settings({"repos": repos})
 
@@ -921,15 +913,22 @@ def _build_added_entry(
         "required_checks": list(remote_info["required_checks"]),
         "merge_policy": policy,
         "publish_policy": publish_policy,
-        "max_fix_rounds": rounds,
+        "max_retries": rounds,
         "ci_contract": existing.get("ci_contract") or "auto",
     }
+    entry.pop("max_fix_rounds", None)
     for field, value in design_updates.items():
         if value is None:
             entry.pop(field, None)
         else:
             entry[field] = value
     return entry
+
+
+def _migrate_retry_limit_key(entry: dict[str, Any]) -> None:
+    """Rewrite a historical ``max_fix_rounds`` as ``max_retries`` (a present ``max_retries`` keeps precedence)."""
+    if "max_fix_rounds" in entry:
+        entry.setdefault("max_retries", entry.pop("max_fix_rounds"))
 
 
 def _refuse_auto_publish_on_local(entry: dict[str, Any], validated: dict[str, Any]) -> None:
@@ -943,7 +942,7 @@ def update_repo(
     slug_or_full: str,
     *,
     merge_policy: Any = _UNSET,
-    max_fix_rounds: Any = _UNSET,
+    max_retries: Any = _UNSET,
     default_branch: Any = _UNSET,
     design_provider: Any = _UNSET,
     design_approval: Any = _UNSET,
@@ -952,14 +951,13 @@ def update_repo(
     gate_verify_on_ci: Any = _UNSET,
     overlap_rebase_policy: Any = _UNSET,
     generated_rebuild_command: Any = _UNSET,
-    max_retries: Any = _UNSET,
     merge_method: Any = _UNSET,
     actor: str = "orchestrator",
 ) -> dict[str, Any]:
     """Update editable parameters of a registered repository (only fields explicitly supplied).
 
-    ``max_retries`` is an alias of ``max_fix_rounds``: either (or both, when equal) persists ``max_fix_rounds``;
-    ``None``, invalid or conflicting values raise ``ValueError`` before any write.
+    ``max_retries`` persists ``max_retries`` and drops any historical ``max_fix_rounds``; ``None`` or an invalid
+    value raises ``ValueError`` before any write.
 
     All supplied values are validated before anything is written (all-or-nothing). The full
     entry (including fields that only lived in config.yaml) is persisted atomically to
@@ -975,12 +973,11 @@ def update_repo(
     if found is None:
         raise RepoNotFoundError(f"Repository {slug_or_full!r} is not registered.")
 
-    max_fix_rounds, _ = resolve_retry_limit_pair(max_fix_rounds, max_retries, unset=_UNSET)
     supplied = {
         "merge_policy": merge_policy,
         "merge_method": merge_method,
         "publish_policy": publish_policy,
-        "max_fix_rounds": max_fix_rounds,
+        "max_retries": max_retries,
         "default_branch": default_branch,
         "design_provider": design_provider,
         "design_approval": design_approval,
@@ -1013,9 +1010,7 @@ def update_repo(
                 entry.pop(field, None)
             else:
                 entry[field] = value
-        if "max_fix_rounds" in validated:
-            # An explicit Retry limit is authoritative: drop the stale higher-precedence alias.
-            entry.pop("max_retries", None)
+        _migrate_retry_limit_key(entry)
         repos[slug] = entry
         save_settings({"repos": repos})
 

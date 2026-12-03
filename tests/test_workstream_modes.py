@@ -91,7 +91,7 @@ class TestStartWorkstreamModes(unittest.TestCase):
             bug = start_workstream("acme/sample", "Crash on empty body", kind="bug", issue_number=2)
             quick = start_workstream("acme/sample", "Fix typo", kind="quick", issue_number=3)
 
-            for res, kind, phase in ((feat, "feature", "define"), (bug, "bug", "define"), (quick, "quick", "implement")):
+            for res, kind, phase in ((feat, "feature", "define"), (bug, "bug", "define"), (quick, "quick", "build")):
                 self.assertTrue(res["ok"])
                 self.assertEqual(res["kind"], kind)
                 self.assertEqual(res["phase"], phase)
@@ -173,7 +173,7 @@ class TestStartWorkstreamModes(unittest.TestCase):
             _register(home)
             ref = start_workstream("acme/sample", "Rename helper", kind="refactor", skip_define=True, issue_number=10)
             perf = start_workstream("acme/sample", "Cache regex", kind="perf", skip_define=True, issue_number=11)
-            self.assertEqual((ref["phase"], perf["phase"]), ("implement", "implement"))
+            self.assertEqual((ref["phase"], perf["phase"]), ("build", "build"))
             ref_task, perf_task = _task(ref["task_id"]), _task(perf["task_id"])
             self.assertTrue(ref_task.title.startswith("[build] "))
             self.assertIn("## Refactor Contract (behavior preservation)", ref_task.body)
@@ -307,7 +307,7 @@ class TestStartCli(unittest.TestCase):
                 self.assertEqual(res["kind"], kind)
                 self.assertEqual(res["tenant"], f"acme-sample-i{100 + n}")
                 self.assertEqual(res["read_only"], kind == "investigate")
-                self.assertEqual(res["phase"], "implement" if kind == "quick" else "define")
+                self.assertEqual(res["phase"], "build" if kind == "quick" else "define")
             self.assertEqual(_task_count(), len(WORKSTREAM_KINDS))
 
     def test_start_flags_title_skip_define_and_escape(self):
@@ -318,7 +318,7 @@ class TestStartCli(unittest.TestCase):
                                "--kind", "bug", "--skip-define", "--escaped-from", "t_verify1", "--issue", "9")
             self.assertEqual(code, 0)
             res = json.loads(out)
-            self.assertEqual(res["phase"], "implement")
+            self.assertEqual(res["phase"], "build")
             self.assertEqual(_task(res["task_id"]).title, "[escape] [build] Short")
 
     def test_start_text_output(self):

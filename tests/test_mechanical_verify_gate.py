@@ -1605,7 +1605,7 @@ class TestSpawnGate(unittest.TestCase):
                     self.assertEqual((res["ok"], res["blocked_by"], res["mechanical_verify_status"]),
                                      (False, "mechanical_verification", status))
                     self.assertEqual(res["spawned_cards"], [])
-                    self.assertIsNone(res["verify_diff_task_id"])
+                    self.assertIsNone(res["verify_code_task_id"])
                     self.assertEqual(res["mechanical_verify_receipt"]["status"], status)
                     self.assertTrue(res["mechanical_verify_reasons"])
                     self.assertEqual(_task_count(), 0)
@@ -1626,7 +1626,7 @@ class TestSpawnGate(unittest.TestCase):
             self.assertTrue(ok["ok"], ok)
             self.assertEqual(len(ok["spawned_cards"]), 4)
             for lane in ok["panel"]["lanes"]:
-                for key in ("verify_diff_task_id", "verify_blackbox_task_id"):
+                for key in ("verify_code_task_id", "verify_behavior_task_id"):
                     self.assertIn("## Mechanical Verification Receipt", _get_task(lane[key]).body)
 
     def test_mechanical_checks_failure_blocks_with_actionable_public_errors(self):
@@ -1662,8 +1662,8 @@ class TestSpawnGate(unittest.TestCase):
             res = spawn_verification_pair("acme/svc", TENANT, branch="feat", head_sha=head)
             self.assertTrue(res["ok"], res)
             did = res["mechanical_verify_decision_id"]
-            diff = _get_task(res["verify_diff_task_id"]).body
-            bb = _get_task(res["verify_blackbox_task_id"]).body
+            diff = _get_task(res["verify_code_task_id"]).body
+            bb = _get_task(res["verify_behavior_task_id"]).body
             for body in (diff, bb):
                 self.assertIn("## Mechanical Verification Receipt", body)
                 self.assertIn(f"`{did}`", body)
@@ -1679,8 +1679,8 @@ class TestSpawnGate(unittest.TestCase):
             row = _trail_rows("spawn_verify", TENANT)[0]
             self.assertEqual(row["evidence"]["mechanical_verify_decision_id"], did)
             self.assertEqual(row["evidence"]["mechanical_verify"]["status"], "pass")
-            self.assertEqual(sorted(res["spawned_cards"]), sorted([res["verify_diff_task_id"],
-                                                                   res["verify_blackbox_task_id"]]))
+            self.assertEqual(sorted(res["spawned_cards"]), sorted([res["verify_code_task_id"],
+                                                                   res["verify_behavior_task_id"]]))
 
     def test_earned_fast_path_skips_blackbox_automatically(self):
         from factonio.orchestrator import spawn_verification_pair
@@ -1691,8 +1691,8 @@ class TestSpawnGate(unittest.TestCase):
             res = spawn_verification_pair("acme/svc", TENANT, branch="feat", head_sha=head, has_ui=False)
             self.assertTrue(res["ok"], res)
             self.assertEqual(res["verification_mode"]["diff_mode"], "fast_path")
-            self.assertEqual((res["blackbox_mode"], res["verify_blackbox_task_id"]), ("mechanical_only", None))
-            self.assertEqual(res["spawned_cards"], [res["verify_diff_task_id"]])
+            self.assertEqual((res["blackbox_mode"], res["verify_behavior_task_id"]), ("mechanical_only", None))
+            self.assertEqual(res["spawned_cards"], [res["verify_code_task_id"]])
             self.assertEqual(_task_count(), 1)
             unknown_ui = spawn_verification_pair("acme/svc", TENANT + "-ui", branch="feat", head_sha=head)
             self.assertEqual(unknown_ui["blackbox_mode"], "full", "unknown has_ui never earns the fast path")
@@ -1717,8 +1717,8 @@ class TestSpawnGate(unittest.TestCase):
             _holdout({"check.py": "pass\n"})
             res = spawn_verification_pair("acme/svc", TENANT, branch="feat", head_sha=head)
             self.assertTrue(res["ok"], res)
-            diff = _get_task(res["verify_diff_task_id"]).body
-            bb = _get_task(res["verify_blackbox_task_id"]).body
+            diff = _get_task(res["verify_code_task_id"]).body
+            bb = _get_task(res["verify_behavior_task_id"]).body
             self.assertIn("No verification harness: Mechanical Verification proved no tests", diff)
             self.assertNotIn("Do Not Re-Run", diff)
             self.assertIn("Nothing deterministic was proven locally; run Mechanical Checks and Exploratory Checks as usual.", bb)
@@ -1772,7 +1772,7 @@ class TestSpawnGate(unittest.TestCase):
             res = spawn_verification_pair("acme/svc", TENANT, 7, head_sha=PR_SHA, pr_gate_fn=_GateStub(_green(PR_SHA)))
             self.assertTrue(res["ok"], res)
             self.assertEqual(res["mechanical_verify_status"], "pass")
-            self.assertNotIn("Do Not Re-Run", _get_task(res["verify_diff_task_id"]).body)
+            self.assertNotIn("Do Not Re-Run", _get_task(res["verify_code_task_id"]).body)
 
 
 class TestStackedPrBase(unittest.TestCase):
@@ -2113,9 +2113,9 @@ class TestUnitScopedMechanicalVerify(unittest.TestCase):
                     res = spawn_verification_pair("acme/svc", TENANT, branch="feat", head_sha=head,
                                                   unit=unit, has_ui=True)
                     self.assertTrue(res["ok"], res)
-                    bb = _get_task(res["verify_blackbox_task_id"]).body
+                    bb = _get_task(res["verify_behavior_task_id"]).body
                     self.assertEqual(_bb_holdout_line(bb), f"- Hidden Holdout directory: `{expected}`")
-                    diff = _get_task(res["verify_diff_task_id"]).body
+                    diff = _get_task(res["verify_code_task_id"]).body
                     self.assertNotIn("Hidden Holdout directory", diff)
                     self.assertNotIn(str(root), diff)
 
@@ -2132,9 +2132,9 @@ class TestUnitScopedMechanicalVerify(unittest.TestCase):
             self.assertTrue(res["ok"], res)
             self.assertEqual((res["unit"], res["mechanical_verify"]["unit"], len(res["spawned_cards"])), ("web", "web", 4))
             for lane in res["panel"]["lanes"]:
-                bb = _get_task(lane["verify_blackbox_task_id"]).body
+                bb = _get_task(lane["verify_behavior_task_id"]).body
                 self.assertEqual(_bb_holdout_line(bb), f"- Hidden Holdout directory: `{holdout_dir_path(TENANT) / 'web'}`")
-                diff = _get_task(lane["verify_diff_task_id"]).body
+                diff = _get_task(lane["verify_code_task_id"]).body
                 self.assertNotIn("Hidden Holdout directory", diff)
                 self.assertNotIn(str(holdout_dir_path(TENANT)), diff)
 
@@ -2284,7 +2284,7 @@ class TestSurfaces(unittest.TestCase):
             self.assertEqual((fast["mechanical_verify_decision_id"], fast["mechanical_verify"]["reused"]), (receipt_id, True))
             self.assertEqual((fast["verification_mode"]["diff_mode"], fast["blackbox_mode"]),
                              ("fast_path", "mechanical_only"))
-            self.assertEqual((fast["spawned_cards"], _task_count()), ([fast["verify_diff_task_id"]], 1))
+            self.assertEqual((fast["spawned_cards"], _task_count()), ([fast["verify_code_task_id"]], 1))
             for flags in (("--has-ui",), ()):
                 with self.subTest(flags=flags):
                     before = _task_count()

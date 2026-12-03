@@ -22,7 +22,7 @@ provides_tools:
   - factonio_update_repo
   - factonio_start
   - factonio_spawn_design
-  - factonio_spawn_implement
+  - factonio_spawn_build
   - factonio_spawn_verify
   - factonio_status
   - factonio_pr_gate
@@ -71,7 +71,7 @@ config_schema:
     default: ask
     label: "Default PR publish policy"
     description: "auto lets Build push branches and open GitHub PRs; ask (default) keeps Build and Verify on local branches until an explicit factonio_publish_pr / `hermes factonio publish-pr`."
-  default_max_fix_rounds:
+  default_max_retries:
     type: int
     default: 3
     label: "Default max retries"

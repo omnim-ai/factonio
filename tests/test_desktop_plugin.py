@@ -135,7 +135,7 @@ class TestDesktopBundle(unittest.TestCase):
         self.assertIsInstance(schema, dict)
         self.assertTrue(schema, "config_schema must remain present")
         for k in (
-            "repos_root", "max_concurrent_workers", "default_merge_policy", "default_max_fix_rounds",
+            "repos_root", "max_concurrent_workers", "default_merge_policy", "default_max_retries",
             "watchdog_interval_minutes", "stale_heartbeat_minutes", "blocked_reminder_minutes", "repos",
         ):
             self.assertIn(k, schema)

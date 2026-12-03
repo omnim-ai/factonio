@@ -43,7 +43,7 @@ class TestPluginRegistration(unittest.TestCase):
             # 1. All 6 phase auxiliary tasks registered
             aux_keys = set(mgr._aux_tasks.keys())
             self.assertTrue(
-                {"factonio_define", "factonio_design", "factonio_implement", "factonio_verify", "factonio_watchdog",
+                {"factonio_define", "factonio_design", "factonio_build", "factonio_verify", "factonio_watchdog",
                  "factonio_summary"}
                 <= aux_keys,
                 f"Missing aux tasks: {aux_keys}",
@@ -164,7 +164,7 @@ class TestManifestGlossaryLabels(unittest.TestCase):
         "default_merge_policy": {"type": "str", "choices": ["auto", "ask"], "default": "ask"},
         "default_merge_method": {"type": "str", "choices": ["squash", "merge", "rebase"], "default": "squash"},
         "default_publish_policy": {"type": "str", "choices": ["auto", "ask"], "default": "ask"},
-        "default_max_fix_rounds": {"type": "int", "default": 3},
+        "default_max_retries": {"type": "int", "default": 3},
         "design_provider": {"type": "str", "choices": ["hermes", "claude-design", "off"], "default": "hermes"},
         "design_approval": {"type": "str", "choices": ["ask", "auto"], "default": "ask"},
         "watchdog_interval_minutes": {"type": "int", "default": 5},
@@ -208,7 +208,7 @@ class TestManifestGlossaryLabels(unittest.TestCase):
                                                       "pre_tool_call", "post_approval_response"])
         self.assertEqual(len(manifest["provides_tools"]), 17)
         self.assertEqual(len(set(manifest["provides_tools"])), 17)
-        for tool in ("factonio_start", "factonio_spawn_implement", "factonio_spawn_verify", "factonio_merge_pr",
+        for tool in ("factonio_start", "factonio_spawn_build", "factonio_spawn_verify", "factonio_merge_pr",
                      "factonio_publish_pr", "factonio_evaluate_panel", "factonio_triage_issues"):
             self.assertIn(tool, manifest["provides_tools"])
         self.assertEqual((manifest["name"], manifest["label"]), ("factonio", "Factonio"))
@@ -219,7 +219,7 @@ class TestManifestGlossaryLabels(unittest.TestCase):
         description = " ".join(manifest["description"].split())
         for term in ("Define", "Build", "Verify", "Code Check", "Behavior Check", "Repository"):
             self.assertIn(term, description)
-        self.assertEqual(schema["default_max_fix_rounds"]["label"], "Default max retries")
+        self.assertEqual(schema["default_max_retries"]["label"], "Default max retries")
         self.assertIn("Merge Gate", schema["default_merge_policy"]["label"])
         self.assertIn("Merge Gate", schema["default_merge_method"]["label"])
         self.assertIn("Repository", schema["default_merge_method"]["description"])
@@ -228,7 +228,7 @@ class TestManifestGlossaryLabels(unittest.TestCase):
             self.assertIn("Behavior Check", schema[key]["description"])
         self.assertIn("Verification Panel", schema["default_rigor"]["description"])
         self.assertIn("Verification Panel", schema["verify_panel"]["label"])
-        self.assertIn("Retries", schema["default_max_fix_rounds"]["description"])
+        self.assertIn("Retries", schema["default_max_retries"]["description"])
         self.assertIn("Build", schema["default_publish_policy"]["description"])
         self.assertIn("Repositories", schema["repos"]["label"])
         texts = [description] + [str(e[f]) for e in schema.values() for f in ("label", "description")]
@@ -738,7 +738,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "`AGENTS.md`",
             "Forced promotion",
             "Pruning",
-            "factonio_spawn_implement",
+            "factonio_spawn_build",
             "hermes factonio trail --audit --json",
             "hermes factonio trail --json",
             "hermes factonio metrics --history --json",
@@ -1300,7 +1300,7 @@ class TestCanonicalSkillsAndGlossaryCopy(unittest.TestCase):
                      "Decision Trail", "Retry", "Repository", "Workstream", "Unit"):
             self.assertIn(term, prompt)
         for tool in ("factonio_add_repo", "factonio_update_repo", "factonio_start", "factonio_spawn_design",
-                     "factonio_spawn_implement", "factonio_spawn_verify", "factonio_pr_gate", "factonio_merge_pr",
+                     "factonio_spawn_build", "factonio_spawn_verify", "factonio_pr_gate", "factonio_merge_pr",
                      "factonio_publish_pr", "factonio_restack_pr", "factonio_evaluate_panel", "factonio_spawn_arena",
                      "factonio_evaluate_arena", "factonio_bootstrap_verify", "factonio_triage_issues",
                      "factonio_log_decision"):
@@ -1356,7 +1356,7 @@ class TestCanonicalSkillsAndGlossaryCopy(unittest.TestCase):
             "`PATCH /repos/{slug}`", "hermes factonio models [--repo SLUG] [--phase P]", "--phase build",
             "`factonio:build`", "`factonio:verify-code`", "`factonio:verify-behavior`",
             "`[build]`", "`[verify:code]`", "`[verify:behavior]`",
-            "`default_max_fix_rounds`", "`factonio_implement`", "`factonio_spawn_implement`",
+            "`default_max_fix_rounds`", "`factonio_implement`", "`factonio_spawn_build`",
             "all 17 agent tool names", "all 23 CLI subcommands", "historical `trail.db` rows",
         )), ("docs/architecture/", arch, (
             "`validators.resolve_retry_limit_pair`", "`max_retries`", "`default_max_fix_rounds`",

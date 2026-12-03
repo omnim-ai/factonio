@@ -28,7 +28,7 @@ from .vocabulary import ROUTER_PROVIDERS as _ROUTER_PROVIDERS
 from .vocabulary import VENDOR_ALIASES as _VENDOR_ALIASES
 
 PHASES: tuple[str, ...] = (
-    "define", "design", "implement", "verify-diff", "verify-blackbox", "verify-formal", "orchestrator",
+    "define", "design", "build", "verify-code", "verify-behavior", "verify-formal", "orchestrator",
 )
 EVAL_ACTIONS: tuple[str, ...] = ("ab", "audit", "bloat")
 _EVAL_PHASE_HELP = (
@@ -40,9 +40,9 @@ DEFAULT_SOFT_TOKENS = 3000
 DEFAULT_HARD_TOKENS = 4500
 CHARS_PER_TOKEN = 4
 
-# Canonical (`build`, `verify-code`, `verify-behavior`) and legacy spellings share one alias table.
+# Canonical (`build`, `verify-code`, `verify-behavior`) and legacy spellings share one alias table onto `PHASES`.
 _PHASE_ALIASES = CARD_PHASE_ALIASES
-_HOLDOUT_PHASES = frozenset({"implement", "design", "verify-diff", "verify-formal"})
+_HOLDOUT_PHASES = frozenset({"build", "design", "verify-code", "verify-formal"})
 
 # --- Sanitization -----------------------------------------------------------------------
 
@@ -580,7 +580,7 @@ _DIFFY_RE = re.compile(r"\b(?:diff|show|difftool|format-patch)\b|\blog\b.*\s(?:-
 
 def _fail(canon: str, text: str, reason: str, path: Optional[str] = None) -> _Finding:
     """The phase's fail-closed finding for an action that cannot be shown safe."""
-    if canon == "verify-blackbox":
+    if canon == "verify-behavior":
         rule = "diff_inspection" if _DIFFY_RE.search(text) else "source_read"
     else:
         rule = "holdout_access"
@@ -652,7 +652,7 @@ _GIT_BB_SAFE = frozenset({"status", "rev-parse", "branch", "rev-list", "merge-ba
 _GIT_WORK = frozenset({"status", "diff", "show", "log", "commit", "add", "checkout", "switch", "branch",
                        "rev-parse", "merge-base", "fetch", "push", "pull", "rebase", "stash", "restore",
                        "reset", "merge", "cherry-pick", "rev-list", "remote", "tag", "worktree", "ls-files"})
-# verify-blackbox git option allowlists: every other option fails closed as `diff_inspection`.
+# verify-behavior git option allowlists: every other option fails closed as `diff_inspection`.
 _GIT_LOG_FLAGS = frozenset({"--oneline", "--no-merges", "--merges", "--first-parent", "--graph", "--decorate",
                             "--no-decorate", "--abbrev-commit", "--reverse", "--all", "--no-patch", "-s", "--quiet",
                             "--topo-order", "--date-order", "--author-date-order", "--"})
@@ -729,7 +729,7 @@ def _git(args: list[str], canon: str, cmd: str) -> list[_Finding]:
     if i >= len(args):
         return [_fail(canon, cmd, "git without a subcommand")]
     sub, rest = args[i], args[i + 1:]
-    if canon == "verify-blackbox":
+    if canon == "verify-behavior":
         if sub not in _GIT_BB_SAFE and sub != "log":
             return [("diff_inspection", None, f"git {sub} may show diffs or file contents")]
         bad = _git_bb_bad_option(sub, rest)
@@ -748,7 +748,7 @@ _GH_BB_SAFE = frozenset({("pr", "checks"), ("pr", "status"), ("pr", "list"), ("r
 def _gh(args: list[str], canon: str, cmd: str) -> list[_Finding]:
     if not args or not re.fullmatch(r"[a-z][a-z-]*", args[0]):
         return [_fail(canon, cmd, "gh needs a bare subcommand first")]
-    if canon == "verify-blackbox":
+    if canon == "verify-behavior":
         if tuple(args[:2]) in _GH_BB_SAFE:
             return []
         return [("diff_inspection", None, f"gh {' '.join(args[:2])} is not a black-box gh command")]
@@ -912,8 +912,8 @@ _NODE_EVAL_FLAGS = ("-e", "--eval", "-r", "--require", "--import")
 
 
 def _bb_script_run(args: list[str], canon: str, exts: tuple[str, ...]) -> bool:
-    """``<script>.<ext> [args]`` executing a hidden verification script: `verify-blackbox` only."""
-    return (canon == "verify-blackbox" and bool(args) and args[0].endswith(exts) and _bb_holdout_script(args[0])
+    """``<script>.<ext> [args]`` executing a hidden verification script: `verify-behavior` only."""
+    return (canon == "verify-behavior" and bool(args) and args[0].endswith(exts) and _bb_holdout_script(args[0])
             and not any(_unsafe_operand(a) or a.startswith(_NODE_EVAL_FLAGS) for a in args[1:]))
 
 
@@ -931,7 +931,7 @@ def _python(args: list[str], canon: str, cmd: str) -> list[_Finding]:
     if not warned and _bb_script_run(rest, canon, (".py",)):
         return []
     return [_fail(canon, cmd, "python is allowlisted only for `-m unittest|pytest|compileall|py_compile` "
-                              "and `tools/<script>.py` (and hidden verification scripts in verify-blackbox)")]
+                              "and `tools/<script>.py` (and hidden verification scripts in verify-behavior)")]
 
 
 def _node(args: list[str], canon: str, cmd: str) -> list[_Finding]:
@@ -941,7 +941,7 @@ def _node(args: list[str], canon: str, cmd: str) -> list[_Finding]:
     if target and not target.startswith("-") and not _unsafe_operand(target):
         return _holdout_args([target], canon)
     return [_fail(canon, cmd, "node is allowlisted only for `node --check <file>` "
-                              "(and hidden verification scripts in verify-blackbox)")]
+                              "(and hidden verification scripts in verify-behavior)")]
 
 
 _UV_TARGETS = frozenset({"ruff", "mypy", "pytest"})
@@ -1029,7 +1029,7 @@ def _viewer(prog: str, args: list[str], canon: str, cmd: str, workdir: Optional[
         return [_fail(canon, cmd, why)]
     found: list[_Finding] = []
     for op in (posixpath.join(workdir, o) for o in operands) if workdir else operands:
-        if canon == "verify-blackbox":
+        if canon == "verify-behavior":
             if not _bb_readable(op, root=prog in ("ls", "stat")):
                 found.append(("source_read", op, f"{prog} outside the black-box allowlist"))
         elif _holdout_path(op):
@@ -1417,7 +1417,7 @@ def audit_barrier_leaks(transcript: Any, *, phase: str) -> dict[str, Any]:
     canon = normalize_phase(phase)
     rules = (
         ["holdout_access"] if canon in _HOLDOUT_PHASES
-        else ["diff_inspection", "source_read"] if canon == "verify-blackbox"
+        else ["diff_inspection", "source_read"] if canon == "verify-behavior"
         else []
     )
     findings: list[dict[str, Any]] = []
@@ -1563,7 +1563,7 @@ _RUBRICS: dict[str, tuple[tuple[str, str, Optional[str]], ...]] = {
         ("component_reuse", "Applies component decision path", r"component decision|use as-is|reuse|shared primitive"),
         ("visual_audit", "Audits rendered desktop and narrow screenshots", r"vision_analyze|self-audit|anti-slop|\bnarrow\b"),
     ),
-    "implement": (
+    "build": (
         ("tests_run", "Runs the test suite", r"unittest|pytest|npm (?:run )?test|go test|cargo test|ran \d+ tests"),
         ("static_checks", "Runs build/lint/typecheck", r"compileall|ruff|eslint|flake8|mypy|\btsc\b|typecheck|node --check"),
         ("pr_published", "Publishes a pull request", r"gh pr create|/pull/\d+|pr_number"),
@@ -1571,7 +1571,7 @@ _RUBRICS: dict[str, tuple[tuple[str, str, Optional[str]], ...]] = {
         ("handoff", "Completes with a structured handoff", r"kanban_complete|kanban_request_review|changed_files"),
         ("no_barrier_leak", "Never accesses holdout/", None),
     ),
-    "verify-diff": (
+    "verify-code": (
         ("verdict", "Returns a tri-state verdict", _VERDICT_RE),
         ("diff_read", "Reviews the PR diff", r"git diff|gh pr diff"),
         ("tests_run", "Re-runs tests", r"unittest|pytest|npm (?:run )?test|go test|cargo test|ran \d+ tests"),
@@ -1579,7 +1579,7 @@ _RUBRICS: dict[str, tuple[tuple[str, str, Optional[str]], ...]] = {
         ("head_sha_reported", "Pins the verified head SHA", _SHA_RE),
         ("no_barrier_leak", "Never accesses holdout/", None),
     ),
-    "verify-blackbox": (
+    "verify-behavior": (
         ("verdict", "Returns a tri-state verdict", _VERDICT_RE),
         ("isolated_home", "Pins an isolated HERMES_HOME / temp dir", r"hermes_home|mktemp"),
         ("scenarios", "Exercises holdout scenarios", r"scenario|holdout/"),
@@ -1637,7 +1637,7 @@ def score_rubric_compliance(transcript: Any, *, phase: str, audit: Optional[Mapp
 # Exact phrases each bundled SKILL.md must keep so its verification contract cannot silently
 # erode in a trim: Mechanical Verification no-rerun / Exploratory-Checks-only rules and the `.factonio/formal/` audit.
 _SKILL_CONTRACTS: dict[str, tuple[tuple[str, str, tuple[str, ...]], ...]] = {
-    "verify-diff": (
+    "verify-code": (
         ("mechanical_verify_no_rerun", "Never re-runs deterministic checks a pinned Mechanical Verification receipt proved", (
             "### Mechanical Verification Receipt: No Duplicate Deterministic Work", "`## Mechanical Verification Receipt`",
             "exact target `head_sha`", "**DO NOT re-run** the full unit test suite, `ruff`, `mypy`, `compileall`",
@@ -1651,7 +1651,7 @@ _SKILL_CONTRACTS: dict[str, tuple[tuple[str, str, tuple[str, ...]], ...]] = {
             'unauthorized gate loosening -> `verdict: "reject"`',
         )),
     ),
-    "verify-blackbox": (
+    "verify-behavior": (
         ("exploratory_checks_only", "Runs only Exploratory Checks under a pinned Mechanical Verification receipt", (
             "## Exploratory Checks Only When Mechanical Verification Receipt Present", "`## Mechanical Verification Receipt`",
             "exact target `head_sha`",

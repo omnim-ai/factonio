@@ -93,7 +93,7 @@ def _created_at(task: Mapping[str, Any]) -> float:
 
 
 def _newest_card(tasks: Sequence[Mapping[str, Any]]) -> Optional[str]:
-    impls = [t for t in tasks if classify_phase(dict(t)) == "implement"]
+    impls = [t for t in tasks if classify_phase(dict(t)) == "build"]
     pool = impls or list(tasks)
     if not pool:
         return None

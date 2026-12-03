@@ -1,7 +1,7 @@
 """Thread Cards over `kanban.db` (read-only): card rows, runs, parents, verdict/attention counts, and the
 additive workstream (mode, report, fix-round budget, merged PRs) and `/arena` summary enrichment.
 
-Patchable seams (``list_repos``, ``resolve_default_max_fix_rounds``, ``get_root_hermes_home_path``,
+Patchable seams (``list_repos``, ``resolve_default_max_retries``, ``get_root_hermes_home_path``,
 ``list_arena_summaries``, ``workstream_modes_from_trail``, ``workstream_repos_from_trail``, ``merged_prs_from_trail``,
 ``mechanical_verify_from_trail``,
 ``read_live_check_progress``, ``_open_ro``, ``_table_columns``, ``logger``) are looked up on the `metrics` facade at call time, so
@@ -70,13 +70,13 @@ def _empty_counts() -> dict[str, int]:
 
 
 # --- Unit-scoped attention (pure core; mirrors desktop `deliveryUnitKey` / `isSupersededVerdict` / `isAttention`)
-_UNIT_PHASES = frozenset({"implement", "verify-diff", "verify-blackbox"})
+_UNIT_PHASES = frozenset({"build", "verify-code", "verify-behavior"})
 _ATTENTION_STATUSES = frozenset({"blocked", "triage"})
 _OPEN_VERDICTS = REJECT_VERDICTS | INCONCLUSIVE_VERDICTS
 
 
 def _norm_phase(card: Mapping[str, Any]) -> Any:
-    """``card["phase"]`` with canonical / legacy spellings folded onto the internal key (raw value otherwise)."""
+    """``card["phase"]`` with canonical / legacy spellings folded onto the canonical key (raw value otherwise)."""
     phase = card.get("phase")
     try:
         return normalize_card_phase(phase)
@@ -112,13 +112,13 @@ def _can_inherit_parent(
 ) -> bool:
     """May targetless ``node`` inherit ``parent``'s unit (desktop ``canInheritParent``)?
 
-    Distinct slugs never fold; implement -> implement needs equal slugs, or (both unstamped) a
+    Distinct slugs never fold; build -> build needs equal slugs, or (both unstamped) a
     parent that owns no PR / local branch yet.
     """
     parent_unit = _unit_slug(parent)
     if active_unit and parent_unit and active_unit != parent_unit:
         return False
-    if _norm_phase(node) != "implement" or _norm_phase(parent) != "implement":
+    if _norm_phase(node) != "build" or _norm_phase(parent) != "build":
         return True
     if active_unit or parent_unit:
         return active_unit == parent_unit
@@ -146,21 +146,21 @@ def _next_unit_parent(
 
 
 def _accept_inherited_key(node: Mapping[str, Any], key: str, merged_prs: Sequence[Any]) -> bool:
-    """May ``node`` take ``key`` from a parent? Never ``unlinked``, and a targetless implement card
+    """May ``node`` take ``key`` from a parent? Never ``unlinked``, and a targetless Build card
     never folds into an already-merged PR unit (desktop ``canUseInheritedKey``)."""
     if key == "unlinked":
         return False
-    return not (_norm_phase(node) == "implement" and _key_is_merged(key, merged_prs))
+    return not (_norm_phase(node) == "build" and _key_is_merged(key, merged_prs))
 
 
 def _exhausted_unit_key(node: Mapping[str, Any]) -> str:
-    return f"card:{node.get('id')}" if _norm_phase(node) == "implement" else "unlinked"
+    return f"card:{node.get('id')}" if _norm_phase(node) == "build" else "unlinked"
 
 
 def _card_unit_key(
     card: Mapping[str, Any], cards_by_id: Mapping[str, Mapping[str, Any]], *, merged_prs: Iterable[Any] = ()
 ) -> str:
-    """Delivery unit of ``card``: target key -> cycle-safe parent unit -> ``card:<id>`` (implement) -> ``unlinked``.
+    """Delivery unit of ``card``: target key -> cycle-safe parent unit -> ``card:<id>`` (build) -> ``unlinked``.
 
     Iterative depth-first walk over ``parents`` with one shared ``seen`` set (no recursion limit). A
     card's key is its target, else the first parent key it accepts (``_accept_inherited_key`` against
@@ -209,10 +209,10 @@ def _chrono_key(card: Mapping[str, Any]) -> tuple[float, str]:
 
 
 def _is_superseded_in_unit(card: Mapping[str, Any], unit_cards: Iterable[Mapping[str, Any]]) -> bool:
-    """A strictly newer implement or same-phase card of ``card``'s unit exists (panel peers never count)."""
+    """A strictly newer build or same-phase card of ``card``'s unit exists (panel peers never count)."""
     panel_id = card.get("panel_id")
     mine = _chrono_key(card)
-    phases = ("implement", _norm_phase(card))
+    phases = ("build", _norm_phase(card))
     return any(
         other.get("id") != card.get("id")
         and _norm_phase(other) in phases
@@ -223,7 +223,7 @@ def _is_superseded_in_unit(card: Mapping[str, Any], unit_cards: Iterable[Mapping
 
 
 def _is_superseded_verdict(card: Mapping[str, Any], unit_cards: Iterable[Mapping[str, Any]]) -> bool:
-    """A reject / inconclusive is superseded by a strictly newer implement or same-phase card of its unit."""
+    """A reject / inconclusive is superseded by a strictly newer build or same-phase card of its unit."""
     return card.get("verdict") in _OPEN_VERDICTS and _is_superseded_in_unit(card, unit_cards)
 
 
@@ -429,14 +429,14 @@ def _body_repo(card: Mapping[str, Any]) -> Optional[str]:
     return match.group(1).strip() if match else None
 
 
-def _resolve_repo_max_fix_rounds(
+def _resolve_repo_max_retries(
     tenant: str,
     cards_for_tenant: Sequence[Mapping[str, Any]],
     trail_repo: Optional[str],
     repos: Mapping[str, Any],
     default_max: Any,
 ) -> Optional[int]:
-    """Fix-round budget of the tenant's registered repo: the newest card whose PR / local target or
+    """Retry budget of the tenant's registered repo: the newest card whose PR / local target or
     ``- Repository:`` stamp names a registered repo, else the trail slug, else the tenant prefix.
 
     ``None`` when no registered repo resolves or the configured budget is not a positive ``int``
@@ -486,10 +486,10 @@ def _repo_aliases(repos: Mapping[str, Any]) -> dict[str, str]:
 
 
 def _registry_snapshot() -> tuple[dict[str, Any], Any]:
-    """``(repos, default_max_fix_rounds)`` read-only from the root profile; fail-closed ``({}, None)``."""
+    """``(repos, default_max_retries)`` read-only from the root profile; fail-closed ``({}, None)``."""
     try:
         repos = _facade().list_repos()
-        default_max = _facade().resolve_default_max_fix_rounds()
+        default_max = _facade().resolve_default_max_retries()
     except (ImportError, OSError, ValueError, TypeError) as exc:  # the enrichment degrades; /cards never fails
         _facade().logger.debug("factonio metrics: repo registry unavailable: %s", exc)
         return {}, None
@@ -578,7 +578,7 @@ def _resolve_workstreams(
     db_path: Optional[Path] = None,
     assignee: str = WORKER_PROFILE,
 ) -> dict[str, dict[str, Any]]:
-    """``{tenant: {kind, read_only, report_exists, max_fix_rounds, max_retries, merged_prs,
+    """``{tenant: {kind, read_only, report_exists, max_retries, merged_prs,
     mechanical_verifications, closed, closed_reason, units, planned_units}}``; ``mechanical_verifications`` merges completed receipts with
     active live Mechanical Verification progress per ``(repo_slug, target)`` (`merge_live_gates`).
 
@@ -606,10 +606,9 @@ def _resolve_workstreams(
             entry["read_only"] = True
             entry["report_exists"] = _report_exists(runs_root, tenant)
         page_cards = [c for c in cards if c.get("tenant") == tenant]
-        entry["max_fix_rounds"] = _resolve_repo_max_fix_rounds(
+        entry["max_retries"] = _resolve_repo_max_retries(
             tenant, _repo_cards(snapshots[tenant], page_cards), trail_repos.get(tenant), repos, default_max
         )
-        entry["max_retries"] = entry["max_fix_rounds"]
         entry["merged_prs"] = merged.get(tenant, [])
         entry["mechanical_verifications"] = merge_live_gates(gates.get(tenant, []), live.get(tenant, []))
         entry.update(_unit_projection(

@@ -273,8 +273,8 @@ class TestWatchdogMetricsAndApi(unittest.TestCase):
             self.assertEqual(r_metrics.status_code, 200)
             m = r_metrics.json()
             self.assertEqual(m["totals"]["workstreams"], 3)
-            self.assertEqual(m["verification"]["diff"]["pass"], 1)
-            self.assertEqual(m["verification"]["blackbox"]["pass"], 1)
+            self.assertEqual(m["verification"]["code"]["pass"], 1)
+            self.assertEqual(m["verification"]["behavior"]["pass"], 1)
             self.assertEqual(m["rework"]["cards_with_rework"], 1)
             self.assertEqual(m["escapes"]["count"], 1)
             self.assertEqual(m["phases"]["define"]["median_seconds"], 120.0)
@@ -313,13 +313,13 @@ class TestWatchdogMetricsAndApi(unittest.TestCase):
                 body = r.json()
                 self.assertEqual(
                     body["defaults"],
-                    {"merge_policy": "ask", "merge_method": "squash", "publish_policy": "ask", "max_fix_rounds": 3,
+                    {"merge_policy": "ask", "merge_method": "squash", "publish_policy": "ask", "max_retries": 3,
                      "design_provider": "hermes",
                      "design_approval": "ask", "default_rigor": "standard", "overlap_rebase_policy": "strict",
                      "gate_verify_on_ci": "auto"},
                 )
                 item = body["repos"][0]
-                for key in ("slug", "repo", "url", "path", "default_branch", "merge_policy", "publish_policy", "max_fix_rounds",
+                for key in ("slug", "repo", "url", "path", "default_branch", "merge_policy", "publish_policy", "max_retries",
                             "has_required_checks", "models"):
                     self.assertIn(key, item)
                 self.assertIsNone(item["design_provider"])
@@ -330,7 +330,7 @@ class TestWatchdogMetricsAndApi(unittest.TestCase):
 
                 r = client.patch(
                     f"{base}/repos/acme-sample",
-                    json={"confirmed": True, "merge_policy": "auto", "max_fix_rounds": 4, "default_branch": "develop",
+                    json={"confirmed": True, "merge_policy": "auto", "max_retries": 4, "default_branch": "develop",
                           "design_provider": "off", "design_approval": "auto"},
                 )
                 self.assertEqual(r.status_code, 200, r.text)
@@ -338,7 +338,7 @@ class TestWatchdogMetricsAndApi(unittest.TestCase):
                 self.assertTrue(body["ok"])
                 repo = body["repo"]
                 self.assertEqual(repo["merge_policy"], "auto")
-                self.assertEqual(repo["max_fix_rounds"], 4)
+                self.assertEqual(repo["max_retries"], 4)
                 self.assertEqual(repo["default_branch"], "develop")
                 self.assertEqual(repo["design_provider"], "off")
                 self.assertEqual(repo["effective_design_provider"], "off")
@@ -373,9 +373,9 @@ class TestWatchdogMetricsAndApi(unittest.TestCase):
                     {"models": {}},
                     {"merge_policy": "ask", "bogus": 1},
                     {"merge_policy": "always"},
-                    {"max_fix_rounds": 0},
-                    {"max_fix_rounds": "3"},
-                    {"max_fix_rounds": True},
+                    {"max_retries": 0}, {"max_fix_rounds": 3},
+                    {"max_retries": "3"},
+                    {"max_retries": True},
                     {"default_branch": ""},
                     {"default_branch": "a b"},
                     {"design_provider": "nope"},
@@ -712,8 +712,8 @@ class TestTriStateVerdicts(_SeededHome):
         _seed_tri_state_db(home / "kanban.db", now_ts)
 
     def _assert_metrics(self, m: dict) -> None:
-        self.assertEqual(m["verification"]["diff"], {"pass": 1, "reject": 0, "inconclusive": 2, "pass_rate": 0.333})
-        self.assertEqual(m["verification"]["blackbox"], {"pass": 1, "reject": 1, "inconclusive": 1, "pass_rate": 0.333})
+        self.assertEqual(m["verification"]["code"], {"pass": 1, "reject": 0, "inconclusive": 2, "pass_rate": 0.333})
+        self.assertEqual(m["verification"]["behavior"], {"pass": 1, "reject": 1, "inconclusive": 1, "pass_rate": 0.333})
 
     def _assert_cards(self, data: dict) -> None:
         verdicts = {c["id"]: c["verdict"] for c in data["cards"]}
@@ -743,8 +743,8 @@ class TestTriStateVerdicts(_SeededHome):
 
         home = self.home
         empty = metrics.compute_metrics(home / "missing.db")
-        self.assertEqual(empty["verification"]["diff"]["inconclusive"], 0)
-        self.assertEqual(empty["verification"]["blackbox"]["inconclusive"], 0)
+        self.assertEqual(empty["verification"]["code"]["inconclusive"], 0)
+        self.assertEqual(empty["verification"]["behavior"]["inconclusive"], 0)
         self.assertEqual(metrics.thread_cards(home / "missing.db")["counts"]["inconclusive"], 0)
 
         self._assert_metrics(metrics.compute_metrics(home / "kanban.db", now=self.now_ts))
@@ -877,7 +877,7 @@ def _seed_mode_cards(db_path: Path, now_ts: float, report: Path) -> None:
 
 # Additive fail-closed enrichment: no registered repo and no merged `merge_pr` rows.
 _UNENRICHED = {
-    "max_fix_rounds": None, "max_retries": None, "merged_prs": [], "mechanical_verifications": [],
+    "max_retries": None, "merged_prs": [], "mechanical_verifications": [],
     "closed": False, "closed_reason": None, "units": {}, "planned_units": None,
     # Opt-in `summaries.db` fields: empty while no summary row exists.
     "display_name": None, "unit_names": {}, "panel_summaries": {}, "gate_summaries": {},
@@ -1070,7 +1070,7 @@ def _append_filler_decisions(db: Path, count: int) -> None:
 
 
 class TestWorkstreamEnrichment(unittest.TestCase):
-    """Additive ``max_fix_rounds`` / ``merged_prs`` on ``thread_cards()`` ``workstreams`` (read-only, fail-closed)."""
+    """Additive ``max_retries`` / ``merged_prs`` on ``thread_cards()`` ``workstreams`` (read-only, fail-closed)."""
 
     def _merge(self, trail, number, *, tenant="", repo="acme/api", result="merged", **evidence):
         return trail.log_decision("merge_pr", tenant=tenant, repo_slug=repo, phase="merge",
@@ -1164,7 +1164,7 @@ class TestWorkstreamEnrichment(unittest.TestCase):
             self.assertEqual(trail.merged_prs_from_trail(["ws-a"], db_path=missing), {})
             self.assertFalse(missing.parent.exists())
 
-    def test_thread_cards_max_fix_rounds_and_merged_prs(self):
+    def test_thread_cards_max_retries_and_merged_prs(self):
         from factonio import metrics, trail
 
         repos = {
@@ -1196,7 +1196,7 @@ class TestWorkstreamEnrichment(unittest.TestCase):
             before = [p.read_bytes() for p in stores]
 
             ws = metrics.thread_cards(home / "kanban.db", session_id="sess_e")["workstreams"]
-            self.assertEqual({t: ws[t]["max_fix_rounds"] for t in ws}, {
+            self.assertEqual({t: ws[t]["max_retries"] for t in ws}, {
                 "acme-api-i1": 5,        # repos.json override (card PR repo)
                 "ws-web": 4,             # config default (start_workstream repo_slug)
                 "acme-web-feature": 4,   # config default (tenant prefix)
@@ -1212,10 +1212,10 @@ class TestWorkstreamEnrichment(unittest.TestCase):
             # Global default when config.yaml sets none, and fail-closed on an invalid default.
             (home / "config.yaml").unlink()
             self.assertEqual(metrics.thread_cards(home / "kanban.db", tenant="ws-web")["workstreams"]["ws-web"]
-                             ["max_fix_rounds"], 3)
+                             ["max_retries"], 3)
             _write_registry(home, None, {"default_max_fix_rounds": "x"})
             ws = metrics.thread_cards(home / "kanban.db", session_id="sess_e")["workstreams"]
-            self.assertEqual((ws["ws-web"]["max_fix_rounds"], ws["acme-api-i1"]["max_fix_rounds"]), (None, 5))
+            self.assertEqual((ws["ws-web"]["max_retries"], ws["acme-api-i1"]["max_retries"]), (None, 5))
 
     def test_cards_api_fail_closed_on_corrupt_stores(self):
         with isolated_hermes_home() as home:
@@ -1231,7 +1231,7 @@ class TestWorkstreamEnrichment(unittest.TestCase):
             r = client.get("/api/plugins/factonio/cards?tenant=acme-api-i1")
             self.assertEqual(r.status_code, 200, r.text)
             entry = r.json()["workstreams"]["acme-api-i1"]
-            self.assertEqual((entry["max_fix_rounds"], entry["merged_prs"]), (None, []))
+            self.assertEqual((entry["max_retries"], entry["merged_prs"]), (None, []))
             self.assertEqual(sorted((p.name, p.read_bytes()) for p in [*data_dir.iterdir(), home / "config.yaml"]),
                              before)
 
@@ -1245,9 +1245,9 @@ class TestWorkstreamEnrichment(unittest.TestCase):
             def cards():
                 return metrics.thread_cards(home / "kanban.db", tenant="acme-api-i1")["workstreams"]
 
-            self.assertEqual(cards()["acme-api-i1"]["max_fix_rounds"], 5)
+            self.assertEqual(cards()["acme-api-i1"]["max_retries"], 5)
             with mock.patch.object(metrics, "list_repos", side_effect=OSError("io")):
-                self.assertEqual(cards()["acme-api-i1"]["max_fix_rounds"], None)
+                self.assertEqual(cards()["acme-api-i1"]["max_retries"], None)
 
 
 class TestWorkstreamEnrichmentFailClosed(unittest.TestCase):
@@ -1307,7 +1307,7 @@ class TestWorkstreamEnrichmentFailClosed(unittest.TestCase):
                         cfg.chmod(0)
                     try:
                         for entry in self._both(home):
-                            self.assertIsNone(entry["max_fix_rounds"])
+                            self.assertIsNone(entry["max_retries"])
                             self.assertEqual(entry["merged_prs"], [])
                     finally:
                         cfg.chmod(0o600)
@@ -1330,9 +1330,9 @@ class TestWorkstreamEnrichmentFailClosed(unittest.TestCase):
                     cfg.write_text(raw, encoding="utf-8")
                     self.assertIsNone(config.read_plugin_settings_strict(cfg))
                     self.assertIsNone(config.read_plugin_settings_strict())
-                    self.assertIsNone(config.resolve_default_max_fix_rounds())
+                    self.assertIsNone(config.resolve_default_max_retries())
                     for entry in self._both(home):
-                        self.assertIsNone(entry["max_fix_rounds"])
+                        self.assertIsNone(entry["max_retries"])
                     self.assertEqual(cfg.read_text(encoding="utf-8"), raw)
 
     def test_yaml_constructor_failures_keep_permissive_settings_consumers(self):
@@ -1355,11 +1355,11 @@ class TestWorkstreamEnrichmentFailClosed(unittest.TestCase):
             cfg = home / "config.yaml"
             cfg.unlink(missing_ok=True)
             for entry in self._both(home):
-                self.assertEqual(entry["max_fix_rounds"], 3)
+                self.assertEqual(entry["max_retries"], 3)
             self.assertFalse(cfg.exists())
             _write_registry(home, None, {"other": 1})       # valid mapping, key omitted -> default
             for entry in self._both(home):
-                self.assertEqual(entry["max_fix_rounds"], 3)
+                self.assertEqual(entry["max_retries"], 3)
 
     def test_explicit_null_repo_override_fails_closed(self):
         with isolated_hermes_home() as home:
@@ -1367,10 +1367,10 @@ class TestWorkstreamEnrichmentFailClosed(unittest.TestCase):
             _write_registry(home, {"acme-api": {"repo": "acme/api", "max_fix_rounds": None}},
                             {"default_max_fix_rounds": 4})
             for entry in self._both(home):
-                self.assertIsNone(entry["max_fix_rounds"])
+                self.assertIsNone(entry["max_retries"])
             _write_registry(home, {"acme-api": {"repo": "acme/api"}}, None)
             for entry in self._both(home):
-                self.assertEqual(entry["max_fix_rounds"], 4)
+                self.assertEqual(entry["max_retries"], 4)
 
 
 def _write_harness(repo: Path, manifest: object, *, raw: str | None = None) -> None:
@@ -1775,21 +1775,21 @@ class TestLocalBranchVerificationStatus(unittest.TestCase):
             pending = status(db, repo="acme/svc", branch="feat/x", head_sha=_SHA)
             self.assertEqual((pending["verified"], pending["mode"], pending["consensus"]), (False, "standard", "pending"))
             self.assertEqual(len(pending["lanes"]), 2)
-            _cp_complete(pair["verify_diff_task_id"], "pass")
-            _cp_complete(pair["verify_blackbox_task_id"], None)
+            _cp_complete(pair["verify_code_task_id"], "pass")
+            _cp_complete(pair["verify_behavior_task_id"], None)
             self.assertFalse(status(db, repo="acme/svc", branch="feat/x", head_sha=_SHA)["verified"],
                              "a done card without an explicit verdict never counts as a pass")
             again = spawn_verification_pair("acme/svc", "ws-loc", branch="feat/x", head_sha=_SHA)
-            _cp_complete(again["verify_diff_task_id"], "pass")
-            _cp_complete(again["verify_blackbox_task_id"], "pass")
+            _cp_complete(again["verify_code_task_id"], "pass")
+            _cp_complete(again["verify_behavior_task_id"], "pass")
             self.assertFalse(status(db, repo="acme/svc", branch="feat/x", head_sha=_SHA)["verified"])
 
         with isolated_hermes_home() as home:
             db = home / "kanban.db"
             _cp_register(home)
             pair = spawn_verification_pair("acme/svc", "ws-loc", branch="feat/x", head_sha=_SHA)
-            _cp_complete(pair["verify_diff_task_id"], "pass")
-            _cp_complete(pair["verify_blackbox_task_id"], "pass")
+            _cp_complete(pair["verify_code_task_id"], "pass")
+            _cp_complete(pair["verify_behavior_task_id"], "pass")
             ok = status(db, repo="acme/svc", branch="feat/x", head_sha=_SHA.upper())
             self.assertEqual((ok["verified"], ok["mode"], ok["consensus"], ok["base_branch"]),
                              (True, "standard", "pass", "main"))
@@ -1800,7 +1800,7 @@ class TestLocalBranchVerificationStatus(unittest.TestCase):
                     args = {"repo": "acme/svc", "branch": "feat/x", "head_sha": _SHA, **kwargs}
                     self.assertFalse(status(db, **args)["verified"])
             reject = spawn_verification_pair("acme/svc", "ws-loc", branch="feat/x", head_sha=_SHA)
-            _cp_complete(reject["verify_blackbox_task_id"], "reject", findings=["boom"])
+            _cp_complete(reject["verify_behavior_task_id"], "reject", findings=["boom"])
             rej = status(db, repo="acme/svc", branch="feat/x", head_sha=_SHA)
             self.assertEqual((rej["verified"], rej["consensus"]), (False, "reject"))
 
@@ -1816,21 +1816,21 @@ class TestLocalBranchVerificationStatus(unittest.TestCase):
                                           panel_models=TWO_VENDORS)
             lanes = loc["panel"]["lanes"]
             for lane in lanes[:1]:
-                _cp_complete(lane["verify_diff_task_id"], "pass")
-                _cp_complete(lane["verify_blackbox_task_id"], "pass")
+                _cp_complete(lane["verify_code_task_id"], "pass")
+                _cp_complete(lane["verify_behavior_task_id"], "pass")
             partial = status(db, repo="acme/svc", branch="feat/p", head_sha=_SHA)
             self.assertEqual((partial["verified"], partial["mode"], partial["consensus"]), (False, "panel", "pending"))
             self.assertEqual(partial["panel_id"], loc["panel"]["panel_id"])
             for lane in lanes[1:]:
-                _cp_complete(lane["verify_diff_task_id"], "pass")
-                _cp_complete(lane["verify_blackbox_task_id"], "pass")
+                _cp_complete(lane["verify_code_task_id"], "pass")
+                _cp_complete(lane["verify_behavior_task_id"], "pass")
             ok = status(db, repo="acme/svc", branch="feat/p", head_sha=_SHA)
             self.assertEqual((ok["verified"], ok["consensus"], len(ok["lanes"])), (True, "pass", 4))
             # Archiving a spawned lane shrinks the panel: the recorded roster makes it fail closed.
             from hermes_cli.kanban_db_connect import connect_closing
 
             with connect_closing(db_path=db) as conn:
-                conn.execute("UPDATE tasks SET status = 'archived' WHERE id = ?", (lanes[1]["verify_diff_task_id"],))
+                conn.execute("UPDATE tasks SET status = 'archived' WHERE id = ?", (lanes[1]["verify_code_task_id"],))
                 conn.commit()
             shrunk = status(db, repo="acme/svc", branch="feat/p", head_sha=_SHA)
             self.assertEqual((shrunk["verified"], shrunk["consensus"]), (False, "inconclusive"))
@@ -1843,8 +1843,8 @@ class TestPublishPrApi(unittest.TestCase):
         from factonio.orchestrator import spawn_verification_pair
 
         pair = spawn_verification_pair("acme/svc", "ws-pub", branch="feat/x", head_sha=sha)
-        _cp_complete(pair["verify_diff_task_id"], "pass")
-        _cp_complete(pair["verify_blackbox_task_id"], "pass")
+        _cp_complete(pair["verify_code_task_id"], "pass")
+        _cp_complete(pair["verify_behavior_task_id"], "pass")
 
     def test_strict_validation_and_unregistered(self):
         from unittest import mock
@@ -2257,8 +2257,8 @@ class TestPanelAndArenaEvaluateApi(unittest.TestCase):
             self.assertEqual(client.post(url, json={"pr_number": 9}).status_code, 404)
             res = spawn_verification_pair("acme/svc", "ws-pan", 9, rigor="high", panel_models=TWO_VENDORS)
             for lane in res["panel"]["lanes"]:
-                _cp_complete(lane["verify_diff_task_id"], "pass", findings=["see holdout/s.md"])
-                _cp_complete(lane["verify_blackbox_task_id"], "pass")
+                _cp_complete(lane["verify_code_task_id"], "pass", findings=["see holdout/s.md"])
+                _cp_complete(lane["verify_behavior_task_id"], "pass")
             r = client.post(url, json={"tenant": "ws-pan", "pr_number": 9})
             self.assertEqual(r.status_code, 200, r.text)
             self.assertEqual((r.json()["consensus"], r.json()["merge_allowed"]), ("pass", True))
@@ -3045,7 +3045,7 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
                 {"id": "t_5", "body": "legacy\n", "runs": [_pr_meta(9)]},
             ], now)
             ws = metrics.thread_cards(db, tenant="ws-u")["workstreams"]["ws-u"]
-            self.assertEqual((ws["max_fix_rounds"], ws["max_retries"]), (2, 2))
+            self.assertEqual((ws["max_retries"], "max_fix_rounds" in ws), (2, False))
             self.assertEqual(set(ws["units"]), {"auth", "billing"})
             self.assertEqual(ws["units"]["auth"], {
                 "card_ids": ["t_1", "t_2"], "card_count": 2, "run_count": 3, "executions": 3, "retries": 2,
@@ -3150,7 +3150,7 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
                     self.assertEqual(body["cards"][0]["id"], "t_3")
                     self.assertIsNone(body["cards"][0]["pr"])
                     ws = body["workstreams"]["ws-retry"]
-                    self.assertEqual((ws["max_retries"], ws["max_fix_rounds"]), (2, 2))
+                    self.assertEqual((ws["max_retries"], "max_fix_rounds" in ws), (2, False))
                     auth = ws["units"]["auth"]
                     self.assertEqual((auth["executions"], auth["retries"]), (4, 3))
                     self.assertEqual((auth["max_retries"], auth["retries_remaining"], auth["budget_exhausted"]),
@@ -3177,7 +3177,7 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
             self.assertEqual(local["local_target"]["repo"], "acme/api")
             ws = pages[1]["workstreams"]["zz-local"]
             self.assertEqual(ws, pages[100]["workstreams"]["zz-local"])
-            self.assertEqual((ws["max_fix_rounds"], ws["max_retries"], ws["units"]["auth"]["max_retries"]), (7, 7, 7))
+            self.assertEqual((ws["max_retries"], "max_fix_rounds" in ws, ws["units"]["auth"]["max_retries"]), (7, False, 7))
             self.assertEqual(db.read_bytes(), before)
 
     def test_snapshot_rows_keep_both_card_targets(self):
@@ -3279,7 +3279,7 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
                     (home / "config.yaml").unlink(missing_ok=True)
                     _write_registry(home, {"acme-api": {"repo": "acme/api", **overrides}}, settings)
                     ws = metrics.thread_cards(db, tenant="ws-u")["workstreams"]["ws-u"]
-                    self.assertEqual((ws["max_fix_rounds"], ws["max_retries"]), (expected, expected))
+                    self.assertEqual((ws["max_retries"], "max_fix_rounds" in ws), (expected, False))
                     unit = ws["units"]["auth"]
                     self.assertEqual(unit["max_retries"], expected)
                     if expected is None:
@@ -3295,8 +3295,8 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
             (home / "config.yaml").write_text("plugins: [unclosed\n", encoding="utf-8")
             _seed_unit_cards(db, [{"id": "t_1", "unit": "auth", "runs": [_pr_meta(7)]}], now)
             ws = metrics.thread_cards(db, tenant="ws-u")["workstreams"]["ws-u"]
-            self.assertEqual((ws["max_fix_rounds"], ws["max_retries"], ws["units"]["auth"]["max_retries"]),
-                             (None, None, None))
+            self.assertEqual((ws["max_retries"], "max_fix_rounds" in ws, ws["units"]["auth"]["max_retries"]),
+                             (None, False, None))
             self.assertEqual((home / "config.yaml").read_text(encoding="utf-8"), "plugins: [unclosed\n")
 
 
@@ -3317,7 +3317,7 @@ class TestReworkUnits(unittest.TestCase):
             ], now)
             rework = metrics.compute_metrics(db, range_key="all", now=now)["rework"]
             self.assertEqual(rework, {
-                "avg_runs_per_implement_card": round(5 / 4, 2),
+                "avg_runs_per_build_card": round(5 / 4, 2),
                 "cards_with_rework": 1,
                 "first_pass_rate": round(2 / 3, 3),
                 "units_total": 3,
@@ -3339,7 +3339,7 @@ class TestReworkUnits(unittest.TestCase):
                 {"id": "t_3", "body": "x\n"},
             ], now)
             rework = metrics.compute_metrics(db, range_key="all", now=now)["rework"]
-            self.assertEqual((rework["avg_runs_per_implement_card"], rework["cards_with_rework"],
+            self.assertEqual((rework["avg_runs_per_build_card"], rework["cards_with_rework"],
                               rework["first_pass_rate"]), (1.5, 1, 0.5))
             self.assertEqual((rework["units_total"], rework["total_retries"]), (2, 1))
 
@@ -3350,7 +3350,7 @@ class TestReworkUnits(unittest.TestCase):
         cases = [
             ([{"id": "t_q1", "unit": "auth", "status": "ready"}, {"id": "t_q2", "unit": "auth", "status": "ready"}],
              {"units_total": 1, "units_with_retries": 1, "total_retries": 1, "cards_with_rework": 1,
-              "avg_executions_per_unit": 2, "avg_runs_per_implement_card": None}),
+              "avg_executions_per_unit": 2, "avg_runs_per_build_card": None}),
             ([{"id": "t_q1", "unit": "auth", "status": "ready"}],
              {"units_total": 0, "units_with_retries": 0, "total_retries": 0, "cards_with_rework": 0,
               "avg_executions_per_unit": None}),
@@ -3372,7 +3372,7 @@ class TestReworkUnits(unittest.TestCase):
         with isolated_hermes_home() as home:
             rework = metrics.compute_metrics(home / "kanban.db", range_key="all")["rework"]
             self.assertEqual(rework, {
-                "avg_runs_per_implement_card": None, "cards_with_rework": 0, "first_pass_rate": None,
+                "avg_runs_per_build_card": None, "cards_with_rework": 0, "first_pass_rate": None,
                 "units_total": 0, "units_with_retries": 0, "total_retries": 0,
                 "avg_retries_per_unit": None, "avg_executions_per_unit": None,
             })
@@ -3440,38 +3440,37 @@ class TestDashboardRetryLimitsAndBuildPhase(unittest.TestCase):
         with isolated_hermes_home() as home:
             body = self._repos(home, repos, {"default_max_retries": 5, "default_max_fix_rounds": 4})
             self.assertEqual(set(body["defaults"]), {
-                "merge_policy", "merge_method", "publish_policy", "max_fix_rounds", "design_provider", "design_approval",
+                "merge_policy", "merge_method", "publish_policy", "max_retries", "design_provider", "design_approval",
                 "default_rigor", "overlap_rebase_policy", "gate_verify_on_ci",
             })
-            self.assertEqual(body["defaults"]["max_fix_rounds"], 5)
-            got = {r["slug"]: r["max_fix_rounds"] for r in body["repos"]}
+            self.assertEqual(body["defaults"]["max_retries"], 5)
+            got = {r["slug"]: r["max_retries"] for r in body["repos"]}
             self.assertEqual(got, {"a": 7, "b": 2, "c": 5, "d": None})
 
     def test_invalid_and_corrupt_defaults_fail_closed(self):
         with isolated_hermes_home() as home:
             body = self._repos(home, {"c": {"repo": "acme/c"}}, {"default_max_retries": None})
-            self.assertEqual((body["defaults"]["max_fix_rounds"], body["repos"][0]["max_fix_rounds"]), (None, None))
+            self.assertEqual((body["defaults"]["max_retries"], body["repos"][0]["max_retries"]), (None, None))
         with isolated_hermes_home() as home:
             body = self._repos(home, {"c": {"repo": "acme/c"}}, None)
-            self.assertEqual((body["defaults"]["max_fix_rounds"], body["repos"][0]["max_fix_rounds"]), (3, 3))
+            self.assertEqual((body["defaults"]["max_retries"], body["repos"][0]["max_retries"]), (3, 3))
             self.assertFalse((home / "config.yaml").exists())
 
-    def test_trail_decision_accepts_build_alias(self):
+    def test_trail_decision_accepts_only_canonical_build(self):
         from factonio import trail
 
         url = "/api/plugins/factonio/trail/decisions"
         ok = {"decision": "approve_build", "why": "Looks right", "confirmed": True}
         with isolated_hermes_home():
             client = _api()
-            for bad in ("BUILD", "Build", "bogus", "verify-code", " build"):
+            for bad in ("BUILD", "Build", "bogus", "verify-code", " build", "implement"):
                 with self.subTest(phase=bad):
                     self.assertEqual(client.post(url, json={**ok, "phase": bad}).status_code, 422)
             self.assertFalse(trail.trail_db_path().exists())
             res = client.post(url, json={**ok, "phase": "build"})
             self.assertEqual(res.status_code, 201, res.text)
-            self.assertEqual(res.json()["decision"]["phase"], "implement")
-            res = client.post(url, json={**ok, "phase": "implement"})
-            self.assertEqual(res.json()["decision"]["phase"], "implement")
+            self.assertEqual(res.json()["decision"]["phase"], "build")
+            trail.log_decision("approve_build", phase="implement", why="historical row")
             rows = trail.query_decisions(phase="build")
             self.assertEqual(len(rows), 2)
 
@@ -3495,17 +3494,17 @@ class TestRegistryRetryAliases(unittest.TestCase):
     def test_settings_default_max_retries_on_add(self):
         with isolated_hermes_home() as home:
             _write_registry(home, None, {"default_max_retries": 6, "default_max_fix_rounds": 2})
-            self.assertEqual(self._add(home)["max_fix_rounds"], 6)
+            self.assertEqual(self._add(home)["max_retries"], 6)
         with isolated_hermes_home() as home:
             _write_registry(home, None, {"default_max_fix_rounds": 2})
-            self.assertEqual(self._add(home)["max_fix_rounds"], 2)
+            self.assertEqual(self._add(home)["max_retries"], 2)
 
     def _effective(self, home: Path) -> tuple[int, int]:
-        """(resolver limit, ``GET /repos`` ``max_fix_rounds``) for the seeded repo."""
+        """(resolver limit, ``GET /repos`` ``max_retries``) for the seeded repo."""
         from factonio import config
 
         body = _api().get("/api/plugins/factonio/repos").json()
-        served = {r["slug"]: r["max_fix_rounds"] for r in body["repos"]}["acme-sample"]
+        served = {r["slug"]: r["max_retries"] for r in body["repos"]}["acme-sample"]
         return config.resolve_repo_max_retries(config.get_repo("acme/sample")), served
 
     def _stored(self, home: Path) -> dict:
@@ -3515,14 +3514,14 @@ class TestRegistryRetryAliases(unittest.TestCase):
         with isolated_hermes_home() as home:
             self._seed_existing(home, {"max_retries": 4, "max_fix_rounds": 2})
             entry = self._add(home)
-            self.assertEqual((entry["max_fix_rounds"], entry["max_retries"]), (4, 4))
+            self.assertEqual((entry["max_retries"], "max_fix_rounds" in entry), (4, False))
             self.assertEqual(self._effective(home), (4, 4))
-            entry = self._add(home, max_fix_rounds=5)
-            self.assertEqual(entry["max_fix_rounds"], 5)
-            self.assertNotIn("max_retries", self._stored(home))
+            entry = self._add(home, max_retries=5)
+            self.assertEqual(entry["max_retries"], 5)
+            self.assertNotIn("max_fix_rounds", self._stored(home))
             self.assertEqual(self._effective(home), (5, 5))
 
-    def test_update_explicit_limit_clears_stale_max_retries(self):
+    def test_update_rewrites_stale_max_fix_rounds(self):
         from factonio.repos import update_repo
 
         with isolated_hermes_home() as home:
@@ -3534,11 +3533,11 @@ class TestRegistryRetryAliases(unittest.TestCase):
                 with self.subTest(bad=bad):
                     before = self._store(home)
                     with self.assertRaises(ValueError):
-                        update_repo("acme-sample", max_fix_rounds=bad)
+                        update_repo("acme-sample", max_retries=bad)
                     self.assertEqual(self._store(home), before)
-            update_repo("acme-sample", max_fix_rounds=6)
-            self.assertEqual(self._stored(home)["max_fix_rounds"], 6)
-            self.assertNotIn("max_retries", self._stored(home))
+            update_repo("acme-sample", max_retries=6)
+            self.assertEqual(self._stored(home)["max_retries"], 6)
+            self.assertNotIn("max_fix_rounds", self._stored(home))
             self.assertEqual(self._effective(home), (6, 6))
 
     def test_invalid_explicit_add_keeps_max_retries(self):
@@ -3548,7 +3547,7 @@ class TestRegistryRetryAliases(unittest.TestCase):
                 with self.subTest(bad=bad):
                     before = self._store(home)
                     with self.assertRaises(ValueError):
-                        self._add(home, max_fix_rounds=bad)
+                        self._add(home, max_retries=bad)
                     self.assertEqual(self._store(home), before)
 
     def test_patch_explicit_limit_takes_effect(self):
@@ -3559,18 +3558,18 @@ class TestRegistryRetryAliases(unittest.TestCase):
             client = _api()
             url = "/api/plugins/factonio/repos/acme-sample"
             before = self._store(home)
-            res = client.patch(url, json={"confirmed": True, "max_fix_rounds": 0})
+            res = client.patch(url, json={"confirmed": True, "max_fix_rounds": 8})
             self.assertEqual(res.status_code, 422, res.text)
             self.assertEqual(self._store(home), before)
             res = client.patch(url, json={"confirmed": True, "merge_policy": "ask"})
-            self.assertEqual((res.status_code, res.json()["repo"]["max_fix_rounds"]), (200, 4))
+            self.assertEqual((res.status_code, res.json()["repo"]["max_retries"]), (200, 4))
             self.assertEqual(self._stored(home)["max_retries"], 4)
-            res = client.patch(url, json={"confirmed": True, "max_fix_rounds": 8})
-            self.assertEqual((res.status_code, res.json()["repo"]["max_fix_rounds"]), (200, 8), res.text)
-            served = {r["slug"]: r["max_fix_rounds"] for r in client.get("/api/plugins/factonio/repos").json()["repos"]}
+            res = client.patch(url, json={"confirmed": True, "max_retries": 8})
+            self.assertEqual((res.status_code, res.json()["repo"]["max_retries"]), (200, 8), res.text)
+            served = {r["slug"]: r["max_retries"] for r in client.get("/api/plugins/factonio/repos").json()["repos"]}
             self.assertEqual(served["acme-sample"], 8)
             self.assertEqual(config.resolve_repo_max_retries(config.get_repo("acme/sample")), 8)
-            self.assertNotIn("max_retries", self._stored(home))
+            self.assertNotIn("max_fix_rounds", self._stored(home))
 
     def test_invalid_aliases_fail_closed_without_writes(self):
         for existing, settings in (
@@ -3594,10 +3593,10 @@ class TestRegistryRetryAliases(unittest.TestCase):
             self._seed_existing(home, {})
             (home / "config.yaml").write_text("plugins: [unclosed\n", encoding="utf-8")
             before = self._store(home)
-            with self.assertRaisesRegex(ValueError, "pass max_fix_rounds explicitly"):
+            with self.assertRaisesRegex(ValueError, "pass max_retries explicitly"):
                 self._add(home)
             self.assertEqual(self._store(home), before)
-            self.assertEqual(self._add(home, max_fix_rounds=2)["max_fix_rounds"], 2)
+            self.assertEqual(self._add(home, max_retries=2)["max_retries"], 2)
             self.assertEqual((home / "config.yaml").read_text(encoding="utf-8"), "plugins: [unclosed\n")
 
     def test_refresh_reapplies_existing_max_retries(self):
@@ -3606,12 +3605,12 @@ class TestRegistryRetryAliases(unittest.TestCase):
         options = ("auto", "auto", 3)
         refresh = registry._refresh_inherited_options
         kw = {"merge_policy": None, "publish_policy": registry._UNSET}
-        self.assertEqual(refresh({"max_retries": 5, "max_fix_rounds": 2}, options, max_fix_rounds=registry._UNSET, **kw)[2], 5)
-        self.assertEqual(refresh({"max_fix_rounds": 2}, options, max_fix_rounds=registry._UNSET, **kw)[2], 2)
-        self.assertEqual(refresh({}, options, max_fix_rounds=registry._UNSET, **kw)[2], 3)
-        self.assertEqual(refresh({"max_retries": 5}, ("auto", "auto", 9), max_fix_rounds=9, **kw)[2], 9)
+        self.assertEqual(refresh({"max_retries": 5, "max_fix_rounds": 2}, options, max_retries=registry._UNSET, **kw)[2], 5)
+        self.assertEqual(refresh({"max_fix_rounds": 2}, options, max_retries=registry._UNSET, **kw)[2], 2)
+        self.assertEqual(refresh({}, options, max_retries=registry._UNSET, **kw)[2], 3)
+        self.assertEqual(refresh({"max_retries": 5}, ("auto", "auto", 9), max_retries=9, **kw)[2], 9)
         with self.assertRaises(ValueError):
-            refresh({"max_retries": -1}, options, max_fix_rounds=registry._UNSET, **kw)
+            refresh({"max_retries": -1}, options, max_retries=registry._UNSET, **kw)
 
 
 if __name__ == "__main__":

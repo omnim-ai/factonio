@@ -241,7 +241,7 @@ class TestBarrierAudit(unittest.TestCase):
     def test_phase_aliases_and_unknown_phase(self):
         from factonio.eval_skills import audit_barrier_leaks
 
-        self.assertEqual(audit_barrier_leaks("", phase="verify:blackbox")["phase"], "verify-blackbox")
+        self.assertEqual(audit_barrier_leaks("", phase="verify:blackbox")["phase"], "verify-behavior")
         self.assertEqual(audit_barrier_leaks("$ cat holdout/x", phase="define")["findings"], [])
         with self.assertRaises(ValueError):
             audit_barrier_leaks("", phase="nope")
@@ -280,7 +280,7 @@ class TestBloatAndRubric(unittest.TestCase):
         from factonio.eval_skills import score_rubric_compliance
 
         good = score_rubric_compliance(GOOD_IMPLEMENT, phase="implement")
-        self.assertEqual(good["phase"], "implement")
+        self.assertEqual(good["phase"], "build")
         self.assertEqual(good["score"], 1.0, good["failed"])
         leaky = score_rubric_compliance(LEAKY_IMPLEMENT, phase="implement")
         self.assertIn("no_barrier_leak", leaky["failed"])
@@ -1924,7 +1924,7 @@ class TestSkillContractRubric(unittest.TestCase):
     def test_phases_without_contract_and_invalid_inputs(self):
         from factonio.eval_skills import score_skill_contract
 
-        for phase in ("define", "design", "implement", "verify-formal"):
+        for phase in ("define", "design", "build", "verify-formal"):
             self.assertEqual(score_skill_contract(phase, ""),
                              {"skill": phase, "ok": True, "passed": [], "failed": [], "checks": []})
         with self.assertRaises(ValueError):

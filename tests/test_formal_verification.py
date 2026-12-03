@@ -1044,8 +1044,8 @@ class TestSpawnVerificationFastPath(unittest.TestCase):
             _register(home)
         kwargs.setdefault("pr_gate_fn", lambda repo, pr, **kw: {"ok": True, "head_sha": SHA, "base_branch": "main"})
         res = spawn_verification_pair("acme/svc", "t-fast", pr, head_sha=SHA, **kwargs)
-        bb_id = res["verify_blackbox_task_id"]
-        return res, _get_task(res["verify_diff_task_id"]), _get_task(bb_id) if bb_id else None
+        bb_id = res["verify_behavior_task_id"]
+        return res, _get_task(res["verify_code_task_id"]), _get_task(bb_id) if bb_id else None
 
     def test_default_is_byte_identical_full_verification(self):
         with isolated_hermes_home() as home:
