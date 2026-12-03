@@ -37,7 +37,8 @@ export interface CardRowProps {
   wsCards: Card[]
   open: boolean
   onToggle: () => void
-  trail: ReturnType<typeof sidebarTrail>
+  /** The card's decisions source; null when no workstream-scoped trail exists (the drawer omits Decisions). */
+  trail: ReturnType<typeof sidebarTrail> | null
   panel: ReturnType<typeof computeWorkstreamPanels>[number] | null
   mode: ReturnType<typeof workstreamMode>
   arena: ReturnType<typeof computeWorkstreamArenas>[number] | null

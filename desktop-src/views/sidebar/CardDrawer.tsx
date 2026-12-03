@@ -160,7 +160,7 @@ function rawRows(raw: RawDiagnostics) {
   </dd>]
 }
 
-export function CardDrawer({ ctx, card: c, id, trail, panel, mode, arena, publish, onReport, cardAnchorMs = null }: { ctx: PluginContext; card: Card; id: string; trail: ReturnType<typeof sidebarTrail>; panel: DrawerPanel | null; mode: DrawerMode | null; arena: DrawerArena | null; publish: DrawerPublish | null; onReport: (() => void) | null; cardAnchorMs?: number | null }) {
+export function CardDrawer({ ctx, card: c, id, trail, panel, mode, arena, publish, onReport, cardAnchorMs = null }: { ctx: PluginContext; card: Card; id: string; trail: ReturnType<typeof sidebarTrail> | null; panel: DrawerPanel | null; mode: DrawerMode | null; arena: DrawerArena | null; publish: DrawerPublish | null; onReport: (() => void) | null; cardAnchorMs?: number | null }) {
   const running = isCardRunning(c)
   const rework = stageOfPhase(c.phase) === 'build' && Number(c.runs) > 1
   const raw = rawDiagnostics(c)
@@ -196,7 +196,7 @@ export function CardDrawer({ ctx, card: c, id, trail, panel, mode, arena, publis
           {'Copy'}
         </button>
       ]),
-      ...CardDecisions({ card: c, trail }),
+      ...(trail ? CardDecisions({ card: c, trail }) : []),
       ...(c.summary && !raw.failure ? row('summary', 'Worker summary', cardText(c.summary), { full: true, className: 'fc-sb-full fc-sb-summary' }) : []),
       ...rawRows(raw)
     ]}

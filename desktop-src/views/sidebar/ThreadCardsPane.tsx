@@ -9,6 +9,7 @@ import { NO_LIVE_DETAIL, hasLiveChecks, liveDetailActive } from '../../pure/chec
 import type { LiveDetail } from '../../pure/checkTimers'
 import { CARDS_POLL_MS, LIVE_CHECKS_POLL_MS, LIVE_TICK_MS, TRAIL_LIMIT } from '../../pure/constants'
 import { groupBy } from '../../pure/formatters'
+import { shouldPollLegacySidebarTrail } from '../../pure/sidebarTrail'
 import { SIDEBAR_FILTERS, filterWorkstreamSummaries, hotAttention, isWorkstreamsSummaryPayload, shouldFallbackToCards, sidebarCards, sidebarWorkstreamsRequest, summaryFilterCounts, summaryHasLiveChecks, workstreamFilterCounts } from '../../pure/sidebar'
 import type { SidebarWorkstreamsRequest } from '../../pure/sidebar'
 import { groupWorkstreams, statusCounts } from '../../pure/workstreams'
@@ -186,15 +187,16 @@ export function ThreadCardsPane({ ctx, visible = true }: { ctx: PluginContext; v
     enabled: req.enabled,
     refetchInterval: req.enabled ? poll : false
   })
+  const { data, summary, scoped, isError, loading } = paneCards(req.enabled, query)
+  // Summary mode reads each expanded workstream's governing_trail instead of polling the global trail.
+  const legacyTrail = shouldPollLegacySidebarTrail(req.enabled, summary, data)
   const trailQuery = useQuery({
     queryKey: TRAIL_QUERY_KEY,
-    queryFn: () => (req.enabled ? ctx.rest<TrailPayload>(`/trail?limit=${TRAIL_LIMIT}`) : Promise.resolve<TrailPayload>({ decisions: [] })),
-    enabled: req.enabled,
-    refetchInterval: req.enabled ? poll : false
+    queryFn: () => (legacyTrail ? ctx.rest<TrailPayload>(`/trail?limit=${TRAIL_LIMIT}`) : Promise.resolve<TrailPayload>({ decisions: [] })),
+    enabled: legacyTrail,
+    refetchInterval: legacyTrail ? poll : false
   })
   const trail = sidebarTrail(trailQuery, useQueryClient())
-
-  const { data, summary, scoped, isError, loading } = paneCards(req.enabled, query)
   // Derived from the latest payload: switches the poll / clock on the next render (React's
   // "adjust state while rendering" pattern, guarded so it settles in one pass).
   const isLive = !!visible && paneHasLiveChecks(summary, data)

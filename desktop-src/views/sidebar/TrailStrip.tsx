@@ -103,6 +103,12 @@ function trailBadFlag(bad: readonly TrailDecision[]) {
     : null
 }
 
+function openTrailButton(tenant: string | null | undefined) {
+  return <button type="button" data-action="open-trail" onClick={() => host.navigate(`${ROUTE_PATH}?tenant=${encodeURIComponent(tenant || '')}`)}>
+    {'Open in Decision Trail ›'}
+  </button>
+}
+
 function trailStripList(ds: readonly TrailDecision[], tenant: string | null | undefined, listId: string) {
   const cap = 5
   return <ul key="list" className="fc-sb-trail-list" id={listId} aria-label="Decisions for this workstream, newest first">
@@ -110,20 +116,57 @@ function trailStripList(ds: readonly TrailDecision[], tenant: string | null | un
         ...ds.slice(0, cap).map(d => <TrailItem key={d.id} d={d} />),
         <li key="more" className="fc-sb-trail-more">
           <span>{ds.length > cap ? `+${ds.length - cap} older` : 'Full ledger'}</span>
-          <button type="button" data-action="open-trail" onClick={() => host.navigate(`${ROUTE_PATH}?tenant=${encodeURIComponent(tenant || '')}`)}>
-            {'Open in Decision Trail ›'}
-          </button>
+          {openTrailButton(tenant)}
         </li>
       ]}
   </ul>
 }
 
-export function TrailStrip({ tenant, trail, open, onToggle }: { tenant: string | null | undefined; trail: SidebarTrail | null | undefined; open: boolean; onToggle: () => void }) {
+const trailListId = (tenant: string | null | undefined) => `fc-sb-trail-${domSafe(tenant || '__ungrouped')}`
+
+// The lazy strip's open body before rows are listed: loading, error with Retry, or empty.
+function lazyTrailBody(trail: SidebarTrail, tenant: string | null | undefined, listId: string) {
+  if (trail.status === 'loading') return <p key="body" className="fc-sb-trail-none" id={listId} role="status" aria-busy="true">{'Loading decisions…'}</p>
+  if (trail.status === 'error') {
+    return <div key="body" className="fc-sb-trail-more" id={listId} role="status">
+      <span className="fc-sb-tone-attention"><Icon name="attention" /></span>
+      <span style={{ flex: 1, minWidth: 0 }}>{'Decisions unavailable'}</span>
+      <button type="button" data-action="retry-trail" title="Retry loading decisions" onClick={() => { trail.retry() }}>{'Retry'}</button>
+    </div>
+  }
+  return <div key="body" className="fc-sb-trail-more" id={listId}>
+    <span>{'No decisions recorded'}</span>
+    {openTrailButton(tenant)}
+  </div>
+}
+
+// Summary mode: a closed strip is a plain "Decisions" toggle that fetches nothing; opening it loads
+// the workstream's trail and shows loading, error + Retry, empty, or the populated strip.
+function LazyTrailStrip({ tenant, trail, open, onToggle }: { tenant: string | null | undefined; trail: SidebarTrail; open: boolean; onToggle: () => void }) {
+  const ds = trail.status === 'ready' ? trail.byTenant.get(tenant || '') || [] : []
+  if (open && ds.length) return populatedTrailStrip(ds, tenant, open, onToggle)
+  const listId = trailListId(tenant)
+  return <div className="fc-sb-trail" data-tenant={tenant || ''}>
+    <button key="toggle" type="button" className="fc-sb-trail-toggle" data-action="toggle-trail" aria-expanded={ariaBool(open)} aria-controls={open ? listId : undefined} onClick={onToggle}>
+      <Icon name="chev" className="fc-sb-chev" />
+      <Icon name="trail" />
+      <span>{'Decisions'}</span>
+    </button>
+    {open ? lazyTrailBody(trail, tenant, listId) : null}
+  </div>
+}
+
+export function TrailStrip({ tenant, trail, open, onToggle, lazy = false }: { tenant: string | null | undefined; trail: SidebarTrail | null | undefined; open: boolean; onToggle: () => void; lazy?: boolean }) {
   if (!trail) return null
+  if (lazy) return <LazyTrailStrip tenant={tenant} trail={trail} open={open} onToggle={onToggle} />
   if (trail.status !== 'ready') return trailStripPlaceholder(trail)
   const ds = trail.byTenant.get(tenant || '') || []
   if (!ds.length) return null
-  const listId = `fc-sb-trail-${domSafe(tenant || '__ungrouped')}`
+  return populatedTrailStrip(ds, tenant, open, onToggle)
+}
+
+function populatedTrailStrip(ds: readonly TrailDecision[], tenant: string | null | undefined, open: boolean, onToggle: () => void) {
+  const listId = trailListId(tenant)
   const bad = ds.filter(d => resultTone(d.result) === 'bad' && !d.is_superseded)
   const phases = trailPhaseSummary(ds)
   return <div className="fc-sb-trail" data-tenant={tenant || ''}>

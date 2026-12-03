@@ -5,7 +5,7 @@
 import { describe, expect, test } from 'bun:test'
 import type { UseQueryOptions } from '@hermes/plugin-sdk'
 import type { HostNode, Mounted, QueryResult } from './harness'
-import { byAttr, byCls, env, expandDisclosures, find, findAll, fire, get, makeStorage, mountPane, normText, tick, unitByKey } from './harness'
+import { byAttr, byCls, env, expandDisclosures, find, findAll, fire, get, makeStorage, mountPane, normText, openDrawer, revealCard, tick, unitByKey } from './harness'
 import { STYLES } from '../styles/styles'
 
 type Rec = Record<string, unknown>
@@ -229,7 +229,7 @@ describe('two-tier summary polling', () => {
     let gates: Rec[] = [GATES['verifying']!]
     const detail = (o: UseQueryOptions<unknown>) => (o.queryKey[2] === 'sess_demo' && o.queryKey[3] === T ? ok({ ...DETAIL, workstreams: { [T]: { kind: 'feature', merged_prs: [], mechanical_verifications: gates } } }) : LOADING_DETAIL())
     const intervals = () => env.queries.filter(q => q.enabled && ['workstreams', 'trail', 'tenant-cards'].includes(String(q.key[1]))).map(q => [q.key[1], q.interval])
-    const FAST = [['workstreams', 3000], ['trail', 3000], ['tenant-cards', 3000]]
+    const FAST = [['workstreams', 3000], ['tenant-cards', 3000]]
     const m = mountSummary(detail)
     m.render()
     let tree = m.render()
@@ -237,7 +237,7 @@ describe('two-tier summary polling', () => {
     fire(find(sec(tree, T), byAttr('data-action', 'toggle-ws')))
     m.render()
     tree = m.render()
-    expect(intervals()).toEqual([['workstreams', 15000], ['trail', 15000]])
+    expect(intervals()).toEqual([['workstreams', 15000]])
     fire(find(sec(tree, T), byAttr('data-action', 'toggle-ws')))
     m.render()
     m.render()
@@ -245,14 +245,14 @@ describe('two-tier summary polling', () => {
     gates = []
     m.render()
     m.render()
-    expect(intervals()).toEqual([['workstreams', 15000], ['trail', 15000], ['tenant-cards', 15000]])
+    expect(intervals()).toEqual([['workstreams', 15000], ['tenant-cards', 15000]])
     gates = [GATES['verifying']!]
     m.render()
     m.render()
     expect(intervals()).toEqual(FAST)
     env.focused = 'sess_other'
     m.render()
-    expect(intervals()).toEqual([['workstreams', 15000], ['trail', 15000], ['tenant-cards', 15000]])
+    expect(intervals()).toEqual([['workstreams', 15000], ['tenant-cards', 15000]])
   })
   test('archive stays single-flight with its confirmation when the expanded detail arrives mid-POST', async () => {
     let loaded = false
@@ -293,6 +293,80 @@ describe('two-tier summary polling', () => {
     expect(m.posts().map(r => r.path)).toEqual([`/workstreams/${DONE_T}/archive`])
     expect(find(tree, n => n.type === 'section' && n.props['data-tenant'] === DONE_T)).toBeNull()
     expect(m.client.invalidated).toEqual(['factonio/workstreams', 'factonio/cards', 'factonio/trail', 'factonio/status'])
+  })
+})
+
+// --- summary-mode Decision Trail: governing_trail drives the expanded workstream, the rest loads lazily ---
+
+describe('summary-mode governing trail and lazy workstream trail', () => {
+  const MERGE_150 = { id: 'd_m150', ts: '2099-01-01T00:00:00Z', workstream: T, decision: 'merge_pr', phase: 'merge', result: 'merged', evidence: { repo: 'acme/api', pr_number: 150 }, is_superseded: false }
+  const ROW = { id: 'd_note', ts: '2099-01-02T00:00:00Z', tenant: T, decision: 'note', phase: 'build', result: 'ok' }
+  const meta = (extra: Rec) => ({ [T]: { kind: 'feature', max_retries: 3, merged_prs: [], mechanical_verifications: [], ...extra } })
+  const detailWith = (extra: Rec) => ({ cards: unitCards(150, 'done', true), workstreams: meta(extra) })
+  // `wsTrail` answers the lazy workstream-scoped /trail query (undefined: still loading).
+  const mountTrails = (extra: Rec, wsTrail: () => QueryResult | undefined = () => undefined, globalTrail: Rec[] = []) => {
+    const m = mountSummary(o => (o.queryKey[3] === T ? ok(detailWith(extra)) : LOADING_DETAIL()))
+    env.queryData['trail'] = ok({ decisions: globalTrail })
+    env.queryData['workstream-trail'] = () => wsTrail() ?? LOADING_DETAIL()
+    return m
+  }
+  const unitBadge = (tree: unknown) => normText(get(unitByKey(tree, 'pr:acme/api#150'), byCls('fc-sb-badge')))
+  const wsTrailQueries = () => env.queries.filter(q => q.key[1] === 'workstream-trail' && q.key[2] === T).map(q => [q.key.join('/'), q.enabled, q.interval])
+  const trailStrip = (tree: unknown) => get(sec(tree, T), byCls('fc-sb-trail'), 'trail strip')
+  const toggleTrail = (m: Mounted, tree: unknown) => { fire(find(trailStrip(tree), byAttr('data-action', 'toggle-trail'))); return m.render() }
+
+  test('summary mode never polls the global /trail; settlement reads governing_trail, not the global trail', () => {
+    const m = mountTrails({ governing_trail: [MERGE_150] })
+    const tree = m.render()
+    expect(env.queries.filter(q => q.key[1] === 'trail').map(q => [q.enabled, q.interval])).toEqual([[false, false]])
+    expect([unitBadge(tree), wsTrailQueries()]).toEqual(['Merged', [[`factonio/workstream-trail/${T}/200`, false, false]]])
+    // A merge row only on the (unpolled) global trail settles nothing once governing_trail is present.
+    expect(unitBadge(mountTrails({ governing_trail: [] }, undefined, [{ ...MERGE_150, tenant: T }]).render())).not.toBe('Merged')
+  })
+  test('explicit null governing_trail fails closed without fetching the workstream trail', () => {
+    const tree = mountTrails({ governing_trail: null }, () => ok({ decisions: [MERGE_150] })).render()
+    expect([unitBadge(tree) === 'Merged', wsTrailQueries()]).toEqual([false, [[`factonio/workstream-trail/${T}/200`, false, false]]])
+  })
+  test('an older backend without governing_trail falls back to the workstream-scoped trail (legacy tenant rows too)', async () => {
+    const legacyRow = { ...MERGE_150, workstream: undefined, tenant: T }
+    const m = mountTrails({}, () => ok({ decisions: [legacyRow] }))
+    const tree = m.render()
+    expect([unitBadge(tree), wsTrailQueries()]).toEqual(['Merged', [[`factonio/workstream-trail/${T}/200`, true, 15000]]])
+    m.rests.length = 0
+    const q = env.queries.find(x => x.key[1] === 'workstream-trail')!
+    await q.fn({ queryKey: q.key, signal: new AbortController().signal })
+    expect(m.rests.map(r => r.path)).toEqual([`/trail?workstream=${T}&limit=200`])
+  })
+  test('a closed strip is a plain Decisions toggle; opening it loads, retries, and shows empty or populated', () => {
+    let answer: QueryResult | undefined
+    const m = mountTrails({ governing_trail: [] }, () => answer)
+    let tree = m.render()
+    const toggle = get(trailStrip(tree), byAttr('data-action', 'toggle-trail'))
+    expect([normText(trailStrip(tree)), toggle.props['aria-expanded'], wsTrailQueries()[0]?.[1]]).toEqual(['Decisions', 'false', false])
+    tree = toggleTrail(m, tree)
+    expect([normText(trailStrip(tree)), wsTrailQueries()]).toEqual(['Decisions Loading decisions…', [[`factonio/workstream-trail/${T}/200`, true, 15000]]])
+    answer = { data: undefined, isLoading: false, isError: true }
+    tree = m.render()
+    expect(normText(trailStrip(tree))).toBe('Decisions Decisions unavailable Retry')
+    fire(find(trailStrip(tree), byAttr('data-action', 'retry-trail')))
+    expect(m.client.invalidated).toEqual([`factonio/workstream-trail/${T}/200`])
+    answer = ok({ decisions: [] })
+    tree = m.render()
+    expect(normText(trailStrip(tree))).toBe('Decisions No decisions recorded Open in Decision Trail ›')
+    answer = ok({ decisions: [ROW, MERGE_150] })
+    tree = m.render()
+    expect(normText(get(trailStrip(tree), byAttr('data-action', 'toggle-trail')))).toStartWith('2 decisions')
+    expect(findAll(trailStrip(tree), byCls('fc-sb-trail-item')).map(h => h.node.props['data-id'])).toEqual(['d_note', 'd_m150'])
+    tree = toggleTrail(m, tree)
+    expect([normText(trailStrip(tree)), wsTrailQueries()[0]?.[1]]).toEqual(['Decisions', false])
+  })
+  test('opening a card drawer lazy-loads the workstream trail for its Decisions', () => {
+    const m = mountTrails({ governing_trail: [] }, () => ok({ decisions: [{ ...ROW, card_id: 'b150' }] }))
+    let tree = revealCard(m, m.render(), 'b150')
+    expect(wsTrailQueries()[0]?.[1]).toBe(false)
+    tree = openDrawer(m, tree, 'b150')
+    expect(wsTrailQueries()[0]?.[1]).toBe(true)
+    expect(findAll(get(sec(tree, T), byAttr('data-field', 'decisions')), byCls('fc-sb-trail-item')).map(h => h.node.props['data-id'])).toEqual(['d_note'])
   })
 })
 
