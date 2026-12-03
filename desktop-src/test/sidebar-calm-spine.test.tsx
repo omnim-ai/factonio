@@ -366,7 +366,12 @@ describe('collapsed Two-Line Signal Header', () => {
   })
 
   test('collapsed Row 2 reserves the progress width; only the breakdown and phase note shrink and ellipsize', () => {
-    const rule = (sel: string) => STYLES.match(new RegExp(`\\n${sel.replace(/[.-]/g, '\\$&')} \\{([^}]*)\\}`))?.[1] ?? ''
+    const rule = (sel: string) => {
+      const open = `\n${sel} {`
+      const start = STYLES.indexOf(open)
+      const end = start < 0 ? -1 : STYLES.indexOf('}', start + open.length)
+      return end < 0 ? '' : STYLES.slice(start + open.length, end)
+    }
     expect(rule('.fc-sb-ws-prog')).toContain('flex: none;')
     expect(rule('.fc-sb-ws-r2-right')).toContain('flex: 0 1 auto; min-width: 0; overflow: hidden;')
     expect(rule('.fc-sb-ws-breakdown')).toContain('flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis;')
