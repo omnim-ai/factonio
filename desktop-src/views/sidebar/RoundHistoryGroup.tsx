@@ -1,8 +1,10 @@
 import type { MouseEvent, ReactElement } from 'react'
+import { CardDuration } from '../../components/CardTimer'
 import { Icon, SbIcon } from '../../components/Icons'
 import { barrierStr, domToken, stripTag } from '../../pure/barrier'
 import { HIST_KIND, HIST_NAME } from '../../pure/constants'
-import { fmtDur, normalizeWirePhase, plural, verdictTone } from '../../pure/formatters'
+import { cardPrimaryBaseSeconds, isCardRunning } from '../../pure/cardTimers'
+import { normalizeWirePhase, plural, verdictTone } from '../../pure/formatters'
 import { verdictLabel } from '../../pure/sidebar'
 import { isSupersededVerdict } from '../../pure/workstreams'
 import type { partitionWorkstreamUnits } from '../../pure/workstreams'
@@ -31,7 +33,7 @@ function histRowLabel(c: Card, title: string, verdict: string | null, sup: boole
   return `${HIST_KIND[normalizeWirePhase(c.phase)] || barrierStr(c.phase) || 'CARD'} · ${title}${verdict ? ` · ${verdict}` : ''}${sup ? ' · superseded' : ''}. Show details`
 }
 
-function HistRow({ card: c, unitCards, onOpen }: { card: Card; unitCards: Card[]; onOpen: () => void }) {
+function HistRow({ card: c, unitCards, onOpen, anchorMs }: { card: Card; unitCards: Card[]; onOpen: () => void; anchorMs: number | null }) {
   const sup = isSupersededVerdict(c, unitCards)
   const tone = verdictTone(c.verdict)
   const title = histRowTitle(c)
@@ -42,12 +44,12 @@ function HistRow({ card: c, unitCards, onOpen }: { card: Card; unitCards: Card[]
       <span key="k" className="fc-sb-k">{HIST_KIND[normalizeWirePhase(c.phase)] || 'CARD'}</span>
       {verdict ? <span key="v" className="fc-sb-tag" data-tone={tone === 'warn' ? 'warn' : tone || undefined} data-verdict={verdict}>{verdictLabel(verdict)}</span> : null}
       <span key="t" className="t">{title}</span>
-      <span key="d" className="fc-sb-dur">{fmtDur(c.active_duration_seconds ?? c.elapsed_seconds)}</span>
+      <CardDuration key="d" baseSeconds={cardPrimaryBaseSeconds(c)} running={isCardRunning(c)} anchorMs={anchorMs} className="fc-sb-dur" fallback="—" />
     </button>
   </li>
 }
 
-export function RoundHistoryGroup({ wsKey, unit, cards, open, onToggle, renderCard, cardOpen }: { wsKey: string; unit: HistoryUnit; cards: Card[]; open: boolean; onToggle: () => void; renderCard: RenderCard; cardOpen: Readonly<Record<string, boolean>> }) {
+export function RoundHistoryGroup({ wsKey, unit, cards, open, onToggle, renderCard, cardOpen, cardAnchorMs = null }: { wsKey: string; unit: HistoryUnit; cards: Card[]; open: boolean; onToggle: () => void; renderCard: RenderCard; cardOpen: Readonly<Record<string, boolean>>; cardAnchorMs?: number | null }) {
   const listId = `fc-sb-hist-${domToken(wsKey)}-${domToken(unit.key)}`
   const ids = new Set(cards.map((c) => c.id))
   const last = unit.rounds.length - 1
@@ -63,7 +65,7 @@ export function RoundHistoryGroup({ wsKey, unit, cards, open, onToggle, renderCa
           {groups.map(({ r, cs }: { r: HistoryRound; cs: Card[] }) => <div key={`r${r.index}`} className="fc-sb-rgroup" data-round={String(r.index)}>
               <h4 key="h">{r.index === last && unit.fixRounds ? `${r.label} · current` : r.label}</h4>
               <ol key="o">
-                {cs.map((c: Card) => (cardOpen[c.id] ? <li key={c.id} className="fc-sb-hcard">{renderCard(c, r.index)}</li> : <HistRow key={c.id} card={c} unitCards={unit.cards} onOpen={() => renderCard.toggle(c.id)} />))}
+                {cs.map((c: Card) => (cardOpen[c.id] ? <li key={c.id} className="fc-sb-hcard">{renderCard(c, r.index)}</li> : <HistRow key={c.id} card={c} unitCards={unit.cards} onOpen={() => renderCard.toggle(c.id)} anchorMs={cardAnchorMs} />))}
               </ol>
             </div>)}
         </div>

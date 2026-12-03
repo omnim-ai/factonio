@@ -4,7 +4,10 @@
 // stubs before the plugin entry is imported, so components run as plain functions: `expand()`
 // renders an element tree into host nodes, hooks keep state per component path across renders
 // (setState in a handler shows up on the next `render()`), and queries answer from `queryData`.
-import { mock } from 'bun:test'
+// `renderDirty()` re-invokes only components whose state changed (and their subtrees), reusing the
+// cached output of clean ancestors, so tests can assert which components a state update re-renders.
+// Every mount's effect cleanups run when its test (or describe / file) ends: no leaked intervals.
+import { afterAll, mock } from 'bun:test'
 import type { PluginContext, PluginContribution, PluginRestOptions, QueryKey, UseQueryOptions } from '@hermes/plugin-sdk'
 
 export type Props = Record<string, unknown>
@@ -36,9 +39,18 @@ interface DepsSlot { deps: Deps; value?: unknown; cleanup?: (() => void) | undef
 const sameDeps = (a: Deps, b: Deps): boolean =>
   a !== undefined && b !== undefined && a.length === b.length && a.every((d, i) => Object.is(d, b[i]))
 
+const ownerOf = (slotKey: string): string => slotKey.slice(0, slotKey.lastIndexOf('#'))
+
 /** Path-keyed hook slots persisted across renders of one mount, like React state identity. */
 export class Hooks {
   readonly store = new Map<string, unknown>()
+  /** Times each component (by function name) was invoked. */
+  readonly renderCounts = new Map<string, number>()
+  /** Component paths whose state changed since the last render pass. */
+  readonly dirty = new Set<string>()
+  /** Each component path's last returned element tree, reused by `renderDirty` for clean components. */
+  readonly outputs = new Map<string, unknown>()
+  private readonly effects = new Set<string>()
   private readonly visited = new Set<string>()
   private pending: (() => unknown)[] = []
   private path = 'root'
@@ -52,7 +64,12 @@ export class Hooks {
     const k = this.slot()
     if (!this.store.has(k)) this.store.set(k, typeof init === 'function' ? (init as () => T)() : init)
     const set = (v: T | ((prev: T) => T)) => {
-      this.store.set(k, typeof v === 'function' ? (v as (prev: T) => T)(this.store.get(k) as T) : v)
+      if (!this.store.has(k)) return
+      const prev = this.store.get(k) as T
+      const next = typeof v === 'function' ? (v as (prev: T) => T)(prev) : v
+      if (Object.is(prev, next)) return
+      this.store.set(k, next)
+      this.dirty.add(ownerOf(k))
     }
     return [this.store.get(k) as T, set]
   }
@@ -63,9 +80,10 @@ export class Hooks {
     return this.store.get(k) as { current: T }
   }
 
-  /** Re-run on a deps change, first calling the previous run's cleanup (unmount cleanups never run). */
+  /** Re-run on a deps change, first calling the previous run's cleanup; unmount runs the last cleanup. */
   useEffect(fn: () => unknown, deps?: Deps): void {
     const k = this.slot()
+    this.effects.add(k)
     const prev = this.store.get(k) as DepsSlot | undefined
     const slot: DepsSlot = { deps, cleanup: prev?.cleanup }
     this.store.set(k, slot)
@@ -93,10 +111,33 @@ export class Hooks {
     for (const fn of queue) fn()
   }
 
-  /** Drop hook state of components not rendered this pass (unmount semantics). */
+  private drop(k: string): void {
+    const slot = this.store.get(k) as DepsSlot | undefined
+    this.store.delete(k)
+    if (!this.effects.delete(k)) return
+    const cleanup = slot?.cleanup
+    if (slot) slot.cleanup = undefined
+    cleanup?.()
+  }
+
+  /** Drop hook state of components not rendered this pass, running their effect cleanups (unmount). */
   gc(): void {
-    for (const k of [...this.store.keys()]) if (!this.visited.has(k.slice(0, k.lastIndexOf('#')))) this.store.delete(k)
+    for (const k of [...this.store.keys()]) if (!this.visited.has(ownerOf(k))) this.drop(k)
+    for (const p of [...this.outputs.keys()]) if (!this.visited.has(p)) this.outputs.delete(p)
     this.visited.clear()
+  }
+
+  /** Unmount everything: run every effect cleanup and forget all state. */
+  unmount(): void {
+    this.pending = []
+    for (const k of [...this.store.keys()]) this.drop(k)
+    this.outputs.clear()
+    this.dirty.clear()
+  }
+
+  /** Count one invocation of the component `name`. */
+  rendered(name: string): void {
+    this.renderCounts.set(name, (this.renderCounts.get(name) ?? 0) + 1)
   }
 
   enter(path: string): [string, number] {
@@ -232,21 +273,37 @@ function childPath(p: string, n: unknown, i: number): string {
   return `${p}[${key === undefined || key === null ? i : `k:${String(key)}`}]`
 }
 
-function renderComponent(el: Element & { type: Component }, p: string): unknown {
-  const path = `${p}/${el.type.name || 'anon'}`
-  const prev = env.hooks.enter(path)
+/** The dirty component paths a `renderDirty` pass re-invokes; null while every component renders. */
+let dirtyPass: ReadonlySet<string> | null = null
+
+function renderComponent(el: Element & { type: Component }, p: string, force: boolean): unknown {
+  const hooks = env.hooks
+  const name = el.type.name || 'anon'
+  const path = `${p}/${name}`
+  const call = force || dirtyPass === null || dirtyPass.has(path) || !hooks.outputs.has(path)
+  const prev = hooks.enter(path)
   let out: unknown
-  try { out = el.type(el.props) } finally { env.hooks.leave(prev) }
-  return expand(out, path)
+  try {
+    out = call ? el.type(el.props) : hooks.outputs.get(path)
+  } finally { hooks.leave(prev) }
+  if (call) {
+    hooks.rendered(name)
+    hooks.outputs.set(path, out)
+  }
+  return expand(out, path, call)
 }
 
-/** Render an element tree into host nodes, running function components with the current hooks. */
-export function expand(node: unknown, p = 'root'): unknown {
+/**
+ * Render an element tree into host nodes, running function components with the current hooks.
+ * During a `renderDirty` pass a clean component (not `force`d by a re-rendered ancestor) reuses
+ * its cached output instead of being invoked.
+ */
+export function expand(node: unknown, p = 'root', force = false): unknown {
   if (node === null || node === undefined || typeof node === 'boolean') return null
-  if (Array.isArray(node)) return node.map((n: unknown, i) => expand(n, childPath(p, n, i)))
+  if (Array.isArray(node)) return node.map((n: unknown, i) => expand(n, childPath(p, n, i), force))
   if (!isElement(node)) return node
-  if (typeof node.type === 'function') return renderComponent(node as Element & { type: Component }, p)
-  const props = { ...node.props, children: expand(node.props['children'], `${p}/${node.type}`) }
+  if (typeof node.type === 'function') return renderComponent(node as Element & { type: Component }, p, force)
+  const props = { ...node.props, children: expand(node.props['children'], `${p}/${node.type}`, force) }
   return { type: node.type, props, key: node.key }
 }
 
@@ -391,7 +448,13 @@ export interface Mounted {
   readonly rests: RestCall[]
   readonly focusLog: string[]
   readonly client: FakeQueryClient
+  /** Invocations per component name across this mount's renders. */
+  readonly renderCounts: ReadonlyMap<string, number>
   render(): unknown
+  /** Re-render only components whose state changed (and their subtrees), like a React state update. */
+  renderDirty(): unknown
+  /** Unmount: run every effect cleanup (intervals, subscriptions) and drop all hook state. */
+  unmount(): void
   posts(): RestCall[]
 }
 
@@ -438,20 +501,25 @@ export function mountArea(id: string, opts: MountOptions = {}): Mounted {
   if (area?.render === undefined) throw new Error(`${id} not registered`)
   const areaRender = area.render
   const hooks = new Hooks()
+  // Runs after the current test, or at the end of the describe / file that mounted it.
+  afterAll(() => { hooks.unmount() })
   const client = makeClient()
   const focusLog: string[] = []
-  const render = () => {
+  const pass = (dirtyOnly: boolean) => {
     env.hooks = hooks
     env.client = client
     env.queries.length = 0
-    const tree = expand(areaRender())
+    dirtyPass = dirtyOnly ? new Set(hooks.dirty) : null
+    hooks.dirty.clear()
+    let tree: unknown
+    try { tree = expand(areaRender()) } finally { dirtyPass = null }
     hooks.gc()
     attachRefs(tree, focusLog)
     hooks.flush()
     return tree
   }
   const posts = () => rests.filter(r => r.opts?.method === 'POST')
-  return { rests, focusLog, client, render, posts }
+  return { rests, focusLog, client, renderCounts: hooks.renderCounts, render: () => pass(false), renderDirty: () => pass(true), unmount: () => hooks.unmount(), posts }
 }
 
 /** Register the plugin and mount its right-sidebar pane with fresh hooks, queries and client. */

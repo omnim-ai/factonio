@@ -1,6 +1,7 @@
 import { GitIcon, Icon } from '../../components/Icons'
 import { domToken, needsInput } from '../../pure/barrier'
-import { fmtDur } from '../../pure/formatters'
+import { cardPrimaryTimer } from '../../pure/cardTimers'
+import type { CardTimerTarget } from '../../pure/cardTimers'
 import type { computeWorkstreamArenas, computeWorkstreamPanels } from '../../pure/panels'
 import { cardsOfStage, defaultUnitStage, flowUrgentPhases, isUnitStage, unitGitKind, unitGitTone } from '../../pure/sidebar'
 import type { UnitStage } from '../../pure/sidebar'
@@ -54,11 +55,9 @@ function currentRoundPanel(panel: UnitPanel | null, current: UnitRound | undefin
   return panel && panel.lanes.some((l) => current?.cards.some((c: Card) => c.id === l.cardId)) ? panel : null
 }
 
-function latestDur(cards: readonly Card[], stage: UnitStage) {
+function latestTimer(cards: readonly Card[], stage: UnitStage): CardTimerTarget | null {
   const of = cardsOfStage(cards, stage)
-  const c = of[of.length - 1]
-  const s = c ? c.active_duration_seconds ?? c.elapsed_seconds : null
-  return typeof s === 'number' && Number.isFinite(s) ? fmtDur(s) : null
+  return cardPrimaryTimer(of[of.length - 1])
 }
 
 // An explicit choice (including '' for closed) wins; otherwise the stage that needs the user (a card
@@ -99,12 +98,12 @@ function unitBody(p: DeliveryUnitProps, bodyId: string) {
   const detailId = `${bodyId}-detail`
   const pick = (s: UnitStage) => p.onStage(sel === s ? '' : s)
   const roundOf = new Map<string, number>(unit.rounds.flatMap((r: UnitRound) => r.cards.map((c: Card): [string, number] => [c.id, r.index])))
-  const durations = { build: latestDur(currentCards, 'build'), code: latestDur(currentCards, 'code'), behavior: latestDur(currentCards, 'behavior') }
+  const durations = { build: latestTimer(currentCards, 'build'), code: latestTimer(currentCards, 'code'), behavior: latestTimer(currentCards, 'behavior') }
   const args = { wsKey: p.wsKey, unit, ui, current: currentCards, hist, roundOf, panel, arena: p.arena, renderCard: p.renderCard, histOpen: p.histOpen, onHist: p.onHist }
   // The detail popover renders inline on the spine, directly beneath its selected stage.
   const detail = sel ? <UnitDetail key="detail" id={detailId} stage={sel} args={args} onSelect={p.onStage} /> : null
   return <div key="body" className="fc-sb-unit-body" id={bodyId}>
-    <UnitPipeline key="spine" flow={unit.flow} checks={unit.checks} lanes={panel?.lanes || []} durations={durations} git={unitGitKind(unit)} sel={sel} detailId={detailId} onSelect={pick} detail={detail} nowMs={ui.nowMs} />
+    <UnitPipeline key="spine" flow={unit.flow} checks={unit.checks} lanes={panel?.lanes || []} durations={durations} git={unitGitKind(unit)} sel={sel} detailId={detailId} onSelect={pick} detail={detail} nowMs={ui.nowMs} cardAnchorMs={ui.cardAnchorMs} />
   </div>
 }
 

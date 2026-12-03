@@ -1,8 +1,11 @@
 import type { MouseEvent, ReactNode } from 'react'
+import { CardDuration } from '../../components/CardTimer'
 import { GitIcon, SbIcon } from '../../components/Icons'
+import type { CardTimerTarget } from '../../pure/cardTimers'
 import { displayUnitChecks } from '../../pure/checks'
 import { checkTimer } from '../../pure/checkTimers'
 import type { CheckTimerView } from '../../pure/checkTimers'
+import { fmtDur } from '../../pure/formatters'
 import { BUILD_WORD, CK_ICON, CK_SR, VF_ICON, VF_WORD, checkValues, checksWord, detailAnchor, flowAria, gateNodeView, isStageRunning, pipelineChecks, retryTitle, verifyWord, wordOf } from '../../pure/pipeline'
 import type { DetailAnchor } from '../../pure/pipeline'
 import { checksTone, gateTone, laneMarks, retryChip, splitTone, stageTone } from '../../pure/sidebar'
@@ -20,7 +23,7 @@ export interface SpineProps {
   flow: UnitFlow
   checks: UnitChecks | null | undefined
   lanes: readonly PanelLane[]
-  durations: Readonly<Record<'build' | 'code' | 'behavior', string | null>>
+  durations: Readonly<Record<'build' | 'code' | 'behavior', CardTimerTarget | null>>
   git: GitKind
   sel: string
   detailId: string
@@ -28,6 +31,8 @@ export interface SpineProps {
   detail?: ReactNode
   /** The 1s live-timer clock (ms since epoch). */
   nowMs: number
+  /** The `/cards` snapshot anchor (ms) running-card timers tick from; null freezes them. */
+  cardAnchorMs: number | null
 }
 
 const pick = (e: MouseEvent, run: () => void) => {
@@ -62,11 +67,12 @@ function buildStage(p: SpineProps) {
   const run = isStageRunning('build', flow, p.checks)
   const content = [
     <span key="l" className="fc-vf-l">{'Build'}</span>,
-    dur ? <span key="d" className="fc-vf-meta">{dur}</span> : null,
+    dur ? <CardDuration key="d" baseSeconds={dur.baseSeconds} running={dur.running} anchorMs={p.cardAnchorMs} className="fc-vf-meta" /> : null,
     r ? null : <span key="w" className="fc-vf-sub">{word}</span>
   ]
+  // The label stays on the snapshot duration: screen readers never churn every second.
   return <div key="build" className="fc-vf-stage" data-node="build" data-state={flow.impl} data-tone={stageTone(flow.impl)} data-running={running(run)}>
-    {stageBtn(p, 'build', content, `Build ${word}${dur ? `, ${dur}` : ''}`)}
+    {stageBtn(p, 'build', content, `Build ${word}${dur ? `, ${fmtDur(dur.baseSeconds)}` : ''}`)}
     {r ? retryButton(p, r) : null}
     {sweep(run)}
   </div>
@@ -107,9 +113,9 @@ function checksStage(p: SpineProps, c: UnitChecks) {
   </div>
 }
 
-function cellMeta(marks: readonly LaneMark[], word: string, dur: string | null): ReactNode {
+function cellMeta(marks: readonly LaneMark[], word: string, dur: CardTimerTarget | null, anchorMs: number | null): ReactNode {
   if (marks.length) return marks.map((m, i) => <span key={`m${i}`} className="fc-vf-mark" data-tone={m.tone}>{`${m.vendor} `}<b>{m.mark}</b></span>)
-  return [<span key="v" className="v">{word}</span>, dur ? <span key="d" className="fc-vf-cell-dur">{dur}</span> : null]
+  return [<span key="v" className="v">{word}</span>, dur ? <CardDuration key="d" baseSeconds={dur.baseSeconds} running={dur.running} anchorMs={anchorMs} className="fc-vf-cell-dur" /> : null]
 }
 
 function verifyCell(p: SpineProps, stage: 'code' | 'behavior', state: string, phase: string) {
@@ -118,7 +124,7 @@ function verifyCell(p: SpineProps, stage: 'code' | 'behavior', state: string, ph
   const on = p.sel === stage
   return <button key={stage} type="button" className="fc-vf-cell" data-node={stage} data-state={state} data-tone={stageTone(state)} data-running={running(isStageRunning(stage, p.flow, p.checks))} data-action="select-stage" data-stage={stage} aria-pressed={on ? 'true' : 'false'} aria-controls={on ? p.detailId : undefined} aria-label={`${name} Check ${word}`} onClick={(e: MouseEvent) => pick(e, () => p.onSelect(stage))}>
     <span key="k" className="fc-vf-cell-k"><SbIcon key="i" name={wordOf(VF_ICON, state) ?? 'ring'} /><span key="t" className="t">{name}</span></span>
-    <span key="m" className="fc-vf-cell-m">{cellMeta(laneMarks(p.lanes, phase), word, p.durations[stage])}</span>
+    <span key="m" className="fc-vf-cell-m">{cellMeta(laneMarks(p.lanes, phase), word, p.durations[stage], p.cardAnchorMs)}</span>
   </button>
 }
 

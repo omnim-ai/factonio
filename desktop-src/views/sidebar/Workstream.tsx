@@ -51,6 +51,8 @@ export interface SidebarUi {
   arenas: CardsPayload['arenas'] | undefined
   /** The 1s live-timer clock (ms since epoch) for Mechanical Verification timers. */
   nowMs: number
+  /** The `/cards` snapshot anchor (ms) running-card timers tick from; null freezes them. */
+  cardAnchorMs: number | null
 }
 
 export function workstreamTrail(trail: SidebarUi['trail'], tenant: string) {
@@ -168,7 +170,7 @@ function workstreamBody(a: WorkstreamBodyArgs) {
   }
   const designAwaiting = designAwaitingCard(part, a.trailRows, designOf)
   // Spotlight rows pass { calmRunning, hidePhaseTag, hidePrLink, titleOverride }; framing and history rows pass none.
-  const renderCard = (c: Card, round: number, spot: SpotlightOpts = {}) => <CardRow key={c.id} ctx={ctx} card={c} wsCards={ws.wsCards} open={!!ui.cardOpen[c.id]} onToggle={() => toggleCard(c.id)} trail={ui.trail} panel={cardPanelOf(c, panels)} mode={mode} arena={cardArenaOf(c, arenas)} publish={c.local_target ? publishEligibility(c, ws.wsCards, panels) : null} design={c === designAwaiting ? null : designOf(c)} human={needsHuman(c)} round={round} calmRunning={!!spot.calmRunning} hidePhaseTag={!!spot.hidePhaseTag} titleOverride={spot.titleOverride || null} hidePrLink={!!spot.hidePrLink} onPublish={(card: Card, publish: EligiblePublish) => a.setModal({ kind: 'publish', card, publish })} onReport={a.onReport} />
+  const renderCard = (c: Card, round: number, spot: SpotlightOpts = {}) => <CardRow key={c.id} ctx={ctx} card={c} wsCards={ws.wsCards} open={!!ui.cardOpen[c.id]} onToggle={() => toggleCard(c.id)} trail={ui.trail} panel={cardPanelOf(c, panels)} mode={mode} arena={cardArenaOf(c, arenas)} publish={c.local_target ? publishEligibility(c, ws.wsCards, panels) : null} design={c === designAwaiting ? null : designOf(c)} human={needsHuman(c)} round={round} calmRunning={!!spot.calmRunning} hidePhaseTag={!!spot.hidePhaseTag} titleOverride={spot.titleOverride || null} hidePrLink={!!spot.hidePrLink} onPublish={(card: Card, publish: EligiblePublish) => a.setModal({ kind: 'publish', card, publish })} onReport={a.onReport} cardAnchorMs={ui.cardAnchorMs} />
   renderCard.toggle = toggleCard
 
   const unitUi: SidebarUi & UnitUi = { ...ui, ctx, tenant: ws.tenant, wsCards: ws.wsCards, meta: workstreamMeta(ui.workstreams, ws.tenant) || null }
