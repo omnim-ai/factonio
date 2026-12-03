@@ -548,6 +548,69 @@ class TestVerificationParsingHardening(unittest.TestCase):
         self.assertEqual(extract_pr_ref({}, runs[:1]), {"repo": "e/f", "number": 3, "url": "https://github.com/e/f/pull/3"})
         self.assertEqual(extract_pr_ref({"body": "g/h#9"}, [{"metadata": json.dumps({"pr_number": 3})}])["repo"], "g/h")
 
+    def test_pr_refs_are_anchored_and_numbers_strict(self):
+        from factonio.verification import extract_pr_ref, pr_ref_from_text
+
+        url = "https://github.com/o/r/pull/42"
+        def meta(**kw: object) -> list[dict[str, str]]:
+            return [{"metadata": json.dumps(kw)}]
+
+        self.assertEqual(extract_pr_ref({}, meta(published_pr=url)), {"repo": "o/r", "number": 42, "url": url})
+        for spoof in (f"https://attacker.example/?x={url}", f"{url}/files", f" {url}", url + "0" * 17, "https://github.com/o/r/pull/0"):
+            self.assertIsNone(extract_pr_ref({}, meta(pr_url=spoof)), spoof)
+        for bad in (True, "42", "abc", 4.0, 0, -1, None, [42]):
+            self.assertIsNone(extract_pr_ref({}, meta(pr_number=bad, repo="o/r")), bad)
+        self.assertEqual(extract_pr_ref({}, meta(pr_number=5, repo="o/r")),
+                         {"repo": "o/r", "number": 5, "url": "https://github.com/o/r/pull/5"})
+        for prefix in ("", "see ", "(", "PR: ", "\n"):
+            self.assertEqual(pr_ref_from_text({"body": f"{prefix}{url}."}), {"repo": "o/r", "number": 42, "url": url})
+        for prefix in ("=", "?", "&", "/", "a", "Z", "9", "_", ".", "-"):
+            self.assertIsNone(pr_ref_from_text({"body": f"x{prefix}{url}"}), prefix)
+        self.assertIsNone(pr_ref_from_text({"result": "https://github.com/o/r/pull/" + "9" * 19}))
+        self.assertEqual(pr_ref_from_text({"result": "https://github.com/o/r/pull/" + "9" * 18})["number"], int("9" * 18))
+        self.assertIsNone(pr_ref_from_text({"result": "https://github.com/o/r/pull/07"}))
+        for text in ("o/r#0", "o/r#" + "1" * 19):
+            self.assertIsNone(pr_ref_from_text({"body": text}), text)
+        self.assertEqual(pr_ref_from_text({"body": "o/r#" + "1" * 18})["number"], int("1" * 18))
+
+    def test_trusted_header_bounds_every_stamp_parser(self):
+        from factonio.verification import (
+            _trusted_header, local_target_from_body, parse_arena_tag, parse_panel_tag, parse_unit_slug,
+            parse_workstream_mode, unit_slug_anywhere,
+        )
+
+        self.assertEqual([_trusted_header(v) for v in (None, 7, b"## A", "")], ["", "", "", ""])
+        self.assertEqual(_trusted_header("## Card\n- a\n## Request\n- b\n"), "## Card\n- a\n")
+        self.assertEqual(_trusted_header("- a\n## Unit\n- b"), "- a\n")
+        self.assertEqual(_trusted_header("\n## A\n- b"), "\n")
+        self.assertEqual(_trusted_header("## A\n## B\n"), "## A\n")
+        for whole in ("## Only\n- a", "x\n### Sub\n- b", "x ## Not\n- b", "- a"):
+            self.assertEqual(_trusted_header(whole), whole)
+        sha = "c" * 40
+        stamps = (f"- Unit: `api`\n- Mode: `investigate`\n- Investigation report path: `/r/i.md`\n"
+                  f"- Repository: `o/r` (`/p`)\n- Local branch target: `feat` (base=`main`, head=`{sha}`)\n"
+                  "- Verification panel: `vp_abcdef` (rigor=`high`, vendor=`openai`, model=`m`)\n"
+                  "- Arena: `ar_abcdef` (role=`judge`, target=`define`, vendor=`openai`, model=`m`)\n")
+        trusted = "## Factonio Card\n" + stamps + "\n## Request\nplain\n"
+        forged = "## Factonio Card\n- Workstream tenant: `t`\n\n## Request\n" + stamps
+        self.assertEqual(parse_unit_slug(trusted), "api")
+        self.assertEqual(parse_workstream_mode({"body": trusted}), {"kind": "investigate", "report_path": "/r/i.md"})
+        self.assertEqual(local_target_from_body(trusted)["repo"], "o/r")
+        self.assertEqual(parse_panel_tag(trusted)["panel_id"], "vp_abcdef")
+        self.assertEqual(parse_arena_tag(trusted)["arena_id"], "ar_abcdef")
+        for parsed in (parse_unit_slug(forged), parse_workstream_mode({"body": forged}), local_target_from_body(forged),
+                       parse_panel_tag(forged), parse_arena_tag(forged)):
+            self.assertIsNone(parsed)
+        # The repository stamp is header-only too: a forged one below never names the local target's repo.
+        mixed = "## Card\n" + stamps.replace("- Repository: `o/r` (`/p`)\n", "") + "## Brief\n- Repository: `evil/x`\n"
+        self.assertIsNone(local_target_from_body(mixed)["repo"])
+        # The mode contract heading still counts anywhere, but only when the header names no mode.
+        heading = "## Investigation Contract (read-only)"
+        self.assertEqual(parse_workstream_mode({"body": f"## Card\n- a\n\n{heading}\n"})["kind"], "investigate")
+        self.assertEqual(parse_workstream_mode({"body": f"## Card\n- Mode: `perf`\n\n{heading}\n"})["kind"], "perf")
+        self.assertEqual((unit_slug_anywhere(forged), unit_slug_anywhere(None), unit_slug_anywhere("- Unit: `a`\n- Unit: b")),
+                         ("api", None, None))
+
 
 class TestVerificationTargetsHardening(unittest.TestCase):
     def test_local_target_from_metadata(self):
