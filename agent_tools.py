@@ -238,7 +238,7 @@ def _tool_update_repo(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
             f"Unknown or immutable field(s): {', '.join(unknown)}. "
             f"Editable fields: {', '.join(AGENT_EDITABLE_REPO_FIELDS)}"
         )
-    return update_repo(str(args["repo"]), **updates)
+    return update_repo(str(args["repo"]), actor="orchestrator", **updates)
 
 
 _UPDATE_REPO_TOOL = ToolSpec(

@@ -12,7 +12,7 @@ from typing import Any, Mapping, Optional
 from ..config import resolve_phase_model, resolve_publish_policy, run_data_dir
 from ..summaries import enqueue_best_effort, stable_unit_key, unit_entity_key
 from ..validators import validate_unit_slug
-from ..verification import parse_unit_slug
+from ..verification import parse_unit_slug, unit_slug_anywhere
 from ..vocabulary import canonical_glossary_phase
 
 
@@ -211,12 +211,15 @@ def strict_flag(value: Any, name: str) -> bool:
 
 
 def require_unit_stamp(text: str, unit: Optional[str], where: str) -> None:
-    """Fail closed unless ``text`` parses (`verification.parse_unit_slug`) to exactly ``unit`` (``None``: unstamped).
+    """Fail closed unless ``text`` parses (`verification.parse_unit_slug`, header only, and
+    `verification.unit_slug_anywhere`, whole text) to exactly ``unit`` (``None``: unstamped).
 
     A conflicting, duplicated-but-different or malformed ``- Unit:`` line would make a Build card parse as another
     Unit or as unstamped, escaping the unified Retry budget.
     """
     found = parse_unit_slug(text)
+    if found == unit:
+        found = unit_slug_anywhere(text)  # a stray stamp below the header still fails closed
     if found != unit:
         raise ValueError(
             f"{where} carries a `- Unit:` stamp that parses as {found!r}, not the requested unit {unit!r}; "

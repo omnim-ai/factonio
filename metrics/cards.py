@@ -10,8 +10,10 @@ Patchable seams (``list_repos``, ``resolve_default_max_fix_rounds``, ``get_root_
 
 from __future__ import annotations
 
+import os
 import re
 import sqlite3
+import stat
 import sys
 import time
 from contextlib import closing
@@ -336,12 +338,30 @@ def _card_last_error(task: dict[str, Any], status: str, runs: list[dict[str, Any
     return None
 
 
-def _report_exists(path: str) -> bool:
+_REPORT_NAME = "investigation.md"
+_DIR_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+_FILE_FLAGS = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+
+
+def _report_exists(runs_root: Path, tenant: str) -> bool:
+    """True when ``<runs_root>/<safe tenant>/investigation.md`` is a non-empty regular file.
+
+    Only the trusted ``runs_root`` anchor is resolved (``realpath``); the tenant directory and the report are
+    opened relative to pinned descriptors with ``O_NOFOLLOW`` and checked with ``fstat``, so a card can never
+    point this check at another path and a symlink, directory or FIFO reads as absent (``False``).
+    """
+    fds: list[int] = []
     try:
-        p = Path(path)
-        return p.is_file() and p.stat().st_size > 0
-    except (OSError, ValueError):
+        fds.append(os.open(os.path.realpath(runs_root), _DIR_FLAGS))
+        fds.append(os.open(safe_tenant_dirname(tenant), _DIR_FLAGS, dir_fd=fds[-1]))
+        fds.append(os.open(_REPORT_NAME, _FILE_FLAGS, dir_fd=fds[-1]))
+        st = os.fstat(fds[-1])
+        return stat.S_ISREG(st.st_mode) and st.st_size > 0
+    except (OSError, ValueError, NotImplementedError):
         return False
+    finally:
+        for fd in fds:
+            os.close(fd)
 
 
 def _positive_int(value: Any) -> Optional[int]:
@@ -521,7 +541,7 @@ def _resolve_workstreams(
     db_path: Optional[Path] = None,
     assignee: str = WORKER_PROFILE,
 ) -> dict[str, dict[str, Any]]:
-    """``{tenant: {kind, read_only, report_path, report_exists, max_fix_rounds, max_retries, merged_prs,
+    """``{tenant: {kind, read_only, report_exists, max_fix_rounds, max_retries, merged_prs,
     deterministic_gates, closed, closed_reason, units}}``; ``deterministic_gates`` merges completed receipts with
     active live Phase 3a progress per ``(repo_slug, target)`` (`merge_live_gates`).
 
@@ -544,14 +564,10 @@ def _resolve_workstreams(
     for tenant in tenants:
         card = _tenant_card_mode(snapshots[tenant], card_modes.get(tenant))
         kind = (trail_modes.get(tenant) or {}).get("kind") or card.get("kind")
-        entry: dict[str, Any] = {"kind": kind, "read_only": False, "report_path": None, "report_exists": False}
+        entry: dict[str, Any] = {"kind": kind, "read_only": False, "report_exists": False}
         if kind == "investigate":
-            safe = safe_tenant_dirname(tenant)
-            path = card.get("report_path") or str(runs_root / safe / "investigation.md")
             entry["read_only"] = True
-            if not contains_holdout_reference(path):
-                entry["report_path"] = path
-                entry["report_exists"] = _report_exists(path)
+            entry["report_exists"] = _report_exists(runs_root, tenant)
         page_cards = [c for c in cards if c.get("tenant") == tenant]
         entry["max_fix_rounds"] = _resolve_repo_max_fix_rounds(
             tenant, _repo_cards(snapshots[tenant], page_cards), trail_repos.get(tenant), repos, default_max

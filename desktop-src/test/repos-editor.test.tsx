@@ -35,7 +35,8 @@ const STD_HINT = 'Single cross-model code check + behavior check.'
 const NET_ALERT = 'Couldn’t save. Network error. Your changes are still here.'
 const ALL_FIELDS = ['default_branch', 'merge_policy', 'merge_method', 'publish_policy', 'max_fix_rounds', 'design_provider', 'design_approval', 'default_rigor', 'generated_rebuild_command']
 
-const patch = (slug: string, body: Rec) => [{ path: `/repos/${slug}`, opts: { method: 'PATCH', body } }]
+// Every Dashboard PATCH carries the explicit human confirmation the server requires.
+const patch = (slug: string, body: Rec) => [{ path: `/repos/${slug}`, opts: { method: 'PATCH', body: { ...body, confirmed: true } } }]
 const asRepo = (r: Rec) => r as Partial<Repo>
 const asDefaults = (d: Rec) => d as RepoDefaults
 const asDraft = (d: Rec) => d as LooseRepoDraft

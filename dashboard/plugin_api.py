@@ -8,6 +8,7 @@ import importlib
 import importlib.util
 import json
 import os
+import re
 import sqlite3
 import stat
 import sys
@@ -372,25 +373,20 @@ def patch_repo(
     payload: Any = Body(...),
     profile: Optional[str] = Query(None),
 ):
-    """Update editable parameters of a registered repository."""
-    if not isinstance(payload, dict):
-        raise HTTPException(status_code=422, detail="Request body must be a JSON object.")
-    if not payload:
-        raise HTTPException(
-            status_code=422,
-            detail="At least one editable field must be provided: " + ", ".join(_repos.EDITABLE_REPO_FIELDS),
-        )
-    unknown = sorted(set(payload) - set(_repos.EDITABLE_REPO_FIELDS))
+    """Update editable parameters of a registered repository (explicit human confirmation, actor human)."""
+    body = _require_json_object(payload)
+    unknown = sorted(str(k) for k in body if k != "confirmed" and k not in _repos.EDITABLE_REPO_FIELDS)
     if unknown:
-        raise HTTPException(
-            status_code=422,
-            detail=(
-                f"Unknown or immutable field(s): {', '.join(unknown)}. "
-                f"Editable fields: {', '.join(_repos.EDITABLE_REPO_FIELDS)}"
-            ),
+        raise _unprocessable(
+            f"Unknown or immutable field(s): {', '.join(unknown)}. "
+            f"Editable fields: {', '.join(_repos.EDITABLE_REPO_FIELDS)}"
         )
+    _require_confirmed(body)
+    fields = {k: v for k, v in body.items() if k != "confirmed"}
+    if not fields:
+        raise _unprocessable("At least one editable field must be provided: " + ", ".join(_repos.EDITABLE_REPO_FIELDS))
     try:
-        res = _repos.update_repo(slug, **payload)
+        res = _repos.update_repo(slug, actor="human", **fields)
     except _repos.RepoNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
@@ -441,7 +437,7 @@ def metrics_history(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     except (sqlite3.Error, OSError) as exc:
-        raise HTTPException(status_code=503, detail=f"trail.db metric history unavailable: {exc}") from exc
+        raise HTTPException(status_code=503, detail="trail.db metric history unavailable") from exc
 
 
 @router.get("/cards")
@@ -455,8 +451,8 @@ def cards(
 
     ``workstreams[tenant].deterministic_gates`` (read-only Automated Checks summaries: completed receipts with
     timings, merged with active live Phase 3a progress) are re-scrubbed here, and the opt-in `summaries.db` fields
-    are re-checked against the barrier (tainted values are dropped). Due `pending` summaries kick the background
-    drainer without blocking; nothing is ever enqueued here.
+    are re-checked against the barrier (tainted values are dropped); the whole payload then goes through the public
+    serializer. Due `pending` summaries kick the background drainer without blocking; nothing is ever enqueued here.
     """
     result = _metrics.thread_cards(_kanban_db(), session_id=session_id, tenant=tenant, limit=limit)
     for entry in (result.get("workstreams") or {}).values():
@@ -467,7 +463,7 @@ def cards(
     for card in result.get("cards") or []:
         _recheck_card_summaries(card)
     _kick_summary_drainer()
-    return result
+    return _scrub_public(result)
 
 
 _CARD_SUMMARY_FIELDS = ("display_title", "attention_summary", "watchdog_alert")
@@ -973,12 +969,17 @@ def merge_pr_route(payload: Any = Body(None), profile: Optional[str] = Query(Non
     raise HTTPException(status_code=409 if refused else 502, detail=public)
 
 
+PANEL_ID_RE = re.compile(r"\Avp_[0-9a-f]{6,32}\Z")
+
+
 @router.post("/panels/evaluate")
 def evaluate_panel(payload: Any = Body(None), profile: Optional[str] = Query(None)):
     """Re-aggregate a verification panel from read-only `kanban.db`; logs a terminal consensus once."""
     body = _require_json_object(payload)
     _reject_unknown_keys(body, ("panel_id", "tenant", "pr_number", "branch"))
     panel_id = _require_clean_str(body, "panel_id")
+    if panel_id is not None and not PANEL_ID_RE.fullmatch(panel_id):
+        raise _unprocessable("panel_id must look like vp_<6-32 lowercase hex>.")
     tenant = _validate_tenant_slug(body["tenant"]) if "tenant" in body else None
     pr_number = _require_strict_pos_int(body, "pr_number")
     branch = _require_clean_str(body, "branch")

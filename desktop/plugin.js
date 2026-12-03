@@ -139,14 +139,28 @@ var isPlainRecord = (v) => !!v && typeof v === "object" && !Array.isArray(v);
 var recordOr = (v) => v && typeof v === "object" ? v : {};
 var fieldOf = (v, k) => v == null ? undefined : v[k];
 var arrayOr = (v) => Array.isArray(v) ? v : [];
-var HOLDOUT_RE = /holdout/i;
+var HOLDOUT_RE = /hold[_./\\-]*outs?|h\s*o\s*l\s*d[\s_./\\-]*o\s*u\s*t\s*s?\s*[/\\]/i;
 var ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
-var barrierText = (s) => String(s).normalize("NFKC").replace(ANSI_RE, "").replace(/[\p{Cc}\p{Cf}]/gu, "");
+var ANSI_SEQ_RE = /\x1b\[[0-?]*[ -/]*[@-~]|\x9b[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|$)|\x9d[^\x07\x9c]*(?:\x07|\x9c|$)|\x1b[PX^_][^\x1b]*(?:\x1b\\|$)|[\x90\x98\x9e\x9f][^\x9c]*(?:\x9c|$)|\x1b[ -/]*[0-~]/g;
+var DROP_RE = /[\p{Cc}\p{Cf}\p{DI}]/gu;
+var DROP_KEEP_SYNTAX_RE = /(?![\x07\x1b\x90\x98\x9b-\x9f])[\p{Cc}\p{Cf}\p{DI}]/gu;
+function stripAnsi(s) {
+  let cur = "";
+  let next = s;
+  while (next !== cur) {
+    cur = next;
+    next = cur.replace(DROP_KEEP_SYNTAX_RE, "").replace(ANSI_SEQ_RE, "");
+  }
+  return cur;
+}
+var foldText = (s) => stripAnsi(stripAnsi(s).normalize("NFKC")).replace(DROP_RE, "");
+var foldPlain = (s) => s.normalize("NFKC").replace(DROP_RE, "");
+var textMentionsHoldout = (s) => HOLDOUT_RE.test(foldText(s)) || HOLDOUT_RE.test(foldPlain(s));
 function mentionsHoldout(v, depth = 0) {
   if (v == null || typeof v === "boolean")
     return false;
   if (typeof v === "string" || typeof v === "number" || typeof v === "bigint")
-    return HOLDOUT_RE.test(barrierText(v));
+    return textMentionsHoldout(String(v));
   if (depth > 6)
     return true;
   if (Array.isArray(v))
@@ -194,7 +208,20 @@ function stripHoldout(v, depth = 0) {
 var FULL_SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 var HEX_SHA = /^[0-9a-f]{7,40}$/i;
 var stripTag = (t) => String(t || "").replace(/^\s*\[[^\]]+\]\s*/, "");
-var safePrUrl = (pr) => pr && typeof pr.url === "string" && /^https:\/\//i.test(pr.url) ? pr.url : null;
+var HTTPS_PREFIX_RE = /^https:\/\/\S+$/i;
+function safeHttpsUrl(raw) {
+  if (typeof raw !== "string" || !HTTPS_PREFIX_RE.test(raw) || mentionsHoldout(raw))
+    return null;
+  let url;
+  try {
+    url = new URL(raw);
+  } catch {
+    return null;
+  }
+  const clean = url.protocol === "https:" && url.username === "" && url.password === "" && url.hostname !== "";
+  return clean && !mentionsHoldout(url.href) ? url.href : null;
+}
+var safePrUrl = (pr) => safeHttpsUrl(pr?.url);
 var GH_PR_URL = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/\d+/i;
 var WITHHELD = "Details withheld";
 var cardText = (v, absent = null) => v == null || String(v).trim() === "" ? absent : barrierStr(String(v)) ?? WITHHELD;
@@ -247,7 +274,10 @@ function revealSidebar() {
   else
     host.navigate(ROUTE_PATH);
 }
-function openExternalUrl(ctx, url) {
+function openExternalUrl(ctx, raw) {
+  const url = safeHttpsUrl(raw);
+  if (url === null)
+    return;
   const fallback = () => {
     try {
       globalThis.window?.open?.(url, "_blank", "noopener,noreferrer");
@@ -2933,7 +2963,7 @@ function foldRoutineDecisions(rows, isRoutine = isRoutineDecision) {
   }
   return out;
 }
-function foldText(f) {
+function foldText2(f) {
   const parts = [`${f.passed} passed`];
   if (f.blocked)
     parts.push(`${f.blocked} blocked`);
@@ -3920,7 +3950,7 @@ function retryPillPhrases(d) {
 }
 var routineFoldLabel = (code) => decisionTitle(code).replace(/ check$/, "");
 function routineFoldText(f) {
-  return { ...foldText(f), lead: `${f.count} routine ${routineFoldLabel(f.decision)} checks` };
+  return { ...foldText2(f), lead: `${f.count} routine ${routineFoldLabel(f.decision)} checks` };
 }
 function matchesTrailQuery(d, q) {
   if (d && [d.decision, d.why, d.result].some(renderedMentionsHoldout))
@@ -5466,7 +5496,7 @@ function RepoEditor({ ctx, repo, defaults, reposQ, editorId, saving, setSaving, 
     setApiError(null);
     setSaving(true);
     try {
-      await ctx.rest("/repos/" + encodeURIComponent(repo.slug), { method: "PATCH", body: changes });
+      await ctx.rest("/repos/" + encodeURIComponent(repo.slug), { method: "PATCH", body: { ...changes, confirmed: true } });
     } catch (err) {
       setApiError(describeSaveError(err));
       setSaving(false);
@@ -13369,7 +13399,7 @@ function publishFacts(target, verification, sha, copyButton) {
     ["Local verification", verificationPills(verification)]
   ];
 }
-var publishedPrUrl = (done) => typeof done.url === "string" && /^https:\/\//i.test(done.url) ? done.url : null;
+var publishedPrUrl = (done) => safeHttpsUrl(done.url);
 function publishedModal(v, done, onClose) {
   const { ctx, target, form, sha, titleRef } = v;
   const url = publishedPrUrl(done);
@@ -13694,14 +13724,7 @@ var MD_TABLE_SEP_RE = /^\s*\|?\s*:?-+:?\s*(\|\s*:?-+:?\s*)*\|?\s*$/;
 var MD_INLINE_RE = /(`[^`\n]+`)|(\*\*[^*\n]+\*\*)|(\*[^*\s][^*\n]*\*)|(\[[^\]\n]+\]\([^)\s]+\))/g;
 function safeMarkdownHref(raw) {
   const s = String(raw ?? "").trim();
-  if (!/^https:\/\/[^\s"'<>\\`]+$/i.test(s) || mentionsHoldout(s))
-    return null;
-  try {
-    const u = new URL(s);
-    return u.protocol === "https:" && u.hostname && !u.username && !u.password ? u.href : null;
-  } catch {
-    return null;
-  }
+  return /["'<>\\`]/.test(s) ? null : safeHttpsUrl(s);
 }
 function inlineToken(m) {
   const t = m[0];

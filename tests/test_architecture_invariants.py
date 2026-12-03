@@ -663,7 +663,7 @@ LARGE_TEST_FILE_RATCHET: dict[str, int] = {
     "tests/test_harness_gates_and_baselines.py": 3917,
     "tests/test_mutation_hardening_core.py": 3478,
     "tests/test_verify_harness.py": 2117,
-    "tests/test_watchdog_metrics_api.py": 3622,
+    "tests/test_watchdog_metrics_api.py": 3618,
 }
 MAX_DESKTOP_TEST_LOC = 1250
 DESKTOP_LARGE_TEST_FILE_RATCHET: dict[str, int] = {"desktop-src/pure/workstreams.test.ts": 1257}

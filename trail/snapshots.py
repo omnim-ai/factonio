@@ -25,6 +25,7 @@ from .store import (
     query_trail_ro,
     resolve_db_path,
     resolve_repo_slug,
+    trail_db_exists,
     with_retry,
 )
 
@@ -221,7 +222,7 @@ def _snapshot_filter_sql(
 
 def _snapshot_store(db_path: Optional[Path]) -> Optional[Path]:
     path = resolve_db_path(db_path)
-    return path if path.is_file() else None
+    return path if trail_db_exists(path) else None
 
 
 def _has_snapshot_table(conn: sqlite3.Connection) -> bool:
@@ -244,7 +245,7 @@ def query_metric_snapshots(
     """The latest ``limit`` matching snapshots, oldest -> newest (``order="desc"`` for newest first).
 
     Returns ``[]`` when `trail.db` does not exist; never creates it. Raises ``ValueError`` on
-    an invalid ``since`` or ``order``.
+    an invalid ``since`` or ``order`` and ``OSError`` when the path exists but is not a regular file.
     """
     if order not in ("asc", "desc"):
         raise ValueError("order must be 'asc' or 'desc'")

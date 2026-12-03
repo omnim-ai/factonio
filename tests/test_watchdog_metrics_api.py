@@ -330,7 +330,7 @@ class TestWatchdogMetricsAndApi(unittest.TestCase):
 
                 r = client.patch(
                     f"{base}/repos/acme-sample",
-                    json={"merge_policy": "auto", "max_fix_rounds": 4, "default_branch": "develop",
+                    json={"confirmed": True, "merge_policy": "auto", "max_fix_rounds": 4, "default_branch": "develop",
                           "design_provider": "off", "design_approval": "auto"},
                 )
                 self.assertEqual(r.status_code, 200, r.text)
@@ -345,7 +345,7 @@ class TestWatchdogMetricsAndApi(unittest.TestCase):
                 self.assertEqual(repo["resolved_design_provider"], "off")
                 self.assertEqual(repo["design_approval"], "auto")
 
-                r = client.patch(f"{base}/repos/acme-sample", json={"design_provider": None, "design_approval": "inherit"})
+                r = client.patch(f"{base}/repos/acme-sample", json={"confirmed": True, "design_provider": None, "design_approval": "inherit"})
                 self.assertEqual(r.status_code, 200, r.text)
                 repo = r.json()["repo"]
                 self.assertIsNone(repo["design_provider"])
@@ -358,7 +358,7 @@ class TestWatchdogMetricsAndApi(unittest.TestCase):
                 self.assertEqual(legacy["defaults"]["design_provider"], "auto")
                 self.assertEqual(legacy["repos"][0]["effective_design_provider"], "auto")
                 self.assertEqual(legacy["repos"][0]["resolved_design_provider"], "hermes")
-                r = client.patch(f"{base}/repos/acme-sample", json={"design_provider": "auto"})
+                r = client.patch(f"{base}/repos/acme-sample", json={"confirmed": True, "design_provider": "auto"})
                 self.assertEqual(r.status_code, 422, r.text)
                 save_settings({"design_provider": "hermes"})
 
@@ -382,12 +382,12 @@ class TestWatchdogMetricsAndApi(unittest.TestCase):
                 ]
                 for payload in bad:
                     with self.subTest(payload=payload):
-                        r = client.patch(f"{base}/repos/acme-sample", json=payload)
+                        r = client.patch(f"{base}/repos/acme-sample", json={**payload, "confirmed": True} if isinstance(payload, dict) else payload)
                         self.assertEqual(r.status_code, 422, r.text)
                 after = json.loads((home / "plugin-data" / "factonio" / "repos.json").read_text(encoding="utf-8"))
                 self.assertEqual(before, after)
 
-                r = client.patch(f"{base}/repos/nope-missing", json={"merge_policy": "ask"})
+                r = client.patch(f"{base}/repos/nope-missing", json={"confirmed": True, "merge_policy": "ask"})
                 self.assertEqual(r.status_code, 404, r.text)
 
                 r = client.get(f"{base}/repos")
@@ -422,7 +422,7 @@ class TestWatchdogMetricsAndApi(unittest.TestCase):
 
             for value in ("ask", "auto"):
                 with self.subTest(value=value):
-                    r = client.patch(f"{base}/repos/acme-sample", json={"publish_policy": value})
+                    r = client.patch(f"{base}/repos/acme-sample", json={"confirmed": True, "publish_policy": value})
                     self.assertEqual(r.status_code, 200, r.text)
                     self.assertEqual(r.json()["repo"]["publish_policy"], value)
                     stored = json.loads(repos_json.read_text(encoding="utf-8"))["acme-sample"]
@@ -431,7 +431,7 @@ class TestWatchdogMetricsAndApi(unittest.TestCase):
             before = repos_json.read_text(encoding="utf-8")
             for bad in ("always", None, "", 1, True, ["ask"]):
                 with self.subTest(bad=bad):
-                    r = client.patch(f"{base}/repos/acme-sample", json={"publish_policy": bad})
+                    r = client.patch(f"{base}/repos/acme-sample", json={"confirmed": True, "publish_policy": bad})
                     self.assertEqual(r.status_code, 422, r.text)
             self.assertEqual(repos_json.read_text(encoding="utf-8"), before)
 
@@ -504,7 +504,7 @@ def _seed_enrichment_db(db_path: Path, now_ts: float) -> None:
 
         # Black-box verify done without verdict metadata -> fallback pass.
         task(conn, "t_vb_ok", "[verify:blackbox] acme/api#8", "done", "ws-b", "sess_b", "factonio:verify-blackbox",
-             now_ts - 300, started_at=now_ts - 300, completed_at=now_ts - 250, result="All holdouts passed")
+             now_ts - 300, started_at=now_ts - 300, completed_at=now_ts - 250, result="All scenarios passed")
         run(conn, "t_vb_ok", "completed", now_ts - 300, now_ts - 250, "completed")
 
         # Running implement card: one finished crashed run (60s) + live in-flight run (120s).
@@ -562,7 +562,7 @@ class TestCardsEnrichment(_SeededHome):
 
         vb_ok = cards["t_vb_ok"]
         self.assertEqual(vb_ok["verdict"], "pass")
-        self.assertEqual(vb_ok["summary"], "All holdouts passed")  # falls back to tasks.result
+        self.assertEqual(vb_ok["summary"], "All scenarios passed")  # falls back to tasks.result
 
         live = cards["t_live"]
         self.assertIsNone(live["last_outcome"])
@@ -882,7 +882,7 @@ _UNENRICHED = {
     # Opt-in `summaries.db` fields: empty while no summary row exists.
     "display_name": None, "unit_names": {}, "panel_summaries": {}, "gate_summaries": {},
 }
-_LEGACY_MODE = {"kind": None, "read_only": False, "report_path": None, "report_exists": False, **_UNENRICHED}
+_LEGACY_MODE = {"kind": None, "read_only": False, "report_exists": False, **_UNENRICHED}
 
 
 class TestWorkstreamModes(unittest.TestCase):
@@ -961,22 +961,16 @@ class TestWorkstreamModes(unittest.TestCase):
             self.assertEqual(set(ws), {"ws-legacy", "ws-inv", "ws-inv-tag", "ws-inv-hold", "ws-feat", "ws-refactor",
                                        "ws-perf", "ws-trail"})
             self.assertEqual(ws["ws-legacy"], _LEGACY_MODE)
-            self.assertEqual(ws["ws-inv"], {"kind": "investigate", "read_only": True, "report_path": str(report),
-                                            "report_exists": True, **_UNENRICHED,
-                                            "closed": True, "closed_reason": "investigation_complete"})
+            # A card-stamped report path is never trusted or exposed: only runs/<tenant>/investigation.md counts.
+            for t in ("ws-inv", "ws-inv-tag", "ws-inv-hold"):
+                self.assertEqual(ws[t], {"kind": "investigate", "read_only": True, "report_exists": False, **_UNENRICHED})
             fallback = runs_dir / "ws-inv-tag" / "investigation.md"
-            self.assertEqual(ws["ws-inv-tag"], {"kind": "investigate", "read_only": True, "report_path": str(fallback),
-                                                "report_exists": False, **_UNENRICHED})
-            self.assertEqual(ws["ws-inv-hold"], {"kind": "investigate", "read_only": True, "report_path": None,
-                                                 "report_exists": False, **_UNENRICHED})
-            self.assertEqual(ws["ws-feat"], {"kind": "feature", "read_only": False, "report_path": None,
-                                             "report_exists": False, **_UNENRICHED})
+            self.assertEqual(ws["ws-feat"], {"kind": "feature", "read_only": False, "report_exists": False, **_UNENRICHED})
             self.assertEqual(ws["ws-refactor"]["kind"], "refactor")
             self.assertEqual(ws["ws-perf"]["kind"], "perf")
             self.assertEqual(ws["ws-trail"]["kind"], "perf")  # trail.db wins over the card header
             for t in ("ws-refactor", "ws-perf", "ws-trail"):
-                self.assertEqual({k: ws[t][k] for k in ("read_only", "report_path", "report_exists")},
-                                 {"read_only": False, "report_path": None, "report_exists": False})
+                self.assertEqual((ws[t]["read_only"], ws[t]["report_exists"]), (False, False))
             by_id = {c["id"]: c for c in data["cards"]}
             self.assertIsNone(by_id["t_legacy"]["workstream_kind"])
             self.assertIsNone(by_id["t_legacy_impl"]["workstream_kind"])
@@ -995,6 +989,10 @@ class TestWorkstreamModes(unittest.TestCase):
             fallback.write_text("# Findings\n", encoding="utf-8")
             self.assertTrue(metrics.thread_cards(home / "kanban.db", tenant="ws-inv-tag")["workstreams"]["ws-inv-tag"]
                             ["report_exists"])
+            (runs_dir / "ws-inv").mkdir()
+            (runs_dir / "ws-inv" / "investigation.md").write_text("# Root cause\n", encoding="utf-8")
+            inv = metrics.thread_cards(home / "kanban.db", tenant="ws-inv")["workstreams"]["ws-inv"]
+            self.assertEqual((inv["report_exists"], inv["closed_reason"]), (True, "investigation_complete"))
 
             # An explicitly queried tenant with no cards still gets a (legacy) entry.
             only = metrics.thread_cards(home / "kanban.db", tenant="ws-empty")
@@ -1027,8 +1025,7 @@ class TestWorkstreamModes(unittest.TestCase):
             trail.log_decision("start_workstream", tenant="ws-legacy", evidence={"kind": "quick"})
             client = _api()
             body = client.get("/api/plugins/factonio/cards?tenant=ws-legacy").json()
-            self.assertEqual(body["workstreams"], {"ws-legacy": {"kind": "quick", "read_only": False, "report_path": None,
-                                                                 "report_exists": False, **_UNENRICHED}})
+            self.assertEqual(body["workstreams"], {"ws-legacy": {**_LEGACY_MODE, "kind": "quick"}})
             self.assertEqual({c["workstream_kind"] for c in body["cards"]}, {"quick"})
             inv = client.get("/api/plugins/factonio/cards?tenant=ws-inv").json()["workstreams"]["ws-inv"]
             self.assertEqual((inv["kind"], inv["report_exists"]), ("investigate", False))
@@ -1521,11 +1518,11 @@ class TestHarnessSummary(unittest.TestCase):
             store = home / "plugin-data" / "factonio" / "repos.json"
             before = store.read_bytes()
             for payload in ({"harness": {"present": True}}, {"merge_policy": "ask", "harness": None}):
-                r = client.patch(f"{base}/repos/acme-good", json=payload)
+                r = client.patch(f"{base}/repos/acme-good", json={**payload, "confirmed": True})
                 self.assertEqual(r.status_code, 422, r.text)
             self.assertEqual(store.read_bytes(), before)
             with mock.patch.object(mod, "detect_claude_design_support", return_value=no_claude):
-                r = client.patch(f"{base}/repos/acme-good", json={"merge_policy": "ask"})
+                r = client.patch(f"{base}/repos/acme-good", json={"confirmed": True, "merge_policy": "ask"})
             self.assertEqual(r.status_code, 200, r.text)
             self.assertEqual(r.json()["repo"]["harness"]["required_hooks"], 4)
 
@@ -3222,8 +3219,8 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
             self.assertEqual(len(pages[100]["cards"]), 2)
             ws = pages[1]["workstreams"]["ws-inv"]
             self.assertEqual(ws, pages[100]["workstreams"]["ws-inv"])
-            self.assertEqual((ws["kind"], ws["read_only"], ws["report_path"], ws["report_exists"]),
-                             ("investigate", True, str(report), True))
+            self.assertEqual((ws["kind"], ws["read_only"], ws["report_exists"]), ("investigate", True, True))
+            self.assertNotIn("report_path", ws)
             self.assertEqual((ws["closed"], ws["closed_reason"]), (True, "investigation_complete"))
             self.assertEqual(pages[1]["cards"][0]["workstream_kind"], "investigate")
 
@@ -3231,8 +3228,7 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
             pages = {limit: metrics.thread_cards(db, tenant="ws-inv", limit=limit) for limit in (1, 100)}
             ws = pages[1]["workstreams"]["ws-inv"]
             self.assertEqual(ws, pages[100]["workstreams"]["ws-inv"])
-            self.assertEqual((ws["kind"], ws["read_only"], ws["report_path"], ws["report_exists"]),
-                             ("feature", False, None, False))
+            self.assertEqual((ws["kind"], ws["read_only"], ws["report_exists"]), ("feature", False, False))
             self.assertFalse(ws["closed"])
 
     def test_retry_limit_from_body_repository_stamp_only(self):
@@ -3563,13 +3559,13 @@ class TestRegistryRetryAliases(unittest.TestCase):
             client = _api()
             url = "/api/plugins/factonio/repos/acme-sample"
             before = self._store(home)
-            res = client.patch(url, json={"max_fix_rounds": 0})
+            res = client.patch(url, json={"confirmed": True, "max_fix_rounds": 0})
             self.assertEqual(res.status_code, 422, res.text)
             self.assertEqual(self._store(home), before)
-            res = client.patch(url, json={"merge_policy": "ask"})
+            res = client.patch(url, json={"confirmed": True, "merge_policy": "ask"})
             self.assertEqual((res.status_code, res.json()["repo"]["max_fix_rounds"]), (200, 4))
             self.assertEqual(self._stored(home)["max_retries"], 4)
-            res = client.patch(url, json={"max_fix_rounds": 8})
+            res = client.patch(url, json={"confirmed": True, "max_fix_rounds": 8})
             self.assertEqual((res.status_code, res.json()["repo"]["max_fix_rounds"]), (200, 8), res.text)
             served = {r["slug"]: r["max_fix_rounds"] for r in client.get("/api/plugins/factonio/repos").json()["repos"]}
             self.assertEqual(served["acme-sample"], 8)

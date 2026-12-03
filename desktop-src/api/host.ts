@@ -1,5 +1,5 @@
 import type { HostComposer, PluginContext, ReadableAtom } from '@hermes/plugin-sdk'
-import { formatReplyPrompt } from '../pure/barrier'
+import { formatReplyPrompt, safeHttpsUrl } from '../pure/barrier'
 import { PANE_ID, ROUTE_PATH } from '../pure/constants'
 import type { Card } from '../types/domain'
 import { host, useState } from './runtime'
@@ -36,7 +36,10 @@ export function revealSidebar() {
   else host.navigate(ROUTE_PATH)
 }
 
-export function openExternalUrl(ctx: PluginContext, url: string) {
+// Only a barrier-clean `https:` URL (`safeHttpsUrl`) is ever opened; anything else is dropped silently.
+export function openExternalUrl(ctx: PluginContext, raw: string) {
+  const url = safeHttpsUrl(raw)
+  if (url === null) return
   const fallback = () => {
     try { globalThis.window?.open?.(url, '_blank', 'noopener,noreferrer') } catch { /* ignore */ }
   }

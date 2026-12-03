@@ -38,8 +38,15 @@ from .vocabulary import (
     normalize_card_phase,
 )
 
-_PR_REF_RE = re.compile(r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#(\d+)")
-_PR_URL_RE = re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/(\d+)")
+_PR_REF_RE = re.compile(r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]{0,17})(?![0-9])")
+_PR_URL_PATTERN = r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]{0,17})"
+# Structured `published_pr` / `pr_url` values must be exactly one PR URL (fullmatch).
+_PR_URL_RE = re.compile(_PR_URL_PATTERN)
+# Free text is scanned token by token: a whitespace-delimited token, or a markdown link `[label](target)` that
+# starts one. Only a token / link target that, once its outer wrappers are stripped, is exactly one PR URL counts,
+# so a PR URL embedded in another URL's path or query string never does.
+_TEXT_TOKEN_RE = re.compile(r"(?<!\S)[(<{\"'`*_~]*\[[^\]\n]*\]\(([^\s()]+)\)|\S+")
+_TOKEN_WRAPPERS = "()<>[]{}\"'`*_~.,;:!?"
 
 # Panel identity (id, rigor, vendor) is parsed independently of the free-form display `model=` label,
 # so no label content can make a lane vanish from aggregation.
@@ -67,6 +74,12 @@ _REPO_LINE_RE = re.compile(r"^- Repository: `([^`\n]+)`", re.MULTILINE)
 # `Unit` stamps: the orchestrator-written backticked line, or a strict single-token line (no prose).
 _UNIT_STAMP_RE = re.compile(r"^- Unit: `([^`\n]*)`[ \t\r]*$", re.MULTILINE)
 _UNIT_BARE_RE = re.compile(r"^- Unit: ([^\s`]+)[ \t\r]*$", re.MULTILINE)
+# Any level-2 Markdown heading line, however indented and whether `##` is followed by spaces, a tab or nothing.
+_SECTION_HEADING_RE = re.compile(r"^[ \t]*##(?:[ \t]|$)", re.MULTILINE)
+# Free-text sections a card body may carry; a body that opens with one has no trusted header at all.
+_UNTRUSTED_HEADING_RE = re.compile(
+    r"[ \t]*##[ \t]+(?:Request|Unit|Brief|Description|Problem|Instructions|Prior Institutional Memory)", re.IGNORECASE
+)
 # Evidence keys naming a spawned Code Check / Behavior Check card: canonical first, then legacy.
 _CODE_TASK_KEYS: tuple[str, ...] = ("verify_code_task_id", "verify_diff_task_id")
 _BEHAVIOR_TASK_KEYS: tuple[str, ...] = ("verify_behavior_task_id", "verify_blackbox_task_id")
@@ -146,9 +159,26 @@ def parse_json_dict(raw: Any) -> dict[str, Any]:
     return {}
 
 
+def _trusted_header(body: Any) -> str:
+    """The orchestrator-written card header: everything before the first ``##`` heading after the leading one.
+
+    Card stamps live in this header; free text (``## Request``, ``## Unit``, ``## Brief``, ...) follows it, so
+    stamp parsers read only the header and untrusted prose can never forge a stamp. A body that opens with
+    such a free-text heading has no header, and non-strings read as ``""`` too. CRLF and bare CR line endings
+    are normalized to LF first, so a ``##\\r\\n`` heading ends the header exactly like ``##\\n``.
+    """
+    if not isinstance(body, str):
+        return ""
+    text = body.replace("\r\n", "\n").replace("\r", "\n")
+    if _UNTRUSTED_HEADING_RE.match(text):
+        return ""
+    cut = next((m.start() for m in _SECTION_HEADING_RE.finditer(text) if m.start() > 0), len(text))
+    return text[:cut]
+
+
 def parse_panel_tag(body: Any) -> Optional[dict[str, Any]]:
-    """Parse the ``- Verification panel: `vp_...` (rigor=..., vendor=..., model=...)`` card stamp."""
-    text = str(body or "")
+    """Parse the ``- Verification panel: `vp_...` (rigor=..., vendor=..., model=...)`` card header stamp."""
+    text = _trusted_header(body)
     m = _PANEL_TAG_RE.search(text)
     if not m:
         return None
@@ -162,8 +192,8 @@ def parse_panel_tag(body: Any) -> Optional[dict[str, Any]]:
 
 
 def parse_arena_tag(body: Any) -> Optional[dict[str, Optional[str]]]:
-    """Parse the ``- Arena: `ar_...` (role=..., target=..., [slot=...,] vendor=..., model=...)`` card stamp."""
-    text = str(body or "")
+    """Parse the ``- Arena: `ar_...` (role=..., target=..., [slot=...,] vendor=..., model=...)`` card header stamp."""
+    text = _trusted_header(body)
     m = _ARENA_TAG_RE.search(text)
     if not m:
         return None
@@ -184,12 +214,13 @@ def parse_workstream_mode(task: Mapping[str, Any], runs: Optional[list[dict[str,
     """``{kind, report_path}`` stamped on a workstream card, or ``None`` for cards without mode data.
 
     Sources, in order: the ``- Mode:`` header line, the ``[define] [investigate]`` title tag, then a
-    mode contract heading. ``report_path`` is only set for ``investigate``: the
+    mode contract heading anywhere in the body. ``report_path`` is only set for ``investigate``: the header's
     ``- Investigation report path:`` line, else the latest run's ``metadata.report_path``.
     """
     body = str(task.get("body") or "")
+    header = _trusted_header(body)
     kind: Optional[str] = None
-    m = _MODE_LINE_RE.search(body)
+    m = _MODE_LINE_RE.search(header)
     if m and m.group(1) in WORKSTREAM_KINDS:
         kind = m.group(1)
     elif "[define] [investigate]" in str(task.get("title") or "").lower():
@@ -201,7 +232,7 @@ def parse_workstream_mode(task: Mapping[str, Any], runs: Optional[list[dict[str,
         return None
     report_path: Optional[str] = None
     if kind == "investigate":
-        rm = _REPORT_LINE_RE.search(body)
+        rm = _REPORT_LINE_RE.search(header)
         if rm:
             report_path = rm.group(1).strip()
         elif runs:
@@ -217,19 +248,29 @@ def _unit_or_none(raw: str) -> Optional[str]:
         return None
 
 
-def parse_unit_slug(body: Any) -> Optional[str]:
-    """The `Unit` slug stamped on a card body (``- Unit: `<slug>```), or ``None``.
+def unit_slug_anywhere(text: Any) -> Optional[str]:
+    """The single valid `Unit` slug of every ``- Unit:`` line anywhere in ``text``, or ``None``.
 
-    Fail closed: ``None`` for a non-string body, no stamp, any stamp that fails `validate_unit_slug`
+    Fail closed: ``None`` for a non-string, no stamp, any stamp that fails `validate_unit_slug`
     (malformed, control characters, Information Barrier reference) or two stamps naming different Units.
+    Card generation uses this to refuse any stray stamp; reading a card uses `parse_unit_slug`.
     """
-    if not isinstance(body, str):
+    if not isinstance(text, str):
         return None
-    raws = [m.group(1) for regex in (_UNIT_STAMP_RE, _UNIT_BARE_RE) for m in regex.finditer(body)]
+    raws = [m.group(1) for regex in (_UNIT_STAMP_RE, _UNIT_BARE_RE) for m in regex.finditer(text)]
     slugs = {_unit_or_none(raw) for raw in raws}
     if len(slugs) != 1 or None in slugs:
         return None
     return slugs.pop()
+
+
+def parse_unit_slug(body: Any) -> Optional[str]:
+    """The `Unit` slug stamped in a card body's trusted header (``- Unit: `<slug>```), or ``None``.
+
+    Only `_trusted_header` is read, so a ``- Unit:`` line in free text below it never counts; the header
+    itself fails closed like `unit_slug_anywhere`.
+    """
+    return unit_slug_anywhere(_trusted_header(body))
 
 
 def _known_vendor(vendor: Any) -> Optional[str]:
@@ -403,7 +444,7 @@ def aggregate_panel_verdicts(lanes: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def local_target_from_body(body: Any) -> Optional[dict[str, Any]]:
-    text = str(body or "")
+    text = _trusted_header(body)
     m = _LOCAL_TARGET_RE.search(text)
     if not m:
         return None
@@ -881,25 +922,26 @@ def extract_pr_ref(task: dict[str, Any], runs: list[dict[str, Any]]) -> Optional
         meta = parse_json_dict(r.get("metadata"))
         pr_url = meta.get("published_pr") or meta.get("pr_url")
         if isinstance(pr_url, str):
-            m = _PR_URL_RE.search(pr_url)
+            m = _PR_URL_RE.fullmatch(pr_url)
             if m:
                 return {"repo": m.group(1), "number": int(m.group(2)), "url": pr_url}
-        pr_num = meta.get("pr_number")
+        pr_num = _positive_int(meta.get("pr_number"))
         pr_repo = meta.get("repo")
-        if pr_num and pr_repo:
+        if pr_num is not None and pr_repo:
             return {
                 "repo": str(pr_repo),
-                "number": int(pr_num),
-                "url": f"https://github.com/{pr_repo}/pull/{int(pr_num)}",
+                "number": pr_num,
+                "url": f"https://github.com/{pr_repo}/pull/{pr_num}",
             }
     return pr_ref_from_text(task)
 
 
 def pr_ref_from_text(task: dict[str, Any]) -> Optional[dict[str, Any]]:
     blob = f"{task.get('title') or ''}\n{task.get('body') or ''}\n{task.get('result') or ''}"
-    m_url = _PR_URL_RE.search(blob)
-    if m_url:
-        return {"repo": m_url.group(1), "number": int(m_url.group(2)), "url": m_url.group(0)}
+    for tok in _TEXT_TOKEN_RE.finditer(blob):
+        m_url = _PR_URL_RE.fullmatch((tok.group(1) or tok.group(0)).strip(_TOKEN_WRAPPERS))
+        if m_url:
+            return {"repo": m_url.group(1), "number": int(m_url.group(2)), "url": m_url.group(0)}
     m_ref = _PR_REF_RE.search(blob)
     if m_ref:
         return {

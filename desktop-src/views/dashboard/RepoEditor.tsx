@@ -306,7 +306,7 @@ export function RepoEditor({ ctx, repo, defaults, reposQ, editorId, saving, setS
     setApiError(null)
     setSaving(true)
     try {
-      await ctx.rest<unknown>('/repos/' + encodeURIComponent(repo.slug), { method: 'PATCH', body: changes })
+      await ctx.rest<unknown>('/repos/' + encodeURIComponent(repo.slug), { method: 'PATCH', body: { ...changes, confirmed: true } })
     } catch (err) {
       setApiError(describeSaveError(err))
       setSaving(false)

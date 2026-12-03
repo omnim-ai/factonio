@@ -396,13 +396,13 @@ class TestGeneratedRebuildCommandConfig(unittest.TestCase):
             _register(home)
             repo = plugin_api._serialize_repo("acme-sample", _store(home)["acme-sample"], load_settings())
             self.assertIsNone(repo["generated_rebuild_command"])
-            res = plugin_api.patch_repo("acme-sample", payload={"generated_rebuild_command": ["make", "gen"]},
+            res = plugin_api.patch_repo("acme-sample", payload={"confirmed": True, "generated_rebuild_command": ["make", "gen"]},
                                         profile=None)
             self.assertEqual(res["repo"]["generated_rebuild_command"], ["make", "gen"])
             before = _store(home)
             for bad in ("make gen", [], [""], ["-x"], [1], ["a\nb"], ["/path/build "], [" bun", "run"]):
                 with self.subTest(bad=bad), self.assertRaises(HTTPException) as ctx:
-                    plugin_api.patch_repo("acme-sample", payload={"generated_rebuild_command": bad,
+                    plugin_api.patch_repo("acme-sample", payload={"confirmed": True, "generated_rebuild_command": bad,
                                                                   "merge_policy": "ask"}, profile=None)
                 self.assertEqual(ctx.exception.status_code, 422)
             self.assertEqual(_store(home), before)
@@ -411,7 +411,7 @@ class TestGeneratedRebuildCommandConfig(unittest.TestCase):
             save_settings({"repos": repos})
             repo = plugin_api._serialize_repo("acme-sample", _store(home)["acme-sample"], load_settings())
             self.assertIsNone(repo["generated_rebuild_command"])
-            plugin_api.patch_repo("acme-sample", payload={"generated_rebuild_command": None}, profile=None)
+            plugin_api.patch_repo("acme-sample", payload={"confirmed": True, "generated_rebuild_command": None}, profile=None)
             self.assertNotIn("generated_rebuild_command", _store(home)["acme-sample"])
 
     def test_dashboard_get_single_repo_route(self):
@@ -426,7 +426,7 @@ class TestGeneratedRebuildCommandConfig(unittest.TestCase):
             app.include_router(plugin_api.router, prefix="/api/plugins/factonio")
             client = TestClient(app)
             base = "/api/plugins/factonio/repos"
-            self.assertEqual(client.patch(f"{base}/acme-sample", json={"generated_rebuild_command": ["make", "gen"]})
+            self.assertEqual(client.patch(f"{base}/acme-sample", json={"confirmed": True, "generated_rebuild_command": ["make", "gen"]})
                              .status_code, 200)
             listed = {r["slug"]: r for r in client.get(base).json()["repos"]}
             resp = client.get(f"{base}/acme-sample")

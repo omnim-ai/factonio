@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import contextlib
 import importlib.util
+import json
 import os
 import subprocess
 import sys
@@ -543,3 +544,59 @@ class TestMergePrRoute(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCardsMetricsAndPanelRouteBarrier(unittest.TestCase):
+    """`GET /cards` scrubs its whole payload, `GET /metrics/history` errors are opaque, `panel_id` is strict."""
+
+    def _client(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from factonio.dashboard import plugin_api
+
+        app = FastAPI()
+        app.include_router(plugin_api.router, prefix="/api/plugins/factonio")
+        return plugin_api, TestClient(app)
+
+    def test_cards_scrubs_every_raw_kanban_field_and_keeps_ints(self):
+        tainted = "see /runs/x/hold-out/case.md"
+        card = {"id": "t_1", "title": tainted, "block_reason": tainted, "summary": tainted, "last_error": tainted,
+                "pr": {"repo": "o/r", "number": 7, "url": f"https://github.com/o/r/pull/7?{tainted}"},
+                "local_target": {"branch": tainted, "head_sha": "a" * 40}, "runs": 2, "duration": float("nan")}
+        payload = {"cards": [card], "counts": {"running": 1, "total": 3}, "arenas": [{"arena_id": "ar_1", "target": tainted}],
+                   "workstreams": {"ws": {"kind": "feature", "report_exists": False, "holdout_dir": "/x", "note": tainted}}}
+        with isolated_hermes_home():
+            api, client = self._client()
+            with mock.patch.object(api._metrics, "thread_cards", return_value=payload):
+                body = client.get("/api/plugins/factonio/cards").json()
+        self.assertNotIn("hold", json.dumps(body).lower())
+        self.assertEqual({k: body["cards"][0][k] for k in ("title", "block_reason", "summary", "last_error")},
+                         dict.fromkeys(("title", "block_reason", "summary", "last_error"), "[redacted]"))
+        self.assertEqual((body["cards"][0]["pr"]["url"], body["cards"][0]["local_target"]["branch"]), ("[redacted]", "[redacted]"))
+        self.assertEqual((body["counts"], body["cards"][0]["runs"], body["cards"][0]["duration"]), ({"running": 1, "total": 3}, 2, None))
+        self.assertEqual((body["arenas"][0]["target"], body["workstreams"]["ws"]), ("[redacted]", {"kind": "feature", "report_exists": False, "note": "[redacted]"}))
+
+    def test_metrics_history_failures_are_an_opaque_503(self):
+        import sqlite3
+
+        with isolated_hermes_home():
+            api, client = self._client()
+            for exc in (sqlite3.OperationalError("unable to open /home/u/.hermes/trail.db"), PermissionError("/secret/trail.db")):
+                with self.subTest(exc=type(exc).__name__), mock.patch.object(api._trail, "metrics_history_payload", side_effect=exc):
+                    r = client.get("/api/plugins/factonio/metrics/history")
+                    self.assertEqual((r.status_code, r.json()), (503, {"detail": "trail.db metric history unavailable"}))
+
+    def test_panel_id_must_be_vp_and_lowercase_hex(self):
+        with isolated_hermes_home():
+            api, client = self._client()
+            url = "/api/plugins/factonio/panels/evaluate"
+            with mock.patch.object(api._orchestrator, "evaluate_verification_panel", return_value={"ok": True}) as ev:
+                for bad in ("vp_%", "vp__", "vp_abc", "vp_" + "a" * 33, "vp_ABCDEF", "vp_abcdeg", "xp_abcdef", "vp_abcdef\n",
+                            " vp_abcdef", "vp_abc def", "vp_abcdef%", "ar_abcdef", 7):
+                    with self.subTest(bad=bad):
+                        self.assertEqual(client.post(url, json={"panel_id": bad}).status_code, 422)
+                ev.assert_not_called()
+                for good in ("vp_abcdef", "vp_8c9d16e48b", "vp_" + "0" * 32):
+                    self.assertEqual(client.post(url, json={"panel_id": good}).status_code, 200)
+            self.assertEqual([c.kwargs["panel_id"] for c in ev.call_args_list], ["vp_abcdef", "vp_8c9d16e48b", "vp_" + "0" * 32])

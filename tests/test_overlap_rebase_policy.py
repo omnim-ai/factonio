@@ -625,14 +625,14 @@ class TestOverlapRebasePolicyAdapters(unittest.TestCase):
                              (None, "strict"))
             self.assertEqual(plugin_api._repo_defaults(load_settings())["overlap_rebase_policy"], "strict")
 
-            plugin_api.patch_repo("acme-sample", payload={"overlap_rebase_policy": "conflicts_only"}, profile=None)
+            plugin_api.patch_repo("acme-sample", payload={"confirmed": True, "overlap_rebase_policy": "conflicts_only"}, profile=None)
             repo = plugin_api._serialize_repo("acme-sample", _store(home)["acme-sample"], load_settings())
             self.assertEqual((repo["overlap_rebase_policy"], repo["effective_overlap_rebase_policy"]),
                              ("conflicts_only", "conflicts_only"))
             before = _store(home)
             for bad in ("", "default", 3, "loose"):
                 with self.subTest(bad=bad), self.assertRaises(HTTPException) as ctx:
-                    plugin_api.patch_repo("acme-sample", payload={"overlap_rebase_policy": bad}, profile=None)
+                    plugin_api.patch_repo("acme-sample", payload={"confirmed": True, "overlap_rebase_policy": bad}, profile=None)
                 self.assertEqual(ctx.exception.status_code, 422)
             self.assertEqual(_store(home), before)
 
@@ -642,7 +642,7 @@ class TestOverlapRebasePolicyAdapters(unittest.TestCase):
                     repo = plugin_api._serialize_repo("acme-sample", _store(home)["acme-sample"], load_settings())
                     self.assertIsNone(repo["effective_overlap_rebase_policy"])
                     self.assertNotEqual(repo["overlap_rebase_policy"], "conflicts_only")
-            plugin_api.patch_repo("acme-sample", payload={"overlap_rebase_policy": None}, profile=None)
+            plugin_api.patch_repo("acme-sample", payload={"confirmed": True, "overlap_rebase_policy": None}, profile=None)
             save_settings({"default_overlap_rebase_policy": "conflicts_only"})
             self.assertEqual(plugin_api._safe_overlap_rebase_policy(), "conflicts_only")
             save_settings({"default_overlap_rebase_policy": "loose"})
