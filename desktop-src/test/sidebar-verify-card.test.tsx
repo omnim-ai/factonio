@@ -4,12 +4,13 @@
 import { describe, expect, test } from 'bun:test'
 import { STYLES } from '../styles/styles'
 import type { HostNode, Mounted } from './harness'
-import { byCls, env, expandDisclosures, find, findAll, fire, get, hasCls, makeStorage, mountPane, normText, unitByKey } from './harness'
+import { byAttr, byCls, env, expandDisclosures, find, findAll, fire, get, hasCls, makeStorage, mountPane, normText, selectStage, unitByKey } from './harness'
 
 const T = 'acme-api-verify'
 const at = (s: number) => 1_800_000_000 + s
 const TS = '2027-03-01T00:00:00Z'
-const base = { provider: 'anthropic', model: 'claude-sonnet-4-5', parents: [], block_kind: null, block_reason: null, pr: null, runs: 1, verdict: null, last_outcome: 'completed', last_error: null, summary: null, completed_at: null }
+// A house model names no vendor family, so these cells keep their status words (lab rows: see below).
+const base = { provider: 'custom', model: 'house-model', parents: [], block_kind: null, block_reason: null, pr: null, runs: 1, verdict: null, last_outcome: 'completed', last_error: null, summary: null, completed_at: null }
 const pr = (n: number) => ({ repo: 'acme/api', number: n, url: `https://github.com/acme/api/pull/${n}` })
 const c = (o: Record<string, unknown> & { at?: number }) => ({ ...base, tenant: T, status: 'done', created_at: at(o.at ?? 0), ...o })
 const counts = (o: Record<string, number> = {}) => ({ harness_passed: 3, harness_total: 3, formal_hooks: 1, formal_stale: 0, ci_passed: 0, ci_failed: 0, ci_pending: 0, gate_loosening_findings: 0, ...o })
@@ -156,6 +157,92 @@ describe('Verify cells select their own detail', () => {
   })
 })
 
+// --- AI Verification lab rows -------------------------------------------------------------------------
+
+// #20 standard running Code (vendor inferred from openai/gpt) + queued Behavior; #21 standard decided
+// (stamped `vendor`, a reject and a router-inferred pass); #22 a high-Rigor unit with a Code and a
+// Behavior Verification Panel; #23 tainted / unknown vendors fall back to words; #24 is #21 in canonical phases.
+const L = 'acme-api-labs'
+const lc = (o: Record<string, unknown> & { at?: number }) => c({ tenant: L, ...o })
+const gpt = { provider: 'openai', model: 'gpt-6.1-sol' }
+const li = (n: number) => lc({ id: `li${n}`, phase: 'implement', title: `[implement] u${n}`, pr: pr(n), at: n * 10 })
+const lv = (n: number, id: string, phase: string, o: Record<string, unknown>) => lc({ id, phase, title: `[${phase}] u${n} ${id}`, pr: pr(n), parents: [`li${n}`], at: n * 10 + 1, ...o })
+const lane = (n: number, id: string, phase: string, panel: string, vendor: string, o: Record<string, unknown>) => lv(n, id, phase, { panel_id: panel, panel_vendor: vendor, ...o })
+const LAB_CARDS = [
+  li(20), lv(20, 'd20', 'verify-diff', { ...gpt, status: 'running', active_duration_seconds: 252, elapsed_seconds: 260 }), lv(20, 'b20', 'verify-blackbox', { ...gpt, status: 'ready', elapsed_seconds: 40 }),
+  li(21), lv(21, 'd21', 'verify-diff', { vendor: 'google', verdict: 'reject', active_duration_seconds: 432 }), lv(21, 'b21', 'verify-blackbox', { provider: 'openrouter', model: 'anthropic/claude-opus-5', verdict: 'pass', active_duration_seconds: null, elapsed_seconds: 336 }),
+  li(22),
+  lane(22, 'd22a', 'verify-diff', 'vp_c22', 'anthropic', { verdict: 'pass', active_duration_seconds: 384 }),
+  lane(22, 'd22o', 'verify-diff', 'vp_c22', 'openai', { status: 'running', active_duration_seconds: 252 }),
+  lane(22, 'b22g', 'verify-blackbox', 'vp_b22', 'google', { verdict: 'inconclusive', active_duration_seconds: 185 }),
+  lane(22, 'b22q', 'verify-blackbox', 'vp_b22', 'openai', { status: 'ready', elapsed_seconds: 30 }),
+  li(23), lv(23, 'd23', 'verify-diff', { vendor: 'holdout', model: 'claude-opus-5', verdict: 'pass', active_duration_seconds: 60 }), lv(23, 'b23', 'verify-blackbox', { provider: 'openrouter', model: 'mystery-7', status: 'running', active_duration_seconds: 75 }),
+  li(24), lv(24, 'd24', 'verify-code', { vendor: 'google', verdict: 'reject', active_duration_seconds: 432 }), lv(24, 'b24', 'verify-behavior', { provider: 'openrouter', model: 'anthropic/claude-opus-5', verdict: 'pass', active_duration_seconds: null, elapsed_seconds: 336 }),
+]
+
+function mountLabs(): { m: Mounted; tree: unknown } {
+  env.queryData = {
+    cards: { data: { cards: LAB_CARDS, workstreams: { [L]: { kind: 'feature', max_retries: 3, merged_prs: [], mechanical_verifications: [] } } }, isLoading: false, isError: false },
+    trail: { data: { decisions: [] }, isLoading: false, isError: false },
+  }
+  const m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
+  return { m, tree: expandDisclosures(m, m.render()) }
+}
+
+/** Each cell's `data-lanes` flag and its stacked rows as [vendor, mark, timer, status], or its status word. */
+function labCells(tree: unknown, n: number) {
+  const card = get(unit(tree, n), hasCls('fc-vf-verify'))
+  return findAll(card, byCls('fc-vf-cell-m')).map(h => {
+    const rows = findAll(h.node, byCls('fc-vf-mark')).map(r => [
+      normText(get(r.node, byCls('fc-vf-mark-v'))), normText(get(r.node, byCls('fc-vf-mark-g'))),
+      normText(find(r.node, byCls('fc-vf-cell-dur'))?.node) || null, r.node.props['data-status'] ?? null,
+    ])
+    return { lanes: h.node.props['data-lanes'] ?? null, view: rows.length ? rows : normText(h.node) }
+  })
+}
+
+describe('AI Verification lab rows', () => {
+  test('standard Rigor: an active or decided Verify Card reads `<vendor> <mark> <timer>`; queued cells keep their word', () => {
+    const { tree } = mountLabs()
+    expect(labCells(tree, 20)).toEqual([{ lanes: 'true', view: [['openai', '…', '4m 12s', 'running']] }, { lanes: null, view: 'Queued' }])
+    expect(labCells(tree, 21)).toEqual([{ lanes: 'true', view: [['google', '✕', '7m 12s', 'done']] }, { lanes: 'true', view: [['anthropic', '✓', '5m 36s', 'done']] }])
+  })
+
+  test('high Rigor: each panel lane stacks on its own row with its own timer; an unstarted lane omits it', () => {
+    const { tree } = mountLabs()
+    expect(labCells(tree, 22)).toEqual([
+      { lanes: 'true', view: [['anthropic', '✓', '6m 24s', 'done'], ['openai', '…', '4m 12s', 'running']] },
+      { lanes: 'true', view: [['google', '?', '3m 5s', 'done'], ['openai', '…', null, 'ready']] },
+    ])
+  })
+
+  test('a tainted or unresolvable vendor falls back to the status word and timer, never a lab row', () => {
+    const { tree } = mountLabs()
+    expect(labCells(tree, 23)).toEqual([{ lanes: null, view: 'Passed 1m 0s' }, { lanes: null, view: 'Running 1m 15s' }])
+    expect(normText(unit(tree, 23)).toLowerCase()).not.toContain('holdout')
+  })
+
+  test('canonical and legacy wire phases render identically', () => {
+    const { tree } = mountLabs()
+    expect(labCells(tree, 24)).toEqual(labCells(tree, 21))
+  })
+
+  test('the expanded Code / Behavior popover shows a Verification model vendor chip; panel lanes and Build keep theirs', () => {
+    const { m, tree: t0 } = mountLabs()
+    const chips = (tree: unknown, id: string) => findAll(get(tree, n => n.type === 'article' && n.props['data-id'] === id, `card ${id}`), hasCls('fc-sb-vendor'))
+      .map(h => [normText(h.node), h.node.props['data-verify-vendor'] ?? null, h.node.props['data-panel-vendor'] ?? null, h.node.props['title']])
+    let tree = expandDisclosures(m, selectStage(m, t0, 'pr:acme/api#20', 'code'))
+    expect(chips(tree, 'd20')).toEqual([['openai', 'openai', null, 'Verification model vendor']])
+    tree = expandDisclosures(m, selectStage(m, tree, 'pr:acme/api#22', 'code'))
+    expect(chips(tree, 'd22a')).toEqual([['anthropic', null, 'anthropic', 'Panel lane vendor']])
+    tree = expandDisclosures(m, selectStage(m, tree, 'pr:acme/api#23', 'code'))
+    expect(chips(tree, 'd23')).toEqual([])
+    tree = expandDisclosures(m, selectStage(m, tree, 'pr:acme/api#20', 'build'))
+    expect(chips(tree, 'li20')).toEqual([])
+    expect(find(tree, byAttr('data-verify-vendor', 'holdout'))).toBeNull()
+  })
+})
+
 // --- styles ------------------------------------------------------------------------------------------
 
 const CSS = STYLES.replace(/\/\*[\s\S]*?\*\//g, '')
@@ -245,6 +332,17 @@ describe('spine geometry and Verify styles', () => {
     })
     // Same specificity, so source order decides: the container override must come last to win.
     for (const at of desktop) expect(overrides[0]?.at ?? -1).toBeGreaterThan(at)
+  })
+
+  test('lab rows stack vertically at every width; the narrow override follows the base rule', () => {
+    const lanes = rule('.fc-vf-cell-m[data-lanes="true"]')
+    for (const decl of ['flex-direction: column', 'flex-wrap: nowrap', 'align-items: stretch', 'width: 100%']) expect(lanes).toContain(decl)
+    for (const decl of ['display: flex', 'min-width: 0', 'white-space: nowrap']) expect(rule('.fc-vf-mark')).toContain(decl)
+    expect(rule('.fc-vf-mark-v')).toContain('text-overflow: ellipsis')
+    expect(rule('.fc-vf-mark > .fc-vf-cell-dur')).toContain('margin-left: auto')
+    const narrow = '.fc-vf-cell-m[data-lanes="true"] { flex: 1 0 100%; justify-content: flex-start; }'
+    const block = containers(265).find(b => b.body.includes(narrow))
+    expect(block?.at ?? -1).toBeGreaterThan(CSS.indexOf('.fc-vf-cell-m[data-lanes="true"] { padding-left: 0'))
   })
 
   test('host tokens only: no literal colors anywhere in the stylesheet', () => {

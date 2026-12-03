@@ -8,9 +8,9 @@ import type { CheckTimerView } from '../../pure/checkTimers'
 import { fmtDur } from '../../pure/formatters'
 import { BUILD_WORD, CK_ICON, CK_SR, VF_ICON, VF_WORD, checkValues, checksWord, detailAnchor, flowAria, gateNodeView, isStageRunning, pipelineChecks, retryTitle, verifyWord, wordOf } from '../../pure/pipeline'
 import type { DetailAnchor } from '../../pure/pipeline'
-import { checksTone, gateTone, laneMarks, retryChip, splitTone, stageTone } from '../../pure/sidebar'
+import { checksTone, gateTone, retryChip, splitTone, stageTone, verifyCellMarks } from '../../pure/sidebar'
 import type { GitKind, LaneMark, UnitStage } from '../../pure/sidebar'
-import type { CheckTiming, PanelLane, UnitChecks, UnitFlow } from '../../types/domain'
+import type { Card, CheckTiming, PanelLane, UnitChecks, UnitFlow } from '../../types/domain'
 
 // Sidebar Signal Spine (`.fc-vf`): a static 1px hairline rail down the left connecting Build (with
 // its `↻ n/m` Retry chip), always-visible Mechanical Verification [Harness · Formal · CI] (`Queued` until a
@@ -22,7 +22,10 @@ import type { CheckTiming, PanelLane, UnitChecks, UnitFlow } from '../../types/d
 export interface SpineProps {
   flow: UnitFlow
   checks: UnitChecks | null | undefined
+  /** Current-round lanes of every active Verification Panel of the unit. */
   lanes: readonly PanelLane[]
+  /** Current-round cards: a standard-Rigor Code / Behavior cell's lab row reads its newest Verify Card. */
+  currentCards?: readonly Card[]
   durations: Readonly<Record<'build' | 'code' | 'behavior', CardTimerTarget | null>>
   git: GitKind
   sel: string
@@ -113,8 +116,17 @@ function checksStage(p: SpineProps, c: UnitChecks) {
   </div>
 }
 
+// Lane rows stack vertically, one `<vendor> <mark> <timer>` per row; a running lane's timer ticks in its own leaf.
+function laneRow(m: LaneMark, i: number, anchorMs: number | null) {
+  return <span key={`m${i}`} className="fc-vf-mark" data-tone={m.tone} data-status={m.status ?? undefined}>
+    <span key="v" className="fc-vf-mark-v">{m.vendor}</span>
+    <b key="g" className="fc-vf-mark-g">{m.mark}</b>
+    {m.durationSeconds !== null ? <CardDuration key="d" baseSeconds={m.durationSeconds} running={m.status === 'running'} anchorMs={anchorMs} className="fc-vf-cell-dur" /> : null}
+  </span>
+}
+
 function cellMeta(marks: readonly LaneMark[], word: string, dur: CardTimerTarget | null, anchorMs: number | null): ReactNode {
-  if (marks.length) return marks.map((m, i) => <span key={`m${i}`} className="fc-vf-mark" data-tone={m.tone}>{`${m.vendor} `}<b>{m.mark}</b></span>)
+  if (marks.length) return marks.map((m, i) => laneRow(m, i, anchorMs))
   return [<span key="v" className="v">{word}</span>, dur ? <CardDuration key="d" baseSeconds={dur.baseSeconds} running={dur.running} anchorMs={anchorMs} className="fc-vf-cell-dur" /> : null]
 }
 
@@ -122,9 +134,10 @@ function verifyCell(p: SpineProps, stage: 'code' | 'behavior', state: string, ph
   const name = stage === 'code' ? 'Code' : 'Behavior'
   const word = wordOf(VF_WORD, state) ?? state
   const on = p.sel === stage
+  const marks = verifyCellMarks(p.lanes, p.currentCards ?? [], stage, phase, state)
   return <button key={stage} type="button" className="fc-vf-cell" data-node={stage} data-state={state} data-tone={stageTone(state)} data-running={running(isStageRunning(stage, p.flow, p.checks))} data-action="select-stage" data-stage={stage} aria-pressed={on ? 'true' : 'false'} aria-controls={on ? p.detailId : undefined} aria-label={`${name} Check ${word}`} onClick={(e: MouseEvent) => pick(e, () => p.onSelect(stage))}>
     <span key="k" className="fc-vf-cell-k"><SbIcon key="i" name={wordOf(VF_ICON, state) ?? 'ring'} /><span key="t" className="t">{name}</span></span>
-    <span key="m" className="fc-vf-cell-m">{cellMeta(laneMarks(p.lanes, phase), word, p.durations[stage], p.cardAnchorMs)}</span>
+    <span key="m" className="fc-vf-cell-m" data-lanes={marks.length ? 'true' : undefined}>{cellMeta(marks, word, p.durations[stage], p.cardAnchorMs)}</span>
   </button>
 }
 

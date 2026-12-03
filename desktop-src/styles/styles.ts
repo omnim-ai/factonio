@@ -910,8 +910,6 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 .fc-vf-retry { flex: none; margin-left: auto; display: inline-flex; align-items: center; height: 18px; padding: 0 6px; border: 1px solid color-mix(in srgb, var(--fc-sb-warn) 30%, transparent); border-radius: 999px; background: color-mix(in srgb, var(--fc-sb-warn) 12%, transparent); color: var(--fc-sb-warn-text) !important; font-family: var(--dt-font-mono); font-size: 10.5px; font-weight: 500; white-space: nowrap; cursor: pointer; }
 .fc-vf-retry:hover, .fc-vf-retry[aria-pressed="true"] { background: color-mix(in srgb, var(--fc-sb-warn) 20%, transparent); }
 .fc-vf-retry[data-state="muted"] { border-color: var(--ui-stroke-secondary); background: transparent; color: var(--ui-text-secondary) !important; }
-.fc-vf-mark { white-space: nowrap; }
-.fc-vf-mark b { font-weight: 700; color: var(--fc-tone, var(--ui-text-secondary)); }
 /* universal running cue: a breathing dot plus a calm bottom sweep, clipped by its wrap (never the spine dot) */
 .fc-vf-sweep-wrap { position: absolute; inset: 0; overflow: hidden; border-radius: inherit; pointer-events: none; }
 .fc-vf-sweep { position: absolute; left: 0; right: 0; bottom: 0; height: 1px; overflow: hidden; background: color-mix(in srgb, var(--fc-sb-run) 16%, transparent); }
@@ -969,6 +967,12 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 .fc-vf-cell-m { min-width: 0; padding-left: 14px; display: flex; flex-wrap: wrap; align-items: baseline; gap: 1px 6px; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10.5px; color: var(--ui-text-secondary); overflow-wrap: anywhere; }
 .fc-vf-cell-m > .v { font-weight: 600; color: var(--ui-text-primary); }
 .fc-vf-cell-dur { white-space: nowrap; color: var(--ui-text-secondary); }
+/* AI Verification lab rows: one vendor · mark · timer lane per row at every width (both Rigors) */
+.fc-vf-cell-m[data-lanes="true"] { padding-left: 0; width: 100%; flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 2px; font-size: 10px; }
+.fc-vf-mark { display: flex; align-items: baseline; gap: 4px; min-width: 0; white-space: nowrap; }
+.fc-vf-mark-v { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.fc-vf-mark b { flex: none; font-weight: 700; color: var(--fc-tone, var(--ui-text-secondary)); }
+.fc-vf-mark > .fc-vf-cell-dur { flex: none; margin-left: auto; }
 .fc-vf-cell[data-tone="ok"] .fc-sb-i { color: var(--ui-success); }
 .fc-vf-cell[data-tone="run"] { background: color-mix(in srgb, var(--fc-sb-run) 7%, transparent); }
 .fc-vf-cell[data-tone="run"] .fc-sb-i, .fc-vf-cell[data-tone="run"] .v { color: var(--fc-sb-accent-text); }
@@ -999,6 +1003,7 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
   .fc-vf-cell + .fc-vf-cell { border-left: 0; border-top: 1px solid var(--ui-stroke-tertiary); }
   .fc-vf-cell-k { margin-right: auto; }
   .fc-vf-cell-m { padding-left: 0; justify-content: flex-end; }
+  .fc-vf-cell-m[data-lanes="true"] { flex: 1 0 100%; justify-content: flex-start; }
 }
 /* the Mechanical Verification breakdown inside its detail popover */
 .fc-vf-ck-detail { display: flex; flex-direction: column; gap: 5px; min-width: 0; }

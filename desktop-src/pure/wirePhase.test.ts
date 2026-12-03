@@ -188,9 +188,10 @@ describe('Sidebar stage drawers: canonical cards read like legacy ones (unfolded
     expect(mixedPhases([{ phase: 'verify-code' }, { phase: 'verify-behavior' }])).toBe(true)
     expect(mixedPhases([{ phase: 'build' }, {}])).toBe(true)
     const rawLanes = [{ phase: 'verify-code', vendor: 'A', status: 'done', bucket: 'pass' }, { phase: 'verify-diff', vendor: 'B', status: 'done', bucket: 'reject' }, { phase: 'verify-behavior', vendor: 'C', status: 'running' }]
-    const marks: LaneMark[] = [{ vendor: 'A', mark: '✓', tone: 'ok' }, { vendor: 'B', mark: '✕', tone: 'bad' }]
+    const bare = { duration: null, durationSeconds: null, status: 'done', startedAt: null }
+    const marks: LaneMark[] = [{ vendor: 'A', mark: '✓', tone: 'ok', ...bare }, { vendor: 'B', mark: '✕', tone: 'bad', ...bare }]
     expect(laneMarks(rawLanes, 'verify-diff')).toEqual(laneMarks(rawLanes, 'verify-code'))
-    expect(laneMarks(rawLanes, 'verify-blackbox')).toEqual([{ vendor: 'C', mark: '…', tone: 'run' }])
+    expect(laneMarks(rawLanes, 'verify-blackbox')).toEqual([{ vendor: 'C', mark: '…', tone: 'run', ...bare, status: 'running' }])
     expect(laneMarks(rawLanes, 'verify-diff')).toEqual(marks)
     expect(laneMarks([{ phase: 7 }, null], 'verify-diff')).toEqual([])
   })

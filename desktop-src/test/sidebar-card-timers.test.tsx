@@ -4,7 +4,7 @@
 // re-render only the leaf timers, never their sidebar containers.
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
 import type { HostNode, Mounted } from './harness'
-import { byAttr, byCls, env, expandDisclosures, find, get, makeStorage, mountPane, normText, openDrawer, selectStage, unitByKey } from './harness'
+import { byAttr, byCls, env, expandDisclosures, find, findAll, get, makeStorage, mountPane, normText, openDrawer, selectStage, unitByKey } from './harness'
 
 const { cardClock } = await import('../api/clock')
 const { CARDS_POLL_MS } = await import('../pure/constants')
@@ -268,5 +268,35 @@ describe('ticks re-render only the leaf timers', () => {
     for (let i = 0; i < 3; i++) tickTo(m, 1)
     // Only the running #81 Build timer re-renders: once per tick.
     expect((m.renderCounts.get('CardDuration') ?? 0) - before).toBe(3)
+  })
+})
+
+describe('stacked lab rows tick per lane', () => {
+  // #82: a high-Rigor Code Verification Panel (one done, two running lanes, one not started) beside a
+  // standard-Rigor running Behavior Check.
+  const lane = (id: string, vendor: string, o: Wire) => c({ id, phase: 'verify-code', panel_id: 'vp_82', panel_vendor: vendor, title: `[verify:code] ${vendor}`, pr: pr(82), parents: ['i82'], at: 2, ...o })
+  const PANEL: readonly Wire[] = [
+    c({ id: 'i82', phase: 'build', title: '[build] Panel', pr: pr(82), at: 1, active_duration_seconds: 90 }),
+    lane('a82', 'anthropic', { verdict: 'pass', active_duration_seconds: 384 }),
+    lane('o82', 'openai', { status: 'running', active_duration_seconds: 252, elapsed_seconds: 300 }),
+    lane('g82', 'google', { status: 'running', active_duration_seconds: null, elapsed_seconds: 185 }),
+    lane('q82', 'xai', { status: 'ready', elapsed_seconds: 40 }),
+    c({ id: 'b82', phase: 'verify-behavior', status: 'running', provider: 'openai', model: 'gpt-6', title: '[verify:behavior] acme/api#82', pr: pr(82), parents: ['i82'], at: 2, active_duration_seconds: 10 }),
+  ]
+  const rows = (tree: unknown) => ['code', 'behavior'].map(stage => findAll(spineNode(tree, 'pr:acme/api#82', stage), byCls('fc-vf-mark')).map(r => normText(r.node)))
+
+  test('each running lane ticks its own timer; done and unstarted lanes stay static; containers never re-render', () => {
+    const { m, tree } = mount(PANEL)
+    expect(rows(tree)).toEqual([['anthropic ✓ 6m 24s', 'google … 3m 5s', 'openai … 4m 12s', 'xai …'], ['openai … 10s']])
+    m.renderDirty()
+    const CONTAINERS = ['ThreadCardsPane', 'Workstream', 'DeliveryUnit', 'UnitPipeline']
+    const before = Object.fromEntries(CONTAINERS.map(n => [n, m.renderCounts.get(n) ?? 0]))
+    const durBefore = m.renderCounts.get('CardDuration') ?? 0
+    let t = tree
+    for (let i = 0; i < 3; i++) t = tickTo(m, 1)
+    expect(rows(t)).toEqual([['anthropic ✓ 6m 24s', 'google … 3m 8s', 'openai … 4m 15s', 'xai …'], ['openai … 13s']])
+    for (const n of CONTAINERS) expect([n, (m.renderCounts.get(n) ?? 0) - before[n]!]).toEqual([n, 0])
+    // Only the three running lane timers (openai, google, Behavior) re-render, never the static lanes.
+    expect((m.renderCounts.get('CardDuration') ?? 0) - durBefore).toBe(3 * 3)
   })
 })

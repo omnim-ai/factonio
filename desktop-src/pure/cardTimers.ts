@@ -34,8 +34,20 @@ export function cardPrimaryBaseSeconds(card: Pick<Card, 'active_duration_seconds
   return card ? durationOrNull(card.active_duration_seconds ?? card.elapsed_seconds) : null
 }
 
+/** A positive finite timestamp (a card's `started_at`), else null. */
+export const positiveTs = (v: unknown): number | null => (validAnchor(v) ? v : null)
+
+const UNSTARTED = new Set(['ready', 'todo'])
+
+/** The primary seconds, except an unstarted (`ready` / `todo`) card without active time has no timer. */
+export function startedDurationSeconds(status: unknown, active: unknown, elapsed: unknown): number | null {
+  if (active == null && UNSTARTED.has(String(status))) return null
+  return durationOrNull(active ?? elapsed)
+}
+
+/** A spine stage's timer: none for an unstarted card (its wait time is not a duration). */
 export function cardPrimaryTimer(card: TimedCard | null | undefined): CardTimerTarget | null {
-  const baseSeconds = cardPrimaryBaseSeconds(card)
+  const baseSeconds = startedDurationSeconds(card?.status, card?.active_duration_seconds, card?.elapsed_seconds)
   return baseSeconds === null ? null : { baseSeconds, running: isCardRunning(card) }
 }
 

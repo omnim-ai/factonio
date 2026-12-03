@@ -1325,8 +1325,6 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 .fc-vf-retry { flex: none; margin-left: auto; display: inline-flex; align-items: center; height: 18px; padding: 0 6px; border: 1px solid color-mix(in srgb, var(--fc-sb-warn) 30%, transparent); border-radius: 999px; background: color-mix(in srgb, var(--fc-sb-warn) 12%, transparent); color: var(--fc-sb-warn-text) !important; font-family: var(--dt-font-mono); font-size: 10.5px; font-weight: 500; white-space: nowrap; cursor: pointer; }
 .fc-vf-retry:hover, .fc-vf-retry[aria-pressed="true"] { background: color-mix(in srgb, var(--fc-sb-warn) 20%, transparent); }
 .fc-vf-retry[data-state="muted"] { border-color: var(--ui-stroke-secondary); background: transparent; color: var(--ui-text-secondary) !important; }
-.fc-vf-mark { white-space: nowrap; }
-.fc-vf-mark b { font-weight: 700; color: var(--fc-tone, var(--ui-text-secondary)); }
 /* universal running cue: a breathing dot plus a calm bottom sweep, clipped by its wrap (never the spine dot) */
 .fc-vf-sweep-wrap { position: absolute; inset: 0; overflow: hidden; border-radius: inherit; pointer-events: none; }
 .fc-vf-sweep { position: absolute; left: 0; right: 0; bottom: 0; height: 1px; overflow: hidden; background: color-mix(in srgb, var(--fc-sb-run) 16%, transparent); }
@@ -1384,6 +1382,12 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 .fc-vf-cell-m { min-width: 0; padding-left: 14px; display: flex; flex-wrap: wrap; align-items: baseline; gap: 1px 6px; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10.5px; color: var(--ui-text-secondary); overflow-wrap: anywhere; }
 .fc-vf-cell-m > .v { font-weight: 600; color: var(--ui-text-primary); }
 .fc-vf-cell-dur { white-space: nowrap; color: var(--ui-text-secondary); }
+/* AI Verification lab rows: one vendor · mark · timer lane per row at every width (both Rigors) */
+.fc-vf-cell-m[data-lanes="true"] { padding-left: 0; width: 100%; flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 2px; font-size: 10px; }
+.fc-vf-mark { display: flex; align-items: baseline; gap: 4px; min-width: 0; white-space: nowrap; }
+.fc-vf-mark-v { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.fc-vf-mark b { flex: none; font-weight: 700; color: var(--fc-tone, var(--ui-text-secondary)); }
+.fc-vf-mark > .fc-vf-cell-dur { flex: none; margin-left: auto; }
 .fc-vf-cell[data-tone="ok"] .fc-sb-i { color: var(--ui-success); }
 .fc-vf-cell[data-tone="run"] { background: color-mix(in srgb, var(--fc-sb-run) 7%, transparent); }
 .fc-vf-cell[data-tone="run"] .fc-sb-i, .fc-vf-cell[data-tone="run"] .v { color: var(--fc-sb-accent-text); }
@@ -1414,6 +1418,7 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
   .fc-vf-cell + .fc-vf-cell { border-left: 0; border-top: 1px solid var(--ui-stroke-tertiary); }
   .fc-vf-cell-k { margin-right: auto; }
   .fc-vf-cell-m { padding-left: 0; justify-content: flex-end; }
+  .fc-vf-cell-m[data-lanes="true"] { flex: 1 0 100%; justify-content: flex-start; }
 }
 /* the Mechanical Verification breakdown inside its detail popover */
 .fc-vf-ck-detail { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
@@ -3532,6 +3537,54 @@ function Banner({ tone, icon = "attention", role, title, children, action }) {
   });
 }
 
+// desktop-src/pure/cardTimers.ts
+var finiteNumber = (v) => Number.isFinite(v);
+var validAnchor = (v) => finiteNumber(v) && v > 0;
+function cardTimerAnchorMs(visible, isError, dataUpdatedAt) {
+  return visible === true && isError !== true && validAnchor(dataUpdatedAt) ? dataUpdatedAt : null;
+}
+var isCardRunning = (card) => card?.status === "running";
+function cardPrimaryBaseSeconds(card) {
+  return card ? durationOrNull(card.active_duration_seconds ?? card.elapsed_seconds) : null;
+}
+var positiveTs = (v) => validAnchor(v) ? v : null;
+var UNSTARTED = new Set(["ready", "todo"]);
+function startedDurationSeconds(status, active, elapsed) {
+  if (active == null && UNSTARTED.has(String(status)))
+    return null;
+  return durationOrNull(active ?? elapsed);
+}
+function cardPrimaryTimer(card) {
+  const baseSeconds = startedDurationSeconds(card?.status, card?.active_duration_seconds, card?.elapsed_seconds);
+  return baseSeconds === null ? null : { baseSeconds, running: isCardRunning(card) };
+}
+function shouldTickCard(running, baseSeconds, anchorMs) {
+  return running === true && durationOrNull(baseSeconds) !== null && validAnchor(anchorMs);
+}
+function shouldTickCardRow(card, anchorMs) {
+  return isCardRunning(card) && (shouldTickCard(true, card.active_duration_seconds, anchorMs) || shouldTickCard(true, card.elapsed_seconds, anchorMs));
+}
+function optimisticDurationSeconds(baseSeconds, running, anchorMs, nowMs) {
+  const base = durationOrNull(baseSeconds);
+  if (base === null)
+    return null;
+  if (running !== true || !validAnchor(anchorMs) || !finiteNumber(nowMs))
+    return base;
+  return base + Math.max(0, Math.floor((nowMs - anchorMs) / 1000));
+}
+function cardDurationText(baseSeconds, running, anchorMs, nowMs) {
+  const s = optimisticDurationSeconds(baseSeconds, running, anchorMs, nowMs);
+  return s === null ? null : fmtDur(s);
+}
+function cardRowDurationView(card, anchorMs, nowMs) {
+  const running = isCardRunning(card);
+  const at = (base) => cardDurationText(base, running, anchorMs, nowMs) ?? "—";
+  return {
+    text: at(cardPrimaryBaseSeconds(card)),
+    title: `Active ${at(card?.active_duration_seconds)} · Wall ${at(card?.elapsed_seconds)}`
+  };
+}
+
 // desktop-src/pure/panels.ts
 function panelReadiness(data) {
   const p = data?.verify_panel;
@@ -3664,7 +3717,11 @@ function panelLaneOf(c) {
     status: c.status,
     verdict: c.verdict ? String(c.verdict).toLowerCase() : null,
     bucket: laneBucket(c.verdict),
-    summary: c.summary || null
+    summary: c.summary || null,
+    durationSeconds: startedDurationSeconds(c.status, c.active_duration_seconds, c.elapsed_seconds),
+    activeDurationSeconds: durationOrNull(c.active_duration_seconds),
+    elapsedSeconds: durationOrNull(c.elapsed_seconds),
+    startedAt: positiveTs(c.started_at)
   };
 }
 function recordedConsensus(row) {
@@ -10294,45 +10351,109 @@ function FactonioSettingsPage({ ctx }) {
   });
 }
 
-// desktop-src/pure/cardTimers.ts
-var finiteNumber = (v) => Number.isFinite(v);
-var validAnchor = (v) => finiteNumber(v) && v > 0;
-function cardTimerAnchorMs(visible, isError, dataUpdatedAt) {
-  return visible === true && isError !== true && validAnchor(dataUpdatedAt) ? dataUpdatedAt : null;
+// desktop-src/pure/vendor.ts
+var FAMILIES = {
+  anthropic: "anthropic claude",
+  openai: "openai gpt chatgpt codex o1 o3 o4 azure",
+  google: "google gemini gemma palm",
+  meta: "meta llama",
+  mistral: "mistral mistralai mixtral codestral devstral magistral ministral pixtral",
+  xai: "xai x-ai grok",
+  deepseek: "deepseek",
+  qwen: "qwen qwq alibaba dashscope",
+  moonshot: "moonshot moonshotai kimi",
+  zhipu: "zai z-ai zhipu glm",
+  cohere: "cohere command",
+  amazon: "amazon nova",
+  nous: "nous nousresearch hermes",
+  minimax: "minimax",
+  microsoft: "microsoft phi",
+  xiaomi: "xiaomi mimo",
+  tencent: "tencent hunyuan hy3 hy4",
+  stepfun: "stepfun step",
+  nvidia: "nvidia nemotron",
+  sakana: "sakana fugu",
+  upstage: "upstage solar",
+  arcee: "arcee trinity"
+};
+var VENDOR_ALIASES = new Map(Object.entries(FAMILIES).flatMap(([family, aliases]) => aliases.split(" ").map((a) => [a, family])));
+var ROUTER_PROVIDERS = new Set([
+  "nous",
+  "nous-portal",
+  "openrouter",
+  "vertex",
+  "vertex-ai",
+  "vertexai",
+  "google-vertex",
+  "bedrock",
+  "aws-bedrock",
+  "azure-foundry",
+  "together",
+  "fireworks",
+  "groq",
+  "deepinfra",
+  "huggingface",
+  "nebius",
+  "nvidia",
+  "kilocode",
+  "gmi",
+  "novita",
+  "opencode-go",
+  "opencode-zen",
+  "chutes",
+  "cerebras",
+  "sambanova",
+  "siliconflow",
+  "portkey",
+  "ollama",
+  "lmstudio",
+  "litellm",
+  "requesty",
+  "copilot",
+  "github-copilot",
+  "ai-gateway",
+  "vercel",
+  "custom"
+]);
+var PREFIXES = [...VENDOR_ALIASES.keys()].filter((a) => a.length >= 4).sort((a, b) => b.length - a.length);
+var str = (v) => typeof v === "string" ? v : "";
+function vendorFromToken(raw) {
+  const token = raw.toLowerCase();
+  const stem = String(token.split(/[-_]/)[0]);
+  const prefix = PREFIXES.find((a) => token.startsWith(a));
+  return VENDOR_ALIASES.get(token) ?? VENDOR_ALIASES.get(stem) ?? (prefix === undefined ? null : VENDOR_ALIASES.get(prefix) ?? null);
 }
-var isCardRunning = (card) => card?.status === "running";
-function cardPrimaryBaseSeconds(card) {
-  return card ? durationOrNull(card.active_duration_seconds ?? card.elapsed_seconds) : null;
+function inferModelVendor(provider, model) {
+  for (const token of str(model).split(/[/.:@\s]+/)) {
+    const vendor = vendorFromToken(token);
+    if (vendor)
+      return barrierStr(vendor);
+  }
+  const prov = str(provider).trim().toLowerCase();
+  return ROUTER_PROVIDERS.has(prov) ? null : barrierStr(vendorFromToken(prov));
 }
-function cardPrimaryTimer(card) {
-  const baseSeconds = cardPrimaryBaseSeconds(card);
-  return baseSeconds === null ? null : { baseSeconds, running: isCardRunning(card) };
+var PLACEHOLDERS = new Set(["unknown", "none"]);
+function stamp(raw) {
+  if (typeof raw !== "string" || !raw.trim())
+    return;
+  return barrierStr(raw.trim());
 }
-function shouldTickCard(running, baseSeconds, anchorMs) {
-  return running === true && durationOrNull(baseSeconds) !== null && validAnchor(anchorMs);
+function resolveCardVendor(card) {
+  for (const key of ["panel_vendor", "vendor"]) {
+    const v = stamp(fieldOf(card, key));
+    if (v === null)
+      return null;
+    if (v !== undefined && !PLACEHOLDERS.has(v.toLowerCase()))
+      return v;
+  }
+  return inferModelVendor(fieldOf(card, "provider"), fieldOf(card, "model"));
 }
-function shouldTickCardRow(card, anchorMs) {
-  return isCardRunning(card) && (shouldTickCard(true, card.active_duration_seconds, anchorMs) || shouldTickCard(true, card.elapsed_seconds, anchorMs));
-}
-function optimisticDurationSeconds(baseSeconds, running, anchorMs, nowMs) {
-  const base = durationOrNull(baseSeconds);
-  if (base === null)
-    return null;
-  if (running !== true || !validAnchor(anchorMs) || !finiteNumber(nowMs))
-    return base;
-  return base + Math.max(0, Math.floor((nowMs - anchorMs) / 1000));
-}
-function cardDurationText(baseSeconds, running, anchorMs, nowMs) {
-  const s = optimisticDurationSeconds(baseSeconds, running, anchorMs, nowMs);
-  return s === null ? null : fmtDur(s);
-}
-function cardRowDurationView(card, anchorMs, nowMs) {
-  const running = isCardRunning(card);
-  const at = (base) => cardDurationText(base, running, anchorMs, nowMs) ?? "—";
-  return {
-    text: at(cardPrimaryBaseSeconds(card)),
-    title: `Active ${at(card?.active_duration_seconds)} · Wall ${at(card?.elapsed_seconds)}`
-  };
+function verifyCardVendorBadge(card, isVerifyPhase) {
+  const panel = stamp(fieldOf(card, "panel_vendor"));
+  if (panel)
+    return { vendor: panel, kind: "panel" };
+  const vendor = isVerifyPhase ? resolveCardVendor(card) : null;
+  return vendor ? { vendor, kind: "verify" } : null;
 }
 
 // desktop-src/pure/sidebar.ts
@@ -10380,12 +10501,35 @@ var GIT_TONE = { ok: "ok", bad: "bad", warn: "warn", info: "run" };
 var unitGitTone = (badgeTone) => own2(GIT_TONE, badgeTone) ?? "muted";
 var retryChip = (r) => `↻ ${r.n}${r.max ? `/${r.max}` : ""}`;
 var LANE_MARK = { pass: ["✓", "ok"], reject: ["✕", "bad"], inconclusive: ["?", "warn"] };
+var strOrNull = (v) => typeof v === "string" ? v : null;
+function timedMark(vendor, [mark, tone], seconds, status, startedAt) {
+  return { vendor, mark, tone, duration: seconds === null ? null : fmtDur(seconds), durationSeconds: seconds, status: strOrNull(status), startedAt: positiveTs(startedAt) };
+}
+var laneSeconds = (l) => durationOrNull(fieldOf(l, "durationSeconds")) ?? startedDurationSeconds(fieldOf(l, "status"), fieldOf(l, "activeDurationSeconds"), fieldOf(l, "elapsedSeconds"));
 function laneMarks(lanes, phase) {
   return arrayOr(lanes).filter((l) => normalizeWirePhase(fieldOf(l, "phase")) === normalizeWirePhase(phase)).map((l) => {
-    const decided = fieldOf(l, "status") === "done" ? own2(LANE_MARK, fieldOf(l, "bucket")) : undefined;
-    const [mark, tone] = decided ?? ["…", "run"];
-    return { vendor: String(fieldOf(l, "vendor") || "unknown"), mark, tone };
+    const status = fieldOf(l, "status");
+    const decided = status === "done" ? own2(LANE_MARK, fieldOf(l, "bucket")) : undefined;
+    const vendor = barrierStr(strOrNull(fieldOf(l, "vendor"))?.trim()) ?? "unknown";
+    return timedMark(vendor, decided ?? ["…", "run"], laneSeconds(l), status, fieldOf(l, "startedAt"));
   });
+}
+var WORD_ONLY_CELLS = new Set(["queued", "pending", "held", "fast"]);
+var CELL_MARK = { done: ["✓", "ok"], attention: ["✕", "bad"], needs_input: ["?", "warn"] };
+function standardVerifyMark(cards, stage, state) {
+  if (WORD_ONLY_CELLS.has(state))
+    return [];
+  const card = latestCard(cardsOfStage(cards, stage));
+  const vendor = resolveCardVendor(card);
+  if (!vendor)
+    return [];
+  const status = fieldOf(card, "status");
+  const seconds = startedDurationSeconds(status, fieldOf(card, "active_duration_seconds"), fieldOf(card, "elapsed_seconds"));
+  return [timedMark(vendor, own2(CELL_MARK, state) ?? ["…", "run"], seconds, status, fieldOf(card, "started_at"))];
+}
+function verifyCellMarks(panelLanes, currentCards, stage, phase, state) {
+  const lanes = laneMarks(panelLanes, phase);
+  return lanes.length ? lanes : standardVerifyMark(currentCards, stage, state);
 }
 var STEP_TONE = { done: "ok", running: "run", attention: "bad", awaiting: "warn" };
 var stepTone = (state) => own2(STEP_TONE, state) ?? "wait";
@@ -11962,6 +12106,10 @@ function cardDotStatus(c, f) {
 function cardStatusWord(c, f) {
   return f.ask ? "needs input" : f.rej ? "rejected" : f.inc ? "inconclusive" : c.status;
 }
+var vendorBadge = (c) => {
+  const stage = stageOfPhase(c.phase);
+  return verifyCardVendorBadge(c, stage === "code" || stage === "behavior");
+};
 function cardPhaseTag(c, hidePhaseTag) {
   const label = PHASE_LABEL[String(c.phase)] || barrierStr(c.phase) || "other";
   if (!hidePhaseTag)
@@ -11970,25 +12118,35 @@ function cardPhaseTag(c, hidePhaseTag) {
       "data-phase": barrierStr(c.phase) || undefined,
       children: label
     });
-  return c.panel_vendor || c.arena_id || c.verdict ? null : /* @__PURE__ */ jsx34("span", {
+  return vendorBadge(c) || c.arena_id || c.verdict ? null : /* @__PURE__ */ jsx34("span", {
     className: "fc-sb-spot-ph",
     children: label
   });
 }
 function cardVendorTag(c) {
   const arenaTag = cardArenaTag(c);
-  const vendor = c.panel_vendor ? barrierStr(String(c.panel_vendor)) : null;
-  return arenaTag ? /* @__PURE__ */ jsx34("span", {
-    className: "fc-sb-vendor fc-sb-arena-tag",
-    "data-arena-role": c.arena_role,
-    title: arenaTag.title,
-    children: arenaTag.text
-  }) : vendor ? /* @__PURE__ */ jsx34("span", {
+  if (arenaTag) {
+    return /* @__PURE__ */ jsx34("span", {
+      className: "fc-sb-vendor fc-sb-arena-tag",
+      "data-arena-role": c.arena_role,
+      title: arenaTag.title,
+      children: arenaTag.text
+    });
+  }
+  const badge = vendorBadge(c);
+  if (!badge)
+    return null;
+  return badge.kind === "panel" ? /* @__PURE__ */ jsx34("span", {
     className: "fc-sb-vendor",
-    "data-panel-vendor": vendor,
+    "data-panel-vendor": badge.vendor,
     title: "Panel lane vendor",
-    children: vendor
-  }) : null;
+    children: badge.vendor
+  }) : /* @__PURE__ */ jsx34("span", {
+    className: "fc-sb-vendor",
+    "data-verify-vendor": badge.vendor,
+    title: "Verification model vendor",
+    children: badge.vendor
+  });
 }
 function cardVerdictTag(c) {
   const tone = verdictTone(c.verdict);
@@ -13369,18 +13527,32 @@ function checksStage(p, c) {
     ]
   }, "checks");
 }
+function laneRow(m, i, anchorMs) {
+  return /* @__PURE__ */ jsxs36("span", {
+    className: "fc-vf-mark",
+    "data-tone": m.tone,
+    "data-status": m.status ?? undefined,
+    children: [
+      /* @__PURE__ */ jsx39("span", {
+        className: "fc-vf-mark-v",
+        children: m.vendor
+      }, "v"),
+      /* @__PURE__ */ jsx39("b", {
+        className: "fc-vf-mark-g",
+        children: m.mark
+      }, "g"),
+      m.durationSeconds !== null ? /* @__PURE__ */ jsx39(CardDuration, {
+        baseSeconds: m.durationSeconds,
+        running: m.status === "running",
+        anchorMs,
+        className: "fc-vf-cell-dur"
+      }, "d") : null
+    ]
+  }, `m${i}`);
+}
 function cellMeta(marks, word, dur, anchorMs) {
   if (marks.length)
-    return marks.map((m, i) => /* @__PURE__ */ jsxs36("span", {
-      className: "fc-vf-mark",
-      "data-tone": m.tone,
-      children: [
-        `${m.vendor} `,
-        /* @__PURE__ */ jsx39("b", {
-          children: m.mark
-        })
-      ]
-    }, `m${i}`));
+    return marks.map((m, i) => laneRow(m, i, anchorMs));
   return [/* @__PURE__ */ jsx39("span", {
     className: "v",
     children: word
@@ -13395,6 +13567,7 @@ function verifyCell(p, stage, state, phase) {
   const name = stage === "code" ? "Code" : "Behavior";
   const word = wordOf(VF_WORD, state) ?? state;
   const on = p.sel === stage;
+  const marks = verifyCellMarks(p.lanes, p.currentCards ?? [], stage, phase, state);
   return /* @__PURE__ */ jsxs36("button", {
     type: "button",
     className: "fc-vf-cell",
@@ -13423,7 +13596,8 @@ function verifyCell(p, stage, state, phase) {
       }, "k"),
       /* @__PURE__ */ jsx39("span", {
         className: "fc-vf-cell-m",
-        children: cellMeta(laneMarks(p.lanes, phase), word, p.durations[stage], p.cardAnchorMs)
+        "data-lanes": marks.length ? "true" : undefined,
+        children: cellMeta(marks, word, p.durations[stage], p.cardAnchorMs)
       }, "m")
     ]
   }, stage);
@@ -13576,9 +13750,11 @@ function unitHead(unit, open, bodyId, onToggle, name, subId) {
     ]
   });
 }
-function currentRoundPanel(panel, current) {
-  return panel && panel.lanes.some((l) => current?.cards.some((c) => c.id === l.cardId)) ? panel : null;
+var inRound = (panel, ids) => panel.lanes.some((l) => ids.has(l.cardId));
+function currentRoundPanel(panel, ids) {
+  return panel && inRound(panel, ids) ? panel : null;
 }
+var currentRoundLanes = (panels, ids) => panels.filter((x) => inRound(x, ids)).flatMap((x) => x.lanes);
 function latestTimer(cards, stage) {
   const of = cardsOfStage(cards, stage);
   return cardPrimaryTimer(of[of.length - 1]);
@@ -13597,7 +13773,7 @@ function unitBody(p, bodyId) {
   const currentCards = current?.cards || [];
   const currentIds = new Set(currentCards.map((c) => c.id));
   const hist = unit.cards.filter((c) => !currentIds.has(c.id));
-  const panel = currentRoundPanel(p.panel, current);
+  const panel = currentRoundPanel(p.panel, currentIds);
   const sel = selectedStage(p.stage, unit, currentCards, ui.wsCards);
   const detailId = `${bodyId}-detail`;
   const pick = (s) => p.onStage(sel === s ? "" : s);
@@ -13616,7 +13792,8 @@ function unitBody(p, bodyId) {
     children: /* @__PURE__ */ jsx40(UnitPipeline, {
       flow: unit.flow,
       checks: unit.checks,
-      lanes: panel?.lanes || [],
+      lanes: currentRoundLanes(p.activePanels, currentIds),
+      currentCards,
       durations,
       git: unitGitKind(unit),
       sel,
