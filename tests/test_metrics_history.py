@@ -132,7 +132,7 @@ class TestSchemaV2Migration(unittest.TestCase):
         with isolated_hermes_home():
             trail.record_metric_snapshot(_snapshot_metrics(), source="manual")
             path = trail.trail_db_path()
-            self.assertEqual(_meta(path)["schema_version"], "4")
+            self.assertEqual(_meta(path)["schema_version"], "5")
             with contextlib.closing(trail._connect()) as conn:
                 cols = [r[1] for r in conn.execute("PRAGMA table_info(metric_snapshots)").fetchall()]
                 self.assertEqual(tuple(cols), trail.SNAPSHOT_COLUMNS)
@@ -142,6 +142,7 @@ class TestSchemaV2Migration(unittest.TestCase):
                 self.assertEqual(triggers, {
                     "trg_decisions_no_update", "trg_decisions_no_delete",
                     "trg_metric_snapshots_no_update", "trg_metric_snapshots_no_delete",
+                    "trg_decision_idempotency_no_update", "trg_decision_idempotency_no_delete",
                 })
                 indexed = set()
                 for (idx,) in conn.execute(
@@ -172,7 +173,7 @@ class TestSchemaV2Migration(unittest.TestCase):
             self.assertEqual(_decisions_schema(db), (cols, names))
             with contextlib.closing(trail._connect(db)):
                 pass
-            self.assertEqual(_meta(db)["schema_version"], "4")
+            self.assertEqual(_meta(db)["schema_version"], "5")
             cols, names = _decisions_schema(db)
             self.assertEqual(cols[2], "workstream")
             self.assertNotIn("tenant", cols)
@@ -206,18 +207,18 @@ class TestSchemaV2Migration(unittest.TestCase):
             with contextlib.closing(sqlite3.connect(str(unversioned))) as conn:
                 conn.executescript(trail._SCHEMA_SQL)
             trail.record_metric_snapshot(_snapshot_metrics(), db_path=unversioned)
-            self.assertEqual(_meta(unversioned)["schema_version"], "4")
+            self.assertEqual(_meta(unversioned)["schema_version"], "5")
 
             newer = home / "newer" / "trail.db"
             newer.parent.mkdir(parents=True)
             with contextlib.closing(sqlite3.connect(str(newer))) as conn:
                 conn.executescript(trail._SCHEMA_SQL)
                 conn.executescript(trail._MIGRATION_V2_SQL)
-                conn.execute(_V1_META, ("5",))
+                conn.execute(_V1_META, ("6",))
                 conn.commit()
             trail.log_decision("on_newer", db_path=newer)
             trail.record_metric_snapshot(_snapshot_metrics(), db_path=newer)
-            self.assertEqual(_meta(newer)["schema_version"], "5")
+            self.assertEqual(_meta(newer)["schema_version"], "6")
 
     def test_concurrent_cold_v1_migration_with_snapshot_writes_across_processes(self):
         from factonio import trail
@@ -244,7 +245,7 @@ class TestSchemaV2Migration(unittest.TestCase):
             failed = [r for r in results if r[0] != 0]
             self.assertEqual(failed, [], f"{len(failed)}/{len(procs)} concurrent migrate+write children failed")
             for db in stores:
-                self.assertEqual(_meta(db)["schema_version"], "4")
+                self.assertEqual(_meta(db)["schema_version"], "5")
                 self.assertEqual(len(trail.query_metric_snapshots(db_path=db, limit=1000)), 4, db)
                 self.assertEqual(trail.summarize_trail(db_path=db)["total"], 14, db)
                 self.assertNotIn("tenant", _decisions_schema(db)[0], db)

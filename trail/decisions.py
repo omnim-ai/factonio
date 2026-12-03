@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import re
@@ -15,10 +16,12 @@ from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Union
 from ..config import WORKSTREAM_MODES
 from ..validators import (
     OWNER_REPO_RE,
+    decision_request_fingerprint,
     is_full_sha,
     normalize_repo,
     require_clean_str,
     validate_full_sha,
+    validate_idempotency_key,
     validate_pr_number,
     validate_unit_slug,
 )
@@ -85,11 +88,20 @@ def validate_user_decision(decision: str) -> str:
     return decision
 
 
+class IdempotencyConflictError(ValueError):
+    """An ``idempotency_key`` already committed for a different decision request (HTTP ``409``)."""
+
+
+class DecisionNotFoundError(LookupError, ValueError):
+    """A ``supersedes_id`` that names no existing decision (a ``ValueError`` too, for older callers)."""
+
+
 def _check_supersedes_target(conn: sqlite3.Connection, sup: str, *, reject_reserved: bool) -> None:
-    """``ValueError`` unless ``sup`` names an existing row that (``reject_reserved``) is not a reserved system decision."""
+    """``DecisionNotFoundError`` unless ``sup`` names an existing row; ``ValueError`` when (``reject_reserved``) it
+    is a reserved system decision."""
     row = conn.execute("SELECT decision FROM decisions WHERE id = ?", (sup,)).fetchone()
     if row is None:
-        raise ValueError(f"supersedes_id {sup!r} does not reference an existing decision")
+        raise DecisionNotFoundError(f"supersedes_id {sup!r} does not reference an existing decision")
     if reject_reserved and str(row[0] or "").strip().lower() in RESERVED_SYSTEM_DECISIONS:
         raise ValueError(f"supersedes_id {sup!r} references a reserved system decision and cannot be superseded")
 
@@ -108,66 +120,145 @@ def log_decision(
     supersedes_id: Optional[str] = None,
     db_path: Optional[Path] = None,
     reject_reserved: bool = False,
+    idempotency_key: Optional[str] = None,
 ) -> dict[str, Any]:
     """Append one decision row and return it (enriched like `query_decisions`).
 
     Raises ``ValueError`` for an empty decision, non-object evidence, a ``supersedes_id`` that does not
-    reference an existing row, or (``reject_reserved``: user- and agent-facing surfaces) a reserved system
-    decision either logged or targeted by ``supersedes_id``. Every free-text field (including ``repo_slug`` and
-    ``phase``) and the evidence pass through `scrub_public` before they are persisted.
+    reference an existing row (`DecisionNotFoundError`), or (``reject_reserved``: user- and agent-facing surfaces) a
+    reserved system decision either logged or targeted by ``supersedes_id``. Every free-text field (including
+    ``repo_slug`` and ``phase``) and the evidence pass through `scrub_public` before they are persisted. With an
+    ``idempotency_key`` see `log_decision_idempotent` (a replay returns the stored row).
     """
+    row, _ = _append_decision(
+        decision, workstream=workstream, repo_slug=repo_slug, phase=phase, card_id=card_id, actor=actor, why=why,
+        evidence=evidence, result=result, supersedes_id=supersedes_id, db_path=db_path,
+        reject_reserved=reject_reserved, idempotency_key=idempotency_key,
+    )
+    return row
+
+
+def log_decision_idempotent(decision: str, **kwargs: Any) -> tuple[dict[str, Any], bool]:
+    """`log_decision` returning ``(row, replayed)``.
+
+    A committed ``idempotency_key`` with the same request fingerprint returns the stored row with
+    ``replayed=True`` and writes nothing; a different fingerprint raises `IdempotencyConflictError`. Rejected
+    requests (``ValueError``, `DecisionNotFoundError`) never record the key.
+    """
+    return _append_decision(decision, **kwargs)
+
+
+def _public(value: Any) -> str:
+    return str(scrub_public(str(value or "").strip()))
+
+
+def _decision_evidence(evidence: Optional[Mapping[str, Any]]) -> Any:
+    """``evidence`` as plain JSON values (non-JSON scalars such as paths become strings)."""
+    if evidence is None:
+        return {}
+    if not isinstance(evidence, Mapping):
+        raise ValueError("evidence must be a JSON object (mapping)")
+    return json.loads(json.dumps(dict(evidence), default=str))
+
+
+def _sha256(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _append_decision(
+    decision: str,
+    *,
+    workstream: Optional[str] = None,
+    repo_slug: Optional[str] = None,
+    phase: Optional[str] = None,
+    card_id: Optional[str] = None,
+    actor: Optional[str] = None,
+    why: Optional[str] = None,
+    evidence: Optional[Mapping[str, Any]] = None,
+    result: Optional[str] = None,
+    supersedes_id: Optional[str] = None,
+    db_path: Optional[Path] = None,
+    reject_reserved: bool = False,
+    idempotency_key: Optional[str] = None,
+) -> tuple[dict[str, Any], bool]:
     text = str(decision or "").strip()
     if not text:
         raise ValueError("decision must be a non-empty string")
     if reject_reserved:
         validate_user_decision(text)
-    if evidence is None:
-        evidence_obj: dict[str, Any] = {}
-    elif isinstance(evidence, Mapping):
-        evidence_obj = dict(evidence)
-    else:
-        raise ValueError("evidence must be a JSON object (mapping)")
+    plain_evidence = _decision_evidence(evidence)
     # Round-trip first so non-JSON values (paths, ...) are scrubbed in the exact text form they are stored in.
-    evidence_json = json.dumps(scrub_public(json.loads(json.dumps(evidence_obj, default=str))), sort_keys=True)
+    evidence_json = json.dumps(scrub_public(plain_evidence), sort_keys=True)
     sup = str(supersedes_id).strip() if supersedes_id else None
-
-    def public(value: Any) -> str:
-        return str(scrub_public(str(value or "").strip()))
-
+    repo = resolve_repo_slug(repo_slug)
+    idem: Optional[tuple[str, str]] = None
+    if idempotency_key is not None:
+        key = validate_idempotency_key(idempotency_key)
+        request_hash = decision_request_fingerprint(
+            decision=text, actor=str(actor or "").strip() or "orchestrator", phase=phase, why=why,
+            workstream=workstream, repo_slug=repo, card_id=card_id, result=result, supersedes_id=sup,
+            evidence=plain_evidence,
+        )
+        idem = (_sha256(key), request_hash)
+    if sup is not None and not trail_db_exists(resolve_db_path(db_path)):
+        raise DecisionNotFoundError(f"supersedes_id {sup!r} does not reference an existing decision")
     row_id = f"d_{uuid.uuid4().hex[:12]}"
     values = (
-        row_id,
-        now_iso(),
-        public(workstream),
-        public(resolve_repo_slug(repo_slug)),
-        public(phase),
-        public(card_id),
-        public(actor) or "orchestrator",
-        public(text),
-        public(why),
-        evidence_json,
-        public(result),
-        sup,
+        row_id, now_iso(), _public(workstream), _public(repo), _public(phase), _public(card_id),
+        _public(actor) or "orchestrator", _public(text), _public(why), evidence_json, _public(result), sup,
     )
 
-    def _append() -> dict[str, Any]:
+    def _append() -> tuple[dict[str, Any], bool]:
         with closing(facade()._connect(db_path, retry=False)) as conn:
-            if sup is not None:
-                _check_supersedes_target(conn, sup, reject_reserved=reject_reserved)
-            # Idempotent under retry: a commit that landed before a transient error is not duplicated.
-            if conn.execute("SELECT 1 FROM decisions WHERE id = ?", (row_id,)).fetchone() is None:
-                conn.execute(
-                    """
-                    INSERT INTO decisions(id, ts, workstream, repo_slug, phase, card_id, actor, decision, why, evidence_json, result, supersedes_id)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    values,
-                )
-                conn.commit()
-            stored = conn.execute("SELECT * FROM decisions WHERE id = ?", (row_id,)).fetchone()
-            return enrich(conn, [stored])[0]
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                stored_id = _append_in_transaction(conn, values, idem, reject_reserved=reject_reserved)
+                stored = conn.execute("SELECT * FROM decisions WHERE id = ?", (stored_id,)).fetchone()
+                row = enrich(conn, [stored])[0]
+                # A replay wrote nothing: release the write lock without a commit.
+                if stored_id == row_id:
+                    conn.commit()
+                else:
+                    conn.rollback()
+            except BaseException:
+                conn.rollback()
+                raise
+            # A `with_retry` rerun after a commit that landed before a transient error finds its own row: not a replay.
+            return row, stored_id != row_id
 
     return with_retry(_append)
+
+
+_APPEND_SQL = (
+    "INSERT INTO decisions(id, ts, workstream, repo_slug, phase, card_id, actor, decision, why, evidence_json, result,"
+    " supersedes_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+)
+
+
+def _append_in_transaction(
+    conn: sqlite3.Connection, values: tuple[Any, ...], idem: Optional[tuple[str, str]], *, reject_reserved: bool
+) -> str:
+    """Inside one write transaction: the id of the replayed or newly appended row (nothing written on a replay)."""
+    row_id, sup = values[0], values[-1]
+    if idem is not None:
+        known = conn.execute(
+            "SELECT request_hash, decision_id FROM decision_idempotency WHERE key_hash = ?", (idem[0],)
+        ).fetchone()
+        if known is not None:
+            if known[0] != idem[1]:
+                raise IdempotencyConflictError("idempotency_key was already used for a different decision request")
+            return str(known[1])
+    if sup is not None:
+        _check_supersedes_target(conn, sup, reject_reserved=reject_reserved)
+    # Idempotent under retry: a commit that landed before a transient error is not duplicated.
+    if conn.execute("SELECT 1 FROM decisions WHERE id = ?", (row_id,)).fetchone() is None:
+        conn.execute(_APPEND_SQL, values)
+        if idem is not None:
+            conn.execute(
+                "INSERT INTO decision_idempotency(key_hash, request_hash, decision_id, created_at) VALUES (?, ?, ?, ?)",
+                (idem[0], idem[1], row_id, values[1]),
+            )
+    return str(row_id)
 
 
 def record_transition(decision: str, **kwargs: Any) -> Optional[dict[str, Any]]:

@@ -153,6 +153,22 @@ class TestValidators(unittest.TestCase):
         self.assertEqual(stamp_token("x`y", "d"), "x'y")
         self.assertEqual(stamp_token(None, "unset"), "unset")
 
+    def test_idempotency_key_and_decision_fingerprint(self):
+        from factonio.validators import decision_request_fingerprint, validate_idempotency_key
+
+        for good in ("k", "dk_0b7c-UUID.v1", "x" * 128, "café:1"):
+            self.assertIs(validate_idempotency_key(good), good)
+        for bad in (None, 1, "", " k", "k ", "a\tb", "\u00a0k", "k\x7f", "k\u2028", "x" * 129, "my-holdout-key", "\ud800"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "^Idempotency-Key"):
+                validate_idempotency_key(bad, "Idempotency-Key")
+        base = decision_request_fingerprint(decision="note", why="w", evidence={"a": 1, "b": {"c": 2}})
+        self.assertRegex(base, r"\A[0-9a-f]{64}\Z")
+        self.assertEqual(decision_request_fingerprint(decision=" note ", why="w", phase=None, evidence={"b": {"c": 2}, "a": 1}),
+                         base)
+        self.assertNotEqual(decision_request_fingerprint(decision="note", why="w2", evidence={"a": 1, "b": {"c": 2}}), base)
+        with self.assertRaises(ValueError):
+            decision_request_fingerprint(decision="note", evidence={"x": float("nan")})
+
     def test_git_ref_name_uses_the_injected_runner(self):
         from factonio.validators import validate_git_ref_name
 
