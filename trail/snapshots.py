@@ -26,6 +26,7 @@ from .store import (
     now_iso,
     parse_iso,
     query_trail_ro,
+    read_trail_snapshot,
     resolve_db_path,
     resolve_repo_slug,
     trail_db_exists,
@@ -252,6 +253,28 @@ def _has_snapshot_table(conn: sqlite3.Connection) -> bool:
     return conn.execute(sql).fetchone() is not None
 
 
+def _snapshot_where(conn: sqlite3.Connection, f: Mapping[str, Any]) -> tuple[str, list[Any]]:
+    """``(WHERE clause, params)`` of snapshot filters ``f`` (``workstream`` / ``repo`` / ``source`` / resolved ``since``)."""
+    return _snapshot_filter_sql(
+        workstream=f.get("workstream"), repo=f.get("repo"), source=f.get("source"), since_ts=f.get("since"),
+        workstream_col=workstream_column(conn, "metric_snapshots"),
+    )
+
+
+def _query_metric_snapshots_on_conn(
+    conn: sqlite3.Connection, f: Mapping[str, Any], *, cap: int, order: str, include_payload: bool
+) -> list[dict[str, Any]]:
+    """The latest ``cap`` snapshots matching filters ``f`` on the caller's ``conn`` (``[]`` without the table)."""
+    if not _has_snapshot_table(conn):
+        return []
+    where_sql, params = _snapshot_where(conn, f)
+    rows = conn.execute(
+        f"SELECT * FROM metric_snapshots{where_sql} ORDER BY ts DESC, rowid DESC LIMIT ?", [*params, cap]
+    ).fetchall()
+    items = [_snapshot_to_dict(r, include_payload=include_payload) for r in rows]
+    return list(reversed(items)) if order == "asc" else items
+
+
 def query_metric_snapshots(
     *,
     workstream: Optional[str] = None,
@@ -274,18 +297,11 @@ def query_metric_snapshots(
     path = _snapshot_store(db_path)
     if path is None:
         return []
+    f = {"workstream": workstream, "repo": repo, "source": source, "since": since_ts}
     # mode=ro: a query never creates, migrates, or re-journals (e.g. DELETE -> WAL) an existing store.
-    with closing(query_trail_ro(path)) as conn:
-        if not _has_snapshot_table(conn):
-            return []
-        where_sql, params = _snapshot_filter_sql(workstream=workstream, repo=repo, source=source, since_ts=since_ts,
-                                                 workstream_col=workstream_column(conn, "metric_snapshots"))
-        rows = conn.execute(
-            f"SELECT * FROM metric_snapshots{where_sql} ORDER BY ts DESC, rowid DESC LIMIT ?",
-            [*params, clamp_limit(limit)],
-        ).fetchall()
-    items = [_snapshot_to_dict(r, include_payload=include_payload) for r in rows]
-    return list(reversed(items)) if order == "asc" else items
+    with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
+        return _query_metric_snapshots_on_conn(conn, f, cap=clamp_limit(limit), order=order,
+                                               include_payload=include_payload)
 
 
 def _empty_snapshot_summary() -> dict[str, Any]:
@@ -301,36 +317,20 @@ def _empty_snapshot_summary() -> dict[str, Any]:
     }
 
 
-def summarize_metric_snapshots(
-    *,
-    workstream: Optional[str] = None,
-    repo: Optional[str] = None,
-    source: Optional[str] = None,
-    since: Any = None,
-    db_path: Optional[Path] = None,
-) -> dict[str, Any]:
-    """Aggregate over every matching snapshot (not truncated by a display limit).
-
-    ``latest`` is the newest matching snapshot's KPI row (without ``payload``).
-    """
-    since_ts = resolve_since(since)
-    path = _snapshot_store(db_path)
-    if path is None:
+def _summarize_metric_snapshots_on_conn(conn: sqlite3.Connection, f: Mapping[str, Any]) -> dict[str, Any]:
+    """Unclipped aggregate (and ``latest``) over every snapshot matching filters ``f`` on the caller's ``conn``."""
+    if not _has_snapshot_table(conn):
         return _empty_snapshot_summary()
-    with closing(query_trail_ro(path)) as conn:
-        if not _has_snapshot_table(conn):
-            return _empty_snapshot_summary()
-        col = workstream_column(conn, "metric_snapshots")
-        where_sql, params = _snapshot_filter_sql(workstream=workstream, repo=repo, source=source, since_ts=since_ts,
-                                                 workstream_col=col)
-        rows = conn.execute(
-            f"SELECT ts, source, repo_slug, {col} AS workstream FROM metric_snapshots{where_sql}", params
-        ).fetchall()
-        if not rows:
-            return _empty_snapshot_summary()
-        latest = conn.execute(
-            f"SELECT * FROM metric_snapshots{where_sql} ORDER BY ts DESC, rowid DESC LIMIT 1", params
-        ).fetchone()
+    col = workstream_column(conn, "metric_snapshots")
+    where_sql, params = _snapshot_where(conn, f)
+    rows = conn.execute(
+        f"SELECT ts, source, repo_slug, {col} AS workstream FROM metric_snapshots{where_sql}", params
+    ).fetchall()
+    if not rows:
+        return _empty_snapshot_summary()
+    latest = conn.execute(
+        f"SELECT * FROM metric_snapshots{where_sql} ORDER BY ts DESC, rowid DESC LIMIT 1", params
+    ).fetchone()
     return {
         "total": len(rows),
         "snapshot_count": len(rows),
@@ -343,6 +343,39 @@ def summarize_metric_snapshots(
     }
 
 
+def summarize_metric_snapshots(
+    *,
+    workstream: Optional[str] = None,
+    repo: Optional[str] = None,
+    source: Optional[str] = None,
+    since: Any = None,
+    db_path: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Aggregate over every matching snapshot (not truncated by a display limit), over one read snapshot.
+
+    ``latest`` is the newest matching snapshot's KPI row (without ``payload``).
+    """
+    since_ts = resolve_since(since)
+    path = _snapshot_store(db_path)
+    if path is None:
+        return _empty_snapshot_summary()
+    f = {"workstream": workstream, "repo": repo, "source": source, "since": since_ts}
+    with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
+        return _summarize_metric_snapshots_on_conn(conn, f)
+
+
+def _history_on_one_snapshot(
+    query: Mapping[str, Any], *, cap: int, include_payload: bool
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """``(snapshots, summary)`` paired from one read-only connection and one read snapshot of `trail.db`."""
+    path = _snapshot_store(query.get("db_path"))
+    if path is None:
+        return [], _empty_snapshot_summary()
+    with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
+        snapshots = _query_metric_snapshots_on_conn(conn, query, cap=cap, order="asc", include_payload=include_payload)
+        return snapshots, _summarize_metric_snapshots_on_conn(conn, query)
+
+
 def metrics_history_payload(
     *,
     workstream: Optional[str] = None,
@@ -353,7 +386,12 @@ def metrics_history_payload(
     include_payload: bool = True,
     db_path: Optional[Path] = None,
 ) -> dict[str, Any]:
-    """The `{snapshots, summary, filters}` contract shared by `GET /metrics/history` and the CLI."""
+    """The `{snapshots, summary, filters}` contract shared by `GET /metrics/history` and the CLI.
+
+    ``snapshots`` and ``summary`` come from one read-only connection and one read snapshot, so a concurrent append
+    can never tear the pair (patched `query_metric_snapshots` / `summarize_metric_snapshots` facade seams are called
+    instead).
+    """
     clamped = clamp_limit(limit)
     since_ts = resolve_since(since)
     filters = {
@@ -366,8 +404,10 @@ def metrics_history_payload(
     }
     query = {"workstream": workstream, "repo": repo, "source": source, "since": since_ts, "db_path": db_path}
     seams = facade()
-    return {
-        "snapshots": seams.query_metric_snapshots(limit=clamped, include_payload=include_payload, **query),
-        "summary": seams.summarize_metric_snapshots(**query),
-        "filters": filters,
-    }
+    if seams.query_metric_snapshots is query_metric_snapshots and \
+            seams.summarize_metric_snapshots is summarize_metric_snapshots:
+        snapshots, summary = _history_on_one_snapshot(query, cap=clamped, include_payload=include_payload)
+    else:
+        snapshots = seams.query_metric_snapshots(limit=clamped, include_payload=include_payload, **query)
+        summary = seams.summarize_metric_snapshots(**query)
+    return {"snapshots": snapshots, "summary": summary, "filters": filters}

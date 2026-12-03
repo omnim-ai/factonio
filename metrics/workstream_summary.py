@@ -1038,6 +1038,59 @@ def session_counts(workstreams: Sequence[Mapping[str, Any]]) -> dict[str, int]:
     }
 
 
+# --- Public governing-trail projection (`GET /cards` ``workstreams[ws].governing_trail``) ---------------------
+
+# Exactly the row / evidence keys the panel (`compute_panels`, Desktop `panels.ts`), design-approval
+# (`design_awaiting`, `designApprovalState`) and merged-PR (`isUnitMerged`) readers use; everything else (host paths
+# such as ``repo_path`` / ``spec_path`` / ``design_dir``, free-form ``why``) never leaves the server.
+_GOVERNING_ROW_KEYS = ("id", "ts", "workstream", "repo_slug", "phase", "decision", "result", "card_id",
+                       "supersedes_id", "is_superseded")
+_GOVERNING_SCALAR_EVIDENCE = ("panel_id", "pr_number", "repo", "url", "expected_lane_count", "lane_count",
+                              "has_disagreement", "disagreement_summary")
+_GOVERNING_LANE_LISTS = ("lanes", "lane_fingerprint", "expected_lane_ids", "missing_lane_ids")
+_GOVERNING_LANE_KEYS = ("task_id", "id", "verdict")
+_SPAWN_LANE_ID_KEYS = ("verify_code_task_id", "verify_behavior_task_id", "verify_diff_task_id",
+                       "verify_blackbox_task_id", "task_id")
+_HOST_PATH_RE = re.compile(r"^(?:[/~\\]|[A-Za-z]:[/\\])")
+
+
+def _public_scalar(value: Any) -> bool:
+    """A JSON scalar that is not a host filesystem path (absolute, home-relative or drive-letter)."""
+    if isinstance(value, str):
+        return not _HOST_PATH_RE.match(value.strip())
+    return value is None or isinstance(value, (bool, int, float))
+
+
+def _public_lane(lane: Any, keys: Sequence[str]) -> Any:
+    if isinstance(lane, Mapping):
+        return {k: lane[k] for k in keys if k in lane and _public_scalar(lane[k])}
+    if isinstance(lane, list):
+        return [x for x in lane if _public_scalar(x)]
+    return lane if _public_scalar(lane) else None
+
+
+def _public_governing_evidence(ev: Any) -> dict[str, Any]:
+    if not isinstance(ev, Mapping):
+        return {}
+    out = {k: ev[k] for k in _GOVERNING_SCALAR_EVIDENCE if k in ev and _public_scalar(ev[k])}
+    for key in _GOVERNING_LANE_LISTS:
+        if isinstance(ev.get(key), list):
+            out[key] = [_public_lane(lane, _GOVERNING_LANE_KEYS) for lane in ev[key]]
+    if isinstance(ev.get("panel_lanes"), list):
+        out["panel_lanes"] = [_public_lane(lane, _SPAWN_LANE_ID_KEYS) for lane in ev["panel_lanes"]]
+    return out
+
+
+def public_governing_row(row: Mapping[str, Any]) -> dict[str, Any]:
+    """The allowlisted public shape of one governing `trail.db` row: `_GOVERNING_ROW_KEYS` scalars plus the
+    panel / merged-PR ``evidence`` keys the sidebar reads; host paths never survive, whatever key carries them."""
+    out = {k: row[k] for k in _GOVERNING_ROW_KEYS if k in row and _public_scalar(row[k])}
+    if isinstance(row.get("superseded_by"), list):
+        out["superseded_by"] = [x for x in row["superseded_by"] if _public_scalar(x)]
+    out["evidence"] = _public_governing_evidence(row.get("evidence"))
+    return out
+
+
 def empty_session() -> dict[str, Any]:
     return {"workstreams": [], "counts": dict(EMPTY_COUNTS)}
 
@@ -1046,6 +1099,6 @@ __all__ = [
     "EMPTY_COUNTS", "UNIT_PHASES", "WS_RANK", "barrier_str", "build_unit", "can_publish", "card_needs_attention",
     "card_unit_key", "chrono_key", "clip_line", "compute_panels", "design_awaiting", "empty_session",
     "has_live_checks", "initiative_state", "is_superseded_block", "is_superseded_verdict", "key_is_merged", "norm_phase", "order_workstreams", "parse_pr_unit_key",
-    "positive_int", "served_line", "session_counts", "summarize_workstream", "workstream_unresolved_attention",
+    "positive_int", "public_governing_row", "served_line", "session_counts", "summarize_workstream", "workstream_unresolved_attention",
     "unit_checks",
 ]

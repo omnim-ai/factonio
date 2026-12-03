@@ -40,6 +40,7 @@ from ..vocabulary import (
     scrub_public,
     timeout_or_none,
 )
+from .audit import audit_trail_evidence, audit_trail_on_conn
 from .live_progress import canonical_repo_key
 from .store import (
     DEFAULT_LIMIT,
@@ -49,6 +50,7 @@ from .store import (
     filter_sql,
     now_iso,
     query_trail_ro,
+    read_trail_snapshot,
     resolve_db_path,
     resolve_repo_slug,
     trail_db_exists,
@@ -236,20 +238,100 @@ def _public_match(row: sqlite3.Row, needle: str, workstream_names: Optional[Mapp
     return False
 
 
-def _attention_ids(
-    *, workstream: Optional[str], repo: Optional[str], phase: Optional[str], card_id: Optional[str], path: Path
-) -> tuple[list[str], list[str]]:
+def _finding_ids(audit: Mapping[str, Any]) -> tuple[list[str], list[str]]:
     """Audit-flagged row ids: ``(evidence findings, unclosed escalations)``.
 
     Unclosed escalations stay separate because a routine poll's ``blocked`` is a wait, not an escalation.
     """
-    audit = facade().audit_trail_evidence(workstream=workstream, repo=repo, phase=phase, card_id=card_id, db_path=path)
     evidence: set[str] = set()
     escalations: set[str] = set()
     for f in audit.get("findings") or []:
         if f.get("decision_id"):
             (escalations if f.get("kind") == "unclosed_escalation" else evidence).add(str(f["decision_id"]))
     return sorted(evidence), sorted(escalations)
+
+
+def _attention_ids_on_conn(conn: sqlite3.Connection, scope: Mapping[str, Any], path: Path) -> tuple[list[str], list[str]]:
+    """`_finding_ids` of the audit over ``scope`` (``workstream`` / ``repo`` / ``phase`` / ``card_id``): on the
+    caller's ``conn`` and snapshot, unless the `audit_trail_evidence` facade seam is patched (then the seam is called)."""
+    keys = {k: scope.get(k) for k in ("workstream", "repo", "phase", "card_id")}
+    seam = facade().audit_trail_evidence
+    if seam is audit_trail_evidence:
+        return _finding_ids(audit_trail_on_conn(conn, **keys))
+    return _finding_ids(seam(**keys, db_path=path))
+
+
+def _where(
+    conn: sqlite3.Connection, f: Mapping[str, Any], ids: Optional[tuple[list[str], list[str]]], alias: str = ""
+) -> tuple[str, list[Any]]:
+    return filter_sql(
+        workstream=f.get("workstream"), repo=f.get("repo"), phase=f.get("phase"), card_id=f.get("card_id"),
+        since=f.get("since"), alias=alias, actor=f.get("actor"), q=f.get("q"), signal=f.get("signal"),
+        include_superseded=f.get("include_superseded"), attention_ids=ids,
+        workstream_col=workstream_column(conn, "decisions"),
+    )
+
+
+def _needle(q: Any) -> str:
+    return q.strip().casefold() if isinstance(q, str) else ""
+
+
+def _query_decisions_on_conn(
+    conn: sqlite3.Connection, f: Mapping[str, Any], ids: Optional[tuple[list[str], list[str]]], cap: int
+) -> list[dict[str, Any]]:
+    """Newest-first enriched rows matching filters ``f`` (at most ``cap``) on the caller's ``conn``."""
+    where_sql, params = _where(conn, f, ids)
+    needle = _needle(f.get("q"))
+    if not needle:
+        rows = conn.execute(
+            f"SELECT * FROM decisions{where_sql} ORDER BY ts DESC, rowid DESC LIMIT ?", [*params, cap]
+        ).fetchall()
+        return enrich(conn, rows)
+    names = _public_workstream_names(f.get("extra_workstream_names"))
+    rows = []
+    for row in conn.execute(f"SELECT * FROM decisions{where_sql} ORDER BY ts DESC, rowid DESC", params):
+        if _public_match(row, needle, names):
+            rows.append(row)
+            if len(rows) >= cap:
+                break
+    return enrich(conn, rows)
+
+
+def _summarize_trail_on_conn(
+    conn: sqlite3.Connection, f: Mapping[str, Any], ids: Optional[tuple[list[str], list[str]]]
+) -> dict[str, Any]:
+    """Unclipped aggregate counts over every row matching filters ``f`` on the caller's ``conn``."""
+    where_sql, params = _where(conn, f, ids, alias="d")
+    rows = conn.execute(
+        f"""
+        SELECT d.*,
+               EXISTS(SELECT 1 FROM decisions s WHERE s.supersedes_id = d.id) AS superseded
+          FROM decisions d{where_sql}
+        """,
+        params,
+    ).fetchall()
+    needle = _needle(f.get("q"))
+    if needle:
+        names = _public_workstream_names(f.get("extra_workstream_names"))
+        rows = [r for r in rows if _public_match(r, needle, names)]
+    if not rows:
+        return _empty_summary()
+    superseded = sum(1 for r in rows if r["superseded"])
+    return {
+        "total": len(rows),
+        "active": len(rows) - superseded,
+        "superseded": superseded,
+        "by_phase": dict(sorted(Counter(r["phase"] or "unknown" for r in rows).items())),
+        "by_actor": dict(sorted(Counter(r["actor"] or "unknown" for r in rows).items())),
+        "by_workstream": dict(sorted(Counter(row_workstream(r) or "unknown" for r in rows).items())),
+        "latest_ts": max(r["ts"] for r in rows),
+    }
+
+
+def _attention_scope_ids(
+    conn: sqlite3.Connection, f: Mapping[str, Any], path: Path
+) -> Optional[tuple[list[str], list[str]]]:
+    return _attention_ids_on_conn(conn, f, path) if f.get("signal") == "attention" else None
 
 
 def query_decisions(
@@ -269,7 +351,8 @@ def query_decisions(
 ) -> list[dict[str, Any]]:
     """Return matching decisions newest-first, each with `evidence`, `superseded_by`, `is_superseded`.
 
-    Read-only (``mode=ro``). ``actor`` matches exactly; ``q`` is a case-insensitive substring of the
+    Read-only (``mode=ro``): one connection and one read snapshot cover the rows, their supersession map and the
+    ``signal=attention`` audit ids. ``actor`` matches exactly; ``q`` is a case-insensitive substring of the
     row's public (holdout-scrubbed) text or of its workstream's ``extra_workstream_names`` entry (e.g. a human
     workstream name); ``signal`` is ``all`` / ``key`` (routine ticks folded away) /
     ``attention`` (active audit findings, escapes and failures); ``include_superseded=False`` keeps
@@ -279,27 +362,11 @@ def query_decisions(
     path = resolve_db_path(db_path)
     if not trail_db_exists(path):
         return []
-    ids = _attention_ids(workstream=workstream, repo=repo, phase=phase, card_id=card_id, path=path) if signal == "attention" else None
-    cap = clamp_limit(limit)
-    needle = q.strip().casefold() if isinstance(q, str) else ""
-    names = _public_workstream_names(extra_workstream_names)
-    with closing(query_trail_ro(path)) as conn:
-        where_sql, params = filter_sql(
-            workstream=workstream, repo=repo, phase=phase, card_id=card_id, since=since, actor=actor, q=q, signal=signal,
-            include_superseded=include_superseded, attention_ids=ids, workstream_col=workstream_column(conn, "decisions"),
-        )
-        if not needle:
-            rows = conn.execute(
-                f"SELECT * FROM decisions{where_sql} ORDER BY ts DESC, rowid DESC LIMIT ?", [*params, cap]
-            ).fetchall()
-        else:
-            rows = []
-            for row in conn.execute(f"SELECT * FROM decisions{where_sql} ORDER BY ts DESC, rowid DESC", params):
-                if _public_match(row, needle, names):
-                    rows.append(row)
-                    if len(rows) >= cap:
-                        break
-        return enrich(conn, rows)
+    f = {"workstream": workstream, "repo": repo, "phase": phase, "card_id": card_id, "since": since, "actor": actor,
+         "q": q, "signal": signal, "include_superseded": include_superseded,
+         "extra_workstream_names": extra_workstream_names}
+    with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
+        return _query_decisions_on_conn(conn, f, _attention_scope_ids(conn, f, path), clamp_limit(limit))
 
 
 def query_decisions_safe(
@@ -316,6 +383,60 @@ def query_decisions_safe(
     fn = query_fn or facade().query_decisions
     try:
         return fn(workstream=workstream, phase=phase, limit=limit, db_path=db_path, include_superseded=include_superseded)
+    except (sqlite3.Error, OSError, ValueError):
+        return None
+
+
+def query_decisions_by_name(
+    decision: str,
+    *,
+    workstream: Optional[str] = None,
+    phase: Optional[str] = None,
+    since: Optional[str] = None,
+    include_superseded: Optional[bool] = None,
+    db_path: Optional[Path] = None,
+) -> list[dict[str, Any]]:
+    """Every ``decision``-named row (exact name), newest first and never windowed: no ``LIMIT``, so a governing
+    lookup cannot lose its row behind newer unrelated rows. ``workstream`` / ``phase`` / ``since`` /
+    ``include_superseded`` filter like `query_decisions`.
+
+    Read-only (``mode=ro``) over one connection and one read snapshot; an absent `trail.db` yields ``[]`` and is
+    never created. Raises ``ValueError`` for a blank / non-string ``decision`` or a non-bool ``include_superseded``.
+    """
+    if not isinstance(decision, str) or not decision.strip():
+        raise ValueError("decision must be a non-empty string")
+    _validate_trail_filters(None, None, None, include_superseded)
+    path = resolve_db_path(db_path)
+    if not trail_db_exists(path):
+        return []
+    with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
+        where_sql, params = filter_sql(
+            workstream=workstream, repo=None, phase=phase, card_id=None, since=since,
+            include_superseded=include_superseded, workstream_col=workstream_column(conn, "decisions"),
+        )
+        clause = f"{where_sql} AND decision = ?" if where_sql else " WHERE decision = ?"
+        rows = conn.execute(
+            f"SELECT * FROM decisions{clause} ORDER BY ts DESC, rowid DESC", [*params, decision]
+        ).fetchall()
+        return enrich(conn, rows)
+
+
+def query_decisions_by_name_safe(
+    decision: str,
+    *,
+    workstream: Optional[str] = None,
+    phase: Optional[str] = None,
+    since: Optional[str] = None,
+    include_superseded: Optional[bool] = None,
+    db_path: Optional[Path] = None,
+) -> Optional[list[dict[str, Any]]]:
+    """`query_decisions_by_name` that fails closed: ``None`` when `trail.db` is unreadable or an argument is
+    rejected (``sqlite3.Error`` / ``OSError`` / ``ValueError``), so pure-core callers never see a raise."""
+    try:
+        return facade().query_decisions_by_name(
+            decision, workstream=workstream, phase=phase, since=since, include_superseded=include_superseded,
+            db_path=db_path,
+        )
     except (sqlite3.Error, OSError, ValueError):
         return None
 
@@ -357,7 +478,8 @@ def summarize_trail(
     include_superseded: Optional[bool] = None,
     extra_workstream_names: Optional[Mapping[str, str]] = None,
 ) -> dict[str, Any]:
-    """Aggregate counts over every matching decision (not truncated by any display limit). Read-only.
+    """Aggregate counts over every matching decision (not truncated by any display limit). Read-only, over one
+    connection and one read snapshot.
 
     ``q`` / ``extra_workstream_names`` match exactly like `query_decisions`.
     """
@@ -365,37 +487,22 @@ def summarize_trail(
     path = resolve_db_path(db_path)
     if not trail_db_exists(path):
         return _empty_summary()
-    ids = _attention_ids(workstream=workstream, repo=repo, phase=phase, card_id=card_id, path=path) if signal == "attention" else None
-    needle = q.strip().casefold() if isinstance(q, str) else ""
-    with closing(query_trail_ro(path)) as conn:
-        where_sql, params = filter_sql(
-            workstream=workstream, repo=repo, phase=phase, card_id=card_id, since=since, alias="d", actor=actor, q=q,
-            signal=signal, include_superseded=include_superseded, attention_ids=ids,
-            workstream_col=workstream_column(conn, "decisions"),
-        )
-        rows = conn.execute(
-            f"""
-            SELECT d.*,
-                   EXISTS(SELECT 1 FROM decisions s WHERE s.supersedes_id = d.id) AS superseded
-              FROM decisions d{where_sql}
-            """,
-            params,
-        ).fetchall()
-    if needle:
-        names = _public_workstream_names(extra_workstream_names)
-        rows = [r for r in rows if _public_match(r, needle, names)]
-    if not rows:
-        return _empty_summary()
-    superseded = sum(1 for r in rows if r["superseded"])
-    return {
-        "total": len(rows),
-        "active": len(rows) - superseded,
-        "superseded": superseded,
-        "by_phase": dict(sorted(Counter(r["phase"] or "unknown" for r in rows).items())),
-        "by_actor": dict(sorted(Counter(r["actor"] or "unknown" for r in rows).items())),
-        "by_workstream": dict(sorted(Counter(row_workstream(r) or "unknown" for r in rows).items())),
-        "latest_ts": max(r["ts"] for r in rows),
-    }
+    f = {"workstream": workstream, "repo": repo, "phase": phase, "card_id": card_id, "since": since, "actor": actor,
+         "q": q, "signal": signal, "include_superseded": include_superseded,
+         "extra_workstream_names": extra_workstream_names}
+    with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
+        return _summarize_trail_on_conn(conn, f, _attention_scope_ids(conn, f, path))
+
+
+def _payload_on_one_snapshot(f: Mapping[str, Any], cap: int) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """``(decisions, summary)`` paired from one read-only connection and one read snapshot of `trail.db`, with
+    the ``signal=attention`` audit ids computed once for both."""
+    path = resolve_db_path(f.get("db_path"))
+    if not trail_db_exists(path):
+        return [], _empty_summary()
+    with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
+        ids = _attention_scope_ids(conn, f, path)
+        return _query_decisions_on_conn(conn, f, ids, cap), _summarize_trail_on_conn(conn, f, ids)
 
 
 def trail_payload(
@@ -414,6 +521,8 @@ def trail_payload(
 ) -> dict[str, Any]:
     """The `{decisions, summary, filters}` contract shared by the REST API and `--json` CLI.
 
+    ``decisions`` and ``summary`` come from one read-only connection and one read snapshot, so a concurrent
+    append can never tear the pair (patched `query_decisions` / `summarize_trail` facade seams are called instead).
     ``filters`` keeps the legacy keys exactly; ``actor`` / ``q`` / ``signal`` / ``include_superseded``
     appear in it only when passed (not ``None``). ``extra_workstream_names`` (``{workstream: name}``) lets ``q``
     also match a workstream's human name; it is never echoed in ``filters``.
@@ -434,11 +543,11 @@ def trail_payload(
     if extra_workstream_names is not None:
         query["extra_workstream_names"] = extra_workstream_names
     seams = facade()
-    return {
-        "decisions": seams.query_decisions(limit=clamped, **query),
-        "summary": seams.summarize_trail(**query),
-        "filters": filters,
-    }
+    if seams.query_decisions is query_decisions and seams.summarize_trail is summarize_trail:
+        decisions, summary = _payload_on_one_snapshot(query, clamped)
+    else:
+        decisions, summary = seams.query_decisions(limit=clamped, **query), seams.summarize_trail(**query)
+    return {"decisions": decisions, "summary": summary, "filters": filters}
 
 
 def _evidence_mode(ev: Mapping[str, Any]) -> Optional[str]:
@@ -644,13 +753,14 @@ def merged_prs_from_trail(
     return {t: _dedupe_merged(v) for t, v in out.items()}
 
 
-# Every panel / design decision the workstream summary reads: the exact `spawn_verify` / `verify_panel_consensus`
-# names plus a case-insensitive ``design`` superset of the design approval / revision names (consumers re-filter).
+# Every panel / design / merge decision the workstream summary reads: the exact `spawn_verify` /
+# `verify_panel_consensus` names, merged `merge_pr` rows, plus a case-insensitive ``design`` superset of the design
+# approval / revision names (consumers re-filter).
 # ``{ws}`` is the `decisions` Workstream column (`workstream_column`, so a pre-v4 store reads as is).
 _GOVERNING_SQL = (
     "SELECT * FROM decisions WHERE {ws} IN ({workstreams}) "
     "AND (decision IN ('spawn_verify', 'verify_panel_consensus') "
-    "OR decision LIKE '%design%') ORDER BY ts DESC, rowid DESC"
+    "OR (decision = 'merge_pr' AND result = 'merged') OR decision LIKE '%design%') ORDER BY ts DESC, rowid DESC"
 )
 _GOVERNING_CHUNK = 500  # workstreams per statement, well under SQLite's bound-variable limit
 
@@ -658,8 +768,7 @@ _GOVERNING_CHUNK = 500  # workstreams per statement, well under SQLite's bound-v
 def _governing_rows(conn: sqlite3.Connection, workstreams: list[str]) -> list[dict[str, Any]]:
     """Enriched governing rows of ``workstreams`` (chunked ``IN``, newest first per workstream) in one read
     transaction, so the rows and their supersession map come from one committed WAL revision."""
-    conn.execute("BEGIN")
-    try:
+    with read_trail_snapshot(conn):
         col = workstream_column(conn, "decisions")
         rows: list[sqlite3.Row] = []
         for start in range(0, len(workstreams), _GOVERNING_CHUNK):
@@ -667,15 +776,13 @@ def _governing_rows(conn: sqlite3.Connection, workstreams: list[str]) -> list[di
             sql = _GOVERNING_SQL.format(ws=col, workstreams=",".join("?" for _ in chunk))
             rows += conn.execute(sql, chunk).fetchall()
         return enrich(conn, rows)
-    finally:
-        if conn.in_transaction:
-            conn.execute("ROLLBACK")
 
 
 def governing_decisions_from_trail(
     workstreams: Iterable[str], *, db_path: Optional[Path] = None
 ) -> dict[str, Optional[list[dict[str, Any]]]]:
-    """``{workstream: rows}``: every panel and design decision of each workstream, newest first, never windowed.
+    """``{workstream: rows}``: every panel, design and merged ``merge_pr`` decision of each workstream, newest
+    first, never windowed.
 
     Rows are enriched like `query_decisions`, so supersession counts any later row whatever its decision.
     One read-only connection and read transaction for all workstreams: an absent `trail.db` yields ``[]`` per

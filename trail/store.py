@@ -530,6 +530,23 @@ def query_trail_ro(path: Path) -> sqlite3.Connection:
     return conn
 
 
+@contextmanager
+def read_trail_snapshot(conn: Optional[sqlite3.Connection]) -> Iterator[None]:
+    """Hold one deferred read transaction on ``conn`` so paired reads see one committed `trail.db` revision.
+
+    Always rolled back on exit (reads only); a ``None`` connection or one already in a transaction is a no-op.
+    """
+    if conn is None or conn.in_transaction:
+        yield
+        return
+    conn.execute("BEGIN")
+    try:
+        yield
+    finally:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+
+
 def trail_db_exists(path: Path) -> bool:
     """``False`` only when `trail.db` is genuinely absent; ``True`` for a regular file (symlinks followed).
 

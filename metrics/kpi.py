@@ -2,7 +2,7 @@
 Mechanical Checks tallies, and best-effort `metric_snapshots` capture (read-only on `kanban.db`).
 
 Patchable seams (``record_metric_snapshot``, ``compute_metrics``, ``default_kanban_db_path``, ``query_decisions``,
-``summarize_trail``, ``summarize_metric_snapshots``, ``best_effort``, ``_open_ro``, ``logger``) are looked up on the
+``query_decisions_by_name``, ``summarize_trail``, ``summarize_metric_snapshots``, ``best_effort``, ``_open_ro``, ``logger``) are looked up on the
 `metrics` facade at call time, so ``mock.patch("factonio.metrics.<name>")`` reaches them.
 """
 
@@ -19,7 +19,7 @@ from types import ModuleType
 from typing import Any, Mapping, Optional
 
 from ..store_kanban import KANBAN_WORKSTREAM_COLUMN, WORKSTREAM_SELECT, chunked_in_query, resolve_kanban_db_path
-from ..trail import BEST_EFFORT_BUDGET_S
+from ..trail import BEST_EFFORT_BUDGET_S, query_decisions as _UNPATCHED_QUERY_DECISIONS
 from ..validators import is_full_sha
 from ..verification import (
     aggregate_panel_verdicts,
@@ -112,9 +112,14 @@ def _evidence_id(ev: Mapping[str, Any], keys: tuple[str, ...]) -> Any:
 def _mechanical_checks_rows(*, workstream: Optional[str], since: Optional[str], trail_db: Optional[Path]) -> list[dict[str, Any]]:
     """Active `spawn_verify` rows that replaced the Behavior Check card with Mechanical Checks only (read-only);
     each is its evidence plus the row's ``workstream`` under ``_row_workstream``."""
+    seams = _facade()
     try:
-        rows = _facade().query_decisions(workstream=workstream, phase="verify", since=since, limit=500, db_path=trail_db,
-                               include_superseded=False)
+        if seams.query_decisions is _UNPATCHED_QUERY_DECISIONS:
+            rows = seams.query_decisions_by_name("spawn_verify", workstream=workstream, phase="verify", since=since,
+                                                 include_superseded=False, db_path=trail_db)
+        else:  # a patched `query_decisions` seam keeps receiving the lookup
+            rows = seams.query_decisions(workstream=workstream, phase="verify", since=since, limit=500,
+                                         db_path=trail_db, include_superseded=False)
     except (sqlite3.Error, OSError, ValueError):
         return []
     out: list[dict[str, Any]] = []

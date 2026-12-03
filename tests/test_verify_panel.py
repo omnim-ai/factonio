@@ -1067,5 +1067,24 @@ class TestMetricsAndStatus(unittest.TestCase):
             )
 
 
+class TestConsensusDedupeIsUnwindowed(unittest.TestCase):
+    def test_already_recorded_survives_over_500_newer_verify_rows_until_superseded(self):
+        from factonio import trail
+        from factonio.orchestrator.panel import already_recorded
+        from tests.test_trail import bulk_trail_rows
+
+        fingerprint = [["t_a", "pass"], ["t_b", "pass"]]
+        with isolated_hermes_home():
+            self.assertIsNone(already_recorded("vp_1", "t-dd", "pass", fingerprint))
+            row = trail.log_decision("verify_panel_consensus", workstream="t-dd", phase="verify", result="pass",
+                                     evidence={"panel_id": "vp_1", "lane_fingerprint": fingerprint})
+            bulk_trail_rows(trail.trail_db_path(), 600, workstream="t-dd")
+            self.assertEqual(already_recorded("vp_1", "t-dd", "pass", fingerprint), row["id"])
+            self.assertIsNone(already_recorded("vp_1", "t-dd", "reject", fingerprint))
+            self.assertIsNone(already_recorded("vp_1", "other", "pass", fingerprint))
+            trail.log_decision("note", workstream="t-dd", phase="verify", why="reopen", supersedes_id=row["id"])
+            self.assertIsNone(already_recorded("vp_1", "t-dd", "pass", fingerprint))
+
+
 if __name__ == "__main__":
     unittest.main()
