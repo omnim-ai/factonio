@@ -203,7 +203,8 @@ class TestForgeFoundation(unittest.TestCase):
         for bad in (0, -3, True, 2.0, "012", " 1", "x", None):
             with self.subTest(value=bad), self.assertRaisesRegex(ValueError, "positive integer on the gitlab forge"):
                 validate_change_id(bad, forge="gitlab")
-        for bad in ("HEAD", "@", "a..b", "-x", "x holdout"):
+        self.assertEqual(validate_change_id("feat/x/y", forge="local"), "feat/x/y")
+        for bad in ("HEAD", "@", "a..b", "-x", "x holdout", "feat\\x", "\\x", "x\\"):
             with self.subTest(value=bad), self.assertRaises(ValueError):
                 validate_change_id(bad, forge="local")
         with self.assertRaisesRegex(ValueError, "unknown forge 'bitbucket'"):
@@ -336,13 +337,14 @@ class TestGitCli(unittest.TestCase):
             envs.append((argv, kwargs.get("env")))
             return subprocess.CompletedProcess(argv, 0, "", "")
 
-        with mock.patch.dict(os.environ, {"GITLAB_HOST": "evil.example.com"}):
+        with mock.patch.dict(os.environ, {"GITLAB_HOST": "evil.example.com", "GITLAB_API_HOST": "evil.example.com"}):
             for host in (None, "gitlab.com", "GitLab.com", ""):
                 git_cli.run_glab(["api", "user"], runner=runner, host=host)
             git_cli.run_glab(["api", "user"], runner=runner, host="gitlab.internal:8443")
             self.assertEqual(os.environ["GITLAB_HOST"], "evil.example.com")
         self.assertEqual(envs[0][0], ["glab", "api", "user"])
-        self.assertEqual([env["GITLAB_HOST"] for _, env in envs], ["gitlab.com"] * 4 + ["gitlab.internal:8443"])
+        for key in ("GITLAB_HOST", "GITLAB_API_HOST"):
+            self.assertEqual([env[key] for _, env in envs], ["gitlab.com"] * 4 + ["gitlab.internal:8443"])
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("GITLAB_HOST", None)
             with git_cli.use_runner(runner):

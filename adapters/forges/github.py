@@ -262,10 +262,10 @@ class GitHubForgeAdapter:
         failure = command_error(proc, "gh pr merge") if proc.returncode != 0 else None
         try:
             after = self._pr_view(req.repo, str(number), "state,mergeCommit")
-        except ForgeError:
-            if failure is None:
-                raise
-            return land_refusal(req, number, failure, url)
+        except ForgeError as exc:
+            prefix = f"{failure}; " if failure else ""
+            return land_refusal(req, number, f"{prefix}merge state unverified, check #{number} before retrying: {exc}",
+                                url)
         if after.get("state") != "MERGED":
             return land_refusal(req, number, failure or f"gh pr merge readback: #{number} is not merged", url)
         # `gh pr merge` merges before it deletes the branch, so a failed command can still have merged.
@@ -298,7 +298,12 @@ class GitHubForgeAdapter:
         proc = self._gh(req.repo, args, timeout=60)
         failure = command_error(proc, "gh pr close") if proc.returncode != 0 else None
         # `gh pr close` closes before it deletes the branch, so read the state back even after a failure.
-        closed = self._pr_view(req.repo, str(number), "state").get("state") == "CLOSED"
+        try:
+            closed = self._pr_view(req.repo, str(number), "state").get("state") == "CLOSED"
+        except ForgeError as exc:
+            prefix = f"{failure}; " if failure else ""
+            return CloseChangeResult(ok=False, change_id=number, closed=False, head_sha=head,
+                                     error=f"{prefix}close state unverified, check #{number}: {exc}")
         return close_outcome(number, closed, head, failure, f"gh pr close readback: #{number} is not closed")
 
     def retarget_change(self, repo: RepoIdentity, change_id: ChangeId, base_branch: str) -> None:

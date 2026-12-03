@@ -287,12 +287,12 @@ def validate_pr_number(value: Any, field: str = "pr_number") -> int:
 
 def validate_change_id(value: Any, *, forge: str = "github", field: str = "change_id") -> int | str:
     """A Change id: a positive ``int`` (or its canonical decimal string) on ``github`` / ``gitlab``; a plain branch
-    name (`validate_branch_field`, never ``HEAD`` / ``@``, a leading / trailing / doubled ``/`` or a holdout
-    reference) on ``local``; numbered ids share one range for both representations."""
+    name (`validate_branch_field`, never ``HEAD`` / ``@``, a backslash, a leading / trailing / doubled ``/`` or a
+    holdout reference) on ``local``; numbered ids share one range for both representations."""
     if forge == "local":
         branch = validate_branch_field(value, field)
         if branch in ("HEAD", "@") or branch[0] == "/" or branch[-1] == "/" or "//" in branch \
-                or contains_holdout_reference(branch):
+                or "\\" in branch or contains_holdout_reference(branch):
             raise ValueError(f"{field} {branch!r} is not a valid local branch name")
         return branch
     if forge not in _NUMBERED_CHANGE_FORGES:

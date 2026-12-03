@@ -102,11 +102,16 @@ def _is_clean(cwd: Path) -> bool:
     return proc.returncode == 0 and not proc.stdout
 
 
-def _rollback(cwd: Path, base: str, base_sha: str, start: str) -> str:
-    """Undo a failed landing: reset ``base`` (only while it is checked out, never another branch) and switch back
-    to ``start``; returns what was restored, or the manual recovery needed when the readback disagrees."""
+def _rollback(cwd: Path, base: str, base_sha: str, start: str, ours: Optional[str] = None) -> str:
+    """Undo a failed landing: reset ``base`` (only while it is checked out, never another branch, and only while its
+    tip is ``base_sha`` or ``ours``, the commit this landing made) and switch back to ``start``; returns what was
+    restored, or the manual recovery needed when the readback disagrees or ``base`` moved under us."""
     for args in (["cherry-pick", "--abort"], ["merge", "--abort"]):
         run_git(args, cwd=cwd, capture_errors=True)
+    tip = _rev(cwd, f"refs/heads/{base}")
+    if tip is None or tip not in (base_sha, ours):
+        return (f"ROLLBACK INCOMPLETE: {base!r} moved from {base_sha} to {tip}, a commit this landing did not make, "
+                f"so it was left untouched; reconcile it and check out {start!r} by hand")
     if _head_branch(cwd) == base:
         run_git(["reset", "--hard", base_sha], cwd=cwd, capture_errors=True)
     if start != base and _head_branch(cwd) == base and _is_clean(cwd):
@@ -233,14 +238,18 @@ class LocalForgeAdapter:
 
     def _land(self, req: LandReq, cwd: Path, branch: str, base: str, sha: str) -> LandResult:
         start, base_sha, tree = self._land_precheck(cwd, req, branch, base, sha)
+        ours: Optional[str] = None
         try:
             if start != base:
                 _git(cwd, ["switch", "--quiet", base], "git switch")
+            if _rev(cwd, "HEAD") != base_sha:
+                raise ForgeError(f"{base!r} moved from {base_sha} after the precheck")
             self._apply(cwd, req, branch, sha, base_sha)
+            ours = _rev(cwd, f"refs/heads/{base}")
             if _rev(cwd, "HEAD", "tree") != tree or _current_branch(cwd) != base:
                 raise ForgeError(f"landed tree on {base!r} does not match the verified merge of {sha}")
         except (ForgeError, OSError, subprocess.SubprocessError) as exc:
-            return land_refusal(req, branch, f"{exc}; {_rollback(cwd, base, base_sha, start)}")
+            return land_refusal(req, branch, f"{exc}; {_rollback(cwd, base, base_sha, start, ours)}")
         landed = _rev(cwd, "HEAD")
         error = None
         if req.delete_branch:

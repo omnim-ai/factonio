@@ -170,11 +170,12 @@ def run_glab(
     runner: Optional[Runner] = None,
     host: Optional[str] = None,
 ) -> subprocess.CompletedProcess:
-    """Run ``glab`` pinned to one host via ``GITLAB_HOST``: ``host`` for self-managed GitLab (optionally
-    ``host:port``), else ``gitlab.com``, so neither an ambient ``GITLAB_HOST`` nor the working directory's git remote
+    """Run ``glab`` pinned to one host via ``GITLAB_HOST`` and ``GITLAB_API_HOST``: ``host`` for self-managed GitLab
+    (optionally ``host:port``), else ``gitlab.com``, so neither an ambient ``GITLAB_HOST`` / ``GITLAB_API_HOST`` nor
+    the working directory's git remote
     (which ``glab api`` otherwise follows) can redirect the call."""
     target = host if isinstance(host, str) and host and host.lower() != "gitlab.com" else "gitlab.com"
-    env = {**os.environ, "GITLAB_HOST": target}
+    env = {**os.environ, "GITLAB_HOST": target, "GITLAB_API_HOST": target}
     return run_command(["glab", *args], cwd=cwd, timeout=timeout, runner=runner, env=env)
 
 

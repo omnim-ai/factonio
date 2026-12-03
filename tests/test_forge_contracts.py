@@ -190,6 +190,16 @@ class TestGitHubAdapter(unittest.TestCase):
         self.assertEqual(self.gh.land_change(LandReq(self.repo, 7, SHA, "fast-forward")).error,
                          "method must be one of squash, merge, rebase; got 'fast-forward'")
 
+    def test_an_unreadable_merge_state_is_reported_unverified(self) -> None:
+        req = LandReq(self.repo, 7, SHA, "merge")
+        for merge_out, prefix in (("", ""), ((1, "down"), "gh pr merge failed: down; ")):
+            with self.subTest(prefix=prefix):
+                res = Script((PR_VIEW, {"state": "OPEN", "headRefOid": SHA}), (["gh", "pr", "merge"], merge_out),
+                             (PR_VIEW, (1, "503"))).run(self.gh.land_change, req)
+                self.assertEqual((res.ok, res.merged), (False, False))
+                self.assertTrue(res.error.startswith(
+                    f"{prefix}merge state unverified, check #7 before retrying: gh pr view failed"), res.error)
+
     def test_land_change_refusals(self) -> None:
         req = LandReq(self.repo, 7, SHA, "merge")
         cases = {
@@ -231,6 +241,12 @@ class TestGitHubAdapter(unittest.TestCase):
         failed = Script((PR_VIEW, {"state": "OPEN", "headRefOid": SHA}), (["gh", "pr", "close"], (1, "403")),
                         (PR_VIEW, {"state": "OPEN"})).run(self.gh.close_change, req)
         self.assertEqual((failed.ok, failed.closed, failed.error), (False, False, "gh pr close failed: 403"))
+        for close_out, prefix in (("", ""), ((1, "403"), "gh pr close failed: 403; ")):
+            unknown = Script((PR_VIEW, {"state": "OPEN", "headRefOid": SHA}), (["gh", "pr", "close"], close_out),
+                             (PR_VIEW, (1, "503"))).run(self.gh.close_change, req)
+            self.assertEqual((unknown.ok, unknown.closed, unknown.head_sha), (False, False, SHA))
+            self.assertTrue(unknown.error.startswith(f"{prefix}close state unverified, check #7: gh pr view failed"),
+                            unknown.error)
 
     def test_repo_lists_retarget_and_snippets(self) -> None:
         meta = Script((["gh", "repo", "view"], {"defaultBranchRef": {"name": "trunk"}, "visibility": "PRIVATE"}),
@@ -581,6 +597,29 @@ class TestLocalAdapter(unittest.TestCase):
         self.assertFalse(res.ok)
         self.assertIn("ROLLBACK INCOMPLETE: restore 'main' to", res.error)
         self.assertNotIn("was reset", res.error)
+
+    def test_rollback_never_resets_a_base_that_moved_under_the_landing(self) -> None:
+        mod = sys.modules["factonio.adapters.forges.local"]
+        real_precheck = mod.LocalForgeAdapter._land_precheck
+        drifted: list[str] = []
+
+        def drifting_precheck(adapter: Any, *args: Any) -> Any:
+            out = real_precheck(adapter, *args)
+            drifted.append(self._advance_main())
+            return out
+
+        def drifting_apply(adapter: Any, cwd: Path, *args: Any) -> None:
+            drifted.append(self._advance_main())
+            raise ForgeError("git merge failed: rejected")
+
+        for name, patch in (("_land_precheck", drifting_precheck), ("_apply", drifting_apply)):
+            with self.subTest(drift=name), mock.patch.object(mod.LocalForgeAdapter, name, patch):
+                res = self._land("fast-forward")
+                self.assertFalse(res.ok)
+                self.assertIn(f"ROLLBACK INCOMPLETE: 'main' moved from {self.base} to {drifted[-1]}", res.error)
+                self.assertNotIn("was reset", res.error)
+                self.assertEqual(_git(self.cwd, "rev-parse", "main"), drifted[-1])
+                _git(self.cwd, "reset", "-q", "--hard", self.base)
 
     def test_feature_checkout_refusals_restore_the_checkout(self) -> None:
         _git(self.cwd, "switch", "-q", "feat/x")
