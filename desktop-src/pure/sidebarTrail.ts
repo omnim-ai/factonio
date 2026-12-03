@@ -40,13 +40,13 @@ export function shouldPollLegacySidebarTrail(reqEnabled: boolean, summary: unkno
 
 /** A sidebar trail view without its retry: rows indexed by workstream and card. */
 export type TrailView =
-  | { status: 'loading' | 'error'; byTenant: Map<string, TrailDecision[]>; byCard: Map<string, TrailDecision[]> }
-  | { status: 'ready'; stale: boolean; byTenant: Map<string, TrailDecision[]>; byCard: Map<string, TrailDecision[]> }
+  | { status: 'loading' | 'error'; byWorkstream: Map<string, TrailDecision[]>; byCard: Map<string, TrailDecision[]> }
+  | { status: 'ready'; stale: boolean; byWorkstream: Map<string, TrailDecision[]>; byCard: Map<string, TrailDecision[]> }
 
 /** `rows` null: loading, or error when `isError`. Rows key by canonical `workstream`, legacy `tenant`, else `workstream`. */
 export function workstreamTrailView(rows: readonly TrailDecision[] | null | undefined, isError: boolean, workstream: string): TrailView {
-  if (rows == null) return { status: isError ? 'error' : 'loading', byTenant: new Map(), byCard: new Map() }
-  const byTenant = groupBy(rows, (d: TrailDecision) => nameOf(d.workstream) || nameOf(d.tenant) || workstream)
+  if (rows == null) return { status: isError ? 'error' : 'loading', byWorkstream: new Map(), byCard: new Map() }
+  const byWorkstream = groupBy(rows, (d: TrailDecision) => nameOf(d.workstream) || nameOf(d.tenant) || workstream)
   const byCard = groupBy(rows.filter((d: TrailDecision) => nameOf(d.card_id)), (d: TrailDecision) => nameOf(d.card_id))
-  return { status: 'ready', stale: isError, byTenant, byCard }
+  return { status: 'ready', stale: isError, byWorkstream, byCard }
 }

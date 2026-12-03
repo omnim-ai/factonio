@@ -55,7 +55,7 @@ describe('formatSlotModelLabel', () => {
 })
 
 describe('workstreamDisplayName', () => {
-  test('reads a clean display_name of the tenant (own keys only)', () => {
+  test('reads a clean display_name of the workstream (own keys only)', () => {
     const ws = { acme: { display_name: ' OAuth token refresh ' }, bad: { display_name: `${H} plan` }, long: { display_name: 'x'.repeat(56) } }
     expect(workstreamDisplayName(ws, 'acme')).toBe('OAuth token refresh')
     expect(workstreamDisplayName(ws, 'bad')).toBeNull()
@@ -484,15 +484,15 @@ describe('trail workstream names', () => {
     expect(trailWorkstreamLabel(null, names, 'fb')).toBe('fb')
     expect(trailWorkstreamLabel('acme-oauth', null, 'fb')).toBe('fb')
   })
-  const row = (o: Partial<TrailDecision> = {}): TrailDecision => ({ id: 'd_1', tenant: 'acme-oauth', decision: 'pr_gate', why: 'ok', result: 'pass', ...o })
+  const row = (o: Partial<TrailDecision> = {}): TrailDecision => ({ id: 'd_1', workstream: 'acme-oauth', decision: 'pr_gate', why: 'ok', result: 'pass', ...o })
   test('matchesTrailQueryWithNames matches the human name and the raw slug', () => {
     expect(matchesTrailQueryWithNames(row(), 'token refresh', names)).toBe(true)
     expect(matchesTrailQueryWithNames(row(), ' TOKEN ', names)).toBe(true)
-    expect(matchesTrailQueryWithNames(row({ tenant: 'zzz' }), 'here', names)).toBe(false)
+    expect(matchesTrailQueryWithNames(row({ workstream: 'zzz' }), 'here', names)).toBe(false)
     expect(matchesTrailQueryWithNames(row(), 'acme-oauth', names)).toBe(true)
     expect(matchesTrailQueryWithNames(row(), '', names)).toBe(true)
     expect(matchesTrailQueryWithNames(row(), 'nomatch', names)).toBe(false)
-    expect(matchesTrailQueryWithNames(row({ tenant: 'zzz' }), 'token', names)).toBe(false)
+    expect(matchesTrailQueryWithNames(row({ workstream: 'zzz' }), 'token', names)).toBe(false)
     expect(matchesTrailQueryWithNames(row(), 'token', null)).toBe(false)
     expect(matchesTrailQueryWithNames(null, 'token', names)).toBe(false)
   })
@@ -500,8 +500,8 @@ describe('trail workstream names', () => {
     expect(matchesTrailQueryWithNames(row({ why: `see ${H}` }), 'token', names)).toBe(false)
     expect(matchesTrailQueryWithNames(row({ result: `${H}` }), 'token', names)).toBe(false)
     expect(matchesTrailQueryWithNames(row({ decision: `${H}_x` }), 'token', names)).toBe(false)
-    expect(matchesTrailQueryWithNames(row({ tenant: 'x' }), H, { x: `a ${H}` })).toBe(false)
-    expect(matchesTrailQueryWithNames(row({ tenant: 'tainted' }), 'plan', names)).toBe(false)
+    expect(matchesTrailQueryWithNames(row({ workstream: 'x' }), H, { x: `a ${H}` })).toBe(false)
+    expect(matchesTrailQueryWithNames(row({ workstream: 'tainted' }), 'plan', names)).toBe(false)
   })
   test('withNameSearch keeps the base predicate and adds name matching', () => {
     const seen: TrailFilters[] = []

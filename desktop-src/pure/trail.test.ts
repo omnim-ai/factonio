@@ -3,10 +3,10 @@ import fc from 'fast-check'
 import type { AuditSummary, Card, Evidence, LooseDecisionDraft, TrailDecision, TrailFold } from '../types/domain'
 import { fmtTrailClock } from './formatters'
 import {
-  OPTIONAL_DECISION_FIELDS, ROW_TONE, buildSupersessionChains, classifyDecisionLookupError, decisionDraftFor, decisionMatchesQuery, designApprovalState, evidencePills,
+  OPTIONAL_DECISION_FIELDS, ROW_TONE, buildSupersessionChains, canonicalDecision, classifyDecisionLookupError, decisionDraftFor, decisionMatchesQuery, designApprovalState, evidencePills,
   foldRoutineDecisions, foldText, formatDecisionCountMeta, groupTrailRows, humanDecision, humanDecisionBody, isAttentionDecision,
   isRoutineDecision, isUnknownIdempotencyKeyError, resultTone, scanEvidence, summarizeTrailAudit, trailDecisions, trailFilterPredicate, trailGithubRepo, trailPath,
-  trailImportance, trailWsLabel, validateDecisionDraft
+  trailImportance, trailWorkstreamCounts, trailWsLabel, validateDecisionDraft
 } from './trail'
 
 // Deterministic: every property runs with a fixed seed.
@@ -419,7 +419,7 @@ describe('routine / attention / importance', () => {
 })
 
 describe('decisionMatchesQuery', () => {
-  const d = dec('d_42', { decision: 'pr_gate', why: 'Because CI', result: 'merged', card_id: 't_card', tenant: 'acme-api-x', repo_slug: 'acme-repo', phase: 'implement', actor: 'robot', evidence: { pr_number: 5, note: 'holdout x', secret: 'plain' } })
+  const d = dec('d_42', { decision: 'pr_gate', why: 'Because CI', result: 'merged', card_id: 't_card', workstream: 'acme-api-x', repo_slug: 'acme-repo', phase: 'implement', actor: 'robot', evidence: { pr_number: 5, note: 'holdout x', secret: 'plain' } })
   test('empty queries match everything, even null rows', () => {
     for (const q of ['', '   ', null, undefined]) expect(decisionMatchesQuery(null, q)).toBe(true)
     expect(decisionMatchesQuery(null, 'x')).toBe(false)
@@ -642,14 +642,14 @@ describe('trailPath', () => {
   test('query parts in order, encoded', () => {
     expect(trailPath()).toBe('/trail?limit=200')
     expect(trailPath({})).toBe('/trail?limit=200')
-    expect(trailPath({ tenant: 'a b', limit: 5, signal: 'key', q: 'x&y' })).toBe('/trail?tenant=a%20b&limit=5&signal=key&q=x%26y')
-    expect(trailPath({ tenant: '', signal: 'all', q: '' })).toBe('/trail?limit=200')
-    expect(trailPath({ tenant: null, signal: null, q: null, limit: 0 })).toBe('/trail?limit=0')
+    expect(trailPath({ workstream: 'a b', limit: 5, signal: 'key', q: 'x&y' })).toBe('/trail?workstream=a%20b&limit=5&signal=key&q=x%26y')
+    expect(trailPath({ workstream: '', signal: 'all', q: '' })).toBe('/trail?limit=200')
+    expect(trailPath({ workstream: null, signal: null, q: null, limit: 0 })).toBe('/trail?limit=0')
   })
-  test('property: tenant and q round-trip', () => {
-    fc.assert(fc.property(fc.string({ minLength: 1, maxLength: 6 }), fc.string({ minLength: 1, maxLength: 6 }), (tenant, q) => {
-      const p = new URLSearchParams(trailPath({ tenant, q }).slice('/trail?'.length))
-      expect(p.get('tenant')).toBe(tenant)
+  test('property: workstream and q round-trip', () => {
+    fc.assert(fc.property(fc.string({ minLength: 1, maxLength: 6 }), fc.string({ minLength: 1, maxLength: 6 }), (workstream, q) => {
+      const p = new URLSearchParams(trailPath({ workstream, q }).slice('/trail?'.length))
+      expect(p.get('workstream')).toBe(workstream)
       expect(p.get('q')).toBe(q)
     }), FC)
   })
@@ -670,10 +670,10 @@ describe('validateDecisionDraft', () => {
   test('decision code without spaces', () => {
     for (const decision of ['a b', 'a\tb']) expect(validateDecisionDraft({ ...ok, decision })).toEqual({ decision: 'Use a short code without spaces, e.g. override_gate.' })
   })
-  test('tenant slug', () => {
-    const err = { tenant: 'Workstream must be a tenant slug (letters, digits, . _ -).' }
-    for (const tenant of ['ok-1.x_y', '  ', '', 'a'.repeat(128), ' t ']) expect(validateDecisionDraft({ ...ok, tenant })).toEqual({})
-    for (const tenant of ['-bad', 'a..b', 'a'.repeat(129), 'a b', 'é']) expect(validateDecisionDraft({ ...ok, tenant })).toEqual(err)
+  test('workstream slug', () => {
+    const err = { workstream: 'Workstream must be a tenant slug (letters, digits, . _ -).' }
+    for (const workstream of ['ok-1.x_y', '  ', '', 'a'.repeat(128), ' t ']) expect(validateDecisionDraft({ ...ok, workstream })).toEqual({})
+    for (const workstream of ['-bad', 'a..b', 'a'.repeat(129), 'a b', 'é']) expect(validateDecisionDraft({ ...ok, workstream })).toEqual(err)
   })
   test('evidence JSON object of at most 16 KiB', () => {
     const errOf = (evidence: unknown) => validateDecisionDraft({ ...ok, evidence } as LooseDecisionDraft).evidence
@@ -697,7 +697,7 @@ describe('validateDecisionDraft', () => {
 
 describe('humanDecisionBody / decisionDraftFor', () => {
   test('confirmed body without actor; optional fields trimmed and dropped when empty', () => {
-    const f = { decision: ' override_gate ', phase: 'gate', why: ' why ', result: ' ok ', repo: '', tenant: 't', card_id: '  ', evidence: ' {"a":1} ', confirm: true }
+    const f = { decision: ' override_gate ', phase: 'gate', why: ' why ', result: ' ok ', repo: '', workstream: 't', card_id: '  ', evidence: ' {"a":1} ', confirm: true }
     const body = humanDecisionBody(f, dec('d1'))
     expect(body).toStrictEqual({ decision: 'override_gate', phase: 'gate', why: 'why', confirmed: true, result: 'ok', workstream: 't', supersedes_id: 'd1', evidence: { a: 1 } })
     expect('actor' in body).toBe(false)
@@ -713,21 +713,21 @@ describe('humanDecisionBody / decisionDraftFor', () => {
     expect(humanDecisionBody(null, undefined)).toStrictEqual({ decision: 'undefined', phase: undefined, why: 'undefined', confirmed: true })
   })
   test('decisionDraftFor', () => {
-    const blank = { phase: 'gate', decision: '', why: '', result: '', repo: '', tenant: 't1', card_id: '', evidence: '', confirm: false }
+    const blank = { phase: 'gate', decision: '', why: '', result: '', repo: '', workstream: 't1', card_id: '', evidence: '', confirm: false }
     expect(decisionDraftFor(null, 't1')).toEqual(blank)
-    expect(decisionDraftFor(undefined, null)).toEqual({ ...blank, tenant: '' })
-    const t = dec('x', { phase: 'merge', decision: 'override_gate', repo_slug: 'acme-api', tenant: 't', card_id: 'c' })
-    expect(decisionDraftFor(t, 'ignored')).toEqual({ ...blank, phase: 'merge', decision: 'override_gate', repo: 'acme-api', tenant: 't', card_id: 'c' })
-    expect(decisionDraftFor(dec('x', { phase: 'verify-diff', decision: 'pr_gate', tenant: '  ', repo_slug: 'holdout-x' }), 't')).toEqual({ ...blank, tenant: '', decision: 'override_pr_gate' })
-    expect(decisionDraftFor(dec('x', { phase: 'implement' }), 't')).toEqual({ ...blank, tenant: '', phase: 'build', decision: 'override_decision' })
+    expect(decisionDraftFor(undefined, null)).toEqual({ ...blank, workstream: '' })
+    const t = dec('x', { phase: 'merge', decision: 'override_gate', repo_slug: 'acme-api', workstream: 't', card_id: 'c' })
+    expect(decisionDraftFor(t, 'ignored')).toEqual({ ...blank, phase: 'merge', decision: 'override_gate', repo: 'acme-api', workstream: 't', card_id: 'c' })
+    expect(decisionDraftFor(dec('x', { phase: 'verify-diff', decision: 'pr_gate', workstream: '  ', repo_slug: 'holdout-x' }), 't')).toEqual({ ...blank, workstream: '', decision: 'override_pr_gate' })
+    expect(decisionDraftFor(dec('x', { phase: 'implement' }), 't')).toEqual({ ...blank, workstream: '', phase: 'build', decision: 'override_decision' })
     expect(decisionDraftFor(dec('x', { decision: 'x_override_y' }), 't').decision).toBe('override_x_override_y')
-    expect(OPTIONAL_DECISION_FIELDS).toEqual(['result', 'repo', 'tenant', 'card_id', 'evidence'])
+    expect(OPTIONAL_DECISION_FIELDS).toEqual(['result', 'repo', 'workstream', 'card_id', 'evidence'])
   })
 })
 
 describe('trailFilterPredicate', () => {
-  const k = dec('k', { decision: 'merge_pr', repo_slug: 'r1', tenant: 't1', phase: 'merge', result: 'merged' })
-  const rt = dec('rt', { decision: 'pr_gate', actor: 'bot', repo_slug: 'r1', tenant: 't1', phase: 'gate', result: 'pass' })
+  const k = dec('k', { decision: 'merge_pr', repo_slug: 'r1', workstream: 't1', phase: 'merge', result: 'merged' })
+  const rt = dec('rt', { decision: 'pr_gate', actor: 'bot', repo_slug: 'r1', workstream: 't1', phase: 'gate', result: 'pass' })
   const a1 = dec('a1', { decision: 'pr_gate', actor: 'bot', phase: 'gate', result: 'pass' })
   const s1 = dec('s1', { decision: 'merge_pr', phase: 'escape' })
   const esc = dec('esc', { decision: 'merge_pr', phase: 'escape', is_superseded: true })
@@ -740,11 +740,11 @@ describe('trailFilterPredicate', () => {
     expect(shown({ preset: 'attention', showSup: true })).toEqual(['a1', 'esc'])
     expect(shown({ showSup: true })).toEqual(['a1', 'esc'])
   })
-  test('repo, tenant, phase and query filters', () => {
+  test('repo, workstream, phase and query filters', () => {
     expect(shown({ preset: 'all', repo: 'r1' })).toEqual(['k', 'rt'])
-    expect(shown({ preset: 'all', tenant: 't1', phase: 'gate' })).toEqual(['rt'])
+    expect(shown({ preset: 'all', workstream: 't1', phase: 'gate' })).toEqual(['rt'])
     expect(shown({ preset: 'all', q: 'merge', showSup: true })).toEqual(['k', 's1', 'esc'])
-    expect(shown({ preset: 'all', repo: '', tenant: null, phase: undefined, q: '' })).toEqual(['k', 'rt', 'a1', 'esc'])
+    expect(shown({ preset: 'all', repo: '', workstream: null, phase: undefined, q: '' })).toEqual(['k', 'rt', 'a1', 'esc'])
     expect(trailFilterPredicate(new Set(), null)(rt, { preset: 'attention' })).toBe(false)
   })
 })
@@ -822,6 +822,49 @@ describe('historical deterministic_verify rows', () => {
         expect(scanEvidence(ev(decision, e), null).top.some(p => p.key === 'harness')).toBe(false)
       }
     }
+  })
+})
+
+describe('mixed-era /trail wire reads (canonical workstream / mode first, legacy tenant / kind read-only)', () => {
+  const raw = (o: Record<string, unknown>) => ({ id: 'd1', ts: '2026-01-01T00:00:00Z', decision: 'pr_gate', ...o }) as unknown as TrailDecision
+  test('a historical tenant row reads as workstream; canonical rows keep their identity', () => {
+    expect(canonicalDecision(raw({ tenant: 'old-ws' }))).toEqual(raw({ workstream: 'old-ws' }))
+    const modern = raw({ workstream: 'new-ws' })
+    expect(canonicalDecision(modern)).toBe(modern)
+    expect(trailDecisions({ decisions: [raw({ tenant: 'old-ws' }), { ...raw({ workstream: 'new-ws' }), id: 'd2' }] }).map(d => [d.id, d.workstream, 'tenant' in d]))
+      .toEqual([['d1', 'old-ws', false], ['d2', 'new-ws', false]])
+  })
+  test('a present canonical workstream wins over tenant, even null or malformed (fail closed, malformed reads as null)', () => {
+    expect(canonicalDecision(raw({ workstream: 'new-ws', tenant: 'old-ws' })).workstream).toBe('new-ws')
+    expect(canonicalDecision(raw({ workstream: null, tenant: 'old-ws' })).workstream).toBeNull()
+    for (const workstream of [7, {}, true]) {
+      expect(canonicalDecision(raw({ workstream, tenant: 'old-ws' })).workstream).toBeNull()
+      expect(canonicalDecision(raw({ workstream })).workstream).toBeNull()
+    }
+    expect(canonicalDecision(raw({ tenant: 5 })).workstream).toBeNull()
+    expect(Object.keys(canonicalDecision(raw({ workstream: undefined, tenant: 'old-ws' })))).not.toContain('tenant')
+  })
+  test('summary by_workstream first, historical by_tenant only when absent, anything else none', () => {
+    expect(trailWorkstreamCounts({ by_workstream: { a: 1 }, by_tenant: { b: 2 } })).toEqual({ a: 1 })
+    expect(trailWorkstreamCounts({ by_tenant: { b: 2 } })).toEqual({ b: 2 })
+    expect(trailWorkstreamCounts({ by_workstream: null, by_tenant: { b: 2 } })).toEqual({})
+    expect(trailWorkstreamCounts({ by_workstream: ['a'], by_tenant: { b: 2 } })).toEqual({})
+    for (const v of [null, undefined, 'x', [], {}]) expect(trailWorkstreamCounts(v)).toEqual({})
+  })
+  test('start_workstream evidence mode first, historical kind only when mode is absent', () => {
+    const modePill = (evidence: Record<string, unknown>) => evidencePills(raw({ decision: 'start_workstream', evidence }), null).filter(p => p.label === 'mode').map(p => [p.key, p.text])
+    expect(modePill({ mode: 'perf' })).toEqual([['mode', 'perf']])
+    expect(modePill({ kind: 'bug' })).toEqual([['kind', 'bug']])
+    expect(modePill({ mode: 'perf', kind: 'bug' })).toEqual([['mode', 'perf']])
+    expect(modePill({ mode: null, kind: 'bug' })).toEqual([])
+    expect(modePill({ mode: 3, kind: 'bug' })).toEqual([])
+    expect(evidencePills(raw({ decision: 'start_workstream', evidence: { mode: null, kind: 'bug' } }), null)).toEqual([])
+  })
+  test('a redacted canonical start_workstream mode never resurrects the historical kind', () => {
+    expect(evidencePills({ id: 'd', decision: 'start_workstream', evidence: { mode: 'holdout/x', kind: 'bug' } }, null)).toEqual([])
+    expect(evidencePills({ id: 'd', decision: 'start_workstream', evidence: { kind: 'bug' } }, null).map(p => p.text)).toEqual(['bug'])
+    expect(evidencePills({ id: 'd', decision: 'start_workstream', evidence: { mode: 'bug' } }, null).map(p => p.text)).toEqual(['bug'])
+    expect(evidencePills({ id: 'd', decision: 'note', evidence: { mode: 'holdout/x', kind: 'bug' } }, null).map(p => p.key)).toEqual(['kind'])
   })
 })
 

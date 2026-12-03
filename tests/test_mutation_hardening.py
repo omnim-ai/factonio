@@ -215,6 +215,57 @@ class TestValidatorsHardening(unittest.TestCase):
                 resolve_model_phase_selector(bad)
 
 
+class TestIdempotencyValidatorsHardening(unittest.TestCase):
+    def test_validate_idempotency_key_boundaries_and_messages(self):
+        from factonio.validators import IDEMPOTENCY_KEY_MAX_LEN, validate_idempotency_key
+
+        self.assertEqual(IDEMPOTENCY_KEY_MAX_LEN, 128)
+        for good in ("k", "x" * 128, "a.b_c-d:e/f"):
+            self.assertIs(validate_idempotency_key(good), good)
+        cases = (
+            (None, "idempotency_key must be a string; got NoneType"),
+            ("\ud800", "idempotency_key is not valid UTF-8"),
+            ("a\x00", "idempotency_key must not contain NUL"),
+            ("", "idempotency_key must be 1-128 characters long"),
+            ("x" * 129, "idempotency_key must be 1-128 characters long"),
+            ("k\x7f", "idempotency_key must not contain whitespace or control characters"),
+            ("a b", "idempotency_key must not contain whitespace or control characters"),
+            ("\u00a0", "idempotency_key must not contain whitespace or control characters"),
+            ("HOLDOUT", "idempotency_key must not contain Information Barrier references"),
+        )
+        for value, message in cases:
+            with self.subTest(value=value), self.assertRaises(ValueError) as caught:
+                validate_idempotency_key(value)
+            self.assertTrue(str(caught.exception).startswith(message), str(caught.exception))
+        with self.assertRaisesRegex(ValueError, "^hdr must be 1-128"):
+            validate_idempotency_key("", "hdr")
+
+    def test_decision_request_fingerprint_pins_the_canonical_json(self):
+        import hashlib
+
+        from factonio.validators import decision_request_fingerprint
+
+        def digest(text: str) -> str:
+            return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+        empty = ('{"actor":"","card_id":"","decision":"note","evidence":{},"phase":"","repo_slug":"","result":"",'
+                 '"supersedes_id":"","why":"","workstream":""}')
+        self.assertEqual(decision_request_fingerprint(decision="note"), digest(empty))
+        self.assertEqual(decision_request_fingerprint(decision=" note\n", evidence=None), digest(empty))
+        names = ("actor", "phase", "why", "workstream", "repo_slug", "card_id", "result", "supersedes_id")
+        full = decision_request_fingerprint(decision="d", evidence={"z": 1, "a": "é"}, **{n: f" {n} " for n in names})
+        self.assertEqual(full, digest(
+            '{"actor":"actor","card_id":"card_id","decision":"d","evidence":{"a":"\\u00e9","z":1},"phase":"phase",'
+            '"repo_slug":"repo_slug","result":"result","supersedes_id":"supersedes_id","why":"why",'
+            '"workstream":"workstream"}'
+        ))
+        self.assertEqual(decision_request_fingerprint(decision="d", phase=0), decision_request_fingerprint(
+            decision="d", phase="0"))
+        for bad in ({"x": float("inf")}, {"x": object()}):
+            with self.subTest(bad=bad), self.assertRaises((TypeError, ValueError)):
+                decision_request_fingerprint(decision="d", evidence=bad)
+
+
 class TestForgeIdentityHardening(unittest.TestCase):
     def test_validate_github_host_boundaries(self):
         from factonio.validators import validate_github_host

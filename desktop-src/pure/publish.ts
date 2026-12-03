@@ -1,6 +1,6 @@
 import type { Card, LocalTarget, LocalVerification, PublishEligibility, PublishForm, PublishPanel, PublishRequestBody, PublishTarget, SaveError } from '../types/domain'
 import { FULL_SHA_RE, GH_SLUG, HEX_SHA, barrierStr, fieldOf, isPlainRecord, recordOr, stripTag } from './barrier'
-import { TENANT_SLUG_RE } from './constants'
+import { WORKSTREAM_SLUG_RE } from './constants'
 import { low, normalizeWirePhase, plural, shortSha, verdictTone } from './formatters'
 
 type WsCards = (Card | null | undefined)[] | null | undefined
@@ -96,7 +96,7 @@ function addPublishText(body: PublishRequestBody, target: PublishTarget, form: P
 }
 
 function addPublishScope(body: PublishRequestBody, card: Card | null | undefined) {
-  if (typeof card?.tenant === 'string' && TENANT_SLUG_RE.test(card.tenant)) body.tenant = card.tenant
+  if (typeof card?.workstream === 'string' && WORKSTREAM_SLUG_RE.test(card.workstream)) body.workstream = card.workstream
   if (typeof card?.id === 'string' && card.id) body.card_id = card.id
 }
 

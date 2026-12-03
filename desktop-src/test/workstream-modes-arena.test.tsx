@@ -168,7 +168,7 @@ function readSection(sec: HostNode, strips: Strips) {
 type Section = ReturnType<typeof readSection>
 
 const sectionsOf = (tree: unknown, strips: Strips): Record<string, Section> =>
-  Object.fromEntries(findAll(tree, n => n.type === 'section').map(h => [String(h.node.props['data-tenant']), readSection(h.node, strips)]))
+  Object.fromEntries(findAll(tree, n => n.type === 'section').map(h => [String(h.node.props['data-workstream']), readSection(h.node, strips)]))
 
 const ddField = (dd: HostNode): string => String(dd.props['data-field'])
 const vendorRow = (t: HostNode) => ({ text: normText(t), run: opt(t.props['data-run']), cross: opt(t.props['data-cross']), icon: iconOf(t) })
@@ -257,60 +257,60 @@ const GH = 'omnim-ai/factonio'
 const PR = { repo: GH, number: 141, url: 'https://github.com/omnim-ai/factonio/pull/141' }
 const base = { provider: 'anthropic', model: 'claude-sonnet-4-5', parents: [], block_kind: null, block_reason: null, pr: null, runs: 1, verdict: null, last_outcome: 'completed', last_error: null, summary: null, completed_at: null }
 const wcard = (o: Rec): Rec => ({ ...base, status: 'done', created_at: 100, ...o })
-const NO_MODE = { kind: null, readOnly: false, reportName: null, reportExists: false }
+const NO_MODE = { mode: null, readOnly: false, reportName: null, reportExists: false }
 
 const cand = (slot: string, vendor: string, status: string, isReady: boolean): Rec =>
   ({ slot, vendor, model: `${vendor}/m`, task_id: `t_${slot}`, status, artifact_ready: isReady })
 const arena = (o: Rec = {}): Rec => ({
-  arena_id: 'ar_7f2c9a10', tenant: TN, repo: GH, target: 'design', title: 'Sidebar layout', status: 'judging', created_at: 100,
+  arena_id: 'ar_7f2c9a10', workstream: TN, repo: GH, target: 'design', title: 'Sidebar layout', status: 'judging', created_at: 100,
   candidates: [cand('c1-anthropic', 'anthropic', 'done', true), cand('c2-openai', 'openai', 'done', true)],
   judge: { task_id: 't_judge', status: 'running', vendor: 'google', model: 'google/gemini', cross_vendor: true },
   ready_for_synthesis: true, synthesized: false, canonical_artifact_exists: false, advisories: [], ...o,
 })
 const tagged = (id: string, role: string, extra: Rec): Rec =>
-  ({ id, tenant: TN, status: 'done', created_at: 10, arena_id: 'ar_legacy01', arena_role: role, arena_target: 'define', ...extra })
-const startRow = (tenant: string, kind: string, readOnly: boolean, ts: string) =>
-  ({ id: `d_sw_${kind}`, ts, tenant, decision: 'start_workstream', phase: 'define', evidence: { kind, read_only: readOnly } })
-const mode = (ws: unknown, cards: unknown = [], rows: unknown = [], tenant = TN) => workstreamMode(tenant, ws, cards as never, rows as never)
+  ({ id, workstream: TN, status: 'done', created_at: 10, arena_id: 'ar_legacy01', arena_role: role, arena_target: 'define', ...extra })
+const startRow = (workstream: string, m: string, readOnly: boolean, ts: string) =>
+  ({ id: `d_sw_${m}`, ts, workstream, decision: 'start_workstream', phase: 'define', evidence: { mode: m, read_only: readOnly } })
+const mode = (ws: unknown, cards: unknown = [], rows: unknown = [], workstream = TN) => workstreamMode(workstream, ws, cards as never, rows as never)
 const api = (o: Rec) => ({ [TN]: o })
 
 // --- pure workstream-mode helpers ----------------------------------------------------------------------
 
 describe('workstreamMode', () => {
   test('resolves the API mode and renders report_path as a basename (POSIX or Windows) for investigations only', () => {
-    expect(mode(api({ kind: 'perf', read_only: false, report_path: null, report_exists: false }))).toEqual({ kind: 'perf', readOnly: false, reportName: null, reportExists: false })
-    expect(mode(api({ kind: 'investigate', read_only: true, report_path: '/home/u/.hermes/plugin-data/factonio/runs/x/investigation.md', report_exists: true })))
-      .toEqual({ kind: 'investigate', readOnly: true, reportName: 'investigation.md', reportExists: true })
-    expect(mode(api({ kind: 'investigate', read_only: true, report_path: 'C:\\runs\\x\\report.md', report_exists: false })).reportName).toBe('report.md')
-    expect(mode(api({ kind: 'investigate', read_only: true, report_path: '/runs/x/holdout/investigation.md', report_exists: true })).reportName).toBeNull()
-    const refactor = mode(api({ kind: 'refactor', read_only: false, report_path: '/runs/x/investigation.md', report_exists: true }))
+    expect(mode(api({ mode: 'perf', read_only: false, report_path: null, report_exists: false }))).toEqual({ mode: 'perf', readOnly: false, reportName: null, reportExists: false })
+    expect(mode(api({ mode: 'investigate', read_only: true, report_path: '/home/u/.hermes/plugin-data/factonio/runs/x/investigation.md', report_exists: true })))
+      .toEqual({ mode: 'investigate', readOnly: true, reportName: 'investigation.md', reportExists: true })
+    expect(mode(api({ mode: 'investigate', read_only: true, report_path: 'C:\\runs\\x\\report.md', report_exists: false })).reportName).toBe('report.md')
+    expect(mode(api({ mode: 'investigate', read_only: true, report_path: '/runs/x/holdout/investigation.md', report_exists: true })).reportName).toBeNull()
+    const refactor = mode(api({ mode: 'refactor', read_only: false, report_path: '/runs/x/investigation.md', report_exists: true }))
     expect([refactor.reportName, refactor.reportExists]).toEqual([null, false])
   })
 
-  test('falls back from a null API kind to the newest card workstream_kind, then the newest start_workstream row', () => {
-    expect(mode(api({ kind: null, read_only: false, report_path: null, report_exists: false }), [{ id: 't1', workstream_kind: 'refactor', created_at: 5 }]).kind).toBe('refactor')
-    expect(mode(undefined, [{ id: 't1', workstream_kind: 'bug', created_at: 1 }, { id: 't2', workstream_kind: 'perf', created_at: 9 }, { id: 't3', created_at: 20 }]).kind).toBe('perf')
+  test('falls back from a null API mode to the newest card workstream_mode, then the newest start_workstream row', () => {
+    expect(mode(api({ mode: null, read_only: false, report_path: null, report_exists: false }), [{ id: 't1', workstream_mode: 'refactor', created_at: 5 }]).mode).toBe('refactor')
+    expect(mode(undefined, [{ id: 't1', workstream_mode: 'bug', created_at: 1 }, { id: 't2', workstream_mode: 'perf', created_at: 9 }, { id: 't3', created_at: 20 }]).mode).toBe('perf')
     const trail = mode(undefined, [{ id: 't1', created_at: 1 }], [startRow(TN, 'refactor', false, '2026-11-01T10:00:00Z'), startRow(TN, 'investigate', false, '2026-11-02T10:00:00Z')])
-    expect([trail.kind, trail.readOnly]).toEqual(['investigate', true])
+    expect([trail.mode, trail.readOnly]).toEqual(['investigate', true])
   })
 
-  test('other tenants, unknown kinds, missing inputs and an empty tenant resolve no mode', () => {
-    expect(mode(undefined, [], [startRow('other-tenant', 'perf', false, '2026-11-01T10:00:00Z')])).toEqual(NO_MODE)
-    expect(mode(api({ kind: 'chaos' }), [{ id: 't', workstream_kind: 'zzz' }])).toEqual(NO_MODE)
+  test('other workstreams, unknown modes, missing inputs and an empty workstream resolve no mode', () => {
+    expect(mode(undefined, [], [startRow('other-workstream', 'perf', false, '2026-11-01T10:00:00Z')])).toEqual(NO_MODE)
+    expect(mode(api({ mode: 'chaos' }), [{ id: 't', workstream_mode: 'zzz' }])).toEqual(NO_MODE)
     expect(mode(undefined, undefined, undefined)).toEqual(NO_MODE)
-    expect(mode({ '': { kind: 'perf' } }, [], [], '')).toEqual(NO_MODE)
+    expect(mode({ '': { mode: 'perf' } }, [], [], '')).toEqual(NO_MODE)
   })
 })
 
 describe('computeWorkstreamArenas', () => {
-  const arenas = (tenant: string, cards: unknown, apiArenas: unknown) => J(computeWorkstreamArenas(tenant, cards as never, apiArenas)) as Rec[]
+  const arenas = (workstream: string, cards: unknown, apiArenas: unknown) => J(computeWorkstreamArenas(workstream, cards as never, apiArenas)) as Rec[]
 
-  test('keeps tenant-scoped API arenas in API order; an explicit (even empty) API list wins over card tags', () => {
-    const a = arenas(TN, [], [arena({ arena_id: 'ar_new', created_at: 200 }), arena({ arena_id: 'ar_other', tenant: 'someone-else' }), arena({ arena_id: 'ar_old', created_at: 100 })])
+  test('keeps workstream-scoped API arenas in API order; an explicit (even empty) API list wins over card tags', () => {
+    const a = arenas(TN, [], [arena({ arena_id: 'ar_new', created_at: 200 }), arena({ arena_id: 'ar_other', workstream: 'someone-else' }), arena({ arena_id: 'ar_old', created_at: 100 })])
     expect(a.map(x => x['arena_id'])).toEqual(['ar_new', 'ar_old'])
     expect(must(a[0])['legacy']).toBe(false)
     expect(arenas(TN, [tagged('t_a', 'candidate', { arena_vendor: 'openai' })], [])).toEqual([])
-    expect(arenas('', [], [arena({ tenant: '' })])).toEqual([])
+    expect(arenas('', [], [arena({ workstream: '' })])).toEqual([])
   })
 
   test('sanitizes API arenas: barrier ids, titles, advisories, vendors and junk entries are dropped', () => {
@@ -318,7 +318,7 @@ describe('computeWorkstreamArenas', () => {
       title: 'Read holdout/s1.md', advisories: ['see holdout/s2.md', 'Judge waiting on c2-openai'],
       candidates: [{ slot: 'c1', vendor: 'anthropic', model: { nested: true }, task_id: 7, status: 'done', artifact_ready: 'yes', holdout_files: 3 }],
       judge: { task_id: 't_j', status: 'running', vendor: 'HOLDOUT-vendor', model: null, cross_vendor: 'true' },
-    }), arena({ arena_id: 'ar_holdout_x' }), { tenant: TN }, null, 'junk'])
+    }), arena({ arena_id: 'ar_holdout_x' }), { workstream: TN }, null, 'junk'])
     expect(san.map(x => x['arena_id'])).toEqual(['ar_7f2c9a10'])
     const s = must(san[0])
     expect(s['title']).toBeNull()
@@ -335,7 +335,7 @@ describe('computeWorkstreamArenas', () => {
       tagged('t_c1', 'candidate', { arena_slot: 'c1-anthropic', arena_vendor: 'anthropic', status: 'done', created_at: 10 }),
       tagged('t_c2', 'candidate', { arena_slot: 'c2-openai', arena_vendor: 'openai', status: 'running', created_at: 11 }),
       tagged('t_j', 'judge', { arena_vendor: 'google', status: 'todo', created_at: 12 }),
-      { id: 't_plain', tenant: TN, status: 'done', created_at: 13 },
+      { id: 't_plain', workstream: TN, status: 'done', created_at: 13 },
     ], undefined)
     expect(leg.length).toBe(1)
     const l = must(leg[0])
@@ -354,8 +354,8 @@ const byKey = (ps: readonly PillRow[]): Record<string, PillRow> => Object.fromEn
 
 describe('evidencePills for workstream-mode, arena, intake and eval decisions', () => {
   test('start_workstream shows the mode and a read-only pill only when read_only is true', () => {
-    expect(brief(pills('start_workstream', { kind: 'investigate', read_only: true, skill: 'factonio:define', skip_define: false })).slice(0, 2))
-      .toEqual([['kind', 'mode', 'investigate', 'info'], ['read_only', null, 'read-only', 'warn']])
+    expect(brief(pills('start_workstream', { mode: 'investigate', read_only: true, skill: 'factonio:define', skip_define: false })).slice(0, 2))
+      .toEqual([['mode', 'mode', 'investigate', 'info'], ['read_only', null, 'read-only', 'warn']])
     expect(brief(pills('start_workstream', { kind: 'perf', read_only: false }))).toEqual([['kind', 'mode', 'perf', 'info']])
   })
 
@@ -400,7 +400,7 @@ describe('evidencePills for workstream-mode, arena, intake and eval decisions', 
       wide: 'ｈｏｌｄｏｕｔ', ansi: `hold${esc}[31mout`, zw: 'hold\u200bout', ctrl: 'hold\u0007out', ['hold\u200dout_key']: 1,
     })).toEqual([])
     expect(pills('start_workstream', { holdout_dir: 'x' })).toEqual([])
-    expect(pills('start_workstream', { kind: 'see holdout/' })).toEqual([])
+    expect(pills('start_workstream', { mode: 'see holdout/' })).toEqual([])
   })
 })
 
@@ -437,23 +437,23 @@ describe('summarizeHarnessBadge', () => {
 // --- rendered sidebar -----------------------------------------------------------------------------
 
 const W5_CARDS = [
-  wcard({ id: 't_p_def', tenant: PERF, phase: 'define', title: '[define] Spec', created_at: 100, workstream_kind: 'perf' }),
-  wcard({ id: 't_p_c1', tenant: PERF, phase: 'design', title: '[design] Candidate: sidebar layout', created_at: 110, workstream_kind: 'perf', model: 'claude-opus-4-1', arena_id: 'ar_7f2c9a10', arena_role: 'candidate', arena_slot: 'c1-anthropic', arena_vendor: 'anthropic', arena_target: 'design' }),
-  wcard({ id: 't_p_c2', tenant: PERF, phase: 'design', title: '[design] Candidate: sidebar layout', created_at: 111, workstream_kind: 'perf', arena_id: 'ar_7f2c9a10', arena_role: 'candidate', arena_slot: 'c2-openai', arena_vendor: 'openai', arena_target: 'design', panel_vendor: 'openai' }),
-  wcard({ id: 't_p_j', tenant: PERF, phase: 'design', status: 'running', title: '[design] Judge arena candidates', created_at: 120, workstream_kind: 'perf', arena_id: 'ar_7f2c9a10', arena_role: 'judge', arena_vendor: 'google', arena_target: 'design' }),
-  wcard({ id: 't_p_v1', tenant: PERF, phase: 'verify-diff', status: 'running', title: '[verify:diff] panel', created_at: 130, workstream_kind: 'perf', panel_id: 'vp_3e91a7', panel_vendor: 'openai', pr: PR }),
-  wcard({ id: 't_i_def', tenant: INV, phase: 'define', status: 'running', title: '[define] [investigate] Why do /cards cache misses spike?', created_at: 200, workstream_kind: 'investigate' }),
-  wcard({ id: 't_r_imp', tenant: REF, phase: 'implement', status: 'running', title: '[implement] Extract scheduler', created_at: 300, workstream_kind: 'refactor' }),
-  wcard({ id: 't_b_imp', tenant: BUG, phase: 'implement', status: 'running', title: '[implement] Fix login', created_at: 400, workstream_kind: 'bug' }),
+  wcard({ id: 't_p_def', workstream: PERF, phase: 'define', title: '[define] Spec', created_at: 100, workstream_mode: 'perf' }),
+  wcard({ id: 't_p_c1', workstream: PERF, phase: 'design', title: '[design] Candidate: sidebar layout', created_at: 110, workstream_mode: 'perf', model: 'claude-opus-4-1', arena_id: 'ar_7f2c9a10', arena_role: 'candidate', arena_slot: 'c1-anthropic', arena_vendor: 'anthropic', arena_target: 'design' }),
+  wcard({ id: 't_p_c2', workstream: PERF, phase: 'design', title: '[design] Candidate: sidebar layout', created_at: 111, workstream_mode: 'perf', arena_id: 'ar_7f2c9a10', arena_role: 'candidate', arena_slot: 'c2-openai', arena_vendor: 'openai', arena_target: 'design', panel_vendor: 'openai' }),
+  wcard({ id: 't_p_j', workstream: PERF, phase: 'design', status: 'running', title: '[design] Judge arena candidates', created_at: 120, workstream_mode: 'perf', arena_id: 'ar_7f2c9a10', arena_role: 'judge', arena_vendor: 'google', arena_target: 'design' }),
+  wcard({ id: 't_p_v1', workstream: PERF, phase: 'verify-diff', status: 'running', title: '[verify:diff] panel', created_at: 130, workstream_mode: 'perf', panel_id: 'vp_3e91a7', panel_vendor: 'openai', pr: PR }),
+  wcard({ id: 't_i_def', workstream: INV, phase: 'define', status: 'running', title: '[define] [investigate] Why do /cards cache misses spike?', created_at: 200, workstream_mode: 'investigate' }),
+  wcard({ id: 't_r_imp', workstream: REF, phase: 'implement', status: 'running', title: '[implement] Extract scheduler', created_at: 300, workstream_mode: 'refactor' }),
+  wcard({ id: 't_b_imp', workstream: BUG, phase: 'implement', status: 'running', title: '[implement] Fix login', created_at: 400, workstream_mode: 'bug' }),
 ]
 const W5_WS = {
-  [PERF]: { kind: 'perf', read_only: false, report_path: null, report_exists: false },
-  [INV]: { kind: 'investigate', read_only: true, report_path: '/home/u/.hermes/plugin-data/factonio/runs/x/investigation.md', report_exists: false },
-  [REF]: { kind: 'refactor', read_only: false, report_path: null, report_exists: false },
-  [BUG]: { kind: 'bug', read_only: false, report_path: null, report_exists: false },
+  [PERF]: { mode: 'perf', read_only: false, report_path: null, report_exists: false },
+  [INV]: { mode: 'investigate', read_only: true, report_path: '/home/u/.hermes/plugin-data/factonio/runs/x/investigation.md', report_exists: false },
+  [REF]: { mode: 'refactor', read_only: false, report_path: null, report_exists: false },
+  [BUG]: { mode: 'bug', read_only: false, report_path: null, report_exists: false },
 }
 const W5_ARENAS = [arena({
-  tenant: PERF,
+  workstream: PERF,
   candidates: [{ ...cand('c1-anthropic', 'anthropic', 'done', true), task_id: 't_p_c1' }, { ...cand('c2-openai', 'openai', 'done', false), task_id: 't_p_c2' }],
   judge: { task_id: 't_p_j', status: 'running', vendor: 'google', model: 'google/gemini-3-pro', cross_vendor: true },
 })]
@@ -471,7 +471,7 @@ function readMain() {
 }
 let mainCache: ReturnType<typeof readMain> | null = null
 const main = () => (mainCache ??= readMain())
-const section = (tenant: string): Section => must(main().sections[tenant], `section ${tenant}`)
+const section = (workstream: string): Section => must(main().sections[workstream], `section ${workstream}`)
 const drawer = (id: string) => must(main().drawers[id], `drawer ${id}`)
 
 const STATUSES = ['candidates_in_progress', 'ready_for_synthesis', 'judging', 'synthesized', 'needs_attention', 'degraded', 'blocked']
@@ -487,15 +487,15 @@ function statusJudge(s: string): Rec | null {
 
 /** One workstream per arena status, plus an investigation whose report is ready. */
 function readStatuses() {
-  const statusCards = STATUSES.map((s, i) => wcard({ id: `t_s_${i}`, tenant: `acme-api-arena-${s}`, phase: 'design', status: 'running', title: '[design] x', created_at: 500 + i }))
+  const statusCards = STATUSES.map((s, i) => wcard({ id: `t_s_${i}`, workstream: `acme-api-arena-${s}`, phase: 'design', status: 'running', title: '[design] x', created_at: 500 + i }))
   const statusArenas = STATUSES.map(s => arena({
-    tenant: `acme-api-arena-${s}`, status: s, arena_id: `ar_${s}`, candidates: statusCandidates(s), judge: statusJudge(s),
+    workstream: `acme-api-arena-${s}`, status: s, arena_id: `ar_${s}`, candidates: statusCandidates(s), judge: statusJudge(s),
     advisories: s === 'judging' ? ['Judge waiting on canonical artifact'] : [],
   }))
   const p = renderPane({
-    cards: [...statusCards, wcard({ id: 't_inv2', tenant: INV, phase: 'define', status: 'running', title: '[define] [investigate] q', created_at: 900 })],
+    cards: [...statusCards, wcard({ id: 't_inv2', workstream: INV, phase: 'define', status: 'running', title: '[define] [investigate] q', created_at: 900 })],
     counts: {},
-    workstreams: { [INV]: { kind: 'investigate', read_only: true, report_path: '/x/runs/inv/investigation.md', report_exists: true } },
+    workstreams: { [INV]: { mode: 'investigate', read_only: true, report_path: '/x/runs/inv/investigation.md', report_exists: true } },
     arenas: statusArenas,
   })
   const sections = sectionsOf(p.tree, p.strips)
@@ -528,7 +528,7 @@ describe('sidebar workstream mode badges and the investigation report', () => {
     const bug = section(BUG)
     expect([bug.mode, bug.report, bug.dataMode, bug.labelRow]).toEqual([null, null, null, ['fc-sb-ws-label']])
     expect(bug.label).toBe('fix-login workstream, active')
-    const plain = firstSection(renderPane({ cards: [wcard({ id: 't_old', tenant: 'acme-api-old', phase: 'implement', status: 'running', title: '[implement] old' })], counts: {} }))
+    const plain = firstSection(renderPane({ cards: [wcard({ id: 't_old', workstream: 'acme-api-old', phase: 'implement', status: 'running', title: '[implement] old' })], counts: {} }))
     expect([plain.mode, plain.arena, plain.label]).toEqual([null, null, 'acme-api-old workstream, active'])
   })
 
@@ -638,7 +638,7 @@ describe('sidebar arena card tags and drawer rows', () => {
     const bug = drawer('t_b_imp')
     expect([bug.fields['mode'], bug.modePill]).toEqual(['bug', null])
     expect(bug.order).not.toContain('report')
-    const p = renderPane({ cards: [wcard({ id: 't_old', tenant: 'acme-api-old', phase: 'implement', status: 'running', title: '[implement] old' })], counts: {} }, [], ['t_old'])
+    const p = renderPane({ cards: [wcard({ id: 't_old', workstream: 'acme-api-old', phase: 'implement', status: 'running', title: '[implement] old' })], counts: {} }, [], ['t_old'])
     expect(readDrawer(p.tree, 't_old').order).not.toContain('mode')
   })
 })
@@ -652,12 +652,13 @@ describe('sidebar on an older backend without workstreams or arenas', () => {
       wcard({ id: 't_l_c2', tenant: LEG, phase: 'define', status: 'running', title: '[define] cand', created_at: 11, arena_id: 'ar_legacy01', arena_role: 'candidate', arena_slot: 'c2-openai', arena_vendor: 'openai', arena_target: 'define' }),
       wcard({ id: 't_l_t', tenant: LEG2, phase: 'define', status: 'running', title: '[define] x', created_at: 12 }),
     ]
+    // Pre-rename wire: `tenant`, `workstream_kind` and start_workstream evidence `kind` (read-only fallbacks).
     const rows = [{ id: 'd_l1', ts: '2026-11-27T10:00:00Z', tenant: LEG2, decision: 'start_workstream', phase: 'define', evidence: { kind: 'investigate', read_only: true } }]
     const p = renderPane({ cards, counts: {} }, rows, ['t_l_c1'])
     return { sections: sectionsOf(p.tree, p.strips), drawer: readDrawer(p.tree, 't_l_c1') }
   }
 
-  test('modes come from card workstream_kind and start_workstream rows; the arena is rebuilt from card tags', () => {
+  test('modes come from card workstream_mode and start_workstream rows; the arena is rebuilt from card tags', () => {
     const leg = legacy()
     const ws = must(leg.sections[LEG])
     expect(must(ws.mode).kind).toBe('refactor')
@@ -682,11 +683,11 @@ describe('sidebar private barrier', () => {
   test('barrier strings in every workstream-mode and arena input never reach the rendered sidebar, text or attributes', () => {
     const HT = 'omnim-ai-factonio-barrier'
     const p = renderPane({
-      cards: [wcard({ id: 't_h1', tenant: HT, phase: 'define', status: 'running', title: '[define] x', created_at: 10, arena_id: 'ar_bar01', arena_role: 'candidate', arena_slot: 'holdout-slot', arena_vendor: 'holdout', arena_target: 'define' })],
+      cards: [wcard({ id: 't_h1', workstream: HT, phase: 'define', status: 'running', title: '[define] x', created_at: 10, arena_id: 'ar_bar01', arena_role: 'candidate', arena_slot: 'holdout-slot', arena_vendor: 'holdout', arena_target: 'define' })],
       counts: {},
-      workstreams: { [HT]: { kind: 'investigate', read_only: true, report_path: '/runs/holdout/investigation.md', report_exists: true } },
-      arenas: [arena({ tenant: HT, arena_id: 'ar_bar01', title: 'holdout title', advisories: ['Read holdout/scenario-1.md'], candidates: [cand('holdout-c1', 'anthropic', 'done', true)], judge: { task_id: 't_j', status: 'running', vendor: 'holdout', model: 'holdout/m', cross_vendor: true } })],
-    }, [{ id: 'd_h1', ts: '2026-11-27T10:00:00Z', tenant: HT, decision: 'arena_synthesis', phase: 'define', result: 'synthesized', evidence: { arena_id: 'ar_bar01', holdout_files: 4, note: 'holdout/x' } }], ['t_h1'])
+      workstreams: { [HT]: { mode: 'investigate', read_only: true, report_path: '/runs/holdout/investigation.md', report_exists: true } },
+      arenas: [arena({ workstream: HT, arena_id: 'ar_bar01', title: 'holdout title', advisories: ['Read holdout/scenario-1.md'], candidates: [cand('holdout-c1', 'anthropic', 'done', true)], judge: { task_id: 't_j', status: 'running', vendor: 'holdout', model: 'holdout/m', cross_vendor: true } })],
+    }, [{ id: 'd_h1', ts: '2026-11-27T10:00:00Z', workstream: HT, decision: 'arena_synthesis', phase: 'define', result: 'synthesized', evidence: { arena_id: 'ar_bar01', holdout_files: 4, note: 'holdout/x' } }], ['t_h1'])
     expect(barrierStrings(p.tree)).toEqual([])
     const toggle = find(p.tree, byAttr('data-action', 'toggle-trail'))
     let tree = p.tree
@@ -702,12 +703,12 @@ describe('sidebar private barrier', () => {
 
   test('the sidebar trail strip reuses evidence pills with warn / info tones and drops barrier keys', () => {
     const ST = 'omnim-ai-factonio-strip-chips'
-    const p = renderPane({ cards: [wcard({ id: 't_st', tenant: ST, phase: 'define', status: 'running', title: '[define] x' })], counts: {} },
-      [{ id: 'd_st1', ts: '2026-11-27T10:00:00Z', tenant: ST, decision: 'start_workstream', phase: 'define', result: 'spawned', evidence: { kind: 'investigate', read_only: true, holdout_dir: '/x' } }])
+    const p = renderPane({ cards: [wcard({ id: 't_st', workstream: ST, phase: 'define', status: 'running', title: '[define] x' })], counts: {} },
+      [{ id: 'd_st1', ts: '2026-11-27T10:00:00Z', workstream: ST, decision: 'start_workstream', phase: 'define', result: 'spawned', evidence: { mode: 'investigate', read_only: true, holdout_dir: '/x' } }])
     fire(find(p.tree, byAttr('data-action', 'toggle-trail')))
     const tree = p.m.render()
     const chips = findAll(tree, n => n.props['className'] === 'fc-sb-chip').map(h => ({ ev: h.node.props['data-ev'], text: normText(h.node), tone: opt(h.node.props['data-tone']) }))
-    expect(chips).toEqual([{ ev: 'kind', text: 'mode investigate', tone: 'info' }, { ev: 'read_only', text: 'read-only', tone: 'warn' }])
+    expect(chips).toEqual([{ ev: 'mode', text: 'mode investigate', tone: 'info' }, { ev: 'read_only', text: 'read-only', tone: 'warn' }])
     expect(barrierStrings(tree)).toEqual([])
   })
 })
@@ -729,19 +730,19 @@ const TW = PERF
 const TI = INV
 const row = (id: string, ts: string, o: Rec): Rec => ({ id, ts, actor: 'orchestrator', repo_slug: 'omnim-ai-factonio', why: '', result: 'recorded', is_superseded: false, superseded_by: [], supersedes_id: null, card_id: null, ...o })
 const DECISIONS = [
-  row('d_w01', '2026-11-27T10:00:00.000000+00:00', { tenant: TW, decision: 'start_workstream', phase: 'define', result: 'spawned', evidence: { kind: 'perf', read_only: false } }),
-  row('d_w02', '2026-11-27T10:05:00.000000+00:00', { tenant: TI, decision: 'start_workstream', phase: 'define', result: 'spawned', evidence: { kind: 'investigate', read_only: true } }),
-  row('d_w03', '2026-11-27T10:10:00.000000+00:00', { tenant: TW, decision: 'arena_synthesis', phase: 'design', result: 'synthesized', evidence: { arena_id: 'ar_7f2c9a10', target: 'design', candidates: [{ vendor: 'anthropic' }, { vendor: 'openai' }], judge_vendor: 'google', holdout_files: 3 } }),
-  row('d_w04', '2026-11-27T10:15:00.000000+00:00', { tenant: TW, decision: 'issue_intake_triage', phase: 'intake', result: 'stop_the_line', evidence: { repo: GH, issue_numbers: [412, 413], counts: { stop_the_line: 1 }, stop_the_line: [412], actionable: [] } }),
-  row('d_w05', '2026-11-27T10:20:00.000000+00:00', { tenant: TW, decision: 'issue_intake_verify_fix', phase: 'intake', result: 'verified_fix', evidence: { issue_number: 412, verdict: 'verified_fix', note: 'see holdout/s1' } }),
-  row('d_w06', '2026-11-27T10:25:00.000000+00:00', { tenant: TW, decision: 'harness_audit', phase: 'harness', result: 'doc_drift', evidence: { drifted: true } }),
-  row('d_w07', '2026-11-27T10:30:00.000000+00:00', { tenant: TW, decision: 'skill_eval', phase: 'eval', actor: 'eval', result: 'decided', evidence: { eval_phase: 'define', winner: 'B', winner_label: 'define-v3', verdict: 'B', decided_by: 'judge', disqualified: [] } }),
-  row('d_w08', '2026-11-27T10:35:00.000000+00:00', { tenant: TW, decision: 'skill_eval', phase: 'eval', actor: 'eval', result: 'no_winner', evidence: { eval_phase: 'verify', winner: 'none', disqualified: ['A', 'B'] } }),
-  row('d_w09', '2026-11-27T10:40:00.000000+00:00', { tenant: TI, decision: 'spawn_implement', phase: 'implement', result: 'flaky', evidence: {} }),
+  row('d_w01', '2026-11-27T10:00:00.000000+00:00', { workstream: TW, decision: 'start_workstream', phase: 'define', result: 'spawned', evidence: { mode: 'perf', read_only: false } }),
+  row('d_w02', '2026-11-27T10:05:00.000000+00:00', { workstream: TI, decision: 'start_workstream', phase: 'define', result: 'spawned', evidence: { mode: 'investigate', read_only: true } }),
+  row('d_w03', '2026-11-27T10:10:00.000000+00:00', { workstream: TW, decision: 'arena_synthesis', phase: 'design', result: 'synthesized', evidence: { arena_id: 'ar_7f2c9a10', target: 'design', candidates: [{ vendor: 'anthropic' }, { vendor: 'openai' }], judge_vendor: 'google', holdout_files: 3 } }),
+  row('d_w04', '2026-11-27T10:15:00.000000+00:00', { workstream: TW, decision: 'issue_intake_triage', phase: 'intake', result: 'stop_the_line', evidence: { repo: GH, issue_numbers: [412, 413], counts: { stop_the_line: 1 }, stop_the_line: [412], actionable: [] } }),
+  row('d_w05', '2026-11-27T10:20:00.000000+00:00', { workstream: TW, decision: 'issue_intake_verify_fix', phase: 'intake', result: 'verified_fix', evidence: { issue_number: 412, verdict: 'verified_fix', note: 'see holdout/s1' } }),
+  row('d_w06', '2026-11-27T10:25:00.000000+00:00', { workstream: TW, decision: 'harness_audit', phase: 'harness', result: 'doc_drift', evidence: { drifted: true } }),
+  row('d_w07', '2026-11-27T10:30:00.000000+00:00', { workstream: TW, decision: 'skill_eval', phase: 'eval', actor: 'eval', result: 'decided', evidence: { eval_phase: 'define', winner: 'B', winner_label: 'define-v3', verdict: 'B', decided_by: 'judge', disqualified: [] } }),
+  row('d_w08', '2026-11-27T10:35:00.000000+00:00', { workstream: TW, decision: 'skill_eval', phase: 'eval', actor: 'eval', result: 'no_winner', evidence: { eval_phase: 'verify', winner: 'none', disqualified: ['A', 'B'] } }),
+  row('d_w09', '2026-11-27T10:40:00.000000+00:00', { workstream: TI, decision: 'spawn_implement', phase: 'implement', result: 'flaky', evidence: {} }),
 ]
 
 function mountDashboard(tab: string, decisions: readonly Rec[] = DECISIONS): Mounted {
-  const summary = { total: decisions.length, active: decisions.length, superseded: 0, by_tenant: { [TW]: 7, [TI]: 2 } }
+  const summary = { total: decisions.length, active: decisions.length, superseded: 0, by_workstream: { [TW]: 7, [TI]: 2 } }
   env.queryData = { repos: ready({ repos: REPOS, defaults: REPO_DEFAULTS }), trail: ready({ decisions, summary }) }
   return mountPage(tab)
 }
@@ -808,7 +809,7 @@ function readTrailRow(r: HostNode) {
   }
 }
 const trailRows = (tree: unknown) => findAll(trailSection(tree), hasCls('fc-dh-row')).map(h => readTrailRow(h.node))
-const tenantPill = (r: ReturnType<typeof readTrailRow>): unknown => r.pills.find(p => p.ev === 'tenant')?.text ?? null
+const wsPill = (r: ReturnType<typeof readTrailRow>): unknown => r.pills.find(p => p.ev === 'workstream')?.text ?? null
 
 describe('dashboard Decision Trail: 12-phase bar, workstream modes and workflow-event tones', () => {
   test('the phase filter groups Delivery, Factory and Signals, disabling empty phases', () => {
@@ -818,7 +819,7 @@ describe('dashboard Decision Trail: 12-phase bar, workstream modes and workflow-
       ['Factory', [['intake', 'intake (2)', false], ['harness', 'harness (1)', false], ['eval', 'eval (2)', false]]],
       ['Signals', [['escape', 'escape (0)', true], ['watchdog', 'watchdog (0)', true]]],
     ])
-    expect(optionsOf(trailSelectNode(tree, 'tenant')).slice(1)).toEqual([
+    expect(optionsOf(trailSelectNode(tree, 'workstream')).slice(1)).toEqual([
       ['omnim-ai-factonio-cache-miss-spike', 'cache-miss-spike · investigate · read-only'],
       ['omnim-ai-factonio-wave-5-desktop-ui', 'wave-5-desktop-ui · perf'],
     ])
@@ -836,10 +837,10 @@ describe('dashboard Decision Trail: 12-phase bar, workstream modes and workflow-
     let tree = trailSelect(m, m.render(), 'phase', 'eval')
     const evalRows = trailRows(tree)
     expect(evalRows.map(r => r.id)).toEqual(['d_w08', 'd_w07'])
-    expect(evalRows.map(tenantPill)).toEqual(['ws wave-5-desktop-ui perf', 'ws wave-5-desktop-ui perf'])
+    expect(evalRows.map(wsPill)).toEqual(['ws wave-5-desktop-ui perf', 'ws wave-5-desktop-ui perf'])
     tree = trailSelect(m, tree, 'phase', 'define')
-    expect(Object.fromEntries(trailRows(tree).map(r => [r.id, tenantPill(r)]))).toEqual({ d_w02: 'ws cache-miss-spike', d_w01: 'ws wave-5-desktop-ui' })
-    tree = trailSelect(m, trailSelect(m, tree, 'tenant', TI), 'phase', 'eval')
+    expect(Object.fromEntries(trailRows(tree).map(r => [r.id, wsPill(r)]))).toEqual({ d_w02: 'ws cache-miss-spike', d_w01: 'ws wave-5-desktop-ui' })
+    tree = trailSelect(m, trailSelect(m, tree, 'workstream', TI), 'phase', 'eval')
     const box = within(trailSection(tree), n => n.props['className'] === 'fc-trail-state', 'empty state')
     expect(findAll(box, hasCls('fc-chip')).map(h => normText(h.node))).toEqual(['preset: Key Decisions', 'workstream cache-miss-spike investigate', 'phase eval'])
     expect(barrierStrings(tree)).toEqual([])
@@ -849,7 +850,7 @@ describe('dashboard Decision Trail: 12-phase bar, workstream modes and workflow-
 
   test('workflow-event result codes map to ok / bad / warn / info tones', () => {
     const codes = ['synthesized', 'verified_fix', 'decided', 'clean', 'stop_the_line', 'fix_incomplete', 'no_winner', 'proof_failed', 'product_regression', 'flaky', 'not_reproduced', 'tie', 'harness_gap', 'doc_drift', 'actionable', 'no_action']
-    const decisions = codes.map((r, i) => row(`d_t${i}`, `2026-11-26T10:${String(i).padStart(2, '0')}:00Z`, { tenant: TW, decision: 'wave5_result', phase: 'eval', result: r, evidence: {} }))
+    const decisions = codes.map((r, i) => row(`d_t${i}`, `2026-11-26T10:${String(i).padStart(2, '0')}:00Z`, { workstream: TW, decision: 'wave5_result', phase: 'eval', result: r, evidence: {} }))
     const tones = Object.fromEntries(trailRows(mountDashboard('decisions', decisions).render()).map(r => [r.result, r.tone]))
     expect(tones).toEqual({
       synthesized: 'ok', verified_fix: 'ok', decided: 'ok', clean: 'ok',

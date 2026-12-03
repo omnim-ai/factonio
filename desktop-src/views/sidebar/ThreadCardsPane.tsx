@@ -10,7 +10,7 @@ import type { LiveDetail } from '../../pure/checkTimers'
 import { CARDS_POLL_MS, LIVE_CHECKS_POLL_MS, LIVE_TICK_MS, TRAIL_LIMIT } from '../../pure/constants'
 import { groupBy } from '../../pure/formatters'
 import { shouldPollLegacySidebarTrail } from '../../pure/sidebarTrail'
-import { SIDEBAR_FILTERS, filterWorkstreamSummaries, hotAttention, isWorkstreamsSummaryPayload, shouldFallbackToCards, sidebarCards, sidebarWorkstreamsRequest, summaryFilterCounts, summaryHasLiveChecks, workstreamFilterCounts } from '../../pure/sidebar'
+import { SIDEBAR_FILTERS, canonicalSidebarPayload, filterWorkstreamSummaries, hotAttention, isWorkstreamsSummaryPayload, shouldFallbackToCards, sidebarCards, sidebarWorkstreamsRequest, summaryFilterCounts, summaryHasLiveChecks, workstreamFilterCounts } from '../../pure/sidebar'
 import type { SidebarWorkstreamsRequest } from '../../pure/sidebar'
 import { groupWorkstreams, statusCounts } from '../../pure/workstreams'
 import type { Card, CardsPayload, TrailPayload, WorkstreamSummary, WorkstreamsSummaryPayload } from '../../types/domain'
@@ -26,7 +26,7 @@ interface PaneBodyArgs {
   ctx: PluginContext
   loading: boolean
   scoped: Card[]
-  byTenant: Map<string, Card[]>
+  byWorkstream: Map<string, Card[]>
   states: WsStates
   status: string
   data: CardsPayload | undefined
@@ -55,7 +55,7 @@ function useLiveClock(live: boolean): number {
   return nowMs
 }
 
-// The pane poll and live clock: fast while the pane payload or any expanded tenant's detail
+// The pane poll and live clock: fast while the pane payload or any expanded workstream's detail
 // (even ahead of an older summary) carries a visible live run.
 function usePaneCadence(visible: boolean, sessionId: unknown) {
   const [live, setLive] = useState(false)
@@ -89,7 +89,8 @@ const DISABLED_CARDS = { data: undefined, summary: null, scoped: [] as Card[], i
 // A disabled (unfocused) query renders the empty state: no skeleton, stale cards or error banner.
 function paneCards(enabled: boolean, query: UseQueryResult<SidebarPayload>) {
   if (!enabled) return DISABLED_CARDS
-  const raw = query.data
+  // Mixed-era read: a pre-rename gateway's `tenant` rows resolve to `workstream`.
+  const raw = canonicalSidebarPayload(query.data)
   const summary = isWorkstreamsSummaryPayload(raw) ? raw : null
   const data = summary ? undefined : (raw as CardsPayload | undefined)
   const scoped: Card[] = Array.isArray(data?.cards) ? data.cards : []
@@ -111,7 +112,7 @@ interface SummaryBodyArgs {
   setLiveDetail: Dispatch<SetStateAction<LiveDetail>>
 }
 
-const summaryKey = (ws: WorkstreamSummary) => (typeof ws.tenant === 'string' && ws.tenant.trim()) || '__ungrouped'
+const summaryKey = (ws: WorkstreamSummary) => (typeof ws.workstream === 'string' && ws.workstream.trim()) || '__ungrouped'
 
 // Collapsed workstreams render from their summary alone; each one fetches its cards only while expanded.
 function summaryBody(a: SummaryBodyArgs): ReactNode {
@@ -125,15 +126,15 @@ function summaryBody(a: SummaryBodyArgs): ReactNode {
 }
 
 function paneWorkstreams(a: PaneBodyArgs): ReactNode {
-  const { ctx, scoped, byTenant, states, status, data } = a
-  const visibleCards = sidebarCards(scoped, byTenant, status, states.held, data?.workstreams, readyTrail(a.ui.trail))
+  const { ctx, scoped, byWorkstream, states, status, data } = a
+  const visibleCards = sidebarCards(scoped, byWorkstream, status, states.held, data?.workstreams, readyTrail(a.ui.trail))
   if (!visibleCards.length) {
     return <SidebarEmpty icon="filter" title="No active workstreams" text={`Every workstream in this scope is complete (${scoped.length} cards).`} cta="Show all" onCta={a.showAll} />
   }
   const repos = [...new Set(scoped.filter((c: Card) => c.pr?.repo).map((c: Card) => c.pr!.repo))]
   const ui: SidebarUi = { ...a.ui, workstreams: data?.workstreams, arenas: data?.arenas }
-  return groupWorkstreams(byTenant, visibleCards, repos, states.byTenant).map((ws: ReturnType<typeof groupWorkstreams>[number]) =>
-    <Workstream key={ws.tenant || '__ungrouped'} ctx={ctx} ws={ws} ui={ui} />
+  return groupWorkstreams(byWorkstream, visibleCards, repos, states.byWorkstream).map((ws: ReturnType<typeof groupWorkstreams>[number]) =>
+    <Workstream key={ws.workstream || '__ungrouped'} ctx={ctx} ws={ws} ui={ui} />
   )
 }
 
@@ -154,18 +155,18 @@ function staleCardsBanner(isError: boolean, dataUpdatedAt: number, hasData: bool
   return <div className="fc-sb-banner" role="status"><Icon name="attention" /><span>{text}</span></div>
 }
 
-function headerCounts(loading: boolean, summary: WorkstreamsSummaryPayload | null, scoped: Card[], byTenant: Map<string, Card[]>, states: WsStates, data: CardsPayload | undefined, trail: SidebarUi['trail']): HeaderCounts | null {
+function headerCounts(loading: boolean, summary: WorkstreamsSummaryPayload | null, scoped: Card[], byWorkstream: Map<string, Card[]>, states: WsStates, data: CardsPayload | undefined, trail: SidebarUi['trail']): HeaderCounts | null {
   if (loading) return null
   if (summary) {
     const { all, active, hot } = summaryFilterCounts(summary.workstreams, summary.counts)
     return { all, active, hot }
   }
-  const ws = workstreamFilterCounts([...states.byTenant.values()])
+  const ws = workstreamFilterCounts([...states.byWorkstream.values()])
   // Held workstreams needing action have no attention card, so neither the backend nor the local
   // card count includes them: they add on top of whichever count is used.
-  const heldAttention = [...states.held].filter(t => states.byTenant.get(t) === 'attention').length
+  const heldAttention = [...states.held].filter(t => states.byWorkstream.get(t) === 'attention').length
   // With no cards in scope nothing can need attention, whatever the payload's counts say.
-  const hot = scoped.length ? hotAttention(data?.counts?.unresolved_attention, statusCounts(scoped, byTenant, data?.workstreams, readyTrail(trail)).attention) + heldAttention : 0
+  const hot = scoped.length ? hotAttention(data?.counts?.unresolved_attention, statusCounts(scoped, byWorkstream, data?.workstreams, readyTrail(trail)).attention) + heldAttention : 0
   return { ...ws, hot }
 }
 
@@ -201,16 +202,16 @@ export function ThreadCardsPane({ ctx, visible = true }: { ctx: PluginContext; v
   // "adjust state while rendering" pattern, guarded so it settles in one pass).
   const isLive = !!visible && paneHasLiveChecks(summary, data)
   if (isLive !== live) setLive(isLive)
-  const byTenant = groupBy(scoped, (c: Card) => c.tenant || '')
-  const states = workstreamStates(byTenant, data?.workstreams, trail)
+  const byWorkstream = groupBy(scoped, (c: Card) => c.workstream || '')
+  const states = workstreamStates(byWorkstream, data?.workstreams, trail)
   // Running-card timers tick from the snapshot's arrival, only while visible, focused and healthy.
   const cardAnchorMs = cardTimerAnchorMs(!!visible && req.enabled, isError, query.dataUpdatedAt)
   const ui = { status, wsOpen, setWsOpen, discOpen, setDiscOpen, cardOpen, setCardOpen, stageOpen, setStageOpen, trail, trailOpen, setTrailOpen, nowMs, cardAnchorMs }
-  const body = paneBody({ ctx, loading, scoped, byTenant, states, status, data, showAll: () => setStatus('all'), ui, summary, sessionId, poll, visible: !!visible, setLiveDetail })
+  const body = paneBody({ ctx, loading, scoped, byWorkstream, states, status, data, showAll: () => setStatus('all'), ui, summary, sessionId, poll, visible: !!visible, setLiveDetail })
   const banner = staleCardsBanner(isError, query.dataUpdatedAt, query.data != null)
 
   return <div className="fc-sb" data-scope="thread" data-visible={String(!!visible)}>
-    <SidebarHeader n={headerCounts(loading, summary, scoped, byTenant, states, data, trail)} status={status} setStatus={setStatus} />
+    <SidebarHeader n={headerCounts(loading, summary, scoped, byWorkstream, states, data, trail)} status={status} setStatus={setStatus} />
     {loading ? <div className="fc-sb-progress" role="progressbar" aria-label="Loading cards" /> : null}
     {banner}
     <div className="fc-sb-body" aria-busy={loading ? 'true' : 'false'}>{body}</div>

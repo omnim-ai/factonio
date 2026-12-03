@@ -13,7 +13,7 @@ type HeaderMode = ReturnType<typeof workstreamMode>
 
 /** The workstream fields the header reads. */
 export interface HeaderWorkstream {
-  tenant: string
+  workstream: string
   state: string
   name: { repo?: string | null; slug: string }
 }
@@ -90,9 +90,9 @@ export function AttentionSubtitleLine({ id, sub, onToggle }: { id: string; sub: 
 
 type HeaderProps = { ws: HeaderWorkstream; open: boolean; bodyId: string; view: CollapsedWorkstreamView; mode: HeaderMode; onToggle: () => void; archive: ArchiveTrigger | null; displayName?: string | null; subtitle?: AttentionSubtitle | null }
 
-// The raw tenant slug (and repository) stays in the tooltip after a human-readable name.
+// The raw workstream slug (and repository) stays in the tooltip after a human-readable name.
 function headerTitle(ws: HeaderWorkstream, displayName: string | null | undefined) {
-  const raw = [ws.tenant || 'Ungrouped', ws.name.repo].filter(Boolean).join(' · ')
+  const raw = [ws.workstream || 'Ungrouped', ws.name.repo].filter(Boolean).join(' · ')
   return displayName ? `${displayName} · ${raw}` : raw
 }
 

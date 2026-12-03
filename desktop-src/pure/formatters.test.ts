@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import fc from 'fast-check'
 import type { PanelMember, PhaseModel } from '../types/domain'
 import {
-  DEFAULT_AUX_MODEL_ROUTE, SPARK, auxModelRoute, dayKeyOfMs, finiteOrNull, fmtAgo, fmtCount, fmtDur, fmtIdle, fmtKiB, fmtPct,
+  DEFAULT_AUX_MODEL_ROUTE, SPARK, auxModelRoute, canonicalParam, dayKeyOfMs, finiteOrNull, fmtAgo, fmtCount, fmtDur, fmtIdle, fmtKiB, fmtPct,
   fmtShortDate, fmtTime, fmtTrailClock, formatPhaseModelLabel, groupBy, hasCustomModelSource, isStandardModelSource, low, maxOf,
   panelMemberVendorPill, passDomain, phaseDisplayLabel, plural, ptsDelta, resolvePageTab, shortSha, sparkPath, sparkPoints, sparkX,
   statusPillSummary, statusPillView, trailMs, utf8Bytes, verdictTone, wsName,
@@ -34,7 +34,7 @@ describe('routes and labels', () => {
     expect(resolvePageTab('repositories', null)).toBe('repositories')
     expect(resolvePageTab('  Decisions ', undefined)).toBe('decisions')
     expect(resolvePageTab('OVERVIEW', 'x')).toBe('overview')
-    expect(resolvePageTab('nope', 'tenant')).toBe('decisions')
+    expect(resolvePageTab('nope', 'workstream')).toBe('decisions')
     expect(resolvePageTab('nope', '  ')).toBe('overview')
     expect(resolvePageTab('nope', '')).toBe('overview')
     expect(resolvePageTab(null, 'acme')).toBe('decisions')
@@ -328,6 +328,21 @@ describe('verdicts, grouping, workspaces', () => {
     // Malformed repos are skipped rather than matched as "owner-undefined-" or "-name-".
     expect(wsName('tozes-undefined-x', ['tozes'])).toEqual({ repo: null, slug: 'tozes-undefined-x' })
     expect(wsName('-factonio-x', ['/factonio'])).toEqual({ repo: null, slug: '-factonio-x' })
+  })
+})
+
+describe('canonicalParam (?workstream= deep links, historical ?tenant= read-only)', () => {
+  const p = (q: string) => canonicalParam(new URLSearchParams(q), 'workstream', 'tenant')
+  test('canonical first, the legacy key only when the canonical one is absent', () => {
+    expect(p('workstream=ws-a')).toBe('ws-a')
+    expect(p('tenant=ws-old')).toBe('ws-old')
+    expect(p('workstream=ws-a&tenant=ws-old')).toBe('ws-a')
+    expect(p('tenant=ws-old&workstream=ws-a')).toBe('ws-a')
+  })
+  test('a present blank canonical key fails closed; nothing present is null', () => {
+    expect(p('workstream=&tenant=ws-old')).toBeNull()
+    expect(p('tab=decisions')).toBeNull()
+    expect(p('tenant=')).toBeNull()
   })
 })
 

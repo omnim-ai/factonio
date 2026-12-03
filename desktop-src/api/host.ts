@@ -1,5 +1,6 @@
 import type { HostComposer, PluginContext, ReadableAtom } from '@hermes/plugin-sdk'
 import { formatReplyPrompt, safeHttpsUrl } from '../pure/barrier'
+import { canonicalParam } from '../pure/formatters'
 import { PANE_ID, ROUTE_PATH } from '../pure/constants'
 import type { Card } from '../types/domain'
 import { host, useState } from './runtime'
@@ -13,13 +14,14 @@ export const prefersReducedMotion = () => {
   try { return !!globalThis.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches } catch { return false }
 }
 
-// `?tenant=` from the hash route (`#/factonio?tenant=…`) or the plain search string.
-export function routeQueryParam(name: string) {
+// `?workstream=` from the hash route (`#/factonio?workstream=…`) or the plain search string; a deep link
+// naming only the historical `legacy` key (`?tenant=`) still resolves.
+export function routeQueryParam(name: string, legacy: string = name) {
   try {
     const loc = globalThis.location
     const hash = String(loc?.hash || '')
     const q = hash.includes('?') ? hash.slice(hash.indexOf('?') + 1) : String(loc?.search || '').replace(/^\?/, '')
-    return new URLSearchParams(q).get(name) || null
+    return canonicalParam(new URLSearchParams(q), name, legacy)
   } catch {
     return null
   }

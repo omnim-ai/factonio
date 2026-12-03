@@ -70,11 +70,11 @@ function reportRows(mode: DrawerMode, row: DrawerRow, onReport: (() => void) | n
 }
 
 function modeRows(mode: DrawerMode | null, row: DrawerRow, onReport: (() => void) | null) {
-  if (!mode?.kind) return []
-  const out = row('mode', 'Mode', BADGED_MODES.has(mode.kind)
+  if (!mode?.mode) return []
+  const out = row('mode', 'Mode', BADGED_MODES.has(mode.mode)
     ? [<ModePill key="p" mode={mode} />, modeReadOnlyTag(mode)]
-    : [<span key="k" className="fc-sb-mono">{mode.kind}</span>, modeReadOnlyTag(mode)])
-  if (mode.kind !== 'investigate') return out
+    : [<span key="k" className="fc-sb-mono">{mode.mode}</span>, modeReadOnlyTag(mode)])
+  if (mode.mode !== 'investigate') return out
   return [...out, ...reportRows(mode, row, onReport)]
 }
 

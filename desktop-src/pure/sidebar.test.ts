@@ -5,7 +5,7 @@ import {
   SIDEBAR_FILTERS, initiativeBadge, shouldShowPanelQuote, sidebarCards, sidebarCardsRequest, spinePartition, splitTone, stageOfPhase, stageTone, unitGitKind, unitGitTone,
   standardVerifyMark, verifyCellMarks, workstreamFilterCounts, calloutKindLabel, isFramingRunning, shouldHideCardPrLink, shouldInlinePanelFooter, verdictLabel,
   COLLAPSED_STATUS_LABELS, collapsedFramingNote, collapsedWorkstreamHeader, collapsedWorkstreamProgress, collapsedWorkstreamStatus, unitSegmentTone, validPlannedUnits,
-  filterWorkstreamSummaries, isWorkstreamsSummaryPayload, shouldFallbackToCards, sidebarWorkstreamsRequest, summaryCollapsedHeader, summaryFilterCounts, summaryHasLiveChecks, tenantCardsRequest,
+  canonicalSidebarPayload, filterWorkstreamSummaries, isWorkstreamsSummaryPayload, shouldFallbackToCards, sidebarWorkstreamsRequest, summaryCollapsedHeader, summaryFilterCounts, summaryHasLiveChecks, workstreamCardsRequest,
 } from './sidebar'
 import type { CollapsedHeaderInput, CollapsedStatusText, CollapsedUnit, LaneMark, StageTone } from './sidebar'
 import { partitionWorkstreamUnits, wsBadge } from './workstreams'
@@ -243,18 +243,18 @@ describe('standardVerifyMark / verifyCellMarks', () => {
 
 describe('framingStrip', () => {
   test('investigation shows only the report state', () => {
-    expect(framingStrip({ define: 'done', design: 'awaiting' }, { kind: 'investigate', reportExists: true })).toEqual({ items: [{ key: 'report', label: 'Report ready', tone: 'ok' }], attn: false })
-    expect(framingStrip({ define: 'running', design: null }, { kind: 'investigate', reportExists: false })).toEqual({ items: [{ key: 'report', label: 'Report pending', tone: 'run' }], attn: false })
-    expect(framingStrip(null, { kind: 'investigate', reportExists: 'yes' })).toEqual({ items: [{ key: 'report', label: 'Report pending', tone: 'wait' }], attn: false })
+    expect(framingStrip({ define: 'done', design: 'awaiting' }, { mode: 'investigate', reportExists: true })).toEqual({ items: [{ key: 'report', label: 'Report ready', tone: 'ok' }], attn: false })
+    expect(framingStrip({ define: 'running', design: null }, { mode: 'investigate', reportExists: false })).toEqual({ items: [{ key: 'report', label: 'Report pending', tone: 'run' }], attn: false })
+    expect(framingStrip(null, { mode: 'investigate', reportExists: 'yes' })).toEqual({ items: [{ key: 'report', label: 'Report pending', tone: 'wait' }], attn: false })
   })
   test('Define plus optional Design, amber while Design awaits', () => {
-    expect(framingStrip({ define: 'done', design: 'awaiting' }, { kind: 'feature' })).toEqual({
+    expect(framingStrip({ define: 'done', design: 'awaiting' }, { mode: 'feature' })).toEqual({
       items: [{ key: 'define', label: 'Define', tone: 'ok' }, { key: 'design', label: 'Design · needs approval', tone: 'warn' }], attn: true,
     })
     expect(framingStrip({ define: 'attention', design: 'done' }, null)).toEqual({
       items: [{ key: 'define', label: 'Define', tone: 'bad' }, { key: 'design', label: 'Design', tone: 'ok' }], attn: false,
     })
-    expect(framingStrip({ define: 'queued', design: 'skipped' }, { kind: 'refactor' })).toEqual({ items: [{ key: 'define', label: 'Define', tone: 'wait' }], attn: false })
+    expect(framingStrip({ define: 'queued', design: 'skipped' }, { mode: 'refactor' })).toEqual({ items: [{ key: 'define', label: 'Define', tone: 'wait' }], attn: false })
     expect(framingStrip({ define: null, design: 'running' }, undefined)).toEqual({ items: [{ key: 'design', label: 'Design', tone: 'run' }], attn: false })
     expect(framingStrip(undefined, undefined)).toEqual({ items: [], attn: false })
   })
@@ -313,23 +313,23 @@ const card = (o: Partial<Card> & { id: string }): Card => o as Card
 
 describe('sidebar filters', () => {
   const PR = { repo: 'acme/api', number: 7 }
-  const rej = card({ id: 'rej', tenant: 'ws', phase: 'verify-diff', status: 'done', verdict: 'reject', created_at: 1, pr: PR })
-  const fix = card({ id: 'fix', tenant: 'ws', phase: 'implement', status: 'running', created_at: 2, pr: PR })
-  const done = card({ id: 'done', tenant: 'ws', phase: 'define', status: 'done', created_at: 0 })
+  const rej = card({ id: 'rej', workstream: 'ws', phase: 'verify-diff', status: 'done', verdict: 'reject', created_at: 1, pr: PR })
+  const fix = card({ id: 'fix', workstream: 'ws', phase: 'implement', status: 'running', created_at: 2, pr: PR })
+  const done = card({ id: 'done', workstream: 'ws', phase: 'define', status: 'done', created_at: 0 })
   const blk = card({ id: 'blk', phase: 'implement', status: 'blocked', created_at: 3 })
-  const byTenant = new Map<string, LooseCard[]>([['ws', [done, rej, fix]], ['', [blk]]])
+  const byWorkstream = new Map<string, LooseCard[]>([['ws', [done, rej, fix]], ['', [blk]]])
   const ids = (cs: readonly Card[]) => cs.map(c => c.id)
   test('the pills are All and Active (`open`)', () => {
     expect(SIDEBAR_FILTERS).toEqual(['all', 'open'])
   })
   test('`open` drops cleanly done cards, judged against their own workstream', () => {
     // The reject is superseded by the newer Build in its own workstream, so it reads done.
-    expect(ids(sidebarCards([done, rej, fix, blk], byTenant, 'open'))).toEqual(['fix', 'blk'])
+    expect(ids(sidebarCards([done, rej, fix, blk], byWorkstream, 'open'))).toEqual(['fix', 'blk'])
     // Without its workstream the same reject is unresolved and stays visible.
     expect(ids(sidebarCards([done, rej, fix, blk], new Map(), 'open'))).toEqual(['rej', 'fix', 'blk'])
-    // Untenanted cards are judged against the ungrouped (`''`) bucket.
-    const urej = card({ ...rej, id: 'urej', tenant: null })
-    const ufix = card({ ...fix, id: 'ufix', tenant: null })
+    // Ungrouped cards are judged against the ungrouped (`''`) bucket.
+    const urej = card({ ...rej, id: 'urej', workstream: null })
+    const ufix = card({ ...fix, id: 'ufix', workstream: null })
     expect(ids(sidebarCards([urej, ufix], new Map([['', [urej, ufix]]]), 'open'))).toEqual(['ufix'])
   })
   test('`open` keeps every card of a held workstream (all done, yet a unit is still held)', () => {
@@ -337,26 +337,26 @@ describe('sidebar filters', () => {
     expect(ids(sidebarCards([done, blk], held, 'open'))).toEqual(['blk'])
     expect(ids(sidebarCards([done, blk], held, 'open', new Set(['ws'])))).toEqual(['done', 'blk'])
     expect(ids(sidebarCards([done, blk], held, 'open', new Set(['other'])))).toEqual(['blk'])
-    const udone = card({ ...done, id: 'udone', tenant: null })
+    const udone = card({ ...done, id: 'udone', workstream: null })
     expect(ids(sidebarCards([udone], new Map([['', [udone]]]), 'open', new Set([''])))).toEqual(['udone'])
   })
-  test('`open` drops every card of a confirmed-merged PR unit, per tenant meta or trail', () => {
-    const ask = card({ id: 'ask', tenant: 'ws', phase: 'verify-diff', status: 'blocked', block_kind: 'needs_input', created_at: 3, parents: ['fix'] })
+  test('`open` drops every card of a confirmed-merged PR unit, per workstream meta or trail', () => {
+    const ask = card({ id: 'ask', workstream: 'ws', phase: 'verify-diff', status: 'blocked', block_kind: 'needs_input', created_at: 3, parents: ['fix'] })
     const scoped = [done, rej, fix, ask, blk]
-    const tenants = new Map<string, LooseCard[]>([['ws', [done, rej, fix, ask]], ['', [blk]]])
-    expect(ids(sidebarCards(scoped, tenants, 'open'))).toEqual(['fix', 'ask', 'blk'])
+    const byWs = new Map<string, LooseCard[]>([['ws', [done, rej, fix, ask]], ['', [blk]]])
+    expect(ids(sidebarCards(scoped, byWs, 'open'))).toEqual(['fix', 'ask', 'blk'])
     const merged = { ws: { merged_prs: [{ repo: PR.repo, number: PR.number }] } }
-    expect(ids(sidebarCards(scoped, tenants, 'open', new Set(), merged))).toEqual(['blk'])
-    expect(ids(sidebarCards(scoped, tenants, 'open', new Set(), { other: merged.ws }))).toEqual(['fix', 'ask', 'blk'])
+    expect(ids(sidebarCards(scoped, byWs, 'open', new Set(), merged))).toEqual(['blk'])
+    expect(ids(sidebarCards(scoped, byWs, 'open', new Set(), { other: merged.ws }))).toEqual(['fix', 'ask', 'blk'])
     const mergeRow = { id: 'm', decision: 'merge_pr', result: 'merged', evidence: { pr_number: PR.number } }
-    expect(ids(sidebarCards(scoped, tenants, 'open', new Set(), null, new Map([['ws', [mergeRow]]])))).toEqual(['blk'])
-    expect(ids(sidebarCards(scoped, tenants, 'open', new Set(), null, new Map([['', [mergeRow]]])))).toEqual(['fix', 'ask', 'blk'])
-    expect(ids(sidebarCards(scoped, tenants, 'all', new Set(), merged))).toEqual(ids(scoped))
+    expect(ids(sidebarCards(scoped, byWs, 'open', new Set(), null, new Map([['ws', [mergeRow]]])))).toEqual(['blk'])
+    expect(ids(sidebarCards(scoped, byWs, 'open', new Set(), null, new Map([['', [mergeRow]]])))).toEqual(['fix', 'ask', 'blk'])
+    expect(ids(sidebarCards(scoped, byWs, 'all', new Set(), merged))).toEqual(ids(scoped))
   })
   test('`all` and retired or unknown values keep every card in a fresh array', () => {
     const scoped = [done, rej, fix, blk]
     for (const f of ['all', 'active', 'done', 'attention', '']) {
-      const out = sidebarCards(scoped, byTenant, f)
+      const out = sidebarCards(scoped, byWorkstream, f)
       expect(ids(out)).toEqual(['done', 'rej', 'fix', 'blk'])
       expect(out).not.toBe(scoped)
     }
@@ -454,7 +454,7 @@ describe('isFramingRunning', () => {
     expect(isFramingRunning([{ key: 'define', label: 'Define', tone: 'ok' }, { key: 'design', label: 'Design', tone: 'warn' }])).toBe(false)
     expect(isFramingRunning([{ key: 'define', label: 'Define', tone: 'ok' }, { key: 'design', label: 'Design', tone: 'run' }])).toBe(true)
     expect(isFramingRunning(framingStrip({ define: 'running', design: null }, null).items)).toBe(true)
-    expect(isFramingRunning(framingStrip({ define: 'running', design: null }, { kind: 'investigate', reportExists: false }).items)).toBe(true)
+    expect(isFramingRunning(framingStrip({ define: 'running', design: null }, { mode: 'investigate', reportExists: false }).items)).toBe(true)
     expect(isFramingRunning(framingStrip({ define: 'done', design: 'awaiting' }, null).items)).toBe(false)
   })
 })
@@ -582,13 +582,13 @@ const INCONCLUSIVE_U = cu({ state: 'attention', badge: 'Inconclusive', tone: 'wa
 const CI_U = cu({ state: 'gate_wait', badge: 'Waiting on CI', tone: 'warn' })
 const PASSED_U = cu({ state: 'done', badge: 'Passed', tone: 'ok', isComplete: true })
 
-type HeadIn = Omit<Partial<CollapsedHeaderInput>, 'part'> & { units?: CollapsedUnit[]; shared?: Card[]; define?: string | null; design?: string | null; kind?: string; report?: boolean }
-const HEAD_DEFAULTS = { wsState: 'completed', humanBadge: null, units: [], shared: [], define: null, design: null, kind: 'feature', report: false }
+type HeadIn = Omit<Partial<CollapsedHeaderInput>, 'part'> & { units?: CollapsedUnit[]; shared?: Card[]; define?: string | null; design?: string | null; wsMode?: string; report?: boolean }
+const HEAD_DEFAULTS = { wsState: 'completed', humanBadge: null, units: [], shared: [], define: null, design: null, wsMode: 'feature', report: false }
 function hin(over: HeadIn = {}): CollapsedHeaderInput {
   const o = { ...HEAD_DEFAULTS, ...over }
   return {
     wsState: o.wsState, wsCards: o.wsCards ?? o.shared, meta: o.meta, humanBadge: o.humanBadge,
-    part: { units: o.units, sharedCards: o.shared, framing: { define: o.define, design: o.design } }, mode: { kind: o.kind, reportExists: o.report },
+    part: { units: o.units, sharedCards: o.shared, framing: { define: o.define, design: o.design } }, mode: { mode: o.wsMode, reportExists: o.report },
   }
 }
 const st = (o: HeadIn) => {
@@ -621,7 +621,7 @@ describe('collapsedWorkstreamStatus', () => {
   test('tier 3: a running unit, framing step (investigations too) or stray running card reads In progress', () => {
     expect(st({ units: [VERIFYING_U, BUILDING_U, CI_U], define: 'running' })).toEqual(['In progress', 'run', true])
     expect(st({ units: [VERIFYING_U, CI_U] })).toEqual(['In progress', 'run', true])
-    expect(st({ define: 'running', kind: 'investigate' })).toEqual(['In progress', 'run', true])
+    expect(st({ define: 'running', wsMode: 'investigate' })).toEqual(['In progress', 'run', true])
     expect(st({ define: 'done', design: 'running' })).toEqual(['In progress', 'run', true])
     expect(st({ define: 'running', design: 'queued' })).toEqual(['In progress', 'run', true])
     const run = card({ id: 'r', status: 'running' })
@@ -636,7 +636,7 @@ describe('collapsedWorkstreamStatus', () => {
     expect(st({ define: 'done' })).toEqual(['Waiting', 'wait', false])
     expect(st({ define: 'done', design: 'done' })).toEqual(['Waiting', 'wait', false])
     expect(st({ define: 'done', design: 'queued' })).toEqual(['Waiting', 'wait', false])
-    expect(st({ define: 'done', kind: 'investigate' })).toEqual(['Done', 'ok', false])
+    expect(st({ define: 'done', wsMode: 'investigate' })).toEqual(['Done', 'ok', false])
     expect(st({ define: 'done', units: [PASSED_U] })).toEqual(['Done', 'ok', false])
     expect(st({ units: [cu()] })).toEqual(['Waiting', 'wait', false])
     expect(st({ define: 'queued' })).toEqual(['Waiting', 'wait', false])
@@ -645,12 +645,12 @@ describe('collapsedWorkstreamStatus', () => {
     expect(st({ units: [PASSED_U], meta: { planned_units: 2 } })).toEqual(['Waiting', 'wait', false])
     expect(st({ units: [MERGED_U], meta: { planned_units: 4 } })).toEqual(['Waiting', 'wait', false])
     expect(st({ define: 'done', meta: { planned_units: 2 } })).toEqual(['Waiting', 'wait', false])
-    expect(st({ units: [MERGED_U], kind: 'investigate', meta: { planned_units: 3 } })).toEqual(['Done', 'ok', false])
+    expect(st({ units: [MERGED_U], wsMode: 'investigate', meta: { planned_units: 3 } })).toEqual(['Done', 'ok', false])
   })
   test('tier 5: everything settled reads Done (merged units, a reported investigation or nothing open)', () => {
-    expect(st({ kind: 'investigate', report: true, define: 'done' })).toEqual(['Done', 'ok', false])
-    expect(st({ kind: 'investigate', define: 'done' })).toEqual(['Done', 'ok', false])
-    expect(st({ kind: 'feature', report: true })).toEqual(['Done', 'ok', false])
+    expect(st({ wsMode: 'investigate', report: true, define: 'done' })).toEqual(['Done', 'ok', false])
+    expect(st({ wsMode: 'investigate', define: 'done' })).toEqual(['Done', 'ok', false])
+    expect(st({ wsMode: 'feature', report: true })).toEqual(['Done', 'ok', false])
     expect(st({ units: [MERGED_U, MERGED_U] })).toEqual(['Done', 'ok', false])
     expect(st({ units: [MERGED_U, PASSED_U] })).toEqual(['Done', 'ok', false])
     expect(st({})).toEqual(['Done', 'ok', false])
@@ -735,11 +735,11 @@ describe('collapsedWorkstreamHeader', () => {
     expect([v.status.text, v.progress.totalUnits, v.progress.breakdown, v.note]).toEqual(['In progress', 3, '1 building · 2 awaiting build', null])
     const d = collapsedWorkstreamHeader(hin({ define: 'done', meta: { planned_units: 'x' } }))
     expect([d.status.text, d.progress.barMode, d.note]).toEqual(['Waiting', 'none', 'Define done · awaiting units'])
-    const inv = collapsedWorkstreamHeader(hin({ kind: 'investigate', report: true, define: 'done', meta: { planned_units: 2 } }))
+    const inv = collapsedWorkstreamHeader(hin({ wsMode: 'investigate', report: true, define: 'done', meta: { planned_units: 2 } }))
     expect([inv.status.text, inv.progress.totalUnits, inv.note]).toEqual(['Done', 0, 'Report ready'])
-    const running = collapsedWorkstreamHeader(hin({ kind: 'investigate', define: 'running' }))
+    const running = collapsedWorkstreamHeader(hin({ wsMode: 'investigate', define: 'running' }))
     expect([running.status.text, running.status.tone, running.note]).toEqual(['In progress', 'run', 'Investigation running'])
-    const bare = collapsedWorkstreamHeader(hin({ kind: 'investigate', define: 'done' }))
+    const bare = collapsedWorkstreamHeader(hin({ wsMode: 'investigate', define: 'done' }))
     expect([bare.status.text, bare.note]).toEqual(['Done', 'No code changes'])
   })
   test('Row 1 never reads complete while planned units remain unspawned', () => {
@@ -753,9 +753,9 @@ describe('collapsedWorkstreamHeader', () => {
   const unitArb = fc.constantFrom(MERGED_U, BUILDING_U, VERIFYING_U, REJECTED_U, BLOCKED_U, INCONCLUSIVE_U, CI_U, PASSED_U, cu())
   const stepArb = fc.constantFrom(null, 'done', 'running', 'queued', 'attention', 'awaiting', 'skipped')
   test('property: progress stays consistent for any units and planned count', () => {
-    fc.assert(fc.property(fc.array(unitArb, { maxLength: 9 }), fc.oneof(fc.constant(null), fc.integer({ min: -3, max: 12 })), fc.constantFrom('feature', 'investigate'), (units, planned, kind) => {
-      const p = prog(units, planned, kind)
-      if (kind === 'investigate') return expect([p.totalUnits, p.barMode, p.breakdown]).toEqual([0, 'none', null])
+    fc.assert(fc.property(fc.array(unitArb, { maxLength: 9 }), fc.oneof(fc.constant(null), fc.integer({ min: -3, max: 12 })), fc.constantFrom('feature', 'investigate'), (units, planned, mode) => {
+      const p = prog(units, planned, mode)
+      if (mode === 'investigate') return expect([p.totalUnits, p.barMode, p.breakdown]).toEqual([0, 'none', null])
       expect(p.totalUnits).toBe(Math.max(units.length, planned !== null && planned > 0 ? planned : 0))
       expect(p.doneUnits).toBeLessThanOrEqual(p.totalUnits)
       expect(p.pct).toBe(p.totalUnits ? Math.round((100 * p.doneUnits) / p.totalUnits) : 0)
@@ -772,8 +772,8 @@ describe('collapsedWorkstreamHeader', () => {
   }
   test('property: a closed 5-label set in strict tier precedence; only In progress runs', () => {
     const TONES: Record<CollapsedStatusText, readonly string[]> = { 'Needs you': ['warn'], Attention: ['bad', 'warn'], 'In progress': ['run'], Waiting: ['warn', 'wait'], Done: ['ok'] }
-    fc.assert(fc.property(fc.array(unitArb, { maxLength: 6 }), stepArb, stepArb, fc.constantFrom('attention', 'active', 'completed'), fc.boolean(), fc.constantFrom('feature', 'investigate'), (units, define, design, wsState, human, kind) => {
-      const s = collapsedWorkstreamStatus(hin({ units, define, design, wsState, kind, humanBadge: human ? { text: 'Needs reply' } : null }))
+    fc.assert(fc.property(fc.array(unitArb, { maxLength: 6 }), stepArb, stepArb, fc.constantFrom('attention', 'active', 'completed'), fc.boolean(), fc.constantFrom('feature', 'investigate'), (units, define, design, wsState, human, wsMode) => {
+      const s = collapsedWorkstreamStatus(hin({ units, define, design, wsState, wsMode, humanBadge: human ? { text: 'Needs reply' } : null }))
       expect(COLLAPSED_STATUS_LABELS).toContain(s.text)
       expect(TONES[s.text]).toContain(s.tone)
       expect(s.running).toBe(s.tone === 'run')
@@ -784,7 +784,7 @@ describe('collapsedWorkstreamHeader', () => {
   })
 })
 
-// --- tier-1 `GET /workstreams` summaries and tier-2 lazy tenant detail ------------------------
+// --- tier-1 `GET /workstreams` summaries and tier-2 lazy workstream detail ------------------------
 
 describe('sidebarWorkstreamsRequest', () => {
   const UNFOCUSED = { enabled: false, queryKey: ['factonio', 'workstreams', '__unfocused__'], path: null, fallbackPath: null } as const
@@ -809,16 +809,16 @@ describe('sidebarWorkstreamsRequest', () => {
   })
 })
 
-describe('tenantCardsRequest', () => {
-  const OFF = { enabled: false, queryKey: ['factonio', 'tenant-cards', '__unfocused__', ''], path: null } as const
-  test('never unscoped: a blank session or a non-string tenant disables the detail fetch', () => {
-    for (const sid of [null, undefined, '', '  ', 7]) expect(tenantCardsRequest('acme-api-x', sid)).toEqual(OFF)
-    for (const t of [7, true, {}, ['acme']]) expect(tenantCardsRequest(t, 'sess')).toEqual(OFF)
+describe('workstreamCardsRequest', () => {
+  const OFF = { enabled: false, queryKey: ['factonio', 'workstream-cards', '__unfocused__', ''], path: null } as const
+  test('never unscoped: a blank session or a non-string workstream disables the detail fetch', () => {
+    for (const sid of [null, undefined, '', '  ', 7]) expect(workstreamCardsRequest('acme-api-x', sid)).toEqual(OFF)
+    for (const t of [7, true, {}, ['acme']]) expect(workstreamCardsRequest(t, 'sess')).toEqual(OFF)
   })
-  test('a tenant reads its own cards; a blank or missing tenant reads the ungrouped ones', () => {
-    expect(tenantCardsRequest(' acme a&b ', ' s 1 ')).toEqual({ enabled: true, queryKey: ['factonio', 'tenant-cards', 's 1', 'acme a&b'], path: '/cards?tenant=acme%20a%26b&session_id=s%201' })
+  test('a workstream reads its own cards; a blank or missing workstream reads the ungrouped ones', () => {
+    expect(workstreamCardsRequest(' acme a&b ', ' s 1 ')).toEqual({ enabled: true, queryKey: ['factonio', 'workstream-cards', 's 1', 'acme a&b'], path: '/cards?workstream=acme%20a%26b&session_id=s%201' })
     for (const t of [null, undefined, '', '   ']) {
-      expect(tenantCardsRequest(t, 'sess')).toEqual({ enabled: true, queryKey: ['factonio', 'tenant-cards', 'sess', ''], path: '/cards?ungrouped=true&session_id=sess' })
+      expect(workstreamCardsRequest(t, 'sess')).toEqual({ enabled: true, queryKey: ['factonio', 'workstream-cards', 'sess', ''], path: '/cards?ungrouped=true&session_id=sess' })
     }
   })
 })
@@ -826,7 +826,7 @@ describe('tenantCardsRequest', () => {
 describe('isWorkstreamsSummaryPayload / shouldFallbackToCards', () => {
   test('only a plain object with a workstreams array and no cards array is a summary', () => {
     expect(isWorkstreamsSummaryPayload({ workstreams: [] })).toBe(true)
-    expect(isWorkstreamsSummaryPayload({ workstreams: [{ tenant: 'a' }], counts: {}, cards: null })).toBe(true)
+    expect(isWorkstreamsSummaryPayload({ workstreams: [{ workstream: 'a' }], counts: {}, cards: null })).toBe(true)
     for (const v of [null, undefined, [], 'x', { cards: [] }, { workstreams: {} }, { workstreams: [], cards: [] }, {}]) expect(isWorkstreamsSummaryPayload(v)).toBe(false)
   })
   test('only HTTP 404 / 405 fall back to /cards; 5xx, 4xx and network errors stay errors', () => {
@@ -835,7 +835,7 @@ describe('isWorkstreamsSummaryPayload / shouldFallbackToCards', () => {
   })
 })
 
-const wsum = (o: Partial<WorkstreamSummary> = {}): WorkstreamSummary => ({ tenant: 'acme-api-x', state: 'active', kind: 'feature', framing: { define: 'done', design: null }, units: [], ...o })
+const wsum = (o: Partial<WorkstreamSummary> = {}): WorkstreamSummary => ({ workstream: 'acme-api-x', state: 'active', mode: 'feature', framing: { define: 'done', design: null }, units: [], ...o })
 const MERGED_SU = { key: 'pr:acme/api#1', kind: 'pr', title: 'one', state: 'merged', badge: 'Merged', tone: 'ok', merged: true, is_complete: true }
 const BUILDING_SU = { key: 'pr:acme/api#2', kind: 'pr', title: 'two', state: 'running', badge: 'Building', tone: 'info', merged: false, is_complete: false }
 
@@ -868,22 +868,22 @@ describe('summaryCollapsedHeader', () => {
     expect(summaryCollapsedHeader(wsum({ units: [{ badge: 'Rejected', state: 'attention', tone: 'bad', merged: false }] })).view.status.text).toBe('Attention')
   })
   test('framing, mode and investigation copy come from the summary alone', () => {
-    const inv = summaryCollapsedHeader(wsum({ kind: 'investigate', read_only: true, report_exists: true, planned_units: 2, state: 'completed' }))
-    expect([inv.mode, inv.view.progress.totalUnits, inv.view.note]).toEqual([{ kind: 'investigate', readOnly: true, reportName: null, reportExists: true }, 0, 'Report ready'])
+    const inv = summaryCollapsedHeader(wsum({ mode: 'investigate', read_only: true, report_exists: true, planned_units: 2, state: 'completed' }))
+    expect([inv.mode, inv.view.progress.totalUnits, inv.view.note]).toEqual([{ mode: 'investigate', readOnly: true, reportName: null, reportExists: true }, 0, 'Report ready'])
     const design = summaryCollapsedHeader(wsum({ framing: { define: 'done', design: 'awaiting' }, state: 'completed' }))
     expect([design.view.status.text, design.view.note]).toEqual(['Needs you', 'Design preview waiting for review'])
-    expect(summaryCollapsedHeader(wsum({ framing: { define: 3, design: [] } as never, kind: 'nope' })).mode).toEqual({ kind: null, readOnly: false, reportName: null, reportExists: false })
+    expect(summaryCollapsedHeader(wsum({ framing: { define: 3, design: [] } as never, mode: 'nope' })).mode).toEqual({ mode: null, readOnly: false, reportName: null, reportExists: false })
     expect(summaryCollapsedHeader(wsum({ framing: null, state: 'completed' })).view.note).toBe('No units yet')
     expect(summaryCollapsedHeader(wsum({ framing: { define: 'running', design: null } })).view.note).toBe('Define running · no units yet')
   })
   test('names, subtitle, archive and card count are re-checked on read', () => {
-    const h = summaryCollapsedHeader(wsum({ tenant: ' acme-api-x ', repo: 'acme/api', display_name: 'Sidebar rewrite', state: 'attention', attention_subtitle: { text: 'Code Check rejected', tone: 'warn' }, can_archive: true, running_count: 0, card_count: 12 }))
-    expect([h.tenant, h.head, h.displayName, h.subtitle, h.canArchive, h.cardCount]).toEqual(['acme-api-x', { tenant: 'acme-api-x', state: 'attention', name: { repo: 'api', slug: 'x' } }, 'Sidebar rewrite', { text: 'Code Check rejected', tone: 'warn' }, true, 12])
-    const bad = summaryCollapsedHeader(wsum({ tenant: null, state: 'attention', display_name: 'see holdout/x', attention_subtitle: { text: 'two\nlines', tone: 'warn' }, can_archive: true, card_count: -1 }))
-    expect([bad.tenant, bad.head.name.slug, bad.displayName, bad.subtitle, bad.canArchive, bad.cardCount]).toEqual(['', 'Ungrouped', null, null, false, 0])
+    const h = summaryCollapsedHeader(wsum({ workstream: ' acme-api-x ', repo: 'acme/api', display_name: 'Sidebar rewrite', state: 'attention', attention_subtitle: { text: 'Code Check rejected', tone: 'warn' }, can_archive: true, running_count: 0, card_count: 12 }))
+    expect([h.workstream, h.head, h.displayName, h.subtitle, h.canArchive, h.cardCount]).toEqual(['acme-api-x', { workstream: 'acme-api-x', state: 'attention', name: { repo: 'api', slug: 'x' } }, 'Sidebar rewrite', { text: 'Code Check rejected', tone: 'warn' }, true, 12])
+    const bad = summaryCollapsedHeader(wsum({ workstream: null, state: 'attention', display_name: 'see holdout/x', attention_subtitle: { text: 'two\nlines', tone: 'warn' }, can_archive: true, card_count: -1 }))
+    expect([bad.workstream, bad.head.name.slug, bad.displayName, bad.subtitle, bad.canArchive, bad.cardCount]).toEqual(['', 'Ungrouped', null, null, false, 0])
     expect(summaryCollapsedHeader(wsum({ state: 'attention', attention_subtitle: { text: 'x', tone: 'loud' } })).subtitle).toEqual({ text: 'x', tone: 'bad' })
     expect(summaryCollapsedHeader(wsum({ state: 'active', attention_subtitle: { text: 'x', tone: 'bad' } })).subtitle).toBeNull()
-    for (const o of [{ can_archive: false }, { running_count: 1 }, { tenant: '-bad slug' }]) expect(summaryCollapsedHeader(wsum({ can_archive: true, ...o })).canArchive).toBe(false)
+    for (const o of [{ can_archive: false }, { running_count: 1 }, { workstream: '-bad slug' }]) expect(summaryCollapsedHeader(wsum({ can_archive: true, ...o })).canArchive).toBe(false)
     expect(summaryCollapsedHeader(wsum({ can_archive: true, running_count: null })).canArchive).toBe(true)
   })
 })
@@ -903,5 +903,36 @@ describe('summaryFilterCounts / filterWorkstreamSummaries / summaryHasLiveChecks
   test('the 3s live poll follows any summary with has_live_checks === true', () => {
     expect(summaryHasLiveChecks([wsum(), wsum({ has_live_checks: true })])).toBe(true)
     for (const v of [[wsum({ has_live_checks: 'true' as never })], [], null, {}]) expect(summaryHasLiveChecks(v)).toBe(false)
+  })
+})
+
+describe('canonicalSidebarPayload (mixed-era GET /cards and GET /workstreams reads)', () => {
+  test('historical tenant cards and summary rows read as workstream; canonical payloads keep their identity', () => {
+    const legacy = { cards: [{ id: 'a', tenant: 'ws-a' }, { id: 'b', workstream: 'ws-b' }], workstreams: { 'ws-a': { kind: 'bug' } }, counts: { all: 2 } }
+    const out = canonicalSidebarPayload(legacy)
+    expect(out as unknown).toEqual({ cards: [{ id: 'a', workstream: 'ws-a' }, { id: 'b', workstream: 'ws-b' }], workstreams: { 'ws-a': { kind: 'bug' } }, counts: { all: 2 } })
+    expect(out.cards[1]).toBe(legacy.cards[1])
+    const summary = { session_id: 's', workstreams: [{ tenant: 'ws-a', state: 'active' }] }
+    expect(canonicalSidebarPayload(summary).workstreams as unknown).toEqual([{ workstream: 'ws-a', state: 'active' }])
+    const modern = { cards: [{ id: 'a', workstream: 'ws-a' }], workstreams: [{ workstream: 'ws-a' }] }
+    expect(canonicalSidebarPayload(modern)).toBe(modern)
+    for (const v of [null, undefined, 'x', [{ tenant: 'a' }]]) expect(canonicalSidebarPayload(v)).toBe(v)
+  })
+  test('a present canonical workstream wins over tenant, even null (fail closed)', () => {
+    const out = canonicalSidebarPayload({ cards: [{ id: 'a', workstream: null, tenant: 'ws-a' }, { id: 'b', workstream: 'ws-b', tenant: 'ws-x' }, null, 'x'] })
+    expect(out.cards as unknown).toEqual([{ id: 'a', workstream: null }, { id: 'b', workstream: 'ws-b' }, null, 'x'])
+  })
+  test('a non-string canonical workstream reads as ungrouped (cards) or is dropped (summaries), never as tenant', () => {
+    const bad = [7, {}, true, null, ['ws-a']]
+    for (const workstream of bad) {
+      const out = canonicalSidebarPayload({ cards: [{ id: 'c1', workstream, tenant: 'acme', status: 'running' }, { id: 'c2', tenant: 'acme', status: 'running' }] })
+      expect(out.cards as unknown).toEqual([{ id: 'c1', workstream: null, status: 'running' }, { id: 'c2', workstream: 'acme', status: 'running' }])
+      const bare = canonicalSidebarPayload({ cards: [{ id: 'c1', workstream }] })
+      expect(bare.cards as unknown).toEqual([{ id: 'c1', workstream: null }])
+      const sum = canonicalSidebarPayload({ workstreams: [{ workstream, tenant: 'acme' }, { workstream }, { tenant: 'acme', state: 'active' }, { workstream: 'ws-b' }, 'x'] })
+      expect(sum.workstreams as unknown).toEqual([{ workstream: 'acme', state: 'active' }, { workstream: 'ws-b' }, 'x'])
+    }
+    expect(canonicalSidebarPayload({ cards: [{ id: 'c', tenant: 5 }] }).cards as unknown).toEqual([{ id: 'c', workstream: null }])
+    expect(canonicalSidebarPayload({ workstreams: [{ tenant: 5 }, { state: 'x' }] }).workstreams as unknown).toEqual([{ state: 'x' }])
   })
 })

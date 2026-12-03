@@ -12,8 +12,8 @@ const T1 = 'acme-api-pr152'
 const T2 = 'acme-api-pr155'
 const pr = (n: number) => ({ repo: 'acme/api', number: n, url: `https://github.com/acme/api/pull/${n}` })
 const at = (s: number) => 1_800_000_000 + s
-const card = (tenant: string, id: string, phase: string, o: Raw = {}): Raw =>
-  ({ id, tenant, phase, status: 'done', title: `[${phase}] ${id}`, created_at: at(Number(o['at'] ?? 0)), parents: [], verdict: null, ...o })
+const card = (workstream: string, id: string, phase: string, o: Raw = {}): Raw =>
+  ({ id, workstream, phase, status: 'done', title: `[${phase}] ${id}`, created_at: at(Number(o['at'] ?? 0)), parents: [], verdict: null, ...o })
 
 // Trigger 1: Retry 2 left a transient block, a triage card and an old question behind; Retry 3 passed and merged.
 const TRIGGER1: Raw[] = [
@@ -26,12 +26,12 @@ const TRIGGER1: Raw[] = [
   card(T1, 't_r3_b', 'verify-blackbox', { verdict: 'pass', parents: ['t_r3_i'], at: 31 }),
 ]
 // Trigger 2: a single inconclusive Behavior Check on PR #155.
-const trigger2 = (tenant: string, n: number): Raw[] => [
-  card(tenant, `t_${n}_i`, 'build', { pr: pr(n), at: 0 }),
-  card(tenant, `t_${n}_c`, 'verify-code', { verdict: 'pass', parents: [`t_${n}_i`], at: 10 }),
-  card(tenant, `t_${n}_b`, 'verify-behavior', { verdict: 'inconclusive', summary: 'Flaky browser run', parents: [`t_${n}_i`], at: 11 }),
+const trigger2 = (workstream: string, n: number): Raw[] => [
+  card(workstream, `t_${n}_i`, 'build', { pr: pr(n), at: 0 }),
+  card(workstream, `t_${n}_c`, 'verify-code', { verdict: 'pass', parents: [`t_${n}_i`], at: 10 }),
+  card(workstream, `t_${n}_b`, 'verify-behavior', { verdict: 'inconclusive', summary: 'Flaky browser run', parents: [`t_${n}_i`], at: 11 }),
 ]
-const MERGE_155 = { id: 'd_m155', tenant: T2, decision: 'merge_pr', phase: 'merge', result: 'merged', evidence: { repo: 'acme/api', pr_number: 155 }, ts: at(50) }
+const MERGE_155 = { id: 'd_m155', workstream: T2, decision: 'merge_pr', phase: 'merge', result: 'merged', evidence: { repo: 'acme/api', pr_number: 155 }, ts: at(50) }
 
 interface Payload { cards: Raw[]; workstreams?: Raw; unresolved?: number; trail?: Raw[] }
 
@@ -43,7 +43,7 @@ function mount(p: Payload) {
   return mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
 }
 
-const section = (tree: unknown, tenant: string): HostNode => get(tree, n => n.type === 'section' && n.props['data-tenant'] === tenant, `section ${tenant}`)
+const section = (tree: unknown, workstream: string): HostNode => get(tree, n => n.type === 'section' && n.props['data-workstream'] === workstream, `section ${workstream}`)
 const pillOf = (tree: unknown, v: string): HostNode => get(tree, n => n.props['className'] === 'fc-sb-pill' && n.props['data-value'] === v, `pill ${v}`)
 function unitHead(tree: unknown, key: string) {
   const head = get(unitByKey(tree, key), byCls('fc-sb-unit-head'))
@@ -52,8 +52,8 @@ function unitHead(tree: unknown, key: string) {
   return { badge: normText(badge), tone: badge.props['data-tone'], git: [git.props['data-git'], git.props['data-tone']] }
 }
 const detailOf = (tree: unknown, key: string): HostNode | null => find(unitByKey(tree, key), byCls('fc-sb-detail'))?.node ?? null
-const openWs = (m: ReturnType<typeof mountPane>, tenant: string) => {
-  fire(find(section(m.render(), tenant), byAttr('data-action', 'toggle-ws')))
+const openWs = (m: ReturnType<typeof mountPane>, workstream: string) => {
+  fire(find(section(m.render(), workstream), byAttr('data-action', 'toggle-ws')))
   return m.render()
 }
 const openUnit = (m: ReturnType<typeof mountPane>, tree: unknown, key: string) => {
@@ -67,7 +67,7 @@ afterEach(() => {
 })
 
 describe('Trigger 1: a merged PR with stale Retry-2 blocks, triage and question', () => {
-  const MERGED = { [T1]: { kind: 'feature', merged_prs: [{ repo: 'acme/api', number: 152 }] } }
+  const MERGED = { [T1]: { mode: 'feature', merged_prs: [{ repo: 'acme/api', number: 152 }] } }
 
   test('renders Merged with a green merge icon in a completed, badge-free Workstream with no hot dot', () => {
     const m = mount({ cards: TRIGGER1, workstreams: MERGED })
@@ -87,7 +87,7 @@ describe('Trigger 1: a merged PR with stale Retry-2 blocks, triage and question'
     const m = mount({ cards: TRIGGER1, workstreams: MERGED })
     fire(find(m.render(), byAttr('data-value', 'open')))
     const tree = m.render()
-    expect(find(tree, n => n.type === 'section' && n.props['data-tenant'] === T1)).toBeNull()
+    expect(find(tree, n => n.type === 'section' && n.props['data-workstream'] === T1)).toBeNull()
   })
 
   test('a manual expand opens no stale stage popover, yet every round stays inspectable', () => {
@@ -103,7 +103,7 @@ describe('Trigger 1: a merged PR with stale Retry-2 blocks, triage and question'
   })
 
   test('unmerged, the same cards still need action (only the question; the hard block and triage are superseded)', () => {
-    const m = mount({ cards: TRIGGER1, workstreams: { [T1]: { kind: 'feature', merged_prs: [] } }, unresolved: 1 })
+    const m = mount({ cards: TRIGGER1, workstreams: { [T1]: { mode: 'feature', merged_prs: [] } }, unresolved: 1 })
     const tree = expandDisclosures(m, m.render())
     expect(section(tree, T1).props['data-state']).toBe('attention')
     expect(unitHead(tree, 'pr:acme/api#152')).toEqual({ badge: 'Needs reply', tone: 'warn', git: ['pr', 'warn'] })
@@ -120,10 +120,10 @@ describe('Trigger 2: an inconclusive Behavior Check', () => {
     tree = openWs(m, T2)
     expect(unitHead(tree, 'pr:acme/api#155')).toEqual({ badge: 'Merged', tone: 'ok', git: ['merge', 'ok'] })
     fire(find(tree, byAttr('data-value', 'open')))
-    expect(find(m.render(), n => n.type === 'section' && n.props['data-tenant'] === T2)).toBeNull()
+    expect(find(m.render(), n => n.type === 'section' && n.props['data-workstream'] === T2)).toBeNull()
   })
 
-  test('merged via GET /cards merged_prs from another tenant\'s merge', () => {
+  test('merged via GET /cards merged_prs from another workstream\'s merge', () => {
     const m = mount({ cards: trigger2(T2, 155), workstreams: { [T2]: { merged_prs: [{ repo: 'acme/api', number: 155 }] } } })
     const tree = openWs(m, T2)
     expect(unitHead(tree, 'pr:acme/api#155')).toEqual({ badge: 'Merged', tone: 'ok', git: ['merge', 'ok'] })

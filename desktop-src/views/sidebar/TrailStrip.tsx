@@ -103,26 +103,26 @@ function trailBadFlag(bad: readonly TrailDecision[]) {
     : null
 }
 
-function openTrailButton(tenant: string | null | undefined) {
-  return <button type="button" data-action="open-trail" onClick={() => host.navigate(`${ROUTE_PATH}?tenant=${encodeURIComponent(tenant || '')}`)}>
+function openTrailButton(workstream: string | null | undefined) {
+  return <button type="button" data-action="open-trail" onClick={() => host.navigate(`${ROUTE_PATH}?workstream=${encodeURIComponent(workstream || '')}`)}>
     {'Open in Decision Trail ›'}
   </button>
 }
 
-function trailStripList(ds: readonly TrailDecision[], tenant: string | null | undefined, listId: string) {
+function trailStripList(ds: readonly TrailDecision[], workstream: string | null | undefined, listId: string) {
   const cap = 5
   return <ul key="list" className="fc-sb-trail-list" id={listId} aria-label="Decisions for this workstream, newest first">
     {[
         ...ds.slice(0, cap).map(d => <TrailItem key={d.id} d={d} />),
         <li key="more" className="fc-sb-trail-more">
           <span>{ds.length > cap ? `+${ds.length - cap} older` : 'Full ledger'}</span>
-          {openTrailButton(tenant)}
+          {openTrailButton(workstream)}
         </li>
       ]}
   </ul>
 }
 
-const trailListId = (tenant: string | null | undefined) => `fc-sb-trail-${domSafe(tenant || '__ungrouped')}`
+const trailListId = (workstream: string | null | undefined) => `fc-sb-trail-${domSafe(workstream || '__ungrouped')}`
 
 // A Retry row for the lazy strip: a failed first load, or a failed refresh over cached rows.
 function trailRetryRow(key: string, text: string, retry: () => unknown, id?: string) {
@@ -134,12 +134,12 @@ function trailRetryRow(key: string, text: string, retry: () => unknown, id?: str
 }
 
 // The lazy strip's open body before rows are listed: loading, error with Retry, or empty.
-function lazyTrailBody(trail: SidebarTrail, tenant: string | null | undefined, listId: string) {
+function lazyTrailBody(trail: SidebarTrail, workstream: string | null | undefined, listId: string) {
   if (trail.status === 'loading') return <p key="body" className="fc-sb-trail-none" id={listId} role="status" aria-busy="true">{'Loading decisions…'}</p>
   if (trail.status === 'error') return trailRetryRow('trail-error', 'Decisions unavailable', trail.retry, listId)
   return <div key="body" className="fc-sb-trail-more" id={listId}>
     <span>{'No decisions recorded'}</span>
-    {openTrailButton(tenant)}
+    {openTrailButton(workstream)}
   </div>
 }
 
@@ -148,35 +148,35 @@ const staleTrailNotice = (trail: SidebarTrail, open: boolean) => (open && trail.
 
 // Summary mode: a closed strip is a plain "Decisions" toggle that fetches nothing; opening it loads
 // the workstream's trail and shows loading, error + Retry, empty, or the populated strip.
-function LazyTrailStrip({ tenant, trail, open, onToggle }: { tenant: string | null | undefined; trail: SidebarTrail; open: boolean; onToggle: () => void }) {
-  const ds = trail.status === 'ready' ? trail.byTenant.get(tenant || '') || [] : []
+function LazyTrailStrip({ workstream, trail, open, onToggle }: { workstream: string | null | undefined; trail: SidebarTrail; open: boolean; onToggle: () => void }) {
+  const ds = trail.status === 'ready' ? trail.byWorkstream.get(workstream || '') || [] : []
   const notice = staleTrailNotice(trail, open)
-  if (open && ds.length) return populatedTrailStrip(ds, tenant, open, onToggle, notice)
-  const listId = trailListId(tenant)
-  return <div className="fc-sb-trail" data-tenant={tenant || ''}>
+  if (open && ds.length) return populatedTrailStrip(ds, workstream, open, onToggle, notice)
+  const listId = trailListId(workstream)
+  return <div className="fc-sb-trail" data-workstream={workstream || ''}>
     <button key="toggle" type="button" className="fc-sb-trail-toggle" data-action="toggle-trail" aria-expanded={ariaBool(open)} aria-controls={open ? listId : undefined} onClick={onToggle}>
       <Icon name="chev" className="fc-sb-chev" />
       <Icon name="trail" />
       <span>{'Decisions'}</span>
     </button>
-    {open ? [notice, lazyTrailBody(trail, tenant, listId)] : null}
+    {open ? [notice, lazyTrailBody(trail, workstream, listId)] : null}
   </div>
 }
 
-export function TrailStrip({ tenant, trail, open, onToggle, lazy = false }: { tenant: string | null | undefined; trail: SidebarTrail | null | undefined; open: boolean; onToggle: () => void; lazy?: boolean }) {
+export function TrailStrip({ workstream, trail, open, onToggle, lazy = false }: { workstream: string | null | undefined; trail: SidebarTrail | null | undefined; open: boolean; onToggle: () => void; lazy?: boolean }) {
   if (!trail) return null
-  if (lazy) return <LazyTrailStrip tenant={tenant} trail={trail} open={open} onToggle={onToggle} />
+  if (lazy) return <LazyTrailStrip workstream={workstream} trail={trail} open={open} onToggle={onToggle} />
   if (trail.status !== 'ready') return trailStripPlaceholder(trail)
-  const ds = trail.byTenant.get(tenant || '') || []
+  const ds = trail.byWorkstream.get(workstream || '') || []
   if (!ds.length) return null
-  return populatedTrailStrip(ds, tenant, open, onToggle)
+  return populatedTrailStrip(ds, workstream, open, onToggle)
 }
 
-function populatedTrailStrip(ds: readonly TrailDecision[], tenant: string | null | undefined, open: boolean, onToggle: () => void, notice: ReactNode = null) {
-  const listId = trailListId(tenant)
+function populatedTrailStrip(ds: readonly TrailDecision[], workstream: string | null | undefined, open: boolean, onToggle: () => void, notice: ReactNode = null) {
+  const listId = trailListId(workstream)
   const bad = ds.filter(d => resultTone(d.result) === 'bad' && !d.is_superseded)
   const phases = trailPhaseSummary(ds)
-  return <div className="fc-sb-trail" data-tenant={tenant || ''}>
+  return <div className="fc-sb-trail" data-workstream={workstream || ''}>
     <button key="toggle" type="button" className="fc-sb-trail-toggle" data-action="toggle-trail" aria-expanded={ariaBool(open)} aria-controls={listId} onClick={onToggle}>
       <Icon name="chev" className="fc-sb-chev" />
       <Icon name="trail" />
@@ -184,7 +184,7 @@ function populatedTrailStrip(ds: readonly TrailDecision[], tenant: string | null
       <span className="fc-sb-trail-phases">{phases}</span>
       {trailBadFlag(bad)}
     </button>
-    {open ? [notice, trailStripList(ds, tenant, listId)] : null}
+    {open ? [notice, trailStripList(ds, workstream, listId)] : null}
   </div>
 }
 

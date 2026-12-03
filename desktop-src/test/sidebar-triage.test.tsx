@@ -12,15 +12,15 @@ import { byAttr, byCls, env, find, findAll, fire, get, isCardNode, makeStorage, 
 
 type Raw = Record<string, unknown>
 const WS = 'acme-web-triage'
-const c = (id: string, status: string, extra: Raw = {}): Raw => ({ id, tenant: WS, phase: 'implement', status, title: `[implement] ${id}`, created_at: 100, ...extra })
+const c = (id: string, status: string, extra: Raw = {}): Raw => ({ id, workstream: WS, phase: 'implement', status, title: `[implement] ${id}`, created_at: 100, ...extra })
 const TRIAGE: Raw[] = [
   c('t_run', 'running'), c('t_ready', 'ready'), c('t_todo', 'todo'), c('t_rev', 'review'), c('t_sched', 'scheduled'), c('t_odd', 'archived'),
   c('t_ask', 'blocked', { block_kind: 'needs_input', block_reason: 'Pick a palette' }), c('t_blk', 'blocked', { block_kind: 'dependency' }), c('t_tri', 'triage'),
   c('t_ok', 'done'),
   c('t_rej', 'done', { phase: 'verify-diff', verdict: 'reject', created_at: 200 }),
   c('t_inc', 'done', { phase: 'verify-blackbox', verdict: 'inconclusive', created_at: 200 }),
-  c('t_rej_old', 'done', { tenant: 'acme-web-fixed', phase: 'verify-diff', verdict: 'reject', created_at: 100 }),
-  c('t_rej_fix', 'done', { tenant: 'acme-web-fixed', phase: 'verify-diff', verdict: 'pass', created_at: 300 }),
+  c('t_rej_old', 'done', { workstream: 'acme-web-fixed', phase: 'verify-diff', verdict: 'reject', created_at: 100 }),
+  c('t_rej_fix', 'done', { workstream: 'acme-web-fixed', phase: 'verify-diff', verdict: 'pass', created_at: 300 }),
 ]
 
 const ok = (data: unknown) => ({ data, isLoading: false, isError: false })
@@ -35,13 +35,13 @@ afterEach(() => {
 
 describe('status buckets are a strict partition', () => {
   const cards = TRIAGE as unknown as Card[]
-  const byTenant = new Map<string, LooseCard[]>()
-  for (const x of cards) byTenant.set(String(x.tenant), [...(byTenant.get(String(x.tenant)) ?? []), x as LooseCard])
-  const wsOf = (x: Card) => byTenant.get(String(x.tenant)) ?? []
+  const byWorkstream = new Map<string, LooseCard[]>()
+  for (const x of cards) byWorkstream.set(String(x.workstream), [...(byWorkstream.get(String(x.workstream)) ?? []), x as LooseCard])
+  const wsOf = (x: Card) => byWorkstream.get(String(x.workstream)) ?? []
   const ids = (xs: readonly Card[]) => xs.map(x => x.id)
 
   test('Active + Needs action + Done = All, card by card', () => {
-    const n = statusCounts(cards, byTenant)
+    const n = statusCounts(cards, byWorkstream)
     expect(n).toEqual({ all: 14, active: 6, attention: 5, done: 3 })
     expect(n.active + n.attention + n.done).toBe(n.all)
     const bucket = Object.fromEntries(cards.map(x => [x.id, statusBucket(x, wsOf(x))]))
@@ -52,8 +52,8 @@ describe('status buckets are a strict partition', () => {
   })
 
   test('each tile shows exactly its count and Done never shows an unresolved verify reject', () => {
-    const n = statusCounts(cards, byTenant)
-    const f = Object.fromEntries(['all', 'active', 'attention', 'done'].map(k => [k, ids(filterCards(cards, byTenant, k, 'all'))]))
+    const n = statusCounts(cards, byWorkstream)
+    const f = Object.fromEntries(['all', 'active', 'attention', 'done'].map(k => [k, ids(filterCards(cards, byWorkstream, k, 'all'))]))
     for (const k of ['active', 'attention', 'done'] as const) expect([k, f[k]?.length]).toEqual([k, n[k]])
     expect([...(f['active'] ?? []), ...(f['attention'] ?? []), ...(f['done'] ?? [])].sort()).toEqual([...(f['all'] ?? [])].sort())
     expect(f['done']).not.toContain('t_rej')
@@ -185,9 +185,9 @@ function tilesOf(tree: unknown) {
   }]))
 }
 const tile = (tree: unknown, v: string): Hit | null => find(tree, n => n.props['className'] === 'fc-sb-pill' && n.props['data-value'] === v)
-const sectionNode = (tree: unknown, tenant: string): HostNode | null => find(tree, n => n.type === 'section' && n.props['data-tenant'] === tenant)?.node ?? null
-function sectionState(tree: unknown, tenant: string) {
-  const s = sectionNode(tree, tenant)
+const sectionNode = (tree: unknown, workstream: string): HostNode | null => find(tree, n => n.type === 'section' && n.props['data-workstream'] === workstream)?.node ?? null
+function sectionState(tree: unknown, workstream: string) {
+  const s = sectionNode(tree, workstream)
   if (s === null) return null
   return {
     state: s.props['data-state'],
@@ -203,15 +203,15 @@ function sectionState(tree: unknown, tenant: string) {
 describe('Active tile with single-card workstreams', () => {
   for (const [label, status] of [['scheduled', 'scheduled'], ['unknown', 'mystery-status']] as const) {
     test(`a ${label}-status-only workstream stays active and open under Active, showing that card`, () => {
-      const tenant = `acme-web-${label}-only`
+      const workstream = `acme-web-${label}-only`
       const id = `t_${label}_only`
-      env.queryData = { cards: ok({ cards: [{ id, tenant, phase: 'implement', status, title: `[implement] ${label} only`, created_at: 100 }] }) }
+      env.queryData = { cards: ok({ cards: [{ id, workstream, phase: 'implement', status, title: `[implement] ${label} only`, created_at: 100 }] }) }
       const m = mountPane({ storage: SCOPE_ALL(), focused: 'sess_demo' })
       fire(tile(m.render(), 'open'))
       const tree = revealCard(m, m.render(), id)
       expect(tilesOf(tree)['open']).toEqual({ n: '1', pressed: 'true' })
       // A card counted by Active keeps its workstream active, and an Active workstream is open by default.
-      expect(sectionState(tree, tenant)).toMatchObject({ state: 'active', expanded: 'true', cards: [id] })
+      expect(sectionState(tree, workstream)).toMatchObject({ state: 'active', expanded: 'true', cards: [id] })
       expect(text(get(tree, n => n.type === 'article' && n.props['data-id'] === id))).toContain(`${label} only`)
     })
   }
@@ -221,11 +221,11 @@ describe('completed workstreams under All and Active', () => {
   const LIVE = 'acme-web-live'
   const SHIPPED = 'acme-web-shipped'
   const CARDS = [
-    { id: 't_live_run', tenant: LIVE, phase: 'implement', status: 'running', title: '[implement] live', created_at: 300 },
-    { id: 't_live_def', tenant: LIVE, phase: 'define', status: 'done', title: '[define] live', created_at: 200 },
-    { id: 't_ship_def', tenant: SHIPPED, phase: 'define', status: 'done', title: '[define] shipped', created_at: 100 },
-    { id: 't_ship_imp', tenant: SHIPPED, phase: 'implement', status: 'done', title: '[implement] shipped', created_at: 110 },
-    { id: 't_ship_vd', tenant: SHIPPED, phase: 'verify-diff', status: 'done', verdict: 'pass', parents: ['t_ship_imp'], title: '[verify] shipped', created_at: 120 },
+    { id: 't_live_run', workstream: LIVE, phase: 'implement', status: 'running', title: '[implement] live', created_at: 300 },
+    { id: 't_live_def', workstream: LIVE, phase: 'define', status: 'done', title: '[define] live', created_at: 200 },
+    { id: 't_ship_def', workstream: SHIPPED, phase: 'define', status: 'done', title: '[define] shipped', created_at: 100 },
+    { id: 't_ship_imp', workstream: SHIPPED, phase: 'implement', status: 'done', title: '[implement] shipped', created_at: 110 },
+    { id: 't_ship_vd', workstream: SHIPPED, phase: 'verify-diff', status: 'done', verdict: 'pass', parents: ['t_ship_imp'], title: '[verify] shipped', created_at: 120 },
   ]
 
   test('All keeps it collapsed until opened; Active hides it; All restores the opened one', () => {

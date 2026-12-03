@@ -31,15 +31,15 @@ const trimmed = (v: unknown) => (typeof v === 'string' ? v.trim() : '')
 
 // `Logging as human · <repository> / <workstream>`: the actor and target scope stay visible while the
 // optional context fields are collapsed.
-export function decisionAttribution(form: { repo?: unknown; tenant?: unknown }) {
-  const scope = [trimmed(form.repo), trimmed(form.tenant)].filter(Boolean).join(' / ')
+export function decisionAttribution(form: { repo?: unknown; workstream?: unknown }) {
+  const scope = [trimmed(form.repo), trimmed(form.workstream)].filter(Boolean).join(' / ')
   return `Logging as human · ${scope || 'no repository or workstream'}`
 }
 
 // A new decision starts with no phase so the user picks one; a correction keeps its target's phase
 // only when a human may log it.
-export function logDecisionDraft(target: TrailDecision | null, tenant: string | null | undefined): DecisionDraft {
-  const draft = decisionDraftFor(target, tenant)
+export function logDecisionDraft(target: TrailDecision | null, workstream: string | null | undefined): DecisionDraft {
+  const draft = decisionDraftFor(target, workstream)
   const keep = !!target && HUMAN_DECISION_PHASES.includes(normalizeWirePhase(target.phase))
   return { ...draft, phase: keep ? draft.phase : '' }
 }
@@ -66,7 +66,7 @@ export function formatDecisionCountMeta({ shown, routineHidden, supersededHidden
 
 /** `GET /trail` filters: trail.ts `trailPath` plus the `repo` and `phase` facets. */
 export interface TrailFilterQuery {
-  tenant?: string | null | undefined
+  workstream?: string | null | undefined
   repo?: string | null | undefined
   phase?: string | null | undefined
   limit?: number | undefined
@@ -80,15 +80,15 @@ const sendable = (v: string | null | undefined) => barrierStr(v) ?? ''
 const facetParam = (key: string, v: string | null | undefined) => (sendable(v) ? [`${key}=${encodeURIComponent(sendable(v))}`] : [])
 
 /** `trailPath` with `repo` and `phase` appended; without them (and for safe values) it is exactly `trailPath`'s. */
-export function trailFilterPath({ tenant, repo, phase, limit, signal, q }: TrailFilterQuery = {}) {
-  const base = trailPath({ tenant: sendable(tenant), limit, signal, q: sendable(q) })
+export function trailFilterPath({ workstream, repo, phase, limit, signal, q }: TrailFilterQuery = {}) {
+  const base = trailPath({ workstream: sendable(workstream), limit, signal, q: sendable(q) })
   return [base, ...facetParam('repo', repo), ...facetParam('phase', phase)].join('&')
 }
 
 /** Decision Trail view state that decides which `GET /trail` pages to load. */
 export interface TrailPlanInput {
   scoped?: string | null | undefined
-  tenant?: string | null | undefined
+  workstream?: string | null | undefined
   repo?: string | null | undefined
   phase?: string | null | undefined
   limit?: number | undefined
@@ -100,22 +100,22 @@ export interface TrailPlanInput {
 // preset, search, other workstream, repository or phase filter adds one server-filtered page.
 const orBlank = (v: string | null | undefined) => v || ''
 
-function planFilter({ scoped, tenant, repo, phase, q }: TrailPlanInput) {
-  return { tenant: orBlank(tenant) || orBlank(scoped), repo: orBlank(repo), phase: orBlank(phase), q: orBlank(q) }
+function planFilter({ scoped, workstream, repo, phase, q }: TrailPlanInput) {
+  return { workstream: orBlank(workstream) || orBlank(scoped), repo: orBlank(repo), phase: orBlank(phase), q: orBlank(q) }
 }
 
 export function trailQueryPlan(input: TrailPlanInput = {}) {
   const { scoped, limit = TRAIL_LIMIT } = input
   const signal = orBlank(input.preset) || 'all'
   const filter = planFilter(input)
-  const signalOn = signal !== 'all' || [filter.repo, filter.phase, filter.q].some(Boolean) || filter.tenant !== orBlank(scoped)
+  const signalOn = signal !== 'all' || [filter.repo, filter.phase, filter.q].some(Boolean) || filter.workstream !== orBlank(scoped)
   return {
-    basePath: trailPath({ tenant: scoped, limit }),
+    basePath: trailPath({ workstream: scoped, limit }),
     signalOn,
     signalPath: trailFilterPath({ ...filter, limit, signal }),
     // Only set filters join the key (`[preset, 'q', text]`), labelled so distinct tuples never collide.
     signalKey: [signal, ...Object.entries(filter).flatMap(([k, v]) => (v ? [k, v] : []))],
-    auditPath: scoped ? `/trail/audit?tenant=${encodeURIComponent(scoped)}` : '/trail/audit'
+    auditPath: scoped ? `/trail/audit?workstream=${encodeURIComponent(scoped)}` : '/trail/audit'
   }
 }
 
@@ -142,7 +142,7 @@ export interface InspectorRow {
 
 const INSPECTOR_META: ReadonlyArray<readonly [keyof TrailDecision, string]> = [
   ['id', 'Decision ID'], ['decision', 'Decision'], ['actor', 'Actor'], ['card_id', 'Card ID'],
-  ['repo_slug', 'Repository'], ['tenant', 'Workstream'], ['ts', 'Timestamp'], ['supersedes_id', 'Supersedes']
+  ['repo_slug', 'Repository'], ['workstream', 'Workstream'], ['ts', 'Timestamp'], ['supersedes_id', 'Supersedes']
 ]
 
 const isBlank = (v: unknown) => v == null || (typeof v === 'string' && !v.trim())

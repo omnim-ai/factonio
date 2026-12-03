@@ -41,7 +41,7 @@ export interface Card {
   title?: string | null
   status?: string | null
   phase?: string | null
-  tenant?: string | null
+  workstream?: string | null
   parents?: string[] | null
   model?: string | null
   provider?: string | null
@@ -70,7 +70,7 @@ export interface Card {
   arena_slot?: string | number | null
   arena_vendor?: string | null
   arena_target?: string | null
-  workstream_kind?: string | null
+  workstream_mode?: string | null
   /** Opt-in `factonio_summary` name (substantive cards only; Verify cards are always null). */
   display_title?: string | null
   attention_summary?: AttentionSummary | null
@@ -97,9 +97,9 @@ export interface WatchdogAlert extends AttentionText {
 /** Status counts returned beside the cards (`_empty_counts` + derived totals). */
 export type CardCounts = Dict<number>
 
-/** Per-tenant workstream mode (`workstream_modes_from_trail` + report probe). */
+/** Per-workstream mode (`workstream_modes_from_trail` + report probe). */
 export interface WorkstreamMeta {
-  kind?: string | null
+  mode?: string | null
   read_only?: boolean | null
   report_path?: string | null
   report_exists?: boolean | null
@@ -128,7 +128,7 @@ export interface WorkstreamMeta {
 /** Arena summary row (`list_arena_summaries`). */
 export interface ArenaSummary {
   arena_id?: string | null
-  tenant?: string | null
+  workstream?: string | null
   status?: string | null
   winner?: string | null
   candidates?: JsonValue[] | null
@@ -156,10 +156,10 @@ export interface CompactUnitSummary {
 
 /** One collapsed workstream of `GET /workstreams?session_id=<sid>` (no `cards[]`, no `report_path`). */
 export interface WorkstreamSummary {
-  tenant?: string | null
+  workstream?: string | null
   display_name?: string | null
   repo?: string | null
-  kind?: string | null
+  mode?: string | null
   read_only?: boolean | null
   report_exists?: boolean | null
   planned_units?: number | null
@@ -193,7 +193,7 @@ export interface WorkstreamsSummaryCounts {
   total_cards?: number | null
 }
 
-/** `GET /workstreams?session_id=<sid>`: the sidebar's lightweight tenant-first poll. */
+/** `GET /workstreams?session_id=<sid>`: the sidebar's lightweight workstream-first poll. */
 export interface WorkstreamsSummaryPayload {
   session_id?: string | null
   workstreams: WorkstreamSummary[]
@@ -234,7 +234,7 @@ export interface TrailPayload {
   decisions?: TrailDecision[] | null
   summary?: JsonObject | null
   filters?: JsonObject | null
-  /** Opt-in human-readable workstream names keyed by tenant. */
+  /** Opt-in human-readable workstream names keyed by workstream id. */
   workstream_names?: Dict<string> | null
 }
 
@@ -373,7 +373,7 @@ export interface MetricsHistoryPayload {
 // Workstream report, archive and publish
 // ---------------------------------------------------------------------------------------------
 
-/** `GET /workstreams/{tenant}/report`. */
+/** `GET /workstreams/{workstream}/report`. */
 export interface ReportPayload {
   exists?: boolean | null
   content?: string | null
@@ -519,7 +519,7 @@ export interface DecisionDraft {
   why: string
   result: string
   repo: string
-  tenant: string
+  workstream: string
   card_id: string
   evidence: string
   confirm: boolean
@@ -528,7 +528,7 @@ export interface DecisionDraft {
 /** A decision form as submitted (values are untrusted until validated). */
 export type LooseDecisionDraft = { readonly [K in keyof DecisionDraft]?: unknown }
 
-/** `validateDecisionDraft`: one message per invalid field (decision, why, phase, tenant, evidence). */
+/** `validateDecisionDraft`: one message per invalid field (decision, why, phase, workstream, evidence). */
 export type DecisionDraftErrors = Partial<Record<keyof DecisionDraft, string>>
 
 /** `POST /trail/decisions` body (`actor` is never sent). */
@@ -549,7 +549,7 @@ export interface HumanDecisionBody {
 /** Client-side Decision History filters. */
 export interface TrailFilters {
   repo?: string | null | undefined
-  tenant?: string | null | undefined
+  workstream?: string | null | undefined
   phase?: string | null | undefined
   showSup?: boolean | null | undefined
   preset?: string | null | undefined
@@ -570,7 +570,7 @@ export type MarkdownBlock =
   | { type: 'table'; head: string[]; rows: string[][] }
   | { type: 'rule' }
 
-/** `GET /workstreams/{tenant}/report` view model. */
+/** `GET /workstreams/{workstream}/report` view model. */
 export type ReportView =
   | { exists: false }
   | { exists: true; content: string; truncated: boolean; redacted: boolean; sizeBytes: number; shownBytes: number; updated: string | null }
@@ -627,7 +627,7 @@ export interface PublishRequestBody {
   confirmed: true
   body?: string
   base_branch?: string
-  tenant?: string
+  workstream?: string
   card_id?: string
 }
 
@@ -727,7 +727,7 @@ export interface PublishPrRequest {
   confirmed: true
   body?: string
   base_branch?: string
-  tenant?: string
+  workstream?: string
   card_id?: string
 }
 
@@ -975,7 +975,7 @@ export interface WorkstreamUnits {
 
 /** One visible workstream (`groupWorkstreams`). */
 export interface WorkstreamGroup {
-  tenant: string
+  workstream: string
   wsCards: Card[]
   visible: Card[]
   state: string
@@ -1044,9 +1044,9 @@ export interface PanelReadiness {
   text: string
 }
 
-/** `workstreamMode`: kind, read-only flag and investigation report of one workstream. */
+/** `workstreamMode`: mode, read-only flag and investigation report of one workstream. */
 export interface WorkstreamMode {
-  kind: string | null
+  mode: string | null
   readOnly: boolean
   reportName: string | null
   reportExists: boolean
@@ -1074,7 +1074,7 @@ export interface ArenaJudge {
 /** One arena of a workstream (`computeWorkstreamArenas`). */
 export interface WorkstreamArena {
   arena_id: string
-  tenant: string
+  workstream: string
   title: string | null
   target: string | null
   status: string | null

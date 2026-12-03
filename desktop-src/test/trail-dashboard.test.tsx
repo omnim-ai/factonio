@@ -2,7 +2,7 @@
 // signal presets / search / grouped phase filter, rows, importance and evidence pills, the evidence
 // inspector and supersession chain, filters and no-match, Build vocabulary, jump-to-correction, the
 // audit attention banner, routine folding, the Log Human Decision modal, empty / error states and the
-// `?tenant=` deep link. Ported from the Python TestDesktopPlugin `test_trail_dashboard_*` suite.
+// `?workstream=` deep link. Ported from the Python TestDesktopPlugin `test_trail_dashboard_*` suite.
 import { afterAll, afterEach, beforeAll, describe, expect, test } from 'bun:test'
 import type { QueryKey, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { FakeQueryClient, Hit, HostNode, QueryResult, RestCall, RestHandler } from './harness'
@@ -14,19 +14,19 @@ type Rec = Record<string, unknown>
 
 const W2 = 'omnim-ai-factonio-wave-2-watchdog-liveness'
 const ACME_T = 'acme-api-i42'
-const dec = (o: Rec): Rec => ({ tenant: W2, repo_slug: 'omnim-ai-factonio', supersedes_id: null, superseded_by: [], is_superseded: false, evidence: {}, ...o })
+const dec = (o: Rec): Rec => ({ workstream: W2, repo_slug: 'omnim-ai-factonio', supersedes_id: null, superseded_by: [], is_superseded: false, evidence: {}, ...o })
 const TRAIL: Rec[] = [
   dec({ id: 'd_f012c8a47b99', ts: '2026-11-25T16:40:00.000000Z', phase: 'merge', card_id: 't_bcf5502a', actor: 'orchestrator', decision: 'pr_merged', why: 'Squash-merged PR #12 after GraphQL readback confirmed all four gate tiers green.', evidence: { pr_number: 12, head_sha: '5d178304', tests_passed: 114 }, result: 'merged' }),
   dec({ id: 'd_7e30f91b5c04', ts: '2026-11-25T16:25:00.000000Z', phase: 'escape', card_id: 't_1658b10a', actor: 'orchestrator', decision: 'escape_gap_opened', why: 'A liveness bug from #9 reached main despite a passing verify.', evidence: { escaped_from: 'omnim-ai/factonio#9', card_id: 't_1658b10a' }, result: 'recorded' }),
   dec({ id: 'd_c4f08e2a91b7', ts: '2026-11-25T16:12:00.000000Z', phase: 'verify', card_id: 't_bcf5502a', actor: 'orchestrator', decision: 'verify_carryover', why: 'Reused the prior verify-diff pass after git patch-id matched the unchanged hunks.', evidence: { pr_number: 12, head_sha: '5d178304', patch_id: '91e4f0a2c7b1', tests_passed: 114, tests_failed: 0 }, result: 'pass', supersedes_id: 'd_9a1e4c0b2f31' }),
   dec({ id: 'd_2d67a4e8f012', ts: '2026-11-25T15:58:00.000000Z', phase: 'watchdog', card_id: 't_caf57a3b', actor: 'watchdog', decision: 'stall_detected', why: 'Worker 48219 is alive but has made no side effect for 27 minutes.', evidence: { card_id: 't_caf57a3b', worker_pid: 48219, side_effect_age_s: 1620 }, result: 'stalled' }),
   dec({ id: 'd_9a1e4c0b2f31', ts: '2026-11-25T15:41:00.000000Z', phase: 'verify', card_id: 't_bcf5502a', actor: 'orchestrator', decision: 'pr_gate_wait', why: 'Held the PR gate: e2e-linux failed once on a known-flaky timeout.', evidence: { pr_number: 12, head_sha: '5d178304', failing_check: 'e2e-linux', nested: { a: 1 } }, result: 'inconclusive', superseded_by: ['d_c4f08e2a91b7'], is_superseded: true }),
-  dec({ id: 'd_11aa82b90c3e', ts: '2026-11-25T15:02:00.000000Z', tenant: ACME_T, repo_slug: 'acme-api', phase: 'implement', card_id: 't_77d0e3a1', actor: 'worker', decision: 'spawn_implement', why: 'Spawned the implement worker for issue #42.', evidence: { card_id: 't_77d0e3a1', pr_number: 7 }, result: 'spawned' }),
+  dec({ id: 'd_11aa82b90c3e', ts: '2026-11-25T15:02:00.000000Z', workstream: ACME_T, repo_slug: 'acme-api', phase: 'implement', card_id: 't_77d0e3a1', actor: 'worker', decision: 'spawn_implement', why: 'Spawned the implement worker for issue #42.', evidence: { card_id: 't_77d0e3a1', pr_number: 7 }, result: 'spawned' }),
   dec({ id: 'd_6f19b3d28e45', ts: '2026-11-25T14:38:00.000000Z', phase: 'design', card_id: 't_8bee4979', actor: 'human', decision: 'design_approved', why: 'Approved the Decision Trail UI.', evidence: { card_id: 't_8bee4979', design_provider: 'claude-design' }, result: 'approved' }),
   dec({ id: 'd_4b81e2c0a119', ts: '2026-11-25T14:05:00.123456Z', phase: 'define', card_id: 't_5a2c91e0', actor: 'worker', decision: 'attack_the_premise_pivot', why: 'Pivoted to a dedicated append-only trail.db.', evidence: { card_id: 't_5a2c91e0', rejected: 'kanban.db table' }, result: 'pivot' }),
 ]
-const TRAIL_SUMMARY = { total: 8, active: 7, superseded: 1, by_phase: {}, by_actor: {}, by_tenant: { [W2]: 7, [ACME_T]: 1 }, latest_ts: TRAIL[0]?.['ts'] }
-const TRAIL_DATA = { decisions: TRAIL, summary: TRAIL_SUMMARY, filters: { tenant: null, repo: null, phase: null, card_id: null, limit: 200 } }
+const TRAIL_SUMMARY = { total: 8, active: 7, superseded: 1, by_phase: {}, by_actor: {}, by_workstream: { [W2]: 7, [ACME_T]: 1 }, latest_ts: TRAIL[0]?.['ts'] }
+const TRAIL_DATA = { decisions: TRAIL, summary: TRAIL_SUMMARY, filters: { workstream: null, repo: null, phase: null, card_id: null, limit: 200 } }
 const REPO_DEFAULTS = { merge_policy: 'auto', publish_policy: 'ask', max_retries: 3, design_provider: 'hermes', design_approval: 'ask' }
 const repo = (slug: string, full: string, o: Rec): Rec => ({
   slug, repo: full, url: `https://github.com/${full}`, path: `/home/tozes/dev/${slug}`, max_retries: 3, design_provider: null, design_approval: null,
@@ -525,7 +525,7 @@ describe('Decision Trail populated rows, importance and evidence', () => {
     expect(row(tree, 'd_c4f08e2a91b7').pills.map(p => p.text)).toEqual(['PR #12', '5d17830', 'patch-id 91e4f0a', '+2 more'])
     for (const r of rows(tree)) {
       expect([r.id, r.pills.filter(p => !['more', 'audit', 'superseded-by'].includes(String(p.ev))).length <= 3]).toEqual([r.id, true])
-      expect(r.pills.map(p => p.ev)).not.toContain('tenant')
+      expect(r.pills.map(p => p.ev)).not.toContain('workstream')
     }
   })
 
@@ -628,7 +628,7 @@ describe('Decision Trail filters and no-match', () => {
     expect([sel['repo']?.value, sel['repo']?.set]).toEqual(['acme-api', 'true'])
     // Counts respect the repo filter.
     expect(sel['phase']?.options[0]).toEqual(['', 'All phases (1)'])
-    expect(rows(tree)[0]?.pills.filter(p => p.ev === 'tenant').map(p => p.text)).toEqual(['ws i42'])
+    expect(rows(tree)[0]?.pills.filter(p => p.ev === 'workstream').map(p => p.text)).toEqual(['ws i42'])
     expect(live(tree)).toBe('1 decision shown.')
     select(tree, 'phase', 'merge')
     tree = m.render()
@@ -642,7 +642,7 @@ describe('Decision Trail filters and no-match', () => {
     fire(find(get(section(tree), n => n.props['className'] === 'fc-trail-state'), byAttr('data-action', 'clear')))
     tree = m.render()
     expect([rows(tree).length, preset(tree), bar(tree).selects['repo']?.value, live(tree)]).toEqual([7, 'all', '', 'Filters cleared.'])
-    select(tree, 'tenant', W2)
+    select(tree, 'workstream', W2)
     tree = m.render()
     expect(rows(tree).length).toBe(6)
     expect(rowIds(tree)).not.toContain('d_11aa82b90c3e')
@@ -670,7 +670,7 @@ describe('Build vocabulary reads historical implement rows under the canonical b
     expect(phase.options.map(o => String(o[1]).split(' (')[0])).not.toContain('implement')
     const pill = get(rowHit(tree, 'd_11aa82b90c3e').node, hasCls('fc-dh-phase'))
     expect({ text: normText(pill), title: pill.props['title'], phase: pill.props['data-phase'] }).toEqual({ text: 'build', title: 'build', phase: 'implement' })
-    select(tree, 'tenant', W2)
+    select(tree, 'workstream', W2)
     expect(box(m.render())?.chips).toEqual(['workstream wave-2-watchdog-liveness', 'phase build'])
   })
 
@@ -798,7 +798,7 @@ describe('Decision Trail routine folding', () => {
   ]
 
   test('Key hides routine ticks; All folds consecutive pr_gate runs; a fold expands into routine rows', () => {
-    setTrail(routeTrail({ decisions: ROUTINE, summary: { total: ROUTINE.length, active: ROUTINE.length, superseded: 0, by_tenant: { [W2]: ROUTINE.length } } }, AUDIT_CLEAN))
+    setTrail(routeTrail({ decisions: ROUTINE, summary: { total: ROUTINE.length, active: ROUTINE.length, superseded: 0, by_workstream: { [W2]: ROUTINE.length } } }, AUDIT_CLEAN))
     const m = mountDash()
     let tree = m.render()
     // Failing routine codes stay visible.
@@ -881,7 +881,7 @@ function readModal(tree: unknown) {
     decisionHint: decisionHint(md),
     attribution: opt(find(md, n => n.props['data-field'] === 'attribution'), normText),
     confirmTone: opt(find(md, hasCls('fc-confirm')), c => prop(c, 'data-tone')),
-    selects: { repo: selectValues(md, 'repo'), tenant: selectValues(md, 'tenant') },
+    selects: { repo: selectValues(md, 'repo'), workstream: selectValues(md, 'workstream') },
     note: opt(find(md, hasCls('fc-m-f')), normText),
     text: normText(md),
   }
@@ -931,13 +931,13 @@ describe('Log Human Decision modal', () => {
     let tree = t0
     const o = readModal(tree)
     expect([o.id, o.role, o.modal, o.labelledBy, o.title]).toEqual(['fc-hd', 'dialog', 'true', 'fc-hd-t', 'Log decision'])
-    expect(Object.keys(o.fields)).toEqual(['phase', 'decision', 'why', 'result', 'card_id', 'repo', 'tenant', 'evidence'])
+    expect(Object.keys(o.fields)).toEqual(['phase', 'decision', 'why', 'result', 'card_id', 'repo', 'workstream', 'evidence'])
     // Phase starts empty: an explicit choice is required.
     expect(o.fields['phase']?.value).toBe('')
     expect(o.text).toContain('Retro')
     expect(o.confirm).toBe(false)
     expect(o.go).toEqual({ text: 'Log decision', disabled: true, action: 'append-decision' })
-    expect(o.disc).toEqual({ open: false, summary: 'Context & evidence (optional)', expanded: 'false', fields: ['result', 'card_id', 'repo', 'tenant', 'evidence'] })
+    expect(o.disc).toEqual({ open: false, summary: 'Context & evidence (optional)', expanded: 'false', fields: ['result', 'card_id', 'repo', 'workstream', 'evidence'] })
     // Human-readable presets mapped to canonical codes; the free-text code input appears only for Custom code….
     expect(o.datalist).toBeNull()
     expect(o.decisionList).toBeNull()
@@ -945,7 +945,7 @@ describe('Log Human Decision modal', () => {
     // The default confirmation surface is neutral, never a success tint.
     expect(o.confirmTone).toBeNull()
     expect(o.attribution).toBe('Logging as human · no repository or workstream')
-    expect(o.selects).toEqual({ repo: ['', 'acme-api', 'omnim-ai-factonio'], tenant: ['', 'acme-api-i42', 'omnim-ai-factonio-wave-2-watchdog-liveness'] })
+    expect(o.selects).toEqual({ repo: ['', 'acme-api', 'omnim-ai-factonio'], workstream: ['', 'acme-api-i42', 'omnim-ai-factonio-wave-2-watchdog-liveness'] })
     expect(o.text).toContain('I confirm this decision is attributed to me in the Decision Trail (append-only; can be superseded later).')
     for (const jargon of ['trail.db', 'trail --audit', 'actor: human', 'immutable']) expect(o.text).not.toContain(jargon)
     expect(o.note).toBe('Cancel Log decision')
@@ -1113,7 +1113,7 @@ describe('Log Human Decision modal', () => {
 
 describe('Decision Trail empty and error states', () => {
   test('an empty ledger shows the CLI hint and still allows logging a human decision', () => {
-    setTrail(routeTrail({ decisions: [], summary: { total: 0, active: 0, superseded: 0, by_tenant: {} }, filters: {} }, AUDIT_CLEAN))
+    setTrail(routeTrail({ decisions: [], summary: { total: 0, active: 0, superseded: 0, by_workstream: {} }, filters: {} }, AUDIT_CLEAN))
     const tree = mountDash().render()
     expect(state(tree)).toBe('empty')
     expect(inSec(tree, hasCls('fc-dh-bar'))).toBeNull()
@@ -1149,25 +1149,53 @@ describe('Decision Trail empty and error states', () => {
 })
 
 describe('Decision Trail deep link', () => {
-  test('/factonio?tenant=… scopes the fetch, the audit and the filter; clearing it restores the polled base page', async () => {
-    const scoped = { ...TRAIL_DATA, decisions: TRAIL.filter(d => d['tenant'] === ACME_T), summary: { total: 1, active: 1, superseded: 0, by_tenant: { [ACME_T]: 1 } }, filters: { tenant: ACME_T } }
+  test('/factonio?workstream=… scopes the fetch, the audit and the filter; clearing it restores the polled base page', async () => {
+    const scoped = { ...TRAIL_DATA, decisions: TRAIL.filter(d => d['workstream'] === ACME_T), summary: { total: 1, active: 1, superseded: 0, by_workstream: { [ACME_T]: 1 } }, filters: { workstream: ACME_T } }
     setTrail(opts => {
       if (isAudit(opts.queryKey)) return ok(AUDIT_CLEAN)
-      return ok(opts.queryKey.includes('tenant') ? scoped : TRAIL_DATA)
+      return ok(opts.queryKey.includes('workstream') ? scoped : TRAIL_DATA)
     })
-    const m = mountDash(`#/factonio?tenant=${encodeURIComponent(ACME_T)}`)
+    const m = mountDash(`#/factonio?workstream=${encodeURIComponent(ACME_T)}`)
     let tree = m.render()
-    expect(baseQuery()?.key).toEqual(['factonio', 'trail', 200, 'tenant', 'acme-api-i42'])
+    expect(baseQuery()?.key).toEqual(['factonio', 'trail', 200, 'workstream', 'acme-api-i42'])
     m.rests.length = 0
     await runQuery(baseQuery())
     await runQuery(trailLog.filter(q => isAudit(q.key)).at(-1) ?? null)
-    expect(m.rests.map(r => r.path)).toEqual(['/trail?tenant=acme-api-i42&limit=200', '/trail/audit?tenant=acme-api-i42'])
-    expect(bar(tree).selects['tenant']?.value).toBe('acme-api-i42')
+    expect(m.rests.map(r => r.path)).toEqual(['/trail?workstream=acme-api-i42&limit=200', '/trail/audit?workstream=acme-api-i42'])
+    expect(bar(tree).selects['workstream']?.value).toBe('acme-api-i42')
     expect(rowIds(tree)).toEqual(['d_11aa82b90c3e'])
     expect(m.scrollLog[0]?.[0]).toBe('fc-trail-h')
     m.hash = DECISIONS_HASH
-    select(tree, 'tenant', '')
+    select(tree, 'workstream', '')
     tree = m.render()
     expect({ query: keyAndInterval(baseQuery()), rows: rows(tree).length }).toEqual({ query: { key: ['factonio', 'trail', 200], interval: 30000 }, rows: 7 })
+  })
+  test('a historical ?tenant= deep link and tenant-era rows still scope, but every request sends ?workstream=', async () => {
+    const legacy = { ...TRAIL_DATA, decisions: TRAIL.filter(d => d['workstream'] === ACME_T).map(({ workstream, ...d }) => ({ ...d, tenant: workstream })), summary: { total: 1, by_tenant: { [ACME_T]: 1 } } }
+    setTrail(opts => ok(isAudit(opts.queryKey) ? AUDIT_CLEAN : legacy))
+    const m = mountDash(`#/factonio?tenant=${encodeURIComponent(ACME_T)}`)
+    const tree = m.render()
+    m.rests.length = 0
+    await runQuery(baseQuery())
+    await runQuery(trailLog.filter(q => isAudit(q.key)).at(-1) ?? null)
+    expect(m.rests.map(r => r.path)).toEqual(['/trail?workstream=acme-api-i42&limit=200', '/trail/audit?workstream=acme-api-i42'])
+    expect([bar(tree).selects['workstream']?.value, rowIds(tree)]).toEqual(['acme-api-i42', ['d_11aa82b90c3e']])
+  })
+  test('leaving a scoped route (blank ?workstream= beside ?tenant=, or none) drops the old scope; an unscoped mount keeps manual filters', () => {
+    setTrail(opts => ok(isAudit(opts.queryKey) ? AUDIT_CLEAN : TRAIL_DATA))
+    const ALPHA = encodeURIComponent(ACME_T)
+    for (const next of [`#/factonio?tab=decisions&workstream=&tenant=${W2}`, DECISIONS_HASH]) {
+      const m = mountDash(`#/factonio?tab=decisions&workstream=${ALPHA}&tenant=${W2}`)
+      expect(bar(m.render()).selects['workstream']?.value).toBe(ACME_T)
+      expect(baseQuery()?.key).toEqual(['factonio', 'trail', 200, 'workstream', ACME_T])
+      m.hash = next
+      m.render()
+      const tree = m.render()
+      expect([bar(tree).selects['workstream']?.value, baseQuery()?.key]).toEqual(['', ['factonio', 'trail', 200]])
+    }
+    const m = mountDash()
+    select(m.render(), 'workstream', ACME_T)
+    m.render()
+    expect(bar(m.render()).selects['workstream']?.value).toBe(ACME_T)
   })
 })

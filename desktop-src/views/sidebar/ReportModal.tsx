@@ -86,13 +86,13 @@ function ReportCopyButton({ ctx, text }: { ctx: PluginContext; text: string | nu
   </button>
 }
 
-export function ReportModal({ ctx, tenant, label, onClose }: { ctx: PluginContext; tenant: string; label: string; onClose: () => void }) {
+export function ReportModal({ ctx, workstream, label, onClose }: { ctx: PluginContext; workstream: string; label: string; onClose: () => void }) {
   const queryClient = useQueryClient()
   const closeRef = useRef<HTMLButtonElement>(null)
-  const key = ['factonio', 'report', tenant]
+  const key = ['factonio', 'report', workstream]
   const q = useQuery({
     queryKey: key,
-    queryFn: () => ctx.rest<ReportPayload>(`/workstreams/${encodeURIComponent(tenant)}/report`),
+    queryFn: () => ctx.rest<ReportPayload>(`/workstreams/${encodeURIComponent(workstream)}/report`),
     staleTime: 60000,
     retry: false
   })

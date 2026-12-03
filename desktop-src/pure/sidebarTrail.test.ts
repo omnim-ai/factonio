@@ -33,7 +33,7 @@ describe('governingTrailFromMeta', () => {
   test('absent key (older backend) vs explicit null (unknown) vs an array of valid rows', () => {
     expect(governingTrailFromMeta(null)).toEqual({ present: false, rows: null })
     expect(governingTrailFromMeta(undefined)).toEqual({ present: false, rows: null })
-    expect(governingTrailFromMeta({ kind: 'feature' })).toEqual({ present: false, rows: null })
+    expect(governingTrailFromMeta({ mode: 'feature' })).toEqual({ present: false, rows: null })
     expect(governingTrailFromMeta({ governing_trail: null })).toEqual({ present: true, rows: null })
     expect(governingTrailFromMeta({ governing_trail: 'x' } as unknown as WorkstreamMeta)).toEqual({ present: true, rows: null })
     expect(governingTrailFromMeta({ governing_trail: undefined } as unknown as WorkstreamMeta)).toEqual({ present: true, rows: null })
@@ -55,25 +55,25 @@ describe('shouldPollLegacySidebarTrail', () => {
 describe('workstreamTrailView', () => {
   test('no rows: loading, or error when failed', () => {
     for (const rows of [null, undefined]) {
-      expect(workstreamTrailView(rows, false, 'w')).toEqual({ status: 'loading', byTenant: new Map(), byCard: new Map() })
-      expect(workstreamTrailView(rows, true, 'w')).toEqual({ status: 'error', byTenant: new Map(), byCard: new Map() })
+      expect(workstreamTrailView(rows, false, 'w')).toEqual({ status: 'loading', byWorkstream: new Map(), byCard: new Map() })
+      expect(workstreamTrailView(rows, true, 'w')).toEqual({ status: 'error', byWorkstream: new Map(), byCard: new Map() })
     }
   })
   test('rows index by canonical workstream, then legacy tenant, then the scoped workstream; cards by id', () => {
     const rows = [row('1', { workstream: 'w', tenant: 'old', card_id: 'c1' }), row('2', { tenant: 'w' }), row('3', { card_id: '  ' }), row('4', { workstream: ' ', tenant: ' ', card_id: 'c1' }), row('5', { workstream: 'x' })]
     const view = workstreamTrailView(rows, true, 'w')
     expect(view.status === 'ready' && view.stale).toBe(true)
-    expect([...view.byTenant].map(([k, ds]) => [k, ds.map(d => d.id)])).toEqual([['w', ['1', '2', '3', '4']], ['x', ['5']]])
+    expect([...view.byWorkstream].map(([k, ds]) => [k, ds.map(d => d.id)])).toEqual([['w', ['1', '2', '3', '4']], ['x', ['5']]])
     expect([...view.byCard].map(([k, ds]) => [k, ds.map(d => d.id)])).toEqual([['c1', ['1', '4']]])
-    expect(workstreamTrailView([], false, 'w')).toEqual({ status: 'ready', stale: false, byTenant: new Map(), byCard: new Map() })
+    expect(workstreamTrailView([], false, 'w')).toEqual({ status: 'ready', stale: false, byWorkstream: new Map(), byCard: new Map() })
   })
   test('every row lands in exactly one workstream bucket, keeping order', () => {
     const arb = fc.array(fc.record({ id: named, workstream: fc.option(fc.constantFrom('a', 'b', ''), { nil: null }), tenant: fc.option(fc.constantFrom('a', 'c', ''), { nil: null }) }), { maxLength: 20 })
     fc.assert(fc.property(arb, rows => {
       const view = workstreamTrailView(rows, false, 'w')
-      const flat = [...view.byTenant.values()].flat()
+      const flat = [...view.byWorkstream.values()].flat()
       expect(flat.length).toBe(rows.length)
-      for (const d of rows) expect(view.byTenant.get(d.workstream || d.tenant || 'w')).toContain(d)
+      for (const d of rows) expect(view.byWorkstream.get(d.workstream || d.tenant || 'w')).toContain(d)
     }), FC)
   })
 })

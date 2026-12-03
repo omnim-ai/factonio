@@ -667,7 +667,7 @@ export function metricsHistory(path = '') {
   const all = SRC.map((source, i) => ({
     id: `ms_${(0x3f71b0c2a000 + i).toString(16)}`,
     ts: new Date(Date.now() - (13 - i) * 2 * 86400000 - 3600000).toISOString().replace('Z', '+00:00'),
-    source, range_key: 'all', repo_slug: 'omnim-ai-factonio', tenant: null,
+    source, range_key: 'all', repo_slug: 'omnim-ai-factonio', workstream: null,
     workstreams_total: WS[i], cards_done: DONE[i], cards_total: DONE[i] + 3,
     code_pass_rate: DIFF[i], behavior_pass_rate: BB[i], escape_rate: ESC[i],
     first_pass_rate: Math.min(0.95, 0.6 + i * 0.02), panels_total: Math.floor(i / 3), panels_disagreements: i > 9 ? 1 : 0,
@@ -677,7 +677,7 @@ export function metricsHistory(path = '') {
   return {
     snapshots,
     summary: { total: snapshots.length, snapshot_count: snapshots.length, first_ts: snapshots[0]?.ts ?? null, latest_ts: snapshots[snapshots.length - 1]?.ts ?? null, by_source: by, latest: snapshots[snapshots.length - 1] ?? null },
-    filters: { tenant: null, repo: null, source: null, since, limit: Number(params.get('limit') || 100) },
+    filters: { workstream: null, repo: null, source: null, since, limit: Number(params.get('limit') || 100) },
   };
 }
 
@@ -856,7 +856,7 @@ export function initialReposState() {
 // see trail.trail_payload). Timestamps are relative to "now" so the "ago" labels stay realistic.
 export const trailIso = minutesAgo => new Date(Date.now() - minutesAgo * 60000).toISOString().replace('Z', '000Z');
 export const trailDecision = o => ({
-  tenant: '', repo_slug: '', phase: '', card_id: '', actor: 'orchestrator', why: '', evidence: {}, result: '',
+  workstream: '', repo_slug: '', phase: '', card_id: '', actor: 'orchestrator', why: '', evidence: {}, result: '',
   supersedes_id: null, superseded_by: [], is_superseded: false, ...o,
 });
 
@@ -871,7 +871,7 @@ export function trailAudit(list, findings) {
   return { ok: true, clean: findings.length === 0, inspected: list.length, active_inspected: list.length, counts: findings.reduce((a, f) => ({ ...a, [f.kind]: (a[f.kind] || 0) + 1 }), {}), findings, filters: {} };
 }
 
-// Fill superseded_by / is_superseded from supersedes_id, sort newest first, apply ?tenant=/&repo=/&phase=/&signal=/&q=.
+// Fill superseded_by / is_superseded from supersedes_id, sort newest first, apply ?workstream=/&repo=/&phase=/&signal=/&q=.
 export function trailPayload(list, path = '', audit = null) {
   const params = new URLSearchParams(String(path).split('?')[1] || '');
   if (String(path).startsWith('/trail/audit')) return audit || trailAudit(list, []);
@@ -887,7 +887,7 @@ export function trailPayload(list, path = '', audit = null) {
     if (!row) return Promise.reject(new Error(`404: {"detail":"Decision '${id}' not found."}`));
     return { decision: row };
   }
-  for (const [k, field] of [['tenant', 'tenant'], ['repo', 'repo_slug'], ['phase', 'phase'], ['card_id', 'card_id']]) {
+  for (const [k, field] of [['workstream', 'workstream'], ['repo', 'repo_slug'], ['phase', 'phase'], ['card_id', 'card_id']]) {
     const v = params.get(k);
     if (v) rows = rows.filter(d => d[field] === v);
   }
@@ -896,15 +896,15 @@ export function trailPayload(list, path = '', audit = null) {
   if (signal === 'key') rows = rows.filter(d => !isRoutineRow(d));
   if (signal === 'attention') rows = rows.filter(d => !d.is_superseded && (flagged.has(d.id) || (!isRoutineRow(d) && (d.phase === 'escape' || d.phase === 'watchdog' || ATTN_RESULTS.has(d.result)))));
   const q = (params.get('q') || '').toLowerCase();
-  if (q) rows = rows.filter(d => [d.decision, d.why, d.result, d.card_id, d.tenant, TRAIL_WORKSTREAM_NAMES[d.tenant], d.repo_slug, JSON.stringify(d.evidence)].some(v => String(v || '').toLowerCase().includes(q)));
+  if (q) rows = rows.filter(d => [d.decision, d.why, d.result, d.card_id, d.workstream, TRAIL_WORKSTREAM_NAMES[d.workstream], d.repo_slug, JSON.stringify(d.evidence)].some(v => String(v || '').toLowerCase().includes(q)));
   const count = key => rows.reduce((acc, d) => ({ ...acc, [d[key] || 'unknown']: (acc[d[key] || 'unknown'] || 0) + 1 }), {});
   const superseded = rows.filter(d => d.is_superseded).length;
   return {
     // Opt-in factonio_summary human-readable workstream names (GET /trail `workstream_names`).
     workstream_names: TRAIL_WORKSTREAM_NAMES,
     decisions: rows.slice(0, Number(params.get('limit') || 100)),
-    summary: { total: rows.length, active: rows.length - superseded, superseded, by_phase: count('phase'), by_actor: count('actor'), by_tenant: count('tenant'), latest_ts: rows[0]?.ts || null },
-    filters: { tenant: params.get('tenant'), repo: params.get('repo'), phase: params.get('phase'), card_id: params.get('card_id'), limit: Number(params.get('limit') || 100) },
+    summary: { total: rows.length, active: rows.length - superseded, superseded, by_phase: count('phase'), by_actor: count('actor'), by_workstream: count('workstream'), latest_ts: rows[0]?.ts || null },
+    filters: { workstream: params.get('workstream'), repo: params.get('repo'), phase: params.get('phase'), card_id: params.get('card_id'), limit: Number(params.get('limit') || 100) },
   };
 }
 
@@ -918,28 +918,28 @@ const d = trailDecision;
 const W5 = 'omnim-ai-factonio-wave-5-desktop-ui';
 const AC = (pr, sha, harness, formal, ci, policy, extra = {}) => ({ pr_number: pr, head_sha: sha, target_mode: 'pr', mechanical_checks: { status: harness }, formal_spec: { status: formal }, ci_gate: { status: ci, policy }, ...extra });
 export const DASHBOARD_TRAIL = [
-  d({ id: 'd_ac0e7a1c2b01', ts: trailIso(2), tenant: W5, repo_slug: 'omnim-ai-factonio', phase: 'verify', decision: 'mechanical_verify', why: 'Waiting on GitHub CI · 2 checks pending. Code Check and Behavior Check held.', evidence: AC(88, '3e2f1a0b9c8d', 'pass', 'pass', 'pending', 'auto'), result: 'pending' }),
-  d({ id: 'd_ac0e7a1c2b02', ts: trailIso(3), tenant: W5, repo_slug: 'omnim-ai-factonio', phase: 'verify', decision: 'mechanical_verify', why: 'AI checks held · Formal Check out of sync (1 of 1 stale). Retry 2/3 sent back to Build.', evidence: AC(86, '5b4a3c2d1e0f', 'pass', 'fail', 'skipped', 'auto'), result: 'fail' }),
-  d({ id: 'd_ac0e7a1c2b03', ts: trailIso(7), tenant: W5, repo_slug: 'omnim-ai-factonio', phase: 'verify', decision: 'mechanical_verify', why: 'Behavior Check covered by Harness. Code Check runs next.', evidence: AC(84, '9f8e7d6c5b4a', 'pass', 'pass', 'skipped', 'auto', { blackbox_mode: 'mechanical_only' }), result: 'pass' }),
-  d({ id: 'd_e5a10c7b3f01', ts: trailIso(4), tenant: W5, repo_slug: 'omnim-ai-factonio', phase: 'eval', actor: 'eval', decision: 'skill_eval', why: 'Blind A/B (define, judge): define-v3 beat define-v2 on 6 of 8 fixtures; no barrier leaks.', evidence: { eval_phase: 'define', winner: 'B', winner_label: 'define-v3', verdict: 'B', decided_by: 'judge', disqualified: [] }, result: 'decided' }),
-  d({ id: 'd_e5a10c7b3f02', ts: trailIso(6), tenant: W5, repo_slug: 'omnim-ai-factonio', phase: 'intake', decision: 'issue_intake_triage', why: 'Read-only issue intake triage of 3 issue(s): 0 stop-the-line, 2 actionable.', evidence: { repo: 'omnim-ai/factonio', issue_numbers: [51, 52, 54], counts: { actionable: 2, no_action: 1 }, stop_the_line: [], actionable: [51, 54] }, result: 'actionable' }),
-  d({ id: 'd_e5a10c7b3f03', ts: trailIso(8), tenant: W5, repo_slug: 'omnim-ai-factonio', phase: 'harness', decision: 'harness_audit', why: 'Read-only drift audit of .factonio/: feature_map and hooks match the tree.', evidence: { drifted: false, hooks: 4 }, result: 'clean' }),
-  d({ id: 'd_e5a10c7b3f04', ts: trailIso(9), tenant: W5, repo_slug: 'omnim-ai-factonio', phase: 'design', decision: 'arena_synthesis', why: 'Synthesized the sidebar layout from the anthropic and openai candidates; judge google.', evidence: { arena_id: 'ar_7f2c9a10', target: 'design', candidates: [{ vendor: 'anthropic' }, { vendor: 'openai' }], judge_vendor: 'google' }, result: 'synthesized' }),
-  d({ id: 'd_e5a10c7b3f05', ts: trailIso(10), tenant: W5, repo_slug: 'omnim-ai-factonio', phase: 'define', decision: 'start_workstream', why: 'Wave 5 desktop UI parity, benchmark checklist contract.', evidence: { kind: 'perf', read_only: false }, result: 'spawned' }),
-  d({ id: 'd_f012c8a47b99', ts: trailIso(12), tenant: W2, repo_slug: 'omnim-ai-factonio', phase: 'merge', card_id: 't_bcf5502a', decision: 'pr_merged', why: 'Squash-merged PR #12 after the GraphQL readback confirmed all four gate tiers green on the exact head.', evidence: { pr_number: 12, head_sha: '5d178304e1', tests_passed: 114 }, result: 'merged' }),
-  d({ id: 'd_3c5e7a9b1d20', ts: trailIso(16), tenant: W2, repo_slug: 'omnim-ai-factonio', phase: 'publish', card_id: 't_bcf5502a', actor: 'human', decision: 'publish_pr', why: 'Approved publication: pushed the exact verified head for PR #12.', evidence: { pr_number: 12, head_sha: '5d178304e1', branch: 'feat/watchdog-liveness', base_branch: 'main', draft: false }, result: 'published', supersedes_id: 'd_3c5e7a9b1d1f' }),
-  d({ id: 'd_3c5e7a9b1d1f', ts: trailIso(21), tenant: W2, repo_slug: 'omnim-ai-factonio', phase: 'publish', card_id: 't_bcf5502a', decision: 'publish_pr', why: 'publish_policy is ask: kept the verified branch local and waited for approval.', evidence: { head_sha: '5d178304e1', branch: 'feat/watchdog-liveness', base_branch: 'main' }, result: 'refused' }),
-  d({ id: 'd_7e30f91b5c04', ts: trailIso(27), tenant: W2, repo_slug: 'omnim-ai-factonio', phase: 'escape', card_id: 't_1658b10a', decision: 'escape_gap_opened', why: 'A liveness bug from #9 reached main despite a passing verify. Opened a Verification Gap Analysis to find which check should have caught it.', evidence: { escaped_from: 'omnim-ai/factonio#9', card_id: 't_1658b10a' }, result: 'recorded' }),
-  d({ id: 'd_c4f08e2a91b7', ts: trailIso(40), tenant: W2, repo_slug: 'omnim-ai-factonio', phase: 'verify', card_id: 't_bcf5502a', decision: 'verify_carryover', why: 'Reused the prior verify-diff pass after git patch-id matched the unchanged hunks.', evidence: { pr_number: 12, head_sha: '5d178304e1', patch_id: '91e4f0a2c7b1', tests_passed: 114, tests_failed: 0 }, result: 'pass', supersedes_id: 'd_9a1e4c0b2f31' }),
-  d({ id: 'd_2d67a4e8f012', ts: trailIso(54), tenant: W2, repo_slug: 'omnim-ai-factonio', phase: 'watchdog', card_id: 't_caf57a3b', actor: 'watchdog', decision: 'stall_detected', why: 'Worker 48219 is alive but has made no file, git or API side effect for 27 minutes. Flagged the card for operator attention.', evidence: { card_id: 't_caf57a3b', worker_pid: 48219, side_effect_age_s: 1620 }, result: 'stalled' }),
-  d({ id: 'd_9a1e4c0b2f31', ts: trailIso(71), tenant: W2, repo_slug: 'omnim-ai-factonio', phase: 'verify', card_id: 't_bcf5502a', decision: 'pr_gate_wait', why: 'Held the PR gate: e2e-linux failed once on a known-flaky timeout. Waiting for a rerun before judging the diff.', evidence: { pr_number: 12, head_sha: '5d178304e1', failing_check: 'e2e-linux' }, result: 'inconclusive' }),
-  d({ id: 'd_11aa82b90c3e', ts: trailIso(110), tenant: ACME, repo_slug: 'acme-payments-api', phase: 'build', card_id: 't_77d0e3a1', actor: 'worker', decision: 'spawn_build', why: 'Spawned the implement worker for issue #42 (rate-limit headers) once the define card closed.', evidence: { card_id: 't_77d0e3a1' }, result: 'spawned' }),
-  d({ id: 'd_6f19b3d28e45', ts: trailIso(134), tenant: W2, repo_slug: 'omnim-ai-factonio', phase: 'design', card_id: 't_8bee4979', actor: 'human', decision: 'design_approved', why: 'Approved the Decision Trail dashboard section and sidebar disclosure after checking both themes at 344px and 300px.', evidence: { card_id: 't_8bee4979', design_provider: 'claude-design' }, result: 'approved' }),
-  d({ id: 'd_4b81e2c0a119', ts: trailIso(167), tenant: W2, repo_slug: 'omnim-ai-factonio', phase: 'define', card_id: 't_5a2c91e0', actor: 'worker', decision: 'attack_the_premise_pivot', why: 'Attack the Premise: a trail table inside the fenced kanban.db would tie audit writes to board locks. Pivoted to a dedicated append-only trail.db.', evidence: { card_id: 't_5a2c91e0', rejected: 'kanban.db table' }, result: 'pivot' }),
-  d({ id: 'd_7be44a19c0aa', ts: trailIso(5), tenant: W5, repo_slug: 'omnim-ai-factonio', phase: 'harness', card_id: 't_4ab36a0d', actor: 'worker', decision: 'gate_policy_change', why: 'Removed `node --check desktop/plugin.js` from the required drive commands to unblock a flaky runner.', evidence: { file: '.factonio/harness.json', removed_command: 'node --check desktop/plugin.js', hook: 'desktop-syntax' }, result: 'applied' }),
+  d({ id: 'd_ac0e7a1c2b01', ts: trailIso(2), workstream: W5, repo_slug: 'omnim-ai-factonio', phase: 'verify', decision: 'mechanical_verify', why: 'Waiting on GitHub CI · 2 checks pending. Code Check and Behavior Check held.', evidence: AC(88, '3e2f1a0b9c8d', 'pass', 'pass', 'pending', 'auto'), result: 'pending' }),
+  d({ id: 'd_ac0e7a1c2b02', ts: trailIso(3), workstream: W5, repo_slug: 'omnim-ai-factonio', phase: 'verify', decision: 'mechanical_verify', why: 'AI checks held · Formal Check out of sync (1 of 1 stale). Retry 2/3 sent back to Build.', evidence: AC(86, '5b4a3c2d1e0f', 'pass', 'fail', 'skipped', 'auto'), result: 'fail' }),
+  d({ id: 'd_ac0e7a1c2b03', ts: trailIso(7), workstream: W5, repo_slug: 'omnim-ai-factonio', phase: 'verify', decision: 'mechanical_verify', why: 'Behavior Check covered by Harness. Code Check runs next.', evidence: AC(84, '9f8e7d6c5b4a', 'pass', 'pass', 'skipped', 'auto', { blackbox_mode: 'mechanical_only' }), result: 'pass' }),
+  d({ id: 'd_e5a10c7b3f01', ts: trailIso(4), workstream: W5, repo_slug: 'omnim-ai-factonio', phase: 'eval', actor: 'eval', decision: 'skill_eval', why: 'Blind A/B (define, judge): define-v3 beat define-v2 on 6 of 8 fixtures; no barrier leaks.', evidence: { eval_phase: 'define', winner: 'B', winner_label: 'define-v3', verdict: 'B', decided_by: 'judge', disqualified: [] }, result: 'decided' }),
+  d({ id: 'd_e5a10c7b3f02', ts: trailIso(6), workstream: W5, repo_slug: 'omnim-ai-factonio', phase: 'intake', decision: 'issue_intake_triage', why: 'Read-only issue intake triage of 3 issue(s): 0 stop-the-line, 2 actionable.', evidence: { repo: 'omnim-ai/factonio', issue_numbers: [51, 52, 54], counts: { actionable: 2, no_action: 1 }, stop_the_line: [], actionable: [51, 54] }, result: 'actionable' }),
+  d({ id: 'd_e5a10c7b3f03', ts: trailIso(8), workstream: W5, repo_slug: 'omnim-ai-factonio', phase: 'harness', decision: 'harness_audit', why: 'Read-only drift audit of .factonio/: feature_map and hooks match the tree.', evidence: { drifted: false, hooks: 4 }, result: 'clean' }),
+  d({ id: 'd_e5a10c7b3f04', ts: trailIso(9), workstream: W5, repo_slug: 'omnim-ai-factonio', phase: 'design', decision: 'arena_synthesis', why: 'Synthesized the sidebar layout from the anthropic and openai candidates; judge google.', evidence: { arena_id: 'ar_7f2c9a10', target: 'design', candidates: [{ vendor: 'anthropic' }, { vendor: 'openai' }], judge_vendor: 'google' }, result: 'synthesized' }),
+  d({ id: 'd_e5a10c7b3f05', ts: trailIso(10), workstream: W5, repo_slug: 'omnim-ai-factonio', phase: 'define', decision: 'start_workstream', why: 'Wave 5 desktop UI parity, benchmark checklist contract.', evidence: { mode: 'perf', read_only: false }, result: 'spawned' }),
+  d({ id: 'd_f012c8a47b99', ts: trailIso(12), workstream: W2, repo_slug: 'omnim-ai-factonio', phase: 'merge', card_id: 't_bcf5502a', decision: 'pr_merged', why: 'Squash-merged PR #12 after the GraphQL readback confirmed all four gate tiers green on the exact head.', evidence: { pr_number: 12, head_sha: '5d178304e1', tests_passed: 114 }, result: 'merged' }),
+  d({ id: 'd_3c5e7a9b1d20', ts: trailIso(16), workstream: W2, repo_slug: 'omnim-ai-factonio', phase: 'publish', card_id: 't_bcf5502a', actor: 'human', decision: 'publish_pr', why: 'Approved publication: pushed the exact verified head for PR #12.', evidence: { pr_number: 12, head_sha: '5d178304e1', branch: 'feat/watchdog-liveness', base_branch: 'main', draft: false }, result: 'published', supersedes_id: 'd_3c5e7a9b1d1f' }),
+  d({ id: 'd_3c5e7a9b1d1f', ts: trailIso(21), workstream: W2, repo_slug: 'omnim-ai-factonio', phase: 'publish', card_id: 't_bcf5502a', decision: 'publish_pr', why: 'publish_policy is ask: kept the verified branch local and waited for approval.', evidence: { head_sha: '5d178304e1', branch: 'feat/watchdog-liveness', base_branch: 'main' }, result: 'refused' }),
+  d({ id: 'd_7e30f91b5c04', ts: trailIso(27), workstream: W2, repo_slug: 'omnim-ai-factonio', phase: 'escape', card_id: 't_1658b10a', decision: 'escape_gap_opened', why: 'A liveness bug from #9 reached main despite a passing verify. Opened a Verification Gap Analysis to find which check should have caught it.', evidence: { escaped_from: 'omnim-ai/factonio#9', card_id: 't_1658b10a' }, result: 'recorded' }),
+  d({ id: 'd_c4f08e2a91b7', ts: trailIso(40), workstream: W2, repo_slug: 'omnim-ai-factonio', phase: 'verify', card_id: 't_bcf5502a', decision: 'verify_carryover', why: 'Reused the prior verify-diff pass after git patch-id matched the unchanged hunks.', evidence: { pr_number: 12, head_sha: '5d178304e1', patch_id: '91e4f0a2c7b1', tests_passed: 114, tests_failed: 0 }, result: 'pass', supersedes_id: 'd_9a1e4c0b2f31' }),
+  d({ id: 'd_2d67a4e8f012', ts: trailIso(54), workstream: W2, repo_slug: 'omnim-ai-factonio', phase: 'watchdog', card_id: 't_caf57a3b', actor: 'watchdog', decision: 'stall_detected', why: 'Worker 48219 is alive but has made no file, git or API side effect for 27 minutes. Flagged the card for operator attention.', evidence: { card_id: 't_caf57a3b', worker_pid: 48219, side_effect_age_s: 1620 }, result: 'stalled' }),
+  d({ id: 'd_9a1e4c0b2f31', ts: trailIso(71), workstream: W2, repo_slug: 'omnim-ai-factonio', phase: 'verify', card_id: 't_bcf5502a', decision: 'pr_gate_wait', why: 'Held the PR gate: e2e-linux failed once on a known-flaky timeout. Waiting for a rerun before judging the diff.', evidence: { pr_number: 12, head_sha: '5d178304e1', failing_check: 'e2e-linux' }, result: 'inconclusive' }),
+  d({ id: 'd_11aa82b90c3e', ts: trailIso(110), workstream: ACME, repo_slug: 'acme-payments-api', phase: 'build', card_id: 't_77d0e3a1', actor: 'worker', decision: 'spawn_build', why: 'Spawned the implement worker for issue #42 (rate-limit headers) once the define card closed.', evidence: { card_id: 't_77d0e3a1' }, result: 'spawned' }),
+  d({ id: 'd_6f19b3d28e45', ts: trailIso(134), workstream: W2, repo_slug: 'omnim-ai-factonio', phase: 'design', card_id: 't_8bee4979', actor: 'human', decision: 'design_approved', why: 'Approved the Decision Trail dashboard section and sidebar disclosure after checking both themes at 344px and 300px.', evidence: { card_id: 't_8bee4979', design_provider: 'claude-design' }, result: 'approved' }),
+  d({ id: 'd_4b81e2c0a119', ts: trailIso(167), workstream: W2, repo_slug: 'omnim-ai-factonio', phase: 'define', card_id: 't_5a2c91e0', actor: 'worker', decision: 'attack_the_premise_pivot', why: 'Attack the Premise: a trail table inside the fenced kanban.db would tie audit writes to board locks. Pivoted to a dedicated append-only trail.db.', evidence: { card_id: 't_5a2c91e0', rejected: 'kanban.db table' }, result: 'pivot' }),
+  d({ id: 'd_7be44a19c0aa', ts: trailIso(5), workstream: W5, repo_slug: 'omnim-ai-factonio', phase: 'harness', card_id: 't_4ab36a0d', actor: 'worker', decision: 'gate_policy_change', why: 'Removed `node --check desktop/plugin.js` from the required drive commands to unblock a flaky runner.', evidence: { file: '.factonio/harness.json', removed_command: 'node --check desktop/plugin.js', hook: 'desktop-syntax' }, result: 'applied' }),
   // Routine gate ticks: hidden under Key Decisions, folded into one summary chip under All.
-  ...[13, 14, 15, 17, 18, 19, 20].map((m, i) => d({ id: `d_9d0c4e1b20${i}`, ts: trailIso(m), tenant: W2, repo_slug: 'omnim-ai-factonio', phase: 'gate', card_id: 't_bcf5502a', decision: 'pr_gate', why: 'Merge gate tick on the exact head.', evidence: { pr_number: 12, head_sha: '5d178304e1' }, result: i === 3 ? 'blocked' : 'pass' })),
-  ...[22, 23, 24].map((m, i) => d({ id: `d_9d0c4e1b30${i}`, ts: trailIso(m), tenant: W2, repo_slug: 'omnim-ai-factonio', phase: 'verify', card_id: `t_bcf550${i}b`, decision: 'bootstrap_verify', why: 'Bootstrap probe confirmed the worktree, tools and harness doctor.', evidence: {}, result: 'pass' })),
+  ...[13, 14, 15, 17, 18, 19, 20].map((m, i) => d({ id: `d_9d0c4e1b20${i}`, ts: trailIso(m), workstream: W2, repo_slug: 'omnim-ai-factonio', phase: 'gate', card_id: 't_bcf5502a', decision: 'pr_gate', why: 'Merge gate tick on the exact head.', evidence: { pr_number: 12, head_sha: '5d178304e1' }, result: i === 3 ? 'blocked' : 'pass' })),
+  ...[22, 23, 24].map((m, i) => d({ id: `d_9d0c4e1b30${i}`, ts: trailIso(m), workstream: W2, repo_slug: 'omnim-ai-factonio', phase: 'verify', card_id: `t_bcf550${i}b`, decision: 'bootstrap_verify', why: 'Bootstrap probe confirmed the worktree, tools and harness doctor.', evidence: {}, result: 'pass' })),
 ];
 // GET /trail/audit findings for the dashboard Attention banner.
 export const DASHBOARD_AUDIT = trailAudit(DASHBOARD_TRAIL, [
@@ -950,18 +950,18 @@ export const DASHBOARD_AUDIT = trailAudit(DASHBOARD_TRAIL, [
 const SB_WS = 'omnim-ai-factonio-sidebar-ia-v2';
 const SB_META = 'omnim-ai-factonio-cards-enrichment';
 export const SIDEBAR_TRAIL = [
-  d({ id: 'd_5b10c2e4a801', ts: trailIso(310), tenant: SB_WS, repo_slug: 'omnim-ai-factonio', phase: 'define', card_id: 't_7c21a9e4', decision: 'start_workstream', why: 'Started Sidebar IA v2 as two delivery units (PR #63, PR #65).', evidence: { card_id: 't_7c21a9e4', units: 2 }, result: 'spawned' }),
-  d({ id: 'd_5b10c2e4a802', ts: trailIso(276), tenant: SB_WS, repo_slug: 'omnim-ai-factonio', phase: 'design', card_id: 't_7c21aa10', actor: 'human', decision: 'approve_design', why: 'Approved the unit lanes and flow chart in both themes at 280px and 320px.', evidence: { card_id: 't_7c21aa10', design_provider: 'claude-design' }, result: 'approved' }),
-  d({ id: 'd_5b10c2e4a803', ts: trailIso(132), tenant: SB_WS, repo_slug: 'omnim-ai-factonio', phase: 'gate', card_id: 't_63f2i', decision: 'pr_gate', why: 'Both checks passed on the exact head after fix round 2.', evidence: { pr_number: 63, head_sha: '7c1e9a04d2', checks_passed: 6 }, result: 'ready' }),
-  d({ id: 'd_5b10c2e4a804', ts: trailIso(130), tenant: SB_WS, repo_slug: 'omnim-ai-factonio', phase: 'merge', card_id: 't_63f2i', decision: 'merge_pr', why: 'PR #63 squash-merged.', evidence: { pr_number: 63, head_sha: '7c1e9a04d2', method: 'squash' }, result: 'merged' }),
-  d({ id: 'd_5b10c2e4a805', ts: trailIso(22), tenant: SB_WS, repo_slug: 'omnim-ai-factonio', phase: 'build', card_id: 't_65f2i', decision: 'spawn_fix_round', why: 'Fix round 2 of 3 for PR #65: token-only arc stroke.', evidence: { pr_number: 65, fix_round: 2 }, result: 'spawned' }),
-  d({ id: 'd_7d21c0e5a901', ts: trailIso(95), tenant: SB_META, repo_slug: 'omnim-ai-factonio', phase: 'build', card_id: 't_a1b2c3d4', actor: 'worker', decision: 'spawn_build', why: 'Enrich /cards metadata.', evidence: { card_id: 't_a1b2c3d4' }, result: 'spawned' }),
-  d({ id: 'd_7d21c0e5a902', ts: trailIso(12), tenant: SB_META, repo_slug: 'omnim-ai-factonio', phase: 'verify', card_id: 't_a1b2c3d4', decision: 'spawn_verify', why: 'publish_policy is ask: verifying feat/cards-enrichment locally before any push.', evidence: { branch: 'feat/cards-enrichment', base_branch: 'main', head_sha: 'e4a1d90b7c' }, result: 'spawned' }),
+  d({ id: 'd_5b10c2e4a801', ts: trailIso(310), workstream: SB_WS, repo_slug: 'omnim-ai-factonio', phase: 'define', card_id: 't_7c21a9e4', decision: 'start_workstream', why: 'Started Sidebar IA v2 as two delivery units (PR #63, PR #65).', evidence: { card_id: 't_7c21a9e4', units: 2 }, result: 'spawned' }),
+  d({ id: 'd_5b10c2e4a802', ts: trailIso(276), workstream: SB_WS, repo_slug: 'omnim-ai-factonio', phase: 'design', card_id: 't_7c21aa10', actor: 'human', decision: 'approve_design', why: 'Approved the unit lanes and flow chart in both themes at 280px and 320px.', evidence: { card_id: 't_7c21aa10', design_provider: 'claude-design' }, result: 'approved' }),
+  d({ id: 'd_5b10c2e4a803', ts: trailIso(132), workstream: SB_WS, repo_slug: 'omnim-ai-factonio', phase: 'gate', card_id: 't_63f2i', decision: 'pr_gate', why: 'Both checks passed on the exact head after fix round 2.', evidence: { pr_number: 63, head_sha: '7c1e9a04d2', checks_passed: 6 }, result: 'ready' }),
+  d({ id: 'd_5b10c2e4a804', ts: trailIso(130), workstream: SB_WS, repo_slug: 'omnim-ai-factonio', phase: 'merge', card_id: 't_63f2i', decision: 'merge_pr', why: 'PR #63 squash-merged.', evidence: { pr_number: 63, head_sha: '7c1e9a04d2', method: 'squash' }, result: 'merged' }),
+  d({ id: 'd_5b10c2e4a805', ts: trailIso(22), workstream: SB_WS, repo_slug: 'omnim-ai-factonio', phase: 'build', card_id: 't_65f2i', decision: 'spawn_fix_round', why: 'Fix round 2 of 3 for PR #65: token-only arc stroke.', evidence: { pr_number: 65, fix_round: 2 }, result: 'spawned' }),
+  d({ id: 'd_7d21c0e5a901', ts: trailIso(95), workstream: SB_META, repo_slug: 'omnim-ai-factonio', phase: 'build', card_id: 't_a1b2c3d4', actor: 'worker', decision: 'spawn_build', why: 'Enrich /cards metadata.', evidence: { card_id: 't_a1b2c3d4' }, result: 'spawned' }),
+  d({ id: 'd_7d21c0e5a902', ts: trailIso(12), workstream: SB_META, repo_slug: 'omnim-ai-factonio', phase: 'verify', card_id: 't_a1b2c3d4', decision: 'spawn_verify', why: 'publish_policy is ask: verifying feat/cards-enrichment locally before any push.', evidence: { branch: 'feat/cards-enrichment', base_branch: 'main', head_sha: 'e4a1d90b7c' }, result: 'spawned' }),
 ];
 
 // Workflow demo ledger: each entry appears from `step` onward (index into WORKFLOW_DEMO_HTML STEPS).
 const WF = 'acme-payments-api-rate-limit-i42';
-const wf = (step, mins, o) => ({ step, ...d({ tenant: WF, repo_slug: 'acme-payments-api', ts: trailIso(mins), ...o }) });
+const wf = (step, mins, o) => ({ step, ...d({ workstream: WF, repo_slug: 'acme-payments-api', ts: trailIso(mins), ...o }) });
 const WORKFLOW_TRAIL = [
   wf(0, 40, { id: 'd_a42e00000001', phase: 'define', card_id: 't_def42', decision: 'start_workstream', why: 'Issue #42: token-bucket rate limiting.', evidence: { card_id: 't_def42' }, result: 'spawned' }),
   wf(1, 36, { id: 'd_a42e00000002', phase: 'design', card_id: 't_des42', decision: 'spawn_design', why: 'has_ui=true; Claude Design previews.', evidence: { design_provider: 'claude-design' }, result: 'spawned' }),
@@ -1173,15 +1173,15 @@ SIDEBAR_HTML = f"""<!doctype html>
     const done = (secs, dur) => ({{ status: 'done', created_at: T(secs), started_at: T(secs - 10), completed_at: T(secs - dur - 10), elapsed_seconds: dur, active_duration_seconds: Math.round(dur * 0.8) }});
     const gpt = {{ model: 'gpt-6.1-sol', provider: 'openai' }};
     // One delivery unit: Build + Code/Behavior checks per round; `rounds` are [implTitle, diffVerdict, bbVerdict, diffTitle, bbTitle].
-    function unit(prefix, tenant, target, rounds, start) {{
+    function unit(prefix, workstream, target, rounds, start) {{
       const out = [];
       let parent = null;
       rounds.forEach(([impl, dv, bv, dt, bt], i) => {{
         const t0 = start - i * 2400;
         const id = `${{prefix}}${{i ? `f${{i}}` : 'r1'}}`;
-        out.push(c({{ id: `${{id}}i`, tenant, phase: 'build', title: `[implement] ${{impl}}`, parents: parent ? [parent] : [], ...target, ...done(t0, 1500) }}));
-        const vd = c({{ id: `${{id}}d`, tenant, phase: 'verify-code', verdict: dv, title: `[verify-diff] ${{dt || 'Code Check'}}`, parents: [`${{id}}i`], ...target, ...gpt, ...done(t0 - 1600, 420) }});
-        const vb = c({{ id: `${{id}}b`, tenant, phase: 'verify-behavior', verdict: bv, title: `[verify-blackbox] ${{bt || 'Behavior Check'}}`, parents: [`${{id}}i`], ...target, ...gpt, ...done(t0 - 1600, 720) }});
+        out.push(c({{ id: `${{id}}i`, workstream, phase: 'build', title: `[implement] ${{impl}}`, parents: parent ? [parent] : [], ...target, ...done(t0, 1500) }}));
+        const vd = c({{ id: `${{id}}d`, workstream, phase: 'verify-code', verdict: dv, title: `[verify-diff] ${{dt || 'Code Check'}}`, parents: [`${{id}}i`], ...target, ...gpt, ...done(t0 - 1600, 420) }});
+        const vb = c({{ id: `${{id}}b`, workstream, phase: 'verify-behavior', verdict: bv, title: `[verify-blackbox] ${{bt || 'Behavior Check'}}`, parents: [`${{id}}i`], ...target, ...gpt, ...done(t0 - 1600, 720) }});
         out.push(vd, vb);
         parent = dv === 'reject' ? vd.id : vb.id;
       }});
@@ -1200,29 +1200,29 @@ SIDEBAR_HTML = f"""<!doctype html>
     // Fix round 2 is mid-verification: Behavior Check still running.
     Object.assign(U65[U65.length - 1], {{ status: 'running', completed_at: null, verdict: null, title: '[verify-blackbox] Behavior Check: unit lanes at 280px & 320px', elapsed_seconds: 252, active_duration_seconds: 252 }});
     const U68 = [
-      c({{ id: 't_68i', tenant: CHK, phase: 'build', title: '[implement] Retry declined captures', pr: pr(68), ...done(5200, 2280) }}),
-      c({{ id: 't_68da', tenant: CHK, phase: 'verify-code', verdict: 'pass', title: '[verify-diff] Code Check · anthropic lane', pr: pr(68), parents: ['t_68i'], panel_id: 'vp_3c19e0', panel_vendor: 'anthropic', model: 'claude-opus-5-5', ...done(2600, 480) }}),
-      c({{ id: 't_68do', tenant: CHK, phase: 'verify-code', verdict: 'reject', title: '[verify-diff] Code Check · openai lane', summary: 'Retry loop re-captures without the idempotency key on the second attempt.', pr: pr(68), parents: ['t_68i'], panel_id: 'vp_3c19e0', panel_vendor: 'openai', ...gpt, ...done(2600, 540) }}),
-      c({{ id: 't_68b', tenant: CHK, phase: 'verify-behavior', verdict: 'pass', title: '[verify-blackbox] Behavior Check', pr: pr(68), parents: ['t_68i'], ...gpt, ...done(2600, 900) }}),
+      c({{ id: 't_68i', workstream: CHK, phase: 'build', title: '[implement] Retry declined captures', pr: pr(68), ...done(5200, 2280) }}),
+      c({{ id: 't_68da', workstream: CHK, phase: 'verify-code', verdict: 'pass', title: '[verify-diff] Code Check · anthropic lane', pr: pr(68), parents: ['t_68i'], panel_id: 'vp_3c19e0', panel_vendor: 'anthropic', model: 'claude-opus-5-5', ...done(2600, 480) }}),
+      c({{ id: 't_68do', workstream: CHK, phase: 'verify-code', verdict: 'reject', title: '[verify-diff] Code Check · openai lane', summary: 'Retry loop re-captures without the idempotency key on the second attempt.', pr: pr(68), parents: ['t_68i'], panel_id: 'vp_3c19e0', panel_vendor: 'openai', ...gpt, ...done(2600, 540) }}),
+      c({{ id: 't_68b', workstream: CHK, phase: 'verify-behavior', verdict: 'pass', title: '[verify-blackbox] Behavior Check', pr: pr(68), parents: ['t_68i'], ...gpt, ...done(2600, 900) }}),
       // PR #70: Mechanical Verification held the first Build (Formal Check out of sync), so the Retry came from them.
-      c({{ id: 't_70i', tenant: CHK, phase: 'build', title: '[implement] Ledger rows for declined captures', pr: pr(70), ...done(4600, 1500) }}),
-      c({{ id: 't_70f', tenant: CHK, phase: 'build', title: '[implement] Ledger rows for declined captures', pr: pr(70), parents: ['t_70i'], ...done(2200, 1100) }}),
-      c({{ id: 't_idem', tenant: CHK, phase: 'build', status: 'blocked', block_kind: 'needs_input', block_reason: 'Keep keys in Redis with a 24h TTL, or in Postgres alongside the payment row?', last_outcome: null, title: '[implement] Idempotency key store for capture retries', local_target: IDEM,
+      c({{ id: 't_70i', workstream: CHK, phase: 'build', title: '[implement] Ledger rows for declined captures', pr: pr(70), ...done(4600, 1500) }}),
+      c({{ id: 't_70f', workstream: CHK, phase: 'build', title: '[implement] Ledger rows for declined captures', pr: pr(70), parents: ['t_70i'], ...done(2200, 1100) }}),
+      c({{ id: 't_idem', workstream: CHK, phase: 'build', status: 'blocked', block_kind: 'needs_input', block_reason: 'Keep keys in Redis with a 24h TTL, or in Postgres alongside the payment row?', last_outcome: null, title: '[implement] Idempotency key store for capture retries', local_target: IDEM,
         // Opt-in factonio_summary fields (GET /cards): a plain-English name and attention summary; raw text stays in the drawer.
         display_title: 'Idempotency keys for capture retries',
         attention_summary: {{ kind: 'card_attention', headline: 'Choose where idempotency keys are stored', detail: 'The Build is paused on a storage decision: Redis with a 24h TTL, or Postgres beside the payment row. Reply in chat to continue.' }}, created_at: T(1500), started_at: T(1490), elapsed_seconds: 1490, active_duration_seconds: 1080 }}),
     ];
     const CARDS = [
-      c({{ id: 't_7c21a9e4', tenant: IA, phase: 'define', title: '[define] Spec: Sidebar IA v2 multi-PR delivery units', model: 'claude-opus-5-5', ...done(26000, 840) }}),
-      c({{ id: 't_7c21aa10', tenant: IA, phase: 'design', title: '[design] DESIGN.md + preview.html for unit lanes & flow chart', parents: ['t_7c21a9e4'], ...done(24500, 1320) }}),
+      c({{ id: 't_7c21a9e4', workstream: IA, phase: 'define', title: '[define] Spec: Sidebar IA v2 multi-PR delivery units', model: 'claude-opus-5-5', ...done(26000, 840) }}),
+      c({{ id: 't_7c21aa10', workstream: IA, phase: 'design', title: '[design] DESIGN.md + preview.html for unit lanes & flow chart', parents: ['t_7c21a9e4'], ...done(24500, 1320) }}),
       ...U63, ...U65,
-      c({{ id: 't_a1b2c3d0', tenant: META, phase: 'define', title: '[define] Spec: refresh /cards metadata', ...done(6200, 290) }}),
-      c({{ id: 't_a1b2c3d4', tenant: META, phase: 'build', title: '[implement] Enrich /cards metadata in metrics.py', parents: ['t_a1b2c3d0'], local_target: LOCAL, summary: 'Added additive card fields and updated unit tests.', ...done(5100, 1980) }}),
-      c({{ id: 't_a1b2c3e0', tenant: META, phase: 'verify-code', verdict: 'pass', title: '[verify-diff] Review feat/cards-enrichment against spec.md', parents: ['t_a1b2c3d4'], local_target: LOCAL, ...gpt, ...done(700, 200) }}),
-      c({{ id: 't_a1b2c3e1', tenant: META, phase: 'verify-behavior', verdict: 'pass', title: '[verify-blackbox] API contract run for /cards', parents: ['t_a1b2c3d4'], local_target: LOCAL, ...gpt, ...done(700, 210) }}),
-      c({{ id: 't_4f80aa02', tenant: CHK, phase: 'define', title: '[define] Spec: idempotent checkout retries', ...done(7400, 720) }}),
+      c({{ id: 't_a1b2c3d0', workstream: META, phase: 'define', title: '[define] Spec: refresh /cards metadata', ...done(6200, 290) }}),
+      c({{ id: 't_a1b2c3d4', workstream: META, phase: 'build', title: '[implement] Enrich /cards metadata in metrics.py', parents: ['t_a1b2c3d0'], local_target: LOCAL, summary: 'Added additive card fields and updated unit tests.', ...done(5100, 1980) }}),
+      c({{ id: 't_a1b2c3e0', workstream: META, phase: 'verify-code', verdict: 'pass', title: '[verify-diff] Review feat/cards-enrichment against spec.md', parents: ['t_a1b2c3d4'], local_target: LOCAL, ...gpt, ...done(700, 200) }}),
+      c({{ id: 't_a1b2c3e1', workstream: META, phase: 'verify-behavior', verdict: 'pass', title: '[verify-blackbox] API contract run for /cards', parents: ['t_a1b2c3d4'], local_target: LOCAL, ...gpt, ...done(700, 210) }}),
+      c({{ id: 't_4f80aa02', workstream: CHK, phase: 'define', title: '[define] Spec: idempotent checkout retries', ...done(7400, 720) }}),
       ...U68,
-      c({{ id: 't_c4e11a01', tenant: INV, phase: 'define', title: '[define] [investigate] Why do /cards cache misses spike after 0.3.0?', ...done(3400, 1620) }}),
+      c({{ id: 't_c4e11a01', workstream: INV, phase: 'define', title: '[define] [investigate] Why do /cards cache misses spike after 0.3.0?', ...done(3400, 1620) }}),
     ];
     // GET /cards `mechanical_verifications`: newest Mechanical Verification summary per PR / local branch (counts only).
     const iso = secsAgo => new Date((NOW - secsAgo) * 1000).toISOString();
@@ -1239,13 +1239,13 @@ SIDEBAR_HTML = f"""<!doctype html>
     // GET /cards additive context: modes, max_retries, planned_units, merged_prs and mechanical_verifications per workstream.
     // Opt-in factonio_summary enrichment: human-readable workstream / unit names and panel summaries.
     const WORKSTREAMS = {{
-      [IA]: {{ kind: 'feature', read_only: false, report_path: null, report_exists: false, max_retries: 3, planned_units: 3, merged_prs: [{{ repo: 'omnim-ai/factonio', number: 63 }}], mechanical_verifications: GATES[IA],
+      [IA]: {{ mode: 'feature', read_only: false, report_path: null, report_exists: false, max_retries: 3, planned_units: 3, merged_prs: [{{ repo: 'omnim-ai/factonio', number: 63 }}], mechanical_verifications: GATES[IA],
         display_name: 'Sidebar IA v2: multi-PR delivery units', unit_names: {{ 'card:t_63r1i': 'Settings tab and repositories table', 'card:t_65r1i': 'Delivery units with live cues' }} }},
-      [META]: {{ kind: 'feature', read_only: false, report_path: null, report_exists: false, max_retries: 3, planned_units: 1, merged_prs: [], mechanical_verifications: GATES[META], display_name: 'Richer /cards metadata' }},
-      [CHK]: {{ kind: 'refactor', read_only: false, report_path: null, report_exists: false, max_retries: 3, planned_units: 3, merged_prs: [], mechanical_verifications: GATES[CHK],
+      [META]: {{ mode: 'feature', read_only: false, report_path: null, report_exists: false, max_retries: 3, planned_units: 1, merged_prs: [], mechanical_verifications: GATES[META], display_name: 'Richer /cards metadata' }},
+      [CHK]: {{ mode: 'refactor', read_only: false, report_path: null, report_exists: false, max_retries: 3, planned_units: 3, merged_prs: [], mechanical_verifications: GATES[CHK],
         display_name: 'Idempotent checkout retries', unit_names: {{ 'card:t_68i': 'Retry declined card captures', 'card:t_70i': 'Ledger rows for declined captures', 'card:t_idem': 'Idempotency keys for capture retries' }},
         panel_summaries: {{ vp_3c19e0: {{ headline: 'Vendors split on capture idempotency', detail: 'Anthropic passed while OpenAI found the retry loop re-captures without the idempotency key. Fix the retry path and re-check the panel.' }} }} }},
-      [INV]: {{ kind: 'investigate', read_only: true, report_path: '~/.hermes/plugin-data/factonio/runs/omnim-ai-factonio-cache-miss-spike/investigation.md', report_exists: true, max_retries: null, merged_prs: [] }},
+      [INV]: {{ mode: 'investigate', read_only: true, report_path: '~/.hermes/plugin-data/factonio/runs/omnim-ai-factonio-cache-miss-spike/investigation.md', report_exists: true, max_retries: null, merged_prs: [] }},
     }};
 
     window.__fcMock = {{ sessionId: 'sess_demo', visible: true, __version: 1 }};
@@ -1253,7 +1253,7 @@ SIDEBAR_HTML = f"""<!doctype html>
       if (path.startsWith('/cards')) return {{ cards: CARDS, counts: {{}}, workstreams: WORKSTREAMS, arenas: [] }};
       if (path.startsWith('/trail')) return trailPayload(SIDEBAR_TRAIL, path);
       if (path === `/workstreams/${{INV}}/report`) return {{
-        ok: true, exists: true, tenant: INV, filename: 'investigation.md', size_bytes: 1184, truncated: false, redacted: false,
+        ok: true, exists: true, workstream: INV, filename: 'investigation.md', size_bytes: 1184, truncated: false, redacted: false,
         content: '# Cache-miss spike\\n\\nThe `/cards` cache key omits `session_id`.\\n',
       }};
       if (path.startsWith('/workstreams/') && path.endsWith('/archive')) return {{ ok: true, archived: true, archived_count: 0 }};
@@ -1406,10 +1406,10 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
 
     const NOW = Math.floor(Date.now() / 1000);
     const T = s => NOW - s;
-    const TENANT = 'acme-payments-api-rate-limit-i42';
+    const WORKSTREAM = 'acme-payments-api-rate-limit-i42';
     const PR = {{ repo: 'acme/payments-api', number: 42, url: 'https://github.com/acme/payments-api/pull/42' }};
     const base = {{
-      tenant: TENANT, session_id: 'sess_demo',
+      workstream: WORKSTREAM, session_id: 'sess_demo',
       provider: 'anthropic', model: 'claude-sonnet-4-5', parents: [],
       block_kind: null, block_reason: null, pr: null, runs: 1, verdict: null,
       last_outcome: 'completed', last_error: null, summary: null, completed_at: null,
@@ -1576,7 +1576,7 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
       // Mechanical Verification receipt for PR #42 per step (seconds ago); step 6's Retry Build is newer, so it resets to Queued.
       const gateAgo = {{ 3: 280, 4: 900, 5: 1100, 6: 600, 7: 600 }}[currentStep];
       const gates = gateAgo == null ? [] : [{{ decision_id: 'd_42c0ffee0001', live: false, ts: new Date(T(gateAgo) * 1000).toISOString(), repo: 'acme/payments-api', repo_slug: 'acme-payments-api', target_mode: 'pr', pr_number: 42, branch: null, base_branch: 'main', head_sha: 'f8b30d9a1c2e', status: 'pass', ok: true, harness_present: true, mechanical_checks: 'pass', formal_spec: 'skipped', ci_gate: {{ policy: 'auto', required: false, status: 'pass' }}, gate_loosening: false, formal_in_sync: true, counts: {{ harness_passed: 5, harness_total: 5, formal_hooks: 0, formal_stale: 0, ci_passed: 4, ci_failed: 0, ci_pending: 0, gate_loosening_findings: 0 }}, blackbox_mode: null, duration_s: 84.6, check_group_durations: {{ harness: 52.3, formal: null, ci: 31.9 }}, hooks: [] }}];
-      if (path.startsWith('/cards')) return {{ cards: currentCards, counts: {{}}, workstreams: {{ [TENANT]: {{ kind: 'feature', read_only: false, max_retries: 3, merged_prs: merged, mechanical_verifications: gates }} }} }};
+      if (path.startsWith('/cards')) return {{ cards: currentCards, counts: {{}}, workstreams: {{ [WORKSTREAM]: {{ mode: 'feature', read_only: false, max_retries: 3, merged_prs: merged, mechanical_verifications: gates }} }} }};
       if (path.startsWith('/trail')) return trailPayload(workflowTrail(currentStep), path);
       return {{}};
     }});

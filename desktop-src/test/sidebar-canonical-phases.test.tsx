@@ -10,7 +10,7 @@ const T = 'acme-api-canon'
 const at = (s: number) => 1_800_000_000 + s
 const base = { provider: 'anthropic', model: 'claude-sonnet-4-5', parents: [], block_kind: null, block_reason: null, pr: null, runs: 1, verdict: null, last_outcome: 'completed', last_error: null, summary: null, completed_at: null }
 const pr = (n: number) => ({ repo: 'acme/api', number: n, url: `https://github.com/acme/api/pull/${n}` })
-const c = (o: Record<string, unknown> & { at?: number }) => ({ ...base, tenant: T, status: 'done', created_at: at(o.at ?? 0), ...o })
+const c = (o: Record<string, unknown> & { at?: number }) => ({ ...base, workstream: T, status: 'done', created_at: at(o.at ?? 0), ...o })
 const lane = (vendor: string) => ({ panel_id: 'vp_canon01', panel_vendor: vendor, provider: vendor, model: `${vendor}-model` })
 
 const LEGACY = [
@@ -27,7 +27,7 @@ const canonical = LEGACY.map((card: Record<string, unknown>) => ({ ...card, phas
 
 function mount(cards: unknown[]) {
   env.queryData = {
-    cards: { data: { cards, workstreams: { [T]: { kind: 'feature', max_retries: 3, merged_prs: [] } } }, isLoading: false, isError: false },
+    cards: { data: { cards, workstreams: { [T]: { mode: 'feature', max_retries: 3, merged_prs: [] } } }, isLoading: false, isError: false },
     trail: { data: { decisions: [] }, isLoading: false, isError: false },
   }
   const m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })

@@ -17,7 +17,7 @@ const at = (s: number) => Date.parse('2027-03-01T00:00:00Z') / 1000 + s
 const ago = (sec: number) => new Date(NOW_MS - sec * 1000).toISOString()
 const base = { provider: 'anthropic', model: 'claude-sonnet-4-5', parents: [], block_kind: null, block_reason: null, pr: null, runs: 1, verdict: null, last_outcome: 'completed', last_error: null, summary: null, completed_at: null }
 const pr = (n: number) => ({ repo: 'acme/api', number: n, url: `https://github.com/acme/api/pull/${n}` })
-const c = (o: Rec & { at?: number }): Rec => ({ ...base, tenant: T, status: 'done', created_at: at(o.at ?? 0), ...o })
+const c = (o: Rec & { at?: number }): Rec => ({ ...base, workstream: T, status: 'done', created_at: at(o.at ?? 0), ...o })
 const hook = (o: Rec = {}): Rec => ({ name: 'ruff-static', kind: 'static_check', optional: false, status: 'pass', started_at: null, duration_s: 3, timeout_s: 120, ...o })
 const liveGate = (o: Rec): Rec => ({
   decision_id: null, live: true, ts: ago(138), started_at: ago(138), updated_at: ago(1), repo: 'acme/api', repo_slug: 'acme-api', target_mode: 'pr', branch: null,
@@ -118,7 +118,7 @@ const realClearInterval = globalThis.clearInterval
 
 function mountWith(g: Rec[]): Mounted {
   env.queryData = {
-    cards: { data: { cards, workstreams: { [T]: { kind: 'feature', max_retries: 3, merged_prs: [], mechanical_verifications: g } } }, isLoading: false, isError: false },
+    cards: { data: { cards, workstreams: { [T]: { mode: 'feature', max_retries: 3, merged_prs: [], mechanical_verifications: g } } }, isLoading: false, isError: false },
     trail: { data: { decisions: [] }, isLoading: false, isError: false },
   }
   return mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
@@ -160,7 +160,7 @@ function renderAll(): Rendered {
   tree = m.render()
   const preOpened = popView(unitByKey(tree, key(140))).subs
   // Leaving the live run (the workstream no longer reports it) stops the clock and the fast poll.
-  env.queryData['cards'] = { data: { cards, workstreams: { [T]: { kind: 'feature', max_retries: 3, merged_prs: [], mechanical_verifications: gates.slice(1) } } }, isLoading: false, isError: false }
+  env.queryData['cards'] = { data: { cards, workstreams: { [T]: { mode: 'feature', max_retries: 3, merged_prs: [], mechanical_verifications: gates.slice(1) } } }, isLoading: false, isError: false }
   m.render()
   m.render()
   const after = { queries: cardsIntervals(), intervals: [...intervals], cleared: [...cleared] }

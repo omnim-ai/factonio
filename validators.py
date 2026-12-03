@@ -6,6 +6,8 @@ it to their own error surface. Every SHA check in Factonio goes through `FULL_SH
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import time
 from pathlib import Path
@@ -314,3 +316,49 @@ def validate_unit_slug(value: Any, field: str = "unit") -> str:
     if not UNIT_SLUG_RE.fullmatch(slug) or contains_holdout_reference(slug):
         raise ValueError(f"{field} must be a lowercase kebab-case slug matching {UNIT_SLUG_RE.pattern}; got {value!r}")
     return slug
+
+
+IDEMPOTENCY_KEY_MAX_LEN = 128
+
+
+def validate_idempotency_key(value: Any, field: str = "idempotency_key") -> str:
+    """A client idempotency key, returned unchanged: a non-empty UTF-8 string of at most `IDEMPOTENCY_KEY_MAX_LEN`
+    characters with no whitespace, control characters or Information Barrier references (never trimmed)."""
+    require_clean_str(value, field)
+    if not 1 <= len(value) <= IDEMPOTENCY_KEY_MAX_LEN:
+        raise ValueError(f"{field} must be 1-{IDEMPOTENCY_KEY_MAX_LEN} characters long")
+    if _CONTROL_CHARS_RE.search(value) or any(ch.isspace() for ch in value):
+        raise ValueError(f"{field} must not contain whitespace or control characters")
+    if contains_holdout_reference(value):
+        raise ValueError(f"{field} must not contain Information Barrier references")
+    return value
+
+
+def _fingerprint_text(value: Any) -> str:
+    return "" if value is None else str(value).strip()
+
+
+def decision_request_fingerprint(
+    *,
+    decision: str,
+    actor: Optional[str] = None,
+    phase: Optional[str] = None,
+    why: Optional[str] = None,
+    workstream: Optional[str] = None,
+    repo_slug: Optional[str] = None,
+    card_id: Optional[str] = None,
+    result: Optional[str] = None,
+    supersedes_id: Optional[str] = None,
+    evidence: Optional[Mapping[str, Any]] = None,
+) -> str:
+    """SHA-256 hex digest of one decision request's canonical JSON (sorted keys, no NaN).
+
+    Text fields are compared stripped (``None`` equals ``""``) and evidence is compared by value, so a replay
+    with reordered evidence keys has the same fingerprint; non-JSON evidence raises ``TypeError`` / ``ValueError``.
+    """
+    texts = {"actor": actor, "decision": decision, "phase": phase, "why": why, "workstream": workstream,
+             "repo_slug": repo_slug, "card_id": card_id, "result": result, "supersedes_id": supersedes_id}
+    payload: dict[str, Any] = {name: _fingerprint_text(value) for name, value in texts.items()}
+    payload["evidence"] = dict(evidence or {})
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()

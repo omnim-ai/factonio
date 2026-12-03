@@ -45,8 +45,8 @@ export function formatSlotModelLabel(phase: string, info: PhaseModel | null | un
   return { text: formatPhaseModelLabel(i), off: false }
 }
 
-export function workstreamDisplayName(workstreams: unknown, tenant: string): string | null {
-  return servedLine(fieldOf(own(workstreams, tenant), 'display_name'), MAX_NAME_CHARS)
+export function workstreamDisplayName(workstreams: unknown, workstream: string): string | null {
+  return servedLine(fieldOf(own(workstreams, workstream), 'display_name'), MAX_NAME_CHARS)
 }
 
 const token = (v: unknown): string | null => (typeof v === 'string' && v.trim() && !NOT_A_TOKEN.test(v.trim()) ? v.trim() : null)
@@ -256,8 +256,8 @@ export function workstreamNamesOf(...payloads: unknown[]): Record<string, unknow
 }
 
 /** The Decisions tab workstream label: its human name when ready, else the caller's slug label. */
-export function trailWorkstreamLabel(tenant: string | null | undefined, names: unknown, fallback: string): string {
-  return (tenant && servedLine(own(names, tenant), MAX_NAME_CHARS)) || fallback
+export function trailWorkstreamLabel(workstream: string | null | undefined, names: unknown, fallback: string): string {
+  return (workstream && servedLine(own(names, workstream), MAX_NAME_CHARS)) || fallback
 }
 
 /** `matchesTrailQuery` that also matches the row's human workstream name (a withheld row matches nothing). */
@@ -265,7 +265,7 @@ export function matchesTrailQueryWithNames(d: TrailDecision | null | undefined, 
   if (matchesTrailQuery(d, q)) return true
   const needle = String(q ?? '').trim().toLowerCase()
   if (!d || mentionsHoldout(needle) || [d.decision, d.why, d.result].some(renderedMentionsHoldout)) return false
-  const name = trailWorkstreamLabel(d.tenant, names, '')
+  const name = trailWorkstreamLabel(d.workstream, names, '')
   return !!name && name.toLowerCase().includes(needle)
 }
 

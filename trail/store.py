@@ -1,4 +1,4 @@
-"""`trail.db` storage layer: schema + v1 -> v2 migration, bounded lock/retry budget, connections, row shape.
+"""`trail.db` storage layer: schema + v1 -> v5 migration, bounded lock/retry budget, connections, row shape.
 
 Patchable seams (`_connect`, `_open`, `_open_trail_ro`, `trail_db_path`, `_BUSY_TIMEOUT_MS`,
 `_DURABLE_DEADLINE_S`, `_RETRY_ATTEMPTS`, ...) are read from the `trail` package facade at call time
@@ -31,7 +31,7 @@ except ImportError:  # non-POSIX: fall back to the in-process lock plus retry
 from ..config import PLUGIN_ID, get_root_hermes_home_path
 from ..vocabulary import contains_holdout_reference, trail_phase_filter_values
 
-SCHEMA_VERSION = "4"
+SCHEMA_VERSION = "5"
 DEFAULT_LIMIT = 100
 MAX_LIMIT = 1000
 
@@ -237,6 +237,27 @@ END""",
 )
 MIGRATION_V2_SQL = ";\n\n".join(MIGRATION_V2_STATEMENTS) + ";\n"
 
+# Schema v5: append-only `decision_idempotency` (SHA-256 digests only: raw client keys and payloads never persist).
+MIGRATION_V5_STATEMENTS = (
+    """CREATE TABLE IF NOT EXISTS decision_idempotency (
+    key_hash TEXT PRIMARY KEY,
+    request_hash TEXT NOT NULL,
+    decision_id TEXT NOT NULL REFERENCES decisions(id),
+    created_at TEXT NOT NULL
+)""",
+    "CREATE INDEX IF NOT EXISTS idx_decision_idempotency_decision ON decision_idempotency(decision_id)",
+    """CREATE TRIGGER IF NOT EXISTS trg_decision_idempotency_no_update
+BEFORE UPDATE ON decision_idempotency
+BEGIN
+    SELECT RAISE(ABORT, 'decision_idempotency is append-only: UPDATE is not allowed');
+END""",
+    """CREATE TRIGGER IF NOT EXISTS trg_decision_idempotency_no_delete
+BEFORE DELETE ON decision_idempotency
+BEGIN
+    SELECT RAISE(ABORT, 'decision_idempotency is append-only: DELETE is not allowed');
+END""",
+)
+
 # Pre-v4 name of the Workstream column of `decisions` and `metric_snapshots` (read-only compatibility only).
 LEGACY_WORKSTREAM_COLUMN = "tenant"
 WORKSTREAM_TABLES = ("decisions", "metric_snapshots")
@@ -440,11 +461,11 @@ def _rename_legacy_workstream_columns(conn: sqlite3.Connection) -> None:
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
-    """Bring the store up to `SCHEMA_VERSION` (v1 -> v2 -> v3 -> v4) atomically; never downgrade a newer store.
+    """Bring the store up to `SCHEMA_VERSION` (v1 -> v2 -> v3 -> v4 -> v5) atomically; never downgrade a newer store.
 
     v3 renames the schema-v2 `metric_snapshots` KPI columns to their canonical names and v4 renames the pre-v4
     `tenant` column of `decisions` and `metric_snapshots` to `workstream`, both in place (rows and the append-only
-    triggers are preserved)."""
+    triggers are preserved); v5 adds the append-only `decision_idempotency` table."""
     target = int(SCHEMA_VERSION)
     if _schema_version(conn) >= target:
         return
@@ -456,6 +477,8 @@ def _migrate(conn: sqlite3.Connection) -> None:
                 conn.execute(stmt)
             _rename_legacy_snapshot_columns(conn)
             _rename_legacy_workstream_columns(conn)
+            for stmt in MIGRATION_V5_STATEMENTS:
+                conn.execute(stmt)
             conn.execute(
                 """
                 INSERT INTO schema_meta(key, value, updated_at) VALUES ('schema_version', ?, ?)
