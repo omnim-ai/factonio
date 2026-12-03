@@ -10,9 +10,9 @@ from __future__ import annotations
 import os
 import sqlite3
 import stat
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import Any, Callable, Iterable, Optional, Sequence, Union
+from typing import Any, Callable, Iterable, Iterator, Optional, Sequence, Union
 
 from .vocabulary import INACTIVE_CARD_STATUSES as INACTIVE_CARD_STATUSES  # re-export for callers
 from .vocabulary import WORKER_PROFILE
@@ -106,6 +106,23 @@ def chunked_in_query(
         sql = sql_template.format(placeholders=",".join("?" for _ in chunk))
         rows.extend(conn.execute(sql, [*prefix_params, *chunk, *suffix_params]).fetchall())
     return rows
+
+
+@contextmanager
+def read_snapshot(conn: Optional[sqlite3.Connection]) -> Iterator[None]:
+    """Hold one deferred read transaction on ``conn`` so every read inside sees one committed WAL revision.
+
+    Always rolled back on exit (reads only); a ``None`` connection or one already inside a transaction is a no-op.
+    """
+    if conn is None or conn.in_transaction:
+        yield
+        return
+    conn.execute("BEGIN")
+    try:
+        yield
+    finally:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
 
 
 def table_columns(conn: sqlite3.Connection, table: str, *, strict: bool = False) -> set[str]:
@@ -285,9 +302,9 @@ def query_tenants_cards(
     failure); a failure always yields empty tasks and runs. ``include_card_fields`` selects the full Thread
     Card column set so one read feeds both snapshots and card serialization.
     """
-    wanted = sorted({t for t in tenants if isinstance(t, str)})
-    if len(wanted) != len(set(tenants)):
+    if not all(isinstance(t, str) for t in tenants):
         raise ValueError("tenants must be strings")
+    wanted = sorted(set(tenants))
     if conn is not None:
         return _tenants_read(conn, wanted, assignee, include_card_fields)
     status, own = _open_strict(db_path, open_ro)

@@ -644,6 +644,22 @@ _GOVERNING_SQL = (
     "SELECT * FROM decisions WHERE tenant IN ({tenants}) AND (decision IN ('spawn_verify', 'verify_panel_consensus') "
     "OR decision LIKE '%design%') ORDER BY ts DESC, rowid DESC"
 )
+_GOVERNING_CHUNK = 500  # tenants per statement, well under SQLite's bound-variable limit
+
+
+def _governing_rows(conn: sqlite3.Connection, tenants: list[str]) -> list[dict[str, Any]]:
+    """Enriched governing rows of ``tenants`` (chunked ``IN``, newest first per tenant) in one read transaction,
+    so the rows and their supersession map come from one committed WAL revision."""
+    conn.execute("BEGIN")
+    try:
+        rows: list[sqlite3.Row] = []
+        for start in range(0, len(tenants), _GOVERNING_CHUNK):
+            chunk = tenants[start:start + _GOVERNING_CHUNK]
+            rows += conn.execute(_GOVERNING_SQL.format(tenants=",".join("?" for _ in chunk)), chunk).fetchall()
+        return enrich(conn, rows)
+    finally:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
 
 
 def governing_decisions_from_trail(
@@ -652,8 +668,8 @@ def governing_decisions_from_trail(
     """``{tenant: rows}``: every panel and design decision of each tenant, newest first, never windowed.
 
     Rows are enriched like `query_decisions`, so supersession counts any later row whatever its decision.
-    One read-only connection for all tenants: an absent `trail.db` yields ``[]`` per tenant and is never
-    created; an unreadable, non-regular or corrupt one yields ``None`` per tenant (trail unknown).
+    One read-only connection and read transaction for all tenants: an absent `trail.db` yields ``[]`` per tenant
+    and is never created; an unreadable, non-regular or corrupt one yields ``None`` per tenant (trail unknown).
     """
     wanted = _wanted_tenants(tenants)
     if not wanted:
@@ -664,8 +680,7 @@ def governing_decisions_from_trail(
         if not trail_db_exists(path):
             return out
         with closing(query_trail_ro(path)) as conn:
-            sql = _GOVERNING_SQL.format(tenants=",".join("?" for _ in wanted))
-            items = enrich(conn, conn.execute(sql, wanted).fetchall())
+            items = _governing_rows(conn, wanted)
     except (sqlite3.Error, OSError):
         return dict.fromkeys(wanted)
     for item in items:

@@ -28,6 +28,7 @@ from ..store_kanban import (
     open_kanban_ro,
     query_tenant_cards,
     query_tenants_cards,
+    read_snapshot,
 )
 from ..trail import merge_live_gates
 from ..validators import OWNER_REPO_RE, SLUG_RE, safe_tenant_dirname
@@ -431,6 +432,9 @@ def _resolve_workstreams(
     )
     gates = _facade().mechanical_verify_from_trail(tenants, db_path=trail_db)
     live = _facade().read_live_check_progress(tenants)
+    page_by_tenant: dict[Any, list[Mapping[str, Any]]] = {}
+    for c in cards:
+        page_by_tenant.setdefault(c.get("tenant"), []).append(c)
     out: dict[str, dict[str, Any]] = {}
     for tenant in tenants:
         snapshot = snapshots.get(tenant)
@@ -440,9 +444,8 @@ def _resolve_workstreams(
         if mode == "investigate":
             entry["read_only"] = True
             entry["report_exists"] = _report_exists(runs_root, tenant)
-        page_cards = [c for c in cards if c.get("tenant") == tenant]
         entry["max_retries"] = _resolve_repo_max_retries(
-            tenant, _repo_cards(snapshot, page_cards), trail_repos.get(tenant), repos, default_max
+            tenant, _repo_cards(snapshot, page_by_tenant.get(tenant, [])), trail_repos.get(tenant), repos, default_max
         )
         entry["merged_prs"] = merged.get(tenant, [])
         entry["mechanical_verifications"] = merge_live_gates(gates.get(tenant, []), live.get(tenant, []))
@@ -473,7 +476,8 @@ def _load_thread_cards(
     A session scope resolves ``workstreams`` for every tenant of the session, never just the displayed page.
     """
     conn = _open_ro_safe(db_path)
-    with closing(conn) if conn is not None else nullcontext():
+    # One read transaction: the card page and the tenant snapshots see one committed `kanban.db` revision.
+    with closing(conn) if conn is not None else nullcontext(), read_snapshot(conn):
         result, card_modes, run_starts, scope_tenants = _thread_card_page(
             conn, session_id=session_id, tenant=tenant, assignee=assignee, limit=limit, ungrouped=ungrouped
         )
@@ -727,7 +731,7 @@ def _query_thread_task_rows(
         where.append("tenant = ?")
         params.append(tenant)
     elif ungrouped:
-        where.append("(tenant IS NULL OR TRIM(tenant) = '')")
+        where.append("(tenant IS NULL OR TRIM(tenant, char(9, 10, 11, 12, 13, 32)) = '')")
     tenants: list[str] = []
     if session_id is not None:
         # An explicit session_id always applies (ANDed with any tenant); a blank one fails closed.

@@ -520,6 +520,22 @@ class TestWorkstreamsApi(unittest.TestCase):
             self.assertEqual(set(limited["workstreams"]), {"acme-api-alpha", "acme-api-beta", "acme-api-sub"})
             self.assertEqual(client.get("/api/plugins/factonio/cards?limit=2001").status_code, 422)
 
+    def test_ascii_whitespace_tenants_are_ungrouped_on_both_routes(self):
+        with isolated_hermes_home() as home:
+            _seed_session(home / "kanban.db")
+            with contextlib.closing(sqlite3.connect(home / "kanban.db")) as conn:
+                for i, blank in enumerate(("\t", " \r\n", "\x0b\x0c")):
+                    _insert_card(conn, task_id=f"t_ws{i}", title="[build] ws", tenant=blank, session_id="sess_1",
+                                 skill="factonio:build", created_at=time.time() - 500 + i)
+                conn.commit()
+            client = _api_client()
+            body = client.get("/api/plugins/factonio/workstreams?session_id=sess_1").json()
+            loose = [w for w in body["workstreams"] if w["tenant"] == ""]
+            self.assertEqual([w["card_count"] for w in loose], [4])
+            self.assertEqual(len(body["workstreams"]), 4)
+            cards = client.get("/api/plugins/factonio/cards?ungrouped=true&session_id=sess_1").json()["cards"]
+            self.assertEqual(sorted(c["id"] for c in cards), ["t_loose", "t_ws0", "t_ws1", "t_ws2"])
+
     def test_blank_session_and_unreadable_db_fail_closed(self):
         import os
         import shutil
@@ -535,10 +551,11 @@ class TestWorkstreamsApi(unittest.TestCase):
             _seed_session(db)
             db.chmod(0o000)
             try:
-                for path in ("/workstreams?session_id=sess_1", "/cards?session_id=sess_1", "/cards?tenant=acme-api-beta"):
+                resp = client.get("/api/plugins/factonio/workstreams?session_id=sess_1")
+                self.assertEqual((resp.status_code, resp.json()), (200, {**self.EMPTY, "session_id": "sess_1"}))
+                for path in ("/cards?session_id=sess_1", "/cards?tenant=acme-api-beta"):
                     resp = client.get(f"/api/plugins/factonio{path}")
-                    self.assertEqual(resp.status_code, 200, path)
-                    self.assertFalse(resp.json().get("cards"), path)
+                    self.assertEqual((resp.status_code, resp.json().get("cards")), (200, []), path)
             finally:
                 db.chmod(0o600)
             shutil.copy(db, home / "good.db")
@@ -644,6 +661,14 @@ class TestGoverningTrailRowsSurviveUnrelatedActivity(unittest.TestCase):
             rows = trail.governing_decisions_from_trail([self.T, "other"], db_path=db)
             self.assertEqual({t: [r["decision"] for r in v or ()] for t, v in rows.items()},
                              {self.T: ["Design_Approved"], "other": ["spawn_verify"]})
+            trail.log_decision("verify_panel_consensus", tenant="other", phase="verify", db_path=db)
+            # Chunked: more tenants than SQLite's bound-variable limit, newest first within each tenant.
+            with contextlib.closing(sqlite3.connect(":memory:")) as probe:
+                many = [f"t{i:06d}" for i in range(probe.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) + 1)]
+            rows = trail.governing_decisions_from_trail([*many, self.T, "other"], db_path=db)
+            self.assertEqual(len(rows), len(many) + 2)
+            self.assertEqual([r["decision"] for r in rows["other"] or ()], ["verify_panel_consensus", "spawn_verify"])
+            self.assertEqual([r["decision"] for r in rows[self.T] or ()], ["Design_Approved"])
             db.unlink()
             for shape in ("dir", "corrupt"):
                 db.mkdir() if shape == "dir" else db.write_bytes(b"not a database" * 100)

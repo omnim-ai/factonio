@@ -377,9 +377,9 @@ class TestStoreKanban(unittest.TestCase):
                 self.assertEqual(resolve_kanban_db_path(), home / "kanban.db")
 
     def test_query_tenants_cards_batches_on_one_reused_connection(self):
-        from factonio.store_kanban import open_kanban_ro, query_tenant_cards, query_tenants_cards
+        from factonio.store_kanban import open_kanban_ro, query_tenant_cards, query_tenants_cards, read_snapshot
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with isolated_hermes_home() as tmp:
             db = Path(tmp) / "kanban.db"
             conn = sqlite3.connect(db)
             conn.executescript(
@@ -409,6 +409,15 @@ class TestStoreKanban(unittest.TestCase):
             self.assertEqual(query_tenant_cards(db, tenant="t2", conn=shared)[1][0]["status"], "archived")
             self.assertNotIn("session_id", query_tenants_cards(db, tenants=["t1"])[1]["t1"][0])
             self.assertEqual(shared.execute("SELECT COUNT(*) FROM tasks").fetchone()[0], 4, "reused conn stays open")
+            with read_snapshot(shared):
+                self.assertTrue(shared.in_transaction)
+                with read_snapshot(shared):  # nested: reuses the outer transaction
+                    query_tenants_cards(db, tenants=["t1"], conn=shared)
+                self.assertTrue(shared.in_transaction)
+            self.assertFalse(shared.in_transaction)
+            with self.assertRaises(RuntimeError), read_snapshot(shared):
+                raise RuntimeError
+            self.assertFalse(shared.in_transaction)
             shared.close()
             self.assertEqual(query_tenants_cards(db, tenants=[]), ("ok", {}, {}))
             self.assertEqual(query_tenants_cards(Path(tmp) / "nope.db", tenants=["t1"]), ("missing", {}, {}))
@@ -417,6 +426,8 @@ class TestStoreKanban(unittest.TestCase):
             broken.close()
             with self.assertRaises(ValueError):
                 query_tenants_cards(db, tenants=["t1", None])  # type: ignore[list-item]
+            with self.assertRaisesRegex(ValueError, "tenants must be strings"):
+                query_tenants_cards(db, tenants=["t1", []])  # type: ignore[list-item]
 
     def test_table_columns_and_select_list(self):
         from factonio.store_kanban import select_list, table_columns
