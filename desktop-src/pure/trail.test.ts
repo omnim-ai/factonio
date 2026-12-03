@@ -57,8 +57,9 @@ describe('humanDecision', () => {
     const titles: [string, string][] = [
       ['pr_gate', 'PR gate check'], ['bootstrap_verify', 'Bootstrap verify'], ['merge_pr', 'PR merged'], ['publish_pr', 'Publish PR'],
       ['start_workstream', 'Start workstream'], ['approve_design', 'Design approved'], ['request_design_revision', 'Design revision requested'],
-      ['verify_diff_verdict', 'Code check verdict'], ['verify_blackbox_verdict', 'Behavior check verdict'], ['verify_panel_consensus', 'Panel consensus'],
-      ['escape_detected', 'Escape detected'], ['harness_audit', 'Harness audit'], ['spawn_verify', 'Spawn verification'], ['spawn_implement', 'Spawn build'],
+      ['verify_code_verdict', 'Code check verdict'], ['verify_behavior_verdict', 'Behavior check verdict'], ['verify_diff_verdict', 'Code check verdict'], ['verify_blackbox_verdict', 'Behavior check verdict'],
+      ['verify_panel_consensus', 'Panel consensus'], ['escape_detected', 'Escape detected'], ['harness_audit', 'Harness audit'], ['spawn_verify', 'Spawn verification'],
+      ['spawn_build', 'Spawn build'], ['spawn_implement', 'Spawn build'],
       ['arena_synthesis', 'Arena synthesis'], ['gate_policy_change', 'Gate policy change'], ['override_gate', 'Human gate override'],
       ['close_pr', 'PR closed'], ['archive_workstream', 'Workstream archived'], ['mechanical_verify', 'Automated checks']
     ]
@@ -771,7 +772,7 @@ describe('designApprovalState', () => {
     expect(designApprovalState(card, [], [row('z', 'merge_pr', '2026-01-03T00:00:00Z')])).toBe('awaiting')
   })
   test('a newer Implementation card hides the strip unless a row decided', () => {
-    const impl = (created_at: number | null, id = 'i1', phase = 'implement') => ({ id, phase, created_at }) as Card
+    const impl = (created_at: number | null, id = 'i1', phase = 'build') => ({ id, phase, created_at }) as Card
     expect(designApprovalState(card, [impl(100)], [])).toBeNull()
     expect(designApprovalState(card, [null, impl(101)], [])).toBeNull()
     expect(designApprovalState(card, [impl(99)], [])).toBe('awaiting')
