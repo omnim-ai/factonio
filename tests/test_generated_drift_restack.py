@@ -597,7 +597,7 @@ class GenRestackRepo:
 
         gh = StackGh({7: _pr_node(7, "feat", self.pr_head, "main")})
         with mock.patch("factonio.repos._run_gh", gh):
-            res = restack_pr("acme/sample", 7, old_base_sha=old_base_sha, tenant="acme-sample-t1", card_id="t_orch")
+            res = restack_pr("acme/sample", 7, old_base_sha=old_base_sha, workstream="acme-sample-t1", card_id="t_orch")
         return res, gh
 
 

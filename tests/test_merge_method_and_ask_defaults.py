@@ -274,7 +274,7 @@ class TestAskDefaultsAndBackwardCompat(unittest.TestCase):
             stored = _store(home)["acme-sample"]
             self.assertEqual((stored["merge_policy"], stored["publish_policy"]), ("auto", "auto"))
             self.assertEqual(resolve_publish_policy(repo_slug=REPO), "auto")
-            status = workstream_status(tenant="none")
+            status = workstream_status(workstream="none")
             self.assertEqual((status["settings_merge_policy"], status["settings_publish_policy"]), ("ask", "ask"))
             self.assertEqual(status["settings_merge_method"], "squash")
 
@@ -395,19 +395,19 @@ class TestMergePrMethod(unittest.TestCase):
                 self.assertEqual((out["ok"], out["merged"], gh.calls), (False, False, []))
 
 
-def _verify_card(kind: str, tenant: str = "t-m", panel: str = "") -> str:
+def _verify_card(kind: str, workstream: str = "t-m", panel: str = "") -> str:
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
 
     with connect_closing() as conn:
         return kb.create_task(conn, title=f"[verify:{kind}] {REPO}#21", body=f"- Repository: `{REPO}`\n{panel}",
-                              assignee="factonio", tenant=tenant, skills=[f"factonio:verify-{kind}"])
+                              assignee="factonio", tenant=workstream, skills=[f"factonio:verify-{kind}"])
 
 
-def _spawn_row(tenant: str = "t-m", repo_slug: str = "acme-sample", **evidence: Any) -> None:
+def _spawn_row(workstream: str = "t-m", repo_slug: str = "acme-sample", **evidence: Any) -> None:
     from factonio import trail
 
-    trail.log_decision("spawn_verify", tenant=tenant, repo_slug=repo_slug, phase="verify", why="spawned",
+    trail.log_decision("spawn_verify", workstream=workstream, repo_slug=repo_slug, phase="verify", why="spawned",
                        evidence={"pr_number": 21, **evidence}, result="spawned")
 
 
@@ -462,23 +462,23 @@ class TestMergePrHardening(unittest.TestCase):
         from tests._repo_fixtures import _complete
 
         code, behavior = _verify_card("code"), _verify_card("behavior")
-        res, gh = self._merge(tenant="t-m")
+        res, gh = self._merge(workstream="t-m")
         self._refused(res, gh, "Verification is pending")
         _complete(code, "pass")
         _complete(behavior, "reject")
-        res, gh = self._merge(tenant="t-m")
+        res, gh = self._merge(workstream="t-m")
         self._refused(res, gh, f"Verify card {behavior} is done with verdict reject")
         retry_code, retry_behavior = _verify_card("code"), _verify_card("behavior")
         _complete(retry_code, "pass")
         _complete(retry_behavior, "pass")
         _spawn_row(verify_code_task_id=retry_code, verify_behavior_task_id="t_gone", blackbox_mode="full")
-        res, gh = self._merge()  # tenant inferred from the PR's cards
+        res, gh = self._merge()  # workstream inferred from the PR's cards
         self._refused(res, gh, "the behavior check card t_gone was not found")
         _spawn_row(verify_code_task_id=retry_code, verify_behavior_task_id=retry_behavior)
-        res, _ = self._merge(tenant="t-m")
+        res, _ = self._merge(workstream="t-m")
         self.assertTrue(res["merged"], res)
         _spawn_row(verify_code_task_id=retry_code, blackbox_mode="mechanical_only")
-        self.assertTrue(self._merge(tenant="t-m")[0]["merged"])
+        self.assertTrue(self._merge(workstream="t-m")[0]["merged"])
         self.assertEqual([r["result"] for r in _merge_rows()], ["refused", "refused", "refused", "merged", "merged"])
 
     def test_panel_consensus_must_pass_over_its_recorded_roster(self):
@@ -493,12 +493,12 @@ class TestMergePrHardening(unittest.TestCase):
         for lane in lanes:
             _complete(lane["verify_code_task_id"], "pass")
             _complete(lane["verify_behavior_task_id"], "pass")
-        res, gh = self._merge(tenant="t-m")
+        res, gh = self._merge(workstream="t-m")
         self._refused(res, gh, "Verification panel vp_abc123 consensus is inconclusive")
         _spawn_row(panel_id="vp_abc123", panel_lanes=lanes)
-        self.assertTrue(self._merge(tenant="t-m")[0]["merged"])
+        self.assertTrue(self._merge(workstream="t-m")[0]["merged"])
         _spawn_row(panel_id="vp_def456", panel_lanes=[])
-        res, gh = self._merge(tenant="t-m")
+        res, gh = self._merge(workstream="t-m")
         self._refused(res, gh, "no recorded lane roster")
 
     def _merge_as(self, spec: str) -> tuple[dict[str, Any], FakeGh]:
@@ -522,7 +522,7 @@ class TestMergePrHardening(unittest.TestCase):
 
         self._passing_then_incomplete_round()
         for i in range(1005):
-            trail.log_decision("note", tenant="t-m", repo_slug="acme-sample", phase="verify", why=f"n{i}",
+            trail.log_decision("note", workstream="t-m", repo_slug="acme-sample", phase="verify", why=f"n{i}",
                                evidence={"pr_number": 21 + i % 2})
         res, gh = self._merge()
         self._refused(res, gh, "the behavior check card t_gone was not found")
@@ -581,7 +581,7 @@ class TestMergePrHardening(unittest.TestCase):
 
     def test_unreadable_verification_state_fails_closed(self):
         Path(os.environ["HERMES_KANBAN_DB"]).mkdir()
-        res, gh = self._merge(tenant="t-m")
+        res, gh = self._merge(workstream="t-m")
         self._refused(res, gh, "could not be read")
 
     def test_a_non_regular_trail_db_never_falls_back_to_older_passing_cards(self):
@@ -597,7 +597,7 @@ class TestMergePrHardening(unittest.TestCase):
             with self.subTest(kind="dir" if db.is_dir() else "dangling"):
                 with self.assertRaises(OSError):
                     trail.find_active_spawn_verify(REPO, 21)
-                res, gh = self._merge(tenant="t-m")
+                res, gh = self._merge(workstream="t-m")
                 self._refused(res, gh, "could not be read")
                 self.assertEqual(res["check"], "verify_state")
             db.rmdir() if db.is_dir() else db.unlink()
@@ -606,18 +606,18 @@ class TestMergePrHardening(unittest.TestCase):
         from tests._repo_fixtures import _complete
 
         _complete(_verify_card("behavior"), "pass")
-        res, gh = self._merge(tenant="t-m")
+        res, gh = self._merge(workstream="t-m")
         self._refused(res, gh, "no Code Check card was found")
         self.assertEqual(res["check"], "verify_state")
         code = _verify_card("code")
         _complete(code, "pass")
-        self.assertTrue(self._merge(tenant="t-m")[0]["merged"])
+        self.assertTrue(self._merge(workstream="t-m")[0]["merged"])
 
     def test_a_sole_legacy_code_check_pass_refuses(self):
         from tests._repo_fixtures import _complete
 
         _complete(_verify_card("code"), "pass")
-        res, gh = self._merge(tenant="t-m")
+        res, gh = self._merge(workstream="t-m")
         self._refused(res, gh, "no Behavior Check card was found")
         self.assertEqual(res["check"], "verify_state")
 
@@ -640,11 +640,11 @@ class TestMergePrHardening(unittest.TestCase):
         card("code", "pass", "t_ffffffff", 2000000000)
         card("behavior", "pass", "t_dddddddd", 2000000000)
         card("code", "reject", "t_00000000", 2000000000)
-        res, gh = self._merge(tenant="t-m")
+        res, gh = self._merge(workstream="t-m")
         self._refused(res, gh, "Verify card t_00000000 is done with verdict reject")
         self.assertEqual(res["check"], "verify_state")
         card("code", "pass", "t_11111111", 2000000001)  # a strictly newer passing re-run decides
-        self.assertTrue(self._merge(tenant="t-m")[0]["merged"])
+        self.assertTrue(self._merge(workstream="t-m")[0]["merged"])
 
     def test_a_newer_archived_or_cancelled_legacy_check_is_never_hidden_by_an_older_pass(self):
         from hermes_cli import kanban_db as kb
@@ -658,14 +658,14 @@ class TestMergePrHardening(unittest.TestCase):
             conn.execute("UPDATE tasks SET created_at = created_at + 10 WHERE id = ?", (newer,))
             conn.commit()
             self.assertTrue(kb.archive_task(conn, newer))
-        res, gh = self._merge(tenant="t-m")
+        res, gh = self._merge(workstream="t-m")
         self._refused(res, gh, f"Verify card {newer} is archived")
         self.assertEqual(res["check"], "verify_state")
 
     def test_a_corrupt_kanban_db_refuses_while_an_empty_board_is_no_state(self):
         board = Path(os.environ["HERMES_KANBAN_DB"])
         board.write_bytes(b"definitely not sqlite" * 64)
-        res, gh = self._merge(tenant="t-m")
+        res, gh = self._merge(workstream="t-m")
         self._refused(res, gh, "could not be read")
         self.assertEqual(res["check"], "verify_state")
         board.unlink()
@@ -673,7 +673,7 @@ class TestMergePrHardening(unittest.TestCase):
 
         with contextlib.closing(sqlite3.connect(board)) as conn:
             conn.execute("CREATE TABLE other (x)")
-        self.assertTrue(self._merge(tenant="t-m")[0]["merged"], "a readable board without tasks is no state")
+        self.assertTrue(self._merge(workstream="t-m")[0]["merged"], "a readable board without tasks is no state")
 
     def _round_for(self, head: str) -> None:
         from tests._repo_fixtures import _complete
@@ -687,11 +687,11 @@ class TestMergePrHardening(unittest.TestCase):
         from factonio.repos import pr_gate, publish_merge
 
         self._round_for(SHA.upper())
-        self.assertTrue(self._merge(tenant="t-m")[0]["merged"], "verified head == live head")
+        self.assertTrue(self._merge(workstream="t-m")[0]["merged"], "verified head == live head")
         self._round_for("b" * 40)
         for allow in (False, True):  # a different patch, or no checkout able to prove continuity
             with self.subTest(allow=allow):
-                res, gh = self._merge(tenant="t-m", allow_patch_continuity=allow)
+                res, gh = self._merge(workstream="t-m", allow_patch_continuity=allow)
                 self._refused(res, gh, f"recorded for head {'b' * 40} but the live PR head is {SHA}")
                 self.assertEqual(res["check"], "verify_state")
         (self.home / "dev" / "sample" / ".git").mkdir()  # a checkout to prove continuity in (formal gate stubbed)
@@ -700,7 +700,7 @@ class TestMergePrHardening(unittest.TestCase):
             with self.subTest(continuous=continuous), \
                     mock.patch.object(pr_gate, "_local_formal_spec_gate", return_value=None), \
                     mock.patch.object(publish_merge, "verify_patch_continuity", return_value=proof) as prove:
-                res, _ = self._merge(tenant="t-m", allow_patch_continuity=True)
+                res, _ = self._merge(workstream="t-m", allow_patch_continuity=True)
                 self.assertEqual(res["merged"], merged, res)
                 self.assertEqual(prove.call_args.args[1:], ("b" * 40, SHA))
                 self.assertEqual(prove.call_args.kwargs, {"base_ref": "origin/main"})
@@ -711,7 +711,7 @@ class TestMergePrHardening(unittest.TestCase):
         code = _verify_card("code", panel=f"- Expected HEAD SHA: `{'b' * 40}`\n")
         _complete(code, "pass")
         _complete(_verify_card("behavior"), "pass")
-        res, gh = self._merge(tenant="t-m")
+        res, gh = self._merge(workstream="t-m")
         self._refused(res, gh, f"Verify card {code}: the verdict was recorded for head {'b' * 40}")
         order = {code: 1.0}
         newest_first = mock.patch("factonio.repos.publish_merge._created_at",
@@ -720,12 +720,12 @@ class TestMergePrHardening(unittest.TestCase):
         _complete(rerun, "pass", head_sha="c" * 40)  # a head recorded only in the run metadata binds too
         order[rerun] = 2.0
         with newest_first:
-            self._refused(*self._merge(tenant="t-m"), f"Verify card {rerun}: the verdict was recorded for head")
+            self._refused(*self._merge(workstream="t-m"), f"Verify card {rerun}: the verdict was recorded for head")
         fresh = _verify_card("code")
         _complete(fresh, "pass")
         order[fresh] = 3.0
         with newest_first:
-            self.assertTrue(self._merge(tenant="t-m")[0]["merged"], "an unstamped newest pass still merges")
+            self.assertTrue(self._merge(workstream="t-m")[0]["merged"], "an unstamped newest pass still merges")
 
     def test_legacy_head_stamps_bind_only_from_the_card_header_and_fail_closed(self):
         from tests._repo_fixtures import _complete
@@ -747,7 +747,7 @@ class TestMergePrHardening(unittest.TestCase):
         for header, notes, merged in ((SHA, stale, True), (stale, SHA, False)):
             with self.subTest(header=header[:1], notes=notes[:1]):  # free-text stamps never bind or conflict
                 code = stamp(f"- Expected HEAD SHA: `{header}`\n## Notes\n- Expected HEAD SHA: `{notes}`\n")
-                res, gh = self._merge(tenant="t-m")
+                res, gh = self._merge(workstream="t-m")
                 if merged:
                     self.assertTrue(res["merged"], res)
                 else:
@@ -755,13 +755,13 @@ class TestMergePrHardening(unittest.TestCase):
         for bad in (f"`{SHA}`\n- Expected HEAD SHA: `{stale}`", "not-a-sha", "", f"`{SHA[:12]}`"):
             with self.subTest(bad=bad):  # conflicting or malformed header stamps refuse, never pass unbound
                 code = stamp(f"- Expected HEAD SHA: {bad}\n")
-                res, gh = self._merge(tenant="t-m")
+                res, gh = self._merge(workstream="t-m")
                 self._refused(res, gh, f"Verify card {code}: ambiguous or malformed Expected HEAD SHA stamp in card header")
                 self.assertEqual(res["check"], "verify_state")
         stamp(f"- Expected HEAD SHA: `{SHA.upper()}`\n- Expected HEAD SHA: {SHA}\n")
-        self.assertTrue(self._merge(tenant="t-m")[0]["merged"], "identical header stamps bind their one SHA")
+        self.assertTrue(self._merge(workstream="t-m")[0]["merged"], "identical header stamps bind their one SHA")
         stamp("## Unit\n- Expected HEAD SHA: `" + stale + "`\n")  # no header and no run head: unstamped passes
-        self.assertTrue(self._merge(tenant="t-m")[0]["merged"])
+        self.assertTrue(self._merge(workstream="t-m")[0]["merged"])
 
     def test_the_header_reader_mirrors_the_verification_card_header(self):
         from factonio import verification
@@ -792,9 +792,9 @@ class TestMergePrHardening(unittest.TestCase):
             return mock.patch.object(publish_merge, "_read_verify_cards", side_effect=read)
 
         with rerun({"verdict": "pass"}):  # run #2 passes without a head: run #1's old head never binds it
-            self.assertTrue(self._merge(tenant="t-m")[0]["merged"])
+            self.assertTrue(self._merge(workstream="t-m")[0]["merged"])
         with rerun({"verdict": "pass", "head_sha": old_head}):
-            self._refused(*self._merge(tenant="t-m"), f"Verify card {code}: the verdict was recorded for head {old_head}")
+            self._refused(*self._merge(workstream="t-m"), f"Verify card {code}: the verdict was recorded for head {old_head}")
 
     def test_a_pinned_merge_refuses_a_missing_pr_head_without_local_formal_hooks(self):
         from tests._repo_fixtures import _git_env, _make_origin
@@ -803,7 +803,7 @@ class TestMergePrHardening(unittest.TestCase):
         with _git_env():
             _, local, _seed = _make_origin(self.home / "git")
             _set_repo_field("acme-sample", path=str(local))  # a real checkout whose HEAD has no formal hooks
-            res, gh = self._merge(tenant="t-m")
+            res, gh = self._merge(workstream="t-m")
         self._refused(res, gh, "required formal_spec hooks cannot be verified at PR head")
 
     def test_the_active_panel_row_alone_supplies_the_roster(self):
@@ -813,14 +813,14 @@ class TestMergePrHardening(unittest.TestCase):
         lanes = self._panel("vp_big001", {"openai": "pass", "google": "pass"})
         _spawn_row(panel_id="vp_big001", panel_lanes=lanes)
         for i in range(505):
-            trail.log_decision("note", tenant="t-m", repo_slug="acme-sample", phase="verify", why=f"n{i}")
+            trail.log_decision("note", workstream="t-m", repo_slug="acme-sample", phase="verify", why=f"n{i}")
         self.assertIsNone(verify_state_refusal(REPO, 21))
-        self.assertTrue(self._merge(tenant="t-m")[0]["merged"])
+        self.assertTrue(self._merge(workstream="t-m")[0]["merged"])
         _spawn_row(panel_id="vp_big001", panel_lanes=[*lanes, {"verify_code_task_id": "t_lost"}])
         _spawn_row(panel_id="vp_big001", panel_lanes=lanes)
         newest = next(r for r in trail.query_decisions(limit=1000) if r["decision"] == "spawn_verify")
         trail.log_decision("note", why="internal correction", supersedes_id=newest["id"])
-        res, gh = self._merge(tenant="t-m")
+        res, gh = self._merge(workstream="t-m")
         self._refused(res, gh, "Verification panel vp_big001 consensus is")
         self.assertEqual(res["check"], "verify_state")
 
@@ -837,26 +837,26 @@ class TestMergePrHardening(unittest.TestCase):
             lanes.append(lane)
         return lanes
 
-    def test_a_mismatched_caller_tenant_never_hides_verify_or_panel_state(self):
+    def test_a_mismatched_caller_workstream_never_hides_verify_or_panel_state(self):
         from tests._repo_fixtures import _complete
 
         code, behavior = _verify_card("code"), _verify_card("behavior")
-        self._refused(*self._merge(tenant="t-other"), "Verification is pending")
+        self._refused(*self._merge(workstream="t-other"), "Verification is pending")
         _complete(code, "pass")
         _complete(behavior, "reject")
-        self._refused(*self._merge(tenant="t-other"), f"Verify card {behavior} is done with verdict reject")
+        self._refused(*self._merge(workstream="t-other"), f"Verify card {behavior} is done with verdict reject")
         _spawn_row(panel_id="vp_rej001", panel_lanes=self._panel("vp_rej001", {"openai": "reject", "google": "pass"}))
-        self._refused(*self._merge(tenant="t-other"), "Verification panel vp_rej001 consensus is")
+        self._refused(*self._merge(workstream="t-other"), "Verification panel vp_rej001 consensus is")
 
     def test_panel_cards_without_an_active_roster_fail_closed(self):
         from factonio import trail
 
         lanes = self._panel("vp_miss01", {"openai": "reject", "google": "pass"})
-        self._refused(*self._merge(tenant="t-m"), "vp_miss01 have no active spawn_verify roster")
+        self._refused(*self._merge(workstream="t-m"), "vp_miss01 have no active spawn_verify roster")
         _spawn_row(panel_id="vp_miss01", panel_lanes=lanes)
         row = next(r for r in trail.query_decisions() if r["decision"] == "spawn_verify")
         trail.log_decision("note", why="internal correction", supersedes_id=row["id"])
-        self._refused(*self._merge(tenant="t-m"), "vp_miss01 have no active spawn_verify roster")
+        self._refused(*self._merge(workstream="t-m"), "vp_miss01 have no active spawn_verify roster")
         self.assertEqual({r["result"] for r in _merge_rows()}, {"refused"})
 
 

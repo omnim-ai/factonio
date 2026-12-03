@@ -30,7 +30,7 @@ from tests._mechanical_verify import (
     FORMAL,
     MECHANICAL_CHECKS,
     SHA,
-    TENANT,
+    WORKSTREAM,
     _ci,
     _feature_repo,
     _receipt,
@@ -512,7 +512,7 @@ class TestMechanicalChecksFailClosedPersisted(unittest.TestCase):
         with isolated_hermes_home() as home:
             db = home / "trail.db"
             _log(trail, db, receipt)
-            found = trail.find_mechanical_verify_receipt(tenant="t1", repo_slug="acme-sample", target_mode="pr",
+            found = trail.find_mechanical_verify_receipt(workstream="t1", repo_slug="acme-sample", target_mode="pr",
                                                             head_sha=SHA, pr_number=pr_number, db_path=db)
         self.assertIsNotNone(found)
         evidence = found["evidence"]
@@ -559,7 +559,7 @@ class TestMechanicalChecksFailClosedPersisted(unittest.TestCase):
         with isolated_hermes_home() as home:
             db = home / "trail.db"
             _log(trail, db, forged)
-            found = trail.find_mechanical_verify_receipt(tenant="t1", repo_slug="acme-sample", target_mode="pr",
+            found = trail.find_mechanical_verify_receipt(workstream="t1", repo_slug="acme-sample", target_mode="pr",
                                                             head_sha=SHA, pr_number=1, db_path=db)
         if found is not None:
             self.assertFalse(fv.validate_mechanical_verify_receipt(found["evidence"], target_mode="pr",
@@ -694,7 +694,7 @@ class TestGateVerifyOnCiRegistry(unittest.TestCase):
 
 
 def _log(trail: Any, db: Path, receipt: dict[str, Any], **kw: Any) -> dict[str, Any]:
-    kw.setdefault("tenant", "t1")
+    kw.setdefault("workstream", "t1")
     kw.setdefault("repo_slug", "acme-sample")
     kw.setdefault("phase", "verify")
     kw.setdefault("why", "Mechanical Verification on the exact head")
@@ -707,7 +707,7 @@ class TestTrailReceipts(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             db = home / "trail.db"
-            find = dict(tenant="t1", repo_slug="acme-sample", target_mode="pr", head_sha=SHA, pr_number=7, db_path=db)
+            find = dict(workstream="t1", repo_slug="acme-sample", target_mode="pr", head_sha=SHA, pr_number=7, db_path=db)
             self.assertIsNone(trail.find_mechanical_verify_receipt(**find))
             self.assertFalse(db.exists())
 
@@ -715,13 +715,13 @@ class TestTrailReceipts(unittest.TestCase):
             newest = _log(trail, db, _receipt(public_errors=["lint failed"]))
             _log(trail, db, _receipt(pr_number=8))
             _log(trail, db, _receipt(head_sha=OTHER_SHA))
-            _log(trail, db, _receipt(), tenant="t2")
+            _log(trail, db, _receipt(), workstream="t2")
             _log(trail, db, _receipt(), repo_slug="other-repo")
             found = trail.find_mechanical_verify_receipt(**find)
             self.assertEqual(found["id"], newest["id"])
             self.assertEqual(found["evidence"]["status"], "fail")
 
-            fix = trail.log_decision("mechanical_verify", tenant="t1", repo_slug="acme-sample", phase="verify",
+            fix = trail.log_decision("mechanical_verify", workstream="t1", repo_slug="acme-sample", phase="verify",
                                      why="correction", evidence=_receipt(), result="pass", supersedes_id=newest["id"],
                                      db_path=db)
             self.assertEqual(trail.find_mechanical_verify_receipt(**find)["id"], fix["id"])
@@ -735,7 +735,7 @@ class TestTrailReceipts(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             db = home / "trail.db"
-            find = dict(tenant="t1", repo_slug="acme-sample", target_mode="pr", head_sha=SHA, pr_number=7, db_path=db)
+            find = dict(workstream="t1", repo_slug="acme-sample", target_mode="pr", head_sha=SHA, pr_number=7, db_path=db)
             legacy = _log(trail, db, _receipt())
             api = _log(trail, db, {**_receipt(), "unit": "api"})
             unscoped = _log(trail, db, {**_receipt(), "unit": None})
@@ -763,12 +763,12 @@ class TestTrailReceipts(unittest.TestCase):
             local = _receipt(target_mode="local", pr_number=None, branch="feat/x", base_branch="main",
                              ci_gate=_ci(mode="local"))
             row = _log(trail, db, local)
-            kw = dict(tenant="t1", repo_slug="acme-sample", target_mode="local", head_sha=SHA, db_path=db)
+            kw = dict(workstream="t1", repo_slug="acme-sample", target_mode="local", head_sha=SHA, db_path=db)
             self.assertEqual(trail.find_mechanical_verify_receipt(branch="feat/x", **kw)["id"], row["id"])
             self.assertIsNone(trail.find_mechanical_verify_receipt(branch="feat/y", **kw))
             self.assertIsNone(trail.find_mechanical_verify_receipt(
-                tenant="t1", repo_slug="acme-sample", target_mode="pr", head_sha=SHA, pr_number=7, db_path=db))
-            bad = ({"target_mode": "x"}, {"head_sha": "abc"}, {"branch": ""}, {"branch": None}, {"tenant": ""},
+                workstream="t1", repo_slug="acme-sample", target_mode="pr", head_sha=SHA, pr_number=7, db_path=db))
+            bad = ({"target_mode": "x"}, {"head_sha": "abc"}, {"branch": ""}, {"branch": None}, {"workstream": ""},
                    {"repo_slug": " "}, {"branch": "feat/x", "base_branch": ""}, {"branch": "a\x00b"})
             for over in bad:
                 with self.subTest(over=over), self.assertRaises(ValueError):
@@ -785,7 +785,7 @@ class TestTrailReceipts(unittest.TestCase):
             row = _log(trail, db, _receipt(), repo_slug="acme/sample")
             self.assertEqual(row["repo_slug"], "acme-sample")
             for slug in ("acme-sample", "acme/sample"):
-                found = trail.find_mechanical_verify_receipt(tenant="t1", repo_slug=slug, target_mode="pr",
+                found = trail.find_mechanical_verify_receipt(workstream="t1", repo_slug=slug, target_mode="pr",
                                                                 head_sha=SHA, pr_number=7, db_path=db)
                 self.assertEqual(found["id"], row["id"], slug)
 
@@ -801,11 +801,11 @@ class TestTrailReceipts(unittest.TestCase):
             local = _receipt(target_mode="local", pr_number=None, branch="holdout-branch", base_branch="main",
                              ci_gate=_ci(mode="local"))
             _log(trail, db, local)
-            _log(trail, db, _receipt(), tenant="holdout-tenant")
-            trail.log_decision("mechanical_verify", tenant="t1", repo_slug="acme-sample", phase="verify", why="x",
+            _log(trail, db, _receipt(), workstream="holdout-workstream")
+            trail.log_decision("mechanical_verify", workstream="t1", repo_slug="acme-sample", phase="verify", why="x",
                                evidence={"status": "pass", "target_mode": "pr", "pr_number": 9}, result="pass",
                                db_path=db)
-            out = trail.mechanical_verify_from_trail(["t1", "t2", "holdout-tenant", "", None], db_path=db)
+            out = trail.mechanical_verify_from_trail(["t1", "t2", "holdout-workstream", "", None], db_path=db)
             self.assertEqual(set(out), {"t1", "t2"})
             self.assertEqual(out["t2"], [])
             by_target = {(g["target_mode"], g["pr_number"] or g["branch"]): g for g in out["t1"]}
@@ -831,7 +831,7 @@ class TestTrailReceipts(unittest.TestCase):
             bad.mkdir()
             self.assertEqual(trail.mechanical_verify_from_trail(["t1"], db_path=bad), {})
             self.assertIsNone(trail.find_mechanical_verify_receipt(
-                tenant="t1", repo_slug="r", target_mode="pr", head_sha=SHA, pr_number=1, db_path=bad))
+                workstream="t1", repo_slug="r", target_mode="pr", head_sha=SHA, pr_number=1, db_path=bad))
 
 
 class TestTrailAuditSemantics(unittest.TestCase):
@@ -849,17 +849,17 @@ class TestTrailAuditSemantics(unittest.TestCase):
             pending = _log(trail, db, _receipt(ci_gate=_ci("always", pr_gate_result=_gate(
                 review_automation_running=True)), mechanical_checks={"status": "skipped"}), why="CI pending; skip_gate")
             self.assertEqual((blocked["result"], pending["result"]), ("fail", "pending"))
-            audit = trail.audit_trail_evidence(tenant="t1", db_path=db)
+            audit = trail.audit_trail_evidence(workstream="t1", db_path=db)
             self.assertEqual(self._kinds(audit, blocked["id"]), ["unclosed_escalation"])
             self.assertEqual(self._kinds(audit, pending["id"]), [])
-            attention = trail.query_decisions(tenant="t1", signal="attention", db_path=db)
+            attention = trail.query_decisions(workstream="t1", signal="attention", db_path=db)
             self.assertIn(blocked["id"], [r["id"] for r in attention])
 
             passed = _log(trail, db, _receipt())
-            audit = trail.audit_trail_evidence(tenant="t1", db_path=db)
+            audit = trail.audit_trail_evidence(workstream="t1", db_path=db)
             self.assertEqual(self._kinds(audit, blocked["id"]), [])
             self.assertEqual(self._kinds(audit, passed["id"]), [])
-            attention = [r["id"] for r in trail.query_decisions(tenant="t1", signal="attention", db_path=db)]
+            attention = [r["id"] for r in trail.query_decisions(workstream="t1", signal="attention", db_path=db)]
             self.assertIn(blocked["id"], attention)
             self.assertNotIn(passed["id"], attention)
 
@@ -869,20 +869,20 @@ class TestTrailAuditSemantics(unittest.TestCase):
         with isolated_hermes_home() as home:
             db = home / "trail.db"
             row = _log(trail, db, {**_receipt(public_errors=["x"]), "skip_gate": True})
-            self.assertIn("gate_loosening", self._kinds(trail.audit_trail_evidence(tenant="t1", db_path=db), row["id"]))
+            self.assertIn("gate_loosening", self._kinds(trail.audit_trail_evidence(workstream="t1", db_path=db), row["id"]))
 
     def test_fail_result_escalates_for_any_decision(self):
         from factonio import trail
 
         with isolated_hermes_home() as home:
             db = home / "trail.db"
-            row = trail.log_decision("verify_diff", tenant="t1", phase="verify", why="diff rejected",
+            row = trail.log_decision("verify_diff", workstream="t1", phase="verify", why="diff rejected",
                                      evidence={"pr_number": 5}, result="fail", db_path=db)
             self.assertIn("unclosed_escalation",
-                          self._kinds(trail.audit_trail_evidence(tenant="t1", db_path=db), row["id"]))
-            trail.log_decision("merge_pr", tenant="t1", phase="merge", why="merged", evidence={"pr_number": 5},
+                          self._kinds(trail.audit_trail_evidence(workstream="t1", db_path=db), row["id"]))
+            trail.log_decision("merge_pr", workstream="t1", phase="merge", why="merged", evidence={"pr_number": 5},
                                result="merged", db_path=db)
-            self.assertEqual(self._kinds(trail.audit_trail_evidence(tenant="t1", db_path=db), row["id"]), [])
+            self.assertEqual(self._kinds(trail.audit_trail_evidence(workstream="t1", db_path=db), row["id"]), [])
 
 
 class TestTrailAuditGateLooseningOverrides(unittest.TestCase):
@@ -893,9 +893,9 @@ class TestTrailAuditGateLooseningOverrides(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             db = home / "trail.db"
-            row = trail.log_decision("mechanical_verify", tenant="t1", repo_slug="acme-sample", phase="verify",
+            row = trail.log_decision("mechanical_verify", workstream="t1", repo_slug="acme-sample", phase="verify",
                                      why="Mechanical Verification", evidence=receipt, result=result, db_path=db)
-            audit = trail.audit_trail_evidence(tenant="t1", db_path=db)
+            audit = trail.audit_trail_evidence(workstream="t1", db_path=db)
         return [f["kind"] for f in audit["findings"] if f["decision_id"] == row["id"]]
 
     def test_scalar_truthy_override_is_flagged_on_every_result(self):
@@ -935,11 +935,11 @@ class TestTrailAuditFailTargetScope(unittest.TestCase):
             db = home / "trail.db"
             row = _log(trail, db, failing)
             self.assertEqual(row["result"], "fail")
-            kw: dict[str, Any] = {"tenant": "t1", "repo_slug": "acme-sample", "phase": "verify", "why": "resolved"}
+            kw: dict[str, Any] = {"workstream": "t1", "repo_slug": "acme-sample", "phase": "verify", "why": "resolved"}
             kw.update(resolve_kw)
             trail.log_decision(kw.pop("decision", "mechanical_verify"), evidence=resolving,
                                result=kw.pop("result", "pass"), db_path=db, **kw)
-            audit = trail.audit_trail_evidence(tenant="t1", db_path=db)
+            audit = trail.audit_trail_evidence(workstream="t1", db_path=db)
         return "unclosed_escalation" in [f["kind"] for f in audit["findings"] if f["decision_id"] == row["id"]]
 
     def _local(self, branch: str, base: str = "main", **over: Any) -> dict[str, Any]:
@@ -965,7 +965,7 @@ class TestTrailAuditFailTargetScope(unittest.TestCase):
             db = home / "trail.db"
             row = _log(trail, db, failing, card_id="c1")
             _log(trail, db, _receipt(pr_number=8), card_id="c1")
-            kinds = [f["kind"] for f in trail.audit_trail_evidence(tenant="t1", db_path=db)["findings"]
+            kinds = [f["kind"] for f in trail.audit_trail_evidence(workstream="t1", db_path=db)["findings"]
                      if f["decision_id"] == row["id"]]
         self.assertIn("unclosed_escalation", kinds)
 
@@ -983,15 +983,15 @@ class TestTrailAuditFailTargetScope(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             db = home / "trail.db"
-            row = trail.log_decision("verify_diff", tenant="t1", repo_slug="acme-sample", phase="verify", why="x",
+            row = trail.log_decision("verify_diff", workstream="t1", repo_slug="acme-sample", phase="verify", why="x",
                                      evidence=failing, result="fail", card_id="c1", db_path=db)
-            trail.log_decision("verify_diff", tenant="t1", repo_slug="acme-sample", phase="verify", why="y",
+            trail.log_decision("verify_diff", workstream="t1", repo_slug="acme-sample", phase="verify", why="y",
                                evidence={"verdict": "pass"}, result="pass", card_id="c2", db_path=db)
-            audit = trail.audit_trail_evidence(tenant="t1", db_path=db)
+            audit = trail.audit_trail_evidence(workstream="t1", db_path=db)
             self.assertIn(row["id"], [f["decision_id"] for f in audit["findings"]])
-            trail.log_decision("verify_diff", tenant="t1", repo_slug="acme-sample", phase="verify", why="z",
+            trail.log_decision("verify_diff", workstream="t1", repo_slug="acme-sample", phase="verify", why="z",
                                evidence={"verdict": "pass"}, result="pass", card_id="c1", db_path=db)
-            audit = trail.audit_trail_evidence(tenant="t1", db_path=db)
+            audit = trail.audit_trail_evidence(workstream="t1", db_path=db)
             self.assertNotIn("unclosed_escalation",
                              [f["kind"] for f in audit["findings"] if f["decision_id"] == row["id"]])
 
@@ -1031,10 +1031,10 @@ def _stacked_removal_repo(home: Path) -> tuple[Path, str]:
 _REMOVALS = (("verify.md", "harness.json"), ("verify.md",), ("harness.json",))
 
 
-def _holdout(files: dict[str, str], tenant: str = TENANT) -> Path:
+def _holdout(files: dict[str, str], workstream: str = WORKSTREAM) -> Path:
     from factonio.config import holdout_dir_path
 
-    top = holdout_dir_path(tenant)
+    top = holdout_dir_path(workstream)
     for rel, text in files.items():
         _write(top, rel, text)
     return top
@@ -1071,8 +1071,8 @@ class _RunnerSpy:
         return {**res, **(self.override or {})}
 
 
-def _receipt_rows(tenant: str = TENANT) -> list[dict[str, Any]]:
-    return _trail_rows("mechanical_verify", tenant)
+def _receipt_rows(workstream: str = WORKSTREAM) -> list[dict[str, Any]]:
+    return _trail_rows("mechanical_verify", workstream)
 
 
 def _offline() -> Any:
@@ -1346,7 +1346,7 @@ class TestRunMechanicalVerifyLocal(unittest.TestCase):
                     fault = _GitFault(("-c", "core.hooksPath=/dev/null", "checkout"))
                     with fault.patch():
                         failed = run_mechanical_verify_local(str(repo), head_sha=head, base_ref="refs/heads/main")
-                        spawned = spawn_verification_pair("acme/svc", TENANT, branch="feat", head_sha=head)
+                        spawned = spawn_verification_pair("acme/svc", WORKSTREAM, branch="feat", head_sha=head)
                     self.assertEqual(list(scratch.iterdir()), [], "partial clone left behind")
                 self.assertFalse(marker.exists(), "registered post-checkout / core.hooksPath hooks never run")
                 self.assertEqual((failed["mechanical_checks"]["status"], failed["mechanical_checks"]["ok"]), ("fail", False))
@@ -1413,7 +1413,7 @@ class TestRunMechanicalVerify(unittest.TestCase):
             repo, _, head = _feature_repo(home)
             _register_repo(repo, publish_policy="ask")
             spy = _RunnerSpy()
-            first = run_mechanical_verify("acme/svc", TENANT, branch="feat", head_sha=head, run_mechanical_checks_fn=spy)
+            first = run_mechanical_verify("acme/svc", WORKSTREAM, branch="feat", head_sha=head, run_mechanical_checks_fn=spy)
             self.assertEqual((first["status"], first["ok"], first["reused"]), ("pass", True, False))
             self.assertEqual(first["receipt"]["ci_gate"]["status"], "skipped")
             rows = _receipt_rows()
@@ -1421,9 +1421,9 @@ class TestRunMechanicalVerify(unittest.TestCase):
             self.assertEqual((rows[0]["phase"], rows[0]["result"], rows[0]["id"]), ("verify", "pass", first["decision_id"]))
             self.assertEqual(rows[0]["evidence"]["head_sha"], head)
             self.assertEqual((rows[0]["evidence"]["branch"], rows[0]["evidence"]["base_branch"]), ("feat", "main"))
-            again = run_mechanical_verify("acme/svc", TENANT, branch="feat", head_sha=head, run_mechanical_checks_fn=spy)
+            again = run_mechanical_verify("acme/svc", WORKSTREAM, branch="feat", head_sha=head, run_mechanical_checks_fn=spy)
             self.assertEqual((again["reused"], again["decision_id"], spy.calls), (True, first["decision_id"], 1))
-            forced = run_mechanical_verify("acme/svc", TENANT, branch="feat", head_sha=head, run_mechanical_checks_fn=spy,
+            forced = run_mechanical_verify("acme/svc", WORKSTREAM, branch="feat", head_sha=head, run_mechanical_checks_fn=spy,
                                               force_rerun=True)
             self.assertEqual((forced["reused"], spy.calls, len(_receipt_rows())), (False, 2, 2))
 
@@ -1434,12 +1434,12 @@ class TestRunMechanicalVerify(unittest.TestCase):
             repo, _, head = _feature_repo(home)
             _register_repo(repo)
             spy = _RunnerSpy()
-            run_mechanical_verify("acme/svc", TENANT, branch="feat", head_sha=head, run_mechanical_checks_fn=spy)
+            run_mechanical_verify("acme/svc", WORKSTREAM, branch="feat", head_sha=head, run_mechanical_checks_fn=spy)
             _git(repo, "checkout", "-q", "feat")
             _write(repo, "svc/core.py", "X = 2\n")
             new_head = _commit_all(repo, "next")
             _git(repo, "checkout", "-q", "main")
-            res = run_mechanical_verify("acme/svc", TENANT, branch="feat", head_sha=new_head, run_mechanical_checks_fn=spy)
+            res = run_mechanical_verify("acme/svc", WORKSTREAM, branch="feat", head_sha=new_head, run_mechanical_checks_fn=spy)
             self.assertEqual((res["reused"], res["head_sha"], spy.calls), (False, new_head, 2))
 
     def test_local_head_drift_fails_without_running(self):
@@ -1449,7 +1449,7 @@ class TestRunMechanicalVerify(unittest.TestCase):
             repo, base, _ = _feature_repo(home)
             _register_repo(repo)
             spy = _RunnerSpy()
-            res = run_mechanical_verify("acme/svc", TENANT, branch="feat", head_sha=base, run_mechanical_checks_fn=spy)
+            res = run_mechanical_verify("acme/svc", WORKSTREAM, branch="feat", head_sha=base, run_mechanical_checks_fn=spy)
             self.assertEqual((res["status"], spy.calls), ("fail", 0))
             self.assertIn("head_drift", res["public_errors"][0])
 
@@ -1460,13 +1460,13 @@ class TestRunMechanicalVerify(unittest.TestCase):
             repo, _, head = _feature_repo(home)
             _register_repo(repo)
             spy = _RunnerSpy()
-            first = run_mechanical_verify("acme/svc", TENANT, branch="feat", head_sha=head, run_mechanical_checks_fn=spy)
+            first = run_mechanical_verify("acme/svc", WORKSTREAM, branch="feat", head_sha=head, run_mechanical_checks_fn=spy)
             self.assertEqual(first["status"], "pass")
             _git(repo, "checkout", "-q", "feat")
             _write(repo, "svc/core.py", "X = 3\n")
             _commit_all(repo, "moved on")
             _git(repo, "checkout", "-q", "main")
-            res = spawn_verification_pair("acme/svc", TENANT, branch="feat", head_sha=head, run_mechanical_checks_fn=spy)
+            res = spawn_verification_pair("acme/svc", WORKSTREAM, branch="feat", head_sha=head, run_mechanical_checks_fn=spy)
             self.assertEqual((res["ok"], res["blocked_by"], res["mechanical_verify_status"]),
                              (False, "mechanical_verification", "fail"))
             self.assertFalse(res["reused"])
@@ -1487,13 +1487,13 @@ class TestRunMechanicalVerify(unittest.TestCase):
                 _register_repo(repo, gate_verify_on_ci=policy)
                 red = _GateStub(_green(head, checks={"passed": [], "failed": ["ci"], "pending": []}))
                 spy = _RunnerSpy()
-                res = run_mechanical_verify("acme/svc", TENANT, 7, head_sha=head, rigor=rigor, pr_gate_fn=red,
+                res = run_mechanical_verify("acme/svc", WORKSTREAM, 7, head_sha=head, rigor=rigor, pr_gate_fn=red,
                                                run_mechanical_checks_fn=spy)
                 self.assertEqual((red.calls, res["ci_required"]), (1, required),
                                  "a PR's actual base is always resolved from live metadata")
                 self.assertEqual(res["status"], "fail" if required else "pass")
                 self.assertEqual(spy.calls, 0 if required else 1, "a failing required CI skips local compute")
-                local = run_mechanical_verify("acme/svc", TENANT, branch="feat", head_sha=head, rigor=rigor,
+                local = run_mechanical_verify("acme/svc", WORKSTREAM, branch="feat", head_sha=head, rigor=rigor,
                                                  pr_gate_fn=red, run_mechanical_checks_fn=spy)
                 self.assertEqual((local["status"], local["receipt"]["ci_gate"]["status"]), ("pass", "skipped"))
                 self.assertEqual(red.calls, 1, "local targets never query remote CI")
@@ -1505,11 +1505,11 @@ class TestRunMechanicalVerify(unittest.TestCase):
             repo, _, head = _feature_repo(home)
             _register_repo(repo, gate_verify_on_ci="always")
             gate = _GateStub(_green(head, checks={"passed": [], "failed": [], "pending": ["ci"]}))
-            pending = run_mechanical_verify("acme/svc", TENANT, 7, head_sha=head, pr_gate_fn=gate)
+            pending = run_mechanical_verify("acme/svc", WORKSTREAM, 7, head_sha=head, pr_gate_fn=gate)
             self.assertEqual((pending["status"], pending["ok"]), ("pending", False))
             self.assertEqual(pending["receipt"]["mechanical_checks"]["status"], "skipped")
             gate.result = _green(head)
-            settled = run_mechanical_verify("acme/svc", TENANT, 7, head_sha=head, pr_gate_fn=gate)
+            settled = run_mechanical_verify("acme/svc", WORKSTREAM, 7, head_sha=head, pr_gate_fn=gate)
             self.assertEqual((settled["status"], settled["reused"]), ("pass", False))
             self.assertEqual([r["result"] for r in _receipt_rows()], ["pass", "pending"])
 
@@ -1520,10 +1520,10 @@ class TestRunMechanicalVerify(unittest.TestCase):
             repo, _, head = _feature_repo(home)
             _register_repo(repo)
             spy, gate = _RunnerSpy(), _GateStub(_green(head))
-            std = run_mechanical_verify("acme/svc", TENANT, 7, head_sha=head, run_mechanical_checks_fn=spy, pr_gate_fn=gate)
+            std = run_mechanical_verify("acme/svc", WORKSTREAM, 7, head_sha=head, run_mechanical_checks_fn=spy, pr_gate_fn=gate)
             self.assertEqual((std["receipt"]["ci_gate"]["status"], gate.calls), ("skipped", 1))
             self.assertEqual(std["receipt"]["ci_gate"]["checks_passed"], 0, "a skipped CI pre-gate counts nothing")
-            high = run_mechanical_verify("acme/svc", TENANT, 7, head_sha=head, rigor="high", run_mechanical_checks_fn=spy,
+            high = run_mechanical_verify("acme/svc", WORKSTREAM, 7, head_sha=head, rigor="high", run_mechanical_checks_fn=spy,
                                             pr_gate_fn=gate)
             self.assertEqual((high["status"], high["receipt"]["ci_gate"]["status"], spy.calls), ("pass", "pass", 1))
             self.assertNotEqual(high["decision_id"], std["decision_id"])
@@ -1535,9 +1535,9 @@ class TestRunMechanicalVerify(unittest.TestCase):
         with isolated_hermes_home() as home:
             repo, _, head = _feature_repo(home)
             _register_repo(repo, gate_verify_on_ci="always")
-            res = run_mechanical_verify("acme/svc", TENANT, 7, pr_gate_fn=_GateStub(_green(head)))
+            res = run_mechanical_verify("acme/svc", WORKSTREAM, 7, pr_gate_fn=_GateStub(_green(head)))
             self.assertEqual((res["status"], res["head_sha"]), ("pass", head))
-            other = run_mechanical_verify("acme/svc", TENANT, 7, head_sha="e" * 40,
+            other = run_mechanical_verify("acme/svc", WORKSTREAM, 7, head_sha="e" * 40,
                                              pr_gate_fn=_GateStub(_green(head)))
             self.assertEqual(other["status"], "fail")
 
@@ -1553,7 +1553,7 @@ class TestRunMechanicalVerify(unittest.TestCase):
             with self.subTest(label), isolated_hermes_home() as home:
                 repo, _, head = _feature_repo(home)
                 _register_repo(repo)
-                res = run_mechanical_verify("acme/svc", TENANT, branch="feat", head_sha=head,
+                res = run_mechanical_verify("acme/svc", WORKSTREAM, branch="feat", head_sha=head,
                                                run_mechanical_checks_fn=_RunnerSpy(override))
                 self.assertEqual((res["status"], res["ok"]), ("fail", False))
                 self.assertTrue(res["reasons"])
@@ -1567,7 +1567,7 @@ class TestRunMechanicalVerify(unittest.TestCase):
             _register_repo(repo)
             top = _holdout({"leaky_name_check.py": "print(open(__file__).read()); raise SystemExit(1)\n"})
             leak = {"public_errors": [f"hook printed {top}/leaky_name_check.py"]}
-            res = run_mechanical_verify("acme/svc", TENANT, branch="feat", head_sha=head,
+            res = run_mechanical_verify("acme/svc", WORKSTREAM, branch="feat", head_sha=head,
                                            run_mechanical_checks_fn=_RunnerSpy(leak))
             self.assertEqual(res["status"], "fail")
             self.assertNotIn("scenario_symptom_errors", res)
@@ -1584,9 +1584,9 @@ class TestRunMechanicalVerify(unittest.TestCase):
             _register_repo(repo)
             for kwargs in ({"gate_verify_on_ci": "sometimes"}, {"gate_verify_on_ci": ""}, {"rigor": "extreme"}):
                 with self.subTest(**kwargs), self.assertRaises(ValueError):
-                    run_mechanical_verify("acme/svc", TENANT, branch="feat", head_sha=head, **kwargs)
+                    run_mechanical_verify("acme/svc", WORKSTREAM, branch="feat", head_sha=head, **kwargs)
             with self.assertRaises(ValueError):
-                run_mechanical_verify("acme/svc", TENANT, 7, branch="feat", head_sha=head)
+                run_mechanical_verify("acme/svc", WORKSTREAM, 7, branch="feat", head_sha=head)
             self.assertEqual(_receipt_rows(), [])
 
 
@@ -1600,7 +1600,7 @@ class TestSpawnGate(unittest.TestCase):
             for checks, status in (({"passed": [], "failed": ["ci"], "pending": []}, "fail"),
                                    ({"passed": [], "failed": [], "pending": ["ci"]}, "pending")):
                 with self.subTest(status):
-                    res = spawn_verification_pair("acme/svc", TENANT, 7, head_sha=head,
+                    res = spawn_verification_pair("acme/svc", WORKSTREAM, 7, head_sha=head,
                                                   pr_gate_fn=_GateStub(_green(head, checks=checks)))
                     self.assertEqual((res["ok"], res["blocked_by"], res["mechanical_verify_status"]),
                                      (False, "mechanical_verification", status))
@@ -1609,7 +1609,7 @@ class TestSpawnGate(unittest.TestCase):
                     self.assertEqual(res["mechanical_verify_receipt"]["status"], status)
                     self.assertTrue(res["mechanical_verify_reasons"])
                     self.assertEqual(_task_count(), 0)
-            self.assertEqual(_trail_rows("spawn_verify", TENANT), [])
+            self.assertEqual(_trail_rows("spawn_verify", WORKSTREAM), [])
 
     def test_high_rigor_panel_is_gated_too(self):
         from factonio.orchestrator import spawn_verification_pair
@@ -1618,10 +1618,10 @@ class TestSpawnGate(unittest.TestCase):
             repo, _, head = _feature_repo(home)
             _register_repo(repo)
             red = _GateStub(_green(head, checks={"passed": [], "failed": ["ci"], "pending": []}))
-            res = spawn_verification_pair("acme/svc", TENANT, 7, head_sha=head, rigor="high", panel_models=TWO_VENDORS,
+            res = spawn_verification_pair("acme/svc", WORKSTREAM, 7, head_sha=head, rigor="high", panel_models=TWO_VENDORS,
                                           pr_gate_fn=red)
             self.assertEqual((res["ok"], res["mechanical_verify_status"], _task_count()), (False, "fail", 0))
-            ok = spawn_verification_pair("acme/svc", TENANT, 7, head_sha=head, rigor="high", panel_models=TWO_VENDORS,
+            ok = spawn_verification_pair("acme/svc", WORKSTREAM, 7, head_sha=head, rigor="high", panel_models=TWO_VENDORS,
                                          pr_gate_fn=_GateStub(_green(head)))
             self.assertTrue(ok["ok"], ok)
             self.assertEqual(len(ok["spawned_cards"]), 4)
@@ -1637,7 +1637,7 @@ class TestSpawnGate(unittest.TestCase):
             _register_repo(repo)
             bad = {"mechanical_checks": {"status": "fail", "ran": True, "ok": False, "hooks_ok": False},
                    "public_errors": ["Required hook 'arch' failed"]}
-            res = spawn_verification_pair("acme/svc", TENANT, branch="feat", head_sha=head,
+            res = spawn_verification_pair("acme/svc", WORKSTREAM, branch="feat", head_sha=head,
                                           run_mechanical_checks_fn=_RunnerSpy(bad))
             self.assertEqual((res["ok"], res["blocked_by"], _task_count()), (False, "mechanical_verification", 0))
             self.assertEqual(res["public_errors"], ["Required hook 'arch' failed"])
@@ -1648,7 +1648,7 @@ class TestSpawnGate(unittest.TestCase):
         with isolated_hermes_home() as home:
             repo, _, head = _feature_repo(home)
             _register_repo(repo)
-            res = spawn_verification_pair("acme/svc", TENANT, branch="feat", head_sha=head, mechanical_only=True)
+            res = spawn_verification_pair("acme/svc", WORKSTREAM, branch="feat", head_sha=head, mechanical_only=True)
             self.assertEqual((res["ok"], res["status"], res["mechanical_only"]), (True, "pass", True))
             self.assertEqual((res["spawned_cards"], _task_count()), ([], 0))
             self.assertEqual(res["mechanical_verify_decision_id"], _receipt_rows()[0]["id"])
@@ -1659,7 +1659,7 @@ class TestSpawnGate(unittest.TestCase):
         with isolated_hermes_home() as home:
             repo, _, head = _feature_repo(home)
             _register_repo(repo)
-            res = spawn_verification_pair("acme/svc", TENANT, branch="feat", head_sha=head)
+            res = spawn_verification_pair("acme/svc", WORKSTREAM, branch="feat", head_sha=head)
             self.assertTrue(res["ok"], res)
             did = res["mechanical_verify_decision_id"]
             diff = _get_task(res["verify_code_task_id"]).body
@@ -1676,7 +1676,7 @@ class TestSpawnGate(unittest.TestCase):
             self.assertIn("### Mechanical Verification (Passed — Exploratory Checks Only)", bb)
             self.assertIn("Execute ONLY Exploratory Checks", bb)
             self.assertNotIn("--run-hooks", bb, "Mechanical Verification already proved the hooks on this head")
-            row = _trail_rows("spawn_verify", TENANT)[0]
+            row = _trail_rows("spawn_verify", WORKSTREAM)[0]
             self.assertEqual(row["evidence"]["mechanical_verify_decision_id"], did)
             self.assertEqual(row["evidence"]["mechanical_verify"]["status"], "pass")
             self.assertEqual(sorted(res["spawned_cards"]), sorted([res["verify_code_task_id"],
@@ -1688,13 +1688,13 @@ class TestSpawnGate(unittest.TestCase):
         with isolated_hermes_home() as home:
             repo, _, head = _feature_repo(home, globs=["svc/*.py"])
             _register_repo(repo)
-            res = spawn_verification_pair("acme/svc", TENANT, branch="feat", head_sha=head, has_ui=False)
+            res = spawn_verification_pair("acme/svc", WORKSTREAM, branch="feat", head_sha=head, has_ui=False)
             self.assertTrue(res["ok"], res)
             self.assertEqual(res["verification_mode"]["diff_mode"], "fast_path")
             self.assertEqual((res["blackbox_mode"], res["verify_behavior_task_id"]), ("mechanical_only", None))
             self.assertEqual(res["spawned_cards"], [res["verify_code_task_id"]])
             self.assertEqual(_task_count(), 1)
-            unknown_ui = spawn_verification_pair("acme/svc", TENANT + "-ui", branch="feat", head_sha=head)
+            unknown_ui = spawn_verification_pair("acme/svc", WORKSTREAM + "-ui", branch="feat", head_sha=head)
             self.assertEqual(unknown_ui["blackbox_mode"], "full", "unknown has_ui never earns the fast path")
 
     def test_caller_fast_path_never_overrides_a_real_receipt(self):
@@ -1704,7 +1704,7 @@ class TestSpawnGate(unittest.TestCase):
         with isolated_hermes_home() as home:
             repo, _, head = _feature_repo(home, globs=["svc/*.py"])
             _register_repo(repo)
-            res = spawn_verification_pair("acme/svc", TENANT, branch="feat", head_sha=head, has_ui=True,
+            res = spawn_verification_pair("acme/svc", WORKSTREAM, branch="feat", head_sha=head, has_ui=True,
                                           fast_path=_eligible_fast_path())
             self.assertEqual((res["verification_mode"]["diff_mode"], res["blackbox_mode"]), ("full", "full"))
 
@@ -1715,7 +1715,7 @@ class TestSpawnGate(unittest.TestCase):
             repo, _, head = _feature_repo(home, harness=False)
             _register_repo(repo)
             _holdout({"check.py": "pass\n"})
-            res = spawn_verification_pair("acme/svc", TENANT, branch="feat", head_sha=head)
+            res = spawn_verification_pair("acme/svc", WORKSTREAM, branch="feat", head_sha=head)
             self.assertTrue(res["ok"], res)
             diff = _get_task(res["verify_code_task_id"]).body
             bb = _get_task(res["verify_behavior_task_id"]).body
@@ -1732,7 +1732,7 @@ class TestSpawnGate(unittest.TestCase):
             with self.subTest(removed=removed), isolated_hermes_home() as home:
                 repo, head = _harness_removal_repo(home, *removed)
                 _register_repo(repo)
-                res = spawn_verification_pair("acme/svc", TENANT, branch="feat", head_sha=head)
+                res = spawn_verification_pair("acme/svc", WORKSTREAM, branch="feat", head_sha=head)
                 self.assertEqual((res["ok"], res["blocked_by"], res["mechanical_verify_status"]),
                                  (False, "mechanical_verification", "fail"))
                 self.assertEqual((res["spawned_cards"], _task_count()), ([], 0))
@@ -1745,7 +1745,7 @@ class TestSpawnGate(unittest.TestCase):
         with isolated_hermes_home() as home:
             repo, _, head = _feature_repo(home, harness=False)
             _register_repo(repo)
-            res = spawn_verification_pair("acme/svc", TENANT, branch="feat", head_sha=head)
+            res = spawn_verification_pair("acme/svc", WORKSTREAM, branch="feat", head_sha=head)
             self.assertTrue(res["ok"], res)
             self.assertEqual(len(res["spawned_cards"]), 2)
 
@@ -1755,7 +1755,7 @@ class TestSpawnGate(unittest.TestCase):
         with isolated_hermes_home() as home:
             repo, _, _ = _feature_repo(home, harness=False)
             _register_repo(repo)
-            res = spawn_verification_pair("acme/svc", TENANT, 7, head_sha="f" * 40,
+            res = spawn_verification_pair("acme/svc", WORKSTREAM, 7, head_sha="f" * 40,
                                           pr_gate_fn=_GateStub(_green("f" * 40)))
             self.assertEqual((res["ok"], res["blocked_by"], res["mechanical_verify_status"]),
                              (False, "mechanical_verification", "fail"))
@@ -1769,7 +1769,7 @@ class TestSpawnGate(unittest.TestCase):
             plain = home / "dev" / "svc"
             plain.mkdir(parents=True)
             _register_repo(plain)
-            res = spawn_verification_pair("acme/svc", TENANT, 7, head_sha=PR_SHA, pr_gate_fn=_GateStub(_green(PR_SHA)))
+            res = spawn_verification_pair("acme/svc", WORKSTREAM, 7, head_sha=PR_SHA, pr_gate_fn=_GateStub(_green(PR_SHA)))
             self.assertTrue(res["ok"], res)
             self.assertEqual(res["mechanical_verify_status"], "pass")
             self.assertNotIn("Do Not Re-Run", _get_task(res["verify_code_task_id"]).body)
@@ -1786,7 +1786,7 @@ class TestStackedPrBase(unittest.TestCase):
                 repo, head = _stacked_removal_repo(home)
                 _register_repo(repo, gate_verify_on_ci=policy)
                 gate = _GateStub(_green(head, base_branch="stack-base"))
-                res = spawn_verification_pair("acme/svc", TENANT, 7, head_sha=head, rigor=rigor, pr_gate_fn=gate)
+                res = spawn_verification_pair("acme/svc", WORKSTREAM, 7, head_sha=head, rigor=rigor, pr_gate_fn=gate)
                 self.assertEqual((res["ok"], res["blocked_by"], res["mechanical_verify_status"]),
                                  (False, "mechanical_verification", "fail"))
                 receipt = res["mechanical_verify_receipt"]
@@ -1803,7 +1803,7 @@ class TestStackedPrBase(unittest.TestCase):
         with isolated_hermes_home() as home:
             repo, head = _stacked_removal_repo(home)
             _register_repo(repo, gate_verify_on_ci="never")
-            res = run_mechanical_verify("acme/svc", TENANT, 7, head_sha=head,
+            res = run_mechanical_verify("acme/svc", WORKSTREAM, 7, head_sha=head,
                                            pr_gate_fn=_GateStub(_green(head, base_branch="main")))
             self.assertEqual((res["status"], res["base_branch"]), ("pass", "main"))
             self.assertFalse(res["receipt"]["gate_loosening"]["loosened"])
@@ -1829,7 +1829,7 @@ class TestStackedPrBase(unittest.TestCase):
                 for label, gate in gates.items():
                     with self.subTest(policy=policy, gate=label):
                         spy = _RunnerSpy()
-                        res = spawn_verification_pair("acme/svc", TENANT, 7, head_sha=head, pr_gate_fn=gate,
+                        res = spawn_verification_pair("acme/svc", WORKSTREAM, 7, head_sha=head, pr_gate_fn=gate,
                                                       run_mechanical_checks_fn=spy)
                         self.assertEqual((res["ok"], res["blocked_by"]), (False, "mechanical_verification"))
                         self.assertEqual((res["spawned_cards"], _task_count(), spy.calls), ([], 0, 0))
@@ -1846,7 +1846,7 @@ class TestStackedPrBase(unittest.TestCase):
             repo, head = _stacked_removal_repo(home)
             _register_repo(repo, gate_verify_on_ci="never")
             spy = _RunnerSpy()
-            res = run_mechanical_verify("acme/svc", TENANT, 7, run_mechanical_checks_fn=spy,
+            res = run_mechanical_verify("acme/svc", WORKSTREAM, 7, run_mechanical_checks_fn=spy,
                                            pr_gate_fn=_GateStub(_green(head, base_branch=None)))
             self.assertEqual((res["status"], res["ok"], spy.calls), ("fail", False, 0))
             self.assertTrue(any("base_unresolved" in e for e in res["public_errors"]), res)
@@ -1858,12 +1858,12 @@ class TestStackedPrBase(unittest.TestCase):
             repo, head = _stacked_removal_repo(home)
             _register_repo(repo, gate_verify_on_ci="never")
             spy, gate = _RunnerSpy(), _GateStub(_green(head, base_branch="main"))
-            first = run_mechanical_verify("acme/svc", TENANT, 7, head_sha=head, run_mechanical_checks_fn=spy, pr_gate_fn=gate)
+            first = run_mechanical_verify("acme/svc", WORKSTREAM, 7, head_sha=head, run_mechanical_checks_fn=spy, pr_gate_fn=gate)
             self.assertEqual((first["status"], first["receipt"]["base_branch"]), ("pass", "main"))
-            again = run_mechanical_verify("acme/svc", TENANT, 7, head_sha=head, run_mechanical_checks_fn=spy, pr_gate_fn=gate)
+            again = run_mechanical_verify("acme/svc", WORKSTREAM, 7, head_sha=head, run_mechanical_checks_fn=spy, pr_gate_fn=gate)
             self.assertEqual((again["reused"], again["decision_id"], spy.calls), (True, first["decision_id"], 1))
             gate.result = _green(head, base_branch="stack-base")
-            res = spawn_verification_pair("acme/svc", TENANT, 7, head_sha=head, run_mechanical_checks_fn=spy, pr_gate_fn=gate)
+            res = spawn_verification_pair("acme/svc", WORKSTREAM, 7, head_sha=head, run_mechanical_checks_fn=spy, pr_gate_fn=gate)
             self.assertFalse(res["reused"])
             self.assertEqual((res["ok"], res["mechanical_verify_status"], spy.calls), (False, "fail", 2))
             self.assertEqual(res["mechanical_verify_receipt"]["base_branch"], "stack-base")
@@ -1886,10 +1886,10 @@ class TestStackedPrBase(unittest.TestCase):
                                                                         "scripts_ok": True, "repo_clean": True},
                                                          gate_loosening={"checked": True, "loosened": False})
             self.assertEqual((legacy["status"], legacy["base_branch"]), ("pass", None))
-            log_decision(MECHANICAL_VERIFY_DECISION, tenant=TENANT, repo_slug="acme/svc", phase="verify",
+            log_decision(MECHANICAL_VERIFY_DECISION, workstream=WORKSTREAM, repo_slug="acme/svc", phase="verify",
                          card_id="", actor="test", evidence=legacy, result="pass", why="legacy receipt")
             spy = _RunnerSpy()
-            res = run_mechanical_verify("acme/svc", TENANT, 7, head_sha=head, run_mechanical_checks_fn=spy,
+            res = run_mechanical_verify("acme/svc", WORKSTREAM, 7, head_sha=head, run_mechanical_checks_fn=spy,
                                            pr_gate_fn=_GateStub(_green(head, base_branch="stack-base")))
             self.assertEqual((res["reused"], res["status"], spy.calls), (False, "fail", 1))
 
@@ -1915,11 +1915,11 @@ class TestUnavailableGitBaseRef(unittest.TestCase):
                 _register_repo(repo, gate_verify_on_ci=policy)
                 spy = _RunnerSpy()
                 gate = _GateStub(_green(head, base_branch="stack-base"))
-                res = spawn_verification_pair("acme/svc", TENANT, 7, head_sha=head, rigor=rigor, pr_gate_fn=gate,
+                res = spawn_verification_pair("acme/svc", WORKSTREAM, 7, head_sha=head, rigor=rigor, pr_gate_fn=gate,
                                               run_mechanical_checks_fn=spy)
                 self.assertEqual(spy.calls, 1)
                 self._assert_blocked(res, "origin/stack-base")
-                again = spawn_verification_pair("acme/svc", TENANT, 7, head_sha=head, rigor=rigor, pr_gate_fn=gate)
+                again = spawn_verification_pair("acme/svc", WORKSTREAM, 7, head_sha=head, rigor=rigor, pr_gate_fn=gate)
                 self.assertEqual((again["ok"], again["spawned_cards"], _task_count()), (False, [], 0))
 
     def test_local_missing_base_branch_fails_closed_harnessed_or_not(self):
@@ -1932,7 +1932,7 @@ class TestUnavailableGitBaseRef(unittest.TestCase):
                 else:
                     repo, _, head = _feature_repo(home, harness=False)
                 _register_repo(repo)
-                res = spawn_verification_pair("acme/svc", TENANT, branch="feat", base_branch="missing-local-base",
+                res = spawn_verification_pair("acme/svc", WORKSTREAM, branch="feat", base_branch="missing-local-base",
                                               head_sha=head)
                 self._assert_blocked(res, "refs/heads/missing-local-base")
 
@@ -1941,7 +1941,7 @@ class TestUnavailableGitBaseRef(unittest.TestCase):
         with isolated_hermes_home() as home, _offline():
             repo, head = _harness_removal_repo(home, "verify.md", "harness.json")
             _register_repo(repo)
-            code, out, _ = run("verify", "acme/svc", "--tenant", TENANT, "--branch", "feat",
+            code, out, _ = run("verify", "acme/svc", "--workstream", WORKSTREAM, "--branch", "feat",
                                "--base-branch", "missing-local-base", "--head-sha", head, "--json")
             payload = json.loads(out)
             self.assertNotEqual(code, 0)
@@ -1963,7 +1963,7 @@ class TestUnavailableGitBaseRef(unittest.TestCase):
         with isolated_hermes_home() as home:
             repo, _, head = _feature_repo(home, harness=False)
             _register_repo(repo)
-            res = spawn_verification_pair("acme/svc", TENANT, branch="feat", base_branch="main", head_sha=head)
+            res = spawn_verification_pair("acme/svc", WORKSTREAM, branch="feat", base_branch="main", head_sha=head)
             self.assertEqual((res["ok"], res["mechanical_verify_status"]), (True, "pass"))
             self.assertEqual((len(res["spawned_cards"]), _task_count()), (2, 2))
             rows = _receipt_rows()
@@ -2048,7 +2048,7 @@ class TestUnitScopedMechanicalVerify(unittest.TestCase):
             spy = _RunnerSpy()
 
             def run(unit: Optional[str]) -> dict[str, Any]:
-                return run_mechanical_verify("acme/svc", TENANT, branch="feat", head_sha=head, run_mechanical_checks_fn=spy,
+                return run_mechanical_verify("acme/svc", WORKSTREAM, branch="feat", head_sha=head, run_mechanical_checks_fn=spy,
                                                 unit=unit)
 
             api = run("api")
@@ -2067,7 +2067,7 @@ class TestUnitScopedMechanicalVerify(unittest.TestCase):
                              (True, True, True, 3))
             self.assertEqual({r["evidence"]["unit"] for r in _receipt_rows()}, {"api", "web", None})
             self.assertIn("(unit api)", next(r["why"] for r in _receipt_rows() if r["evidence"]["unit"] == "api"))
-            look = {"tenant": TENANT, "repo_slug": "acme/svc", "target_mode": "local", "head_sha": head,
+            look = {"workstream": WORKSTREAM, "repo_slug": "acme/svc", "target_mode": "local", "head_sha": head,
                     "branch": "feat"}
             for unit, decision in (("api", api["decision_id"]), ("web", web["decision_id"]),
                                    (None, unscoped["decision_id"])):
@@ -2085,17 +2085,17 @@ class TestUnitScopedMechanicalVerify(unittest.TestCase):
             _register_repo(repo)
             _holdout(_UNIT_LAYOUT)
             spy = _RunnerSpy()
-            run_mechanical_verify("acme/svc", TENANT, branch="feat", head_sha=head, run_mechanical_checks_fn=spy, unit="api")
-            look = {"tenant": TENANT, "repo_slug": "acme/svc", "target_mode": "local", "head_sha": head,
+            run_mechanical_verify("acme/svc", WORKSTREAM, branch="feat", head_sha=head, run_mechanical_checks_fn=spy, unit="api")
+            look = {"workstream": WORKSTREAM, "repo_slug": "acme/svc", "target_mode": "local", "head_sha": head,
                     "branch": "feat"}
             self.assertIsNone(find_mechanical_verify_receipt(**look))
             self.assertIsNone(find_mechanical_verify_receipt(**look, unit="web"))
-            missing = run_mechanical_verify("acme/svc", TENANT, branch="feat", head_sha=head, run_mechanical_checks_fn=spy,
+            missing = run_mechanical_verify("acme/svc", WORKSTREAM, branch="feat", head_sha=head, run_mechanical_checks_fn=spy,
                                                unit="cli")
             self.assertEqual((missing["status"], missing["ok"], missing["unit"], spy.calls), ("pass", True, "cli", 2))
             self.assertIsNone(missing["receipt"]["scenarios"], "an unresolvable unit scope stays unclassified")
             with self.assertRaises(ValueError):
-                run_mechanical_verify("acme/svc", TENANT, branch="feat", head_sha=head, run_mechanical_checks_fn=spy,
+                run_mechanical_verify("acme/svc", WORKSTREAM, branch="feat", head_sha=head, run_mechanical_checks_fn=spy,
                                          unit="API/x")
             self.assertEqual((spy.calls, len(_receipt_rows())), (2, 2))
 
@@ -2107,10 +2107,10 @@ class TestUnitScopedMechanicalVerify(unittest.TestCase):
             repo, _, head = _feature_repo(home)
             _register_repo(repo)
             _holdout(_UNIT_LAYOUT)
-            root = holdout_dir_path(TENANT)
+            root = holdout_dir_path(WORKSTREAM)
             for unit, expected in (("api", root / "api"), ("cli", root), (None, root)):
                 with self.subTest(unit=unit):
-                    res = spawn_verification_pair("acme/svc", TENANT, branch="feat", head_sha=head,
+                    res = spawn_verification_pair("acme/svc", WORKSTREAM, branch="feat", head_sha=head,
                                                   unit=unit, has_ui=True)
                     self.assertTrue(res["ok"], res)
                     bb = _get_task(res["verify_behavior_task_id"]).body
@@ -2127,16 +2127,16 @@ class TestUnitScopedMechanicalVerify(unittest.TestCase):
             repo, _, head = _feature_repo(home)
             _register_repo(repo)
             _holdout(_UNIT_LAYOUT)
-            res = spawn_verification_pair("acme/svc", TENANT, 7, head_sha=head, rigor="high", panel_models=TWO_VENDORS,
+            res = spawn_verification_pair("acme/svc", WORKSTREAM, 7, head_sha=head, rigor="high", panel_models=TWO_VENDORS,
                                           pr_gate_fn=_GateStub(_green(head)), unit="web")
             self.assertTrue(res["ok"], res)
             self.assertEqual((res["unit"], res["mechanical_verify"]["unit"], len(res["spawned_cards"])), ("web", "web", 4))
             for lane in res["panel"]["lanes"]:
                 bb = _get_task(lane["verify_behavior_task_id"]).body
-                self.assertEqual(_bb_holdout_line(bb), f"- Hidden Holdout directory: `{holdout_dir_path(TENANT) / 'web'}`")
+                self.assertEqual(_bb_holdout_line(bb), f"- Hidden Holdout directory: `{holdout_dir_path(WORKSTREAM) / 'web'}`")
                 diff = _get_task(lane["verify_code_task_id"]).body
                 self.assertNotIn("Hidden Holdout directory", diff)
-                self.assertNotIn(str(holdout_dir_path(TENANT)), diff)
+                self.assertNotIn(str(holdout_dir_path(WORKSTREAM)), diff)
 
     def test_cli_verify_and_spawn_tool_forward_unit(self):
         run = _cli()
@@ -2145,7 +2145,7 @@ class TestUnitScopedMechanicalVerify(unittest.TestCase):
             repo, _, head = _feature_repo(home)
             _register_repo(repo)
             _holdout(_UNIT_LAYOUT)
-            base = ("verify", "acme/svc", "--tenant", TENANT, "--branch", "feat", "--head-sha", head,
+            base = ("verify", "acme/svc", "--workstream", WORKSTREAM, "--branch", "feat", "--head-sha", head,
                     "--mechanical-only")
             code, out, _ = run(*base, "--unit", "api", "--json")
             self.assertEqual(code, 0, out)
@@ -2160,7 +2160,7 @@ class TestUnitScopedMechanicalVerify(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertIn("unit", json.loads(out)["error"])
             spawn = tools["factonio_spawn_verify"]["handler"]
-            res = json.loads(spawn({"repo": "acme/svc", "tenant": TENANT, "branch": "feat", "head_sha": head,
+            res = json.loads(spawn({"repo": "acme/svc", "workstream": WORKSTREAM, "branch": "feat", "head_sha": head,
                                     "mechanical_only": True, "unit": "web"}))
             self.assertEqual((res["status"], res["unit"], len(res["receipt"]["scenarios"])), ("pass", "web", 2))
             schema = tools["factonio_bootstrap_verify"]["schema"]["parameters"]["properties"]
@@ -2169,7 +2169,7 @@ class TestUnitScopedMechanicalVerify(unittest.TestCase):
     def test_define_card_instructs_unit_subdirectories(self):
         from factonio.orchestrator import _build_define_card
 
-        ctx = {"full_repo": "acme/svc", "repo_path": "/r", "tenant": TENANT, "issue_line": "", "escape_line": "",
+        ctx = {"full_repo": "acme/svc", "repo_path": "/r", "workstream": WORKSTREAM, "issue_line": "", "escape_line": "",
                "request": "x", "mode_section": "", "escaped_from": None, "escape_prefix": "", "short_title": "x"}
         _, body = _build_define_card(ctx, mode="feature", spec_path=Path("/s/spec.md"), holdout_dir=Path("/h/holdout"),
                                      report_path=None, acceptance_path=Path("/s/acceptance.md"))
@@ -2205,10 +2205,10 @@ class TestSurfaces(unittest.TestCase):
             status = json.loads(tools["factonio_status"]["handler"]({}))
             self.assertEqual(status["settings_gate_verify_on_ci"], "auto")
             spawn = tools["factonio_spawn_verify"]["handler"]
-            res = json.loads(spawn({"repo": "acme/svc", "tenant": TENANT, "branch": "feat", "head_sha": head,
+            res = json.loads(spawn({"repo": "acme/svc", "workstream": WORKSTREAM, "branch": "feat", "head_sha": head,
                                     "mechanical_only": True}))
             self.assertEqual((res["status"], res["spawned_cards"]), ("pass", []))
-            rejected = json.loads(spawn({"repo": "acme/svc", "tenant": TENANT, "branch": "feat", "head_sha": head,
+            rejected = json.loads(spawn({"repo": "acme/svc", "workstream": WORKSTREAM, "branch": "feat", "head_sha": head,
                                          "mechanical_only": "yes"}))
             self.assertIn("error", rejected)
 
@@ -2228,12 +2228,12 @@ class TestSurfaces(unittest.TestCase):
             self.assertIn("ci_pre_gate=always", out)
             code, out, _ = run("status", "--json")
             self.assertEqual(json.loads(out)["settings_gate_verify_on_ci"], "auto")
-            code, out, _ = run("verify", "acme/svc", "--tenant", TENANT, "--branch", "feat", "--head-sha", head,
+            code, out, _ = run("verify", "acme/svc", "--workstream", WORKSTREAM, "--branch", "feat", "--head-sha", head,
                                "--mechanical-only", "--json")
             self.assertEqual(code, 0, out)
             payload = json.loads(out)
             self.assertEqual((payload["status"], payload["spawned_cards"]), ("pass", []))
-            code, out, _ = run("verify", "acme/svc", "--tenant", TENANT, "--branch", "feat", "--head-sha", base,
+            code, out, _ = run("verify", "acme/svc", "--workstream", WORKSTREAM, "--branch", "feat", "--head-sha", base,
                                "--mechanical-only")
             self.assertEqual(code, 1)
             self.assertIn("Mechanical Verification: fail", out)
@@ -2275,10 +2275,10 @@ class TestSurfaces(unittest.TestCase):
             repo, _, head = _feature_repo(home, globs=["svc/*.py"])
             _register_repo(repo)
             target = ("--branch", "feat", "--head-sha", head, "--json")
-            code, out, _ = run("verify", "acme/svc", "--tenant", TENANT, *target, "--mechanical-only")
+            code, out, _ = run("verify", "acme/svc", "--workstream", WORKSTREAM, *target, "--mechanical-only")
             self.assertEqual(code, 0, out)
             receipt_id = json.loads(out)["decision_id"]
-            code, out, _ = run("verify", "acme/svc", "--tenant", TENANT, *target, "--no-ui")
+            code, out, _ = run("verify", "acme/svc", "--workstream", WORKSTREAM, *target, "--no-ui")
             self.assertEqual(code, 0, out)
             fast = json.loads(out)
             self.assertEqual((fast["mechanical_verify_decision_id"], fast["mechanical_verify"]["reused"]), (receipt_id, True))
@@ -2288,17 +2288,17 @@ class TestSurfaces(unittest.TestCase):
             for flags in (("--has-ui",), ()):
                 with self.subTest(flags=flags):
                     before = _task_count()
-                    code, out, _ = run("verify", "acme/svc", "--tenant", TENANT, *target, *flags)
+                    code, out, _ = run("verify", "acme/svc", "--workstream", WORKSTREAM, *target, *flags)
                     full = json.loads(out)
                     self.assertEqual((code, full["mechanical_verify_decision_id"]), (0, receipt_id))
                     self.assertEqual((full["verification_mode"]["diff_mode"], full["blackbox_mode"]),
                                      ("full", "full"))
                     self.assertEqual((len(full["spawned_cards"]), _task_count() - before), (2, 2))
-            code, out, _ = run("verify", "acme/svc", "--tenant", TENANT, "--branch", "feat", "--head-sha", head,
+            code, out, _ = run("verify", "acme/svc", "--workstream", WORKSTREAM, "--branch", "feat", "--head-sha", head,
                                "--no-ui")
             self.assertEqual(code, 0, out)
             self.assertIn("Verification: diff_mode=fast_path blackbox_mode=mechanical_only", out)
-            code, _, err = run("verify", "acme/svc", "--tenant", TENANT, *target, "--no-ui", "--has-ui")
+            code, _, err = run("verify", "acme/svc", "--workstream", WORKSTREAM, *target, "--no-ui", "--has-ui")
             self.assertEqual(code, 2)
             self.assertIn("not allowed with", err)
 

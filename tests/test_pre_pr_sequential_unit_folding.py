@@ -101,10 +101,10 @@ class TestPrePrSequentialUnitFolding(unittest.TestCase):
             _seed_sequential_cards(
                 home / "kanban.db", time.time(), child_unit="merge-method-and-ask-defaults"
             )
-            res = metrics.thread_cards(home / "kanban.db", tenant="ws-seq")
+            res = metrics.thread_cards(home / "kanban.db", workstream="ws-seq")
             self.assertEqual(res["counts"]["unresolved_attention"], 1)
             client = _client(_load_plugin_api("factonio_test_seq_folding_distinct"))
-            r_cards = client.get("/api/plugins/factonio/cards?tenant=ws-seq")
+            r_cards = client.get("/api/plugins/factonio/cards?workstream=ws-seq")
             self.assertEqual(r_cards.status_code, 200, r_cards.text)
             self.assertEqual(r_cards.json()["counts"]["unresolved_attention"], 1)
             r_status = client.get("/api/plugins/factonio/status")
@@ -118,7 +118,7 @@ class TestPrePrSequentialUnitFolding(unittest.TestCase):
             _seed_sequential_cards(
                 home / "kanban.db", time.time(), child_unit="registry-rulesets-and-clone-paths"
             )
-            res = metrics.thread_cards(home / "kanban.db", tenant="ws-seq")
+            res = metrics.thread_cards(home / "kanban.db", workstream="ws-seq")
             self.assertEqual(res["counts"]["unresolved_attention"], 0)
 
 

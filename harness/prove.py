@@ -403,7 +403,7 @@ def proof_failed_result(result: dict[str, Any], target: dict[str, Any], manifest
 
     row = record_transition(
         "bootstrap_verify",
-        tenant=trail["tenant"] or "",
+        workstream=trail["workstream"] or "",
         repo_slug=target["slug"] or target["repo"],
         phase="harness",
         card_id=trail["card_id"] or "",
@@ -457,7 +457,7 @@ def written_result(result: dict[str, Any], target: dict[str, Any], manifest: dic
                              "sensitivity_proofs": len(proof["sensitivity_proofs"]), "evidence_survived": True}
     row = record_transition(
         "bootstrap_verify",
-        tenant=trail["tenant"] or "",
+        workstream=trail["workstream"] or "",
         repo_slug=target["slug"] or target["repo"],
         phase="harness",
         card_id=trail["card_id"] or "",
@@ -476,7 +476,7 @@ def bootstrap_verify_harness(
     force: bool = False,
     hooks: Optional[list[dict[str, Any]]] = None,
     dry_run: bool = False,
-    tenant: Optional[str] = None,
+    workstream: Optional[str] = None,
     card_id: Optional[str] = None,
     prove: bool = False,
     sensitivity_probes: Optional[list[dict[str, Any]]] = None,
@@ -543,7 +543,7 @@ def bootstrap_verify_harness(
         return bootstrap_dry_run(result, repo_path, manifest, planned, prove)
 
     proof = write_harness_with_rollback(hdir, (harness_json, verify_md), repo_path, manifest, planned, prove)
-    trail = {"tenant": tenant, "card_id": card_id, "force": bool(force)}
+    trail = {"workstream": workstream, "card_id": card_id, "force": bool(force)}
     if proof is not None:
         result["proof"] = proof
     if proof is not None and not proof["ok"]:

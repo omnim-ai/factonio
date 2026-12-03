@@ -74,32 +74,32 @@ def _seed(slug: str = "acme-sample") -> dict[str, dict[str, Any]]:
 
     rows: dict[str, dict[str, Any]] = {}
     rows["dead_end"] = trail.log_decision(
-        "pick_cache_backend", tenant="acme-sample-old", repo_slug=slug, phase="define",
+        "pick_cache_backend", workstream="acme-sample-old", repo_slug=slug, phase="define",
         why="Use memcached for the response cache", evidence={"option": "memcached"}, result="adopted",
     )
     rows["correction"] = trail.log_decision(
-        "pick_cache_backend", tenant="acme-sample-old", repo_slug=slug, phase="define",
+        "pick_cache_backend", workstream="acme-sample-old", repo_slug=slug, phase="define",
         why="memcached lost entries on restart; use sqlite cache", evidence={"option": "sqlite"},
         result="adopted", supersedes_id=rows["dead_end"]["id"],
     )
     rows["escape"] = trail.log_decision(
-        "escaped_regression", tenant="acme-sample-old", repo_slug=slug, phase="escape", card_id="t_esc",
+        "escaped_regression", workstream="acme-sample-old", repo_slug=slug, phase="escape", card_id="t_esc",
         why="Regression escaped verification card t_vbb", evidence={"escaped_from": "t_vbb"}, result="recorded",
     )
     rows["reject"] = trail.log_decision(
-        "verify_blackbox", tenant="acme-sample-old", repo_slug=slug, phase="verify", card_id="t_vbb",
+        "verify_blackbox", workstream="acme-sample-old", repo_slug=slug, phase="verify", card_id="t_vbb",
         why="Pagination broke on the last page", evidence={"pr_number": 7}, result="reject",
     )
     rows["keyword"] = trail.log_decision(
-        "fork", tenant="acme-sample-old", repo_slug=slug, phase="implement",
+        "fork", workstream="acme-sample-old", repo_slug=slug, phase="implement",
         why="Chose write-through caching over TTL invalidation", evidence={"pr_number": 8}, result="adopted",
     )
     rows["noise"] = trail.log_decision(
-        "spawn_implement", tenant="acme-sample-old", repo_slug=slug, phase="implement",
+        "spawn_implement", workstream="acme-sample-old", repo_slug=slug, phase="implement",
         why="Rename settings module", result="spawned",
     )
     rows["other_repo"] = trail.log_decision(
-        "escaped_regression", tenant="other-repo-i1", repo_slug="other-repo", phase="escape",
+        "escaped_regression", workstream="other-repo-i1", repo_slug="other-repo", phase="escape",
         why="Unrelated repository escape", result="recorded",
     )
     return rows
@@ -211,30 +211,30 @@ class TestRecallSelection(unittest.TestCase):
             everything = trail.recall_decisions()
             self.assertIn(rows["other_repo"]["id"], {i["id"] for i in everything["items"]})
 
-    def test_exclude_tenant(self):
+    def test_exclude_workstream(self):
         from factonio import trail
 
         with isolated_hermes_home():
             _seed()
-            current = trail.log_decision("escaped_regression", tenant="acme-sample-new", repo_slug="acme-sample",
+            current = trail.log_decision("escaped_regression", workstream="acme-sample-new", repo_slug="acme-sample",
                                          phase="escape", why="this workstream", result="recorded")
             ids = {i["id"] for i in trail.recall_decisions(repo="acme-sample")["items"]}
             self.assertIn(current["id"], ids)
-            res = trail.recall_decisions(repo="acme-sample", exclude_tenant="acme-sample-new")
+            res = trail.recall_decisions(repo="acme-sample", exclude_workstream="acme-sample-new")
             self.assertNotIn(current["id"], {i["id"] for i in res["items"]})
-            self.assertEqual(res["filters"]["exclude_tenant"], "acme-sample-new")
-            gone = trail.recall_decisions(repo="acme-sample", exclude_tenant="acme-sample-old")
-            self.assertEqual([i["tenant"] for i in gone["items"]], ["acme-sample-new"])
+            self.assertEqual(res["filters"]["exclude_workstream"], "acme-sample-new")
+            gone = trail.recall_decisions(repo="acme-sample", exclude_workstream="acme-sample-old")
+            self.assertEqual([i["workstream"] for i in gone["items"]], ["acme-sample-new"])
 
     def test_limit_caps_and_interleaves_categories(self):
         from factonio import trail
 
         with isolated_hermes_home():
             for n in range(6):
-                trail.log_decision("escaped_regression", tenant=f"old-{n}", repo_slug="acme-sample",
+                trail.log_decision("escaped_regression", workstream=f"old-{n}", repo_slug="acme-sample",
                                    phase="escape", why=f"escape {n}", result="recorded")
             for n in range(6):
-                trail.log_decision("pr_gate", tenant=f"old-{n}", repo_slug="acme-sample", phase="gate",
+                trail.log_decision("pr_gate", workstream=f"old-{n}", repo_slug="acme-sample", phase="gate",
                                    why=f"blocked {n}", result="blocked")
             res = trail.recall_decisions(repo="acme-sample", limit=4)
             self.assertEqual(res["count"], 4)
@@ -251,12 +251,12 @@ class TestRecallSelection(unittest.TestCase):
         from factonio import trail
 
         with isolated_hermes_home():
-            trail.log_decision("verify_blackbox", tenant="old-a", repo_slug="acme-sample", phase="verify",
+            trail.log_decision("verify_blackbox", workstream="old-a", repo_slug="acme-sample", phase="verify",
                                why="Login form failed", result="reject")
-            match = trail.log_decision("verify_blackbox", tenant="old-b", repo_slug="acme-sample", phase="verify",
+            match = trail.log_decision("verify_blackbox", workstream="old-b", repo_slug="acme-sample", phase="verify",
                                        why="Pagination off by one", result="reject",
                                        evidence={"holdout_dir": "/runs/x/holdout", "note": "holdout/02-edge.md failed"})
-            trail.log_decision("verify_blackbox", tenant="old-c", repo_slug="acme-sample", phase="verify",
+            trail.log_decision("verify_blackbox", workstream="old-c", repo_slug="acme-sample", phase="verify",
                                why="Unrelated newest reject, see /runs/x/holdout/02-edge.md", result="reject")
             res = trail.recall_decisions(repo="acme-sample", query="Fix pagination", limit=3)
             self.assertEqual(res["items"][0]["id"], match["id"])
@@ -274,7 +274,7 @@ class TestRecallRenderers(unittest.TestCase):
 
         with isolated_hermes_home():
             for n in range(30):
-                trail.log_decision("verify_diff", tenant=f"old-{n}", repo_slug="acme-sample", phase="verify",
+                trail.log_decision("verify_diff", workstream=f"old-{n}", repo_slug="acme-sample", phase="verify",
                                    why=("long reasoning " * 40) + str(n), result="reject")
             res = trail.recall_decisions(repo="acme-sample", limit=30)
             self.assertEqual(res["count"], 30)
@@ -351,22 +351,22 @@ class TestStartWorkstreamRecall(unittest.TestCase):
                 self.assertEqual(res["recall_count"], 0)
                 self.assertNotIn("Prior Institutional Memory", _task(res["task_id"]).body)
 
-    def test_own_tenant_is_excluded(self):
+    def test_own_workstream_is_excluded(self):
         from factonio import trail
-        from factonio.orchestrator import make_tenant, start_workstream
+        from factonio.orchestrator import make_workstream, start_workstream
 
         with isolated_hermes_home() as home:
             _register(home)
             first = start_workstream("acme/sample", "Add write-through caching", issue_number=5)
-            self.assertEqual(first["tenant"], make_tenant("acme-sample", issue_number=5))
-            trail.log_decision("escaped_regression", tenant=first["tenant"], repo_slug="acme-sample",
-                               phase="escape", why="same tenant memory", result="recorded")
+            self.assertEqual(first["workstream"], make_workstream("acme-sample", issue_number=5))
+            trail.log_decision("escaped_regression", workstream=first["workstream"], repo_slug="acme-sample",
+                               phase="escape", why="same workstream memory", result="recorded")
             again = start_workstream("acme/sample", "Add write-through caching", issue_number=5)
             self.assertEqual(again["recall_count"], 0)
             other = start_workstream("acme/sample", "Add write-through caching", issue_number=6)
-            # The escape plus both earlier start_workstream rows of tenant -i5 (keyword "caching").
+            # The escape plus both earlier start_workstream rows of workstream -i5 (keyword "caching").
             self.assertEqual(other["recall_count"], 3)
-            self.assertIn("same tenant memory", _task(other["task_id"]).body)
+            self.assertIn("same workstream memory", _task(other["task_id"]).body)
 
     def test_unreadable_trail_never_blocks_start(self):
         from factonio import trail
@@ -409,7 +409,7 @@ class TestTrailRecallCli(unittest.TestCase):
             self.assertTrue(out.startswith("## Prior Institutional Memory (Recall)"))
             self.assertIn(rows["escape"]["id"], out)
 
-            code, out = run("trail", "--recall", "--repo", "acme-sample", "--tenant", "acme-sample-old")
+            code, out = run("trail", "--recall", "--repo", "acme-sample", "--workstream", "acme-sample-old")
             self.assertEqual(code, 0, out)
             self.assertTrue(out.startswith("Recall: 0 item(s)"))
 
@@ -443,11 +443,11 @@ class TestRecallSupersessionChains(unittest.TestCase):
         from factonio import trail
 
         with isolated_hermes_home():
-            a = trail.log_decision("pick_queue", tenant="old", repo_slug="acme-sample", phase="define",
+            a = trail.log_decision("pick_queue", workstream="old", repo_slug="acme-sample", phase="define",
                                    why="alpha: use redis lists", result="adopted")
-            b = trail.log_decision("pick_queue", tenant="old", repo_slug="acme-sample", phase="define",
+            b = trail.log_decision("pick_queue", workstream="old", repo_slug="acme-sample", phase="define",
                                    why="beta: use rabbitmq", result="adopted", supersedes_id=a["id"])
-            c = trail.log_decision("pick_queue", tenant="old", repo_slug="acme-sample", phase="define",
+            c = trail.log_decision("pick_queue", workstream="old", repo_slug="acme-sample", phase="define",
                                    why="gamma: use sqlite outbox", result="adopted", supersedes_id=b["id"])
             res = trail.recall_decisions(repo="acme-sample")
             self.assertEqual(res["count"], 1, res)
@@ -465,12 +465,12 @@ class TestRecallSupersessionChains(unittest.TestCase):
         from factonio import trail
 
         with isolated_hermes_home():
-            a = trail.log_decision("pick_db", tenant="old", repo_slug="acme-sample", why="alpha", result="adopted")
-            b = trail.log_decision("pick_db", tenant="old", repo_slug="acme-sample", why="beta",
+            a = trail.log_decision("pick_db", workstream="old", repo_slug="acme-sample", why="alpha", result="adopted")
+            b = trail.log_decision("pick_db", workstream="old", repo_slug="acme-sample", why="beta",
                                    result="adopted", supersedes_id=a["id"])
-            c = trail.log_decision("pick_db", tenant="old", repo_slug="acme-sample", why="gamma",
+            c = trail.log_decision("pick_db", workstream="old", repo_slug="acme-sample", why="gamma",
                                    result="adopted", supersedes_id=a["id"])
-            d = trail.log_decision("pick_db", tenant="old", repo_slug="acme-sample", why="delta",
+            d = trail.log_decision("pick_db", workstream="old", repo_slug="acme-sample", why="delta",
                                    result="adopted", supersedes_id=b["id"])
             res = trail.recall_decisions(repo="acme-sample")
             self.assertEqual([i["id"] for i in res["items"]], [a["id"]])
@@ -486,8 +486,8 @@ class TestRecallSupersessionChains(unittest.TestCase):
         from factonio import trail
 
         with isolated_hermes_home():
-            trail.log_decision("seed", tenant="old", repo_slug="acme-sample", why="schema", result="recorded")
-            cols = "id, ts, tenant, repo_slug, phase, card_id, actor, decision, why, evidence_json, result, supersedes_id"
+            trail.log_decision("seed", workstream="old", repo_slug="acme-sample", why="schema", result="recorded")
+            cols = "id, ts, workstream, repo_slug, phase, card_id, actor, decision, why, evidence_json, result, supersedes_id"
             with closing(sqlite3.connect(trail.trail_db_path())) as conn:
                 for rid, ts, sup in (("d_cyc_x", "2026-01-01T00:00:00Z", "d_cyc_y"),
                                      ("d_cyc_y", "2026-01-02T00:00:00Z", "d_cyc_x"),
@@ -504,15 +504,15 @@ class TestRecallSupersessionChains(unittest.TestCase):
 
 
 class TestRecallCorrectionScope(unittest.TestCase):
-    def test_excluded_tenant_correction_is_never_emitted(self):
+    def test_excluded_workstream_correction_is_never_emitted(self):
         from factonio import trail
 
         with isolated_hermes_home():
-            a = trail.log_decision("pick_auth", tenant="old", repo_slug="probe/repo", phase="define",
+            a = trail.log_decision("pick_auth", workstream="old", repo_slug="probe/repo", phase="define",
                                    why="use sessions", result="adopted")
-            b = trail.log_decision("pick_auth", tenant="excluded", repo_slug="probe/repo", phase="define",
+            b = trail.log_decision("pick_auth", workstream="excluded", repo_slug="probe/repo", phase="define",
                                    why="SECRET-EXCLUDED rationale", result="EXCLUDED-RESULT", supersedes_id=a["id"])
-            res = trail.recall_decisions(repo="probe/repo", exclude_tenant="excluded")
+            res = trail.recall_decisions(repo="probe/repo", exclude_workstream="excluded")
             self.assertEqual([i["id"] for i in res["items"]], [a["id"]])
             item = res["items"][0]
             self.assertEqual(item["category"], "superseded")
@@ -524,26 +524,26 @@ class TestRecallCorrectionScope(unittest.TestCase):
 
             run = _cli()
             for fmt in ("--json", "--markdown"):
-                code, out = run("trail", "--recall", "--repo", "probe/repo", "--tenant", "excluded", fmt)
+                code, out = run("trail", "--recall", "--repo", "probe/repo", "--workstream", "excluded", fmt)
                 self.assertEqual(code, 0, out)
                 if fmt == "--json":
                     data = json.loads(out)
-                    self.assertEqual(data["filters"]["exclude_tenant"], "excluded")
+                    self.assertEqual(data["filters"]["exclude_workstream"], "excluded")
                     out = json.dumps(data["items"])
                 self.assertIn(a["id"], out)
                 for needle in (b["id"], "SECRET-EXCLUDED", "EXCLUDED-RESULT"):
                     self.assertNotIn(needle, out)
 
-    def test_chain_through_excluded_tenant_reaches_in_scope_terminal(self):
+    def test_chain_through_excluded_workstream_reaches_in_scope_terminal(self):
         from factonio import trail
 
         with isolated_hermes_home():
-            a = trail.log_decision("pick_auth", tenant="old", repo_slug="probe/repo", why="alpha", result="adopted")
-            b = trail.log_decision("pick_auth", tenant="excluded", repo_slug="probe/repo", why="beta-excluded",
+            a = trail.log_decision("pick_auth", workstream="old", repo_slug="probe/repo", why="alpha", result="adopted")
+            b = trail.log_decision("pick_auth", workstream="excluded", repo_slug="probe/repo", why="beta-excluded",
                                    result="adopted", supersedes_id=a["id"])
-            c = trail.log_decision("pick_auth", tenant="older", repo_slug="probe/repo", why="gamma",
+            c = trail.log_decision("pick_auth", workstream="older", repo_slug="probe/repo", why="gamma",
                                    result="adopted", supersedes_id=b["id"])
-            res = trail.recall_decisions(repo="probe/repo", exclude_tenant="excluded")
+            res = trail.recall_decisions(repo="probe/repo", exclude_workstream="excluded")
             self.assertEqual([i["id"] for i in res["items"]], [a["id"]])
             self.assertEqual(res["items"][0]["correction"]["id"], c["id"])
             self.assertNotIn(b["id"], _blob(res))
@@ -553,9 +553,9 @@ class TestRecallCorrectionScope(unittest.TestCase):
         from factonio import trail
 
         with isolated_hermes_home():
-            a = trail.log_decision("pick_cache", tenant="one-i1", repo_slug="scope/one", phase="define",
+            a = trail.log_decision("pick_cache", workstream="one-i1", repo_slug="scope/one", phase="define",
                                    why="use memcached", result="adopted")
-            b = trail.log_decision("pick_cache", tenant="two-i1", repo_slug="scope/two", phase="define",
+            b = trail.log_decision("pick_cache", workstream="two-i1", repo_slug="scope/two", phase="define",
                                    why="SCOPE-TWO rationale", result="SCOPE-TWO-RESULT", supersedes_id=a["id"])
             res = trail.recall_decisions(repo="scope/one")
             self.assertEqual([i["id"] for i in res["items"]], [a["id"]])
@@ -582,14 +582,14 @@ class TestRecallHoldoutBarrier(unittest.TestCase):
         with isolated_hermes_home() as home:
             _register(home)
             trail.log_decision(
-                "verify_blackbox", tenant="repo-old\n/runs/old/holdout/secret-case.md",
+                "verify_blackbox", workstream="repo-old\n/runs/old/holdout/secret-case.md",
                 phase="verify\nholdout/phase-case.md", card_id="t_1 HOLDOUT/card-case.md", repo_slug="acme-sample",
                 why="caching broke", result="reject", evidence={"note": "see hold\u200bout/zw-case.md"},
             )
-            a = trail.log_decision("pick_cache", tenant="old", repo_slug="acme-sample", phase="define",
+            a = trail.log_decision("pick_cache", workstream="old", repo_slug="acme-sample", phase="define",
                                    why="caching via memcached", result="adopted")
             trail.log_decision(
-                "pick_cache", tenant="old\r\n\uff48\uff4f\uff4c\uff44\uff4f\uff55\uff54/fw-case.md",
+                "pick_cache", workstream="old\r\n\uff48\uff4f\uff4c\uff44\uff4f\uff55\uff54/fw-case.md",
                 phase="define", card_id="hold-out/dash-case.md", repo_slug="acme-sample",
                 why="caching via sqlite, not holdout/why-case.md", result="adopted", supersedes_id=a["id"],
             )
@@ -600,7 +600,7 @@ class TestRecallHoldoutBarrier(unittest.TestCase):
                 self.assertNotIn(needle, blob)
             self.assertFalse(trail.contains_holdout_reference(blob))
             for item in res["items"]:
-                for key in ("tenant", "phase", "card_id"):
+                for key in ("workstream", "phase", "card_id"):
                     self.assertNotIn("\n", item[key])
 
             started = start_workstream("acme/sample", "Add caching", mode="feature", issue_number=9)
@@ -658,14 +658,14 @@ class TestRecallControlObfuscation(unittest.TestCase):
             with self.subTest(path=repr(path)), isolated_hermes_home() as home:
                 _register(home)
                 trail.log_decision(
-                    "escaped_regression", tenant=f"acme-old {path}", repo_slug="acme-sample", phase="escape",
+                    "escaped_regression", workstream=f"acme-old {path}", repo_slug="acme-sample", phase="escape",
                     card_id=f"t_esc {path}", why=f"caching escaped via {path}", result="recorded",
                     evidence={"note": path, path: "key"},
                 )
-                a = trail.log_decision("pick_cache", tenant="acme-old", repo_slug="acme-sample", phase="define",
+                a = trail.log_decision("pick_cache", workstream="acme-old", repo_slug="acme-sample", phase="define",
                                        why="caching via memcached", result="adopted")
                 trail.log_decision(
-                    "pick_cache", tenant=f"acme-old\t{path}", repo_slug="acme-sample", phase="define",
+                    "pick_cache", workstream=f"acme-old\t{path}", repo_slug="acme-sample", phase="define",
                     card_id=path, why=f"caching via sqlite, see {path}", result=f"adopted {path}",
                     supersedes_id=a["id"], evidence={"nested": {"why": path}},
                 )
@@ -732,13 +732,13 @@ class TestRecallSpacedHoldoutPaths(unittest.TestCase):
             with self.subTest(path=repr(path)), isolated_hermes_home() as home:
                 _register(home)
                 esc = trail.log_decision(
-                    "escaped_regression", tenant="acme-old", repo_slug="acme-sample", phase="escape",
+                    "escaped_regression", workstream="acme-old", repo_slug="acme-sample", phase="escape",
                     why=f"Review {path} before retry", result=f"Failed scenario at {path}",
                     evidence={"note": f"caching failed at {path} today", "ok": "hold out for review"},
                 )
-                a = trail.log_decision("pick_cache", tenant="acme-old", repo_slug="acme-sample", phase="define",
+                a = trail.log_decision("pick_cache", workstream="acme-old", repo_slug="acme-sample", phase="define",
                                        why="caching via memcached", result="adopted")
-                trail.log_decision("pick_cache", tenant="acme-old", repo_slug="acme-sample", phase="define",
+                trail.log_decision("pick_cache", workstream="acme-old", repo_slug="acme-sample", phase="define",
                                    why=f"caching via sqlite; see {path} for why", result="adopted",
                                    supersedes_id=a["id"])
                 res = trail.recall_decisions(repo="acme-sample", query="caching")
@@ -815,13 +815,13 @@ class TestRecallAnsiEscapeSequences(unittest.TestCase):
             with self.subTest(path=repr(path)), isolated_hermes_home() as home:
                 _register(home)
                 esc = trail.log_decision(
-                    "escaped_regression", tenant="acme-old", repo_slug="acme-sample", phase="escape",
+                    "escaped_regression", workstream="acme-old", repo_slug="acme-sample", phase="escape",
                     card_id=f"t_esc {path}", why=f"caching escaped via {path}", result=f"Failed at {path}",
                     evidence={"note": path, path: "key", "nested": {"why": path}},
                 )
-                a = trail.log_decision("pick_cache", tenant="acme-old", repo_slug="acme-sample", phase="define",
+                a = trail.log_decision("pick_cache", workstream="acme-old", repo_slug="acme-sample", phase="define",
                                        why="caching via memcached", result="adopted")
-                trail.log_decision("pick_cache", tenant="acme-old", repo_slug="acme-sample", phase="define",
+                trail.log_decision("pick_cache", workstream="acme-old", repo_slug="acme-sample", phase="define",
                                    why=f"caching via sqlite; see {path}", result="adopted",
                                    supersedes_id=a["id"])
                 res = trail.recall_decisions(repo="acme-sample", query="caching")
@@ -848,19 +848,19 @@ class TestRecallAnsiEscapeSequences(unittest.TestCase):
 
 
 class TestRecallRepoAliases(unittest.TestCase):
-    def _history(self, repo: str, tenant: str) -> dict[str, dict[str, Any]]:
+    def _history(self, repo: str, workstream: str) -> dict[str, dict[str, Any]]:
         from factonio import trail
 
         rows = {
-            "escape": trail.log_decision("escaped_regression", tenant=tenant, repo_slug=repo, phase="escape",
+            "escape": trail.log_decision("escaped_regression", workstream=workstream, repo_slug=repo, phase="escape",
                                          why="arena scoring escaped verification", result="recorded"),
-            "dead_end": trail.log_decision("pick_arena_store", tenant=tenant, repo_slug=repo, phase="define",
+            "dead_end": trail.log_decision("pick_arena_store", workstream=workstream, repo_slug=repo, phase="define",
                                            why="arena store in redis", result="adopted"),
-            "reject": trail.log_decision("verify_blackbox", tenant=tenant, repo_slug=repo, phase="verify",
+            "reject": trail.log_decision("verify_blackbox", workstream=workstream, repo_slug=repo, phase="verify",
                                          why="arena leaderboard broke", result="reject"),
         }
         rows["correction"] = trail.log_decision(
-            "pick_arena_store", tenant=tenant, repo_slug=repo, phase="define", why="arena store in sqlite",
+            "pick_arena_store", workstream=workstream, repo_slug=repo, phase="define", why="arena store in sqlite",
             result="adopted", supersedes_id=rows["dead_end"]["id"],
         )
         return rows
@@ -906,7 +906,7 @@ class TestRecallRepoAliases(unittest.TestCase):
         with isolated_hermes_home() as home:
             one = self._history("scope/one", "one-i1")
             two = self._history("scope/two", "two-i1")
-            trail.log_decision("pick_arena_store", tenant="two-i2", repo_slug="scope-two", phase="define",
+            trail.log_decision("pick_arena_store", workstream="two-i2", repo_slug="scope-two", phase="define",
                                why="SCOPE-TWO correction", result="adopted", supersedes_id=one["dead_end"]["id"])
             _register(home, "scope/one")
             for spec in ("scope/one", "scope-one", ["scope/one", "scope-one"]):

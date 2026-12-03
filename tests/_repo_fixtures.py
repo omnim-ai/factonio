@@ -416,7 +416,7 @@ def _complete(task_id: str, verdict: Optional[str], **meta: Any) -> None:
 
 
 def seed_local_verification(repo: str, branch: str, sha: str, base: str = "main", *, verdict: str = "pass",
-                            tenant: str = "t-pub") -> list[str]:
+                            workstream: str = "t-pub") -> list[str]:
     """Done Code Check + Behavior Check cards stamped for the unpublished ``repo@branch`` at ``sha`` (``verdict``)."""
     from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
@@ -424,7 +424,7 @@ def seed_local_verification(repo: str, branch: str, sha: str, base: str = "main"
     body = f"- Repository: `{repo}`\n- Local branch target: `{branch}` (base=`{base}`, head=`{sha}`)\n"
     with connect_closing() as conn:
         ids = [kb.create_task(conn, title=f"[verify:{kind}] {repo}@{branch}", body=body, assignee="factonio",
-                              tenant=tenant, skills=[f"factonio:verify-{kind}"]) for kind in ("code", "behavior")]
+                              tenant=workstream, skills=[f"factonio:verify-{kind}"]) for kind in ("code", "behavior")]
     for task_id in ids:
         _complete(task_id, verdict)
     return ids
@@ -437,10 +437,10 @@ def _task_count() -> int:
         return int(conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0])
 
 
-def _trail_rows(decision: str, tenant: Optional[str] = None) -> list[dict[str, Any]]:
+def _trail_rows(decision: str, workstream: Optional[str] = None) -> list[dict[str, Any]]:
     from factonio.trail import query_decisions
 
-    return [r for r in query_decisions(tenant=tenant, limit=500) if r["decision"] == decision]
+    return [r for r in query_decisions(workstream=workstream, limit=500) if r["decision"] == decision]
 
 
 # ---------------------------------------------------------------------------

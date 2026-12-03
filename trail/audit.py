@@ -18,7 +18,7 @@ from ..vocabulary import (
     GATE_LOOSENING_TOKENS,
     norm_token_text,
 )
-from .store import facade, filter_sql, resolve_db_path, row_to_dict
+from .store import facade, filter_sql, resolve_db_path, row_to_dict, row_workstream, workstream_column
 
 _HIGH_STAKES_PHASES = frozenset({"verify", "escape", "retro", "merge", "publish"})
 _OVERRIDE_DECISION_TOKENS = ("override", "countersign")
@@ -34,14 +34,14 @@ _RESOLVING_RESULTS = frozenset({
     "pass", "merged", "resolved", "adopted", "continuous", "ready", "published", "superseded", "abandoned", "archived",
 })
 # A `fail` row (e.g. a blocking Mechanical Verification receipt) is closed only by a later row that passed, merged or published
-# the exact same target in the same tenant and repo: never by an unrelated PR or branch logged in the tenant.
+# the exact same target in the same workstream and repo: never by an unrelated PR or branch logged in the workstream.
 _FAIL_RESOLVING_RESULTS = frozenset({"pass", "merged", "published"})
 # Dispatch rows only *describe* work (a card title may be "fix the gate_loosening detector"), and
 # rejection/refusal rows quote the defect they blocked; neither enacts a loosening, so their prose is
 # not scanned. They are flagged only when evidence carries a truthy override key. A failing or pending
 # Mechanical Verification `mechanical_verify` receipt *blocked* the PR (possibly for gate_loosening), so it is one too.
 _NON_ENACTING_DECISIONS = frozenset({"start", "spawn_design", "spawn_implement", "spawn_build", "spawn_verify"})
-_BASE_KEYS = ("ts", "tenant", "repo_slug", "phase", "card_id", "actor", "decision", "result")
+_BASE_KEYS = ("ts", "workstream", "repo_slug", "phase", "card_id", "actor", "decision", "result")
 
 
 class _Resolver(NamedTuple):
@@ -167,8 +167,8 @@ def _resolver(raw: sqlite3.Row) -> _Resolver:
 
 
 def _audit_scope(row: Any) -> tuple[str, Optional[str]]:
-    """``(tenant, card_id)``; a row without a card is scoped to its whole tenant (``card_id=None``)."""
-    return (str(row["tenant"] or ""), str(row["card_id"] or "") or None)
+    """``(workstream, card_id)``; a row without a card is scoped to its whole workstream (``card_id=None``)."""
+    return (str(row_workstream(row) or ""), str(row["card_id"] or "") or None)
 
 
 def _empty_audit(filters: dict[str, Any]) -> dict[str, Any]:
@@ -249,10 +249,10 @@ def _scope_resolves(row: dict[str, Any], evidence: Any, r: _Resolver) -> bool:
 
 
 def _escalation_closed(raw: sqlite3.Row, row: dict[str, Any], evidence: Any, resolvers: list[_Resolver]) -> bool:
-    tenant = _audit_scope(row)[0]
+    workstream = _audit_scope(row)[0]
     matches = _same_target if str(row["result"] or "").strip().lower() == "fail" else _scope_resolves
     return any(
-        (r.ts, r.seq) > (raw["ts"], raw["_seq"]) and r.scope[0] == tenant and matches(row, evidence, r)
+        (r.ts, r.seq) > (raw["ts"], raw["_seq"]) and r.scope[0] == workstream and matches(row, evidence, r)
         for r in resolvers
     )
 
@@ -276,7 +276,7 @@ def _unclosed_escalation_finding(
         "unclosed_escalation",
         head,
         f"Unresolved {what}: no later {'/'.join(sorted(_RESOLVING_RESULTS))} row for "
-        f"{'card ' + scope[1] if scope[1] else 'tenant ' + (scope[0] or '(none)')}.",
+        f"{'card ' + scope[1] if scope[1] else 'workstream ' + (scope[0] or '(none)')}.",
     )
 
 
@@ -341,7 +341,7 @@ def _row_findings(raw: sqlite3.Row, resolvers: list[_Resolver]) -> list[dict[str
 
 def audit_trail_evidence(
     *,
-    tenant: Optional[str] = None,
+    workstream: Optional[str] = None,
     repo: Optional[str] = None,
     phase: Optional[str] = None,
     card_id: Optional[str] = None,
@@ -358,13 +358,13 @@ def audit_trail_evidence(
     - ``weak_evidence``: a ``verify`` / ``escape`` / ``retro`` / ``merge`` / ``publish`` row, or an override /
       countersign decision, whose evidence names no verifiable artifact (`_ARTIFACT_KEYS`).
     - ``unclosed_escalation``: an ``escape`` row or an escalating ``result`` with no later active
-      resolving row in the same scope (``(tenant, card_id)``, or the tenant when no card is set).
+      resolving row in the same scope (``(workstream, card_id)``, or the workstream when no card is set).
       A row whose evidence names a ``pr_number`` (or ``gate.pr_number``) is also closed by a later
-      resolving row in the same tenant for the same PR, whichever card logged it. A later
-      ``archive_workstream`` ``archived`` row in the same tenant also closes rows whose card is listed in
+      resolving row in the same workstream for the same PR, whichever card logged it. A later
+      ``archive_workstream`` ``archived`` row in the same workstream also closes rows whose card is listed in
       its ``evidence.archived_card_ids`` or whose PR is listed in its ``evidence.pr_numbers``; a partial-archive
       ``archive_workstream`` / ``close_pr`` ``error`` or ``refused`` row closes only rows whose card it lists. A ``fail`` row
-      is closed only by a later ``pass`` / ``merged`` / ``published`` row in the same tenant and repo for the
+      is closed only by a later ``pass`` / ``merged`` / ``published`` row in the same workstream and repo for the
       exact same target (integer ``pr_number``, or ``branch`` plus matching ``base_branch``); without a
       target, only by one on the same card.
     - ``gate_loosening``: a gate-loosening token in ``decision``/``why``/``result``/``evidence``.
@@ -377,7 +377,7 @@ def audit_trail_evidence(
     ``merged`` row. Returns ``{ok, clean, inspected, active_inspected, counts, findings, filters}``.
     """
     filters = {
-        "tenant": tenant or None,
+        "workstream": workstream or None,
         "repo": repo or None,
         "phase": phase or None,
         "card_id": card_id or None,
@@ -401,11 +401,12 @@ def audit_trail_evidence(
         return _unreadable(f"{path}: {exc}")
     if not stat.S_ISREG(st.st_mode):
         return _unreadable(f"{path} is not a regular file")
-    where_sql, params = filter_sql(tenant=tenant, repo=repo, phase=phase, card_id=card_id, since=None)
     seams = facade()
     try:
         with closing(seams._open_trail_ro(path)) as conn:
             conn.execute(f"PRAGMA busy_timeout={seams._BUSY_TIMEOUT_MS}")
+            where_sql, params = filter_sql(workstream=workstream, repo=repo, phase=phase, card_id=card_id, since=None,
+                                           workstream_col=workstream_column(conn, "decisions"))
             rows = conn.execute(
                 f"SELECT rowid AS _seq, * FROM decisions{where_sql} ORDER BY ts ASC, rowid ASC", params
             ).fetchall()

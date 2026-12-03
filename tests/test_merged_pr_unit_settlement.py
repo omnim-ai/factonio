@@ -3,8 +3,8 @@
 Exercises public boundaries (`metrics.thread_cards`, `GET /api/plugins/factonio/cards`,
 `GET /api/plugins/factonio/status`) against isolated `kanban.db` and `trail.db` fixtures:
 1. Trigger 1: confirmed-merged PR with leftover Retry-2 blocked/triage cards settles to 0 alerts.
-2. Trigger 2: confirmed-merged PR (merged under another tenant) with an unsuperseded inconclusive
-   verdict in the feature tenant settles to 0 alerts, and fails closed when `trail.db` is unreadable.
+2. Trigger 2: confirmed-merged PR (merged under another workstream) with an unsuperseded inconclusive
+   verdict in the feature workstream settles to 0 alerts, and fails closed when `trail.db` is unreadable.
 3. Unmerged unit supersession: strictly newer Build supersedes older non-`needs_input` blocked and
    triage cards in the same unit while preserving `needs_input` blocks.
 """
@@ -40,7 +40,7 @@ def _client(mod):
 
 def _insert_cards(
     db_path: Path,
-    tenant: str,
+    workstream: str,
     rows: list[dict[str, Any]],
     links: list[tuple[str, str]] = (),  # type: ignore[assignment]
 ) -> None:
@@ -58,7 +58,7 @@ def _insert_cards(
                     row["id"],
                     row["title"],
                     row["status"],
-                    tenant,
+                    workstream,
                     json.dumps([row["skill"]]),
                     row.get("block_kind"),
                     row.get("result"),
@@ -119,22 +119,22 @@ class TestMergedPrUnitSettlement(unittest.TestCase):
             )
             trail.log_decision(
                 "merge_pr",
-                tenant="ws-pr152",
+                workstream="ws-pr152",
                 repo_slug="omnim-ai/factonio",
                 evidence={"repo": "omnim-ai/factonio", "pr_number": 152},
                 result="merged",
             )
-            res = metrics.thread_cards(home / "kanban.db", tenant="ws-pr152")
+            res = metrics.thread_cards(home / "kanban.db", workstream="ws-pr152")
             self.assertEqual(res["counts"]["unresolved_attention"], 0)
             client = _client(_load_plugin_api("factonio_repro_merged_t1"))
-            r_cards = client.get("/api/plugins/factonio/cards?tenant=ws-pr152")
+            r_cards = client.get("/api/plugins/factonio/cards?workstream=ws-pr152")
             self.assertEqual(r_cards.status_code, 200, r_cards.text)
             self.assertEqual(r_cards.json()["counts"]["unresolved_attention"], 0)
             r_status = client.get("/api/plugins/factonio/status")
             self.assertEqual(r_status.status_code, 200, r_status.text)
             self.assertEqual(r_status.json()["counts"]["unresolved_attention"], 0)
 
-    def test_trigger2_cross_tenant_merged_pr_settles_inconclusive_and_fails_closed_without_trail(self):
+    def test_trigger2_cross_workstream_merged_pr_settles_inconclusive_and_fails_closed_without_trail(self):
         from factonio import metrics, trail
 
         with isolated_hermes_home() as home:
@@ -153,19 +153,19 @@ class TestMergedPrUnitSettlement(unittest.TestCase):
                 links=[("t_155_i", "t_155_c"), ("t_155_i", "t_155_b")],
             )
             # Fail-closed before trail.db exists: zero PRs treated as merged.
-            before = metrics.thread_cards(home / "kanban.db", tenant="ws-feat-155")
+            before = metrics.thread_cards(home / "kanban.db", workstream="ws-feat-155")
             self.assertEqual(before["counts"]["unresolved_attention"], 1)
 
-            # Merged under a dedicated re-verification tenant for the same (repo, pr_number).
+            # Merged under a dedicated re-verification workstream for the same (repo, pr_number).
             trail.log_decision(
                 "merge_pr",
-                tenant="ws-reverify-155",
+                workstream="ws-reverify-155",
                 repo_slug="omnim-ai/factonio",
                 evidence={"repo": "omnim-ai/factonio", "pr_number": 155},
                 result="merged",
             )
             client = _client(_load_plugin_api("factonio_repro_merged_t2"))
-            r_cards = client.get("/api/plugins/factonio/cards?tenant=ws-feat-155")
+            r_cards = client.get("/api/plugins/factonio/cards?workstream=ws-feat-155")
             self.assertEqual(r_cards.status_code, 200, r_cards.text)
             payload = r_cards.json()
             self.assertEqual(
@@ -180,7 +180,7 @@ class TestMergedPrUnitSettlement(unittest.TestCase):
             # Corrupt trail.db fails closed: zero PRs treated as merged.
             corrupt = home / "corrupt-trail.db"
             corrupt.write_bytes(b"not sqlite" * 32)
-            degraded = metrics.thread_cards(home / "kanban.db", tenant="ws-feat-155", trail_db=corrupt)
+            degraded = metrics.thread_cards(home / "kanban.db", workstream="ws-feat-155", trail_db=corrupt)
             self.assertEqual(degraded["counts"]["unresolved_attention"], 1)
 
     def test_unmerged_retry_supersedes_hard_block_and_triage_but_preserves_needs_input(self):
@@ -215,7 +215,7 @@ class TestMergedPrUnitSettlement(unittest.TestCase):
                     ("t_161_i1", "t_161_ask"),
                 ],
             )
-            res = metrics.thread_cards(home / "kanban.db", tenant="ws-unmerged")
+            res = metrics.thread_cards(home / "kanban.db", workstream="ws-unmerged")
             self.assertEqual(res["counts"]["unresolved_attention"], 1)
 
 

@@ -24,7 +24,7 @@ from tests.test_verify_harness import _commit_all, _git, _write
 
 setUpModule = start_approval_stub
 
-TENANT = "t-setup"
+WORKSTREAM = "t-setup"
 PY = sys.executable
 SKIPPED = {"ran": False, "status": "skipped", "ok": True, "exit_code": None, "timed_out": False, "duration_s": 0.0}
 INVALID_COMMANDS: tuple[Any, ...] = (
@@ -1022,7 +1022,7 @@ class TestReceipt(unittest.TestCase):
         repo, head = _setup_repo(home, **fields)
         add_repo("acme/svc", local_path=str(repo), clone=False, inspect_remote=False, publish_policy="ask")
         _git(repo, "branch", "-f", "feat", head)
-        return run_mechanical_verify("acme/svc", TENANT, branch="feat", head_sha=head)
+        return run_mechanical_verify("acme/svc", WORKSTREAM, branch="feat", head_sha=head)
 
     def test_receipt_records_skipped_pass_and_fail(self):
         with isolated_hermes_home() as home:
@@ -1085,7 +1085,7 @@ class TestSetupBreakingGitMetadata(unittest.TestCase):
                 repo, head = _setup_repo(home, setup_command=argv)
                 add_repo("acme/svc", local_path=str(repo), clone=False, inspect_remote=False, publish_policy="ask")
                 _git(repo, "branch", "-f", "feat", head)
-                res = run_mechanical_verify("acme/svc", TENANT, branch="feat", head_sha=head)
+                res = run_mechanical_verify("acme/svc", WORKSTREAM, branch="feat", head_sha=head)
                 self.assertEqual(res["status"], "fail")
                 receipt = res["receipt"]
                 self._assert_failed_closed(receipt["setup"], receipt["gate_loosening"], receipt["public_errors"],

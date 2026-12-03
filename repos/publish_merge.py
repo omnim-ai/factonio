@@ -17,12 +17,14 @@ from ..config import get_repo, resolve_merge_method, single_line
 from ..git_cli import git_err
 from ..metrics import capture_metrics_snapshot, card_targets, classify_phase
 from ..store_kanban import (
+    KANBAN_WORKSTREAM_COLUMN,
     chunked_in_query,
     load_runs_by_task,
     open_kanban_ro,
     resolve_kanban_db_path,
     select_list,
     table_columns,
+    task_workstream,
 )
 from ..trail import find_active_spawn_verify
 from ..validators import (
@@ -83,7 +85,7 @@ def _resolve_merge_method_or_refuse(repo_spec: str, method: Any) -> str | dict[s
 def _record_merge(
     repo_spec: str, pr_number: Any, res: dict[str, Any], *,
     expected_head_sha: Optional[str], method: Optional[str], allow_patch_continuity: bool, allow_stacked_merge: bool,
-    tenant: Optional[str], card_id: Optional[str], actor: Optional[str],
+    workstream: Optional[str], card_id: Optional[str], actor: Optional[str],
 ) -> None:
     if res.get("merged"):
         result = "merged"
@@ -113,7 +115,7 @@ def _record_merge(
             **({"allow_stacked_merge": True} if allow_stacked_merge else {}),
             **({"allow_patch_continuity": True} if allow_patch_continuity else {}),
         },
-        result=result, tenant=tenant, card_id=card_id, actor=actor,
+        result=result, workstream=workstream, card_id=card_id, actor=actor,
     )
     if result == "refused":
         target = {**gate, "repo": gate.get("repo") or _canonical_repo(repo_spec), "pr_number": pr_number}
@@ -127,7 +129,7 @@ def merge_pr(
     expected_head_sha: Optional[str] = None,
     method: Optional[str] = None,
     delete_branch: bool = True,
-    tenant: Optional[str] = None,
+    workstream: Optional[str] = None,
     allow_patch_continuity: bool = False,
     allow_stacked_merge: bool = False,
     check_trunk_drift: bool = True,
@@ -139,14 +141,14 @@ def merge_pr(
     """Merge a verified PR; with ``record_trail`` append one ``merge_pr`` row (merged/queued/refused).
 
     The internal gate inspection never records its own ``pr_gate`` row. See ``_merge_pr``.
-    A blank ``tenant`` is inferred read-only from ``kanban.db`` (see ``_resolve_merge_trail_context``)
+    A blank ``workstream`` is inferred read-only from ``kanban.db`` (see ``_resolve_merge_trail_context``)
     for both the trail row and the merge metrics snapshot. An omitted ``method`` resolves through
     ``resolve_merge_method``; an invalid one refuses with zero ``gh`` calls.
     """
     if not isinstance(pr_number, int):
         raise ValueError(f"pr_number must be a positive integer; got {pr_number!r}")
     pr_number = validate_pr_number(pr_number)
-    tenant, card_id = _resolve_merge_trail_context(repo_spec, pr_number, tenant=tenant, card_id=card_id)
+    workstream, card_id = _resolve_merge_trail_context(repo_spec, pr_number, workstream=workstream, card_id=card_id)
     outcome = _validate_expected_head_or_refuse(expected_head_sha)
     if isinstance(outcome, str) or outcome is None:
         expected_head_sha = outcome
@@ -154,7 +156,7 @@ def merge_pr(
     resolved = outcome if isinstance(outcome, str) else None
     res = outcome if isinstance(outcome, dict) else _merge_pr(
         repo_spec, pr_number, expected_head_sha=expected_head_sha, method=resolved, delete_branch=delete_branch,
-        tenant=tenant, allow_patch_continuity=allow_patch_continuity, allow_stacked_merge=allow_stacked_merge,
+        workstream=workstream, allow_patch_continuity=allow_patch_continuity, allow_stacked_merge=allow_stacked_merge,
         check_trunk_drift=check_trunk_drift, fetch=fetch,
     )
     if record_trail:
@@ -162,7 +164,7 @@ def merge_pr(
             repo_spec, pr_number, res, expected_head_sha=expected_head_sha if res.get("check") != "expected_head_sha"
             else None, method=resolved,
             allow_patch_continuity=bool(allow_patch_continuity), allow_stacked_merge=bool(allow_stacked_merge),
-            tenant=tenant, card_id=card_id, actor=actor,
+            workstream=workstream, card_id=card_id, actor=actor,
         )
     return res
 
@@ -203,9 +205,9 @@ def _newest_card_id(tasks: Sequence[Mapping[str, Any]]) -> Optional[str]:
 
 
 def infer_merge_trail_context(repo: str, pr_number: int, task_runs: TaskRuns) -> tuple[Optional[str], Optional[str]]:
-    """Pure: ``(tenant, card_id)`` of the Kanban cards targeting ``repo#pr_number``.
+    """Pure: ``(workstream, card_id)`` of the Kanban cards targeting ``repo#pr_number``.
 
-    Fails closed to ``(None, None)`` unless exactly one distinct non-empty tenant matches. ``card_id``
+    Fails closed to ``(None, None)`` unless exactly one distinct non-empty workstream matches. ``card_id``
     is the newest matching ``implement`` card, else the newest matching card (``created_at``, then id).
     """
     if not isinstance(repo, str) or not repo.strip() or isinstance(pr_number, bool) or not isinstance(pr_number, int):
@@ -215,20 +217,20 @@ def infer_merge_trail_context(repo: str, pr_number: int, task_runs: TaskRuns) ->
     target = repo.strip().lower()
     matches = [
         t for t, runs in task_runs
-        if isinstance(t.get("tenant"), str) and t["tenant"].strip() and _card_pr_matches(t, runs, target, pr_number)
+        if isinstance(t.get("workstream"), str) and t["workstream"].strip() and _card_pr_matches(t, runs, target, pr_number)
     ]
-    tenants = {str(t["tenant"]).strip() for t in matches}
-    if len(tenants) != 1:
+    workstreams = {task_workstream(t) for t in matches}
+    if len(workstreams) != 1:
         return None, None
     impls = [t for t in matches if classify_phase(dict(t)) == "build"]
-    return tenants.pop(), _newest_card_id(impls) or _newest_card_id(matches)
+    return workstreams.pop(), _newest_card_id(impls) or _newest_card_id(matches)
 
 
-_INFER_TASK_COLUMNS = ("id", "title", "tenant", "skills", "body", "result", "created_at")
+_INFER_TASK_COLUMNS = ("id", "title", "workstream", "skills", "body", "result", "created_at")
 
 
 def _load_kanban_cards_for_pr_inference(db_path: Optional[Path] = None) -> list[tuple[dict[str, Any], list[dict[str, Any]]]]:
-    """Read-only ``(task, runs)`` pairs for tenant-tagged cards; ``[]`` when the board is absent or unreadable."""
+    """Read-only ``(task, runs)`` pairs for workstream-tagged cards; ``[]`` when the board is absent or unreadable."""
     try:
         conn = open_kanban_ro(db_path if db_path is not None else resolve_kanban_db_path())
         if conn is None:
@@ -236,7 +238,7 @@ def _load_kanban_cards_for_pr_inference(db_path: Optional[Path] = None) -> list[
         with closing(conn):
             cols = select_list(_INFER_TASK_COLUMNS, table_columns(conn, "tasks"))
             tasks = [dict(r) for r in conn.execute(
-                f"SELECT {cols} FROM tasks WHERE tenant IS NOT NULL AND TRIM(tenant) != ''"
+                f"SELECT {cols} FROM tasks WHERE {KANBAN_WORKSTREAM_COLUMN} IS NOT NULL AND TRIM({KANBAN_WORKSTREAM_COLUMN}) != ''"
             ).fetchall()]
             runs: dict[str, list[dict[str, Any]]] = {}
             for r in chunked_in_query(
@@ -260,19 +262,19 @@ def _canonical_repo(repo_spec: str) -> Optional[str]:
 
 
 def _resolve_merge_trail_context(
-    repo_spec: str, pr_number: int, *, tenant: Optional[str], card_id: Optional[str],
+    repo_spec: str, pr_number: int, *, workstream: Optional[str], card_id: Optional[str],
 ) -> tuple[Optional[str], Optional[str]]:
-    """Explicit ``tenant`` wins unchanged; a blank one is inferred read-only from ``kanban.db`` or left unset."""
-    if isinstance(tenant, str) and tenant.strip():
-        return tenant, card_id
+    """Explicit ``workstream`` wins unchanged; a blank one is inferred read-only from ``kanban.db`` or left unset."""
+    if isinstance(workstream, str) and workstream.strip():
+        return workstream, card_id
     repo = _canonical_repo(repo_spec)
     if repo is None or isinstance(pr_number, bool) or not isinstance(pr_number, int):
-        return tenant, card_id
-    inferred_tenant, inferred_card = infer_merge_trail_context(repo, pr_number, _load_kanban_cards_for_pr_inference())
-    if inferred_tenant is None:
-        return tenant, card_id
+        return workstream, card_id
+    inferred_workstream, inferred_card = infer_merge_trail_context(repo, pr_number, _load_kanban_cards_for_pr_inference())
+    if inferred_workstream is None:
+        return workstream, card_id
     keep = isinstance(card_id, str) and card_id.strip()
-    return inferred_tenant, card_id if keep else inferred_card
+    return inferred_workstream, card_id if keep else inferred_card
 
 
 def _merge_refusal(
@@ -327,7 +329,7 @@ def _merge_refusal(
 
 def _merge_confirmed(
     repo_spec: str, gate: dict[str, Any], live: dict[str, Any], base_result: dict[str, Any], *,
-    tenant: Optional[str],
+    workstream: Optional[str],
 ) -> dict[str, Any]:
     repo_entry = get_repo(repo_spec) or get_repo(str(gate["repo"]))
     branch = (
@@ -344,7 +346,7 @@ def _merge_confirmed(
     snapshot = capture_metrics_snapshot(
         source="merge",
         repo_slug=str((repo_entry or {}).get("slug") or gate["repo"]),
-        tenant=tenant,
+        workstream=workstream,
         extra={"pr_number": gate["pr_number"], "head_sha": gate["head_sha"], "url": gate["url"]},
     )
     return {
@@ -377,14 +379,14 @@ def _run_gh_merge(
 
 # --- fail-closed Verify / Panel state for a PR (read-only kanban.db + trail.db) --------------------------------
 
-_VERIFY_CARD_COLUMNS = ("id", "title", "status", "tenant", "skills", "body", "result", "created_at")
+_VERIFY_CARD_COLUMNS = ("id", "title", "status", "workstream", "skills", "body", "result", "created_at")
 _LANE_KEYS = {"code": ("verify_code_task_id", "verify_diff_task_id"),
               "behavior": ("verify_behavior_task_id", "verify_blackbox_task_id")}
 CardRuns = list[tuple[dict[str, Any], list[dict[str, Any]]]]
 
 
 def _read_verify_cards() -> Optional[CardRuns]:
-    """Every Verification card on the board (never filtered by a caller-supplied tenant) with its runs; ``[]``
+    """Every Verification card on the board (never filtered by a caller-supplied workstream) with its runs; ``[]``
     without a board, ``None`` when the board cannot be read (fail closed). Strictly read-only."""
     try:
         conn = open_kanban_ro(resolve_kanban_db_path(), strict=True)
@@ -404,7 +406,7 @@ def _read_verify_cards() -> Optional[CardRuns]:
 
 
 def _latest_spawn_verify(full_repo: str, pr_number: int) -> tuple[bool, Optional[dict[str, Any]]]:
-    """``(readable, newest active spawn_verify row for the PR across every tenant)`` from `trail.db` (read-only)."""
+    """``(readable, newest active spawn_verify row for the PR across every workstream)`` from `trail.db` (read-only)."""
     try:
         return True, find_active_spawn_verify(full_repo, pr_number)
     except sqlite3.OperationalError as exc:
@@ -591,7 +593,7 @@ def verify_state_refusal(
     cwd: Optional[Path] = None, base_branch: Optional[str] = None,
 ) -> Optional[str]:
     """Why existing Verify / Panel state for ``full_repo#pr_number`` forbids a merge, or ``None`` when there is none
-    or it passes. Cards and ``spawn_verify`` rows are matched by the PR identity alone, never by a caller tenant.
+    or it passes. Cards and ``spawn_verify`` rows are matched by the PR identity alone, never by a caller workstream.
     Any active Verification card is pending; the newest active ``spawn_verify`` round decides (a panel by
     fail-closed consensus over its recorded roster, a standard pair by each card's explicit verdict). Without an
     active round, panel-stamped cards refuse (no roster proves consensus) and unpaneled legacy cards need the newest
@@ -660,7 +662,7 @@ def _read_live_merge_state(
 
 
 def _readback_merge_state(
-    repo_spec: str, gate: dict[str, Any], pr_number: int, base_result: dict[str, Any], *, tenant: Optional[str],
+    repo_spec: str, gate: dict[str, Any], pr_number: int, base_result: dict[str, Any], *, workstream: Optional[str],
     host: Optional[str] = None,
 ) -> dict[str, Any]:
     live, readback = _read_live_merge_state(gate, pr_number, host)
@@ -675,7 +677,7 @@ def _readback_merge_state(
         }
     live_state = str(live.get("state") or "").upper()
     if live_state == "MERGED" and live.get("mergedAt"):
-        return _merge_confirmed(repo_spec, gate, live, base_result, tenant=tenant)
+        return _merge_confirmed(repo_spec, gate, live, base_result, workstream=workstream)
     if live_state == "CLOSED":
         return {
             "ok": False,
@@ -702,7 +704,7 @@ def _merge_pr(
     expected_head_sha: Optional[str] = None,
     method: Optional[str] = None,
     delete_branch: bool = True,
-    tenant: Optional[str] = None,
+    workstream: Optional[str] = None,
     allow_patch_continuity: bool = False,
     allow_stacked_merge: bool = False,
     check_trunk_drift: bool = True,
@@ -724,7 +726,7 @@ def _merge_pr(
     registered local default branch when safe); queued/auto-merge PRs report
     ``queued: True``; a PR closed without merging is an error. A confirmed merge also
     captures a best-effort ``source="merge"`` metrics snapshot tagged with the repo and
-    ``tenant`` (``metrics_snapshot_id``, ``None`` if the capture failed).
+    ``workstream`` (``metrics_snapshot_id``, ``None`` if the capture failed).
     """
     resolved = _resolve_merge_method_or_refuse(repo_spec, method)
     if isinstance(resolved, dict):
@@ -770,7 +772,7 @@ def _merge_pr(
             "gate": gate,
         }
     base_result = _merge_base_result(gate, resolved, delete_branch, expected_head_sha)
-    return _readback_merge_state(repo_spec, gate, pr_number, base_result, tenant=tenant, host=host)
+    return _readback_merge_state(repo_spec, gate, pr_number, base_result, workstream=workstream, host=host)
 
 
 _PR_URL_RE = re.compile(r"https://\S+/pull/(\d+)\b")
@@ -800,7 +802,7 @@ def _validate_git_ref_name(cwd: Path, name: str, field: str) -> None:
 
 
 def _record_publish(result: dict[str, Any], *, outcome: str, reason: str, repo_slug: str,
-                    tenant: Optional[str], card_id: Optional[str], actor: Optional[str]) -> None:
+                    workstream: Optional[str], card_id: Optional[str], actor: Optional[str]) -> None:
     from ..trail import record_transition
 
     evidence: dict[str, Any] = {k: result.get(k) for k in _PUBLISH_EVIDENCE_KEYS}
@@ -818,7 +820,7 @@ def _record_publish(result: dict[str, Any], *, outcome: str, reason: str, repo_s
     # Sanitized independently of preflight so the row lands even when these fields were the bad input.
     record_transition(
         "publish_pr",
-        tenant=_trail_safe(tenant),
+        workstream=_trail_safe(workstream),
         repo_slug=repo_slug,
         phase="publish",
         card_id=_trail_safe(card_id),
@@ -844,7 +846,7 @@ def _publish_preflight(
     base_branch: Optional[str],
     draft: bool,
     remote: str,
-    tenant: Optional[str],
+    workstream: Optional[str],
     card_id: Optional[str],
     actor: Optional[str],
 ) -> tuple[str, str, str, str, str, Optional[str]]:
@@ -852,7 +854,7 @@ def _publish_preflight(
         ("repo", repo_spec, False), ("branch", branch, False), ("expected_head_sha", expected_head_sha, False),
         ("title", title, False), ("body", body, True), ("body_file", body_file, True),
         ("base_branch", base_branch, True), ("remote", remote, False),
-        ("tenant", tenant, True), ("card_id", card_id, True),
+        ("workstream", workstream, True), ("card_id", card_id, True),
     ):
         _facade._require_clean_str(value, field, optional=optional)
     _facade._require_clean_str(actor, "actor", optional=True, non_empty=True)
@@ -948,11 +950,11 @@ def _publish_barrier_refusal(finish: _Finish, title: str, body_text: str) -> Opt
 
 def _publish_verification_refusal(
     finish: _Finish, result: dict[str, Any], *, full_repo: str, branch: str, sha: str, target_base: str,
-    tenant: Optional[str],
+    workstream: Optional[str],
 ) -> Optional[dict[str, Any]]:
     """Refuse unless the exact ``(repo, branch, head_sha)`` passed local verification against ``target_base``."""
     status = local_branch_verification_status(
-        resolve_kanban_db_path(), repo=full_repo, branch=branch, head_sha=sha, tenant=tenant,
+        resolve_kanban_db_path(), repo=full_repo, branch=branch, head_sha=sha, workstream=workstream,
     )
     result["verification"] = {k: status.get(k) for k in ("verified", "mode", "consensus", "reason", "panel_id",
                                                           "base_branch")}
@@ -1107,7 +1109,7 @@ def _apply_live_pr(result: dict[str, Any], live: dict[str, Any]) -> tuple[str, s
 
 def _publish_finisher(
     result: dict[str, Any], slug: list[str], *,
-    tenant: Optional[str], card_id: Optional[str], actor: Optional[str],
+    workstream: Optional[str], card_id: Optional[str], actor: Optional[str],
 ) -> _Finish:
     """Build the trail-recording ``finish``; ``slug[0]`` is read at call time so later re-resolution applies."""
     def finish(outcome: str, reason: str, error: Optional[str] = None) -> dict[str, Any]:
@@ -1117,7 +1119,7 @@ def _publish_finisher(
         if outcome == "refused":
             result["check"] = reason
         _record_publish(result, outcome=outcome, reason=reason, repo_slug=slug[0],
-                        tenant=tenant, card_id=card_id, actor=actor)
+                        workstream=workstream, card_id=card_id, actor=actor)
         return result
     return finish
 
@@ -1203,7 +1205,7 @@ def publish_pr(
     base_branch: Optional[str] = None,
     draft: bool = False,
     remote: str = "origin",
-    tenant: Optional[str] = None,
+    workstream: Optional[str] = None,
     card_id: Optional[str] = None,
     actor: Optional[str] = "orchestrator",
 ) -> dict[str, Any]:
@@ -1238,13 +1240,13 @@ def publish_pr(
     }
     # trail.record_transition maps a registered spec to its slug and keeps unknown specs verbatim.
     slug = [(_echo(repo_spec.strip()) or "") if isinstance(repo_spec, str) else ""]
-    finish = _publish_finisher(result, slug, tenant=tenant, card_id=card_id, actor=actor)
+    finish = _publish_finisher(result, slug, workstream=workstream, card_id=card_id, actor=actor)
 
     try:
         spec, clean_branch, clean_remote, sha, clean_title, clean_base = _publish_preflight(
             result, repo_spec, branch, expected_head_sha=expected_head_sha, title=title, body=body,
             body_file=body_file, base_branch=base_branch, draft=draft, remote=remote,
-            tenant=tenant, card_id=card_id, actor=actor,
+            workstream=workstream, card_id=card_id, actor=actor,
         )
     except ValueError as exc:
         return finish("refused", "invalid_input", str(exc))
@@ -1265,7 +1267,7 @@ def publish_pr(
     if stop is not None:
         return stop
     stop = _publish_verification_refusal(finish, result, full_repo=full_repo, branch=clean_branch, sha=sha,
-                                         target_base=target_base, tenant=tenant)
+                                         target_base=target_base, workstream=workstream)
     if stop is not None:
         return stop
 

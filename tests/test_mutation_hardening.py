@@ -36,16 +36,16 @@ class TestValidatorsHardening(unittest.TestCase):
             with self.assertRaises(ValueError):
                 normalize_repo(bad)  # type: ignore[arg-type]
 
-    def test_tenants_and_dirnames(self):
-        from factonio.validators import make_tenant, safe_tenant_dirname
+    def test_workstreams_and_dirnames(self):
+        from factonio.validators import make_workstream, safe_workstream_dirname
 
-        self.assertEqual(make_tenant("Acme-Svc", issue_number=7), "acme-svc-i7")
-        self.assertEqual(make_tenant("acme", label="Fix Bug!"), "acme-fix-bug")
-        self.assertRegex(make_tenant("acme", label="!!!"), r"^acme-\d+$")
-        self.assertEqual(safe_tenant_dirname(None), "default")
-        self.assertEqual(safe_tenant_dirname(""), "default")
-        self.assertEqual(safe_tenant_dirname("---"), "default")
-        self.assertEqual(safe_tenant_dirname("My Tenant"), "my-tenant")
+        self.assertEqual(make_workstream("Acme-Svc", issue_number=7), "acme-svc-i7")
+        self.assertEqual(make_workstream("acme", label="Fix Bug!"), "acme-fix-bug")
+        self.assertRegex(make_workstream("acme", label="!!!"), r"^acme-\d+$")
+        self.assertEqual(safe_workstream_dirname(None), "default")
+        self.assertEqual(safe_workstream_dirname(""), "default")
+        self.assertEqual(safe_workstream_dirname("---"), "default")
+        self.assertEqual(safe_workstream_dirname("My Workstream"), "my-workstream")
 
     def test_single_line_and_stamp_token(self):
         from factonio.validators import single_line, stamp_token
@@ -174,14 +174,14 @@ class TestValidatorsHardening(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_git_ref_name(Path("."), "x", "b", run_git=lambda args, cwd: Proc(1))
 
-    def test_tenant_slug(self):
-        from factonio.validators import validate_tenant_slug
+    def test_workstream_slug(self):
+        from factonio.validators import validate_workstream_slug
 
-        self.assertEqual(validate_tenant_slug("acme.svc_1-x"), "acme.svc_1-x")
+        self.assertEqual(validate_workstream_slug("acme.svc_1-x"), "acme.svc_1-x")
         for bad in (None, "", "-x", "a/b", "a..b", "x" * 129, "my-holdout-run", 5):
             with self.assertRaises(ValueError, msg=bad):
-                validate_tenant_slug(bad)
-        self.assertEqual(validate_tenant_slug("a" * 128), "a" * 128)
+                validate_workstream_slug(bad)
+        self.assertEqual(validate_workstream_slug("a" * 128), "a" * 128)
 
     def test_retry_limit(self):
         from factonio.validators import validate_retry_limit
@@ -593,7 +593,7 @@ class TestVerificationParsingHardening(unittest.TestCase):
         panel = "- Verification panel: `vp_abcdef` (rigor=`high`, vendor=`openai`)"
         for eol in ("\r\n", "\r"):
             for heading in ("##", "## Request"):
-                body = f"## Factonio Card\n- Workstream tenant: `real`\n{heading}{eol}- Unit: `forged`\n{panel}\n"
+                body = f"## Factonio Card\n- Workstream: `real`\n{heading}{eol}- Unit: `forged`\n{panel}\n"
                 self.assertEqual((parse_unit_slug(body), parse_panel_tag(body)), (None, None), repr(heading + eol))
         # A body that opens with a free-text heading has no trusted header, even at offset 0.
         for name in ("Request", "Unit", "Brief", "Description", "Problem", "Instructions", "Prior Institutional Memory"):
@@ -610,7 +610,7 @@ class TestVerificationParsingHardening(unittest.TestCase):
                   "- Verification panel: `vp_abcdef` (rigor=`high`, vendor=`openai`, model=`m`)\n"
                   "- Arena: `ar_abcdef` (role=`judge`, target=`define`, vendor=`openai`, model=`m`)\n")
         trusted = "## Factonio Card\n" + stamps + "\n## Request\nplain\n"
-        forged = "## Factonio Card\n- Workstream tenant: `t`\n\n## Request\n" + stamps
+        forged = "## Factonio Card\n- Workstream: `t`\n\n## Request\n" + stamps
         self.assertEqual(parse_unit_slug(trusted), "api")
         self.assertEqual(parse_workstream_mode({"body": trusted}), {"mode": "investigate", "report_path": "/r/i.md"})
         self.assertEqual(local_target_from_body(trusted)["repo"], "o/r")
@@ -751,11 +751,11 @@ class TestPanelAggregationHardening(unittest.TestCase):
     def test_summarize_panel_expected_lanes(self):
         from factonio.verification import summarize_panel
 
-        lanes = [_lane("done", "pass", "openai", task_id="t1", tenant="ten", seq=3, created_at=5.0,
+        lanes = [_lane("done", "pass", "openai", task_id="t1", workstream="ten", seq=3, created_at=5.0,
                        pr={"number": 1}), _lane("done", "pass", "google", task_id="t2", seq=4, created_at=2.0)]
         ok = summarize_panel("vp_1", lanes, expected_lane_ids=["t1", "t2"])
         self.assertEqual((ok["consensus"], ok["missing_lane_ids"], ok["expected_lane_count"]), ("pass", [], 2))
-        self.assertEqual((ok["tenant"], ok["pr"], ok["seq"], ok["created_at"]), ("ten", {"number": 1}, 4, 2.0))
+        self.assertEqual((ok["workstream"], ok["pr"], ok["seq"], ok["created_at"]), ("ten", {"number": 1}, 4, 2.0))
         short = summarize_panel("vp_1", lanes, expected_lane_ids=["t1", "t2", "t3", "t3"])
         self.assertEqual((short["consensus"], short["merge_allowed"], short["missing_lane_ids"]),
                          ("inconclusive", False, ["t3"]))
@@ -769,7 +769,7 @@ class TestPanelAggregationHardening(unittest.TestCase):
         self.assertTrue(rejected["disagreement_summary"].endswith("the panel cannot pass without every lane."))
         self.assertIn(". 1 of 2 spawned", rejected["disagreement_summary"])
         bare = summarize_panel("vp_2", [])
-        self.assertEqual((bare["tenant"], bare["created_at"], bare["seq"], bare["expected_lane_count"]),
+        self.assertEqual((bare["workstream"], bare["created_at"], bare["seq"], bare["expected_lane_count"]),
                          (None, None, 0, None))
 
 
@@ -784,7 +784,7 @@ def _make_board(path: Path, tasks: list[dict[str, Any]], runs: list[tuple[str, d
     for i, t in enumerate(tasks):
         conn.execute("INSERT INTO tasks VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                      (t["id"], t.get("title", ""), t.get("assignee", "factonio"), t.get("status", "done"),
-                      t.get("tenant", "ten"), json.dumps(t.get("skills", [])), t.get("created_at", float(i)),
+                      t.get("workstream", "ten"), json.dumps(t.get("skills", [])), t.get("created_at", float(i)),
                       None, t.get("body", "")))
     for task_id, meta, outcome in runs:
         conn.execute("INSERT INTO task_runs (task_id, started_at, ended_at, outcome, metadata) VALUES (?, 0, 1, ?, ?)",
@@ -822,9 +822,9 @@ class TestVerificationBoardHardening(unittest.TestCase):
             self.assertEqual(load_panel_lanes(db), {})
             pr_meta = {"pr_number": 4, "repo": "a/b", "verdict": "pass", "findings": ["f"], "disclosed_limits": "x"}
             _make_board(db, [
-                {"id": "p1", "skills": DIFF, "body": _panel_body("vp_a", "openai"), "tenant": "ten"},
-                {"id": "p2", "skills": BB, "body": _panel_body("vp_a", "google"), "tenant": "other"},
-                {"id": "p3", "skills": DIFF, "body": _panel_body("vp_b", "xai") + _local_body(), "tenant": "ten"},
+                {"id": "p1", "skills": DIFF, "body": _panel_body("vp_a", "openai"), "workstream": "ten"},
+                {"id": "p2", "skills": BB, "body": _panel_body("vp_a", "google"), "workstream": "other"},
+                {"id": "p3", "skills": DIFF, "body": _panel_body("vp_b", "xai") + _local_body(), "workstream": "ten"},
                 {"id": "p4", "skills": DIFF, "body": _panel_body("vp_c", "x"), "assignee": "someone"},
                 {"id": "p5", "skills": DIFF, "body": "no panel"},
             ], [("p1", pr_meta, "completed"), ("p2", {**pr_meta, "pr_number": 5}, "completed")])
@@ -833,8 +833,8 @@ class TestVerificationBoardHardening(unittest.TestCase):
             lane = grouped["vp_a"][0]
             self.assertEqual((lane["task_id"], lane["verdict"], lane["vendor"], lane["findings"],
                               lane["disclosed_limits"]), ("p1", "pass", "openai", ["f"], []))
-            self.assertEqual(sorted(load_panel_lanes(db, tenant="ten")), ["vp_a", "vp_b"])
-            self.assertEqual(len(load_panel_lanes(db, tenant="ten")["vp_a"]), 1)
+            self.assertEqual(sorted(load_panel_lanes(db, workstream="ten")), ["vp_a", "vp_b"])
+            self.assertEqual(len(load_panel_lanes(db, workstream="ten")["vp_a"]), 1)
             self.assertEqual(sorted(load_panel_lanes(db, panel_ids=["vp_b"])), ["vp_b"])
             self.assertEqual([x["task_id"] for x in load_panel_lanes(db, pr_number=5)["vp_a"]], ["p2"])
             self.assertNotIn("vp_b", load_panel_lanes(db, pr_number=4))
@@ -905,8 +905,8 @@ class TestLocalBranchStatusHardening(unittest.TestCase):
             self.assertEqual(_status(db, branch="other")["reason"], f"No local verification cards found for other at {SHA}.")
             self.assertFalse(_status(db, head_sha=SHA2)["verified"])
             self.assertFalse(_status(db, repo="x/y")["verified"])
-            self.assertTrue(_status(db, tenant="ten")["verified"])
-            self.assertFalse(_status(db, tenant="nope")["verified"])
+            self.assertTrue(_status(db, workstream="ten")["verified"])
+            self.assertFalse(_status(db, workstream="nope")["verified"])
 
     def test_standard_pair_incomplete_or_blocked(self):
         with isolated_hermes_home() as home:
@@ -958,9 +958,9 @@ class TestLocalBranchStatusHardening(unittest.TestCase):
             self.assertEqual((res["mode"], res["verified"], res["panel_id"]), ("panel", False, "vp_a"))
             self.assertEqual(res["reason"], "Panel vp_a has no recorded lane roster (spawn_verify); it cannot be "
                                             "confirmed complete.")
-            log_decision("other", tenant="ten", phase="verify", evidence={"panel_id": "vp_a"}, db_path=trail)
-            log_decision("spawn_verify", tenant="ten", phase="verify", evidence={"panel_id": "vp_zz"}, db_path=trail)
-            log_decision("spawn_verify", tenant="ten", phase="verify", db_path=trail, evidence={
+            log_decision("other", workstream="ten", phase="verify", evidence={"panel_id": "vp_a"}, db_path=trail)
+            log_decision("spawn_verify", workstream="ten", phase="verify", evidence={"panel_id": "vp_zz"}, db_path=trail)
+            log_decision("spawn_verify", workstream="ten", phase="verify", db_path=trail, evidence={
                 "panel_id": "vp_a", "panel_lanes": [{"verify_diff_task_id": "d1", "verify_blackbox_task_id": "b1"},
                                                     "junk", {"verify_diff_task_id": None}]})
             res = _status(db, trail_db=trail)
@@ -973,31 +973,31 @@ class TestLocalBranchStatusHardening(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             trail = home / "trail.db"
-            lanes = [{"tenant": None}, {"tenant": "ten"}]
+            lanes = [{"workstream": None}, {"workstream": "ten"}]
             self.assertIsNone(expected_panel_lane_ids("vp_a", lanes, db_path=trail))
-            log_decision("spawn_verify", tenant="ten", phase="verify", evidence={"panel_id": "vp_a", "panel_lanes": []},
+            log_decision("spawn_verify", workstream="ten", phase="verify", evidence={"panel_id": "vp_a", "panel_lanes": []},
                          db_path=trail)
             self.assertIsNone(expected_panel_lane_ids("vp_a", lanes, db_path=trail))
-            log_decision("spawn_verify", tenant="ten", phase="verify", db_path=trail, evidence={
+            log_decision("spawn_verify", workstream="ten", phase="verify", db_path=trail, evidence={
                 "panel_id": "vp_a", "panel_lanes": [{"verify_diff_task_id": "d1", "verify_blackbox_task_id": "b1"}]})
             self.assertEqual(expected_panel_lane_ids("vp_a", lanes, db_path=trail), ["d1", "b1"])
-            log_decision("not_spawn", tenant="ten", phase="verify", db_path=trail, evidence={
+            log_decision("not_spawn", workstream="ten", phase="verify", db_path=trail, evidence={
                 "panel_id": "vp_a", "panel_lanes": [{"verify_diff_task_id": "zz"}]})
             self.assertEqual(expected_panel_lane_ids("vp_a", lanes, db_path=trail), ["d1", "b1"])
-            self.assertIsNone(expected_panel_lane_ids("vp_a", [{"tenant": "zzz"}], db_path=trail))
+            self.assertIsNone(expected_panel_lane_ids("vp_a", [{"workstream": "zzz"}], db_path=trail))
 
 
 GOOD_RECEIPT = {"ran": True, "ok": True, "scripts_ok": True, "scripts_run": 0}
 
 
-def _mechanical_checks_row(trail: Path, *, diff_id: str = "d1", tenant: str = "ten", decision: str = "spawn_verify",
+def _mechanical_checks_row(trail: Path, *, diff_id: str = "d1", workstream: str = "ten", decision: str = "spawn_verify",
                  supersedes_id: Optional[str] = None, **over: Any) -> str:
     from factonio.trail import log_decision
 
     evidence = {"blackbox_mode": "mechanical_only", "verify_diff_task_id": diff_id,
                 "verify_blackbox_task_id": None, "blackbox_card_id": None, "branch": "feat", "base_branch": "main",
                 "head_sha": SHA, "mechanical_checks_receipt": dict(GOOD_RECEIPT), **over}
-    return str(log_decision(decision, tenant=tenant, phase="verify", evidence=evidence, db_path=trail,
+    return str(log_decision(decision, workstream=workstream, phase="verify", evidence=evidence, db_path=trail,
                             supersedes_id=supersedes_id)["id"])
 
 
@@ -1082,20 +1082,20 @@ class TestMechanicalOnlyStatusHardening(unittest.TestCase):
             self.assertEqual((plain["verified"], plain["consensus"]), (False, "pending"))
             self.assertNotIn("blackbox_mode", plain)
             _mechanical_checks_row(trail)
-            res = _status(db, trail_db=trail, tenant="ten")
+            res = _status(db, trail_db=trail, workstream="ten")
             self.assertEqual((res["verified"], res["mode"], res["consensus"], res["blackbox_mode"]),
                              (True, "standard", "pass", "mechanical_only"))
             self.assertEqual(res["reason"], f"verify-code and Mechanical Checks passed at {SHA}.")
             self.assertTrue(_status(db, trail_db=trail)["verified"])
-            self.assertFalse(_status(db, trail_db=trail, tenant="other")["verified"])
+            self.assertFalse(_status(db, trail_db=trail, workstream="other")["verified"])
 
     def test_rows_that_do_not_apply_are_ignored(self):
         for over in ({"decision": "spawn_other"}, {"blackbox_mode": "full"}, {"diff_id": "zz"},
-                     {"tenant": "elsewhere"}):
+                     {"workstream": "elsewhere"}):
             with self.subTest(over), isolated_hermes_home() as home:
                 db, trail = self._diff_only(home)
                 _mechanical_checks_row(trail, **over)
-                res = _status(db, trail_db=trail, tenant="ten")
+                res = _status(db, trail_db=trail, workstream="ten")
                 self.assertEqual((res["verified"], res["consensus"]), (False, "pending"), over)
                 self.assertNotIn("blackbox_mode", res)
                 self.assertIn("missing a done explicit pass for verify-behavior", res["reason"])
@@ -1289,8 +1289,8 @@ class TestGlossaryAliasHardening(unittest.TestCase):
 
 class TestUnitRetryClosureHardening(unittest.TestCase):
     def _card(self, cid: str, *, unit: Optional[str] = None, status: str = "done", skill: str = "factonio:implement",
-              tenant: str = "t", pr: Optional[dict[str, Any]] = None) -> dict[str, Any]:
-        card: dict[str, Any] = {"id": cid, "status": status, "tenant": tenant, "skills": [skill],
+              workstream: str = "t", pr: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        card: dict[str, Any] = {"id": cid, "status": status, "workstream": workstream, "skills": [skill],
                                 "body": f"- Unit: `{unit}`" if unit else ""}
         if pr is not None:
             card["pr"] = pr
@@ -1307,7 +1307,7 @@ class TestUnitRetryClosureHardening(unittest.TestCase):
         self.assertEqual(u["card_ids"], ["a", "b", "c"])
         self.assertEqual((u["card_count"], u["run_count"], u["executions"], u["retries"]), (3, 4, 5, 4))
         self.assertEqual((u["max_retries"], u["retries_remaining"], u["budget_exhausted"]), (2, 0, True))
-        self.assertEqual((u["tenant"], u["unit"]), ("t", "u"))
+        self.assertEqual((u["workstream"], u["unit"]), ("t", "u"))
         self.assertEqual(out["by_card"], {"a": 2, "b": 0, "c": 0, "e": 1})
         self.assertEqual((out["units_total"], out["units_with_retries"], out["total_retries"], out["total_executions"]),
                          (1, 1, 4, 5))
@@ -1317,7 +1317,7 @@ class TestUnitRetryClosureHardening(unittest.TestCase):
         self.assertEqual(summarize_unit_retries([self._card("a", unit="u")], {}, max_retries=1)["units_with_retries"], 0)
         edge = summarize_unit_retries([self._card("a", unit="u")], {"a": [{}, {}, {}]}, max_retries=2)["by_unit"]["u"]
         self.assertEqual((edge["retries"], edge["retries_remaining"], edge["budget_exhausted"]), (2, 0, True))
-        multi = summarize_unit_retries([self._card("a", unit="u"), self._card("b", unit="u", tenant="t2")], {})
+        multi = summarize_unit_retries([self._card("a", unit="u"), self._card("b", unit="u", workstream="t2")], {})
         self.assertEqual(sorted(multi["by_unit"]), [("t", "u"), ("t2", "u")])
         self.assertIsNone(summarize_unit_retries([], {}, max_retries=0)["max_retries"])
         self.assertEqual(summarize_unit_retries([{"id": None}, "x", {"id": "z", "runs": 1}], {"z": ({},)})["by_card"],

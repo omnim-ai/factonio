@@ -28,7 +28,7 @@ from factonio.metrics import card_summaries
 from tests.test_watchdog_metrics_api import _client, _load_plugin_api
 
 BASE = "/api/plugins/factonio"
-TENANT = "acme-api-names"
+WORKSTREAM = "acme-api-names"
 OTHER = "acme-api-other"
 MODEL = {"phase": "summary", "provider": "openrouter", "model": "cheap-1", "source": "auxiliary.factonio_summary"}
 PANEL = "vp_abc123"
@@ -46,11 +46,11 @@ def _seed_cards(home: Path, now: float) -> None:
     from hermes_cli.kanban_db_connect import connect_closing
 
     def task(conn: Any, tid: str, title: str, status: str, skill: str, body: str, result: Any = None,
-             tenant: str = TENANT) -> None:
+             workstream: str = WORKSTREAM) -> None:
         conn.execute(
             "INSERT INTO tasks (id, title, assignee, status, tenant, session_id, skills, created_at, started_at, body,"
             " result) VALUES (?, ?, 'factonio', ?, ?, 'sess_n', ?, ?, ?, ?, ?)",
-            (tid, title, status, tenant, json.dumps([skill]), now - 900, now - 900, body, result),
+            (tid, title, status, workstream, json.dumps([skill]), now - 900, now - 900, body, result),
         )
 
     def run(conn: Any, tid: str, started: float, meta: dict[str, Any], outcome: Any = "completed") -> None:
@@ -70,18 +70,18 @@ def _seed_cards(home: Path, now: float) -> None:
         run(conn, "t_vd", now - 90, {"verdict": "reject"})
         task(conn, "t_run", "[design] Retry dashboard", "running", "factonio:design", "design body")
         run(conn, "t_run", now - 50, {}, outcome=None)
-        task(conn, "t_other", "[define] Other work", "done", "factonio:define", "other", tenant=OTHER)
+        task(conn, "t_other", "[define] Other work", "done", "factonio:define", "other", workstream=OTHER)
 
 
 def _seed_summaries(now: float) -> None:
     put = summaries.put_ready_sync
-    put("workstream_name", TENANT, {"tenant": TENANT}, {"name": "Reliable webhook retries"}, now=now)
+    put("workstream_name", WORKSTREAM, {"workstream": WORKSTREAM}, {"name": "Reliable webhook retries"}, now=now)
     put("card_name", "t_def", {"title": "x"}, {"name": "Define webhook retry policy"}, now=now)
     put("card_name", "t_imp", {"title": "x"}, {"name": "Retry failed webhook deliveries"}, now=now)
     put("card_name", "t_vd", {"title": "x"}, {"name": "Check the retry diff"}, now=now)
-    put("unit_name", f"{TENANT}::unit:webhook-retries", {"unit": "webhook-retries"}, {"name": "Webhook retry unit"},
+    put("unit_name", f"{WORKSTREAM}::unit:webhook-retries", {"unit": "webhook-retries"}, {"name": "Webhook retry unit"},
         now=now)
-    put("unit_name", f"{TENANT}::pr:acme/api#9", {"pr": 9}, {"name": "Webhook retry PR"}, now=now)
+    put("unit_name", f"{WORKSTREAM}::pr:acme/api#9", {"pr": 9}, {"name": "Webhook retry PR"}, now=now)
     put("card_attention", "t_imp", {"block_reason": "missing secret"}, ATTENTION, now=now)
     put("watchdog_alert", "t_imp", {"kind": "stale_running", "reason": "no heartbeat for 40 minutes"}, ALERT, now=now)
     put("watchdog_alert", "t_run", {"kind": "silent_start", "reason": "no side effects"}, ALERT, now=now)
@@ -119,7 +119,7 @@ class TestCardsEnrichment(unittest.TestCase):
             _seed_cards(home, now)
             _seed_summaries(now)
             body = self._cards("factonio_test_sum_cards_full")
-            ws = body["workstreams"][TENANT]
+            ws = body["workstreams"][WORKSTREAM]
             self.assertEqual(ws["display_name"], "Reliable webhook retries")
             self.assertEqual(ws["unit_names"], {"unit:webhook-retries": "Webhook retry unit",
                                                 "pr:acme/api#9": "Webhook retry PR"})
@@ -176,7 +176,7 @@ class TestCardsEnrichment(unittest.TestCase):
                 trail = _api("factonio_test_sum_trail_missing").get(f"{BASE}/trail", params={"q": "webhook"})
             self.assertEqual(trail.status_code, 200)
             self.assertEqual(trail.json()["workstream_names"], {})
-            ws = body["workstreams"][TENANT]
+            ws = body["workstreams"][WORKSTREAM]
             self.assertEqual((ws["display_name"], ws["unit_names"], ws["panel_summaries"], ws["gate_summaries"]),
                              (None, {}, {}, {}))
             for card in body["cards"]:
@@ -194,7 +194,7 @@ class TestCardsEnrichment(unittest.TestCase):
                 with self.subTest(label):
                     make()
                     body = self._cards(f"factonio_test_sum_cards_{label}")
-                    self.assertIsNone(body["workstreams"][TENANT]["display_name"])
+                    self.assertIsNone(body["workstreams"][WORKSTREAM]["display_name"])
                     trail = _api(f"factonio_test_sum_trail_{label}").get(f"{BASE}/trail")
                     self.assertEqual((trail.status_code, trail.json()["workstream_names"]), (200, {}))
                     if db.is_dir():
@@ -207,7 +207,7 @@ class TestCardsEnrichment(unittest.TestCase):
             db.chmod(0)
             try:
                 body = self._cards("factonio_test_sum_cards_unreadable")
-                self.assertIsNone(body["workstreams"][TENANT]["display_name"])
+                self.assertIsNone(body["workstreams"][WORKSTREAM]["display_name"])
                 self.assertEqual(_api("factonio_test_sum_trail_unreadable").get(f"{BASE}/trail").status_code, 200)
             finally:
                 db.chmod(0o600)
@@ -227,8 +227,8 @@ class TestBarrierRecheck(unittest.TestCase):
                 conn.execute("UPDATE summaries SET input_json = ? WHERE kind = 'watchdog_alert' AND entity_key = "
                              "'t_imp'", (bad_input,))
                 conn.commit()
-            body = _api("factonio_test_sum_barrier_rows").get(f"{BASE}/cards", params={"tenant": TENANT}).json()
-            self.assertIsNone(body["workstreams"][TENANT]["display_name"])
+            body = _api("factonio_test_sum_barrier_rows").get(f"{BASE}/cards", params={"workstream": WORKSTREAM}).json()
+            self.assertIsNone(body["workstreams"][WORKSTREAM]["display_name"])
             alert = {c["id"]: c for c in body["cards"]}["t_imp"]["watchdog_alert"]
             self.assertEqual((alert["kind"], alert["raw_reason"]), ("watchdog", ""))
             self.assertNotIn("holdout", json.dumps(body))
@@ -243,8 +243,8 @@ class TestBarrierRecheck(unittest.TestCase):
         with isolated_hermes_home() as home:
             _seed_cards(home, time.time())
             with mock.patch("factonio.metrics.read_summary_details", side_effect=reader):
-                body = _api("factonio_test_sum_barrier_seam").get(f"{BASE}/cards", params={"tenant": TENANT}).json()
-            ws = body["workstreams"][TENANT]
+                body = _api("factonio_test_sum_barrier_seam").get(f"{BASE}/cards", params={"workstream": WORKSTREAM}).json()
+            ws = body["workstreams"][WORKSTREAM]
             self.assertIsNone(ws["display_name"])
             self.assertEqual((ws["unit_names"], ws["panel_summaries"], ws["gate_summaries"]), ({}, {}, {}))
             for card in body["cards"]:
@@ -263,7 +263,7 @@ class TestNoBackfillAndKick(unittest.TestCase):
             before = _rows(home)
             with _enabled(), mock.patch("factonio.summaries.worker.kick_drainer") as kick:
                 for name in ("a", "b"):
-                    _api(f"factonio_test_sum_nobackfill_{name}").get(f"{BASE}/cards", params={"tenant": TENANT})
+                    _api(f"factonio_test_sum_nobackfill_{name}").get(f"{BASE}/cards", params={"workstream": WORKSTREAM})
                     _api(f"factonio_test_sum_nobackfill_t{name}").get(f"{BASE}/trail", params={"q": "define"})
                 _api("factonio_test_sum_nobackfill_status").get(f"{BASE}/status")
             self.assertEqual(_rows(home), before)
@@ -291,22 +291,22 @@ class TestTrailHumanNames(unittest.TestCase):
     def _seed(self) -> None:
         from factonio import trail
 
-        trail.log_decision("start_workstream", tenant=TENANT, why="kick off", evidence={"kind": "feature"})
-        trail.log_decision("start_workstream", tenant=OTHER, why="kick off", evidence={"kind": "feature"})
+        trail.log_decision("start_workstream", workstream=WORKSTREAM, why="kick off", evidence={"kind": "feature"})
+        trail.log_decision("start_workstream", workstream=OTHER, why="kick off", evidence={"kind": "feature"})
         now = time.time()
-        summaries.put_ready_sync("workstream_name", TENANT, {"t": 1}, {"name": "Reliable webhook retries"}, now=now)
+        summaries.put_ready_sync("workstream_name", WORKSTREAM, {"t": 1}, {"name": "Reliable webhook retries"}, now=now)
 
     def test_q_matches_human_name_and_raw_slug(self):
         with isolated_hermes_home():
             self._seed()
             client = _api("factonio_test_sum_trail_q")
-            for q in ("WEBHOOK retries", TENANT):
+            for q in ("WEBHOOK retries", WORKSTREAM):
                 body = client.get(f"{BASE}/trail", params={"q": q}).json()
-                self.assertEqual({d["tenant"] for d in body["decisions"]}, {TENANT}, q)
+                self.assertEqual({d["workstream"] for d in body["decisions"]}, {WORKSTREAM}, q)
                 self.assertEqual(body["summary"]["total"], 1, q)
             body = client.get(f"{BASE}/trail").json()
-            self.assertEqual(body["workstream_names"], {TENANT: "Reliable webhook retries"})
-            self.assertEqual(body["filters"], {"tenant": None, "repo": None, "phase": None, "card_id": None,
+            self.assertEqual(body["workstream_names"], {WORKSTREAM: "Reliable webhook retries"})
+            self.assertEqual(body["filters"], {"workstream": None, "repo": None, "phase": None, "card_id": None,
                                                "limit": 100})
             self.assertEqual(client.get(f"{BASE}/trail", params={"q": "holdout webhook"}).json()["decisions"], [])
 
@@ -315,13 +315,13 @@ class TestTrailHumanNames(unittest.TestCase):
 
         with isolated_hermes_home():
             self._seed()
-            names = {TENANT: "holdout/zzqq", OTHER: "Other effort", 5: "x", "t": None}
-            got = trail.trail_payload(q="other effort", extra_tenant_names=names)
-            self.assertEqual({d["tenant"] for d in got["decisions"]}, {OTHER})
-            self.assertEqual(trail.trail_payload(q="holdout", extra_tenant_names=names)["decisions"], [])
-            self.assertEqual(trail.trail_payload(q="zzqq", extra_tenant_names=names)["decisions"], [])
-            self.assertEqual(trail.trail_payload(q="other effort", extra_tenant_names=["x"])["decisions"], [])
-            self.assertNotIn("extra_tenant_names", trail.trail_payload(extra_tenant_names=names)["filters"])
+            names = {WORKSTREAM: "holdout/zzqq", OTHER: "Other effort", 5: "x", "t": None}
+            got = trail.trail_payload(q="other effort", extra_workstream_names=names)
+            self.assertEqual({d["workstream"] for d in got["decisions"]}, {OTHER})
+            self.assertEqual(trail.trail_payload(q="holdout", extra_workstream_names=names)["decisions"], [])
+            self.assertEqual(trail.trail_payload(q="zzqq", extra_workstream_names=names)["decisions"], [])
+            self.assertEqual(trail.trail_payload(q="other effort", extra_workstream_names=["x"])["decisions"], [])
+            self.assertNotIn("extra_workstream_names", trail.trail_payload(extra_workstream_names=names)["filters"])
 
 
 class TestModelsAndStatusSummarySlot(unittest.TestCase):
@@ -370,22 +370,22 @@ class TestCardSummaryHelpers(unittest.TestCase):
 
     def test_canonical_cards_enrich_like_legacy_cards(self):
         names = {"t_root": "OAuth refresh flow", "t_vc": "Never shown", "t_vb": "Never shown"}
-        units = {f"{TENANT}::card:t_root": "OAuth unit", f"{TENANT}::unit:oauth-refresh": "Stamped OAuth unit"}
+        units = {f"{WORKSTREAM}::card:t_root": "OAuth unit", f"{WORKSTREAM}::unit:oauth-refresh": "Stamped OAuth unit"}
 
         def read(kind: str, keys: list[str]) -> dict[str, Any]:
             table = {"card_name": names, "unit_name": units}.get(kind, {})
             return {k: {"payload": table[k]} for k in keys if k in table}
 
         def enrich(build: str, code: str, behavior: str) -> tuple[Any, Any]:
-            cards = [{"id": "t_root", "tenant": TENANT, "phase": build, "status": "done", "title": "Root"},
-                     {"id": "t_retry", "tenant": TENANT, "phase": "implement", "status": "running", "unit": "oauth-refresh",
+            cards = [{"id": "t_root", "workstream": WORKSTREAM, "phase": build, "status": "done", "title": "Root"},
+                     {"id": "t_retry", "workstream": WORKSTREAM, "phase": "implement", "status": "running", "unit": "oauth-refresh",
                       "local_target": {"branch": "feat/oauth"}, "title": "Retry"},
-                     {"id": "t_vc", "tenant": TENANT, "phase": code, "status": "done", "title": "Code Check"},
-                     {"id": "t_vb", "tenant": TENANT, "phase": behavior, "status": "done", "title": "Behavior Check"}]
-            workstreams: dict[str, dict[str, Any]] = {TENANT: {}}
+                     {"id": "t_vc", "workstream": WORKSTREAM, "phase": code, "status": "done", "title": "Code Check"},
+                     {"id": "t_vb", "workstream": WORKSTREAM, "phase": behavior, "status": "done", "title": "Behavior Check"}]
+            workstreams: dict[str, dict[str, Any]] = {WORKSTREAM: {}}
             with mock.patch("factonio.metrics.read_summary_details", side_effect=read):
                 card_summaries.enrich_with_summaries(cards, workstreams, {})
-            return workstreams[TENANT]["unit_names"], {c["id"]: c["display_title"] for c in cards}
+            return workstreams[WORKSTREAM]["unit_names"], {c["id"]: c["display_title"] for c in cards}
 
         canonical = enrich("build", "verify-code", "verify-behavior")
         self.assertEqual(canonical, enrich("implement", "verify-diff", "verify-blackbox"))

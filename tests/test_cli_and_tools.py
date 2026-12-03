@@ -178,12 +178,12 @@ class TestUpdateCli(unittest.TestCase):
             with mock.patch("factonio.commands.merge_pr", return_value=merged) as merge:
                 code, out, _ = run("merge-pr", "acme/sample", "7", "--expected-head-sha", sha, "--method", "rebase",
                                    "--keep-branch", "--allow-patch-continuity", "--allow-stacked-merge", "--fetch",
-                                   "--tenant", "ten", "--card-id", "t_1")
+                                   "--workstream", "ten", "--card-id", "t_1")
             self.assertEqual(code, 0, out)
             self.assertIn("Merged acme/sample#7", out)
             merge.assert_called_once_with(
                 "acme/sample", 7, expected_head_sha=sha.lower(), method="rebase", delete_branch=False,
-                allow_patch_continuity=True, allow_stacked_merge=True, fetch=True, tenant="ten", card_id="t_1",
+                allow_patch_continuity=True, allow_stacked_merge=True, fetch=True, workstream="ten", card_id="t_1",
                 actor="cli",
             )
             refused = {"ok": False, "merged": False, "queued": False, "refused": True, "error": "PR failed merge gate"}

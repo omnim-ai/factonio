@@ -1405,7 +1405,7 @@ class TestHarnessProof(TemplateRepoTestCase):
             repo = self.template.clone(home)
             hooks = [{"name": "inv", "kind": "static_check", "command": "true"},
                      {"name": "soft", "kind": "visual_diff", "command": "exit 4", "optional": True}]
-            res = harness.bootstrap_verify_harness(str(repo), hooks=hooks, prove=True, tenant="t-p", card_id="c1")
+            res = harness.bootstrap_verify_harness(str(repo), hooks=hooks, prove=True, workstream="t-p", card_id="c1")
             self.assertTrue(res["ok"], res.get("error"))
             self.assertTrue(res["written"])
             proof = res["proof"]

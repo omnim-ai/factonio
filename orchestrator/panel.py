@@ -24,10 +24,10 @@ def lane_fingerprint(lanes: list[dict[str, Any]]) -> list[list[Any]]:
     return sorted([str(lane.get("task_id") or ""), lane.get("verdict")] for lane in lanes)
 
 
-def already_recorded(panel_id: str, tenant: Optional[str], consensus: str, fingerprint: list[list[Any]]) -> Optional[str]:
+def already_recorded(panel_id: str, workstream: Optional[str], consensus: str, fingerprint: list[list[Any]]) -> Optional[str]:
     """Id of an active identical `verify_panel_consensus` row, so repeated evaluations do not spam trail.db."""
     try:
-        rows = query_decisions(tenant=tenant or None, phase="verify", limit=500)
+        rows = query_decisions(workstream=workstream or None, phase="verify", limit=500)
     except Exception:
         return None
     for row in rows:
@@ -62,7 +62,7 @@ def enqueue_panel_attention(summary: Mapping[str, Any], *, enabled: bool) -> Non
 
 
 def _panel_selector(
-    panel_id: Optional[str], tenant: Optional[str], pr_number: Optional[int], branch: Optional[str],
+    panel_id: Optional[str], workstream: Optional[str], pr_number: Optional[int], branch: Optional[str],
 ) -> tuple[Optional[str], Optional[str]]:
     """Validated ``(panel_id, branch)`` selector; ``ValueError`` when it is malformed or selects nothing."""
     pid = str(panel_id or "").strip() or None
@@ -71,16 +71,16 @@ def _panel_selector(
     branch_filter = branch.strip() if isinstance(branch, str) else None
     if branch_filter is not None and pr_number is not None:
         raise ValueError("Pass either pr_number or branch to select a verification panel, not both.")
-    if pid is None and not tenant and pr_number is None and branch_filter is None:
-        raise ValueError("Pass panel_id, or tenant, pr_number and/or branch, to select a verification panel.")
+    if pid is None and not workstream and pr_number is None and branch_filter is None:
+        raise ValueError("Pass panel_id, or workstream, pr_number and/or branch, to select a verification panel.")
     return pid, branch_filter
 
 
-def _panel_target(tenant: Optional[str], pr_number: Optional[int], branch_filter: Optional[str]) -> str:
+def _panel_target(workstream: Optional[str], pr_number: Optional[int], branch_filter: Optional[str]) -> str:
     return ", ".join(
         x
         for x in (
-            f"tenant={tenant}" if tenant else "",
+            f"workstream={workstream}" if workstream else "",
             f"pr={pr_number}" if pr_number is not None else "",
             f"branch={branch_filter}" if branch_filter is not None else "",
         )
@@ -89,14 +89,14 @@ def _panel_target(tenant: Optional[str], pr_number: Optional[int], branch_filter
 
 
 def _panel_candidates(
-    board: Optional[str], pid: Optional[str], tenant: Optional[str], pr_number: Optional[int],
+    board: Optional[str], pid: Optional[str], workstream: Optional[str], pr_number: Optional[int],
     branch_filter: Optional[str],
 ) -> list[dict[str, Any]]:
     """Every matching panel's summary, oldest first (read-only `kanban.db` lane query)."""
     grouped = facade().load_panel_lanes(
         resolve_kanban_db_path(board),
         panel_ids=[pid] if pid else None,
-        tenant=tenant or None,
+        workstream=workstream or None,
         pr_number=int(pr_number) if pr_number is not None else None,
         branch=branch_filter,
     )
@@ -110,13 +110,13 @@ def _panel_candidates(
 
 
 def _record_panel_consensus(
-    summary: Mapping[str, Any], tenant: Optional[str], record_trail: bool,
+    summary: Mapping[str, Any], workstream: Optional[str], record_trail: bool,
 ) -> tuple[bool, Optional[str]]:
     """``(recorded, decision_id)``: log a terminal consensus to `trail.db` once per identical outcome."""
     if not (record_trail and summary["consensus"] in TERMINAL_CONSENSUS):
         return False, None
     fingerprint = lane_fingerprint(summary["lanes"])
-    decision_id = already_recorded(summary["panel_id"], summary.get("tenant"), summary["consensus"], fingerprint)
+    decision_id = already_recorded(summary["panel_id"], summary.get("workstream"), summary["consensus"], fingerprint)
     if decision_id is not None:
         return False, decision_id
     pr = summary.get("pr") or {}
@@ -126,7 +126,7 @@ def _record_panel_consensus(
     )
     row = record_transition(
         "verify_panel_consensus",
-        tenant=summary.get("tenant") or tenant or "",
+        workstream=summary.get("workstream") or workstream or "",
         repo_slug=str(pr.get("repo") or local.get("repo") or ""),
         phase="verify",
         why=(summary.get("disagreement_summary") or summary["reason"])[:500],
@@ -152,7 +152,7 @@ def _record_panel_consensus(
 
 
 def _panel_snapshot(
-    summary: Mapping[str, Any], tenant: Optional[str], board: Optional[str], decision_id: Optional[str],
+    summary: Mapping[str, Any], workstream: Optional[str], board: Optional[str], decision_id: Optional[str],
 ) -> Optional[str]:
     """Id of the `panel_consensus` metrics snapshot taken after a newly recorded consensus."""
     pr = summary.get("pr") or {}
@@ -161,7 +161,7 @@ def _panel_snapshot(
         resolve_kanban_db_path(board),
         source="panel_consensus",
         repo_slug=str(pr.get("repo") or local.get("repo") or ""),
-        tenant=summary.get("tenant") or tenant or "",
+        workstream=summary.get("workstream") or workstream or "",
         extra={
             "panel_id": summary["panel_id"],
             "consensus": summary["consensus"],
@@ -177,7 +177,7 @@ def _panel_snapshot(
 def evaluate_verification_panel(
     *,
     panel_id: Optional[str] = None,
-    tenant: Optional[str] = None,
+    workstream: Optional[str] = None,
     pr_number: Optional[int] = None,
     branch: Optional[str] = None,
     board: Optional[str] = None,
@@ -185,21 +185,21 @@ def evaluate_verification_panel(
 ) -> dict[str, Any]:
     """Aggregate a high-rigor panel's lanes from `kanban.db` (read-only) into a fail-closed consensus.
 
-    Selects the panel by ``panel_id`` or, failing that, the most recent panel matching ``tenant``
+    Selects the panel by ``panel_id`` or, failing that, the most recent panel matching ``workstream``
     and/or ``pr_number`` (or a local ``branch`` target). When ``record_trail`` and the consensus is terminal (pass, reject,
     inconclusive), logs ``verify_panel_consensus`` to `trail.db` (once per identical outcome).
     """
-    pid, branch_filter = _panel_selector(panel_id, tenant, pr_number, branch)
-    candidates = _panel_candidates(board, pid, tenant, pr_number, branch_filter)
+    pid, branch_filter = _panel_selector(panel_id, workstream, pr_number, branch)
+    candidates = _panel_candidates(board, pid, workstream, pr_number, branch_filter)
     if not candidates:
-        target = pid or _panel_target(tenant, pr_number, branch_filter)
+        target = pid or _panel_target(workstream, pr_number, branch_filter)
         return {"ok": False, "error": f"No verification panel found for {target}.", "panel_id": pid}
     summary = next((p for p in candidates if p["panel_id"] == pid), None) if pid else candidates[-1]
     if summary is None:
         return {"ok": False, "error": f"No verification panel found for {pid}.", "panel_id": pid}
 
-    recorded, decision_id = _record_panel_consensus(summary, tenant, record_trail)
-    snapshot_id = _panel_snapshot(summary, tenant, board, decision_id) if recorded else None
+    recorded, decision_id = _record_panel_consensus(summary, workstream, record_trail)
+    snapshot_id = _panel_snapshot(summary, workstream, board, decision_id) if recorded else None
     enqueue_panel_attention(summary, enabled=record_trail)
 
     return {
@@ -222,13 +222,13 @@ def settings_value(key: str, resolve_default: Callable[[], str]) -> dict[str, An
 
 def workstream_status(
     *,
-    tenant: Optional[str] = None,
+    workstream: Optional[str] = None,
     session_id: Optional[str] = None,
     board: Optional[str] = None,
 ) -> dict[str, Any]:
     """Return current Kanban cards, phase counts, and live high-rigor panel consensus for a workstream."""
     db_path = resolve_kanban_db_path(board)
-    data = thread_cards(db_path, session_id=session_id, tenant=tenant)
+    data = thread_cards(db_path, session_id=session_id, workstream=workstream)
     panel_ids = sorted({str(c["panel_id"]) for c in data.get("cards", []) if c.get("panel_id")})
     panels: list[dict[str, Any]] = []
     if panel_ids:
@@ -243,7 +243,7 @@ def workstream_status(
         )
     return {
         "ok": True,
-        "tenant": tenant,
+        "workstream": workstream,
         "settings_merge_policy": load_settings(use_root=True).get("default_merge_policy", "ask"),
         **settings_value("publish_policy", resolve_default_publish_policy),
         **settings_value("gate_verify_on_ci", resolve_default_gate_verify_on_ci),

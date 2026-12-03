@@ -16,10 +16,15 @@ from ..config import (
     spec_file_path,
 )
 from ..harness import HARNESS_DIR_NAME, VERIFY_MD_NAME
-from ..store_kanban import find_idempotent_task, resolve_calling_session_id, resolve_kanban_db_path
+from ..store_kanban import (
+    create_workstream_task,
+    find_idempotent_task,
+    resolve_calling_session_id,
+    resolve_kanban_db_path,
+)
 from ..summaries import enqueue_best_effort
 from ..trail import record_transition
-from ..validators import validate_default_branch, validate_pr_number, validate_tenant_slug
+from ..validators import validate_default_branch, validate_pr_number, validate_workstream_slug
 from .common import (
     completion_contract_for_repo,
     enqueue_unit_name,
@@ -62,7 +67,7 @@ def stack_sections(
     )
 
 
-def spawn_build_guards(tenant: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
+def spawn_build_guards(workstream: str, board: Optional[str], repo: Mapping[str, Any], unit: Optional[str],
                        allow_overflow: bool, allow_closed: bool,
                        idempotency_key: Optional[str]) -> tuple[dict[str, bool], bool]:
     """``(override evidence actually used, replay)``: closed-workstream then Unit Retry budget guards.
@@ -72,7 +77,7 @@ def spawn_build_guards(tenant: str, board: Optional[str], repo: Mapping[str, Any
     """
     if find_idempotent_task(resolve_kanban_db_path(board), idempotency_key) is not None:
         return {}, True
-    closed_override, tasks, runs = guard_closed_workstream(tenant, board, allow_closed)
+    closed_override, tasks, runs = guard_closed_workstream(workstream, board, allow_closed)
     overflow = guard_unit_retry_budget(unit, repo, tasks, runs, allow_overflow)
     return {
         **({"retry_overflow_override": True} if overflow else {}),
@@ -82,7 +87,7 @@ def spawn_build_guards(tenant: str, board: Optional[str], repo: Mapping[str, Any
 
 def spawn_build_card(
     repo_spec: str,
-    tenant: str,
+    workstream: str,
     unit_title: str,
     unit_body: str,
     *,
@@ -108,13 +113,13 @@ def spawn_build_card(
     generated body that does not parse back to ``unit`` raises ``ValueError`` before any side effect.
 
     A `bug` workstream's define-authored failing regression test (``repro_test_path`` or the files in
-    `repro_dir_path(tenant)`) is surfaced in a `## Failing Bug Regression Test (from define)` section.
+    `repro_dir_path(workstream)`) is surfaced in a `## Failing Bug Regression Test (from define)` section.
 
     ``base_branch`` (default: the repo's default branch) and ``stack_parent_pr`` make it a stacked
     card: a local branch is pre-seeded at the base tip when resolvable so the dispatcher's worktree
     starts on the parent, and the body instructs the worker to open the PR with ``--base``.
     """
-    validate_tenant_slug(tenant)
+    validate_workstream_slug(workstream)
     clean_unit = optional_unit(unit)
     allow_overflow = strict_flag(allow_retry_overflow, "allow_retry_overflow")
     allow_closed = strict_flag(allow_closed_workstream, "allow_closed_workstream")
@@ -125,14 +130,14 @@ def spawn_build_card(
     explicit_repro = validate_repro_test_path(repro_test_path)
     if explicit_repro is not None:
         validate_explicit_repro_file(explicit_repro)
-    require_supplied_unit_stamp(clean_unit, tenant, unit_body)
+    require_supplied_unit_stamp(clean_unit, workstream, unit_body)
 
     repo = facade().get_repo(repo_spec)
     if repo is None:
         raise ValueError(f"Repository {repo_spec!r} is not registered with Factonio.")
     with kanban_spawn_lock(resolve_kanban_db_path(board)):
         return spawn_build_locked(
-            repo, tenant, unit_title, unit_body, parents=parents, session_id=session_id, board=board,
+            repo, workstream, unit_title, unit_body, parents=parents, session_id=session_id, board=board,
             idempotency_key=idempotency_key, base_branch=base_branch, stack_parent_pr=stack_parent_pr,
             repro_test_path=repro_test_path, clean_unit=clean_unit, allow_overflow=allow_overflow,
             allow_closed=allow_closed,
@@ -141,7 +146,7 @@ def spawn_build_card(
 
 def spawn_build_locked(
     repo: dict[str, Any],
-    tenant: str,
+    workstream: str,
     unit_title: str,
     unit_body: str,
     *,
@@ -157,21 +162,20 @@ def spawn_build_locked(
     allow_closed: bool,
 ) -> dict[str, Any]:
     """`spawn_build_card` after input validation, holding `kanban_spawn_lock`."""
-    from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
 
     from ..repos import seed_stacked_branch
 
-    overrides, replay = spawn_build_guards(tenant, board, repo, clean_unit, allow_overflow, allow_closed,
+    overrides, replay = spawn_build_guards(workstream, board, repo, clean_unit, allow_overflow, allow_closed,
                                            idempotency_key)
-    repro_block, repro_barrier_note, repro_dir = format_impl_repro_section(tenant, repro_test_path)
+    repro_block, repro_barrier_note, repro_dir = format_impl_repro_section(workstream, repro_test_path)
 
     slug = str(repo["slug"])
     full_repo = str(repo["repo"])
     repo_path = str(repo["path"])
     project_slug = str(repo.get("project_slug") or slug)
-    spec_path = spec_file_path(tenant)
-    design_dir = has_design_artifacts(tenant)
+    spec_path = spec_file_path(workstream)
+    design_dir = has_design_artifacts(workstream)
     model_info = phase_model_kwargs("build", slug)
     publish_policy = resolve_publish_policy(repo=repo)
     contract = completion_contract_for_repo(repo)
@@ -194,7 +198,7 @@ def spawn_build_locked(
     body = (
         f"## Factonio Build Card\n"
         f"- Repository: `{full_repo}` (`{repo_path}`)\n"
-        f"- Workstream tenant: `{tenant}`\n"
+        f"- Workstream: `{workstream}`\n"
         f"{unit_line(clean_unit)}"
         f"- Specification: `{spec_path}`\n"
         f"{design_line}"
@@ -225,7 +229,7 @@ def spawn_build_locked(
     card_title = f"[build] {unit_title.strip()}"[:120]
     effective_session_id = resolve_calling_session_id(session_id)
     with connect_closing(board=board) as conn:
-        task_id = kb.create_task(
+        task_id = create_workstream_task(
             conn,
             title=card_title,
             body=body,
@@ -234,7 +238,7 @@ def spawn_build_locked(
             workspace_kind="worktree",
             workspace_path=repo_path,
             project_id=project_slug,
-            tenant=tenant,
+            workstream=workstream,
             parents=parents or [],
             idempotency_key=idempotency_key,
             skills=["factonio:build"],
@@ -250,7 +254,7 @@ def spawn_build_locked(
 
     record_transition(
         "spawn_build",
-        tenant=tenant,
+        workstream=workstream,
         repo_slug=slug,
         phase="build",
         card_id=task_id,
@@ -275,13 +279,13 @@ def spawn_build_locked(
     )
     enqueue_best_effort("card_name", task_id, {"title": card_title, "phase": "build", "work": unit_body},
                         repo_slug=slug)
-    enqueue_unit_name(slug, tenant, unit=clean_unit, card_id=task_id, title=unit_title.strip(), work=unit_body)
+    enqueue_unit_name(slug, workstream, unit=clean_unit, card_id=task_id, title=unit_title.strip(), work=unit_body)
 
     return {
         "ok": True,
         "task_id": task_id,
         "phase": "build",
-        "tenant": tenant,
+        "workstream": workstream,
         "repo": full_repo,
         "model": model_info["resolved"],
         "completion_contract": contract,

@@ -571,7 +571,7 @@ def record_gate_row(
     fallback: str,
     evidence: dict[str, Any],
     result: str,
-    tenant: Optional[str],
+    workstream: Optional[str],
     card_id: Optional[str],
     actor: Optional[str],
 ) -> None:
@@ -590,7 +590,7 @@ def record_gate_row(
             why=scrub_loosening_hints(why, fallback)[:500],
             evidence=evidence,
             result=result,
-            tenant=tenant or "",
+            workstream=workstream or "",
             card_id=card_id or "",
             actor=actor or "orchestrator",
         )
@@ -619,7 +619,7 @@ def enqueue_gate_hold(repo_spec: str, gate: dict[str, Any], *, decision: str, re
 
 def _record_pr_gate(
     repo_spec: str, pr_number: Any, gate: dict[str, Any], *,
-    tenant: Optional[str], card_id: Optional[str], actor: Optional[str],
+    workstream: Optional[str], card_id: Optional[str], actor: Optional[str],
 ) -> None:
     checks = _as_dict(gate.get("checks"))
     blockers = list(gate.get("blockers") or [])
@@ -639,7 +639,7 @@ def _record_pr_gate(
             "checks_failed": len(checks.get("failed") or []),
             "checks_pending": len(checks.get("pending") or []),
         },
-        result=result, tenant=tenant, card_id=card_id, actor=actor,
+        result=result, workstream=workstream, card_id=card_id, actor=actor,
     )
     if result != "ready" and not _only_waiting_on_ci(gate):
         enqueue_gate_hold(repo_spec, gate, decision="pr_gate", result=result, reason=why)
@@ -733,7 +733,7 @@ def inspect_pr_gate(
     fetch: bool = False,
     remote: str = "origin",
     record_trail: bool = True,
-    tenant: Optional[str] = None,
+    workstream: Optional[str] = None,
     card_id: Optional[str] = None,
     actor: str = "orchestrator",
     merge_pinned: bool = False,
@@ -748,7 +748,7 @@ def inspect_pr_gate(
         fetch=fetch, remote=remote, merge_pinned=merge_pinned,
     )
     if record_trail:
-        _record_pr_gate(repo_spec, pr_number, gate, tenant=tenant, card_id=card_id, actor=actor)
+        _record_pr_gate(repo_spec, pr_number, gate, workstream=workstream, card_id=card_id, actor=actor)
     return gate
 
 
@@ -1188,7 +1188,7 @@ def _order_stack(gates: dict[int, dict[str, Any]], numbers: list[int]) -> tuple[
 
 def _record_stack_gate(
     repo_spec: str, stack: dict[str, Any], pr_numbers: list[int], *,
-    tenant: Optional[str], card_id: Optional[str], actor: Optional[str],
+    workstream: Optional[str], card_id: Optional[str], actor: Optional[str],
 ) -> None:
     result = _gate_result(stack)
     next_action = _as_dict(stack.get("next_action"))
@@ -1209,7 +1209,7 @@ def _record_stack_gate(
             "ceiling": stack.get("ceiling"),
             "highest_blocker_category": stack.get("highest_blocker_category"),
         },
-        result=result, tenant=tenant, card_id=card_id, actor=actor,
+        result=result, workstream=workstream, card_id=card_id, actor=actor,
     )
 
 
@@ -1221,7 +1221,7 @@ def inspect_stack_gate(
     fetch: bool = False,
     remote: str = "origin",
     record_trail: bool = True,
-    tenant: Optional[str] = None,
+    workstream: Optional[str] = None,
     card_id: Optional[str] = None,
     actor: str = "orchestrator",
 ) -> dict[str, Any]:
@@ -1234,7 +1234,7 @@ def inspect_stack_gate(
     )
     if record_trail:
         numbers = list(stack.get("pr_numbers") or pr_numbers)
-        _record_stack_gate(repo_spec, stack, numbers, tenant=tenant, card_id=card_id, actor=actor)
+        _record_stack_gate(repo_spec, stack, numbers, workstream=workstream, card_id=card_id, actor=actor)
     return stack
 
 

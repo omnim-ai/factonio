@@ -20,7 +20,7 @@ from .store_kanban import load_runs_by_task, open_kanban_ro, resolve_kanban_db_p
 from .summaries import enqueue_best_effort, kick_drainer_if_pending, resolve_explicit_summary_model
 from .verification import classify_phase, explicit_verify_verdict
 from .vocabulary import VERIFY_PHASES, scrub_public
-from .watchdog import repo_slug_for_tenant
+from .watchdog import repo_slug_for_workstream
 
 logger = logging.getLogger("factonio.summary_hooks")
 
@@ -28,7 +28,7 @@ ATTENTION_VERDICTS = frozenset({"reject", "inconclusive"})
 ARENA_FAILED_STATUSES = frozenset({"failed", "cancelled"})
 # `exit_kind` values of a worker that exited without a failure.
 _CLEAN_EXIT_KINDS = frozenset({"clean_exit", "rate_limited"})
-_TASK_COLUMNS = ("id", "title", "status", "tenant", "assignee", "skills", "result", "block_kind",
+_TASK_COLUMNS = ("id", "title", "status", "workstream", "assignee", "skills", "result", "block_kind",
                  "last_failure_error")
 
 
@@ -66,7 +66,7 @@ def _factonio_task(kwargs: Mapping[str, Any]) -> Optional[dict[str, Any]]:
 
 
 def _enqueue_card_attention(task: Mapping[str, Any], event: str, **fields: Any) -> Optional[str]:
-    slug = repo_slug_for_tenant(task.get("tenant"), sorted(list_repos()))
+    slug = repo_slug_for_workstream(task.get("workstream"), sorted(list_repos()))
     payload = {"event": event, "title": task.get("title"), "phase": classify_phase(dict(task)), **fields}
     return enqueue_best_effort("card_attention", str(task["id"]), payload, repo_slug=slug)
 
@@ -127,8 +127,8 @@ def on_arena_spawned(event: Mapping[str, Any]) -> None:
     """`arena.add_spawn_listener` observer: opt-in `card_name` per candidate / judge card, plus
     `workstream_name` when the Arena started a new workstream."""
     slug, title, request = event.get("repo_slug"), event.get("title"), event.get("request")
-    if event.get("new_tenant"):
-        enqueue_best_effort("workstream_name", event.get("tenant"), {"title": title, "request": request},
+    if event.get("new_workstream"):
+        enqueue_best_effort("workstream_name", event.get("workstream"), {"title": title, "request": request},
                             repo_slug=slug)
     for task_id, role in event.get("cards") or []:
         enqueue_best_effort("card_name", task_id,

@@ -37,7 +37,7 @@ LEGACY_PUBLIC = (
 # Public names added after the package split.
 ADDED_PUBLIC = ("merged_prs_from_trail", "workstream_repos_from_trail", "mechanical_verify_from_trail",
                 "find_mechanical_verify_receipt", "LiveCheckTracker", "merge_live_gates", "read_live_check_progress",
-                "RESERVED_SYSTEM_DECISIONS", "validate_user_decision", "find_active_spawn_verify",
+                "RESERVED_SYSTEM_DECISIONS", "validate_user_decision", "find_active_spawn_verify", "workstream_column",
                 "governing_decisions_from_trail")
 # Stdlib/typing names `trail.py` had at module scope (reachable as `factonio.trail.<name>`, e.g. by `mock.patch`).
 LEGACY_MODULE_SCOPE = (
@@ -93,7 +93,7 @@ class TestSeamsResolveThroughFacade(unittest.TestCase):
         with isolated_hermes_home() as home:
             db = home / "elsewhere" / "trail.db"
             with mock.patch("factonio.trail.trail_db_path", return_value=db):
-                row = trail.log_decision("seam_probe", tenant="t1", phase="verify", result="reject")
+                row = trail.log_decision("seam_probe", workstream="t1", phase="verify", result="reject")
                 trail.record_metric_snapshot({"totals": {"cards": 3}}, source="manual")
                 self.assertEqual([r["id"] for r in trail.query_decisions()], [row["id"]])
                 self.assertEqual(trail.get_decision(row["id"])["decision"], "seam_probe")

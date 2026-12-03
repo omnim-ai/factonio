@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sqlite3
@@ -104,7 +105,7 @@ class TestValidators(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "head_sha"):
             _validate_head_sha("a" * 41)
 
-    def test_normalize_repo_and_tenants(self):
+    def test_normalize_repo_and_workstreams(self):
         from factonio import repos, validators
 
         self.assertIs(repos.normalize_repo, validators.normalize_repo)
@@ -112,14 +113,14 @@ class TestValidators(unittest.TestCase):
             self.assertEqual(validators.normalize_repo(spec), ("Omnim-AI/Factonio", "omnim-ai-factonio"))
         with self.assertRaises(ValueError):
             validators.normalize_repo("not a repo")
-        self.assertEqual(validators.make_tenant("Acme_API", issue_number=7), "acme-api-i7")
-        self.assertEqual(validators.make_tenant("acme", label="Fix: the Bug!"), "acme-fix-the-bug")
-        self.assertEqual(validators.safe_tenant_dirname("A/B..c"), "a-b-c")
-        self.assertEqual(validators.safe_tenant_dirname(""), "default")
-        self.assertEqual(validators.validate_tenant_slug("acme-1.x"), "acme-1.x")
+        self.assertEqual(validators.make_workstream("Acme_API", issue_number=7), "acme-api-i7")
+        self.assertEqual(validators.make_workstream("acme", label="Fix: the Bug!"), "acme-fix-the-bug")
+        self.assertEqual(validators.safe_workstream_dirname("A/B..c"), "a-b-c")
+        self.assertEqual(validators.safe_workstream_dirname(""), "default")
+        self.assertEqual(validators.validate_workstream_slug("acme-1.x"), "acme-1.x")
         for bad in ("../x", "a/b", "", "holdout-x", 3):
-            with self.assertRaisesRegex(ValueError, "tenant must match"):
-                validators.validate_tenant_slug(bad)
+            with self.assertRaisesRegex(ValueError, "workstream must match"):
+                validators.validate_workstream_slug(bad)
 
     def test_branch_pr_and_string_validators(self):
         from factonio.validators import (
@@ -376,8 +377,8 @@ class TestStoreKanban(unittest.TestCase):
                 os.environ.pop("HERMES_KANBAN_DB", None)
                 self.assertEqual(resolve_kanban_db_path(), home / "kanban.db")
 
-    def test_query_tenants_cards_batches_on_one_reused_connection(self):
-        from factonio.store_kanban import open_kanban_ro, query_tenant_cards, query_tenants_cards, read_snapshot
+    def test_query_workstreams_cards_batches_on_one_reused_connection(self):
+        from factonio.store_kanban import open_kanban_ro, query_workstream_cards, query_workstreams_cards, read_snapshot
 
         with isolated_hermes_home() as tmp:
             db = Path(tmp) / "kanban.db"
@@ -399,35 +400,35 @@ class TestStoreKanban(unittest.TestCase):
             conn.close()
             shared = open_kanban_ro(db, strict=True)
             assert shared is not None
-            state, tasks, runs = query_tenants_cards(db, tenants=["t2", "t1", "t9"], conn=shared,
-                                                     include_card_fields=True)
+            state, tasks, runs = query_workstreams_cards(db, workstreams=["t2", "t1", "t9"], conn=shared,
+                                                         include_card_fields=True)
             self.assertEqual(state, "ok")
             self.assertEqual({t: [r["id"] for r in rows] for t, rows in tasks.items()},
                              {"t1": ["c2", "c0"], "t2": ["c1"], "t9": []})
             self.assertEqual(tasks["t1"][0]["last_failure_error"], "err")
             self.assertEqual(list(runs), ["c2"])
-            self.assertEqual(query_tenant_cards(db, tenant="t2", conn=shared)[1][0]["status"], "archived")
-            self.assertNotIn("session_id", query_tenants_cards(db, tenants=["t1"])[1]["t1"][0])
+            self.assertEqual(query_workstream_cards(db, workstream="t2", conn=shared)[1][0]["status"], "archived")
+            self.assertNotIn("session_id", query_workstreams_cards(db, workstreams=["t1"])[1]["t1"][0])
             self.assertEqual(shared.execute("SELECT COUNT(*) FROM tasks").fetchone()[0], 4, "reused conn stays open")
             with read_snapshot(shared):
                 self.assertTrue(shared.in_transaction)
                 with read_snapshot(shared):  # nested: reuses the outer transaction
-                    query_tenants_cards(db, tenants=["t1"], conn=shared)
+                    query_workstreams_cards(db, workstreams=["t1"], conn=shared)
                 self.assertTrue(shared.in_transaction)
             self.assertFalse(shared.in_transaction)
             with self.assertRaises(RuntimeError), read_snapshot(shared):
                 raise RuntimeError
             self.assertFalse(shared.in_transaction)
             shared.close()
-            self.assertEqual(query_tenants_cards(db, tenants=[]), ("ok", {}, {}))
-            self.assertEqual(query_tenants_cards(Path(tmp) / "nope.db", tenants=["t1"]), ("missing", {}, {}))
+            self.assertEqual(query_workstreams_cards(db, workstreams=[]), ("ok", {}, {}))
+            self.assertEqual(query_workstreams_cards(Path(tmp) / "nope.db", workstreams=["t1"]), ("missing", {}, {}))
             broken = sqlite3.connect(":memory:")
-            self.assertEqual(query_tenants_cards(db, tenants=["t1"], conn=broken), ("unreadable", {}, {}))
+            self.assertEqual(query_workstreams_cards(db, workstreams=["t1"], conn=broken), ("unreadable", {}, {}))
             broken.close()
             with self.assertRaises(ValueError):
-                query_tenants_cards(db, tenants=["t1", None])  # type: ignore[list-item]
-            with self.assertRaisesRegex(ValueError, "tenants must be strings"):
-                query_tenants_cards(db, tenants=["t1", []])  # type: ignore[list-item]
+                query_workstreams_cards(db, workstreams=["t1", None])  # type: ignore[list-item]
+            with self.assertRaisesRegex(ValueError, "workstreams must be strings"):
+                query_workstreams_cards(db, workstreams=["t1", []])  # type: ignore[list-item]
 
     def test_table_columns_and_select_list(self):
         from factonio.store_kanban import select_list, table_columns
@@ -438,6 +439,32 @@ class TestStoreKanban(unittest.TestCase):
         self.assertEqual(table_columns(conn, "missing"), set())
         self.assertEqual(select_list(("a", "c"), {"a", "b"}), "a, NULL AS c")
         conn.close()
+
+    def test_hermes_tenant_contract_translates_to_workstream(self):
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        from factonio import store_kanban as sk
+
+        self.assertEqual(sk.select_list(("id", "workstream"), {"id", "tenant"}), "id, tenant AS workstream")
+        self.assertEqual(sk.select_list(("workstream",), {"id"}), "NULL AS workstream")
+        self.assertEqual(sk.select_list(("workstream",), {"workstream", "tenant"}), "workstream")
+        for task, want in (({"workstream": " ws-a "}, "ws-a"), ({"tenant": "ws-b"}, "ws-b"),
+                           ({"workstream": None, "tenant": "ws-b"}, ""), ({}, "")):
+            self.assertEqual(sk.task_workstream(task), want)
+        with mock.patch.dict(os.environ, {"HERMES_TENANT": "ws-env"}):
+            self.assertEqual(sk.resolve_env_workstream(), "ws-env")
+        with mock.patch.dict(os.environ, {"HERMES_TENANT": ""}):
+            self.assertIsNone(sk.resolve_env_workstream())
+        with isolated_hermes_home() as home:
+            db = home / "kanban.db"
+            with connect_closing(db_path=db) as conn:
+                tid = sk.create_workstream_task(conn, workstream="ws-a", title="[build] x", assignee="factonio")
+            with contextlib.closing(sqlite3.connect(db)) as raw:
+                self.assertEqual(raw.execute("SELECT tenant FROM tasks WHERE id = ?", (tid,)).fetchone(), ("ws-a",))
+            state, tasks, _ = sk.query_workstream_cards(db, workstream="ws-a")
+            self.assertEqual((state, [(t["id"], t["workstream"]) for t in tasks]), ("ok", [(tid, "ws-a")]))
+            self.assertNotIn("tenant", tasks[0])
+            self.assertEqual(sk.query_workstream_cards(db, workstream="ws-b")[1], [])
 
 
 class TestAutoSubscribe(unittest.TestCase):

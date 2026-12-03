@@ -54,7 +54,7 @@ from ..trail import (
     workstream_modes_from_trail,
     workstream_repos_from_trail,
 )
-from ..validators import OWNER_REPO_RE, SLUG_RE, is_full_sha, safe_tenant_dirname
+from ..validators import OWNER_REPO_RE, SLUG_RE, is_full_sha, safe_workstream_dirname
 from ..verification import (  # public re-exports: verification projections moved out of metrics
     BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY,
     aggregate_panel_verdicts,
@@ -149,7 +149,7 @@ __all__ = [
     "record_metric_snapshot",
     "resolve_default_max_retries",
     "resolve_kanban_db_path",
-    "safe_tenant_dirname",
+    "safe_workstream_dirname",
     "session_workstreams",
     "summarize_metric_snapshots",
     "summarize_panel",

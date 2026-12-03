@@ -16,10 +16,10 @@ from ..config import (
     resolve_repo_max_retries,
     spec_file_path,
 )
-from ..store_kanban import resolve_calling_session_id
+from ..store_kanban import create_workstream_task, resolve_calling_session_id
 from ..summaries import enqueue_best_effort
 from ..trail import contains_holdout_reference, recall_decisions, record_transition
-from ..validators import make_tenant, validate_tenant_slug
+from ..validators import make_workstream, validate_workstream_slug
 from .common import (
     completion_contract_for_repo,
     enqueue_unit_name,
@@ -39,23 +39,23 @@ from .common import (
 RECALL_SECTION_MAX_CHARS = 2000
 
 
-def definition_recall(repo_ids: list[str], request: str, tenant: str) -> tuple[str, int]:
+def definition_recall(repo_ids: list[str], request: str, workstream: str) -> tuple[str, int]:
     """Best-effort read-only recall block for a Definition card; ``("", 0)`` on no match or error.
 
     ``repo_ids`` carries every identifier of the registered repository (``owner/repo`` and slug), since
     decisions may have been logged under either.
     """
     try:
-        recall = recall_decisions(repo=repo_ids, query=request, exclude_tenant=tenant, limit=8)
+        recall = recall_decisions(repo=repo_ids, query=request, exclude_workstream=workstream, limit=8)
         if not recall.get("ok") or not recall.get("items"):
             return "", 0
         section = facade().render_recall_markdown(recall, max_chars=RECALL_SECTION_MAX_CHARS)
         if contains_holdout_reference(section):  # information barrier: fail closed, never inject
-            facade().logger.warning("factonio recall dropped for %s: holdout reference survived redaction", tenant)
+            facade().logger.warning("factonio recall dropped for %s: holdout reference survived redaction", workstream)
             return "", 0
         return section, len(recall["items"])
     except Exception as exc:  # recall is advisory: it must never block starting a workstream
-        facade().logger.warning("factonio recall skipped for %s: %s", tenant, exc)
+        facade().logger.warning("factonio recall skipped for %s: %s", workstream, exc)
         return "", 0
 
 
@@ -65,7 +65,7 @@ def build_direct_impl_card(ctx: dict[str, Any], *, publish_policy: str) -> tuple
     body = (
         f"## Factonio Build Card\n"
         f"- Repository: `{ctx['full_repo']}` (`{ctx['repo_path']}`)\n"
-        f"- Workstream tenant: `{ctx['tenant']}`\n"
+        f"- Workstream: `{ctx['workstream']}`\n"
         f"{unit_line(ctx.get('unit'))}"
         f"- Merge policy: `{repo.get('merge_policy', 'ask')}`\n"
         f"- Publish policy: `{publish_policy}`\n"
@@ -103,7 +103,7 @@ def build_investigate_card(ctx: dict[str, Any], *, mode: str, report_path: Optio
     body = (
         f"## Factonio Define Card (read-only investigation)\n"
         f"- Repository: `{ctx['full_repo']}` (`{ctx['repo_path']}`)\n"
-        f"- Workstream tenant: `{ctx['tenant']}`\n"
+        f"- Workstream: `{ctx['workstream']}`\n"
         f"{mode_lines(mode)}"
         f"- Investigation report path: `{report_path}`\n"
         f"{ctx['issue_line']}{ctx['escape_line']}\n"
@@ -159,7 +159,7 @@ def build_define_card(
     body = (
         f"## Factonio Define Card ({DEFINE_MODE_LABELS.get(mode, 'feature definition')})\n"
         f"- Repository: `{ctx['full_repo']}` (`{ctx['repo_path']}`)\n"
-        f"- Workstream tenant: `{ctx['tenant']}`\n"
+        f"- Workstream: `{ctx['workstream']}`\n"
         f"{mode_lines(mode)}"
         f"- Specification output path: `{spec_path}`\n"
         f"- Acceptance Contract output path: `{acceptance_path}`\n"
@@ -192,14 +192,14 @@ def direct_unit(unit: Any, go_direct: bool) -> Optional[str]:
 def enqueue_start_summaries(ctx: Mapping[str, Any], task_id: str, card_title: str, *, phase: str,
                             go_direct: bool) -> None:
     """Opt-in names for a new workstream, its first card and (direct Build only) its delivery unit."""
-    slug, tenant, request = str(ctx["repo"]["slug"]), str(ctx["tenant"]), str(ctx["request"])
-    enqueue_best_effort("workstream_name", tenant,
+    slug, workstream, request = str(ctx["repo"]["slug"]), str(ctx["workstream"]), str(ctx["request"])
+    enqueue_best_effort("workstream_name", workstream,
                         {"title": ctx["short_title"], "request": request, "repository": ctx["full_repo"]},
                         repo_slug=slug)
     enqueue_best_effort("card_name", task_id, {"title": card_title, "phase": phase, "request": request},
                         repo_slug=slug)
     if go_direct:
-        enqueue_unit_name(slug, tenant, unit=ctx.get("unit"), card_id=task_id, title=card_title, work=request)
+        enqueue_unit_name(slug, workstream, unit=ctx.get("unit"), card_id=task_id, title=card_title, work=request)
 
 
 def start_workstream(
@@ -219,7 +219,6 @@ def start_workstream(
 
     ``unit`` (direct ``quick`` / ``skip_define`` Build cards only) stamps a validated `Unit` slug on the card.
     """
-    from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_db_connect import connect_closing
 
     canon_mode = mode.strip().lower() if isinstance(mode, str) else ""
@@ -247,13 +246,13 @@ def start_workstream(
     repo_path = str(repo["path"])
     project_slug = str(repo.get("project_slug") or slug)
     short_title = (title or request.strip().splitlines()[0])[:72].strip()
-    tenant = validate_tenant_slug(
-        make_tenant(slug, issue_number=issue_number, label=short_title if issue_number is None else None))
-    spec_path = spec_file_path(tenant)
-    holdout_dir = holdout_dir_path(tenant)
-    report_path = investigation_report_path(tenant) if read_only else None
+    workstream = validate_workstream_slug(
+        make_workstream(slug, issue_number=issue_number, label=short_title if issue_number is None else None))
+    spec_path = spec_file_path(workstream)
+    holdout_dir = holdout_dir_path(workstream)
+    report_path = investigation_report_path(workstream) if read_only else None
     go_direct = skip_define or canon_mode == "quick"
-    repro_dir = repro_dir_path(tenant) if canon_mode == "bug" and not go_direct else None
+    repro_dir = repro_dir_path(workstream) if canon_mode == "bug" and not go_direct else None
     # The bug contract is Definition-only: a direct Implementation card has no `[define]` to author the test.
     mode_section = "" if go_direct and canon_mode == "bug" else mode_contract_section(
         canon_mode, report_path=report_path, repro_dir=repro_dir
@@ -262,12 +261,12 @@ def start_workstream(
     recall_count = 0
     phase = "build" if go_direct else "define"
     model_info = phase_model_kwargs(phase, slug)
-    acceptance_path = facade().acceptance_file_path(tenant) if not (go_direct or read_only) else None
+    acceptance_path = facade().acceptance_file_path(workstream) if not (go_direct or read_only) else None
     ctx = {
         "repo": repo,
         "full_repo": full_repo,
         "repo_path": repo_path,
-        "tenant": tenant,
+        "workstream": workstream,
         "short_title": short_title,
         "request": request,
         "mode_section": mode_section,
@@ -289,7 +288,7 @@ def start_workstream(
             ctx, mode=canon_mode, spec_path=spec_path, holdout_dir=holdout_dir,
             report_path=report_path, acceptance_path=acceptance_path, repro_dir=repro_dir,
         )
-        recall_section, recall_count = definition_recall([full_repo, slug], request, tenant)
+        recall_section, recall_count = definition_recall([full_repo, slug], request, workstream)
         if recall_section:
             card_body += "\n" + recall_section
         skill_name = "factonio:define"
@@ -300,7 +299,7 @@ def start_workstream(
 
     effective_session_id = resolve_calling_session_id(session_id)
     with connect_closing(board=board) as conn:
-        task_id = kb.create_task(
+        task_id = create_workstream_task(
             conn,
             title=card_title,
             body=card_body,
@@ -309,7 +308,7 @@ def start_workstream(
             workspace_kind=workspace_kind,
             workspace_path=workspace_path,
             project_id=project_slug if go_direct else "",
-            tenant=tenant,
+            workstream=workstream,
             skills=[skill_name],
             model_override=model_info["model_override"],
             provider_override=model_info["provider_override"],
@@ -322,7 +321,7 @@ def start_workstream(
 
     record_transition(
         "start_workstream",
-        tenant=tenant,
+        workstream=workstream,
         repo_slug=slug,
         phase=phase,
         card_id=task_id,
@@ -343,7 +342,7 @@ def start_workstream(
     if escaped_from:
         record_transition(
             "escaped_regression",
-            tenant=tenant,
+            workstream=workstream,
             repo_slug=slug,
             phase="escape",
             card_id=task_id,
@@ -358,7 +357,7 @@ def start_workstream(
         "task_id": task_id,
         "phase": phase,
         "skill": skill_name,
-        "tenant": tenant,
+        "workstream": workstream,
         "repo": full_repo,
         "repo_slug": slug,
         "spec_path": str(spec_path),

@@ -31,7 +31,7 @@ except ImportError:  # non-POSIX: fall back to the in-process lock plus retry
 from ..config import PLUGIN_ID, get_root_hermes_home_path
 from ..vocabulary import contains_holdout_reference, trail_phase_filter_values
 
-SCHEMA_VERSION = "3"
+SCHEMA_VERSION = "4"
 DEFAULT_LIMIT = 100
 MAX_LIMIT = 1000
 
@@ -72,7 +72,7 @@ CREATE TABLE IF NOT EXISTS schema_meta (
 CREATE TABLE IF NOT EXISTS decisions (
     id TEXT PRIMARY KEY,
     ts TEXT NOT NULL,
-    tenant TEXT NOT NULL DEFAULT '',
+    workstream TEXT NOT NULL DEFAULT '',
     repo_slug TEXT NOT NULL DEFAULT '',
     phase TEXT NOT NULL DEFAULT '',
     card_id TEXT NOT NULL DEFAULT '',
@@ -84,7 +84,6 @@ CREATE TABLE IF NOT EXISTS decisions (
     supersedes_id TEXT NULL REFERENCES decisions(id)
 );
 
-CREATE INDEX IF NOT EXISTS idx_decisions_tenant_ts ON decisions(tenant, ts);
 CREATE INDEX IF NOT EXISTS idx_decisions_repo_ts ON decisions(repo_slug, ts);
 CREATE INDEX IF NOT EXISTS idx_decisions_card ON decisions(card_id);
 CREATE INDEX IF NOT EXISTS idx_decisions_supersedes ON decisions(supersedes_id);
@@ -144,7 +143,7 @@ SNAPSHOT_COLUMNS = (
     "source",
     "range_key",
     "repo_slug",
-    "tenant",
+    "workstream",
     "workstreams_total",
     "cards_total",
     "cards_done",
@@ -206,7 +205,7 @@ def _snapshot_column_ddl(name: str) -> str:
         return "source TEXT NOT NULL DEFAULT 'manual'"
     if name == "range_key":
         return "range_key TEXT NOT NULL DEFAULT 'all'"
-    if name in ("repo_slug", "tenant"):
+    if name in ("repo_slug", "workstream"):
         return f"{name} TEXT NOT NULL DEFAULT ''"
     if name == "payload_json":
         return "payload_json TEXT NOT NULL DEFAULT '{}'"
@@ -215,14 +214,15 @@ def _snapshot_column_ddl(name: str) -> str:
     return f"{name} REAL NULL"
 
 
-# Applied in one transaction by the v1 -> v3 migration; every statement is idempotent.
+# Applied in one transaction by the v1 -> v4 migration; every statement is idempotent. The `(workstream, ts)` indexes
+# are created by `_rename_legacy_workstream_columns` (after a pre-v4 `tenant` column is renamed), never here or in
+# `SCHEMA_SQL`, which run before that rename.
 MIGRATION_V2_STATEMENTS = (
     "CREATE TABLE IF NOT EXISTS metric_snapshots (\n    "
     + ",\n    ".join(_snapshot_column_ddl(c) for c in SNAPSHOT_COLUMNS)
     + "\n)",
     "CREATE INDEX IF NOT EXISTS idx_metric_snapshots_ts ON metric_snapshots(ts)",
     "CREATE INDEX IF NOT EXISTS idx_metric_snapshots_repo_ts ON metric_snapshots(repo_slug, ts)",
-    "CREATE INDEX IF NOT EXISTS idx_metric_snapshots_tenant_ts ON metric_snapshots(tenant, ts)",
     "CREATE INDEX IF NOT EXISTS idx_metric_snapshots_source_ts ON metric_snapshots(source, ts)",
     """CREATE TRIGGER IF NOT EXISTS trg_metric_snapshots_no_update
 BEFORE UPDATE ON metric_snapshots
@@ -237,10 +237,14 @@ END""",
 )
 MIGRATION_V2_SQL = ";\n\n".join(MIGRATION_V2_STATEMENTS) + ";\n"
 
+# Pre-v4 name of the Workstream column of `decisions` and `metric_snapshots` (read-only compatibility only).
+LEGACY_WORKSTREAM_COLUMN = "tenant"
+WORKSTREAM_TABLES = ("decisions", "metric_snapshots")
+
 COLUMNS = (
     "id",
     "ts",
-    "tenant",
+    "workstream",
     "repo_slug",
     "phase",
     "card_id",
@@ -408,6 +412,18 @@ def _schema_version(conn: sqlite3.Connection) -> int:
         return 0
 
 
+def workstream_column(conn: sqlite3.Connection, table: str) -> str:
+    """The physical Workstream column of ``table``: ``workstream``, or ``tenant`` on a pre-v4 store that a read-only
+    query must read without migrating it."""
+    present = {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})")}
+    return LEGACY_WORKSTREAM_COLUMN if LEGACY_WORKSTREAM_COLUMN in present and "workstream" not in present else "workstream"
+
+
+def row_workstream(row: Any) -> Any:
+    """A `decisions` / `metric_snapshots` row's (or row mapping's) Workstream, whichever schema era selected it."""
+    return row["workstream"] if "workstream" in row.keys() else row[LEGACY_WORKSTREAM_COLUMN]
+
+
 def _rename_legacy_snapshot_columns(conn: sqlite3.Connection) -> None:
     present = {str(row[1]) for row in conn.execute("PRAGMA table_info(metric_snapshots)")}
     for legacy, canonical in SNAPSHOT_LEGACY_COLUMNS.items():
@@ -415,11 +431,20 @@ def _rename_legacy_snapshot_columns(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE metric_snapshots RENAME COLUMN {legacy} TO {canonical}")
 
 
-def _migrate(conn: sqlite3.Connection) -> None:
-    """Bring the store up to `SCHEMA_VERSION` (v1 -> v2 -> v3) atomically; never downgrade a newer store.
+def _rename_legacy_workstream_columns(conn: sqlite3.Connection) -> None:
+    for table in WORKSTREAM_TABLES:
+        if workstream_column(conn, table) == LEGACY_WORKSTREAM_COLUMN:
+            conn.execute(f"ALTER TABLE {table} RENAME COLUMN {LEGACY_WORKSTREAM_COLUMN} TO workstream")
+        conn.execute(f"DROP INDEX IF EXISTS idx_{table}_{LEGACY_WORKSTREAM_COLUMN}_ts")
+        conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_workstream_ts ON {table}(workstream, ts)")
 
-    v3 renames the schema-v2 `metric_snapshots` KPI columns to their canonical names in place (rows, indexes and the
-    append-only triggers are preserved)."""
+
+def _migrate(conn: sqlite3.Connection) -> None:
+    """Bring the store up to `SCHEMA_VERSION` (v1 -> v2 -> v3 -> v4) atomically; never downgrade a newer store.
+
+    v3 renames the schema-v2 `metric_snapshots` KPI columns to their canonical names and v4 renames the pre-v4
+    `tenant` column of `decisions` and `metric_snapshots` to `workstream`, both in place (rows and the append-only
+    triggers are preserved)."""
     target = int(SCHEMA_VERSION)
     if _schema_version(conn) >= target:
         return
@@ -430,6 +455,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
             for stmt in MIGRATION_V2_STATEMENTS:
                 conn.execute(stmt)
             _rename_legacy_snapshot_columns(conn)
+            _rename_legacy_workstream_columns(conn)
             conn.execute(
                 """
                 INSERT INTO schema_meta(key, value, updated_at) VALUES ('schema_version', ?, ?)
@@ -558,6 +584,8 @@ def row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     for key in COLUMNS:
         if key == "evidence_json":
             out["evidence"] = evidence if isinstance(evidence, dict) else {"value": evidence}
+        elif key == "workstream":
+            out[key] = row_workstream(row)
         else:
             out[key] = row[key]
     return out
@@ -621,16 +649,17 @@ def _append_scalar_filters(
     params: list[Any],
     a: str,
     *,
-    tenant: Optional[str],
+    workstream: Optional[str],
     repo: Optional[str],
     phase: Optional[str],
     card_id: Optional[str],
     since: Optional[str],
     actor: Optional[str],
+    workstream_col: str,
 ) -> None:
-    if tenant:
-        where.append(f"{a}tenant = ?")
-        params.append(str(tenant).strip())
+    if workstream:
+        where.append(f"{a}{workstream_col} = ?")
+        params.append(str(workstream).strip())
     if repo:
         raw = str(repo).strip()
         slug = resolve_repo_slug(raw)
@@ -676,7 +705,7 @@ def _append_signal_filter(
 
 def filter_sql(
     *,
-    tenant: Optional[str],
+    workstream: Optional[str],
     repo: Optional[str],
     phase: Optional[str],
     card_id: Optional[str],
@@ -687,13 +716,18 @@ def filter_sql(
     signal: Optional[str] = None,
     include_superseded: Optional[bool] = None,
     attention_ids: Optional[tuple[list[str], list[str]]] = None,
+    workstream_col: str = "workstream",
 ) -> tuple[str, list[Any]]:
+    """``(WHERE clause, params)`` over `decisions`; ``workstream_col`` is the store's `workstream_column`."""
     a = f"{alias}." if alias else ""
     # Correlated subqueries need the outer table spelled out: a bare `id` would bind to the inner alias.
     outer = alias or "decisions"
     where: list[str] = []
     params: list[Any] = []
-    _append_scalar_filters(where, params, a, tenant=tenant, repo=repo, phase=phase, card_id=card_id, since=since, actor=actor)
+    _append_scalar_filters(
+        where, params, a, workstream=workstream, repo=repo, phase=phase, card_id=card_id, since=since, actor=actor,
+        workstream_col=workstream_col,
+    )
     if isinstance(q, str) and contains_holdout_reference(q.strip()):
         # Barrier oracle guard: a search naming holdout must not reveal which rows were redacted.
         # Every other `q` is matched in Python on decoded public text (`public_match`), never via SQL LIKE.

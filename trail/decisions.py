@@ -53,12 +53,14 @@ from .store import (
     resolve_repo_slug,
     trail_db_exists,
     row_to_dict,
+    row_workstream,
     with_retry,
+    workstream_column,
 )
 
 logger = logging.getLogger("factonio.trail")
 
-_SEARCH_COLUMNS = ("decision", "why", "result", "card_id", "tenant", "repo_slug", "evidence_json")
+_SEARCH_COLUMNS = ("decision", "why", "result", "card_id", "workstream", "repo_slug", "evidence_json")
 MAX_QUERY_CHARS = 200
 
 # Decisions only Factonio itself records: user- and agent-facing logging surfaces may never forge them.
@@ -93,7 +95,7 @@ def _check_supersedes_target(conn: sqlite3.Connection, sup: str, *, reject_reser
 def log_decision(
     decision: str,
     *,
-    tenant: Optional[str] = None,
+    workstream: Optional[str] = None,
     repo_slug: Optional[str] = None,
     phase: Optional[str] = None,
     card_id: Optional[str] = None,
@@ -134,7 +136,7 @@ def log_decision(
     values = (
         row_id,
         now_iso(),
-        public(tenant),
+        public(workstream),
         public(resolve_repo_slug(repo_slug)),
         public(phase),
         public(card_id),
@@ -154,7 +156,7 @@ def log_decision(
             if conn.execute("SELECT 1 FROM decisions WHERE id = ?", (row_id,)).fetchone() is None:
                 conn.execute(
                     """
-                    INSERT INTO decisions(id, ts, tenant, repo_slug, phase, card_id, actor, decision, why, evidence_json, result, supersedes_id)
+                    INSERT INTO decisions(id, ts, workstream, repo_slug, phase, card_id, actor, decision, why, evidence_json, result, supersedes_id)
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     values,
@@ -203,25 +205,25 @@ def _public_texts(value: Any) -> Iterator[str]:
         yield str(value)
 
 
-def _public_tenant_names(names: Optional[Mapping[str, Any]]) -> dict[str, str]:
-    """``{tenant: case-folded name}`` of ``extra_tenant_names`` entries whose tenant and name are clean strings."""
+def _public_workstream_names(names: Optional[Mapping[str, Any]]) -> dict[str, str]:
+    """``{workstream: case-folded name}`` of ``extra_workstream_names`` entries whose workstream and name are clean strings."""
     if not isinstance(names, Mapping):
         return {}
     return {
-        tenant: name.casefold()
-        for tenant, name in names.items()
-        if isinstance(tenant, str) and isinstance(name, str) and name.strip()
-        and not contains_holdout_reference(tenant) and not contains_holdout_reference(name)
+        workstream: name.casefold()
+        for workstream, name in names.items()
+        if isinstance(workstream, str) and isinstance(name, str) and name.strip()
+        and not contains_holdout_reference(workstream) and not contains_holdout_reference(name)
     }
 
 
-def _public_match(row: sqlite3.Row, needle: str, tenant_names: Optional[Mapping[str, str]] = None) -> bool:
-    """Case-folded ``needle`` occurs in the row's decoded public (scrubbed) text or in its tenant's extra name
-    (``tenant_names`` from `_public_tenant_names`); redacted content never matches."""
-    if tenant_names and needle in tenant_names.get(str(row["tenant"] or ""), ""):
+def _public_match(row: sqlite3.Row, needle: str, workstream_names: Optional[Mapping[str, str]] = None) -> bool:
+    """Case-folded ``needle`` occurs in the row's decoded public (scrubbed) text or in its workstream's extra name
+    (``workstream_names`` from `_public_workstream_names`); redacted content never matches."""
+    if workstream_names and needle in workstream_names.get(str(row_workstream(row) or ""), ""):
         return True
     for col in _SEARCH_COLUMNS:
-        raw = row[col]
+        raw = row_workstream(row) if col == "workstream" else row[col]
         if col == "evidence_json":
             try:
                 value: Any = json.loads(raw or "{}")
@@ -235,13 +237,13 @@ def _public_match(row: sqlite3.Row, needle: str, tenant_names: Optional[Mapping[
 
 
 def _attention_ids(
-    *, tenant: Optional[str], repo: Optional[str], phase: Optional[str], card_id: Optional[str], path: Path
+    *, workstream: Optional[str], repo: Optional[str], phase: Optional[str], card_id: Optional[str], path: Path
 ) -> tuple[list[str], list[str]]:
     """Audit-flagged row ids: ``(evidence findings, unclosed escalations)``.
 
     Unclosed escalations stay separate because a routine poll's ``blocked`` is a wait, not an escalation.
     """
-    audit = facade().audit_trail_evidence(tenant=tenant, repo=repo, phase=phase, card_id=card_id, db_path=path)
+    audit = facade().audit_trail_evidence(workstream=workstream, repo=repo, phase=phase, card_id=card_id, db_path=path)
     evidence: set[str] = set()
     escalations: set[str] = set()
     for f in audit.get("findings") or []:
@@ -252,7 +254,7 @@ def _attention_ids(
 
 def query_decisions(
     *,
-    tenant: Optional[str] = None,
+    workstream: Optional[str] = None,
     repo: Optional[str] = None,
     phase: Optional[str] = None,
     card_id: Optional[str] = None,
@@ -263,12 +265,12 @@ def query_decisions(
     q: Optional[str] = None,
     signal: Optional[str] = None,
     include_superseded: Optional[bool] = None,
-    extra_tenant_names: Optional[Mapping[str, str]] = None,
+    extra_workstream_names: Optional[Mapping[str, str]] = None,
 ) -> list[dict[str, Any]]:
     """Return matching decisions newest-first, each with `evidence`, `superseded_by`, `is_superseded`.
 
     Read-only (``mode=ro``). ``actor`` matches exactly; ``q`` is a case-insensitive substring of the
-    row's public (holdout-scrubbed) text or of its tenant's ``extra_tenant_names`` entry (e.g. a human
+    row's public (holdout-scrubbed) text or of its workstream's ``extra_workstream_names`` entry (e.g. a human
     workstream name); ``signal`` is ``all`` / ``key`` (routine ticks folded away) /
     ``attention`` (active audit findings, escapes and failures); ``include_superseded=False`` keeps
     only active rows. Raises ``ValueError`` for malformed filters.
@@ -277,15 +279,15 @@ def query_decisions(
     path = resolve_db_path(db_path)
     if not trail_db_exists(path):
         return []
-    ids = _attention_ids(tenant=tenant, repo=repo, phase=phase, card_id=card_id, path=path) if signal == "attention" else None
-    where_sql, params = filter_sql(
-        tenant=tenant, repo=repo, phase=phase, card_id=card_id, since=since, actor=actor, q=q, signal=signal,
-        include_superseded=include_superseded, attention_ids=ids,
-    )
+    ids = _attention_ids(workstream=workstream, repo=repo, phase=phase, card_id=card_id, path=path) if signal == "attention" else None
     cap = clamp_limit(limit)
     needle = q.strip().casefold() if isinstance(q, str) else ""
-    names = _public_tenant_names(extra_tenant_names)
+    names = _public_workstream_names(extra_workstream_names)
     with closing(query_trail_ro(path)) as conn:
+        where_sql, params = filter_sql(
+            workstream=workstream, repo=repo, phase=phase, card_id=card_id, since=since, actor=actor, q=q, signal=signal,
+            include_superseded=include_superseded, attention_ids=ids, workstream_col=workstream_column(conn, "decisions"),
+        )
         if not needle:
             rows = conn.execute(
                 f"SELECT * FROM decisions{where_sql} ORDER BY ts DESC, rowid DESC LIMIT ?", [*params, cap]
@@ -302,7 +304,7 @@ def query_decisions(
 
 def query_decisions_safe(
     *,
-    tenant: Optional[str] = None,
+    workstream: Optional[str] = None,
     phase: Optional[str] = None,
     limit: Any = DEFAULT_LIMIT,
     db_path: Optional[Path] = None,
@@ -313,7 +315,7 @@ def query_decisions_safe(
     filter is rejected (``sqlite3.Error`` / ``OSError`` / ``ValueError``), so callers never see a raise."""
     fn = query_fn or facade().query_decisions
     try:
-        return fn(tenant=tenant, phase=phase, limit=limit, db_path=db_path, include_superseded=include_superseded)
+        return fn(workstream=workstream, phase=phase, limit=limit, db_path=db_path, include_superseded=include_superseded)
     except (sqlite3.Error, OSError, ValueError):
         return None
 
@@ -336,14 +338,14 @@ def _empty_summary() -> dict[str, Any]:
         "superseded": 0,
         "by_phase": {},
         "by_actor": {},
-        "by_tenant": {},
+        "by_workstream": {},
         "latest_ts": None,
     }
 
 
 def summarize_trail(
     *,
-    tenant: Optional[str] = None,
+    workstream: Optional[str] = None,
     repo: Optional[str] = None,
     phase: Optional[str] = None,
     card_id: Optional[str] = None,
@@ -353,23 +355,24 @@ def summarize_trail(
     q: Optional[str] = None,
     signal: Optional[str] = None,
     include_superseded: Optional[bool] = None,
-    extra_tenant_names: Optional[Mapping[str, str]] = None,
+    extra_workstream_names: Optional[Mapping[str, str]] = None,
 ) -> dict[str, Any]:
     """Aggregate counts over every matching decision (not truncated by any display limit). Read-only.
 
-    ``q`` / ``extra_tenant_names`` match exactly like `query_decisions`.
+    ``q`` / ``extra_workstream_names`` match exactly like `query_decisions`.
     """
     _validate_trail_filters(actor, q, signal, include_superseded)
     path = resolve_db_path(db_path)
     if not trail_db_exists(path):
         return _empty_summary()
-    ids = _attention_ids(tenant=tenant, repo=repo, phase=phase, card_id=card_id, path=path) if signal == "attention" else None
-    where_sql, params = filter_sql(
-        tenant=tenant, repo=repo, phase=phase, card_id=card_id, since=since, alias="d", actor=actor, q=q,
-        signal=signal, include_superseded=include_superseded, attention_ids=ids,
-    )
+    ids = _attention_ids(workstream=workstream, repo=repo, phase=phase, card_id=card_id, path=path) if signal == "attention" else None
     needle = q.strip().casefold() if isinstance(q, str) else ""
     with closing(query_trail_ro(path)) as conn:
+        where_sql, params = filter_sql(
+            workstream=workstream, repo=repo, phase=phase, card_id=card_id, since=since, alias="d", actor=actor, q=q,
+            signal=signal, include_superseded=include_superseded, attention_ids=ids,
+            workstream_col=workstream_column(conn, "decisions"),
+        )
         rows = conn.execute(
             f"""
             SELECT d.*,
@@ -379,7 +382,7 @@ def summarize_trail(
             params,
         ).fetchall()
     if needle:
-        names = _public_tenant_names(extra_tenant_names)
+        names = _public_workstream_names(extra_workstream_names)
         rows = [r for r in rows if _public_match(r, needle, names)]
     if not rows:
         return _empty_summary()
@@ -390,14 +393,14 @@ def summarize_trail(
         "superseded": superseded,
         "by_phase": dict(sorted(Counter(r["phase"] or "unknown" for r in rows).items())),
         "by_actor": dict(sorted(Counter(r["actor"] or "unknown" for r in rows).items())),
-        "by_tenant": dict(sorted(Counter(r["tenant"] or "unknown" for r in rows).items())),
+        "by_workstream": dict(sorted(Counter(row_workstream(r) or "unknown" for r in rows).items())),
         "latest_ts": max(r["ts"] for r in rows),
     }
 
 
 def trail_payload(
     *,
-    tenant: Optional[str] = None,
+    workstream: Optional[str] = None,
     repo: Optional[str] = None,
     phase: Optional[str] = None,
     card_id: Optional[str] = None,
@@ -407,18 +410,18 @@ def trail_payload(
     q: Optional[str] = None,
     signal: Optional[str] = None,
     include_superseded: Optional[bool] = None,
-    extra_tenant_names: Optional[Mapping[str, str]] = None,
+    extra_workstream_names: Optional[Mapping[str, str]] = None,
 ) -> dict[str, Any]:
     """The `{decisions, summary, filters}` contract shared by the REST API and `--json` CLI.
 
     ``filters`` keeps the legacy keys exactly; ``actor`` / ``q`` / ``signal`` / ``include_superseded``
-    appear in it only when passed (not ``None``). ``extra_tenant_names`` (``{tenant: name}``) lets ``q``
-    also match a tenant's human name; it is never echoed in ``filters``.
+    appear in it only when passed (not ``None``). ``extra_workstream_names`` (``{workstream: name}``) lets ``q``
+    also match a workstream's human name; it is never echoed in ``filters``.
     """
     _validate_trail_filters(actor, q, signal, include_superseded)
     clamped = clamp_limit(limit)
     filters: dict[str, Any] = {
-        "tenant": tenant or None,
+        "workstream": workstream or None,
         "repo": repo or None,
         "phase": phase or None,
         "card_id": card_id or None,
@@ -426,10 +429,10 @@ def trail_payload(
     }
     extra = {"actor": actor, "q": q, "signal": signal, "include_superseded": include_superseded}
     filters.update({k: v for k, v in extra.items() if v is not None})
-    query: dict[str, Any] = {"tenant": tenant, "repo": repo, "phase": phase, "card_id": card_id, "db_path": db_path,
+    query: dict[str, Any] = {"workstream": workstream, "repo": repo, "phase": phase, "card_id": card_id, "db_path": db_path,
                              **extra}
-    if extra_tenant_names is not None:
-        query["extra_tenant_names"] = extra_tenant_names
+    if extra_workstream_names is not None:
+        query["extra_workstream_names"] = extra_workstream_names
     seams = facade()
     return {
         "decisions": seams.query_decisions(limit=clamped, **query),
@@ -444,30 +447,31 @@ def _evidence_mode(ev: Mapping[str, Any]) -> Optional[str]:
     return mode if mode in WORKSTREAM_MODES else None
 
 
-def workstream_modes_from_trail(tenants: Iterable[str], *, db_path: Optional[Path] = None) -> dict[str, dict[str, Any]]:
-    """``{tenant: {mode, read_only}}`` from each tenant's newest valid ``start_workstream`` row.
+def workstream_modes_from_trail(workstreams: Iterable[str], *, db_path: Optional[Path] = None) -> dict[str, dict[str, Any]]:
+    """``{workstream: {mode, read_only}}`` from each workstream's newest valid ``start_workstream`` row.
 
     Strictly read-only: an absent, non-regular or unreadable `trail.db` yields ``{}`` and is never
     created or migrated. The row's evidence ``mode`` (historical rows: ``kind``) must be a known
     Workstream Mode, else the row is skipped; a present ``mode`` never falls back to ``kind``.
     """
-    wanted = sorted({str(t) for t in tenants if t})
+    wanted = sorted({str(t) for t in workstreams if t})
     path = resolve_db_path(db_path)
     if not wanted or not path.is_file():
         return {}
     modes: dict[str, dict[str, Any]] = {}
     try:
         with closing(facade()._open_trail_ro(path)) as conn:
+            col = workstream_column(conn, "decisions")
             rows = conn.execute(
-                "SELECT tenant, evidence_json FROM decisions WHERE decision = 'start_workstream' "
-                f"AND tenant IN ({','.join('?' for _ in wanted)}) ORDER BY ts DESC, rowid DESC",
+                f"SELECT {col} AS workstream, evidence_json FROM decisions WHERE decision = 'start_workstream' "
+                f"AND {col} IN ({','.join('?' for _ in wanted)}) ORDER BY ts DESC, rowid DESC",
                 wanted,
             ).fetchall()
     except (sqlite3.Error, OSError):
         return {}
     for row in rows:
-        tenant = str(row["tenant"])
-        if tenant in modes:
+        workstream = str(row["workstream"])
+        if workstream in modes:
             continue
         try:
             ev = json.loads(row["evidence_json"] or "{}")
@@ -477,55 +481,57 @@ def workstream_modes_from_trail(tenants: Iterable[str], *, db_path: Optional[Pat
             continue
         mode = _evidence_mode(ev)
         if mode is not None:
-            modes[tenant] = {"mode": mode, "read_only": bool(ev.get("read_only")) or mode == "investigate"}
+            modes[workstream] = {"mode": mode, "read_only": bool(ev.get("read_only")) or mode == "investigate"}
     return modes
 
 
 # PR numbers are bounded to 18 digits so ``int()`` never hits the 4300-digit conversion limit.
 _PR_URL_RE = re.compile(r"github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([0-9]{1,18})(?![0-9])")
 _MERGED_PRS_SQL = (
-    "SELECT d.tenant, d.repo_slug, d.evidence_json FROM decisions d "
+    "SELECT d.{ws} AS workstream, d.repo_slug, d.evidence_json FROM decisions d "
     "WHERE d.decision = 'merge_pr' AND d.result = 'merged' "
     "AND NOT EXISTS (SELECT 1 FROM decisions s WHERE s.supersedes_id = d.id) "
     "ORDER BY d.ts DESC, d.rowid DESC"
 )
 
 
-def _wanted_tenants(tenants: Iterable[Any]) -> list[str]:
-    return sorted({t for t in tenants if isinstance(t, str) and t})
+def _wanted_workstreams(workstreams: Iterable[Any]) -> list[str]:
+    return sorted({t for t in workstreams if isinstance(t, str) and t})
 
 
 def _read_rows_ro(path: Path, sql: str, params: list[Any]) -> Optional[list[sqlite3.Row]]:
-    """Rows from a read-only `trail.db` (never created or migrated), or ``None`` when absent/unreadable."""
+    """Rows from a read-only `trail.db` (never created or migrated), or ``None`` when absent/unreadable.
+
+    ``sql`` spells the `decisions` Workstream column ``{ws}`` (`workstream_column`, so a pre-v4 store reads as is)."""
     if not path.is_file():
         return None
     try:
         with closing(facade()._open_trail_ro(path)) as conn:
-            return conn.execute(sql, params).fetchall()
+            return conn.execute(sql.format(ws=workstream_column(conn, "decisions")), params).fetchall()
     except (sqlite3.Error, OSError):
         return None
 
 
-def workstream_repos_from_trail(tenants: Iterable[str], *, db_path: Optional[Path] = None) -> dict[str, str]:
-    """``{tenant: repo_slug}`` from each tenant's newest ``start_workstream`` row with a public, non-empty slug.
+def workstream_repos_from_trail(workstreams: Iterable[str], *, db_path: Optional[Path] = None) -> dict[str, str]:
+    """``{workstream: repo_slug}`` from each workstream's newest ``start_workstream`` row with a public, non-empty slug.
 
     Strictly read-only: an absent or unreadable `trail.db` yields ``{}``; barrier-tainted (or already redacted)
     slugs are skipped.
     """
-    wanted = _wanted_tenants(tenants)
+    wanted = _wanted_workstreams(workstreams)
     if not wanted:
         return {}
     rows = _read_rows_ro(
         resolve_db_path(db_path),
-        "SELECT tenant, repo_slug FROM decisions WHERE decision = 'start_workstream' "
-        f"AND tenant IN ({','.join('?' for _ in wanted)}) ORDER BY ts DESC, rowid DESC",
+        "SELECT {ws} AS workstream, repo_slug FROM decisions WHERE decision = 'start_workstream' "
+        f"AND {{ws}} IN ({','.join('?' for _ in wanted)}) ORDER BY ts DESC, rowid DESC",
         list(wanted),
     )
     repos: dict[str, str] = {}
     for row in rows or []:
-        tenant, slug = str(row["tenant"]), str(row["repo_slug"] or "").strip()
-        if tenant not in repos and slug and slug != HOLDOUT_REDACTED and not contains_holdout_reference(slug):
-            repos[tenant] = slug
+        workstream, slug = str(row["workstream"]), str(row["repo_slug"] or "").strip()
+        if workstream not in repos and slug and slug != HOLDOUT_REDACTED and not contains_holdout_reference(slug):
+            repos[workstream] = slug
     return repos
 
 
@@ -563,7 +569,7 @@ def _extract_merged_pr(row: Union[sqlite3.Row, Mapping[str, Any]], repo_aliases:
 def _card_pr_aliases(
     card_prs: Iterable[tuple[str, int]], repo_aliases: Mapping[str, str]
 ) -> tuple[set[tuple[str, int]], set[tuple[str, int]]]:
-    """``(canonical, alias)`` lowercase ``(repo, number)`` keys for the PRs on one tenant's cards."""
+    """``(canonical, alias)`` lowercase ``(repo, number)`` keys for the PRs on one workstream's cards."""
     canonical: set[tuple[str, int]] = set()
     alias: set[tuple[str, int]] = set()
     for item in card_prs:
@@ -582,11 +588,11 @@ def _card_pr_aliases(
 
 
 def _merge_pr_matches(
-    row_tenant: str, raw_slug: str, entry: Mapping[str, Any], tenant: str,
+    row_ws: str, raw_slug: str, entry: Mapping[str, Any], workstream: str,
     canonical: set[tuple[str, int]], alias: set[tuple[str, int]],
 ) -> bool:
-    """A merged row belongs to ``tenant`` by its own ``tenant`` or by a PR present on the tenant's cards."""
-    if row_tenant == tenant:
+    """A merged row belongs to ``workstream`` by its own ``workstream`` or by a PR present on the workstream's cards."""
+    if row_ws == workstream:
         return True
     repo, number = entry["repo"], entry["number"]
     if repo is not None:
@@ -605,57 +611,61 @@ def _dedupe_merged(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def merged_prs_from_trail(
-    tenants: Iterable[str],
+    workstreams: Iterable[str],
     *,
-    card_prs_by_tenant: Optional[Mapping[str, Iterable[tuple[str, int]]]] = None,
+    card_prs_by_workstream: Optional[Mapping[str, Iterable[tuple[str, int]]]] = None,
     repo_aliases: Optional[Mapping[str, str]] = None,
     db_path: Optional[Path] = None,
 ) -> dict[str, list[dict[str, Any]]]:
-    """``{tenant: [{"repo", "number"}, ...]}`` from non-superseded ``merge_pr`` rows with ``result = 'merged'``.
+    """``{workstream: [{"repo", "number"}, ...]}`` from non-superseded ``merge_pr`` rows with ``result = 'merged'``.
 
-    A row matches a tenant by its ``tenant`` column or by ``(repo, pr_number)`` against the PRs on that
-    tenant's cards (``repo_aliases`` maps lowercase slugs / ``owner/repo`` to canonical ``owner/repo``).
+    A row matches a workstream by its ``workstream`` column or by ``(repo, pr_number)`` against the PRs on that
+    workstream's cards (``repo_aliases`` maps lowercase slugs / ``owner/repo`` to canonical ``owner/repo``).
     Strictly read-only: an absent or unreadable `trail.db` yields ``{}``. Barrier-tainted repos become ``None``.
     """
-    wanted = _wanted_tenants(tenants)
+    wanted = _wanted_workstreams(workstreams)
     if not wanted:
         return {}
     rows = _read_rows_ro(resolve_db_path(db_path), _MERGED_PRS_SQL, [])
     if rows is None:
         return {}
     aliases = {str(k).lower(): str(v) for k, v in (repo_aliases or {}).items()}
-    by_card = card_prs_by_tenant or {}
+    by_card = card_prs_by_workstream or {}
     keys = {t: _card_pr_aliases(by_card.get(t) or (), aliases) for t in wanted}
     out: dict[str, list[dict[str, Any]]] = {t: [] for t in wanted}
     for row in rows:
         entry = _extract_merged_pr(row, aliases)
         if entry is None:
             continue
-        row_tenant, raw_slug = str(row["tenant"] or ""), str(row["repo_slug"] or "").strip()
+        row_ws, raw_slug = str(row["workstream"] or ""), str(row["repo_slug"] or "").strip()
         for t in wanted:
-            if _merge_pr_matches(row_tenant, raw_slug, entry, t, *keys[t]):
+            if _merge_pr_matches(row_ws, raw_slug, entry, t, *keys[t]):
                 out[t].append(dict(entry))
     return {t: _dedupe_merged(v) for t, v in out.items()}
 
 
 # Every panel / design decision the workstream summary reads: the exact `spawn_verify` / `verify_panel_consensus`
 # names plus a case-insensitive ``design`` superset of the design approval / revision names (consumers re-filter).
+# ``{ws}`` is the `decisions` Workstream column (`workstream_column`, so a pre-v4 store reads as is).
 _GOVERNING_SQL = (
-    "SELECT * FROM decisions WHERE tenant IN ({tenants}) AND (decision IN ('spawn_verify', 'verify_panel_consensus') "
+    "SELECT * FROM decisions WHERE {ws} IN ({workstreams}) "
+    "AND (decision IN ('spawn_verify', 'verify_panel_consensus') "
     "OR decision LIKE '%design%') ORDER BY ts DESC, rowid DESC"
 )
-_GOVERNING_CHUNK = 500  # tenants per statement, well under SQLite's bound-variable limit
+_GOVERNING_CHUNK = 500  # workstreams per statement, well under SQLite's bound-variable limit
 
 
-def _governing_rows(conn: sqlite3.Connection, tenants: list[str]) -> list[dict[str, Any]]:
-    """Enriched governing rows of ``tenants`` (chunked ``IN``, newest first per tenant) in one read transaction,
-    so the rows and their supersession map come from one committed WAL revision."""
+def _governing_rows(conn: sqlite3.Connection, workstreams: list[str]) -> list[dict[str, Any]]:
+    """Enriched governing rows of ``workstreams`` (chunked ``IN``, newest first per workstream) in one read
+    transaction, so the rows and their supersession map come from one committed WAL revision."""
     conn.execute("BEGIN")
     try:
+        col = workstream_column(conn, "decisions")
         rows: list[sqlite3.Row] = []
-        for start in range(0, len(tenants), _GOVERNING_CHUNK):
-            chunk = tenants[start:start + _GOVERNING_CHUNK]
-            rows += conn.execute(_GOVERNING_SQL.format(tenants=",".join("?" for _ in chunk)), chunk).fetchall()
+        for start in range(0, len(workstreams), _GOVERNING_CHUNK):
+            chunk = workstreams[start:start + _GOVERNING_CHUNK]
+            sql = _GOVERNING_SQL.format(ws=col, workstreams=",".join("?" for _ in chunk))
+            rows += conn.execute(sql, chunk).fetchall()
         return enrich(conn, rows)
     finally:
         if conn.in_transaction:
@@ -663,15 +673,16 @@ def _governing_rows(conn: sqlite3.Connection, tenants: list[str]) -> list[dict[s
 
 
 def governing_decisions_from_trail(
-    tenants: Iterable[str], *, db_path: Optional[Path] = None
+    workstreams: Iterable[str], *, db_path: Optional[Path] = None
 ) -> dict[str, Optional[list[dict[str, Any]]]]:
-    """``{tenant: rows}``: every panel and design decision of each tenant, newest first, never windowed.
+    """``{workstream: rows}``: every panel and design decision of each workstream, newest first, never windowed.
 
     Rows are enriched like `query_decisions`, so supersession counts any later row whatever its decision.
-    One read-only connection and read transaction for all tenants: an absent `trail.db` yields ``[]`` per tenant
-    and is never created; an unreadable, non-regular or corrupt one yields ``None`` per tenant (trail unknown).
+    One read-only connection and read transaction for all workstreams: an absent `trail.db` yields ``[]`` per
+    workstream and is never created (or migrated); an unreadable, non-regular or corrupt one yields ``None`` per
+    workstream (trail unknown).
     """
-    wanted = _wanted_tenants(tenants)
+    wanted = _wanted_workstreams(workstreams)
     if not wanted:
         return {}
     out: dict[str, Optional[list[dict[str, Any]]]] = {t: [] for t in wanted}
@@ -684,7 +695,7 @@ def governing_decisions_from_trail(
     except (sqlite3.Error, OSError):
         return dict.fromkeys(wanted)
     for item in items:
-        rows = out.get(item["tenant"])
+        rows = out.get(item["workstream"])
         if rows is not None:
             rows.append(item)
     return out
@@ -698,7 +709,7 @@ _ACTIVE_DV_SQL = (
 )
 _RECEIPT_DECISIONS = ",".join("?" for _ in MECHANICAL_VERIFY_DECISIONS)
 _RESULT_STATUSES = tuple(s for s in MECHANICAL_VERIFY_STATUSES if s != "skipped")
-_GateKey = tuple[str, str, tuple[str, Any]]  # (tenant, canonical repo slug, (target_mode, pr_number | branch))
+_GateKey = tuple[str, str, tuple[str, Any]]  # (workstream, canonical repo slug, (target_mode, pr_number | branch))
 
 
 def _receipt_lookup_target(
@@ -724,7 +735,7 @@ def _receipt_lookup_target(
 
 def find_mechanical_verify_receipt(
     *,
-    tenant: str,
+    workstream: str,
     repo_slug: str,
     target_mode: str,
     head_sha: str,
@@ -734,22 +745,22 @@ def find_mechanical_verify_receipt(
     db_path: Optional[Path] = None,
     unit: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
-    """The newest non-superseded ``mechanical_verify`` row for exactly ``(tenant, repo, target, head_sha, unit)``.
+    """The newest non-superseded ``mechanical_verify`` row for exactly ``(workstream, repo, target, head_sha, unit)``.
 
     Its ``evidence`` is the Mechanical Verification receipt; whether it *passes* is for
     `formal_verification.validate_mechanical_verify_receipt`. Strictly read-only (``mode=ro``): an absent or
     unreadable `trail.db` yields ``None`` and is never created. ``unit`` matches strictly: a ``unit="a"`` lookup never
     returns a ``"b"`` or unscoped receipt, and ``unit=None`` only an unscoped one. ``ValueError`` on a malformed
-    tenant / repo / target / unit.
+    workstream / repo / target / unit.
     """
-    require_clean_str(tenant, "tenant", non_empty=True)
+    require_clean_str(workstream, "workstream", non_empty=True)
     require_clean_str(repo_slug, "repo_slug", non_empty=True)
     target = _receipt_lookup_target(target_mode, head_sha, pr_number, branch, base_branch, unit)
     raw_slug = repo_slug.strip()
     rows = _read_rows_ro(
         resolve_db_path(db_path),
-        _ACTIVE_DV_SQL.format(decisions=_RECEIPT_DECISIONS, where="AND d.tenant = ? AND d.repo_slug IN (?, ?)"),
-        [*MECHANICAL_VERIFY_DECISIONS, tenant.strip(), raw_slug, resolve_repo_slug(raw_slug)],
+        _ACTIVE_DV_SQL.format(decisions=_RECEIPT_DECISIONS, where="AND d.{ws} = ? AND d.repo_slug IN (?, ?)"),
+        [*MECHANICAL_VERIFY_DECISIONS, workstream.strip(), raw_slug, resolve_repo_slug(raw_slug)],
     )
     for row in rows or []:
         found = row_to_dict(row)
@@ -760,7 +771,7 @@ def find_mechanical_verify_receipt(
 
 
 def find_active_spawn_verify(repo: str, pr_number: int, *, db_path: Optional[Path] = None) -> Optional[dict[str, Any]]:
-    """The newest non-superseded ``spawn_verify`` row for ``repo#pr_number`` across every tenant, or ``None``.
+    """The newest non-superseded ``spawn_verify`` row for ``repo#pr_number`` across every workstream, or ``None``.
 
     Selected at the storage boundary (decision, repository spellings and supersession in SQL, the PR over every
     remaining row) with no display cap, so unrelated trail rows can never push the authoritative round out of view.
@@ -1018,25 +1029,25 @@ def _public_gate(row: sqlite3.Row) -> Optional[tuple[tuple[str, Any], dict[str, 
 
 
 def mechanical_verify_from_trail(
-    tenants: Iterable[str], *, db_path: Optional[Path] = None
+    workstreams: Iterable[str], *, db_path: Optional[Path] = None
 ) -> dict[str, list[dict[str, Any]]]:
-    """``{tenant: [gate summary, ...]}``: the newest active Mechanical Verification receipt per repository and target.
+    """``{workstream: [gate summary, ...]}``: the newest active Mechanical Verification receipt per repository and target.
 
     Same-number PRs (or same-name branches) in distinct repositories keep separate receipts and fast-path
     spawns, keyed by the canonical ``owner-repo`` slug (``repo_slug`` on each summary).
 
     Summaries are path-free and strictly typed (statuses, counts and booleans; no files, errors or scenario
-    names) and `scrub_public`-cleaned; barrier-tainted tenants are omitted and tainted values redacted.
+    names) and `scrub_public`-cleaned; barrier-tainted workstreams are omitted and tainted values redacted.
     Strictly read-only (``mode=ro``): an absent or unreadable `trail.db` yields ``{}`` and is never created.
     """
-    wanted = [t for t in _wanted_tenants(tenants) if not contains_holdout_reference(t)]
+    wanted = [t for t in _wanted_workstreams(workstreams) if not contains_holdout_reference(t)]
     if not wanted:
         return {}
     path = resolve_db_path(db_path)
     rows = _read_rows_ro(
         path,
         _ACTIVE_DV_SQL.format(decisions=_RECEIPT_DECISIONS,
-                              where=f"AND d.tenant IN ({','.join('?' for _ in wanted)})"),
+                              where=f"AND d.{{ws}} IN ({','.join('?' for _ in wanted)})"),
         [*MECHANICAL_VERIFY_DECISIONS, *wanted],
     )
     if rows is None:
@@ -1046,25 +1057,25 @@ def mechanical_verify_from_trail(
     seen: set[_GateKey] = set()
     for row in rows:
         gate = _public_gate(row)
-        tenant = str(row["tenant"])
-        if gate is None or tenant not in out:
+        workstream = str(row_workstream(row))
+        if gate is None or workstream not in out:
             continue
-        key = (tenant, _repo_key(row["repo_slug"]), gate[0])
+        key = (workstream, _repo_key(row["repo_slug"]), gate[0])
         if key in seen:
             continue
         seen.add(key)
         if _earned_fast_path(gate[1], spawns.get(key)):
             gate[1]["blackbox_mode"] = BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY
-        out[tenant].append(gate[1])
+        out[workstream].append(gate[1])
     return out
 
 
-def _fast_path_spawns(path: Path, tenants: list[str]) -> dict[_GateKey, dict[str, Any]]:
-    """``{(tenant, repo_key, target): newest active spawn_verify}`` (``ts``, ``blackbox_mode``, ``head_sha``, id)."""
+def _fast_path_spawns(path: Path, workstreams: list[str]) -> dict[_GateKey, dict[str, Any]]:
+    """``{(workstream, repo_key, target): newest active spawn_verify}`` (``ts``, ``blackbox_mode``, ``head_sha``, id)."""
     rows = _read_rows_ro(
         path,
-        _ACTIVE_DV_SQL.format(decisions="?", where=f"AND d.tenant IN ({','.join('?' for _ in tenants)})"),
-        ["spawn_verify", *tenants],
+        _ACTIVE_DV_SQL.format(decisions="?", where=f"AND d.{{ws}} IN ({','.join('?' for _ in workstreams)})"),
+        ["spawn_verify", *workstreams],
     )
     out: dict[_GateKey, dict[str, Any]] = {}
     for row in rows or []:
@@ -1072,7 +1083,7 @@ def _fast_path_spawns(path: Path, tenants: list[str]) -> dict[_GateKey, dict[str
         pr, branch = ev.get("pr_number"), ev.get("branch")
         mode = "pr" if type(pr) is int and pr > 0 else "local" if isinstance(branch, str) and branch.strip() else None
         target = _gate_target({**ev, "target_mode": mode})
-        key = (str(row["tenant"]), _repo_key(row["repo_slug"]), target) if target is not None else None
+        key = (str(row_workstream(row)), _repo_key(row["repo_slug"]), target) if target is not None else None
         if key is None or key in out:
             continue
         out[key] = {"ts": str(row["ts"]), "blackbox_mode": ev.get("blackbox_mode"), "head_sha": ev.get("head_sha"),

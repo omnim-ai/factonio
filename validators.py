@@ -18,8 +18,8 @@ FULL_SHA_RE = re.compile(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}")
 # Lowercase-only alternation for card stamps the orchestrator writes from a validated (lowercased) SHA.
 FULL_SHA_LOWER_PATTERN = r"[0-9a-f]{40}|[0-9a-f]{64}"
 SLUG_RE = re.compile(r"[^a-z0-9-]+")
-SAFE_TENANT_RE = SLUG_RE
-TENANT_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+SAFE_WORKSTREAM_RE = SLUG_RE
+WORKSTREAM_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 ARENA_ID_RE = re.compile(r"\Aar_[0-9a-f]{6,32}\Z")
 UNIT_SLUG_RE = re.compile(r"\A[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?\Z")
 
@@ -152,8 +152,8 @@ def derive_local_repo_name(path_name: Any) -> tuple[str, str]:
     return f"{LOCAL_REPO_OWNER}/{name}", _slug_for(LOCAL_REPO_OWNER, name)
 
 
-def make_tenant(repo_slug: str, *, issue_number: Optional[int] = None, label: Optional[str] = None) -> str:
-    """Generate a clean kebab-case Kanban tenant slug for a workstream."""
+def make_workstream(repo_slug: str, *, issue_number: Optional[int] = None, label: Optional[str] = None) -> str:
+    """Generate a clean kebab-case Workstream slug."""
     base = SLUG_RE.sub("-", repo_slug.lower()).strip("-")
     if issue_number is not None:
         return f"{base}-i{int(issue_number)}"[:64]
@@ -164,9 +164,9 @@ def make_tenant(repo_slug: str, *, issue_number: Optional[int] = None, label: Op
     return f"{base}-{int(time.time()) % 100000}"[:64]
 
 
-def safe_tenant_dirname(tenant: Optional[str]) -> str:
-    """One safe path component for a tenant's run directory (``default`` when empty)."""
-    return SAFE_TENANT_RE.sub("-", (tenant or "default").lower()).strip("-") or "default"
+def safe_workstream_dirname(workstream: Optional[str]) -> str:
+    """One safe path component for a workstream's run directory (``default`` when empty)."""
+    return SAFE_WORKSTREAM_RE.sub("-", (workstream or "default").lower()).strip("-") or "default"
 
 
 def single_line(text: Any) -> str:
@@ -289,11 +289,11 @@ def validate_git_ref_name(cwd: Path, name: str, field: str, *, run_git: RunGit) 
         raise ValueError(f"{field} {name!r} is not a valid branch name")
 
 
-def validate_tenant_slug(value: Any, field: str = "tenant") -> str:
-    """A workstream tenant usable as one path component: no separators, ``..``, controls or holdout."""
+def validate_workstream_slug(value: Any, field: str = "workstream") -> str:
+    """A workstream usable as one path component: no separators, ``..``, controls or holdout."""
     if (
         not isinstance(value, str)
-        or not TENANT_RE.fullmatch(value)
+        or not WORKSTREAM_RE.fullmatch(value)
         or ".." in value
         or contains_holdout_reference(value)
     ):

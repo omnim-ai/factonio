@@ -34,7 +34,7 @@ def render_trail_text(rows: list[Mapping[str, Any]]) -> str:
     for r in rows:
         marker = "~" if r.get("is_superseded") else "*"
         scope = " ".join(
-            x for x in (r.get("tenant") or "", f"[{r['phase']}]" if r.get("phase") else "", r.get("card_id") or "") if x
+            x for x in (r.get("workstream") or "", f"[{r['phase']}]" if r.get("phase") else "", r.get("card_id") or "") if x
         )
         result = f" -> {r['result']}" if r.get("result") else ""
         lines.append(f"{marker} {r.get('ts')} {r.get('id')} {scope} {r.get('actor')}: {r.get('decision')}{result}".rstrip())
@@ -60,7 +60,7 @@ def render_trail_markdown(rows: list[Mapping[str, Any]]) -> str:
     if not rows:
         return header + "_No decisions recorded._\n"
     out = [
-        "| Time (UTC) | Tenant | Phase | Card | Actor | Decision | Why | Evidence | Result | Lineage |",
+        "| Time (UTC) | Workstream | Phase | Card | Actor | Decision | Why | Evidence | Result | Lineage |",
         "|---|---|---|---|---|---|---|---|---|---|",
     ]
     for r in rows:
@@ -72,7 +72,7 @@ def render_trail_markdown(rows: list[Mapping[str, Any]]) -> str:
             + " | ".join(
                 [
                     _md_cell(r.get("ts")),
-                    _md_cell(r.get("tenant")),
+                    _md_cell(r.get("workstream")),
                     _md_cell(r.get("phase")),
                     f"`{_md_cell(r['card_id'])}`" if r.get("card_id") else "",
                     _md_cell(r.get("actor")),
@@ -107,7 +107,7 @@ def render_trail_audit_text(audit: Mapping[str, Any]) -> str:
     lines = [f"Trail audit: ATTENTION - {len(findings)} finding(s); {head}"]
     for f in findings:
         scope = " ".join(
-            x for x in (f.get("tenant") or "", f"[{f['phase']}]" if f.get("phase") else "", f.get("card_id") or "") if x
+            x for x in (f.get("workstream") or "", f"[{f['phase']}]" if f.get("phase") else "", f.get("card_id") or "") if x
         )
         result = f" -> {f['result']}" if f.get("result") else ""
         lines.append(f"! {f['kind']} {f.get('decision_id')} {f.get('ts')} {scope}: {f.get('decision')}{result}".rstrip())
@@ -130,7 +130,7 @@ def render_trail_audit_markdown(audit: Mapping[str, Any]) -> str:
     if findings:
         out += [
             "",
-            "| Finding | Decision | Time (UTC) | Tenant | Phase | Card | Decision text | Result | Detail |",
+            "| Finding | Decision | Time (UTC) | Workstream | Phase | Card | Decision text | Result | Detail |",
             "|---|---|---|---|---|---|---|---|---|",
         ]
         for f in findings:
@@ -141,7 +141,7 @@ def render_trail_audit_markdown(audit: Mapping[str, Any]) -> str:
                         f"`{_md_cell(f.get('kind'))}`",
                         f"`{_md_cell(f.get('decision_id'))}`",
                         _md_cell(f.get("ts")),
-                        _md_cell(f.get("tenant")),
+                        _md_cell(f.get("workstream")),
                         _md_cell(f.get("phase")),
                         f"`{_md_cell(f['card_id'])}`" if f.get("card_id") else "",
                         _md_cell(f.get("decision")),
@@ -164,7 +164,7 @@ def render_metric_snapshots_text(rows: list[Mapping[str, Any]]) -> str:
         return "No metric snapshots recorded."
     lines = []
     for r in rows:
-        scope = " ".join(x for x in (r.get("repo_slug") or "", r.get("tenant") or "") if x) or "-"
+        scope = " ".join(x for x in (r.get("repo_slug") or "", r.get("workstream") or "") if x) or "-"
         lines.append(
             f"{r.get('ts')} {r.get('id')} [{r.get('source')}] {scope}: "
             f"workstreams={r.get('workstreams_total')} done={r.get('cards_done')}/{r.get('cards_total')} "
@@ -186,7 +186,7 @@ _RECALL_LABELS = {
 
 def _recall_line(item: Mapping[str, Any]) -> str:
     when = str(item.get("ts") or "")[:10]
-    scope = ", ".join(x for x in (str(item.get("tenant") or ""), str(item.get("phase") or ""), when) if x)
+    scope = ", ".join(x for x in (str(item.get("workstream") or ""), str(item.get("phase") or ""), when) if x)
     text = f"**{_RECALL_LABELS.get(str(item.get('category')), item.get('category'))}** `{item.get('id')}`"
     text += f" ({scope}): {item.get('decision')}"
     if item.get("why"):

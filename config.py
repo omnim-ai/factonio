@@ -20,7 +20,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback (in-process lock on
 
 from .store_kanban import get_hermes_home_path as get_hermes_home_path  # re-export
 from .store_kanban import get_root_hermes_home_path as get_root_hermes_home_path  # re-export
-from .validators import is_local_only_entry, normalize_repo, safe_tenant_dirname
+from .validators import is_local_only_entry, normalize_repo, safe_workstream_dirname
 from .validators import single_line as single_line  # re-export
 from .vocabulary import (  # re-exports: canonical vocabularies live in `vocabulary`
     DESIGN_APPROVAL_POLICIES as DESIGN_APPROVAL_POLICIES,
@@ -188,45 +188,45 @@ def resolve_initial_progress_minutes(
     return min(window, threshold)
 
 
-def run_data_dir(tenant: str) -> Path:
+def run_data_dir(workstream: str) -> Path:
     """Durable plugin-owned run directory holding `spec.md` and `holdout/`."""
-    path = get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / "runs" / safe_tenant_dirname(tenant)
+    path = get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / "runs" / safe_workstream_dirname(workstream)
     path.mkdir(parents=True, exist_ok=True)
     return path
 
 
-def spec_file_path(tenant: str) -> Path:
-    return run_data_dir(tenant) / "spec.md"
+def spec_file_path(workstream: str) -> Path:
+    return run_data_dir(workstream) / "spec.md"
 
 
-def acceptance_file_path(tenant: str) -> Path:
+def acceptance_file_path(workstream: str) -> Path:
     """Public acceptance contract for Black-Box cards (Goals, Acceptance Criteria, Non-goals, Verification)."""
-    return run_data_dir(tenant) / "acceptance.md"
+    return run_data_dir(workstream) / "acceptance.md"
 
 
-def holdout_dir_path(tenant: str) -> Path:
-    path = run_data_dir(tenant) / "holdout"
+def holdout_dir_path(workstream: str) -> Path:
+    path = run_data_dir(workstream) / "holdout"
     path.mkdir(parents=True, exist_ok=True)
     return path
 
 
-def repro_dir_path(tenant: str) -> Path:
-    """Bug-mode failing regression test artifacts (`runs/<tenant>/repro/`); never created eagerly.
+def repro_dir_path(workstream: str) -> Path:
+    """Bug-mode failing regression test artifacts (`runs/<workstream>/repro/`); never created eagerly.
 
     Disjoint from `holdout/`: Implementation and Diff Check may read it, Black-Box Check may not.
     """
-    return run_data_dir(tenant) / "repro"
+    return run_data_dir(workstream) / "repro"
 
 
-def design_dir_path(tenant: str) -> Path:
-    path = run_data_dir(tenant) / "design"
+def design_dir_path(workstream: str) -> Path:
+    path = run_data_dir(workstream) / "design"
     path.mkdir(parents=True, exist_ok=True)
     return path
 
 
-def investigation_report_path(tenant: str) -> Path:
+def investigation_report_path(workstream: str) -> Path:
     """Output path of a read-only `investigate` workstream's forensic report."""
-    return run_data_dir(tenant) / "investigation.md"
+    return run_data_dir(workstream) / "investigation.md"
 
 
 def load_settings(*, use_root: bool = False) -> dict[str, Any]:

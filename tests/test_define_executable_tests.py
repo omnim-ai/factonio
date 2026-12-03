@@ -18,7 +18,7 @@ from tests.test_verify_harness import _commit_all, _git, _write
 if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
 
-TENANT = "acme-sample-i9"
+WORKSTREAM = "acme-sample-i9"
 REPRO_HEADING = "## Failing Bug Regression Test (from define)"
 
 
@@ -51,13 +51,13 @@ def _task_count() -> int:
 def _spawn(**kwargs: Any) -> dict[str, Any]:
     from factonio.orchestrator import spawn_build_card
 
-    return spawn_build_card("acme/sample", TENANT, "Fix crash", "Fix the empty-body crash.", **kwargs)
+    return spawn_build_card("acme/sample", WORKSTREAM, "Fix crash", "Fix the empty-body crash.", **kwargs)
 
 
 def _seed_repro(names: tuple[str, ...] = ("test_repro_crash.py",)) -> Path:
     from factonio.config import repro_dir_path
 
-    repro = repro_dir_path(TENANT)
+    repro = repro_dir_path(WORKSTREAM)
     repro.mkdir()
     for name in names:
         (repro / name).write_text("raise SystemExit(1)\n", encoding="utf-8")
@@ -86,16 +86,16 @@ class TestReproDirPath(unittest.TestCase):
         from factonio.vocabulary import contains_holdout_reference
 
         with isolated_hermes_home() as home:
-            path = config.repro_dir_path(TENANT)
-            self.assertEqual(path, config.run_data_dir(TENANT) / "repro")
+            path = config.repro_dir_path(WORKSTREAM)
+            self.assertEqual(path, config.run_data_dir(WORKSTREAM) / "repro")
             self.assertTrue(path.is_relative_to(home))
             self.assertFalse(path.exists())
             self.assertIs(orchestrator.repro_dir_path, config.repro_dir_path)
-            holdout = config.holdout_dir_path(TENANT)
+            holdout = config.holdout_dir_path(WORKSTREAM)
             self.assertFalse(path.is_relative_to(holdout) or holdout.is_relative_to(path))
             self.assertFalse(contains_holdout_reference(str(path)))
             self.assertTrue(contains_holdout_reference(str(holdout)))
-            self.assertEqual(config.repro_dir_path(TENANT), path)
+            self.assertEqual(config.repro_dir_path(WORKSTREAM), path)
             self.assertFalse(path.exists())
 
     def test_barrier_audit_allows_repro_and_still_blocks_holdout(self):
@@ -103,8 +103,8 @@ class TestReproDirPath(unittest.TestCase):
         from factonio.eval_skills import audit_barrier_leaks
 
         with isolated_hermes_home():
-            repro = repro_dir_path(TENANT) / "test_repro_crash.py"
-            hidden = holdout_dir_path(TENANT) / "01-crash.py"
+            repro = repro_dir_path(WORKSTREAM) / "test_repro_crash.py"
+            hidden = holdout_dir_path(WORKSTREAM) / "01-crash.py"
             for phase in ("implement", "verify-diff"):
                 with self.subTest(phase=phase):
                     reads = [{"tool": "read_file", "args": {"path": str(repro)}},
@@ -127,7 +127,7 @@ class TestBugModeContract(unittest.TestCase):
                        "hidden black-box bug checks distinct", "free of `holdout/` references",
                        "`repro_test_path`", "`repro_command`", "`repro_base_exit_code`"):
             self.assertIn(needle, text)
-        self.assertIn("`runs/<tenant>/repro/`", mode_contract_section("bug"))
+        self.assertIn("`runs/<workstream>/repro/`", mode_contract_section("bug"))
 
     def test_other_modes_byte_identical_with_repro_dir(self):
         from factonio.orchestrator import mode_contract_section
@@ -149,7 +149,7 @@ class TestStartWorkstreamBug(unittest.TestCase):
         with isolated_hermes_home() as home:
             _register(home)
             res = start_workstream("acme/sample", "Crash on empty body", mode="bug", issue_number=9)
-            repro = repro_dir_path(res["tenant"])
+            repro = repro_dir_path(res["workstream"])
             self.assertEqual((res["phase"], res["repro_dir"]), ("define", str(repro)))
             self.assertFalse(repro.exists())
             task = _task(res["task_id"])
@@ -200,7 +200,7 @@ class TestSpawnImplementationRepro(unittest.TestCase):
             res = _spawn()
             self.assertEqual((res["repro_linked"], res["repro_dir"]), (False, None))
             self.assertNotIn(REPRO_HEADING, _task(res["task_id"]).body)
-            repro = repro_dir_path(TENANT)
+            repro = repro_dir_path(WORKSTREAM)
             repro.mkdir()
             (repro / ".gitkeep").write_text("", encoding="utf-8")
             (repro / "nested").mkdir()
@@ -268,21 +268,21 @@ class TestSpawnImplementationRepro(unittest.TestCase):
             real = home / "elsewhere"
             real.mkdir()
             (real / "test_x.py").write_text("x\n", encoding="utf-8")
-            os.symlink(real, repro_dir_path(TENANT))
+            os.symlink(real, repro_dir_path(WORKSTREAM))
             self.assertFalse(_spawn()["repro_linked"])
-            repro_dir_path(TENANT).unlink()
-            repro_dir_path(TENANT).write_text("not a dir\n", encoding="utf-8")
+            repro_dir_path(WORKSTREAM).unlink()
+            repro_dir_path(WORKSTREAM).write_text("not a dir\n", encoding="utf-8")
             self.assertFalse(_spawn()["repro_linked"])
             other = "acme-sample-i10"
             (real / "repro").mkdir()
             (real / "repro" / "test_y.py").write_text("y\n", encoding="utf-8")
-            os.symlink(real, run_data_dir(TENANT).parent / other)
+            os.symlink(real, run_data_dir(WORKSTREAM).parent / other)
             from factonio.orchestrator import spawn_build_card
 
             res = spawn_build_card("acme/sample", other, "Fix", "Fix it.")
             self.assertFalse(res["repro_linked"])
 
-    def test_holdout_tenant_or_names_never_rendered(self):
+    def test_holdout_workstream_or_names_never_rendered(self):
         from factonio.orchestrator import _render_impl_repro_section
 
         self.assertEqual(_render_impl_repro_section(None, [], None), "")
@@ -298,7 +298,7 @@ class TestSpawnImplementationRepro(unittest.TestCase):
         props = tool["schema"]["parameters"]["properties"]
         self.assertEqual(props["repro_test_path"]["type"], "string")
         self.assertNotIn("repro_test_path", tool["schema"]["parameters"]["required"])
-        args = {"repo": "acme/sample", "tenant": TENANT, "title": "x", "body": "y"}
+        args = {"repo": "acme/sample", "workstream": WORKSTREAM, "title": "x", "body": "y"}
         with mock.patch("factonio.agent_tools.spawn_build_card", return_value={"ok": True}) as spawn:
             tool["handler"](dict(args))
             tool["handler"]({**args, "repro_test_path": None})
@@ -309,7 +309,7 @@ class TestSpawnImplementationRepro(unittest.TestCase):
 
     def test_tool_fails_closed_and_auto_discovers(self):
         tool = _spawn_tool()
-        args = {"repo": "acme/sample", "tenant": TENANT, "title": "x", "body": "y"}
+        args = {"repo": "acme/sample", "workstream": WORKSTREAM, "title": "x", "body": "y"}
         with isolated_hermes_home() as home:
             _register(home)
             for value in ("/runs/t/holdout/a.py", "", 3):
@@ -326,7 +326,7 @@ class TestSpawnImplementationRepro(unittest.TestCase):
 class TestExplicitReproFileFailsClosed(unittest.TestCase):
     """An explicit `repro_test_path` must name an existing regular file with no symlink or `..` on its path."""
 
-    ARGS = {"repo": "acme/sample", "tenant": TENANT, "title": "x", "body": "y"}
+    ARGS = {"repo": "acme/sample", "workstream": WORKSTREAM, "title": "x", "body": "y"}
 
     @staticmethod
     def _unsafe_paths(root: Path) -> dict[str, str]:
@@ -371,7 +371,7 @@ class TestExplicitReproFileFailsClosed(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             _register(home)
-            hidden = holdout_dir_path(TENANT)
+            hidden = holdout_dir_path(WORKSTREAM)
             hidden.mkdir(parents=True, exist_ok=True)
             (hidden / "01.py").write_text("x\n", encoding="utf-8")
             alias = home.resolve() / "regression.py"
@@ -601,7 +601,7 @@ class TestEndToEndBugRepro(unittest.TestCase):
                                                               f"--cmd \"{command}\" --test-file tests/test_wc_empty.py"}}]
             self.assertTrue(audit_barrier_leaks(reads, phase="implement")["clean"])
             self.assertTrue(audit_barrier_leaks(reads, phase="verify-diff")["clean"])
-            self.assertEqual(repro_dir_path(TENANT), repro)
+            self.assertEqual(repro_dir_path(WORKSTREAM), repro)
 
 
 if __name__ == "__main__":

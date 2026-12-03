@@ -1,8 +1,8 @@
-"""Pure core of the tenant-first sidebar summary (`GET /workstreams`): zero I/O.
+"""Pure core of the workstream-first sidebar summary (`GET /workstreams`): zero I/O.
 
 Mirrors the Desktop sidebar's collapsed-workstream projection (`desktop-src/pure/workstreams.ts`, `panels.ts`,
 `publish.ts`, `checks.ts`, `summaries.ts`, `sidebar.ts`) over one workstream's serialized Thread Cards, its
-`GET /cards` ``workstreams[tenant]`` meta and its `trail.db` rows, so a collapsed workstream renders exactly as
+`GET /cards` ``workstreams[workstream]`` meta and its `trail.db` rows, so a collapsed workstream renders exactly as
 it would from its full card set. It also owns the delivery-unit key and unit-scoped attention rules shared
 with `metrics.cards`.
 """
@@ -14,7 +14,7 @@ import unicodedata
 from datetime import datetime
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
-from ..validators import FULL_SHA_RE, OWNER_REPO_RE, TENANT_RE
+from ..validators import FULL_SHA_RE, OWNER_REPO_RE, WORKSTREAM_RE
 from ..vocabulary import (
     INCONCLUSIVE_VERDICTS,
     REJECT_VERDICTS,
@@ -293,10 +293,10 @@ def card_needs_attention(card: Card, unit_key: str, unit_cards: Sequence[Card]) 
     return card.get("verdict") in _OPEN_VERDICTS and not is_superseded_verdict(card, unit_cards)
 
 
-def tenant_unresolved_attention(tenant_cards: Sequence[Card], merged_prs: Sequence[Any] = ()) -> int:
+def workstream_unresolved_attention(workstream_cards: Sequence[Card], merged_prs: Sequence[Any] = ()) -> int:
     """Cards of one workstream needing attention, each counted once; merged PR units are settled."""
-    by_id = {str(c.get("id")): c for c in tenant_cards}
-    keyed = [(c, card_unit_key(c, by_id, merged_prs=merged_prs)) for c in tenant_cards]
+    by_id = {str(c.get("id")): c for c in workstream_cards}
+    keyed = [(c, card_unit_key(c, by_id, merged_prs=merged_prs)) for c in workstream_cards]
     units: dict[str, list[Card]] = {}
     for card, key in keyed:
         units.setdefault(key, []).append(card)
@@ -941,7 +941,7 @@ def attention_subtitle(scope: _Scope, state: str, units: Sequence[Mapping[str, A
 
 # --- Public projection ----------------------------------------------------------------------------------------
 
-# `kind` is the spec'd `/workstreams` wire name of the canonical workstream `mode` (`GET /cards` meta).
+# Opt-in meta fields copied verbatim from `GET /cards` ``workstreams[workstream]`` (``mode`` is projected explicitly).
 _META_FIELDS = ("read_only", "report_exists", "planned_units", "max_retries", "closed", "closed_reason",
                 "merged_prs")
 
@@ -950,12 +950,12 @@ def _latest_activity(cards: Sequence[Card]) -> float:
     return max((_num(c.get("started_at")) or _num(c.get("created_at")) for c in cards), default=0.0)
 
 
-def _ws_repo(tenant: str, repos: Iterable[str]) -> Optional[str]:
-    """The ``owner/repo`` whose ``owner-name-`` prefix names ``tenant`` (desktop `wsName`), else ``None``."""
+def _ws_repo(workstream: str, repos: Iterable[str]) -> Optional[str]:
+    """The ``owner/repo`` whose ``owner-name-`` prefix names ``workstream`` (desktop `wsName`), else ``None``."""
     for repo in repos:
         owner, _, name = repo.partition("/")
         prefix = f"{owner}-{name}-"
-        if owner and name and tenant.startswith(prefix) and len(tenant) > len(prefix):
+        if owner and name and workstream.startswith(prefix) and len(workstream) > len(prefix):
             return repo
     return None
 
@@ -977,7 +977,7 @@ def _human_turn(scope: _Scope, panels: Panels,
     return publishable, awaiting
 
 
-def summarize_workstream(tenant: str, cards: Sequence[Card], meta: Optional[Mapping[str, Any]],
+def summarize_workstream(workstream: str, cards: Sequence[Card], meta: Optional[Mapping[str, Any]],
                          trail_rows: Optional[Sequence[Mapping[str, Any]]], *, repos: Iterable[str] = ()
                          ) -> dict[str, Any]:
     """One collapsed workstream summary from its live serialized cards, meta and trail rows (``None``: unknown)."""
@@ -993,10 +993,10 @@ def summarize_workstream(tenant: str, cards: Sequence[Card], meta: Optional[Mapp
     settled = {id(c) for u in units if u["merged"] for c in u["cards"]}
     held_attention = int(state != raw_state and state == "attention")
     return {
-        "tenant": tenant,
+        "workstream": workstream,
         "display_name": served_line(meta.get("display_name"), MAX_NAME_CHARS),
-        "repo": _ws_repo(tenant, repos),
-        "kind": meta.get("mode"),
+        "repo": _ws_repo(workstream, repos),
+        "mode": meta.get("mode"),
         **{field: meta.get(field) for field in _META_FIELDS},
         "read_only": meta.get("read_only") is True,
         "report_exists": meta.get("report_exists") is True,
@@ -1004,13 +1004,13 @@ def summarize_workstream(tenant: str, cards: Sequence[Card], meta: Optional[Mapp
         "merged_prs": merged_prs,
         "card_count": len(scope.cards),
         "running_count": running,
-        "can_archive": bool(TENANT_RE.fullmatch(tenant)) and bool(scope.cards) and running == 0,
+        "can_archive": bool(WORKSTREAM_RE.fullmatch(workstream)) and bool(scope.cards) and running == 0,
         "latest_activity_at": _latest_activity(scope.cards),
         "has_live_checks": has_live_checks(meta),
         "state": state,
         "human_turn": human_badge is not None,
         "human_badge": human_badge,
-        "unresolved_attention": tenant_unresolved_attention(scope.cards, merged_prs) + held_attention,
+        "unresolved_attention": workstream_unresolved_attention(scope.cards, merged_prs) + held_attention,
         "attention_subtitle": attention_subtitle(scope, state, units, meta, panels),
         "framing": _framing(scope, shared, bool(units), trail_rows),
         "shared_attention": _shared_attention(scope, shared),
@@ -1021,8 +1021,8 @@ def summarize_workstream(tenant: str, cards: Sequence[Card], meta: Optional[Mapp
 
 
 def order_workstreams(workstreams: Iterable[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
-    """``attention -> active -> completed``, then ``latest_activity_at`` DESC, then ``tenant`` ASC."""
-    return sorted(workstreams, key=lambda w: (WS_RANK.get(w["state"], 3), -w["latest_activity_at"], w["tenant"]))
+    """``attention -> active -> completed``, then ``latest_activity_at`` DESC, then ``workstream`` ASC."""
+    return sorted(workstreams, key=lambda w: (WS_RANK.get(w["state"], 3), -w["latest_activity_at"], w["workstream"]))
 
 
 def session_counts(workstreams: Sequence[Mapping[str, Any]]) -> dict[str, int]:
@@ -1046,6 +1046,6 @@ __all__ = [
     "EMPTY_COUNTS", "UNIT_PHASES", "WS_RANK", "barrier_str", "build_unit", "can_publish", "card_needs_attention",
     "card_unit_key", "chrono_key", "clip_line", "compute_panels", "design_awaiting", "empty_session",
     "has_live_checks", "initiative_state", "is_superseded_block", "is_superseded_verdict", "key_is_merged", "norm_phase", "order_workstreams", "parse_pr_unit_key",
-    "positive_int", "served_line", "session_counts", "summarize_workstream", "tenant_unresolved_attention",
+    "positive_int", "served_line", "session_counts", "summarize_workstream", "workstream_unresolved_attention",
     "unit_checks",
 ]

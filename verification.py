@@ -550,7 +550,7 @@ def panel_lane(task: dict[str, Any], runs: list[dict[str, Any]], tag: dict[str, 
         "verdict": explicit_verify_verdict(runs) if phase in VERIFY_PHASES else None,
         "vendor": tag["vendor"],
         "model": tag["model"],
-        "tenant": task.get("tenant"),
+        "workstream": task.get("workstream"),
         "pr": pr,
         "local_target": local,
         "findings": meta.get("findings") if isinstance(meta.get("findings"), list) else [],
@@ -587,7 +587,7 @@ def _require_expected_lanes(agg: dict[str, Any], lanes: list[dict[str, Any]], ex
 def summarize_panel(
     panel_id: str, lanes: list[dict[str, Any]], *, expected_lane_ids: Optional[list[str]] = None
 ) -> dict[str, Any]:
-    """`aggregate_panel_verdicts` plus panel identity (tenant, PR) derived from its lanes.
+    """`aggregate_panel_verdicts` plus panel identity (workstream, PR) derived from its lanes.
 
     ``expected_lane_ids`` (every task id spawned for the panel, when known) makes the summary fail
     closed if any spawned lane is absent, so a panel can never shrink into a passing subset.
@@ -597,7 +597,7 @@ def summarize_panel(
     first = lanes[0] if lanes else {}
     return {
         "panel_id": panel_id,
-        "tenant": first.get("tenant"),
+        "workstream": first.get("workstream"),
         "pr": next((lane.get("pr") for lane in lanes if lane.get("pr")), None),
         "local_target": next((lane.get("local_target") for lane in lanes if lane.get("local_target")), None),
         "unit": next((lane.get("unit") for lane in lanes if lane.get("unit") is not None), None),
@@ -622,7 +622,7 @@ def load_panel_lanes(
     db_path: Path,
     *,
     panel_ids: Optional[list[str]] = None,
-    tenant: Optional[str] = None,
+    workstream: Optional[str] = None,
     pr_number: Optional[int] = None,
     branch: Optional[str] = None,
     assignee: str = WORKER_PROFILE,
@@ -633,7 +633,7 @@ def load_panel_lanes(
     for that branch.
     """
     tasks, runs_by_task = query_panel_tasks(
-        db_path, assignee=assignee, tenant=tenant, panel_ids=panel_ids, open_ro=open_kanban_ro
+        db_path, assignee=assignee, workstream=workstream, panel_ids=panel_ids, open_ro=open_kanban_ro
     )
     grouped: dict[str, list[dict[str, Any]]] = {}
     wanted = set(panel_ids or [])
@@ -752,7 +752,7 @@ def _mechanical_only_status(
     branch: str,
     base_branch: str,
     sha: str,
-    tenant: Optional[str],
+    workstream: Optional[str],
     trail_db: Optional[Path],
 ) -> str:
     """``pass`` / ``failed`` / ``none`` for the zero-LLM Mechanical Checks recorded on `spawn_verify` (read-only).
@@ -761,7 +761,7 @@ def _mechanical_only_status(
     counts. It passes only with no Black-Box card ids, the exact ``(branch, base_branch, head_sha)`` target and a
     `valid_mechanical_checks_receipt`; any mismatch or malformed receipt is ``failed`` (fail closed)."""
     code_ids = {str(c["task_id"]) for c in standard if c["phase"] == "verify-code"}
-    rows = query_decisions_safe(tenant=tenant or None, phase="verify", limit=500, db_path=trail_db,
+    rows = query_decisions_safe(workstream=workstream or None, phase="verify", limit=500, db_path=trail_db,
                                 include_superseded=False, query_fn=query_decisions)
     if rows is None:
         return "none"
@@ -831,7 +831,7 @@ def local_branch_verification_status(
     repo: str,
     branch: str,
     head_sha: str,
-    tenant: Optional[str] = None,
+    workstream: Optional[str] = None,
     trail_db: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Has the exact unpublished ``(repo, branch, head_sha)`` passed local verification? Read-only.
@@ -853,7 +853,7 @@ def local_branch_verification_status(
     if not (repo_key and isinstance(branch, str) and branch.strip() and FULL_SHA_RE.fullmatch(sha)):
         return _status_result(reason="Invalid verification target: repo, branch and a full head SHA are required.")
     state, tasks, runs_by_task = query_local_verify_cards(
-        Path(db_path), branch=branch, tenant=tenant, open_ro=open_kanban_ro
+        Path(db_path), branch=branch, workstream=workstream, open_ro=open_kanban_ro
     )
     if state != "ok":
         return _status_result(reason=_KANBAN_UNAVAILABLE[state])
@@ -880,7 +880,7 @@ def local_branch_verification_status(
         return out
     has_behavior_card = any(c["phase"] == "verify-behavior" for c in standard)
     mechanical_checks = "none" if has_behavior_card else _mechanical_only_status(
-        standard, branch=branch, base_branch=bases[0], sha=sha, tenant=tenant, trail_db=trail_db)
+        standard, branch=branch, base_branch=bases[0], sha=sha, workstream=workstream, trail_db=trail_db)
     _apply_standard_status(out, standard, blockers=blockers, blocker_note=blocker_note, sha=sha,
                            mechanical_checks=mechanical_checks)
     return out
@@ -961,8 +961,8 @@ def expected_panel_lane_ids(
     panel_id: str, lanes: list[dict[str, Any]], *, db_path: Optional[Path] = None
 ) -> Optional[list[str]]:
     """Every task id ``spawn_verification_pair`` recorded in `trail.db` for ``panel_id``; ``None`` if unknown."""
-    tenant = next((lane.get("tenant") for lane in lanes if lane.get("tenant")), None)
-    rows = query_decisions_safe(tenant=tenant or None, phase="verify", limit=500, db_path=db_path,
+    workstream = next((lane.get("workstream") for lane in lanes if lane.get("workstream")), None)
+    rows = query_decisions_safe(workstream=workstream or None, phase="verify", limit=500, db_path=db_path,
                                 query_fn=query_decisions)
     if rows is None:
         return None
@@ -993,12 +993,12 @@ def _run_count(runs_by_task: Mapping[Any, Any], task_id: Any) -> int:
     return len(runs) if isinstance(runs, (list, tuple)) else 0
 
 
-def _retry_entry(tenant: str, unit: str, card_ids: list[Any], runs: Mapping[Any, Any], limit: Optional[int]) -> dict[str, Any]:
+def _retry_entry(workstream: str, unit: str, card_ids: list[Any], runs: Mapping[Any, Any], limit: Optional[int]) -> dict[str, Any]:
     run_count = sum(_run_count(runs, tid) for tid in card_ids)
     executions = sum(max(_run_count(runs, tid), 1) for tid in card_ids)
     retries = max(0, executions - 1)
     return {
-        "tenant": tenant,
+        "workstream": workstream,
         "unit": unit,
         "card_ids": [str(tid) for tid in card_ids],
         "card_count": len(card_ids),
@@ -1029,13 +1029,13 @@ def summarize_unit_retries(
     *,
     max_retries: Optional[int] = None,
 ) -> dict[str, Any]:
-    """Unified `Retry` accounting: ``task_runs`` attempts plus repeat Build cards on one ``(tenant, unit)``.
+    """Unified `Retry` accounting: ``task_runs`` attempts plus repeat Build cards on one ``(workstream, unit)``.
 
     Build cards with a valid Unit (a ``unit`` field, else a `parse_unit_slug` stamp) group into one
-    Unit per ``(tenant, unit)``; ``executions = sum(max(runs, 1))`` and ``retries = max(0, executions - 1)``, budgeted
+    Unit per ``(workstream, unit)``; ``executions = sum(max(runs, 1))`` and ``retries = max(0, executions - 1)``, budgeted
     against a
     positive-int ``max_retries`` (else ``None``). ``by_unit`` is keyed by slug when every Unit shares one
-    tenant, else by ``(tenant, unit)``. ``by_card`` holds every counted card's own ``max(0, runs - 1)``.
+    workstream, else by ``(workstream, unit)``. ``by_card`` holds every counted card's own ``max(0, runs - 1)``.
     Cancelled cards that never ran are excluded; ``tasks`` are expected in chronological order.
     """
     runs = runs_by_task if isinstance(runs_by_task, Mapping) else {}
@@ -1046,11 +1046,11 @@ def summarize_unit_retries(
         by_card[str(task["id"])] = max(0, _run_count(runs, task["id"]) - 1)
         unit = _card_unit(task) if classify_phase_from_card(task) == "build" else None
         if unit is not None:
-            groups.setdefault((str(task.get("tenant") or ""), unit), []).append(task["id"])
-    single_tenant = len({tenant for tenant, _ in groups}) <= 1
+            groups.setdefault((str(task.get("workstream") or ""), unit), []).append(task["id"])
+    single_workstream = len({workstream for workstream, _ in groups}) <= 1
     by_unit: dict[Any, dict[str, Any]] = {
-        (unit if single_tenant else (tenant, unit)): _retry_entry(tenant, unit, ids, runs, limit)
-        for (tenant, unit), ids in groups.items()
+        (unit if single_workstream else (workstream, unit)): _retry_entry(workstream, unit, ids, runs, limit)
+        for (workstream, unit), ids in groups.items()
     }
     entries = list(by_unit.values())
     return {

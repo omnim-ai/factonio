@@ -313,7 +313,7 @@
         "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_watchdog_metrics_api tests.test_orchestrator_and_repos tests.test_metrics_history tests.test_dashboard_identity_and_settings tests.test_unified_trail_recording -v'"
       ],
       "scenarios": [
-        "All `/api/plugins/factonio/*` read routes stay read-only and barrier-scrubbed; write routes (`PATCH /repos/{slug}`, `POST /publish-pr`, `POST /merge-pr`, `POST /workstreams/{tenant}/archive`, `POST /trail/decisions`) validate inputs fail-closed.",
+        "All `/api/plugins/factonio/*` read routes stay read-only and barrier-scrubbed; write routes (`PATCH /repos/{slug}`, `POST /publish-pr`, `POST /merge-pr`, `POST /workstreams/{workstream}/archive`, `POST /trail/decisions`) validate inputs fail-closed.",
         "`GET /repos` resolves `max_fix_rounds` via `max_retries` > `max_fix_rounds` > `default_max_retries` > `default_max_fix_rounds` > 3 (`null` when invalid or `config.yaml` is corrupt); `POST /trail/decisions` accepts the exact phase `build`, stored as `implement` (tests.test_watchdog_metrics_api)"
       ]
     },
@@ -461,12 +461,12 @@
       "covers": [
         "verification.py"
       ],
-      "sync_commit": "7f62fd82e86f267a81b09a2b1b0784ce5655a29b",
+      "sync_commit": "fe0a0707e0c8ea219303de8062e7c89ef7025923",
       "bounds": "<= 4 lanes over vendors openai/anthropic/google/unknown; lanes are complete (done + pass/reject/inconclusive) or pending (running, no verdict) and may resolve; quint run --backend typescript --max-samples 500 --max-steps 8 --seed 42",
       "mutation_proof": {
         "command": "python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --spec .factonio/formal/panel_consensus_broken.qnt --module panel_consensus_broken --json",
-        "verified_commit": "7f62fd82e86f267a81b09a2b1b0784ce5655a29b",
-        "verified_at": "2026-12-03T18:08:22Z",
+        "verified_commit": "fe0a0707e0c8ea219303de8062e7c89ef7025923",
+        "verified_at": "2026-12-03T19:10:25Z",
         "exit_code": 1
       },
       "trace_config": ".factonio/formal/panel_consensus_trace.json"
@@ -583,8 +583,8 @@
       "negative_command": "python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --skip-model-check --trace .factonio/formal/panel_consensus_invalid_trace.jsonl --json",
       "timeout": 300,
       "description": "The Quint trace replay passes on 5 real verification.aggregate_panel_verdicts traces and rejects a forged single-vendor pass trace (read-only, temp dir only).",
-      "verified_commit": "7f62fd82e86f267a81b09a2b1b0784ce5655a29b",
-      "verified_at": "2026-12-03T18:08:22Z",
+      "verified_commit": "fe0a0707e0c8ea219303de8062e7c89ef7025923",
+      "verified_at": "2026-12-03T19:10:25Z",
       "exit_code": 1
     },
     {
@@ -633,7 +633,7 @@
       "GET /trail/audit",
       "GET /trail/{decision_id}",
       "GET /workstreams",
-      "GET /workstreams/{tenant}/report",
+      "GET /workstreams/{workstream}/report",
       "PATCH /repos/{slug}",
       "POST /arenas/evaluate",
       "POST /merge-pr",
@@ -642,7 +642,7 @@
       "POST /repos/{slug}/harness/approve",
       "POST /repos/{slug}/harness/audit",
       "POST /trail/decisions",
-      "POST /workstreams/{tenant}/archive"
+      "POST /workstreams/{workstream}/archive"
     ],
     "cli_commands": [
       "add",

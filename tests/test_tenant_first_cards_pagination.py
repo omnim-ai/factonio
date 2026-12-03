@@ -1,11 +1,11 @@
-"""Regression repro for flat cross-tenant LIMIT 100 session pagination truncation on GET /cards.
+"""Regression repro for flat cross-workstream LIMIT 100 session pagination truncation on GET /cards.
 
-Reproduces the observed bug on a >100-card multi-workstream session and a >100-card single-tenant
+Reproduces the observed bug on a >100-card multi-workstream session and a >100-card single-workstream
 workstream through the public FastAPI HTTP surface:
-  1. Older workstreams outside the newest 100 cross-tenant cards vanish from the session.
+  1. Older workstreams outside the newest 100 cross-workstream cards vanish from the session.
   2. A completed 2-unit workstream whose earlier PR unit + [define] fall past rank 100 gets clipped
      to 1 visible PR unit against planned_units=2 (producing false 1/2 units / Waiting demotion).
-  3. A single-tenant GET /cards?tenant=<t>&session_id=<sid> clips large (>100-card) workstreams.
+  3. A single-workstream GET /cards?workstream=<t>&session_id=<sid> clips large (>100-card) workstreams.
 """
 
 from __future__ import annotations
@@ -98,7 +98,7 @@ def _insert_card(
     *,
     task_id: str,
     title: str,
-    tenant: str,
+    workstream: str,
     session_id: str,
     skill: str,
     created_at: float,
@@ -114,7 +114,7 @@ def _insert_card(
             task_id,
             title,
             status,
-            tenant,
+            workstream,
             session_id,
             json.dumps([skill]),
             created_at,
@@ -132,12 +132,12 @@ def _insert_card(
         conn.execute("INSERT INTO task_links (parent_id, child_id) VALUES (?, ?)", (parent_id, task_id))
 
 
-def _record_merged_pr(tenant: str, pr_number: int) -> None:
+def _record_merged_pr(workstream: str, pr_number: int) -> None:
     from factonio import trail
 
     trail.log_decision(
         "merge_pr",
-        tenant=tenant,
+        workstream=workstream,
         repo_slug="omnim-ai-factonio",
         phase="merge",
         card_id=f"t_merge_{pr_number}",
@@ -152,12 +152,12 @@ def _record_merged_pr(tenant: str, pr_number: int) -> None:
     )
 
 
-class TestTenantFirstCardsPaginationRepro(unittest.TestCase):
+class TestWorkstreamFirstCardsPaginationRepro(unittest.TestCase):
     def test_multi_workstream_over_100_cards_preserves_all_workstreams_and_units(self) -> None:
         session_id = "sess_pagination_repro"
-        vanished_tenant = "omnim-ai-factonio-older-vanished"
-        two_unit_tenant = "omnim-ai-factonio-collapsed-two-units"
-        newest_tenant = "omnim-ai-factonio-newest-active"
+        vanished_workstream = "omnim-ai-factonio-older-vanished"
+        two_unit_workstream = "omnim-ai-factonio-collapsed-two-units"
+        newest_workstream = "omnim-ai-factonio-newest-active"
         base_ts = time.time() - 10_000.0
 
         with isolated_hermes_home() as home:
@@ -169,7 +169,7 @@ class TestTenantFirstCardsPaginationRepro(unittest.TestCase):
                         conn,
                         task_id=f"t_old_{i:03d}",
                         title=f"[build] Older unit card {i}",
-                        tenant=vanished_tenant,
+                        workstream=vanished_workstream,
                         session_id=session_id,
                         skill="factonio:build",
                         created_at=base_ts + i,
@@ -183,7 +183,7 @@ class TestTenantFirstCardsPaginationRepro(unittest.TestCase):
                     conn,
                     task_id="t_two_define",
                     title="[define] Show Workstream Status in Collapsed Sidebar",
-                    tenant=two_unit_tenant,
+                    workstream=two_unit_workstream,
                     session_id=session_id,
                     skill="factonio:define",
                     created_at=base_ts + 50,
@@ -196,7 +196,7 @@ class TestTenantFirstCardsPaginationRepro(unittest.TestCase):
                         conn,
                         task_id=f"t_176_{i:02d}",
                         title=f"[{'verify:code' if is_verify else 'build'}] PR #176 card {i}",
-                        tenant=two_unit_tenant,
+                        workstream=two_unit_workstream,
                         session_id=session_id,
                         skill="factonio:verify-code" if is_verify else "factonio:build",
                         created_at=base_ts + 60 + i,
@@ -212,7 +212,7 @@ class TestTenantFirstCardsPaginationRepro(unittest.TestCase):
                         conn,
                         task_id=f"t_177_{i:02d}",
                         title=f"[{'verify:code' if is_verify else 'build'}] PR #177 card {i}",
-                        tenant=two_unit_tenant,
+                        workstream=two_unit_workstream,
                         session_id=session_id,
                         skill="factonio:verify-code" if is_verify else "factonio:build",
                         created_at=base_ts + 500 + i,
@@ -229,7 +229,7 @@ class TestTenantFirstCardsPaginationRepro(unittest.TestCase):
                         conn,
                         task_id=f"t_new_{i:03d}",
                         title=f"[build] Newest workstream card {i}",
-                        tenant=newest_tenant,
+                        workstream=newest_workstream,
                         session_id=session_id,
                         skill="factonio:build",
                         created_at=base_ts + 600 + i,
@@ -239,9 +239,9 @@ class TestTenantFirstCardsPaginationRepro(unittest.TestCase):
                     )
                 conn.commit()
 
-            _record_merged_pr(vanished_tenant, 101)
-            _record_merged_pr(two_unit_tenant, 176)
-            _record_merged_pr(two_unit_tenant, 177)
+            _record_merged_pr(vanished_workstream, 101)
+            _record_merged_pr(two_unit_workstream, 176)
+            _record_merged_pr(two_unit_workstream, 177)
 
             client = _api_client()
 
@@ -249,12 +249,12 @@ class TestTenantFirstCardsPaginationRepro(unittest.TestCase):
             legacy = client.get(f"/api/plugins/factonio/cards?session_id={session_id}")
             self.assertEqual(legacy.status_code, 200, legacy.text)
             legacy_body = legacy.json()
-            self.assertIn(vanished_tenant, legacy_body["workstreams"])
-            self.assertIn(two_unit_tenant, legacy_body["workstreams"])
+            self.assertIn(vanished_workstream, legacy_body["workstreams"])
+            self.assertIn(two_unit_workstream, legacy_body["workstreams"])
             two_unit_prs = {
                 c["pr"]["number"]
                 for c in legacy_body["cards"]
-                if c.get("tenant") == two_unit_tenant and isinstance(c.get("pr"), dict)
+                if c.get("workstream") == two_unit_workstream and isinstance(c.get("pr"), dict)
             }
             self.assertEqual(two_unit_prs, {176, 177})
 
@@ -264,9 +264,9 @@ class TestTenantFirstCardsPaginationRepro(unittest.TestCase):
             self.assertEqual(summary.status_code, 200, summary.text)
             summary_body = summary.json()
             self.assertNotIn("cards", summary_body)
-            by_tenant = {w["tenant"]: w for w in summary_body["workstreams"]}
-            self.assertEqual(set(by_tenant), {vanished_tenant, two_unit_tenant, newest_tenant})
-            two = by_tenant[two_unit_tenant]
+            by_workstream = {w["workstream"]: w for w in summary_body["workstreams"]}
+            self.assertEqual(set(by_workstream), {vanished_workstream, two_unit_workstream, newest_workstream})
+            two = by_workstream[two_unit_workstream]
             self.assertNotIn("mechanical_verifications", two)
             self.assertEqual(two["planned_units"], 2)
             self.assertTrue(two["closed"])
@@ -274,9 +274,9 @@ class TestTenantFirstCardsPaginationRepro(unittest.TestCase):
             self.assertEqual(len(two["units"]), 2)
             self.assertTrue(all(u["merged"] and u["is_complete"] for u in two["units"]))
 
-    def test_single_tenant_detail_fetch_returns_over_100_cards_unclipped(self) -> None:
+    def test_single_workstream_detail_fetch_returns_over_100_cards_unclipped(self) -> None:
         session_id = "sess_large_single"
-        tenant = "omnim-ai-factonio-large-single"
+        workstream = "omnim-ai-factonio-large-single"
         base_ts = time.time() - 5_000.0
 
         with isolated_hermes_home() as home:
@@ -287,7 +287,7 @@ class TestTenantFirstCardsPaginationRepro(unittest.TestCase):
                         conn,
                         task_id=f"t_big_{i:03d}",
                         title=f"[build] Card {i}",
-                        tenant=tenant,
+                        workstream=workstream,
                         session_id=session_id,
                         skill="factonio:build",
                         created_at=base_ts + i,
@@ -296,17 +296,17 @@ class TestTenantFirstCardsPaginationRepro(unittest.TestCase):
                 conn.commit()
 
             client = _api_client()
-            resp = client.get(f"/api/plugins/factonio/cards?tenant={tenant}&session_id={session_id}")
+            resp = client.get(f"/api/plugins/factonio/cards?workstream={workstream}&session_id={session_id}")
             self.assertEqual(resp.status_code, 200, resp.text)
             body = resp.json()
             self.assertEqual(len(body["cards"]), 128)
 
 
-# --- Targeted Unit 1 tests (tenant-first summary core, single-open fail-closed API) -----------------------------
+# --- Targeted Unit 1 tests (workstream-first summary core, single-open fail-closed API) -----------------------------
 
 def _wire(cid: str, phase: str, *, at: float, status: str = "done", **extra: Any) -> dict[str, Any]:
     """One serialized Thread Card as `GET /cards` emits it (the fields the summary core reads)."""
-    return {"id": cid, "phase": phase, "status": status, "created_at": at, "started_at": None, "tenant": "ws",
+    return {"id": cid, "phase": phase, "status": status, "created_at": at, "started_at": None, "workstream": "ws",
             "title": f"[{phase}] {cid}", "parents": [], "pr": None, "local_target": None, "unit": None,
             "verdict": None, "block_kind": None, "block_reason": None, "last_error": None, "summary": None,
             "panel_id": None, "panel_vendor": None, **extra}
@@ -323,7 +323,7 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
     def _ws(self, cards: list[dict[str, Any]], meta: Any = None, trail: Any = (), **kw: Any) -> dict[str, Any]:
         from factonio.metrics.workstream_summary import summarize_workstream
 
-        return summarize_workstream(kw.pop("tenant", "acme-api-feature"), cards, meta,
+        return summarize_workstream(kw.pop("workstream", "acme-api-feature"), cards, meta,
                                     None if trail is None else list(trail), **kw)
 
     def test_merged_two_unit_workstream_is_completed_and_compact(self):
@@ -335,7 +335,7 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
                 "merged_prs": [{"repo": "acme/api", "number": 7}, {"number": 8}], "mechanical_verifications": [{"x": 1}],
                 "report_path": "/secret/investigation.md", "display_name": "Auth rework"}
         ws = self._ws(cards, meta, repos=["acme/api"])
-        self.assertEqual((ws["state"], ws["kind"], ws["planned_units"], ws["closed"], ws["card_count"]),
+        self.assertEqual((ws["state"], ws["mode"], ws["planned_units"], ws["closed"], ws["card_count"]),
                          ("completed", "feature", 2, True, 5))
         self.assertEqual([(u["key"], u["state"], u["badge"], u["merged"], u["is_complete"]) for u in ws["units"]],
                          [("pr:acme/api#7", "merged", "Merged", True, True), ("pr:acme/api#8", "merged", "Merged",
@@ -384,7 +384,7 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
         self.assertEqual(self._ws([_wire("g", "design", at=2)], trail=approved)["framing"]["design"], "done")
         unknown = self._ws([_wire("g", "design", at=2)], trail=None)
         self.assertEqual((unknown["human_badge"], unknown["human_turn"]), (None, False))
-        stray = self._ws([_wire("x", "verify-formal", at=1, status="running")], tenant="")
+        stray = self._ws([_wire("x", "verify-formal", at=1, status="running")], workstream="")
         self.assertEqual((stray["has_stray_running"], stray["can_archive"], stray["state"]), (True, False, "active"))
         self.assertEqual(empty_session()["counts"]["total_cards"], 0)
 
@@ -447,10 +447,10 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
     def test_session_ordering_and_counts(self):
         from factonio.metrics.workstream_summary import clip_line, order_workstreams, served_line, session_counts
 
-        rows = [{"tenant": t, "state": s, "latest_activity_at": at, "unresolved_attention": a, "card_count": n}
+        rows = [{"workstream": t, "state": s, "latest_activity_at": at, "unresolved_attention": a, "card_count": n}
                 for t, s, at, a, n in (("b", "completed", 9.0, 0, 2), ("c", "active", 1.0, 0, 3),
                                        ("a", "active", 1.0, 0, 1), ("d", "attention", 0.0, 2, 4))]
-        self.assertEqual([w["tenant"] for w in order_workstreams(rows)], ["d", "a", "c", "b"])
+        self.assertEqual([w["workstream"] for w in order_workstreams(rows)], ["d", "a", "c", "b"])
         self.assertEqual(session_counts(rows), {"all": 4, "active": 3, "attention": 1, "done": 1,
                                                 "unresolved_attention": 2, "total_cards": 10})
         self.assertEqual((served_line(" Name ", 55), served_line("a\tb", 55), served_line("x" * 56, 55)),
@@ -462,19 +462,19 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
 def _seed_session(db_path: Path) -> None:
     now = time.time() - 1_000.0
     with contextlib.closing(_init_kanban_db(db_path)) as conn:
-        _insert_card(conn, task_id="t_a1", title="[build] A", tenant="acme-api-alpha", session_id="sess_1",
+        _insert_card(conn, task_id="t_a1", title="[build] A", workstream="acme-api-alpha", session_id="sess_1",
                      skill="factonio:build", created_at=now, status="blocked", body="- Unit: `a`\n")
         conn.execute("UPDATE tasks SET block_kind = 'needs_input', result = 'Pick a DB' WHERE id = 't_a1'")
-        _insert_card(conn, task_id="t_b1", title="[build] B", tenant="acme-api-beta", session_id="sess_1",
+        _insert_card(conn, task_id="t_b1", title="[build] B", workstream="acme-api-beta", session_id="sess_1",
                      skill="factonio:build", created_at=now + 5, status="running")
-        _insert_card(conn, task_id="t_loose", title="[build] loose", tenant="", session_id="sess_1",
+        _insert_card(conn, task_id="t_loose", title="[build] loose", workstream="", session_id="sess_1",
                      skill="factonio:build", created_at=now + 6)
-        _insert_card(conn, task_id="t_arch", title="[build] archived", tenant="acme-api-gone", session_id="sess_1",
+        _insert_card(conn, task_id="t_arch", title="[build] archived", workstream="acme-api-gone", session_id="sess_1",
                      skill="factonio:build", created_at=now + 7, status="archived")
-        _insert_card(conn, task_id="t_other", title="[build] other", tenant="acme-api-other", session_id="sess_2",
+        _insert_card(conn, task_id="t_other", title="[build] other", workstream="acme-api-other", session_id="sess_2",
                      skill="factonio:build", created_at=now + 8)
         conn.execute("UPDATE tasks SET assignee = 'someone' WHERE id = 't_other'")
-        _insert_card(conn, task_id="t_sub", title="[build] sub", tenant="acme-api-sub", session_id="",
+        _insert_card(conn, task_id="t_sub", title="[build] sub", workstream="acme-api-sub", session_id="",
                      skill="factonio:build", created_at=now + 9)
         conn.execute("INSERT INTO kanban_notify_subs (task_id, platform, chat_id) VALUES ('t_sub', 'local', 'sess_1')")
         conn.commit()
@@ -495,13 +495,13 @@ class TestWorkstreamsApi(unittest.TestCase):
             with mock.patch.object(metrics, "_open_ro", wraps=metrics.open_kanban_ro) as opener:
                 body = client.get("/api/plugins/factonio/workstreams?session_id=%20sess_1%20").json()
                 self.assertEqual(opener.call_count, 1)
-                for path in ("/cards?session_id=sess_1", "/cards?tenant=acme-api-beta&session_id=sess_1",
-                             "/cards?tenant=acme-api-beta", "/cards"):
+                for path in ("/cards?session_id=sess_1", "/cards?workstream=acme-api-beta&session_id=sess_1",
+                             "/cards?workstream=acme-api-beta", "/cards"):
                     opener.reset_mock()
                     self.assertEqual(client.get(f"/api/plugins/factonio{path}").status_code, 200)
                     self.assertEqual(opener.call_count, 1, path)
             self.assertEqual(body["session_id"], "sess_1")
-            self.assertEqual([w["tenant"] for w in body["workstreams"]],
+            self.assertEqual([w["workstream"] for w in body["workstreams"]],
                              ["acme-api-alpha", "acme-api-sub", "", "acme-api-beta"])
             alpha = body["workstreams"][0]
             self.assertEqual((alpha["state"], alpha["human_badge"], alpha["human_turn"], alpha["attention_subtitle"]),
@@ -513,24 +513,24 @@ class TestWorkstreamsApi(unittest.TestCase):
             self.assertNotIn("mechanical_verifications", json.dumps(body))
             loose = client.get("/api/plugins/factonio/cards?ungrouped=true&session_id=sess_1").json()
             self.assertEqual([c["id"] for c in loose["cards"]], ["t_loose"])
-            for path in ("/cards?ungrouped=true", "/cards?ungrouped=true&tenant=acme-api-beta&session_id=sess_1"):
+            for path in ("/cards?ungrouped=true", "/cards?ungrouped=true&workstream=acme-api-beta&session_id=sess_1"):
                 self.assertEqual(client.get(f"/api/plugins/factonio{path}").json()["cards"], [], path)
             limited = client.get("/api/plugins/factonio/cards?session_id=sess_1&limit=1").json()
             self.assertEqual(len(limited["cards"]), 1)
             self.assertEqual(set(limited["workstreams"]), {"acme-api-alpha", "acme-api-beta", "acme-api-sub"})
             self.assertEqual(client.get("/api/plugins/factonio/cards?limit=2001").status_code, 422)
 
-    def test_ascii_whitespace_tenants_are_ungrouped_on_both_routes(self):
+    def test_ascii_whitespace_workstreams_are_ungrouped_on_both_routes(self):
         with isolated_hermes_home() as home:
             _seed_session(home / "kanban.db")
             with contextlib.closing(sqlite3.connect(home / "kanban.db")) as conn:
                 for i, blank in enumerate(("\t", " \r\n", "\x0b\x0c")):
-                    _insert_card(conn, task_id=f"t_ws{i}", title="[build] ws", tenant=blank, session_id="sess_1",
+                    _insert_card(conn, task_id=f"t_ws{i}", title="[build] ws", workstream=blank, session_id="sess_1",
                                  skill="factonio:build", created_at=time.time() - 500 + i)
                 conn.commit()
             client = _api_client()
             body = client.get("/api/plugins/factonio/workstreams?session_id=sess_1").json()
-            loose = [w for w in body["workstreams"] if w["tenant"] == ""]
+            loose = [w for w in body["workstreams"] if w["workstream"] == ""]
             self.assertEqual([w["card_count"] for w in loose], [4])
             self.assertEqual(len(body["workstreams"]), 4)
             cards = client.get("/api/plugins/factonio/cards?ungrouped=true&session_id=sess_1").json()["cards"]
@@ -548,12 +548,15 @@ class TestWorkstreamsApi(unittest.TestCase):
                 self.assertEqual((resp.status_code, resp.json()), (200, self.EMPTY), query)
             self.assertEqual(client.get("/api/plugins/factonio/workstreams?session_id=sess_1").json()["workstreams"], [])
             self.assertFalse(db.exists(), "a missing kanban.db is never created")
+            retired = client.get("/api/plugins/factonio/workstreams?session_id=sess_1&tenant=acme-api-beta")
+            self.assertEqual(retired.status_code, 422)
+            self.assertIn("pass 'workstream'", retired.text)
             _seed_session(db)
             db.chmod(0o000)
             try:
                 resp = client.get("/api/plugins/factonio/workstreams?session_id=sess_1")
                 self.assertEqual((resp.status_code, resp.json()), (200, {**self.EMPTY, "session_id": "sess_1"}))
-                for path in ("/cards?session_id=sess_1", "/cards?tenant=acme-api-beta"):
+                for path in ("/cards?session_id=sess_1", "/cards?workstream=acme-api-beta"):
                     resp = client.get(f"/api/plugins/factonio{path}")
                     self.assertEqual((resp.status_code, resp.json().get("cards")), (200, []), path)
             finally:
@@ -573,17 +576,17 @@ class TestWorkstreamsApi(unittest.TestCase):
                 db.rmdir() if shape == "dir" else db.unlink()
 
 
-def _seed_governed(db_path: Path, tenant: str) -> None:
+def _seed_governed(db_path: Path, workstream: str) -> None:
     """One PR unit verified by a two-lane panel `vp_abc`, plus a done shared design card `t_g`."""
     now = time.time() - 1_000.0
     pr = {"repo": "omnim-ai/factonio", "pr_number": 7}
     with contextlib.closing(_init_kanban_db(db_path)) as conn:
-        _insert_card(conn, task_id="t_g", title="[design] D", tenant=tenant, session_id="s_gov",
+        _insert_card(conn, task_id="t_g", title="[design] D", workstream=workstream, session_id="s_gov",
                      skill="factonio:design", created_at=now - 10)
-        _insert_card(conn, task_id="t_b", title="[build] U", tenant=tenant, session_id="s_gov",
+        _insert_card(conn, task_id="t_b", title="[build] U", workstream=workstream, session_id="s_gov",
                      skill="factonio:build", created_at=now, body="- Unit: `u1`\n", run_meta=pr, parents=("t_g",))
         for i, vendor in enumerate(("openai", "anthropic")):
-            _insert_card(conn, task_id=f"t_v{i}", title="[verify:code] omnim-ai/factonio#7", tenant=tenant,
+            _insert_card(conn, task_id=f"t_v{i}", title="[verify:code] omnim-ai/factonio#7", workstream=workstream,
                          session_id="s_gov", skill="factonio:verify-code", created_at=now + 2 + i,
                          body=f"- Unit: `u1`\n- Verification panel: `vp_abc` (rigor=`high`, vendor=`{vendor}`, "
                               "model=`m`)\n", run_meta={**pr, "verdict": "pass"}, parents=("t_b",))
@@ -597,14 +600,14 @@ class TestGoverningTrailRowsSurviveUnrelatedActivity(unittest.TestCase):
 
     def _summary(self, client: TestClient) -> dict[str, Any]:
         body = client.get("/api/plugins/factonio/workstreams?session_id=s_gov").json()
-        self.assertEqual([w["tenant"] for w in body["workstreams"]], [self.T])
+        self.assertEqual([w["workstream"] for w in body["workstreams"]], [self.T])
         return body["workstreams"][0]
 
     def _noise(self, count: int = 205) -> None:
         from factonio import trail
 
         for _ in range(count):
-            trail.log_decision("pr_gate", tenant=self.T, phase="verify", actor="orchestrator", why="poll",
+            trail.log_decision("pr_gate", workstream=self.T, phase="verify", actor="orchestrator", why="poll",
                                evidence={"repo": "omnim-ai/factonio", "pr_number": 7}, result="pending")
 
     def test_panel_consensus_pass_survives_205_unrelated_rows_until_superseded(self):
@@ -612,7 +615,7 @@ class TestGoverningTrailRowsSurviveUnrelatedActivity(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             _seed_governed(home / "kanban.db", self.T)
-            consensus = trail.log_decision("verify_panel_consensus", tenant=self.T, phase="verify",
+            consensus = trail.log_decision("verify_panel_consensus", workstream=self.T, phase="verify",
                                            actor="orchestrator", why="ok", result="pass",
                                            evidence={"panel_id": "vp_abc", "lanes": ["t_v0", "t_v1"]})
             client = _api_client()
@@ -622,7 +625,7 @@ class TestGoverningTrailRowsSurviveUnrelatedActivity(unittest.TestCase):
             self._noise()
             ws = self._summary(client)
             self.assertEqual((ws["state"], [(u["badge"], u["is_complete"]) for u in ws["units"]]), expected)
-            trail.log_decision("note", tenant=self.T, phase="verify", actor="human", why="reopen",
+            trail.log_decision("note", workstream=self.T, phase="verify", actor="human", why="reopen",
                                supersedes_id=consensus["id"])
             ws = self._summary(client)
             self.assertEqual((ws["state"], [(u["badge"], u["is_complete"]) for u in ws["units"]]),
@@ -638,12 +641,12 @@ class TestGoverningTrailRowsSurviveUnrelatedActivity(unittest.TestCase):
                 conn.commit()
             client = _api_client()
             self.assertEqual(self._summary(client)["framing"]["design"], "awaiting")
-            approval = trail.log_decision("design_approved", tenant=self.T, phase="design", card_id="t_g",
+            approval = trail.log_decision("design_approved", workstream=self.T, phase="design", card_id="t_g",
                                           actor="human", why="ship it")
             self._noise()
             ws = self._summary(client)
             self.assertEqual((ws["framing"]["design"], ws["human_badge"], ws["human_turn"]), ("done", None, False))
-            trail.log_decision("note", tenant=self.T, phase="design", actor="human", why="redo",
+            trail.log_decision("note", workstream=self.T, phase="design", actor="human", why="redo",
                                supersedes_id=approval["id"])
             ws = self._summary(client)
             self.assertEqual((ws["framing"]["design"], ws["human_badge"], ws["human_turn"]),
@@ -656,13 +659,13 @@ class TestGoverningTrailRowsSurviveUnrelatedActivity(unittest.TestCase):
             db = home / "trail.db"
             self.assertEqual(trail.governing_decisions_from_trail([self.T, "", 3], db_path=db), {self.T: []})
             self.assertFalse(db.exists(), "a missing trail.db is never created")
-            trail.log_decision("Design_Approved", tenant=self.T, phase="design", card_id="t_g", db_path=db)
-            trail.log_decision("spawn_verify", tenant="other", phase="verify", db_path=db)
+            trail.log_decision("Design_Approved", workstream=self.T, phase="design", card_id="t_g", db_path=db)
+            trail.log_decision("spawn_verify", workstream="other", phase="verify", db_path=db)
             rows = trail.governing_decisions_from_trail([self.T, "other"], db_path=db)
             self.assertEqual({t: [r["decision"] for r in v or ()] for t, v in rows.items()},
                              {self.T: ["Design_Approved"], "other": ["spawn_verify"]})
-            trail.log_decision("verify_panel_consensus", tenant="other", phase="verify", db_path=db)
-            # Chunked: more tenants than SQLite's bound-variable limit, newest first within each tenant.
+            trail.log_decision("verify_panel_consensus", workstream="other", phase="verify", db_path=db)
+            # Chunked: more workstreams than SQLite's bound-variable limit, newest first within each workstream.
             with contextlib.closing(sqlite3.connect(":memory:")) as probe:
                 many = [f"t{i:06d}" for i in range(probe.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) + 1)]
             rows = trail.governing_decisions_from_trail([*many, self.T, "other"], db_path=db)

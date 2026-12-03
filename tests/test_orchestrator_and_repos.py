@@ -81,13 +81,13 @@ class TestOrchestratorAndRepos(unittest.TestCase):
                 session_id="sess_abc",
             )
             self.assertEqual(started["phase"], "define")
-            self.assertEqual(started["tenant"], "acme-sample-i42")
+            self.assertEqual(started["workstream"], "acme-sample-i42")
             self.assertTrue(Path(started["holdout_dir"]).is_dir())
 
             # 2. Spawn implementation unit -> never references holdout
             impl = spawn_build_card(
                 "acme/sample",
-                started["tenant"],
+                started["workstream"],
                 "Implement token bucket middleware",
                 "Add per-key token bucket in src/ratelimit.py",
                 parents=[started["task_id"]],
@@ -97,7 +97,7 @@ class TestOrchestratorAndRepos(unittest.TestCase):
             # 3. Spawn parallel isolated verification pair
             ver = spawn_verification_pair(
                 "acme/sample",
-                started["tenant"],
+                started["workstream"],
                 pr_number=7,
                 impl_card_id=impl["task_id"],
                 head_sha="deadbeef" * 5,
@@ -175,10 +175,10 @@ class TestOrchestratorAndRepos(unittest.TestCase):
                 issue_number=9,
                 session_id="sess_ui",
             )
-            tenant = started["tenant"]
+            workstream = started["workstream"]
 
             # 1. design_provider=off skips cleanly
-            skipped = spawn_design_card("acme/uiapp", tenant, provider="off", session_id="sess_ui")
+            skipped = spawn_design_card("acme/uiapp", workstream, provider="off", session_id="sess_ui")
             self.assertFalse(skipped["ok"])
             self.assertTrue(skipped["skipped"])
 
@@ -190,7 +190,7 @@ class TestOrchestratorAndRepos(unittest.TestCase):
 
             with mock.patch("shutil.which", side_effect=which_claude(None)):
                 with self.assertRaises(ValueError) as ctx:
-                    spawn_design_card("acme/uiapp", tenant, provider="claude-design", session_id="sess_ui")
+                    spawn_design_card("acme/uiapp", workstream, provider="claude-design", session_id="sess_ui")
             self.assertIn("`claude` CLI on PATH", str(ctx.exception))
             self.assertNotIn("credentials", str(ctx.exception))
 
@@ -198,7 +198,7 @@ class TestOrchestratorAndRepos(unittest.TestCase):
             with mock.patch("factonio.config.detect_claude_design_support") as probe:
                 auto_res = spawn_design_card(
                     "acme/uiapp",
-                    tenant,
+                    workstream,
                     title="Dashboard redesign",
                     brief="Clean card density and dark theme parity.",
                     provider="auto",
@@ -214,7 +214,7 @@ class TestOrchestratorAndRepos(unittest.TestCase):
             with mock.patch("shutil.which", side_effect=which_claude("/usr/local/bin/claude")):
                 cd_res = spawn_design_card(
                     "acme/uiapp",
-                    tenant,
+                    workstream,
                     title="Claude Design pass",
                     provider="claude-design",
                     session_id="sess_ui",
@@ -223,12 +223,12 @@ class TestOrchestratorAndRepos(unittest.TestCase):
             self.assertEqual(cd_res["design_provider"]["effective"], "claude-design")
 
             # 5. Once design/ has artifacts, Implement and Verification cards auto-link it without leaking holdout/
-            ddir = design_dir_path(tenant)
+            ddir = design_dir_path(workstream)
             (ddir / "DESIGN.md").write_text("# Approved Design\n", encoding="utf-8")
 
             impl = spawn_build_card(
                 "acme/uiapp",
-                tenant,
+                workstream,
                 "Implement refreshed dashboard",
                 "Apply approved design tokens.",
                 parents=[cd_res["task_id"]],
@@ -236,7 +236,7 @@ class TestOrchestratorAndRepos(unittest.TestCase):
             )
             ver = spawn_verification_pair(
                 "acme/uiapp",
-                tenant,
+                workstream,
                 pr_number=3,
                 impl_card_id=impl["task_id"],
                 session_id="sess_ui",
@@ -360,7 +360,7 @@ class TestAcceptanceIsolation(unittest.TestCase):
             for kind in ("feature", "bug", "refactor", "perf"):
                 with self.subTest(kind=kind):
                     res = start_workstream("acme/acc", f"Work {kind}", mode=kind, session_id="s")
-                    self.assertEqual(res["acceptance_path"], str(acceptance_file_path(res["tenant"])))
+                    self.assertEqual(res["acceptance_path"], str(acceptance_file_path(res["workstream"])))
                     with connect_closing() as conn:
                         body = kb.get_task(conn, res["task_id"]).body or ""
                     self.assertIn(f"- Acceptance Contract output path: `{res['acceptance_path']}`", body)
@@ -384,8 +384,8 @@ class TestAcceptanceIsolation(unittest.TestCase):
             subprocess.run(["git", "-C", str(repo), "branch", "feat/x"], check=True)
             sha = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"], capture_output=True, text=True,
                                  check=True).stdout.strip()
-            tenant = "acme-acc-i3"
-            acceptance = acceptance_file_path(tenant)
+            workstream = "acme-acc-i3"
+            acceptance = acceptance_file_path(workstream)
             acceptance.write_text("## Goals and acceptance criteria\n- works\n", encoding="utf-8")
             panel = ["openai/gpt-5", "anthropic/claude-sonnet-4"]
             targets = {
@@ -396,7 +396,7 @@ class TestAcceptanceIsolation(unittest.TestCase):
             }
             for label, kwargs in targets.items():
                 with self.subTest(target=label):
-                    ver = spawn_verification_pair("acme/acc", tenant, session_id="s", **kwargs)
+                    ver = spawn_verification_pair("acme/acc", workstream, session_id="s", **kwargs)
                     self.assertEqual(ver["acceptance_path"], str(acceptance))
                     diffs, bbs = self._bodies(ver)
                     self.assertGreaterEqual(len(bbs), 1 if "panel" not in label else 2)
@@ -404,7 +404,7 @@ class TestAcceptanceIsolation(unittest.TestCase):
                         self.assertIn(f"- Acceptance Contract: `{acceptance}` {self._BB_ACCEPTANCE_NOTE}", bb)
                         self.assertNotIn("spec.md", bb)
                     for diff in diffs:
-                        self.assertIn(str(spec_file_path(tenant)), diff)
+                        self.assertIn(str(spec_file_path(workstream)), diff)
                         self.assertNotIn("acceptance.md", diff)
 
     def test_blackbox_falls_back_to_spec_md_byte_identically(self):
@@ -412,11 +412,11 @@ class TestAcceptanceIsolation(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             self._repo(home)
-            tenant = "acme-acc-i4"
-            path = acceptance_file_path(tenant)
+            workstream = "acme-acc-i4"
+            path = acceptance_file_path(workstream)
             real = home / "real-acceptance.md"
             real.write_text("## Goals\n- real\n", encoding="utf-8")
-            baseline = spawn_verification_pair("acme/acc", tenant, pr_number=1, session_id="s")
+            baseline = spawn_verification_pair("acme/acc", workstream, pr_number=1, session_id="s")
             self.assertNotIn("acceptance_path", baseline)
             base_bb = self._bodies(baseline)[1][0]
             cases = {
@@ -430,11 +430,11 @@ class TestAcceptanceIsolation(unittest.TestCase):
                 with self.subTest(case=label):
                     make()
                     try:
-                        ver = spawn_verification_pair("acme/acc", tenant, pr_number=1, session_id="s")
+                        ver = spawn_verification_pair("acme/acc", workstream, pr_number=1, session_id="s")
                         self.assertNotIn("acceptance_path", ver)
                         self.assertEqual(set(ver), set(baseline))
                         bb = self._bodies(ver)[1][0]
-                        self.assertIn(f"- Acceptance Contract: `{spec_file_path(tenant)}` {self._BB_SPEC_NOTE}", bb)
+                        self.assertIn(f"- Acceptance Contract: `{spec_file_path(workstream)}` {self._BB_SPEC_NOTE}", bb)
                         self.assertNotIn("acceptance.md", bb)
                         self.assertEqual(bb, base_bb)
                     finally:
@@ -446,7 +446,7 @@ class TestAcceptanceIsolation(unittest.TestCase):
                 path.write_text("## Goals\n", encoding="utf-8")
                 path.chmod(0)
                 try:
-                    ver = spawn_verification_pair("acme/acc", tenant, pr_number=1, session_id="s")
+                    ver = spawn_verification_pair("acme/acc", workstream, pr_number=1, session_id="s")
                     self.assertNotIn("acceptance_path", ver)
                 finally:
                     path.chmod(0o600)
@@ -455,20 +455,20 @@ class TestAcceptanceIsolation(unittest.TestCase):
         from factonio.orchestrator import _has_acceptance_file, acceptance_file_path, run_data_dir
 
         with isolated_hermes_home() as home:
-            tenant = "acme-acc-i6"
-            self.assertIsNone(_has_acceptance_file(tenant))
-            run_dir = run_data_dir(tenant)
+            workstream = "acme-acc-i6"
+            self.assertIsNone(_has_acceptance_file(workstream))
+            run_dir = run_data_dir(workstream)
             real = home / "elsewhere"
             real.mkdir()
             (real / "acceptance.md").write_text("## Goals\n- leaked\n", encoding="utf-8")
             run_dir.rmdir()
             run_dir.symlink_to(real, target_is_directory=True)
-            self.assertTrue(acceptance_file_path(tenant).is_file())
-            self.assertIsNone(_has_acceptance_file(tenant))
+            self.assertTrue(acceptance_file_path(workstream).is_file())
+            self.assertIsNone(_has_acceptance_file(workstream))
             for bad in (Path("/tmp/acc\x00eptance.md"), Path("/tmp/\ud800/acceptance.md")):
                 with self.subTest(path=ascii(str(bad))), \
                         mock.patch("factonio.orchestrator.acceptance_file_path", return_value=bad):
-                    self.assertIsNone(_has_acceptance_file(tenant))
+                    self.assertIsNone(_has_acceptance_file(workstream))
 
     def test_implementation_cards_keep_spec_md_when_acceptance_exists(self):
         from hermes_cli import kanban_db as kb
@@ -477,12 +477,12 @@ class TestAcceptanceIsolation(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             self._repo(home)
-            tenant = "acme-acc-i5"
-            acceptance_file_path(tenant).write_text("## Goals\n- x\n", encoding="utf-8")
-            impl = spawn_build_card("acme/acc", tenant, "Unit", "Body", session_id="s")
+            workstream = "acme-acc-i5"
+            acceptance_file_path(workstream).write_text("## Goals\n- x\n", encoding="utf-8")
+            impl = spawn_build_card("acme/acc", workstream, "Unit", "Body", session_id="s")
             with connect_closing() as conn:
                 body = kb.get_task(conn, impl["task_id"]).body or ""
-            self.assertIn(f"- Specification: `{spec_file_path(tenant)}`", body)
+            self.assertIn(f"- Specification: `{spec_file_path(workstream)}`", body)
             self.assertNotIn("acceptance.md", body)
 
 

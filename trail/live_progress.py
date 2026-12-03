@@ -1,7 +1,7 @@
 """Live Mechanical Verification progress: one atomic JSON snapshot per running target, outside every git checkout.
 
 `<root HERMES_HOME>/plugin-data/factonio/live-checks/<sha256>.json`, keyed by the canonical
-``(tenant, repo_slug, target_mode, pr_number | branch)`` so same-number PRs or same-name branches in distinct
+``(workstream, repo_slug, target_mode, pr_number | branch)`` so same-number PRs or same-name branches in distinct
 repositories or Workstreams never share a file. The writer (`LiveCheckTracker`, driven by
 `orchestrator.run_mechanical_verify`) replaces the file atomically (temp file + `os.replace`) and removes it in a
 ``finally``; `read_live_check_progress` is strictly read-only (never ``mkdir``) and fails closed on a missing
@@ -68,9 +68,9 @@ def canonical_repo_key(raw: Any) -> str:
     return SLUG_RE.sub("-", str(raw or "").strip().lower()).strip("-")[:64]
 
 
-def live_check_key(tenant: str, repo_slug: str, target_mode: str, target: Any) -> str:
-    """SHA-256 file key of one canonical ``(tenant, repo_slug, target_mode, pr_number | branch)`` target."""
-    canonical = json.dumps([tenant, canonical_repo_key(repo_slug), target_mode, target], ensure_ascii=True)
+def live_check_key(workstream: str, repo_slug: str, target_mode: str, target: Any) -> str:
+    """SHA-256 file key of one canonical ``(workstream, repo_slug, target_mode, pr_number | branch)`` target."""
+    canonical = json.dumps([workstream, canonical_repo_key(repo_slug), target_mode, target], ensure_ascii=True)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -155,11 +155,12 @@ def _norm_identity(raw: Mapping[str, Any]) -> Optional[dict[str, Any]]:
     pid, head = raw.get("writer_pid"), raw.get("head_sha")
     if type(pid) is not int or pid < 1 or not (head is None or is_full_sha(head)):
         return None
-    if not (_clean_str(raw.get("tenant")) and _clean_str(raw.get("repo")) and canonical_repo_key(raw.get("repo_slug"))):
+    workstream = canonical_or_legacy(raw, "workstream", "tenant")  # pre-rename live snapshots still read
+    if not (_clean_str(workstream) and _clean_str(raw.get("repo")) and canonical_repo_key(raw.get("repo_slug"))):
         return None
     if parse_iso_utc(raw.get("started_at")) is None or parse_iso_utc(raw.get("updated_at")) is None:
         return None
-    return {"writer_pid": pid, "tenant": raw["tenant"], "repo": raw["repo"],
+    return {"writer_pid": pid, "workstream": workstream, "repo": raw["repo"],
             "repo_slug": canonical_repo_key(raw["repo_slug"]), "head_sha": head.lower() if head else None,
             "started_at": raw["started_at"], "updated_at": raw["updated_at"]}
 
@@ -209,7 +210,7 @@ def snapshot_target(snapshot: Mapping[str, Any]) -> Any:
 
 
 def snapshot_key(snapshot: Mapping[str, Any]) -> str:
-    return live_check_key(snapshot["tenant"], snapshot["repo_slug"], snapshot["target_mode"], snapshot_target(snapshot))
+    return live_check_key(snapshot["workstream"], snapshot["repo_slug"], snapshot["target_mode"], snapshot_target(snapshot))
 
 
 def max_stale_s(snapshot: Mapping[str, Any]) -> int:
@@ -298,12 +299,12 @@ def set_check_group(snapshot: Mapping[str, Any], name: str, state: str, now_iso:
     return {**snapshot, "updated_at": now_iso, "check_groups": {**snapshot["check_groups"], name: check_group}}
 
 
-def new_live_snapshot(*, tenant: str, repo: str, repo_slug: str, target_mode: str, pr_number: Optional[int],
+def new_live_snapshot(*, workstream: str, repo: str, repo_slug: str, target_mode: str, pr_number: Optional[int],
                       branch: Optional[str], base_branch: Optional[str], head_sha: Optional[str],
                       ci_policy: Optional[str], ci_required: bool, writer_pid: int, now_iso: str) -> dict[str, Any]:
     """A fresh snapshot: every check_group ``queued``, no hooks yet."""
     return {
-        "schema_version": LIVE_SNAPSHOT_SCHEMA_VERSION, "writer_pid": writer_pid, "tenant": tenant, "repo": repo,
+        "schema_version": LIVE_SNAPSHOT_SCHEMA_VERSION, "writer_pid": writer_pid, "workstream": workstream, "repo": repo,
         "repo_slug": canonical_repo_key(repo_slug), "target_mode": target_mode,
         "pr_number": pr_number if target_mode == "pr" else None, "branch": branch, "base_branch": base_branch,
         "head_sha": head_sha, "started_at": now_iso, "updated_at": now_iso, "ci_policy": ci_policy,
@@ -466,14 +467,14 @@ def clear_live_check_progress(snapshot: Mapping[str, Any]) -> bool:
     return True
 
 
-def read_live_check_progress(tenants: Iterable[Any], *, now: Optional[datetime] = None,
+def read_live_check_progress(workstreams: Iterable[Any], *, now: Optional[datetime] = None,
                              pid_alive: Callable[[int], bool] = _pid_alive) -> dict[str, list[dict[str, Any]]]:
-    """``{tenant: [live mechanical_verifications entry, ...]}`` of every active, non-stale live snapshot.
+    """``{workstream: [live mechanical_verifications entry, ...]}`` of every active, non-stale live snapshot.
 
     Strictly read-only: never creates the live directory. Symlinked directories or files, malformed or barrier-tainted
     JSON, a file whose name is not its own canonical key, a dead writer PID and a stale ``updated_at`` are all
     skipped (fail closed). Entries are `scrub_public`-cleaned."""
-    wanted = [str(t) for t in tenants if isinstance(t, str) and t.strip() and not contains_holdout_reference(t)]
+    wanted = [str(t) for t in workstreams if isinstance(t, str) and t.strip() and not contains_holdout_reference(t)]
     out: dict[str, list[dict[str, Any]]] = {t: [] for t in wanted}
     directory = live_checks_dir()
     if not wanted or not _real_dir(directory):
@@ -485,13 +486,13 @@ def read_live_check_progress(tenants: Iterable[Any], *, now: Optional[datetime] 
         return out
     for name in names:
         snap = _load_snapshot_file(directory / name)
-        if snap is None or snap["tenant"] not in out:
+        if snap is None or snap["workstream"] not in out:
             continue
         if is_stale_snapshot(snap, moment, writer_alive=pid_alive(snap["writer_pid"])):
             continue
         entry = scrub_public(live_gate_entry(snap))
         if not contains_holdout_reference(json.dumps(entry, sort_keys=True, ensure_ascii=False)):
-            out[snap["tenant"]].append(entry)
+            out[snap["workstream"]].append(entry)
     return out
 
 
