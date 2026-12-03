@@ -32,6 +32,40 @@ from tests.test_verify_panel import TWO_VENDORS, _cli, _complete, _register
 from tests.test_watchdog_metrics_api import _api, _pr_meta, _seed_kanban_db, _seed_unit_cards
 
 _V1_META = "INSERT INTO schema_meta(key, value, updated_at) VALUES ('schema_version', ?, '2026-01-01T00:00:00.000000Z')"
+# Frozen historical v1 DDL (pre-v4 `tenant` column and index), never the live `trail._SCHEMA_SQL`, so the legacy
+# fixtures below really exercise the v4 `decisions.tenant -> decisions.workstream` rename.
+_V1_SCHEMA_SQL = """
+CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE decisions (
+    id TEXT PRIMARY KEY,
+    ts TEXT NOT NULL,
+    tenant TEXT NOT NULL DEFAULT '',
+    repo_slug TEXT NOT NULL DEFAULT '',
+    phase TEXT NOT NULL DEFAULT '',
+    card_id TEXT NOT NULL DEFAULT '',
+    actor TEXT NOT NULL DEFAULT 'orchestrator',
+    decision TEXT NOT NULL,
+    why TEXT NOT NULL DEFAULT '',
+    evidence_json TEXT NOT NULL DEFAULT '{}',
+    result TEXT NOT NULL DEFAULT '',
+    supersedes_id TEXT NULL REFERENCES decisions(id)
+);
+CREATE INDEX idx_decisions_tenant_ts ON decisions(tenant, ts);
+CREATE INDEX idx_decisions_repo_ts ON decisions(repo_slug, ts);
+CREATE INDEX idx_decisions_card ON decisions(card_id);
+CREATE INDEX idx_decisions_supersedes ON decisions(supersedes_id);
+CREATE TRIGGER trg_decisions_no_update BEFORE UPDATE ON decisions
+BEGIN SELECT RAISE(ABORT, 'decisions is append-only: UPDATE is not allowed (log a superseding row instead)'); END;
+CREATE TRIGGER trg_decisions_no_delete BEFORE DELETE ON decisions
+BEGIN SELECT RAISE(ABORT, 'decisions is append-only: DELETE is not allowed'); END;
+"""
+
+
+def _decisions_schema(db: Path) -> tuple[list[str], set[str]]:
+    with contextlib.closing(sqlite3.connect(str(db))) as conn:
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(decisions)")]
+        names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE tbl_name='decisions'")}
+    return cols, names
 
 
 # AI Verification-focused suite: the Mechanical Verification gate is stubbed to `skipped` (covered in tests/test_mechanical_verify_gate.py).
@@ -41,18 +75,16 @@ setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
 
 def _make_v1_store(db: Path, decisions: int = 0) -> list[tuple]:
     """Build a store exactly as v1 code left it (v1 DDL + `schema_version = "1"`), with decisions."""
-    from factonio import trail
-
     db.parent.mkdir(parents=True, exist_ok=True)
     with contextlib.closing(sqlite3.connect(str(db))) as conn:
         conn.execute("PRAGMA journal_mode=WAL")
-        conn.executescript(trail._SCHEMA_SQL)
+        conn.executescript(_V1_SCHEMA_SQL)
         conn.execute(_V1_META, ("1",))
         prev = None
         for i in range(decisions):
             row_id = f"d_{i:012x}"
             conn.execute(
-                "INSERT INTO decisions(id, ts, workstream, repo_slug, phase, card_id, actor, decision, why, evidence_json, "
+                "INSERT INTO decisions(id, ts, tenant, repo_slug, phase, card_id, actor, decision, why, evidence_json, "
                 "result, supersedes_id) VALUES (?, ?, ?, 'acme-api', 'verify', ?, 'orchestrator', ?, 'why', ?, 'ok', ?)",
                 (row_id, f"2026-01-01T00:00:{i % 60:02d}.{i:06d}Z", f"t{i % 3}", f"t_{i}", f"decision_{i}",
                  json.dumps({"n": i}), prev if i % 5 == 4 else None),
@@ -129,13 +161,25 @@ class TestSchemaV2Migration(unittest.TestCase):
             db = home / "legacy" / "trail.db"
             before = _make_v1_store(db, decisions=40)
             self.assertEqual(_meta(db)["schema_version"], "1")
+            cols, names = _decisions_schema(db)
+            self.assertIn("tenant", cols)
+            self.assertIn("idx_decisions_tenant_ts", names)
 
             rows = trail.query_decisions(db_path=db, limit=1000)
             self.assertEqual(len(rows), 40)
+            self.assertEqual({r["workstream"] for r in rows}, {"t0", "t1", "t2"})
             self.assertEqual(_meta(db)["schema_version"], "1", "read-only queries never migrate trail.db")
+            self.assertEqual(_decisions_schema(db), (cols, names))
             with contextlib.closing(trail._connect(db)):
                 pass
             self.assertEqual(_meta(db)["schema_version"], "4")
+            cols, names = _decisions_schema(db)
+            self.assertEqual(cols[2], "workstream")
+            self.assertNotIn("tenant", cols)
+            self.assertNotIn("idx_decisions_tenant_ts", names)
+            self.assertLessEqual({"idx_decisions_workstream_ts", "trg_decisions_no_update", "trg_decisions_no_delete"},
+                                 names)
+            self.assertEqual(len(trail.query_decisions(workstream="t1", db_path=db, limit=1000)), 13)
             with contextlib.closing(sqlite3.connect(str(db))) as conn:
                 self.assertEqual(_dump_decisions(conn), before)
                 stamp = conn.execute("SELECT updated_at FROM schema_meta WHERE key='schema_version'").fetchone()[0]
@@ -203,6 +247,7 @@ class TestSchemaV2Migration(unittest.TestCase):
                 self.assertEqual(_meta(db)["schema_version"], "4")
                 self.assertEqual(len(trail.query_metric_snapshots(db_path=db, limit=1000)), 4, db)
                 self.assertEqual(trail.summarize_trail(db_path=db)["total"], 14, db)
+                self.assertNotIn("tenant", _decisions_schema(db)[0], db)
                 with contextlib.closing(sqlite3.connect(str(db))) as conn:
                     self.assertEqual(_dump_decisions(conn)[:10], baselines[db])
 
@@ -240,6 +285,7 @@ class TestSchemaV2Migration(unittest.TestCase):
             for db in stores:
                 self.assertEqual(len(trail.query_metric_snapshots(db_path=db)), 3)
                 self.assertEqual(trail.summarize_trail(db_path=db)["total"], 6)
+                self.assertNotIn("tenant", _decisions_schema(db)[0], db)
             leaked = [w for w in caught if issubclass(w.category, ResourceWarning)]
             self.assertEqual(leaked, [], [str(w.message) for w in leaked])
 
@@ -808,11 +854,9 @@ sys.stdin.read()
 
 def _make_rollback_v1_store(db: Path) -> None:
     """A pre-WAL v1 store (rollback journal), where an EXCLUSIVE transaction also blocks readers."""
-    from factonio import trail
-
     db.parent.mkdir(parents=True, exist_ok=True)
     with contextlib.closing(sqlite3.connect(str(db))) as conn:
-        conn.executescript(trail._SCHEMA_SQL)
+        conn.executescript(_V1_SCHEMA_SQL)
         conn.execute(_V1_META, ("1",))
         conn.commit()
 
@@ -998,6 +1042,7 @@ class TestBestEffortLockBudget(unittest.TestCase):
                 self.assertIsNone(snap, db)
                 self.assertLess(elapsed, 2.0, db)
                 self.assertIsNotNone(capture_metrics_snapshot(home / "kanban.db", source="merge", trail_db=db), db)
+            self.assertEqual(_decisions_schema(rollback)[0][2], "workstream")
 
     def test_snapshot_write_runs_a_single_retry_loop(self):
         from factonio import trail
