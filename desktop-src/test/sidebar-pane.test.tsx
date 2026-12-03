@@ -478,6 +478,25 @@ describe('summary-mode pane (GET /workstreams)', () => {
     const tree = mountSummaries([legacy, both], {})
     expect(findAll(tree, n => n.type === 'section').map(h => [prop(h.node, 'data-workstream'), prop(h.node, 'data-mode') ?? null])).toEqual([[META, 'perf'], [SIDEBAR, null]])
   })
+  test('a summary row with a non-string canonical workstream is dropped, never read as its tenant', () => {
+    const row = (o: Record<string, unknown>) => ({ state: 'active', card_count: 1, units: [], framing: { define: 'done', design: null }, repo: 'owner/name', ...o })
+    const tree = mountSummaries([row({ workstream: 7, tenant: 'acme' }), row({ workstream: null, tenant: 'acme' }), row({ tenant: 'acme' })], {})
+    expect(workstreamsOf(tree)).toEqual(['acme'])
+  })
+})
+
+describe('malformed canonical workstream cards (GET /cards)', () => {
+  test('a non-string workstream reads as ungrouped without crashing; a tenant-only card still groups under its tenant', () => {
+    const repoPr = { repo: 'owner/name', number: 1, url: 'https://github.com/owner/name/pull/1' }
+    const rows = [
+      card({ id: 'c1', workstream: 7, tenant: 'acme', status: 'running', phase: 'implement', title: '[implement] a', pr: repoPr, created_at: 100 }),
+      card({ id: 'c2', tenant: 'acme', status: 'running', phase: 'implement', title: '[implement] b', pr: repoPr, created_at: 200 }),
+    ]
+    let tree: unknown = null
+    expect(() => { tree = mountCards(cardsOk(rows), { focused: 'sess_9c41e2' }).render() }).not.toThrow()
+    // c1 alone would never form an ungrouped section if it fell back to `acme`, or a `7` one if kept raw.
+    expect(workstreamsOf(tree).sort()).toEqual(['', 'acme'])
+  })
 })
 
 describe('header and All / Active filters', () => {

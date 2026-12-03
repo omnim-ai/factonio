@@ -829,10 +829,14 @@ describe('mixed-era /trail wire reads (canonical workstream / mode first, legacy
     expect(trailDecisions({ decisions: [raw({ tenant: 'old-ws' }), { ...raw({ workstream: 'new-ws' }), id: 'd2' }] }).map(d => [d.id, d.workstream, 'tenant' in d]))
       .toEqual([['d1', 'old-ws', false], ['d2', 'new-ws', false]])
   })
-  test('a present canonical workstream wins over tenant, even null or malformed (fail closed)', () => {
+  test('a present canonical workstream wins over tenant, even null or malformed (fail closed, malformed reads as null)', () => {
     expect(canonicalDecision(raw({ workstream: 'new-ws', tenant: 'old-ws' })).workstream).toBe('new-ws')
     expect(canonicalDecision(raw({ workstream: null, tenant: 'old-ws' })).workstream).toBeNull()
-    expect(canonicalDecision(raw({ workstream: 7, tenant: 'old-ws' })).workstream).toBe(7 as never)
+    for (const workstream of [7, {}, true]) {
+      expect(canonicalDecision(raw({ workstream, tenant: 'old-ws' })).workstream).toBeNull()
+      expect(canonicalDecision(raw({ workstream })).workstream).toBeNull()
+    }
+    expect(canonicalDecision(raw({ tenant: 5 })).workstream).toBeNull()
     expect(Object.keys(canonicalDecision(raw({ workstream: undefined, tenant: 'old-ws' })))).not.toContain('tenant')
   })
   test('summary by_workstream first, historical by_tenant only when absent, anything else none', () => {

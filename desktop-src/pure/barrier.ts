@@ -30,10 +30,19 @@ export function withCanonicalKey<T>(r: Readonly<Record<string, T>>, key: string,
   return out
 }
 
-/** A wire row reading `workstream` across eras: the same object unless it carries the historical `tenant`, which
- *  `withCanonicalKey` folds in (a present canonical `workstream` wins, even null or malformed: fail closed). */
-export const canonicalWorkstreamRow = <T>(r: T): T =>
-  (isPlainRecord(r) && Object.hasOwn(r, 'tenant') ? (withCanonicalKey(r, 'workstream', 'tenant') as T) : r)
+/** A row `canonicalWorkstreamRow` rewrites: it carries the historical `tenant` or a non-string own `workstream`. */
+export const needsCanonicalWorkstream = (r: unknown): r is Record<string, unknown> =>
+  isPlainRecord(r) && (Object.hasOwn(r, 'tenant') || (Object.hasOwn(r, 'workstream') && typeof r['workstream'] !== 'string'))
+
+/** A wire row reading `workstream` across eras: the same object unless `needsCanonicalWorkstream`; then
+ *  `withCanonicalKey` folds `tenant` in (a present canonical `workstream` wins, even null or malformed: fail
+ *  closed) and any non-string result reads as `null` (ungrouped), so string-only grouping never sees it. */
+export function canonicalWorkstreamRow<T>(r: T): T {
+  if (!needsCanonicalWorkstream(r)) return r
+  const out = withCanonicalKey(r, 'workstream', 'tenant')
+  if (typeof out['workstream'] !== 'string') out['workstream'] = null
+  return out as T
+}
 
 /** `Array.isArray(v) ? v : []`. */
 export const arrayOr = (v: unknown): readonly unknown[] => (Array.isArray(v) ? v : [])

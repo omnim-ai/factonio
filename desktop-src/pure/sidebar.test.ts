@@ -922,4 +922,17 @@ describe('canonicalSidebarPayload (mixed-era GET /cards and GET /workstreams rea
     const out = canonicalSidebarPayload({ cards: [{ id: 'a', workstream: null, tenant: 'ws-a' }, { id: 'b', workstream: 'ws-b', tenant: 'ws-x' }, null, 'x'] })
     expect(out.cards as unknown).toEqual([{ id: 'a', workstream: null }, { id: 'b', workstream: 'ws-b' }, null, 'x'])
   })
+  test('a non-string canonical workstream reads as ungrouped (cards) or is dropped (summaries), never as tenant', () => {
+    const bad = [7, {}, true, null, ['ws-a']]
+    for (const workstream of bad) {
+      const out = canonicalSidebarPayload({ cards: [{ id: 'c1', workstream, tenant: 'acme', status: 'running' }, { id: 'c2', tenant: 'acme', status: 'running' }] })
+      expect(out.cards as unknown).toEqual([{ id: 'c1', workstream: null, status: 'running' }, { id: 'c2', workstream: 'acme', status: 'running' }])
+      const bare = canonicalSidebarPayload({ cards: [{ id: 'c1', workstream }] })
+      expect(bare.cards as unknown).toEqual([{ id: 'c1', workstream: null }])
+      const sum = canonicalSidebarPayload({ workstreams: [{ workstream, tenant: 'acme' }, { workstream }, { tenant: 'acme', state: 'active' }, { workstream: 'ws-b' }, 'x'] })
+      expect(sum.workstreams as unknown).toEqual([{ workstream: 'acme', state: 'active' }, { workstream: 'ws-b' }, 'x'])
+    }
+    expect(canonicalSidebarPayload({ cards: [{ id: 'c', tenant: 5 }] }).cards as unknown).toEqual([{ id: 'c', workstream: null }])
+    expect(canonicalSidebarPayload({ workstreams: [{ tenant: 5 }, { state: 'x' }] }).workstreams as unknown).toEqual([{ state: 'x' }])
+  })
 })

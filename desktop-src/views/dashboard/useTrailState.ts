@@ -41,8 +41,16 @@ export function useTrailState(routeWorkstream: string | null) {
   const qTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const jumpSeq = useRef(0)
 
+  const prevRouteWorkstreamRef = useRef(routeWorkstream)
+
   useEffect(() => {
-    if (!routeWorkstream) return
+    const prev = prevRouteWorkstreamRef.current
+    prevRouteWorkstreamRef.current = routeWorkstream
+    if (!routeWorkstream) {
+      // Leaving a scoped route (scoped -> unscoped) drops its scope; an unscoped mount keeps manual filters.
+      if (prev) { setWorkstream(''); setScoped(null) }
+      return
+    }
     setWorkstream(routeWorkstream)
     setScoped(routeWorkstream)
     setRepo('')

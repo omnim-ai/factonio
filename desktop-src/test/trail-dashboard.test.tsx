@@ -1155,4 +1155,21 @@ describe('Decision Trail deep link', () => {
     expect(m.rests.map(r => r.path)).toEqual(['/trail?workstream=acme-api-i42&limit=200', '/trail/audit?workstream=acme-api-i42'])
     expect([bar(tree).selects['workstream']?.value, rowIds(tree)]).toEqual(['acme-api-i42', ['d_11aa82b90c3e']])
   })
+  test('leaving a scoped route (blank ?workstream= beside ?tenant=, or none) drops the old scope; an unscoped mount keeps manual filters', () => {
+    setTrail(opts => ok(isAudit(opts.queryKey) ? AUDIT_CLEAN : TRAIL_DATA))
+    const ALPHA = encodeURIComponent(ACME_T)
+    for (const next of [`#/factonio?tab=decisions&workstream=&tenant=${W2}`, DECISIONS_HASH]) {
+      const m = mountDash(`#/factonio?tab=decisions&workstream=${ALPHA}&tenant=${W2}`)
+      expect(bar(m.render()).selects['workstream']?.value).toBe(ACME_T)
+      expect(baseQuery()?.key).toEqual(['factonio', 'trail', 200, 'workstream', ACME_T])
+      m.hash = next
+      m.render()
+      const tree = m.render()
+      expect([bar(tree).selects['workstream']?.value, baseQuery()?.key]).toEqual(['', ['factonio', 'trail', 200]])
+    }
+    const m = mountDash()
+    select(m.render(), 'workstream', ACME_T)
+    m.render()
+    expect(bar(m.render()).selects['workstream']?.value).toBe(ACME_T)
+  })
 })

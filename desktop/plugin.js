@@ -149,7 +149,15 @@ function withCanonicalKey(r, key, legacy) {
     out[key] = canonicalField(r, key, legacy);
   return out;
 }
-var canonicalWorkstreamRow = (r) => isPlainRecord(r) && Object.hasOwn(r, "tenant") ? withCanonicalKey(r, "workstream", "tenant") : r;
+var needsCanonicalWorkstream = (r) => isPlainRecord(r) && (Object.hasOwn(r, "tenant") || Object.hasOwn(r, "workstream") && typeof r["workstream"] !== "string");
+function canonicalWorkstreamRow(r) {
+  if (!needsCanonicalWorkstream(r))
+    return r;
+  const out = withCanonicalKey(r, "workstream", "tenant");
+  if (typeof out["workstream"] !== "string")
+    out["workstream"] = null;
+  return out;
+}
 var arrayOr = (v) => Array.isArray(v) ? v : [];
 var HOLDOUT_RE = /hold[_./\\-]*outs?|h\s*o\s*l\s*d[\s_./\\-]*o\s*u\s*t\s*s?\s*[/\\]/i;
 var ANSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
@@ -9280,9 +9288,17 @@ function useTrailState(routeWorkstream) {
   const flashTimer = useRef(undefined);
   const qTimer = useRef(undefined);
   const jumpSeq = useRef(0);
+  const prevRouteWorkstreamRef = useRef(routeWorkstream);
   useEffect(() => {
-    if (!routeWorkstream)
+    const prev = prevRouteWorkstreamRef.current;
+    prevRouteWorkstreamRef.current = routeWorkstream;
+    if (!routeWorkstream) {
+      if (prev) {
+        setWorkstream("");
+        setScoped(null);
+      }
       return;
+    }
     setWorkstream(routeWorkstream);
     setScoped(routeWorkstream);
     setRepo("");
@@ -10658,15 +10674,20 @@ function workstreamCardsRequest(workstream, sessionId) {
   return { enabled: true, queryKey: ["factonio", "workstream-cards", sid, t], path };
 }
 var isWorkstreamsSummaryPayload = (data) => isPlainRecord(data) && Array.isArray(data["workstreams"]) && !Array.isArray(data["cards"]);
-var hasLegacyWorkstream = (r) => isPlainRecord(r) && Object.hasOwn(r, "tenant");
+var isMalformedSummary = (r) => {
+  const ws = canonicalField(r, "workstream", "tenant");
+  return ws !== undefined && typeof ws !== "string";
+};
 function canonicalSidebarPayload(data) {
   if (!isPlainRecord(data))
     return data;
   let out = null;
   for (const key of ["cards", "workstreams"]) {
     const rows = data[key];
-    if (Array.isArray(rows) && rows.some(hasLegacyWorkstream))
-      out = { ...out ?? data, [key]: rows.map(canonicalWorkstreamRow) };
+    if (!Array.isArray(rows) || !rows.some(needsCanonicalWorkstream))
+      continue;
+    const kept = key === "workstreams" ? rows.filter((r) => !isMalformedSummary(r)) : rows;
+    out = { ...out ?? data, [key]: kept.map(canonicalWorkstreamRow) };
   }
   return out ?? data;
 }

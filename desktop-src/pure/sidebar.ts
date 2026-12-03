@@ -1,7 +1,7 @@
 // Sidebar Signal Spine (DESIGN.md sidebar addendum): stage tones, default detail stage, Git icon
 // kind / tone, retry chip, lane glyphs, the shared framing strip and panel-quote dedup.
 import type { Card, FramingSteps, LooseCard, PrRef, Unit, UnitFlow, UnitGate, WorkstreamMode, WorkstreamPanel, WorkstreamSummary, WorkstreamsSummaryCounts, WorkstreamsSummaryPayload, WorkstreamUnits } from '../types/domain'
-import { arrayOr, barrierStr, canonicalWorkstreamRow, fieldOf, isPlainRecord } from './barrier'
+import { arrayOr, barrierStr, canonicalField, canonicalWorkstreamRow, fieldOf, isPlainRecord, needsCanonicalWorkstream } from './barrier'
 import { positiveTs, startedDurationSeconds } from './cardTimers'
 import { latestCard, posInt } from './cards'
 import { durationOrNull } from './checkTimers'
@@ -272,16 +272,23 @@ export function workstreamCardsRequest(workstream: unknown, sessionId: unknown):
 export const isWorkstreamsSummaryPayload = (data: unknown): data is WorkstreamsSummaryPayload =>
   isPlainRecord(data) && Array.isArray(data['workstreams']) && !Array.isArray(data['cards'])
 
-const hasLegacyWorkstream = (r: unknown): boolean => isPlainRecord(r) && Object.hasOwn(r, 'tenant')
+// A summary row whose selected `workstream` is present but not a string names no workstream: it is dropped.
+const isMalformedSummary = (r: unknown): boolean => {
+  const ws = canonicalField(r, 'workstream', 'tenant')
+  return ws !== undefined && typeof ws !== 'string'
+}
 
 /** A `GET /cards` or `GET /workstreams` payload whose `cards` / summary rows read `workstream` across eras
- *  (`canonicalWorkstreamRow`); a payload without historical `tenant` rows is returned as is. */
+ *  (`canonicalWorkstreamRow`: a malformed card reads as ungrouped, a malformed summary row is dropped);
+ *  a payload without historical `tenant` or non-string `workstream` rows is returned as is. */
 export function canonicalSidebarPayload<T>(data: T): T {
   if (!isPlainRecord(data)) return data
   let out: Record<string, unknown> | null = null
   for (const key of ['cards', 'workstreams']) {
     const rows = data[key]
-    if (Array.isArray(rows) && rows.some(hasLegacyWorkstream)) out = { ...(out ?? data), [key]: rows.map(canonicalWorkstreamRow) }
+    if (!Array.isArray(rows) || !rows.some(needsCanonicalWorkstream)) continue
+    const kept = key === 'workstreams' ? rows.filter(r => !isMalformedSummary(r)) : rows
+    out = { ...(out ?? data), [key]: kept.map(canonicalWorkstreamRow) }
   }
   return (out ?? data) as T
 }
