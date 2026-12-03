@@ -10449,9 +10449,7 @@ function validPlannedUnits(wsMeta, modeKind) {
 var unitSegmentTone = (unit) => own2(GIT_TONE, unit.tone) ?? "wait";
 var collapsed = (text, tone) => ({ text, tone, running: tone === "run" });
 function humanTurnStatus(i) {
-  if (i.humanBadge?.text)
-    return collapsed(i.humanBadge.text, "warn");
-  return i.part.framing.design === "awaiting" ? collapsed("Approve design", "warn") : null;
+  return i.humanBadge?.text || i.part.framing.design === "awaiting" ? collapsed("Needs you", "warn") : null;
 }
 var ATTENTION_TIERS = [
   ["Rejected", "bad", isUnresolvedReject],
@@ -10460,36 +10458,27 @@ var ATTENTION_TIERS = [
 ];
 function attentionTierStatus(i) {
   const open = i.part.units.filter((u) => !u.merged);
-  for (const [text, tone, test] of ATTENTION_TIERS) {
-    if (open.some((u) => u.badge === text) || i.part.sharedCards.some((c) => test(c, i.wsCards)))
-      return collapsed(text, tone);
+  for (const [badge, tone, test] of ATTENTION_TIERS) {
+    if (open.some((u) => u.badge === badge) || i.part.sharedCards.some((c) => test(c, i.wsCards)))
+      return collapsed("Attention", tone);
   }
-  return i.wsState === "attention" ? collapsed("Blocked", "bad") : null;
+  return i.wsState === "attention" ? collapsed("Attention", "bad") : null;
 }
-function framingRunningStatus(framing, kind) {
-  if (framing.define !== "running" && framing.design !== "running")
-    return null;
-  if (kind === "investigate")
-    return collapsed("Investigating", "run");
-  return collapsed(framing.design === "running" ? "Designing" : "Defining", "run");
-}
-function strayRunningStatus(i) {
+function hasStrayRunning(i) {
   const settled = new Set;
   for (const u of i.part.units)
     if (u.merged)
       for (const c of u.cards)
         settled.add(c.id);
-  return i.wsCards.some((c) => c.status === "running" && !settled.has(c.id)) ? collapsed("Building", "run") : null;
+  return i.wsCards.some((c) => c.status === "running" && !settled.has(c.id));
 }
 function runningTierStatus(i) {
-  const running = i.part.units.filter((u) => u.state === "running");
-  if (running.length)
-    return collapsed(running.some((u) => u.badge === "Building") ? "Building" : "Verifying", "run");
-  return framingRunningStatus(i.part.framing, i.mode?.kind) ?? strayRunningStatus(i);
+  const { units, framing } = i.part;
+  const running = units.some((u) => u.state === "running") || framing.define === "running" || framing.design === "running" || hasStrayRunning(i);
+  return running ? collapsed("In progress", "run") : null;
 }
 function isDefinedOnly(i) {
-  const { units, framing } = i.part;
-  return i.mode?.kind !== "investigate" && !units.length && framing.define === "done" && framing.design !== "queued";
+  return i.mode?.kind !== "investigate" && !i.part.units.length && i.part.framing.define === "done";
 }
 var hasUnspawned = (i) => (validPlannedUnits(i.meta, i.mode?.kind) ?? 0) > i.part.units.length;
 function isQueued(i) {
@@ -10498,19 +10487,11 @@ function isQueued(i) {
 }
 function waitingTierStatus(i) {
   if (i.part.units.some((u) => !u.merged && u.state === "gate_wait"))
-    return collapsed("Waiting on CI", "warn");
-  if (isDefinedOnly(i))
-    return collapsed("Defined", "wait");
-  return isQueued(i) ? collapsed("Queued", "wait") : null;
-}
-function completedTierStatus(i) {
-  if (i.mode?.kind === "investigate" && i.mode.reportExists === true)
-    return collapsed("Report ready", "ok");
-  const { units } = i.part;
-  return collapsed(units.length && units.every((u) => u.merged) ? "Merged" : "Done", "ok");
+    return collapsed("Waiting", "warn");
+  return isDefinedOnly(i) || isQueued(i) ? collapsed("Waiting", "wait") : null;
 }
 function collapsedWorkstreamStatus(i) {
-  return humanTurnStatus(i) ?? attentionTierStatus(i) ?? runningTierStatus(i) ?? waitingTierStatus(i) ?? completedTierStatus(i);
+  return humanTurnStatus(i) ?? attentionTierStatus(i) ?? runningTierStatus(i) ?? waitingTierStatus(i) ?? collapsed("Done", "ok");
 }
 var BREAKDOWN_ORDER = ["needs reply", "ready to publish", "rejected", "blocked", "inconclusive", "merged", "passed", "building", "verifying", "waiting on CI", "queued"];
 var BREAKDOWN_OF_BADGE = {
@@ -10572,9 +10553,14 @@ var FRAMING_NOTES = [
   ["define", "queued", "Define queued · no units yet"],
   ["design", "queued", "Design queued · no units yet"]
 ];
-function collapsedFramingNote(framing, modeKind) {
+function investigationNote(framing, reportExists) {
+  if (reportExists === true)
+    return "Report ready";
+  return framing?.define === "running" ? "Investigation running" : "No code changes";
+}
+function collapsedFramingNote(framing, modeKind, reportExists) {
   if (modeKind === "investigate")
-    return "No code changes";
+    return investigationNote(framing, reportExists);
   for (const [step, state, note] of FRAMING_NOTES)
     if (framing?.[step] === state)
       return note;
@@ -10583,7 +10569,7 @@ function collapsedFramingNote(framing, modeKind) {
 function collapsedWorkstreamHeader(i) {
   const kind = i.mode?.kind;
   const progress = collapsedWorkstreamProgress(i.part.units, validPlannedUnits(i.meta, kind), kind);
-  return { status: collapsedWorkstreamStatus(i), progress, note: progress.totalUnits === 0 ? collapsedFramingNote(i.part.framing, kind) : null };
+  return { status: collapsedWorkstreamStatus(i), progress, note: progress.totalUnits === 0 ? collapsedFramingNote(i.part.framing, kind, i.mode?.reportExists) : null };
 }
 
 // desktop-src/views/sidebar/SidebarHeader.tsx

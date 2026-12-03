@@ -1267,6 +1267,13 @@ SIDEBAR_HTML = f"""<!doctype html>
     if ([260, 280, 320, 344, 480, 560].includes(paneW)) document.documentElement.style.setProperty('--hd-pane-w', `${{paneW}}px`);
     __mount(document.getElementById('pane-mount'), () => regs.pane.render());
     await new Promise(r => setTimeout(r, 60));
+    // Framing: fold the Richer /cards Workstream plus the blocked #70 and the paused idempotency-key units so every
+    // collapsed Workstream status (including the investigation's `Done` / `Report ready`) stays in frame.
+    const fold = el => {{ if (el?.getAttribute('aria-expanded') === 'true') el.click(); return new Promise(r => setTimeout(r, 40)); }};
+    await fold([...document.querySelectorAll('[data-action="toggle-ws"]')].find(t => t.textContent.includes('Richer /cards')));
+    for (const ref of ['#70', 'feat/idempotency-key']) {{
+      await fold([...document.querySelectorAll('[data-action="toggle-unit"]')].find(u => u.textContent.includes(ref)));
+    }}
     if (qs.get('archive') === '1') {{
       document.querySelector('[data-action="archive-ws"]')?.click();
       await new Promise(r => setTimeout(r, 60));

@@ -310,7 +310,7 @@ describe('collapsed Two-Line Signal Header', () => {
     const m = mountWith('refactor', rejected, [], { planned_units: 3 })
     const tree = toggle(m)
     expect(header(tree)).toEqual({
-      open: 'false', row1: ['fc-sb-ico fc-sb-chev', 'fc-sb-ws-label', 'fc-sb-badge'], badge: ['Rejected', 'bad', false],
+      open: 'false', row1: ['fc-sb-ico fc-sb-chev', 'fc-sb-ws-label', 'fc-sb-badge'], badge: ['Attention', 'bad', false],
       segs: ['bad', 'run', 'unspawned'], frac: '0/3 units', note: '', breakdown: '1 rejected · 1 building · 1 awaiting build',
       modes: [['fc-sb-mode fc-sb-mode--quiet', 'refactor']], sweep: [], attn: 'Code Check rejected #171: missing alias guard', count: false,
     })
@@ -325,7 +325,7 @@ describe('collapsed Two-Line Signal Header', () => {
       const m = mountWith('refactor', [rejected[0], c({ ...rejected[1], last_error: null, ...extra }), rejected[2]], [], { planned_units: 3 })
       const tree = toggle(m)
       const h = header(tree)
-      expect([h.open, h.badge, h.sweep, h.attn]).toEqual(['false', ['Rejected', 'bad', false], [], line])
+      expect([h.open, h.badge, h.sweep, h.attn]).toEqual(['false', ['Attention', 'bad', false], [], line])
       expect(find(tree, byCls('fc-sb-attn-sub'))?.node.props['data-tone']).toBe('bad')
       fire(find(tree, byCls('fc-sb-attn-sub')))
       expect(header(m.render()).open).toBe('true')
@@ -335,7 +335,7 @@ describe('collapsed Two-Line Signal Header', () => {
   test('a running workstream breathes in its badge and sweeps; expanding folds Row 2, badge and sweep away', () => {
     const m = mountWith('refactor', [rejected[2]], [], { planned_units: null })
     const tree = toggle(m)
-    expect(header(tree)).toMatchObject({ open: 'false', badge: ['Building', 'run', true], segs: ['run'], frac: '0/1 unit', breakdown: '1 building', sweep: [['true', true]] })
+    expect(header(tree)).toMatchObject({ open: 'false', badge: ['In progress', 'run', true], segs: ['run'], frac: '0/1 unit', breakdown: '1 building', sweep: [['true', true]] })
     expect(header(toggle(m))).toEqual({
       open: 'true', row1: ['fc-sb-ico fc-sb-chev', 'fc-sb-ws-label', 'fc-sb-mode fc-sb-mode--quiet'], badge: null, segs: [], frac: null, note: null, breakdown: null,
       modes: [['fc-sb-mode fc-sb-mode--quiet', 'refactor']], sweep: [], attn: null, count: false,
@@ -345,11 +345,41 @@ describe('collapsed Two-Line Signal Header', () => {
   test('unitless workstreams show framing copy; invalid planned_units degrade to no progress', () => {
     const define = c({ id: 'df', phase: 'define', title: '[define] x' })
     const defined = header(mountWith('feature', [define], [], { planned_units: '2' }).render())
-    expect([defined.open, defined.badge, defined.segs, defined.frac, defined.note, defined.modes]).toEqual(['false', ['Defined', 'wait', false], [], '', 'Define done · awaiting units', []])
+    expect([defined.open, defined.badge, defined.segs, defined.frac, defined.note, defined.modes]).toEqual(['false', ['Waiting', 'wait', false], [], '', 'Define done · awaiting units', []])
     const planned = header(mountWith('feature', [define], [], { planned_units: 2 }).render())
-    expect([planned.badge, planned.segs, planned.frac, planned.breakdown]).toEqual([['Defined', 'wait', false], ['unspawned', 'unspawned'], '0/2 units', '2 awaiting build'])
+    expect([planned.badge, planned.segs, planned.frac, planned.breakdown]).toEqual([['Waiting', 'wait', false], ['unspawned', 'unspawned'], '0/2 units', '2 awaiting build'])
     const running = header(toggle(mountWith('feature', [c({ ...define, status: 'running' })])))
-    expect([running.badge, running.note, running.sweep.length]).toEqual([['Defining', 'run', true], 'Define running · no units yet', 1])
+    expect([running.badge, running.note, running.sweep.length]).toEqual([['In progress', 'run', true], 'Define running · no units yet', 1])
+  })
+
+  // The collapsed Row 1 badge and note of a workstream, collapsing it first when it renders open.
+  function collapsedOf(kind: string, cards: unknown[], gates: unknown[] = [], meta: Record<string, unknown> = {}) {
+    const m = mountWith(kind, cards, gates, meta)
+    const first = header(m.render())
+    const h = first.open === 'true' ? header(toggle(m)) : first
+    return [h.badge, h.note, h.frac, h.breakdown]
+  }
+
+  test('the 5-state lifecycle: Needs you, amber Attention, amber and muted Waiting', () => {
+    const ask = c({ id: 'q1', phase: 'implement', status: 'blocked', block_kind: 'needs_input', block_reason: 'Redis or Postgres?', title: '[implement] store', pr: pr(180), at: 1 })
+    expect(collapsedOf('feature', [ask, rejected[2]])[0]).toEqual(['Needs you', 'warn', false])
+    const inconclusive = [rejected[0], c({ id: 'b1', phase: 'verify-behavior', verdict: 'inconclusive', title: '[verify-behavior] glossary', pr: pr(171), parents: ['i1'], at: 2 })]
+    expect(collapsedOf('feature', inconclusive)[0]).toEqual(['Attention', 'warn', false])
+    const ci = [c({ id: 'w1', phase: 'implement', title: '[implement] waiting', pr: pr(88), at: 1 })]
+    const pending = gate({ pr_number: 88, status: 'pending', ci_gate: { policy: 'auto', required: true, status: 'pending' }, counts: counts({ ci_pending: 2 }) })
+    expect(collapsedOf('feature', ci, [pending])[0]).toEqual(['Waiting', 'warn', false])
+    const merged = [c({ id: 'm1', phase: 'implement', title: '[implement] one', pr: pr(90), at: 1 })]
+    expect(collapsedOf('feature', merged, [], { planned_units: 3, merged_prs: [{ repo: 'acme/api', number: 90 }] }))
+      .toEqual([['Waiting', 'wait', false], '', '1/3 units', '1 merged · 2 awaiting build'])
+    expect(collapsedOf('feature', merged, [], { merged_prs: [{ repo: 'acme/api', number: 90 }] })[0]).toEqual(['Done', 'ok', false])
+  })
+
+  test('collapsed investigations: Done + Report ready, In progress + Investigation running, Done + No code changes', () => {
+    const inv = (status: string) => [c({ id: 'iv', phase: 'define', status, title: '[define] cache miss spike' })]
+    const meta = (reportExists: unknown) => ({ read_only: true, report_path: '/runs/x/investigation.md', report_exists: reportExists })
+    expect(collapsedOf('investigate', inv('done'), [], meta(true)).slice(0, 2)).toEqual([['Done', 'ok', false], 'Report ready'])
+    expect(collapsedOf('investigate', inv('running'), [], meta(false)).slice(0, 2)).toEqual([['In progress', 'run', true], 'Investigation running'])
+    expect(collapsedOf('investigate', inv('done'), [], meta(false)).slice(0, 2)).toEqual([['Done', 'ok', false], 'No code changes'])
   })
 
   test('the idle Archive trigger stays in the header; host-token CSS reveals it on hover, focus, open confirm and touch', () => {
