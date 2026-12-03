@@ -14,10 +14,10 @@ type Rec = Record<string, unknown>
 
 // --- fixtures ------------------------------------------------------------------------------------
 
-const REPO_DEFAULTS: Rec = { merge_policy: 'auto', publish_policy: 'ask', max_fix_rounds: 3, design_provider: 'hermes', design_approval: 'ask' }
-const R0: Rec = { slug: 'tozes-factonio', repo: 'tozes/factonio', url: 'https://github.com/tozes/factonio', path: '/home/tozes/dev/factonio', default_branch: 'main', merge_policy: 'auto', publish_policy: 'auto', max_fix_rounds: 3, design_provider: null, design_approval: null, effective_design_provider: 'hermes', effective_design_approval: 'ask', resolved_design_provider: 'hermes', has_required_checks: false, models: {}, generated_rebuild_command: null }
-const R1: Rec = { slug: 'acme-web-dashboard', repo: 'acme/web-dashboard', url: 'https://github.com/acme/web-dashboard', path: '/home/tozes/workspace/projects/acme-web-dashboard', default_branch: 'develop', merge_policy: 'ask', publish_policy: 'ask', max_fix_rounds: 5, design_provider: 'hermes', design_approval: 'auto', effective_design_provider: 'hermes', effective_design_approval: 'auto', resolved_design_provider: 'hermes', has_required_checks: true, models: {}, generated_rebuild_command: ['bun', 'run', 'build:desktop'] }
-const R2: Rec = { slug: 'acme-cli-tools', repo: 'acme/cli-tools', url: 'https://github.com/acme/cli-tools', path: '/home/tozes/workspace/acme-cli-tools', default_branch: 'release/v2', merge_policy: 'auto', publish_policy: 'auto', max_fix_rounds: 2, design_provider: 'off', design_approval: null, effective_design_provider: 'off', effective_design_approval: 'ask', resolved_design_provider: 'off', has_required_checks: false, models: {} }
+const REPO_DEFAULTS: Rec = { merge_policy: 'auto', publish_policy: 'ask', max_retries: 3, design_provider: 'hermes', design_approval: 'ask' }
+const R0: Rec = { slug: 'tozes-factonio', repo: 'tozes/factonio', url: 'https://github.com/tozes/factonio', path: '/home/tozes/dev/factonio', default_branch: 'main', merge_policy: 'auto', publish_policy: 'auto', max_retries: 3, design_provider: null, design_approval: null, effective_design_provider: 'hermes', effective_design_approval: 'ask', resolved_design_provider: 'hermes', has_required_checks: false, models: {}, generated_rebuild_command: null }
+const R1: Rec = { slug: 'acme-web-dashboard', repo: 'acme/web-dashboard', url: 'https://github.com/acme/web-dashboard', path: '/home/tozes/workspace/projects/acme-web-dashboard', default_branch: 'develop', merge_policy: 'ask', publish_policy: 'ask', max_retries: 5, design_provider: 'hermes', design_approval: 'auto', effective_design_provider: 'hermes', effective_design_approval: 'auto', resolved_design_provider: 'hermes', has_required_checks: true, models: {}, generated_rebuild_command: ['bun', 'run', 'build:desktop'] }
+const R2: Rec = { slug: 'acme-cli-tools', repo: 'acme/cli-tools', url: 'https://github.com/acme/cli-tools', path: '/home/tozes/workspace/acme-cli-tools', default_branch: 'release/v2', merge_policy: 'auto', publish_policy: 'auto', max_retries: 2, design_provider: 'off', design_approval: null, effective_design_provider: 'off', effective_design_approval: 'ask', resolved_design_provider: 'off', has_required_checks: false, models: {} }
 const REPOS = [R0, R1, R2]
 const DATA: Rec = { repos: REPOS, defaults: REPO_DEFAULTS }
 const withR0 = (patch: Rec): Rec => ({ repos: [{ ...R0, ...patch }, R1, R2], defaults: REPO_DEFAULTS })
@@ -33,7 +33,7 @@ const WHOLE = 'Must be a whole number, 1 or more.'
 const RANGE = 'Must be 9007199254740991 or less.'
 const STD_HINT = 'Single cross-model code check + behavior check.'
 const NET_ALERT = 'Couldn’t save. Network error. Your changes are still here.'
-const ALL_FIELDS = ['default_branch', 'merge_policy', 'merge_method', 'publish_policy', 'max_fix_rounds', 'design_provider', 'design_approval', 'default_rigor', 'generated_rebuild_command']
+const ALL_FIELDS = ['default_branch', 'merge_policy', 'merge_method', 'publish_policy', 'max_retries', 'design_provider', 'design_approval', 'default_rigor', 'generated_rebuild_command']
 
 // Every Dashboard PATCH carries the explicit human confirmation the server requires.
 const patch = (slug: string, body: Rec) => [{ path: `/repos/${slug}`, opts: { method: 'PATCH', body: { ...body, confirmed: true } } }]
@@ -165,7 +165,7 @@ function rebuildCell(td: HostNode) {
 function readRow(tr: HostNode) {
   const tds = kids(tr)
   const [name, branch, gates, design, , rebuild] = tds
-  const rounds = byField(must(gates), 'max_fix_rounds')
+  const rounds = byField(must(gates), 'max_retries')
   return {
     slug: tr.props['data-slug'], editing: pv(tr, 'data-editing'), cells: tds.length,
     repo: normText(get(must(name), byCls('fc-trunc fc-repo-name'))), path: get(must(name), byCls('fc-trunc fc-repo-path')).props['title'],
@@ -303,9 +303,9 @@ const openOn = (repo: string, data: Rec = DATA): ReposUi => {
 // --- pure contracts (exact SMOKE case tables) ------------------------------------------------------
 
 describe('repository draft helpers (SMOKE case tables)', () => {
-  const branchMsg = (b: unknown) => validateRepoDraft({ default_branch: b, max_fix_rounds: '3' }).default_branch ?? null
-  const roundsMsg = (n: unknown) => validateRepoDraft({ default_branch: 'main', max_fix_rounds: n }).max_fix_rounds ?? null
-  const keys = (b: unknown, n: unknown) => Object.keys(validateRepoDraft({ default_branch: b, max_fix_rounds: n }))
+  const branchMsg = (b: unknown) => validateRepoDraft({ default_branch: b, max_retries: '3' }).default_branch ?? null
+  const roundsMsg = (n: unknown) => validateRepoDraft({ default_branch: 'main', max_retries: n }).max_retries ?? null
+  const keys = (b: unknown, n: unknown) => Object.keys(validateRepoDraft({ default_branch: b, max_retries: n }))
 
   test('validateRepoDraft: valid drafts, branch messages and whole-number rounds', () => {
     expect([['main', '3'], ['  feature/x  ', ' 2 '], ['release/v2', 1], ['a.b', '10'], ['x', 99]].map(([b, n]) => keys(b, n))).toEqual([[], [], [], [], []])
@@ -318,7 +318,7 @@ describe('repository draft helpers (SMOKE case tables)', () => {
     for (const n of ['0', '-1', '1.5', 2.5, 0, 'abc', '', null, true, '+3', '1e2', Infinity, NaN, '000']) expect([n, roundsMsg(n)]).toEqual([n, WHOLE])
   })
 
-  test('validateRepoDraft rejects unsafe max_fix_rounds and accepts MAX_SAFE_INTEGER', () => {
+  test('validateRepoDraft rejects unsafe max_retries and accepts MAX_SAFE_INTEGER', () => {
     for (const n of ['9007199254740992', '9007199254740993', '9'.repeat(309), 9007199254740992, 1e300]) expect([n, roundsMsg(n)]).toEqual([n, RANGE])
     for (const n of ['9007199254740991', Number.MAX_SAFE_INTEGER, '0009007199254740991', '007']) expect(keys('main', n)).toEqual([])
   })
@@ -327,15 +327,15 @@ describe('repository draft helpers (SMOKE case tables)', () => {
     const live = asRepo({ ...R0, merge_policy: 'ask', design_provider: 'hermes' })
     expect(repoDraftChanges({ default_branch: 'user-feature' }, live, null)).toEqual({ default_branch: 'user-feature' })
     expect(repoDraftChanges({ merge_policy: 'auto', design_provider: '' }, live, null)).toEqual({ merge_policy: 'auto', design_provider: null })
-    expect(repoDraftChanges({ merge_policy: 'ask', design_provider: 'hermes', default_branch: ' main ', max_fix_rounds: '003' }, live, null)).toEqual({})
+    expect(repoDraftChanges({ merge_policy: 'ask', design_provider: 'hermes', default_branch: ' main ', max_retries: '003' }, live, null)).toEqual({})
     expect(repoDraftChanges({}, live, null)).toEqual({})
     // Trimmed branch equal to the original is not a change; "" -> null; rounds -> Number.
-    expect(repoDraftChanges({ default_branch: ' main ', merge_policy: 'ask', max_fix_rounds: '7', design_provider: '', design_approval: 'auto' }, asRepo(R1), null))
-      .toEqual({ default_branch: 'main', max_fix_rounds: 7, design_provider: null })
+    expect(repoDraftChanges({ default_branch: ' main ', merge_policy: 'ask', max_retries: '7', design_provider: '', design_approval: 'auto' }, asRepo(R1), null))
+      .toEqual({ default_branch: 'main', max_retries: 7, design_provider: null })
   })
 
   test('describeSaveError parses IPC, plain, pydantic, bodiless and network errors', () => {
-    expect(describeSaveError(new Error('Error invoking remote method \'hermes:api\': Error: 422: {"detail":"max_fix_rounds must be >= 1"}'))).toEqual({ status: 422, detail: 'max_fix_rounds must be >= 1' })
+    expect(describeSaveError(new Error('Error invoking remote method \'hermes:api\': Error: 422: {"detail":"max_retries must be >= 1"}'))).toEqual({ status: 422, detail: 'max_retries must be >= 1' })
     expect(describeSaveError(new Error('404: {"detail":"Repository \'x\' is not registered."}'))).toEqual({ status: 404, detail: 'Repository \'x\' is not registered.' })
     expect(describeSaveError(new Error('422: {"detail":[{"msg":"field required"},{"msg":"bad"}]}'))).toEqual({ status: 422, detail: 'field required; bad' })
     expect(describeSaveError(Object.assign(new Error('boom'), { statusCode: 500 }))).toEqual({ status: 500, detail: 'HTTP 500' })
@@ -473,14 +473,14 @@ async function runLifecycle() {
   const providerAuto = fieldOf(ui.ed(), 'design_provider').hint
   ui.set(['design_provider', ''])
   const providerInherit = ui.ed()
-  ui.set(['default_branch', 'feature..bad'], ['max_fix_rounds', '0'])
+  ui.set(['default_branch', 'feature..bad'], ['max_retries', '0'])
   const dirtyInvalid = ui.ed()
   ui.m.focusLog.length = 0
   await ui.submit()
   const invalidSubmit = { editor: ui.ed(), rests: ui.rests(), focus: [...ui.m.focusLog] }
   ui.set(['default_branch', ' develop '])
   const liveFixBranch = ui.ed()
-  ui.set(['max_fix_rounds', '4'], ['design_provider', 'hermes'])
+  ui.set(['max_retries', '4'], ['design_provider', 'hermes'])
   const allFixed = ui.ed()
   return { ui, opened, providerClaude, providerOff, providerAuto, providerInherit, dirtyInvalid, invalidSubmit, liveFixBranch, allFixed }
 }
@@ -527,18 +527,18 @@ describe('repository editor lifecycle', () => {
     expect([ed.noValidate, ed.identity, ed.reset]).toEqual([true, false, 'Discard edits'])
     // Semantic rows: policy (5), design + rigor (3), then the full-width rebuild command.
     expect(ed.rows).toEqual([
-      ['fc-ed-row fc-ed-row--5', ['default_branch', 'merge_policy', 'merge_method', 'publish_policy', 'max_fix_rounds']],
+      ['fc-ed-row fc-ed-row--5', ['default_branch', 'merge_policy', 'merge_method', 'publish_policy', 'max_retries']],
       ['fc-ed-row fc-ed-row--3', ['design_provider', 'design_approval', 'default_rigor']],
       ['fc-ed-row fc-ed-row--1', ['generated_rebuild_command']],
     ])
     expect([ed.fieldsetClass, ed.fieldOrder]).toEqual(['fc-ed-grid', ALL_FIELDS])
-    expect(vals(ed)).toEqual({ default_branch: 'main', merge_policy: 'auto', merge_method: '', publish_policy: 'auto', max_fix_rounds: '3', design_provider: '', design_approval: '', default_rigor: '', generated_rebuild_command: '' })
+    expect(vals(ed)).toEqual({ default_branch: 'main', merge_policy: 'auto', merge_method: '', publish_policy: 'auto', max_retries: '3', design_provider: '', design_approval: '', default_rigor: '', generated_rebuild_command: '' })
     for (const f of Object.values(ed.fields)) {
       expect(f.labelFor).toBe(f.id)
       expect(f.describedBy).toBe(must(f.hint).id)
       expect(f.invalid).toBeNull()
     }
-    expect(fieldOf(ed, 'max_fix_rounds').type).toBe('number')
+    expect(fieldOf(ed, 'max_retries').type).toBe('number')
     expect(fieldOf(ed, 'design_provider').options).toEqual([['', 'Inherit (hermes)'], ['hermes', 'hermes'], ['claude-design', 'claude-design'], ['off', 'off']])
     expect(fieldOf(ed, 'design_approval').options).toEqual([['', 'Inherit (ask)'], ['ask', 'ask'], ['auto', 'auto']])
     expect(fieldOf(ed, 'design_provider').hint?.text).toBe('Currently resolves to hermes .')
@@ -567,21 +567,21 @@ describe('repository editor lifecycle', () => {
     const inv = L.invalidSubmit
     expect(inv.rests).toEqual([])
     const b = fieldOf(inv.editor, 'default_branch')
-    const n = fieldOf(inv.editor, 'max_fix_rounds')
+    const n = fieldOf(inv.editor, 'max_retries')
     expect([b.invalid, b.describedBy, b.err?.text, b.hint]).toEqual(['true', b.err?.id, 'Branch can’t contain “..”.', null])
     expect([n.invalid, n.err?.text]).toEqual(['true', WHOLE])
     expect(inv.editor.msg).toEqual({ text: 'Fix 2 fields to save.', className: 'fc-ed-msg fc-ed-msg--err' })
     expect(inv.focus).toEqual([b.id])
     expect(b.value).toBe('feature..bad')
     expect(fieldOf(L.liveFixBranch, 'default_branch').invalid).toBeNull()
-    expect(fieldOf(L.liveFixBranch, 'max_fix_rounds').invalid).toBe('true')
+    expect(fieldOf(L.liveFixBranch, 'max_retries').invalid).toBe('true')
     expect(L.liveFixBranch.msg.text).toBe('Fix 1 field to save.')
-    expect(fieldOf(L.allFixed, 'max_fix_rounds').invalid).toBeNull()
+    expect(fieldOf(L.allFixed, 'max_retries').invalid).toBeNull()
   })
 
   test('saving state: PATCH body, busy form, disabled rows, Escape ignored', async () => {
     const S = await runSaves()
-    expect(S.saving.rests).toEqual(patch('tozes-factonio', { default_branch: 'develop', max_fix_rounds: 4, design_provider: 'hermes' }))
+    expect(S.saving.rests).toEqual(patch('tozes-factonio', { default_branch: 'develop', max_retries: 4, design_provider: 'hermes' }))
     const ed = S.saving.editor
     expect([ed.busy, ed.fieldsetDisabled, ed.cancel.disabled]).toEqual(['true', true, true])
     expect(ed.save).toEqual({ label: 'Saving…', disabled: true, type: 'submit', spin: true })
@@ -595,12 +595,12 @@ describe('repository editor lifecycle', () => {
     const ed = S.apiError.editor
     expect(ed.alert).toBe('Couldn’t save (422). Invalid default_branch \'develop\'. Your changes are still here.')
     expect([ed.save.label, ed.save.disabled, ed.busy, ed.fieldsetDisabled]).toEqual(['Retry save', false, null, false])
-    expect(vals(ed)).toEqual({ default_branch: ' develop ', merge_policy: 'auto', merge_method: '', publish_policy: 'auto', max_fix_rounds: '4', design_provider: 'hermes', design_approval: '', default_rigor: '', generated_rebuild_command: '' })
+    expect(vals(ed)).toEqual({ default_branch: ' develop ', merge_policy: 'auto', merge_method: '', publish_policy: 'auto', max_retries: '4', design_provider: 'hermes', design_approval: '', default_rigor: '', generated_rebuild_command: '' })
     expect([S.apiError.notifications, S.apiError.invalidations]).toEqual([[], []])
     expect(S.apiError.table.rows[0]?.edit.disabled).toBe(false)
     expect(S.networkError.alert).toBe(NET_ALERT)
     expect(S.networkError.save.label).toBe('Retry save')
-    expect(vals(S.networkError)['max_fix_rounds']).toBe('4')
+    expect(vals(S.networkError)['max_retries']).toBe('4')
   })
 
   test('a successful save closes, invalidates repos, notifies and returns focus to Edit', async () => {
@@ -643,14 +643,14 @@ describe('repository editor lifecycle', () => {
     ui.toggle('acme/cli-tools')
     const re = ui.ed()
     expect([vals(re)['default_branch'], vals(re)['merge_policy'], re.msg.text, re.save.disabled]).toEqual(['release/v2', 'auto', '', true])
-    ui.set(['max_fix_rounds', '9'])
+    ui.set(['max_retries', '9'])
     ui.m.focusLog.length = 0
     ui.key('Enter')
     expect(ui.editor()).not.toBeNull()
     ui.key('Escape')
     expect([ui.editor(), [...ui.m.focusLog]]).toEqual([null, ['Edit acme/cli-tools']])
     ui.toggle('acme/cli-tools')
-    expect(vals(ui.ed())['max_fix_rounds']).toBe('2')
+    expect(vals(ui.ed())['max_retries']).toBe('2')
     ui.set(['default_branch', 'other'])
     ui.toggle('tozes/factonio')
     expect(ui.ed().slug).toBe('tozes-factonio')
@@ -663,20 +663,20 @@ describe('repository editor lifecycle', () => {
     expect(ui.rests()).toEqual([])
   })
 
-  test('unsafe max_fix_rounds is rejected in the editor: no PATCH, draft kept, rounds focused', async () => {
+  test('unsafe max_retries is rejected in the editor: no PATCH, draft kept, rounds focused', async () => {
     for (const n of ['9007199254740992', '9007199254740993', '9'.repeat(309)]) {
       const ui = openOn('tozes/factonio')
-      ui.set(['max_fix_rounds', n])
+      ui.set(['max_retries', n])
       ui.m.focusLog.length = 0
       await ui.submit()
-      const f = fieldOf(ui.ed(), 'max_fix_rounds')
+      const f = fieldOf(ui.ed(), 'max_retries')
       expect([ui.rests(), f.value, f.invalid, f.err?.text, [...ui.m.focusLog]]).toEqual([[], n, 'true', RANGE, [f.id]])
     }
     // A numeric unsafe value (e.g. a programmatic draft) is equally rejected.
     const ui = openOn('tozes/factonio')
-    ui.set(['max_fix_rounds', 9007199254740992])
+    ui.set(['max_retries', 9007199254740992])
     await ui.submit()
-    const f = fieldOf(ui.ed(), 'max_fix_rounds')
+    const f = fieldOf(ui.ed(), 'max_retries')
     expect([ui.rests(), f.value, f.invalid, f.err?.text]).toEqual([[], 9007199254740992, 'true', RANGE])
   })
 })
@@ -697,15 +697,15 @@ describe('repository editor background refresh', () => {
     ui.refresh(withR0(REFRESHED_PROVIDER))
     const after = ui.ed()
     expect(after.msg.text).toBe('1 unsaved change · default branch')
-    expect(vals(after)).toEqual({ default_branch: 'user-feature', merge_policy: 'ask', merge_method: '', publish_policy: 'auto', max_fix_rounds: '3', design_provider: 'hermes', design_approval: '', default_rigor: '', generated_rebuild_command: '' })
+    expect(vals(after)).toEqual({ default_branch: 'user-feature', merge_policy: 'ask', merge_method: '', publish_policy: 'auto', max_retries: '3', design_provider: 'hermes', design_approval: '', default_rigor: '', generated_rebuild_command: '' })
     expect(await saveOk(ui)).toEqual(patch('tozes-factonio', { default_branch: 'user-feature' }))
     expect(ui.editor()).toBeNull()
     // Editing a field, then a refresh changing that same field: the user's edit wins.
     const keep = openOn('tozes/factonio')
     keep.set(['merge_policy', 'ask'])
-    keep.refresh(withR0({ merge_policy: 'auto', max_fix_rounds: 6 }))
+    keep.refresh(withR0({ merge_policy: 'auto', max_retries: 6 }))
     const k = keep.ed()
-    expect([k.msg.text, vals(k)['merge_policy'], vals(k)['max_fix_rounds']]).toEqual(['1 unsaved change · merge policy', 'ask', '6'])
+    expect([k.msg.text, vals(k)['merge_policy'], vals(k)['max_retries']]).toEqual(['1 unsaved change · merge policy', 'ask', '6'])
     await keep.submitPending()
     expect(keep.rests()).toEqual(patch('tozes-factonio', { merge_policy: 'ask' }))
   })
@@ -730,12 +730,12 @@ describe('repository editor background refresh', () => {
 
   test('after a refresh, typing the original branch and rounds is kept and sent', async () => {
     const ui = openOn('tozes/factonio')
-    ui.refresh(withR0({ default_branch: 'develop', max_fix_rounds: 5 }))
-    expect([vals(ui.ed())['default_branch'], vals(ui.ed())['max_fix_rounds']]).toEqual(['develop', '5'])
-    ui.set(['default_branch', 'main'], ['max_fix_rounds', '3'])
+    ui.refresh(withR0({ default_branch: 'develop', max_retries: 5 }))
+    expect([vals(ui.ed())['default_branch'], vals(ui.ed())['max_retries']]).toEqual(['develop', '5'])
+    ui.set(['default_branch', 'main'], ['max_retries', '3'])
     const ed = ui.ed()
-    expect([vals(ed)['default_branch'], vals(ed)['max_fix_rounds'], ed.msg.text, ed.save.disabled]).toEqual(['main', '3', '2 unsaved changes · default branch, max retries', false])
-    expect(await saveOk(ui)).toEqual(patch('tozes-factonio', { default_branch: 'main', max_fix_rounds: 3 }))
+    expect([vals(ed)['default_branch'], vals(ed)['max_retries'], ed.msg.text, ed.save.disabled]).toEqual(['main', '3', '2 unsaved changes · default branch, max retries', false])
+    expect(await saveOk(ui)).toEqual(patch('tozes-factonio', { default_branch: 'main', max_retries: 3 }))
   })
 
   test('untouched fields follow the refresh, then explicitly chosen originals are sent', async () => {
@@ -815,7 +815,7 @@ describe('repository editor: merge method', () => {
   test('select sits beside merge policy and follows a custom global default', () => {
     const ui = openOn('tozes/factonio', MM_DATA)
     const ed = ui.ed()
-    expect(ed.rows[0]).toEqual(['fc-ed-row fc-ed-row--5', ['default_branch', 'merge_policy', 'merge_method', 'publish_policy', 'max_fix_rounds']])
+    expect(ed.rows[0]).toEqual(['fc-ed-row fc-ed-row--5', ['default_branch', 'merge_policy', 'merge_method', 'publish_policy', 'max_retries']])
     expect(ed.fieldOrder.slice(0, 3)).toEqual(['default_branch', 'merge_policy', 'merge_method'])
     const o = mmState(ui)
     expect(o.label).toBe('Merge method')

@@ -628,7 +628,7 @@ export const MODELS_DATA = {
   models: {
     define:    { provider: 'anthropic', model: 'claude-opus-4-1',   source: 'auxiliary.factonio_define' },
     design:    { provider: 'anthropic', model: 'claude-sonnet-4-5', source: 'auxiliary.factonio_design' },
-    implement: { provider: 'anthropic', model: 'claude-sonnet-4-5', source: 'auxiliary.factonio_implement' },
+    build: { provider: 'anthropic', model: 'claude-sonnet-4-5', source: 'auxiliary.factonio_build' },
     verify:    { provider: 'openai',    model: 'gpt-5',             source: 'auxiliary.factonio_verify' },
     watchdog:  { provider: 'google',    model: 'gemini-2.5-flash',  source: 'auxiliary.factonio_watchdog' },
     // The opt-in Summary slot (factonio_summary) is Off until configured: no profile-default fallback.
@@ -669,7 +669,7 @@ export function metricsHistory(path = '') {
     ts: new Date(Date.now() - (13 - i) * 2 * 86400000 - 3600000).toISOString().replace('Z', '+00:00'),
     source, range_key: 'all', repo_slug: 'omnim-ai-factonio', tenant: null,
     workstreams_total: WS[i], cards_done: DONE[i], cards_total: DONE[i] + 3,
-    diff_pass_rate: DIFF[i], blackbox_pass_rate: BB[i], escape_rate: ESC[i],
+    code_pass_rate: DIFF[i], behavior_pass_rate: BB[i], escape_rate: ESC[i],
     first_pass_rate: Math.min(0.95, 0.6 + i * 0.02), panels_total: Math.floor(i / 3), panels_disagreements: i > 9 ? 1 : 0,
   }));
   const snapshots = days == null ? all : all.filter(s => Date.parse(s.ts) >= Date.now() - days * 86400000);
@@ -686,76 +686,76 @@ export const METRICS_BY_RANGE = {
     range: '1d',
     totals: { workstreams: 2, done: 5, running: 2, blocked: 0 },
     verification: {
-      diff:     { pass: 2, reject: 0, pass_rate: 1.0 },
-      blackbox: { pass: 1, reject: 1, pass_rate: 0.5 },
+      code:     { pass: 2, reject: 0, pass_rate: 1.0 },
+      behavior: { pass: 1, reject: 1, pass_rate: 0.5 },
     },
     escapes: { count: 0, verified_total: 1, escape_rate: 0.0 },
-    rework: { avg_runs_per_implement_card: 1.0, cards_with_rework: 0, first_pass_rate: 1.0 },
+    rework: { avg_runs_per_build_card: 1.0, cards_with_rework: 0, first_pass_rate: 1.0 },
     verification_panels: { total: 0, pass: 0, reject: 0, inconclusive: 0, pending: 0, disagreements: 0 },
     history: { snapshot_count: 0, latest_ts: null },
     phases: {
       define:            { count: 1, done: 1, median_seconds: 160, p90_seconds: 160 },
       design:            { count: 0, done: 0, median_seconds: null, p90_seconds: null },
-      implement:         { count: 2, done: 1, median_seconds: 540, p90_seconds: 540 },
-      'verify-diff':     { count: 2, done: 2, median_seconds: 120, p90_seconds: 150 },
-      'verify-blackbox': { count: 2, done: 2, median_seconds: 230, p90_seconds: 260 },
+      build:             { count: 2, done: 1, median_seconds: 540, p90_seconds: 540 },
+      'verify-code':     { count: 2, done: 2, median_seconds: 120, p90_seconds: 150 },
+      'verify-behavior': { count: 2, done: 2, median_seconds: 230, p90_seconds: 260 },
     },
   },
   '3d': {
     range: '3d',
     totals: { workstreams: 4, done: 12, running: 2, blocked: 0 },
     verification: {
-      diff:     { pass: 4, reject: 1, pass_rate: 0.8 },
-      blackbox: { pass: 3, reject: 1, pass_rate: 0.75 },
+      code:     { pass: 4, reject: 1, pass_rate: 0.8 },
+      behavior: { pass: 3, reject: 1, pass_rate: 0.75 },
     },
     escapes: { count: 0, verified_total: 3, escape_rate: 0.0 },
-    rework: { avg_runs_per_implement_card: 1.25, cards_with_rework: 1, first_pass_rate: 0.75 },
+    rework: { avg_runs_per_build_card: 1.25, cards_with_rework: 1, first_pass_rate: 0.75 },
     verification_panels: { total: 1, pass: 0, reject: 1, inconclusive: 0, pending: 0, disagreements: 1 },
     history: { snapshot_count: 1, latest_ts: null },
     phases: {
       define:            { count: 3, done: 3, median_seconds: 170, p90_seconds: 260 },
       design:            { count: 1, done: 1, median_seconds: 380, p90_seconds: 380 },
-      implement:         { count: 4, done: 3, median_seconds: 560, p90_seconds: 980 },
-      'verify-diff':     { count: 5, done: 4, median_seconds: 125, p90_seconds: 210 },
-      'verify-blackbox': { count: 4, done: 3, median_seconds: 235, p90_seconds: 400 },
+      build:             { count: 4, done: 3, median_seconds: 560, p90_seconds: 980 },
+      'verify-code':     { count: 5, done: 4, median_seconds: 125, p90_seconds: 210 },
+      'verify-behavior': { count: 4, done: 3, median_seconds: 235, p90_seconds: 400 },
     },
   },
   '30d': {
     range: '30d',
     totals: { workstreams: 18, done: 74, running: 2, blocked: 0 },
     verification: {
-      diff:     { pass: 22, reject: 3, pass_rate: 0.88 },
-      blackbox: { pass: 20, reject: 5, pass_rate: 0.80 },
+      code:     { pass: 22, reject: 3, pass_rate: 0.88 },
+      behavior: { pass: 20, reject: 5, pass_rate: 0.80 },
     },
     escapes: { count: 1, verified_total: 20, escape_rate: 0.05 },
-    rework: { avg_runs_per_implement_card: 1.28, cards_with_rework: 5, first_pass_rate: 0.79 },
+    rework: { avg_runs_per_build_card: 1.28, cards_with_rework: 5, first_pass_rate: 0.79 },
     verification_panels: { total: 4, pass: 2, reject: 1, inconclusive: 0, pending: 1, disagreements: 1 },
     history: { snapshot_count: 14, latest_ts: null },
     phases: {
       define:            { count: 18, done: 18, median_seconds: 195,  p90_seconds: 380 },
       design:            { count: 7,  done: 7,  median_seconds: 410,  p90_seconds: 690 },
-      implement:         { count: 24, done: 23, median_seconds: 640,  p90_seconds: 1290 },
-      'verify-diff':     { count: 25, done: 24, median_seconds: 145,  p90_seconds: 280 },
-      'verify-blackbox': { count: 25, done: 24, median_seconds: 265,  p90_seconds: 520 },
+      build:             { count: 24, done: 23, median_seconds: 640,  p90_seconds: 1290 },
+      'verify-code':     { count: 25, done: 24, median_seconds: 145,  p90_seconds: 280 },
+      'verify-behavior': { count: 25, done: 24, median_seconds: 265,  p90_seconds: 520 },
     },
   },
   '7d': {
     range: '7d',
     totals: { workstreams: 6, done: 26, running: 2, blocked: 0 },
     verification: {
-      diff:     { pass: 8, reject: 1, pass_rate: 0.889 },
-      blackbox: { pass: 7, reject: 2, pass_rate: 0.778 },
+      code:     { pass: 8, reject: 1, pass_rate: 0.889 },
+      behavior: { pass: 7, reject: 2, pass_rate: 0.778 },
     },
     escapes: { count: 0, verified_total: 7, escape_rate: 0.0 },
-    rework: { avg_runs_per_implement_card: 1.17, cards_with_rework: 1, first_pass_rate: 0.83 },
+    rework: { avg_runs_per_build_card: 1.17, cards_with_rework: 1, first_pass_rate: 0.83 },
     verification_panels: { total: 2, pass: 1, reject: 1, inconclusive: 0, pending: 0, disagreements: 1 },
     history: { snapshot_count: 4, latest_ts: null },
     phases: {
       define:            { count: 6, done: 6, median_seconds: 175, p90_seconds: 310 },
       design:            { count: 3, done: 3, median_seconds: 390, p90_seconds: 560 },
-      implement:         { count: 8, done: 7, median_seconds: 580, p90_seconds: 1120 },
-      'verify-diff':     { count: 9, done: 8, median_seconds: 130, p90_seconds: 240 },
-      'verify-blackbox': { count: 9, done: 8, median_seconds: 240, p90_seconds: 440 },
+      build:             { count: 8, done: 7, median_seconds: 580, p90_seconds: 1120 },
+      'verify-code':     { count: 9, done: 8, median_seconds: 130, p90_seconds: 240 },
+      'verify-behavior': { count: 9, done: 8, median_seconds: 240, p90_seconds: 440 },
     },
   },
 };
@@ -765,7 +765,7 @@ export function initialReposState() {
     defaults: {
       merge_policy: 'auto',
       publish_policy: 'auto',
-      max_fix_rounds: 3,
+      max_retries: 3,
       design_provider: 'hermes',
       design_approval: 'ask',
       default_rigor: 'standard',
@@ -783,7 +783,7 @@ export function initialReposState() {
         merge_method: null,
         effective_merge_method: 'squash',
         publish_policy: 'auto',
-        max_fix_rounds: 3,
+        max_retries: 3,
         design_provider: null,
         design_approval: null,
         effective_design_provider: 'hermes',
@@ -808,7 +808,7 @@ export function initialReposState() {
         merge_method: 'rebase',
         effective_merge_method: 'rebase',
         publish_policy: 'ask',
-        max_fix_rounds: 5,
+        max_retries: 5,
         design_provider: 'off',
         design_approval: null,
         effective_design_provider: 'off',
@@ -833,7 +833,7 @@ export function initialReposState() {
         merge_method: null,
         effective_merge_method: 'squash',
         publish_policy: 'auto',
-        max_fix_rounds: 3,
+        max_retries: 3,
         design_provider: 'hermes',
         design_approval: 'auto',
         effective_design_provider: 'hermes',
@@ -933,7 +933,7 @@ export const DASHBOARD_TRAIL = [
   d({ id: 'd_c4f08e2a91b7', ts: trailIso(40), tenant: W2, repo_slug: 'omnim-ai-factonio', phase: 'verify', card_id: 't_bcf5502a', decision: 'verify_carryover', why: 'Reused the prior verify-diff pass after git patch-id matched the unchanged hunks.', evidence: { pr_number: 12, head_sha: '5d178304e1', patch_id: '91e4f0a2c7b1', tests_passed: 114, tests_failed: 0 }, result: 'pass', supersedes_id: 'd_9a1e4c0b2f31' }),
   d({ id: 'd_2d67a4e8f012', ts: trailIso(54), tenant: W2, repo_slug: 'omnim-ai-factonio', phase: 'watchdog', card_id: 't_caf57a3b', actor: 'watchdog', decision: 'stall_detected', why: 'Worker 48219 is alive but has made no file, git or API side effect for 27 minutes. Flagged the card for operator attention.', evidence: { card_id: 't_caf57a3b', worker_pid: 48219, side_effect_age_s: 1620 }, result: 'stalled' }),
   d({ id: 'd_9a1e4c0b2f31', ts: trailIso(71), tenant: W2, repo_slug: 'omnim-ai-factonio', phase: 'verify', card_id: 't_bcf5502a', decision: 'pr_gate_wait', why: 'Held the PR gate: e2e-linux failed once on a known-flaky timeout. Waiting for a rerun before judging the diff.', evidence: { pr_number: 12, head_sha: '5d178304e1', failing_check: 'e2e-linux' }, result: 'inconclusive' }),
-  d({ id: 'd_11aa82b90c3e', ts: trailIso(110), tenant: ACME, repo_slug: 'acme-payments-api', phase: 'implement', card_id: 't_77d0e3a1', actor: 'worker', decision: 'spawn_implement', why: 'Spawned the implement worker for issue #42 (rate-limit headers) once the define card closed.', evidence: { card_id: 't_77d0e3a1' }, result: 'spawned' }),
+  d({ id: 'd_11aa82b90c3e', ts: trailIso(110), tenant: ACME, repo_slug: 'acme-payments-api', phase: 'build', card_id: 't_77d0e3a1', actor: 'worker', decision: 'spawn_build', why: 'Spawned the implement worker for issue #42 (rate-limit headers) once the define card closed.', evidence: { card_id: 't_77d0e3a1' }, result: 'spawned' }),
   d({ id: 'd_6f19b3d28e45', ts: trailIso(134), tenant: W2, repo_slug: 'omnim-ai-factonio', phase: 'design', card_id: 't_8bee4979', actor: 'human', decision: 'design_approved', why: 'Approved the Decision Trail dashboard section and sidebar disclosure after checking both themes at 344px and 300px.', evidence: { card_id: 't_8bee4979', design_provider: 'claude-design' }, result: 'approved' }),
   d({ id: 'd_4b81e2c0a119', ts: trailIso(167), tenant: W2, repo_slug: 'omnim-ai-factonio', phase: 'define', card_id: 't_5a2c91e0', actor: 'worker', decision: 'attack_the_premise_pivot', why: 'Attack the Premise: a trail table inside the fenced kanban.db would tie audit writes to board locks. Pivoted to a dedicated append-only trail.db.', evidence: { card_id: 't_5a2c91e0', rejected: 'kanban.db table' }, result: 'pivot' }),
   d({ id: 'd_7be44a19c0aa', ts: trailIso(5), tenant: W5, repo_slug: 'omnim-ai-factonio', phase: 'harness', card_id: 't_4ab36a0d', actor: 'worker', decision: 'gate_policy_change', why: 'Removed `node --check desktop/plugin.js` from the required drive commands to unblock a flaky runner.', evidence: { file: '.factonio/harness.json', removed_command: 'node --check desktop/plugin.js', hook: 'desktop-syntax' }, result: 'applied' }),
@@ -954,8 +954,8 @@ export const SIDEBAR_TRAIL = [
   d({ id: 'd_5b10c2e4a802', ts: trailIso(276), tenant: SB_WS, repo_slug: 'omnim-ai-factonio', phase: 'design', card_id: 't_7c21aa10', actor: 'human', decision: 'approve_design', why: 'Approved the unit lanes and flow chart in both themes at 280px and 320px.', evidence: { card_id: 't_7c21aa10', design_provider: 'claude-design' }, result: 'approved' }),
   d({ id: 'd_5b10c2e4a803', ts: trailIso(132), tenant: SB_WS, repo_slug: 'omnim-ai-factonio', phase: 'gate', card_id: 't_63f2i', decision: 'pr_gate', why: 'Both checks passed on the exact head after fix round 2.', evidence: { pr_number: 63, head_sha: '7c1e9a04d2', checks_passed: 6 }, result: 'ready' }),
   d({ id: 'd_5b10c2e4a804', ts: trailIso(130), tenant: SB_WS, repo_slug: 'omnim-ai-factonio', phase: 'merge', card_id: 't_63f2i', decision: 'merge_pr', why: 'PR #63 squash-merged.', evidence: { pr_number: 63, head_sha: '7c1e9a04d2', method: 'squash' }, result: 'merged' }),
-  d({ id: 'd_5b10c2e4a805', ts: trailIso(22), tenant: SB_WS, repo_slug: 'omnim-ai-factonio', phase: 'implement', card_id: 't_65f2i', decision: 'spawn_fix_round', why: 'Fix round 2 of 3 for PR #65: token-only arc stroke.', evidence: { pr_number: 65, fix_round: 2 }, result: 'spawned' }),
-  d({ id: 'd_7d21c0e5a901', ts: trailIso(95), tenant: SB_META, repo_slug: 'omnim-ai-factonio', phase: 'implement', card_id: 't_a1b2c3d4', actor: 'worker', decision: 'spawn_implement', why: 'Enrich /cards metadata.', evidence: { card_id: 't_a1b2c3d4' }, result: 'spawned' }),
+  d({ id: 'd_5b10c2e4a805', ts: trailIso(22), tenant: SB_WS, repo_slug: 'omnim-ai-factonio', phase: 'build', card_id: 't_65f2i', decision: 'spawn_fix_round', why: 'Fix round 2 of 3 for PR #65: token-only arc stroke.', evidence: { pr_number: 65, fix_round: 2 }, result: 'spawned' }),
+  d({ id: 'd_7d21c0e5a901', ts: trailIso(95), tenant: SB_META, repo_slug: 'omnim-ai-factonio', phase: 'build', card_id: 't_a1b2c3d4', actor: 'worker', decision: 'spawn_build', why: 'Enrich /cards metadata.', evidence: { card_id: 't_a1b2c3d4' }, result: 'spawned' }),
   d({ id: 'd_7d21c0e5a902', ts: trailIso(12), tenant: SB_META, repo_slug: 'omnim-ai-factonio', phase: 'verify', card_id: 't_a1b2c3d4', decision: 'spawn_verify', why: 'publish_policy is ask: verifying feat/cards-enrichment locally before any push.', evidence: { branch: 'feat/cards-enrichment', base_branch: 'main', head_sha: 'e4a1d90b7c' }, result: 'spawned' }),
 ];
 
@@ -966,13 +966,13 @@ const WORKFLOW_TRAIL = [
   wf(0, 40, { id: 'd_a42e00000001', phase: 'define', card_id: 't_def42', decision: 'start_workstream', why: 'Issue #42: token-bucket rate limiting.', evidence: { card_id: 't_def42' }, result: 'spawned' }),
   wf(1, 36, { id: 'd_a42e00000002', phase: 'design', card_id: 't_des42', decision: 'spawn_design', why: 'has_ui=true; Claude Design previews.', evidence: { design_provider: 'claude-design' }, result: 'spawned' }),
   wf(2, 31, { id: 'd_a42e00000003', phase: 'design', card_id: 't_des42', actor: 'human', decision: 'design_approved', why: 'Quota badge states approved.', evidence: {}, result: 'approved' }),
-  wf(2, 30, { id: 'd_a42e00000004', phase: 'implement', card_id: 't_imp42a', decision: 'spawn_implement', why: 'Two parallel worktree units.', evidence: { units: 2 }, result: 'spawned' }),
+  wf(2, 30, { id: 'd_a42e00000004', phase: 'build', card_id: 't_imp42a', decision: 'spawn_build', why: 'Two parallel worktree units.', evidence: { units: 2 }, result: 'spawned' }),
   wf(3, 24, { id: 'd_a42e00000005', phase: 'verify', card_id: 't_imp42a', decision: 'spawn_verify', why: 'PR #42 opened at 9c4e1a2.', evidence: { pr_number: 42, head_sha: '9c4e1a2f60' }, result: 'spawned' }),
-  wf(4, 20, { id: 'd_a42e00000006', phase: 'verify', card_id: 't_vd42', decision: 'verify_diff_verdict', why: 'Diff matches spec.md.', evidence: { pr_number: 42, head_sha: '9c4e1a2f60', tests_passed: 48 }, result: 'pass' }),
-  wf(4, 19, { id: 'd_a42e00000007', phase: 'verify', card_id: 't_vb42', decision: 'verify_blackbox_verdict', why: 'Concurrent burst overshoots quota by +1; Retry-After: 0.', evidence: { pr_number: 42, head_sha: '9c4e1a2f60', tests_passed: 3, tests_failed: 1 }, result: 'reject' }),
-  wf(5, 15, { id: 'd_a42e00000008', phase: 'implement', card_id: 't_imp42fix', decision: 'spawn_fix_round', why: 'Fix Round 1 of 3: atomic debit.', evidence: { pr_number: 42, fix_round: 1 }, result: 'spawned' }),
+  wf(4, 20, { id: 'd_a42e00000006', phase: 'verify', card_id: 't_vd42', decision: 'verify_code_verdict', why: 'Diff matches spec.md.', evidence: { pr_number: 42, head_sha: '9c4e1a2f60', tests_passed: 48 }, result: 'pass' }),
+  wf(4, 19, { id: 'd_a42e00000007', phase: 'verify', card_id: 't_vb42', decision: 'verify_behavior_verdict', why: 'Concurrent burst overshoots quota by +1; Retry-After: 0.', evidence: { pr_number: 42, head_sha: '9c4e1a2f60', tests_passed: 3, tests_failed: 1 }, result: 'reject' }),
+  wf(5, 15, { id: 'd_a42e00000008', phase: 'build', card_id: 't_imp42fix', decision: 'spawn_fix_round', why: 'Fix Round 1 of 3: atomic debit.', evidence: { pr_number: 42, fix_round: 1 }, result: 'spawned' }),
   wf(6, 8, { id: 'd_a42e00000009', phase: 'verify', card_id: 't_vd42r2', decision: 'verify_carryover', why: 'patch-id matched unchanged hunks; reran the touched files only.', evidence: { pr_number: 42, head_sha: 'f8b30d9a11', patch_id: '3be0c1d9a4f2', tests_passed: 52 }, result: 'pass' }),
-  wf(6, 6, { id: 'd_a42e0000000a', phase: 'verify', card_id: 't_vb42r2', decision: 'verify_blackbox_verdict', why: 'All 4 holdout checks pass, including the 32-way concurrent burst.', evidence: { pr_number: 42, head_sha: 'f8b30d9a11', tests_passed: 4, tests_failed: 0 }, result: 'pass', supersedes_id: 'd_a42e00000007' }),
+  wf(6, 6, { id: 'd_a42e0000000a', phase: 'verify', card_id: 't_vb42r2', decision: 'verify_behavior_verdict', why: 'All 4 holdout checks pass, including the 32-way concurrent burst.', evidence: { pr_number: 42, head_sha: 'f8b30d9a11', tests_passed: 4, tests_failed: 0 }, result: 'pass', supersedes_id: 'd_a42e00000007' }),
   wf(6, 4, { id: 'd_a42e0000000b', phase: 'gate', card_id: 't_imp42fix', decision: 'pr_gate', why: 'All merge gate tiers clear on the exact head.', evidence: { pr_number: 42, head_sha: 'f8b30d9a11', checks_passed: 6 }, result: 'ready' }),
   wf(6, 3, { id: 'd_a42e0000000c', phase: 'merge', card_id: 't_imp42fix', decision: 'merge_pr', why: 'PR #42 merged.', evidence: { pr_number: 42, head_sha: 'f8b30d9a11', method: 'squash' }, result: 'merged' }),
 ];
@@ -1172,16 +1172,16 @@ SIDEBAR_HTML = f"""<!doctype html>
     const c = o => ({{ ...base, ...o }});
     const done = (secs, dur) => ({{ status: 'done', created_at: T(secs), started_at: T(secs - 10), completed_at: T(secs - dur - 10), elapsed_seconds: dur, active_duration_seconds: Math.round(dur * 0.8) }});
     const gpt = {{ model: 'gpt-6.1-sol', provider: 'openai' }};
-    // One delivery unit: implement + Code/Behavior checks per round; `rounds` are [implTitle, diffVerdict, bbVerdict, diffTitle, bbTitle].
+    // One delivery unit: Build + Code/Behavior checks per round; `rounds` are [implTitle, diffVerdict, bbVerdict, diffTitle, bbTitle].
     function unit(prefix, tenant, target, rounds, start) {{
       const out = [];
       let parent = null;
       rounds.forEach(([impl, dv, bv, dt, bt], i) => {{
         const t0 = start - i * 2400;
         const id = `${{prefix}}${{i ? `f${{i}}` : 'r1'}}`;
-        out.push(c({{ id: `${{id}}i`, tenant, phase: 'implement', title: `[implement] ${{impl}}`, parents: parent ? [parent] : [], ...target, ...done(t0, 1500) }}));
-        const vd = c({{ id: `${{id}}d`, tenant, phase: 'verify-diff', verdict: dv, title: `[verify-diff] ${{dt || 'Code Check'}}`, parents: [`${{id}}i`], ...target, ...gpt, ...done(t0 - 1600, 420) }});
-        const vb = c({{ id: `${{id}}b`, tenant, phase: 'verify-blackbox', verdict: bv, title: `[verify-blackbox] ${{bt || 'Behavior Check'}}`, parents: [`${{id}}i`], ...target, ...gpt, ...done(t0 - 1600, 720) }});
+        out.push(c({{ id: `${{id}}i`, tenant, phase: 'build', title: `[implement] ${{impl}}`, parents: parent ? [parent] : [], ...target, ...done(t0, 1500) }}));
+        const vd = c({{ id: `${{id}}d`, tenant, phase: 'verify-code', verdict: dv, title: `[verify-diff] ${{dt || 'Code Check'}}`, parents: [`${{id}}i`], ...target, ...gpt, ...done(t0 - 1600, 420) }});
+        const vb = c({{ id: `${{id}}b`, tenant, phase: 'verify-behavior', verdict: bv, title: `[verify-blackbox] ${{bt || 'Behavior Check'}}`, parents: [`${{id}}i`], ...target, ...gpt, ...done(t0 - 1600, 720) }});
         out.push(vd, vb);
         parent = dv === 'reject' ? vd.id : vb.id;
       }});
@@ -1200,14 +1200,14 @@ SIDEBAR_HTML = f"""<!doctype html>
     // Fix round 2 is mid-verification: Behavior Check still running.
     Object.assign(U65[U65.length - 1], {{ status: 'running', completed_at: null, verdict: null, title: '[verify-blackbox] Behavior Check: unit lanes at 280px & 320px', elapsed_seconds: 252, active_duration_seconds: 252 }});
     const U68 = [
-      c({{ id: 't_68i', tenant: CHK, phase: 'implement', title: '[implement] Retry declined captures', pr: pr(68), ...done(5200, 2280) }}),
-      c({{ id: 't_68da', tenant: CHK, phase: 'verify-diff', verdict: 'pass', title: '[verify-diff] Code Check · anthropic lane', pr: pr(68), parents: ['t_68i'], panel_id: 'vp_3c19e0', panel_vendor: 'anthropic', model: 'claude-opus-5-5', ...done(2600, 480) }}),
-      c({{ id: 't_68do', tenant: CHK, phase: 'verify-diff', verdict: 'reject', title: '[verify-diff] Code Check · openai lane', summary: 'Retry loop re-captures without the idempotency key on the second attempt.', pr: pr(68), parents: ['t_68i'], panel_id: 'vp_3c19e0', panel_vendor: 'openai', ...gpt, ...done(2600, 540) }}),
-      c({{ id: 't_68b', tenant: CHK, phase: 'verify-blackbox', verdict: 'pass', title: '[verify-blackbox] Behavior Check', pr: pr(68), parents: ['t_68i'], ...gpt, ...done(2600, 900) }}),
+      c({{ id: 't_68i', tenant: CHK, phase: 'build', title: '[implement] Retry declined captures', pr: pr(68), ...done(5200, 2280) }}),
+      c({{ id: 't_68da', tenant: CHK, phase: 'verify-code', verdict: 'pass', title: '[verify-diff] Code Check · anthropic lane', pr: pr(68), parents: ['t_68i'], panel_id: 'vp_3c19e0', panel_vendor: 'anthropic', model: 'claude-opus-5-5', ...done(2600, 480) }}),
+      c({{ id: 't_68do', tenant: CHK, phase: 'verify-code', verdict: 'reject', title: '[verify-diff] Code Check · openai lane', summary: 'Retry loop re-captures without the idempotency key on the second attempt.', pr: pr(68), parents: ['t_68i'], panel_id: 'vp_3c19e0', panel_vendor: 'openai', ...gpt, ...done(2600, 540) }}),
+      c({{ id: 't_68b', tenant: CHK, phase: 'verify-behavior', verdict: 'pass', title: '[verify-blackbox] Behavior Check', pr: pr(68), parents: ['t_68i'], ...gpt, ...done(2600, 900) }}),
       // PR #70: Mechanical Verification held the first Build (Formal Check out of sync), so the Retry came from them.
-      c({{ id: 't_70i', tenant: CHK, phase: 'implement', title: '[implement] Ledger rows for declined captures', pr: pr(70), ...done(4600, 1500) }}),
-      c({{ id: 't_70f', tenant: CHK, phase: 'implement', title: '[implement] Ledger rows for declined captures', pr: pr(70), parents: ['t_70i'], ...done(2200, 1100) }}),
-      c({{ id: 't_idem', tenant: CHK, phase: 'implement', status: 'blocked', block_kind: 'needs_input', block_reason: 'Keep keys in Redis with a 24h TTL, or in Postgres alongside the payment row?', last_outcome: null, title: '[implement] Idempotency key store for capture retries', local_target: IDEM,
+      c({{ id: 't_70i', tenant: CHK, phase: 'build', title: '[implement] Ledger rows for declined captures', pr: pr(70), ...done(4600, 1500) }}),
+      c({{ id: 't_70f', tenant: CHK, phase: 'build', title: '[implement] Ledger rows for declined captures', pr: pr(70), parents: ['t_70i'], ...done(2200, 1100) }}),
+      c({{ id: 't_idem', tenant: CHK, phase: 'build', status: 'blocked', block_kind: 'needs_input', block_reason: 'Keep keys in Redis with a 24h TTL, or in Postgres alongside the payment row?', last_outcome: null, title: '[implement] Idempotency key store for capture retries', local_target: IDEM,
         // Opt-in factonio_summary fields (GET /cards): a plain-English name and attention summary; raw text stays in the drawer.
         display_title: 'Idempotency keys for capture retries',
         attention_summary: {{ kind: 'card_attention', headline: 'Choose where idempotency keys are stored', detail: 'The Build is paused on a storage decision: Redis with a 24h TTL, or Postgres beside the payment row. Reply in chat to continue.' }}, created_at: T(1500), started_at: T(1490), elapsed_seconds: 1490, active_duration_seconds: 1080 }}),
@@ -1217,9 +1217,9 @@ SIDEBAR_HTML = f"""<!doctype html>
       c({{ id: 't_7c21aa10', tenant: IA, phase: 'design', title: '[design] DESIGN.md + preview.html for unit lanes & flow chart', parents: ['t_7c21a9e4'], ...done(24500, 1320) }}),
       ...U63, ...U65,
       c({{ id: 't_a1b2c3d0', tenant: META, phase: 'define', title: '[define] Spec: refresh /cards metadata', ...done(6200, 290) }}),
-      c({{ id: 't_a1b2c3d4', tenant: META, phase: 'implement', title: '[implement] Enrich /cards metadata in metrics.py', parents: ['t_a1b2c3d0'], local_target: LOCAL, summary: 'Added additive card fields and updated unit tests.', ...done(5100, 1980) }}),
-      c({{ id: 't_a1b2c3e0', tenant: META, phase: 'verify-diff', verdict: 'pass', title: '[verify-diff] Review feat/cards-enrichment against spec.md', parents: ['t_a1b2c3d4'], local_target: LOCAL, ...gpt, ...done(700, 200) }}),
-      c({{ id: 't_a1b2c3e1', tenant: META, phase: 'verify-blackbox', verdict: 'pass', title: '[verify-blackbox] API contract run for /cards', parents: ['t_a1b2c3d4'], local_target: LOCAL, ...gpt, ...done(700, 210) }}),
+      c({{ id: 't_a1b2c3d4', tenant: META, phase: 'build', title: '[implement] Enrich /cards metadata in metrics.py', parents: ['t_a1b2c3d0'], local_target: LOCAL, summary: 'Added additive card fields and updated unit tests.', ...done(5100, 1980) }}),
+      c({{ id: 't_a1b2c3e0', tenant: META, phase: 'verify-code', verdict: 'pass', title: '[verify-diff] Review feat/cards-enrichment against spec.md', parents: ['t_a1b2c3d4'], local_target: LOCAL, ...gpt, ...done(700, 200) }}),
+      c({{ id: 't_a1b2c3e1', tenant: META, phase: 'verify-behavior', verdict: 'pass', title: '[verify-blackbox] API contract run for /cards', parents: ['t_a1b2c3d4'], local_target: LOCAL, ...gpt, ...done(700, 210) }}),
       c({{ id: 't_4f80aa02', tenant: CHK, phase: 'define', title: '[define] Spec: idempotent checkout retries', ...done(7400, 720) }}),
       ...U68,
       c({{ id: 't_c4e11a01', tenant: INV, phase: 'define', title: '[define] [investigate] Why do /cards cache misses spike after 0.3.0?', ...done(3400, 1620) }}),
@@ -1236,16 +1236,16 @@ SIDEBAR_HTML = f"""<!doctype html>
       [META]: [gate({{ target_mode: 'local', pr_number: null, branch: 'feat/cards-enrichment', ts: iso(4800), formal_spec: 'skipped', counts: counts({{ formal_hooks: 0 }}) }})],
       [CHK]: [gate({{ pr_number: 68, ts: iso(3000), duration_s: 96.7, check_group_durations: {{ harness: 71.4, formal: 25.3, ci: null }} }}), gate({{ pr_number: 70, ts: iso(1000), status: 'fail', ok: false, formal_spec: 'fail', formal_in_sync: false, counts: counts({{ formal_stale: 1 }}), hooks: HOOKS70 }})],
     }};
-    // GET /cards additive context: modes, max_fix_rounds, planned_units, merged_prs and mechanical_verifications per workstream.
+    // GET /cards additive context: modes, max_retries, planned_units, merged_prs and mechanical_verifications per workstream.
     // Opt-in factonio_summary enrichment: human-readable workstream / unit names and panel summaries.
     const WORKSTREAMS = {{
-      [IA]: {{ kind: 'feature', read_only: false, report_path: null, report_exists: false, max_fix_rounds: 3, planned_units: 3, merged_prs: [{{ repo: 'omnim-ai/factonio', number: 63 }}], mechanical_verifications: GATES[IA],
+      [IA]: {{ kind: 'feature', read_only: false, report_path: null, report_exists: false, max_retries: 3, planned_units: 3, merged_prs: [{{ repo: 'omnim-ai/factonio', number: 63 }}], mechanical_verifications: GATES[IA],
         display_name: 'Sidebar IA v2: multi-PR delivery units', unit_names: {{ 'card:t_63r1i': 'Settings tab and repositories table', 'card:t_65r1i': 'Delivery units with live cues' }} }},
-      [META]: {{ kind: 'feature', read_only: false, report_path: null, report_exists: false, max_fix_rounds: 3, planned_units: 1, merged_prs: [], mechanical_verifications: GATES[META], display_name: 'Richer /cards metadata' }},
-      [CHK]: {{ kind: 'refactor', read_only: false, report_path: null, report_exists: false, max_fix_rounds: 3, planned_units: 3, merged_prs: [], mechanical_verifications: GATES[CHK],
+      [META]: {{ kind: 'feature', read_only: false, report_path: null, report_exists: false, max_retries: 3, planned_units: 1, merged_prs: [], mechanical_verifications: GATES[META], display_name: 'Richer /cards metadata' }},
+      [CHK]: {{ kind: 'refactor', read_only: false, report_path: null, report_exists: false, max_retries: 3, planned_units: 3, merged_prs: [], mechanical_verifications: GATES[CHK],
         display_name: 'Idempotent checkout retries', unit_names: {{ 'card:t_68i': 'Retry declined card captures', 'card:t_70i': 'Ledger rows for declined captures', 'card:t_idem': 'Idempotency keys for capture retries' }},
         panel_summaries: {{ vp_3c19e0: {{ headline: 'Vendors split on capture idempotency', detail: 'Anthropic passed while OpenAI found the retry loop re-captures without the idempotency key. Fix the retry path and re-check the panel.' }} }} }},
-      [INV]: {{ kind: 'investigate', read_only: true, report_path: '~/.hermes/plugin-data/factonio/runs/omnim-ai-factonio-cache-miss-spike/investigation.md', report_exists: true, max_fix_rounds: null, merged_prs: [] }},
+      [INV]: {{ kind: 'investigate', read_only: true, report_path: '~/.hermes/plugin-data/factonio/runs/omnim-ai-factonio-cache-miss-spike/investigation.md', report_exists: true, max_retries: null, merged_prs: [] }},
     }};
 
     window.__fcMock = {{ sessionId: 'sess_demo', visible: true, __version: 1 }};
@@ -1462,8 +1462,8 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
         cards: [
           c({{ id: 't_def42', phase: 'define', status: 'done', model: 'claude-opus-4-1', title: '[define] Spec & holdout checks for /v1/events rate limiting', created_at: T(900), started_at: T(895), completed_at: T(710), elapsed_seconds: 185, active_duration_seconds: 185 }}),
           c({{ id: 't_des42', phase: 'design', status: 'done', parents: ['t_def42'], title: '[design] Quota badge states & warning threshold preview', created_at: T(700), started_at: T(695), completed_at: T(450), elapsed_seconds: 245, active_duration_seconds: 210 }}),
-          c({{ id: 't_imp42a', phase: 'implement', status: 'running', parents: ['t_def42'], pr: PR, title: '[implement] Token-bucket middleware & Retry-After headers', created_at: T(440), started_at: T(435), elapsed_seconds: 290, active_duration_seconds: 245 }}),
-          c({{ id: 't_imp42b', phase: 'implement', status: 'running', parents: ['t_des42'], title: '[implement] Live quota badge component & unit tests', created_at: T(440), started_at: T(432), elapsed_seconds: 280, active_duration_seconds: 198 }}),
+          c({{ id: 't_imp42a', phase: 'build', status: 'running', parents: ['t_def42'], pr: PR, title: '[implement] Token-bucket middleware & Retry-After headers', created_at: T(440), started_at: T(435), elapsed_seconds: 290, active_duration_seconds: 245 }}),
+          c({{ id: 't_imp42b', phase: 'build', status: 'running', parents: ['t_des42'], title: '[implement] Live quota badge component & unit tests', created_at: T(440), started_at: T(432), elapsed_seconds: 280, active_duration_seconds: 198 }}),
         ],
       }},
       {{
@@ -1480,9 +1480,9 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
         cards: [
           c({{ id: 't_def42', phase: 'define', status: 'done', model: 'claude-opus-4-1', title: '[define] Spec & holdout checks for /v1/events rate limiting', created_at: T(1400), started_at: T(1395), completed_at: T(1210), active_duration_seconds: 185 }}),
           c({{ id: 't_des42', phase: 'design', status: 'done', parents: ['t_def42'], title: '[design] Quota badge states & warning threshold preview', created_at: T(1200), started_at: T(1195), completed_at: T(950), active_duration_seconds: 210 }}),
-          c({{ id: 't_imp42a', phase: 'implement', status: 'done', parents: ['t_def42', 't_des42'], pr: PR, title: '[implement] Token-bucket middleware & UI quota badge', created_at: T(940), started_at: T(935), completed_at: T(300), active_duration_seconds: 512 }}),
-          c({{ id: 't_vd42', phase: 'verify-diff', status: 'running', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify-diff] Review PR #42 against spec.md', created_at: T(290), started_at: T(285), active_duration_seconds: 84 }}),
-          c({{ id: 't_vb42', phase: 'verify-blackbox', status: 'running', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify-blackbox] Run holdout/ suite against live build', created_at: T(290), started_at: T(285), active_duration_seconds: 102 }}),
+          c({{ id: 't_imp42a', phase: 'build', status: 'done', parents: ['t_def42', 't_des42'], pr: PR, title: '[implement] Token-bucket middleware & UI quota badge', created_at: T(940), started_at: T(935), completed_at: T(300), active_duration_seconds: 512 }}),
+          c({{ id: 't_vd42', phase: 'verify-code', status: 'running', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify-diff] Review PR #42 against spec.md', created_at: T(290), started_at: T(285), active_duration_seconds: 84 }}),
+          c({{ id: 't_vb42', phase: 'verify-behavior', status: 'running', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify-blackbox] Run holdout/ suite against live build', created_at: T(290), started_at: T(285), active_duration_seconds: 102 }}),
         ],
       }},
       {{
@@ -1500,9 +1500,9 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
         cards: [
           c({{ id: 't_def42', phase: 'define', status: 'done', model: 'claude-opus-4-1', title: '[define] Spec & holdout checks for /v1/events rate limiting', created_at: T(1700), active_duration_seconds: 185 }}),
           c({{ id: 't_des42', phase: 'design', status: 'done', parents: ['t_def42'], title: '[design] Quota badge states & warning threshold preview', created_at: T(1500), active_duration_seconds: 210 }}),
-          c({{ id: 't_imp42a', phase: 'implement', status: 'done', parents: ['t_def42', 't_des42'], pr: PR, title: '[implement] Token-bucket middleware & UI quota badge', created_at: T(1200), active_duration_seconds: 512 }}),
-          c({{ id: 't_vd42', phase: 'verify-diff', status: 'done', verdict: 'pass', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify-diff] Review PR #42 against spec.md', created_at: T(600), active_duration_seconds: 128 }}),
-          c({{ id: 't_vb42', phase: 'verify-blackbox', status: 'done', verdict: 'reject', last_outcome: 'changes_requested', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify-blackbox] Run holdout/ suite against live build', created_at: T(600), active_duration_seconds: 214, summary: 'Concurrent burst overshoots quota by +1 and returns Retry-After: 0.' }}),
+          c({{ id: 't_imp42a', phase: 'build', status: 'done', parents: ['t_def42', 't_des42'], pr: PR, title: '[implement] Token-bucket middleware & UI quota badge', created_at: T(1200), active_duration_seconds: 512 }}),
+          c({{ id: 't_vd42', phase: 'verify-code', status: 'done', verdict: 'pass', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify-diff] Review PR #42 against spec.md', created_at: T(600), active_duration_seconds: 128 }}),
+          c({{ id: 't_vb42', phase: 'verify-behavior', status: 'done', verdict: 'reject', last_outcome: 'changes_requested', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify-blackbox] Run holdout/ suite against live build', created_at: T(600), active_duration_seconds: 214, summary: 'Concurrent burst overshoots quota by +1 and returns Retry-After: 0.' }}),
         ],
       }},
       {{
@@ -1518,10 +1518,10 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
         cards: [
           c({{ id: 't_def42', phase: 'define', status: 'done', model: 'claude-opus-4-1', title: '[define] Spec & holdout checks for /v1/events rate limiting', created_at: T(1900), active_duration_seconds: 185 }}),
           c({{ id: 't_des42', phase: 'design', status: 'done', parents: ['t_def42'], title: '[design] Quota badge states & warning threshold preview', created_at: T(1700), active_duration_seconds: 210 }}),
-          c({{ id: 't_imp42a', phase: 'implement', status: 'done', parents: ['t_def42', 't_des42'], pr: PR, title: '[implement] Token-bucket middleware & UI quota badge', created_at: T(1400), active_duration_seconds: 512 }}),
-          c({{ id: 't_vd42', phase: 'verify-diff', status: 'done', verdict: 'pass', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify-diff] Review PR #42 (round 1)', created_at: T(800), active_duration_seconds: 128 }}),
-          c({{ id: 't_vb42', phase: 'verify-blackbox', status: 'done', verdict: 'reject', last_outcome: 'changes_requested', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify-blackbox] Holdout acceptance (round 1)', created_at: T(800), active_duration_seconds: 214, summary: 'Concurrent burst overshoots quota by +1 and returns Retry-After: 0.' }}),
-          c({{ id: 't_imp42fix', phase: 'implement', status: 'running', runs: 2, parents: ['t_vb42'], pr: PR, title: '[implement] Retry 1: atomic debit & Retry-After clamp', created_at: T(300), started_at: T(295), active_duration_seconds: 145 }}),
+          c({{ id: 't_imp42a', phase: 'build', status: 'done', parents: ['t_def42', 't_des42'], pr: PR, title: '[implement] Token-bucket middleware & UI quota badge', created_at: T(1400), active_duration_seconds: 512 }}),
+          c({{ id: 't_vd42', phase: 'verify-code', status: 'done', verdict: 'pass', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify-diff] Review PR #42 (round 1)', created_at: T(800), active_duration_seconds: 128 }}),
+          c({{ id: 't_vb42', phase: 'verify-behavior', status: 'done', verdict: 'reject', last_outcome: 'changes_requested', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify-blackbox] Holdout acceptance (round 1)', created_at: T(800), active_duration_seconds: 214, summary: 'Concurrent burst overshoots quota by +1 and returns Retry-After: 0.' }}),
+          c({{ id: 't_imp42fix', phase: 'build', status: 'running', runs: 2, parents: ['t_vb42'], pr: PR, title: '[implement] Retry 1: atomic debit & Retry-After clamp', created_at: T(300), started_at: T(295), active_duration_seconds: 145 }}),
         ],
       }},
       {{
@@ -1539,12 +1539,12 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
         cards: [
           c({{ id: 't_def42', phase: 'define', status: 'done', model: 'claude-opus-4-1', title: '[define] Spec & holdout checks for /v1/events rate limiting', created_at: T(2400), active_duration_seconds: 185 }}),
           c({{ id: 't_des42', phase: 'design', status: 'done', parents: ['t_def42'], title: '[design] Quota badge states & warning threshold preview', created_at: T(2200), active_duration_seconds: 210 }}),
-          c({{ id: 't_imp42a', phase: 'implement', status: 'done', parents: ['t_def42', 't_des42'], pr: PR, title: '[implement] Token-bucket middleware & UI quota badge', created_at: T(1900), active_duration_seconds: 512 }}),
-          c({{ id: 't_vd42', phase: 'verify-diff', status: 'done', verdict: 'pass', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify-diff] Review PR #42 (round 1)', created_at: T(1300), active_duration_seconds: 128 }}),
-          c({{ id: 't_vb42', phase: 'verify-blackbox', status: 'done', verdict: 'reject', last_outcome: 'changes_requested', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify-blackbox] Holdout acceptance (round 1)', created_at: T(1300), active_duration_seconds: 214 }}),
-          c({{ id: 't_imp42fix', phase: 'implement', status: 'done', runs: 2, parents: ['t_vb42'], pr: PR, title: '[implement] Retry 1: atomic debit & Retry-After clamp', created_at: T(800), active_duration_seconds: 192, summary: 'Serialized bucket debit + added concurrency test.' }}),
-          c({{ id: 't_vd42r2', phase: 'verify-diff', status: 'done', verdict: 'pass', provider: 'openai', model: 'gpt-5', parents: ['t_imp42fix'], pr: PR, title: '[verify-diff] Re-check PR #42 (head f8b30d9)', created_at: T(400), active_duration_seconds: 94, summary: 'Clean minimal diff; lock scope and headers match spec.md.' }}),
-          c({{ id: 't_vb42r2', phase: 'verify-blackbox', status: 'done', verdict: 'pass', provider: 'openai', model: 'gpt-5', parents: ['t_imp42fix'], pr: PR, title: '[verify-blackbox] Holdout acceptance (round 2)', created_at: T(400), started_at: T(392), completed_at: T(206), elapsed_seconds: 186, active_duration_seconds: 186, summary: 'All 4 holdout checks pass, including 32-way concurrent burst.' }}),
+          c({{ id: 't_imp42a', phase: 'build', status: 'done', parents: ['t_def42', 't_des42'], pr: PR, title: '[implement] Token-bucket middleware & UI quota badge', created_at: T(1900), active_duration_seconds: 512 }}),
+          c({{ id: 't_vd42', phase: 'verify-code', status: 'done', verdict: 'pass', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify-diff] Review PR #42 (round 1)', created_at: T(1300), active_duration_seconds: 128 }}),
+          c({{ id: 't_vb42', phase: 'verify-behavior', status: 'done', verdict: 'reject', last_outcome: 'changes_requested', provider: 'openai', model: 'gpt-5', parents: ['t_imp42a'], pr: PR, title: '[verify-blackbox] Holdout acceptance (round 1)', created_at: T(1300), active_duration_seconds: 214 }}),
+          c({{ id: 't_imp42fix', phase: 'build', status: 'done', runs: 2, parents: ['t_vb42'], pr: PR, title: '[implement] Retry 1: atomic debit & Retry-After clamp', created_at: T(800), active_duration_seconds: 192, summary: 'Serialized bucket debit + added concurrency test.' }}),
+          c({{ id: 't_vd42r2', phase: 'verify-code', status: 'done', verdict: 'pass', provider: 'openai', model: 'gpt-5', parents: ['t_imp42fix'], pr: PR, title: '[verify-diff] Re-check PR #42 (head f8b30d9)', created_at: T(400), active_duration_seconds: 94, summary: 'Clean minimal diff; lock scope and headers match spec.md.' }}),
+          c({{ id: 't_vb42r2', phase: 'verify-behavior', status: 'done', verdict: 'pass', provider: 'openai', model: 'gpt-5', parents: ['t_imp42fix'], pr: PR, title: '[verify-blackbox] Holdout acceptance (round 2)', created_at: T(400), started_at: T(392), completed_at: T(206), elapsed_seconds: 186, active_duration_seconds: 186, summary: 'All 4 holdout checks pass, including 32-way concurrent burst.' }}),
         ],
       }},
       {{
@@ -1576,7 +1576,7 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
       // Mechanical Verification receipt for PR #42 per step (seconds ago); step 6's Retry Build is newer, so it resets to Queued.
       const gateAgo = {{ 3: 280, 4: 900, 5: 1100, 6: 600, 7: 600 }}[currentStep];
       const gates = gateAgo == null ? [] : [{{ decision_id: 'd_42c0ffee0001', live: false, ts: new Date(T(gateAgo) * 1000).toISOString(), repo: 'acme/payments-api', repo_slug: 'acme-payments-api', target_mode: 'pr', pr_number: 42, branch: null, base_branch: 'main', head_sha: 'f8b30d9a1c2e', status: 'pass', ok: true, harness_present: true, mechanical_checks: 'pass', formal_spec: 'skipped', ci_gate: {{ policy: 'auto', required: false, status: 'pass' }}, gate_loosening: false, formal_in_sync: true, counts: {{ harness_passed: 5, harness_total: 5, formal_hooks: 0, formal_stale: 0, ci_passed: 4, ci_failed: 0, ci_pending: 0, gate_loosening_findings: 0 }}, blackbox_mode: null, duration_s: 84.6, check_group_durations: {{ harness: 52.3, formal: null, ci: 31.9 }}, hooks: [] }}];
-      if (path.startsWith('/cards')) return {{ cards: currentCards, counts: {{}}, workstreams: {{ [TENANT]: {{ kind: 'feature', read_only: false, max_fix_rounds: 3, merged_prs: merged, mechanical_verifications: gates }} }} }};
+      if (path.startsWith('/cards')) return {{ cards: currentCards, counts: {{}}, workstreams: {{ [TENANT]: {{ kind: 'feature', read_only: false, max_retries: 3, merged_prs: merged, mechanical_verifications: gates }} }} }};
       if (path.startsWith('/trail')) return trailPayload(workflowTrail(currentStep), path);
       return {{}};
     }});

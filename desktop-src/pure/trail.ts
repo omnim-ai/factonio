@@ -15,8 +15,8 @@ export const resultTone = (r: unknown) => TRAIL_TONE[String(r || '').toLowerCase
 const DECISION_TITLES: Readonly<Record<string, string>> = {
   pr_gate: 'PR gate check', bootstrap_verify: 'Bootstrap verify', merge_pr: 'PR merged', publish_pr: 'Publish PR',
   start_workstream: 'Start workstream', approve_design: 'Design approved', request_design_revision: 'Design revision requested',
-  verify_diff_verdict: 'Code check verdict', verify_blackbox_verdict: 'Behavior check verdict', verify_panel_consensus: 'Panel consensus', escape_detected: 'Escape detected',
-  harness_audit: 'Harness audit', spawn_verify: 'Spawn verification', spawn_implement: 'Spawn build',
+  verify_code_verdict: 'Code check verdict', verify_behavior_verdict: 'Behavior check verdict', verify_diff_verdict: 'Code check verdict', verify_blackbox_verdict: 'Behavior check verdict', verify_panel_consensus: 'Panel consensus', escape_detected: 'Escape detected',
+  harness_audit: 'Harness audit', spawn_verify: 'Spawn verification', spawn_build: 'Spawn build', spawn_implement: 'Spawn build',
   arena_synthesis: 'Arena synthesis', gate_policy_change: 'Gate policy change', override_gate: 'Human gate override',
   close_pr: 'PR closed', archive_workstream: 'Workstream archived',
   mechanical_verify: 'Automated checks', deterministic_verify: 'Automated checks'
@@ -648,7 +648,7 @@ export function designApprovalState(card: Card | null | undefined, wsCards: read
   if (!isAwaitableDesign(card)) return null
   const newest = designDecisionRows(card, trailRows).sort((a, b) => (trailMs(b.ts) ?? 0) - (trailMs(a.ts) ?? 0))[0]
   if (newest) return APPROVE_DESIGN_CODES.has(low(newest.decision)) ? 'approved' : 'revising'
-  if ((Array.isArray(wsCards) ? wsCards : []).some(c => c && normalizeWirePhase(c.phase) === 'implement' && (c.created_at || 0) >= (card.created_at || 0) && c.id !== card.id)) return null
+  if ((Array.isArray(wsCards) ? wsCards : []).some(c => c && normalizeWirePhase(c.phase) === 'build' && (c.created_at || 0) >= (card.created_at || 0) && c.id !== card.id)) return null
   return 'awaiting'
 }
 

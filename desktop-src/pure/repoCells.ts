@@ -15,9 +15,9 @@ const retriesText = (n: unknown) => (posInt(n) ? String(n) : '—')
 
 // The backend always stores a per-repository retry limit, so one equal to the global default reads
 // as inherited; a missing or malformed limit falls back to the global default, also inherited.
-export function retriesView(repo: Pick<Repo, 'max_fix_rounds'>, defaults: RepoDefaults | null | undefined): RetriesView {
-  const own = repo.max_fix_rounds
-  const global = defaults?.max_fix_rounds
+export function retriesView(repo: Pick<Repo, 'max_retries'>, defaults: RepoDefaults | null | undefined): RetriesView {
+  const own = repo.max_retries
+  const global = defaults?.max_retries
   if (!posInt(own)) return { text: retriesText(global), source: 'inherit' }
   return { text: retriesText(own), source: own === global ? 'inherit' : 'set' }
 }

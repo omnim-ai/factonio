@@ -558,7 +558,7 @@ describe('merged and passed units', () => {
       c({ id: 'u2d', tenant: W, phase: 'verify-diff', status: 'done', verdict: 'pass', title: '[verify-diff] d', pr: pr(123), parents: ['u2'], at: 2 }),
       c({ id: 'u2b', tenant: W, phase: 'verify-blackbox', status: 'done', verdict: 'pass', title: '[verify-blackbox] b', pr: pr(123), parents: ['u2'], at: 3 }),
       c({ id: 'u3', tenant: W, phase: 'implement', status: 'running', unit: 'unit-3', title: '[implement] Unit 3', parents: ['u2'], at: 4 }),
-    ], [], { max_fix_rounds: 3, merged_prs: [{ repo: 'acme/api', number: 123 }] })
+    ], [], { max_retries: 3, merged_prs: [{ repo: 'acme/api', number: 123 }] })
     const units = unitsOf(expandDisclosures(m, m.render()))
     expect(units.map(u => [u.key, u.state])).toEqual([['pr:acme/api#123', 'merged'], ['card:u3', 'running']])
     expect(String(units[0]?.flow)).toContain('Merged')

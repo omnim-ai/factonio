@@ -9,7 +9,7 @@ type Panels = PublishPanel[] | null | undefined
 
 const isVerifyPhase = (phase: unknown) => {
   const p = normalizeWirePhase(phase)
-  return p === 'verify-diff' || p === 'verify-blackbox'
+  return p === 'verify-code' || p === 'verify-behavior'
 }
 
 // A verify lane (Code Check / Behavior Check) of the same unpublished branch at exactly this head.
@@ -31,7 +31,7 @@ function panelVerification(panelIds: Set<unknown>, panels: Panels, lanes: Card[]
 function standardVerification(standard: Card[], lanes: Card[]): LocalVerification {
   const passed = (ph: string) => standard.some(c => normalizeWirePhase(c.phase) === ph && c.status === 'done' && verdictTone(c.verdict) === 'pass')
   const allDone = standard.every(c => c.status === 'done' && verdictTone(c.verdict) === 'pass')
-  if (passed('verify-diff') && passed('verify-blackbox') && allDone) return { verified: true, mode: 'standard', label: 'Code Check PASS · Behavior Check PASS', reason: '', lanes }
+  if (passed('verify-code') && passed('verify-behavior') && allDone) return { verified: true, mode: 'standard', label: 'Code Check PASS · Behavior Check PASS', reason: '', lanes }
   return { verified: false, mode: 'standard', label: 'verifying', reason: 'Code Check and Behavior Check must both pass at this head.', lanes }
 }
 

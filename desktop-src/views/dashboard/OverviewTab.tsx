@@ -6,7 +6,7 @@ import { Icon } from '../../components/Icons'
 import { PHASE_DURATION_ROWS, PLUGIN_SETTINGS_ROUTE, RANGES, RANGE_LABEL } from '../../pure/constants'
 import { DEFAULT_AUX_MODEL_ROUTE, fmtDur, fmtPct, phaseDisplayLabel, plural } from '../../pure/formatters'
 import { panelReadiness } from '../../pure/panels'
-import type { Dict, KpiMetrics, ModelsStatusPayload } from '../../types/domain'
+import type { Dict, KpiCheckStats, KpiMetrics, ModelsStatusPayload } from '../../types/domain'
 import { MetricsTrendSection } from './MetricsTrendSection'
 
 // ---------------------------------------------------------------------------
@@ -77,12 +77,9 @@ function workstreamsKpi(m: KpiMetrics | undefined) {
   return { value: m?.totals?.workstreams ?? '—', hint: m ? `${m.totals.done} done · ${m.totals.running} running · ${m.totals.blocked} blocked` : 'Loading' }
 }
 
-function codeCheckKpi(m: KpiMetrics | undefined) {
-  return { value: fmtPct(m?.verification?.diff?.pass_rate), hint: m ? `${m.verification.diff.pass} pass · ${m.verification.diff.reject} reject` : '—' }
-}
-
-function behaviorCheckKpi(m: KpiMetrics | undefined) {
-  return { value: fmtPct(m?.verification?.blackbox?.pass_rate), hint: m ? `${m.verification.blackbox.pass} pass · ${m.verification.blackbox.reject} reject` : '—' }
+// One check kind's tile; a payload missing the section (older or mixed-era backend) reads `—`, never throws.
+function checkKpi(m: KpiMetrics | undefined, s: KpiCheckStats | undefined) {
+  return { value: fmtPct(s?.pass_rate), hint: m && s ? `${s.pass} pass · ${s.reject} reject` : '—' }
 }
 
 function escapeKpi(m: KpiMetrics | undefined) {
@@ -91,13 +88,13 @@ function escapeKpi(m: KpiMetrics | undefined) {
 
 // Wire `rework` counters, shown in Retry language (GLOSSARY.md).
 function retriesKpi(m: KpiMetrics | undefined) {
-  return { value: m?.rework?.avg_runs_per_implement_card ?? '—', hint: m ? `avg Build runs · ${m.rework.cards_with_rework} retried` : '—' }
+  return { value: m?.rework?.avg_runs_per_build_card ?? '—', hint: m?.rework ? `avg Build runs · ${m.rework.cards_with_rework} retried` : '—' }
 }
 
 function KpiGrid({ m }: { m: KpiMetrics | undefined }) {
   const ws = workstreamsKpi(m)
-  const diff = codeCheckKpi(m)
-  const bb = behaviorCheckKpi(m)
+  const diff = checkKpi(m, m?.verification?.code)
+  const bb = checkKpi(m, m?.verification?.behavior)
   const esc = escapeKpi(m)
   const rw = retriesKpi(m)
   return <div className="fc-grid fc-grid--6">

@@ -57,7 +57,7 @@ function PolicyValue({ field, value }: { field: string; value: MaybeText }) {
 function RetriesValue({ repo, defaults }: { repo: Repo; defaults: RepoDefaults }) {
   const v = retriesView(repo, defaults)
   const set = v.source === 'set'
-  return <span className={set ? 'fc-tag fc-tag--set' : 'fc-inh'} data-field="max_fix_rounds" data-src={v.source} title={set ? 'Max retries · repository override' : 'Max retries · inherited from global default'}>
+  return <span className={set ? 'fc-tag fc-tag--set' : 'fc-inh'} data-field="max_retries" data-src={v.source} title={set ? 'Max retries · repository override' : 'Max retries · inherited from global default'}>
     {v.text}
     {set ? null : <span key="sr" className="fc-sr">{' (inherited)'}</span>}
   </span>
@@ -236,7 +236,7 @@ function defaultsMergeMethod(defaults: RepoDefaults) {
 }
 
 function repoDefaultsLine(defaults: RepoDefaults) {
-  const roundsDefault = defaults.max_fix_rounds
+  const roundsDefault = defaults.max_retries
   return <p className="fc-sec-sub" data-field="defaults">
     {'Global defaults: merge '}
     {repoMono(defaults.merge_policy || 'auto')}

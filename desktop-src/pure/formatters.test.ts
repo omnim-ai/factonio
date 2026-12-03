@@ -14,6 +14,7 @@ const FC = { seed: 1105, numRuns: 100 } as const
 describe('routes and labels', () => {
   test('auxModelRoute / default route', () => {
     expect(auxModelRoute('verify')).toBe('/settings?tab=config:model&aux=factonio_verify')
+    expect(auxModelRoute('build')).toBe('/settings?tab=config:model&aux=factonio_build')
     expect(auxModelRoute('')).toBe('/settings?tab=config:model&aux=factonio_')
     expect(DEFAULT_AUX_MODEL_ROUTE).toBe('/settings?tab=config:model&aux=factonio_define')
   })
@@ -21,6 +22,7 @@ describe('routes and labels', () => {
     expect(phaseDisplayLabel('implement')).toBe('build')
     expect(phaseDisplayLabel('verify-diff')).toBe('code check')
     expect(phaseDisplayLabel('verify-blackbox')).toBe('behavior check')
+    expect([phaseDisplayLabel('build'), phaseDisplayLabel('verify-code'), phaseDisplayLabel('verify-behavior')]).toEqual(['build', 'code check', 'behavior check'])
     expect(phaseDisplayLabel('define')).toBe('define')
     expect(phaseDisplayLabel('toString')).toBe('toString')
     expect(phaseDisplayLabel('')).toBe('')
@@ -58,6 +60,11 @@ describe('model sources', () => {
     // The opt-in Summary slot: Off and its own auxiliary slot are standard; a repo override is custom.
     for (const s of ['off', 'auxiliary.factonio_summary']) expect(isStandardModelSource('summary', s)).toBe(true)
     expect(isStandardModelSource('summary', 'repo:acme.models.summary')).toBe(false)
+    // Build's own canonical slot and its historical `factonio_implement` route are both standard; only Build reads the latter.
+    for (const s of ['auxiliary.factonio_build', 'auxiliary.factonio_implement', ' auxiliary.factonio_implement ']) expect(isStandardModelSource('build', s)).toBe(true)
+    for (const s of ['auxiliary.factonio_implement2', 'repo:acme.models.implement']) expect(isStandardModelSource('build', s)).toBe(false)
+    for (const p of ['define', 'verify', 'implement', 'constructor']) expect(isStandardModelSource(p, 'auxiliary.factonio_implement')).toBe(p === 'implement')
+    expect(hasCustomModelSource({ build: { source: 'auxiliary.factonio_implement' } })).toBe(false)
     expect(hasCustomModelSource({ summary: { source: 'off' } })).toBe(false)
     expect(hasCustomModelSource({ summary: { source: 'repo:acme.models.summary' } })).toBe(true)
   })

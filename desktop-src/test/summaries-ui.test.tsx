@@ -24,8 +24,8 @@ const CALM_CARDS = [
   c({ id: 't_c1d', tenant: CALM, phase: 'verify-diff', verdict: 'pass', title: '[verify-diff] Code Check', pr: pr(120), parents: ['t_c1'], at: 3, display_title: 'Never shown' }),
 ]
 const WS = {
-  [T]: { kind: 'feature', max_fix_rounds: 3, merged_prs: [], display_name: 'OAuth token refresh reliability', unit_names: { 'card:t_b118': 'Refresh mutex and retry backoff' }, panel_summaries: {}, gate_summaries: {} },
-  [CALM]: { kind: 'feature', max_fix_rounds: 3, merged_prs: [], display_name: 'Docs sweep', unit_names: { 'card:t_c1': 'Calm docs unit' } },
+  [T]: { kind: 'feature', max_retries: 3, merged_prs: [], display_name: 'OAuth token refresh reliability', unit_names: { 'card:t_b118': 'Refresh mutex and retry backoff' }, panel_summaries: {}, gate_summaries: {} },
+  [CALM]: { kind: 'feature', max_retries: 3, merged_prs: [], display_name: 'Docs sweep', unit_names: { 'card:t_c1': 'Calm docs unit' } },
 }
 
 function mountSidebar(cards: unknown[], workstreams: unknown = WS, decisions: unknown[] = []): Mounted {
@@ -234,14 +234,14 @@ describe('Cards, callouts and Raw details & diagnostics', () => {
     const rebuild = c({ id: 't_90i2', phase: 'implement', title: '[implement] Fix round 1', pr: pr(90), parents: ['t_90r'], at: 3 })
     const pass = c({ id: 't_90p', phase: 'verify-diff', verdict: 'pass', title: '[verify-diff] Code Check', pr: pr(90), parents: ['t_90i2'], at: 4 })
     for (const later of [[rebuild], [pass], [rebuild, pass]]) {
-      const m = mountSidebar([impl, rej, ...later], { [T]: { kind: 'feature', max_fix_rounds: 3 } })
+      const m = mountSidebar([impl, rej, ...later], { [T]: { kind: 'feature', max_retries: 3 } })
       const tree = openDrawer(m, selectStage(m, expandDisclosures(m, m.render()), 'pr:acme/api#90', 'code'), 't_90r')
       const art = get(tree, n => n.type === 'article' && n.props['data-id'] === 't_90r')
       expect(findAll(art, hasCls('fc-sb-callout'))).toEqual([])
       expect(normText(art)).not.toContain('Vendors disagree on the fix')
     }
     // The same reject while still unresolved keeps its plain-English callout.
-    const m = mountSidebar([impl, rej], { [T]: { kind: 'feature', max_fix_rounds: 3 } })
+    const m = mountSidebar([impl, rej], { [T]: { kind: 'feature', max_retries: 3 } })
     const tree = selectStage(m, expandDisclosures(m, m.render()), 'pr:acme/api#90', 'code')
     const co = get(get(tree, n => n.type === 'article' && n.props['data-id'] === 't_90r'), hasCls('fc-sb-callout'))
     expect([co.props['data-kind'], normText(get(co, byCls('fc-sb-co-head')))]).toEqual(['rejected', 'Vendors disagree on the fix'])
@@ -252,7 +252,7 @@ describe('Panel disagreement and Merge Gate hold summaries', () => {
   const impl = c({ id: 't_68i', phase: 'implement', title: '[implement] Retry declined captures', pr: pr(68), at: 1 })
   const lane = (id: string, vendor: string, verdict: string) => c({ id, phase: 'verify-diff', verdict, title: `[verify-diff] Code Check · ${vendor} lane`, pr: pr(68), parents: ['t_68i'], panel_id: 'vp_3c19e0', panel_vendor: vendor, provider: vendor, at: 2, summary: verdict === 'reject' ? 'Retry loop re-captures without the idempotency key.' : null })
   const cards = [impl, lane('t_68da', 'anthropic', 'pass'), lane('t_68do', 'openai', 'reject')]
-  const meta = (o: Record<string, unknown>) => ({ [T]: { kind: 'feature', max_fix_rounds: 3, merged_prs: [], ...o } })
+  const meta = (o: Record<string, unknown>) => ({ [T]: { kind: 'feature', max_retries: 3, merged_prs: [], ...o } })
 
   test('PanelStrip renders the ready panel summary as headline + detail', () => {
     const m = mountSidebar(cards, meta({ panel_summaries: { vp_3c19e0: att('Vendors split on idempotency', 'Anthropic passed while OpenAI rejected. Address the objection and re-evaluate.') } }))

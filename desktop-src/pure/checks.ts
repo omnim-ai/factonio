@@ -375,7 +375,7 @@ function ciCheckGroup(n: NormalizedGate, state: string): UnitChecks['ci'] {
 // A Unit whose newest Build started after the receipt is a Retry whose checks have not run yet.
 function buildAfterGate(unit: UnitCheckTarget, n: NormalizedGate) {
   const gateAt = trailMs(n.ts)
-  const impl = latestCard(arrayOr(unit.cards).filter((c): c is Card => isPlainRecord(c) && normalizeWirePhase(c.phase) === 'implement'))
+  const impl = latestCard(arrayOr(unit.cards).filter((c): c is Card => isPlainRecord(c) && normalizeWirePhase(c.phase) === 'build'))
   return !!impl && gateAt !== null && Number.isFinite(gateAt) && Number(impl.created_at) * 1000 > gateAt
 }
 

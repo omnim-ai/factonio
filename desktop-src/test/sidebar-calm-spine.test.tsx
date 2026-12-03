@@ -22,7 +22,7 @@ const gate = (o: Record<string, unknown>) => ({
 
 function mountWith(kind: string, cards: unknown[], gates: unknown[] = [], meta: Record<string, unknown> = {}): Mounted {
   env.queryData = {
-    cards: { data: { cards, workstreams: { [T]: { kind, max_fix_rounds: 3, merged_prs: [], mechanical_verifications: gates, ...meta } } }, isLoading: false, isError: false },
+    cards: { data: { cards, workstreams: { [T]: { kind, max_retries: 3, merged_prs: [], mechanical_verifications: gates, ...meta } } }, isLoading: false, isError: false },
     trail: { data: { decisions: [] }, isLoading: false, isError: false },
   }
   return mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })

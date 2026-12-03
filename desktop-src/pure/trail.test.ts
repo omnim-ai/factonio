@@ -57,8 +57,9 @@ describe('humanDecision', () => {
     const titles: [string, string][] = [
       ['pr_gate', 'PR gate check'], ['bootstrap_verify', 'Bootstrap verify'], ['merge_pr', 'PR merged'], ['publish_pr', 'Publish PR'],
       ['start_workstream', 'Start workstream'], ['approve_design', 'Design approved'], ['request_design_revision', 'Design revision requested'],
-      ['verify_diff_verdict', 'Code check verdict'], ['verify_blackbox_verdict', 'Behavior check verdict'], ['verify_panel_consensus', 'Panel consensus'],
-      ['escape_detected', 'Escape detected'], ['harness_audit', 'Harness audit'], ['spawn_verify', 'Spawn verification'], ['spawn_implement', 'Spawn build'],
+      ['verify_code_verdict', 'Code check verdict'], ['verify_behavior_verdict', 'Behavior check verdict'], ['verify_diff_verdict', 'Code check verdict'], ['verify_blackbox_verdict', 'Behavior check verdict'],
+      ['verify_panel_consensus', 'Panel consensus'], ['escape_detected', 'Escape detected'], ['harness_audit', 'Harness audit'], ['spawn_verify', 'Spawn verification'],
+      ['spawn_build', 'Spawn build'], ['spawn_implement', 'Spawn build'],
       ['arena_synthesis', 'Arena synthesis'], ['gate_policy_change', 'Gate policy change'], ['override_gate', 'Human gate override'],
       ['close_pr', 'PR closed'], ['archive_workstream', 'Workstream archived'], ['mechanical_verify', 'Automated checks']
     ]
@@ -687,7 +688,7 @@ describe('validateDecisionDraft', () => {
     expect(errOf(`{"a":"${'é'.repeat(8188)}"}`)).toBeUndefined()
   })
   test('property: a valid draft has no errors', () => {
-    const phases = ['define', 'design', 'implement', 'verify', 'publish', 'gate', 'merge', 'intake', 'harness', 'eval', 'escape', 'watchdog', 'retro']
+    const phases = ['define', 'design', 'build', 'verify', 'publish', 'gate', 'merge', 'intake', 'harness', 'eval', 'escape', 'watchdog', 'retro']
     fc.assert(fc.property(fc.stringMatching(/^[a-z_]{1,10}$/), fc.constantFrom(...phases), fc.stringMatching(/^\S.{0,8}$/), (decision, phase, why) => {
       expect(validateDecisionDraft({ decision, phase, why })).toEqual({})
     }), FC)
@@ -713,7 +714,7 @@ describe('humanDecisionBody / decisionDraftFor', () => {
     const t = dec('x', { phase: 'merge', decision: 'override_gate', repo_slug: 'acme-api', tenant: 't', card_id: 'c' })
     expect(decisionDraftFor(t, 'ignored')).toEqual({ ...blank, phase: 'merge', decision: 'override_gate', repo: 'acme-api', tenant: 't', card_id: 'c' })
     expect(decisionDraftFor(dec('x', { phase: 'verify-diff', decision: 'pr_gate', tenant: '  ', repo_slug: 'holdout-x' }), 't')).toEqual({ ...blank, tenant: '', decision: 'override_pr_gate' })
-    expect(decisionDraftFor(dec('x', { phase: 'implement' }), 't')).toEqual({ ...blank, tenant: '', phase: 'implement', decision: 'override_decision' })
+    expect(decisionDraftFor(dec('x', { phase: 'implement' }), 't')).toEqual({ ...blank, tenant: '', phase: 'build', decision: 'override_decision' })
     expect(decisionDraftFor(dec('x', { decision: 'x_override_y' }), 't').decision).toBe('override_x_override_y')
     expect(OPTIONAL_DECISION_FIELDS).toEqual(['result', 'repo', 'tenant', 'card_id', 'evidence'])
   })
@@ -771,7 +772,7 @@ describe('designApprovalState', () => {
     expect(designApprovalState(card, [], [row('z', 'merge_pr', '2026-01-03T00:00:00Z')])).toBe('awaiting')
   })
   test('a newer Implementation card hides the strip unless a row decided', () => {
-    const impl = (created_at: number | null, id = 'i1', phase = 'implement') => ({ id, phase, created_at }) as Card
+    const impl = (created_at: number | null, id = 'i1', phase = 'build') => ({ id, phase, created_at }) as Card
     expect(designApprovalState(card, [impl(100)], [])).toBeNull()
     expect(designApprovalState(card, [null, impl(101)], [])).toBeNull()
     expect(designApprovalState(card, [impl(99)], [])).toBe('awaiting')

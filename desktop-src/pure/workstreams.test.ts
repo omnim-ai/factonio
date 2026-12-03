@@ -176,7 +176,7 @@ describe('deliveryUnitKey', () => {
       k('bb', 'verify-blackbox', { unit: 'u2', pr: pr(123), verdict: 'pass', parents: ['b2'] }, 32),
       k('c0', 'implement', { unit: 'u3', status: 'running', pr: null, local_target: null, parents: ['b2'] }, 40),
     ]
-    const meta = { max_fix_rounds: 5, merged_prs: [pr(121), pr(123)] }
+    const meta = { max_retries: 5, merged_prs: [pr(121), pr(123)] }
     const part = partitionWorkstreamUnits(cards, cards, meta, [], [])
     expect(part.units.map(u => u.key)).toEqual(['pr:o/f#121', 'pr:o/f#123', 'card:c0'])
     const u2 = part.units[1]
@@ -371,43 +371,43 @@ describe('computeUnitRounds', () => {
 
 describe('activeVerifyLanes / mergedVerifyFallback', () => {
   test('the newest card of each phase governs, with its panel peers', () => {
-    expect(activeVerifyLanes(null)).toEqual({ 'verify-diff': [], 'verify-blackbox': [] })
-    expect(activeVerifyLanes({ verifyCards: 'x' })).toEqual({ 'verify-diff': [], 'verify-blackbox': [] })
+    expect(activeVerifyLanes(null)).toEqual({ 'verify-code': [], 'verify-behavior': [] })
+    expect(activeVerifyLanes({ verifyCards: 'x' })).toEqual({ 'verify-code': [], 'verify-behavior': [] })
     const old = C({ id: 'o', phase: 'verify-diff', created_at: 1 })
-    const p1 = C({ id: 'p1', phase: 'verify-diff', created_at: 2, panel_id: 'P' })
-    const p2 = C({ id: 'p2', phase: 'verify-diff', created_at: 3, panel_id: 'P' })
+    const p1 = C({ id: 'p1', phase: 'verify-code', created_at: 2, panel_id: 'P' })
+    const p2 = C({ id: 'p2', phase: 'verify-code', created_at: 3, panel_id: 'P' })
     const oldPanel = C({ id: 'q', phase: 'verify-blackbox', created_at: 1, panel_id: 'Q' })
-    const bb = C({ id: 'b', phase: 'verify-blackbox', created_at: 2 })
+    const bb = C({ id: 'b', phase: 'verify-behavior', created_at: 2 })
     const lanes = activeVerifyLanes({ verifyCards: [old, null, p1, p2, oldPanel, bb, C({ id: 'i', phase: 'implement', created_at: 9 })] })
-    expect({ d: ids(lanes['verify-diff']), b: ids(lanes['verify-blackbox']) }).toEqual({ d: ['p1', 'p2'], b: ['b'] })
+    expect({ d: ids(lanes['verify-code']), b: ids(lanes['verify-behavior']) }).toEqual({ d: ['p1', 'p2'], b: ['b'] })
   })
   const r = (verifyCards: Card[]) => ({ verifyCards, cards: verifyCards })
   const pass = (id: string, extra: Partial<Card> = {}) => C({ id, phase: 'verify-diff', status: 'done', verdict: 'pass', ...extra })
   test('reads the latest earlier round that ran the phase; the newest round is skipped', () => {
-    expect(mergedVerifyFallback(null, 'verify-diff', null)).toBe('pending')
-    expect(mergedVerifyFallback([r([pass('a')])], 'verify-diff', null)).toBe('pending')
-    expect(mergedVerifyFallback([r([pass('a')]), r([])], 'verify-diff', null)).toBe('done')
-    expect(mergedVerifyFallback([r([pass('a')]), r([])], 'verify-blackbox', null)).toBe('pending')
-    expect(mergedVerifyFallback([r([pass('a')]), r([]), r([])], 'verify-diff', null)).toBe('done')
-    expect(mergedVerifyFallback([r([pass('a')]), r([pass('b', { verdict: 'reject' })]), r([])], 'verify-diff', null)).toBe('pending')
-    expect(mergedVerifyFallback([r([pass('b', { verdict: 'reject' })]), r([pass('a')]), r([])], 'verify-diff', null)).toBe('done')
-    expect(mergedVerifyFallback([r([pass('a', { verdict: null })]), r([])], 'verify-diff', null)).toBe('pending')
-    expect(mergedVerifyFallback([r([pass('a', { status: 'running' })]), r([])], 'verify-diff', null)).toBe('pending')
+    expect(mergedVerifyFallback(null, 'verify-code', null)).toBe('pending')
+    expect(mergedVerifyFallback([r([pass('a')])], 'verify-code', null)).toBe('pending')
+    expect(mergedVerifyFallback([r([pass('a')]), r([])], 'verify-code', null)).toBe('done')
+    expect(mergedVerifyFallback([r([pass('a')]), r([])], 'verify-behavior', null)).toBe('pending')
+    expect(mergedVerifyFallback([r([pass('a')]), r([]), r([])], 'verify-code', null)).toBe('done')
+    expect(mergedVerifyFallback([r([pass('a')]), r([pass('b', { verdict: 'reject' })]), r([])], 'verify-code', null)).toBe('pending')
+    expect(mergedVerifyFallback([r([pass('b', { verdict: 'reject' })]), r([pass('a')]), r([])], 'verify-code', null)).toBe('done')
+    expect(mergedVerifyFallback([r([pass('a', { verdict: null })]), r([])], 'verify-code', null)).toBe('pending')
+    expect(mergedVerifyFallback([r([pass('a', { status: 'running' })]), r([])], 'verify-code', null)).toBe('pending')
     // A superseded non-panel reject still never reads as a pass.
-    expect(mergedVerifyFallback([{ verifyCards: [pass('a', { verdict: 'reject' })], cards: [pass('a', { verdict: 'reject' }), C({ id: 'z', phase: 'implement', created_at: 9 })] }, r([])], 'verify-diff', null)).toBe('pending')
+    expect(mergedVerifyFallback([{ verifyCards: [pass('a', { verdict: 'reject' })], cards: [pass('a', { verdict: 'reject' }), C({ id: 'z', phase: 'implement', created_at: 9 })] }, r([])], 'verify-code', null)).toBe('pending')
     // Supersession is judged against the round's own `cards`.
     const lane = pass('a', { verdict: 'reject', panel_id: 'P' })
     const P = [panel('P', 'pass')]
-    expect(mergedVerifyFallback([{ verifyCards: [lane], cards: [lane, C({ id: 'z', phase: 'implement', created_at: 9 })] }, r([])], 'verify-diff', P)).toBe('done')
-    expect(mergedVerifyFallback([{ verifyCards: [lane], cards: [lane] }, r([])], 'verify-diff', P)).toBe('pending')
+    expect(mergedVerifyFallback([{ verifyCards: [lane], cards: [lane, C({ id: 'z', phase: 'implement', created_at: 9 })] }, r([])], 'verify-code', P)).toBe('done')
+    expect(mergedVerifyFallback([{ verifyCards: [lane], cards: [lane] }, r([])], 'verify-code', P)).toBe('pending')
   })
   test('panel lanes read their panel consensus', () => {
     const lanes = [pass('a', { panel_id: 'P', verdict: 'reject' }), pass('b', { panel_id: 'P' })]
     const plain = [pass('a', { panel_id: 'P', verdict: null }), pass('b', { panel_id: 'P' })]
-    expect(mergedVerifyFallback([r(plain), r([])], 'verify-diff', [panel('P', 'pass')])).toBe('done')
-    expect(mergedVerifyFallback([r(plain), r([])], 'verify-diff', [panel('P', 'reject')])).toBe('pending')
-    expect(mergedVerifyFallback([r(plain), r([])], 'verify-diff', null)).toBe('pending')
-    expect(mergedVerifyFallback([r(lanes), r([])], 'verify-diff', [panel('P', 'pass')])).toBe('pending')
+    expect(mergedVerifyFallback([r(plain), r([])], 'verify-code', [panel('P', 'pass')])).toBe('done')
+    expect(mergedVerifyFallback([r(plain), r([])], 'verify-code', [panel('P', 'reject')])).toBe('pending')
+    expect(mergedVerifyFallback([r(plain), r([])], 'verify-code', null)).toBe('pending')
+    expect(mergedVerifyFallback([r(lanes), r([])], 'verify-code', [panel('P', 'pass')])).toBe('pending')
   })
 })
 
@@ -514,7 +514,7 @@ describe('partitionWorkstreamUnits', () => {
     const empty = { sharedCards: [], sharedVisible: [], framing: { define: null, design: null, defaultOpen: true }, units: [], prs: [], summary: [], summaryText: '', maxFixRounds: null }
     expect(partitionWorkstreamUnits([], [], {}, [], null)).toEqual(empty)
     expect(partitionWorkstreamUnits(null, null, null, null, null)).toEqual(empty)
-    expect(partitionWorkstreamUnits(bad<Card[]>('x'), null, { max_fix_rounds: 0 }, null, null)).toEqual(empty)
+    expect(partitionWorkstreamUnits(bad<Card[]>('x'), null, { max_retries: 0, max_fix_rounds: 4 }, null, null)).toEqual(empty)
     expect(partitionWorkstreamUnits([null], null, { max_fix_rounds: 2 }, null, null)).toEqual({ ...empty, maxFixRounds: 2 })
   })
   test('one verified PR unit', () => {
@@ -571,7 +571,7 @@ describe('partitionWorkstreamUnits', () => {
     expect(unitOf([C({ ...i1, status: 'running' })], { mechanical_verifications: [LIVE] }).badge).toBe('Building')
   })
   test('merged, rejected, retried and running PR units', () => {
-    const merged = partitionWorkstreamUnits([i1, vd(), vb()], null, { merged_prs: [7], max_fix_rounds: 3 }, [], null)
+    const merged = partitionWorkstreamUnits([i1, vd(), vb()], null, { merged_prs: [7], max_retries: 3 }, [], null)
     expect(statusOf(merged.units[0] as Unit)).toEqual(['merged', 'ok', 'Merged', 'merged', true])
     expect(merged.prs[0]?.words).toBe('merged')
     expect(merged.summary).toEqual([{ text: '1 PR' }, { text: '1 merged', tone: 'done' }])
@@ -590,7 +590,7 @@ describe('partitionWorkstreamUnits', () => {
     expect(statusOf(ni.units[0] as Unit)).toEqual(['needs_input', 'warn', 'Needs reply', 'needs your reply', false])
     expect(ni.prs[0]?.state).toBe('open')
     const i2 = C({ id: 'i2', phase: 'implement', status: 'running', created_at: 9, pr: { repo: 'acme/api', number: 7 } })
-    const retry = partitionWorkstreamUnits([i1, vd({ verdict: 'reject' }), vb(), i2], null, { max_fix_rounds: 2 }, [], null)
+    const retry = partitionWorkstreamUnits([i1, vd({ verdict: 'reject' }), vb(), i2], null, { max_retries: 2, max_fix_rounds: 9 }, [], null)
     const ru = retry.units[0] as Unit
     expect(statusOf(ru)).toEqual(['running', 'info', 'Building', 'building', false])
     expect([ru.fixRounds, ru.maxFixRounds, ru.rounds.length]).toEqual([1, 2, 2])
@@ -756,7 +756,7 @@ describe('status buckets', () => {
     expect(ids(filterCards(scoped, byTenant, 'done', 'all'))).toEqual(['x', 'y'])
     expect(ids(filterCards(scoped, byTenant, 'all', 'verify'))).toEqual(['x', 'z'])
     expect(ids(filterCards(scoped, byTenant, 'attention', 'verify'))).toEqual(['z'])
-    expect(ids(filterCards(scoped, byTenant, 'all', 'implement'))).toEqual(['y'])
+    expect(['implement', 'build'].map(f => ids(filterCards(scoped, byTenant, 'all', f)))).toEqual([['y'], ['y']])
     expect(ids(filterCards([...scoped, C({ id: 'b', phase: 'verify-blackbox' })], new Map(), 'active', 'verify'))).toEqual(['b'])
   })
   test('property: Active + Needs action + Done = All', () => {

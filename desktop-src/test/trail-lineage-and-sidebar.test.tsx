@@ -82,10 +82,10 @@ const AUDIT_FINDINGS = {
   ],
 }
 const FINDING_IDS = ['d_f012c8a47b99', 'd_9a1e4c0b2f31', 'd_6f19b3d28e45']
-const REPO_DEFAULTS = { merge_policy: 'auto', publish_policy: 'ask', max_fix_rounds: 3, design_provider: 'hermes', design_approval: 'ask' }
+const REPO_DEFAULTS = { merge_policy: 'auto', publish_policy: 'ask', max_retries: 3, design_provider: 'hermes', design_approval: 'ask' }
 const repoRow = (slug: string, repo: string): Rec => ({
   slug, repo, url: `https://github.com/${repo}`, path: `/home/tozes/dev/${slug}`, default_branch: 'main', merge_policy: 'auto', publish_policy: 'auto',
-  max_fix_rounds: 3, design_provider: null, design_approval: null, effective_design_provider: 'hermes', effective_design_approval: 'ask',
+  max_retries: 3, design_provider: null, design_approval: null, effective_design_provider: 'hermes', effective_design_approval: 'ask',
   resolved_design_provider: 'hermes', has_required_checks: false, models: {}, generated_rebuild_command: null,
 })
 const TRAIL_REPOS = [repoRow('omnim-ai-factonio', 'omnim-ai/factonio'), repoRow('acme-api', 'acme/api')]

@@ -26,22 +26,22 @@ describe('routes, ids and numeric limits', () => {
 
 describe('phase glossary and tabs', () => {
   test('phase order and display words', () => {
-    expect(C.PHASE_ORDER).toEqual(['define', 'design', 'implement', 'verify', 'watchdog', 'summary'])
-    expect(C.PHASE_DISPLAY).toEqual({ implement: 'build', 'verify-diff': 'code check', 'verify-blackbox': 'behavior check' })
-    expect(C.WIRE_PHASE_ALIASES).toEqual({ build: 'implement', 'verify-code': 'verify-diff', 'verify-behavior': 'verify-blackbox' })
+    expect(C.PHASE_ORDER).toEqual(['define', 'design', 'build', 'verify', 'watchdog', 'summary'])
+    expect(C.PHASE_DISPLAY).toEqual({ build: 'build', 'verify-code': 'code check', 'verify-behavior': 'behavior check' })
+    expect(C.WIRE_PHASE_ALIASES).toEqual({ implement: 'build', 'verify-diff': 'verify-code', 'verify-blackbox': 'verify-behavior' })
     expect(C.PAGE_TABS).toEqual(['overview', 'decisions', 'repositories'])
     expect(C.PAGE_TAB_LABELS).toEqual({ overview: 'Overview', decisions: 'Decisions', repositories: 'Repositories' })
   })
   test('phase labels, ranks and duration rows', () => {
-    expect(C.PHASE_DURATION_ROWS).toEqual(['define', 'design', 'implement', 'verify-diff', 'verify-blackbox'])
+    expect(C.PHASE_DURATION_ROWS).toEqual(['define', 'design', 'build', 'verify-code', 'verify-behavior'])
     expect(C.PHASE_LABEL).toEqual({
       define: 'define', design: 'design', implement: 'build', 'verify-diff': 'code check', 'verify-blackbox': 'behavior check', other: 'other',
       build: 'build', 'verify-code': 'code check', 'verify-behavior': 'behavior check'
     })
-    expect(C.PHASE_RANK).toEqual({ define: 0, design: 1, implement: 2, 'verify-diff': 3, 'verify-blackbox': 4, other: 5 })
+    expect(C.PHASE_RANK).toEqual({ define: 0, design: 1, build: 2, 'verify-code': 3, 'verify-behavior': 4, other: 5 })
     expect(C.WS_RANK).toEqual({ attention: 0, active: 1, completed: 2 })
-    expect(C.HIST_KIND).toEqual({ implement: 'BUILD', 'verify-diff': 'CODE', 'verify-blackbox': 'BEHAVIOR' })
-    expect(C.HIST_NAME).toEqual({ implement: 'Build', 'verify-diff': 'Code Check', 'verify-blackbox': 'Behavior Check' })
+    expect(C.HIST_KIND).toEqual({ build: 'BUILD', 'verify-code': 'CODE', 'verify-behavior': 'BEHAVIOR' })
+    expect(C.HIST_NAME).toEqual({ build: 'Build', 'verify-code': 'Code Check', 'verify-behavior': 'Behavior Check' })
     expect(C.WS_GLYPH).toEqual({ attention: 'attention', active: 'running', completed: 'check' })
     expect(C.WS_TONE).toEqual({ attention: 'attention', active: 'running', completed: 'done' })
   })
@@ -75,9 +75,9 @@ describe('repository editor', () => {
       standard: 'Single cross-model code check + behavior check.',
       high: 'Multi-vendor panel: needs ≥2 verify models from distinct vendor families; fails closed on disagreement.'
     })
-    expect(C.REPO_FIELD_ORDER).toEqual(['default_branch', 'merge_policy', 'merge_method', 'publish_policy', 'max_fix_rounds', 'design_provider', 'design_approval', 'default_rigor', 'gate_verify_on_ci', 'generated_rebuild_command'])
+    expect(C.REPO_FIELD_ORDER).toEqual(['default_branch', 'merge_policy', 'merge_method', 'publish_policy', 'max_retries', 'design_provider', 'design_approval', 'default_rigor', 'gate_verify_on_ci', 'generated_rebuild_command'])
     expect(C.REPO_FIELD_LABELS).toEqual({
-      default_branch: 'default branch', merge_policy: 'merge policy', merge_method: 'merge method', publish_policy: 'publish policy', max_fix_rounds: 'max retries',
+      default_branch: 'default branch', merge_policy: 'merge policy', merge_method: 'merge method', publish_policy: 'publish policy', max_retries: 'max retries',
       design_provider: 'design provider', design_approval: 'design approval', default_rigor: 'rigor', gate_verify_on_ci: 'CI pre-gate',
       generated_rebuild_command: 'rebuild command'
     })
@@ -98,9 +98,9 @@ describe('repository editor', () => {
 
 describe('decision trail', () => {
   test('phase order and optgroups', () => {
-    expect(C.TRAIL_PHASE_ORDER).toEqual(['define', 'design', 'implement', 'verify', 'publish', 'gate', 'merge', 'intake', 'harness', 'eval', 'escape', 'watchdog'])
+    expect(C.TRAIL_PHASE_ORDER).toEqual(['define', 'design', 'build', 'verify', 'publish', 'gate', 'merge', 'intake', 'harness', 'eval', 'escape', 'watchdog'])
     expect(C.TRAIL_PHASE_OPTGROUPS).toEqual([
-      ['Delivery', ['define', 'design', 'implement', 'verify', 'publish', 'gate', 'merge']],
+      ['Delivery', ['define', 'design', 'build', 'verify', 'publish', 'gate', 'merge']],
       ['Factory', ['intake', 'harness', 'eval']],
       ['Signals', ['escape', 'watchdog']]
     ])
@@ -164,9 +164,9 @@ describe('metrics, filters and modes', () => {
     expect([...C.REJECT_VERDICTS]).toEqual(['reject', 'fail', 'block', 'changes_requested'])
     expect(C.SCOPES).toEqual(['thread', 'all'])
     expect(C.STATUS_FILTERS).toEqual(['all', 'active', 'attention', 'done'])
-    expect(C.PHASE_FILTERS).toEqual(['all', 'define', 'design', 'implement', 'verify'])
+    expect(C.PHASE_FILTERS).toEqual(['all', 'define', 'design', 'build', 'verify'])
     expect(C.STATUS_TILES).toEqual([['all', 'All', 'All cards in scope'], ['active', 'Active', 'Running, queued and in review'], ['attention', 'Needs action', 'Active blockers and human actions'], ['done', 'Done', 'Cleanly completed']])
-    expect(C.PHASE_OPTIONS).toEqual([['all', 'All phases'], ['define', 'Define'], ['design', 'Design'], ['implement', 'Build'], ['verify', 'Verify']])
+    expect(C.PHASE_OPTIONS).toEqual([['all', 'All phases'], ['define', 'Define'], ['design', 'Design'], ['build', 'Build'], ['verify', 'Verify']])
   })
   test('workstream modes', () => {
     expect([...C.WORKSTREAM_KINDS]).toEqual(['feature', 'bug', 'quick', 'refactor', 'perf', 'investigate'])

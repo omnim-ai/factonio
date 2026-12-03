@@ -714,9 +714,9 @@ describe('sidebar private barrier', () => {
 
 // --- dashboard ------------------------------------------------------------------------------------
 
-const REPO_DEFAULTS = { merge_policy: 'auto', publish_policy: 'ask', max_fix_rounds: 3, design_provider: 'hermes', design_approval: 'ask' }
-const REPO_A = { slug: 'tozes-factonio', repo: 'tozes/factonio', url: 'https://github.com/tozes/factonio', path: '/home/tozes/dev/factonio', default_branch: 'main', merge_policy: 'auto', publish_policy: 'auto', max_fix_rounds: 3, design_provider: null, design_approval: null, effective_design_provider: 'hermes', effective_design_approval: 'ask', resolved_design_provider: 'hermes', has_required_checks: false, models: {}, generated_rebuild_command: null }
-const REPO_B = { slug: 'acme-web-dashboard', repo: 'acme/web-dashboard', url: 'https://github.com/acme/web-dashboard', path: '/home/tozes/workspace/projects/acme-web-dashboard', default_branch: 'develop', merge_policy: 'ask', publish_policy: 'ask', max_fix_rounds: 5, design_provider: 'hermes', design_approval: 'auto', effective_design_provider: 'hermes', effective_design_approval: 'auto', resolved_design_provider: 'hermes', has_required_checks: true, models: {}, generated_rebuild_command: ['bun', 'run', 'build:desktop'] }
+const REPO_DEFAULTS = { merge_policy: 'auto', publish_policy: 'ask', max_retries: 3, design_provider: 'hermes', design_approval: 'ask' }
+const REPO_A = { slug: 'tozes-factonio', repo: 'tozes/factonio', url: 'https://github.com/tozes/factonio', path: '/home/tozes/dev/factonio', default_branch: 'main', merge_policy: 'auto', publish_policy: 'auto', max_retries: 3, design_provider: null, design_approval: null, effective_design_provider: 'hermes', effective_design_approval: 'ask', resolved_design_provider: 'hermes', has_required_checks: false, models: {}, generated_rebuild_command: null }
+const REPO_B = { slug: 'acme-web-dashboard', repo: 'acme/web-dashboard', url: 'https://github.com/acme/web-dashboard', path: '/home/tozes/workspace/projects/acme-web-dashboard', default_branch: 'develop', merge_policy: 'ask', publish_policy: 'ask', max_retries: 5, design_provider: 'hermes', design_approval: 'auto', effective_design_provider: 'hermes', effective_design_approval: 'auto', resolved_design_provider: 'hermes', has_required_checks: true, models: {}, generated_rebuild_command: ['bun', 'run', 'build:desktop'] }
 const FULL_HARNESS = { present: true, mode: 'full', required_hooks: 4, optional_hooks: 1, invariant_hooks: 2, visual_diff_hooks: 2, frozen_visual_hooks: 1, has_manifest_error: false }
 const REPOS = [
   { ...REPO_A, slug: 'omnim-ai-factonio', repo: GH, harness: FULL_HARNESS },
@@ -814,7 +814,7 @@ describe('dashboard Decision Trail: 12-phase bar, workstream modes and workflow-
   test('the phase filter groups Delivery, Factory and Signals, disabling empty phases', () => {
     const tree = mountDashboard('decisions').render()
     expect(phaseGroups(tree)).toEqual([
-      ['Delivery', [['define', 'define (2)', false], ['design', 'design (1)', false], ['implement', 'build (1)', false], ['verify', 'verify (0)', true], ['publish', 'publish (0)', true], ['gate', 'gate (0)', true], ['merge', 'merge (0)', true]]],
+      ['Delivery', [['define', 'define (2)', false], ['design', 'design (1)', false], ['build', 'build (1)', false], ['verify', 'verify (0)', true], ['publish', 'publish (0)', true], ['gate', 'gate (0)', true], ['merge', 'merge (0)', true]]],
       ['Factory', [['intake', 'intake (2)', false], ['harness', 'harness (1)', false], ['eval', 'eval (2)', false]]],
       ['Signals', [['escape', 'escape (0)', true], ['watchdog', 'watchdog (0)', true]]],
     ])

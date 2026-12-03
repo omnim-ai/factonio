@@ -133,7 +133,7 @@ function verifyStage(p: SpineProps) {
       <span key="w" className="fc-vf-ck-pill" data-tone={tone}>{verifyWord(diff, bb)}</span>
     </div>
     <div key="g" className="fc-vf-vf-grid" role="group" aria-label="AI Verification">
-      {[verifyCell(p, 'code', diff, 'verify-diff'), verifyCell(p, 'behavior', bb, 'verify-blackbox')]}
+      {[verifyCell(p, 'code', diff, 'verify-code'), verifyCell(p, 'behavior', bb, 'verify-behavior')]}
     </div>
     {sweep(run)}
   </div>

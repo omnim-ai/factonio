@@ -8,7 +8,7 @@ import { formatRebuildCommand, parseRebuildCommand, sameDraftValue } from './reb
 const controlChars = (s: string) => [...s].some(ch => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127)
 
 // Pure client-side validator (mirrors repos.py `_validate_default_branch` /
-// `_validate_max_fix_rounds` and config.py `strict_generated_rebuild_command`). Returns `{ field: message }`; empty when valid.
+// validators.py `validate_retry_limit` and config.py `strict_generated_rebuild_command`). Returns `{ field: message }`; empty when valid.
 export function validateRepoDraft(draft: LooseRepoDraft | null | undefined): RepoDraftErrors {
   const d: LooseRepoDraft = draft || {}
   const errors: RepoDraftErrors = {}
@@ -19,14 +19,14 @@ export function validateRepoDraft(draft: LooseRepoDraft | null | undefined): Rep
   else if (branch.startsWith('-')) errors.default_branch = 'Branch can’t start with “-”.'
   else if (controlChars(branch)) errors.default_branch = 'Branch has invalid characters.'
 
-  const roundsErr = validateRounds(d.max_fix_rounds)
-  if (roundsErr) errors.max_fix_rounds = roundsErr
+  const roundsErr = validateRounds(d.max_retries)
+  if (roundsErr) errors.max_retries = roundsErr
   const cmd = parseRebuildCommand(d.generated_rebuild_command)
   if (!cmd.ok) errors.generated_rebuild_command = cmd.error
   return errors
 }
 
-// Max fix rounds must be a canonical base-10 integer in [1, Number.MAX_SAFE_INTEGER]
+// Max retries must be a canonical base-10 integer in [1, Number.MAX_SAFE_INTEGER]
 // so `Number(...)` in the PATCH body is exact (no silent rounding / Infinity -> null).
 const ROUNDS_WHOLE_MSG = 'Must be a whole number, 1 or more.'
 
@@ -102,7 +102,7 @@ export function seedRepoDraft(repo: Partial<Repo>, defaults: RepoDefaults | null
     merge_policy: String(repo.merge_policy ?? 'auto'),
     merge_method: inheritsMergeMethod(repo.merge_method) ? '' : String(repo.merge_method),
     publish_policy: resolvePublishPolicy(repo, defaults),
-    max_fix_rounds: repo.max_fix_rounds == null ? '' : String(repo.max_fix_rounds),
+    max_retries: repo.max_retries == null ? '' : String(repo.max_retries),
     design_provider: repo.design_provider ? String(repo.design_provider) : '',
     design_approval: repo.design_approval ? String(repo.design_approval) : '',
     default_rigor: repo.default_rigor ? String(repo.default_rigor) : '',
@@ -117,7 +117,7 @@ const orNull = (v: unknown) => v || null
 // safe-integer rounds compared numerically so '007' equals 7, the rebuild command as its parsed
 // argv so re-spacing is no change; invalid command text stays text so it reads as changed).
 function normalizeRepoDraft(d: LooseRepoDraft): Record<keyof RepoDraft, unknown> {
-  const rounds = String(d.max_fix_rounds ?? '').trim()
+  const rounds = String(d.max_retries ?? '').trim()
   const n = /^[0-9]+$/.test(rounds) ? Number(rounds) : NaN
   const cmd = parseRebuildCommand(d.generated_rebuild_command)
   return {
@@ -126,7 +126,7 @@ function normalizeRepoDraft(d: LooseRepoDraft): Record<keyof RepoDraft, unknown>
     // The backend clears an override only with 'inherit' (or null); '' is rejected with 422.
     merge_method: inheritsMergeMethod(d.merge_method) ? 'inherit' : String(d.merge_method),
     publish_policy: String(d.publish_policy ?? ''),
-    max_fix_rounds: Number.isSafeInteger(n) ? String(n) : rounds,
+    max_retries: Number.isSafeInteger(n) ? String(n) : rounds,
     design_provider: orNull(d.design_provider),
     design_approval: orNull(d.design_approval),
     default_rigor: orNull(d.default_rigor),
@@ -146,7 +146,7 @@ export function repoDraftChanges(edits: LooseRepoDraft | null | undefined, repo:
   const body: RepoPatchBody = {}
   for (const k of REPO_FIELD_ORDER) {
     if (!Object.prototype.hasOwnProperty.call(own, k) || sameDraftValue(next[k], base[k])) continue
-    body[k] = k === 'max_fix_rounds' ? Number(next[k]) : next[k]
+    body[k] = k === 'max_retries' ? Number(next[k]) : next[k]
   }
   return body
 }

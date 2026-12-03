@@ -31,7 +31,7 @@ const cards: Card[] = [
   card('t_u2_bb', 'verify-blackbox', { unit: U2, pr: pr(123), verdict: 'pass', parents: ['t_0c552844'], at: 32 }),
   u3,
 ]
-const meta = { max_fix_rounds: 5, merged_prs: [{ repo: 'omnim-ai/factonio', number: 121 }, { repo: 'omnim-ai/factonio', number: 123 }] }
+const meta = { max_retries: 5, merged_prs: [{ repo: 'omnim-ai/factonio', number: 121 }, { repo: 'omnim-ai/factonio', number: 123 }] }
 
 describe('pre-PR sequential unit folding', () => {
   test('a running pre-PR Build for the next Unit stays its own unit beside the merged parent PR unit', () => {
@@ -79,8 +79,8 @@ describe('merged PR #192: a Build child of its verify cards stays out of the mer
   const merged = { merged_prs: [{ repo: 'omnim-ai/factonio', number: 192 }] }
   const mergeRow = { id: 'd_merge', decision: 'merge_pr', result: 'merged', repo_slug: 'omnim-ai/factonio', evidence: { repo: 'omnim-ai/factonio', pr_number: 192 } } as unknown as TrailDecision
   const evidence: ReadonlyArray<readonly [Record<string, unknown>, TrailDecision[]]> = [
-    [{ max_fix_rounds: 5, mechanical_verifications: [gate], ...merged }, []],
-    [{ max_fix_rounds: 5, mechanical_verifications: [gate] }, [mergeRow]],
+    [{ max_retries: 5, mechanical_verifications: [gate], ...merged }, []],
+    [{ max_retries: 5, mechanical_verifications: [gate] }, [mergeRow]],
   ]
 
   test('the merged unit keeps its settled flow and passing checks; the child is its own running unit', () => {

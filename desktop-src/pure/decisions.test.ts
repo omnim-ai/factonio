@@ -10,7 +10,7 @@ const FC = { seed: 4402, numRuns: 150 } as const
 describe('HUMAN_PHASE_OPTIONS', () => {
   test('Title Case labels over canonical lowercase wire values', () => {
     expect(HUMAN_PHASE_OPTIONS).toEqual([
-      ['define', 'Define'], ['design', 'Design'], ['implement', 'Build'], ['verify', 'Verify'], ['publish', 'Publish'], ['gate', 'Gate'],
+      ['define', 'Define'], ['design', 'Design'], ['build', 'Build'], ['verify', 'Verify'], ['publish', 'Publish'], ['gate', 'Gate'],
       ['merge', 'Merge'], ['intake', 'Intake'], ['harness', 'Harness'], ['eval', 'Eval'], ['escape', 'Escape'], ['watchdog', 'Watchdog'], ['retro', 'Retro']
     ])
   })
