@@ -274,23 +274,50 @@ def _scope_rows(
     return owned_scope_rows([dict(r) for r in rows], card_tenants)
 
 
+def _committed_archived(conn: sqlite3.Connection, card_id: str) -> bool:
+    """Whether ``card_id`` is durably ``archived``; a secondary DB error reads as not archived."""
+    try:
+        row = conn.execute("SELECT status FROM tasks WHERE id = ?", (card_id,)).fetchone()
+    except _DB_ERRORS:
+        return False
+    return row is not None and row["status"] == "archived"
+
+
+def _archive_one(kanban_db: ModuleType, conn: sqlite3.Connection, card_id: str, archived: list[str]) -> None:
+    """``archive_task`` one card, appending it to ``archived`` once its archive is committed.
+
+    ``archive_task`` commits the status flip before its ready promotion and workspace cleanup, so on a
+    ``sqlite3.Error`` / ``OSError`` the card is reconciled against the board before the error propagates.
+    """
+    try:
+        done = kanban_db.archive_task(conn, card_id)
+    except _DB_ERRORS:
+        if _committed_archived(conn, card_id):
+            archived.append(card_id)
+        raise
+    if done:
+        archived.append(card_id)
+
+
 def _archive_owned(
     kanban_db: ModuleType, conn: sqlite3.Connection, owners: Mapping[str, str], archived: list[str],
 ) -> list[str]:
     """Archive each still-owned card, appending to ``archived``; ``[card_id]`` of the first card found ``running``.
 
-    Each card is rechecked live right before its ``archive_task``: a ``running`` one stops the loop and
-    refuses the rest, one that vanished, is archived, was reassigned or moved to another tenant is skipped
-    untouched. Nothing but ``archive_task`` ever writes (no ``assign_task``, no direct SQL).
+    Each card is rechecked live right before its ``archive_task``: one that vanished, is archived, was
+    reassigned or moved to another tenant is skipped untouched (whatever its status there); a still-owned
+    ``running`` one stops the loop and refuses the rest. Nothing but ``archive_task`` ever writes (no
+    ``assign_task``, no direct SQL).
     """
     for card_id, owner in owners.items():
         row = conn.execute("SELECT status, assignee, tenant FROM tasks WHERE id = ?", (card_id,)).fetchone()
-        if row is not None and row["status"] == "running":
-            return [card_id]
         if row is None or row["status"] == "archived" or row["assignee"] != WORKER_PROFILE:
             continue
-        if _card_tenant(dict(row)) == owner and kanban_db.archive_task(conn, card_id):
-            archived.append(card_id)
+        if _card_tenant(dict(row)) != owner:
+            continue
+        if row["status"] == "running":
+            return [card_id]
+        _archive_one(kanban_db, conn, card_id, archived)
     return []
 
 
@@ -302,10 +329,11 @@ def _archive_cards(
     The scope is ``card_tenants`` (card id -> tenant seen at preflight, ``""`` for tenant-less) or, when
     ``None``, every card of ``tenant``. It is re-selected live (dropping cards whose tenant drifted) and any
     ``running`` card refuses with zero writes. Each archivable card is then rechecked live right before its
-    ``archive_task`` (status flip, ``archived`` event, ready promotion, workspace cleanup): a card found
-    ``running`` stops the loop (``refused``, earlier archives kept and reported), a missing, archived,
-    reassigned or moved card is skipped untouched. A ``sqlite3.Error`` / ``OSError`` mid-loop returns
-    ``db_error`` with the cards archived so far; a retry archives the rest.
+    ``archive_task`` (status flip, ``archived`` event, ready promotion, workspace cleanup): a missing,
+    archived, reassigned or moved card is skipped untouched, a still-owned card found ``running`` stops the
+    loop (``refused``, earlier archives kept and reported). A ``sqlite3.Error`` / ``OSError`` mid-loop returns
+    ``db_error`` with the cards durably archived so far (including one whose ``archive_task`` committed
+    before failing); a retry archives the rest.
 
     shortcut: the recheck and ``archive_task`` are separate transactions, so a claim landing in between can
     still be archived. Closing that window (an atomic cross-card archive, or a conditional "archive only if
