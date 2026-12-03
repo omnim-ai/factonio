@@ -8,33 +8,16 @@ import { cardTimerAnchorMs } from '../../pure/cardTimers'
 import { hasLiveChecks } from '../../pure/checkTimers'
 import { CARDS_POLL_MS, LIVE_CHECKS_POLL_MS, LIVE_TICK_MS, TRAIL_LIMIT } from '../../pure/constants'
 import { groupBy } from '../../pure/formatters'
-import { SIDEBAR_FILTERS, hotAttention, sidebarCards, sidebarCardsRequest, workstreamFilterCounts } from '../../pure/sidebar'
-import { effectiveWsState, groupWorkstreams, statusCounts, wsState } from '../../pure/workstreams'
-import type { Card, CardsPayload, TrailPayload } from '../../types/domain'
+import { SIDEBAR_FILTERS, filterWorkstreamSummaries, hotAttention, isWorkstreamsSummaryPayload, shouldFallbackToCards, sidebarCards, sidebarWorkstreamsRequest, summaryFilterCounts, summaryHasLiveChecks, workstreamFilterCounts } from '../../pure/sidebar'
+import type { SidebarWorkstreamsRequest } from '../../pure/sidebar'
+import { groupWorkstreams, statusCounts } from '../../pure/workstreams'
+import type { Card, CardsPayload, TrailPayload, WorkstreamSummary, WorkstreamsSummaryPayload } from '../../types/domain'
 import { SidebarEmpty, SidebarHeader, SidebarSkeleton } from './SidebarHeader'
 import type { HeaderCounts } from './SidebarHeader'
-import { Workstream, workstreamMeta, workstreamTrail } from './Workstream'
-import type { SidebarUi } from './Workstream'
+import { SummaryWorkstream, Workstream, readyTrail, workstreamStates } from './Workstream'
+import type { SidebarUi, WsStates } from './Workstream'
 
 type OpenMap = Readonly<Record<string, boolean>>
-
-/** Each tenant's effective state and the tenants whose all-done cards are still held by a unit. */
-interface WsStates { byTenant: Map<string, string>; held: Set<string> }
-
-function workstreamStates(byTenant: Map<string, Card[]>, data: CardsPayload | undefined, trail: SidebarUi['trail']): WsStates {
-  const states: WsStates = { byTenant: new Map(), held: new Set() }
-  for (const [t, cs] of byTenant) {
-    const meta = workstreamMeta(data?.workstreams, t)
-    const { wsTrail } = workstreamTrail(trail, t)
-    const state = effectiveWsState(cs, meta, wsTrail)
-    states.byTenant.set(t, state)
-    if (state !== wsState(cs, meta, wsTrail)) states.held.add(t)
-  }
-  return states
-}
-
-// /trail rows by tenant once the trail is ready (merged PR settlement); none while loading or failed.
-const readyTrail = (trail: SidebarUi['trail']) => (trail?.status === 'ready' ? trail.byTenant : undefined)
 
 /** The filter / disclosure state the pane body renders from. */
 interface PaneBodyArgs {
@@ -47,6 +30,11 @@ interface PaneBodyArgs {
   data: CardsPayload | undefined
   showAll: () => void
   ui: Omit<SidebarUi, 'workstreams' | 'arenas'>
+  /** Tier 1 summaries (null on a pre-restart gateway's legacy `/cards` payload). */
+  summary: WorkstreamsSummaryPayload | null
+  sessionId: unknown
+  poll: number | false
+  visible: boolean
 }
 
 // The GET /cards poll: faster while a live Mechanical Verification run is visible, off while hidden.
@@ -64,16 +52,62 @@ function useLiveClock(live: boolean): number {
   return nowMs
 }
 
-const DISABLED_CARDS = { data: undefined, scoped: [] as Card[], isError: false, loading: false }
+/** `GET /workstreams` summaries, or the legacy `GET /cards` dump of a pre-restart gateway. */
+type SidebarPayload = WorkstreamsSummaryPayload | CardsPayload
+
+// Tier 1: summaries; a gateway without the route (404 / 405) or a non-summary answer falls back to /cards.
+// Never calls `ctx.rest` without a scoped path, even when a disabled query is run directly.
+async function fetchSidebar(ctx: PluginContext, req: SidebarWorkstreamsRequest): Promise<SidebarPayload> {
+  if (!req.path || !req.fallbackPath) return { cards: [] }
+  let res: unknown
+  try {
+    res = await ctx.rest<unknown>(req.path)
+  } catch (err) {
+    if (!shouldFallbackToCards(err)) throw err
+    return ctx.rest<CardsPayload>(req.fallbackPath)
+  }
+  return isWorkstreamsSummaryPayload(res) ? res : ctx.rest<CardsPayload>(req.fallbackPath)
+}
+
+const paneHasLiveChecks = (summary: WorkstreamsSummaryPayload | null, data: CardsPayload | undefined) => (summary ? summaryHasLiveChecks(summary.workstreams) : hasLiveChecks(data?.workstreams))
+
+const DISABLED_CARDS = { data: undefined, summary: null, scoped: [] as Card[], isError: false, loading: false }
 
 // A disabled (unfocused) query renders the empty state: no skeleton, stale cards or error banner.
-function paneCards(enabled: boolean, query: UseQueryResult<CardsPayload>) {
+function paneCards(enabled: boolean, query: UseQueryResult<SidebarPayload>) {
   if (!enabled) return DISABLED_CARDS
-  const data = query.data
+  const raw = query.data
+  const summary = isWorkstreamsSummaryPayload(raw) ? raw : null
+  const data = summary ? undefined : (raw as CardsPayload | undefined)
   const scoped: Card[] = Array.isArray(data?.cards) ? data.cards : []
   const isError = !!query.isError
-  const loading = data == null && !isError
-  return { data, scoped, isError, loading }
+  const loading = raw == null && !isError
+  return { data, summary, scoped, isError, loading }
+}
+
+/** What the summary-mode pane body renders from. */
+interface SummaryBodyArgs {
+  ctx: PluginContext
+  summary: WorkstreamsSummaryPayload
+  status: string
+  showAll: () => void
+  ui: SidebarUi
+  sessionId: unknown
+  poll: number | false
+  visible: boolean
+}
+
+const summaryKey = (ws: WorkstreamSummary) => (typeof ws.tenant === 'string' && ws.tenant.trim()) || '__ungrouped'
+
+// Collapsed workstreams render from their summary alone; each one fetches its cards only while expanded.
+function summaryBody(a: SummaryBodyArgs): ReactNode {
+  const n = summaryFilterCounts(a.summary.workstreams, a.summary.counts)
+  if (!n.all) return <SidebarEmpty icon="inbox" title="No Factonio cards yet" text="Workstreams started in this session appear here." />
+  const shown = filterWorkstreamSummaries(a.summary.workstreams, a.status)
+  if (!shown.length) {
+    return <SidebarEmpty icon="filter" title="No active workstreams" text={`Every workstream in this scope is complete (${n.cards} cards).`} cta="Show all" onCta={a.showAll} />
+  }
+  return shown.map((ws: WorkstreamSummary) => <SummaryWorkstream key={summaryKey(ws)} ctx={a.ctx} summary={ws} sessionId={a.sessionId} ui={a.ui} poll={a.poll} visible={a.visible} />)
 }
 
 function paneWorkstreams(a: PaneBodyArgs): ReactNode {
@@ -91,6 +125,7 @@ function paneWorkstreams(a: PaneBodyArgs): ReactNode {
 
 function paneBody(a: PaneBodyArgs): ReactNode {
   if (a.loading) return <SidebarSkeleton />
+  if (a.summary) return summaryBody({ ...a, summary: a.summary, ui: { ...a.ui, workstreams: undefined, arenas: undefined } })
   if (!a.scoped.length) return <SidebarEmpty icon="inbox" title="No Factonio cards yet" text="Workstreams started in this session appear here." />
   return paneWorkstreams(a)
 }
@@ -105,8 +140,12 @@ function staleCardsBanner(isError: boolean, dataUpdatedAt: number, hasData: bool
   return <div className="fc-sb-banner" role="status"><Icon name="attention" /><span>{text}</span></div>
 }
 
-function headerCounts(loading: boolean, scoped: Card[], byTenant: Map<string, Card[]>, states: WsStates, data: CardsPayload | undefined, trail: SidebarUi['trail']): HeaderCounts | null {
+function headerCounts(loading: boolean, summary: WorkstreamsSummaryPayload | null, scoped: Card[], byTenant: Map<string, Card[]>, states: WsStates, data: CardsPayload | undefined, trail: SidebarUi['trail']): HeaderCounts | null {
   if (loading) return null
+  if (summary) {
+    const { all, active, hot } = summaryFilterCounts(summary.workstreams, summary.counts)
+    return { all, active, hot }
+  }
   const ws = workstreamFilterCounts([...states.byTenant.values()])
   // Held workstreams needing action have no attention card, so neither the backend nor the local
   // card count includes them: they add on top of whichever count is used.
@@ -129,11 +168,10 @@ export function ThreadCardsPane({ ctx, visible = true }: { ctx: PluginContext; v
   const poll = cardsPoll(!!visible, live)
   const nowMs = useLiveClock(live)
 
-  const req = sidebarCardsRequest(sessionId)
+  const req = sidebarWorkstreamsRequest(sessionId)
   const query = useQuery({
     queryKey: [...req.queryKey],
-    // Never calls `ctx.rest` without a scoped path, even when a disabled query is run directly.
-    queryFn: () => (req.path ? ctx.rest<CardsPayload>(req.path) : Promise.resolve<CardsPayload>({ cards: [] })),
+    queryFn: () => fetchSidebar(ctx, req),
     enabled: req.enabled,
     refetchInterval: req.enabled ? poll : false
   })
@@ -145,21 +183,21 @@ export function ThreadCardsPane({ ctx, visible = true }: { ctx: PluginContext; v
   })
   const trail = sidebarTrail(trailQuery, useQueryClient())
 
-  const { data, scoped, isError, loading } = paneCards(req.enabled, query)
+  const { data, summary, scoped, isError, loading } = paneCards(req.enabled, query)
   // Derived from the latest payload: switches the poll / clock on the next render (React's
   // "adjust state while rendering" pattern, guarded so it settles in one pass).
-  const isLive = !!visible && hasLiveChecks(data?.workstreams)
+  const isLive = !!visible && paneHasLiveChecks(summary, data)
   if (isLive !== live) setLive(isLive)
   const byTenant = groupBy(scoped, (c: Card) => c.tenant || '')
-  const states = workstreamStates(byTenant, data, trail)
+  const states = workstreamStates(byTenant, data?.workstreams, trail)
   // Running-card timers tick from the snapshot's arrival, only while visible, focused and healthy.
   const cardAnchorMs = cardTimerAnchorMs(!!visible && req.enabled, isError, query.dataUpdatedAt)
   const ui = { status, wsOpen, setWsOpen, discOpen, setDiscOpen, cardOpen, setCardOpen, stageOpen, setStageOpen, trail, trailOpen, setTrailOpen, nowMs, cardAnchorMs }
-  const body = paneBody({ ctx, loading, scoped, byTenant, states, status, data, showAll: () => setStatus('all'), ui })
-  const banner = staleCardsBanner(isError, query.dataUpdatedAt, data != null)
+  const body = paneBody({ ctx, loading, scoped, byTenant, states, status, data, showAll: () => setStatus('all'), ui, summary, sessionId, poll, visible: !!visible })
+  const banner = staleCardsBanner(isError, query.dataUpdatedAt, query.data != null)
 
   return <div className="fc-sb" data-scope="thread" data-visible={String(!!visible)}>
-    <SidebarHeader n={headerCounts(loading, scoped, byTenant, states, data, trail)} status={status} setStatus={setStatus} />
+    <SidebarHeader n={headerCounts(loading, summary, scoped, byTenant, states, data, trail)} status={status} setStatus={setStatus} />
     {loading ? <div className="fc-sb-progress" role="progressbar" aria-label="Loading cards" /> : null}
     {banner}
     <div className="fc-sb-body" aria-busy={loading ? 'true' : 'false'}>{body}</div>

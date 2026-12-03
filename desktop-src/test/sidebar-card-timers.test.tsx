@@ -234,7 +234,7 @@ describe('pausing, re-anchoring and the shared interval', () => {
   test('GET /cards keeps its 15s poll for running cards without live Mechanical Verification', () => {
     const { m } = mount(LEGACY)
     m.render()
-    const q = env.queries.find(x => x.key[1] === 'cards')
+    const q = env.queries.find(x => x.key[1] === 'workstreams')
     expect(q?.interval).toBe(CARDS_POLL_MS)
     expect(CARDS_POLL_MS).toBe(15000)
   })

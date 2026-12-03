@@ -3,7 +3,9 @@
 // pane per Mechanical Verification state and checks the workstream section, the `All` / `Active` counts and the
 // `Active` filter; a verified unit still completes. Also pins the blue `Verifying` badge tone.
 import { describe, expect, test } from 'bun:test'
-import { byAttr, byCls, env, find, findAll, fire, get, makeStorage, mountPane, normText } from './harness'
+import type { UseQueryOptions } from '@hermes/plugin-sdk'
+import type { HostNode, Mounted, QueryResult } from './harness'
+import { byAttr, byCls, env, expandDisclosures, find, findAll, fire, get, makeStorage, mountPane, normText, tick, unitByKey } from './harness'
 import { STYLES } from '../styles/styles'
 
 type Rec = Record<string, unknown>
@@ -134,5 +136,121 @@ describe('Verifying badge tone', () => {
     expect(decl).toContain('var(--fc-sb-run)')
     expect(decl).not.toContain('--ui-accent')
     expect(STYLES).toContain('--fc-sb-run: var(--ui-info, var(--ui-accent));')
+  })
+})
+
+// --- two-tier sidebar: `GET /workstreams` summaries, cards lazy-loaded per expanded workstream ---
+
+const DONE_T = 'acme-api-done-two-units'
+const ok = (data: unknown): QueryResult => ({ data, isLoading: false, isError: false, dataUpdatedAt: Date.now() })
+const SU = (n: number, merged: boolean) => ({ key: `pr:acme/api#${n}`, kind: 'pr', title: `unit ${n}`, state: merged ? 'merged' : 'running', badge: merged ? 'Merged' : 'Building', tone: merged ? 'ok' : 'info', merged, is_complete: merged })
+const SUMMARIES = [
+  { tenant: T, repo: 'acme/api', kind: 'feature', state: 'active', planned_units: 1, card_count: 1, running_count: 1, framing: { define: 'done', design: null }, units: [SU(141, false)] },
+  { tenant: DONE_T, repo: 'acme/api', kind: 'feature', state: 'completed', planned_units: 2, closed: true, card_count: 140, running_count: 0, can_archive: true, latest_activity_at: 5, framing: { define: 'done', design: null }, units: [SU(1, true), SU(2, true)] },
+]
+const DETAIL = { cards: unitCards(141, 'running'), workstreams: { [T]: { kind: 'feature', max_retries: 3, merged_prs: [], mechanical_verifications: [] } } }
+
+function mountSummary(detail: (o: UseQueryOptions<unknown>) => QueryResult, summary: Record<string, unknown> = {}, rest?: (p: string) => unknown): Mounted {
+  env.queryData = {
+    workstreams: ok({ workstreams: SUMMARIES, counts: { unresolved_attention: 0, total_cards: 141 }, ...summary }),
+    'tenant-cards': detail,
+    trail: ok({ decisions: [] }),
+  }
+  return mountPane({ storage: makeStorage({}), focused: 'sess_demo', ...(rest ? { rest } : {}) })
+}
+const sec = (tree: unknown, t: string): HostNode => get(tree, n => n.type === 'section' && n.props['data-tenant'] === t, `section ${t}`)
+const detailQueries = (t: string) => env.queries.filter(q => q.key[1] === 'tenant-cards' && q.key[3] === t).map(q => [q.key.join('/'), q.enabled, q.interval])
+const LOADING_DETAIL = (): QueryResult => ({ data: undefined, isLoading: true, isError: false })
+
+describe('two-tier summary polling', () => {
+  test('collapsed workstreams render from the summary alone: Done 2/2, pills, and no tenant card request', () => {
+    const tree = mountSummary(LOADING_DETAIL).render()
+    const done = sec(tree, DONE_T)
+    expect([done.props['data-open'], done.props['data-state'], normText(get(done, byCls('fc-sb-badge'))), normText(get(done, byCls('fc-sb-ws-frac')))]).toEqual(['false', 'completed', 'Done', '2 /2 units'])
+    expect(find(done, byCls('fc-sb-ws-breakdown'))).toBeNull()
+    expect(findAll(tree, byCls('fc-sb-pill')).map(h => normText(h.node))).toEqual(['All 2', 'Active 1'])
+    expect(detailQueries(DONE_T)).toEqual([[`factonio/tenant-cards/sess_demo/${DONE_T}`, false, false]])
+    expect(env.queries.filter(q => q.key[1] === 'workstreams').map(q => [q.key.join('/'), q.interval])).toEqual([['factonio/workstreams/sess_demo', 15000]])
+  })
+  test('a default-open workstream lazy-loads its cards with a calm loading state, then renders its units', async () => {
+    let m = mountSummary(LOADING_DETAIL)
+    let tree = m.render()
+    const open = sec(tree, T)
+    expect([open.props['data-open'], find(open, byAttr('role', 'progressbar')) !== null, findAll(open, byCls('fc-sb-unit')).length]).toEqual(['true', true, 0])
+    expect(detailQueries(T)).toEqual([[`factonio/tenant-cards/sess_demo/${T}`, true, 15000]])
+    m.rests.length = 0
+    for (const q of env.queries.filter(x => x.key[1] === 'tenant-cards' && x.enabled)) await q.fn({ queryKey: q.key, signal: new AbortController().signal })
+    expect(m.rests.map(r => r.path)).toEqual([`/cards?tenant=${T}&session_id=sess_demo`])
+    m = mountSummary(o => (o.queryKey[3] === T ? ok(DETAIL) : LOADING_DETAIL()))
+    tree = m.render()
+    expect(findAll(sec(tree, T), byCls('fc-sb-unit')).map(u => normText(get(u.node, byCls('fc-sb-badge'))))).toEqual(['Building'])
+    fire(find(sec(tree, T), byAttr('data-action', 'toggle-ws')))
+    tree = m.render()
+    expect([sec(tree, T).props['data-open'], detailQueries(T)]).toEqual(['false', [[`factonio/tenant-cards/sess_demo/${T}`, false, false]]])
+    fire(find(sec(tree, DONE_T), byAttr('data-action', 'toggle-ws')))
+    m.render()
+    expect(detailQueries(DONE_T)).toEqual([[`factonio/tenant-cards/sess_demo/${DONE_T}`, true, 15000]])
+  })
+  test('a failed detail fetch shows a retryable error inside the expanded workstream', () => {
+    const m = mountSummary(() => ({ data: undefined, isLoading: false, isError: true }))
+    const tree = m.render()
+    const err = get(sec(tree, T), byAttr('data-role', 'ws-detail-error'))
+    expect(normText(err)).toBe('Couldn’t load this workstream’s cards. Retry')
+    fire(find(err, byAttr('data-action', 'retry-ws')))
+    expect(m.client.invalidated).toEqual([`factonio/tenant-cards/sess_demo/${T}`])
+  })
+  test('expanded running cards tick from the detail snapshot and freeze while it fails to refresh', () => {
+    const running = { ...DETAIL, cards: [c({ ...unitCards(141, 'running')[0], active_duration_seconds: 30, elapsed_seconds: 30 })] }
+    const dur = (isError: boolean) => {
+      const m = mountSummary(o => (o.queryKey[3] === T ? { ...ok(running), isError, dataUpdatedAt: Date.now() - 60_500 } : LOADING_DETAIL()))
+      const tree = expandDisclosures(m, m.render(), { cards: true })
+      return normText(find(get(unitByKey(tree, 'pr:acme/api#141'), byAttr('data-node', 'build')), byCls('fc-vf-meta'))?.node)
+    }
+    expect([dur(false), dur(true)]).toEqual(['1m 30s', '30s'])
+  })
+  test('a live check on any summary switches the summary poll to 3s', () => {
+    const m = mountSummary(LOADING_DETAIL, { workstreams: [{ ...SUMMARIES[1], has_live_checks: true }] })
+    m.render()
+    m.render()
+    expect(env.queries.filter(q => q.key[1] === 'workstreams').map(q => q.interval)).toEqual([3000])
+  })
+  test('archiving a collapsed summary posts once, hides it and invalidates the summaries', async () => {
+    const m = mountSummary(LOADING_DETAIL)
+    let tree = m.render()
+    fire(find(sec(tree, DONE_T), byAttr('data-action', 'archive-ws')))
+    tree = m.render()
+    expect(normText(get(sec(tree, DONE_T), byAttr('data-role', 'archive-ws-confirm')))).toContain('Archives 140 cards')
+    fire(find(sec(tree, DONE_T), byAttr('data-action', 'archive-ws-confirm')))
+    await tick()
+    tree = m.render()
+    expect(m.posts().map(r => r.path)).toEqual([`/workstreams/${DONE_T}/archive`])
+    expect(find(tree, n => n.type === 'section' && n.props['data-tenant'] === DONE_T)).toBeNull()
+    expect(m.client.invalidated).toEqual(['factonio/workstreams', 'factonio/cards', 'factonio/trail', 'factonio/status'])
+  })
+})
+
+describe('pre-restart gateway fallback', () => {
+  const run = async (rest: (p: string) => unknown) => {
+    const m = mountSummary(LOADING_DETAIL, {}, rest)
+    m.render()
+    const q = env.queries.find(x => x.key[1] === 'workstreams')!
+    m.rests.length = 0
+    let out: unknown
+    try { out = await q.fn({ queryKey: q.key, signal: new AbortController().signal }) } catch (e) { out = { threw: e } }
+    return { paths: m.rests.map(r => r.path), out }
+  }
+  const CARDS = { cards: [], counts: {} }
+  test('404 / 405 or a non-summary answer falls back to the scoped /cards once; summaries never do', async () => {
+    for (const status of [404, 405]) {
+      const r = await run(p => { if (p.startsWith('/workstreams')) throw Object.assign(new Error('gone'), { status }); return CARDS })
+      expect(r).toEqual({ paths: ['/workstreams?session_id=sess_demo', '/cards?session_id=sess_demo'], out: CARDS })
+    }
+    expect((await run(p => (p.startsWith('/workstreams') ? {} : CARDS))).paths).toEqual(['/workstreams?session_id=sess_demo', '/cards?session_id=sess_demo'])
+    const summary = { workstreams: [], counts: {} }
+    expect(await run(() => summary)).toEqual({ paths: ['/workstreams?session_id=sess_demo'], out: summary })
+  })
+  test('a 5xx stays an error instead of masking itself behind /cards', async () => {
+    const boom = Object.assign(new Error('boom'), { status: 500 })
+    expect(await run(() => { throw boom })).toEqual({ paths: ['/workstreams?session_id=sess_demo'], out: { threw: boom } })
   })
 })

@@ -3333,7 +3333,7 @@ function sidebarTrail(query, queryClient) {
   const all = trailDecisions(data);
   return { status: "ready", stale: isError, byTenant: groupBy(all, (d) => d.tenant || ""), byCard: groupBy(all.filter((d) => d.card_id), (d) => d.card_id ?? ""), retry };
 }
-var ARCHIVE_INVALIDATE = [["factonio", "cards"], ["factonio", "trail"], ["factonio", "status"]];
+var ARCHIVE_INVALIDATE = [["factonio", "workstreams"], ["factonio", "cards"], ["factonio", "trail"], ["factonio", "status"]];
 
 // desktop-src/components/Icons.tsx
 import { jsx, jsxs } from "react/jsx-runtime";
@@ -10570,12 +10570,91 @@ function shouldShowPanelQuote(panel, spotCards) {
   return !arrayOr(spotCards).some((c) => String(fieldOf(c, "panel_id") ?? "") === id && REJECT_VERDICTS.has(norm(fieldOf(c, "verdict")).toLowerCase()) && norm(fieldOf(c, "summary")) === quote);
 }
 var UNFOCUSED_CARDS = { enabled: false, queryKey: ["factonio", "cards", "__unfocused__"], path: null };
+var sessionOf = (sessionId) => typeof sessionId === "string" ? sessionId.trim() : "";
 function sidebarCardsRequest(sessionId) {
-  const id = typeof sessionId === "string" ? sessionId.trim() : "";
+  const id = sessionOf(sessionId);
   if (!id)
     return UNFOCUSED_CARDS;
   return { enabled: true, queryKey: ["factonio", "cards", id], path: `/cards?session_id=${encodeURIComponent(id)}` };
 }
+var UNFOCUSED_WORKSTREAMS = { enabled: false, queryKey: ["factonio", "workstreams", "__unfocused__"], path: null, fallbackPath: null };
+function sidebarWorkstreamsRequest(sessionId) {
+  const id = sessionOf(sessionId);
+  if (!id)
+    return UNFOCUSED_WORKSTREAMS;
+  const q = encodeURIComponent(id);
+  return { enabled: true, queryKey: ["factonio", "workstreams", id], path: `/workstreams?session_id=${q}`, fallbackPath: `/cards?session_id=${q}` };
+}
+var UNFOCUSED_TENANT = { enabled: false, queryKey: ["factonio", "tenant-cards", "__unfocused__", ""], path: null };
+function tenantCardsRequest(tenant, sessionId) {
+  const sid = sessionOf(sessionId);
+  if (!sid || tenant != null && typeof tenant !== "string")
+    return UNFOCUSED_TENANT;
+  const t = sessionOf(tenant);
+  const s = encodeURIComponent(sid);
+  const path = t ? `/cards?tenant=${encodeURIComponent(t)}&session_id=${s}` : `/cards?ungrouped=true&session_id=${s}`;
+  return { enabled: true, queryKey: ["factonio", "tenant-cards", sid, t], path };
+}
+var isWorkstreamsSummaryPayload = (data) => isPlainRecord(data) && Array.isArray(data["workstreams"]) && !Array.isArray(data["cards"]);
+function shouldFallbackToCards(err) {
+  const status = describeSaveError(err).status;
+  return status === 404 || status === 405;
+}
+var strOr = (v) => typeof v === "string" ? v : "";
+function summaryUnit(u) {
+  return { state: strOr(u["state"]), badge: strOr(u["badge"]), tone: strOrNull(u["tone"]) ?? undefined, merged: u["merged"] === true, isComplete: u["is_complete"] === true, title: strOr(u["title"]), cards: [] };
+}
+var plainRecords = (v) => arrayOr(v).filter(isPlainRecord);
+function summaryHumanBadge(ws) {
+  const text = servedLine(ws.human_badge, MAX_NAME_CHARS);
+  if (text)
+    return { text };
+  return ws.human_turn === true ? { text: "Needs you" } : null;
+}
+function summarySubtitle(ws) {
+  const sub = ws.attention_subtitle;
+  const text = servedLine(fieldOf(sub, "text"), MAX_DETAIL_CHARS);
+  if (ws.state !== "attention" || !text)
+    return null;
+  return { text, tone: fieldOf(sub, "tone") === "warn" ? "warn" : "bad" };
+}
+function summaryCanArchive(ws, tenant) {
+  return ws.can_archive === true && TENANT_SLUG_RE.test(tenant) && !(Number(ws.running_count) > 0);
+}
+function summaryCollapsedHeader(ws) {
+  const tenant = sessionOf(ws.tenant);
+  const state = strOr(ws.state);
+  const metaOf = { [tenant]: ws };
+  const mode = workstreamMode(tenant, metaOf, [], null);
+  const framing = { define: strOrNull(fieldOf(ws.framing, "define")), design: strOrNull(fieldOf(ws.framing, "design")) };
+  const part = { units: plainRecords(ws.units).map(summaryUnit), sharedCards: [], framing };
+  const view = collapsedWorkstreamHeader({ wsState: state, wsCards: [], part, mode, meta: ws, humanBadge: summaryHumanBadge(ws), sharedAttention: ws.shared_attention, strayRunning: ws.has_stray_running === true });
+  return {
+    tenant,
+    view,
+    mode,
+    head: { tenant, state, name: wsName(tenant, [ws.repo]) },
+    displayName: workstreamDisplayName(metaOf, tenant),
+    subtitle: summarySubtitle(ws),
+    canArchive: summaryCanArchive(ws, tenant),
+    cardCount: isCount(ws.card_count) ? ws.card_count : 0
+  };
+}
+function summaryFilterCounts(workstreams, counts) {
+  const list = plainRecords(workstreams);
+  let local = 0;
+  for (const w of list)
+    local += isCount(w["unresolved_attention"]) ? w["unresolved_attention"] : 0;
+  const { all, active } = workstreamFilterCounts(list.map((w) => w["state"]));
+  const total = fieldOf(counts, "total_cards");
+  const cards = isCount(total) ? total : list.reduce((n, w) => n + (isCount(w["card_count"]) ? w["card_count"] : 0), 0);
+  return { all, active, hot: all ? hotAttention(fieldOf(counts, "unresolved_attention"), local) : 0, cards };
+}
+function filterWorkstreamSummaries(workstreams, filter) {
+  const list = plainRecords(workstreams);
+  return filter === "open" ? list.filter((w) => w.state !== "completed") : list;
+}
+var summaryHasLiveChecks = (workstreams) => plainRecords(workstreams).some((w) => w["has_live_checks"] === true);
 var SIDEBAR_FILTERS = ["all", "open"];
 function sidebarCards(scoped, byTenant, filter, held = new Set, workstreams, trailByTenant) {
   if (filter !== "open")
@@ -10657,19 +10736,21 @@ function humanTurnStatus(i) {
   return i.humanBadge?.text || i.part.framing.design === "awaiting" ? collapsed("Needs you", "warn") : null;
 }
 var ATTENTION_TIERS = [
-  ["Rejected", "bad", isUnresolvedReject],
-  ["Blocked", "bad", isUnresolvedBlock],
-  ["Inconclusive", "warn", isUnresolvedInconclusive]
+  ["Rejected", "bad", isUnresolvedReject, "reject"],
+  ["Blocked", "bad", isUnresolvedBlock, "block"],
+  ["Inconclusive", "warn", isUnresolvedInconclusive, "inconclusive"]
 ];
 function attentionTierStatus(i) {
   const open = i.part.units.filter((u) => !u.merged);
-  for (const [badge, tone, test] of ATTENTION_TIERS) {
-    if (open.some((u) => u.badge === badge) || i.part.sharedCards.some((c) => test(c, i.wsCards)))
+  for (const [badge, tone, test, shared] of ATTENTION_TIERS) {
+    if (open.some((u) => u.badge === badge) || i.sharedAttention === shared || i.part.sharedCards.some((c) => test(c, i.wsCards)))
       return collapsed("Attention", tone);
   }
   return i.wsState === "attention" ? collapsed("Attention", "bad") : null;
 }
 function hasStrayRunning(i) {
+  if (i.strayRunning === true)
+    return true;
   const settled = new Set;
   for (const u of i.part.units)
     if (u.merged)
@@ -14763,7 +14844,7 @@ function ReportModal({ ctx, tenant, label, onClose }) {
 }
 
 // desktop-src/views/sidebar/Workstream.tsx
-import { jsx as jsx45 } from "react/jsx-runtime";
+import { jsx as jsx45, jsxs as jsxs42 } from "react/jsx-runtime";
 function workstreamTrail(trail, tenant) {
   const wsTrail = trail?.status === "ready" ? trail.byTenant.get(tenant || "") || [] : [];
   const trailRows = trail?.status === "ready" ? wsTrail : null;
@@ -14917,28 +14998,13 @@ function workstreamBody(a) {
     ]
   }, "body");
 }
-function Workstream({ ctx, ws: wsIn, ui }) {
-  const [modal, setModal] = useState(null);
+function useWorkstreamArchive({ ctx, tenant, bodyId, canArchive, count, onArchived }) {
   const [archiveOpen, setArchiveOpen] = useState(false);
   const [archivePinned, setArchivePinned] = useState(false);
-  const [archivedIds, setArchivedIds] = useState(null);
   const archiveRef = useRef(null);
   const [archiveAction, runArchive, setArchiveAction] = useAction();
   const archiveInflight = useRef(false);
   const queryClient = useQueryClient();
-  const key = wsIn.tenant || "__ungrouped";
-  const bodyId = `fc-sb-ws-${domToken(key)}`;
-  if (archivedIds && wsIn.wsCards.every((c) => archivedIds.has(c.id)))
-    return null;
-  const { wsTrail, trailRows, panels, part } = workstreamParts(wsIn, ui);
-  const ws = { ...wsIn, state: initiativeState(wsIn.state, part.units) };
-  const { canPublish, designOf, awaitsDesign, needsHuman } = humanChecks(ws.wsCards, panels, trailRows);
-  const humanTurn = ws.wsCards.some(needsHuman);
-  const filtering = ui.status !== "all";
-  const open = ui.wsOpen[key] ?? wsDefaultOpen(ws.state, humanTurn);
-  const mode = workstreamMode(ws.tenant, ui.workstreams, ws.wsCards, wsTrail);
-  const onReport = reportOpener(mode, ws.tenant, () => setModal({ kind: "report" }));
-  const canArchive = canArchiveWorkstream(ws);
   const archiveId = `${bodyId}-archive`;
   const archiveBusy = archiveAction.status === "busy";
   const closeArchive = () => {
@@ -14961,38 +15027,57 @@ function Workstream({ ctx, ws: wsIn, ui }) {
       return;
     archiveInflight.current = true;
     setArchivePinned(true);
-    const res = await runArchive(() => ctx.rest(archiveWorkstreamPath(ws.tenant), { method: "POST", body: { confirmed: true } }));
+    const res = await runArchive(() => ctx.rest(archiveWorkstreamPath(tenant), { method: "POST", body: { confirmed: true } }));
     archiveInflight.current = false;
     if (res.ok) {
       host.notify?.({ kind: "info", message: "Workstream archived" });
       closeArchive();
-      setArchivedIds(new Set(ws.wsCards.map((c) => c.id)));
+      onArchived();
       invalidateKeys(queryClient, ARCHIVE_INVALIDATE);
     } else if (res.error?.status === 409) {
       invalidateKeys(queryClient, ARCHIVE_INVALIDATE);
     }
   };
-  const archive = archiveTriggerOf(canArchive, { open: archiveOpen, id: archiveId, ref: archiveRef, busy: archiveBusy, onToggle: () => archiveOpen ? closeArchive() : setArchiveOpen(true) });
+  const trigger = archiveTriggerOf(canArchive, { open: archiveOpen, id: archiveId, ref: archiveRef, busy: archiveBusy, onToggle: () => archiveOpen ? closeArchive() : setArchiveOpen(true) });
+  const { showArchive, closeStale } = archiveVisibility(archiveOpen, canArchive, archivePinned);
+  if (closeStale)
+    setArchiveOpen(false);
+  const confirm = showArchive ? /* @__PURE__ */ jsx45(ArchiveWorkstreamConfirm, {
+    id: archiveId,
+    count,
+    busy: archiveBusy,
+    err: archiveErrorOf(archiveAction),
+    canConfirm: canArchive,
+    onConfirm: confirmArchive,
+    onCancel: dismissArchive
+  }, "archive-confirm") : null;
+  return { trigger, confirm };
+}
+function Workstream({ ctx, ws: wsIn, ui }) {
+  const [modal, setModal] = useState(null);
+  const [archivedIds, setArchivedIds] = useState(null);
+  const key = wsIn.tenant || "__ungrouped";
+  const bodyId = `fc-sb-ws-${domToken(key)}`;
+  const canArchive = canArchiveWorkstream(wsIn);
+  const archive = useWorkstreamArchive({ ctx, tenant: wsIn.tenant, bodyId, canArchive, count: wsIn.wsCards.length, onArchived: () => setArchivedIds(new Set(wsIn.wsCards.map((c) => c.id))) });
+  if (archivedIds && wsIn.wsCards.every((c) => archivedIds.has(c.id)))
+    return null;
+  const { wsTrail, trailRows, panels, part } = workstreamParts(wsIn, ui);
+  const ws = { ...wsIn, state: initiativeState(wsIn.state, part.units) };
+  const { canPublish, designOf, awaitsDesign, needsHuman } = humanChecks(ws.wsCards, panels, trailRows);
+  const humanTurn = ws.wsCards.some(needsHuman);
+  const filtering = ui.status !== "all";
+  const open = ui.wsOpen[key] ?? wsDefaultOpen(ws.state, humanTurn);
+  const mode = workstreamMode(ws.tenant, ui.workstreams, ws.wsCards, wsTrail);
+  const onReport = reportOpener(mode, ws.tenant, () => setModal({ kind: "report" }));
   const displayName = workstreamDisplayName(ui.workstreams, ws.tenant);
   const subtitle = collapsedWorkstreamAttentionSubtitle({ open, state: ws.state, wsCards: ws.wsCards, meta: workstreamMeta(ui.workstreams, ws.tenant), units: part.units, panels });
   const meta = workstreamMeta(ui.workstreams, ws.tenant);
   const humanBadge = initiativeBadge(wsBadge(ws, canPublish, awaitsDesign, meta, trailRows || wsTrail));
   const view = collapsedWorkstreamHeader({ wsState: ws.state, wsCards: ws.wsCards, part, mode, meta, humanBadge });
-  const head = InitiativeHeader({ ws, open, bodyId, view, mode, archive, displayName, subtitle, onToggle: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }) });
-  const { showArchive, closeStale } = archiveVisibility(archiveOpen, canArchive, archivePinned);
-  if (closeStale)
-    setArchiveOpen(false);
-  if (showArchive) {
-    head.push(/* @__PURE__ */ jsx45(ArchiveWorkstreamConfirm, {
-      id: archiveId,
-      count: ws.wsCards.length,
-      busy: archiveBusy,
-      err: archiveErrorOf(archiveAction),
-      canConfirm: canArchive,
-      onConfirm: confirmArchive,
-      onCancel: dismissArchive
-    }, "archive-confirm"));
-  }
+  const head = InitiativeHeader({ ws, open, bodyId, view, mode, archive: archive.trigger, displayName, subtitle, onToggle: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }) });
+  if (archive.confirm)
+    head.push(archive.confirm);
   const sectionProps = wsSectionProps(ws, mode, humanTurn, open, displayName || ws.name.slug);
   const modalEl = wsModalEl(ctx, ws, modal, () => setModal(null));
   if (!open)
@@ -15009,13 +15094,11 @@ function Workstream({ ctx, ws: wsIn, ui }) {
     ]
   });
 }
-
-// desktop-src/views/sidebar/ThreadCardsPane.tsx
-import { jsx as jsx46, jsxs as jsxs42 } from "react/jsx-runtime";
-function workstreamStates(byTenant, data, trail) {
+var readyTrail = (trail) => trail?.status === "ready" ? trail.byTenant : undefined;
+function workstreamStates(byTenant, workstreams, trail) {
   const states = { byTenant: new Map, held: new Set };
   for (const [t, cs] of byTenant) {
-    const meta = workstreamMeta(data?.workstreams, t);
+    const meta = workstreamMeta(workstreams, t);
     const { wsTrail } = workstreamTrail(trail, t);
     const state = effectiveWsState(cs, meta, wsTrail);
     states.byTenant.set(t, state);
@@ -15024,7 +15107,104 @@ function workstreamStates(byTenant, data, trail) {
   }
   return states;
 }
-var readyTrail = (trail) => trail?.status === "ready" ? trail.byTenant : undefined;
+function detailGroup(detail, tenant, repo, ui) {
+  const wsCards = (Array.isArray(detail.cards) ? detail.cards : []).filter((c) => (c.tenant || "") === tenant);
+  const byTenant = new Map([[tenant, wsCards]]);
+  const states = workstreamStates(byTenant, detail.workstreams, ui.trail);
+  const visible = sidebarCards(wsCards, byTenant, ui.status, states.held, detail.workstreams ?? undefined, readyTrail(ui.trail));
+  const repos = [repo, ...wsCards.filter((c) => c.pr?.repo).map((c) => c.pr.repo)];
+  return { tenant, wsCards, visible, state: states.byTenant.get(tenant) ?? "active", name: wsName(tenant, repos) };
+}
+function detailPending(bodyId) {
+  return /* @__PURE__ */ jsx45("div", {
+    className: "fc-sb-ws-body",
+    id: bodyId,
+    "aria-busy": "true",
+    children: /* @__PURE__ */ jsx45("div", {
+      className: "fc-sb-progress",
+      role: "progressbar",
+      "aria-label": "Loading workstream cards"
+    })
+  }, "body");
+}
+function detailFailed(bodyId, retry) {
+  return /* @__PURE__ */ jsx45("div", {
+    className: "fc-sb-ws-body",
+    id: bodyId,
+    children: /* @__PURE__ */ jsxs42("div", {
+      className: "fc-sb-banner",
+      role: "status",
+      "data-role": "ws-detail-error",
+      children: [
+        /* @__PURE__ */ jsx45(Icon, {
+          name: "attention"
+        }),
+        /* @__PURE__ */ jsx45("span", {
+          children: "Couldn’t load this workstream’s cards."
+        }),
+        /* @__PURE__ */ jsx45("button", {
+          type: "button",
+          className: "fc-sb-btn",
+          "data-action": "retry-ws",
+          onClick: () => {
+            retry();
+          },
+          children: "Retry"
+        })
+      ]
+    })
+  }, "body");
+}
+function useTenantDetail(ctx, tenant, sessionId, open, poll) {
+  const req = tenantCardsRequest(tenant, sessionId);
+  const active = open && req.enabled;
+  const query = useQuery({
+    queryKey: [...req.queryKey],
+    queryFn: () => req.path ? ctx.rest(req.path) : Promise.resolve({ cards: [] }),
+    enabled: active,
+    refetchInterval: active ? poll : false
+  });
+  const queryClient = useQueryClient();
+  return { query, retry: () => retryQuery(query, queryClient, [...req.queryKey]) };
+}
+function summarySection({ h, open, humanTurn, bodyId, archive, body, onToggle }) {
+  const head = InitiativeHeader({ ws: h.head, open, bodyId, view: h.view, mode: h.mode, archive: archive.trigger, displayName: h.displayName, subtitle: open ? null : h.subtitle, onToggle });
+  if (archive.confirm)
+    head.push(archive.confirm);
+  const sectionProps = wsSectionProps(h.head, h.mode, humanTurn, open, h.displayName || h.head.name.slug);
+  return /* @__PURE__ */ jsx45("section", {
+    ...sectionProps,
+    children: [...head, open ? body : null]
+  });
+}
+function SummaryWorkstream({ ctx, summary, sessionId, ui, poll, visible }) {
+  const [archivedAt, setArchivedAt] = useState(null);
+  const h = summaryCollapsedHeader(summary);
+  const key = h.tenant || "__ungrouped";
+  const bodyId = `fc-sb-ws-${domToken(key)}`;
+  const humanTurn = summary.human_turn === true;
+  const open = ui.wsOpen[key] ?? wsDefaultOpen(h.head.state, humanTurn);
+  const detail = useTenantDetail(ctx, h.tenant, sessionId, open, poll);
+  const stamp = `${h.cardCount}:${String(summary.latest_activity_at)}`;
+  const archive = useWorkstreamArchive({ ctx, tenant: h.tenant, bodyId, canArchive: h.canArchive, count: h.cardCount, onArchived: () => setArchivedAt(stamp) });
+  if (archivedAt === stamp)
+    return null;
+  const data = detail.query.data;
+  if (open && data != null) {
+    const cardAnchorMs = cardTimerAnchorMs(visible, !!detail.query.isError, detail.query.dataUpdatedAt);
+    const detailUi = { ...ui, wsOpen: { ...ui.wsOpen, [key]: true }, workstreams: data.workstreams, arenas: data.arenas, cardAnchorMs };
+    return /* @__PURE__ */ jsx45(Workstream, {
+      ctx,
+      ws: detailGroup(data, h.tenant, summary.repo, detailUi),
+      ui: detailUi
+    });
+  }
+  const body = detail.query.isError ? detailFailed(bodyId, detail.retry) : detailPending(bodyId);
+  return summarySection({ h, open, humanTurn, bodyId, archive, body, onToggle: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }) });
+}
+
+// desktop-src/views/sidebar/ThreadCardsPane.tsx
+import { jsx as jsx46, jsxs as jsxs43 } from "react/jsx-runtime";
 var cardsPoll = (visible, live) => visible ? live ? LIVE_CHECKS_POLL_MS : CARDS_POLL_MS : false;
 function useLiveClock(live) {
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -15037,15 +15217,59 @@ function useLiveClock(live) {
   }, [live]);
   return nowMs;
 }
-var DISABLED_CARDS = { data: undefined, scoped: [], isError: false, loading: false };
+async function fetchSidebar(ctx, req) {
+  if (!req.path || !req.fallbackPath)
+    return { cards: [] };
+  let res;
+  try {
+    res = await ctx.rest(req.path);
+  } catch (err) {
+    if (!shouldFallbackToCards(err))
+      throw err;
+    return ctx.rest(req.fallbackPath);
+  }
+  return isWorkstreamsSummaryPayload(res) ? res : ctx.rest(req.fallbackPath);
+}
+var paneHasLiveChecks = (summary, data) => summary ? summaryHasLiveChecks(summary.workstreams) : hasLiveChecks(data?.workstreams);
+var DISABLED_CARDS = { data: undefined, summary: null, scoped: [], isError: false, loading: false };
 function paneCards(enabled, query) {
   if (!enabled)
     return DISABLED_CARDS;
-  const data = query.data;
+  const raw = query.data;
+  const summary = isWorkstreamsSummaryPayload(raw) ? raw : null;
+  const data = summary ? undefined : raw;
   const scoped = Array.isArray(data?.cards) ? data.cards : [];
   const isError = !!query.isError;
-  const loading = data == null && !isError;
-  return { data, scoped, isError, loading };
+  const loading = raw == null && !isError;
+  return { data, summary, scoped, isError, loading };
+}
+var summaryKey = (ws) => typeof ws.tenant === "string" && ws.tenant.trim() || "__ungrouped";
+function summaryBody(a) {
+  const n = summaryFilterCounts(a.summary.workstreams, a.summary.counts);
+  if (!n.all)
+    return /* @__PURE__ */ jsx46(SidebarEmpty, {
+      icon: "inbox",
+      title: "No Factonio cards yet",
+      text: "Workstreams started in this session appear here."
+    });
+  const shown = filterWorkstreamSummaries(a.summary.workstreams, a.status);
+  if (!shown.length) {
+    return /* @__PURE__ */ jsx46(SidebarEmpty, {
+      icon: "filter",
+      title: "No active workstreams",
+      text: `Every workstream in this scope is complete (${n.cards} cards).`,
+      cta: "Show all",
+      onCta: a.showAll
+    });
+  }
+  return shown.map((ws) => /* @__PURE__ */ jsx46(SummaryWorkstream, {
+    ctx: a.ctx,
+    summary: ws,
+    sessionId: a.sessionId,
+    ui: a.ui,
+    poll: a.poll,
+    visible: a.visible
+  }, summaryKey(ws)));
 }
 function paneWorkstreams(a) {
   const { ctx, scoped, byTenant, states, status, data } = a;
@@ -15070,6 +15294,8 @@ function paneWorkstreams(a) {
 function paneBody(a) {
   if (a.loading)
     return /* @__PURE__ */ jsx46(SidebarSkeleton, {});
+  if (a.summary)
+    return summaryBody({ ...a, summary: a.summary, ui: { ...a.ui, workstreams: undefined, arenas: undefined } });
   if (!a.scoped.length)
     return /* @__PURE__ */ jsx46(SidebarEmpty, {
       icon: "inbox",
@@ -15084,7 +15310,7 @@ function staleCardsBanner(isError, dataUpdatedAt, hasData) {
   const updated = Number(dataUpdatedAt) || 0;
   const mins = updated ? Math.max(0, Math.round((Date.now() - updated) / 60000)) : null;
   const text = hasData ? `Couldn’t refresh cards. Showing results from ${mins == null ? "earlier" : `${mins} min ago`}; retrying every 15s.` : "Couldn’t refresh cards; retrying every 15s.";
-  return /* @__PURE__ */ jsxs42("div", {
+  return /* @__PURE__ */ jsxs43("div", {
     className: "fc-sb-banner",
     role: "status",
     children: [
@@ -15097,9 +15323,13 @@ function staleCardsBanner(isError, dataUpdatedAt, hasData) {
     ]
   });
 }
-function headerCounts(loading, scoped, byTenant, states, data, trail) {
+function headerCounts(loading, summary, scoped, byTenant, states, data, trail) {
   if (loading)
     return null;
+  if (summary) {
+    const { all, active, hot } = summaryFilterCounts(summary.workstreams, summary.counts);
+    return { all, active, hot };
+  }
   const ws = workstreamFilterCounts([...states.byTenant.values()]);
   const heldAttention = [...states.held].filter((t) => states.byTenant.get(t) === "attention").length;
   const hot = scoped.length ? hotAttention(data?.counts?.unresolved_attention, statusCounts(scoped, byTenant, data?.workstreams, readyTrail(trail)).attention) + heldAttention : 0;
@@ -15116,10 +15346,10 @@ function ThreadCardsPane({ ctx, visible = true }) {
   const [live, setLive] = useState(false);
   const poll = cardsPoll(!!visible, live);
   const nowMs = useLiveClock(live);
-  const req = sidebarCardsRequest(sessionId);
+  const req = sidebarWorkstreamsRequest(sessionId);
   const query = useQuery({
     queryKey: [...req.queryKey],
-    queryFn: () => req.path ? ctx.rest(req.path) : Promise.resolve({ cards: [] }),
+    queryFn: () => fetchSidebar(ctx, req),
     enabled: req.enabled,
     refetchInterval: req.enabled ? poll : false
   });
@@ -15130,23 +15360,23 @@ function ThreadCardsPane({ ctx, visible = true }) {
     refetchInterval: req.enabled ? poll : false
   });
   const trail = sidebarTrail(trailQuery, useQueryClient());
-  const { data, scoped, isError, loading } = paneCards(req.enabled, query);
-  const isLive = !!visible && hasLiveChecks(data?.workstreams);
+  const { data, summary, scoped, isError, loading } = paneCards(req.enabled, query);
+  const isLive = !!visible && paneHasLiveChecks(summary, data);
   if (isLive !== live)
     setLive(isLive);
   const byTenant = groupBy(scoped, (c) => c.tenant || "");
-  const states = workstreamStates(byTenant, data, trail);
+  const states = workstreamStates(byTenant, data?.workstreams, trail);
   const cardAnchorMs = cardTimerAnchorMs(!!visible && req.enabled, isError, query.dataUpdatedAt);
   const ui = { status, wsOpen, setWsOpen, discOpen, setDiscOpen, cardOpen, setCardOpen, stageOpen, setStageOpen, trail, trailOpen, setTrailOpen, nowMs, cardAnchorMs };
-  const body = paneBody({ ctx, loading, scoped, byTenant, states, status, data, showAll: () => setStatus("all"), ui });
-  const banner = staleCardsBanner(isError, query.dataUpdatedAt, data != null);
-  return /* @__PURE__ */ jsxs42("div", {
+  const body = paneBody({ ctx, loading, scoped, byTenant, states, status, data, showAll: () => setStatus("all"), ui, summary, sessionId, poll, visible: !!visible });
+  const banner = staleCardsBanner(isError, query.dataUpdatedAt, query.data != null);
+  return /* @__PURE__ */ jsxs43("div", {
     className: "fc-sb",
     "data-scope": "thread",
     "data-visible": String(!!visible),
     children: [
       /* @__PURE__ */ jsx46(SidebarHeader, {
-        n: headerCounts(loading, scoped, byTenant, states, data, trail),
+        n: headerCounts(loading, summary, scoped, byTenant, states, data, trail),
         status,
         setStatus
       }),

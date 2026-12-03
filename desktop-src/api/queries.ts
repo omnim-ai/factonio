@@ -83,4 +83,4 @@ export function sidebarTrail(query: SidebarTrailQuery | null | undefined, queryC
   return { status: 'ready', stale: isError, byTenant: groupBy(all, (d: TrailDecision) => d.tenant || ''), byCard: groupBy(all.filter((d: TrailDecision) => d.card_id), (d: TrailDecision) => d.card_id ?? ''), retry }
 }
 
-export const ARCHIVE_INVALIDATE: readonly (readonly string[])[] = [['factonio', 'cards'], ['factonio', 'trail'], ['factonio', 'status']]
+export const ARCHIVE_INVALIDATE: readonly (readonly string[])[] = [['factonio', 'workstreams'], ['factonio', 'cards'], ['factonio', 'trail'], ['factonio', 'status']]

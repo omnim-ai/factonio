@@ -1,5 +1,6 @@
 // Strict session scoping of the rendered sidebar (decision d_f7ce99cb5c4d): the pane only ever
-// queries `/cards?session_id=<focused>`, never the unscoped `/cards`, and an unfocused or empty
+// queries `/workstreams?session_id=<focused>` (falling back to `/cards?session_id=<focused>` on a legacy
+// gateway), never the unscoped `/cards`, and an unfocused or empty
 // session renders the calm empty state instead of another session's workstreams.
 import { describe, expect, test } from 'bun:test'
 import type { UseQueryOptions } from '@hermes/plugin-sdk'
@@ -27,7 +28,7 @@ async function renderFor(focused: string | null) {
   env.queryData = { cards: answerCards, trail: { data: { decisions: [], summary: {} }, isLoading: false, isError: false } }
   const m = mountPane({ focused, rest: p => BY_PATH[p] ?? { cards: [], counts: {} } })
   const tree = m.render()
-  const cardQueries = env.queries.filter(q => q.key[1] === 'cards')
+  const cardQueries = env.queries.filter(q => q.key[1] === 'workstreams')
   for (const q of cardQueries.filter(x => x.enabled)) await q.fn({ queryKey: q.key, signal: new AbortController().signal })
   const empty = find(tree, n => n.props['className'] === 'fc-sb-empty')
   return {
@@ -43,7 +44,7 @@ async function renderFor(focused: string | null) {
 describe('sidebar strict session scoping', () => {
   test('a focused session with zero cards never falls back to the unscoped /cards', async () => {
     const r = await renderFor('sess_empty')
-    expect(r.rests).toEqual(['/cards?session_id=sess_empty'])
+    expect(r.rests).toEqual(['/workstreams?session_id=sess_empty', '/cards?session_id=sess_empty'])
     expect(r.sections).toEqual([])
     expect(r.emptyTitle).toBeTruthy()
     expect(r.emptyCta).toBeNull()
@@ -63,7 +64,7 @@ describe('sidebar strict session scoping', () => {
 
   test('a focused session with cards renders only its own workstream', async () => {
     const r = await renderFor('sess_other')
-    expect(r.rests).toEqual(['/cards?session_id=sess_other'])
+    expect(r.rests).toEqual(['/workstreams?session_id=sess_other', '/cards?session_id=sess_other'])
     expect(r.sections).toEqual(['acme-api-other-session'])
   })
 })
