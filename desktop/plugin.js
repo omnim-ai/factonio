@@ -1994,7 +1994,7 @@ function loosenFields(g, counts) {
 var MECHANICAL_CHECK_PHRASE = {
   harness_valid: "Harness manifest invalid",
   doctor: "Doctor failed",
-  cqs: "Code quality check failed",
+  read_only_probes: "Read-only probe failed",
   formal_specs_in_sync: "Formal specs out of sync",
   scripts: "Verification scripts failed",
   repo_clean: "Working tree changed during checks",
@@ -2002,14 +2002,22 @@ var MECHANICAL_CHECK_PHRASE = {
   other: "Non-hook Harness check failed"
 };
 var MECHANICAL_CHECK_ORDER = Object.keys(MECHANICAL_CHECK_PHRASE);
-var HARNESS_FLAGS = [["harness_valid", "harness_valid"], ["doctor_ok", "doctor"], ["cqs_ok", "cqs"], ["formal_specs_in_sync", "formal_specs_in_sync"]];
+var HARNESS_FLAGS = [["harness_valid", "harness_valid"], ["doctor_ok", "doctor"], ["read_only_probes_ok", "read_only_probes"], ["cqs_ok", "read_only_probes"], ["formal_specs_in_sync", "formal_specs_in_sync"]];
 var COMMON_FLAGS = [["scripts_ok", "scripts"], ["repo_clean", "repo_clean"]];
 var HARNESS_TOKENS = new Set(HARNESS_FLAGS.map(([, t]) => t));
-var MECHANICAL_CHECK_TOKEN_MAP = Object.fromEntries([...HARNESS_FLAGS, ...COMMON_FLAGS].flatMap(([f, t]) => [[f, t], [t, t]]));
+var LEGACY_TOKENS = [["cqs", "read_only_probes"]];
+var MECHANICAL_CHECK_TOKEN_MAP = Object.fromEntries([...[...HARNESS_FLAGS, ...COMMON_FLAGS].flatMap(([f, t]) => [[f, t], [t, t]]), ...LEGACY_TOKENS]);
 var KNOWN_FLAGS = new Set(["ran", "hooks_ok", ...[...HARNESS_FLAGS, ...COMMON_FLAGS].map(([f]) => f)]);
 var isMechanicalCheckFlag = (k) => KNOWN_FLAGS.has(k) || k.endsWith("_ok");
 var ordered = (found) => MECHANICAL_CHECK_ORDER.filter((t) => found.has(t));
-var wireToken = (v) => typeof v === "string" && Object.hasOwn(MECHANICAL_CHECK_PHRASE, v) ? v : "other";
+var LEGACY_TOKEN_MAP = Object.fromEntries(LEGACY_TOKENS);
+var wireToken = (v) => {
+  if (typeof v !== "string")
+    return "other";
+  if (Object.hasOwn(LEGACY_TOKEN_MAP, v))
+    return LEGACY_TOKEN_MAP[v];
+  return Object.hasOwn(MECHANICAL_CHECK_PHRASE, v) ? v : "other";
+};
 function subCheckToken(v, harnessPresent) {
   const t = typeof v === "string" && Object.hasOwn(MECHANICAL_CHECK_TOKEN_MAP, v) ? MECHANICAL_CHECK_TOKEN_MAP[v] : "other";
   return HARNESS_TOKENS.has(t) && !harnessPresent ? "other" : t;
@@ -2029,13 +2037,18 @@ function rawMechanicalCheckTokens(la, harnessPresent) {
     if (failed.has(flag))
       found.add(token);
   for (const k of failed)
-    if (!KNOWN_FLAGS.has(k))
+    if (!KNOWN_FLAGS.has(k) || k === "cqs_ok" && !harnessPresent)
       found.add("other");
   return ordered(found);
 }
+var historicalCqsFailed = (v) => isPlainRecord(v) && Object.hasOwn(v, "cqs_ok") && v.cqs_ok !== true;
+var mechanicalChecksStatus = (v) => {
+  const failedSubChecks = isPlainRecord(v) && Object.hasOwn(v, "failed_sub_checks") ? v.failed_sub_checks : [];
+  return Array.isArray(failedSubChecks) && failedSubChecks.length === 0 && !historicalCqsFailed(v) ? statusOf(v) : "fail";
+};
 function mechanicalCheckFailedTokens(wire) {
   const g = canonicalWire(wire);
-  if (statusOf(g.mechanical_checks) !== "fail")
+  if (mechanicalChecksStatus(g.mechanical_checks) !== "fail")
     return [];
   const failed = g.mechanical_checks_failed;
   if (failed != null)
@@ -2097,7 +2110,7 @@ function normalizeGate(wire, decisionId) {
     ...timingFields(g),
     harnessPresent: g.harness_present,
     targetMode: g.target_mode,
-    harness: statusOf(g.mechanical_checks),
+    harness: mechanicalChecksStatus(g.mechanical_checks),
     ...harnessCounts(g, counts),
     ...mechanicalCheckFields(g, counts),
     ...formalFields(g, counts),
@@ -2157,9 +2170,11 @@ function gateReason(n, status, harness, formal, ci) {
     return ["No Harness in this repository", "AI checks run directly"];
   return [null, null];
 }
-function noHarnessStatus(status, ciState) {
+function noHarnessStatus(status, ciState, harness) {
   if (status !== "pass" && status !== "skipped")
     return status;
+  if (harness === "fail")
+    return "fail";
   return ciState === "fail" || ciState === "pending" ? ciState : "skipped";
 }
 function harnessBoundStatus(status, harness) {
@@ -2172,7 +2187,7 @@ function unitCheckStatus(n, ciState) {
   if (n.live)
     return "running";
   const status = checkStatus(n.status, "pending");
-  return n.harnessPresent === false ? noHarnessStatus(status, ciState) : harnessBoundStatus(status, n.harness);
+  return n.harnessPresent === false ? noHarnessStatus(status, ciState, n.harness) : harnessBoundStatus(status, n.harness);
 }
 var hideHarnessRatio = (n, state) => n.loosened || n.harnessPresent === false || state === "pending" && !n.live || state === "fail" && n.harnessPassed >= n.harnessTotal;
 function harnessCheckGroup(n, fastPath) {

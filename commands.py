@@ -286,9 +286,9 @@ def _print_harness_check(res: dict[str, Any]) -> None:
     for inv in (res.get("formal_invariants") or {}).get("invariants") or []:
         since = f" since {str(inv.get('sync_commit'))[:12]}" if inv.get("sync_commit") else ""
         print(f"  formal_spec: [{inv.get('status')}] {inv.get('name')} covers {', '.join(inv.get('covers') or [])}{since}")
-    for r in (res.get("cqs_results") or {}).get("results") or []:
+    for r in (res.get("read_only_probes_results") or {}).get("results") or []:
         why = "" if r["ok"] else " (" + "; ".join(r.get("reasons") or []) + ")"
-        print(f"  CQS: [{'OK  ' if r['ok'] else 'FAIL'}] {r.get('feature')}: {r.get('command')}{why}")
+        print(f"  Read-Only Probe: [{'OK  ' if r['ok'] else 'FAIL'}] {r.get('feature')}: {r.get('command')}{why}")
     _print_visual_baseline_changes(res)
 
 
@@ -333,7 +333,7 @@ def _print_harness_run_mechanical_checks(res: dict[str, Any]) -> None:
           f"(hidden scenarios: {inventory}; never executed)")
     if res.get("unit"):
         print(f"  unit: {res['unit']}")
-    for key in ("harness_valid", "doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync"):
+    for key in ("harness_valid", "doctor_ok", "hooks_ok", "read_only_probes_ok", "formal_specs_in_sync"):
         print(f"  {key}: {la.get(key)}")
     for err in res.get("errors") or []:
         print(f"  Error: {err}")
@@ -345,7 +345,7 @@ def _fmt_cmd(cmd: Any) -> str:
 
 def _approval_command_lines(commands: dict[str, Any]) -> list[str]:
     lines = [f"  setup_command: {_fmt_cmd(commands['setup_command'])}"] if commands.get("setup_command") else []
-    for source in ("doctor", "hooks", "mutation_proofs", "cqs_commands"):
+    for source in ("doctor", "hooks", "mutation_proofs", "read_only_probe_commands"):
         lines += [f"  {source}: {_fmt_cmd(cmd)}" for cmd in commands.get(source) or []]
     for probe in commands.get("sensitivity_probes") or []:
         pair = f"{_fmt_cmd(probe.get('command'))} / {_fmt_cmd(probe.get('negative_command'))}"
@@ -1837,7 +1837,7 @@ def _parser_harness(sub: Any) -> Any:
     p.add_argument("--parallel-hooks", action="store_true",
                    help="check: run hooks concurrently (bounded pool, manifest-ordered report); "
                    "also FACTONIO_PARALLEL_HOOKS=1.")
-    p.add_argument("--run-cqs", action="store_true",
+    p.add_argument("--run-read-only-probes", action="store_true",
                    help="check: run every read_only feature command twice and fail on mutation or divergence.")
     p.add_argument("--cmd", default=None, help="prove-red: command that must pass now and fail at --base; "
                    "prove-sensitivity: positive control that must exit 0.")
@@ -1912,7 +1912,8 @@ def _run_harness(args: Any) -> dict[str, Any]:
     if action == "check":
         return check_harness(
             args.repo, run_doctor=bool(args.run_doctor), run_hooks=bool(args.run_hooks), base_ref=args.base_ref,
-            run_cqs=bool(getattr(args, "run_cqs", False)), parallel_hooks=bool(getattr(args, "parallel_hooks", False)),
+            run_read_only_probes=bool(getattr(args, "run_read_only_probes", False)),
+            parallel_hooks=bool(getattr(args, "parallel_hooks", False)),
         )
     if action in _HARNESS_RUNNERS:
         return _HARNESS_RUNNERS[action](args)

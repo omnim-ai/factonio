@@ -149,7 +149,7 @@ jobs:
         working-directory: factonio
         env:
           PYTHONPATH: ${{ github.workspace }}/hermes-agent
-          # Coverage data stays outside the checkout so the harness's read-only (CQS) checks see a clean tree.
+          # Coverage data stays outside the checkout so the harness's read-only probes see a clean tree.
           COV_DIR: ${{ runner.temp }}/factonio-coverage
         run: |
           mkdir -p "$COV_DIR"
@@ -211,7 +211,7 @@ jobs:
           set -e
           echo "broken variant exit=$broken, forged trace exit=$forged"
           test "$broken" -eq 1 && test "$forged" -eq 1
-      - name: Verify .factonio/ harness (schema v2, hooks, CQS, property tests, code health, mutation, formal)
+      - name: Verify .factonio/ harness (schema v2, hooks, read-only probes, property tests, code health, mutation, formal)
         working-directory: factonio
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
@@ -227,13 +227,13 @@ jobs:
           mkdir -p "$FORMAL_DIR"
           python3 tools/formal_trace_check.py --emit-panel-trace "$FORMAL_DIR/panel_trace.jsonl" --json
           # Owner approval of the exact .factonio/ command digest (isolated HERMES_HOME), required before any
-          # Doctor command, hook or CQS command runs.
+          # Doctor command, hook or read-only probe command runs.
           HERMES_HOME="$d" HERMES_KANBAN_DB="$d/kanban.db" hermes factonio harness approve . --json
           # Hooks run concurrently (--parallel-hooks); the required `mutation-core` hook mutates the pure-core
           # functions changed since $BASE (FACTONIO_BASE_REF). Coverage-backed CRAP runs in `code-health` below.
           FACTONIO_FORMAL_TRACE_JSONL="$FORMAL_DIR/panel_trace.jsonl" HERMES_HOME="$d" HERMES_KANBAN_DB="$d/kanban.db" \
             hermes factonio harness check . ${BASE:+--base "$BASE"} --run-doctor --run-hooks --parallel-hooks \
-            --run-cqs --json
+            --run-read-only-probes --json
 
   code-health:
     name: Coverage-backed code health

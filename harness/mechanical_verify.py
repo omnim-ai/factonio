@@ -12,7 +12,7 @@ from typing import Any, Mapping, Optional, Sequence
 
 from ..validators import validate_full_sha
 from .approval import HarnessApprovalError, require_harness_approved, resolve_approval_key
-from .cqs import read_only_commands
+from .read_only_probes import read_only_commands
 from .mechanical_checks import (
     classify_scenarios,
     harness_flags,
@@ -53,7 +53,7 @@ from .schema import (
 )
 
 _SKIPPED_MECHANICAL_CHECKS: dict[str, Any] = {"status": "skipped", "ran": False, "ok": True}
-_HARNESS_FLAG_KEYS = ("harness_valid", "doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync")
+_HARNESS_FLAG_KEYS = ("harness_valid", "doctor_ok", "hooks_ok", "read_only_probes_ok", "formal_specs_in_sync")
 _STRICT_STAT_CONFIG = ("-c", "core.checkStat=default", "-c", "core.trustctime=true", "-c", "core.fsmonitor=false",
                        *(("-c", "core.filemode=true") if os.name == "posix" else ()))
 _INDEX_LISTING = ["ls-files", "-v", "-z"]
@@ -62,10 +62,10 @@ _SETUP_PROBES: tuple[tuple[str, ...], ...] = (
     ("diff", "--cached", "--name-only", "-z", "HEAD", "--"),
     ("status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored", "--", HARNESS_DIR_NAME),
 )
-_FAILED_CLOSED = "Mechanical Verification failed closed before Doctor, hooks and CQS"
+_FAILED_CLOSED = "Mechanical Verification failed closed before Doctor, hooks and read-only probes"
 _UNCOMPARABLE_BEFORE_RUN = f"before anything ran (broken git metadata or an unreadable {HARNESS_DIR_NAME}/)"
 _GATE_LOOSENED_BEFORE_RUN = (f"The {HARNESS_DIR_NAME}/ gate is loosened vs the base: Mechanical Verification failed "
-                             "closed before setup_command, Doctor, hooks and CQS")
+                             "closed before setup_command, Doctor, hooks and read-only probes")
 _NO_HOOKS = ("-c", "core.hooksPath=/dev/null")
 PathSpellings = tuple[str, ...]
 MAX_SUBMODULE_SCAN = 50
@@ -440,10 +440,10 @@ def _gate(gate: dict[str, Any], removed: list[str], hidden: tuple[str, ...]) -> 
 def _harness_result(work: Path, base_ref: str, hidden: tuple[str, ...],
                     progress_cb: Optional[ProgressCallback] = None, approval_key: Optional[str] = None
                     ) -> dict[str, Any]:
-    """`check_harness` (schema, Doctor, every hook, CQS, formal specs, gate loosening vs ``base_ref``) in ``work``,
+    """`check_harness` (schema, Doctor, every hook, read-only probes, formal specs, gate loosening vs ``base_ref``) in ``work``,
     approved under the registered checkout's ``approval_key`` (never the throwaway clone's path)."""
     checker = facade().check_harness
-    chk = checker(str(work), run_doctor=True, run_hooks=True, run_cqs=True, base_ref=base_ref,
+    chk = checker(str(work), run_doctor=True, run_hooks=True, run_read_only_probes=True, base_ref=base_ref,
                   progress_cb=progress_cb, **supported_kwargs(checker, parallel_hooks=True, approval_key=approval_key))
     flags = harness_flags(chk)
     required, results = hook_evidence(chk, timings=True)
@@ -534,12 +534,12 @@ def _setup_mutation(work: Path, sha: str, index_before: Optional[str], public: t
 def _approval_failure(work: Path, info: dict[str, Any], plan: Optional[tuple[list[str], int | float]],
                       approval_key: Optional[str]) -> Optional[str]:
     """Why the owner has not approved what Mechanical Verification would run in ``work`` (``setup_command``, Doctor, every hook and
-    CQS command) under the registered checkout's ``approval_key``, or ``None`` when approved."""
+    read-only probe command) under the registered checkout's ``approval_key``, or ``None`` when approved."""
     try:
         verdict = require_harness_approved(
             work, approval_key=approval_key, setup_command=plan[0] if plan else None,
             doctor_commands=info["phases"].get("doctor") or [], hooks=info["hooks"],
-            cqs_commands=read_only_commands(str_feature_map(info["manifest"])))
+            read_only_probe_commands=read_only_commands(str_feature_map(info["manifest"])))
     except HarnessApprovalError as exc:
         return str(exc)
     return None if verdict["approved"] else str(verdict["error"])
@@ -587,7 +587,7 @@ def _tamper_gate(work: Path, refs: tuple[str, ...], hidden: tuple[str, ...]) -> 
 
 
 def _setup_failed(result: dict[str, Any], why: str, hidden: tuple[str, ...], gate: dict[str, Any]) -> dict[str, Any]:
-    """Fail closed before Doctor, hooks and CQS, still reporting what setup loosened (read-only)."""
+    """Fail closed before Doctor, hooks and read-only probes, still reporting what setup loosened (read-only)."""
     result["mechanical_checks"] = {"status": "fail", "ran": True, "ok": False, **dict.fromkeys(_HARNESS_FLAG_KEYS, False)}
     result["formal_spec"] = {**result["formal_spec"], "status": "fail", "in_sync": False}
     result["gate_loosening"] = gate
@@ -596,7 +596,7 @@ def _setup_failed(result: dict[str, Any], why: str, hidden: tuple[str, ...], gat
 
 
 def _unapproved(result: dict[str, Any], why: str, hidden: tuple[str, ...]) -> dict[str, Any]:
-    """Fail closed before ``setup_command``, Doctor, hooks and CQS: the owner has not approved their digest."""
+    """Fail closed before ``setup_command``, Doctor, hooks and read-only probes: the owner has not approved their digest."""
     result["mechanical_checks"] = {"status": "fail", "ran": True, "ok": False, **dict.fromkeys(_HARNESS_FLAG_KEYS, False)}
     result["formal_spec"] = {**result["formal_spec"], "status": "fail", "in_sync": False}
     result["public_errors"] = [public_error(why, hidden)]
@@ -643,7 +643,7 @@ def _run_checks(root: Path, work: Path, sha: str, refs: tuple[str, str, str],
     unapproved = _approval_failure(work, info, plan, approval_key) if info.get("mode") != "absent" else None
     if unapproved is not None:
         return _unapproved(result, unapproved, hidden)
-    if plan is not None:  # before Doctor, hooks, CQS and gate loosening, so they all see the prepared worktree
+    if plan is not None:  # before Doctor, hooks, read-only probes and gate loosening, so they all see the prepared worktree
         result["setup"], why = _run_setup(work, sha, plan, (worktree_paths, hidden))
         moved = _base_moved(work, base_ref, base_sha, "setup_command")
         if why is not None or moved is not None:
@@ -657,7 +657,7 @@ def _run_checks(root: Path, work: Path, sha: str, refs: tuple[str, str, str],
         result.update(harness)
     else:
         result.update(_absent_harness_result(work, base_ref, hidden))
-    moved = _base_moved(work, base_ref, base_sha, "a Doctor command, hook or CQS command")
+    moved = _base_moved(work, base_ref, base_sha, "a Doctor command, hook or read-only probe command")
     if moved is not None:
         result["public_errors"].append(moved)
         result["gate_loosening"].update(loosened=True, findings=[*result["gate_loosening"]["findings"], moved])
@@ -685,7 +685,7 @@ def run_mechanical_verify_local(
     harness ran) shares objects read-only, so nothing is ever written to the registered checkout's files or
     ``.git/`` (repository commands may freely write the clone's own git config, ``info/`` or ``hooks/``); it is
     always removed (a failed cleanup fails closed). With a `.factonio/` harness: `check_harness` with Doctor, every
-    hook, CQS, formal specs and gate loosening against ``base_ref``; without one, only gate loosening against
+    hook, read-only probes, formal specs and gate loosening against ``base_ref``; without one, only gate loosening against
     ``base_ref`` (so a harness removed since the base fails closed). In a git checkout an unset, invalid or unresolvable ``base_ref`` always fails closed,
     before any harness-presence branch, so a missing ref or failed fetch can never skip the comparison. Nothing in
     ``holdout_dir`` is ever executed: it is only listed read-only into opaque ``scenario-NN`` prose labels (``None``

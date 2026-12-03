@@ -111,14 +111,14 @@ function loosenFields(g: Wire, counts: Wire) {
   return { loosened, findings: countOf(counts.gate_loosening_findings ?? findings) }
 }
 
-// A failing non-hook Harness sub-check (doctor, code quality, ...) → one fixed phrase; `other` covers any
+// A failing non-hook Harness sub-check (doctor, read-only probes, ...) → one fixed phrase; `other` covers any
 // unknown or malformed sub-check, so raw keys never reach the sidebar.
-export type MechanicalCheckFailureToken = 'harness_valid' | 'doctor' | 'cqs' | 'formal_specs_in_sync' | 'scripts' | 'repo_clean' | 'not_run' | 'other'
+export type MechanicalCheckFailureToken = 'harness_valid' | 'doctor' | 'read_only_probes' | 'formal_specs_in_sync' | 'scripts' | 'repo_clean' | 'not_run' | 'other'
 
 const MECHANICAL_CHECK_PHRASE: Readonly<Record<MechanicalCheckFailureToken, string>> = {
   harness_valid: 'Harness manifest invalid',
   doctor: 'Doctor failed',
-  cqs: 'Code quality check failed',
+  read_only_probes: 'Read-only probe failed',
   formal_specs_in_sync: 'Formal specs out of sync',
   scripts: 'Verification scripts failed',
   repo_clean: 'Working tree changed during checks',
@@ -130,14 +130,18 @@ const MECHANICAL_CHECK_ORDER = Object.keys(MECHANICAL_CHECK_PHRASE) as Mechanica
 
 type FlagToken = readonly [string, MechanicalCheckFailureToken]
 
-const HARNESS_FLAGS: readonly FlagToken[] = [['harness_valid', 'harness_valid'], ['doctor_ok', 'doctor'], ['cqs_ok', 'cqs'], ['formal_specs_in_sync', 'formal_specs_in_sync']]
+// `cqs_ok` is the historical trail.db name of `read_only_probes_ok` (read only).
+const HARNESS_FLAGS: readonly FlagToken[] = [['harness_valid', 'harness_valid'], ['doctor_ok', 'doctor'], ['read_only_probes_ok', 'read_only_probes'], ['cqs_ok', 'read_only_probes'], ['formal_specs_in_sync', 'formal_specs_in_sync']]
 
 const COMMON_FLAGS: readonly FlagToken[] = [['scripts_ok', 'scripts'], ['repo_clean', 'repo_clean']]
 
 const HARNESS_TOKENS: ReadonlySet<string> = new Set(HARNESS_FLAGS.map(([, t]) => t))
 
-// Raw flag names and canonical tokens both map to the canonical token (own properties only).
-const MECHANICAL_CHECK_TOKEN_MAP: Readonly<Record<string, MechanicalCheckFailureToken>> = Object.fromEntries([...HARNESS_FLAGS, ...COMMON_FLAGS].flatMap(([f, t]) => [[f, t], [t, t]]))
+// Historical wire tokens a pre-rename backend or trail.db row may still carry.
+const LEGACY_TOKENS: readonly FlagToken[] = [['cqs', 'read_only_probes']]
+
+// Raw flag names, canonical and historical tokens all map to the canonical token (own properties only).
+const MECHANICAL_CHECK_TOKEN_MAP: Readonly<Record<string, MechanicalCheckFailureToken>> = Object.fromEntries([...[...HARNESS_FLAGS, ...COMMON_FLAGS].flatMap(([f, t]) => [[f, t], [t, t]]), ...LEGACY_TOKENS])
 
 // Known Mechanical Checks flags (the overall `ok` verdict is not a sub-check); any other `*_ok` key failing reads `other`.
 const KNOWN_FLAGS: ReadonlySet<string> = new Set(['ran', 'hooks_ok', ...[...HARNESS_FLAGS, ...COMMON_FLAGS].map(([f]) => f)])
@@ -146,7 +150,13 @@ const isMechanicalCheckFlag = (k: string) => KNOWN_FLAGS.has(k) || k.endsWith('_
 
 const ordered = (found: ReadonlySet<string>) => MECHANICAL_CHECK_ORDER.filter(t => found.has(t))
 
-const wireToken = (v: unknown): MechanicalCheckFailureToken => (typeof v === 'string' && Object.hasOwn(MECHANICAL_CHECK_PHRASE, v) ? (v as MechanicalCheckFailureToken) : 'other')
+const LEGACY_TOKEN_MAP: Readonly<Record<string, MechanicalCheckFailureToken>> = Object.fromEntries(LEGACY_TOKENS)
+
+const wireToken = (v: unknown): MechanicalCheckFailureToken => {
+  if (typeof v !== 'string') return 'other'
+  if (Object.hasOwn(LEGACY_TOKEN_MAP, v)) return LEGACY_TOKEN_MAP[v]!
+  return Object.hasOwn(MECHANICAL_CHECK_PHRASE, v) ? (v as MechanicalCheckFailureToken) : 'other'
+}
 
 function subCheckToken(v: unknown, harnessPresent: boolean): MechanicalCheckFailureToken {
   const t = typeof v === 'string' && Object.hasOwn(MECHANICAL_CHECK_TOKEN_MAP, v) ? MECHANICAL_CHECK_TOKEN_MAP[v]! : 'other'
@@ -165,15 +175,25 @@ function rawMechanicalCheckTokens(la: Wire, harnessPresent: boolean): Mechanical
   if (failed.has('ran')) return ['not_run']
   const found = new Set<string>(subCheckTokens(la, harnessPresent))
   for (const [flag, token] of harnessPresent ? [...HARNESS_FLAGS, ...COMMON_FLAGS] : COMMON_FLAGS) if (failed.has(flag)) found.add(token)
-  for (const k of failed) if (!KNOWN_FLAGS.has(k)) found.add('other')
+  for (const k of failed) if (!KNOWN_FLAGS.has(k) || (k === 'cqs_ok' && !harnessPresent)) found.add('other')
   return ordered(found)
+}
+
+// A historical `cqs_ok` present but not exactly `true` (the receipt validator rejects it).
+const historicalCqsFailed = (v: unknown) => isPlainRecord(v) && Object.hasOwn(v, 'cqs_ok') && v.cqs_ok !== true
+
+// A raw Mechanical Checks object listing failed sub-checks (or a malformed list), or carrying a non-`true` historical
+// `cqs_ok`, fails closed whatever its status.
+const mechanicalChecksStatus = (v: unknown) => {
+  const failedSubChecks = isPlainRecord(v) && Object.hasOwn(v, 'failed_sub_checks') ? v.failed_sub_checks : []
+  return Array.isArray(failedSubChecks) && failedSubChecks.length === 0 && !historicalCqsFailed(v) ? statusOf(v) : 'fail'
 }
 
 /** The failing non-hook Harness sub-checks of a failing receipt: GET /cards `mechanical_checks_failed`, else the raw
  *  /trail `mechanical_checks` object; an older backend's bare status yields none. Malformed input reads `other`. */
 export function mechanicalCheckFailedTokens(wire: Wire): MechanicalCheckFailureToken[] {
   const g = canonicalWire(wire)
-  if (statusOf(g.mechanical_checks) !== 'fail') return []
+  if (mechanicalChecksStatus(g.mechanical_checks) !== 'fail') return []
   const failed = g.mechanical_checks_failed
   if (failed != null) return Array.isArray(failed) ? ordered(new Set(failed.map(wireToken))) : ['other']
   return isPlainRecord(g.mechanical_checks) ? rawMechanicalCheckTokens(g.mechanical_checks, g.harness_present === true) : []
@@ -242,7 +262,7 @@ function normalizeGate(wire: Wire, decisionId: unknown) {
     ...timingFields(g),
     harnessPresent: g.harness_present,
     targetMode: g.target_mode,
-    harness: statusOf(g.mechanical_checks),
+    harness: mechanicalChecksStatus(g.mechanical_checks),
     ...harnessCounts(g, counts),
     ...mechanicalCheckFields(g, counts),
     ...formalFields(g, counts),
@@ -311,10 +331,11 @@ function gateReason(n: NormalizedGate, status: string, harness: CheckGroupState,
   return [null, null]
 }
 
-// Without a Harness only the Harness check group is skipped: a failing or pending receipt (or GitHub CI)
-// still holds the Unit; the overall `skipped` display is reserved for an otherwise clean receipt.
-function noHarnessStatus(status: string, ciState: string) {
+// Without a Harness only the Harness check group is skipped: a failing or pending receipt, failing Mechanical
+// Checks (or GitHub CI) still hold the Unit; the overall `skipped` display is reserved for an otherwise clean receipt.
+function noHarnessStatus(status: string, ciState: string, harness: unknown) {
   if (status !== 'pass' && status !== 'skipped') return status
+  if (harness === 'fail') return 'fail'
   return ciState === 'fail' || ciState === 'pending' ? ciState : 'skipped'
 }
 
@@ -328,7 +349,7 @@ function harnessBoundStatus(status: string, harness: unknown) {
 function unitCheckStatus(n: NormalizedGate, ciState: string) {
   if (n.live) return 'running'
   const status = checkStatus(n.status, 'pending')
-  return n.harnessPresent === false ? noHarnessStatus(status, ciState) : harnessBoundStatus(status, n.harness)
+  return n.harnessPresent === false ? noHarnessStatus(status, ciState, n.harness) : harnessBoundStatus(status, n.harness)
 }
 
 // A failing Harness whose hooks all passed (a non-hook sub-check failed) carries no ratio: never a red `N/N`.

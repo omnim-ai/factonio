@@ -1,4 +1,4 @@
-"""`harness check`: validate the playbook and manifest, optionally running Doctor, hooks and CQS probes."""
+"""`harness check`: validate the playbook and manifest, optionally running Doctor, hooks and read-only probes."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from .approval import HarnessApprovalError, require_harness_approved, resolve_approval_key
-from .cqs import read_only_commands, run_cqs_checks
+from .read_only_probes import read_only_commands, run_read_only_probes
 from .loosening import (
     audit_formal_invariants,
     detect_harness_gate_loosening,
@@ -102,23 +102,23 @@ def check_manifest(root: Path, info: dict[str, Any], errors: list[str],
     return manifest_errors, globs
 
 
-def check_run_cqs(root: Path, info: dict[str, Any], errors: list[str],
-                  approval: Optional[dict[str, Any]] = None) -> dict[str, Any]:
-    cqs = run_cqs_checks(root, feature_map=str_feature_map(info["manifest"]), approval=approval)
-    errors.extend(cqs["errors"])
-    return cqs
+def check_run_read_only_probes(root: Path, info: dict[str, Any], errors: list[str],
+                               approval: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    probes = run_read_only_probes(root, feature_map=str_feature_map(info["manifest"]), approval=approval)
+    errors.extend(probes["errors"])
+    return probes
 
 
 def check_approval(root: Path, info: dict[str, Any], runs: tuple[bool, bool, bool],
                    approval_key: str) -> dict[str, Any]:
-    """One owner-approval verdict covering every Doctor command, hook and CQS command ``runs`` would execute."""
-    run_doctor, run_hooks, run_cqs = runs
+    """One owner-approval verdict covering every Doctor command, hook and read-only probe command ``runs`` would execute."""
+    run_doctor, run_hooks, run_read_only_probes = runs
     try:
         return require_harness_approved(
             root, approval_key=approval_key, snapshot=(info["manifest"], info.get("verify_md_text")),
             doctor_commands=(info["phases"].get("doctor") or []) if run_doctor else None,
             hooks=info["hooks"] if run_hooks else None,
-            cqs_commands=read_only_commands(str_feature_map(info["manifest"])) if run_cqs else None,
+            read_only_probe_commands=read_only_commands(str_feature_map(info["manifest"])) if run_read_only_probes else None,
         )
     except HarnessApprovalError as exc:
         return {"approved": False, "approval_key": approval_key, "error": str(exc)}
@@ -134,12 +134,12 @@ def execution_blocker(manifest_errors: list[str], gate: dict[str, Any]) -> Optio
 
 def check_harness(
     repo_spec: str, *, run_doctor: bool = False, run_hooks: bool = False, base_ref: Optional[str] = None,
-    run_cqs: bool = False, progress_cb: Optional[ProgressCallback] = None, parallel_hooks: bool = False,
+    run_read_only_probes: bool = False, progress_cb: Optional[ProgressCallback] = None, parallel_hooks: bool = False,
     approval_key: Optional[str] = None,
 ) -> dict[str, Any]:
     """Validate presence, required sections, manifest schema (v2 only), live globs, `formal_spec` staleness and
     gate loosening vs ``base_ref`` (default ``HEAD``); optionally run Doctor/hooks (concurrently with
-    ``parallel_hooks``) and the CQS read-only checks. ``progress_cb`` receives `run_harness_hooks`'s best-effort
+    ``parallel_hooks``) and the read-only probes. ``progress_cb`` receives `run_harness_hooks`'s best-effort
     per-hook progress events. Execution needs the owner's approval of the live command digest for
     ``approval_key`` (default: ``repo_spec``'s key); without it nothing runs and the check fails."""
     target = resolve_repo(repo_spec)
@@ -159,30 +159,30 @@ def check_harness(
 
     doctor = None
     hooks_res = None
-    cqs = None
+    probes = None
     skipped = execution_blocker(manifest_errors, gate)
-    if skipped and (run_doctor or run_hooks or run_cqs):
-        warnings.append(f"Skipped Doctor commands, hooks and CQS checks: {skipped}")
-        run_doctor = run_hooks = run_cqs = False
+    if skipped and (run_doctor or run_hooks or run_read_only_probes):
+        warnings.append(f"Skipped Doctor commands, hooks and read-only probes: {skipped}")
+        run_doctor = run_hooks = run_read_only_probes = False
     # Unresolved sync_commits and malformed verify.md hooks are harness gaps too, but they must not mask a real
     # hook failure.
     manifest_errors = manifest_errors + md_hook_errors + formal["manifest_errors"]
     approval = None
-    if run_doctor or run_hooks or run_cqs:
-        approval = check_approval(root, info, (run_doctor, run_hooks, run_cqs),
+    if run_doctor or run_hooks or run_read_only_probes:
+        approval = check_approval(root, info, (run_doctor, run_hooks, run_read_only_probes),
                                   approval_key or resolve_approval_key(repo_spec))
         if not approval["approved"]:
             errors.append(approval["error"])
-            run_doctor = run_hooks = run_cqs = False
-    executes = run_doctor or run_hooks or run_cqs
+            run_doctor = run_hooks = run_read_only_probes = False
+    executes = run_doctor or run_hooks or run_read_only_probes
     pre_sha, pre_frozen = pre_execution_frozen_contract(root, gate, info["hooks"]) if executes else (None, {})
     if run_doctor:
         doctor = check_run_doctor(root, info, errors, warnings, approval)
     if run_hooks:
         hooks_res = check_run_hooks(root, info, md_hook_errors, errors, warnings, base_ref, progress_cb,
                                     parallel_hooks, approval)
-    if run_cqs:
-        cqs = check_run_cqs(root, info, errors, approval)
+    if run_read_only_probes:
+        probes = check_run_read_only_probes(root, info, errors, approval)
     if executes:
         formal = recheck_formal_invariants(root, info, harness_base, formal, errors, warnings)
         gate = recheck_gate(root, base_ref, gate, pre_sha, pre_frozen)
@@ -211,7 +211,7 @@ def check_harness(
         "warnings": warnings,
         "doctor": doctor,
         "hook_results": hooks_res,
-        "cqs_results": cqs,
+        "read_only_probes_results": probes,
         "gate_loosening": gate,
         "formal_invariants": formal,
         "visual_baseline_changes": list(gate.get("visual_baseline_changes") or []),
@@ -220,7 +220,7 @@ def check_harness(
 
 POST_EXECUTION_FORMAL_ERROR = "formal_spec post-execution re-check failed: repository files became unreadable"
 POST_EXECUTION_GATE_ERROR = (f"Gate loosening: could not re-check {HARNESS_DIR_NAME}/ against the base after Doctor, "
-                             "hooks or CQS ran (git metadata or harness files became unreadable)")
+                             "hooks or read-only probes ran (git metadata or harness files became unreadable)")
 
 
 def recheck_gate(root: Path, base_ref: Optional[str], gate: dict[str, Any], pre_sha: Optional[str],
@@ -287,7 +287,7 @@ def merge_formal(pre: dict[str, Any], post: dict[str, Any]) -> dict[str, Any]:
 def recheck_formal_invariants(root: Path, info: dict[str, Any],
                                base: Optional[tuple[bool, Optional[str], Optional[str]]], formal: dict[str, Any],
                                errors: list[str], warnings: list[str]) -> dict[str, Any]:
-    """Re-audit the pre-execution `formal_spec` contract after Doctor/hooks/CQS ran (they may edit covered files);
+    """Re-audit the pre-execution `formal_spec` contract after Doctor/hooks/read-only probes ran (they may edit covered files);
     execution that made repository files unreadable fails closed with a fixed, path-free error."""
     try:
         post = check_formal_invariants(root, info, base)

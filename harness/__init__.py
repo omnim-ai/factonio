@@ -5,12 +5,12 @@ Pure stdlib + the `git` CLI. Detects a repository's stack and black-box surfaces
 Evidence / Cleanup playbook, validates and shows it, runs optional repo-defined
 hooks, proves a freshly generated harness (`prove`, including `formal_spec` mutation proofs), detects loosened
 gates (including regenerated or tampered frozen `visual_diff` baselines), fails closed on stale `formal_spec`
-hooks (`covers` / `sync_commit`), verifies `read_only` feature commands (CQS), proves red-before-green against a
+hooks (`covers` / `sync_commit`), verifies `read_only` feature commands (read-only probes), proves red-before-green against a
 base ref, classifies drift (`doc_drift` / `harness_gap` / `product_regression`), and audits drift read-only
 (every git probe uses `--no-optional-locks`).
 
 This package is the public facade over `schema` and `markdown` (pure core: constants, validation, glob
-matching, playbook rendering / parsing), `runtime` (git / filesystem / subprocess primitives), `detect`, `cqs`,
+matching, playbook rendering / parsing), `runtime` (git / filesystem / subprocess primitives), `detect`, `read_only_probes`,
 `loosening`, `check`, `mechanical_checks`, `mechanical_verify`, `prove`, `audit` and `approval` (owner approval of the
 auto-executed `.factonio/` commands, pinned by a SHA-256 digest). It is also the single home of every patchable seam: the
 submodules look `_git_ro`, `_run_command`, `_run_doctor`, `_toolchain_prober`, `_phases_for`,
@@ -75,8 +75,8 @@ from .runtime import (
 from .detect import (
     detect_repo_profile as detect_repo_profile,
 )
-from .cqs import (
-    run_cqs_checks as run_cqs_checks,
+from .read_only_probes import (
+    run_read_only_probes as run_read_only_probes,
 )
 from .loosening import (
     check_formal_specs_at_commit as check_formal_specs_at_commit,
@@ -126,7 +126,7 @@ from . import (
     markdown as _markdown,
     runtime as _runtime,
     detect as _detect,
-    cqs as _cqs,
+    read_only_probes as _read_only_probes,
     loosening as _loosening,
     mechanical_checks as _mechanical_checks,
     prove as _prove,
@@ -143,7 +143,6 @@ _changed_files = _runtime.changed_files
 _committed_blob_mismatches = _loosening.committed_blob_mismatches
 _concrete_prefix_match = _schema.concrete_prefix_match
 _could_prefix_match = _schema.could_prefix_match
-_cqs_repo_files = _cqs.cqs_repo_files
 _feature_map_errors = _schema.feature_map_errors
 _frozen_baseline_changes = _loosening.frozen_baseline_changes
 _git_blob_oid = _loosening.git_blob_oid
@@ -156,10 +155,11 @@ _merge_gate = _loosening.merge_gate
 _mutation_loosening = _loosening.mutation_loosening
 _parse_md_hooks = _markdown.parse_md_hooks
 _phases_for = _detect.phases_for
+_read_only_probe_files = _read_only_probes.read_only_probe_files
 _remove_temp_dir = _mechanical_checks.remove_temp_dir
 _run_command = _runtime.run_command_default
 _run_doctor = _runtime.run_doctor_default
-_snapshot_cqs_state = _cqs.snapshot_cqs_state
+_snapshot_probe_state = _read_only_probes.snapshot_probe_state
 _snapshot_tree = _runtime.snapshot_tree
 _toolchain_prober = _prove.toolchain_prober
 _unchecked_gate = _schema.unchecked_gate
@@ -212,7 +212,7 @@ __all__ = [
     "resolve_holdout_scope",
     "resolve_parallel_hooks",
     "run_mechanical_checks",
-    "run_cqs_checks",
+    "run_read_only_probes",
     "run_mechanical_verify_local",
     "run_harness_hooks",
     "show_harness",

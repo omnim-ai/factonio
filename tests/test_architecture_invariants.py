@@ -1006,7 +1006,7 @@ self.assertIn("node --check desktop/plugin.js", transcript)
 manifest = {"command": "node --check desktop/plugin.js", "covers": ["desktop/plugin.js"]}
 hooks.append(_hook("desktop-syntax", "node --check desktop/plugin.js"))
 self.assertEqual(paths, ["desktop/plugin.js", "tools/mutation_check.py"])
-text = "harness check . --run-doctor --run-hooks --run-cqs --json"
+text = "harness check . --run-doctor --run-hooks --run-read-only-probes --json"
 subprocess.run([sys.executable, "tools/mutation_check.py", "--json"], cwd=repo, check=True)
 subprocess.run([sys.executable, "tools/formal_trace_check.py", *argv], cwd=fixture)
 subprocess.run(["git", "status"], cwd=PLUGIN_ROOT)

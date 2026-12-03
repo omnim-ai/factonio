@@ -138,15 +138,15 @@ FAST_PATH_FILES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "high_risk": ((".factonio/harness.json",), ("**",)),
 }
 # Model Mechanical Checks status (or a concrete `case` of it) -> the `mechanical_checks_result` input. `passed` carries
-# every canonical `MECHANICAL_CHECKS_FLAGS` flag; `flag_missing` is a `subflag_bad` subcase whose canonical `cqs_ok`
+# every canonical `MECHANICAL_CHECKS_FLAGS` flag; `flag_missing` is a `subflag_bad` subcase whose canonical `read_only_probes_ok`
 # flag is absent.
 _MECHANICAL_CHECKS_PASSED: dict[str, bool] = {"ran": True, "ok": True, "harness_valid": True, "doctor_ok": True,
-                                              "hooks_ok": True, "cqs_ok": True, "formal_specs_in_sync": True}
+                                              "hooks_ok": True, "read_only_probes_ok": True, "formal_specs_in_sync": True}
 FAST_PATH_MECHANICAL_CHECKS: dict[str, Optional[dict[str, bool]]] = {
     "not_run": None,
     "not_clean": {"ran": True, "ok": False},
     "subflag_bad": {**_MECHANICAL_CHECKS_PASSED, "hooks_ok": False},
-    "flag_missing": {k: v for k, v in _MECHANICAL_CHECKS_PASSED.items() if k != "cqs_ok"},
+    "flag_missing": {k: v for k, v in _MECHANICAL_CHECKS_PASSED.items() if k != "read_only_probes_ok"},
     "passed": dict(_MECHANICAL_CHECKS_PASSED),
 }
 # Model holdout status -> the opaque hidden scenario inventory (None: never classified).

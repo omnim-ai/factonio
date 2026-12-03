@@ -108,6 +108,10 @@ _Avoid_: Layer A, Black-Box Layer A
 The model-driven part of a **Behavior Check** that exercises the running product against the **Acceptance Contract** and **Holdouts** after the **Mechanical Checks**.
 _Avoid_: Layer B
 
+**Read-Only Probe**:
+A verification check that runs a declared read-only feature command twice and verifies it exits cleanly with identical output and zero Repository or git-index mutations.
+_Avoid_: CQS
+
 **Code Check**:
 The **AI Verification** pass that inspects code changes against the **Specification** and blocks **Gate Loosening**. It stays blind to **Holdouts** and the **Harness**.
 _Avoid_: Diff check, white-box check, code review

@@ -1,5 +1,5 @@
 """Opt-in schema-v2 `setup_command` / `setup_timeout`: pure validation, Mechanical Verification ephemeral worktree execution
-(before Doctor / hooks / CQS, fail fast), the `setup` receipt, read-only `check` / `audit` / summary and
+(before Doctor / hooks / read-only probes, fail fast), the `setup` receipt, read-only `check` / `audit` / summary and
 `init --force` preservation."""
 
 from __future__ import annotations
@@ -233,7 +233,7 @@ class TestMechanicalVerifySetup(unittest.TestCase):
             self.assertEqual((res2["setup"]["status"], res2["setup"]["exit_code"]), ("fail", 127))
             self.assertFalse(pwned.exists())
 
-    def test_nonzero_exit_fails_fast_without_doctor_hooks_or_cqs(self):
+    def test_nonzero_exit_fails_fast_without_doctor_hooks_or_read_only_probes(self):
         with isolated_hermes_home() as home:
             marker = home / "hook_ran"
             hook = {"name": "marker", "kind": "static_check",
@@ -249,7 +249,7 @@ class TestMechanicalVerifySetup(unittest.TestCase):
             duration = res["mechanical_checks"].pop("duration_s")  # additive Mechanical Verification wall-clock timing
             self.assertTrue(isinstance(duration, float) and duration >= 0, duration)
             self.assertEqual(res["mechanical_checks"], {"status": "fail", "ran": True, "ok": False, "harness_valid": False,
-                                                    "doctor_ok": False, "hooks_ok": False, "cqs_ok": False,
+                                                    "doctor_ok": False, "hooks_ok": False, "read_only_probes_ok": False,
                                                     "formal_specs_in_sync": False})
             self.assertEqual((res["hook_results"], res["required_hooks"]), ([], []))
             self.assertEqual(res["formal_spec"]["status"], "fail")
@@ -338,7 +338,7 @@ def _feat_commit(repo: Path, **fields: Any) -> str:
 
 class TestSetupMustNotMutateTheCommit(unittest.TestCase):
     """`setup_command` may only add untracked / ignored files: any change to a tracked file, the index, `HEAD` or
-    anything under `.factonio/` fails Mechanical Verification closed before Doctor, hooks and CQS run."""
+    anything under `.factonio/` fails Mechanical Verification closed before Doctor, hooks and read-only probes run."""
 
     def _assert_mutation_fails_closed(self, res: dict[str, Any], needle: str, loosened: Optional[str] = None
                                       ) -> None:
@@ -348,11 +348,11 @@ class TestSetupMustNotMutateTheCommit(unittest.TestCase):
         duration = res["mechanical_checks"].pop("duration_s")  # additive Mechanical Verification wall-clock timing
         self.assertTrue(isinstance(duration, float) and duration >= 0, duration)
         self.assertEqual(res["mechanical_checks"], {"status": "fail", "ran": True, "ok": False, "harness_valid": False,
-                                                "doctor_ok": False, "hooks_ok": False, "cqs_ok": False,
+                                                "doctor_ok": False, "hooks_ok": False, "read_only_probes_ok": False,
                                                 "formal_specs_in_sync": False})
         self.assertEqual((res["hook_results"], res["required_hooks"]), ([], []))
         self.assertIn(needle, res["public_errors"][0])
-        self.assertIn("failed closed before Doctor, hooks and CQS", res["public_errors"][0])
+        self.assertIn("failed closed before Doctor, hooks and read-only probes", res["public_errors"][0])
         gate = res["gate_loosening"]
         self.assertTrue(gate["checked"])
         self.assertEqual(gate["loosened"], loosened is not None, gate)
@@ -383,12 +383,12 @@ class TestSetupMustNotMutateTheCommit(unittest.TestCase):
             self._assert_mutation_fails_closed(res, ".factonio/harness.json", "hook 'lint' edits its committed command")
             self.assertFalse(marker.exists())
 
-    def test_flipping_cqs_read_only_fails_closed(self):
+    def test_flipping_probe_read_only_fails_closed(self):
         with isolated_hermes_home() as home:
-            feature = {"id": "cqs-probe", "surface": "CLI", "paths": ["svc/cli.py"], "read_only": True,
+            feature = {"id": "ro-probe", "surface": "CLI", "paths": ["svc/cli.py"], "read_only": True,
                        "commands": [f"{PY} -c \"open('svc/cli.py', 'a').write('# mutated')\""]}
             repo, head = _setup_repo(home, setup_command=_rewrite_manifest(
-                "[f.update(read_only=False) for f in d['feature_map'] if f['id'] == 'cqs-probe']"))
+                "[f.update(read_only=False) for f in d['feature_map'] if f['id'] == 'ro-probe']"))
             data = json.loads(_manifest(repo).read_text(encoding="utf-8"))
             head = _feat_commit(repo, feature_map=[*(data.get("feature_map") or []), feature])
             self._assert_mutation_fails_closed(_mechanical_verify(repo, head), ".factonio/harness.json")
@@ -471,7 +471,7 @@ class TestSetupMustNotMutateTheCommit(unittest.TestCase):
                 self.assertFalse(marker.exists())
                 self.assertEqual((res["setup"], res["mechanical_checks"]["status"]), (SKIPPED, "fail"))
                 self.assertEqual(res["public_errors"][0], "The .factonio/ gate is loosened vs the base: Mechanical "
-                                 "Verification failed closed before setup_command, Doctor, hooks and CQS")
+                                 "Verification failed closed before setup_command, Doctor, hooks and read-only probes")
                 self.assertTrue(res["gate_loosening"]["loosened"] and any(why in f for f in res["public_errors"]), res)
 
     def test_untracked_and_ignored_dependency_installs_still_pass(self):
@@ -754,7 +754,7 @@ class TestPrivateCloneIsolation(_CloneCase):
         self.assertEqual((res["setup"]["status"], res["mechanical_checks"]["status"]), ("fail", "fail"))
         self.assertTrue(res["public_errors"][0].startswith(
             "setup_command moved the pinned base ref refs/heads/main away from "), res["public_errors"])
-        self.assertTrue(res["public_errors"][0].endswith("; Mechanical Verification failed closed before Doctor, hooks and CQS"))
+        self.assertTrue(res["public_errors"][0].endswith("; Mechanical Verification failed closed before Doctor, hooks and read-only probes"))
         # a dropped required hook is caught before setup could ever retarget the base: setup never runs
         head = _feat_commit(repo, hooks=[h for h in json.loads(_manifest(repo).read_text(encoding="utf-8"))["hooks"]
                                          if h["name"] != "arch"])
@@ -768,15 +768,15 @@ class TestPrivateCloneIsolation(_CloneCase):
         self.assertEqual(res["mechanical_checks"]["status"], "fail")
         self.assertTrue(res["gate_loosening"]["loosened"])
         moved = [e for e in res["public_errors"]
-                 if e.startswith("a Doctor command, hook or CQS command moved the pinned base ref")]
+                 if e.startswith("a Doctor command, hook or read-only probe command moved the pinned base ref")]
         self.assertEqual(len(moved), 1, res["public_errors"])
-        self.assertNotIn("failed closed before Doctor", moved[0], "Doctor, hooks and CQS already ran")
+        self.assertNotIn("failed closed before Doctor", moved[0], "Doctor, hooks and read-only probes already ran")
 
 
 class TestExcerptOnlyRedaction(_CloneCase):
     """Only the first-output-line excerpt (or one unsafe path) is redacted; the diagnostic itself survives."""
 
-    PREFIX = "setup_command exited with code 4; Mechanical Verification failed fast before Doctor, hooks and CQS"
+    PREFIX = "setup_command exited with code 4; Mechanical Verification failed fast before Doctor, hooks and read-only probes"
 
     def _setup_error(self, label: str, code: str) -> dict[str, Any]:
         repo, head = _setup_repo(self.home / label, setup_command=_py(code))
@@ -802,7 +802,7 @@ class TestExcerptOnlyRedaction(_CloneCase):
         self.assertIn(".factonio/extra.json", err)
         self.assertIn("[redacted]", err)
         self.assertNotIn("holdout", err)
-        self.assertIn("failed closed before Doctor, hooks and CQS", err)
+        self.assertIn("failed closed before Doctor, hooks and read-only probes", err)
 
 class TestUnreadableHarness(_CloneCase):
     """`chmod 000` on `.factonio/`, its files or the worktree never raises: setup keeps its exit code and gate
@@ -1100,7 +1100,7 @@ class TestReadOnlySurfaces(unittest.TestCase):
             marker = home / "setup_ran"
             repo, _ = _setup_repo(home, setup_command=_py(f"open({str(marker)!r}, 'w').write('x')"),
                                   setup_timeout=1800)
-            chk = check_harness(str(repo), run_doctor=True, run_hooks=True, run_cqs=True)
+            chk = check_harness(str(repo), run_doctor=True, run_hooks=True, run_read_only_probes=True)
             self.assertTrue(chk["valid"], chk["errors"])
             audit = audit_harness(str(repo), record_trail=False)
             self.assertEqual(audit["manifest_errors"], [])
@@ -1119,7 +1119,7 @@ class TestReadOnlySurfaces(unittest.TestCase):
                 data["phases"]["doctor"] = [f"{PY} -c \"open({str(marker)!r}, 'w').write('x')\""]
                 _manifest(repo).write_text(json.dumps(data), encoding="utf-8")
                 _commit_all(repo, "bad setup")
-                chk = check_harness(str(repo), run_doctor=True, run_hooks=True, run_cqs=True)
+                chk = check_harness(str(repo), run_doctor=True, run_hooks=True, run_read_only_probes=True)
                 self.assertFalse(chk["valid"])
                 self.assertTrue(any("setup_" in e for e in chk["manifest_errors"]))
                 self.assertFalse(marker.exists(), "Doctor is skipped on a malformed manifest")

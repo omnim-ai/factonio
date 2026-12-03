@@ -129,7 +129,7 @@ Code Check enforces these non-secret rules, applied where relevant to the diff a
 - DB/Schema invariants: enforce invariants with constraints, types, or one canonical validator, not scattered ad-hoc checks; migrations are idempotent and safe to re-run.
 - Gate & ratchet integrity: never loosen baselines, thresholds, budgets, ratchets, lint rules, or `.factonio/` hooks to turn a check green. Fix the code, or get explicit Specification authorization.
 - `MUST KILL` surprise comments: replace `IMPORTANT` / `do not remove` comments guarding a hidden invariant with a structural guard (type, assertion, or test) and delete the comment.
-- Local `.factonio/` pre-flight (mandatory when present): run `hermes factonio harness check . --run-doctor --run-hooks --run-cqs --json` and `hermes factonio harness audit . --json` from the Worktree (isolated `HERMES_HOME`); fix every required-hook failure and `gate_loosening` finding before pushing.
+- Local `.factonio/` pre-flight (mandatory when present): run `hermes factonio harness check . --run-doctor --run-hooks --run-read-only-probes --json` and `hermes factonio harness audit . --json` from the Worktree (isolated `HERMES_HOME`); fix every required-hook failure and `gate_loosening` finding before pushing.
 - Formal Check awareness: when you edit files matched by a `formal_spec` hook's `covers` globs, rerun that hook; if the modeled behavior changed, update the model or flag it in the PR so `sync_commit` is re-advanced, never silently leave it stale.
 
 Self-audit points (reread the diff once per point):
@@ -139,7 +139,7 @@ Self-audit points (reread the diff once per point):
 | Boundary inputs | wrong types, non-finite numbers (`NaN`/`inf`), empty or whitespace-only strings, and NUL bytes are rejected, not coerced |
 | Git plumbing | parse paths with `-z`, respect filemode/symlink entries, never split on whitespace or assume unquoted names |
 | Filesystem containment | resolve symlinks and permissions before reading or writing, stay inside the intended root, roll back partial writes on failure |
-| Zero writes / CQS | read-only queries and dry runs mutate nothing (files, index, DB, git state) |
+| Zero writes / read-only probes | read-only queries and dry runs mutate nothing (files, index, DB, git state) |
 | Formal Check sync | covered behavior changes keep each `formal_spec` `sync_commit` honest (rerun, update, or disclose) |
 
 ## Code and comment hygiene (long form)

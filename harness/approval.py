@@ -5,7 +5,7 @@ Pure core: `extract_harness_commands` (the 6 auto-executed command sources, neve
 Repository key in ``<HERMES_HOME>/plugin-data/factonio/harness_approvals.json`` (outside every git repository;
 locked, atomic fsync + replace), the read-only `git show` reader for ``--ref`` approvals, the owner-only
 `approve_harness` and the fail-closed `require_harness_approved` / `enforce_harness_approval` guards that run before
-any Doctor command, hook, `mutation_proof`, sensitivity probe, CQS command or ``setup_command`` executes.
+any Doctor command, hook, `mutation_proof`, sensitivity probe, read-only probe command or ``setup_command`` executes.
 
 Deliberately imports only `config`, `git_cli` and `harness.markdown` (never `harness.runtime` / `harness.schema`) so
 it stays more stable than every harness module that depends on it.
@@ -43,7 +43,7 @@ _VERIFY_MD_REL = ".factonio/verify.md"
 _DIGEST_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 _ACTORS = ("cli", "human")
 _ABSENT_ERRNOS = (errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP)
-COMMAND_SOURCES = ("setup_command", "doctor", "hooks", "mutation_proofs", "sensitivity_probes", "cqs_commands")
+COMMAND_SOURCES = ("setup_command", "doctor", "hooks", "mutation_proofs", "sensitivity_probes", "read_only_probe_commands")
 OWNER_ONLY_ERROR = ("Harness approval is owner-only: run `hermes factonio harness approve` outside the factonio worker "
                     "profile and outside any Kanban worker run (HERMES_KANBAN_TASK).")
 
@@ -61,7 +61,7 @@ class HarnessOwnerOnlyError(HarnessApprovalError):
 
 def _stripped(command: Any) -> Any:
     """A hook / proof / probe string command as `harness.schema.validate_command` runs it (stripped); argv lists
-    stay verbatim. Doctor and CQS commands run raw, so they are never stripped."""
+    stay verbatim. Doctor and read-only probe commands run raw, so they are never stripped."""
     return command.strip() if isinstance(command, str) else command
 
 
@@ -76,8 +76,8 @@ def _mutation_proofs(hooks: list[dict[str, Any]]) -> list[Any]:
     return _commands_of([h.get("mutation_proof") for h in hooks], "command")
 
 
-def _cqs_commands(feature_map: Any) -> list[Any]:
-    """Every string command of every ``read_only: true`` feature (exactly what `run_cqs_checks` executes)."""
+def _read_only_probe_commands(feature_map: Any) -> list[Any]:
+    """Every string command of every ``read_only: true`` feature (exactly what `run_read_only_probes` executes)."""
     if not isinstance(feature_map, list):
         return []
     out: list[Any] = []
@@ -108,7 +108,7 @@ def extract_harness_commands(manifest: Optional[dict[str, Any]], verify_md_text:
         "sensitivity_probes": [{"command": _stripped(p.get("command")),
                                 "negative_command": _stripped(p.get("negative_command"))}
                                for p in (probes if isinstance(probes, list) else []) if isinstance(p, dict)],
-        "cqs_commands": _cqs_commands(data.get("feature_map")),
+        "read_only_probe_commands": _read_only_probe_commands(data.get("feature_map")),
     }
 
 
@@ -136,7 +136,7 @@ def approved_command_keys(commands: Any) -> frozenset[str]:
     if not isinstance(commands, dict):
         return frozenset()
     flat: list[Any] = [commands.get("setup_command")] if commands.get("setup_command") is not None else []
-    for key in ("doctor", "hooks", "mutation_proofs", "cqs_commands"):
+    for key in ("doctor", "hooks", "mutation_proofs", "read_only_probe_commands"):
         flat.extend(commands.get(key) or [])
     for probe in commands.get("sensitivity_probes") or []:
         if isinstance(probe, dict):
@@ -162,14 +162,14 @@ def evaluate_approval_match(live_digest: str, record: Any, *, required_commands:
 
 
 def required_commands(*, doctor_commands: Optional[Iterable[Any]] = None,
-                      hooks: Optional[Iterable[Any]] = None, cqs_commands: Optional[Iterable[Any]] = None,
+                      hooks: Optional[Iterable[Any]] = None, read_only_probe_commands: Optional[Iterable[Any]] = None,
                       setup_command: Any = None, extra_commands: Optional[Iterable[Any]] = None
                       ) -> Optional[list[Any]]:
     """Every command an entrypoint is about to run (hook dicts contribute their ``command``), or None when the
     caller named none (a digest-only check)."""
     # Hooks always run through `validate_command` (stripped), exactly like their approved form.
     groups = (doctor_commands, [_stripped(h.get("command")) for h in hooks or [] if isinstance(h, dict)]
-              if hooks is not None else None, cqs_commands, [setup_command] if setup_command is not None else None, extra_commands)
+              if hooks is not None else None, read_only_probe_commands, [setup_command] if setup_command is not None else None, extra_commands)
     if all(g is None for g in groups):
         return None
     return [c for g in groups if g is not None for c in g]
@@ -486,7 +486,7 @@ def approval_error(approval_key: str, live_digest: str, reason: Optional[str]) -
 def require_harness_approved(
     repo_path: str | Path, *, approval_key: Optional[str] = None, manifest: Optional[dict[str, Any]] = None,
     verify_md_text: Optional[str] = None, doctor_commands: Optional[Iterable[Any]] = None,
-    hooks: Optional[Iterable[Any]] = None, cqs_commands: Optional[Iterable[Any]] = None, setup_command: Any = None,
+    hooks: Optional[Iterable[Any]] = None, read_only_probe_commands: Optional[Iterable[Any]] = None, setup_command: Any = None,
     extra_commands: Optional[Iterable[Any]] = None,
     snapshot: Optional[tuple[Optional[dict[str, Any]], Optional[str]]] = None,
 ) -> dict[str, Any]:
@@ -497,7 +497,7 @@ def require_harness_approved(
     is then computed from it (``None`` halves included) and `.factonio/` is never re-read, so the approved plan is
     the one that runs. Nothing to run is trivially approved. Read-only."""
     key = approval_key or resolve_approval_key(repo_path)
-    required = required_commands(doctor_commands=doctor_commands, hooks=hooks, cqs_commands=cqs_commands,
+    required = required_commands(doctor_commands=doctor_commands, hooks=hooks, read_only_probe_commands=read_only_probe_commands,
                                  setup_command=setup_command, extra_commands=extra_commands)
     if required is not None and not required:
         return {"approved": True, "approval_key": key, "live_digest": None, "approved_digest": None,
@@ -528,7 +528,7 @@ def enforce_harness_approval(repo_path: str | Path, *, approval: Optional[dict[s
 
 
 def _recheck(approval: dict[str, Any], kwargs: dict[str, Any]) -> dict[str, Any]:
-    required = required_commands(**{k: kwargs.get(k) for k in ("doctor_commands", "hooks", "cqs_commands",
+    required = required_commands(**{k: kwargs.get(k) for k in ("doctor_commands", "hooks", "read_only_probe_commands",
                                                                "setup_command", "extra_commands")})
     if approval.get("approved") is not True or (required is not None and not required):
         return approval

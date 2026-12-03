@@ -53,7 +53,7 @@ def minimal_subprocess_env(
 ) -> dict[str, str]:
     """``base`` (default ``os.environ``) filtered to `SUBPROCESS_ENV_ALLOWLIST` and ``LC_*``, then ``extra`` on top.
 
-    The environment for target-repository commands (hooks, Doctor, CQS, proofs, setup, generated rebuilds);
+    The environment for target-repository commands (hooks, Doctor, read-only probes, proofs, setup, generated rebuilds);
     operator `git` / `gh` calls keep their own environment.
     """
     source = os.environ if base is None else base

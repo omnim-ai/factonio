@@ -723,7 +723,7 @@ def run_command_default(command: Any, cwd: Path, timeout: int | float,
         else {"creationflags": getattr(facade().subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
     )
     code: Optional[int] = None
-    # Raw bytes: CQS digests must see CRLF vs LF and invalid UTF-8; only the tails are decoded.
+    # Raw bytes: Read-only probe digests must see CRLF vs LF and invalid UTF-8; only the tails are decoded.
     out, err, timed_out = b"", b"", False
     try:
         proc = facade().subprocess.Popen(

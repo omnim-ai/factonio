@@ -42,7 +42,7 @@ MD_ONLY = ("# H\n\n## Launch\n```bash\necho launch\n```\n\n## Doctor\n```bash\nt
 
 
 def _harness_repo(home: Path, marker_dir: Path, *, name: str = "svc", setup: bool = False) -> Path:
-    """A committed harness whose every auto-executed source (Doctor, hook, CQS command) drops a marker file."""
+    """A committed harness whose every auto-executed source (Doctor, hook, read-only probe command) drops a marker file."""
     from factonio.harness import bootstrap_verify_harness
 
     marker_dir.mkdir(exist_ok=True)
@@ -56,7 +56,7 @@ def _harness_repo(home: Path, marker_dir: Path, *, name: str = "svc", setup: boo
     path = repo / ".factonio" / "harness.json"
     manifest = json.loads(path.read_text(encoding="utf-8"))
     manifest["phases"]["doctor"] = [touch("doctor")]
-    manifest["feature_map"].append({"id": "q", "paths": ["svc/**"], "commands": [touch("cqs")], "read_only": True})
+    manifest["feature_map"].append({"id": "q", "paths": ["svc/**"], "commands": [touch("probe")], "read_only": True})
     if setup:
         manifest["setup_command"] = [sys.executable, "-c", f"open({str(marker_dir / 'setup')!r}, 'w').close()"]
     path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -86,7 +86,7 @@ class TestCommandDigest(unittest.TestCase):
             "setup_command": ["uv", "sync"], "doctor": ["python3 --version"], "hooks": ["make arch", "quint verify"],
             "mutation_proofs": ["quint broken"],
             "sensitivity_probes": [{"command": "make t", "negative_command": "make t-broken"}],
-            "cqs_commands": ["make q"],
+            "read_only_probe_commands": ["make q"],
         })
 
     def test_metadata_edits_keep_the_digest(self):
@@ -152,17 +152,17 @@ class TestCommandDigest(unittest.TestCase):
         self.assertNotEqual(compute_harness_command_digest(argv)[0], compute_harness_command_digest(
             {**argv, "hooks": [{**argv["hooks"][0], "command": ["make", "arch"]}, argv["hooks"][1]]})[0])
 
-    def test_raw_cqs_commands_keep_their_exact_whitespace(self):
+    def test_raw_read_only_probe_commands_keep_their_exact_whitespace(self):
         from factonio.harness import compute_harness_command_digest, evaluate_approval_match
 
-        def with_cqs(command: str) -> dict[str, Any]:
+        def with_probe(command: str) -> dict[str, Any]:
             return {**MANIFEST, "feature_map": [{"id": "q", "paths": ["api/**"], "commands": [command],
                                                  "read_only": True}]}
 
         escaped_space, continuation = "echo ok \\ ", "echo ok \\\n"
-        (d1, c1), (d2, c2) = (compute_harness_command_digest(with_cqs(c)) for c in (escaped_space, continuation))
+        (d1, c1), (d2, c2) = (compute_harness_command_digest(with_probe(c)) for c in (escaped_space, continuation))
         self.assertNotEqual(d1, d2)
-        self.assertEqual((c1["cqs_commands"], c2["cqs_commands"]), ([escaped_space], [continuation]))
+        self.assertEqual((c1["read_only_probe_commands"], c2["read_only_probe_commands"]), ([escaped_space], [continuation]))
         record = {"digest": d1, "commands": c1}
         self.assertEqual(evaluate_approval_match(d1, record, required_commands=[escaped_space]), (True, None))
         for swapped in (continuation, "echo ok \\", " echo ok \\ "):
@@ -315,22 +315,22 @@ class TestApprovalStore(unittest.TestCase):
 class TestEnforcement(unittest.TestCase):
     """Every entrypoint fails closed with zero repository commands run while unapproved, revoked or mismatched."""
 
-    def test_hooks_doctor_and_cqs_entrypoints(self):
+    def test_hooks_doctor_and_read_only_probe_entrypoints(self):
         from factonio import harness
 
         with isolated_hermes_home() as home:
             marks = home / "m"
             repo = _harness_repo(home, marks)
             calls = (lambda: harness.run_harness_hooks(repo), lambda: harness._run_doctor(repo, [f"touch {marks}/x"]),
-                     lambda: harness.run_cqs_checks(repo))
+                     lambda: harness.run_read_only_probes(repo))
             for call in calls:
                 with self.assertRaises(harness.HarnessApprovalError):
                     call()
             self.assertEqual(_markers(marks), [])
             approve_test_repo(repo)
             self.assertTrue(harness.run_harness_hooks(repo)["ok"])
-            self.assertTrue(harness.run_cqs_checks(repo)["ok"])
-            self.assertEqual(_markers(marks), ["cqs", "hook"])
+            self.assertTrue(harness.run_read_only_probes(repo)["ok"])
+            self.assertEqual(_markers(marks), ["hook", "probe"])
             explicit = [{"name": "evil", "kind": "custom", "command": f"touch {marks}/evil"}]
             with self.assertRaises(harness.HarnessApprovalError):  # digest matches, command not approved
                 harness.run_harness_hooks(repo, hooks=explicit)
@@ -359,10 +359,10 @@ class TestEnforcement(unittest.TestCase):
                 return info
 
             with mock.patch.object(check_mod, "discover_harness", side_effect=discover_then_swap_back):
-                res = check_harness(str(repo), run_doctor=True, run_hooks=True, run_cqs=True)
+                res = check_harness(str(repo), run_doctor=True, run_hooks=True, run_read_only_probes=True)
             self.assertFalse(res["ok"])
             self.assertTrue(any("not approved" in e for e in res["errors"]), res["errors"])
-            self.assertEqual((res["doctor"], res["hook_results"], res["cqs_results"], _markers(marks)),
+            self.assertEqual((res["doctor"], res["hook_results"], res["read_only_probes_results"], _markers(marks)),
                              (None, None, None, []))
 
     def test_check_harness_skips_all_execution_until_approved(self):
@@ -371,14 +371,14 @@ class TestEnforcement(unittest.TestCase):
         with isolated_hermes_home() as home:
             marks = home / "m"
             repo = _harness_repo(home, marks)
-            res = check_harness(str(repo), run_doctor=True, run_hooks=True, run_cqs=True)
-            self.assertEqual((res["ok"], res["valid"], res["doctor"], res["hook_results"], res["cqs_results"]),
+            res = check_harness(str(repo), run_doctor=True, run_hooks=True, run_read_only_probes=True)
+            self.assertEqual((res["ok"], res["valid"], res["doctor"], res["hook_results"], res["read_only_probes_results"]),
                              (False, False, None, None, None))
             self.assertTrue(any("hermes factonio harness approve" in e for e in res["errors"]), res["errors"])
             self.assertTrue(check_harness(str(repo))["ok"])  # validation alone never needs approval
             approve_test_repo(repo)
-            self.assertTrue(check_harness(str(repo), run_doctor=True, run_hooks=True, run_cqs=True)["ok"])
-            self.assertEqual(_markers(marks), ["cqs", "doctor", "hook"])
+            self.assertTrue(check_harness(str(repo), run_doctor=True, run_hooks=True, run_read_only_probes=True)["ok"])
+            self.assertEqual(_markers(marks), ["doctor", "hook", "probe"])
             for path in marks.iterdir():
                 path.unlink()
             approve_harness(str(repo), revoke=True)
@@ -450,7 +450,7 @@ class TestEnforcement(unittest.TestCase):
             approve_harness(str(repo))  # resolves to repo:acme-svc, never the throwaway clone's path
             res = run_mechanical_verify_local("acme/svc", head_sha=head, base_ref="HEAD")
             self.assertEqual(res["mechanical_checks"]["status"], "pass", res["public_errors"])
-            self.assertEqual(_markers(marks), ["cqs", "doctor", "hook", "setup"])
+            self.assertEqual(_markers(marks), ["doctor", "hook", "probe", "setup"])
             self.assertTrue(run_mechanical_checks("acme/svc")["ok"])
 
     def test_mechanical_verify_refuses_a_head_whose_commands_differ_from_the_approval(self):
@@ -486,7 +486,7 @@ class TestHardenedBoundaries(unittest.TestCase):
             with self.assertRaises(harness.HarnessApprovalError) as ctx:
                 call()
             self.assertIn("outside any git repository", str(ctx.exception))
-        res = harness.check_harness(str(repo), run_doctor=True, run_hooks=True, run_cqs=True)
+        res = harness.check_harness(str(repo), run_doctor=True, run_hooks=True, run_read_only_probes=True)
         self.assertFalse(res["ok"])
         self.assertIn("outside any git repository", " ".join(res["errors"]))
         self.assertEqual(_markers(marks), [])

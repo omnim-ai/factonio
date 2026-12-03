@@ -16,7 +16,7 @@ from .common import facade, shell_block
 
 
 IMPL_PREFLIGHT_COMMANDS: tuple[str, ...] = (
-    "hermes factonio harness check . --run-doctor --run-hooks --run-cqs --json",
+    "hermes factonio harness check . --run-doctor --run-hooks --run-read-only-probes --json",
     "hermes factonio harness audit . --json",
 )
 

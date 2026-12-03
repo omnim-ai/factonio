@@ -84,7 +84,7 @@ def approve_test_repo(repo: Path | str) -> dict[str, Any]:
 
 def approval_stub() -> Any:
     """A patcher under which every live command digest counts as owner-approved (extraction and digesting still
-    run), for tests whose subject is hook / Doctor / CQS / proof / Mechanical Verification behavior rather than owner approval. The
+    run), for tests whose subject is hook / Doctor / read-only probe / proof / Mechanical Verification behavior rather than owner approval. The
     real gate is covered end to end by `tests/test_harness_approval.py`."""
     return mock.patch("factonio.harness.approval.evaluate_approval_match", return_value=(True, None))
 

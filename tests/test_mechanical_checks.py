@@ -33,8 +33,8 @@ setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
 SHA = "c" * 40
 HAS_UVX = shutil.which("uvx") is not None
 PASSING_RECEIPT = {"ran": True, "ok": True, "harness_valid": True, "doctor_ok": True, "hooks_ok": True,
-                   "cqs_ok": True, "formal_specs_in_sync": True}
-_MECHANICAL_CHECKS_KEYS = {"ok", "ran", "repo", "doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync", "required_hooks",
+                   "read_only_probes_ok": True, "formal_specs_in_sync": True}
+_MECHANICAL_CHECKS_KEYS = {"ok", "ran", "repo", "doctor_ok", "hooks_ok", "read_only_probes_ok", "formal_specs_in_sync", "required_hooks",
                  "hook_results", "mechanical_checks_result", "holdout_scenarios", "errors"}
 _BAD_ENTRIES = "scenario entry(ies) are symlinks, special files or unreadable"
 
@@ -317,10 +317,10 @@ class TestMechanicalChecksParallelHooks(unittest.TestCase):
             seen.append(kwargs)
             return check_harness(repo_spec, **kwargs)
 
-        def fixed(repo_spec: str, *, run_doctor: bool, run_hooks: bool, run_cqs: bool,
+        def fixed(repo_spec: str, *, run_doctor: bool, run_hooks: bool, run_read_only_probes: bool,
                   base_ref: Any) -> dict[str, Any]:
             seen.append({"fixed": True})
-            return check_harness(repo_spec, run_doctor=run_doctor, run_hooks=run_hooks, run_cqs=run_cqs,
+            return check_harness(repo_spec, run_doctor=run_doctor, run_hooks=run_hooks, run_read_only_probes=run_read_only_probes,
                                  base_ref=base_ref)
 
         with isolated_hermes_home() as home:
@@ -331,7 +331,7 @@ class TestMechanicalChecksParallelHooks(unittest.TestCase):
                 res = run_mechanical_checks(str(repo))
             self.assertTrue(res["ok"], res)
             self.assertEqual(res["mechanical_checks_result"], PASSING_RECEIPT)
-        self.assertEqual(seen, [{"run_doctor": True, "run_hooks": True, "run_cqs": True, "base_ref": None,
+        self.assertEqual(seen, [{"run_doctor": True, "run_hooks": True, "run_read_only_probes": True, "base_ref": None,
                                  "parallel_hooks": True, "approval_key": f"path:{repo.resolve()}"}, {"fixed": True}])
 
 
@@ -748,7 +748,7 @@ class TestMechanicalChecksMetricsTargetMatching(unittest.TestCase):
     def test_historical_spawn_rows_count_identically(self):
         legacy = {"blackbox_mode": "layer_a_deterministic", "layer_a_receipt": dict(PASSING_RECEIPT)}
         for label, make, tenant in (("local", self._local, "t-loc"), ("pr", self._pr, "t-la")):
-            for receipt, passed in ((PASSING_RECEIPT, 1), ({**PASSING_RECEIPT, "cqs_ok": False}, 0)):
+            for receipt, passed in ((PASSING_RECEIPT, 1), ({**PASSING_RECEIPT, "read_only_probes_ok": False}, 0)):
                 with self.subTest(label, passed=passed), isolated_hermes_home() as home:
                     make(home)
                     _supersede(tenant, drop=("mechanical_checks_receipt",), **{**legacy, "layer_a_receipt": receipt})
@@ -907,7 +907,7 @@ def _supersede(tenant: str, *, new_tenant: str = "", drop: tuple[str, ...] = (),
 
 
 MALFORMED_FLAG_VALUES: tuple[Any, ...] = (0, 1, "yes", "true", [], {}, False, None)
-STRICT_MECHANICAL_CHECKS_FLAGS: tuple[str, ...] = ("cqs_ok", "doctor_ok", "hooks_ok", "formal_specs_in_sync", "scripts_ok",
+STRICT_MECHANICAL_CHECKS_FLAGS: tuple[str, ...] = ("read_only_probes_ok", "doctor_ok", "hooks_ok", "formal_specs_in_sync", "scripts_ok",
                                          "repo_clean", "ran", "ok", "harness_valid", "executable_holdouts_ok",
                                          "custom_ok")
 

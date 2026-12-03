@@ -1,7 +1,7 @@
 """Regression test for failing Harness display when all hooks pass (N/N) but a non-hook sub-check fails.
 
 Exercises the public GET /cards HTTP API (``mechanical_verifications``) on a failing receipt where all 19 hooks
-pass (``hooks_ok: true``) while ``cqs_ok: false``, plus a historical schema-v1 receipt carrying script counts.
+pass (``hooks_ok: true``) while ``read_only_probes_ok: false``, plus a historical schema-v1 receipt carrying script counts.
 The Desktop half (``resolveUnitMechanicalVerify``, ``checkValues``, ``checkCheckGroupRows``) lives in
 ``desktop-src/test/mechanical-verify-dashboard.test.tsx``.
 """
@@ -39,7 +39,7 @@ def _build_non_hook_fail_receipt() -> dict[str, Any]:
             "harness_valid": True,
             "doctor_ok": True,
             "hooks_ok": True,
-            "cqs_ok": False,
+            "read_only_probes_ok": False,
             "formal_specs_in_sync": True,
             "scripts_ok": True,
             "repo_clean": True,
@@ -75,7 +75,7 @@ class TestHarnessNonHookFailureDisplay(unittest.TestCase):
                     "harness_valid": True,
                     "doctor_ok": True,
                     "hooks_ok": True,
-                    "cqs_ok": True,
+                    "read_only_probes_ok": True,
                     "formal_specs_in_sync": True,
                     "scripts_ok": False,
                     "repo_clean": False,
@@ -105,7 +105,7 @@ class TestHarnessNonHookFailureDisplay(unittest.TestCase):
             self.assertEqual(gate["counts"]["harness_total"], 19)
             self.assertNotIn("scripts_passed", gate["counts"])
             self.assertNotIn("scripts_run", gate["counts"])
-            self.assertEqual(gate.get("mechanical_checks_failed"), ["cqs"])
+            self.assertEqual(gate.get("mechanical_checks_failed"), ["read_only_probes"])
 
             old = gates[43]
             self.assertEqual(old["status"], "fail")

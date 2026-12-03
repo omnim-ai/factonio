@@ -1,4 +1,4 @@
-"""Command-query separation probes: `read_only` feature commands must leave the repository untouched."""
+"""Read-only probes: `read_only` feature commands must leave the repository untouched."""
 
 from __future__ import annotations
 
@@ -31,7 +31,7 @@ def watched_files(root: Path, globs: list[str]) -> tuple[set[str], bool]:
     return found, bool(walk_errors)
 
 
-def cqs_repo_files(root: Path, is_git: bool) -> tuple[list[str], bool]:
+def read_only_probe_files(root: Path, is_git: bool) -> tuple[list[str], bool]:
     """Every tracked + untracked non-ignored path (no `SKIP_DIRS` pruning, dangling symlinks kept); the flag is
     True when the inventory is unreadable or exceeds `MAX_SCAN_FILES` (fail closed)."""
     if is_git:
@@ -52,7 +52,7 @@ def cqs_repo_files(root: Path, is_git: bool) -> tuple[list[str], bool]:
     return sorted(found), bool(walk_errors)
 
 
-def snapshot_cqs_state(root: Path, watch_paths: list[str], is_git: bool) -> dict[str, Any]:
+def snapshot_probe_state(root: Path, watch_paths: list[str], is_git: bool) -> dict[str, Any]:
     """Read-only snapshot: git status, the resolved git index file, and every tracked/untracked + watched file."""
     state: dict[str, Any] = {"git_status": None, "git_index": None, "files": {}, "truncated": False,
                              "inventory_truncated": False}
@@ -62,15 +62,15 @@ def snapshot_cqs_state(root: Path, watch_paths: list[str], is_git: bool) -> dict
         index = facade()._git_ro(root, ["rev-parse", "--git-path", "index"]).stdout.strip()
         state["git_index"] = path_fingerprint(root / index) if index else ("unresolved",)
     watched, state["truncated"] = watched_files(root, watch_paths)
-    # A capped repository inventory would leave files past the cap unhashed, so CQS fails closed on it too.
-    inventory, state["inventory_truncated"] = cqs_repo_files(root, is_git)
+    # A capped repository inventory would leave files past the cap unhashed, so read-only probes fail closed on it too.
+    inventory, state["inventory_truncated"] = read_only_probe_files(root, is_git)
     for rel in sorted({*inventory, *watched}):
         state["files"][rel] = path_fingerprint(root / rel)
     state["unreadable"] = sorted(rel for rel, fp in state["files"].items() if fp[0] == "error")
     return state
 
 
-def cqs_state_changes(before: dict[str, Any], after: dict[str, Any]) -> list[str]:
+def probe_state_changes(before: dict[str, Any], after: dict[str, Any]) -> list[str]:
     changes = [label for key, label in (("git_status", "git status"), ("git_index", "git index"))
                if before[key] != after[key]]
     a, b = before["files"], after["files"]
@@ -78,21 +78,21 @@ def cqs_state_changes(before: dict[str, Any], after: dict[str, Any]) -> list[str
     return changes
 
 
-def cqs_digest(res: dict[str, Any]) -> tuple[Any, ...]:
+def probe_digest(res: dict[str, Any]) -> tuple[Any, ...]:
     return res["exit_code"], res["stdout_sha256"], res["stderr_sha256"]
 
 
-def cqs_probe(root: Path, command: str, watch: list[str], is_git: bool, timeout: int) -> dict[str, Any]:
+def run_read_only_probe(root: Path, command: str, watch: list[str], is_git: bool, timeout: int) -> dict[str, Any]:
     """Run ``command`` twice between snapshots; a query must succeed, change nothing and answer identically."""
     env = minimal_subprocess_env({"PYTHONDONTWRITEBYTECODE": "1"})
-    s0 = snapshot_cqs_state(root, watch, is_git)
+    s0 = snapshot_probe_state(root, watch, is_git)
     r1 = facade()._run_command(command, root, timeout, env)
-    s1 = snapshot_cqs_state(root, watch, is_git)
+    s1 = snapshot_probe_state(root, watch, is_git)
     r2 = facade()._run_command(command, root, timeout, env)
-    s2 = snapshot_cqs_state(root, watch, is_git)
+    s2 = snapshot_probe_state(root, watch, is_git)
     reasons = [f"{label} {'timed out' if r['timed_out'] else 'exited ' + str(r['exit_code'])}"
                for label, r in (("run 1", r1), ("run 2", r2)) if not r["ok"]]
-    changes = {"run_1": cqs_state_changes(s0, s1), "run_2": cqs_state_changes(s0, s2)}
+    changes = {"run_1": probe_state_changes(s0, s1), "run_2": probe_state_changes(s0, s2)}
     for label, changed in changes.items():
         if changed:
             reasons.append(f"{label.replace('_', ' ')} changed {', '.join(changed[:5])}")
@@ -105,7 +105,7 @@ def cqs_probe(root: Path, command: str, watch: list[str], is_git: bool, timeout:
     if any(s["inventory_truncated"] for s in (s0, s1, s2)):
         reasons.append(f"repository inventory exceeded {MAX_SCAN_FILES} files or could not be listed; "
                        "unlisted files are unverifiable")
-    diverged = cqs_digest(r1) != cqs_digest(r2)
+    diverged = probe_digest(r1) != probe_digest(r2)
     if diverged:
         reasons.append("the two runs returned different exit codes or output")
     return {"command": command, "ok": not reasons, "reasons": reasons, "state_changes": changes,
@@ -113,12 +113,12 @@ def cqs_probe(root: Path, command: str, watch: list[str], is_git: bool, timeout:
 
 
 def read_only_commands(feature_map: list[Any]) -> list[str]:
-    """Every command `run_cqs_checks` would run for ``feature_map``."""
+    """Every command `run_read_only_probes` would run for ``feature_map``."""
     return [c for f in feature_map if isinstance(f, dict) and f.get("read_only") is True
             for c in str_list(f.get("commands"))]
 
 
-def run_cqs_checks(
+def run_read_only_probes(
     repo_path: str | Path, *, feature_map: Optional[list[Any]] = None, timeout: int = DEFAULT_HOOK_TIMEOUT,
     approval_key: Optional[str] = None, approval: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
@@ -128,7 +128,7 @@ def run_cqs_checks(
     (`HarnessApprovalError`, nothing run) unless the owner approved every command (see `run_harness_hooks`)."""
     root = Path(repo_path).expanduser()
     fmap = feature_map if feature_map is not None else str_feature_map(discover_harness(root)["manifest"])
-    enforce_harness_approval(root, approval=approval, approval_key=approval_key, cqs_commands=read_only_commands(fmap))
+    enforce_harness_approval(root, approval=approval, approval_key=approval_key, read_only_probe_commands=read_only_commands(fmap))
     is_git = is_git_repo_path(root)
     results: list[dict[str, Any]] = []
     errors: list[str] = []
@@ -137,10 +137,10 @@ def run_cqs_checks(
             continue
         watch = str_list(feat.get("watch_paths"))
         for command in str_list(feat.get("commands")):
-            res = {"feature": str(feat.get("id")), **cqs_probe(root, command, watch, is_git, timeout)}
+            res = {"feature": str(feat.get("id")), **run_read_only_probe(root, command, watch, is_git, timeout)}
             results.append(res)
             if not res["ok"]:
-                errors.append(f"CQS read-only feature {res['feature']!r} command `{command}` is not a pure query: "
+                errors.append(f"Read-only probe for feature {res['feature']!r} command `{command}` is not a pure query: "
                               + "; ".join(res["reasons"]))
     return {"ok": not errors, "ran": len(results), "passed": sum(1 for r in results if r["ok"]),
             "results": results, "errors": errors}

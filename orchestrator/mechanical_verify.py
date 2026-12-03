@@ -412,7 +412,7 @@ def mv_proven_line(receipt: Mapping[str, Any]) -> str:
     ci = mapping_or_empty(receipt.get("ci_gate")).get("status")
     formal = mapping_or_empty(receipt.get("formal_spec")).get("status")
     return (f"- Proven on this head: {passed}/{len(hooks)} required hooks passed (unit tests, lint, type checks and "
-            f"every other declared check), Doctor and CQS ok, formal specs `{formal}`, no gate loosening, remote CI "
+            f"every other declared check), Doctor and read-only probes ok, formal specs `{formal}`, no gate loosening, remote CI "
             f"pre-gate `{ci}`\n")
 
 
@@ -435,7 +435,7 @@ def mechanical_verify_sections(gate: Optional[Mapping[str, Any]]) -> tuple[str, 
               "proven on this head. Run a targeted command ONLY to reproduce a specific new bug or counterexample you "
               "found in the diff.\n")
     bb = (title + "### Mechanical Verification (Passed — Exploratory Checks Only)\n" + pin + proven
-          + "- Do NOT re-run Doctor, `.factonio/` hooks, unit tests, lint, type checks, formal specs or CQS already "
+          + "- Do NOT re-run Doctor, `.factonio/` hooks, unit tests, lint, type checks, formal specs or read-only probes already "
             "proven on this head. Execute ONLY Exploratory Checks: prose Holdouts, interactive, exploratory and UI scenarios. "
           + record)
     return diff, bb

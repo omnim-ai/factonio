@@ -412,7 +412,7 @@ class TestFormalVerificationFastPathHardening(unittest.TestCase):
             ({"ran": 1, "ok": True}, ["Mechanical Checks did not run cleanly"]),
             ({**_fv_fast_inputs()["mechanical_checks_result"], "scripts_ok": 1, "detail": None, "x": False, "repo_clean": 1},
              ["Mechanical Checks sub-check(s) failed: detail, repo_clean, scripts_ok, x"]),
-            ({"ran": True, "ok": True, "hooks_ok": True, "cqs_ok": 1}, ["Mechanical Checks sub-check(s) failed: cqs_ok, doctor_ok, formal_specs_in_sync, harness_valid"]),
+            ({"ran": True, "ok": True, "hooks_ok": True, "read_only_probes_ok": 1}, ["Mechanical Checks sub-check(s) failed: doctor_ok, formal_specs_in_sync, harness_valid, read_only_probes_ok"]),
         ]
         for mechanical_checks, reasons in cases:
             self.assertEqual(_fv_fast(mechanical_checks_result=mechanical_checks)["diff_escalation_reasons"], reasons, mechanical_checks)
@@ -2327,8 +2327,8 @@ class TestHarnessSchemaFeatureMapHardening(_HsBase):
         self.assertEqual(hs.feature_map_errors([{"id": "e", "paths": ["x"], "read_only": 1}]),
                          ["feature_map[0] (e) `read_only` must be a boolean; got 1"])
 
-    def test_cqs(self) -> None:
-        cq = hs.feature_cqs_errors
+    def test_read_only_probe(self) -> None:
+        cq = hs.feature_read_only_probe_errors
         need = "L `read_only: true` requires a non-empty `commands` list of non-empty strings"
         self.assertEqual(cq("L", {}), [])
         self.assertEqual(cq("L", {"read_only": False}), [])
@@ -2841,7 +2841,7 @@ if __name__ == "__main__":
 MV_SHA = "a" * 40
 MV_MECHANICAL_CHECKS: dict[str, Any] = {
     "status": "pass", "ran": True, "ok": True, "harness_valid": True, "doctor_ok": True, "hooks_ok": True,
-    "cqs_ok": True, "formal_specs_in_sync": True,
+    "read_only_probes_ok": True, "formal_specs_in_sync": True,
 }
 MV_FORMAL: dict[str, Any] = {"status": "pass", "in_sync": True, "checked": True, "hook_count": 1,
                               "stale_count": 0, "errors": []}
@@ -2991,7 +2991,7 @@ class TestMechanicalVerifyNormalizationHardening(unittest.TestCase):
         self.assertEqual(fv._norm_mechanical_checks(MV_MECHANICAL_CHECKS), {**MV_MECHANICAL_CHECKS, "failed_sub_checks": []})
         self.assertEqual(fv._norm_mechanical_checks(None),
                          {"status": "fail", **{k: False for k in fv.MECHANICAL_CHECKS_FLAGS}, "failed_sub_checks": []})
-        self.assertEqual(fv.MECHANICAL_CHECKS_FLAGS, ("ran", "ok", "harness_valid", "doctor_ok", "hooks_ok", "cqs_ok",
+        self.assertEqual(fv.MECHANICAL_CHECKS_FLAGS, ("ran", "ok", "harness_valid", "doctor_ok", "hooks_ok", "read_only_probes_ok",
                                                   "formal_specs_in_sync"))
         raw = {**MV_MECHANICAL_CHECKS, "status": "bogus", "custom_ok": 0, "hooks_ok": 1, "scripts_run": -2}
         out = fv._norm_mechanical_checks(raw)
@@ -3068,23 +3068,23 @@ class TestMechanicalVerifyReasonsHardening(unittest.TestCase):
         self.assertEqual(fv._mechanical_checks_flag_failures({}, False), set())
         self.assertEqual(fv._mechanical_checks_flag_failures({"ok": None, "ran": False}, False), set())
         self.assertEqual(fv._mechanical_checks_flag_failures({"ok": False}, False), {"ok"})
-        self.assertEqual(fv._mechanical_checks_flag_failures({"scripts_ok": 1, "repo_clean": None}, False),
-                         {"scripts_ok", "repo_clean"})
-        self.assertEqual(fv._mechanical_checks_flag_failures({"scripts_ok": False, "ok": False}, "yes"),
-                         {"scripts_ok", "ok"})
+        self.assertEqual(fv._mechanical_checks_flag_failures({"scripts_ok": 1, "repo_clean": None}, False), {"scripts_ok", "repo_clean"})
+        self.assertEqual(fv._mechanical_checks_flag_failures({"scripts_ok": False, "ok": False}, "yes"), {"scripts_ok", "ok"})
         self.assertEqual(fv._mechanical_checks_flag_failures({**MV_MECHANICAL_CHECKS, "x_ok": 0}, True), {"x_ok"})
         self.assertEqual(fv._mechanical_checks_flag_failures({**MV_MECHANICAL_CHECKS, "repo_clean": 0}, True), {"repo_clean"})
-        self.assertEqual(fv._mechanical_checks_flag_failures({"ok": True}, True),
-                         {"ran", "harness_valid", "doctor_ok", "hooks_ok", "cqs_ok", "formal_specs_in_sync"})
-        self.assertEqual(fv._mechanical_checks_receipt_reasons({"status": "fail", "ok": True}, None),
-                         ["local Mechanical Checks status is 'fail'", "harness_present must be a boolean"])
-        self.assertEqual(fv._mechanical_checks_receipt_reasons({**MV_MECHANICAL_CHECKS, "status": "skipped"}, True),
-                         ["local Mechanical Checks were skipped on a harnessed repository"])
+        self.assertEqual(fv._mechanical_checks_flag_failures({"ok": True}, True), {"ran", "harness_valid", "doctor_ok", "hooks_ok", "read_only_probes_ok", "formal_specs_in_sync"})
+        old = {k: v for k, v in MV_MECHANICAL_CHECKS.items() if k != "read_only_probes_ok"}  # historical trail.db `cqs_ok`
+        self.assertEqual([fv._probe_flag_ok(m) for m in ({"read_only_probes_ok": True}, {"cqs_ok": True}, {"read_only_probes_ok": False, "cqs_ok": True}, {"read_only_probes_ok": 1}, {"cqs_ok": 1}, {})], [True, True, False, False, False, False])
+        for over, harnessed, unharnessed in (({"cqs_ok": True}, set(), set()), ({}, {"read_only_probes_ok"}, set()), ({"cqs_ok": True, "read_only_probes_ok": False}, {"read_only_probes_ok"}, set()), ({"cqs_ok": False, "read_only_probes_ok": True}, {"cqs_ok"}, {"cqs_ok"})):
+            self.assertEqual([fv._mechanical_checks_flag_failures({**old, **over}, h) for h in (True, False)], [harnessed, unharnessed], over)
+        for bad in (False, None, 0, 1, "true"):
+            self.assertEqual([fv._mechanical_checks_flag_failures({**old, "cqs_ok": bad}, h) for h in (True, False)], [{"cqs_ok", "read_only_probes_ok"}, {"cqs_ok"}], bad)
+        self.assertEqual(fv._mechanical_checks_receipt_reasons({"status": "fail", "ok": True}, None), ["local Mechanical Checks status is 'fail'", "harness_present must be a boolean"])
+        self.assertEqual(fv._mechanical_checks_receipt_reasons({**MV_MECHANICAL_CHECKS, "status": "skipped"}, True), ["local Mechanical Checks were skipped on a harnessed repository"])
         self.assertEqual(fv._mechanical_checks_receipt_reasons({"status": "skipped", "ran": False, "ok": True}, False), [])
-        self.assertEqual(fv._mechanical_checks_receipt_reasons({"status": "skipped", "ok": True, "repo_clean": False}, False),
-                         ["local Mechanical Checks sub-check(s) failed: repo_clean"])
-        self.assertEqual(fv._mechanical_checks_receipt_reasons({**MV_MECHANICAL_CHECKS, "hooks_ok": False, "cqs_ok": None}, True),
-                         ["local Mechanical Checks sub-check(s) failed: cqs_ok, hooks_ok"])
+        self.assertEqual(fv._mechanical_checks_receipt_reasons({"status": "skipped", "ok": True, "repo_clean": False}, False), ["local Mechanical Checks sub-check(s) failed: repo_clean"])
+        self.assertEqual(fv._mechanical_checks_receipt_reasons({**MV_MECHANICAL_CHECKS, "hooks_ok": False, "read_only_probes_ok": None}, True),
+                         ["local Mechanical Checks sub-check(s) failed: hooks_ok, read_only_probes_ok"])
 
     def test_failed_sub_checks(self):
         self.assertEqual(fv._failed_sub_checks_reasons({}), [])
@@ -3390,7 +3390,7 @@ class TestMechanicalVerifyPublicHookNameHardening(unittest.TestCase):
 class TestMechanicalVerifyPublicDiagnosticsHardening(unittest.TestCase):
     """`harness.schema` temp-path scrubbing, excerpt-only barrier redaction and per-path mutation sanitizing."""
 
-    PREFIX = "setup_command exited with code 4; Mechanical Verification failed fast before Doctor, hooks and CQS"
+    PREFIX = "setup_command exited with code 4; Mechanical Verification failed fast before Doctor, hooks and read-only probes"
 
     def test_constants(self):
         self.assertEqual((hs.WORKTREE_PLACEHOLDER, hs.SCENARIO_DIR_PLACEHOLDER), ("[worktree]", "[scenario-dir]"))
@@ -3447,12 +3447,12 @@ class TestMechanicalVerifyPublicDiagnosticsHardening(unittest.TestCase):
         self.assertEqual(f(exit_code=4, timed_out=False, timeout=300, first_output_line="y" * 300),
                          f"{self.PREFIX} (first output line: {'y' * 200})")
         self.assertEqual(f(exit_code=None, timed_out=True, timeout=1.5),
-                         "setup_command timed out after 1.5s; Mechanical Verification failed fast before Doctor, hooks and CQS")
+                         "setup_command timed out after 1.5s; Mechanical Verification failed fast before Doctor, hooks and read-only probes")
         self.assertEqual(f(exit_code=9, timed_out=True, timeout=300, first_output_line="z"),
-                         "setup_command timed out after 300s; Mechanical Verification failed fast before Doctor, hooks and CQS "
+                         "setup_command timed out after 300s; Mechanical Verification failed fast before Doctor, hooks and read-only probes "
                          "(first output line: z)")
         self.assertEqual(f(exit_code=None, timed_out=False, timeout=300),
-                         "setup_command exited with code None; Mechanical Verification failed fast before Doctor, hooks and CQS")
+                         "setup_command exited with code None; Mechanical Verification failed fast before Doctor, hooks and read-only probes")
 
     def test_sanitize_mutation_paths(self):
         m = hs.sanitize_mutation_paths

@@ -622,7 +622,7 @@ POLICY = st.sampled_from(["auto", "always", "never"])
 RIGOR = st.sampled_from(["standard", "high"])
 TARGET_MODE = st.sampled_from(["pr", "local"])
 NON_TRUE = st.sampled_from([False, None, 1, 0, "true", "yes", [], {}])
-MECHANICAL_CHECKS_PASS = {"status": "pass", **{k: True for k in ("ran", "ok", "harness_valid", "doctor_ok", "hooks_ok", "cqs_ok",
+MECHANICAL_CHECKS_PASS = {"status": "pass", **{k: True for k in ("ran", "ok", "harness_valid", "doctor_ok", "hooks_ok", "read_only_probes_ok",
                                                          "formal_specs_in_sync")}}
 
 
@@ -1440,7 +1440,7 @@ class TestMechanicalVerifyPublicDiagnosticsProperties(unittest.TestCase):
         out = self.schema.format_setup_failure_error(exit_code=code, timed_out=timed_out, timeout=timeout,
                                                      first_output_line=line + "".join(paths), worktree_paths=paths)
         why = f"timed out after {timeout:g}s" if timed_out else f"exited with code {code}"
-        self.assertTrue(out.startswith(f"setup_command {why}; Mechanical Verification failed fast before Doctor, hooks and CQS"))
+        self.assertTrue(out.startswith(f"setup_command {why}; Mechanical Verification failed fast before Doctor, hooks and read-only probes"))
         self._assert_public(out)
         self.assertEqual(" (first output line: " in out, bool((line + "".join(paths)).strip()))
 

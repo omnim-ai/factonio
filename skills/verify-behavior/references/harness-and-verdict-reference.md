@@ -18,7 +18,7 @@ When the Card carries a `## Mechanical Verification Receipt` section naming a re
 | every `.factonio/` hook (`static_check`, `architecture`, `code_health`, `property_test`, `mutation`, `formal_spec`, `visual_diff`) | prose scenarios and acceptance criteria that need judgment |
 | unit tests, lint, type checks | interactive and exploratory flows from the user's point of view |
 | formal specs (model check, trace replay, `sync_commit` freshness) | UI/visual fidelity against approved `design/` previews |
-| CQS read-only checks and `gate_loosening` | anything the receipt does not list as proven |
+| Read-only probes and `gate_loosening` | anything the receipt does not list as proven |
 
 - The receipt proves Repository checks only; every prose Holdout still runs here. Cite the receipt id instead of re-running the checks it proved.
 - **Earned fast path:** when zero Holdouts exist and every prerequisite holds (`blackbox_mode: mechanical_only`), no Behavior Check Card is spawned at all, because the Harness already proved deterministic behavior. If you are reading this on a Card, Exploratory Checks are required.
@@ -70,8 +70,8 @@ Isolated Hermes home (only when verifying Hermes Agent or a Hermes plugin): on a
 When the Card has a `## Repo Verification Harness` section (or the checkout contains `.factonio/verify.md`), run its stages in order: `Launch -> Doctor -> Drive -> Evidence -> Cleanup`.
 
 - **Doctor:** a failing Doctor command means the environment is not ready: fix it or report `inconclusive`, never `pass`.
-- **Hooks:** run every declared hook (schema v2 kinds: `static_check`, `architecture`, `code_health`, `property_test`, `mutation`, `formal_spec`, `visual_diff`, `custom`) from the checkout, or `hermes factonio harness check . --run-doctor --run-hooks --run-cqs --json`. A failing required hook is a `reject`; a failing or unrunnable optional hook goes under `disclosed_limits`.
-- **Live Harness pass classification** (`harness check ... --run-cqs --json` plus `harness audit . --json`):
+- **Hooks:** run every declared hook (schema v2 kinds: `static_check`, `architecture`, `code_health`, `property_test`, `mutation`, `formal_spec`, `visual_diff`, `custom`) from the checkout, or `hermes factonio harness check . --run-doctor --run-hooks --run-read-only-probes --json`. A failing required hook is a `reject`; a failing or unrunnable optional hook goes under `disclosed_limits`.
+- **Live Harness pass classification** (`harness check ... --run-read-only-probes --json` plus `harness audit . --json`):
   - a required hook that runs and fails is a product failure (`reject`);
   - a gate that cannot run (Doctor failure, hook timeout, command not found) is a Harness gap: fix the environment or report `inconclusive`;
   - `gate_loosening` findings (required hooks removed or downgraded to optional, Doctor commands dropped) mean the PR weakened its own gates: report them as findings and never treat the loosened Harness as the bar to `pass`.
@@ -96,9 +96,9 @@ Each `formal_spec` declares `covers`, a full-SHA `sync_commit`, `bounds` and a `
 
 Never `pass` with these under `disclosed_limits`.
 
-### CQS (`read_only: true` features)
+### Read-Only Probes (`read_only: true` features)
 
-`--run-cqs` runs each read-only command twice. A git status, index or file mutation, a failure, or diverging output means a query has side effects: `verdict: "reject"`.
+`--run-read-only-probes` runs each read-only command twice. A git status, index or file mutation, a failure, or diverging output means a query has side effects: `verdict: "reject"`.
 
 ## Driving from the user's point of view (long form)
 

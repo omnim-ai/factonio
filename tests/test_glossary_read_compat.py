@@ -1120,7 +1120,7 @@ class TestMechanicalVerifyHistoricalReceipts(unittest.TestCase):
         from tests._mechanical_verify import MECHANICAL_CHECKS, SHA, _receipt
 
         kw = {"target_mode": "pr", "head_sha": SHA, "pr_number": 7, "base_branch": "main"}
-        failing = {**MECHANICAL_CHECKS, "cqs_ok": False, "scripts_ok": False, "status": "fail"}
+        failing = {**MECHANICAL_CHECKS, "read_only_probes_ok": False, "scripts_ok": False, "status": "fail"}
         for receipt in (_receipt(), _receipt(scenarios=[]), _receipt(mechanical_checks=failing),
                         _receipt(harness_present=False, mechanical_checks={"status": "skipped", "ran": False})):
             legacy = self._legacy(receipt)
@@ -1171,6 +1171,38 @@ class TestMechanicalVerifyHistoricalReceipts(unittest.TestCase):
         kw = {"target_mode": "pr", "head_sha": SHA, "pr_number": 7, "base_branch": "main"}
         self.assertFalse(mv.validate_mechanical_verify_receipt(tainted, **kw)[0])
 
+    def test_reuse_reevaluates_a_historical_cqs_ok_receipt_with_live_ci(self):
+        from factonio.orchestrator import mechanical_verify as mv
+        from tests._mechanical_verify import MECHANICAL_CHECKS, SHA, _receipt
+
+        t = {"tenant": "t1", "slug": "acme-sample", "full_repo": "acme/sample", "target_mode": "pr", "head_sha": SHA,
+             "pr": 7, "branch": None, "base_branch": "main", "unit": None, "ci_required": True, "local": False}
+        ci = {"policy": "always", "required": True, "status": "pass", "ok": True, "checks_passed": 3,
+              "checks_failed": 0, "checks_pending": 0, "reasons": []}
+        base = {k: v for k, v in MECHANICAL_CHECKS.items() if k != "read_only_probes_ok"}
+        cases = (({"cqs_ok": True}, True), ({"cqs_ok": False}, False), ({"cqs_ok": 1}, False),
+                 ({"cqs_ok": "true"}, False), ({"cqs_ok": None}, False),
+                 ({"read_only_probes_ok": True, "cqs_ok": False}, False))
+        for flags, passes in cases:
+            row = {**_receipt(), "unit": None}
+            row["mechanical_checks"] = {**base, **flags}
+            for stored in (row, self._legacy(row)):
+                with mock.patch.object(mv, "find_mechanical_verify_receipt", return_value={"id": "d_1", "evidence": stored}):
+                    got = mv.mv_reuse(t, ci)
+                if not passes:
+                    self.assertTrue(got is None or got[1]["status"] == "fail", flags)
+                    continue
+                self.assertIsNotNone(got, flags)
+                decision_id, receipt, fresh = got or ("missing", {}, False)
+                self.assertEqual((decision_id, fresh, receipt["status"]), ("", True, "pass"), flags)
+                self.assertIs(receipt["mechanical_checks"]["read_only_probes_ok"], True)
+                self.assertNotIn("cqs_ok", receipt["mechanical_checks"])
+        for flags, passes in cases:
+            got = mv.mv_receipt(t, ci, {"harness_present": True, "mechanical_checks": {**base, **flags}})
+            self.assertEqual(got["status"] == "pass", passes, flags)
+            self.assertEqual(got["mechanical_checks"]["read_only_probes_ok"], "read_only_probes_ok" in flags or passes)
+            self.assertNotIn("cqs_ok", got["mechanical_checks"])
+
     def test_legacy_live_snapshot_check_groups_normalize_identically(self):
         from factonio.trail.live_progress import new_live_snapshot, normalize_live_snapshot, set_check_group
 
@@ -1197,6 +1229,35 @@ class TestMechanicalVerifyHistoricalReceipts(unittest.TestCase):
             with mock.patch.object(verification, "query_decisions_safe", return_value=[row]):
                 self.assertEqual(verification._mechanical_only_status(
                     standard, branch="f", base_branch="main", sha="a" * 40, tenant="t", trail_db=None), want, extra)
+
+
+class TestReadOnlyProbesCleanRename(unittest.TestCase):
+    """`CQS` -> Read-Only Probes is a clean breaking rename: no module shim, parameter, CLI flag or tool field."""
+
+    def test_retired_cqs_surfaces_are_gone(self):
+        from factonio import agent_tools, harness
+        from factonio.harness import check_harness
+        from tests._harness_fixtures import harness_cli
+
+        self.assertIsNone(importlib.util.find_spec("factonio.harness.cqs"))
+        self.assertFalse(hasattr(harness, "run_cqs_checks"))
+        self.assertIn("run_read_only_probes", harness.__all__)
+        with self.assertRaises(TypeError):
+            check_harness(".", run_cqs=True)  # type: ignore[call-arg]  # the retired keyword must be rejected
+        with isolated_hermes_home():
+            code, _, err = harness_cli()("harness", "check", ".", "--run-cqs")
+        self.assertEqual(code, 2)
+        self.assertIn("--run-cqs", err)
+        props = {s.name: s for s in agent_tools.TOOL_SPECS}["factonio_bootstrap_verify"].parameters["properties"]
+        self.assertIn("run_read_only_probes", props)
+        self.assertNotIn("run_cqs", props)
+        with isolated_hermes_home(), mock.patch.object(agent_tools, "check_harness") as check:
+            tools = _tools()
+            for value in (True, False, None):
+                got = _call(tools, "factonio_bootstrap_verify", {"action": "check", "repo": ".", "run_cqs": value})
+                self.assertEqual(got, {"ok": False, "error": "run_cqs was renamed to run_read_only_probes; "
+                                                             "pass run_read_only_probes instead"})
+            check.assert_not_called()
 
 
 if __name__ == "__main__":

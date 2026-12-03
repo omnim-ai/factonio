@@ -746,22 +746,39 @@ def _mechanical_checks(ev: Mapping[str, Any]) -> Any:
     return canonical_or_legacy(ev, "mechanical_checks", "local_layer_a")
 
 
+def _historical_cqs_failed(local: Mapping[str, Any]) -> bool:
+    """A historical ``cqs_ok`` that is present but not exactly ``True`` (the receipt validator rejects it)."""
+    return "cqs_ok" in local and local["cqs_ok"] is not True
+
+
+def _mechanical_checks_status(local: Mapping[str, Any]) -> Optional[str]:
+    """The block's status, failed closed when it carries a non-empty or malformed ``failed_sub_checks`` or a
+    historical ``cqs_ok`` other than exactly ``True`` (as the receipt validator rejects both) even beside a
+    contradictory ``pass``."""
+    if local.get("failed_sub_checks", []) != [] or _historical_cqs_failed(local):
+        return "fail"
+    return _status_of(local)
+
+
 # Failing non-hook Mechanical Checks sub-checks → fixed public tokens (never raw keys); order is the canonical display order.
+# ``cqs_ok`` / ``cqs`` are historical `trail.db` names of the read-only probes flag, read only.
 _MECHANICAL_CHECKS_HARNESS_FLAGS: tuple[tuple[str, str], ...] = (
-    ("harness_valid", "harness_valid"), ("doctor_ok", "doctor"), ("cqs_ok", "cqs"),
-    ("formal_specs_in_sync", "formal_specs_in_sync"),
+    ("harness_valid", "harness_valid"), ("doctor_ok", "doctor"), ("read_only_probes_ok", "read_only_probes"),
+    ("cqs_ok", "read_only_probes"), ("formal_specs_in_sync", "formal_specs_in_sync"),
 )
 _MECHANICAL_CHECKS_COMMON_FLAGS: tuple[tuple[str, str], ...] = (("scripts_ok", "scripts"), ("repo_clean", "repo_clean"))
 _MECHANICAL_CHECKS_TOKEN_ORDER: tuple[str, ...] = (
-    "harness_valid", "doctor", "cqs", "formal_specs_in_sync", "scripts", "repo_clean", "not_run", "other",
+    "harness_valid", "doctor", "read_only_probes", "formal_specs_in_sync", "scripts", "repo_clean", "not_run", "other",
 )
 _MECHANICAL_CHECKS_HARNESS_TOKENS = frozenset(token for _, token in _MECHANICAL_CHECKS_HARNESS_FLAGS)
 _MECHANICAL_CHECKS_TOKEN_MAP: dict[str, str] = {
     **{flag: token for flag, token in (*_MECHANICAL_CHECKS_HARNESS_FLAGS, *_MECHANICAL_CHECKS_COMMON_FLAGS)},
     **{token: token for _, token in (*_MECHANICAL_CHECKS_HARNESS_FLAGS, *_MECHANICAL_CHECKS_COMMON_FLAGS)},
+    "cqs": "read_only_probes",
 }
 _MECHANICAL_CHECKS_KNOWN_BOOL_KEYS = frozenset({
-    "ran", "ok", "hooks_ok", "harness_valid", "doctor_ok", "cqs_ok", "formal_specs_in_sync", "scripts_ok", "repo_clean",
+    "ran", "ok", "hooks_ok", "harness_valid", "doctor_ok", "read_only_probes_ok", "cqs_ok", "formal_specs_in_sync",
+    "scripts_ok", "repo_clean",
 })
 
 
@@ -784,7 +801,7 @@ def _mechanical_checks_failed(ev: Mapping[str, Any]) -> list[str]:
 
     Unknown or malformed sub-checks fail closed to ``"other"``; raw keys never reach the public summary."""
     local = _as_mapping(_mechanical_checks(ev))
-    if _status_of(local) != "fail":
+    if _mechanical_checks_status(local) != "fail":
         return []
     failed = set(mechanical_check_failed_flags(local))
     if "ran" in failed:
@@ -793,7 +810,7 @@ def _mechanical_checks_failed(ev: Mapping[str, Any]) -> list[str]:
     pairs = (*_MECHANICAL_CHECKS_HARNESS_FLAGS, *_MECHANICAL_CHECKS_COMMON_FLAGS) if harness_present else _MECHANICAL_CHECKS_COMMON_FLAGS
     found = {token for flag, token in pairs if flag in failed}
     found.update(_failed_sub_check_tokens(local, harness_present))
-    if failed - _MECHANICAL_CHECKS_KNOWN_BOOL_KEYS:
+    if failed - _MECHANICAL_CHECKS_KNOWN_BOOL_KEYS or (not harness_present and _historical_cqs_failed(local)):
         found.add("other")
     return [token for token in _MECHANICAL_CHECKS_TOKEN_ORDER if token in found]
 
@@ -888,7 +905,7 @@ def _consistent_status(status: Any, mechanical_checks: Optional[str], harness_pr
 
 
 def _gate_summary(row: sqlite3.Row, ev: Mapping[str, Any]) -> dict[str, Any]:
-    mechanical_checks = _status_of(_mechanical_checks(ev))
+    mechanical_checks = _mechanical_checks_status(_as_mapping(_mechanical_checks(ev)))
     status = _consistent_status(ev["status"], mechanical_checks, ev.get("harness_present"))
     raw_ci = ev.get("ci_gate")
     ci: Mapping[str, Any] = raw_ci if isinstance(raw_ci, Mapping) else {}

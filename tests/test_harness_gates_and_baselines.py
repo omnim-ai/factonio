@@ -1,6 +1,6 @@
 """Harness gates and baselines.
 
-Gate loosening, schema v1 -> v2 migration, fail-closed `formal_spec` drift and commit checks, CQS, `prove-red` /
+Gate loosening, schema v1 -> v2 migration, fail-closed `formal_spec` drift and commit checks, read-only probes, `prove-red` /
 `mutation_proof` / `prove`, `visual_diff` byte-identical commands with declarative `max_diff`, and frozen baselines
 (blob hashes, regular files only, symlink safety). The harness core lives in `tests/test_verify_harness.py`.
 """
@@ -71,13 +71,13 @@ class TestSchemaV1FailsClosed(unittest.TestCase):
             _v1_harness(repo)
             info = harness.discover_harness(repo)
             self.assertIn("schema_version 1 is deprecated", info["schema_error"])
-            chk = harness.check_harness(str(repo), run_doctor=True, run_hooks=True, run_cqs=True)
+            chk = harness.check_harness(str(repo), run_doctor=True, run_hooks=True, run_read_only_probes=True)
             self.assertEqual((chk["valid"], chk["ok"]), (False, False))
             self.assertTrue(any("schema_version 1 is deprecated" in e and "schema_version: 2" in e for e in chk["errors"]))
             self.assertTrue(any("'invariant' is deprecated in schema v2" in e for e in chk["errors"]))
             self.assertIsNone(chk["doctor"])
             self.assertIsNone(chk["hook_results"])
-            self.assertIn("Skipped Doctor commands, hooks and CQS checks: harness.json is malformed", chk["warnings"])
+            self.assertIn("Skipped Doctor commands, hooks and read-only probes: harness.json is malformed", chk["warnings"])
             self.assertEqual(harness.classify_harness_drift(None, chk)["classification"], "harness_gap")
             audit = harness.audit_harness(str(repo))
             self.assertEqual((audit["drifted"], audit["drift_classification"]["classification"]), (True, "harness_gap"))
@@ -258,7 +258,7 @@ class TestPrGateFormalSpecGate(unittest.TestCase):
             self.assertIsNone(gate(stale, state="MERGED")["formal_spec_gate"])
 
 
-class TestCqsChecks(unittest.TestCase):
+class TestReadOnlyProbes(unittest.TestCase):
     """`read_only: true` feature commands must be pure, repeatable queries."""
 
     def _repo(self, home: Path, commands: list[str], **extra: Any) -> Path:
@@ -275,7 +275,7 @@ class TestCqsChecks(unittest.TestCase):
         return repo
 
     def test_pure_queries_pass_and_violations_fail_closed(self):
-        from factonio.harness import check_harness, run_cqs_checks
+        from factonio.harness import check_harness, run_read_only_probes
 
         cases = (
             ("pure", ["git log -1 --format=%H", "cat svc/cli.py"], {}, None),
@@ -291,38 +291,38 @@ class TestCqsChecks(unittest.TestCase):
         for label, commands, extra, reason in cases:
             with self.subTest(label=label), isolated_hermes_home() as home:
                 repo = self._repo(home, commands, **extra)
-                res = run_cqs_checks(repo)
+                res = run_read_only_probes(repo)
                 self.assertEqual(res["ran"], len(commands))
                 if reason is None:
                     self.assertTrue(res["ok"], res["errors"])
                     continue
                 self.assertFalse(res["ok"])
                 self.assertTrue(any(reason in e for e in res["errors"]), res["errors"])
-                chk = check_harness(str(repo), run_cqs=True)
-                self.assertEqual((chk["valid"], chk["cqs_results"]["ok"]), (False, False))
+                chk = check_harness(str(repo), run_read_only_probes=True)
+                self.assertEqual((chk["valid"], chk["read_only_probes_results"]["ok"]), (False, False))
         with isolated_hermes_home() as home:
             repo = self._repo(home, ["git --no-optional-locks status --porcelain"])
-            chk = check_harness(str(repo), run_cqs=True)
+            chk = check_harness(str(repo), run_read_only_probes=True)
             self.assertTrue(chk["valid"], chk["errors"])
-            self.assertEqual(chk["cqs_results"]["passed"], 1)
-            self.assertIsNone(check_harness(str(repo))["cqs_results"])
-            code, out, _ = _cli("harness", "check", str(repo), "--run-cqs")
+            self.assertEqual(chk["read_only_probes_results"]["passed"], 1)
+            self.assertIsNone(check_harness(str(repo))["read_only_probes_results"])
+            code, out, _ = _cli("harness", "check", str(repo), "--run-read-only-probes")
             self.assertEqual(code, 0, out)
-            self.assertIn("CQS: [OK  ] queries: git --no-optional-locks status --porcelain", out)
+            self.assertIn("Read-Only Probe: [OK  ] queries: git --no-optional-locks status --porcelain", out)
 
     def test_cli_and_tool_fail_on_mutation(self):
         from factonio.agent_tools import register_tools
 
         with isolated_hermes_home() as home:
             repo = self._repo(home, ["touch stray.txt"])
-            code, out, _ = _cli("harness", "check", str(repo), "--run-cqs", "--json")
+            code, out, _ = _cli("harness", "check", str(repo), "--run-read-only-probes", "--json")
             self.assertEqual(code, 1)
-            self.assertFalse(json.loads(out)["cqs_results"]["ok"])
+            self.assertFalse(json.loads(out)["read_only_probes_results"]["ok"])
             (repo / "stray.txt").unlink()
             ctx = _FakeCtx()
             register_tools(ctx)
             res = json.loads(ctx.tools["factonio_bootstrap_verify"]["handler"](
-                {"action": "check", "repo": str(repo), "run_cqs": True}))
+                {"action": "check", "repo": str(repo), "run_read_only_probes": True}))
             self.assertFalse(res["valid"])
 
     def test_feature_map_read_only_validation(self):
@@ -453,14 +453,14 @@ class TestMutationProof(unittest.TestCase):
 
 
 class TestFixRound1Regressions(unittest.TestCase):
-    """Panel vp_1a0a04d332: raw-byte CQS digests, post-run scan truncation, post-execution formal_spec staleness,
+    """Panel vp_1a0a04d332: raw-byte read-only probe digests, post-run scan truncation, post-execution formal_spec staleness,
     verify.md deprecated hooks on regeneration, and prove-red `.git` overlay / prune ordering."""
 
-    def _cqs_repo(self, home: Path, commands: list[str], **extra: Any) -> Path:
-        return TestCqsChecks()._repo(home, commands, **extra)
+    def _probe_repo(self, home: Path, commands: list[str], **extra: Any) -> Path:
+        return TestReadOnlyProbes()._repo(home, commands, **extra)
 
-    def test_cqs_hashes_raw_bytes(self):
-        from factonio.harness import run_cqs_checks
+    def test_read_only_probe_hashes_raw_bytes(self):
+        from factonio.harness import run_read_only_probes
 
         for label, first, second in (
             ("crlf vs lf stdout", r"x\r\n", r"x\n"),
@@ -468,26 +468,26 @@ class TestFixRound1Regressions(unittest.TestCase):
             ("invalid utf-8 stderr", r"\377", r"\376"),
         ):
             with self.subTest(label=label), isolated_hermes_home() as home:
-                flag = home / "cqs-flag"
+                flag = home / "probe-flag"
                 redirect = " >&2" if "stderr" in label else ""
                 cmd = (f"if [ -e '{flag}' ]; then printf '{second}'{redirect}; "
                        f"else : > '{flag}'; printf '{first}'{redirect}; fi")
-                res = run_cqs_checks(self._cqs_repo(home, [cmd]))
+                res = run_read_only_probes(self._probe_repo(home, [cmd]))
                 self.assertFalse(res["ok"])
                 self.assertTrue(res["results"][0]["output_diverged"])
                 runs = res["results"][0]["runs"]
                 self.assertNotEqual(runs[0]["stdout_sha256"] + runs[0]["stderr_sha256"],
                                     runs[1]["stdout_sha256"] + runs[1]["stderr_sha256"])
 
-    def test_cqs_fails_closed_on_post_run_scan_truncation(self):
+    def test_read_only_probe_fails_closed_on_post_run_scan_truncation(self):
         from factonio import harness
 
         with isolated_hermes_home() as home:
-            repo = self._cqs_repo(home, ["mkdir -p build && for i in $(seq 1 40); do : > build/f$i; done"],
+            repo = self._probe_repo(home, ["mkdir -p build && for i in $(seq 1 40); do : > build/f$i; done"],
                                   watch_paths=["**/*.lock"])
             with mock.patch.object(harness, "_MAX_LIVE_SCAN", 20):
-                self.assertFalse(harness._snapshot_cqs_state(repo, ["**/*.lock"], True)["truncated"])
-                res = harness.run_cqs_checks(repo)
+                self.assertFalse(harness._snapshot_probe_state(repo, ["**/*.lock"], True)["truncated"])
+                res = harness.run_read_only_probes(repo)
             self.assertFalse(res["ok"])
             self.assertTrue(any("watch_paths scan exceeded 20 entries" in e for e in res["errors"]), res["errors"])
 
@@ -571,27 +571,27 @@ class TestFixRound1Regressions(unittest.TestCase):
 
 
 class TestFixRound2Regressions(unittest.TestCase):
-    """Panel vp_6a811fdb2f: CQS inventory truncation, full `.factonio/` rollback on failed `init --prove`, and
+    """Panel vp_6a811fdb2f: read-only probe inventory truncation, full `.factonio/` rollback on failed `init --prove`, and
     `formal_spec` freshness of covered files hidden by `assume-unchanged` / `skip-worktree`."""
 
-    def test_cqs_fails_closed_when_repo_inventory_is_truncated(self):
+    def test_read_only_probe_fails_closed_when_repo_inventory_is_truncated(self):
         from factonio import harness
 
         with isolated_hermes_home() as home:
-            repo = TestCqsChecks()._repo(home, ["printf q > z-target.txt"])
+            repo = TestReadOnlyProbes()._repo(home, ["printf q > z-target.txt"])
             for i in range(4005):
                 (repo / f"a{i:04d}.txt").write_bytes(b"")
             _write(repo, "z-target.txt", "orig\n")
             _commit_all(repo, "many files")
             (repo / "z-target.txt").write_text("dirty\n", encoding="utf-8")
-            snap = harness._snapshot_cqs_state(repo, [], True)
+            snap = harness._snapshot_probe_state(repo, [], True)
             self.assertTrue(snap["inventory_truncated"])
             self.assertNotIn("z-target.txt", snap["files"])
-            res = harness.run_cqs_checks(repo)
+            res = harness.run_read_only_probes(repo)
             self.assertFalse(res["ok"])
             self.assertEqual(res["results"][0]["state_changes"], {"run_1": [], "run_2": []})
             self.assertTrue(any("repository inventory exceeded 4000 files" in e for e in res["errors"]), res["errors"])
-            chk = harness.check_harness(str(repo), run_cqs=True)
+            chk = harness.check_harness(str(repo), run_read_only_probes=True)
             self.assertFalse(chk["valid"])
 
     def _tree(self, top: Path) -> dict[str, Any]:
@@ -688,11 +688,11 @@ class TestFixRound2Regressions(unittest.TestCase):
 
 
 class TestFixRound3Regressions(unittest.TestCase):
-    """Panel vp_5415ffc78b: dedicated CQS inventory, root/permission-safe `.factonio/` rollback, and fail-closed
+    """Panel vp_5415ffc78b: dedicated read-only probe inventory, root/permission-safe `.factonio/` rollback, and fail-closed
     hidden covered-file probes."""
 
-    def test_cqs_catches_mutations_to_skip_dir_hidden_and_dangling_tracked_paths(self):
-        from factonio.harness import run_cqs_checks
+    def test_read_only_probe_catches_mutations_to_skip_dir_hidden_and_dangling_tracked_paths(self):
+        from factonio.harness import run_read_only_probes
 
         cases = (
             ("dirty build file", "build/config.txt", "printf q > build/config.txt"),
@@ -702,7 +702,7 @@ class TestFixRound3Regressions(unittest.TestCase):
         )
         for label, rel, command in cases:
             with self.subTest(case=label), isolated_hermes_home() as home:
-                repo = TestCqsChecks()._repo(home, [command])
+                repo = TestReadOnlyProbes()._repo(home, [command])
                 if rel == "api/dangling":
                     os.symlink("missing-1", repo / rel)
                 else:
@@ -716,11 +716,11 @@ class TestFixRound3Regressions(unittest.TestCase):
                     os.symlink("missing-2", repo / rel)
                 else:
                     (repo / rel).write_text("dirty\n", encoding="utf-8")
-                res = run_cqs_checks(repo)
+                res = run_read_only_probes(repo)
                 self.assertFalse(res["ok"], res["results"])
                 self.assertIn(rel, res["results"][0]["state_changes"]["run_1"])
 
-    def test_cqs_non_git_inventory_keeps_skip_dirs_and_dangling_symlinks(self):
+    def test_read_only_probe_non_git_inventory_keeps_skip_dirs_and_dangling_symlinks(self):
         from factonio import harness
 
         with isolated_hermes_home() as home:
@@ -728,7 +728,7 @@ class TestFixRound3Regressions(unittest.TestCase):
             (root / "vendor").mkdir(parents=True)
             (root / "vendor" / "pkg.py").write_text("x\n", encoding="utf-8")
             os.symlink("missing", root / "dangling")
-            files, truncated = harness._cqs_repo_files(root, False)
+            files, truncated = harness._read_only_probe_files(root, False)
             self.assertEqual((files, truncated), (["dangling", "vendor", "vendor/pkg.py"], False))
 
     def _proof_repo(self, home: Path) -> tuple[Path, dict[str, Any]]:
@@ -918,16 +918,16 @@ class TestFixRound4Regressions(unittest.TestCase):
 
 
 class TestFixRound5Regressions(unittest.TestCase):
-    """Panel vp_e05a56bd8b: CQS fingerprints include permission bits, and required `formal_spec` freshness sees
+    """Panel vp_e05a56bd8b: Read-only probe fingerprints include permission bits, and required `formal_spec` freshness sees
     exec-bit flips even under `core.filemode=false`."""
 
-    def test_cqs_chmod_of_hidden_or_ignored_executable_fails_closed(self):
-        from factonio.harness import run_cqs_checks
+    def test_read_only_probe_chmod_of_hidden_or_ignored_executable_fails_closed(self):
+        from factonio.harness import run_read_only_probes
 
         for label in ("ignored watched", "assume-unchanged tracked"):
             with self.subTest(case=label), isolated_hermes_home() as home:
                 extra = {"watch_paths": ["watched.sh"]} if label.startswith("ignored") else {}
-                repo = TestCqsChecks()._repo(home, ["chmod 644 watched.sh"], **extra)
+                repo = TestReadOnlyProbes()._repo(home, ["chmod 644 watched.sh"], **extra)
                 _write(repo, "watched.sh", "#!/bin/sh\n")
                 os.chmod(repo / "watched.sh", 0o755)
                 if label.startswith("ignored"):
@@ -937,19 +937,19 @@ class TestFixRound5Regressions(unittest.TestCase):
                     _commit_all(repo, "tracked executable")
                     _git(repo, "update-index", "--assume-unchanged", "watched.sh")
                 self.assertEqual(_git(repo, "status", "--porcelain"), "")
-                res = run_cqs_checks(repo)
+                res = run_read_only_probes(repo)
                 self.assertFalse(res["ok"], res["results"])
                 self.assertIn("watched.sh", res["results"][0]["state_changes"]["run_1"])
                 self.assertEqual(os.lstat(repo / "watched.sh").st_mode & 0o777, 0o644)
 
-    def test_cqs_chmod_of_watched_directory_fails_closed(self):
-        from factonio.harness import run_cqs_checks
+    def test_read_only_probe_chmod_of_watched_directory_fails_closed(self):
+        from factonio.harness import run_read_only_probes
 
         with isolated_hermes_home() as home:
-            repo = TestCqsChecks()._repo(home, ["chmod 700 build"], watch_paths=["build"])
+            repo = TestReadOnlyProbes()._repo(home, ["chmod 700 build"], watch_paths=["build"])
             (repo / "build").mkdir()
             os.chmod(repo / "build", 0o755)
-            res = run_cqs_checks(repo)
+            res = run_read_only_probes(repo)
             self.assertFalse(res["ok"], res["results"])
             self.assertIn("build", res["results"][0]["state_changes"]["run_1"])
 
@@ -983,18 +983,18 @@ class TestFixRound5Regressions(unittest.TestCase):
 
 
 class TestFixRound6Regressions(unittest.TestCase):
-    """Panel vp_4ae44850db: unreadable CQS subtrees fail closed, hidden exec-bit freshness uses Git's owner-execute
+    """Panel vp_4ae44850db: unreadable read-only probe subtrees fail closed, hidden exec-bit freshness uses Git's owner-execute
     bit, failed `git diff` / `git status` probes fail closed, and padded deprecated hook kinds refuse regeneration."""
 
     def _locked_build_repo(self, home: Path, command: str) -> Path:
-        repo = TestCqsChecks()._repo(home, [command], watch_paths=["build/**"])
+        repo = TestReadOnlyProbes()._repo(home, [command], watch_paths=["build/**"])
         build = repo / "build"
         build.mkdir()
         (build / "data").write_text("orig\n", encoding="utf-8")
         return repo
 
-    def test_cqs_unreadable_watched_subtree_fails_closed(self):
-        from factonio.harness import run_cqs_checks
+    def test_read_only_probe_unreadable_watched_subtree_fails_closed(self):
+        from factonio.harness import run_read_only_probes
 
         if os.geteuid() == 0:
             self.skipTest("root bypasses directory permissions")
@@ -1009,9 +1009,9 @@ class TestFixRound6Regressions(unittest.TestCase):
                 try:
                     if locked:
                         os.chmod(build, 0)
-                    res = run_cqs_checks(repo)
+                    res = run_read_only_probes(repo)
                     self.assertIs(res["ok"], ok, res["errors"])
-                    code, out, _ = _cli("harness", "check", str(repo), "--run-cqs", "--json")
+                    code, out, _ = _cli("harness", "check", str(repo), "--run-read-only-probes", "--json")
                     self.assertEqual(code, 0 if ok else 1, out)
                     if locked:
                         self.assertTrue(any("unreadable directory" in e for e in res["errors"]), res["errors"])
@@ -1020,7 +1020,7 @@ class TestFixRound6Regressions(unittest.TestCase):
                 finally:
                     os.chmod(build, 0o700)
 
-    def test_cqs_non_git_inventory_flags_unreadable_directory(self):
+    def test_read_only_probe_non_git_inventory_flags_unreadable_directory(self):
         from factonio import harness
 
         if os.geteuid() == 0:
@@ -1029,26 +1029,26 @@ class TestFixRound6Regressions(unittest.TestCase):
             root = home / "plain"
             (root / "locked").mkdir(parents=True)
             (root / "locked" / "f.txt").write_text("x\n", encoding="utf-8")
-            self.assertEqual(harness._cqs_repo_files(root, False)[1], False)
+            self.assertEqual(harness._read_only_probe_files(root, False)[1], False)
             os.chmod(root / "locked", 0)
             try:
-                self.assertEqual(harness._cqs_repo_files(root, False)[1], True)
+                self.assertEqual(harness._read_only_probe_files(root, False)[1], True)
             finally:
                 os.chmod(root / "locked", 0o700)
 
-    def test_cqs_unreadable_file_fails_closed(self):
-        from factonio.harness import run_cqs_checks
+    def test_read_only_probe_unreadable_file_fails_closed(self):
+        from factonio.harness import run_read_only_probes
 
         if os.geteuid() == 0:
             self.skipTest("root bypasses file permissions")
         with isolated_hermes_home() as home:
-            repo = TestCqsChecks()._repo(home, ["true"], watch_paths=["build/**"])
+            repo = TestReadOnlyProbes()._repo(home, ["true"], watch_paths=["build/**"])
             (repo / "build").mkdir()
             secret = repo / "build" / "secret"
             secret.write_text("x\n", encoding="utf-8")
             os.chmod(secret, 0)
             try:
-                res = run_cqs_checks(repo)
+                res = run_read_only_probes(repo)
             finally:
                 os.chmod(secret, 0o600)
             self.assertFalse(res["ok"])
