@@ -106,10 +106,11 @@ const LANE_MARK: Readonly<Record<string, readonly [string, StageTone]>> = { pass
 const strOrNull = (v: unknown) => (typeof v === 'string' ? v : null)
 
 function timedMark(vendor: string, [mark, tone]: readonly [string, StageTone], seconds: number | null, status: unknown, startedAt: unknown): LaneMark {
-  return { vendor, mark, tone, duration: seconds === null ? null : fmtDur(seconds), durationSeconds: seconds, status: strOrNull(status), startedAt: positiveTs(startedAt) }
+  return { vendor, mark, tone, duration: seconds === null ? null : fmtDur(seconds), durationSeconds: seconds, status: barrierStr(status), startedAt: positiveTs(startedAt) }
 }
 
-const laneSeconds = (l: unknown) => durationOrNull(fieldOf(l, 'durationSeconds')) ?? startedDurationSeconds(fieldOf(l, 'status'), fieldOf(l, 'activeDurationSeconds'), fieldOf(l, 'elapsedSeconds'))
+// A present `durationSeconds` (even a normalized null) is authoritative; only legacy lanes omitting it fall back.
+const laneSeconds = (l: unknown) => (l !== null && typeof l === 'object' && Object.hasOwn(l, 'durationSeconds') ? durationOrNull(fieldOf(l, 'durationSeconds')) : startedDurationSeconds(fieldOf(l, 'status'), fieldOf(l, 'activeDurationSeconds'), fieldOf(l, 'elapsedSeconds')))
 
 // A lane counts as decided only once its card is done; anything else is still running (`…`).
 // A blank or barrier-tainted vendor reads `unknown`.

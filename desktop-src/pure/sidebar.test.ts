@@ -156,13 +156,22 @@ describe('laneMarks', () => {
     ])
     expect(laneMarks(null, 'verify-diff')).toEqual([])
   })
-  test('per-lane timers: durationSeconds, else active ?? elapsed; unstarted lanes and invalid values omit it', () => {
+  test('a blank or barrier-tainted lane status fails closed to null; valid statuses stay', () => {
+    const st = (status: unknown) => laneMarks([lane({ status })], 'verify-diff')[0]?.status
+    expect(['running', 'done', 'ready'].map(st)).toEqual(['running', 'done', 'ready'])
+    expect(['holdout/x', 'HOLDOUT', '', '  ', 7, null].map(st)).toEqual([null, null, null, null, null, null])
+  })
+  test('per-lane timers: a present durationSeconds (even null) wins; legacy lanes omitting it use active ?? elapsed', () => {
     const t = (o: Record<string, unknown>) => {
       const [m] = laneMarks([lane(o)], 'verify-code')
       return [m?.duration, m?.durationSeconds, m?.startedAt]
     }
     expect(t({ durationSeconds: 384, activeDurationSeconds: 9, startedAt: 1700 })).toEqual(['6m 24s', 384, 1700])
-    expect(t({ durationSeconds: null, activeDurationSeconds: 252, elapsedSeconds: 900 })).toEqual(['4m 12s', 252, null])
+    expect(t({ durationSeconds: null, activeDurationSeconds: 252, elapsedSeconds: 900 })).toEqual([null, null, null])
+    expect(t({ durationSeconds: null, activeDurationSeconds: null, elapsedSeconds: 90 })).toEqual([null, null, null])
+    expect(t({ durationSeconds: undefined, elapsedSeconds: 90 })).toEqual([null, null, null])
+    expect(t({ activeDurationSeconds: 252, elapsedSeconds: 900 })).toEqual(['4m 12s', 252, null])
+    expect(t({ activeDurationSeconds: null, elapsedSeconds: 90 })).toEqual(['1m 30s', 90, null])
     expect(t({ elapsedSeconds: 0 })).toEqual(['0s', 0, null])
     expect(t({ status: 'ready', elapsedSeconds: 60 })).toEqual([null, null, null])
     expect(t({ status: 'todo', elapsedSeconds: 60 })).toEqual([null, null, null])

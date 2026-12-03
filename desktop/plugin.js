@@ -10503,9 +10503,9 @@ var retryChip = (r) => `↻ ${r.n}${r.max ? `/${r.max}` : ""}`;
 var LANE_MARK = { pass: ["✓", "ok"], reject: ["✕", "bad"], inconclusive: ["?", "warn"] };
 var strOrNull = (v) => typeof v === "string" ? v : null;
 function timedMark(vendor, [mark, tone], seconds, status, startedAt) {
-  return { vendor, mark, tone, duration: seconds === null ? null : fmtDur(seconds), durationSeconds: seconds, status: strOrNull(status), startedAt: positiveTs(startedAt) };
+  return { vendor, mark, tone, duration: seconds === null ? null : fmtDur(seconds), durationSeconds: seconds, status: barrierStr(status), startedAt: positiveTs(startedAt) };
 }
-var laneSeconds = (l) => durationOrNull(fieldOf(l, "durationSeconds")) ?? startedDurationSeconds(fieldOf(l, "status"), fieldOf(l, "activeDurationSeconds"), fieldOf(l, "elapsedSeconds"));
+var laneSeconds = (l) => l !== null && typeof l === "object" && Object.hasOwn(l, "durationSeconds") ? durationOrNull(fieldOf(l, "durationSeconds")) : startedDurationSeconds(fieldOf(l, "status"), fieldOf(l, "activeDurationSeconds"), fieldOf(l, "elapsedSeconds"));
 function laneMarks(lanes, phase) {
   return arrayOr(lanes).filter((l) => normalizeWirePhase(fieldOf(l, "phase")) === normalizeWirePhase(phase)).map((l) => {
     const status = fieldOf(l, "status");
