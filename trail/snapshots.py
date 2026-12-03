@@ -123,16 +123,14 @@ def flatten_metrics(metrics: Mapping[str, Any]) -> dict[str, Any]:
     for legacy, key in SNAPSHOT_LEGACY_COLUMNS.items():
         if legacy in m:
             raw[key] = m[legacy]
-    for key in SNAPSHOT_KPI_COLUMNS:
-        if key in m:
-            raw[key] = m[key]
-    out: dict[str, Any] = {}
-    for key in SNAPSHOT_KPI_COLUMNS:
-        if key in SNAPSHOT_INT_COLUMNS:
-            out[key] = max(0, _num(raw.get(key), int) or 0)
-        else:
-            out[key] = _num(raw.get(key), float)
-    return out
+    raw.update({key: m[key] for key in SNAPSHOT_KPI_COLUMNS if key in m})
+    return _typed_kpis(raw)
+
+
+def _typed_kpis(raw: Mapping[str, Any]) -> dict[str, Any]:
+    """Counts coerce to non-negative ``int`` (missing -> ``0``); rates and durations to ``float`` or ``None``."""
+    return {key: max(0, _num(raw.get(key), int) or 0) if key in SNAPSHOT_INT_COLUMNS else _num(raw.get(key), float)
+            for key in SNAPSHOT_KPI_COLUMNS}
 
 
 _CANONICAL_TO_LEGACY = {canon: legacy for legacy, canon in SNAPSHOT_LEGACY_COLUMNS.items()}
