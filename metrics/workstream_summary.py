@@ -941,7 +941,8 @@ def attention_subtitle(scope: _Scope, state: str, units: Sequence[Mapping[str, A
 
 # --- Public projection ----------------------------------------------------------------------------------------
 
-_META_FIELDS = ("kind", "read_only", "report_exists", "planned_units", "max_retries", "closed", "closed_reason",
+# `kind` is the spec'd `/workstreams` wire name of the canonical workstream `mode` (`GET /cards` meta).
+_META_FIELDS = ("read_only", "report_exists", "planned_units", "max_retries", "closed", "closed_reason",
                 "merged_prs")
 
 
@@ -995,6 +996,7 @@ def summarize_workstream(tenant: str, cards: Sequence[Card], meta: Optional[Mapp
         "tenant": tenant,
         "display_name": served_line(meta.get("display_name"), MAX_NAME_CHARS),
         "repo": _ws_repo(tenant, repos),
+        "kind": meta.get("mode"),
         **{field: meta.get(field) for field in _META_FIELDS},
         "read_only": meta.get("read_only") is True,
         "report_exists": meta.get("report_exists") is True,

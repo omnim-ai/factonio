@@ -331,11 +331,12 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
         for n, at in ((7, 2), (8, 5)):
             cards += [_wire(f"b{n}", "build", at=at, pr=_pr(n)), _wire(f"v{n}", "verify-code", at=at + 1, pr=_pr(n),
                                                                          verdict="pass")]
-        meta = {"kind": "feature", "planned_units": 2, "closed": True, "closed_reason": "all_units_merged",
+        meta = {"mode": "feature", "planned_units": 2, "closed": True, "closed_reason": "all_units_merged",
                 "merged_prs": [{"repo": "acme/api", "number": 7}, {"number": 8}], "mechanical_verifications": [{"x": 1}],
                 "report_path": "/secret/investigation.md", "display_name": "Auth rework"}
         ws = self._ws(cards, meta, repos=["acme/api"])
-        self.assertEqual((ws["state"], ws["planned_units"], ws["closed"], ws["card_count"]), ("completed", 2, True, 5))
+        self.assertEqual((ws["state"], ws["kind"], ws["planned_units"], ws["closed"], ws["card_count"]),
+                         ("completed", "feature", 2, True, 5))
         self.assertEqual([(u["key"], u["state"], u["badge"], u["merged"], u["is_complete"]) for u in ws["units"]],
                          [("pr:acme/api#7", "merged", "Merged", True, True), ("pr:acme/api#8", "merged", "Merged",
                                                                              True, True)])
