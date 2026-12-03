@@ -4,6 +4,7 @@ real ``git`` repositories for ``local``)."""
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
@@ -11,10 +12,10 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 from unittest import mock
 
-from tests._env import PLUGIN_ROOT
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._repo_fixtures import _check, _commit, _git, _git_env, _status
 from tests.contracts.forge_contract import ForgeContract
 
@@ -27,6 +28,22 @@ from factonio.ports import CloseChangeReq, CreateChangeReq, ForgeError, LandReq 
 
 SHA = "ab" * 20
 SHA2 = "cd" * 20
+# Repository-location variables a Git hook may export; fixture git commands must never follow them.
+GIT_LOCATION_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+                     "GIT_ALTERNATE_OBJECT_DIRECTORIES")
+
+
+def setUpModule() -> None:
+    unittest.enterModuleContext(isolated_hermes_home())
+
+
+@contextlib.contextmanager
+def _clean_git_env() -> Iterator[None]:
+    """`_git_env` with inherited repository-location variables removed (restored on exit)."""
+    with _git_env(), mock.patch.dict(os.environ):
+        for key in GIT_LOCATION_VARS:
+            os.environ.pop(key, None)
+        yield
 
 
 class Script:
@@ -50,11 +67,18 @@ class Script:
         return subprocess.CompletedProcess(argv, rc, stdout if rc == 0 else "", "" if rc == 0 else stdout)
 
     def run(self, fn: Any, *args: Any, **kwargs: Any) -> Any:
-        with git_cli.use_runner(self):
-            result = fn(*args, **kwargs)
-        if self.steps:
-            raise AssertionError(f"unused steps {self.steps!r}")
+        try:
+            with git_cli.use_runner(self):
+                result = fn(*args, **kwargs)
+        except ForgeError as exc:
+            self._exhausted(exc)
+            raise
+        self._exhausted()
         return result
+
+    def _exhausted(self, cause: Optional[BaseException] = None) -> None:
+        if self.steps:
+            raise AssertionError(f"unused steps {self.steps!r}") from cause
 
 
 class TestGitHubContract(ForgeContract, unittest.TestCase):
@@ -393,9 +417,11 @@ class TestGitLabAdapter(unittest.TestCase):
 
     def test_pagination_reads_every_page_and_is_bounded(self) -> None:
         full = [{"iid": i, "sha": SHA, "source_branch": f"b{i}", "target_branch": "main"} for i in range(1, 101)]
-        listed = Script((GLAB_API, full), (GLAB_API, [full[0]])).run(self.gl.list_open_changes, self.repo,
-                                                                     base_branch="main")
-        self.assertEqual(len(listed), 101)
+        mrs = "projects/grp%2Fsub%2Fsvc/merge_requests?state=opened&target_branch=main&per_page=100&page="
+        last = {"iid": 101, "sha": SHA, "source_branch": "b101", "target_branch": "main"}
+        listed = Script((GLAB_API + [mrs + "1"], full), (GLAB_API + [mrs + "2"], [last])).run(
+            self.gl.list_open_changes, self.repo, base_branch="main")
+        self.assertEqual([c.change_id for c in listed], list(range(1, 102)))
         with self.assertRaisesRegex(ForgeError, "exceeds 50 pages"):
             Script(*[(GLAB_API, full)] * 50).run(self.gl.list_open_changes, self.repo)
         issues = Script((GLAB_API, [{"iid": i, "title": "t", "labels": ["bug", 1]} for i in range(1, 101)])).run(
@@ -519,7 +545,7 @@ class TestGitLabAdapter(unittest.TestCase):
 
 class TestLocalAdapter(unittest.TestCase):
     def setUp(self) -> None:
-        env = _git_env()
+        env = _clean_git_env()
         env.__enter__()
         self.addCleanup(env.__exit__, None, None, None)
         tmp = tempfile.TemporaryDirectory(prefix="factonio-local-forge-")
@@ -546,6 +572,10 @@ class TestLocalAdapter(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.local.parse_spec("local/svc", host="h.io")
         self.assertEqual(self.local.inspect_repo(self.repo, checkout=self.cwd).default_branch, "main")
+        with mock.patch.dict(os.environ, {"GIT_DIR": str(self.cwd.parent / "nowhere")}):
+            self.assertEqual(self.local.inspect_repo(self.repo, checkout=self.cwd).default_branch, "main")
+        with self.assertRaisesRegex(ValueError, "is not a git checkout"):
+            self.local.inspect_repo(self.repo, checkout=self.cwd.parent)
         with self.assertRaises(ForgeError):
             self.local.clone_repo(self.repo, self.cwd)
         state = self.local.inspect_change(self.repo, "feat/x", checkout=self.cwd)
@@ -579,6 +609,7 @@ class TestLocalAdapter(unittest.TestCase):
                 self.assertTrue(res.ok, res.error)
                 self.assertEqual(res.landed_sha, _git(self.cwd, "rev-parse", "HEAD"))
                 self.assertEqual(_git(self.cwd, "show", "HEAD:a.txt"), "a2")
+                self.assertEqual(_git(self.cwd, "show", "HEAD:b.txt"), "b2" if advance else "b")
                 parents = _git(self.cwd, "rev-list", "--parents", "-n", "1", "HEAD").split()[1:]
                 expected = {"merge": [base, self.head], "squash": [base]}.get(method)
                 if expected is not None:
@@ -658,10 +689,12 @@ class TestLocalAdapter(unittest.TestCase):
         mod = sys.modules["factonio.adapters.forges.local"]
         real_apply = mod.LocalForgeAdapter._apply
 
+        writers: list[str] = []
+
         def apply_then_writer(adapter: Any, *args: Any) -> None:
             real_apply(adapter, *args)
-            _git(self.cwd, "update-ref", "refs/heads/main", _git(self.cwd, "commit-tree", "-p", self.base, "-m", "x",
-                                                                 f"{self.base}^{{tree}}"))
+            writers.append(_git(self.cwd, "commit-tree", "-p", self.base, "-m", "x", f"{self.base}^{{tree}}"))
+            _git(self.cwd, "update-ref", "refs/heads/main", writers[-1])
 
         for method in ("merge", "squash", "rebase", "fast-forward"):
             with self.subTest(method=method):
@@ -671,6 +704,8 @@ class TestLocalAdapter(unittest.TestCase):
                                                                               apply_then_writer):
                     res = self._land(method)
                 self.assertEqual((res.ok, res.merged), (False, False))
+                self.assertEqual(_git(self.cwd, "rev-parse", "main"), writers[-1])
+                self.assertIn(f"'main' moved from {self.base} during the landing (now {writers[-1]})", res.error)
                 self.assertEqual((_git(self.cwd, "diff", "--cached", "--name-only", "HEAD"),
                                   (self.cwd / "a.txt").read_text(encoding="utf-8")), ("", "a\n"))
 
@@ -753,6 +788,74 @@ class TestLocalAdapter(unittest.TestCase):
                          ("main", self.base))
         self.assertEqual((_git(self.cwd, "status", "--porcelain"), _git(self.cwd, "worktree", "list",
                                                                          "--porcelain").count("worktree ")), ("", 1))
+
+    def test_a_failed_branch_probe_after_publishing_never_switches(self) -> None:
+        mod = sys.modules["factonio.adapters.forges.local"]
+        real = mod.run_git_ro
+        probes: list[str] = []
+
+        def second_probe_fails(args: list[str], **kw: Any) -> subprocess.CompletedProcess:
+            if args[0] == "symbolic-ref":
+                probes.append(args[0])
+                if len(probes) > 1:
+                    return subprocess.CompletedProcess(args, 128, "", "timed out after 30 seconds")
+            return real(args, **kw)
+
+        with mock.patch.object(mod, "run_git_ro", second_probe_fails):
+            res = self._land("merge")
+        self.assertEqual((res.ok, res.merged, _git(self.cwd, "rev-parse", "main")), (True, True, res.landed_sha))
+        self.assertTrue(res.error.startswith("landed, but could not determine checkout branch: git symbolic-ref "
+                                             "failed: timed out after 30 seconds"), res.error)
+        self.assertEqual(_git(self.cwd, "branch", "--show-current"), "main")
+
+    def _feature_adds(self, files: dict[str, str]) -> None:
+        _git(self.cwd, "switch", "-q", "feat/x")
+        self.head = _commit(self.cwd, files, "feature adds paths")
+        _git(self.cwd, "switch", "-q", "main")
+
+    def test_ignored_paths_the_landing_would_overwrite_refuse_before_publishing(self) -> None:
+        cases = {  # ignored operator entry -> path the feature newly tracks
+            "secret.env": {"secret.env": "tracked feature\n"},
+            "cache/data.bin": {"cache": "now a file\n"},
+            "conf": {"conf/app.ini": "now a directory\n"},
+        }
+        for start in ("main", "other"):
+            for ignored, files in cases.items():
+                with self.subTest(start=start, ignored=ignored):
+                    self.setUp()
+                    self._feature_adds(files)
+                    if start == "other":
+                        _git(self.cwd, "switch", "-q", "-c", "other")
+                    (self.cwd / ".git" / "info" / "exclude").write_text(ignored.split("/")[0] + "\n", encoding="utf-8")
+                    (self.cwd / ignored).parent.mkdir(exist_ok=True)
+                    (self.cwd / ignored).write_text("operator secret\n", encoding="utf-8")
+                    head = _git(self.cwd, "rev-parse", "HEAD")
+                    res = self._land("merge", delete_branch=True)
+                    self.assertEqual((res.ok, res.merged, res.refused, res.landed_sha), (False, False, True, None))
+                    self.assertIn(f"would overwrite the untracked or ignored path {ignored.split('/')[0]!r}", res.error)
+                    self.assertEqual((_git(self.cwd, "rev-parse", "main"), _git(self.cwd, "rev-parse", "HEAD"),
+                                      _git(self.cwd, "rev-parse", "feat/x")), (self.base, head, self.head))
+                    self.assertEqual((_git(self.cwd, "branch", "--show-current"),
+                                      _git(self.cwd, "diff", "--cached", "--name-only")), (start, ""))
+                    self.assertEqual((self.cwd / ignored).read_text(encoding="utf-8"), "operator secret\n")
+
+    def test_harmless_ignored_files_still_land_cleanly(self) -> None:
+        for start in ("main", "other"):
+            with self.subTest(start=start):
+                self.setUp()
+                self._feature_adds({"new.txt": "verified feature\n", "pkg/mod.py": "x = 1\n"})
+                if start == "other":
+                    _git(self.cwd, "switch", "-q", "-c", "other")
+                (self.cwd / ".git" / "info" / "exclude").write_text("*.log\n.venv/\n", encoding="utf-8")
+                (self.cwd / "scratch.log").write_text("ignored\n", encoding="utf-8")
+                (self.cwd / ".venv").mkdir()
+                (self.cwd / ".venv" / "cfg").write_text("venv\n", encoding="utf-8")
+                res = self._land("merge")
+                self.assertEqual((res.ok, res.merged, res.error), (True, True, None))
+                self.assertEqual((_git(self.cwd, "rev-parse", "HEAD"), _git(self.cwd, "status", "--porcelain")),
+                                 (res.landed_sha, ""))
+                self.assertEqual(((self.cwd / "scratch.log").read_text(encoding="utf-8"),
+                                  (self.cwd / ".venv" / "cfg").read_text(encoding="utf-8")), ("ignored\n", "venv\n"))
 
     def test_feature_checkout_refusals_restore_the_checkout(self) -> None:
         _git(self.cwd, "switch", "-q", "feat/x")
@@ -865,6 +968,21 @@ class TestLocalAdapter(unittest.TestCase):
         self.assertEqual((res.ok, res.closed, res.head_sha), (True, True, self.head))
         again = close(delete_branch=True)
         self.assertEqual((again.ok, again.already_closed), (True, True))
+        _git(self.cwd, "branch", "feat/y", self.head)
+        mod = sys.modules["factonio.adapters.forges.local"]
+        real = mod.run_git_ro
+
+        def failing_rev_parse(args: list[str], **kw: Any) -> subprocess.CompletedProcess:
+            if "--verify" in args:
+                return subprocess.CompletedProcess(args, 128, "", "timed out after 30 seconds")
+            return real(args, **kw)
+
+        with mock.patch.object(mod, "run_git_ro", failing_rev_parse):
+            res = self.local.close_change(CloseChangeReq(self.repo, "feat/y", "abandoned", checkout=self.cwd,
+                                                         delete_branch=True))
+        self.assertEqual((res.ok, res.closed, res.already_closed), (False, False, False))
+        self.assertIn("timed out after 30 seconds", res.error)
+        self.assertEqual(_git(self.cwd, "rev-parse", "feat/y"), self.head)
         self.assertIsNone(self.local.retarget_change(self.repo, "feat/x", "main"))
         with self.assertRaises(ValueError):
             self.local.retarget_change(self.repo, "feat/x", "-x")

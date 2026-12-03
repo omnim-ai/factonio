@@ -16,7 +16,7 @@ import tempfile
 from pathlib import Path
 from typing import Optional
 
-from ...git_cli import is_git_repo, run_git, run_git_ro
+from ...git_cli import run_git, run_git_ro
 from ...ports import (
     ChangeId,
     ChangeState,
@@ -66,14 +66,22 @@ def _cwd(checkout: Optional[Path]) -> Path:
     if checkout is None:
         raise ValueError("the local forge needs the repository checkout path")
     path = Path(checkout).resolve()
-    if not is_git_repo(path):
+    probe = _ro(["rev-parse", "--is-inside-work-tree"], path)
+    if probe.returncode != 0 or probe.stdout.strip() != "true":
         raise ValueError(f"{path} is not a git checkout")
     return path
 
 
 def _rev(cwd: Path, ref: str, kind: str = "commit") -> Optional[str]:
+    """The object ``ref`` peels to; ``None`` only when it does not exist (``--verify --quiet`` exits 1). Any other
+    failure (spawn error, timeout, fatal git error) raises `ForgeError`: a failed probe never proves absence."""
     proc = _ro(["rev-parse", "--verify", "--quiet", f"{ref}^{{{kind}}}"], cwd)
-    return proc.stdout.strip().lower() if proc.returncode == 0 and proc.stdout.strip() else None
+    if proc.returncode == 1 and not proc.stdout.strip():
+        return None
+    oid = require_ok(proc, "git rev-parse").strip().lower()
+    if not oid:
+        raise ForgeError(f"git rev-parse printed no object for {ref!r}")
+    return oid
 
 
 def _branch_sha(cwd: Path, branch: str) -> str:
@@ -85,9 +93,11 @@ def _branch_sha(cwd: Path, branch: str) -> str:
 
 def _head_branch(cwd: Path) -> Optional[str]:
     """The checked-out branch with exactly ``refs/heads/`` removed (``--short`` can keep ``heads/`` to disambiguate
-    a same-named tag); ``None`` on a detached HEAD."""
+    a same-named tag); ``None`` on a detached HEAD (exit 1); `ForgeError` when the probe itself fails."""
     proc = _ro(["symbolic-ref", "--quiet", "HEAD"], cwd)
-    ref = proc.stdout.strip() if proc.returncode == 0 else ""
+    if proc.returncode == 1:
+        return None
+    ref = require_ok(proc, "git symbolic-ref").strip()
     return ref.removeprefix("refs/heads/") if ref.startswith("refs/heads/") and ref != "refs/heads/" else None
 
 
@@ -137,15 +147,23 @@ def _sync_checkout(cwd: Path, base: str, base_sha: str, landed: str) -> Optional
     """Move the caller's checkout onto the already-published ``landed`` tip of ``base``: a checkout still on ``base``
     advances its index and files (``read-tree -m -u`` keeps, or refuses to clobber, local edits); any other checkout
     switches to ``base``. Returns why the checkout could not follow, else ``None``; a ``base`` advanced by another
-    writer during the sync is reported, since the index and files then reflect ``landed`` instead of its tip."""
+    writer during the sync is reported, since the index and files then reflect ``landed`` instead of its tip. An
+    unknown checkout branch never takes the switch path (a checkout still on ``base`` would keep a reverting index)."""
     try:
-        if _head_branch(cwd) != base:
+        on_base = _head_branch(cwd) == base
+    except ForgeError as exc:
+        return f"could not determine checkout branch: {exc}"
+    try:
+        if not on_base:
             _git(cwd, ["switch", "--quiet", base], "git switch")
             return None
         _git(cwd, ["read-tree", "-m", "-u", base_sha, landed], "git read-tree")
     except (ForgeError, OSError, subprocess.SubprocessError) as exc:
         return f"the checkout was not moved onto {base!r}: {exc}"
-    tip = _rev(cwd, "HEAD")
+    try:
+        tip = _rev(cwd, "HEAD")
+    except ForgeError as exc:
+        return f"the checkout was moved onto {landed}, but its HEAD could not be read back: {exc}"
     if tip != landed:
         return (f"the checkout was not moved onto {base!r}: {base!r} moved on to {tip} during the sync, so the index "
                 f"and files reflect {landed} instead")
@@ -159,13 +177,60 @@ def _publish(cwd: Path, branch: str, base: str, base_sha: str, landed: str) -> O
                   cwd=cwd, capture_errors=True, env=_env())
     if cas.returncode == 0:
         return None
-    tip = _rev(cwd, f"refs/heads/{base}")
+    try:
+        tip = _rev(cwd, f"refs/heads/{base}")
+    except ForgeError as exc:
+        return (f"git update-ref failed and {base!r} could not be read back, so whether {landed} was published is "
+                f"unknown: {cas.stderr.strip()}; {exc}")
     if tip == landed:
         return None
     if tip == base_sha:
         return f"git update-ref failed and {base!r} stayed at {base_sha}, so nothing was published: {cas.stderr.strip()}"
     return (f"{base!r} moved from {base_sha} during the landing (now {tip}), so the new tip was kept and {landed} is "
             f"not its tip: {cas.stderr.strip()}")
+
+
+def _z(proc: subprocess.CompletedProcess, what: str) -> list[str]:
+    return [p for p in require_ok(proc, what).split("\0") if p]
+
+
+def _occupied(root: Path, rel: str) -> bool:
+    """Whether an untracked or ignored entry already sits at ``rel``: any non-directory (or symlink), or a directory
+    holding untracked or ignored files (``ls-files --others`` without ``--exclude-standard`` lists both)."""
+    target = root / rel
+    if not os.path.lexists(target):
+        return False
+    if target.is_symlink() or not target.is_dir():
+        return True
+    return bool(_z(_ro(["ls-files", "--others", "-z", "--", f":(literal){rel}"], root), "git ls-files"))
+
+
+def _blocking_parent(root: Path, rel: str, tracked: set[str]) -> Optional[str]:
+    """The first untracked non-directory (or symlink) where ``rel`` needs a parent directory, else ``None``."""
+    parts = rel.split("/")[:-1]
+    for depth in range(1, len(parts) + 1):
+        parent = "/".join(parts[:depth])
+        path = root / parent
+        if parent not in tracked and os.path.lexists(path) and (path.is_symlink() or not path.is_dir()):
+            return parent
+    return None
+
+
+def _collision(cwd: Path, landed: str) -> Optional[str]:
+    """The first untracked or ignored checkout path that moving the checkout from its ``HEAD`` to ``landed`` would
+    overwrite (``git status`` hides ignored files, and both ``read-tree -m -u`` and ``switch`` clobber them), else
+    ``None``. Non-colliding ignored files are fine."""
+    root = _toplevel(cwd)
+    tracked = set(_z(_ro(["ls-tree", "-r", "-z", "--full-tree", "--name-only", "HEAD"], root), "git ls-tree"))
+    incoming = _z(_ro(["diff-tree", "-r", "-z", "--name-only", "--no-renames", "--diff-filter=ACMRT", "HEAD", landed],
+                      root), "git diff-tree")
+    for rel in incoming:
+        hit = _blocking_parent(root, rel, tracked)
+        if hit is None and rel not in tracked and _occupied(root, rel):
+            hit = rel
+        if hit is not None:
+            return hit
+    return None
 
 
 def _delete_branch(cwd: Path, branch: str, sha: str) -> None:
@@ -305,6 +370,10 @@ class LocalForgeAdapter:
             landed = self._build_landing(cwd, req, branch, sha, base_sha, tree)
         except (ForgeError, OSError, subprocess.SubprocessError) as exc:
             return land_refusal(req, branch, f"{exc}; {base!r} and the checkout were left untouched")
+        clash = _collision(cwd, landed)
+        if clash is not None:
+            return land_refusal(req, branch, f"landing would overwrite the untracked or ignored path {clash!r} in the "
+                                             f"checkout; {base!r} and the checkout were left untouched")
         refused = _publish(cwd, branch, base, base_sha, landed)
         if refused:
             return land_refusal(req, branch, refused)
