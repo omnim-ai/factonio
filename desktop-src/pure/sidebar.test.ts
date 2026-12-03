@@ -3,10 +3,10 @@ import fc from 'fast-check'
 import {
   UNIT_STAGES, checksTone, defaultUnitStage, flowUrgentPhases, gateTone, hotAttention, isUnitStage, laneMarks, framingStrip, retryChip,
   SIDEBAR_FILTERS, initiativeBadge, shouldShowPanelQuote, sidebarCards, sidebarCardsRequest, spinePartition, splitTone, stageOfPhase, stageTone, unitGitKind, unitGitTone,
-  workstreamFilterCounts, calloutKindLabel, isFramingRunning, shouldHideCardPrLink, shouldInlinePanelFooter, verdictLabel,
+  standardVerifyMark, verifyCellMarks, workstreamFilterCounts, calloutKindLabel, isFramingRunning, shouldHideCardPrLink, shouldInlinePanelFooter, verdictLabel,
   COLLAPSED_STATUS_LABELS, collapsedFramingNote, collapsedWorkstreamHeader, collapsedWorkstreamProgress, collapsedWorkstreamStatus, unitSegmentTone, validPlannedUnits,
 } from './sidebar'
-import type { CollapsedHeaderInput, CollapsedStatusText, CollapsedUnit } from './sidebar'
+import type { CollapsedHeaderInput, CollapsedStatusText, CollapsedUnit, LaneMark, StageTone } from './sidebar'
 import { partitionWorkstreamUnits, wsBadge } from './workstreams'
 import type { Card, LooseCard, PanelLane, Unit, WorkstreamPanel, WorkstreamUnits } from '../types/domain'
 
@@ -134,26 +134,98 @@ describe('retryChip', () => {
 
 describe('laneMarks', () => {
   const lane = (o: Record<string, unknown>) => ({ vendor: 'openai', phase: 'verify-diff', status: 'done', bucket: 'pass', ...o })
+  const mark = (vendor: string, m: string, tone: StageTone, status: string | null = 'done'): LaneMark => ({ vendor, mark: m, tone, duration: null, durationSeconds: null, status, startedAt: null })
   test('decided lanes of one phase only', () => {
     expect(laneMarks([
       lane({}),
       lane({ vendor: 'google', bucket: 'reject' }),
       lane({ vendor: 'xai', bucket: 'inconclusive' }),
       lane({ vendor: 'anthropic', phase: 'verify-blackbox' }),
-    ], 'verify-diff')).toEqual([
-      { vendor: 'openai', mark: '✓', tone: 'ok' },
-      { vendor: 'google', mark: '✕', tone: 'bad' },
-      { vendor: 'xai', mark: '?', tone: 'warn' },
-    ])
+    ], 'verify-diff')).toEqual([mark('openai', '✓', 'ok'), mark('google', '✕', 'bad'), mark('xai', '?', 'warn')])
   })
-  test('unfinished or unknown lanes read as running; vendor falls back to unknown', () => {
-    expect(laneMarks([lane({ status: 'running' }), lane({ bucket: null }), lane({ bucket: 'hasOwnProperty' }), lane({ vendor: '' })], 'verify-diff')).toEqual([
-      { vendor: 'openai', mark: '…', tone: 'run' },
-      { vendor: 'openai', mark: '…', tone: 'run' },
-      { vendor: 'openai', mark: '…', tone: 'run' },
-      { vendor: 'unknown', mark: '✓', tone: 'ok' },
+  test('unfinished or unknown lanes read as running; a blank, non-string or tainted vendor reads unknown', () => {
+    expect(laneMarks([lane({ status: 'running' }), lane({ bucket: null }), lane({ bucket: 'hasOwnProperty' }), lane({ vendor: '' }), lane({ vendor: '  ' }), lane({ vendor: 7 }), lane({ vendor: 'holdout/x' }), lane({ vendor: ' google ', status: 4 })], 'verify-diff')).toEqual([
+      mark('openai', '…', 'run', 'running'),
+      mark('openai', '…', 'run'),
+      mark('openai', '…', 'run'),
+      mark('unknown', '✓', 'ok'),
+      mark('unknown', '✓', 'ok'),
+      mark('unknown', '✓', 'ok'),
+      mark('unknown', '✓', 'ok'),
+      mark('google', '…', 'run', null),
     ])
     expect(laneMarks(null, 'verify-diff')).toEqual([])
+  })
+  test('a blank or barrier-tainted lane status fails closed to null; valid statuses stay', () => {
+    const st = (status: unknown) => laneMarks([lane({ status })], 'verify-diff')[0]?.status
+    expect(['running', 'done', 'ready'].map(st)).toEqual(['running', 'done', 'ready'])
+    expect(['holdout/x', 'HOLDOUT', '', '  ', 7, null].map(st)).toEqual([null, null, null, null, null, null])
+  })
+  test('per-lane timers: a present durationSeconds (even null) wins; legacy lanes omitting it use active ?? elapsed', () => {
+    const t = (o: Record<string, unknown>) => {
+      const [m] = laneMarks([lane(o)], 'verify-code')
+      return [m?.duration, m?.durationSeconds, m?.startedAt]
+    }
+    expect(t({ durationSeconds: 384, activeDurationSeconds: 9, startedAt: 1700 })).toEqual(['6m 24s', 384, 1700])
+    expect(t({ durationSeconds: null, activeDurationSeconds: 252, elapsedSeconds: 900 })).toEqual([null, null, null])
+    expect(t({ durationSeconds: null, activeDurationSeconds: null, elapsedSeconds: 90 })).toEqual([null, null, null])
+    expect(t({ durationSeconds: undefined, elapsedSeconds: 90 })).toEqual([null, null, null])
+    expect(t({ activeDurationSeconds: 252, elapsedSeconds: 900 })).toEqual(['4m 12s', 252, null])
+    expect(t({ activeDurationSeconds: null, elapsedSeconds: 90 })).toEqual(['1m 30s', 90, null])
+    expect(t({ elapsedSeconds: 0 })).toEqual(['0s', 0, null])
+    expect(t({ status: 'ready', elapsedSeconds: 60 })).toEqual([null, null, null])
+    expect(t({ status: 'todo', elapsedSeconds: 60 })).toEqual([null, null, null])
+    expect(t({ status: 'ready', activeDurationSeconds: 5, elapsedSeconds: 60 })).toEqual(['5s', 5, null])
+    expect(t({ durationSeconds: -1, activeDurationSeconds: Number.NaN, startedAt: 0 })).toEqual([null, null, null])
+    expect(t({ durationSeconds: '9', elapsedSeconds: Number.POSITIVE_INFINITY, startedAt: -3 })).toEqual([null, null, null])
+  })
+  test('property: one row per lane of the phase, never a tainted vendor, duration iff seconds', () => {
+    const arb = fc.array(fc.record({ phase: fc.constantFrom('verify-code', 'verify-diff', 'verify-behavior', 'build'), vendor: fc.oneof(fc.string(), fc.constant('holdout')), status: fc.constantFrom('done', 'running', 'ready', 'todo'), bucket: fc.constantFrom('pass', 'reject', 'inconclusive', null), activeDurationSeconds: fc.option(fc.integer({ min: -5, max: 5000 })), elapsedSeconds: fc.option(fc.double()) }), { maxLength: 6 })
+    fc.assert(fc.property(arb, lanes => {
+      const marks = laneMarks(lanes, 'verify-code')
+      expect(marks.length).toBe(lanes.filter(l => l.phase === 'verify-code' || l.phase === 'verify-diff').length)
+      for (const m of marks) {
+        expect(m.vendor.toLowerCase().includes('holdout')).toBe(false)
+        expect(m.vendor.trim()).toBe(m.vendor)
+        expect(m.duration === null).toBe(m.durationSeconds === null)
+        if (m.durationSeconds !== null) expect(Number.isFinite(m.durationSeconds) && m.durationSeconds >= 0).toBe(true)
+      }
+    }), FC)
+  })
+})
+
+describe('standardVerifyMark / verifyCellMarks', () => {
+  const vc = (o: Record<string, unknown> = {}): Card => ({ id: 'v1', phase: 'verify-code', status: 'running', provider: 'openai', model: 'gpt-6.1', created_at: 10, active_duration_seconds: 252, elapsed_seconds: 300, started_at: 1700, ...o }) as Card
+  const row = (vendor: string, m: string, tone: StageTone, status: string | null, secs: number | null, duration: string | null, startedAt: number | null = 1700): LaneMark => ({ vendor, mark: m, tone, duration, durationSeconds: secs, status, startedAt })
+  test('a cell state maps to its mark; the newest card of the stage reads its vendor and timer', () => {
+    expect(standardVerifyMark([vc()], 'code', 'running')).toEqual([row('openai', '…', 'run', 'running', 252, '4m 12s')])
+    expect(standardVerifyMark([vc({ status: 'done', active_duration_seconds: null, elapsed_seconds: 336 })], 'code', 'done')).toEqual([row('openai', '✓', 'ok', 'done', 336, '5m 36s')])
+    expect(standardVerifyMark([vc({ status: 'done' })], 'code', 'attention')[0]?.mark).toBe('✕')
+    expect(standardVerifyMark([vc({ status: 'done' })], 'code', 'attention')[0]?.tone).toBe('bad')
+    expect(standardVerifyMark([vc({ status: 'done' })], 'code', 'needs_input')[0]?.mark).toBe('?')
+    expect(standardVerifyMark([vc({ status: 'done' })], 'code', 'needs_input')[0]?.tone).toBe('warn')
+    expect(standardVerifyMark([vc({ status: 'blocked' })], 'code', 'toString')[0]?.mark).toBe('…')
+    const older = vc({ id: 'v0', created_at: 1, model: 'claude-opus' })
+    expect(standardVerifyMark([vc(), older], 'code', 'running')[0]?.vendor).toBe('openai')
+    expect(standardVerifyMark([vc({ phase: 'verify-blackbox', vendor: 'google' }), vc({ id: 'b', model: 'claude' })], 'behavior', 'done')[0]?.vendor).toBe('google')
+  })
+  test('word-only cells, no card or no vendor keep the status-word fallback', () => {
+    for (const st of ['queued', 'pending', 'held', 'fast']) expect(standardVerifyMark([vc()], 'code', st)).toEqual([])
+    expect(standardVerifyMark([], 'code', 'running')).toEqual([])
+    expect(standardVerifyMark([vc()], 'behavior', 'running')).toEqual([])
+    expect(standardVerifyMark([vc({ provider: 'openrouter', model: 'mystery-1' })], 'code', 'running')).toEqual([])
+    expect(standardVerifyMark([vc({ vendor: 'holdout', model: 'claude' })], 'code', 'running')).toEqual([])
+  })
+  test('an unstarted card omits the timer; a non-positive started_at reads null', () => {
+    expect(standardVerifyMark([vc({ status: 'ready', active_duration_seconds: null, started_at: 0 })], 'code', 'running')).toEqual([row('openai', '…', 'run', 'ready', null, null, null)])
+  })
+  test('panel lanes win over the standard row; canonical and legacy phases render identically', () => {
+    const lanes = [{ phase: 'verify-diff', vendor: 'anthropic', status: 'done', bucket: 'pass', durationSeconds: 384 }]
+    expect(verifyCellMarks(lanes, [vc()], 'code', 'verify-code', 'running')).toEqual(laneMarks(lanes, 'verify-code'))
+    expect(verifyCellMarks(lanes, [vc()], 'code', 'verify-diff', 'running')[0]?.duration).toBe('6m 24s')
+    expect(verifyCellMarks(lanes, [vc()], 'behavior', 'verify-behavior', 'running')).toEqual([])
+    expect(verifyCellMarks([], [vc({ phase: 'verify-diff' })], 'code', 'verify-code', 'running')).toEqual(verifyCellMarks(null, [vc()], 'code', 'verify-code', 'running'))
+    expect(verifyCellMarks(undefined, [vc()], 'code', 'verify-code', 'running')).toHaveLength(1)
   })
 })
 
@@ -375,7 +447,7 @@ describe('isFramingRunning', () => {
   })
 })
 
-const pLane = (cardId: string, phase = 'verify-diff'): PanelLane => ({ cardId, vendor: 'v', model: 'm', phase, status: 'done', verdict: 'pass', bucket: 'pass', summary: null })
+const pLane = (cardId: string, phase = 'verify-diff'): PanelLane => ({ cardId, vendor: 'v', model: 'm', phase, status: 'done', verdict: 'pass', bucket: 'pass', summary: null, durationSeconds: null, activeDurationSeconds: null, elapsedSeconds: null, startedAt: null })
 const panelOf = (over: Partial<WorkstreamPanel> = {}): WorkstreamPanel => ({
   id: 'vp_1', consensus: 'pass', recorded: null, lanes: [pLane('a'), pLane('b')], decided: 2, vendors: ['v'], hasDisagreement: false,
   dissent: null, missingLaneIds: [], expectedLaneCount: null, reason: null, createdAt: 0, ...over

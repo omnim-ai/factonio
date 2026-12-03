@@ -1,10 +1,13 @@
 // Sidebar Signal Spine (DESIGN.md sidebar addendum): stage tones, default detail stage, Git icon
 // kind / tone, retry chip, lane glyphs, the shared framing strip and panel-quote dedup.
 import type { Card, FramingSteps, LooseCard, PrRef, Unit, UnitFlow, UnitGate, WorkstreamPanel, WorkstreamUnits } from '../types/domain'
-import { arrayOr, fieldOf } from './barrier'
-import { posInt } from './cards'
+import { arrayOr, barrierStr, fieldOf } from './barrier'
+import { positiveTs, startedDurationSeconds } from './cardTimers'
+import { latestCard, posInt } from './cards'
+import { durationOrNull } from './checkTimers'
 import { REJECT_VERDICTS } from './constants'
-import { normalizeWirePhase } from './formatters'
+import { fmtDur, normalizeWirePhase } from './formatters'
+import { resolveCardVendor } from './vendor'
 import { isUnresolvedBlock, isUnresolvedInconclusive, isUnresolvedReject, scopedBucket, statusBucket } from './workstreams'
 import type { TenantMeta, TrailByTenant } from './workstreams'
 
@@ -86,22 +89,60 @@ export const unitGitTone = (badgeTone: unknown): StageTone | 'muted' => own(GIT_
 /** The single home of a unit's retry count: the `↻ n/m` chip on the Build stage. */
 export const retryChip = (r: Pick<NonNullable<UnitFlow['retry']>, 'n' | 'max'>) => `↻ ${r.n}${r.max ? `/${r.max}` : ''}`
 
-/** One verification-panel lane as a vendor glyph on a Code / Behavior tile. */
+/** One AI Verification lane row on a Code / Behavior cell: `<vendor> <mark> <timer>`. */
 export interface LaneMark {
   vendor: string
   mark: string
   tone: StageTone
+  /** `fmtDur(durationSeconds)`, or null when the lane has no timer. */
+  duration: string | null
+  durationSeconds: number | null
+  status: string | null
+  startedAt: number | null
 }
 
 const LANE_MARK: Readonly<Record<string, readonly [string, StageTone]>> = { pass: ['✓', 'ok'], reject: ['✕', 'bad'], inconclusive: ['?', 'warn'] }
 
+const strOrNull = (v: unknown) => (typeof v === 'string' ? v : null)
+
+function timedMark(vendor: string, [mark, tone]: readonly [string, StageTone], seconds: number | null, status: unknown, startedAt: unknown): LaneMark {
+  return { vendor, mark, tone, duration: seconds === null ? null : fmtDur(seconds), durationSeconds: seconds, status: barrierStr(status), startedAt: positiveTs(startedAt) }
+}
+
+// A present `durationSeconds` (even a normalized null) is authoritative; only legacy lanes omitting it fall back.
+const laneSeconds = (l: unknown) => (l !== null && typeof l === 'object' && Object.hasOwn(l, 'durationSeconds') ? durationOrNull(fieldOf(l, 'durationSeconds')) : startedDurationSeconds(fieldOf(l, 'status'), fieldOf(l, 'activeDurationSeconds'), fieldOf(l, 'elapsedSeconds')))
+
 // A lane counts as decided only once its card is done; anything else is still running (`…`).
+// A blank or barrier-tainted vendor reads `unknown`.
 export function laneMarks(lanes: unknown, phase: string): LaneMark[] {
   return arrayOr(lanes).filter(l => normalizeWirePhase(fieldOf(l, 'phase')) === normalizeWirePhase(phase)).map((l): LaneMark => {
-    const decided = fieldOf(l, 'status') === 'done' ? own(LANE_MARK, fieldOf(l, 'bucket')) : undefined
-    const [mark, tone] = decided ?? ['…', 'run']
-    return { vendor: String(fieldOf(l, 'vendor') || 'unknown'), mark, tone }
+    const status = fieldOf(l, 'status')
+    const decided = status === 'done' ? own(LANE_MARK, fieldOf(l, 'bucket')) : undefined
+    const vendor = barrierStr(strOrNull(fieldOf(l, 'vendor'))?.trim()) ?? 'unknown'
+    return timedMark(vendor, decided ?? ['…', 'run'], laneSeconds(l), status, fieldOf(l, 'startedAt'))
   })
+}
+
+// Cells whose status word stays (`Queued`, `Held`, `Covered by Harness`) never wear a lab row.
+const WORD_ONLY_CELLS = new Set(['queued', 'pending', 'held', 'fast'])
+
+const CELL_MARK: Readonly<Record<string, readonly [string, StageTone]>> = { done: ['✓', 'ok'], attention: ['✕', 'bad'], needs_input: ['?', 'warn'] }
+
+/** A standard-Rigor Code / Behavior cell's one lab row: the newest current-round Card of the stage with a resolvable vendor. */
+export function standardVerifyMark(cards: readonly Card[], stage: 'code' | 'behavior', state: string): LaneMark[] {
+  if (WORD_ONLY_CELLS.has(state)) return []
+  const card = latestCard(cardsOfStage(cards, stage))
+  const vendor = resolveCardVendor(card)
+  if (!vendor) return []
+  const status = fieldOf(card, 'status')
+  const seconds = startedDurationSeconds(status, fieldOf(card, 'active_duration_seconds'), fieldOf(card, 'elapsed_seconds'))
+  return [timedMark(vendor, own(CELL_MARK, state) ?? ['…', 'run'], seconds, status, fieldOf(card, 'started_at'))]
+}
+
+/** One lane grammar for both Rigors: the panel's lanes when it has any, else the standard Verify Card's row. */
+export function verifyCellMarks(panelLanes: unknown, currentCards: readonly Card[], stage: 'code' | 'behavior', phase: string, state: string): LaneMark[] {
+  const lanes = laneMarks(panelLanes, phase)
+  return lanes.length ? lanes : standardVerifyMark(currentCards, stage, state)
 }
 
 /** One step of the collapsible shared framing strip (Define / Design). */

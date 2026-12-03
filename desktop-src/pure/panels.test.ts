@@ -81,8 +81,8 @@ describe('computeWorkstreamPanels: lanes', () => {
       consensus: 'pass',
       recorded: 'pass',
       lanes: [
-        { cardId: 'c1', vendor: ' OpenAI ', model: 'gpt', phase: 'verify_diff', status: 'done', verdict: 'pass', bucket: 'pass', summary: 'ok' },
-        { cardId: 'c2', vendor: 'Anthropic', model: 'anthropic/opus', phase: 'verify_blackbox', status: 'done', verdict: 'pass', bucket: 'pass', summary: null }
+        { cardId: 'c1', vendor: ' OpenAI ', model: 'gpt', phase: 'verify_diff', status: 'done', verdict: 'pass', bucket: 'pass', summary: 'ok', durationSeconds: null, activeDurationSeconds: null, elapsedSeconds: null, startedAt: null },
+        { cardId: 'c2', vendor: 'Anthropic', model: 'anthropic/opus', phase: 'verify_blackbox', status: 'done', verdict: 'pass', bucket: 'pass', summary: null, durationSeconds: null, activeDurationSeconds: null, elapsedSeconds: null, startedAt: null }
       ],
       decided: 2,
       vendors: ['openai', 'anthropic'],
@@ -96,12 +96,26 @@ describe('computeWorkstreamPanels: lanes', () => {
   })
   test('bare lane defaults', () => {
     const p = one([card('x', { panel_id: 'p' })])
-    expect(p.lanes).toEqual([{ cardId: 'x', vendor: 'unknown', model: '(profile default)', phase: undefined, status: undefined, verdict: null, bucket: null, summary: null }])
+    expect(p.lanes).toEqual([{ cardId: 'x', vendor: 'unknown', model: '(profile default)', phase: undefined, status: undefined, verdict: null, bucket: null, summary: null, durationSeconds: null, activeDurationSeconds: null, elapsedSeconds: null, startedAt: null }])
     expect(p.consensus).toBe('pending')
     expect(p.decided).toBe(0)
     expect(p.vendors).toEqual([])
     expect(p.createdAt).toBe(0)
     expect(p.recorded).toBeNull()
+  })
+  test('per-lane timing: active ?? elapsed, unstarted lanes omit the timer, invalid values fail closed', () => {
+    const timing = (extra: Record<string, unknown>) => {
+      const l = one([card('x', { panel_id: 'p', ...extra })]).lanes[0]
+      return [l?.durationSeconds, l?.activeDurationSeconds, l?.elapsedSeconds, l?.startedAt]
+    }
+    expect(timing({ status: 'running', active_duration_seconds: 252, elapsed_seconds: 300, started_at: 1700 })).toEqual([252, 252, 300, 1700])
+    expect(timing({ status: 'done', active_duration_seconds: null, elapsed_seconds: 0 })).toEqual([0, null, 0, null])
+    expect(timing({ status: 'ready', elapsed_seconds: 90 })).toEqual([null, null, 90, null])
+    expect(timing({ status: 'todo', elapsed_seconds: 90 })).toEqual([null, null, 90, null])
+    expect(timing({ status: 'review', elapsed_seconds: 90 })).toEqual([90, null, 90, null])
+    expect(timing({ status: 'ready', active_duration_seconds: 4, elapsed_seconds: 90 })).toEqual([4, 4, 90, null])
+    expect(timing({ status: 'running', active_duration_seconds: -1, elapsed_seconds: Number.NaN, started_at: 0 })).toEqual([null, null, null, null])
+    expect(timing({ status: 'running', active_duration_seconds: Number.POSITIVE_INFINITY, started_at: -5 })).toEqual([null, null, null, null])
   })
   test('verdict buckets', () => {
     const bucketOf = (verdict: string) => one([lane('a', 'A', verdict)]).lanes[0]?.bucket

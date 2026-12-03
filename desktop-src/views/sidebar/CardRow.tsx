@@ -13,6 +13,7 @@ import type { computeWorkstreamArenas, computeWorkstreamPanels, workstreamMode }
 import type { publishEligibility } from '../../pure/publish'
 import { calloutKindLabel, stageOfPhase, verdictLabel } from '../../pure/sidebar'
 import { cardDisplayTitle, enhanceCardCallouts } from '../../pure/summaries'
+import { verifyCardVendorBadge } from '../../pure/vendor'
 import type { SummaryCallout } from '../../pure/summaries'
 import type { designApprovalState } from '../../pure/trail'
 import { cardArenaTag, cardAttn, cardCallouts, cardTitle, isAttention, isUnresolvedInconclusive, isUnresolvedReject } from '../../pure/workstreams'
@@ -69,20 +70,29 @@ function cardStatusWord(c: Card, f: CardFlags) {
 }
 
 // Spotlight rows drop the phase pill; a row with no vendor or verdict keeps a quiet phase label so its dot never sits alone.
+const vendorBadge = (c: Card) => {
+  const stage = stageOfPhase(c.phase)
+  return verifyCardVendorBadge(c, stage === 'code' || stage === 'behavior')
+}
+
 function cardPhaseTag(c: Card, hidePhaseTag: boolean) {
   const label = PHASE_LABEL[String(c.phase)] || barrierStr(c.phase) || 'other'
   if (!hidePhaseTag) return <span className="fc-sb-tag" data-phase={barrierStr(c.phase) || undefined}>{label}</span>
-  return c.panel_vendor || c.arena_id || c.verdict ? null : <span className="fc-sb-spot-ph">{label}</span>
+  return vendorBadge(c) || c.arena_id || c.verdict ? null : <span className="fc-sb-spot-ph">{label}</span>
 }
 
 function cardVendorTag(c: Card) {
   const arenaTag = cardArenaTag(c)
-  const vendor = c.panel_vendor ? barrierStr(String(c.panel_vendor)) : null
-  return arenaTag
-      ? <span className="fc-sb-vendor fc-sb-arena-tag" data-arena-role={c.arena_role} title={arenaTag.title}>
-        {arenaTag.text}
-      </span>
-      : vendor ? <span className="fc-sb-vendor" data-panel-vendor={vendor} title="Panel lane vendor">{vendor}</span> : null
+  if (arenaTag) {
+    return <span className="fc-sb-vendor fc-sb-arena-tag" data-arena-role={c.arena_role} title={arenaTag.title}>
+      {arenaTag.text}
+    </span>
+  }
+  const badge = vendorBadge(c)
+  if (!badge) return null
+  return badge.kind === 'panel'
+      ? <span className="fc-sb-vendor" data-panel-vendor={badge.vendor} title="Panel lane vendor">{badge.vendor}</span>
+      : <span className="fc-sb-vendor" data-verify-vendor={badge.vendor} title="Verification model vendor">{badge.vendor}</span>
 }
 
 function cardVerdictTag(c: Card) {

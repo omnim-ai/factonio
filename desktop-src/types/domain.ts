@@ -63,6 +63,8 @@ export interface Card {
   last_error?: string | null
   panel_id?: string | null
   panel_vendor?: string | null
+  /** Barrier-scrubbed model vendor family (GET /cards; absent on older gateways). */
+  vendor?: string | null
   arena_id?: string | null
   arena_role?: string | null
   arena_slot?: string | number | null
@@ -943,6 +945,11 @@ export interface PanelLane {
   verdict: string | null
   bucket: PanelBucket | null
   summary: string | null
+  /** The lane's timer seconds (`active ?? elapsed`); null when unavailable or the lane has not started. */
+  durationSeconds: number | null
+  activeDurationSeconds: number | null
+  elapsedSeconds: number | null
+  startedAt: number | null
 }
 
 /** `{ lead, quote }` dissent line of a disagreeing panel. */

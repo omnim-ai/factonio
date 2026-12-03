@@ -1,5 +1,7 @@
 import type { ArenaCandidate, ArenaJudge, Card, Evidence, LooseCard, LooseCards, ModelsStatusPayload, PanelBucket, PanelDissent, PanelLane, PanelReadiness, TrailDecision, WorkstreamArena, WorkstreamMode, WorkstreamPanel } from '../types/domain'
 import { arrayOr, barrierStr, fieldOf, isPlainRecord, safeBasename } from './barrier'
+import { positiveTs, startedDurationSeconds } from './cardTimers'
+import { durationOrNull } from './checkTimers'
 import { REJECT_VERDICTS, WORKSTREAM_KINDS } from './constants'
 import { formatPhaseModelLabel, groupBy, normalizeWirePhase, plural, trailMs } from './formatters'
 
@@ -158,7 +160,11 @@ function panelLaneOf(c: Card): PanelLane {
     status: c.status,
     verdict: c.verdict ? String(c.verdict).toLowerCase() : null,
     bucket: laneBucket(c.verdict),
-    summary: c.summary || null
+    summary: c.summary || null,
+    durationSeconds: startedDurationSeconds(c.status, c.active_duration_seconds, c.elapsed_seconds),
+    activeDurationSeconds: durationOrNull(c.active_duration_seconds),
+    elapsedSeconds: durationOrNull(c.elapsed_seconds),
+    startedAt: positiveTs(c.started_at)
   }
 }
 

@@ -50,10 +50,15 @@ function unitHead(unit: UnitModel, open: boolean, bodyId: string, onToggle: () =
   </button>
 }
 
+const inRound = (panel: UnitPanel, ids: ReadonlySet<string>) => panel.lanes.some(l => ids.has(l.cardId))
+
 // The unit's panel shows only while one of its lanes belongs to the current round.
-function currentRoundPanel(panel: UnitPanel | null, current: UnitRound | undefined) {
-  return panel && panel.lanes.some((l) => current?.cards.some((c: Card) => c.id === l.cardId)) ? panel : null
+function currentRoundPanel(panel: UnitPanel | null, ids: ReadonlySet<string>) {
+  return panel && inRound(panel, ids) ? panel : null
 }
+
+// Code and Behavior Check may each have their own Verification Panel: the spine reads every current one.
+const currentRoundLanes = (panels: readonly UnitPanel[], ids: ReadonlySet<string>) => panels.filter(x => inRound(x, ids)).flatMap(x => x.lanes)
 
 function latestTimer(cards: readonly Card[], stage: UnitStage): CardTimerTarget | null {
   const of = cardsOfStage(cards, stage)
@@ -93,7 +98,7 @@ function unitBody(p: DeliveryUnitProps, bodyId: string) {
   const currentCards = current?.cards || []
   const currentIds = new Set(currentCards.map((c: Card) => c.id))
   const hist = unit.cards.filter((c: Card) => !currentIds.has(c.id))
-  const panel = currentRoundPanel(p.panel, current)
+  const panel = currentRoundPanel(p.panel, currentIds)
   const sel = selectedStage(p.stage, unit, currentCards, ui.wsCards)
   const detailId = `${bodyId}-detail`
   const pick = (s: UnitStage) => p.onStage(sel === s ? '' : s)
@@ -103,7 +108,7 @@ function unitBody(p: DeliveryUnitProps, bodyId: string) {
   // The detail popover renders inline on the spine, directly beneath its selected stage.
   const detail = sel ? <UnitDetail key="detail" id={detailId} stage={sel} args={args} onSelect={p.onStage} /> : null
   return <div key="body" className="fc-sb-unit-body" id={bodyId}>
-    <UnitPipeline key="spine" flow={unit.flow} checks={unit.checks} lanes={panel?.lanes || []} durations={durations} git={unitGitKind(unit)} sel={sel} detailId={detailId} onSelect={pick} detail={detail} nowMs={ui.nowMs} cardAnchorMs={ui.cardAnchorMs} />
+    <UnitPipeline key="spine" flow={unit.flow} checks={unit.checks} lanes={currentRoundLanes(p.activePanels, currentIds)} currentCards={currentCards} durations={durations} git={unitGitKind(unit)} sel={sel} detailId={detailId} onSelect={pick} detail={detail} nowMs={ui.nowMs} cardAnchorMs={ui.cardAnchorMs} />
   </div>
 }
 
