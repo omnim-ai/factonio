@@ -135,11 +135,12 @@ def run_git_ro(
     text: bool = True,
     capture_errors: bool = False,
     runner: Optional[Runner] = None,
+    env: Optional[Mapping[str, str]] = None,
 ) -> subprocess.CompletedProcess:
     """Read-only git probe: never refresh/rewrite the index or take optional locks."""
     return run_git(
         ["--no-optional-locks", *args], cwd=cwd, timeout=timeout, text=text,
-        capture_errors=capture_errors, runner=runner,
+        capture_errors=capture_errors, runner=runner, env=env,
     )
 
 

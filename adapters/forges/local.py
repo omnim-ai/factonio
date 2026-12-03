@@ -9,6 +9,7 @@ and only then moves the caller's checkout onto the landed base branch. A failure
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import tempfile
@@ -47,6 +48,20 @@ from .common import land_refusal, require_ok, shell_command, validated_close, va
 LOCAL_MERGE_METHODS: tuple[str, ...] = (*MERGE_METHODS, "fast-forward")
 
 
+# Repository-location variables an inherited environment (e.g. a Git hook) may export. Every git command here
+# targets its explicit ``cwd`` instead, so the throwaway landing worktree never writes the caller's index or files.
+_GIT_LOCATION_VARS = frozenset({"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+                                "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX"})
+
+
+def _env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if k not in _GIT_LOCATION_VARS}
+
+
+def _ro(args: list[str], cwd: Path) -> subprocess.CompletedProcess:
+    return run_git_ro(args, cwd=cwd, capture_errors=True, env=_env())
+
+
 def _cwd(checkout: Optional[Path]) -> Path:
     if checkout is None:
         raise ValueError("the local forge needs the repository checkout path")
@@ -57,7 +72,7 @@ def _cwd(checkout: Optional[Path]) -> Path:
 
 
 def _rev(cwd: Path, ref: str, kind: str = "commit") -> Optional[str]:
-    proc = run_git_ro(["rev-parse", "--verify", "--quiet", f"{ref}^{{{kind}}}"], cwd=cwd, capture_errors=True)
+    proc = _ro(["rev-parse", "--verify", "--quiet", f"{ref}^{{{kind}}}"], cwd)
     return proc.stdout.strip().lower() if proc.returncode == 0 and proc.stdout.strip() else None
 
 
@@ -71,7 +86,7 @@ def _branch_sha(cwd: Path, branch: str) -> str:
 def _head_branch(cwd: Path) -> Optional[str]:
     """The checked-out branch with exactly ``refs/heads/`` removed (``--short`` can keep ``heads/`` to disambiguate
     a same-named tag); ``None`` on a detached HEAD."""
-    proc = run_git_ro(["symbolic-ref", "--quiet", "HEAD"], cwd=cwd, capture_errors=True)
+    proc = _ro(["symbolic-ref", "--quiet", "HEAD"], cwd)
     ref = proc.stdout.strip() if proc.returncode == 0 else ""
     return ref.removeprefix("refs/heads/") if ref.startswith("refs/heads/") and ref != "refs/heads/" else None
 
@@ -84,12 +99,12 @@ def _current_branch(cwd: Path) -> str:
 
 
 def _is_ancestor(cwd: Path, ancestor: str, descendant: str) -> bool:
-    return run_git_ro(["merge-base", "--is-ancestor", ancestor, descendant], cwd=cwd, capture_errors=True).returncode == 0
+    return _ro(["merge-base", "--is-ancestor", ancestor, descendant], cwd).returncode == 0
 
 
 def _merge_tree(cwd: Path, base: str, head: str) -> Optional[str]:
     """The conflict-free merge tree of ``base`` and ``head``; ``None`` on conflicts (``ForgeError`` on git errors)."""
-    proc = run_git_ro(["merge-tree", "--write-tree", base, head], cwd=cwd, capture_errors=True)
+    proc = _ro(["merge-tree", "--write-tree", base, head], cwd)
     if proc.returncode == 1:
         return None
     lines = require_ok(proc, "git merge-tree").splitlines()
@@ -97,12 +112,12 @@ def _merge_tree(cwd: Path, base: str, head: str) -> Optional[str]:
 
 
 def _git(cwd: Path, args: list[str], what: str) -> str:
-    return require_ok(run_git(args, cwd=cwd, timeout=120), what)
+    return require_ok(run_git(args, cwd=cwd, timeout=120, env=_env()), what)
 
 
 def _worktrees_on(cwd: Path, branch: str) -> list[Path]:
     """The (resolved) worktrees that have ``branch`` checked out."""
-    proc = run_git_ro(["worktree", "list", "--porcelain", "-z"], cwd=cwd, capture_errors=True)
+    proc = _ro(["worktree", "list", "--porcelain", "-z"], cwd)
     paths: list[Path] = []
     current: Optional[Path] = None
     for field in require_ok(proc, "git worktree list").split("\0"):
@@ -114,22 +129,43 @@ def _worktrees_on(cwd: Path, branch: str) -> list[Path]:
 
 
 def _toplevel(cwd: Path) -> Path:
-    proc = run_git_ro(["rev-parse", "--show-toplevel"], cwd=cwd, capture_errors=True)
+    proc = _ro(["rev-parse", "--show-toplevel"], cwd)
     return Path(require_ok(proc, "git rev-parse --show-toplevel").strip()).resolve()
 
 
 def _sync_checkout(cwd: Path, base: str, base_sha: str, landed: str) -> Optional[str]:
     """Move the caller's checkout onto the already-published ``landed`` tip of ``base``: a checkout still on ``base``
     advances its index and files (``read-tree -m -u`` keeps, or refuses to clobber, local edits); any other checkout
-    switches to ``base``. Returns why the checkout could not follow, else ``None``."""
+    switches to ``base``. Returns why the checkout could not follow, else ``None``; a ``base`` advanced by another
+    writer during the sync is reported, since the index and files then reflect ``landed`` instead of its tip."""
     try:
-        if _head_branch(cwd) == base:
-            _git(cwd, ["read-tree", "-m", "-u", base_sha, landed], "git read-tree")
-        else:
+        if _head_branch(cwd) != base:
             _git(cwd, ["switch", "--quiet", base], "git switch")
+            return None
+        _git(cwd, ["read-tree", "-m", "-u", base_sha, landed], "git read-tree")
     except (ForgeError, OSError, subprocess.SubprocessError) as exc:
         return f"the checkout was not moved onto {base!r}: {exc}"
+    tip = _rev(cwd, "HEAD")
+    if tip != landed:
+        return (f"the checkout was not moved onto {base!r}: {base!r} moved on to {tip} during the sync, so the index "
+                f"and files reflect {landed} instead")
     return None
+
+
+def _publish(cwd: Path, branch: str, base: str, base_sha: str, landed: str) -> Optional[str]:
+    """Compare-and-swap ``base`` from ``base_sha`` to ``landed``; why nothing was published, else ``None``. A failed
+    ``update-ref`` (a timeout can follow the ref update) is read back, never taken as proof of non-publication."""
+    cas = run_git(["update-ref", "-m", f"factonio: land {branch}", f"refs/heads/{base}", landed, base_sha],
+                  cwd=cwd, capture_errors=True, env=_env())
+    if cas.returncode == 0:
+        return None
+    tip = _rev(cwd, f"refs/heads/{base}")
+    if tip == landed:
+        return None
+    if tip == base_sha:
+        return f"git update-ref failed and {base!r} stayed at {base_sha}, so nothing was published: {cas.stderr.strip()}"
+    return (f"{base!r} moved from {base_sha} during the landing (now {tip}), so the new tip was kept and {landed} is "
+            f"not its tip: {cas.stderr.strip()}")
 
 
 def _delete_branch(cwd: Path, branch: str, sha: str) -> None:
@@ -219,8 +255,7 @@ class LocalForgeAdapter:
         if branch == base:
             raise ForgeError(f"cannot land {branch!r} onto itself")
         _current_branch(cwd)
-        status = require_ok(run_git_ro(["status", "--porcelain=v1", "-z", "--untracked-files=all"], cwd=cwd,
-                                           capture_errors=True), "git status")
+        status = require_ok(_ro(["status", "--porcelain=v1", "-z", "--untracked-files=all"], cwd), "git status")
         if status:
             raise ForgeError("the checkout has uncommitted changes")
         head, base_sha = _branch_sha(cwd, branch), _branch_sha(cwd, base)
@@ -261,7 +296,7 @@ class LocalForgeAdapter:
                 raise ForgeError(f"the landing commit does not match the verified merge of {sha}")
             return landed
         finally:
-            run_git(["worktree", "remove", "--force", str(work)], cwd=cwd, capture_errors=True)
+            run_git(["worktree", "remove", "--force", str(work)], cwd=cwd, capture_errors=True, env=_env())
             shutil.rmtree(tmp, ignore_errors=True)
 
     def _land(self, req: LandReq, cwd: Path, branch: str, base: str, sha: str) -> LandResult:
@@ -270,11 +305,9 @@ class LocalForgeAdapter:
             landed = self._build_landing(cwd, req, branch, sha, base_sha, tree)
         except (ForgeError, OSError, subprocess.SubprocessError) as exc:
             return land_refusal(req, branch, f"{exc}; {base!r} and the checkout were left untouched")
-        cas = run_git(["update-ref", "-m", f"factonio: land {branch}", f"refs/heads/{base}", landed, base_sha],
-                      cwd=cwd, capture_errors=True)
-        if cas.returncode != 0:
-            return land_refusal(req, branch, f"{base!r} moved from {base_sha} during the landing, so nothing was "
-                                             f"published and the new tip was kept: {cas.stderr.strip()}")
+        refused = _publish(cwd, branch, base, base_sha, landed)
+        if refused:
+            return land_refusal(req, branch, refused)
         problems = [_sync_checkout(cwd, base, base_sha, landed)]
         if req.delete_branch:
             try:
@@ -315,8 +348,8 @@ class LocalForgeAdapter:
     ) -> tuple[ChangeSummary, ...]:
         cwd = _cwd(checkout)
         base = validate_branch_field(base_branch if base_branch is not None else _current_branch(cwd), "base_branch")
-        proc = run_git_ro(["for-each-ref", f"--no-merged=refs/heads/{base}", "--format=%(refname:lstrip=2)%00%(objectname)",
-                           "refs/heads"], cwd=cwd, capture_errors=True)
+        proc = _ro(["for-each-ref", f"--no-merged=refs/heads/{base}", "--format=%(refname:lstrip=2)%00%(objectname)",
+                    "refs/heads"], cwd)
         rows = [line.split("\0") for line in require_ok(proc, "git for-each-ref").splitlines() if "\0" in line]
         return tuple(ChangeSummary(change_id=name, head_branch=name, base_branch=base, head_sha=oid.lower())
                      for name, oid in rows if name != base)

@@ -5,6 +5,7 @@ real ``git`` repositories for ``local``)."""
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -652,6 +653,70 @@ class TestLocalAdapter(unittest.TestCase):
                     self.assertEqual(_git(self.cwd, "rev-parse", "feat/x"), self.head)
                     self.assertEqual((_git(self.cwd, "status", "--porcelain"), _git(self.cwd, "worktree", "list",
                                                                                      "--porcelain").count("worktree ")), ("", 1))
+
+    def test_inherited_git_location_variables_never_touch_the_caller_checkout(self) -> None:
+        mod = sys.modules["factonio.adapters.forges.local"]
+        real_apply = mod.LocalForgeAdapter._apply
+
+        def apply_then_writer(adapter: Any, *args: Any) -> None:
+            real_apply(adapter, *args)
+            _git(self.cwd, "update-ref", "refs/heads/main", _git(self.cwd, "commit-tree", "-p", self.base, "-m", "x",
+                                                                 f"{self.base}^{{tree}}"))
+
+        for method in ("merge", "squash", "rebase", "fast-forward"):
+            with self.subTest(method=method):
+                self.setUp()
+                hook_env = {"GIT_WORK_TREE": str(self.cwd), "GIT_INDEX_FILE": str(self.cwd / ".git" / "index")}
+                with mock.patch.dict(os.environ, hook_env), mock.patch.object(mod.LocalForgeAdapter, "_apply",
+                                                                              apply_then_writer):
+                    res = self._land(method)
+                self.assertEqual((res.ok, res.merged), (False, False))
+                self.assertEqual((_git(self.cwd, "diff", "--cached", "--name-only", "HEAD"),
+                                  (self.cwd / "a.txt").read_text(encoding="utf-8")), ("", "a\n"))
+
+    def test_a_failed_update_ref_is_read_back_not_inferred(self) -> None:
+        mod = sys.modules["factonio.adapters.forges.local"]
+        real = mod.run_git
+
+        def update_ref(effect: bool) -> Any:
+            def run(args: list[str], **kw: Any) -> subprocess.CompletedProcess:
+                if args[0] != "update-ref" or args[1] == "-d":
+                    return real(args, **kw)
+                if effect:
+                    real(args, **kw)
+                return subprocess.CompletedProcess(args, 128, "", "timed out after 30 seconds")
+            return run
+
+        for effect in (True, False):
+            with self.subTest(effect=effect), mock.patch.object(mod, "run_git", update_ref(effect)):
+                self.setUp()
+                res = self._land("merge", delete_branch=True)
+                if effect:
+                    self.assertEqual((res.ok, res.merged, res.error), (True, True, None))
+                    self.assertEqual(_git(self.cwd, "rev-parse", "main"), res.landed_sha)
+                    self.assertEqual(_git(self.cwd, "branch", "--list", "feat/x"), "")
+                else:
+                    self.assertEqual((res.ok, res.merged), (False, False))
+                    self.assertIn(f"git update-ref failed and 'main' stayed at {self.base}, so nothing was published",
+                                  res.error)
+                    self.assertEqual(_git(self.cwd, "rev-parse", "main"), self.base)
+                self.assertEqual(_git(self.cwd, "status", "--porcelain"), "")
+
+    def test_a_base_advanced_during_the_checkout_sync_is_reported(self) -> None:
+        mod = sys.modules["factonio.adapters.forges.local"]
+        real = mod._git
+        tips: list[str] = []
+
+        def racing_sync(cwd: Path, args: list[str], what: str) -> str:
+            if args[0] == "read-tree":
+                tips.append(real(cwd, ["commit-tree", "-p", "main", "-m", "racer", "main^{tree}"], "commit-tree").strip())
+                real(cwd, ["update-ref", "refs/heads/main", tips[-1]], "update-ref")
+            return real(cwd, args, what)
+
+        with mock.patch.object(mod, "_git", racing_sync):
+            res = self._land("merge")
+        self.assertEqual((res.ok, res.merged), (True, True))
+        self.assertIn(f"landed, but the checkout was not moved onto 'main': 'main' moved on to {tips[0]}", res.error)
 
     def test_landing_never_moves_a_base_checked_out_elsewhere_and_reports_an_unsynced_checkout(self) -> None:
         other = self.cwd.parent / "other"
