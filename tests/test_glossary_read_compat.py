@@ -1440,6 +1440,8 @@ class TestTrailSchemaV4(unittest.TestCase):
         self.assertEqual(trail.summarize_trail(repo="acme-api", db_path=db)["by_workstream"], {"ws-a": 1, "ws-b": 1})
         self.assertEqual(trail.workstream_modes_from_trail(["ws-a"], db_path=db)["ws-a"]["mode"], "bug")
         self.assertEqual(trail.workstream_repos_from_trail(["ws-a", "ws-b"], db_path=db), {"ws-a": "acme-api"})
+        # `None` would mean the governing read failed on the pre-v4 `tenant` column (trail unknown).
+        self.assertEqual(trail.governing_decisions_from_trail(["ws-a", "ws-b"], db_path=db), {"ws-a": [], "ws-b": []})
         recall = trail.recall_decisions(repo="acme-api", query="gateway", exclude_workstream="ws-a", db_path=db)
         self.assertEqual((recall["filters"]["exclude_workstream"], [i["workstream"] for i in recall["items"]]),
                          ("ws-a", ["ws-b"]))

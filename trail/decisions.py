@@ -644,6 +644,63 @@ def merged_prs_from_trail(
     return {t: _dedupe_merged(v) for t, v in out.items()}
 
 
+# Every panel / design decision the workstream summary reads: the exact `spawn_verify` / `verify_panel_consensus`
+# names plus a case-insensitive ``design`` superset of the design approval / revision names (consumers re-filter).
+# ``{ws}`` is the `decisions` Workstream column (`workstream_column`, so a pre-v4 store reads as is).
+_GOVERNING_SQL = (
+    "SELECT * FROM decisions WHERE {ws} IN ({workstreams}) "
+    "AND (decision IN ('spawn_verify', 'verify_panel_consensus') "
+    "OR decision LIKE '%design%') ORDER BY ts DESC, rowid DESC"
+)
+_GOVERNING_CHUNK = 500  # workstreams per statement, well under SQLite's bound-variable limit
+
+
+def _governing_rows(conn: sqlite3.Connection, workstreams: list[str]) -> list[dict[str, Any]]:
+    """Enriched governing rows of ``workstreams`` (chunked ``IN``, newest first per workstream) in one read
+    transaction, so the rows and their supersession map come from one committed WAL revision."""
+    conn.execute("BEGIN")
+    try:
+        col = workstream_column(conn, "decisions")
+        rows: list[sqlite3.Row] = []
+        for start in range(0, len(workstreams), _GOVERNING_CHUNK):
+            chunk = workstreams[start:start + _GOVERNING_CHUNK]
+            sql = _GOVERNING_SQL.format(ws=col, workstreams=",".join("?" for _ in chunk))
+            rows += conn.execute(sql, chunk).fetchall()
+        return enrich(conn, rows)
+    finally:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
+
+
+def governing_decisions_from_trail(
+    workstreams: Iterable[str], *, db_path: Optional[Path] = None
+) -> dict[str, Optional[list[dict[str, Any]]]]:
+    """``{workstream: rows}``: every panel and design decision of each workstream, newest first, never windowed.
+
+    Rows are enriched like `query_decisions`, so supersession counts any later row whatever its decision.
+    One read-only connection and read transaction for all workstreams: an absent `trail.db` yields ``[]`` per
+    workstream and is never created (or migrated); an unreadable, non-regular or corrupt one yields ``None`` per
+    workstream (trail unknown).
+    """
+    wanted = _wanted_workstreams(workstreams)
+    if not wanted:
+        return {}
+    out: dict[str, Optional[list[dict[str, Any]]]] = {t: [] for t in wanted}
+    try:
+        path = resolve_db_path(db_path)
+        if not trail_db_exists(path):
+            return out
+        with closing(query_trail_ro(path)) as conn:
+            items = _governing_rows(conn, wanted)
+    except (sqlite3.Error, OSError):
+        return dict.fromkeys(wanted)
+    for item in items:
+        rows = out.get(item["workstream"])
+        if rows is not None:
+            rows.append(item)
+    return out
+
+
 # --- Mechanical Verification `mechanical_verify` receipts (read-only) ----------------------------------------
 
 _ACTIVE_DV_SQL = (

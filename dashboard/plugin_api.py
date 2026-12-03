@@ -459,11 +459,16 @@ def metrics_history(
 def cards(
     session_id: Optional[str] = Query(None),
     workstream: Optional[str] = Query(None),
-    limit: int = Query(100, ge=1, le=200),
+    limit: Optional[int] = Query(None, ge=1, le=2000),
+    ungrouped: bool = Query(False),
     profile: Optional[str] = Query(None),
     tenant: Optional[str] = Query(None, include_in_schema=False),
 ):
     """Kanban cards for the focused chat session or workstream.
+
+    A ``workstream`` (and / or ``session_id``) scope returns every live card of its workstreams unless ``limit`` is
+    given; ``ungrouped=true`` with a ``session_id`` returns that session's workstream-less cards. Only the unscoped
+    view keeps the newest 100 by default.
 
     ``workstreams[workstream].mechanical_verifications`` (read-only Mechanical Verification summaries: completed receipts with
     timings, merged with active live Mechanical Verification progress) are re-scrubbed here, and the opt-in `summaries.db` fields
@@ -471,7 +476,9 @@ def cards(
     serializer. Due `pending` summaries kick the background drainer without blocking; nothing is ever enqueued here.
     """
     _reject_retired_tenant(tenant)
-    result = _metrics.thread_cards(_kanban_db(), session_id=session_id, workstream=workstream, limit=limit)
+    result = _metrics.thread_cards(
+        _kanban_db(), session_id=session_id, workstream=workstream, limit=limit, ungrouped=ungrouped
+    )
     for entry in (result.get("workstreams") or {}).values():
         if isinstance(entry, dict) and "mechanical_verifications" in entry:
             entry["mechanical_verifications"] = _scrub_public(entry["mechanical_verifications"])
@@ -483,6 +490,32 @@ def cards(
     return _scrub_public(result)
 
 
+@router.get("/workstreams")
+def workstreams(
+    session_id: Optional[str] = Query(None),
+    profile: Optional[str] = Query(None),
+    tenant: Optional[str] = Query(None, include_in_schema=False),
+):
+    """Workstream-first collapsed summaries of every workstream of the focused chat session (no card payloads).
+
+    ``{session_id, workstreams: [...], counts}``; a missing or blank ``session_id`` fails closed to the empty
+    payload. Opt-in names and attention subtitles are re-checked against the barrier, path keys never leave, and
+    the whole payload goes through the public serializer. The retired ``tenant`` query parameter fails closed (422).
+    """
+    _reject_retired_tenant(tenant)
+    result = _metrics.session_workstreams(_kanban_db(), session_id=session_id)
+    for entry in result.get("workstreams") or []:
+        for field in _SUMMARY_TEXT_FIELDS:
+            if not _barrier_clean(entry.get(field)):
+                entry[field] = None
+        for key in _SUMMARY_FORBIDDEN_KEYS:
+            entry.pop(key, None)
+    _kick_summary_drainer()
+    return _scrub_public(result)
+
+
+_SUMMARY_TEXT_FIELDS = ("display_name", "attention_subtitle")
+_SUMMARY_FORBIDDEN_KEYS = ("cards", "mechanical_verifications", "report_path")
 _CARD_SUMMARY_FIELDS = ("display_title", "attention_summary", "watchdog_alert")
 _WORKSTREAM_SUMMARY_MAPS = ("unit_names", "panel_summaries", "gate_summaries")
 

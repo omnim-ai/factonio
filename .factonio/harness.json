@@ -632,6 +632,7 @@
       "GET /trail",
       "GET /trail/audit",
       "GET /trail/{decision_id}",
+      "GET /workstreams",
       "GET /workstreams/{workstream}/report",
       "PATCH /repos/{slug}",
       "POST /arenas/evaluate",

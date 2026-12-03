@@ -10,9 +10,9 @@ from __future__ import annotations
 import os
 import sqlite3
 import stat
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import Any, Callable, Iterable, Optional, Sequence, Union
+from typing import Any, Callable, Iterable, Iterator, Optional, Sequence, Union
 
 from .vocabulary import INACTIVE_CARD_STATUSES as INACTIVE_CARD_STATUSES  # re-export for callers
 from .vocabulary import WORKER_PROFILE, canonical_or_legacy
@@ -110,6 +110,23 @@ def chunked_in_query(
         sql = sql_template.format(placeholders=",".join("?" for _ in chunk))
         rows.extend(conn.execute(sql, [*prefix_params, *chunk, *suffix_params]).fetchall())
     return rows
+
+
+@contextmanager
+def read_snapshot(conn: Optional[sqlite3.Connection]) -> Iterator[None]:
+    """Hold one deferred read transaction on ``conn`` so every read inside sees one committed WAL revision.
+
+    Always rolled back on exit (reads only); a ``None`` connection or one already inside a transaction is a no-op.
+    """
+    if conn is None or conn.in_transaction:
+        yield
+        return
+    conn.execute("BEGIN")
+    try:
+        yield
+    finally:
+        if conn.in_transaction:
+            conn.execute("ROLLBACK")
 
 
 def table_columns(conn: sqlite3.Connection, table: str, *, strict: bool = False) -> set[str]:
@@ -239,32 +256,101 @@ def query_local_verify_cards(
         return "unreadable", [], {}
 
 
+def _open_strict(db_path: PathLike, open_ro: Optional[RoOpener]) -> tuple[str, Optional[sqlite3.Connection]]:
+    """``("ok", conn)``, ``("missing", None)`` or ``("unreadable", None)`` (strict: never a raise)."""
+    try:
+        conn = open_ro(db_path) if open_ro is not None else open_kanban_ro(Path(db_path), strict=True)
+    except (sqlite3.Error, OSError):
+        return "unreadable", None
+    return ("ok", conn) if conn is not None else ("missing", None)
+
+
 def query_workstream_cards(
     db_path: Path,
     *,
     workstream: str,
     assignee: str = WORKER_PROFILE,
     open_ro: Optional[RoOpener] = None,
+    conn: Optional[sqlite3.Connection] = None,
 ) -> tuple[str, list[dict[str, Any]], RunsByTask]:
     """Every card of one ``workstream`` (chronological) plus their runs, strictly read-only.
 
     Returns ``("ok", tasks, runs_by_task)``, ``("missing", [], {})`` when `kanban.db` is absent (never
     created), or ``("unreadable", [], {})`` for a corrupt, directory, dangling or otherwise unopenable DB.
+    A supplied ``conn`` is reused (and left open) instead of opening `kanban.db` again.
     """
     if not isinstance(workstream, str):
         raise ValueError(f"workstream must be a string; got {type(workstream).__name__}")
+    status, tasks_by_workstream, runs = query_workstreams_cards(
+        db_path, workstreams=[workstream], assignee=assignee, conn=conn, open_ro=open_ro
+    )
+    return status, tasks_by_workstream.get(workstream, []), runs
+
+
+_FULL_CARD_COLUMNS = (
+    f"rowid AS seq, id, title, assignee, status, {WORKSTREAM_SELECT}, session_id, skills, model_override, "
+    "provider_override, block_kind, created_at, started_at, completed_at, result, body"
+)
+
+
+def _workstreams_rows(
+    conn: sqlite3.Connection, workstreams: list[str], assignee: str, include_card_fields: bool
+) -> dict[str, list[dict[str, Any]]]:
+    columns = _CARD_COLUMNS
+    if include_card_fields:
+        extra = ", last_failure_error" if "last_failure_error" in table_columns(conn, "tasks") else ""
+        columns = _FULL_CARD_COLUMNS + extra
+    rows = chunked_in_query(
+        conn,
+        f"SELECT {columns} FROM tasks WHERE assignee = ? AND {KANBAN_WORKSTREAM_COLUMN} IN ({{placeholders}}) "
+        "ORDER BY created_at ASC, rowid ASC",
+        workstreams,
+        prefix_params=[assignee],
+    )
+    out: dict[str, list[dict[str, Any]]] = {t: [] for t in workstreams}
+    for row in rows:
+        out[row["workstream"]].append(dict(row))
+    return out
+
+
+def query_workstreams_cards(
+    db_path: Path,
+    *,
+    workstreams: Sequence[str],
+    assignee: str = WORKER_PROFILE,
+    conn: Optional[sqlite3.Connection] = None,
+    open_ro: Optional[RoOpener] = None,
+    include_card_fields: bool = False,
+) -> tuple[str, dict[str, list[dict[str, Any]]], RunsByTask]:
+    """Every card (archived included, chronological) of each of ``workstreams`` plus one runs map.
+
+    One batch read over Hermes's ``idx_tasks_tenant`` (chunked ``IN``) and one chunked `load_runs_by_task`. A
+    supplied ``conn`` is reused and never closed; otherwise `kanban.db` is opened once, strictly read-only.
+    Statuses match `query_workstream_cards`: ``"ok"``, ``"missing"`` (absent DB) or ``"unreadable"`` (any open /
+    query failure); a failure always yields empty tasks and runs. ``include_card_fields`` selects the full Thread
+    Card column set so one read feeds both snapshots and card serialization.
+    """
+    if not all(isinstance(t, str) for t in workstreams):
+        raise ValueError("workstreams must be strings")
+    wanted = sorted(set(workstreams))
+    if conn is not None:
+        return _workstreams_read(conn, wanted, assignee, include_card_fields)
+    status, own = _open_strict(db_path, open_ro)
+    if own is None:
+        return status, {}, {}
+    with closing(own):
+        return _workstreams_read(own, wanted, assignee, include_card_fields)
+
+
+def _workstreams_read(
+    conn: sqlite3.Connection, workstreams: list[str], assignee: str, include_card_fields: bool
+) -> tuple[str, dict[str, list[dict[str, Any]]], RunsByTask]:
     try:
-        conn = open_ro(db_path) if open_ro is not None else open_kanban_ro(Path(db_path), strict=True)
-    except (sqlite3.Error, OSError):
-        return "unreadable", [], {}
-    if conn is None:
-        return "missing", [], {}
-    try:
-        with closing(conn):
-            tasks = _card_rows(conn, ["assignee = ?", f"{KANBAN_WORKSTREAM_COLUMN} = ?"], [assignee, workstream])
-            return "ok", tasks, (load_runs_by_task(conn, [t["id"] for t in tasks]) if tasks else {})
+        tasks = _workstreams_rows(conn, workstreams, assignee, include_card_fields) if workstreams else {}
+        ids = [t["id"] for rows in tasks.values() for t in rows]
+        return "ok", tasks, (load_runs_by_task(conn, ids) if ids else {})
     except sqlite3.Error:
-        return "unreadable", [], {}
+        return "unreadable", {}, {}
 
 
 def find_idempotent_task(db_path: Path, idempotency_key: Any) -> Optional[str]:
