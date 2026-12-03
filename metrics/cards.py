@@ -3,7 +3,7 @@ additive workstream (mode, report, fix-round budget, merged PRs) and `/arena` su
 
 Patchable seams (``list_repos``, ``resolve_default_max_retries``, ``get_root_hermes_home_path``,
 ``list_arena_summaries``, ``workstream_modes_from_trail``, ``workstream_repos_from_trail``, ``merged_prs_from_trail``,
-``mechanical_verify_from_trail``,
+``mechanical_verify_from_trail``, ``governing_decisions_from_trail``,
 ``read_live_check_progress``, ``_open_ro``, ``_table_columns``, ``logger``) are looked up on the `metrics` facade at call time, so
 ``mock.patch("factonio.metrics.<name>")`` reaches them.
 """
@@ -16,13 +16,20 @@ import sqlite3
 import stat
 import sys
 import time
-from contextlib import closing
+from contextlib import closing, nullcontext
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from ..config import infer_model_vendor, resolve_repo_max_retries
-from ..store_kanban import chunked_in_query, load_runs_by_task, query_tenant_cards
+from ..store_kanban import (
+    chunked_in_query,
+    load_runs_by_task,
+    open_kanban_ro,
+    query_tenant_cards,
+    query_tenants_cards,
+    read_snapshot,
+)
 from ..trail import merge_live_gates
 from ..validators import OWNER_REPO_RE, SLUG_RE, safe_tenant_dirname
 from ..verification import (
@@ -45,9 +52,21 @@ from ..vocabulary import (
     VERIFY_PHASES,
     WORKER_PROFILE,
     contains_holdout_reference,
-    normalize_card_phase,
 )
 from .card_summaries import enrich_with_summaries, latest_run_starts
+from .workstream_summary import (
+    barrier_str,
+    card_unit_key,
+    empty_session,
+    is_superseded_block,
+    is_superseded_verdict,
+    key_is_merged,
+    order_workstreams,
+    positive_int,
+    session_counts,
+    summarize_workstream,
+    tenant_unresolved_attention,
+)
 
 
 def _facade() -> ModuleType:
@@ -69,238 +88,13 @@ def _empty_counts() -> dict[str, int]:
     return counts
 
 
-# --- Unit-scoped attention (pure core; mirrors desktop `deliveryUnitKey` / `isSupersededVerdict` / `isAttention`)
-_UNIT_PHASES = frozenset({"build", "verify-code", "verify-behavior"})
-_ATTENTION_STATUSES = frozenset({"blocked", "triage"})
-_OPEN_VERDICTS = REJECT_VERDICTS | INCONCLUSIVE_VERDICTS
-
-
-def _norm_phase(card: Mapping[str, Any]) -> Any:
-    """``card["phase"]`` with canonical / legacy spellings folded onto the canonical key (raw value otherwise)."""
-    phase = card.get("phase")
-    try:
-        return normalize_card_phase(phase)
-    except ValueError:
-        return phase
-
-
-def _barrier_str(value: Any) -> Optional[str]:
-    """``value`` when it is a non-blank string that does not mention holdout (desktop `barrierStr`)."""
-    if isinstance(value, str) and value.strip() and not contains_holdout_reference(value):
-        return value
-    return None
-
-
-def _target_unit_key(card: Mapping[str, Any]) -> Optional[str]:
-    """``pr:<repo_lower>#<n>``, else ``local:<branch>``, else ``None``."""
-    pr = card.get("pr")
-    if isinstance(pr, Mapping) and _positive_int(pr.get("number")) is not None:
-        return f"pr:{(_barrier_str(pr.get('repo')) or '').strip().lower()}#{pr['number']}"
-    local = card.get("local_target")
-    branch = _barrier_str(local.get("branch")) if isinstance(local, Mapping) else None
-    return f"local:{branch}" if branch else None
-
-
-def _unit_slug(card: Mapping[str, Any]) -> Optional[str]:
-    """Barrier-safe, trimmed, lower-cased ``unit`` slug (desktop ``unitSlug``)."""
-    raw = _barrier_str(card.get("unit"))
-    return raw.strip().lower() if raw else None
-
-
-def _can_inherit_parent(
-    node: Mapping[str, Any], parent: Mapping[str, Any], active_unit: Optional[str]
-) -> bool:
-    """May targetless ``node`` inherit ``parent``'s unit (desktop ``canInheritParent``)?
-
-    Distinct slugs never fold; build -> build needs equal slugs, or (both unstamped) a
-    parent that owns no PR / local branch yet.
-    """
-    parent_unit = _unit_slug(parent)
-    if active_unit and parent_unit and active_unit != parent_unit:
-        return False
-    if _norm_phase(node) != "build" or _norm_phase(parent) != "build":
-        return True
-    if active_unit or parent_unit:
-        return active_unit == parent_unit
-    return _target_unit_key(parent) is None
-
-
-def _next_unit_parent(
-    node: Mapping[str, Any],
-    parents: Iterable[Any],
-    cards_by_id: Mapping[str, Mapping[str, Any]],
-    seen: set[str],
-    active_unit: Optional[str],
-) -> Optional[Mapping[str, Any]]:
-    """The next unvisited, inheritable delivery-unit parent of ``node``, consuming ``parents`` lazily."""
-    for pid in parents:
-        parent = cards_by_id.get(str(pid))
-        if (
-            parent is not None
-            and _norm_phase(parent) in _UNIT_PHASES
-            and str(parent.get("id")) not in seen
-            and _can_inherit_parent(node, parent, active_unit)
-        ):
-            return parent
-    return None
-
-
-def _accept_inherited_key(node: Mapping[str, Any], key: str, merged_prs: Sequence[Any]) -> bool:
-    """May ``node`` take ``key`` from a parent? Never ``unlinked``, and a targetless Build card
-    never folds into an already-merged PR unit (desktop ``canUseInheritedKey``)."""
-    if key == "unlinked":
-        return False
-    return not (_norm_phase(node) == "build" and _key_is_merged(key, merged_prs))
-
-
-def _exhausted_unit_key(node: Mapping[str, Any]) -> str:
-    return f"card:{node.get('id')}" if _norm_phase(node) == "build" else "unlinked"
-
-
-def _card_unit_key(
-    card: Mapping[str, Any], cards_by_id: Mapping[str, Mapping[str, Any]], *, merged_prs: Iterable[Any] = ()
-) -> str:
-    """Delivery unit of ``card``: target key -> cycle-safe parent unit -> ``card:<id>`` (build) -> ``unlinked``.
-
-    Iterative depth-first walk over ``parents`` with one shared ``seen`` set (no recursion limit). A
-    card's key is its target, else the first parent key it accepts (``_accept_inherited_key`` against
-    ``merged_prs``), else ``_exhausted_unit_key``; each hop must pass ``_can_inherit_parent`` against the
-    first ``unit`` slug on the walk. Non-unit phases get ``other:<phase>`` so they never share a unit
-    with delivery cards.
-    """
-    if _norm_phase(card) not in _UNIT_PHASES:
-        return f"other:{card.get('phase')}"
-    merged = tuple(merged_prs) if merged_prs else ()
-    seen: set[str] = set()
-    stack: list[tuple[Mapping[str, Any], Optional[Iterable[Any]], Optional[str]]] = [
-        (card, None, _unit_slug(card))
-    ]
-    resolved: Optional[str] = None
-    while stack:
-        node, parents, active_unit = stack[-1]
-        if parents is None:
-            resolved = _target_unit_key(node)
-            if resolved:
-                stack.pop()
-                continue
-            seen.add(str(node.get("id")))
-            raw = node.get("parents")
-            parents = iter(raw if isinstance(raw, list) else ())
-            stack[-1] = (node, parents, active_unit)
-        elif resolved is not None:
-            if _accept_inherited_key(node, resolved, merged):
-                stack.pop()
-                continue
-            resolved = None
-        parent = _next_unit_parent(node, parents, cards_by_id, seen, active_unit)
-        if parent is not None:
-            stack.append((parent, None, active_unit or _unit_slug(parent)))
-            continue
-        stack.pop()
-        resolved = _exhausted_unit_key(node)
-    return resolved or "unlinked"
-
-
-def _chrono_key(card: Mapping[str, Any]) -> tuple[float, str]:
-    created = card.get("created_at")
-    if isinstance(created, bool) or not isinstance(created, (int, float)) or created != created:
-        return (0.0, str(card.get("id")))
-    return (float(created), str(card.get("id")))
-
-
-def _is_superseded_in_unit(card: Mapping[str, Any], unit_cards: Iterable[Mapping[str, Any]]) -> bool:
-    """A strictly newer build or same-phase card of ``card``'s unit exists (panel peers never count)."""
-    panel_id = card.get("panel_id")
-    mine = _chrono_key(card)
-    phases = ("build", _norm_phase(card))
-    return any(
-        other.get("id") != card.get("id")
-        and _norm_phase(other) in phases
-        and _chrono_key(other) > mine
-        and not (panel_id and other.get("panel_id") == panel_id)
-        for other in unit_cards
-    )
-
-
-def _is_superseded_verdict(card: Mapping[str, Any], unit_cards: Iterable[Mapping[str, Any]]) -> bool:
-    """A reject / inconclusive is superseded by a strictly newer build or same-phase card of its unit."""
-    return card.get("verdict") in _OPEN_VERDICTS and _is_superseded_in_unit(card, unit_cards)
-
-
-def _is_hard_block(card: Mapping[str, Any]) -> bool:
-    status = card.get("status")
-    return status == "triage" or (status == "blocked" and card.get("block_kind") != "needs_input")
-
-
-def _is_superseded_block(card: Mapping[str, Any], unit_cards: Iterable[Mapping[str, Any]]) -> bool:
-    """A delivery-unit non-``needs_input`` block or triage card is superseded like a verdict.
-
-    ``needs_input`` blocks and shared framing cards (Define / Design) never are.
-    """
-    return _is_hard_block(card) and _norm_phase(card) in _UNIT_PHASES and _is_superseded_in_unit(card, unit_cards)
-
-
-def _parse_pr_unit_key(unit_key: str) -> Optional[tuple[str, int]]:
-    """``(repo_lower, number)`` of a ``pr:<repo_lower>#<n>`` unit key, else ``None``."""
-    if not unit_key.startswith("pr:"):
-        return None
-    repo, _, number = unit_key[3:].rpartition("#")
-    return (repo, int(number)) if number.isdigit() and int(number) >= 1 else None
-
-
-def _merged_pr_matches(entry: Any, repo: str, number: int) -> bool:
-    """A ``merged_prs`` entry names PR ``number``; a blank repo on either side matches within the tenant."""
-    if not isinstance(entry, Mapping) or _positive_int(entry.get("number")) != number:
-        return False
-    other = entry.get("repo")
-    other_repo = other.strip().lower() if isinstance(other, str) else ""
-    return not repo or not other_repo or other_repo == repo
-
-
-def _key_is_merged(unit_key: str, merged_prs: Iterable[Any]) -> bool:
-    ref = _parse_pr_unit_key(unit_key)
-    return ref is not None and any(_merged_pr_matches(entry, *ref) for entry in merged_prs)
-
-
-def _is_block_peer_slug(peer: Optional[str], mine: Optional[str], unlinked: bool) -> bool:
-    """May a card stamped ``peer`` supersede a hard block stamped ``mine`` (desktop ``isBlockPeerSlug``)?
-
-    ``unlinked`` is a sentinel, not a shared Unit: there only an equal explicit slug matches; elsewhere
-    distinct explicit slugs never do.
-    """
-    if unlinked:
-        return mine is not None and peer == mine
-    return peer is None or mine is None or peer == mine
-
-
-def _block_peers(
-    card: Mapping[str, Any], unit_key: str, unit_cards: Sequence[Mapping[str, Any]]
-) -> list[Mapping[str, Any]]:
-    """The cards that may supersede hard block ``card``: its unit, within explicit ``unit`` boundaries."""
-    mine = _unit_slug(card)
-    unlinked = unit_key == "unlinked"
-    return [other for other in unit_cards if _is_block_peer_slug(_unit_slug(other), mine, unlinked)]
-
-
-def _card_needs_attention(card: Mapping[str, Any], unit_key: str, unit_cards: Sequence[Mapping[str, Any]]) -> bool:
-    if card.get("status") in _ATTENTION_STATUSES and not _is_superseded_block(
-        card, _block_peers(card, unit_key, unit_cards)
-    ):
-        return True
-    return card.get("verdict") in _OPEN_VERDICTS and not _is_superseded_verdict(card, unit_cards)
-
-
-def _tenant_unresolved_attention(tenant_cards: Sequence[Mapping[str, Any]], merged_prs: Sequence[Any] = ()) -> int:
-    by_id = {str(c.get("id")): c for c in tenant_cards}
-    keyed = [(c, _card_unit_key(c, by_id, merged_prs=merged_prs)) for c in tenant_cards]
-    units: dict[str, list[Mapping[str, Any]]] = {}
-    for card, key in keyed:
-        units.setdefault(key, []).append(card)
-    return sum(
-        1
-        for card, key in keyed
-        if not _key_is_merged(key, merged_prs) and _card_needs_attention(card, key, units[key])
-    )
+# Legacy private names (older callers and tests); the rules live in the `workstream_summary` pure core.
+_barrier_str = barrier_str
+_positive_int = positive_int
+_card_unit_key = card_unit_key
+_key_is_merged = key_is_merged
+_is_superseded_block = is_superseded_block
+_is_superseded_verdict = is_superseded_verdict
 
 
 def _unresolved_attention_count(
@@ -316,7 +110,7 @@ def _unresolved_attention_count(
     for card in cards:
         by_tenant.setdefault(str(card.get("tenant") or ""), []).append(card)
     merged = merged_prs_by_tenant or {}
-    return sum(_tenant_unresolved_attention(group, merged.get(t) or ()) for t, group in by_tenant.items())
+    return sum(tenant_unresolved_attention(group, merged.get(t) or ()) for t, group in by_tenant.items())
 
 
 def _active_duration_seconds(runs: list[dict[str, Any]], now_ts: float) -> Optional[int]:
@@ -385,10 +179,6 @@ def _report_exists(runs_root: Path, tenant: str) -> bool:
     finally:
         for fd in fds:
             os.close(fd)
-
-
-def _positive_int(value: Any) -> Optional[int]:
-    return value if type(value) is int and value >= 1 else None
 
 
 def _card_repo(card: Mapping[str, Any]) -> Optional[str]:
@@ -505,18 +295,57 @@ _UNIT_FIELDS = (
 TenantSnapshot = Optional[tuple[list[dict[str, Any]], dict[str, list[dict[str, Any]]]]]
 
 
-def _tenant_snapshot(db_path: Optional[Path], tenant: str, assignee: str) -> TenantSnapshot:
+def _tenant_snapshot(
+    db_path: Optional[Path], tenant: str, assignee: str, conn: Optional[sqlite3.Connection] = None
+) -> TenantSnapshot:
     """``(rows with "pr" and "local_target", runs_by_task)`` for every card of ``tenant`` (archived included,
     never paginated); both `card_targets` halves are kept so repo inference sees unpublished local Builds.
 
-    ``None`` when `kanban.db` is missing or unreadable (fail closed).
+    A supplied ``conn`` is reused. ``None`` when `kanban.db` is missing or unreadable (fail closed).
     """
     if db_path is None:
         return None
-    status, tasks, runs = query_tenant_cards(db_path, tenant=tenant, assignee=assignee, open_ro=_facade()._open_ro)
+    status, tasks, runs = query_tenant_cards(
+        db_path, tenant=tenant, assignee=assignee, open_ro=_facade()._open_ro, conn=conn
+    )
     if status != "ok":
         return None
     return [_snapshot_row(t, runs.get(t["id"], [])) for t in tasks], runs
+
+
+def _load_snapshots(
+    conn: Optional[sqlite3.Connection], db_path: Optional[Path], tenants: list[str], assignee: str
+) -> dict[str, TenantSnapshot]:
+    """Every tenant's full snapshot over the request's one connection (``None`` each when it is unusable)."""
+    if conn is None or db_path is None or not tenants:
+        return {t: None for t in tenants}
+    if len(tenants) == 1:
+        return {tenants[0]: _tenant_snapshot(db_path, tenants[0], assignee, conn=conn)}
+    status, tasks, runs = query_tenants_cards(db_path, tenants=tenants, assignee=assignee, conn=conn)
+    if status != "ok":
+        return {t: None for t in tenants}
+    return {t: ([_snapshot_row(r, runs.get(r["id"], [])) for r in tasks.get(t, [])], runs) for t in tenants}
+
+
+def _open_ro_safe(db_path: Optional[Path]) -> Optional[sqlite3.Connection]:
+    """The request's one read-only `kanban.db` connection, or ``None`` (fail closed, never a raise).
+
+    The default opener runs strict and is probed once, so a missing, ``chmod 000``, directory, dangling-symlink or
+    corrupt database reads as absent; a patched ``factonio.metrics._open_ro`` seam is called as-is.
+    """
+    if db_path is None:
+        return None
+    opener = _facade()._open_ro
+    conn: Optional[sqlite3.Connection] = None
+    try:
+        conn = open_kanban_ro(db_path, strict=True) if opener is open_kanban_ro else opener(db_path)
+        if conn is not None:
+            conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchall()
+        return conn
+    except (sqlite3.Error, OSError):
+        if conn is not None:
+            conn.close()
+        return None
 
 
 def _snapshot_row(task: dict[str, Any], runs: list[dict[str, Any]]) -> dict[str, Any]:
@@ -577,18 +406,24 @@ def _resolve_workstreams(
     cards: Sequence[Mapping[str, Any]] = (),
     db_path: Optional[Path] = None,
     assignee: str = WORKER_PROFILE,
+    snapshots: Optional[Mapping[str, TenantSnapshot]] = None,
 ) -> dict[str, dict[str, Any]]:
     """``{tenant: {mode, read_only, report_exists, max_retries, merged_prs,
     mechanical_verifications, closed, closed_reason, units, planned_units}}``; ``mechanical_verifications`` merges completed receipts with
     active live Mechanical Verification progress per ``(repo_slug, target)`` (`merge_live_gates`).
 
-    Strictly read-only (never mkdir, never creates `kanban.db` / `trail.db` / `repos.json` / `config.yaml`).
+    ``snapshots`` are the tenants' full snapshots preloaded on the caller's connection; when omitted they are
+    batch-loaded over one fresh connection. Strictly read-only (never mkdir, never creates `kanban.db` /
+    `trail.db` / `repos.json` / `config.yaml`).
     """
+    if snapshots is None:
+        conn = _open_ro_safe(db_path) if tenants else None
+        with closing(conn) if conn is not None else nullcontext():
+            snapshots = _load_snapshots(conn, db_path, tenants, assignee)
     trail_modes = _facade().workstream_modes_from_trail(tenants, db_path=trail_db)
     runs_root = _facade().get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / "runs"
     repos, default_max = _registry_snapshot() if tenants else ({}, None)
     trail_repos = _facade().workstream_repos_from_trail(tenants, db_path=trail_db)
-    snapshots = {tenant: _tenant_snapshot(db_path, tenant, assignee) for tenant in tenants}
     # Merge correlation spans every tenant card, so closure never depends on the displayed page (`limit`).
     snapshot_rows = [row for snap in snapshots.values() if snap is not None for row in snap[0]]
     merged = _facade().merged_prs_from_trail(
@@ -597,27 +432,64 @@ def _resolve_workstreams(
     )
     gates = _facade().mechanical_verify_from_trail(tenants, db_path=trail_db)
     live = _facade().read_live_check_progress(tenants)
+    page_by_tenant: dict[Any, list[Mapping[str, Any]]] = {}
+    for c in cards:
+        page_by_tenant.setdefault(c.get("tenant"), []).append(c)
     out: dict[str, dict[str, Any]] = {}
     for tenant in tenants:
-        card = _tenant_card_mode(snapshots[tenant], card_modes.get(tenant))
+        snapshot = snapshots.get(tenant)
+        card = _tenant_card_mode(snapshot, card_modes.get(tenant))
         mode = (trail_modes.get(tenant) or {}).get("mode") or card.get("mode")
         entry: dict[str, Any] = {"mode": mode, "read_only": False, "report_exists": False}
         if mode == "investigate":
             entry["read_only"] = True
             entry["report_exists"] = _report_exists(runs_root, tenant)
-        page_cards = [c for c in cards if c.get("tenant") == tenant]
         entry["max_retries"] = _resolve_repo_max_retries(
-            tenant, _repo_cards(snapshots[tenant], page_cards), trail_repos.get(tenant), repos, default_max
+            tenant, _repo_cards(snapshot, page_by_tenant.get(tenant, [])), trail_repos.get(tenant), repos, default_max
         )
         entry["merged_prs"] = merged.get(tenant, [])
         entry["mechanical_verifications"] = merge_live_gates(gates.get(tenant, []), live.get(tenant, []))
         entry.update(_unit_projection(
-            snapshots[tenant], mode=mode, report_exists=entry["report_exists"],
+            snapshot, mode=mode, report_exists=entry["report_exists"],
             max_retries=entry["max_retries"], merged_prs=entry["merged_prs"],
         ))
-        entry["planned_units"] = _define_planned_units(snapshots[tenant], mode)
+        entry["planned_units"] = _define_planned_units(snapshot, mode)
         out[tenant] = entry
     return out
+
+
+Loaded = tuple[dict[str, Any], dict[str, dict[str, Any]], list[str], dict[str, Optional[float]]]
+
+
+def _load_thread_cards(
+    db_path: Path,
+    *,
+    session_id: Optional[str],
+    tenant: Optional[str],
+    assignee: str,
+    limit: Optional[int],
+    ungrouped: bool,
+    trail_db: Optional[Path],
+) -> Loaded:
+    """``({cards, counts}, workstreams, tenants, run starts)`` read over ONE `kanban.db` connection.
+
+    A session scope resolves ``workstreams`` for every tenant of the session, never just the displayed page.
+    """
+    conn = _open_ro_safe(db_path)
+    # One read transaction: the card page and the tenant snapshots see one committed `kanban.db` revision.
+    with closing(conn) if conn is not None else nullcontext(), read_snapshot(conn):
+        result, card_modes, run_starts, scope_tenants = _thread_card_page(
+            conn, session_id=session_id, tenant=tenant, assignee=assignee, limit=limit, ungrouped=ungrouped
+        )
+        # A session-scoped query never surfaces context for a tenant outside its own cards.
+        queried = {tenant} if tenant and session_id is None else set()
+        tenants = sorted({str(c["tenant"]) for c in result["cards"] if c.get("tenant")} | queried | scope_tenants)
+        snapshots = _load_snapshots(conn, db_path, tenants, assignee)
+    workstreams = _resolve_workstreams(
+        tenants, card_modes, trail_db=trail_db, cards=result["cards"], db_path=db_path, assignee=assignee,
+        snapshots=snapshots,
+    )
+    return result, workstreams, tenants, run_starts
 
 
 def thread_cards(
@@ -626,23 +498,22 @@ def thread_cards(
     session_id: Optional[str] = None,
     tenant: Optional[str] = None,
     assignee: str = WORKER_PROFILE,
-    limit: int = 100,
+    limit: Optional[int] = None,
     trail_db: Optional[Path] = None,
+    ungrouped: bool = False,
 ) -> dict[str, Any]:
-    """Return Factonio Kanban cards for a chat session (or all active cards if omitted).
+    """Return Factonio Kanban cards for a chat session, one workstream ``tenant`` (or all active cards if omitted).
 
-    Additive read-only context: ``workstreams`` (mode per in-scope tenant, plus an explicitly queried
+    ``tenant`` (optionally ANDed with ``session_id``) returns that workstream's complete live card set and a
+    ``session_id`` scope every card of every session workstream, unclipped unless ``limit`` is given; ``ungrouped``
+    (with ``session_id``) returns the session's untenanted cards. The unscoped view keeps the newest ``limit``
+    (default 100). Additive read-only context: ``workstreams`` (every in-scope tenant, plus an explicitly queried
     ``tenant``), ``arenas`` (Dashboard-safe `/arena` summaries for the same tenants, newest first) and the
     opt-in `summaries.db` names / attention summaries (`card_summaries`; never created or enqueued here).
     """
-    result, card_modes, run_starts = _thread_card_rows(
-        db_path, session_id=session_id, tenant=tenant, assignee=assignee, limit=limit
-    )
-    # A session-scoped query never surfaces context for a tenant outside its own cards.
-    queried = {tenant} if tenant and session_id is None else set()
-    tenants = sorted({str(c["tenant"]) for c in result["cards"] if c.get("tenant")} | queried)
-    workstreams = _resolve_workstreams(
-        tenants, card_modes, trail_db=trail_db, cards=result["cards"], db_path=db_path, assignee=assignee
+    result, workstreams, tenants, run_starts = _load_thread_cards(
+        db_path, session_id=session_id, tenant=tenant, assignee=assignee, limit=limit, ungrouped=ungrouped,
+        trail_db=trail_db,
     )
     for card in result["cards"]:
         card["workstream_mode"] = (workstreams.get(str(card.get("tenant") or "")) or {}).get("mode")
@@ -655,6 +526,42 @@ def thread_cards(
     return result
 
 
+def session_workstreams(
+    db_path: Path,
+    *,
+    session_id: Optional[str],
+    assignee: str = WORKER_PROFILE,
+    trail_db: Optional[Path] = None,
+) -> dict[str, Any]:
+    """Tenant-first collapsed summaries of every live workstream of chat ``session_id`` (`GET /workstreams`).
+
+    ``{session_id, workstreams: [...], counts: {all, active, attention, done, unresolved_attention, total_cards}}``,
+    ordered ``attention -> active -> completed`` then newest activity: never ``cards``, never
+    ``mechanical_verifications``, never ``report_path``. A blank / missing ``session_id`` fails closed to the
+    empty payload; `kanban.db` is opened at most once and a missing or unreadable one reads as empty.
+    """
+    sid = session_id.strip() if isinstance(session_id, str) else ""
+    if not sid:
+        return empty_session()
+    result, workstreams, tenants, run_starts = _load_thread_cards(
+        db_path, session_id=sid, tenant=None, assignee=assignee, limit=None, ungrouped=False, trail_db=trail_db
+    )
+    cards = result["cards"]
+    enrich_with_summaries(cards, workstreams, run_starts)
+    trail_rows = _facade().governing_decisions_from_trail(tenants, db_path=trail_db)
+    repos = sorted({str(c["pr"]["repo"]) for c in cards if isinstance(c.get("pr"), dict) and c["pr"].get("repo")})
+    by_tenant: dict[str, list[dict[str, Any]]] = {}
+    for card in cards:
+        tenant = card.get("tenant")
+        by_tenant.setdefault(tenant if isinstance(tenant, str) and tenant.strip() else "", []).append(card)
+    summaries = [
+        summarize_workstream(t, group, workstreams.get(t), trail_rows.get(t, []), repos=repos)
+        for t, group in by_tenant.items()
+    ]
+    ordered = order_workstreams(summaries)
+    return {"session_id": sid, "workstreams": ordered, "counts": session_counts(ordered)}
+
+
 def _arena_summaries(tenants: list[str], db_path: Path) -> list[dict[str, Any]]:
     if not tenants:
         return []
@@ -664,23 +571,18 @@ def _arena_summaries(tenants: list[str], db_path: Path) -> list[dict[str, Any]]:
         return []
 
 
-def _session_scope(
-    conn: sqlite3.Connection, session_id: str, assignee: str, where: list[str], params: list[Any]
-) -> None:
-    # Include cards directly stamped with session_id, subscribed via kanban_notify_subs,
-    # and sibling cards sharing their tenant. Only live cards of ``assignee`` seed a tenant:
-    # an archived or foreign task reusing a tenant slug must not pull another session's cards in.
-    matched_ids: set[str] = set()
-    seed_tenants_set: set[str] = set()
-    for r in conn.execute(
+def _discover_session_scope(conn: sqlite3.Connection, session_id: str, assignee: str) -> tuple[list[str], list[str]]:
+    """``(sorted tenants, sorted untenanted card ids)`` of chat ``session_id`` (no ``LIMIT``).
+
+    Cards stamped with ``session_id`` or subscribed via ``kanban_notify_subs`` count. Only live cards of
+    ``assignee`` seed a tenant: an archived or foreign task reusing a tenant slug never pulls another session in.
+    """
+    rows = conn.execute(
         "SELECT id, tenant FROM tasks WHERE session_id = ? AND assignee = ? AND status != 'archived'",
         (session_id, assignee),
-    ).fetchall():
-        matched_ids.add(r["id"])
-        if str(r["tenant"] or "").strip():
-            seed_tenants_set.add(r["tenant"])
+    ).fetchall()
     try:
-        for r in conn.execute(
+        rows += conn.execute(
             """
             SELECT t.id, t.tenant
               FROM kanban_notify_subs s
@@ -688,23 +590,28 @@ def _session_scope(
              WHERE s.chat_id = ? AND t.assignee = ? AND t.status != 'archived'
             """,
             (session_id, assignee),
-        ).fetchall():
-            matched_ids.add(r["id"])
-            if str(r["tenant"] or "").strip():
-                seed_tenants_set.add(r["tenant"])
+        ).fetchall()
     except sqlite3.Error:
         pass
+    tenants = {r["tenant"] for r in rows if str(r["tenant"] or "").strip()}
+    loose = {r["id"] for r in rows if not str(r["tenant"] or "").strip()}
+    return sorted(tenants), sorted(loose)
+
+
+def _session_scope(
+    conn: sqlite3.Connection, session_id: str, assignee: str, where: list[str], params: list[Any]
+) -> list[str]:
+    """AND the session scope (its stamped cards, untenanted subscribed cards and every card of its tenants) onto
+    ``where``; returns the session's tenants."""
+    tenants, loose = _discover_session_scope(conn, session_id, assignee)
     clauses = ["session_id = ?"]
     params.append(session_id)
-    if matched_ids:
-        ph_ids = ",".join("?" for _ in matched_ids)
-        clauses.append(f"id IN ({ph_ids})")
-        params.extend(sorted(matched_ids))
-    if seed_tenants_set:
-        ph_t = ",".join("?" for _ in seed_tenants_set)
-        clauses.append(f"tenant IN ({ph_t})")
-        params.extend(sorted(seed_tenants_set))
+    for column, values in (("id", loose), ("tenant", tenants)):
+        if values:
+            clauses.append(f"{column} IN ({','.join('?' for _ in values)})")
+            params.extend(values)
     where.append("(" + " OR ".join(clauses) + ")")
+    return tenants
 
 
 def _card_parents(conn: sqlite3.Connection, task_ids: list[Any]) -> dict[str, list[str]]:
@@ -799,42 +706,57 @@ def _thread_card(
     }
 
 
-def _query_thread_task_rows(
-    conn: sqlite3.Connection, *, session_id: Optional[str], tenant: Optional[str], assignee: str, limit: int
-) -> list[dict[str, Any]]:
-    """Newest-first card rows scoped to ``tenant`` (or the chat ``session_id``) for ``assignee``.
+_UNSCOPED_LIMIT = 100
 
-    Archived cards (closed PRs, archived workstreams) leave every live view here, at the SQL boundary.
+
+def _query_thread_task_rows(
+    conn: sqlite3.Connection,
+    *,
+    session_id: Optional[str],
+    tenant: Optional[str],
+    assignee: str,
+    limit: Optional[int],
+    ungrouped: bool = False,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    """``(newest-first card rows, session tenants)`` scoped to ``tenant`` and / or chat ``session_id`` for ``assignee``.
+
+    Archived cards (closed PRs, archived workstreams) leave every live view here, at the SQL boundary. Only the
+    unscoped view is clipped by default; ``ungrouped`` needs a session and no tenant (fail closed otherwise).
     """
     where = ["assignee = ?", "status != 'archived'"]
     params: list[Any] = [assignee]
+    if ungrouped and (tenant or session_id is None):
+        return [], []
     if tenant:
         where.append("tenant = ?")
         params.append(tenant)
+    elif ungrouped:
+        where.append("(tenant IS NULL OR TRIM(tenant, char(9, 10, 11, 12, 13, 32)) = '')")
+    tenants: list[str] = []
     if session_id is not None:
         # An explicit session_id always applies (ANDed with any tenant); a blank one fails closed.
         session_id = session_id.strip()
         if not session_id:
-            return []
-        _session_scope(conn, session_id, assignee, where, params)
+            return [], []
+        tenants = _session_scope(conn, session_id, assignee, where, params)
+    elif not tenant and limit is None:
+        limit = _UNSCOPED_LIMIT
 
     task_cols = _facade()._table_columns(conn, "tasks")
     task_extra = ", last_failure_error" if "last_failure_error" in task_cols else ""
-    return [
-        dict(r)
-        for r in conn.execute(
-            f"""
-            SELECT id, title, assignee, status, tenant, session_id, skills,
-                   model_override, provider_override, block_kind,
-                   created_at, started_at, completed_at, result, body{task_extra}
-              FROM tasks
-             WHERE {' AND '.join(where)}
-             ORDER BY created_at DESC
-             LIMIT ?
-            """,
-            [*params, int(limit)],
-        ).fetchall()
-    ]
+    clip = " LIMIT ?" if limit is not None else ""
+    rows = conn.execute(
+        f"""
+        SELECT id, title, assignee, status, tenant, session_id, skills,
+               model_override, provider_override, block_kind,
+               created_at, started_at, completed_at, result, body{task_extra}
+          FROM tasks
+         WHERE {' AND '.join(where)}
+         ORDER BY created_at DESC{clip}
+        """,
+        [*params, int(limit)] if limit is not None else params,
+    ).fetchall()
+    return [dict(r) for r in rows], ([] if tenant or ungrouped else tenants)
 
 
 def _build_thread_cards(
@@ -863,32 +785,35 @@ def _build_thread_cards(
     return {"cards": cards, "counts": counts}
 
 
-def _thread_card_rows(
-    db_path: Path,
+Page = tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, Optional[float]], set[str]]
+
+
+def _thread_card_page(
+    conn: Optional[sqlite3.Connection],
     *,
     session_id: Optional[str],
     tenant: Optional[str],
     assignee: str,
-    limit: int,
-) -> tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, Optional[float]]]:
-    """``({cards, counts}, {tenant: card-stamped mode}, {card id: latest run start})`` from a read-only
-    `kanban.db` connection; empty when the database is missing or unreadable (fail closed)."""
-    empty: tuple[dict[str, Any], dict[str, dict[str, Any]], dict[str, Optional[float]]] = (
-        {"cards": [], "counts": _empty_counts()}, {}, {}
-    )
+    limit: Optional[int],
+    ungrouped: bool = False,
+) -> Page:
+    """``({cards, counts}, {tenant: card-stamped mode}, {card id: latest run start}, session tenants)`` over the
+    request's connection; empty when the database is missing or unreadable (fail closed)."""
+    empty: Page = ({"cards": [], "counts": _empty_counts()}, {}, {}, set())
+    if conn is None:
+        return empty
     try:
-        conn = _facade()._open_ro(db_path)
-        if conn is None:
-            return empty
-        with closing(conn):
-            rows = _query_thread_task_rows(conn, session_id=session_id, tenant=tenant, assignee=assignee, limit=limit)
-            task_ids = [r["id"] for r in rows]
-            runs_by_task: dict[str, list[dict[str, Any]]] = {}
-            parents_by_child: dict[str, list[str]] = {}
-            if task_ids:
-                runs_by_task = load_runs_by_task(conn, task_ids)
-                parents_by_child = _card_parents(conn, task_ids)
-            card_modes = _stamp_card_modes(rows, runs_by_task)
-            return _build_thread_cards(rows, runs_by_task, parents_by_child), card_modes, latest_run_starts(runs_by_task)
-    except (sqlite3.Error, OSError):
+        rows, tenants = _query_thread_task_rows(
+            conn, session_id=session_id, tenant=tenant, assignee=assignee, limit=limit, ungrouped=ungrouped
+        )
+        task_ids = [r["id"] for r in rows]
+        runs_by_task: dict[str, list[dict[str, Any]]] = {}
+        parents_by_child: dict[str, list[str]] = {}
+        if task_ids:
+            runs_by_task = load_runs_by_task(conn, task_ids)
+            parents_by_child = _card_parents(conn, task_ids)
+        card_modes = _stamp_card_modes(rows, runs_by_task)
+        built = _build_thread_cards(rows, runs_by_task, parents_by_child)
+        return built, card_modes, latest_run_starts(runs_by_task), set(tenants)
+    except sqlite3.Error:
         return empty

@@ -376,6 +376,59 @@ class TestStoreKanban(unittest.TestCase):
                 os.environ.pop("HERMES_KANBAN_DB", None)
                 self.assertEqual(resolve_kanban_db_path(), home / "kanban.db")
 
+    def test_query_tenants_cards_batches_on_one_reused_connection(self):
+        from factonio.store_kanban import open_kanban_ro, query_tenant_cards, query_tenants_cards, read_snapshot
+
+        with isolated_hermes_home() as tmp:
+            db = Path(tmp) / "kanban.db"
+            conn = sqlite3.connect(db)
+            conn.executescript(
+                "CREATE TABLE tasks (id TEXT PRIMARY KEY, title TEXT, assignee TEXT, status TEXT, tenant TEXT,"
+                " session_id TEXT, skills TEXT, model_override TEXT, provider_override TEXT, block_kind TEXT,"
+                " created_at REAL, started_at REAL, completed_at REAL, result TEXT, body TEXT,"
+                " last_failure_error TEXT);"
+                "CREATE TABLE task_runs (id INTEGER PRIMARY KEY, task_id TEXT, started_at REAL, ended_at REAL,"
+                " outcome TEXT, metadata TEXT);"
+            )
+            for i, (tenant, assignee, status) in enumerate([("t1", "factonio", "done"), ("t2", "factonio", "archived"),
+                                                            ("t1", "factonio", "running"), ("t1", "other", "done")]):
+                conn.execute("INSERT INTO tasks (id, title, assignee, status, tenant, created_at, last_failure_error)"
+                             " VALUES (?, 'x', ?, ?, ?, ?, 'err')", (f"c{i}", assignee, status, tenant, 10 - i))
+            conn.execute("INSERT INTO task_runs (task_id, outcome) VALUES ('c2', 'completed')")
+            conn.commit()
+            conn.close()
+            shared = open_kanban_ro(db, strict=True)
+            assert shared is not None
+            state, tasks, runs = query_tenants_cards(db, tenants=["t2", "t1", "t9"], conn=shared,
+                                                     include_card_fields=True)
+            self.assertEqual(state, "ok")
+            self.assertEqual({t: [r["id"] for r in rows] for t, rows in tasks.items()},
+                             {"t1": ["c2", "c0"], "t2": ["c1"], "t9": []})
+            self.assertEqual(tasks["t1"][0]["last_failure_error"], "err")
+            self.assertEqual(list(runs), ["c2"])
+            self.assertEqual(query_tenant_cards(db, tenant="t2", conn=shared)[1][0]["status"], "archived")
+            self.assertNotIn("session_id", query_tenants_cards(db, tenants=["t1"])[1]["t1"][0])
+            self.assertEqual(shared.execute("SELECT COUNT(*) FROM tasks").fetchone()[0], 4, "reused conn stays open")
+            with read_snapshot(shared):
+                self.assertTrue(shared.in_transaction)
+                with read_snapshot(shared):  # nested: reuses the outer transaction
+                    query_tenants_cards(db, tenants=["t1"], conn=shared)
+                self.assertTrue(shared.in_transaction)
+            self.assertFalse(shared.in_transaction)
+            with self.assertRaises(RuntimeError), read_snapshot(shared):
+                raise RuntimeError
+            self.assertFalse(shared.in_transaction)
+            shared.close()
+            self.assertEqual(query_tenants_cards(db, tenants=[]), ("ok", {}, {}))
+            self.assertEqual(query_tenants_cards(Path(tmp) / "nope.db", tenants=["t1"]), ("missing", {}, {}))
+            broken = sqlite3.connect(":memory:")
+            self.assertEqual(query_tenants_cards(db, tenants=["t1"], conn=broken), ("unreadable", {}, {}))
+            broken.close()
+            with self.assertRaises(ValueError):
+                query_tenants_cards(db, tenants=["t1", None])  # type: ignore[list-item]
+            with self.assertRaisesRegex(ValueError, "tenants must be strings"):
+                query_tenants_cards(db, tenants=["t1", []])  # type: ignore[list-item]
+
     def test_table_columns_and_select_list(self):
         from factonio.store_kanban import select_list, table_columns
 
