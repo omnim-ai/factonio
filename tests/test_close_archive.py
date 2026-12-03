@@ -439,14 +439,14 @@ class TestArchiveWorkstream(_Base):
         row = _rows("close_pr")[-1]
         self.assertEqual((row["result"], row["evidence"]["archived_card_ids"]), ("error", ["t_a"]))
 
-    def _race_t_b_during_t_a_archive(self, race: Any) -> dict[str, Any]:
+    def _race_t_b_during_t_a_archive(self, race: Any, cards: Optional[list[Any]] = None, run: Any = None) -> dict[str, Any]:
         from hermes_cli import kanban_db
         from hermes_cli.kanban_db_connect import connect_closing
 
         from factonio.repos import archive_workstream
 
-        _seed([("t_a", "[implement] a", WS, "done", _pr(21)), ("t_b", "[implement] b", WS, "ready", _pr(22)),
-               ("t_c", "[implement] c", WS, "ready", None)])
+        _seed(cards or [("t_a", "[implement] a", WS, "done", _pr(21)), ("t_b", "[implement] b", WS, "ready", _pr(22)),
+                        ("t_c", "[implement] c", WS, "ready", None)])
         real_archive = kanban_db.archive_task
 
         def racing_archive(conn: sqlite3.Connection, tid: str, **kw: Any) -> bool:
@@ -456,7 +456,7 @@ class TestArchiveWorkstream(_Base):
             return real_archive(conn, tid, **kw)
 
         with mock.patch.object(kanban_db, "archive_task", side_effect=racing_archive):
-            return archive_workstream(WS)
+            return (run or (lambda: archive_workstream(WS)))()
 
     def test_card_claimed_mid_loop_refuses_the_rest_and_keeps_its_claim(self):
         res = self._race_t_b_during_t_a_archive(
@@ -522,6 +522,40 @@ class TestArchiveWorkstream(_Base):
                 open_cards = sorted(f["card_id"] for f in trail.audit_trail_evidence(tenant=WS)["findings"]
                                     if f["kind"] == "unclosed_escalation")
                 self.assertEqual(open_cards, ["t_b", "t_x"], "only t_a is resolved: an error row never resolves its PR")
+
+    def test_partial_refusal_resolves_only_the_archived_cards_findings_across_retry(self):
+        from hermes_cli import kanban_db
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        from factonio import trail
+        from factonio.repos import archive_workstream
+
+        def open_cards() -> list[str]:
+            return sorted(f["card_id"] for f in trail.audit_trail_evidence(tenant=WS)["findings"]
+                          if f["kind"] == "unclosed_escalation")
+
+        def claim_t_b(kdb: Any, other: sqlite3.Connection) -> None:
+            self.assertIsNotNone(kdb.claim_task(other, "t_b", expect_assignee="factonio"))
+
+        cards = [("t_a", "[implement] a", WS, "done", _pr(21)), ("t_b", "[verify:diff] b", WS, "ready", _pr(21))]
+        for decision, run in (("archive_workstream", lambda: archive_workstream(WS)),
+                              ("close_pr", lambda: self._close(tenant=WS)[0])):
+            with self.subTest(decision=decision), isolated_hermes_home():
+                for card, pr in (("t_a", None), ("t_b", None), ("t_x", 21)):
+                    trail.log_decision("verify_diff", tenant=WS, repo_slug=REPO, phase="verify", card_id=card,
+                                       why="Diff check rejected", result="reject",
+                                       evidence={"verdict": "reject", **({"pr_number": pr} if pr else {})})
+                res = self._race_t_b_during_t_a_archive(claim_t_b, cards, run)
+                self.assertEqual((res["refused"], res["archived_card_ids"]), (True, ["t_a"]), res)
+                row = _rows(decision)[-1]
+                self.assertEqual((row["result"], row["evidence"]["archived_card_ids"]), ("refused", ["t_a"]))
+                self.assertEqual(open_cards(), ["t_b", "t_x"], "a refusal resolves its archived cards, never its PR")
+                if decision == "archive_workstream":
+                    with connect_closing(db_path=_board()) as conn:
+                        kanban_db.complete_task(conn, "t_b", summary="done", fire_lifecycle_hook=False)
+                        kanban_db.assign_task(conn, "t_b", "other-agent")
+                    self.assertTrue(archive_workstream(WS)["already_archived"])
+                    self.assertEqual(open_cards(), ["t_b", "t_x"])
 
     def test_card_reassigned_mid_loop_is_skipped_untouched(self):
         res = self._race_t_b_during_t_a_archive(lambda kdb, other: kdb.assign_task(other, "t_b", "other-agent"))
@@ -809,10 +843,14 @@ class TestResolvingResults(unittest.TestCase):
         for result in ("superseded", " Abandoned "):
             self.assertEqual(_archived_scope("close_pr", result, {"archived_card_ids": ["t_a", ""]}),
                              (frozenset({"t_a"}), frozenset()))
-        for decision in ("archive_workstream", "close_pr"):  # a partial-archive error row: its cards, never its PRs
+        for decision in ("archive_workstream", "close_pr"):  # a partial error / refused row: its cards, never its PRs
             self.assertEqual(_archived_scope(decision, " Error ", ev), (frozenset({"t_a"}), frozenset()))
-        for decision, result, evidence in (("close_pr", "archived", ev), ("close_pr", "refused", ev),
-                                           ("other", "error", ev), ("archive_workstream", "refused", ev),
+            self.assertEqual(_archived_scope(decision, " Refused ", ev), (frozenset({"t_a"}), frozenset()))
+            for result in ("error", "refused"):  # a partial row listing no archived card resolves nothing
+                self.assertEqual(_archived_scope(decision, result, {**ev, "archived_card_ids": []}),
+                                 (frozenset(), frozenset()))
+        for decision, result, evidence in (("close_pr", "archived", ev), ("other", "refused", ev),
+                                           ("other", "error", ev), ("archive_workstream", "pending", ev),
                                            ("other", "superseded", ev),
                                            ("archive_workstream", "archived", None),
                                            ("archive_workstream", "archived", {"archived_card_ids": "t_a", "pr_numbers": 21})):
