@@ -74,7 +74,8 @@ describe('Trigger 1: a merged PR with stale Retry-2 blocks, triage and question'
     let tree = m.render()
     const ws = section(tree, T1)
     expect([ws.props['data-state'], find(ws, byAttr('data-action', 'toggle-ws'))?.node.props['aria-expanded']]).toEqual(['completed', 'false'])
-    expect(find(ws, byCls('fc-sb-badge'))).toBeNull() // no stale `Needs reply`
+    // The collapsed status badge reads the settled green `Merged`, never a stale `Needs reply`.
+    expect(findAll(ws, byCls('fc-sb-badge')).map(h => [normText(h.node), h.node.props['data-tone']])).toEqual([['Merged', 'ok']])
     expect(find(ws, byCls('fc-sb-attn'))).toBeNull()
     expect([normText(get(pillOf(tree, 'open'), byCls('fc-sb-pill-n'))), pillOf(tree, 'open').props['data-hot']]).toEqual(['0', undefined])
     tree = openWs(m, T1)

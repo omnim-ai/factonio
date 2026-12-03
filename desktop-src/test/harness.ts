@@ -292,6 +292,14 @@ export function text(node: unknown): string {
 
 export const normText = (node: unknown): string => text(node).replace(/\s+/g, ' ').trim()
 
+/** A node's DOM `textContent` (siblings concatenated as a browser renders them, unlike `text`). */
+export function textContent(node: unknown): string {
+  if (node === null || node === undefined || typeof node === 'boolean') return ''
+  if (Array.isArray(node)) return node.map(textContent).join('')
+  if (!isHost(node)) return String(node)
+  return textContent(node.props['children'])
+}
+
 /** First class token of a node's className. */
 export const cls = (n: HostNode): string => String(n.props['className'] ?? '')
 export const hasCls = (name: string) => (n: HostNode): boolean => cls(n).split(' ').includes(name)

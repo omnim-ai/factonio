@@ -4,7 +4,9 @@ import {
   UNIT_STAGES, checksTone, defaultUnitStage, flowUrgentPhases, gateTone, hotAttention, isUnitStage, laneMarks, phase1Strip, retryChip,
   SIDEBAR_FILTERS, initiativeBadge, shouldShowPanelQuote, sidebarCards, sidebarCardsRequest, spinePartition, splitTone, stageOfPhase, stageTone, unitGitKind, unitGitTone,
   workstreamFilterCounts, calloutKindLabel, isFramingRunning, shouldHideCardPrLink, shouldInlinePanelFooter, verdictLabel,
+  collapsedFramingNote, collapsedWorkstreamHeader, collapsedWorkstreamProgress, collapsedWorkstreamStatus, unitSegmentTone, validPlannedUnits,
 } from './sidebar'
+import type { CollapsedHeaderInput, CollapsedUnit } from './sidebar'
 import { partitionWorkstreamUnits, wsBadge } from './workstreams'
 import type { Card, LooseCard, PanelLane, Unit, WorkstreamPanel, WorkstreamUnits } from '../types/domain'
 
@@ -461,6 +463,207 @@ describe('sidebarCardsRequest', () => {
       expect(req.queryKey).toEqual(['factonio', 'cards', id])
       expect(req.path).toBe(`/cards?session_id=${encodeURIComponent(id)}`)
       expect(decodeURIComponent(req.path!.slice('/cards?session_id='.length))).toBe(id)
+    }), FC)
+  })
+})
+
+describe('validPlannedUnits', () => {
+  test('a strict positive safe integer, never for investigations', () => {
+    for (const v of [1, 2, 6, 7, Number.MAX_SAFE_INTEGER]) expect(validPlannedUnits({ planned_units: v }, 'feature')).toBe(v)
+    expect(validPlannedUnits({ planned_units: 3 }, null)).toBe(3)
+    expect(validPlannedUnits({ planned_units: 3 }, 'investigate')).toBeNull()
+  })
+  test('fails closed to null on anything else', () => {
+    for (const v of [0, -1, 1.5, NaN, Infinity, -Infinity, 2 ** 53, '2', true, false, null, undefined, {}, [2], { n: 2 }]) {
+      expect(validPlannedUnits({ planned_units: v }, 'feature')).toBeNull()
+    }
+    for (const meta of [null, undefined, 'x', 3, [], {}]) expect(validPlannedUnits(meta, 'feature')).toBeNull()
+  })
+})
+
+describe('unitSegmentTone', () => {
+  test('maps badge tones to segment tones; info runs blue; anything else waits', () => {
+    const cases: [unknown, ReturnType<typeof unitSegmentTone>][] = [['ok', 'ok'], ['bad', 'bad'], ['warn', 'warn'], ['info', 'run'], ['run', 'wait'], [undefined, 'wait'], ['', 'wait'], ['toString', 'wait']]
+    for (const [tone, want] of cases) expect(unitSegmentTone({ tone } as Pick<Unit, 'tone'>)).toBe(want)
+  })
+})
+
+const cu = (o: Partial<CollapsedUnit> = {}): CollapsedUnit => ({ state: 'queued', badge: 'Queued', tone: undefined, merged: false, isComplete: false, title: '', cards: [], ...o })
+const MERGED_U = cu({ state: 'merged', badge: 'Merged', tone: 'ok', merged: true, isComplete: true })
+const BUILDING_U = cu({ state: 'running', badge: 'Building', tone: 'info' })
+const VERIFYING_U = cu({ state: 'running', badge: 'Verifying', tone: 'info' })
+const REJECTED_U = cu({ state: 'attention', badge: 'Rejected', tone: 'bad' })
+const BLOCKED_U = cu({ state: 'attention', badge: 'Blocked', tone: 'bad' })
+const INCONCLUSIVE_U = cu({ state: 'attention', badge: 'Inconclusive', tone: 'warn' })
+const CI_U = cu({ state: 'gate_wait', badge: 'Waiting on CI', tone: 'warn' })
+const PASSED_U = cu({ state: 'done', badge: 'Passed', tone: 'ok', isComplete: true })
+
+type HeadIn = Omit<Partial<CollapsedHeaderInput>, 'part'> & { units?: CollapsedUnit[]; shared?: Card[]; define?: string | null; design?: string | null; kind?: string; report?: boolean }
+const HEAD_DEFAULTS = { wsState: 'completed', humanBadge: null, units: [], shared: [], define: null, design: null, kind: 'feature', report: false }
+function hin(over: HeadIn = {}): CollapsedHeaderInput {
+  const o = { ...HEAD_DEFAULTS, ...over }
+  return {
+    wsState: o.wsState, wsCards: o.wsCards ?? o.shared, meta: o.meta, humanBadge: o.humanBadge,
+    part: { units: o.units, sharedCards: o.shared, framing: { define: o.define, design: o.design } }, mode: { kind: o.kind, reportExists: o.report },
+  }
+}
+const st = (o: HeadIn) => {
+  const r = collapsedWorkstreamStatus(hin(o))
+  return [r.text, r.tone, r.running]
+}
+
+describe('collapsedWorkstreamStatus', () => {
+  test('tier 1: the human turn wins over everything, amber', () => {
+    expect(st({ humanBadge: { text: 'Needs reply' }, units: [REJECTED_U, BUILDING_U] })).toEqual(['Needs reply', 'warn', false])
+    expect(st({ humanBadge: { text: 'Ready to publish' }, units: [BUILDING_U] })).toEqual(['Ready to publish', 'warn', false])
+    expect(st({ design: 'awaiting', units: [REJECTED_U] })).toEqual(['Approve design', 'warn', false])
+    expect(st({ humanBadge: { text: '' }, units: [BUILDING_U] })).toEqual(['Building', 'run', true])
+  })
+  test('tier 2: Rejected > Blocked (red) > Inconclusive (amber) on unmerged units and shared cards', () => {
+    expect(st({ units: [INCONCLUSIVE_U, BLOCKED_U, REJECTED_U, BUILDING_U] })).toEqual(['Rejected', 'bad', false])
+    expect(st({ units: [INCONCLUSIVE_U, BLOCKED_U, BUILDING_U] })).toEqual(['Blocked', 'bad', false])
+    expect(st({ units: [INCONCLUSIVE_U, BUILDING_U, CI_U] })).toEqual(['Inconclusive', 'warn', false])
+    expect(st({ units: [{ ...REJECTED_U, merged: true }] })).toEqual(['Merged', 'ok', false])
+    const blockedDefine = card({ id: 'd', phase: 'define', status: 'blocked', block_kind: 'error' })
+    expect(st({ shared: [blockedDefine], define: 'attention' })).toEqual(['Blocked', 'bad', false])
+    expect(st({ shared: [card({ id: 'g', phase: 'design', status: 'done', verdict: 'reject' })] })).toEqual(['Rejected', 'bad', false])
+    expect(st({ shared: [card({ id: 'g', phase: 'design', status: 'done', verdict: 'inconclusive' })] })).toEqual(['Inconclusive', 'warn', false])
+    expect(st({ wsState: 'attention', units: [BUILDING_U] })).toEqual(['Blocked', 'bad', false])
+  })
+  test('tier 3: running units, then the running framing step, then a stray running card', () => {
+    expect(st({ units: [VERIFYING_U, BUILDING_U, CI_U], define: 'running' })).toEqual(['Building', 'run', true])
+    expect(st({ units: [VERIFYING_U, CI_U] })).toEqual(['Verifying', 'run', true])
+    expect(st({ define: 'running', kind: 'investigate' })).toEqual(['Investigating', 'run', true])
+    expect(st({ define: 'done', design: 'running' })).toEqual(['Designing', 'run', true])
+    expect(st({ define: 'running', design: 'queued' })).toEqual(['Defining', 'run', true])
+    const run = card({ id: 'r', status: 'running' })
+    expect(st({ wsCards: [run], units: [MERGED_U] })).toEqual(['Building', 'run', true])
+    expect(st({ wsCards: [run], units: [{ ...MERGED_U, cards: [run] }] })).toEqual(['Merged', 'ok', false])
+    expect(st({ wsCards: [run], units: [{ ...PASSED_U, cards: [run] }] })).toEqual(['Building', 'run', true])
+    expect(st({ wsCards: [card({ id: 'x', status: 'done' })] })).toEqual(['Done', 'ok', false])
+  })
+  test('tier 4: Waiting on CI > Defined > Queued', () => {
+    expect(st({ units: [CI_U, cu()] })).toEqual(['Waiting on CI', 'warn', false])
+    expect(st({ units: [{ ...CI_U, merged: true }] })).toEqual(['Merged', 'ok', false])
+    expect(st({ define: 'done' })).toEqual(['Defined', 'wait', false])
+    expect(st({ define: 'done', design: 'done' })).toEqual(['Defined', 'wait', false])
+    expect(st({ define: 'done', design: 'queued' })).toEqual(['Queued', 'wait', false])
+    expect(st({ define: 'done', kind: 'investigate' })).toEqual(['Done', 'ok', false])
+    expect(st({ define: 'done', units: [PASSED_U] })).toEqual(['Done', 'ok', false])
+    expect(st({ units: [cu()] })).toEqual(['Queued', 'wait', false])
+    expect(st({ define: 'queued' })).toEqual(['Queued', 'wait', false])
+    expect(st({ design: 'queued' })).toEqual(['Queued', 'wait', false])
+    expect(st({ wsState: 'active', units: [PASSED_U] })).toEqual(['Queued', 'wait', false])
+    expect(st({ units: [PASSED_U], meta: { planned_units: 2 } })).toEqual(['Queued', 'wait', false])
+    expect(st({ define: 'done', meta: { planned_units: 2 } })).toEqual(['Defined', 'wait', false])
+    expect(st({ units: [MERGED_U], kind: 'investigate', meta: { planned_units: 3 } })).toEqual(['Merged', 'ok', false])
+  })
+  test('tier 5: Report ready > Merged > Done', () => {
+    expect(st({ kind: 'investigate', report: true, define: 'done' })).toEqual(['Report ready', 'ok', false])
+    expect(st({ kind: 'feature', report: true })).toEqual(['Done', 'ok', false])
+    expect(st({ units: [MERGED_U, MERGED_U] })).toEqual(['Merged', 'ok', false])
+    expect(st({ units: [MERGED_U, PASSED_U] })).toEqual(['Done', 'ok', false])
+    expect(st({})).toEqual(['Done', 'ok', false])
+  })
+  test('a missing mode reads as a non-investigation', () => {
+    const noMode = (o: HeadIn) => collapsedWorkstreamStatus({ ...hin(o), mode: null }).text
+    expect([noMode({ define: 'done' }), noMode({ define: 'running' }), noMode({ units: [MERGED_U] })]).toEqual(['Defined', 'Defining', 'Merged'])
+    const v = collapsedWorkstreamHeader({ ...hin({ define: 'done', meta: { planned_units: 2 } }), mode: undefined })
+    expect([v.progress.totalUnits, v.note]).toEqual([2, null])
+  })
+})
+
+const prog = (units: CollapsedUnit[], planned: number | null = null, kind: unknown = 'feature') => collapsedWorkstreamProgress(units, planned, kind)
+
+describe('collapsedWorkstreamProgress', () => {
+  test('total is max(spawned, planned); planned degrades gracefully', () => {
+    expect(prog([MERGED_U, BUILDING_U], 4)).toMatchObject({ doneUnits: 1, totalUnits: 4, allDone: false, barMode: 'segments', pct: 25, breakdown: '1 merged · 1 building · 2 awaiting build' })
+    expect(prog([MERGED_U, BUILDING_U], null)).toMatchObject({ totalUnits: 2, pct: 50, breakdown: '1 merged · 1 building' })
+    expect(prog([MERGED_U, BUILDING_U], 1)).toMatchObject({ totalUnits: 2 })
+    for (const bad of [0, -2, 1.5, NaN]) expect(prog([MERGED_U], bad).totalUnits).toBe(1)
+    expect(prog([], 2)).toMatchObject({ doneUnits: 0, totalUnits: 2, barMode: 'segments', breakdown: '2 awaiting build', pct: 0 })
+  })
+  test('segments carry unit tones, then neutral unspawned tracks', () => {
+    expect(prog([{ ...REJECTED_U, title: 'Glossary' }, BUILDING_U, cu()], 4).segments).toEqual([
+      { tone: 'bad', label: 'Glossary: Rejected' }, { tone: 'run', label: 'Building' }, { tone: 'wait', label: 'Queued' }, { tone: 'unspawned', label: 'Awaiting build' },
+    ])
+    expect(prog([MERGED_U], 6).segments.length).toBe(6)
+  })
+  test('more than 6 units fill a continuous proportional bar', () => {
+    expect(prog([MERGED_U, MERGED_U, BUILDING_U], 7)).toMatchObject({ barMode: 'continuous', segments: [], pct: 29, totalUnits: 7 })
+    expect(prog(Array.from({ length: 9 }, () => MERGED_U))).toMatchObject({ barMode: 'continuous', allDone: true, pct: 100, breakdown: null })
+  })
+  test('nothing to count: investigations and unitless workstreams', () => {
+    const none = { doneUnits: 0, totalUnits: 0, allDone: false, barMode: 'none' as const, segments: [], pct: 0, breakdown: null }
+    expect(prog([], null)).toEqual(none)
+    expect(prog([], 3, 'investigate')).toEqual(none)
+  })
+  test('breakdown: signal order, at most 3 parts, awaiting build keeps the last slot; uniform done omits it', () => {
+    expect(prog([BUILDING_U, REJECTED_U]).breakdown).toBe('1 rejected · 1 building')
+    expect(prog([MERGED_U, MERGED_U]).breakdown).toBeNull()
+    expect(prog([MERGED_U, PASSED_U]).breakdown).toBeNull()
+    const all = [cu({ badge: 'Pending' }), CI_U, VERIFYING_U, BUILDING_U, PASSED_U, MERGED_U, INCONCLUSIVE_U, BLOCKED_U, REJECTED_U,
+      cu({ badge: 'Ready to publish', tone: 'warn', state: 'human' }), cu({ badge: 'Needs reply', tone: 'warn', state: 'needs_input' }), cu({ badge: 'Ready' })]
+    expect(prog(all).breakdown).toBe('1 needs reply · 2 ready to publish · 1 rejected')
+    expect(prog(all.slice(0, 6)).breakdown).toBe('1 merged · 1 passed · 1 building')
+    expect(prog(all.slice(0, 3)).breakdown).toBe('1 verifying · 1 waiting on CI · 1 queued')
+    expect(prog(all.slice(0, 6), 8).breakdown).toBe('1 merged · 1 passed · 2 awaiting build')
+    expect(prog([BLOCKED_U, INCONCLUSIVE_U, cu(), cu()]).breakdown).toBe('1 blocked · 1 inconclusive · 2 queued')
+  })
+})
+
+describe('collapsedFramingNote', () => {
+  test('framing copy in precedence order', () => {
+    const cases: [string | null, string | null, string][] = [
+      ['running', 'awaiting', 'Design preview waiting for review'], ['done', 'running', 'Design running · no units yet'],
+      ['running', 'queued', 'Define running · no units yet'], ['done', 'queued', 'Define done · awaiting units'], ['done', null, 'Define done · awaiting units'],
+      ['attention', 'queued', 'Define needs attention'], ['queued', 'attention', 'Design needs attention'], ['done', 'attention', 'Design needs attention'],
+      ['attention', 'done', 'Define needs attention'], ['queued', null, 'Define queued · no units yet'],
+      [null, 'queued', 'Design queued · no units yet'], [null, null, 'No units yet'], ['weird', 'skipped', 'No units yet'],
+    ]
+    for (const [define, design, want] of cases) expect([define, design, collapsedFramingNote({ define, design }, 'feature')]).toEqual([define, design, want])
+    expect(collapsedFramingNote({ define: 'running', design: null }, 'investigate')).toBe('No code changes')
+    expect(collapsedFramingNote(null, undefined)).toBe('No units yet')
+  })
+})
+
+describe('collapsedWorkstreamHeader', () => {
+  test('reads planned_units from the meta and shows framing copy only with nothing to count', () => {
+    const v = collapsedWorkstreamHeader(hin({ units: [BUILDING_U], define: 'done', meta: { planned_units: 3 } }))
+    expect([v.status.text, v.progress.totalUnits, v.progress.breakdown, v.note]).toEqual(['Building', 3, '1 building · 2 awaiting build', null])
+    const d = collapsedWorkstreamHeader(hin({ define: 'done', meta: { planned_units: 'x' } }))
+    expect([d.status.text, d.progress.barMode, d.note]).toEqual(['Defined', 'none', 'Define done · awaiting units'])
+    const inv = collapsedWorkstreamHeader(hin({ kind: 'investigate', report: true, define: 'done', meta: { planned_units: 2 } }))
+    expect([inv.status.text, inv.progress.totalUnits, inv.note]).toEqual(['Report ready', 0, 'No code changes'])
+  })
+  test('Row 1 never reads complete while planned units remain unspawned', () => {
+    const part = collapsedWorkstreamHeader(hin({ units: [MERGED_U], define: 'done', meta: { planned_units: 3 } }))
+    expect([part.status, part.progress.doneUnits, part.progress.totalUnits, part.progress.breakdown])
+      .toEqual([{ text: 'Queued', tone: 'wait', running: false }, 1, 3, '1 merged · 2 awaiting build'])
+    const all = collapsedWorkstreamHeader(hin({ units: [MERGED_U, MERGED_U, MERGED_U], define: 'done', meta: { planned_units: 3 } }))
+    expect([all.status, all.progress.doneUnits, all.progress.totalUnits, all.progress.allDone])
+      .toEqual([{ text: 'Merged', tone: 'ok', running: false }, 3, 3, true])
+  })
+  const unitArb = fc.constantFrom(MERGED_U, BUILDING_U, VERIFYING_U, REJECTED_U, BLOCKED_U, INCONCLUSIVE_U, CI_U, PASSED_U, cu())
+  const stepArb = fc.constantFrom(null, 'done', 'running', 'queued', 'attention', 'awaiting', 'skipped')
+  test('property: progress stays consistent for any units and planned count', () => {
+    fc.assert(fc.property(fc.array(unitArb, { maxLength: 9 }), fc.oneof(fc.constant(null), fc.integer({ min: -3, max: 12 })), fc.constantFrom('feature', 'investigate'), (units, planned, kind) => {
+      const p = prog(units, planned, kind)
+      if (kind === 'investigate') return expect([p.totalUnits, p.barMode, p.breakdown]).toEqual([0, 'none', null])
+      expect(p.totalUnits).toBe(Math.max(units.length, planned !== null && planned > 0 ? planned : 0))
+      expect(p.doneUnits).toBeLessThanOrEqual(p.totalUnits)
+      expect(p.pct).toBe(p.totalUnits ? Math.round((100 * p.doneUnits) / p.totalUnits) : 0)
+      expect(p.segments.length).toBe(p.barMode === 'segments' ? p.totalUnits : 0)
+      expect(p.breakdown === null).toBe(p.totalUnits === 0 || p.allDone)
+      expect((p.breakdown ?? '').split(' · ').length).toBeLessThanOrEqual(3)
+    }), FC)
+  })
+  test('property: the human turn always wins, and only running statuses run', () => {
+    fc.assert(fc.property(fc.array(unitArb, { maxLength: 6 }), stepArb, stepArb, fc.constantFrom('attention', 'active', 'completed'), fc.boolean(), (units, define, design, wsState, human) => {
+      const s = collapsedWorkstreamStatus(hin({ units, define, design, wsState, humanBadge: human ? { text: 'Needs reply' } : null }))
+      expect(s.running).toBe(s.tone === 'run')
+      if (human) expect([s.text, s.tone]).toEqual(['Needs reply', 'warn'])
+      if (!human && design !== 'awaiting' && units.some(u => !u.merged && u.badge === 'Rejected')) expect(s.text).toBe('Rejected')
     }), FC)
   })
 })

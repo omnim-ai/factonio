@@ -530,6 +530,8 @@ select.fc-input { padding: 0 22px 0 8px; }
   --fc-sb-warn-text: color-mix(in srgb, var(--fc-sb-warn) 48%, var(--ui-text-primary));
   --fc-sb-success-text: color-mix(in srgb, var(--ui-success) 78%, var(--ui-text-primary));
   --fc-sb-run: var(--ui-info, var(--ui-accent));
+  --fc-sb-run-text: color-mix(in srgb, var(--fc-sb-run) 70%, var(--ui-text-primary));
+  --fc-sb-seg-track: color-mix(in srgb, var(--ui-text-primary) 16%, transparent);
   container: fc-sb / inline-size;
   position: relative; height: 100%; min-width: 0; display: flex; flex-direction: column;
   color: var(--ui-text-primary); font-size: 12px; line-height: 1.4;
@@ -571,20 +573,45 @@ select.fc-input { padding: 0 22px 0 8px; }
 
 /* workstream */
 /* Flat workstreams: hairline dividers, no tints (attention lives on badges, dots and Git icons). */
-.fc-sb-ws { min-width: 0; border-bottom: 1px solid var(--ui-stroke-tertiary); }
-.fc-sb-badge { flex: none; font-size: 10px; line-height: 16px; padding: 0 5px; border-radius: 4px; background: var(--ui-row-active-background); color: var(--ui-text-secondary); white-space: nowrap; }
+.fc-sb-ws { position: relative; min-width: 0; border-bottom: 1px solid var(--ui-stroke-tertiary); }
+.fc-sb-badge { flex: none; display: inline-flex; align-items: center; gap: 4px; font-size: 10px; line-height: 16px; padding: 0 5px; border-radius: 4px; background: var(--ui-row-active-background); color: var(--ui-text-secondary); white-space: nowrap; }
 .fc-sb-badge[data-tone="ok"] { background: color-mix(in srgb, var(--ui-success) 16%, transparent); color: var(--fc-sb-success-text); }
 .fc-sb-badge[data-tone="warn"] { background: color-mix(in srgb, var(--fc-sb-warn) 16%, transparent); color: var(--fc-sb-warn-text); }
 .fc-sb-badge[data-tone="bad"] { background: color-mix(in srgb, var(--dt-destructive) 15%, transparent); color: var(--fc-sb-danger-text); }
 .fc-sb-badge[data-tone="info"] { background: color-mix(in srgb, var(--fc-sb-run) 14%, transparent); color: color-mix(in srgb, var(--fc-sb-run) 70%, var(--ui-text-primary)); }
-.fc-sb-ws-head { display: flex; align-items: center; gap: 4px; min-width: 0; padding: 4px 8px 2px 4px; }
-.fc-sb-ws-toggle { flex: 1; min-width: 0; display: flex; align-items: center; gap: 6px; min-height: 26px; padding: 3px 4px; border: 0; border-radius: 6px; background: transparent; text-align: left; cursor: pointer; }
+.fc-sb-badge[data-tone="run"] { background: color-mix(in srgb, var(--fc-sb-run) 14%, transparent); color: var(--fc-sb-run-text); }
+.fc-sb-badge[data-tone="wait"] { background: color-mix(in srgb, var(--ui-text-tertiary) 13%, transparent); color: var(--ui-text-secondary); }
+.fc-sb-badge > .fc-sb-sdot { width: 6px; height: 6px; }
+.fc-sb-ws-head { display: flex; align-items: flex-start; gap: 4px; min-width: 0; padding: 4px 8px 2px 4px; }
+.fc-sb-ws[data-open="false"] > .fc-sb-ws-head { padding-bottom: 5px; }
+.fc-sb-ws-toggle { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: stretch; gap: 5px; min-height: 26px; padding: 3px 4px; border: 0; border-radius: 6px; background: transparent; text-align: left; cursor: pointer; }
 .fc-sb-ws-toggle:hover { background: var(--ui-row-hover-background); }
 .fc-sb-chev { flex: none; color: var(--ui-text-tertiary); transition: transform 120ms ease; }
 [aria-expanded="true"] > .fc-sb-chev, [aria-expanded="true"] .fc-sb-chev { transform: rotate(90deg); }
-.fc-sb-ws-label { flex: 0 1 auto; min-width: 0; font-size: 12.5px; font-weight: 600; letter-spacing: -0.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.fc-sb-ws-toggle > .fc-sb-mode, .fc-sb-ws-toggle > .fc-sb-badge { flex: none; }
-.fc-sb-ws-count { flex: none; margin-left: auto; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10.5px; color: var(--ui-text-tertiary); white-space: nowrap; }
+.fc-sb-ws-r1 { display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 20px; }
+.fc-sb-ws-label { flex: 1 1 auto; min-width: 0; font-size: 12.5px; font-weight: 600; letter-spacing: -0.01em; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fc-sb-ws-r1 > .fc-sb-mode, .fc-sb-ws-r1 > .fc-sb-badge { flex: none; }
+/* Collapsed Row 2: indented to the title's left axis; progress (or framing copy), breakdown and quiet mode. */
+.fc-sb-ws-r2 { display: flex; align-items: center; gap: 8px; min-width: 0; padding-left: 17px; }
+.fc-sb-ws-prog { flex: none; display: inline-flex; align-items: center; gap: 6px; min-width: 0; }
+.fc-sb-ws-segs { flex: none; display: inline-flex; align-items: center; gap: 2px; }
+.fc-sb-ws-seg { flex: none; width: 12px; height: 4px; border-radius: 2px; background: var(--fc-sb-seg-track); }
+.fc-sb-ws-seg[data-tone="ok"], .fc-sb-ws-seg[data-tone="bad"], .fc-sb-ws-seg[data-tone="warn"], .fc-sb-ws-seg[data-tone="run"] { background: var(--fc-tone); }
+.fc-sb-ws-seg[data-tone="wait"] { background: color-mix(in srgb, var(--ui-text-tertiary) 45%, transparent); }
+.fc-sb-ws-bar-cont { flex: none; display: flex; width: 48px; height: 4px; overflow: hidden; border-radius: 2px; background: var(--fc-sb-seg-track); }
+.fc-sb-ws-bar-fill { height: 100%; background: var(--ui-success); }
+.fc-sb-ws-frac { font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10.5px; color: var(--ui-text-secondary); white-space: nowrap; }
+.fc-sb-ws-frac > b { font-weight: 600; color: var(--ui-text-primary); }
+.fc-sb-ws-frac[data-all-done="true"] > b { color: var(--fc-sb-success-text); }
+.fc-sb-ws-phase-note { flex: 1 1 auto; min-width: 0; font-size: 11px; font-weight: 400; color: var(--ui-text-secondary); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fc-sb-ws-r2-right { flex: 0 1 auto; min-width: 0; overflow: hidden; margin-left: auto; display: inline-flex; align-items: center; gap: 11px; }
+.fc-sb-ws-breakdown { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 10.5px; font-weight: 400; color: var(--ui-text-tertiary); white-space: nowrap; }
+@container fc-sb (max-width: 370px) { .fc-sb-ws-breakdown { display: none; } }
+@container fc-sb (max-width: 285px) { .fc-sb-ws-seg { width: 9px; } .fc-sb-ws-unit-word { display: none; } }
+/* Calm running sweep: an inset 1.5px bottom line on collapsed running rows only. */
+.fc-sb-ws-sweep-wrap { position: absolute; left: 24px; right: 10px; bottom: 2px; height: 1.5px; overflow: hidden; border-radius: 1px; pointer-events: none; }
+.fc-sb-ws-sweep { position: absolute; inset: 0; background: color-mix(in srgb, var(--fc-sb-run) 14%, transparent); }
+.fc-sb-ws-sweep::after { content: ""; position: absolute; inset: 0; width: 34%; background: var(--fc-sb-run); animation: fc-sb-sweep 2.1s ease-in-out infinite; }
 .fc-sb-attn-text { color: var(--fc-sb-danger-text); font-weight: 600; }
 .fc-sb-tone-done { color: var(--fc-sb-success-text); }
 .fc-sb-tone-running { color: var(--ui-accent); }
@@ -845,6 +872,9 @@ button.fc-trail-pill { font: inherit; font-family: var(--dt-font-mono); font-siz
 .fc-sb-mode { flex: none; display: inline-flex; align-items: center; gap: 3px; height: 16px; padding: 0 5px 0 4px; border: 1px solid transparent; border-radius: 4px; font-family: var(--dt-font-mono); font-size: 10px; font-weight: 500; line-height: 1; white-space: nowrap; color: var(--ui-text-secondary); background: var(--ui-row-active-background); }
 .fc-sb-mode[data-mode="perf"] { color: var(--fc-info-text); background: color-mix(in srgb, var(--ui-accent) 14%, transparent); }
 .fc-sb-mode[data-mode="investigate"] { color: var(--fc-info-text); background: transparent; border: 1px dashed color-mix(in srgb, var(--ui-accent) 55%, transparent); }
+/* Quiet borderless mode label of the Workstream header: the status badge owns the badge channel. */
+.fc-sb-mode.fc-sb-mode--quiet, .fc-sb-mode.fc-sb-mode--quiet[data-mode] { height: auto; padding: 0; border: 0; background: transparent; color: var(--ui-text-tertiary); }
+.fc-sb-mode.fc-sb-mode--quiet[data-mode="investigate"] { color: var(--ui-text-secondary); }
 .fc-sb-arena { container-type: inline-size; }
 .fc-sb-arena-target { flex: none; font-family: var(--dt-font-mono); font-size: 10px; line-height: 14px; padding: 0 4px; border-radius: 4px; border: 1px solid var(--ui-stroke-primary, var(--ui-stroke-secondary)); color: var(--ui-text-primary); }
 .fc-sb-vendor[data-run="ready"] { color: var(--fc-ok-text); }
@@ -1216,7 +1246,11 @@ button.fc-harness .fc-spin { width: 9px; height: 9px; margin-right: 0; }
 .fc-sb-i--bad { color: var(--dt-destructive); }
 .fc-sb-i--sup { width: 9px; height: 9px; stroke-width: 1.5; color: var(--ui-text-tertiary); }
 @keyframes fc-sb-rot { to { transform: rotate(360deg); } }
-.fc-sb-ws-head > .fc-sb-ws-archive { margin-left: 0; color: var(--ui-text-tertiary); }
+.fc-sb-ws-head > .fc-sb-ws-archive { margin-left: 0; margin-top: 2px; color: var(--ui-text-tertiary); }
+/* Archive reveals on hover / focus (still Tab-reachable), while its confirmation is open, and always on touch. */
+.fc-sb-ws-head > .fc-sb-ws-archive[aria-expanded="false"] { width: 0; padding: 0; margin-left: -4px; opacity: 0; overflow: hidden; transition: opacity 120ms ease; }
+.fc-sb-ws:hover > .fc-sb-ws-head > .fc-sb-ws-archive, .fc-sb-ws:focus-within > .fc-sb-ws-head > .fc-sb-ws-archive { width: 22px; margin-left: 0; opacity: 1; }
+@media (hover: none) { .fc-sb-ws-head > .fc-sb-ws-archive[aria-expanded="false"] { width: 22px; margin-left: 0; opacity: 1; } }
 .fc-sb-ws-head > .fc-sb-ws-archive:hover, .fc-sb-ws-head > .fc-sb-ws-archive[aria-expanded="true"] { color: var(--ui-text-primary); }
 .fc-sb-ws-archive-confirm { margin: 0 8px 6px 23px; min-width: 0; border-color: color-mix(in srgb, var(--dt-destructive) 35%, transparent); background: color-mix(in srgb, var(--dt-destructive) 6%, var(--ui-bg-elevated, transparent)); }
 .fc-sb-ws-archive-confirm .fc-sb-confirm-q { margin: 0; font-size: 11.5px; overflow-wrap: anywhere; }
@@ -1493,6 +1527,7 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 @media (prefers-reduced-motion: reduce) {
   .fc-sb .fc-sb-dot[data-status="running"] { animation: none; border-right-color: var(--ui-accent); border-style: dotted; }
   .fc-sb .fc-sb-chev { transition: none; }
+  .fc-sb .fc-sb-ws-sweep::after, .fc-sb .fc-sb-badge > .fc-sb-sdot { animation: none; }
   .fc-sb .fc-vf-stage::before, .fc-sb .fc-vf-cell .fc-sb-i, .fc-sb .fc-sb-sdot, .fc-sb .fc-vf-sweep::after { animation: none; }
   .fc-sb .fc-vf-stage[data-running="true"]::before, .fc-sb .fc-sb-frame[data-running="true"] .fc-sb-sdot, .fc-sb .fc-vf-sweep-wrap .fc-vf-sweep::after { animation: none; }
 }
@@ -7399,11 +7434,13 @@ function clipLine(v, max) {
   const cps = [...s];
   return cps.length > max ? `${cps.slice(0, max - 1).join("").trimEnd()}…` : s || null;
 }
+var VERDICT_FALLBACK = new Set(["reject", "warn"]);
 function attentionHeadline(cards, summaries, fallbacks) {
   const ready = [...cards.map((c) => c.watchdog_alert), ...cards.map((c) => c.attention_summary), ...summaries].map(attentionSummaryOf).find(Boolean);
   if (ready)
     return ready.headline;
-  const raw = [...cards.map((c) => c.block_reason), ...cards.map((c) => c.last_error), ...fallbacks];
+  const verdicts = cards.filter((c) => VERDICT_FALLBACK.has(verdictTone(c.verdict)));
+  const raw = [...cards.map((c) => c.block_reason), ...cards.map((c) => c.last_error), ...fallbacks, ...verdicts.map((c) => fieldOf(c.attention_summary, "headline")), ...verdicts.map((c) => c.summary)];
   return raw.map((r) => clipLine(r, MAX_HEADLINE_CHARS)).find(Boolean) ?? null;
 }
 function collapsedUnitAttentionSubtitle(p) {
@@ -10402,6 +10439,152 @@ var KIND_LABEL = {
   disagree: "Disagree"
 };
 var calloutKindLabel = (kind) => own2(KIND_LABEL, typeof kind === "string" ? kind.trim().toLowerCase() : kind) ?? firstUpper(kind);
+var isPlannedCount = (v) => posInt(v) && Number.isSafeInteger(v);
+function validPlannedUnits(wsMeta, modeKind) {
+  if (modeKind === "investigate")
+    return null;
+  const v = fieldOf(wsMeta, "planned_units");
+  return isPlannedCount(v) ? v : null;
+}
+var unitSegmentTone = (unit) => own2(GIT_TONE, unit.tone) ?? "wait";
+var collapsed = (text, tone) => ({ text, tone, running: tone === "run" });
+function humanTurnStatus(i) {
+  if (i.humanBadge?.text)
+    return collapsed(i.humanBadge.text, "warn");
+  return i.part.framing.design === "awaiting" ? collapsed("Approve design", "warn") : null;
+}
+var ATTENTION_TIERS = [
+  ["Rejected", "bad", isUnresolvedReject],
+  ["Blocked", "bad", isUnresolvedBlock],
+  ["Inconclusive", "warn", isUnresolvedInconclusive]
+];
+function attentionTierStatus(i) {
+  const open = i.part.units.filter((u) => !u.merged);
+  for (const [text, tone, test] of ATTENTION_TIERS) {
+    if (open.some((u) => u.badge === text) || i.part.sharedCards.some((c) => test(c, i.wsCards)))
+      return collapsed(text, tone);
+  }
+  return i.wsState === "attention" ? collapsed("Blocked", "bad") : null;
+}
+function framingRunningStatus(framing, kind) {
+  if (framing.define !== "running" && framing.design !== "running")
+    return null;
+  if (kind === "investigate")
+    return collapsed("Investigating", "run");
+  return collapsed(framing.design === "running" ? "Designing" : "Defining", "run");
+}
+function strayRunningStatus(i) {
+  const settled = new Set;
+  for (const u of i.part.units)
+    if (u.merged)
+      for (const c of u.cards)
+        settled.add(c.id);
+  return i.wsCards.some((c) => c.status === "running" && !settled.has(c.id)) ? collapsed("Building", "run") : null;
+}
+function runningTierStatus(i) {
+  const running = i.part.units.filter((u) => u.state === "running");
+  if (running.length)
+    return collapsed(running.some((u) => u.badge === "Building") ? "Building" : "Verifying", "run");
+  return framingRunningStatus(i.part.framing, i.mode?.kind) ?? strayRunningStatus(i);
+}
+function isDefinedOnly(i) {
+  const { units, framing } = i.part;
+  return i.mode?.kind !== "investigate" && !units.length && framing.define === "done" && framing.design !== "queued";
+}
+var hasUnspawned = (i) => (validPlannedUnits(i.meta, i.mode?.kind) ?? 0) > i.part.units.length;
+function isQueued(i) {
+  const { units, framing } = i.part;
+  return units.some((u) => u.state === "queued") || framing.define === "queued" || framing.design === "queued" || i.wsState === "active" || hasUnspawned(i);
+}
+function waitingTierStatus(i) {
+  if (i.part.units.some((u) => !u.merged && u.state === "gate_wait"))
+    return collapsed("Waiting on CI", "warn");
+  if (isDefinedOnly(i))
+    return collapsed("Defined", "wait");
+  return isQueued(i) ? collapsed("Queued", "wait") : null;
+}
+function completedTierStatus(i) {
+  if (i.mode?.kind === "investigate" && i.mode.reportExists === true)
+    return collapsed("Report ready", "ok");
+  const { units } = i.part;
+  return collapsed(units.length && units.every((u) => u.merged) ? "Merged" : "Done", "ok");
+}
+function collapsedWorkstreamStatus(i) {
+  return humanTurnStatus(i) ?? attentionTierStatus(i) ?? runningTierStatus(i) ?? waitingTierStatus(i) ?? completedTierStatus(i);
+}
+var BREAKDOWN_ORDER = ["needs reply", "ready to publish", "rejected", "blocked", "inconclusive", "merged", "passed", "building", "verifying", "waiting on CI", "queued"];
+var BREAKDOWN_OF_BADGE = {
+  "Needs reply": "needs reply",
+  "Ready to publish": "ready to publish",
+  Ready: "ready to publish",
+  Rejected: "rejected",
+  Blocked: "blocked",
+  Inconclusive: "inconclusive",
+  Merged: "merged",
+  Passed: "passed",
+  Building: "building",
+  Verifying: "verifying",
+  "Waiting on CI": "waiting on CI",
+  Queued: "queued"
+};
+var BREAKDOWN_MAX = 3;
+function unitBreakdown(units, unspawned) {
+  const counts = new Map;
+  for (const u of units) {
+    const k = own2(BREAKDOWN_OF_BADGE, u.badge) ?? "queued";
+    counts.set(k, (counts.get(k) ?? 0) + 1);
+  }
+  const parts = BREAKDOWN_ORDER.filter((k) => counts.has(k)).map((k) => `${counts.get(k)} ${k}`);
+  if (unspawned <= 0)
+    return parts.slice(0, BREAKDOWN_MAX).join(" · ");
+  return [...parts.slice(0, BREAKDOWN_MAX - 1), `${unspawned} awaiting build`].join(" · ");
+}
+var MAX_SEGMENTS = 6;
+var barModeOf = (total) => total === 0 ? "none" : total <= MAX_SEGMENTS ? "segments" : "continuous";
+function unitSegments(units, unspawned) {
+  const spawned = units.map((u) => ({ tone: unitSegmentTone(u), label: u.title ? `${u.title}: ${u.badge}` : u.badge }));
+  return [...spawned, ...Array.from({ length: unspawned }, () => ({ tone: "unspawned", label: "Awaiting build" }))];
+}
+function collapsedWorkstreamProgress(units, plannedUnits, modeKind) {
+  const doneUnits = units.filter((u) => u.isComplete === true).length;
+  const planned = isPlannedCount(plannedUnits) ? plannedUnits : 0;
+  const totalUnits = modeKind === "investigate" ? 0 : Math.max(units.length, planned);
+  const unspawned = Math.max(0, totalUnits - units.length);
+  const allDone = totalUnits > 0 && doneUnits === totalUnits;
+  const barMode = barModeOf(totalUnits);
+  return {
+    doneUnits,
+    totalUnits,
+    allDone,
+    barMode,
+    segments: barMode === "segments" ? unitSegments(units, unspawned) : [],
+    pct: totalUnits > 0 ? Math.round(doneUnits / totalUnits * 100) : 0,
+    breakdown: totalUnits === 0 || allDone ? null : unitBreakdown(units, unspawned)
+  };
+}
+var FRAMING_NOTES = [
+  ["design", "awaiting", "Design preview waiting for review"],
+  ["design", "running", "Design running · no units yet"],
+  ["define", "running", "Define running · no units yet"],
+  ["define", "attention", "Define needs attention"],
+  ["design", "attention", "Design needs attention"],
+  ["define", "done", "Define done · awaiting units"],
+  ["define", "queued", "Define queued · no units yet"],
+  ["design", "queued", "Design queued · no units yet"]
+];
+function collapsedFramingNote(framing, modeKind) {
+  if (modeKind === "investigate")
+    return "No code changes";
+  for (const [step, state, note] of FRAMING_NOTES)
+    if (framing?.[step] === state)
+      return note;
+  return "No units yet";
+}
+function collapsedWorkstreamHeader(i) {
+  const kind = i.mode?.kind;
+  const progress = collapsedWorkstreamProgress(i.part.units, validPlannedUnits(i.meta, kind), kind);
+  return { status: collapsedWorkstreamStatus(i), progress, note: progress.totalUnits === 0 ? collapsedFramingNote(i.part.framing, kind) : null };
+}
 
 // desktop-src/views/sidebar/SidebarHeader.tsx
 import { jsx as jsx25, jsxs as jsxs24 } from "react/jsx-runtime";
@@ -10531,12 +10714,12 @@ function VendorChip({ lane, mixed }) {
     ]
   });
 }
-function ModePill({ mode }) {
+function ModePill({ mode, quiet }) {
   const kind = mode?.kind;
   if (!kind || !BADGED_MODES.has(kind))
     return null;
   return /* @__PURE__ */ jsxs25("span", {
-    className: "fc-sb-mode",
+    className: quiet ? "fc-sb-mode fc-sb-mode--quiet" : "fc-sb-mode",
     "data-mode": kind,
     title: MODE_TITLE[kind],
     children: [
@@ -12034,23 +12217,73 @@ function headerTitle(ws, displayName) {
   const raw = [ws.tenant || "Ungrouped", ws.name.repo].filter(Boolean).join(" · ");
   return displayName ? `${displayName} · ${raw}` : raw;
 }
-function headerTags({ open, badge, mode, unitCount }) {
-  const badged = !!mode.kind && BADGED_MODES.has(mode.kind);
-  return [
-    badged ? /* @__PURE__ */ jsx34(ModePill, {
-      mode
-    }, "m") : null,
-    badge && !open ? /* @__PURE__ */ jsx34("span", {
-      className: "fc-sb-badge",
-      "data-tone": badge.tone,
-      children: badge.text
-    }, "b") : null,
-    unitCount ? /* @__PURE__ */ jsx34("span", {
-      className: "fc-sb-ws-count",
-      title: `${unitCount} ${unitCount === 1 ? "unit" : "units"}`,
-      children: `${unitCount}u`
-    }, "n") : null
-  ];
+function statusBadge({ text, tone }) {
+  return /* @__PURE__ */ jsx34("span", {
+    className: "fc-sb-badge",
+    "data-tone": tone,
+    children: [tone === "run" ? /* @__PURE__ */ jsx34("span", {
+      className: "fc-sb-sdot",
+      "aria-hidden": "true"
+    }, "d") : null, text]
+  }, "b");
+}
+function progressBar(p) {
+  return p.barMode === "segments" ? /* @__PURE__ */ jsx34("span", {
+    className: "fc-sb-ws-segs",
+    "aria-hidden": "true",
+    children: p.segments.map((s, i) => /* @__PURE__ */ jsx34("span", {
+      className: "fc-sb-ws-seg",
+      "data-tone": s.tone,
+      title: s.label
+    }, i))
+  }, "bar") : /* @__PURE__ */ jsx34("span", {
+    className: "fc-sb-ws-bar-cont",
+    "aria-hidden": "true",
+    children: /* @__PURE__ */ jsx34("span", {
+      className: "fc-sb-ws-bar-fill",
+      style: { width: `${p.pct}%` }
+    })
+  }, "bar");
+}
+function progressGroup(p) {
+  return /* @__PURE__ */ jsx34("span", {
+    className: "fc-sb-ws-prog",
+    children: [
+      progressBar(p),
+      /* @__PURE__ */ jsx34("span", {
+        className: "fc-sb-ws-frac",
+        "data-all-done": p.allDone ? "true" : "false",
+        title: `${p.doneUnits} of ${p.totalUnits} ${p.totalUnits === 1 ? "unit" : "units"} done`,
+        children: [/* @__PURE__ */ jsx34("b", {
+          children: String(p.doneUnits)
+        }, "d"), `/${p.totalUnits}`, /* @__PURE__ */ jsx34("span", {
+          className: "fc-sb-ws-unit-word",
+          children: ` ${p.totalUnits === 1 ? "unit" : "units"}`
+        }, "w")]
+      }, "f")
+    ]
+  }, "l");
+}
+function signalRow({ progress, note }, mode) {
+  return /* @__PURE__ */ jsx34("span", {
+    className: "fc-sb-ws-r2",
+    children: [
+      progress.totalUnits > 0 ? progressGroup(progress) : /* @__PURE__ */ jsx34("span", {
+        className: "fc-sb-ws-phase-note",
+        children: note
+      }, "l"),
+      /* @__PURE__ */ jsx34("span", {
+        className: "fc-sb-ws-r2-right",
+        children: [progress.breakdown ? /* @__PURE__ */ jsx34("span", {
+          className: "fc-sb-ws-breakdown",
+          children: progress.breakdown
+        }, "k") : null, /* @__PURE__ */ jsx34(ModePill, {
+          mode,
+          quiet: true
+        }, "m")]
+      }, "r")
+    ]
+  }, "r2");
 }
 function headerToggle(p, subId) {
   const { ws, open, displayName } = p;
@@ -12064,19 +12297,35 @@ function headerToggle(p, subId) {
     title: headerTitle(ws, displayName),
     onClick: p.onToggle,
     children: [
-      /* @__PURE__ */ jsx34(Icon, {
-        name: "chev",
-        className: "fc-sb-chev"
-      }, "c"),
       /* @__PURE__ */ jsx34("span", {
-        className: "fc-sb-ws-label",
-        "data-human-name": displayName ? "true" : undefined,
-        children: displayName || ws.name.slug
-      }, "l"),
-      ...headerTags(p)
+        className: "fc-sb-ws-r1",
+        children: [
+          /* @__PURE__ */ jsx34(Icon, {
+            name: "chev",
+            className: "fc-sb-chev"
+          }, "c"),
+          /* @__PURE__ */ jsx34("span", {
+            className: "fc-sb-ws-label",
+            "data-human-name": displayName ? "true" : undefined,
+            children: displayName || ws.name.slug
+          }, "l"),
+          open ? /* @__PURE__ */ jsx34(ModePill, {
+            mode: p.mode,
+            quiet: true
+          }, "m") : statusBadge(p.view.status)
+        ]
+      }, "r1"),
+      open ? null : signalRow(p.view, p.mode)
     ]
   }, "tg");
 }
+var runningSweep = () => /* @__PURE__ */ jsx34("span", {
+  className: "fc-sb-ws-sweep-wrap",
+  "aria-hidden": "true",
+  children: /* @__PURE__ */ jsx34("span", {
+    className: "fc-sb-ws-sweep"
+  })
+}, "sweep");
 function InitiativeHeader(p) {
   const subId = `${p.bodyId}-attn`;
   return [
@@ -12087,6 +12336,7 @@ function InitiativeHeader(p) {
         archiveToggleButton(p.archive)
       ]
     }, "head"),
+    ...!p.open && p.view.status.tone === "run" ? [runningSweep()] : [],
     ...p.subtitle ? [/* @__PURE__ */ jsx34(AttentionSubtitleLine, {
       id: subId,
       sub: p.subtitle,
@@ -14416,7 +14666,10 @@ function Workstream({ ctx, ws: wsIn, ui }) {
   const archive = archiveTriggerOf(canArchive, { open: archiveOpen, id: archiveId, ref: archiveRef, busy: archiveBusy, onToggle: () => archiveOpen ? closeArchive() : setArchiveOpen(true) });
   const displayName = workstreamDisplayName(ui.workstreams, ws.tenant);
   const subtitle = collapsedWorkstreamAttentionSubtitle({ open, state: ws.state, wsCards: ws.wsCards, meta: workstreamMeta(ui.workstreams, ws.tenant), units: part.units, panels });
-  const head = InitiativeHeader({ ws, open, bodyId, badge: initiativeBadge(wsBadge(ws, canPublish, awaitsDesign, workstreamMeta(ui.workstreams, ws.tenant), trailRows || wsTrail)), mode, unitCount: part.units.length, archive, displayName, subtitle, onToggle: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }) });
+  const meta = workstreamMeta(ui.workstreams, ws.tenant);
+  const humanBadge = initiativeBadge(wsBadge(ws, canPublish, awaitsDesign, meta, trailRows || wsTrail));
+  const view = collapsedWorkstreamHeader({ wsState: ws.state, wsCards: ws.wsCards, part, mode, meta, humanBadge });
+  const head = InitiativeHeader({ ws, open, bodyId, view, mode, archive, displayName, subtitle, onToggle: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }) });
   const { showArchive, closeStale } = archiveVisibility(archiveOpen, canArchive, archivePinned);
   if (closeStale)
     setArchiveOpen(false);

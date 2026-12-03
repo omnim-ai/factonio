@@ -4,7 +4,7 @@
 // never renders private-barrier text, and the 12-phase Decision Trail bar with its result tones.
 import { describe, expect, test } from 'bun:test'
 import type { HostNode, Mounted, RecordedQuery } from './harness'
-import { byAttr, env, expandDisclosures, find, findAll, fire, hasCls, mountPage, mountPane, must, normText, openDrawer, text } from './harness'
+import { byAttr, byCls, env, expandDisclosures, find, findAll, fire, hasCls, mountPage, mountPane, must, normText, openDrawer, text } from './harness'
 import { computeWorkstreamArenas, workstreamMode } from '../pure/panels'
 import { summarizeHarnessBadge } from '../pure/repos'
 import { evidencePills } from '../pure/trail'
@@ -152,11 +152,11 @@ function readBody(sec: HostNode) {
 }
 
 function readSection(sec: HostNode, strips: Strips) {
-  const head = childClasses(within(sec, byAttr('data-action', 'toggle-ws'), 'workstream toggle'))
+  const head = childClasses(within(sec, byCls('fc-sb-ws-r1'), 'workstream header row 1'))
   return {
     label: sec.props['aria-label'],
     dataMode: opt(sec.props['data-mode']),
-    labelRow: head.filter(c => c === 'fc-sb-ws-label' || c === 'fc-sb-mode'),
+    labelRow: head.filter(c => c === 'fc-sb-ws-label' || c.startsWith('fc-sb-mode')),
     headRow: head,
     mode: readMode(sec),
     report: readReport(sec),
@@ -505,9 +505,9 @@ function readStatuses() {
 }
 
 describe('sidebar workstream mode badges and the investigation report', () => {
-  test('a non-feature workstream header shows chevron, title, mode tag and unit count', () => {
+  test('a non-feature expanded workstream header shows chevron, title and the quiet mode label', () => {
     const perf = section(PERF)
-    expect(perf.headRow).toEqual(['fc-sb-ico fc-sb-chev', 'fc-sb-ws-label', 'fc-sb-mode', 'fc-sb-ws-count'])
+    expect(perf.headRow).toEqual(['fc-sb-ico fc-sb-chev', 'fc-sb-ws-label', 'fc-sb-mode fc-sb-mode--quiet'])
     expect(perf.mode).toEqual({ kind: 'perf', text: 'perf', title: 'Performance mode: benchmark checklist contract', icon: 'trend' })
     expect(perf.label).toBe('wave-5-desktop-ui workstream, active, perf mode')
     const ref = must(section(REF).mode)
