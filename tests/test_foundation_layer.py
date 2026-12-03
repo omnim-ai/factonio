@@ -131,7 +131,12 @@ class TestValidators(unittest.TestCase):
             validate_pr_number,
         )
 
-        self.assertEqual(validate_default_branch(" main "), "main")
+        self.assertEqual(validate_default_branch("main"), "main")
+        for padded in (" main", "main ", "\u00a0main", "main\u2000", " main "):
+            with self.subTest(padded=padded), self.assertRaisesRegex(ValueError, "whitespace"):
+                validate_default_branch(padded)
+            with self.assertRaisesRegex(ValueError, "^branch must not contain whitespace"):
+                validate_branch_field(padded, "branch")
         with self.assertRaisesRegex(ValueError, "^branch must not contain '..'"):
             validate_branch_field("a..b", "branch")
         for bad in (0, -1, True, 1.5, "x"):

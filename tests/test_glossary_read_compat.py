@@ -107,13 +107,13 @@ class TestVocabularyAliases(unittest.TestCase):
 
 class TestValidateUnitSlug(unittest.TestCase):
     def test_accepts_and_normalizes(self):
-        for raw, want in (("a", "a"), ("unit-1", "unit-1"), ("  Foundation-Read-Compat ", "foundation-read-compat"),
+        for raw, want in (("a", "a"), ("unit-1", "unit-1"), ("Foundation-Read-Compat", "foundation-read-compat"),
                           ("0", "0"), ("a" * 64, "a" * 64), ("a-b-c9", "a-b-c9")):
             self.assertEqual(validators.validate_unit_slug(raw), want)
             self.assertEqual(validators.validate_unit_slug(validators.validate_unit_slug(raw)), want)
 
     def test_fails_closed(self):
-        bad = ("", "   ", "-a", "a-", "a_b", "a b", "a.b", "a/b", "a" * 65, "unit\n", "u\x00n", "u\x1b[31mn",
+        bad = ("", "   ", " a", "a ", " unit-1 ", "\u00a0a", "-a", "a-", "a_b", "a b", "a.b", "a/b", "a" * 65, "unit\n", "u\x00n", "u\x1b[31mn",
                "u\u2028n", "u\x7fn", "\x9bx", "holdout", "my-holdout-unit", "hold-out", "h\u200bi", "ünit",
                "a`b", *NON_STRINGS)
         for value in bad:

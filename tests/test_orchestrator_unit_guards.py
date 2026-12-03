@@ -98,7 +98,7 @@ class TestStartWorkstreamUnit(unittest.TestCase):
 
         with isolated_hermes_home() as home:
             _register(home)
-            res = start_workstream(REPO, "Fix it", kind="quick", unit="  API-Guards ")
+            res = start_workstream(REPO, "Fix it", kind="quick", unit="API-Guards")
             self.assertEqual(res["unit"], "api-guards")
             self.assertIn(UNIT_STAMP, _tasks()[res["task_id"]]["body"])
             self.assertEqual(_rows("start_workstream")[0]["evidence"]["unit"], "api-guards")

@@ -104,9 +104,10 @@ class TestValidatorsHardening(unittest.TestCase):
     def test_default_branch(self):
         from factonio.validators import validate_branch_field, validate_default_branch
 
-        self.assertEqual(validate_default_branch(" main "), "main")
         self.assertEqual(validate_default_branch("feature/x.y"), "feature/x.y")
-        for bad, why in ((None, "non-empty"), ("", "non-empty"), ("  ", "non-empty"), ("-x", "start with"),
+        for bad, why in ((None, "non-empty"), ("", "non-empty"), ("  ", "whitespace"), ("-x", "start with"),
+                         (" main", "whitespace"), ("main ", "whitespace"), ("\u00a0main", "whitespace"),
+                         ("main\u2000", "whitespace"), (" -x", "whitespace"), (" +x", "whitespace"),
                          ("a..b", "'..'"), ("a b", "whitespace"), ("a\x01b", "control"), ("a\x7fb", "control"),
                          ("a\x1bb", "control")):
             with self.assertRaisesRegex(ValueError, why, msg=repr(bad)):
@@ -1133,9 +1134,9 @@ class TestGlossaryAliasHardening(unittest.TestCase):
     def test_validate_unit_slug_boundaries(self):
         from factonio.validators import validate_unit_slug
 
-        self.assertEqual(validate_unit_slug(" A1-b "), "a1-b")
+        self.assertEqual(validate_unit_slug("A1-b"), "a1-b")
         self.assertEqual(validate_unit_slug("z" * 64), "z" * 64)
-        for bad in ("z" * 65, "-a", "a-", "a\tb", "a\x1bb", "holdout", "hold_out-x", "", None, 1):
+        for bad in (" unit-1 ", " a1-b", "a1-b ", "\u00a0unit", "unit\u2000", "z" * 65, "-a", "a-", "a\tb", "a\x1bb", "holdout", "hold_out-x", "", None, 1):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 validate_unit_slug(bad)
         with self.assertRaisesRegex(ValueError, "^slug must not contain control"):

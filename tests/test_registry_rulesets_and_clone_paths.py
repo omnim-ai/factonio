@@ -123,7 +123,8 @@ class TestFetchRequiredChecks(unittest.TestCase):
     def test_untrusted_remote_default_branch_is_validated_before_any_api_call(self):
         from factonio import repos
 
-        for name in ("main:refs/heads/evil", "-x", "+main", "a..b", "main\n", "a b", "../../x"):
+        for name in ("main:refs/heads/evil", "-x", "+main", "a..b", "main\n", "a b", "../../x", " main ", " main",
+                     "main\u00a0"):
             calls: list[list[str]] = []
 
             def fake(args, _name=name, _calls=calls, **_kw):

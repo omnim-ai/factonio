@@ -402,7 +402,9 @@ def patch_repo(
 
 @router.get("/models")
 def models(repo: Optional[str] = Query(None), profile: Optional[str] = Query(None)):
-    """Resolved per-phase provider and model matrix."""
+    """Resolved per-phase provider and model matrix (HTTP 503 when ``repo`` is given and repos.json is corrupt)."""
+    if repo is not None:
+        _registered_repo(repo)
     return {
         "models": _config.resolve_all_phase_models(repo_slug=repo),
         "cross_model_warning": _config.check_cross_model_warning(repo_slug=repo),

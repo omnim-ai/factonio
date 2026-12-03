@@ -272,20 +272,19 @@ def resolve_model_phase_selector(phase: Any) -> tuple[str, Optional[str]]:
 
 
 def validate_default_branch(value: Any) -> str:
-    """A plain branch name (surrounding spaces trimmed): never a refspec (``:``, leading ``+``), an option (leading
-    ``-``), a range (``..``), whitespace, or a control / C1 / line-separator character (even a trailing newline)."""
-    if not isinstance(value, str) or not value.strip():
+    """A plain branch name, never stripped: never a refspec (``:``, leading ``+``), an option (leading ``-``), a range
+    (``..``), any ASCII / Unicode whitespace (even leading or trailing), or a control / C1 / line-separator character."""
+    if not isinstance(value, str) or not value:
         raise ValueError(f"default_branch must be a non-empty branch name; got {value!r}")
     if _CONTROL_CHARS_RE.search(value):
         raise ValueError(f"default_branch must not contain control characters; got {value!r}")
-    branch = value.strip()
-    if branch[0] in "-+":
+    if value[0] in "-+":
         raise ValueError(f"default_branch must not start with '-' or '+'; got {value!r}")
-    if ".." in branch or ":" in branch:
+    if ".." in value or ":" in value:
         raise ValueError(f"default_branch must not contain '..' or ':'; got {value!r}")
-    if any(ch.isspace() for ch in branch):
+    if any(ch.isspace() for ch in value):
         raise ValueError(f"default_branch must not contain whitespace; got {value!r}")
-    return branch
+    return value
 
 
 def validate_branch_field(value: Any, field: str) -> str:
@@ -322,7 +321,7 @@ def validate_tenant_slug(value: Any, field: str = "tenant") -> str:
 
 
 def validate_unit_slug(value: Any, field: str = "unit") -> str:
-    """A `Unit` slug: lowercase kebab-case `UNIT_SLUG_RE` after ``strip().lower()``; idempotent.
+    """A `Unit` slug: lowercase kebab-case `UNIT_SLUG_RE` after ``lower()`` (never stripped); idempotent.
 
     Non-strings, non-UTF-8, NUL / control / ANSI / line-separator characters and any holdout reference
     are refused (``ValueError``) before normalization, so nothing is silently coerced into a valid slug.
@@ -330,7 +329,7 @@ def validate_unit_slug(value: Any, field: str = "unit") -> str:
     require_clean_str(value, field)
     if _CONTROL_CHARS_RE.search(value) or contains_holdout_reference(value):
         raise ValueError(f"{field} must not contain control characters or Information Barrier references")
-    slug = value.strip().lower()
+    slug = value.lower()
     if not UNIT_SLUG_RE.fullmatch(slug) or contains_holdout_reference(slug):
         raise ValueError(f"{field} must be a lowercase kebab-case slug matching {UNIT_SLUG_RE.pattern}; got {value!r}")
     return slug

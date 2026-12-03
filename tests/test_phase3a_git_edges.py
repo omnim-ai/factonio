@@ -493,6 +493,51 @@ class TestHarnessReadsNeverFollowSymlinks(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 fchmod_nofollow(tree, "missing", 0o600, directory=False)
 
+    def test_symlinked_parent_anchor_is_resolved_but_symlinked_top_is_refused(self):
+        """A symlinked ancestor (macOS ``/tmp -> /private/tmp``, symlinked TMPDIR / repo root) is fine; ``top``
+        itself being a symlink is still refused."""
+        from factonio.harness.layer_a import remove_temp_dir
+        from factonio.harness.runtime import fchmod_nofollow, make_tree_writable, restore_tree, snapshot_tree
+
+        with isolated_hermes_home() as home:
+            real = home / "private-tmp"
+            (real / "work" / "locked").mkdir(parents=True)
+            (real / "work" / "f").write_text("x", encoding="utf-8")
+            alias = home / "tmp"
+            alias.symlink_to(real, target_is_directory=True)
+            os.chmod(real / "work" / "locked", 0)
+            make_tree_writable(alias / "work")
+            self.assertEqual((real / "work" / "locked").stat().st_mode & 0o700, 0o700)
+            snap = snapshot_tree(alias / "work")
+            os.chmod(real / "work" / "f", 0o600)
+            (real / "work" / "extra").write_text("y", encoding="utf-8")
+            restore_tree(alias / "work", snap)
+            self.assertEqual(snapshot_tree(alias / "work"), snap)
+            (real / "victim" / "x").mkdir(parents=True)
+            os.chmod(real / "victim" / "x", 0o700)
+            os.chmod(real / "victim", 0o500)
+            (home / "top-link").symlink_to(real / "victim", target_is_directory=True)
+            fchmod_nofollow(home / "top-link", "", 0o777, directory=True)  # symlinked top: left untouched
+            with self.assertRaises(OSError):
+                fchmod_nofollow(home / "top-link", "x", 0o777, directory=True)
+            self.assertEqual([(real / p).stat().st_mode & 0o777 for p in ("victim", "victim/x")], [0o500, 0o700])
+            os.chmod(real / "work" / "locked", 0)
+            self.assertTrue(remove_temp_dir(alias / "work"))
+            self.assertFalse((real / "work").exists())
+
+
+class TestPhase3aUnderSymlinkedTmpdir(_CloneCase):
+    def test_cleanup_succeeds_when_tmpdir_is_a_symlink(self):
+        import tempfile
+
+        alias = self.home / "tmp-alias"
+        alias.symlink_to(self.tmp, target_is_directory=True)
+        repo, head = _setup_repo(self.home / "symtmp")
+        with mock.patch.object(tempfile, "tempdir", str(alias)):
+            res = self._phase(repo, head)
+        self._assert_pass(res, setup="skipped")
+        self.assertNotIn("Phase 3a worktree cleanup failed.", res["public_errors"])
+
 
 if __name__ == "__main__":
     unittest.main()

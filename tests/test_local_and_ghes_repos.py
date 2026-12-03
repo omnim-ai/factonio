@@ -324,6 +324,9 @@ class TestLocalRegistration(unittest.TestCase):
             for value in ("auto", " AUTO "):
                 with self.subTest(value=value), self.assertRaises(ValueError):
                     update_repo("local-app", publish_policy=value)
+            for branch in (" main", "main ", "\u00a0main"):
+                with self.subTest(branch=branch), self.assertRaisesRegex(ValueError, "whitespace"):
+                    update_repo("local-app", default_branch=branch)
             self.assertEqual(_store(home), before)
             _set_repo_field("local-app", local_only=None)
             with self.assertRaises(ValueError):  # the `local/` name alone still forbids auto
@@ -354,6 +357,32 @@ class TestLocalRegistration(unittest.TestCase):
             self.assertNotIn("repo", schema.get("required", []))
             self.assertEqual(schema["properties"]["local_only"]["type"], "boolean")
             self.assertEqual(schema["properties"]["host"]["type"], "string")
+
+    def test_path_only_refuses_a_malformed_network_origin_instead_of_downgrading(self):
+        from factonio.repos import add_repo
+
+        with isolated_hermes_home() as home:
+            bare = home / "mirror.git"
+            _git(home, "init", "-q", "--bare", str(bare))
+            ok = {"none": None, "fs": str(bare), "gh": "https://github.com/acme/ok"}
+            for name, origin in ok.items():
+                entry = add_repo(None, local_path=str(_local_git(home, name, origin=origin)), clone=False,
+                                 inspect_remote=False)["repo"]
+                self.assertEqual((entry["repo"], entry["local_only"]), (f"local/{name}", True))
+            before = _store(home)
+            run = _cli()
+            for i, origin in enumerate(("https://github.com/not-a-repository", "git@github.com:solo",
+                                        "https://gitlab.com/acme/app", "https://user:tok@github.com/x")):
+                checkout = _local_git(home, f"bad{i}", origin=origin)
+                with self.subTest(origin=origin):
+                    with self.assertRaisesRegex(ValueError, "network origin"):
+                        add_repo(None, local_path=str(checkout), clone=False, inspect_remote=False)
+                    code, out, err = run("add", "--path", str(checkout), "--no-clone")
+                    self.assertNotEqual(code, 0, out)
+                    self.assertNotIn("tok", out + err)
+                    self.assertEqual(_store(home), before)
+            explicit = add_repo(None, local_only=True, local_path=str(home / "work" / "bad0"))["repo"]
+            self.assertEqual(explicit["repo"], "local/bad0")
 
 
 class TestForgeIdentitySeparation(unittest.TestCase):

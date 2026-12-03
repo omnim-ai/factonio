@@ -2507,8 +2507,8 @@ class TestHarnessSchemaUnitScopeHardening(_HsBase):
 
     def test_optional_unit_slug(self) -> None:
         self.assertIsNone(hs.optional_unit_slug(None))
-        self.assertEqual(hs.optional_unit_slug("  API-v2 "), "api-v2")
-        for bad in ("", "a/b", "../a", "a_b", 3, False):
+        self.assertEqual(hs.optional_unit_slug("API-v2"), "api-v2")
+        for bad in (" api", "api ", "", "a/b", "../a", "a_b", 3, False):
             with self.assertRaises(ValueError):
                 hs.optional_unit_slug(bad)
 
@@ -2527,7 +2527,7 @@ class TestHarnessSchemaUnitScopeHardening(_HsBase):
         self.assertEqual(hs.BAD_SCENARIO_ENTRIES_ERROR, "scenario entry(ies) are symlinks, special files or unreadable")
 
     def test_unit_dir(self) -> None:
-        self.assertEqual(hs.resolve_unit_scenario_scope(" API ", ["api", "web"], unit_entry_kind="dir"),
+        self.assertEqual(hs.resolve_unit_scenario_scope("API", ["api", "web"], unit_entry_kind="dir"),
                          {"unit": "api", "mode": "unit", "subdir": "api", "errors": []})
         self.assertEqual(hs.resolve_unit_scenario_scope("api", [], unit_entry_kind="dir", top_bad_count=0),
                          {"unit": "api", "mode": "unit", "subdir": "api", "errors": []})

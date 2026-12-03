@@ -469,6 +469,19 @@ def _assert_origin_on_host(checkout: Path, host: Optional[str]) -> None:
         )
 
 
+def _refuse_malformed_network_origin(checkout: Path) -> None:
+    """Path-only registration (no repo, no explicit ``local_only``) infers a local-only repository only for a
+    checkout without a network ``origin`` (none, or a filesystem mirror) or with a github.com repository origin; a
+    malformed network origin such as ``https://github.com/not-a-repository`` fails closed instead of downgrading."""
+    url = _git_origin_url(checkout)
+    if url is not None and is_network_remote_url(url) and _parse_github_origin(url) is None:
+        # Never echo ``url``: its userinfo may carry a password or token.
+        raise ValueError(
+            f"Checkout path {checkout} has a network origin remote that is not a repository on {DEFAULT_GITHUB_HOST}; "
+            "pass the repository explicitly (with --host for GitHub Enterprise) or request a local-only registration"
+        )
+
+
 def _same_repo(candidate: Any, full_repo: str) -> bool:
     """Case-insensitive ``owner/repo`` identity; anything that is not a string never matches."""
     return isinstance(candidate, str) and candidate.strip().lower() == full_repo.lower()
@@ -706,6 +719,8 @@ def resolve_add_identity(
     if not isinstance(local_only, bool):
         raise ValueError(f"local_only must be a boolean; got {local_only!r}")
     spec = repo_spec or ""
+    if not (local_only or spec) and local_path:
+        _refuse_malformed_network_origin(_canonical_path(local_path))
     if local_only or is_local_repo_name(spec) or (not spec and local_path):
         full_repo, slug = _resolve_local_identity(spec, local_path, host)
         return full_repo, slug, None, True

@@ -384,10 +384,15 @@ class TestFailClosedRegistryRigorAndLocks(unittest.TestCase):
                         add_repo("acme/sample", local_path=str(home / "dev" / "sample"), clone=False,
                                  inspect_remote=False)
                     self.assertEqual(store.read_bytes(), corrupt.encode("latin-1"))
-                    for route in ("/status", "/repos", "/repos/acme-app"):
+                    for route in ("/status", "/repos", "/repos/acme-app", "/models?repo=acme-app"):
                         res = client.get(f"/api/plugins/factonio{route}")
                         self.assertEqual(res.status_code, 503, (route, res.text))
                         self.assertNotIn(str(home), res.text)
+                    self.assertEqual(client.get("/api/plugins/factonio/models").status_code, 200)
+            with mock.patch("factonio.profile_setup._cmd_check", return_value={"name": "x", "ok": True, "detail": ""}):
+                res = client.get("/api/plugins/factonio/doctor")
+            self.assertEqual(res.status_code, 200, res.text)
+            self.assertTrue(any("repository registry repos.json" in w for w in res.json()["warnings"]), res.text)
 
     def test_lockfiles_are_owner_only_and_never_follow_a_symlink(self):
         from factonio.config import repos_store_lock, settings_lock

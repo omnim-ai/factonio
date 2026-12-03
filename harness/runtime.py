@@ -383,13 +383,14 @@ def _chmod_leaf_at(parent_fd: int, name: str, mode: int, directory: bool, add: b
 
 def fchmod_nofollow(top: str | Path, rel: str, mode: int, *, directory: bool, add: bool = False) -> None:
     """``chmod`` the real directory / regular file ``top/rel`` (``rel == ""`` is ``top`` itself). The parent of
-    ``top`` is pinned and every ancestor below it is opened relative to its validated parent descriptor with
+    ``top`` is realpath-resolved (symlinked ancestors such as macOS ``/tmp`` are fine) and pinned; ``top`` and every
+    ancestor below it is opened relative to its validated parent descriptor with
     ``O_DIRECTORY | O_NOFOLLOW``, so a directory swapped for a symlink after an `lstat` (TOCTOU) raises instead of
     redirecting the change outside ``top``; a leaf symlink or type mismatch is left untouched. ``add`` ORs
     ``mode`` into the current permission bits."""
     top_abs = os.path.abspath(top)
     parts = [os.path.basename(top_abs), *(rel.split("/") if rel else [])]
-    parent_fd = _open_dir_chain(os.path.dirname(top_abs), parts[:-1])
+    parent_fd = _open_dir_chain(os.path.realpath(os.path.dirname(top_abs)), parts[:-1])
     try:
         _chmod_leaf_at(parent_fd, parts[-1], mode, directory, add)
     finally:
