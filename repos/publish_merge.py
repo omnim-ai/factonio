@@ -15,7 +15,7 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 
 from ..config import get_repo, resolve_merge_method, single_line
 from ..git_cli import git_err
-from ..metrics import capture_metrics_snapshot, card_targets, classify_phase
+from ..metrics import capture_metrics_snapshot, card_expected_head, card_targets, classify_phase
 from ..store_kanban import (
     chunked_in_query,
     load_runs_by_task,
@@ -27,6 +27,7 @@ from ..store_kanban import (
 from ..trail import find_active_spawn_verify
 from ..validators import (
     OWNER_REPO_RE,
+    is_full_sha,
     normalize_repo,
     validate_branch_field,
     validate_default_branch,
@@ -59,6 +60,7 @@ from .git_ops import (
     sync_local_default_branch,
     validate_remote,
     verify_commit,
+    verify_patch_continuity,
 )
 from .pr_gate import comment_id, enqueue_gate_hold, inspect_pr_gate, record_gate_row
 from .registry import registered_checkout
@@ -389,7 +391,7 @@ def _read_verify_cards() -> Optional[CardRuns]:
         if conn is None:
             return []
         with closing(conn):
-            available = table_columns(conn, "tasks")
+            available = table_columns(conn, "tasks", strict=True)
             if not available:
                 return []
             cols = select_list(_VERIFY_CARD_COLUMNS, available)
@@ -479,13 +481,84 @@ def _card_panel_ids(cards: CardRuns) -> list[str]:
     return sorted({str(tag["panel_id"]) for t, _ in cards if (tag := parse_panel_tag(t.get("body"))) is not None})
 
 
-def verify_state_refusal(full_repo: str, pr_number: int) -> Optional[str]:
+HeadBinding = Callable[[Any], Optional[str]]
+
+
+def _verified_head_refusal(
+    recorded: Any, *, live_head: Optional[str], allow_patch_continuity: bool, cwd: Optional[Path],
+    base_branch: Optional[str],
+) -> Optional[str]:
+    """Why a Verify verdict recorded for head ``recorded`` cannot vouch for the live PR head (``None`` when it can,
+    or when nothing is recorded). A different head passes only with ``allow_patch_continuity`` and a local
+    `git patch-id --stable` proof that it carries the identical verified patch."""
+    if not isinstance(recorded, str) or not recorded.strip() or not live_head:
+        return None
+    verified, live = recorded.strip().lower(), str(live_head).lower()
+    if verified == live:
+        return None
+    mismatch = f"the verdict was recorded for head {verified} but the live PR head is {live}"
+    if not allow_patch_continuity:
+        return f"{mismatch}; re-verify, or pass allow_patch_continuity=True for a mechanical rebase"
+    if cwd is None:
+        return f"{mismatch}; patch continuity needs a registered local checkout"
+    base_ref = f"origin/{base_branch}" if base_branch else None
+    continuity = verify_patch_continuity(cwd, verified, live, base_ref=base_ref)
+    if continuity.get("continuous") is True:
+        return None
+    return f"{mismatch}; patch continuity not proven: {continuity.get('reason') or continuity.get('error')}"
+
+
+def _run_head_sha(runs: Sequence[Mapping[str, Any]]) -> Optional[str]:
+    """``head_sha`` of the latest run whose metadata records a full SHA."""
+    for run in reversed(runs):
+        meta = run.get("metadata")
+        try:
+            meta = json.loads(meta) if isinstance(meta, str) else meta
+        except ValueError:
+            continue
+        sha = meta.get("head_sha") if isinstance(meta, dict) else None
+        if is_full_sha(sha):
+            return str(sha)
+    return None
+
+
+def _legacy_head_refusal(cards: CardRuns, bind: HeadBinding) -> Optional[str]:
+    """Each phase's newest legacy Code / Behavior Check that records a head (``- Expected HEAD SHA:`` stamp, else
+    its latest run's ``head_sha``) must vouch for the live PR head; cards recording none stay accepted."""
+    for phase, _label in _LEGACY_REQUIRED_PHASES:
+        phase_cards = [c for c in cards if classify_phase(c[0]) == phase]
+        newest_at = max((_created_at(task) for task, _ in phase_cards), default=None)
+        for task, runs in phase_cards:
+            if _created_at(task) == newest_at:
+                refusal = bind(card_expected_head(task) or _run_head_sha(runs))
+                if refusal is not None:
+                    return f"Verify card {task.get('id')}: {refusal}"
+    return None
+
+
+def _active_round_refusal(row: Mapping[str, Any], cards: CardRuns, bind: HeadBinding) -> Optional[str]:
+    evidence = row["evidence"]
+    panel_id = evidence.get("panel_id")
+    verdict = _panel_refusal(str(panel_id), evidence) if panel_id else _standard_round_refusal(evidence, cards)
+    if verdict is not None:
+        return verdict
+    head = bind(evidence.get("head_sha"))
+    return f"Verification round: {head}" if head is not None else None
+
+
+def verify_state_refusal(
+    full_repo: str, pr_number: int, *, head_sha: Optional[str] = None, allow_patch_continuity: bool = False,
+    cwd: Optional[Path] = None, base_branch: Optional[str] = None,
+) -> Optional[str]:
     """Why existing Verify / Panel state for ``full_repo#pr_number`` forbids a merge, or ``None`` when there is none
     or it passes. Cards and ``spawn_verify`` rows are matched by the PR identity alone, never by a caller tenant.
     Any active Verification card is pending; the newest active ``spawn_verify`` round decides (a panel by
     fail-closed consensus over its recorded roster, a standard pair by each card's explicit verdict). Without an
-    active round, panel-stamped cards refuse (no roster proves consensus) and unpaneled legacy cards need a newest
-    passing Code Check and Behavior Check; no matching cards at all is no state. Unreadable state refuses. Strictly read-only."""
+    active round, panel-stamped cards refuse (no roster proves consensus) and unpaneled legacy cards need the newest
+    Code Check and Behavior Check (whatever their status) to be ``done`` passes; no matching cards at all is no
+    state. A verdict that records a head SHA (the round's ``head_sha``, a legacy card's stamp or run metadata) must
+    match the live ``head_sha`` unless ``allow_patch_continuity`` proves a mechanical rebase in ``cwd``. Unreadable
+    state refuses. Strictly read-only."""
     cards = _read_verify_cards()
     readable, row = _latest_spawn_verify(full_repo, pr_number)
     if cards is None or not readable:
@@ -495,16 +568,20 @@ def verify_state_refusal(full_repo: str, pr_number: int) -> Optional[str]:
     active = sorted(str(t["id"]) for t, _ in mine if t.get("status") not in INACTIVE_CARD_STATUSES)
     if active:
         return f"Verification is pending: card(s) {', '.join(active)} are still active"
+
+    def bind(recorded: Any) -> Optional[str]:
+        return _verified_head_refusal(recorded, live_head=head_sha, allow_patch_continuity=allow_patch_continuity,
+                                      cwd=cwd, base_branch=base_branch)
+
     if row is not None:
-        panel_id = row["evidence"].get("panel_id")
-        return _panel_refusal(str(panel_id), row["evidence"]) if panel_id else _standard_round_refusal(row["evidence"], mine)
+        return _active_round_refusal(row, mine, bind)
     panels = _card_panel_ids(mine)
     if panels:
         return (f"Verification panel(s) {', '.join(panels)} have no active spawn_verify roster for this PR; "
                 "consensus cannot be proven")
     if not mine:
         return None
-    return _newest_per_phase_refusal([(t, r) for t, r in mine if t.get("status") == "done"])
+    return _newest_per_phase_refusal(mine) or _legacy_head_refusal(mine, bind)
 
 
 def _merge_base_result(
@@ -631,7 +708,11 @@ def _merge_pr(
     )
     if refusal is not None:
         return refusal
-    verify_refusal = verify_state_refusal(str(gate["repo"]), int(pr_number))
+    _entry, cwd = registered_checkout(str(gate["repo"]))
+    verify_refusal = verify_state_refusal(
+        str(gate["repo"]), int(pr_number), head_sha=str(gate["head_sha"]),
+        allow_patch_continuity=allow_patch_continuity, cwd=cwd, base_branch=gate.get("base_branch"),
+    )
     if verify_refusal is not None:
         return {"ok": False, "merged": False, "queued": False, "refused": True, "check": "verify_state",
                 "error": f"PR #{int(pr_number)} failed the Verify gate: {verify_refusal}", "gate": gate}
