@@ -150,8 +150,9 @@ def run_gh(
     timeout: float = 30,
     runner: Optional[Runner] = None,
     host: Optional[str] = None,
+    capture_errors: bool = False,
 ) -> subprocess.CompletedProcess:
-    """Run ``gh``; a non-empty ``host`` other than ``github.com`` routes it via ``GH_HOST`` (GitHub Enterprise), while
+    """Run ``gh`` (``capture_errors`` as in `run_command`); a non-empty ``host`` other than ``github.com`` routes it via ``GH_HOST`` (GitHub Enterprise), while
     a ``github.com`` call scrubs any ambient ``GH_HOST`` so it can never be redirected to another host."""
     if isinstance(host, str) and host and host.lower() != "github.com":
         env: Optional[dict[str, str]] = {**os.environ, "GH_HOST": host}
@@ -159,7 +160,7 @@ def run_gh(
         env = {k: v for k, v in os.environ.items() if k != "GH_HOST"}
     else:
         env = None
-    return run_command(["gh", *args], cwd=cwd, timeout=timeout, runner=runner, env=env)
+    return run_command(["gh", *args], cwd=cwd, timeout=timeout, runner=runner, env=env, capture_errors=capture_errors)
 
 
 def run_glab(
@@ -169,14 +170,16 @@ def run_glab(
     timeout: float = 30,
     runner: Optional[Runner] = None,
     host: Optional[str] = None,
+    capture_errors: bool = False,
 ) -> subprocess.CompletedProcess:
-    """Run ``glab`` pinned to one host via ``GITLAB_HOST`` and ``GITLAB_API_HOST``: ``host`` for self-managed GitLab
+    """Run ``glab`` (``capture_errors`` as in `run_command`) pinned to one host via ``GITLAB_HOST`` and ``GITLAB_API_HOST``: ``host`` for self-managed GitLab
     (optionally ``host:port``), else ``gitlab.com``, so neither an ambient ``GITLAB_HOST`` / ``GITLAB_API_HOST`` nor
     the working directory's git remote
     (which ``glab api`` otherwise follows) can redirect the call."""
     target = host if isinstance(host, str) and host and host.lower() != "gitlab.com" else "gitlab.com"
     env = {**os.environ, "GITLAB_HOST": target, "GITLAB_API_HOST": target}
-    return run_command(["glab", *args], cwd=cwd, timeout=timeout, runner=runner, env=env)
+    return run_command(["glab", *args], cwd=cwd, timeout=timeout, runner=runner, env=env,
+                       capture_errors=capture_errors)
 
 
 def is_git_repo(path: PathLike, *, runner: Optional[Runner] = None) -> bool:

@@ -204,7 +204,9 @@ class TestForgeFoundation(unittest.TestCase):
             with self.subTest(value=bad), self.assertRaisesRegex(ValueError, "positive integer on the gitlab forge"):
                 validate_change_id(bad, forge="gitlab")
         self.assertEqual(validate_change_id("feat/x/y", forge="local"), "feat/x/y")
-        for bad in ("HEAD", "@", "a..b", "-x", "x holdout", "feat\\x", "\\x", "x\\"):
+        self.assertEqual(validate_change_id("feat/x.y-1_z", forge="local"), "feat/x.y-1_z")
+        for bad in ("HEAD", "@", "a..b", "-x", "x holdout", "feat\\x", "\\x", "x\\", "main~1", "main^", "@{-1}",
+                    "a@{u}", "a:b", "a?", "a*", "a[b", ".x", "a/.x", "a.lock", "a.lock/b", "a.", "a\x7fb"):
             with self.subTest(value=bad), self.assertRaises(ValueError):
                 validate_change_id(bad, forge="local")
         with self.assertRaisesRegex(ValueError, "unknown forge 'bitbucket'"):

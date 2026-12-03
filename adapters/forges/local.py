@@ -284,7 +284,7 @@ class LocalForgeAdapter:
         if req.delete_branch:
             try:
                 _delete_branch(cwd, branch, sha)
-            except ForgeError as exc:
+            except (ForgeError, OSError, subprocess.SubprocessError) as exc:
                 problems.append(str(exc))
         found = "; ".join(p for p in problems if p)
         return LandResult(ok=True, change_id=branch, method=req.method, merged=True, landed_sha=landed,

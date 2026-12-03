@@ -159,7 +159,8 @@ class GitLabForgeAdapter:
 
     # --- glab plumbing ---------------------------------------------------------------------------------------
     def _glab(self, repo: RepoIdentity, args: list[str], *, timeout: float = 30) -> subprocess.CompletedProcess:
-        return run_glab(args, host=repo.host, timeout=timeout)
+        # A spawn failure or timeout becomes a failed result, so merge / close still read the outcome back.
+        return run_glab(args, host=repo.host, timeout=timeout, capture_errors=True)
 
     @staticmethod
     def _project(repo: RepoIdentity) -> str:
@@ -286,13 +287,20 @@ class GitLabForgeAdapter:
                   "-F", f"should_remove_source_branch={str(req.delete_branch).lower()}",
                   *(["-f", f"{message_key}={req.commit_title}"] if req.commit_title else [])]
         proc = self._api(req.repo, f"/merge_requests/{iid}/merge", *fields, method="PUT")
-        if proc.returncode != 0:
-            return land_refusal(req, iid, command_error(proc, "glab api merge"), url)
-        after = self._mr(req.repo, iid)
+        failure = command_error(proc, "glab api merge") if proc.returncode != 0 else None
+        # A failed or timed-out merge request can still have merged, so always read the state back.
+        try:
+            after = self._mr(req.repo, iid)
+        except ForgeError as exc:
+            prefix = f"{failure}; " if failure else ""
+            return land_refusal(req, iid, f"{prefix}merge state unverified, check !{iid} before retrying: {exc}", url)
         if after.get("state") != "merged":
-            return land_refusal(req, iid, f"glab api merge readback: !{iid} is not merged", url)
+            return land_refusal(req, iid, failure or f"glab api merge readback: !{iid} is not merged", url)
+        if text_field(after, "sha").lower() != sha:
+            return land_refusal(req, iid, f"!{iid} was merged at {after.get('sha')}, not the requested {sha}", url)
         landed = text_field(after, "merge_commit_sha") or text_field(after, "squash_commit_sha") or sha
-        return LandResult(ok=True, change_id=iid, method=req.method, merged=True, landed_sha=landed.lower(), url=url)
+        return LandResult(ok=True, change_id=iid, method=req.method, merged=True, landed_sha=landed.lower(), url=url,
+                          error=None if failure is None else f"merged, but {failure}")
 
     def close_change(self, req: CloseChangeReq) -> CloseChangeResult:
         try:
@@ -315,13 +323,22 @@ class GitLabForgeAdapter:
         if req.comment:
             require_ok(self._api(req.repo, f"/merge_requests/{iid}/notes", "-f", f"body={req.comment}",
                                  method="POST"), "glab api notes")
-        require_ok(self._api(req.repo, f"/merge_requests/{iid}", "-f", "state_event=close", method="PUT"),
-                   "glab api close")
-        failure = None
-        if source_branch is not None:
+        proc = self._api(req.repo, f"/merge_requests/{iid}", "-f", "state_event=close", method="PUT")
+        failure = command_error(proc, "glab api close") if proc.returncode != 0 else None
+        if failure is None and source_branch is not None:
             proc = self._glab(req.repo, ["api", "--method", "DELETE", source_branch], timeout=60)
             failure = command_error(proc, "glab api branch") if proc.returncode != 0 else None
-        closed = self._mr(req.repo, iid).get("state") == "closed"
+        return self._close_readback(req, iid, head, failure)
+
+    def _close_readback(self, req: CloseChangeReq, iid: int, head: Optional[str],
+                        failure: Optional[str]) -> CloseChangeResult:
+        """A failed or timed-out close request can still have closed, so the outcome is the read-back state."""
+        try:
+            closed = self._mr(req.repo, iid).get("state") == "closed"
+        except ForgeError as exc:
+            prefix = f"{failure}; " if failure else ""
+            return CloseChangeResult(ok=False, change_id=iid, closed=False, head_sha=head,
+                                     error=f"{prefix}close state unverified, check !{iid}: {exc}")
         return close_outcome(iid, closed, head, failure, f"glab api close readback: !{iid} is not closed")
 
     def retarget_change(self, repo: RepoIdentity, change_id: ChangeId, base_branch: str) -> None:

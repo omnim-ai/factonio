@@ -361,7 +361,8 @@ class TestForgePortHardening(unittest.TestCase):
             validate_change_id("x", forge="gitlab", field="issue")
         self.assertEqual(validate_change_id("main", forge="local"), "main")
         self.assertEqual(validate_change_id("a/b", forge="local"), "a/b")
-        for bad in ("HEAD", "@", "/main", "main/", "a//b", "/"):
+        self.assertEqual(validate_change_id("a.b/c.locked", forge="local"), "a.b/c.locked")
+        for bad in ("HEAD", "@", "/main", "main/", "a//b", "/", "main~1", "@{-1}", "a.lock", ".a"):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, f"^branch '{bad}' is not a valid local"):
                 validate_change_id(bad, forge="local", field="branch")
         with self.assertRaisesRegex(ValueError, "^change_id 'x-holdout' is not a valid local branch name$"):

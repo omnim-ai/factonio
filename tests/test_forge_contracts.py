@@ -42,6 +42,8 @@ class Script:
         prefix, out = self.steps.pop(0)
         if argv[:len(prefix)] != prefix:
             raise AssertionError(f"expected {prefix!r}, got {argv!r}")
+        if isinstance(out, BaseException):
+            raise out
         rc, text = (out if isinstance(out, tuple) else (0, out))
         stdout = text if isinstance(text, str) else json.dumps(text)
         return subprocess.CompletedProcess(argv, rc, stdout if rc == 0 else "", "" if rc == 0 else stdout)
@@ -162,31 +164,52 @@ class TestGitHubAdapter(unittest.TestCase):
         req = CreateChangeReq(self.repo, "feat", "main", SHA, "Title", "Body", draft=True)
         row = {"number": 9, "headRefName": "feat", "baseRefName": "main", "headRefOid": SHA, "title": "Title",
                "url": "u", "isDraft": True}
-        script = Script((["gh", "pr", "create"], "https://x/9"), (PR_VIEW + ["feat"], row))
+        created = (["gh", "pr", "create"], "https://github.com/acme/svc/pull/9\n")
+        script = Script(created, (PR_VIEW + ["9"], row))
         summary = script.run(self.gh.create_change, req)
         self.assertEqual((summary.change_id, summary.head_sha, summary.draft), (9, SHA, True))
         self.assertEqual(script.calls[0][0][-1], "--draft")
         with self.assertRaisesRegex(ForgeError, "readback mismatch"):
-            Script((["gh", "pr", "create"], ""), (PR_VIEW, {**row, "headRefOid": SHA2})).run(self.gh.create_change, req)
+            Script(created, (PR_VIEW + ["9"], {**row, "headRefOid": SHA2})).run(self.gh.create_change, req)
+        numeric = CreateChangeReq(self.repo, "123", "main", SHA, "Title")
+        self.assertEqual(Script(created, (PR_VIEW + ["9"], {**row, "headRefName": "123"})).run(
+            self.gh.create_change, numeric).head_branch, "123")
+        for out in ("", "https://github.com/acme/svc/pull/0", "https://github.com/acme/svc/issues/9"):
+            with self.subTest(out=out), self.assertRaisesRegex(ForgeError, "printed no pull request URL"):
+                Script((["gh", "pr", "create"], out)).run(self.gh.create_change, req)
         with self.assertRaises(ValueError):
             self.gh.create_change(CreateChangeReq(self.repo, "feat", "main", SHA, "  "))
 
     def test_land_change_pins_the_head_and_reads_back(self) -> None:
         req = LandReq(self.repo, 7, SHA, "squash", delete_branch=True, commit_title="T")
         script = Script((PR_VIEW, {"state": "OPEN", "headRefOid": SHA}), (["gh", "pr", "merge", "7"], ""),
-                        (PR_VIEW, {"state": "MERGED", "mergeCommit": {"oid": SHA2.upper()}}))
+                        (PR_VIEW, {"state": "MERGED", "headRefOid": SHA, "mergeCommit": {"oid": SHA2.upper()}}))
         res = script.run(self.gh.land_change, req)
         self.assertEqual((res.ok, res.merged, res.landed_sha, res.error), (True, True, SHA2, None))
+        self.assertEqual(script.calls[2][0][-1], "state,mergeCommit,headRefOid")
+        other = Script((PR_VIEW, {"state": "OPEN", "headRefOid": SHA}), (["gh", "pr", "merge"], (1, "head moved")),
+                       (PR_VIEW, {"state": "MERGED", "headRefOid": SHA2, "mergeCommit": {"oid": SHA2}}))
+        res = other.run(self.gh.land_change, req)
+        self.assertEqual((res.ok, res.merged, res.landed_sha), (False, False, None))
+        self.assertEqual(res.error, f"#7 was merged at {SHA2}, not the requested {SHA}")
         self.assertEqual(script.calls[1][0][4:], ["--repo", "acme/svc", "--squash", "--match-head-commit", SHA,
                                                     "--delete-branch", "--subject", "T"])
 
     def test_a_merge_that_landed_before_the_command_failed_reports_merged(self) -> None:
         req = LandReq(self.repo, 7, SHA, "merge", delete_branch=True)
+        merged = (PR_VIEW, {"state": "MERGED", "headRefOid": SHA, "mergeCommit": {"oid": SHA2}})
         script = Script((PR_VIEW, {"state": "OPEN", "headRefOid": SHA}), (["gh", "pr", "merge"], (1, "branch delete")),
-                        (PR_VIEW, {"state": "MERGED", "mergeCommit": {"oid": SHA2}}))
+                        merged)
         res = script.run(self.gh.land_change, req)
         self.assertEqual((res.ok, res.merged, res.landed_sha), (True, True, SHA2))
         self.assertEqual(res.error, "merged, but gh pr merge failed: branch delete")
+        timeout = subprocess.TimeoutExpired(["gh", "pr", "merge"], 120)
+        res = Script((PR_VIEW, {"state": "OPEN", "headRefOid": SHA}), (["gh", "pr", "merge"], timeout),
+                     merged).run(self.gh.land_change, req)
+        self.assertEqual((res.ok, res.merged, res.landed_sha), (True, True, SHA2))
+        self.assertEqual(res.error, "merged, but gh pr merge failed: Command '['gh', 'pr', 'merge']' timed out after 120 seconds")
+        res = Script((PR_VIEW, FileNotFoundError("gh not found"))).run(self.gh.land_change, req)
+        self.assertEqual((res.ok, res.error), (False, "gh pr view failed: gh not found"))
         self.assertEqual(self.gh.land_change(LandReq(self.repo, 7, SHA, "fast-forward")).error,
                          "method must be one of squash, merge, rebase; got 'fast-forward'")
 
@@ -250,9 +273,15 @@ class TestGitHubAdapter(unittest.TestCase):
 
     def test_repo_lists_retarget_and_snippets(self) -> None:
         meta = Script((["gh", "repo", "view"], {"defaultBranchRef": {"name": "trunk"}, "visibility": "PRIVATE"}),
-                      (["gh", "api", "repos/acme/svc/rules/branches/trunk"], [{"type": "required_status_checks"}])
+                      (["gh", "api", "--paginate", "--slurp", "repos/acme/svc/rules/branches/trunk"],
+                       [[{"type": "pull_request"}], [{"type": "required_status_checks"}]])
                       ).run(self.gh.inspect_repo, self.repo)
         self.assertEqual((meta.default_branch, meta.visibility, meta.has_required_checks), ("trunk", "private", True))
+        for pages, expected in (([[{"type": "pull_request"}], []], False), ([{"type": "required_status_checks"}], None)):
+            with self.subTest(pages=pages):
+                got = Script((["gh", "repo", "view"], {"defaultBranchRef": {"name": "main"}}), (["gh", "api"], pages)
+                             ).run(self.gh.inspect_repo, self.repo)
+                self.assertIs(got.has_required_checks, expected)
         unknown = Script((["gh", "repo", "view"], {"defaultBranchRef": {"name": "main"}}), (["gh", "api"], (1, "403"))
                          ).run(self.gh.inspect_repo, self.repo)
         self.assertIsNone(unknown.has_required_checks)
@@ -388,6 +417,9 @@ class TestGitLabAdapter(unittest.TestCase):
         self.assertEqual((res.ok, res.landed_sha), (True, SHA2))
         self.assertEqual(script.calls[1][0][5:], ["-f", f"sha={SHA}", "-F", "squash=true", "-F",
                                                   "should_remove_source_branch=true", "-f", "squash_commit_message=T"])
+        late = Script((GLAB_API + [MR], _mr()), (put, OSError("reset")), (GLAB_API + [MR], _mr("merged")))
+        res = late.run(self.gl.land_change, LandReq(self.repo, 7, SHA, "merge"))
+        self.assertEqual((res.ok, res.merged, res.error), (True, True, "merged, but glab api merge failed: reset"))
         rebase = LandReq(self.repo, 7, SHA, "rebase")
         ok = Script((GLAB_API + [MR], _mr()), (GLAB_API, {"default_branch": "main", "merge_method": "ff"}), (put, {}),
                     (GLAB_API + [MR], _mr("merged"))).run(self.gl.land_change, rebase)
@@ -403,7 +435,13 @@ class TestGitLabAdapter(unittest.TestCase):
             "'rebase_merge' cannot land a rebase": (
                 LandReq(self.repo, 7, SHA, "rebase"),
                 [(GLAB_API, _mr()), (GLAB_API, {"default_branch": "main", "merge_method": "rebase_merge"})]),
-            "glab api merge failed: 405": (LandReq(self.repo, 7, SHA, "merge"), [(GLAB_API, _mr()), (put, (1, "405"))]),
+            "glab api merge failed: 405": (LandReq(self.repo, 7, SHA, "merge"),
+                                           [(GLAB_API, _mr()), (put, (1, "405")), (GLAB_API, _mr())]),
+            "glab api merge failed: Command 'glab' timed out": (
+                LandReq(self.repo, 7, SHA, "merge"),
+                [(GLAB_API, _mr()), (put, subprocess.TimeoutExpired("glab", 60)), (GLAB_API, (1, "503"))]),
+            f"!7 was merged at {SHA2}, not the requested {SHA}": (
+                LandReq(self.repo, 7, SHA, "merge"), [(GLAB_API, _mr()), (put, (1, "409")), (GLAB_API, _mr("merged", sha=SHA2))]),
             "is not merged": (LandReq(self.repo, 7, SHA, "merge"), [(GLAB_API, _mr()), (put, {}), (GLAB_API, _mr())]),
         }
         for needle, (req, steps) in cases.items():
@@ -435,6 +473,13 @@ class TestGitLabAdapter(unittest.TestCase):
         kept = Script((GLAB_API, _mr(source_project_id=None)), (["glab", "api", "--method", "PUT", MR], {}),
                       (GLAB_API, _mr("closed"))).run(self.gl.close_change, CloseChangeReq(self.repo, 7, "abandoned"))
         self.assertEqual((kept.ok, kept.closed), (True, True))
+        put = (["glab", "api", "--method", "PUT", MR], subprocess.TimeoutExpired("glab", 60))
+        late = Script((GLAB_API, fork), put, (GLAB_API, _mr("closed"))).run(self.gl.close_change, req)
+        self.assertEqual((late.ok, late.closed), (True, True))
+        self.assertEqual(late.error, "closed, but glab api close failed: Command 'glab' timed out after 60 seconds")
+        unknown = Script((GLAB_API, fork), put, (GLAB_API, (1, "503"))).run(self.gl.close_change, req)
+        self.assertEqual((unknown.ok, unknown.closed), (False, False))
+        self.assertIn("close state unverified, check !7: glab api merge_requests failed: 503", unknown.error)
 
     def test_close_retarget_repo_and_snippets(self) -> None:
         req = CloseChangeReq(self.repo, 7, "abandoned", comment="bye", delete_branch=True)
@@ -621,17 +666,28 @@ class TestLocalAdapter(unittest.TestCase):
         def failing_sync(cwd: Path, args: list[str], what: str) -> str:
             if args[0] in ("read-tree", "switch"):
                 raise ForgeError(f"{what} failed: locked")
+            if args[:2] == ["update-ref", "-d"]:
+                raise subprocess.TimeoutExpired(args, 120)
             return real(cwd, args, what)
 
         for start in ("main", "feat/x"):
             with self.subTest(start=start), mock.patch.object(mod, "_git", failing_sync):
                 self.setUp()
                 _git(self.cwd, "switch", "-q", start)
-                res = self._land("merge")
+                res = self._land("merge", delete_branch=True)
                 self.assertEqual((res.ok, res.merged), (True, True))
                 self.assertEqual(_git(self.cwd, "rev-parse", "main"), res.landed_sha)
                 self.assertIn("landed, but the checkout was not moved onto 'main'", res.error)
+                self.assertIn("timed out after 120 seconds" if start == "main" else "is checked out in a worktree",
+                              res.error)
                 self.assertEqual(_git(self.cwd, "branch", "--show-current"), start)
+        self.setUp()
+        res = self._land("squash", commit_title="bad\0title")
+        self.assertEqual((res.ok, res.merged), (False, False))
+        self.assertEqual((_git(self.cwd, "branch", "--show-current"), _git(self.cwd, "rev-parse", "main")),
+                         ("main", self.base))
+        self.assertEqual((_git(self.cwd, "status", "--porcelain"), _git(self.cwd, "worktree", "list",
+                                                                         "--porcelain").count("worktree ")), ("", 1))
 
     def test_feature_checkout_refusals_restore_the_checkout(self) -> None:
         _git(self.cwd, "switch", "-q", "feat/x")

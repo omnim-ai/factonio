@@ -71,6 +71,9 @@ _FORGE_URL_RE = re.compile(
 _CHANGE_NUMBER_RE = re.compile(r"[1-9][0-9]{0,9}")
 _MAX_CHANGE_NUMBER = 9_999_999_999  # the largest `_CHANGE_NUMBER_RE` value, so int and str ids share one range
 _NUMBERED_CHANGE_FORGES: tuple[str, ...] = ("github", "gitlab")
+# What `git check-ref-format --branch` forbids in a branch name (revision operators such as `main~1` / `@{-1}`,
+# globs, controls, `..`, dot-led components, `.lock` components, a trailing dot) plus a backslash and stray slashes.
+_BAD_LOCAL_BRANCH_RE = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{|(?:^|/)\.|\.lock(?:/|$)|\.$|^/|/$|//")
 _LOCAL_NAME_JUNK_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _URL_SCHEME_RE = re.compile(r"\A([A-Za-z][A-Za-z0-9+.-]*)://")
 
@@ -287,12 +290,12 @@ def validate_pr_number(value: Any, field: str = "pr_number") -> int:
 
 def validate_change_id(value: Any, *, forge: str = "github", field: str = "change_id") -> int | str:
     """A Change id: a positive ``int`` (or its canonical decimal string) on ``github`` / ``gitlab``; a plain branch
-    name (`validate_branch_field`, never ``HEAD`` / ``@``, a backslash, a leading / trailing / doubled ``/`` or a
-    holdout reference) on ``local``; numbered ids share one range for both representations."""
+    name (`validate_branch_field`, never ``HEAD`` / ``@``, anything `git check-ref-format --branch` rejects such as
+    ``main~1`` or ``@{-1}``, a backslash, a leading / trailing / doubled ``/`` or a holdout reference) on ``local``;
+    numbered ids share one range for both representations."""
     if forge == "local":
         branch = validate_branch_field(value, field)
-        if branch in ("HEAD", "@") or branch[0] == "/" or branch[-1] == "/" or "//" in branch \
-                or "\\" in branch or contains_holdout_reference(branch):
+        if branch in ("HEAD", "@") or _BAD_LOCAL_BRANCH_RE.search(branch) or contains_holdout_reference(branch):
             raise ValueError(f"{field} {branch!r} is not a valid local branch name")
         return branch
     if forge not in _NUMBERED_CHANGE_FORGES:

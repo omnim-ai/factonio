@@ -6,6 +6,7 @@ is normalized into `ports` shapes. Merge Gate policy, trail rows and the Informa
 
 from __future__ import annotations
 
+import re
 import subprocess
 from pathlib import Path
 from typing import Any, Mapping, Optional
@@ -46,6 +47,7 @@ from .common import (
     dict_field,
     json_list,
     json_object,
+    json_output,
     list_field,
     land_refusal,
     require_ok,
@@ -55,6 +57,7 @@ from .common import (
     validated_land,
 )
 
+_PR_URL_RE = re.compile(r"/pull/([1-9][0-9]*)$")
 _THREADS_QUERY = (
     "query($owner:String!,$name:String!,$number:Int!,$cursor:String){repository(owner:$owner,name:$name){"
     "pullRequest(number:$number){reviewThreads(first:100,after:$cursor){pageInfo{hasNextPage endCursor} "
@@ -149,7 +152,8 @@ class GitHubForgeAdapter:
         return f"{repo.host}/{repo.path}" if repo.host else repo.path
 
     def _gh(self, repo: RepoIdentity, args: list[str], *, timeout: float = 30) -> subprocess.CompletedProcess:
-        return run_gh(args, host=repo.host, timeout=timeout)
+        # A spawn failure or timeout becomes a failed result, so merge / close still read the outcome back.
+        return run_gh(args, host=repo.host, timeout=timeout, capture_errors=True)
 
     def _pr_view(self, repo: RepoIdentity, ref: str, fields: str) -> dict[str, Any]:
         args = ["pr", "view", ref, "--repo", self._repo_arg(repo), "--json", fields]
@@ -169,12 +173,17 @@ class GitHubForgeAdapter:
         )
 
     def _has_required_checks(self, repo: RepoIdentity, branch: str) -> Optional[bool]:
-        """Whether a ruleset requires status checks on ``branch``; ``None`` when the rules cannot be read."""
+        """Whether a ruleset requires status checks on ``branch``, reading every page; ``None`` when the rules
+        cannot all be read."""
+        args = ["api", "--paginate", "--slurp", f"repos/{repo.path}/rules/branches/{branch}"]
         try:
-            rules = json_list(self._gh(repo, ["api", f"repos/{repo.path}/rules/branches/{branch}"]), "gh api rules")
+            pages = json_output(self._gh(repo, args), "gh api rules")
         except ForgeError:
             return None
-        return any(rule.get("type") == "required_status_checks" for rule in rules)
+        if not isinstance(pages, list) or not all(isinstance(page, list) for page in pages):
+            return None
+        return any(isinstance(rule, dict) and rule.get("type") == "required_status_checks"
+                   for page in pages for rule in page)
 
     def clone_repo(self, repo: RepoIdentity, dest: Path) -> None:
         require_ok(self._gh(repo, ["repo", "clone", self._repo_arg(repo), str(dest)], timeout=600), "gh repo clone")
@@ -234,8 +243,10 @@ class GitHubForgeAdapter:
         require_clean_str(req.body, "body")
         args = ["pr", "create", "--repo", self._repo_arg(req.repo), "--base", base, "--head", head,
                 "--title", req.title, "--body", req.body, *(["--draft"] if req.draft else [])]
-        require_ok(self._gh(req.repo, args, timeout=60), "gh pr create")
-        summary = _summary(self._pr_view(req.repo, head, _SUMMARY_FIELDS))
+        created = _PR_URL_RE.search(require_ok(self._gh(req.repo, args, timeout=60), "gh pr create").strip())
+        if created is None:
+            raise ForgeError("gh pr create printed no pull request URL to read back")
+        summary = _summary(self._pr_view(req.repo, created.group(1), _SUMMARY_FIELDS))
         if summary.head_sha != sha or summary.base_branch != base:
             raise ForgeError(f"gh pr create readback mismatch: head {summary.head_sha} on {summary.base_branch!r}, "
                              f"expected {sha} on {base!r}")
@@ -261,13 +272,16 @@ class GitHubForgeAdapter:
         proc = self._gh(req.repo, args, timeout=120)
         failure = command_error(proc, "gh pr merge") if proc.returncode != 0 else None
         try:
-            after = self._pr_view(req.repo, str(number), "state,mergeCommit")
+            after = self._pr_view(req.repo, str(number), "state,mergeCommit,headRefOid")
         except ForgeError as exc:
             prefix = f"{failure}; " if failure else ""
             return land_refusal(req, number, f"{prefix}merge state unverified, check #{number} before retrying: {exc}",
                                 url)
         if after.get("state") != "MERGED":
             return land_refusal(req, number, failure or f"gh pr merge readback: #{number} is not merged", url)
+        if text_field(after, "headRefOid").lower() != sha:
+            return land_refusal(req, number, f"#{number} was merged at {after.get('headRefOid')}, not the requested "
+                                             f"{sha}", url)
         # `gh pr merge` merges before it deletes the branch, so a failed command can still have merged.
         commit = dict_field(after, "mergeCommit")
         return LandResult(ok=True, change_id=number, method=req.method, merged=True,
