@@ -219,7 +219,8 @@ class LocalForgeAdapter:
         if branch == base:
             raise ForgeError(f"cannot land {branch!r} onto itself")
         _current_branch(cwd)
-        status = require_ok(run_git_ro(["status", "--porcelain=v1", "-z"], cwd=cwd, capture_errors=True), "git status")
+        status = require_ok(run_git_ro(["status", "--porcelain=v1", "-z", "--untracked-files=all"], cwd=cwd,
+                                           capture_errors=True), "git status")
         if status:
             raise ForgeError("the checkout has uncommitted changes")
         head, base_sha = _branch_sha(cwd, branch), _branch_sha(cwd, base)

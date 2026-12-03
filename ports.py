@@ -133,6 +133,14 @@ class LandResult:
     landed_sha: Optional[str] = None
     url: Optional[str] = None
     error: Optional[str] = None
+    refused: bool = field(init=False)
+    state: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        refused = not self.ok and not self.merged
+        state = "MERGED" if self.merged else ("REFUSED" if refused else "QUEUED")
+        object.__setattr__(self, "refused", refused)
+        object.__setattr__(self, "state", state)
 
 
 @dataclass(frozen=True)

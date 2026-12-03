@@ -170,6 +170,19 @@ class TestValidators(unittest.TestCase):
 
 
 class TestForgeFoundation(unittest.TestCase):
+    def test_land_result_derives_refused_and_state_from_the_outcome(self):
+        import dataclasses
+
+        from factonio.ports import LandResult
+
+        self.assertEqual([f.name for f in dataclasses.fields(LandResult) if not f.init], ["refused", "state"])
+        landed = LandResult(ok=True, change_id=7, method="merge", merged=True, landed_sha=SHA40)
+        refused = LandResult(ok=False, change_id=7, method="merge", merged=False, error="dirty")
+        self.assertEqual((landed.refused, landed.state, refused.refused, refused.state),
+                         (False, "MERGED", True, "REFUSED"))
+        with self.assertRaises(TypeError):
+            LandResult(ok=True, change_id=7, method="merge", merged=True, state="REFUSED")  # type: ignore[call-arg]
+
     def test_forge_host_repo_path_and_spec_parsing(self):
         from factonio.validators import parse_forge_repo_spec, validate_forge_host, validate_repo_path
 

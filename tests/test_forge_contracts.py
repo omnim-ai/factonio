@@ -760,6 +760,21 @@ class TestLocalAdapter(unittest.TestCase):
                          ("verified feature", ""))
         self.assertEqual((self.cwd / "scratch.log").read_text(encoding="utf-8"), "ignored\n")
 
+    def test_the_untracked_collision_guard_ignores_status_show_untracked_files(self) -> None:
+        _git(self.cwd, "switch", "-q", "feat/x")
+        self.head = _commit(self.cwd, {"new.txt": "verified feature\n"}, "add new.txt")
+        _git(self.cwd, "switch", "-q", "main")
+        _git(self.cwd, "config", "status.showUntrackedFiles", "no")
+        (self.cwd / "new.txt").write_text("operator untracked work\n", encoding="utf-8")
+        res = self._land("merge")
+        self.assertEqual((res.ok, res.merged, res.refused, res.state), (False, False, True, "REFUSED"))
+        self.assertIn("uncommitted changes", res.error)
+        self.assertEqual((_git(self.cwd, "rev-parse", "main"), _git(self.cwd, "rev-parse", "HEAD"),
+                          _git(self.cwd, "rev-parse", "feat/x")), (self.base, self.base, self.head))
+        self.assertEqual(_git(self.cwd, "status", "--porcelain=v1", "--untracked-files=all"), "?? new.txt")
+        self.assertEqual(_git(self.cwd, "diff", "--cached", "--name-only"), "")
+        self.assertEqual((self.cwd / "new.txt").read_text(encoding="utf-8"), "operator untracked work\n")
+
     def test_a_failed_landing_leaves_the_base_untouched(self) -> None:
         real = sys.modules["factonio.adapters.forges.local"]._git
 

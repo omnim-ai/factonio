@@ -389,6 +389,23 @@ class TestForgePortHardening(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "^change state must be one of open, merged, closed; got 'opened'$"):
             ChangeState("github", 1, "opened", SHA, "f", "main")
 
+    def test_land_result_refused_and_state_for_every_outcome(self):
+        import dataclasses
+
+        from factonio.ports import LandResult
+
+        fields = {f.name: (f.init, f.type) for f in dataclasses.fields(LandResult)}
+        self.assertEqual((fields["refused"], fields["state"]), ((False, "bool"), (False, "str")))
+        cases = {(True, True): (False, "MERGED"), (False, False): (True, "REFUSED"),
+                 (True, False): (False, "QUEUED"), (False, True): (False, "MERGED")}
+        for (ok, merged), expected in cases.items():
+            res = LandResult(ok, "b", "merge", merged)
+            with self.subTest(ok=ok, merged=merged):
+                self.assertIs(res.refused, expected[0])
+                self.assertEqual(res.state, expected[1])
+                with self.assertRaises(dataclasses.FrozenInstanceError):
+                    res.state = "X"  # type: ignore[misc]
+
     def test_port_shapes_are_frozen_with_pinned_defaults(self):
         import dataclasses
 
