@@ -76,7 +76,7 @@ from ..verification import (  # public re-exports: verification projections move
 )
 from ..vocabulary import INCONCLUSIVE_VERDICTS, REJECT_VERDICTS, VERIFY_PHASES
 
-from .cards import thread_cards
+from .cards import session_workstreams, thread_cards
 from .kpi import (
     RANGE_SECONDS,
     capture_metrics_snapshot,
@@ -148,6 +148,7 @@ __all__ = [
     "resolve_default_max_retries",
     "resolve_kanban_db_path",
     "safe_tenant_dirname",
+    "session_workstreams",
     "summarize_metric_snapshots",
     "summarize_panel",
     "summarize_trail",

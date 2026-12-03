@@ -173,7 +173,7 @@ class TestTenantFirstCardsPaginationRepro(unittest.TestCase):
                         session_id=session_id,
                         skill="factonio:build",
                         created_at=base_ts + i,
-                        body=f"- Repository: `omnim-ai/factonio`\n- Unit: `old-u`\nPR #101",
+                        body="- Repository: `omnim-ai/factonio`\n- Unit: `old-u`\nPR #101",
                         run_meta={"published_pr": "https://github.com/omnim-ai/factonio/pull/101"},
                     )
 
@@ -300,6 +300,253 @@ class TestTenantFirstCardsPaginationRepro(unittest.TestCase):
             self.assertEqual(resp.status_code, 200, resp.text)
             body = resp.json()
             self.assertEqual(len(body["cards"]), 128)
+
+
+# --- Targeted Unit 1 tests (tenant-first summary core, single-open fail-closed API) -----------------------------
+
+def _wire(cid: str, phase: str, *, at: float, status: str = "done", **extra: Any) -> dict[str, Any]:
+    """One serialized Thread Card as `GET /cards` emits it (the fields the summary core reads)."""
+    return {"id": cid, "phase": phase, "status": status, "created_at": at, "started_at": None, "tenant": "ws",
+            "title": f"[{phase}] {cid}", "parents": [], "pr": None, "local_target": None, "unit": None,
+            "verdict": None, "block_kind": None, "block_reason": None, "last_error": None, "summary": None,
+            "panel_id": None, "panel_vendor": None, **extra}
+
+
+def _pr(n: int) -> dict[str, Any]:
+    return {"repo": "acme/api", "number": n, "url": f"https://github.com/acme/api/pull/{n}"}
+
+
+SHA = "c" * 40
+
+
+class TestWorkstreamSummaryCore(unittest.TestCase):
+    def _ws(self, cards: list[dict[str, Any]], meta: Any = None, trail: Any = (), **kw: Any) -> dict[str, Any]:
+        from factonio.metrics.workstream_summary import summarize_workstream
+
+        return summarize_workstream(kw.pop("tenant", "acme-api-feature"), cards, meta,
+                                    None if trail is None else list(trail), **kw)
+
+    def test_merged_two_unit_workstream_is_completed_and_compact(self):
+        cards = [_wire("d", "define", at=1)]
+        for n, at in ((7, 2), (8, 5)):
+            cards += [_wire(f"b{n}", "build", at=at, pr=_pr(n)), _wire(f"v{n}", "verify-code", at=at + 1, pr=_pr(n),
+                                                                         verdict="pass")]
+        meta = {"kind": "feature", "planned_units": 2, "closed": True, "closed_reason": "all_units_merged",
+                "merged_prs": [{"repo": "acme/api", "number": 7}, {"number": 8}], "mechanical_verifications": [{"x": 1}],
+                "report_path": "/secret/investigation.md", "display_name": "Auth rework"}
+        ws = self._ws(cards, meta, repos=["acme/api"])
+        self.assertEqual((ws["state"], ws["planned_units"], ws["closed"], ws["card_count"]), ("completed", 2, True, 5))
+        self.assertEqual([(u["key"], u["state"], u["badge"], u["merged"], u["is_complete"]) for u in ws["units"]],
+                         [("pr:acme/api#7", "merged", "Merged", True, True), ("pr:acme/api#8", "merged", "Merged",
+                                                                             True, True)])
+        self.assertEqual(set(ws["units"][0]), {"key", "kind", "title", "state", "badge", "tone", "merged",
+                                               "is_complete"})
+        self.assertEqual((ws["framing"], ws["repo"], ws["display_name"]),
+                         ({"define": "done", "design": "skipped"}, "acme/api", "Auth rework"))
+        self.assertTrue(ws["can_archive"])
+        for leaked in ("mechanical_verifications", "report_path", "cards"):
+            self.assertNotIn(leaked, ws)
+
+    def test_needs_input_and_rejects_drive_attention_subtitle_and_badge(self):
+        reject = _wire("v1", "verify-code", at=2, pr=_pr(3), verdict="reject", summary="Tests  fail\nhard")
+        blocked = _wire("b2", "build", at=3, status="blocked", block_kind="needs_input", unit="pay",
+                        block_reason="Which DB?")
+        ws = self._ws([_wire("b1", "build", at=1, pr=_pr(3)), reject, blocked], {"merged_prs": []})
+        self.assertEqual((ws["state"], ws["human_badge"], ws["human_turn"]), ("attention", "Needs reply", False))
+        self.assertEqual([u["badge"] for u in ws["units"]], ["Rejected", "Needs reply"])
+        self.assertEqual(ws["attention_subtitle"], {"text": "Which DB?", "tone": "bad"})
+        self.assertEqual(ws["unresolved_attention"], 2)
+        reject["attention_summary"] = {"headline": "Two tests fail", "detail": "Fix the parser."}
+        self.assertEqual(self._ws([reject])["attention_subtitle"], {"text": "Two tests fail", "tone": "bad"})
+        reject["attention_summary"] = None
+        self.assertEqual(self._ws([reject])["attention_subtitle"]["text"], "Tests fail hard")
+        fixed = self._ws([_wire("b1", "build", at=1, pr=_pr(3)), reject,
+                          _wire("b3", "build", at=4, pr=_pr(3), status="running")])
+        self.assertEqual((fixed["state"], fixed["units"][0]["badge"], fixed["attention_subtitle"]),
+                         ("active", "Building", None))
+
+    def test_shared_framing_attention_design_awaiting_and_stray_running(self):
+        from factonio.metrics.workstream_summary import empty_session
+
+        define = _wire("d", "define", at=1, status="triage", block_reason="x" * 120)
+        ws = self._ws([define, _wire("g", "design", at=2)])
+        self.assertEqual((ws["shared_attention"], ws["framing"]["define"]), ("block", "attention"))
+        self.assertEqual(len(ws["attention_subtitle"]["text"]), 80)
+        self.assertTrue(ws["attention_subtitle"]["text"].endswith("…"))
+        design = self._ws([_wire("d", "define", at=1), _wire("g", "design", at=2)])
+        self.assertEqual((design["framing"]["design"], design["human_badge"], design["human_turn"]),
+                         ("awaiting", "Approve design", True))
+        approved = [{"decision": "approve_design", "card_id": "g", "ts": "2026-01-01T00:00:00Z"}]
+        self.assertEqual(self._ws([_wire("g", "design", at=2)], trail=approved)["framing"]["design"], "done")
+        self.assertIsNone(self._ws([_wire("g", "design", at=2)], trail=None)["human_badge"])
+        stray = self._ws([_wire("x", "verify-formal", at=1, status="running")], tenant="")
+        self.assertEqual((stray["has_stray_running"], stray["can_archive"], stray["state"]), (True, False, "active"))
+        self.assertEqual(empty_session()["counts"]["total_cards"], 0)
+
+    def test_local_branch_ready_to_publish_and_panel_consensus(self):
+        target = {"repo": "acme/api", "branch": "feat/x", "head_sha": SHA}
+        lanes = [_wire(f"v{i}", "verify-code", at=2 + i, local_target=target, verdict="pass", panel_id="vp_1",
+                       panel_vendor=vendor) for i, vendor in enumerate(("openai", "anthropic"))]
+        cards = [_wire("b", "build", at=1, local_target=target), *lanes]
+        passed = [{"decision": "verify_panel_consensus", "result": "pass", "ts": "2026-01-02T00:00:00Z",
+                   "evidence": {"panel_id": "vp_1", "lanes": ["v0", "v1"]}}]
+        ws = self._ws(cards, trail=passed)
+        self.assertEqual((ws["human_badge"], ws["human_turn"], ws["units"][0]["state"], ws["units"][0]["badge"],
+                          ws["units"][0]["tone"]), ("Ready to publish", True, "human", "Ready to publish", "warn"))
+        pending = self._ws(cards)
+        self.assertEqual((pending["human_turn"], pending["units"][0]["badge"], pending["state"]),
+                         (False, "Pending", "active"))
+        lanes[1]["verdict"] = "reject"
+        lanes[1]["summary"] = "Unsafe"
+        split = self._ws(cards, trail=passed)
+        self.assertEqual((split["units"][0]["badge"], split["state"]), ("Rejected", "attention"))
+        self.assertEqual(split["attention_subtitle"], {"text": "anthropic reject vs openai pass", "tone": "bad"})
+        spawned = [{"decision": "spawn_verify", "ts": "2026-01-01T00:00:00Z",
+                    "evidence": {"panel_id": "vp_1", "expected_lane_count": 3, "panel_lanes": [{"task_id": "v9"}]}}]
+        lanes[1]["verdict"] = "pass"
+        short = self._ws(cards, trail=passed + spawned)
+        self.assertEqual(short["units"][0]["badge"], "Inconclusive")
+
+    def test_standard_local_verification_and_mechanical_holds(self):
+        target = {"repo": "acme/api", "branch": "feat/y", "head_sha": SHA}
+        cards = [_wire("b", "build", at=1, local_target=target),
+                 _wire("c", "verify-code", at=2, local_target=target, verdict="pass"),
+                 _wire("h", "verify-behavior", at=3, local_target=target, verdict="pass")]
+        self.assertTrue(self._ws(cards)["human_turn"])
+        gate = {"target_mode": "local", "branch": "feat/y", "repo_slug": "acme-api", "status": "fail",
+                "ts": "2099-01-01T00:00:00Z"}
+        held = self._ws(cards, {"mechanical_verifications": [gate]})
+        self.assertEqual(held["units"][0]["state"], "human", "a ready local branch stays the human's turn")
+        pr_cards = [_wire("b", "build", at=1, pr=_pr(5)), _wire("c", "verify-code", at=2, pr=_pr(5), verdict="pass")]
+        pr_gate = {"target_mode": "pr", "pr_number": 5, "repo_slug": "acme-api", "ts": "2099-01-01T00:00:00Z"}
+        cases = [({"status": "fail"}, "Blocked", "attention"), ({"status": "pending"}, "Waiting on CI", "active"),
+                 ({"status": "pass", "mechanical_checks": {"status": "pass", "failed_sub_checks": ["doctor"]}},
+                  "Blocked", "attention"),
+                 ({"status": "pass", "harness_present": False, "ci_gate": {"status": "pending"}}, "Waiting on CI",
+                  "active"),
+                 ({"status": "skipped", "harness_present": False, "local_layer_a": "fail"}, "Blocked", "attention"),
+                 ({"status": "running", "live": True}, "Verifying", "active"),
+                 ({"status": "pass", "mechanical_checks": {"status": "pass", "cqs_ok": 1}}, "Blocked", "attention"),
+                 ({"status": "pass", "mechanical_checks": "pass"}, "Passed", "completed")]
+        for extra, badge, state in cases:
+            with self.subTest(extra=extra):
+                ws = self._ws(pr_cards, {"mechanical_verifications": [{**pr_gate, **extra}]})
+                self.assertEqual((ws["units"][0]["badge"], ws["state"]), (badge, state))
+        live = {**pr_gate, "status": "running", "live": True}
+        self.assertTrue(self._ws(pr_cards, {"mechanical_verifications": [live]})["has_live_checks"])
+        settled = {"mechanical_verifications": [live], "merged_prs": [{"repo": "acme-api", "number": 5}]}
+        self.assertFalse(self._ws(pr_cards, settled)["has_live_checks"])
+        stale = {**pr_gate, "status": "fail", "ts": "1970-01-01T00:00:00.5Z"}
+        self.assertEqual(self._ws(pr_cards, {"mechanical_verifications": [stale]})["units"][0]["badge"], "Passed")
+
+    def test_session_ordering_and_counts(self):
+        from factonio.metrics.workstream_summary import clip_line, order_workstreams, served_line, session_counts
+
+        rows = [{"tenant": t, "state": s, "latest_activity_at": at, "unresolved_attention": a, "card_count": n}
+                for t, s, at, a, n in (("b", "completed", 9.0, 0, 2), ("c", "active", 1.0, 0, 3),
+                                       ("a", "active", 1.0, 0, 1), ("d", "attention", 0.0, 2, 4))]
+        self.assertEqual([w["tenant"] for w in order_workstreams(rows)], ["d", "a", "c", "b"])
+        self.assertEqual(session_counts(rows), {"all": 4, "active": 3, "attention": 1, "done": 1,
+                                                "unresolved_attention": 2, "total_cards": 10})
+        self.assertEqual((served_line(" Name ", 55), served_line("a\tb", 55), served_line("x" * 56, 55)),
+                         ("Name", None, None))
+        self.assertIsNone(served_line("see holdout/scenario.md", 55))
+        self.assertEqual((clip_line("a\x00 \n b", 80), clip_line("   ", 80), clip_line(3, 80)), ("a b", None, None))
+
+
+def _seed_session(db_path: Path) -> None:
+    now = time.time() - 1_000.0
+    with contextlib.closing(_init_kanban_db(db_path)) as conn:
+        _insert_card(conn, task_id="t_a1", title="[build] A", tenant="acme-api-alpha", session_id="sess_1",
+                     skill="factonio:build", created_at=now, status="blocked", body="- Unit: `a`\n")
+        conn.execute("UPDATE tasks SET block_kind = 'needs_input', result = 'Pick a DB' WHERE id = 't_a1'")
+        _insert_card(conn, task_id="t_b1", title="[build] B", tenant="acme-api-beta", session_id="sess_1",
+                     skill="factonio:build", created_at=now + 5, status="running")
+        _insert_card(conn, task_id="t_loose", title="[build] loose", tenant="", session_id="sess_1",
+                     skill="factonio:build", created_at=now + 6)
+        _insert_card(conn, task_id="t_arch", title="[build] archived", tenant="acme-api-gone", session_id="sess_1",
+                     skill="factonio:build", created_at=now + 7, status="archived")
+        _insert_card(conn, task_id="t_other", title="[build] other", tenant="acme-api-other", session_id="sess_2",
+                     skill="factonio:build", created_at=now + 8)
+        conn.execute("UPDATE tasks SET assignee = 'someone' WHERE id = 't_other'")
+        _insert_card(conn, task_id="t_sub", title="[build] sub", tenant="acme-api-sub", session_id="",
+                     skill="factonio:build", created_at=now + 9)
+        conn.execute("INSERT INTO kanban_notify_subs (task_id, platform, chat_id) VALUES ('t_sub', 'local', 'sess_1')")
+        conn.commit()
+
+
+class TestWorkstreamsApi(unittest.TestCase):
+    EMPTY = {"workstreams": [], "counts": {"all": 0, "active": 0, "attention": 0, "done": 0,
+                                           "unresolved_attention": 0, "total_cards": 0}}
+
+    def test_session_summary_scope_order_and_single_open(self):
+        from unittest import mock
+
+        from factonio import metrics
+
+        with isolated_hermes_home() as home:
+            _seed_session(home / "kanban.db")
+            client = _api_client()
+            with mock.patch.object(metrics, "_open_ro", wraps=metrics.open_kanban_ro) as opener:
+                body = client.get("/api/plugins/factonio/workstreams?session_id=%20sess_1%20").json()
+                self.assertEqual(opener.call_count, 1)
+                for path in ("/cards?session_id=sess_1", "/cards?tenant=acme-api-beta&session_id=sess_1",
+                             "/cards?tenant=acme-api-beta", "/cards"):
+                    opener.reset_mock()
+                    self.assertEqual(client.get(f"/api/plugins/factonio{path}").status_code, 200)
+                    self.assertEqual(opener.call_count, 1, path)
+            self.assertEqual(body["session_id"], "sess_1")
+            self.assertEqual([w["tenant"] for w in body["workstreams"]],
+                             ["acme-api-alpha", "acme-api-sub", "", "acme-api-beta"])
+            alpha = body["workstreams"][0]
+            self.assertEqual((alpha["state"], alpha["human_badge"], alpha["attention_subtitle"]),
+                             ("attention", "Needs reply", {"text": "Pick a DB", "tone": "warn"}))
+            self.assertEqual(body["counts"], {"all": 4, "active": 4, "attention": 1, "done": 0,
+                                              "unresolved_attention": 1, "total_cards": 4})
+            self.assertNotIn("mechanical_verifications", json.dumps(body))
+            loose = client.get("/api/plugins/factonio/cards?ungrouped=true&session_id=sess_1").json()
+            self.assertEqual([c["id"] for c in loose["cards"]], ["t_loose"])
+            for path in ("/cards?ungrouped=true", "/cards?ungrouped=true&tenant=acme-api-beta&session_id=sess_1"):
+                self.assertEqual(client.get(f"/api/plugins/factonio{path}").json()["cards"], [], path)
+            limited = client.get("/api/plugins/factonio/cards?session_id=sess_1&limit=1").json()
+            self.assertEqual(len(limited["cards"]), 1)
+            self.assertEqual(set(limited["workstreams"]), {"acme-api-alpha", "acme-api-beta", "acme-api-sub"})
+            self.assertEqual(client.get("/api/plugins/factonio/cards?limit=2001").status_code, 422)
+
+    def test_blank_session_and_unreadable_db_fail_closed(self):
+        import os
+        import shutil
+
+        with isolated_hermes_home() as home:
+            client = _api_client()
+            db = home / "kanban.db"
+            for query in ("", "?session_id=", "?session_id=%20%20"):
+                resp = client.get(f"/api/plugins/factonio/workstreams{query}")
+                self.assertEqual((resp.status_code, resp.json()), (200, self.EMPTY), query)
+            self.assertEqual(client.get("/api/plugins/factonio/workstreams?session_id=sess_1").json()["workstreams"], [])
+            self.assertFalse(db.exists(), "a missing kanban.db is never created")
+            _seed_session(db)
+            db.chmod(0o000)
+            try:
+                for path in ("/workstreams?session_id=sess_1", "/cards?session_id=sess_1", "/cards?tenant=acme-api-beta"):
+                    resp = client.get(f"/api/plugins/factonio{path}")
+                    self.assertEqual(resp.status_code, 200, path)
+                    self.assertFalse(resp.json().get("cards"), path)
+            finally:
+                db.chmod(0o600)
+            shutil.copy(db, home / "good.db")
+            db.unlink()
+            for shape in ("dir", "dangling", "corrupt"):
+                if shape == "dir":
+                    db.mkdir()
+                elif shape == "dangling":
+                    os.symlink(home / "nowhere.db", db)
+                else:
+                    db.write_bytes(b"not a database" * 100)
+                resp = client.get("/api/plugins/factonio/workstreams?session_id=sess_1")
+                self.assertEqual((resp.status_code, resp.json()["workstreams"]), (200, []), shape)
+                self.assertEqual(client.get("/api/plugins/factonio/cards?session_id=sess_1").status_code, 200)
+                db.rmdir() if shape == "dir" else db.unlink()
 
 
 if __name__ == "__main__":

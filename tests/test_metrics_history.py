@@ -1162,7 +1162,7 @@ SEAMS = {
 OWNED = {
     "kpi": ("RANGE_SECONDS", "capture_metrics_snapshot", "card_expected_head", "compute_metrics",
             "default_kanban_db_path"),
-    "cards": ("thread_cards",),
+    "cards": ("session_workstreams", "thread_cards"),
 }
 # Names the former ``metrics.py`` imported from other factonio modules; still the very same objects.
 LEGACY_REEXPORTS = {
