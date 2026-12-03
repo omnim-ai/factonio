@@ -150,7 +150,7 @@ interface WorkstreamBodyArgs {
   setModal: (modal: WsModal | null) => void
 }
 
-// The shared Phase 1 / 1b strip shows whenever the workstream has framing cards or is an investigation.
+// The shared framing strip shows whenever the workstream has framing cards or is an investigation.
 function framingStrip(a: WorkstreamBodyArgs, arenas: WsArenas, renderCard: RenderCard, designAwaiting: Card | null, fo: { open: boolean; toggle: () => void }) {
   const { ctx, ws, part, mode } = a
   return part.sharedCards.length || mode.kind === 'investigate'

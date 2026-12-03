@@ -27,7 +27,7 @@ export function routeQueryParam(name: string) {
 
 // ---------------------------------------------------------------------------
 // Factonio sidebar tab (right sidebar, docked in the Files tab strip).
-// Pure derivation helpers are ported 1:1 from the approved Phase 1b design
+// Pure derivation helpers are ported 1:1 from the approved Design
 // (design/preview.html) and reuse fmtDur / formatPhaseModelLabel above.
 // ---------------------------------------------------------------------------
 

@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import fc from 'fast-check'
 import {
-  UNIT_STAGES, checksTone, defaultUnitStage, flowUrgentPhases, gateTone, hotAttention, isUnitStage, laneMarks, phase1Strip, retryChip,
+  UNIT_STAGES, checksTone, defaultUnitStage, flowUrgentPhases, gateTone, hotAttention, isUnitStage, laneMarks, framingStrip, retryChip,
   SIDEBAR_FILTERS, initiativeBadge, shouldShowPanelQuote, sidebarCards, sidebarCardsRequest, spinePartition, splitTone, stageOfPhase, stageTone, unitGitKind, unitGitTone,
   workstreamFilterCounts, calloutKindLabel, isFramingRunning, shouldHideCardPrLink, shouldInlinePanelFooter, verdictLabel,
   collapsedFramingNote, collapsedWorkstreamHeader, collapsedWorkstreamProgress, collapsedWorkstreamStatus, unitSegmentTone, validPlannedUnits,
@@ -157,22 +157,22 @@ describe('laneMarks', () => {
   })
 })
 
-describe('phase1Strip', () => {
+describe('framingStrip', () => {
   test('investigation shows only the report state', () => {
-    expect(phase1Strip({ define: 'done', design: 'awaiting' }, { kind: 'investigate', reportExists: true })).toEqual({ items: [{ key: 'report', label: 'Report ready', tone: 'ok' }], attn: false })
-    expect(phase1Strip({ define: 'running', design: null }, { kind: 'investigate', reportExists: false })).toEqual({ items: [{ key: 'report', label: 'Report pending', tone: 'run' }], attn: false })
-    expect(phase1Strip(null, { kind: 'investigate', reportExists: 'yes' })).toEqual({ items: [{ key: 'report', label: 'Report pending', tone: 'wait' }], attn: false })
+    expect(framingStrip({ define: 'done', design: 'awaiting' }, { kind: 'investigate', reportExists: true })).toEqual({ items: [{ key: 'report', label: 'Report ready', tone: 'ok' }], attn: false })
+    expect(framingStrip({ define: 'running', design: null }, { kind: 'investigate', reportExists: false })).toEqual({ items: [{ key: 'report', label: 'Report pending', tone: 'run' }], attn: false })
+    expect(framingStrip(null, { kind: 'investigate', reportExists: 'yes' })).toEqual({ items: [{ key: 'report', label: 'Report pending', tone: 'wait' }], attn: false })
   })
   test('Define plus optional Design, amber while Design awaits', () => {
-    expect(phase1Strip({ define: 'done', design: 'awaiting' }, { kind: 'feature' })).toEqual({
+    expect(framingStrip({ define: 'done', design: 'awaiting' }, { kind: 'feature' })).toEqual({
       items: [{ key: 'define', label: 'Define', tone: 'ok' }, { key: 'design', label: 'Design · needs approval', tone: 'warn' }], attn: true,
     })
-    expect(phase1Strip({ define: 'attention', design: 'done' }, null)).toEqual({
+    expect(framingStrip({ define: 'attention', design: 'done' }, null)).toEqual({
       items: [{ key: 'define', label: 'Define', tone: 'bad' }, { key: 'design', label: 'Design', tone: 'ok' }], attn: false,
     })
-    expect(phase1Strip({ define: 'queued', design: 'skipped' }, { kind: 'refactor' })).toEqual({ items: [{ key: 'define', label: 'Define', tone: 'wait' }], attn: false })
-    expect(phase1Strip({ define: null, design: 'running' }, undefined)).toEqual({ items: [{ key: 'design', label: 'Design', tone: 'run' }], attn: false })
-    expect(phase1Strip(undefined, undefined)).toEqual({ items: [], attn: false })
+    expect(framingStrip({ define: 'queued', design: 'skipped' }, { kind: 'refactor' })).toEqual({ items: [{ key: 'define', label: 'Define', tone: 'wait' }], attn: false })
+    expect(framingStrip({ define: null, design: 'running' }, undefined)).toEqual({ items: [{ key: 'design', label: 'Design', tone: 'run' }], attn: false })
+    expect(framingStrip(undefined, undefined)).toEqual({ items: [], attn: false })
   })
 })
 
@@ -333,7 +333,7 @@ describe('spinePartition', () => {
     expect(status(out.units[0])).toEqual(['human', 'warn', 'Ready to publish', 'ready to publish', { label: 'Merge Gate', state: 'pending' }])
     expect(out.framing.defaultOpen).toBe(true)
   })
-  test('without units the Phase 1 strip folds once every shared card is done', () => {
+  test('without units the framing strip folds once every shared card is done', () => {
     expect(part([def]).framing.defaultOpen).toBe(true)
     expect(spine([def]).framing).toEqual({ define: 'done', design: null, defaultOpen: false })
     expect(spine([]).framing).toEqual({ define: null, design: null, defaultOpen: false })
@@ -369,9 +369,9 @@ describe('isFramingRunning', () => {
     expect(isFramingRunning([])).toBe(false)
     expect(isFramingRunning([{ key: 'define', label: 'Define', tone: 'ok' }, { key: 'design', label: 'Design', tone: 'warn' }])).toBe(false)
     expect(isFramingRunning([{ key: 'define', label: 'Define', tone: 'ok' }, { key: 'design', label: 'Design', tone: 'run' }])).toBe(true)
-    expect(isFramingRunning(phase1Strip({ define: 'running', design: null }, null).items)).toBe(true)
-    expect(isFramingRunning(phase1Strip({ define: 'running', design: null }, { kind: 'investigate', reportExists: false }).items)).toBe(true)
-    expect(isFramingRunning(phase1Strip({ define: 'done', design: 'awaiting' }, null).items)).toBe(false)
+    expect(isFramingRunning(framingStrip({ define: 'running', design: null }, null).items)).toBe(true)
+    expect(isFramingRunning(framingStrip({ define: 'running', design: null }, { kind: 'investigate', reportExists: false }).items)).toBe(true)
+    expect(isFramingRunning(framingStrip({ define: 'done', design: 'awaiting' }, null).items)).toBe(false)
   })
 })
 
