@@ -1301,7 +1301,7 @@ class TestTrailSchemaV3(unittest.TestCase):
             self.assertFalse(set(SNAPSHOT_LEGACY_COLUMNS) & set(cols))
             with contextlib.closing(sqlite3.connect(str(db))) as conn:
                 version = conn.execute("SELECT value FROM schema_meta WHERE key = 'schema_version'").fetchone()[0]
-                self.assertEqual(version, "4")
+                self.assertEqual(version, "5")
                 for stmt in ("UPDATE metric_snapshots SET cards_total = 0", "DELETE FROM metric_snapshots"):
                     with self.subTest(stmt=stmt), self.assertRaises(sqlite3.DatabaseError):
                         conn.execute(stmt)
@@ -1390,10 +1390,19 @@ class TestReadOnlyProbesCleanRename(unittest.TestCase):
             check.assert_not_called()
 
 
-def _freeze_pre_v4_store(db: Path, version: str) -> None:
-    """Rewrite a fresh store into the exact pre-v4 shape: the `tenant` Workstream column and index (v1: no snapshots)."""
+def _freeze_v4_store(db: Path) -> None:
+    """Rewrite a fresh store into the exact schema-v4 shape: no `decision_idempotency` table."""
     with contextlib.closing(sqlite3.connect(str(db))) as conn:
         conn.execute("PRAGMA journal_mode=DELETE")
+        conn.execute("DROP TABLE decision_idempotency")
+        conn.execute("UPDATE schema_meta SET value = '4' WHERE key = 'schema_version'")
+        conn.commit()
+
+
+def _freeze_pre_v4_store(db: Path, version: str) -> None:
+    """Rewrite a fresh store into the exact pre-v4 shape: the `tenant` Workstream column and index (v1: no snapshots)."""
+    _freeze_v4_store(db)
+    with contextlib.closing(sqlite3.connect(str(db))) as conn:
         for table in ("decisions", "metric_snapshots"):
             conn.execute(f"DROP INDEX idx_{table}_workstream_ts")
             conn.execute(f"ALTER TABLE {table} RENAME COLUMN workstream TO tenant")
@@ -1469,8 +1478,10 @@ class TestTrailSchemaV4(unittest.TestCase):
 
                 trail.log_decision("after", workstream="ws-c", db_path=db)
                 after = self._schema(db)
-                self.assertEqual(after["version"], "4")
+                self.assertEqual(after["version"], "5")
                 self.assertEqual(after["decisions"][:2], before[1]["decisions"])
+                self.assertEqual(after["columns"]["decision_idempotency"],
+                                 ["key_hash", "request_hash", "decision_id", "created_at"])
                 for table in ("decisions", "metric_snapshots"):
                     self.assertIn("workstream", after["columns"][table])
                     self.assertNotIn("tenant", after["columns"][table])
@@ -1485,6 +1496,29 @@ class TestTrailSchemaV4(unittest.TestCase):
                 trail.log_decision("again", workstream="ws-c", db_path=db)
                 self.assertEqual({k: v for k, v in self._schema(db).items() if k != "decisions"},
                                  {k: v for k, v in after.items() if k != "decisions"})
+
+    def test_v4_store_reads_read_only_then_migrates_to_v5_once(self):
+        from factonio import trail
+
+        with isolated_hermes_home() as home:
+            db = home / "trail.db"
+            self._seed(db)
+            _freeze_v4_store(db)
+            before = (db.read_bytes(), self._schema(db))
+            self.assertNotIn("decision_idempotency", before[1]["columns"])
+            self._assert_canonical_reads(db, "4")
+            self.assertEqual((db.read_bytes(), self._schema(db)), before, "read-only queries never migrate")
+
+            row, replayed = trail.log_decision_idempotent("after", workstream="ws-c", idempotency_key="k-1", db_path=db)
+            after = self._schema(db)
+            self.assertEqual((after["version"], replayed), ("5", False))
+            self.assertEqual(after["decisions"][:2], before[1]["decisions"])
+            self.assertLessEqual({"idx_decision_idempotency_decision", "trg_decision_idempotency_no_update",
+                                  "trg_decision_idempotency_no_delete"}, set(after["objects"]))
+            again = trail.log_decision_idempotent("after", workstream="ws-c", idempotency_key="k-1", db_path=db)
+            self.assertEqual((again[0]["id"], again[1]), (row["id"], True))
+            self.assertEqual(self._schema(db), after)
+            self._assert_canonical_reads(db, "4")
 
     def test_failed_migration_rolls_back_every_rename(self):
         from factonio import trail
@@ -1506,7 +1540,7 @@ class TestTrailSchemaV4(unittest.TestCase):
                     trail.log_decision("crash", workstream="ws-c", db_path=db)
             self.assertEqual(self._schema(db), before)
             trail.log_decision("retry", workstream="ws-c", db_path=db)
-            self.assertEqual(self._schema(db)["version"], "4")
+            self.assertEqual(self._schema(db)["version"], "5")
             self.assertEqual(len(trail.query_decisions(db_path=db)), 3)
 
 

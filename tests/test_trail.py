@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import gc
+import hashlib
 import importlib.util
 import io
 import json
@@ -97,7 +98,7 @@ class TestTrailStore(unittest.TestCase):
                 self.assertEqual(conn.execute("PRAGMA busy_timeout").fetchone()[0], 5000)
                 self.assertEqual(conn.execute("PRAGMA foreign_keys").fetchone()[0], 1)
                 meta = dict(conn.execute("SELECT key, value FROM schema_meta").fetchall())
-                self.assertEqual(meta["schema_version"], "4")
+                self.assertEqual(meta["schema_version"], "5")
                 cols = [r[1] for r in conn.execute("PRAGMA table_info(decisions)").fetchall()]
                 self.assertEqual(
                     cols,
@@ -108,6 +109,7 @@ class TestTrailStore(unittest.TestCase):
                 self.assertEqual(triggers, {
                     "trg_decisions_no_update", "trg_decisions_no_delete",
                     "trg_metric_snapshots_no_update", "trg_metric_snapshots_no_delete",
+                    "trg_decision_idempotency_no_update", "trg_decision_idempotency_no_delete",
                 })
                 indexed = set()
                 for (idx,) in conn.execute(
@@ -1691,6 +1693,125 @@ class TestHumanDecisionsApi(unittest.TestCase):
             self.assertEqual(trail.get_decision(fix.json()["decision"]["id"])["actor"], "human")
             stored_fix = trail.get_decision(fix.json()["decision"]["id"])
             self.assertEqual((stored_fix["why"], stored_fix["evidence"]), ("[redacted]", {"ok": 1}))  # scrubbed at rest
+
+
+def _decision_count(db: Path) -> tuple[int, int]:
+    with contextlib.closing(sqlite3.connect(str(db))) as conn:
+        count = [conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0] for t in ("decisions", "decision_idempotency")]
+    return count[0], count[1]
+
+
+class TestDecisionIdempotency(unittest.TestCase):
+    """`log_decision_idempotent` and `POST /trail/decisions`: replay, conflict, unburned keys, one row under a race."""
+
+    URL = "/api/plugins/factonio/trail/decisions"
+    OK = {"decision": "note", "phase": "build", "why": "retry-safe", "confirmed": True, "workstream": "ws-1"}
+
+    def test_replay_conflict_and_failed_requests_never_burn_the_key(self):
+        from factonio import trail
+
+        with isolated_hermes_home():
+            db = trail.trail_db_path()
+            kw = {"workstream": "ws-1", "phase": "build", "why": "w", "actor": "human", "reject_reserved": True}
+            for bad in ("", " k", "k\n", "a b", "x" * 129, "holdout-key", "k\x00", "\ud800", 7, b"k"):
+                with self.subTest(bad=bad), self.assertRaises(ValueError):
+                    trail.log_decision_idempotent("note", idempotency_key=bad, **kw)
+            with self.assertRaises(trail.DecisionNotFoundError):
+                trail.log_decision_idempotent("note", supersedes_id="d_000000000000", idempotency_key="k1", **kw)
+            self.assertFalse(db.exists(), "rejected requests never create trail.db")
+
+            row, replayed = trail.log_decision_idempotent("note", evidence={"a": 1, "b": [1, 2]},
+                                                          idempotency_key="k1", **kw)
+            self.assertFalse(replayed)
+            again, replayed = trail.log_decision_idempotent(" note ", evidence={"b": [1, 2], "a": 1},
+                                                            idempotency_key="k1", **kw)
+            self.assertEqual((again, replayed), (row, True))
+            self.assertEqual(_decision_count(db), (1, 1))
+            for change in ({"why": "other"}, {"workstream": "ws-2"}, {"phase": "verify"}, {"result": "x"},
+                           {"evidence": {"a": 2, "b": [1, 2]}}, {"actor": "orchestrator"}, {"card_id": "t_1"}):
+                with self.subTest(change=change), self.assertRaises(trail.IdempotencyConflictError):
+                    trail.log_decision_idempotent("note", **{**kw, "evidence": {"a": 1, "b": [1, 2]}, **change},
+                                                  idempotency_key="k1")
+            with self.assertRaises(trail.DecisionNotFoundError):
+                trail.log_decision_idempotent("fix", supersedes_id="d_000000000000", idempotency_key="k2", **kw)
+            with self.assertRaisesRegex(ValueError, "reserved"):
+                trail.log_decision_idempotent("merge_pr", idempotency_key="k2", **kw)
+            self.assertEqual(_decision_count(db), (1, 1))
+            fix, replayed = trail.log_decision_idempotent("fix", supersedes_id=row["id"], idempotency_key="k2", **kw)
+            self.assertEqual((fix["supersedes_id"], replayed), (row["id"], False))
+            self.assertEqual(trail.log_decision("fix", supersedes_id=row["id"], idempotency_key="k2", **kw), fix)
+            self.assertIsInstance(trail.DecisionNotFoundError("x"), LookupError)
+            plain = trail.log_decision("note", **kw)
+            self.assertNotEqual(trail.log_decision("note", **kw)["id"], plain["id"], "no key: every call appends")
+            with contextlib.closing(sqlite3.connect(str(db))) as conn:
+                stored = conn.execute("SELECT key_hash, decision_id FROM decision_idempotency ORDER BY created_at").fetchall()
+                self.assertEqual(stored, [(hashlib.sha256(b"k1").hexdigest(), row["id"]),
+                                          (hashlib.sha256(b"k2").hexdigest(), fix["id"])], "only key digests persist")
+                for stmt in ("UPDATE decision_idempotency SET request_hash = ''", "DELETE FROM decision_idempotency"):
+                    with self.subTest(stmt=stmt), self.assertRaisesRegex(sqlite3.DatabaseError, "append-only"):
+                        conn.execute(stmt)
+
+    def test_concurrent_duplicate_requests_persist_one_row(self):
+        import threading
+
+        from factonio import trail
+
+        with isolated_hermes_home():
+            trail.log_decision("seed")
+            barrier, results, errors = threading.Barrier(8), [], []
+
+            def post() -> None:
+                barrier.wait()
+                try:
+                    results.append(trail.log_decision_idempotent("note", why="race", evidence={"n": 1},
+                                                                 idempotency_key="race-key"))
+                except Exception as exc:  # surfaced below
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=post) for _ in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            self.assertEqual(errors, [])
+            self.assertEqual(len({row["id"] for row, _ in results}), 1)
+            self.assertEqual(sorted(replayed for _, replayed in results), [False] + [True] * 7)
+            self.assertEqual(_decision_count(trail.trail_db_path()), (2, 1))
+
+    def test_http_header_and_body_keys(self):
+        from factonio import trail
+
+        with isolated_hermes_home():
+            client = _trail_api("factonio_test_human_decisions_idempotency")
+            db = trail.trail_db_path()
+            for headers, body in (([("Idempotency-Key", "a"), ("Idempotency-Key", "a")], {}),
+                                  ([("Idempotency-Key", "a")], {"idempotency_key": "b"}),
+                                  ([("Idempotency-Key", "a b")], {}), ([], {"idempotency_key": ""}),
+                                  ([], {"idempotency_key": None}), ([], {"idempotency_key": "x" * 129}),
+                                  ([], {"idempotency_key": "holdout"}), ([], {"tenant": "ws-1"})):
+                with self.subTest(headers=headers, body=body):
+                    res = client.post(self.URL, json={**self.OK, **body}, headers=headers)
+                    self.assertEqual(res.status_code, 422, res.text)
+            missing = client.post(self.URL, json={**self.OK, "supersedes_id": "d_000000000000", "idempotency_key": "k"})
+            self.assertEqual(missing.status_code, 404, missing.text)
+            self.assertFalse(db.exists(), "rejected requests never write trail.db")
+
+            first = client.post(self.URL, json={**self.OK, "evidence": {"a": 1, "b": 2}}, headers={"Idempotency-Key": "k"})
+            self.assertEqual(first.status_code, 201, first.text)
+            self.assertEqual(set(first.json()), {"ok", "decision"})
+            self.assertNotIn("idempotency_key", first.json()["decision"])
+            for headers, body in (({"Idempotency-Key": "k"}, {}), ({}, {"idempotency_key": "k"}),
+                                  ({"Idempotency-Key": "k"}, {"idempotency_key": "k"})):
+                with self.subTest(headers=headers, body=body):
+                    replay = client.post(self.URL, json={**self.OK, "evidence": {"b": 2, "a": 1}, **body}, headers=headers)
+                    self.assertEqual(replay.status_code, 200, replay.text)
+                    self.assertEqual(replay.json(), {**first.json(), "replayed": True})
+            conflict = client.post(self.URL, json={**self.OK, "why": "changed", "idempotency_key": "k"})
+            self.assertEqual(conflict.status_code, 409, conflict.text)
+            self.assertEqual(client.post(self.URL, json=self.OK).status_code, 201)
+            self.assertEqual(_decision_count(db), (2, 1))
+            with mock.patch("factonio.trail._connect", side_effect=sqlite3.OperationalError("disk I/O error")):
+                self.assertEqual(client.post(self.URL, json={**self.OK, "idempotency_key": "z"}).status_code, 503)
 
 
 def bulk_trail_rows(db: Path, count: int, *, workstream: str = "w", phase: str = "verify", decision: str = "pr_gate") -> None:
