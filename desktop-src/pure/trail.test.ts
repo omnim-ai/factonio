@@ -82,7 +82,7 @@ describe('trailDecisions', () => {
     const d = dec('d', { ts: '2026-01-02T00:00:00.123456Z' })
     const e = dec('e', { ts: '2026-01-02T00:00:00Z' })
     const old = dec('o', { ts: '1960-01-01T00:00:00Z' })
-    const out = trailDecisions({ decisions: [a, b, c, null, 5, { id: '' }, { id: 0 }, 'x', old, d, e] })
+    const out = trailDecisions({ decisions: [a, b, c, null, 5, { id: '' }, { id: 0 }, { id: 7 }, { id: { x: 'd_obj' } }, 'x', old, d, e] })
     expect(out.map(x => x.id)).toEqual(['d', 'b', 'e', 'a', 'c', 'o'])
     expect(out[0]).toBe(d)
     const ties = ['t1', 't2', 't3', 't4', 't5'].map(id => dec(id, { ts: '2026-01-01T00:00:00Z' }))

@@ -5,7 +5,9 @@ import { invalidateKeys, postTrailDecision, useAction, useDecisionAttempt } from
 import { host, useQueryClient, useState } from '../../api/runtime'
 import { Banner } from '../../components/Banner'
 import { Icon } from '../../components/Icons'
+import { fieldOf } from '../../pure/barrier'
 import { TENANT_SLUG_RE } from '../../pure/constants'
+import { trailDecisions } from '../../pure/trail'
 import type { Card, TrailDecision } from '../../types/domain'
 
 type DesignKind = 'approve' | 'revise'
@@ -139,7 +141,8 @@ export function DesignApproval({ ctx, card, state: initial }: { ctx: PluginConte
     if (busy || (!approve && !note.trim())) return
     const body = designDecisionBody(card, code, note)
     const key = attempt.keyFor(body)
-    const res = await run(async () => ({ kind, row: (await postTrailDecision<{ decision?: TrailDecision | null } | null>(ctx, body, key))?.decision || null }))
+    // The echoed row goes through the ledger's row filter, so a malformed echo records no row rather than a bad one.
+    const res = await run(async () => ({ kind, row: trailDecisions({ decisions: [fieldOf(await postTrailDecision(ctx, body, key), 'decision')] })[0] ?? null }))
     if (res.ok) {
       attempt.clear()
       host.notify?.({ kind: 'info', message: approve ? 'Design approved' : 'Revision requested' })

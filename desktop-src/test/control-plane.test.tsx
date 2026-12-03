@@ -756,6 +756,20 @@ describe('design approval: single-flight and idempotent retries', () => {
     expect(apprStrip(rig.m.render()).props['data-state']).toBe('revising')
   })
 
+  test('the echoed decision is kept only through the trail row filter: a malformed echo records no id', async () => {
+    const recordedText = async (echo: unknown) => {
+      const { rig, tree } = revise('Tighten spacing.')
+      rig.decide.impl = () => Promise.resolve(echo)
+      await settle(action(apprStrip(tree), 'design-confirm'))
+      return normText(apprStrip(rig.m.render()))
+    }
+    const bare = 'revising Revision requested by you · just now'
+    expect(await recordedText({ ok: true, decision: { id: 'd_appr0003', why: 'x' } })).toBe(`${bare} · d_appr0003 logged to the Decision Trail`)
+    for (const echo of [{ ok: true, decision: { id: { x: 'd_obj' } } }, { ok: true, decision: { id: 7 } }, { ok: true, decision: 'd_str' }, null]) {
+      expect([echo, await recordedText(echo)]).toEqual([echo, bare])
+    }
+  })
+
   test('an unchanged retry reuses its key; an edit, cancel or kind switch rotates it', async () => {
     const { rig, tree } = revise('Tighten spacing.')
     rig.decide.impl = () => Promise.reject(new Error('503: {"detail":"trail.db unreadable"}'))

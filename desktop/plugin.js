@@ -2758,7 +2758,7 @@ function humanDecision(code) {
   const s = String(code || "").replace(/_/g, " ").trim();
   return (s.charAt(0).toUpperCase() + s.slice(1)).replace(/\b(pr|Pr)\b/g, "PR");
 }
-var isDecisionRow = (d) => !!d && typeof d === "object" && !!fieldOf(d, "id");
+var isDecisionRow = (d) => !!d && typeof d === "object" && typeof fieldOf(d, "id") === "string" && fieldOf(d, "id") !== "";
 function trailDecisions(data) {
   const decisions = fieldOf(data, "decisions");
   const list = Array.isArray(decisions) ? decisions.filter(isDecisionRow) : [];
@@ -9370,6 +9370,7 @@ function useTrailState(routeTenant) {
   }, [routeTenant]);
   const actions = useMemo(() => {
     const resetFilters = () => {
+      jumpSeq.current += 1;
       setRepo("");
       setTenant("");
       setPhase("");
@@ -9573,11 +9574,29 @@ function jumpAlert(jump, onRetry) {
     return null;
   return trailAlertShell("jump-alert", jump.error, /* @__PURE__ */ jsx19("b", {
     children: `Couldn’t load decision ${jump.id}.`
-  }, "b"), () => onRetry(jump), `GET /trail/${jump.id}`);
+  }, "b"), () => onRetry(jump), jump.route);
 }
-function lookupFailedMsg(what, id, error) {
-  const status = describeSaveError(error).status;
-  return `Could not load ${what} ${id}: ${status ? `GET /trail/${id} returned ${status}` : "the Decision Trail could not be reached"}.`;
+
+class TrailLookupError extends Error {
+  route;
+  failure;
+  constructor(route, failure) {
+    super(`${route} failed`);
+    this.route = route;
+    this.failure = failure;
+  }
+}
+async function lookupRequest(route, request) {
+  try {
+    return await request();
+  } catch (error) {
+    throw new TrailLookupError(route, error);
+  }
+}
+var lookupFailure = (error, id) => error instanceof TrailLookupError ? { route: error.route, error: error.failure } : { route: `GET /trail/${id}`, error };
+function lookupFailedMsg(what, id, failure) {
+  const status = describeSaveError(failure.error).status;
+  return `Could not load ${what} ${id}: ${status ? `${failure.route} returned ${status}` : "the Decision Trail could not be reached"}.`;
 }
 var trailBusyAttrs = (loading) => loading ? { "aria-busy": "true", "aria-label": "Loading decisions" } : {};
 var auditQueryInputs = (auditQ) => ({ auditData: auditQ?.data, auditErr: auditQ?.isError });
@@ -9759,7 +9778,7 @@ function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQueryPara
     s.setShown(DH_PAGE);
     s.setMsg(`${SIGNAL_PRESETS.find((x) => x[0] === p)?.[1] || p}: ${shownMsg({ ...filters, preset: p })} shown.`);
   };
-  const wideLookup = async (id) => trailDecisions(await ctx.rest("/trail?limit=1000")).find((d) => d.id === id) || null;
+  const wideLookup = async (id) => trailDecisions(await lookupRequest("GET /trail?limit=1000", () => ctx.rest("/trail?limit=1000"))).find((d) => d.id === id) || null;
   const fetchDecision = async (id, mayBeOutside) => {
     let res;
     try {
@@ -9767,7 +9786,7 @@ function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQueryPara
     } catch (err) {
       const kind = classifyDecisionLookupError(err);
       if (kind === "error")
-        throw err;
+        throw new TrailLookupError(`GET /trail/${id}`, err);
       return kind === "fallback" && mayBeOutside ? wideLookup(id) : null;
     }
     const found = res?.decision;
@@ -9781,11 +9800,12 @@ function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQueryPara
     let target;
     try {
       target = await fetchDecision(id, true);
-    } catch (error) {
+    } catch (thrown) {
       if (seq !== s.jumpSeq.current)
         return null;
-      s.setMsg(lookupFailedMsg("decision", id, error));
-      s.setJumpError({ id, announce, error });
+      const failure = lookupFailure(thrown, id);
+      s.setMsg(lookupFailedMsg("decision", id, failure));
+      s.setJumpError({ id, announce, ...failure });
       return null;
     }
     if (seq !== s.jumpSeq.current)
@@ -9795,9 +9815,9 @@ function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQueryPara
     return target;
   };
   const jumpTo = async (id, announce) => {
-    const seq = ++s.jumpSeq.current;
     const hadFilters = !visible.some((d) => d.id === id);
     s.resetFilters();
+    const seq = ++s.jumpSeq.current;
     s.setPreset("all");
     s.setReveal(id);
     s.setOpen((cur) => ({ ...cur, [id]: true }));
@@ -9825,7 +9845,7 @@ function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQueryPara
       if (nextId === undefined)
         break;
       const row = await fetchDecision(nextId, true).catch((error) => {
-        s.setMsg(lookupFailedMsg("prior decision", nextId, error));
+        s.setMsg(lookupFailedMsg("prior decision", nextId, lookupFailure(error, nextId)));
         return null;
       });
       if (!row) {
@@ -12317,7 +12337,7 @@ function DesignApproval({ ctx, card, state: initial }) {
       return;
     const body = designDecisionBody(card, code, note);
     const key = attempt.keyFor(body);
-    const res = await run(async () => ({ kind, row: (await postTrailDecision(ctx, body, key))?.decision || null }));
+    const res = await run(async () => ({ kind, row: trailDecisions({ decisions: [fieldOf(await postTrailDecision(ctx, body, key), "decision")] })[0] ?? null }));
     if (res.ok) {
       attempt.clear();
       host.notify?.({ kind: "info", message: approve ? "Design approved" : "Revision requested" });

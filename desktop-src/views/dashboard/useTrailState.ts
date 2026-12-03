@@ -12,6 +12,8 @@ export interface TrailModalState {
 export interface TrailJumpError {
   id: string
   announce: string | undefined
+  /** The request that actually failed, e.g. `GET /trail/<id>` or the `GET /trail?limit=1000` fallback. */
+  route: string
   error: unknown
 }
 
@@ -61,7 +63,9 @@ export function useTrailState(routeTenant: string | null) {
   // State-only actions touch nothing but state setters and refs, so one stable identity serves every
   // render: effects can depend on them without re-running.
   const actions = useMemo(() => {
+    // Advancing jumpSeq drops any pending Show decision lookup, so a stale failure cannot restore its alert.
     const resetFilters = () => {
+      jumpSeq.current += 1
       setRepo(''); setTenant(''); setPhase(''); setQ(''); setQServer(''); setScoped(null); setJumpError(null)
     }
     const clearAll = () => {

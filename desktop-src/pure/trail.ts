@@ -30,7 +30,8 @@ export function humanDecision(code: unknown): string {
   return (s.charAt(0).toUpperCase() + s.slice(1)).replace(/\b(pr|Pr)\b/g, 'PR')
 }
 
-const isDecisionRow = (d: unknown): d is TrailDecision => !!d && typeof d === 'object' && !!fieldOf(d, 'id')
+// A row needs a non-empty string id: anything else could not key, link or render as an identifier.
+const isDecisionRow = (d: unknown): d is TrailDecision => !!d && typeof d === 'object' && typeof fieldOf(d, 'id') === 'string' && fieldOf(d, 'id') !== ''
 
 // Newest first; ties keep the API order (already newest-first by ts, rowid).
 export function trailDecisions(data: unknown): TrailDecision[] {

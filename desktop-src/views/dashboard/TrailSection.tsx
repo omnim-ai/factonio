@@ -126,13 +126,36 @@ function signalAlert(signalOn: boolean, signalQ: TrailQuery, onRetry: () => unkn
 // A Show decision lookup that failed (5xx / network): surfaced with a Retry, never masked as "not found".
 function jumpAlert(jump: TrailJumpError | null, onRetry: (jump: TrailJumpError) => unknown): ReactNode {
   if (!jump) return null
-  return trailAlertShell('jump-alert', jump.error, <b key="b">{`Couldn’t load decision ${jump.id}.`}</b>, () => onRetry(jump), `GET /trail/${jump.id}`)
+  return trailAlertShell('jump-alert', jump.error, <b key="b">{`Couldn’t load decision ${jump.id}.`}</b>, () => onRetry(jump), jump.route)
 }
 
+// A failed decision lookup request, tagged with the route that actually failed (the row or the wide fallback page).
+class TrailLookupError extends Error {
+  readonly route: string
+  readonly failure: unknown
+  constructor(route: string, failure: unknown) {
+    super(`${route} failed`)
+    this.route = route
+    this.failure = failure
+  }
+}
+
+async function lookupRequest<T>(route: string, request: () => Promise<T>): Promise<T> {
+  try {
+    return await request()
+  } catch (error) {
+    throw new TrailLookupError(route, error)
+  }
+}
+
+// A thrown lookup failure as its failing route and underlying error.
+const lookupFailure = (error: unknown, id: string) =>
+  error instanceof TrailLookupError ? { route: error.route, error: error.failure } : { route: `GET /trail/${id}`, error }
+
 // The live-region text for a failed single-decision lookup.
-function lookupFailedMsg(what: string, id: string, error: unknown) {
-  const status = describeSaveError(error).status
-  return `Could not load ${what} ${id}: ${status ? `GET /trail/${id} returned ${status}` : 'the Decision Trail could not be reached'}.`
+function lookupFailedMsg(what: string, id: string, failure: { route: string; error: unknown }) {
+  const status = describeSaveError(failure.error).status
+  return `Could not load ${what} ${id}: ${status ? `${failure.route} returned ${status}` : 'the Decision Trail could not be reached'}.`
 }
 
 // While the first page loads, the ledger region is announced as busy.
@@ -334,7 +357,8 @@ export function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQu
     s.setMsg(`${SIGNAL_PRESETS.find(x => x[0] === p)?.[1] || p}: ${shownMsg({ ...filters, preset: p })} shown.`)
   }
 
-  const wideLookup = async (id: string) => trailDecisions(await ctx.rest<TrailPayload>('/trail?limit=1000')).find((d: TrailDecision) => d.id === id) || null
+  const wideLookup = async (id: string) =>
+    trailDecisions(await lookupRequest('GET /trail?limit=1000', () => ctx.rest<TrailPayload>('/trail?limit=1000'))).find((d: TrailDecision) => d.id === id) || null
   // Single-row lookup. Only rollout skew (an older host without GET /trail/{id}: 405, a generic 404 or a
   // list body) falls back to one wide unscoped /trail page; a missing row is null; 5xx / network errors throw.
   const fetchDecision = async (id: string, mayBeOutside: boolean): Promise<TrailDecision | null> => {
@@ -343,7 +367,7 @@ export function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQu
       res = await ctx.rest<{ decision?: TrailDecision | null } | null>(`/trail/${encodeURIComponent(id)}`)
     } catch (err) {
       const kind = classifyDecisionLookupError(err)
-      if (kind === 'error') throw err
+      if (kind === 'error') throw new TrailLookupError(`GET /trail/${id}`, err)
       return kind === 'fallback' && mayBeOutside ? wideLookup(id) : null
     }
     const found = res?.decision
@@ -357,10 +381,11 @@ export function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQu
     let target: TrailDecision | null
     try {
       target = await fetchDecision(id, true)
-    } catch (error) {
+    } catch (thrown) {
       if (seq !== s.jumpSeq.current) return null
-      s.setMsg(lookupFailedMsg('decision', id, error))
-      s.setJumpError({ id, announce, error })
+      const failure = lookupFailure(thrown, id)
+      s.setMsg(lookupFailedMsg('decision', id, failure))
+      s.setJumpError({ id, announce, ...failure })
       return null
     }
     if (seq !== s.jumpSeq.current) return null
@@ -369,9 +394,10 @@ export function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQu
   }
   // Clear the filters (Show decision), unfold and open the row, then scroll, focus and flash it.
   const jumpTo = async (id: string, announce?: string) => {
-    const seq = ++s.jumpSeq.current
     const hadFilters = !visible.some(d => d.id === id)
     s.resetFilters()
+    // After resetFilters (which invalidates any pending lookup), so this jump owns the latest sequence.
+    const seq = ++s.jumpSeq.current
     s.setPreset('all')
     s.setReveal(id)
     s.setOpen(cur => ({ ...cur, [id]: true }))
@@ -396,7 +422,7 @@ export function TrailSection({ ctx, reposQ, openAuditTick, routeTenant = routeQu
       const nextId = missing[0]
       if (nextId === undefined) break
       const row = await fetchDecision(nextId, true).catch((error: unknown) => {
-        s.setMsg(lookupFailedMsg('prior decision', nextId, error))
+        s.setMsg(lookupFailedMsg('prior decision', nextId, lookupFailure(error, nextId)))
         return null
       })
       if (!row) {

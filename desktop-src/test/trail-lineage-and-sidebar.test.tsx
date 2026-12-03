@@ -421,6 +421,46 @@ describe('Show decision', () => {
     expect(live(tree)).toBe('Filters cleared · showing the flagged decision')
   })
 
+  // Mounts the 200-row ledger with one audit finding for `id`, the audit list open; `extra` answers lookups.
+  const auditJump = (id: string, extra: Record<string, () => unknown>) => {
+    const rows = Array.from({ length: 200 }, (_, i) => probe(i))
+    const audit = { ok: true, clean: false, inspected: 500, findings: [{ kind: 'missing_evidence', decision_id: id, message: 'No proof.' }] }
+    answerTrail(routeTrail({ decisions: rows, summary: summaryOf(500, 0), filters: {} }, audit))
+    const m = mountDash(mockRest({}, extra))
+    trailAction(m.render(), 'toggle-audit')
+    m.rests.length = 0
+    return m
+  }
+  const jumpAlertText = (tree: unknown) => { const n = find(sec(tree), byAttr('data-alert', 'jump-alert')); return n ? normText(n.node) : null }
+
+  test('a failed wide fallback is reported against GET /trail?limit=1000, not the single-row route', async () => {
+    const id = 'd_probe_450'
+    const m = auditJump(id, {
+      [`/trail/${id}`]: () => { throw new Error('404: {"detail":"Not Found"}') },
+      '/trail?limit=1000': () => { throw new Error('503: {"detail":"trail.db unreadable"}') }
+    })
+    await showDecision(m.render(), id)
+    await tick()
+    const tree = m.render()
+    expect(m.rests.map(r => r.path)).toEqual([`/trail/${id}`, '/trail?limit=1000'])
+    expect(jumpAlertText(tree)).toBe(`Couldn’t load decision ${id}. GET /trail?limit=1000 returned 503 . Nothing was changed. Retry`)
+    expect(live(tree)).toBe(`Could not load decision ${id}: GET /trail?limit=1000 returned 503.`)
+  })
+
+  test('clearing the filters drops a pending lookup: its late failure restores no alert', async () => {
+    const id = 'd_probe_450'
+    const slow = deferred<unknown>()
+    const m = auditJump(id, { [`/trail/${id}`]: () => slow.promise })
+    const pending = showDecision(m.render(), id)
+    trailQ(m.render(), 'zz-no-such-decision')
+    trailAction(m.render(), 'clear')
+    slow.reject(new Error('502: {"detail":"Bad Gateway"}'))
+    await pending
+    await tick()
+    const tree = m.render()
+    expect([jumpAlertText(tree), live(tree)]).toEqual([null, 'Filters cleared.'])
+  })
+
   test('a stale lookup is dropped when another decision is followed first', async () => {
     const rows = [dec({ id: 'd_live_000001', ts: '2026-11-25T16:40:00.000000Z', phase: 'verify', actor: 'orchestrator', decision: 'retry_a', result: 'pass' })]
     const orig = (id: string, ts: string) => dec({ id, ts, phase: 'verify', actor: 'orchestrator', decision: 'first_try', result: 'reject' })
