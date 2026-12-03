@@ -15,6 +15,7 @@ from ..config import (
 from ..store_kanban import find_idempotent_task, resolve_calling_session_id, resolve_kanban_db_path
 from ..summaries import enqueue_best_effort
 from ..trail import record_transition
+from ..validators import validate_tenant_slug
 from .common import facade, phase_model_kwargs, strict_flag
 from .guards import guard_closed_workstream
 
@@ -38,6 +39,7 @@ def spawn_design_card(
     ``allow_closed_workstream=True`` (recorded as ``closed_workstream_override`` in trail.db). The guard and card
     creation run under `kanban_spawn_lock`; replaying an existing non-archived ``idempotency_key`` returns that card.
     """
+    validate_tenant_slug(tenant)
     allow_closed = strict_flag(allow_closed_workstream, "allow_closed_workstream")
     repo = facade().get_repo(repo_spec)
     if repo is None:

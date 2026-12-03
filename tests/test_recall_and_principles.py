@@ -253,19 +253,19 @@ class TestRecallSelection(unittest.TestCase):
         with isolated_hermes_home():
             trail.log_decision("verify_blackbox", tenant="old-a", repo_slug="acme-sample", phase="verify",
                                why="Login form failed", result="reject")
-            leaky = trail.log_decision("verify_blackbox", tenant="old-b", repo_slug="acme-sample", phase="verify",
-                                       why="Pagination off by one, see /runs/x/holdout/02-edge.md", result="reject",
+            match = trail.log_decision("verify_blackbox", tenant="old-b", repo_slug="acme-sample", phase="verify",
+                                       why="Pagination off by one", result="reject",
                                        evidence={"holdout_dir": "/runs/x/holdout", "note": "holdout/02-edge.md failed"})
             trail.log_decision("verify_blackbox", tenant="old-c", repo_slug="acme-sample", phase="verify",
-                               why="Unrelated newest reject", result="reject")
+                               why="Unrelated newest reject, see /runs/x/holdout/02-edge.md", result="reject")
             res = trail.recall_decisions(repo="acme-sample", query="Fix pagination", limit=3)
-            self.assertEqual(res["items"][0]["id"], leaky["id"])
+            self.assertEqual(res["items"][0]["id"], match["id"])
+            self.assertEqual(match["evidence"], {"note": trail.HOLDOUT_REDACTED})  # scrubbed before it was stored
             blob = json.dumps(res) + trail.render_recall_markdown(res) + trail.render_recall_text(res)
             self.assertNotIn("holdout", blob.replace('"query"', ""))
             self.assertNotIn("02-edge", blob)
-            # Fail closed: the whole field is withheld, not just the path token.
-            self.assertEqual(res["items"][0]["why"], "[redacted]")
-            self.assertEqual(res["items"][0]["evidence"], {"note": "[redacted]"})
+            self.assertEqual((res["items"][0]["why"], res["items"][0]["evidence"]), ("Pagination off by one",
+                                                                                   {"note": "[redacted]"}))
 
 
 class TestRecallRenderers(unittest.TestCase):

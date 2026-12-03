@@ -101,6 +101,7 @@ FAST_PATH_SCENARIOS: tuple[tuple[str, tuple[tuple[str, dict[str, Any]], ...]], .
         ("set_holdouts", {"status": "none"}),
         ("set_layer_a", {"status": "not_clean"}),
         ("set_layer_a", {"status": "subflag_bad"}),
+        ("set_layer_a", {"status": "subflag_bad", "case": "flag_missing"}),
         ("set_layer_a", {"status": "passed"}),
         ("set_gate", {**_STANDARD_GATE, "level": "high"}),
         ("set_gate", {**_STANDARD_GATE, "level": "bogus"}),
@@ -136,11 +137,16 @@ FAST_PATH_FILES: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
     "uncovered": (("orchestrator.py",), ("validators.py",)),
     "high_risk": ((".factonio/harness.json",), ("**",)),
 }
+# Model Layer A status (or a concrete `case` of it) -> the `layer_a_result` input. `passed` carries every canonical
+# `LOCAL_LAYER_A_FLAGS` flag; `flag_missing` is a `subflag_bad` subcase whose canonical `cqs_ok` flag is absent.
+_LAYER_A_PASSED: dict[str, bool] = {"ran": True, "ok": True, "harness_valid": True, "doctor_ok": True,
+                                    "hooks_ok": True, "cqs_ok": True, "formal_specs_in_sync": True}
 FAST_PATH_LAYER_A: dict[str, Optional[dict[str, bool]]] = {
     "not_run": None,
     "not_clean": {"ran": True, "ok": False},
-    "subflag_bad": {"ran": True, "ok": True, "hooks_ok": False},
-    "passed": {"ran": True, "ok": True, "hooks_ok": True},
+    "subflag_bad": {**_LAYER_A_PASSED, "hooks_ok": False},
+    "flag_missing": {k: v for k, v in _LAYER_A_PASSED.items() if k != "cqs_ok"},
+    "passed": dict(_LAYER_A_PASSED),
 }
 # Model holdout status -> the opaque hidden scenario inventory (None: never classified).
 FAST_PATH_HOLDOUTS: dict[str, Optional[tuple[dict[str, str], ...]]] = {
@@ -237,11 +243,18 @@ def _apply_fast_path_step(inputs: dict[str, Any], event: str, args: dict[str, An
     else:
         arg, key = _SCALAR_EVENTS[event]
         inputs[key] = args[arg]
+        if event == "set_layer_a":
+            inputs["layer_a_case"] = args.get("case", args[arg])
+
+
+def _model_args(args: dict[str, Any]) -> dict[str, Any]:
+    """A step's model action arguments (a concrete ``case`` only selects the implementation input)."""
+    return {k: v for k, v in args.items() if k != "case"}
 
 
 def _evaluate_fast_path(fv: types.ModuleType, inputs: dict[str, Any]) -> dict[str, Any]:
     changed, globs = FAST_PATH_FILES[inputs["file_scope"]]
-    layer_a = FAST_PATH_LAYER_A[inputs["layer_a_status"]]
+    layer_a = FAST_PATH_LAYER_A[inputs.get("layer_a_case", inputs["layer_a_status"])]
     holdouts = FAST_PATH_HOLDOUTS[inputs["holdout_status"]]
     result: dict[str, Any] = fv.evaluate_verification_fast_path(
         enabled=inputs["gate_enabled"], rigor=inputs["rigor"], changed_files=list(changed),
@@ -275,7 +288,7 @@ def emit_fast_path_traces() -> str:
         records: list[_Record] = [("init", {}, _fast_path_state(inputs, _evaluate_fast_path(fv, inputs)))]
         for event, args in steps:
             _apply_fast_path_step(inputs, event, args)
-            records.append((event, dict(args), _fast_path_state(inputs, _evaluate_fast_path(fv, inputs))))
+            records.append((event, _model_args(args), _fast_path_state(inputs, _evaluate_fast_path(fv, inputs))))
         lines += _trace_lines(trace_id, records)
     return "\n".join(lines) + "\n"
 

@@ -70,6 +70,7 @@ from ..vocabulary import (  # re-exports: barrier helpers and trail vocabularies
 from .audit import audit_trail_evidence as audit_trail_evidence
 from .decisions import (
     MAX_QUERY_CHARS as MAX_QUERY_CHARS,
+    RESERVED_SYSTEM_DECISIONS as RESERVED_SYSTEM_DECISIONS,
     deterministic_verify_from_trail as deterministic_verify_from_trail,
     find_deterministic_verify_receipt as find_deterministic_verify_receipt,
     get_decision as get_decision,
@@ -81,6 +82,7 @@ from .decisions import (
     record_transition as record_transition,
     summarize_trail as summarize_trail,
     trail_payload as trail_payload,
+    validate_user_decision as validate_user_decision,
     workstream_modes_from_trail as workstream_modes_from_trail,
     workstream_repos_from_trail as workstream_repos_from_trail,
 )
@@ -162,6 +164,7 @@ __all__ = [
     "RECALL_CATEGORIES",
     "RECALL_DEFAULT_LIMIT",
     "RECALL_MAX_LIMIT",
+    "RESERVED_SYSTEM_DECISIONS",
     "SCHEMA_VERSION",
     "SNAPSHOT_COLUMNS",
     "SNAPSHOT_KPI_COLUMNS",
@@ -207,6 +210,7 @@ __all__ = [
     "summarize_trail",
     "trail_db_path",
     "trail_payload",
+    "validate_user_decision",
     "workstream_modes_from_trail",
     "workstream_repos_from_trail",
 ]

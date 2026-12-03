@@ -391,6 +391,115 @@ class TestMergePrMethod(unittest.TestCase):
                 self.assertEqual((out["ok"], out["merged"], gh.calls), (False, False, []))
 
 
+def _verify_card(kind: str, tenant: str = "t-m", panel: str = "") -> str:
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    with connect_closing() as conn:
+        return kb.create_task(conn, title=f"[verify:{kind}] {REPO}#21", body=f"- Repository: `{REPO}`\n{panel}",
+                              assignee="factonio", tenant=tenant, skills=[f"factonio:verify-{kind}"])
+
+
+def _spawn_row(tenant: str = "t-m", **evidence: Any) -> None:
+    from factonio import trail
+
+    trail.log_decision("spawn_verify", tenant=tenant, repo_slug="acme-sample", phase="verify", why="spawned",
+                       evidence={"pr_number": 21, **evidence}, result="spawned")
+
+
+class TestMergePrHardening(unittest.TestCase):
+    """Strict inputs, an always-pinned `gh pr merge`, and fail-closed Verify / Panel state for the PR."""
+
+    setUp = TestMergePrMethod.setUp
+    _merge = TestMergePrMethod._merge
+
+    def _refused(self, res: dict[str, Any], gh: FakeGh, needle: str) -> None:
+        self.assertEqual((res["ok"], res["merged"], res.get("refused")), (False, False, True), res)
+        self.assertIn(needle, res["error"])
+        self.assertFalse([c for c in gh.calls if c[:2] == ["pr", "merge"]], gh.calls)
+
+    def test_strict_pr_number_and_expected_head_sha(self):
+        from factonio.repos import merge_pr
+
+        for bad in (True, 0, -3, "21", 21.0, None):
+            with self.subTest(pr_number=bad), self.assertRaises(ValueError):
+                merge_pr(REPO, bad, expected_head_sha=SHA)
+        for bad in ("", "  ", SHA[:12], f" {SHA}", f"{SHA}\n", "g" * 40, "HEAD"):
+            with self.subTest(expected_head_sha=bad):
+                gh = FakeGh()
+                with mock.patch("factonio.repos._run_gh", gh):
+                    res = merge_pr(REPO, 21, expected_head_sha=bad)
+                self.assertEqual((res["refused"], res["check"], gh.calls), (True, "expected_head_sha", []))
+                self.assertIsNone(_merge_rows()[-1]["evidence"]["expected_head_sha"])
+        gh = FakeGh()
+        with mock.patch("factonio.repos._run_gh", gh):
+            self.assertTrue(merge_pr(REPO, 21, expected_head_sha=SHA.upper())["merged"])  # case-insensitive full SHA
+        tool = _tool("factonio_merge_pr")
+        with mock.patch("factonio.repos._run_gh", FakeGh()), \
+                mock.patch("factonio.agent_tools.effective_tool_policy", return_value="auto"):
+            self.assertIn("boolean", tool({"repo": REPO, "pr_number": True, "expected_head_sha": SHA})["error"])
+
+    def test_gh_merge_is_always_pinned_to_the_live_full_head(self):
+        from factonio.repos.publish_merge import _run_gh_merge
+
+        res, gh = self._merge()
+        merge = next(c for c in gh.calls if c[:2] == ["pr", "merge"])
+        self.assertEqual(merge[merge.index("--match-head-commit") + 1], SHA)
+        for head in (None, "", SHA[:7], "z" * 40):
+            with self.subTest(head=head), mock.patch("factonio.repos._run_gh") as run_gh, \
+                    self.assertRaisesRegex(ValueError, "live head_sha"):
+                _run_gh_merge({"repo": REPO, "head_sha": head}, 21, "squash", True)
+            run_gh.assert_not_called()
+
+    def test_failing_pending_or_incomplete_verification_refuses_the_merge(self):
+        from tests._repo_fixtures import _complete
+
+        code, behavior = _verify_card("code"), _verify_card("behavior")
+        res, gh = self._merge(tenant="t-m")
+        self._refused(res, gh, "Verification is pending")
+        _complete(code, "pass")
+        _complete(behavior, "reject")
+        res, gh = self._merge(tenant="t-m")
+        self._refused(res, gh, f"Verify card {behavior} is done with verdict reject")
+        retry_code, retry_behavior = _verify_card("code"), _verify_card("behavior")
+        _complete(retry_code, "pass")
+        _complete(retry_behavior, "pass")
+        _spawn_row(verify_code_task_id=retry_code, verify_behavior_task_id="t_gone", blackbox_mode="layer_a_and_b")
+        res, gh = self._merge()  # tenant inferred from the PR's cards
+        self._refused(res, gh, "the behavior check card t_gone was not found")
+        _spawn_row(verify_code_task_id=retry_code, verify_behavior_task_id=retry_behavior)
+        res, _ = self._merge(tenant="t-m")
+        self.assertTrue(res["merged"], res)
+        _spawn_row(verify_code_task_id=retry_code, blackbox_mode="layer_a_deterministic")
+        self.assertTrue(self._merge(tenant="t-m")[0]["merged"])
+        self.assertEqual([r["result"] for r in _merge_rows()], ["refused", "refused", "refused", "merged", "merged"])
+
+    def test_panel_consensus_must_pass_over_its_recorded_roster(self):
+        from tests._repo_fixtures import _complete
+
+        lanes = []
+        for vendor in ("openai", "anthropic"):
+            stamp = f"- Verification panel: `vp_abc123` (rigor=`high`, vendor=`{vendor}`, model=`m`)\n"
+            lanes.append({"vendor": vendor, "verify_code_task_id": _verify_card("code", panel=stamp),
+                          "verify_behavior_task_id": _verify_card("behavior", panel=stamp)})
+        _spawn_row(panel_id="vp_abc123", panel_lanes=[*lanes, {"verify_code_task_id": "t_lost"}])
+        for lane in lanes:
+            _complete(lane["verify_code_task_id"], "pass")
+            _complete(lane["verify_behavior_task_id"], "pass")
+        res, gh = self._merge(tenant="t-m")
+        self._refused(res, gh, "Verification panel vp_abc123 consensus is inconclusive")
+        _spawn_row(panel_id="vp_abc123", panel_lanes=lanes)
+        self.assertTrue(self._merge(tenant="t-m")[0]["merged"])
+        _spawn_row(panel_id="vp_def456", panel_lanes=[])
+        res, gh = self._merge(tenant="t-m")
+        self._refused(res, gh, "no recorded lane roster")
+
+    def test_unreadable_verification_state_fails_closed(self):
+        Path(os.environ["HERMES_KANBAN_DB"]).mkdir()
+        res, gh = self._merge(tenant="t-m")
+        self._refused(res, gh, "could not be read")
+
+
 class TestAdapters(unittest.TestCase):
     def test_add_and_update_tools(self):
         add, update = _tool("factonio_add_repo"), _tool("factonio_update_repo")
@@ -575,13 +684,15 @@ class TestPolicyGate(unittest.TestCase):
         from factonio.repos import update_repo
 
         update_repo(REPO, merge_policy="auto", publish_policy="auto")
+        merge, gh = _tool("factonio_merge_pr"), FakeGh()  # an owner-registered handler still refuses in a worker
         with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}), self._session():
             for tool, args in (("factonio_merge_pr", self.merge_args), ("factonio_publish_pr", self.publish_args)):
                 with self.subTest(tool=tool):
                     out = self.hook(tool_name=tool, args=args)
                     self.assertEqual(out["action"], "block")
                     self.assertIn("worker", out["message"])
-            res, gh = self._merge_tool(self.merge_args)
+            with mock.patch("factonio.repos._run_gh", gh):
+                res = merge(self.merge_args)
         self.assertEqual((res["ok"], gh.calls), (False, []))
         self.assertIn("owner-only", res["error"])
 

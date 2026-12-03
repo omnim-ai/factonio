@@ -24,7 +24,7 @@ license: MIT
 1. Confirm registration with `factonio_status` (else `factonio_add_repo`). Ask one batch of clarifying questions only when scope is ambiguous.
    - **"No is an acceptable answer":** push back with evidence and an alternative when a request is unsafe, solved, contradicted, or not worth its cost.
 2. Change `merge_method`, `max_fix_rounds`, `default_branch` or `design_provider` with `factonio_update_repo(repo, <only changed fields>)`, never by re-adding. Policy fields are owner-only (`hermes factonio update <repo> --publish-policy ask ...` or the Dashboard). `publish_policy` is `auto` (Build opens the PR) or `ask` (local-only until the user approves, §4b).
-3. Workstream Modes: **Feature (`kind="feature"`):** Define -> optional Design -> Build -> Verify -> Merge; **Bug (`kind="bug"`):** Define (diagnosis) first; **Quick (`kind="quick"`):** Build first; **Refactor (`kind="refactor"`):** pin characterization tests, prove zero drift; **Performance (`kind="perf"`):** 7 pre-optimization questions plus `benchmark-checklist`; **Investigation (`kind="investigate"`):** one read-only Card writes `investigation.md` at `report_path`, `skip_define` is rejected (`hermes factonio start <repo> "<request>" --kind investigate`).
+3. Workstream Modes: **Feature (`kind="feature"`):** Define -> optional Design -> Build -> Verify -> Merge; **Bug (`kind="bug"`):** Define (diagnosis) first; **Quick (`kind="quick"`):** Build first; **Refactor (`kind="refactor"`):** pin characterization tests, prove zero drift; **Performance (`kind="perf"`):** 7 pre-optimization questions plus `benchmark-checklist`; **Investigation (`kind="investigate"`):** one read-only Card writes `investigation.md` at `report_path`, `skip_define` is rejected (`hermes factonio start <repo> '<request>' --kind investigate`).
 4. For an Escaped Regression, pass `escaped_from="<verify_card_id>"` to `factonio_start` (Define then owes a `Verification Gap Analysis`).
 
 ### 1b. Optional Arena (Contested Specifications or Designs)
@@ -89,7 +89,7 @@ When Define reports `has_ui: true` (or the user asks) and `design_provider` is n
 ## Decision Trail (Show Your Work)
 
 - Factory transitions (`start`, `escape`, `spawn_*`, `verify_panel_consensus`, `publish_pr`, `pr_gate`, `merge_pr`, `restack_pr`) land in `trail.db` automatically; log judgment calls with `factonio_log_decision` (checkable `evidence`).
-- **Pre-Workstream recall:** `factonio_start` injects `## Prior Institutional Memory (Recall)` and returns `recall_count`; for contested requests run `hermes factonio trail --recall --repo <repo> --query "<request>"`.
+- **Pre-Workstream recall:** `factonio_start` injects `## Prior Institutional Memory (Recall)` and returns `recall_count`; for contested requests run `hermes factonio trail --recall --repo <repo> --query '<request>'`.
 - **Pre-handoff Decision Trail audit (multi-PR and `rigor: "high"` runs):** run `hermes factonio trail --audit --tenant <t> --json`, ideally reviewed by a different vendor family; list `missing_evidence`, `weak_evidence`, `unclosed_escalation`, or `gate_loosening` findings in an **Attention** section.
 
 ## Human Handoffs (Ketchup)

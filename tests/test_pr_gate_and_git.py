@@ -1183,6 +1183,40 @@ def _stack_prs(**overrides: dict) -> dict[int, dict]:
     return prs
 
 
+class TestMergePinnedFormalGate(unittest.TestCase):
+    """A merge pinned to a verified head fetches a missing PR head and never skips the `formal_spec` gate silently."""
+
+    def _gates(self, *, pinned: bool, specs: list[str]) -> tuple[Any, mock.Mock]:
+        from factonio.repos import pr_gate
+
+        kw = {"state_u": "OPEN", "head_sha": "a" * 40, "head_branch": "feat/x", "verified_head_sha": "a" * 40,
+              "check_trunk_drift": False, "fetch": False, "true_base": "main", "default_branch": "main",
+              "pr_number": 12, "remote": "origin"}
+        with mock.patch.object(pr_gate, "verify_commit", return_value=None), \
+                mock.patch.object(pr_gate, "is_git_repo", return_value=True), \
+                mock.patch.object(pr_gate, "check_formal_specs_at_commit", return_value={"formal_specs": specs}), \
+                mock.patch.object(pr_gate, "_fetch_gate_refs") as fetch:
+            return pr_gate._local_gates(Path("/checkout"), merge_pinned=pinned, **kw)[2], fetch
+
+    def test_missing_head_is_fetched_and_blocks_when_formal_specs_exist(self):
+        gate, fetch = self._gates(pinned=True, specs=["fast-path-formal"])
+        fetch.assert_called_once()
+        self.assertEqual((gate["blocking"], gate["ok"], gate["checked"]), (True, False, False))
+        self.assertIn("required formal_spec hooks cannot be verified at PR head", gate["findings"][0])
+        gate, fetch = self._gates(pinned=True, specs=[])
+        self.assertEqual((gate, fetch.call_count), (None, 1))
+        gate, fetch = self._gates(pinned=False, specs=["fast-path-formal"])
+        self.assertEqual((gate, fetch.call_count), (None, 0))
+
+    def test_blocking_gate_is_a_tier_3_blocker(self):
+        from factonio.repos.pr_gate import _gate_tier3
+
+        tiers: dict[int, list[str]] = {1: [], 2: [], 3: [], 4: []}
+        _gate_tier3(tiers, [], [], False, merge_blocked_by_rollup=False, head_rollup_state=None,
+                    formal_spec_gate={"blocking": True, "findings": ["cannot be verified"]})
+        self.assertEqual(tiers[3], ["formal_spec gate: cannot be verified"])
+
+
 class TestStackGate(unittest.TestCase):
     def _stack(self, prs: dict[int, dict], numbers: Any) -> dict:
         from factonio.repos import inspect_stack_gate

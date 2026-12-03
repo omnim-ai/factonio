@@ -19,7 +19,7 @@ from ..formal_verification import (
 from ..git_cli import run_git
 from ..harness import DEFAULT_HOOK_TIMEOUT, normalize_setup_receipt, run_phase_3a_local
 from ..trail import LiveCheckTracker, find_deterministic_verify_receipt, log_decision, scrub_public
-from ..validators import is_full_sha, require_clean_str, stamp_token, validate_branch_field
+from ..validators import is_full_sha, require_clean_str, stamp_token, validate_branch_field, validate_tenant_slug
 from ..vocabulary import DETERMINISTIC_VERIFY_DECISION
 from .common import facade, mapping_or_empty, optional_unit, unit_field
 from .verify_cards import resolve_verify_target, verification_mode, verify_task_ids
@@ -312,6 +312,7 @@ def run_deterministic_verify(
     timings) is published for `GET /cards` and always removed in a ``finally``; the receipt records the overall,
     CI pre-gate, Layer A, formal and per-hook wall ``duration_s`` (plus hook ``timeout_s``).
     """
+    validate_tenant_slug(tenant)
     clean_unit = optional_unit(unit)
     repo = facade().get_repo(repo_spec)
     if repo is None:
@@ -464,13 +465,15 @@ def p3a_summary(gate: Mapping[str, Any]) -> dict[str, Any]:
 
 def p3a_spawn_inputs(gate: dict[str, Any], fast_path: Optional[Mapping[str, Any]], rigor: str
                      ) -> tuple[Optional[dict[str, Any]], Optional[Mapping[str, Any]]]:
-    """``(mode, layer_a_evidence)``: the caller's ``fast_path`` wins (backward compatible); otherwise the earned
-    fast path derived from the passing pinned receipt."""
-    if fast_path is not None:
+    """``(mode, layer_a_evidence)``. A real Phase 3a receipt is authoritative: the mode and Layer A evidence come
+    only from it (a caller's ``fast_path`` can never override it). Without a receipt the caller's ``fast_path``
+    still applies (backward compatible)."""
+    receipt = gate.get("receipt")
+    if fast_path is not None and not receipt:
         return verification_mode(fast_path, rigor), fast_path
     mode = gate.get("verification_mode")
-    receipt = gate.get("receipt") or {}
-    return mode, ({"layer_a_result": receipt.get("local_layer_a")} if mode is not None else None)
+    local = mapping_or_empty(receipt).get("local_layer_a")
+    return mode, ({"layer_a_result": local} if mode is not None else None)
 
 
 def p3a_spawned(res: dict[str, Any], gate: dict[str, Any]) -> dict[str, Any]:

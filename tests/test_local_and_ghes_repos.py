@@ -17,7 +17,7 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._phase3a import start_legacy_gate_stub, stop_legacy_gate_stub
-from tests._repo_fixtures import _cli, _commit, _get_task, _git, _git_env, _set_repo_field, _tools
+from tests._repo_fixtures import _cli, _commit, _get_task, _git, _git_env, _set_repo_field, _tools, seed_local_verification
 
 if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
@@ -809,6 +809,7 @@ class TestGhesPropagation(unittest.TestCase):
                 "graphql": {"data": {"repository": {"pullRequests": {
                     "nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}}}},
             })
+            seed_local_verification("acme/app", "feat/x", sha, "trunk")
             with mock.patch("factonio.repos._run_gh", gh), mock.patch("factonio.issues._run_gh", gh):
                 pub = publish_pr("acme-app", "feat/x", expected_head_sha=sha, title="T", remote="pushme")
                 self.assertTrue(pub["published"], pub)

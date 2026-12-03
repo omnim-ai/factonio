@@ -73,13 +73,20 @@ def _json_err(exc: Exception) -> str:
     return json.dumps({"ok": False, "error": str(exc)})
 
 
+def runtime_actor() -> str:
+    """The trail ``actor`` of a tool call, from runtime context only (never from tool arguments): ``"worker"``
+    inside the worker profile or a Kanban worker run, else ``"orchestrator"``."""
+    return "worker" if is_worker_profile() else "orchestrator"
+
+
 def _trail_context(args: dict[str, Any]) -> dict[str, Any]:
-    """Tenant/card/actor for tool-originated trail rows, defaulting to the Kanban worker env."""
+    """Tenant/card/actor for tool-originated trail rows, defaulting to the Kanban worker env; ``actor`` is always
+    `runtime_actor` (a model-supplied ``actor`` argument is ignored here and refused by ``factonio_log_decision``)."""
     worker_card = os.environ.get("HERMES_KANBAN_TASK") or ""
     return {
         "tenant": args.get("tenant") or os.environ.get("HERMES_TENANT") or "",
         "card_id": args.get("card_id") or worker_card,
-        "actor": args.get("actor") or ("worker" if worker_card else "orchestrator"),
+        "actor": runtime_actor(),
     }
 
 
@@ -1130,9 +1137,12 @@ def require_policy_clearance(tool_name: str, args: dict[str, Any]) -> None:
 
 def _tool_merge_pr(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     require_policy_clearance("factonio_merge_pr", args)
+    pr_number = _strict_int(args.get("pr_number"), "pr_number")
+    if pr_number is None:
+        raise ValueError("pr_number is required")
     return merge_pr(
         str(args["repo"]),
-        int(args["pr_number"]),
+        pr_number,
         expected_head_sha=args.get("expected_head_sha"),
         method=args.get("method"),
         delete_branch=bool(args.get("delete_branch", True)),
@@ -1193,6 +1203,8 @@ _MERGE_PR_TOOL = ToolSpec(
 
 
 def _tool_publish_pr(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    if "body_file" in args:
+        raise ValueError("factonio_publish_pr refused: body_file is not accepted; pass the PR body inline as body")
     require_policy_clearance("factonio_publish_pr", args)
     ctx_args = _trail_context(args)
     # Pass raw values: publish_pr validates and records a refused trail row for bad input.
@@ -1202,7 +1214,6 @@ def _tool_publish_pr(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         expected_head_sha=args.get("expected_head_sha"),
         title=args.get("title"),
         body=args.get("body"),
-        body_file=args.get("body_file"),
         base_branch=args["base_branch"] if "base_branch" in args else None,
         draft=args["draft"] if "draft" in args else False,
         remote=args["remote"] if "remote" in args else "origin",
@@ -1216,7 +1227,8 @@ _PUBLISH_PR_TOOL = ToolSpec(
     name="factonio_publish_pr",
     description=(
         "Explicitly publish a verified local branch (publish_policy: ask): refuse unless refs/heads/<branch> "
-        "is exactly expected_head_sha, push that SHA, open the GitHub PR via --body-file, and confirm it live."
+        "is exactly expected_head_sha and passed local verification, push that SHA, open the GitHub PR, and "
+        "confirm it live."
     ),
     parameters={
         "type": "object",
@@ -1228,8 +1240,7 @@ _PUBLISH_PR_TOOL = ToolSpec(
                 "description": "Full 40/64-hex commit SHA that local verification passed on.",
             },
             "title": {"type": "string", "description": "Single-line PR title."},
-            "body": {"type": "string", "description": "PR body text (mutually exclusive with body_file)."},
-            "body_file": {"type": "string", "description": "Path to a UTF-8 PR body file (mutually exclusive with body)."},
+            "body": {"type": "string", "description": "PR body text."},
             "base_branch": {"type": "string", "description": "PR base branch (defaults to the Repository default branch)."},
             "draft": {"type": "boolean", "default": False, "description": "Open the PR as a draft."},
             "remote": {"type": "string", "default": "origin", "description": "Git remote to push to."},
@@ -1523,6 +1534,9 @@ _RESTACK_PR_TOOL = ToolSpec(
 
 
 def _tool_log_decision(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    if "actor" in args:
+        raise ValueError("actor is derived from the runtime context ('worker' or 'orchestrator') and must not be "
+                         "supplied")
     evidence = args.get("evidence")
     if isinstance(evidence, str) and evidence.strip():
         evidence = json.loads(evidence)
@@ -1534,6 +1548,7 @@ def _tool_log_decision(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         evidence=evidence,
         result=args.get("result"),
         supersedes_id=args.get("supersedes_id"),
+        reject_reserved=True,
         **_trail_context(args),
     )
     out: dict[str, Any] = {"ok": True, "decision": row}
@@ -1553,7 +1568,8 @@ _LOG_DECISION_TOOL = ToolSpec(
     description=(
         "Append a decision to Factonio's append-only trail.db (show-me-your-work): forks, pivots, "
         "Attack the Premise probes, gate countersigns, and corrections. Rows are immutable; to correct one, "
-        "log a new row with `supersedes_id` set to the old row's id."
+        "log a new row with `supersedes_id` set to the old row's id. Factonio's own system decisions (merge_pr, "
+        "spawn_verify, deterministic_verify, ...) are reserved, and the actor comes from the runtime context."
     ),
     parameters={
         "type": "object",
@@ -1572,7 +1588,6 @@ _LOG_DECISION_TOOL = ToolSpec(
             "repo": {"type": "string", "description": "Registered Repository slug or 'owner/repo'."},
             "tenant": {"type": "string", "description": "Workstream tenant (defaults to the worker's tenant)."},
             "card_id": {"type": "string", "description": "Kanban Card id (defaults to the worker's Card)."},
-            "actor": {"type": "string", "description": "Who decided (defaults to 'worker' inside a Card, else 'orchestrator')."},
             "supersedes_id": {"type": "string", "description": "Id (d_...) of an earlier decision this row corrects."},
         },
         "required": ["decision", "why"],
@@ -1704,7 +1719,15 @@ def _json_tool_handler(spec: ToolSpec) -> Callable[..., str]:
     return handler
 
 
+# The only tools a worker profile / Kanban worker session sees: read-only PR inspection and Decision Trail notes.
+WORKER_SAFE_TOOLS: frozenset[str] = frozenset({"factonio_pr_gate", "factonio_log_decision"})
+
+
 def register_tools(ctx: Any) -> None:
-    """Register Factonio's agent tools on `PluginContext`."""
+    """Register Factonio's agent tools on `PluginContext`: every `TOOL_SPECS` entry, or only `WORKER_SAFE_TOOLS`
+    inside the worker profile or a Kanban worker run."""
+    worker = is_worker_profile(ctx)
     for spec in TOOL_SPECS:
+        if worker and spec.name not in WORKER_SAFE_TOOLS:
+            continue
         ctx.register_tool(name=spec.name, toolset=PLUGIN_ID, schema=spec.schema(), handler=_json_tool_handler(spec))

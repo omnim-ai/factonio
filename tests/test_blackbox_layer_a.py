@@ -706,12 +706,14 @@ def _complete(task_id: str, verdict: str) -> None:
 
 
 def _supersede_with_receipt(res: dict[str, Any], receipt: Any) -> None:
+    """Re-record the row as a legacy (pre-persistence-scrub) row, so consumers' own barrier checks stay tested."""
     from factonio.trail import log_decision, query_decisions
 
     prior = [r for r in query_decisions(tenant="t-loc", phase="verify") if r["decision"] == "spawn_verify"][0]
     evidence = {**prior["evidence"], "layer_a_receipt": receipt}
-    log_decision("spawn_verify", tenant="t-loc", phase="verify", evidence=evidence, supersedes_id=prior["id"],
-                 why="re-recorded receipt")
+    with mock.patch("factonio.trail.decisions.scrub_public", side_effect=lambda value: value):
+        log_decision("spawn_verify", tenant="t-loc", phase="verify", evidence=evidence, supersedes_id=prior["id"],
+                     why="re-recorded receipt")
 
 
 class TestLayerAMetricsTargetMatching(unittest.TestCase):

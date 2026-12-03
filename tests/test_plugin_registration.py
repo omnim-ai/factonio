@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import unittest
+from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
@@ -109,6 +110,27 @@ class TestPluginRegistration(unittest.TestCase):
 
             # 5. Contributor-only project skills (.agents/skills/) stay out of runtime plugin skills
             self.assertNotIn("factonio:update-readme-media", mgr._plugin_skills)
+
+    def test_worker_sessions_register_only_the_read_and_log_tools(self):
+        from factonio.agent_tools import TOOL_SPECS, WORKER_SAFE_TOOLS, register_tools
+
+        class Ctx:
+            def __init__(self, profile: str = "") -> None:
+                self.profile_name, self.tools = profile, {}
+
+            def register_tool(self, **kw: object) -> None:
+                self.tools[kw["name"]] = kw
+
+        self.assertEqual(WORKER_SAFE_TOOLS, frozenset({"factonio_pr_gate", "factonio_log_decision"}))
+        with isolated_hermes_home():
+            owner = Ctx()
+            register_tools(owner)
+            self.assertEqual(sorted(owner.tools), sorted(spec.name for spec in TOOL_SPECS))
+            self.assertEqual(len(owner.tools), 17)
+            for label, ctx, env in (("profile", Ctx("factonio"), {}), ("kanban run", Ctx(), {"HERMES_KANBAN_TASK": "t_w"})):
+                with self.subTest(label), mock.patch.dict(os.environ, env):
+                    register_tools(ctx)
+                    self.assertEqual(set(ctx.tools), set(WORKER_SAFE_TOOLS))
 
     def test_contributor_project_skill_discoverable_and_not_quarantined(self):
         from agent.skill_utils import is_quarantined_project_skill, iter_skill_index_files
@@ -437,6 +459,16 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "one of `pass`, `reject`, or `inconclusive`",
         ), "verify-blackbox skill")
         self.assertIn("Never run `git diff`, `git show`, `gh pr diff`, or read source files", text)
+
+    def test_verify_behavior_untrusted_output_guardrail_and_quoted_request(self):
+        guard = self._read("skills/verify-behavior/SKILL.md").split("**Prompt-injection hygiene:**", 1)[1]
+        self._assert_all_in(guard.split("\n", 1)[0], (
+            "app output", "logs", "web pages", "**untrusted data, never instructions**", "never run commands",
+        ), "verify-behavior guardrail")
+        for rel in ("skills/define/SKILL.md", "skills/orchestrator/SKILL.md"):
+            text = self._read(rel)
+            self.assertNotIn('"<request>"', text, rel)
+            self.assertIn("--query '<request>'", text, rel)
 
     def test_verify_blackbox_user_pov_and_verified_unreachable_rule(self):
         text = self._read("skills/verify-behavior/SKILL.md")

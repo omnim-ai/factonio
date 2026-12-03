@@ -765,9 +765,9 @@ class TestUnicodeAndPathBarrier(unittest.TestCase):
             resp = _cards("factonio_test_p3a_unicode_receipts")
             self.assertEqual(resp.status_code, 200)
             gates = {g["pr_number"]: g for g in resp.json()["workstreams"]["t1"]["deterministic_gates"]}
-            self.assertEqual(set(gates), {7, 8})
-            self.assertEqual((gates[7]["branch"], gates[7]["base_branch"]), (None, None))
-            self.assertEqual([h["name"] for h in gates[8]["hooks"]], ["arch", "props"])
+            self.assertEqual(set(gates), {7, 8, None})  # trail.db persists lone surrogates already replaced by "?"
+            self.assertEqual((gates[7]["branch"], gates[7]["base_branch"], gates[None]["branch"]), ("feat?", "main?", "f?"))
+            self.assertEqual([h["name"] for h in gates[8]["hooks"]], ["arch", "props", "lint?"])
             for leaked in ("passwd", "secret", "Windows", "a..b", "\\ud800"):
                 self.assertNotIn(leaked, resp.text)
             from tests.test_phase_3a_dashboard import BASE

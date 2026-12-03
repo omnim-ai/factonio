@@ -1496,7 +1496,9 @@ def _parser_publish_pr(sub: Any) -> Any:
     p.add_argument("--title", required=True, help="Single-line PR title.")
     body_group = p.add_mutually_exclusive_group()
     body_group.add_argument("--body", default=None, help="PR body text.")
-    body_group.add_argument("--body-file", default=None, help="Path to a UTF-8 PR body file.")
+    body_group.add_argument("--body-file", default=None,
+                            help="UTF-8 PR body file, relative to the registered repository checkout (a regular, "
+                                 "non-hidden, non-symlink file inside it).")
     p.add_argument("--base", dest="base_branch", default=None, help="PR base branch (default: the Repository default).")
     p.add_argument("--draft", action="store_true", help="Open the PR as a draft.")
     p.add_argument("--remote", default="origin", help="Git remote to push to (default: origin).")

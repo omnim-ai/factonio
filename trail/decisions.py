@@ -57,6 +57,25 @@ logger = logging.getLogger("factonio.trail")
 _SEARCH_COLUMNS = ("decision", "why", "result", "card_id", "tenant", "repo_slug", "evidence_json")
 MAX_QUERY_CHARS = 200
 
+# Decisions only Factonio itself records: user- and agent-facing logging surfaces may never forge them.
+RESERVED_SYSTEM_DECISIONS: frozenset[str] = frozenset({
+    DETERMINISTIC_VERIFY_DECISION, "phase_3a", "mechanical_verify", "spawn_verify", "verify_panel",
+    "verify_panel_consensus", "merge_pr", "publish_pr", "pr_gate", "restack_pr", "close_pr", "close_workstream",
+    "archive_workstream", "start_workstream", "escaped_regression", "spawn_implement", "spawn_design", "skip_design",
+    "spawn_arena", "spawn_arena_judge", "evaluate_arena", "harness_approval", "harness_audit", "bootstrap_verify",
+    "update_repo", "issue_intake_triage", "issue_intake_verify_fix", "skill_eval",
+})
+
+
+def validate_user_decision(decision: str) -> str:
+    """``decision`` unchanged unless it names a `RESERVED_SYSTEM_DECISIONS` entry (case-insensitively, ignoring
+    surrounding whitespace), which raises ``ValueError``; human/agent decisions (``pivot``, ``note``, ...) pass."""
+    if not isinstance(decision, str):
+        raise ValueError(f"decision must be a string; got {type(decision).__name__}")
+    if decision.strip().lower() in RESERVED_SYSTEM_DECISIONS:
+        raise ValueError(f"decision {decision.strip()!r} is reserved for Factonio's own system transitions")
+    return decision
+
 
 def log_decision(
     decision: str,
@@ -71,37 +90,45 @@ def log_decision(
     result: Optional[str] = None,
     supersedes_id: Optional[str] = None,
     db_path: Optional[Path] = None,
+    reject_reserved: bool = False,
 ) -> dict[str, Any]:
     """Append one decision row and return it (enriched like `query_decisions`).
 
-    Raises ``ValueError`` for an empty decision, non-object evidence, or a
-    ``supersedes_id`` that does not reference an existing row.
+    Raises ``ValueError`` for an empty decision, non-object evidence, a ``supersedes_id`` that does not
+    reference an existing row, or (``reject_reserved``: user- and agent-facing surfaces) a reserved system
+    decision. Every free-text field and the evidence pass through `scrub_public` before they are persisted.
     """
     text = str(decision or "").strip()
     if not text:
         raise ValueError("decision must be a non-empty string")
+    if reject_reserved:
+        validate_user_decision(text)
     if evidence is None:
         evidence_obj: dict[str, Any] = {}
     elif isinstance(evidence, Mapping):
         evidence_obj = dict(evidence)
     else:
         raise ValueError("evidence must be a JSON object (mapping)")
-    evidence_json = json.dumps(evidence_obj, sort_keys=True, default=str)
+    # Round-trip first so non-JSON values (paths, ...) are scrubbed in the exact text form they are stored in.
+    evidence_json = json.dumps(scrub_public(json.loads(json.dumps(evidence_obj, default=str))), sort_keys=True)
     sup = str(supersedes_id).strip() if supersedes_id else None
+
+    def public(value: Any) -> str:
+        return str(scrub_public(str(value or "").strip()))
 
     row_id = f"d_{uuid.uuid4().hex[:12]}"
     values = (
         row_id,
         now_iso(),
-        str(tenant or "").strip(),
+        public(tenant),
         resolve_repo_slug(repo_slug),
         str(phase or "").strip(),
-        str(card_id or "").strip(),
-        str(actor or "").strip() or "orchestrator",
-        text,
-        str(why or "").strip(),
+        public(card_id),
+        public(actor) or "orchestrator",
+        public(text),
+        public(why),
         evidence_json,
-        str(result or "").strip(),
+        public(result),
         sup,
     )
 

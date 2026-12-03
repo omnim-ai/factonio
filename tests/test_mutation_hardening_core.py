@@ -47,7 +47,7 @@ def _fv_fast_inputs() -> dict[str, Any]:
                            {"name": "props", "kind": "property_test"},
                            {"name": "vis", "kind": "visual_diff", "optional": True}],
         "hook_results": [{"name": "arch", "ok": True}, {"name": "props", "ok": True}],
-        "layer_a_result": {"ran": True, "ok": True, "hooks_ok": True},
+        "layer_a_result": dict.fromkeys(fv.LOCAL_LAYER_A_FLAGS, True),
         "holdout_scenarios": [], "has_ui": False, "formal_specs_in_sync": True,
     }
 
@@ -410,9 +410,9 @@ class TestFormalVerificationFastPathHardening(unittest.TestCase):
             (None, ["Black-Box Layer A has not run"]), ([], ["Black-Box Layer A has not run"]),
             ({"ran": True}, ["Black-Box Layer A did not run cleanly"]),
             ({"ran": 1, "ok": True}, ["Black-Box Layer A did not run cleanly"]),
-            ({"ran": True, "ok": True, "scripts_ok": 1, "detail": None, "x": False},
-             ["Black-Box Layer A sub-check(s) failed: detail, scripts_ok, x"]),
-            ({"ran": True, "ok": True, "repo_clean": 1}, ["Black-Box Layer A sub-check(s) failed: repo_clean"]),
+            ({**_fv_fast_inputs()["layer_a_result"], "scripts_ok": 1, "detail": None, "x": False, "repo_clean": 1},
+             ["Black-Box Layer A sub-check(s) failed: detail, repo_clean, scripts_ok, x"]),
+            ({"ran": True, "ok": True, "hooks_ok": True, "cqs_ok": 1}, ["Black-Box Layer A sub-check(s) failed: cqs_ok, doctor_ok, formal_specs_in_sync, harness_valid"]),
         ]
         for layer_a, reasons in cases:
             self.assertEqual(_fv_fast(layer_a_result=layer_a)["diff_escalation_reasons"], reasons, layer_a)

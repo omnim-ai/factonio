@@ -10,7 +10,7 @@ from ..config import PLUGIN_ID, WORKER_PROFILE, resolve_rigor, resolve_verify_pa
 from ..harness import HARNESS_DIR_NAME, VERIFY_MD_NAME
 from ..store_kanban import resolve_calling_session_id
 from ..trail import record_transition, scrub_public
-from ..validators import is_full_sha
+from ..validators import is_full_sha, validate_tenant_slug
 from ..verification import BLACKBOX_MODE_LAYER_A_AND_B, BLACKBOX_MODE_LAYER_A_DETERMINISTIC, valid_layer_a_receipt
 from .common import (
     facade,
@@ -363,8 +363,8 @@ def spawn_verification_pair(
     ``ok: False``, ``blocked_by: "deterministic_gate"``, ``phase_3a_status``, ``phase_3a_receipt``,
     ``phase_3a_reasons`` and ``public_errors``. On ``pass`` every Diff and
     Black-Box card carries a `## Phase 3a Deterministic Gate Receipt` section (pinned ``head_sha``, receipt id, proven
-    checks, do-not-re-run instruction) and, unless the caller passes ``fast_path``, the earned fast path is derived
-    from the receipt.
+    checks, do-not-re-run instruction) and the earned fast path is derived strictly from that receipt: a caller's
+    ``fast_path`` never overrides a real Phase 3a receipt (it applies only when the gate recorded none).
 
     ``rigor`` (default: the repo's / global ``default_rigor``) of ``"standard"`` spawns one pair.
     ``"high"`` resolves a multi-vendor ``verify_panel`` and spawns one Diff + Black-Box pair per
@@ -378,7 +378,7 @@ def spawn_verification_pair(
     local commit (Diff: ``git diff <base_ref>...<head_sha>``; Black-Box: a ``--no-hardlinks`` clone
     detached at ``head_sha``) with the same barriers and panel fan-out as PR cards.
 
-    ``fast_path`` (or the receipt-derived evidence) feeds `formal_verification.evaluate_verification_fast_path`
+    The receipt-derived evidence (or, without a receipt, ``fast_path``) feeds `formal_verification.evaluate_verification_fast_path`
     (evaluated at the effective rigor): Diff cards get a `## Verification Mode` section, Black-Box cards a
     `## Black-Box Execution Layers` section (Layer A always required), and the result is returned as
     ``verification_mode``. When a standard-rigor fast path earns ``diff_mode: fast_path`` with Layer B skipped, no
@@ -392,6 +392,7 @@ def spawn_verification_pair(
     and recorded in the ``spawn_verify`` row additively. It also scopes Phase 3a and points every Black-Box card's
     hidden scenario directory at ``holdout/<unit>`` when that directory exists (Diff cards stay holdout-blind).
     """
+    validate_tenant_slug(tenant)
     clean_unit = optional_unit(unit)
     require_supplied_unit_stamp(clean_unit, tenant, run_hint)
     repo = facade().get_repo(repo_spec)

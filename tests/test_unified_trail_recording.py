@@ -308,8 +308,9 @@ class TestHarnessAuditParity(_Base):
         self.assertEqual(len(_rows("harness_audit")), 1)
         code, out = _cli("--json", "harness", "audit", REPO)
         self.assertEqual(len(_rows("harness_audit")), 2)
+        audit_tool = _tool("factonio_bootstrap_verify")  # registered outside the worker run (owner-only there)
         with mock.patch.dict(os.environ, {"HERMES_TENANT": TENANT, "HERMES_KANBAN_TASK": "t_w"}):
-            tool = _tool("factonio_bootstrap_verify")({"action": "audit", "repo": REPO})
+            tool = audit_tool({"action": "audit", "repo": REPO})
         self.assertEqual(len(_rows("harness_audit")), 3)
         r = _api_client().post("/api/plugins/factonio/repos/acme-sample/harness/audit", json={})
         self.assertEqual(r.status_code, 200, r.text)
