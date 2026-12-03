@@ -1,11 +1,13 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ChangeEvent, MouseEvent } from 'react'
 import type { ActionError } from '../../api/queries'
-import { invalidateKeys, useAction } from '../../api/queries'
+import { invalidateKeys, postTrailDecision, useAction, useDecisionAttempt } from '../../api/queries'
 import { host, useQueryClient, useState } from '../../api/runtime'
 import { Banner } from '../../components/Banner'
 import { Icon } from '../../components/Icons'
+import { fieldOf } from '../../pure/barrier'
 import { TENANT_SLUG_RE } from '../../pure/constants'
+import { trailDecisions } from '../../pure/trail'
 import type { Card, TrailDecision } from '../../types/domain'
 
 type DesignKind = 'approve' | 'revise'
@@ -22,7 +24,7 @@ interface DesignDecisionBody {
   phase: 'design'
   why: string
   confirmed: true
-  tenant?: string
+  workstream?: string
   card_id?: string
 }
 
@@ -50,7 +52,7 @@ function designDecisionBody(card: DesignCard, code: string, note: string) {
     why: note.trim() || 'Design approved from the Factonio sidebar.',
     confirmed: true
   }
-  if (typeof card.tenant === 'string' && TENANT_SLUG_RE.test(card.tenant)) body.tenant = card.tenant
+  if (typeof card.tenant === 'string' && TENANT_SLUG_RE.test(card.tenant)) body.workstream = card.tenant
   if (card.id) body.card_id = card.id
   return body
 }
@@ -128,6 +130,8 @@ export function DesignApproval({ ctx, card, state: initial }: { ctx: PluginConte
   const [kind, setKind] = useState<DesignKind | null>(null)
   const [note, setNote] = useState('')
   const [action, run, setAction] = useAction<DesignRecord>()
+  // One idempotency key per unchanged request: a retry reuses it; an edit, success, cancel or kind switch rotates it.
+  const attempt = useDecisionAttempt()
   const busy = action.status === 'busy'
   const recorded = action.status === 'ok' ? action.result : null
   const state = recorded ? (recorded.kind === 'approve' ? 'approved' : 'revising') : initial
@@ -136,8 +140,11 @@ export function DesignApproval({ ctx, card, state: initial }: { ctx: PluginConte
   const send = async () => {
     if (busy || (!approve && !note.trim())) return
     const body = designDecisionBody(card, code, note)
-    const res = await run(async () => ({ kind, row: (await ctx.rest<{ decision?: TrailDecision | null } | null>('/trail/decisions', { method: 'POST', body }))?.decision || null }))
+    const key = attempt.keyFor(body)
+    // The echoed row goes through the ledger's row filter, so a malformed echo records no row rather than a bad one.
+    const res = await run(async () => ({ kind, row: trailDecisions({ decisions: [fieldOf(await postTrailDecision(ctx, body, key), 'decision')] })[0] ?? null }))
     if (res.ok) {
+      attempt.clear()
       host.notify?.({ kind: 'info', message: approve ? 'Design approved' : 'Revision requested' })
       invalidateKeys(queryClient, [['factonio', 'trail']])
     }
@@ -152,9 +159,9 @@ export function DesignApproval({ ctx, card, state: initial }: { ctx: PluginConte
     busy,
     err: action.status === 'error' ? action.error : null,
     setNote,
-    setKind,
+    setKind: (next: DesignKind | null) => { attempt.clear(); setKind(next) },
     send,
-    cancel: () => { setKind(null); setAction({ status: 'idle' }) }
+    cancel: () => { attempt.clear(); setKind(null); setAction({ status: 'idle' }) }
   })
   return <div className="fc-sb-appr" data-state={state} onClick={(e: MouseEvent<HTMLDivElement>) => e?.stopPropagation?.()}>
     <div key="p" className="fc-sb-appr-top">{designStatePill(state)}</div>

@@ -1,6 +1,6 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ChangeEvent, ReactNode, SyntheticEvent } from 'react'
-import { useAction } from '../../api/queries'
+import { postTrailDecision, useAction, useDecisionAttempt } from '../../api/queries'
 import { useRef, useState } from '../../api/runtime'
 import { Banner } from '../../components/Banner'
 import { ConfirmModal } from '../../components/ConfirmModal'
@@ -124,6 +124,8 @@ export function LogDecisionModal({ ctx, target, tenant, repoOpts, tenantOpts, on
   const goRef = useRef<HTMLButtonElement | null>(null)
   const cancelRef = useRef<HTMLButtonElement | null>(null)
   const optionalRefs = useRef<Record<string, FormControlEl | null>>({})
+  // One idempotency key per unchanged draft: a retry reuses it, an edit rotates it, success / cancel clear it.
+  const attempt = useDecisionAttempt()
   const busy = state.status === 'busy'
   const errors: Record<string, string | undefined> = tried ? validateDecisionDraft(form) : {}
   const set = <K extends keyof DecisionFormDraft>(k: K, v: DecisionFormDraft[K]) => setForm(prev => ({ ...prev, [k]: v }))
@@ -148,8 +150,15 @@ export function LogDecisionModal({ ctx, target, tenant, repoOpts, tenantOpts, on
     revealOptionalError(found)
     if (Object.keys(found).length || !form.confirm) return
     const body = humanDecisionBody(form, target)
-    const res = await run(() => ctx.rest<unknown>('/trail/decisions', { method: 'POST', body }))
-    if (res.ok) onAppended(appendedDecisionOf(res.result), target)
+    const key = attempt.keyFor(body)
+    const res = await run(() => postTrailDecision(ctx, body, key))
+    if (!res.ok) return
+    attempt.clear()
+    onAppended(appendedDecisionOf(res.result), target)
+  }
+  const close = () => {
+    attempt.clear()
+    onClose()
   }
   const field = (name: DecisionTextField, label: string, control: DecisionControl, { hint, full }: { hint?: string; full?: boolean } = {}) => <div key={name} className={full ? 'fc-field fc-full' : 'fc-field'} data-field={name}>
     <label htmlFor={`fc-hd-${name}`}>{label}</label>
@@ -178,7 +187,7 @@ export function LogDecisionModal({ ctx, target, tenant, repoOpts, tenantOpts, on
   const formValues: Record<string, unknown> = form
   const optionalSet = OPTIONAL_DECISION_FIELDS.filter(k => String(formValues[k] ?? '').trim()).length
   const copy = decisionModalCopy(target)
-  return <ConfirmModal id="fc-hd" title={copy.title} sub={copy.sub} busy={busy} onClose={onClose} initialFocusRef={phaseRef} lastRef={[goRef, cancelRef]} foot={(close: () => void) => [
+  return <ConfirmModal id="fc-hd" title={copy.title} sub={copy.sub} busy={busy} onClose={close} initialFocusRef={phaseRef} lastRef={[goRef, cancelRef]} foot={(close: () => void) => [
       <span key="s" className="fc-spacer" />,
       <button key="c" type="button" className="fc-btn" ref={cancelRef} data-action="cancel-modal" disabled={busy} onClick={close}>
         {'Cancel'}

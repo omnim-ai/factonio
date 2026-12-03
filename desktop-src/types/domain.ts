@@ -535,10 +535,11 @@ export interface HumanDecisionBody {
   confirmed: true
   result?: string
   repo?: string
-  tenant?: string
+  workstream?: string
   card_id?: string
   supersedes_id?: string
   evidence?: unknown
+  idempotency_key?: string
 }
 
 /** Client-side Decision History filters. */

@@ -1,9 +1,9 @@
-import type { QueryClient, QueryKey, UseQueryResult } from '@hermes/plugin-sdk'
+import type { PluginContext, QueryClient, QueryKey, UseQueryResult } from '@hermes/plugin-sdk'
 import { TRAIL_LIMIT } from '../pure/constants'
 import { groupBy } from '../pure/formatters'
 import { describeSaveError } from '../pure/repos'
-import { trailDecisions } from '../pure/trail'
-import type { TrailDecision } from '../types/domain'
+import { isUnknownIdempotencyKeyError, trailDecisions } from '../pure/trail'
+import type { HumanDecisionBody, TrailDecision } from '../types/domain'
 import { useRef, useState } from './runtime'
 
 export const MODELS_QUERY_KEY = ['factonio', 'models']
@@ -36,13 +36,19 @@ export type ActionState<R> =
   | { status: 'ok'; result: R; at: number }
   | { status: 'error'; error: ActionError }
 
-export type ActionOutcome<R> = { ok: true; result: R } | { ok: false; error: ActionError }
+/** `skipped`: refused synchronously because this action already has a run in flight. */
+export type ActionOutcome<R> = { ok: true; result: R } | { ok: false; error: ActionError; skipped?: true }
 
 // Shared async-action state: { status: idle|busy|ok|error, result?, error? }; a newer run wins.
+// Single-flight: a run started while one is in flight (a double click before React re-renders) is
+// refused synchronously, without invoking `fn` or touching the state.
 export function useAction<R = unknown>() {
   const [state, setState] = useState<ActionState<R>>({ status: 'idle' })
   const seq = useRef(0)
+  const inflight = useRef(false)
   const run = async (fn: () => R | Promise<R>): Promise<ActionOutcome<R>> => {
+    if (inflight.current) return { ok: false, error: { status: null, detail: '' }, skipped: true }
+    inflight.current = true
     const n = ++seq.current
     setState({ status: 'busy' })
     try {
@@ -53,9 +59,51 @@ export function useAction<R = unknown>() {
       const error = describeSaveError(err)
       if (n === seq.current) setState({ status: 'error', error })
       return { ok: false, error }
+    } finally {
+      inflight.current = false
     }
   }
   return [state, run, setState] as const
+}
+
+// --- human decisions --------------------------------------------------------------------------
+
+/** A fresh per-attempt `idempotency_key` for `POST /trail/decisions` (ASCII, no whitespace, <= 128 chars). */
+export function newIdempotencyKey(): string {
+  const uuid = globalThis.crypto?.randomUUID?.()
+  if (uuid) return `dk_${uuid}`
+  return `dk_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}_${Math.random().toString(36).slice(2)}`
+}
+
+/**
+ * `POST /trail/decisions` with `idempotency_key`. A pre-idempotency backend refusing the unknown field
+ * (HTTP 422) gets exactly one retry without it; 409, 5xx and network errors always propagate.
+ */
+export async function postTrailDecision<T = unknown>(ctx: PluginContext, body: HumanDecisionBody, key: string): Promise<T> {
+  try {
+    return await ctx.rest<T>('/trail/decisions', { method: 'POST', body: { ...body, idempotency_key: key } })
+  } catch (err) {
+    if (!isUnknownIdempotencyKeyError(err)) throw err
+    return ctx.rest<T>('/trail/decisions', { method: 'POST', body })
+  }
+}
+
+/** The `{ sig, key }` attempt of a decision form. */
+interface DecisionAttempt { sig: string; key: string }
+
+/**
+ * A decision form's idempotency key: `keyFor(body)` reuses the key while the body is unchanged (a retry)
+ * and rotates it on any edit; `clear()` drops it (success, cancel, kind switch).
+ */
+export function useDecisionAttempt() {
+  const attemptRef = useRef<DecisionAttempt | null>(null)
+  const keyFor = (body: HumanDecisionBody): string => {
+    const sig = JSON.stringify(body)
+    if (attemptRef.current?.sig !== sig) attemptRef.current = { sig, key: newIdempotencyKey() }
+    return attemptRef.current.key
+  }
+  const clear = () => { attemptRef.current = null }
+  return { keyFor, clear }
 }
 
 // --- sidebar --------------------------------------------------------------

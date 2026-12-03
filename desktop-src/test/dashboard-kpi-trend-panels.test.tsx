@@ -344,6 +344,31 @@ describe('Trends strip query and placement', () => {
   })
 })
 
+describe('Overview KPIs when GET /metrics fails', () => {
+  const metricsAlertOf = (tree: unknown) => opt(find(tree, byAttr('data-alert', 'metrics')), n => ({ cls: prop(n, 'className'), role: prop(n, 'role'), stale: prop(n, 'data-stale'), text: normText(n) }))
+  const sections = (tree: unknown) => findAll(tree, n => n.type === 'h2').map(x => normText(x.node))
+  const failing = (data: unknown, error: Error, refetches: string[]) => dash(q({ data, isLoading: false, isError: true, error, dataUpdatedAt: Date.now() - 6 * 60000, refetch: () => refetches.push('m') }), ok({ ...MODELS }), ok(HISTORY(SNAPS)))
+
+  test('initial failure: an error alert with Retry replaces the stuck KPI tiles and durations', () => {
+    const refetches: string[] = []
+    const r = failing(undefined, new Error('503: {"detail":"trail.db unreadable"}'), refetches)
+    expect(metricsAlertOf(r.tree)).toEqual({ cls: 'fc-alert fc-trail-alert', role: 'alert', stale: null, text: 'Couldn’t refresh KPIs (HTTP 503). The metrics endpoint could not be loaded. Retry' })
+    expect([find(r.tree, clsStarts('fc-grid')), readKpi(r.tree), sections(r.tree)]).toEqual([null, null, ['Last 30 days', 'Trends']])
+    expect(normText(r.tree)).not.toContain('Loading')
+    fire(find(r.tree, byAttr('data-action', 'retry-metrics')))
+    expect(refetches).toEqual(['m'])
+    expect(metricsAlertOf(failing(undefined, new Error('Failed to fetch'), []).tree)?.text).toBe('Couldn’t refresh KPIs. The metrics endpoint could not be loaded. Retry')
+  })
+
+  test('failed refresh: cached KPI tiles and durations stay beneath a non-destructive stale alert', () => {
+    const r = failing(POLISH_METRICS(vpCounts(1, 0, 0, 0, 1, 0)), new Error('502: bad gateway'), [])
+    expect(metricsAlertOf(r.tree)).toEqual({ cls: 'fc-alert fc-trail-alert', role: 'alert', stale: 'true', text: 'Couldn’t refresh KPIs (HTTP 502). Showing data from 6 min ago. Retry' })
+    expect(readKpi(r.tree)?.text).toBe('Verification Panels 1 panel 0 pass 0 reject 0 inconcl. 1 pending')
+    expect(sections(r.tree)).toEqual(['Last 30 days', 'Trends', 'Phase Durations'])
+    expect(metricsAlertOf(populatedDash().tree)).toBeNull()
+  })
+})
+
 describe('Trends strip populated inline SVG', () => {
   test('section header: state, heading, latest date, window tooltip and source pills', () => {
     const t = readTrend(populatedDash().tree)

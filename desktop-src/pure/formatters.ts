@@ -238,3 +238,25 @@ export function statusPillSummary(counts: StatusPillCounts | null | undefined): 
   const label = running || attention ? `Factonio ${running} run · ${attention} attn` : 'Factonio idle'
   return { running, attention, dot: statusPillDot(running, attention), label }
 }
+
+/** The status-bar pill: `ok` (fresh or loading), `stale` (cached counts after a failed refresh) or `error`. */
+export interface StatusPillView {
+  dot: 'red' | 'amber' | 'green' | 'muted'
+  label: string
+  title: string
+  state: 'ok' | 'stale' | 'error'
+}
+
+const STATUS_PILL_TITLE = 'Show Factonio sidebar'
+
+const statusFailureText = (error: { status: number | null } | null | undefined) =>
+  (error?.status ? `GET /status returned ${error.status}` : 'GET /status could not be reached')
+
+// `GET /status` failed: no counts yet reads as unavailable; cached counts stay (urgent red kept) marked stale.
+export function statusPillView(data: { counts?: StatusPillCounts | null } | null | undefined, isError: boolean, error: { status: number | null } | null | undefined): StatusPillView {
+  const s = statusPillSummary(data?.counts)
+  if (!isError) return { dot: s.dot, label: s.label, title: STATUS_PILL_TITLE, state: 'ok' }
+  const why = statusFailureText(error)
+  if (data == null) return { dot: 'amber', label: 'Factonio unavailable', title: `Factonio status unavailable: ${why}. ${STATUS_PILL_TITLE}`, state: 'error' }
+  return { dot: s.attention ? 'red' : 'amber', label: `${s.label} · stale`, title: `Couldn’t refresh Factonio status: ${why}; showing the last known counts. ${STATUS_PILL_TITLE}`, state: 'stale' }
+}
