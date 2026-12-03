@@ -1735,5 +1735,91 @@ class TestMergedPrParentInheritanceCore(unittest.TestCase):
         self.assertEqual(_unresolved_attention_count(open_retry, merged_prs_by_tenant={"ws": self.MERGED}), 0)
 
 
+def _panel_body(vendor: str) -> str:
+    return f"- Verification panel: `vp_abc123` (rigor=`high`, vendor=`{vendor}`, model=`m`)\n\n## Unit\nx\n"
+
+
+class TestCardVendorField(unittest.TestCase):
+    """`GET /cards` emits an additive, barrier-scrubbed ``vendor`` (panel stamp first, else inferred)."""
+
+    INFERRED = (
+        ("anthropic", "claude-opus-4-5", "anthropic"),
+        ("openai", "gpt-5", "openai"),
+        ("vertex", "gemini-2.5-pro", "google"),
+        ("openrouter", "openai/gpt-5", "openai"),
+        ("nous", "anthropic/claude-sonnet-4", "anthropic"),
+        ("bedrock", "us.anthropic.claude-3-7-sonnet", "anthropic"),
+        ("openrouter", "mystery-model", None),
+        ("auto", None, None),
+        (None, None, None),
+        ("", "", None),
+    )
+
+    def test_card_vendor_prefers_panel_stamp_else_infers_and_fails_closed(self):
+        from factonio.metrics import cards
+
+        for provider, model, want in self.INFERRED:
+            with self.subTest(provider=provider, model=model):
+                row = {"provider_override": provider, "model_override": model}
+                self.assertEqual(cards._card_vendor(row, None), want)
+                self.assertEqual(cards._card_vendor(row, "  "), want)
+        claude = {"provider_override": "anthropic", "model_override": "claude-opus-4-5"}
+        self.assertEqual(cards._card_vendor(claude, " openai "), "openai")
+        for tainted in ("holdout", "my-holdout-vendor"):
+            with self.subTest(tainted=tainted):
+                self.assertIsNone(cards._card_vendor(claude, tainted))
+        with mock.patch.object(cards, "infer_model_vendor", return_value="holdout"):
+            self.assertIsNone(cards._card_vendor(claude, None))
+
+    def _seed(self, db: Path, now: float) -> None:
+        from tests.test_watchdog_metrics_api import _kanban_conn
+
+        verify = json.dumps(["factonio:verify-code"])
+        rows = [
+            ("t_std", verify, "vertex", "gemini-2.5-pro", "## Unit\nx\n"),
+            ("t_router", verify, "openrouter", "openai/gpt-5", ""),
+            ("t_lane", verify, "anthropic", "claude-opus-4-5", _panel_body("openai")),
+            ("t_taint", verify, "anthropic", "claude-opus-4-5", _panel_body("holdout")),
+            ("t_unknown", verify, None, None, ""),
+            ("t_build", json.dumps(["factonio:build"]), "bedrock", "us.anthropic.claude-3-7-sonnet", ""),
+        ]
+        with _kanban_conn(db) as conn:
+            for i, (tid, skills, provider, model, body) in enumerate(rows):
+                conn.execute(
+                    "INSERT INTO tasks (id, title, assignee, status, tenant, session_id, skills, created_at, body,"
+                    " provider_override, model_override) VALUES (?, ?, 'factonio', 'running', 'ws-v', 'sess_v', ?, ?, ?, ?, ?)",
+                    (tid, f"[card] {tid}", skills, now - 100 + i, body, provider, model),
+                )
+
+    def test_cards_projection_emits_vendor_and_preserves_existing_fields(self):
+        from factonio import metrics
+
+        want = {
+            "t_std": ("google", None, "vertex", "gemini-2.5-pro"),
+            "t_router": ("openai", None, "openrouter", "openai/gpt-5"),
+            "t_lane": ("openai", "openai", "anthropic", "claude-opus-4-5"),
+            "t_taint": (None, "holdout", "anthropic", "claude-opus-4-5"),
+            "t_unknown": (None, None, None, None),
+            "t_build": ("anthropic", None, "bedrock", "us.anthropic.claude-3-7-sonnet"),
+        }
+        with isolated_hermes_home() as home:
+            self._seed(home / "kanban.db", time.time())
+            direct = {c["id"]: c for c in metrics.thread_cards(home / "kanban.db", tenant="ws-v")["cards"]}
+            resp = _api().get("/api/plugins/factonio/cards?tenant=ws-v")
+            self.assertEqual(resp.status_code, 200, resp.text)
+            served = {c["id"]: c for c in resp.json()["cards"]}
+        for tid, (vendor, panel_vendor, provider, model) in want.items():
+            with self.subTest(card=tid):
+                card = direct[tid]
+                self.assertEqual(
+                    (card["vendor"], card["panel_vendor"], card["provider"], card["model"]),
+                    (vendor, panel_vendor, provider, model),
+                )
+                self.assertIn("vendor", served[tid])
+                self.assertEqual(served[tid]["vendor"], vendor)
+                self.assertEqual((served[tid]["provider"], served[tid]["model"]), (provider, model))
+        self.assertNotIn("holdout", json.dumps(served["t_taint"]).lower())
+
+
 if __name__ == "__main__":
     unittest.main()
