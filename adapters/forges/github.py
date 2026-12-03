@@ -41,6 +41,7 @@ from ...validators import (
     validate_full_sha,
 )
 from .common import (
+    close_outcome,
     command_error,
     dict_field,
     json_list,
@@ -67,7 +68,7 @@ _REVIEW_DECISIONS = {"APPROVED": True, "CHANGES_REQUESTED": False, "REVIEW_REQUI
 _RUN_CONCLUSIONS = {"SUCCESS": "pass", "NEUTRAL": "pass", "SKIPPED": "skipped"}
 _CONTEXT_STATES = {"SUCCESS": "pass", "FAILURE": "fail", "ERROR": "fail"}
 MAX_THREAD_PAGES = 50
-MAX_LIST = 200
+MAX_LIST = 1000
 
 
 def check_from_rollup(item: Mapping[str, Any]) -> ChangeCheck:
@@ -258,14 +259,20 @@ class GitHubForgeAdapter:
                 "--match-head-commit", sha, *(["--delete-branch"] if req.delete_branch else []),
                 *(["--subject", req.commit_title] if req.commit_title else [])]
         proc = self._gh(req.repo, args, timeout=120)
-        if proc.returncode != 0:
-            return land_refusal(req, number, command_error(proc, "gh pr merge"), url)
-        after = self._pr_view(req.repo, str(number), "state,mergeCommit")
+        failure = command_error(proc, "gh pr merge") if proc.returncode != 0 else None
+        try:
+            after = self._pr_view(req.repo, str(number), "state,mergeCommit")
+        except ForgeError:
+            if failure is None:
+                raise
+            return land_refusal(req, number, failure, url)
         if after.get("state") != "MERGED":
-            return land_refusal(req, number, f"gh pr merge readback: #{number} is not merged", url)
+            return land_refusal(req, number, failure or f"gh pr merge readback: #{number} is not merged", url)
+        # `gh pr merge` merges before it deletes the branch, so a failed command can still have merged.
         commit = dict_field(after, "mergeCommit")
         return LandResult(ok=True, change_id=number, method=req.method, merged=True,
-                          landed_sha=text_field(commit, "oid").lower() or None, url=url)
+                          landed_sha=text_field(commit, "oid").lower() or None, url=url,
+                          error=None if failure is None else f"merged, but {failure}")
 
     def close_change(self, req: CloseChangeReq) -> CloseChangeResult:
         try:
@@ -288,10 +295,11 @@ class GitHubForgeAdapter:
                                      error=f"HEAD drift: #{number} is at {head}, not {sha}")
         args = ["pr", "close", str(number), "--repo", self._repo_arg(req.repo),
                 *(["--comment", req.comment] if req.comment else []), *(["--delete-branch"] if req.delete_branch else [])]
-        require_ok(self._gh(req.repo, args, timeout=60), "gh pr close")
+        proc = self._gh(req.repo, args, timeout=60)
+        failure = command_error(proc, "gh pr close") if proc.returncode != 0 else None
+        # `gh pr close` closes before it deletes the branch, so read the state back even after a failure.
         closed = self._pr_view(req.repo, str(number), "state").get("state") == "CLOSED"
-        return CloseChangeResult(ok=closed, change_id=number, closed=closed, head_sha=head,
-                                 error=None if closed else f"gh pr close readback: #{number} is not closed")
+        return close_outcome(number, closed, head, failure, f"gh pr close readback: #{number} is not closed")
 
     def retarget_change(self, repo: RepoIdentity, change_id: ChangeId, base_branch: str) -> None:
         number = str(validate_change_id(change_id))
@@ -303,10 +311,13 @@ class GitHubForgeAdapter:
     def list_open_changes(
         self, repo: RepoIdentity, *, checkout: Optional[Path] = None, base_branch: Optional[str] = None,
     ) -> tuple[ChangeSummary, ...]:
-        args = ["pr", "list", "--repo", self._repo_arg(repo), "--state", "open", "--limit", str(MAX_LIST),
-                "--json", _SUMMARY_FIELDS]
+        base = None if base_branch is None else validate_branch_field(base_branch, "base_branch")
+        args = ["pr", "list", "--repo", self._repo_arg(repo), "--state", "open", "--limit", str(MAX_LIST + 1),
+                "--json", _SUMMARY_FIELDS, *(["--base", base] if base is not None else [])]
         rows = tuple(_summary(row) for row in json_list(self._gh(repo, args), "gh pr list"))
-        return rows if base_branch is None else tuple(r for r in rows if r.base_branch == base_branch)
+        if len(rows) > MAX_LIST:
+            raise ForgeError(f"gh pr list found more than {MAX_LIST} open pull requests; refusing a partial list")
+        return rows if base is None else tuple(r for r in rows if r.base_branch == base)
 
     def fetch_change_refspec(self, repo: RepoIdentity, change_id: ChangeId) -> Optional[str]:
         number = validate_change_id(change_id)
@@ -330,7 +341,7 @@ class GitHubForgeAdapter:
         self, repo: RepoIdentity, *, change_id: Optional[ChangeId] = None, branch: Optional[str] = None,
         base_branch: Optional[str] = None,
     ) -> ForgeCardSnippets:
-        env = {"GH_HOST": repo.host} if repo.host else None
+        env = {"GH_HOST": repo.host or "github.com"}
         arg = self._repo_arg(repo)
         number = None if change_id is None else str(validate_change_id(change_id))
         create = ""

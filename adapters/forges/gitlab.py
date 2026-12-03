@@ -42,6 +42,7 @@ from ...validators import (
     validate_full_sha,
 )
 from .common import (
+    close_outcome,
     command_error,
     dict_field,
     json_list,
@@ -64,8 +65,9 @@ _MERGE_STATUSES = {"mergeable": True, "conflict": False, "need_rebase": False, "
 _JOB_STATUSES = {"success": "pass", "failed": "fail", "canceled": "fail", "skipped": "skipped"}
 # Aggregate `head_pipeline.status`es that are green; any other (failed, running, manual, ...) blocks the change.
 _GREEN_PIPELINE_STATUSES = ("success", "skipped")
-# Project `merge_method`s whose merge endpoint lands a linear (rebased / fast-forward) history.
-_LINEAR_MERGE_METHODS = ("ff", "rebase_merge")
+# Project `merge_method`s whose merge endpoint lands a linear history with no merge commit (`rebase_merge`,
+# "semi-linear", still adds a merge commit, so it cannot honour a `rebase` landing).
+_LINEAR_MERGE_METHODS = ("ff",)
 
 
 def check_from_job(job: Mapping[str, Any]) -> ChangeCheck:
@@ -270,8 +272,8 @@ class GitLabForgeAdapter:
         if req.method == "rebase":
             merge_method = self.inspect_repo(req.repo).merge_method
             if merge_method not in _LINEAR_MERGE_METHODS:
-                return (f"project merge method {merge_method!r} cannot land a rebase; configure fast-forward or "
-                        "semi-linear merges, or land with merge / squash")
+                return (f"project merge method {merge_method!r} cannot land a rebase; configure fast-forward "
+                        "merges, or land with merge / squash")
         return None
 
     def _land(self, req: LandReq, iid: int, sha: str, url: Optional[str]) -> LandResult:
@@ -315,11 +317,12 @@ class GitLabForgeAdapter:
                                  method="POST"), "glab api notes")
         require_ok(self._api(req.repo, f"/merge_requests/{iid}", "-f", "state_event=close", method="PUT"),
                    "glab api close")
+        failure = None
         if source_branch is not None:
-            require_ok(self._glab(req.repo, ["api", "--method", "DELETE", source_branch], timeout=60), "glab api branch")
+            proc = self._glab(req.repo, ["api", "--method", "DELETE", source_branch], timeout=60)
+            failure = command_error(proc, "glab api branch") if proc.returncode != 0 else None
         closed = self._mr(req.repo, iid).get("state") == "closed"
-        return CloseChangeResult(ok=closed, change_id=iid, closed=closed, head_sha=head,
-                                 error=None if closed else f"glab api close readback: !{iid} is not closed")
+        return close_outcome(iid, closed, head, failure, f"glab api close readback: !{iid} is not closed")
 
     def retarget_change(self, repo: RepoIdentity, change_id: ChangeId, base_branch: str) -> None:
         iid = self._iid(change_id)
@@ -358,7 +361,7 @@ class GitLabForgeAdapter:
         self, repo: RepoIdentity, *, change_id: Optional[ChangeId] = None, branch: Optional[str] = None,
         base_branch: Optional[str] = None,
     ) -> ForgeCardSnippets:
-        env = {"GITLAB_HOST": repo.host} if repo.host else None
+        env = {"GITLAB_HOST": repo.host or DEFAULT_GITLAB_HOST}
         iid = None if change_id is None else str(self._iid(change_id))
         create = ""
         if branch is not None and base_branch is not None:

@@ -84,6 +84,6 @@ def resolve_repo_forge_id(entry: Mapping[str, Any]) -> str:
 
 
 def infer_forge_from_url_host(host: Any) -> Optional[str]:
-    """``github`` for ``github.com``, ``gitlab`` for ``gitlab.com``; ``None`` for any other host so callers fail
-    closed on ambiguous self-hosted URLs instead of guessing."""
-    return KNOWN_FORGE_HOSTS.get(host) if isinstance(host, str) else None
+    """``github`` for ``github.com``, ``gitlab`` for ``gitlab.com`` (with or without a ``:port``); ``None`` for any
+    other host so callers fail closed on ambiguous self-hosted URLs instead of guessing."""
+    return KNOWN_FORGE_HOSTS.get(host.rsplit(":", 1)[0]) if isinstance(host, str) else None

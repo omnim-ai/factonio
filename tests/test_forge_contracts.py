@@ -180,13 +180,25 @@ class TestGitHubAdapter(unittest.TestCase):
         self.assertEqual(script.calls[1][0][4:], ["--repo", "acme/svc", "--squash", "--match-head-commit", SHA,
                                                     "--delete-branch", "--subject", "T"])
 
+    def test_a_merge_that_landed_before_the_command_failed_reports_merged(self) -> None:
+        req = LandReq(self.repo, 7, SHA, "merge", delete_branch=True)
+        script = Script((PR_VIEW, {"state": "OPEN", "headRefOid": SHA}), (["gh", "pr", "merge"], (1, "branch delete")),
+                        (PR_VIEW, {"state": "MERGED", "mergeCommit": {"oid": SHA2}}))
+        res = script.run(self.gh.land_change, req)
+        self.assertEqual((res.ok, res.merged, res.landed_sha), (True, True, SHA2))
+        self.assertEqual(res.error, "merged, but gh pr merge failed: branch delete")
+        self.assertEqual(self.gh.land_change(LandReq(self.repo, 7, SHA, "fast-forward")).error,
+                         "method must be one of squash, merge, rebase; got 'fast-forward'")
+
     def test_land_change_refusals(self) -> None:
         req = LandReq(self.repo, 7, SHA, "merge")
         cases = {
             "not open": Script((PR_VIEW, {"state": "CLOSED", "headRefOid": SHA})),
             "HEAD drift": Script((PR_VIEW, {"state": "OPEN", "headRefOid": SHA2})),
             "gh pr merge failed: nope": Script((PR_VIEW, {"state": "OPEN", "headRefOid": SHA}),
-                                               (["gh", "pr", "merge"], (1, "nope"))),
+                                               (["gh", "pr", "merge"], (1, "nope")), (PR_VIEW, {"state": "OPEN"})),
+            "gh pr merge failed: down": Script((PR_VIEW, {"state": "OPEN", "headRefOid": SHA}),
+                                               (["gh", "pr", "merge"], (1, "down")), (PR_VIEW, (1, "503"))),
             "is not merged": Script((PR_VIEW, {"state": "OPEN", "headRefOid": SHA}), (["gh", "pr", "merge"], ""),
                                     (PR_VIEW, {"state": "OPEN"})),
             "gh pr view failed": Script((PR_VIEW, (1, "boom"))),
@@ -212,7 +224,13 @@ class TestGitHubAdapter(unittest.TestCase):
         self.assertIn("HEAD drift", drift.error)
         stuck = Script((PR_VIEW, {"state": "OPEN", "headRefOid": SHA}), (["gh", "pr", "close"], ""),
                        (PR_VIEW, {"state": "OPEN"})).run(self.gh.close_change, req)
-        self.assertEqual((stuck.ok, stuck.closed), (False, False))
+        self.assertEqual((stuck.ok, stuck.closed, stuck.error), (False, False, "gh pr close readback: #7 is not closed"))
+        partial = Script((PR_VIEW, {"state": "OPEN", "headRefOid": SHA}), (["gh", "pr", "close"], (1, "no branch")),
+                         (PR_VIEW, {"state": "CLOSED"})).run(self.gh.close_change, req)
+        self.assertEqual((partial.ok, partial.closed, partial.error), (True, True, "closed, but gh pr close failed: no branch"))
+        failed = Script((PR_VIEW, {"state": "OPEN", "headRefOid": SHA}), (["gh", "pr", "close"], (1, "403")),
+                        (PR_VIEW, {"state": "OPEN"})).run(self.gh.close_change, req)
+        self.assertEqual((failed.ok, failed.closed, failed.error), (False, False, "gh pr close failed: 403"))
 
     def test_repo_lists_retarget_and_snippets(self) -> None:
         meta = Script((["gh", "repo", "view"], {"defaultBranchRef": {"name": "trunk"}, "visibility": "PRIVATE"}),
@@ -226,8 +244,13 @@ class TestGitHubAdapter(unittest.TestCase):
             Script((["gh", "repo", "view"], {"defaultBranchRef": None})).run(self.gh.inspect_repo, self.repo)
         rows = [{"number": 1, "headRefName": "a", "baseRefName": "main", "headRefOid": SHA},
                 {"number": 2, "headRefName": "b", "baseRefName": "a", "headRefOid": SHA2}]
-        listed = Script((["gh", "pr", "list"], rows)).run(self.gh.list_open_changes, self.repo, base_branch="a")
+        script = Script((["gh", "pr", "list"], rows))
+        listed = script.run(self.gh.list_open_changes, self.repo, base_branch="a")
         self.assertEqual([c.change_id for c in listed], [2])
+        argv = script.calls[0][0]
+        self.assertEqual((argv[argv.index("--limit") + 1], argv[-2:]), ("1001", ["--base", "a"]))
+        with self.assertRaisesRegex(ForgeError, "more than 1000 open pull requests"):
+            Script((["gh", "pr", "list"], rows * 501)).run(self.gh.list_open_changes, self.repo)
         issues = Script((["gh", "issue", "list"], [{"number": 5, "title": "t", "labels": [{"name": "bug"}, 3]}])
                         ).run(self.gh.list_open_issues, self.repo, limit=10)
         self.assertEqual((issues[0].number, issues[0].labels), (5, ("bug",)))
@@ -241,6 +264,9 @@ class TestGitHubAdapter(unittest.TestCase):
         snippets = self.gh.card_snippets(self.ghes, change_id=7, branch="feat", base_branch="main")
         self.assertEqual(snippets.checkout, "GH_HOST=ghe.corp.io:8443 gh pr checkout 7 --repo ghe.corp.io:8443/acme/svc")
         self.assertTrue(snippets.create_change.endswith("--base main --head feat --fill"))
+        self.assertEqual(self.gh.card_snippets(self.repo, change_id=7).checkout,
+                         "GH_HOST=github.com gh pr checkout 7 --repo acme/svc")
+        self.assertIsNone(self.gh.parse_origin_url("https://gitlab.com:443/acme/svc"))
         self.assertEqual(self.gh.fetch_change_refspec(self.repo, 7), "+refs/pull/7/head:refs/factonio/change/7/head")
 
 
@@ -358,6 +384,9 @@ class TestGitLabAdapter(unittest.TestCase):
             "HEAD drift": (LandReq(self.repo, 7, SHA, "merge"), [(GLAB_API, _mr(sha=SHA2))]),
             "cannot land a rebase": (LandReq(self.repo, 7, SHA, "rebase"),
                                      [(GLAB_API, _mr()), (GLAB_API, {"default_branch": "main", "merge_method": "merge"})]),
+            "'rebase_merge' cannot land a rebase": (
+                LandReq(self.repo, 7, SHA, "rebase"),
+                [(GLAB_API, _mr()), (GLAB_API, {"default_branch": "main", "merge_method": "rebase_merge"})]),
             "glab api merge failed: 405": (LandReq(self.repo, 7, SHA, "merge"), [(GLAB_API, _mr()), (put, (1, "405"))]),
             "is not merged": (LandReq(self.repo, 7, SHA, "merge"), [(GLAB_API, _mr()), (put, {}), (GLAB_API, _mr())]),
         }
@@ -382,6 +411,11 @@ class TestGitLabAdapter(unittest.TestCase):
                 self.assertIn("refusing to delete", res.error)
         res = Script((GLAB_API, _mr(source_branch=""))).run(self.gl.close_change, req)
         self.assertIn("refusing to delete", res.error)
+        partial = Script((GLAB_API, fork), (["glab", "api", "--method", "PUT"], {}),
+                         (["glab", "api", "--method", "DELETE"], (1, "403 protected")),
+                         (GLAB_API, _mr("closed"))).run(self.gl.close_change, req)
+        self.assertEqual((partial.ok, partial.closed, partial.error),
+                         (True, True, "closed, but glab api branch failed: 403 protected"))
         kept = Script((GLAB_API, _mr(source_project_id=None)), (["glab", "api", "--method", "PUT", MR], {}),
                       (GLAB_API, _mr("closed"))).run(self.gl.close_change, CloseChangeReq(self.repo, 7, "abandoned"))
         self.assertEqual((kept.ok, kept.closed), (True, True))
@@ -413,6 +447,9 @@ class TestGitLabAdapter(unittest.TestCase):
         Script((["glab", "repo", "clone", "grp/sub/svc", "/tmp/x"], "")).run(self.gl.clone_repo, self.repo, Path("/tmp/x"))
         snippets = self.gl.card_snippets(self.repo, change_id=7, branch="feat", base_branch="main")
         self.assertEqual(snippets.view_diff, "GITLAB_HOST=gitlab.internal:8443 glab mr diff 7 --repo grp/sub/svc")
+        saas = self.gl.parse_spec("a/b")
+        self.assertEqual(self.gl.card_snippets(saas, change_id=7).checkout, "GITLAB_HOST=gitlab.com glab mr checkout 7 --repo a/b")
+        Script((GLAB_API, {"default_branch": "main"})).run(self.gl.inspect_repo, saas)
         self.assertEqual(self.gl.fetch_change_refspec(self.repo, 7),
                          "+refs/merge-requests/7/head:refs/factonio/change/7/head")
         self.assertEqual([c.tool for c in self.gl.doctor_checks()], ["glab", "glab"])
@@ -504,6 +541,46 @@ class TestLocalAdapter(unittest.TestCase):
                 self.assertEqual(_git(self.cwd, "branch", "--list", "feat/x"), "")
                 if method in ("fast-forward", "rebase"):
                     self.assertEqual(res.landed_sha, self.head)
+
+    def test_branch_names_shadowed_by_tags_and_compare_and_delete(self) -> None:
+        for tag in ("main", "feat/x"):
+            _git(self.cwd, "tag", tag, self.base)
+        self.assertEqual([c.change_id for c in self.local.list_open_changes(self.repo, checkout=self.cwd)], ["feat/x"])
+        self.assertEqual(self.local.inspect_repo(self.repo, checkout=self.cwd).default_branch, "main")
+        real = sys.modules["factonio.adapters.forges.local"]._git
+
+        def advancing_apply(cwd: Path, args: list[str], what: str) -> str:
+            out = real(cwd, args, what)
+            if args[0] == "merge":
+                real(cwd, ["update-ref", "refs/heads/feat/x", self.base], "move")
+            return out
+
+        with mock.patch("factonio.adapters.forges.local._git", advancing_apply):
+            res = self._land("merge", delete_branch=True)
+        self.assertEqual((res.ok, res.merged), (True, True))
+        self.assertIn("landed, but git update-ref -d failed", res.error)
+        self.assertEqual(_git(self.cwd, "rev-parse", "refs/heads/feat/x"), self.base)
+        _git(self.cwd, "switch", "-q", "-c", "wip")
+        res = self.local.close_change(CloseChangeReq(self.repo, "wip", "abandoned", delete_branch=True, checkout=self.cwd))
+        self.assertEqual((res.ok, res.error), (False, "branch 'wip' is checked out in a worktree"))
+
+    def test_an_incomplete_rollback_is_reported_not_claimed(self) -> None:
+        mod = sys.modules["factonio.adapters.forges.local"]
+        real_git, real_run = mod._git, mod.run_git
+
+        def failing_commit(cwd: Path, args: list[str], what: str) -> str:
+            if args[0] == "commit":
+                raise ForgeError("git commit failed: hook rejected")
+            return real_git(cwd, args, what)
+
+        def no_reset(args: list[str], **kw: Any) -> Any:
+            return subprocess.CompletedProcess(args, 1, "", "locked") if args[0] == "reset" else real_run(args, **kw)
+
+        with mock.patch.object(mod, "_git", failing_commit), mock.patch.object(mod, "run_git", no_reset):
+            res = self._land("squash")
+        self.assertFalse(res.ok)
+        self.assertIn("ROLLBACK INCOMPLETE: restore 'main' to", res.error)
+        self.assertNotIn("was reset", res.error)
 
     def test_feature_checkout_refusals_restore_the_checkout(self) -> None:
         _git(self.cwd, "switch", "-q", "feat/x")

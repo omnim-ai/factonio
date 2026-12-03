@@ -351,15 +351,17 @@ class TestForgePortHardening(unittest.TestCase):
         self.assertEqual(validate_change_id(1), 1)
         self.assertEqual(validate_change_id("1"), 1)
         self.assertEqual(validate_change_id("9999999999"), 9999999999)
+        self.assertEqual(validate_change_id(9999999999), 9999999999)
         self.assertEqual(validate_change_id(2, forge="gitlab"), 2)
-        for bad in (0, -1, False, True, 1.0, "0", "01", "99999999999", "1 ", None):
+        for bad in (0, -1, False, True, 1.0, "0", "01", "99999999999", 10_000_000_000, "1 ", None):
             with self.subTest(bad=bad), self.assertRaisesRegex(
                 ValueError, r"^change_id must be a positive integer on the github forge; got "):
                 validate_change_id(bad)
         with self.assertRaisesRegex(ValueError, "^issue must be a positive integer on the gitlab forge"):
             validate_change_id("x", forge="gitlab", field="issue")
         self.assertEqual(validate_change_id("main", forge="local"), "main")
-        for bad in ("HEAD", "@"):
+        self.assertEqual(validate_change_id("a/b", forge="local"), "a/b")
+        for bad in ("HEAD", "@", "/main", "main/", "a//b", "/"):
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, f"^branch '{bad}' is not a valid local"):
                 validate_change_id(bad, forge="local", field="branch")
         with self.assertRaisesRegex(ValueError, "^change_id 'x-holdout' is not a valid local branch name$"):
@@ -454,7 +456,8 @@ class TestForgePortHardening(unittest.TestCase):
                 resolve_repo_forge_id({"forge": bad})
         self.assertEqual(resolve_repo_forge_id(None), "github")  # type: ignore[arg-type]
         for host, forge in (("github.com", "github"), ("gitlab.com", "gitlab"), ("GitHub.com", None), ("h.io", None),
-                            (None, None), (["github.com"], None)):
+                            ("gitlab.com:443", "gitlab"), ("github.com:8443", "github"), ("h.io:443", None),
+                            ("gitlab.com.evil.io", None), (None, None), (["github.com"], None)):
             self.assertEqual(infer_forge_from_url_host(host), forge)
 
 

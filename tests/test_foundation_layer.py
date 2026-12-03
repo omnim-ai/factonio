@@ -327,7 +327,7 @@ class TestGitCli(unittest.TestCase):
             git_cli.run_gh(["api", "user"], runner=runner)
         self.assertIsNone(envs[5])
 
-    def test_gitlab_com_scrubs_an_ambient_gitlab_host_and_self_managed_routes_it(self):
+    def test_glab_always_pins_gitlab_host_to_gitlab_com_or_the_self_managed_host(self):
         from factonio import git_cli
 
         envs: list[Any] = []
@@ -342,13 +342,12 @@ class TestGitCli(unittest.TestCase):
             git_cli.run_glab(["api", "user"], runner=runner, host="gitlab.internal:8443")
             self.assertEqual(os.environ["GITLAB_HOST"], "evil.example.com")
         self.assertEqual(envs[0][0], ["glab", "api", "user"])
-        self.assertTrue(all("GITLAB_HOST" not in env for _, env in envs[:4]))
-        self.assertEqual(envs[4][1]["GITLAB_HOST"], "gitlab.internal:8443")
+        self.assertEqual([env["GITLAB_HOST"] for _, env in envs], ["gitlab.com"] * 4 + ["gitlab.internal:8443"])
         with mock.patch.dict(os.environ, {}, clear=False):
             os.environ.pop("GITLAB_HOST", None)
             with git_cli.use_runner(runner):
                 git_cli.run_glab(["version"])
-        self.assertIsNone(envs[5][1])
+        self.assertEqual(envs[5][1]["GITLAB_HOST"], "gitlab.com")
 
     def test_capture_errors_never_raises(self):
         from factonio import git_cli

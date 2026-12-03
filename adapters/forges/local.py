@@ -38,7 +38,7 @@ from ...validators import (
     validate_repo_path,
 )
 from ...vocabulary import MERGE_METHODS
-from .common import command_error, land_refusal, require_ok, shell_command, validated_close, validated_land
+from .common import land_refusal, require_ok, shell_command, validated_close, validated_land
 
 # A local checkout can also land a pure fast-forward (`git merge --ff-only`); remote forges cannot.
 LOCAL_MERGE_METHODS: tuple[str, ...] = (*MERGE_METHODS, "fast-forward")
@@ -66,8 +66,11 @@ def _branch_sha(cwd: Path, branch: str) -> str:
 
 
 def _head_branch(cwd: Path) -> Optional[str]:
-    proc = run_git_ro(["symbolic-ref", "--quiet", "--short", "HEAD"], cwd=cwd, capture_errors=True)
-    return proc.stdout.strip() if proc.returncode == 0 and proc.stdout.strip() else None
+    """The checked-out branch with exactly ``refs/heads/`` removed (``--short`` can keep ``heads/`` to disambiguate
+    a same-named tag); ``None`` on a detached HEAD."""
+    proc = run_git_ro(["symbolic-ref", "--quiet", "HEAD"], cwd=cwd, capture_errors=True)
+    ref = proc.stdout.strip() if proc.returncode == 0 else ""
+    return ref.removeprefix("refs/heads/") if ref.startswith("refs/heads/") and ref != "refs/heads/" else None
 
 
 def _current_branch(cwd: Path) -> str:
@@ -94,14 +97,33 @@ def _git(cwd: Path, args: list[str], what: str) -> str:
     return require_ok(run_git(args, cwd=cwd, timeout=120), what)
 
 
-def _rollback(cwd: Path, base: str, base_sha: str, start: str) -> None:
-    """Undo a failed landing: reset ``base`` (only while it is checked out) and switch back to ``start``."""
+def _is_clean(cwd: Path) -> bool:
+    proc = run_git_ro(["status", "--porcelain=v1", "-z", "--untracked-files=no"], cwd=cwd, capture_errors=True)
+    return proc.returncode == 0 and not proc.stdout
+
+
+def _rollback(cwd: Path, base: str, base_sha: str, start: str) -> str:
+    """Undo a failed landing: reset ``base`` (only while it is checked out, never another branch) and switch back
+    to ``start``; returns what was restored, or the manual recovery needed when the readback disagrees."""
     for args in (["cherry-pick", "--abort"], ["merge", "--abort"]):
         run_git(args, cwd=cwd, capture_errors=True)
     if _head_branch(cwd) == base:
         run_git(["reset", "--hard", base_sha], cwd=cwd, capture_errors=True)
-    if start != base:
+    if start != base and _head_branch(cwd) == base and _is_clean(cwd):
         run_git(["switch", "--quiet", start], cwd=cwd, capture_errors=True)
+    if _rev(cwd, f"refs/heads/{base}") == base_sha and _head_branch(cwd) == start and _is_clean(cwd):
+        return f"{base!r} was reset to {base_sha}"
+    return (f"ROLLBACK INCOMPLETE: restore {base!r} to {base_sha} and check out {start!r} by hand "
+            "(`git status` shows the leftover state)")
+
+
+def _delete_branch(cwd: Path, branch: str, sha: str) -> None:
+    """Delete ``branch`` only while it still points at ``sha`` (atomic compare-and-delete) and no worktree has it
+    checked out, so commits added after the verification are never dropped."""
+    proc = run_git_ro(["worktree", "list", "--porcelain", "-z"], cwd=cwd, capture_errors=True)
+    if f"branch refs/heads/{branch}" in require_ok(proc, "git worktree list").split("\0"):
+        raise ForgeError(f"branch {branch!r} is checked out in a worktree")
+    _git(cwd, ["update-ref", "-d", f"refs/heads/{branch}", sha], "git update-ref -d")
 
 
 class LocalForgeAdapter:
@@ -218,13 +240,14 @@ class LocalForgeAdapter:
             if _rev(cwd, "HEAD", "tree") != tree or _current_branch(cwd) != base:
                 raise ForgeError(f"landed tree on {base!r} does not match the verified merge of {sha}")
         except (ForgeError, OSError, subprocess.SubprocessError) as exc:
-            _rollback(cwd, base, base_sha, start)
-            return land_refusal(req, branch, f"{exc}; {base!r} was reset to {base_sha}")
+            return land_refusal(req, branch, f"{exc}; {_rollback(cwd, base, base_sha, start)}")
         landed = _rev(cwd, "HEAD")
         error = None
         if req.delete_branch:
-            proc = run_git(["branch", "-D", branch], cwd=cwd, capture_errors=True)
-            error = None if proc.returncode == 0 else f"landed, but {command_error(proc, 'git branch -D')}"
+            try:
+                _delete_branch(cwd, branch, sha)
+            except ForgeError as exc:
+                error = f"landed, but {exc}"
         return LandResult(ok=True, change_id=branch, method=req.method, merged=True, landed_sha=landed, error=error)
 
     def close_change(self, req: CloseChangeReq) -> CloseChangeResult:
@@ -244,7 +267,7 @@ class LocalForgeAdapter:
             raise ForgeError(f"HEAD drift: branch {branch!r} is at {head}, not {sha}")
         if not req.delete_branch:
             raise ForgeError("a local change closes by deleting its branch; pass delete_branch=True")
-        _git(cwd, ["branch", "-D", branch], "git branch -D")
+        _delete_branch(cwd, branch, head)
         return CloseChangeResult(ok=True, change_id=branch, closed=True, head_sha=head)
 
     def retarget_change(self, repo: RepoIdentity, change_id: ChangeId, base_branch: str) -> None:
@@ -257,7 +280,7 @@ class LocalForgeAdapter:
     ) -> tuple[ChangeSummary, ...]:
         cwd = _cwd(checkout)
         base = validate_branch_field(base_branch if base_branch is not None else _current_branch(cwd), "base_branch")
-        proc = run_git_ro(["for-each-ref", f"--no-merged=refs/heads/{base}", "--format=%(refname:short)%00%(objectname)",
+        proc = run_git_ro(["for-each-ref", f"--no-merged=refs/heads/{base}", "--format=%(refname:lstrip=2)%00%(objectname)",
                            "refs/heads"], cwd=cwd, capture_errors=True)
         rows = [line.split("\0") for line in require_ok(proc, "git for-each-ref").splitlines() if "\0" in line]
         return tuple(ChangeSummary(change_id=name, head_branch=name, base_branch=base, head_sha=oid.lower())

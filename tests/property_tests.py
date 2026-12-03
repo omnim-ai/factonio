@@ -1569,7 +1569,7 @@ class TestForgePortProperties(unittest.TestCase):
                 "bare": f"{path}{suffix}"}[form]
         parsed, slug, resolved = validators.parse_forge_repo_spec(spec, default_host="gitlab.com")
         self.assertEqual(parsed, path)
-        self.assertEqual(resolved, None if form == "bare" else netloc)
+        self.assertEqual(resolved, None if form == "bare" or netloc == "gitlab.com" else netloc)
         self.assertRegex(slug, r"\A[a-z0-9](?:[a-z0-9-]*[a-z0-9])?\Z")
         self.assertLessEqual(len(slug), 64)
         self.assertEqual(validators.parse_forge_repo_spec(spec, default_host=netloc)[2], None)
@@ -1592,7 +1592,7 @@ class TestForgePortProperties(unittest.TestCase):
     @given(value=st.one_of(st.integers(-3, 10**12), st.booleans(), st.floats(), st.text(max_size=12), st.none()),
            forge=st.sampled_from(["github", "gitlab"]))
     def test_numbered_change_ids_are_strict_positive_ints(self, value: Any, forge: str) -> None:
-        canonical = (type(value) is int and value >= 1) or (
+        canonical = (type(value) is int and 1 <= value <= 9_999_999_999) or (
             isinstance(value, str) and value.isascii() and value.isdigit() and value[0] != "0" and len(value) <= 10)
         if canonical:
             self.assertEqual(validators.validate_change_id(value, forge=forge), int(value))

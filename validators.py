@@ -69,6 +69,7 @@ _FORGE_URL_RE = re.compile(
     r"(?P<path>.+?)(?:\.git)?/?\Z"
 )
 _CHANGE_NUMBER_RE = re.compile(r"[1-9][0-9]{0,9}")
+_MAX_CHANGE_NUMBER = 9_999_999_999  # the largest `_CHANGE_NUMBER_RE` value, so int and str ids share one range
 _NUMBERED_CHANGE_FORGES: tuple[str, ...] = ("github", "gitlab")
 _LOCAL_NAME_JUNK_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _URL_SCHEME_RE = re.compile(r"\A([A-Za-z][A-Za-z0-9+.-]*)://")
@@ -286,15 +287,17 @@ def validate_pr_number(value: Any, field: str = "pr_number") -> int:
 
 def validate_change_id(value: Any, *, forge: str = "github", field: str = "change_id") -> int | str:
     """A Change id: a positive ``int`` (or its canonical decimal string) on ``github`` / ``gitlab``; a plain branch
-    name (`validate_branch_field`, never ``HEAD`` / ``@`` or a holdout reference) on ``local``."""
+    name (`validate_branch_field`, never ``HEAD`` / ``@``, a leading / trailing / doubled ``/`` or a holdout
+    reference) on ``local``; numbered ids share one range for both representations."""
     if forge == "local":
         branch = validate_branch_field(value, field)
-        if branch in ("HEAD", "@") or contains_holdout_reference(branch):
+        if branch in ("HEAD", "@") or branch[0] == "/" or branch[-1] == "/" or "//" in branch \
+                or contains_holdout_reference(branch):
             raise ValueError(f"{field} {branch!r} is not a valid local branch name")
         return branch
     if forge not in _NUMBERED_CHANGE_FORGES:
         raise ValueError(f"unknown forge {forge!r}")
-    if isinstance(value, int) and not isinstance(value, bool) and value >= 1:
+    if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= _MAX_CHANGE_NUMBER:
         return value
     if isinstance(value, str) and _CHANGE_NUMBER_RE.fullmatch(value):
         return int(value)

@@ -8,7 +8,7 @@ import shlex
 import subprocess
 from typing import Any, Mapping, Optional
 
-from ...ports import ChangeId, CloseChangeReq, ForgeError, LandReq, LandResult
+from ...ports import ChangeId, CloseChangeReq, CloseChangeResult, ForgeError, LandReq, LandResult
 from ...validators import require_clean_str, validate_change_id, validate_full_sha
 from ...vocabulary import CLOSE_CHANGE_REASONS, MERGE_METHODS
 
@@ -85,6 +85,17 @@ def validated_close(req: CloseChangeReq, forge: str) -> tuple[ChangeId, Optional
 
 def land_refusal(req: LandReq, change_id: ChangeId, error: str, url: Optional[str] = None) -> LandResult:
     return LandResult(ok=False, change_id=change_id, method=req.method, merged=False, url=url, error=error)
+
+
+def close_outcome(change_id: ChangeId, closed: bool, head: Optional[str], failure: Optional[str],
+                  readback: str) -> CloseChangeResult:
+    """A close readback: ``closed`` is the forge's state after the command, so a close that succeeded before a
+    later step (branch deletion) failed still reports ``closed`` with a ``closed, but ...`` error."""
+    if closed:
+        error = None if failure is None else f"closed, but {failure}"
+    else:
+        error = failure or readback
+    return CloseChangeResult(ok=closed, change_id=change_id, closed=closed, head_sha=head, error=error)
 
 
 def shell_command(tool: str, args: list[str], env: Optional[Mapping[str, str]] = None) -> str:
