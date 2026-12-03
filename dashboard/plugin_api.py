@@ -107,6 +107,10 @@ def _unprocessable(detail: Any) -> HTTPException:
     return HTTPException(status_code=422, detail=detail)
 
 
+def _forbidden(detail: Any) -> HTTPException:
+    return HTTPException(status_code=403, detail=detail)
+
+
 def _require_json_object(payload: Any, *, optional: bool = False) -> dict[str, Any]:
     """The request body must be a JSON object (an omitted body is ``{}`` only when ``optional``)."""
     if payload is None and optional:
@@ -840,7 +844,9 @@ def get_repo_harness_approval(slug: str, profile: Optional[str] = Query(None)):
 @router.post("/repos/{slug}/harness/approve")
 def approve_repo_harness(slug: str, payload: Any = Body(None), profile: Optional[str] = Query(None)):
     """Approve the exact live command digest (``expected_digest`` must match it) or ``revoke`` the approval;
-    explicit human confirmation, recorded with actor ``human``."""
+    explicit human confirmation, recorded with actor ``human``. Owner-only: refused (403) from a worker origin."""
+    if _config.is_worker_profile():
+        raise _forbidden(_harness.approval.OWNER_ONLY_ERROR)
     body = _require_json_object(payload)
     _reject_unknown_keys(body, ("confirmed", "expected_digest", "revoke"))
     _require_confirmed(body)
@@ -851,6 +857,8 @@ def approve_repo_harness(slug: str, payload: Any = Body(None), profile: Optional
     repo_slug, _ = _registered_checkout(slug)
     try:
         res = _harness.approve_harness(repo_slug, revoke=bool(revoke), expected_digest=digest, actor="human")
+    except _harness.approval.HarnessOwnerOnlyError as exc:
+        raise _forbidden(_scrub_public(str(exc))) from exc
     except ValueError as exc:
         raise _unprocessable(_scrub_public(str(exc))) from exc
     if res.get("refused"):

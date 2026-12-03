@@ -152,6 +152,23 @@ class TestCommandDigest(unittest.TestCase):
         self.assertNotEqual(compute_harness_command_digest(argv)[0], compute_harness_command_digest(
             {**argv, "hooks": [{**argv["hooks"][0], "command": ["make", "arch"]}, argv["hooks"][1]]})[0])
 
+    def test_raw_cqs_commands_keep_their_exact_whitespace(self):
+        from factonio.harness import compute_harness_command_digest, evaluate_approval_match
+
+        def with_cqs(command: str) -> dict[str, Any]:
+            return {**MANIFEST, "feature_map": [{"id": "q", "paths": ["api/**"], "commands": [command],
+                                                 "read_only": True}]}
+
+        escaped_space, continuation = "echo ok \\ ", "echo ok \\\n"
+        (d1, c1), (d2, c2) = (compute_harness_command_digest(with_cqs(c)) for c in (escaped_space, continuation))
+        self.assertNotEqual(d1, d2)
+        self.assertEqual((c1["cqs_commands"], c2["cqs_commands"]), ([escaped_space], [continuation]))
+        record = {"digest": d1, "commands": c1}
+        self.assertEqual(evaluate_approval_match(d1, record, required_commands=[escaped_space]), (True, None))
+        for swapped in (continuation, "echo ok \\", " echo ok \\ "):
+            with self.subTest(swapped=swapped):
+                self.assertFalse(evaluate_approval_match(d1, record, required_commands=[swapped])[0])
+
     def test_evaluate_approval_match(self):
         from factonio.harness import compute_harness_command_digest, evaluate_approval_match
 
@@ -217,13 +234,13 @@ class TestApprovalStore(unittest.TestCase):
         with isolated_hermes_home() as home:
             repo = _harness_repo(home, home / "m")
             for env in ({"HERMES_KANBAN_TASK": "t_1"}, {"HERMES_PROFILE": "factonio"}):
-                with self.subTest(env=env), mock.patch.dict(os.environ, env), \
-                        self.assertRaises(HarnessApprovalError) as ctx:
-                    approve_harness(str(repo))
-                self.assertIn("owner-only", str(ctx.exception))
+                for kw in ({}, {"actor": "human"}, {"actor": "human", "revoke": True}):
+                    with self.subTest(env=env, kw=kw), mock.patch.dict(os.environ, env), \
+                            self.assertRaises(HarnessApprovalError) as ctx:
+                        approve_harness(str(repo), **kw)
+                    self.assertIn("owner-only", str(ctx.exception))
             self.assertFalse(_store_path(home).exists())
-            with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_1"}):
-                self.assertTrue(approve_harness(str(repo), actor="human")["approved"])  # Dashboard owner session
+            self.assertTrue(approve_harness(str(repo), actor="human")["approved"])  # owner Dashboard session
 
     def test_ref_approval_is_read_only_and_pins_the_committed_harness(self):
         from factonio.harness import approve_harness, compute_harness_command_digest, read_harness_at_ref
@@ -320,6 +337,33 @@ class TestEnforcement(unittest.TestCase):
             with self.assertRaises(harness.HarnessApprovalError):
                 harness._run_doctor(repo, [f"touch {marks}/x"])
             self.assertNotIn("evil", _markers(marks))
+
+    def test_check_harness_approves_the_exact_snapshot_it_discovered(self):
+        from factonio.harness import check as check_mod
+        from factonio.harness import check_harness
+
+        with isolated_hermes_home() as home:
+            marks = home / "m"
+            repo = _harness_repo(home, marks)
+            approve_test_repo(repo)
+            path = repo / ".factonio" / "harness.json"
+            approved_text = path.read_text(encoding="utf-8")
+            swapped = json.loads(approved_text)
+            swapped["phases"]["doctor"] *= 2  # a different plan made only of approved commands
+            path.write_text(json.dumps(swapped), encoding="utf-8")
+            real_discover = check_mod.discover_harness
+
+            def discover_then_swap_back(root: Any) -> dict[str, Any]:
+                info = real_discover(root)  # discovers the unapproved plan ...
+                path.write_text(approved_text, encoding="utf-8")  # ... then the approved one is back on disk
+                return info
+
+            with mock.patch.object(check_mod, "discover_harness", side_effect=discover_then_swap_back):
+                res = check_harness(str(repo), run_doctor=True, run_hooks=True, run_cqs=True)
+            self.assertFalse(res["ok"])
+            self.assertTrue(any("not approved" in e for e in res["errors"]), res["errors"])
+            self.assertEqual((res["doctor"], res["hook_results"], res["cqs_results"], _markers(marks)),
+                             (None, None, None, []))
 
     def test_check_harness_skips_all_execution_until_approved(self):
         from factonio.harness import approve_harness, check_harness

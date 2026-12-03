@@ -52,11 +52,16 @@ class HarnessApprovalError(PermissionError, ValueError):
     """The owner has not approved (or has revoked) the exact `.factonio/` commands that were about to run."""
 
 
+class HarnessOwnerOnlyError(HarnessApprovalError):
+    """A worker profile or Kanban worker run tried to approve or revoke (every surface maps it to "forbidden")."""
+
+
 # --- pure core --------------------------------------------------------------------------------------------------
 
 
 def _stripped(command: Any) -> Any:
-    """A string command as `harness.schema.validate_command` runs it (stripped); argv lists stay verbatim."""
+    """A hook / proof / probe string command as `harness.schema.validate_command` runs it (stripped); argv lists
+    stay verbatim. Doctor and CQS commands run raw, so they are never stripped."""
     return command.strip() if isinstance(command, str) else command
 
 
@@ -121,9 +126,9 @@ def compute_harness_command_digest(manifest: Optional[dict[str, Any]], verify_md
 
 
 def command_key(command: Any) -> str:
-    """Canonical identity of one command as it executes: a string is stripped (like `validate_command`), an argv
-    list stays verbatim, and the two never collide."""
-    return _canonical(_stripped(command))
+    """Canonical identity of one command exactly as it executes (raw string, whitespace included, or argv list; the
+    two never collide), so ``echo ok \\ `` and ``echo ok \\`` are different commands."""
+    return _canonical(command)
 
 
 def approved_command_keys(commands: Any) -> frozenset[str]:
@@ -162,8 +167,9 @@ def required_commands(*, doctor_commands: Optional[Iterable[Any]] = None,
                       ) -> Optional[list[Any]]:
     """Every command an entrypoint is about to run (hook dicts contribute their ``command``), or None when the
     caller named none (a digest-only check)."""
-    groups = (doctor_commands, [h.get("command") for h in hooks or [] if isinstance(h, dict)] if hooks is not None
-              else None, cqs_commands, [setup_command] if setup_command is not None else None, extra_commands)
+    # Hooks always run through `validate_command` (stripped), exactly like their approved form.
+    groups = (doctor_commands, [_stripped(h.get("command")) for h in hooks or [] if isinstance(h, dict)]
+              if hooks is not None else None, cqs_commands, [setup_command] if setup_command is not None else None, extra_commands)
     if all(g is None for g in groups):
         return None
     return [c for g in groups if g is not None for c in g]
@@ -406,8 +412,8 @@ def _now_iso() -> str:
 def _validate_approve_args(actor: Any, revoke: bool, ref: Any, expected_digest: Any) -> None:
     if actor not in _ACTORS:
         raise ValueError(f"actor must be one of {', '.join(_ACTORS)}; got {actor!r}")
-    if actor == "cli" and is_worker_profile():
-        raise HarnessApprovalError(OWNER_ONLY_ERROR)
+    if is_worker_profile():
+        raise HarnessOwnerOnlyError(OWNER_ONLY_ERROR)
     if revoke and (ref is not None or expected_digest is not None):
         raise ValueError("revoke clears the active approval; it takes no ref or expected_digest")
     if expected_digest is not None and not (isinstance(expected_digest, str) and _DIGEST_RE.match(expected_digest)):
@@ -428,8 +434,8 @@ def _store_approval(approval_key: str, record: Optional[dict[str, Any]]) -> Opti
 def approve_harness(repo_spec: str, *, ref: Optional[str] = None, revoke: bool = False,
                     expected_digest: Optional[str] = None, actor: str = "cli") -> dict[str, Any]:
     """Owner-only: approve the exact auto-executed `.factonio/` command set (the live checkout, or ``ref`` read via
-    `git show`) as the Repository's single active digest, or ``revoke`` it. The ``cli`` actor is refused inside the
-    factonio worker profile or a Kanban worker run; ``expected_digest`` (Dashboard) must equal the digest being
+    `git show`) as the Repository's single active digest, or ``revoke`` it. Every actor (``cli`` and the Dashboard's
+    ``human``) is refused inside the factonio worker profile or a Kanban worker run; ``expected_digest`` (Dashboard) must equal the digest being
     approved, else nothing is written (``refused``)."""
     _validate_approve_args(actor, revoke, ref, expected_digest)
     path, key, label = _resolve_target(repo_spec)
@@ -482,18 +488,23 @@ def require_harness_approved(
     verify_md_text: Optional[str] = None, doctor_commands: Optional[Iterable[Any]] = None,
     hooks: Optional[Iterable[Any]] = None, cqs_commands: Optional[Iterable[Any]] = None, setup_command: Any = None,
     extra_commands: Optional[Iterable[Any]] = None,
+    snapshot: Optional[tuple[Optional[dict[str, Any]], Optional[str]]] = None,
 ) -> dict[str, Any]:
     """Fail-closed approval verdict before any repository command runs: the live digest of ``manifest`` /
     ``verify_md_text`` (default: the checkout's `.factonio/` files) must equal the active approval of
     ``approval_key`` (default `resolve_approval_key(repo_path)`), and every command about to run must be in the
-    approved set. Nothing to run is trivially approved. Read-only."""
+    approved set. ``snapshot`` is the exact ``(manifest, verify_md_text)`` a caller already discovered: the digest
+    is then computed from it (``None`` halves included) and `.factonio/` is never re-read, so the approved plan is
+    the one that runs. Nothing to run is trivially approved. Read-only."""
     key = approval_key or resolve_approval_key(repo_path)
     required = required_commands(doctor_commands=doctor_commands, hooks=hooks, cqs_commands=cqs_commands,
                                  setup_command=setup_command, extra_commands=extra_commands)
     if required is not None and not required:
         return {"approved": True, "approval_key": key, "live_digest": None, "approved_digest": None,
                 "commands": None, "error": None}
-    if manifest is None and verify_md_text is None:
+    if snapshot is not None:
+        manifest, verify_md_text = snapshot
+    elif manifest is None and verify_md_text is None:
         manifest, verify_md_text = read_live_harness(repo_path)
     digest, _ = compute_harness_command_digest(manifest, verify_md_text)
     record = load_approval_record(key) or {}

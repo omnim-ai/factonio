@@ -597,6 +597,7 @@ def discover_harness(repo_path: str | Path) -> dict[str, Any]:
         "sections": list(sections_map),
         "missing_sections": [s for s in REQUIRED_SECTIONS if s not in sections_map] if has_md else list(REQUIRED_SECTIONS),
         "manifest": manifest,
+        "verify_md_text": files["md_text"] if has_md else None,
         "manifest_error": files["manifest_error"],
         "unreadable": files["unreadable"],
         "phases": phases,
