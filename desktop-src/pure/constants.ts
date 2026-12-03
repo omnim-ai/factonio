@@ -91,7 +91,7 @@ export const TRAIL_LIMIT = 200
 
 export const TRAIL_PHASE_ORDER = ['define', 'design', 'implement', 'verify', 'publish', 'gate', 'merge', 'intake', 'harness', 'eval', 'escape', 'watchdog']
 
-// Phase filter runs (delivery | Wave 5 | safety), separated in the bar.
+// Phase filter runs (delivery | intake & harness | safety), separated in the bar.
 const TRAIL_PHASE_GROUPS: [string[], string[], string[]] = [['define', 'design', 'implement', 'verify', 'publish', 'gate', 'merge'], ['intake', 'harness', 'eval'], ['escape', 'watchdog']]
 
 export const TRAIL_TONE: Readonly<Record<string, string>> = {
@@ -148,7 +148,7 @@ export const DH_PAGE = 60
 export const DH_MAX_LIMIT = 1000
 
 // ---------------------------------------------------------------------------
-// Part A control plane (DESIGN.md Part 2): safe Markdown report viewer, Publish PR confirmation,
+// Desktop control plane: safe Markdown report viewer, Publish PR confirmation,
 // repo harness audit drawer, design approval strip and panel / arena Re-evaluate.
 // ---------------------------------------------------------------------------
 
@@ -179,7 +179,7 @@ export const STATUS_FILTERS = ['all', 'active', 'attention', 'done']
 
 export const PHASE_FILTERS = ['all', 'define', 'design', 'implement', 'verify']
 
-// --- Wave 5: workstream modes and /arena ------------------------------------
+// --- Workstream modes and /arena ---------------------------------------------
 export const WORKSTREAM_KINDS = new Set(['feature', 'bug', 'quick', 'refactor', 'perf', 'investigate'])
 
 export const BADGED_MODES = new Set(['refactor', 'perf', 'investigate'])

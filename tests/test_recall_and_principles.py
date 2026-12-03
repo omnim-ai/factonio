@@ -1,4 +1,4 @@
-"""Clean-room tests for Wave 5 cross-workstream recall, crash-pickup guidance, and core principles."""
+"""Clean-room tests for cross-workstream recall, crash-pickup guidance, and core principles."""
 
 from __future__ import annotations
 

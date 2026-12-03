@@ -65,7 +65,7 @@ function cardRank(c: Card, wsCards: LooseCards) {
   return 3
 }
 
-// --- Sidebar IA v2: Initiative → Delivery Units (pure core) ------------------
+// --- Sidebar spine layout: Initiative → Delivery Units (pure core) ----------
 // Structural partition only: PR number, local branch, parent links and card order.
 // No title parsing anywhere (spec non-goal).
 const UNIT_PHASES: ReadonlySet<unknown> = new Set(['implement', 'verify-diff', 'verify-blackbox'])

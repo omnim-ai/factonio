@@ -596,7 +596,7 @@ class TestPatchIdAndTrunkDrift(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
-# Wave 4 hardening: approval gates, review automation, flake signal, GraphQL retry, stack gate
+# Merge Gate hardening: approval gates, review automation, flake signal, GraphQL retry, stack gate
 # ---------------------------------------------------------------------------
 
 

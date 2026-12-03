@@ -1,4 +1,4 @@
-"""Unit tests for the Layer 0 foundation modules and the extracted `verification` projections."""
+"""Unit tests for the Foundation-layer modules and the extracted `verification` projections."""
 
 from __future__ import annotations
 

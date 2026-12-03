@@ -1,4 +1,4 @@
-"""Opt-in `factonio_summary` human-readable names and plain-English attention summaries (Layer 1).
+"""Opt-in `factonio_summary` human-readable names and plain-English attention summaries (Config & Storage layer).
 
 Facade over `core` (pure: vocabulary, stable unit key, scrubbed input + digest, prompt framing, fail-closed
 parsers, read-time barrier re-check, retry policy), `store` (the `summaries.db` WAL cache / durable queue)

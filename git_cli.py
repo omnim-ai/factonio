@@ -1,4 +1,4 @@
-"""Layer 0 `git` / `gh` subprocess seam (stdlib only).
+"""Foundation-layer `git` / `gh` subprocess seam (stdlib only).
 
 Every Factonio git/gh call funnels through `run_command`, which resolves its runner at call time:
 an explicit ``runner=``, else the `use_runner` override, else ``subprocess.run``. Looking

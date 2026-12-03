@@ -1,4 +1,4 @@
-"""Opt-in `summary` model slot (`factonio_summary`) and the Layer 1 `summaries/` cache, queue and drainer."""
+"""Opt-in `summary` model slot (`factonio_summary`) and the Config & Storage layer `summaries/` cache, queue and drainer."""
 
 from __future__ import annotations
 

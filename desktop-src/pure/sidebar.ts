@@ -1,4 +1,4 @@
-// A2 Calm Signal Spine (DESIGN.md sidebar addendum): stage tones, default detail stage, Git icon
+// Sidebar Signal Spine (DESIGN.md sidebar addendum): stage tones, default detail stage, Git icon
 // kind / tone, retry chip, lane glyphs, the shared Phase 1 / 1b strip and panel-quote dedup.
 import type { Card, FramingSteps, LooseCard, PrRef, Unit, UnitFlow, UnitGate, WorkstreamPanel, WorkstreamUnits } from '../types/domain'
 import { arrayOr, fieldOf } from './barrier'
@@ -214,7 +214,7 @@ function phase1Open(part: WorkstreamUnits, wsCards: Card[]): boolean {
   return part.framing.design === 'awaiting' || part.sharedCards.some(c => statusBucket(c, wsCards) !== 'done')
 }
 
-/** The A2 spine view of a workstream partition (`partitionWorkstreamUnits`). */
+/** The Signal Spine view of a workstream partition (`partitionWorkstreamUnits`). */
 export function spinePartition(part: WorkstreamUnits, wsCards: Card[]): WorkstreamUnits {
   return { ...part, framing: { ...part.framing, defaultOpen: phase1Open(part, wsCards) }, units: part.units.map(spineUnit) }
 }

@@ -1,4 +1,4 @@
-"""Local-only Git repositories and GitHub Enterprise Server (GHES) hosts (Wave 5 Unit 3).
+"""Local-only Git repositories and GitHub Enterprise Server (GHES) hosts.
 
 Covers the pure host / repo-spec validators, `git_cli.run_gh` ``GH_HOST`` routing, local-only registration and
 its fail-closed refusal of every remote-forge operation, an offline Build -> Mechanical Verification -> AI Verification local-branch

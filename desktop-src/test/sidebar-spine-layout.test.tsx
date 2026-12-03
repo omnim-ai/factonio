@@ -1,4 +1,4 @@
-// Rendered Sidebar IA v2 (decision d_a7151adfb67f): stage detail strips hold only current-round
+// Rendered sidebar spine layout (decision d_a7151adfb67f): stage detail strips hold only current-round
 // cards, disclosure ids stay unique and injective, private-barrier strings and raw ids never
 // render, unresolved panel consensus never reads passed, a running unit keeps one calm sweep,
 // merged (post-rebase) units keep their verified checks, a pre-PR next unit stays its own unit,
@@ -627,7 +627,7 @@ describe('display vocabulary', () => {
       const h4 = get(h, n => n.type === 'h4')
       return { id: h.props['data-id'], title: normText(h4), hover: h4.props['title'], tags: findAll(h, n => typeof n.props['data-phase'] === 'string').map(t => [t.node.props['data-phase'], normText(t.node)]) }
     }
-    // Stage detail strips (the A2 spotlight): the Code and Behavior tiles' current-round cards.
+    // Stage detail strips (the Signal Spine spotlight): the Code and Behavior tiles' current-round cards.
     const detail = (stage: string) => {
       tree = selectStage(m, tree, 0, stage)
       const d = get(tree, byCls('fc-sb-detail'))

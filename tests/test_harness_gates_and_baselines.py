@@ -2909,7 +2909,7 @@ class TestFixRound10FirstHarnessFrozenBaselines(unittest.TestCase):
             _commit_all(repo, "harness + new baselines")
             self.assertTrue(check_harness(str(repo), base_ref=main_sha)["valid"])
         for meta in ({"frozen_baseline": False}, {"baseline_paths": None}):
-            with self.subTest(meta=meta), isolated_hermes_home() as home:  # no frozen hook: Wave 4 contract
+            with self.subTest(meta=meta), isolated_hermes_home() as home:  # no frozen hook: unfrozen-hook contract
                 repo, _ = self._uncommitted_harness(home, "printf regen > snapshots/home.png")
                 hj = repo / ".factonio" / "harness.json"
                 manifest = json.loads(hj.read_text(encoding="utf-8"))
@@ -3017,7 +3017,7 @@ class TestFixRound11ImmutablePreExecutionFrozenContract(unittest.TestCase):
             chk = check_harness(str(repo), run_doctor=True, run_hooks=True)
             self.assertTrue(chk["valid"], chk["errors"])
             self.assertEqual(chk["visual_baseline_changes"], [])
-        with isolated_hermes_home() as home:  # unfrozen before anything ran: the Wave 4 contract
+        with isolated_hermes_home() as home:  # unfrozen before anything ran: the unfrozen-hook contract
             repo, _ = self._uncommitted_harness(home, "python3 mutate.py unfreeze", frozen_baseline=False)
             _write(repo, "mutate.py", self._MUTATE)
             chk = check_harness(str(repo), run_hooks=True)
