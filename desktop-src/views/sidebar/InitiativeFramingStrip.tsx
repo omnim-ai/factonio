@@ -4,7 +4,7 @@ import { Icon } from '../../components/Icons'
 import { domToken } from '../../pure/barrier'
 import { plural } from '../../pure/formatters'
 import type { computeWorkstreamArenas, workstreamMode } from '../../pure/panels'
-import { isFramingRunning, phase1Strip } from '../../pure/sidebar'
+import { isFramingRunning, framingStrip } from '../../pure/sidebar'
 import type { partitionWorkstreamUnits } from '../../pure/workstreams'
 import type { Card } from '../../types/domain'
 import { ArenaStrip } from './ArenaStrip'
@@ -29,7 +29,7 @@ export interface FramingStripProps {
 }
 
 function stripSteps(p: FramingStripProps) {
-  const { items } = phase1Strip(p.part.framing, p.mode)
+  const { items } = framingStrip(p.part.framing, p.mode)
   if (!items.length) return [<span key="n" className="fc-sb-step" data-tone="wait">{plural(p.part.sharedCards.length, 'shared card', 'shared cards')}</span>]
   return items.map(i => <span key={i.key} className="fc-sb-step" data-step={i.key} data-tone={i.tone}>
     <span className="fc-sb-sdot" aria-hidden="true" />
@@ -49,11 +49,11 @@ function reportButton(p: FramingStripProps) {
     : null
 }
 
-// The collapsible 1-line shared Phase 1 / 1b strip: `Define` plus an optional `Design` (or `Report
+// The collapsible 1-line shared framing strip: `Define` plus an optional `Design` (or `Report
 // ready` for investigations), tinted amber and opened by default while Design awaits approval.
 export function InitiativeFramingStrip(p: FramingStripProps) {
   const bodyId = `fc-sb-frame-${domToken(p.ws.tenant || '__ungrouped')}`
-  const { items, attn } = phase1Strip(p.part.framing, p.mode)
+  const { items, attn } = framingStrip(p.part.framing, p.mode)
   const run = isFramingRunning(items)
   return <div className="fc-sb-frame" data-open={String(p.open)} data-attn={attn ? 'true' : undefined} data-running={run ? 'true' : undefined}>
     <button key="t" type="button" className="fc-sb-frame-toggle" data-action="toggle-frame" aria-expanded={p.open ? 'true' : 'false'} aria-controls={p.open ? bodyId : undefined} onClick={p.onToggle}>

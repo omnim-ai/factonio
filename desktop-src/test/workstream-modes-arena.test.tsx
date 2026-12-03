@@ -125,7 +125,7 @@ function readMode(sec: HostNode) {
   return mode === undefined ? null : { kind: mode.props['data-mode'], text: normText(mode), title: mode.props['title'], icon: iconOf(mode) }
 }
 
-// Investigations carry their report state on the shared Phase 1 strip (`Report ready` / `Report pending`).
+// Investigations carry their report state on the shared framing strip (`Report ready` / `Report pending`).
 function readReport(sec: HostNode) {
   const rep = find(sec, n => n.props['className'] === 'fc-sb-step' && n.props['data-step'] === 'report')?.node
   if (rep === undefined) return null
@@ -514,7 +514,7 @@ describe('sidebar workstream mode badges and the investigation report', () => {
     expect([ref.text, ref.icon]).toEqual(['refactor', 'retry'])
   })
 
-  test('investigations keep read-only in the tooltip and accessible name and show the report state on the Phase 1 strip', () => {
+  test('investigations keep read-only in the tooltip and accessible name and show the report state on the framing strip', () => {
     const inv = section(INV)
     const m = must(inv.mode)
     expect([m.text, m.icon]).toEqual(['investigate', 'eye'])

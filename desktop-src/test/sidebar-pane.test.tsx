@@ -31,7 +31,7 @@ const gpt = { model: 'gpt-5', provider: 'openai' }
 
 const CARDS: Card[] = [
   sb({ id: 't_4ab36a09', phase: 'define', status: 'done', title: '[define] Spec: hideable Factonio tab in the left sidebar', model: 'claude-opus-4-1', created_at: T(9000), started_at: T(8980), completed_at: T(8420), elapsed_seconds: 560, active_duration_seconds: 318, summary: 'Acceptance criteria written.' }),
-  sb({ id: 't_4ab36a0b', phase: 'design', status: 'done', title: '[design] Phase 1b sidebar previews', parents: ['t_4ab36a09'], created_at: T(8400), started_at: T(8390), completed_at: T(7100), elapsed_seconds: 1290, active_duration_seconds: 744 }),
+  sb({ id: 't_4ab36a0b', phase: 'design', status: 'done', title: '[design] sidebar previews', parents: ['t_4ab36a09'], created_at: T(8400), started_at: T(8390), completed_at: T(7100), elapsed_seconds: 1290, active_duration_seconds: 744 }),
   sb({ id: 't_4ab36a0d', phase: 'implement', status: 'done', title: '[implement] Tabbed sidebar pane with scope, status and phase filters', parents: ['t_4ab36a0b'], pr: PR44, created_at: T(7000), started_at: T(6990), completed_at: T(4600), elapsed_seconds: 2390, active_duration_seconds: 1505 }),
   sb({ id: 't_4ab36a10', phase: 'verify-diff', status: 'done', verdict: 'pass', title: '[verify-diff] Review PR #44 against SPEC.md', ...gpt, parents: ['t_4ab36a0d'], pr: PR44, created_at: T(4500), started_at: T(4490), completed_at: T(4010), elapsed_seconds: 480, active_duration_seconds: 402 }),
   sb({ id: 't_4ab36a11', phase: 'verify-blackbox', status: 'done', verdict: 'reject', last_outcome: 'changes_requested', title: '[verify-blackbox] Keyboard and theme acceptance run', ...gpt, parents: ['t_4ab36a0d'], pr: PR44, created_at: T(4500), started_at: T(4480), completed_at: T(3300), elapsed_seconds: 1180, active_duration_seconds: 960, summary: 'Collapsed workstream header is skipped by Tab.' }),
@@ -590,7 +590,7 @@ describe('workstreams and delivery units', () => {
       'improve-factonio-sidebar workstream, attention', 'enrich-cards-metadata workstream, active', 'statusbar-pill-counts workstream, completed',
     ])
     const [s0, s1] = [must(secs[0]), must(secs[1])]
-    // Shared Phase 1 / 1b strip: folded when done, Define plus Design (never a skipped Design).
+    // Shared framing strip: folded when done, Define plus Design (never a skipped Design).
     expect(s0.frame).toEqual({ open: 'false', attn: null, steps: ['Define:ok', 'Design:ok'] })
     expect(s1.frame).toEqual({ open: 'false', attn: null, steps: ['Define:ok'] })
     expect(secs.map(s => [s.expanded, s.row2, s.count])).toEqual([['true', false, null], ['true', false, null], ['false', true, '1/1 unit']])

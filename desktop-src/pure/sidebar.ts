@@ -1,5 +1,5 @@
 // Sidebar Signal Spine (DESIGN.md sidebar addendum): stage tones, default detail stage, Git icon
-// kind / tone, retry chip, lane glyphs, the shared Phase 1 / 1b strip and panel-quote dedup.
+// kind / tone, retry chip, lane glyphs, the shared framing strip and panel-quote dedup.
 import type { Card, FramingSteps, LooseCard, PrRef, Unit, UnitFlow, UnitGate, WorkstreamPanel, WorkstreamUnits } from '../types/domain'
 import { arrayOr, fieldOf } from './barrier'
 import { posInt } from './cards'
@@ -104,8 +104,8 @@ export function laneMarks(lanes: unknown, phase: string): LaneMark[] {
   })
 }
 
-/** One step of the collapsible shared Phase 1 / 1b strip. */
-export interface Phase1Item {
+/** One step of the collapsible shared framing strip (Define / Design). */
+export interface FramingStripItem {
   key: string
   label: string
   tone: StageTone
@@ -115,13 +115,13 @@ const STEP_TONE: Readonly<Record<string, StageTone>> = { done: 'ok', running: 'r
 
 const stepTone = (state: unknown): StageTone => own(STEP_TONE, state) ?? 'wait'
 
-function reportItem(define: unknown, reportExists: unknown): Phase1Item {
+function reportItem(define: unknown, reportExists: unknown): FramingStripItem {
   const ready = reportExists === true
   return { key: 'report', label: ready ? 'Report ready' : 'Report pending', tone: ready ? 'ok' : stepTone(define) }
 }
 
-function framingItems(define: string | null, design: string | null): Phase1Item[] {
-  const items: Phase1Item[] = []
+function framingItems(define: string | null, design: string | null): FramingStripItem[] {
+  const items: FramingStripItem[] = []
   if (define) items.push({ key: 'define', label: 'Define', tone: stepTone(define) })
   if (design && design !== 'skipped') items.push({ key: 'design', label: design === 'awaiting' ? 'Design · needs approval' : 'Design', tone: stepTone(design) })
   return items
@@ -129,7 +129,7 @@ function framingItems(define: string | null, design: string | null): Phase1Item[
 
 // Investigations show `Report ready` / `Report pending`; everything else shows `Define` plus an
 // optional `Design` (never a skipped one). `attn` tints the strip amber while Design awaits approval.
-export function phase1Strip(framing: Pick<FramingSteps, 'define' | 'design'> | null | undefined, mode: { kind?: unknown; reportExists?: unknown } | null | undefined) {
+export function framingStrip(framing: Pick<FramingSteps, 'define' | 'design'> | null | undefined, mode: { kind?: unknown; reportExists?: unknown } | null | undefined) {
   const define = framing?.define ?? null
   const design = framing?.design ?? null
   if (mode?.kind === 'investigate') return { items: [reportItem(define, mode.reportExists)], attn: false }
@@ -137,7 +137,7 @@ export function phase1Strip(framing: Pick<FramingSteps, 'define' | 'design'> | n
 }
 
 /** The framing strip runs (breathing dot + sweep) while any of its steps is running. */
-export const isFramingRunning = (items: readonly Phase1Item[]): boolean => items.some(i => i.tone === 'run')
+export const isFramingRunning = (items: readonly FramingStripItem[]): boolean => items.some(i => i.tone === 'run')
 
 /** Sidebar `All` / `Active` pill counts: workstreams in scope and those not yet completed. */
 export function workstreamFilterCounts(states: unknown) {
@@ -207,16 +207,16 @@ function spineUnit(u: Unit): Unit {
   return { ...u, tone: human ? 'warn' : u.tone, badge: human ? 'Ready to publish' : u.badge, flow: { ...u.flow, gate } }
 }
 
-// The Phase 1 strip folds once its shared cards are done, units or not; it stays open while a
+// The framing strip folds once its shared cards are done, units or not; it stays open while a
 // shared card is in flight or Design awaits approval.
-function phase1Open(part: WorkstreamUnits, wsCards: Card[]): boolean {
+function framingStripOpen(part: WorkstreamUnits, wsCards: Card[]): boolean {
   if (part.units.length) return part.framing.defaultOpen
   return part.framing.design === 'awaiting' || part.sharedCards.some(c => statusBucket(c, wsCards) !== 'done')
 }
 
 /** The Signal Spine view of a workstream partition (`partitionWorkstreamUnits`). */
 export function spinePartition(part: WorkstreamUnits, wsCards: Card[]): WorkstreamUnits {
-  return { ...part, framing: { ...part.framing, defaultOpen: phase1Open(part, wsCards) }, units: part.units.map(spineUnit) }
+  return { ...part, framing: { ...part.framing, defaultOpen: framingStripOpen(part, wsCards) }, units: part.units.map(spineUnit) }
 }
 
 // The panel footer goes flat (no vendor chips, no nested strip) only when every lane card already

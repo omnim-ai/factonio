@@ -1269,7 +1269,7 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 @keyframes fc-sb-sweep { from { transform: translateX(-100%); } to { transform: translateX(260%); } }
 .fc-sb-git { flex: none; width: 13px; height: 13px; color: var(--fc-tone, var(--ui-text-tertiary)); }
 
-/* shared Phase 1 / 1b strip */
+/* shared framing strip */
 .fc-sb-frame { position: relative; min-width: 0; margin-left: 10px; border-left: 1.5px solid var(--ui-stroke-primary, var(--ui-stroke-secondary)); border-radius: 0 6px 6px 0; }
 .fc-sb-frame[data-attn="true"] { border-left-color: var(--fc-sb-warn); background: color-mix(in srgb, var(--fc-sb-warn) 7%, transparent); }
 .fc-sb-frame-toggle { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; min-height: 24px; padding: 3px 8px; border: 0; border-radius: 0 6px 6px 0; background: transparent; color: var(--ui-text-secondary) !important; font-size: 11.5px; text-align: left; cursor: pointer; }
@@ -10340,7 +10340,7 @@ function framingItems(define, design) {
     items.push({ key: "design", label: design === "awaiting" ? "Design · needs approval" : "Design", tone: stepTone(design) });
   return items;
 }
-function phase1Strip(framing, mode) {
+function framingStrip(framing, mode) {
   const define = framing?.define ?? null;
   const design = framing?.design ?? null;
   if (mode?.kind === "investigate")
@@ -10384,13 +10384,13 @@ function spineUnit(u) {
   const human = u.state === "human";
   return { ...u, tone: human ? "warn" : u.tone, badge: human ? "Ready to publish" : u.badge, flow: { ...u.flow, gate } };
 }
-function phase1Open(part, wsCards) {
+function framingStripOpen(part, wsCards) {
   if (part.units.length)
     return part.framing.defaultOpen;
   return part.framing.design === "awaiting" || part.sharedCards.some((c) => statusBucket(c, wsCards) !== "done");
 }
 function spinePartition(part, wsCards) {
-  return { ...part, framing: { ...part.framing, defaultOpen: phase1Open(part, wsCards) }, units: part.units.map(spineUnit) };
+  return { ...part, framing: { ...part.framing, defaultOpen: framingStripOpen(part, wsCards) }, units: part.units.map(spineUnit) };
 }
 function shouldInlinePanelFooter(panel, renderedCards) {
   if (!panel || !panel.lanes.length || panel.reason || panel.missingLaneIds?.length)
@@ -13534,7 +13534,7 @@ function DeliveryUnit(p) {
 // desktop-src/views/sidebar/InitiativeFramingStrip.tsx
 import { jsx as jsx40, jsxs as jsxs38 } from "react/jsx-runtime";
 function stripSteps(p) {
-  const { items } = phase1Strip(p.part.framing, p.mode);
+  const { items } = framingStrip(p.part.framing, p.mode);
   if (!items.length)
     return [/* @__PURE__ */ jsx40("span", {
       className: "fc-sb-step",
@@ -13580,7 +13580,7 @@ function reportButton(p) {
 }
 function InitiativeFramingStrip(p) {
   const bodyId = `fc-sb-frame-${domToken(p.ws.tenant || "__ungrouped")}`;
-  const { items, attn } = phase1Strip(p.part.framing, p.mode);
+  const { items, attn } = framingStrip(p.part.framing, p.mode);
   const run = isFramingRunning(items);
   return /* @__PURE__ */ jsxs38("div", {
     className: "fc-sb-frame",
@@ -14522,7 +14522,7 @@ var sharedArenaOf = (arenas, part) => arenaOfCards(arenas, new Set(part.sharedCa
 function designAwaitingCard(part, trailRows, designOf) {
   return trailRows ? part.sharedCards.filter((c) => designOf(c) === "awaiting").sort(newestFirst)[0] || null : null;
 }
-function framingStrip(a, arenas, renderCard, designAwaiting, fo) {
+function framingStrip2(a, arenas, renderCard, designAwaiting, fo) {
   const { ctx, ws, part, mode } = a;
   return part.sharedCards.length || mode.kind === "investigate" ? /* @__PURE__ */ jsx44(InitiativeFramingStrip, {
     ws,
@@ -14597,7 +14597,7 @@ function workstreamBody(a) {
     className: "fc-sb-ws-body",
     id: a.bodyId,
     children: [
-      framingStrip(a, arenas, renderCard, designAwaiting, fo),
+      framingStrip2(a, arenas, renderCard, designAwaiting, fo),
       ...units,
       filtering ? null : /* @__PURE__ */ jsx44(TrailStrip, {
         tenant: ws.tenant || "",

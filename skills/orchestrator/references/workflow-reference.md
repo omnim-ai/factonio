@@ -159,7 +159,7 @@ Opt-in only, when the user asks for competing proposals or a wrong pick is expen
 2. Candidates write only to their own slot directory and never read siblings; Design candidates and the design judge never see `holdout/`. The judge grafts the canonical artifact from every candidate (a Design judge also emits a `preview.html` variant switcher) and logs `arena_synthesis`.
 3. Track with `factonio_evaluate_arena(arena_id=...)` (`spawn_judge=true` creates a missing judge). Continue to §2 or §3 only after `synthesized: true`.
 
-#### 2. Optional Phase 1b Design (UI Work)
+#### 2. Optional Design (UI Work)
 
 1. When Define reports `has_ui: true` (or the user asks) and `design_provider` is not `off`, call `factonio_spawn_design(repo, tenant, title=..., brief=..., parents=[define_task_id])`.
 2. Non-UI Units run in parallel; UI Units wait on Design approval. On completion, inspect `design_dir`, `artifact_url`, `preview_files`, and `screenshots`; with `approval_policy == "ask"`, show them and wait for explicit approval.

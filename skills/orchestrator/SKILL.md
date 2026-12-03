@@ -31,7 +31,7 @@ license: MIT
 
 Opt-in only. `factonio_spawn_arena(repo, tenant, request, target="define"|"design", candidate_models=[...])` **fails closed** unless candidates span >= 2 vendor families; `strict_cross_vendor=true` needs an unused-vendor judge. Candidates never read siblings; Design candidates and judge never see `holdout/`. The judge grafts the canonical artifact (`arena_synthesis`). Track with `factonio_evaluate_arena(arena_id=...)`; continue only after `synthesized: true`.
 
-### 2. Optional Phase 1b Design (UI Work)
+### 2. Optional Design (UI Work)
 
 When Define reports `has_ui: true` (or the user asks) and `design_provider` is not `off`, call `factonio_spawn_design(repo, tenant, title=..., brief=..., parents=[define_task_id])`. UI Units wait on Design; with `approval_policy == "ask"`, wait for explicit approval of its previews.
 

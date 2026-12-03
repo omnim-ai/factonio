@@ -570,7 +570,7 @@ function reportQuery(r: ReportRig) {
 const frameReportBtn = (tree: unknown): HostNode =>
   get(get(must(secOf(tree, INV)).node, byClass('fc-sb-frame')), n => n.type === 'button' && n.props['data-action'] === 'open-report', 'Open report')
 
-/** Open the report from the Phase 1 strip, then resolve its query through the real queryFn. */
+/** Open the report from the framing strip, then resolve its query through the real queryFn. */
 async function openLoadedReport(rig: CpRig, tree: unknown, r: ReportRig = { calls: [], state: null }): Promise<{ loading: unknown; tree: unknown }> {
   env.queryData['report'] = reportQuery(r)
   rig.m.rests.length = 0
@@ -583,7 +583,7 @@ async function openLoadedReport(rig: CpRig, tree: unknown, r: ReportRig = { call
 }
 
 describe('investigation report viewer', () => {
-  test('Open report lives on the Phase 1 strip and loads through a one-shot report query', async () => {
+  test('Open report lives on the framing strip and loads through a one-shot report query', async () => {
     const { rig, tree: t0 } = mountCp()
     const btn = frameReportBtn(t0)
     expect({ text: normText(btn), cls: btn.props['className'], popup: btn.props['aria-haspopup'], title: btn.props['title'] })

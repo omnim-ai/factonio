@@ -961,7 +961,7 @@ class TestArenaDocs(unittest.TestCase):
         text = (PLUGIN_ROOT / "skills" / "orchestrator" / "SKILL.md").read_text(encoding="utf-8")
         heading = "### 1b. Optional Arena (Contested Specifications or Designs)"
         self.assertLess(text.index("### 1. Intake and Clarification"), text.index(heading))
-        self.assertLess(text.index(heading), text.index("### 2. Optional Phase 1b Design (UI Work)"))
+        self.assertLess(text.index(heading), text.index("### 2. Optional Design (UI Work)"))
         section = text.split(heading, 1)[1].split("\n### ", 1)[0]
         for needle in ("factonio_spawn_arena", "factonio_evaluate_arena", "strict_cross_vendor", "arena_synthesis",
                        "holdout/"):

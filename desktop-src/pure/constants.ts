@@ -30,7 +30,7 @@ export const PAGE_TABS = ['overview', 'decisions', 'repositories']
 export const PAGE_TAB_LABELS: Readonly<Record<string, string>> = { overview: 'Overview', decisions: 'Decisions', repositories: 'Repositories' }
 
 // ---------------------------------------------------------------------------
-// Registered Repositories editor (approved Phase 1b design: design/DESIGN.md).
+// Registered Repositories editor (approved Design: design/DESIGN.md).
 // GET /repos feeds the table; PATCH /repos/{slug} saves only changed fields.
 // ---------------------------------------------------------------------------
 
@@ -82,7 +82,7 @@ export const CI_PREGATE_TITLES: Readonly<Record<string, string>> = {
 export const REPO_COLS = 7
 
 // ---------------------------------------------------------------------------
-// Decision Trail (approved Phase 1b design: design/DESIGN.md). GET /trail feeds
+// Decision Trail (approved Design: design/DESIGN.md). GET /trail feeds
 // both the /factonio TrailSection and the sidebar strips / card drawers through
 // one shared query key; filtering happens client-side.
 // ---------------------------------------------------------------------------
@@ -110,7 +110,7 @@ export const TRAIL_SB_TONE: Readonly<Record<string, string>> = { ok: 'pass', bad
 export const TRAIL_KNOWN_EVIDENCE = new Set(['pr_number', 'head_sha', 'patch_id', 'tests_passed', 'tests_failed', 'escaped_from', 'side_effect_age_s', 'worker_pid', 'card_id', 'branch', 'base_branch', 'draft'])
 
 // ---------------------------------------------------------------------------
-// Decision History (approved Phase 1b design `d_889fc8b89d65`): Attention banner from
+// Decision History (approved Design `d_889fc8b89d65`): Attention banner from
 // GET /trail/audit, signal presets, routine-tick folding, inline supersession chains, the
 // Evidence Inspector and confirmation-gated human decisions (POST /trail/decisions).
 // ---------------------------------------------------------------------------

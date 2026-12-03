@@ -1,4 +1,4 @@
-"""Phase 1b Design Card spawning."""
+"""Design Card spawning."""
 
 from __future__ import annotations
 
@@ -33,7 +33,7 @@ def spawn_design_card(
     idempotency_key: Optional[str] = None,
     allow_closed_workstream: bool = False,
 ) -> dict[str, Any]:
-    """Create a Phase 1b Design card (pure-Hermes prototyping by default, or opt-in Claude Design `/design`).
+    """Create a Design card (pure-Hermes prototyping by default, or opt-in Claude Design `/design`).
 
     A closed workstream (`workstream_closure_status`) is refused before any card or directory exists unless
     ``allow_closed_workstream=True`` (recorded as ``closed_workstream_override`` in trail.db). The guard and card

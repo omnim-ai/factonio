@@ -19,9 +19,9 @@ orchestrator/                Workstream lifecycle, Kanban DAG creation, holdout/
   common.py                  `facade()` call-time seam resolver, mode / delivery / gap contracts, Unit stamp helpers
   contracts.py               Build Card verification-contract and bug-repro discovery, validation and rendering
   guards.py                  Read-only Workstream closure projection and Unit Retry budget guards
-  start.py                   Phase 1 Workstream start: Define / Investigate / direct Build Cards, recall, start summaries
-  design.py                  Phase 1b Design Card spawning
-  build.py                   Phase 2 Build Card spawning (including stacked Units)
+  start.py                   Workstream start: Define / Investigate / direct Build Cards, recall, start summaries
+  design.py                  Design Card spawning
+  build.py                   Build Card spawning (including stacked Units)
   verify_cards.py            Verify target validation, Code Check / Behavior Check card bodies, verification mode sections
   mechanical_verify.py       Mechanical Verification (local Mechanical Checks + CI pre-gate, receipts)
   verify.py                  AI Verification Verify orchestration: standard Verify pairs and high-rigor panels
@@ -79,9 +79,9 @@ tsconfig.json                Strict TypeScript config (`strict`, `noUncheckedInd
 stryker.config.mjs           Stryker mutation config for desktop-src/pure/ (`break: 80`)
 skills/
   orchestrator/SKILL.md      Interactive coordinator workflow
-  define/SKILL.md            Phase 1 Define: Repository exploration, Specification (spec.md) + Unit DAG, Acceptance Contract, hidden holdout/ Holdouts
-  design/SKILL.md            Phase 1b Design: flow-first, Repository-grounded design (binding `DESIGN.md`, rendered desktop + narrow self-audit) via Claude Design `/design` PTY or pure-Hermes HTML/CSS previews
-  build/SKILL.md             Phase 2 Build: scoped Worktree coding, tests, PR creation, Retries
+  define/SKILL.md            Define: Repository exploration, Specification (spec.md) + Unit DAG, Acceptance Contract, hidden holdout/ Holdouts
+  design/SKILL.md            Design: flow-first, Repository-grounded design (binding `DESIGN.md`, rendered desktop + narrow self-audit) via Claude Design `/design` PTY or pure-Hermes HTML/CSS previews
+  build/SKILL.md             Build: scoped Worktree coding, tests, PR creation, Retries
   verify-code/SKILL.md       AI Verification Code Check: diff & Specification review, no re-run of Mechanical Verification checks (blind to holdout/)
   verify-behavior/SKILL.md   AI Verification Behavior Check: Exploratory Checks on the artifact & Holdouts (blind to git diff)
   verify-formal/SKILL.md     Formal Check: Quint/TLA+ models, real-trace replay & drift upkeep (blind to holdout/)

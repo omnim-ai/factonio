@@ -1,4 +1,4 @@
-"""Phase 1 Workstream start: Define / Investigate / direct Build Cards and start summaries."""
+"""Workstream start: Define / Investigate / direct Build Cards and start summaries."""
 
 from __future__ import annotations
 
