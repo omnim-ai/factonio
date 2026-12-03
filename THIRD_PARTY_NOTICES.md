@@ -96,3 +96,168 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## addyosmani/agent-skills
+
+- Source: https://github.com/addyosmani/agent-skills
+- Author: Addy Osmani
+- License: MIT
+- Used in: the bundled Define skill reference (`skills/define/references/api-and-client-design.md`), the Code Check `## API and Client Contract Audit` (`skills/verify-code/references/review-reference.md`), and the Behavior Check `## API and Client Behavioral Probes` (`skills/verify-behavior/references/harness-and-verdict-reference.md`).
+- Adapted patterns:
+  - `api-and-interface-design`: contract-first interface design, Hyrum's Law and the One-Version Rule, additive evolution, consistent error semantics, idempotency keys, and validation at the boundary.
+
+```text
+MIT License
+
+Copyright (c) 2025 Addy Osmani
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## affaan-m/ECC
+
+- Source: https://github.com/affaan-m/ECC
+- Author: Affaan Mustafa
+- License: MIT
+- Used in: the bundled Define skill reference (`skills/define/references/api-and-client-design.md`), the Code Check `## API and Client Contract Audit` (`skills/verify-code/references/review-reference.md`), and the Behavior Check `## API and Client Behavioral Probes` (`skills/verify-behavior/references/harness-and-verdict-reference.md`).
+- Adapted patterns:
+  - `api-design` and `backend-patterns`: HTTP status semantics, a consistent response envelope, cursor vs. offset pagination, and batched queries instead of N+1 reads.
+
+```text
+MIT License
+
+Copyright (c) 2026 Affaan Mustafa
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## wshobson/agents
+
+- Source: https://github.com/wshobson/agents
+- Author: Seth Hobson
+- License: MIT
+- Used in: the bundled Define skill reference (`skills/define/references/api-and-client-design.md`), the Code Check `## API and Client Contract Audit` (`skills/verify-code/references/review-reference.md`), and the Behavior Check `## API and Client Behavioral Probes` (`skills/verify-behavior/references/harness-and-verdict-reference.md`).
+- Adapted patterns:
+  - `api-design-principles` and `backend-architect`: resource-oriented endpoints, pagination metadata, idempotent methods, and backward-compatible API evolution.
+
+```text
+MIT License
+
+Copyright (c) 2024 Seth Hobson
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## vercel-labs/agent-skills
+
+- Source: https://github.com/vercel-labs/agent-skills
+- Author: Vercel
+- License: MIT
+- Used in: the bundled Define skill reference (`skills/define/references/api-and-client-design.md`), the Code Check `## API and Client Contract Audit` (`skills/verify-code/references/review-reference.md`), and the Behavior Check `## API and Client Behavioral Probes` (`skills/verify-behavior/references/harness-and-verdict-reference.md`).
+- Adapted patterns:
+  - `react-best-practices` (MIT declared in the skill frontmatter): eliminating client request waterfalls, deduplicating concurrent reads, and fetching compact data for what is rendered.
+
+```text
+MIT License
+
+Copyright (c) Vercel
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+## expo/skills
+
+- Source: https://github.com/expo/skills
+- Author: 650 Industries, Inc. (aka Expo)
+- License: MIT
+- Used in: the bundled Define skill reference (`skills/define/references/api-and-client-design.md`), the Code Check `## API and Client Contract Audit` (`skills/verify-code/references/review-reference.md`), and the Behavior Check `## API and Client Behavioral Probes` (`skills/verify-behavior/references/harness-and-verdict-reference.md`).
+- Adapted patterns:
+  - `expo-data-fetching`: loading, error, empty, and content screen states, request cancellation with `AbortController`, and keeping server cache apart from local UI state.
+
+```text
+MIT License
+
+Copyright (c) 2025-present 650 Industries, Inc. (aka Expo)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

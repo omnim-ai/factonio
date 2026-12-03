@@ -93,6 +93,9 @@ Write a concise, concrete Markdown file at the exact `spec.md` path named in the
 ### Verification Rung
 - <invariant>: <rung> via <hook/test/constraint>
 
+### API & Client Contract
+- <only when adding or modifying an HTTP/RPC/IPC API, wire payload, or client data-fetching flow: endpoints, errors, pagination, consistency, evolution, client, rollout skew>
+
 ## Verification commands
 - Build / typecheck: `<command>`
 - Unit / integration tests: `<command>`
@@ -105,6 +108,8 @@ Write a concise, concrete Markdown file at the exact `spec.md` path named in the
 ```
 
 Keep independent Units parallel (`depends on: none`).
+
+**API & Client Contract (conditional):** when the Workstream adds or modifies an HTTP/RPC/IPC API, wire payload, or client data-fetching flow, fill the `### API & Client Contract` slot using the template in [references/api-and-client-design.md](api-and-client-design.md) (`skill_view(name="factonio:define", file_path="references/api-and-client-design.md")`), add a matching observable check to `acceptance.md` for each contract rule, and author prose edge-case Holdouts for its failure modes. Omit the slot otherwise.
 
 **Target test files per Unit:** every Task DAG line names the existing test file(s) the Unit extends. Prefer the owning domain suite (the file that already tests that subsystem) and its shared fixtures over a new per-PR test file. Plan a new test file only when the Unit introduces a new subsystem with no owning suite, or when a `mode: bug` `repro/` destination requires one; say which case applies. Unnamed targets push Build toward one throwaway test file per PR, which fragments coverage and duplicates fixtures.
 
