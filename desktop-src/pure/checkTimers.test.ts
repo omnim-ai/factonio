@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import fc from 'fast-check'
-import { SLOW_CAP_S, SLOW_DEFAULT_S, checkTimer, durationOrNull, elapsedSeconds, hasLiveChecks, isSlowCheck, isoOrNull, slowThresholdS, timeoutOrNull, workstreamMechanicalVerifications } from './checkTimers'
+import { NO_LIVE_DETAIL, SLOW_CAP_S, SLOW_DEFAULT_S, checkTimer, durationOrNull, elapsedSeconds, hasLiveChecks, isSlowCheck, isoOrNull, liveDetailActive, nextLiveDetail, slowThresholdS, timeoutOrNull, workstreamMechanicalVerifications } from './checkTimers'
 
 // Deterministic: every property runs with a fixed seed.
 const FC = { seed: 1120, numRuns: 100 } as const
@@ -132,5 +132,40 @@ describe('workstreamMechanicalVerifications', () => {
   test('hasLiveChecks sees live runs on historical workstream payloads only when the canonical key is absent', () => {
     expect(hasLiveChecks({ t: { deterministic_gates: G } })).toBe(true)
     expect(hasLiveChecks({ t: { mechanical_verifications: [], deterministic_gates: G } })).toBe(false)
+  })
+})
+
+describe('expanded tenant live detail', () => {
+  test('tenants add and withdraw their contribution within one session', () => {
+    const a = nextLiveDetail(NO_LIVE_DETAIL, 's1', 'acme', true)
+    expect([a.session, [...a.tenants]]).toEqual(['s1', ['acme']])
+    expect(liveDetailActive(a, 's1')).toBe(true)
+    const b = nextLiveDetail(a, 's1', 'beta', true)
+    expect([...b.tenants].sort()).toEqual(['acme', 'beta'])
+    const c = nextLiveDetail(b, 's1', 'acme', false)
+    expect([c.session, [...c.tenants]]).toEqual(['s1', ['beta']])
+    expect(b.tenants.has('acme')).toBe(true)
+    const d = nextLiveDetail(c, 's1', 'beta', false)
+    expect(d.tenants.size).toBe(0)
+    expect(liveDetailActive(d, 's1')).toBe(false)
+  })
+  test('an unchanged contribution keeps the same state object', () => {
+    const a = nextLiveDetail(NO_LIVE_DETAIL, 's1', 'acme', true)
+    expect(nextLiveDetail(a, 's1', 'acme', true)).toBe(a)
+    expect(nextLiveDetail(a, 's1', 'other', false)).toBe(a)
+  })
+  test('another session replaces the set; a stale session cannot withdraw or count', () => {
+    const a = nextLiveDetail(nextLiveDetail(NO_LIVE_DETAIL, 's1', 'acme', true), 's1', 'beta', true)
+    expect(liveDetailActive(a, 's2')).toBe(false)
+    expect(nextLiveDetail(a, 's2', 'acme', false)).toBe(a)
+    const b = nextLiveDetail(a, 's2', 'gamma', true)
+    expect([b.session, [...b.tenants]]).toEqual(['s2', ['gamma']])
+    expect(nextLiveDetail(b, 's1', 'gamma', false)).toBe(b)
+    expect(liveDetailActive(b, 's2')).toBe(true)
+    expect(liveDetailActive(b, 's1')).toBe(false)
+  })
+  test('no session is live before any report', () => {
+    expect(liveDetailActive(NO_LIVE_DETAIL, null)).toBe(false)
+    expect(liveDetailActive(NO_LIVE_DETAIL, 's1')).toBe(false)
   })
 })

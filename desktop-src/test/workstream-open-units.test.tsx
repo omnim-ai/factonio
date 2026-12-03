@@ -214,6 +214,62 @@ describe('two-tier summary polling', () => {
     m.render()
     expect(env.queries.filter(q => q.key[1] === 'workstreams').map(q => q.interval)).toEqual([3000])
   })
+  test('an expanded live detail polls every 3s while the summary is older, until collapsed, settled or switched away', () => {
+    let gates: Rec[] = [GATES['verifying']!]
+    const detail = (o: UseQueryOptions<unknown>) => (o.queryKey[2] === 'sess_demo' && o.queryKey[3] === T ? ok({ ...DETAIL, workstreams: { [T]: { kind: 'feature', merged_prs: [], mechanical_verifications: gates } } }) : LOADING_DETAIL())
+    const intervals = () => env.queries.filter(q => q.enabled && ['workstreams', 'trail', 'tenant-cards'].includes(String(q.key[1]))).map(q => [q.key[1], q.interval])
+    const FAST = [['workstreams', 3000], ['trail', 3000], ['tenant-cards', 3000]]
+    const m = mountSummary(detail)
+    m.render()
+    let tree = m.render()
+    expect(intervals()).toEqual(FAST)
+    fire(find(sec(tree, T), byAttr('data-action', 'toggle-ws')))
+    m.render()
+    tree = m.render()
+    expect(intervals()).toEqual([['workstreams', 15000], ['trail', 15000]])
+    fire(find(sec(tree, T), byAttr('data-action', 'toggle-ws')))
+    m.render()
+    m.render()
+    expect(intervals()).toEqual(FAST)
+    gates = []
+    m.render()
+    m.render()
+    expect(intervals()).toEqual([['workstreams', 15000], ['trail', 15000], ['tenant-cards', 15000]])
+    gates = [GATES['verifying']!]
+    m.render()
+    m.render()
+    expect(intervals()).toEqual(FAST)
+    env.focused = 'sess_other'
+    m.render()
+    expect(intervals()).toEqual([['workstreams', 15000], ['trail', 15000], ['tenant-cards', 15000]])
+  })
+  test('archive stays single-flight with its confirmation when the expanded detail arrives mid-POST', async () => {
+    let loaded = false
+    const done = { cards: unitCards(1, 'done').map(x => ({ ...x, tenant: DONE_T })), workstreams: { [DONE_T]: { kind: 'feature', merged_prs: [], mechanical_verifications: [] } } }
+    const post = Promise.withResolvers<unknown>()
+    const m = mountSummary(o => (o.queryKey[3] === DONE_T && loaded ? ok(done) : LOADING_DETAIL()), {}, p => (p.endsWith('/archive') ? post.promise : {}))
+    let tree = m.render()
+    fire(find(sec(tree, DONE_T), byAttr('data-action', 'toggle-ws')))
+    tree = m.render()
+    fire(find(sec(tree, DONE_T), byAttr('data-action', 'archive-ws')))
+    tree = m.render()
+    fire(find(sec(tree, DONE_T), byAttr('data-action', 'archive-ws-confirm')))
+    await tick()
+    loaded = true
+    tree = m.render()
+    const ws = sec(tree, DONE_T)
+    expect([findAll(ws, byCls('fc-sb-unit')).length > 0, find(ws, byAttr('data-role', 'archive-ws-confirm')) !== null]).toEqual([true, true])
+    fire(find(ws, byAttr('data-action', 'archive-ws')))
+    fire(find(ws, byAttr('data-action', 'archive-ws-confirm')))
+    tree = m.render()
+    fire(find(sec(tree, DONE_T), byAttr('data-action', 'archive-ws-confirm')))
+    await tick()
+    expect(m.posts().map(r => r.path)).toEqual([`/workstreams/${DONE_T}/archive`])
+    post.resolve({ ok: true })
+    await tick()
+    tree = m.render()
+    expect([m.posts().length, find(tree, n => n.type === 'section' && n.props['data-tenant'] === DONE_T)]).toEqual([1, null])
+  })
   test('archiving a collapsed summary posts once, hides it and invalidates the summaries', async () => {
     const m = mountSummary(LOADING_DETAIL)
     let tree = m.render()

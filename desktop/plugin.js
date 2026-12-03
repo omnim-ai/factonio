@@ -1828,6 +1828,21 @@ function hasLiveChecks(workstreams) {
   }
   return false;
 }
+var NO_LIVE_DETAIL = { session: null, tenants: new Set };
+function nextLiveDetail(prev, session, tenant, live) {
+  const same = Object.is(prev.session, session);
+  if (!same && !live)
+    return prev;
+  if (same && prev.tenants.has(tenant) === live)
+    return prev;
+  const tenants = new Set(same ? prev.tenants : []);
+  if (live)
+    tenants.add(tenant);
+  else
+    tenants.delete(tenant);
+  return { session, tenants };
+}
+var liveDetailActive = (d, session) => Object.is(d.session, session) && d.tenants.size > 0;
 var NO_TIMER = new Set(["queued", "skipped"]);
 function checkTimer(t, state, nowMs, timeoutS = null) {
   if (NO_TIMER.has(state))
@@ -15053,15 +15068,24 @@ function useWorkstreamArchive({ ctx, tenant, bodyId, canArchive, count, onArchiv
   }, "archive-confirm") : null;
   return { trigger, confirm };
 }
-function Workstream({ ctx, ws: wsIn, ui }) {
-  const [modal, setModal] = useState(null);
+var wsBodyId = (key) => `fc-sb-ws-${domToken(key)}`;
+function Workstream({ ctx, ws, ui }) {
   const [archivedIds, setArchivedIds] = useState(null);
-  const key = wsIn.tenant || "__ungrouped";
-  const bodyId = `fc-sb-ws-${domToken(key)}`;
-  const canArchive = canArchiveWorkstream(wsIn);
-  const archive = useWorkstreamArchive({ ctx, tenant: wsIn.tenant, bodyId, canArchive, count: wsIn.wsCards.length, onArchived: () => setArchivedIds(new Set(wsIn.wsCards.map((c) => c.id))) });
-  if (archivedIds && wsIn.wsCards.every((c) => archivedIds.has(c.id)))
+  const canArchive = canArchiveWorkstream(ws);
+  const archive = useWorkstreamArchive({ ctx, tenant: ws.tenant, bodyId: wsBodyId(ws.tenant || "__ungrouped"), canArchive, count: ws.wsCards.length, onArchived: () => setArchivedIds(new Set(ws.wsCards.map((c) => c.id))) });
+  if (archivedIds && ws.wsCards.every((c) => archivedIds.has(c.id)))
     return null;
+  return /* @__PURE__ */ jsx45(WorkstreamSection, {
+    ctx,
+    ws,
+    ui,
+    archive
+  });
+}
+function WorkstreamSection({ ctx, ws: wsIn, ui, archive }) {
+  const [modal, setModal] = useState(null);
+  const key = wsIn.tenant || "__ungrouped";
+  const bodyId = wsBodyId(key);
   const { wsTrail, trailRows, panels, part } = workstreamParts(wsIn, ui);
   const ws = { ...wsIn, state: initiativeState(wsIn.state, part.units) };
   const { canPublish, designOf, awaitsDesign, needsHuman } = humanChecks(ws.wsCards, panels, trailRows);
@@ -15167,6 +15191,13 @@ function useTenantDetail(ctx, tenant, sessionId, open, poll) {
   const queryClient = useQueryClient();
   return { query, retry: () => retryQuery(query, queryClient, [...req.queryKey]) };
 }
+function useDetailLiveReport(setLiveDetail, sessionId, tenant, live) {
+  useEffect(() => {
+    const report = (on) => setLiveDetail((prev) => nextLiveDetail(prev, sessionId, tenant, on));
+    report(live);
+    return () => report(false);
+  }, [setLiveDetail, sessionId, tenant, live]);
+}
 function summarySection({ h, open, humanTurn, bodyId, archive, body, onToggle }) {
   const head = InitiativeHeader({ ws: h.head, open, bodyId, view: h.view, mode: h.mode, archive: archive.trigger, displayName: h.displayName, subtitle: open ? null : h.subtitle, onToggle });
   if (archive.confirm)
@@ -15177,26 +15208,29 @@ function summarySection({ h, open, humanTurn, bodyId, archive, body, onToggle })
     children: [...head, open ? body : null]
   });
 }
-function SummaryWorkstream({ ctx, summary, sessionId, ui, poll, visible }) {
+function SummaryWorkstream({ ctx, summary, sessionId, ui, poll, visible, setLiveDetail }) {
   const [archivedAt, setArchivedAt] = useState(null);
   const h = summaryCollapsedHeader(summary);
   const key = h.tenant || "__ungrouped";
-  const bodyId = `fc-sb-ws-${domToken(key)}`;
+  const bodyId = wsBodyId(key);
   const humanTurn = summary.human_turn === true;
   const open = ui.wsOpen[key] ?? wsDefaultOpen(h.head.state, humanTurn);
   const detail = useTenantDetail(ctx, h.tenant, sessionId, open, poll);
   const stamp = `${h.cardCount}:${String(summary.latest_activity_at)}`;
   const archive = useWorkstreamArchive({ ctx, tenant: h.tenant, bodyId, canArchive: h.canArchive, count: h.cardCount, onArchived: () => setArchivedAt(stamp) });
-  if (archivedAt === stamp)
+  const archived = archivedAt === stamp;
+  const data = open && !archived ? detail.query.data : undefined;
+  useDetailLiveReport(setLiveDetail, sessionId, h.tenant, data != null && hasLiveChecks(data.workstreams));
+  if (archived)
     return null;
-  const data = detail.query.data;
-  if (open && data != null) {
+  if (data != null) {
     const cardAnchorMs = cardTimerAnchorMs(visible, !!detail.query.isError, detail.query.dataUpdatedAt);
     const detailUi = { ...ui, wsOpen: { ...ui.wsOpen, [key]: true }, workstreams: data.workstreams, arenas: data.arenas, cardAnchorMs };
-    return /* @__PURE__ */ jsx45(Workstream, {
+    return /* @__PURE__ */ jsx45(WorkstreamSection, {
       ctx,
       ws: detailGroup(data, h.tenant, summary.repo, detailUi),
-      ui: detailUi
+      ui: detailUi,
+      archive
     });
   }
   const body = detail.query.isError ? detailFailed(bodyId, detail.retry) : detailPending(bodyId);
@@ -15216,6 +15250,13 @@ function useLiveClock(live) {
     return () => clearInterval(id);
   }, [live]);
   return nowMs;
+}
+function usePaneCadence(visible, sessionId) {
+  const [live, setLive] = useState(false);
+  const [liveDetail, setLiveDetail] = useState(NO_LIVE_DETAIL);
+  const fast = live || visible && liveDetailActive(liveDetail, sessionId);
+  const nowMs = useLiveClock(fast);
+  return { live, setLive, setLiveDetail, poll: cardsPoll(visible, fast), nowMs };
 }
 async function fetchSidebar(ctx, req) {
   if (!req.path || !req.fallbackPath)
@@ -15268,7 +15309,8 @@ function summaryBody(a) {
     sessionId: a.sessionId,
     ui: a.ui,
     poll: a.poll,
-    visible: a.visible
+    visible: a.visible,
+    setLiveDetail: a.setLiveDetail
   }, summaryKey(ws)));
 }
 function paneWorkstreams(a) {
@@ -15343,9 +15385,7 @@ function ThreadCardsPane({ ctx, visible = true }) {
   const [cardOpen, setCardOpen] = useState({});
   const [stageOpen, setStageOpen] = useState({});
   const [trailOpen, setTrailOpen] = useState({});
-  const [live, setLive] = useState(false);
-  const poll = cardsPoll(!!visible, live);
-  const nowMs = useLiveClock(live);
+  const { live, setLive, setLiveDetail, poll, nowMs } = usePaneCadence(!!visible, sessionId);
   const req = sidebarWorkstreamsRequest(sessionId);
   const query = useQuery({
     queryKey: [...req.queryKey],
@@ -15368,7 +15408,7 @@ function ThreadCardsPane({ ctx, visible = true }) {
   const states = workstreamStates(byTenant, data?.workstreams, trail);
   const cardAnchorMs = cardTimerAnchorMs(!!visible && req.enabled, isError, query.dataUpdatedAt);
   const ui = { status, wsOpen, setWsOpen, discOpen, setDiscOpen, cardOpen, setCardOpen, stageOpen, setStageOpen, trail, trailOpen, setTrailOpen, nowMs, cardAnchorMs };
-  const body = paneBody({ ctx, loading, scoped, byTenant, states, status, data, showAll: () => setStatus("all"), ui, summary, sessionId, poll, visible: !!visible });
+  const body = paneBody({ ctx, loading, scoped, byTenant, states, status, data, showAll: () => setStatus("all"), ui, summary, sessionId, poll, visible: !!visible, setLiveDetail });
   const banner = staleCardsBanner(isError, query.dataUpdatedAt, query.data != null);
   return /* @__PURE__ */ jsxs43("div", {
     className: "fc-sb",

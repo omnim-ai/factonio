@@ -1,11 +1,12 @@
 import type { PluginContext, UseQueryResult } from '@hermes/plugin-sdk'
-import type { ReactNode } from 'react'
+import type { Dispatch, ReactNode, SetStateAction } from 'react'
 import { focusedSessionAtom, usePersistedChoice } from '../../api/host'
 import { TRAIL_QUERY_KEY, sidebarTrail } from '../../api/queries'
 import { useEffect, useQuery, useQueryClient, useState, useValue } from '../../api/runtime'
 import { Icon } from '../../components/Icons'
 import { cardTimerAnchorMs } from '../../pure/cardTimers'
-import { hasLiveChecks } from '../../pure/checkTimers'
+import { NO_LIVE_DETAIL, hasLiveChecks, liveDetailActive } from '../../pure/checkTimers'
+import type { LiveDetail } from '../../pure/checkTimers'
 import { CARDS_POLL_MS, LIVE_CHECKS_POLL_MS, LIVE_TICK_MS, TRAIL_LIMIT } from '../../pure/constants'
 import { groupBy } from '../../pure/formatters'
 import { SIDEBAR_FILTERS, filterWorkstreamSummaries, hotAttention, isWorkstreamsSummaryPayload, shouldFallbackToCards, sidebarCards, sidebarWorkstreamsRequest, summaryFilterCounts, summaryHasLiveChecks, workstreamFilterCounts } from '../../pure/sidebar'
@@ -35,10 +36,11 @@ interface PaneBodyArgs {
   sessionId: unknown
   poll: number | false
   visible: boolean
+  setLiveDetail: Dispatch<SetStateAction<LiveDetail>>
 }
 
 // The GET /cards poll: faster while a live Mechanical Verification run is visible, off while hidden.
-const cardsPoll = (visible: boolean, live: boolean) => (visible ? (live ? LIVE_CHECKS_POLL_MS : CARDS_POLL_MS) : false)
+const cardsPoll = (visible: boolean, live: boolean): number | false => (visible ? (live ? LIVE_CHECKS_POLL_MS : CARDS_POLL_MS) : false)
 
 // The 1s Mechanical Verification clock: ticks only while `live` (a visible live run), stopping at once otherwise.
 function useLiveClock(live: boolean): number {
@@ -50,6 +52,16 @@ function useLiveClock(live: boolean): number {
     return () => clearInterval(id)
   }, [live])
   return nowMs
+}
+
+// The pane poll and live clock: fast while the pane payload or any expanded tenant's detail
+// (even ahead of an older summary) carries a visible live run.
+function usePaneCadence(visible: boolean, sessionId: unknown) {
+  const [live, setLive] = useState(false)
+  const [liveDetail, setLiveDetail] = useState<LiveDetail>(NO_LIVE_DETAIL)
+  const fast = live || (visible && liveDetailActive(liveDetail, sessionId))
+  const nowMs = useLiveClock(fast)
+  return { live, setLive, setLiveDetail, poll: cardsPoll(visible, fast), nowMs }
 }
 
 /** `GET /workstreams` summaries, or the legacy `GET /cards` dump of a pre-restart gateway. */
@@ -95,6 +107,7 @@ interface SummaryBodyArgs {
   sessionId: unknown
   poll: number | false
   visible: boolean
+  setLiveDetail: Dispatch<SetStateAction<LiveDetail>>
 }
 
 const summaryKey = (ws: WorkstreamSummary) => (typeof ws.tenant === 'string' && ws.tenant.trim()) || '__ungrouped'
@@ -107,7 +120,7 @@ function summaryBody(a: SummaryBodyArgs): ReactNode {
   if (!shown.length) {
     return <SidebarEmpty icon="filter" title="No active workstreams" text={`Every workstream in this scope is complete (${n.cards} cards).`} cta="Show all" onCta={a.showAll} />
   }
-  return shown.map((ws: WorkstreamSummary) => <SummaryWorkstream key={summaryKey(ws)} ctx={a.ctx} summary={ws} sessionId={a.sessionId} ui={a.ui} poll={a.poll} visible={a.visible} />)
+  return shown.map((ws: WorkstreamSummary) => <SummaryWorkstream key={summaryKey(ws)} ctx={a.ctx} summary={ws} sessionId={a.sessionId} ui={a.ui} poll={a.poll} visible={a.visible} setLiveDetail={a.setLiveDetail} />)
 }
 
 function paneWorkstreams(a: PaneBodyArgs): ReactNode {
@@ -164,9 +177,7 @@ export function ThreadCardsPane({ ctx, visible = true }: { ctx: PluginContext; v
   const [cardOpen, setCardOpen] = useState<OpenMap>({})
   const [stageOpen, setStageOpen] = useState<Readonly<Record<string, string>>>({})
   const [trailOpen, setTrailOpen] = useState<OpenMap>({})
-  const [live, setLive] = useState(false)
-  const poll = cardsPoll(!!visible, live)
-  const nowMs = useLiveClock(live)
+  const { live, setLive, setLiveDetail, poll, nowMs } = usePaneCadence(!!visible, sessionId)
 
   const req = sidebarWorkstreamsRequest(sessionId)
   const query = useQuery({
@@ -193,7 +204,7 @@ export function ThreadCardsPane({ ctx, visible = true }: { ctx: PluginContext; v
   // Running-card timers tick from the snapshot's arrival, only while visible, focused and healthy.
   const cardAnchorMs = cardTimerAnchorMs(!!visible && req.enabled, isError, query.dataUpdatedAt)
   const ui = { status, wsOpen, setWsOpen, discOpen, setDiscOpen, cardOpen, setCardOpen, stageOpen, setStageOpen, trail, trailOpen, setTrailOpen, nowMs, cardAnchorMs }
-  const body = paneBody({ ctx, loading, scoped, byTenant, states, status, data, showAll: () => setStatus('all'), ui, summary, sessionId, poll, visible: !!visible })
+  const body = paneBody({ ctx, loading, scoped, byTenant, states, status, data, showAll: () => setStatus('all'), ui, summary, sessionId, poll, visible: !!visible, setLiveDetail })
   const banner = staleCardsBanner(isError, query.dataUpdatedAt, query.data != null)
 
   return <div className="fc-sb" data-scope="thread" data-visible={String(!!visible)}>

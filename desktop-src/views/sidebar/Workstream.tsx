@@ -1,11 +1,13 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
-import type { ReactNode } from 'react'
+import type { Dispatch, ReactNode, SetStateAction } from 'react'
 import type { sidebarTrail } from '../../api/queries'
 import { ARCHIVE_INVALIDATE, invalidateKeys, retryQuery, useAction } from '../../api/queries'
-import { host, useQuery, useQueryClient, useRef, useState } from '../../api/runtime'
+import { host, useEffect, useQuery, useQueryClient, useRef, useState } from '../../api/runtime'
 import { Icon } from '../../components/Icons'
 import { domToken } from '../../pure/barrier'
 import { cardTimerAnchorMs } from '../../pure/cardTimers'
+import { hasLiveChecks, nextLiveDetail } from '../../pure/checkTimers'
+import type { LiveDetail } from '../../pure/checkTimers'
 import { BADGED_MODES } from '../../pure/constants'
 import { arenaOfCards, computeWorkstreamArenas, computeWorkstreamPanels, newestFirst, panelOfUnit, workstreamMode } from '../../pure/panels'
 import { publishEligibility } from '../../pure/publish'
@@ -251,15 +253,25 @@ function useWorkstreamArchive({ ctx, tenant, bodyId, canArchive, count, onArchiv
   return { trigger, confirm }
 }
 
-export function Workstream({ ctx, ws: wsIn, ui }: { ctx: PluginContext; ws: WorkstreamGroup; ui: SidebarUi }) {
-  const [modal, setModal] = useState<WsModal | null>(null)
+type WsArchive = ReturnType<typeof useWorkstreamArchive>
+
+const wsBodyId = (key: string) => `fc-sb-ws-${domToken(key)}`
+
+export function Workstream({ ctx, ws, ui }: { ctx: PluginContext; ws: WorkstreamGroup; ui: SidebarUi }) {
   const [archivedIds, setArchivedIds] = useState<Set<string> | null>(null)
-  const key = wsIn.tenant || '__ungrouped'
-  const bodyId = `fc-sb-ws-${domToken(key)}`
-  const canArchive = canArchiveWorkstream(wsIn)
-  const archive = useWorkstreamArchive({ ctx, tenant: wsIn.tenant, bodyId, canArchive, count: wsIn.wsCards.length, onArchived: () => setArchivedIds(new Set(wsIn.wsCards.map((c: Card) => c.id))) })
+  const canArchive = canArchiveWorkstream(ws)
+  const archive = useWorkstreamArchive({ ctx, tenant: ws.tenant, bodyId: wsBodyId(ws.tenant || '__ungrouped'), canArchive, count: ws.wsCards.length, onArchived: () => setArchivedIds(new Set(ws.wsCards.map((c: Card) => c.id))) })
   // Hidden as soon as the archive succeeds; a card created afterwards brings the workstream back.
-  if (archivedIds && wsIn.wsCards.every((c: Card) => archivedIds.has(c.id))) return null
+  if (archivedIds && ws.wsCards.every((c: Card) => archivedIds.has(c.id))) return null
+  return <WorkstreamSection ctx={ctx} ws={ws} ui={ui} archive={archive} />
+}
+
+// One workstream's header and body; the Archive controller is owned by the caller, so it (and its
+// single-flight guard) survives a summary workstream's switch from loading to loaded detail.
+function WorkstreamSection({ ctx, ws: wsIn, ui, archive }: { ctx: PluginContext; ws: WorkstreamGroup; ui: SidebarUi; archive: WsArchive }) {
+  const [modal, setModal] = useState<WsModal | null>(null)
+  const key = wsIn.tenant || '__ungrouped'
+  const bodyId = wsBodyId(key)
   const { wsTrail, trailRows, panels, part } = workstreamParts(wsIn, ui)
   const ws: WorkstreamGroup = { ...wsIn, state: initiativeState(wsIn.state, part.units) }
   const { canPublish, designOf, awaitsDesign, needsHuman } = humanChecks(ws.wsCards, panels, trailRows)
@@ -325,6 +337,7 @@ interface SummaryWorkstreamProps {
   ui: SidebarUi
   poll: number | false
   visible: boolean
+  setLiveDetail: Dispatch<SetStateAction<LiveDetail>>
 }
 
 function detailPending(bodyId: string) {
@@ -357,6 +370,15 @@ function useTenantDetail(ctx: PluginContext, tenant: string, sessionId: unknown,
   return { query, retry: () => retryQuery(query, queryClient, [...req.queryKey]) }
 }
 
+// Reports whether this expanded tenant's detail carries a live run; withdrawn on change, collapse and unmount.
+function useDetailLiveReport(setLiveDetail: Dispatch<SetStateAction<LiveDetail>>, sessionId: unknown, tenant: string, live: boolean) {
+  useEffect(() => {
+    const report = (on: boolean) => setLiveDetail((prev: LiveDetail) => nextLiveDetail(prev, sessionId, tenant, on))
+    report(live)
+    return () => report(false)
+  }, [setLiveDetail, sessionId, tenant, live])
+}
+
 type SummaryHeader = ReturnType<typeof summaryCollapsedHeader>
 
 /** A summary workstream's header, rendered without cards (collapsed, or expanded while its cards load). */
@@ -365,7 +387,7 @@ interface SummarySectionArgs {
   open: boolean
   humanTurn: boolean
   bodyId: string
-  archive: ReturnType<typeof useWorkstreamArchive>
+  archive: WsArchive
   body: ReactNode
   onToggle: () => void
 }
@@ -377,23 +399,25 @@ function summarySection({ h, open, humanTurn, bodyId, archive, body, onToggle }:
   return <section {...sectionProps}>{[...head, open ? body : null]}</section>
 }
 
-export function SummaryWorkstream({ ctx, summary, sessionId, ui, poll, visible }: SummaryWorkstreamProps) {
+export function SummaryWorkstream({ ctx, summary, sessionId, ui, poll, visible, setLiveDetail }: SummaryWorkstreamProps) {
   const [archivedAt, setArchivedAt] = useState<string | null>(null)
   const h = summaryCollapsedHeader(summary)
   const key = h.tenant || '__ungrouped'
-  const bodyId = `fc-sb-ws-${domToken(key)}`
+  const bodyId = wsBodyId(key)
   const humanTurn = summary.human_turn === true
   const open = ui.wsOpen[key] ?? wsDefaultOpen(h.head.state, humanTurn)
   const detail = useTenantDetail(ctx, h.tenant, sessionId, open, poll)
   const stamp = `${h.cardCount}:${String(summary.latest_activity_at)}`
   const archive = useWorkstreamArchive({ ctx, tenant: h.tenant, bodyId, canArchive: h.canArchive, count: h.cardCount, onArchived: () => setArchivedAt(stamp) })
+  const archived = archivedAt === stamp
+  const data = open && !archived ? detail.query.data : undefined
+  useDetailLiveReport(setLiveDetail, sessionId, h.tenant, data != null && hasLiveChecks(data.workstreams))
   // Hidden once archived until the summary changes (a new card brings the workstream back).
-  if (archivedAt === stamp) return null
-  const data = detail.query.data
-  if (open && data != null) {
+  if (archived) return null
+  if (data != null) {
     const cardAnchorMs = cardTimerAnchorMs(visible, !!detail.query.isError, detail.query.dataUpdatedAt)
     const detailUi: SidebarUi = { ...ui, wsOpen: { ...ui.wsOpen, [key]: true }, workstreams: data.workstreams, arenas: data.arenas, cardAnchorMs }
-    return <Workstream ctx={ctx} ws={detailGroup(data, h.tenant, summary.repo, detailUi)} ui={detailUi} />
+    return <WorkstreamSection ctx={ctx} ws={detailGroup(data, h.tenant, summary.repo, detailUi)} ui={detailUi} archive={archive} />
   }
   const body = detail.query.isError ? detailFailed(bodyId, detail.retry) : detailPending(bodyId)
   return summarySection({ h, open, humanTurn, bodyId, archive, body, onToggle: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }) })

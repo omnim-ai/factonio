@@ -67,6 +67,29 @@ export function hasLiveChecks(workstreams: unknown): boolean {
   return false
 }
 
+/** Which expanded tenants' tier-2 detail payloads carry a live run, scoped to the session they belong to. */
+export interface LiveDetail {
+  readonly session: unknown
+  readonly tenants: ReadonlySet<string>
+}
+
+export const NO_LIVE_DETAIL: LiveDetail = { session: null, tenants: new Set() }
+
+/** One tenant's live contribution update; a report for another session replaces the set, a stale
+ *  session's withdrawal is a no-op, and an unchanged contribution returns `prev` (no re-render). */
+export function nextLiveDetail(prev: LiveDetail, session: unknown, tenant: string, live: boolean): LiveDetail {
+  const same = Object.is(prev.session, session)
+  if (!same && !live) return prev
+  if (same && prev.tenants.has(tenant) === live) return prev
+  const tenants = new Set(same ? prev.tenants : [])
+  if (live) tenants.add(tenant)
+  else tenants.delete(tenant)
+  return { session, tenants }
+}
+
+/** Whether any expanded tenant of the focused session currently reports a live run. */
+export const liveDetailActive = (d: LiveDetail, session: unknown): boolean => Object.is(d.session, session) && d.tenants.size > 0
+
 /** One rendered timer: its `fmtDur` text (null = omit) and whether it wears the slow highlight. */
 export interface CheckTimerView {
   text: string | null
