@@ -1283,8 +1283,43 @@ class TestGlossaryAliasHardening(unittest.TestCase):
             {"verify_code_task_id": "c", "verify_diff_task_id": "c", "verify_behavior_task_id": "b"}, "junk"]}}]
         from unittest import mock
 
-        with mock.patch.object(ver, "query_decisions_safe", return_value=rows):
+        with mock.patch.object(ver, "query_decisions_by_name_safe", return_value=rows):
             self.assertEqual(ver.expected_panel_lane_ids("vp_1", []), ["c", "b"])
+
+    def test_spawn_verify_rows_dispatches_unwindowed_or_to_the_patched_seam(self):
+        from unittest import mock
+
+        from factonio import verification as ver
+
+        trail_db = Path("/nonexistent/trail.db")
+        with mock.patch.object(ver, "query_decisions_by_name_safe", return_value=["r"]) as by_name, \
+                mock.patch.object(ver, "query_decisions_safe") as safe:
+            self.assertEqual(ver._spawn_verify_rows("", trail_db), ["r"])
+            by_name.assert_called_once_with("spawn_verify", workstream=None, phase="verify", include_superseded=None,
+                                            db_path=trail_db)
+            ver._spawn_verify_rows("w", None, include_superseded=False)
+            by_name.assert_called_with("spawn_verify", workstream="w", phase="verify", include_superseded=False,
+                                       db_path=None)
+            safe.assert_not_called()
+        seam = mock.Mock(return_value=["s"])
+        with mock.patch.object(ver, "query_decisions", seam), \
+                mock.patch.object(ver, "query_decisions_by_name_safe") as by_name:
+            self.assertEqual(ver._spawn_verify_rows("", trail_db, include_superseded=False), ["s"])
+            seam.assert_called_once_with(workstream=None, phase="verify", limit=500, db_path=trail_db,
+                                         include_superseded=False)
+            ver._spawn_verify_rows("w", None)
+            seam.assert_called_with(workstream="w", phase="verify", limit=500, db_path=None, include_superseded=None)
+            by_name.assert_not_called()
+        mech = {"blackbox_mode": "mechanical_only", "verify_code_task_id": "d1", "branch": "b", "base_branch": "m",
+                "head_sha": SHA, "mechanical_checks_receipt": GOOD_RECEIPT}
+        with mock.patch.object(ver, "_spawn_verify_rows", return_value=[{"decision": "spawn_verify", "evidence": mech}]) as rows:
+            self.assertEqual(ver._mechanical_only_status([{"task_id": "d1", "phase": "verify-code"}], branch="b",
+                                                         base_branch="m", sha=SHA, workstream="w", trail_db=trail_db),
+                             "pass")
+            rows.assert_called_once_with("w", trail_db, include_superseded=False)
+            self.assertIsNone(ver.expected_panel_lane_ids("vp_1", [{"workstream": None}, {"workstream": "x"}],
+                                                          db_path=trail_db))
+            rows.assert_called_with("x", trail_db)
 
 
 class TestUnitRetryClosureHardening(unittest.TestCase):

@@ -421,7 +421,7 @@ class TestCanonicalEvidenceKeys(unittest.TestCase):
             {"verify_diff_task_id": "c2", "verify_blackbox_task_id": "b2"},
             {"verify_code_task_id": "c3", "verify_diff_task_id": "c3"},
         ]}}]
-        with mock.patch.object(verification, "query_decisions_safe", return_value=rows):
+        with mock.patch.object(verification, "query_decisions_by_name_safe", return_value=rows):
             self.assertEqual(verification.expected_panel_lane_ids("vp_1", []), ["c1", "b1", "c2", "b2", "c3"])
             self.assertIsNone(verification.expected_panel_lane_ids("vp_2", []))
 
@@ -436,14 +436,14 @@ class TestCanonicalEvidenceKeys(unittest.TestCase):
                                                         "verify_code_task_id": "d1", "mechanical_checks_receipt": receipt,
                                                         **target}}
         standard = [{"task_id": "d1", "phase": "verify-code"}]
-        with mock.patch.object(verification, "query_decisions_safe", return_value=[row]):
+        with mock.patch.object(verification, "query_decisions_by_name_safe", return_value=[row]):
             self.assertEqual(verification._mechanical_only_status(
                 standard, branch="f", base_branch="main", sha="a" * 40, workstream="t", trail_db=None), "pass")
             self.assertEqual(verification._mechanical_only_status(
                 [{"task_id": "zz", "phase": "verify-code"}], branch="f", base_branch="main", sha="a" * 40,
                 workstream="t", trail_db=None), "none")
         bad = {**row, "evidence": {**row["evidence"], "behavior_card_id": "b9"}}
-        with mock.patch.object(verification, "query_decisions_safe", return_value=[bad]):
+        with mock.patch.object(verification, "query_decisions_by_name_safe", return_value=[bad]):
             self.assertEqual(verification._mechanical_only_status(
                 standard, branch="f", base_branch="main", sha="a" * 40, workstream="t", trail_db=None), "failed")
 
@@ -1239,7 +1239,7 @@ class TestMechanicalVerifyHistoricalReceipts(unittest.TestCase):
                  ({"blackbox_mode": "layer_a_and_b", "layer_a_receipt": receipt}, "none"))
         for extra, want in cases:
             row = {"decision": "spawn_verify", "evidence": {"verify_code_task_id": "d1", **target, **extra}}
-            with mock.patch.object(verification, "query_decisions_safe", return_value=[row]):
+            with mock.patch.object(verification, "query_decisions_by_name_safe", return_value=[row]):
                 self.assertEqual(verification._mechanical_only_status(
                     standard, branch="f", base_branch="main", sha="a" * 40, workstream="t", trail_db=None), want, extra)
 
