@@ -11,7 +11,6 @@ from pathlib import Path
 from typing import Any, Optional
 
 from ..config import get_repo, resolve_overlap_rebase_policy
-from ..git_cli import is_git_repo
 from ..harness import check_formal_specs_at_commit
 from ..summaries import enqueue_best_effort
 from ..validators import normalize_repo, validate_default_branch, validate_pr_number
@@ -594,11 +593,9 @@ def _record_pr_gate(
         enqueue_gate_hold(repo_spec, gate, decision="pr_gate", result=result, reason=why)
 
 
-def _unverified_formal_spec_gate(cwd: Path, head: str, reason: str) -> Optional[dict[str, Any]]:
-    """A blocking gate whenever the pinned PR head cannot be checked in a git work tree (the checkout's own
-    ``HEAD`` never vouches for it: the PR head may add `formal_spec` hooks); ``None`` only outside a git work tree."""
-    if not is_git_repo(cwd):
-        return None
+def _unverified_formal_spec_gate(head: str, reason: str) -> dict[str, Any]:
+    """A blocking gate whenever the pinned PR head cannot be checked in the registered checkout (the checkout's
+    own ``HEAD`` never vouches for it: the PR head may add `formal_spec` hooks), including an unreadable one."""
     finding = f"required formal_spec hooks cannot be verified at PR head {head}: {reason}"
     return {"checked": False, "ok": False, "blocking": True, "head_sha": head, "formal_specs": [],
             "stale_formal_specs": [], "dead_cover_globs": [], "unresolved_sync_commits": [], "findings": [finding]}
@@ -610,7 +607,7 @@ def _local_formal_spec_gate(
     """Read-only `formal_spec` gate at the PR head when the local checkout resolves it, else ``None``.
 
     ``required`` (a merge pinned to a verified head) never skips silently: an unresolvable head, an unreadable
-    committed `.factonio/` file or a failed check is a blocking gate in any git work tree (`_unverified_formal_spec_gate`).
+    committed `.factonio/` file, an unreadable checkout or a failed check is a blocking gate (`_unverified_formal_spec_gate`).
     """
     if cwd is None or not head_sha:
         return None
@@ -618,11 +615,11 @@ def _local_formal_spec_gate(
     try:
         head = validate_git_ref(head, "head_sha")
         if not verify_commit(cwd, head):
-            return _unverified_formal_spec_gate(cwd, head, "the commit is not in the local checkout") if required \
+            return _unverified_formal_spec_gate(head, "the commit is not in the local checkout") if required \
                 else None
         return check_formal_specs_at_commit(cwd, head)
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
-        return _unverified_formal_spec_gate(cwd, head, str(exc)) if required else None
+        return _unverified_formal_spec_gate(head, str(exc)) if required else None
 
 
 def _head_missing_locally(cwd: Optional[Path], head_sha: Optional[str]) -> bool:

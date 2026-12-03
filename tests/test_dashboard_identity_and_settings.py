@@ -488,6 +488,7 @@ class TestMergePrRoute(unittest.TestCase):
         with isolated_hermes_home() as home:
             (home / "dev" / "sample" / ".git").mkdir(parents=True)
             add_repo("acme/sample", local_path=str(home / "dev" / "sample"), clone=False, inspect_remote=False)
+            (home / "dev" / "sample" / ".git").rmdir()  # no readable checkout: the pinned formal_spec gate is skipped
             app = FastAPI()
             app.include_router(plugin_api.router, prefix="/api/plugins/factonio")
             post = TestClient(app).post
