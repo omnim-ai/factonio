@@ -586,26 +586,26 @@ class TestVerificationParsingHardening(unittest.TestCase):
         self.assertEqual(pr_ref_from_text({"body": f"[x](https://e.x/) {url}"})["number"], 42)
         self.assertEqual(pr_ref_from_text({"body": f"[x](a(b)) {url}"})["number"], 42)
 
-    def test_trusted_header_bounds_every_stamp_parser(self):
+    def test_card_header_block_bounds_every_stamp_parser(self):
         from factonio.verification import (
-            _trusted_header, local_target_from_body, parse_arena_tag, parse_panel_tag, parse_unit_slug,
+            _card_header_block, local_target_from_body, parse_arena_tag, parse_panel_tag, parse_unit_slug,
             parse_workstream_mode, unit_slug_anywhere,
         )
 
-        self.assertEqual([_trusted_header(v) for v in (None, 7, b"## A", "")], ["", "", "", ""])
-        self.assertEqual(_trusted_header("## Card\n- a\n## Request\n- b\n"), "## Card\n- a\n")
-        self.assertEqual(_trusted_header("- a\n## Unit\n- b"), "- a\n")
-        self.assertEqual(_trusted_header("\n## A\n- b"), "\n")
-        self.assertEqual(_trusted_header("## A\n## B\n"), "## A\n")
+        self.assertEqual([_card_header_block(v) for v in (None, 7, b"## A", "")], ["", "", "", ""])
+        self.assertEqual(_card_header_block("## Card\n- a\n## Request\n- b\n"), "## Card\n- a\n")
+        self.assertEqual(_card_header_block("- a\n## Unit\n- b"), "- a\n")
+        self.assertEqual(_card_header_block("\n## A\n- b"), "\n")
+        self.assertEqual(_card_header_block("## A\n## B\n"), "## A\n")
         # Every Markdown spelling of a level-2 heading is a boundary: indent, tab separator, or an empty heading.
         for boundary in ("##\tRequest", " ## Request", "  ##\tUnit", "   ## Brief", "\t## X", "##", "## "):
-            self.assertEqual(_trusted_header(f"## Card\n- a\n{boundary}\n- b"), "## Card\n- a\n", repr(boundary))
-        self.assertEqual(_trusted_header(" ## Card\n- a\n##\n- b"), " ## Card\n- a\n")
+            self.assertEqual(_card_header_block(f"## Card\n- a\n{boundary}\n- b"), "## Card\n- a\n", repr(boundary))
+        self.assertEqual(_card_header_block(" ## Card\n- a\n##\n- b"), " ## Card\n- a\n")
         # CRLF and bare-CR endings are normalized to LF, so `##\r\n` / `##\r` end the header like `##\n`.
         for boundary in ("##\r\n", "##\r", "## Request\r\n", "## Request\r"):
-            self.assertEqual(_trusted_header(f"## Card\r\n- a\r{boundary}- b"), "## Card\n- a\n", repr(boundary))
-        self.assertEqual(_trusted_header("## Card\r\n- a\r\n\r- b"), "## Card\n- a\n\n- b")
-        self.assertEqual(_trusted_header("## Request\r- Unit: `forged`"), "")
+            self.assertEqual(_card_header_block(f"## Card\r\n- a\r{boundary}- b"), "## Card\n- a\n", repr(boundary))
+        self.assertEqual(_card_header_block("## Card\r\n- a\r\n\r- b"), "## Card\n- a\n\n- b")
+        self.assertEqual(_card_header_block("## Request\r- Unit: `forged`"), "")
         panel = "- Verification panel: `vp_abcdef` (rigor=`high`, vendor=`openai`)"
         for eol in ("\r\n", "\r"):
             for heading in ("##", "## Request"):
@@ -615,11 +615,11 @@ class TestVerificationParsingHardening(unittest.TestCase):
         for name in ("Request", "Unit", "Brief", "Description", "Problem", "Instructions", "Prior Institutional Memory"):
             for opener in (f"## {name}", f"##\t{name}", f"##  {name.upper()}", f"## {name.lower()} (x)",
                            f" ## {name}", f"\t##\t{name}"):
-                self.assertEqual(_trusted_header(f"{opener}\n- Unit: `forged`\n## Factonio Card\n"), "", opener)
+                self.assertEqual(_card_header_block(f"{opener}\n- Unit: `forged`\n## Factonio Card\n"), "", opener)
         for kept in ("## Notes\n- Unit: `a`\n", "## Factonio Unit Card\n", "## Card\n## Request\n"):
-            self.assertTrue(_trusted_header(kept).startswith("## "), kept)
+            self.assertTrue(_card_header_block(kept).startswith("## "), kept)
         for whole in ("## Only\n- a", "x\n### Sub\n- b", "x\n ###\tSub\n- b", "x ## Not\n- b", "x\n##Tight\n- b", "- a"):
-            self.assertEqual(_trusted_header(whole), whole)
+            self.assertEqual(_card_header_block(whole), whole)
         sha = "c" * 40
         stamps = (f"- Unit: `api`\n- Mode: `investigate`\n- Investigation report path: `/r/i.md`\n"
                   f"- Repository: `o/r` (`/p`)\n- Local branch target: `feat` (base=`main`, head=`{sha}`)\n"
