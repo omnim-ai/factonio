@@ -1198,7 +1198,6 @@ class TestMergePinnedFormalGate(unittest.TestCase):
               "check_trunk_drift": False, "fetch": False, "true_base": "main", "default_branch": "main",
               "pr_number": 12, "remote": "origin"}
         with mock.patch.object(pr_gate, "verify_commit", return_value=None), \
-                mock.patch.object(pr_gate, "is_git_repo", return_value=True), \
                 mock.patch.object(pr_gate, "check_formal_specs_at_commit", return_value={"formal_specs": specs}), \
                 mock.patch.object(pr_gate, "_fetch_gate_refs") as fetch:
             return pr_gate._local_gates(Path("/checkout"), merge_pinned=pinned, **kw)[2], fetch

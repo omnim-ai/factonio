@@ -40,12 +40,16 @@ def _no_worker_env() -> Iterator[None]:
                 os.environ[k] = v
 
 
-def _register(home: Path, spec: str = REPO, **kw: Any) -> dict[str, Any]:
+def _register(home: Path, spec: str = REPO, *, checkout: bool = True, **kw: Any) -> dict[str, Any]:
+    """Register ``spec`` at a stub checkout; ``checkout=False`` then drops its ``.git`` (no local checkout)."""
     from factonio.repos import add_repo
 
     local = home / "dev" / spec.split("/")[1]
     (local / ".git").mkdir(parents=True, exist_ok=True)
-    return add_repo(spec, local_path=str(local), clone=False, inspect_remote=False, **kw)
+    res = add_repo(spec, local_path=str(local), clone=False, inspect_remote=False, **kw)
+    if not checkout:
+        (local / ".git").rmdir()
+    return res
 
 
 def _pr_node(number: int = 21) -> dict[str, Any]:
@@ -302,7 +306,7 @@ class TestMergePrMethod(unittest.TestCase):
         self.addCleanup(stack.close)
         self.home = stack.enter_context(isolated_hermes_home())
         stack.enter_context(_no_worker_env())
-        _register(self.home)
+        _register(self.home, checkout=False)  # formal_spec gate: TestMergePrHardening + test_pr_gate_and_git
 
     def _merge(self, **kw: Any) -> tuple[dict[str, Any], FakeGh]:
         from factonio.repos import merge_pr
@@ -547,8 +551,8 @@ class TestMergePrHardening(unittest.TestCase):
     def test_every_repo_spelling_runs_the_pinned_formal_spec_gate(self):
         from factonio.repos import pr_gate
 
+        (self.home / "dev" / "sample" / ".git").mkdir()
         with mock.patch.object(pr_gate, "verify_commit", return_value=None), \
-                mock.patch.object(pr_gate, "is_git_repo", return_value=True), \
                 mock.patch.object(pr_gate, "check_formal_specs_at_commit", return_value={"formal_specs": ["f"]}), \
                 mock.patch.object(pr_gate, "_fetch_gate_refs") as fetch:
             for spec in (REPO, *SPELLINGS):
@@ -558,6 +562,22 @@ class TestMergePrHardening(unittest.TestCase):
                     self.assertIn("required formal_spec hooks cannot be verified", json.dumps(res))
                     self.assertFalse([c for c in gh.calls if c[:2] == ["pr", "merge"]])
         self.assertEqual(fetch.call_count, 1 + len(SPELLINGS))
+
+    def test_an_unreadable_registered_checkout_refuses_a_pinned_merge(self):
+        from factonio.repos import pr_gate
+
+        git_dir = self.home / "dev" / "sample" / ".git"
+        for make, remove in ((git_dir.mkdir, git_dir.rmdir),
+                             (lambda: git_dir.write_text("gitdir: /nonexistent\n"), git_dir.unlink)):
+            make()
+            with self.subTest(dir=git_dir.is_dir()), mock.patch.object(pr_gate, "_fetch_gate_refs"):
+                res, gh = self._merge_as(REPO)
+                self.assertEqual((res["merged"], res.get("refused")), (False, True), res)
+                self.assertTrue(res["gate"]["formal_spec_gate"]["blocking"], res)
+                self.assertFalse([c for c in gh.calls if c[:2] == ["pr", "merge"]])
+            remove()
+        res, _gh = self._merge_as(REPO)  # no checkout at all: remote-only, the gate is GitHub's
+        self.assertTrue(res["merged"], res)
 
     def test_unreadable_verification_state_fails_closed(self):
         Path(os.environ["HERMES_KANBAN_DB"]).mkdir()
@@ -664,7 +684,7 @@ class TestMergePrHardening(unittest.TestCase):
         _spawn_row(verify_code_task_id=code, verify_behavior_task_id=behavior, head_sha=head)
 
     def test_an_active_round_binds_its_verdict_to_the_live_pr_head(self):
-        from factonio.repos import publish_merge
+        from factonio.repos import pr_gate, publish_merge
 
         self._round_for(SHA.upper())
         self.assertTrue(self._merge(tenant="t-m")[0]["merged"], "verified head == live head")
@@ -674,9 +694,11 @@ class TestMergePrHardening(unittest.TestCase):
                 res, gh = self._merge(tenant="t-m", allow_patch_continuity=allow)
                 self._refused(res, gh, f"recorded for head {'b' * 40} but the live PR head is {SHA}")
                 self.assertEqual(res["check"], "verify_state")
+        (self.home / "dev" / "sample" / ".git").mkdir()  # a checkout to prove continuity in (formal gate stubbed)
         for continuous, merged in ((True, True), (False, False)):
             proof = {"ok": True, "continuous": continuous, "reason": "patch-id mismatch"}
             with self.subTest(continuous=continuous), \
+                    mock.patch.object(pr_gate, "_local_formal_spec_gate", return_value=None), \
                     mock.patch.object(publish_merge, "verify_patch_continuity", return_value=proof) as prove:
                 res, _ = self._merge(tenant="t-m", allow_patch_continuity=True)
                 self.assertEqual(res["merged"], merged, res)
@@ -704,6 +726,30 @@ class TestMergePrHardening(unittest.TestCase):
         order[fresh] = 3.0
         with newest_first:
             self.assertTrue(self._merge(tenant="t-m")[0]["merged"], "an unstamped newest pass still merges")
+
+    def test_a_legacy_head_is_read_only_from_the_run_that_supplied_the_verdict(self):
+        from factonio.repos import publish_merge
+        from tests._repo_fixtures import _complete
+
+        old_head = "b" * 40
+        code = _verify_card("code")
+        _complete(code, "reject", head_sha=old_head)
+        _complete(_verify_card("behavior"), "pass")
+        real_read = publish_merge._read_verify_cards
+
+        def rerun(meta: dict[str, Any]) -> Any:
+            def read() -> Any:
+                cards = real_read()
+                for task, runs in cards or []:
+                    if task["id"] == code:
+                        runs.append({"metadata": json.dumps(meta), "outcome": "completed"})
+                return cards
+            return mock.patch.object(publish_merge, "_read_verify_cards", side_effect=read)
+
+        with rerun({"verdict": "pass"}):  # run #2 passes without a head: run #1's old head never binds it
+            self.assertTrue(self._merge(tenant="t-m")[0]["merged"])
+        with rerun({"verdict": "pass", "head_sha": old_head}):
+            self._refused(*self._merge(tenant="t-m"), f"Verify card {code}: the verdict was recorded for head {old_head}")
 
     def test_a_pinned_merge_refuses_a_missing_pr_head_without_local_formal_hooks(self):
         from tests._repo_fixtures import _git_env, _make_origin
@@ -899,7 +945,7 @@ class TestPolicyGate(unittest.TestCase):
         stack.enter_context(_no_worker_env())
         stack.enter_context(mock.patch.object(agent_tools, "_PENDING_ESCALATIONS", {}))
         stack.enter_context(mock.patch.object(agent_tools, "_AUTHORIZED_ESCALATIONS", []))
-        _register(self.home)
+        _register(self.home, checkout=False)  # formal_spec gate: TestMergePrHardening + test_pr_gate_and_git
         self.gate = agent_tools
         self.hook = agent_tools.make_pre_tool_call_hook(None)
         self.merge_args = {"repo": REPO, "pr_number": 21, "expected_head_sha": SHA}

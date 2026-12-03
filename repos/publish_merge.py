@@ -509,17 +509,14 @@ def _verified_head_refusal(
 
 
 def _run_head_sha(runs: Sequence[Mapping[str, Any]]) -> Optional[str]:
-    """``head_sha`` of the latest run whose metadata records a full SHA."""
-    for run in reversed(runs):
-        meta = run.get("metadata")
-        try:
-            meta = json.loads(meta) if isinstance(meta, str) else meta
-        except ValueError:
-            continue
-        sha = meta.get("head_sha") if isinstance(meta, dict) else None
-        if is_full_sha(sha):
-            return str(sha)
-    return None
+    """Full ``head_sha`` of the latest run, the one ``explicit_verify_verdict`` reads (never an earlier run's)."""
+    meta = runs[-1].get("metadata") if runs else None
+    try:
+        meta = json.loads(meta) if isinstance(meta, str) else meta
+    except ValueError:
+        return None
+    sha = meta.get("head_sha") if isinstance(meta, dict) else None
+    return str(sha) if is_full_sha(sha) else None
 
 
 def _legacy_head_refusal(cards: CardRuns, bind: HeadBinding) -> Optional[str]:

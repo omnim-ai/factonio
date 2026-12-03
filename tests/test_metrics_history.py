@@ -530,7 +530,7 @@ class TestMilestoneHooks(unittest.TestCase):
         from tests._repo_fixtures import HEAD_SHA, FakeGh, _pr, auto_policy_gate
 
         with isolated_hermes_home() as home, _no_worker_env(), auto_policy_gate():
-            _register(home, "acme/sample")
+            (_register(home, "acme/sample") / ".git").rmdir()  # no readable checkout: the pinned formal_spec gate is skipped
             _seed_kanban_db(home / "kanban.db", time.time())
             tools = _tools()
             queued = FakeGh(_pr(), readback={"state": "OPEN", "mergedAt": None, "baseRefName": "main"})
@@ -920,7 +920,7 @@ class TestBestEffortLockBudget(unittest.TestCase):
         from tests._repo_fixtures import HEAD_SHA, FakeGh, _pr
 
         with isolated_hermes_home() as home, _no_worker_env():
-            _register(home, "acme/sample")
+            (_register(home, "acme/sample") / ".git").rmdir()  # no readable checkout: the pinned formal_spec gate is skipped
             _seed_kanban_db(home / "kanban.db", time.time())
             db = trail.trail_db_path()
             self.assertFalse(db.exists())
