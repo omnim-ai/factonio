@@ -146,7 +146,7 @@ After **2 failed Retries against the same gate** or **2 consecutive rejections i
 
 Call `kanban_complete` with a concise `summary` (what was skipped or not checked; reviewer-facing risks) plus `metadata`:
 
-- Published: `"phase": "implement"`, `"repo"`, `"pr_number"`, `"published_pr"`, `"head_sha"`, `"changed_files"`, `"checks_run"`.
+- Published: `"phase": "build"`, `"repo"`, `"pr_number"`, `"published_pr"`, `"head_sha"`, `"changed_files"`, `"checks_run"`.
 - Local-only: `"publish_policy": "ask"` plus `"branch"`, `"base_branch"`, `"head_sha"`, `"pr_title"`, `"pr_body"`, `"changed_files"`, `"checks_run"` (no PR fields).
 
 ## Error Handling

@@ -19,7 +19,7 @@ body:
       label: Area affected
       options:
         - Orchestrator & workstream lifecycle (factonio_start / spawn / merge)
-        - Worker skills (define / design / implement / verify-diff / verify-blackbox)
+        - Worker skills (define / design / build / verify-code / verify-behavior / verify-formal)
         - CLI & repo management (hermes factonio ...)
         - Desktop UI (/factonio dashboard, sidebar tab, settings, status pill)
         - Dashboard API & metrics (/api/plugins/factonio/*)

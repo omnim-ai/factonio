@@ -83,7 +83,7 @@ Every Behavior Check Card ends in exactly one of three Verdicts:
 
 ## Output Format
 
-Complete the Card with `kanban_complete`, a concise `summary`, and `metadata` with `phase: "verify-blackbox"`, `verdict` (one of `pass`, `reject`, or `inconclusive`), `repo`, `pr_number`, `head_sha`, `scenarios_run`, `scenarios_passed`, `mechanical_verify_receipt`, `disclosed_limits`, and `findings` (full JSON example in the reference).
+Complete the Card with `kanban_complete`, a concise `summary`, and `metadata` with `phase: "verify-behavior"`, `verdict` (one of `pass`, `reject`, or `inconclusive`), `repo`, `pr_number`, `head_sha`, `scenarios_run`, `scenarios_passed`, `mechanical_verify_receipt`, `disclosed_limits`, and `findings` (full JSON example in the reference).
 
 ## Error Handling
 
