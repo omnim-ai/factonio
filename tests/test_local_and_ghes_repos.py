@@ -761,19 +761,19 @@ class TestGhesPropagation(unittest.TestCase):
     def test_pr_gate_and_merge(self):
         from factonio.repos import inspect_pr_gate, merge_pr
 
-        sha = "a" * 40
-        pr = {"number": 4, "state": "OPEN", "headRefOid": sha, "headRefName": "feat", "baseRefName": "trunk",
-              "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "isDraft": False, "url": "u", "title": "t",
-              "reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": False}},
-              "commits": {"nodes": [{"commit": {"oid": sha, "statusCheckRollup": None}}]}}
         with isolated_hermes_home() as home:
-            _ghes_entry(home)
+            sha = _git(_ghes_entry(home), "rev-parse", "HEAD")  # a local head: the pinned gate never fetches
+            pr = {"number": 4, "state": "OPEN", "headRefOid": sha, "headRefName": "feat", "baseRefName": "trunk",
+                  "mergeable": "MERGEABLE", "mergeStateStatus": "CLEAN", "isDraft": False, "url": "u", "title": "t",
+                  "reviewThreads": {"nodes": [], "pageInfo": {"hasNextPage": False}},
+                  "commits": {"nodes": [{"commit": {"oid": sha, "statusCheckRollup": None}}]}}
             gh = _RecordingGh({
                 "graphql": {"data": {"repository": {"pullRequest": pr}}},
                 "pr view": {"state": "MERGED", "mergedAt": "now", "baseRefName": "trunk"},
             })
             with mock.patch("factonio.repos._run_gh", gh), \
-                    mock.patch("factonio.repos.publish_merge.sync_local_default_branch", return_value=(False, "skip")):
+                    mock.patch("factonio.repos.publish_merge.sync_local_default_branch", return_value=(False, "skip")), \
+                    mock.patch("factonio.repos.pr_gate._fetch_gate_refs", side_effect=AssertionError("network fetch")):
                 gate = inspect_pr_gate("acme-app", 4, check_trunk_drift=False, record_trail=False)
                 self.assertTrue(gate["ok"], gate)
                 merged = merge_pr("acme-app", 4, expected_head_sha=sha, check_trunk_drift=False, record_trail=False,

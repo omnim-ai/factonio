@@ -456,6 +456,17 @@ class TestHarnessApprovalRoutes(unittest.TestCase):
             revoked = client.post(f"{base}/approve", json={"confirmed": True, "revoke": True}).json()
             self.assertEqual((revoked["revoked"], revoked["approved_digest"]), (True, None))
             self.assertFalse(client.get(f"{base}/approval").json()["approved"])
+            before = store.read_bytes()
+            with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}):
+                for body in ({"confirmed": True, "expected_digest": live}, {"confirmed": True, "revoke": True}):
+                    with self.subTest(worker_body=body):
+                        denied = client.post(f"{base}/approve", json=body)
+                        self.assertEqual(denied.status_code, 403)
+                        self.assertIn("owner-only", denied.json()["detail"])
+                with mock.patch.object(plugin_api._config, "is_worker_profile", return_value=False):
+                    domain = client.post(f"{base}/approve", json={"confirmed": True, "expected_digest": live})
+                self.assertEqual(domain.status_code, 403)  # the domain refusal maps to 403 too
+            self.assertEqual(store.read_bytes(), before)
             missing = "/api/plugins/factonio/repos/nope/harness"
             self.assertEqual(client.get(f"{missing}/approval").status_code, 404)
             self.assertEqual(client.post(f"{missing}/approve", json={"confirmed": True, "revoke": True}).status_code,
@@ -477,6 +488,7 @@ class TestMergePrRoute(unittest.TestCase):
         with isolated_hermes_home() as home:
             (home / "dev" / "sample" / ".git").mkdir(parents=True)
             add_repo("acme/sample", local_path=str(home / "dev" / "sample"), clone=False, inspect_remote=False)
+            (home / "dev" / "sample" / ".git").rmdir()  # no readable checkout: the pinned formal_spec gate is skipped
             app = FastAPI()
             app.include_router(plugin_api.router, prefix="/api/plugins/factonio")
             post = TestClient(app).post

@@ -40,12 +40,16 @@ def _no_worker_env() -> Iterator[None]:
                 os.environ[k] = v
 
 
-def _register(home: Path, spec: str = REPO, **kw: Any) -> dict[str, Any]:
+def _register(home: Path, spec: str = REPO, *, checkout: bool = True, **kw: Any) -> dict[str, Any]:
+    """Register ``spec`` at a stub checkout; ``checkout=False`` then drops its ``.git`` (no local checkout)."""
     from factonio.repos import add_repo
 
     local = home / "dev" / spec.split("/")[1]
     (local / ".git").mkdir(parents=True, exist_ok=True)
-    return add_repo(spec, local_path=str(local), clone=False, inspect_remote=False, **kw)
+    res = add_repo(spec, local_path=str(local), clone=False, inspect_remote=False, **kw)
+    if not checkout:
+        (local / ".git").rmdir()
+    return res
 
 
 def _pr_node(number: int = 21) -> dict[str, Any]:
@@ -302,7 +306,7 @@ class TestMergePrMethod(unittest.TestCase):
         self.addCleanup(stack.close)
         self.home = stack.enter_context(isolated_hermes_home())
         stack.enter_context(_no_worker_env())
-        _register(self.home)
+        _register(self.home, checkout=False)  # formal_spec gate: TestMergePrHardening + test_pr_gate_and_git
 
     def _merge(self, **kw: Any) -> tuple[dict[str, Any], FakeGh]:
         from factonio.repos import merge_pr
@@ -547,8 +551,8 @@ class TestMergePrHardening(unittest.TestCase):
     def test_every_repo_spelling_runs_the_pinned_formal_spec_gate(self):
         from factonio.repos import pr_gate
 
+        (self.home / "dev" / "sample" / ".git").mkdir()
         with mock.patch.object(pr_gate, "verify_commit", return_value=None), \
-                mock.patch.object(pr_gate, "is_git_repo", return_value=True), \
                 mock.patch.object(pr_gate, "check_formal_specs_at_commit", return_value={"formal_specs": ["f"]}), \
                 mock.patch.object(pr_gate, "_fetch_gate_refs") as fetch:
             for spec in (REPO, *SPELLINGS):
@@ -558,6 +562,22 @@ class TestMergePrHardening(unittest.TestCase):
                     self.assertIn("required formal_spec hooks cannot be verified", json.dumps(res))
                     self.assertFalse([c for c in gh.calls if c[:2] == ["pr", "merge"]])
         self.assertEqual(fetch.call_count, 1 + len(SPELLINGS))
+
+    def test_an_unreadable_registered_checkout_refuses_a_pinned_merge(self):
+        from factonio.repos import pr_gate
+
+        git_dir = self.home / "dev" / "sample" / ".git"
+        for make, remove in ((git_dir.mkdir, git_dir.rmdir),
+                             (lambda: git_dir.write_text("gitdir: /nonexistent\n"), git_dir.unlink)):
+            make()
+            with self.subTest(dir=git_dir.is_dir()), mock.patch.object(pr_gate, "_fetch_gate_refs"):
+                res, gh = self._merge_as(REPO)
+                self.assertEqual((res["merged"], res.get("refused")), (False, True), res)
+                self.assertTrue(res["gate"]["formal_spec_gate"]["blocking"], res)
+                self.assertFalse([c for c in gh.calls if c[:2] == ["pr", "merge"]])
+            remove()
+        res, _gh = self._merge_as(REPO)  # no checkout at all: remote-only, the gate is GitHub's
+        self.assertTrue(res["merged"], res)
 
     def test_unreadable_verification_state_fails_closed(self):
         Path(os.environ["HERMES_KANBAN_DB"]).mkdir()
@@ -625,6 +645,166 @@ class TestMergePrHardening(unittest.TestCase):
         self.assertEqual(res["check"], "verify_state")
         card("code", "pass", "t_11111111", 2000000001)  # a strictly newer passing re-run decides
         self.assertTrue(self._merge(tenant="t-m")[0]["merged"])
+
+    def test_a_newer_archived_or_cancelled_legacy_check_is_never_hidden_by_an_older_pass(self):
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+        from tests._repo_fixtures import _complete
+
+        _complete(_verify_card("code"), "pass")
+        _complete(_verify_card("behavior"), "pass")
+        newer = _verify_card("code")
+        with connect_closing() as conn:
+            conn.execute("UPDATE tasks SET created_at = created_at + 10 WHERE id = ?", (newer,))
+            conn.commit()
+            self.assertTrue(kb.archive_task(conn, newer))
+        res, gh = self._merge(tenant="t-m")
+        self._refused(res, gh, f"Verify card {newer} is archived")
+        self.assertEqual(res["check"], "verify_state")
+
+    def test_a_corrupt_kanban_db_refuses_while_an_empty_board_is_no_state(self):
+        board = Path(os.environ["HERMES_KANBAN_DB"])
+        board.write_bytes(b"definitely not sqlite" * 64)
+        res, gh = self._merge(tenant="t-m")
+        self._refused(res, gh, "could not be read")
+        self.assertEqual(res["check"], "verify_state")
+        board.unlink()
+        import sqlite3
+
+        with contextlib.closing(sqlite3.connect(board)) as conn:
+            conn.execute("CREATE TABLE other (x)")
+        self.assertTrue(self._merge(tenant="t-m")[0]["merged"], "a readable board without tasks is no state")
+
+    def _round_for(self, head: str) -> None:
+        from tests._repo_fixtures import _complete
+
+        code, behavior = _verify_card("code"), _verify_card("behavior")
+        _complete(code, "pass")
+        _complete(behavior, "pass")
+        _spawn_row(verify_code_task_id=code, verify_behavior_task_id=behavior, head_sha=head)
+
+    def test_an_active_round_binds_its_verdict_to_the_live_pr_head(self):
+        from factonio.repos import pr_gate, publish_merge
+
+        self._round_for(SHA.upper())
+        self.assertTrue(self._merge(tenant="t-m")[0]["merged"], "verified head == live head")
+        self._round_for("b" * 40)
+        for allow in (False, True):  # a different patch, or no checkout able to prove continuity
+            with self.subTest(allow=allow):
+                res, gh = self._merge(tenant="t-m", allow_patch_continuity=allow)
+                self._refused(res, gh, f"recorded for head {'b' * 40} but the live PR head is {SHA}")
+                self.assertEqual(res["check"], "verify_state")
+        (self.home / "dev" / "sample" / ".git").mkdir()  # a checkout to prove continuity in (formal gate stubbed)
+        for continuous, merged in ((True, True), (False, False)):
+            proof = {"ok": True, "continuous": continuous, "reason": "patch-id mismatch"}
+            with self.subTest(continuous=continuous), \
+                    mock.patch.object(pr_gate, "_local_formal_spec_gate", return_value=None), \
+                    mock.patch.object(publish_merge, "verify_patch_continuity", return_value=proof) as prove:
+                res, _ = self._merge(tenant="t-m", allow_patch_continuity=True)
+                self.assertEqual(res["merged"], merged, res)
+                self.assertEqual(prove.call_args.args[1:], ("b" * 40, SHA))
+                self.assertEqual(prove.call_args.kwargs, {"base_ref": "origin/main"})
+
+    def test_legacy_cards_bind_a_recorded_head_and_unstamped_cards_still_pass(self):
+        from tests._repo_fixtures import _complete
+
+        code = _verify_card("code", panel=f"- Expected HEAD SHA: `{'b' * 40}`\n")
+        _complete(code, "pass")
+        _complete(_verify_card("behavior"), "pass")
+        res, gh = self._merge(tenant="t-m")
+        self._refused(res, gh, f"Verify card {code}: the verdict was recorded for head {'b' * 40}")
+        order = {code: 1.0}
+        newest_first = mock.patch("factonio.repos.publish_merge._created_at",
+                                  side_effect=lambda t: order.get(str(t.get("id")), 0.0))
+        rerun = _verify_card("code")
+        _complete(rerun, "pass", head_sha="c" * 40)  # a head recorded only in the run metadata binds too
+        order[rerun] = 2.0
+        with newest_first:
+            self._refused(*self._merge(tenant="t-m"), f"Verify card {rerun}: the verdict was recorded for head")
+        fresh = _verify_card("code")
+        _complete(fresh, "pass")
+        order[fresh] = 3.0
+        with newest_first:
+            self.assertTrue(self._merge(tenant="t-m")[0]["merged"], "an unstamped newest pass still merges")
+
+    def test_legacy_head_stamps_bind_only_from_the_card_header_and_fail_closed(self):
+        from tests._repo_fixtures import _complete
+
+        stale, order = "b" * 40, {}
+        _complete(_verify_card("behavior"), "pass")
+
+        def stamp(code_body: str) -> str:  # each stamped Code Check is the newest one
+            code = _verify_card("code", panel=code_body)
+            _complete(code, "pass")
+            order[code] = float(len(order) + 1)
+            return code
+
+        newest_last = mock.patch("factonio.repos.publish_merge._created_at",
+                                 side_effect=lambda t: order.get(str(t.get("id")), 0.0))
+        newest_last.start()
+        self.addCleanup(newest_last.stop)
+
+        for header, notes, merged in ((SHA, stale, True), (stale, SHA, False)):
+            with self.subTest(header=header[:1], notes=notes[:1]):  # free-text stamps never bind or conflict
+                code = stamp(f"- Expected HEAD SHA: `{header}`\n## Notes\n- Expected HEAD SHA: `{notes}`\n")
+                res, gh = self._merge(tenant="t-m")
+                if merged:
+                    self.assertTrue(res["merged"], res)
+                else:
+                    self._refused(res, gh, f"Verify card {code}: the verdict was recorded for head {stale}")
+        for bad in (f"`{SHA}`\n- Expected HEAD SHA: `{stale}`", "not-a-sha", "", f"`{SHA[:12]}`"):
+            with self.subTest(bad=bad):  # conflicting or malformed header stamps refuse, never pass unbound
+                code = stamp(f"- Expected HEAD SHA: {bad}\n")
+                res, gh = self._merge(tenant="t-m")
+                self._refused(res, gh, f"Verify card {code}: ambiguous or malformed Expected HEAD SHA stamp in card header")
+                self.assertEqual(res["check"], "verify_state")
+        stamp(f"- Expected HEAD SHA: `{SHA.upper()}`\n- Expected HEAD SHA: {SHA}\n")
+        self.assertTrue(self._merge(tenant="t-m")[0]["merged"], "identical header stamps bind their one SHA")
+        stamp("## Unit\n- Expected HEAD SHA: `" + stale + "`\n")  # no header and no run head: unstamped passes
+        self.assertTrue(self._merge(tenant="t-m")[0]["merged"])
+
+    def test_the_header_reader_mirrors_the_verification_card_header(self):
+        from factonio import verification
+        from factonio.repos import publish_merge
+
+        for body in ("- A\n## Notes\n- B", "## Unit\n- A", "## Panel\n- A\n  ##\n- B", "- A\r\n##\r\n- B",
+                     "- A\r## Request\r- B", "#- A\n##x\n- B", None, 7, "", "\t## brief\n- A"):
+            with self.subTest(body=body):
+                self.assertEqual(publish_merge._card_header(body), verification._card_header_block(body))
+
+    def test_a_legacy_head_is_read_only_from_the_run_that_supplied_the_verdict(self):
+        from factonio.repos import publish_merge
+        from tests._repo_fixtures import _complete
+
+        old_head = "b" * 40
+        code = _verify_card("code")
+        _complete(code, "reject", head_sha=old_head)
+        _complete(_verify_card("behavior"), "pass")
+        real_read = publish_merge._read_verify_cards
+
+        def rerun(meta: dict[str, Any]) -> Any:
+            def read() -> Any:
+                cards = real_read()
+                for task, runs in cards or []:
+                    if task["id"] == code:
+                        runs.append({"metadata": json.dumps(meta), "outcome": "completed"})
+                return cards
+            return mock.patch.object(publish_merge, "_read_verify_cards", side_effect=read)
+
+        with rerun({"verdict": "pass"}):  # run #2 passes without a head: run #1's old head never binds it
+            self.assertTrue(self._merge(tenant="t-m")[0]["merged"])
+        with rerun({"verdict": "pass", "head_sha": old_head}):
+            self._refused(*self._merge(tenant="t-m"), f"Verify card {code}: the verdict was recorded for head {old_head}")
+
+    def test_a_pinned_merge_refuses_a_missing_pr_head_without_local_formal_hooks(self):
+        from tests._repo_fixtures import _git_env, _make_origin
+
+        (self.home / "git").mkdir()
+        with _git_env():
+            _, local, _seed = _make_origin(self.home / "git")
+            _set_repo_field("acme-sample", path=str(local))  # a real checkout whose HEAD has no formal hooks
+            res, gh = self._merge(tenant="t-m")
+        self._refused(res, gh, "required formal_spec hooks cannot be verified at PR head")
 
     def test_the_active_panel_row_alone_supplies_the_roster(self):
         from factonio import trail
@@ -810,7 +990,7 @@ class TestPolicyGate(unittest.TestCase):
         stack.enter_context(_no_worker_env())
         stack.enter_context(mock.patch.object(agent_tools, "_PENDING_ESCALATIONS", {}))
         stack.enter_context(mock.patch.object(agent_tools, "_AUTHORIZED_ESCALATIONS", []))
-        _register(self.home)
+        _register(self.home, checkout=False)  # formal_spec gate: TestMergePrHardening + test_pr_gate_and_git
         self.gate = agent_tools
         self.hook = agent_tools.make_pre_tool_call_hook(None)
         self.merge_args = {"repo": REPO, "pr_number": 21, "expected_head_sha": SHA}
@@ -1002,6 +1182,62 @@ class TestPolicyGate(unittest.TestCase):
             self.assertTrue(publish(explicit)["published"])  # explicit defaults normalize to the approved call
             self.assertFalse(publish(self.publish_args)["ok"])
         self.assertEqual(fake.call_count, 1)
+
+    def test_auto_policy_still_rejects_non_boolean_flags_before_the_domain_call(self):
+        from factonio.repos import update_repo
+
+        update_repo(REPO, merge_policy="auto", publish_policy="auto")
+        # publish_pr's own strict `draft` refusal (with its refused trail row) is pinned in tests/test_publish_pr.py.
+        for name in ("delete_branch", "allow_patch_continuity", "allow_stacked_merge", "fetch"):
+            for bad in ("false", "true", 0, None):
+                with self.subTest(flag=name, bad=bad), mock.patch("factonio.agent_tools.merge_pr") as spy:
+                    res = _tool("factonio_merge_pr")({**self.merge_args, name: bad})
+                    self.assertEqual((res["ok"], spy.call_count), (False, 0), res)
+                    self.assertIn(f"{name} must be a boolean", res["error"])
+        with mock.patch("factonio.agent_tools.merge_pr", return_value={"ok": True}) as fake:
+            _tool("factonio_merge_pr")(self.merge_args)
+            _tool("factonio_merge_pr")({**self.merge_args, "delete_branch": False, "fetch": False})
+        defaults, explicit = (c.kwargs for c in fake.call_args_list)
+        self.assertEqual({k: defaults[k] for k in ("delete_branch", "allow_patch_continuity", "allow_stacked_merge", "fetch")},
+                         {"delete_branch": True, "allow_patch_continuity": False, "allow_stacked_merge": False, "fetch": False})
+        self.assertEqual((explicit["delete_branch"], explicit["fetch"]), (False, False))
+        with mock.patch("factonio.agent_tools.publish_pr", return_value={"ok": True}) as fake:
+            _tool("factonio_publish_pr")(self.publish_args)
+            _tool("factonio_publish_pr")({**self.publish_args, "draft": False})
+        self.assertEqual([c.kwargs["draft"] for c in fake.call_args_list], [False, False])
+
+    def test_approved_merge_runs_the_clearance_time_method_after_a_repo_method_change(self):
+        from factonio.repos import update_repo
+
+        update_repo(REPO, merge_method="rebase")
+        self._approve("factonio_merge_pr", self.merge_args)
+        real_consume = self.gate.consume_authorized_escalation
+
+        def consume_then_owner_edits(key: Any) -> bool:
+            ok = real_consume(key)
+            update_repo(REPO, merge_method="merge")  # the owner changes merge_method right after clearance
+            return ok
+
+        with mock.patch.object(self.gate, "consume_authorized_escalation", side_effect=consume_then_owner_edits):
+            res, gh = self._merge_tool(self.merge_args)
+        self.assertTrue(res["merged"], res)
+        self.assertEqual(gh.merge_flags(), ["--rebase"])
+
+    def test_approved_publish_runs_the_clearance_time_base_after_a_default_branch_change(self):
+        from factonio.repos import update_repo
+
+        self._approve("factonio_publish_pr", self.publish_args)  # base_branch omitted: resolved to main
+        real_consume = self.gate.consume_authorized_escalation
+
+        def consume_then_owner_edits(key: Any) -> bool:
+            ok = real_consume(key)
+            update_repo(REPO, default_branch="release")
+            return ok
+
+        with mock.patch.object(self.gate, "consume_authorized_escalation", side_effect=consume_then_owner_edits), \
+                mock.patch("factonio.agent_tools.publish_pr", return_value={"ok": True, "published": True}) as fake:
+            self.assertTrue(_tool("factonio_publish_pr")(self.publish_args)["published"])
+        self.assertEqual(fake.call_args.kwargs["base_branch"], "main")
 
     def test_e2e_hermes_denial_timeout_or_cancel_leaves_handlers_closed(self):
         for answer in ("deny", "timeout", "cancelled"):

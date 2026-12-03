@@ -159,7 +159,7 @@ def parse_json_dict(raw: Any) -> dict[str, Any]:
     return {}
 
 
-def _trusted_header(body: Any) -> str:
+def _card_header_block(body: Any) -> str:
     """The orchestrator-written card header: everything before the first ``##`` heading after the leading one.
 
     Card stamps live in this header; free text (``## Request``, ``## Unit``, ``## Brief``, ...) follows it, so
@@ -178,7 +178,7 @@ def _trusted_header(body: Any) -> str:
 
 def parse_panel_tag(body: Any) -> Optional[dict[str, Any]]:
     """Parse the ``- Verification panel: `vp_...` (rigor=..., vendor=..., model=...)`` card header stamp."""
-    text = _trusted_header(body)
+    text = _card_header_block(body)
     m = _PANEL_TAG_RE.search(text)
     if not m:
         return None
@@ -193,7 +193,7 @@ def parse_panel_tag(body: Any) -> Optional[dict[str, Any]]:
 
 def parse_arena_tag(body: Any) -> Optional[dict[str, Optional[str]]]:
     """Parse the ``- Arena: `ar_...` (role=..., target=..., [slot=...,] vendor=..., model=...)`` card header stamp."""
-    text = _trusted_header(body)
+    text = _card_header_block(body)
     m = _ARENA_TAG_RE.search(text)
     if not m:
         return None
@@ -218,7 +218,7 @@ def parse_workstream_mode(task: Mapping[str, Any], runs: Optional[list[dict[str,
     ``- Investigation report path:`` line, else the latest run's ``metadata.report_path``.
     """
     body = str(task.get("body") or "")
-    header = _trusted_header(body)
+    header = _card_header_block(body)
     kind: Optional[str] = None
     m = _MODE_LINE_RE.search(header)
     if m and m.group(1) in WORKSTREAM_KINDS:
@@ -267,10 +267,10 @@ def unit_slug_anywhere(text: Any) -> Optional[str]:
 def parse_unit_slug(body: Any) -> Optional[str]:
     """The `Unit` slug stamped in a card body's trusted header (``- Unit: `<slug>```), or ``None``.
 
-    Only `_trusted_header` is read, so a ``- Unit:`` line in free text below it never counts; the header
+    Only `_card_header_block` is read, so a ``- Unit:`` line in free text below it never counts; the header
     itself fails closed like `unit_slug_anywhere`.
     """
-    return unit_slug_anywhere(_trusted_header(body))
+    return unit_slug_anywhere(_card_header_block(body))
 
 
 def _known_vendor(vendor: Any) -> Optional[str]:
@@ -444,7 +444,7 @@ def aggregate_panel_verdicts(lanes: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def local_target_from_body(body: Any) -> Optional[dict[str, Any]]:
-    text = _trusted_header(body)
+    text = _card_header_block(body)
     m = _LOCAL_TARGET_RE.search(text)
     if not m:
         return None

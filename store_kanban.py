@@ -108,10 +108,14 @@ def chunked_in_query(
     return rows
 
 
-def table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
+def table_columns(conn: sqlite3.Connection, table: str, *, strict: bool = False) -> set[str]:
+    """Column names of ``table`` (empty when it does not exist). An unreadable or corrupt database also reads as
+    empty, unless ``strict`` propagates its `sqlite3.Error` (callers that must fail closed)."""
     try:
         return {str(r[1]) for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
     except sqlite3.Error:
+        if strict:
+            raise
         return set()
 
 

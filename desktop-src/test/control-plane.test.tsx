@@ -10,7 +10,6 @@ import {
   byAttr, deferred, env, expandDisclosures, find, findAll, fire, get, hasCls, makeStorage, mountPage, mountPane, must, normText,
   revealCard, selectStage, text, tick, walk,
 } from './harness'
-import { openExternalUrl } from '../api/host'
 import { stripHoldout } from '../pure/barrier'
 import { trailFilterPath as trailPath } from '../pure/decisions'
 import { parseInlineMarkdown, parseMarkdownBlocks, reportView, safeMarkdownHref } from '../pure/markdown'
@@ -623,6 +622,8 @@ describe('investigation report viewer', () => {
   })
 
   test('openExternalUrl opens only barrier-clean https URLs (normalized); unsafe ones reach neither the OS nor window.open', async () => {
+    // Loaded lazily: ../api/host pulls in 'react', which ./harness mocks only once it has been evaluated.
+    const { openExternalUrl } = await import('../api/host')
     const os = makeOs()
     const opens: unknown[] = []
     const g = globalThis as { window?: unknown }

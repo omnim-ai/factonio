@@ -462,7 +462,7 @@ class TestHarnessReadsNeverFollowSymlinks(unittest.TestCase):
             (tree / "sub").symlink_to(outside, target_is_directory=True)
             for rel, directory in (("sub/secret", False), ("sub/inner", True)):
                 with self.assertRaises(OSError, msg=rel):
-                    fchmod_nofollow(tree, rel, 0o777, directory=directory)
+                    fchmod_nofollow(tree, rel, 0o400, directory=directory)
             self.assertEqual(((outside / "secret").stat().st_mode & 0o777, (outside / "inner").stat().st_mode & 0o777),
                              (0o600, 0o700))
             restore_tree(tree, snap)
@@ -488,8 +488,8 @@ class TestHarnessReadsNeverFollowSymlinks(unittest.TestCase):
             fchmod_nofollow(tree, "link", 0o600, directory=False)
             fchmod_nofollow(tree, "file", 0o600, directory=True)  # type mismatch: left untouched
             self.assertEqual(((target.stat().st_mode & 0o777), (tree / "file").stat().st_mode & 0o777), (0o644, 0))
-            fchmod_nofollow(tree, "file", 0o640, directory=False)
-            self.assertEqual((tree / "file").stat().st_mode & 0o777, 0o640)
+            fchmod_nofollow(tree, "file", 0o600, directory=False)
+            self.assertEqual((tree / "file").stat().st_mode & 0o777, 0o600)
             with self.assertRaises(FileNotFoundError):
                 fchmod_nofollow(tree, "missing", 0o600, directory=False)
 
@@ -517,9 +517,9 @@ class TestHarnessReadsNeverFollowSymlinks(unittest.TestCase):
             os.chmod(real / "victim" / "x", 0o700)
             os.chmod(real / "victim", 0o500)
             (home / "top-link").symlink_to(real / "victim", target_is_directory=True)
-            fchmod_nofollow(home / "top-link", "", 0o777, directory=True)  # symlinked top: left untouched
+            fchmod_nofollow(home / "top-link", "", 0o400, directory=True)  # symlinked top: left untouched
             with self.assertRaises(OSError):
-                fchmod_nofollow(home / "top-link", "x", 0o777, directory=True)
+                fchmod_nofollow(home / "top-link", "x", 0o400, directory=True)
             self.assertEqual([(real / p).stat().st_mode & 0o777 for p in ("victim", "victim/x")], [0o500, 0o700])
             os.chmod(real / "work" / "locked", 0)
             self.assertTrue(remove_temp_dir(alias / "work"))

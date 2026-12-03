@@ -155,6 +155,9 @@ class _Base(unittest.TestCase):
 
         self.checkout = _git_repo(self.home / "dev" / "sample")
         add_repo(REPO, local_path=str(self.checkout), clone=False, inspect_remote=False)
+        # The fake PR heads are absent from this real checkout, which a pinned merge refuses; trail parity is the
+        # subject here, so the formal_spec gate (pinned in tests/test_pr_gate_and_git.py) is stubbed.
+        stack.enter_context(mock.patch("factonio.repos.pr_gate._local_formal_spec_gate", return_value=None))
 
     def assert_audit_has_no_gate_loosening(self) -> None:
         from factonio import trail

@@ -422,6 +422,7 @@ class TestAutomaticTransitions(unittest.TestCase):
 
         with isolated_hermes_home() as home, _no_worker_env():
             _register_repo(home)
+            (home / "dev" / "sample" / ".git").rmdir()  # no readable checkout: the pinned formal_spec gate is skipped
             tools = _tools()
             with mock.patch("factonio.repos._run_gh", _FakeGh(gate_blocked)):
                 out = json.loads(tools["factonio_pr_gate"]["handler"](

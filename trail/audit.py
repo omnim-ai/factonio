@@ -116,21 +116,26 @@ _ARCHIVING_RESULTS: Mapping[str, tuple[str, ...]] = {
     "archive_workstream": ("archived",),
     "close_pr": CLOSE_PR_REASONS,
 }
+# A partial-archive ``error`` / ``refused`` row resolves only the cards it lists as durably archived, never its PRs.
+_PARTIAL_ARCHIVE_RESULTS = ("error", "refused")
 
 
 def _archived_scope(decision: Any, result: Any, evidence: Any) -> tuple[frozenset[str], frozenset[int]]:
-    """Cards / PRs a successful ``archive_workstream`` / ``close_pr`` row explicitly lists in its evidence."""
-    accepted = _ARCHIVING_RESULTS.get(str(decision or "").strip(), ())
-    if str(result or "").strip().lower() not in accepted:
-        return frozenset(), frozenset()
-    if not isinstance(evidence, Mapping):
+    """Cards / PRs an ``archive_workstream`` / ``close_pr`` row explicitly lists in its evidence.
+
+    A successful row covers its listed cards and PRs; a partial-archive ``error`` / ``refused`` row only its
+    listed cards.
+    """
+    decision_s, result_l = str(decision or "").strip(), str(result or "").strip().lower()
+    partial = decision_s in _ARCHIVING_RESULTS and result_l in _PARTIAL_ARCHIVE_RESULTS
+    if not (partial or result_l in _ARCHIVING_RESULTS.get(decision_s, ())) or not isinstance(evidence, Mapping):
         return frozenset(), frozenset()
     cards, prs = evidence.get("archived_card_ids"), evidence.get("pr_numbers")
     return (
         frozenset(c for c in cards if isinstance(c, str) and c.strip()) if isinstance(cards, list) else frozenset(),
         frozenset(
             n for n in prs if isinstance(n, int) and not isinstance(n, bool) and n > 0
-        ) if isinstance(prs, list) else frozenset(),
+        ) if isinstance(prs, list) and not partial else frozenset(),
     )
 
 
@@ -231,6 +236,8 @@ def _same_target(row: dict[str, Any], evidence: Any, r: _Resolver) -> bool:
 
 def _scope_resolves(row: dict[str, Any], evidence: Any, r: _Resolver) -> bool:
     scope = _audit_scope(row)
+    if r.result in _PARTIAL_ARCHIVE_RESULTS:
+        return scope[1] is not None and scope[1] in r.archived_cards
     pr_number = _evidence_pr_number(evidence)
     return (
         scope[1] is None
@@ -355,7 +362,8 @@ def audit_trail_evidence(
       A row whose evidence names a ``pr_number`` (or ``gate.pr_number``) is also closed by a later
       resolving row in the same tenant for the same PR, whichever card logged it. A later
       ``archive_workstream`` ``archived`` row in the same tenant also closes rows whose card is listed in
-      its ``evidence.archived_card_ids`` or whose PR is listed in its ``evidence.pr_numbers``. A ``fail`` row
+      its ``evidence.archived_card_ids`` or whose PR is listed in its ``evidence.pr_numbers``; a partial-archive
+      ``archive_workstream`` / ``close_pr`` ``error`` or ``refused`` row closes only rows whose card it lists. A ``fail`` row
       is closed only by a later ``pass`` / ``merged`` / ``published`` row in the same tenant and repo for the
       exact same target (integer ``pr_number``, or ``branch`` plus matching ``base_branch``); without a
       target, only by one on the same card.
@@ -406,12 +414,15 @@ def audit_trail_evidence(
                 for r in conn.execute("SELECT supersedes_id FROM decisions WHERE supersedes_id IS NOT NULL")
             }
             marks = ", ".join("?" for _ in _RESOLVING_RESULTS)
+            archive_marks = ", ".join("?" for _ in _ARCHIVING_RESULTS)
+            partial_marks = ", ".join("?" for _ in _PARTIAL_ARCHIVE_RESULTS)
             resolvers = [
                 _resolver(r)
                 for r in conn.execute(
                     f"SELECT rowid AS _seq, * FROM decisions"
-                    f" WHERE lower(trim(result)) IN ({marks})",
-                    sorted(_RESOLVING_RESULTS),
+                    f" WHERE lower(trim(result)) IN ({marks})"
+                    f" OR (trim(decision) IN ({archive_marks}) AND lower(trim(result)) IN ({partial_marks}))",
+                    [*sorted(_RESOLVING_RESULTS), *sorted(_ARCHIVING_RESULTS), *_PARTIAL_ARCHIVE_RESULTS],
                 ).fetchall()
                 if r["id"] not in superseded
             ]
