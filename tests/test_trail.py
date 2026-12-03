@@ -1693,5 +1693,102 @@ class TestHumanDecisionsApi(unittest.TestCase):
             self.assertEqual((stored_fix["why"], stored_fix["evidence"]), ("[redacted]", {"ok": 1}))  # scrubbed at rest
 
 
+def bulk_trail_rows(db: Path, count: int, *, workstream: str = "w", phase: str = "verify", decision: str = "pr_gate") -> None:
+    """Append ``count`` newer unrelated rows in one transaction (the store must already exist)."""
+    with contextlib.closing(sqlite3.connect(str(db))) as conn:
+        conn.executemany(
+            "INSERT INTO decisions(id, ts, workstream, phase, decision, why, result) VALUES (?, ?, ?, ?, ?, 'poll', 'pending')",
+            [(f"d_noise{i:07d}", f"2999-01-01T00:00:{i % 60:02d}.{i:06d}Z", workstream, phase, decision) for i in range(count)],
+        )
+        conn.commit()
+
+
+class TestSingleSnapshotAndUnwindowedReads(unittest.TestCase):
+    """`GET /trail` pairs and governing lookups: one `trail.db` connection, one read snapshot, no recent-N window."""
+
+    def test_trail_payload_reads_one_connection_and_never_tears_under_a_concurrent_append(self):
+        from factonio import trail
+        from factonio.trail import decisions, store
+
+        with isolated_hermes_home():
+            trail.log_decision("escape", workstream="w", phase="escape", why="", evidence={})
+            trail.log_decision("note", workstream="w", phase="define", why="ok", evidence={"k": 1})
+            for kwargs in ({"signal": "attention"}, {"q": "ok"}, {}):
+                with self.subTest(**kwargs), mock.patch("factonio.trail._open_trail_ro", wraps=store.open_trail_ro) as op:
+                    payload = trail.trail_payload(limit=1000, **kwargs)
+                    self.assertEqual(op.call_count, 1)
+                    self.assertEqual(payload["summary"]["total"], len(payload["decisions"]))
+                    self.assertGreater(len(payload["decisions"]), 0)
+            for fn in (trail.query_decisions, trail.summarize_trail):
+                with mock.patch("factonio.trail._open_trail_ro", wraps=store.open_trail_ro) as op:
+                    fn(signal="attention")
+                self.assertEqual(op.call_count, 1, fn.__name__)
+
+            real = decisions._summarize_trail_on_conn
+
+            def append_then_summarize(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                trail.log_decision("note", workstream="w", phase="define", why="concurrent", evidence={"k": 2})
+                return real(*args, **kwargs)
+
+            with mock.patch.object(decisions, "_summarize_trail_on_conn", side_effect=append_then_summarize):
+                payload = trail.trail_payload(limit=1000)
+            self.assertEqual(payload["summary"]["total"], len(payload["decisions"]))
+            self.assertEqual(len(trail.query_decisions(limit=1000)), len(payload["decisions"]) + 1)
+
+    def test_read_trail_snapshot_is_reentrant_and_always_rolls_back(self):
+        from factonio.trail import store
+
+        with store.read_trail_snapshot(None):
+            pass
+        with contextlib.closing(sqlite3.connect(":memory:")) as conn:
+            with self.assertRaises(RuntimeError), store.read_trail_snapshot(conn):
+                self.assertTrue(conn.in_transaction)
+                with store.read_trail_snapshot(conn):
+                    pass
+                self.assertTrue(conn.in_transaction, "a nested snapshot joins the outer one")
+                raise RuntimeError("boom")
+            self.assertFalse(conn.in_transaction)
+
+    def test_query_decisions_by_name_is_unwindowed_and_fails_closed(self):
+        from factonio import trail
+        from factonio.trail import store
+
+        with isolated_hermes_home():
+            db = trail.trail_db_path()
+            self.assertEqual(trail.query_decisions_by_name("spawn_verify"), [])
+            self.assertFalse(db.exists(), "a missing trail.db is never created")
+            spawn = trail.log_decision("spawn_verify", workstream="w", phase="verify", evidence={"pr_number": 7})
+            trail.log_decision("spawn_verify", workstream="other", phase="verify", evidence={"pr_number": 8})
+            bulk_trail_rows(db, 600)
+            windowed = trail.query_decisions(workstream="w", phase="verify", limit=500)
+            self.assertNotIn(spawn["id"], [r["id"] for r in windowed])
+            with mock.patch("factonio.trail._open_trail_ro", wraps=store.open_trail_ro) as op:
+                rows = trail.query_decisions_by_name("spawn_verify", workstream="w", phase="verify",
+                                                     include_superseded=False)
+            self.assertEqual(op.call_count, 1)
+            self.assertEqual([(r["id"], r["is_superseded"]) for r in rows], [(spawn["id"], False)])
+            self.assertEqual(len(trail.query_decisions_by_name("spawn_verify")), 2)
+            self.assertEqual(trail.query_decisions_by_name("spawn_verify", workstream="w", since="2999-12-31T00:00:00Z"), [])
+            self.assertEqual(trail.query_decisions_by_name("spawn_verify", workstream="w", phase="design"), [])
+            fix = trail.log_decision("note", workstream="w", phase="verify", why="redo", supersedes_id=spawn["id"])
+            self.assertEqual(trail.query_decisions_by_name("spawn_verify", workstream="w", include_superseded=False), [])
+            rows = trail.query_decisions_by_name("spawn_verify", workstream="w")
+            self.assertEqual([(r["is_superseded"], r["superseded_by"]) for r in rows], [(True, [fix["id"]])])
+            for bad in ({"decision": ""}, {"decision": "  "}, {"decision": 3}, {"include_superseded": "yes"}):
+                args = {"decision": "spawn_verify", **bad}
+                with self.subTest(**args):
+                    with self.assertRaises(ValueError):
+                        trail.query_decisions_by_name(args.pop("decision"), **args)
+            self.assertIsNone(trail.query_decisions_by_name_safe(""))
+            self.assertEqual(len(trail.query_decisions_by_name_safe("spawn_verify", workstream="w") or []), 1)
+            self.assertNotIn("query_decisions_by_name_safe", trail.__all__)
+            for leftover in (db, db.with_name(db.name + "-wal"), db.with_name(db.name + "-shm")):
+                leftover.unlink(missing_ok=True)
+            db.write_bytes(b"not a sqlite database" * 100)
+            self.assertIsNone(trail.query_decisions_by_name_safe("spawn_verify"))
+            with self.assertRaises(sqlite3.DatabaseError):
+                trail.query_decisions_by_name("spawn_verify")
+
+
 if __name__ == "__main__":
     unittest.main()

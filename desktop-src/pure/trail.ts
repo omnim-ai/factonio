@@ -3,6 +3,7 @@ import { GH_SLUG, barrierStr, canonicalField, canonicalWorkstreamRow, fieldOf, i
 import { isCheckStatus, isCiPreGate, isMechanicalOnlyMode, isMechanicalVerifyDecision, statusOf } from './checks'
 import { ATTENTION_IMPORTANCE_RESULTS, ATTENTION_RESULTS, AUDIT_KINDS, AUDIT_KIND_LABEL, AUDIT_SEVERITY, EVIDENCE_MAX_BYTES, HUMAN_DECISION_PHASES, ROUTINE_DECISIONS, ROUTINE_KEEP_RESULTS, WORKSTREAM_SLUG_RE, TRAIL_KNOWN_EVIDENCE, TRAIL_LIMIT, TRAIL_TONE } from './constants'
 import { dayKeyOfMs, fmtIdle, fmtTrailClock, low, normalizeWirePhase, phaseDisplayLabel, trailMs, utf8Bytes, wsName } from './formatters'
+import { describeSaveError } from './repos'
 
 type Decision = TrailDecision | null | undefined
 
@@ -29,7 +30,8 @@ export function humanDecision(code: unknown): string {
   return (s.charAt(0).toUpperCase() + s.slice(1)).replace(/\b(pr|Pr)\b/g, 'PR')
 }
 
-const isDecisionRow = (d: unknown): d is TrailDecision => !!d && typeof d === 'object' && !!fieldOf(d, 'id')
+// A row needs a non-empty string id: anything else could not key, link or render as an identifier.
+const isDecisionRow = (d: unknown): d is TrailDecision => !!d && typeof d === 'object' && typeof fieldOf(d, 'id') === 'string' && fieldOf(d, 'id') !== ''
 
 /** A `/trail` row read across eras: canonical `workstream` when present (even null: fail closed), else historical `tenant`. */
 export const canonicalDecision = (d: TrailDecision): TrailDecision => canonicalWorkstreamRow(d)
@@ -605,7 +607,7 @@ export function validateDecisionDraft(f: LooseDecisionDraft | null | undefined):
 const OPTIONAL_BODY_FIELDS = ['result', 'repo', 'workstream', 'card_id'] as const
 
 // POST /trail/decisions body. `actor` is never sent: the server always records `human`.
-export function humanDecisionBody(f: LooseDecisionDraft | null | undefined, target: Decision): HumanDecisionBody {
+export function humanDecisionBody(f: LooseDecisionDraft | null | undefined, target: Decision, idempotencyKey?: string | null): HumanDecisionBody {
   const v: LooseDecisionDraft = f || {}
   const body: HumanDecisionBody = { decision: String(v.decision).trim(), phase: v.phase, why: String(v.why).trim(), confirmed: true }
   for (const k of OPTIONAL_BODY_FIELDS) {
@@ -615,7 +617,31 @@ export function humanDecisionBody(f: LooseDecisionDraft | null | undefined, targ
   if (target?.id) body.supersedes_id = String(target.id)
   const ev = String(v.evidence ?? '').trim()
   if (ev) body.evidence = JSON.parse(ev)
+  if (idempotencyKey) body.idempotency_key = idempotencyKey
   return body
+}
+
+// A pre-idempotency backend's unknown-field refusal naming `idempotency_key` (not the `Allowed fields:` tail).
+const UNKNOWN_IDEMPOTENCY_KEY_RE = /^Unknown field\(s\):[^.]*\bidempotency_key\b/i
+
+/** True only for the HTTP 422 an older backend answers when it does not know `idempotency_key`. */
+export function isUnknownIdempotencyKeyError(err: unknown): boolean {
+  const e = describeSaveError(err)
+  return e.status === 422 && UNKNOWN_IDEMPOTENCY_KEY_RE.test(e.detail)
+}
+
+// `GET /trail/{id}`'s own missing-row answer: "Decision 'd_…' not found."
+const DECISION_NOT_FOUND_RE = /^Decision\b.*\bnot found\.?$/i
+
+/**
+ * How a failed `GET /trail/{id}` reads: `fallback` (an older host without the route: 405 or a generic 404),
+ * `not_found` (the row is genuinely missing) or `error` (5xx, other 4xx, network) that must surface.
+ */
+export function classifyDecisionLookupError(err: unknown): 'fallback' | 'not_found' | 'error' {
+  const e = describeSaveError(err)
+  if (e.status === 405) return 'fallback'
+  if (e.status !== 404) return 'error'
+  return DECISION_NOT_FOUND_RE.test(e.detail) ? 'not_found' : 'fallback'
 }
 
 export function decisionDraftFor(target: Decision, workstream: string | null | undefined): DecisionDraft {

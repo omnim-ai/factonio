@@ -3,9 +3,9 @@ import fc from 'fast-check'
 import type { AuditSummary, Card, Evidence, LooseDecisionDraft, TrailDecision, TrailFold } from '../types/domain'
 import { fmtTrailClock } from './formatters'
 import {
-  OPTIONAL_DECISION_FIELDS, ROW_TONE, buildSupersessionChains, canonicalDecision, decisionDraftFor, decisionMatchesQuery, designApprovalState, evidencePills,
+  OPTIONAL_DECISION_FIELDS, ROW_TONE, buildSupersessionChains, canonicalDecision, classifyDecisionLookupError, decisionDraftFor, decisionMatchesQuery, designApprovalState, evidencePills,
   foldRoutineDecisions, foldText, formatDecisionCountMeta, groupTrailRows, humanDecision, humanDecisionBody, isAttentionDecision,
-  isRoutineDecision, resultTone, scanEvidence, summarizeTrailAudit, trailDecisions, trailFilterPredicate, trailGithubRepo, trailPath,
+  isRoutineDecision, isUnknownIdempotencyKeyError, resultTone, scanEvidence, summarizeTrailAudit, trailDecisions, trailFilterPredicate, trailGithubRepo, trailPath,
   trailImportance, trailWorkstreamCounts, trailWsLabel, validateDecisionDraft
 } from './trail'
 
@@ -82,7 +82,7 @@ describe('trailDecisions', () => {
     const d = dec('d', { ts: '2026-01-02T00:00:00.123456Z' })
     const e = dec('e', { ts: '2026-01-02T00:00:00Z' })
     const old = dec('o', { ts: '1960-01-01T00:00:00Z' })
-    const out = trailDecisions({ decisions: [a, b, c, null, 5, { id: '' }, { id: 0 }, 'x', old, d, e] })
+    const out = trailDecisions({ decisions: [a, b, c, null, 5, { id: '' }, { id: 0 }, { id: 7 }, { id: { x: 'd_obj' } }, 'x', old, d, e] })
     expect(out.map(x => x.id)).toEqual(['d', 'b', 'e', 'a', 'c', 'o'])
     expect(out[0]).toBe(d)
     const ties = ['t1', 't2', 't3', 't4', 't5'].map(id => dec(id, { ts: '2026-01-01T00:00:00Z' }))
@@ -704,6 +704,11 @@ describe('humanDecisionBody / decisionDraftFor', () => {
     expect(humanDecisionBody({ decision: 'x', phase: 'gate', why: 'y', repo: 'r', card_id: 'c' }, null)).toStrictEqual({ decision: 'x', phase: 'gate', why: 'y', confirmed: true, repo: 'r', card_id: 'c' })
     expect(humanDecisionBody({ decision: 'x', phase: 'gate', why: 'y', evidence: '  ' }, dec(''))).toStrictEqual({ decision: 'x', phase: 'gate', why: 'y', confirmed: true })
   })
+  test('an idempotency key is appended only when given', () => {
+    const f = { decision: 'x', phase: 'gate', why: 'y' }
+    expect(humanDecisionBody(f, null, 'dk_1')).toStrictEqual({ decision: 'x', phase: 'gate', why: 'y', confirmed: true, idempotency_key: 'dk_1' })
+    for (const k of [undefined, null, '']) expect('idempotency_key' in humanDecisionBody(f, null, k)).toBe(false)
+  })
   test('null draft pins String(undefined)', () => {
     expect(humanDecisionBody(null, undefined)).toStrictEqual({ decision: 'undefined', phase: undefined, why: 'undefined', confirmed: true })
   })
@@ -860,5 +865,40 @@ describe('mixed-era /trail wire reads (canonical workstream / mode first, legacy
     expect(evidencePills({ id: 'd', decision: 'start_workstream', evidence: { kind: 'bug' } }, null).map(p => p.text)).toEqual(['bug'])
     expect(evidencePills({ id: 'd', decision: 'start_workstream', evidence: { mode: 'bug' } }, null).map(p => p.text)).toEqual(['bug'])
     expect(evidencePills({ id: 'd', decision: 'note', evidence: { mode: 'holdout/x', kind: 'bug' } }, null).map(p => p.key)).toEqual(['kind'])
+  })
+})
+
+// ctx.rest rejects with "<status>: <body>".
+const restErr = (status: number, detail: unknown) => new Error(`${status}: ${JSON.stringify({ detail })}`)
+
+describe('isUnknownIdempotencyKeyError', () => {
+  const OLD = 'Unknown field(s): idempotency_key. Allowed fields: card_id, confirmed, decision'
+  test('only an older backend\'s 422 naming idempotency_key as unknown', () => {
+    expect(isUnknownIdempotencyKeyError(restErr(422, OLD))).toBe(true)
+    expect(isUnknownIdempotencyKeyError(restErr(422, 'unknown FIELD(S): foo, idempotency_key. Allowed fields: x'))).toBe(true)
+    // The same text on another status, another unknown field (key only in the allowed tail), or other refusals.
+    expect(isUnknownIdempotencyKeyError(restErr(409, OLD))).toBe(false)
+    expect(isUnknownIdempotencyKeyError(restErr(500, OLD))).toBe(false)
+    expect(isUnknownIdempotencyKeyError(restErr(422, 'Unknown field(s): foo. Allowed fields: idempotency_key'))).toBe(false)
+    expect(isUnknownIdempotencyKeyError(restErr(422, 'Unknown field(s): tenant. Allowed fields: idempotency_key, workstream'))).toBe(false)
+    expect(isUnknownIdempotencyKeyError(restErr(422, 'Unknown field(s): idempotency_keys. Allowed fields: x'))).toBe(false)
+    expect(isUnknownIdempotencyKeyError(restErr(422, 'idempotency_key must be at most 128 characters.'))).toBe(false)
+    expect(isUnknownIdempotencyKeyError(restErr(422, 'Note: Unknown field(s): idempotency_key.'))).toBe(false)
+    for (const e of [new Error('Failed to fetch'), null, undefined, 'x']) expect(isUnknownIdempotencyKeyError(e)).toBe(false)
+  })
+})
+
+describe('classifyDecisionLookupError', () => {
+  test('405 and a generic 404 are rollout skew; a decision 404 is a miss; everything else surfaces', () => {
+    expect(classifyDecisionLookupError(restErr(405, 'Method Not Allowed'))).toBe('fallback')
+    expect(classifyDecisionLookupError(restErr(404, 'Not Found'))).toBe('fallback')
+    expect(classifyDecisionLookupError(new Error('404: '))).toBe('fallback')
+    expect(classifyDecisionLookupError(restErr(404, "Decision 'd_abc' not found."))).toBe('not_found')
+    expect(classifyDecisionLookupError(restErr(404, 'decision d_abc NOT FOUND'))).toBe('not_found')
+    expect(classifyDecisionLookupError(restErr(404, "Decision 'd_abc' not found. Try again"))).toBe('fallback')
+    expect(classifyDecisionLookupError(restErr(404, "No Decision 'd_abc' not found."))).toBe('fallback')
+    expect(classifyDecisionLookupError(restErr(404, 'Decisions not found.'))).toBe('fallback')
+    for (const st of [400, 403, 409, 422, 500, 502, 503]) expect(classifyDecisionLookupError(restErr(st, "Decision 'd' not found."))).toBe('error')
+    for (const e of [new Error('Failed to fetch'), null, undefined]) expect(classifyDecisionLookupError(e)).toBe('error')
   })
 })

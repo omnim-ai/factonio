@@ -199,6 +199,17 @@ describe('two-tier summary polling', () => {
     fire(find(err, byAttr('data-action', 'retry-ws')))
     expect(m.client.invalidated).toEqual([`factonio/workstream-cards/sess_demo/${T}`])
   })
+  test('a failed background refresh keeps the cached cards beneath a retryable stale banner', () => {
+    const mount = (isError: boolean) => mountSummary(o => (o.queryKey[3] === T ? { ...ok(DETAIL), isError, dataUpdatedAt: Date.now() - 3 * 60000 } : LOADING_DETAIL()))
+    const m = mount(true)
+    const s = sec(m.render(), T)
+    const banner = get(s, byAttr('data-role', 'ws-detail-stale'))
+    expect([banner.props['role'], banner.props['className'], normText(banner)]).toEqual(['status', 'fc-sb-banner', 'Couldn’t refresh this workstream’s cards. Showing results from 3 min ago. Retry'])
+    expect([s.props['data-open'], find(s, byAttr('data-role', 'ws-detail-error')), findAll(s, byCls('fc-sb-unit')).length]).toEqual(['true', null, 1])
+    fire(find(banner, byAttr('data-action', 'retry-ws')))
+    expect(m.client.invalidated).toEqual([`factonio/workstream-cards/sess_demo/${T}`])
+    expect(find(sec(mount(false).render(), T), byAttr('data-role', 'ws-detail-stale'))).toBeNull()
+  })
   test('expanded running cards tick from the detail snapshot and freeze while it fails to refresh', () => {
     const running = { ...DETAIL, cards: [c({ ...unitCards(141, 'running')[0], active_duration_seconds: 30, elapsed_seconds: 30 })] }
     const dur = (isError: boolean) => {

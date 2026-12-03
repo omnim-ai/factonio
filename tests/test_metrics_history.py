@@ -27,7 +27,7 @@ from tests._env import PLUGIN_ROOT, isolated_hermes_home
 if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
 
-from tests.test_trail import _api_client, _no_worker_env, _tools
+from tests.test_trail import _api_client, _no_worker_env, _tools, bulk_trail_rows
 from tests.test_verify_panel import TWO_VENDORS, _cli, _complete, _register
 from tests.test_watchdog_metrics_api import _api, _pr_meta, _seed_kanban_db, _seed_unit_cards
 
@@ -1198,7 +1198,8 @@ class TestTrailReadPathsKeepJournalMode(unittest.TestCase):
 
 SUBMODULES = ("kpi", "cards", "card_summaries")
 SEAMS = {
-    "record_metric_snapshot", "compute_metrics", "default_kanban_db_path", "query_decisions", "summarize_trail",
+    "record_metric_snapshot", "compute_metrics", "default_kanban_db_path", "query_decisions", "query_decisions_by_name",
+    "summarize_trail",
     "summarize_metric_snapshots", "best_effort", "list_repos", "resolve_default_max_retries",
     "get_root_hermes_home_path", "list_arena_summaries", "workstream_modes_from_trail",
     "workstream_repos_from_trail", "merged_prs_from_trail", "mechanical_verify_from_trail", "governing_decisions_from_trail",
@@ -1207,7 +1208,7 @@ SEAMS = {
 OWNED = {
     "kpi": ("RANGE_SECONDS", "capture_metrics_snapshot", "card_expected_head", "compute_metrics",
             "default_kanban_db_path"),
-    "cards": ("session_workstreams", "thread_cards"),
+    "cards": ("session_workstreams", "status_counts", "thread_cards"),
 }
 # Names the former ``metrics.py`` imported from other factonio modules; still the very same objects.
 LEGACY_REEXPORTS = {
@@ -1217,7 +1218,7 @@ LEGACY_REEXPORTS = {
     "store_kanban": ("chunked_in_query", "open_kanban_ro", "resolve_kanban_db_path", "table_columns"),
     "trail": ("BEST_EFFORT_BUDGET_S", "best_effort", "contains_holdout_reference", "mechanical_verify_from_trail",
               "merged_prs_from_trail", "governing_decisions_from_trail",
-              "query_decisions", "read_live_check_progress", "record_metric_snapshot", "summarize_metric_snapshots",
+              "query_decisions", "query_decisions_by_name", "read_live_check_progress", "record_metric_snapshot", "summarize_metric_snapshots",
               "summarize_trail", "workstream_modes_from_trail", "workstream_repos_from_trail"),
     "validators": ("OWNER_REPO_RE", "SLUG_RE", "is_full_sha", "safe_workstream_dirname"),
     "verification": ("BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY", "aggregate_panel_verdicts", "card_targets",
@@ -1864,6 +1865,44 @@ class TestCardVendorField(unittest.TestCase):
                 self.assertEqual(served[tid]["vendor"], vendor)
                 self.assertEqual((served[tid]["provider"], served[tid]["model"]), (provider, model))
         self.assertNotIn("holdout", json.dumps(served["t_taint"]).lower())
+
+
+class TestSingleSnapshotHistoryAndUnwindowedKpi(unittest.TestCase):
+    def test_history_payload_reads_one_connection_and_never_tears_under_a_concurrent_append(self):
+        from factonio import trail
+        from factonio.trail import snapshots, store
+
+        with isolated_hermes_home():
+            for i in range(3):
+                trail.record_metric_snapshot(_snapshot_metrics(cards_total=i), source="manual")
+            with mock.patch("factonio.trail._open_trail_ro", wraps=store.open_trail_ro) as op:
+                payload = trail.metrics_history_payload(limit=1000)
+            self.assertEqual(op.call_count, 1)
+            self.assertEqual(payload["summary"]["total"], len(payload["snapshots"]))
+            self.assertEqual(payload["summary"]["latest"]["id"], payload["snapshots"][-1]["id"])
+            real = snapshots._summarize_metric_snapshots_on_conn
+
+            def append_then_summarize(*args: Any, **kwargs: Any) -> dict[str, Any]:
+                trail.record_metric_snapshot(_snapshot_metrics(cards_total=9), source="manual")
+                return real(*args, **kwargs)
+
+            with mock.patch.object(snapshots, "_summarize_metric_snapshots_on_conn", side_effect=append_then_summarize):
+                payload = trail.metrics_history_payload(limit=1000)
+            self.assertEqual(payload["summary"]["total"], len(payload["snapshots"]))
+            self.assertEqual(payload["summary"]["latest"]["id"], payload["snapshots"][-1]["id"])
+            self.assertEqual(trail.summarize_metric_snapshots()["total"], len(payload["snapshots"]) + 1)
+
+    def test_mechanical_checks_kpi_rows_survive_over_500_newer_verify_rows(self):
+        from factonio import trail
+        from factonio.metrics import kpi
+
+        with isolated_hermes_home():
+            trail.log_decision("spawn_verify", workstream="ws", phase="verify",
+                               evidence={"blackbox_mode": "mechanical_only", "verify_code_task_id": "t_d"})
+            bulk_trail_rows(trail.trail_db_path(), 600, workstream="ws")
+            self.assertEqual(trail.query_decisions(workstream="ws", phase="verify", limit=500)[-1]["decision"], "pr_gate")
+            rows = kpi._mechanical_checks_rows(workstream="ws", since=None, trail_db=None)
+            self.assertEqual([(r["_row_workstream"], r["verify_code_task_id"]) for r in rows], [("ws", "t_d")])
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 from typing import Any, Callable, Mapping, Optional
 
 from ..config import (
@@ -13,7 +14,7 @@ from ..config import (
 from ..metrics import capture_metrics_snapshot, thread_cards
 from ..store_kanban import resolve_kanban_db_path
 from ..summaries import enqueue_best_effort
-from ..trail import query_decisions, record_transition
+from ..trail import query_decisions_by_name, record_transition
 from .common import facade
 
 
@@ -27,12 +28,12 @@ def lane_fingerprint(lanes: list[dict[str, Any]]) -> list[list[Any]]:
 def already_recorded(panel_id: str, workstream: Optional[str], consensus: str, fingerprint: list[list[Any]]) -> Optional[str]:
     """Id of an active identical `verify_panel_consensus` row, so repeated evaluations do not spam trail.db."""
     try:
-        rows = query_decisions(workstream=workstream or None, phase="verify", limit=500)
-    except Exception:
+        rows = query_decisions_by_name(
+            "verify_panel_consensus", workstream=workstream or None, phase="verify", include_superseded=False
+        )
+    except (sqlite3.Error, OSError, ValueError):
         return None
     for row in rows:
-        if row.get("decision") != "verify_panel_consensus" or row.get("is_superseded"):
-            continue
         ev = row.get("evidence") or {}
         if ev.get("panel_id") != panel_id:
             continue

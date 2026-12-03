@@ -3,6 +3,7 @@ import type { ReactNode } from 'react'
 import { retryQuery } from '../../api/queries'
 import { useQuery, useQueryClient } from '../../api/runtime'
 import { Icon } from '../../components/Icons'
+import { refreshAlert } from '../../components/RefreshAlert'
 import { HISTORY_LIMIT } from '../../pure/constants'
 import { finiteOrNull, fmtCount, fmtPct, fmtShortDate, maxOf, passDomain, plural, ptsDelta, trailMs } from '../../pure/formatters'
 import { humanizeSnapshotSource } from '../../pure/labels'
@@ -114,27 +115,6 @@ function trendSources(summary: TrendSummary, snaps: readonly TrendSnapshot[]) {
   </div>
 }
 
-function staleAge(dataUpdatedAt: number) {
-  const updated = Number(dataUpdatedAt) || 0
-  const mins = updated ? Math.max(0, Math.round((Date.now() - updated) / 60000)) : null
-  if (mins == null) return 'earlier'
-  return mins < 1 ? 'just now' : `${mins} min ago`
-}
-
-function trendAlert(status: number | null, hasData: boolean, dataUpdatedAt: number, onRetry: () => void) {
-  return <div className="fc-alert fc-trail-alert" role="alert">
-    <Icon name="attention" />
-    <div className="fc-trail-alert-body">
-      <b>{status ? `Couldn’t refresh snapshots (HTTP ${status}).` : 'Couldn’t refresh snapshots.'}</b>
-      {hasData ? ` Showing data from ${staleAge(dataUpdatedAt)}.` : ' The history endpoint could not be loaded.'}
-    </div>
-    <button type="button" className="fc-btn" data-action="retry-history" onClick={onRetry}>
-      <Icon name="retry" />
-      {'Retry'}
-    </button>
-  </div>
-}
-
 function trendBody(state: TrendState, snaps: readonly TrendSnapshot[]): ReactNode {
   if (state === 'loading') return <TrendSkeleton />
   if (state === 'empty') {
@@ -170,7 +150,7 @@ export function MetricsTrendSection({ ctx, range }: { ctx: PluginContext; range:
   const populated = state === 'populated'
   const sub = state === 'loading' ? 'Loading snapshots…' : populated ? trendSubtitle(summary, snaps) : null
   const alert = isError
-    ? trendAlert(describeSaveError(query.error).status, hasData, query.dataUpdatedAt, () => retryQuery(query, queryClient, queryKey))
+    ? refreshAlert({ what: 'snapshots', endpoint: 'history', action: 'retry-history', status: describeSaveError(query.error).status, hasData, dataUpdatedAt: query.dataUpdatedAt, onRetry: () => retryQuery(query, queryClient, queryKey) })
     : null
 
   return <section className="fc-trend" aria-labelledby="fc-trend-h" aria-busy={state === 'loading' ? 'true' : undefined} data-state={state} data-stale={isError && hasData ? 'true' : undefined}>

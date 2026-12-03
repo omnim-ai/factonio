@@ -5,7 +5,7 @@ import {
   DEFAULT_AUX_MODEL_ROUTE, SPARK, auxModelRoute, canonicalParam, dayKeyOfMs, finiteOrNull, fmtAgo, fmtCount, fmtDur, fmtIdle, fmtKiB, fmtPct,
   fmtShortDate, fmtTime, fmtTrailClock, formatPhaseModelLabel, groupBy, hasCustomModelSource, isStandardModelSource, low, maxOf,
   panelMemberVendorPill, passDomain, phaseDisplayLabel, plural, ptsDelta, resolvePageTab, shortSha, sparkPath, sparkPoints, sparkX,
-  trailMs, utf8Bytes, verdictTone, wsName,
+  statusPillSummary, statusPillView, trailMs, utf8Bytes, verdictTone, wsName,
 } from './formatters'
 
 // Deterministic: every property runs with a fixed seed.
@@ -343,5 +343,34 @@ describe('canonicalParam (?workstream= deep links, historical ?tenant= read-only
     expect(p('workstream=&tenant=ws-old')).toBeNull()
     expect(p('tab=decisions')).toBeNull()
     expect(p('tenant=')).toBeNull()
+  })
+})
+
+describe('statusPillView', () => {
+  const OPEN = 'Show Factonio sidebar'
+  const busy = { counts: { running: 2, unresolved_attention: 0 } }
+  const urgent = { counts: { running: 0, unresolved_attention: 3 } }
+  test('fresh or loading: the summary, unchanged', () => {
+    expect(statusPillView(busy, false, null)).toEqual({ dot: 'green', label: 'Factonio 2 run · 0 attn', title: OPEN, state: 'ok' })
+    expect(statusPillView(undefined, false, { status: 500 })).toEqual({ dot: 'muted', label: 'Factonio idle', title: OPEN, state: 'ok' })
+    expect(statusPillSummary(busy.counts)).toEqual({ running: 2, attention: 0, dot: 'green', label: 'Factonio 2 run · 0 attn' })
+  })
+  test('initial failure: amber, unavailable, with the HTTP status or network reason', () => {
+    expect(statusPillView(null, true, { status: 503 })).toEqual({ dot: 'amber', label: 'Factonio unavailable', title: `Factonio status unavailable: GET /status returned 503. ${OPEN}`, state: 'error' })
+    expect(statusPillView(undefined, true, { status: null }).title).toBe(`Factonio status unavailable: GET /status could not be reached. ${OPEN}`)
+    expect(statusPillView(undefined, true, null).title).toBe(`Factonio status unavailable: GET /status could not be reached. ${OPEN}`)
+  })
+  test('failed refresh: cached counts marked stale, red kept for attention, amber otherwise', () => {
+    expect(statusPillView(urgent, true, { status: 502 })).toEqual({ dot: 'red', label: 'Factonio 0 run · 3 attn · stale', title: `Couldn’t refresh Factonio status: GET /status returned 502; showing the last known counts. ${OPEN}`, state: 'stale' })
+    expect(statusPillView(busy, true, null)).toEqual({ dot: 'amber', label: 'Factonio 2 run · 0 attn · stale', title: `Couldn’t refresh Factonio status: GET /status could not be reached; showing the last known counts. ${OPEN}`, state: 'stale' })
+    expect(statusPillView({}, true, null)).toMatchObject({ dot: 'amber', label: 'Factonio idle · stale', state: 'stale' })
+  })
+  test('property: the stale label always extends the fresh one and never drops a red dot', () => {
+    fc.assert(fc.property(fc.nat(9), fc.nat(9), (running, attn) => {
+      const data = { counts: { running, unresolved_attention: attn } }
+      const fresh = statusPillView(data, false, null)
+      const stale = statusPillView(data, true, { status: 500 })
+      return stale.label === `${fresh.label} · stale` && (fresh.dot === 'red') === (stale.dot === 'red') && stale.dot !== 'green'
+    }), FC)
   })
 })

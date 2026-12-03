@@ -19,6 +19,7 @@ import time
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -485,8 +486,6 @@ class TestWorkstreamsApi(unittest.TestCase):
                                            "unresolved_attention": 0, "total_cards": 0}}
 
     def test_session_summary_scope_order_and_single_open(self):
-        from unittest import mock
-
         from factonio import metrics
 
         with isolated_hermes_home() as home:
@@ -677,6 +676,262 @@ class TestGoverningTrailRowsSurviveUnrelatedActivity(unittest.TestCase):
                 db.mkdir() if shape == "dir" else db.write_bytes(b"not a database" * 100)
                 self.assertEqual(trail.governing_decisions_from_trail([self.T], db_path=db), {self.T: None}, shape)
                 db.rmdir() if shape == "dir" else db.unlink()
+
+
+# --- Lightweight unclipped `GET /status` and additive `workstreams[tenant].governing_trail` -------------------
+
+def _seed_status_board(db_path: Path) -> None:
+    """260 live cards (+1 archived): a clean bulk tenant, an attention tenant whose blocked PR #7 unit is merged,
+    an unmerged rejected Code Check, an inconclusive untenanted card and a held untenanted card."""
+    now = time.time() - 50_000.0
+    with contextlib.closing(_init_kanban_db(db_path)) as conn:
+        for i in range(250):
+            _insert_card(conn, task_id=f"t_bulk{i:03d}", title=f"[build] bulk {i}", workstream="ws-bulk", session_id="s",
+                         skill="factonio:build", created_at=now + 1_000 + i, status="running" if i % 5 else "done")
+        pr7 = {"published_pr": "https://github.com/omnim-ai/factonio/pull/7"}
+        _insert_card(conn, task_id="t_m_build", title="[build] merged", workstream="ws-att", session_id="s",
+                     skill="factonio:build", created_at=now, body="- Unit: `u1`\n", run_meta=pr7)
+        _insert_card(conn, task_id="t_m_block", title="[verify:code] merged", workstream="ws-att", session_id="s",
+                     skill="factonio:verify-code", created_at=now + 1, status="blocked", body="- Unit: `u1`\n",
+                     run_meta={**pr7, "verdict": "reject"}, parents=("t_m_build",))
+        _insert_card(conn, task_id="t_rej", title="[verify:code] open", workstream="ws-att", session_id="s",
+                     skill="factonio:verify-code", created_at=now + 2, body="- Unit: `u2`\n",
+                     run_meta={"verdict": "reject"})
+        _insert_card(conn, task_id="t_inc", title="[verify:behavior] loose", workstream="", session_id="s",
+                     skill="factonio:verify-behavior", created_at=now + 3, run_meta={})
+        conn.execute("UPDATE task_runs SET outcome = 'inconclusive' WHERE task_id = 't_inc'")
+        _insert_card(conn, task_id="t_triage", title="[define] loose", workstream="", session_id="s",
+                     skill="factonio:define", created_at=now + 4, status="triage")
+        _insert_card(conn, task_id="t_arch", title="[verify:code] gone", workstream="ws-att", session_id="s",
+                     skill="factonio:verify-code", created_at=now + 5, status="archived", run_meta={"verdict": "reject"})
+        conn.commit()
+
+
+class TestLightweightStatusCounts(unittest.TestCase):
+    def test_status_counts_are_unclipped_and_match_the_full_card_projection(self):
+        from factonio import metrics
+
+        with isolated_hermes_home() as home:
+            _seed_status_board(home / "kanban.db")
+            client = _api_client()
+            self.assertEqual(client.get("/api/plugins/factonio/status").json()["counts"]["unresolved_attention"], 4)
+            _record_merged_pr("ws-att", 7)
+            counts = client.get("/api/plugins/factonio/status").json()["counts"]
+            full = metrics.thread_cards(home / "kanban.db", limit=10_000)["counts"]
+            self.assertEqual(counts, full)
+            self.assertEqual(
+                {k: counts[k] for k in ("total", "running", "done", "blocked", "triage", "rejected", "inconclusive")},
+                {"total": 255, "running": 200, "done": 53, "blocked": 1, "triage": 1, "rejected": 2, "inconclusive": 1},
+            )
+            self.assertEqual((counts["attention"], counts["unresolved_attention"]), (5, 3))  # merged PR #7 settled
+            self.assertLess(metrics.thread_cards(home / "kanban.db", limit=200)["counts"]["total"], counts["total"])
+
+    def test_clean_board_reads_kanban_once_and_never_touches_trail_summaries_or_arena(self):
+        from factonio import metrics, trail
+
+        with isolated_hermes_home() as home:
+            with contextlib.closing(_init_kanban_db(home / "kanban.db")) as conn:
+                for i in range(3):
+                    _insert_card(conn, task_id=f"t_{i}", title="[build] x", workstream="ws", session_id="s",
+                                 skill="factonio:build", created_at=time.time(), run_meta={"verdict": "pass"})
+                conn.commit()
+            trail.log_decision("note", workstream="ws")
+            seams = ("merged_prs_from_trail", "governing_decisions_from_trail", "list_arena_summaries",
+                     "read_live_check_progress", "read_summary_details", "list_repos")
+            with contextlib.ExitStack() as stack:
+                mocks = [stack.enter_context(mock.patch.object(metrics, name)) for name in seams]
+                trail_open = stack.enter_context(mock.patch("factonio.trail._open_trail_ro"))
+                kanban_open = stack.enter_context(mock.patch.object(metrics, "_open_ro", wraps=metrics._open_ro))
+                counts = metrics.status_counts(home / "kanban.db", repos={})
+            self.assertEqual((counts["total"], counts["attention"], counts["unresolved_attention"]), (3, 0, 0))
+            self.assertEqual([m.call_count for m in (*mocks, trail_open)], [0] * (len(seams) + 1))
+            self.assertEqual(kanban_open.call_count, 1)
+
+    def test_status_counts_fail_closed_on_missing_or_unusable_kanban_db(self):
+        from factonio import metrics
+
+        with isolated_hermes_home() as home:
+            db = home / "kanban.db"
+            zero = metrics.status_counts(db)
+            self.assertEqual(set(zero.values()), {0})
+            self.assertFalse(db.exists(), "a missing kanban.db is never created")
+            for shape in ("dir", "corrupt", "no tasks table"):
+                if shape == "dir":
+                    db.mkdir()
+                elif shape == "corrupt":
+                    db.write_bytes(b"not a database" * 100)
+                else:
+                    sqlite3.connect(str(db)).close()
+                self.assertEqual(metrics.status_counts(db), zero, shape)
+                resp = _api_client().get("/api/plugins/factonio/status")
+                self.assertEqual((resp.status_code, resp.json()["counts"]), (200, zero), shape)
+                db.rmdir() if shape == "dir" else db.unlink()
+
+
+_PUBLIC_GOVERNING_KEYS = ("id", "ts", "workstream", "repo_slug", "phase", "card_id", "decision", "result",
+                          "is_superseded", "evidence")
+
+
+class TestEmbeddedGoverningTrail(unittest.TestCase):
+    T = "acme-api-governed"
+
+    def test_cards_embed_scrubbed_unwindowed_governing_trail_and_workstreams_never_do(self):
+        from factonio import metrics, trail
+
+        with isolated_hermes_home() as home:
+            _seed_governed(home / "kanban.db", self.T)
+            consensus = trail.log_decision("verify_panel_consensus", workstream=self.T, phase="verify", result="pass",
+                                           why="holdout/s1.md agreed", evidence={"panel_id": "vp_abc"})
+            design = trail.log_decision("design_approved", workstream=self.T, phase="design", card_id="t_g", actor="human")
+            _record_merged_pr(self.T, 7)
+            trail.log_decision("merge_pr", workstream=self.T, phase="merge", result="refused", evidence={"pr_number": 7})
+            for _ in range(205):
+                trail.log_decision("pr_gate", workstream=self.T, phase="verify", result="pending")
+            client = _api_client()
+            body = client.get(f"/api/plugins/factonio/cards?workstream={self.T}")
+            self.assertEqual(body.status_code, 200, body.text)
+            rows = body.json()["workstreams"][self.T]["governing_trail"]
+            self.assertEqual([(r["decision"], r["result"]) for r in rows][:1], [("merge_pr", "merged")])
+            self.assertEqual({r["decision"] for r in rows}, {"merge_pr", "design_approved", "verify_panel_consensus"})
+            self.assertIn(consensus["id"], [r["id"] for r in rows])
+            self.assertIn(design["id"], [r["id"] for r in rows])
+            self.assertNotIn("holdout", body.text.lower())
+            with mock.patch.object(metrics, "governing_decisions_from_trail",
+                                   wraps=metrics.governing_decisions_from_trail) as gov:
+                summary = client.get("/api/plugins/factonio/workstreams?session_id=s_gov")
+            self.assertEqual(gov.call_count, 1)
+            self.assertNotIn("governing_trail", summary.text)
+            self.assertEqual(summary.json()["workstreams"][0]["state"], "completed")
+            trail.trail_db_path().unlink()
+            trail.trail_db_path().write_bytes(b"not a database" * 100)
+            body = client.get(f"/api/plugins/factonio/cards?workstream={self.T}")
+            self.assertEqual((body.status_code, body.json()["workstreams"][self.T]["governing_trail"]), (200, None))
+
+    def test_governing_trail_is_an_allowlisted_projection_that_never_leaks_host_paths(self):
+        from factonio import trail
+
+        paths = {"repo_path": "/srv/private/repositories/acme", "spec_path": "/srv/private/runs/ws/spec.md",
+                 "design_dir": "/srv/private/runs/ws/design"}
+        with isolated_hermes_home() as home:
+            _seed_governed(home / "kanban.db", self.T)
+            trail.log_decision("spawn_verify", workstream=self.T, phase="verify", why="spawned /srv/private/runs/ws",
+                               evidence={**paths, "panel_id": "vp_abc", "rigor": "high", "worktree_path": "/srv/private/wt",
+                                         "panel_lanes": [{"verify_code_task_id": "t_v0", "worktree": "/srv/private/a"},
+                                                         {"verify_code_task_id": "t_v1"}]})
+            trail.log_decision("verify_panel_consensus", workstream=self.T, phase="verify", result="pass",
+                               evidence={**paths, "panel_id": "vp_abc", "disagreement_summary": "/srv/private/x",
+                                         "lanes": [{"task_id": "t_v0", "verdict": "pass", "report": "/srv/private/r"},
+                                                   {"task_id": "t_v1", "verdict": "pass"}],
+                                         "lane_fingerprint": [["t_v0", "pass"], ["t_v1", "pass"]]})
+            trail.log_decision("design_approved", workstream=self.T, phase="design", card_id="t_g", actor="human",
+                               evidence=paths)
+            trail.log_decision("merge_pr", workstream=self.T, repo_slug="omnim-ai-factonio", phase="merge",
+                               result="merged", evidence={**paths, "repo": "omnim-ai/factonio", "pr_number": 7,
+                                                          "url": "https://github.com/omnim-ai/factonio/pull/7"})
+            client = _api_client()
+            body = client.get(f"/api/plugins/factonio/cards?workstream={self.T}")
+            self.assertEqual(body.status_code, 200, body.text)
+            self.assertNotIn("/srv/private", body.text)
+            rows = {r["decision"]: r for r in body.json()["workstreams"][self.T]["governing_trail"]}
+            self.assertEqual(rows["spawn_verify"]["evidence"], {
+                "panel_id": "vp_abc", "panel_lanes": [{"verify_code_task_id": "t_v0"}, {"verify_code_task_id": "t_v1"}]})
+            consensus = rows["verify_panel_consensus"]
+            self.assertEqual((consensus["result"], consensus["is_superseded"]), ("pass", False))
+            self.assertEqual(consensus["evidence"], {"panel_id": "vp_abc",
+                                                     "lanes": [{"task_id": "t_v0"}, {"task_id": "t_v1"}]})
+            for row in rows.values():
+                self.assertEqual(set(row), set(_PUBLIC_GOVERNING_KEYS), row["decision"])
+            self.assertEqual((rows["design_approved"]["card_id"], rows["design_approved"]["phase"],
+                              rows["design_approved"]["evidence"]), ("t_g", "design", {}))
+            self.assertEqual(rows["merge_pr"]["evidence"], {"repo": "omnim-ai/factonio", "pr_number": 7,
+                                                            "url": "https://github.com/omnim-ai/factonio/pull/7"})
+            self.assertEqual((rows["merge_pr"]["result"], rows["merge_pr"]["repo_slug"]), ("merged", "omnim-ai-factonio"))
+            self.assertFalse({"why", "actor", "evidence_json"} & {k for r in rows.values() for k in r})
+            summary = client.get("/api/plugins/factonio/workstreams?session_id=s_gov")
+            self.assertEqual(summary.json()["workstreams"][0]["state"], "completed")
+            self.assertNotIn("/srv/private", summary.text)
+
+    def _governing(self, *decisions: tuple[str, dict[str, Any]]) -> tuple[str, dict[str, list[dict[str, Any]]]]:
+        """Log ``decisions`` (a ``supersedes_id`` of ``"<prev>"`` links to the previous row), then project `/cards`."""
+        from factonio import trail
+
+        with isolated_hermes_home() as home:
+            _seed_governed(home / "kanban.db", self.T)
+            prev: dict[str, Any] = {}
+            for decision, kwargs in decisions:
+                if kwargs.get("supersedes_id") == "<prev>":
+                    kwargs = {**kwargs, "supersedes_id": prev["id"]}
+                prev = trail.log_decision(decision, workstream=self.T, **kwargs)
+            body = _api_client().get(f"/api/plugins/factonio/cards?workstream={self.T}")
+        self.assertEqual(body.status_code, 200, body.text)
+        rows: dict[str, list[dict[str, Any]]] = {}
+        for row in body.json()["workstreams"][self.T]["governing_trail"]:
+            self.assertEqual(set(row), set(_PUBLIC_GOVERNING_KEYS))
+            rows.setdefault(row["decision"], []).append(row)
+        return body.text, rows
+
+    def test_design_rows_never_expose_evidence_or_supersession_links(self):
+        text, rows = self._governing(
+            ("request_design_revision", {"phase": "design", "card_id": "t_g", "evidence": {"panel_id": "vp_abc"}}),
+            ("design_approved", {"phase": "design", "card_id": "t_g", "supersedes_id": "<prev>",
+                                 "evidence": {"repo": "file:///srv/private/repo", "url": "file:///srv/private/report",
+                                              "pr_number": -1, "panel_id": "vp_deadbeef"}}),
+        )
+        self.assertEqual([r["evidence"] for r in rows["design_approved"] + rows["request_design_revision"]], [{}, {}])
+        self.assertEqual([r["is_superseded"] for r in rows["request_design_revision"]], [True])
+        for needle in ("file://", "/srv/private", "supersedes_id", "superseded_by", "vp_deadbeef"):
+            self.assertNotIn(needle, text)
+
+    def test_consensus_disagreement_summary_drops_embedded_paths_anywhere(self):
+        unsafe = ("Report at /srv/private/panel/notes.md", "see file://x", "see ~/notes", r"see C:\notes",
+                  r"see \\host\share", "a\x00b", "   ")
+        text, rows = self._governing(*[
+            ("verify_panel_consensus", {"phase": "verify", "result": "reject", "evidence": {
+                "panel_id": f"vp_{i:06x}", "has_disagreement": True, "disagreement_summary": summary,
+                "lane_count": 2, "expected_lane_count": True, "missing_lane_ids": ["t_ok", "/srv/private/x"]}})
+            for i, summary in enumerate((*unsafe, "code=pass, behavior=reject"))
+        ])
+        self.assertNotIn("/srv/private", text)
+        by_panel = {r["evidence"]["panel_id"]: r["evidence"] for r in rows["verify_panel_consensus"]}
+        safe = by_panel.pop(f"vp_{len(unsafe):06x}")
+        self.assertEqual(safe, {"panel_id": f"vp_{len(unsafe):06x}", "has_disagreement": True, "lane_count": 2,
+                                "disagreement_summary": "code=pass, behavior=reject", "missing_lane_ids": ["t_ok"]})
+        self.assertEqual([("disagreement_summary" in ev) for ev in by_panel.values()], [False] * len(unsafe))
+
+    def test_merge_pr_evidence_keeps_only_positive_prs_canonical_repos_and_github_urls(self):
+        bad = {"pr_number": -1, "repo": "file:///srv/private/repo", "url": "file:///srv/private/report", "why": "x"}
+        text, rows = self._governing(
+            ("merge_pr", {"phase": "merge", "result": "merged", "card_id": "t_bad", "evidence": bad}),
+            ("merge_pr", {"phase": "merge", "result": "merged", "card_id": "t_bool", "evidence": {
+                "pr_number": True, "repo": "omnim-ai/factonio", "url": "http://github.com/omnim-ai/factonio/pull/7"}}),
+            ("merge_pr", {"phase": "merge", "result": "merged", "card_id": "t_ok", "evidence": {
+                "pr_number": 7, "repo": "omnim-ai/factonio", "url": "https://github.com/omnim-ai/factonio/pull/7"}}),
+        )
+        self.assertNotIn("/srv/private", text)
+        self.assertNotIn("file://", text)
+        self.assertEqual({r["card_id"]: r["evidence"] for r in rows["merge_pr"]}, {
+            "t_bad": {}, "t_bool": {"repo": "omnim-ai/factonio"},
+            "t_ok": {"pr_number": 7, "repo": "omnim-ai/factonio", "url": "https://github.com/omnim-ai/factonio/pull/7"},
+        })
+
+
+class TestStatusCountsParseVerdictJson(unittest.TestCase):
+    def test_an_escaped_verdict_key_counts_like_the_full_card_projection(self):
+        from factonio import metrics
+
+        with isolated_hermes_home() as home:
+            with contextlib.closing(_init_kanban_db(home / "kanban.db")) as conn:
+                _insert_card(conn, task_id="t_esc", title="[verify:code] escaped", workstream="ws-esc", session_id="s",
+                             skill="factonio:verify-code", created_at=time.time(), run_meta={})
+                conn.execute("UPDATE task_runs SET metadata = ? WHERE task_id = 't_esc'", (r'{"\u0076erdict":"reject"}',))
+                conn.commit()
+            expected = {"rejected": 1, "attention": 1, "unresolved_attention": 1}
+            full = metrics.thread_cards(home / "kanban.db", limit=10_000)["counts"]
+            self.assertEqual({k: full[k] for k in expected}, expected)
+            counts = metrics.status_counts(home / "kanban.db", repos={})
+            self.assertEqual(counts, full)
+            resp = _api_client().get("/api/plugins/factonio/status")
+            self.assertEqual((resp.status_code, {k: resp.json()["counts"][k] for k in expected}), (200, expected))
 
 
 if __name__ == "__main__":

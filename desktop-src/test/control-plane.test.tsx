@@ -288,6 +288,8 @@ interface CpRig {
   pub: { impl: () => Promise<unknown> }
   /** Polled cards query keys (`refetchInterval` set). */
   polled: string[]
+  /** The `/trail/decisions` answer for one posted body; swap per step. */
+  decide: { impl: (body: Rec) => unknown }
 }
 
 const throwing = (msg: string) => () => Promise.reject(new Error(msg))
@@ -299,14 +301,14 @@ function cpRest(rig: Omit<CpRig, 'm'>): RestHandler {
     if (p === '/publish-pr') { rig.pubBodies.push(J(body)); return rig.pub.impl() }
     if (p === '/panels/evaluate') return throwing('404: {"detail":"panel not found"}')()
     if (p === '/arenas/evaluate') return { ok: true, arena_id: 'ar_7f2c9a10', status: 'judging' }
-    if (p === '/trail/decisions') return { ok: true, decision: { id: 'd_appr0001', decision: body['decision'], actor: 'human' } }
+    if (p === '/trail/decisions') return rig.decide.impl(body)
     return { cards: [] }
   }
 }
 
 /** Mount the sidebar on the control-plane fixture, prime the spine like a user and open every disclosure. */
 function mountCp(): { rig: CpRig; tree: unknown } {
-  const part = { os: makeOs(), pubBodies: [] as unknown[], pub: { impl: () => Promise.resolve<unknown>(PUB_OK) }, polled: [] as string[] }
+  const part = { os: makeOs(), pubBodies: [] as unknown[], pub: { impl: () => Promise.resolve<unknown>(PUB_OK) }, polled: [] as string[], decide: { impl: (body: Rec): unknown => ({ ok: true, decision: { id: 'd_appr0001', decision: body['decision'], actor: 'human' } }) } }
   env.queryData = {
     cards: (opts: UseQueryOptions<unknown>) => {
       if (opts.refetchInterval) part.polled.push(opts.queryKey.join('/'))
@@ -724,9 +726,84 @@ describe('design approval strip', () => {
     const s = apprStrip(tree)
     expect(s.props['data-state']).toBe('approved')
     expect(normText(s)).toBe('approved Design approved by you · just now · d_appr0001 logged to the Decision Trail')
-    expect(rig.m.rests.filter(x => x.path === '/trail/decisions').map(x => x.opts?.body))
-      .toEqual([{ decision: 'approve_design', phase: 'design', why: 'Ship it.', confirmed: true, workstream: DEST, card_id: 't_dsg' }])
+    const bodies = rig.m.rests.filter(x => x.path === '/trail/decisions').map(x => x.opts?.body as Rec)
+    expect(String(bodies[0]?.['idempotency_key'])).toMatch(/^dk_[0-9a-f-]{36}$/)
+    expect(bodies).toEqual([{ decision: 'approve_design', phase: 'design', why: 'Ship it.', confirmed: true, workstream: DEST, card_id: 't_dsg', idempotency_key: bodies[0]?.['idempotency_key'] }])
     expect(rig.m.client.invalidated.slice(-1)).toEqual(['factonio/trail'])
+  })
+})
+
+describe('design approval: single-flight and idempotent retries', () => {
+  // Opens Request Revision with a note, ready to send.
+  function revise(note: string) {
+    const { rig, tree: t0 } = mountCp()
+    fire(action(apprStrip(t0), 'design-revise'))
+    change(get(apprStrip(rig.m.render()), byAttr('data-field', 'design-note')), { value: note })
+    rig.m.rests.length = 0
+    return { rig, tree: rig.m.render() }
+  }
+  const sent = (rig: CpRig) => rig.m.rests.filter(x => x.path === '/trail/decisions').map(x => x.opts?.body as Rec)
+
+  test('a double click before the busy re-render posts once', async () => {
+    const { rig, tree } = revise('Tighten spacing.')
+    const gate = deferred<unknown>()
+    rig.decide.impl = () => gate.promise
+    const first = fire(action(apprStrip(tree), 'design-confirm'))
+    const second = fire(action(apprStrip(tree), 'design-confirm'))
+    gate.resolve({ ok: true, decision: { id: 'd_appr0002' } })
+    await Promise.all([...first.results, ...second.results])
+    expect(sent(rig)).toHaveLength(1)
+    expect(apprStrip(rig.m.render()).props['data-state']).toBe('revising')
+  })
+
+  test('the echoed decision is kept only through the trail row filter: a malformed echo records no id', async () => {
+    const recordedText = async (echo: unknown) => {
+      const { rig, tree } = revise('Tighten spacing.')
+      rig.decide.impl = () => Promise.resolve(echo)
+      await settle(action(apprStrip(tree), 'design-confirm'))
+      return normText(apprStrip(rig.m.render()))
+    }
+    const bare = 'revising Revision requested by you · just now'
+    expect(await recordedText({ ok: true, decision: { id: 'd_appr0003', why: 'x' } })).toBe(`${bare} · d_appr0003 logged to the Decision Trail`)
+    for (const echo of [{ ok: true, decision: { id: { x: 'd_obj' } } }, { ok: true, decision: { id: 7 } }, { ok: true, decision: 'd_str' }, null]) {
+      expect([echo, await recordedText(echo)]).toEqual([echo, bare])
+    }
+  })
+
+  test('an unchanged retry reuses its key; an edit, cancel or kind switch rotates it', async () => {
+    const { rig, tree } = revise('Tighten spacing.')
+    rig.decide.impl = () => Promise.reject(new Error('503: {"detail":"trail.db unreadable"}'))
+    await settle(action(apprStrip(tree), 'design-confirm'))
+    await settle(action(apprStrip(rig.m.render()), 'design-confirm'))
+    change(get(apprStrip(rig.m.render()), byAttr('data-field', 'design-note')), { value: 'Tighten spacing more.' })
+    await settle(action(apprStrip(rig.m.render()), 'design-confirm'))
+    await settle(action(apprStrip(rig.m.render()), 'design-confirm'))
+    fire(action(apprStrip(rig.m.render()), 'design-cancel'))
+    fire(action(apprStrip(rig.m.render()), 'design-revise'))
+    await settle(action(apprStrip(rig.m.render()), 'design-confirm'))
+    const keys = sent(rig).map(b => String(b['idempotency_key']))
+    expect(keys.map(k => /^dk_[0-9a-f-]{36}$/.test(k))).toEqual([true, true, true, true, true])
+    expect([keys[0] === keys[1], keys[1] === keys[2], keys[2] === keys[3], keys[3] === keys[4]]).toEqual([true, false, true, false])
+  })
+
+  test('an older backend refusing idempotency_key (422) gets one retry without it; 409 / 5xx / network never retry', async () => {
+    const OLD = '422: {"detail":"Unknown field(s): idempotency_key. Allowed fields: card_id, confirmed, decision, phase, tenant, why"}'
+    const cases: [string, (b: Rec) => unknown, boolean[], string][] = [
+      ['old 422', b => ('idempotency_key' in b ? Promise.reject(new Error(OLD)) : { ok: true, decision: { id: 'd_appr0003' } }), [true, false], 'revising'],
+      ['409', () => Promise.reject(new Error('409: {"detail":"idempotency_key was already used for a different decision."}')), [true], 'awaiting'],
+      ['other 422', () => Promise.reject(new Error('422: {"detail":"why must be at most 4000 characters."}')), [true], 'awaiting'],
+      ['503', () => Promise.reject(new Error('503: {"detail":"trail.db unreadable"}')), [true], 'awaiting'],
+      ['network', () => Promise.reject(new TypeError('Failed to fetch')), [true], 'awaiting'],
+    ]
+    for (const [name, impl, keyed, state] of cases) {
+      const { rig, tree } = revise('Tighten spacing.')
+      rig.decide.impl = impl
+      await settle(action(apprStrip(tree), 'design-confirm'))
+      const bodies = sent(rig)
+      expect([name, bodies.map(b => 'idempotency_key' in b), apprStrip(rig.m.render()).props['data-state']]).toEqual([name, keyed, state])
+      // The retry differs only by the dropped key.
+      expect(new Set(bodies.map(({ idempotency_key: _key, ...rest }) => JSON.stringify(rest))).size).toBe(1)
+    }
   })
 })
 

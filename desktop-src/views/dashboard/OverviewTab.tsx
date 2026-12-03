@@ -3,9 +3,11 @@ import type { ReactNode } from 'react'
 import { MODELS_QUERY_KEY, retryQuery } from '../../api/queries'
 import { host, useQuery, useQueryClient } from '../../api/runtime'
 import { Icon } from '../../components/Icons'
+import { refreshAlert } from '../../components/RefreshAlert'
 import { PHASE_DURATION_ROWS, PLUGIN_SETTINGS_ROUTE, RANGES, RANGE_LABEL } from '../../pure/constants'
 import { DEFAULT_AUX_MODEL_ROUTE, fmtDur, fmtPct, phaseDisplayLabel, plural } from '../../pure/formatters'
 import { panelReadiness } from '../../pure/panels'
+import { describeSaveError } from '../../pure/repos'
 import type { Dict, KpiCheckStats, KpiMetrics, ModelsStatusPayload } from '../../types/domain'
 import { MetricsTrendSection } from './MetricsTrendSection'
 
@@ -203,7 +205,10 @@ export function OverviewTab({ ctx, range, setRange, modelsQ }: { ctx: PluginCont
     queryFn: () => ctx.rest<KpiMetrics>(`/metrics?range=${encodeURIComponent(range)}`),
     refetchInterval: 30000
   })
+  const queryClient = useQueryClient()
   const m = metricsQ.data
+  // On an initial failure the KPI tiles and durations are omitted rather than stuck on `Loading` / `—`.
+  const failedEmpty = !!metricsQ.isError && m == null
   return [
     <div key="head" className="fc-tabhead">
       <h2 key="h" id="fc-range-h">{RANGE_LABEL[range] || range}</h2>
@@ -214,8 +219,11 @@ export function OverviewTab({ ctx, range, setRange, modelsQ }: { ctx: PluginCont
       </span>
     </div>,
     <ModelRoutingStatusChip key="route" modelsQ={modelsQ} />,
-    <KpiGrid key="kpi" m={m} />,
+    metricsQ.isError
+      ? refreshAlert({ what: 'KPIs', endpoint: 'metrics', action: 'retry-metrics', alert: 'metrics', status: describeSaveError(metricsQ.error).status, hasData: m != null, dataUpdatedAt: metricsQ.dataUpdatedAt, onRetry: () => retryQuery(metricsQ, queryClient, ['factonio', 'metrics', range]) })
+      : null,
+    failedEmpty ? null : <KpiGrid key="kpi" m={m} />,
     <MetricsTrendSection key="trend" ctx={ctx} range={range} />,
-    <PhaseDurations key="dur" m={m} />
+    failedEmpty ? null : <PhaseDurations key="dur" m={m} />
   ]
 }

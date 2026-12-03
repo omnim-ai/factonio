@@ -1067,5 +1067,90 @@ class TestMetricsAndStatus(unittest.TestCase):
             )
 
 
+class TestConsensusDedupeIsUnwindowed(unittest.TestCase):
+    def test_already_recorded_survives_over_500_newer_verify_rows_until_superseded(self):
+        from factonio import trail
+        from factonio.orchestrator.panel import already_recorded
+        from tests.test_trail import bulk_trail_rows
+
+        fingerprint = [["t_a", "pass"], ["t_b", "pass"]]
+        with isolated_hermes_home():
+            self.assertIsNone(already_recorded("vp_1", "t-dd", "pass", fingerprint))
+            row = trail.log_decision("verify_panel_consensus", workstream="t-dd", phase="verify", result="pass",
+                                     evidence={"panel_id": "vp_1", "lane_fingerprint": fingerprint})
+            bulk_trail_rows(trail.trail_db_path(), 600, workstream="t-dd")
+            self.assertEqual(already_recorded("vp_1", "t-dd", "pass", fingerprint), row["id"])
+            self.assertIsNone(already_recorded("vp_1", "t-dd", "reject", fingerprint))
+            self.assertIsNone(already_recorded("vp_1", "other", "pass", fingerprint))
+            trail.log_decision("note", workstream="t-dd", phase="verify", why="reopen", supersedes_id=row["id"])
+            self.assertIsNone(already_recorded("vp_1", "t-dd", "pass", fingerprint))
+
+
+class TestVerificationTrailLookupsAreUnwindowed(unittest.TestCase):
+    """`verification.py` governing `spawn_verify` lookups survive >500 newer verify rows and fail closed."""
+
+    SHA = "a" * 40
+    STANDARD = [{"task_id": "d1", "phase": "verify-code"}]
+    TARGET = {"branch": "f", "base_branch": "main", "head_sha": SHA}
+    MECHANICAL = {"blackbox_mode": "mechanical_only", "verify_code_task_id": "d1",
+                  "mechanical_checks_receipt": {"ran": True, "ok": True, "hooks_ok": True}, **TARGET}
+    PANEL = {"panel_id": "vp_1", "panel_lanes": [{"verify_code_task_id": "c1", "verify_behavior_task_id": "b1"}]}
+
+    def _mechanical(self, workstream: Optional[str] = "w", trail_db: Optional[Path] = None) -> str:
+        from factonio.verification import _mechanical_only_status
+
+        return _mechanical_only_status(self.STANDARD, branch="f", base_branch="main", sha=self.SHA,
+                                       workstream=workstream, trail_db=trail_db)
+
+    def test_mechanical_only_status_survives_over_500_newer_verify_rows_until_superseded(self):
+        from factonio import trail
+        from tests.test_trail import bulk_trail_rows
+
+        with isolated_hermes_home():
+            self.assertEqual(self._mechanical(), "none")
+            row = trail.log_decision("spawn_verify", workstream="w", phase="verify", evidence=self.MECHANICAL)
+            bulk_trail_rows(trail.trail_db_path(), 600, workstream="w")
+            self.assertEqual(self._mechanical(), "pass")
+            self.assertEqual(self._mechanical(workstream="other"), "none")
+            trail.log_decision("note", workstream="w", phase="verify", why="reopen", supersedes_id=row["id"])
+            self.assertEqual(self._mechanical(), "none")
+
+    def test_expected_panel_lane_ids_survive_over_500_newer_verify_rows(self):
+        from factonio import trail
+        from factonio.verification import expected_panel_lane_ids
+        from tests.test_trail import bulk_trail_rows
+
+        with isolated_hermes_home():
+            trail.log_decision("spawn_verify", workstream="w", phase="verify", evidence=self.PANEL)
+            bulk_trail_rows(trail.trail_db_path(), 600, workstream="w")
+            self.assertEqual(expected_panel_lane_ids("vp_1", [{"workstream": "w"}]), ["c1", "b1"])
+            self.assertIsNone(expected_panel_lane_ids("vp_1", [{"workstream": "other"}]))
+            self.assertIsNone(expected_panel_lane_ids("vp_2", [{"workstream": "w"}]))
+
+    def test_unreadable_trail_fails_closed(self):
+        with isolated_hermes_home() as home:
+            from factonio.verification import expected_panel_lane_ids
+
+            corrupt = home / "corrupt.db"
+            corrupt.write_bytes(b"not a sqlite database" * 64)
+            self.assertEqual(self._mechanical(trail_db=corrupt), "none")
+            self.assertIsNone(expected_panel_lane_ids("vp_1", [{"workstream": "w"}], db_path=corrupt))
+            with mock.patch("factonio.verification.query_decisions_by_name_safe", return_value=None):
+                self.assertEqual(self._mechanical(), "none")
+                self.assertIsNone(expected_panel_lane_ids("vp_1", [{"workstream": "w"}]))
+
+    def test_patched_query_decisions_seam_still_receives_the_lookup(self):
+        from factonio import verification
+
+        rows = [{"decision": "spawn_verify", "evidence": {**self.MECHANICAL, **self.PANEL}}]
+        with mock.patch("factonio.verification.query_decisions", return_value=rows) as q, \
+                mock.patch("factonio.verification.query_decisions_by_name_safe") as by_name:
+            self.assertEqual(self._mechanical(workstream=""), "pass")
+            self.assertEqual(q.call_args.kwargs["include_superseded"], False)
+            self.assertEqual(verification.expected_panel_lane_ids("vp_1", [{"workstream": "w"}]), ["c1", "b1"])
+            self.assertEqual((q.call_args.kwargs["workstream"], q.call_args.kwargs["phase"]), ("w", "verify"))
+        by_name.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

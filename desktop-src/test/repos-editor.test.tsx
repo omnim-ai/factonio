@@ -615,6 +615,23 @@ describe('repository editor lifecycle', () => {
     expect(s.rests.length).toBe(3)
   })
 
+  test('single-flight: a double submit, Cancel, Discard and Escape before the busy re-render are ignored', async () => {
+    const ui = openOn('tozes/factonio')
+    ui.set(['default_branch', 'develop'])
+    const d = deferred<unknown>()
+    ui.setRest(() => d.promise)
+    const stale = formOf(ui.tree)
+    const pending = [ui.submitPending(), ui.submitPending()]
+    for (const action of ['cancel-edit', 'reset-edit']) (formBtn(stale, action).props['onClick'] as () => void)()
+    const esc = keydown(stale, 'Escape')
+    ui.render()
+    expect([ui.rests().length, esc.prevented, vals(ui.ed())['default_branch']]).toEqual([1, false, 'develop'])
+    d.resolve({ ok: true })
+    await Promise.all(pending)
+    ui.render()
+    expect([ui.rests(), ui.editor()]).toEqual([patch('tozes-factonio', { default_branch: 'develop' }), null])
+  })
+
   test('clearing overrides PATCHes null and falls back to refetch without invalidateQueries', async () => {
     const ui = new ReposUi(DATA)
     Reflect.deleteProperty(ui.m.client, 'invalidateQueries')

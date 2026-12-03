@@ -20,7 +20,12 @@ from .store_kanban import (
     query_local_verify_cards as query_local_verify_cards,
     query_panel_tasks as query_panel_tasks,
 )
-from .trail import query_decisions as query_decisions, query_decisions_safe as query_decisions_safe
+from .trail import (
+    query_decisions as _trail_query_decisions,
+    query_decisions as query_decisions,
+    query_decisions_by_name_safe as query_decisions_by_name_safe,
+    query_decisions_safe as query_decisions_safe,
+)
 from .validators import FULL_SHA_LOWER_PATTERN, FULL_SHA_RE, validate_unit_slug
 from .vocabulary import (
     ARENA_TARGETS,
@@ -746,6 +751,18 @@ def _mechanical_checks_row_matches(ev: Mapping[str, Any], *, branch: str, base_b
             and (ev.get("branch"), ev.get("base_branch"), ev.get("head_sha")) == (branch, base_branch, sha))
 
 
+def _spawn_verify_rows(
+    workstream: Optional[str], db_path: Optional[Path], *, include_superseded: Optional[bool] = None
+) -> Optional[list[dict[str, Any]]]:
+    """Every ``spawn_verify`` row of ``workstream`` (unwindowed, so >500 newer verify rows never hide it); ``None``
+    when `trail.db` is unreadable. A patched ``query_decisions`` seam keeps receiving the generic query."""
+    if query_decisions is _trail_query_decisions:
+        return query_decisions_by_name_safe("spawn_verify", workstream=workstream or None, phase="verify",
+                                            include_superseded=include_superseded, db_path=db_path)
+    return query_decisions_safe(workstream=workstream or None, phase="verify", limit=500, db_path=db_path,
+                                include_superseded=include_superseded, query_fn=query_decisions)
+
+
 def _mechanical_only_status(
     standard: list[dict[str, Any]],
     *,
@@ -761,8 +778,7 @@ def _mechanical_only_status(
     counts. It passes only with no Black-Box card ids, the exact ``(branch, base_branch, head_sha)`` target and a
     `valid_mechanical_checks_receipt`; any mismatch or malformed receipt is ``failed`` (fail closed)."""
     code_ids = {str(c["task_id"]) for c in standard if c["phase"] == "verify-code"}
-    rows = query_decisions_safe(workstream=workstream or None, phase="verify", limit=500, db_path=trail_db,
-                                include_superseded=False, query_fn=query_decisions)
+    rows = _spawn_verify_rows(workstream, trail_db, include_superseded=False)
     if rows is None:
         return "none"
     for row in rows:
@@ -962,8 +978,7 @@ def expected_panel_lane_ids(
 ) -> Optional[list[str]]:
     """Every task id ``spawn_verification_pair`` recorded in `trail.db` for ``panel_id``; ``None`` if unknown."""
     workstream = next((lane.get("workstream") for lane in lanes if lane.get("workstream")), None)
-    rows = query_decisions_safe(workstream=workstream or None, phase="verify", limit=500, db_path=db_path,
-                                query_fn=query_decisions)
+    rows = _spawn_verify_rows(workstream, db_path)
     if rows is None:
         return None
     for row in rows:

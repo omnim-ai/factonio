@@ -12,7 +12,7 @@ import { workstreamMode } from '../../pure/panels'
 import { mergeDecisionPages, trailQueryPlan, withFilteredPage } from '../../pure/decisions'
 import { describeSaveError } from '../../pure/repos'
 import { trailWorkstreamLabel, withNameSearch, workstreamNamesOf } from '../../pure/summaries'
-import { buildSupersessionChains, canonicalDecision, isAttentionDecision, isRoutineDecision, summarizeTrailAudit, trailDecisions, trailGithubRepo, trailImportance, trailWorkstreamCounts, trailWsLabel } from '../../pure/trail'
+import { buildSupersessionChains, canonicalDecision, classifyDecisionLookupError, isAttentionDecision, isRoutineDecision, summarizeTrailAudit, trailDecisions, trailGithubRepo, trailImportance, trailWorkstreamCounts, trailWsLabel } from '../../pure/trail'
 import type { Repo, ReposPayload, TrailAuditPayload, TrailDecision, TrailPayload } from '../../types/domain'
 import { type DecisionRowProps, isBadgedMode } from './DecisionRow'
 import { LogDecisionModal } from './LogDecisionModal'
@@ -20,7 +20,7 @@ import { TrailAuditBanner } from './TrailAuditBanner'
 import { type TrailFilterKey, type TrailViewFilters, TrailFilterBar } from './TrailFilterBar'
 import { TrailHeader } from './TrailHeader'
 import { type TrailFoldItem, type TrailLedgerChip, type TrailLedgerState, TrailLedger } from './TrailLedger'
-import { useTrailState } from './useTrailState'
+import { type TrailJumpError, useTrailState } from './useTrailState'
 
 type TrailQuery = UseQueryResult<TrailPayload>
 type AuditQuery = UseQueryResult<TrailAuditPayload>
@@ -89,14 +89,14 @@ function trailFilterChips(f: TrailViewFilters, wsLabel: (t: string) => string, m
   return chips.filter((c): c is TrailLedgerChip => !!c)
 }
 
-function trailAlertShell(key: string, error: unknown, lead: ReactNode, onRetry: () => unknown): ReactNode {
+function trailAlertShell(key: string, error: unknown, lead: ReactNode, onRetry: () => unknown, route = 'GET /trail'): ReactNode {
   const errStatus = describeSaveError(error).status
   return <div key={key} className="fc-alert fc-trail-alert" role="alert" data-alert={key}>
     <Icon name="attention" />
     <div className="fc-trail-alert-body">
       {lead}
       {errStatus
-          ? [' ', <span key="r" className="fc-mono">{'GET /trail'}</span>, ' returned ', <span key="s" className="fc-mono">{String(errStatus)}</span>, '.']
+          ? [' ', <span key="r" className="fc-mono">{route}</span>, ' returned ', <span key="s" className="fc-mono">{String(errStatus)}</span>, '.']
           : ' The Decision Trail could not be reached.'}
       {' Nothing was changed.'}
     </div>
@@ -121,6 +121,41 @@ function trailAlert(query: TrailQuery, hasData: boolean, onRetry: () => unknown)
 function signalAlert(signalOn: boolean, signalQ: TrailQuery, onRetry: () => unknown): ReactNode {
   if (!signalOn || !signalQ?.isError) return null
   return trailAlertShell('signal-alert', signalQ.error, [<b key="b">{'Couldn’t load the filtered decisions.'}</b>, ' Showing loaded matches only.'], onRetry)
+}
+
+// A Show decision lookup that failed (5xx / network): surfaced with a Retry, never masked as "not found".
+function jumpAlert(jump: TrailJumpError | null, onRetry: (jump: TrailJumpError) => unknown): ReactNode {
+  if (!jump) return null
+  return trailAlertShell('jump-alert', jump.error, <b key="b">{`Couldn’t load decision ${jump.id}.`}</b>, () => onRetry(jump), jump.route)
+}
+
+// A failed decision lookup request, tagged with the route that actually failed (the row or the wide fallback page).
+class TrailLookupError extends Error {
+  readonly route: string
+  readonly failure: unknown
+  constructor(route: string, failure: unknown) {
+    super(`${route} failed`)
+    this.route = route
+    this.failure = failure
+  }
+}
+
+async function lookupRequest<T>(route: string, request: () => Promise<T>): Promise<T> {
+  try {
+    return await request()
+  } catch (error) {
+    throw new TrailLookupError(route, error)
+  }
+}
+
+// A thrown lookup failure as its failing route and underlying error.
+const lookupFailure = (error: unknown, id: string) =>
+  error instanceof TrailLookupError ? { route: error.route, error: error.failure } : { route: `GET /trail/${id}`, error }
+
+// The live-region text for a failed single-decision lookup.
+function lookupFailedMsg(what: string, id: string, failure: { route: string; error: unknown }) {
+  const status = describeSaveError(failure.error).status
+  return `Could not load ${what} ${id}: ${status ? `${failure.route} returned ${status}` : 'the Decision Trail could not be reached'}.`
 }
 
 // While the first page loads, the ledger region is announced as busy.
@@ -322,36 +357,54 @@ export function TrailSection({ ctx, reposQ, openAuditTick, routeWorkstream = rou
     s.setMsg(`${SIGNAL_PRESETS.find(x => x[0] === p)?.[1] || p}: ${shownMsg({ ...filters, preset: p })} shown.`)
   }
 
-  // Single-row lookup; older hosts without GET /trail/{id} fall back to one wide unscoped /trail page.
+  const wideLookup = async (id: string) =>
+    trailDecisions(await lookupRequest('GET /trail?limit=1000', () => ctx.rest<TrailPayload>('/trail?limit=1000'))).find((d: TrailDecision) => d.id === id) || null
+  // Single-row lookup. Only rollout skew (an older host without GET /trail/{id}: 405, a generic 404 or a
+  // list body) falls back to one wide unscoped /trail page; a missing row is null; 5xx / network errors throw.
   const fetchDecision = async (id: string, mayBeOutside: boolean): Promise<TrailDecision | null> => {
+    let res: { decision?: TrailDecision | null } | null
     try {
-      const res = await ctx.rest<{ decision?: TrailDecision | null } | null>(`/trail/${encodeURIComponent(id)}`)
-      const found = res?.decision
-      if (found?.id === id) return canonicalDecision(found)
+      res = await ctx.rest<{ decision?: TrailDecision | null } | null>(`/trail/${encodeURIComponent(id)}`)
     } catch (err) {
-      if (describeSaveError(err).status === 404) return null
+      const kind = classifyDecisionLookupError(err)
+      if (kind === 'error') throw new TrailLookupError(`GET /trail/${id}`, err)
+      return kind === 'fallback' && mayBeOutside ? wideLookup(id) : null
     }
-    if (!mayBeOutside) return null
-    return trailDecisions(await ctx.rest<TrailPayload>('/trail?limit=1000')).find((d: TrailDecision) => d.id === id) || null
+    const found = res?.decision
+    if (found?.id === id) return canonicalDecision(found)
+    return mayBeOutside ? wideLookup(id) : null
+  }
+  // A lookup outside the loaded rows: the row, or null once a miss / failure was announced (and a failure shown).
+  const lookupForJump = async (id: string, seq: number, announce: string | undefined): Promise<TrailDecision | null> => {
+    s.pendingJump.current = null
+    s.setMsg(`Loading ${id}…`)
+    let target: TrailDecision | null
+    try {
+      target = await fetchDecision(id, true)
+    } catch (thrown) {
+      if (seq !== s.jumpSeq.current) return null
+      const failure = lookupFailure(thrown, id)
+      s.setMsg(lookupFailedMsg('decision', id, failure))
+      s.setJumpError({ id, announce, ...failure })
+      return null
+    }
+    if (seq !== s.jumpSeq.current) return null
+    if (!target) s.setMsg(`Could not load decision ${id}.`)
+    return target
   }
   // Clear the filters (Show decision), unfold and open the row, then scroll, focus and flash it.
   const jumpTo = async (id: string, announce?: string) => {
-    const seq = ++s.jumpSeq.current
     const hadFilters = !visible.some(d => d.id === id)
     s.resetFilters()
+    // After resetFilters (which invalidates any pending lookup), so this jump owns the latest sequence.
+    const seq = ++s.jumpSeq.current
     s.setPreset('all')
     s.setReveal(id)
     s.setOpen(cur => ({ ...cur, [id]: true }))
     let target: TrailDecision | null = all.find(d => d.id === id) || null
     if (!target) {
-      s.pendingJump.current = null
-      s.setMsg(`Loading ${id}…`)
-      target = await fetchDecision(id, true).catch(() => null)
-      if (seq !== s.jumpSeq.current) return
-      if (!target) {
-        s.setMsg(`Could not load decision ${id}.`)
-        return
-      }
+      target = await lookupForJump(id, seq, announce)
+      if (!target) return
       const row = target
       s.setPinned(cur => ({ ...cur, [row.id]: row }))
     }
@@ -368,7 +421,10 @@ export function TrailSection({ ctx, reposQ, openAuditTick, routeWorkstream = rou
       const missing = buildSupersessionChains([...map.values()])[rootId]?.missing || []
       const nextId = missing[0]
       if (nextId === undefined) break
-      const row = await fetchDecision(nextId, true).catch(() => null)
+      const row = await fetchDecision(nextId, true).catch((error: unknown) => {
+        s.setMsg(lookupFailedMsg('prior decision', nextId, lookupFailure(error, nextId)))
+        return null
+      })
       if (!row) {
         s.setChainFailed(cur => ({ ...cur, [rootId]: true }))
         break
@@ -404,6 +460,7 @@ export function TrailSection({ ctx, reposQ, openAuditTick, routeWorkstream = rou
 
   const alert = trailAlert(query, hasData, () => retryQuery(query, queryClient, queryKey))
   const filterAlert = signalAlert(signalOn, signalQ, () => retryQuery(signalQ, queryClient, signalKey))
+  const lookupAlert = jumpAlert(s.jumpError, (jump: TrailJumpError) => jumpTo(jump.id, jump.announce))
   const ledgerLoading = isLedgerLoading(loading, hasData, visible.length, signalOn, signalQ)
 
   // A row with a ready human Workstream name always shows it; slug-only chips stay behind the filters.
@@ -452,6 +509,7 @@ export function TrailSection({ ctx, reposQ, openAuditTick, routeWorkstream = rou
     <TrailAuditBanner key="audit" audit={audit} hasData={hasData} open={s.auditOpen} onToggle={() => s.setAuditOpen(!s.auditOpen)} onShow={(id: string) => jumpTo(id, 'Filters cleared · showing the flagged decision')} />
     {alert}
     {filterAlert}
+    {lookupAlert}
     {empty
         ? null
         : <TrailFilterBar key="bar" filters={filters} controlsOff={controlsOff} hasData={hasData} loading={ledgerLoading} counts={{ visible: visible.length + revealedN, routineHidden: scope.routineHidden, supersededHidden, attnN: scope.attnN, scopeN: scope.n, phaseN: (p: string) => scope.phases.get(p) || 0 }} facets={facets} wsOptionLabel={wsOptionLabel} onPreset={onPreset} onQuery={s.onQuery} onFilter={onFilter} onShowSup={s.onShowSup} />}

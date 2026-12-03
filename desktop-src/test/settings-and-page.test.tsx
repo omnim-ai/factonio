@@ -634,6 +634,17 @@ describe('status-bar pill', () => {
     expect(pill({ running: 0, blocked: 0, triage: 0, unresolved_attention: 0 })).toEqual(idle)
     expect(pill(undefined)).toEqual(idle)
   })
+
+  test('a failed GET /status reads unavailable without counts and stale (red kept) with cached counts', () => {
+    const pill = (data: Rec | undefined, error: unknown) => {
+      env.queryData = { status: { data, isLoading: false, isError: true, error } as QueryResult }
+      const b = get(mountArea('status-pill').render(), n => n.type === 'button')
+      return [b.props['data-state'], get(b, n => n.type === 'span' && cls(n).startsWith('fc-dot')).props['className'], normText(b), b.props['title']]
+    }
+    expect(pill(undefined, new Error('503: {"detail":"down"}'))).toEqual(['error', 'fc-dot fc-dot-amber', 'Factonio unavailable', 'Factonio status unavailable: GET /status returned 503. Show Factonio sidebar'])
+    expect(pill({ ok: true, counts: { running: 1, unresolved_attention: 2 } }, new TypeError('Failed to fetch')))
+      .toEqual(['stale', 'fc-dot fc-dot-red', 'Factonio 1 run · 2 attn · stale', 'Couldn’t refresh Factonio status: GET /status could not be reached; showing the last known counts. Show Factonio sidebar'])
+  })
 })
 
 // --- ::your-turn Mark Done -----------------------------------------------------------------------
