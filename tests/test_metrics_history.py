@@ -1642,5 +1642,98 @@ class TestMergedPrVerifyParentFolding(unittest.TestCase):
             self.assertEqual(res["counts"]["unresolved_attention"], 0)
 
 
+
+def _mp_card(cid: str, phase: str, *, pr: int | None = None, parents: tuple[str, ...] = (), **extra: Any) -> dict[str, Any]:
+    card: dict[str, Any] = {"id": cid, "phase": phase, "status": "done", "tenant": "ws", "parents": list(parents), **extra}
+    if pr is not None:
+        card["pr"] = {"repo": "Acme/API", "number": pr}
+    return card
+
+
+class TestMergedPrParentInheritanceCore(unittest.TestCase):
+    """Pure-core parity with desktop ``canUseInheritedKey``: targetless Build never joins a merged PR unit."""
+
+    MERGED = ({"repo": "acme/api", "number": 9},)
+
+    def _key(self, card_id: str, cards: list[dict[str, Any]], merged: Any = ()) -> str:
+        from factonio.metrics.cards import _card_unit_key
+
+        by_id = {c["id"]: c for c in cards}
+        return _card_unit_key(by_id[card_id], by_id, merged_prs=merged)
+
+    def _board(self, build: str, code: str, unit: str | None = None, **kid: Any) -> list[dict[str, Any]]:
+        stamp = {"unit": unit} if unit else {}
+        kid.setdefault("parents", ("vc",))
+        return [
+            _mp_card("b", build, pr=9, created_at=1, **stamp),
+            _mp_card("vc", code, pr=9, created_at=2, verdict="pass", parents=("b",), **stamp),
+            _mp_card("k", build, created_at=3, **{"status": "running", **stamp, **kid}),
+        ]
+
+    def test_verify_and_build_parents_across_eras_and_stamps(self):
+        for build in ("implement", "build"):
+            for code in ("verify-diff", "verify-code"):
+                for unit in (None, "u1"):
+                    for parents in (("vc",), ("b",)):
+                        with self.subTest(build=build, code=code, unit=unit, parents=parents):
+                            cards = self._board(build, code, unit, parents=parents)
+                            legacy = "card:k" if parents == ("b",) and not unit else "pr:acme/api#9"
+                            self.assertEqual(self._key("k", cards), legacy)
+                            self.assertEqual(self._key("k", cards, self.MERGED), "card:k")
+                            self.assertEqual(self._key("k", cards, iter(self.MERGED)), "card:k")
+                            self.assertEqual(self._key("k", cards, [{"repo": "acme/api", "number": 8}]), legacy)
+
+    def test_targetless_verify_settles_and_verify_of_child_joins_child(self):
+        cards = self._board("build", "verify-code") + [
+            _mp_card("tv", "verify-behavior", created_at=4, status="blocked", parents=("b",)),
+            _mp_card("kv", "verify-code", created_at=5, verdict="reject", parents=("k",)),
+        ]
+        self.assertEqual(self._key("tv", cards, self.MERGED), "pr:acme/api#9")
+        self.assertEqual(self._key("kv", cards, self.MERGED), "card:k")
+
+    def test_multi_hop_and_multi_parent_fall_through(self):
+        base = self._board("build", "verify-code")[:2] + [
+            _mp_card("o", "verify-code", pr=10, created_at=1, verdict="reject"),
+            _mp_card("h", "verify-code", created_at=2, parents=("b",)),
+            _mp_card("d", "verify-code", created_at=2),
+        ]
+
+        def with_parents(*parents: str) -> list[dict[str, Any]]:
+            return base + [_mp_card("k", "build", created_at=3, status="running", parents=parents)]
+
+        self.assertEqual(self._key("k", with_parents("h"), self.MERGED), "card:k")
+        self.assertEqual(self._key("k", with_parents("h")), "pr:acme/api#9")
+        self.assertEqual(self._key("k", with_parents("vc", "o"), self.MERGED), "pr:acme/api#10")
+        self.assertEqual(self._key("k", with_parents("o", "vc"), self.MERGED), "pr:acme/api#10")
+        self.assertEqual(self._key("k", with_parents("d", "vc", "h"), self.MERGED), "card:k")
+        self.assertEqual(self._key("k", with_parents("d", "o")), "pr:acme/api#10")
+
+    def test_deep_and_cyclic_chains_stay_iterative(self):
+        chain = [_mp_card(f"t_{i}", "verify-code", parents=(f"t_{i + 1}",)) for i in range(3000)]
+        chain.append(_mp_card("t_3000", "build", pr=9))
+        chain.insert(0, _mp_card("kid", "build", parents=("t_0",)))
+        self.assertEqual(self._key("kid", chain), "pr:acme/api#9")
+        self.assertEqual(self._key("kid", chain, self.MERGED), "card:kid")
+        self.assertEqual(self._key("t_0", chain, self.MERGED), "pr:acme/api#9")
+        cyc = [_mp_card("x", "build", parents=("y",)), _mp_card("y", "verify-code", parents=("x",))]
+        self.assertEqual((self._key("x", cyc, self.MERGED), self._key("y", cyc, self.MERGED)), ("card:x", "card:x"))
+
+    def test_unresolved_attention_counts_blocked_triage_needs_input_children(self):
+        from factonio.metrics.cards import _unresolved_attention_count
+
+        kids = ({"status": "blocked", "block_kind": "transient"}, {"status": "triage"}, {"status": "blocked", "block_kind": "needs_input"})
+        for build in ("implement", "build"):
+            for kid in kids:
+                for parents in (("vc",), ("b",)):
+                    with self.subTest(build=build, kid=kid, parents=parents):
+                        cards = self._board(build, "verify-code", "u1", parents=parents, **kid)
+                        merged = {"ws": self.MERGED}
+                        self.assertEqual(_unresolved_attention_count(cards, merged_prs_by_tenant=merged), 1)
+        open_retry = self._board("build", "verify-code")
+        open_retry[1]["verdict"] = "reject"
+        self.assertEqual(_unresolved_attention_count(open_retry, merged_prs_by_tenant={"ws": ()}), 0)
+        self.assertEqual(_unresolved_attention_count(open_retry, merged_prs_by_tenant={"ws": self.MERGED}), 0)
+
+
 if __name__ == "__main__":
     unittest.main()
