@@ -290,6 +290,30 @@ describe('Decision History lineage', () => {
     expect(must(f.chain).items.map(i => i.id)).toEqual([w.original])
   })
 
+  test('405 and a generic missing-route 404 fall back to the wide page; 5xx / network errors never do', async () => {
+    const lookup = async (fail: () => never) => {
+      const w = windowFixture()
+      answerTrail(() => ok(w.page))
+      const m = mountDash(mockRest(w.responses, { [`/trail/${w.original}`]: fail }))
+      let tree = m.render()
+      m.rests.length = 0
+      await toggleChain(tree, w.correction)
+      await tick()
+      tree = m.render()
+      return { ...chainSnap(m, tree, w.correction), live: live(tree), original: w.original }
+    }
+    for (const err of ['405: {"detail":"Method Not Allowed"}', '404: {"detail":"Not Found"}']) {
+      const f = await lookup(() => { throw new Error(err) })
+      expect([err, f.rests, must(f.chain).items.map(i => i.id)]).toEqual([err, [`/trail/${f.original}`, '/trail?limit=1000'], [f.original]])
+    }
+    const e = await lookup(() => { throw new Error('503: {"detail":"trail.db unreadable"}') })
+    expect(e.rests).toEqual([`/trail/${e.original}`])
+    expect(must(e.chain).items).toEqual([{ id: null, missing: e.original, text: `Prior decision ${e.original} could not be loaded.` }])
+    expect(e.live).toBe(`Could not load prior decision ${e.original}: GET /trail/${e.original} returned 503.`)
+    const n = await lookup(() => { throw new TypeError('Failed to fetch') })
+    expect([n.rests, n.live]).toEqual([[`/trail/${n.original}`], `Could not load prior decision ${n.original}: the Decision Trail could not be reached.`])
+  })
+
   test('a prior in another tenant resolves without leaving the server scope', async () => {
     const s = scopeFixture()
     expect(s.scoped.decisions.map(d => d['id'])).not.toContain(s.original)
@@ -367,6 +391,34 @@ describe('Show decision', () => {
     expect(b.row).toEqual(['d_probe_450', 'true', 'true'])
     expect(b.scroll).toEqual([['trail-d_probe_450', SMOOTH]])
     expect(b.focus).toEqual(['Collapse evidence for Design approved'])
+  })
+
+  test('a failed lookup (5xx) shows a jump alert whose Retry follows the decision once the trail recovers', async () => {
+    const id = 'd_probe_450'
+    let down = true
+    const alertOf = (tree: unknown) => find(sec(tree), byAttr('data-alert', 'jump-alert'))?.node ?? null
+    const jumpAlert = (tree: unknown) => { const n = alertOf(tree); return n && { role: n.props['role'], text: normText(n) } }
+    const rows = Array.from({ length: 200 }, (_, i) => probe(i))
+    const audit = { ok: true, clean: false, inspected: 500, findings: [{ kind: 'missing_evidence', decision_id: id, message: 'No proof.' }] }
+    answerTrail(routeTrail({ decisions: rows, summary: summaryOf(500, 0), filters: {} }, audit))
+    const m = mountDash(mockRest({}, { [`/trail/${id}`]: () => { if (down) throw new Error('502: {"detail":"Bad Gateway"}'); return { decision: probe(450) } } }))
+    let tree = m.render()
+    trailAction(tree, 'toggle-audit')
+    tree = m.render()
+    m.rests.length = 0
+    await showDecision(tree, id)
+    await tick()
+    tree = m.render()
+    expect(m.rests.map(r => r.path)).toEqual([`/trail/${id}`])
+    expect(jumpAlert(tree)).toEqual({ role: 'alert', text: `Couldn’t load decision ${id}. GET /trail/${id} returned 502 . Nothing was changed. Retry` })
+    expect(live(tree)).toBe(`Could not load decision ${id}: GET /trail/${id} returned 502.`)
+    down = false
+    await Promise.all(fire(find(must(alertOf(tree)), byAttr('data-action', 'retry'))).results)
+    await tick()
+    for (let i = 0; i < 3; i++) tree = m.render()
+    expect(jumpAlert(tree)).toBeNull()
+    expect(rowOf(tree, id) ? rowFlags(must(rowOf(tree, id))) : null).toEqual([id, 'true', 'true'])
+    expect(live(tree)).toBe('Filters cleared · showing the flagged decision')
   })
 
   test('a stale lookup is dropped when another decision is followed first', async () => {

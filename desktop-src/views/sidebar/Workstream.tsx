@@ -156,6 +156,8 @@ interface WorkstreamBodyArgs {
   needsHuman: (c: Card) => boolean
   onReport: (() => void) | null
   setModal: (modal: WsModal | null) => void
+  /** A non-destructive stale-refresh banner above the cached cards, if the last refresh failed. */
+  stale: ReactNode
 }
 
 // The shared framing strip shows whenever the workstream has framing cards or is an investigation.
@@ -191,6 +193,7 @@ function workstreamBody(a: WorkstreamBodyArgs) {
   const fo = disc(`frame:${key}`, part.framing.defaultOpen)
   return <div key="body" className="fc-sb-ws-body" id={a.bodyId}>
     {[
+      a.stale,
       framingStrip(a, arenas, renderCard, designAwaiting, fo),
       ...units,
       filtering ? null : <TrailStrip key="trail" tenant={ws.tenant || ''} trail={ui.trail} open={!!ui.trailOpen[key]} onToggle={() => ui.setTrailOpen({ ...ui.trailOpen, [key]: !ui.trailOpen[key] })} />
@@ -263,12 +266,12 @@ export function Workstream({ ctx, ws, ui }: { ctx: PluginContext; ws: Workstream
   const archive = useWorkstreamArchive({ ctx, tenant: ws.tenant, bodyId: wsBodyId(ws.tenant || '__ungrouped'), canArchive, count: ws.wsCards.length, onArchived: () => setArchivedIds(new Set(ws.wsCards.map((c: Card) => c.id))) })
   // Hidden as soon as the archive succeeds; a card created afterwards brings the workstream back.
   if (archivedIds && ws.wsCards.every((c: Card) => archivedIds.has(c.id))) return null
-  return <WorkstreamSection ctx={ctx} ws={ws} ui={ui} archive={archive} />
+  return <WorkstreamSection ctx={ctx} ws={ws} ui={ui} archive={archive} stale={null} />
 }
 
 // One workstream's header and body; the Archive controller is owned by the caller, so it (and its
 // single-flight guard) survives a summary workstream's switch from loading to loaded detail.
-function WorkstreamSection({ ctx, ws: wsIn, ui, archive }: { ctx: PluginContext; ws: WorkstreamGroup; ui: SidebarUi; archive: WsArchive }) {
+function WorkstreamSection({ ctx, ws: wsIn, ui, archive, stale }: { ctx: PluginContext; ws: WorkstreamGroup; ui: SidebarUi; archive: WsArchive; stale: ReactNode }) {
   const [modal, setModal] = useState<WsModal | null>(null)
   const key = wsIn.tenant || '__ungrouped'
   const bodyId = wsBodyId(key)
@@ -293,7 +296,7 @@ function WorkstreamSection({ ctx, ws: wsIn, ui, archive }: { ctx: PluginContext;
   return <section {...sectionProps}>
     {[
       ...head,
-      workstreamBody({ ctx, ws, ui, wsKey: key, bodyId, part, panels, mode, trailRows, filtering, designOf, needsHuman, onReport, setModal }),
+      workstreamBody({ ctx, ws, ui, wsKey: key, bodyId, part, panels, mode, trailRows, filtering, designOf, needsHuman, onReport, setModal, stale }),
       modalEl
     ]}
   </section>
@@ -346,14 +349,25 @@ function detailPending(bodyId: string) {
   </div>
 }
 
+function detailBanner(role: string, text: string, retry: () => unknown) {
+  return <div key={role} className="fc-sb-banner" role="status" data-role={role}>
+    <Icon name="attention" />
+    <span>{text}</span>
+    <button type="button" className="fc-sb-btn" data-action="retry-ws" onClick={() => { retry() }}>{'Retry'}</button>
+  </div>
+}
+
 function detailFailed(bodyId: string, retry: () => unknown) {
   return <div key="body" className="fc-sb-ws-body" id={bodyId}>
-    <div className="fc-sb-banner" role="status" data-role="ws-detail-error">
-      <Icon name="attention" />
-      <span>{'Couldn’t load this workstream’s cards.'}</span>
-      <button type="button" className="fc-sb-btn" data-action="retry-ws" onClick={() => { retry() }}>{'Retry'}</button>
-    </div>
+    {detailBanner('ws-detail-error', 'Couldn’t load this workstream’s cards.', retry)}
   </div>
+}
+
+// A failed background refresh of loaded detail: the cached cards stay, with this notice and a Retry.
+function detailStale(dataUpdatedAt: number, retry: () => unknown) {
+  const updated = Number(dataUpdatedAt) || 0
+  const mins = updated ? Math.max(0, Math.round((Date.now() - updated) / 60000)) : null
+  return detailBanner('ws-detail-stale', `Couldn’t refresh this workstream’s cards. Showing results from ${mins == null ? 'earlier' : `${mins} min ago`}.`, retry)
 }
 
 // Tier 2: an expanded workstream's cards; collapsed ones never fetch, and collapsing pauses the poll.
@@ -417,7 +431,8 @@ export function SummaryWorkstream({ ctx, summary, sessionId, ui, poll, visible, 
   if (data != null) {
     const cardAnchorMs = cardTimerAnchorMs(visible, !!detail.query.isError, detail.query.dataUpdatedAt)
     const detailUi: SidebarUi = { ...ui, wsOpen: { ...ui.wsOpen, [key]: true }, workstreams: data.workstreams, arenas: data.arenas, cardAnchorMs }
-    return <WorkstreamSection ctx={ctx} ws={detailGroup(data, h.tenant, summary.repo, detailUi)} ui={detailUi} archive={archive} />
+    const stale = detail.query.isError ? detailStale(detail.query.dataUpdatedAt, detail.retry) : null
+    return <WorkstreamSection ctx={ctx} ws={detailGroup(data, h.tenant, summary.repo, detailUi)} ui={detailUi} archive={archive} stale={stale} />
   }
   const body = detail.query.isError ? detailFailed(bodyId, detail.retry) : detailPending(bodyId)
   return summarySection({ h, open, humanTurn, bodyId, archive, body, onToggle: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }) })

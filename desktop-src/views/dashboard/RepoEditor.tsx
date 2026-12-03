@@ -208,7 +208,7 @@ interface RepoEdFootProps {
   onReset: () => void
 }
 
-function repoEdFoot({ saving, count, errorCount, apiError, status, onCancel, onReset }: RepoEdFootProps) {
+function RepoEdFoot({ saving, count, errorCount, apiError, status, onCancel, onReset }: RepoEdFootProps) {
   return <div className="fc-ed-foot">
     <div className={status.msgClass} aria-live="polite">{status.msg}</div>
     <button type="button" className="fc-btn" data-action="cancel-edit" disabled={saving} onClick={onCancel}>
@@ -250,6 +250,9 @@ export function RepoEditor({ ctx, repo, defaults, reposQ, editorId, saving, setS
   const branchRef = useRef<HTMLInputElement>(null)
   const roundsRef = useRef<HTMLInputElement>(null)
   const rebuildRef = useRef<HTMLInputElement>(null)
+  // Single-flight PATCH: `saving` only lands on the next render, so a double submit checks this ref.
+  const inflightRef = useRef(false)
+  const locked = () => saving || inflightRef.current
 
   // Focus moves to the Default branch input when the editor opens.
   useEffect(() => {
@@ -281,8 +284,15 @@ export function RepoEditor({ ctx, repo, defaults, reposQ, editorId, saving, setS
   }
 
   const cancel = () => {
-    if (saving) return
+    if (locked()) return
     onClose()
+  }
+
+  const reset = () => {
+    if (locked()) return
+    setEdits({})
+    setErrors({})
+    setApiError(null)
   }
 
   // Validation gate: flags every invalid field (and focuses the first) or clears stale flags.
@@ -300,9 +310,10 @@ export function RepoEditor({ ctx, repo, defaults, reposQ, editorId, saving, setS
 
   const submit = async (e: FormEvent<HTMLFormElement>) => {
     e?.preventDefault?.()
-    if (saving) return
+    if (locked()) return
     if (!acceptDraft()) return
     if (!count) return
+    inflightRef.current = true
     setApiError(null)
     setSaving(true)
     try {
@@ -311,6 +322,8 @@ export function RepoEditor({ ctx, repo, defaults, reposQ, editorId, saving, setS
       setApiError(describeSaveError(err))
       setSaving(false)
       return
+    } finally {
+      inflightRef.current = false
     }
     refreshRepos(queryClient, reposQ)
     host.notify({ kind: 'info', message: 'Saved settings for ' + (repo.repo || repo.slug) })
@@ -355,7 +368,7 @@ export function RepoEditor({ ctx, repo, defaults, reposQ, editorId, saving, setS
   const label = repo.repo || repo.slug
   return <RepoPanel slug={repo.slug} panel="editor">
     <form className="fc-ed" id={editorId} aria-label={`Edit settings for ${label}`} aria-busy={saving ? 'true' : undefined} noValidate={true} onSubmit={submit} onKeyDown={(e: KeyboardEvent<HTMLFormElement>) => {
-        if (e?.key === 'Escape' && !saving) {
+        if (e?.key === 'Escape' && !locked()) {
           e.preventDefault?.()
           e.stopPropagation?.()
           cancel()
@@ -367,7 +380,7 @@ export function RepoEditor({ ctx, repo, defaults, reposQ, editorId, saving, setS
         {repoEdDesignRow(field, select, hints, defaults)}
         {repoEdRebuildRow(field, rebuildRef)}
       </fieldset>
-      {repoEdFoot({ saving, count, errorCount, apiError, status, onCancel: cancel, onReset: () => { setEdits({}); setErrors({}); setApiError(null) } })}
+      <RepoEdFoot saving={saving} count={count} errorCount={errorCount} apiError={apiError} status={status} onCancel={cancel} onReset={reset} />
     </form>
   </RepoPanel>
 }

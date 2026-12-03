@@ -8,6 +8,13 @@ export interface TrailModalState {
   target: TrailDecision | null
 }
 
+/** A Show decision lookup that failed (5xx / network), kept for its Retry until the next jump or filter reset. */
+export interface TrailJumpError {
+  id: string
+  announce: string | undefined
+  error: unknown
+}
+
 // Decision History view state: filters, pagination, per-row disclosure, supersession chains, deep
 // jumps and the Log Human Decision modal. State-only actions live here; data-dependent ones in TrailSection.
 export function useTrailState(routeTenant: string | null) {
@@ -33,6 +40,7 @@ export function useTrailState(routeTenant: string | null) {
   const [msg, setMsg] = useState('')
   const [pinned, setPinned] = useState<Record<string, TrailDecision>>({})
   const [modal, setModal] = useState<TrailModalState | null>(null)
+  const [jumpError, setJumpError] = useState<TrailJumpError | null>(null)
   const headingRef = useRef<HTMLHeadingElement | null>(null)
   const rowEls = useRef<Record<string, HTMLLIElement | null>>({})
   const chevEls = useRef<Record<string, HTMLButtonElement | null>>({})
@@ -54,7 +62,7 @@ export function useTrailState(routeTenant: string | null) {
   // render: effects can depend on them without re-running.
   const actions = useMemo(() => {
     const resetFilters = () => {
-      setRepo(''); setTenant(''); setPhase(''); setQ(''); setQServer(''); setScoped(null)
+      setRepo(''); setTenant(''); setPhase(''); setQ(''); setQServer(''); setScoped(null); setJumpError(null)
     }
     const clearAll = () => {
       resetFilters()
@@ -80,7 +88,7 @@ export function useTrailState(routeTenant: string | null) {
     preset, setPreset, q, qServer, repo, setRepo, tenant, setTenant, phase, setPhase, showSup, setShowSup,
     scoped, setScoped, limit, setLimit, shown, setShown, open, setOpen, tabs, setTabs, folds, setFolds,
     chains, setChains, chainLoading, setChainLoading, chainFailed, setChainFailed, auditOpen, setAuditOpen,
-    reveal, setReveal, flash, setFlash, msg, setMsg, pinned, setPinned, modal, setModal,
+    reveal, setReveal, flash, setFlash, msg, setMsg, pinned, setPinned, modal, setModal, jumpError, setJumpError,
     headingRef, rowEls, chevEls, pendingJump, flashTimer, jumpSeq,
     ...actions
   }

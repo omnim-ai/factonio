@@ -539,6 +539,7 @@ export interface HumanDecisionBody {
   card_id?: string
   supersedes_id?: string
   evidence?: unknown
+  idempotency_key?: string
 }
 
 /** Client-side Decision History filters. */

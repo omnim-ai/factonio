@@ -1028,7 +1028,9 @@ describe('Log Human Decision modal', () => {
     await pending
     tree = m.render()
     const posts = m.rests.filter(r => r.path === '/trail/decisions').map(r => r.opts)
-    expect(posts).toEqual([{ method: 'POST', body: { decision: 'override_gate', phase: 'gate', why: 'Flaky e2e accepted by owner.', confirmed: true, card_id: 't_bcf5502a', evidence: { pr_number: 12 } } }])
+    const key = bodyOf(posts[0] ?? undefined)['idempotency_key']
+    expect(key).toMatch(/^dk_[0-9a-f-]{36}$/)
+    expect(posts).toEqual([{ method: 'POST', body: { decision: 'override_gate', phase: 'gate', why: 'Flaky e2e accepted by owner.', confirmed: true, card_id: 't_bcf5502a', evidence: { pr_number: 12 }, idempotency_key: key } }])
     expect(Object.keys(bodyOf(posts[0] ?? undefined))).not.toContain('actor')
     expect(modalId(tree)).toBeNull()
     expect(live(tree)).toBe('Logged Human gate override')
@@ -1054,6 +1056,29 @@ describe('Log Human Decision modal', () => {
     expect([err.fields['decision']?.value, err.fields['why']?.value]).toEqual(['note', 'Context.'])
     keyOn(modal(tree), ESC)
     expect(modalId(m.render())).toBeNull()
+  })
+
+  test('retries reuse the attempt key until an edit; a double click posts once; a 422-unknown-key backend gets one keyless retry', async () => {
+    const { m, tree: t0 } = openLog()
+    let tree = fillOverride(m, t0)
+    const gate = deferred<undefined>()
+    let answer = (b: Rec): Promise<unknown> => (b['idempotency_key'] ? Promise.reject(new Error('503: {"detail":"trail.db unreadable"}')) : Promise.resolve({}))
+    m.setRest(async (p, o) => {
+      if (p !== '/trail/decisions') return {}
+      await gate.promise
+      return answer(bodyOf(o))
+    })
+    const clicks = [...modalAction(tree, 'append-decision').results, ...modalAction(tree, 'append-decision').results]
+    gate.resolve(undefined)
+    await Promise.all(clicks)
+    await Promise.all(modalAction(m.render(), 'append-decision').results)
+    setField(m.render(), 'why', 'Flaky e2e accepted by the owner.')
+    tree = m.render()
+    answer = b => Promise.reject(new Error(b['idempotency_key'] ? '422: {"detail":"Unknown field(s): idempotency_key. Allowed fields: why"}' : '503: down'))
+    await Promise.all(modalAction(tree, 'append-decision').results)
+    const keys = decisionPosts(m).map(b => b['idempotency_key'] ?? null)
+    expect([keys.length, keys[0] === keys[1], keys[1] === keys[2], keys[3]]).toEqual([4, true, false, null])
+    expect(readModal(m.render()).banner?.text).toBe('Not recorded (503). down Nothing was logged. Your entries are kept.')
   })
 
   test('Supersede… prefills supersedes_id, quotes the target and nests the original under its correction', async () => {
