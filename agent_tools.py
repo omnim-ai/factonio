@@ -1211,8 +1211,10 @@ _MERGE_PR_TOOL = ToolSpec(
 def _tool_publish_pr(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     if "body_file" in args:
         raise ValueError("factonio_publish_pr refused: body_file is not accepted; pass the PR body inline as body")
-    require_policy_clearance("factonio_publish_pr", args)
+    cleared_key = require_policy_clearance("factonio_publish_pr", args)
     ctx_args = _trail_context(args)
+    # An approved call publishes onto the base resolved at approval time, even if default_branch changed since.
+    base_branch = cleared_key[4] if cleared_key is not None else args.get("base_branch")
     # Pass raw values: publish_pr validates and records a refused trail row for bad input.
     return publish_pr(
         args.get("repo"),
@@ -1220,7 +1222,7 @@ def _tool_publish_pr(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         expected_head_sha=args.get("expected_head_sha"),
         title=args.get("title"),
         body=args.get("body"),
-        base_branch=args["base_branch"] if "base_branch" in args else None,
+        base_branch=base_branch,
         draft=args["draft"] if "draft" in args else False,
         remote=args["remote"] if "remote" in args else "origin",
         tenant=ctx_args["tenant"] or None,
