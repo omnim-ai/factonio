@@ -4,6 +4,7 @@ import { focusedSessionAtom, usePersistedChoice } from '../../api/host'
 import { TRAIL_QUERY_KEY, sidebarTrail } from '../../api/queries'
 import { useEffect, useQuery, useQueryClient, useState, useValue } from '../../api/runtime'
 import { Icon } from '../../components/Icons'
+import { cardTimerAnchorMs } from '../../pure/cardTimers'
 import { hasLiveChecks } from '../../pure/checkTimers'
 import { CARDS_POLL_MS, LIVE_CHECKS_POLL_MS, LIVE_TICK_MS, TRAIL_LIMIT } from '../../pure/constants'
 import { groupBy } from '../../pure/formatters'
@@ -151,7 +152,9 @@ export function ThreadCardsPane({ ctx, visible = true }: { ctx: PluginContext; v
   if (isLive !== live) setLive(isLive)
   const byTenant = groupBy(scoped, (c: Card) => c.tenant || '')
   const states = workstreamStates(byTenant, data, trail)
-  const ui = { status, wsOpen, setWsOpen, discOpen, setDiscOpen, cardOpen, setCardOpen, stageOpen, setStageOpen, trail, trailOpen, setTrailOpen, nowMs }
+  // Running-card timers tick from the snapshot's arrival, only while visible, focused and healthy.
+  const cardAnchorMs = cardTimerAnchorMs(!!visible && req.enabled, isError, query.dataUpdatedAt)
+  const ui = { status, wsOpen, setWsOpen, discOpen, setDiscOpen, cardOpen, setCardOpen, stageOpen, setStageOpen, trail, trailOpen, setTrailOpen, nowMs, cardAnchorMs }
   const body = paneBody({ ctx, loading, scoped, byTenant, states, status, data, showAll: () => setStatus('all'), ui })
   const banner = staleCardsBanner(isError, query.dataUpdatedAt, data != null)
 

@@ -2,11 +2,13 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import type { MouseEvent, ReactElement, ReactNode } from 'react'
 import type { sidebarTrail } from '../../api/queries'
 import { copyCardId } from '../../api/host'
+import { CardDuration } from '../../components/CardTimer'
 import { Icon } from '../../components/Icons'
 import { ModePill, VendorChip } from '../../components/PrLink'
 import { barrierStr, cardText } from '../../pure/barrier'
 import { BADGED_MODES } from '../../pure/constants'
-import { fmtDur, fmtTime, formatPhaseModelLabel, verdictTone } from '../../pure/formatters'
+import { isCardRunning } from '../../pure/cardTimers'
+import { fmtTime, formatPhaseModelLabel, verdictTone } from '../../pure/formatters'
 import { PANEL_TONE, arenaStatusInfo, mixedPhases } from '../../pure/panels'
 import type { computeWorkstreamArenas, computeWorkstreamPanels, workstreamMode } from '../../pure/panels'
 import type { publishEligibility } from '../../pure/publish'
@@ -158,7 +160,8 @@ function rawRows(raw: RawDiagnostics) {
   </dd>]
 }
 
-export function CardDrawer({ ctx, card: c, id, trail, panel, mode, arena, publish, onReport }: { ctx: PluginContext; card: Card; id: string; trail: ReturnType<typeof sidebarTrail>; panel: DrawerPanel | null; mode: DrawerMode | null; arena: DrawerArena | null; publish: DrawerPublish | null; onReport: (() => void) | null }) {
+export function CardDrawer({ ctx, card: c, id, trail, panel, mode, arena, publish, onReport, cardAnchorMs = null }: { ctx: PluginContext; card: Card; id: string; trail: ReturnType<typeof sidebarTrail>; panel: DrawerPanel | null; mode: DrawerMode | null; arena: DrawerArena | null; publish: DrawerPublish | null; onReport: (() => void) | null; cardAnchorMs?: number | null }) {
+  const running = isCardRunning(c)
   const rework = stageOfPhase(c.phase) === 'build' && Number(c.runs) > 1
   const raw = rawDiagnostics(c)
   const row: DrawerRow = (k, label, value, extra) => [
@@ -177,8 +180,8 @@ export function CardDrawer({ ctx, card: c, id, trail, panel, mode, arena, publis
         <span key="n" className="fc-sb-mono">{String(c.runs ?? 1)}</span>,
         rework ? <span key="rw" className="fc-sb-tag" data-tone="warn">{`Retried · ${c.runs} runs`}</span> : null
       ]),
-      ...row('active', 'Active', fmtDur(c.active_duration_seconds), { className: 'fc-sb-mono' }),
-      ...row('wall', 'Wall', fmtDur(c.elapsed_seconds), { className: 'fc-sb-mono' }),
+      ...row('active', 'Active', <CardDuration baseSeconds={c.active_duration_seconds} running={running} anchorMs={cardAnchorMs} fallback="—" />, { className: 'fc-sb-mono' }),
+      ...row('wall', 'Wall', <CardDuration baseSeconds={c.elapsed_seconds} running={running} anchorMs={cardAnchorMs} fallback="—" />, { className: 'fc-sb-mono' }),
       ...row('created', 'Created', fmtTime(c.created_at), { className: 'fc-sb-mono' }),
       ...row('started', 'Started', fmtTime(c.started_at), { className: 'fc-sb-mono' }),
       ...row('completed', 'Completed', fmtTime(c.completed_at), { className: 'fc-sb-mono' }),

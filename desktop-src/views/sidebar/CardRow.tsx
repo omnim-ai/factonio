@@ -2,12 +2,13 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import type { KeyboardEvent, MouseEvent } from 'react'
 import { replyInChat } from '../../api/host'
 import type { sidebarTrail } from '../../api/queries'
+import { CardRowDuration } from '../../components/CardTimer'
 import { Icon } from '../../components/Icons'
 import { PrLink } from '../../components/PrLink'
 import { SummaryText } from '../../components/SummaryText'
 import { barrierStr, domSafe, mentionsHoldout, needsInput } from '../../pure/barrier'
 import { PHASE_LABEL } from '../../pure/constants'
-import { fmtDur, shortSha, verdictTone } from '../../pure/formatters'
+import { shortSha, verdictTone } from '../../pure/formatters'
 import type { computeWorkstreamArenas, computeWorkstreamPanels, workstreamMode } from '../../pure/panels'
 import type { publishEligibility } from '../../pure/publish'
 import { calloutKindLabel, stageOfPhase, verdictLabel } from '../../pure/sidebar'
@@ -49,6 +50,8 @@ export interface CardRowProps {
   hidePrLink?: boolean
   onPublish: ((card: Card, publish: EligiblePublish) => void) | null
   onReport: (() => void) | null
+  /** The `/cards` snapshot anchor (ms) a running card's timers tick from; null freezes them. */
+  cardAnchorMs?: number | null
 }
 
 function cardFlags(c: Card, wsCards: Card[]): CardFlags {
@@ -88,9 +91,8 @@ function cardVerdictTag(c: Card) {
   return verdict ? <span className="fc-sb-tag" data-tone={tone || undefined} data-verdict={verdict}>{verdictLabel(verdict)}</span> : null
 }
 
-function cardTop(c: Card, f: CardFlags, { open, round, calmRunning, hidePhaseTag }: { open: boolean; round: number; calmRunning: boolean; hidePhaseTag: boolean }) {
+function cardTop(c: Card, f: CardFlags, { open, round, calmRunning, hidePhaseTag, anchorMs }: { open: boolean; round: number; calmRunning: boolean; hidePhaseTag: boolean; anchorMs: number | null }) {
   const rework = stageOfPhase(c.phase) === 'build' && Number(c.runs) > 1
-  const dur = c.active_duration_seconds ?? c.elapsed_seconds
   const dotStatus = cardDotStatus(c, f)
   return <div className="fc-sb-card-top">
     <span className="fc-sb-dot" data-status={dotStatus} data-calm={calmRunning && dotStatus === 'running' ? 'true' : undefined} role="img" aria-label={`Status: ${cardStatusWord(c, f)}`} />
@@ -99,9 +101,7 @@ function cardTop(c: Card, f: CardFlags, { open, round, calmRunning, hidePhaseTag
     {cardVerdictTag(c)}
     {round > 0 ? <span className="fc-sb-tag fc-sb-fixtag" data-tone="warn" title={`Retry ${round}`}>{`Retry ${round}`}</span> : null}
     {rework && !open ? <span className="fc-sb-tag" data-tone="warn" title="Retried after a crash, timeout or rejection">{`${c.runs} runs`}</span> : null}
-    <span className="fc-sb-dur" title={`Active ${fmtDur(c.active_duration_seconds)} · Wall ${fmtDur(c.elapsed_seconds)}`}>
-      {fmtDur(dur)}
-    </span>
+    <CardRowDuration card={c} anchorMs={anchorMs} />
   </div>
 }
 
@@ -173,7 +173,7 @@ function cardCallout(co: SummaryCallout, i: number) {
 }
 
 export function CardRow(props: CardRowProps) {
-  const { ctx, card: c, wsCards, open, onToggle, trail, panel, mode, arena, publish, design, human, round, calmRunning = false, hidePhaseTag = false, titleOverride = null, onReport } = props
+  const { ctx, card: c, wsCards, open, onToggle, trail, panel, mode, arena, publish, design, human, round, calmRunning = false, hidePhaseTag = false, titleOverride = null, onReport, cardAnchorMs = null } = props
   const f = cardFlags(c, wsCards)
   const drawerId = `fc-sb-card-${domSafe(c.id)}`
   const title = rowTitle(c, titleOverride)
@@ -193,11 +193,11 @@ export function CardRow(props: CardRowProps) {
       onToggle()
     }}>
     {[
-      cardTop(c, f, { open, round, calmRunning, hidePhaseTag }),
+      cardTop(c, f, { open, round, calmRunning, hidePhaseTag, anchorMs: cardAnchorMs }),
       <h4 className="fc-sb-card-title" title={barrierStr(c.title) || title}>{title}</h4>,
       ...enhanceCardCallouts(c, cardCallouts(c, wsCards), wsCards).map(cardCallout),
       design ? <DesignApproval key={`design:${c.id}`} ctx={ctx} card={c} state={design} /> : null,
-      open ? <CardDrawer key="drawer" ctx={ctx} card={c} id={drawerId} trail={trail} panel={panel} mode={mode} arena={arena} publish={publish} onReport={onReport} /> : null,
+      open ? <CardDrawer key="drawer" ctx={ctx} card={c} id={drawerId} trail={trail} panel={panel} mode={mode} arena={arena} publish={publish} onReport={onReport} cardAnchorMs={cardAnchorMs} /> : null,
       cardFoot(props, f.ask, title, drawerId)
     ]}
   </article>

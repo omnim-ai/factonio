@@ -37,6 +37,8 @@ export interface UnitUi {
   meta: WorkstreamMeta | null
   /** The 1s live-timer clock (ms since epoch). */
   nowMs: number
+  /** The `/cards` snapshot anchor (ms) running-card timers tick from; null freezes them. */
+  cardAnchorMs: number | null
 }
 
 /** Everything one contextual detail popover renders from. */
@@ -231,7 +233,7 @@ function historyView(a: DetailArgs): DetailView {
   const body = [
     r ? note(`${retryTitle(r)}.`) : null,
     a.hist.length
-      ? <RoundHistoryGroup key="hist" wsKey={a.wsKey} unit={a.unit} cards={a.hist} open={a.histOpen} onToggle={a.onHist} renderCard={a.renderCard} cardOpen={a.ui.cardOpen} />
+      ? <RoundHistoryGroup key="hist" wsKey={a.wsKey} unit={a.unit} cards={a.hist} open={a.histOpen} onToggle={a.onHist} renderCard={a.renderCard} cardOpen={a.ui.cardOpen} cardAnchorMs={a.ui.cardAnchorMs} />
       : note('No earlier rounds.')
   ]
   return { title: r ? `Retry ${r.n}${r.max ? ` of ${r.max}` : ''}` : 'Round history', tone: r?.state === 'active' ? 'warn' : 'wait', body }
