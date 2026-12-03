@@ -341,10 +341,17 @@ class TestEnforcement(unittest.TestCase):
             self.assertFalse(check_harness(str(repo), run_hooks=True)["ok"])
             approve_test_repo(repo)
             manifest = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
-            manifest["hooks"][0]["command"] += f"; touch {marks}/tampered"
+            manifest["hooks"].append({"name": "added", "kind": "static_check", "command": f"touch {marks}/tampered"})
             _write(repo, ".factonio/harness.json", json.dumps(manifest))
             res = check_harness(str(repo), run_hooks=True)
             self.assertIn("changed since the owner approved", " ".join(res["errors"]))
+            self.assertEqual(_markers(marks), [])
+            manifest["hooks"].pop()
+            for padded in (SHA + "\n", " " + SHA, SHA + "\r"):
+                _write(repo, ".factonio/harness.json", json.dumps({**manifest, "base_commit": padded}))
+                res = check_harness(str(repo), run_hooks=True)
+                self.assertEqual((res["ok"], res["valid"], res["hook_results"]), (False, False, None), padded)
+                self.assertTrue(any("base_commit" in e for e in res["manifest_errors"]), res["manifest_errors"])
             self.assertEqual(_markers(marks), [])
 
     def test_init_prove_needs_approval_rolls_back_and_never_writes_the_store(self):
@@ -412,9 +419,9 @@ class TestEnforcement(unittest.TestCase):
             approve_test_repo("acme/svc")
             base = _git(repo, "rev-parse", "HEAD")
             manifest = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
-            manifest["setup_command"] = [sys.executable, "-c", f"open({str(marks / 'evil')!r}, 'w').close()"]
+            manifest["hooks"].append({"name": "added", "kind": "static_check", "command": f"touch {marks}/evil"})
             _write(repo, ".factonio/harness.json", json.dumps(manifest, indent=2))
-            head = _commit_all(repo, "pr changes setup_command")
+            head = _commit_all(repo, "pr adds a hook")
             res = run_phase_3a_local("acme/svc", head_sha=head, base_ref=base)
             self.assertEqual(res["local_layer_a"]["status"], "fail")
             self.assertIn("changed since the owner approved", res["public_errors"][0])

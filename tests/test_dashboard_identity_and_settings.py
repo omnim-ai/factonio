@@ -344,6 +344,74 @@ class TestSettingsLockCanonicalPath(unittest.TestCase):
             self.assertIs(self._settings(cfg)["late"], True)
 
 
+class TestFailClosedRegistryRigorAndLocks(unittest.TestCase):
+    """A corrupt `config.yaml` never downgrades rigor, a corrupt `repos.json` is never read as (or replaced by) an
+    empty registry, and both lockfiles are owner-only and never opened through a symlink."""
+
+    def test_corrupt_config_yaml_fails_rigor_resolution_closed(self):
+        from factonio.config import resolve_rigor, save_settings
+
+        with isolated_hermes_home() as home:
+            self.assertEqual(resolve_rigor(), "standard")
+            save_settings({"default_rigor": "high"})
+            self.assertEqual(resolve_rigor(), "high")
+            (home / "config.yaml").write_text(": : bad yaml [", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "refusing to fall back to 'standard'"):
+                resolve_rigor()
+            self.assertEqual(resolve_rigor(override="high"), "high")
+
+    def test_corrupt_repos_json_raises_and_is_never_wiped(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from factonio.config import list_repos
+        from factonio.dashboard import plugin_api
+        from factonio.repos import add_repo
+
+        with isolated_hermes_home() as home:
+            store = home / "plugin-data" / "factonio" / "repos.json"
+            store.parent.mkdir(parents=True)
+            (home / "dev" / "sample" / ".git").mkdir(parents=True)
+            app = FastAPI()
+            app.include_router(plugin_api.router, prefix="/api/plugins/factonio")
+            client = TestClient(app)
+            for corrupt in ("{not json", "[]", "\xff"):
+                store.write_bytes(corrupt.encode("latin-1"))
+                with self.subTest(corrupt=corrupt):
+                    with self.assertRaisesRegex(ValueError, "repository registry repos.json"):
+                        list_repos()
+                    with self.assertRaises(ValueError):
+                        add_repo("acme/sample", local_path=str(home / "dev" / "sample"), clone=False,
+                                 inspect_remote=False)
+                    self.assertEqual(store.read_bytes(), corrupt.encode("latin-1"))
+                    for route in ("/status", "/repos", "/repos/acme-app", "/models?repo=acme-app"):
+                        res = client.get(f"/api/plugins/factonio{route}")
+                        self.assertEqual(res.status_code, 503, (route, res.text))
+                        self.assertNotIn(str(home), res.text)
+                    self.assertEqual(client.get("/api/plugins/factonio/models").status_code, 200)
+            with mock.patch("factonio.profile_setup._cmd_check", return_value={"name": "x", "ok": True, "detail": ""}):
+                res = client.get("/api/plugins/factonio/doctor")
+            self.assertEqual(res.status_code, 200, res.text)
+            self.assertTrue(any("repository registry repos.json" in w for w in res.json()["warnings"]), res.text)
+
+    def test_lockfiles_are_owner_only_and_never_follow_a_symlink(self):
+        from factonio.config import repos_store_lock, settings_lock
+
+        with isolated_hermes_home() as home:
+            with repos_store_lock(), settings_lock():
+                pass
+            locks = (home / "plugin-data" / "factonio" / "repos.json.lock", home / "config.yaml.lock")
+            for lock in locks:
+                self.assertEqual(lock.stat().st_mode & 0o777, 0o600, lock)
+                lock.unlink()
+                lock.symlink_to(home / f"{lock.name}.target")
+            for acquire in (repos_store_lock, settings_lock):
+                with self.subTest(acquire.__name__), self.assertRaises(OSError):
+                    with acquire():
+                        pass
+            self.assertFalse(any((home / f"{lock.name}.target").exists() for lock in locks))
+
+
 class TestHarnessApprovalRoutes(unittest.TestCase):
     """`GET /repos/{slug}/harness/approval` (read-only) and confirmation-gated `POST /repos/{slug}/harness/approve`."""
 

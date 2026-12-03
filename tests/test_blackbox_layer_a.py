@@ -346,7 +346,7 @@ class TestUnitScopedHoldoutDirs(unittest.TestCase):
             root = top.resolve()
             self.assertEqual(resolve_holdout_scope(top), {"root": root, "scoped_dir": root, "unit": None,
                                                           "mode": "all", "subdir": None, "errors": []})
-            self.assertEqual(resolve_holdout_scope(top, unit=" API "),
+            self.assertEqual(resolve_holdout_scope(top, unit="API"),
                              {"root": root, "scoped_dir": root / "api", "unit": "api", "mode": "unit",
                               "subdir": "api", "errors": []})
             self.assertEqual(resolve_holdout_scope(top, unit="cli"),

@@ -30,9 +30,9 @@ class TestValidatorsHardening(unittest.TestCase):
         from factonio.validators import normalize_repo
 
         self.assertEqual(normalize_repo("Acme/Svc"), ("Acme/Svc", "acme-svc"))
-        self.assertEqual(normalize_repo("  https://github.com/a/b.git  "), ("a/b", "a-b"))
+        self.assertEqual(normalize_repo("https://github.com/a/b.git"), ("a/b", "a-b"))
         self.assertEqual(normalize_repo("git@github.com:o/r"), ("o/r", "o-r"))
-        for bad in (None, "", "nope", "a/b/c"):
+        for bad in (None, "", "nope", "a/b/c", "  https://github.com/a/b.git  ", " a/b", "a/b "):
             with self.assertRaises(ValueError):
                 normalize_repo(bad)  # type: ignore[arg-type]
 
@@ -81,7 +81,9 @@ class TestValidatorsHardening(unittest.TestCase):
         self.assertTrue(is_full_sha("b" * 64))
         for bad in ("a" * 39, "a" * 41, " " + "a" * 40, "g" * 40, None, 40):
             self.assertFalse(is_full_sha(bad), bad)
-        self.assertEqual(validate_full_sha(" " + "A" * 40 + "\n"), "a" * 40)
+        self.assertEqual(validate_full_sha("A" * 40), "a" * 40)
+        with self.assertRaises(ValueError):
+            validate_full_sha(" " + "A" * 40 + "\n")
         with self.assertRaisesRegex(ValueError, "^sha must be a full"):
             validate_full_sha("abc", "sha")
         with self.assertRaises(ValueError):
@@ -102,9 +104,10 @@ class TestValidatorsHardening(unittest.TestCase):
     def test_default_branch(self):
         from factonio.validators import validate_branch_field, validate_default_branch
 
-        self.assertEqual(validate_default_branch(" main "), "main")
         self.assertEqual(validate_default_branch("feature/x.y"), "feature/x.y")
-        for bad, why in ((None, "non-empty"), ("", "non-empty"), ("  ", "non-empty"), ("-x", "start with"),
+        for bad, why in ((None, "non-empty"), ("", "non-empty"), ("  ", "whitespace"), ("-x", "start with"),
+                         (" main", "whitespace"), ("main ", "whitespace"), ("\u00a0main", "whitespace"),
+                         ("main\u2000", "whitespace"), (" -x", "whitespace"), (" +x", "whitespace"),
                          ("a..b", "'..'"), ("a b", "whitespace"), ("a\x01b", "control"), ("a\x7fb", "control"),
                          ("a\x1bb", "control")):
             with self.assertRaisesRegex(ValueError, why, msg=repr(bad)):
@@ -113,6 +116,42 @@ class TestValidatorsHardening(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "^base_branch must not start"):
             validate_branch_field("-x", "base_branch")
         self.assertEqual(validate_branch_field("dev", "base_branch"), "dev")
+
+    def test_default_branch_refuses_refspecs_and_trailing_controls(self):
+        from factonio.validators import validate_default_branch
+
+        for bad, why in (("main:evil", "':'"), ("+main", "start with"), ("+", "start with"), ("a..", "'..'"),
+                         ("main\n", "control"), ("main\r", "control"), (" main\t", "control"),
+                         ("ma\x85in", "control"), ("ma\x9fin", "control"), ("ma\u2028in", "control"),
+                         ("ma\u2029in", "control"), ("ma\u3000in", "whitespace")):
+            with self.assertRaisesRegex(ValueError, why, msg=repr(bad)):
+                validate_default_branch(bad)
+        self.assertEqual(validate_default_branch("re+lease/a-b"), "re+lease/a-b")
+
+    def test_anchored_identifier_regexes_refuse_trailing_newlines(self):
+        from factonio import validators as v
+
+        for rx, good in ((v.ARENA_ID_RE, "ar_abcdef"), (v.UNIT_SLUG_RE, "a-1"), (v.OWNER_REPO_RE, "a/b")):
+            self.assertTrue(rx.match(good), rx.pattern)
+            for bad in (good + "\n", "\n" + good, good + "\nx"):
+                self.assertIsNone(rx.match(bad), (rx.pattern, bad))
+        self.assertFalse(v.is_local_repo_name("local/x\n"))
+
+    def test_normalize_repo_refuses_dot_dash_and_empty_segments(self):
+        from factonio.validators import normalize_repo, parse_repo_spec
+
+        self.assertEqual(normalize_repo("https://github.com/a-b/c.d.git"), ("a-b/c.d", "a-b-c-d"))
+        self.assertEqual(normalize_repo("a/b-"), ("a/b-", "a-b"))
+        for bad in ("../b", "a/..", "./b", "a/.", "-a/b", "a/-b", "https://github.com/-a/b", "git@github.com:a/-b",
+                    "_/_", "a/b\n", "a/b/c", "", "a"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                normalize_repo(bad)
+        with self.assertRaisesRegex(ValueError, "no letters or digits"):
+            normalize_repo("_/.-")
+        for bad in ("https://h.io/-a/b", "https://h.io/a/-b", "ssh://git@h.io/_/_", "https://h.io/a/b\n"):
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                parse_repo_spec(bad)
+        self.assertEqual(parse_repo_spec("https://h.io/a-/b_"), ("a-/b_", "a--b", "h.io"))
 
     def test_git_ref_name(self):
         from factonio.validators import validate_git_ref_name
@@ -1095,9 +1134,9 @@ class TestGlossaryAliasHardening(unittest.TestCase):
     def test_validate_unit_slug_boundaries(self):
         from factonio.validators import validate_unit_slug
 
-        self.assertEqual(validate_unit_slug(" A1-b "), "a1-b")
+        self.assertEqual(validate_unit_slug("A1-b"), "a1-b")
         self.assertEqual(validate_unit_slug("z" * 64), "z" * 64)
-        for bad in ("z" * 65, "-a", "a-", "a\tb", "a\x1bb", "holdout", "hold_out-x", "", None, 1):
+        for bad in (" unit-1 ", " a1-b", "a1-b ", "\u00a0unit", "unit\u2000", "z" * 65, "-a", "a-", "a\tb", "a\x1bb", "holdout", "hold_out-x", "", None, 1):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 validate_unit_slug(bad)
         with self.assertRaisesRegex(ValueError, "^slug must not contain control"):

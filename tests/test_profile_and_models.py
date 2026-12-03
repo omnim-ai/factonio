@@ -46,6 +46,12 @@ class TestProfileAndModels(unittest.TestCase):
             self.assertIs(rcfg["kanban"]["auto_decompose"], False)
             self.assertEqual(rcfg["kanban"]["max_in_progress"], 4)
 
+            # Atomic owner-only writes under the settings lock: 0o600, a sibling lockfile, no leftover temp file
+            for cfg in (home / "profiles" / "factonio" / "config.yaml", home / "config.yaml"):
+                self.assertEqual(cfg.stat().st_mode & 0o777, 0o600, cfg)
+                self.assertTrue(cfg.with_name("config.yaml.lock").exists(), cfg)
+                self.assertEqual([p.name for p in cfg.parent.glob(".config.yaml.*.tmp")], [])
+
             # Second call is idempotent
             second = init_factonio_profile(PLUGIN_ROOT, apply_root_config=True)
             self.assertFalse(second["created"])

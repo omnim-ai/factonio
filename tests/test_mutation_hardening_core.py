@@ -1995,10 +1995,10 @@ class TestHarnessSchemaCommandKindHardening(_HsBase):
         self.assertEqual(hs.str_feature_map({"feature_map": [{"id": "a"}, 5]}), [{"id": "a"}])
 
     def test_validate_timeout(self) -> None:
-        self.assertEqual(hs.validate_timeout(1), 1)
-        for bad in (0, -1, True, False, "1", 1.5, None):
+        self.assertEqual((hs.validate_timeout(1), hs.validate_timeout(3600)), (1, 3600))
+        for bad in (0, -1, True, False, "1", 1.5, None, 3601, 10**20):
             self.assertValueError(lambda b=bad: hs.validate_timeout(b),
-                                  f"timeout must be a positive integer (seconds); got {bad!r}")
+                                  f"timeout must be an integer from 1 to 3600 (seconds); got {bad!r}")
 
 
 class TestHarnessSchemaHooksHardening(_HsBase):
@@ -2034,9 +2034,9 @@ class TestHarnessSchemaHooksHardening(_HsBase):
             self.assertValueError(lambda h=hooks: hs.validate_hooks(h), msg)
 
     def test_hook_timeout_bounds(self) -> None:
-        for bad in (0, -1, True, "5", 1.5):
+        for bad in (0, -1, True, "5", 1.5, 3601, float("inf")):
             self.assertValueError(lambda b=bad: hs.validate_hooks([self.hook(timeout=b)]),
-                                  "hooks[0].timeout must be a positive integer (seconds)")
+                                  "hooks[0].timeout must be an integer from 1 to 3600 (seconds)")
         self.assertEqual(hs.validate_hooks([self.hook(timeout=1)])[0]["timeout"], 1)
         self.assertNotIn("timeout", hs.validate_hooks([self.hook()])[0])
 
@@ -2271,7 +2271,7 @@ class TestHarnessSchemaProbesHardening(_HsBase):
             (self.probe(command=""), "sensitivity_probes[0].command must be non-empty"),
             (self.probe(negative_command=[]),
              "sensitivity_probes[0].negative_command must be a non-empty string or argv list"),
-            (self.probe(timeout=0), "timeout must be a positive integer (seconds); got 0"),
+            (self.probe(timeout=0), "timeout must be an integer from 1 to 3600 (seconds); got 0"),
             (self.probe(description=5), "sensitivity_probes[0].description must be a string"),
             (self.probe(verified_at=" "), "sensitivity_probes[0].verified_at must be a non-empty string; got ' '"),
             (self.probe(verified_commit="x"),
@@ -2377,7 +2377,7 @@ class TestHarnessSchemaManifestHardening(_HsBase):
 
     def test_valid_manifest(self) -> None:
         self.assertEqual(hs.validate_manifest(self.manifest()), [])
-        full = self.manifest(stack=["python"], base_commit="abc", discovered_surfaces={"routes": []},
+        full = self.manifest(stack=["python"], base_commit="A" * 40, discovered_surfaces={"routes": []},
                              hooks=[{"name": "h", "command": "x"}],
                              sensitivity_probes=[{"name": "p", "command": "a", "negative_command": "b"}])
         self.assertEqual(hs.validate_manifest(full), [])
@@ -2407,7 +2407,7 @@ class TestHarnessSchemaManifestHardening(_HsBase):
         self.assertEqual(hs.validate_manifest(bad), [
             f"harness.json schema_version 1 is deprecated (schema_version must be 2): {hs.SCHEMA_MIGRATION_HINT}",
             "harness.json `discovered_surfaces` must be an object",
-            "harness.json `base_commit` must be a string or null",
+            "harness.json `base_commit` must be a full commit SHA or null: base_commit must be a full 40- or 64-character hex commit SHA; got 5",
             "harness.json `stack` must be a list of strings",
             "harness.json hooks invalid: hooks[0] must be an object",
             "harness.json sensitivity_probes invalid: sensitivity_probes must be a list of {name, command, "
@@ -2448,7 +2448,7 @@ class TestHarnessSchemaManifestHardening(_HsBase):
                                     "baseline_source": None, "visual_baseline_changes": [], "findings": []}
         expected.update({key: [] for key in hs.GATE_LIST_KEYS})
         self.assertEqual(gate, expected)
-        self.assertEqual(len(hs.GATE_LIST_KEYS), 8)
+        self.assertEqual(len(hs.GATE_LIST_KEYS), 11)
         self.assertIsNone(hs.unchecked_gate(None)["base_ref"])
 
     def test_constants(self) -> None:
@@ -2507,8 +2507,8 @@ class TestHarnessSchemaUnitScopeHardening(_HsBase):
 
     def test_optional_unit_slug(self) -> None:
         self.assertIsNone(hs.optional_unit_slug(None))
-        self.assertEqual(hs.optional_unit_slug("  API-v2 "), "api-v2")
-        for bad in ("", "a/b", "../a", "a_b", 3, False):
+        self.assertEqual(hs.optional_unit_slug("API-v2"), "api-v2")
+        for bad in (" api", "api ", "", "a/b", "../a", "a_b", 3, False):
             with self.assertRaises(ValueError):
                 hs.optional_unit_slug(bad)
 
@@ -2527,7 +2527,7 @@ class TestHarnessSchemaUnitScopeHardening(_HsBase):
         self.assertEqual(hs.BAD_SCENARIO_ENTRIES_ERROR, "scenario entry(ies) are symlinks, special files or unreadable")
 
     def test_unit_dir(self) -> None:
-        self.assertEqual(hs.resolve_unit_scenario_scope(" API ", ["api", "web"], unit_entry_kind="dir"),
+        self.assertEqual(hs.resolve_unit_scenario_scope("API", ["api", "web"], unit_entry_kind="dir"),
                          {"unit": "api", "mode": "unit", "subdir": "api", "errors": []})
         self.assertEqual(hs.resolve_unit_scenario_scope("api", [], unit_entry_kind="dir", top_bad_count=0),
                          {"unit": "api", "mode": "unit", "subdir": "api", "errors": []})

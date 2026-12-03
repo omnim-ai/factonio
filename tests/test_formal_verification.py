@@ -787,13 +787,63 @@ class TestFormalTraceCheckUsage(unittest.TestCase):
                      ("--config", PANEL_CONFIG_REL, "--module", "bad-module"),
                      ("--config", PANEL_CONFIG_REL, "--spec", "../escape.qnt"),
                      ("--config", PANEL_CONFIG_REL, "--spec", ".factonio/formal/missing.qnt"),
-                     ("--config", PANEL_CONFIG_REL, "--max-steps", "0")):
+                     ("--config", PANEL_CONFIG_REL, "--max-steps", "0"), ("--config", str(PLUGIN_ROOT / PANEL_CONFIG_REL)),
+                     ("--config", f"../{PANEL_CONFIG_REL}"),
+                     ("--config", PANEL_CONFIG_REL, "--skip-model-check", "--trace", "/etc/hostname"),
+                     ("--config", PANEL_CONFIG_REL, "--skip-model-check", "--trace", "../x.jsonl")):
             code, res = _run_tool(*argv, env=env)
             self.assertEqual(code, 2, (argv, res))
         with tempfile.TemporaryDirectory() as empty:
             code, res = _run_tool("--config", PANEL_CONFIG_REL, env={**env, "PATH": empty})
         self.assertEqual(code, 2, res)
         self.assertEqual(res["steps"][0]["exit_code"], 127)
+
+    def test_trace_check_reads_only_regular_traces_in_process(self):
+        config = fv.validate_trace_config(_panel_config())
+        with tempfile.TemporaryDirectory(prefix="factonio-trace-check-") as tmp:
+            root = Path(tmp)
+            (root / "t.jsonl").write_text(tool.emit_panel_traces(), encoding="utf-8")
+            (root / "link.jsonl").symlink_to(root / "t.jsonl")
+            outside = root / "outside.jsonl"
+            outside.write_text(tool.emit_panel_traces(), encoding="utf-8")
+            cwd = os.getcwd()
+            ok = {"exit_code": 0, "timed_out": False, "unrunnable": False, "output": ""}
+            try:
+                os.chdir(root)
+                with mock.patch.object(tool, "_run", return_value=ok) as run:
+                    results = {path: tool._trace_check(fv, config, tool._Receipt(config, path), tmp, path, 5)
+                               for path in ("t.jsonl", "link.jsonl", "missing.jsonl", str(outside))}
+                    with self.assertRaises(tool.UsageError):
+                        tool._trace_check(fv, config, tool._Receipt(config, "x"), tmp, "../t.jsonl", 5)
+            finally:
+                os.chdir(cwd)
+            self.assertEqual(results, {"t.jsonl": True, "link.jsonl": False, "missing.jsonl": False,
+                                       str(outside): True})
+            self.assertEqual(run.call_count, 2)
+            outside.unlink()
+            outside.symlink_to(root / "t.jsonl")
+            with self.assertRaises(OSError):
+                tool._trace_text(str(outside))
+
+    def test_symlinked_config_spec_or_sibling_qnt_is_refused(self):
+        with tempfile.TemporaryDirectory(prefix="factonio-formal-link-") as tmp:
+            outside = Path(tmp) / "outside"
+            shutil.copytree(FORMAL, outside)
+            for name, link in (("evil.qnt", "outside/panel_consensus.qnt"),
+                               ("panel_consensus_trace.json", "outside/panel_consensus_trace.json")):
+                repo = Path(tmp) / name.replace(".", "-")
+                shutil.copytree(FORMAL, repo / ".factonio" / "formal")
+                (repo / ".factonio" / "formal" / name).unlink(missing_ok=True)
+                (repo / ".factonio" / "formal" / name).symlink_to(Path(tmp) / link)
+                cwd = os.getcwd()
+                try:
+                    os.chdir(repo)
+                    with contextlib.redirect_stdout(io.StringIO()) as out:
+                        code = tool.main(["--config", PANEL_CONFIG_REL, "--json"])
+                finally:
+                    os.chdir(cwd)
+                self.assertEqual(code, 2, out.getvalue())
+                self.assertIn("symlink", out.getvalue())
 
     def test_emitted_states_are_real_aggregate_panel_verdicts_results(self):
         from factonio.verification import aggregate_panel_verdicts
@@ -912,6 +962,20 @@ class TestVerifyFormalTrace(unittest.TestCase):
             self.assertTrue(res["errors"][0].startswith("invalid trace:"), res["errors"])
             self.assertFalse(missing["ok"])
             self.assertFalse(no_spec["ok"])
+            outside = home / "outside.jsonl"
+            outside.write_text(tool.emit_panel_traces(), encoding="utf-8")
+            (repo / "traces" / "link.jsonl").symlink_to(outside)
+            (repo / ".factonio" / "formal" / "evil.qnt").symlink_to(outside)
+            with mock.patch("factonio.harness._run_command") as run:
+                linked = verify_formal_trace(str(repo), config_path=PANEL_CONFIG_REL, trace_path="traces/link.jsonl")
+                sibling = verify_formal_trace(str(repo), config_path=PANEL_CONFIG_REL, trace_path="traces/real.jsonl")
+            run.assert_not_called()
+            for res in (linked, sibling):
+                self.assertFalse(res["ok"])
+                self.assertIn("symlink", res["errors"][0])
+            for trace in (str(repo / "traces/real.jsonl"), "../outside.jsonl", "traces/../traces/real.jsonl"):
+                with self.assertRaisesRegex(ValueError, "trace_path", msg=trace):
+                    verify_formal_trace(str(repo), config_path=PANEL_CONFIG_REL, trace_path=trace)
             for kwargs in ({"config_path": "/abs.json"}, {"config_path": "missing.json"},
                            {"config_path": PANEL_CONFIG_REL, "spec_path": "../x.qnt"}, {"config_path": PANEL_CONFIG_REL,
                                                                                   "timeout": 0}):
@@ -927,7 +991,7 @@ class TestVerifyFormalTrace(unittest.TestCase):
             repo = _formal_repo(home)
             before = _git(repo, "status", "--porcelain")
             # Runs alone first: it installs Quint into this isolated HOME's npx cache, which later runs then share.
-            ok = verify_formal_trace(str(repo), config_path=PANEL_CONFIG_REL, trace_path=str(repo / "traces/real.jsonl"))
+            ok = verify_formal_trace(str(repo), config_path=PANEL_CONFIG_REL, trace_path="traces/real.jsonl")
             self.assertEqual((ok["ok"], ok["exit_code"], ok["trace_count"], ok["record_count"], ok["backend"]),
                              (True, 0, 5, 19, "typescript"), ok)
             jobs = _start_quint_jobs()

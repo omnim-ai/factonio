@@ -251,7 +251,9 @@ def _web_url(full_repo: str, host: Optional[str]) -> str:
 def _fetch_repo_metadata(full_repo: str, host: Optional[str] = None) -> tuple[str, str, Optional[bool]]:
     data = _gh_json_dict(["repo", "view", gh_repo_arg(full_repo, host), "--json", "defaultBranchRef,url,isPrivate"], host)
     branch_ref = data.get("defaultBranchRef")
-    default_branch = str(branch_ref["name"]) if isinstance(branch_ref, dict) and branch_ref.get("name") else "main"
+    # The remote name is untrusted: validate it before any `gh api .../branches/<name>/...` call or repos.json write.
+    default_branch = validate_default_branch(branch_ref["name"]) \
+        if isinstance(branch_ref, dict) and branch_ref.get("name") else "main"
     repo_url = str(data["url"]) if data.get("url") else _web_url(full_repo, host)
     is_private = bool(data["isPrivate"]) if "isPrivate" in data else None
     return default_branch, repo_url, is_private
@@ -453,17 +455,30 @@ def _assert_origin_on_host(checkout: Path, host: Optional[str]) -> None:
     """A checkout's network ``origin`` must live on exactly ``host`` (github.com when ``None``).
 
     A GitHub Enterprise checkout's ``origin`` (when it has one) must always parse on ``host``; on github.com a
-    filesystem-path origin (e.g. a local bare mirror) or any URL whose host is exactly github.com stays allowed, but
-    any foreign or lookalike forge is refused.
+    filesystem-path origin (e.g. a local bare mirror) stays allowed, while a network origin must parse as a
+    repository on github.com (a host-only match such as ``https://github.com/../x`` is refused, as is any foreign or
+    lookalike forge).
     """
     url = _git_origin_url(checkout)
     if url is None or (host is None and not is_network_remote_url(url)):
         return
-    on_default_host = host is None and _origin_host(url) == DEFAULT_GITHUB_HOST
-    if not on_default_host and _parse_github_origin(url, host=host) is None:
+    if _parse_github_origin(url, host=host) is None:
         # Never echo ``url``: its userinfo may carry a password or token.
         raise ValueError(
             f"Checkout path {checkout} has an origin remote that is not a repository on {host or DEFAULT_GITHUB_HOST}"
+        )
+
+
+def _refuse_malformed_network_origin(checkout: Path) -> None:
+    """Path-only registration (no repo, no explicit ``local_only``) infers a local-only repository only for a
+    checkout without a network ``origin`` (none, or a filesystem mirror) or with a github.com repository origin; a
+    malformed network origin such as ``https://github.com/not-a-repository`` fails closed instead of downgrading."""
+    url = _git_origin_url(checkout)
+    if url is not None and is_network_remote_url(url) and _parse_github_origin(url) is None:
+        # Never echo ``url``: its userinfo may carry a password or token.
+        raise ValueError(
+            f"Checkout path {checkout} has a network origin remote that is not a repository on {DEFAULT_GITHUB_HOST}; "
+            "pass the repository explicitly (with --host for GitHub Enterprise) or request a local-only registration"
         )
 
 
@@ -703,7 +718,9 @@ def resolve_add_identity(
         raise ValueError(f"repo must be a string; got {type(repo_spec).__name__}")
     if not isinstance(local_only, bool):
         raise ValueError(f"local_only must be a boolean; got {local_only!r}")
-    spec = (repo_spec or "").strip()
+    spec = repo_spec or ""
+    if not (local_only or spec) and local_path:
+        _refuse_malformed_network_origin(_canonical_path(local_path))
     if local_only or is_local_repo_name(spec) or (not spec and local_path):
         full_repo, slug = _resolve_local_identity(spec, local_path, host)
         return full_repo, slug, None, True
@@ -735,7 +752,7 @@ def _local_remote_info(full_repo: str, checkout: Path) -> dict[str, Any]:
     """Offline registration facts for a local-only checkout: no URL, no required checks, branch from ``HEAD``."""
     head = _facade._run_git_ro(["symbolic-ref", "--quiet", "--short", "HEAD"], cwd=checkout)
     try:
-        branch = validate_default_branch(head.stdout) if head.returncode == 0 else "main"
+        branch = validate_default_branch(head.stdout.strip()) if head.returncode == 0 else "main"
     except ValueError:
         branch = "main"
     return {"repo": full_repo, "url": None, "default_branch": branch, "required_checks": [], "has_required_checks": False}

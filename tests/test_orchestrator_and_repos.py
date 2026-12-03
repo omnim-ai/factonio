@@ -527,7 +527,7 @@ class TestRepoUpdate(unittest.TestCase):
             self.assertEqual(stored["max_fix_rounds"], 5)
             self.assertEqual(stored["default_branch"], "main")
 
-            res2 = update_repo("acme-sample", default_branch="  develop ", design_provider="Hermes", design_approval="auto")
+            res2 = update_repo("acme-sample", default_branch="develop", design_provider="Hermes", design_approval="auto")
             self.assertEqual(res2["repo"]["default_branch"], "develop")
             repo = get_repo("acme-sample")
             assert repo is not None

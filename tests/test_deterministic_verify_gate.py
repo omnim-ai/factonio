@@ -729,7 +729,7 @@ class TestTrailReceipts(unittest.TestCase):
             api = _log(trail, db, {**_receipt(), "unit": "api"})
             unscoped = _log(trail, db, {**_receipt(), "unit": None})
             self.assertEqual(trail.find_deterministic_verify_receipt(**find, unit="api")["id"], api["id"])
-            self.assertEqual(trail.find_deterministic_verify_receipt(**find, unit=" API ")["id"], api["id"])
+            self.assertEqual(trail.find_deterministic_verify_receipt(**find, unit="API")["id"], api["id"])
             self.assertEqual(trail.find_deterministic_verify_receipt(**find)["id"], unscoped["id"])
             self.assertIsNone(trail.find_deterministic_verify_receipt(**find, unit="web"))
             only_api = home / "only-api.db"

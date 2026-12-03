@@ -959,10 +959,13 @@ class TestGlossaryUnitRetryProperties(unittest.TestCase):
     @BOUNDED
     @given(slug=UNIT_SLUG, pad=st.sampled_from(["", " ", "  "]), upper=st.booleans())
     def test_unit_slug_round_trips_through_validator_and_stamp(self, slug: str, pad: str, upper: bool) -> None:
-        raw = pad + (slug.upper() if upper else slug) + pad
+        raw = slug.upper() if upper else slug
         self.assertEqual(validators.validate_unit_slug(raw), slug)
         self.assertEqual(validators.validate_unit_slug(validators.validate_unit_slug(raw)), slug)
-        self.assertEqual(verification.parse_unit_slug(f"# Card\n- Unit: `{raw.strip()}`\nbody"), slug)
+        self.assertEqual(verification.parse_unit_slug(f"# Card\n- Unit: `{raw}`\nbody"), slug)
+        if pad:
+            with self.assertRaises(ValueError):
+                validators.validate_unit_slug(pad + raw + pad)
 
     @BOUNDED
     @given(text=st.text(max_size=20))
@@ -973,7 +976,7 @@ class TestGlossaryUnitRetryProperties(unittest.TestCase):
             return
         self.assertRegex(slug, validators.UNIT_SLUG_RE)
         self.assertFalse(vocabulary.contains_holdout_reference(slug))
-        self.assertEqual(slug, text.strip().lower())
+        self.assertEqual(slug, text.lower())
 
     @BOUNDED
     @given(phase=PHASE_SPELLINGS)

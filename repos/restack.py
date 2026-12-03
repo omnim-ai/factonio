@@ -11,7 +11,7 @@ from typing import Any, Callable, Optional
 
 from ..config import get_repo, resolve_generated_rebuild_command
 from ..git_cli import git_err
-from ..validators import normalize_repo, validate_default_branch, validate_pr_number
+from ..validators import is_full_sha, normalize_repo, validate_default_branch, validate_full_sha, validate_pr_number
 from .generated import (
     ConflictReport,
     amend_rebuilt_tip,
@@ -73,7 +73,7 @@ def inspect_pr_patch_id(
         if cwd is None:
             return {**out, "error": "local checkout not registered or missing"}
         base_branch = validate_default_branch(gate.get("base_branch") or gate.get("default_branch") or "main")
-        head = validate_git_ref(str(gate.get("head_sha") or ""), "head_sha")
+        head = validate_full_sha(gate.get("head_sha"), "head_sha")
         if fetch:
             _fetch_patch_id_refs(cwd, remote, base_branch, head, gate.get("head_branch"), pr_number)
         resolved_base = validate_git_ref(base_ref, "base_ref") if base_ref else f"{remote}/{base_branch}"
@@ -121,7 +121,7 @@ def _verify_or_fetch_commit(cwd: Path, ref: str, fetch_fn: Callable[[], Any]) ->
 
 
 def _resolve_explicit_old_base(cwd: Path, remote: str, old_base_sha: str) -> tuple[Optional[str], str]:
-    ref = validate_git_ref(old_base_sha, "old_base_sha")
+    ref = validate_full_sha(old_base_sha, "old_base_sha")
     sha = _verify_or_fetch_commit(cwd, ref, lambda: fetch_refspec(cwd, remote, ref))
     if not sha:
         raise RuntimeError(f"old_base_sha {ref!r} is not available locally")
@@ -132,8 +132,8 @@ def _resolve_parent_pr_base(
     cwd: Path, full_repo: str, remote: str, parent_pr: int, host: Optional[str] = None,
 ) -> Optional[tuple[Optional[str], str]]:
     parent = _gh_pr_view(full_repo, parent_pr, "headRefOid,headRefName,baseRefName,state", host) or {}
-    oid = str(parent.get("headRefOid") or "")
-    sha = oid and _verify_or_fetch_commit(cwd, oid, lambda: fetch_pull_head(cwd, remote, parent_pr))
+    oid = str(parent.get("headRefOid") or "").lower()
+    sha = is_full_sha(oid) and _verify_or_fetch_commit(cwd, oid, lambda: fetch_pull_head(cwd, remote, parent_pr))
     return (sha, f"parent_pr #{int(parent_pr)}") if sha else None
 
 
@@ -220,9 +220,9 @@ def _validate_restack_args(
     if new_base is not None:
         new_base = validate_default_branch(new_base)
     if verified_head_sha is not None:
-        verified_head_sha = validate_git_ref(verified_head_sha, "verified_head_sha")
+        verified_head_sha = validate_full_sha(verified_head_sha, "verified_head_sha")
     if old_base_sha is not None:
-        old_base_sha = validate_git_ref(old_base_sha, "old_base_sha")
+        old_base_sha = validate_full_sha(old_base_sha, "old_base_sha")
     return pr_number, parent_pr, remote, new_base, verified_head_sha, old_base_sha
 
 
@@ -456,7 +456,7 @@ def _validate_restack_gate(
         return "local checkout not registered or missing", None, unset
     try:
         head_branch = validate_default_branch(str(gate.get("head_branch") or ""))
-        old_head = validate_git_ref(str(gate.get("head_sha") or ""), "head_sha")
+        old_head = validate_full_sha(gate.get("head_sha"), "head_sha")
         target_base = validate_default_branch(new_base or gate.get("default_branch") or "main")
     except ValueError as exc:
         return str(exc), None, unset

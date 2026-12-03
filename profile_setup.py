@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import shutil
 import tempfile
@@ -21,6 +22,7 @@ from .config import (
     resolve_rigor,
     resolve_verify_panel,
     save_settings,
+    settings_lock,
 )
 from .git_cli import run_command
 
@@ -62,7 +64,20 @@ def _write_yaml(path: Path, data: dict[str, Any]) -> None:
 
     target = path.resolve() if path.is_symlink() else path
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(safe_dump(data, sort_keys=False), encoding="utf-8")
+    text = safe_dump(data, sort_keys=False)
+    with settings_lock(target):
+        fd, tmp = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent))
+        try:
+            os.fchmod(fd, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(text)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp, target)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
 
 
 _EPHEMERAL_SEGMENTS: tuple[tuple[str, ...], ...] = (("kanban", "workspaces"), (".worktrees",), ("cache", "scratch"))
@@ -299,6 +314,15 @@ def _cmd_check(name: str, args: list[str]) -> dict[str, Any]:
         return {"name": name, "ok": False, "detail": str(exc)}
 
 
+def _registered_slugs(warnings: list[str]) -> list[str]:
+    """Sorted registered slugs; a corrupt ``repos.json`` becomes a doctor warning instead of a crash."""
+    try:
+        return sorted(list_repos())
+    except ValueError as exc:
+        warnings.append(str(exc))
+        return []
+
+
 def _rigor_diagnostics(warnings: list[str]) -> dict[str, Any]:
     """Warn when rigor=high (global or per Repository) has no valid multi-vendor Verification Panel."""
     try:
@@ -309,7 +333,7 @@ def _rigor_diagnostics(warnings: list[str]) -> dict[str, Any]:
     panel = resolve_verify_panel()
     if rigor == "high" and not panel["valid"]:
         warnings.append(f"default_rigor=high but high-Rigor Verify will fail closed: {panel['warning']}")
-    for slug in sorted(list_repos()):
+    for slug in _registered_slugs(warnings):
         try:
             repo_rigor = resolve_rigor(repo_slug=slug)
         except ValueError as exc:

@@ -40,7 +40,7 @@ from .config import (
 from .store_kanban import auto_subscribe_task, open_kanban_ro, resolve_calling_session_id, resolve_kanban_db_path
 from .trail import contains_holdout_reference, record_transition
 from .validators import ARENA_ID_RE as ARENA_ID_RE  # public re-export
-from .validators import SLUG_RE, make_tenant, safe_tenant_dirname, stamp_token
+from .validators import SLUG_RE, make_tenant, safe_tenant_dirname, stamp_token, validate_tenant_slug
 from .vocabulary import ARENA_TARGETS as ARENA_TARGETS  # public re-export
 
 logger = logging.getLogger("factonio.arena")
@@ -60,6 +60,21 @@ def _runs_root() -> Path:
 
 def _safe_tenant(tenant: str) -> str:
     return safe_tenant_dirname(tenant)
+
+
+def _optional_tenant(tenant: Any) -> Optional[str]:
+    """``None`` for an omitted (``None`` / ``""``) tenant, else the exact `validate_tenant_slug` value (never stripped:
+    a padded or newline-carrying tenant raises ``ValueError``)."""
+    return None if tenant is None or tenant == "" else validate_tenant_slug(tenant)
+
+
+def _optional_arena_id(arena_id: Any) -> Optional[str]:
+    """``None`` for an omitted arena id, else the exact ``ar_<hex>`` id (never stripped); ``ValueError`` otherwise."""
+    if arena_id is None or arena_id == "":
+        return None
+    if not isinstance(arena_id, str) or not ARENA_ID_RE.fullmatch(arena_id):
+        raise ValueError(f"Invalid arena_id {arena_id!r} (expected ar_<hex>).")
+    return arena_id
 
 
 def _arena_dir(tenant: str, arena_id: str) -> Path:
@@ -693,6 +708,7 @@ def spawn_arena(
     """
     from hermes_cli.kanban_db_connect import connect_closing
 
+    tenant = _optional_tenant(tenant)
     spec = _validate_spawn_arena(
         repo_spec,
         target=target,
@@ -706,7 +722,7 @@ def spawn_arena(
 
     short_title = single_line(title or request_text.splitlines()[0])[:72].strip() or "arena"
     tenant_arg = tenant
-    tenant = str(tenant or "").strip() or make_tenant(slug, label=short_title)
+    tenant = tenant or make_tenant(slug, label=short_title)
     arena_id = f"ar_{uuid.uuid4().hex[:10]}"
     arena_dir = _arena_dir(tenant, arena_id)
     manifest_path = arena_dir / MANIFEST_NAME
@@ -1299,8 +1315,8 @@ def evaluate_arena(
     which is the only `kanban.db` / manifest write this function performs. With ``notify`` (default) the
     outcome is passed to every `add_evaluate_listener` observer.
     """
-    aid = str(arena_id or "").strip() or None
-    manifest_path, error = _find_manifest(aid, str(tenant or "").strip() or None)
+    aid = _optional_arena_id(arena_id)
+    manifest_path, error = _find_manifest(aid, _optional_tenant(tenant))
     if manifest_path is None:
         return {"ok": False, "error": error, "arena_id": aid}
     manifest = _load_manifest(manifest_path)

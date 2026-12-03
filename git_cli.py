@@ -151,8 +151,14 @@ def run_gh(
     runner: Optional[Runner] = None,
     host: Optional[str] = None,
 ) -> subprocess.CompletedProcess:
-    """Run ``gh``; a non-empty ``host`` other than ``github.com`` routes it via ``GH_HOST`` (GitHub Enterprise)."""
-    env = {**os.environ, "GH_HOST": host} if isinstance(host, str) and host and host.lower() != "github.com" else None
+    """Run ``gh``; a non-empty ``host`` other than ``github.com`` routes it via ``GH_HOST`` (GitHub Enterprise), while
+    a ``github.com`` call scrubs any ambient ``GH_HOST`` so it can never be redirected to another host."""
+    if isinstance(host, str) and host and host.lower() != "github.com":
+        env: Optional[dict[str, str]] = {**os.environ, "GH_HOST": host}
+    elif "GH_HOST" in os.environ:
+        env = {k: v for k, v in os.environ.items() if k != "GH_HOST"}
+    else:
+        env = None
     return run_command(["gh", *args], cwd=cwd, timeout=timeout, runner=runner, env=env)
 
 
