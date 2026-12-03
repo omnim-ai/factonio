@@ -21,7 +21,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
-from ..config import resolve_repo_max_retries
+from ..config import infer_model_vendor, resolve_repo_max_retries
 from ..store_kanban import chunked_in_query, load_runs_by_task, query_tenant_cards
 from ..trail import merge_live_gates
 from ..validators import OWNER_REPO_RE, SLUG_RE, safe_tenant_dirname
@@ -737,6 +737,16 @@ def _stamp_card_modes(
     return card_modes
 
 
+def _card_vendor(r: Mapping[str, Any], panel_vendor: Any) -> Optional[str]:
+    """The Card's model vendor: the panel lane stamp, else inferred from ``(provider, model)``.
+
+    A tainted panel stamp fails closed to ``None`` instead of falling back to the model fields.
+    """
+    if isinstance(panel_vendor, str) and panel_vendor.strip():
+        return _barrier_str(panel_vendor.strip())
+    return _barrier_str(infer_model_vendor(r.get("provider_override"), r.get("model_override")))
+
+
 def _thread_card(
     r: dict[str, Any], st: str, runs: list[dict[str, Any]], parents: list[str], now_ts: float
 ) -> dict[str, Any]:
@@ -751,6 +761,7 @@ def _thread_card(
     panel_tag = parse_panel_tag(r.get("body")) if phase in VERIFY_PHASES else None
     arena_tag = parse_arena_tag(r.get("body"))
     pr_ref, local_target = card_targets(r, runs)
+    panel_vendor = (panel_tag or {}).get("vendor")
     return {
         "id": r["id"],
         "title": r["title"],
@@ -778,7 +789,8 @@ def _thread_card(
         "last_outcome": runs[-1].get("outcome") if runs else None,
         "last_error": _card_last_error(r, st, runs),
         "panel_id": (panel_tag or {}).get("panel_id"),
-        "panel_vendor": (panel_tag or {}).get("vendor"),
+        "panel_vendor": panel_vendor,
+        "vendor": _card_vendor(r, panel_vendor),
         "arena_id": (arena_tag or {}).get("arena_id"),
         "arena_role": (arena_tag or {}).get("role"),
         "arena_slot": (arena_tag or {}).get("slot"),
