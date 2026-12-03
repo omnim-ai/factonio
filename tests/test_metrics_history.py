@@ -490,6 +490,39 @@ class TestCaptureAndMetrics(unittest.TestCase):
             finally:
                 locked.chmod(0o700)
 
+    def test_history_and_trail_fail_closed_on_an_unusable_trail_db_path(self):
+        from factonio import trail
+
+        def directory(p: Path) -> None:
+            p.mkdir()
+
+        def dangling(p: Path) -> None:
+            p.symlink_to(p.parent / "missing.db")
+
+        def corrupt(p: Path) -> None:
+            p.write_bytes(b"not sqlite" * 64)
+
+        cases = [("absent", None, 200), ("directory", directory, 503), ("dangling symlink", dangling, 503),
+                 ("corrupt", corrupt, 503)]
+        if hasattr(os, "mkfifo"):
+            cases.append(("fifo", os.mkfifo, 503))
+        for name, make, status in cases:
+            with self.subTest(name), isolated_hermes_home():
+                path = trail.trail_db_path()
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if make is not None:
+                    make(path)
+                client = _api_client("factonio_test_history_unusable")
+                r = client.get("/api/plugins/factonio/metrics/history")
+                self.assertEqual(r.status_code, status, r.text)
+                if status == 503:
+                    self.assertEqual(r.json(), {"detail": "trail.db metric history unavailable"})
+                    self.assertEqual(client.get("/api/plugins/factonio/trail").json(), {"detail": "trail.db unreadable"})
+                else:
+                    self.assertEqual((r.json()["snapshots"], r.json()["summary"]["total"]), ([], 0))
+                    self.assertEqual(client.get("/api/plugins/factonio/trail").status_code, 200)
+                    self.assertFalse(os.path.lexists(path))  # reads never create the store
+
 
 class TestMilestoneHooks(unittest.TestCase):
     def test_confirmed_merge_captures_snapshot_and_queued_merge_does_not(self):

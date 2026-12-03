@@ -4,10 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
 import sqlite3
-import stat
 import uuid
 from collections import Counter
 from contextlib import closing
@@ -51,6 +49,7 @@ from .store import (
     query_trail_ro,
     resolve_db_path,
     resolve_repo_slug,
+    trail_db_exists,
     row_to_dict,
     with_retry,
 )
@@ -274,7 +273,7 @@ def query_decisions(
     """
     _validate_trail_filters(actor, q, signal, include_superseded)
     path = resolve_db_path(db_path)
-    if not path.is_file():
+    if not trail_db_exists(path):
         return []
     ids = _attention_ids(tenant=tenant, repo=repo, phase=phase, card_id=card_id, path=path) if signal == "attention" else None
     where_sql, params = filter_sql(
@@ -360,7 +359,7 @@ def summarize_trail(
     """
     _validate_trail_filters(actor, q, signal, include_superseded)
     path = resolve_db_path(db_path)
-    if not path.is_file():
+    if not trail_db_exists(path):
         return _empty_summary()
     ids = _attention_ids(tenant=tenant, repo=repo, phase=phase, card_id=card_id, path=path) if signal == "attention" else None
     where_sql, params = filter_sql(
@@ -709,12 +708,8 @@ def find_active_spawn_verify(repo: str, pr_number: int, *, db_path: Optional[Pat
     require_clean_str(repo, "repo", non_empty=True)
     pr = validate_pr_number(pr_number)
     path = resolve_db_path(db_path)
-    try:
-        os.lstat(path)
-    except FileNotFoundError:
+    if not trail_db_exists(path):
         return None
-    if not stat.S_ISREG(os.stat(path).st_mode):
-        raise OSError(f"{path} is not a regular file")
     raw = repo.strip()
     slugs = [raw, resolve_repo_slug(raw), normalize_repo(raw)[1]]
     with closing(query_trail_ro(path)) as conn:
