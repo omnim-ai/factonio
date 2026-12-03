@@ -1686,14 +1686,15 @@ class TestSpawnGate(unittest.TestCase):
             unknown_ui = spawn_verification_pair("acme/svc", TENANT + "-ui", branch="feat", head_sha=head)
             self.assertEqual(unknown_ui["blackbox_mode"], "layer_a_and_b", "unknown has_ui never earns the fast path")
 
-    def test_caller_fast_path_still_wins(self):
+    def test_caller_fast_path_never_overrides_a_real_receipt(self):
         from factonio.orchestrator import spawn_verification_pair
+        from tests.test_blackbox_layer_a import _eligible_fast_path
 
         with isolated_hermes_home() as home:
             repo, _, head = _feature_repo(home, globs=["svc/*.py"])
             _register_repo(repo)
-            res = spawn_verification_pair("acme/svc", TENANT, branch="feat", head_sha=head, has_ui=False,
-                                          fast_path={"enabled": False})
+            res = spawn_verification_pair("acme/svc", TENANT, branch="feat", head_sha=head, has_ui=True,
+                                          fast_path=_eligible_fast_path())
             self.assertEqual((res["verification_mode"]["diff_mode"], res["blackbox_mode"]), ("full", "layer_a_and_b"))
 
     def test_unharnessed_pass_stamps_only_what_was_proven(self):

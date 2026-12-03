@@ -50,7 +50,7 @@ FORMAL = PLUGIN_ROOT / ".factonio" / "formal"
 PANEL_CONFIG_REL = ".factonio/formal/panel_consensus_trace.json"
 PANEL_SYNC_COMMIT = "161e3bfb6fc16ddff6723ad8c6b4c912451975e4"
 FAST_PATH_CONFIG_REL = ".factonio/formal/fast_path_trace.json"
-FAST_PATH_SYNC_COMMIT = "e855f7d8254f0ed91f5b2f4d5ded3c9888f19bbe"
+FAST_PATH_SYNC_COMMIT = "a04cd6b7d84d9da44456d4556a579b64d411cd59"
 HAS_NPX = shutil.which("npx") is not None
 
 
@@ -566,7 +566,7 @@ def _eligible(**over: Any) -> dict[str, Any]:
         "enabled": True, "rigor": "standard", "changed_files": ["validators.py", "formal_verification.py"],
         "pure_core_globs": ["validators.py", "vocabulary.py", "formal_verification.py"], "required_hooks": hooks,
         "hook_results": [{"name": n, "ok": True} for n in ("arch", "props", "lint")],
-        "layer_a_result": {"ran": True, "ok": True, "hooks_ok": True, "detail": "7 hooks"},
+        "layer_a_result": {**dict.fromkeys(fv.LOCAL_LAYER_A_FLAGS, True), "detail": "7 hooks"},
         "holdout_scenarios": [], "has_ui": False,
         "formal_specs_in_sync": True, **over,
     }
@@ -1027,6 +1027,14 @@ SHA = "ab" * 20
 
 
 class TestSpawnVerificationFastPath(unittest.TestCase):
+    """A caller ``fast_path`` drives the card modes only without a real Phase 3a receipt (gate stubbed ``skipped``)."""
+
+    def setUp(self) -> None:
+        from tests._phase3a import start_legacy_gate_stub, stop_legacy_gate_stub
+
+        start_legacy_gate_stub()
+        self.addCleanup(stop_legacy_gate_stub)
+
     def _spawn(self, home: Path, *, register: bool = True, pr: int = 5,
                **kwargs: Any) -> tuple[dict[str, Any], Any, Any]:
         from factonio.orchestrator import spawn_verification_pair
@@ -1075,7 +1083,7 @@ class TestSpawnVerificationFastPath(unittest.TestCase):
             self.assertIn("Layer B (prose / exploratory scenarios): required", bb.body)
         with isolated_hermes_home() as home:
             # A Layer A receipt naming holdout earns Layer B skipped, but never the deterministic single card.
-            leaky = {"ran": True, "ok": True, "detail": "holdout/s1.md"}
+            leaky = {**dict.fromkeys(fv.LOCAL_LAYER_A_FLAGS, True), "detail": "holdout/s1.md"}
             res, _, bb = self._spawn(home, fast_path=_eligible(layer_a_result=leaky))
             self.assertEqual(res["verification_mode"]["blackbox_layer_b_required"], False)
             self.assertEqual(res["blackbox_mode"], "layer_a_and_b")
@@ -1150,7 +1158,7 @@ class TestFastPathTraceEmission(unittest.TestCase):
         cfg = _fast_path_config()
         parsed = fv.parse_and_validate_trace(tool.emit_fast_path_traces(), allowed_events=cfg["event_actions"],
                                              state_vars=cfg["state_vars"])
-        self.assertEqual((parsed["trace_count"], parsed["record_count"]), (5, 46))
+        self.assertEqual((parsed["trace_count"], parsed["record_count"]), (5, 47))
         self.assertEqual(list(parsed["traces"]), [name for name, _ in tool.FAST_PATH_SCENARIOS])
         for records in parsed["traces"].values():
             self.assertEqual(records[0]["event"], "init")
@@ -1172,6 +1180,14 @@ class TestFastPathTraceEmission(unittest.TestCase):
                        '"status": "subflag_bad"', '"scope": "high_risk"', '"scope": "uncovered"', '"level": "bogus"'):
             self.assertTrue(any(needle in args for _, args in events), needle)
 
+    def test_missing_canonical_flag_subcase_escalates_like_a_bad_subflag(self):
+        trace = [r for r in _records() if r["trace_id"] == "subflag_bad_and_high_rigor_escalate_to_full"]
+        bad = [r for r in trace if r["event"] == "set_layer_a" and r["args"] == {"status": "subflag_bad"}]
+        self.assertEqual([(r["state"]["diff_mode"], r["state"]["blackbox_layer_b_required"]) for r in bad],
+                         [("full", True), ("full", True)])
+        self.assertEqual(set(tool.FAST_PATH_LAYER_A["passed"]), set(fv.LOCAL_LAYER_A_FLAGS))
+        self.assertEqual(set(tool.FAST_PATH_LAYER_A["passed"]) - set(tool.FAST_PATH_LAYER_A["flag_missing"]), {"cqs_ok"})
+
     def test_states_are_the_real_evaluate_verification_fast_path_outputs(self):
         records = {r["trace_id"]: r for r in _records() if r["seq"] == 7}
         earned = records["earned_fast_path_skips_layer_b"]["state"]
@@ -1181,7 +1197,7 @@ class TestFastPathTraceEmission(unittest.TestCase):
             required_hooks=[{"name": "h1", "kind": "architecture", "optional": False},
                             {"name": "h2", "kind": "property_test", "optional": False}],
             hook_results=[{"name": "h1", "ok": True}, {"name": "h2", "ok": True}],
-            layer_a_result={"ran": True, "ok": True, "hooks_ok": True},
+            layer_a_result=dict.fromkeys(fv.LOCAL_LAYER_A_FLAGS, True),
             holdout_scenarios=[])
         self.assertEqual({k: earned[k] for k in ("fast_path_enabled", "diff_mode", "blackbox_layer_a_required",
                                                  "blackbox_layer_b_required", "active_rungs")},
@@ -1232,7 +1248,7 @@ class TestFastPathCliContract(unittest.TestCase):
             out = Path(tmp) / "fast_path.jsonl"
             code, res = _run_tool("--emit-fast-path-trace", str(out), env=CLEAN_ENV)
             self.assertEqual((code, res["ok"], res["trace_count"], res["record_count"], res["module"]),
-                             (0, True, 5, 46, "formal_verification.evaluate_verification_fast_path"), res)
+                             (0, True, 5, 47, "formal_verification.evaluate_verification_fast_path"), res)
             self.assertEqual(out.read_text(encoding="utf-8"), tool.emit_fast_path_traces())
             both = Path(tmp) / "panel.jsonl"
             code, _ = _run_tool("--emit-panel-trace", str(both), "--emit-fast-path-trace", str(out), env=CLEAN_ENV)
@@ -1249,7 +1265,7 @@ class TestFastPathQuint(unittest.TestCase):
                          ("fast_path", True, ["safety_inv"]))
         tv = res["trace_validation"]
         self.assertEqual((tv["ok"], tv["trace_path"], tv["trace_count"], tv["record_count"]),
-                         (True, "<self-trace-fast-path>", 5, 46))
+                         (True, "<self-trace-fast-path>", 5, 47))
         self.assertEqual([s["name"] for s in res["steps"]], ["parse", "typecheck", "run", "test"])
 
     def test_fast_path_env_override_is_replayed(self):

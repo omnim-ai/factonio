@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import sqlite3
+import stat
 import uuid
 from collections import Counter
 from contextlib import closing
@@ -26,6 +28,7 @@ from ..vocabulary import (
     BLACKBOX_MODE_LAYER_A_DETERMINISTIC,
     DETERMINISTIC_VERIFY_DECISION,
     GATE_VERIFY_ON_CI_POLICIES,
+    HOLDOUT_REDACTED,
     HOOK_KINDS,
     PHASE_3A_STATUSES,
     TRAIL_SIGNALS,
@@ -57,6 +60,34 @@ logger = logging.getLogger("factonio.trail")
 _SEARCH_COLUMNS = ("decision", "why", "result", "card_id", "tenant", "repo_slug", "evidence_json")
 MAX_QUERY_CHARS = 200
 
+# Decisions only Factonio itself records: user- and agent-facing logging surfaces may never forge them.
+RESERVED_SYSTEM_DECISIONS: frozenset[str] = frozenset({
+    DETERMINISTIC_VERIFY_DECISION, "phase_3a", "mechanical_verify", "spawn_verify", "verify_panel",
+    "verify_panel_consensus", "merge_pr", "publish_pr", "pr_gate", "restack_pr", "close_pr", "close_workstream",
+    "archive_workstream", "start_workstream", "escaped_regression", "spawn_implement", "spawn_design", "skip_design",
+    "spawn_arena", "spawn_arena_judge", "evaluate_arena", "harness_approval", "harness_audit", "bootstrap_verify",
+    "update_repo", "issue_intake_triage", "issue_intake_verify_fix", "skill_eval",
+})
+
+
+def validate_user_decision(decision: str) -> str:
+    """``decision`` unchanged unless it names a `RESERVED_SYSTEM_DECISIONS` entry (case-insensitively, ignoring
+    surrounding whitespace), which raises ``ValueError``; human/agent decisions (``pivot``, ``note``, ...) pass."""
+    if not isinstance(decision, str):
+        raise ValueError(f"decision must be a string; got {type(decision).__name__}")
+    if decision.strip().lower() in RESERVED_SYSTEM_DECISIONS:
+        raise ValueError(f"decision {decision.strip()!r} is reserved for Factonio's own system transitions")
+    return decision
+
+
+def _check_supersedes_target(conn: sqlite3.Connection, sup: str, *, reject_reserved: bool) -> None:
+    """``ValueError`` unless ``sup`` names an existing row that (``reject_reserved``) is not a reserved system decision."""
+    row = conn.execute("SELECT decision FROM decisions WHERE id = ?", (sup,)).fetchone()
+    if row is None:
+        raise ValueError(f"supersedes_id {sup!r} does not reference an existing decision")
+    if reject_reserved and str(row[0] or "").strip().lower() in RESERVED_SYSTEM_DECISIONS:
+        raise ValueError(f"supersedes_id {sup!r} references a reserved system decision and cannot be superseded")
+
 
 def log_decision(
     decision: str,
@@ -71,45 +102,53 @@ def log_decision(
     result: Optional[str] = None,
     supersedes_id: Optional[str] = None,
     db_path: Optional[Path] = None,
+    reject_reserved: bool = False,
 ) -> dict[str, Any]:
     """Append one decision row and return it (enriched like `query_decisions`).
 
-    Raises ``ValueError`` for an empty decision, non-object evidence, or a
-    ``supersedes_id`` that does not reference an existing row.
+    Raises ``ValueError`` for an empty decision, non-object evidence, a ``supersedes_id`` that does not
+    reference an existing row, or (``reject_reserved``: user- and agent-facing surfaces) a reserved system
+    decision either logged or targeted by ``supersedes_id``. Every free-text field (including ``repo_slug`` and
+    ``phase``) and the evidence pass through `scrub_public` before they are persisted.
     """
     text = str(decision or "").strip()
     if not text:
         raise ValueError("decision must be a non-empty string")
+    if reject_reserved:
+        validate_user_decision(text)
     if evidence is None:
         evidence_obj: dict[str, Any] = {}
     elif isinstance(evidence, Mapping):
         evidence_obj = dict(evidence)
     else:
         raise ValueError("evidence must be a JSON object (mapping)")
-    evidence_json = json.dumps(evidence_obj, sort_keys=True, default=str)
+    # Round-trip first so non-JSON values (paths, ...) are scrubbed in the exact text form they are stored in.
+    evidence_json = json.dumps(scrub_public(json.loads(json.dumps(evidence_obj, default=str))), sort_keys=True)
     sup = str(supersedes_id).strip() if supersedes_id else None
+
+    def public(value: Any) -> str:
+        return str(scrub_public(str(value or "").strip()))
 
     row_id = f"d_{uuid.uuid4().hex[:12]}"
     values = (
         row_id,
         now_iso(),
-        str(tenant or "").strip(),
-        resolve_repo_slug(repo_slug),
-        str(phase or "").strip(),
-        str(card_id or "").strip(),
-        str(actor or "").strip() or "orchestrator",
-        text,
-        str(why or "").strip(),
+        public(tenant),
+        public(resolve_repo_slug(repo_slug)),
+        public(phase),
+        public(card_id),
+        public(actor) or "orchestrator",
+        public(text),
+        public(why),
         evidence_json,
-        str(result or "").strip(),
+        public(result),
         sup,
     )
 
     def _append() -> dict[str, Any]:
         with closing(facade()._connect(db_path, retry=False)) as conn:
             if sup is not None:
-                if conn.execute("SELECT 1 FROM decisions WHERE id = ?", (sup,)).fetchone() is None:
-                    raise ValueError(f"supersedes_id {sup!r} does not reference an existing decision")
+                _check_supersedes_target(conn, sup, reject_reserved=reject_reserved)
             # Idempotent under retry: a commit that landed before a transient error is not duplicated.
             if conn.execute("SELECT 1 FROM decisions WHERE id = ?", (row_id,)).fetchone() is None:
                 conn.execute(
@@ -462,7 +501,8 @@ def _read_rows_ro(path: Path, sql: str, params: list[Any]) -> Optional[list[sqli
 def workstream_repos_from_trail(tenants: Iterable[str], *, db_path: Optional[Path] = None) -> dict[str, str]:
     """``{tenant: repo_slug}`` from each tenant's newest ``start_workstream`` row with a public, non-empty slug.
 
-    Strictly read-only: an absent or unreadable `trail.db` yields ``{}``; barrier-tainted slugs are skipped.
+    Strictly read-only: an absent or unreadable `trail.db` yields ``{}``; barrier-tainted (or already redacted)
+    slugs are skipped.
     """
     wanted = _wanted_tenants(tenants)
     if not wanted:
@@ -476,7 +516,7 @@ def workstream_repos_from_trail(tenants: Iterable[str], *, db_path: Optional[Pat
     repos: dict[str, str] = {}
     for row in rows or []:
         tenant, slug = str(row["tenant"]), str(row["repo_slug"] or "").strip()
-        if tenant not in repos and slug and not contains_holdout_reference(slug):
+        if tenant not in repos and slug and slug != HOLDOUT_REDACTED and not contains_holdout_reference(slug):
             repos[tenant] = slug
     return repos
 
@@ -655,6 +695,34 @@ def find_deterministic_verify_receipt(
         evidence = found["evidence"]
         if all(evidence.get(k) == v for k, v in target.items()):
             return {**found, "superseded_by": [], "is_superseded": False}
+    return None
+
+
+def find_active_spawn_verify(repo: str, pr_number: int, *, db_path: Optional[Path] = None) -> Optional[dict[str, Any]]:
+    """The newest non-superseded ``spawn_verify`` row for ``repo#pr_number`` across every tenant, or ``None``.
+
+    Selected at the storage boundary (decision, repository spellings and supersession in SQL, the PR over every
+    remaining row) with no display cap, so unrelated trail rows can never push the authoritative round out of view.
+    Read-only (``mode=ro``): only a genuinely missing `trail.db` yields ``None``; a dangling symlink or non-regular
+    file raises ``OSError`` and ``sqlite3.Error`` / ``OSError`` propagate so the caller can fail closed. ``ValueError`` on a malformed repo or PR number.
+    """
+    require_clean_str(repo, "repo", non_empty=True)
+    pr = validate_pr_number(pr_number)
+    path = resolve_db_path(db_path)
+    try:
+        os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(os.stat(path).st_mode):
+        raise OSError(f"{path} is not a regular file")
+    raw = repo.strip()
+    slugs = [raw, resolve_repo_slug(raw), normalize_repo(raw)[1]]
+    with closing(query_trail_ro(path)) as conn:
+        cursor = conn.execute(_ACTIVE_DV_SQL.format(where="AND d.repo_slug IN (?, ?, ?)"), ["spawn_verify", *slugs])
+        for row in cursor:
+            found = row_to_dict(row)
+            if found["evidence"].get("pr_number") == pr:
+                return {**found, "superseded_by": [], "is_superseded": False}
     return None
 
 

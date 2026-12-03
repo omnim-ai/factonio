@@ -31,8 +31,26 @@ class TestOrchestratorAndRepos(unittest.TestCase):
         self.assertEqual(normalize_repo("tozes/factonio"), ("tozes/factonio", "tozes-factonio"))
         self.assertEqual(normalize_repo("https://github.com/Acme/My_App.git"), ("Acme/My_App", "acme-my-app"))
         self.assertEqual(normalize_repo("git@github.com:org/repo.git"), ("org/repo", "org-repo"))
-        with self.assertRaises(ValueError):
-            normalize_repo("not-a-repo")
+        self.assertEqual(normalize_repo("org/repo.git"), ("org/repo", "org-repo"))
+        self.assertEqual(normalize_repo("org/a.git.git"), ("org/a.git", "org-a-git"))
+        for bad in ("not-a-repo", "org/..git", "org/repo.git\n", " org/repo"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                normalize_repo(bad)
+
+    def test_get_repo_resolves_every_canonical_spelling(self):
+        from factonio.config import get_repo
+        from factonio.repos import add_repo
+
+        with isolated_hermes_home() as home:
+            (home / "dev" / "sample" / ".git").mkdir(parents=True)
+            add_repo("acme/sample", local_path=str(home / "dev" / "sample"), clone=False, inspect_remote=False)
+            for spec in ("acme-sample", " ACME/sample ", "https://github.com/acme/sample", "acme/sample.git",
+                         "git@github.com:Acme/Sample.git"):
+                with self.subTest(spec=spec):
+                    self.assertEqual(get_repo(spec)["slug"], "acme-sample")
+            for spec in ("", "acme/other", "https://example.com/acme/sample", "acme/sample\x00", "x"):
+                with self.subTest(miss=spec):
+                    self.assertIsNone(get_repo(spec))
 
     def test_workstream_and_isolated_verification_information_barrier(self):
         from hermes_cli import kanban_db as kb

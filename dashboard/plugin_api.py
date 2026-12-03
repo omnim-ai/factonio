@@ -612,11 +612,12 @@ def log_human_decision(payload: Any = Body(None), profile: Optional[str] = Query
     if len(encoded.encode("utf-8")) > _EVIDENCE_MAX_BYTES:
         raise _unprocessable(f"evidence must be at most {_EVIDENCE_MAX_BYTES} bytes of JSON.")
     try:
+        _trail.validate_user_decision(str(decision))
         if supersedes_id is not None and _trail.get_decision(supersedes_id) is None:
             raise HTTPException(status_code=404, detail="supersedes_id does not reference an existing decision.")
         row = _trail.log_decision(
             decision, tenant=tenant, repo_slug=repo, phase=phase, card_id=card_id, actor="human", why=why,
-            evidence=evidence, result=result, supersedes_id=supersedes_id,
+            evidence=evidence, result=result, supersedes_id=supersedes_id, reject_reserved=True,
         )
     except ValueError as exc:
         raise _unprocessable(_scrub_public(str(exc))) from exc

@@ -503,7 +503,7 @@ def _eligible_fast_path(**over: Any) -> dict[str, Any]:
             "pure_core_globs": ["*.py", "**"], "required_hooks": [{"name": "a", "kind": "architecture"},
                                                                   {"name": "p", "kind": "property_test"}],
             "hook_results": [{"name": "a", "ok": True}, {"name": "p", "ok": True}],
-            "layer_a_result": {"ran": True, "ok": True}, "holdout_scenarios": [],
+            "layer_a_result": dict.fromkeys(formal.LOCAL_LAYER_A_FLAGS, True), "holdout_scenarios": [],
             "has_ui": False, "formal_specs_in_sync": True, **over}
 
 
@@ -567,6 +567,16 @@ class TestFormalVerificationProperties(unittest.TestCase):
         res = formal.evaluate_verification_fast_path(**_eligible_fast_path(holdout_scenarios=inventory))
         self.assertEqual((res["diff_mode"], res["blackbox_layer_b_required"]), ("fast_path", True))
         self.assertTrue(res["blackbox_escalation_reasons"])
+
+    @BOUNDED
+    @given(missing=st.sets(st.sampled_from(formal.LOCAL_LAYER_A_FLAGS[2:]), min_size=1),
+           bad=st.sampled_from([None, False, 1, "true"]))
+    def test_a_missing_or_non_true_canonical_layer_a_flag_never_earns_the_fast_path(
+            self, missing: set[str], bad: Any) -> None:
+        full = dict.fromkeys(formal.LOCAL_LAYER_A_FLAGS, True)
+        for layer_a in ({k: v for k, v in full.items() if k not in missing}, {**full, **dict.fromkeys(missing, bad)}):
+            res = formal.evaluate_verification_fast_path(**_eligible_fast_path(layer_a_result=layer_a))
+            self.assertEqual((res["diff_mode"], res["blackbox_layer_b_required"]), ("full", True))
 
     @BOUNDED
     @given(values=st.lists(st.text(alphabet="abcdef", max_size=4), max_size=6))

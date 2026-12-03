@@ -614,12 +614,15 @@ def _hook_reasons(required_hooks: Sequence[Mapping[str, Any]],
 
 
 def _layer_a_reasons(layer_a_result: Optional[Mapping[str, Any]]) -> list[str]:
+    """Layer A earns the fast path only when EVERY canonical `LOCAL_LAYER_A_FLAGS` flag is present and exactly
+    ``True`` (a missing flag fails closed, listed as failed) and no other sub-check failed."""
     if not isinstance(layer_a_result, Mapping):
         return ["Black-Box Layer A has not run"]
     if layer_a_result.get("ran") is not True or layer_a_result.get("ok") is not True:
         return ["Black-Box Layer A did not run cleanly"]
     failing = sorted({*layer_a_failed_flags(layer_a_result),
-                      *(str(k) for k, v in layer_a_result.items() if v is False or v is None)})
+                      *(str(k) for k, v in layer_a_result.items() if v is False or v is None),
+                      *(k for k in LOCAL_LAYER_A_FLAGS if layer_a_result.get(k) is not True)})
     return [f"Black-Box Layer A sub-check(s) failed: {', '.join(failing)}"] if failing else []
 
 

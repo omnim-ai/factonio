@@ -967,14 +967,20 @@ class TestStrictLayerAFlagHardening(unittest.TestCase):
         self.assertFalse(valid_layer_a_receipt({**GOOD_RECEIPT, "count": False}))
 
     def test_fast_path_layer_a_reasons_name_every_failed_flag(self):
-        from factonio.formal_verification import _layer_a_reasons
+        from factonio.formal_verification import LOCAL_LAYER_A_FLAGS, _layer_a_reasons
 
-        self.assertEqual(_layer_a_reasons({**GOOD_RECEIPT, "scripts_passed": 0}), [])
-        self.assertEqual(_layer_a_reasons({**GOOD_RECEIPT, "cqs_ok": 1, "repo_clean": "yes", "note": None}),
+        good = {**GOOD_RECEIPT, **dict.fromkeys(LOCAL_LAYER_A_FLAGS, True)}
+        self.assertEqual(_layer_a_reasons({**good, "scripts_passed": 0}), [])
+        self.assertEqual(_layer_a_reasons({**good, "cqs_ok": 1, "repo_clean": "yes", "note": None}),
                          ["Black-Box Layer A sub-check(s) failed: cqs_ok, note, repo_clean"])
-        self.assertEqual(_layer_a_reasons({**GOOD_RECEIPT, "scripts_ok": False, "count": False}),
+        self.assertEqual(_layer_a_reasons({**good, "scripts_ok": False, "count": False}),
                          ["Black-Box Layer A sub-check(s) failed: count, scripts_ok"])
-        self.assertEqual(_layer_a_reasons({**GOOD_RECEIPT, "ok": 1}), ["Black-Box Layer A did not run cleanly"])
+        for flag in LOCAL_LAYER_A_FLAGS[2:]:  # a missing canonical flag fails closed, never passes by absence
+            self.assertEqual(_layer_a_reasons({k: v for k, v in good.items() if k != flag}),
+                             [f"Black-Box Layer A sub-check(s) failed: {flag}"], flag)
+        self.assertEqual(_layer_a_reasons(GOOD_RECEIPT), ["Black-Box Layer A sub-check(s) failed: cqs_ok, doctor_ok, "
+                                                          "formal_specs_in_sync, harness_valid, hooks_ok"])
+        self.assertEqual(_layer_a_reasons({**good, "ok": 1}), ["Black-Box Layer A did not run cleanly"])
         self.assertEqual(_layer_a_reasons([True]), ["Black-Box Layer A has not run"])
 
 

@@ -722,7 +722,7 @@ def spawn_arena(
 
     short_title = single_line(title or request_text.splitlines()[0])[:72].strip() or "arena"
     tenant_arg = tenant
-    tenant = tenant or make_tenant(slug, label=short_title)
+    tenant = tenant or validate_tenant_slug(make_tenant(slug, label=short_title))
     arena_id = f"ar_{uuid.uuid4().hex[:10]}"
     arena_dir = _arena_dir(tenant, arena_id)
     manifest_path = arena_dir / MANIFEST_NAME

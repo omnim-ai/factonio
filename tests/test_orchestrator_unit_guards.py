@@ -652,6 +652,41 @@ class TestSpawnSerialization(unittest.TestCase):
             self.assertEqual(set(_tasks()), {first["task_id"], "t_done"})
 
 
+class TestTenantSlugAndShellQuoting(unittest.TestCase):
+    def test_every_entrypoint_rejects_a_tenant_that_is_not_one_path_component(self):
+        from factonio.arena import spawn_arena
+        from factonio.orchestrator import spawn_design_card, spawn_implementation_card, spawn_verification_pair
+        from factonio.orchestrator.phase3a import run_deterministic_verify  # the real gate (this module stubs it)
+
+        calls = {
+            "design": lambda t: spawn_design_card(REPO, t),
+            "build": lambda t: spawn_implementation_card(REPO, t, "Unit", "Body"),
+            "verify": lambda t: spawn_verification_pair(REPO, t, 5, head_sha=SHA),
+            "phase 3a": lambda t: run_deterministic_verify(REPO, t, 5, head_sha=SHA),
+            "arena": lambda t: spawn_arena(REPO, t, "Build it", candidate_models=TWO_VENDORS),
+        }
+        with isolated_hermes_home() as home:
+            _register(home)
+            for name, call in calls.items():
+                for bad in ("foo/bar", "../x", "a\nb", " ws", "holdout-x", *(() if name == "arena" else ("",))):
+                    with self.subTest(name=name, tenant=bad), self.assertRaisesRegex(ValueError, "tenant"):
+                        call(bad)
+            self.assertEqual(_tasks(), {})
+            self.assertFalse((home / "plugin-data" / "factonio" / "runs" / "foo-bar").exists())
+
+    def test_stacked_build_shell_snippets_quote_the_target_base(self):
+        from factonio.orchestrator.build import stack_sections
+
+        _, plain = stack_sections(full_repo=REPO, target_base="release/0.4.x", default_branch="main",
+                                  stack_parent_pr=7, publish_policy="auto")
+        self.assertIn("`git fetch origin release/0.4.x`", plain)
+        _, odd = stack_sections(full_repo=REPO, target_base="feat;rm -rf $HOME", default_branch="main",
+                                stack_parent_pr=None, publish_policy="auto")
+        for snippet in ("git fetch origin 'feat;rm -rf $HOME'", "'origin/feat;rm -rf $HOME...HEAD'",
+                        "gh pr create --base 'feat;rm -rf $HOME'"):
+            self.assertIn(snippet, odd)
+
+
 class TestToolNullFlags(unittest.TestCase):
     def test_explicit_null_boolean_flags_fail_closed(self):
         tools = _tools()
