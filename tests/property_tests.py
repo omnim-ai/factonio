@@ -124,6 +124,31 @@ class TestValidatorsProperties(unittest.TestCase):
         self.assertIn(phase, vocabulary.PHASES)
         self.assertIn(subphase, (None, "verify-code", "verify-behavior"))
 
+    @BOUNDED
+    @given(key=st.text(alphabet=st.characters(min_codepoint=0x21, max_codepoint=0x7e), min_size=1, max_size=128),
+           bad=st.sampled_from([" ", "\t", "\n", "\x00", "\x1b", "\u00a0", "\u2028"]), at=st.integers(0, 128))
+    def test_idempotency_keys_pass_unchanged_or_fail_closed(self, key: str, bad: str, at: int) -> None:
+        if vocabulary.contains_holdout_reference(key):
+            return
+        self.assertIs(validators.validate_idempotency_key(key), key)
+        for rejected in (key[:at] + bad + key[at:], key + "x" * (129 - len(key))):
+            with self.assertRaises(ValueError):
+                validators.validate_idempotency_key(rejected)
+
+    @BOUNDED
+    @given(evidence=st.dictionaries(NAME, st.one_of(st.integers(), SAFE_TEXT, st.lists(st.integers(), max_size=3)),
+                                    max_size=5),
+           why=SAFE_TEXT, pad=st.sampled_from(["", " ", "\n"]))
+    def test_decision_fingerprint_ignores_key_order_and_padding_only(self, evidence: dict[str, Any], why: str,
+                                                                     pad: str) -> None:
+        fingerprint = validators.decision_request_fingerprint(decision="note", why=why, evidence=evidence)
+        self.assertRegex(fingerprint, r"\A[0-9a-f]{64}\Z")
+        reordered = dict(reversed(list(evidence.items())))
+        self.assertEqual(validators.decision_request_fingerprint(decision=pad + "note", why=why + pad,
+                                                                 evidence=reordered), fingerprint)
+        self.assertNotEqual(validators.decision_request_fingerprint(decision="note", why=why + "!", evidence=evidence),
+                            fingerprint)
+
 
 JSON_LEAVES = st.one_of(st.none(), st.booleans(), st.integers(), st.floats(), SAFE_TEXT, HOLDOUT_SPELLINGS)
 JSON_VALUES = st.recursive(JSON_LEAVES, lambda kids: st.lists(kids, max_size=4)
