@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Literal, Optional
 
-from fastapi import APIRouter, Body, HTTPException, Query
+from fastapi import APIRouter, Body, HTTPException, Query, Request, Response
 
 _PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 _CANONICAL_PKG = "factonio"
@@ -631,13 +631,48 @@ def trail_decision(decision_id: str, profile: Optional[str] = Query(None)):
 _HUMAN_DECISION_PHASES = _vocabulary.TRAIL_PHASES
 _HUMAN_DECISION_FIELDS = (
     "decision", "phase", "why", "confirmed", "workstream", "repo", "card_id", "result", "supersedes_id", "evidence",
+    "idempotency_key",
 )
 _EVIDENCE_MAX_BYTES = 16 * 1024
 
 
+def _human_decision_idempotency_key(request: Request, body: dict[str, Any]) -> Optional[str]:
+    """The request's optional idempotency key (``Idempotency-Key`` header and/or body ``idempotency_key``)."""
+    headers = request.headers.getlist("idempotency-key")
+    if len(headers) > 1:
+        raise _unprocessable("Idempotency-Key must be sent at most once.")
+    try:
+        header = _validators.validate_idempotency_key(headers[0], "Idempotency-Key") if headers else None
+        field = _validators.validate_idempotency_key(body["idempotency_key"]) if "idempotency_key" in body else None
+    except ValueError as exc:
+        raise _unprocessable(_scrub_public(str(exc))) from None
+    if header is not None and field is not None and header != field:
+        raise _unprocessable("Idempotency-Key header and body idempotency_key must match.")
+    return header if header is not None else field
+
+
+def _human_decision_evidence(body: dict[str, Any]) -> dict[str, Any]:
+    evidence = body.get("evidence", {})
+    if not isinstance(evidence, dict):
+        raise _unprocessable("evidence must be a JSON object.")
+    try:
+        encoded = json.dumps(evidence, allow_nan=False, sort_keys=True)
+    except (TypeError, ValueError):
+        raise _unprocessable("evidence must be finite, JSON-serializable data.") from None
+    if len(encoded.encode("utf-8")) > _EVIDENCE_MAX_BYTES:
+        raise _unprocessable(f"evidence must be at most {_EVIDENCE_MAX_BYTES} bytes of JSON.")
+    return evidence
+
+
 @router.post("/trail/decisions", status_code=201)
-def log_human_decision(payload: Any = Body(None), profile: Optional[str] = Query(None)):
-    """Append one human decision/note (`actor` is always `human`); corrections supersede, never mutate."""
+def log_human_decision(
+    request: Request, response: Response, payload: Any = Body(None), profile: Optional[str] = Query(None)
+):
+    """Append one human decision/note (`actor` is always `human`); corrections supersede, never mutate.
+
+    An optional idempotency key makes retries safe: the same key and request replay the stored row (`200`,
+    ``replayed: true``); the same key with a different request is a `409`.
+    """
     body = _require_json_object(payload)
     if "actor" in body:
         raise _unprocessable("actor is set by the server (always 'human') and must not be supplied.")
@@ -650,32 +685,28 @@ def log_human_decision(payload: Any = Body(None), profile: Optional[str] = Query
     if phase not in _HUMAN_DECISION_PHASES:
         raise _unprocessable(f"phase must be one of {', '.join(_HUMAN_DECISION_PHASES)}.")
     workstream = _validate_workstream_slug(body["workstream"]) if "workstream" in body else None
-    repo = _require_clean_str(body, "repo")
-    card_id = _require_clean_str(body, "card_id")
-    result = _require_clean_str(body, "result")
-    supersedes_id = _require_clean_str(body, "supersedes_id")
-    evidence = body.get("evidence", {})
-    if not isinstance(evidence, dict):
-        raise _unprocessable("evidence must be a JSON object.")
-    try:
-        encoded = json.dumps(evidence, allow_nan=False, sort_keys=True)
-    except (TypeError, ValueError):
-        raise _unprocessable("evidence must be finite, JSON-serializable data.") from None
-    if len(encoded.encode("utf-8")) > _EVIDENCE_MAX_BYTES:
-        raise _unprocessable(f"evidence must be at most {_EVIDENCE_MAX_BYTES} bytes of JSON.")
+    fields = {name: _require_clean_str(body, name) for name in ("repo", "card_id", "result", "supersedes_id")}
+    evidence = _human_decision_evidence(body)
+    idempotency_key = _human_decision_idempotency_key(request, body)
     try:
         _trail.validate_user_decision(str(decision))
-        if supersedes_id is not None and _trail.get_decision(supersedes_id) is None:
-            raise HTTPException(status_code=404, detail="supersedes_id does not reference an existing decision.")
-        row = _trail.log_decision(
-            decision, workstream=workstream, repo_slug=repo, phase=phase, card_id=card_id, actor="human", why=why,
-            evidence=evidence, result=result, supersedes_id=supersedes_id, reject_reserved=True,
+        row, replayed = _trail.log_decision_idempotent(
+            decision, workstream=workstream, repo_slug=fields["repo"], phase=phase, card_id=fields["card_id"],
+            actor="human", why=why, evidence=evidence, result=fields["result"], supersedes_id=fields["supersedes_id"],
+            reject_reserved=True, idempotency_key=idempotency_key,
         )
+    except _trail.IdempotencyConflictError as exc:
+        raise HTTPException(status_code=409, detail=_scrub_public(str(exc))) from exc
+    except _trail.DecisionNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="supersedes_id does not reference an existing decision.") from exc
     except ValueError as exc:
         raise _unprocessable(_scrub_public(str(exc))) from exc
     except (sqlite3.Error, OSError) as exc:
         raise HTTPException(status_code=503, detail="trail.db unavailable: the decision was not recorded.") from exc
-    return {"ok": True, "decision": _scrub_public(row)}
+    if not replayed:
+        return {"ok": True, "decision": _scrub_public(row)}
+    response.status_code = 200
+    return {"ok": True, "decision": _scrub_public(row), "replayed": True}
 
 
 # --- read-only investigation report viewer ------------------------------------------------------
