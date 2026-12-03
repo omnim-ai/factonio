@@ -1320,6 +1320,9 @@ class TestGlossaryAliasHardening(unittest.TestCase):
             self.assertIsNone(ver.expected_panel_lane_ids("vp_1", [{"workstream": None}, {"workstream": "x"}],
                                                           db_path=trail_db))
             rows.assert_called_with("x", trail_db)
+        lanes = {"panel_id": "vp_1", "panel_lanes": [{"verify_code_task_id": "c"}]}
+        with mock.patch.object(ver, "query_decisions", return_value=[{"decision": "note", "evidence": lanes}]):
+            self.assertIsNone(ver.expected_panel_lane_ids("vp_1", []))
 
 
 class TestUnitRetryClosureHardening(unittest.TestCase):
