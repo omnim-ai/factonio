@@ -64,6 +64,18 @@ _REPO_URL_RE = re.compile(
     r"\A(?:https?://(?P<http_host>[^/@]+)/|git@(?P<scp_host>[^/:@]+):|ssh://git@(?P<ssh_host>[^/:@]+)/)"
     r"(?P<owner>[A-Za-z0-9_.-]+)/(?P<name>[A-Za-z0-9_.-]+?)(?:\.git)?/?\Z"
 )
+_PORT_RE = re.compile(r"[1-9][0-9]{0,4}")
+_REPO_SEGMENT_RE = re.compile(r"[A-Za-z0-9_.-]+")
+_FORGE_URL_RE = re.compile(
+    r"\A(?:https?://(?P<http_host>[^/@]+)/|git@(?P<scp_host>[^/:@]+):|ssh://git@(?P<ssh_host>[^/@]+)/)"
+    r"(?P<path>.+?)(?:\.git)?/?\Z"
+)
+_CHANGE_NUMBER_RE = re.compile(r"[1-9][0-9]{0,9}")
+_MAX_CHANGE_NUMBER = 9_999_999_999  # the largest `_CHANGE_NUMBER_RE` value, so int and str ids share one range
+_NUMBERED_CHANGE_FORGES: tuple[str, ...] = ("github", "gitlab")
+# What `git check-ref-format --branch` forbids in a branch name (revision operators such as `main~1` / `@{-1}`,
+# globs, controls, `..`, dot-led components, `.lock` components, a trailing dot) plus a backslash and stray slashes.
+_BAD_LOCAL_BRANCH_RE = re.compile(r"[\x00-\x20\x7f~^:?*\[\\]|\.\.|@\{|(?:^|/)\.|\.lock(?:/|$)|\.$|^/|/$|//")
 _LOCAL_NAME_JUNK_RE = re.compile(r"[^A-Za-z0-9_.-]+")
 _URL_SCHEME_RE = re.compile(r"\A([A-Za-z][A-Za-z0-9+.-]*)://")
 
@@ -74,15 +86,70 @@ def validate_github_host(value: Any, field: str = "host") -> str:
     Schemes, paths, ports, user info, whitespace, control characters, uppercase, ``..``, leading/trailing
     ``.`` or ``-`` and Information Barrier references are refused, never normalized away.
     """
-    labels = value.split(".") if isinstance(value, str) else []
-    if (
-        len(labels) < 2
-        or len(value) > 253
-        or not all(_HOST_LABEL_RE.fullmatch(label) for label in labels)
-        or contains_holdout_reference(value)
-    ):
+    if not _is_hostname(value):
         raise ValueError(f"{field} must be a lowercase hostname such as 'github.example.com'; got {value!r}")
     return value
+
+
+def _is_hostname(value: Any) -> bool:
+    labels = value.split(".") if isinstance(value, str) else []
+    return (
+        len(labels) >= 2
+        and len(value) <= 253
+        and all(_HOST_LABEL_RE.fullmatch(label) for label in labels)
+        and not contains_holdout_reference(value)
+    )
+
+
+def validate_forge_host(value: Any, field: str = "host") -> str:
+    """`validate_github_host` plus an optional ``:port`` (``1..65535``, no sign or leading zero), e.g.
+    ``gitlab.internal:8443``; anything else raises ``ValueError`` (never normalized)."""
+    name, sep, port = value.partition(":") if isinstance(value, str) else ("", "", "")
+    port_ok = not sep or (_PORT_RE.fullmatch(port) is not None and int(port) <= 65535)
+    if not (_is_hostname(name) and port_ok):
+        raise ValueError(
+            f"{field} must be a lowercase hostname with an optional :port such as 'gitlab.example.com:8443'; "
+            f"got {value!r}"
+        )
+    return value
+
+
+def validate_repo_path(value: Any, *, max_segments: Optional[int] = None, field: str = "repo") -> str:
+    """A forge repository path ``group/subgroup/.../repo``: at least 2 ``[A-Za-z0-9_.-]`` segments (at most
+    ``max_segments``), none ``.``, ``..``, empty or ``-``-leading, and no Information Barrier reference."""
+    segments = value.split("/") if isinstance(value, str) else []
+    too_many = max_segments is not None and len(segments) > max_segments
+    if len(segments) < 2 or too_many or not all(_REPO_SEGMENT_RE.fullmatch(s) for s in segments):
+        raise ValueError(f"{field} must be a 'group/.../repo' path of [A-Za-z0-9_.-] segments; got {value!r}")
+    if any(s in (".", "..") or s.startswith("-") for s in segments):
+        raise ValueError(f"Invalid repository {value!r}: '.', '..' and names starting with '-' are not repository names")
+    if contains_holdout_reference(value):
+        raise ValueError(f"{field} must not contain Information Barrier references")
+    return value
+
+
+def parse_forge_repo_spec(
+    spec: Any, *, default_host: Optional[str], host: Optional[str] = None, max_segments: Optional[int] = None,
+) -> tuple[str, str, Optional[str]]:
+    """``(path, slug, host)`` for a bare ``group/.../repo`` path or an HTTPS / SCP-SSH / ``ssh://`` URL whose host
+    may carry a ``:port``. The host is ``None`` when it equals ``default_host``; an explicit ``host`` must agree
+    with a URL's host (fail closed), and a URL host is compared lowercased."""
+    explicit = None if host is None else validate_forge_host(host)
+    raw = spec if isinstance(spec, str) and not _CONTROL_CHARS_RE.search(spec) else ""
+    url = _FORGE_URL_RE.fullmatch(raw)
+    if url is None:
+        path, resolved = (raw[:-4] if raw.endswith(".git") else raw), explicit
+    else:
+        url_host = str(url.group("http_host") or url.group("scp_host") or url.group("ssh_host"))
+        url_host = validate_forge_host(url_host.lower() if url_host.isascii() else url_host)
+        if explicit is not None and explicit != url_host:
+            raise ValueError(f"host {explicit!r} conflicts with the repository URL host {url_host!r}")
+        path, resolved = url.group("path"), url_host
+    path = validate_repo_path(path, max_segments=max_segments)
+    slug = SLUG_RE.sub("-", "-".join(path.split("/")).lower()).strip("-")[:64]
+    if not slug:
+        raise ValueError(f"Invalid repository {spec!r}: it has no letters or digits for a slug")
+    return path, slug, None if resolved == default_host else resolved
 
 
 def _slug_for(owner: str, name: str) -> str:
@@ -221,6 +288,25 @@ def validate_pr_number(value: Any, field: str = "pr_number") -> int:
     if number < 1 or (isinstance(value, float) and value != number):
         raise ValueError(f"{field} must be a positive integer; got {value!r}")
     return number
+
+
+def validate_change_id(value: Any, *, forge: str = "github", field: str = "change_id") -> int | str:
+    """A Change id: a positive ``int`` (or its canonical decimal string) on ``github`` / ``gitlab``; a plain branch
+    name (`validate_branch_field`, never ``HEAD`` / ``@``, anything `git check-ref-format --branch` rejects such as
+    ``main~1`` or ``@{-1}``, a backslash, a leading / trailing / doubled ``/`` or a holdout reference) on ``local``;
+    numbered ids share one range for both representations."""
+    if forge == "local":
+        branch = validate_branch_field(value, field)
+        if branch in ("HEAD", "@") or _BAD_LOCAL_BRANCH_RE.search(branch) or contains_holdout_reference(branch):
+            raise ValueError(f"{field} {branch!r} is not a valid local branch name")
+        return branch
+    if forge not in _NUMBERED_CHANGE_FORGES:
+        raise ValueError(f"unknown forge {forge!r}")
+    if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= _MAX_CHANGE_NUMBER:
+        return value
+    if isinstance(value, str) and _CHANGE_NUMBER_RE.fullmatch(value):
+        return int(value)
+    raise ValueError(f"{field} must be a positive integer on the {forge} forge; got {value!r}")
 
 
 def validate_retry_limit(value: Any, field: str = "max_retries") -> int:

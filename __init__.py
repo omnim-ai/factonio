@@ -20,8 +20,11 @@ from .summary_hooks import (
     on_worker_exited,
 )
 from .watchdog import run_watchdog_tick
+from .adapters import register_builtin_adapters
 
 logger = logging.getLogger("factonio")
+
+register_builtin_adapters()
 
 PLUGIN_DIR = Path(__file__).resolve().parent
 

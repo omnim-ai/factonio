@@ -6,6 +6,8 @@
   "workers": 4,
   "per_mutant_timeout_s": 20,
   "targets": [
+    {"path": "ports.py", "tests": ["tests.test_mutation_hardening"]},
+    {"path": "registries.py", "tests": ["tests.test_mutation_hardening"]},
     {"path": "validators.py", "tests": ["tests.test_mutation_hardening"]},
     {"path": "vocabulary.py", "tests": ["tests.test_mutation_hardening"]},
     {"path": "verification.py", "tests": ["tests.test_mutation_hardening"]},

@@ -1,6 +1,6 @@
-"""Foundation-layer `git` / `gh` subprocess seam (stdlib only).
+"""Foundation-layer `git` / `gh` / `glab` subprocess seam (stdlib only).
 
-Every Factonio git/gh call funnels through `run_command`, which resolves its runner at call time:
+Every Factonio git/gh/glab call funnels through `run_command`, which resolves its runner at call time:
 an explicit ``runner=``, else the `use_runner` override, else ``subprocess.run``. Looking
 ``subprocess.run`` up per call keeps ``mock.patch("subprocess.run")`` test seams working, and
 modules keep their own patchable wrappers (``factonio.repos._run_gh`` / ``_run_git``).
@@ -135,11 +135,12 @@ def run_git_ro(
     text: bool = True,
     capture_errors: bool = False,
     runner: Optional[Runner] = None,
+    env: Optional[Mapping[str, str]] = None,
 ) -> subprocess.CompletedProcess:
     """Read-only git probe: never refresh/rewrite the index or take optional locks."""
     return run_git(
         ["--no-optional-locks", *args], cwd=cwd, timeout=timeout, text=text,
-        capture_errors=capture_errors, runner=runner,
+        capture_errors=capture_errors, runner=runner, env=env,
     )
 
 
@@ -150,8 +151,9 @@ def run_gh(
     timeout: float = 30,
     runner: Optional[Runner] = None,
     host: Optional[str] = None,
+    capture_errors: bool = False,
 ) -> subprocess.CompletedProcess:
-    """Run ``gh``; a non-empty ``host`` other than ``github.com`` routes it via ``GH_HOST`` (GitHub Enterprise), while
+    """Run ``gh`` (``capture_errors`` as in `run_command`); a non-empty ``host`` other than ``github.com`` routes it via ``GH_HOST`` (GitHub Enterprise), while
     a ``github.com`` call scrubs any ambient ``GH_HOST`` so it can never be redirected to another host."""
     if isinstance(host, str) and host and host.lower() != "github.com":
         env: Optional[dict[str, str]] = {**os.environ, "GH_HOST": host}
@@ -159,7 +161,26 @@ def run_gh(
         env = {k: v for k, v in os.environ.items() if k != "GH_HOST"}
     else:
         env = None
-    return run_command(["gh", *args], cwd=cwd, timeout=timeout, runner=runner, env=env)
+    return run_command(["gh", *args], cwd=cwd, timeout=timeout, runner=runner, env=env, capture_errors=capture_errors)
+
+
+def run_glab(
+    args: list[str],
+    *,
+    cwd: Optional[PathLike] = None,
+    timeout: float = 30,
+    runner: Optional[Runner] = None,
+    host: Optional[str] = None,
+    capture_errors: bool = False,
+) -> subprocess.CompletedProcess:
+    """Run ``glab`` (``capture_errors`` as in `run_command`) pinned to one host via ``GITLAB_HOST`` and ``GITLAB_API_HOST``: ``host`` for self-managed GitLab
+    (optionally ``host:port``), else ``gitlab.com``, so neither an ambient ``GITLAB_HOST`` / ``GITLAB_API_HOST`` nor
+    the working directory's git remote
+    (which ``glab api`` otherwise follows) can redirect the call."""
+    target = host if isinstance(host, str) and host and host.lower() != "gitlab.com" else "gitlab.com"
+    env = {**os.environ, "GITLAB_HOST": target, "GITLAB_API_HOST": target}
+    return run_command(["glab", *args], cwd=cwd, timeout=timeout, runner=runner, env=env,
+                       capture_errors=capture_errors)
 
 
 def is_git_repo(path: PathLike, *, runner: Optional[Runner] = None) -> bool:

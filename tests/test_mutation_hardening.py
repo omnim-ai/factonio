@@ -341,6 +341,195 @@ class TestForgeIdentityHardening(unittest.TestCase):
                 self.assertFalse(is_network_remote_url(url))
 
 
+class TestForgePortHardening(unittest.TestCase):
+    def test_forge_host_boundaries(self):
+        from factonio.validators import validate_forge_host
+
+        exact = ("a" * 61 + ".") * 4 + "b" + ".cde"  # 253 chars
+        for good in (exact, exact + ":65535", "a.b:1", "a.b:9", "a.b:10000", "a" * 63 + ".io"):
+            self.assertEqual(validate_forge_host(good), good)
+        for bad in (exact + "f", exact + "f:1", "ab", "ab:1", "a.b:65536", "a.b:99999", "a.b:0", "a.b:123456",
+                    "a.b:", "a.b:x", ":1", "a" * 64 + ".io", "holdout.corp.io:1", 5, None):
+            with self.subTest(bad=bad), self.assertRaisesRegex(
+                ValueError, r"^host must be a lowercase hostname with an optional :port such as "
+                            r"'gitlab.example.com:8443'; got "):
+                validate_forge_host(bad)
+        with self.assertRaisesRegex(ValueError, "^repos.host must"):
+            validate_forge_host("x", "repos.host")
+
+    def test_repo_path_boundaries(self):
+        from factonio.validators import validate_repo_path
+
+        self.assertEqual(validate_repo_path("a/b"), "a/b")
+        self.assertEqual(validate_repo_path("a/b", max_segments=2), "a/b")
+        self.assertEqual(validate_repo_path("a/b/c/d/e/f"), "a/b/c/d/e/f")
+        for bad, kw in (("a", {}), ("a/b/c", {"max_segments": 2}), ("", {}), (None, {}), ("a/b c", {}),
+                        ("a/", {}), ("/a", {})):
+            with self.subTest(bad=bad), self.assertRaisesRegex(
+                ValueError, r"^repo must be a 'group/\.\.\./repo' path of \[A-Za-z0-9_.-\] segments; got "):
+                validate_repo_path(bad, **kw)
+        for bad in ("a/.", "../b", "a/-b", "-a/b/c"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "are not repository names$"):
+                validate_repo_path(bad)
+        with self.assertRaisesRegex(ValueError, "^slug must not contain Information Barrier references$"):
+            validate_repo_path("a/my-holdout", field="slug")
+        self.assertEqual(validate_repo_path("a/x-.y_"), "a/x-.y_")
+
+    def test_parse_forge_repo_spec_branches(self):
+        from factonio.validators import parse_forge_repo_spec
+
+        gl = {"default_host": "gitlab.com"}
+        self.assertEqual(parse_forge_repo_spec("a/b", **gl), ("a/b", "a-b", None))
+        self.assertEqual(parse_forge_repo_spec("a/b.git", **gl), ("a/b", "a-b", None))
+        self.assertEqual(parse_forge_repo_spec("a/b", host="gitlab.com", **gl), ("a/b", "a-b", None))
+        self.assertEqual(parse_forge_repo_spec("a/b", host="h.io:22", **gl), ("a/b", "a-b", "h.io:22"))
+        self.assertEqual(parse_forge_repo_spec("http://H.io/a/b/", **gl), ("a/b", "a-b", "h.io"))
+        self.assertEqual(parse_forge_repo_spec("git@h.io:a/b/c.git", host="h.io", **gl), ("a/b/c", "a-b-c", "h.io"))
+        self.assertEqual(parse_forge_repo_spec("ssh://git@gitlab.com/a/b", **gl), ("a/b", "a-b", None))
+        self.assertEqual(parse_forge_repo_spec("A_/B", default_host=None), ("A_/B", "a--b", None))  # == normalize_repo
+        self.assertEqual(parse_forge_repo_spec("a/" + "b" * 80, **gl)[1], "a-" + "b" * 62)
+        with self.assertRaisesRegex(ValueError, "^host 'x.io' conflicts with the repository URL host 'h.io'$"):
+            parse_forge_repo_spec("https://h.io/a/b", host="x.io", **gl)
+        with self.assertRaisesRegex(ValueError, "has no letters or digits for a slug$"):
+            parse_forge_repo_spec("_/.-", **gl)
+        for bad in ("a/b\n", "https://H\u212a.io/a/b", "https://h.io/a", "a/b/c", 7):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                parse_forge_repo_spec(bad, max_segments=2, **gl)
+
+    def test_change_id_boundaries(self):
+        from factonio.validators import validate_change_id
+
+        self.assertEqual(validate_change_id(1), 1)
+        self.assertEqual(validate_change_id("1"), 1)
+        self.assertEqual(validate_change_id("9999999999"), 9999999999)
+        self.assertEqual(validate_change_id(9999999999), 9999999999)
+        self.assertEqual(validate_change_id(2, forge="gitlab"), 2)
+        for bad in (0, -1, False, True, 1.0, "0", "01", "99999999999", 10_000_000_000, "1 ", None):
+            with self.subTest(bad=bad), self.assertRaisesRegex(
+                ValueError, r"^change_id must be a positive integer on the github forge; got "):
+                validate_change_id(bad)
+        with self.assertRaisesRegex(ValueError, "^issue must be a positive integer on the gitlab forge"):
+            validate_change_id("x", forge="gitlab", field="issue")
+        self.assertEqual(validate_change_id("main", forge="local"), "main")
+        self.assertEqual(validate_change_id("a/b", forge="local"), "a/b")
+        self.assertEqual(validate_change_id("a.b/c.locked", forge="local"), "a.b/c.locked")
+        for bad in ("HEAD", "@", "/main", "main/", "a//b", "/", "main~1", "@{-1}", "a.lock", ".a"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, f"^branch '{bad}' is not a valid local"):
+                validate_change_id(bad, forge="local", field="branch")
+        with self.assertRaisesRegex(ValueError, "^change_id 'x-holdout' is not a valid local branch name$"):
+            validate_change_id("x-holdout", forge="local")
+        with self.assertRaisesRegex(ValueError, "^branch must not contain"):
+            validate_change_id("a b", forge="local", field="branch")
+        with self.assertRaisesRegex(ValueError, "^unknown forge 'GitHub'$"):
+            validate_change_id(1, forge="GitHub")
+
+    def test_ports_validate_their_vocabularies(self):
+        from factonio.ports import CHANGE_STATES, CHECK_STATUSES, ChangeCheck, ChangeState
+
+        self.assertEqual(CHANGE_STATES, ("open", "merged", "closed"))
+        self.assertEqual(CHECK_STATUSES, ("pass", "fail", "pending", "skipped"))
+        for status in CHECK_STATUSES:
+            self.assertEqual(ChangeCheck("c", status).status, status)
+        with self.assertRaisesRegex(ValueError, "^check status must be one of pass, fail, pending, skipped; got 'ok'$"):
+            ChangeCheck("c", "ok")
+        state = ChangeState("github", 1, "open", SHA, "f", "main")
+        self.assertTrue(state.is_open)
+        self.assertFalse(ChangeState("github", 1, "merged", SHA, "f", "main").is_open)
+        self.assertEqual((state.draft, state.mergeable, state.approved, state.checks, state.review_threads, state.url),
+                         (False, None, None, (), (), None))
+        with self.assertRaisesRegex(ValueError, "^change state must be one of open, merged, closed; got 'opened'$"):
+            ChangeState("github", 1, "opened", SHA, "f", "main")
+
+    def test_land_result_refused_and_state_for_every_outcome(self):
+        import dataclasses
+
+        from factonio.ports import LandResult
+
+        fields = {f.name: (f.init, f.type) for f in dataclasses.fields(LandResult)}
+        self.assertEqual((fields["refused"], fields["state"]), ((False, "bool"), (False, "str")))
+        cases = {(True, True): (False, "MERGED"), (False, False): (True, "REFUSED"),
+                 (True, False): (False, "QUEUED"), (False, True): (False, "MERGED")}
+        for (ok, merged), expected in cases.items():
+            res = LandResult(ok, "b", "merge", merged)
+            with self.subTest(ok=ok, merged=merged):
+                self.assertIs(res.refused, expected[0])
+                self.assertEqual(res.state, expected[1])
+                with self.assertRaises(dataclasses.FrozenInstanceError):
+                    res.state = "X"  # type: ignore[misc]
+
+    def test_port_shapes_are_frozen_with_pinned_defaults(self):
+        import dataclasses
+
+        from factonio import ports
+
+        shapes = [v for v in vars(ports).values() if dataclasses.is_dataclass(v)]
+        self.assertEqual(len(shapes), 14)
+        for shape in shapes:
+            self.assertTrue(shape.__dataclass_params__.frozen, shape.__name__)
+        defaults = {f"{s.__name__}.{f.name}": f.default for s in shapes for f in dataclasses.fields(s)
+                    if isinstance(f.default, bool)}
+        self.assertEqual(defaults, {
+            "RepoIdentity.local_only": False, "ReviewThread.is_review_bot": False, "ChangeState.draft": False,
+            "CreateChangeReq.draft": False, "ChangeSummary.draft": False, "LandReq.delete_branch": False,
+            "CloseChangeReq.delete_branch": False, "CloseChangeResult.already_closed": False,
+            "DoctorCheck.required": True,
+        })
+        repo = ports.RepoIdentity("github", None, "a/b", "a-b")
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            repo.slug = "x"  # type: ignore[misc]
+
+    def test_registry_contract(self):
+        from factonio.registries import ADAPTER_ID_RE, KNOWN_FORGE_HOSTS, Registry, UnknownAdapterError
+
+        self.assertEqual(ADAPTER_ID_RE.pattern, "[a-z][a-z0-9-]{0,31}")
+        self.assertEqual(KNOWN_FORGE_HOSTS, {"github.com": "github", "gitlab.com": "gitlab"})
+        reg: Registry[Any] = Registry("forge")
+        self.assertEqual((reg.kind, reg.ids(), reg.items()), ("forge", (), ()))
+        for item_id in ("a", "a" + "b" * 31, "x-1"):
+            reg.register(item_id, item_id)
+        self.assertEqual(reg.ids(), ("a", "a" + "b" * 31, "x-1"))
+        self.assertEqual(reg.items()[0], ("a", "a"))
+        for bad in ("", "A", "1a", "a" * 33, "a_b", " a", None, 3):
+            with self.subTest(bad=bad), self.assertRaisesRegex(
+                ValueError, r"^forge adapter id must match \[a-z\]\[a-z0-9-\]\{0,31\}; got "):
+                reg.register(bad, object())
+        with self.assertRaisesRegex(ValueError, "^duplicate forge adapter id 'a'$"):
+            reg.register("a", "other")
+        self.assertEqual(reg.register_once("new", 1), 1)
+        self.assertEqual(reg.register_once("new", 2), 1)
+        with self.assertRaisesRegex(ValueError, "^conflicting forge adapter for id 'new': int is registered, got str$"):
+            reg.register_once("new", "s")
+        with self.assertRaisesRegex(ValueError, "^forge adapter id must match"):
+            reg.register_once(None, 1)  # type: ignore[arg-type]
+        self.assertEqual(reg.get("x-1"), "x-1")
+        self.assertTrue(reg.has("a"))
+        self.assertFalse(reg.has("zz"))
+        self.assertFalse(reg.has(None))
+        with self.assertRaisesRegex(KeyError, "unknown forge adapter 'zz' \\(registered: a, a"):
+            reg.get("zz")
+        with self.assertRaises(UnknownAdapterError):
+            reg.get(["a"])  # type: ignore[arg-type]
+        with self.assertRaisesRegex(KeyError, "registered: none"):
+            Registry("x").get("a")
+
+    def test_forge_resolution(self):
+        from factonio.registries import infer_forge_from_url_host, resolve_repo_forge_id
+
+        for entry, forge in (({}, "github"), ({"repo": "a/b", "local_only": False}, "github"), ({"forge": None}, "github"),
+                             ({"repo": "Local/x"}, "local"), ({"local_only": True}, "local"),
+                             ({"forge": "local", "repo": "a/b"}, "local"), ({"forge": "github", "local_only": True}, "github")):
+            with self.subTest(entry=entry):
+                self.assertEqual(resolve_repo_forge_id(entry), forge)
+        for bad in ("", "bitbucket", 1, ["github"]):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "^forge must be one of github, gitlab, local; got "):
+                resolve_repo_forge_id({"forge": bad})
+        self.assertEqual(resolve_repo_forge_id(None), "github")  # type: ignore[arg-type]
+        for host, forge in (("github.com", "github"), ("gitlab.com", "gitlab"), ("GitHub.com", None), ("h.io", None),
+                            ("gitlab.com:443", "gitlab"), ("github.com:8443", "github"), ("h.io:443", None),
+                            ("gitlab.com.evil.io", None), (None, None), (["github.com"], None)):
+            self.assertEqual(infer_forge_from_url_host(host), forge)
+
+
 class TestVocabularyHardening(unittest.TestCase):
     def test_fold_and_holdout_detection(self):
         from factonio.vocabulary import contains_holdout_reference, fold_text, fold_text_plain, has_holdout_reference
