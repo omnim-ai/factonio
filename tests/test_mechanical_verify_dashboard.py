@@ -780,6 +780,106 @@ class TestRefreshGateRoute(unittest.TestCase):
                 r = client.post(self.URL)
             self.assertEqual((r.status_code, r.json()["detail"]["snapshot"]), (502, None))
 
+    def _gate_views(self, client: Any, response: Any, change_id: int) -> list[dict[str, Any]]:
+        """``response``'s snapshot, then the stored `GET /cards` projection of ``change_id``."""
+        body = response.json()
+        snap = body["detail"]["snapshot"] if response.status_code == 502 else body["snapshot"]
+        gates = client.get(f"{BASE}/cards?workstream=ws-ci").json()["workstreams"]["ws-ci"]["change_gates"]
+        return [snap, *[g for g in gates if g["change_id"] == change_id]]
+
+    def test_timed_out_refresh_persists_and_returns_a_fail_closed_error_snapshot(self):
+        import importlib
+        import threading
+        import time
+        from unittest import mock
+
+        from factonio.trail import capture_gate_snapshot
+
+        with isolated_hermes_home() as home:
+            _register(home)
+            _seed_change_cards(home)
+            healthy = capture_gate_snapshot(_gate_result(), repo_slug="acme-sample", forge="github", change_id=7)
+            self.assertEqual((healthy["ok"], healthy["ready_to_merge"], healthy["ci"]["checks_passed"]), (True, True, 2))
+            api = _load_plugin_api("factonio_test_refresh_gate")
+            client = _client(api)
+            refresher = importlib.import_module(f"{api._repos.__name__}.gate_refresh")
+            release = threading.Event()
+
+            def stuck_forge(*_a: Any, **_k: Any) -> dict[str, Any]:
+                release.wait(5)
+                return _gate_result()
+
+            with mock.patch.object(api._repos, "inspect_pr_gate", side_effect=stuck_forge), \
+                    mock.patch.object(refresher, "REFRESH_TIMEOUT_S", 0.1), \
+                    mock.patch.object(api._repos, "kick_gate_refresh_if_due"):
+                r = client.post(self.URL)
+                self.assertEqual(r.status_code, 502, r.text)
+                self.assertEqual(r.json()["detail"]["error"], "Merge Gate refresh timed out")
+                views = self._gate_views(client, r, 7)
+                release.set()  # the abandoned query finishes green, but never overwrites the error snapshot
+                for _ in range(100):
+                    if not refresher._INFLIGHT:
+                        break
+                    time.sleep(0.02)
+                views += self._gate_views(client, r, 7)[1:]
+            self.assertEqual(len(views), 3)
+            for view in views:
+                ci = view["ci"]
+                self.assertEqual((view["ok"], view["error_kind"], view["ready_to_merge"], view["last_ok_at"]),
+                                 (False, "unreachable", False, healthy["checked_at"]))
+                self.assertEqual((ci["checks"], ci["checks_passed"], ci["checks_failed"], ci["checks_pending"],
+                                  ci["checks_skipped"]), ([], 0, 0, 0, 0))
+            self.assertEqual((refresher._INFLIGHT, refresher.REFRESH_SLOTS.live), ({}, 0))
+
+    def test_gitlab_change_with_unknown_prerequisites_is_never_ready(self):
+        from unittest import mock
+
+        from factonio.adapters.forges.gitlab import GitLabForgeAdapter
+        from factonio.ports import ChangeState
+        from factonio.repos import add_repo
+
+        live = ChangeState(forge="gitlab", change_id=3, state="open", head_sha=GATE_HEAD, head_branch="f",
+                           base_branch="main", mergeable=None, approved=None, checks=())
+        with isolated_hermes_home() as home:
+            (home / "gl" / ".git").mkdir(parents=True)
+            add_repo("https://gitlab.com/grp/app", local_path=str(home / "gl"), clone=False, inspect_remote=False)
+            registry = home / "plugin-data" / "factonio" / "repos.json"
+            store = json.loads(registry.read_text(encoding="utf-8"))
+            for entry in store.values():  # the required-check configuration was never inspected (unknown)
+                entry.pop("has_required_checks", None)
+            registry.write_text(json.dumps(store), encoding="utf-8")
+            _seed_gitlab_card(home)
+            api = _load_plugin_api("factonio_test_refresh_gate")
+            client = _client(api)
+            with mock.patch.object(GitLabForgeAdapter, "inspect_change", return_value=live), \
+                    mock.patch.object(api._repos, "kick_gate_refresh_if_due"):
+                r = client.post(f"{BASE}/changes/grp-app/3/refresh-gate")
+                self.assertEqual(r.status_code, 200, r.text)
+                views = self._gate_views(client, r, 3)
+        self.assertEqual(len(views), 2)
+        for view in views:
+            self.assertEqual((view["ok"], view["forge"], view["has_required_checks"], view["ci"]["checks"],
+                              view["reviews"]["approved"], view["reviews"]["clear_confirmed"],
+                              view["branch"]["mergeable"], view["ready_to_merge"]),
+                             (True, "gitlab", None, [], None, False, None, False))
+
+
+def _seed_gitlab_card(home: Any) -> None:
+    """One ``ws-ci`` Build card for GitLab MR ``grp/app!3`` at ``GATE_HEAD``."""
+    import time
+
+    from hermes_cli.kanban_db_connect import connect_closing
+
+    now = time.time()
+    with connect_closing(db_path=home / "kanban.db") as conn:
+        conn.execute(
+            "INSERT INTO tasks (id, title, assignee, status, tenant, session_id, skills, created_at, started_at,"
+            " body) VALUES ('t_gl3', '[build] Unit 1', 'factonio', 'done', 'ws-ci', 'sess-ci', ?, ?, ?, 'body')",
+            (json.dumps(["factonio:build"]), now - 60, now - 60))
+        conn.execute("INSERT INTO task_runs (task_id, profile, status, started_at, ended_at, outcome, metadata)"
+                     " VALUES ('t_gl3', 'factonio', 'completed', ?, ?, 'completed', ?)",
+                     (now - 50, now - 40, json.dumps({"repo": "grp/app", "pr_number": 3, "head_sha": GATE_HEAD})))
+
 
 if __name__ == "__main__":  # pragma: no cover
     unittest.main()

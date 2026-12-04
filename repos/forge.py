@@ -89,7 +89,8 @@ def inspect_forge_change(entry: Mapping[str, Any], change_id: Any) -> ChangeStat
 def capture_gate_result(entry: Optional[Mapping[str, Any]], full_repo: str, change_id: Any, gate: Mapping[str, Any], *,
                         source: str) -> None:
     """Best-effort `trail.capture_gate_snapshot` of a numbered remote Change's gate result (healthy or failed), keyed
-    by the registered slug (else ``full_repo``) with the forge's validated Change URL; skipped for the local forge and
+    by the registered slug (else ``full_repo``, also the fallback ``repo`` of a gate without one) with the forge's
+    validated Change URL; skipped for the local forge and
     local-only repositories, and never raises or alters ``gate``."""
     identity: Mapping[str, Any] = entry or {"repo": full_repo}
     try:
@@ -98,7 +99,7 @@ def capture_gate_result(entry: Optional[Mapping[str, Any]], full_repo: str, chan
             return
         cid = int(change_id)
         capture_gate_snapshot(
-            gate, repo_slug=str(identity.get("slug") or full_repo), forge=forge, change_id=cid,
+            {**gate, "repo": gate.get("repo") or full_repo}, repo_slug=str(identity.get("slug") or full_repo), forge=forge, change_id=cid,
             url=change_url(identity, cid) or gate.get("url"),
             entry_has_required_checks=identity.get("has_required_checks"), source=source,
         )

@@ -5,7 +5,9 @@ worker alike: concurrent refreshes of one ``(repo_slug, change_id)`` share a sin
 (`_INFLIGHT`), live queries are capped by `REFRESH_SLOTS` (`MAX_WORKERS`) and a caller never waits longer than
 `REFRESH_TIMEOUT_S`. `kick_gate_refresh_if_due` is strictly non-blocking: it filters out local-forge, merged / closed
 and fresh targets (`trail.is_gate_snapshot_due`) and starts at most one daemon worker draining up to `BATCH_LIMIT`.
-Every query persists its own snapshot through `inspect_pr_gate`'s best-effort capture.
+Every settled refresh persists one snapshot (`capture_change_gate_snapshot`): the query's result, or a fail-closed
+error snapshot when the caller timed out or the query raised. A flight abandoned on timeout never writes its late
+result over that error snapshot.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ from ..summaries.worker import InFlightSlots, bounded_timeout
 from ..trail import is_gate_snapshot_due, public_gate_snapshot, read_gate_snapshot
 from ..trail.gate_snapshots import GATE_FORGES, classify_gate_error
 from ..trail.live_progress import canonical_repo_key
+from .pr_gate import capture_change_gate_snapshot
 
 logger = logging.getLogger(__name__)
 
@@ -34,16 +37,20 @@ RefreshResult = tuple[bool, Optional[dict[str, Any]], Optional[str]]
 
 
 class _RefreshFlight:
-    """One in-flight forge query; joiners wait on ``done`` and read ``result``."""
+    """One in-flight forge query; joiners wait on ``done`` and read ``result``. ``lock`` serializes settlement, so
+    exactly one of the query and a timed-out caller persists the snapshot (``settled``)."""
 
     def __init__(self) -> None:
         self.done = threading.Event()
+        self.lock = threading.Lock()
+        self.settled = False
         self.result: RefreshResult = (False, None, "Merge Gate refresh did not finish")
 
 
 _LOCK = threading.Lock()
 _INFLIGHT: dict[tuple[str, int], _RefreshFlight] = {}
 _WORKER: dict[str, Optional[threading.Thread]] = {"thread": None}
+_TIMED_OUT = "Merge Gate refresh timed out"
 
 
 def _facade() -> ModuleType:
@@ -55,18 +62,39 @@ def _public_error(gate: Mapping[str, Any]) -> str:
     return f"Merge Gate refresh failed ({classify_gate_error(gate.get('error'))})"
 
 
+def _settle(flight: _RefreshFlight, gate: Mapping[str, Any], repo_slug: str, change_id: int, source: str,
+            error: Optional[str] = None) -> None:
+    """Persist ``gate`` as the Change's snapshot and resolve ``flight`` with it, unless it is already settled. A failed
+    gate never returns a stored snapshot that still reads healthy (its error snapshot did not persist)."""
+    with flight.lock:
+        if flight.settled:
+            return
+        flight.settled = True
+        ok = gate.get("ok") is True
+        try:
+            capture_change_gate_snapshot(repo_slug, change_id, dict(gate), source=source)
+            public = public_gate_snapshot(read_gate_snapshot(repo_slug, change_id))
+        except Exception as exc:  # settlement never raises into the route or the worker loop
+            logger.debug("factonio gate refresh: snapshot unavailable: %s", exc)
+            public = None
+        if not ok and public is not None and public.get("ok") is not False:
+            public = None
+        flight.result = (ok, public, None if ok else (error or _public_error(gate)))
+
+
 def _run_flight(flight: _RefreshFlight, key: tuple[str, int], repo_slug: str, change_id: int, source: str) -> None:
     try:
-        gate = _facade().inspect_pr_gate(repo_slug, change_id, check_trunk_drift=False, fetch=False,
-                                         record_trail=False, source=source)
-        ok = isinstance(gate, Mapping) and gate.get("ok") is True
-        public = public_gate_snapshot(read_gate_snapshot(repo_slug, change_id))
-        flight.result = (ok, public, None if ok else _public_error(gate if isinstance(gate, Mapping) else {}))
-    except Exception as exc:  # a refresh never raises into the route or the worker loop
-        logger.debug("factonio gate refresh failed: %s", exc)
-        flight.result = (False, None, "Merge Gate refresh failed (query_error)")
+        try:
+            gate = _facade().inspect_pr_gate(repo_slug, change_id, check_trunk_drift=False, fetch=False,
+                                             record_trail=False, source=None)
+        except Exception as exc:  # a refresh never raises into the route or the worker loop
+            logger.debug("factonio gate refresh failed: %s", exc)
+            gate = {"ok": False, "error": "query failed"}
+        finally:
+            REFRESH_SLOTS.release()
+        _settle(flight, gate if isinstance(gate, Mapping) else {"ok": False, "error": "query failed"},
+                repo_slug, change_id, source)
     finally:
-        REFRESH_SLOTS.release()
         with _LOCK:
             _INFLIGHT.pop(key, None)
         flight.done.set()
@@ -76,6 +104,7 @@ def _lead(flight: _RefreshFlight, key: tuple[str, int], repo_slug: str, change_i
     """Start ``flight``'s query on a daemon thread holding one slot; resolve it at once when every slot is busy."""
     if not REFRESH_SLOTS.try_acquire():
         flight.result = (False, None, "Merge Gate refresh is busy; try again shortly")
+        flight.settled = True
         with _LOCK:
             _INFLIGHT.pop(key, None)
         flight.done.set()
@@ -93,7 +122,8 @@ def refresh_change_gate(repo_slug: str, change_id: int, *, source: str = "manual
     """``(ok, public snapshot | None, barrier-safe error | None)`` of one live Merge Gate query.
 
     Joins the in-flight query of the same ``(repo_slug, change_id)`` instead of starting another; waits at most
-    ``timeout_s`` (clamped to `REFRESH_TIMEOUT_S`), after which the last stored snapshot is returned with an error."""
+    ``timeout_s`` (clamped to `REFRESH_TIMEOUT_S`), after which the flight settles as a persisted fail-closed
+    ``unreachable`` error snapshot (checks cleared, ``last_ok_at`` kept) that its late query result never replaces."""
     key = (canonical_repo_key(repo_slug), int(change_id))
     with _LOCK:
         flight = _INFLIGHT.get(key)
@@ -103,8 +133,7 @@ def refresh_change_gate(repo_slug: str, change_id: int, *, source: str = "manual
     if leader:
         _lead(flight, key, repo_slug, int(change_id), source)
     if not flight.done.wait(bounded_timeout(timeout_s, REFRESH_TIMEOUT_S)):
-        stored = public_gate_snapshot(read_gate_snapshot(repo_slug, change_id))
-        return False, stored, "Merge Gate refresh timed out"
+        _settle(flight, {"ok": False, "error": _TIMED_OUT}, repo_slug, int(change_id), source, error=_TIMED_OUT)
     return flight.result
 
 

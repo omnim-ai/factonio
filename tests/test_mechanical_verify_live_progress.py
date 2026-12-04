@@ -1084,6 +1084,41 @@ class TestGateSnapshotCore(unittest.TestCase):
         self.assertFalse(is_gate_snapshot_due(_build(_gh_gate()), NOW + timedelta(seconds=24)))
         self.assertTrue(is_gate_snapshot_due(_build(_gh_gate()), NOW + timedelta(seconds=25)))
 
+    def test_ready_to_merge_fails_closed_unless_every_prerequisite_is_confirmed(self):
+        from factonio.trail.gate_snapshots import normalize_gate_snapshot
+
+        green = {"check_details": [{"name": "a", "status": "pass", "optional": False, "duration_s": None}],
+                 "head_rollup_state": "SUCCESS", "merge_state_status": "CLEAN", "ready_to_merge": True,
+                 "blocker_category": None}
+        self.assertIs(_build(_gh_gate(**green))["ready_to_merge"], True)
+        self.assertIs(_build(_gh_gate(**{**green, "review_decision": None}))["ready_to_merge"], True)
+        no_checks = {**green, "check_details": [], "head_rollup_state": None}
+        self.assertIs(_build(_gh_gate(**no_checks), entry_has_required_checks=False)["ready_to_merge"], True)
+        unconfirmed: dict[str, dict[str, Any]] = {
+            "mergeable unknown": {"mergeable": "UNKNOWN"}, "mergeable missing": {"mergeable": None},
+            "conflicting": {"mergeable": "CONFLICTING"}, "dirty": {"merge_state_status": "DIRTY"},
+            "draft": {"is_draft": True}, "no checks, requirement unknown": no_checks,
+            "skipped only": {**green, "check_details": [{"name": "a", "status": "skipped", "optional": False}]},
+            "failed check": {"check_details": [{"name": "a", "status": "fail", "optional": False}]},
+            "pending check": {"check_details": [{"name": "a", "status": "running", "optional": False}]},
+            "truncated checks": {"contexts_truncated": True}, "changes requested": {"review_decision": "CHANGES_REQUESTED"},
+            "review required": {"review_decision": "REVIEW_REQUIRED"}, "threads unknown": {"unresolved_threads": None},
+            "open thread": {"unresolved_threads": [{"id": "t"}]}, "threads truncated": {"threads_truncated": True},
+            "approval gate": {"approval_gates": ["owner approval"]},
+        }
+        for label, over in unconfirmed.items():
+            with self.subTest(label):
+                self.assertIs(_build(_gh_gate(**{**green, **over}))["ready_to_merge"], False)
+        self.assertIs(_build(_gh_gate(**no_checks), entry_has_required_checks=True)["ready_to_merge"], False)
+        # GitLab never reports an unconfirmed approval as authoritatively clear.
+        gitlab = _build(_gh_gate(**{**no_checks, "review_decision": None, "mergeable": "UNKNOWN"}), forge="gitlab",
+                        repo_slug="grp-app")
+        self.assertEqual((gitlab["ready_to_merge"], gitlab["has_required_checks"], gitlab["reviews"]["approved"],
+                          gitlab["branch"]["mergeable"]), (False, None, None, None))
+        self.assertIs(_build(_gh_gate(**green), forge="gitlab", repo_slug="grp-app")["ready_to_merge"], True)
+        # A stored file claiming readiness is re-derived on every read.
+        self.assertIs(normalize_gate_snapshot({**gitlab, "ready_to_merge": True})["ready_to_merge"], False)
+
     def test_keys_separate_repositories_and_change_numbers(self):
         from factonio.trail.gate_snapshots import gate_snapshot_key
 

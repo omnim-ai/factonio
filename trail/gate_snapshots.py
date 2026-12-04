@@ -8,7 +8,7 @@ inspection (`repos.inspect_pr_gate` / `repos.pr_gate.inspect_forge_gate`) replac
 file not named by its own key.
 
 Pure core (zero I/O): `gate_snapshot_key`, `public_check_name`, `classify_gate_error`, `resolve_has_required_checks`,
-`build_gate_snapshot`, `normalize_gate_snapshot`, `gate_snapshot_ttl_s`, `is_gate_snapshot_due` and
+`readiness_confirmed`, `build_gate_snapshot`, `normalize_gate_snapshot`, `gate_snapshot_ttl_s`, `is_gate_snapshot_due` and
 `public_gate_snapshot`. Shell: `write_gate_snapshot`, `read_gate_snapshot`, `read_gate_snapshots_for_targets` and
 `capture_gate_snapshot`. Snapshots hold only public check names (``Check name withheld`` when a name carries a
 barrier marker, a control character or a host path), statuses, counts, durations, forge enums and ISO timestamps:
@@ -231,24 +231,42 @@ def _norm_identity(raw: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def readiness_confirmed(has_required_checks: Optional[bool], ci: Mapping[str, Any], reviews: Mapping[str, Any],
+                        branch: Mapping[str, Any]) -> bool:
+    """Whether normalized ``ci`` / ``reviews`` / ``branch`` facts confirm merge readiness: the forge says mergeable,
+    the Change is no draft, every counted check settled green and untruncated (``0`` counted only when
+    ``has_required_checks is False``), and review clearance is confirmed. Any unknown (``None``) fact is ``False``."""
+    counted = ci["checks_passed"] + ci["checks_failed"]
+    ci_ok = (ci["checks_failed"] == 0 and ci["checks_pending"] == 0 and ci["checks_truncated"] is False
+             and (counted > 0 or has_required_checks is False))
+    reviews_ok = (reviews["clear_confirmed"] is True and reviews["approved"] is not False
+                  and reviews["unresolved_threads"] == 0 and reviews["threads_truncated"] is False
+                  and not reviews["approval_gates"])
+    branch_ok = branch["mergeable"] is True and branch["conflicts"] is not True and branch["draft"] is False
+    return ci_ok and reviews_ok and branch_ok
+
+
 def _normalize(raw: Any) -> dict[str, Any]:
     _req(isinstance(raw, Mapping) and type(raw.get("schema_version")) is int)
     _req(raw["schema_version"] == GATE_SNAPSHOT_SCHEMA_VERSION)
     ok, error_kind = _strict_bool(raw.get("ok")), raw.get("error_kind")
     _req(error_kind is None if ok else error_kind in GATE_ERROR_KINDS)
     ci = _norm_ci(raw.get("ci"))
-    ready = _strict_bool(raw.get("ready_to_merge"))
-    _req(ok or not (ci["checks"] or ready))
+    claimed = _strict_bool(raw.get("ready_to_merge"))
+    _req(ok or not (ci["checks"] or claimed))
+    has_required = _opt_bool(raw.get("has_required_checks"))
+    reviews, branch = _norm_reviews(raw.get("reviews")), _norm_branch(raw.get("branch"))
     return {
         "schema_version": GATE_SNAPSHOT_SCHEMA_VERSION, **_norm_identity(raw), "ok": ok, "error_kind": error_kind,
-        "has_required_checks": _opt_bool(raw.get("has_required_checks")), "ci": ci,
-        "reviews": _norm_reviews(raw.get("reviews")), "branch": _norm_branch(raw.get("branch")),
-        "blocker_category": _opt_match(raw.get("blocker_category"), _CATEGORY_RE), "ready_to_merge": ready,
+        "has_required_checks": has_required, "ci": ci, "reviews": reviews, "branch": branch,
+        "blocker_category": _opt_match(raw.get("blocker_category"), _CATEGORY_RE),
+        "ready_to_merge": claimed and readiness_confirmed(has_required, ci, reviews, branch),
     }
 
 
 def normalize_gate_snapshot(raw: Any) -> Optional[dict[str, Any]]:
-    """The canonical snapshot (counts recomputed from its own ``ci.checks``), or ``None`` on any malformed or
+    """The canonical snapshot (counts recomputed from its own ``ci.checks``; ``ready_to_merge`` only when the gate
+    claims it and `readiness_confirmed` agrees), or ``None`` on any malformed or
     barrier-tainted identity / enum / timestamp field (fail closed); tainted check names become
     `WITHHELD_CHECK_NAME`."""
     try:

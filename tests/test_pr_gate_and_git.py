@@ -1752,19 +1752,17 @@ class TestGateRefresh(unittest.TestCase):
                          (2, 4, 30.0))
 
     def _fake_gate(self, release: threading.Event, calls: list) -> Any:
-        from factonio.trail import capture_gate_snapshot
-
         def inspect(repo_slug: str, change_id: int, **kw: Any) -> dict:
             calls.append((repo_slug, change_id, kw))
             release.wait(5)
-            gate = {"ok": True, "repo": "acme/sample", "state": "OPEN", "head_sha": HEAD_SHA, "check_details": []}
-            capture_gate_snapshot(gate, repo_slug=repo_slug, forge="github", change_id=change_id,
-                                  source=kw["source"])
-            return gate
+            return {"ok": True, "repo": "acme/sample", "state": "OPEN", "head_sha": HEAD_SHA, "check_details": []}
         return inspect
 
     def test_concurrent_refreshes_of_one_change_share_a_single_query(self):
-        with isolated_hermes_home():
+        from tests._mechanical_verify import _register
+
+        with isolated_hermes_home() as home:
+            _register(home)
             release, calls, results = threading.Event(), [], []
             with mock.patch("factonio.repos.inspect_pr_gate", self._fake_gate(release, calls)):
                 threads = [threading.Thread(target=lambda: results.append(self.mod.refresh_change_gate("acme-sample", 7)))
@@ -1776,8 +1774,9 @@ class TestGateRefresh(unittest.TestCase):
                 for t in threads:
                     t.join(5)
             self.assertEqual(len(calls), 1)
+            # The refresh persists the snapshot itself (tagged with its source), never inside the query.
             self.assertEqual(calls[0][2], {"check_trunk_drift": False, "fetch": False, "record_trail": False,
-                                           "source": "manual_refresh"})
+                                           "source": None})
             self.assertEqual([(ok, snap["source"], err) for ok, snap, err in results],
                              [(True, "manual_refresh", None)] * 3)
             self.assertEqual(self.mod._INFLIGHT, {})
@@ -1809,6 +1808,30 @@ class TestGateRefresh(unittest.TestCase):
                 self.assertEqual(self.mod.refresh_change_gate("acme-sample", 9),
                                  (False, None, "Merge Gate refresh failed (query_error)"))
             self.assertEqual(self.mod.REFRESH_SLOTS.live, 0)
+
+    def test_raising_or_malformed_queries_persist_a_fail_closed_error_snapshot(self):
+        from factonio.trail import capture_gate_snapshot, read_gate_snapshot
+        from tests._mechanical_verify import _register
+
+        with isolated_hermes_home() as home:
+            _register(home)
+            green = {"ok": True, "repo": "acme/sample", "state": "OPEN", "head_sha": HEAD_SHA, "ready_to_merge": True,
+                     "mergeable": "MERGEABLE", "unresolved_threads": [],
+                     "check_details": [{"name": "unit", "status": "pass", "optional": False}]}
+            healthy = capture_gate_snapshot(green, repo_slug="acme-sample", forge="github", change_id=7,
+                                            entry_has_required_checks=True)
+            self.assertIs(healthy["ready_to_merge"], True)
+            for label, patch in (("raises", {"side_effect": RuntimeError("/home/me boom")}),
+                                 ("malformed", {"return_value": ["not", "a", "gate"]})):
+                with self.subTest(label), mock.patch("factonio.repos.inspect_pr_gate", **patch):
+                    ok, snap, err = self.mod.refresh_change_gate("acme-sample", 7)
+                    stored = read_gate_snapshot("acme-sample", 7)
+                    self.assertEqual((ok, err), (False, "Merge Gate refresh failed (query_error)"))
+                    for view in (snap, stored):
+                        self.assertEqual((view["ok"], view["error_kind"], view["ready_to_merge"], view["ci"]["checks"],
+                                          view["ci"]["checks_passed"], view["last_ok_at"], view["source"]),
+                                         (False, "query_error", False, [], 0, healthy["checked_at"], "manual_refresh"))
+            self.assertEqual((self.mod._INFLIGHT, self.mod.REFRESH_SLOTS.live), ({}, 0))
 
     def test_kick_refreshes_only_due_open_remote_targets_in_one_bounded_batch(self):
         from datetime import datetime, timedelta, timezone
