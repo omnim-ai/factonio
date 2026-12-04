@@ -45,6 +45,7 @@ from .schema import (
     valid_positive_number,
     validate_formal_spec_meta,
     validate_ref,
+    validate_runtime,
     watched_file_matches,
 )
 
@@ -562,7 +563,21 @@ def baseline_gates(root: Path, sha: str, *, strict: bool = False) -> Optional[di
         "setup_steps": canonical_setup(manifest),
         "setup_key": "setup_steps" if "setup_steps" in (manifest or {}) else "setup_command",
         "watched_files": str_list((manifest or {}).get("watched_files")),
+        "runtime": canonical_runtime(manifest),
     }
+
+
+def canonical_runtime(manifest: Any) -> Any:
+    """A manifest's ``runtime`` as its canonical object (`validate_runtime`): the implicit ``{"runner": "host"}``
+    when it declares none (a v2 manifest included, so migrating to an explicit host runtime is no loosening), and
+    its raw value when invalid (still compared, never treated as host)."""
+    if not isinstance(manifest, dict) or "runtime" not in manifest:
+        return {"runner": "host"}
+    raw = manifest["runtime"]
+    try:
+        return validate_runtime(raw)
+    except ValueError:
+        return ("invalid", json.dumps(raw, sort_keys=True, default=repr))
 
 
 def canonical_setup(manifest: Any) -> Any:
@@ -818,6 +833,16 @@ def gate_setup_command_findings(result: dict[str, Any], baseline: dict[str, Any]
     result["findings"].append(f"Gate loosening: harness.json {how} the committed `{key}` (vs {short})")
 
 
+def gate_runtime_findings(result: dict[str, Any], baseline: dict[str, Any], live_manifest: Any, short: str) -> None:
+    """Every deterministic gate runs inside the committed ``runtime``, so changing its runner or options, removing
+    it or invalidating it is flagged; an absent ``runtime`` equals ``{"runner": "host"}`` (`canonical_runtime`)."""
+    if baseline["runtime"] == canonical_runtime(live_manifest):
+        return
+    how = "edits" if isinstance(live_manifest, dict) and "runtime" in live_manifest else "removes"
+    result["changed_runtime"].append("runtime")
+    result["findings"].append(f"Gate loosening: harness.json {how} the committed `runtime` (vs {short})")
+
+
 def gate_watched_files_findings(result: dict[str, Any], baseline: dict[str, Any], live_manifest: Any,
                                 short: str) -> None:
     """Removing a committed ``watched_files`` pattern stops surfacing edits to the files it watches."""
@@ -916,6 +941,7 @@ def committed_gate_findings(result: dict[str, Any], baseline: dict[str, Any], li
     if baseline["source"] != "live":
         gate_setup_command_findings(result, baseline, live["manifest"], short)
         gate_watched_files_findings(result, baseline, live["manifest"], short)
+        gate_runtime_findings(result, baseline, live["manifest"], short)
 
 
 def collect_frozen_globs(committed_hooks: Iterable[Any], live_hooks: Iterable[Any]) -> dict[str, list[str]]:

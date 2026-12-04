@@ -100,6 +100,46 @@ class TestApprovalCoverage(unittest.TestCase):
         self.assertFalse(ha.evaluate_approval_match(digest, record, required_commands=[other])[0])
         self.assertFalse(ha.evaluate_approval_match(digest, record, required_commands=[{"cache_env": {}}])[0])
 
+    def test_every_runner_and_runner_option_edit_moves_the_v3_digest_only(self) -> None:
+        mise = {"runner": "mise", "config_file": "mise.toml", "tools": ["python@3.12"]}
+        digest, commands = ha.compute_harness_command_digest(_v3(runtime=mise))
+        self.assertEqual(commands["runtime"], mise)
+        edits = ({"runner": "host"}, {**mise, "tools": ["python@3.13"]}, {**mise, "config_file": "ci/mise.toml"},
+                 {"runner": "mise", "tools": ["python@3.12"]}, {"runner": "devcontainer"},
+                 {"runner": "devcontainer", "workspace_folder": "/w"}, None)
+        digests = {ha.compute_harness_command_digest(_v3(runtime=rt))[0] for rt in edits}
+        self.assertEqual(len(digests), len(edits))
+        self.assertNotIn(digest, digests)
+        self.assertNotEqual(ha.compute_harness_command_digest(_v3())[0],
+                            ha.compute_harness_command_digest(_v3(runtime={"runner": "host"}))[0])
+        reordered = _v3(runtime={"tools": ["python@3.12"], "config_file": "mise.toml", "runner": "mise"})
+        self.assertEqual(ha.compute_harness_command_digest(reordered)[0], digest)
+
+    def test_the_active_v3_runtime_is_a_required_command(self) -> None:
+        mise = {"runner": "mise", "tools": ["node@22"]}
+        self.assertEqual(ha.active_runtime_entries(_v3(runtime=mise)), [{"runtime": mise}])
+        self.assertEqual(ha.active_runtime_entries(_v3(runtime=mise), runtime=mise), [])
+        self.assertEqual(ha.active_runtime_entries({**_v2(), "runtime": mise}), [{"runtime": mise}])
+        for manifest in (_v3(), _v3(runtime=None), _v2(), None, [mise]):
+            self.assertEqual(ha.active_runtime_entries(manifest), [], manifest)
+        approved = _v3(runtime={"runner": "host"}, hooks=[{"name": "h", "kind": "custom", "command": "x"}])
+        digest, commands = ha.compute_harness_command_digest(approved)
+        live = _v3(runtime=mise, hooks=approved["hooks"])
+        live_digest = ha.compute_harness_command_digest(live)[0]
+        cases = ((approved, {"digest": digest, "commands": commands}, True),
+                 (live, {"digest": live_digest, "commands": commands}, False),
+                 (live, {"digest": live_digest, "commands": {**commands, "runtime": mise}}, True))
+        for manifest, record, ok in cases:
+            with mock.patch.object(ha, "load_approval_record", return_value=record):
+                verdict = ha.require_harness_approved("/nonexistent", approval_key="k", snapshot=(manifest, None),
+                                                      hooks=[{"command": "x"}])
+                self.assertEqual(verdict["approved"], ok, manifest)
+                self.assertEqual(verdict["error"] is None, ok)
+                if not ok:
+                    self.assertIn("1 command(s) to run are not in the approved command set", verdict["error"])
+                digest_only = ha.require_harness_approved("/nonexistent", approval_key="k", snapshot=(manifest, None))
+                self.assertTrue(digest_only["approved"])
+
 
 class TestRuntimeHelpers(unittest.TestCase):
     def test_resolve_cache_env_stays_inside_the_cache_dir(self) -> None:
@@ -246,6 +286,61 @@ class TestGateLoosening(unittest.TestCase):
             _save(repo, {k: v for k, v in edited.items() if k != "setup_steps"})
             self.assertIn("removes the committed `setup_command`",
                           detect_harness_gate_loosening(repo, base)["findings"][0])
+
+    def test_v2_to_v3_host_runtime_migration_and_unchanged_runtimes_are_no_loosening(self) -> None:
+        from factonio.harness import detect_harness_gate_loosening
+
+        with isolated_hermes_home() as home:
+            repo, base = self._repo(home, schema_version=2)
+            _save(repo, hs.migrate_manifest_v2_to_v3(_load(repo)))
+            self.assertEqual(_load(repo)["runtime"], {"runner": "host"})
+            gate = detect_harness_gate_loosening(repo, base)
+            self.assertEqual((gate["loosened"], gate["changed_runtime"], gate["findings"]), (False, [], []))
+            mise = {"runner": "mise", "tools": ["python@3.12"]}
+            repo2, base2 = self._repo(home / "b", schema_version=3, runtime=mise)
+            gate = detect_harness_gate_loosening(repo2, base2)
+            self.assertEqual((gate["loosened"], gate["changed_runtime"], gate["findings"]), (False, [], []))
+
+    def test_runtime_edits_removal_and_invalidation_are_loosening(self) -> None:
+        from factonio.harness import detect_harness_gate_loosening
+
+        mise = {"runner": "mise", "config_file": "mise.toml", "tools": ["python@3.12"]}
+        edits = (({"runtime": {"runner": "host"}}, "edits"), ({"runtime": {**mise, "tools": ["python@3.13"]}}, "edits"),
+                 ({"runtime": {"runner": "mise", "tools": ["python@3.12"]}}, "edits"),
+                 ({"runtime": {"runner": "devcontainer"}}, "edits"), ({"runtime": None}, "removes"),
+                 ({"runtime": {"runner": "docker"}}, "edits"), ({"runtime": {**mise, "image": "x"}}, "edits"))
+        with isolated_hermes_home() as home:
+            repo, base = self._repo(home, schema_version=3, runtime=mise)
+            committed = _load(repo)
+            for edit, how in edits:
+                live = {k: v for k, v in {**committed, **edit}.items() if v is not None}
+                _save(repo, live)
+                gate = detect_harness_gate_loosening(repo, base)
+                self.assertEqual((gate["loosened"], gate["changed_runtime"]), (True, ["runtime"]), edit)
+                self.assertIn(f"Gate loosening: harness.json {how} the committed `runtime` (vs {base[:12]})",
+                              gate["findings"], edit)
+            (repo / ".factonio" / "harness.json").unlink()
+            gate = detect_harness_gate_loosening(repo, base)
+            self.assertEqual(gate["changed_runtime"], ["runtime"])
+            self.assertIn(f"Gate loosening: harness.json removes the committed `runtime` (vs {base[:12]})",
+                          gate["findings"])
+            host_repo, host_base = self._repo(home / "h", schema_version=3, runtime={"runner": "host"})
+            _save(host_repo, {k: v for k, v in _load(host_repo).items() if k != "runtime"})
+            self.assertEqual(detect_harness_gate_loosening(host_repo, host_base)["changed_runtime"], [])
+
+    def test_canonical_runtime(self) -> None:
+        from factonio.harness.loosening import canonical_runtime
+
+        host = {"runner": "host"}
+        for manifest in (None, [], _v2(), _v3(), {"runtime": host}):
+            self.assertEqual(canonical_runtime(manifest), host, manifest)
+        mise = {"runner": "mise", "tools": ["a@1"]}
+        self.assertEqual(canonical_runtime({"runtime": mise}), mise)
+        self.assertIsNot(canonical_runtime({"runtime": mise}), mise)
+        self.assertEqual(canonical_runtime({"runtime": None}), ("invalid", "null"))
+        self.assertEqual(canonical_runtime({"runtime": {"runner": "nix", "b": 1}}),
+                         ("invalid", '{"b": 1, "runner": "nix"}'))
+        self.assertEqual(canonical_runtime({"runtime": {"runner": "mise", "tools": [object]}})[0], "invalid")
 
     def test_removed_watched_files_pattern_is_loosening_and_changes_are_non_blocking(self) -> None:
         from factonio.harness import detect_harness_gate_loosening
