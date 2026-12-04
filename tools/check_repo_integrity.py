@@ -35,6 +35,7 @@ EXPECTED_SKILLS = (
     "verify-code",
     "verify-behavior",
     "verify-formal",
+    "onboard",
 )
 
 MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
@@ -279,7 +280,7 @@ def main() -> int:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)
         return 1
-    print("OK: plugin manifest, hook parity, dashboard manifest, 7 skills, templates, architecture doc parity, all local documentation links, and canonical change names verified.")
+    print(f"OK: plugin manifest, hook parity, dashboard manifest, {len(EXPECTED_SKILLS)} skills, templates, architecture doc parity, all local documentation links, and canonical change names verified.")
     return 0
 
 
