@@ -1776,6 +1776,26 @@ class TestEnvRunnerProperties(unittest.TestCase):
             with self.assertRaises(ValueError):
                 registries.validate_runtime_config({**raw, "tools": [*specs[:i], spec + junk, *specs[i + 1:]]})
 
+    @BOUNDED
+    @given(runtime=st.one_of(
+        st.just({"runner": "host"}),
+        st.fixed_dictionaries({"runner": st.just("mise")}, optional={
+            "config_file": REL_PATH.map(lambda p: p + ".toml"),
+            "tools": st.lists(TOOL_NAME.map(lambda n: n + "@1"), min_size=1, max_size=3, unique=True)}),
+        st.fixed_dictionaries({"runner": st.just("devcontainer")}, optional={
+            "config_path": REL_PATH.map(lambda p: p + ".json"), "workspace_folder": REL_PATH.map(lambda p: "/" + p)})),
+        junk=JSON_VALUES)
+    def test_runtime_is_canonical_and_only_an_identical_runtime_avoids_loosening(self, runtime: dict[str, Any],
+                                                                               junk: Any) -> None:
+        loosening = _load("harness.loosening")
+        self.assertEqual(harness_schema.validate_runtime(runtime), runtime)
+        self.assertEqual(loosening.canonical_runtime({"schema_version": 3, "runtime": runtime}), runtime)
+        self.assertEqual(loosening.canonical_runtime({"schema_version": 2}), {"runner": "host"})
+        live = loosening.canonical_runtime({"schema_version": 3, "runtime": junk})
+        self.assertEqual(live == runtime, junk == runtime)
+        if not isinstance(live, dict):
+            self.assertEqual(live, ("invalid", json.dumps(junk, sort_keys=True, default=repr)))
+
 
 if __name__ == "__main__":
     unittest.main()

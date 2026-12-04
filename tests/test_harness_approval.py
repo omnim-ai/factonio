@@ -338,6 +338,27 @@ class TestEnforcement(unittest.TestCase):
                 harness._run_doctor(repo, [f"touch {marks}/x"])
             self.assertNotIn("evil", _markers(marks))
 
+    def test_v3_runtime_edits_revoke_approval_at_every_entrypoint(self):
+        from factonio import harness
+        from factonio.harness.schema import migrate_manifest_v2_to_v3
+
+        with isolated_hermes_home() as home:
+            marks = home / "m"
+            repo = _harness_repo(home, marks)
+            path = repo / ".factonio" / "harness.json"
+            v3 = migrate_manifest_v2_to_v3(json.loads(path.read_text(encoding="utf-8")))
+            path.write_text(json.dumps({**v3, "runtime": {"runner": "mise", "tools": ["python@3.12"]}}), encoding="utf-8")
+            approve_test_repo(repo)
+            self.assertTrue(harness.run_harness_hooks(repo)["ok"])
+            for runtime in ({"runner": "mise", "tools": ["python@3.13"]}, {"runner": "host"},
+                            {"runner": "mise", "tools": ["python@3.12"], "config_file": "mise.toml"}):
+                path.write_text(json.dumps({**v3, "runtime": runtime}), encoding="utf-8")
+                for call in (lambda: harness.run_harness_hooks(repo), lambda: harness.run_read_only_probes(repo),
+                             lambda: harness._run_doctor(repo, [f"touch {marks}/doctor"])):
+                    with self.assertRaises(harness.HarnessApprovalError, msg=runtime):
+                        call()
+            self.assertEqual(_markers(marks), ["hook"])
+
     def test_check_harness_approves_the_exact_snapshot_it_discovered(self):
         from factonio.harness import check as check_mod
         from factonio.harness import check_harness

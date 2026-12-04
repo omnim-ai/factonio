@@ -2448,7 +2448,7 @@ class TestHarnessSchemaManifestHardening(_HsBase):
                                     "baseline_source": None, "visual_baseline_changes": [], "findings": [], "watched_file_changes": []}
         expected.update({key: [] for key in hs.GATE_LIST_KEYS})
         self.assertEqual(gate, expected)
-        self.assertEqual(len(hs.GATE_LIST_KEYS), 12)
+        self.assertEqual(len(hs.GATE_LIST_KEYS), 13)
         self.assertIsNone(hs.unchecked_gate(None)["base_ref"])
 
     def test_constants(self) -> None:

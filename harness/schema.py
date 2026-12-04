@@ -10,6 +10,7 @@ import os
 import re
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, TypeGuard
 
+from ..registries import validate_runtime_config
 from ..validators import validate_cache_env, validate_full_sha, validate_regenerable_dirs, validate_unit_slug
 from ..vocabulary import (
     DEPRECATED_HOOK_KINDS,
@@ -26,7 +27,7 @@ VERIFY_MD_NAME = "verify.md"
 HARNESS_JSON_NAME = "harness.json"
 HARNESS_SCHEMA_VERSION = 3
 SUPPORTED_HARNESS_SCHEMA_VERSIONS: tuple[int, ...] = (2, 3)
-SUPPORTED_RUNTIME_RUNNERS: tuple[str, ...] = ("host",)
+SUPPORTED_RUNTIME_RUNNERS: tuple[str, ...] = ("host", "mise", "devcontainer")
 # Top-level keys only schema v3 may declare; a v3 manifest may declare nothing outside `V3_MANIFEST_KEYS`.
 V3_ONLY_MANIFEST_KEYS = frozenset({"runtime", "setup_steps", "watched_files", "cache_env", "regenerable_dirs"})
 V3_MANIFEST_KEYS = frozenset({
@@ -692,12 +693,10 @@ def validate_setup_steps(value: Any) -> list[dict[str, Any]]:
     return steps
 
 
-def validate_runtime(value: Any) -> dict[str, str]:
-    """``{"runner": "host"}``: any other runner, extra key or non-object (``null`` included) fails closed."""
-    if not isinstance(value, dict) or set(value) != {"runner"} or value["runner"] not in SUPPORTED_RUNTIME_RUNNERS:
-        raise ValueError(f"runtime must be {{\"runner\": {' | '.join(map(repr, SUPPORTED_RUNTIME_RUNNERS))}}} with no "
-                         f"other keys; got {value!r}")
-    return {"runner": value["runner"]}
+def validate_runtime(value: Any) -> dict[str, Any]:
+    """The canonical ``runtime`` object of a registered runner (`registries.validate_runtime_config`): an unknown
+    runner, unknown key, wrong type or invalid runner option (``null`` / non-object included) fails closed."""
+    return validate_runtime_config(value).to_dict()
 
 
 def validate_watched_files(value: Any) -> list[str]:
@@ -1078,6 +1077,7 @@ GATE_LIST_KEYS: tuple[str, ...] = (
     "removed_required_hooks", "downgraded_hooks", "removed_doctor_commands", "loosened_visual_hooks",
     "loosened_formal_hooks", "loosened_code_health_hooks", "loosened_mutation_hooks", "removed_sensitivity_probes",
     "loosened_hook_commands", "changed_setup_command", "loosened_sensitivity_probes", "loosened_watched_files",
+    "changed_runtime",
 )
 
 

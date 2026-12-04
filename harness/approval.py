@@ -204,6 +204,15 @@ def required_commands(*, doctor_commands: Optional[Iterable[Any]] = None,
     return [c for g in groups if g is not None for c in g]
 
 
+def active_runtime_entries(manifest: Any, runtime: Any = None) -> list[Any]:
+    """The ``{"runtime": ...}`` approval identity of the runtime a v3 ``manifest`` declares (``[]`` for a v2 /
+    runtime-less manifest or when the caller already named ``runtime``), so every entrypoint that runs anything
+    also requires its active runtime to be approved."""
+    if runtime is not None or not declares_v3_execution(manifest) or manifest.get("runtime") is None:
+        return []
+    return v3_required_entries(runtime=manifest["runtime"])
+
+
 # --- thin I/O shell ---------------------------------------------------------------------------------------------
 
 
@@ -539,6 +548,8 @@ def require_harness_approved(
         manifest, verify_md_text = read_live_harness(repo_path)
     digest, _ = compute_harness_command_digest(manifest, verify_md_text)
     record = load_approval_record(key) or {}
+    if required is not None:
+        required = [*required, *active_runtime_entries(manifest, runtime)]
     approved, reason = evaluate_approval_match(digest, record, required_commands=required)
     return {"approved": approved, "approval_key": key, "live_digest": digest,
             "approved_digest": record.get("digest"), "commands": record.get("commands") if approved else None,

@@ -692,7 +692,7 @@ def _v3(**kw: Any) -> dict[str, Any]:
 class TestSchemaVersions(unittest.TestCase):
     def test_constants(self) -> None:
         self.assertEqual((hs.HARNESS_SCHEMA_VERSION, hs.SUPPORTED_HARNESS_SCHEMA_VERSIONS), (3, (2, 3)))
-        self.assertEqual(hs.SUPPORTED_RUNTIME_RUNNERS, ("host",))
+        self.assertEqual(hs.SUPPORTED_RUNTIME_RUNNERS, ("host", "mise", "devcontainer"))
         self.assertEqual(hs.V3_ONLY_MANIFEST_KEYS,
                          {"runtime", "setup_steps", "watched_files", "cache_env", "regenerable_dirs"})
         self.assertTrue(hs.V3_ONLY_MANIFEST_KEYS < hs.V3_MANIFEST_KEYS)
@@ -729,11 +729,44 @@ class TestV3FieldValidation(unittest.TestCase):
         self.assertEqual(len(errors), 1, (key, value, errors))
         self.assertIn(needle, errors[0])
 
-    def test_runtime_host_only(self) -> None:
-        self.assertEqual(hs.validate_runtime({"runner": "host"}), {"runner": "host"})
-        for bad in (None, {}, {"runner": "docker"}, {"runner": "host", "image": "x"}, {"runner": None}, "host",
-                    {"runner": ["host"]}, {"runner": "HOST"}):
-            self.assert_invalid("runtime", bad, "runtime must be {\"runner\": 'host'} with no other keys")
+    def test_runtime_accepts_exactly_the_registered_runners(self) -> None:
+        from factonio.registries import ENV_RUNNER_REGISTRY
+
+        self.assertEqual(hs.SUPPORTED_RUNTIME_RUNNERS, tuple(ENV_RUNNER_REGISTRY.ids()))
+        mise = {"runner": "mise", "config_file": "mise.toml", "tools": ["python@3.12", "node@22"]}
+        dev = {"runner": "devcontainer", "config_path": ".devcontainer/ci.json", "workspace_folder": "/workspaces/r"}
+        for good in ({"runner": "host"}, {"runner": "mise"}, mise, {"runner": "devcontainer"}, dev):
+            out = hs.validate_runtime(good)
+            self.assertEqual((out, type(out), type(out.get("tools", []))), (good, dict, list))
+            self.assertIsNot(out, good)
+            self.assertEqual(hs.validate_manifest(_v3(runtime=good)), [])
+
+    def test_runtime_fails_closed(self) -> None:
+        cases = (
+            (None, "runtime must be a mapping with a 'runner' key"), ("host", "runtime must be a mapping"),
+            ({}, "runtime.runner must be one of host, mise, devcontainer"),
+            ({"runner": "docker"}, "runtime.runner must be one of"), ({"runner": "nix"}, "runtime.runner must be one"),
+            ({"runner": None}, "runtime.runner"), ({"runner": ["host"]}, "runtime.runner"), ({"runner": "HOST"}, "one of"),
+            ({"runner": "host", "image": "x"}, "allows only runner; got 1 unknown key(s)"),
+            ({"runner": "host", "tools": ["a@1"]}, "allows only runner"),
+            ({"runner": "mise", "tools": []}, "runtime.tools must be a list of 1 to"),
+            ({"runner": "mise", "tools": "python@3"}, "runtime.tools must be a list"),
+            ({"runner": "mise", "tools": ["python"]}, "tool spec"),
+            ({"runner": "mise", "tools": ["a@1", "a@1"]}, "must not repeat"),
+            ({"runner": "mise", "config_file": "../x.toml"}, "runtime.config_file must be a normalized"),
+            ({"runner": "mise", "config_file": ".factonio/m.toml"}, "must not name .git or .factonio"),
+            ({"runner": "mise", "image": "x"}, "allows only config_file, runner, tools"),
+            ({"runner": "devcontainer", "config_path": "a.yaml"}, "runtime.config_path must end with .json"),
+            ({"runner": "devcontainer", "config_path": 3}, "runtime.config_path must be a normalized"),
+            ({"runner": "devcontainer", "workspace_folder": "rel"}, "runtime.workspace_folder must be a normalized"),
+            ({"runner": "devcontainer", "workspace_folder": "/"}, "runtime.workspace_folder"),
+            ({"runner": "devcontainer", "image": "x"}, "allows only config_path, runner, workspace_folder"),
+        )
+        for bad, needle in cases:
+            with self.assertRaises(ValueError, msg=bad) as ctx:
+                hs.validate_runtime(bad)
+            self.assertIn(needle, str(ctx.exception), bad)
+            self.assert_invalid("runtime", bad, needle)
 
     def test_setup_steps(self) -> None:
         steps = [{"cwd": ".", "argv": ["  Npm", "ci "]}, {"cwd": "web/app", "argv": ["make", "x y"]}]
