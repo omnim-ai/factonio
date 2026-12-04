@@ -422,7 +422,7 @@ class TestModeSkillProse(unittest.TestCase):
     def test_orchestrator_section_1_lists_modes_without_touching_merge_gate(self):
         text = self._read("skills/orchestrator/SKILL.md")
         section1 = text.split("### 1. Intake and Clarification", 1)[1].split("### 2.", 1)[0]
-        for needle in ('kind="refactor"', 'kind="perf"', 'kind="investigate"', "`benchmark-checklist`",
+        for needle in ('mode="refactor"', 'mode="perf"', 'mode="investigate"', "`benchmark-checklist`",
                        "`report_path`", "`skip_define` is rejected", "hermes factonio start"):
             self.assertIn(needle, section1)
         gate = text.split("### 5. Merge Gate", 1)[1].split("## Decision Trail", 1)[0]

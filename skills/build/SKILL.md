@@ -16,7 +16,7 @@ Deliver one scoped, tested pull request for independent Verify.
 
 ## Information Barrier
 
-- Read only Repository files, linked `spec.md`, approved `design/` artifacts (`DESIGN.md`, previews, tokens: binding UI), a linked `runs/<tenant>/repro/` regression test, and Card findings.
+- Read only Repository files, linked `spec.md`, approved `design/` artifacts (`DESIGN.md`, previews, tokens: binding UI), a linked `runs/<workstream>/repro/` regression test, and Card findings.
 - Never search for, open, or reference any `holdout/` directory or other Holdouts.
 
 ## Procedure

@@ -23,7 +23,7 @@ Diagnose before writing anything:
 
 ### Failing regression test (`mode: bug`)
 
-The Card lists `- Regression test artifact directory: <runs/<tenant>/repro/>` and a `## Bug Regression Contract`.
+The Card lists `- Regression test artifact directory: <runs/<workstream>/repro/>` and a `## Bug Regression Contract`.
 
 - Write the test into that `repro/` directory only. Never write to, commit in, or otherwise mutate the Repository checkout (`repo_path`); probe in a scratch copy.
 - Exercise the bug through a public boundary (CLI, HTTP API, documented entrypoint) in the Repository's own test style, so Build can copy it verbatim into the test suite (only trivial import/path boilerplate may change).
@@ -34,7 +34,7 @@ Record it in `spec.md`:
 
 ```markdown
 ## Failing Regression Test
-- Artifact: `<runs/<tenant>/repro/test_empty_body.py>`
+- Artifact: `<runs/<workstream>/repro/test_empty_body.py>`
 - Repository destination: `tests/test_empty_body.py`
 - Command: `python3 -m unittest tests/test_empty_body.py`
 - Base result: exit `1`: `AssertionError: 500 != 400` (1-line error signature)
@@ -194,7 +194,7 @@ Log the gap Verdict with `factonio_log_decision` (phase `escape`, evidence = gat
 
 ```json
 {
-  "repro_test_path": "<absolute path under runs/<tenant>/repro/>",
+  "repro_test_path": "<absolute path under runs/<workstream>/repro/>",
   "repro_command": "python3 -m unittest tests/test_empty_body.py",
   "repro_base_exit_code": 1
 }

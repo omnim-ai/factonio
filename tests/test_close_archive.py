@@ -930,10 +930,10 @@ class TestOrchestratorGuardrail(unittest.TestCase):
     def test_skill_forbids_raw_gh_pr_close_and_reference_has_full_syntax(self):
         skill = (PLUGIN_ROOT / "skills" / "orchestrator" / "SKILL.md").read_text(encoding="utf-8")
         ref = (PLUGIN_ROOT / "skills" / "orchestrator" / "references" / "workflow-reference.md").read_text(encoding="utf-8")
-        for needle in ("never raw `gh pr close`", "hermes factonio close-pr", "hermes factonio archive <tenant>"):
+        for needle in ("never raw `gh pr close`", "hermes factonio close-pr", "hermes factonio archive <workstream>"):
             self.assertIn(needle, skill)
         for needle in ("--reason superseded|abandoned", "--superseded-by <N>", "--delete-branch", "--archive-workstream",
-                       "hermes factonio archive <tenant> [--repo <repo>] [--why"):
+                       "hermes factonio archive <workstream> [--repo <repo>] [--why"):
             self.assertIn(needle, ref)
 
     def test_no_new_llm_tool(self):

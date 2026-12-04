@@ -14,7 +14,7 @@ Supporting detail for `skills/orchestrator/SKILL.md`. The skill is the operation
 ## Arena (§1b)
 
 - CLI spawn: `hermes factonio arena spawn <repo> --request "..." --candidate <provider/model> ...`. Candidates default to the configured `verify_panel`.
-- Candidate outputs: `spec.md` + `holdout/` for `define`, `design/` for `design`, under `runs/<tenant>/arena/<arena_id>/candidates/<slot>/`. Candidates never read siblings.
+- Candidate outputs: `spec.md` + `holdout/` for `define`, `design/` for `design`, under `runs/<workstream>/arena/<arena_id>/candidates/<slot>/`. Candidates never read siblings.
 - The judge depends on every candidate and hand-grafts the canonical artifact, citing each candidate's strengths and risks.
 - Status: `hermes factonio arena status --arena-id <id>` (read-only Kanban).
 - Design judges write canonical `DESIGN.md` plus one self-contained zero-build `preview.html` variant switcher (Candidate A / Candidate B / ... / Synthesis, plus side-by-side comparison) in the canonical design directory.
@@ -107,8 +107,8 @@ Trigger Attack the Premise on round 3 when the same gate failed rounds 1 and 2 *
 
 Never close a Factonio PR with raw `gh pr close`: its Kanban Cards stay live and keep showing as Needs action. Use:
 
-- `hermes factonio close-pr <repo> <pr_number> [--reason superseded|abandoned] [--superseded-by <N>] [--delete-branch] [--archive-workstream] [--tenant <t>] [--card-id <id>] [--why "<text>"] [--json]` (default reason `abandoned`; `--superseded-by` only with `superseded`). It refuses with zero `gh` calls when `kanban.db` is unreadable, any scoped Card is `running`, or `--archive-workstream` has no resolvable Workstream; refuses a `MERGED` PR; treats an already `CLOSED` PR as done; then archives the Cards targeting that PR (the whole Workstream with `--archive-workstream`) and logs `close_pr` (phase `merge`).
-- `hermes factonio archive <tenant> [--repo <repo>] [--why "<text>"] [--json]` archives every Factonio Card of a finished or abandoned Workstream in one transaction, refusing while any Card is `running`, and logs `archive_workstream` (phase `gate`). It never cancels workers or prunes Worktrees (`hermes factonio worktrees --prune-safe` does that).
+- `hermes factonio close-pr <repo> <pr_number> [--reason superseded|abandoned] [--superseded-by <N>] [--delete-branch] [--archive-workstream] [--workstream <w>] [--card-id <id>] [--why "<text>"] [--json]` (default reason `abandoned`; `--superseded-by` only with `superseded`). It refuses with zero `gh` calls when `kanban.db` is unreadable, any scoped Card is `running`, or `--archive-workstream` has no resolvable Workstream; refuses a `MERGED` PR; treats an already `CLOSED` PR as done; then archives the Cards targeting that PR (the whole Workstream with `--archive-workstream`) and logs `close_pr` (phase `merge`).
+- `hermes factonio archive <workstream> [--repo <repo>] [--why "<text>"] [--json]` archives every Factonio Card of a finished or abandoned Workstream in one transaction, refusing while any Card is `running`, and logs `archive_workstream` (phase `gate`). It never cancels workers or prunes Worktrees (`hermes factonio worktrees --prune-safe` does that).
 - Both exit `0` only on success; archived Cards leave `factonio_status`, `GET /cards`, and the Desktop sidebar immediately.
 
 ## Decision Trail rows
@@ -123,11 +123,11 @@ Never close a Factonio PR with raw `gh pr close`: its Kanban Cards stay live and
 ```text
 User: Fix issue #18 on acme/payments where duplicate webhooks double-credit accounts.
 Orchestrator:
-1. Calls factonio_start(repo="acme/payments", request="Fix issue #18...", kind="bug", issue_number=18)
+1. Calls factonio_start(repo="acme/payments", request="Fix issue #18...", mode="bug", issue_number=18)
 2. Define reproduces the bug and writes spec.md plus hidden scenarios.
 3. Orchestrator calls factonio_spawn_build(...) for the idempotency fix unit.
 4. Build opens PR #21 (head abc1234) with unit tests green.
-5. Orchestrator calls factonio_spawn_verify(repo="acme/payments", tenant="acme-payments-i18", pr_number=21, head_sha="abc1234").
+5. Orchestrator calls factonio_spawn_verify(repo="acme/payments", workstream="acme-payments-i18", pr_number=21, head_sha="abc1234").
 6. Both Code Check and Behavior Check return verdict="pass".
 7. Orchestrator calls factonio_pr_gate -> ready_to_merge=true -> factonio_merge_pr -> reports merged PR #21.
 ```
@@ -143,25 +143,25 @@ The full step-by-step wording behind the condensed `SKILL.md` sections (§1-§5,
    - **"No is an acceptable answer":** when a request is unsafe, already solved, contradicted by prior decisions, or not worth its cost, push back with evidence and a recommended alternative instead of starting a Workstream.
 3. To change agent-editable Repository settings (`merge_method`, `max_retries`, `default_branch`, `design_provider`), call `factonio_update_repo(repo, <only changed fields>)`; never re-run `factonio_add_repo`. Policy fields are owner-only: the owner runs `hermes factonio update <repo> --publish-policy ask ...` or edits them on the Dashboard. `publish_policy` is `ask` (default: Build stays local-only until the user approves publishing, §4b) or `auto` (Build pushes and opens the PR).
 4. Choose the entry path:
-   - **Feature (`kind="feature"`):** Define -> optional Design -> Build -> Verify -> Merge.
-   - **Bug (`kind="bug"`):** Define (diagnosis) -> Build -> Verify -> Merge.
-   - **Quick (`kind="quick"`):** Build -> Verify -> Merge.
-   - **Refactor (`kind="refactor"`):** Define pins characterization tests first; Code Check proves zero unintended behavioral drift.
-   - **Performance (`kind="perf"`):** Define answers the 7 pre-optimization questions and carries the `benchmark-checklist`; Verify compares before/after benchmarks on identical inputs.
-   - **Investigation (`kind="investigate"`):** one read-only `[define] [investigate]` Card writes `investigation.md` at `report_path` and stops (no edits, branches, or PRs); `skip_define` is rejected. CLI: `hermes factonio start <repo> "<request>" --kind investigate`.
+   - **Feature (`mode="feature"`):** Define -> optional Design -> Build -> Verify -> Merge.
+   - **Bug (`mode="bug"`):** Define (diagnosis) -> Build -> Verify -> Merge.
+   - **Quick (`mode="quick"`):** Build -> Verify -> Merge.
+   - **Refactor (`mode="refactor"`):** Define pins characterization tests first; Code Check proves zero unintended behavioral drift.
+   - **Performance (`mode="perf"`):** Define answers the 7 pre-optimization questions and carries the `benchmark-checklist`; Verify compares before/after benchmarks on identical inputs.
+   - **Investigation (`mode="investigate"`):** one read-only `[define] [investigate]` Card writes `investigation.md` at `report_path` and stops (no edits, branches, or PRs); `skip_define` is rejected. CLI: `hermes factonio start <repo> "<request>" --mode investigate`.
 5. For a regression in previously verified work, pass `escaped_from="<verify_card_id>"` to `factonio_start`; Define then requires a `Verification Gap Analysis` (plus an `escape` trail row).
 
 #### 1b. Optional Arena Mode (Contested Specs or Designs)
 
 Opt-in only, when the user asks for competing proposals or a wrong pick is expensive.
 
-1. Call `factonio_spawn_arena(repo, tenant, request, target="define"|"design", candidate_models=[...])`. It **fails closed** with no Cards unless candidates span >= 2 distinct known vendor families; `strict_cross_vendor=true` (plus `judge_model`) requires a judge from an unused vendor family.
+1. Call `factonio_spawn_arena(repo, workstream, request, target="define"|"design", candidate_models=[...])`. It **fails closed** with no Cards unless candidates span >= 2 distinct known vendor families; `strict_cross_vendor=true` (plus `judge_model`) requires a judge from an unused vendor family.
 2. Candidates write only to their own slot directory and never read siblings; Design candidates and the design judge never see `holdout/`. The judge grafts the canonical artifact from every candidate (a Design judge also emits a `preview.html` variant switcher) and logs `arena_synthesis`.
 3. Track with `factonio_evaluate_arena(arena_id=...)` (`spawn_judge=true` creates a missing judge). Continue to §2 or §3 only after `synthesized: true`.
 
 #### 2. Optional Design (UI Work)
 
-1. When Define reports `has_ui: true` (or the user asks) and `design_provider` is not `off`, call `factonio_spawn_design(repo, tenant, title=..., brief=..., parents=[define_task_id])`.
+1. When Define reports `has_ui: true` (or the user asks) and `design_provider` is not `off`, call `factonio_spawn_design(repo, workstream, title=..., brief=..., parents=[define_task_id])`.
 2. Non-UI Units run in parallel; UI Units wait on Design approval. On completion, inspect `design_dir`, `artifact_url`, `preview_files`, and `screenshots`; with `approval_policy == "ask"`, show them and wait for explicit approval.
 
 #### 3. Fan-Out Build
@@ -175,7 +175,7 @@ Opt-in only, when the user asks for competing proposals or a wrong pick is expen
 
 #### 4. Isolated Parallel Verify
 
-1. When a Build Card finishes with a PR and `head_sha`, call `factonio_spawn_verify(repo, tenant, pr_number, impl_card_id, head_sha, unit)`. Pass the card's `- Unit:` slug as `unit` on multi-Unit Workstreams: Mechanical Verification then inventories (read-only, never executing anything) only `holdout/<unit-slug>/` (a flat `holdout/` is inventoried whole; a unit-partitioned `holdout/` without that unit's directory leaves the scenarios unclassified (`null`) without failing the Repository checks), Behavior Check stays mandatory whenever the inventory is non-empty or unclassified, the receipt is stamped and reused only for that `unit`, and the Behavior Check card is pointed at `holdout/<unit-slug>/`. It first runs **Mechanical Verification (zero-LLM)**: the local Harness and Formal Check on the exact `head_sha` plus the remote CI pre-gate per `gate_verify_on_ci` (`auto` | `always` | `never`, default `auto`), recorded as a `head_sha`-pinned `mechanical_verify` receipt in `trail.db`. A `fail` or `pending` gate fails fast with zero Verify Cards; a pass computes earned `fast_path` automatically (§4.1 above).
+1. When a Build Card finishes with a PR and `head_sha`, call `factonio_spawn_verify(repo, workstream, pr_number, impl_card_id, head_sha, unit)`. Pass the card's `- Unit:` slug as `unit` on multi-Unit Workstreams: Mechanical Verification then inventories (read-only, never executing anything) only `holdout/<unit-slug>/` (a flat `holdout/` is inventoried whole; a unit-partitioned `holdout/` without that unit's directory leaves the scenarios unclassified (`null`) without failing the Repository checks), Behavior Check stays mandatory whenever the inventory is non-empty or unclassified, the receipt is stamped and reused only for that `unit`, and the Behavior Check card is pointed at `holdout/<unit-slug>/`. It first runs **Mechanical Verification (zero-LLM)**: the local Harness and Formal Check on the exact `head_sha` plus the remote CI pre-gate per `gate_verify_on_ci` (`auto` | `always` | `never`, default `auto`), recorded as a `head_sha`-pinned `mechanical_verify` receipt in `trail.db`. A `fail` or `pending` gate fails fast with zero Verify Cards; a pass computes earned `fast_path` automatically (§4.1 above).
 2. **AI Verification** launches two independent Cards: `factonio:verify-code` (Code Check: `spec.md` + `git diff`, never `holdout/`) and `factonio:verify-behavior` (Behavior Check: runs the artifact against acceptance criteria and `holdout/`, never source or diffs, Exploratory Checks only under a pinned receipt). Neither repeats checks Mechanical Verification already proved.
 3. **Repository Harness:** `<repo>/.factonio/verify.md` (and `harness.json`) goes to Behavior Check as the full playbook (`harness_present` / `harness_path`) and to Build as the holdout-free contract (§3), never to Code Check. Bootstrap with `factonio_bootstrap_verify` (`action=init`); refresh when `action=audit` reports `severity: stale`.
    - **Formal upkeep:** when `audit` reports `stale_formal_specs` (covered files changed since `sync_commit`), spawn a `factonio:verify-formal` upkeep pass (4-way drift loop) before trusting that formal spec as a gate.
@@ -193,7 +193,7 @@ Opt-in only, when the user asks for competing proposals or a wrong pick is expen
 
 #### 4b. Local-First Verify and Publish (`publish_policy: ask`)
 
-1. When a local-only Build Card completes, call `factonio_spawn_verify(repo, tenant, branch=<branch>, head_sha=<head_sha>, base_branch=<base_branch>, impl_card_id=...)` with no `pr_number` (both, or a short SHA, fail closed). Barriers are unchanged; Mechanical Verification runs locally on the exact `head_sha` and the remote CI pre-gate is always `skipped`.
+1. When a local-only Build Card completes, call `factonio_spawn_verify(repo, workstream, branch=<branch>, head_sha=<head_sha>, base_branch=<base_branch>, impl_card_id=...)` with no `pr_number` (both, or a short SHA, fail closed). Barriers are unchanged; Mechanical Verification runs locally on the exact `head_sha` and the remote CI pre-gate is always `skipped`.
 2. `rigor="high"` works the same; read consensus with `factonio_evaluate_panel(panel_id=..., branch=<branch>)`.
 3. On `reject`, run bounded local Retries within `max_retries`: commit on the same local branch, report the new `head_sha`, and re-verify it.
 4. When local Verify passes, present a Human Handoff (Ketchup) with `pr_title`, `pr_body`, verified `head_sha`, diff stat, and Verdicts; ask `publish` or `hold`.
@@ -227,9 +227,9 @@ Opt-in only, when the user asks for competing proposals or a wrong pick is expen
 ### Decision Trail (Show Your Work)
 
 - Factory transitions (`start`, `escape`, `spawn_*`, `verify_panel_consensus`, `publish_pr`, `pr_gate`, `merge_pr`, `restack_pr`) are recorded automatically in the append-only `trail.db`.
-- Log judgment calls (forks, pivots, Attack the Premise probes, unblocks, merge countersigns) with `factonio_log_decision` (checkable `evidence`; correct via `supersedes_id`). Read back with `hermes factonio trail --tenant <t> --markdown`.
+- Log judgment calls (forks, pivots, Attack the Premise probes, unblocks, merge countersigns) with `factonio_log_decision` (checkable `evidence`; correct via `supersedes_id`). Read back with `hermes factonio trail --workstream <w> --markdown`.
 - **Pre-Workstream recall:** `factonio_start` injects a bounded `## Prior Institutional Memory (Recall)` section into Define Cards and returns `recall_count`. For contested or repeated requests, run `hermes factonio trail --recall --repo <repo> --query "<request>"` first.
-- **Pre-handoff trail audit (multi-PR and `rigor: "high"` runs):** before a handoff or final summary, run `hermes factonio trail --audit --tenant <t> --json` (exit `1` means findings), ideally reviewed by a model from a different vendor family. Put every `missing_evidence`, `weak_evidence`, `unclosed_escalation`, or `gate_loosening` finding in an **Attention** section with decision ids; fix it or say why it stays open.
+- **Pre-handoff trail audit (multi-PR and `rigor: "high"` runs):** before a handoff or final summary, run `hermes factonio trail --audit --workstream <w> --json` (exit `1` means findings), ideally reviewed by a model from a different vendor family. Put every `missing_evidence`, `weak_evidence`, `unclosed_escalation`, or `gate_loosening` finding in an **Attention** section with decision ids; fix it or say why it stays open.
 
 ### Human Handoffs (Ketchup)
 

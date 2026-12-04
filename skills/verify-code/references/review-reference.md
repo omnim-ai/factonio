@@ -128,7 +128,7 @@ Updating a model to match an intentional, Specification-authorized promise chang
 
 ### Mode-specific checks
 
-- `bug` (`## Failing Regression Test`): Define authored one failing regression test under `runs/<tenant>/repro/` and recorded its artifact path, Repository destination, command, and base exit code in `spec.md`.
+- `bug` (`## Failing Regression Test`): Define authored one failing regression test under `runs/<workstream>/repro/` and recorded its artifact path, Repository destination, command, and base exit code in `spec.md`.
   1. The diff adds that test at the recorded Repository destination. Compare it with the `repro/` artifact: only trivial import/path boilerplate may differ, and every assertion is intact (none deleted, skipped, `xfail`ed, loosened, or wrapped in a broad `try`).
   2. It fails on the base commit: run `hermes factonio harness prove-red <scratch checkout> --base <base_sha> --cmd "<recorded command>" --test-file <repo destination> --json` (expect `red_proven: true`), or give a verified trace showing the recorded base failure reproduces.
   3. It passes on the PR head.
