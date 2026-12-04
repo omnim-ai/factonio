@@ -28,14 +28,15 @@ from .common import (
 )
 
 DEFAULT_CONFIG_PATH = ".devcontainer/devcontainer.json"
-CONTAINER_CACHE_PREFIX = "/tmp/factonio-cache-"
 UP_TIMEOUT_S = 1800
 TEARDOWN_TIMEOUT_S = 120
 CD_AND_EXEC = 'cd "$1" && shift && exec "$@"'
 _ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
+_CACHE_ROOT_RE = re.compile(r"factonio-cache-[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f]")
 _KEYS = frozenset({"runner", "config_path", "workspace_folder"})
 # The only variables copied into the container: these names, `FACTONIO_*` hook controls and safe cache variables
-# pointing under `CONTAINER_CACHE_PREFIX` (see `container_env`).
+# confined by `_is_container_cache_path` (see `container_env`).
 _FORWARD_NAMES = frozenset({"CI", "NO_COLOR", "PYTHONDONTWRITEBYTECODE"})
 # Container-engine selection the host-side `devcontainer` CLI needs on top of `minimal_subprocess_env()`.
 _ENGINE_ENV = ("DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY",
@@ -66,18 +67,29 @@ def _safe_cache_key(key: str) -> bool:
     return True
 
 
-def _forwardable(key: str, value: str) -> bool:
-    if _ENV_NAME_RE.fullmatch(key) is None or "\0" in value or "\n" in value:
+def _is_container_cache_path(value: str) -> bool:
+    """True only for a normalized absolute POSIX path at or beneath ``/tmp/factonio-cache-<id>``."""
+    try:
+        validate_container_abs_path(value, "cache path")
+    except ValueError:
         return False
-    container_cache = value.startswith(CONTAINER_CACHE_PREFIX)
-    if key in _FORWARD_NAMES or key.startswith("FACTONIO_"):
-        return container_cache or not value.startswith("/")
-    return container_cache and _safe_cache_key(key)
+    segments = value.split("/")
+    return len(segments) >= 3 and segments[1] == "tmp" and _CACHE_ROOT_RE.fullmatch(segments[2]) is not None
+
+
+def _forwardable(key: str, value: str) -> bool:
+    if _ENV_NAME_RE.fullmatch(key) is None or _CONTROL_RE.search(value):
+        return False
+    control = key in _FORWARD_NAMES or key.startswith("FACTONIO_")
+    if value.startswith("/"):
+        return _is_container_cache_path(value) and (control or _safe_cache_key(key))
+    return control and ".." not in value.split("/")
 
 
 def container_env(env: Mapping[str, str]) -> dict[str, str]:
-    """The entries of ``env`` safe to set inside the container: `_FORWARD_NAMES` and ``FACTONIO_*`` values that are
-    not host absolute paths, plus safe cache variables pointing under `CONTAINER_CACHE_PREFIX`."""
+    """The entries of ``env`` safe to set inside the container: control-character-free `_FORWARD_NAMES` and
+    ``FACTONIO_*`` values that are relative without ``..`` segments, plus those names and safe cache variables whose
+    absolute values satisfy `_is_container_cache_path`."""
     return {k: v for k, v in env.items() if _forwardable(k, v)}
 
 

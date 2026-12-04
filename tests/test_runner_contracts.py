@@ -219,6 +219,28 @@ class TestDevcontainerRunner(unittest.TestCase):
         self.assertNotIn("GH_TOKEN", exec_["env"])
         self.assertEqual(exec_["env"]["DOCKER_HOST"], "unix:///d.sock")
 
+    def test_remote_env_confines_absolute_values_to_a_normalized_container_cache_root(self) -> None:
+        valid = {"PIP_CACHE_DIR": "/tmp/factonio-cache-ab/pip", "FACTONIO_COVERAGE_JSON": "/tmp/factonio-cache-ab/c.json",
+                 "FACTONIO_CHANGED_ONLY": "1", "FACTONIO_BASE_REF": "origin/main..HEAD", "CI": "/tmp/factonio-cache-a"}
+        escapes = [("PIP_CACHE_DIR", "/tmp/factonio-cache-ab/../../home/operator/private-cache"),
+                   ("FACTONIO_COVERAGE_JSON", "/tmp/factonio-cache-ab/../../home/operator/coverage.json"),
+                   ("PIP_CACHE_DIR", "/tmp/factonio-cache-/sub"), ("PIP_CACHE_DIR", "/tmp/factonio-cache-ab/."),
+                   ("PIP_CACHE_DIR", "/tmp/factonio-cache-ab/"), ("PIP_CACHE_DIR", "/tmp/factonio-cache-ab//pip"),
+                   ("PIP_CACHE_DIR", "/tmp/factonio-cache-../x"), ("PIP_CACHE_DIR", "/tmp/factonio-cache-.x/pip"),
+                   ("PIP_CACHE_DIR", "/var/tmp/factonio-cache-ab"), ("PIP_CACHE_DIR", "/tmp/x/factonio-cache-ab"),
+                   ("PIP_CACHE_DIR", "/tmp/factonio-cache-ab\\..\\x"), ("FACTONIO_COVERAGE_JSON", "/home/operator/c.json"),
+                   ("FACTONIO_REPORT", "../../home/operator/r.json"), ("FACTONIO_REPORT", "a/../b"),
+                   ("FACTONIO_X", "a\tb"), ("FACTONIO_X", "a\rb"), ("CI", "/tmp")]
+        for key, value in escapes:
+            with self.subTest(key=key, value=value):
+                self.assertEqual(container_env({**valid, key: value}), {k: v for k, v in valid.items() if k != key})
+        with fake_toolchain(DEVCONTAINER_TOOLS) as (repo, fakes):
+            self._run(fakes, repo, env={**valid, "PIP_CACHE_DIR": escapes[0][1], "FACTONIO_COVERAGE_JSON": escapes[1][1]})
+            exec_ = fakes.calls("devcontainer")[1]
+        pairs = [exec_["argv"][i + 1] for i, a in enumerate(exec_["argv"]) if a == "--remote-env"]
+        self.assertEqual(pairs, ["FACTONIO_CHANGED_ONLY=1", "FACTONIO_BASE_REF=origin/main..HEAD",
+                                 "CI=/tmp/factonio-cache-a"])
+
     def test_initialize_command_blocks_before_spawning_devcontainer(self) -> None:
         for value in ("echo pwned", None, "", [], {}, ["sh", "-c", "x"], {"a": "b"}, 0):
             with self.subTest(value=value), fake_toolchain(DEVCONTAINER_TOOLS) as (repo, fakes):
