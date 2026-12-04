@@ -4,6 +4,8 @@
 // popover) while every historical card stays inspectable; an unmerged single-card inconclusive
 // verdict renders an amber Inconclusive badge, and a newer Retry settles an older hard block.
 import { afterEach, describe, expect, test } from 'bun:test'
+import { isUnitMerged } from '../pure/workstreams'
+import type { TrailDecision } from '../types/domain'
 import type { HostNode } from './harness'
 import { byAttr, byCls, env, expandDisclosures, find, findAll, fire, get, isCardNode, makeStorage, mountPane, must, normText, selectStage, unitByKey } from './harness'
 
@@ -155,5 +157,26 @@ describe('Trigger 2: an inconclusive Behavior Check', () => {
     expect(section(tree, T2).props['data-state']).toBe('completed')
     expect(unitHead(tree, 'pr:acme/api#170')).toEqual({ badge: 'Passed', tone: 'ok', git: ['pr', 'ok'] })
     expect(must(pillOf(tree, 'open')).props['data-hot']).toBeUndefined()
+  })
+})
+
+// Pure core: pre-rename trail rows are read-only history, never a branch or a non-positive-integer Change.
+describe('historical merge_pr trail rows', () => {
+  const unit = { number: 5, repo: 'Acme/API' }
+  test('historical read-only merge_pr rows settle by positive integer change_id / pr_number only', () => {
+    const legacy = (ev: Record<string, string | number | boolean | null>, o: Partial<TrailDecision> = {}) =>
+      ({ id: 'd', decision: 'merge_pr', result: 'merged', evidence: ev, ...o }) as TrailDecision
+    expect(isUnitMerged(unit, {}, [legacy({ pr_number: 5 })])).toBe(true)
+    expect(isUnitMerged(unit, {}, [legacy({ change_id: 5, pr_number: 6 })])).toBe(true)
+    expect(isUnitMerged(unit, {}, [legacy({ change_id: null, pr_number: 5 })])).toBe(false)
+    for (const bad of ['5', 0, -5, 5.5, true, 'feat/x']) expect(isUnitMerged(unit, {}, [legacy({ pr_number: bad })])).toBe(false)
+    expect(isUnitMerged(unit, {}, [legacy({ change_id: '5' })])).toBe(false)
+    expect(isUnitMerged(unit, {}, [legacy({ pr_number: 5 }, { is_superseded: true })])).toBe(false)
+    expect(isUnitMerged(unit, {}, [legacy({ pr_number: 5 }, { result: 'refused' })])).toBe(false)
+    expect(isUnitMerged(unit, {}, [legacy({ pr_number: 5, repo: 'acme/web' })])).toBe(false)
+    expect(isUnitMerged(unit, {}, [legacy({ pr_number: 5, repo: 'acme/api' })])).toBe(true)
+    // canonical land_change never falls back to pr_number; other decisions never settle
+    expect(isUnitMerged(unit, {}, [legacy({ pr_number: 5 }, { decision: 'land_change' })])).toBe(false)
+    expect(isUnitMerged(unit, {}, [legacy({ pr_number: 5 }, { decision: 'publish_pr' })])).toBe(false)
   })
 })
