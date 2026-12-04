@@ -22,6 +22,7 @@ from types import ModuleType
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from ..config import infer_model_vendor, resolve_repo_max_retries
+from ..registries import resolve_repo_forge_id
 from ..store_kanban import (
     KANBAN_WORKSTREAM_COLUMN,
     WORKSTREAM_SELECT,
@@ -33,7 +34,9 @@ from ..store_kanban import (
     read_snapshot,
 )
 from ..trail import merge_live_gates
-from ..validators import OWNER_REPO_RE, SLUG_RE, safe_workstream_dirname, validate_repo_path
+from ..validators import (
+    OWNER_REPO_RE, SLUG_RE, is_full_sha, is_local_only_entry, safe_workstream_dirname, validate_repo_path,
+)
 from ..verification import (
     card_targets,
     card_verdict,
@@ -321,6 +324,46 @@ def _repo_aliases(repos: Mapping[str, Any]) -> dict[str, str]:
     return aliases
 
 
+_GATE_FORGES = ("github", "gitlab")
+
+
+def _remote_repo_index(repos: Mapping[str, Any]) -> dict[str, tuple[str, str, str]]:
+    """Lowercase ``owner/repo`` and slug keys onto ``(slug, forge, owner/repo)`` of each registered GitHub / GitLab repository
+    (local-forge, local-only and unreadable entries are left out)."""
+    index: dict[str, tuple[str, str, str]] = {}
+    for slug, info in repos.items():
+        if not isinstance(info, Mapping) or not isinstance(info.get("repo"), str) or is_local_only_entry(info):
+            continue
+        try:
+            forge = resolve_repo_forge_id(info)
+        except ValueError:
+            continue
+        if forge in _GATE_FORGES:
+            hit = (str(info.get("slug") or slug), forge, info["repo"].strip())
+            index[info["repo"].strip().lower()] = hit
+            index.setdefault(str(slug).lower(), hit)
+    return index
+
+
+def change_gate_targets(cards: Iterable[Mapping[str, Any]], repos: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """``{forge, repo, repo_slug, change_id, head_sha}`` of each distinct numbered remote Change (GitHub PR / GitLab MR) on
+    ``cards`` whose repository is registered on a numbered forge; ``head_sha`` is the first full SHA in card order."""
+    index = _remote_repo_index(repos)
+    out: dict[tuple[str, int], dict[str, Any]] = {}
+    for card in cards:
+        pr = card.get("pr")
+        if not isinstance(pr, Mapping) or not isinstance(pr.get("repo"), str):
+            continue
+        hit, number = index.get(pr["repo"].strip().lower()), _positive_int(pr.get("number"))
+        if hit is None or number is None:
+            continue
+        target = out.setdefault((hit[0], number), {"forge": hit[1], "repo": hit[2], "repo_slug": hit[0],
+                                                   "change_id": number, "head_sha": None})
+        if target["head_sha"] is None and is_full_sha(pr.get("head_sha")):
+            target["head_sha"] = str(pr["head_sha"]).lower()
+    return list(out.values())
+
+
 def _registry_snapshot() -> tuple[Optional[dict[str, Any]], Any]:
     """``(repos, default_max_retries)`` read-only from the root profile; fail-closed ``(None, None)`` when the
     registry is unreadable (an absent ``repos.json`` reads as ``{}``)."""
@@ -445,6 +488,9 @@ def _define_planned_units(snapshot: WorkstreamSnapshot, mode: Optional[str]) -> 
     return _positive_int(parse_json_dict(runs[-1].get("metadata")).get("planned_units"))
 
 
+GateTargets = dict[str, list[dict[str, Any]]]
+
+
 def _resolve_workstreams(
     workstream_ids: list[str],
     card_modes: Mapping[str, dict[str, Any]],
@@ -454,9 +500,13 @@ def _resolve_workstreams(
     db_path: Optional[Path] = None,
     assignee: str = WORKER_PROFILE,
     snapshots: Optional[Mapping[str, WorkstreamSnapshot]] = None,
+    gate_targets: Optional[GateTargets] = None,
 ) -> dict[str, dict[str, Any]]:
     """``{workstream: {mode, read_only, report_exists, repo, max_retries, merged_prs,
-    mechanical_verifications, closed, closed_reason, units, planned_units, governing_trail}}``; ``mechanical_verifications`` merges completed receipts with
+    mechanical_verifications, closed, closed_reason, units, planned_units, governing_trail, change_gates}}``;
+    ``change_gates`` holds the stored public Merge Gate snapshot of each registered remote Change on the workstream's
+    cards (`change_gate_targets`, `trail.read_gate_snapshots_for_targets`), whose targets also fill the optional
+    ``gate_targets`` sink per workstream; ``mechanical_verifications`` merges completed receipts with
     active live Mechanical Verification progress per ``(repo_slug, target)`` (`merge_live_gates`); ``governing_trail``
     is every panel, design and merged-PR `trail.db` row of the workstream, unwindowed and projected to its allowlisted
     public shape (`public_governing_row`; ``None``: `trail.db` unreadable).
@@ -515,6 +565,11 @@ def _resolve_workstreams(
         entry["planned_units"] = _define_planned_units(snapshot, mode)
         rows = governing.get(workstream, [])
         entry["governing_trail"] = None if rows is None else [public_governing_row(r) for r in rows]
+        gate_cards = [*page_by_workstream.get(workstream, []), *(snapshot[0] if snapshot is not None else [])]
+        targets = change_gate_targets(gate_cards, repos)
+        if gate_targets is not None:
+            gate_targets[workstream] = targets
+        entry["change_gates"] = _facade().read_gate_snapshots_for_targets(targets)
         out[workstream] = entry
     return out
 
@@ -531,6 +586,7 @@ def _load_thread_cards(
     limit: Optional[int],
     ungrouped: bool,
     trail_db: Optional[Path],
+    gate_targets: Optional[GateTargets] = None,
 ) -> Loaded:
     """``({cards, counts}, workstreams, workstream ids, run starts)`` read over ONE `kanban.db` connection.
 
@@ -548,7 +604,7 @@ def _load_thread_cards(
         snapshots = _load_snapshots(conn, db_path, workstream_ids, assignee)
     workstreams = _resolve_workstreams(
         workstream_ids, card_modes, trail_db=trail_db, cards=result["cards"], db_path=db_path, assignee=assignee,
-        snapshots=snapshots,
+        snapshots=snapshots, gate_targets=gate_targets,
     )
     return result, workstreams, workstream_ids, run_starts
 
@@ -562,6 +618,7 @@ def thread_cards(
     limit: Optional[int] = None,
     trail_db: Optional[Path] = None,
     ungrouped: bool = False,
+    gate_targets: Optional[GateTargets] = None,
 ) -> dict[str, Any]:
     """Return Factonio Kanban cards for a chat session, one ``workstream`` (or all active cards if omitted).
 
@@ -570,11 +627,12 @@ def thread_cards(
     (with ``session_id``) returns the session's workstream-less cards. The unscoped view keeps the newest ``limit``
     (default 100). Additive read-only context: ``workstreams`` (every in-scope workstream, plus an explicitly queried
     ``workstream``), ``arenas`` (Dashboard-safe `/arena` summaries for the same workstreams, newest first) and the
-    opt-in `summaries.db` names / attention summaries (`card_summaries`; never created or enqueued here).
+    opt-in `summaries.db` names / attention summaries (`card_summaries`; never created or enqueued here). An optional
+    ``gate_targets`` dict receives each in-scope workstream's complete `change_gate_targets` (every card, not the page).
     """
     result, workstreams, workstream_ids, run_starts = _load_thread_cards(
         db_path, session_id=session_id, workstream=workstream, assignee=assignee, limit=limit, ungrouped=ungrouped,
-        trail_db=trail_db,
+        trail_db=trail_db, gate_targets=gate_targets,
     )
     for card in result["cards"]:
         card["workstream_mode"] = (workstreams.get(str(card.get("workstream") or "")) or {}).get("mode")
@@ -848,6 +906,12 @@ def _card_vendor(r: Mapping[str, Any], panel_vendor: Any) -> Optional[str]:
     return _barrier_str(infer_model_vendor(r.get("provider_override"), r.get("model_override")))
 
 
+def _newest_run_head_sha(runs: list[dict[str, Any]]) -> Optional[str]:
+    """The lowercase full ``head_sha`` of the newest run's metadata, else ``None`` (abbreviated / missing / malformed)."""
+    head = parse_json_dict(runs[-1].get("metadata")).get("head_sha") if runs else None
+    return str(head).lower() if is_full_sha(head) else None
+
+
 def _thread_card(
     r: dict[str, Any], st: str, runs: list[dict[str, Any]], parents: list[str], now_ts: float
 ) -> dict[str, Any]:
@@ -862,6 +926,8 @@ def _thread_card(
     panel_tag = parse_panel_tag(r.get("body")) if phase in VERIFY_PHASES else None
     arena_tag = parse_arena_tag(r.get("body"))
     pr_ref, local_target = card_targets(r, runs)
+    if pr_ref is not None:
+        pr_ref = {**pr_ref, "head_sha": _newest_run_head_sha(runs)}
     panel_vendor = (panel_tag or {}).get("vendor")
     return {
         "id": r["id"],

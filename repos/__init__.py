@@ -55,6 +55,7 @@ from ..validators import (
 from ..vocabulary import INACTIVE_CARD_STATUSES, WORKTREE_BUCKETS, scrub_loosening_hints
 from . import git_ops, pr_gate, registry, worktrees
 from .close_archive import archive_workstream, close_pr
+from .gate_refresh import kick_gate_refresh_if_due, refresh_change_gate
 from .git_ops import (
     assess_trunk_drift,
     compute_patch_id,
@@ -94,6 +95,7 @@ __all__ = [
     "inspect_pr_gate",
     "inspect_pr_patch_id",
     "inspect_stack_gate",
+    "kick_gate_refresh_if_due",
     "land_change",
     "merge_pr",
     "normalize_repo",
@@ -101,6 +103,7 @@ __all__ = [
     "parse_status_z",
     "prune_safe_worktrees",
     "publish_pr",
+    "refresh_change_gate",
     "remove_repo",
     "restack_pr",
     "restack_stack",

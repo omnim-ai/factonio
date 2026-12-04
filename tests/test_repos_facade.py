@@ -15,6 +15,7 @@ from tests._env import isolated_hermes_home
 ROOT = Path(__file__).resolve().parent.parent
 SUBMODULES = (
     "registry", "git_ops", "pr_gate", "publish_merge", "close_archive", "restack", "worktrees", "generated",
+    "gate_refresh",
 )
 SEAMS = {
     "_run_gh", "_run_git", "_run_git_ro", "_graphql_sleep", "_require_clean_str",
@@ -31,7 +32,7 @@ PUBLIC = {
     "compute_patch_id", "verify_patch_continuity", "assess_trunk_drift", "merge_pr", "publish_pr",
     "inspect_change_gate", "land_change",
     "seed_stacked_branch", "inspect_pr_patch_id", "restack_pr", "restack_stack", "audit_worktrees",
-    "prune_safe_worktrees", "close_pr", "archive_workstream",
+    "prune_safe_worktrees", "close_pr", "archive_workstream", "refresh_change_gate", "kick_gate_refresh_if_due",
 }
 # Names the former ``repos.py`` imported from other factonio modules; still importable from the facade.
 LEGACY_REEXPORTS = {

@@ -63,11 +63,15 @@ def fetch_pr_commit(repo_path: str, head_refspec: Optional[str], sha: str, base:
 
 
 def safe_pr_gate(pr_gate_fn: Any, full_repo: str, pr: int) -> dict[str, Any]:
-    """A live `inspect_pr_gate` result; any error becomes a failed gate (``ok: False``), never an exception."""
+    """A live `inspect_pr_gate` result (its Merge Gate snapshot captured as ``mechanical_verify``); any error becomes a
+    failed gate (``ok: False``), never an exception."""
     from ..repos import inspect_pr_gate
 
     try:
-        gate = (pr_gate_fn or inspect_pr_gate)(full_repo, pr, fetch=True, record_trail=False)
+        if pr_gate_fn is None:
+            gate = inspect_pr_gate(full_repo, pr, fetch=True, record_trail=False, source="mechanical_verify")
+        else:
+            gate = pr_gate_fn(full_repo, pr, fetch=True, record_trail=False)
     except Exception as exc:
         return {"ok": False, "error": scrub_public(str(exc))}
     return gate if isinstance(gate, dict) else {"ok": False, "error": "malformed PR gate result"}

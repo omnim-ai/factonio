@@ -767,6 +767,7 @@ def _merge_pr(
         fetch=fetch,
         record_trail=False,
         merge_pinned=bool(expected_head_sha),
+        source="land_change",
     )
     if not gate.get("ok"):
         # A local-only repository is a deliberate refusal; gh/network gate failures stay errors.
@@ -1456,7 +1457,7 @@ def _land_via_forge(
         return _refusal(res, str(exc))
     res.update(expected_head_sha=sha, method=resolved)
     gate = inspect_forge_gate(repo_spec, entry, cid, verified_head_sha=sha, check_trunk_drift=check_trunk_drift, fetch=fetch,
-                               remote="origin", merge_pinned=True)
+                               remote="origin", merge_pinned=True, source="land_change")
     res.update(gate=gate, head_sha=gate.get("head_sha"), url=gate.get("url"), base_branch=gate.get("base_branch"))
     refusal = _base_refusal(gate, expected_base_branch) or _gate_refusal(gate, sha, allow_stacked_merge) or \
         _bind_local_workstream(res, entry, gate, sha) or _verification_refusal(entry, gate, sha, res["workstream"])

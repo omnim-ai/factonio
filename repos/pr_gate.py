@@ -3,19 +3,21 @@
 from __future__ import annotations
 
 import json
+import logging
 import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from ..ports import ChangeState
+from ..ports import ChangeCheck, ChangeState
 from ..config import get_repo, resolve_overlap_rebase_policy
 from ..harness import check_formal_specs_at_commit
 from ..summaries import enqueue_best_effort
 from ..validators import normalize_repo, validate_default_branch, validate_pr_number
-from ..vocabulary import scrub_loosening_hints
+from ..vocabulary import duration_or_none, scrub_loosening_hints
 from .git_ops import (
     assess_trunk_drift,
     fetch_branch,
@@ -29,11 +31,19 @@ from .git_ops import (
     verify_commit,
     verify_patch_continuity,
 )
-from .forge import FORGE_ERRORS, fetch_change_head, inspect_forge_change, repo_forge, repo_forge_id
+from .forge import (
+    FORGE_ERRORS,
+    capture_gate_result,
+    fetch_change_head,
+    inspect_forge_change,
+    repo_forge,
+    repo_forge_id,
+)
 from .registry import registered_checkout
 
 # Patch seams (`factonio.repos._run_gh`, ...) resolve through the package facade at call time.
 _facade = sys.modules[__package__]
+logger = logging.getLogger(__name__)
 
 
 PR_GATE_QUERY = """
@@ -73,7 +83,7 @@ query($owner: String!, $name: String!, $number: Int!, $threadsCursor: String, $c
                 pageInfo { hasNextPage endCursor }
                 nodes {
                   __typename
-                  ... on CheckRun { name status conclusion }
+                  ... on CheckRun { name status conclusion startedAt completedAt }
                   ... on StatusContext { context state }
                 }
               }
@@ -407,45 +417,64 @@ def _is_status_context(item: dict[str, Any]) -> bool:
     return kind == "StatusContext" or (kind is None and "context" in item and "conclusion" not in item)
 
 
-def _classify_status_context(item: dict[str, Any], buckets: tuple[list[str], ...]) -> None:
+def _classify_status_context(item: dict[str, Any], buckets: tuple[list[str], ...]) -> tuple[str, Optional[str]]:
+    """Bucket one commit status; ``(name, check_details status)`` (``None`` for an owner-approval gate)."""
     passed, failed, pending, approval_gates, automations = buckets
     name = str(item.get("context") or item.get("name") or "unnamed")
     state = str(item.get("state") or "").upper()
     if state == "SUCCESS":
         passed.append(name)
-    elif _name_matches(name, _APPROVAL_GATE_TOKENS):
+        return name, "pass"
+    if _name_matches(name, _APPROVAL_GATE_TOKENS):
         approval_gates.append(name)
-    elif state in _STATUS_FAIL:
+        return name, None
+    if state in _STATUS_FAIL:
         failed.append(f"{name} ({state.lower()})")
-    else:
-        _record_pending(pending, automations, name, name)
+        return name, "fail"
+    _record_pending(pending, automations, name, name)
+    return name, "queued" if state == "EXPECTED" else "running"
 
 
-def _classify_check_run(item: dict[str, Any], buckets: tuple[list[str], ...]) -> None:
+def _classify_check_run(item: dict[str, Any], buckets: tuple[list[str], ...]) -> tuple[str, Optional[str]]:
+    """Bucket one check run; ``(name, check_details status)`` (``None`` for an owner-approval gate)."""
     passed, failed, pending, approval_gates, automations = buckets
     name = str(item.get("name") or item.get("context") or "unnamed")
     status = str(item.get("status") or "").upper()
     conclusion = str(item.get("conclusion") or "").upper()
     if conclusion in _CHECK_PASS:
         passed.append(name)
-    elif conclusion in _APPROVAL_GATE_CONCLUSIONS or _name_matches(name, _APPROVAL_GATE_TOKENS):
+        return name, "skipped" if conclusion == "SKIPPED" else "pass"
+    if conclusion in _APPROVAL_GATE_CONCLUSIONS or _name_matches(name, _APPROVAL_GATE_TOKENS):
         approval_gates.append(name)
-    elif conclusion in _CHECK_FAIL:
+        return name, None
+    if conclusion in _CHECK_FAIL:
         failed.append(f"{name} ({conclusion.lower()})")
-    elif not conclusion or status in _PENDING_STATUSES:
-        _record_pending(pending, automations, name, name)
-    else:
-        _record_pending(pending, automations, name, f"{name} ({conclusion.lower()})")
+        return name, "fail"
+    label = name if not conclusion or status in _PENDING_STATUSES else f"{name} ({conclusion.lower()})"
+    _record_pending(pending, automations, name, label)
+    return name, "running" if status == "IN_PROGRESS" else "queued"
+
+
+def _check_duration(item: dict[str, Any]) -> Optional[float]:
+    """``completedAt - startedAt`` in seconds of a finished check run, else ``None`` (missing or malformed times)."""
+    try:
+        started = datetime.fromisoformat(str(item["startedAt"]).replace("Z", "+00:00"))
+        completed = datetime.fromisoformat(str(item["completedAt"]).replace("Z", "+00:00"))
+        return duration_or_none((completed - started).total_seconds())
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
 
 
 def _classify_contexts(
-    contexts: list[Any],
+    contexts: list[Any], details: Optional[list[dict[str, Any]]] = None,
 ) -> tuple[list[str], list[str], list[str], list[str], list[str]]:
     """Split check contexts into ``(passed, failed, pending, approval_gates, pending_review_automations)``.
 
     Passing checks always land in ``passed``. Non-passing owner-approval checks (``ACTION_REQUIRED`` or an
     approval-token name) land only in ``approval_gates``. Pending review-automation checks stay in
-    ``pending`` and are also listed in ``pending_review_automations``.
+    ``pending`` and are also listed in ``pending_review_automations``. ``details`` (when given) receives one
+    ``{name, status: pass|fail|running|queued|skipped, optional, duration_s}`` row per CI check (approval gates
+    excluded).
     """
     passed: list[str] = []
     failed: list[str] = []
@@ -456,10 +485,10 @@ def _classify_contexts(
     for item in contexts:
         if not isinstance(item, dict):
             continue
-        if _is_status_context(item):
-            _classify_status_context(item, buckets)
-        else:
-            _classify_check_run(item, buckets)
+        classify = _classify_status_context if _is_status_context(item) else _classify_check_run
+        name, status = classify(item, buckets)
+        if details is not None and status is not None:
+            details.append({"name": name, "status": status, "optional": False, "duration_s": _check_duration(item)})
     return passed, failed, pending, approval_gates, automations
 
 
@@ -754,20 +783,39 @@ def inspect_pr_gate(
     card_id: Optional[str] = None,
     actor: str = "orchestrator",
     merge_pinned: bool = False,
+    source: Optional[str] = "change_gate",
 ) -> dict[str, Any]:
     """Inspect a numbered Change's (GitHub PR / GitLab MR) merge gate; with ``record_trail`` append one
     ``change_gate`` row to ``trail.db``.
 
     Internal callers (stack gate, merge, patch-id, restack) pass ``record_trail=False`` so each
-    user-facing call records exactly one row. See ``_inspect_pr_gate`` for the gate semantics.
+    user-facing call records exactly one row. Every result (healthy or failed) is also persisted best-effort as the
+    Change's Merge Gate snapshot tagged ``source`` (`capture_change_gate_snapshot`; ``None`` skips it). See
+    ``_inspect_pr_gate`` for the gate semantics.
     """
     gate = _inspect_pr_gate(
         repo_spec, pr_number, verified_head_sha=verified_head_sha, check_trunk_drift=check_trunk_drift,
         fetch=fetch, remote=remote, merge_pinned=merge_pinned,
     )
+    if source is not None:
+        capture_change_gate_snapshot(repo_spec, pr_number, gate, source=source)
     if record_trail:
         record_change_gate(repo_spec, pr_number, gate, workstream=workstream, card_id=card_id, actor=actor)
     return gate
+
+
+def capture_change_gate_snapshot(repo_spec: str, change_id: Any, gate: dict[str, Any], *,
+                                 source: str) -> Optional[dict[str, Any]]:
+    """Resolve ``repo_spec`` and persist ``gate`` best-effort as the Change's Merge Gate snapshot
+    (`forge.capture_gate_result`); never raises or alters ``gate``. Returns the persisted snapshot (``None``: not
+    persisted)."""
+    try:
+        entry = get_repo(repo_spec)
+        full_repo = str(entry["repo"]) if entry else normalize_repo(repo_spec)[0]
+    except (KeyError, ValueError) as exc:
+        logger.debug("factonio gate snapshot: capture skipped: %s", exc)
+        return None
+    return capture_gate_result(entry, full_repo, change_id, gate, source=source)
 
 
 def _paginate_threads(
@@ -1001,12 +1049,36 @@ def forge_gate_categories(state: ChangeState, trunk_drift: Optional[dict[str, An
     return categories
 
 
+_FORGE_DETAIL_STATUS = {"pass": "pass", "fail": "fail", "pending": "queued", "skipped": "skipped"}
+
+
+def _forge_check_detail(check: ChangeCheck) -> dict[str, Any]:
+    return {"name": check.name, "status": _FORGE_DETAIL_STATUS[check.status], "optional": check.optional,
+            "duration_s": check.duration_s}
+
+
 def inspect_forge_gate(
+    repo_spec: str, entry: dict[str, Any], change_id: Any, *, verified_head_sha: Optional[str],
+    check_trunk_drift: bool, fetch: bool, remote: str, merge_pinned: bool, source: Optional[str] = None,
+) -> dict[str, Any]:
+    """The Merge Gate of a GitLab merge request or a local branch Change through its `ports.ForgeAdapter`, in the
+    same result shape as the GitHub gate (local checks: trunk drift, patch continuity, `formal_spec` gate).
+
+    With a ``source``, a numbered (non-local) Change's result is also persisted best-effort as its Merge Gate
+    snapshot (`capture_change_gate_snapshot`); `inspect_pr_gate` captures GitLab results itself, so its internal
+    call passes none."""
+    gate = _inspect_forge_gate(repo_spec, entry, change_id, verified_head_sha=verified_head_sha,
+                               check_trunk_drift=check_trunk_drift, fetch=fetch, remote=remote,
+                               merge_pinned=merge_pinned)
+    if source is not None and isinstance(gate.get("pr_number"), int):
+        capture_change_gate_snapshot(repo_spec, gate["pr_number"], gate, source=source)
+    return gate
+
+
+def _inspect_forge_gate(
     repo_spec: str, entry: dict[str, Any], change_id: Any, *, verified_head_sha: Optional[str],
     check_trunk_drift: bool, fetch: bool, remote: str, merge_pinned: bool,
 ) -> dict[str, Any]:
-    """The Merge Gate of a GitLab merge request or a local branch Change through its `ports.ForgeAdapter`, in the
-    same result shape as the GitHub gate (local checks: trunk drift, patch continuity, `formal_spec` gate)."""
     forge, full_repo = repo_forge_id(entry), str(entry["repo"])
     try:
         state = inspect_forge_change(entry, change_id)
@@ -1037,6 +1109,7 @@ def inspect_forge_gate(
         "checks": {"passed": [c.name for c in state.checks if c.status in ("pass", "skipped")],
                    "failed": [c.name for c in state.checks if c.status == "fail"],
                    "pending": [c.name for c in state.checks if c.status == "pending"]},
+        "check_details": [_forge_check_detail(c) for c in state.checks], "threads_truncated": False,
         "checks_green": not categories["ci_failed"] and not categories["ci_pending"], "contexts_truncated": False,
         "ready_to_merge": not blockers, "blockers": blockers, "review_decision": _FORGE_REVIEW[state.approved],
         "unresolved_threads": [_forge_thread(t) for t in state.review_threads],
@@ -1100,7 +1173,8 @@ def _inspect_pr_gate(
     unresolved_threads = [
         _normalize_thread(n) for n in threads if isinstance(n, dict) and not n.get("isResolved")
     ]
-    passed, failed, pending, approval_gates, pending_automations = _classify_contexts(contexts)
+    check_details: list[dict[str, Any]] = []
+    passed, failed, pending, approval_gates, pending_automations = _classify_contexts(contexts, check_details)
     head_rollup_state = str((rollup or {}).get("state") or "").upper() or None
 
     state = data.get("state")
@@ -1184,12 +1258,14 @@ def _inspect_pr_gate(
         "mergeable": raw_mergeable,
         "merge_state_status": raw_merge_state,
         "checks": {"passed": passed, "failed": failed, "pending": pending},
+        "check_details": check_details,
         "checks_green": checks_green,
         "contexts_truncated": contexts_truncated,
         "ready_to_merge": not blockers,
         "blockers": blockers,
         "review_decision": review_decision,
         "unresolved_threads": unresolved_threads,
+        "threads_truncated": threads_truncated,
         "blocker_category": blocker_category,
         "head_rollup_state": head_rollup_state,
         "default_branch": default_branch,

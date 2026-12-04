@@ -12,6 +12,8 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
+import time
 import unittest
 from pathlib import Path
 from typing import Any, Optional
@@ -1604,6 +1606,277 @@ class TestMergeTrailAudit(unittest.TestCase):
             audit = self._audit()
             self.assertFalse(audit["clean"])
             self.assertEqual(audit["counts"]["gate_loosening"], 1, audit)
+
+
+def _timed(name: str, conclusion: Optional[str], status: str, started: Any, completed: Any) -> dict:
+    return {**_check(name, conclusion, status), "startedAt": started, "completedAt": completed}
+
+
+class TestGateCheckDetailsAndSnapshots(unittest.TestCase):
+    def test_github_check_details_map_every_state_and_exclude_approval_gates(self):
+        contexts = [
+            _timed("unit", "SUCCESS", "COMPLETED", "2026-12-01T10:00:00Z", "2026-12-01T10:01:30Z"),
+            _timed("neutral", "NEUTRAL", "COMPLETED", None, None),
+            _timed("docs", "SKIPPED", "COMPLETED", "2026-12-01T10:00:00Z", "2026-12-01T10:00:00Z"),
+            _timed("lint", "FAILURE", "COMPLETED", "2026-12-01T10:02:00Z", "2026-12-01T10:01:00Z"),
+            _timed("e2e", None, "IN_PROGRESS", "2026-12-01T10:00:00Z", None),
+            _check("deploy", None, "QUEUED"), _check("stale", "STALE"),
+            _check("owner", "ACTION_REQUIRED"), _check("Code Review Gate", None, "PENDING"),
+            _status("legacy/ci"), _status("coverage", "PENDING"), _status("expected", "EXPECTED"),
+            _status("bad", "ERROR"), _status("manual approval", "PENDING"),
+        ]
+        with isolated_hermes_home():
+            gate = _gate(_pr(context_pages=[_page(contexts)], rollup_state="FAILURE"))
+        self.assertEqual(gate["check_details"], [
+            {"name": "unit", "status": "pass", "optional": False, "duration_s": 90.0},
+            {"name": "neutral", "status": "pass", "optional": False, "duration_s": None},
+            {"name": "docs", "status": "skipped", "optional": False, "duration_s": 0.0},
+            {"name": "lint", "status": "fail", "optional": False, "duration_s": None},
+            {"name": "e2e", "status": "running", "optional": False, "duration_s": None},
+            {"name": "deploy", "status": "queued", "optional": False, "duration_s": None},
+            {"name": "stale", "status": "queued", "optional": False, "duration_s": None},
+            {"name": "legacy/ci", "status": "pass", "optional": False, "duration_s": None},
+            {"name": "coverage", "status": "running", "optional": False, "duration_s": None},
+            {"name": "expected", "status": "queued", "optional": False, "duration_s": None},
+            {"name": "bad", "status": "fail", "optional": False, "duration_s": None},
+        ])
+        # The legacy buckets are unchanged (skipped still counts as passed there).
+        self.assertEqual(gate["checks"], {"passed": ["unit", "neutral", "docs", "legacy/ci"],
+                                          "failed": ["lint (failure)", "bad (error)"],
+                                          "pending": ["e2e", "deploy", "stale (stale)", "coverage", "expected"]})
+        self.assertEqual(gate["approval_gates"], ["owner", "Code Review Gate", "manual approval"])
+        self.assertIs(gate["threads_truncated"], False)
+        self.assertIn("... on CheckRun { name status conclusion startedAt completedAt }", _PR_GATE_QUERY())
+
+    def test_every_remote_gate_persists_a_snapshot_with_its_source(self):
+        from factonio.repos import inspect_pr_gate
+        from factonio.trail import read_gate_snapshot
+
+        with isolated_hermes_home():
+            with mock.patch("factonio.repos._run_gh", FakeGh(_pr())):
+                inspect_pr_gate("acme/sample", 12, record_trail=False)
+            snap = read_gate_snapshot("acme-sample", 12)
+            self.assertEqual((snap["source"], snap["ok"], snap["head_sha"], snap["change_ref"], snap["url"]),
+                             ("change_gate", True, HEAD_SHA, "#12", "https://github.com/acme/sample/pull/12"))
+            self.assertEqual((snap["ci"]["checks_passed"], snap["reviews"]["approved"]), (1, True))
+            with mock.patch("factonio.repos._run_gh", return_value=_proc("", rc=1, stderr="HTTP 401: Bad credentials")):
+                failed = inspect_pr_gate("acme/sample", 12, record_trail=False, source="land_change")
+            self.assertFalse(failed["ok"])
+            err = read_gate_snapshot("acme-sample", 12)
+            self.assertEqual((err["source"], err["ok"], err["error_kind"], err["last_ok_at"], err["ci"]["checks"]),
+                             ("land_change", False, "auth", snap["checked_at"], []))
+            self.assertNotIn("Bad credentials", json.dumps(err))
+            with mock.patch("factonio.repos._run_gh", FakeGh(_pr(number=13))):
+                inspect_pr_gate("acme/sample", 13, record_trail=False, source=None)
+            self.assertIsNone(read_gate_snapshot("acme-sample", 13))
+
+    def test_capture_failure_never_alters_or_breaks_the_gate(self):
+        from factonio.repos import inspect_pr_gate
+
+        with isolated_hermes_home():
+            with mock.patch("factonio.repos._run_gh", FakeGh(_pr())):
+                baseline = inspect_pr_gate("acme/sample", 12, record_trail=False, source=None)
+            with mock.patch("factonio.repos._run_gh", FakeGh(_pr())), \
+                    mock.patch("factonio.trail.gate_snapshots.atomic_write_json", side_effect=OSError("ro")):
+                self.assertEqual(inspect_pr_gate("acme/sample", 12, record_trail=False), baseline)
+
+    def test_local_forge_and_local_only_repositories_never_write_snapshots(self):
+        from factonio.repos.forge import capture_gate_result
+        from factonio.trail.gate_snapshots import gate_snapshots_dir
+
+        with isolated_hermes_home():
+            capture_gate_result({"repo": "local/app", "slug": "local-app", "forge": "local"}, "local/app", 3,
+                                {"ok": True}, source="change_gate")
+            capture_gate_result(None, "acme/sample", 3, {"ok": False, "local_only": True}, source="change_gate")
+            capture_gate_result({"repo": "acme/sample", "slug": "acme-sample", "local_only": True}, "acme/sample", 3,
+                                {"ok": True}, source="change_gate")
+            self.assertFalse(gate_snapshots_dir().exists())
+
+    def test_gitlab_forge_gate_emits_details_and_captures_only_with_a_source(self):
+        from factonio.adapters.forges.gitlab import GitLabForgeAdapter
+        from factonio.ports import ChangeCheck, ChangeState
+        from factonio.repos import add_repo, get_repo
+        from factonio.repos.pr_gate import inspect_forge_gate
+        from factonio.trail import read_gate_snapshot
+
+        checks = (ChangeCheck("unit", "pass", optional=False, duration_s=3.5), ChangeCheck("flaky", "skipped",
+                                                                                         optional=True),
+                  ChangeCheck("e2e", "pending"), ChangeCheck("lint", "fail", url="https://x/-/jobs/1"))
+        live = ChangeState(forge="gitlab", change_id=3, state="open", head_sha="a" * 40, head_branch="f",
+                           base_branch="main", mergeable=None, approved=None, checks=checks)
+        with isolated_hermes_home() as home:
+            (home / "gl" / ".git").mkdir(parents=True)
+            add_repo("https://gitlab.com/grp/app", local_path=str(home / "gl"), clone=False, inspect_remote=False)
+            kw: dict[str, Any] = {"verified_head_sha": None, "check_trunk_drift": False, "fetch": False,
+                                  "remote": "origin", "merge_pinned": False}
+            with mock.patch.object(GitLabForgeAdapter, "inspect_change", return_value=live):
+                gate = inspect_forge_gate("grp-app", get_repo("grp-app"), 3, **kw)
+                self.assertIsNone(read_gate_snapshot("grp-app", 3))
+                inspect_forge_gate("grp-app", get_repo("grp-app"), 3, source="land_change", **kw)
+            self.assertEqual(gate["check_details"], [
+                {"name": "unit", "status": "pass", "optional": False, "duration_s": 3.5},
+                {"name": "flaky", "status": "skipped", "optional": True, "duration_s": None},
+                {"name": "e2e", "status": "queued", "optional": False, "duration_s": None},
+                {"name": "lint", "status": "fail", "optional": False, "duration_s": None},
+            ])
+            snap = read_gate_snapshot("grp-app", 3)
+            self.assertEqual((snap["forge_label"], snap["change_ref"], snap["url"], snap["source"]),
+                             ("GitLab", "!3", "https://gitlab.com/grp/app/-/merge_requests/3", "land_change"))
+            self.assertEqual((snap["reviews"]["approved"], snap["branch"]["mergeable"], snap["ci"]["checks_skipped"]),
+                             (None, None, 1))
+            self.assertNotIn("jobs/1", json.dumps(snap))
+
+    def test_mechanical_verify_pr_metadata_captures_as_mechanical_verify(self):
+        from factonio.orchestrator.mechanical_verify import safe_pr_gate
+
+        with mock.patch("factonio.repos.inspect_pr_gate", return_value={"ok": True}) as gate:
+            self.assertEqual(safe_pr_gate(None, "acme/sample", 7), {"ok": True})
+        gate.assert_called_once_with("acme/sample", 7, fetch=True, record_trail=False, source="mechanical_verify")
+        injected = mock.Mock(return_value={"ok": True})
+        safe_pr_gate(injected, "acme/sample", 7)
+        injected.assert_called_once_with("acme/sample", 7, fetch=True, record_trail=False)
+
+
+def _PR_GATE_QUERY() -> str:
+    from factonio.repos import _PR_GATE_QUERY as query
+
+    return query
+
+
+class TestGateRefresh(unittest.TestCase):
+    def setUp(self):
+        from factonio.repos import gate_refresh
+
+        self.mod = gate_refresh
+        self.assertEqual((gate_refresh.MAX_WORKERS, gate_refresh.BATCH_LIMIT, gate_refresh.REFRESH_TIMEOUT_S),
+                         (2, 4, 30.0))
+
+    def _fake_gate(self, release: threading.Event, calls: list) -> Any:
+        def inspect(repo_slug: str, change_id: int, **kw: Any) -> dict:
+            calls.append((repo_slug, change_id, kw))
+            release.wait(5)
+            return {"ok": True, "repo": "acme/sample", "state": "OPEN", "head_sha": HEAD_SHA, "check_details": []}
+        return inspect
+
+    def test_concurrent_refreshes_of_one_change_share_a_single_query(self):
+        from tests._mechanical_verify import _register
+
+        with isolated_hermes_home() as home:
+            _register(home)
+            release, calls, results = threading.Event(), [], []
+            with mock.patch("factonio.repos.inspect_pr_gate", self._fake_gate(release, calls)):
+                threads = [threading.Thread(target=lambda: results.append(self.mod.refresh_change_gate("acme-sample", 7)))
+                           for _ in range(3)]
+                for t in threads:
+                    t.start()
+                time.sleep(0.2)
+                release.set()
+                for t in threads:
+                    t.join(5)
+            self.assertEqual(len(calls), 1)
+            # The refresh persists the snapshot itself (tagged with its source), never inside the query.
+            self.assertEqual(calls[0][2], {"check_trunk_drift": False, "fetch": False, "record_trail": False,
+                                           "source": None})
+            self.assertEqual([(ok, snap["source"], err) for ok, snap, err in results],
+                             [(True, "manual_refresh", None)] * 3)
+            self.assertEqual(self.mod._INFLIGHT, {})
+            self.assertEqual(self.mod.REFRESH_SLOTS.live, 0)
+
+    def test_busy_slots_timeouts_and_failures_fail_closed_without_raw_errors(self):
+        with isolated_hermes_home():
+            held = [self.mod.REFRESH_SLOTS.try_acquire() for _ in range(2)]
+            try:
+                self.assertEqual(self.mod.refresh_change_gate("acme-sample", 7)[::2],
+                                 (False, "Merge Gate refresh is busy; try again shortly"))
+            finally:
+                for _ in held:
+                    self.mod.REFRESH_SLOTS.release()
+            release = threading.Event()
+            with mock.patch("factonio.repos.inspect_pr_gate", self._fake_gate(release, [])):
+                self.assertEqual(self.mod.refresh_change_gate("acme-sample", 8, timeout_s=0.1),
+                                 (False, None, "Merge Gate refresh timed out"))
+                release.set()
+                for _ in range(50):
+                    if not self.mod._INFLIGHT:
+                        break
+                    time.sleep(0.05)
+            failing = {"ok": False, "repo": "acme/sample", "error": "dial tcp /home/me/.hermes: no such host"}
+            with mock.patch("factonio.repos.inspect_pr_gate", return_value=failing):
+                self.assertEqual(self.mod.refresh_change_gate("acme-sample", 9),
+                                 (False, None, "Merge Gate refresh failed (unreachable)"))
+            with mock.patch("factonio.repos.inspect_pr_gate", side_effect=RuntimeError("/home/me boom")):
+                self.assertEqual(self.mod.refresh_change_gate("acme-sample", 9),
+                                 (False, None, "Merge Gate refresh failed (query_error)"))
+            self.assertEqual(self.mod.REFRESH_SLOTS.live, 0)
+
+    def test_raising_or_malformed_queries_persist_a_fail_closed_error_snapshot(self):
+        from factonio.trail import capture_gate_snapshot, read_gate_snapshot
+        from tests._mechanical_verify import _register
+
+        with isolated_hermes_home() as home:
+            _register(home)
+            green = {"ok": True, "repo": "acme/sample", "state": "OPEN", "head_sha": HEAD_SHA, "ready_to_merge": True,
+                     "mergeable": "MERGEABLE", "unresolved_threads": [],
+                     "check_details": [{"name": "unit", "status": "pass", "optional": False}]}
+            healthy = capture_gate_snapshot(green, repo_slug="acme-sample", forge="github", change_id=7,
+                                            entry_has_required_checks=True)
+            self.assertIs(healthy["ready_to_merge"], True)
+            for label, patch in (("raises", {"side_effect": RuntimeError("/home/me boom")}),
+                                 ("malformed", {"return_value": ["not", "a", "gate"]})):
+                with self.subTest(label), mock.patch("factonio.repos.inspect_pr_gate", **patch):
+                    ok, snap, err = self.mod.refresh_change_gate("acme-sample", 7)
+                    stored = read_gate_snapshot("acme-sample", 7)
+                    self.assertEqual((ok, err), (False, "Merge Gate refresh failed (query_error)"))
+                    for view in (snap, stored):
+                        self.assertEqual((view["ok"], view["error_kind"], view["ready_to_merge"], view["ci"]["checks"],
+                                          view["ci"]["checks_passed"], view["last_ok_at"], view["source"]),
+                                         (False, "query_error", False, [], 0, healthy["checked_at"], "manual_refresh"))
+            self.assertEqual((self.mod._INFLIGHT, self.mod.REFRESH_SLOTS.live), ({}, 0))
+
+    def test_kick_refreshes_only_due_open_remote_targets_in_one_bounded_batch(self):
+        from datetime import datetime, timedelta, timezone
+
+        from factonio.trail import capture_gate_snapshot
+
+        now = datetime.now(timezone.utc)
+        with isolated_hermes_home():
+            fresh = {"ok": True, "repo": "acme/sample", "state": "OPEN", "head_sha": HEAD_SHA, "head_rollup_state":
+                     "SUCCESS", "check_details": [{"name": "a", "status": "pass", "optional": False}]}
+            capture_gate_snapshot(fresh, repo_slug="acme-sample", forge="github", change_id=1,
+                                  now=now - timedelta(seconds=30))
+            capture_gate_snapshot({**fresh, "state": "MERGED"}, repo_slug="acme-sample", forge="github", change_id=2,
+                                  now=now - timedelta(hours=1))
+            capture_gate_snapshot(fresh, repo_slug="acme-sample", forge="github", change_id=3,
+                                  now=now - timedelta(seconds=180))
+            base = {"forge": "github", "repo_slug": "acme-sample"}
+            targets = [
+                {**base, "change_id": 1}, {**base, "change_id": 1, "head_sha": "c" * 40},  # terminal, but the head moved
+                {**base, "change_id": 2}, {**base, "change_id": 4, "merged": True}, {**base, "change_id": 5,
+                                                                                       "state": "closed"},
+                {**base, "forge": "local", "change_id": 6}, {**base, "change_id": 3}, {**base, "change_id": 7},
+                {**base, "change_id": 8}, {**base, "change_id": 9}, {**base, "change_id": 10}, "junk",
+                {**base, "change_id": True},
+            ]
+            seen: list = []
+            with mock.patch.object(self.mod, "refresh_change_gate", side_effect=lambda *a, **k: seen.append((a, k))):
+                self.assertIsNone(self.mod.kick_gate_refresh_if_due([targets[0], targets[2], targets[5]], now=now))
+                worker = self.mod.kick_gate_refresh_if_due(targets, now=now)
+                self.assertIsNotNone(worker)
+                worker.join(5)
+            self.assertEqual(seen, [((("acme-sample", n), {"source": "background_refresh"})) for n in (1, 3, 7, 8)])
+
+    def test_kick_never_starts_a_second_worker_or_raises(self):
+        release = threading.Event()
+        blocker = threading.Thread(target=release.wait, args=(5,), daemon=True)
+        blocker.start()
+        target = {"forge": "github", "repo_slug": "acme-sample", "change_id": 1}
+        try:
+            with isolated_hermes_home(), mock.patch.dict(self.mod._WORKER, {"thread": blocker}):
+                self.assertIsNone(self.mod.kick_gate_refresh_if_due([target]))
+            with mock.patch.object(self.mod, "read_gate_snapshot", side_effect=OSError("boom")):
+                self.assertIsNone(self.mod.kick_gate_refresh_if_due([target]))
+        finally:
+            release.set()
 
 
 if __name__ == "__main__":

@@ -49,9 +49,14 @@ class RepoIdentity:
 
 @dataclass(frozen=True)
 class ChangeCheck:
+    """One CI check; ``optional`` checks never block (e.g. GitLab ``allow_failure``); adapters set ``duration_s`` only
+    to a finite non-negative wall time (`vocabulary.duration_or_none`)."""
+
     name: str
     status: str
     url: Optional[str] = None
+    optional: bool = False
+    duration_s: Optional[float] = None
 
     def __post_init__(self) -> None:
         _require_member(self.status, CHECK_STATUSES, "check status")

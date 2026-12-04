@@ -69,6 +69,23 @@ INACTIVE_CARD_STATUSES: tuple[str, ...] = ("done", "archived", "cancelled")
 CLOSE_CHANGE_REASONS: tuple[str, ...] = ("superseded", "abandoned")
 # Built-in Forge Adapter ids (`ports.ForgeAdapter.id`); `github` is the legacy default for entries without `forge`.
 FORGE_IDS: tuple[str, ...] = ("github", "gitlab", "local")
+# Display names and Change-ref prefixes of the numbered forges (the local forge has neither).
+FORGE_DISPLAY_NAMES: Mapping[str, str] = MappingProxyType({"github": "GitHub", "gitlab": "GitLab"})
+_CHANGE_REF_PREFIXES: Mapping[str, str] = MappingProxyType({"github": "#", "gitlab": "!"})
+
+
+def forge_display_name(forge: Any) -> Optional[str]:
+    """``GitHub`` / ``GitLab`` for a numbered forge id, else ``None``."""
+    return FORGE_DISPLAY_NAMES.get(forge) if isinstance(forge, str) else None
+
+
+def format_change_ref(forge: Any, change_id: Any) -> Optional[str]:
+    """``#N`` (GitHub PR) / ``!N`` (GitLab MR) for a positive integer ``change_id``, else ``None`` (fail closed)."""
+    prefix = _CHANGE_REF_PREFIXES.get(forge) if isinstance(forge, str) else None
+    if prefix is None or type(change_id) is not int or change_id < 1:
+        return None
+    return f"{prefix}{change_id}"
+
 
 VERIFY_PHASES: frozenset[str] = frozenset({"verify-code", "verify-behavior"})
 

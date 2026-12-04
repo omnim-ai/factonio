@@ -380,11 +380,30 @@ def live_checks_dir() -> Path:
     return get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / LIVE_CHECKS_DIRNAME
 
 
-def _real_dir(path: Path) -> bool:
+def real_dir(path: Path) -> bool:
+    """``True`` only for a real directory (never a symlink to one)."""
     try:
         return stat.S_ISDIR(os.lstat(path).st_mode)
     except OSError:
         return False
+
+
+def atomic_write_json(directory: Path, name: str, payload: Any, *, prefix: str) -> Path:
+    """Atomically replace ``directory/name`` with ``payload`` as sorted JSON (temp file + `os.replace`; the temp file
+    is removed on failure); ``OSError`` when ``directory`` is not a real directory or the write fails."""
+    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if not real_dir(directory):
+        raise OSError(f"{directory.name} is not a real directory")
+    fd, tmp = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, sort_keys=True, allow_nan=False)
+        target = directory / name
+        os.replace(tmp, target)
+    except BaseException:
+        Path(tmp).unlink(missing_ok=True)
+        raise
+    return target
 
 
 def write_live_check_progress(snapshot: Mapping[str, Any]) -> Path:
@@ -393,24 +412,12 @@ def write_live_check_progress(snapshot: Mapping[str, Any]) -> Path:
     clean = normalize_live_snapshot(snapshot)
     if clean is None:
         raise ValueError("live Mechanical Verification snapshot is malformed or barrier-tainted")
-    directory = live_checks_dir()
-    directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    if not _real_dir(directory):
-        raise OSError(f"{LIVE_CHECKS_DIRNAME} is not a real directory")
-    fd, tmp = tempfile.mkstemp(prefix=".live-", suffix=".tmp", dir=directory)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as fh:
-            json.dump(clean, fh, sort_keys=True, allow_nan=False)
-        target = directory / f"{snapshot_key(clean)}.json"
-        os.replace(tmp, target)
-    except BaseException:
-        Path(tmp).unlink(missing_ok=True)
-        raise
-    return target
+    return atomic_write_json(live_checks_dir(), f"{snapshot_key(clean)}.json", clean, prefix=".live-")
 
 
-def _load_snapshot_file(path: Path) -> Optional[dict[str, Any]]:
-    """One snapshot file, read without following symlinks; ``None`` on any irregularity.
+def read_regular_json(path: Path) -> Any:
+    """One JSON file read without following symlinks; ``None`` on any irregularity (missing, symlink, special file,
+    oversized, undecodable or non-finite JSON).
 
     ``O_NONBLOCK`` keeps a FIFO (or other special file) planted under a snapshot name from blocking the open before
     the ``S_ISREG`` check rejects it."""
@@ -428,10 +435,14 @@ def _load_snapshot_file(path: Path) -> Optional[dict[str, Any]]:
     if len(data) > _MAX_SNAPSHOT_BYTES:
         return None
     try:
-        raw = json.loads(data.decode("utf-8"), parse_constant=_reject_constant)
+        return json.loads(data.decode("utf-8"), parse_constant=_reject_constant)
     except (UnicodeDecodeError, ValueError, RecursionError):
         return None
-    clean = normalize_live_snapshot(raw)
+
+
+def _load_snapshot_file(path: Path) -> Optional[dict[str, Any]]:
+    """One snapshot file (`read_regular_json`) that normalizes and is named by its own canonical key, else ``None``."""
+    clean = normalize_live_snapshot(read_regular_json(path))
     return clean if clean is not None and f"{snapshot_key(clean)}.json" == path.name else None
 
 
@@ -457,7 +468,7 @@ def clear_live_check_progress(snapshot: Mapping[str, Any]) -> bool:
     if clean is None:
         return False
     path = live_checks_dir() / f"{snapshot_key(clean)}.json"
-    current = _load_snapshot_file(path) if _real_dir(path.parent) else None
+    current = _load_snapshot_file(path) if real_dir(path.parent) else None
     if current is None or (current["writer_pid"], current["started_at"]) != (clean["writer_pid"], clean["started_at"]):
         return False
     try:
@@ -477,7 +488,7 @@ def read_live_check_progress(workstreams: Iterable[Any], *, now: Optional[dateti
     wanted = [str(t) for t in workstreams if isinstance(t, str) and t.strip() and not contains_holdout_reference(t)]
     out: dict[str, list[dict[str, Any]]] = {t: [] for t in wanted}
     directory = live_checks_dir()
-    if not wanted or not _real_dir(directory):
+    if not wanted or not real_dir(directory):
         return out
     moment = now or datetime.now(timezone.utc)
     try:

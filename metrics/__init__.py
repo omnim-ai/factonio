@@ -7,7 +7,7 @@ single home of every patchable seam: the submodules look ``record_metric_snapsho
 ``default_kanban_db_path``, ``query_decisions``, ``query_decisions_by_name``, ``summarize_trail``, ``summarize_metric_snapshots``,
 ``best_effort``, ``list_repos``, ``resolve_default_max_retries``, ``get_root_hermes_home_path``,
 ``list_arena_summaries``, ``workstream_modes_from_trail``, ``workstream_repos_from_trail``, ``mechanical_verify_from_trail``,
-``merged_prs_from_trail``, ``governing_decisions_from_trail``, ``read_summary_details``, ``_open_ro``, ``_table_columns`` and ``logger`` up here at call time, so
+``merged_prs_from_trail``, ``governing_decisions_from_trail``, ``read_gate_snapshots_for_targets``, ``read_summary_details``, ``_open_ro``, ``_table_columns`` and ``logger`` up here at call time, so
 ``mock.patch("factonio.metrics.<name>")`` reaches every caller.
 """
 
@@ -48,6 +48,7 @@ from ..trail import (
     merged_prs_from_trail,
     query_decisions,
     query_decisions_by_name,
+    read_gate_snapshots_for_targets,
     read_live_check_progress,
     record_metric_snapshot,
     summarize_metric_snapshots,
@@ -78,7 +79,7 @@ from ..verification import (  # public re-exports: verification projections move
 )
 from ..vocabulary import INCONCLUSIVE_VERDICTS, REJECT_VERDICTS, VERIFY_PHASES
 
-from .cards import session_workstreams, status_counts, thread_cards
+from .cards import change_gate_targets, session_workstreams, status_counts, thread_cards
 from .kpi import (
     RANGE_SECONDS,
     capture_metrics_snapshot,
@@ -121,6 +122,7 @@ __all__ = [
     "card_expected_head",
     "card_targets",
     "card_verdict",
+    "change_gate_targets",
     "chunked_in_query",
     "classify_phase",
     "compute_metrics",
@@ -147,6 +149,7 @@ __all__ = [
     "parse_workstream_mode",
     "query_decisions",
     "query_decisions_by_name",
+    "read_gate_snapshots_for_targets",
     "read_live_check_progress",
     "record_metric_snapshot",
     "resolve_default_max_retries",

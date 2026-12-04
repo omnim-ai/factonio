@@ -638,6 +638,7 @@
       "GET /workstreams/{workstream}/report",
       "PATCH /repos/{slug}",
       "POST /arenas/evaluate",
+      "POST /changes/{slug}/{change_id}/refresh-gate",
       "POST /land-change",
       "POST /panels/evaluate",
       "POST /publish-change",
