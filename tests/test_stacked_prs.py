@@ -247,7 +247,8 @@ class TestSeedAndStackedSpawn(unittest.TestCase):
             assert plain_task and stacked_task and plain_task.body and stacked_task.body
             self.assertNotIn("Target base branch", plain_task.body)
             self.assertNotIn("Stacked Change", plain_task.body)
-            self.assertIn("## Unit\nDo A\n\n## Information Barrier", plain_task.body)
+            self.assertIn("## Unit\nDo A\n\n## Change Publication (forge: `github`)", plain_task.body)
+            self.assertIn("gh pr create --repo acme/sample --base main --head", plain_task.body)
             self.assertEqual(stacked_task.branch_name, branch)
             self.assertIn("- Target base branch: `feat/parent`", stacked_task.body)
             self.assertIn("- Stack parent Change: `acme/sample#5`", stacked_task.body)
