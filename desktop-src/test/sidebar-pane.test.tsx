@@ -132,8 +132,8 @@ function unitsOf(node: unknown) {
 function frameOf(section: HostNode) {
   const f = find(section, byCls('fc-sb-frame'))
   if (f === null) return null
-  const steps = findAll(f.node, byCls('fc-sb-step')).map(s => `${normText(s.node)}:${String(prop(s.node, 'data-tone'))}`)
-  return { open: prop(f.node, 'data-open'), attn: prop(f.node, 'data-attn') ?? null, steps }
+  const rows = findAll(f.node, byCls('fc-sb-lg-item')).map(r => `${normText(get(r.node, byCls('fc-sb-lg-name')))}:${String(prop(get(r.node, byAttr('data-action', 'toggle-card')), 'data-tone'))}`)
+  return { attn: prop(f.node, 'data-attn') ?? null, rows }
 }
 
 function sectionsOf(tree: unknown) {
@@ -650,9 +650,9 @@ describe('workstreams and delivery units', () => {
       'improve-factonio-sidebar workstream, attention', 'enrich-cards-metadata workstream, active', 'statusbar-pill-counts workstream, completed',
     ])
     const [s0, s1] = [must(secs[0]), must(secs[1])]
-    // Shared framing strip: folded when done, Define plus Design (never a skipped Design).
-    expect(s0.frame).toEqual({ open: 'false', attn: null, steps: ['Define:ok', 'Design:ok'] })
-    expect(s1.frame).toEqual({ open: 'false', attn: null, steps: ['Define:ok'] })
+    // Shared framing ledger: flat inline rows above the units, Define plus Design (never a skipped Design).
+    expect(s0.frame).toEqual({ attn: null, rows: ['Define:ok', 'Design:ok'] })
+    expect(s1.frame).toEqual({ attn: null, rows: ['Define:ok'] })
     expect(secs.map(s => [s.expanded, s.row2, s.count])).toEqual([['true', false, null], ['true', false, null], ['false', true, '1/1 unit']])
     const u44 = must(s0.units[0])
     expect([u44.key, u44.state, u44.open]).toEqual([U44, 'needs_input', 'true'])
@@ -669,7 +669,8 @@ describe('workstreams and delivery units', () => {
     // A running unit stays calm: no detail strip until a stage is clicked.
     expect([u42.stage, u42.cards]).toEqual([null, []])
     expect(s0.text).not.toContain('/6 done')
-    expect([s0.cards, s1.cards]).toEqual([['t_4ab36a14'], []])
+    // Inline framing ledger rows (Define, Design) lead each section's cards.
+    expect([s0.cards, s1.cards]).toEqual([['t_4ab36a09', 't_4ab36a0b', 't_4ab36a14'], ['t_7d21c0e5']])
   })
 
   test('a completed workstream is collapsed by default and expands to a folded merged unit', () => {
@@ -679,10 +680,10 @@ describe('workstreams and delivery units', () => {
     fire(find(section(tree, PILL), byAttr('data-action', 'toggle-ws')))
     const exp = sectionOf(m.render(), PILL)
     expect(exp.expanded).toBe('true')
-    expect(exp.frame).toEqual({ open: 'false', attn: null, steps: ['Define:ok', 'Design:ok'] })
+    expect(exp.frame).toEqual({ attn: null, rows: ['Define:ok', 'Design:ok'] })
     // A cleanly completed unit folds to one line: Git icon, ref, title and its green badge.
     expect(exp.units).toEqual([{ key: 'pr:tozes/factonio#39', state: 'done', open: 'false', head: 'Running/blocked counts in the status bar #39 Passed', git: ['pr', 'ok'], flow: null, stage: null, hist: null, cards: [] }])
-    expect(exp.cards).toEqual([])
+    expect(exp.cards).toEqual(['t_39c1aa01', 't_39c1aa02'])
   })
 
   test('spine stages open one contextual detail strip; reselecting or Close dismisses it', () => {
@@ -709,7 +710,7 @@ describe('workstreams and delivery units', () => {
     const after = sectionOf(tree, SIDEBAR)
     expect(after.units[0]?.stage).toBe('history')
     expect(after.units[0]?.hist).toEqual({ expanded: 'true', text: 'Round history · 1 retry' })
-    expect(after.cards).toEqual(['t_4ab36a0d', 't_4ab36a10', 't_4ab36a11'])
+    expect(after.cards).toEqual(['t_4ab36a09', 't_4ab36a0b', 't_4ab36a0d', 't_4ab36a10', 't_4ab36a11'])
     const groups = findAll(section(tree, SIDEBAR), byCls('fc-sb-rgroup')).map(g => ({
       round: normText(get(g.node, n => n.type === 'h4')),
       rows: findAll(g.node, byCls('fc-sb-hrow')).map(r => ({
@@ -1145,7 +1146,7 @@ describe('forge-neutral Change chips', () => {
   test('a loose non-framing shared card keeps its title and Change link through every disclosure, never a ledger row', () => {
     const m = mountCards(cardsOk([CHANGES[0]!]))
     let tree = m.render()
-    for (const action of ['toggle-ws', 'toggle-frame', 'toggle-card']) {
+    for (const action of ['toggle-ws', 'toggle-card']) {
       for (const hit of findAll(tree, byAttr('data-action', action))) if (prop(hit.node, 'aria-expanded') !== 'true') fire(hit)
       tree = m.render()
     }

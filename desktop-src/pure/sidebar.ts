@@ -13,7 +13,7 @@ import { MAX_DETAIL_CHARS, MAX_NAME_CHARS, servedLine, workstreamDisplayName } f
 import type { AttentionSubtitle } from './summaries'
 import { resolveCardModel, resolveLaneModel } from './vendor'
 import type { LaneModelDisplay } from './vendor'
-import { isUnresolvedBlock, isUnresolvedInconclusive, isUnresolvedReject, scopedBucket, statusBucket } from './workstreams'
+import { isUnresolvedBlock, isUnresolvedInconclusive, isUnresolvedReject, scopedBucket } from './workstreams'
 import type { WorkstreamsMeta, TrailByWorkstream } from './workstreams'
 
 /** Semantic tone of one spine stage: green pass, red reject, amber human action, blue running. */
@@ -164,7 +164,8 @@ const STEP_TONE: Readonly<Record<string, StageTone>> = { done: 'ok', running: 'r
 
 const stepTone = (state: unknown): StageTone => own(STEP_TONE, state) ?? 'wait'
 
-function reportItem(define: unknown, reportExists: unknown): FramingStripItem {
+/** An investigation's `Report ready` / `Report pending` step: ready reads green, pending follows Define. */
+export function reportItem(define: unknown, reportExists: unknown): FramingStripItem {
   const ready = reportExists === true
   return { key: 'report', label: ready ? 'Report ready' : 'Report pending', tone: ready ? 'ok' : stepTone(define) }
 }
@@ -403,16 +404,9 @@ function spineUnit(u: Unit): Unit {
   return { ...u, tone: human ? 'warn' : u.tone, badge: human ? 'Ready to publish' : u.badge, flow: { ...u.flow, gate } }
 }
 
-// The framing strip folds once its shared cards are done, units or not; it stays open while a
-// shared card is in flight or Design awaits approval.
-function framingStripOpen(part: WorkstreamUnits, wsCards: Card[]): boolean {
-  if (part.units.length) return part.framing.defaultOpen
-  return part.framing.design === 'awaiting' || part.sharedCards.some(c => statusBucket(c, wsCards) !== 'done')
-}
-
 /** The Signal Spine view of a workstream partition (`partitionWorkstreamUnits`). */
-export function spinePartition(part: WorkstreamUnits, wsCards: Card[]): WorkstreamUnits {
-  return { ...part, framing: { ...part.framing, defaultOpen: framingStripOpen(part, wsCards) }, units: part.units.map(spineUnit) }
+export function spinePartition(part: WorkstreamUnits): WorkstreamUnits {
+  return { ...part, units: part.units.map(spineUnit) }
 }
 
 // The panel footer goes flat (no vendor chips, no nested strip) only when every lane card already

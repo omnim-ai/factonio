@@ -1485,10 +1485,7 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 .fc-sb-git { flex: none; width: 13px; height: 13px; color: var(--fc-tone, var(--ui-text-tertiary)); }
 
 /* shared framing: Option A Unified Inline Ledger (flat hairline rows; the Arena merged into one ledger card) */
-.fc-sb-frame, .fc-sb-frame-body { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
-.fc-sb-frame-fold { width: 100%; display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 24px; padding: 3px 6px; border: 0; border-radius: 5px; background: transparent; color: var(--ui-text-secondary) !important; font-size: 11px; text-align: left; cursor: pointer; }
-.fc-sb-frame-fold:hover { background: var(--ui-row-hover-background); color: var(--ui-text-primary) !important; }
-.fc-sb-frame-steps { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; }
+.fc-sb-frame { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
 .fc-sb-step { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
 .fc-sb-sdot, .fc-sb-detail-dot { flex: none; width: 6.5px; height: 6.5px; border-radius: 999px; background: var(--fc-tone, var(--ui-text-tertiary)); }
 [data-tone="run"] > .fc-sb-sdot { animation: fc-sb-breath 1.9s ease-in-out infinite; }
@@ -7841,8 +7838,7 @@ function framingSteps(shared, wsCards, trailRows, hasUnits) {
   const define = sharedStep(shared.filter((c) => c.phase === "define"), wsCards);
   if (!designCards.length)
     design = hasUnits && define ? "skipped" : null;
-  const busy = shared.some((c) => statusBucket(c, wsCards) !== "done");
-  return { define, design, defaultOpen: !hasUnits || busy || design === "awaiting" };
+  return { define, design };
 }
 var defineTone = (define) => define === "done" ? "done" : define === "attention" ? "attention" : undefined;
 function framingSummary(framing) {
@@ -11405,13 +11401,8 @@ function spineUnit(u) {
   const human = u.state === "human";
   return { ...u, tone: human ? "warn" : u.tone, badge: human ? "Ready to publish" : u.badge, flow: { ...u.flow, gate } };
 }
-function framingStripOpen(part, wsCards) {
-  if (part.units.length)
-    return part.framing.defaultOpen;
-  return part.framing.design === "awaiting" || part.sharedCards.some((c) => statusBucket(c, wsCards) !== "done");
-}
-function spinePartition(part, wsCards) {
-  return { ...part, framing: { ...part.framing, defaultOpen: framingStripOpen(part, wsCards) }, units: part.units.map(spineUnit) };
+function spinePartition(part) {
+  return { ...part, units: part.units.map(spineUnit) };
 }
 function shouldInlinePanelFooter(panel, renderedCards) {
   if (!panel || !panel.lanes.length || panel.reason || panel.missingLaneIds?.length)
@@ -11711,23 +11702,19 @@ function splitSharedCards(shared, arena) {
   const isFraming = (c) => phaseRank(c) < 2 || ids.includes(c.id);
   return { framing: shared.filter(isFraming), other: shared.filter((c) => !isFraming(c)) };
 }
-function buildFramingView(part, mode, arena, wsCards, designCard, open = true) {
+function buildFramingView(part, mode, arena, wsCards, designCard) {
   const ids = arenaIds(arena);
   const { framing } = splitSharedCards(part.sharedCards, arena);
   const stage = framing.filter((c) => !ids.includes(c.id)).sort((a, b) => phaseRank(a) - phaseRank(b) || (a.created_at || 0) - (b.created_at || 0));
   const rows = stage.map((c) => stageRow(c, wsCards, mode, designCard));
   const ledger = arena ? arenaLedger(arena, wsCards) : null;
-  const { items, attn } = framingStrip(part.framing, mode);
-  const foldable = part.units.length > 0;
+  const { attn } = framingStrip(part.framing, mode);
   const bad = rows.some((r) => r.tone === "bad");
   return {
     rows,
     arena: ledger,
     callouts: framingCallouts(framing, wsCards, arena),
-    report: mode.mode === "investigate" ? { ready: mode.reportExists } : null,
-    steps: items,
-    foldable,
-    folded: foldable && !open,
+    report: mode.mode === "investigate" ? { ready: mode.reportExists, tone: reportItem(part.framing.define, mode.reportExists).tone } : null,
     tone: bad ? "bad" : attn || rows.some((r) => r.tone === "warn") ? "warn" : null
   };
 }
@@ -15497,46 +15484,6 @@ function ArenaLedger({ view, arena, ui }) {
 
 // desktop-src/views/sidebar/InitiativeFramingStrip.tsx
 import { jsx as jsx44, jsxs as jsxs41 } from "react/jsx-runtime";
-function foldSteps(view, shared) {
-  if (!view.steps.length)
-    return [/* @__PURE__ */ jsx44("span", {
-      className: "fc-sb-step",
-      "data-tone": "wait",
-      children: plural(shared, "shared card", "shared cards")
-    }, "n")];
-  return view.steps.map((i) => /* @__PURE__ */ jsxs41("span", {
-    className: "fc-sb-step",
-    "data-step": i.key,
-    "data-tone": i.tone,
-    children: [
-      /* @__PURE__ */ jsx44("span", {
-        className: "fc-sb-sdot",
-        "aria-hidden": "true"
-      }),
-      i.label
-    ]
-  }, i.key));
-}
-function foldToggle(view, shared, open, bodyId, onToggle) {
-  return /* @__PURE__ */ jsxs41("button", {
-    type: "button",
-    className: "fc-sb-frame-fold",
-    "data-action": "toggle-frame",
-    "aria-expanded": open ? "true" : "false",
-    "aria-controls": open ? bodyId : undefined,
-    onClick: onToggle,
-    children: [
-      /* @__PURE__ */ jsx44("span", {
-        className: "fc-sb-frame-steps",
-        children: foldSteps(view, shared)
-      }, "s"),
-      /* @__PURE__ */ jsx44(Icon, {
-        name: "chev",
-        className: "fc-sb-chev"
-      }, "c")
-    ]
-  }, "fold");
-}
 function framingCallout(co, ctx) {
   return cardCallout(co, co.key, co.ask ? /* @__PURE__ */ jsx44("span", {
     className: "fc-sb-callout-acts",
@@ -15551,7 +15498,7 @@ function reportHead(view, onReport) {
       /* @__PURE__ */ jsxs41("span", {
         className: "fc-sb-step",
         "data-step": "report",
-        "data-tone": view.steps[0]?.tone,
+        "data-tone": view.report.tone,
         children: [
           /* @__PURE__ */ jsx44("span", {
             className: "fc-sb-sdot",
@@ -15598,11 +15545,10 @@ function stageLedger(view, ui) {
   }, "ledger");
 }
 function InitiativeFramingStrip(p) {
-  const bodyId = `fc-sb-frame-${domToken(p.ws.workstream || "__ungrouped")}`;
-  const view = buildFramingView(p.part, p.mode, p.arena, p.wsCards, p.designState === "awaiting" ? p.designCard : null, p.open);
-  const body = view.folded ? null : /* @__PURE__ */ jsx44("div", {
-    className: "fc-sb-frame-body",
-    id: bodyId,
+  const view = buildFramingView(p.part, p.mode, p.arena, p.wsCards, p.designState === "awaiting" ? p.designCard : null);
+  return /* @__PURE__ */ jsx44("div", {
+    className: "fc-sb-frame",
+    "data-attn": p.designState === "awaiting" && p.designCard ? "true" : undefined,
     children: [
       p.designCard ? /* @__PURE__ */ jsx44("div", {
         className: "fc-sb-frame-acts",
@@ -15621,12 +15567,6 @@ function InitiativeFramingStrip(p) {
         ui: p.ui
       }, `arena:${view.arena.arenaId}`) : null
     ]
-  }, "body");
-  return /* @__PURE__ */ jsx44("div", {
-    className: "fc-sb-frame",
-    "data-open": String(!view.folded),
-    "data-attn": p.designState === "awaiting" && p.designCard ? "true" : undefined,
-    children: [view.foldable ? foldToggle(view, splitSharedCards(p.part.sharedCards, p.arena).framing.length, p.open, bodyId, p.onToggle) : null, body]
   });
 }
 
@@ -16459,7 +16399,7 @@ function workstreamMeta(workstreams, workstream) {
 function workstreamParts(ws, ui) {
   const { wsTrail, trailRows } = workstreamTrail(ui.trail, ws.workstream);
   const panels = computeWorkstreamPanels(ws.wsCards, wsTrail);
-  const part = spinePartition(partitionWorkstreamUnits(ws.wsCards, ws.visible, workstreamMeta(ui.workstreams, ws.workstream), trailRows || wsTrail, panels), ws.wsCards);
+  const part = spinePartition(partitionWorkstreamUnits(ws.wsCards, ws.visible, workstreamMeta(ui.workstreams, ws.workstream), trailRows || wsTrail, panels));
   return { wsTrail, trailRows, panels, part };
 }
 function reportOpener(mode, workstream, open) {
@@ -16518,17 +16458,14 @@ function designAwaitingCard(part, trailRows, designOf) {
 function designShownCard(part, awaiting, designOf) {
   return awaiting || part.sharedCards.filter((c) => designOf(c) !== null).sort(newestFirst)[0] || null;
 }
-function framingStrip2(a, arenas, ledger, renderCard, designAwaiting, fo) {
+function framingStrip2(a, arenas, ledger, renderCard, designAwaiting) {
   const { ws, part, mode } = a;
   const arena = sharedArenaOf(arenas, part);
   const { framing, other } = splitSharedCards(part.sharedCards, arena);
   const designCard = designShownCard(part, designAwaiting, a.designOf);
   const strip = framing.length || mode.mode === "investigate" ? /* @__PURE__ */ jsx48(InitiativeFramingStrip, {
-    ws,
     part,
     mode,
-    open: fo.open,
-    onToggle: fo.toggle,
     arena,
     designCard,
     designState: designCard ? a.designOf(designCard) || "awaiting" : "awaiting",
@@ -16594,14 +16531,13 @@ function workstreamBody(a) {
       onStage
     }, `unit:${u.key}`);
   });
-  const fo = disc(`frame:${key}`, part.framing.defaultOpen);
   const ledger = { ctx, cardOpen: ui.cardOpen, toggleCard, trail: shownTrail, mode, onReport: a.onReport, cardAnchorMs: ui.cardAnchorMs };
   return /* @__PURE__ */ jsx48("div", {
     className: "fc-sb-ws-body",
     id: a.bodyId,
     children: [
       a.stale,
-      ...framingStrip2(a, arenas, ledger, renderCard, designAwaiting, fo),
+      ...framingStrip2(a, arenas, ledger, renderCard, designAwaiting),
       ...units,
       filtering ? null : /* @__PURE__ */ jsx48(TrailStrip, {
         workstream: ws.workstream || "",

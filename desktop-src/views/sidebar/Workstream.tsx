@@ -80,7 +80,7 @@ export function workstreamMeta(workstreams: SidebarUi['workstreams'], workstream
 function workstreamParts(ws: WorkstreamGroup, ui: SidebarUi) {
   const { wsTrail, trailRows } = workstreamTrail(ui.trail, ws.workstream)
   const panels = computeWorkstreamPanels(ws.wsCards, wsTrail)
-  const part = spinePartition(partitionWorkstreamUnits(ws.wsCards, ws.visible, workstreamMeta(ui.workstreams, ws.workstream), trailRows || wsTrail, panels), ws.wsCards)
+  const part = spinePartition(partitionWorkstreamUnits(ws.wsCards, ws.visible, workstreamMeta(ui.workstreams, ws.workstream), trailRows || wsTrail, panels))
   return { wsTrail, trailRows, panels, part }
 }
 
@@ -173,14 +173,14 @@ interface WorkstreamBodyArgs {
 }
 
 // The shared framing ledger shows whenever the workstream has framing cards or is an investigation;
-// other shared cards (e.g. loose triage) keep their plain card rows outside its fold.
-function framingStrip(a: WorkstreamBodyArgs, arenas: WsArenas, ledger: LedgerUi, renderCard: RenderCard, designAwaiting: Card | null, fo: { open: boolean; toggle: () => void }) {
+// other shared cards (e.g. loose triage) keep their plain card rows outside it.
+function framingStrip(a: WorkstreamBodyArgs, arenas: WsArenas, ledger: LedgerUi, renderCard: RenderCard, designAwaiting: Card | null) {
   const { ws, part, mode } = a
   const arena = sharedArenaOf(arenas, part)
   const { framing, other } = splitSharedCards(part.sharedCards, arena)
   const designCard = designShownCard(part, designAwaiting, a.designOf)
   const strip = framing.length || mode.mode === 'investigate'
-    ? <InitiativeFramingStrip key="frame" ws={ws} part={part} mode={mode} open={fo.open} onToggle={fo.toggle} arena={arena} designCard={designCard} designState={designCard ? a.designOf(designCard) || 'awaiting' : 'awaiting'} wsCards={ws.wsCards} ui={ledger} />
+    ? <InitiativeFramingStrip key="frame" part={part} mode={mode} arena={arena} designCard={designCard} designState={designCard ? a.designOf(designCard) || 'awaiting' : 'awaiting'} wsCards={ws.wsCards} ui={ledger} />
     : null
   return [strip, ...sortCards(other, ws.wsCards).map((c: Card) => renderCard(c, 0))]
 }
@@ -209,12 +209,11 @@ function workstreamBody(a: WorkstreamBodyArgs) {
     const onStage = (stage: string) => ui.setStageOpen({ ...ui.stageOpen, [sk]: stage })
     return <DeliveryUnit key={`unit:${u.key}`} wsKey={key} unit={u} ui={unitUi} open={uo.open} onToggle={uo.toggle} histOpen={ho.open} onHist={ho.toggle} renderCard={renderCard} panel={panelOfUnit(panels, u)} activePanels={unitActivePanels(panels, u)} arena={arenaOfCards(arenas, ids)} stage={ui.stageOpen[sk]} onStage={onStage} />
   })
-  const fo = disc(`frame:${key}`, part.framing.defaultOpen)
   const ledger: LedgerUi = { ctx, cardOpen: ui.cardOpen, toggleCard, trail: shownTrail, mode, onReport: a.onReport, cardAnchorMs: ui.cardAnchorMs }
   return <div key="body" className="fc-sb-ws-body" id={a.bodyId}>
     {[
       a.stale,
-      ...framingStrip(a, arenas, ledger, renderCard, designAwaiting, fo),
+      ...framingStrip(a, arenas, ledger, renderCard, designAwaiting),
       ...units,
       filtering ? null : <TrailStrip key="trail" workstream={ws.workstream || ''} trail={shownTrail} lazy={lazy} open={!!ui.trailOpen[key]} onToggle={() => ui.setTrailOpen({ ...ui.trailOpen, [key]: !ui.trailOpen[key] })} />
     ]}

@@ -6,8 +6,8 @@ import { startedDurationSeconds } from './cardTimers'
 import { PHASE_RANK } from './constants'
 import { kebabSlug, normalizeWirePhase } from './formatters'
 import { arenaCallout, arenaCounts, arenaRunState, arenaStatusInfo } from './panels'
-import { framingStrip } from './sidebar'
-import type { FramingStripItem, StageTone } from './sidebar'
+import { framingStrip, reportItem } from './sidebar'
+import type { StageTone } from './sidebar'
 import { enhanceCardCallouts } from './summaries'
 import { resolveCardModel, shortModelName } from './vendor'
 import { cardCallouts, isAttention } from './workstreams'
@@ -54,13 +54,8 @@ export interface FramingViewModel {
   rows: FramingLedgerRow[]
   arena: ArenaLedgerView | null
   callouts: FramingCallout[]
-  /** Investigations: whether investigation.md exists; null otherwise. */
-  report: { ready: boolean } | null
-  /** The folded 1-line summary steps (Define / Design / Report). */
-  steps: FramingStripItem[]
-  /** Delivery Units exist below: the ledger folds behind its summary toggle. */
-  foldable: boolean
-  folded: boolean
+  /** Investigations: whether investigation.md exists and its header tone; null otherwise. */
+  report: { ready: boolean; tone: StageTone } | null
   tone: StageTone | null
 }
 
@@ -188,24 +183,20 @@ export function splitSharedCards(shared: readonly Card[], arena: WorkstreamArena
   return { framing: shared.filter(isFraming), other: shared.filter(c => !isFraming(c)) }
 }
 
-/** The framing view: stage rows (arena participants excluded), the arena ledger, callouts and fold state. */
-export function buildFramingView(part: WorkstreamUnits, mode: WorkstreamMode, arena: WorkstreamArena | null, wsCards: Card[], designCard: Card | null, open = true): FramingViewModel {
+/** The framing view: stage rows (arena participants excluded), the arena ledger and callouts. */
+export function buildFramingView(part: WorkstreamUnits, mode: WorkstreamMode, arena: WorkstreamArena | null, wsCards: Card[], designCard: Card | null): FramingViewModel {
   const ids = arenaIds(arena)
   const { framing } = splitSharedCards(part.sharedCards, arena)
   const stage = framing.filter(c => !ids.includes(c.id)).sort((a, b) => phaseRank(a) - phaseRank(b) || (a.created_at || 0) - (b.created_at || 0))
   const rows = stage.map(c => stageRow(c, wsCards, mode, designCard))
   const ledger = arena ? arenaLedger(arena, wsCards) : null
-  const { items, attn } = framingStrip(part.framing, mode)
-  const foldable = part.units.length > 0
+  const { attn } = framingStrip(part.framing, mode)
   const bad = rows.some(r => r.tone === 'bad')
   return {
     rows,
     arena: ledger,
     callouts: framingCallouts(framing, wsCards, arena),
-    report: mode.mode === 'investigate' ? { ready: mode.reportExists } : null,
-    steps: items,
-    foldable,
-    folded: foldable && !open,
+    report: mode.mode === 'investigate' ? { ready: mode.reportExists, tone: reportItem(part.framing.define, mode.reportExists).tone } : null,
     tone: bad ? 'bad' : attn || rows.some(r => r.tone === 'warn') ? 'warn' : null
   }
 }
