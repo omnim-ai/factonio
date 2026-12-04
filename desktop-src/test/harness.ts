@@ -552,7 +552,7 @@ export function mountPage(tab: string, opts: MountOptions = {}): Mounted {
 
 // --- sidebar navigation -------------------------------------------------------------------------
 
-export const DISCLOSURES = ['toggle-ws', 'toggle-frame', 'toggle-unit', 'toggle-history']
+export const DISCLOSURES = ['toggle-ws', 'toggle-unit', 'toggle-history']
 const isCollapsedDisclosure = (n: HostNode) => DISCLOSURES.includes(String(n.props['data-action'])) && n.props['aria-expanded'] === 'false'
 const isHistoryCard = (n: HostNode) => n.props['data-action'] === 'open-history-card'
 

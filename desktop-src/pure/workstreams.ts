@@ -686,8 +686,7 @@ function framingSteps(shared: readonly Card[], wsCards: LooseCards, trailRows: T
   if (trailRows && designCards.some(c => designApprovalState(c, wsCards, trailRows) === 'awaiting')) design = 'awaiting'
   const define = sharedStep(shared.filter(c => c.phase === 'define'), wsCards)
   if (!designCards.length) design = hasUnits && define ? 'skipped' : null
-  const busy = shared.some(c => statusBucket(c, wsCards) !== 'done')
-  return { define, design, defaultOpen: !hasUnits || busy || design === 'awaiting' }
+  return { define, design }
 }
 
 const defineTone = (define: string) => (define === 'done' ? 'done' : define === 'attention' ? 'attention' : undefined)

@@ -673,6 +673,7 @@ describe('framing Inline Ledger', () => {
   const ledgerRows = (tree: unknown) => findAll(tree, byCls('fc-sb-lg-item')).map(h => [h.node.props['data-id'], normText(get(h.node, byCls('fc-sb-lg-name'))), normText(get(h.node, byCls('fc-sb-dur')))])
   const item = (tree: unknown, id: string) => get(tree, n => n.props['className'] === 'fc-sb-lg-item' && n.props['data-id'] === id, `ledger row ${id}`)
   const rowBtn = (tree: unknown, id: string) => get(item(tree, id), byAttr('data-action', 'toggle-card'))
+  const kids = (n: HostNode): HostNode[] => [n.props['children']].flat(Infinity).filter((k): k is HostNode => typeof k === 'object' && k !== null && 'type' in k)
 
   test('Non-Arena framing is flat 1-line rows (Define, then Design) with no toggle or nested card rows', () => {
     const m = mountWith('feature', [
@@ -710,30 +711,36 @@ describe('framing Inline Ledger', () => {
     expect(get(item(frame, 'fq'), byAttr('data-action', 'toggle-card')).props['data-tone']).toBe('warn')
   })
 
-  test('done framing folds above its Delivery Units into a 1-line Define · Design toggle', () => {
+  test('done framing above its Delivery Units stays flat inline: ledger rows directly in the frame, no fold toggle', () => {
     const m = mountWith('feature', [
       c({ id: 'fd', phase: 'define', title: '[define] x' }),
       c({ id: 'fg', phase: 'design', title: '[design] x', at: 1 }),
       c({ id: 'fi', phase: 'implement', title: '[implement] x', pr: pr(5), parents: ['fd'], at: 2 }),
     ])
-    let tree = m.render()
-    const fold = get(tree, byAttr('data-action', 'toggle-frame'))
-    expect([fold.props['aria-expanded'], findAll(fold, byCls('fc-sb-step')).map(h => [normText(h.node), h.node.props['data-tone']]), find(tree, byCls('fc-sb-lg-item'))]).toEqual(['false', [['Define', 'ok'], ['Design', 'ok']], null])
-    fire(find(tree, byAttr('data-action', 'toggle-frame')))
-    tree = m.render()
-    expect([get(tree, byAttr('data-action', 'toggle-frame')).props['aria-expanded'], ledgerRows(tree).map(r => r[1])]).toEqual(['true', ['Define', 'Design']])
+    const tree = m.render()
+    const frame = get(tree, byCls('fc-sb-frame'))
+    expect([find(tree, byAttr('data-action', 'toggle-frame')), find(frame, byCls('fc-sb-frame-body')), frame.props['data-open']]).toEqual([null, null, undefined])
+    expect(kids(frame).map(k => k.props['className'])).toEqual(['fc-sb-ledger'])
+    expect(ledgerRows(frame).map(r => [r[0], r[1], get(item(frame, String(r[0])), byAttr('data-action', 'toggle-card')).props['data-tone']])).toEqual([['fd', 'Define', 'ok'], ['fg', 'Design', 'ok']])
+    expect(find(tree, byCls('fc-sb-unit'))).not.toBeNull()
   })
 
-  test('a fold without Define/Design steps names its framing cards, never an icon-only toggle', () => {
+  test('an Arena-only frame above Delivery Units renders its Arena ledger inline; loose shared cards stay outside', () => {
     const m = mountWith('feature', [
       c({ id: 'fa', phase: 'other', title: 'a', arena_id: 'ar_1', arena_role: 'candidate' }),
       c({ id: 'fx', phase: 'other', title: 'Loose x' }),
       c({ id: 'fi', phase: 'implement', title: '[implement] x', pr: pr(5), at: 2 }),
     ])
     const tree = m.render()
-    expect(normText(get(tree, byAttr('data-action', 'toggle-frame')))).toBe('1 shared card')
-    // The non-framing shared card stays a plain card row outside the folded ledger.
+    const frame = get(tree, byCls('fc-sb-frame'))
+    expect(find(tree, byAttr('data-action', 'toggle-frame'))).toBeNull()
+    expect(kids(frame).map(k => k.props['className'])).toEqual(['fc-sb-ledger fc-sb-arena-ledger'])
+    expect(findAll(frame, byCls('fc-sb-card'))).toEqual([])
     expect(findAll(tree, byCls('fc-sb-card')).map(h => h.node.props['data-id'])).toContain('fx')
+  })
+
+  test('the retired framing fold leaves no styles behind', () => {
+    expect(['.fc-sb-frame-fold', '.fc-sb-frame-steps', '.fc-sb-frame-body'].filter(s => STYLES.includes(s))).toEqual([])
   })
 
   test('the ledger status pill has its own class, leaving the scope-filter .fc-sb-pill rule unique', () => {

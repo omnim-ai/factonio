@@ -12,7 +12,7 @@ const card = (o: Partial<Card> & { id: string }): Card => ({ status: 'done', cre
 const MODE: WorkstreamMode = { mode: 'feature', readOnly: false, reportName: null, reportExists: false }
 const INV: WorkstreamMode = { mode: 'investigate', readOnly: true, reportName: 'investigation.md', reportExists: false }
 const part = (shared: Card[], units = 0): WorkstreamUnits => ({
-  sharedCards: shared, sharedVisible: shared, framing: { define: 'done', design: null, defaultOpen: true }, units: Array.from({ length: units }, () => ({}) as never),
+  sharedCards: shared, sharedVisible: shared, framing: { define: 'done', design: null }, units: Array.from({ length: units }, () => ({}) as never),
   prs: [], summary: [], summaryText: '', maxFixRounds: null,
 })
 const cand = (slot: string, vendor: string, taskId: string | null, status: string | null, ready: boolean | null): ArenaCandidate =>
@@ -37,7 +37,7 @@ describe('buildFramingView: Non-Arena ledger rows', () => {
     const v = buildFramingView(part([des, def]), MODE, null, [des, def], null)
     expect(brief(v.rows)).toEqual([['d', 'stage', 'Define', 'claude-sonnet-4-6', 'ok', null], ['g', 'stage', 'Design', 'claude-opus-4-6', 'run', null]])
     expect(v.rows.map(r => r.title)).toEqual(['Define · anthropic/claude-sonnet-4-6: done', 'Design · anthropic/claude-opus-4-6: running'])
-    expect([v.arena, v.callouts, v.report, v.foldable, v.folded, v.tone]).toEqual([null, [], null, false, false, null])
+    expect([v.arena, v.callouts, v.report, v.tone]).toEqual([null, [], null, null])
     expect(v.rows.every(r => r.card !== null && !r.sameVendor)).toBe(true)
   })
 
@@ -92,27 +92,29 @@ describe('buildFramingView: Non-Arena ledger rows', () => {
   test('investigations label Define "Investigate" and expose report readiness', () => {
     const d = card({ id: 'i', phase: 'define', status: 'running' })
     const v = buildFramingView(part([d]), INV, null, [d], null)
-    expect([must(v.rows[0]).label, v.report, v.steps.map(s => s.label)]).toEqual(['Investigate', { ready: false }, ['Report pending']])
-    expect(buildFramingView(part([d]), { ...INV, reportExists: true }, null, [d], null).report).toEqual({ ready: true })
+    expect([must(v.rows[0]).label, v.report]).toEqual(['Investigate', { ready: false, tone: 'ok' }])
+    expect(buildFramingView(part([d]), { ...INV, reportExists: true }, null, [d], null).report).toEqual({ ready: true, tone: 'ok' })
     expect(buildFramingView(part([]), INV, null, [], null).rows).toEqual([])
     const des = card({ id: 'g', phase: 'design' })
     const odd = card({ id: 'z', phase: null, created_at: 11 })
     expect(buildFramingView(part([des, odd]), INV, null, [des, odd], null).rows.map(r => r.label)).toEqual(['Design'])
   })
 
-  test('folds behind its summary only when Delivery Units exist and the strip is closed', () => {
+  test('stays flat with or without Delivery Units below: no fold state', () => {
     const d = card({ id: 'd', phase: 'define' })
-    expect([buildFramingView(part([d], 1), MODE, null, [d], null, false)].map(v => [v.foldable, v.folded])).toEqual([[true, true]])
-    expect([buildFramingView(part([d], 1), MODE, null, [d], null, true)].map(v => [v.foldable, v.folded])).toEqual([[true, false]])
-    expect([buildFramingView(part([d], 1), MODE, null, [d], null)].map(v => [v.foldable, v.folded])).toEqual([[true, false]])
-    expect([buildFramingView(part([d]), MODE, null, [d], null, false)].map(v => [v.foldable, v.folded])).toEqual([[false, false]])
-    expect(buildFramingView(part([d], 1), MODE, null, [d], null).steps.map(s => [s.key, s.tone])).toEqual([['define', 'ok']])
+    for (const mode of [MODE, INV]) {
+      const flat = buildFramingView(part([d]), mode, null, [d], null)
+      expect(buildFramingView(part([d], 1), mode, null, [d], null)).toEqual(flat)
+      expect(Object.keys(flat).sort()).toEqual(['arena', 'callouts', 'report', 'rows', 'tone'])
+    }
   })
 
-  test('the summary steps follow the framing state; an awaiting Design tints the ledger amber', () => {
-    const p = { ...part([card({ id: 'g', phase: 'design' })]), framing: { define: 'done', design: 'awaiting', defaultOpen: true } }
-    const v = buildFramingView(p, MODE, null, p.sharedCards, null)
-    expect([v.steps.map(s => s.label), v.tone]).toEqual([['Define', 'Design · needs approval'], 'warn'])
+  test('an awaiting Design tints the ledger amber; a pending report follows Define', () => {
+    const p = { ...part([card({ id: 'g', phase: 'design' })]), framing: { define: 'done', design: 'awaiting' } }
+    expect(buildFramingView(p, MODE, null, p.sharedCards, null).tone).toBe('warn')
+    expect(buildFramingView({ ...p, framing: { define: 'done', design: 'done' } }, MODE, null, p.sharedCards, null).tone).toBeNull()
+    const run = { ...p, framing: { define: 'running', design: null } }
+    expect([buildFramingView(run, INV, null, [], null).report, buildFramingView(run, { ...INV, reportExists: true }, null, [], null).report]).toEqual([{ ready: false, tone: 'run' }, { ready: true, tone: 'ok' }])
   })
 })
 

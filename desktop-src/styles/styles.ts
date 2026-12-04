@@ -857,10 +857,7 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 .fc-sb-git { flex: none; width: 13px; height: 13px; color: var(--fc-tone, var(--ui-text-tertiary)); }
 
 /* shared framing: Option A Unified Inline Ledger (flat hairline rows; the Arena merged into one ledger card) */
-.fc-sb-frame, .fc-sb-frame-body { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
-.fc-sb-frame-fold { width: 100%; display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 24px; padding: 3px 6px; border: 0; border-radius: 5px; background: transparent; color: var(--ui-text-secondary) !important; font-size: 11px; text-align: left; cursor: pointer; }
-.fc-sb-frame-fold:hover { background: var(--ui-row-hover-background); color: var(--ui-text-primary) !important; }
-.fc-sb-frame-steps { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; }
+.fc-sb-frame { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
 .fc-sb-step { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
 .fc-sb-sdot, .fc-sb-detail-dot { flex: none; width: 6.5px; height: 6.5px; border-radius: 999px; background: var(--fc-tone, var(--ui-text-tertiary)); }
 [data-tone="run"] > .fc-sb-sdot { animation: fc-sb-breath 1.9s ease-in-out infinite; }

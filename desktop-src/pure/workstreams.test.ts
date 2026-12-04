@@ -511,7 +511,7 @@ describe('partitionWorkstreamUnits', () => {
   }
   const statusOf = (u: Unit) => [u.state, u.tone, u.badge, u.word, u.isComplete]
   test('empty and malformed workstreams', () => {
-    const empty = { sharedCards: [], sharedVisible: [], framing: { define: null, design: null, defaultOpen: true }, units: [], prs: [], summary: [], summaryText: '', maxFixRounds: null }
+    const empty = { sharedCards: [], sharedVisible: [], framing: { define: null, design: null }, units: [], prs: [], summary: [], summaryText: '', maxFixRounds: null }
     expect(partitionWorkstreamUnits([], [], {}, [], null)).toEqual(empty)
     expect(partitionWorkstreamUnits(null, null, null, null, null)).toEqual(empty)
     expect(partitionWorkstreamUnits(bad<Card[]>('x'), null, { max_retries: 0, max_fix_rounds: 4 }, null, null)).toEqual(empty)
@@ -523,7 +523,7 @@ describe('partitionWorkstreamUnits', () => {
     const u = p.units[0] as Unit
     expect(p.sharedCards).toEqual([def])
     expect(p.sharedVisible).toEqual([def])
-    expect(p.framing).toEqual({ define: 'done', design: 'skipped', defaultOpen: false })
+    expect(p.framing).toEqual({ define: 'done', design: 'skipped' })
     expect(p.units.length).toBe(1)
     const { flow, rounds, cards: uc, visible, firstAt, checks, mergeGate: _gate, ...rest } = u
     expect(rest).toEqual({ key: 'pr:acme/api#7', kind: 'pr', number: 7, repo: 'Acme/API', url: PR.url, branch: null, title: 'Add thing', fixRounds: 0, maxFixRounds: null, merged: false, publishReady: false, publishIds: [], panelHold: null, activePanelIds: [], state: 'done', tone: 'ok', badge: 'Passed', word: 'passed', isComplete: true, preGate: { state: 'done', tone: 'ok', badge: 'Passed', word: 'passed', isComplete: true } })
@@ -697,7 +697,7 @@ describe('partitionWorkstreamUnits', () => {
     ])
     expect(p.prs.map(c => c.key)).toEqual(['pr:b/b#1', 'pr:a/a#3', 'pr:z/z#3'])
     expect(p.summaryText).toBe('3 PRs · 2 local · 2 pre-PR · 5 active · 1 need action · 1 ready')
-    expect(p.framing).toEqual({ define: null, design: null, defaultOpen: false })
+    expect(p.framing).toEqual({ define: null, design: null })
     expect(unitAria(p.units[1] as Unit)).toBe('Pre-PR unit, untitled, building')
   })
   test('framing steps of a workstream without units', () => {
@@ -705,22 +705,22 @@ describe('partitionWorkstreamUnits', () => {
       const p = partitionWorkstreamUnits(cards, null, {}, trail, null)
       return [p.framing, p.summary]
     }
-    expect(framing([def])).toEqual([{ define: 'done', design: null, defaultOpen: true }, [{ text: 'Define done', tone: 'done' }]])
-    expect(framing([C({ id: 'd', phase: 'define', status: 'running' })])).toEqual([{ define: 'running', design: null, defaultOpen: true }, [{ text: 'Define running', tone: undefined }]])
-    expect(framing([C({ id: 'd', phase: 'define', status: 'todo' })])).toEqual([{ define: 'queued', design: null, defaultOpen: true }, [{ text: 'Define queued', tone: undefined }]])
-    expect(framing([C({ id: 'd', phase: 'define', status: 'blocked' })])).toEqual([{ define: 'attention', design: null, defaultOpen: true }, [{ text: 'Define needs action', tone: 'attention' }]])
+    expect(framing([def])).toEqual([{ define: 'done', design: null }, [{ text: 'Define done', tone: 'done' }]])
+    expect(framing([C({ id: 'd', phase: 'define', status: 'running' })])).toEqual([{ define: 'running', design: null }, [{ text: 'Define running', tone: undefined }]])
+    expect(framing([C({ id: 'd', phase: 'define', status: 'todo' })])).toEqual([{ define: 'queued', design: null }, [{ text: 'Define queued', tone: undefined }]])
+    expect(framing([C({ id: 'd', phase: 'define', status: 'blocked' })])).toEqual([{ define: 'attention', design: null }, [{ text: 'Define needs action', tone: 'attention' }]])
     const des = C({ id: 'des', phase: 'design', status: 'done', created_at: 2 })
-    expect(framing([def, des])).toEqual([{ define: 'done', design: 'awaiting', defaultOpen: true }, [{ text: 'Design awaiting', tone: 'warn' }]])
-    expect(framing([def, des], null)).toEqual([{ define: 'done', design: 'done', defaultOpen: true }, [{ text: 'Define done', tone: 'done' }]])
-    expect(framing([des], [row({ decision: 'approve_design', card_id: 'des' })])).toEqual([{ define: null, design: 'done', defaultOpen: true }, []])
-    expect(framing([C({ id: 'des', phase: 'design', status: 'running' })])[0]).toEqual({ define: null, design: 'running', defaultOpen: true })
+    expect(framing([def, des])).toEqual([{ define: 'done', design: 'awaiting' }, [{ text: 'Design awaiting', tone: 'warn' }]])
+    expect(framing([def, des], null)).toEqual([{ define: 'done', design: 'done' }, [{ text: 'Define done', tone: 'done' }]])
+    expect(framing([des], [row({ decision: 'approve_design', card_id: 'des' })])).toEqual([{ define: null, design: 'done' }, []])
+    expect(framing([C({ id: 'des', phase: 'design', status: 'running' })])[0]).toEqual({ define: null, design: 'running' })
   })
-  test('framing beside units: skipped design, busy shared cards open the strip', () => {
+  test('framing beside units: skipped design when Define ran without one', () => {
     const withUnit = (shared: Card[]) => partitionWorkstreamUnits([...shared, i1, vd(), vb()], null, {}, [], null).framing
-    expect(withUnit([])).toEqual({ define: null, design: null, defaultOpen: false })
-    expect(withUnit([C({ id: 'd', phase: 'define', status: 'running' })])).toEqual({ define: 'running', design: 'skipped', defaultOpen: true })
-    expect(withUnit([C({ id: 'des', phase: 'design', status: 'done', created_at: 0 })])).toEqual({ define: null, design: 'done', defaultOpen: false })
-    expect(withUnit([C({ id: 'des', phase: 'design', status: 'done', created_at: 5 })])).toEqual({ define: null, design: 'awaiting', defaultOpen: true })
+    expect(withUnit([])).toEqual({ define: null, design: null })
+    expect(withUnit([C({ id: 'd', phase: 'define', status: 'running' })])).toEqual({ define: 'running', design: 'skipped' })
+    expect(withUnit([C({ id: 'des', phase: 'design', status: 'done', created_at: 0 })])).toEqual({ define: null, design: 'done' })
+    expect(withUnit([C({ id: 'des', phase: 'design', status: 'done', created_at: 5 })])).toEqual({ define: null, design: 'awaiting' })
   })
 })
 

@@ -1111,7 +1111,6 @@ export interface UnitPrChip {
 export interface FramingSteps {
   define: string | null
   design: string | null
-  defaultOpen: boolean
 }
 
 /** One part of a workstream's unit summary line. */

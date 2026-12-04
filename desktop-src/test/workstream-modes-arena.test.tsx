@@ -547,6 +547,15 @@ describe('sidebar workstream mode badges and the investigation report', () => {
 })
 
 describe('sidebar arena Inline Ledger', () => {
+  test('framing + Arena above a Delivery Unit renders flat on first paint: no fold toggle to expand', () => {
+    env.queryData = { cards: ready({ cards: W5_CARDS, counts: {}, workstreams: W5_WS, arenas: W5_ARENAS }), trail: ready({ decisions: [], summary: {} }) }
+    const tree = mountPane({ focused: 'sess_demo' }).render()
+    const frame = must(find(tree, n => n.props['className'] === 'fc-sb-frame' && find(n, byAttr('data-id', 't_p_def')) !== null), 'perf frame').node
+    expect(find(tree, byAttr('data-action', 'toggle-frame'))).toBeNull()
+    expect(findAll(frame, n => typeof n.props['data-id'] === 'string' && hasCls('fc-sb-lg-item')(n)).map(h => h.node.props['data-id'])).toEqual(['t_p_def', 't_p_c1', 't_p_c2', 't_p_j'])
+    expect(find(frame, hasCls('fc-sb-arena-ledger'))).not.toBeNull()
+  })
+
   test('the design arena is ONE ledger card after the Define row; its cards never render twice; the panel strip sits in the Code stage detail strip', () => {
     const perf = section(PERF)
     expect(perf.bodyOrder).toEqual(['fc-sb-frame', 'fc-sb-unit'])

@@ -396,13 +396,13 @@ describe('spinePartition', () => {
   const il = local('il', 'implement', { verdict: null, created_at: 1, title: 'Local' })
   const def = card({ id: 'def', phase: 'define', status: 'done', created_at: 0 })
   const part = (cards: Card[]) => partitionWorkstreamUnits(cards, null, {}, [], null)
-  const spine = (cards: Card[]) => spinePartition(part(cards), cards)
+  const spine = (cards: Card[]) => spinePartition(part(cards))
   const status = (u: Unit | undefined) => [u?.state, u?.tone, u?.badge, u?.word, u?.flow.gate]
   test('a locally verified branch reads amber `Ready to publish` with a `Publish change` gate', () => {
     const cards = [il, local('ld', 'verify-diff'), local('lb', 'verify-blackbox')]
     const base = part(cards)
     expect(status(base.units[0])).toEqual(['human', 'info', 'Ready', 'ready to publish', { label: 'Publish', state: 'ready' }])
-    const out = spinePartition(base, cards)
+    const out = spinePartition(base)
     expect(status(out.units[0])).toEqual(['human', 'warn', 'Ready to publish', 'ready to publish', { label: 'Publish change', state: 'ready' }])
     // The shared model is untouched.
     expect(status(base.units[0])).toEqual(['human', 'info', 'Ready', 'ready to publish', { label: 'Publish', state: 'ready' }])
@@ -419,37 +419,15 @@ describe('spinePartition', () => {
   })
   test('a hand-built human unit outside the local kind still reads amber', () => {
     const u = { state: 'human', tone: 'info', badge: 'Ready', word: 'ready to publish', flow: { gate: { label: 'Merge Gate', state: 'pending' } } } as unknown as Unit
-    const base = { sharedCards: [], sharedVisible: [], framing: { define: null, design: null, defaultOpen: true }, units: [u], prs: [], summary: [], summaryText: '', maxFixRounds: null } as WorkstreamUnits
-    const out = spinePartition(base, [])
+    const base = { sharedCards: [], sharedVisible: [], framing: { define: null, design: null }, units: [u], prs: [], summary: [], summaryText: '', maxFixRounds: null } as WorkstreamUnits
+    const out = spinePartition(base)
     expect(status(out.units[0])).toEqual(['human', 'warn', 'Ready to publish', 'ready to publish', { label: 'Merge Gate', state: 'pending' }])
-    expect(out.framing.defaultOpen).toBe(true)
-  })
-  test('without units the framing strip folds once every shared card is done', () => {
-    expect(part([def]).framing.defaultOpen).toBe(true)
-    expect(spine([def]).framing).toEqual({ define: 'done', design: null, defaultOpen: false })
-    expect(spine([]).framing).toEqual({ define: null, design: null, defaultOpen: false })
-    const running = card({ id: 'd', phase: 'define', status: 'running', created_at: 0 })
-    expect(spine([running]).framing).toEqual({ define: 'running', design: null, defaultOpen: true })
-    const blocked = card({ id: 'd', phase: 'define', status: 'blocked', created_at: 0 })
-    expect(spine([blocked]).framing.defaultOpen).toBe(true)
-    // A done Design without its approval row awaits approval and stays open.
-    const des = card({ id: 'des', phase: 'design', status: 'done', created_at: 5 })
-    expect(spine([def, des]).framing).toEqual({ define: 'done', design: 'awaiting', defaultOpen: true })
-  })
-  test('with units the shared framing decision is kept', () => {
-    const pr = { repo: 'acme/api', number: 9 }
-    const unitCard = card({ id: 'i', phase: 'implement', status: 'done', created_at: 1, pr })
-    const running = card({ id: 'd', phase: 'define', status: 'running', created_at: 0 })
-    expect(spine([def, unitCard]).framing.defaultOpen).toBe(part([def, unitCard]).framing.defaultOpen)
-    expect(spine([def, unitCard]).framing.defaultOpen).toBe(false)
-    expect(spine([running, unitCard]).framing.defaultOpen).toBe(true)
-    const built = part([def, unitCard])
-    expect(spinePartition({ ...built, framing: { ...built.framing, defaultOpen: true } }, [def, unitCard]).framing.defaultOpen).toBe(true)
+    expect(out.framing).toEqual({ define: null, design: null })
   })
   test('everything else passes through', () => {
     const cards = [def, il, local('ld', 'verify-diff'), local('lb', 'verify-blackbox')]
     const base = part(cards)
-    const out = spinePartition(base, cards)
+    const out = spinePartition(base)
     expect([out.sharedCards, out.sharedVisible, out.prs, out.summary, out.summaryText, out.maxFixRounds]).toEqual([base.sharedCards, base.sharedVisible, base.prs, base.summary, base.summaryText, base.maxFixRounds])
     expect(out.units.map(u => [u.key, u.cards, u.rounds])).toEqual(base.units.map(u => [u.key, u.cards, u.rounds]))
   })
