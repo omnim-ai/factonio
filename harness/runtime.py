@@ -87,8 +87,15 @@ def now_iso() -> str:
 def git_ro_default(repo_path: Path, args: list[str], *, timeout: int = 30,
                    text: bool = True) -> subprocess.CompletedProcess[Any]:
     """Read-only git probe: never refreshes/rewrites the index or takes optional locks; never raises. ``text=False``
-    returns raw ``bytes`` (no universal-newline ``\\r`` translation) for ``-z`` listings of arbitrary paths."""
-    return run_git_ro(args, cwd=repo_path, timeout=timeout, text=text, capture_errors=True)
+    returns raw ``bytes``. Text mode decodes those bytes itself (UTF-8, ``surrogateescape``, so a path round-trips
+    through `os.fsencode`) instead of subprocess's universal newlines, which would turn a filename's ``\\r`` or
+    ``\\r\\n`` in a ``-z`` listing into ``\\n`` and collapse distinct paths."""
+    proc = run_git_ro(args, cwd=repo_path, timeout=timeout, text=False, capture_errors=True)
+    if not text:
+        return proc
+    return facade().subprocess.CompletedProcess(proc.args, proc.returncode,
+                                                proc.stdout.decode("utf-8", "surrogateescape"),
+                                                proc.stderr.decode("utf-8", "replace"))
 
 
 def is_git_repo_path(repo_path: Path) -> bool:

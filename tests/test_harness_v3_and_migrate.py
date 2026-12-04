@@ -341,6 +341,7 @@ class TestCheckAndAudit(unittest.TestCase):
             "new harness file": "open('.factonio/extra', 'w')",
             "edited harness file": "open('.factonio/verify.md', 'a').write('x')",
             "pre-existing edit left alone": "open('dep', 'w')",
+            "CR-named tracked file": "open('tracked\\rfile', 'w').write('changed\\n')",
         }
         for label, code in mutations.items():
             with self.subTest(label), isolated_hermes_home() as home:
@@ -348,6 +349,7 @@ class TestCheckAndAudit(unittest.TestCase):
                 repo = _harnessed_repo(home)
                 _write(repo, "flag.txt", "bad\n")
                 _write(repo, "other.txt", "same\n")
+                _write(repo, "tracked\rfile", "same\n")
                 data = _load(repo)
                 data["hooks"] = [{"name": "arch", "kind": "architecture", "optional": False,
                                   "command": _py(f"open({str(marker)!r}, 'w')")}]
@@ -698,7 +700,11 @@ class TestMechanicalVerifyWatchedFiles(unittest.TestCase):
         from factonio.harness import run_mechanical_verify_local
         from factonio.orchestrator.mechanical_verify import mechanical_verify_sections, mv_receipt, watched_files_line
 
-        names = ["gates/line\nbreak", "gates/line break", "gates/a`b", "gates/a\\x60b"]
+        from factonio.harness import detect_harness_gate_loosening
+
+        # CR / CRLF names: a text-mode git reader's universal newlines would collapse them onto "gates/a\nb"
+        names = ["gates/line\nbreak", "gates/line break", "gates/a`b", "gates/a\\x60b",
+                 "gates/a\rb", "gates/a\nb", "gates/a\r\nb"]
         with isolated_hermes_home() as home:
             repo = _harnessed_repo(home)
             for name in names:
@@ -710,15 +716,17 @@ class TestMechanicalVerifyWatchedFiles(unittest.TestCase):
             for name in names:
                 _write(repo, name, "new\n")
             head = _commit_all(repo, "edit every gate")
+            self.assertEqual(sorted(detect_harness_gate_loosening(repo, base)["watched_file_changes"]), sorted(names))
             res = run_mechanical_verify_local(str(repo), head_sha=head, base_ref=base)
             self.assertEqual(sorted(res["watched_file_changes"]), sorted(names))
             t = {"target_mode": "local", "full_repo": "acme/svc", "head_sha": head, "pr": None, "branch": "feat",
                  "base_branch": "main", "local": True, "unit": None}
             receipt = mv_receipt(t, {"status": "skipped", "ok": True, "reasons": []}, res)
             stored = receipt["watched_file_changes"]
-            self.assertEqual(len(set(stored)), 4, stored)
+            self.assertEqual(len(set(stored)), len(names), stored)
             self.assertIn("gates/a\\x60b", stored)
             self.assertIn("gates/a\\\\x60b", stored)
+            self.assertTrue({"gates/a\\rb", "gates/a\\nb", "gates/a\\r\\nb"} <= set(stored), stored)
             diff, _ = mechanical_verify_sections({"status": "pass", "decision_id": "d_1", "receipt": receipt})
             self.assertIn(", ".join(f"`{p}`" for p in stored) + "\n", diff)
         paths = ["gates/line\nbreak", "gates/line break", "gates/a`b", "gates/a\\x60b", "gates/a\\nb", "`"]
