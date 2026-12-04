@@ -1122,16 +1122,11 @@ describe('Overview model routing chip and Phase Durations header', () => {
 
 describe('forge-neutral Change chips', () => {
   const MR = 'https://gitlab.internal:8443/grp/sub/app/-/merge_requests/5'
-  // Each Change's first Build is a round-history row (rejected, then retried): history rows keep their Change chip.
-  const rounds = (id: string, o: Partial<Card>): Card[] => [
-    card({ id, workstream: null, phase: 'implement', status: 'done', title: `[implement] ${id}`, created_at: 600, ...o }),
-    card({ id: `${id}_v`, workstream: null, phase: 'verify-diff', status: 'done', verdict: 'reject', title: `[verify:diff] ${id}`, parents: [id], created_at: 601, ...o }),
-    card({ id: `${id}_r`, workstream: null, phase: 'implement', status: 'running', title: `[implement] ${id} retry`, parents: [`${id}_v`], created_at: 602, ...o }),
-  ]
+  const loose = (id: string, o: Card) => card({ id, workstream: null, phase: 'other', status: 'triage', title: `Loose ${id}`, created_at: 600, ...o })
   const CHANGES: Card[] = [
-    ...rounds('t_gl', { pr: { repo: 'grp/sub/app', number: 5, url: MR }, change: { forge: 'gitlab', change_id: 5, url: MR } }),
-    ...rounds('t_lo', { pr: { repo: 'local/tool', number: 3, url: null }, change: { forge: 'local', change_id: 3, url: null } }),
-    ...rounds('t_nf', { pr: { repo: 'acme/app', number: 4, url: 'https://github.com/acme/app/pull/4' }, change: { forge: 'local', change_id: 4, url: null } }),
+    loose('t_gl', { pr: { repo: 'grp/sub/app', number: 5, url: MR }, change: { forge: 'gitlab', change_id: 5, url: MR } }),
+    loose('t_lo', { pr: { repo: 'local/tool', number: 3, url: null }, change: { forge: 'local', change_id: 3, url: null } }),
+    loose('t_nf', { pr: { repo: 'acme/app', number: 4, url: 'https://github.com/acme/app/pull/4' }, change: { forge: 'local', change_id: 4, url: null } }),
   ]
   test('a GitLab MR links from its change url; a null url renders a plain label, never a github.com link', () => {
     const m = mountCards(cardsOk(CHANGES))
@@ -1144,7 +1139,17 @@ describe('forge-neutral Change chips', () => {
     expect(chip('t_gl')).toEqual(['a', MR, null, 'app#5'])
     expect(chip('t_lo')).toEqual(['span', null, 'none', 'tool#3'])
     expect(chip('t_nf')).toEqual(['span', null, 'none', 'app#4'])
-    // The only hrefs are the MR's (its row chip and its unit's ref): never a github.com link.
-    expect([...new Set(findAll(tree, n => typeof n.props['href'] === 'string').map(h => prop(h.node, 'href')))]).toEqual([MR])
+    expect(findAll(tree, n => typeof n.props['href'] === 'string').map(h => prop(h.node, 'href'))).toEqual([MR])
+  })
+
+  test('a loose non-framing shared card keeps its title and Change link through every disclosure, never a ledger row', () => {
+    const m = mountCards(cardsOk([CHANGES[0]!]))
+    let tree = m.render()
+    for (const action of ['toggle-ws', 'toggle-frame', 'toggle-card']) {
+      for (const hit of findAll(tree, byAttr('data-action', action))) if (prop(hit.node, 'aria-expanded') !== 'true') fire(hit)
+      tree = m.render()
+    }
+    expect(findAll(tree, byAttr('data-action', 'open-change')).map(h => prop(h.node, 'href'))).toEqual([MR])
+    expect([normText(tree).includes('Loose t_gl'), findAll(tree, hasClass('fc-sb-lg-item')).length, findAll(tree, hasClass('fc-sb-card')).length]).toEqual([true, 0, 1])
   })
 })

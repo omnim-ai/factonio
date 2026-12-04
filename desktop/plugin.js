@@ -7009,6 +7009,7 @@ function publishDrift(info, verifiedSha) {
 }
 
 // desktop-src/pure/workstreams.ts
+var QUEUED_STATUS = QUEUED;
 var isCardObj = (c) => !!c && typeof c === "object";
 function isUnresolvedVerdict(c, wsCards, tone, wsMeta, wsTrail) {
   if (verdictTone(c?.verdict) !== tone)
@@ -7031,6 +7032,15 @@ function isUnresolvedBlock(c, wsCards, wsMeta, wsTrail) {
   return needsInput(c) || isHardBlock(c) && !isSupersededBlock(c, blockPeersOf(c, wsCards, wsMeta, wsTrail));
 }
 var isAttention = (c, wsCards, wsMeta, wsTrail) => isUnresolvedBlock(c, wsCards, wsMeta, wsTrail) || isUnresolvedReject(c, wsCards, wsMeta, wsTrail) || isUnresolvedInconclusive(c, wsCards, wsMeta, wsTrail);
+function cardRank(c, wsCards) {
+  if (isAttention(c, wsCards))
+    return 0;
+  if (c.status === "running")
+    return 1;
+  if (QUEUED_STATUS.has(c.status))
+    return 2;
+  return 3;
+}
 var UNIT_PHASES = new Set(["build", "verify-code", "verify-behavior"]);
 var phaseOf = (c) => normalizeWirePhase(c?.phase);
 var byChrono = (a, b) => (a.created_at || 0) - (b.created_at || 0) || String(a.id ?? "").localeCompare(String(b.id ?? ""));
@@ -7642,6 +7652,9 @@ function groupWorkstreams(byWorkstream, visible, repos, states) {
     const wsCards = byWorkstream.get(t) || [];
     return { workstream: t, wsCards, visible: cards, state: states?.get(t) ?? wsState(wsCards), name: wsName(t, repos) };
   }).sort((a, b) => WS_RANK[a.state] - WS_RANK[b.state] || latest(b.wsCards) - latest(a.wsCards));
+}
+function sortCards(list, wsCards) {
+  return [...list].sort((a, b) => cardRank(a, wsCards) - cardRank(b, wsCards) || (PHASE_RANK[phaseOf(a)] ?? 5) - (PHASE_RANK[phaseOf(b)] ?? 5) || (a.created_at || 0) - (b.created_at || 0));
 }
 var cardTitle = (c) => barrierStr(stripTag(c.title)) || PHASE_LABEL[String(c.phase)] || "task";
 var VERIFY_SPOTLIGHT_LABEL = { "verify-code": "Code Check", "verify-behavior": "Behavior Check" };
@@ -11256,7 +11269,7 @@ function stageTone2(c, wsCards, design) {
 }
 function stageRow(c, wsCards, mode, design) {
   const phase = normalizeWirePhase(c.phase);
-  const label = mode.mode === "investigate" && phase === "define" ? "Investigate" : firstUpper2(barrierStr(phase) || "card");
+  const label = mode.mode === "investigate" && phase === "define" ? "Investigate" : firstUpper2(phase);
   const m = resolveCardModel(c);
   const tone = stageTone2(c, wsCards, design);
   return { key: c.id, card: c, role: "stage", label, model: m?.short ?? null, title: `${label}${m ? ` · ${m.full}` : ""}: ${c.status || "queued"}`, tone, note: unstarted(c) ? "waiting" : null, sameVendor: false };
@@ -11350,9 +11363,16 @@ function framingCallouts(cards, wsCards, a) {
   const arenaCo = aco ? [{ key: `arena:${aco.kind}`, kind: aco.kind, tone: aco.tone, text: aco.text ?? null, title: aco.title ?? null, headline: null, detail: null, ask: null }] : [];
   return [...out.values(), ...arenaCo];
 }
+var arenaIds = (arena) => arena ? [...arena.candidates.map((x) => x.task_id), arena.judge?.task_id] : [];
+function splitSharedCards(shared, arena) {
+  const ids = arenaIds(arena);
+  const isFraming = (c) => phaseRank(c) < 2 || ids.includes(c.id);
+  return { framing: shared.filter(isFraming), other: shared.filter((c) => !isFraming(c)) };
+}
 function buildFramingView(part, mode, arena, wsCards, designCard, open = true) {
-  const ids = arena ? [...arena.candidates.map((x) => x.task_id), arena.judge?.task_id] : [];
-  const stage = part.sharedCards.filter((c) => !ids.includes(c.id)).sort((a, b) => phaseRank(a) - phaseRank(b) || (a.created_at || 0) - (b.created_at || 0));
+  const ids = arenaIds(arena);
+  const { framing } = splitSharedCards(part.sharedCards, arena);
+  const stage = framing.filter((c) => !ids.includes(c.id)).sort((a, b) => phaseRank(a) - phaseRank(b) || (a.created_at || 0) - (b.created_at || 0));
   const rows = stage.map((c) => stageRow(c, wsCards, mode, designCard));
   const ledger = arena ? arenaLedger(arena, wsCards) : null;
   const { items, attn } = framingStrip(part.framing, mode);
@@ -11361,7 +11381,7 @@ function buildFramingView(part, mode, arena, wsCards, designCard, open = true) {
   return {
     rows,
     arena: ledger,
-    callouts: framingCallouts(part.sharedCards, wsCards, arena),
+    callouts: framingCallouts(framing, wsCards, arena),
     report: mode.mode === "investigate" ? { ready: mode.reportExists } : null,
     steps: items,
     foldable,
@@ -14912,7 +14932,7 @@ function InitiativeFramingStrip(p) {
     className: "fc-sb-frame",
     "data-open": String(!view.folded),
     "data-attn": p.designState === "awaiting" && p.designCard ? "true" : undefined,
-    children: [view.foldable ? foldToggle(view, p.part.sharedCards.length, p.open, bodyId, p.onToggle) : null, body]
+    children: [view.foldable ? foldToggle(view, splitSharedCards(p.part.sharedCards, p.arena).framing.length, p.open, bodyId, p.onToggle) : null, body]
   });
 }
 
@@ -15804,21 +15824,24 @@ function designAwaitingCard(part, trailRows, designOf) {
 function designShownCard(part, awaiting, designOf) {
   return awaiting || part.sharedCards.filter((c) => designOf(c) !== null).sort(newestFirst)[0] || null;
 }
-function framingStrip2(a, arenas, ledger, designAwaiting, fo) {
+function framingStrip2(a, arenas, ledger, renderCard, designAwaiting, fo) {
   const { ws, part, mode } = a;
+  const arena = sharedArenaOf(arenas, part);
+  const { framing, other } = splitSharedCards(part.sharedCards, arena);
   const designCard = designShownCard(part, designAwaiting, a.designOf);
-  return part.sharedCards.length || mode.mode === "investigate" ? /* @__PURE__ */ jsx47(InitiativeFramingStrip, {
+  const strip = framing.length || mode.mode === "investigate" ? /* @__PURE__ */ jsx47(InitiativeFramingStrip, {
     ws,
     part,
     mode,
     open: fo.open,
     onToggle: fo.toggle,
-    arena: sharedArenaOf(arenas, part),
+    arena,
     designCard,
     designState: designCard ? a.designOf(designCard) || "awaiting" : "awaiting",
     wsCards: ws.wsCards,
     ui: ledger
   }, "frame") : null;
+  return [strip, ...sortCards(other, ws.wsCards).map((c) => renderCard(c, 0))];
 }
 function workstreamBody(a) {
   const { ctx, ws, ui, wsKey: key, part, panels, mode, filtering, designOf, needsHuman } = a;
@@ -15884,7 +15907,7 @@ function workstreamBody(a) {
     id: a.bodyId,
     children: [
       a.stale,
-      framingStrip2(a, arenas, ledger, designAwaiting, fo),
+      ...framingStrip2(a, arenas, ledger, renderCard, designAwaiting, fo),
       ...units,
       filtering ? null : /* @__PURE__ */ jsx47(TrailStrip, {
         workstream: ws.workstream || "",

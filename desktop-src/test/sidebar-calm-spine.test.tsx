@@ -475,12 +475,16 @@ describe('framing Inline Ledger', () => {
     expect([get(tree, byAttr('data-action', 'toggle-frame')).props['aria-expanded'], ledgerRows(tree).map(r => r[1])]).toEqual(['true', ['Define', 'Design']])
   })
 
-  test('a fold without Define/Design steps names its shared cards, never an icon-only toggle', () => {
+  test('a fold without Define/Design steps names its framing cards, never an icon-only toggle', () => {
     const m = mountWith('feature', [
-      c({ id: 'fx', phase: 'other', title: 'x' }),
+      c({ id: 'fa', phase: 'other', title: 'a', arena_id: 'ar_1', arena_role: 'candidate' }),
+      c({ id: 'fx', phase: 'other', title: 'Loose x' }),
       c({ id: 'fi', phase: 'implement', title: '[implement] x', pr: pr(5), at: 2 }),
     ])
-    expect(normText(get(m.render(), byAttr('data-action', 'toggle-frame')))).toBe('1 shared card')
+    const tree = m.render()
+    expect(normText(get(tree, byAttr('data-action', 'toggle-frame')))).toBe('1 shared card')
+    // The non-framing shared card stays a plain card row outside the folded ledger.
+    expect(findAll(tree, byCls('fc-sb-card')).map(h => h.node.props['data-id'])).toContain('fx')
   })
 
   test('the ledger status pill has its own class, leaving the scope-filter .fc-sb-pill rule unique', () => {

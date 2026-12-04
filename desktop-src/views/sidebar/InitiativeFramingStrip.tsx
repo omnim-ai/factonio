@@ -3,7 +3,7 @@ import type { MouseEvent } from 'react'
 import { Icon } from '../../components/Icons'
 import { domToken } from '../../pure/barrier'
 import { plural } from '../../pure/formatters'
-import { buildFramingView } from '../../pure/framing'
+import { buildFramingView, splitSharedCards } from '../../pure/framing'
 import type { FramingCallout, FramingViewModel } from '../../pure/framing'
 import type { computeWorkstreamArenas, workstreamMode } from '../../pure/panels'
 import type { partitionWorkstreamUnits } from '../../pure/workstreams'
@@ -92,6 +92,6 @@ export function InitiativeFramingStrip(p: FramingStripProps) {
       ]}
     </div>
   return <div className="fc-sb-frame" data-open={String(!view.folded)} data-attn={p.designState === 'awaiting' && p.designCard ? 'true' : undefined}>
-    {[view.foldable ? foldToggle(view, p.part.sharedCards.length, p.open, bodyId, p.onToggle) : null, body]}
+    {[view.foldable ? foldToggle(view, splitSharedCards(p.part.sharedCards, p.arena).framing.length, p.open, bodyId, p.onToggle) : null, body]}
   </div>
 }

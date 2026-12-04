@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import fc from 'fast-check'
-import { arenaLedger, buildFramingView, workstreamFallbackTopic, workstreamRepoCandidates } from './framing'
+import { arenaLedger, buildFramingView, splitSharedCards, workstreamFallbackTopic, workstreamRepoCandidates } from './framing'
 import { wsName } from './formatters'
 import { partitionWorkstreamUnits } from './workstreams'
 import type { ArenaCandidate, Card, WorkstreamArena, WorkstreamMode, WorkstreamUnits } from '../types/domain'
@@ -41,13 +41,29 @@ describe('buildFramingView: Non-Arena ledger rows', () => {
     expect(v.rows.every(r => r.card !== null && !r.sameVendor)).toBe(true)
   })
 
-  test('same-phase cards keep creation order; unknown phases sort last and keep their own label', () => {
+  test('same-phase cards keep creation order; non-framing shared cards are never ledger rows', () => {
     const a = card({ id: 'a', phase: 'define', created_at: 9 })
-    const b = card({ id: 'b', phase: 'define', created_at: 2 })
-    const o = card({ id: 'o', phase: 'triage', created_at: 1, model: null })
+    const b = card({ id: 'b', phase: 'define', created_at: 2, model: null })
+    const o = card({ id: 'o', phase: 'triage', status: 'blocked', block_kind: 'needs_input', block_reason: 'Which repo?', created_at: 1 })
     const v = buildFramingView(part([a, o, b]), MODE, null, [a, b, o], null)
-    expect(v.rows.map(r => [r.key, r.label, r.model])).toEqual([['b', 'Define', 'claude-sonnet-4-6'], ['a', 'Define', 'claude-sonnet-4-6'], ['o', 'Triage', null]])
-    expect(must(v.rows[2]).title).toBe('Triage: done')
+    expect(v.rows.map(r => [r.key, r.label, r.model])).toEqual([['b', 'Define', null], ['a', 'Define', 'claude-sonnet-4-6']])
+    expect(must(v.rows[0]).title).toBe('Define: done')
+    expect([v.callouts, v.tone]).toEqual([[], null])
+  })
+
+  test('splitSharedCards: Define/Design and the Arena\'s participants frame; loose triage and build cards stay plain rows', () => {
+    const def = card({ id: 'd', phase: 'define' })
+    const des = card({ id: 'g', phase: 'design' })
+    const cand = card({ id: 't_c1', phase: 'other' })
+    const judge = card({ id: 't_j', phase: 'build' })
+    const loose = card({ id: 'l', phase: 'other' })
+    const odd = card({ id: 'z', phase: null })
+    const impl = card({ id: 'i', phase: 'implement' })
+    const all = [def, cand, loose, des, judge, odd, impl]
+    const ids = (r: { framing: Card[]; other: Card[] }) => [r.framing.map(c => c.id), r.other.map(c => c.id)]
+    expect(ids(splitSharedCards(all, arena()))).toEqual([['d', 't_c1', 'g', 't_j'], ['l', 'z', 'i']])
+    expect(ids(splitSharedCards(all, null))).toEqual([['d', 'g'], ['t_c1', 'l', 't_j', 'z', 'i']])
+    expect(ids(splitSharedCards(all, arena({ judge: null })))).toEqual([['d', 't_c1', 'g'], ['l', 't_j', 'z', 'i']])
   })
 
   test('tones: needs_input and the awaiting Design are amber, an unresolved block is red, todo waits', () => {
@@ -81,7 +97,7 @@ describe('buildFramingView: Non-Arena ledger rows', () => {
     expect(buildFramingView(part([]), INV, null, [], null).rows).toEqual([])
     const des = card({ id: 'g', phase: 'design' })
     const odd = card({ id: 'z', phase: null, created_at: 11 })
-    expect(buildFramingView(part([des, odd]), INV, null, [des, odd], null).rows.map(r => r.label)).toEqual(['Design', 'Card'])
+    expect(buildFramingView(part([des, odd]), INV, null, [des, odd], null).rows.map(r => r.label)).toEqual(['Design'])
   })
 
   test('folds behind its summary only when Delivery Units exist and the strip is closed', () => {

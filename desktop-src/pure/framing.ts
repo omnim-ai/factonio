@@ -82,7 +82,7 @@ function stageTone(c: Card, wsCards: Card[], design: Card | null): StageTone {
 
 function stageRow(c: Card, wsCards: Card[], mode: WorkstreamMode, design: Card | null): FramingLedgerRow {
   const phase = normalizeWirePhase(c.phase)
-  const label = mode.mode === 'investigate' && phase === 'define' ? 'Investigate' : firstUpper(barrierStr(phase) || 'card')
+  const label = mode.mode === 'investigate' && phase === 'define' ? 'Investigate' : firstUpper(phase)
   const m = resolveCardModel(c)
   const tone = stageTone(c, wsCards, design)
   return { key: c.id, card: c, role: 'stage', label, model: m?.short ?? null, title: `${label}${m ? ` · ${m.full}` : ''}: ${c.status || 'queued'}`, tone, note: unstarted(c) ? 'waiting' : null, sameVendor: false }
@@ -179,10 +179,20 @@ function framingCallouts(cards: Card[], wsCards: Card[], a: WorkstreamArena | nu
   return [...out.values(), ...arenaCo]
 }
 
+const arenaIds = (arena: WorkstreamArena | null) => (arena ? [...arena.candidates.map(x => x.task_id), arena.judge?.task_id] : [])
+
+/** Shared cards split into the framing ledger's (Define/Design or `arena` participants) and the rest (plain card rows). */
+export function splitSharedCards(shared: readonly Card[], arena: WorkstreamArena | null): { framing: Card[]; other: Card[] } {
+  const ids = arenaIds(arena)
+  const isFraming = (c: Card) => phaseRank(c) < 2 || ids.includes(c.id)
+  return { framing: shared.filter(isFraming), other: shared.filter(c => !isFraming(c)) }
+}
+
 /** The framing view: stage rows (arena participants excluded), the arena ledger, callouts and fold state. */
 export function buildFramingView(part: WorkstreamUnits, mode: WorkstreamMode, arena: WorkstreamArena | null, wsCards: Card[], designCard: Card | null, open = true): FramingViewModel {
-  const ids = arena ? [...arena.candidates.map(x => x.task_id), arena.judge?.task_id] : []
-  const stage = part.sharedCards.filter(c => !ids.includes(c.id)).sort((a, b) => phaseRank(a) - phaseRank(b) || (a.created_at || 0) - (b.created_at || 0))
+  const ids = arenaIds(arena)
+  const { framing } = splitSharedCards(part.sharedCards, arena)
+  const stage = framing.filter(c => !ids.includes(c.id)).sort((a, b) => phaseRank(a) - phaseRank(b) || (a.created_at || 0) - (b.created_at || 0))
   const rows = stage.map(c => stageRow(c, wsCards, mode, designCard))
   const ledger = arena ? arenaLedger(arena, wsCards) : null
   const { items, attn } = framingStrip(part.framing, mode)
@@ -191,7 +201,7 @@ export function buildFramingView(part: WorkstreamUnits, mode: WorkstreamMode, ar
   return {
     rows,
     arena: ledger,
-    callouts: framingCallouts(part.sharedCards, wsCards, arena),
+    callouts: framingCallouts(framing, wsCards, arena),
     report: mode.mode === 'investigate' ? { ready: mode.reportExists } : null,
     steps: items,
     foldable,

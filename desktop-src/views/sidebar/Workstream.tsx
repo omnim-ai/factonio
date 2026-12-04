@@ -14,10 +14,10 @@ import { governingTrailFromMeta, workstreamTrailRequest, workstreamTrailView } f
 import type { TrailView } from '../../pure/sidebarTrail'
 import { designApprovalState, trailDecisions } from '../../pure/trail'
 import { wsName } from '../../pure/formatters'
-import { workstreamFallbackTopic, workstreamRepoCandidates } from '../../pure/framing'
+import { splitSharedCards, workstreamFallbackTopic, workstreamRepoCandidates } from '../../pure/framing'
 import { canonicalSidebarPayload, collapsedWorkstreamHeader, initiativeBadge, sidebarCards, spinePartition, summaryCollapsedHeader, workstreamCardsRequest } from '../../pure/sidebar'
 import { collapsedWorkstreamAttentionSubtitle, unitActivePanels, workstreamDisplayName } from '../../pure/summaries'
-import { archiveWorkstreamPath, canArchiveWorkstream, cardPublishState, effectiveWsState, initiativeState, isActiveUnit, partitionWorkstreamUnits, wsBadge, wsState } from '../../pure/workstreams'
+import { archiveWorkstreamPath, canArchiveWorkstream, cardPublishState, effectiveWsState, initiativeState, isActiveUnit, partitionWorkstreamUnits, sortCards, wsBadge, wsState } from '../../pure/workstreams'
 import type { groupWorkstreams } from '../../pure/workstreams'
 import type { ApiError, Card, CardsPayload, EligiblePublish, TrailDecision, TrailPayload, WorkstreamSummary } from '../../types/domain'
 import { CardRow } from './CardRow'
@@ -29,7 +29,7 @@ import { ArchiveWorkstreamConfirm, InitiativeHeader } from './InitiativeHeader'
 import type { ArchiveTrigger } from './InitiativeHeader'
 import { PublishModal } from './PublishModal'
 import { ReportModal } from './ReportModal'
-import type { SpotlightOpts } from './RoundHistoryGroup'
+import type { RenderCard, SpotlightOpts } from './RoundHistoryGroup'
 import { TrailStrip } from './TrailStrip'
 
 type OpenMap = Readonly<Record<string, boolean>>
@@ -172,13 +172,17 @@ interface WorkstreamBodyArgs {
   stale: ReactNode
 }
 
-// The shared framing ledger shows whenever the workstream has framing cards or is an investigation.
-function framingStrip(a: WorkstreamBodyArgs, arenas: WsArenas, ledger: LedgerUi, designAwaiting: Card | null, fo: { open: boolean; toggle: () => void }) {
+// The shared framing ledger shows whenever the workstream has framing cards or is an investigation;
+// other shared cards (e.g. loose triage) keep their plain card rows outside its fold.
+function framingStrip(a: WorkstreamBodyArgs, arenas: WsArenas, ledger: LedgerUi, renderCard: RenderCard, designAwaiting: Card | null, fo: { open: boolean; toggle: () => void }) {
   const { ws, part, mode } = a
+  const arena = sharedArenaOf(arenas, part)
+  const { framing, other } = splitSharedCards(part.sharedCards, arena)
   const designCard = designShownCard(part, designAwaiting, a.designOf)
-  return part.sharedCards.length || mode.mode === 'investigate'
-    ? <InitiativeFramingStrip key="frame" ws={ws} part={part} mode={mode} open={fo.open} onToggle={fo.toggle} arena={sharedArenaOf(arenas, part)} designCard={designCard} designState={designCard ? a.designOf(designCard) || 'awaiting' : 'awaiting'} wsCards={ws.wsCards} ui={ledger} />
+  const strip = framing.length || mode.mode === 'investigate'
+    ? <InitiativeFramingStrip key="frame" ws={ws} part={part} mode={mode} open={fo.open} onToggle={fo.toggle} arena={arena} designCard={designCard} designState={designCard ? a.designOf(designCard) || 'awaiting' : 'awaiting'} wsCards={ws.wsCards} ui={ledger} />
     : null
+  return [strip, ...sortCards(other, ws.wsCards).map((c: Card) => renderCard(c, 0))]
 }
 
 function workstreamBody(a: WorkstreamBodyArgs) {
@@ -210,7 +214,7 @@ function workstreamBody(a: WorkstreamBodyArgs) {
   return <div key="body" className="fc-sb-ws-body" id={a.bodyId}>
     {[
       a.stale,
-      framingStrip(a, arenas, ledger, designAwaiting, fo),
+      ...framingStrip(a, arenas, ledger, renderCard, designAwaiting, fo),
       ...units,
       filtering ? null : <TrailStrip key="trail" workstream={ws.workstream || ''} trail={shownTrail} lazy={lazy} open={!!ui.trailOpen[key]} onToggle={() => ui.setTrailOpen({ ...ui.trailOpen, [key]: !ui.trailOpen[key] })} />
     ]}
