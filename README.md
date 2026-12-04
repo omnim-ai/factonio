@@ -227,7 +227,6 @@ git clone git@github.com:omnim-ai/factonio.git
 cd factonio
 ln -sfn "$PWD" "${HERMES_HOME:-$HOME/.hermes}/plugins/factonio"
 hermes plugins enable factonio
-hermes skills trust   # auto-loads contributor skills in .agents/skills/ (e.g. update-readme-media)
 ```
 
 ### Run tests and checks

@@ -35,10 +35,6 @@ EXPECTED_SKILLS = (
     "verify-formal",
 )
 
-EXPECTED_CONTRIBUTOR_SKILLS = (
-    "update-readme-media",
-)
-
 MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
 HTML_SRC_RE = re.compile(r"""(?:src|srcset|href)=["']([^"']+)["']""")
 

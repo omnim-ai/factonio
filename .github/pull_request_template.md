@@ -17,5 +17,5 @@
 - [ ] `python3 tools/check_repo_integrity.py` and `node --check desktop/plugin.js` pass
 - [ ] Preserves the `holdout/` Information Barrier (Build & Code Check never see `holdout/`; Behavior Check never sees `git diff`)
 - [ ] `desktop/plugin.js` uses only public `@hermes/plugin-sdk` surfaces and host theme tokens (if touched)
-- [ ] **UI / README media:** if `desktop/plugin.js` changed visually, regenerated affected screenshots/GIFs via `.agents/skills/update-readme-media/SKILL.md` (`python3 tools/capture_readme_media.py --capture`) and verified them visually (or labeled the PR `no-visual-change` and explained why)
+- [ ] **UI / README media:** if `desktop/plugin.js` changed visually, regenerated affected screenshots/GIFs (`python3 tools/capture_readme_media.py --capture`) and verified them visually (or labeled the PR `no-visual-change` and explained why)
 - [ ] Relevant docs updated, or explained why none apply

@@ -66,7 +66,7 @@ jobs:
   media:
     name: README media freshness
     # Enforces that PRs modifying Desktop UI (`desktop/plugin.js`, `desktop-src/`) or the capture harness also
-    # refresh `docs/images/` (using `.agents/skills/update-readme-media/SKILL.md`), unless the
+    # refresh `docs/images/` (using `python3 tools/capture_readme_media.py --capture`), unless the
     # PR carries the `no-visual-change` label for non-visual refactors.
     if: >-
       github.event_name == 'pull_request' &&
@@ -101,7 +101,7 @@ jobs:
             printf '%s\n' "$changed" | grep -E '^docs/images/'
             exit 0
           fi
-          echo "::error file=desktop/plugin.js::Desktop UI or capture harness changed without updating docs/images/. Follow .agents/skills/update-readme-media/SKILL.md (run 'python3 tools/capture_readme_media.py --capture --qa-dir /tmp/factonio-media-qa' and visually verify), or add the 'no-visual-change' label if the change has no visual impact."
+          echo "::error file=desktop/plugin.js::Desktop UI or capture harness changed without updating docs/images/. Run 'python3 tools/capture_readme_media.py --capture --qa-dir /tmp/factonio-media-qa' and visually verify, or add the 'no-visual-change' label if the change has no visual impact."
           exit 1
 
   tests:

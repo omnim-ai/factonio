@@ -379,7 +379,7 @@
       ],
       "scenarios": [
         "`tools/check_repo_integrity.py`, `ruff`, and `mypy` pass across the repository, including local Markdown links under `docs/`.",
-        "README, docs/architecture.md, docs/development.md and SECURITY.md document the Mechanical Verification (Harness + Formal Check on the exact `head_sha`, `mechanical_verify` receipt, fail-fast), the `gate_verify_on_ci` `auto` / `always` / `never` CI pre-gate matrix and zero-duplicate AI Verification, with every local doc link resolving (`tools/check_repo_integrity.py`)"
+        "README.md, AGENTS.md and SECURITY.md document the Mechanical Verification (Harness + Formal Check on the exact `head_sha`, `mechanical_verify` receipt, fail-fast), the `gate_verify_on_ci` `auto` / `always` / `never` CI pre-gate matrix and zero-duplicate AI Verification, with every local doc link resolving (`tools/check_repo_integrity.py`)"
       ]
     },
     {
