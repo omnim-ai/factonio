@@ -463,7 +463,8 @@ def _classify_contexts(
     return passed, failed, pending, approval_gates, automations
 
 
-def _fetch_head_branch_quietly(cwd: Path, remote: str, head_branch: Optional[str]) -> None:
+def fetch_head_branch_quietly(cwd: Path, remote: str, head_branch: Optional[str]) -> None:
+    """Fetch ``head_branch`` into ``<remote>/<head_branch>`` when it is a valid branch name; never raises on a bad one."""
     if not head_branch:
         return
     try:
@@ -498,7 +499,7 @@ def _fetch_gate_refs(
         head = validate_git_ref(str(head_sha), "head_sha")
         if verify_commit(cwd, head):
             return
-        _fetch_head_branch_quietly(cwd, remote, head_branch)
+        fetch_head_branch_quietly(cwd, remote, head_branch)
         if not verify_commit(cwd, head):
             fetch_change_head(cwd, remote, entry, change_id)
     except (ValueError, OSError, subprocess.SubprocessError):

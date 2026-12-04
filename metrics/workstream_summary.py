@@ -15,7 +15,7 @@ import unicodedata
 from datetime import datetime
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
-from ..validators import FULL_SHA_RE, OWNER_REPO_RE, WORKSTREAM_RE, validate_change_id
+from ..validators import FULL_SHA_RE, WORKSTREAM_RE, validate_change_id, validate_repo_path
 from ..vocabulary import (
     INCONCLUSIVE_VERDICTS,
     REJECT_VERDICTS,
@@ -185,6 +185,27 @@ def _merged_pr_matches(entry: Any, repo: str, number: int) -> bool:
 def key_is_merged(unit_key: Optional[str], merged_prs: Iterable[Any]) -> bool:
     ref = parse_pr_unit_key(unit_key)
     return ref is not None and any(_merged_pr_matches(entry, *ref) for entry in merged_prs)
+
+
+def _landed_local_matches(entry: Any, target: Mapping[str, Any]) -> bool:
+    """A landed local branch entry (``number`` ``None``) at exactly the target's branch and head; the target's repo
+    and destination branch must agree when the target names them."""
+    if not isinstance(entry, Mapping) or entry.get("number") is not None:
+        return False
+    if entry.get("change_id") != target.get("branch") or _low(entry.get("head_sha")) != _low(target.get("head_sha")):
+        return False
+    repo, base = _low(target.get("repo")), target.get("base_branch")
+    return (not repo or _low(entry.get("repo")) == repo) and (not base or entry.get("base_branch") == base)
+
+
+def local_target_landed(card: Card, merged_prs: Iterable[Any]) -> bool:
+    """``card``'s local branch target already landed at its exact head (a merged local ``land_change`` row)."""
+    target = card.get("local_target")
+    if not isinstance(target, Mapping) or not barrier_str(target.get("branch")):
+        return False
+    if not FULL_SHA_RE.fullmatch(_low(target.get("head_sha"))):
+        return False
+    return any(_landed_local_matches(entry, target) for entry in merged_prs)
 
 
 def _accept_inherited_key(node: Card, key: str, merged_prs: Sequence[Any]) -> bool:
@@ -506,13 +527,21 @@ def _is_verify(card: Card) -> bool:
     return norm_phase(card) in ("verify-code", "verify-behavior")
 
 
+def _is_repo_path(repo: str) -> bool:
+    try:
+        validate_repo_path(repo)
+    except ValueError:
+        return False
+    return True
+
+
 def _publish_target(card: Card) -> Optional[tuple[str, str, str]]:
     """``(repo, branch, head_sha)`` of an unpublished local Build target with a known repo, else ``None``."""
     target = card.get("local_target")
     if not isinstance(target, Mapping) or card.get("pr") or _is_verify(card):
         return None
     branch, sha, repo = barrier_str(target.get("branch")), _low(target.get("head_sha")), barrier_str(target.get("repo"))
-    if not branch or not FULL_SHA_RE.fullmatch(sha) or not repo or not OWNER_REPO_RE.fullmatch(repo):
+    if not branch or not FULL_SHA_RE.fullmatch(sha) or not repo or not _is_repo_path(repo):
         return None
     return repo, branch, sha
 
@@ -720,13 +749,14 @@ def build_unit(key: str, cards: list[Card], scope: _Scope, meta: Mapping[str, An
     kind = key.partition(":")[0] if ":" in key else key
     number, repo = _unit_pr(key, cards)
     merged = kind == "pr" and number is not None and key_is_merged(f"pr:{repo.lower()}#{number}", scope.merged_prs)
+    merged = merged or (kind == "local" and any(local_target_landed(c, scope.merged_prs) for c in cards))
     verify = _last_round_verify(cards)
     panel_ids = _active_panel_ids(verify)
     gates = canonical_or_legacy(meta, "mechanical_verifications", "deterministic_gates")
     branch = key[len("local:"):] if kind == "local" else None
     checks = unit_checks({"kind": kind, "number": number, "repo": repo, "branch": branch, "cards": cards}, gates)
     facts = {
-        "human": kind == "local" and any(can_publish(c, scope.cards, panels) for c in cards),
+        "human": kind == "local" and not merged and any(can_publish(c, scope.cards, panels) for c in cards),
         "merged": merged,
         "all_done": all(scope.bucket(c) == "done" for c in cards),
         "panel_hold": None if merged else _panel_hold(panel_ids, panels),
@@ -973,7 +1003,8 @@ def _partition(scope: _Scope, meta: Mapping[str, Any], panels: Panels
 
 def _human_turn(scope: _Scope, panels: Panels,
                 trail_rows: Optional[Sequence[Mapping[str, Any]]]) -> tuple[bool, bool]:
-    publishable = any(c.get("local_target") and can_publish(c, scope.cards, panels) for c in scope.cards)
+    publishable = any(c.get("local_target") and not local_target_landed(c, scope.merged_prs)
+                      and can_publish(c, scope.cards, panels) for c in scope.cards)
     awaiting = any(design_awaiting(c, scope.cards, trail_rows) for c in scope.cards)
     return publishable, awaiting
 

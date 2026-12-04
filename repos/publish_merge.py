@@ -129,6 +129,8 @@ def record_land(
             "delete_branch": bool(delete_branch),
             "merged": bool(res.get("merged")),
             "url": res.get("url"),
+            # A local branch's destination settles its delivery unit (`trail.merged_prs_from_trail`).
+            **({"base_branch": res.get("base_branch") or gate.get("base_branch")} if isinstance(change_id, str) else {}),
             # Overrides are logged only when used so trail audits can flag them.
             **({"allow_stacked_merge": True} if allow_stacked_merge else {}),
             **({"allow_patch_continuity": True} if allow_patch_continuity else {}),
@@ -1389,6 +1391,13 @@ def _verification_refusal(entry: dict[str, Any], gate: dict[str, Any], sha: str,
                                 base_branch=base)
 
 
+def _base_refusal(gate: dict[str, Any], expected_base_branch: Optional[str]) -> Optional[str]:
+    if expected_base_branch is None or gate.get("base_branch") == expected_base_branch:
+        return None
+    return (f"Destination mismatch: landing was approved onto {expected_base_branch!r}, but the change now lands onto "
+            f"{gate.get('base_branch')!r}; request a new approval")
+
+
 def _gate_refusal(gate: dict[str, Any], sha: str, allow_stacked_merge: bool) -> Optional[str]:
     if not gate.get("ok"):
         return str(gate.get("error") or "Merge Gate inspection failed")
@@ -1405,13 +1414,15 @@ def _gate_refusal(gate: dict[str, Any], sha: str, allow_stacked_merge: bool) -> 
 def _land_via_forge(
     repo_spec: str, entry: dict[str, Any], cid: Any, res: dict[str, Any], *, expected_head_sha: Any,
     method: Any, delete_branch: bool, allow_stacked_merge: bool, workstream: Optional[str], check_trunk_drift: bool,
-    fetch: bool,
+    fetch: bool, expected_base_branch: Optional[str],
 ) -> dict[str, Any]:
     forge = res["forge"]
     try:
         if expected_head_sha is None:
             raise ValueError(f"expected_head_sha is required to land a {forge} change (exact verified HEAD)")
         sha = validate_full_sha(expected_head_sha)
+        if expected_base_branch is not None:
+            validate_default_branch(expected_base_branch)
         resolved = resolve_merge_method(repo_slug=str(entry["slug"]), override=method)
     except ValueError as exc:
         return _refusal(res, str(exc))
@@ -1419,7 +1430,8 @@ def _land_via_forge(
     gate = inspect_forge_gate(repo_spec, entry, cid, verified_head_sha=sha, check_trunk_drift=check_trunk_drift, fetch=fetch,
                                remote="origin", merge_pinned=True)
     res.update(gate=gate, head_sha=gate.get("head_sha"), url=gate.get("url"), base_branch=gate.get("base_branch"))
-    refusal = _gate_refusal(gate, sha, allow_stacked_merge) or _verification_refusal(entry, gate, sha, workstream)
+    refusal = _base_refusal(gate, expected_base_branch) or _gate_refusal(gate, sha, allow_stacked_merge) or \
+        _verification_refusal(entry, gate, sha, workstream)
     if refusal is not None:
         return _refusal(res, refusal)
     try:
@@ -1449,6 +1461,7 @@ def land_change(
     record_trail: bool = True,
     card_id: Optional[str] = None,
     actor: str = "orchestrator",
+    expected_base_branch: Optional[str] = None,
 ) -> dict[str, Any]:
     """Land one verified Change at its exact HEAD on the repository's forge and record one ``land_change`` row.
 
@@ -1457,11 +1470,14 @@ def land_change(
     allowance); the forge Merge Gate must be clean, the Verify state at that SHA must pass (local verification for
     a local branch), and the adapter lands it by ``method`` (`config.resolve_merge_method`) onto its base. The trail
     row keeps ``change_id``, ``head_sha``, ``landed_sha``, ``method``, ``delete_branch`` and ``merged`` even when
-    the branch is kept. An invalid ``change_id`` raises ``ValueError`` before any forge call or row."""
+    the branch is kept. An invalid ``change_id`` raises ``ValueError`` before any forge call or row.
+    ``expected_base_branch`` (GitLab / local only) refuses landing onto any other destination."""
     entry = get_repo(repo_spec)
     forge = repo_forge_id(entry)
     cid = validate_change_id(change_id, forge=forge)
     if forge == "github":
+        if expected_base_branch is not None:
+            raise ValueError("expected_base_branch is not supported on the github forge")
         return {**merge_pr(
             repo_spec, int(cid), expected_head_sha=expected_head_sha, method=method,
             delete_branch=delete_branch, workstream=workstream, allow_patch_continuity=allow_patch_continuity,
@@ -1479,7 +1495,8 @@ def land_change(
     else:
         _land_via_forge(repo_spec, entry, cid, res, expected_head_sha=expected_head_sha, method=method,
                         delete_branch=bool(delete_branch), allow_stacked_merge=allow_stacked_merge,
-                        workstream=workstream, check_trunk_drift=bool(check_trunk_drift), fetch=bool(fetch))
+                        workstream=workstream, check_trunk_drift=bool(check_trunk_drift), fetch=bool(fetch),
+                        expected_base_branch=expected_base_branch)
     if record_trail:
         record_land(repo_spec, cid, res, expected_head_sha=res.get("expected_head_sha"),
                     method=res.get("method"), delete_branch=bool(delete_branch),

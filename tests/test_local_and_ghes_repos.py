@@ -684,6 +684,29 @@ class TestForgeRouting(unittest.TestCase):
             self.assertEqual((out["merged"], out["refused"], lands.call_count), (True, False, 1), out)
             self.assertEqual(lands.call_args.args[0].expected_head_sha, sha)
 
+    def test_patch_id_fetches_fork_mr_head_when_its_source_branch_collides_with_a_target_branch(self):
+        from factonio.adapters.forges.gitlab import GitLabForgeAdapter
+        from factonio.ports import ChangeState
+        from factonio.repos import add_repo, inspect_pr_patch_id
+
+        with isolated_hermes_home() as home:
+            remote, checkout = home / "remote.git", home / "work" / "gl"
+            seed = _local_git(home, "seed", branch="main")
+            _git(home, "init", "--bare", "-q", str(remote))
+            _git(seed, "push", "-q", str(remote), "main")
+            _git(home, "clone", "--no-local", "-q", str(remote), str(checkout))
+            with _git_env():
+                sha = _commit(seed, {"fork.txt": "fork\n"}, "MR head")
+            _git(seed, "push", "-q", str(remote), f"{sha}:refs/merge-requests/7/head")
+            add_repo("https://gitlab.com/grp/sub/app", local_path=str(checkout), clone=False, inspect_remote=False)
+            live = ChangeState(forge="gitlab", change_id=7, state="open", head_sha=sha, head_branch="main",
+                               base_branch="main", mergeable=True, approved=True)
+            with mock.patch.object(GitLabForgeAdapter, "inspect_change", return_value=live):
+                out = inspect_pr_patch_id("grp-sub-app", 7, fetch=True)
+            self.assertTrue(out["ok"], out)
+            self.assertEqual(out["head_sha"], sha)
+            self.assertTrue(out["patch_id"])
+
     def test_local_forge_lands_the_exact_verified_head_and_keeps_provenance(self):
         from factonio.repos import add_repo, land_change
         from tests._repo_fixtures import _trail_rows
@@ -715,10 +738,36 @@ class TestForgeRouting(unittest.TestCase):
             rows = _trail_rows("land_change")
             self.assertEqual([r["result"] for r in rows], ["merged", "refused", "refused"])
             ev = rows[0]["evidence"]
-            self.assertEqual({k: ev[k] for k in ("change_id", "head_sha", "landed_sha", "method", "delete_branch",
-                                                 "merged", "url")},
-                             {"change_id": "feat/x", "head_sha": sha, "landed_sha": main, "method": "squash",
-                              "delete_branch": False, "merged": True, "url": None})
+            self.assertEqual({k: ev[k] for k in ("change_id", "head_sha", "base_branch", "landed_sha", "method",
+                                                 "delete_branch", "merged", "url")},
+                             {"change_id": "feat/x", "head_sha": sha, "base_branch": "main", "landed_sha": main,
+                              "method": "squash", "delete_branch": False, "merged": True, "url": None})
+
+    def test_landed_local_branches_project_into_workstream_settlement_whether_kept_or_deleted(self):
+        from factonio.repos import add_repo, land_change
+        from factonio.trail import merged_prs_from_trail
+
+        with isolated_hermes_home() as home:
+            repo = _local_git(home, branch="main")
+            shas = {}
+            with _git_env():
+                for branch, name in (("feat/kept", "k.txt"), ("feat/gone", "g.txt")):
+                    _git(repo, "checkout", "-q", "-b", branch, "main")
+                    shas[branch] = _commit(repo, {name: "x\n"}, branch)
+                _git(repo, "checkout", "-q", "main")
+            add_repo("local/app", local_path=str(repo))
+            for branch, delete in (("feat/kept", False), ("feat/gone", True)):
+                seed_local_verification("local/app", branch, shas[branch], "main")
+                with _git_env(), mock.patch("factonio.repos._run_gh", _NoGh()):
+                    out = land_change("local-app", branch, expected_head_sha=shas[branch], delete_branch=delete,
+                                      workstream="t-pub")
+                self.assertTrue(out["merged"], out)
+            land_change("local-app", "feat/kept", expected_head_sha="b" * 40, workstream="t-pub")  # refused row
+            self.assertEqual(merged_prs_from_trail(["t-pub", "other"]), {
+                "t-pub": [{"repo": "local/app", "number": None, "change_id": b, "head_sha": shas[b],
+                           "base_branch": "main"} for b in ("feat/gone", "feat/kept")],
+                "other": [],
+            })
 
 
 class TestOfflineLocalFlow(unittest.TestCase):

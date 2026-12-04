@@ -1239,6 +1239,43 @@ class TestPolicyGate(unittest.TestCase):
             self.assertTrue(_tool("factonio_publish_change")(self.publish_args)["published"])
         self.assertEqual(fake.call_args.kwargs["base_branch"], "main")
 
+    def test_local_landing_approval_binds_and_enforces_its_destination_branch(self):
+        from factonio.repos import add_repo, update_repo
+        from tests._repo_fixtures import _commit, _git, _git_env, seed_local_verification
+        from tests.test_local_and_ghes_repos import _local_git
+
+        checkout = _local_git(self.home, "loc", branch="main")
+        with _git_env():
+            _git(checkout, "branch", "release")
+            _git(checkout, "checkout", "-qb", "feature/x")
+            sha = _commit(checkout, {"new.txt": "feature\n"}, "feature")
+            _git(checkout, "checkout", "-q", "main")
+        add_repo("local/app", local_path=str(checkout))
+        seed_local_verification("local/app", "feature/x", sha, "release")
+        args = {"repo": "local-app", "change_id": "feature/x", "expected_head_sha": sha, "delete_branch": False}
+        release = _git(checkout, "rev-parse", "release").strip()
+
+        prompt = self._approve("factonio_land_change", args)["message"]
+        self.assertIn("onto branch main", prompt)
+        before = self.gate.escalation_key("factonio_land_change", args)
+        update_repo("local-app", default_branch="release")  # redirect after consent: the approval no longer matches
+        self.assertNotEqual(self.gate.escalation_key("factonio_land_change", args), before)
+        self._refused_before_domain("factonio_land_change", args)
+
+        self._approve("factonio_land_change", args)  # approved onto release, then redirected after clearance
+        real_consume = self.gate.consume_authorized_escalation
+
+        def consume_then_redirect(key: Any) -> bool:
+            ok = real_consume(key)
+            update_repo("local-app", default_branch="main")
+            return ok
+
+        with mock.patch.object(self.gate, "consume_authorized_escalation", side_effect=consume_then_redirect):
+            res = _tool("factonio_land_change")(args)
+        self.assertEqual((res["merged"], res["refused"]), (False, True), res)
+        self.assertIn("Destination mismatch", res["error"])
+        self.assertEqual(_git(checkout, "rev-parse", "release").strip(), release)
+
     def test_e2e_hermes_denial_timeout_or_cancel_leaves_handlers_closed(self):
         for answer in ("deny", "timeout", "cancelled"):
             for tool, args in (("factonio_land_change", self.merge_args), ("factonio_publish_change", self.publish_args)):

@@ -37,7 +37,7 @@ from .git_ops import (
     verify_commit,
 )
 from .forge import FORGE_ERRORS, fetch_change_head, inspect_forge_change, is_github, repo_forge, repo_identity
-from .pr_gate import inspect_pr_gate
+from .pr_gate import fetch_head_branch_quietly, inspect_pr_gate
 from .registry import registered_checkout
 
 # Patch seams (`factonio.repos._run_gh`, ...) resolve through the package facade at call time.
@@ -90,11 +90,15 @@ def inspect_pr_patch_id(
 
 
 def _fetch_patch_id_refs(
-    cwd: Path, remote: str, base_branch: str, head: str, head_branch: Any, entry: Optional[dict[str, Any]],
+    cwd: Path, remote: str, base_branch: str, head: str, head_branch: Optional[str], entry: Optional[dict[str, Any]],
     pr_number: int,
 ) -> None:
     fetch_branch(cwd, remote, base_branch)
-    if not verify_commit(cwd, head) and not (head_branch and fetch_branch(cwd, remote, str(head_branch))):
+    if verify_commit(cwd, head):
+        return
+    fetch_head_branch_quietly(cwd, remote, head_branch)
+    # A fork's source branch may share a target branch name: fetching it succeeds without the exact head.
+    if not verify_commit(cwd, head):
         fetch_change_head(cwd, remote, entry, int(pr_number))
 
 

@@ -857,7 +857,8 @@ _UNATTENDED_PLATFORMS = frozenset({"webhook", "msgraph_webhook", "api_server"})
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 
 # Every effect-bearing input of one gated call, normalized identically in the hook and the handler:
-# land:    (tool, slug, change_id, head_sha, method, delete_branch, allow_patch_continuity, allow_stacked_merge, fetch)
+# land:    (tool, slug, change_id, head_sha, method, delete_branch, allow_patch_continuity, allow_stacked_merge, fetch,
+#           destination) - destination is the local forge's registered default branch, else None (the Change's base)
 # publish: (tool, slug, branch, head_sha, base_branch, title, body, draft, remote)
 EscalationKey = tuple[Any, ...]
 _MERGE_FLAGS: tuple[tuple[str, bool], ...] = (
@@ -929,13 +930,17 @@ def _strict_flag(args: dict[str, Any], name: str, default: bool) -> bool:
 
 
 def _land_binding(entry: dict[str, Any], args: dict[str, Any]) -> Optional[tuple[Any, ...]]:
-    """The validated change id (a number, or a local branch name on the local forge) plus method and flags."""
+    """The validated change id (a number, or a local branch name on the local forge) plus method and flags, and the
+    destination a local branch lands onto (the registered default branch, so a later edit cannot redirect it)."""
     raw = args.get("change_id")
     if raw is None or isinstance(raw, bool):
         return None
-    change_id = validate_change_id(raw, forge=resolve_repo_forge_id(entry))
+    forge = resolve_repo_forge_id(entry)
+    change_id = validate_change_id(raw, forge=forge)
     method = resolve_merge_method(repo_slug=str(entry["slug"]), repo=entry, override=args.get("method"))
-    return (str(change_id), method, *(_strict_flag(args, name, default) for name, default in _MERGE_FLAGS))
+    flags = (_strict_flag(args, name, default) for name, default in _MERGE_FLAGS)
+    destination = validate_default_branch(str(entry.get("default_branch") or "main")) if forge == "local" else None
+    return (str(change_id), method, *flags, destination)
 
 
 def _publish_base(entry: dict[str, Any], args: dict[str, Any]) -> Optional[str]:
@@ -1094,10 +1099,12 @@ def _interactive_human() -> bool:
 def _approval_message(key: EscalationKey) -> str:
     """The prompt shows exactly what the escalation key binds."""
     if key[0] == "factonio_land_change":
-        _, slug, target, sha, method, *flags = key
+        _, slug, target, sha, method, *flags, destination = key
         shown = ", ".join(f"{name}={value}" for (name, _), value in zip(_MERGE_FLAGS, flags, strict=True))
         shown_target = f"#{target}" if str(target).isdigit() else f"branch {target}"
-        return f"Land change {shown_target} in {slug} at head {sha} with method {method} ({shown}); merge_policy is ask."
+        onto = f" onto branch {destination}" if destination is not None else ""
+        return (f"Land change {shown_target} in {slug}{onto} at head {sha} with method {method} ({shown}); "
+                "merge_policy is ask.")
     _, slug, branch, sha, base, title, body, draft, remote = key
     return (f"Publish branch {branch} of {slug} at head {sha} to remote {remote} as a change to base_branch {base} "
             f"titled {title!r} (draft={draft}, body: {len(body)} chars); publish_policy is ask.")
@@ -1180,13 +1187,15 @@ def _tool_land_change(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         raise ValueError("change_id must be a change number or local branch name, not a boolean")
     if change_id is None:
         raise ValueError("change_id is required")
-    # An approved call runs the method resolved at approval time, even if the repo's merge_method changed since.
+    # An approved call runs the method resolved at approval time, even if the repo's merge_method changed since,
+    # and refuses to land a local branch anywhere but the destination the human approved.
     method = cleared_key[4] if cleared_key is not None else args.get("method")
     return land_change(
         str(args["repo"]),
         change_id,
         expected_head_sha=args.get("expected_head_sha"),
         method=method,
+        expected_base_branch=cleared_key[-1] if cleared_key is not None else None,
         **flags,
         **_domain_trail_kwargs(args),
     )

@@ -445,6 +445,23 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
         stale = {**pr_gate, "status": "fail", "ts": "1970-01-01T00:00:00.5Z"}
         self.assertEqual(self._ws(pr_cards, {"mechanical_verifications": [stale]})["units"][0]["badge"], "Passed")
 
+    def test_nested_repo_publishes_and_a_landed_local_branch_settles_at_its_exact_head(self):
+        target = {"repo": "group/sub/app", "branch": "feat/z", "head_sha": SHA, "base_branch": "main"}
+        cards = [_wire("b", "build", at=1, local_target=target),
+                 _wire("c", "verify-code", at=2, local_target=target, verdict="pass"),
+                 _wire("h", "verify-behavior", at=3, local_target=target, verdict="pass")]
+        self.assertEqual(self._ws(cards)["units"][0]["badge"], "Ready to publish")
+        landed = {"repo": "group/sub/app", "number": None, "change_id": "feat/z", "head_sha": SHA, "base_branch": "main"}
+        ws = self._ws(cards, {"merged_prs": [landed]})
+        unit = ws["units"][0]
+        self.assertEqual((unit["badge"], unit["merged"], unit["is_complete"], ws["human_turn"], ws["human_badge"]),
+                         ("Merged", True, True, False, None))
+        for other in ({"head_sha": "d" * 40}, {"base_branch": "release"}, {"repo": "group/other"},
+                      {"change_id": "feat/q"}, {"number": 4}):
+            with self.subTest(other=other):
+                unsettled = self._ws(cards, {"merged_prs": [{**landed, **other}]})["units"][0]
+                self.assertEqual((unsettled["badge"], unsettled["merged"]), ("Ready to publish", False))
+
     def test_session_ordering_and_counts(self):
         from factonio.metrics.workstream_summary import clip_line, order_workstreams, served_line, session_counts
 
