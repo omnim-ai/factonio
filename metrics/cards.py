@@ -312,15 +312,16 @@ def _repo_aliases(repos: Mapping[str, Any]) -> dict[str, str]:
     return aliases
 
 
-def _registry_snapshot() -> tuple[dict[str, Any], Any]:
-    """``(repos, default_max_retries)`` read-only from the root profile; fail-closed ``({}, None)``."""
+def _registry_snapshot() -> tuple[Optional[dict[str, Any]], Any]:
+    """``(repos, default_max_retries)`` read-only from the root profile; fail-closed ``(None, None)`` when the
+    registry is unreadable (an absent ``repos.json`` reads as ``{}``)."""
     try:
         repos = _facade().list_repos()
         default_max = _facade().resolve_default_max_retries()
     except (ImportError, OSError, ValueError, TypeError) as exc:  # the enrichment degrades; /cards never fails
         _facade().logger.debug("factonio metrics: repo registry unavailable: %s", exc)
-        return {}, None
-    return (repos if isinstance(repos, dict) else {}), default_max
+        return None, None
+    return (repos if isinstance(repos, dict) else None), default_max
 
 
 _UNIT_FIELDS = (
@@ -461,7 +462,8 @@ def _resolve_workstreams(
             snapshots = _load_snapshots(conn, db_path, workstream_ids, assignee)
     trail_modes = _facade().workstream_modes_from_trail(workstream_ids, db_path=trail_db)
     runs_root = _facade().get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / "runs"
-    repos, default_max = _registry_snapshot() if workstream_ids else ({}, None)
+    registry, default_max = _registry_snapshot() if workstream_ids else ({}, None)
+    repos = registry if registry is not None else {}
     trail_repos = _facade().workstream_repos_from_trail(workstream_ids, db_path=trail_db)
     # Merge correlation spans every workstream card, so closure never depends on the displayed page (`limit`).
     snapshot_rows = [row for snap in snapshots.values() if snap is not None for row in snap[0]]
@@ -485,7 +487,11 @@ def _resolve_workstreams(
             entry["read_only"] = True
             entry["report_exists"] = _report_exists(runs_root, workstream)
         repo_cards = _repo_cards(snapshot, page_by_workstream.get(workstream, []))
-        entry["repo"] = _resolve_workstream_repo(workstream, repo_cards, trail_repos.get(workstream), repos)
+        # Fail closed before any fallback: an unreadable snapshot, `repos.json` or `trail.db` (governing ``None``).
+        stores_readable = snapshot is not None and registry is not None and governing.get(workstream) is not None
+        entry["repo"] = (
+            _resolve_workstream_repo(workstream, repo_cards, trail_repos.get(workstream), repos) if stores_readable else None
+        )
         entry["max_retries"] = _resolve_repo_max_retries(
             workstream, repo_cards, trail_repos.get(workstream), repos, default_max
         )
@@ -689,7 +695,7 @@ def _status_unresolved(
     if named:
         snapshots = _load_snapshots(conn, db_path, named, assignee)
         snapshot_rows = [row for snap in snapshots.values() if snap is not None for row in snap[0]]
-        registry = repos if repos is not None else _registry_snapshot()[0]
+        registry = repos if repos is not None else (_registry_snapshot()[0] or {})
         merged = _facade().merged_prs_from_trail(
             named, card_prs_by_workstream=_collect_card_prs_by_workstream([*cards, *snapshot_rows]),
             repo_aliases=_repo_aliases(registry), db_path=trail_db,

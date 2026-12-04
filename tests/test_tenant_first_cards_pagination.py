@@ -684,27 +684,40 @@ class TestWorkstreamsApi(unittest.TestCase):
             self.assertNotIn("holdout", json.dumps(summary).lower())
             self.assertEqual([p.read_bytes() for p in stores], before)
 
-    def test_pre_pr_repo_degrades_on_unreadable_stores(self):
+    def test_pre_pr_repo_fails_closed_on_each_unreadable_store(self):
+        registry = json.dumps({"acme-api": {"repo": "acme/api"}})
         with isolated_hermes_home() as home:
             data = self._seed_repo_board(home, {"ws-stamp": ("- Repository: `acme/web`\n", None),
-                                                "acme-api-feature": ("", None)}, "{not json")
-            (data / "trail.db").write_bytes(b"not sqlite" * 50)
-            before = sorted((p.name, p.read_bytes()) for p in data.iterdir())
+                                                "acme-api-feature": ("", None)}, registry)
             client = _api_client()
+            healthy = {"ws-stamp": "acme/web", "acme-api-feature": "acme/api"}
+            failed = dict.fromkeys(healthy)
 
-            def repos() -> dict[str, Any]:
-                resp = client.get("/api/plugins/factonio/workstreams?session_id=sess_r")
-                self.assertEqual(resp.status_code, 200, resp.text)
-                return {w["workstream"]: w["repo"] for w in resp.json()["workstreams"]}
+            def repos() -> tuple[dict[str, Any], dict[str, Any]]:
+                summary = client.get("/api/plugins/factonio/workstreams?session_id=sess_r")
+                page = client.get("/api/plugins/factonio/cards?session_id=sess_r")
+                self.assertEqual((summary.status_code, page.status_code), (200, 200), summary.text + page.text)
+                return ({w["workstream"]: w["repo"] for w in summary.json()["workstreams"]},
+                        {ws: e["repo"] for ws, e in page.json()["workstreams"].items()})
 
-            self.assertEqual(repos(), {"ws-stamp": "acme/web", "acme-api-feature": None})
+            self.assertEqual(repos(), (healthy, healthy))  # absent trail.db is healthy, not unreadable
+            self.assertFalse((data / "trail.db").exists(), "a missing trail.db is never created")
+            (data / "repos.json").write_text("{not json", "utf-8")
+            self.assertEqual(repos(), (failed, failed), "corrupt repos.json")
+            (data / "repos.json").write_text(registry, "utf-8")
+            (data / "trail.db").write_bytes(b"not sqlite" * 50)
+            self.assertEqual(repos(), (failed, failed), "corrupt trail.db")
+            (data / "trail.db").unlink()
             with mock.patch("factonio.metrics.cards.query_workstreams_cards", return_value=("unreadable", {}, {})):
-                self.assertEqual(repos(), {"ws-stamp": None, "acme-api-feature": None})
+                self.assertEqual(repos(), (failed, failed), "unreadable kanban snapshot")
+            self.assertEqual(repos(), (healthy, healthy))
+            before = sorted((p.name, p.read_bytes()) for p in data.iterdir())
             (home / "kanban.db").chmod(0o000)
             try:
-                self.assertEqual(repos(), {})
-                resp = client.get("/api/plugins/factonio/cards?workstream=ws-stamp")
-                self.assertEqual((resp.status_code, resp.json()["workstreams"]["ws-stamp"]["repo"]), (200, None))
+                self.assertEqual(repos(), ({}, {}))
+                for ws in healthy:  # a valid registry prefix never stands in for an unreadable kanban.db
+                    resp = client.get(f"/api/plugins/factonio/cards?workstream={ws}")
+                    self.assertEqual((resp.status_code, resp.json()["workstreams"][ws]["repo"]), (200, None), ws)
             finally:
                 (home / "kanban.db").chmod(0o600)
             self.assertEqual(sorted((p.name, p.read_bytes()) for p in data.iterdir()), before)
