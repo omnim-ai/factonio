@@ -167,7 +167,7 @@ class TestDevcontainerRunner(unittest.TestCase):
     def _run(self, fakes: Any, repo: Path, *, cwd: Path | None = None, env: dict[str, str] | None = None) -> Any:
         write_repo_file(repo, ".devcontainer/devcontainer.json", DEVCONTAINER_JSON)
         with _session("devcontainer", repo) as session:
-            return session, session.run(["make", "test"], cwd=cwd or repo, timeout=30, env=env)
+            return session, session.run(["make", "test"], cwd=cwd or repo, timeout=30, env=env or {})
 
     def test_session_lifecycle_targets_one_labelled_container_and_removes_it(self) -> None:
         with fake_toolchain(DEVCONTAINER_TOOLS) as (repo, fakes):
