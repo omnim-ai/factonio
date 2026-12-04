@@ -160,7 +160,7 @@ function restErrorMatch(e: Record<string, unknown>, err: unknown) {
 }
 
 // The HTTP status and raw body of a rejected ctx.rest call (status may be NaN for network errors).
-function restErrorParts(err: unknown): { status: number; body: unknown } {
+export function restErrorParts(err: unknown): { status: number; body: unknown } {
   const e = recordOr(err)
   const status = Number(e.statusCode ?? e.status ?? fieldOf(e.response, 'status'))
   const body = e.body ?? e.data ?? fieldOf(e.response, 'data')
@@ -205,11 +205,11 @@ export function rigorHint(draft: { default_rigor?: string | null }, defaults: Re
 function ciPreGateBase(effective: string | null, rigor: string) {
   if (effective === 'auto') {
     return rigor === 'high'
-      ? 'High-rigor PRs wait for GitHub CI before AI checks run — this repository is high rigor, so its PRs wait.'
-      : 'High-rigor PRs wait for GitHub CI before AI checks run; this repository is standard, so automated checks run locally.'
+      ? 'High-rigor PRs wait for CI before AI checks run — this repository is high rigor, so its PRs wait.'
+      : 'High-rigor PRs wait for CI before AI checks run; this repository is standard, so automated checks run locally.'
   }
-  if (effective === 'always') return 'Every PR waits for GitHub CI before AI checks run.'
-  if (effective === 'never') return 'Automated checks run locally only; GitHub CI is checked at the Merge Gate.'
+  if (effective === 'always') return 'Every PR waits for CI before AI checks run.'
+  if (effective === 'never') return 'Automated checks run locally only; CI is checked at the Merge Gate.'
   return null
 }
 

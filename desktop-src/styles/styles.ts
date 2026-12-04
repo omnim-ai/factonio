@@ -1090,6 +1090,44 @@ button.fc-sb-lg-row:hover { background: var(--ui-row-hover-background); }
 .fc-sb-detail .fc-sb-callout[data-tone="warn"] { border-left-color: var(--fc-sb-warn); }
 .fc-vf-why { margin: 0; font-size: 11px; line-height: 1.4; color: var(--ui-text-secondary); overflow-wrap: anywhere; }
 .fc-vf-why b { font-weight: 600; color: var(--ui-text-primary); }
+/* Merge Gate card: the Mechanical Verification check-group anatomy (header + pill over a CI | Reviews | Branch grid) */
+.fc-vf-gate::before { top: calc(var(--vf-head-h) / 2); }
+.fc-vf-gate .fc-vf-ck > .v { white-space: normal; overflow-wrap: anywhere; }
+@container fc-sb (min-width: 266px) { .fc-vf-ck-grid[data-cols="2"] { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+/* gate cell / row states: none + unchecked (neutral), outdated (an earlier head), unknown (forge unreachable), warn (needs a human) */
+.fc-vf-ck[data-state="none"] .fc-sb-i, .fc-vf-ck[data-state="none"] > .v, .fc-vf-ck[data-state="unchecked"] .fc-sb-i, .fc-vf-ck[data-state="unchecked"] > .v,
+.fc-vf-ck[data-state="outdated"] .fc-sb-i, .fc-vf-ck[data-state="outdated"] > .v { color: var(--ui-text-tertiary); font-weight: 500; }
+.fc-vf-ck[data-state="unknown"], .fc-vf-ck[data-state="warn"] { background: color-mix(in srgb, var(--fc-sb-warn) 8%, transparent); }
+.fc-vf-ck[data-state="unknown"] .fc-sb-i, .fc-vf-ck[data-state="unknown"] > .v,
+.fc-vf-ck[data-state="warn"] .fc-sb-i, .fc-vf-ck[data-state="warn"] > .v { color: var(--fc-sb-warn-text); font-weight: 600; }
+.fc-vf-ck-row[data-state="none"] .fc-sb-i, .fc-vf-ck-row[data-state="unchecked"] .fc-sb-i, .fc-vf-ck-row[data-state="outdated"] .fc-sb-i { color: var(--ui-text-tertiary); }
+.fc-vf-ck-row[data-state="unknown"] .fc-sb-i, .fc-vf-ck-row[data-state="unknown"] .fc-vf-ck-row-val,
+.fc-vf-ck-row[data-state="warn"] .fc-sb-i, .fc-vf-ck-row[data-state="warn"] .fc-vf-ck-row-val { color: var(--fc-sb-warn-text); font-weight: 600; }
+.fc-vf-ck-row[data-state="pass"] .fc-vf-ck-row-val { color: var(--fc-sb-success-text); }
+/* the CI check list inside the expanded CI row: the hook-row anatomy */
+.fc-vf-ck-row > .fc-vf-ci-checks { margin-left: 13px; }
+.fc-vf-hook[data-state="queued"] .fc-vf-hook-name, .fc-vf-hook[data-state="skipped"] .fc-vf-hook-name { color: var(--ui-text-tertiary); }
+.fc-vf-hook-opt { flex: none; font-size: 10px; color: var(--ui-text-tertiary); }
+/* AI checks held for CI: one row under the Code | Behavior grid that jumps to the Merge Gate (the one home of CI) */
+.fc-vf-hold { width: 100%; display: flex; align-items: center; gap: 5px; min-width: 0; min-height: 24px; padding: 3px 8px; border: 0; border-top: 1px solid var(--ui-stroke-tertiary); border-radius: 0 0 5px 5px; background: color-mix(in srgb, var(--fc-sb-warn) 8%, transparent); color: var(--fc-sb-warn-text) !important; font-size: 10.5px; font-weight: 600; text-align: left; cursor: pointer; }
+.fc-vf-hold[data-tone="bad"] { background: color-mix(in srgb, var(--dt-destructive) 8%, transparent); color: var(--fc-sb-danger-text) !important; }
+.fc-vf-hold:hover { background: color-mix(in srgb, var(--fc-sb-warn) 15%, transparent); }
+.fc-vf-hold[data-tone="bad"]:hover { background: color-mix(in srgb, var(--dt-destructive) 14%, transparent); }
+.fc-vf-hold:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: -2px; }
+.fc-vf-hold .fc-sb-i { width: 10px; height: 10px; }
+.fc-vf-hold-t { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.fc-vf-hold-go { flex: none; font-weight: 500; color: var(--ui-text-secondary); white-space: nowrap; }
+.fc-vf-hold .fc-sb-chev { width: 10px; height: 10px; }
+.fc-vf-verify:has(.fc-vf-hold) .fc-vf-vf-grid { border-radius: 0; }
+/* freshness + Refresh in the Merge Gate detail footer; the button keeps one width so Refreshing… never shifts layout */
+.fc-sb-detail-fresh { flex: none; font-size: 10.5px; color: var(--ui-text-tertiary); white-space: nowrap; font-variant-numeric: tabular-nums; }
+.fc-sb-detail-fresh[data-tone="warn"] { color: var(--fc-sb-warn-text); font-weight: 600; }
+.fc-sb-btn.fc-sb-refresh { height: 22px; min-width: 88px; justify-content: center; padding: 0 7px; font-size: 11px; color: var(--ui-text-secondary); }
+.fc-sb-btn.fc-sb-refresh:hover:not(:disabled) { color: var(--ui-text-primary); }
+.fc-sb-btn.fc-sb-refresh:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 1px; }
+.fc-sb .fc-sb-btn.fc-sb-refresh:disabled { opacity: 1; cursor: default; background: transparent; color: var(--ui-text-tertiary); border-style: dashed; }
+.fc-sb-btn.fc-sb-refresh:disabled .fc-sb-ico { animation: fc-sb-rot 1s linear infinite; }
+@media (prefers-reduced-motion: reduce) { .fc-sb-btn.fc-sb-refresh:disabled .fc-sb-ico { animation: none; } }
 
 /* the one contextual detail popover, inline beneath its spine stage: an upward caret, an inset accent bar */
 .fc-sb-detail { --fc-detail-edge: color-mix(in srgb, var(--fc-tone, var(--ui-stroke-primary, var(--ui-stroke-secondary))) 45%, var(--ui-stroke-primary, var(--ui-stroke-secondary))); position: relative; overflow: visible; margin-left: 16px; min-width: 0; display: flex; flex-direction: column; gap: 6px; padding: 7px 8px 7px 11px; border: 1px solid var(--fc-detail-edge); border-radius: 6px; --fc-detail-bg: linear-gradient(var(--ui-bg-card, transparent), var(--ui-bg-card, transparent)), var(--ui-bg-elevated, var(--ui-bg-sidebar)); background: var(--fc-detail-bg); font-size: 11.5px; }

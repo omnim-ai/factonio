@@ -103,6 +103,13 @@ describe('stages', () => {
     expect(defaultUnitStage(null, 'pass', 'yes')).toBe('')
     expect(defaultUnitStage([], null, false)).toBe('')
   })
+  test('a blocked or unreachable Merge Gate opens the gate only when no earlier stage is urgent', () => {
+    expect(defaultUnitStage(['implement'], 'fail', false, true)).toBe('build')
+    expect(defaultUnitStage([], 'fail', false, true)).toBe('checks')
+    expect(defaultUnitStage([], 'pass', false, true)).toBe('gate')
+    expect(defaultUnitStage([], 'pass', false, 'yes')).toBe('')
+    expect(defaultUnitStage([], 'pass', false, false)).toBe('')
+  })
 })
 
 describe('git icon', () => {

@@ -167,7 +167,7 @@ export interface DecisionRowProps {
 }
 
 // Attention rows get a red accent for hard failures / gate loosening, amber otherwise; other rows none.
-// A Mechanical Verification receipt waiting on GitHub CI stays amber outside Attention too.
+// A Mechanical Verification receipt waiting on CI stays amber outside Attention too.
 const waitingOnCi = (d: TrailDecision) => isMechanicalVerifyDecision(d.decision) && low(d.result) === 'pending'
 
 function decisionAccent(d: TrailDecision, importance: TrailImportance, findings: TrailAuditFindingView[]) {

@@ -62,13 +62,13 @@ const ciPreGateOf = (v: unknown) => (isCiPreGate(v) ? v : null)
 export const headShaOf = (v: unknown): string | null => (typeof v === 'string' && HEX_SHA.test(v) ? v.toLowerCase() : null)
 
 // Canonical `owner-repo` slug (the backend's `repo_slug`): `acme/api` and `acme-api` name one repository.
-const repoKey = (r: unknown) => low(r).replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64)
+export const canonicalRepoKey = (r: unknown): string => low(r).replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 64)
 
 // A repo-scoped Unit only takes a receipt naming the same repository (a repo-less receipt never matches),
 // so same-number PRs from distinct repositories in one workstream never share Mechanical Verification.
 function gateMatchesUnit(g: Wire, unit: UnitCheckTarget, gateRepo: unknown) {
-  const want = repoKey(unit.repo)
-  if (want && repoKey(gateRepo) !== want) return false
+  const want = canonicalRepoKey(unit.repo)
+  if (want && canonicalRepoKey(gateRepo) !== want) return false
   if (unit.kind === 'pr') return g.target_mode === 'pr' && posInt(unit.number) && g.pr_number === unit.number
   return unit.kind === 'local' && g.target_mode === 'local' && typeof g.branch === 'string' && g.branch === unit.branch
 }
@@ -206,7 +206,7 @@ function mechanicalCheckFields(g: Wire, counts: Wire) {
 }
 
 // Live entries carry `check_groups[k].started_at / duration_s`; completed summaries `check_group_durations[k]`.
-function checkGroupTiming(g: Wire, key: CheckGroupKey): CheckTiming {
+function checkGroupTiming(g: Wire, key: CheckGroupKey | 'ci'): CheckTiming {
   const p = recordOr(recordOr(g.check_groups)[key])
   return { startedAt: isoOrNull(p.started_at), durationS: durationOrNull(p.duration_s ?? recordOr(g.check_group_durations)[key]) }
 }
@@ -319,20 +319,20 @@ function failReason(n: NormalizedGate, harness: CheckGroupState, formal: CheckGr
   if (n.loosened) return `Gate Loosening detected (${plural(n.findings || 1, 'finding', 'findings')})`
   if (harness.state === 'fail') return harnessFailText(n, harness)
   if (formal.state === 'fail') return formalFailText(n)
-  if (ci.state === 'fail') return failedText('GitHub CI', ci.n)
+  if (ci.state === 'fail') return failedText('CI', ci.n)
   return n.harnessFailed.length > 0 ? mechanicalCheckReason(n) : 'Mechanical Verification failed'
 }
 
 function gateReason(n: NormalizedGate, status: string, harness: CheckGroupState, formal: CheckGroupState, ci: CheckGroupState): [string | null, string | null] {
   if (status === 'fail') return ['AI checks held', failReason(n, harness, formal, ci)]
   if (status === 'pending' && ci.state !== 'pending' && harness.state === 'pending') return ['Waiting for the Harness', null]
-  if (status === 'pending') return ['Waiting on GitHub CI', `${plural(n.ciPending, 'check', 'checks')} pending`]
+  if (status === 'pending') return ['Waiting on CI', `${plural(n.ciPending, 'check', 'checks')} pending`]
   if (status === 'skipped') return ['No Harness in this repository', 'AI checks run directly']
   return [null, null]
 }
 
 // Without a Harness only the Harness check group is skipped: a failing or pending receipt, failing Mechanical
-// Checks (or GitHub CI) still hold the Unit; the overall `skipped` display is reserved for an otherwise clean receipt.
+// Checks (or CI) still hold the Unit; the overall `skipped` display is reserved for an otherwise clean receipt.
 function noHarnessStatus(status: string, ciState: string, harness: unknown) {
   if (status !== 'pass' && status !== 'skipped') return status
   if (harness === 'fail') return 'fail'
@@ -382,8 +382,7 @@ function buildAfterGate(unit: UnitCheckTarget, n: NormalizedGate) {
 function checksLead(n: NormalizedGate, status: string, fastPath: boolean, groups: [CheckGroupState, CheckGroupState, CheckGroupState]): [string | null, string | null] {
   const [lead, reason] = gateReason(n, status, ...groups)
   if (lead) return [lead, reason]
-  if (fastPath) return ['Behavior Check covered by Harness', reason]
-  return status === 'pass' && n.targetMode === 'local' ? ['Local branch', 'GitHub CI skipped'] : [lead, reason]
+  return fastPath ? ['Behavior Check covered by Harness', reason] : [lead, reason]
 }
 
 // null when no receipt matches the Unit, or when its newest Build started after the receipt (a Retry
@@ -417,20 +416,32 @@ export const QUEUED_CHECKS: UnitChecks = Object.freeze({
 // The always-visible stage: the resolved checks, else the canonical `queued` view.
 export const displayUnitChecks = (checks: UnitChecks | null | undefined): UnitChecks => checks ?? QUEUED_CHECKS
 
-const CHECK_GROUP_KEYS: readonly CheckGroupKey[] = ['harness', 'formal', 'ci']
-
-const PENDING_ORDER: readonly CheckGroupKey[] = ['ci', 'harness', 'formal']
+// Mechanical Verification is local-only: remote CI lives on the Merge Gate (`pure/ci.ts`).
+const CHECK_GROUP_KEYS: readonly CheckGroupKey[] = ['harness', 'formal']
 
 const checkGroupState = (c: UnitChecks, k: CheckGroupKey) => c[k].state
 
-// The check group holding blocked checks: the first failing one (Harness → Formal → CI), else the first
-// pending one (CI → Harness → Formal). Unblocked checks hold nothing.
+// The check group holding blocked checks: the first failing one (Harness → Formal), else the first
+// pending one. Unblocked checks, or checks held only by the CI pre-gate, hold nothing.
 export function blockingCheckGroup(c: UnitChecks): CheckGroupKey | null {
   if (!c.blocked) return null
-  return CHECK_GROUP_KEYS.find(k => checkGroupState(c, k) === 'fail') ?? PENDING_ORDER.find(k => checkGroupState(c, k) === 'pending') ?? null
+  return CHECK_GROUP_KEYS.find(k => checkGroupState(c, k) === 'fail') ?? CHECK_GROUP_KEYS.find(k => checkGroupState(c, k) === 'pending') ?? null
 }
 
-const CHECK_GROUP_LABEL: Readonly<Record<CheckGroupKey, string>> = { harness: 'Harness', formal: 'Formal Check', ci: 'GitHub CI' }
+const LOCAL_HOLD: ReadonlySet<unknown> = new Set(['fail', 'pending'])
+
+/** Checks held only by the CI pre-gate: Harness and Formal are clear while CI waits or fails. */
+export const ciOnlyHold = (c: UnitChecks): boolean =>
+  c.blocked && LOCAL_HOLD.has(c.ci.state) && !LOCAL_HOLD.has(c.harness.state) && !LOCAL_HOLD.has(c.formal.state)
+
+/** The local-only Mechanical Verification view: a CI pre-gate hold shows on AI Verification, never here. */
+export function localChecksView(c: UnitChecks): UnitChecks {
+  if (!ciOnlyHold(c)) return c
+  const skipped = c.harness.state === 'skipped'
+  return { ...c, status: skipped ? 'skipped' : 'pass', blocked: false, lead: skipped ? 'No Harness in this repository' : null, reason: null }
+}
+
+const CHECK_GROUP_LABEL: Readonly<Record<CheckGroupKey, string>> = { harness: 'Harness', formal: 'Formal Check' }
 
 const CHECK_GROUP_TONE: Readonly<Record<string, string>> = { pass: 'ok', fast: 'ok', fail: 'bad', pending: 'run', running: 'run' }
 
@@ -444,8 +455,6 @@ const ofTotal = (n: string | null, what: string) => {
 const HARNESS_DETAIL: Readonly<Record<string, string>> = { pass: 'All required hooks passed', fast: 'Fast-path: Behavior Check covered by Harness', fail: 'Harness failed', pending: 'Waiting for the Harness', skipped: 'No Harness in this repository', queued: 'Waiting to start', running: 'Running required hooks' }
 
 const FORMAL_DETAIL: Readonly<Record<string, string>> = { pass: 'Formal specs in sync with this commit', fail: 'Formal Check failed or out of sync', pending: 'Waiting for the Formal Check', skipped: 'No formal specs declared', queued: 'Waiting to start', running: 'Checking formal specs' }
-
-const CI_DETAIL: Readonly<Record<string, string>> = { pass: 'GitHub CI passed', fail: 'GitHub CI failed', pending: 'Waiting on GitHub CI', skipped: 'GitHub CI skipped', queued: 'Waiting to start', running: 'Checking GitHub CI' }
 
 const fixed = (table: Readonly<Record<string, string>>, state: string) => (Object.hasOwn(table, state) ? table[state]! : 'Status unknown')
 
@@ -464,19 +473,10 @@ function harnessDetail(c: UnitChecks) {
   return ofTotal(h.n, 'hooks') ?? fixed(HARNESS_DETAIL, h.state)
 }
 
-function ciDetail(ci: UnitChecks['ci']) {
-  const counts = ci.state === 'skipped' ? null : ofTotal(ci.n, 'checks')
-  const base = counts ?? fixed(CI_DETAIL, ci.state)
-  return ci.policy ? `${base} · CI pre-gate ${ci.policy}` : base
-}
+const checkGroupDetail = (c: UnitChecks, k: CheckGroupKey) => (k === 'harness' ? harnessDetail(c) : fixed(FORMAL_DETAIL, c.formal.state))
 
-function checkGroupDetail(c: UnitChecks, k: CheckGroupKey) {
-  if (k === 'harness') return harnessDetail(c)
-  return k === 'formal' ? fixed(FORMAL_DETAIL, c.formal.state) : ciDetail(c.ci)
-}
-
-// The 3-row Mechanical Verification breakdown: Title Case values, a scrubbed one-line summary per check group (only
-// counts, CI pre-gate policy and fixed phrases), and the `Held` lead / reason on the blocking check group.
+// The 2-row Mechanical Verification breakdown: Title Case values, a scrubbed one-line summary per check group (only
+// counts and fixed phrases), and the `Held` lead / reason on the blocking check group.
 export function checkGroupRows(c: UnitChecks): CheckGroupRow[] {
   const values = checkValues(c)
   const blocking = blockingCheckGroup(c)

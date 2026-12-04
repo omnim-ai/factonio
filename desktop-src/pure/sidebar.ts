@@ -59,14 +59,15 @@ export const cardsOfStage = (cards: readonly Card[], stage: UnitStage): Card[] =
 export const isUnitStage = (v: unknown): v is UnitStage => typeof v === 'string' && (UNIT_STAGES as readonly string[]).includes(v)
 
 // The stage whose detail strip opens by itself: the first current-round card that needs the user,
-// then blocked Mechanical Verification, then a branch ready to publish. Running and passing units stay calm.
-export function defaultUnitStage(urgentPhases: unknown, checksStatus: unknown, publishReady: unknown): UnitStage | '' {
+// then blocked Mechanical Verification, then a blocked or unreachable Merge Gate, then a branch ready to publish.
+// Running and passing units stay calm.
+export function defaultUnitStage(urgentPhases: unknown, checksStatus: unknown, publishReady: unknown, gateUrgent: unknown = false): UnitStage | '' {
   for (const phase of arrayOr(urgentPhases)) {
     const stage = stageOfPhase(phase)
     if (stage) return stage
   }
   if (checksStatus === 'fail') return 'checks'
-  return publishReady === true ? 'gate' : ''
+  return publishReady === true || gateUrgent === true ? 'gate' : ''
 }
 
 const URGENT_FLOW = new Set(['attention', 'needs_input'])

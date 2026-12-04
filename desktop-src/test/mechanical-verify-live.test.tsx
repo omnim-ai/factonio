@@ -204,11 +204,11 @@ describe('rendered Mechanical Verification stage', () => {
     expect(u.head).toEqual([null, 'Queued', 'queued', 'true'])
     const s = u.stage
     expect([s.status, s.tone, s.running, s.slow, s.pill, s.meta, s.sweeps]).toEqual(['queued', 'wait', null, null, 'Queued', null, 0])
-    expect(s.cells).toEqual([['harness', 'queued', 'Queued', null, null], ['formal', 'queued', 'Queued', null, null], ['ci', 'queued', 'Queued', null, null]])
+    expect(s.cells).toEqual([['harness', 'queued', 'Queued', null, null], ['formal', 'queued', 'Queued', null, null]])
     expect(u.aria).toContain('Mechanical Verification Queued')
     const p = u.pop
     expect([p.stage, p.title]).toEqual(['checks', 'Mechanical Verification · Queued'])
-    expect(p.rows.map(row => row.slice(0, 3))).toEqual([['harness', 'queued', 'Queued'], ['formal', 'queued', 'Queued'], ['ci', 'queued', 'Queued']])
+    expect(p.rows.map(row => row.slice(0, 3))).toEqual([['harness', 'queued', 'Queued'], ['formal', 'queued', 'Queued']])
     expect([p.hooksList, p.hooks, p.sha]).toEqual([null, [], null])
   })
 
@@ -226,7 +226,7 @@ describe('rendered Mechanical Verification stage', () => {
     // A running stage past 60s wears the calm amber highlight.
     expect(s.slow).toBe('true')
     expect(s.label).toBe('Mechanical Verification Running, 2m 18s, slow')
-    expect(s.cells).toEqual([['harness', 'running', '5/7', '2m 18s', 'true'], ['formal', 'queued', 'Queued', null, null], ['ci', 'queued', 'Queued', null, null]])
+    expect(s.cells).toEqual([['harness', 'running', '5/7', '2m 18s', 'true'], ['formal', 'queued', 'Queued', null, null]])
     expect(u.aria).toContain('Mechanical Verification Running')
   })
 
@@ -259,19 +259,19 @@ describe('rendered Mechanical Verification stage', () => {
     expect(u.head.slice(0, 3)).toEqual(['ok', 'Passed', 'done'])
     const s = u.stage
     expect([s.status, s.running, s.slow, s.pill, s.meta, s.sweeps]).toEqual(['pass', null, null, 'Passed', '2m 18s', 0])
-    expect(s.cells).toEqual([['harness', 'pass', '3/3', '1m 36s', null], ['formal', 'pass', 'Passed', '42s', null], ['ci', 'skipped', 'Skipped', null, null]])
+    expect(s.cells).toEqual([['harness', 'pass', '3/3', '1m 36s', null], ['formal', 'pass', 'Passed', '42s', null]])
     const p = u.pop
     expect(p.hooks.map(h => h.slice(1))).toEqual([['pass', 'ruff-static', '5m 0s', null, false], ['pass', 'panel-consensus-formal', '42s', null, false]])
-    expect(p.rows.map(row => row[3])).toEqual([null, null, null])
+    expect(p.rows.map(row => row[3])).toEqual([null, null])
   })
 
   test('an older backend without timings omits timers and hooks', () => {
     const u = r.units.legacy
     const s = u.stage
     expect([s.pill, s.meta, s.slow]).toEqual(['Passed', null, null])
-    expect(s.cells.map(cell => cell[3])).toEqual([null, null, null])
+    expect(s.cells.map(cell => cell[3])).toEqual([null, null])
     expect([u.pop.hooksList, u.pop.hooks]).toEqual([null, []])
-    expect(u.pop.rows.map(row => row[2])).toEqual(['3/3', 'Passed', 'Skipped'])
+    expect(u.pop.rows.map(row => row[2])).toEqual(['3/3', 'Passed'])
     expect(JSON.stringify(u)).not.toContain('—')
   })
 

@@ -525,7 +525,7 @@ describe('partitionWorkstreamUnits', () => {
     expect(p.sharedVisible).toEqual([def])
     expect(p.framing).toEqual({ define: 'done', design: 'skipped', defaultOpen: false })
     expect(p.units.length).toBe(1)
-    const { flow, rounds, cards: uc, visible, firstAt, checks, ...rest } = u
+    const { flow, rounds, cards: uc, visible, firstAt, checks, mergeGate: _gate, ...rest } = u
     expect(rest).toEqual({ key: 'pr:acme/api#7', kind: 'pr', number: 7, repo: 'Acme/API', url: PR.url, branch: null, title: 'Add thing', fixRounds: 0, maxFixRounds: null, merged: false, publishReady: false, publishIds: [], panelHold: null, activePanelIds: [], state: 'done', tone: 'ok', badge: 'Passed', word: 'passed', isComplete: true })
     expect(ids(uc)).toEqual(['i1', 'vd', 'vb'])
     expect(visible).toEqual([])
@@ -615,7 +615,7 @@ describe('partitionWorkstreamUnits', () => {
     expect(statusOf(fail)).toEqual(['attention', 'bad', 'Blocked', 'mechanical verification blocked', false])
     expect([fail.checks?.status, fail.flow.checks]).toEqual(['fail', 'fail'])
     const pend = partitionWorkstreamUnits([i1, vd(), vb()], null, { mechanical_verifications: [gate({ status: 'pending' })] }, [], null)
-    expect(statusOf(pend.units[0] as Unit)).toEqual(['gate_wait', 'warn', 'Waiting on CI', 'waiting on GitHub CI', false])
+    expect(statusOf(pend.units[0] as Unit)).toEqual(['gate_wait', 'warn', 'Waiting on CI', 'waiting on CI', false])
     expect(pend.summaryText).toBe('1 PR · 1 active')
     const ok = unitOf([i1, vd(), vb()], { mechanical_verifications: [gate({ status: 'pass' })] })
     expect(statusOf(ok)).toEqual(['done', 'ok', 'Passed', 'passed', true])

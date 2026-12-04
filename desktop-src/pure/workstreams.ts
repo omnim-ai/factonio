@@ -1,7 +1,8 @@
-import type { Card, CardArenaTagView, CardCallout, FramingSteps, LooseCard, LooseCards, PrRef, PublishPanel, TrailDecision, Unit, UnitChecks, UnitCore, UnitFixLoop, UnitFlow, UnitFlowInput, UnitGate, UnitPrChip, UnitRetry, UnitRound, UnitStatusView, UnitSummaryPart, VerifyLanes, VerifyPhase, WorkstreamGroup, WorkstreamUnits } from '../types/domain'
+import type { Card, CardArenaTagView, CardCallout, FramingSteps, LooseCard, LooseCards, PrRef, PublishPanel, TrailDecision, Unit, UnitChecks, UnitCore, UnitFixLoop, UnitFlow, UnitFlowInput, UnitGate, UnitMergeGate, UnitPrChip, UnitRetry, UnitRound, UnitStatusView, UnitSummaryPart, VerifyLanes, VerifyPhase, WorkstreamGroup, WorkstreamUnits } from '../types/domain'
 import { ANSI_RE, FULL_SHA_RE, REPO_PATH, arrayOr, barrierStr, canonicalField, cardText, fieldOf, isPlainRecord, needsInput, recordOr, stripTag } from './barrier'
 import { latestCard, posInt } from './cards'
 import { workstreamMechanicalVerifications } from './checkTimers'
+import { isLegacyGateMeta, resolveUnitMergeGate } from './ci'
 import { resolveUnitMechanicalVerification } from './checks'
 import { ARCHIVE_DETAIL_MAX, PHASE_LABEL, PHASE_RANK, QUEUED, STATUS_FILTERS, WORKSTREAM_SLUG_RE, WS_RANK } from './constants'
 import { cardChangeUrl, changeUrlRepo } from './forge'
@@ -531,7 +532,7 @@ function runningStatus(running: Card): UnitStatusView {
 
 function checksHoldStatus(checks: string | null): UnitStatusView | null {
   if (checks === 'fail') return { state: 'attention', tone: 'bad', badge: 'Blocked', word: 'mechanical verification blocked' }
-  if (checks === 'pending') return { state: 'gate_wait', tone: 'warn', badge: 'Waiting on CI', word: 'waiting on GitHub CI' }
+  if (checks === 'pending') return { state: 'gate_wait', tone: 'warn', badge: 'Waiting on CI', word: 'waiting on CI' }
   return null
 }
 
@@ -601,6 +602,25 @@ function checkFacts(rounds: readonly UnitRound[], merged: boolean, checks: UnitC
   }
 }
 
+const CI_CLEAR: ReadonlySet<unknown> = new Set(['pass', 'none'])
+
+// A green Unit never sits above a non-green Merge Gate: failing CI blocks, an unreachable forge reads
+// `CI unavailable`, and CI still running, waiting or outdated reads `Waiting on CI` (only once a forge snapshot exists).
+function gateStatus(status: UnitStatusView, gate: UnitMergeGate | null): UnitStatusView {
+  if (!gate?.snapshot || status.state !== 'done') return status
+  if (gate.unreachable) return { state: 'attention', tone: 'warn', badge: 'CI unavailable', word: 'CI unavailable' }
+  if (gate.ci.state === 'fail') return { state: 'attention', tone: 'bad', badge: 'Blocked', word: 'CI failed' }
+  return CI_CLEAR.has(gate.ci.state) ? status : { state: 'gate_wait', tone: 'warn', badge: 'Waiting on CI', word: 'waiting on CI' }
+}
+
+// The Unit's live Merge Gate (open remote Change only) and the badge it may hold back from green.
+function withMergeGate(unit: UnitCore, flow: UnitFlow, wsMeta: unknown): Unit {
+  const mergeGate = resolveUnitMergeGate({ ...unit, flow }, recordOr(wsMeta).change_gates, isLegacyGateMeta(wsMeta))
+  const status = gateStatus(unit, mergeGate)
+  const held = status.state !== unit.state
+  return { ...unit, state: status.state, tone: status.tone, badge: status.badge, word: status.word, isComplete: unit.isComplete && !held, flow, mergeGate }
+}
+
 function buildUnit(key: string, cards: Card[], wsCards: LooseCards, o: UnitBuildOpts): Unit {
   const kind = unitKindOf(key)
   const pr = unitPr(key, cards)
@@ -640,7 +660,7 @@ function buildUnit(key: string, cards: Card[], wsCards: LooseCards, o: UnitBuild
     isComplete: unitIsComplete(status, facts),
     firstAt: cards[0]
   }
-  return { ...unit, flow: computeUnitFlow(unit, o.panels, merged, o.maxFixRounds, checks) }
+  return withMergeGate(unit, computeUnitFlow(unit, o.panels, merged, o.maxFixRounds, checks), o.wsMeta)
 }
 
 export const STEP_WORD: Readonly<Record<string, string>> = { done: 'done', running: 'running', queued: 'queued', attention: 'needs action', awaiting: 'awaiting', skipped: 'skipped' }

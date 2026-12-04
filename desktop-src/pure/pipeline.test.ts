@@ -27,8 +27,8 @@ describe('word tables', () => {
     expect(CHECK_GROUP_WORD).toEqual({ pass: 'Passed', fast: 'Fast-path', fail: 'Failed', pending: 'Waiting', skipped: 'Skipped', queued: 'Queued', running: 'Running' })
     expect(VF_ICON).toEqual({ done: 'check', queued: 'ring', pending: 'ring', held: 'dash', fast: 'bolt', attention: 'x', needs_input: 'ring', running: 'ring' })
     expect(CK_WORD).toEqual({ pass: 'Passed', fail: 'Blocked', pending: 'Running', skipped: 'Skipped', queued: 'Queued', running: 'Running' })
-    expect(CK_ICON).toEqual({ pass: 'check', fast: 'bolt', fail: 'x', pending: 'ring', skipped: 'dash', queued: 'ring', running: 'ring' })
-    expect(CK_SR).toEqual({ pass: 'passed', fast: 'passed, fast-path', fail: 'failed', pending: 'waiting', skipped: 'skipped', queued: 'queued', running: 'running' })
+    expect(CK_ICON).toEqual({ pass: 'check', fast: 'bolt', fail: 'x', pending: 'ring', skipped: 'dash', queued: 'ring', running: 'ring', none: 'dash', unchecked: 'dash', outdated: 'ring', unknown: 'ring', warn: 'ring' })
+    expect(CK_SR).toEqual({ pass: 'passed', fast: 'passed, fast-path', fail: 'failed', pending: 'waiting', skipped: 'skipped', queued: 'queued', running: 'running', none: 'no checks', unchecked: 'not checked', outdated: 'outdated', unknown: 'unknown', warn: 'needs a human' })
     expect(CK_SHIELD_MARK).toEqual({ pass: 'M4.2 6.1 5.5 7.4 7.9 4.8', fail: 'M4.6 4.6l2.8 2.8M7.4 4.6 4.6 7.4', pending: 'M6 4.2V6.3l1.3.8', skipped: 'M4.4 6h3.2', fast: 'M6.4 3.6 4.6 6.3h1.6L5.6 8.4l1.8-2.7H5.8z' })
   })
 })
@@ -115,18 +115,8 @@ describe('pipelineChecks', () => {
 describe('checkValues', () => {
   const cv = (ci: [string, string | null], harness: [string, string | null], formal = 'pass') =>
     checkValues(checks({ ci: { state: ci[0], n: ci[1], policy: null, ...T0 }, harness: { state: harness[0], n: harness[1], ...T0 }, formal: { state: formal, ...T0 } }))
-  test('CI Title Case word plus optional ratio', () => {
-    expect(cv(['pass', null], ['pass', null])).toEqual({ ci: 'Passed', harness: 'Passed', formal: 'Passed' })
-    expect(cv(['pass', '6/6'], ['pass', null]).ci).toBe('Passed 6/6')
-    expect(cv(['fail', '1/4'], ['pass', null]).ci).toBe('Failed 1/4')
-    expect(cv(['pending', '4/6'], ['pass', null]).ci).toBe('Waiting 4/6')
-    expect(cv(['pending', null], ['pass', null]).ci).toBe('Waiting')
-    expect(cv(['pending', ''], ['pass', null]).ci).toBe('Waiting')
-    expect(cv(['skipped', '2/2'], ['pass', null]).ci).toBe('Skipped')
-    expect(cv(['fast', null], ['pass', null]).ci).toBe('fast')
-    expect(cv(['toString', '1/2'], ['pass', null]).ci).toBe('toString 1/2')
-    expect(cv(['queued', null], ['pass', null]).ci).toBe('Queued')
-    expect(cv(['running', '1/3'], ['pass', null]).ci).toBe('Running 1/3')
+  test('local-only: the values never carry a CI key, whatever CI reads', () => {
+    for (const state of ['pass', 'fail', 'pending', 'skipped', 'running']) expect(cv([state, '1/2'], ['pass', null])).toEqual({ harness: 'Passed', formal: 'Passed' })
   })
   test('harness ratio, fast reads Passed, otherwise its Title Case state', () => {
     expect(cv(['pass', null], ['pass', '4/4']).harness).toBe('4/4')

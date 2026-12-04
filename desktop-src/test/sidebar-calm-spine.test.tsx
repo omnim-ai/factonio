@@ -1,6 +1,7 @@
 // Rendered sidebar Signal Spine: stage details open inline beneath their stage, running
-// stages wear a wrapped sweep, the Mechanical Verification stage is a 3-check-group grid with a structured
-// breakdown (the blocking check group holds, validated head SHA), and popover card rows keep a chevron.
+// stages wear a wrapped sweep, the Mechanical Verification stage is a local 2-check-group grid with a structured
+// breakdown (the blocking check group holds, validated head SHA), the live Merge Gate card carries CI, and popover
+// card rows keep a chevron.
 import { describe, expect, test } from 'bun:test'
 import type { HostNode, Mounted } from './harness'
 import { byAttr, byCls, env, expandDisclosures, find, findAll, fire, get, hasCls, keydown, makeStorage, mountPane, must, normText, selectStage, textContent, unitByKey } from './harness'
@@ -98,14 +99,14 @@ describe('blocked and pending Mechanical Verification', () => {
     return { m, tree: expandDisclosures(m, m.render()) }
   }
 
-  test('blocked checks open inline beneath their stage as a 3-check-group grid with a title-case pill', () => {
+  test('blocked checks open inline beneath their stage as a local 2-check-group grid with a title-case pill', () => {
     const { tree } = open()
     const blocked = unitByKey(tree, 'pr:acme/api#85')
     expect(spineOrder(blocked)).toEqual(['build', 'checks', 'detail:checks', 'verify', 'gate'])
     expect(find(blocked, byCls('fc-vf-ck-list'))).toBeNull()
     const grid = get(blocked, byCls('fc-vf-ck-grid'))
     expect(findAll(grid, byCls('fc-vf-ck')).map(h => [h.node.props['data-check'], h.node.props['data-state'], normText(h.node)]))
-      .toEqual([['harness', 'fail', 'Harness 2/3 : failed'], ['formal', 'pass', 'Formal Passed : passed'], ['ci', 'skipped', 'CI Skipped : skipped']])
+      .toEqual([['harness', 'fail', 'Harness 2/3 : failed'], ['formal', 'pass', 'Formal Passed : passed']])
     const stage = get(blocked, hasCls('fc-vf-checks'))
     const pill = get(stage, byCls('fc-vf-ck-pill'))
     expect(normText(pill)).toBe('Blocked')
@@ -117,7 +118,7 @@ describe('blocked and pending Mechanical Verification', () => {
     const blocked = unitByKey(tree, 'pr:acme/api#85')
     const rows = breakdown(blocked)
     expect(rows.map(r => [r.check, r.state, r.expanded, r.chev, r.text])).toEqual([
-      ['harness', 'fail', 'true', true, 'Harness 2/3'], ['formal', 'pass', 'false', true, 'Formal Check Passed'], ['ci', 'skipped', 'false', true, 'GitHub CI Skipped']])
+      ['harness', 'fail', 'true', true, 'Harness 2/3'], ['formal', 'pass', 'false', true, 'Formal Check Passed']])
     // The blocking check group's expanded content is its `Held` callout, not a second summary line.
     expect(rows[0]?.sub).toBeNull()
     expect(held(blocked)).toEqual([{ kind: 'held', role: 'status', tone: 'bad', prefix: 'Held', text: 'Held AI checks held · Harness failed (2/3 checks passed)', group: 'harness' }])
@@ -150,18 +151,188 @@ describe('blocked and pending Mechanical Verification', () => {
     expect(held(bad).map(h => [h.kind, h.role, h.prefix, h.group])).toEqual([['held', 'status', 'Held', null]])
   })
 
-  test('pending CI runs the checks stage with a wrapped sweep and the CI check group holds', () => {
+  test('a CI pre-gate hold never runs Mechanical Verification: one AI Verification hold row jumps to the Merge Gate', () => {
     const { m, tree } = open()
     const wait = unitByKey(selectStage(m, tree, 'pr:acme/api#88', 'checks'), 'pr:acme/api#88')
     const stage = get(wait, hasCls('fc-vf-checks'))
-    const pill = get(stage, byCls('fc-vf-ck-pill'))
-    expect(stage.props['data-running']).toBe('true')
-    expect(findAll(stage, byCls('fc-vf-sweep-wrap')).map(h => [h.node.props['aria-hidden'], find(h.node, byCls('fc-vf-sweep')) !== null])).toEqual([['true', true]])
-    expect(normText(pill)).toBe('Running')
-    expect(breakdown(wait).filter(r => r.expanded === 'true').map(r => r.check)).toEqual(['ci'])
-    expect(held(wait).map(h => [h.group, h.tone, h.role])).toEqual([['ci', 'warn', 'status']])
-    // Running checks read blue (`run`) on the stage, its pill and its popover, like every running stage.
-    expect([stage.props['data-tone'], pill.props['data-tone'], get(wait, byCls('fc-sb-detail')).props['data-tone']]).toEqual(['run', 'run', 'run'])
+    expect([stage.props['data-running'] ?? null, normText(get(stage, byCls('fc-vf-ck-pill'))), stage.props['data-tone']]).toEqual([null, 'Passed', 'ok'])
+    expect(get(stage, byCls('fc-vf-ck-grid')).props['data-cols']).toBe('2')
+    expect(breakdown(wait).map(r => r.check)).toEqual(['harness', 'formal'])
+    expect(held(wait)).toEqual([])
+    const hold = get(wait, byCls('fc-vf-hold'))
+    expect([hold.props['data-tone'], normText(hold)]).toEqual(['warn', 'Held until CI passes Merge Gate'])
+    expect(strings(wait).join(' ')).not.toMatch(/\d+\/\d+ checks|4\/6/)
+    fire(find(wait, byCls('fc-vf-hold')))
+    const gate = unitByKey(m.render(), 'pr:acme/api#88')
+    expect(spineOrder(gate)).toEqual(['build', 'checks', 'verify', 'gate', 'detail:gate'])
+    expect(get(gate, hasCls('fc-vf-gate')).props['data-pill']).toBe('waiting')
+    expect(breakdown(gate).map(r => r.check)).toEqual(['ci', 'reviews', 'branch'])
+  })
+})
+
+describe('live Merge Gate card', () => {
+  const HEAD = 'a'.repeat(40)
+  const CHECKED = '2027-03-01T00:10:00Z'
+  const prOf = (n: number, forge = 'github') => ({ ...pr(n), head_sha: HEAD, ...(forge === 'gitlab' ? { url: `https://gitlab.example/acme/api/-/merge_requests/${n}` } : {}) })
+  const unitCards = (n: number, forge = 'github', first = 0) => {
+    const change = { forge, change_id: n, url: prOf(n, forge).url }
+    return [
+      c({ id: `i${n}`, phase: 'implement', title: `[implement] ${n}`, pr: prOf(n, forge), change, at: first }),
+      c({ id: `d${n}`, phase: 'verify-diff', verdict: 'pass', pr: prOf(n, forge), change, parents: [`i${n}`], at: first + 1 }),
+      c({ id: `b${n}`, phase: 'verify-blackbox', verdict: 'pass', pr: prOf(n, forge), change, parents: [`i${n}`], at: first + 2 }),
+    ]
+  }
+  const checksOf = (...xs: [string, string, Record<string, unknown>?][]) => ({ checks: xs.map(([name, status, o]) => ({ name, status, optional: false, duration_s: 61, ...o })) })
+  const snap = (n: number, o: Record<string, unknown> = {}) => ({
+    repo: 'acme/api', repo_slug: 'acme-api', forge: 'github', change_id: n, change_ref: `#${n}`, url: pr(n).url, state: 'open', head_sha: HEAD, ok: true,
+    has_required_checks: true, reviews: { approved: true, unresolved_threads: 0 }, branch: { mergeable: true, behind: false }, ready_to_merge: true,
+    checked_at: CHECKED, last_ok_at: CHECKED, ci: checksOf(['lint', 'pass']), ...o,
+  })
+  const LT = { repo: 'acme/api', branch: 'feat/local-gate', base_branch: 'main', head_sha: 'f'.repeat(40) }
+  const cards = [
+    ...unitCards(91), ...unitCards(92, 'gitlab', 10),
+    c({ id: 'l1', phase: 'implement', title: '[implement] local', local_target: LT, at: 20 }),
+  ]
+  const failing = snap(91, { ci: checksOf(['lint', 'pass'], ['unit tests (py3.12)', 'fail'], ['docs', 'skipped'], ['pages:preview', 'queued', { optional: true }], ['desktop-mutation', 'fail'], ['/home/me/.hermes/x', 'pass']) })
+  const unreachable = snap(92, { forge: 'gitlab', change_ref: '!92', url: prOf(92, 'gitlab').url, ok: false, error_kind: 'unreachable', head_sha: null, ci: { checks: [] }, last_ok_at: '2027-03-01T00:00:00Z' })
+  const mount = (rest?: (path: string, o?: unknown) => unknown, gates: unknown[] = [failing, unreachable]) => {
+    env.queryData = {
+      cards: { data: { cards, workstreams: { [T]: { kind: 'feature', max_retries: 3, merged_prs: [], mechanical_verifications: [], change_gates: gates } } }, isLoading: false, isError: false },
+      trail: { data: { decisions: [] }, isLoading: false, isError: false },
+    }
+    const m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo', ...(rest ? { rest } : {}) })
+    return { m, tree: expandDisclosures(m, m.render()) }
+  }
+  const cells = (unit: HostNode) => findAll(get(unit, hasCls('fc-vf-gate')), byCls('fc-vf-ck')).map(h => [h.node.props['data-check'], h.node.props['data-state'], normText(h.node)])
+  const footer = (unit: HostNode) => get(get(unit, n => spineKind(n) === 'fc-sb-detail' && n.props['data-stage'] === 'gate'), byCls('fc-sb-detail-f'))
+  const refreshBtn = (unit: HostNode) => find(unit, n => n.props['data-action'] === 'refresh-gate')
+  const flush = async () => {
+    for (let i = 0; i < 5; i++) await Promise.resolve()
+  }
+
+  test('a failing CI blocks the gate: the urgent gate opens with sorted, barrier-safe, read-only check rows', () => {
+    const { tree } = mount()
+    const u = unitByKey(tree, 'pr:acme/api#91')
+    expect(normText(get(u, byCls('fc-sb-badge')))).toBe('Blocked')
+    expect(spineOrder(u)).toEqual(['build', 'checks', 'verify', 'gate', 'detail:gate'])
+    expect(get(u, hasCls('fc-vf-gate')).props['data-tone']).toBe('bad')
+    expect(get(get(u, hasCls('fc-vf-gate')), byCls('fc-vf-ck-grid')).props['data-cols']).toBe('3')
+    expect(normText(get(get(u, hasCls('fc-vf-gate')), byCls('fc-vf-ck-pill')))).toBe('Blocked')
+    expect(cells(u)).toEqual([['ci', 'fail', 'CI 2 failed 1m 1s : failed'], ['reviews', 'pass', 'Reviews Approved : passed'], ['branch', 'pass', 'Branch Up to date : passed']])
+    expect(breakdown(u).map(r => [r.check, r.state, r.expanded, r.text])).toEqual([
+      ['ci', 'fail', 'true', 'CI 2 of 5 failed · 1m 1s'], ['reviews', 'pass', 'false', 'Reviews Approved'], ['branch', 'pass', 'false', 'Branch Up to date']])
+    const list = get(u, hasCls('fc-vf-ci-checks'))
+    expect(findAll(list, byCls('fc-vf-hook')).map(h => [h.node.props['data-state'], normText(h.node)])).toEqual([
+      ['fail', 'unit tests (py3.12) 1m 1s : failed'], ['fail', 'desktop-mutation 1m 1s : failed'], ['queued', 'pages:preview Optional 1m 1s : queued, optional'],
+      ['pass', 'lint 1m 1s : passed'], ['pass', 'Check name withheld 1m 1s : passed'], ['skipped', 'docs 1m 1s : skipped']])
+    const f = footer(u)
+    expect(findAll(u, n => n.type === 'a').map(h => [normText(h.node), h.node.props['title']])).toEqual([['#91', 'Open #91']])
+    expect(normText(get(f, byCls('fc-sb-detail-sha')))).toBe('Head aaaaaaa')
+    expect(normText(get(f, byCls('fc-sb-detail-fresh')))).toMatch(/^Checked /)
+    expect(normText(must(refreshBtn(f)).node)).toBe('Refresh')
+    expect(strings(u).join(' ')).not.toMatch(/\.hermes|\/home\//)
+  })
+
+  test('an unreachable forge reads Unknown, warns and never leaves a green badge', () => {
+    const { tree } = mount()
+    const u = unitByKey(tree, 'pr:acme/api#92')
+    expect([normText(get(u, byCls('fc-sb-badge'))), get(u, byCls('fc-sb-badge')).props['data-tone']]).toEqual(['CI unavailable', 'warn'])
+    expect(cells(u).map(x => [x[1], x[2]])).toEqual([['unknown', 'CI Unknown : unknown'], ['unknown', 'Reviews Unknown : unknown'], ['unknown', 'Branch Unknown : unknown']])
+    expect(spineOrder(u)).toEqual(['build', 'checks', 'verify', 'gate', 'detail:gate'])
+    const callout = get(u, n => n.props['data-kind'] === 'gate' && hasCls('fc-sb-callout')(n))
+    expect([callout.props['data-tone'], normText(callout)]).toEqual(['warn', "Merge Gate Couldn't reach GitLab. The gate stays closed until CI is confirmed for head aaaaaaa."])
+    const fresh = get(footer(u), byCls('fc-sb-detail-fresh'))
+    expect([fresh.props['data-tone'], normText(fresh)]).toEqual(['warn', expect.stringMatching(/^Last checked \d+[smhd] ago$/)])
+    expect(findAll(u, n => n.type === 'a').map(h => normText(h.node))).toEqual(['!92'])
+  })
+
+  test('folded units stay calm: the existing attention subtitle names the failing checks or the forge, no new chip', () => {
+    const { m } = mount()
+    let folded = m.render()
+    for (const key of ['pr:acme/api#91', 'pr:acme/api#92']) {
+      fire(find(unitByKey(folded, key), byAttr('data-action', 'toggle-unit')))
+      folded = m.render()
+    }
+    const sub = (key: string) => {
+      const u = unitByKey(folded, key)
+      return [u.props['data-open'], ...findAll(u, byCls('fc-sb-attn-sub')).map(h => [h.node.props['data-tone'], normText(h.node)]), find(u, hasCls('fc-vf-gate')) === null]
+    }
+    expect(sub('pr:acme/api#91')).toEqual(['false', ['bad', 'Merge Gate · CI failed: unit tests (py3.12), desktop-mutation'], true])
+    expect(sub('pr:acme/api#92')).toEqual(['false', ['warn', "Merge Gate · Couldn't reach GitLab"], true])
+  })
+
+  test('local branches keep the one-line gate with zero CI chrome; Mechanical Verification is local-only', () => {
+    const { tree } = mount()
+    const local = unitByKey(tree, 'local:feat/local-gate')
+    expect(find(local, hasCls('fc-vf-gate'))).toBeNull()
+    expect(normText(get(local, byAttr('data-node', 'gate')))).toMatch(/^Publish change/)
+    expect(get(get(local, hasCls('fc-vf-checks')), byCls('fc-vf-ck-grid')).props['data-cols']).toBe('2')
+    for (const key of ['pr:acme/api#91', 'pr:acme/api#92', 'local:feat/local-gate']) {
+      const text = strings(unitByKey(tree, key)).join(' ')
+      expect(text).not.toMatch(/GitHub\sCI|CI:\sSkipped/)
+    }
+    expect(strings(local).filter(x => /\bCI\b/.test(x))).toEqual([])
+  })
+
+  test('Refresh is single-flight, disables to Refreshing… and applies the fresh snapshot', async () => {
+    let resolve: (v: unknown) => void = () => undefined
+    const { m, tree } = mount(path => (path.endsWith('/refresh-gate') ? new Promise(r => { resolve = r }) : { cards: [] }))
+    fire(refreshBtn(unitByKey(tree, 'pr:acme/api#91')))
+    const busy = unitByKey(m.render(), 'pr:acme/api#91')
+    const btn = must(refreshBtn(busy)).node
+    expect([btn.props['disabled'], normText(btn), normText(get(footer(busy), byCls('fc-sb-detail-fresh')))]).toEqual([true, 'Refreshing…', 'Checking…'])
+    fire(refreshBtn(busy))
+    const posts = m.posts().filter(r => r.path.endsWith('/refresh-gate'))
+    expect(posts.map(r => [r.path, r.opts?.body])).toEqual([['/changes/acme-api/91/refresh-gate', { expected_head_sha: HEAD }]])
+    resolve({ ok: true, snapshot: snap(91, { checked_at: '2027-03-01T00:20:00Z', ci: checksOf(['lint', 'pass'], ['unit', 'pass']) }) })
+    await flush()
+    const after = unitByKey(m.render(), 'pr:acme/api#91')
+    expect(cells(after)[0]).toEqual(['ci', 'pass', 'CI Passed 2/2 1m 1s : passed'])
+    expect(normText(get(get(after, hasCls('fc-vf-gate')), byCls('fc-vf-ck-pill')))).toBe('Ready')
+    expect([must(refreshBtn(after)).node.props['disabled'], normText(must(refreshBtn(after)).node)]).toEqual([false, 'Refresh'])
+  })
+
+  test('an out-of-order (older) Refresh response is discarded', async () => {
+    const { m, tree } = mount(path => (path.endsWith('/refresh-gate') ? { ok: true, snapshot: snap(91, { checked_at: '2027-03-01T00:01:00Z', ci: checksOf(['lint', 'pass']) }) } : { cards: [] }))
+    fire(refreshBtn(unitByKey(tree, 'pr:acme/api#91')))
+    await flush()
+    expect(cells(unitByKey(m.render(), 'pr:acme/api#91'))[0]?.[1]).toBe('fail')
+  })
+
+  test('an older gateway (404 / 405) reads calmly; a 502 applies its error snapshot; 5xx keeps the last result amber', async () => {
+    for (const status of [404, 405]) {
+      const { m, tree } = mount(path => {
+        if (path.endsWith('/refresh-gate')) throw Object.assign(new Error(`HTTP ${status}`), { status, body: { detail: 'Not Found' } })
+        return { cards: [] }
+      })
+      fire(refreshBtn(unitByKey(tree, 'pr:acme/api#91')))
+      await flush()
+      const u = unitByKey(m.render(), 'pr:acme/api#91')
+      expect(normText(get(u, byCls('fc-sb-detail-note')))).toBe('Refresh is not available on this gateway; the gate updates on the next poll.')
+      expect(must(refreshBtn(u)).node.props['disabled']).toBe(true)
+      expect(cells(u)[0]?.[1]).toBe('fail')
+    }
+    const down = mount(path => {
+      if (path.endsWith('/refresh-gate')) throw Object.assign(new Error('HTTP 502'), { status: 502, body: { detail: { ok: false, error: 'Merge Gate refresh failed', snapshot: snap(91, { ok: false, head_sha: null, checked_at: '2027-03-01T00:30:00Z', ci: { checks: [] } }) } } })
+      return { cards: [] }
+    })
+    fire(refreshBtn(unitByKey(down.tree, 'pr:acme/api#91')))
+    await flush()
+    const d = unitByKey(down.m.render(), 'pr:acme/api#91')
+    expect(cells(d).map(x => x[1])).toEqual(['unknown', 'unknown', 'unknown'])
+    expect(normText(get(d, n => n.props['data-kind'] === 'gate' && hasCls('fc-sb-callout')(n)))).toMatch(/^Merge Gate Couldn't reach GitHub\./)
+    const flaky = mount(path => {
+      if (path.endsWith('/refresh-gate')) throw Object.assign(new Error('HTTP 500'), { status: 500 })
+      return { cards: [] }
+    })
+    fire(refreshBtn(unitByKey(flaky.tree, 'pr:acme/api#91')))
+    await flush()
+    const f = unitByKey(flaky.m.render(), 'pr:acme/api#91')
+    expect(cells(f)[0]?.[1]).toBe('fail')
+    expect(normText(get(f, n => n.props['data-kind'] === 'gate' && hasCls('fc-sb-callout')(n)))).toBe("Merge Gate Couldn't refresh the Merge Gate. Showing the last result.")
+    const fresh = get(footer(f), byCls('fc-sb-detail-fresh'))
+    expect([fresh.props['data-tone'], normText(fresh)]).toEqual(['warn', expect.stringMatching(/^Last checked /)])
+    expect(must(refreshBtn(f)).node.props['disabled']).toBe(false)
   })
 })
 

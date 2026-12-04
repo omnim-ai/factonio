@@ -501,7 +501,8 @@ describe('merged and passed units', () => {
       grid: kids.map(ch => ch.props['data-node'] ?? ch.props['className']),
       split: findAll(get(f, byCls('fc-vf-vf-grid')), n => typeof n.props['data-node'] === 'string').map(h => h.node.props['data-node']),
       cells: findAll(f, byCls('fc-vf-cell')).map(h => normText(get(h.node, byCls('t')))),
-      checks: findAll(f, hasClass('fc-vf-checks')).length,
+      checks: findAll(f, n => hasClass('fc-vf-checks')(n) && n.props['data-node'] === 'checks').length,
+      gateCard: findAll(f, hasClass('fc-vf-gate')).length,
       labels: findAll(f, byCls('fc-vf-l')).map(h => normText(h.node)),
       subs: findAll(f, hasClass('fc-vf-sub')).map(h => normText(h.node)),
       gate: gitOf(get(f, byAttr('data-node', 'gate'))),
@@ -543,13 +544,17 @@ describe('merged and passed units', () => {
     expect(f.split).toEqual(['code', 'behavior'])
     // Mechanical Verification always shows, Queued without a mechanical_verify receipt.
     expect(f.checks).toBe(1)
+    // An open remote PR's Merge Gate is a live check-group card.
+    expect(f.gateCard).toBe(1)
     expect(f.labels).toEqual(['Build', 'Mechanical Verification', 'AI Verification', 'Merge Gate'])
     expect(f.cells).toEqual(['Code', 'Behavior'])
-    expect(f.subs).toEqual(['Waiting'])
+    // The live gate card reads its pill (`Waiting`), never a one-line sub.
+    expect(f.subs).toEqual([])
+    expect(normText(get(get(unitByKey(tree, 'pr:acme/api#91'), hasClass('fc-vf-gate')), byCls('fc-vf-ck-pill')))).toBe('Waiting')
     expect(flowOf(unitByKey(tree, 'pr:acme/api#90')).labels).toEqual(['Build', 'Mechanical Verification', 'AI Verification', 'Merged'])
     // The spine's SVGs: the 12px check group icons of the (Queued) Mechanical Verification grid, the 12px
-    // Code | Behavior cell icons and the 16px semantic Git icon on the gate stage.
-    expect(f.svgs).toEqual([...Array(5).fill(['fc-sb-i', '0 0 12 12']), ['fc-sb-git', '0 0 16 16']])
+    // Code | Behavior cell icons, the 16px semantic Git icon on the gate stage and its CI | Reviews | Branch icons.
+    expect(f.svgs).toEqual([...Array(4).fill(['fc-sb-i', '0 0 12 12']), ['fc-sb-git', '0 0 16 16'], ...Array(3).fill(['fc-sb-i', '0 0 12 12'])])
   })
 
   test('a pre-PR next unit renders as its own unit beside the merged previous unit', () => {
