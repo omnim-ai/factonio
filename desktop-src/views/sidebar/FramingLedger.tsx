@@ -3,7 +3,7 @@ import type { KeyboardEvent, MouseEvent } from 'react'
 import type { sidebarTrail } from '../../api/queries'
 import { CardRowDuration } from '../../components/CardTimer'
 import { ReevalButton, ReevalMessage } from '../../components/DiagStrip'
-import { Icon } from '../../components/Icons'
+import { Icon, RasterScan } from '../../components/Icons'
 import { domSafe } from '../../pure/barrier'
 import type { ArenaLedgerView, FramingLedgerRow } from '../../pure/framing'
 import type { computeWorkstreamArenas, workstreamMode } from '../../pure/panels'
@@ -23,11 +23,9 @@ export interface LedgerUi {
   cardAnchorMs: number | null
 }
 
-const sweep = () => <span key="sw" className="fc-vf-sweep-wrap" aria-hidden="true"><span className="fc-vf-sweep" /></span>
-
 function rowCells(row: FramingLedgerRow, anchorMs: number | null) {
   return [
-    <span key="d" className="fc-sb-sdot" aria-hidden="true" />,
+    row.tone === 'run' ? <RasterScan key="d" /> : <span key="d" className="fc-sb-sdot" aria-hidden="true" />,
     row.role === 'judge' ? <span key="r" className="fc-sb-lg-role">{'judge'}</span> : null,
     row.sameVendor ? <span key="sv" className="fc-sb-lg-same" title="Same vendor as a candidate" aria-label="same vendor as a candidate"><Icon name="attention" size={10} /></span> : null,
     <span key="n" className="fc-sb-lg-name" data-mono={row.role === 'stage' ? undefined : 'true'}>{row.label}</span>,
@@ -41,7 +39,6 @@ export function LedgerRow({ row, ui, arena }: { row: FramingLedgerRow; ui: Ledge
   const c = row.card
   const open = !!c && !!ui.cardOpen[c.id]
   const drawerId = `fc-sb-card-${domSafe(row.key)}`
-  const running = row.tone === 'run'
   const cells = rowCells(row, ui.cardAnchorMs)
   return <article className="fc-sb-lg-item" data-id={c?.id} data-role={row.role} data-open={String(open)} onKeyDown={(e: KeyboardEvent) => {
       if (e?.key === 'Escape' && open && c) {
@@ -51,7 +48,7 @@ export function LedgerRow({ row, ui, arena }: { row: FramingLedgerRow; ui: Ledge
     }}>
     {c
       ? <button key="row" type="button" className="fc-sb-lg-row" data-action="toggle-card" data-tone={row.tone} aria-expanded={open ? 'true' : 'false'} aria-controls={open ? drawerId : undefined} title={row.title} onClick={(e: MouseEvent) => { e?.stopPropagation?.(); ui.toggleCard(c.id) }}>
-        {[...cells, <Icon key="c" name="chev" className="fc-sb-chev" />, running ? sweep() : null]}
+        {[...cells, <Icon key="c" name="chev" className="fc-sb-chev" />]}
       </button>
       : <div key="row" className="fc-sb-lg-row" data-tone={row.tone} title={row.title}>{cells}</div>}
     {open && c ? <CardDrawer key="drawer" ctx={ui.ctx} card={c} id={drawerId} trail={ui.trail} panel={null} mode={ui.mode} arena={arena} publish={null} onReport={ui.onReport} cardAnchorMs={ui.cardAnchorMs} /> : null}

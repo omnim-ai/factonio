@@ -76,7 +76,10 @@ function stageView(u: HostNode) {
   const s = must(find(u, hasCls('fc-vf-checks')), 'Mechanical Verification stage').node
   return {
     status: s.props['data-status'], tone: s.props['data-tone'], running: s.props['data-running'] ?? null, slow: slowOf(s),
-    pill: textOf(s, 'fc-vf-ck-pill'), meta: textOf(s, 'fc-vf-meta'), sweeps: findAll(s, byCls('fc-vf-sweep-wrap')).length,
+    pill: textOf(s, 'fc-vf-ck-pill'), meta: textOf(s, 'fc-vf-meta'), sweeps: findAll(s, n => /sweep/.test(String(n.props['className'] ?? ''))).length,
+    // Spine nodes (each with its Raster Scan count) and each cell's cue: a Raster Scan or its static icon.
+    nodes: findAll(s, byCls('fc-vf-node')).filter(h => h.anc.at(-1) === s).map(h => findAll(h.node, byCls('fc-mtx')).length),
+    icons: findAll(s, byCls('fc-vf-ck')).map(({ node: h }) => (find(h, byCls('fc-mtx')) ? 'mtx' : find(h, byCls('fc-sb-i'))?.node.props['data-icon'] ?? null)),
     label: must(find(s, byAttr('data-action', 'select-stage')), 'stage trigger').node.props['aria-label'],
     cells: findAll(s, byCls('fc-vf-ck')).map(({ node: h }) => [h.props['data-check'], h.props['data-state'], textOf(h, 'v'), textOf(h, 'fc-vf-ck-dur'), slowOf(h)]),
   }
@@ -203,7 +206,7 @@ describe('rendered Mechanical Verification stage', () => {
     const u = r.units.pre
     expect(u.head).toEqual([null, 'Queued', 'queued', 'true'])
     const s = u.stage
-    expect([s.status, s.tone, s.running, s.slow, s.pill, s.meta, s.sweeps]).toEqual(['queued', 'wait', null, null, 'Queued', null, 0])
+    expect([s.status, s.tone, s.running, s.slow, s.pill, s.meta, s.sweeps, s.nodes, s.icons]).toEqual(['queued', 'wait', null, null, 'Queued', null, 0, [], ['ring', 'ring']])
     expect(s.cells).toEqual([['harness', 'queued', 'Queued', null, null], ['formal', 'queued', 'Queued', null, null]])
     expect(u.aria).toContain('Mechanical Verification Queued')
     const p = u.pop
@@ -222,7 +225,9 @@ describe('rendered Mechanical Verification stage', () => {
     const u = r.units.live
     expect(u.head).toEqual(['info', 'Verifying', 'running', 'true'])
     const s = u.stage
-    expect([s.status, s.tone, s.running, s.pill, s.meta, s.sweeps]).toEqual(['running', 'run', 'true', 'Running', '2m 18s', 1])
+    expect([s.status, s.tone, s.running, s.pill, s.meta, s.sweeps, s.nodes]).toEqual(['running', 'run', 'true', 'Running', '2m 18s', 0, [1]])
+    // The running Harness cell scans in place of its ring; the queued Formal cell keeps its static ring.
+    expect(s.icons).toEqual(['mtx', 'ring'])
     // A running stage past 60s wears the calm amber highlight.
     expect(s.slow).toBe('true')
     expect(s.label).toBe('Mechanical Verification Running, 2m 18s, slow')
@@ -258,7 +263,7 @@ describe('rendered Mechanical Verification stage', () => {
     const u = r.units.passed
     expect(u.head.slice(0, 3)).toEqual(['ok', 'Passed', 'done'])
     const s = u.stage
-    expect([s.status, s.running, s.slow, s.pill, s.meta, s.sweeps]).toEqual(['pass', null, null, 'Passed', '2m 18s', 0])
+    expect([s.status, s.running, s.slow, s.pill, s.meta, s.sweeps, s.nodes, s.icons]).toEqual(['pass', null, null, 'Passed', '2m 18s', 0, [], ['check', 'check']])
     expect(s.cells).toEqual([['harness', 'pass', '3/3', '1m 36s', null], ['formal', 'pass', 'Passed', '42s', null]])
     const p = u.pop
     expect(p.hooks.map(h => h.slice(1))).toEqual([['pass', 'ruff-static', '5m 0s', null, false], ['pass', 'panel-consensus-formal', '42s', null, false]])
@@ -323,6 +328,33 @@ describe('Mechanical Verification styles', () => {
     expect(CSS).not.toContain('.fc-vf-checks[data-tone')
     expect(rule('.fc-sb .fc-vf-checks[data-slow="true"]')).not.toContain('background')
     expect(rule('.fc-vf-stage[data-tone="wait"]:not(.fc-vf-checks):not(.fc-vf-verify)')).toContain('border-style: dashed')
+  })
+
+  test('a slow run turns its stage tint, spine Raster Scan and slow cell Raster Scan amber; other cells stay blue', () => {
+    // The slow stage retones itself, so its border tint and spine node (both `var(--fc-tone)`) inherit amber.
+    expect(rule('.fc-sb .fc-vf-checks[data-slow="true"]')).toContain('--fc-tone: var(--fc-sb-warn)')
+    expect(rule('.fc-vf-stage[data-running="true"]')).toContain('var(--fc-tone, var(--fc-sb-run))')
+    expect(rule('.fc-mtx')).toContain('color: var(--fc-tone, var(--fc-sb-run))')
+    // Cells pin their own colour: running / pending cells blue, the slow cell amber (declared last, same specificity).
+    expect(rule('.fc-vf-ck[data-state="running"] .fc-mtx')).toContain('color: var(--fc-sb-run)')
+    expect(rule('.fc-vf-ck[data-state="pending"] .fc-mtx')).toContain('color: var(--fc-sb-run)')
+    expect(rule('.fc-vf-ck[data-slow="true"] .fc-mtx')).toContain('color: var(--fc-sb-warn)')
+    expect(CSS.indexOf('.fc-vf-ck[data-slow="true"] .fc-mtx')).toBeGreaterThan(CSS.indexOf('.fc-vf-ck[data-state="running"] .fc-mtx'))
+  })
+
+  test('a slow stage turns its running and pending cell Raster Scans amber even when the cell itself is not slow', () => {
+    // Class + attribute count: the stage-slow selectors must outrank the blue running / pending cell pins.
+    const weight = (sel: string) => (sel.match(/[.[]/g) ?? []).length
+    for (const state of ['running', 'pending']) {
+      const slowSel = `.fc-vf-checks[data-slow="true"] .fc-vf-ck[data-state="${state}"] .fc-mtx`
+      const runSel = `.fc-vf-ck[data-state="${state}"] .fc-mtx`
+      expect(rule(slowSel)).toContain('color: var(--fc-sb-warn)')
+      expect(rule(slowSel)).not.toContain('--fc-sb-run')
+      expect(weight(slowSel)).toBeGreaterThan(weight(runSel))
+    }
+    // Queued and finished cells keep their static icons: no stage-slow rule retones them.
+    expect(CSS).not.toContain('.fc-vf-checks[data-slow="true"] .fc-vf-ck[data-state="queued"]')
+    expect(CSS).not.toMatch(/\.fc-vf-checks\[data-slow="true"\] \.fc-vf-ck \.fc-sb-i/)
   })
 
   test('the hook list is compact, scrollable and ellipsizes long names', () => {
