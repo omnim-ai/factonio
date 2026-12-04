@@ -296,8 +296,8 @@ function localRoundLanded(cards: readonly LooseCard[], wsMeta: unknown): boolean
   for (const c of cards.filter(isCardObj).sort(byChrono)) {
     const t = c.local_target
     if (!isPlainRecord(t)) later.push(c)
-    else if (!heads.has(`${t.branch}\0${low(t.head_sha)}`)) {
-      heads.add(`${t.branch}\0${low(t.head_sha)}`)
+    else if (!heads.has(`${t.branch}\0${t.base_branch}\0${low(t.head_sha)}`)) {
+      heads.add(`${t.branch}\0${t.base_branch}\0${low(t.head_sha)}`)
       current = c
       later = []
     }

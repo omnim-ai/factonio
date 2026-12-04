@@ -2783,7 +2783,7 @@ function changeUrlRepo(url) {
 }
 function cardChangeUrl(card) {
   const change = card?.change;
-  return safeHttpsUrl(isPlainRecord(change) ? change.url : card?.pr?.url);
+  return isPlainRecord(change) ? safeHttpsUrl(change.url) : null;
 }
 
 // desktop-src/pure/trail.ts
@@ -2957,9 +2957,12 @@ function workflowEventPills(d, e, links, used) {
   return ctx.out;
 }
 var decisionEvidence = (d) => d?.evidence && typeof d.evidence === "object" && !Array.isArray(d.evidence) ? d.evidence : {};
+var changeIdOf = (v) => typeof v === "number" && Number.isFinite(v) || typeof v === "string" && v.trim() !== "" ? v : null;
 function changePill(e, links) {
-  const key = evHas(e, "change_id") ? "change_id" : "pr_number";
-  const v = e[key];
+  const key = changeIdOf(e.change_id) != null ? "change_id" : "pr_number";
+  const v = changeIdOf(e[key]);
+  if (v == null)
+    return null;
   if (key === "change_id" && typeof v === "string" && !/^\d+$/.test(v))
     return { key, label: "branch", text: v.slice(0, 48), title: `${key} ${v}` };
   const href = changeUrl(links, Number(v));
@@ -2978,8 +2981,9 @@ function branchPill(e) {
   return hasBase ? { key: "base_branch", label: "base branch", text: String(e.base_branch).slice(0, 32), title: `base_branch ${e.base_branch}` } : null;
 }
 function deliveryPills(e, links, out) {
-  if (evHas(e, "change_id") || evHas(e, "pr_number"))
-    out.push(changePill(e, links));
+  const change = changePill(e, links);
+  if (change)
+    out.push(change);
   if (evHas(e, "head_sha"))
     out.push({ key: "head_sha", text: String(e.head_sha).slice(0, 7), title: `head_sha ${e.head_sha}` });
   const branch = branchPill(e);
@@ -3013,8 +3017,8 @@ function otherEvidencePills(e, used, out) {
 }
 var AC_TONE = { pass: "ok", fail: "bad", pending: "warn", skipped: "muted" };
 function acTargetPill(e, links) {
-  const n = Number(e.pr_number);
-  if (evHas(e, "pr_number") && Number.isSafeInteger(n) && n > 0) {
+  const n = Number(changeIdOf(e.pr_number));
+  if (Number.isSafeInteger(n) && n > 0) {
     const href = changeUrl(links, n);
     return { key: "pr_number", text: changeLabel(links, n), href, title: href ? `Open ${links?.repo}#${n}` : changeLabel(links, n) };
   }
@@ -6251,6 +6255,7 @@ Click to audit (read-only).`,
   });
 }
 function repoNameCell(r, label) {
+  const forge = repoForgeText(r);
   return /* @__PURE__ */ jsxs10("td", {
     children: [
       /* @__PURE__ */ jsx10("span", {
@@ -6262,7 +6267,8 @@ function repoNameCell(r, label) {
         className: "fc-trunc fc-repo-forge",
         "data-field": "forge",
         "data-forge": forgeId(r.forge) ?? "unknown",
-        children: repoForgeText(r)
+        title: forge,
+        children: forge
       }),
       /* @__PURE__ */ jsx10("span", {
         className: "fc-trunc fc-repo-path",
@@ -6913,6 +6919,11 @@ function publishRequestBody(target, form, card) {
   addPublishScope(body, card);
   return body;
 }
+function publishedChangeId(v) {
+  if (typeof v === "number")
+    return Number.isFinite(v) && v > 0 ? String(v) : null;
+  return barrierStr(v);
+}
 var PUBLISH_ERROR_TITLES = { 404: "Repository not registered", 409: "Publish refused", 422: "Request rejected", 502: "Push failed" };
 function publishErrorText(err, sha) {
   if (err?.status === 409)
@@ -7161,8 +7172,8 @@ function localRoundLanded(cards, wsMeta) {
     const t = c.local_target;
     if (!isPlainRecord(t))
       later.push(c);
-    else if (!heads.has(`${t.branch}\x00${low(t.head_sha)}`)) {
-      heads.add(`${t.branch}\x00${low(t.head_sha)}`);
+    else if (!heads.has(`${t.branch}\x00${t.base_branch}\x00${low(t.head_sha)}`)) {
+      heads.add(`${t.branch}\x00${t.base_branch}\x00${low(t.head_sha)}`);
       current = c;
       later = [];
     }
@@ -14582,7 +14593,7 @@ function publishFacts(target, verification, sha, copyButton) {
     ["Local verification", verificationPills(verification)]
   ];
 }
-var publishedChangeId = (done) => done.change_id ?? "?";
+var changeIdText = (done) => publishedChangeId(done.change_id) ?? "?";
 function publishedModal(v, done, onClose) {
   const { ctx, target, form, sha, titleRef } = v;
   const url = safeHttpsUrl(done.url);
@@ -14607,7 +14618,7 @@ function publishedModal(v, done, onClose) {
       /* @__PURE__ */ jsx43(Banner, {
         tone: "ok",
         icon: "check",
-        title: `${target.repo} #${publishedChangeId(done)} is open${form.draft ? " as a draft" : ""}.`,
+        title: `${target.repo} #${changeIdText(done)} is open${form.draft ? " as a draft" : ""}.`,
         children: form.title
       }, "ok"),
       /* @__PURE__ */ jsxs40("dl", {
@@ -14635,7 +14646,7 @@ function publishedModal(v, done, onClose) {
                   size: 10
                 }, "e")
               ]
-            }) : `#${publishedChangeId(done)}`
+            }) : `#${changeIdText(done)}`
           }),
           /* @__PURE__ */ jsx43("dt", {
             children: "Head"
@@ -14839,7 +14850,7 @@ function PublishModal({ ctx, card, target, verification, onClose }) {
       }
     });
     if (res.ok) {
-      const n = res.result?.change_id;
+      const n = publishedChangeId(res.result?.change_id);
       host.notify?.({ kind: "info", message: n ? `Published change #${n}` : "Published the change" });
       invalidateKeys(queryClient, [["factonio", "cards"], ["factonio", "trail"]]);
     }

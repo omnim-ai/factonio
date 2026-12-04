@@ -492,6 +492,9 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
                      local_target={"repo": "group/sub/app", "branch": b, "head_sha": SHA, "base_branch": "main"})
         self.assertEqual(unit(b, rnd(b, SHA, 1) + [targetless, late]), ("Building", False, False))
         self.assertEqual(unit(b, rnd(b, SHA, 1) + [late]), ("Merged", True, True))
+        dev = _wire("bd", "build", at=6, status="running", local_target={"repo": "group/sub/app", "branch": b,
+                                                                           "head_sha": SHA.upper(), "base_branch": "dev"})
+        self.assertEqual(unit(b, rnd(b, SHA, 1) + [dev])[1:], (False, False))
 
     def test_a_superseded_verified_round_of_a_landed_unit_never_asks_to_publish(self):
         def rnd(sha: str, at: int) -> list[dict[str, Any]]:

@@ -214,12 +214,12 @@ def _local_round_landed(cards: Iterable[Card], merged_prs: Sequence[Any]) -> boo
     targeting an already-seen head belongs to that earlier round: it never clears a later round's cards."""
     current: Optional[Card] = None
     later: list[Card] = []
-    heads: set[tuple[Any, str]] = set()
+    heads: set[tuple[Any, Any, str]] = set()
     for card in sorted(cards, key=chrono_key):
         target = card.get("local_target")
         if not isinstance(target, Mapping):
             later.append(card)
-        elif (head := (target.get("branch"), _low(target.get("head_sha")))) not in heads:
+        elif (head := (target.get("branch"), target.get("base_branch"), _low(target.get("head_sha")))) not in heads:
             heads.add(head)
             current, later = card, []
     return (current is not None and local_target_landed(current, merged_prs)

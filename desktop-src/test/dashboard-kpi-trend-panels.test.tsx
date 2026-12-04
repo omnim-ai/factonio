@@ -655,7 +655,7 @@ const google = { panel_vendor: 'google', provider: 'google', model: 'gemini-3-pr
 const openai = { panel_vendor: 'openai', provider: 'openai', model: 'gpt-5.4' }
 const anthropic = { panel_vendor: 'anthropic', provider: 'anthropic', model: 'claude-opus-5-5' }
 const PANEL_CARDS = [
-  card({ id: 't_imp', workstream: WS_DIS, phase: 'implement', status: 'done', title: '[implement] index migration', pr: PR214, created_at: 100 }),
+  card({ id: 't_imp', workstream: WS_DIS, phase: 'implement', status: 'done', title: '[implement] index migration', pr: PR214, change: { forge: 'github', change_id: 214, url: PR214.url }, created_at: 100 }),
   lane({ id: 't_8f2a', workstream: WS_DIS, panel_id: 'vp_9a4c1e', ...google, verdict: 'reject', pr: PR214, title: '[verify-diff] lane google', summary: REASON }),
   lane({ id: 't_8f2b', workstream: WS_DIS, panel_id: 'vp_9a4c1e', ...openai, verdict: 'pass', pr: PR214, title: '[verify-diff] lane openai' }),
   lane({ id: 't_8f2c', workstream: WS_DIS, panel_id: 'vp_9a4c1e', ...anthropic, verdict: 'inconclusive', pr: PR214, title: '[verify-diff] lane anthropic', summary: 'Could not reproduce locally', created_at: 501 }),

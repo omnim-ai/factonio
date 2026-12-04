@@ -80,8 +80,8 @@ export function changeUrlRepo(url: unknown): string | null {
   return m ? m[1]!.slice(1) : null
 }
 
-/** A card's Change link: `GET /cards` `change.url` (null on the local forge, never replaced), else its `pr.url`. */
-export function cardChangeUrl(card: Pick<Card, 'change' | 'pr'> | null | undefined): string | null {
+/** A card's Change link: the canonical `GET /cards` `change.url` only (null on the local forge or when absent). */
+export function cardChangeUrl(card: Pick<Card, 'change'> | null | undefined): string | null {
   const change = card?.change
-  return safeHttpsUrl(isPlainRecord(change) ? change.url : card?.pr?.url)
+  return isPlainRecord(change) ? safeHttpsUrl(change.url) : null
 }

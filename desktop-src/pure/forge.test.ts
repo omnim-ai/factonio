@@ -72,16 +72,17 @@ describe('changeUrlRepo', () => {
 
 describe('cardChangeUrl', () => {
   const PR = { repo: 'acme/app', number: 4, url: 'https://github.com/acme/app/pull/4' }
-  test('the forge-neutral change url wins; a null one (local forge) never falls back to the pr url', () => {
-    expect(cardChangeUrl({ change: { url: 'https://gitlab.com/g/r/-/merge_requests/4' }, pr: PR })).toBe('https://gitlab.com/g/r/-/merge_requests/4')
-    expect(cardChangeUrl({ change: { forge: 'local', change_id: 4, url: null }, pr: PR })).toBeNull()
-    expect(cardChangeUrl({ pr: PR })).toBe(PR.url)
-    expect(cardChangeUrl({ change: null, pr: PR })).toBe(PR.url)
+  test('only the canonical change url links; a null or absent change never falls back to the legacy pr url', () => {
+    const card = (o: object) => ({ pr: PR, ...o }) as Parameters<typeof cardChangeUrl>[0]
+    expect(cardChangeUrl(card({ change: { url: 'https://gitlab.com/g/r/-/merge_requests/4' } }))).toBe('https://gitlab.com/g/r/-/merge_requests/4')
+    expect(cardChangeUrl(card({ change: { forge: 'local', change_id: 4, url: null } }))).toBeNull()
+    expect(cardChangeUrl(card({}))).toBeNull()
+    expect(cardChangeUrl(card({ change: null }))).toBeNull()
   })
 
   test('unsafe or missing urls yield none', () => {
     expect(cardChangeUrl({ change: { url: 'http://x/y/pull/1' } })).toBeNull()
-    expect(cardChangeUrl({ pr: { url: 'javascript:alert(1)' } })).toBeNull()
+    expect(cardChangeUrl({ change: { url: 'javascript:alert(1)' } })).toBeNull()
     expect(cardChangeUrl({})).toBeNull()
     expect(cardChangeUrl(null)).toBeNull()
   })

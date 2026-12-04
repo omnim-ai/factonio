@@ -560,6 +560,18 @@ describe('Publish PR flow', () => {
     }
   })
 
+  test('the published change_id is barrier-scrubbed in the banner and fallback label: holdout or non-scalar ids render #?', async () => {
+    const ids: [unknown, string][] = [[47, '#47'], ['feat/x', '#feat/x'], ['holdout/case-1', '#?'], [{ toString: null }, '#?'], [-3, '#?'], [Number.NaN, '#?'], [null, '#?']]
+    for (const [change_id, label] of ids) {
+      const { rig, tree: t0 } = mountCp()
+      rig.pub.impl = () => Promise.resolve({ ...PUB_OK, change_id, url: null })
+      const tree = await publishGo(rig, openPublish(rig, t0).tree)
+      const strs = allStrings(modal(tree))
+      expect({ change_id, label: readModal(tree).facts?.[0], banner: strs.some(s => s.includes(`${label.slice(1)} is open`)), leaks: strs.filter(s => /hold-?out/i.test(s)) })
+        .toEqual({ change_id, label, banner: true, leaks: [] })
+    }
+  })
+
   test('a GitLab merge request links from its forge-provided url; none (local forge) renders the id without a link', async () => {
     const MR = 'https://gitlab.internal:8443/grp/sub/factonio/-/merge_requests/47'
     for (const url of [MR, null]) {

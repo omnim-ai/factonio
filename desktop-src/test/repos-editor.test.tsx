@@ -1220,6 +1220,7 @@ describe('repository forge', () => {
   const forgeCell = (tree: unknown, slug: string) => {
     const tr = must(find(tree, n => n.type === 'tr' && n.props['data-slug'] === slug), slug).node
     const cell = must(find(tr, n => n.props['data-field'] === 'forge'), `${slug} forge`).node
+    expect(cell.props['title']).toBe(normText(cell))
     return [cell.props['data-forge'], normText(cell)]
   }
 

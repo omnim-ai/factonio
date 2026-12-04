@@ -10,7 +10,7 @@ import { Icon } from '../../components/Icons'
 import { safeHttpsUrl } from '../../pure/barrier'
 import { shortSha } from '../../pure/formatters'
 import { splitVerificationBadges } from '../../pure/labels'
-import { PUBLISH_ERROR_TITLES, errorDetailObject, publishDefaults, publishDrift, publishErrorText, publishRequestBody } from '../../pure/publish'
+import { PUBLISH_ERROR_TITLES, errorDetailObject, publishDefaults, publishedChangeId, publishDrift, publishErrorText, publishRequestBody } from '../../pure/publish'
 import type { PublishChangeResponse } from '../../types/domain'
 
 type PublishCard = NonNullable<Parameters<typeof publishDefaults>[0]> & NonNullable<Parameters<typeof publishRequestBody>[2]>
@@ -64,8 +64,8 @@ function publishFacts(target: PublishTarget, verification: PublishVerification, 
   ]
 }
 
-// The opened Change: its forge-provided url (never synthesized) and id.
-const publishedChangeId = (done: PublishChangeResponse) => done.change_id ?? '?'
+// The opened Change: its forge-provided url (never synthesized) and barrier-safe id.
+const changeIdText = (done: PublishChangeResponse) => publishedChangeId(done.change_id) ?? '?'
 
 function publishedModal(v: PublishFormView, done: PublishChangeResponse, onClose: () => void) {
   const { ctx, target, form, sha, titleRef } = v
@@ -73,7 +73,7 @@ function publishedModal(v: PublishFormView, done: PublishChangeResponse, onClose
   return <ConfirmModal id="fc-publish" title="Change published" sub="Readback confirmed on the forge." onClose={onClose} initialFocusRef={titleRef} lastRef={titleRef} foot={(close: () => void) => [<span key="s" className="fc-spacer" />, <button key="d" type="button" className="fc-btn fc-btn--primary" ref={titleRef} data-action="close-modal" onClick={close}>
       {'Done'}
     </button>]}>
-    <Banner key="ok" tone="ok" icon="check" title={`${target.repo} #${publishedChangeId(done)} is open${form.draft ? ' as a draft' : ''}.`}>
+    <Banner key="ok" tone="ok" icon="check" title={`${target.repo} #${changeIdText(done)} is open${form.draft ? ' as a draft' : ''}.`}>
       {form.title}
     </Banner>
     <dl key="facts" className="fc-m-facts">
@@ -84,7 +84,7 @@ function publishedModal(v: PublishFormView, done: PublishChangeResponse, onClose
                 {url.replace(/^https:\/\//, '')}
                 <Icon key="e" name="ext" size={10} />
               </a>
-              : `#${publishedChangeId(done)}`}
+              : `#${changeIdText(done)}`}
       </dd>
       <dt>{'Head'}</dt>
       <dd><code>{sha}</code>{' (unchanged)'}</dd>
@@ -193,7 +193,7 @@ export function PublishModal({ ctx, card, target, verification, onClose }: { ctx
       }
     })
     if (res.ok) {
-      const n = res.result?.change_id
+      const n = publishedChangeId(res.result?.change_id)
       host.notify?.({ kind: 'info', message: n ? `Published change #${n}` : 'Published the change' })
       invalidateKeys(queryClient, [['factonio', 'cards'], ['factonio', 'trail']])
     }

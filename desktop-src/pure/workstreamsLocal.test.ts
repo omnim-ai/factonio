@@ -76,6 +76,12 @@ describe('local unit settlement (mirrors workstream_summary local landing)', () 
     expect(unitOf(doneLater, meta(landed())).merged).toBe(true)
   })
 
+  test('a same-head card retargeted to another base branch opens a new round an older landing never settles', () => {
+    const dev = impl('i2', 4, { ...LT, base_branch: 'dev', head_sha: SHA.toUpperCase() }, { status: 'running' })
+    expect(unitOf([...round1, dev], meta(landed())).merged).toBe(false)
+    expect(unitOf([...round1, dev], meta(landed(), landed({ base_branch: 'dev' }))).merged).toBe(true)
+  })
+
   test('cardPublishState: none without a local target, once landed or inside a settled unit', () => {
     expect(cardPublishState(round1[0]!, round1, [], meta(), [])).toMatchObject({ eligible: true })
     expect(cardPublishState(round1[0]!, round1, [], meta(landed()), [])).toBeNull()

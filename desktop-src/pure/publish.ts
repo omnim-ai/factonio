@@ -115,6 +115,12 @@ export function publishRequestBody(target: PublishTarget, form: PublishForm | nu
   return body
 }
 
+/** A published `change_id` for display: a finite positive number or a barrier-safe string, else null. */
+export function publishedChangeId(v: unknown): string | null {
+  if (typeof v === 'number') return Number.isFinite(v) && v > 0 ? String(v) : null
+  return barrierStr(v)
+}
+
 export const PUBLISH_ERROR_TITLES: Readonly<Record<string, string>> = { 404: 'Repository not registered', 409: 'Publish refused', 422: 'Request rejected', 502: 'Push failed' }
 
 export function publishErrorText(err: SaveError | null | undefined, sha: string) {

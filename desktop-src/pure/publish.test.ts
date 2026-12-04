@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import fc from 'fast-check'
 import type { Card, LocalTarget, LocalVerification, PublishPanel, PublishTarget, SaveError } from '../types/domain'
-import { PUBLISH_ERROR_TITLES, errorDetailObject, localVerification, publishDefaults, publishDrift, publishEligibility, publishErrorText, publishRequestBody } from './publish'
+import { PUBLISH_ERROR_TITLES, errorDetailObject, localVerification, publishDefaults, publishDrift, publishEligibility, publishErrorText, publishRequestBody, publishedChangeId } from './publish'
 
 // Deterministic: every property runs with a fixed seed.
 const FC = { seed: 1108, numRuns: 100 } as const
@@ -264,5 +264,12 @@ describe('publishDrift', () => {
       const d = publishDrift({ head_sha: a }, b)
       expect(d).toEqual(a.toLowerCase() === b.toLowerCase() ? null : { expected: b, observed: a, message: null })
     }), FC)
+  })
+})
+
+describe('publishedChangeId', () => {
+  test('a finite positive number or a barrier-safe non-blank string; anything else is withheld', () => {
+    expect([47, 0.5, '12', 'feat/x'].map(publishedChangeId)).toEqual(['47', '0.5', '12', 'feat/x'])
+    for (const bad of [0, -1, Number.NaN, Infinity, '', '  ', 'holdout/case', 'x hold-out y', { toString: null }, [1], true, null, undefined]) expect(publishedChangeId(bad)).toBeNull()
   })
 })

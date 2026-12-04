@@ -502,7 +502,7 @@ describe('computeUnitFlow', () => {
 describe('partitionWorkstreamUnits', () => {
   const PR = { repo: 'Acme/API', number: 7, url: 'https://github.com/Acme/API/pull/7' }
   const def = C({ id: 'def', phase: 'define', status: 'done', created_at: 1 })
-  const i1 = C({ id: 'i1', phase: 'implement', status: 'done', created_at: 2, pr: PR, title: '[impl] Add thing' })
+  const i1 = C({ id: 'i1', phase: 'implement', status: 'done', created_at: 2, pr: PR, change: { forge: 'github', change_id: 7, url: PR.url }, title: '[impl] Add thing' })
   const vd = (o: Partial<Card> = {}) => C({ id: 'vd', phase: 'verify-diff', status: 'done', verdict: 'pass', created_at: 3, parents: ['i1'], ...o })
   const vb = (o: Partial<Card> = {}) => C({ id: 'vb', phase: 'verify-blackbox', status: 'done', verdict: 'pass', created_at: 4, parents: ['i1'], ...o })
   const unitOf = (cards: Card[], meta: unknown = {}, panels: PublishPanel[] | null = null, trail: TrailDecision[] | null = []) => {
@@ -602,8 +602,8 @@ describe('partitionWorkstreamUnits', () => {
     expect(statusOf(queued)).toEqual(['queued', undefined, 'Queued', 'queued', false])
   })
   test('the PR url is the first safe one and the title falls back to the first card', () => {
-    const v = C({ id: 'v', phase: 'verify-diff', status: 'done', verdict: 'pass', created_at: 1, title: '[x] Check it', pr: { repo: 'a/b', number: 3, url: 'javascript:alert(1)' } })
-    const w = C({ id: 'w', phase: 'verify-blackbox', status: 'done', verdict: 'pass', created_at: 2, pr: { repo: 'A/B', number: 3, url: 'https://x/2' } })
+    const v = C({ id: 'v', phase: 'verify-diff', status: 'done', verdict: 'pass', created_at: 1, title: '[x] Check it', pr: { repo: 'a/b', number: 3 }, change: { change_id: 3, url: 'javascript:alert(1)' } })
+    const w = C({ id: 'w', phase: 'verify-blackbox', status: 'done', verdict: 'pass', created_at: 2, pr: { repo: 'A/B', number: 3 }, change: { change_id: 3, url: 'https://x/2' } })
     const u = unitOf([v, w])
     expect([u.key, u.kind, u.number, u.repo, u.url, u.title, u.firstAt?.id]).toEqual(['pr:a/b#3', 'pr', 3, 'a/b', 'https://x/2', 'Check it', 'v'])
     const t = unitOf([C({ id: 'v', phase: 'verify-diff', pr: { number: 3 }, title: 'holdout scenario' })])
@@ -1058,7 +1058,7 @@ describe('edge cases pinned against mutation', () => {
   })
   test('unit facts: first PR card, single governing panel, merged needs-input, visible shared cards', () => {
     const v = C({ id: 'v', phase: 'verify-diff', status: 'done', verdict: 'pass', created_at: 1, parents: ['i'] })
-    const i = C({ id: 'i', phase: 'implement', status: 'done', created_at: 2, pr: { repo: 'a/b', number: 7, url: 'https://u' } })
+    const i = C({ id: 'i', phase: 'implement', status: 'done', created_at: 2, pr: { repo: 'a/b', number: 7 }, change: { change_id: 7, url: 'https://u' } })
     const u = partitionWorkstreamUnits([v, i], null, {}, [], null).units[0] as Unit
     expect([u.key, u.number, u.repo, u.url]).toEqual(['pr:a/b#7', 7, 'a/b', 'https://u/'])
     const pv = C({ id: 'pv', phase: 'verify-diff', status: 'done', verdict: 'pass', created_at: 3, parents: ['i'], panel_id: 'P' })

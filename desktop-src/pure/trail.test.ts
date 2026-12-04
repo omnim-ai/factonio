@@ -146,7 +146,15 @@ describe('evidencePills: delivery and signals', () => {
     expect(evidencePills(ev('land_change', { change_id: 7 }), null)[0]).toEqual({ key: 'change_id', text: 'Change #7', href: null, title: 'change_id 7' })
     for (const branch of ['feat/12', '12abc', '1-2']) expect(evidencePills(ev('land_change', { change_id: branch }), links('a/b'))[0]).toMatchObject({ label: 'branch', text: branch })
     expect(evidencePills(ev('land_change', { change_id: '123' }), links('a/b'))[0]?.href).toBe('https://github.com/a/b/pull/123')
-    expect(evidencePills(ev('land_change', { change_id: true }), null)[0]).toEqual({ key: 'change_id', text: 'Change #true', href: null, title: 'change_id true' })
+    expect(evidencePills(ev('land_change', { change_id: 7.5 }), null)[0]).toEqual({ key: 'change_id', text: 'Change #7.5', href: null, title: 'change_id 7.5' })
+  })
+
+  test('change ids narrow to a finite number or non-blank string; objects and booleans never render or throw', () => {
+    for (const bad of [true, { toString: null }, { a: 1 }, [3], NaN, Infinity, '  ']) expect(evidencePills(ev('land_change', { change_id: bad }), links('a/b'))).toEqual([])
+    expect(evidencePills(ev('land_change', { change_id: { toString: null }, pr_number: 9 }), links('a/b'))).toEqual([
+      { key: 'pr_number', text: 'PR #9', href: 'https://github.com/a/b/pull/9', title: 'Open a/b#9' }
+    ])
+    expect(evidencePills(ev('land_change', { pr_number: { toString: null } }), null)).toEqual([])
   })
   test('branch variants', () => {
     const long = 'b'.repeat(60)
@@ -324,6 +332,7 @@ describe('evidencePills: automated checks', () => {
       { key: 'head_sha', text: '0123456', title: 'Commit' }
     ])
     expect(evidencePills(ev('mechanical_verify', { pr_number: 9 }), null)).toEqual([{ key: 'pr_number', text: 'Change #9', href: null, title: 'Change #9' }])
+    expect(evidencePills(ev('mechanical_verify', { pr_number: { toString: null }, branch: 'b' }), null)).toEqual([{ key: 'branch', text: 'b', title: 'Branch b' }])
     for (const mechanical_checks of [null, 'bogus', { status: 'fail' }, 'pending']) {
       expect(evidencePills(ev('mechanical_verify', { ...full, mechanical_checks, local_layer_a: 'pass' }), null).map(p => p.key)).not.toContain('fast')
     }

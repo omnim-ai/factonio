@@ -117,9 +117,10 @@ function HarnessBadge({ harness, label, audit, auditId, onAudit }: { harness: Re
 }
 
 function repoNameCell(r: Repo, label: string) {
+  const forge = repoForgeText(r)
   return <td key="repo">
     <span className="fc-trunc fc-repo-name" title={label}>{label}</span>
-    <span className="fc-trunc fc-repo-forge" data-field="forge" data-forge={forgeId(r.forge) ?? 'unknown'}>{repoForgeText(r)}</span>
+    <span className="fc-trunc fc-repo-forge" data-field="forge" data-forge={forgeId(r.forge) ?? 'unknown'} title={forge}>{forge}</span>
     <span className="fc-trunc fc-repo-path" title={r.path || ''}>{r.path || '—'}</span>
   </td>
 }

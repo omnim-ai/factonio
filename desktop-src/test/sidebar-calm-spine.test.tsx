@@ -84,7 +84,7 @@ function held(unit: HostNode) {
 
 describe('blocked and pending Mechanical Verification', () => {
   const cards = [
-    c({ id: 'a1', phase: 'implement', title: '[implement] blocked', pr: pr(85), at: 1 }),
+    c({ id: 'a1', phase: 'implement', title: '[implement] blocked', pr: pr(85), change: { forge: 'github', change_id: 85, url: pr(85).url }, at: 1 }),
     c({ id: 'b1', phase: 'implement', title: '[implement] waiting', pr: pr(88), at: 2 }),
     c({ id: 'm1', phase: 'implement', title: '[implement] bad sha', pr: pr(86), at: 3 }),
   ]

@@ -202,10 +202,14 @@ function workflowEventPills(d: Decision, e: Evidence, links: ForgeLinks | null |
 // The decision's evidence object; anything else (missing, array, scalar) reads as empty.
 const decisionEvidence = (d: Decision): Evidence => (d?.evidence && typeof d.evidence === 'object' && !Array.isArray(d.evidence) ? d.evidence : {})
 
+// A change id is a finite number or a non-blank string; anything else (objects, booleans) is never coerced.
+const changeIdOf = (v: unknown): number | string | null => ((typeof v === 'number' && Number.isFinite(v)) || (typeof v === 'string' && v.trim() !== '') ? v : null)
+
 // A numbered Change links on its repository's own forge; a local forge `change_id` is its branch (no link).
-function changePill(e: Evidence, links: ForgeLinks | null | undefined): EvidencePill {
-  const key = evHas(e, 'change_id') ? 'change_id' : 'pr_number'
-  const v = e[key]
+function changePill(e: Evidence, links: ForgeLinks | null | undefined): EvidencePill | null {
+  const key = changeIdOf(e.change_id) != null ? 'change_id' : 'pr_number'
+  const v = changeIdOf(e[key])
+  if (v == null) return null
   if (key === 'change_id' && typeof v === 'string' && !/^\d+$/.test(v)) return { key, label: 'branch', text: v.slice(0, 48), title: `${key} ${v}` }
   const href = changeUrl(links, Number(v))
   return { key, text: changeLabel(links, v), href, title: href ? `Open ${links?.repo}#${v}` : `${key} ${v}` }
@@ -226,7 +230,8 @@ function branchPill(e: Evidence): EvidencePill | null {
 
 // Change, head, branch -> base and draft pills.
 function deliveryPills(e: Evidence, links: ForgeLinks | null | undefined, out: EvidencePill[]) {
-  if (evHas(e, 'change_id') || evHas(e, 'pr_number')) out.push(changePill(e, links))
+  const change = changePill(e, links)
+  if (change) out.push(change)
   if (evHas(e, 'head_sha')) out.push({ key: 'head_sha', text: String(e.head_sha).slice(0, 7), title: `head_sha ${e.head_sha}` })
   const branch = branchPill(e)
   if (branch) out.push(branch)
@@ -257,8 +262,8 @@ function otherEvidencePills(e: Evidence, used: Set<string>, out: EvidencePill[])
 const AC_TONE: Readonly<Record<string, string>> = { pass: 'ok', fail: 'bad', pending: 'warn', skipped: 'muted' }
 
 function acTargetPill(e: Evidence, links: ForgeLinks | null | undefined): EvidencePill | null {
-  const n = Number(e.pr_number)
-  if (evHas(e, 'pr_number') && Number.isSafeInteger(n) && n > 0) {
+  const n = Number(changeIdOf(e.pr_number))
+  if (Number.isSafeInteger(n) && n > 0) {
     const href = changeUrl(links, n)
     return { key: 'pr_number', text: changeLabel(links, n), href, title: href ? `Open ${links?.repo}#${n}` : changeLabel(links, n) }
   }
