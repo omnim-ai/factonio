@@ -570,3 +570,37 @@ def validate_regenerable_dirs(value: Any, field: str = "regenerable_dirs") -> li
     if len(set(dirs)) != len(dirs):
         raise ValueError(f"{field} must not repeat a directory")
     return dirs
+
+
+# `mise exec` tool specs: `name@version`, never starting with `-` (no option injection) or carrying a shell character.
+MISE_TOOL_SPEC_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_./:-]{0,63}@[A-Za-z0-9][A-Za-z0-9_.+-]{0,63}")
+
+
+def validate_runner_rel_path(value: Any, field: str = "path", *, allowed_suffixes: tuple[str, ...] = ()) -> str:
+    """A normalized repository-relative file path (see `_rel_segments`) outside `PROTECTED_REPO_DIRS`, ending with
+    one of ``allowed_suffixes`` when any are given."""
+    segments = _rel_segments(value)
+    if segments is None:
+        raise ValueError(f"{field} must be a normalized repository-relative path without '.', '..', globs, "
+                         f"backslashes or a leading/trailing '/'; got {_safe_repr(value)}")
+    if PROTECTED_REPO_DIRS.intersection(segments):
+        raise ValueError(f"{field} {_safe_repr(value)} must not name .git or .factonio")
+    if allowed_suffixes and not value.endswith(allowed_suffixes):
+        raise ValueError(f"{field} must end with {' or '.join(allowed_suffixes)}; got {_safe_repr(value)}")
+    return value
+
+
+def validate_mise_tool_spec(value: Any, field: str = "tools") -> str:
+    """A `MISE_TOOL_SPEC_RE` ``name@version`` tool spec free of Information Barrier references."""
+    if not isinstance(value, str) or MISE_TOOL_SPEC_RE.fullmatch(value) is None or contains_holdout_reference(value):
+        raise ValueError(f"{field} entry must be a 'name@version' tool spec matching {MISE_TOOL_SPEC_RE.pattern}; "
+                         f"got {_safe_repr(value)}")
+    return value
+
+
+def validate_container_abs_path(value: Any, field: str = "workspace_folder") -> str:
+    """A normalized absolute POSIX container path: ``/`` plus a `_rel_segments` path (never ``/`` itself)."""
+    if not isinstance(value, str) or not value.startswith("/") or _rel_segments(value[1:]) is None:
+        raise ValueError(f"{field} must be a normalized absolute container path such as /workspaces/repo, without "
+                         f"'.', '..', a trailing '/' or shell metacharacters; got {_safe_repr(value)}")
+    return value

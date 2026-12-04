@@ -1,5 +1,5 @@
-"""Foundation-layer ports: the `ForgeAdapter` protocol, the declarative `StackPack` record and their normalized,
-immutable data shapes.
+"""Foundation-layer ports: the `ForgeAdapter` and `EnvRunner` protocols, the declarative `StackPack` record and
+their normalized, immutable data shapes.
 
 Stdlib only and zero I/O. Core modules depend on this port (and `registries`), never on a concrete
 ``adapters.forges.*`` module; adapters translate one forge CLI (``gh``, ``glab``, ``git``) into these shapes and
@@ -9,10 +9,11 @@ make no policy decisions. A Change is a GitHub pull request, a GitLab merge requ
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Mapping, Optional, Protocol, Union, runtime_checkable
+from typing import Any, Mapping, Optional, Protocol, Sequence, Union, runtime_checkable
 
 ChangeId = Union[int, str]
 
@@ -300,3 +301,94 @@ class StackPack:
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "cache_env", MappingProxyType(dict(self.cache_env)))
+
+
+class EnvRunnerError(RuntimeError):
+    """An `EnvRunner` cannot open a session or run a command safely (missing tool, unsafe or malformed config)."""
+
+
+def _thaw(value: Any) -> Any:
+    """A plain JSON-shaped copy: mappings become ``dict`` and tuples / lists become ``list``, recursively."""
+    if isinstance(value, Mapping):
+        return {k: _thaw(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_thaw(v) for v in value]
+    return value
+
+
+@dataclass(frozen=True)
+class EnvRunnerConfig:
+    """A validated Harness ``runtime``: the registered ``runner`` id plus its runner-specific ``options`` (frozen
+    into a read-only mapping; ``options`` never repeats ``runner``)."""
+
+    runner: str
+    options: Mapping[str, Any] = field(default_factory=dict, hash=False)  # MappingProxyType is unhashable
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.runner, str) or not self.runner:
+            raise ValueError("runtime runner must be a non-empty string")
+        if not isinstance(self.options, Mapping) or "runner" in self.options:
+            raise ValueError("runtime options must be a mapping without a 'runner' key")
+        object.__setattr__(self, "options", MappingProxyType(dict(self.options)))
+
+    def to_dict(self) -> dict[str, Any]:
+        """The canonical ``runtime`` object: ``{"runner": ..., **options}`` as plain, mutable JSON values."""
+        return {"runner": self.runner, **_thaw(self.options)}
+
+
+@dataclass(frozen=True)
+class EnvCommandResult:
+    """One command run by an `EnvSession`; the digests cover the raw output bytes, ``stdout`` / ``stderr`` are
+    decoded tails."""
+
+    command: Any
+    exit_code: Optional[int]
+    ok: bool
+    timed_out: bool
+    duration_s: float
+    stdout: str
+    stderr: str
+    stdout_sha256: str
+    stderr_sha256: str
+
+    def __post_init__(self) -> None:
+        if isinstance(self.command, list):
+            object.__setattr__(self, "command", tuple(self.command))
+
+    def to_dict(self) -> dict[str, Any]:
+        """The Harness command-result dict (an argv ``command`` as a ``list``)."""
+        return {
+            "command": list(self.command) if isinstance(self.command, tuple) else self.command,
+            "exit_code": self.exit_code,
+            "ok": self.ok,
+            "timed_out": self.timed_out,
+            "duration_s": self.duration_s,
+            "stdout": self.stdout,
+            "stderr": self.stderr,
+            "stdout_sha256": self.stdout_sha256,
+            "stderr_sha256": self.stderr_sha256,
+        }
+
+
+@runtime_checkable
+class EnvSession(Protocol):
+    """An open execution environment: a shell-string ``command`` runs via ``sh -c``, an argv never through a shell."""
+
+    runner_id: str
+
+    def run(
+        self, command: Union[str, Sequence[str]], *, cwd: Path, timeout: Union[int, float],
+        env: Optional[Mapping[str, str]] = None,
+    ) -> EnvCommandResult: ...
+
+
+@runtime_checkable
+class EnvRunner(Protocol):
+    """One registered runtime (``host``, ``mise``, ``devcontainer``): ``validate_config`` raises ``ValueError`` on
+    an invalid ``runtime`` object; ``open_session`` raises `EnvRunnerError` and releases every resource it opened."""
+
+    id: str
+
+    def validate_config(self, raw: Mapping[str, Any]) -> EnvRunnerConfig: ...
+
+    def open_session(self, repo_root: Path, config: EnvRunnerConfig) -> AbstractContextManager[EnvSession]: ...

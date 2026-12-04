@@ -1,4 +1,4 @@
-"""Foundation-layer `git` / `gh` / `glab` subprocess seam (stdlib only).
+"""Foundation-layer `git` / `gh` / `glab` subprocess seam plus the captured target-command runner (stdlib only).
 
 Every Factonio git/gh/glab call funnels through `run_command`, which resolves its runner at call time:
 an explicit ``runner=``, else the `use_runner` override, else ``subprocess.run``. Looking
@@ -9,8 +9,11 @@ modules keep their own patchable wrappers (``factonio.repos._run_gh`` / ``_run_g
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import os
+import signal
 import subprocess
+import time
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Optional, Union
 
@@ -61,6 +64,113 @@ def minimal_subprocess_env(
     if extra:
         env.update(extra)
     return env
+
+
+# Inherited repository-location overrides: a caller's Git hook environment must never redirect a command that
+# targets another checkout (a private clone, a temp worktree) back to the caller's repository.
+GIT_LOCATION_ENV_VARS: frozenset[str] = frozenset({
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE", "GIT_PREFIX",
+})
+
+
+def clean_git_env(base: Optional[Mapping[str, str]] = None) -> dict[str, str]:
+    """``base`` (default ``os.environ``) without any `GIT_LOCATION_ENV_VARS` entry."""
+    source = os.environ if base is None else base
+    return {k: v for k, v in source.items() if k not in GIT_LOCATION_ENV_VARS}
+
+
+def kill_process_tree(proc: subprocess.Popen[Any]) -> None:
+    """SIGKILL the command's whole process group (POSIX) so shell descendants cannot outlive a timeout."""
+    if os.name != "posix":
+        proc.kill()
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        return
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        proc.poll()  # reap the leader so its zombie does not keep the group alive
+        try:
+            os.killpg(proc.pid, 0)
+        except (ProcessLookupError, PermissionError):
+            return
+        time.sleep(0.02)
+
+
+def _tail(raw: bytes, limit: int) -> str:
+    text = raw.decode("utf-8", errors="replace")
+    return text if len(text) <= limit else "..." + text[-limit:]
+
+
+def _communicate(proc: subprocess.Popen[Any], timeout: Union[int, float], mod: Any) -> tuple[bytes, bytes, bool]:
+    """``(stdout, stderr, timed_out)``; a timeout kills the process group and appends a note to ``stderr``."""
+    try:
+        out, err = proc.communicate(timeout=timeout)
+        return out or b"", err or b"", False
+    except mod.TimeoutExpired:
+        kill_process_tree(proc)
+        try:
+            out, err = proc.communicate(timeout=5)
+        except mod.TimeoutExpired:  # a descendant escaped the group and holds the pipes
+            out, err = b"", b""
+        return out or b"", ((err or b"") + f"\nTimed out after {timeout}s".encode()).strip(), True
+
+
+def _release(proc: subprocess.Popen[Any]) -> None:
+    if proc.poll() is None:
+        kill_process_tree(proc)
+    for pipe in (proc.stdout, proc.stderr):
+        if pipe is not None:
+            pipe.close()
+    proc.wait()
+
+
+def run_process_captured(
+    command: Any, cwd: PathLike, timeout: Union[int, float], env: Optional[Mapping[str, str]] = None, *,
+    max_output_chars: int = 4000, popen_mod: Any = None,
+) -> dict[str, Any]:
+    """Run a target-repository ``command`` (a string through the shell, an argv list without one) in its own
+    process group; ``env=None`` means `minimal_subprocess_env()`, never the full parent environment.
+
+    Returns the Harness command-result dict: ``exit_code`` (127 when it cannot spawn, ``None`` on timeout), ``ok``,
+    ``timed_out``, ``duration_s``, decoded ``stdout`` / ``stderr`` tails of ``max_output_chars`` and SHA-256
+    digests of the raw output bytes (CRLF vs LF and invalid UTF-8 change the digest). ``popen_mod`` (default
+    ``subprocess``, looked up per call) supplies ``Popen`` / ``PIPE`` / ``DEVNULL`` / ``TimeoutExpired``."""
+    mod = subprocess if popen_mod is None else popen_mod
+    started = time.monotonic()
+    # A dedicated session/process group lets a timeout kill every descendant, not just `/bin/sh`.
+    isolation: dict[str, Any] = (
+        {"start_new_session": True} if os.name == "posix"
+        else {"creationflags": getattr(mod, "CREATE_NEW_PROCESS_GROUP", 0)}
+    )
+    code: Optional[int] = None
+    out, err, timed_out = b"", b"", False
+    try:
+        proc = mod.Popen(
+            command, cwd=str(cwd), shell=isinstance(command, str), stdin=mod.DEVNULL, stdout=mod.PIPE,
+            stderr=mod.PIPE, env=minimal_subprocess_env() if env is None else dict(env), **isolation,
+        )
+    except OSError as exc:
+        code, err = 127, str(exc).encode("utf-8", "replace")
+    else:
+        try:
+            out, err, timed_out = _communicate(proc, timeout, mod)
+            code = None if timed_out else proc.returncode
+        finally:
+            _release(proc)
+    return {
+        "command": command,
+        "exit_code": code,
+        "ok": code == 0 and not timed_out,
+        "timed_out": timed_out,
+        "duration_s": round(time.monotonic() - started, 3),
+        "stdout": _tail(out, max_output_chars),
+        "stderr": _tail(err, max_output_chars),
+        "stdout_sha256": hashlib.sha256(out).hexdigest(),
+        "stderr_sha256": hashlib.sha256(err).hexdigest(),
+    }
 
 
 @contextlib.contextmanager
