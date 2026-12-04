@@ -349,7 +349,7 @@ describe('panel consensus on the rendered unit', () => {
         expect([u.badge, must(u.git)[1], u.expanded]).toEqual(['Pending', 'muted', 'true'])
         expect(flow).toContain('Code Check Queued')
         expect(flow).not.toContain('Code Check Passed')
-        expect(flow).toContain(ws.workstream.includes('-local-') ? 'Publish PR Waiting' : 'Merge Gate Waiting')
+        expect(flow).toContain(ws.workstream.includes('-local-') ? 'Publish change Waiting' : 'Merge Gate Waiting')
         // Lane glyphs on the Code tile; the panel strip opens in the Code detail strip.
         expect(u.marks).toEqual([['claude-sonnet-4-5 ✓', 'ok'], ['claude-sonnet-4-5 ✓', 'ok']])
         expect(must(r.panels[ws.workstream]).panelStrip).toBe(true)
@@ -369,8 +369,8 @@ describe('panel consensus on the rendered unit', () => {
     // Ready to publish: the amber human-action tone on badge and branch icon, never green.
     expect([loc.state, loc.badge, loc.badgeTone, loc.git, loc.expanded]).toEqual(['human', 'Ready to publish', 'warn', ['branch', 'warn'], 'true'])
     expect(String(loc.flow)).toContain('Code Check Passed')
-    expect(String(loc.flow)).toContain('Publish PR Ready')
-    // The Publish PR stage opens its detail strip by itself.
+    expect(String(loc.flow)).toContain('Publish change Ready')
+    // The Publish change stage opens its detail strip by itself.
     expect(loc.stage).toBe('gate')
   })
 

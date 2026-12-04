@@ -1019,10 +1019,10 @@ describe('control-plane strips in the pane', () => {
     expect([prop(badge, 'data-tone'), normText(badge)]).toEqual(['warn', 'Ready to publish'])
     expect(unitsOf(sec)[0]?.git).toEqual(['branch', 'warn'])
     expect(prop(art(tree, 't_pimpl'), 'data-human')).toBe('true')
-    // The Publish PR stage opens its detail strip with only the actionable card; the trail strip closes the body.
+    // The Publish change stage opens its detail strip with only the actionable card; the trail strip closes the body.
     expect(bodyItemsOf(wsBody(tree, PUBT))).toEqual(['fc-sb-unit', 'fc-sb-detail', 'card:t_pimpl', 'fc-sb-trail'])
     const detail = get(sec, byCls('fc-sb-detail'))
-    expect([prop(detail, 'data-stage'), normText(get(detail, byCls('fc-sb-detail-h')))]).toEqual(['gate', 'Publish PR · Ready'])
+    expect([prop(detail, 'data-stage'), normText(get(detail, byCls('fc-sb-detail-h')))]).toEqual(['gate', 'Publish change · Ready'])
     // The clean-pass panel strip folds inside the Code stage's detail strip.
     const unitKey = String(unitsOf(sec)[0]?.key)
     tree = selectStage(m, tree, unitKey, 'code')

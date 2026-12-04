@@ -11033,7 +11033,7 @@ function sidebarCards(scoped, byWorkstream, filter, held = new Set, workstreams,
 var capitalize2 = (text) => text.charAt(0).toUpperCase() + text.slice(1);
 var initiativeBadge = (badge) => badge ? { tone: "warn", text: capitalize2(badge.text) } : null;
 function spineUnit(u) {
-  const gate = u.flow.gate.label === "Publish" ? { ...u.flow.gate, label: "Publish PR" } : u.flow.gate;
+  const gate = u.flow.gate.label === "Publish" ? { ...u.flow.gate, label: "Publish change" } : u.flow.gate;
   const human = u.state === "human";
   return { ...u, tone: human ? "warn" : u.tone, badge: human ? "Ready to publish" : u.badge, flow: { ...u.flow, gate } };
 }

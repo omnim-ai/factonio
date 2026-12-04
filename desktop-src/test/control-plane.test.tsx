@@ -560,7 +560,7 @@ describe('Publish PR flow', () => {
       rig.pub.impl = () => Promise.resolve({ ...PUB_OK, url })
       const tree = await publishGo(rig, openPublish(rig, t0).tree)
       const links = findAll(modal(tree), byAttr('data-action', 'open-change')).map(h => h.node.props['href'])
-      expect({ pr: readModal(tree).facts?.[0], links, github: allStrings(modal(tree)).filter(x => /github\.com/.test(x)) })
+      expect({ pr: readModal(tree).facts?.[0], links, github: allStrings(modal(tree)).filter(x => x.includes('github.com')) })
         .toEqual(url ? { pr: 'gitlab.internal:8443/grp/sub/factonio/-/merge_requests/47', links: [MR], github: [] } : { pr: '#47', links: [], github: [] })
     }
   })
