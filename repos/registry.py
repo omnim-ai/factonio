@@ -27,7 +27,7 @@ from ..config import (
     strict_merge_method,
     strict_overlap_rebase_policy,
 )
-from ..ports import RepoIdentity
+from ..ports import ForgeError, RepoIdentity
 from ..registries import FORGE_REGISTRY, infer_forge_from_url_host, resolve_repo_forge_id
 from ..validators import (
     LOCAL_REPO_OWNER,
@@ -734,8 +734,8 @@ def infer_add_forge(spec: str, host: Optional[str]) -> str:
     inferred = infer_forge_from_url_host(url_host)
     if inferred is None:
         raise ValueError(
-            f"cannot infer the forge of self-hosted {url_host!r}; pass forge='github' (GitHub Enterprise) or "
-            "forge='gitlab' explicitly"
+            f"cannot infer the forge of self-hosted {url_host!r}; pass an explicit forge (--forge / forge=): "
+            "github for GitHub Enterprise, or gitlab"
         )
     return inferred
 
@@ -836,11 +836,14 @@ def _prepare_forge_checkout(
             origin is None or origin.path.lower() != ident.path.lower() or origin.host != ident.host
         ):
             raise ValueError(f"Checkout path {checkout} has an origin remote that is not {ident.path} on {ident.forge}")
-    elif clone:
-        checkout.parent.mkdir(parents=True, exist_ok=True)
-        adapter.clone_repo(ident, checkout)
-        cloned = True
-    return checkout, cloned, _forge_remote_info(ident, checkout, inspect_remote)
+    try:
+        if clone and not (checkout / ".git").exists():
+            checkout.parent.mkdir(parents=True, exist_ok=True)
+            adapter.clone_repo(ident, checkout)
+            cloned = True
+        return checkout, cloned, _forge_remote_info(ident, checkout, inspect_remote)
+    except (ForgeError, OSError) as exc:  # fail closed before any registry write, as a clean refusal
+        raise ValueError(f"cannot register {ident.path} on {ident.forge}: {exc}") from None
 
 
 def _prepare_checkout(

@@ -541,6 +541,9 @@ class TestForgeRouting(unittest.TestCase):
             ):
                 with self.subTest(spec=spec, kw=kw), self.assertRaisesRegex(ValueError, pattern):
                     add_repo(spec, local_path=str(home / "work" / "gh"), **offline, **kw)
+            with mock.patch("factonio.adapters.forges.gitlab.run_glab", return_value=_proc("", 1, "glab: boom")), \
+                    self.assertRaisesRegex(ValueError, "cannot register grp/x on gitlab: .*boom"):
+                add_repo("https://gitlab.com/grp/x", local_path=str(_local_git(home, "glx")), clone=False)
             self.assertEqual(_store(home), before)
 
     def test_completion_contract_and_doctor_plan_are_forge_aware(self):
