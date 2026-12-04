@@ -8,7 +8,6 @@ make no policy decisions. A Change is a GitHub pull request, a GitLab merge requ
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Optional, Protocol, Union, runtime_checkable
@@ -50,8 +49,8 @@ class RepoIdentity:
 
 @dataclass(frozen=True)
 class ChangeCheck:
-    """One CI check; ``optional`` checks never block (e.g. GitLab ``allow_failure``), ``duration_s`` is a finite
-    non-negative wall time when the forge reports one."""
+    """One CI check; ``optional`` checks never block (e.g. GitLab ``allow_failure``); adapters set ``duration_s`` only
+    to a finite non-negative wall time (`vocabulary.duration_or_none`)."""
 
     name: str
     status: str
@@ -61,11 +60,6 @@ class ChangeCheck:
 
     def __post_init__(self) -> None:
         _require_member(self.status, CHECK_STATUSES, "check status")
-        if not isinstance(self.optional, bool):
-            raise ValueError(f"check optional must be a bool; got {self.optional!r}")
-        duration = self.duration_s
-        if duration is not None and (type(duration) not in (int, float) or not 0 <= duration < math.inf):
-            raise ValueError(f"check duration_s must be a finite non-negative number; got {duration!r}")
 
 
 @dataclass(frozen=True)

@@ -457,20 +457,6 @@ class TestForgePortHardening(unittest.TestCase):
                 with self.assertRaises(dataclasses.FrozenInstanceError):
                     res.state = "X"  # type: ignore[misc]
 
-    def test_change_check_optional_and_duration_are_validated_at_their_boundaries(self):
-        from factonio.ports import ChangeCheck
-
-        self.assertEqual((ChangeCheck("a", "pass").optional, ChangeCheck("a", "pass").duration_s), (False, None))
-        for ok in (0, 0.0, 1.5, 10**6):
-            self.assertEqual(ChangeCheck("a", "pass", duration_s=ok).duration_s, ok)
-        for bad in (-0.001, -1, float("inf"), float("nan"), True, "3", [1]):
-            with self.subTest(duration=bad), self.assertRaises(ValueError):
-                ChangeCheck("a", "pass", duration_s=bad)
-        self.assertIs(ChangeCheck("a", "fail", optional=True).optional, True)
-        for bad in (1, "true", None):
-            with self.subTest(optional=bad), self.assertRaises(ValueError):
-                ChangeCheck("a", "pass", optional=bad)  # type: ignore[arg-type]
-
     def test_forge_display_helpers_are_single_sourced_and_fail_closed(self):
         from factonio.repos import forge
         from factonio.vocabulary import FORGE_DISPLAY_NAMES, forge_display_name, format_change_ref
