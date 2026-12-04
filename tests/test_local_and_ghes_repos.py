@@ -538,9 +538,16 @@ class TestForgeRouting(unittest.TestCase):
                 ("a/b", {"forge": "bitbucket"}, "forge must be one of"),
                 ("local/x", {"forge": "gitlab"}, "local forge"),
                 ("grp/sub/app", {"forge": "github"}, "Invalid GitHub repository"),
+                ("https://github.com/acme/app", {"forge": "gitlab"}, "contradicts the github host"),
+                ("https://gitlab.com/acme/app", {"forge": "github"}, "contradicts the gitlab host"),
+                ("git@gitlab.com:grp/sub/app.git", {"forge": "github"}, "contradicts the gitlab host"),
+                ("acme/app", {"forge": "gitlab", "host": "github.com"}, "contradicts the github host"),
+                ("acme/app", {"forge": "github", "host": "gitlab.com"}, "contradicts the gitlab host"),
             ):
-                with self.subTest(spec=spec, kw=kw), self.assertRaisesRegex(ValueError, pattern):
-                    add_repo(spec, local_path=str(home / "work" / "gh"), **offline, **kw)
+                with self.subTest(spec=spec, kw=kw), self.assertRaisesRegex(ValueError, pattern), \
+                        mock.patch("factonio.repos._run_gh", _NoGh()), \
+                        mock.patch("factonio.adapters.forges.gitlab.run_glab", side_effect=AssertionError("glab")):
+                    add_repo(spec, **kw)  # refused before any clone, forge call, project or registry write
             with mock.patch("factonio.adapters.forges.gitlab.run_glab", return_value=_proc("", 1, "glab: boom")), \
                     self.assertRaisesRegex(ValueError, "cannot register grp/x on gitlab: .*boom"):
                 add_repo("https://gitlab.com/grp/x", local_path=str(_local_git(home, "glx")), clone=False)
@@ -568,6 +575,40 @@ class TestForgeRouting(unittest.TestCase):
         self.assertIn("GITLAB_HOST=gitlab.internal:8443", diff_forge_kwargs(gl, 5)["diff_command"])
         self.assertEqual(diff_forge_kwargs({"repo": "local/app", "slug": "local-app", "local_only": True}, 5),
                          {"local_only": True, "diff_command": None})
+
+    def test_nested_gitlab_landing_honours_rejected_verify_cards_and_records_forge_errors(self):
+        from hermes_cli import kanban_db as kb
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        from factonio.adapters.forges.gitlab import GitLabForgeAdapter
+        from factonio.ports import ForgeError
+        from factonio.repos import add_repo, land_change
+        from tests._repo_fixtures import _complete, _trail_rows
+
+        sha = "a" * 40
+        gate = {"ok": True, "forge": "gitlab", "repo": "grp/sub/app", "change_id": 3, "head_sha": sha,
+                "base_branch": "main", "default_branch": "main", "ready_to_merge": True, "url": None}
+        with isolated_hermes_home() as home:
+            add_repo("https://gitlab.com/grp/sub/app", local_path=str(_local_git(home, "gl")), clone=False,
+                     inspect_remote=False)
+            with mock.patch("factonio.repos.publish_merge.inspect_forge_gate", return_value=gate), \
+                    mock.patch.object(GitLabForgeAdapter, "land_change", side_effect=ForgeError("network down")) as lands:
+                errored = land_change("grp-sub-app", 3, expected_head_sha=sha)
+                with connect_closing() as conn:
+                    ids = [kb.create_task(conn, title=f"[verify:{kind}] grp/sub/app#3", assignee="factonio",
+                                          body="- Pull Request: `grp/sub/app#3`\n", skills=[f"factonio:verify-{kind}"])
+                           for kind in ("code", "behavior")]
+                _complete(ids[0], "reject", head_sha=sha)
+                _complete(ids[1], "pass", head_sha=sha)
+                rejected = land_change("grp-sub-app", 3, expected_head_sha=sha)
+            self.assertEqual(lands.call_count, 1)  # the rejected Verify card never reaches the adapter
+            self.assertEqual({k: errored[k] for k in ("ok", "merged", "refused", "error")},
+                             {"ok": False, "merged": False, "refused": False, "error": "land failed: network down"})
+            self.assertEqual((rejected["merged"], rejected["refused"]), (False, True))
+            self.assertIn(f"Verify card {ids[0]} is done with verdict reject", rejected["error"])
+            rows = _trail_rows("land_change")
+            self.assertEqual(len(rows), 2)
+            self.assertEqual({r["evidence"]["change_id"] for r in rows}, {3})
 
     def test_local_forge_lands_the_exact_verified_head_and_keeps_provenance(self):
         from factonio.repos import add_repo, land_change

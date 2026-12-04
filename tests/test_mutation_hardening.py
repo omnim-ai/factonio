@@ -763,14 +763,32 @@ class TestVerificationParsingHardening(unittest.TestCase):
         from factonio.verification import extract_pr_ref, pr_ref_from_text
 
         url = "https://github.com/a/b/pull/7"
-        self.assertEqual(pr_ref_from_text({"result": f"see {url}"}), {"repo": "a/b", "number": 7, "url": url})
+        self.assertEqual(pr_ref_from_text({"result": f"see {url}"}), {"repo": "a/b", "number": 7, "change_id": 7, "url": url})
         self.assertEqual(pr_ref_from_text({"title": "x", "body": "fix c/d#12"}),
-                         {"repo": "c/d", "number": 12, "url": "https://github.com/c/d/pull/12"})
+                         {"repo": "c/d", "number": 12, "change_id": 12, "url": None})
         self.assertIsNone(pr_ref_from_text({}))
         runs = [{"metadata": json.dumps({"pr_number": 3, "repo": "e/f"})}, {"metadata": json.dumps({"pr_url": url})}]
         self.assertEqual(extract_pr_ref({}, runs)["number"], 7)
-        self.assertEqual(extract_pr_ref({}, runs[:1]), {"repo": "e/f", "number": 3, "url": "https://github.com/e/f/pull/3"})
+        self.assertEqual(extract_pr_ref({}, runs[:1]), {"repo": "e/f", "number": 3, "change_id": 3, "url": None})
         self.assertEqual(extract_pr_ref({"body": "g/h#9"}, [{"metadata": json.dumps({"pr_number": 3})}])["repo"], "g/h")
+
+    def test_nested_and_gitlab_change_refs_keep_the_full_path_and_never_synthesize_a_url(self):
+        from factonio.verification import extract_pr_ref, pr_ref_from_text
+
+        for ref in ("group/sub/app#1", "group/sub/app!1", "[verify:code] group/sub/app#1", "`group/sub/app!1`"):
+            self.assertEqual(pr_ref_from_text({"title": ref}),
+                             {"repo": "group/sub/app", "number": 1, "change_id": 1, "url": None}, ref)
+        for spoof in ("https://gitlab.com/group/sub/app#1", "ssh://h/group/sub/app!1", "group//app#1"):
+            self.assertIsNone(pr_ref_from_text({"title": spoof}), spoof)
+        mr = "https://gitlab.internal:8443/group/sub/app/-/merge_requests/4"
+        self.assertEqual(extract_pr_ref({}, [{"metadata": json.dumps({"published_pr": mr})}]),
+                         {"repo": "group/sub/app", "number": 4, "change_id": 4, "url": mr})
+        self.assertEqual(pr_ref_from_text({"body": f"see ({mr})."})["repo"], "group/sub/app")
+        for bad in (mr + "/diffs", mr.replace("/-/", "/"), "http://gitlab.com/a/b/-/merge_requests/4",
+                    "https://gitlab.com/a/-/merge_requests/4", "https://gitlab.com/a/b/-/merge_requests/0"):
+            self.assertIsNone(extract_pr_ref({}, [{"metadata": json.dumps({"pr_url": bad})}]), bad)
+        self.assertEqual(extract_pr_ref({}, [{"metadata": json.dumps({"pr_number": 2, "repo": "g/s/a"})}]),
+                         {"repo": "g/s/a", "number": 2, "change_id": 2, "url": None})
 
     def test_pr_refs_are_anchored_and_numbers_strict(self):
         from factonio.verification import extract_pr_ref, pr_ref_from_text
@@ -779,15 +797,15 @@ class TestVerificationParsingHardening(unittest.TestCase):
         def meta(**kw: object) -> list[dict[str, str]]:
             return [{"metadata": json.dumps(kw)}]
 
-        self.assertEqual(extract_pr_ref({}, meta(published_pr=url)), {"repo": "o/r", "number": 42, "url": url})
+        self.assertEqual(extract_pr_ref({}, meta(published_pr=url)), {"repo": "o/r", "number": 42, "change_id": 42, "url": url})
         for spoof in (f"https://attacker.example/?x={url}", f"{url}/files", f" {url}", url + "0" * 17, "https://github.com/o/r/pull/0"):
             self.assertIsNone(extract_pr_ref({}, meta(pr_url=spoof)), spoof)
         for bad in (True, "42", "abc", 4.0, 0, -1, None, [42]):
             self.assertIsNone(extract_pr_ref({}, meta(pr_number=bad, repo="o/r")), bad)
         self.assertEqual(extract_pr_ref({}, meta(pr_number=5, repo="o/r")),
-                         {"repo": "o/r", "number": 5, "url": "https://github.com/o/r/pull/5"})
+                         {"repo": "o/r", "number": 5, "change_id": 5, "url": None})
         for prefix in ("", "see ", "(", "PR: ", "\n"):
-            self.assertEqual(pr_ref_from_text({"body": f"{prefix}{url}."}), {"repo": "o/r", "number": 42, "url": url})
+            self.assertEqual(pr_ref_from_text({"body": f"{prefix}{url}."}), {"repo": "o/r", "number": 42, "change_id": 42, "url": url})
         for prefix in ("=", "?", "&", "/", "a", "Z", "9", "_", ".", "-"):
             self.assertIsNone(pr_ref_from_text({"body": f"x{prefix}{url}"}), prefix)
         self.assertIsNone(pr_ref_from_text({"result": "https://github.com/o/r/pull/" + "9" * 19}))
@@ -805,7 +823,7 @@ class TestVerificationParsingHardening(unittest.TestCase):
                         f"**{url}**", f"_{url}_", f"~{url}~", f"{url},", f"{url};", f"{url}:", f"{url}!", f"{url}?",
                         f"[PR 42]({url})", f"([PR 42]({url}))", f"<[x]({url})>", f"{{[x]({url})", f"\"[x]({url})",
                         f"'[x]({url})", f"`[x]({url})", f"*[x]({url})", f"_[x]({url})", f"~[x]({url})", f"[x]\n{url}"):
-            self.assertEqual(pr_ref_from_text({"body": f"See {wrapped}"}), {"repo": "o/r", "number": 42, "url": url}, wrapped)
+            self.assertEqual(pr_ref_from_text({"body": f"See {wrapped}"}), {"repo": "o/r", "number": 42, "change_id": 42, "url": url}, wrapped)
         self.assertEqual(pr_ref_from_text({"body": f"see a/b#3 then {url}"})["number"], 42)
         self.assertEqual(pr_ref_from_text({"body": f"[x](https://e.x/) {url}"})["number"], 42)
         self.assertEqual(pr_ref_from_text({"body": f"[x](a(b)) {url}"})["number"], 42)
@@ -913,7 +931,7 @@ class TestVerificationTargetsHardening(unittest.TestCase):
         self.assertEqual(card_targets({}, [pr, good])[1]["branch"], "x")
         self.assertEqual(card_targets({}, [good, pr])[0]["number"], 2)
         self.assertEqual(card_targets({"body": "a/b#5"}, [{"metadata": "{}"}]), (pr_ref := {
-            "repo": "a/b", "number": 5, "url": "https://github.com/a/b/pull/5"}, None))
+            "repo": "a/b", "number": 5, "change_id": 5, "url": None}, None))
         self.assertEqual(pr_ref["number"], 5)
 
 

@@ -884,7 +884,7 @@ class TestEvaluatePanel(unittest.TestCase):
         for spoof in (f"https://attacker.example/?x=({url})", f"https://attacker.example/?x=;{url}"):
             self.assertIsNone(extract_pr_ref({"body": spoof}, []), spoof)
         for text in (f"({url})", f"<{url}>", f"See {url}.", f"[PR]({url})"):
-            self.assertEqual(extract_pr_ref({"body": text}, []), {"repo": "o/r", "number": 42, "url": url}, text)
+            self.assertEqual(extract_pr_ref({"body": text}, []), {"repo": "o/r", "number": 42, "change_id": 42, "url": url}, text)
 
     def test_delimiter_bearing_labels_keep_every_lane(self):
         from factonio.orchestrator import evaluate_verification_panel, spawn_verification_pair

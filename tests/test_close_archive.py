@@ -833,6 +833,94 @@ class TestClosePr(_Base):
         self.assertTrue(audit["clean"], audit["findings"])
 
 
+class TestCloseViaForge(_Base):
+    """`close_pr` on a nested GitLab merge request routes through its Forge Adapter with the same refusals."""
+
+    MR = "https://gitlab.com/grp/sub/app/-/merge_requests/3"
+
+    def setUp(self) -> None:
+        from factonio.repos import add_repo
+        from tests._repo_fixtures import _commit, _git, _git_env
+
+        super().setUp()
+        checkout = self.home / "work" / "gl"
+        checkout.mkdir(parents=True)
+        _git(checkout, "init", "-q", "-b", "main")
+        with _git_env():
+            _commit(checkout, {"README.md": "hi\n"}, "init")
+        add_repo("https://gitlab.com/grp/sub/app", local_path=str(checkout), clone=False, inspect_remote=False)
+        _seed([("t_gl3", "[implement] gl", WS, "done", {"repo": "grp/sub/app", "pr_number": 3})])
+
+    def _gl_close(self, state: Any = "open", outcome: Any = None, **kw: Any) -> tuple[dict[str, Any], mock.Mock, mock.Mock]:
+        from factonio.adapters.forges.gitlab import GitLabForgeAdapter
+        from factonio.ports import ChangeState, CloseChangeResult
+        from factonio.repos import close_pr
+
+        live = state if isinstance(state, Exception) else ChangeState(
+            forge="gitlab", change_id=3, state=state, head_sha=SHA, head_branch="feat/a", base_branch="main", url=self.MR)
+        result = outcome if outcome is not None else CloseChangeResult(ok=True, change_id=3, closed=True, head_sha=SHA)
+        with mock.patch.object(GitLabForgeAdapter, "inspect_change", side_effect=[live]) as inspect, \
+                mock.patch.object(GitLabForgeAdapter, "close_change", side_effect=[result]) as close, \
+                mock.patch("factonio.repos._run_gh", side_effect=AssertionError("gh")):
+            return close_pr("grp-sub-app", 3, **kw), inspect, close
+
+    def test_open_merge_request_closes_archives_and_records_the_forge_url(self):
+        res, _inspect, close = self._gl_close(delete_branch=True)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual((res["repo"], res["pr_closed"], res["pr_already_closed"], res["state"], res["url"]),
+                         ("grp/sub/app", True, False, "CLOSED", self.MR))
+        self.assertEqual(res["archived_card_ids"], ["t_gl3"])
+        req = close.call_args.args[0]
+        self.assertEqual((req.repo.path, req.change_id, req.reason, req.delete_branch, req.expected_head_sha),
+                         ("grp/sub/app", 3, "abandoned", True, SHA))
+        ev = _rows("close_change")[-1]["evidence"]
+        self.assertEqual((ev["change_id"], ev["change_closed"], ev["url"]), (3, True, self.MR))
+
+    def test_already_closed_is_idempotent_with_zero_close_calls(self):
+        from factonio.ports import CloseChangeResult
+
+        res, _inspect, close = self._gl_close(state="closed")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual((res["pr_closed"], res["pr_already_closed"], close.call_count), (True, True, 0))
+        racing = CloseChangeResult(ok=True, change_id=3, closed=False, already_closed=True)
+        res, _inspect, close = self._gl_close(outcome=racing)
+        self.assertEqual((res["ok"], res["pr_already_closed"], res["state"], close.call_count), (True, True, "CLOSED", 1))
+
+    def test_merged_and_forge_failures_refuse_or_error_and_archive_nothing(self):
+        from factonio.ports import CloseChangeResult, ForgeError
+
+        cases = (
+            ({"state": "merged"}, (False, True), "already MERGED", 0),
+            ({"state": ForgeError("glab down")}, (False, False), "cannot read change 3: glab down", 0),
+            ({"outcome": ForgeError("http 500")}, (False, False), "close failed: http 500", 1),
+            ({"outcome": CloseChangeResult(ok=False, change_id=3, closed=False, error="nope")}, (False, False),
+             "close failed: nope", 1),
+        )
+        for kw, flags, error, closes in cases:
+            with self.subTest(kw=kw):
+                res, _inspect, close = self._gl_close(**kw)
+                self.assertEqual((res["ok"], res["refused"]), flags, res)
+                self.assertIn(error, res["error"])
+                self.assertEqual((res["pr_closed"], close.call_count), (False, closes))
+                self.assertEqual(_statuses()["t_gl3"], "done")
+        self.assertEqual([r["result"] for r in _rows("close_change")], ["refused", "error", "error", "error"])
+
+    def test_local_forge_refuses_before_any_forge_call(self):
+        from factonio.repos import add_repo, close_pr
+        from tests._repo_fixtures import _commit, _git, _git_env
+
+        checkout = self.home / "work" / "loc"
+        checkout.mkdir(parents=True)
+        _git(checkout, "init", "-q", "-b", "main")
+        with _git_env():
+            _commit(checkout, {"README.md": "hi\n"}, "init")
+        add_repo("local/loc", local_path=str(checkout))
+        with mock.patch("factonio.repos.close_archive.repo_forge", side_effect=AssertionError("forge")):
+            res = close_pr("local-loc", 3)
+        self.assertEqual((res["ok"], res["refused"]), (False, True))
+        self.assertEqual(_rows("close_change")[-1]["evidence"]["gate"]["check"], "local_only")
+
+
 class TestResolvingResults(unittest.TestCase):
     def test_archiving_rows_cover_listed_cards_and_only_successful_ones_their_prs(self):
         from factonio.trail.audit import _archived_scope

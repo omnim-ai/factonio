@@ -11,6 +11,7 @@ from typing import Any, Mapping, Optional
 
 from ..config import resolve_phase_model, resolve_publish_policy, run_data_dir
 from ..registries import resolve_repo_forge_id
+from ..repos.forge import repo_forge, repo_identity
 from ..summaries import enqueue_best_effort, stable_unit_key, unit_entity_key
 from ..validators import validate_unit_slug
 from ..verification import parse_unit_slug, unit_slug_anywhere
@@ -193,6 +194,28 @@ def local_only_delivery_section(base_branch: str) -> str:
         "`checks_run`.\n"
         "The orchestrator verifies this exact local `head_sha` (`factonio_spawn_verify` with `branch` + `head_sha`) "
         "and publishes it only after explicit approval with `factonio_publish_change`.\n"
+    )
+
+
+# Stands in for the worker's worktree branch (unknown until Hermes creates the card); '+' never occurs in a
+# repository path, and the shell-quoted token is swapped for a `git branch --show-current` substitution.
+_CURRENT_BRANCH_TOKEN = "factonio+worktree+branch"
+
+
+def forge_publication_section(repo: Mapping[str, Any], base_branch: str) -> str:
+    """Build-card section for ``publish_policy: auto``: the forge's exact create command
+    (`ForgeAdapter.card_snippets`: ``gh pr create`` / ``glab mr create``, host-pinned); ``""`` when it has none."""
+    snippets = repo_forge(repo).card_snippets(repo_identity(repo), branch=_CURRENT_BRANCH_TOKEN, base_branch=base_branch)
+    if not snippets.create_change:
+        return ""
+    create = snippets.create_change.replace(_CURRENT_BRANCH_TOKEN, '"$(git branch --show-current)"')
+    return (
+        f"## Change Publication (forge: `{resolve_repo_forge_id(repo)}`)\n"
+        f"Push this worktree branch (`git push -u origin HEAD`), then open the Change against `{base_branch}` with "
+        "this command from the worktree, adding your title and <= 40-line briefing:\n"
+        f"```sh\n{create}\n```\n"
+        "Record `pr_number` (the Change number), `published_pr` (its URL), `head_sha`, and `repo` in completion "
+        "metadata.\n"
     )
 
 

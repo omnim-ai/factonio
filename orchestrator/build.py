@@ -30,6 +30,7 @@ from .common import (
     completion_contract_for_repo,
     enqueue_unit_name,
     facade,
+    forge_publication_section,
     has_design_artifacts,
     local_only_delivery_section,
     optional_unit,
@@ -195,7 +196,10 @@ def spawn_build_locked(
             full_repo=full_repo, target_base=target_base, default_branch=default_branch,
             stack_parent_pr=stack_parent_pr, publish_policy=publish_policy, forge=resolve_repo_forge_id(repo),
         )
-    local_section = "\n" + local_only_delivery_section(target_base) if publish_policy == "ask" else ""
+    if publish_policy == "ask":
+        local_section = "\n" + local_only_delivery_section(target_base)
+    else:
+        local_section = "\n" + forge_publication_section(repo, target_base)
     contract_section = facade()._format_impl_verification_contract(repo_path)
     contract_block = f"{contract_section}\n" if contract_section else ""
 

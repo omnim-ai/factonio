@@ -18,7 +18,7 @@ from ..validators import (
     OWNER_REPO_RE,
     decision_request_fingerprint,
     is_full_sha,
-    normalize_repo,
+    parse_forge_repo_spec,
     require_clean_str,
     validate_full_sha,
     validate_idempotency_key,
@@ -787,7 +787,7 @@ def _card_pr_aliases(
         alias.add((key, number))
         alias.update((a, number) for a, full in repo_aliases.items() if full.lower() == key)
         try:
-            alias.add((normalize_repo(repo.strip())[1], number))
+            alias.add((parse_forge_repo_spec(repo.strip(), default_host=None)[1], number))
         except ValueError:
             pass
     return canonical, alias
@@ -988,7 +988,7 @@ def find_active_spawn_verify(repo: str, pr_number: int, *, db_path: Optional[Pat
     if not trail_db_exists(path):
         return None
     raw = repo.strip()
-    slugs = [raw, resolve_repo_slug(raw), normalize_repo(raw)[1]]
+    slugs = [raw, resolve_repo_slug(raw), parse_forge_repo_spec(raw, default_host=None)[1]]
     with closing(query_trail_ro(path)) as conn:
         cursor = conn.execute(_ACTIVE_DV_SQL.format(decisions="?", where="AND d.repo_slug IN (?, ?, ?)"), ["spawn_verify", *slugs])
         for row in cursor:

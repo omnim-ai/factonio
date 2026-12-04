@@ -1374,8 +1374,8 @@ def inspect_change_gate(
     return gate
 
 
-def _refusal(res: dict[str, Any], error: str, **extra: Any) -> dict[str, Any]:
-    res.update(ok=False, merged=False, queued=False, refused=True, error=error, **extra)
+def _refusal(res: dict[str, Any], error: str, *, refused: bool = True) -> dict[str, Any]:
+    res.update(ok=False, merged=False, queued=False, refused=refused, error=error)
     return res
 
 

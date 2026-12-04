@@ -1119,6 +1119,46 @@ class TestLocalOnlyImplementation(unittest.TestCase):
             self.assertNotIn(self.SECTION, body)
 
 
+    def test_auto_build_cards_render_the_forge_create_command_and_ask_cards_never_do(self):
+        from factonio.orchestrator import spawn_build_card, start_workstream
+        from factonio.repos import add_repo
+        from tests._harness_fixtures import _make_repo
+
+        with isolated_hermes_home() as home:
+            _register(home, publish_policy="auto")
+            for spec, name, kw in (("https://gitlab.com/grp/sub/app", "glsaas", {}),
+                                   ("https://gitlab.internal:8443/grp/sub/self", "glself", {"forge": "gitlab"})):
+                add_repo(spec, local_path=str(_make_repo(home / "dev", name)), clone=False, inspect_remote=False,
+                         publish_policy="auto", **kw)
+            _register(home, "local/loc", git_repo=True)
+            current = '"$(git branch --show-current)"'
+            expected = {
+                "acme-svc": f"GH_HOST=github.com gh pr create --repo acme/svc --base main --head {current} --fill",
+                "grp-sub-app": ("GITLAB_HOST=gitlab.com glab mr create --repo grp/sub/app --source-branch "
+                                f"{current} --target-branch main --fill --yes"),
+                "grp-sub-self": ("GITLAB_HOST=gitlab.internal:8443 glab mr create --repo grp/sub/self --source-branch "
+                                 f"{current} --target-branch main --fill --yes"),
+            }
+            for slug, command in expected.items():
+                with self.subTest(slug=slug):
+                    _set_repo_field(slug, ci_contract="auto", has_required_checks=True)
+                    built = spawn_build_card(slug, f"t-{slug}", "Unit 1", "Do it")
+                    quick = start_workstream(slug, "Fix the widget", mode="quick", title=f"q {slug}")
+                    for res in (built, quick):
+                        body = _get_task(res["task_id"]).body
+                        self.assertIn(f"```sh\n{command}\n```", body)
+                        self.assertEqual(body.count("glab mr create"), int(slug != "acme-svc"))
+                        self.assertNotIn(self.SECTION, body)
+                    self.assertEqual(built["completion_contract"], "acme/svc" if slug == "acme-svc" else "local-only")
+            for slug in ("grp-sub-app", "local-loc"):
+                with self.subTest(slug=slug, policy="ask"):
+                    if slug != "local-loc":
+                        _set_repo_field(slug, publish_policy="ask")
+                    body = _get_task(spawn_build_card(slug, f"t-ask-{slug}", "Unit 1", "Do it")["task_id"]).body
+                    self._assert_local_only(body, "main")
+                    for command in ("glab mr create", "gh pr create", "Change Publication"):
+                        self.assertNotIn(command, body)
+
 class TestLocalVerifyTargetValidation(unittest.TestCase):
     def test_fail_closed_inputs_create_nothing(self):
         from factonio.orchestrator import spawn_verification_pair

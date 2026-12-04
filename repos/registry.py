@@ -740,6 +740,14 @@ def infer_add_forge(spec: str, host: Optional[str]) -> str:
     return inferred
 
 
+def _refuse_known_host_conflict(spec: str, host: Optional[str], forge: str) -> None:
+    """Fail closed when an explicit remote ``forge`` contradicts the known forge of the URL host or ``host``
+    (``github.com`` is GitHub, ``gitlab.com`` is GitLab); self-hosted hosts carry no known forge."""
+    known = infer_forge_from_url_host(parse_forge_repo_spec(spec, default_host=None, host=host)[2])
+    if known is not None and known != forge:
+        raise ValueError(f"forge {forge!r} contradicts the {known} host of {spec or host!r}; pass forge={known!r}")
+
+
 def resolve_add_identity(
     repo_spec: Any, *, host: Optional[str] = None, local_only: Any = False, local_path: Optional[str] = None,
     forge: Any = None,
@@ -765,7 +773,10 @@ def resolve_add_identity(
             raise ValueError(f"a local-only repository is on the local forge, not {forge!r}")
         full_repo, slug = _resolve_local_identity(spec, local_path, host)
         return full_repo, slug, None, True, "local"
-    forge = forge or infer_add_forge(spec, host)
+    if forge is None:
+        forge = infer_add_forge(spec, host)
+    else:
+        _refuse_known_host_conflict(spec, host, forge)
     if forge == "github":
         full_repo, slug, resolved_host = parse_repo_spec(spec, host=host)
     else:
