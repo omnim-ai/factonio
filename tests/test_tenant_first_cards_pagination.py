@@ -508,6 +508,29 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
         current = self._ws(rnd("a" * 40, 1), {"merged_prs": [landed]})
         self.assertEqual((current["human_turn"], current["human_badge"]), (True, "Ready to publish"))
 
+    def test_late_rejection_settles_only_with_its_landed_local_round(self):
+        def rnd(sha: str, at: int, code: str = "pass") -> list[dict[str, Any]]:
+            t = {"repo": "group/sub/app", "branch": "feat/kept", "head_sha": sha, "base_branch": "main"}
+            return [_wire(f"b{sha[0]}", "build", at=at, local_target=t),
+                    _wire(f"c{sha[0]}", "verify-code", at=at + 1, local_target=t, verdict=code),
+                    _wire(f"h{sha[0]}", "verify-behavior", at=at + 2, local_target=t, verdict="pass")]
+
+        def landed(sha: str) -> dict[str, Any]:
+            return {"merged_prs": [{"repo": "group/sub/app", "number": None, "change_id": "feat/kept",
+                                    "head_sha": sha, "base_branch": "main"}]}
+
+        old = "a" * 40
+        late = _wire("lr", "verify-code", at=10, verdict="reject",
+                     local_target={"repo": "group/sub/app", "branch": "feat/kept", "head_sha": old,
+                                   "base_branch": "main"})
+        settled = self._ws(rnd(old, 1) + rnd(SHA, 4) + [late], landed(SHA))
+        self.assertEqual([(u["badge"], u["merged"], u["is_complete"]) for u in settled["units"]],
+                         [("Merged", True, True)])
+        self.assertEqual((settled["state"], settled["unresolved_attention"]), ("completed", 0))
+        active = self._ws(rnd(old, 1) + rnd(SHA, 4, code="reject"), landed(old))
+        self.assertEqual([(u["badge"], u["merged"]) for u in active["units"]], [("Rejected", False)])
+        self.assertEqual((active["state"], active["unresolved_attention"]), ("attention", 1))
+
     def test_session_ordering_and_counts(self):
         from factonio.metrics.workstream_summary import clip_line, order_workstreams, served_line, session_counts
 

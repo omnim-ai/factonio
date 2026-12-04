@@ -577,15 +577,23 @@ class TestGitLabAdapter(unittest.TestCase):
                         (["glab", "api", "--method", "DELETE", "projects/10/repository/branches/feat"], ""),
                         (GLAB_API, _mr("closed")))
         self.assertEqual(script.run(self.gl.close_change, req).closed, True)
-        delete = ["glab", "api", "--method", "DELETE", "projects/10/repository/branches/feat"]
-        already = Script((GLAB_API, _mr("closed")), (delete, "")).run(self.gl.close_change, req)
+        probe = ["glab", "api", "--method", "GET", "projects/10/repository/branches/feat"]
+        gone = Script((GLAB_API, _mr("closed")), (probe, (1, "glab: 404 Branch Not Found (HTTP 404)")))
+        already = gone.run(self.gl.close_change, req)
         self.assertEqual((already.ok, already.closed, already.already_closed, already.error), (True, False, True, None))
-        gone = Script((GLAB_API, _mr("closed")), (delete, (1, "glab: 404 Branch Not Found (HTTP 404)")))
-        self.assertEqual(gone.run(self.gl.close_change, req).error, None)
-        kept = Script((GLAB_API, _mr("closed")), (delete, (1, "glab: 403 Forbidden (HTTP 403)"))).run(
-            self.gl.close_change, req)
-        self.assertEqual((kept.ok, kept.already_closed, kept.error),
-                         (True, True, "already closed, but glab api branch failed: glab: 403 Forbidden (HTTP 403)"))
+        self.assertFalse(any("DELETE" in argv for argv, _ in gone.calls))
+        refusals = {
+            "": "already closed, but cannot safely delete branch 'feat' on an already-closed MR without an atomic "
+                "head-SHA pin; delete it manually or retry with delete_branch=False",
+            "glab: 403 Forbidden (HTTP 403)": "already closed, but cannot confirm branch 'feat' is gone: "
+                                              "glab api branch failed: glab: 403 Forbidden (HTTP 403)",
+        }
+        for err, error in refusals.items():
+            with self.subTest(err=err):
+                kept = Script((GLAB_API, _mr("closed")), (probe, (1, err) if err else {}))
+                res = kept.run(self.gl.close_change, req)
+                self.assertEqual((res.ok, res.closed, res.already_closed, res.error), (True, False, True, error))
+                self.assertFalse(any("DELETE" in argv for argv, _ in kept.calls))
         unknown = Script((GLAB_API, _mr("closed", source_project_id=None))).run(self.gl.close_change, req)
         self.assertIn("already closed, but !7 has no valid source_project_id", unknown.error)
         untouched = Script((GLAB_API, _mr("closed"))).run(self.gl.close_change, CloseChangeReq(self.repo, 7, "abandoned"))

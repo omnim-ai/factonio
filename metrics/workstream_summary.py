@@ -226,6 +226,13 @@ def _local_round_landed(cards: Iterable[Card], merged_prs: Sequence[Any]) -> boo
             and all(c.get("status") == "done" for c in later))
 
 
+def unit_is_settled(unit_key: str, unit_cards: Iterable[Card], merged_prs: Sequence[Any]) -> bool:
+    """A merged PR unit, or a local unit whose current round landed: its leftover attention is settled."""
+    if unit_key.startswith("local:"):
+        return _local_round_landed(unit_cards, merged_prs)
+    return key_is_merged(unit_key, merged_prs)
+
+
 def _accept_inherited_key(node: Card, key: str, merged_prs: Sequence[Any]) -> bool:
     """Never ``unlinked``; a targetless Build never folds into an already-merged PR unit."""
     if key == "unlinked":
@@ -334,14 +341,15 @@ def card_needs_attention(card: Card, unit_key: str, unit_cards: Sequence[Card]) 
 
 
 def workstream_unresolved_attention(workstream_cards: Sequence[Card], merged_prs: Sequence[Any] = ()) -> int:
-    """Cards of one workstream needing attention, each counted once; merged PR units are settled."""
+    """Cards of one workstream needing attention, each counted once; merged PR / landed local units are settled."""
     by_id = {str(c.get("id")): c for c in workstream_cards}
     keyed = [(c, card_unit_key(c, by_id, merged_prs=merged_prs)) for c in workstream_cards]
     units: dict[str, list[Card]] = {}
     for card, key in keyed:
         units.setdefault(key, []).append(card)
     return sum(
-        1 for card, key in keyed if not key_is_merged(key, merged_prs) and card_needs_attention(card, key, units[key])
+        1 for card, key in keyed
+        if not unit_is_settled(key, units[key], merged_prs) and card_needs_attention(card, key, units[key])
     )
 
 
@@ -373,7 +381,7 @@ class _Scope:
         return self._units[merged][key]
 
     def in_merged_unit(self, card: Card) -> bool:
-        return key_is_merged(self.key(card), self.merged_prs)
+        return unit_is_settled(self.key(card), self.unit_cards(card), self.merged_prs)
 
     def unresolved(self, card: Card, kind: str, merged: bool = False) -> bool:
         """``kind``: ``reject`` / ``inconclusive`` (unsuperseded verdict) or ``block`` (any unresolved block)."""

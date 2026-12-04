@@ -355,7 +355,7 @@ class GitLabForgeAdapter:
         mr = self._mr(req.repo, iid)
         head = text_field(mr, "sha").lower() or None
         if mr.get("state") == "closed":
-            failure = self._delete_source_branch(req.repo, mr, iid) if req.delete_branch else None
+            failure = self._closed_branch_refusal(req.repo, mr, iid) if req.delete_branch else None
             return CloseChangeResult(ok=True, change_id=iid, closed=False, already_closed=True, head_sha=head,
                                      error=None if failure is None else f"already closed, but {failure}")
         if mr.get("state") != "opened":
@@ -374,11 +374,20 @@ class GitLabForgeAdapter:
             failure = self._delete_branch(req.repo, source_branch)
         return self._close_readback(req, iid, head, failure)
 
-    def _delete_source_branch(self, repo: RepoIdentity, mr: Mapping[str, Any], iid: int) -> Optional[str]:
+    def _closed_branch_refusal(self, repo: RepoIdentity, mr: Mapping[str, Any], iid: int) -> Optional[str]:
+        """An already-closed MR's branch is never deleted: GitLab's branch DELETE has no expected-SHA pin, so it
+        could remove a recreated replacement. ``None`` only when the branch is already gone (``HTTP 404``)."""
         try:
-            return self._delete_branch(repo, _source_branch_path(mr, iid))
+            branch_path = _source_branch_path(mr, iid)
         except ForgeError as exc:
             return str(exc)
+        proc = self._glab(repo, ["api", "--method", "GET", branch_path], timeout=30)
+        branch = text_field(mr, "source_branch")
+        if proc.returncode == 0:
+            return (f"cannot safely delete branch {branch!r} on an already-closed MR without an atomic head-SHA "
+                    "pin; delete it manually or retry with delete_branch=False")
+        failure = command_error(proc, "glab api branch")
+        return None if "HTTP 404" in failure else f"cannot confirm branch {branch!r} is gone: {failure}"
 
     def _delete_branch(self, repo: RepoIdentity, branch_path: str) -> Optional[str]:
         """``None`` once the branch is gone (an already-deleted one, ``HTTP 404``, counts), else the failure."""

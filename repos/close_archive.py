@@ -633,9 +633,10 @@ def _gh_pr_close(full_repo: str, pr_number: int, delete_branch: bool, host: Opti
     return "" if proc.returncode == 0 else (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
 
 
-def _gh_delete_closed_branch(full_repo: str, live: Mapping[str, Any], host: Optional[str]) -> str:
-    """Delete an already-closed PR's same-repository head branch like ``gh pr close --delete-branch`` would (a fork
-    head is skipped, as gh does); ``""`` once it is gone (already-absent counts), else the failure detail."""
+def _gh_closed_branch_refusal(full_repo: str, live: Mapping[str, Any], host: Optional[str]) -> str:
+    """An already-closed PR's same-repository head branch is never deleted: GitHub's ref DELETE has no expected-SHA
+    pin, so it could remove a recreated replacement. ``""`` only when the ref is already gone (``HTTP 404``) or the
+    head is a fork (skipped, as ``gh pr close --delete-branch`` does), else the refusal detail."""
     cross = live.get("isCrossRepository")
     if cross is True:
         return ""
@@ -648,16 +649,17 @@ def _gh_delete_closed_branch(full_repo: str, live: Mapping[str, Any], host: Opti
         return f"invalid head branch {branch!r}"
     if branch == live.get("baseRefName"):
         return f"head branch {branch!r} is the base branch; refusing to delete it"
-    args = gh_api_args(["api", "--method", "DELETE", f"repos/{full_repo}/git/refs/heads/{quote(branch, safe='/')}"],
+    args = gh_api_args(["api", "--method", "GET", f"repos/{full_repo}/git/ref/heads/{quote(branch, safe='/')}"],
                        host)
     try:
-        proc = _facade._run_gh(args, **gh_call_kwargs(host, timeout=60))
+        proc = _facade._run_gh(args, **gh_call_kwargs(host, timeout=30))
     except (OSError, subprocess.SubprocessError) as exc:
-        return f"branch {branch} delete failed: {exc}"
+        return f"cannot confirm branch {branch!r} is gone: {exc}"
+    if proc.returncode == 0:
+        return (f"cannot safely delete branch {branch!r} on an already-closed PR without an atomic head-SHA pin; "
+                "delete it manually or retry with delete_branch=False")
     detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
-    if proc.returncode == 0 or "Reference does not exist" in detail:
-        return ""
-    return f"branch {branch} delete failed: {detail}"
+    return "" if "HTTP 404" in detail else f"cannot confirm branch {branch!r} is gone: {detail}"
 
 
 def _apply_live(res: dict[str, Any], live: Mapping[str, Any]) -> str:
@@ -694,7 +696,7 @@ def _close_live_pr(
         return run.finish("refused", "pr_merged", f"PR #{pr_number} is already MERGED; refusing to close or archive it")
     if state == "CLOSED":
         res.update(pr_closed=True, pr_already_closed=True)
-        failure = _gh_delete_closed_branch(full_repo, live, host) if delete_branch else ""
+        failure = _gh_closed_branch_refusal(full_repo, live, host) if delete_branch else ""
         if failure:
             res["delete_branch"] = False
             return run.finish("error", "pr_close_partial", f"PR #{pr_number} is closed, but {failure}")
@@ -727,7 +729,7 @@ def _close_via_forge(run: _CloseRun, entry: dict[str, Any], number: int, reason:
         res.update(pr_closed=True, pr_already_closed=True)
         if not delete_branch:
             return None
-    try:  # an already-closed change asked for delete_branch still has its source branch deleted (or confirmed gone)
+    try:  # an already-closed change asked for delete_branch settles only once the adapter confirms its branch is gone
         out = repo_forge(entry).close_change(CloseChangeReq(
             repo=repo_identity(entry), change_id=number, reason=reason, delete_branch=delete_branch,
             expected_head_sha=state.head_sha,
