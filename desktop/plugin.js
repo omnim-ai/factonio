@@ -123,7 +123,7 @@ var REJECT_VERDICTS = new Set(["reject", "fail", "block", "changes_requested"]);
 var STATUS_FILTERS = ["all", "active", "attention", "done"];
 var WORKSTREAM_MODES = new Set(["feature", "bug", "quick", "refactor", "perf", "investigate"]);
 var BADGED_MODES = new Set(["refactor", "perf", "investigate"]);
-var MODE_GLYPH = { perf: "trend", refactor: "retry", investigate: "eye" };
+var MODE_GLYPH = { perf: "trend", investigate: "eye" };
 var MODE_TITLE = {
   perf: "Performance mode: benchmark checklist contract",
   refactor: "Refactor mode: behaviour-preservation contract",
@@ -227,7 +227,7 @@ function stripHoldout(v, depth = 0) {
 }
 var FULL_SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 var HEX_SHA = /^[0-9a-f]{7,40}$/i;
-var stripTag = (t) => String(t || "").replace(/^\s*\[[^\]]+\]\s*/, "");
+var stripTag = (t) => String(t || "").replace(/^(?:\s*\[[^\]]+\])+\s*/, "");
 var HTTPS_PREFIX_RE = /^https:\/\/\S+$/i;
 function safeHttpsUrl(raw) {
   if (typeof raw !== "string" || !HTTPS_PREFIX_RE.test(raw) || mentionsHoldout(raw))
@@ -425,15 +425,21 @@ function groupBy(list, key) {
   }
   return m;
 }
+var kebabSlug = (s) => s.toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "");
 function wsName(workstream, repos) {
   if (!workstream)
     return { repo: null, slug: "Ungrouped" };
+  const low = workstream.toLowerCase();
   for (const r of repos) {
     const [owner, name] = String(r).split("/");
     if (!owner || !name)
       continue;
-    const p = `${owner}-${name}-`;
-    if (workstream.startsWith(p) && workstream.length > p.length)
+    const o = kebabSlug(owner);
+    const n = kebabSlug(name);
+    if (!o || !n)
+      continue;
+    const p = `${o}-${n}-`;
+    if (low.startsWith(p) && workstream.length > p.length)
       return { repo: name, slug: workstream.slice(p.length) };
   }
   return { repo: null, slug: workstream };
@@ -1478,20 +1484,58 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 @keyframes fc-sb-sweep { from { transform: translateX(-100%); } to { transform: translateX(260%); } }
 .fc-sb-git { flex: none; width: 13px; height: 13px; color: var(--fc-tone, var(--ui-text-tertiary)); }
 
-/* shared framing strip */
-.fc-sb-frame { position: relative; min-width: 0; margin-left: 10px; border-left: 1.5px solid var(--ui-stroke-primary, var(--ui-stroke-secondary)); border-radius: 0 6px 6px 0; }
-.fc-sb-frame[data-attn="true"] { border-left-color: var(--fc-sb-warn); background: color-mix(in srgb, var(--fc-sb-warn) 7%, transparent); }
-.fc-sb-frame-toggle { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; min-height: 24px; padding: 3px 8px; border: 0; border-radius: 0 6px 6px 0; background: transparent; color: var(--ui-text-secondary) !important; font-size: 11.5px; text-align: left; cursor: pointer; }
-.fc-sb-frame-toggle:hover, .fc-sb-frame[data-attn="true"] .fc-sb-frame-toggle { color: var(--ui-text-primary) !important; }
-.fc-sb-frame-toggle:hover { background: var(--ui-row-hover-background); }
+/* shared framing: Option A Unified Inline Ledger (flat hairline rows; the Arena merged into one ledger card) */
+.fc-sb-frame, .fc-sb-frame-body { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.fc-sb-frame-fold { width: 100%; display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 24px; padding: 3px 6px; border: 0; border-radius: 5px; background: transparent; color: var(--ui-text-secondary) !important; font-size: 11px; text-align: left; cursor: pointer; }
+.fc-sb-frame-fold:hover { background: var(--ui-row-hover-background); color: var(--ui-text-primary) !important; }
 .fc-sb-frame-steps { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; }
 .fc-sb-step { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
 .fc-sb-sdot, .fc-sb-detail-dot { flex: none; width: 6.5px; height: 6.5px; border-radius: 999px; background: var(--fc-tone, var(--ui-text-tertiary)); }
 [data-tone="run"] > .fc-sb-sdot { animation: fc-sb-breath 1.9s ease-in-out infinite; }
 [data-tone="wait"] > .fc-sb-sdot { background: transparent; box-shadow: inset 0 0 0 1.5px var(--ui-text-tertiary); }
-.fc-sb-frame-acts { padding: 2px 0; }
+.fc-sb-frame-acts { padding: 0; }
 .fc-sb-frame-acts .fc-sb-appr { margin: 0; }
-.fc-sb-frame-cards { display: flex; flex-direction: column; gap: 4px; margin: 2px 0 2px; padding: 6px 6px 6px 8px; border-top: 1px solid var(--ui-stroke-tertiary); }
+.fc-sb-callout:has(> .fc-sb-callout-acts) { flex-wrap: wrap; }
+.fc-sb-callout-acts { flex: 1 0 100%; padding-left: 18px; }
+.fc-sb-ledger { min-width: 0; overflow: hidden; border: 1px solid var(--ui-stroke-secondary); border-radius: 7px; background: var(--ui-bg-card, transparent); }
+.fc-sb-ledger[data-tone="bad"] { border-color: color-mix(in srgb, var(--dt-destructive) 42%, var(--ui-stroke-secondary)); }
+.fc-sb-ledger[data-tone="warn"] { border-color: color-mix(in srgb, var(--fc-sb-warn) 44%, var(--ui-stroke-secondary)); }
+.fc-sb-ledger-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; padding: 4px 6px 4px 8px; border-bottom: 1px solid var(--ui-stroke-tertiary); background: var(--ui-bg-elevated, transparent); }
+.fc-sb-ledger-head > .fc-sb-step { min-width: 0; }
+.fc-sb-ledger-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 11px; font-weight: 600; color: var(--ui-text-primary); white-space: nowrap; }
+.fc-sb-lpill { flex: none; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10px; line-height: 16px; padding: 0 5px; border-radius: 4px; white-space: nowrap; background: color-mix(in srgb, var(--fc-tone, var(--ui-text-primary)) 14%, transparent); color: var(--ui-text-secondary); }
+.fc-sb-lpill[data-tone="run"] { color: var(--fc-sb-run-text); }
+.fc-sb-lpill[data-tone="ok"] { color: var(--fc-sb-success-text); }
+.fc-sb-lpill[data-tone="warn"] { color: var(--fc-sb-warn-text); }
+.fc-sb-lpill[data-tone="bad"] { color: var(--fc-sb-danger-text); }
+/* the header's quiet ghost action (Re-check / Open report): always a text label, never icon-only */
+.fc-sb .fc-sb-btn.fc-sb-ghost { flex: none; margin-left: auto; height: 20px; gap: 4px; padding: 0 6px; border-color: transparent; border-radius: 4px; background: transparent; color: var(--ui-text-secondary); font-size: 10.5px; }
+.fc-sb .fc-sb-btn.fc-sb-ghost:hover:not(:disabled) { border-color: var(--ui-stroke-secondary); background: var(--ui-row-hover-background); color: var(--ui-text-primary); }
+.fc-sb-ledger > .fc-sb-strip-msg { padding: 3px 8px; border-bottom: 1px solid var(--ui-stroke-tertiary); }
+.fc-sb-lg-item { position: relative; min-width: 0; }
+.fc-sb-lg-item + .fc-sb-lg-item { border-top: 1px solid var(--ui-stroke-tertiary); }
+.fc-sb-lg-item[data-role="judge"] { border-top: 1px dashed var(--ui-stroke-primary, var(--ui-stroke-secondary)); }
+.fc-sb-lg-row { position: relative; width: 100%; display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 28px; padding: 4px 8px; border: 0; background: transparent; color: var(--ui-text-primary); font-size: 11.5px; text-align: left; }
+button.fc-sb-lg-row { cursor: pointer; }
+button.fc-sb-lg-row:hover { background: var(--ui-row-hover-background); }
+.fc-sb-lg-row[aria-expanded="true"] { background: color-mix(in srgb, var(--ui-text-primary) 6%, transparent); }
+.fc-sb-lg-row[data-tone="bad"] { background: color-mix(in srgb, var(--dt-destructive) 7%, transparent); }
+.fc-sb-lg-name { flex: none; font-weight: 600; white-space: nowrap; }
+.fc-sb-lg-name[data-mono="true"] { font-family: var(--dt-font-mono); font-size: 11px; }
+.fc-sb-lg-role { flex: none; padding: 0 4px; border: 1px dashed var(--ui-stroke-primary, var(--ui-stroke-secondary)); border-radius: 3px; font-family: var(--dt-font-mono); font-size: 9.5px; line-height: 14px; color: var(--ui-text-secondary); }
+.fc-sb-lg-same { flex: none; display: inline-flex; color: var(--fc-sb-warn-text); }
+.fc-sb-lg-model { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--dt-font-mono); font-size: 10.5px; color: var(--ui-text-secondary); }
+.fc-sb-lg-row > .fc-sb-dur { flex: none; margin-left: auto; color: var(--ui-text-secondary); }
+.fc-sb-lg-row > .fc-sb-dur[data-note="true"] { font-family: var(--dt-font-sans); }
+.fc-sb-lg-row[data-tone="bad"] > .fc-sb-dur { color: var(--fc-sb-danger-text); font-weight: 600; }
+.fc-sb-lg-row[data-tone="warn"] > .fc-sb-dur[data-note="true"] { color: var(--fc-sb-warn-text); font-weight: 600; }
+.fc-sb-lg-row .fc-vf-sweep { height: 1.5px; }
+.fc-sb-lg-item > .fc-sb-drawer { margin: 0; padding: 6px 9px 7px; grid-template-columns: minmax(46px, max-content) minmax(0, 1fr); background: var(--ui-bg-elevated, transparent); }
+.fc-sb-lg-item > .fc-sb-drawer dt { white-space: nowrap; }
+@container fc-sb (max-width: 275px) {
+  .fc-sb-lg-model { display: none; }
+  .fc-sb-lg-item > .fc-sb-drawer dt { font-size: 10.5px; }
+}
 
 /* units: folded 1-line rows and the expanded unit card */
 .fc-sb-unit { min-width: 0; border: 1px solid transparent; border-radius: 8px; background: transparent; }
@@ -1537,7 +1581,7 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 /* universal running cue: a breathing dot plus a calm bottom sweep, clipped by its wrap (never the spine dot) */
 .fc-vf-sweep-wrap { position: absolute; inset: 0; overflow: hidden; border-radius: inherit; pointer-events: none; }
 .fc-vf-sweep { position: absolute; left: 0; right: 0; bottom: 0; height: 1px; overflow: hidden; background: color-mix(in srgb, var(--fc-sb-run) 16%, transparent); }
-.fc-vf-stage[data-running="true"]::before, .fc-sb-frame[data-running="true"] [data-tone="run"] > .fc-sb-sdot { animation: fc-sb-breath 1.9s ease-in-out infinite; }
+.fc-vf-stage[data-running="true"]::before { animation: fc-sb-breath 1.9s ease-in-out infinite; }
 .fc-vf-sweep::after { content: ""; position: absolute; inset: 0; width: 38%; background: var(--fc-sb-run); animation: fc-sb-sweep 1.8s ease-in-out infinite; }
 .fc-vf-stage[data-node="gate"] .fc-sb-git { margin-right: -1px; }
 /* AI checks held by a blocked Mechanical Verification: the AI Verification dot tinted by why they wait */
@@ -1743,7 +1787,7 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
   .fc-sb .fc-sb-chev { transition: none; }
   .fc-sb .fc-sb-ws-sweep::after, .fc-sb .fc-sb-badge > .fc-sb-sdot { animation: none; }
   .fc-sb .fc-vf-stage::before, .fc-sb .fc-vf-cell .fc-sb-i, .fc-sb .fc-sb-sdot, .fc-sb .fc-vf-sweep::after { animation: none; }
-  .fc-sb .fc-vf-stage[data-running="true"]::before, .fc-sb .fc-sb-frame[data-running="true"] .fc-sb-sdot, .fc-sb .fc-vf-sweep-wrap .fc-vf-sweep::after { animation: none; }
+  .fc-sb .fc-vf-stage[data-running="true"]::before, .fc-sb .fc-vf-sweep-wrap .fc-vf-sweep::after { animation: none; }
 }
 /* Shared primary CTA (DESIGN.md): solid accent fill + on-accent text when enabled; muted neutral (no accent tint) when disabled. Last in the sheet so it outranks descendant .fc-btn colour resets. */
 .fc-btn.fc-btn--primary { background: var(--ui-accent); border-color: var(--ui-accent); color: var(--ui-on-accent, var(--ui-bg-chrome)); font-weight: 600; }
@@ -3743,9 +3787,6 @@ function cardTimerAnchorMs(visible, isError, dataUpdatedAt) {
   return visible === true && isError !== true && validAnchor(dataUpdatedAt) ? dataUpdatedAt : null;
 }
 var isCardRunning = (card) => card?.status === "running";
-function cardPrimaryBaseSeconds(card) {
-  return card ? durationOrNull(card.active_duration_seconds ?? card.elapsed_seconds) : null;
-}
 var positiveTs = (v) => validAnchor(v) ? v : null;
 var UNSTARTED = new Set(["ready", "todo"]);
 function startedDurationSeconds(status, active, elapsed) {
@@ -3779,7 +3820,7 @@ function cardRowDurationView(card, anchorMs, nowMs) {
   const running = isCardRunning(card);
   const at = (base) => cardDurationText(base, running, anchorMs, nowMs) ?? "—";
   return {
-    text: at(cardPrimaryBaseSeconds(card)),
+    text: at(startedDurationSeconds(card?.status, card?.active_duration_seconds, card?.elapsed_seconds)),
     title: `Active ${at(card?.active_duration_seconds)} · Wall ${at(card?.elapsed_seconds)}`
   };
 }
@@ -10794,32 +10835,6 @@ function FactonioSettingsPage({ ctx }) {
   });
 }
 
-// desktop-src/pure/sidebarTrail.ts
-var nameOf = (v) => typeof v === "string" ? v.trim() : "";
-function workstreamTrailRequest(workstream, active, limit = TRAIL_LIMIT) {
-  const ws = nameOf(workstream);
-  const queryKey = ["factonio", "workstream-trail", ws, limit];
-  if (!active || !ws)
-    return { enabled: false, queryKey, path: null };
-  return { enabled: true, queryKey, path: `/trail?workstream=${encodeURIComponent(ws)}&limit=${limit}` };
-}
-function governingTrailFromMeta(meta) {
-  if (!meta || !Object.hasOwn(meta, "governing_trail"))
-    return { present: false, rows: null };
-  const rows = meta.governing_trail;
-  return { present: true, rows: Array.isArray(rows) ? trailDecisions({ decisions: rows }) : null };
-}
-function shouldPollLegacySidebarTrail(reqEnabled, summary, legacyData) {
-  return reqEnabled && summary == null && legacyData != null;
-}
-function workstreamTrailView(rows, isError, workstream) {
-  if (rows == null)
-    return { status: isError ? "error" : "loading", byWorkstream: new Map, byCard: new Map };
-  const byWorkstream = groupBy(rows, (d) => nameOf(d.workstream) || nameOf(d.tenant) || workstream);
-  const byCard = groupBy(rows.filter((d) => nameOf(d.card_id)), (d) => nameOf(d.card_id));
-  return { status: "ready", stale: isError, byWorkstream, byCard };
-}
-
 // desktop-src/pure/sidebar.ts
 var UNIT_STAGES = ["build", "checks", "code", "behavior", "gate", "history"];
 var STAGE_TONE = { done: "ok", merged: "ok", fast: "ok", attention: "bad", needs_input: "warn", ready: "warn", running: "run" };
@@ -11238,6 +11253,204 @@ function collapsedWorkstreamHeader(i) {
   return { status: collapsedWorkstreamStatus(i), progress, note: progress.totalUnits === 0 ? collapsedFramingNote(i.part.framing, mode, i.mode?.reportExists) : null };
 }
 
+// desktop-src/pure/framing.ts
+var RUN_TONE = { ready: "ok", done: "ok", running: "run", "no-artifact": "warn", failed: "bad" };
+var RUN_NOTE = { failed: "failed", "no-artifact": "no artifact" };
+var PILL_TONE = { info: "run", pass: "ok", warn: "warn", reject: "bad" };
+var HELD_STATUS = new Set(["blocked", "needs_attention"]);
+var unstarted = (c) => !c || startedDurationSeconds(c.status, c.active_duration_seconds, 0) === null;
+var firstUpper2 = (s) => s.charAt(0).toUpperCase() + s.slice(1);
+function stageTone2(c, wsCards, design) {
+  if (needsInput(c) || c.id === design?.id)
+    return "warn";
+  if (isAttention(c, wsCards))
+    return "bad";
+  return c.status === "running" ? "run" : c.status === "done" ? "ok" : "wait";
+}
+function stageRow(c, wsCards, mode, design) {
+  const phase = normalizeWirePhase(c.phase);
+  const label = mode.mode === "investigate" && phase === "define" ? "Investigate" : firstUpper2(phase);
+  const m = resolveCardModel(c);
+  const tone = stageTone2(c, wsCards, design);
+  return { key: c.id, card: c, role: "stage", label, model: m?.short ?? null, title: `${label}${m ? ` · ${m.full}` : ""}: ${c.status || "queued"}`, tone, note: unstarted(c) ? "waiting" : null, sameVendor: false };
+}
+var cardOf = (id, wsCards) => id ? wsCards.find((c) => c.id === id) ?? null : null;
+function participantRow(p, wsCards) {
+  const card = cardOf(p.taskId, wsCards);
+  const model = shortModelName(p.model) ?? resolveCardModel(card)?.short ?? null;
+  const run = String(p.run);
+  return {
+    key: p.key,
+    card,
+    role: p.role,
+    label: p.vendor,
+    model,
+    title: p.title(model ? `${p.vendor}/${model}` : p.vendor),
+    tone: RUN_TONE[run] ?? "wait",
+    note: RUN_NOTE[run] ?? (p.run === null && unstarted(card) ? p.wait : null),
+    sameVendor: p.sameVendor
+  };
+}
+function candidateRow(x, wsCards) {
+  const slot = x.slot ? ` ${x.slot}` : "";
+  const tail = `${x.status || "queued"}${x.artifact_ready === true ? ", artifact ready" : ""}`;
+  return participantRow({
+    role: "candidate",
+    key: x.task_id || `slot:${x.slot}`,
+    taskId: x.task_id,
+    vendor: x.vendor || "unknown",
+    model: x.model,
+    run: arenaRunState(x.status, x.artifact_ready),
+    wait: "waiting",
+    title: (m) => `Candidate${slot} · ${m}: ${tail}`,
+    sameVendor: false
+  }, wsCards);
+}
+var crossText = (cross) => cross === false ? ", same vendor as a candidate" : cross ? ", cross-vendor" : "";
+function judgeRow(a, wsCards, held) {
+  const j = a.judge;
+  if (!j)
+    return null;
+  const tail = `${j.task_id ? j.status || "queued" : "not spawned yet"}${crossText(j.cross_vendor)}`;
+  return participantRow({
+    role: "judge",
+    key: j.task_id || `judge:${a.arena_id}`,
+    taskId: j.task_id,
+    vendor: j.vendor || "unknown",
+    model: j.model,
+    run: j.task_id ? arenaRunState(j.status, null) : null,
+    wait: held ? "held" : "waiting",
+    title: (m) => `Judge · ${m}: ${tail}`,
+    sameVendor: j.cross_vendor === false
+  }, wsCards);
+}
+function arenaPill(a, failed) {
+  const cnt = arenaCounts(a);
+  const st = arenaStatusInfo(a);
+  const frac = `${cnt.k}/${cnt.n}`;
+  const title = `${st.title} · ${cnt.title}`;
+  if (a.legacy || !a.status)
+    return { text: cnt.text, tone: cnt.k === cnt.n ? "ok" : "run", title };
+  if (failed)
+    return { text: `${frac} · ${failed} failed`, tone: "bad", title };
+  const tone = PILL_TONE[String(st.tone)] ?? "run";
+  return { text: a.status === "candidates_in_progress" ? cnt.text : `${st.label} · ${frac}`, tone, title };
+}
+function arenaLedger(a, wsCards) {
+  const candidates = a.candidates.map((x) => candidateRow(x, wsCards));
+  const failed = candidates.filter((r) => r.tone === "bad").length;
+  const pill = arenaPill(a, failed);
+  const target = barrierStr(a.target);
+  return {
+    arenaId: a.arena_id,
+    title: target ? `${firstUpper2(target)} · Arena` : "Arena",
+    topic: barrierStr(a.title),
+    pill,
+    tone: pill.tone === "bad" || pill.tone === "warn" ? pill.tone : null,
+    candidates,
+    judge: judgeRow(a, wsCards, failed > 0 || HELD_STATUS.has(String(a.status)))
+  };
+}
+var phaseRank = (c) => PHASE_RANK[normalizeWirePhase(c.phase)] ?? 5;
+function framingCallouts(cards, wsCards, a) {
+  const out = new Map;
+  for (const c of cards) {
+    for (const co of enhanceCardCallouts(c, cardCallouts(c, wsCards), wsCards)) {
+      out.set(`${co.kind}|${co.headline ?? co.text}|${co.detail ?? ""}`, { key: `${c.id}:${co.kind}`, kind: co.kind, tone: co.tone, text: co.text, title: null, headline: co.headline, detail: co.detail, ask: needsInput(c) ? c : null });
+    }
+  }
+  const aco = a ? arenaCallout(a) : null;
+  const arenaCo = aco ? [{ key: `arena:${aco.kind}`, kind: aco.kind, tone: aco.tone, text: aco.text ?? null, title: aco.title ?? null, headline: null, detail: null, ask: null }] : [];
+  return [...out.values(), ...arenaCo];
+}
+var arenaIds = (arena) => arena ? [...arena.candidates.map((x) => x.task_id), arena.judge?.task_id] : [];
+function splitSharedCards(shared, arena) {
+  const ids = arenaIds(arena);
+  const isFraming = (c) => phaseRank(c) < 2 || ids.includes(c.id);
+  return { framing: shared.filter(isFraming), other: shared.filter((c) => !isFraming(c)) };
+}
+function buildFramingView(part, mode, arena, wsCards, designCard, open = true) {
+  const ids = arenaIds(arena);
+  const { framing } = splitSharedCards(part.sharedCards, arena);
+  const stage = framing.filter((c) => !ids.includes(c.id)).sort((a, b) => phaseRank(a) - phaseRank(b) || (a.created_at || 0) - (b.created_at || 0));
+  const rows = stage.map((c) => stageRow(c, wsCards, mode, designCard));
+  const ledger = arena ? arenaLedger(arena, wsCards) : null;
+  const { items, attn } = framingStrip(part.framing, mode);
+  const foldable = part.units.length > 0;
+  const bad = rows.some((r) => r.tone === "bad");
+  return {
+    rows,
+    arena: ledger,
+    callouts: framingCallouts(framing, wsCards, arena),
+    report: mode.mode === "investigate" ? { ready: mode.reportExists } : null,
+    steps: items,
+    foldable,
+    folded: foldable && !open,
+    tone: bad ? "bad" : attn || rows.some((r) => r.tone === "warn") ? "warn" : null
+  };
+}
+function workstreamRepoCandidates(workstream, known, arenas, cards) {
+  const out = [...known];
+  for (const a of arrayOr(arenas))
+    if (fieldOf(a, "workstream") === workstream)
+      out.push(fieldOf(a, "repo"));
+  for (const c of cards)
+    out.push(c.pr?.repo, c.local_target?.repo);
+  return [...new Set(out.map(barrierStr).filter((r) => r !== null))];
+}
+function topicOf(wsCards, arenas) {
+  for (const a of arenas)
+    if (barrierStr(a.title))
+      return a.title;
+  const framing = wsCards.filter((c) => phaseRank(c) < 2).sort((a, b) => (a.created_at || 0) - (b.created_at || 0));
+  for (const c of framing) {
+    const t = barrierStr(stripTag(c.title));
+    if (t)
+      return t;
+  }
+  return null;
+}
+var TAIL_MAX = 24;
+var SLUG_MAX = 64;
+function slugHidesTopic(workstream, name, k) {
+  const cut = (t) => k !== t && k.startsWith(t) && (t.length >= TAIL_MAX || workstream.length >= SLUG_MAX);
+  if (name.repo !== null)
+    return cut(name.slug.toLowerCase());
+  const parts = workstream.toLowerCase().split("-");
+  return parts.some((_, i) => i > 1 && (parts.slice(i).join("-") === k || cut(parts.slice(i).join("-"))));
+}
+function workstreamFallbackTopic(workstream, name, wsCards, arenas) {
+  const topic = workstream ? topicOf(wsCards, arenas) : null;
+  const k = kebabSlug(topic ?? "");
+  return k && slugHidesTopic(workstream, name, k) ? topic : null;
+}
+
+// desktop-src/pure/sidebarTrail.ts
+var nameOf = (v) => typeof v === "string" ? v.trim() : "";
+function workstreamTrailRequest(workstream, active, limit = TRAIL_LIMIT) {
+  const ws = nameOf(workstream);
+  const queryKey = ["factonio", "workstream-trail", ws, limit];
+  if (!active || !ws)
+    return { enabled: false, queryKey, path: null };
+  return { enabled: true, queryKey, path: `/trail?workstream=${encodeURIComponent(ws)}&limit=${limit}` };
+}
+function governingTrailFromMeta(meta) {
+  if (!meta || !Object.hasOwn(meta, "governing_trail"))
+    return { present: false, rows: null };
+  const rows = meta.governing_trail;
+  return { present: true, rows: Array.isArray(rows) ? trailDecisions({ decisions: rows }) : null };
+}
+function shouldPollLegacySidebarTrail(reqEnabled, summary, legacyData) {
+  return reqEnabled && summary == null && legacyData != null;
+}
+function workstreamTrailView(rows, isError, workstream) {
+  if (rows == null)
+    return { status: isError ? "error" : "loading", byWorkstream: new Map, byCard: new Map };
+  const byWorkstream = groupBy(rows, (d) => nameOf(d.workstream) || nameOf(d.tenant) || workstream);
+  const byCard = groupBy(rows.filter((d) => nameOf(d.card_id)), (d) => nameOf(d.card_id));
+  return { status: "ready", stale: isError, byWorkstream, byCard };
+}
+
 // desktop-src/views/sidebar/SidebarHeader.tsx
 import { jsx as jsx26, jsxs as jsxs25 } from "react/jsx-runtime";
 function pill(value, label, status, setStatus, n, hot = 0) {
@@ -11405,13 +11618,14 @@ function CardDuration({ baseSeconds, running, anchorMs, className, fallback = nu
     children: text
   }) : text;
 }
-function CardRowDuration({ card, anchorMs }) {
+function CardRowDuration({ card, anchorMs, note = null }) {
   const nowMs = useCardClock(shouldTickCardRow(card, anchorMs));
   const view = cardRowDurationView(card, anchorMs, nowMs);
   return /* @__PURE__ */ jsx27("span", {
     className: "fc-sb-dur",
     title: view.title,
-    children: view.text
+    "data-note": note ? "true" : undefined,
+    children: note ?? view.text
   });
 }
 
@@ -11439,15 +11653,16 @@ function ModePill({ mode, quiet }) {
   const m = mode?.mode;
   if (!m || !BADGED_MODES.has(m))
     return null;
+  const glyph = MODE_GLYPH[m];
   return /* @__PURE__ */ jsxs26("span", {
     className: quiet ? "fc-sb-mode fc-sb-mode--quiet" : "fc-sb-mode",
     "data-mode": m,
     title: MODE_TITLE[m],
     children: [
-      /* @__PURE__ */ jsx28(Icon, {
-        name: MODE_GLYPH[m],
+      glyph ? /* @__PURE__ */ jsx28(Icon, {
+        name: glyph,
         size: 10
-      }, "i"),
+      }, "i") : null,
       m
     ]
   });
@@ -11498,13 +11713,24 @@ function SummaryText({ headline, detail }) {
 // desktop-src/components/DiagStrip.tsx
 import { jsx as jsx30, jsxs as jsxs27 } from "react/jsx-runtime";
 var ariaBool = (v) => v ? "true" : "false";
-function ReevalButton({ label, state, onRun }) {
+function reevalLabel(busy, ghost) {
+  return ghost ? busy ? "Checking" : "Re-check" : [/* @__PURE__ */ jsx30("span", {
+    className: "fc-sb-reeval-l",
+    children: busy ? "Evaluating" : "Re-evaluate"
+  }, "l"), /* @__PURE__ */ jsx30("span", {
+    className: "fc-sb-reeval-s",
+    "aria-hidden": "true",
+    children: busy ? "Checking" : "Re-check"
+  }, "s")];
+}
+function ReevalButton({ label, state, onRun, ghost = false }) {
   const busy = state.status === "busy";
+  const verb = ghost ? "Re-check" : "Re-evaluate";
   return /* @__PURE__ */ jsxs27("button", {
     type: "button",
-    className: "fc-sb-btn fc-sb-reeval",
+    className: ghost ? "fc-sb-btn fc-sb-ghost" : "fc-sb-btn fc-sb-reeval",
     "data-action": "re-evaluate",
-    "aria-label": `Re-evaluate ${label}`,
+    "aria-label": `${verb} ${label}`,
     title: `Re-evaluate ${label}`,
     "aria-busy": busy ? "true" : undefined,
     disabled: busy,
@@ -11516,19 +11742,11 @@ function ReevalButton({ label, state, onRun }) {
       busy ? /* @__PURE__ */ jsx30("span", {
         className: "fc-spin",
         "aria-hidden": "true"
-      }, "s") : /* @__PURE__ */ jsx30(Icon, {
+      }, "i") : /* @__PURE__ */ jsx30(Icon, {
         name: "retry",
         size: 11
       }, "i"),
-      /* @__PURE__ */ jsx30("span", {
-        className: "fc-sb-reeval-l",
-        children: busy ? "Evaluating" : "Re-evaluate"
-      }, "l"),
-      /* @__PURE__ */ jsx30("span", {
-        className: "fc-sb-reeval-s",
-        "aria-hidden": "true",
-        children: busy ? "Checking" : "Re-check"
-      }, "s")
+      reevalLabel(busy, ghost)
     ]
   });
 }
@@ -11715,7 +11933,7 @@ function arenaCalloutRow(a) {
     ]
   }, "co") : null;
 }
-function ArenaStrip({ ctx, arena: a }) {
+function useArenaRecheck(ctx, a) {
   const queryClient = useQueryClient();
   const [action, run] = useAction();
   const canEval = !!ctx && /^ar_[0-9a-f]+$/i.test(String(a.arena_id || ""));
@@ -11725,6 +11943,10 @@ function ArenaStrip({ ctx, arena: a }) {
     invalidateKeys(queryClient, [["factonio", "cards"]]);
     return res;
   });
+  return { action, reeval, canEval };
+}
+function ArenaStrip({ ctx, arena: a }) {
+  const { action, reeval, canEval } = useArenaRecheck(ctx, a);
   const st = arenaStatusInfo(a);
   const judge = a.judge;
   const label = arenaStripLabel(a);
@@ -12738,7 +12960,7 @@ function cardVerdictTag(c) {
     children: verdictLabel(verdict)
   }) : null;
 }
-function cardTop(c, f, { open, round, calmRunning, hidePhaseTag, anchorMs }) {
+function cardTop(c, f, { open, round, calmRunning, hidePhaseTag, anchorMs }, toggle) {
   const rework = stageOfPhase(c.phase) === "build" && Number(c.runs) > 1;
   const dotStatus = cardDotStatus(c, f);
   return /* @__PURE__ */ jsxs32("div", {
@@ -12769,7 +12991,8 @@ function cardTop(c, f, { open, round, calmRunning, hidePhaseTag, anchorMs }) {
       /* @__PURE__ */ jsx35(CardRowDuration, {
         card: c,
         anchorMs
-      })
+      }),
+      toggle
     ]
   });
 }
@@ -12801,13 +13024,15 @@ function cardPublishNote(publish, onPublish) {
 }
 function cardPrLink(ctx, c) {
   const pr = c.pr && !mentionsHoldout(c.pr) && !mentionsHoldout(c.change) ? c.pr : null;
-  const repoName = pr?.repo ? String(pr.repo).split("/").pop() : "";
-  const label = pr ? `${repoName}#${pr.number ?? ""}` : null;
+  if (!pr)
+    return null;
+  const repoName = pr.repo ? String(pr.repo).split("/").pop() : "";
+  const label = `${repoName}#${pr.number ?? ""}`;
   return /* @__PURE__ */ jsxs32(PrLink, {
     ctx,
-    pr: { url: pr ? cardChangeUrl(c) : null },
+    pr: { url: cardChangeUrl(c) },
     className: "fc-sb-pr",
-    title: pr ? `Open ${pr.repo}#${pr.number}` : "",
+    title: `Open ${pr.repo}#${pr.number}`,
     plain: label,
     children: [
       label,
@@ -12818,52 +13043,57 @@ function cardPrLink(ctx, c) {
     ]
   });
 }
-function cardFoot(p, ask, title, drawerId) {
-  const { ctx, card: c, open, onToggle, publish, onPublish } = p;
-  return /* @__PURE__ */ jsxs32("div", {
-    className: "fc-sb-card-foot",
+function replyButton(ctx, c) {
+  return /* @__PURE__ */ jsxs32("button", {
+    type: "button",
+    className: "fc-sb-btn fc-sb-btn--warn",
+    "data-action": "reply-in-chat",
+    title: "Prefill a reply in the chat composer (you review and send it)",
+    onClick: (e) => {
+      e?.stopPropagation?.();
+      return replyInChat(ctx, c);
+    },
     children: [
-      cardPublishButton(c, publish, onPublish),
-      cardPublishNote(publish, onPublish),
-      p.hidePrLink ? null : cardPrLink(ctx, c),
-      ask ? /* @__PURE__ */ jsxs32("button", {
-        type: "button",
-        className: "fc-sb-btn fc-sb-btn--warn",
-        "data-action": "reply-in-chat",
-        title: "Prefill a reply in the chat composer (you review and send it)",
-        onClick: (e) => {
-          e?.stopPropagation?.();
-          return replyInChat(ctx, c);
-        },
-        children: [
-          /* @__PURE__ */ jsx35(Icon, {
-            name: "reply",
-            size: 11
-          }, "i"),
-          "Reply in chat"
-        ]
-      }, "reply") : null,
-      /* @__PURE__ */ jsx35("button", {
-        type: "button",
-        className: "fc-sb-iconbtn",
-        "data-action": "toggle-card",
-        "aria-expanded": open ? "true" : "false",
-        "aria-controls": drawerId,
-        "aria-label": `${open ? "Hide" : "Show"} details for ${title}`,
-        onClick: (e) => {
-          e?.stopPropagation?.();
-          onToggle();
-        },
-        children: /* @__PURE__ */ jsx35(Icon, {
-          name: "chev",
-          className: "fc-sb-chev"
-        })
-      })
+      /* @__PURE__ */ jsx35(Icon, {
+        name: "reply",
+        size: 11
+      }, "i"),
+      "Reply in chat"
     ]
-  });
+  }, "reply");
+}
+function cardToggle(open, title, drawerId, onToggle) {
+  return /* @__PURE__ */ jsx35("button", {
+    type: "button",
+    className: "fc-sb-iconbtn",
+    "data-action": "toggle-card",
+    "aria-expanded": open ? "true" : "false",
+    "aria-controls": drawerId,
+    "aria-label": `${open ? "Hide" : "Show"} details for ${title}`,
+    onClick: (e) => {
+      e?.stopPropagation?.();
+      onToggle();
+    },
+    children: /* @__PURE__ */ jsx35(Icon, {
+      name: "chev",
+      className: "fc-sb-chev"
+    })
+  }, "toggle");
+}
+function cardFootActions(p, ask) {
+  const { ctx, card: c, publish, onPublish } = p;
+  const pr = p.hidePrLink ? null : cardPrLink(ctx, c);
+  return [cardPublishButton(c, publish, onPublish), cardPublishNote(publish, onPublish), pr, ask ? replyButton(ctx, c) : null].filter(Boolean);
+}
+function cardFootParts(p, ask, toggle) {
+  const actions = cardFootActions(p, ask);
+  return actions.length ? { foot: /* @__PURE__ */ jsx35("div", {
+    className: "fc-sb-card-foot",
+    children: [...actions, toggle]
+  }, "foot"), inlineToggle: null } : { foot: null, inlineToggle: toggle };
 }
 var rowTitle = (c, override) => cardDisplayTitle(c) || override || cardTitle(c);
-function cardCallout(co, i) {
+function cardCallout(co, key, acts = null) {
   return /* @__PURE__ */ jsxs32("div", {
     className: "fc-sb-callout",
     "data-tone": co.tone,
@@ -12876,7 +13106,7 @@ function cardCallout(co, i) {
       }),
       /* @__PURE__ */ jsxs32("span", {
         className: "fc-sb-callout-body",
-        title: co.headline ? co.text || undefined : undefined,
+        title: co.title || (co.headline ? co.text : null) || undefined,
         children: [
           /* @__PURE__ */ jsx35("span", {
             className: "fc-sb-kind",
@@ -12887,15 +13117,17 @@ function cardCallout(co, i) {
             detail: co.detail
           }) : co.text
         ]
-      })
+      }),
+      acts
     ]
-  }, `co-${i}`);
+  }, key);
 }
 function CardRow(props) {
   const { ctx, card: c, wsCards, open, onToggle, trail, panel, mode, arena, publish, design, human, round, calmRunning = false, hidePhaseTag = false, titleOverride = null, onReport, cardAnchorMs = null } = props;
   const f = cardFlags(c, wsCards);
   const drawerId = `fc-sb-card-${domSafe(c.id)}`;
   const title = rowTitle(c, titleOverride);
+  const { foot, inlineToggle } = cardFootParts(props, f.ask, cardToggle(open, title, drawerId, onToggle));
   return /* @__PURE__ */ jsx35("article", {
     className: "fc-sb-card",
     "data-id": c.id,
@@ -12916,13 +13148,13 @@ function CardRow(props) {
       onToggle();
     },
     children: [
-      cardTop(c, f, { open, round, calmRunning, hidePhaseTag, anchorMs: cardAnchorMs }),
+      cardTop(c, f, { open, round, calmRunning, hidePhaseTag, anchorMs: cardAnchorMs }, inlineToggle),
       /* @__PURE__ */ jsx35("h4", {
         className: "fc-sb-card-title",
         title: barrierStr(c.title) || title,
         children: title
       }),
-      ...enhanceCardCallouts(c, cardCallouts(c, wsCards), wsCards).map(cardCallout),
+      ...enhanceCardCallouts(c, cardCallouts(c, wsCards), wsCards).map((co, i) => cardCallout(co, `co-${i}`)),
       design ? /* @__PURE__ */ jsx35(DesignApproval, {
         ctx,
         card: c,
@@ -12940,7 +13172,7 @@ function CardRow(props) {
         onReport,
         cardAnchorMs
       }, "drawer") : null,
-      cardFoot(props, f.ask, title, drawerId)
+      foot
     ]
   });
 }
@@ -13076,9 +13308,9 @@ function AttentionSubtitleLine({ id, sub, onToggle }) {
     children: sub.text
   }, "attn");
 }
-function headerTitle(ws, displayName) {
+function headerTitle(ws, name) {
   const raw = [ws.workstream || "Ungrouped", ws.name.repo].filter(Boolean).join(" · ");
-  return displayName ? `${displayName} · ${raw}` : raw;
+  return name ? `${name} · ${raw}` : raw;
 }
 function statusBadge({ text, tone }) {
   return /* @__PURE__ */ jsx36("span", {
@@ -13150,6 +13382,7 @@ function signalRow({ progress, note }, mode) {
 }
 function headerToggle(p, subId) {
   const { ws, open, displayName } = p;
+  const name = displayName || p.fallbackName;
   return /* @__PURE__ */ jsx36("button", {
     type: "button",
     className: "fc-sb-ws-toggle",
@@ -13157,7 +13390,7 @@ function headerToggle(p, subId) {
     "aria-expanded": open ? "true" : "false",
     "aria-controls": p.bodyId,
     "aria-describedby": p.subtitle ? subId : undefined,
-    title: headerTitle(ws, displayName),
+    title: headerTitle(ws, name),
     onClick: p.onToggle,
     children: [
       /* @__PURE__ */ jsx36("span", {
@@ -13170,7 +13403,7 @@ function headerToggle(p, subId) {
           /* @__PURE__ */ jsx36("span", {
             className: "fc-sb-ws-label",
             "data-human-name": displayName ? "true" : undefined,
-            children: displayName || ws.name.slug
+            children: name || ws.name.slug
           }, "l"),
           open ? /* @__PURE__ */ jsx36(ModePill, {
             mode: p.mode,
@@ -13473,7 +13706,7 @@ function HistRow({ card: c, unitCards, onOpen, anchorMs }) {
           children: title
         }, "t"),
         /* @__PURE__ */ jsx38(CardDuration, {
-          baseSeconds: cardPrimaryBaseSeconds(c),
+          baseSeconds: startedDurationSeconds(c.status, c.active_duration_seconds, c.elapsed_seconds),
           running: isCardRunning(c),
           anchorMs,
           className: "fc-sb-dur",
@@ -14422,22 +14655,167 @@ function DeliveryUnit(p) {
   });
 }
 
-// desktop-src/views/sidebar/InitiativeFramingStrip.tsx
+// desktop-src/views/sidebar/FramingLedger.tsx
 import { jsx as jsx42, jsxs as jsxs39 } from "react/jsx-runtime";
-function stripSteps(p) {
-  const { items } = framingStrip(p.part.framing, p.mode);
-  if (!items.length)
-    return [/* @__PURE__ */ jsx42("span", {
+var sweep2 = () => /* @__PURE__ */ jsx42("span", {
+  className: "fc-vf-sweep-wrap",
+  "aria-hidden": "true",
+  children: /* @__PURE__ */ jsx42("span", {
+    className: "fc-vf-sweep"
+  })
+}, "sw");
+function rowCells(row, anchorMs) {
+  return [
+    /* @__PURE__ */ jsx42("span", {
+      className: "fc-sb-sdot",
+      "aria-hidden": "true"
+    }, "d"),
+    row.role === "judge" ? /* @__PURE__ */ jsx42("span", {
+      className: "fc-sb-lg-role",
+      children: "judge"
+    }, "r") : null,
+    row.sameVendor ? /* @__PURE__ */ jsx42("span", {
+      className: "fc-sb-lg-same",
+      title: "Same vendor as a candidate",
+      "aria-label": "same vendor as a candidate",
+      children: /* @__PURE__ */ jsx42(Icon, {
+        name: "attention",
+        size: 10
+      })
+    }, "sv") : null,
+    /* @__PURE__ */ jsx42("span", {
+      className: "fc-sb-lg-name",
+      "data-mono": row.role === "stage" ? undefined : "true",
+      children: row.label
+    }, "n"),
+    /* @__PURE__ */ jsx42("span", {
+      className: "fc-sb-lg-model",
+      children: row.model ?? ""
+    }, "m"),
+    /* @__PURE__ */ jsx42(CardRowDuration, {
+      card: row.card,
+      anchorMs,
+      note: row.note
+    }, "t")
+  ];
+}
+function LedgerRow({ row, ui, arena }) {
+  const c = row.card;
+  const open = !!c && !!ui.cardOpen[c.id];
+  const drawerId = `fc-sb-card-${domSafe(row.key)}`;
+  const running = row.tone === "run";
+  const cells = rowCells(row, ui.cardAnchorMs);
+  return /* @__PURE__ */ jsxs39("article", {
+    className: "fc-sb-lg-item",
+    "data-id": c?.id,
+    "data-role": row.role,
+    "data-open": String(open),
+    onKeyDown: (e) => {
+      if (e?.key === "Escape" && open && c) {
+        e.stopPropagation?.();
+        ui.toggleCard(c.id);
+      }
+    },
+    children: [
+      c ? /* @__PURE__ */ jsx42("button", {
+        type: "button",
+        className: "fc-sb-lg-row",
+        "data-action": "toggle-card",
+        "data-tone": row.tone,
+        "aria-expanded": open ? "true" : "false",
+        "aria-controls": open ? drawerId : undefined,
+        title: row.title,
+        onClick: (e) => {
+          e?.stopPropagation?.();
+          ui.toggleCard(c.id);
+        },
+        children: [...cells, /* @__PURE__ */ jsx42(Icon, {
+          name: "chev",
+          className: "fc-sb-chev"
+        }, "c"), running ? sweep2() : null]
+      }, "row") : /* @__PURE__ */ jsx42("div", {
+        className: "fc-sb-lg-row",
+        "data-tone": row.tone,
+        title: row.title,
+        children: cells
+      }, "row"),
+      open && c ? /* @__PURE__ */ jsx42(CardDrawer, {
+        ctx: ui.ctx,
+        card: c,
+        id: drawerId,
+        trail: ui.trail,
+        panel: null,
+        mode: ui.mode,
+        arena,
+        publish: null,
+        onReport: ui.onReport,
+        cardAnchorMs: ui.cardAnchorMs
+      }, "drawer") : null
+    ]
+  });
+}
+function ArenaLedger({ view, arena, ui }) {
+  const { action, reeval, canEval } = useArenaRecheck(ui.ctx, arena);
+  const rows = view.judge ? [...view.candidates, view.judge] : view.candidates;
+  return /* @__PURE__ */ jsxs39("div", {
+    className: "fc-sb-ledger fc-sb-arena-ledger",
+    role: "group",
+    "aria-label": arenaStripLabel(arena),
+    "data-arena": view.arenaId,
+    "data-status": arena.status || (arena.legacy ? "legacy" : ""),
+    "data-tone": view.tone ?? undefined,
+    children: [
+      /* @__PURE__ */ jsxs39("div", {
+        className: "fc-sb-ledger-head",
+        children: [
+          /* @__PURE__ */ jsx42("span", {
+            className: "fc-sb-ledger-title",
+            title: view.topic ? `Arena · ${view.topic}` : "Arena",
+            children: view.title
+          }, "t"),
+          /* @__PURE__ */ jsx42("span", {
+            className: "fc-sb-lpill",
+            "data-tone": view.pill.tone,
+            title: view.pill.title,
+            children: view.pill.text
+          }, "p"),
+          canEval ? /* @__PURE__ */ jsx42(ReevalButton, {
+            label: "arena",
+            state: action,
+            onRun: reeval,
+            ghost: true
+          }, "re") : null
+        ]
+      }, "h"),
+      canEval ? /* @__PURE__ */ jsx42(ReevalMessage, {
+        state: action,
+        onRun: reeval,
+        what: "arena"
+      }, "msg") : null,
+      rows.map((r) => /* @__PURE__ */ jsx42(LedgerRow, {
+        row: r,
+        ui,
+        arena
+      }, r.key))
+    ]
+  });
+}
+
+// desktop-src/views/sidebar/InitiativeFramingStrip.tsx
+import { jsx as jsx43, jsxs as jsxs40 } from "react/jsx-runtime";
+function foldSteps(view, shared) {
+  if (!view.steps.length)
+    return [/* @__PURE__ */ jsx43("span", {
       className: "fc-sb-step",
       "data-tone": "wait",
-      children: plural(p.part.sharedCards.length, "shared card", "shared cards")
+      children: plural(shared, "shared card", "shared cards")
     }, "n")];
-  return items.map((i) => /* @__PURE__ */ jsxs39("span", {
+  return view.steps.map((i) => /* @__PURE__ */ jsxs40("span", {
     className: "fc-sb-step",
     "data-step": i.key,
     "data-tone": i.tone,
     children: [
-      /* @__PURE__ */ jsx42("span", {
+      /* @__PURE__ */ jsx43("span", {
         className: "fc-sb-sdot",
         "aria-hidden": "true"
       }),
@@ -14445,94 +14823,123 @@ function stripSteps(p) {
     ]
   }, i.key));
 }
-function reportButton(p) {
-  const open = p.onReport;
-  return p.mode.mode === "investigate" && p.mode.reportExists && open ? /* @__PURE__ */ jsx42("div", {
-    className: "fc-sb-frame-acts",
-    children: /* @__PURE__ */ jsxs39("button", {
-      type: "button",
-      className: "fc-sb-btn",
-      "data-action": "open-report",
-      "aria-haspopup": "dialog",
-      title: "Open investigation.md (read-only)",
-      onClick: (e) => {
-        e?.stopPropagation?.();
-        open();
-      },
-      children: [
-        /* @__PURE__ */ jsx42(Icon, {
-          name: "doc",
-          size: 11
-        }, "i"),
-        "Open report"
-      ]
-    })
-  }, "report") : null;
+function foldToggle(view, shared, open, bodyId, onToggle) {
+  return /* @__PURE__ */ jsxs40("button", {
+    type: "button",
+    className: "fc-sb-frame-fold",
+    "data-action": "toggle-frame",
+    "aria-expanded": open ? "true" : "false",
+    "aria-controls": open ? bodyId : undefined,
+    onClick: onToggle,
+    children: [
+      /* @__PURE__ */ jsx43("span", {
+        className: "fc-sb-frame-steps",
+        children: foldSteps(view, shared)
+      }, "s"),
+      /* @__PURE__ */ jsx43(Icon, {
+        name: "chev",
+        className: "fc-sb-chev"
+      }, "c")
+    ]
+  }, "fold");
+}
+function framingCallout(co, ctx) {
+  return cardCallout(co, co.key, co.ask ? /* @__PURE__ */ jsx43("span", {
+    className: "fc-sb-callout-acts",
+    children: replyButton(ctx, co.ask)
+  }) : null);
+}
+function reportHead(view, onReport) {
+  const ready = !!view.report?.ready;
+  return view.report ? /* @__PURE__ */ jsxs40("div", {
+    className: "fc-sb-ledger-head",
+    children: [
+      /* @__PURE__ */ jsxs40("span", {
+        className: "fc-sb-step",
+        "data-step": "report",
+        "data-tone": view.steps[0]?.tone,
+        children: [
+          /* @__PURE__ */ jsx43("span", {
+            className: "fc-sb-sdot",
+            "aria-hidden": "true"
+          }),
+          /* @__PURE__ */ jsx43("span", {
+            className: "fc-sb-ledger-title",
+            children: ready ? "Report ready" : "Report pending"
+          })
+        ]
+      }, "s"),
+      ready && onReport ? /* @__PURE__ */ jsxs40("button", {
+        type: "button",
+        className: "fc-sb-btn fc-sb-ghost",
+        "data-action": "open-report",
+        "aria-haspopup": "dialog",
+        title: "Open investigation.md (read-only)",
+        onClick: (e) => {
+          e?.stopPropagation?.();
+          onReport();
+        },
+        children: [
+          /* @__PURE__ */ jsx43(Icon, {
+            name: "doc",
+            size: 11
+          }, "i"),
+          "Open report"
+        ]
+      }, "r") : null
+    ]
+  }, "head") : null;
+}
+function stageLedger(view, ui) {
+  if (!view.rows.length && !view.report)
+    return null;
+  return /* @__PURE__ */ jsx43("div", {
+    className: "fc-sb-ledger",
+    "data-tone": view.tone ?? undefined,
+    children: [reportHead(view, ui.onReport), ...view.rows.map((r) => /* @__PURE__ */ jsx43(LedgerRow, {
+      row: r,
+      ui,
+      arena: null
+    }, r.key))]
+  }, "ledger");
 }
 function InitiativeFramingStrip(p) {
   const bodyId = `fc-sb-frame-${domToken(p.ws.workstream || "__ungrouped")}`;
-  const { items, attn } = framingStrip(p.part.framing, p.mode);
-  const run = isFramingRunning(items);
-  return /* @__PURE__ */ jsxs39("div", {
-    className: "fc-sb-frame",
-    "data-open": String(p.open),
-    "data-attn": attn ? "true" : undefined,
-    "data-running": run ? "true" : undefined,
+  const view = buildFramingView(p.part, p.mode, p.arena, p.wsCards, p.designState === "awaiting" ? p.designCard : null, p.open);
+  const body = view.folded ? null : /* @__PURE__ */ jsx43("div", {
+    className: "fc-sb-frame-body",
+    id: bodyId,
     children: [
-      /* @__PURE__ */ jsxs39("button", {
-        type: "button",
-        className: "fc-sb-frame-toggle",
-        "data-action": "toggle-frame",
-        "aria-expanded": p.open ? "true" : "false",
-        "aria-controls": p.open ? bodyId : undefined,
-        onClick: p.onToggle,
-        children: [
-          /* @__PURE__ */ jsx42("span", {
-            className: "fc-sb-frame-steps",
-            children: stripSteps(p)
-          }, "s"),
-          /* @__PURE__ */ jsx42(Icon, {
-            name: "chev",
-            className: "fc-sb-chev"
-          }, "c")
-        ]
-      }, "t"),
-      p.open ? /* @__PURE__ */ jsx42("div", {
-        className: "fc-sb-frame-cards",
-        id: bodyId,
-        children: [
-          p.designCard ? /* @__PURE__ */ jsx42("div", {
-            className: "fc-sb-frame-acts",
-            "data-card": p.designCard.id,
-            children: /* @__PURE__ */ jsx42(DesignApproval, {
-              ctx: p.ctx,
-              card: p.designCard,
-              state: p.designState
-            })
-          }, "acts") : null,
-          ...p.cards,
-          p.arena ? /* @__PURE__ */ jsx42(ArenaStrip, {
-            ctx: p.ctx,
-            arena: p.arena
-          }, `arena:${p.arena.arena_id}`) : null,
-          reportButton(p)
-        ]
-      }, "cards") : null,
-      run ? /* @__PURE__ */ jsx42("span", {
-        className: "fc-vf-sweep-wrap",
-        "aria-hidden": "true",
-        children: /* @__PURE__ */ jsx42("span", {
-          className: "fc-vf-sweep"
-        })
-      }, "sw") : null
+      p.designCard ? /* @__PURE__ */ jsx43("div", {
+        className: "fc-sb-frame-acts",
+        "data-card": p.designCard.id,
+        children: /* @__PURE__ */ jsx43(DesignApproval, {
+          ctx: p.ui.ctx,
+          card: p.designCard,
+          state: p.designState
+        }, `design:${p.designCard.id}`)
+      }, "acts") : null,
+      ...view.callouts.map((co) => framingCallout(co, p.ui.ctx)),
+      stageLedger(view, p.ui),
+      view.arena && p.arena ? /* @__PURE__ */ jsx43(ArenaLedger, {
+        view: view.arena,
+        arena: p.arena,
+        ui: p.ui
+      }, `arena:${view.arena.arenaId}`) : null
     ]
+  }, "body");
+  return /* @__PURE__ */ jsx43("div", {
+    className: "fc-sb-frame",
+    "data-open": String(!view.folded),
+    "data-attn": p.designState === "awaiting" && p.designCard ? "true" : undefined,
+    children: [view.foldable ? foldToggle(view, splitSharedCards(p.part.sharedCards, p.arena).framing.length, p.open, bodyId, p.onToggle) : null, body]
   });
 }
 
 // desktop-src/views/sidebar/PublishModal.tsx
-import { jsx as jsx43, jsxs as jsxs40 } from "react/jsx-runtime";
+import { jsx as jsx44, jsxs as jsxs41 } from "react/jsx-runtime";
 function copyShaButton(ctx, target, copied, setCopied) {
-  return /* @__PURE__ */ jsxs40("button", {
+  return /* @__PURE__ */ jsxs41("button", {
     type: "button",
     className: "fc-sha-copy",
     "data-action": "copy-sha",
@@ -14546,7 +14953,7 @@ function copyShaButton(ctx, target, copied, setCopied) {
       }
     },
     children: [
-      /* @__PURE__ */ jsx43(Icon, {
+      /* @__PURE__ */ jsx44(Icon, {
         name: copied ? "check" : "copy",
         size: 10
       }, "i"),
@@ -14555,13 +14962,13 @@ function copyShaButton(ctx, target, copied, setCopied) {
   }, "copy");
 }
 function verificationPills(verification) {
-  return splitVerificationBadges(verification).map((b) => /* @__PURE__ */ jsxs40("span", {
+  return splitVerificationBadges(verification).map((b) => /* @__PURE__ */ jsxs41("span", {
     className: "fc-chip",
     "data-tone": "ok",
     "data-check": b.key,
     title: verification.label,
     children: [
-      /* @__PURE__ */ jsx43(Icon, {
+      /* @__PURE__ */ jsx44(Icon, {
         name: "check",
         size: 10
       }),
@@ -14571,20 +14978,20 @@ function verificationPills(verification) {
 }
 function publishFacts(target, verification, sha, copyButton) {
   return [
-    ["Repository", /* @__PURE__ */ jsx43("code", {
+    ["Repository", /* @__PURE__ */ jsx44("code", {
       children: target.repo
     })],
-    ["Branch", [/* @__PURE__ */ jsx43("code", {
+    ["Branch", [/* @__PURE__ */ jsx44("code", {
       children: target.branch
-    }, "b"), " → ", /* @__PURE__ */ jsx43("code", {
+    }, "b"), " → ", /* @__PURE__ */ jsx44("code", {
       children: target.base_branch || "default branch"
     }, "base")]],
-    ["Verified head", /* @__PURE__ */ jsxs40("span", {
+    ["Verified head", /* @__PURE__ */ jsxs41("span", {
       className: "fc-sha",
       "data-field": "head",
       title: target.head_sha,
       children: [
-        /* @__PURE__ */ jsx43("code", {
+        /* @__PURE__ */ jsx44("code", {
           children: sha
         }),
         copyButton
@@ -14597,16 +15004,16 @@ var changeIdText = (done) => publishedChangeId(done.change_id) ?? "?";
 function publishedModal(v, done, onClose) {
   const { ctx, target, form, sha, titleRef } = v;
   const url = safeHttpsUrl(done.url);
-  return /* @__PURE__ */ jsxs40(ConfirmModal, {
+  return /* @__PURE__ */ jsxs41(ConfirmModal, {
     id: "fc-publish",
     title: "Change published",
     sub: "Readback confirmed on the forge.",
     onClose,
     initialFocusRef: titleRef,
     lastRef: titleRef,
-    foot: (close) => [/* @__PURE__ */ jsx43("span", {
+    foot: (close) => [/* @__PURE__ */ jsx44("span", {
       className: "fc-spacer"
-    }, "s"), /* @__PURE__ */ jsx43("button", {
+    }, "s"), /* @__PURE__ */ jsx44("button", {
       type: "button",
       className: "fc-btn fc-btn--primary",
       ref: titleRef,
@@ -14615,20 +15022,20 @@ function publishedModal(v, done, onClose) {
       children: "Done"
     }, "d")],
     children: [
-      /* @__PURE__ */ jsx43(Banner, {
+      /* @__PURE__ */ jsx44(Banner, {
         tone: "ok",
         icon: "check",
         title: `${target.repo} #${changeIdText(done)} is open${form.draft ? " as a draft" : ""}.`,
         children: form.title
       }, "ok"),
-      /* @__PURE__ */ jsxs40("dl", {
+      /* @__PURE__ */ jsxs41("dl", {
         className: "fc-m-facts",
         children: [
-          /* @__PURE__ */ jsx43("dt", {
+          /* @__PURE__ */ jsx44("dt", {
             children: "Change"
           }),
-          /* @__PURE__ */ jsx43("dd", {
-            children: url ? /* @__PURE__ */ jsxs40("a", {
+          /* @__PURE__ */ jsx44("dd", {
+            children: url ? /* @__PURE__ */ jsxs41("a", {
               className: "fc-chip",
               "data-tone": "ok",
               href: url,
@@ -14641,30 +15048,30 @@ function publishedModal(v, done, onClose) {
               },
               children: [
                 url.replace(/^https:\/\//, ""),
-                /* @__PURE__ */ jsx43(Icon, {
+                /* @__PURE__ */ jsx44(Icon, {
                   name: "ext",
                   size: 10
                 }, "e")
               ]
             }) : `#${changeIdText(done)}`
           }),
-          /* @__PURE__ */ jsx43("dt", {
+          /* @__PURE__ */ jsx44("dt", {
             children: "Head"
           }),
-          /* @__PURE__ */ jsxs40("dd", {
+          /* @__PURE__ */ jsxs41("dd", {
             children: [
-              /* @__PURE__ */ jsx43("code", {
+              /* @__PURE__ */ jsx44("code", {
                 children: sha
               }),
               " (unchanged)"
             ]
           }),
-          /* @__PURE__ */ jsx43("dt", {
+          /* @__PURE__ */ jsx44("dt", {
             children: "Decision Trail"
           }),
-          /* @__PURE__ */ jsxs40("dd", {
+          /* @__PURE__ */ jsxs41("dd", {
             children: [
-              /* @__PURE__ */ jsx43("code", {
+              /* @__PURE__ */ jsx44("code", {
                 children: "publish_change"
               }),
               " · actor human"
@@ -14678,15 +15085,15 @@ function publishedModal(v, done, onClose) {
 function publishFormFoot(v, close) {
   const { busy, err } = v;
   return [
-    /* @__PURE__ */ jsx43("span", {
+    /* @__PURE__ */ jsx44("span", {
       className: "fc-m-note",
       "aria-live": "polite",
       children: busy ? "Publishing… pushing branch and reading the change back" : ""
     }, "n"),
-    /* @__PURE__ */ jsx43("span", {
+    /* @__PURE__ */ jsx44("span", {
       className: "fc-spacer"
     }, "s"),
-    /* @__PURE__ */ jsx43("button", {
+    /* @__PURE__ */ jsx44("button", {
       type: "button",
       className: "fc-btn",
       "data-action": "cancel-modal",
@@ -14694,7 +15101,7 @@ function publishFormFoot(v, close) {
       onClick: close,
       children: "Cancel"
     }, "c"),
-    /* @__PURE__ */ jsxs40("button", {
+    /* @__PURE__ */ jsxs41("button", {
       type: "button",
       className: "fc-btn fc-btn--primary",
       ref: v.goRef,
@@ -14702,10 +15109,10 @@ function publishFormFoot(v, close) {
       disabled: busy,
       onClick: v.submit,
       children: [
-        busy ? /* @__PURE__ */ jsx43("span", {
+        busy ? /* @__PURE__ */ jsx44("span", {
           className: "fc-spin",
           "aria-hidden": "true"
-        }, "sp") : /* @__PURE__ */ jsx43(Icon, {
+        }, "sp") : /* @__PURE__ */ jsx44(Icon, {
           name: "up",
           size: 12
         }, "i"),
@@ -14717,17 +15124,17 @@ function publishFormFoot(v, close) {
 var attrText = (v) => v == null ? undefined : String(v);
 function publishDriftDetail(drift, err, sha) {
   return [
-    drift.observed ? /* @__PURE__ */ jsxs40("span", {
+    drift.observed ? /* @__PURE__ */ jsxs41("span", {
       "data-field": "drift",
       children: [
         "The branch is now at ",
-        /* @__PURE__ */ jsx43("code", {
+        /* @__PURE__ */ jsx44("code", {
           "data-field": "observed-head",
           title: attrText(drift.observed),
           children: shortSha(drift.observed)
         }, "o"),
         ", not the verified ",
-        /* @__PURE__ */ jsx43("code", {
+        /* @__PURE__ */ jsx44("code", {
           "data-field": "verified-head",
           title: attrText(drift.expected),
           children: shortSha(drift.expected)
@@ -14736,7 +15143,7 @@ function publishDriftDetail(drift, err, sha) {
       ]
     }, "h") : publishErrorText(err, sha),
     " Your title and body are kept.",
-    drift.message ? /* @__PURE__ */ jsx43("span", {
+    drift.message ? /* @__PURE__ */ jsx44("span", {
       className: "fc-banner-detail",
       "data-field": "server-detail",
       children: drift.message
@@ -14744,22 +15151,22 @@ function publishDriftDetail(drift, err, sha) {
   ];
 }
 function publishErrorBanner(err, drift, sha) {
-  return /* @__PURE__ */ jsx43(Banner, {
+  return /* @__PURE__ */ jsx44(Banner, {
     tone: "bad",
     title: err.status ? `${err.status} · ${drift?.observed ? "Head drifted" : PUBLISH_ERROR_TITLES[err.status] || "Publish failed"}` : "Publish failed",
     children: drift ? publishDriftDetail(drift, err, sha) : `${publishErrorText(err, sha)} Your title and body are kept.`
   }, "err");
 }
 function publishTitleField(v) {
-  return /* @__PURE__ */ jsxs40("div", {
+  return /* @__PURE__ */ jsxs41("div", {
     className: "fc-field",
     "data-field": "title",
     children: [
-      /* @__PURE__ */ jsx43("label", {
+      /* @__PURE__ */ jsx44("label", {
         htmlFor: "fc-pp-title",
         children: "Title"
       }),
-      /* @__PURE__ */ jsx43("input", {
+      /* @__PURE__ */ jsx44("input", {
         id: "fc-pp-title",
         ref: v.titleRef,
         className: "fc-input",
@@ -14770,7 +15177,7 @@ function publishTitleField(v) {
         "aria-describedby": v.titleErr ? "fc-pp-title-e" : undefined,
         onChange: (ev) => v.set("title", ev?.target?.value ?? "")
       }),
-      v.titleErr ? /* @__PURE__ */ jsx43("span", {
+      v.titleErr ? /* @__PURE__ */ jsx44("span", {
         className: "fc-field-err",
         id: "fc-pp-title-e",
         children: "A title is required."
@@ -14779,21 +15186,21 @@ function publishTitleField(v) {
   }, "title");
 }
 function publishBodyField(v) {
-  return /* @__PURE__ */ jsxs40("div", {
+  return /* @__PURE__ */ jsxs41("div", {
     className: "fc-field",
     "data-field": "body",
     children: [
-      /* @__PURE__ */ jsxs40("label", {
+      /* @__PURE__ */ jsxs41("label", {
         htmlFor: "fc-pp-body",
         children: [
           "Description",
-          /* @__PURE__ */ jsx43("span", {
+          /* @__PURE__ */ jsx44("span", {
             className: "fc-field-hint",
             children: " (optional)"
           }, "o")
         ]
       }),
-      /* @__PURE__ */ jsx43("textarea", {
+      /* @__PURE__ */ jsx44("textarea", {
         id: "fc-pp-body",
         className: "fc-input",
         rows: 6,
@@ -14805,10 +15212,10 @@ function publishBodyField(v) {
   }, "body");
 }
 function publishDraftField(v) {
-  return /* @__PURE__ */ jsxs40("label", {
+  return /* @__PURE__ */ jsxs41("label", {
     className: "fc-chk",
     children: [
-      /* @__PURE__ */ jsx43("input", {
+      /* @__PURE__ */ jsx44("input", {
         type: "checkbox",
         "data-field": "draft",
         checked: !!v.form.draft,
@@ -14861,10 +15268,10 @@ function PublishModal({ ctx, card, target, verification, onClose }) {
   const v = { ctx, target, form, sha, busy, err, titleErr, titleRef, goRef, set, submit };
   if (done)
     return publishedModal(v, done, onClose);
-  return /* @__PURE__ */ jsx43(ConfirmModal, {
+  return /* @__PURE__ */ jsx44(ConfirmModal, {
     id: "fc-publish",
     title: "Publish change",
-    sub: ["Pushes the verified branch to ", /* @__PURE__ */ jsx43("code", {
+    sub: ["Pushes the verified branch to ", /* @__PURE__ */ jsx44("code", {
       children: "origin"
     }, "o"), " and opens a pull / merge request on its forge."],
     busy,
@@ -14872,34 +15279,34 @@ function PublishModal({ ctx, card, target, verification, onClose }) {
     initialFocusRef: titleRef,
     lastRef: goRef,
     foot: (close) => publishFormFoot(v, close),
-    children: /* @__PURE__ */ jsxs40("form", {
+    children: /* @__PURE__ */ jsxs41("form", {
       className: "fc-m-form",
       noValidate: true,
       onSubmit: submit,
       children: [
         err ? publishErrorBanner(err, drift, sha) : null,
-        /* @__PURE__ */ jsx43("dl", {
+        /* @__PURE__ */ jsx44("dl", {
           className: "fc-m-facts",
-          children: facts.flatMap(([k, val]) => [/* @__PURE__ */ jsx43("dt", {
+          children: facts.flatMap(([k, val]) => [/* @__PURE__ */ jsx44("dt", {
             children: k
-          }, `${k}-t`), /* @__PURE__ */ jsx43("dd", {
+          }, `${k}-t`), /* @__PURE__ */ jsx44("dd", {
             children: val
           }, `${k}-d`)])
         }, "facts"),
         publishTitleField(v),
         publishBodyField(v),
         publishDraftField(v),
-        /* @__PURE__ */ jsxs40("p", {
+        /* @__PURE__ */ jsxs41("p", {
           className: "fc-m-shield",
           children: [
-            /* @__PURE__ */ jsx43(Icon, {
+            /* @__PURE__ */ jsx44(Icon, {
               name: "shield",
               size: 12
             }),
-            /* @__PURE__ */ jsxs40("span", {
+            /* @__PURE__ */ jsxs41("span", {
               children: [
                 "Nothing is pushed unless ",
-                /* @__PURE__ */ jsx43("code", {
+                /* @__PURE__ */ jsx44("code", {
                   children: sha
                 }, "s"),
                 " is still the verified head."
@@ -15060,24 +15467,24 @@ function reportView(data) {
 }
 
 // desktop-src/components/MarkdownView.tsx
-import { jsx as jsx44, jsxs as jsxs41 } from "react/jsx-runtime";
+import { jsx as jsx45, jsxs as jsxs42 } from "react/jsx-runtime";
 function renderInline(text, ctx) {
   return parseInlineMarkdown(text).map((t, i) => {
     if (t.type === "code")
-      return /* @__PURE__ */ jsx44("code", {
+      return /* @__PURE__ */ jsx45("code", {
         children: t.text
       }, i);
     if (t.type === "strong")
-      return /* @__PURE__ */ jsx44("strong", {
+      return /* @__PURE__ */ jsx45("strong", {
         children: t.text
       }, i);
     if (t.type === "em")
-      return /* @__PURE__ */ jsx44("em", {
+      return /* @__PURE__ */ jsx45("em", {
         children: t.text
       }, i);
     if (t.type === "link" && typeof t.href === "string") {
       const href = t.href;
-      return /* @__PURE__ */ jsx44("a", {
+      return /* @__PURE__ */ jsx45("a", {
         href,
         target: "_blank",
         rel: "noopener noreferrer",
@@ -15095,48 +15502,48 @@ function renderMarkdown(src, ctx) {
   return parseMarkdownBlocks(src).map((b, i) => {
     if (b.type === "heading") {
       const Heading = `h${b.level}`;
-      return /* @__PURE__ */ jsx44(Heading, {
+      return /* @__PURE__ */ jsx45(Heading, {
         children: renderInline(b.text, ctx)
       }, i);
     }
     if (b.type === "code")
-      return /* @__PURE__ */ jsx44("pre", {
+      return /* @__PURE__ */ jsx45("pre", {
         "data-lang": b.lang || undefined,
-        children: /* @__PURE__ */ jsx44("code", {
+        children: /* @__PURE__ */ jsx45("code", {
           children: b.text
         })
       }, i);
     if (b.type === "quote")
-      return /* @__PURE__ */ jsx44("blockquote", {
-        children: /* @__PURE__ */ jsx44("p", {
+      return /* @__PURE__ */ jsx45("blockquote", {
+        children: /* @__PURE__ */ jsx45("p", {
           children: renderInline(b.text, ctx)
         })
       }, i);
     if (b.type === "rule")
-      return /* @__PURE__ */ jsx44("hr", {}, i);
+      return /* @__PURE__ */ jsx45("hr", {}, i);
     if (b.type === "list") {
       const List = b.ordered ? "ol" : "ul";
-      return /* @__PURE__ */ jsx44(List, {
-        children: b.items.map((it, j) => /* @__PURE__ */ jsx44("li", {
+      return /* @__PURE__ */ jsx45(List, {
+        children: b.items.map((it, j) => /* @__PURE__ */ jsx45("li", {
           children: renderInline(it, ctx)
         }, j))
       }, i);
     }
     if (b.type === "table") {
-      return /* @__PURE__ */ jsx44("div", {
+      return /* @__PURE__ */ jsx45("div", {
         className: "fc-md-table",
-        children: /* @__PURE__ */ jsxs41("table", {
+        children: /* @__PURE__ */ jsxs42("table", {
           children: [
-            /* @__PURE__ */ jsx44("thead", {
-              children: /* @__PURE__ */ jsx44("tr", {
-                children: b.head.map((c, j) => /* @__PURE__ */ jsx44("th", {
+            /* @__PURE__ */ jsx45("thead", {
+              children: /* @__PURE__ */ jsx45("tr", {
+                children: b.head.map((c, j) => /* @__PURE__ */ jsx45("th", {
                   children: renderInline(c, ctx)
                 }, j))
               })
             }),
-            /* @__PURE__ */ jsx44("tbody", {
-              children: b.rows.map((r, k) => /* @__PURE__ */ jsx44("tr", {
-                children: r.map((c, j) => /* @__PURE__ */ jsx44("td", {
+            /* @__PURE__ */ jsx45("tbody", {
+              children: b.rows.map((r, k) => /* @__PURE__ */ jsx45("tr", {
+                children: r.map((c, j) => /* @__PURE__ */ jsx45("td", {
                   children: renderInline(c, ctx)
                 }, j))
               }, k))
@@ -15145,26 +15552,26 @@ function renderMarkdown(src, ctx) {
         })
       }, i);
     }
-    return /* @__PURE__ */ jsx44("p", {
+    return /* @__PURE__ */ jsx45("p", {
       children: renderInline(b.text, ctx)
     }, i);
   });
 }
 
 // desktop-src/views/sidebar/ReportModal.tsx
-import { jsx as jsx45, jsxs as jsxs42 } from "react/jsx-runtime";
+import { jsx as jsx46, jsxs as jsxs43 } from "react/jsx-runtime";
 function reportErrorBody(error, onRetry) {
   const e = describeSaveError(error);
-  return /* @__PURE__ */ jsx45(Banner, {
+  return /* @__PURE__ */ jsx46(Banner, {
     tone: "bad",
     title: e.status ? `Couldn’t load the report (${e.status}).` : "Couldn’t load the report.",
-    action: /* @__PURE__ */ jsxs42("button", {
+    action: /* @__PURE__ */ jsxs43("button", {
       type: "button",
       className: "fc-btn fc-btn--s",
       "data-action": "retry-report",
       onClick: onRetry,
       children: [
-        /* @__PURE__ */ jsx45(Icon, {
+        /* @__PURE__ */ jsx46(Icon, {
           name: "retry",
           size: 11
         }),
@@ -15175,35 +15582,35 @@ function reportErrorBody(error, onRetry) {
   });
 }
 function reportLoadingBody() {
-  return /* @__PURE__ */ jsxs42("div", {
+  return /* @__PURE__ */ jsxs43("div", {
     className: "fc-m-skel",
     "aria-busy": "true",
     children: [
-      /* @__PURE__ */ jsx45("span", {
+      /* @__PURE__ */ jsx46("span", {
         style: { width: "60%" }
       }),
-      /* @__PURE__ */ jsx45("span", {}),
-      /* @__PURE__ */ jsx45("span", {
+      /* @__PURE__ */ jsx46("span", {}),
+      /* @__PURE__ */ jsx46("span", {
         style: { width: "90%" }
       }),
-      /* @__PURE__ */ jsx45("span", {
+      /* @__PURE__ */ jsx46("span", {
         style: { width: "70%" }
       })
     ]
   });
 }
 function reportMissingBody() {
-  return /* @__PURE__ */ jsxs42("div", {
+  return /* @__PURE__ */ jsxs43("div", {
     className: "fc-trail-state",
     "data-state": "missing",
     children: [
-      /* @__PURE__ */ jsx45("h3", {
+      /* @__PURE__ */ jsx46("h3", {
         children: "Report not written yet"
       }),
-      /* @__PURE__ */ jsxs42("p", {
+      /* @__PURE__ */ jsxs43("p", {
         children: [
           "The investigation hasn’t produced ",
-          /* @__PURE__ */ jsx45("code", {
+          /* @__PURE__ */ jsx46("code", {
             children: "investigation.md"
           }),
           " yet. It appears here once the investigate card finishes."
@@ -15214,40 +15621,40 @@ function reportMissingBody() {
 }
 function reportPopulatedBody(view, ctx) {
   return [
-    /* @__PURE__ */ jsxs42("div", {
+    /* @__PURE__ */ jsxs43("div", {
       className: "fc-m-meta",
       children: [
-        /* @__PURE__ */ jsxs42("span", {
+        /* @__PURE__ */ jsxs43("span", {
           className: "fc-chip",
           "data-field": "filename",
           children: [
-            /* @__PURE__ */ jsx45(Icon, {
+            /* @__PURE__ */ jsx46(Icon, {
               name: "doc",
               size: 11
             }),
             "investigation.md"
           ]
         }),
-        /* @__PURE__ */ jsx45("span", {
+        /* @__PURE__ */ jsx46("span", {
           className: "fc-m-note",
           children: [view.updated ? `updated ${view.updated}` : null, view.truncated ? `${fmtKiB(view.shownBytes)} of ${fmtKiB(view.sizeBytes)}` : fmtKiB(view.sizeBytes)].filter(Boolean).join(" · ")
         })
       ]
     }, "meta"),
-    view.truncated ? /* @__PURE__ */ jsx45(Banner, {
+    view.truncated ? /* @__PURE__ */ jsx46(Banner, {
       tone: "warn",
       role: "note",
       title: "Truncated at the 256 KiB cap.",
       children: "The end of the report isn’t shown."
     }, "trunc") : null,
-    view.redacted ? /* @__PURE__ */ jsx45(Banner, {
+    view.redacted ? /* @__PURE__ */ jsx46(Banner, {
       tone: "info",
       icon: "shield",
       role: "note",
       title: "Redacted.",
       children: "Lines the information barrier restricts were withheld before display."
     }, "red") : null,
-    /* @__PURE__ */ jsx45("article", {
+    /* @__PURE__ */ jsx46("article", {
       className: "fc-md",
       "aria-label": "Investigation report",
       children: renderMarkdown(view.content, ctx)
@@ -15265,7 +15672,7 @@ function reportContent(failed, error, view, ctx, onRetry) {
 }
 function ReportCopyButton({ ctx, text }) {
   const [copied, setCopied] = useState(false);
-  return /* @__PURE__ */ jsxs42("button", {
+  return /* @__PURE__ */ jsxs43("button", {
     type: "button",
     className: "fc-btn",
     "data-action": "copy-report",
@@ -15279,7 +15686,7 @@ function ReportCopyButton({ ctx, text }) {
       }
     },
     children: [
-      /* @__PURE__ */ jsx45(Icon, {
+      /* @__PURE__ */ jsx46(Icon, {
         name: copied ? "check" : "copy",
         size: 11
       }),
@@ -15300,10 +15707,10 @@ function ReportModal({ ctx, workstream, label, onClose }) {
   const view = q?.data != null ? reportView(q.data) : null;
   const { state, body } = reportContent(!!(q?.isError && q?.data == null), q?.error, view, ctx, () => retryQuery(q, queryClient, key));
   const markdown = view?.exists ? view.content : null;
-  return /* @__PURE__ */ jsx45(ConfirmModal, {
+  return /* @__PURE__ */ jsx46(ConfirmModal, {
     id: "fc-report",
     title: "Investigation report",
-    sub: [/* @__PURE__ */ jsx45("code", {
+    sub: [/* @__PURE__ */ jsx46("code", {
       children: label
     }, "c"), " · investigation"],
     size: "wide",
@@ -15311,24 +15718,24 @@ function ReportModal({ ctx, workstream, label, onClose }) {
     initialFocusRef: closeRef,
     lastRef: closeRef,
     foot: (close) => [
-      /* @__PURE__ */ jsxs42("span", {
+      /* @__PURE__ */ jsxs43("span", {
         className: "fc-m-note",
         children: [
-          /* @__PURE__ */ jsx45(Icon, {
+          /* @__PURE__ */ jsx46(Icon, {
             name: "shield",
             size: 12
           }),
           "Read-only snapshot of investigation.md."
         ]
       }, "n"),
-      /* @__PURE__ */ jsx45("span", {
+      /* @__PURE__ */ jsx46("span", {
         className: "fc-spacer"
       }, "s"),
-      /* @__PURE__ */ jsx45(ReportCopyButton, {
+      /* @__PURE__ */ jsx46(ReportCopyButton, {
         ctx,
         text: markdown
       }, "cp"),
-      /* @__PURE__ */ jsx45("button", {
+      /* @__PURE__ */ jsx46("button", {
         type: "button",
         className: "fc-btn",
         ref: closeRef,
@@ -15337,7 +15744,7 @@ function ReportModal({ ctx, workstream, label, onClose }) {
         children: "Close"
       }, "c")
     ],
-    children: /* @__PURE__ */ jsx45("div", {
+    children: /* @__PURE__ */ jsx46("div", {
       className: "fc-m-report",
       "data-state": state,
       children: body
@@ -15346,7 +15753,7 @@ function ReportModal({ ctx, workstream, label, onClose }) {
 }
 
 // desktop-src/views/sidebar/Workstream.tsx
-import { jsx as jsx46, jsxs as jsxs43 } from "react/jsx-runtime";
+import { jsx as jsx47, jsxs as jsxs44 } from "react/jsx-runtime";
 function workstreamTrail(trail, workstream) {
   const wsTrail = trail?.status === "ready" ? trail.byWorkstream.get(workstream || "") || [] : [];
   const trailRows = trail?.status === "ready" ? wsTrail : null;
@@ -15395,12 +15802,12 @@ function wsSectionProps(ws, mode, humanTurn, open, label) {
   };
 }
 function wsModalEl(ctx, ws, modal, onClose) {
-  return !modal ? null : modal.kind === "report" ? /* @__PURE__ */ jsx46(ReportModal, {
+  return !modal ? null : modal.kind === "report" ? /* @__PURE__ */ jsx47(ReportModal, {
     ctx,
     workstream: ws.workstream,
     label: ws.name.slug,
     onClose
-  }, "modal") : /* @__PURE__ */ jsx46(PublishModal, {
+  }, "modal") : /* @__PURE__ */ jsx47(PublishModal, {
     ctx,
     card: modal.card,
     target: modal.publish.target,
@@ -15414,21 +15821,27 @@ var sharedArenaOf = (arenas, part) => arenaOfCards(arenas, new Set(part.sharedCa
 function designAwaitingCard(part, trailRows, designOf) {
   return trailRows ? part.sharedCards.filter((c) => designOf(c) === "awaiting").sort(newestFirst)[0] || null : null;
 }
-function framingStrip2(a, arenas, renderCard, designAwaiting, fo) {
-  const { ctx, ws, part, mode } = a;
-  return part.sharedCards.length || mode.mode === "investigate" ? /* @__PURE__ */ jsx46(InitiativeFramingStrip, {
+function designShownCard(part, awaiting, designOf) {
+  return awaiting || part.sharedCards.filter((c) => designOf(c) !== null).sort(newestFirst)[0] || null;
+}
+function framingStrip2(a, arenas, ledger, renderCard, designAwaiting, fo) {
+  const { ws, part, mode } = a;
+  const arena = sharedArenaOf(arenas, part);
+  const { framing, other } = splitSharedCards(part.sharedCards, arena);
+  const designCard = designShownCard(part, designAwaiting, a.designOf);
+  const strip = framing.length || mode.mode === "investigate" ? /* @__PURE__ */ jsx47(InitiativeFramingStrip, {
     ws,
     part,
     mode,
-    ctx,
     open: fo.open,
     onToggle: fo.toggle,
-    cards: sortCards(part.sharedCards, ws.wsCards).map((c) => renderCard(c, 0)),
-    arena: sharedArenaOf(arenas, part),
-    designCard: designAwaiting,
-    designState: "awaiting",
-    onReport: a.onReport
+    arena,
+    designCard,
+    designState: designCard ? a.designOf(designCard) || "awaiting" : "awaiting",
+    wsCards: ws.wsCards,
+    ui: ledger
   }, "frame") : null;
+  return [strip, ...sortCards(other, ws.wsCards).map((c) => renderCard(c, 0))];
 }
 function workstreamBody(a) {
   const { ctx, ws, ui, wsKey: key, part, panels, mode, filtering, designOf, needsHuman } = a;
@@ -15441,7 +15854,7 @@ function workstreamBody(a) {
   const designAwaiting = designAwaitingCard(part, a.trailRows, designOf);
   const lazy = ui.lazyTrail !== undefined;
   const shownTrail = lazy ? ui.lazyTrail ?? null : ui.trail;
-  const renderCard = (c, round, spot = {}) => /* @__PURE__ */ jsx46(CardRow, {
+  const renderCard = (c, round, spot = {}) => /* @__PURE__ */ jsx47(CardRow, {
     ctx,
     card: c,
     wsCards: ws.wsCards,
@@ -15471,7 +15884,7 @@ function workstreamBody(a) {
     const ho = disc(`hist:${key}:${u.key}`, true);
     const sk = `stage:${key}:${u.key}`;
     const onStage = (stage) => ui.setStageOpen({ ...ui.stageOpen, [sk]: stage });
-    return /* @__PURE__ */ jsx46(DeliveryUnit, {
+    return /* @__PURE__ */ jsx47(DeliveryUnit, {
       wsKey: key,
       unit: u,
       ui: unitUi,
@@ -15488,14 +15901,15 @@ function workstreamBody(a) {
     }, `unit:${u.key}`);
   });
   const fo = disc(`frame:${key}`, part.framing.defaultOpen);
-  return /* @__PURE__ */ jsx46("div", {
+  const ledger = { ctx, cardOpen: ui.cardOpen, toggleCard, trail: shownTrail, mode, onReport: a.onReport, cardAnchorMs: ui.cardAnchorMs };
+  return /* @__PURE__ */ jsx47("div", {
     className: "fc-sb-ws-body",
     id: a.bodyId,
     children: [
       a.stale,
-      framingStrip2(a, arenas, renderCard, designAwaiting, fo),
+      ...framingStrip2(a, arenas, ledger, renderCard, designAwaiting, fo),
       ...units,
-      filtering ? null : /* @__PURE__ */ jsx46(TrailStrip, {
+      filtering ? null : /* @__PURE__ */ jsx47(TrailStrip, {
         workstream: ws.workstream || "",
         trail: shownTrail,
         lazy,
@@ -15549,7 +15963,7 @@ function useWorkstreamArchive({ ctx, workstream, bodyId, canArchive, count, onAr
   const { showArchive, closeStale } = archiveVisibility(archiveOpen, canArchive, archivePinned);
   if (closeStale)
     setArchiveOpen(false);
-  const confirm = showArchive ? /* @__PURE__ */ jsx46(ArchiveWorkstreamConfirm, {
+  const confirm = showArchive ? /* @__PURE__ */ jsx47(ArchiveWorkstreamConfirm, {
     id: archiveId,
     count,
     busy: archiveBusy,
@@ -15567,7 +15981,7 @@ function Workstream({ ctx, ws, ui }) {
   const archive = useWorkstreamArchive({ ctx, workstream: ws.workstream, bodyId: wsBodyId(ws.workstream || "__ungrouped"), canArchive, count: ws.wsCards.length, onArchived: () => setArchivedIds(new Set(ws.wsCards.map((c) => c.id))) });
   if (archivedIds && ws.wsCards.every((c) => archivedIds.has(c.id)))
     return null;
-  return /* @__PURE__ */ jsx46(WorkstreamSection, {
+  return /* @__PURE__ */ jsx47(WorkstreamSection, {
     ctx,
     ws,
     ui,
@@ -15588,21 +16002,22 @@ function WorkstreamSection({ ctx, ws: wsIn, ui, archive, stale }) {
   const mode = workstreamMode(ws.workstream, ui.workstreams, ws.wsCards, wsTrail);
   const onReport = reportOpener(mode, ws.workstream, () => setModal({ kind: "report" }));
   const displayName = workstreamDisplayName(ui.workstreams, ws.workstream);
+  const fallbackName = displayName ? null : workstreamFallbackTopic(ws.workstream, ws.name, ws.wsCards, computeWorkstreamArenas(ws.workstream, ws.wsCards, ui.arenas));
   const subtitle = collapsedWorkstreamAttentionSubtitle({ open, state: ws.state, wsCards: ws.wsCards, meta: workstreamMeta(ui.workstreams, ws.workstream), units: part.units, panels });
   const meta = workstreamMeta(ui.workstreams, ws.workstream);
   const humanBadge = initiativeBadge(wsBadge(ws, canPublish, awaitsDesign, meta, trailRows || wsTrail));
   const view = collapsedWorkstreamHeader({ wsState: ws.state, wsCards: ws.wsCards, part, mode, meta, humanBadge });
-  const head = InitiativeHeader({ ws, open, bodyId, view, mode, archive: archive.trigger, displayName, subtitle, onToggle: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }) });
+  const head = InitiativeHeader({ ws, open, bodyId, view, mode, archive: archive.trigger, displayName, fallbackName, subtitle, onToggle: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }) });
   if (archive.confirm)
     head.push(archive.confirm);
-  const sectionProps = wsSectionProps(ws, mode, humanTurn, open, displayName || ws.name.slug);
+  const sectionProps = wsSectionProps(ws, mode, humanTurn, open, displayName || fallbackName || ws.name.slug);
   const modalEl = wsModalEl(ctx, ws, modal, () => setModal(null));
   if (!open)
-    return /* @__PURE__ */ jsx46("section", {
+    return /* @__PURE__ */ jsx47("section", {
       ...sectionProps,
       children: [...head, modalEl]
     });
-  return /* @__PURE__ */ jsx46("section", {
+  return /* @__PURE__ */ jsx47("section", {
     ...sectionProps,
     children: [
       ...head,
@@ -15630,15 +16045,15 @@ function detailGroup(detail, workstream, repo, ui) {
   const byWorkstream = new Map([[workstream, wsCards]]);
   const states = workstreamStates(byWorkstream, detail.workstreams, ui.trail);
   const visible = sidebarCards(wsCards, byWorkstream, ui.status, states.held, detail.workstreams ?? undefined, readyTrail(ui.trail));
-  const repos = [repo, ...wsCards.filter((c) => c.pr?.repo).map((c) => c.pr.repo)];
+  const repos = workstreamRepoCandidates(workstream, [repo, workstreamMeta(detail.workstreams, workstream)?.repo], detail.arenas, wsCards);
   return { workstream, wsCards, visible, state: states.byWorkstream.get(workstream) ?? "active", name: wsName(workstream, repos) };
 }
 function detailPending(bodyId) {
-  return /* @__PURE__ */ jsx46("div", {
+  return /* @__PURE__ */ jsx47("div", {
     className: "fc-sb-ws-body",
     id: bodyId,
     "aria-busy": "true",
-    children: /* @__PURE__ */ jsx46("div", {
+    children: /* @__PURE__ */ jsx47("div", {
       className: "fc-sb-progress",
       role: "progressbar",
       "aria-label": "Loading workstream cards"
@@ -15646,18 +16061,18 @@ function detailPending(bodyId) {
   }, "body");
 }
 function detailBanner(role, text, retry) {
-  return /* @__PURE__ */ jsxs43("div", {
+  return /* @__PURE__ */ jsxs44("div", {
     className: "fc-sb-banner",
     role: "status",
     "data-role": role,
     children: [
-      /* @__PURE__ */ jsx46(Icon, {
+      /* @__PURE__ */ jsx47(Icon, {
         name: "attention"
       }),
-      /* @__PURE__ */ jsx46("span", {
+      /* @__PURE__ */ jsx47("span", {
         children: text
       }),
-      /* @__PURE__ */ jsx46("button", {
+      /* @__PURE__ */ jsx47("button", {
         type: "button",
         className: "fc-sb-btn",
         "data-action": "retry-ws",
@@ -15670,7 +16085,7 @@ function detailBanner(role, text, retry) {
   }, role);
 }
 function detailFailed(bodyId, retry) {
-  return /* @__PURE__ */ jsx46("div", {
+  return /* @__PURE__ */ jsx47("div", {
     className: "fc-sb-ws-body",
     id: bodyId,
     children: detailBanner("ws-detail-error", "Couldn’t load this workstream’s cards.", retry)
@@ -15731,7 +16146,7 @@ function summarySection({ h, open, humanTurn, bodyId, archive, body, onToggle })
   if (archive.confirm)
     head.push(archive.confirm);
   const sectionProps = wsSectionProps(h.head, h.mode, humanTurn, open, h.displayName || h.head.name.slug);
-  return /* @__PURE__ */ jsx46("section", {
+  return /* @__PURE__ */ jsx47("section", {
     ...sectionProps,
     children: [...head, open ? body : null]
   });
@@ -15756,7 +16171,7 @@ function SummaryWorkstream({ ctx, summary, sessionId, ui, poll, visible, setLive
     const cardAnchorMs = cardTimerAnchorMs(visible, !!detail.query.isError, detail.query.dataUpdatedAt);
     const detailUi = { ...ui, wsOpen: { ...ui.wsOpen, [key]: true }, workstreams: data.workstreams, arenas: data.arenas, cardAnchorMs, trail: trails.governing, lazyTrail: trails.lazy };
     const stale = detail.query.isError ? detailStale(detail.query.dataUpdatedAt, detail.retry) : null;
-    return /* @__PURE__ */ jsx46(WorkstreamSection, {
+    return /* @__PURE__ */ jsx47(WorkstreamSection, {
       ctx,
       ws: detailGroup(data, h.workstream, summary.repo, detailUi),
       ui: detailUi,
@@ -15769,7 +16184,7 @@ function SummaryWorkstream({ ctx, summary, sessionId, ui, poll, visible, setLive
 }
 
 // desktop-src/views/sidebar/ThreadCardsPane.tsx
-import { jsx as jsx47, jsxs as jsxs44 } from "react/jsx-runtime";
+import { jsx as jsx48, jsxs as jsxs45 } from "react/jsx-runtime";
 var cardsPoll = (visible, live) => visible ? live ? LIVE_CHECKS_POLL_MS : CARDS_POLL_MS : false;
 function useLiveClock(live) {
   const [nowMs, setNowMs] = useState(() => Date.now());
@@ -15819,14 +16234,14 @@ var summaryKey = (ws) => typeof ws.workstream === "string" && ws.workstream.trim
 function summaryBody(a) {
   const n = summaryFilterCounts(a.summary.workstreams, a.summary.counts);
   if (!n.all)
-    return /* @__PURE__ */ jsx47(SidebarEmpty, {
+    return /* @__PURE__ */ jsx48(SidebarEmpty, {
       icon: "inbox",
       title: "No Factonio cards yet",
       text: "Workstreams started in this session appear here."
     });
   const shown = filterWorkstreamSummaries(a.summary.workstreams, a.status);
   if (!shown.length) {
-    return /* @__PURE__ */ jsx47(SidebarEmpty, {
+    return /* @__PURE__ */ jsx48(SidebarEmpty, {
       icon: "filter",
       title: "No active workstreams",
       text: `Every workstream in this scope is complete (${n.cards} cards).`,
@@ -15834,7 +16249,7 @@ function summaryBody(a) {
       onCta: a.showAll
     });
   }
-  return shown.map((ws) => /* @__PURE__ */ jsx47(SummaryWorkstream, {
+  return shown.map((ws) => /* @__PURE__ */ jsx48(SummaryWorkstream, {
     ctx: a.ctx,
     summary: ws,
     sessionId: a.sessionId,
@@ -15848,7 +16263,7 @@ function paneWorkstreams(a) {
   const { ctx, scoped, byWorkstream, states, status, data } = a;
   const visibleCards = sidebarCards(scoped, byWorkstream, status, states.held, data?.workstreams, readyTrail(a.ui.trail));
   if (!visibleCards.length) {
-    return /* @__PURE__ */ jsx47(SidebarEmpty, {
+    return /* @__PURE__ */ jsx48(SidebarEmpty, {
       icon: "filter",
       title: "No active workstreams",
       text: `Every workstream in this scope is complete (${scoped.length} cards).`,
@@ -15856,21 +16271,23 @@ function paneWorkstreams(a) {
       onCta: a.showAll
     });
   }
-  const repos = [...new Set(scoped.filter((c) => c.pr?.repo).map((c) => c.pr.repo))];
+  const own = new Map([...byWorkstream].map(([t, cs]) => [t, workstreamRepoCandidates(t, [workstreamMeta(data?.workstreams, t)?.repo], data?.arenas, cs)]));
+  const all = [...own.values()].flat();
+  const reposOf = (t) => [...own.get(t) ?? [], ...all];
   const ui = { ...a.ui, workstreams: data?.workstreams, arenas: data?.arenas };
-  return groupWorkstreams(byWorkstream, visibleCards, repos, states.byWorkstream).map((ws) => /* @__PURE__ */ jsx47(Workstream, {
+  return groupWorkstreams(byWorkstream, visibleCards, [], states.byWorkstream).map((ws) => /* @__PURE__ */ jsx48(Workstream, {
     ctx,
-    ws,
+    ws: { ...ws, name: wsName(ws.workstream, reposOf(ws.workstream)) },
     ui
   }, ws.workstream || "__ungrouped"));
 }
 function paneBody(a) {
   if (a.loading)
-    return /* @__PURE__ */ jsx47(SidebarSkeleton, {});
+    return /* @__PURE__ */ jsx48(SidebarSkeleton, {});
   if (a.summary)
     return summaryBody({ ...a, summary: a.summary, ui: { ...a.ui, workstreams: undefined, arenas: undefined } });
   if (!a.scoped.length)
-    return /* @__PURE__ */ jsx47(SidebarEmpty, {
+    return /* @__PURE__ */ jsx48(SidebarEmpty, {
       icon: "inbox",
       title: "No Factonio cards yet",
       text: "Workstreams started in this session appear here."
@@ -15883,14 +16300,14 @@ function staleCardsBanner(isError, dataUpdatedAt, hasData) {
   const updated = Number(dataUpdatedAt) || 0;
   const mins = updated ? Math.max(0, Math.round((Date.now() - updated) / 60000)) : null;
   const text = hasData ? `Couldn’t refresh cards. Showing results from ${mins == null ? "earlier" : `${mins} min ago`}; retrying every 15s.` : "Couldn’t refresh cards; retrying every 15s.";
-  return /* @__PURE__ */ jsxs44("div", {
+  return /* @__PURE__ */ jsxs45("div", {
     className: "fc-sb-banner",
     role: "status",
     children: [
-      /* @__PURE__ */ jsx47(Icon, {
+      /* @__PURE__ */ jsx48(Icon, {
         name: "attention"
       }),
-      /* @__PURE__ */ jsx47("span", {
+      /* @__PURE__ */ jsx48("span", {
         children: text
       })
     ]
@@ -15942,23 +16359,23 @@ function ThreadCardsPane({ ctx, visible = true }) {
   const ui = { status, wsOpen, setWsOpen, discOpen, setDiscOpen, cardOpen, setCardOpen, stageOpen, setStageOpen, trail, trailOpen, setTrailOpen, nowMs, cardAnchorMs };
   const body = paneBody({ ctx, loading, scoped, byWorkstream, states, status, data, showAll: () => setStatus("all"), ui, summary, sessionId, poll, visible: !!visible, setLiveDetail });
   const banner = staleCardsBanner(isError, query.dataUpdatedAt, query.data != null);
-  return /* @__PURE__ */ jsxs44("div", {
+  return /* @__PURE__ */ jsxs45("div", {
     className: "fc-sb",
     "data-scope": "thread",
     "data-visible": String(!!visible),
     children: [
-      /* @__PURE__ */ jsx47(SidebarHeader, {
+      /* @__PURE__ */ jsx48(SidebarHeader, {
         n: headerCounts(loading, summary, scoped, byWorkstream, states, data, trail),
         status,
         setStatus
       }),
-      loading ? /* @__PURE__ */ jsx47("div", {
+      loading ? /* @__PURE__ */ jsx48("div", {
         className: "fc-sb-progress",
         role: "progressbar",
         "aria-label": "Loading cards"
       }) : null,
       banner,
-      /* @__PURE__ */ jsx47("div", {
+      /* @__PURE__ */ jsx48("div", {
         className: "fc-sb-body",
         "aria-busy": loading ? "true" : "false",
         children: body
@@ -15968,25 +16385,25 @@ function ThreadCardsPane({ ctx, visible = true }) {
 }
 
 // desktop-src/views/sidebar/FactonioSidebar.tsx
-import { jsx as jsx48 } from "react/jsx-runtime";
+import { jsx as jsx49 } from "react/jsx-runtime";
 function LiveVisibleThreadCardsPane({ ctx }) {
   const visible = useValue(host.paneVisibility(PANE_ID));
-  return /* @__PURE__ */ jsx48(ThreadCardsPane, {
+  return /* @__PURE__ */ jsx49(ThreadCardsPane, {
     ctx,
     visible: visible === true
   });
 }
 function FactonioSidebar({ ctx }) {
-  return typeof host.paneVisibility === "function" ? /* @__PURE__ */ jsx48(LiveVisibleThreadCardsPane, {
+  return typeof host.paneVisibility === "function" ? /* @__PURE__ */ jsx49(LiveVisibleThreadCardsPane, {
     ctx
-  }) : /* @__PURE__ */ jsx48(ThreadCardsPane, {
+  }) : /* @__PURE__ */ jsx49(ThreadCardsPane, {
     ctx,
     visible: true
   });
 }
 
 // desktop-src/index.tsx
-import { jsx as jsx49 } from "react/jsx-runtime";
+import { jsx as jsx50 } from "react/jsx-runtime";
 var desktop_src_default = {
   id: "factonio",
   name: "Factonio",
@@ -16000,7 +16417,7 @@ var desktop_src_default = {
         id: "page",
         area: ROUTES_AREA,
         data: { path: ROUTE_PATH },
-        render: () => /* @__PURE__ */ jsx49(FactonioPage, {
+        render: () => /* @__PURE__ */ jsx50(FactonioPage, {
           ctx
         })
       },
@@ -16041,7 +16458,7 @@ var desktop_src_default = {
           hideOnly: true,
           dock: { pane: "files", pos: "center", enforce: true }
         },
-        render: () => /* @__PURE__ */ jsx49(FactonioSidebar, {
+        render: () => /* @__PURE__ */ jsx50(FactonioSidebar, {
           ctx
         })
       },
@@ -16049,14 +16466,14 @@ var desktop_src_default = {
         id: "status-pill",
         area: STATUSBAR_AREAS.right,
         order: 72,
-        render: () => /* @__PURE__ */ jsx49(StatusPill, {
+        render: () => /* @__PURE__ */ jsx50(StatusPill, {
           ctx
         })
       },
       {
         id: "your-turn",
         area: TRANSCRIPT_DIRECTIVE_AREA,
-        data: { name: "your-turn", render: (props) => /* @__PURE__ */ jsx49(YourTurnCard, {
+        data: { name: "your-turn", render: (props) => /* @__PURE__ */ jsx50(YourTurnCard, {
           ...props
         }) }
       }
@@ -16065,7 +16482,7 @@ var desktop_src_default = {
       id: "settings",
       title: "Factonio",
       icon: "circuit-board",
-      render: () => /* @__PURE__ */ jsx49(FactonioSettingsPage, {
+      render: () => /* @__PURE__ */ jsx50(FactonioSettingsPage, {
         ctx
       })
     });

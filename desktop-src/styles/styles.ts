@@ -856,20 +856,58 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 @keyframes fc-sb-sweep { from { transform: translateX(-100%); } to { transform: translateX(260%); } }
 .fc-sb-git { flex: none; width: 13px; height: 13px; color: var(--fc-tone, var(--ui-text-tertiary)); }
 
-/* shared framing strip */
-.fc-sb-frame { position: relative; min-width: 0; margin-left: 10px; border-left: 1.5px solid var(--ui-stroke-primary, var(--ui-stroke-secondary)); border-radius: 0 6px 6px 0; }
-.fc-sb-frame[data-attn="true"] { border-left-color: var(--fc-sb-warn); background: color-mix(in srgb, var(--fc-sb-warn) 7%, transparent); }
-.fc-sb-frame-toggle { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 6px; min-width: 0; min-height: 24px; padding: 3px 8px; border: 0; border-radius: 0 6px 6px 0; background: transparent; color: var(--ui-text-secondary) !important; font-size: 11.5px; text-align: left; cursor: pointer; }
-.fc-sb-frame-toggle:hover, .fc-sb-frame[data-attn="true"] .fc-sb-frame-toggle { color: var(--ui-text-primary) !important; }
-.fc-sb-frame-toggle:hover { background: var(--ui-row-hover-background); }
+/* shared framing: Option A Unified Inline Ledger (flat hairline rows; the Arena merged into one ledger card) */
+.fc-sb-frame, .fc-sb-frame-body { display: flex; flex-direction: column; gap: 5px; min-width: 0; }
+.fc-sb-frame-fold { width: 100%; display: flex; align-items: center; gap: 8px; min-width: 0; min-height: 24px; padding: 3px 6px; border: 0; border-radius: 5px; background: transparent; color: var(--ui-text-secondary) !important; font-size: 11px; text-align: left; cursor: pointer; }
+.fc-sb-frame-fold:hover { background: var(--ui-row-hover-background); color: var(--ui-text-primary) !important; }
 .fc-sb-frame-steps { flex: 1; min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; }
 .fc-sb-step { display: inline-flex; align-items: center; gap: 5px; white-space: nowrap; }
 .fc-sb-sdot, .fc-sb-detail-dot { flex: none; width: 6.5px; height: 6.5px; border-radius: 999px; background: var(--fc-tone, var(--ui-text-tertiary)); }
 [data-tone="run"] > .fc-sb-sdot { animation: fc-sb-breath 1.9s ease-in-out infinite; }
 [data-tone="wait"] > .fc-sb-sdot { background: transparent; box-shadow: inset 0 0 0 1.5px var(--ui-text-tertiary); }
-.fc-sb-frame-acts { padding: 2px 0; }
+.fc-sb-frame-acts { padding: 0; }
 .fc-sb-frame-acts .fc-sb-appr { margin: 0; }
-.fc-sb-frame-cards { display: flex; flex-direction: column; gap: 4px; margin: 2px 0 2px; padding: 6px 6px 6px 8px; border-top: 1px solid var(--ui-stroke-tertiary); }
+.fc-sb-callout:has(> .fc-sb-callout-acts) { flex-wrap: wrap; }
+.fc-sb-callout-acts { flex: 1 0 100%; padding-left: 18px; }
+.fc-sb-ledger { min-width: 0; overflow: hidden; border: 1px solid var(--ui-stroke-secondary); border-radius: 7px; background: var(--ui-bg-card, transparent); }
+.fc-sb-ledger[data-tone="bad"] { border-color: color-mix(in srgb, var(--dt-destructive) 42%, var(--ui-stroke-secondary)); }
+.fc-sb-ledger[data-tone="warn"] { border-color: color-mix(in srgb, var(--fc-sb-warn) 44%, var(--ui-stroke-secondary)); }
+.fc-sb-ledger-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; padding: 4px 6px 4px 8px; border-bottom: 1px solid var(--ui-stroke-tertiary); background: var(--ui-bg-elevated, transparent); }
+.fc-sb-ledger-head > .fc-sb-step { min-width: 0; }
+.fc-sb-ledger-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 11px; font-weight: 600; color: var(--ui-text-primary); white-space: nowrap; }
+.fc-sb-lpill { flex: none; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10px; line-height: 16px; padding: 0 5px; border-radius: 4px; white-space: nowrap; background: color-mix(in srgb, var(--fc-tone, var(--ui-text-primary)) 14%, transparent); color: var(--ui-text-secondary); }
+.fc-sb-lpill[data-tone="run"] { color: var(--fc-sb-run-text); }
+.fc-sb-lpill[data-tone="ok"] { color: var(--fc-sb-success-text); }
+.fc-sb-lpill[data-tone="warn"] { color: var(--fc-sb-warn-text); }
+.fc-sb-lpill[data-tone="bad"] { color: var(--fc-sb-danger-text); }
+/* the header's quiet ghost action (Re-check / Open report): always a text label, never icon-only */
+.fc-sb .fc-sb-btn.fc-sb-ghost { flex: none; margin-left: auto; height: 20px; gap: 4px; padding: 0 6px; border-color: transparent; border-radius: 4px; background: transparent; color: var(--ui-text-secondary); font-size: 10.5px; }
+.fc-sb .fc-sb-btn.fc-sb-ghost:hover:not(:disabled) { border-color: var(--ui-stroke-secondary); background: var(--ui-row-hover-background); color: var(--ui-text-primary); }
+.fc-sb-ledger > .fc-sb-strip-msg { padding: 3px 8px; border-bottom: 1px solid var(--ui-stroke-tertiary); }
+.fc-sb-lg-item { position: relative; min-width: 0; }
+.fc-sb-lg-item + .fc-sb-lg-item { border-top: 1px solid var(--ui-stroke-tertiary); }
+.fc-sb-lg-item[data-role="judge"] { border-top: 1px dashed var(--ui-stroke-primary, var(--ui-stroke-secondary)); }
+.fc-sb-lg-row { position: relative; width: 100%; display: flex; align-items: center; gap: 6px; min-width: 0; min-height: 28px; padding: 4px 8px; border: 0; background: transparent; color: var(--ui-text-primary); font-size: 11.5px; text-align: left; }
+button.fc-sb-lg-row { cursor: pointer; }
+button.fc-sb-lg-row:hover { background: var(--ui-row-hover-background); }
+.fc-sb-lg-row[aria-expanded="true"] { background: color-mix(in srgb, var(--ui-text-primary) 6%, transparent); }
+.fc-sb-lg-row[data-tone="bad"] { background: color-mix(in srgb, var(--dt-destructive) 7%, transparent); }
+.fc-sb-lg-name { flex: none; font-weight: 600; white-space: nowrap; }
+.fc-sb-lg-name[data-mono="true"] { font-family: var(--dt-font-mono); font-size: 11px; }
+.fc-sb-lg-role { flex: none; padding: 0 4px; border: 1px dashed var(--ui-stroke-primary, var(--ui-stroke-secondary)); border-radius: 3px; font-family: var(--dt-font-mono); font-size: 9.5px; line-height: 14px; color: var(--ui-text-secondary); }
+.fc-sb-lg-same { flex: none; display: inline-flex; color: var(--fc-sb-warn-text); }
+.fc-sb-lg-model { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: var(--dt-font-mono); font-size: 10.5px; color: var(--ui-text-secondary); }
+.fc-sb-lg-row > .fc-sb-dur { flex: none; margin-left: auto; color: var(--ui-text-secondary); }
+.fc-sb-lg-row > .fc-sb-dur[data-note="true"] { font-family: var(--dt-font-sans); }
+.fc-sb-lg-row[data-tone="bad"] > .fc-sb-dur { color: var(--fc-sb-danger-text); font-weight: 600; }
+.fc-sb-lg-row[data-tone="warn"] > .fc-sb-dur[data-note="true"] { color: var(--fc-sb-warn-text); font-weight: 600; }
+.fc-sb-lg-row .fc-vf-sweep { height: 1.5px; }
+.fc-sb-lg-item > .fc-sb-drawer { margin: 0; padding: 6px 9px 7px; grid-template-columns: minmax(46px, max-content) minmax(0, 1fr); background: var(--ui-bg-elevated, transparent); }
+.fc-sb-lg-item > .fc-sb-drawer dt { white-space: nowrap; }
+@container fc-sb (max-width: 275px) {
+  .fc-sb-lg-model { display: none; }
+  .fc-sb-lg-item > .fc-sb-drawer dt { font-size: 10.5px; }
+}
 
 /* units: folded 1-line rows and the expanded unit card */
 .fc-sb-unit { min-width: 0; border: 1px solid transparent; border-radius: 8px; background: transparent; }
@@ -915,7 +953,7 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 /* universal running cue: a breathing dot plus a calm bottom sweep, clipped by its wrap (never the spine dot) */
 .fc-vf-sweep-wrap { position: absolute; inset: 0; overflow: hidden; border-radius: inherit; pointer-events: none; }
 .fc-vf-sweep { position: absolute; left: 0; right: 0; bottom: 0; height: 1px; overflow: hidden; background: color-mix(in srgb, var(--fc-sb-run) 16%, transparent); }
-.fc-vf-stage[data-running="true"]::before, .fc-sb-frame[data-running="true"] [data-tone="run"] > .fc-sb-sdot { animation: fc-sb-breath 1.9s ease-in-out infinite; }
+.fc-vf-stage[data-running="true"]::before { animation: fc-sb-breath 1.9s ease-in-out infinite; }
 .fc-vf-sweep::after { content: ""; position: absolute; inset: 0; width: 38%; background: var(--fc-sb-run); animation: fc-sb-sweep 1.8s ease-in-out infinite; }
 .fc-vf-stage[data-node="gate"] .fc-sb-git { margin-right: -1px; }
 /* AI checks held by a blocked Mechanical Verification: the AI Verification dot tinted by why they wait */
@@ -1121,7 +1159,7 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
   .fc-sb .fc-sb-chev { transition: none; }
   .fc-sb .fc-sb-ws-sweep::after, .fc-sb .fc-sb-badge > .fc-sb-sdot { animation: none; }
   .fc-sb .fc-vf-stage::before, .fc-sb .fc-vf-cell .fc-sb-i, .fc-sb .fc-sb-sdot, .fc-sb .fc-vf-sweep::after { animation: none; }
-  .fc-sb .fc-vf-stage[data-running="true"]::before, .fc-sb .fc-sb-frame[data-running="true"] .fc-sb-sdot, .fc-sb .fc-vf-sweep-wrap .fc-vf-sweep::after { animation: none; }
+  .fc-sb .fc-vf-stage[data-running="true"]::before, .fc-sb .fc-vf-sweep-wrap .fc-vf-sweep::after { animation: none; }
 }
 /* Shared primary CTA (DESIGN.md): solid accent fill + on-accent text when enabled; muted neutral (no accent tint) when disabled. Last in the sheet so it outranks descendant .fc-btn colour resets. */
 .fc-btn.fc-btn--primary { background: var(--ui-accent); border-color: var(--ui-accent); color: var(--ui-on-accent, var(--ui-bg-chrome)); font-weight: 600; }

@@ -5,7 +5,7 @@ import {
   DEFAULT_AUX_MODEL_ROUTE, SPARK, auxModelRoute, canonicalParam, dayKeyOfMs, finiteOrNull, fmtAgo, fmtCount, fmtDur, fmtIdle, fmtKiB, fmtPct,
   fmtShortDate, fmtTime, fmtTrailClock, formatPhaseModelLabel, groupBy, hasCustomModelSource, isStandardModelSource, low, maxOf,
   panelMemberVendorPill, passDomain, phaseDisplayLabel, plural, ptsDelta, resolvePageTab, shortSha, sparkPath, sparkPoints, sparkX,
-  statusPillSummary, statusPillView, trailMs, utf8Bytes, verdictTone, wsName,
+  statusPillSummary, statusPillView, trailMs, utf8Bytes, verdictTone, wsName, kebabSlug,
 } from './formatters'
 
 // Deterministic: every property runs with a fixed seed.
@@ -323,6 +323,18 @@ describe('verdicts, grouping, workspaces', () => {
     expect(wsName('tozes-factonio-x', ['tozes/factonio'])).toEqual({ repo: 'factonio', slug: 'x' })
     expect(wsName('tozes-factonio-x', ['tozes', '/factonio', 'tozes/', 7])).toEqual({ repo: null, slug: 'tozes-factonio-x' })
     expect(wsName('a-b-c', ['a/b/z'])).toEqual({ repo: 'b', slug: 'c' })
+    expect(wsName('omnim-ai-factonio-sidebar', ['Omnim-AI/Factonio'])).toEqual({ repo: 'Factonio', slug: 'sidebar' })
+    expect(wsName('acme-my-repo-fix', ['acme/My.Repo'])).toEqual({ repo: 'My.Repo', slug: 'fix' })
+    expect(wsName('x-fix', ['../x', 'x/..', null, undefined])).toEqual({ repo: null, slug: 'x-fix' })
+    expect(wsName('x--fix', ['x/..'])).toEqual({ repo: null, slug: 'x--fix' })
+    expect(wsName('-x-fix', ['../x'])).toEqual({ repo: null, slug: '-x-fix' })
+    expect(wsName('acme-my--repo-fix', ['acme/my--repo'])).toEqual({ repo: 'my--repo', slug: 'fix' })
+  })
+
+  test('kebabSlug mirrors validators.make_workstream', () => {
+    expect(kebabSlug('Omnim-AI/Fact__onio..')).toBe('omnim-ai-fact-onio')
+    expect(kebabSlug('--a b--')).toBe('a-b')
+    expect(kebabSlug('!!')).toBe('')
     expect(wsName('a-b-c', ['a/c', 'a/b'])).toEqual({ repo: 'b', slug: 'c' })
     expect(wsName('a-b-c', [])).toEqual({ repo: null, slug: 'a-b-c' })
     // Malformed repos are skipped rather than matched as "owner-undefined-" or "-name-".

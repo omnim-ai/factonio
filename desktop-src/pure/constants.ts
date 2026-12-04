@@ -185,7 +185,7 @@ export const WORKSTREAM_MODES = new Set(['feature', 'bug', 'quick', 'refactor', 
 
 export const BADGED_MODES = new Set(['refactor', 'perf', 'investigate'])
 
-export const MODE_GLYPH: Readonly<Record<string, string>> = { perf: 'trend', refactor: 'retry', investigate: 'eye' }
+export const MODE_GLYPH: Readonly<Record<string, string>> = { perf: 'trend', investigate: 'eye' }
 
 export const MODE_TITLE: Readonly<Record<string, string>> = {
   perf: 'Performance mode: benchmark checklist contract',

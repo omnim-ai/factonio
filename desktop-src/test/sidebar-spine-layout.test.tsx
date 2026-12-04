@@ -248,9 +248,10 @@ describe('private barrier', () => {
       fire(h)
       tree = m.render()
     }
+    // The arena renders as its Inline Ledger card (never a folded strip); every other strip is open.
+    expect(find(tree, hasClass('fc-sb-arena-ledger'))).not.toBeNull()
     const strips = findAll(tree, byAttr('data-action', 'toggle-strip')).map(h => h.node.props['aria-expanded'])
-    expect(strips.length).toBeGreaterThan(0)
-    expect(new Set(strips)).toEqual(new Set(['true']))
+    expect(strips.filter(s => s !== 'true')).toEqual([])
     expect(findAll(tree, isDrawer).length).toBe(0)
     expect(leaks(tree)).toEqual([])
     for (const id of ['t_vpa01', 't_arc01']) tree = openDrawer(m, tree, id)
@@ -641,9 +642,10 @@ describe('display vocabulary', () => {
     ])
     expect([...code.calm, ...behavior.calm]).toEqual(['true', 'true'])
     tree = expandDisclosures(m, selectStage(m, tree, 0, 'history'), { cards: true })
-    const outside = Object.fromEntries(findAll(tree, n => n.type === 'article' && !['gd2', 'gb2'].includes(String(n.props['data-id']))).map(h => [String(h.node.props['data-id']), row(h.node)]))
-    // Framing-strip and expanded round-history cards keep the phase pill and the raw title.
-    expect(outside['gdef']?.tags).toEqual([['define', 'define']])
+    const outside = Object.fromEntries(findAll(tree, n => n.type === 'article' && n.props['className'] === 'fc-sb-card' && !['gd2', 'gb2'].includes(String(n.props['data-id']))).map(h => [String(h.node.props['data-id']), row(h.node)]))
+    // The framing Define is a 1-line ledger row; expanded round-history cards keep the phase pill and the raw title.
+    expect(findAll(tree, byCls('fc-sb-lg-item')).map(h => [h.node.props['data-id'], normText(get(h.node, byCls('fc-sb-lg-name')))])).toEqual([['gdef', 'Define']])
+    expect(outside['gdef']).toBeUndefined()
     expect(outside['gd1']?.tags).toEqual([['verify-diff', 'code check']])
     expect(outside['gd1']?.title).toBe('omnim-ai/factonio#76')
     expect(outside['gi1']?.tags).toEqual([['implement', 'build']])

@@ -14,6 +14,7 @@ import { governingTrailFromMeta, workstreamTrailRequest, workstreamTrailView } f
 import type { TrailView } from '../../pure/sidebarTrail'
 import { designApprovalState, trailDecisions } from '../../pure/trail'
 import { wsName } from '../../pure/formatters'
+import { splitSharedCards, workstreamFallbackTopic, workstreamRepoCandidates } from '../../pure/framing'
 import { canonicalSidebarPayload, collapsedWorkstreamHeader, initiativeBadge, sidebarCards, spinePartition, summaryCollapsedHeader, workstreamCardsRequest } from '../../pure/sidebar'
 import { collapsedWorkstreamAttentionSubtitle, unitActivePanels, workstreamDisplayName } from '../../pure/summaries'
 import { archiveWorkstreamPath, canArchiveWorkstream, cardPublishState, effectiveWsState, initiativeState, isActiveUnit, partitionWorkstreamUnits, sortCards, wsBadge, wsState } from '../../pure/workstreams'
@@ -22,6 +23,7 @@ import type { ApiError, Card, CardsPayload, EligiblePublish, TrailDecision, Trai
 import { CardRow } from './CardRow'
 import { DeliveryUnit } from './DeliveryUnit'
 import type { UnitUi } from './DeliveryUnit'
+import type { LedgerUi } from './FramingLedger'
 import { InitiativeFramingStrip } from './InitiativeFramingStrip'
 import { ArchiveWorkstreamConfirm, InitiativeHeader } from './InitiativeHeader'
 import type { ArchiveTrigger } from './InitiativeHeader'
@@ -144,6 +146,11 @@ function designAwaitingCard(part: WsPart, trailRows: TrailDecision[] | null, des
   return trailRows ? part.sharedCards.filter((c: Card) => designOf(c) === 'awaiting').sort(newestFirst)[0] || null : null
 }
 
+// The framing Design card whose approval controls (or recorded outcome) render above the ledger.
+function designShownCard(part: WsPart, awaiting: Card | null, designOf: (c: Card) => DesignState): Card | null {
+  return awaiting || part.sharedCards.filter((c: Card) => designOf(c) !== null).sort(newestFirst)[0] || null
+}
+
 /** Everything the open workstream body renders from. */
 interface WorkstreamBodyArgs {
   ctx: PluginContext
@@ -165,12 +172,17 @@ interface WorkstreamBodyArgs {
   stale: ReactNode
 }
 
-// The shared framing strip shows whenever the workstream has framing cards or is an investigation.
-function framingStrip(a: WorkstreamBodyArgs, arenas: WsArenas, renderCard: RenderCard, designAwaiting: Card | null, fo: { open: boolean; toggle: () => void }) {
-  const { ctx, ws, part, mode } = a
-  return part.sharedCards.length || mode.mode === 'investigate'
-    ? <InitiativeFramingStrip key="frame" ws={ws} part={part} mode={mode} ctx={ctx} open={fo.open} onToggle={fo.toggle} cards={sortCards(part.sharedCards, ws.wsCards).map((c: Card) => renderCard(c, 0))} arena={sharedArenaOf(arenas, part)} designCard={designAwaiting} designState="awaiting" onReport={a.onReport} />
+// The shared framing ledger shows whenever the workstream has framing cards or is an investigation;
+// other shared cards (e.g. loose triage) keep their plain card rows outside its fold.
+function framingStrip(a: WorkstreamBodyArgs, arenas: WsArenas, ledger: LedgerUi, renderCard: RenderCard, designAwaiting: Card | null, fo: { open: boolean; toggle: () => void }) {
+  const { ws, part, mode } = a
+  const arena = sharedArenaOf(arenas, part)
+  const { framing, other } = splitSharedCards(part.sharedCards, arena)
+  const designCard = designShownCard(part, designAwaiting, a.designOf)
+  const strip = framing.length || mode.mode === 'investigate'
+    ? <InitiativeFramingStrip key="frame" ws={ws} part={part} mode={mode} open={fo.open} onToggle={fo.toggle} arena={arena} designCard={designCard} designState={designCard ? a.designOf(designCard) || 'awaiting' : 'awaiting'} wsCards={ws.wsCards} ui={ledger} />
     : null
+  return [strip, ...sortCards(other, ws.wsCards).map((c: Card) => renderCard(c, 0))]
 }
 
 function workstreamBody(a: WorkstreamBodyArgs) {
@@ -198,10 +210,11 @@ function workstreamBody(a: WorkstreamBodyArgs) {
     return <DeliveryUnit key={`unit:${u.key}`} wsKey={key} unit={u} ui={unitUi} open={uo.open} onToggle={uo.toggle} histOpen={ho.open} onHist={ho.toggle} renderCard={renderCard} panel={panelOfUnit(panels, u)} activePanels={unitActivePanels(panels, u)} arena={arenaOfCards(arenas, ids)} stage={ui.stageOpen[sk]} onStage={onStage} />
   })
   const fo = disc(`frame:${key}`, part.framing.defaultOpen)
+  const ledger: LedgerUi = { ctx, cardOpen: ui.cardOpen, toggleCard, trail: shownTrail, mode, onReport: a.onReport, cardAnchorMs: ui.cardAnchorMs }
   return <div key="body" className="fc-sb-ws-body" id={a.bodyId}>
     {[
       a.stale,
-      framingStrip(a, arenas, renderCard, designAwaiting, fo),
+      ...framingStrip(a, arenas, ledger, renderCard, designAwaiting, fo),
       ...units,
       filtering ? null : <TrailStrip key="trail" workstream={ws.workstream || ''} trail={shownTrail} lazy={lazy} open={!!ui.trailOpen[key]} onToggle={() => ui.setTrailOpen({ ...ui.trailOpen, [key]: !ui.trailOpen[key] })} />
     ]}
@@ -291,13 +304,14 @@ function WorkstreamSection({ ctx, ws: wsIn, ui, archive, stale }: { ctx: PluginC
   const mode = workstreamMode(ws.workstream, ui.workstreams, ws.wsCards, wsTrail)
   const onReport = reportOpener(mode, ws.workstream, () => setModal({ kind: 'report' }))
   const displayName = workstreamDisplayName(ui.workstreams, ws.workstream)
+  const fallbackName = displayName ? null : workstreamFallbackTopic(ws.workstream, ws.name, ws.wsCards, computeWorkstreamArenas(ws.workstream, ws.wsCards, ui.arenas))
   const subtitle = collapsedWorkstreamAttentionSubtitle({ open, state: ws.state, wsCards: ws.wsCards, meta: workstreamMeta(ui.workstreams, ws.workstream), units: part.units, panels })
   const meta = workstreamMeta(ui.workstreams, ws.workstream)
   const humanBadge = initiativeBadge(wsBadge(ws, canPublish, awaitsDesign, meta, trailRows || wsTrail))
   const view = collapsedWorkstreamHeader({ wsState: ws.state, wsCards: ws.wsCards, part, mode, meta, humanBadge })
-  const head = InitiativeHeader({ ws, open, bodyId, view, mode, archive: archive.trigger, displayName, subtitle, onToggle: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }) })
+  const head = InitiativeHeader({ ws, open, bodyId, view, mode, archive: archive.trigger, displayName, fallbackName, subtitle, onToggle: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }) })
   if (archive.confirm) head.push(archive.confirm)
-  const sectionProps = wsSectionProps(ws, mode, humanTurn, open, displayName || ws.name.slug)
+  const sectionProps = wsSectionProps(ws, mode, humanTurn, open, displayName || fallbackName || ws.name.slug)
   const modalEl = wsModalEl(ctx, ws, modal, () => setModal(null))
   if (!open) return <section {...sectionProps}>{[...head, modalEl]}</section>
   return <section {...sectionProps}>
@@ -336,7 +350,7 @@ function detailGroup(detail: CardsPayload, workstream: string, repo: unknown, ui
   const byWorkstream = new Map([[workstream, wsCards]])
   const states = workstreamStates(byWorkstream, detail.workstreams, ui.trail)
   const visible = sidebarCards(wsCards, byWorkstream, ui.status, states.held, detail.workstreams ?? undefined, readyTrail(ui.trail))
-  const repos = [repo, ...wsCards.filter((c: Card) => c.pr?.repo).map((c: Card) => c.pr!.repo)]
+  const repos = workstreamRepoCandidates(workstream, [repo, workstreamMeta(detail.workstreams, workstream)?.repo], detail.arenas, wsCards)
   return { workstream, wsCards, visible, state: states.byWorkstream.get(workstream) ?? 'active', name: wsName(workstream, repos) }
 }
 

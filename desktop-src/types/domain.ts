@@ -141,12 +141,17 @@ export interface WorkstreamMeta {
   max_fix_rounds?: number | null
   /** Unbounded public governing rows (panel, design, merged PR) on `GET /cards`; null when `trail.db` is unreadable, absent on older backends. */
   governing_trail?: TrailDecision[] | null
+  /** The workstream's `owner/repo` (barrier-scrubbed), resolved even before a PR exists; older backends omit it. */
+  repo?: string | null
 }
 
 /** Arena summary row (`list_arena_summaries`). */
 export interface ArenaSummary {
   arena_id?: string | null
   workstream?: string | null
+  repo?: string | null
+  title?: string | null
+  target?: string | null
   status?: string | null
   winner?: string | null
   candidates?: JsonValue[] | null

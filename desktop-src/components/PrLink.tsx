@@ -39,8 +39,9 @@ export interface ModeBadge {
 export function ModePill({ mode, quiet }: { mode: ModeBadge | null | undefined; quiet?: boolean }) {
   const m = mode?.mode
   if (!m || !BADGED_MODES.has(m)) return null
+  const glyph = MODE_GLYPH[m]
   return <span className={quiet ? 'fc-sb-mode fc-sb-mode--quiet' : 'fc-sb-mode'} data-mode={m} title={MODE_TITLE[m]}>
-    <Icon key="i" name={MODE_GLYPH[m]} size={10} />
+    {glyph ? <Icon key="i" name={glyph} size={10} /> : null}
     {m}
   </span>
 }

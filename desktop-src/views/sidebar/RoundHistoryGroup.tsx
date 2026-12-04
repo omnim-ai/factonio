@@ -3,7 +3,7 @@ import { CardDuration } from '../../components/CardTimer'
 import { Icon, SbIcon } from '../../components/Icons'
 import { barrierStr, domToken, stripTag } from '../../pure/barrier'
 import { HIST_KIND, HIST_NAME } from '../../pure/constants'
-import { cardPrimaryBaseSeconds, isCardRunning } from '../../pure/cardTimers'
+import { isCardRunning, startedDurationSeconds } from '../../pure/cardTimers'
 import { normalizeWirePhase, plural, verdictTone } from '../../pure/formatters'
 import { verdictLabel } from '../../pure/sidebar'
 import { isSupersededVerdict } from '../../pure/workstreams'
@@ -44,7 +44,7 @@ function HistRow({ card: c, unitCards, onOpen, anchorMs }: { card: Card; unitCar
       <span key="k" className="fc-sb-k">{HIST_KIND[normalizeWirePhase(c.phase)] || 'CARD'}</span>
       {verdict ? <span key="v" className="fc-sb-tag" data-tone={tone === 'warn' ? 'warn' : tone || undefined} data-verdict={verdict}>{verdictLabel(verdict)}</span> : null}
       <span key="t" className="t">{title}</span>
-      <CardDuration key="d" baseSeconds={cardPrimaryBaseSeconds(c)} running={isCardRunning(c)} anchorMs={anchorMs} className="fc-sb-dur" fallback="—" />
+      <CardDuration key="d" baseSeconds={startedDurationSeconds(c.status, c.active_duration_seconds, c.elapsed_seconds)} running={isCardRunning(c)} anchorMs={anchorMs} className="fc-sb-dur" fallback="—" />
     </button>
   </li>
 }

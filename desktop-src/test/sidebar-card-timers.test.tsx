@@ -300,3 +300,28 @@ describe('stacked lab rows tick per lane', () => {
     expect((m.renderCounts.get('CardDuration') ?? 0) - durBefore).toBe(3 * 3)
   })
 })
+
+describe('unstarted cards never show their wall-clock age', () => {
+  test('a todo framing ledger row reads waiting and a todo card row reads —; tooltips keep Active — · Wall', () => {
+    const { m, tree: t0 } = mount([
+      c({ id: 'udef', phase: 'define', status: 'todo', title: '[define] spec', at: 0, elapsed_seconds: 43 }),
+      c({ id: 'ui', phase: 'implement', status: 'done', title: '[build] x', pr: pr(90), at: 1, active_duration_seconds: 60, elapsed_seconds: 70 }),
+      c({ id: 'ud', phase: 'verify-diff', status: 'todo', title: '[verify:code] acme/api#90', pr: pr(90), parents: ['ui'], at: 2, elapsed_seconds: 43 }),
+    ])
+    expect(rowDur(t0, 'udef')).toEqual(['waiting', 'Active — · Wall 43s'])
+    const tree = expandDisclosures(m, selectStage(m, t0, 'pr:acme/api#90', 'code'))
+    expect(rowDur(tree, 'ud')).toEqual(['—', 'Active — · Wall 43s'])
+    expect(rowDur(tickTo(m, 3), 'udef')).toEqual(['waiting', 'Active — · Wall 43s'])
+  })
+
+  test('an unstarted round-history row reads —', () => {
+    const { m, tree: t0 } = mount([
+      c({ id: 'h1', phase: 'implement', title: '[build] x', pr: pr(91), at: 1, active_duration_seconds: 60 }),
+      c({ id: 'hd', phase: 'verify-diff', verdict: 'reject', title: '[verify:code] acme/api#91', pr: pr(91), parents: ['h1'], at: 2, active_duration_seconds: 50 }),
+      c({ id: 'hb', phase: 'verify-blackbox', status: 'todo', title: '[verify:behavior] acme/api#91', pr: pr(91), parents: ['h1'], at: 2, elapsed_seconds: 43 }),
+      c({ id: 'h2', phase: 'implement', status: 'running', title: '[build] y', pr: pr(91), parents: ['hd'], at: 3, active_duration_seconds: 5, elapsed_seconds: 6 }),
+    ])
+    const tree = expandDisclosures(m, selectStage(m, t0, 'pr:acme/api#91', 'history'))
+    expect([histDur(tree, 'hb'), histDur(tree, 'hd')]).toEqual(['—', '50s'])
+  })
+})

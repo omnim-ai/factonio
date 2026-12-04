@@ -1,5 +1,5 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
-import type { KeyboardEvent, MouseEvent } from 'react'
+import type { KeyboardEvent, MouseEvent, ReactElement } from 'react'
 import { replyInChat } from '../../api/host'
 import type { sidebarTrail } from '../../api/queries'
 import { CardRowDuration } from '../../components/CardTimer'
@@ -103,7 +103,7 @@ function cardVerdictTag(c: Card) {
   return verdict ? <span className="fc-sb-tag" data-tone={tone || undefined} data-verdict={verdict}>{verdictLabel(verdict)}</span> : null
 }
 
-function cardTop(c: Card, f: CardFlags, { open, round, calmRunning, hidePhaseTag, anchorMs }: { open: boolean; round: number; calmRunning: boolean; hidePhaseTag: boolean; anchorMs: number | null }) {
+function cardTop(c: Card, f: CardFlags, { open, round, calmRunning, hidePhaseTag, anchorMs }: { open: boolean; round: number; calmRunning: boolean; hidePhaseTag: boolean; anchorMs: number | null }, toggle: ReactElement | null) {
   const rework = stageOfPhase(c.phase) === 'build' && Number(c.runs) > 1
   const dotStatus = cardDotStatus(c, f)
   return <div className="fc-sb-card-top">
@@ -114,6 +114,7 @@ function cardTop(c: Card, f: CardFlags, { open, round, calmRunning, hidePhaseTag
     {round > 0 ? <span className="fc-sb-tag fc-sb-fixtag" data-tone="warn" title={`Retry ${round}`}>{`Retry ${round}`}</span> : null}
     {rework && !open ? <span className="fc-sb-tag" data-tone="warn" title="Retried after a crash, timeout or rejection">{`${c.runs} runs`}</span> : null}
     <CardRowDuration card={c} anchorMs={anchorMs} />
+    {toggle}
   </div>
 }
 
@@ -139,49 +140,65 @@ function cardPublishNote(publish: RowPublish | null, onPublish: CardRowProps['on
 
 function cardPrLink(ctx: PluginContext, c: Card) {
   const pr = c.pr && !mentionsHoldout(c.pr) && !mentionsHoldout(c.change) ? c.pr : null
-  const repoName = pr?.repo ? String(pr.repo).split('/').pop() : ''
-  const label = pr ? `${repoName}#${pr.number ?? ''}` : null
-  return <PrLink ctx={ctx} pr={{ url: pr ? cardChangeUrl(c) : null }} className="fc-sb-pr" title={pr ? `Open ${pr.repo}#${pr.number}` : ''} plain={label}>
+  if (!pr) return null
+  const repoName = pr.repo ? String(pr.repo).split('/').pop() : ''
+  const label = `${repoName}#${pr.number ?? ''}`
+  return <PrLink ctx={ctx} pr={{ url: cardChangeUrl(c) }} className="fc-sb-pr" title={`Open ${pr.repo}#${pr.number}`} plain={label}>
     {label}
     <Icon key="ext" name="ext" size={10} />
   </PrLink>
 }
 
-function cardFoot(p: CardRowProps, ask: boolean, title: string, drawerId: string) {
-  const { ctx, card: c, open, onToggle, publish, onPublish } = p
-  return <div className="fc-sb-card-foot">
-    {cardPublishButton(c, publish, onPublish)}
-    {cardPublishNote(publish, onPublish)}
-    {p.hidePrLink ? null : cardPrLink(ctx, c)}
-    {ask
-        ? <button key="reply" type="button" className="fc-sb-btn fc-sb-btn--warn" data-action="reply-in-chat" title="Prefill a reply in the chat composer (you review and send it)" onClick={(e: MouseEvent) => {
-              e?.stopPropagation?.()
-              return replyInChat(ctx, c)
-            }}>
-          <Icon key="i" name="reply" size={11} />
-          {'Reply in chat'}
-        </button>
-        : null}
-    <button type="button" className="fc-sb-iconbtn" data-action="toggle-card" aria-expanded={open ? 'true' : 'false'} aria-controls={drawerId} aria-label={`${open ? 'Hide' : 'Show'} details for ${title}`} onClick={(e: MouseEvent) => {
-          e?.stopPropagation?.()
-          onToggle()
-        }}>
-      <Icon name="chev" className="fc-sb-chev" />
-    </button>
-  </div>
+/** `Reply in chat` for a needs_input card: prefills (never sends) a reply in the chat composer. */
+export function replyButton(ctx: PluginContext, c: Card) {
+  return <button key="reply" type="button" className="fc-sb-btn fc-sb-btn--warn" data-action="reply-in-chat" title="Prefill a reply in the chat composer (you review and send it)" onClick={(e: MouseEvent) => {
+        e?.stopPropagation?.()
+        return replyInChat(ctx, c)
+      }}>
+    <Icon key="i" name="reply" size={11} />
+    {'Reply in chat'}
+  </button>
+}
+
+function cardToggle(open: boolean, title: string, drawerId: string, onToggle: () => void) {
+  return <button key="toggle" type="button" className="fc-sb-iconbtn" data-action="toggle-card" aria-expanded={open ? 'true' : 'false'} aria-controls={drawerId} aria-label={`${open ? 'Hide' : 'Show'} details for ${title}`} onClick={(e: MouseEvent) => {
+        e?.stopPropagation?.()
+        onToggle()
+      }}>
+    <Icon name="chev" className="fc-sb-chev" />
+  </button>
+}
+
+// The footer's actions (Publish, PR link, Reply in chat); none renders no footer at all.
+function cardFootActions(p: CardRowProps, ask: boolean) {
+  const { ctx, card: c, publish, onPublish } = p
+  const pr = p.hidePrLink ? null : cardPrLink(ctx, c)
+  return [cardPublishButton(c, publish, onPublish), cardPublishNote(publish, onPublish), pr, ask ? replyButton(ctx, c) : null].filter(Boolean)
+}
+
+// With no Publish, PR link or Reply in chat there is no footer: the chevron ends the top row instead.
+function cardFootParts(p: CardRowProps, ask: boolean, toggle: ReactElement) {
+  const actions = cardFootActions(p, ask)
+  return actions.length
+    ? { foot: <div key="foot" className="fc-sb-card-foot">{[...actions, toggle]}</div>, inlineToggle: null }
+    : { foot: null, inlineToggle: toggle }
 }
 
 // Substantive cards prefer their human-readable name; Verify cards keep the deterministic label.
 const rowTitle = (c: Card, override: string | null) => cardDisplayTitle(c) || override || cardTitle(c)
 
-// A plain-English callout keeps the raw text in its tooltip (and in the drawer's Raw details).
-function cardCallout(co: SummaryCallout, i: number) {
-  return <div key={`co-${i}`} className="fc-sb-callout" data-tone={co.tone} data-kind={co.kind} data-summary={co.headline ? 'true' : undefined} role="note">
+/** A rendered callout: a card's (`SummaryCallout`) or a framing one (with an arena tooltip `title`). */
+type CalloutView = Pick<SummaryCallout, 'kind' | 'headline' | 'detail'> & { tone?: string | undefined; text?: string | null; title?: string | null }
+
+// A plain-English callout keeps the raw text in its tooltip (and in the drawer's Raw details); `acts` follow the body.
+export function cardCallout(co: CalloutView, key: string, acts: ReactElement | null = null) {
+  return <div key={key} className="fc-sb-callout" data-tone={co.tone} data-kind={co.kind} data-summary={co.headline ? 'true' : undefined} role="note">
     <Icon name={co.tone === 'warn' ? 'queued' : 'attention'} />
-    <span className="fc-sb-callout-body" title={co.headline ? co.text || undefined : undefined}>
+    <span className="fc-sb-callout-body" title={co.title || (co.headline ? co.text : null) || undefined}>
       <span className="fc-sb-kind">{calloutKindLabel(co.kind)}</span>
       {co.headline && co.detail ? <SummaryText headline={co.headline} detail={co.detail} /> : co.text}
     </span>
+    {acts}
   </div>
 }
 
@@ -190,6 +207,7 @@ export function CardRow(props: CardRowProps) {
   const f = cardFlags(c, wsCards)
   const drawerId = `fc-sb-card-${domSafe(c.id)}`
   const title = rowTitle(c, titleOverride)
+  const { foot, inlineToggle } = cardFootParts(props, f.ask, cardToggle(open, title, drawerId, onToggle))
   return <article className="fc-sb-card" data-id={c.id} data-open={String(open)} data-attn={cardAttn(c, f.attn, f.rej)} data-human={human ? 'true' : undefined} data-round={round ? String(round) : undefined}
     // Escape inside an open card closes its drawer.
     onKeyDown={(e: KeyboardEvent) => {
@@ -199,19 +217,19 @@ export function CardRow(props: CardRowProps) {
       }
     }}
     // Mouse convenience: click anywhere outside the drawer/footer toggles; the
-    // footer chevron button is the keyboard-accessible toggle.
+    // chevron button is the keyboard-accessible toggle.
     onClick={() => {
       const sel = globalThis.getSelection?.()
       if (sel && String(sel.toString?.() || '')) return
       onToggle()
     }}>
     {[
-      cardTop(c, f, { open, round, calmRunning, hidePhaseTag, anchorMs: cardAnchorMs }),
+      cardTop(c, f, { open, round, calmRunning, hidePhaseTag, anchorMs: cardAnchorMs }, inlineToggle),
       <h4 className="fc-sb-card-title" title={barrierStr(c.title) || title}>{title}</h4>,
-      ...enhanceCardCallouts(c, cardCallouts(c, wsCards), wsCards).map(cardCallout),
+      ...enhanceCardCallouts(c, cardCallouts(c, wsCards), wsCards).map((co, i) => cardCallout(co, `co-${i}`)),
       design ? <DesignApproval key={`design:${c.id}`} ctx={ctx} card={c} state={design} /> : null,
       open ? <CardDrawer key="drawer" ctx={ctx} card={c} id={drawerId} trail={trail} panel={panel} mode={mode} arena={arena} publish={publish} onReport={onReport} cardAnchorMs={cardAnchorMs} /> : null,
-      cardFoot(props, f.ask, title, drawerId)
+      foot
     ]}
   </article>
 }

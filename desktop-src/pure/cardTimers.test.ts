@@ -151,4 +151,11 @@ describe('cardDurationText / cardRowDurationView', () => {
     expect(cardRowDurationView(null, A, A)).toEqual({ text: '—', title: 'Active — · Wall —' })
     expect(cardRowDurationView(undefined, A, A)).toEqual({ text: '—', title: 'Active — · Wall —' })
   })
+  test('an unstarted todo / ready card never shows its wall-clock age as the row duration', () => {
+    for (const status of ['todo', 'ready']) {
+      expect(cardRowDurationView({ status, elapsed_seconds: 43 }, A, A + 5000)).toEqual({ text: '—', title: 'Active — · Wall 43s' })
+      expect(cardRowDurationView({ status, active_duration_seconds: 7, elapsed_seconds: 43 }, A, A)).toEqual({ text: '7s', title: 'Active 7s · Wall 43s' })
+    }
+    expect(cardRowDurationView({ status: 'blocked', elapsed_seconds: 43 }, A, A)).toEqual({ text: '43s', title: 'Active — · Wall 43s' })
+  })
 })

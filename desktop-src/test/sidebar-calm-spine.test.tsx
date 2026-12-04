@@ -3,7 +3,7 @@
 // breakdown (the blocking check group holds, validated head SHA), and popover card rows keep a chevron.
 import { describe, expect, test } from 'bun:test'
 import type { HostNode, Mounted } from './harness'
-import { byAttr, byCls, env, expandDisclosures, find, findAll, fire, get, hasCls, makeStorage, mountPane, normText, selectStage, textContent, unitByKey } from './harness'
+import { byAttr, byCls, env, expandDisclosures, find, findAll, fire, get, hasCls, keydown, makeStorage, mountPane, must, normText, selectStage, textContent, unitByKey } from './harness'
 import { STYLES } from '../styles/styles'
 
 const T = 'acme-api-spine'
@@ -218,8 +218,10 @@ describe('inline stage details, running sweeps and popover chevrons', () => {
     expect(runOf(unitByKey(tree, 'pr:acme/api#9'), 'build')).toEqual(['true', 1])
     const bare = findAll(tree, byCls('fc-vf-sweep')).filter(h => h.anc[h.anc.length - 1]?.props['className'] !== 'fc-vf-sweep-wrap')
     expect(bare.length).toBe(0)
+    // The framing ledger has no outer sweep: its running row wears the one sweep.
     const frame = get(tree, byCls('fc-sb-frame'))
-    expect([frame.props['data-running'], findAll(frame, byCls('fc-vf-sweep-wrap')).length]).toEqual(['true', 1])
+    const sweeps = findAll(frame, byCls('fc-vf-sweep-wrap')).map(h => h.anc[h.anc.length - 1]?.props['className'])
+    expect([frame.props['data-running'] ?? null, sweeps]).toEqual([null, ['fc-sb-lg-row']])
   })
 
   test('card rows in the Build, Code and Behavior popovers keep a toggling chevron', () => {
@@ -254,12 +256,16 @@ describe('framing strip', () => {
     const m = mountWith(kind, cards)
     const f = find(m.render(), byCls('fc-sb-frame'))
     if (f === null) return null
-    return [f.node.props['data-running'] ?? null, findAll(f.node, byCls('fc-vf-sweep-wrap')).map(h => [h.node.props['aria-hidden'], find(h.node, byCls('fc-vf-sweep')) !== null])]
+    // [the running row's tone, its sweeps]: one breathing dot + one clipped sweep per running ledger row, none on the strip.
+    const sweeps = findAll(f.node, byCls('fc-vf-sweep-wrap'))
+    expect(sweeps.every(h => h.anc[h.anc.length - 1]?.props['data-tone'] === 'run')).toBe(true)
+    expect(f.node.props['data-running']).toBeUndefined()
+    return [findAll(f.node, n => n.props['className'] === 'fc-sb-lg-row' && n.props['data-tone'] === 'run').length ? 'true' : null, sweeps.map(h => [h.node.props['aria-hidden'], find(h.node, byCls('fc-vf-sweep')) !== null])]
   }
   const define = (status = 'done') => c({ id: 'fd', phase: 'define', status, title: '[define] x' })
   const design = (status: string) => c({ id: 'fg', phase: 'design', status, title: '[design] x', at: 1 })
 
-  test('runs for a running Define, a running Design and a pending investigation report', () => {
+  test('runs (on the ledger row) for a running Define, a running Design and a pending investigation report', () => {
     const running = ['true', [['true', true]]]
     expect(frameOf('feature', [define('running')])).toEqual(running)
     expect(frameOf('feature', [define(), design('running')])).toEqual(running)
@@ -408,5 +414,116 @@ describe('collapsed Two-Line Signal Header', () => {
     expect(rule('.fc-sb-ws-breakdown')).toContain('white-space: nowrap;')
     expect(rule('.fc-sb-ws-phase-note')).toContain('flex: 1 1 auto; min-width: 0;')
     expect(rule('.fc-sb-mode')).toContain('flex: none;')
+  })
+})
+
+
+// --- Option A Inline Ledger (framing) and footer-less card rows ----------------------------------
+
+describe('framing Inline Ledger', () => {
+  const ledgerRows = (tree: unknown) => findAll(tree, byCls('fc-sb-lg-item')).map(h => [h.node.props['data-id'], normText(get(h.node, byCls('fc-sb-lg-name'))), normText(get(h.node, byCls('fc-sb-dur')))])
+  const item = (tree: unknown, id: string) => get(tree, n => n.props['className'] === 'fc-sb-lg-item' && n.props['data-id'] === id, `ledger row ${id}`)
+  const rowBtn = (tree: unknown, id: string) => get(item(tree, id), byAttr('data-action', 'toggle-card'))
+
+  test('Non-Arena framing is flat 1-line rows (Define, then Design) with no toggle or nested card rows', () => {
+    const m = mountWith('feature', [
+      c({ id: 'fd', phase: 'define', title: '[define] x', active_duration_seconds: 252, elapsed_seconds: 260 }),
+      c({ id: 'fg', phase: 'design', status: 'running', title: '[design] x', at: 1, model: 'anthropic/claude-opus-4-6', active_duration_seconds: 154, elapsed_seconds: 161 }),
+    ])
+    const tree = m.render()
+    expect(find(tree, byAttr('data-action', 'toggle-frame'))).toBeNull()
+    expect(find(get(tree, byCls('fc-sb-frame')), byCls('fc-sb-card'))).toBeNull()
+    expect(ledgerRows(tree)).toEqual([['fd', 'Define', '4m 12s'], ['fg', 'Design', '2m 34s']])
+    expect(normText(get(item(tree, 'fg'), byCls('fc-sb-lg-model')))).toBe('claude-opus-4-6')
+    expect(rowBtn(tree, 'fg').props['title']).toBe('Design · anthropic/claude-opus-4-6: running')
+  })
+
+  test('clicking a row toggles its Card Drawer underneath; Escape closes it', () => {
+    const m = mountWith('feature', [c({ id: 'fd', phase: 'define', status: 'running', title: '[define] x' })])
+    let tree = m.render()
+    expect([rowBtn(tree, 'fd').props['aria-expanded'], find(item(tree, 'fd'), byCls('fc-sb-drawer'))]).toEqual(['false', null])
+    fire(find(item(tree, 'fd'), byAttr('data-action', 'toggle-card')))
+    tree = m.render()
+    const drawer = get(item(tree, 'fd'), byCls('fc-sb-drawer'))
+    expect([rowBtn(tree, 'fd').props['aria-expanded'], rowBtn(tree, 'fd').props['aria-controls'], drawer.props['id']]).toEqual(['true', 'fc-sb-card-fd', 'fc-sb-card-fd'])
+    expect(findAll(drawer, n => n.type === 'dd').map(h => h.node.props['data-field'])).toEqual(expect.arrayContaining(['model', 'active', 'wall', 'card-id']))
+    const ev = keydown(item(tree, 'fd'), 'Escape')
+    tree = m.render()
+    expect([ev.stopped, rowBtn(tree, 'fd').props['aria-expanded'], find(item(tree, 'fd'), byCls('fc-sb-drawer'))]).toEqual([true, 'false', null])
+  })
+
+  test('needs_input renders one inline callout with Reply in chat above the ledger', () => {
+    const m = mountWith('feature', [c({ id: 'fq', phase: 'define', status: 'blocked', block_kind: 'needs_input', block_reason: 'Keep dead-letter rows 7d or 30d?', title: '[define] q' })])
+    const frame = get(m.render(), byCls('fc-sb-frame'))
+    const co = findAll(frame, hasCls('fc-sb-callout'))
+    expect(co.length).toBe(1)
+    expect(normText(get(must(co[0]).node, byAttr('data-action', 'reply-in-chat')))).toBe('Reply in chat')
+    expect(get(item(frame, 'fq'), byAttr('data-action', 'toggle-card')).props['data-tone']).toBe('warn')
+  })
+
+  test('done framing folds above its Delivery Units into a 1-line Define · Design toggle', () => {
+    const m = mountWith('feature', [
+      c({ id: 'fd', phase: 'define', title: '[define] x' }),
+      c({ id: 'fg', phase: 'design', title: '[design] x', at: 1 }),
+      c({ id: 'fi', phase: 'implement', title: '[implement] x', pr: pr(5), parents: ['fd'], at: 2 }),
+    ])
+    let tree = m.render()
+    const fold = get(tree, byAttr('data-action', 'toggle-frame'))
+    expect([fold.props['aria-expanded'], findAll(fold, byCls('fc-sb-step')).map(h => [normText(h.node), h.node.props['data-tone']]), find(tree, byCls('fc-sb-lg-item'))]).toEqual(['false', [['Define', 'ok'], ['Design', 'ok']], null])
+    fire(find(tree, byAttr('data-action', 'toggle-frame')))
+    tree = m.render()
+    expect([get(tree, byAttr('data-action', 'toggle-frame')).props['aria-expanded'], ledgerRows(tree).map(r => r[1])]).toEqual(['true', ['Define', 'Design']])
+  })
+
+  test('a fold without Define/Design steps names its framing cards, never an icon-only toggle', () => {
+    const m = mountWith('feature', [
+      c({ id: 'fa', phase: 'other', title: 'a', arena_id: 'ar_1', arena_role: 'candidate' }),
+      c({ id: 'fx', phase: 'other', title: 'Loose x' }),
+      c({ id: 'fi', phase: 'implement', title: '[implement] x', pr: pr(5), at: 2 }),
+    ])
+    const tree = m.render()
+    expect(normText(get(tree, byAttr('data-action', 'toggle-frame')))).toBe('1 shared card')
+    // The non-framing shared card stays a plain card row outside the folded ledger.
+    expect(findAll(tree, byCls('fc-sb-card')).map(h => h.node.props['data-id'])).toContain('fx')
+  })
+
+  test('the ledger status pill has its own class, leaving the scope-filter .fc-sb-pill rule unique', () => {
+    expect([STYLES.match(/\.fc-sb-pill \{/g)?.length, STYLES.includes('.fc-sb-lpill[data-tone="bad"]')]).toEqual([1, true])
+  })
+
+  test('framing styles: per-row clipped 1.5px sweep, narrow-rail model hiding and no outer frame sweep', () => {
+    expect(STYLES).toContain('.fc-sb-lg-row .fc-vf-sweep { height: 1.5px; }')
+    expect(STYLES).toMatch(/@container fc-sb \(max-width: 275px\) \{\s*\.fc-sb-lg-model \{ display: none; \}/)
+    expect(STYLES).not.toContain('.fc-sb-frame[data-running')
+    expect(STYLES).toContain('.fc-sb-lg-item[data-role="judge"] { border-top: 1px dashed')
+  })
+})
+
+describe('card rows without footer actions', () => {
+  const topTail = (art: HostNode) => {
+    const kids = get(art, byCls('fc-sb-card-top')).props['children']
+    const list = (Array.isArray(kids) ? kids : [kids]).flat(2).filter(Boolean) as HostNode[]
+    return list.at(-1)?.props['data-action'] ?? null
+  }
+
+  test('a row with no Publish, PR link or Reply in chat has no footer: its keyboard chevron ends the top row', () => {
+    const m = mountWith('feature', [c({ id: 'ci', phase: 'implement', title: '[implement] x', pr: pr(7) }), c({ id: 'cd', phase: 'verify-diff', status: 'running', title: '[verify:diff] r', pr: pr(7), parents: ['ci'], at: 1 })])
+    const tree = selectStage(m, expandDisclosures(m, m.render()), 'pr:acme/api#7', 'code')
+    const rows = findAll(get(unitByKey(tree, 'pr:acme/api#7'), byCls('fc-sb-detail')), n => n.type === 'article')
+    expect(rows.length).toBeGreaterThan(0)
+    for (const r of rows) {
+      expect(find(r.node, byCls('fc-sb-card-foot'))).toBeNull()
+      expect(topTail(r.node)).toBe('toggle-card')
+      expect(String(get(r.node, byAttr('data-action', 'toggle-card')).props['aria-label'])).toStartWith('Show details for ')
+    }
+  })
+
+  test('a row with a PR link keeps its footer, chevron last', () => {
+    const m = mountWith('feature', [c({ id: 'pi', phase: 'implement', title: '[implement] x', pr: pr(8), change: { forge: 'github', change_id: 8, url: pr(8).url } }), c({ id: 'pd', phase: 'verify-diff', verdict: 'reject', title: '[verify:diff] r', pr: pr(8), parents: ['pi'], at: 1 }), c({ id: 'pi2', phase: 'implement', status: 'running', title: '[implement] y', pr: pr(8), parents: ['pd'], at: 2 })])
+    const tree = expandDisclosures(m, selectStage(m, m.render(), 'pr:acme/api#8', 'history'), { cards: true })
+    const art = get(tree, n => n.type === 'article' && n.props['data-id'] === 'pi')
+    const foot = get(art, byCls('fc-sb-card-foot'))
+    const kids = (foot.props['children'] as HostNode[]).filter(Boolean)
+    expect([kids.some(k => k.props['data-action'] === 'open-change'), kids.at(-1)?.props['data-action'], topTail(art)]).toEqual([true, 'toggle-card', null])
   })
 })

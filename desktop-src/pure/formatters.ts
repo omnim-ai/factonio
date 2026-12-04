@@ -199,13 +199,21 @@ export function groupBy<T, K>(list: Iterable<T>, key: (x: T) => K): Map<K, T[]> 
 }
 
 // "tozes-factonio-improve-factonio-sidebar" + repo "tozes/factonio" -> { repo: "factonio", slug: "improve-factonio-sidebar" }
+/** `validators.make_workstream`'s slug base: lowercase, runs of other than `[a-z0-9-]` as `-`, no edge `-`. */
+export const kebabSlug = (s: string) => s.toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '')
+
+// Strips the `<owner>-<repo>-` prefix `make_workstream` derives from any of `repos` (matched case-insensitively).
 export function wsName(workstream: string | null | undefined, repos: Iterable<unknown>): { repo: string | null; slug: string } {
   if (!workstream) return { repo: null, slug: 'Ungrouped' }
+  const low = workstream.toLowerCase()
   for (const r of repos) {
     const [owner, name] = String(r).split('/')
     if (!owner || !name) continue
-    const p = `${owner}-${name}-`
-    if (workstream.startsWith(p) && workstream.length > p.length) return { repo: name, slug: workstream.slice(p.length) }
+    const o = kebabSlug(owner)
+    const n = kebabSlug(name)
+    if (!o || !n) continue
+    const p = `${o}-${n}-`
+    if (low.startsWith(p) && workstream.length > p.length) return { repo: name, slug: workstream.slice(p.length) }
   }
   return { repo: null, slug: workstream }
 }

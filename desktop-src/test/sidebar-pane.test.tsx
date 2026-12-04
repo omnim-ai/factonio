@@ -1037,10 +1037,10 @@ describe('control-plane strips in the pane', () => {
     expect(find(section(tree, PUBT), byAttr('data-action', 'toggle-history'))).toBeNull()
   })
 
-  test('Re-evaluate reads identically on the arena and the verification panel strips', () => {
+  test('the arena ledger header always reads Re-check; the verification panel strip keeps Re-evaluate', () => {
     const m = mountControlPlane()
     let tree = expandDisclosures(m, m.render(), { cards: true })
-    const arenaStrip = () => get(section(tree, DEST), hasClass('fc-sb-arena'))
+    const arenaLedger = () => get(section(tree, DEST), hasClass('fc-sb-arena-ledger'))
     const panelStrip = () => get(section(tree, PUBT), n => hasClass('fc-sb-panel')(n) && !hasClass('fc-sb-arena')(n))
     const openStrip = (strip: () => HostNode) => {
       if (prop(strip(), 'data-open') === 'true') return
@@ -1048,9 +1048,8 @@ describe('control-plane strips in the pane', () => {
       tree = m.render()
     }
     const reeval = (strip: HostNode) => get(strip, byAttr('data-action', 're-evaluate'))
-    expect(prop(arenaStrip(), 'data-compact')).toBe('false')
-    openStrip(arenaStrip)
-    expect(normText(reeval(arenaStrip()))).toBe('Re-evaluate Re-check')
+    const re = reeval(get(arenaLedger(), hasClass('fc-sb-ledger-head')))
+    expect({ label: prop(re, 'aria-label'), text: normText(re) }).toEqual({ label: 'Re-check arena', text: 'Re-check' })
     tree = revealCard(m, tree, 't_pvd')
     expect(prop(panelStrip(), 'data-compact')).toBe('true')
     openStrip(panelStrip)
@@ -1141,5 +1140,16 @@ describe('forge-neutral Change chips', () => {
     expect(chip('t_lo')).toEqual(['span', null, 'none', 'tool#3'])
     expect(chip('t_nf')).toEqual(['span', null, 'none', 'app#4'])
     expect(findAll(tree, n => typeof n.props['href'] === 'string').map(h => prop(h.node, 'href'))).toEqual([MR])
+  })
+
+  test('a loose non-framing shared card keeps its title and Change link through every disclosure, never a ledger row', () => {
+    const m = mountCards(cardsOk([CHANGES[0]!]))
+    let tree = m.render()
+    for (const action of ['toggle-ws', 'toggle-frame', 'toggle-card']) {
+      for (const hit of findAll(tree, byAttr('data-action', action))) if (prop(hit.node, 'aria-expanded') !== 'true') fire(hit)
+      tree = m.render()
+    }
+    expect(findAll(tree, byAttr('data-action', 'open-change')).map(h => prop(h.node, 'href'))).toEqual([MR])
+    expect([normText(tree).includes('Loose t_gl'), findAll(tree, hasClass('fc-sb-lg-item')).length, findAll(tree, hasClass('fc-sb-card')).length]).toEqual([true, 0, 1])
   })
 })

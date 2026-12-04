@@ -65,7 +65,7 @@ export function ArenaJudgeChip({ judge }: { judge: ArenaJudgeInfo | null | undef
   </span>
 }
 
-function arenaEvaluateBody(a: ArenaView) {
+function arenaEvaluateBody(a: Pick<ArenaView, 'arena_id' | 'workstream'>) {
   const body: ArenaEvaluateBody = { arena_id: a.arena_id }
   if (typeof a.workstream === 'string' && WORKSTREAM_SLUG_RE.test(a.workstream)) body.workstream = a.workstream
   return body
@@ -78,7 +78,7 @@ function arenaJudgeLabel(judge: ArenaJudgeInfo | null | undefined) {
 }
 
 // Screen-reader label for the whole strip.
-function arenaStripLabel(a: ArenaView) {
+export function arenaStripLabel(a: ArenaView) {
   const st = arenaStatusInfo(a)
   const cnt = arenaCounts(a)
   const judgeLabel = arenaJudgeLabel(a.judge)
@@ -107,7 +107,8 @@ function arenaCalloutRow(a: ArenaView) {
     : null
 }
 
-export function ArenaStrip({ ctx, arena: a }: { ctx: PluginContext; arena: ArenaView }) {
+/** The single-flight `POST /arenas/evaluate` of one arena; `canEval` only for a well-formed `ar_*` id. */
+export function useArenaRecheck(ctx: PluginContext, a: Pick<ArenaView, 'arena_id' | 'workstream'>) {
   const queryClient = useQueryClient()
   const [action, run] = useAction()
   const canEval = !!ctx && /^ar_[0-9a-f]+$/i.test(String(a.arena_id || ''))
@@ -117,6 +118,11 @@ export function ArenaStrip({ ctx, arena: a }: { ctx: PluginContext; arena: Arena
     invalidateKeys(queryClient, [['factonio', 'cards']])
     return res
   })
+  return { action, reeval, canEval }
+}
+
+export function ArenaStrip({ ctx, arena: a }: { ctx: PluginContext; arena: ArenaView }) {
+  const { action, reeval, canEval } = useArenaRecheck(ctx, a)
   const st = arenaStatusInfo(a)
   const judge = a.judge
   const label = arenaStripLabel(a)

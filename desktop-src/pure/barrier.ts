@@ -132,7 +132,7 @@ export const FULL_SHA_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/
 
 export const HEX_SHA = /^[0-9a-f]{7,40}$/i
 
-export const stripTag = (t: unknown) => String(t || '').replace(/^\s*\[[^\]]+\]\s*/, '')
+export const stripTag = (t: unknown) => String(t || '').replace(/^(?:\s*\[[^\]]+\])+\s*/, '')
 
 // An external link the Desktop may render or open: literally `https://` + non-whitespace, parsing as an `https:`
 // URL with a host, no userinfo and no holdout reference (raw or canonical); returned as the parser's normalized href (else null).
