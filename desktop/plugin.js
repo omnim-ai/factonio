@@ -1620,7 +1620,7 @@ button.fc-sb-lg-row:hover { background: var(--ui-row-hover-background); }
 .fc-vf-ck[data-slow="true"] { background: color-mix(in srgb, var(--fc-sb-warn) 8%, transparent); }
 .fc-vf-ck[data-slow="true"] .fc-sb-i, .fc-vf-ck[data-slow="true"] .fc-vf-ck-dur { color: var(--fc-sb-warn-text); font-weight: 600; }
 .fc-vf-ck[data-slow="true"] .t { color: var(--ui-text-primary); }
-.fc-vf-ck[data-slow="true"] .fc-mtx { color: var(--fc-sb-warn); }
+.fc-vf-ck[data-slow="true"] .fc-mtx, .fc-vf-checks[data-slow="true"] .fc-vf-ck[data-state="running"] .fc-mtx, .fc-vf-checks[data-slow="true"] .fc-vf-ck[data-state="pending"] .fc-mtx { color: var(--fc-sb-warn); }
 .fc-sb .fc-vf-checks[data-slow="true"] { --fc-tone: var(--fc-sb-warn); }
 .fc-sb .fc-vf-checks[data-slow="true"] .fc-vf-ck-pill { --fc-tone: var(--fc-sb-run); }
 .fc-vf-checks[data-slow="true"] .fc-vf-meta { color: var(--fc-sb-warn-text); font-weight: 600; }

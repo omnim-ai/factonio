@@ -342,6 +342,21 @@ describe('Mechanical Verification styles', () => {
     expect(CSS.indexOf('.fc-vf-ck[data-slow="true"] .fc-mtx')).toBeGreaterThan(CSS.indexOf('.fc-vf-ck[data-state="running"] .fc-mtx'))
   })
 
+  test('a slow stage turns its running and pending cell Raster Scans amber even when the cell itself is not slow', () => {
+    // Class + attribute count: the stage-slow selectors must outrank the blue running / pending cell pins.
+    const weight = (sel: string) => (sel.match(/[.[]/g) ?? []).length
+    for (const state of ['running', 'pending']) {
+      const slowSel = `.fc-vf-checks[data-slow="true"] .fc-vf-ck[data-state="${state}"] .fc-mtx`
+      const runSel = `.fc-vf-ck[data-state="${state}"] .fc-mtx`
+      expect(rule(slowSel)).toContain('color: var(--fc-sb-warn)')
+      expect(rule(slowSel)).not.toContain('--fc-sb-run')
+      expect(weight(slowSel)).toBeGreaterThan(weight(runSel))
+    }
+    // Queued and finished cells keep their static icons: no stage-slow rule retones them.
+    expect(CSS).not.toContain('.fc-vf-checks[data-slow="true"] .fc-vf-ck[data-state="queued"]')
+    expect(CSS).not.toMatch(/\.fc-vf-checks\[data-slow="true"\] \.fc-vf-ck \.fc-sb-i/)
+  })
+
   test('the hook list is compact, scrollable and ellipsizes long names', () => {
     const hooks = rule('.fc-vf-hooks')
     for (const decl of ['max-height: 180px', 'overflow-y: auto', 'list-style: none']) expect(hooks).toContain(decl)
