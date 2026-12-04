@@ -1,4 +1,4 @@
-import type { MouseEvent } from 'react'
+import type { MouseEvent, ReactNode } from 'react'
 import type { SidebarTrail } from '../../api/queries'
 import { host } from '../../api/runtime'
 import { ariaBool } from '../../components/DiagStrip'
@@ -103,6 +103,12 @@ function trailBadFlag(bad: readonly TrailDecision[]) {
     : null
 }
 
+function openTrailButton(workstream: string | null | undefined) {
+  return <button type="button" data-action="open-trail" onClick={() => host.navigate(`${ROUTE_PATH}?workstream=${encodeURIComponent(workstream || '')}`)}>
+    {'Open in Decision Trail ›'}
+  </button>
+}
+
 function trailStripList(ds: readonly TrailDecision[], workstream: string | null | undefined, listId: string) {
   const cap = 5
   return <ul key="list" className="fc-sb-trail-list" id={listId} aria-label="Decisions for this workstream, newest first">
@@ -110,20 +116,64 @@ function trailStripList(ds: readonly TrailDecision[], workstream: string | null 
         ...ds.slice(0, cap).map(d => <TrailItem key={d.id} d={d} />),
         <li key="more" className="fc-sb-trail-more">
           <span>{ds.length > cap ? `+${ds.length - cap} older` : 'Full ledger'}</span>
-          <button type="button" data-action="open-trail" onClick={() => host.navigate(`${ROUTE_PATH}?workstream=${encodeURIComponent(workstream || '')}`)}>
-            {'Open in Decision Trail ›'}
-          </button>
+          {openTrailButton(workstream)}
         </li>
       ]}
   </ul>
 }
 
-export function TrailStrip({ workstream, trail, open, onToggle }: { workstream: string | null | undefined; trail: SidebarTrail | null | undefined; open: boolean; onToggle: () => void }) {
+const trailListId = (workstream: string | null | undefined) => `fc-sb-trail-${domSafe(workstream || '__ungrouped')}`
+
+// A Retry row for the lazy strip: a failed first load, or a failed refresh over cached rows.
+function trailRetryRow(key: string, text: string, retry: () => unknown, id?: string) {
+  return <div key={key} className="fc-sb-trail-more" id={id} role="status" data-role={key}>
+    <span className="fc-sb-tone-attention"><Icon name="attention" /></span>
+    <span style={{ flex: 1, minWidth: 0 }}>{text}</span>
+    <button type="button" data-action="retry-trail" title="Retry loading decisions" onClick={() => { retry() }}>{'Retry'}</button>
+  </div>
+}
+
+// The lazy strip's open body before rows are listed: loading, error with Retry, or empty.
+function lazyTrailBody(trail: SidebarTrail, workstream: string | null | undefined, listId: string) {
+  if (trail.status === 'loading') return <p key="body" className="fc-sb-trail-none" id={listId} role="status" aria-busy="true">{'Loading decisions…'}</p>
+  if (trail.status === 'error') return trailRetryRow('trail-error', 'Decisions unavailable', trail.retry, listId)
+  return <div key="body" className="fc-sb-trail-more" id={listId}>
+    <span>{'No decisions recorded'}</span>
+    {openTrailButton(workstream)}
+  </div>
+}
+
+// An open lazy strip whose background refresh failed keeps its cached rows beneath this notice.
+const staleTrailNotice = (trail: SidebarTrail, open: boolean) => (open && trail.status === 'ready' && trail.stale ? trailRetryRow('trail-stale', 'Couldn’t refresh decisions. Showing earlier results.', trail.retry) : null)
+
+// Summary mode: a closed strip is a plain "Decisions" toggle that fetches nothing; opening it loads
+// the workstream's trail and shows loading, error + Retry, empty, or the populated strip.
+function LazyTrailStrip({ workstream, trail, open, onToggle }: { workstream: string | null | undefined; trail: SidebarTrail; open: boolean; onToggle: () => void }) {
+  const ds = trail.status === 'ready' ? trail.byWorkstream.get(workstream || '') || [] : []
+  const notice = staleTrailNotice(trail, open)
+  if (open && ds.length) return populatedTrailStrip(ds, workstream, open, onToggle, notice)
+  const listId = trailListId(workstream)
+  return <div className="fc-sb-trail" data-workstream={workstream || ''}>
+    <button key="toggle" type="button" className="fc-sb-trail-toggle" data-action="toggle-trail" aria-expanded={ariaBool(open)} aria-controls={open ? listId : undefined} onClick={onToggle}>
+      <Icon name="chev" className="fc-sb-chev" />
+      <Icon name="trail" />
+      <span>{'Decisions'}</span>
+    </button>
+    {open ? [notice, lazyTrailBody(trail, workstream, listId)] : null}
+  </div>
+}
+
+export function TrailStrip({ workstream, trail, open, onToggle, lazy = false }: { workstream: string | null | undefined; trail: SidebarTrail | null | undefined; open: boolean; onToggle: () => void; lazy?: boolean }) {
   if (!trail) return null
+  if (lazy) return <LazyTrailStrip workstream={workstream} trail={trail} open={open} onToggle={onToggle} />
   if (trail.status !== 'ready') return trailStripPlaceholder(trail)
   const ds = trail.byWorkstream.get(workstream || '') || []
   if (!ds.length) return null
-  const listId = `fc-sb-trail-${domSafe(workstream || '__ungrouped')}`
+  return populatedTrailStrip(ds, workstream, open, onToggle)
+}
+
+function populatedTrailStrip(ds: readonly TrailDecision[], workstream: string | null | undefined, open: boolean, onToggle: () => void, notice: ReactNode = null) {
+  const listId = trailListId(workstream)
   const bad = ds.filter(d => resultTone(d.result) === 'bad' && !d.is_superseded)
   const phases = trailPhaseSummary(ds)
   return <div className="fc-sb-trail" data-workstream={workstream || ''}>
@@ -134,7 +184,7 @@ export function TrailStrip({ workstream, trail, open, onToggle }: { workstream: 
       <span className="fc-sb-trail-phases">{phases}</span>
       {trailBadFlag(bad)}
     </button>
-    {open ? trailStripList(ds, workstream, listId) : null}
+    {open ? [notice, trailStripList(ds, workstream, listId)] : null}
   </div>
 }
 

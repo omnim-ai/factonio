@@ -121,6 +121,8 @@ export interface WorkstreamMeta {
   max_retries?: number | null
   /** Historical name of `max_retries`, read only when the canonical key is absent. */
   max_fix_rounds?: number | null
+  /** Unbounded public governing rows (panel, design, merged PR) on `GET /cards`; null when `trail.db` is unreadable, absent on older backends. */
+  governing_trail?: TrailDecision[] | null
 }
 
 /** Arena summary row (`list_arena_summaries`). */
@@ -212,7 +214,9 @@ export type Evidence = Dict<JsonValue>
 export interface TrailDecision {
   id: string
   ts?: string | null
+  /** Canonical workstream name (newer backends); `tenant` is its historical name. */
   workstream?: string | null
+  tenant?: string | null
   repo_slug?: string | null
   phase?: string | null
   card_id?: string | null

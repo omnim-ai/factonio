@@ -10687,6 +10687,32 @@ function FactonioSettingsPage({ ctx }) {
   });
 }
 
+// desktop-src/pure/sidebarTrail.ts
+var nameOf = (v) => typeof v === "string" ? v.trim() : "";
+function workstreamTrailRequest(workstream, active, limit = TRAIL_LIMIT) {
+  const ws = nameOf(workstream);
+  const queryKey = ["factonio", "workstream-trail", ws, limit];
+  if (!active || !ws)
+    return { enabled: false, queryKey, path: null };
+  return { enabled: true, queryKey, path: `/trail?workstream=${encodeURIComponent(ws)}&limit=${limit}` };
+}
+function governingTrailFromMeta(meta) {
+  if (!meta || !Object.hasOwn(meta, "governing_trail"))
+    return { present: false, rows: null };
+  const rows = meta.governing_trail;
+  return { present: true, rows: Array.isArray(rows) ? trailDecisions({ decisions: rows }) : null };
+}
+function shouldPollLegacySidebarTrail(reqEnabled, summary, legacyData) {
+  return reqEnabled && summary == null && legacyData != null;
+}
+function workstreamTrailView(rows, isError, workstream) {
+  if (rows == null)
+    return { status: isError ? "error" : "loading", byWorkstream: new Map, byCard: new Map };
+  const byWorkstream = groupBy(rows, (d) => nameOf(d.workstream) || nameOf(d.tenant) || workstream);
+  const byCard = groupBy(rows.filter((d) => nameOf(d.card_id)), (d) => nameOf(d.card_id));
+  return { status: "ready", stale: isError, byWorkstream, byCard };
+}
+
 // desktop-src/pure/sidebar.ts
 var UNIT_STAGES = ["build", "checks", "code", "behavior", "gate", "history"];
 var STAGE_TONE = { done: "ok", merged: "ok", fast: "ok", attention: "bad", needs_input: "warn", ready: "warn", running: "run" };
@@ -11801,6 +11827,14 @@ function trailBadFlag(bad) {
     ]
   }) : null;
 }
+function openTrailButton(workstream) {
+  return /* @__PURE__ */ jsx32("button", {
+    type: "button",
+    "data-action": "open-trail",
+    onClick: () => host.navigate(`${ROUTE_PATH}?workstream=${encodeURIComponent(workstream || "")}`),
+    children: "Open in Decision Trail ›"
+  });
+}
 function trailStripList(ds, workstream, listId) {
   const cap = 5;
   return /* @__PURE__ */ jsx32("ul", {
@@ -11817,26 +11851,118 @@ function trailStripList(ds, workstream, listId) {
           /* @__PURE__ */ jsx32("span", {
             children: ds.length > cap ? `+${ds.length - cap} older` : "Full ledger"
           }),
-          /* @__PURE__ */ jsx32("button", {
-            type: "button",
-            "data-action": "open-trail",
-            onClick: () => host.navigate(`${ROUTE_PATH}?workstream=${encodeURIComponent(workstream || "")}`),
-            children: "Open in Decision Trail ›"
-          })
+          openTrailButton(workstream)
         ]
       }, "more")
     ]
   }, "list");
 }
-function TrailStrip({ workstream, trail, open, onToggle }) {
+var trailListId = (workstream) => `fc-sb-trail-${domSafe(workstream || "__ungrouped")}`;
+function trailRetryRow(key, text, retry, id) {
+  return /* @__PURE__ */ jsxs29("div", {
+    className: "fc-sb-trail-more",
+    id,
+    role: "status",
+    "data-role": key,
+    children: [
+      /* @__PURE__ */ jsx32("span", {
+        className: "fc-sb-tone-attention",
+        children: /* @__PURE__ */ jsx32(Icon, {
+          name: "attention"
+        })
+      }),
+      /* @__PURE__ */ jsx32("span", {
+        style: { flex: 1, minWidth: 0 },
+        children: text
+      }),
+      /* @__PURE__ */ jsx32("button", {
+        type: "button",
+        "data-action": "retry-trail",
+        title: "Retry loading decisions",
+        onClick: () => {
+          retry();
+        },
+        children: "Retry"
+      })
+    ]
+  }, key);
+}
+function lazyTrailBody(trail, workstream, listId) {
+  if (trail.status === "loading")
+    return /* @__PURE__ */ jsx32("p", {
+      className: "fc-sb-trail-none",
+      id: listId,
+      role: "status",
+      "aria-busy": "true",
+      children: "Loading decisions…"
+    }, "body");
+  if (trail.status === "error")
+    return trailRetryRow("trail-error", "Decisions unavailable", trail.retry, listId);
+  return /* @__PURE__ */ jsxs29("div", {
+    className: "fc-sb-trail-more",
+    id: listId,
+    children: [
+      /* @__PURE__ */ jsx32("span", {
+        children: "No decisions recorded"
+      }),
+      openTrailButton(workstream)
+    ]
+  }, "body");
+}
+var staleTrailNotice = (trail, open) => open && trail.status === "ready" && trail.stale ? trailRetryRow("trail-stale", "Couldn’t refresh decisions. Showing earlier results.", trail.retry) : null;
+function LazyTrailStrip({ workstream, trail, open, onToggle }) {
+  const ds = trail.status === "ready" ? trail.byWorkstream.get(workstream || "") || [] : [];
+  const notice = staleTrailNotice(trail, open);
+  if (open && ds.length)
+    return populatedTrailStrip(ds, workstream, open, onToggle, notice);
+  const listId = trailListId(workstream);
+  return /* @__PURE__ */ jsxs29("div", {
+    className: "fc-sb-trail",
+    "data-workstream": workstream || "",
+    children: [
+      /* @__PURE__ */ jsxs29("button", {
+        type: "button",
+        className: "fc-sb-trail-toggle",
+        "data-action": "toggle-trail",
+        "aria-expanded": ariaBool(open),
+        "aria-controls": open ? listId : undefined,
+        onClick: onToggle,
+        children: [
+          /* @__PURE__ */ jsx32(Icon, {
+            name: "chev",
+            className: "fc-sb-chev"
+          }),
+          /* @__PURE__ */ jsx32(Icon, {
+            name: "trail"
+          }),
+          /* @__PURE__ */ jsx32("span", {
+            children: "Decisions"
+          })
+        ]
+      }, "toggle"),
+      open ? [notice, lazyTrailBody(trail, workstream, listId)] : null
+    ]
+  });
+}
+function TrailStrip({ workstream, trail, open, onToggle, lazy = false }) {
   if (!trail)
     return null;
+  if (lazy)
+    return /* @__PURE__ */ jsx32(LazyTrailStrip, {
+      workstream,
+      trail,
+      open,
+      onToggle
+    });
   if (trail.status !== "ready")
     return trailStripPlaceholder(trail);
   const ds = trail.byWorkstream.get(workstream || "") || [];
   if (!ds.length)
     return null;
-  const listId = `fc-sb-trail-${domSafe(workstream || "__ungrouped")}`;
+  return populatedTrailStrip(ds, workstream, open, onToggle);
+}
+function populatedTrailStrip(ds, workstream, open, onToggle, notice = null) {
+  const listId = trailListId(workstream);
   const bad = ds.filter((d) => resultTone(d.result) === "bad" && !d.is_superseded);
   const phases = trailPhaseSummary(ds);
   return /* @__PURE__ */ jsxs29("div", {
@@ -11874,7 +12000,7 @@ function TrailStrip({ workstream, trail, open, onToggle }) {
           trailBadFlag(bad)
         ]
       }, "toggle"),
-      open ? trailStripList(ds, workstream, listId) : null
+      open ? [notice, trailStripList(ds, workstream, listId)] : null
     ]
   });
 }
@@ -12137,6 +12263,8 @@ function rawRows(raw) {
   }, "raw")];
 }
 function CardDrawer({ ctx, card: c, id, trail, panel, mode, arena, publish, onReport, cardAnchorMs = null }) {
+  const shown = trail?.drawerShown;
+  useEffect(() => shown?.(), [shown]);
   const running = isCardRunning(c);
   const rework = stageOfPhase(c.phase) === "build" && Number(c.runs) > 1;
   const raw = rawDiagnostics(c);
@@ -12212,7 +12340,7 @@ function CardDrawer({ ctx, card: c, id, trail, panel, mode, arena, publish, onRe
           ]
         }, "copy")
       ]),
-      ...CardDecisions({ card: c, trail }),
+      ...trail ? CardDecisions({ card: c, trail }) : [],
       ...c.summary && !raw.failure ? row("summary", "Worker summary", cardText(c.summary), { full: true, className: "fc-sb-full fc-sb-summary" }) : [],
       ...rawRows(raw)
     ]
@@ -15195,13 +15323,15 @@ function workstreamBody(a) {
     return { open: isOpen, toggle: () => ui.setDiscOpen({ ...ui.discOpen, [k]: !isOpen }) };
   };
   const designAwaiting = designAwaitingCard(part, a.trailRows, designOf);
+  const lazy = ui.lazyTrail !== undefined;
+  const shownTrail = lazy ? ui.lazyTrail ?? null : ui.trail;
   const renderCard = (c, round, spot = {}) => /* @__PURE__ */ jsx46(CardRow, {
     ctx,
     card: c,
     wsCards: ws.wsCards,
     open: !!ui.cardOpen[c.id],
     onToggle: () => toggleCard(c.id),
-    trail: ui.trail,
+    trail: shownTrail,
     panel: cardPanelOf(c, panels),
     mode,
     arena: cardArenaOf(c, arenas),
@@ -15251,7 +15381,8 @@ function workstreamBody(a) {
       ...units,
       filtering ? null : /* @__PURE__ */ jsx46(TrailStrip, {
         workstream: ws.workstream || "",
-        trail: ui.trail,
+        trail: shownTrail,
+        lazy,
         open: !!ui.trailOpen[key],
         onToggle: () => ui.setTrailOpen({ ...ui.trailOpen, [key]: !ui.trailOpen[key] })
       }, "trail")
@@ -15453,6 +15584,32 @@ function useDetailLiveReport(setLiveDetail, sessionId, workstream, live) {
     return () => report(false);
   }, [setLiveDetail, sessionId, workstream, live]);
 }
+var withRetry = (view, retry) => ({ ...view, retry });
+function useShownDrawers() {
+  const [count, setCount] = useState(0);
+  const shown = useRef(null);
+  shown.current ??= () => {
+    setCount((n) => n + 1);
+    return () => setCount((n) => n - 1);
+  };
+  return { anyShown: count > 0, drawerShown: shown.current };
+}
+function useSummaryTrails(ctx, workstream, detail, ui, key, poll, retryDetail) {
+  const gov = governingTrailFromMeta(detail ? workstreamMeta(detail.workstreams, workstream) : null);
+  const drawers = useShownDrawers();
+  const req = workstreamTrailRequest(workstream, detail != null && (ui.status === "all" && !!ui.trailOpen[key] || drawers.anyShown || !gov.present), TRAIL_LIMIT);
+  const query = useQuery({
+    queryKey: [...req.queryKey],
+    queryFn: () => req.path ? ctx.rest(req.path) : Promise.resolve({ decisions: [] }),
+    enabled: req.enabled,
+    refetchInterval: req.enabled ? poll : false
+  });
+  const queryClient = useQueryClient();
+  const rows = query.data == null ? null : trailDecisions(query.data);
+  const lazy = { ...workstreamTrailView(rows, !!query.isError, workstream), retry: () => retryQuery(query, queryClient, [...req.queryKey]), drawerShown: drawers.drawerShown };
+  const governing = gov.present ? withRetry(workstreamTrailView(gov.rows, gov.rows == null, workstream), retryDetail) : lazy;
+  return { governing, lazy: workstream ? lazy : null };
+}
 function summarySection({ h, open, humanTurn, bodyId, archive, body, onToggle }) {
   const head = InitiativeHeader({ ws: h.head, open, bodyId, view: h.view, mode: h.mode, archive: archive.trigger, displayName: h.displayName, subtitle: open ? null : h.subtitle, onToggle });
   if (archive.confirm)
@@ -15476,11 +15633,12 @@ function SummaryWorkstream({ ctx, summary, sessionId, ui, poll, visible, setLive
   const archived = archivedAt === stamp;
   const data = open && !archived ? detail.query.data : undefined;
   useDetailLiveReport(setLiveDetail, sessionId, h.workstream, data != null && hasLiveChecks(data.workstreams));
+  const trails = useSummaryTrails(ctx, h.workstream, data, ui, key, poll, detail.retry);
   if (archived)
     return null;
   if (data != null) {
     const cardAnchorMs = cardTimerAnchorMs(visible, !!detail.query.isError, detail.query.dataUpdatedAt);
-    const detailUi = { ...ui, wsOpen: { ...ui.wsOpen, [key]: true }, workstreams: data.workstreams, arenas: data.arenas, cardAnchorMs };
+    const detailUi = { ...ui, wsOpen: { ...ui.wsOpen, [key]: true }, workstreams: data.workstreams, arenas: data.arenas, cardAnchorMs, trail: trails.governing, lazyTrail: trails.lazy };
     const stale = detail.query.isError ? detailStale(detail.query.dataUpdatedAt, detail.retry) : null;
     return /* @__PURE__ */ jsx46(WorkstreamSection, {
       ctx,
@@ -15650,14 +15808,15 @@ function ThreadCardsPane({ ctx, visible = true }) {
     enabled: req.enabled,
     refetchInterval: req.enabled ? poll : false
   });
+  const { data, summary, scoped, isError, loading } = paneCards(req.enabled, query);
+  const legacyTrail = shouldPollLegacySidebarTrail(req.enabled, summary, data);
   const trailQuery = useQuery({
     queryKey: TRAIL_QUERY_KEY,
-    queryFn: () => req.enabled ? ctx.rest(`/trail?limit=${TRAIL_LIMIT}`) : Promise.resolve({ decisions: [] }),
-    enabled: req.enabled,
-    refetchInterval: req.enabled ? poll : false
+    queryFn: () => legacyTrail ? ctx.rest(`/trail?limit=${TRAIL_LIMIT}`) : Promise.resolve({ decisions: [] }),
+    enabled: legacyTrail,
+    refetchInterval: legacyTrail ? poll : false
   });
   const trail = sidebarTrail(trailQuery, useQueryClient());
-  const { data, summary, scoped, isError, loading } = paneCards(req.enabled, query);
   const isLive = !!visible && paneHasLiveChecks(summary, data);
   if (isLive !== live)
     setLive(isLive);

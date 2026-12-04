@@ -1,6 +1,6 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { Dispatch, ReactNode, SetStateAction } from 'react'
-import type { sidebarTrail } from '../../api/queries'
+import type { SidebarTrail, sidebarTrail } from '../../api/queries'
 import { ARCHIVE_INVALIDATE, invalidateKeys, retryQuery, useAction } from '../../api/queries'
 import { host, useEffect, useQuery, useQueryClient, useRef, useState } from '../../api/runtime'
 import { Icon } from '../../components/Icons'
@@ -8,16 +8,18 @@ import { domToken } from '../../pure/barrier'
 import { cardTimerAnchorMs } from '../../pure/cardTimers'
 import { hasLiveChecks, nextLiveDetail } from '../../pure/checkTimers'
 import type { LiveDetail } from '../../pure/checkTimers'
-import { BADGED_MODES } from '../../pure/constants'
+import { BADGED_MODES, TRAIL_LIMIT } from '../../pure/constants'
 import { arenaOfCards, computeWorkstreamArenas, computeWorkstreamPanels, newestFirst, panelOfUnit, workstreamMode } from '../../pure/panels'
 import { publishEligibility } from '../../pure/publish'
-import { designApprovalState } from '../../pure/trail'
+import { governingTrailFromMeta, workstreamTrailRequest, workstreamTrailView } from '../../pure/sidebarTrail'
+import type { TrailView } from '../../pure/sidebarTrail'
+import { designApprovalState, trailDecisions } from '../../pure/trail'
 import { wsName } from '../../pure/formatters'
 import { canonicalSidebarPayload, collapsedWorkstreamHeader, initiativeBadge, sidebarCards, spinePartition, summaryCollapsedHeader, workstreamCardsRequest } from '../../pure/sidebar'
 import { collapsedWorkstreamAttentionSubtitle, unitActivePanels, workstreamDisplayName } from '../../pure/summaries'
 import { archiveWorkstreamPath, canArchiveWorkstream, effectiveWsState, initiativeState, isActiveUnit, partitionWorkstreamUnits, sortCards, wsBadge, wsState } from '../../pure/workstreams'
 import type { groupWorkstreams } from '../../pure/workstreams'
-import type { ApiError, Card, CardsPayload, EligiblePublish, TrailDecision, WorkstreamSummary } from '../../types/domain'
+import type { ApiError, Card, CardsPayload, EligiblePublish, TrailDecision, TrailPayload, WorkstreamSummary } from '../../types/domain'
 import { CardRow } from './CardRow'
 import { DeliveryUnit } from './DeliveryUnit'
 import type { UnitUi } from './DeliveryUnit'
@@ -51,6 +53,8 @@ export interface SidebarUi {
   stageOpen: Readonly<Record<string, string>>
   setStageOpen: (next: Readonly<Record<string, string>>) => void
   trail: ReturnType<typeof sidebarTrail>
+  /** Summary mode's on-demand workstream trail for TrailStrip and card drawers (null: unscoped); undefined reads `trail`. */
+  lazyTrail?: SidebarTrail | null
   trailOpen: OpenMap
   setTrailOpen: (next: OpenMap) => void
   workstreams: CardsPayload['workstreams'] | undefined
@@ -177,8 +181,10 @@ function workstreamBody(a: WorkstreamBodyArgs) {
     return { open: isOpen, toggle: () => ui.setDiscOpen({ ...ui.discOpen, [k]: !isOpen }) }
   }
   const designAwaiting = designAwaitingCard(part, a.trailRows, designOf)
+  const lazy = ui.lazyTrail !== undefined
+  const shownTrail = lazy ? ui.lazyTrail ?? null : ui.trail
   // Spotlight rows pass { calmRunning, hidePhaseTag, hidePrLink, titleOverride }; framing and history rows pass none.
-  const renderCard = (c: Card, round: number, spot: SpotlightOpts = {}) => <CardRow key={c.id} ctx={ctx} card={c} wsCards={ws.wsCards} open={!!ui.cardOpen[c.id]} onToggle={() => toggleCard(c.id)} trail={ui.trail} panel={cardPanelOf(c, panels)} mode={mode} arena={cardArenaOf(c, arenas)} publish={c.local_target ? publishEligibility(c, ws.wsCards, panels) : null} design={c === designAwaiting ? null : designOf(c)} human={needsHuman(c)} round={round} calmRunning={!!spot.calmRunning} hidePhaseTag={!!spot.hidePhaseTag} titleOverride={spot.titleOverride || null} hidePrLink={!!spot.hidePrLink} onPublish={(card: Card, publish: EligiblePublish) => a.setModal({ kind: 'publish', card, publish })} onReport={a.onReport} cardAnchorMs={ui.cardAnchorMs} />
+  const renderCard = (c: Card, round: number, spot: SpotlightOpts = {}) => <CardRow key={c.id} ctx={ctx} card={c} wsCards={ws.wsCards} open={!!ui.cardOpen[c.id]} onToggle={() => toggleCard(c.id)} trail={shownTrail} panel={cardPanelOf(c, panels)} mode={mode} arena={cardArenaOf(c, arenas)} publish={c.local_target ? publishEligibility(c, ws.wsCards, panels) : null} design={c === designAwaiting ? null : designOf(c)} human={needsHuman(c)} round={round} calmRunning={!!spot.calmRunning} hidePhaseTag={!!spot.hidePhaseTag} titleOverride={spot.titleOverride || null} hidePrLink={!!spot.hidePrLink} onPublish={(card: Card, publish: EligiblePublish) => a.setModal({ kind: 'publish', card, publish })} onReport={a.onReport} cardAnchorMs={ui.cardAnchorMs} />
   renderCard.toggle = toggleCard
 
   const unitUi: SidebarUi & UnitUi = { ...ui, ctx, workstream: ws.workstream, wsCards: ws.wsCards, meta: workstreamMeta(ui.workstreams, ws.workstream) || null }
@@ -196,7 +202,7 @@ function workstreamBody(a: WorkstreamBodyArgs) {
       a.stale,
       framingStrip(a, arenas, renderCard, designAwaiting, fo),
       ...units,
-      filtering ? null : <TrailStrip key="trail" workstream={ws.workstream || ''} trail={ui.trail} open={!!ui.trailOpen[key]} onToggle={() => ui.setTrailOpen({ ...ui.trailOpen, [key]: !ui.trailOpen[key] })} />
+      filtering ? null : <TrailStrip key="trail" workstream={ws.workstream || ''} trail={shownTrail} lazy={lazy} open={!!ui.trailOpen[key]} onToggle={() => ui.setTrailOpen({ ...ui.trailOpen, [key]: !ui.trailOpen[key] })} />
     ]}
   </div>
 }
@@ -394,6 +400,40 @@ function useDetailLiveReport(setLiveDetail: Dispatch<SetStateAction<LiveDetail>>
   }, [setLiveDetail, sessionId, workstream, live])
 }
 
+const withRetry = (view: TrailView, retry: () => unknown): SidebarTrail => ({ ...view, retry })
+
+// How many card drawers are actually rendered: each mounted drawer registers until it unmounts, so a
+// drawer hidden by a collapsed unit, framing strip or workstream never keeps the trail loading.
+function useShownDrawers() {
+  const [count, setCount] = useState(0)
+  const shown = useRef<(() => () => void) | null>(null)
+  shown.current ??= () => {
+    setCount((n: number) => n + 1)
+    return () => setCount((n: number) => n - 1)
+  }
+  return { anyShown: count > 0, drawerShown: shown.current }
+}
+
+// Summary mode: governing_trail drives panels, design approval and settlement (fail closed when null);
+// the full workstream trail loads only while its TrailStrip or a rendered card drawer is open, or when
+// an older backend omits governing_trail.
+function useSummaryTrails(ctx: PluginContext, workstream: string, detail: CardsPayload | undefined, ui: SidebarUi, key: string, poll: number | false, retryDetail: () => unknown) {
+  const gov = governingTrailFromMeta(detail ? workstreamMeta(detail.workstreams, workstream) : null)
+  const drawers = useShownDrawers()
+  const req = workstreamTrailRequest(workstream, detail != null && ((ui.status === 'all' && !!ui.trailOpen[key]) || drawers.anyShown || !gov.present), TRAIL_LIMIT)
+  const query = useQuery({
+    queryKey: [...req.queryKey],
+    queryFn: () => (req.path ? ctx.rest<TrailPayload>(req.path) : Promise.resolve<TrailPayload>({ decisions: [] })),
+    enabled: req.enabled,
+    refetchInterval: req.enabled ? poll : false
+  })
+  const queryClient = useQueryClient()
+  const rows = query.data == null ? null : trailDecisions(query.data)
+  const lazy: SidebarTrail = { ...workstreamTrailView(rows, !!query.isError, workstream), retry: () => retryQuery(query, queryClient, [...req.queryKey]), drawerShown: drawers.drawerShown }
+  const governing = gov.present ? withRetry(workstreamTrailView(gov.rows, gov.rows == null, workstream), retryDetail) : lazy
+  return { governing, lazy: workstream ? lazy : null }
+}
+
 type SummaryHeader = ReturnType<typeof summaryCollapsedHeader>
 
 /** A summary workstream's header, rendered without cards (collapsed, or expanded while its cards load). */
@@ -427,11 +467,12 @@ export function SummaryWorkstream({ ctx, summary, sessionId, ui, poll, visible, 
   const archived = archivedAt === stamp
   const data = open && !archived ? detail.query.data : undefined
   useDetailLiveReport(setLiveDetail, sessionId, h.workstream, data != null && hasLiveChecks(data.workstreams))
+  const trails = useSummaryTrails(ctx, h.workstream, data, ui, key, poll, detail.retry)
   // Hidden once archived until the summary changes (a new card brings the workstream back).
   if (archived) return null
   if (data != null) {
     const cardAnchorMs = cardTimerAnchorMs(visible, !!detail.query.isError, detail.query.dataUpdatedAt)
-    const detailUi: SidebarUi = { ...ui, wsOpen: { ...ui.wsOpen, [key]: true }, workstreams: data.workstreams, arenas: data.arenas, cardAnchorMs }
+    const detailUi: SidebarUi = { ...ui, wsOpen: { ...ui.wsOpen, [key]: true }, workstreams: data.workstreams, arenas: data.arenas, cardAnchorMs, trail: trails.governing, lazyTrail: trails.lazy }
     const stale = detail.query.isError ? detailStale(detail.query.dataUpdatedAt, detail.retry) : null
     return <WorkstreamSection ctx={ctx} ws={detailGroup(data, h.workstream, summary.repo, detailUi)} ui={detailUi} archive={archive} stale={stale} />
   }

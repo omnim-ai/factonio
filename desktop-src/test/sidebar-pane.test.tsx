@@ -472,6 +472,24 @@ describe('summary-mode pane (GET /workstreams)', () => {
     const none = mountSummaries([], { unresolved_attention: 4 })
     expect([emptyOf(none)?.title, pillOf(none, 'open').dot]).toEqual(['No Factonio cards yet', false])
   })
+  test('the global /trail?limit=200 polls only for a legacy /cards payload: never while loading, in summary mode or unfocused', async () => {
+    const globalTrail = () => env.queries.filter(q => q.key[1] === 'trail').map(q => [q.enabled, q.interval])
+    mountSummaries([ws(SIDEBAR, 'active')], {})
+    expect(globalTrail()).toEqual([[false, false]])
+    env.queryData = { trail: ok({ decisions: [] }) }
+    mountPane({ focused: 'sess_9c41e2' }).render()
+    expect(globalTrail()).toEqual([[false, false]])
+    env.queryData = { cards: cardsOk(CARDS), trail: ok({ decisions: [] }) }
+    mountPane({ focused: null }).render()
+    expect(globalTrail()).toEqual([[false, false]])
+    const m = mountPane({ focused: 'sess_9c41e2' })
+    m.render()
+    expect(globalTrail()).toEqual([[true, 15000]])
+    m.rests.length = 0
+    const q = env.queries.find(x => x.key[1] === 'trail')!
+    await q.fn({ queryKey: q.key, signal: new AbortController().signal })
+    expect(m.rests.map(r => r.path)).toEqual(['/trail?limit=200'])
+  })
   test('pre-rename summary rows (tenant, kind) still render; a present canonical workstream or mode wins', () => {
     const legacy = { tenant: META, state: 'active', kind: 'perf', card_count: 2, units: [], framing: { define: 'done', design: null } }
     const both = { ...ws(SIDEBAR, 'active'), tenant: 'ignored', kind: 'bug' }
