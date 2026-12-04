@@ -407,7 +407,16 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
                                  expected)
         self.assertEqual(self._ws(cards, None, workstream="acme-my-api-x", repos=["acme/my.api"])["repo"],
                          "acme/my.api")
+        self.assertEqual(self._ws(cards, {}, workstream="ACME-API-feature", repos=["acme/api"])["repo"], "acme/api")
         self.assertIsNone(self._ws(cards, None, workstream="acme-api-", repos=["acme/api"])["repo"])
+
+    def test_empty_card_matched_registry_entry_falls_through_to_trail_budget(self):
+        from factonio.metrics.cards import _resolve_repo_max_retries
+
+        repos = {"acme-empty": {}, "acme-api": {"repo": "acme/api", "max_fix_rounds": 5}}
+        cards = [{"pr": {"repo": "acme-empty", "pr_number": 1}}]
+        self.assertEqual(_resolve_repo_max_retries("zz-x", cards, "acme-api", repos, 4), 5)
+        self.assertEqual(_resolve_repo_max_retries("acme-api-x", cards, None, repos, 4), 5)
 
     def test_local_branch_ready_to_publish_and_panel_consensus(self):
         target = {"repo": "acme/api", "branch": "feat/x", "head_sha": SHA}

@@ -1020,7 +1020,8 @@ def _ws_repo(workstream: str, meta: Mapping[str, Any], repos: Iterable[str]) -> 
         resolved = meta["repo"]
         return resolved if isinstance(resolved, str) and _is_repo_path(resolved) else None
     prefixed = ((len(base), repo) for repo in repos if isinstance(repo, str) and _is_repo_path(repo)
-                for base in (_repo_kebab(repo) + "-",) if workstream.startswith(base) and len(workstream) > len(base))
+                for base in (_repo_kebab(repo) + "-",) if workstream.lower().startswith(base)
+                and len(workstream) > len(base))
     return max(prefixed, default=(0, None))[1]
 
 

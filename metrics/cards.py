@@ -245,8 +245,15 @@ def _resolve_repo_max_retries(
     ``None`` when no registered repo resolves or the configured budget is not a positive ``int``
     (``default_max`` is already ``None`` when config.yaml is corrupt or unreadable).
     """
-    infos = (_registered_repo(needle, repos) for needle in _repo_needles(cards_for_workstream, trail_repo))
-    info = next((i for i in infos if i is not None), None) or _workstream_prefix_repo(workstream.lower(), repos)
+    card_infos = (
+        _registered_repo(needle, repos) for card in cards_for_workstream for needle in (_card_repo(card), _body_repo(card))
+    )
+    # Not `_repo_needles`: an empty (falsy) card-matched entry must still fall through to the trail slug.
+    info = (
+        next((i for i in card_infos if i is not None), None)
+        or _registered_repo(trail_repo, repos)
+        or _workstream_prefix_repo(workstream.lower(), repos)
+    )
     if info is None:
         return None
     # A present key is authoritative (explicit null fails closed); only an omitted key inherits the default.
