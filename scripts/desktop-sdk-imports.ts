@@ -22,7 +22,11 @@ export type SdkUse = "value" | "type";
 export interface Violation {
   readonly file: string;
   readonly line: number;
-  readonly rule: "sdk-free-pure-core" | "sdk-runtime-only-in-api";
+  readonly rule:
+    | "sdk-free-pure-core"
+    | "sdk-runtime-only-in-api"
+    | "pure-test-seeded-fc"
+    | "pure-test-no-math-random";
   readonly text: string;
 }
 
@@ -91,13 +95,43 @@ function scriptKind(file: string): ts.ScriptKind {
   return file.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
 }
 
+function isMemberCall(node: ts.CallExpression, obj: string, prop: string): boolean {
+  const expr = node.expression;
+  return ts.isPropertyAccessExpression(expr) && ts.isIdentifier(expr.expression)
+    && expr.expression.text === obj && expr.name.text === prop;
+}
+
+function hasNumericSeedProp(source: ts.SourceFile): boolean {
+  let found = false;
+  const walk = (node: ts.Node): void => {
+    if (found) return;
+    if (ts.isPropertyAssignment(node) && ts.isIdentifier(node.name) && node.name.text === "seed"
+      && ts.isNumericLiteral(node.initializer)) {
+      found = true;
+      return;
+    }
+    ts.forEachChild(node, walk);
+  };
+  walk(source);
+  return found;
+}
+
+function pureTestViolation(node: ts.Node, hasSeed: boolean): Violation["rule"] | undefined {
+  if (!ts.isCallExpression(node)) return undefined;
+  if (isMemberCall(node, "Math", "random")) return "pure-test-no-math-random";
+  if (isMemberCall(node, "fc", "assert") && (node.arguments.length < 2 || !hasSeed)) return "pure-test-seeded-fc";
+  return undefined;
+}
+
 /** Violations in one desktop-src/ file; `file` is the repo-relative POSIX path. */
 export function sdkViolations(file: string, text: string): Violation[] {
   const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKind(file));
   const found: Violation[] = [];
+  const checkPureTest = PURE_RE.test(file) && TEST_RE.test(file);
+  const hasSeed = checkPureTest ? hasNumericSeedProp(source) : false;
   const visit = (node: ts.Node): void => {
     const use = sdkUse(node);
-    const rule = use === undefined ? undefined : ruleFor(file, use);
+    const rule = use !== undefined ? ruleFor(file, use) : (checkPureTest ? pureTestViolation(node, hasSeed) : undefined);
     if (rule !== undefined) {
       const line = source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
       found.push({ file, line, rule, text: node.getText(source).split("\n")[0] ?? "" });

@@ -85,6 +85,15 @@ describe("sdkViolations", () => {
     const text = `export const C = () => <div onClick={() => void import("@hermes/plugin-sdk")} />;\n`;
     expect(rules("desktop-src/views/x/C.tsx", text)).toEqual(["sdk-runtime-only-in-api"]);
   });
+
+  test("enforces deterministic seeded fc.assert and bans Math.random in pure/ tests", () => {
+    expect(rules("desktop-src/pure/x.test.ts", "const FC = { seed: 42, numRuns: 50 };\nfc.assert(p, FC);\n")).toEqual([]);
+    expect(rules("desktop-src/pure/x.test.ts", "fc.assert(p);\n")).toEqual(["pure-test-seeded-fc"]);
+    expect(rules("desktop-src/pure/x.test.ts", "fc.assert(p, { numRuns: 50 });\n")).toEqual(["pure-test-seeded-fc"]);
+    expect(rules("desktop-src/pure/x.test.ts", "const n = Math.random();\n")).toEqual(["pure-test-no-math-random"]);
+    // Non-pure tests are outside this rule.
+    expect(rules("desktop-src/test/x.test.tsx", "const n = Math.random();\n")).toEqual([]);
+  });
 });
 
 function fixture(files: Record<string, string>): string {

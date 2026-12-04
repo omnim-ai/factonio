@@ -42,7 +42,7 @@ jobs:
         run: bun install --frozen-lockfile --ignore-scripts
       - name: Python bytecode compile check
         run: python -W error -m compileall -q .
-      - name: Ruff static checks (pyproject.toml E9,F,B,C901<=15)
+      - name: Ruff static checks (pyproject.toml E9,F,B,C901<=10)
         run: uvx ruff check .
       - name: Mypy incremental type check
         run: uvx mypy

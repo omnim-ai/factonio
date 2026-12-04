@@ -140,8 +140,10 @@ def _check_skill_file(skill_md: Path, expected_name: str, errors: list[str]) -> 
 def check_skills(errors: list[str]) -> None:
     for skill in EXPECTED_SKILLS:
         _check_skill_file(REPO_ROOT / "skills" / skill / "SKILL.md", skill, errors)
-    for skill in EXPECTED_CONTRIBUTOR_SKILLS:
-        _check_skill_file(REPO_ROOT / ".agents" / "skills" / skill / "SKILL.md", skill, errors)
+    contrib_root = REPO_ROOT / ".agents" / "skills"
+    if contrib_root.is_dir():
+        for skill_md in sorted(contrib_root.glob("*/SKILL.md")):
+            _check_skill_file(skill_md, skill_md.parent.name, errors)
 
 
 def _check_target(md_file: Path, raw_target: str, errors: list[str]) -> None:

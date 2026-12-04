@@ -13,11 +13,13 @@ and no verification-tool runs against the live checkout.
 from __future__ import annotations
 
 import ast
+import io
 import itertools
 import json
 import re
 import subprocess
 import sys
+import tokenize
 import tomllib
 import unittest
 from pathlib import Path
@@ -668,6 +670,57 @@ class TestQualityFloor(unittest.TestCase):
         self.assertIn('--base "$BASE"', ci)
         self.assertIn("--run-hooks", ci)
 
+    # Optional stdlib import fallbacks (`fcntl`, `tomllib`) are the only permitted type-ignore lines
+    # in production Python (shrink-only ratchet; zero noqa suppressions allowed anywhere).
+    TYPE_IGNORE_RATCHET: dict[str, int] = {
+        "config": 1,
+        "harness.approval": 1,
+        "harness.runtime": 1,
+        "summaries.store": 1,
+        "trail.store": 1,
+    }
+
+    @staticmethod
+    def _scan_suppressions(source: str) -> tuple[list[int], list[int]]:
+        """Line numbers of real comment tokens carrying ``# noqa`` or ``# type: ignore`` (strings ignored)."""
+        noqa, type_ignore = [], []
+        for tok in tokenize.generate_tokens(io.StringIO(source).readline):
+            if tok.type != tokenize.COMMENT:
+                continue
+            comment = tok.string.lower()
+            if re.search(r"#\s*noqa\b", comment):
+                noqa.append(tok.start[0])
+            if re.search(r"#\s*type:\s*ignore\b", comment):
+                type_ignore.append(tok.start[0])
+        return noqa, type_ignore
+
+    def test_no_noqa_and_ratcheted_type_ignore_in_production_modules(self):
+        noqa_found: dict[str, list[int]] = {}
+        ti_counts: dict[str, int] = {}
+        for mod in sorted(MODULES):
+            noqa, ti = self._scan_suppressions(_source(mod))
+            if noqa:
+                noqa_found[mod or "__init__"] = noqa
+            if ti:
+                ti_counts[mod or "__init__"] = len(ti)
+        self.assertEqual(noqa_found, {}, "split complex functions instead of adding # noqa")
+        for mod, count in ti_counts.items():
+            cap = self.TYPE_IGNORE_RATCHET.get(mod, 0)
+            self.assertLessEqual(count, cap, f"{mod}: {count} `# type: ignore` exceeds ratchet {cap}")
+        stale = [m for m, cap in self.TYPE_IGNORE_RATCHET.items() if ti_counts.get(m, 0) < cap]
+        self.assertEqual(stale, [], f"stale TYPE_IGNORE_RATCHET entries, tighten: {stale}")
+
+    def test_suppression_scanner_ignores_strings_and_catches_comments(self):
+        src = 'x = "# noqa: C901"\ny = "# type: ignore"\nz = 1  # noqa: F401\nw = 2  # type: ignore[misc]\n'
+        self.assertEqual(self._scan_suppressions(src), ([3], [4]))
+
+    def test_ci_ruff_label_matches_pyproject_complexity(self):
+        max_cc = self.pyproject["tool"]["ruff"]["lint"]["mccabe"]["max-complexity"]
+        ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        labels = [int(m) for m in re.findall(r"C901<=(\d+)", ci)]
+        self.assertTrue(labels, "ci.yml should name the C901 threshold")
+        self.assertEqual(set(labels), {max_cc}, f"ci.yml C901 labels {labels} != pyproject max-complexity {max_cc}")
+
 
 # Test-suite governance: every `tests/test_*.py` belongs to one `.factonio/harness.json` `feature_map` subsystem, and
 # the ratchets below only ever shrink (a grown file, a new oversized file and a stale entry all fail).
@@ -941,6 +994,17 @@ def _scan_live_dogfood_calls(source: str) -> list[str]:
     return sorted(found, key=lambda s: (int(s.split()[1].rstrip(":")), s))
 
 
+_REAL_HOME_CALLS = frozenset({"Path.home", "pathlib.Path.home", "os.path.expanduser", "expanduser"})
+
+
+def _scan_real_home_calls(source: str) -> list[str]:
+    """Lines calling ``Path.home()`` or ``os.path.expanduser()`` directly in tests instead of
+    ``tests._env.isolated_hermes_home()``."""
+    found = {f"line {c.lineno}: direct home lookup ({_dotted(c.func)})"
+             for c in _calls(source) if _dotted(c.func) in _REAL_HOME_CALLS}
+    return sorted(found, key=lambda s: (int(s.split()[1].rstrip(":")), s))
+
+
 def _loc(path: Path) -> int:
     return len(path.read_text(encoding="utf-8").splitlines())
 
@@ -1134,6 +1198,19 @@ class TestTestRuntimeAndDogfoodBoundaries(unittest.TestCase):
     def test_synthetic_string_data_and_temp_fixtures_pass_both_scanners(self):
         self.assertEqual(_scan_desktop_bundle_refs(_CLEAN_SOURCE), [])
         self.assertEqual(_scan_live_dogfood_calls(_CLEAN_SOURCE), [])
+
+    def test_no_test_calls_real_home_directory_helpers(self):
+        found = {rel: hits for rel, p in _python_tests().items()
+                 if (hits := _scan_real_home_calls(p.read_text(encoding="utf-8")))}
+        self.assertEqual(found, {}, "use tests._env.isolated_hermes_home() instead of Path.home()/expanduser()")
+
+    def test_real_home_scanner_catches_calls_and_ignores_strings(self):
+        bad = "p = Path.home()\nq = os.path.expanduser('~/.hermes')\n"
+        self.assertEqual(_scan_real_home_calls(bad), [
+            "line 1: direct home lookup (Path.home)",
+            "line 2: direct home lookup (os.path.expanduser)",
+        ])
+        self.assertEqual(_scan_real_home_calls('s = "Path.home() ~/.hermes"\n'), [])
 
 
 if __name__ == "__main__":

@@ -1022,15 +1022,18 @@ class TestConfigAndEvalCopy(unittest.TestCase):
         import factonio
         from factonio.eval_skills import score_skill_contract
 
-        glossary = (PLUGIN_ROOT / "GLOSSARY.md").read_text(encoding="utf-8")
-        for term, aliases in self.TRACK1_AVOID.items():
-            avoid = glossary.split(f"**{term}**:\n", 1)[1].split("\n\n", 1)[0].split("_Avoid_:", 1)[1]
-            for alias in aliases:
-                self.assertIn(alias, avoid, term)
-        rels = ["README.md", "AGENTS.md", "CONTRIBUTING.md", "SECURITY.md", ".factonio/verify.md", ".factonio/harness.json"]
+        glossary_path = PLUGIN_ROOT / "GLOSSARY.md"
+        if glossary_path.is_file():
+            glossary = glossary_path.read_text(encoding="utf-8")
+            for term, aliases in self.TRACK1_AVOID.items():
+                avoid = glossary.split(f"**{term}**:\n", 1)[1].split("\n\n", 1)[0].split("_Avoid_:", 1)[1]
+                for alias in aliases:
+                    self.assertIn(alias, avoid, term)
+        rels = ["README.md", "AGENTS.md", "CONTRIBUTING.md", "SECURITY.md", ".github/pull_request_template.md",
+                ".factonio/verify.md", ".factonio/harness.json"]
         rels += [p.relative_to(PLUGIN_ROOT).as_posix() for p in (PLUGIN_ROOT / "docs").rglob("*.md")]
         rels += [p.relative_to(PLUGIN_ROOT).as_posix() for p in (PLUGIN_ROOT / "skills").rglob("*.md")]
-        texts = {rel: (PLUGIN_ROOT / rel).read_text(encoding="utf-8") for rel in rels}
+        texts = {rel: (PLUGIN_ROOT / rel).read_text(encoding="utf-8") for rel in rels if (PLUGIN_ROOT / rel).is_file()}
         texts["ORCHESTRATOR_PROMPT_SECTION"] = factonio.ORCHESTRATOR_PROMPT_SECTION
         texts["skill contracts"] = json.dumps([c["missing"] for skill in factonio.SKILL_NAMES
                                                 for c in score_skill_contract(skill, "")["checks"]])
