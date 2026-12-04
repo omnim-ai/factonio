@@ -61,6 +61,8 @@ const row = (id: string, over: Partial<TrailDecision> = {}): TrailDecision => ({
 describe('decisionTitle', () => {
   test('change_gate reads as the Merge Gate; every other code keeps its trail title', () => {
     expect(decisionTitle('change_gate')).toBe('Merge Gate check')
+    expect(decisionTitle('pr_gate')).toBe('Merge Gate check') // historical read-only code
+    expect(decisionTitle('pr_gate_wait')).toBe('Merge Gate wait')
     for (const code of ['land_change', 'bootstrap_verify', 'mechanical_verify', 'custom_code', 'toString', 'hasOwnProperty', '', null, undefined, 0]) {
       expect(decisionTitle(code)).toBe(humanDecision(code))
     }
@@ -150,6 +152,7 @@ describe('routine fold captions', () => {
     expect(routineFoldText({ ...f, passed: 0, blocked: 1, other: 2 })).toEqual({ lead: '3 routine Merge Gate checks', detail: '0 passed, 1 blocked, 2 other', span: '09:00–10:05' })
     expect(routineFoldText({ ...f, count: 2, decision: 'bootstrap_verify', from: '10:05' })).toEqual({ lead: '2 routine Bootstrap verify checks', detail: '3 passed', span: '10:05' })
     expect(routineFoldText(f).lead).not.toContain('change_gate')
+    expect(routineFoldText({ ...f, decision: 'pr_gate' }).lead).toBe('3 routine Merge Gate checks')
   })
 })
 
@@ -158,6 +161,7 @@ describe('matchesTrailQuery', () => {
   test('glossary title, canonical code and every canonical field match', () => {
     for (const q of ['Merge Gate check', ' merge gate ', 'GATE CHECK', 'change_gate', 'flaky', 'pass', 'd_1', '', '  ', null]) expect(matchesTrailQuery(gate, q)).toBe(true)
     for (const q of ['merge gate x', 'zzz']) expect(matchesTrailQuery(gate, q)).toBe(false)
+    expect(matchesTrailQuery({ ...gate, decision: 'pr_gate' }, 'merge gate')).toBe(true)
     expect(matchesTrailQuery(row('m', { decision: 'land_change' }), 'merge gate')).toBe(false)
   })
   test('null rows match only empty queries; holdout needles and titles never match', () => {

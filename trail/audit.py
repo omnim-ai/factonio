@@ -16,6 +16,7 @@ from ..vocabulary import (
     CLOSE_CHANGE_REASONS,
     MECHANICAL_VERIFY_DECISIONS,
     GATE_LOOSENING_TOKENS,
+    canonical_or_legacy,
     norm_token_text,
 )
 from .store import facade, filter_sql, read_trail_snapshot, resolve_db_path, row_to_dict, row_workstream, workstream_column
@@ -116,6 +117,7 @@ def _evidence_pr_number(evidence: Any) -> Optional[int]:
 _ARCHIVING_RESULTS: Mapping[str, tuple[str, ...]] = {
     "archive_workstream": ("archived",),
     "close_change": CLOSE_CHANGE_REASONS,
+    "close_pr": CLOSE_CHANGE_REASONS,  # historical read-only pre-rename name
 }
 # A partial-archive ``error`` / ``refused`` row resolves only the cards it lists as durably archived, never its PRs.
 _PARTIAL_ARCHIVE_RESULTS = ("error", "refused")
@@ -131,7 +133,7 @@ def _archived_scope(decision: Any, result: Any, evidence: Any) -> tuple[frozense
     partial = decision_s in _ARCHIVING_RESULTS and result_l in _PARTIAL_ARCHIVE_RESULTS
     if not (partial or result_l in _ARCHIVING_RESULTS.get(decision_s, ())) or not isinstance(evidence, Mapping):
         return frozenset(), frozenset()
-    cards, prs = evidence.get("archived_card_ids"), evidence.get("change_ids")
+    cards, prs = evidence.get("archived_card_ids"), canonical_or_legacy(evidence, "change_ids", "pr_numbers")
     return (
         frozenset(c for c in cards if isinstance(c, str) and c.strip()) if isinstance(cards, list) else frozenset(),
         frozenset(

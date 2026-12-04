@@ -1151,6 +1151,10 @@ def _pub_change_id(value: Any) -> Optional[int | str]:
         return None
 
 
+def _pub_pr_number(value: Any) -> Optional[int]:
+    return value if _pub_count(value) else None
+
+
 def _pub_repo(value: Any) -> Optional[str]:
     return value if isinstance(value, str) and _REPO_PATH_RE.match(value) else None
 
@@ -1190,6 +1194,8 @@ _EVIDENCE_PROJECTIONS: dict[str, dict[str, Any]] = {
                                "lane_count": _pub_count, "missing_lane_ids": _pub_ids,
                                "has_disagreement": _pub_bool, "disagreement_summary": _pub_text},
     "land_change": {"change_id": _pub_change_id, "repo": _pub_repo, "url": _pub_change_url},
+    # Historical read-only pre-rename rows: numbered Changes only, never a branch string.
+    "merge_pr": {"pr_number": _pub_pr_number, "change_id": _pub_pr_number, "repo": _pub_repo, "url": _pub_change_url},
 }
 
 
@@ -1199,6 +1205,10 @@ def _public_governing_evidence(decision: Any, ev: Any) -> dict[str, Any]:
     if not isinstance(ev, Mapping):
         return {}
     projected = {key: project(ev.get(key)) for key, project in fields.items()}
+    if decision == "merge_pr" and "change_id" in ev and projected["change_id"] is None:
+        # A present-but-invalid canonical key wins over the legacy one (`merged_prs_from_trail`): never expose
+        # `pr_number` as a usable fallback target.
+        projected["pr_number"] = None
     return {key: value for key, value in projected.items() if value is not None}
 
 

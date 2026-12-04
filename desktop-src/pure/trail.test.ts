@@ -9,6 +9,7 @@ import {
   isRoutineDecision, isUnknownIdempotencyKeyError, resultTone, scanEvidence, summarizeTrailAudit, trailDecisions, trailFilterPredicate, trailForgeLinks, trailPath,
   trailImportance, trailWorkstreamCounts, trailWsLabel, validateDecisionDraft
 } from './trail'
+import { isUnitMerged } from './workstreams'
 
 // Deterministic: every property runs with a fixed seed.
 const FC = { seed: 1110, numRuns: 100 } as const
@@ -64,7 +65,9 @@ describe('humanDecision', () => {
       ['verify_panel_consensus', 'Panel consensus'], ['escape_detected', 'Escape detected'], ['harness_audit', 'Harness audit'], ['spawn_verify', 'Spawn verification'],
       ['spawn_build', 'Spawn build'], ['spawn_implement', 'Spawn build'],
       ['arena_synthesis', 'Arena synthesis'], ['gate_policy_change', 'Gate policy change'], ['override_gate', 'Human gate override'],
-      ['close_change', 'Change closed'], ['restack_change', 'Change restacked'], ['archive_workstream', 'Workstream archived'], ['mechanical_verify', 'Automated checks']
+      ['close_change', 'Change closed'], ['restack_change', 'Change restacked'], ['archive_workstream', 'Workstream archived'], ['mechanical_verify', 'Automated checks'],
+      // historical read-only pre-rename codes
+      ['pr_gate', 'Change gate check'], ['merge_pr', 'Change landed'], ['publish_pr', 'Publish change'], ['restack_pr', 'Change restacked'], ['close_pr', 'Change closed']
     ]
     for (const [code, title] of titles) expect(humanDecision(code)).toBe(title)
   })
@@ -405,6 +408,9 @@ describe('routine / attention / importance', () => {
   test('isRoutineDecision', () => {
     expect(isRoutineDecision(routine)).toBe(true)
     expect(isRoutineDecision({ ...routine, decision: ' CHANGE_GATE ' })).toBe(true)
+    expect(isRoutineDecision({ ...routine, decision: 'pr_gate' })).toBe(true)
+    expect(isRoutineDecision({ ...routine, decision: 'pr_gate', result: 'refused' })).toBe(false)
+    expect(isRoutineDecision({ ...routine, decision: 'merge_pr' })).toBe(false)
     expect(isRoutineDecision({ ...routine, decision: 'bootstrap_verify', result: 'fail' })).toBe(true)
     expect(isRoutineDecision({ ...routine, actor: 'Human ' })).toBe(false)
     expect(isRoutineDecision({ ...routine, supersedes_id: 'x' })).toBe(false)
@@ -930,5 +936,43 @@ describe('classifyDecisionLookupError', () => {
     expect(classifyDecisionLookupError(restErr(404, 'Decisions not found.'))).toBe('fallback')
     for (const st of [400, 403, 409, 422, 500, 502, 503]) expect(classifyDecisionLookupError(restErr(st, "Decision 'd' not found."))).toBe('error')
     for (const e of [new Error('Failed to fetch'), null, undefined]) expect(classifyDecisionLookupError(e)).toBe('error')
+  })
+})
+
+// Pre-rename trail rows are read-only history: a merged `merge_pr` row settles only a positive integer Change.
+describe('historical merge_pr trail rows settle units', () => {
+  const unit = { number: 5, repo: 'Acme/API' }
+  const legacy = (ev: Record<string, string | number | boolean | null>, o: Partial<TrailDecision> = {}) =>
+    ({ id: 'd', decision: 'merge_pr', result: 'merged', evidence: ev, ...o }) as TrailDecision
+  test('by positive integer change_id / pr_number only, unsuperseded and in the unit repository', () => {
+    expect(isUnitMerged(unit, {}, [legacy({ pr_number: 5 })])).toBe(true)
+    expect(isUnitMerged(unit, {}, [legacy({ change_id: 5, pr_number: 6 })])).toBe(true)
+    expect(isUnitMerged(unit, {}, [legacy({ change_id: null, pr_number: 5 })])).toBe(false)
+    for (const bad of ['5', 0, -5, 5.5, true, 'feat/x']) expect(isUnitMerged(unit, {}, [legacy({ pr_number: bad })])).toBe(false)
+    expect(isUnitMerged(unit, {}, [legacy({ change_id: '5' })])).toBe(false)
+    expect(isUnitMerged(unit, {}, [legacy({ pr_number: 5 }, { is_superseded: true })])).toBe(false)
+    expect(isUnitMerged(unit, {}, [legacy({ pr_number: 5 }, { result: 'refused' })])).toBe(false)
+    expect(isUnitMerged(unit, {}, [legacy({ pr_number: 5, repo: 'acme/web' })])).toBe(false)
+    expect(isUnitMerged(unit, {}, [legacy({ pr_number: 5, repo: 'acme/api' })])).toBe(true)
+  })
+  test('a present-but-invalid change_id never falls back to pr_number', () => {
+    for (const bad of [null, 'feat/x', true, 0, -1, 5.5]) {
+      expect(isUnitMerged({ number: 203, repo: 'acme/api' }, {}, [legacy({ change_id: bad, pr_number: 203 })])).toBe(false)
+      expect(isUnitMerged({ number: 203, repo: 'acme/api' }, { governing_trail: [legacy({ change_id: bad, pr_number: 203 })] }, [])).toBe(false)
+    }
+  })
+  test('GET /cards governing_trail settles like /trail rows: repository-matched and unsuperseded only', () => {
+    const gov = (...rows: TrailDecision[]) => ({ merged_prs: [], governing_trail: rows })
+    expect(isUnitMerged(unit, gov(legacy({ pr_number: 5, repo: 'acme/api' })), [])).toBe(true)
+    expect(isUnitMerged(unit, gov(legacy({ change_id: 5 }, { decision: 'land_change' })), null)).toBe(true)
+    expect(isUnitMerged(unit, gov(legacy({ pr_number: 5, repo: 'acme/web' })), [])).toBe(false)
+    expect(isUnitMerged(unit, gov(legacy({ pr_number: 5 }, { is_superseded: true })), [])).toBe(false)
+    expect(isUnitMerged(unit, gov(legacy({ pr_number: 6 })), [])).toBe(false)
+    expect(isUnitMerged(unit, { governing_trail: 'x' }, [])).toBe(false)
+    expect(isUnitMerged(unit, { governing_trail: [null, 7, legacy({ pr_number: 5 }, { evidence: null })] }, [])).toBe(false)
+  })
+  test('canonical land_change never falls back to pr_number; other decisions never settle', () => {
+    expect(isUnitMerged(unit, {}, [legacy({ pr_number: 5 }, { decision: 'land_change' })])).toBe(false)
+    expect(isUnitMerged(unit, {}, [legacy({ pr_number: 5 }, { decision: 'publish_pr' })])).toBe(false)
   })
 })

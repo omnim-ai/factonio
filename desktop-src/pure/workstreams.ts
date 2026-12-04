@@ -1,5 +1,5 @@
 import type { Card, CardArenaTagView, CardCallout, FramingSteps, LooseCard, LooseCards, PrRef, PublishPanel, TrailDecision, Unit, UnitChecks, UnitCore, UnitFixLoop, UnitFlow, UnitFlowInput, UnitGate, UnitPrChip, UnitRetry, UnitRound, UnitStatusView, UnitSummaryPart, VerifyLanes, VerifyPhase, WorkstreamGroup, WorkstreamUnits } from '../types/domain'
-import { ANSI_RE, FULL_SHA_RE, REPO_PATH, arrayOr, barrierStr, cardText, fieldOf, isPlainRecord, needsInput, recordOr, stripTag } from './barrier'
+import { ANSI_RE, FULL_SHA_RE, REPO_PATH, arrayOr, barrierStr, canonicalField, cardText, fieldOf, isPlainRecord, needsInput, recordOr, stripTag } from './barrier'
 import { latestCard, posInt } from './cards'
 import { workstreamMechanicalVerifications } from './checkTimers'
 import { resolveUnitMechanicalVerification } from './checks'
@@ -229,7 +229,7 @@ export function isSupersededVerdict(card: LooseCard, unitCards: unknown) {
 }
 
 // Every repository a `land_change` row names (evidence.repo, evidence.url, row.repo_slug), lower-cased.
-function mergeRowRepos(d: TrailDecision, ev: Readonly<Record<string, unknown>>) {
+function mergeRowRepos(d: Readonly<Record<string, unknown>>, ev: Readonly<Record<string, unknown>>) {
   const out = []
   if (typeof ev.repo === 'string' && REPO_PATH.test(ev.repo.trim())) out.push(low(ev.repo))
   const urlRepo = changeUrlRepo(ev.url)
@@ -252,23 +252,33 @@ function metaMergesPr(wsMeta: unknown, n: number, repo: string) {
   return arrayOr(recordOr(wsMeta).merged_prs).some(e => e === n || (!!e && typeof e === 'object' && fieldOf(e, 'number') === n && sameRepo(fieldOf(e, 'repo'))))
 }
 
-// An unsuperseded `land_change` /trail row merged change `n` and names only the unit's repositories.
-function trailMergesPr(d: TrailDecision | null | undefined, n: number, mine: readonly string[]) {
-  const ev = d?.evidence
-  if (!isPlainRecord(ev) || d?.decision !== 'land_change' || d.result !== 'merged' || d.is_superseded) return false
-  if (ev.change_id !== n && ev.change_id !== String(n)) return false
+// The Change a merged row names: `land_change.change_id`, or a historical read-only `merge_pr` row's
+// `change_id` / `pr_number` as a positive integer only (never a branch).
+function mergedChangeId(decision: unknown, ev: Readonly<Record<string, unknown>>): unknown {
+  if (decision === 'land_change') return ev.change_id
+  const id = decision === 'merge_pr' ? canonicalField(ev, 'change_id', 'pr_number') : undefined
+  return posInt(id) ? id : undefined
+}
+
+// An unsuperseded merged `land_change` (or historical `merge_pr`) /trail row merged change `n` and names only the
+// unit's repositories.
+function trailMergesPr(d: unknown, n: number, mine: readonly string[]) {
+  const ev = fieldOf(d, 'evidence')
+  if (!isPlainRecord(d) || !isPlainRecord(ev) || d.result !== 'merged' || d.is_superseded) return false
+  const id = mergedChangeId(d.decision, ev)
+  if (id !== n && id !== String(n)) return false
   return mergeRowRepos(d, ev).every(r => mine.includes(r))
 }
 
-// Merged when GET /cards `merged_prs` confirms it, else an unsuperseded `land_change` /trail row
-// for the same number whose named repositories all match the unit's (no repo named = any).
+// Merged when GET /cards `merged_prs` confirms it, else an unsuperseded merge row in the /trail rows or the
+// GET /cards `governing_trail` for the same number whose named repositories all match the unit's (no repo named = any).
 export function isUnitMerged(unit: UnitRef | null | undefined, wsMeta: unknown, wsTrail: readonly (TrailDecision | null | undefined)[] | null | undefined) {
   const n = unit?.number
   if (!unit || !posInt(n)) return false
   const repo = low(unit.repo)
   if (metaMergesPr(wsMeta, n, repo)) return true
   const mine = repoSpellings(repo)
-  return (Array.isArray(wsTrail) ? wsTrail : []).some(d => trailMergesPr(d, n, mine))
+  return [...arrayOr(wsTrail), ...arrayOr(recordOr(wsMeta).governing_trail)].some(d => trailMergesPr(d, n, mine))
 }
 
 // A landed local branch `merged_prs` entry (`number` null) at exactly the target's branch and head; the target's

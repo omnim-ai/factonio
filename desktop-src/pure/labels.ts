@@ -33,6 +33,7 @@ export function splitVerificationBadges(v: LocalVerification | null | undefined)
 // phrases inside a label both read in glossary terms; everything else layers over trail.ts `humanDecision`.
 const GLOSSARY_TITLES: Readonly<Record<string, string>> = {
   change_gate: 'Merge Gate check',
+  pr_gate: 'Merge Gate check', // historical read-only pre-rename code
   panel_consensus: 'Panel consensus',
   ci_pre_gate: 'CI pre-gate',
   verify_diff_verdict: 'Code Check verdict',
@@ -55,7 +56,7 @@ const ID_SPLIT = /((?<![A-Za-z0-9])[td]_[0-9a-f]{6,}(?![A-Za-z0-9]))/
 const LEADING_ID = /^[td]_[0-9a-f]{6,}(?![A-Za-z0-9])/
 // Longest phrase first, so `verify_diff_verdict` wins over `verify_diff`.
 // Inside a longer label the gate reads as a noun (`change_gate_wait` -> `Merge Gate wait`).
-const GLOSSARY_PHRASES: Readonly<Record<string, string>> = { ...GLOSSARY_TITLES, change_gate: 'Merge Gate' }
+const GLOSSARY_PHRASES: Readonly<Record<string, string>> = { ...GLOSSARY_TITLES, change_gate: 'Merge Gate', pr_gate: 'Merge Gate' }
 const GLOSSARY_RE = new RegExp(`(?<![A-Za-z0-9])(${Object.keys(GLOSSARY_PHRASES).join('|')})(?![A-Za-z0-9])`, 'g')
 const ACRONYM_RE = /(?<![A-Za-z0-9])(?:pr|ci|ui|api|sha|cli)(?![A-Za-z0-9])/gi
 

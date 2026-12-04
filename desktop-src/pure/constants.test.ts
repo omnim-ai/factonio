@@ -122,7 +122,7 @@ describe('decision trail', () => {
   })
   test('sets of results and evidence keys', () => {
     expect([...C.TRAIL_KNOWN_EVIDENCE]).toEqual(['change_id', 'pr_number', 'head_sha', 'patch_id', 'tests_passed', 'tests_failed', 'escaped_from', 'side_effect_age_s', 'worker_pid', 'card_id', 'branch', 'base_branch', 'draft'])
-    expect([...C.ROUTINE_DECISIONS]).toEqual(['change_gate', 'bootstrap_verify'])
+    expect([...C.ROUTINE_DECISIONS]).toEqual(['change_gate', 'pr_gate', 'bootstrap_verify'])
     expect([...C.ROUTINE_KEEP_RESULTS]).toEqual(['proof_failed', 'product_regression', 'error', 'refused', 'escalated'])
     expect([...C.ATTENTION_RESULTS]).toEqual(['fail', 'reject', 'blocked', 'escalated', 'needs_input', 'inconclusive', 'conflict', 'proof_failed', 'refused', 'error', 'stalled', 'dead_worker', 'stop_the_line', 'product_regression', 'changes_requested', 'fix_incomplete'])
     expect([...C.ATTENTION_IMPORTANCE_RESULTS]).toEqual(['fail', 'reject', 'product_regression', 'refused', 'proof_failed', 'stalled', 'inconclusive'])
