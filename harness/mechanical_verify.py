@@ -3,6 +3,7 @@ commit."""
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 import tempfile
@@ -26,8 +27,9 @@ from .mechanical_checks import (
     resolve_holdout_scope,
     supported_kwargs,
 )
-from .loosening import existed_at
+from .loosening import committed_text, existed_at
 from .runtime import (
+    CONTAINER_RUNNER,
     ProgressCallback,
     discover_harness,
     effective_stack_metadata,
@@ -39,6 +41,9 @@ from .runtime import (
     resolve_commit,
     resolve_repo,
     run_setup_steps,
+    runtime_runner,
+    session_startup_tampered,
+    setup_state_snapshot,
     strict_git_probe,
 )
 from .schema import (
@@ -378,13 +383,28 @@ def _checkout_complete(wt: Path, base_sha: str) -> bool:
     return True
 
 
-def create_private_checkout(root: Path, common_dir: Path, sha: str, base: tuple[str, str, str]
-                     ) -> tuple[Path, Path, str, bool]:
+def _dissociate(wt: Path, base_sha: str) -> bool:
+    """Copy every object the clone borrows into its own store (`git repack -a -d`, no ``--local``) and drop
+    ``objects/info/alternates``, so a container that mounts only the clone still resolves ``HEAD`` and the base;
+    False when the repack, the removal or the re-check (`_checkout_complete`, now without alternates) fails."""
+    if not _clone_git([*_NO_HOOKS, "repack", "-a", "-d", "-q"], wt, 900):
+        return False
+    try:
+        (wt / ".git" / "objects" / "info" / "alternates").unlink()
+    except OSError:
+        return False
+    return _checkout_complete(wt, base_sha)
+
+
+def create_private_checkout(root: Path, common_dir: Path, sha: str, base: tuple[str, str, str], *,
+                            self_contained: bool = False) -> tuple[Path, Path, str, bool]:
     """``(tmp_dir, checkout, effective_base_ref, ok)``: a private throwaway repository (`git init`, never `clone`, so
     no ``upload-pack`` and no auto-mapped refs) borrowing the registered checkout's objects read-only via
     ``objects/info/alternates`` (zero copying, zero writes to the registered ``.git/``, no registered hook ever runs;
-    a shallow checkout's boundary is copied), detached at ``sha`` with ``base_ref`` pinned. The temp dir is returned
-    even when ``ok`` is False, so the caller rolls back the partial clone."""
+    a shallow checkout's boundary is copied), detached at ``sha`` with ``base_ref`` pinned. ``self_contained`` (a
+    ``devcontainer`` runtime, which mounts only the clone) then copies the borrowed objects in and drops the
+    alternates (`_dissociate`, fail closed). The temp dir is returned even when ``ok`` is False, so the caller rolls
+    back the partial clone."""
     base_ref, base_sha, base_sym = base
     tmp = Path(tempfile.mkdtemp(prefix="factonio-mechanical-verify-wt-"))
     wt = tmp / "wt"
@@ -394,7 +414,20 @@ def create_private_checkout(root: Path, common_dir: Path, sha: str, base: tuple[
             and _checkout_complete(wt, base_sha)):
         return tmp, wt, "", False
     effective = _pin_base_ref(wt, base_ref, base_sha, base_sym)
+    if effective and self_contained and not _dissociate(wt, base_sha):
+        return tmp, wt, "", False
     return tmp, wt, effective, bool(effective)
+
+
+def _container_runtime_at(root: Path, sha: str) -> bool:
+    """Whether the harness.json committed at ``sha`` declares the ``devcontainer`` runtime (read-only; an unreadable
+    or invalid manifest is not one, and fails closed later anyway)."""
+    text = committed_text(root, sha, f"{HARNESS_DIR_NAME}/{HARNESS_JSON_NAME}")
+    try:
+        manifest = json.loads(text) if text is not None else None
+    except ValueError:
+        return False
+    return runtime_runner(manifest) == CONTAINER_RUNNER
 
 
 def remove_private_checkout(tmp: Path) -> bool:
@@ -652,25 +685,33 @@ def _run_in_worktree(root: Path, work: Path, sha: str, refs: tuple[str, str, str
 
 
 _RUNTIME_FAILED = "Harness runtime session failed ({}); " + _FAILED_CLOSED
+_SESSION_STARTUP = "the harness runtime session startup"
+_STARTUP_TAMPERED = (f"{_SESSION_STARTUP} changed the checked-out commit (tracked files, the git index, HEAD, the "
+                     f"clone's git config or hooks, or {HARNESS_DIR_NAME}/), or it could not be snapshotted; "
+                     + _FAILED_CLOSED)
 
 
 def _checks_in_session(work: Path, sha: str, refs: tuple[str, str, str], plan: Optional[dict[str, Any]],
                        result: dict[str, Any], public: tuple[PathSpellings, PathSpellings],
-                       progress: tuple[Optional[ProgressCallback], Optional[str]], session: EnvSession
-                       ) -> Optional[dict[str, bool]]:
+                       progress: tuple[Optional[ProgressCallback], Optional[str]], session: EnvSession,
+                       before: Optional[tuple[Any, ...]]) -> Optional[dict[str, bool]]:
     """Setup (when ``plan``) then `check_harness` in ``work``, both in ``session``: the harness flags, or ``None``
-    once ``result`` records a setup that failed closed (still reporting what setup loosened, read-only on the host).
-    ``public`` is ``(worktree_paths, hidden)``, ``progress`` ``(progress_cb, approval_key)``."""
+    once ``result`` records a session startup (e.g. devcontainer lifecycle commands; vs the pristine ``before``
+    snapshot of the clone at ``sha``) or setup that failed closed (still reporting what they loosened, read-only on
+    the host). ``public`` is ``(worktree_paths, hidden)``, ``progress`` ``(progress_cb, approval_key)``."""
     _, base_ref, base_sha = refs
     hidden = public[1]
-    if plan is not None:  # before Doctor, hooks, read-only probes and gate loosening, so they all see the prepared worktree
+    why = _STARTUP_TAMPERED if session_startup_tampered(work, True, before) else None
+    moved = _base_moved(work, base_ref, base_sha, _SESSION_STARTUP)
+    if why is None and moved is None and plan is not None:  # before Doctor, hooks, probes and gate loosening
         result["setup"], why = _run_setup(work, sha, plan, public, session)
         moved = _base_moved(work, base_ref, base_sha, "setup_command")
         if why is not None or moved is not None:
             result["setup"] = normalize_setup_receipt({**result["setup"], "status": "fail"})
-            gate = _tamper_gate(work, (base_sha if moved else base_ref, sha), hidden)
-            _setup_failed(result, why or f"{moved}; {_FAILED_CLOSED}", hidden, gate)
-            return None
+    if why is not None or moved is not None:
+        gate = _tamper_gate(work, (base_sha if moved else base_ref, sha), hidden)
+        _setup_failed(result, why or f"{moved}; {_FAILED_CLOSED}", hidden, gate)
+        return None
     harness = _harness_result(work, base_ref, hidden, progress[0], progress[1], session)
     flags: dict[str, bool] = harness.pop("flags")
     result.update(harness)
@@ -699,10 +740,11 @@ def _run_checks(root: Path, work: Path, sha: str, refs: tuple[str, str, str],
     if info.get("mode") == "absent":
         result.update(_absent_harness_result(work, base_ref, hidden))
     else:
+        before = setup_state_snapshot(work, True)
         try:  # ONE runner session, only after gate loosening and owner approval passed; closed before cleanup
             with open_runner_session(work, info["manifest"]) as session:
                 checked = _checks_in_session(work, sha, refs, plan, result, (worktree_paths, hidden),
-                                             (progress_cb, approval_key), session)
+                                             (progress_cb, approval_key), session, before)
         except EnvRunnerError as exc:
             return _setup_failed(result, _RUNTIME_FAILED.format(exc), hidden, gate)
         if checked is None:
@@ -776,7 +818,8 @@ def run_mechanical_verify_local(
     if common_dir is None:
         return _pin_failure(root, scenarios, "could not resolve the git directory of the registered checkout")
     started = time.monotonic()
-    tmp, wt, pinned, ok = create_private_checkout(root, common_dir, sha, (ref, base_sha, symbolic_full_name(root, ref)))
+    tmp, wt, pinned, ok = create_private_checkout(root, common_dir, sha, (ref, base_sha, symbolic_full_name(root, ref)),
+                                                  self_contained=_container_runtime_at(root, sha))
     if not ok:
         why = f"could not check out {sha[:12]} in a private throwaway clone"
         return _pin_failure(root, scenarios, why if remove_private_checkout(tmp) else f"{why}; partial cleanup failed")

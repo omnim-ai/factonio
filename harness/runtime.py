@@ -396,6 +396,12 @@ def setup_state_snapshot(root: Path, is_git: bool) -> Optional[tuple[Any, ...]]:
     return harness, head, index, files, git_meta
 
 
+def session_startup_tampered(root: Path, is_git: bool, before: Optional[tuple[Any, ...]]) -> bool:
+    """Whether opening a runtime session (e.g. devcontainer lifecycle commands on the bind-mounted checkout) changed
+    the `setup_state_snapshot` ``before`` taken just before it opened; an unreadable snapshot fails closed."""
+    return before is None or setup_state_snapshot(root, is_git) != before
+
+
 def remove_path(path: Path) -> None:
     if path.is_dir() and not path.is_symlink():
         facade().shutil.rmtree(path)
@@ -788,6 +794,15 @@ def resolve_runtime_config(manifest: Any) -> EnvRunnerConfig:
     return validate_runtime_config(manifest["runtime"])
 
 
+def runtime_runner(manifest: Any) -> Optional[str]:
+    """The runner id `resolve_runtime_config` gives ``manifest``, ``None`` for an invalid runtime (opening it fails
+    closed)."""
+    try:
+        return resolve_runtime_config(manifest).runner
+    except ValueError:
+        return None
+
+
 @contextlib.contextmanager
 def open_runner_session(repo_root: Path, manifest: Any = None, *,
                         runtime_config: Optional[EnvRunnerConfig] = None) -> Iterator[EnvSession]:
@@ -830,12 +845,24 @@ def container_cache_dir(host_cache_dir: str) -> str:
     return CONTAINER_CACHE_PREFIX + hashlib.sha256(os.fsencode(host_cache_dir)).hexdigest()[:16]
 
 
-def session_cache_env(session: Optional[EnvSession], cache_env: Mapping[str, str], cache_dir: str) -> dict[str, str]:
-    """`resolve_cache_env` below the host ``cache_dir``, or for a container session `resolve_container_cache_env`
-    below ``cache_dir`` (already a container path, `container_cache_dir`)."""
-    if is_container_session(session):
-        return resolve_container_cache_env(cache_env, cache_dir)
-    return resolve_cache_env(cache_env, cache_dir)
+CONTAINER_MKDIR_TIMEOUT_S = 60
+
+
+def session_cache_env(session: Optional[EnvSession], cache_env: Mapping[str, str], cache_dir: str,
+                      cwd: Path) -> dict[str, str]:
+    """`resolve_cache_env` below the host ``cache_dir`` (creating each directory), or for a container session
+    `resolve_container_cache_env` below ``cache_dir`` (already a container path, `container_cache_dir`), each
+    directory created inside the container (``mkdir -p`` run in ``session`` from ``cwd``; `EnvRunnerError` when that
+    fails)."""
+    if session is None or not is_container_session(session):
+        return resolve_cache_env(cache_env, cache_dir)
+    resolved = resolve_container_cache_env(cache_env, cache_dir)
+    dirs = sorted(set(resolved.values()))
+    if dirs:
+        made = session.run(["mkdir", "-p", "--", *dirs], cwd=cwd, timeout=CONTAINER_MKDIR_TIMEOUT_S)
+        if not made.ok:
+            raise EnvRunnerError(f"could not create the cache_env directories in the container (exit {made.exit_code})")
+    return resolved
 
 
 HOOK_ENV_VARS: dict[str, tuple[tuple[str, str], ...]] = {
@@ -1013,16 +1040,30 @@ def run_setup_steps(root: Path, steps: Sequence[Mapping[str, Any]], timeout: int
                            "label": None, "error": None, "stdout": "", "stderr": ""}
     with tempfile.TemporaryDirectory(prefix="factonio-setup-cache-", ignore_cleanup_errors=True) as caches:
         cache_dir = container_cache_dir(caches) if is_container_session(runner_session) else caches
-        env = minimal_subprocess_env(session_cache_env(runner_session, cache_env or {}, cache_dir))
-        for idx, step in enumerate(steps):
-            res, error = _setup_step(root, idx, step, timeout - (time.monotonic() - started), env, runner_session)
-            if error is None and res["ok"] is True:
-                continue
+        try:
+            env = minimal_subprocess_env(session_cache_env(runner_session, cache_env or {}, cache_dir, root))
+            failed = _failed_setup_step(root, steps, (started, timeout), env, runner_session)
+        except EnvRunnerError as exc:  # the session broke once setup started: a failed (never skipped) setup
+            failed = (None, {"exit_code": None, "timed_out": False}, f"the runtime session failed: {exc}")
+        if failed is not None:
+            idx, res, error = failed
             out.update(ok=False, status="fail", exit_code=res["exit_code"], timed_out=res["timed_out"] is True,
-                       label="setup_command" if legacy else f"setup_steps[{idx}]", error=error,
-                       stdout=res.get("stdout") or "", stderr=res.get("stderr") or "")
-            break
+                       label="setup_command" if legacy else "setup_steps" if idx is None else f"setup_steps[{idx}]",
+                       error=error, stdout=res.get("stdout") or "", stderr=res.get("stderr") or "")
     return {**out, "duration_s": round(time.monotonic() - started, 3)}
+
+
+def _failed_setup_step(root: Path, steps: Sequence[Mapping[str, Any]], budget: tuple[float, int | float],
+                       env: dict[str, str], session: Optional[EnvSession]
+                       ) -> Optional[tuple[Optional[int], dict[str, Any], Optional[str]]]:
+    """``(index, command result, precondition error)`` of the first failed step, run in order within ``budget``
+    (``(started, timeout)``), else ``None``."""
+    started, timeout = budget
+    for idx, step in enumerate(steps):
+        res, error = _setup_step(root, idx, step, timeout - (time.monotonic() - started), env, session)
+        if error is not None or res["ok"] is not True:
+            return idx, res, error
+    return None
 
 
 def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref: Optional[str],
@@ -1032,7 +1073,7 @@ def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
     public = _hook_public(hook, hook_timeout)
     emit_progress(progress_cb, {"event": "hook_started", **public})
     cache_dir = container_cache_dir(cache_dir) if is_container_session(session) else cache_dir
-    env = {**hook_cache_env(hook_env(hook, base_ref), cache_dir), **session_cache_env(session, cache_env or {}, cache_dir)}
+    env = {**hook_cache_env(hook_env(hook, base_ref), cache_dir), **session_cache_env(session, cache_env or {}, cache_dir, root)}
     started = time.monotonic()
     res = session_command(session, hook["command"], root, hook_timeout, env)
     duration = round(time.monotonic() - started, 3)

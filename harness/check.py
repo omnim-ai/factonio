@@ -31,6 +31,8 @@ from .runtime import (
     run_harness_hooks,
     run_setup_steps,
     runner_session_scope,
+    runtime_runner,
+    session_startup_tampered,
     setup_state_snapshot,
     verify_md_hook_errors,
 )
@@ -154,19 +156,46 @@ SETUP_SNAPSHOT_ERROR = (f"could not snapshot the checkout (git metadata, tracked
                         "before setup, so setup did not run")
 SETUP_MUTATION_ERROR = (f"setup modified tracked files, the git index, HEAD or {HARNESS_DIR_NAME}/ (setup must only "
                         "add untracked or ignored files such as dependencies)")
+STARTUP_MUTATION_ERROR = (f"Harness runtime session startup modified tracked files, the git index, HEAD or "
+                          f"{HARNESS_DIR_NAME}/ (e.g. a devcontainer lifecycle command), or the checkout could not be "
+                          "snapshotted around it; setup, Doctor, hooks and read-only probes were skipped")
+# (is_git, the pre-session `setup_state_snapshot` or None when unreadable, whether this check opens a non-host session)
+SessionBaseline = tuple[bool, Optional[tuple[Any, ...]], bool]
+
+
+def session_baseline(root: Path, manifest: Any, steps: list[dict[str, Any]],
+                     runner_session: Optional[EnvSession]) -> Optional[SessionBaseline]:
+    """The host-side `setup_state_snapshot` taken BEFORE the runtime session opens (so a devcontainer lifecycle
+    command cannot rewrite tracked files into the baseline), when setup runs or when `check_execute` opens a non-host
+    session itself; else ``None``."""
+    opens_off_host = runner_session is None and runtime_runner(manifest) != "host"
+    if not steps and not opens_off_host:
+        return None
+    is_git = is_git_repo_path(root)
+    return is_git, setup_state_snapshot(root, is_git), opens_off_host
+
+
+def session_startup_ok(root: Path, baseline: Optional[SessionBaseline], errors: list[str]) -> bool:
+    """False (with `STARTUP_MUTATION_ERROR`) when opening a non-host session changed the pre-session snapshot."""
+    if baseline is None or not baseline[2]:
+        return True
+    if not session_startup_tampered(root, baseline[0], baseline[1]):
+        return True
+    errors.append(STARTUP_MUTATION_ERROR)
+    return False
 
 
 def check_run_setup(root: Path, info: dict[str, Any], steps: list[dict[str, Any]], errors: list[str],
-                    session: Optional[EnvSession] = None) -> Optional[dict[str, Any]]:
+                    session: Optional[EnvSession] = None, baseline: Optional[SessionBaseline] = None
+                    ) -> Optional[dict[str, Any]]:
     """Run ``steps`` (approved, before anything else, in ``session``) under the manifest's ``setup_timeout`` and
-    effective ``cache_env``; a failure, or a setup that changed the host-side `setup_state_snapshot` taken just before
-    it (pre-existing edits it left alone are fine), is an error and nothing else runs. An unreadable snapshot runs
-    nothing."""
+    effective ``cache_env``; a failure, or a setup that changed the host-side `setup_state_snapshot` ``baseline``
+    taken before the session opened (pre-existing edits it left alone are fine), is an error and nothing else runs.
+    An unreadable (or missing) snapshot runs nothing."""
     if not steps:
         return None
     manifest = info["manifest"]
-    is_git = is_git_repo_path(root)
-    before = setup_state_snapshot(root, is_git)
+    is_git, before, _ = baseline or (False, None, False)
     if before is None:
         res: dict[str, Any] = {"ran": True, "ok": False, "status": "fail", "exit_code": None, "timed_out": False,
                                "label": "setup_steps", "error": SETUP_SNAPSHOT_ERROR}
@@ -194,9 +223,12 @@ def check_execute(root: Path, info: dict[str, Any], runs: tuple[bool, bool, bool
     if not any(runs):
         return out
     run_doctor, run_hooks, run_probes = runs
+    baseline = session_baseline(root, info["manifest"], steps, runner_session)
     try:
         with runner_session_scope(root, info["manifest"], runner_session) as session:
-            out["setup"] = check_run_setup(root, info, steps, errors, session)
+            if not session_startup_ok(root, baseline, errors):
+                return out
+            out["setup"] = check_run_setup(root, info, steps, errors, session, baseline)
             if out["setup"] is not None and not out["setup"]["ok"]:
                 return out
             if run_doctor:

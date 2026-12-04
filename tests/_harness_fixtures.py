@@ -273,11 +273,13 @@ class TemplateRepoTestCase(unittest.TestCase):
 
 
 @contextlib.contextmanager
-def fake_env_runner(runner_id: str = "mise", *, fail: Optional[str] = None) -> Iterator[dict[str, Any]]:
+def fake_env_runner(runner_id: str = "mise", *, fail: Optional[str] = None, fail_run: Optional[str] = None,
+                    on_open: Optional[Callable[[Path], None]] = None) -> Iterator[dict[str, Any]]:
     """The registered ``runner_id`` Env Runner (its real ``validate_config``) with ``open_session`` replaced by a
     recorder whose sessions run every command for real on the host: ``opened`` repo roots, ``closed`` ``(root,
     root still existed)`` pairs and ``runs`` ``(command, cwd, env)``. ``fail`` makes ``open_session`` raise
-    `EnvRunnerError` with that message before anything runs."""
+    `EnvRunnerError` with that message before anything runs, ``fail_run`` every ``run``; ``on_open(root)`` stands in
+    for container lifecycle commands. Container cache dirs a recorded ``mkdir`` made on the host are removed."""
     from factonio.git_cli import run_process_captured
     from factonio.ports import EnvCommandResult, EnvRunnerError
     from factonio.registries import ENV_RUNNER_REGISTRY
@@ -290,6 +292,8 @@ def fake_env_runner(runner_id: str = "mise", *, fail: Optional[str] = None) -> I
 
         def run(self, command: Any, *, cwd: Path, timeout: float, env: Optional[dict[str, str]] = None) -> Any:
             rec["runs"].append((command, Path(cwd), dict(env or {})))
+            if fail_run is not None:
+                raise EnvRunnerError(fail_run)
             return EnvCommandResult(**run_process_captured(command, cwd, timeout, env))
 
     @contextlib.contextmanager
@@ -297,10 +301,18 @@ def fake_env_runner(runner_id: str = "mise", *, fail: Optional[str] = None) -> I
         if fail is not None:
             raise EnvRunnerError(fail)
         rec["opened"].append(Path(repo_root))
+        if on_open is not None:
+            on_open(Path(repo_root))
         try:
             yield Session()
         finally:
             rec["closed"].append((Path(repo_root), Path(repo_root).exists()))
 
-    with mock.patch.object(ENV_RUNNER_REGISTRY.get(runner_id), "open_session", open_session):
-        yield rec
+    try:
+        with mock.patch.object(ENV_RUNNER_REGISTRY.get(runner_id), "open_session", open_session):
+            yield rec
+    finally:
+        for command, _, _ in rec["runs"]:
+            if isinstance(command, list) and command[:3] == ["mkdir", "-p", "--"]:
+                for made in (m for m in command[3:] if m.startswith("/tmp/factonio-cache-")):
+                    shutil.rmtree("/".join(made.split("/")[:3]), ignore_errors=True)

@@ -37,6 +37,7 @@ from .mechanical_verify import (
     symbolic_full_name,
 )
 from .runtime import (
+    CONTAINER_RUNNER,
     active_runtime,
     atomic_write,
     discover_harness,
@@ -59,7 +60,10 @@ from .runtime import (
     restore_tree,
     run_harness_hooks,
     run_setup_steps,
+    runtime_runner,
     session_command,
+    session_startup_tampered,
+    setup_state_snapshot,
     snapshot_tree,
     walk_files,
 )
@@ -765,20 +769,38 @@ def prove_red_before_green(
         result["errors"].append("could not resolve the git directory of the checkout")
         return result
     # A private alternates-backed clone, never a linked worktree: base setup cannot touch the registered .git/.
+    base_manifest = plan["manifest"] if plan else None
     tmp_dir, wt, _, cloned = create_private_checkout(root, common_dir, base_sha,
-                                                     (ref, base_sha, symbolic_full_name(root, ref)))
+                                                     (ref, base_sha, symbolic_full_name(root, ref)),
+                                                     self_contained=runtime_runner(base_manifest) == CONTAINER_RUNNER)
     try:
         if not cloned:
             result["errors"].append(f"could not check out {base_sha[:12]} in a private throwaway clone")
         else:
-            with open_runner_session(wt, plan["manifest"] if plan else None) as session:
-                _run_base_in_clone(root, wt, base_sha, plan, rels, cmd, timeout, result, session)
+            before = setup_state_snapshot(wt, True)
+            with open_runner_session(wt, base_manifest) as session:
+                if base_startup_ok(wt, before, result):
+                    _run_base_in_clone(root, wt, base_sha, plan, rels, cmd, timeout, result, session)
     except (OSError, ValueError, EnvRunnerError) as exc:
         result["errors"].append(f"prove-red setup failed: {exc}")
     finally:
         result["worktree_removed"] = remove_private_checkout(tmp_dir)
     result["red_proven"] = result["ok"] = not result["errors"]
     return result
+
+
+BASE_STARTUP_TAMPERED = ("the base runtime session startup changed the checked-out base commit (tracked files, the git "
+                         f"index, HEAD, the clone's git config or hooks, or {HARNESS_DIR_NAME}/), or it could not be "
+                         "snapshotted: a tampered base is no red proof")
+
+
+def base_startup_ok(wt: Path, before: Optional[tuple[Any, ...]], result: dict[str, Any]) -> bool:
+    """False (`BASE_STARTUP_TAMPERED`, never a red proof) when opening the base runtime session (e.g. devcontainer
+    lifecycle commands) changed the pristine base clone's ``before`` snapshot."""
+    if session_startup_tampered(wt, True, before):
+        result["errors"].append(BASE_STARTUP_TAMPERED)
+        return False
+    return True
 
 
 def _run_base_in_clone(
