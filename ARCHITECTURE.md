@@ -128,7 +128,7 @@ python3 tools/generate_arch_map.py --focus orchestrator    # one component: inte
 python3 tools/generate_arch_map.py --json                  # deterministic machine-readable report
 python3 -S tools/generate_arch_map.py --no-desktop --json  # stdlib-only, skip the Desktop scan
 python3 tools/generate_arch_map.py --require-desktop       # fail unless depcruise scans desktop-src/
-python3 tools/generate_arch_map.py --out <path>            # write atomically instead of stdout
+python3 tools/generate_arch_map.py --out docs/architecture-map.md  # write atomically (gitignored)
 python3 tools/generate_arch_map.py --repo <path>           # map another checkout
 ```
 
