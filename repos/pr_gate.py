@@ -804,16 +804,18 @@ def inspect_pr_gate(
     return gate
 
 
-def capture_change_gate_snapshot(repo_spec: str, change_id: Any, gate: dict[str, Any], *, source: str) -> None:
+def capture_change_gate_snapshot(repo_spec: str, change_id: Any, gate: dict[str, Any], *,
+                                 source: str) -> Optional[dict[str, Any]]:
     """Resolve ``repo_spec`` and persist ``gate`` best-effort as the Change's Merge Gate snapshot
-    (`forge.capture_gate_result`); never raises or alters ``gate``."""
+    (`forge.capture_gate_result`); never raises or alters ``gate``. Returns the persisted snapshot (``None``: not
+    persisted)."""
     try:
         entry = get_repo(repo_spec)
         full_repo = str(entry["repo"]) if entry else normalize_repo(repo_spec)[0]
     except (KeyError, ValueError) as exc:
         logger.debug("factonio gate snapshot: capture skipped: %s", exc)
-        return
-    capture_gate_result(entry, full_repo, change_id, gate, source=source)
+        return None
+    return capture_gate_result(entry, full_repo, change_id, gate, source=source)
 
 
 def _paginate_threads(

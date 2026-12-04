@@ -492,8 +492,10 @@ def cards(
     its open, unmerged remote Changes whose snapshot is missing or stale; the response never waits on the forge.
     """
     _reject_retired_tenant(tenant)
+    gate_targets: dict[str, list[dict[str, Any]]] = {}
     result = _metrics.thread_cards(
-        _kanban_db(), session_id=session_id, workstream=workstream, limit=limit, ungrouped=ungrouped
+        _kanban_db(), session_id=session_id, workstream=workstream, limit=limit, ungrouped=ungrouped,
+        gate_targets=gate_targets,
     )
     for entry in (result.get("workstreams") or {}).values():
         for key in ("mechanical_verifications", "governing_trail", "change_gates"):
@@ -506,27 +508,22 @@ def cards(
         _recheck_card_summaries(card)
         _apply_forge_change(card, entries)
     if isinstance(workstream, str) and workstream.strip():
-        _kick_gate_refresh(result, workstream)
+        _kick_gate_refresh(result, workstream, gate_targets.get(workstream) or [])
     _kick_summary_drainer()
     return _scrub_public(result)
 
 
-def _kick_gate_refresh(result: dict[str, Any], workstream: str) -> None:
+def _kick_gate_refresh(result: dict[str, Any], workstream: str, targets: list[dict[str, Any]]) -> None:
     """Non-blocking TTL refresh of the expanded ``workstream``'s open, unmerged remote Changes (only from an explicit
-    `GET /cards?workstream=` fetch, never from `GET /workstreams`); never raises."""
+    `GET /cards?workstream=` fetch, never from `GET /workstreams`); ``targets`` span the complete workstream (the
+    `change_gates` scope), never just the card page. Never raises."""
     entry = (result.get("workstreams") or {}).get(workstream)
     if not isinstance(entry, dict) or entry.get("closed") is True:
         return
-    try:
-        repos = _config.list_repos()
-    except (ValueError, OSError):
-        return
     merged = {(str(m.get("repo") or "").lower(), m.get("number")) for m in entry.get("merged_prs") or []
               if isinstance(m, dict)}
-    cards = [c for c in result.get("cards") or [] if isinstance(c, dict) and c.get("workstream") == workstream]
-    targets = [{**t, "merged": (str(t["repo"]).lower(), t["change_id"]) in merged}
-               for t in _metrics.change_gate_targets(cards, repos)]
-    _repos.kick_gate_refresh_if_due(targets)
+    _repos.kick_gate_refresh_if_due([{**t, "merged": (str(t["repo"]).lower(), t["change_id"]) in merged}
+                                     for t in targets])
 
 
 def _apply_forge_change(card: dict[str, Any], entries: dict[str, Any]) -> None:

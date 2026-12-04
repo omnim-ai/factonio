@@ -722,6 +722,27 @@ class TestCardsChangeGates(unittest.TestCase):
             merged = {t["change_id"]: t["merged"] for t in kick.call_args.args[0]}
             self.assertEqual(merged, {7: False, 8: True})
 
+    def test_a_paginated_expanded_workstream_kicks_every_change_of_the_workstream(self):
+        from datetime import datetime, timedelta, timezone
+        from unittest import mock
+
+        from factonio.trail import capture_gate_snapshot
+
+        with isolated_hermes_home() as home:
+            _register(home)
+            _seed_change_cards(home)
+            stale = datetime.now(timezone.utc) - timedelta(days=2)
+            for change_id in (7, 8):
+                capture_gate_snapshot(_gate_result(), repo_slug="acme-sample", forge="github", change_id=change_id,
+                                      now=stale)
+            api = _load_plugin_api("factonio_test_change_gates")
+            with mock.patch.object(api._repos, "kick_gate_refresh_if_due") as kick:
+                body = _client(api).get(f"{BASE}/cards?workstream=ws-ci&limit=1").json()
+            self.assertEqual(len(body["cards"]), 1)
+            self.assertEqual(sorted(g["change_id"] for g in body["workstreams"]["ws-ci"]["change_gates"]), [7, 8])
+            self.assertEqual(kick.call_count, 1)
+            self.assertEqual(sorted(t["change_id"] for t in kick.call_args.args[0]), [7, 8])
+
 
 class TestRefreshGateRoute(unittest.TestCase):
     URL = f"{BASE}/changes/acme-sample/7/refresh-gate"
@@ -830,6 +851,34 @@ class TestRefreshGateRoute(unittest.TestCase):
                 self.assertEqual((ci["checks"], ci["checks_passed"], ci["checks_failed"], ci["checks_pending"],
                                   ci["checks_skipped"]), ([], 0, 0, 0, 0))
             self.assertEqual((refresher._INFLIGHT, refresher.REFRESH_SLOTS.live), ({}, 0))
+
+    def test_an_unsaved_refresh_never_returns_the_older_stored_ready_snapshot(self):
+        import importlib
+        from unittest import mock
+
+        from factonio.trail import capture_gate_snapshot
+
+        failed = _gate_result(head_rollup_state="FAILURE", ready_to_merge=False, merge_state_status="BLOCKED",
+                              check_details=[{"name": "unit", "status": "fail", "optional": False, "duration_s": 4.0}])
+        with isolated_hermes_home() as home:
+            _register(home)
+            _seed_change_cards(home)
+            ready = capture_gate_snapshot(_gate_result(), repo_slug="acme-sample", forge="github", change_id=7)
+            self.assertEqual((ready["ok"], ready["ready_to_merge"]), (True, True))
+            api = _load_plugin_api("factonio_test_refresh_gate")
+            client = _client(api)
+            snapshots = importlib.import_module(f"{api._repos.__name__.rpartition('.')[0]}.trail.gate_snapshots")
+            with mock.patch.object(api._repos, "inspect_pr_gate", return_value=failed), \
+                    mock.patch.object(snapshots, "atomic_write_json", side_effect=OSError("disk full")), \
+                    mock.patch.object(api._repos, "kick_gate_refresh_if_due"):
+                r = client.post(self.URL, json={"expected_head_sha": GATE_HEAD})
+            self.assertEqual(r.status_code, 502, r.text)
+            detail = r.json()["detail"]
+            snap = detail["snapshot"]
+            self.assertEqual((detail["ok"], detail["error"], snap["ok"], snap["ready_to_merge"], snap["ci"]["checks"],
+                              snap["last_ok_at"]),
+                             (False, "Merge Gate snapshot could not be saved", False, False, [], ready["checked_at"]))
+            self.assertNotIn("disk full", r.text)
 
     def test_gitlab_change_with_unknown_prerequisites_is_never_ready(self):
         from unittest import mock

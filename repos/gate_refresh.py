@@ -6,8 +6,8 @@ worker alike: concurrent refreshes of one ``(repo_slug, change_id)`` share a sin
 `REFRESH_TIMEOUT_S`. `kick_gate_refresh_if_due` is strictly non-blocking: it filters out local-forge, merged / closed
 and fresh targets (`trail.is_gate_snapshot_due`) and starts at most one daemon worker draining up to `BATCH_LIMIT`.
 Every settled refresh persists one snapshot (`capture_change_gate_snapshot`): the query's result, or a fail-closed
-error snapshot when the caller timed out or the query raised. A flight abandoned on timeout never writes its late
-result over that error snapshot.
+error snapshot when the caller timed out or the query raised; a refresh whose snapshot did not persist fails closed.
+A flight abandoned on timeout never writes its late result over that error snapshot.
 """
 
 from __future__ import annotations
@@ -21,8 +21,8 @@ from typing import Any, Iterable, Mapping, Optional
 
 from ..summaries.worker import InFlightSlots, bounded_timeout
 from ..trail import is_gate_snapshot_due, public_gate_snapshot, read_gate_snapshot
-from ..trail.gate_snapshots import GATE_FORGES, classify_gate_error
-from ..trail.live_progress import canonical_repo_key
+from ..trail.gate_snapshots import GATE_FORGES, build_gate_snapshot, classify_gate_error
+from ..trail.live_progress import canonical_repo_key, iso_utc
 from .pr_gate import capture_change_gate_snapshot
 
 logger = logging.getLogger(__name__)
@@ -51,6 +51,7 @@ _LOCK = threading.Lock()
 _INFLIGHT: dict[tuple[str, int], _RefreshFlight] = {}
 _WORKER: dict[str, Optional[threading.Thread]] = {"thread": None}
 _TIMED_OUT = "Merge Gate refresh timed out"
+_UNSAVED = "Merge Gate snapshot could not be saved"
 
 
 def _facade() -> ModuleType:
@@ -62,23 +63,40 @@ def _public_error(gate: Mapping[str, Any]) -> str:
     return f"Merge Gate refresh failed ({classify_gate_error(gate.get('error'))})"
 
 
+def _unsaved_snapshot(repo_slug: str, change_id: int, source: str, gate: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+    """The in-memory fail-closed error snapshot (checks cleared, ``last_ok_at`` kept) of a refresh whose own snapshot
+    did not persist; ``None`` without a stored snapshot to take the Change's identity from."""
+    previous = read_gate_snapshot(repo_slug, change_id)
+    if previous is None:
+        return None
+    reason = gate.get("error") if gate.get("ok") is not True else _UNSAVED
+    return public_gate_snapshot(build_gate_snapshot(
+        {"ok": False, "repo": previous["repo"], "error": reason}, repo_slug=previous["repo_slug"],
+        forge=previous["forge"], change_id=change_id, url=previous.get("url"),
+        entry_has_required_checks=previous.get("has_required_checks"), source=source,
+        checked_at=iso_utc(datetime.now(timezone.utc)), previous=previous,
+    ))
+
+
 def _settle(flight: _RefreshFlight, gate: Mapping[str, Any], repo_slug: str, change_id: int, source: str,
             error: Optional[str] = None) -> None:
-    """Persist ``gate`` as the Change's snapshot and resolve ``flight`` with it, unless it is already settled. A failed
-    gate never returns a stored snapshot that still reads healthy (its error snapshot did not persist)."""
+    """Persist ``gate`` as the Change's snapshot and resolve ``flight`` with that fresh snapshot, unless it is already
+    settled. A snapshot that did not persist fails closed (`_unsaved_snapshot`): the stored file may still hold an
+    older healthy result, so it is never read back as this refresh's result."""
     with flight.lock:
         if flight.settled:
             return
         flight.settled = True
         ok = gate.get("ok") is True
         try:
-            capture_change_gate_snapshot(repo_slug, change_id, dict(gate), source=source)
-            public = public_gate_snapshot(read_gate_snapshot(repo_slug, change_id))
+            captured = capture_change_gate_snapshot(repo_slug, change_id, dict(gate), source=source)
+            public = public_gate_snapshot(captured) if captured is not None else None
+            if public is None:
+                public = _unsaved_snapshot(repo_slug, change_id, source, gate)
+                ok, error = False, error if not ok else _UNSAVED
         except Exception as exc:  # settlement never raises into the route or the worker loop
             logger.debug("factonio gate refresh: snapshot unavailable: %s", exc)
-            public = None
-        if not ok and public is not None and public.get("ok") is not False:
-            public = None
+            ok, public, error = False, None, error if not ok else _UNSAVED
         flight.result = (ok, public, None if ok else (error or _public_error(gate)))
 
 

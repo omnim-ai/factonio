@@ -87,21 +87,23 @@ def inspect_forge_change(entry: Mapping[str, Any], change_id: Any) -> ChangeStat
 
 
 def capture_gate_result(entry: Optional[Mapping[str, Any]], full_repo: str, change_id: Any, gate: Mapping[str, Any], *,
-                        source: str) -> None:
+                        source: str) -> Optional[dict[str, Any]]:
     """Best-effort `trail.capture_gate_snapshot` of a numbered remote Change's gate result (healthy or failed), keyed
     by the registered slug (else ``full_repo``, also the fallback ``repo`` of a gate without one) with the forge's
     validated Change URL; skipped for the local forge and
-    local-only repositories, and never raises or alters ``gate``."""
+    local-only repositories, and never raises or alters ``gate``. Returns the persisted snapshot (``None``: not
+    persisted)."""
     identity: Mapping[str, Any] = entry or {"repo": full_repo}
     try:
         forge = repo_forge_id(identity)
         if forge == "local" or gate.get("local_only") or is_local_only_repo(identity):
-            return
+            return None
         cid = int(change_id)
-        capture_gate_snapshot(
+        return capture_gate_snapshot(
             {**gate, "repo": gate.get("repo") or full_repo}, repo_slug=str(identity.get("slug") or full_repo), forge=forge, change_id=cid,
             url=change_url(identity, cid) or gate.get("url"),
             entry_has_required_checks=identity.get("has_required_checks"), source=source,
         )
     except (KeyError, TypeError, ValueError, OSError) as exc:
         logger.debug("factonio gate snapshot: capture skipped: %s", exc)
+        return None

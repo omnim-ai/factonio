@@ -488,6 +488,9 @@ def _define_planned_units(snapshot: WorkstreamSnapshot, mode: Optional[str]) -> 
     return _positive_int(parse_json_dict(runs[-1].get("metadata")).get("planned_units"))
 
 
+GateTargets = dict[str, list[dict[str, Any]]]
+
+
 def _resolve_workstreams(
     workstream_ids: list[str],
     card_modes: Mapping[str, dict[str, Any]],
@@ -497,11 +500,13 @@ def _resolve_workstreams(
     db_path: Optional[Path] = None,
     assignee: str = WORKER_PROFILE,
     snapshots: Optional[Mapping[str, WorkstreamSnapshot]] = None,
+    gate_targets: Optional[GateTargets] = None,
 ) -> dict[str, dict[str, Any]]:
     """``{workstream: {mode, read_only, report_exists, repo, max_retries, merged_prs,
     mechanical_verifications, closed, closed_reason, units, planned_units, governing_trail, change_gates}}``;
     ``change_gates`` holds the stored public Merge Gate snapshot of each registered remote Change on the workstream's
-    cards (`change_gate_targets`, `trail.read_gate_snapshots_for_targets`); ``mechanical_verifications`` merges completed receipts with
+    cards (`change_gate_targets`, `trail.read_gate_snapshots_for_targets`), whose targets also fill the optional
+    ``gate_targets`` sink per workstream; ``mechanical_verifications`` merges completed receipts with
     active live Mechanical Verification progress per ``(repo_slug, target)`` (`merge_live_gates`); ``governing_trail``
     is every panel, design and merged-PR `trail.db` row of the workstream, unwindowed and projected to its allowlisted
     public shape (`public_governing_row`; ``None``: `trail.db` unreadable).
@@ -561,7 +566,10 @@ def _resolve_workstreams(
         rows = governing.get(workstream, [])
         entry["governing_trail"] = None if rows is None else [public_governing_row(r) for r in rows]
         gate_cards = [*page_by_workstream.get(workstream, []), *(snapshot[0] if snapshot is not None else [])]
-        entry["change_gates"] = _facade().read_gate_snapshots_for_targets(change_gate_targets(gate_cards, repos))
+        targets = change_gate_targets(gate_cards, repos)
+        if gate_targets is not None:
+            gate_targets[workstream] = targets
+        entry["change_gates"] = _facade().read_gate_snapshots_for_targets(targets)
         out[workstream] = entry
     return out
 
@@ -578,6 +586,7 @@ def _load_thread_cards(
     limit: Optional[int],
     ungrouped: bool,
     trail_db: Optional[Path],
+    gate_targets: Optional[GateTargets] = None,
 ) -> Loaded:
     """``({cards, counts}, workstreams, workstream ids, run starts)`` read over ONE `kanban.db` connection.
 
@@ -595,7 +604,7 @@ def _load_thread_cards(
         snapshots = _load_snapshots(conn, db_path, workstream_ids, assignee)
     workstreams = _resolve_workstreams(
         workstream_ids, card_modes, trail_db=trail_db, cards=result["cards"], db_path=db_path, assignee=assignee,
-        snapshots=snapshots,
+        snapshots=snapshots, gate_targets=gate_targets,
     )
     return result, workstreams, workstream_ids, run_starts
 
@@ -609,6 +618,7 @@ def thread_cards(
     limit: Optional[int] = None,
     trail_db: Optional[Path] = None,
     ungrouped: bool = False,
+    gate_targets: Optional[GateTargets] = None,
 ) -> dict[str, Any]:
     """Return Factonio Kanban cards for a chat session, one ``workstream`` (or all active cards if omitted).
 
@@ -617,11 +627,12 @@ def thread_cards(
     (with ``session_id``) returns the session's workstream-less cards. The unscoped view keeps the newest ``limit``
     (default 100). Additive read-only context: ``workstreams`` (every in-scope workstream, plus an explicitly queried
     ``workstream``), ``arenas`` (Dashboard-safe `/arena` summaries for the same workstreams, newest first) and the
-    opt-in `summaries.db` names / attention summaries (`card_summaries`; never created or enqueued here).
+    opt-in `summaries.db` names / attention summaries (`card_summaries`; never created or enqueued here). An optional
+    ``gate_targets`` dict receives each in-scope workstream's complete `change_gate_targets` (every card, not the page).
     """
     result, workstreams, workstream_ids, run_starts = _load_thread_cards(
         db_path, session_id=session_id, workstream=workstream, assignee=assignee, limit=limit, ungrouped=ungrouped,
-        trail_db=trail_db,
+        trail_db=trail_db, gate_targets=gate_targets,
     )
     for card in result["cards"]:
         card["workstream_mode"] = (workstreams.get(str(card.get("workstream") or "")) or {}).get("mode")
