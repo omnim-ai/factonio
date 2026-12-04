@@ -171,7 +171,7 @@ describe('metrics, filters and modes', () => {
   test('workstream modes', () => {
     expect([...C.WORKSTREAM_MODES]).toEqual(['feature', 'bug', 'quick', 'refactor', 'perf', 'investigate'])
     expect([...C.BADGED_MODES]).toEqual(['refactor', 'perf', 'investigate'])
-    expect(C.MODE_GLYPH).toEqual({ perf: 'trend', refactor: 'retry', investigate: 'eye' })
+    expect(C.MODE_GLYPH).toEqual({ perf: 'trend', investigate: 'eye' })
     expect(C.MODE_TITLE).toEqual({
       perf: 'Performance mode: benchmark checklist contract',
       refactor: 'Refactor mode: behaviour-preservation contract',

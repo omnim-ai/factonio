@@ -22,8 +22,9 @@ export function CardDuration({ baseSeconds, running, anchorMs, className, fallba
   return className ? <span className={className}>{text}</span> : text
 }
 
-export function CardRowDuration({ card, anchorMs }: { card: Pick<Card, 'status' | 'active_duration_seconds' | 'elapsed_seconds'>; anchorMs: number | null }) {
+// `note` (a ledger row's `waiting` / `held` / `failed`) replaces the text; the tooltip keeps `Active … · Wall …`.
+export function CardRowDuration({ card, anchorMs, note = null }: { card: Pick<Card, 'status' | 'active_duration_seconds' | 'elapsed_seconds'> | null; anchorMs: number | null; note?: string | null }) {
   const nowMs = useCardClock(shouldTickCardRow(card, anchorMs))
   const view = cardRowDurationView(card, anchorMs, nowMs)
-  return <span className="fc-sb-dur" title={view.title}>{view.text}</span>
+  return <span className="fc-sb-dur" title={view.title} data-note={note ? 'true' : undefined}>{note ?? view.text}</span>
 }

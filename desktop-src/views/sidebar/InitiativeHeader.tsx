@@ -88,12 +88,12 @@ export function AttentionSubtitleLine({ id, sub, onToggle }: { id: string; sub: 
     }}>{sub.text}</p>
 }
 
-type HeaderProps = { ws: HeaderWorkstream; open: boolean; bodyId: string; view: CollapsedWorkstreamView; mode: HeaderMode; onToggle: () => void; archive: ArchiveTrigger | null; displayName?: string | null; subtitle?: AttentionSubtitle | null }
+type HeaderProps = { ws: HeaderWorkstream; open: boolean; bodyId: string; view: CollapsedWorkstreamView; mode: HeaderMode; onToggle: () => void; archive: ArchiveTrigger | null; displayName?: string | null; fallbackName?: string | null; subtitle?: AttentionSubtitle | null }
 
 // The raw workstream slug (and repository) stays in the tooltip after a human-readable name.
-function headerTitle(ws: HeaderWorkstream, displayName: string | null | undefined) {
+function headerTitle(ws: HeaderWorkstream, name: string | null | undefined) {
   const raw = [ws.workstream || 'Ungrouped', ws.name.repo].filter(Boolean).join(' · ')
-  return displayName ? `${displayName} · ${raw}` : raw
+  return name ? `${name} · ${raw}` : raw
 }
 
 function statusBadge({ text, tone }: CollapsedStatus) {
@@ -135,12 +135,14 @@ function signalRow({ progress, note }: CollapsedWorkstreamView, mode: HeaderMode
 // the status badge and Row 2 carries progress and mode.
 function headerToggle(p: HeaderProps, subId: string) {
   const { ws, open, displayName } = p
-  return <button key="tg" type="button" className="fc-sb-ws-toggle" data-action="toggle-ws" aria-expanded={open ? 'true' : 'false'} aria-controls={p.bodyId} aria-describedby={p.subtitle ? subId : undefined} title={headerTitle(ws, displayName)} onClick={p.onToggle}>
+  // A served display_name is the human name; a pre-PR fallback topic only replaces a hidden-topic slug.
+  const name = displayName || p.fallbackName
+  return <button key="tg" type="button" className="fc-sb-ws-toggle" data-action="toggle-ws" aria-expanded={open ? 'true' : 'false'} aria-controls={p.bodyId} aria-describedby={p.subtitle ? subId : undefined} title={headerTitle(ws, name)} onClick={p.onToggle}>
     {[
       <span key="r1" className="fc-sb-ws-r1">
         {[
           <Icon key="c" name="chev" className="fc-sb-chev" />,
-          <span key="l" className="fc-sb-ws-label" data-human-name={displayName ? 'true' : undefined}>{displayName || ws.name.slug}</span>,
+          <span key="l" className="fc-sb-ws-label" data-human-name={displayName ? 'true' : undefined}>{name || ws.name.slug}</span>,
           open ? <ModePill key="m" mode={p.mode} quiet /> : statusBadge(p.view.status)
         ]}
       </span>,

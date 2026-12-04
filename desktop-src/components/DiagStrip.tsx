@@ -6,15 +6,22 @@ import { Icon } from './Icons'
 /** `aria-expanded` / `aria-pressed` as the literal 'true' / 'false' strings the DOM carries. */
 export const ariaBool = (v: boolean): 'true' | 'false' => (v ? 'true' : 'false')
 
-export function ReevalButton({ label, state, onRun }: { label: string; state: ActionState<unknown>; onRun: () => unknown }) {
+function reevalLabel(busy: boolean, ghost: boolean) {
+  return ghost
+    ? busy ? 'Checking' : 'Re-check'
+    : [<span key="l" className="fc-sb-reeval-l">{busy ? 'Evaluating' : 'Re-evaluate'}</span>, <span key="s" className="fc-sb-reeval-s" aria-hidden="true">{busy ? 'Checking' : 'Re-check'}</span>]
+}
+
+// `ghost`: the Arena ledger header's quiet action, always the short `Re-check` / `Checking` text (never icon-only).
+export function ReevalButton({ label, state, onRun, ghost = false }: { label: string; state: ActionState<unknown>; onRun: () => unknown; ghost?: boolean }) {
   const busy = state.status === 'busy'
-  return <button type="button" className="fc-sb-btn fc-sb-reeval" data-action="re-evaluate" aria-label={`Re-evaluate ${label}`} title={`Re-evaluate ${label}`} aria-busy={busy ? 'true' : undefined} disabled={busy} onClick={(e: MouseEvent<HTMLButtonElement>) => {
+  const verb = ghost ? 'Re-check' : 'Re-evaluate'
+  return <button type="button" className={ghost ? 'fc-sb-btn fc-sb-ghost' : 'fc-sb-btn fc-sb-reeval'} data-action="re-evaluate" aria-label={`${verb} ${label}`} title={`Re-evaluate ${label}`} aria-busy={busy ? 'true' : undefined} disabled={busy} onClick={(e: MouseEvent<HTMLButtonElement>) => {
       e?.stopPropagation?.()
       return onRun()
     }}>
-    {busy ? <span key="s" className="fc-spin" aria-hidden="true" /> : <Icon key="i" name="retry" size={11} />}
-    <span key="l" className="fc-sb-reeval-l">{busy ? 'Evaluating' : 'Re-evaluate'}</span>
-    <span key="s" className="fc-sb-reeval-s" aria-hidden="true">{busy ? 'Checking' : 'Re-check'}</span>
+    {busy ? <span key="i" className="fc-spin" aria-hidden="true" /> : <Icon key="i" name="retry" size={11} />}
+    {reevalLabel(busy, ghost)}
   </button>
 }
 

@@ -9,6 +9,7 @@ import { NO_LIVE_DETAIL, hasLiveChecks, liveDetailActive } from '../../pure/chec
 import type { LiveDetail } from '../../pure/checkTimers'
 import { CARDS_POLL_MS, LIVE_CHECKS_POLL_MS, LIVE_TICK_MS, TRAIL_LIMIT } from '../../pure/constants'
 import { groupBy } from '../../pure/formatters'
+import { workstreamRepoCandidates } from '../../pure/framing'
 import { shouldPollLegacySidebarTrail } from '../../pure/sidebarTrail'
 import { SIDEBAR_FILTERS, canonicalSidebarPayload, filterWorkstreamSummaries, hotAttention, isWorkstreamsSummaryPayload, shouldFallbackToCards, sidebarCards, sidebarWorkstreamsRequest, summaryFilterCounts, summaryHasLiveChecks, workstreamFilterCounts } from '../../pure/sidebar'
 import type { SidebarWorkstreamsRequest } from '../../pure/sidebar'
@@ -16,7 +17,7 @@ import { groupWorkstreams, statusCounts } from '../../pure/workstreams'
 import type { Card, CardsPayload, TrailPayload, WorkstreamSummary, WorkstreamsSummaryPayload } from '../../types/domain'
 import { SidebarEmpty, SidebarHeader, SidebarSkeleton } from './SidebarHeader'
 import type { HeaderCounts } from './SidebarHeader'
-import { SummaryWorkstream, Workstream, readyTrail, workstreamStates } from './Workstream'
+import { SummaryWorkstream, Workstream, readyTrail, workstreamMeta, workstreamStates } from './Workstream'
 import type { SidebarUi, WsStates } from './Workstream'
 
 type OpenMap = Readonly<Record<string, boolean>>
@@ -131,7 +132,7 @@ function paneWorkstreams(a: PaneBodyArgs): ReactNode {
   if (!visibleCards.length) {
     return <SidebarEmpty icon="filter" title="No active workstreams" text={`Every workstream in this scope is complete (${scoped.length} cards).`} cta="Show all" onCta={a.showAll} />
   }
-  const repos = [...new Set(scoped.filter((c: Card) => c.pr?.repo).map((c: Card) => c.pr!.repo))]
+  const repos = [...byWorkstream].flatMap(([t, cs]) => workstreamRepoCandidates(t, [workstreamMeta(data?.workstreams, t)?.repo], data?.arenas, cs))
   const ui: SidebarUi = { ...a.ui, workstreams: data?.workstreams, arenas: data?.arenas }
   return groupWorkstreams(byWorkstream, visibleCards, repos, states.byWorkstream).map((ws: ReturnType<typeof groupWorkstreams>[number]) =>
     <Workstream key={ws.workstream || '__ungrouped'} ctx={ctx} ws={ws} ui={ui} />

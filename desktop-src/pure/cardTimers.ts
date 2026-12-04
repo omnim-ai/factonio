@@ -79,7 +79,7 @@ export function cardRowDurationView(card: TimedCard | null | undefined, anchorMs
   const running = isCardRunning(card)
   const at = (base: unknown) => cardDurationText(base, running, anchorMs, nowMs) ?? '—'
   return {
-    text: at(cardPrimaryBaseSeconds(card)),
+    text: at(startedDurationSeconds(card?.status, card?.active_duration_seconds, card?.elapsed_seconds)),
     title: `Active ${at(card?.active_duration_seconds)} · Wall ${at(card?.elapsed_seconds)}`
   }
 }

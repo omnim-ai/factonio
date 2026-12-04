@@ -85,9 +85,6 @@ interface StripInit { compact: unknown; open: unknown; bar: string; body: boolea
 type Strips = Record<string, StripInit>
 
 const readTag = (t: HostNode) => ({ text: normText(t), tone: opt(t.props['data-tone']), title: t.props['title'] })
-const readChip = (h: HostNode) => ({
-  text: normText(h), run: opt(h.props['data-run']), role: opt(h.props['data-role']), cross: opt(h.props['data-cross']), icon: iconOf(h), title: h.props['title'],
-})
 
 function readCallout(s: HostNode) {
   const co = find(s, hasCls('fc-sb-callout'))?.node
@@ -95,29 +92,38 @@ function readCallout(s: HostNode) {
   return { kind: co.props['data-kind'], tone: opt(co.props['data-tone']), role: co.props['role'], text: normText(co), title: within(co, hasCls('fc-sb-callout-body'), 'callout body').props['title'] }
 }
 
-function readArenaTop(top: HostNode) {
-  const lead = within(top, hasCls('fc-sb-arena-k'), 'arena lead')
+/** One Inline Ledger row (stage, candidate or judge) as rendered on its 1-line button. */
+function readRow(item: HostNode) {
+  const row = within(item, hasCls('fc-sb-lg-row'), 'ledger row')
+  const dur = within(row, hasCls('fc-sb-dur'), 'row duration')
   return {
-    lead: { title: lead.props['title'], word: normText(within(top, hasCls('fc-sb-arena-word'), 'arena word')), icon: iconOf(lead) },
-    summary: normText(within(top, hasCls('fc-sb-strip-sum'), 'strip summary')),
-    tag: readTag(within(top, hasCls('fc-sb-tag'), 'strip tag')),
-    topOrder: childClasses(top),
+    id: opt(item.props['data-id']), role: item.props['data-role'], tone: row.props['data-tone'], title: row.props['title'],
+    name: normText(within(row, hasCls('fc-sb-lg-name'), 'row name')), model: normText(within(row, hasCls('fc-sb-lg-model'), 'row model')),
+    dur: normText(dur), note: opt(dur.props['data-note']), same: find(row, hasCls('fc-sb-lg-same')) !== null,
   }
 }
+const rowsOf = (n: HostNode) => findAll(n, hasCls('fc-sb-lg-item')).map(h => readRow(h.node))
 
-function readArena(s: HostNode | undefined, strips: Strips) {
+// The unified Arena ledger card of a section (callouts render above it in the framing body).
+function readArena(sec: HostNode) {
+  const s = find(sec, hasCls('fc-sb-arena-ledger'))?.node
   if (s === undefined) return null
-  const acts = find(s, hasCls('fc-sb-strip-acts'))?.node
+  const head = within(s, hasCls('fc-sb-ledger-head'), 'ledger head')
+  const re = find(head, byAttr('data-action', 're-evaluate'))?.node
+  const title = within(head, hasCls('fc-sb-ledger-title'), 'ledger title')
+  const rowText = findAll(s, hasCls('fc-sb-lg-row')).map(h => text(h.node)).join(' ')
   return {
     label: s.props['aria-label'],
     role: s.props['role'],
     status: s.props['data-status'],
-    init: strips[String(s.props['data-arena'])] ?? null,
-    ...readArenaTop(within(s, hasCls('fc-sb-strip-bar'), 'strip bar')),
-    rawIds: text(s).match(/\b(?:vp|ar|t)_[a-z0-9_]+\b/gi) ?? [],
-    actsOrder: acts === undefined ? null : childClasses(acts),
-    chips: findAll(within(s, hasCls('fc-sb-vendors'), 'vendor chips'), hasCls('fc-sb-vendor')).map(h => readChip(h.node)),
-    callout: readCallout(s),
+    title: normText(title),
+    topic: title.props['title'],
+    headOrder: childClasses(head),
+    tag: readTag(within(head, hasCls('fc-sb-pill'), 'status pill')),
+    recheck: re === undefined ? null : normText(re),
+    rawIds: `${text(head)} ${rowText}`.match(/\b(?:vp|ar|t)_[a-z0-9_]+\b/gi) ?? [],
+    rows: rowsOf(s),
+    callout: readCallout(within(sec, n => classOf(n) === 'fc-sb-frame', 'framing')),
   }
 }
 
@@ -152,7 +158,7 @@ function readBody(sec: HostNode) {
   return { bodyOrder, cardsOrder: bodyItemsOf(body) }
 }
 
-function readSection(sec: HostNode, strips: Strips) {
+function readSection(sec: HostNode, _strips: Strips) {
   const head = childClasses(within(sec, byCls('fc-sb-ws-r1'), 'workstream header row 1'))
   return {
     label: sec.props['aria-label'],
@@ -162,8 +168,9 @@ function readSection(sec: HostNode, strips: Strips) {
     mode: readMode(sec),
     report: readReport(sec),
     ...readBody(sec),
-    arena: readArena(find(sec, hasCls('fc-sb-arena'))?.node, strips),
-    cards: Object.fromEntries(findAll(sec, n => n.type === 'article').map(a => [String(a.node.props['data-id']), readCard(a.node)])),
+    arena: readArena(sec),
+    ledger: rowsOf(sec),
+    cards: Object.fromEntries(findAll(sec, n => n.type === 'article' && classOf(n) === 'fc-sb-card').map(a => [String(a.node.props['data-id']), readCard(a.node)])),
   }
 }
 type Section = ReturnType<typeof readSection>
@@ -513,7 +520,7 @@ describe('sidebar workstream mode badges and the investigation report', () => {
     expect(perf.mode).toEqual({ kind: 'perf', text: 'perf', title: 'Performance mode: benchmark checklist contract', icon: 'trend' })
     expect(perf.label).toBe('wave-5-desktop-ui workstream, active, perf mode')
     const ref = must(section(REF).mode)
-    expect([ref.text, ref.icon]).toEqual(['refactor', 'retry'])
+    expect([ref.text, ref.icon]).toEqual(['refactor', null])
   })
 
   test('investigations keep read-only in the tooltip and accessible name and show the report state on the framing strip', () => {
@@ -539,49 +546,45 @@ describe('sidebar workstream mode badges and the investigation report', () => {
   })
 })
 
-describe('sidebar arena strip', () => {
-  test('the design arena sits in the framing strip after its cards; the panel strip sits in the Code stage detail strip', () => {
+describe('sidebar arena Inline Ledger', () => {
+  test('the design arena is ONE ledger card after the Define row; its cards never render twice; the panel strip sits in the Code stage detail strip', () => {
     const perf = section(PERF)
     expect(perf.bodyOrder).toEqual(['fc-sb-frame', 'fc-sb-unit'])
-    expect(perf.cardsOrder).toEqual(['fc-sb-frame', 'card:t_p_j', 'card:t_p_def', 'card:t_p_c1', 'card:t_p_c2', 'fc-sb-arena', 'fc-sb-unit', 'fc-sb-detail', 'card:t_p_v1', 'fc-sb-panel-foot'])
+    expect(perf.cardsOrder).toEqual(['fc-sb-frame', 'card:t_p_def', 'card:t_p_c1', 'card:t_p_c2', 'card:t_p_j', 'fc-sb-unit', 'fc-sb-detail', 'card:t_p_v1', 'fc-sb-panel-foot'])
+    expect(perf.ledger.map(r => [r.id, r.role, r.name])).toEqual([['t_p_def', 'stage', 'Define'], ['t_p_c1', 'candidate', 'anthropic'], ['t_p_c2', 'candidate', 'openai'], ['t_p_j', 'judge', 'google']])
+    expect(Object.keys(perf.cards)).toEqual(['t_p_v1'])
   })
 
-  test('anatomy: group label, lead, summary, status tag, re-evaluate action and vendor chips', () => {
+  test('anatomy: <Target> · Arena, status pill and a text-labelled Re-check in the header; candidates then the judge', () => {
     const a = must(section(PERF).arena)
-    expect(a.role).toBe('group')
-    expect(a.label).toBe('Arena on design: judging. 1 of 2 candidate artifacts ready. Judge google running, cross-vendor.')
-    expect(a.topOrder).toEqual(['fc-sb-ico fc-sb-chev', 'fc-sb-strip-k fc-sb-arena-k', 'fc-sb-strip-sum', 'fc-sb-tag'])
-    expect(a.actsOrder).toEqual(['fc-sb-btn fc-sb-reeval'])
-    expect(a.lead).toEqual({ title: 'Arena · Sidebar layout', word: 'Arena', icon: 'arena' })
-    expect([a.summary, a.tag.text, a.tag.tone, a.rawIds]).toEqual(['design · 2 candidates · 1/2 ready · judge google', 'judging', 'info', []])
-    expect(a.chips.map(c => [c.text, c.run, c.icon])).toEqual([['anthropic', 'ready', 'check'], ['openai', 'no-artifact', 'attention'], ['judge · google', 'running', 'spin']])
-    const judge = must(a.chips[2])
-    expect([judge.role, judge.cross]).toEqual(['judge', 'true'])
-    expect(must(a.chips[0]).title).toBe('c1-anthropic · anthropic/m: done, artifact ready')
+    expect([a.role, a.label]).toEqual(['group', 'Arena on design: judging. 1 of 2 candidate artifacts ready. Judge google running, cross-vendor.'])
+    expect(a.headOrder).toEqual(['fc-sb-ledger-title', 'fc-sb-pill', 'fc-sb-btn fc-sb-ghost'])
+    expect([a.title, a.topic, a.recheck, a.rawIds]).toEqual(['Design · Arena', 'Arena · Sidebar layout', 'Re-check', []])
+    expect(a.tag).toEqual({ text: 'judging · 1/2', tone: 'run', title: 'Status: judging · 1 of 2 candidate artifacts ready' })
+    expect(a.rows.map(r => [r.role, r.name, r.model, r.tone, r.dur])).toEqual([
+      ['candidate', 'anthropic', 'm', 'ok', '—'], ['candidate', 'openai', 'm', 'warn', 'no artifact'], ['judge', 'google', 'gemini-3-pro', 'run', '—'],
+    ])
+    expect(must(a.rows[0]).title).toBe('Candidate c1-anthropic · anthropic/m: done, artifact ready')
+    expect(must(a.rows[2]).title).toBe('Judge · google/gemini-3-pro: running, cross-vendor')
     expect(a.callout).toBeNull()
   })
 
-  test('a still-judging arena starts expanded and its bar never shows the raw ar_* id', () => {
-    const init = must(must(section(PERF).arena).init)
-    expect([init.compact, init.open, init.body]).toEqual(['false', 'true', true])
-    expect(init.bar).not.toContain('ar_')
-  })
-
-  test('every arena status has its tag, tone and callout', () => {
+  test('every arena status has its pill, tone and callout', () => {
     const { statuses } = readStatuses()
     const expected: Record<string, [string, string, [string, string | null] | null]> = {
-      candidates_in_progress: ['in progress', 'info', null],
-      ready_for_synthesis: ['ready', 'info', null],
-      judging: ['judging', 'info', ['advisory', 'warn']],
-      synthesized: ['synthesized', 'pass', null],
-      needs_attention: ['attention', 'warn', ['advisory', 'warn']],
-      degraded: ['degraded', 'warn', ['degraded', 'warn']],
-      blocked: ['blocked', 'reject', ['blocked', null]],
+      candidates_in_progress: ['0/2 ready', 'run', null],
+      ready_for_synthesis: ['ready · 2/2', 'run', null],
+      judging: ['judging · 2/2', 'run', ['advisory', 'warn']],
+      synthesized: ['synthesized · 2/2', 'ok', null],
+      needs_attention: ['0/2 · 1 failed', 'bad', ['advisory', 'warn']],
+      degraded: ['degraded · 2/2', 'warn', ['degraded', 'warn']],
+      blocked: ['blocked · 2/2', 'bad', ['blocked', null]],
     }
     expect(Object.keys(statuses).sort()).toEqual(Object.keys(expected).sort())
     for (const [status, [label, tone, callout]] of Object.entries(expected)) {
       const a = must(statuses[status])
-      expect([status, a.tag.text, a.tag.tone, a.tag.title, a.status]).toEqual([status, label, tone, `Status: ${status}`, status])
+      expect([status, a.tag.text, a.tag.tone, a.status]).toEqual([status, label, tone, status])
+      expect(String(a.tag.title)).toStartWith(`Status: ${status} · `)
       expect([status, a.callout === null ? null : [a.callout.kind, a.callout.tone]]).toEqual([status, callout])
       if (a.callout !== null) expect(a.callout.role).toBe('note')
     }
@@ -590,30 +593,19 @@ describe('sidebar arena strip', () => {
     expect(must(must(statuses['blocked']).callout).text).toContain('The arena cannot reach a judge.')
   })
 
-  test('chips never rely on hue alone: same-vendor judge, missing artifacts, failures and queued candidates', () => {
+  test('rows never rely on hue alone: same-vendor judge, missing artifacts, failures and queued candidates', () => {
     const { statuses } = readStatuses()
     const degraded = must(statuses['degraded'])
-    const judge = must(degraded.chips.at(-1))
-    expect([judge.cross, judge.icon, judge.text]).toEqual(['false', 'attention', 'judge · openai'])
+    const judge = must(degraded.rows.at(-1))
+    expect([judge.role, judge.same, judge.name]).toEqual(['judge', true, 'openai'])
     expect(String(degraded.label)).toContain('same vendor as a candidate')
-    expect(must(statuses['needs_attention']).chips.slice(0, 2).map(c => [c.run, c.icon])).toEqual([['no-artifact', 'attention'], ['failed', 'x']])
-    expect(must(statuses['candidates_in_progress']).chips.map(c => [c.run, c.icon])).toEqual([['running', 'spin'], [null, 'queued'], [null, 'pending']])
+    expect(must(statuses['needs_attention']).rows.slice(0, 2).map(r => [r.tone, r.dur, r.note])).toEqual([['warn', 'no artifact', 'true'], ['bad', 'failed', 'true']])
+    expect(must(statuses['candidates_in_progress']).rows.map(r => [r.tone, r.dur])).toEqual([['run', '—'], ['wait', 'waiting']])
     expect(String(must(statuses['blocked']).label).endsWith('No judge yet.')).toBe(true)
   })
 })
 
-describe('sidebar arena card tags and drawer rows', () => {
-  test('collapsed cards carry an arena tag (never the arena id); the arena tag wins over a panel chip', () => {
-    const cards = section(PERF).cards
-    expect(must(cards['t_p_c1']).arenaTag).toEqual({ text: 'arena:anthropic', title: 'Arena candidate c1-anthropic', role: 'candidate' })
-    expect(must(cards['t_p_j']).arenaTag).toEqual({ text: 'arena:judge', title: 'Arena judge', role: 'judge' })
-    expect(must(cards['t_p_c1']).topOrder).toEqual(['fc-sb-dot', 'fc-sb-tag', 'fc-sb-arena-tag', 'fc-sb-dur'])
-    const c2 = must(cards['t_p_c2'])
-    expect([must(c2.arenaTag).text, c2.panelChip]).toEqual(['arena:openai', false])
-    const v1 = must(cards['t_p_v1'])
-    expect([v1.arenaTag, v1.panelChip]).toEqual([null, true])
-  })
-
+describe('sidebar arena drawers', () => {
   test('arena drawers list mode, model, arena, role, candidates and judge', () => {
     const d = drawer('t_p_c1')
     expect(d.order.slice(0, 6)).toEqual(['mode', 'model', 'arena', 'role', 'candidates', 'judge'])
@@ -637,11 +629,43 @@ describe('sidebar arena card tags and drawer rows', () => {
     expect(inv.fields['report']).toBe('pending investigation.md')
     expect(inv.reportTitle).toBe('investigation.md')
     expect(drawer('t_p_c1').modePill).toEqual({ kind: 'perf', ro: false })
+    // The drawer's refactor mode pill drops the misleading refresh glyph; perf keeps its trend icon.
+    const pills = (id: string) => { const p = renderPane({ cards: W5_CARDS, counts: {}, workstreams: W5_WS, arenas: W5_ARENAS }, [], [id]); return iconOf(within(must(find(p.tree, n => n.type === 'dl'), 'drawer').node, hasCls('fc-sb-mode'), 'mode pill')) }
+    expect([pills('t_r_imp'), pills('t_p_c1')]).toEqual([null, 'trend'])
     const bug = drawer('t_b_imp')
     expect([bug.fields['mode'], bug.modePill]).toEqual(['bug', null])
     expect(bug.order).not.toContain('report')
     const p = renderPane({ cards: [wcard({ id: 't_old', workstream: 'acme-api-old', phase: 'implement', status: 'running', title: '[implement] old' })], counts: {} }, [], ['t_old'])
     expect(readDrawer(p.tree, 't_old').order).not.toContain('mode')
+  })
+})
+
+describe('pre-PR workstream header', () => {
+  const SLUG = 'omnim-ai-factonio-sidebar-framing-inline-l'
+  const head = (data: Rec) => {
+    const p = renderPane(data)
+    const sec = must(find(p.tree, n => n.type === 'section'), 'section').node
+    const label = within(sec, hasCls('fc-sb-ws-label'), 'label')
+    const toggle = within(sec, byAttr('data-action', 'toggle-ws'), 'toggle')
+    return { text: normText(label), human: opt(label.props['data-human-name']), title: toggle.props['title'], aria: sec.props['aria-label'] }
+  }
+  const def = wcard({ id: 't_f_def', workstream: SLUG, phase: 'define', status: 'running', title: '[define] [arena:anthropic] Sidebar framing inline ledger', created_at: 10 })
+
+  test('an older backend (no repo anywhere) shows the clean framing topic, never the raw truncated slug', () => {
+    expect(head({ cards: [def], counts: {} })).toEqual({ text: 'Sidebar framing inline ledger', human: null, title: `Sidebar framing inline ledger · ${SLUG}`, aria: 'Sidebar framing inline ledger workstream, active' })
+  })
+
+  test('the arena repo strips <owner>-<repo>- before a PR exists, and its title names the hard-truncated tail', () => {
+    const ar = arena({ workstream: SLUG, arena_id: 'ar_0a1b2c3d', title: 'Sidebar framing inline ledger', repo: 'Omnim-AI/factonio', candidates: [], judge: null })
+    expect(head({ cards: [def], counts: {}, arenas: [ar] })).toEqual({ text: 'Sidebar framing inline ledger', human: null, title: `Sidebar framing inline ledger · ${SLUG} · factonio`, aria: 'Sidebar framing inline ledger workstream, active' })
+  })
+
+  test('workstreams[ws].repo and local_target.repo strip the prefix; a served display_name stays the human name', () => {
+    const ws = 'omnim-ai-factonio-wave-5-desktop-ui'
+    const card = wcard({ id: 't_w', workstream: ws, phase: 'define', status: 'running', title: '[define] wave 5 desktop UI parity work', created_at: 10 })
+    expect(head({ cards: [card], counts: {}, workstreams: { [ws]: { repo: GH } } }).text).toBe('wave-5-desktop-ui')
+    expect(head({ cards: [{ ...card, local_target: { repo: GH, branch: 'feat/x' } }], counts: {} }).text).toBe('wave-5-desktop-ui')
+    expect(head({ cards: [def], counts: {}, workstreams: { [SLUG]: { display_name: 'Inline ledger' } } })).toMatchObject({ text: 'Inline ledger', human: 'true' })
   })
 })
 
@@ -665,13 +689,11 @@ describe('sidebar on an older backend without workstreams or arenas', () => {
     const ws = must(leg.sections[LEG])
     expect(must(ws.mode).kind).toBe('refactor')
     expect(ws.bodyOrder).toEqual(['fc-sb-frame'])
-    expect(must(ws.cardsOrder).at(-1)).toBe('fc-sb-arena')
+    expect(ws.cardsOrder).toEqual(['fc-sb-frame', 'card:t_l_c1', 'card:t_l_c2'])
     const a = must(ws.arena)
-    expect([a.status, a.tag.text, a.tag.tone]).toEqual(['legacy', 'from cards', null])
-    expect(a.tag.title).toBe('Older backend: rebuilt from card tags; arena status and artifact readiness unknown')
-    expect(a.summary).toBe('define · 2 candidates · 1/2 done')
-    // Legacy arenas never fold.
-    expect(must(a.init).compact).toBe('false')
+    expect([a.status, a.title, a.tag.text, a.tag.tone]).toEqual(['legacy', 'Define · Arena', '1/2 done', 'run'])
+    expect(a.tag.title).toBe('Older backend: rebuilt from card tags; arena status and artifact readiness unknown · 1 of 2 candidate cards done')
+    expect(a.rows.map(r => [r.id, r.role, r.name])).toEqual([['t_l_c1', 'candidate', 'anthropic'], ['t_l_c2', 'candidate', 'openai']])
     expect(a.callout).toBeNull()
     const trail = must(leg.sections[LEG2])
     expect([must(trail.mode).kind, must(trail.report).text]).toEqual(['investigate', 'Report pending'])
@@ -700,7 +722,8 @@ describe('sidebar private barrier', () => {
     expect(barrierStrings(tree)).toEqual([])
     const sec = readSection(must(find(tree, n => n.type === 'section'), 'section').node, p.strips)
     expect([must(sec.report).text, must(sec.arena).callout]).toEqual(['Report ready', null])
-    expect(must(sec.cards['t_h1']).arenaTag).toEqual({ text: 'arena:unknown', title: 'Arena candidate', role: 'candidate' })
+    // The tagged card is not one of the API arena's (barrier-scrubbed) participants, so it stays a stage row.
+    expect(sec.ledger.map(r => [r.id, r.role, r.name])).toEqual([['t_h1', 'stage', 'Investigate'], [null, 'candidate', 'anthropic'], [null, 'judge', 'unknown']])
   })
 
   test('the sidebar trail strip reuses evidence pills with warn / info tones and drops barrier keys', () => {

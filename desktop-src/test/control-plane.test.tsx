@@ -624,7 +624,7 @@ describe('investigation report viewer', () => {
     const { rig, tree: t0 } = mountCp()
     const btn = frameReportBtn(t0)
     expect({ text: normText(btn), cls: btn.props['className'], popup: btn.props['aria-haspopup'], title: btn.props['title'] })
-      .toEqual({ text: 'Open report', cls: 'fc-sb-btn', popup: 'dialog', title: 'Open investigation.md (read-only)' })
+      .toEqual({ text: 'Open report', cls: 'fc-sb-btn fc-sb-ghost', popup: 'dialog', title: 'Open investigation.md (read-only)' })
     const r: ReportRig = { calls: [], state: null }
     const { loading, tree } = await openLoadedReport(rig, t0, r)
     expect(readModal(loading).state).toBe('loading')
@@ -844,7 +844,7 @@ describe('design approval: single-flight and idempotent retries', () => {
 
 // --- panel / arena Re-evaluate ----------------------------------------------------------------------
 
-const arenaStrip = (tree: unknown): HostNode => get(must(secOf(tree, DEST)).node, hasCls('fc-sb-arena'), 'arena strip')
+const arenaStrip = (tree: unknown): HostNode => get(must(secOf(tree, DEST)).node, hasCls('fc-sb-arena-ledger'), 'arena ledger')
 const panelStrip = (tree: unknown): HostNode => get(must(secOf(tree, PUBT)).node, n => hasCls('fc-sb-panel')(n) && !hasCls('fc-sb-arena')(n), 'panel strip')
 const reBtn = (strip: HostNode): Hit => action(strip, 're-evaluate')
 
@@ -857,17 +857,17 @@ function openStrip(m: Mounted, tree: unknown, strip: (t: unknown) => HostNode): 
 const restLog = (m: Mounted) => m.rests.map(x => ({ path: x.path, body: x.opts?.body }))
 
 describe('panel and arena Re-evaluate', () => {
-  test('arena Re-evaluate shows a busy state, then "Updated just now"', async () => {
+  test('the arena ledger header Re-check shows a busy Checking state, then "Updated just now"', async () => {
     const { rig, tree: t0 } = mountCp()
-    let tree = openStrip(rig.m, t0, arenaStrip)
+    let tree = t0
     const btn = reBtn(arenaStrip(tree)).node
-    const inTop = find(get(arenaStrip(tree), hasCls('fc-sb-strip-acts')), byAttr('data-action', 're-evaluate')) !== null
-    expect({ label: btn.props['aria-label'], text: normText(btn), inTop }).toEqual({ label: 'Re-evaluate arena', text: 'Re-evaluate Re-check', inTop: true })
+    const inHead = find(get(arenaStrip(tree), hasCls('fc-sb-ledger-head')), byAttr('data-action', 're-evaluate')) !== null
+    expect({ label: btn.props['aria-label'], text: normText(btn), inHead }).toEqual({ label: 'Re-check arena', text: 'Re-check', inHead: true })
     rig.m.rests.length = 0
     const ra = fire(reBtn(arenaStrip(tree)))
     tree = rig.m.render()
     const busy = reBtn(arenaStrip(tree)).node
-    expect({ text: normText(busy), disabled: Boolean(busy.props['disabled']), stopped: ra.stopped }).toEqual({ text: 'Evaluating Checking', disabled: true, stopped: true })
+    expect({ text: normText(busy), disabled: Boolean(busy.props['disabled']), stopped: ra.stopped }).toEqual({ text: 'Checking', disabled: true, stopped: true })
     await Promise.all(ra.results)
     tree = rig.m.render()
     expect({ msg: normText(get(arenaStrip(tree), hasCls('fc-sb-strip-msg'))), rests: restLog(rig.m) })
