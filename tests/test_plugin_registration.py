@@ -1310,7 +1310,8 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
 # Track 4 retired spellings: Workstream Mode `kind` and the Factonio-owned Workstream `tenant`. Hermes Agent's own
 # Kanban `tenant` (`HERMES_TENANT`, `create_task(..., tenant=...)`) is guarded by `test_architecture_invariants`.
 TRACK4_RETIRED = re.compile(
-    r"--kind\b|--tenant\b|\bfactonio_start\([^)\n]*\bkind=|\bkind=[\"'](?:feature|bug|quick|refactor|perf|investigate)\b|"
+    r"--kind\b|--tenant\b|\b(?:factonio_start|start_workstream)\([^)\n]*\bkind[ \t]*=|"
+    r"\bkind[ \t]*=[ \t]*[\"'](?:feature|bug|quick|refactor|perf|investigate)\b|"
     r"\bfactonio_\w+\([^)\n]*\btenant\b|\bWORKSTREAM_KINDS\b|"
     r"\bworkstream_kind\b|\bmake_tenant\b|\bvalidate_tenant_slug\b|\bsafe_tenant_dirname\b|\bquery_tenants?_cards\b|"
     r"\bby_tenant\b|\bexclude_tenant\b|\bextra_tenant_names\b|\bTENANT_SLUG_RE\b|\bdata-tenant\b|\?tenant=|runs/<tenant>"
@@ -1321,15 +1322,18 @@ TRACK4_COMPAT_MARKER = re.compile(r"(?i)historical|retired|legacy|pre-rename")
 
 
 def track4_retired_hits(text: str, patterns: tuple[re.Pattern[str], ...] = (TRACK4_RETIRED, TRACK4_RETIRED_PROSE),
-                        exempt_line: re.Pattern[str] | None = None) -> list[str]:
-    """``"<line>: <spelling>"`` for every retired spelling outside documented read-compatibility context."""
+                        exempt_span: re.Pattern[str] | None = None) -> list[str]:
+    """``"<line>: <spelling>"`` for every retired spelling outside documented read-compatibility context.
+
+    ``exempt_span`` matches are blanked (same length, newlines kept) before scanning, so only those exact
+    spans are exempt and the rest of their line is still checked.
+    """
+    if exempt_span is not None:
+        text = exempt_span.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), text)
     hits = []
     for pattern in patterns:
         for m in pattern.finditer(text):
             start = text.rfind("\n", 0, m.start()) + 1
-            end = text.find("\n", m.end())
-            if exempt_line is not None and exempt_line.search(text[start:len(text) if end < 0 else end]):
-                continue
             if not TRACK4_COMPAT_MARKER.search(text, max(start, m.start() - 240), m.start()):
                 hits.append(f"{text.count(chr(10), 0, m.start()) + 1}: {m.group(0)}")
     return hits
@@ -1504,11 +1508,13 @@ class TestCanonicalSkillsAndGlossaryCopy(unittest.TestCase):
                         "`query_tenants_cards`", "`summary.by_tenant`", "`exclude_tenant=`", "`extra_tenant_names`",
                         "`TENANT_SLUG_RE`", 'data-tenant="ws"', "GET /trail?tenant=ws", "`runs/<tenant>/repro/`",
                         "- Workstream tenant: `ws`", "must be a tenant slug", "the Workstream Kind",
-                        '**Bug (`kind="bug"`):**', "kind='investigate'"):
+                        '**Bug (`kind="bug"`):**', "kind='investigate'", 'factonio_start(repo="a/b", kind = "bug")',
+                        'start_workstream(kind="bug")', "factonio_start(repo, kind\t=mode)", "kind = 'perf'"):
             with self.subTest(retired=retired):
                 self.assertEqual(len(track4_retired_hits(retired)), 1, retired)
         for allowed in ("hermes factonio start <repo> <request> --mode bug", "`trail --audit --workstream <w>`",
                         'factonio_start(repo="a/b", mode="bug")', 'kanban_block(kind="needs_input")',
+                        'start_workstream(mode = "bug")', 'kanban_block(kind = "needs_input")',
                         "`workstream_mode`", "`by_workstream`", "`runs/<workstream>/repro/`", "`_WORKSTREAM_KINDS`",
                         "a historical `?tenant=` link still resolves", "the retired `--tenant` flag exits 2",
                         "legacy `workstream_kind` / `by_tenant` fields", "`kanban_list(tenant=...)`"):

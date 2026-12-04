@@ -1599,7 +1599,7 @@ class TestRetiredTenantInputs(unittest.TestCase):
             self.assertFalse((home / "plugin-data" / "factonio" / "trail.db").exists())
 
     # Explicit read-only compatibility helpers fold a pre-rename gateway's wire keys onto the canonical ones.
-    DESKTOP_COMPAT_HELPERS = re.compile(r"\b(?:canonicalField|withCanonicalKey|canonicalParam|routeQueryParam)\(")
+    DESKTOP_COMPAT_HELPERS = re.compile(r"\b(?:canonicalField|withCanonicalKey|canonicalParam|routeQueryParam)\([^()\n]*\)")
     _SOURCE_SKIP = {"tests", "node_modules", "__pycache__", "desktop", "templates"}
     # The one pre-existing visible copy left for follow-up t_95c51393 (no-visual-change Unit): exactly
     # once, in this file only. Delete this pin when that follow-up rewrites the copy.
@@ -1611,7 +1611,7 @@ class TestRetiredTenantInputs(unittest.TestCase):
         pinned_path, pinned_copy = self.LEGACY_DESKTOP_COPY
         if rel == pinned_path:
             text = text.replace(pinned_copy, "", 1)  # a duplicate stays and is reported
-        return track4_retired_hits(text, exempt_line=self.DESKTOP_COMPAT_HELPERS)
+        return track4_retired_hits(text, exempt_span=self.DESKTOP_COMPAT_HELPERS)
 
     def test_python_modules_and_desktop_source_have_no_track4_retired_spellings(self):
         from tests.test_plugin_registration import track4_retired_hits
@@ -1644,7 +1644,11 @@ class TestRetiredTenantInputs(unittest.TestCase):
                           ("desktop-src/components/Card.tsx", "<div data-tenant={ws}>\n"),
                           (pinned_path, line + line),
                           ("desktop-src/pure/cards.ts", line),
-                          ("desktop-src/pure/trail.ts.bak", line)):
+                          ("desktop-src/pure/trail.ts.bak", line),
+                          ("desktop-src/api/cards.ts", "const by = canonicalField(s, 'by_workstream', 'by_tenant'); "
+                                                       'const label = "Workstream tenant";\n'),
+                          ("desktop-src/api/cards.ts", "const k = canonicalField(s, 'mode', 'kind'); const t = by_tenant\n"),
+                          ("desktop-src/api/cards.ts", "const k = canonicalField(s, f('x'), 'by_tenant')\n")):
             with self.subTest(source=rel, text=text):
                 self.assertEqual(len(self._desktop_retired_hits(rel, text)), 1)
         self.assertEqual(self._desktop_retired_hits(pinned_path, "// ok\n" + line), [])
