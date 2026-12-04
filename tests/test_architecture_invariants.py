@@ -688,7 +688,7 @@ class TestQualityFloor(unittest.TestCase):
             if tok.type != tokenize.COMMENT:
                 continue
             comment = tok.string.lower()
-            if re.search(r"#\s*noqa\b", comment):
+            if re.search(r"#\s*(?:(?:ruff|flake8)\s*:\s*)?noqa\b", comment):
                 noqa.append(tok.start[0])
             if re.search(r"#\s*type:\s*ignore\b", comment):
                 type_ignore.append(tok.start[0])
@@ -711,8 +711,15 @@ class TestQualityFloor(unittest.TestCase):
         self.assertEqual(stale, [], f"stale TYPE_IGNORE_RATCHET entries, tighten: {stale}")
 
     def test_suppression_scanner_ignores_strings_and_catches_comments(self):
-        src = 'x = "# noqa: C901"\ny = "# type: ignore"\nz = 1  # noqa: F401\nw = 2  # type: ignore[misc]\n'
-        self.assertEqual(self._scan_suppressions(src), ([3], [4]))
+        src = (
+            'x = "# noqa: C901"\n'
+            'y = "# type: ignore"\n'
+            "z = 1  # noqa: F401\n"
+            "w = 2  # type: ignore[misc]\n"
+            "# ruff: noqa: C901\n"
+            "# flake8: noqa\n"
+        )
+        self.assertEqual(self._scan_suppressions(src), ([3, 5, 6], [4]))
 
     def test_ci_ruff_label_matches_pyproject_complexity(self):
         max_cc = self.pyproject["tool"]["ruff"]["lint"]["mccabe"]["max-complexity"]
@@ -1008,11 +1015,37 @@ def _scan_live_dogfood_calls(source: str) -> list[str]:
 _REAL_HOME_CALLS = frozenset({"Path.home", "pathlib.Path.home", "os.path.expanduser", "expanduser"})
 
 
+def _import_alias_map(tree: ast.AST) -> dict[str, str]:
+    aliases: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                aliases[a.asname or a.name.split(".")[0]] = a.name
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            for a in node.names:
+                aliases[a.asname or a.name] = f"{node.module}.{a.name}"
+    return aliases
+
+
+def _resolve_dotted(dotted: str, aliases: dict[str, str]) -> str:
+    head, sep, tail = dotted.partition(".")
+    mapped = aliases.get(head)
+    return f"{mapped}{sep}{tail}" if mapped else dotted
+
+
 def _scan_real_home_calls(source: str) -> list[str]:
-    """Lines calling ``Path.home()`` or ``os.path.expanduser()`` directly in tests instead of
+    """Lines calling ``Path.home()`` or ``os.path.expanduser()`` (even via import aliases) in tests instead of
     ``tests._env.isolated_hermes_home()``."""
-    found = {f"line {c.lineno}: direct home lookup ({_dotted(c.func)})"
-             for c in _calls(source) if _dotted(c.func) in _REAL_HOME_CALLS}
+    tree = ast.parse(source)
+    aliases = _import_alias_map(tree)
+    found = set()
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        raw = _dotted(node.func)
+        resolved = _resolve_dotted(raw, aliases)
+        if raw in _REAL_HOME_CALLS or resolved in _REAL_HOME_CALLS:
+            found.add(f"line {node.lineno}: direct home lookup ({resolved})")
     return sorted(found, key=lambda s: (int(s.split()[1].rstrip(":")), s))
 
 
@@ -1211,15 +1244,29 @@ class TestTestRuntimeAndDogfoodBoundaries(unittest.TestCase):
         self.assertEqual(_scan_live_dogfood_calls(_CLEAN_SOURCE), [])
 
     def test_no_test_calls_real_home_directory_helpers(self):
-        found = {rel: hits for rel, p in _python_tests().items()
+        targets = dict(_python_tests())
+        for extra in sorted((ROOT / "tests").rglob("*.py")):
+            rel = extra.relative_to(ROOT).as_posix()
+            if rel != "tests/_env.py" and rel not in targets:
+                targets[rel] = extra
+        found = {rel: hits for rel, p in sorted(targets.items())
                  if (hits := _scan_real_home_calls(p.read_text(encoding="utf-8")))}
         self.assertEqual(found, {}, "use tests._env.isolated_hermes_home() instead of Path.home()/expanduser()")
 
     def test_real_home_scanner_catches_calls_and_ignores_strings(self):
-        bad = "p = Path.home()\nq = os.path.expanduser('~/.hermes')\n"
+        bad = (
+            "import pathlib as pl\n"
+            "from os.path import expanduser as exp\n"
+            "p = Path.home()\n"
+            "q = os.path.expanduser('~/.hermes')\n"
+            "r = pl.Path.home()\n"
+            "s = exp('~/.hermes')\n"
+        )
         self.assertEqual(_scan_real_home_calls(bad), [
-            "line 1: direct home lookup (Path.home)",
-            "line 2: direct home lookup (os.path.expanduser)",
+            "line 3: direct home lookup (Path.home)",
+            "line 4: direct home lookup (os.path.expanduser)",
+            "line 5: direct home lookup (pathlib.Path.home)",
+            "line 6: direct home lookup (os.path.expanduser)",
         ])
         self.assertEqual(_scan_real_home_calls('s = "Path.home() ~/.hermes"\n'), [])
 

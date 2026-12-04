@@ -805,16 +805,31 @@ class TestValidatorBarrierDiagnostics(unittest.TestCase):
         from factonio import validators
         from factonio.vocabulary import contains_holdout_reference
 
-        tainted = ("holdout/private", ["holdout/s1.md"], {"k": "HoLdOuT/x"})
+        tainted = (
+            "holdout/private",
+            "hol\tdout/private",
+            "hol\x00dout/private",
+            b"hol\tdout/private",
+            ["hol\tdout/s1.md"],
+            {"k": "hol\x00dout/x"},
+            {"hol\tdout/x": 1},
+            [[[[[[[[["deep"]]]]]]]]],
+        )
         for bad in tainted:
             for fn in (validators.validate_full_sha, validators.validate_pr_number, validators.validate_retry_limit):
                 with self.subTest(fn=fn.__name__, bad=bad), self.assertRaises(ValueError) as ctx:
                     fn(bad)
+                self.assertIn("<redacted>", str(ctx.exception))
                 self.assertFalse(contains_holdout_reference(str(ctx.exception)), str(ctx.exception))
-        for bad_branch in ("-holdout/x", "a..holdout", "holdout bad", "holdout\n1", ["holdout/x"]):
+        for bad_branch in ("-holdout/x", "a..holdout", "holdout bad", "hold\tout/x", "hol\x00dout/x", ["hold\tout/x"]):
             with self.subTest(branch=bad_branch), self.assertRaises(ValueError) as ctx:
                 validators.validate_default_branch(bad_branch)
+            self.assertIn("<redacted>", str(ctx.exception))
             self.assertFalse(contains_holdout_reference(str(ctx.exception)), str(ctx.exception))
+        # Non-sensitive diagnostics keep their exact repr.
+        with self.assertRaises(ValueError) as ctx:
+            validators.validate_retry_limit("abc")
+        self.assertIn("'abc'", str(ctx.exception))
 
 
 if __name__ == "__main__":

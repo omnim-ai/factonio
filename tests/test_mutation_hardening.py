@@ -1671,14 +1671,23 @@ class TestUnitRetryClosureHardening(unittest.TestCase):
         from factonio import validators
         from factonio.vocabulary import contains_holdout_reference
 
-        for fn in (validators.validate_full_sha, validators.validate_pr_number, validators.validate_retry_limit):
-            with self.assertRaises(ValueError) as ctx:
-                fn(["holdout/secret"])
-            self.assertFalse(contains_holdout_reference(str(ctx.exception)))
-        for bad_branch in ("-holdout/x", "a..holdout", "holdout x", "holdout\nx", ["holdout/x"]):
+        deep: Any = "x"
+        for _ in range(9):
+            deep = [deep]
+        for bad in ("hol\tdout/secret", "hol\x00dout/secret", b"hol\tdout/secret", ["hol\tdout/secret"], {"hol\tdout/x": 1}, {"k": "hol\x00dout"}, deep):
+            for fn in (validators.validate_full_sha, validators.validate_pr_number, validators.validate_retry_limit):
+                with self.assertRaises(ValueError) as ctx:
+                    fn(bad)
+                self.assertIn("<redacted>", str(ctx.exception))
+                self.assertFalse(contains_holdout_reference(str(ctx.exception)))
+        for bad_branch in ("-holdout/x", "a..holdout", "holdout x", "hold\tout/x", "hol\x00dout/x", ["hold\tout/x"]):
             with self.assertRaises(ValueError) as ctx:
                 validators.validate_default_branch(bad_branch)
+            self.assertIn("<redacted>", str(ctx.exception))
             self.assertFalse(contains_holdout_reference(str(ctx.exception)))
+        with self.assertRaises(ValueError) as ctx:
+            validators.validate_retry_limit({"clean": [1, b"ok"]})
+        self.assertIn("'clean'", str(ctx.exception))
 
 
 if __name__ == "__main__":

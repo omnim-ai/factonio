@@ -102,25 +102,47 @@ function isMemberCall(node: ts.CallExpression, obj: string, prop: string): boole
     && expr.expression.text === obj && expr.name.text === prop;
 }
 
-function hasNumericSeedProp(source: ts.SourceFile): boolean {
-  let found = false;
+function unwrapExpr(node: ts.Expression): ts.Expression {
+  let cur = node;
+  while (ts.isAsExpression(cur) || ts.isSatisfiesExpression(cur) || ts.isParenthesizedExpression(cur)) {
+    cur = cur.expression;
+  }
+  return cur;
+}
+
+function objectHasNumericSeed(node: ts.Expression): boolean {
+  const expr = unwrapExpr(node);
+  if (!ts.isObjectLiteralExpression(expr)) return false;
+  return expr.properties.some(
+    p => ts.isPropertyAssignment(p) && ts.isIdentifier(p.name) && p.name.text === "seed"
+      && ts.isNumericLiteral(unwrapExpr(p.initializer)),
+  );
+}
+
+function collectSeededBindings(source: ts.SourceFile): ReadonlySet<string> {
+  const seeded = new Set<string>();
   const walk = (node: ts.Node): void => {
-    if (found) return;
-    if (ts.isPropertyAssignment(node) && ts.isIdentifier(node.name) && node.name.text === "seed"
-      && ts.isNumericLiteral(node.initializer)) {
-      found = true;
-      return;
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer !== undefined) {
+      if (objectHasNumericSeed(node.initializer)) seeded.add(node.name.text);
     }
     ts.forEachChild(node, walk);
   };
   walk(source);
-  return found;
+  return seeded;
 }
 
-function pureTestViolation(node: ts.Node, hasSeed: boolean): Violation["rule"] | undefined {
+function callHasSeed(node: ts.CallExpression, seededBindings: ReadonlySet<string>): boolean {
+  const opts = node.arguments[1];
+  if (opts === undefined) return false;
+  const expr = unwrapExpr(opts);
+  if (objectHasNumericSeed(expr)) return true;
+  return ts.isIdentifier(expr) && seededBindings.has(expr.text);
+}
+
+function pureTestViolation(node: ts.Node, seededBindings: ReadonlySet<string>): Violation["rule"] | undefined {
   if (!ts.isCallExpression(node)) return undefined;
   if (isMemberCall(node, "Math", "random")) return "pure-test-no-math-random";
-  if (isMemberCall(node, "fc", "assert") && (node.arguments.length < 2 || !hasSeed)) return "pure-test-seeded-fc";
+  if (isMemberCall(node, "fc", "assert") && !callHasSeed(node, seededBindings)) return "pure-test-seeded-fc";
   return undefined;
 }
 
@@ -147,12 +169,12 @@ export function sdkViolations(file: string, text: string): Violation[] {
   const found: Violation[] = [];
   const checkPureTest = PURE_RE.test(file) && TEST_RE.test(file);
   const checkLegacyNullish = !TEST_RE.test(file);
-  const hasSeed = checkPureTest ? hasNumericSeedProp(source) : false;
+  const seededBindings = checkPureTest ? collectSeededBindings(source) : new Set<string>();
   const visit = (node: ts.Node): void => {
     const use = sdkUse(node);
     const rule = use !== undefined
       ? ruleFor(file, use)
-      : (checkPureTest ? pureTestViolation(node, hasSeed) : (checkLegacyNullish && isLegacyNullishFallback(node) ? "no-legacy-nullish-fallback" : undefined));
+      : (checkPureTest ? pureTestViolation(node, seededBindings) : (checkLegacyNullish && isLegacyNullishFallback(node) ? "no-legacy-nullish-fallback" : undefined));
     if (rule !== undefined) {
       const line = source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
       found.push({ file, line, rule, text: node.getText(source).split("\n")[0] ?? "" });

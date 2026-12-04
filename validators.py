@@ -16,10 +16,28 @@ from typing import Any, Callable, Mapping, Optional
 from .vocabulary import contains_holdout_reference
 
 
+_HOLD_DEPTH_LIMIT = 8
+
+
+def _has_holdout(value: Any, depth: int = 0) -> bool:
+    """True when ``value`` (or any nested key/element within depth limit) carries a Holdout reference."""
+    if depth > _HOLD_DEPTH_LIMIT:
+        return True
+    if isinstance(value, str):
+        return contains_holdout_reference(value)
+    if isinstance(value, bytes):
+        return contains_holdout_reference(value.decode("utf-8", errors="replace"))
+    if isinstance(value, Mapping):
+        return any(_has_holdout(k, depth + 1) or _has_holdout(v, depth + 1) for k, v in value.items())
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return any(_has_holdout(item, depth + 1) for item in value)
+    return False
+
+
 def _safe_repr(value: Any) -> str:
     """Fail-closed barrier-safe ``repr(value)`` so rejected inputs never echo Holdout references."""
     raw = repr(value)
-    return "<redacted>" if contains_holdout_reference(raw) else raw
+    return "<redacted>" if (_has_holdout(value) or contains_holdout_reference(raw)) else raw
 
 # A full commit id: SHA-1 (40 hex) or SHA-256 (64 hex). Callers lowercase before storing.
 FULL_SHA_RE = re.compile(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}")
