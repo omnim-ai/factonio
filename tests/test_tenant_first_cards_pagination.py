@@ -389,6 +389,26 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
         self.assertEqual((stray["has_stray_running"], stray["can_archive"], stray["state"]), (True, False, "active"))
         self.assertEqual(empty_session()["counts"]["total_cards"], 0)
 
+    def test_repo_prefers_resolved_meta_then_normalized_longest_prefix(self):
+        cards = [_wire("d", "define", at=1)]
+        cases = [
+            ({"repo": "acme/web"}, ["acme/api"], "acme/web"),          # resolved pre-PR repo wins
+            ({"repo": "acme/holdout-x"}, ["acme/api"], None),          # tainted resolved value: fail closed
+            ({"repo": "not a repo"}, ["acme/api"], None),              # malformed resolved value: fail closed
+            ({"repo": None}, ["acme/api"], None),                      # served null is authoritative
+            ({}, ["Acme/API"], "Acme/API"),                            # legacy meta: case-insensitive prefix
+            (None, ["acme/api", "acme/api-v2"], "acme/api-v2"),        # longest prefix wins
+            (None, ["acme/my.api"], None),                              # `acme-my-api-` does not prefix
+            (None, ["acme/holdout-api", "x", 7], None),                 # tainted / invalid candidates skipped
+        ]
+        for meta, repos, expected in cases:
+            with self.subTest(meta=meta, repos=repos):
+                self.assertEqual(self._ws(cards, meta, workstream="acme-api-v2-feature", repos=repos)["repo"],
+                                 expected)
+        self.assertEqual(self._ws(cards, None, workstream="acme-my-api-x", repos=["acme/my.api"])["repo"],
+                         "acme/my.api")
+        self.assertIsNone(self._ws(cards, None, workstream="acme-api-", repos=["acme/api"])["repo"])
+
     def test_local_branch_ready_to_publish_and_panel_consensus(self):
         target = {"repo": "acme/api", "branch": "feat/x", "head_sha": SHA}
         lanes = [_wire(f"v{i}", "verify-code", at=2 + i, local_target=target, verdict="pass", panel_id="vp_1",
@@ -604,6 +624,90 @@ class TestWorkstreamsApi(unittest.TestCase):
             self.assertEqual(len(limited["cards"]), 1)
             self.assertEqual(set(limited["workstreams"]), {"acme-api-alpha", "acme-api-beta", "acme-api-sub"})
             self.assertEqual(client.get("/api/plugins/factonio/cards?limit=2001").status_code, 422)
+
+    def _seed_repo_board(self, home: Path, cards: dict[str, tuple[str, Any]], registry: Any) -> Path:
+        """``{workstream: (card body, run metadata)}`` running define cards in ``sess_r`` plus a ``repos.json``."""
+        data = home / "plugin-data" / "factonio"
+        data.mkdir(parents=True)
+        (data / "repos.json").write_text(registry if isinstance(registry, str) else json.dumps(registry), "utf-8")
+        now = time.time() - 1_000.0
+        with contextlib.closing(_init_kanban_db(home / "kanban.db")) as conn:
+            for i, (ws, (body, run_meta)) in enumerate(cards.items()):
+                _insert_card(conn, task_id=f"t_{i}", title="[define] D", workstream=ws, session_id="sess_r",
+                             skill="factonio:define", created_at=now + i, status="running", body=body,
+                             run_meta=run_meta)
+            conn.commit()
+        return data
+
+    def test_pre_pr_repo_resolves_in_chain_order_and_fails_closed(self):
+        from factonio import metrics, trail
+
+        local = {"publish_policy": "ask", "repo": "acme/local", "branch": "feat/x", "base_branch": "main",
+                 "head_sha": "a" * 40}
+        stamp = "- Repository: `{}` (`/src`)\n".format
+        cards = {  # workstream: (body, run metadata), trail slug, expected repo
+            "ws-stamp": ((stamp("acme/web"), None), "acme-api", "acme/web"),        # card stamp beats trail
+            "ws-local": ((stamp("acme/web"), local), None, "acme/local"),           # local target beats stamp
+            "ws-trail": (("- Repository: `not a repo`\n", None), "acme-api", "acme/api"),  # registered slug
+            "ws-raw": (("", None), "Acme/Raw", "Acme/Raw"),                          # public unregistered path
+            "acme-api-feature": (("", None), None, "acme/api"),                     # registered prefix
+            "ws-none": (("", None), "unregistered-slug", None),
+            "ws-taint": ((stamp("acme/holdout-x"), None), "acme-api", None),        # no fallthrough past taint
+            "ws-taint-slug": (("", None), "taint", None),                           # registered tainted repo
+            "taint-feature": (("", None), None, None),                              # tainted registered prefix
+        }
+        with isolated_hermes_home() as home:
+            data = self._seed_repo_board(home, {ws: c[0] for ws, c in cards.items()},
+                                         {"acme-api": {"repo": "acme/api", "max_retries": 2},
+                                          "taint": {"repo": "acme/holdout-x"}})
+            for ws, (_card, slug, _want) in cards.items():
+                if slug:
+                    trail.log_decision("start_workstream", workstream=ws, repo_slug=slug)
+            stores = [home / "kanban.db", data / "repos.json", trail.trail_db_path()]
+            before = [p.read_bytes() for p in stores]
+            expected = {ws: want for ws, (_c, _s, want) in cards.items()}
+            client = _api_client()
+            with mock.patch.object(metrics, "_open_ro", wraps=metrics.open_kanban_ro) as opener:
+                summary = client.get("/api/plugins/factonio/workstreams?session_id=sess_r").json()
+                self.assertEqual(opener.call_count, 1)
+            self.assertEqual({w["workstream"]: w["repo"] for w in summary["workstreams"]}, expected)
+            for limit in (1, 100):
+                page = client.get(f"/api/plugins/factonio/cards?session_id=sess_r&limit={limit}").json()
+                self.assertEqual({ws: e["repo"] for ws, e in page["workstreams"].items()}, expected, limit)
+            for ws, want in expected.items():
+                scoped = client.get(f"/api/plugins/factonio/cards?workstream={ws}&session_id=sess_r").json()
+                self.assertEqual(scoped["workstreams"][ws]["repo"], want, ws)
+                self.assertTrue(all(c["pr"] is None for c in scoped["cards"]), ws)
+            # The retry budget walks the same chain but only stops at a *registered* repo (the trail slug here).
+            self.assertEqual((page["workstreams"]["ws-stamp"]["max_retries"],
+                              page["workstreams"]["ws-trail"]["max_retries"]), (2, 2))
+            self.assertNotIn("holdout", json.dumps(summary).lower())
+            self.assertEqual([p.read_bytes() for p in stores], before)
+
+    def test_pre_pr_repo_degrades_on_unreadable_stores(self):
+        with isolated_hermes_home() as home:
+            data = self._seed_repo_board(home, {"ws-stamp": ("- Repository: `acme/web`\n", None),
+                                                "acme-api-feature": ("", None)}, "{not json")
+            (data / "trail.db").write_bytes(b"not sqlite" * 50)
+            before = sorted((p.name, p.read_bytes()) for p in data.iterdir())
+            client = _api_client()
+
+            def repos() -> dict[str, Any]:
+                resp = client.get("/api/plugins/factonio/workstreams?session_id=sess_r")
+                self.assertEqual(resp.status_code, 200, resp.text)
+                return {w["workstream"]: w["repo"] for w in resp.json()["workstreams"]}
+
+            self.assertEqual(repos(), {"ws-stamp": "acme/web", "acme-api-feature": None})
+            with mock.patch("factonio.metrics.cards.query_workstreams_cards", return_value=("unreadable", {}, {})):
+                self.assertEqual(repos(), {"ws-stamp": None, "acme-api-feature": None})
+            (home / "kanban.db").chmod(0o000)
+            try:
+                self.assertEqual(repos(), {})
+                resp = client.get("/api/plugins/factonio/cards?workstream=ws-stamp")
+                self.assertEqual((resp.status_code, resp.json()["workstreams"]["ws-stamp"]["repo"]), (200, None))
+            finally:
+                (home / "kanban.db").chmod(0o600)
+            self.assertEqual(sorted((p.name, p.read_bytes()) for p in data.iterdir()), before)
 
     def test_ascii_whitespace_workstreams_are_ungrouped_on_both_routes(self):
         with isolated_hermes_home() as home:

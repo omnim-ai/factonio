@@ -33,7 +33,7 @@ from ..store_kanban import (
     read_snapshot,
 )
 from ..trail import merge_live_gates
-from ..validators import OWNER_REPO_RE, SLUG_RE, safe_workstream_dirname
+from ..validators import OWNER_REPO_RE, SLUG_RE, safe_workstream_dirname, validate_repo_path
 from ..verification import (
     card_targets,
     card_verdict,
@@ -222,6 +222,15 @@ def _body_repo(card: Mapping[str, Any]) -> Optional[str]:
     return match.group(1).strip() if match else None
 
 
+def _repo_needles(cards_newest_first: Sequence[Mapping[str, Any]], trail_repo: Optional[str]) -> Iterable[Optional[str]]:
+    """The shared repo resolution chain: each card's PR / local target then ``- Repository:`` stamp, then the
+    trail slug (the registered workstream prefix is the callers' last fallback)."""
+    for card in cards_newest_first:
+        yield _card_repo(card)
+        yield _body_repo(card)
+    yield trail_repo
+
+
 def _resolve_repo_max_retries(
     workstream: str,
     cards_for_workstream: Sequence[Mapping[str, Any]],
@@ -235,18 +244,43 @@ def _resolve_repo_max_retries(
     ``None`` when no registered repo resolves or the configured budget is not a positive ``int``
     (``default_max`` is already ``None`` when config.yaml is corrupt or unreadable).
     """
-    card_infos = (
-        _registered_repo(needle, repos) for card in cards_for_workstream for needle in (_card_repo(card), _body_repo(card))
-    )
-    info = (
-        next((i for i in card_infos if i is not None), None)
-        or _registered_repo(trail_repo, repos)
-        or _workstream_prefix_repo(workstream.lower(), repos)
-    )
+    infos = (_registered_repo(needle, repos) for needle in _repo_needles(cards_for_workstream, trail_repo))
+    info = next((i for i in infos if i is not None), None) or _workstream_prefix_repo(workstream.lower(), repos)
     if info is None:
         return None
     # A present key is authoritative (explicit null fails closed); only an omitted key inherits the default.
     return resolve_repo_max_retries(info, default_max=default_max)
+
+
+def _repo_path(value: Any) -> Optional[str]:
+    try:
+        return validate_repo_path(value)
+    except ValueError:
+        return None
+
+
+def _resolve_workstream_repo(
+    workstream: str,
+    cards_for_workstream: Sequence[Mapping[str, Any]],
+    trail_repo: Optional[str],
+    repos: Mapping[str, Any],
+) -> Optional[str]:
+    """Public ``owner/repo`` of the workstream, PR or not: the first `_repo_needles` value that is (or names a
+    registered slug of) a valid repo path, else the registered repo whose prefix names the workstream.
+
+    Fails closed to ``None`` when nothing resolves or the first barrier-tainted candidate is reached.
+    """
+    for needle in _repo_needles(cards_for_workstream, trail_repo):
+        if needle is None:
+            continue
+        info = _registered_repo(needle, repos)
+        candidate = info.get("repo") if info is not None else needle
+        if contains_holdout_reference(needle) or contains_holdout_reference(candidate):
+            return None
+        if (repo := _repo_path(candidate)) is not None:
+            return repo
+    info = _workstream_prefix_repo(workstream.lower(), repos)
+    return _repo_path(info.get("repo")) if info is not None else None
 
 
 def _repo_cards(snapshot: WorkstreamSnapshot, page_cards: Sequence[Mapping[str, Any]]) -> Sequence[Mapping[str, Any]]:
@@ -411,7 +445,7 @@ def _resolve_workstreams(
     assignee: str = WORKER_PROFILE,
     snapshots: Optional[Mapping[str, WorkstreamSnapshot]] = None,
 ) -> dict[str, dict[str, Any]]:
-    """``{workstream: {mode, read_only, report_exists, max_retries, merged_prs,
+    """``{workstream: {mode, read_only, report_exists, repo, max_retries, merged_prs,
     mechanical_verifications, closed, closed_reason, units, planned_units, governing_trail}}``; ``mechanical_verifications`` merges completed receipts with
     active live Mechanical Verification progress per ``(repo_slug, target)`` (`merge_live_gates`); ``governing_trail``
     is every panel, design and merged-PR `trail.db` row of the workstream, unwindowed and projected to its allowlisted
@@ -450,8 +484,10 @@ def _resolve_workstreams(
         if mode == "investigate":
             entry["read_only"] = True
             entry["report_exists"] = _report_exists(runs_root, workstream)
+        repo_cards = _repo_cards(snapshot, page_by_workstream.get(workstream, []))
+        entry["repo"] = _resolve_workstream_repo(workstream, repo_cards, trail_repos.get(workstream), repos)
         entry["max_retries"] = _resolve_repo_max_retries(
-            workstream, _repo_cards(snapshot, page_by_workstream.get(workstream, [])), trail_repos.get(workstream), repos, default_max
+            workstream, repo_cards, trail_repos.get(workstream), repos, default_max
         )
         entry["merged_prs"] = merged.get(workstream, [])
         entry["mechanical_verifications"] = merge_live_gates(gates.get(workstream, []), live.get(workstream, []))

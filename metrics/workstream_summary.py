@@ -1008,14 +1008,20 @@ def _latest_activity(cards: Sequence[Card]) -> float:
     return max((_num(c.get("started_at")) or _num(c.get("created_at")) for c in cards), default=0.0)
 
 
-def _ws_repo(workstream: str, repos: Iterable[str]) -> Optional[str]:
-    """The ``owner/repo`` whose ``owner-name-`` prefix names ``workstream`` (desktop `wsName`), else ``None``."""
-    for repo in repos:
-        owner, _, name = repo.partition("/")
-        prefix = f"{owner}-{name}-"
-        if owner and name and workstream.startswith(prefix) and len(workstream) > len(prefix):
-            return repo
-    return None
+def _repo_kebab(repo: str) -> str:
+    """`make_workstream`'s lowercase kebab base of a repo path (``Acme/My.API`` -> ``acme-my-api``)."""
+    return re.sub(r"[^a-z0-9-]+", "-", repo.lower()).strip("-")
+
+
+def _ws_repo(workstream: str, meta: Mapping[str, Any], repos: Iterable[str]) -> Optional[str]:
+    """`GET /cards` ``workstreams[workstream].repo`` when served (authoritative: ``null``, invalid or tainted fail
+    closed), else the longest public repo whose kebab ``owner-name-`` prefix names ``workstream`` (desktop `wsName`)."""
+    if "repo" in meta:
+        resolved = meta["repo"]
+        return resolved if isinstance(resolved, str) and _is_repo_path(resolved) else None
+    prefixed = ((len(base), repo) for repo in repos if isinstance(repo, str) and _is_repo_path(repo)
+                for base in (_repo_kebab(repo) + "-",) if workstream.startswith(base) and len(workstream) > len(base))
+    return max(prefixed, default=(0, None))[1]
 
 
 def _partition(scope: _Scope, meta: Mapping[str, Any], panels: Panels
@@ -1056,7 +1062,7 @@ def summarize_workstream(workstream: str, cards: Sequence[Card], meta: Optional[
     return {
         "workstream": workstream,
         "display_name": served_line(meta.get("display_name"), MAX_NAME_CHARS),
-        "repo": _ws_repo(workstream, repos),
+        "repo": _ws_repo(workstream, meta, repos),
         "mode": meta.get("mode"),
         **{field: meta.get(field) for field in _META_FIELDS},
         "read_only": meta.get("read_only") is True,
