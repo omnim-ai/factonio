@@ -26,7 +26,9 @@ from ..harness_profiles import (
 )
 from .approval import enforce_harness_approval, require_harness_approved, resolve_approval_key
 from .detect import DOCTOR_TOOL_CHECKS, build_feature_map, detect_repo_profile
+from .loosening import committed_text
 from .markdown import render_verify_md, update_verify_md_schema_line
+from .mechanical_verify import setup_index_listing, setup_mutation_error
 from .runtime import (
     atomic_write,
     discover_harness,
@@ -54,8 +56,10 @@ from .schema import (
     DEFAULT_SETUP_TIMEOUT,
     ENV_EXIT_CODES,
     HARNESS_DIR_NAME,
+    HARNESS_JSON_NAME,
     HARNESS_SCHEMA_VERSION,
     V3_ONLY_MANIFEST_KEYS,
+    VERIFY_MD_NAME,
     as_dict,
     fmt_cmd,
     is_str_list,
@@ -613,43 +617,62 @@ def red_failure_error(res: dict[str, Any]) -> Optional[str]:
     return None
 
 
-def red_setup_plan(root: Path) -> Optional[dict[str, Any]]:
-    """The live harness's setup (``{manifest, steps, timeout, cache_env, legacy}``) `prove_red_before_green` runs
-    in the base worktree before the command, or ``None`` when it declares none; ``ValueError`` (fail closed) on
-    invalid setup fields."""
-    manifest = discover_harness(root)["manifest"]
-    if not isinstance(manifest, dict):
+def red_setup_plan(root: Path, base_sha: str) -> Optional[dict[str, Any]]:
+    """The base commit's own committed harness setup (``{manifest, snapshot, steps, timeout, cache_env, legacy}``)
+    `prove_red_before_green` runs in the base worktree before the command, or ``None`` when ``base_sha`` commits no
+    harness.json or no setup; ``ValueError`` (fail closed) on an unreadable, non-object or invalid committed setup."""
+    try:
+        text = committed_text(root, base_sha, f"{HARNESS_DIR_NAME}/{HARNESS_JSON_NAME}", strict=True)
+        md_text = committed_text(root, base_sha, f"{HARNESS_DIR_NAME}/{VERIFY_MD_NAME}", strict=True)
+    except OSError as exc:
+        raise ValueError(f"prove-red cannot read the base harness: {exc}") from exc
+    if text is None:
         return None
+    try:
+        manifest = json.loads(text)
+    except ValueError:
+        manifest = None
+    if not isinstance(manifest, dict):
+        raise ValueError("prove-red refuses a base harness.json that is not a JSON object")
     errors = setup_command_errors(manifest) + version_key_errors(manifest)
     if errors:
-        raise ValueError(f"prove-red refuses a harness with invalid setup fields: {'; '.join(errors)}")
+        raise ValueError(f"prove-red refuses a base harness with invalid setup fields: {'; '.join(errors)}")
     steps = normalize_setup_steps(manifest)
     if not steps:
         return None
-    return {"manifest": manifest, "steps": steps, "timeout": manifest.get("setup_timeout", DEFAULT_SETUP_TIMEOUT),
+    return {"manifest": manifest, "snapshot": (manifest, md_text), "steps": steps,
+            "timeout": manifest.get("setup_timeout", DEFAULT_SETUP_TIMEOUT),
             "cache_env": effective_stack_metadata(manifest)["cache_env"], "legacy": "setup_steps" not in manifest}
 
 
 def red_setup_unapproved(repo_spec: str, root: Path, plan: Optional[dict[str, Any]]) -> Optional[str]:
-    """Why the owner has not approved the setup ``plan`` (its steps, ``cache_env`` and ``runtime``), else None."""
+    """Why the owner has not approved the base's setup ``plan`` (its committed harness, steps, ``cache_env`` and
+    ``runtime``), else None."""
     if plan is None:
         return None
-    verdict = require_harness_approved(root, approval_key=resolve_approval_key(repo_spec),
+    verdict = require_harness_approved(root, approval_key=resolve_approval_key(repo_spec), snapshot=plan["snapshot"],
                                        **execution_approval_kwargs(plan["manifest"], plan["steps"]))
     return None if verdict["approved"] else str(verdict["error"])
 
 
-def run_red_setup(wt: Path, plan: Optional[dict[str, Any]], result: dict[str, Any]) -> bool:
-    """Run the approved setup ``plan`` in the base worktree ``wt``; a setup failure is recorded as an error (never
-    as a red proof) and returns False so the command is not run at the base."""
+def run_red_setup(wt: Path, base_sha: str, plan: Optional[dict[str, Any]], result: dict[str, Any]) -> bool:
+    """Run the approved base setup ``plan`` in the pristine base worktree ``wt`` (before the test files are
+    overlaid); a setup failure, or a setup that changed a tracked file, the index, ``HEAD`` or the harness, is recorded
+    as an error (never as a red proof) and returns False so the command is not run at the base."""
     if plan is None:
         return True
+    index_before = setup_index_listing(wt)
     res = run_setup_steps(wt, plan["steps"], plan["timeout"], cache_env=plan["cache_env"], legacy=plan["legacy"])
-    result["setup"] = normalize_setup_receipt(res)
     if res["ok"]:
+        why = setup_mutation_error(wt, base_sha, index_before, ((str(wt), os.path.realpath(wt)), ()))
+        res = {**res, "status": "fail", "ok": False} if why else res
+    else:
+        why = res["error"] or ("timed out" if res["timed_out"] else f"exited with code {res['exit_code']}")
+    result["setup"] = normalize_setup_receipt(res)
+    if why is None:
         return True
-    why = res["error"] or ("timed out" if res["timed_out"] else f"exited with code {res['exit_code']}")
-    result["errors"].append(f"setup failed at the base ({res['label']}: {why}): a setup failure is no red proof")
+    label = res["label"] or ("setup_command" if plan["legacy"] else "setup_steps")
+    result["errors"].append(f"setup failed at the base ({label}: {why}): a setup failure is no red proof")
     return False
 
 
@@ -662,9 +685,10 @@ def prove_red_before_green(
     timeout: int = DEFAULT_HOOK_TIMEOUT,
 ) -> dict[str, Any]:
     """Prove ``command`` passes on the current checkout and genuinely fails (nonzero, not 126/127, no timeout)
-    in a detached throwaway worktree at ``base_ref`` (with ``test_files`` overlaid from the checkout). The live
-    harness's setup (a v2 ``setup_command`` or v3 ``setup_steps``) runs in that worktree first, only once the owner
-    approved it (else nothing runs); a setup failure fails closed instead of counting as red. The worktree is always
+    in a detached throwaway worktree at ``base_ref`` (with ``test_files`` overlaid from the checkout). The base
+    commit's own committed setup (a v2 ``setup_command`` or v3 ``setup_steps``) runs in that worktree first, only
+    once the owner approved that harness (else nothing runs); a setup failure, or a setup that mutates the base's
+    tracked files / index / ``HEAD`` / harness, fails closed instead of counting as red. The worktree is always
     removed and pruned."""
     target = resolve_repo(repo_spec)
     root: Path = target["path"]
@@ -677,7 +701,7 @@ def prove_red_before_green(
     cmd = validate_command(command, "command")
     timeout = validate_timeout(timeout)
     rels = validate_test_files(root, test_files)
-    plan = red_setup_plan(root)
+    plan = red_setup_plan(root, base_sha)
     result: dict[str, Any] = {
         "ok": False, "red_proven": False, "repo": target["repo"], "repo_path": str(root), "base_ref": ref,
         "base_commit": base_sha, "head_commit": head_commit(root), "command": cmd, "test_files": rels,
@@ -701,8 +725,10 @@ def prove_red_before_green(
         if add.returncode != 0:
             result["errors"].append(f"git worktree add failed: {(add.stderr or '').strip()[:500]}")
         else:
-            overlay_test_files(root, wt, rels)
-            base_res = facade()._run_command(cmd, wt, timeout) if run_red_setup(wt, plan, result) else None
+            base_res = None
+            if run_red_setup(wt, base_sha, plan, result):
+                overlay_test_files(root, wt, rels)
+                base_res = facade()._run_command(cmd, wt, timeout)
             result["base_result"] = base_res
             error = red_failure_error(base_res) if base_res is not None else None
             if error:

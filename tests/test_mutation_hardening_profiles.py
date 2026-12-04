@@ -783,7 +783,8 @@ class TestPureHelpers(unittest.TestCase):
         v2 = _v2(hooks=hooks, sensitivity_probes=probes, setup_command=["uv", "sync"], setup_timeout=9, repo="r")
         out = hs.migrate_manifest_v2_to_v3(v2)
         self.assertEqual(list(out), ["schema_version", "phases", "feature_map", "hooks", "sensitivity_probes",
-                                     "setup_steps", "setup_timeout", "repo"])
+                                     "setup_steps", "setup_timeout", "repo", "runtime"])
+        self.assertEqual(out["runtime"], {"runner": "host"})
         self.assertEqual(out["schema_version"], 3)
         self.assertEqual(out["setup_steps"], [{"cwd": ".", "argv": ["uv", "sync"]}])
         self.assertEqual((out["hooks"], out["sensitivity_probes"]), (hooks, probes))
@@ -791,7 +792,7 @@ class TestPureHelpers(unittest.TestCase):
         out["hooks"][0]["command"] = "edited"
         out["setup_steps"][0]["argv"].append("x")
         self.assertEqual((v2["hooks"][0]["command"], v2["setup_command"]), ("x", ["uv", "sync"]))
-        self.assertEqual(hs.migrate_manifest_v2_to_v3(_v2()), _v3())
+        self.assertEqual(hs.migrate_manifest_v2_to_v3(_v2()), _v3(runtime={"runner": "host"}))
         self.assertEqual(hs.migrate_manifest_v2_to_v3(_v3(watched_files=["a"])), _v3(watched_files=["a"]))
         with self.assertRaisesRegex(ValueError, "cannot migrate an invalid harness.json: harness.json schema_version"):
             hs.migrate_manifest_v2_to_v3({**_v2(), "schema_version": 1})
@@ -823,3 +824,7 @@ class TestPureHelpers(unittest.TestCase):
         out = hm.update_verify_md_schema_line(text, 3)
         self.assertEqual(out, text.replace("json` (schema_version 2)\n-", "json` (schema_version 3)\n-", 1))
         self.assertEqual(hm.update_verify_md_schema_line("no header\n", 3), "no header\n")
+        crlf = "a\r\n- Schema: `.factonio/harness.json` (schema_version 2)\r\nb (schema_version 2)\r\n"
+        self.assertEqual(hm.update_verify_md_schema_line(crlf, 3), crlf.replace("json` (schema_version 2)", "json` (schema_version 3)"))
+        self.assertEqual(hm.update_verify_md_schema_line(crlf.replace(")\r\n", ") \r\n", 1), 3),
+                         crlf.replace(")\r\n", ") \r\n", 1))

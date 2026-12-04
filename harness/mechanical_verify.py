@@ -519,8 +519,13 @@ def _z_paths(out: str, *, status: bool) -> list[str]:
     return [e[3:] if status and len(e) > 3 and e[2] == " " else e for e in entries]
 
 
-def _setup_mutation(work: Path, sha: str, index_before: Optional[str], public: tuple[PathSpellings, PathSpellings]
-                    ) -> Optional[str]:
+def setup_index_listing(work: Path) -> Optional[str]:
+    """``work``'s strict index listing (``None`` on a git failure), taken before setup for `setup_mutation_error`."""
+    return _git_probe(work, _INDEX_LISTING)
+
+
+def setup_mutation_error(work: Path, sha: str, index_before: Optional[str],
+                         public: tuple[PathSpellings, PathSpellings]) -> Optional[str]:
     """Why ``setup_command`` broke the checked-out commit, or ``None`` when it changed no tracked file, no index
     entry or flag, no ``HEAD`` and nothing under ``.factonio/`` (any git failure fails closed, and so does a checkout
     or ``.factonio/`` it made unreadable). ``public`` is ``(worktree_paths, hidden)`` for per-path sanitizing.
@@ -568,7 +573,7 @@ def _run_setup(work: Path, sha: str, plan: dict[str, Any], public: tuple[PathSpe
     """``(setup receipt, public error or None)``: runs the setup steps once in ``work`` with ``shell=False`` (their
     writes to the clone's private git state vanish with the clone), then fails closed unless the checked-out commit
     (tracked files, index, ``HEAD``, ``.factonio/``) is untouched. ``public`` is ``(worktree_paths, hidden)``."""
-    index_before = _git_probe(work, _INDEX_LISTING)
+    index_before = setup_index_listing(work)
     res = run_setup_steps(work, plan["steps"], plan["timeout"], cache_env=plan["cache_env"], legacy=plan["legacy"])
     setup = normalize_setup_receipt(res)
     if not setup["ok"] and res["error"]:
@@ -578,7 +583,7 @@ def _run_setup(work: Path, sha: str, plan: dict[str, Any], public: tuple[PathSpe
             exit_code=setup["exit_code"], timed_out=setup["timed_out"], timeout=plan["timeout"],
             first_output_line=_first_output_line(res), worktree_paths=public[0], hidden=public[1],
             label=res["label"])
-    mutation = _setup_mutation(work, sha, index_before, public)
+    mutation = setup_mutation_error(work, sha, index_before, public)
     if mutation is None:
         return setup, None
     return normalize_setup_receipt({**setup, "status": "fail"}), f"{mutation}; {_FAILED_CLOSED}"

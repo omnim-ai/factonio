@@ -758,7 +758,8 @@ def normalize_setup_steps(manifest: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 def migrate_manifest_v2_to_v3(manifest: Mapping[str, Any]) -> dict[str, Any]:
     """A valid schema-v2 manifest as schema v3 (a deep copy, key order kept): ``setup_command`` becomes one root
-    ``setup_steps`` entry and every hook, baseline, formal spec and sensitivity probe is kept verbatim. A valid v3
+    ``setup_steps`` entry, the implicit host runner becomes an explicit ``runtime: {"runner": "host"}``, and every
+    hook, baseline, formal spec and sensitivity probe is kept verbatim. A valid v3
     manifest is returned unchanged (a copy); an invalid manifest, or a v2 key that v3 does not allow, raises
     ``ValueError`` (nothing is ever dropped silently)."""
     errors = validate_manifest(dict(manifest))
@@ -773,7 +774,9 @@ def migrate_manifest_v2_to_v3(manifest: Mapping[str, Any]) -> dict[str, Any]:
             out["setup_steps"] = [{"cwd": ".", "argv": copy.deepcopy(value)}]
         else:
             out[key] = copy.deepcopy(value)
-    out["schema_version"] = 3
+    if out["schema_version"] == 2:
+        out["schema_version"] = 3
+        out["runtime"] = {"runner": "host"}
     return out
 
 

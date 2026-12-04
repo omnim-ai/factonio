@@ -89,7 +89,7 @@ def parse_hook_metadata_md(rest: str) -> dict[str, Any]:
 
 
 SCHEMA_LINE_PREFIX = f"- Schema: `{HARNESS_DIR_NAME}/{HARNESS_JSON_NAME}` (schema_version "
-SCHEMA_LINE_RE = re.compile(r"^" + re.escape(SCHEMA_LINE_PREFIX) + r"[0-9]+\)$", re.MULTILINE)
+SCHEMA_LINE_RE = re.compile(r"^" + re.escape(SCHEMA_LINE_PREFIX) + r"[0-9]+\)(?=\r?$)", re.MULTILINE)
 
 
 def update_verify_md_schema_line(md_text: str, version: int) -> str:

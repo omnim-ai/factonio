@@ -343,12 +343,14 @@ class TestMigrateHarness(unittest.TestCase):
             dry = migrate_harness(str(repo), dry_run=True)
             self.assertEqual((dry["written"], dry["already_v3"], dry["verify_md_updated"]), (False, False, True))
             self.assertEqual(dry["manifest"]["setup_steps"], [{"cwd": ".", "argv": ["make", "deps"]}])
+            self.assertEqual(dry["manifest"]["runtime"], {"runner": "host"})
             self.assertEqual((_manifest_path(repo).read_bytes(), md.read_bytes()), (before_json, before_md))
             res = migrate_harness(str(repo), workstream="ws-mig", card_id="t_1")
             self.assertTrue(res["written"] and res["converted_setup_command"])
             self.assertIn("hermes factonio harness approve", res["approval_reminder"])
             migrated = _load(repo)
             self.assertEqual((migrated["schema_version"], "setup_command" in migrated), (3, False))
+            self.assertEqual((migrated["runtime"], migrated["setup_timeout"]), ({"runner": "host"}, 30))
             self.assertEqual(md.read_bytes(), before_md.replace(b"json` (schema_version 2)", b"json` (schema_version 3)"))
             self.assertIn(b"Hand-written note (schema_version 2) stays.\r\n", md.read_bytes())
             self.assertFalse(detect_harness_gate_loosening(repo, base)["loosened"])
@@ -362,6 +364,23 @@ class TestMigrateHarness(unittest.TestCase):
             self.assertTrue(any("not approved by the owner" in e for e in blocked["errors"]), blocked["errors"])
             approve_test_repo(repo)  # re-approved: the migrated `make deps` step now runs (and fails: no Makefile)
             self.assertEqual(check_harness(str(repo), run_hooks=True)["setup"]["status"], "fail")
+
+    def test_crlf_playbook_header_is_migrated_and_every_crlf_kept(self) -> None:
+        from factonio.harness import migrate_harness
+
+        with isolated_hermes_home() as home:
+            repo = self._v2_repo(home)
+            md = repo / ".factonio" / "verify.md"
+            crlf = md.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+            md.write_bytes(crlf)
+            _commit_all(repo, "crlf playbook")
+            res = migrate_harness(str(repo))
+            self.assertEqual((res["written"], res["verify_md_updated"]), (True, True))
+            after = md.read_bytes()
+            self.assertEqual(after, crlf.replace(b"json` (schema_version 2)\r\n", b"json` (schema_version 3)\r\n", 1))
+            self.assertIn(b"json` (schema_version 3)\r\n", after)
+            self.assertIn(b"Hand-written note (schema_version 2) stays.\r\n", after)
+            self.assertEqual(after.count(b"\n"), after.count(b"\r\n"))
 
     def test_invalid_or_symlinked_harness_is_refused(self) -> None:
         from factonio.harness import migrate_harness
@@ -392,6 +411,7 @@ class TestMigrateHarness(unittest.TestCase):
             payload = json.loads(out)
             self.assertEqual((payload["action"], payload["written"], payload["manifest"]["schema_version"]),
                              ("migrate", False, 3))
+            self.assertEqual(payload["manifest"]["runtime"], {"runner": "host"})
             ctx = _FakeCtx()
             register_tools(ctx)
             handler = ctx.tools["factonio_bootstrap_verify"]["handler"]
@@ -406,39 +426,90 @@ class TestMigrateHarness(unittest.TestCase):
             code, out, _ = harness_cli()("harness", "migrate", str(repo))
             self.assertEqual(code, 0)
             self.assertIn("MIGRATED:", out)
-            self.assertEqual(_load(repo)["schema_version"], 3)
+            self.assertEqual((_load(repo)["schema_version"], _load(repo)["runtime"]), (3, {"runner": "host"}))
+
+
+FLAG_IS_NEW = _py("import pathlib, sys; sys.exit(0 if pathlib.Path('flag.txt').read_text() == 'new\\n' else 1)")
+
+
+def _with_setup(repo: Path, data: dict[str, Any], code: Any) -> dict[str, Any]:
+    out = {**data, "setup_steps": [{"cwd": ".", "argv": _py(code)}] if isinstance(code, str) else code}
+    _save(repo, out)
+    return out
 
 
 class TestProveRedSetup(unittest.TestCase):
-    def test_setup_runs_at_the_base_only_when_approved_and_never_counts_as_red(self) -> None:
+    def test_base_setup_runs_only_when_approved_and_never_counts_as_red(self) -> None:
         from factonio.harness import prove_red_before_green
 
         with isolated_hermes_home() as home:
             repo = _harnessed_repo(home)
-            _write(repo, "flag.txt", "old\n")
-            base = _commit_all(repo, "base")
-            _write(repo, "flag.txt", "new\n")
             data = _load(repo)
-            _save(repo, {**data, "setup_steps": [{"cwd": ".", "argv": _py("open('dep', 'w')")}]})
+            _write(repo, "flag.txt", "old\n")
+            _with_setup(repo, data, "open('dep', 'w')")
+            base = _commit_all(repo, "base with setup")
+            _write(repo, "flag.txt", "new\n")
             _commit_all(repo, "feature")
-            check = _py("import pathlib, sys; sys.exit(0 if pathlib.Path('flag.txt').read_text() == 'new\\n' else 1)")
-            unapproved = prove_red_before_green(str(repo), base_ref=base, command=check)
+            unapproved = prove_red_before_green(str(repo), base_ref=base, command=FLAG_IS_NEW)
             self.assertFalse(unapproved["ok"])
             self.assertIsNone(unapproved["head_result"])
             self.assertIn("not approved by the owner", unapproved["errors"][0])
             approve_test_repo(repo)
-            res = prove_red_before_green(str(repo), base_ref=base, command=check)
+            res = prove_red_before_green(str(repo), base_ref=base, command=FLAG_IS_NEW)
             self.assertTrue(res["red_proven"], res["errors"])
             self.assertEqual(res["setup"]["status"], "pass")
-            _save(repo, {**data, "setup_steps": [{"cwd": ".", "argv": _py("import sys; sys.exit(4)")}]})
+            _with_setup(repo, data, "import sys; sys.exit(4)")  # an uncommitted HEAD edit never runs at the base
+            self.assertTrue(prove_red_before_green(str(repo), base_ref=base, command=FLAG_IS_NEW)["red_proven"])
+            for broken, error in (({**data, "setup_steps": "make"}, "a base harness with invalid setup fields"),
+                                  ([1], "a base harness.json that is not a JSON object")):
+                _manifest_path(repo).write_text(json.dumps(broken), encoding="utf-8")
+                bad_base = _commit_all(repo, "broken base harness")
+                self.assertRaisesRegex(ValueError, f"prove-red refuses {error}", prove_red_before_green, str(repo),
+                                       base_ref=bad_base, command=FLAG_IS_NEW)
+
+    def test_the_base_commits_own_failing_setup_fails_closed(self) -> None:
+        from factonio.harness import prove_red_before_green
+
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            data = _load(repo)
+            _with_setup(repo, data, "import sys; sys.exit(1)")
+            base = _commit_all(repo, "broken base setup")
             approve_test_repo(repo)
-            bad = prove_red_before_green(str(repo), base_ref=base, command=check)
-            self.assertEqual((bad["red_proven"], bad["base_result"], bad["setup"]["status"]), (False, None, "fail"))
-            self.assertIn("setup failed at the base (setup_steps[0]: exited with code 4): a setup failure is no red "
-                          "proof", bad["errors"])
-            _save(repo, {**data, "setup_steps": "make"})
-            self.assertRaisesRegex(ValueError, "prove-red refuses a harness with invalid setup fields",
-                                   prove_red_before_green, str(repo), base_ref=base, command=check)
+            _with_setup(repo, data, "open('.deps-ready', 'w')")
+            _commit_all(repo, "fix setup")
+            _write(repo, ".deps-ready", "")
+            check = _py("import os, sys; sys.exit(0 if os.path.exists('.deps-ready') else 9)")
+            res = prove_red_before_green(str(repo), base_ref=base, command=check)
+            self.assertEqual((res["red_proven"], res["base_result"], res["setup"]["status"], res["setup"]["exit_code"]),
+                             (False, None, "fail", 1))
+            self.assertEqual(res["head_result"]["exit_code"], 0)
+            self.assertIn("setup failed at the base (setup_steps[0]: exited with code 1): a setup failure is no red "
+                          "proof", res["errors"])
+            approve_test_repo(repo)  # approving only HEAD's harness leaves the base's setup unapproved
+            unapproved = prove_red_before_green(str(repo), base_ref=base, command=check)
+            self.assertEqual((unapproved["red_proven"], unapproved["head_result"]), (False, None))
+            self.assertIn("not approved by the owner", unapproved["errors"][0])
+
+    def test_setup_mutating_the_base_fails_closed_even_when_base_is_head(self) -> None:
+        from factonio.harness import prove_red_before_green
+
+        mutations = {"tracked file": ("open('flag.txt', 'w').write('old\\n')", "flag.txt"),
+                     "harness": ("open('.factonio/extra', 'w')", ".factonio/extra"),
+                     "index": ([{"cwd": ".", "argv": ["git", "rm", "-q", "--cached", "flag.txt"]}], "git index")}
+        for label, (code, named) in mutations.items():
+            with self.subTest(label), isolated_hermes_home() as home:
+                repo = _harnessed_repo(home)
+                _write(repo, "flag.txt", "new\n")
+                _with_setup(repo, _load(repo), code)
+                head = _commit_all(repo, "setup mutates the checkout")
+                approve_test_repo(repo)
+                res = prove_red_before_green(str(repo), base_ref=head, command=FLAG_IS_NEW)
+                self.assertEqual((res["red_proven"], res["base_result"], res["setup"]["status"]), (False, None, "fail"))
+                self.assertEqual(len(res["errors"]), 1, res["errors"])
+                self.assertIn(named, res["errors"][0])
+                self.assertTrue(res["errors"][0].startswith("setup failed at the base (setup_steps: "), res["errors"])
+                self.assertEqual((repo / "flag.txt").read_text(encoding="utf-8"), "new\n")
 
 
 class TestMechanicalVerifyWatchedFiles(unittest.TestCase):
@@ -477,6 +548,21 @@ class TestMechanicalVerifyWatchedFiles(unittest.TestCase):
             self.assertNotIn("Watched files", blackbox)
             receipt["watched_file_changes"] = []
             self.assertNotIn("Watched files", mechanical_verify_sections(gate)[0])
+
+    def test_receipt_keeps_every_watched_file_and_the_bullet_names_the_omitted_count(self) -> None:
+        from factonio.orchestrator.mechanical_verify import mv_receipt, watched_files_line
+
+        paths = [f"f{i}" for i in range(51)]
+        t = {"target_mode": "local", "full_repo": "acme/svc", "head_sha": SHA, "pr": None, "branch": "feat",
+             "base_branch": "main", "local": True, "unit": None}
+        receipt = mv_receipt(t, {"status": "skipped", "ok": True, "reasons": []}, {"watched_file_changes": paths})
+        self.assertEqual(receipt["watched_file_changes"], paths)
+        line = watched_files_line(receipt)
+        self.assertIn("`f49`", line)
+        self.assertTrue(line.endswith("`f49` ... (+1 more; all 51 watched files recorded on the Mechanical "
+                                      "Verification receipt)\n"), line)
+        self.assertEqual(watched_files_line({"watched_file_changes": paths[:50]}),
+                         line.split(" ... ")[0] + "\n")
 
 
 if __name__ == "__main__":

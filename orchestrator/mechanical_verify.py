@@ -164,17 +164,16 @@ def mv_receipt(t: dict[str, Any], ci: dict[str, Any], fields: Mapping[str, Any],
     return receipt
 
 
-MAX_RECEIPT_WATCHED_FILES = 50
+MAX_INLINE_WATCHED_FILES = 50
 
 
 def public_watched_files(paths: Any) -> list[str]:
-    """Barrier-scrubbed, deduplicated non-blocking ``watched_files`` changes for the receipt (at most
-    `MAX_RECEIPT_WATCHED_FILES`; backticks and unprintable characters dropped so a path never breaks the Code Check
-    stamp's code spans or lines)."""
+    """Every barrier-scrubbed, deduplicated non-blocking ``watched_files`` change for the receipt (backticks and
+    unprintable characters dropped so a path never breaks the Code Check stamp's code spans or lines)."""
     items = paths if isinstance(paths, (list, tuple)) else []
     clean = ("".join(ch for ch in str(scrub_public(p)) if ch.isprintable() and ch != "`")
              for p in items if isinstance(p, str) and p)
-    return list(dict.fromkeys(c for c in clean if c))[:MAX_RECEIPT_WATCHED_FILES]
+    return list(dict.fromkeys(c for c in clean if c))
 
 
 def mv_base_ref(t: dict[str, Any]) -> str:
@@ -438,12 +437,16 @@ def mv_proven_line(receipt: Mapping[str, Any]) -> str:
 
 
 def watched_files_line(receipt: Mapping[str, Any]) -> str:
-    """The Code Check review bullet for non-blocking ``watched_file_changes`` (``""`` when none)."""
+    """The Code Check review bullet for non-blocking ``watched_file_changes`` (``""`` when none): at most
+    `MAX_INLINE_WATCHED_FILES` inline, then an explicit count of the omitted ones (all stay on the receipt)."""
     changed = public_watched_files(receipt.get("watched_file_changes"))
     if not changed:
         return ""
+    more = len(changed) - MAX_INLINE_WATCHED_FILES
+    suffix = (f" ... (+{more} more; all {len(changed)} watched files recorded on the Mechanical Verification receipt)"
+              if more > 0 else "")
     return ("- Watched files changed vs the base (non-blocking; review them for indirect gate loosening): "
-            + ", ".join(f"`{p}`" for p in changed) + "\n")
+            + ", ".join(f"`{p}`" for p in changed[:MAX_INLINE_WATCHED_FILES]) + suffix + "\n")
 
 
 def mechanical_verify_sections(gate: Optional[Mapping[str, Any]]) -> tuple[str, str]:
