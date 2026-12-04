@@ -62,7 +62,7 @@ flowchart TB
 | Plugin Runtime ([__init__.py](__init__.py), [agent_tools.py](agent_tools.py)) | Long-lived Gateway host | Registers hooks, agent tools and the CLI; dispatch-tick watchdog and summary drain; `pre_tool_call` approval gate for publish and merge |
 | Dashboard FastAPI router ([dashboard/plugin_api.py](dashboard/plugin_api.py)) | Long-lived Gateway host | Read-mostly JSON API at `/api/plugins/factonio/`; scrubs `holdout` text and Hermes home paths from every response |
 | Desktop UI ([desktop-src/index.tsx](desktop-src/index.tsx) -> `desktop/plugin.js`) | Browser renderer | Zero-build bundle on public `@hermes/plugin-sdk` surfaces; narrows untrusted JSON, never renders HTML |
-| Owner CLI ([commands.py](commands.py)) | Fresh subprocess per `hermes factonio ...` | Owner actions such as `init`, `add`, `start`, `status`, `trail`, `harness`, `publish-pr` and `merge-pr` |
+| Owner CLI ([commands.py](commands.py)) | Fresh subprocess per `hermes factonio ...` | Owner actions such as `init`, `add`, `start`, `status`, `trail`, `harness`, `publish-change` and `land-change` |
 | Worker Profile (`factonio`) | Fresh headless subprocess per Kanban Card | Runs one Phase skill in a Worktree; the Information Barrier hides `holdout/` from Design, Build, Code Check and Formal Check, and source and diffs from Behavior Check |
 
 ### Storage Write Ownership

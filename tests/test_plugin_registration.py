@@ -700,7 +700,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "`overlap_rebase_required`",
             "`workflow_rebase_required`",
             "`allow_patch_continuity: true`",
-            "stack_pr_numbers=[...]",
+            "stack_change_ids=[...]",
             "--stack 12,13,14",
             "`contiguous_ready_run`",
             "`allow_stacked_merge: true`",
@@ -709,7 +709,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "stop rebasing and escalate to the user",
             "**Merge-result check on disjoint drift:**",
         ), "orchestrator merge gate")
-        drift = gate.split("**Tiered trunk drift:**", 1)[1].split("5. **Stacked PRs:**", 1)[0]
+        drift = gate.split("**Tiered trunk drift:**", 1)[1].split("5. **Stacked Changes:**", 1)[0]
         self.assertIn("**Rebase escalation cap:**", drift, "rebase cap must live under Tiered trunk drift")
 
     def test_verify_diff_gate_integrity_must_kill_ladder_and_dropped(self):
@@ -824,16 +824,16 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "`pr_title`",
             "`pr_body`",
             "Only after explicit user approval",
-            "factonio_publish_pr(",
-            "factonio_pr_gate",
+            "factonio_publish_change(",
+            "factonio_change_gate",
             "`merge_policy`",
         ), "orchestrator 4b")
         # Local publishing happens before, and outside, the PR merge gate.
         self.assertLess(text.index("### 4b."), text.index("### 5. Merge Gate"))
         merge_gate = text.split("### 5. Merge Gate", 1)[1].split("\n## ", 1)[0]
-        self.assertNotIn("factonio_publish_pr", merge_gate)
+        self.assertNotIn("factonio_publish_change", merge_gate)
         trail_section = text.split("## Decision Trail", 1)[1].split("\n## ", 1)[0]
-        self.assertIn("`publish_pr`", trail_section)
+        self.assertIn("`publish_change`", trail_section)
         handoffs = text.split("## Human Handoffs (Ketchup)", 1)[1].split("\n## ", 1)[0]
         self.assertIn("`publish_policy: ask`", handoffs)
 
@@ -860,7 +860,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "`base_branch`",
             "git -C <repo_path> rev-parse refs/heads/<branch>",
             "git -C <repo_path> diff <base_ref>...<head_sha>",
-            "**Skip `gh pr diff` and `factonio_pr_gate`:**",
+            "**Skip `gh pr diff` and `factonio_change_gate`:**",
             "never search for, open, or read any `holdout/` directory",
         ), "verify-diff local mode")
         self.assertIn("Never search for, open, or read any `holdout/` directory.", diff)
@@ -882,7 +882,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         ), "README")
         security = self._read("SECURITY.md")
         self._assert_all_in(security, (
-            "`publish_policy: ask`", "`default_publish_policy: ask`", "`publish_pr`", "`expected_head_sha`",
+            "`publish_policy: ask`", "`default_publish_policy: ask`", "`publish_change`", "`expected_head_sha`",
             "<expected_head_sha>:refs/heads/<branch>",
         ), "SECURITY.md")
         self.assertLess(security.index("**Repository merge policy"), security.index("**Repository publish policy"))
@@ -893,7 +893,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             arch = "\n\n".join(arch_parts)
             self._assert_all_in(arch, (
                 "`publish_policy`", "**Local-target verification (`publish_policy: ask`):**",
-                "### Remote PR publish gate (`publish_pr`)", "`factonio_publish_pr`", "hermes factonio publish-pr",
+                "### Remote Change publish gate (`publish_change`)", "`factonio_publish_change`", "hermes factonio publish-change",
                 "`defaults.publish_policy`", "`PATCH /repos/{slug}`",
             ), "docs/architecture")
             audit = arch.split("- **Pre-handoff audit (`trail --audit`):**", 1)[1].split("\n- **", 1)[0]
@@ -972,8 +972,8 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             ("### 2a. Pre-PR Verification Contract", ("`gate_loosening`",)),
             ("### 2b. Pre-PR Code and Comment Hygiene", ("**Mutation-hardening tests:**",
                                                          "`tests/test_mutation_hardening.py`")),
-            ("### 2c. Stacked Units", ("`Stack parent PR`", "Never target the default branch",
-                                       "`factonio_restack_pr`")),
+            ("### 2c. Stacked Units", ("`Stack parent Change`", "Never target the default branch",
+                                       "`factonio_restack_change`")),
             ("### 2d. Local-Only Delivery", ("never rewrite history verifiers saw unless asked",)),
             ("### 3. Publish or Update the Pull Request", ("**Never sleep-poll pending CI:**",)),
             ("### 3c. Attack the Premise", ("**Fix the defect class, not the reproducer:**",)),
@@ -1454,6 +1454,36 @@ class TestCanonicalSkillsAndGlossaryCopy(unittest.TestCase):
         for path in ("skills/build/", "skills/verify-code/", "skills/verify-behavior/"):
             with self.subTest(doc="README.md", path=path):
                 self.assertIn(path, docs["README.md"])
+
+    def test_prompts_manifest_skills_and_docs_use_canonical_change_names(self):
+        """Skills and live docs are scanned by `tools/check_repo_integrity.py` (repo-integrity hook); the prompts,
+        worker SOUL and manifest Factonio injects at runtime reuse the same retired `*_pr` name guard."""
+        import factonio
+        from factonio.profile_setup import WORKER_SOUL_MD
+
+        sys.path.insert(0, str(PLUGIN_ROOT / "tools"))
+        try:
+            import check_repo_integrity as integrity
+        finally:
+            sys.path.pop(0)
+        texts = {"plugin.yaml": (PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8"), "WORKER_SOUL_MD": WORKER_SOUL_MD}
+        for name in ("ORCHESTRATOR_PROMPT_SECTION", "RETRO_BLUEPRINT_PROMPT", "HARNESS_AUDIT_BLUEPRINT_PROMPT",
+                     "ISSUE_INTAKE_BLUEPRINT_PROMPT"):
+            texts[name] = getattr(factonio, name)
+        from factonio.eval_skills import _SKILL_CONTRACTS
+
+        # Skill contract phrases are pinned prose too: none may require a retired name.
+        texts.update({f"{skill}:{cid}": "\n".join(phrases)
+                      for skill, checks in _SKILL_CONTRACTS.items() for cid, _desc, phrases in checks})
+        for rel, text in texts.items():
+            with self.subTest(text=rel):
+                self.assertEqual(integrity.retired_change_name_hits(text), [])
+        errors: list[str] = []
+        integrity.check_retired_change_names(errors)
+        self.assertEqual(errors, [])
+        scanned = {p.relative_to(PLUGIN_ROOT).as_posix() for p in (PLUGIN_ROOT / "skills").rglob("*.md")}
+        self.assertTrue({f"skills/{skill}/SKILL.md" for skill in self.CANONICAL} <= scanned)
+        self.assertTrue({"README.md", "SECURITY.md", "THREAT_MODEL.md", "AGENTS.md"} <= set(integrity.CHANGE_NAME_DOCS))
 
     def test_repo_docs_document_canonical_contracts_and_historical_read_compat(self):
         docs = self._repo_docs()

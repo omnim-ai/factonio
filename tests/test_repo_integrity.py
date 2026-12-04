@@ -241,6 +241,44 @@ class TestCheckArchitectureDoc(_TmpRepo):
                          ["ARCHITECTURE.md does not reference tools/generate_arch_map.py"])
 
 
+class TestCheckRetiredChangeNames(_TmpRepo):
+    def run_check(self) -> list[str]:
+        errors: list[str] = []
+        integrity.check_retired_change_names(errors)
+        return errors
+
+    def test_every_retired_surface_is_caught_and_canonical_names_pass(self) -> None:
+        for retired in ("`factonio_pr_gate(repo, 7)`", "factonio_merge_pr", "factonio_publish_pr", "factonio_restack_pr",
+                        "factonio_close_pr", "hermes factonio merge-pr", "`pr-gate`", "close-pr <repo>",
+                        "POST /publish-pr", "/merge-pr", "restack-pr", "hermes factonio restack <repo>",
+                        "stack_parent_pr=<n>", "`stack_pr_numbers`", "parent_pr=...", "`publish_pr` row",
+                        "`merge_pr`", "`pr_gate`", "`restack_pr`", "`close_pr`"):
+            with self.subTest(retired=retired):
+                self.assertEqual(len(integrity.retired_change_name_hits(retired)), 1, retired)
+        for canonical in ("`factonio_change_gate`", "factonio_land_change", "hermes factonio land-change",
+                          "POST /publish-change", "hermes factonio restack-change", "stack_parent_change_id",
+                          "`stack_change_ids`", "parent_change_id", "`publish_change`", "[pr-gate-and-repos.md]",
+                          "`pr_number`", "`published_pr`", "repos/pr_gate.py", "`inspect_pr_gate`"):
+            with self.subTest(canonical=canonical):
+                self.assertEqual(integrity.retired_change_name_hits(canonical), [], canonical)
+
+    def test_skills_and_top_level_docs_are_scanned_with_line_numbers(self) -> None:
+        self.write("skills/build/references/workflow-reference.md", "ok\nrun `factonio_pr_gate`\n")
+        self.write("README.md", "POST /merge-pr\n")
+        self.write(".github/pull_request_template.md", "hermes factonio publish-pr\n")
+        self.write("ARCHITECTURE.md", "# Arch\n`harness`, `merge-pr`\n")
+        self.write("docs/notes.md", "factonio_merge_pr is out of scope\n")
+        errors = self.run_check()
+        self.assertEqual(len(errors), 4, errors)
+        self.assertIn("ARCHITECTURE.md:2: merge-pr", "\n".join(errors))
+        self.assertIn("skills/build/references/workflow-reference.md:2: factonio_pr_gate", errors[0])
+        self.assertIn("README.md:1: merge-pr", "\n".join(errors))
+        self.assertIn(".github/pull_request_template.md:1: publish-pr", "\n".join(errors))
+
+    def test_missing_docs_are_left_to_other_checks(self) -> None:
+        self.assertEqual(self.run_check(), [])
+
+
 class TestMain(unittest.TestCase):
     def run_main(self, root: Path) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
