@@ -102,6 +102,7 @@ class StackPackContract:
         for hook in pack.default_hooks:
             with self.assertRaises(dataclasses.FrozenInstanceError):
                 hook.command = "rm -rf /"
+        self.assertEqual(hash(pack), hash(dataclasses.replace(pack, cache_env=dict(pack.cache_env))))
 
     def test_contract_hooks_are_optional_fallbacks_of_known_capabilities(self) -> None:
         from factonio import harness_profiles as hp

@@ -504,6 +504,8 @@ def validate_cache_env_key(value: Any, field: str = "cache_env") -> str:
     (loader / interpreter / toolchain switches, Factonio / Hermes / Git / cloud namespaces and credentials)."""
     if not isinstance(value, str) or CACHE_ENV_KEY_RE.fullmatch(value) is None:
         raise ValueError(f"{field} key must match {CACHE_ENV_KEY_RE.pattern}; got {_safe_repr(value)}")
+    if contains_holdout_reference(value):
+        raise ValueError(f"{field} key must not contain Information Barrier references")
     blocked = (
         value in BLOCKED_CACHE_ENV_KEYS
         or value.startswith(BLOCKED_CACHE_ENV_PREFIXES)
@@ -517,8 +519,9 @@ def validate_cache_env_key(value: Any, field: str = "cache_env") -> str:
 
 def _rel_segments(value: Any) -> Optional[list[str]]:
     """The ``/`` segments of a normalized relative path, or None: no empty / ``.`` / ``..`` segment, leading or
-    trailing ``/``, backslash, glob, brace, whitespace or shell metacharacter, at most `MAX_REL_PATH_LEN` long."""
-    if not isinstance(value, str) or len(value) > MAX_REL_PATH_LEN:
+    trailing ``/``, backslash, glob, brace, whitespace, shell metacharacter or Information Barrier reference, at most
+    `MAX_REL_PATH_LEN` long."""
+    if not isinstance(value, str) or len(value) > MAX_REL_PATH_LEN or contains_holdout_reference(value):
         return None
     segments = value.split("/")
     if not all(_REL_SEGMENT_RE.fullmatch(s) and s not in (".", "..") for s in segments):

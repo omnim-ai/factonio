@@ -294,7 +294,7 @@ class StackPack:
     manifests: tuple[str, ...] = ()
     optional_hooks: bool = False
     default_hooks: tuple[StackHookDefault, ...] = ()
-    cache_env: Mapping[str, str] = field(default_factory=dict)
+    cache_env: Mapping[str, str] = field(default_factory=dict, hash=False)  # MappingProxyType is unhashable
     regenerable_dirs: tuple[str, ...] = ()
     mutation_template: Optional[str] = None
 

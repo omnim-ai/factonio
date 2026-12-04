@@ -1737,12 +1737,15 @@ class TestCacheEnvAndRegenerableDirsHardening(unittest.TestCase):
         for ok in ("PIP_CACHE_DIR", "A", "A" * 64, "X1_"):
             self.assertEqual(v.validate_cache_env_key(ok), ok)
         bad = (None, 1, "", "a", "1A", "A" * 65, "A-B", "PATH", "CC", "HOME", "LD_PRELOAD", "AWS_REGION", "GIT_DIR",
-               "JAVA_OPTS", "X_FLAGS", "MY_KEY", "TOKEN_FILE", "PASSWORDLESS_DIR", "MY_SECRETS_DIR", "CREDENTIALS_PATH")
+               "JAVA_OPTS", "X_FLAGS", "MY_KEY", "TOKEN_FILE", "PASSWORDLESS_DIR", "MY_SECRETS_DIR", "CREDENTIALS_PATH",
+               "HOLDOUT_CACHE")
         for value in bad:
             with self.subTest(value=value), self.assertRaises(ValueError):
                 v.validate_cache_env_key(value)
         with self.assertRaisesRegex(ValueError, "^cache_env key 'PATH' is a blocked environment variable$"):
             v.validate_cache_env_key("PATH")
+        with self.assertRaisesRegex(ValueError, "^cache_env key must not contain Information Barrier references$"):
+            v.validate_cache_env_key("HOLDOUT_CACHE")
 
     def test_cache_env_templates_are_cache_dir_relative(self):
         from factonio import validators as v
@@ -1752,7 +1755,7 @@ class TestCacheEnvAndRegenerableDirsHardening(unittest.TestCase):
             self.assertEqual(v.validate_cache_env_template(ok), ok)
         bad = (None, 1, "", "{cache}/x", "{cache_dir}x", "{cache_dir}/", "{cache_dir}//x", "{cache_dir}/./x",
                "{cache_dir}/../x", "{cache_dir}/x/..", "{cache_dir}/a b", "{cache_dir}/a\\b", "{cache_dir}/{x}",
-               "{cache_dir}/$HOME", "/tmp/x", f"{{cache_dir}}/{seg}/{'b' * 128}", f"{{cache_dir}}/{'a' * 129}")
+               "{cache_dir}/$HOME", "{cache_dir}/holdout", "/tmp/x", f"{{cache_dir}}/{seg}/{'b' * 128}", f"{{cache_dir}}/{'a' * 129}")
         for value in bad:
             with self.subTest(value=value), self.assertRaises(ValueError):
                 v.validate_cache_env_template(value)
@@ -1773,14 +1776,16 @@ class TestCacheEnvAndRegenerableDirsHardening(unittest.TestCase):
 
     def test_regenerable_dirs_are_normalized_and_never_protected(self):
         from factonio import validators as v
+        from factonio.vocabulary import contains_holdout_reference
 
         for ok in ("build", "vendor/bundle", ".gradle", ".github", "a" * 128 + "/" + "b" * 127):
             self.assertEqual(v.validate_regenerable_dir(ok), ok)
         bad = (None, "", ".", "..", "/abs", "a/", "a//b", "a/./b", "a/../b", "a\\b", "a b", "*.egg", ".git", ".factonio",
-               "a/.git", "x/.factonio/y", "a" * 128 + "/" + "b" * 128)
+               "a/.git", "x/.factonio/y", "holdout/cases", "a/Holdout", "a" * 128 + "/" + "b" * 128)
         for value in bad:
-            with self.subTest(value=value), self.assertRaises(ValueError):
+            with self.subTest(value=value), self.assertRaises(ValueError) as ctx:
                 v.validate_regenerable_dir(value)
+            self.assertFalse(contains_holdout_reference(str(ctx.exception)))
         dirs = [f"d{i}" for i in range(v.MAX_REGENERABLE_DIRS)]
         self.assertEqual(v.validate_regenerable_dirs(dirs), dirs)
         self.assertIsNot(v.validate_regenerable_dirs(dirs), dirs)
