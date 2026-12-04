@@ -15,7 +15,7 @@ import unicodedata
 from datetime import datetime
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
-from ..validators import FULL_SHA_RE, OWNER_REPO_RE, WORKSTREAM_RE
+from ..validators import FULL_SHA_RE, WORKSTREAM_RE, validate_change_id, validate_repo_path
 from ..vocabulary import (
     INCONCLUSIVE_VERDICTS,
     REJECT_VERDICTS,
@@ -187,6 +187,52 @@ def key_is_merged(unit_key: Optional[str], merged_prs: Iterable[Any]) -> bool:
     return ref is not None and any(_merged_pr_matches(entry, *ref) for entry in merged_prs)
 
 
+def _landed_local_matches(entry: Any, target: Mapping[str, Any]) -> bool:
+    """A landed local branch entry (``number`` ``None``) at exactly the target's branch and head; the target's repo
+    and destination branch must agree when the target names them."""
+    if not isinstance(entry, Mapping) or entry.get("number") is not None:
+        return False
+    if entry.get("change_id") != target.get("branch") or _low(entry.get("head_sha")) != _low(target.get("head_sha")):
+        return False
+    repo, base = _low(target.get("repo")), target.get("base_branch")
+    return (not repo or _low(entry.get("repo")) == repo) and (not base or entry.get("base_branch") == base)
+
+
+def local_target_landed(card: Card, merged_prs: Iterable[Any]) -> bool:
+    """``card``'s local branch target already landed at its exact head (a merged local ``land_change`` row)."""
+    target = card.get("local_target")
+    if not isinstance(target, Mapping) or not barrier_str(target.get("branch")):
+        return False
+    if not FULL_SHA_RE.fullmatch(_low(target.get("head_sha"))):
+        return False
+    return any(_landed_local_matches(entry, target) for entry in merged_prs)
+
+
+def _local_round_landed(cards: Iterable[Card], merged_prs: Sequence[Any]) -> bool:
+    """A local unit's current round (its newest card targeting a not-yet-seen head) landed at exactly its head and
+    no newer card is in flight, so older landings on a kept/reused branch never settle a newer target. A late card
+    targeting an already-seen head belongs to that earlier round: it never clears a later round's cards."""
+    current: Optional[Card] = None
+    later: list[Card] = []
+    heads: set[tuple[Any, str]] = set()
+    for card in sorted(cards, key=chrono_key):
+        target = card.get("local_target")
+        if not isinstance(target, Mapping):
+            later.append(card)
+        elif (head := (target.get("branch"), _low(target.get("head_sha")))) not in heads:
+            heads.add(head)
+            current, later = card, []
+    return (current is not None and local_target_landed(current, merged_prs)
+            and all(c.get("status") == "done" for c in later))
+
+
+def unit_is_settled(unit_key: str, unit_cards: Iterable[Card], merged_prs: Sequence[Any]) -> bool:
+    """A merged PR unit, or a local unit whose current round landed: its leftover attention is settled."""
+    if unit_key.startswith("local:"):
+        return _local_round_landed(unit_cards, merged_prs)
+    return key_is_merged(unit_key, merged_prs)
+
+
 def _accept_inherited_key(node: Card, key: str, merged_prs: Sequence[Any]) -> bool:
     """Never ``unlinked``; a targetless Build never folds into an already-merged PR unit."""
     if key == "unlinked":
@@ -295,14 +341,15 @@ def card_needs_attention(card: Card, unit_key: str, unit_cards: Sequence[Card]) 
 
 
 def workstream_unresolved_attention(workstream_cards: Sequence[Card], merged_prs: Sequence[Any] = ()) -> int:
-    """Cards of one workstream needing attention, each counted once; merged PR units are settled."""
+    """Cards of one workstream needing attention, each counted once; merged PR / landed local units are settled."""
     by_id = {str(c.get("id")): c for c in workstream_cards}
     keyed = [(c, card_unit_key(c, by_id, merged_prs=merged_prs)) for c in workstream_cards]
     units: dict[str, list[Card]] = {}
     for card, key in keyed:
         units.setdefault(key, []).append(card)
     return sum(
-        1 for card, key in keyed if not key_is_merged(key, merged_prs) and card_needs_attention(card, key, units[key])
+        1 for card, key in keyed
+        if not unit_is_settled(key, units[key], merged_prs) and card_needs_attention(card, key, units[key])
     )
 
 
@@ -334,7 +381,7 @@ class _Scope:
         return self._units[merged][key]
 
     def in_merged_unit(self, card: Card) -> bool:
-        return key_is_merged(self.key(card), self.merged_prs)
+        return unit_is_settled(self.key(card), self.unit_cards(card), self.merged_prs)
 
     def unresolved(self, card: Card, kind: str, merged: bool = False) -> bool:
         """``kind``: ``reject`` / ``inconclusive`` (unsuperseded verdict) or ``block`` (any unresolved block)."""
@@ -506,13 +553,21 @@ def _is_verify(card: Card) -> bool:
     return norm_phase(card) in ("verify-code", "verify-behavior")
 
 
+def _is_repo_path(repo: str) -> bool:
+    try:
+        validate_repo_path(repo)
+    except ValueError:
+        return False
+    return True
+
+
 def _publish_target(card: Card) -> Optional[tuple[str, str, str]]:
     """``(repo, branch, head_sha)`` of an unpublished local Build target with a known repo, else ``None``."""
     target = card.get("local_target")
     if not isinstance(target, Mapping) or card.get("pr") or _is_verify(card):
         return None
     branch, sha, repo = barrier_str(target.get("branch")), _low(target.get("head_sha")), barrier_str(target.get("repo"))
-    if not branch or not FULL_SHA_RE.fullmatch(sha) or not repo or not OWNER_REPO_RE.fullmatch(repo):
+    if not branch or not FULL_SHA_RE.fullmatch(sha) or not repo or not _is_repo_path(repo):
         return None
     return repo, branch, sha
 
@@ -720,13 +775,15 @@ def build_unit(key: str, cards: list[Card], scope: _Scope, meta: Mapping[str, An
     kind = key.partition(":")[0] if ":" in key else key
     number, repo = _unit_pr(key, cards)
     merged = kind == "pr" and number is not None and key_is_merged(f"pr:{repo.lower()}#{number}", scope.merged_prs)
+    merged = merged or (kind == "local" and _local_round_landed(cards, scope.merged_prs))
     verify = _last_round_verify(cards)
     panel_ids = _active_panel_ids(verify)
     gates = canonical_or_legacy(meta, "mechanical_verifications", "deterministic_gates")
     branch = key[len("local:"):] if kind == "local" else None
     checks = unit_checks({"kind": kind, "number": number, "repo": repo, "branch": branch, "cards": cards}, gates)
     facts = {
-        "human": kind == "local" and any(can_publish(c, scope.cards, panels) for c in cards),
+        "human": kind == "local" and not merged and any(
+            can_publish(c, scope.cards, panels) and not local_target_landed(c, scope.merged_prs) for c in cards),
         "merged": merged,
         "all_done": all(scope.bucket(c) == "done" for c in cards),
         "panel_hold": None if merged else _panel_hold(panel_ids, panels),
@@ -971,9 +1028,12 @@ def _partition(scope: _Scope, meta: Mapping[str, Any], panels: Panels
     return shared, [build_unit(key, cards, scope, meta, panels) for key, cards in groups.items()]
 
 
-def _human_turn(scope: _Scope, panels: Panels,
-                trail_rows: Optional[Sequence[Mapping[str, Any]]]) -> tuple[bool, bool]:
-    publishable = any(c.get("local_target") and can_publish(c, scope.cards, panels) for c in scope.cards)
+def _human_turn(scope: _Scope, panels: Panels, trail_rows: Optional[Sequence[Mapping[str, Any]]],
+                units: Sequence[Mapping[str, Any]]) -> tuple[bool, bool]:
+    """Publication candidates come only from unsettled units: a superseded round of a landed unit never asks."""
+    settled = {id(c) for u in units if u["merged"] for c in u["cards"]}
+    publishable = any(id(c) not in settled and c.get("local_target") and not local_target_landed(c, scope.merged_prs)
+                      and can_publish(c, scope.cards, panels) for c in scope.cards)
     awaiting = any(design_awaiting(c, scope.cards, trail_rows) for c in scope.cards)
     return publishable, awaiting
 
@@ -989,7 +1049,7 @@ def summarize_workstream(workstream: str, cards: Sequence[Card], meta: Optional[
     shared, units = _partition(scope, meta, panels)
     raw_state = _ws_state(scope)
     state = initiative_state(raw_state, units)
-    human_badge = _human_badge(scope, *_human_turn(scope, panels, trail_rows))
+    human_badge = _human_badge(scope, *_human_turn(scope, panels, trail_rows, units))
     running = sum(1 for c in scope.cards if c.get("status") == "running")
     settled = {id(c) for u in units if u["merged"] for c in u["cards"]}
     held_attention = int(state != raw_state and state == "attention")
@@ -1049,7 +1109,11 @@ _GOVERNING_ROW_KEYS = ("id", "ts", "workstream", "repo_slug", "phase", "card_id"
 _SAFE_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
 # Any slash, backslash or tilde (``/srv/x``, ``file://``, ``~/``, ``C:\``, ``\\host``) or control character.
 _UNSAFE_TEXT_RE = re.compile(r"[/\\~\x00-\x1f\x7f-\x9f\u2028\u2029]")
-_GITHUB_PR_URL_RE = re.compile(r"\Ahttps://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]{0,9}\Z")
+# A forge change URL: GitHub ``/pull/<n>`` or GitLab ``/-/merge_requests/<n>`` on any host (nested group paths).
+_CHANGE_URL_RE = re.compile(
+    r"\Ahttps://[a-z0-9.-]+(?::[0-9]{1,5})?(?:/[A-Za-z0-9_.-]+){2,}/(?:pull|-/merge_requests)/[1-9][0-9]{0,9}\Z"
+)
+_REPO_PATH_RE = re.compile(r"\A[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\Z")
 _LANE_REF_KEYS = ("task_id", "id")
 
 
@@ -1070,16 +1134,22 @@ def _pub_bool(value: Any) -> Optional[bool]:
     return value if isinstance(value, bool) else None
 
 
-def _pub_pr_number(value: Any) -> Optional[int]:
-    return value if _pub_count(value) else None
+def _pub_change_id(value: Any) -> Optional[int | str]:
+    """A positive change number, or a local branch name (`validate_change_id` on the ``local`` forge)."""
+    if isinstance(value, int):
+        return value if _pub_count(value) else None
+    try:
+        return validate_change_id(value, forge="local") if isinstance(value, str) and len(value) <= 200 else None
+    except ValueError:
+        return None
 
 
 def _pub_repo(value: Any) -> Optional[str]:
-    return value if isinstance(value, str) and OWNER_REPO_RE.match(value) else None
+    return value if isinstance(value, str) and _REPO_PATH_RE.match(value) else None
 
 
-def _pub_pr_url(value: Any) -> Optional[str]:
-    return value if isinstance(value, str) and _GITHUB_PR_URL_RE.match(value) else None
+def _pub_change_url(value: Any) -> Optional[str]:
+    return value if isinstance(value, str) and _CHANGE_URL_RE.match(value) else None
 
 
 def _pub_ids(value: Any) -> Optional[list[str]]:
@@ -1112,7 +1182,7 @@ _EVIDENCE_PROJECTIONS: dict[str, dict[str, Any]] = {
                                "expected_lane_ids": _pub_ids, "expected_lane_count": _pub_count,
                                "lane_count": _pub_count, "missing_lane_ids": _pub_ids,
                                "has_disagreement": _pub_bool, "disagreement_summary": _pub_text},
-    "merge_pr": {"pr_number": _pub_pr_number, "repo": _pub_repo, "url": _pub_pr_url},
+    "land_change": {"change_id": _pub_change_id, "repo": _pub_repo, "url": _pub_change_url},
 }
 
 

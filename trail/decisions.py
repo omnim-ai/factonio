@@ -18,11 +18,13 @@ from ..validators import (
     OWNER_REPO_RE,
     decision_request_fingerprint,
     is_full_sha,
-    normalize_repo,
+    parse_forge_repo_spec,
     require_clean_str,
+    validate_default_branch,
     validate_full_sha,
     validate_idempotency_key,
     validate_pr_number,
+    validate_repo_path,
     validate_unit_slug,
 )
 from ..vocabulary import (
@@ -71,7 +73,10 @@ MAX_QUERY_CHARS = 200
 # Decisions only Factonio itself records: user- and agent-facing logging surfaces may never forge them.
 RESERVED_SYSTEM_DECISIONS: frozenset[str] = frozenset({
     *MECHANICAL_VERIFY_DECISIONS, "phase_3a", "spawn_verify", "verify_panel",
-    "verify_panel_consensus", "merge_pr", "publish_pr", "pr_gate", "restack_pr", "close_pr", "close_workstream",
+    "verify_panel_consensus", "land_change", "publish_change", "change_gate", "restack_change", "close_change",
+    # Retired system decision names stay reserved so no note can forge or supersede a historical system row.
+    "merge_pr", "publish_pr", "pr_gate", "restack_pr", "close_pr",
+    "close_workstream",
     "archive_workstream", "start_workstream", "escaped_regression", "spawn_implement", "spawn_build", "spawn_design",
     "skip_design", "spawn_arena", "spawn_arena_judge", "evaluate_arena", "harness_approval", "harness_audit", "bootstrap_verify",
     "update_repo", "issue_intake_triage", "issue_intake_verify_fix", "skill_eval",
@@ -685,11 +690,15 @@ def workstream_modes_from_trail(workstreams: Iterable[str], *, db_path: Optional
     return modes
 
 
-# PR numbers are bounded to 18 digits so ``int()`` never hits the 4300-digit conversion limit.
-_PR_URL_RE = re.compile(r"github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([0-9]{1,18})(?![0-9])")
+# Change numbers are bounded to 18 digits so ``int()`` never hits the 4300-digit conversion limit; the URL is the
+# forge's own (GitHub ``/pull/<n>`` or GitLab ``/-/merge_requests/<n>``, nested group paths included).
+_REPO_PATH_RE = re.compile(r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+")
+_PR_URL_RE = re.compile(
+    r"\Ahttps://[a-z0-9.:-]+/([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+?)/(?:pull|-/merge_requests)/([0-9]{1,18})(?![0-9])"
+)
 _MERGED_PRS_SQL = (
     "SELECT d.{ws} AS workstream, d.repo_slug, d.evidence_json FROM decisions d "
-    "WHERE d.decision = 'merge_pr' AND d.result = 'merged' "
+    "WHERE d.decision = 'land_change' AND d.result = 'merged' "
     "AND NOT EXISTS (SELECT 1 FROM decisions s WHERE s.supersedes_id = d.id) "
     "ORDER BY d.ts DESC, d.rowid DESC"
 )
@@ -736,7 +745,7 @@ def workstream_repos_from_trail(workstreams: Iterable[str], *, db_path: Optional
 
 
 def _canonical_repo(raw_slug: str, url: Any, number: int, aliases: Mapping[str, str]) -> Optional[str]:
-    """``owner/repo`` for a ``merge_pr`` row: registry alias, else an ``owner/repo`` slug, else the PR URL."""
+    """Repository path for a ``land_change`` row: registry alias, else an ``owner/repo`` slug, else the change URL."""
     candidate: Optional[str] = None
     if raw_slug.lower() in aliases:
         candidate = aliases[raw_slug.lower()]
@@ -746,20 +755,36 @@ def _canonical_repo(raw_slug: str, url: Any, number: int, aliases: Mapping[str, 
         m = _PR_URL_RE.search(url)
         if m and int(m.group(2)) == number:
             candidate = aliases.get(m.group(1).lower(), m.group(1))
-    if candidate is None or contains_holdout_reference(candidate) or not OWNER_REPO_RE.match(candidate):
+    if candidate is None or contains_holdout_reference(candidate) or not _REPO_PATH_RE.fullmatch(candidate):
         return None
     return candidate
 
 
+def _landed_local_branch(ev: Mapping[str, Any]) -> Optional[dict[str, Any]]:
+    """``{"repo", "number": None, "change_id", "head_sha", "base_branch"}`` of a merged local branch Change: its
+    repository path, branch, exact landed head and destination; ``None`` unless every field is valid."""
+    try:
+        branch = validate_default_branch(ev.get("change_id"))
+        base = validate_default_branch(ev.get("base_branch"))
+        head = validate_full_sha(ev.get("head_sha")).lower()
+        repo = validate_repo_path(ev.get("repo"))
+    except (TypeError, ValueError):
+        return None
+    return {"repo": repo, "number": None, "change_id": branch, "head_sha": head, "base_branch": base}
+
+
 def _extract_merged_pr(row: Union[sqlite3.Row, Mapping[str, Any]], repo_aliases: Mapping[str, str]) -> Optional[dict[str, Any]]:
-    """``{"repo": owner/repo | None, "number": int}`` from one merged ``merge_pr`` row; ``None`` when malformed."""
+    """``{"repo": path | None, "number": int}`` from one merged numbered ``land_change`` row, or a merged local
+    branch Change (`_landed_local_branch`, ``number`` ``None``); ``None`` when malformed."""
     try:
         ev = json.loads(row["evidence_json"] or "{}")
     except (TypeError, ValueError):
         return None
     if not isinstance(ev, dict):
         return None
-    number = ev.get("pr_number")
+    number = ev.get("change_id")
+    if isinstance(number, str):
+        return _landed_local_branch(ev)
     if type(number) is not int or number < 1:
         return None
     raw_slug = str(row["repo_slug"] or "").strip()
@@ -781,7 +806,7 @@ def _card_pr_aliases(
         alias.add((key, number))
         alias.update((a, number) for a, full in repo_aliases.items() if full.lower() == key)
         try:
-            alias.add((normalize_repo(repo.strip())[1], number))
+            alias.add((parse_forge_repo_spec(repo.strip(), default_host=None)[1], number))
         except ValueError:
             pass
     return canonical, alias
@@ -801,13 +826,18 @@ def _merge_pr_matches(
 
 
 def _dedupe_merged(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """One entry per ``(repo, number)``; a repo-less entry is dropped when the same number has a repo."""
+    """One entry per ``(repo, number)``; a repo-less entry is dropped when the same number has a repo. Landed local
+    branches (``number`` ``None``) follow, one per ``(repo, change_id, head_sha, base_branch)``."""
     by_key: dict[tuple[str, int], dict[str, Any]] = {}
+    local: dict[tuple[str, str, str, str], dict[str, Any]] = {}
     for e in entries:
-        by_key.setdefault(((e["repo"] or "").lower(), e["number"]), e)
+        if e["number"] is None:
+            local.setdefault((e["repo"].lower(), e["change_id"], e["head_sha"], e["base_branch"]), e)
+        else:
+            by_key.setdefault(((e["repo"] or "").lower(), e["number"]), e)
     numbered = {n for r, n in by_key if r}
     kept = [e for (r, n), e in by_key.items() if r or n not in numbered]
-    return sorted(kept, key=lambda e: ((e["repo"] or "").lower(), e["number"]))
+    return sorted(kept, key=lambda e: ((e["repo"] or "").lower(), e["number"])) + [local[k] for k in sorted(local)]
 
 
 def merged_prs_from_trail(
@@ -817,9 +847,10 @@ def merged_prs_from_trail(
     repo_aliases: Optional[Mapping[str, str]] = None,
     db_path: Optional[Path] = None,
 ) -> dict[str, list[dict[str, Any]]]:
-    """``{workstream: [{"repo", "number"}, ...]}`` from non-superseded ``merge_pr`` rows with ``result = 'merged'``.
+    """``{workstream: [{"repo", "number"}, ...]}`` from non-superseded ``land_change`` rows with ``result = 'merged'``,
+    then the workstream's own landed local branches (``number`` ``None``, see `_landed_local_branch`).
 
-    A row matches a workstream by its ``workstream`` column or by ``(repo, pr_number)`` against the PRs on that
+    A row matches a workstream by its ``workstream`` column or by ``(repo, change_id)`` against the PRs on that
     workstream's cards (``repo_aliases`` maps lowercase slugs / ``owner/repo`` to canonical ``owner/repo``).
     Strictly read-only: an absent or unreadable `trail.db` yields ``{}``. Barrier-tainted repos become ``None``.
     """
@@ -845,13 +876,13 @@ def merged_prs_from_trail(
 
 
 # Every panel / design / merge decision the workstream summary reads: the exact `spawn_verify` /
-# `verify_panel_consensus` names, merged `merge_pr` rows, plus a case-insensitive ``design`` superset of the design
+# `verify_panel_consensus` names, merged `land_change` rows, plus a case-insensitive ``design`` superset of the design
 # approval / revision names (consumers re-filter).
 # ``{ws}`` is the `decisions` Workstream column (`workstream_column`, so a pre-v4 store reads as is).
 _GOVERNING_SQL = (
     "SELECT * FROM decisions WHERE {ws} IN ({workstreams}) "
     "AND (decision IN ('spawn_verify', 'verify_panel_consensus') "
-    "OR (decision = 'merge_pr' AND result = 'merged') OR decision LIKE '%design%') ORDER BY ts DESC, rowid DESC"
+    "OR (decision = 'land_change' AND result = 'merged') OR decision LIKE '%design%') ORDER BY ts DESC, rowid DESC"
 )
 _GOVERNING_CHUNK = 500  # workstreams per statement, well under SQLite's bound-variable limit
 
@@ -872,7 +903,7 @@ def _governing_rows(conn: sqlite3.Connection, workstreams: list[str]) -> list[di
 def governing_decisions_from_trail(
     workstreams: Iterable[str], *, db_path: Optional[Path] = None
 ) -> dict[str, Optional[list[dict[str, Any]]]]:
-    """``{workstream: rows}``: every panel, design and merged ``merge_pr`` decision of each workstream, newest
+    """``{workstream: rows}``: every panel, design and merged ``land_change`` decision of each workstream, newest
     first, never windowed.
 
     Rows are enriched like `query_decisions`, so supersession counts any later row whatever its decision.
@@ -982,7 +1013,7 @@ def find_active_spawn_verify(repo: str, pr_number: int, *, db_path: Optional[Pat
     if not trail_db_exists(path):
         return None
     raw = repo.strip()
-    slugs = [raw, resolve_repo_slug(raw), normalize_repo(raw)[1]]
+    slugs = [raw, resolve_repo_slug(raw), parse_forge_repo_spec(raw, default_host=None)[1]]
     with closing(query_trail_ro(path)) as conn:
         cursor = conn.execute(_ACTIVE_DV_SQL.format(decisions="?", where="AND d.repo_slug IN (?, ?, ?)"), ["spawn_verify", *slugs])
         for row in cursor:

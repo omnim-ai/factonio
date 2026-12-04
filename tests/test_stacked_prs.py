@@ -246,11 +246,12 @@ class TestSeedAndStackedSpawn(unittest.TestCase):
                 stacked_task = kb.get_task(conn, stacked["task_id"])
             assert plain_task and stacked_task and plain_task.body and stacked_task.body
             self.assertNotIn("Target base branch", plain_task.body)
-            self.assertNotIn("Stacked PR", plain_task.body)
-            self.assertIn("## Unit\nDo A\n\n## Information Barrier", plain_task.body)
+            self.assertNotIn("Stacked Change", plain_task.body)
+            self.assertIn("## Unit\nDo A\n\n## Change Publication (forge: `github`)", plain_task.body)
+            self.assertIn("gh pr create --repo acme/sample --base main --head", plain_task.body)
             self.assertEqual(stacked_task.branch_name, branch)
             self.assertIn("- Target base branch: `feat/parent`", stacked_task.body)
-            self.assertIn("- Stack parent PR: `acme/sample#5`", stacked_task.body)
+            self.assertIn("- Stack parent Change: `acme/sample#5`", stacked_task.body)
             self.assertIn("gh pr create --base feat/parent", stacked_task.body)
             self.assertIn("origin/feat/parent...HEAD", stacked_task.body)
 
@@ -422,7 +423,7 @@ class TestRestack(unittest.TestCase):
             self.assertEqual(gh.edits(), [["pr", "edit", "7", "--repo", "acme/sample", "--base", "main"]])
             self._assert_clean(fx, before, tmp_before)
 
-            row = _trail_rows("restack_pr")[0]
+            row = _trail_rows("restack_change")[0]
             self.assertEqual((row["result"], row["phase"], row["workstream"], row["card_id"]), ("continuous", "gate", "acme-sample-t1", "t_orch"))
             self.assertEqual(row["evidence"]["after_patch_id"], res["after_patch_id"])
             generated = {"generated_conflict_files": [], "generated_only_conflict": False,
@@ -444,7 +445,7 @@ class TestRestack(unittest.TestCase):
             self.assertEqual(res["old_base_source"], "old_base_sha")
             self.assertNotEqual(res["before_patch_id"], res["after_patch_id"])
             self.assertEqual((res["verdict_continuous"], res["reverify_required"], res["pushed"]), (False, True, True))
-            self.assertEqual(_trail_rows("restack_pr")[0]["result"], "reverify_required")
+            self.assertEqual(_trail_rows("restack_change")[0]["result"], "reverify_required")
             self._assert_clean(fx, before, tmp_before)
 
     def test_conflict_aborts_cleanly_without_push_or_retarget(self):
@@ -464,11 +465,11 @@ class TestRestack(unittest.TestCase):
             self.assertIn("conflict", res["error"])
             self.assertEqual((res["generated_conflict_files"], res["generated_only_conflict"], res["generated_rebuilt"]),
                              ([], False, False))
-            self.assertEqual(_trail_rows("restack_pr")[0]["evidence"]["generated_only_conflict"], False)
+            self.assertEqual(_trail_rows("restack_change")[0]["evidence"]["generated_only_conflict"], False)
             self.assertEqual((res["pushed"], res["retargeted"]), (False, False))
             self.assertEqual(fx.origin_ref("feat/child"), fx.child_sha)
             self.assertEqual(gh.edits(), [])
-            self.assertEqual(_trail_rows("restack_pr")[0]["result"], "conflict")
+            self.assertEqual(_trail_rows("restack_change")[0]["result"], "conflict")
             self._assert_clean(fx, before, tmp_before)
 
     def test_dry_run_and_no_push_flags(self):
@@ -619,17 +620,17 @@ class TestRestackCliAndTools(unittest.TestCase):
             fx.squash_merge_parent()
             gh = _child_gh(fx)
             with mock.patch("factonio.repos._run_gh", gh):
-                code, out = _run_cli("restack", "acme/sample", "7", "--parent-pr", "5", "--dry-run")
+                code, out = _run_cli("restack-change", "acme/sample", "7", "--parent-change", "5", "--dry-run")
                 self.assertEqual(code, 0, out)
                 self.assertIn("CONTINUOUS: acme/sample#7 feat/parent -> main", out)
-                code, out = _run_cli("restack", "acme/sample", "7", "--parent-pr", "5", "--no-push", "--no-retarget", "--json")
+                code, out = _run_cli("restack-change", "acme/sample", "7", "--parent-change", "5", "--no-push", "--no-retarget", "--json")
                 self.assertEqual(code, 0, out)
                 data = json.loads(out)
                 self.assertEqual((data["verdict_continuous"], data["pushed"], data["retargeted"]), (True, False, False))
             self.assertEqual(fx.origin_ref("feat/child"), fx.child_sha)
-            code, out = _run_cli("restack", "acme/sample")
+            code, out = _run_cli("restack-change", "acme/sample")
             self.assertEqual(code, 1)
-            self.assertIn("pr_number, --parent-pr, or --from-branch", out)
+            self.assertIn("change_id, --parent-change, or --from-branch", out)
 
     def test_tools_registered_and_handlers_route(self):
         import hermes_yaml as yaml
@@ -638,19 +639,19 @@ class TestRestackCliAndTools(unittest.TestCase):
         ctx = _ToolCtx()
         register_tools(ctx)
         manifest = yaml.safe_load((PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8"))
-        self.assertIn("factonio_restack_pr", manifest["provides_tools"])
+        self.assertIn("factonio_restack_change", manifest["provides_tools"])
         self.assertEqual(sorted(manifest["provides_tools"]), sorted(ctx.tools))
         props = ctx.tools["factonio_spawn_build"]["schema"]["parameters"]["properties"]
         self.assertIn("base_branch", props)
-        self.assertEqual(props["stack_parent_pr"]["type"], "integer")
-        rs_props = ctx.tools["factonio_restack_pr"]["schema"]["parameters"]["properties"]
-        self.assertTrue({"pr_number", "parent_pr", "from_branch", "new_base", "old_base_sha", "dry_run"} <= set(rs_props))
+        self.assertEqual(props["stack_parent_change_id"]["type"], "integer")
+        rs_props = ctx.tools["factonio_restack_change"]["schema"]["parameters"]["properties"]
+        self.assertTrue({"change_id", "parent_change_id", "from_branch", "new_base", "old_base_sha", "dry_run"} <= set(rs_props))
 
-        handler = ctx.tools["factonio_restack_pr"]["handler"]
+        handler = ctx.tools["factonio_restack_change"]["handler"]
         with mock.patch("factonio.agent_tools.restack_pr", return_value={"ok": True, "pr_number": 7}) as one, \
                 mock.patch("factonio.agent_tools.restack_stack", return_value={"ok": True, "results": []}) as many:
-            self.assertTrue(json.loads(handler({"repo": "acme/sample", "pr_number": 7, "dry_run": True, "workstream": "t1"}))["ok"])
-            self.assertTrue(json.loads(handler({"repo": "acme/sample", "parent_pr": 5}))["ok"])
+            self.assertTrue(json.loads(handler({"repo": "acme/sample", "change_id": 7, "dry_run": True, "workstream": "t1"}))["ok"])
+            self.assertTrue(json.loads(handler({"repo": "acme/sample", "parent_change_id": 5}))["ok"])
         self.assertEqual(one.call_args.args, ("acme/sample", 7))
         self.assertEqual((one.call_args.kwargs["dry_run"], one.call_args.kwargs["workstream"]), (True, "t1"))
         self.assertEqual(many.call_args.kwargs["parent_pr"], 5)
@@ -659,11 +660,11 @@ class TestRestackCliAndTools(unittest.TestCase):
             fx = StackFixture(home)
             _register(fx.local)
             spawn = ctx.tools["factonio_spawn_build"]["handler"]
-            bad = json.loads(spawn({"repo": "acme/sample", "workstream": "t", "title": "x", "body": "y", "stack_parent_pr": -1}))
+            bad = json.loads(spawn({"repo": "acme/sample", "workstream": "t", "title": "x", "body": "y", "stack_parent_change_id": -1}))
             self.assertFalse(bad["ok"])
             good = json.loads(spawn({
                 "repo": "acme/sample", "workstream": "t", "title": "x", "body": "y",
-                "base_branch": "feat/parent", "stack_parent_pr": 5,
+                "base_branch": "feat/parent", "stack_parent_change_id": 5,
             }))
             self.assertEqual((good["is_stacked"], good["branch_seeded"], good["stack_parent_pr"]), (True, True, 5))
 

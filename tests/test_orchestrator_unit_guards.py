@@ -83,8 +83,8 @@ def _seed(cards: list[tuple[str, str, str, str, Optional[dict[str, Any]]]], *, b
 def _merged(number: int, workstream: str = WS) -> None:
     from factonio import trail
 
-    trail.log_decision("merge_pr", workstream=workstream, repo_slug=REPO, phase="merge", why="merged",
-                       evidence={"pr_number": number}, result="merged")
+    trail.log_decision("land_change", workstream=workstream, repo_slug=REPO, phase="merge", why="merged",
+                       evidence={"change_id": number}, result="merged")
 
 
 def _closed_delivery_ws() -> None:
@@ -453,7 +453,7 @@ class TestToolsAndCli(unittest.TestCase):
             self.assertEqual(len(_tasks()), n)
             out = call("factonio_start", repo=REPO, request="Plan", mode="feature", unit="api-guards")
             self.assertFalse(out.get("ok", True), out)
-            out = call("factonio_spawn_verify", repo=REPO, workstream=WS, pr_number=5, unit="api-guards")
+            out = call("factonio_spawn_verify", repo=REPO, workstream=WS, change_id=5, unit="api-guards")
             self.assertEqual(out["unit"], "api-guards")
 
     def test_cli_start_unit_and_resolved_limit_output(self):

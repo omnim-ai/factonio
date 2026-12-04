@@ -25,6 +25,8 @@ from .config import (
     settings_lock,
 )
 from .git_cli import run_command
+from .registries import FORGE_REGISTRY, resolve_repo_forge_id
+from .vocabulary import FORGE_IDS
 
 WORKER_SOUL_MD = """# Factonio Worker
 
@@ -367,6 +369,48 @@ def _design_diagnostics(checks: list[dict[str, Any]], warnings: list[str]) -> di
     return design_info
 
 
+def registered_forge_ids() -> set[str]:
+    """Forge ids of every registered Repository (an entry with an invalid ``forge`` counts as none)."""
+    forges: set[str] = set()
+    try:
+        repos = list_repos()
+    except (OSError, ValueError):  # a corrupt repos.json is reported by `_registered_slugs`
+        repos = {}
+    for info in repos.values():
+        try:
+            forges.add(resolve_repo_forge_id(info if isinstance(info, dict) else {}))
+        except ValueError:
+            continue
+    return forges
+
+
+def doctor_forge_plan(forges: set[str]) -> tuple[str, ...]:
+    """Pure: the forges whose `ForgeAdapter.doctor_checks` run, in `FORGE_IDS` order. ``github`` runs when a GitHub
+    Repository is registered or none is registered at all (a fresh install still needs ``gh``)."""
+    wanted = set(forges) | ({"github"} if not forges else set())
+    return tuple(f for f in FORGE_IDS if f in wanted and f != "local")
+
+
+def _forge_doctor_checks() -> list[dict[str, Any]]:
+    """Doctor rows from each needed forge's `ForgeAdapter.doctor_checks` (``gh`` / ``gh_auth``, ``glab`` /
+    ``glab-auth``); a check whose tool binary is missing is reported as skipped instead of run."""
+    rows: list[dict[str, Any]] = []
+    for forge in doctor_forge_plan(registered_forge_ids()):
+        missing: set[str] = set()
+        for check in FORGE_REGISTRY.get(forge).doctor_checks():
+            name = check.name.replace("-", "_")
+            if check.tool in missing:
+                rows.append({"name": name, "ok": False, "detail": f"skipped ({check.tool} missing)"})
+                continue
+            row = {**_cmd_check(check.tool, list(check.args)), "name": name}
+            if not row["ok"] and check.hint:
+                row["hint"] = check.hint
+            if not row["ok"] and tuple(check.args) == ("--version",):
+                missing.add(check.tool)
+            rows.append(row)
+    return rows
+
+
 def run_doctor(plugin_dir: Path) -> dict[str, Any]:
     """Run clean-room readiness checks for Factonio."""
     from hermes_cli.profiles import get_profile_dir, profile_exists
@@ -375,12 +419,7 @@ def run_doctor(plugin_dir: Path) -> dict[str, Any]:
     warnings: list[str] = []
 
     checks.append(_cmd_check("git", ["--version"]))
-    gh_ver = _cmd_check("gh", ["--version"])
-    checks.append(gh_ver)
-    if gh_ver["ok"]:
-        checks.append({**_cmd_check("gh", ["auth", "status"]), "name": "gh_auth"})
-    else:
-        checks.append({"name": "gh_auth", "ok": False, "detail": "skipped (gh missing)"})
+    checks.extend(_forge_doctor_checks())
 
     has_profile = profile_exists(WORKER_PROFILE)
     profile_dir = get_profile_dir(WORKER_PROFILE)

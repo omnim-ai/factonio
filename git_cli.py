@@ -168,6 +168,7 @@ def run_glab(
     args: list[str],
     *,
     cwd: Optional[PathLike] = None,
+    input_text: Optional[str] = None,
     timeout: float = 30,
     runner: Optional[Runner] = None,
     host: Optional[str] = None,
@@ -179,7 +180,7 @@ def run_glab(
     (which ``glab api`` otherwise follows) can redirect the call."""
     target = host if isinstance(host, str) and host and host.lower() != "gitlab.com" else "gitlab.com"
     env = {**os.environ, "GITLAB_HOST": target, "GITLAB_API_HOST": target}
-    return run_command(["glab", *args], cwd=cwd, timeout=timeout, runner=runner, env=env,
+    return run_command(["glab", *args], cwd=cwd, input_text=input_text, timeout=timeout, runner=runner, env=env,
                        capture_errors=capture_errors)
 
 

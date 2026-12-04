@@ -25,12 +25,12 @@ provides_tools:
   - factonio_spawn_build
   - factonio_spawn_verify
   - factonio_status
-  - factonio_pr_gate
-  - factonio_merge_pr
-  - factonio_publish_pr
+  - factonio_change_gate
+  - factonio_land_change
+  - factonio_publish_change
   - factonio_log_decision
   - factonio_bootstrap_verify
-  - factonio_restack_pr
+  - factonio_restack_change
   - factonio_evaluate_panel
   - factonio_spawn_arena
   - factonio_evaluate_arena
@@ -64,13 +64,13 @@ config_schema:
     choices: [squash, merge, rebase]
     default: squash
     label: "Default Merge Gate merge method"
-    description: "Strategy `factonio_merge_pr` passes to `gh pr merge` (squash, merge or rebase) when neither the call nor the Repository's merge_method sets one."
+    description: "Strategy `factonio_land_change` lands a Change with (squash, merge or rebase) when neither the call nor the Repository's merge_method sets one."
   default_publish_policy:
     type: str
     choices: [auto, ask]
     default: ask
     label: "Default PR publish policy"
-    description: "auto lets Build push branches and open GitHub PRs; ask (default) keeps Build and Verify on local branches until an explicit factonio_publish_pr / `hermes factonio publish-pr`."
+    description: "auto lets Build push branches and open Changes (GitHub PRs / GitLab MRs); ask (default) keeps Build and Verify on local branches until an explicit factonio_publish_change / `hermes factonio publish-change`."
   default_max_retries:
     type: int
     default: 3

@@ -400,22 +400,22 @@ def _gate(**kw: Any) -> dict[str, Any]:
 
 class TestGateTriggers(unittest.TestCase):
     def test_blocked_and_errored_gates_are_queued_but_ready_and_ci_waits_are_not(self):
-        from factonio.repos.pr_gate import _record_pr_gate
+        from factonio.repos.pr_gate import record_change_gate
 
         with isolated_hermes_home() as home:
             with _enabled():
-                _record_pr_gate("acme/svc", 12, _gate(), workstream=None, card_id=None, actor=None)
-                _record_pr_gate("acme/svc", 13, _gate(pr_number=13, ready_to_merge=True, blockers=[]),
+                record_change_gate("acme/svc", 12, _gate(), workstream=None, card_id=None, actor=None)
+                record_change_gate("acme/svc", 13, _gate(pr_number=13, ready_to_merge=True, blockers=[]),
                                 workstream=None, card_id=None, actor=None)
-                _record_pr_gate("acme/svc", 14, _gate(pr_number=14, blockers=["Pending checks: ci"]),
+                record_change_gate("acme/svc", 14, _gate(pr_number=14, blockers=["Pending checks: ci"]),
                                 workstream=None, card_id=None, actor=None)
-                _record_pr_gate("acme/svc", 15, {"ok": False, "repo": "acme/svc", "pr_number": 15,
+                record_change_gate("acme/svc", 15, {"ok": False, "repo": "acme/svc", "pr_number": 15,
                                                  "error": "gh api graphql failed"},
                                 workstream=None, card_id=None, actor=None)
             self.assertEqual(_keys(home), [("gate_hold", "acme/svc#12"), ("gate_hold", "acme/svc#15")])
             fields = _input(home, "gate_hold", "acme/svc#12")
             self.assertEqual((fields["decision"], fields["result"], fields["blockers"]),
-                             ("pr_gate", "blocked", ["Failed checks: ci"]))
+                             ("change_gate", "blocked", ["Failed checks: ci"]))
             self.assertEqual(_input(home, "gate_hold", "acme/svc#15")["result"], "error")
 
     def test_pending_ci_with_another_blocker_is_still_a_hold(self):
@@ -427,26 +427,26 @@ class TestGateTriggers(unittest.TestCase):
         self.assertFalse(_only_waiting_on_ci(_gate(blockers=[])))
 
     def test_merge_refusals_are_queued_and_merges_are_not(self):
-        from factonio.repos.publish_merge import _record_merge
+        from factonio.repos.publish_merge import record_land
 
-        common = dict(expected_head_sha=None, method="squash", allow_patch_continuity=False,
+        common = dict(expected_head_sha=None, method="squash", delete_branch=True, allow_patch_continuity=False,
                       allow_stacked_merge=False, workstream=None, card_id=None, actor=None)
         with isolated_hermes_home() as home:
             with _enabled():
-                _record_merge("acme/svc", 12, {"ok": False, "error": "PR failed merge gate: Failed checks: ci",
+                record_land("acme/svc", 12, {"ok": False, "error": "PR failed merge gate: Failed checks: ci",
                                                "gate": _gate()}, **common)
-                _record_merge("acme/svc", 20, {"ok": False, "error": "HEAD mismatch", "gate": None}, **common)
-                _record_merge("acme/svc", 21, {"ok": True, "merged": True, "gate": _gate(pr_number=21)}, **common)
+                record_land("acme/svc", 20, {"ok": False, "error": "HEAD mismatch", "gate": None}, **common)
+                record_land("acme/svc", 21, {"ok": True, "merged": True, "gate": _gate(pr_number=21)}, **common)
             self.assertEqual(_keys(home), [("gate_hold", "acme/svc#12"), ("gate_hold", "acme/svc#20")])
             fields = _input(home, "gate_hold", "acme/svc#20")
             self.assertEqual((fields["decision"], fields["result"], fields["reason"]),
-                             ("merge_pr", "refused", "HEAD mismatch"))
+                             ("land_change", "refused", "HEAD mismatch"))
 
     def test_override_hints_never_reach_the_summary_input(self):
         from factonio.repos.pr_gate import enqueue_gate_hold
 
         with isolated_hermes_home() as home, _enabled():
-            enqueue_gate_hold("acme/svc", _gate(), decision="merge_pr", result="refused",
+            enqueue_gate_hold("acme/svc", _gate(), decision="land_change", result="refused",
                               reason="stacked on 'base'; merge bottom-up, or pass allow_stacked_merge=True")
             self.assertNotIn("allow_stacked_merge", json.dumps(_rows(home)))
 
@@ -455,7 +455,7 @@ class TestGateTriggers(unittest.TestCase):
 
         with isolated_hermes_home() as home, _enabled():
             for bad in ({"repo": "", "pr_number": 1}, {"repo": "a/b", "pr_number": True}, {"repo": "a/b"}):
-                enqueue_gate_hold("acme/svc", bad, decision="pr_gate", result="blocked", reason="x")
+                enqueue_gate_hold("acme/svc", bad, decision="change_gate", result="blocked", reason="x")
             self.assertFalse(_db(home).exists())
 
 

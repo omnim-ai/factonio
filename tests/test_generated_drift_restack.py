@@ -630,7 +630,7 @@ class TestRestackGeneratedRecovery(unittest.TestCase):
     def _trail(self) -> dict[str, Any]:
         from tests.test_stacked_prs import _trail_rows
 
-        return _trail_rows("restack_pr")[0]
+        return _trail_rows("restack_change")[0]
 
     def test_generated_only_conflict_without_command_aborts_cleanly(self):
         with isolated_hermes_home() as home, _git_env():

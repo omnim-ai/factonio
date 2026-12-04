@@ -24,6 +24,7 @@ from .common import (
     completion_contract_for_repo,
     enqueue_unit_name,
     facade,
+    forge_publication_section,
     local_only_delivery_section,
     mode_contract_section,
     optional_unit,
@@ -84,7 +85,8 @@ def build_direct_impl_card(ctx: dict[str, Any], *, publish_policy: str) -> tuple
         body += (
             f"Follow the preloaded `factonio:build` skill. Implement the scoped change in this worktree, "
             f"run repository tests, push the branch, open a PR against `{repo.get('default_branch', 'main')}`, "
-            f"and record `pr_number`, `published_pr`, `head_sha`, and `repo` in completion metadata.\n"
+            f"and record `pr_number`, `published_pr`, `head_sha`, and `repo` in completion metadata.\n\n"
+            + forge_publication_section(repo, str(repo.get("default_branch") or "main"))
         )
     if ctx["mode_section"]:
         body += "\n" + ctx["mode_section"]

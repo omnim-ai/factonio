@@ -91,18 +91,25 @@ def _pr(number: int) -> dict[str, Any]:
 class FakeGh:
     """`factonio.repos._run_gh` stand-in with a tiny live PR state machine."""
 
-    def __init__(self, states: Optional[dict[int, str]] = None, *, close_rc: int = 0, stuck_open: bool = False) -> None:
+    def __init__(self, states: Optional[dict[int, str]] = None, *, close_rc: int = 0, stuck_open: bool = False,
+                 ref_err: str = "", live: Optional[dict[str, Any]] = None) -> None:
         self.states = dict(states or {21: "OPEN"})
         self.close_rc = close_rc
         self.stuck_open = stuck_open
+        self.ref_err = ref_err  # the head ref probe's stderr; "" means the ref still exists
+        self.live = {"headRefName": "feat/a", "baseRefName": "main", "isCrossRepository": False, **(live or {})}
         self.calls: list[list[str]] = []
 
     def __call__(self, args: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
         self.calls.append(list(args))
+        if args[:3] == ["api", "--method", "GET"]:
+            return subprocess.CompletedProcess(["gh", *args], int(bool(self.ref_err)), "{}", self.ref_err)
+        if args[:3] == ["api", "--method", "DELETE"]:
+            return subprocess.CompletedProcess(["gh", *args], 0, "", "")
         number = int(args[2])
         if args[:2] == ["pr", "view"]:
             out = {"state": self.states[number], "url": f"https://github.com/{REPO}/pull/{number}",
-                   "headRefName": "feat/a", "headRefOid": SHA, "baseRefName": "main"}
+                   "headRefOid": SHA, **self.live}
             return subprocess.CompletedProcess(["gh", *args], 0, json.dumps(out), "")
         if args[:2] == ["pr", "close"]:
             if self.close_rc == 0 and not self.stuck_open:
@@ -112,6 +119,12 @@ class FakeGh:
 
     def mutations(self) -> list[list[str]]:
         return [c for c in self.calls if c[:2] == ["pr", "close"]]
+
+    def deletes(self) -> list[list[str]]:
+        return [c for c in self.calls if c[:3] == ["api", "--method", "DELETE"]]
+
+    def probes(self) -> list[list[str]]:
+        return [c for c in self.calls if c[:3] == ["api", "--method", "GET"]]
 
 
 class _Base(unittest.TestCase):
@@ -436,7 +449,7 @@ class TestArchiveWorkstream(_Base):
         res, _gh = self._close(workstream=WS)
         self.assertEqual((res["ok"], res["db_error"], res["pr_closed"], res["archived_card_ids"], res["archived_count"]),
                          (False, True, True, ["t_a"], 1), res)
-        row = _rows("close_pr")[-1]
+        row = _rows("close_change")[-1]
         self.assertEqual((row["result"], row["evidence"]["archived_card_ids"]), ("error", ["t_a"]))
 
     def _race_t_b_during_t_a_archive(self, race: Any, cards: Optional[list[Any]] = None, run: Any = None) -> dict[str, Any]:
@@ -495,7 +508,7 @@ class TestArchiveWorkstream(_Base):
         from factonio.repos import archive_workstream
 
         for decision, run in (("archive_workstream", lambda: archive_workstream(WS)),
-                              ("close_pr", lambda: self._close(workstream=WS)[0])):
+                              ("close_change", lambda: self._close(workstream=WS)[0])):
             with self.subTest(decision=decision), isolated_hermes_home():
                 res = self._fail_after_t_a_commits(run)
                 self.assertEqual((res["ok"], res["db_error"], res["archived_card_ids"], res["archived_count"]),
@@ -511,7 +524,7 @@ class TestArchiveWorkstream(_Base):
         from factonio.repos import archive_workstream
 
         for decision, run in (("archive_workstream", lambda: archive_workstream(WS)),
-                              ("close_pr", lambda: self._close(workstream=WS)[0])):
+                              ("close_change", lambda: self._close(workstream=WS)[0])):
             with self.subTest(decision=decision), isolated_hermes_home():
                 for card, pr in (("t_a", 21), ("t_b", None), ("t_x", 21)):
                     trail.log_decision("verify_diff", workstream=WS, repo_slug=REPO, phase="verify", card_id=card,
@@ -539,7 +552,7 @@ class TestArchiveWorkstream(_Base):
 
         cards = [("t_a", "[implement] a", WS, "done", _pr(21)), ("t_b", "[verify:diff] b", WS, "ready", _pr(21))]
         for decision, run in (("archive_workstream", lambda: archive_workstream(WS)),
-                              ("close_pr", lambda: self._close(workstream=WS)[0])):
+                              ("close_change", lambda: self._close(workstream=WS)[0])):
             with self.subTest(decision=decision), isolated_hermes_home():
                 for card, pr in (("t_a", None), ("t_b", None), ("t_x", 21)):
                     trail.log_decision("verify_diff", workstream=WS, repo_slug=REPO, phase="verify", card_id=card,
@@ -643,13 +656,13 @@ class TestClosePr(_Base):
         st = _statuses()
         self.assertEqual((st["t_imp21"], st["t_vd21"], st["t_imp22"], st["t_def"]), ("archived", "archived", "running", "done"))
         self.assertEqual(sorted(c["id"] for c in thread_cards(_board(), workstream=WS)["cards"]), ["t_def", "t_imp22"])
-        rows = _rows("close_pr")
+        rows = _rows("close_change")
         self.assertEqual(len(rows), 1)
         row = rows[0]
         self.assertEqual((row["phase"], row["result"], row["workstream"], row["card_id"]), ("merge", "superseded", WS, "t_imp21"))
         ev = row["evidence"]
-        self.assertEqual((ev["pr_number"], ev["superseded_by_pr"], ev["reason"], ev["delete_branch"]), (21, 22, "superseded", True))
-        self.assertEqual((ev["pr_closed"], ev["archived_count"], ev["url"]), (True, 2, f"https://github.com/{REPO}/pull/21"))
+        self.assertEqual((ev["change_id"], ev["superseded_by_change"], ev["reason"], ev["delete_branch"]), (21, 22, "superseded", True))
+        self.assertEqual((ev["change_closed"], ev["archived_count"], ev["url"]), (True, 2, f"https://github.com/{REPO}/pull/21"))
         self.assertIn("replaced", row["why"])
 
     def test_abandoned_without_delete_branch_omits_superseded_by(self):
@@ -657,9 +670,9 @@ class TestClosePr(_Base):
         res, gh = self._close()
         self.assertTrue(res["ok"])
         self.assertEqual(gh.mutations(), [["pr", "close", "21", "--repo", REPO]])
-        ev = _rows("close_pr")[-1]["evidence"]
+        ev = _rows("close_change")[-1]["evidence"]
         self.assertNotIn("superseded_by_pr", ev)
-        self.assertEqual(_rows("close_pr")[-1]["result"], "abandoned")
+        self.assertEqual(_rows("close_change")[-1]["result"], "abandoned")
 
     def test_merged_pr_refuses_with_zero_mutations(self):
         self._seed_two_prs()
@@ -668,17 +681,58 @@ class TestClosePr(_Base):
         self.assertEqual((res["ok"], res["refused"], res["pr_closed"]), (False, True, False))
         self.assertEqual(gh.mutations(), [])
         self.assertEqual(_digest(_board()), before)
-        self.assertEqual(_rows("close_pr")[-1]["result"], "refused")
+        self.assertEqual(_rows("close_change")[-1]["result"], "refused")
 
     def test_already_closed_pr_is_idempotent_and_still_archives(self):
         self._seed_two_prs()
         res, gh = self._close(gh=FakeGh({21: "CLOSED"}))
         self.assertTrue(res["ok"])
         self.assertEqual((res["pr_closed"], res["pr_already_closed"], res["archived_count"]), (True, True, 2))
-        self.assertEqual(gh.mutations(), [])
+        self.assertEqual((gh.mutations(), gh.probes(), gh.deletes()), ([], [], []))
         again, gh2 = self._close(gh=FakeGh({21: "CLOSED"}))
         self.assertTrue(again["ok"])
         self.assertEqual((again["archived_count"], gh2.mutations()), (0, []))
+
+    def test_already_closed_pr_with_delete_branch_archives_only_once_its_ref_is_already_gone(self):
+        probe = ["api", "--method", "GET", f"repos/{REPO}/git/ref/heads/feat/a"]
+        gone = "gh: Not Found (HTTP 404)"
+        self._seed_two_prs()
+        for archived in (2, 0):
+            res, gh = self._close(gh=FakeGh({21: "CLOSED"}, ref_err=gone), delete_branch=True)
+            self.assertEqual((res["ok"], res["delete_branch"], res["archived_count"]), (True, True, archived), res)
+            self.assertEqual((gh.probes(), gh.deletes(), gh.mutations()), ([probe], [], []))
+            self.assertEqual(_rows("close_change")[-1]["evidence"]["delete_branch"], True)
+        fork, gh = self._close(gh=FakeGh({21: "CLOSED"}, live={"isCrossRepository": True}), delete_branch=True)
+        self.assertEqual((fork["ok"], gh.probes(), gh.deletes()), (True, [], []))  # a fork head is skipped, as gh does
+
+    def test_already_closed_pr_whose_ref_may_still_exist_refuses_to_delete_and_archives_nothing(self):
+        self._seed_two_prs()
+        cases = (
+            ({}, 1, "cannot safely delete branch 'feat/a' on an already-closed PR without an atomic head-SHA pin; "
+                    "delete it manually or retry with delete_branch=False"),
+            ({"ref_err": "gh: Server Error (HTTP 502)"}, 1, "cannot confirm branch 'feat/a' is gone: gh: Server Error"),
+            ({"live": {"isCrossRepository": None}}, 0, "cannot tell whether its head branch belongs to a fork"),
+            ({"live": {"headRefName": "main"}}, 0, "head branch 'main' is the base branch; refusing to delete it"),
+            ({"live": {"headRefName": "bad..ref"}}, 0, "invalid head branch 'bad..ref'"),
+        )
+        for kw, probes, error in cases:
+            with self.subTest(kw=kw):
+                res, gh = self._close(gh=FakeGh({21: "CLOSED"}, **kw), delete_branch=True)
+                self.assertEqual((res["ok"], res["closed"], res["refused"], res["pr_closed"], res["state"],
+                                  res["delete_branch"], res["archived_card_ids"]),
+                                 (False, False, False, True, "CLOSED", False, []), res)
+                self.assertIn(f"PR #21 is closed, but {error}", res["error"])
+                self.assertEqual((len(gh.probes()), gh.deletes(), gh.mutations()), (probes, [], []))
+                self.assertEqual(_statuses()["t_imp21"], "done")
+                row = _rows("close_change")[-1]
+                self.assertEqual((row["result"], row["evidence"]["gate"]["check"]), ("error", "pr_close_partial"))
+        with mock.patch("factonio.repos._run_gh", side_effect=[
+                FakeGh({21: "CLOSED"})(["pr", "view", "21"]), subprocess.TimeoutExpired("gh", 30)]):
+            from factonio.repos import close_pr
+
+            timed_out = close_pr(REPO, 21, delete_branch=True)
+        self.assertIn("cannot confirm branch 'feat/a' is gone: Command 'gh' timed out", timed_out["error"])
+        self.assertEqual(_statuses()["t_imp21"], "done")
 
     def test_precheck_refusals_make_zero_gh_calls_and_zero_writes(self):
         _seed([("t_imp21", "[implement] a", WS, "running", _pr(21)), ("t_x", "[implement] x", WS, "done", _pr(22))])
@@ -686,7 +740,7 @@ class TestClosePr(_Base):
         res, gh = self._close()
         self.assertEqual((res["refused"], res["running_card_ids"], gh.calls), (True, ["t_imp21"], []))
         self.assertEqual(_digest(_board()), before)
-        row = _rows("close_pr")[-1]
+        row = _rows("close_change")[-1]
         self.assertEqual((row["result"], row["evidence"]["gate"]["check"]), ("refused", "no_running_cards"))
 
         res, gh = self._close(pr_number=99, archive_workstream=True)
@@ -733,7 +787,7 @@ class TestClosePr(_Base):
         res, _gh = self._close(gh=FakeGh({21: "DRAFTISH"}))
         self.assertFalse(res["ok"])
         self.assertEqual(_statuses(), before)
-        self.assertEqual([r["result"] for r in _rows("close_pr")], ["error", "error", "error"])
+        self.assertEqual([r["result"] for r in _rows("close_change")], ["error", "error", "error"])
 
     def test_absent_board_still_closes_and_never_creates_kanban_db(self):
         res, gh = self._close()
@@ -752,7 +806,7 @@ class TestClosePr(_Base):
         self.assertEqual((again["ok"], again["refused"], again["error"]), (True, False, None))
         self.assertEqual((again["pr_already_closed"], again["archived_count"], again["workstream"]), (True, 0, WS))
         self.assertEqual(len(gh.mutations()), 1, "the retry never closes the PR again")
-        self.assertEqual([r["result"] for r in _rows("close_pr")], ["abandoned", "abandoned"])
+        self.assertEqual([r["result"] for r in _rows("close_change")], ["abandoned", "abandoned"])
 
     def test_pr_only_close_then_wide_close_infers_workstream_and_archives_the_rest(self):
         self._seed_two_prs()
@@ -833,34 +887,207 @@ class TestClosePr(_Base):
         self.assertTrue(audit["clean"], audit["findings"])
 
 
+class TestCloseViaForge(_Base):
+    """`close_pr` on a nested GitLab merge request routes through its Forge Adapter with the same refusals."""
+
+    MR = "https://gitlab.com/grp/sub/app/-/merge_requests/3"
+
+    def setUp(self) -> None:
+        from factonio.repos import add_repo
+        from tests._repo_fixtures import _commit, _git, _git_env
+
+        super().setUp()
+        checkout = self.home / "work" / "gl"
+        checkout.mkdir(parents=True)
+        _git(checkout, "init", "-q", "-b", "main")
+        with _git_env():
+            _commit(checkout, {"README.md": "hi\n"}, "init")
+        add_repo("https://gitlab.com/grp/sub/app", local_path=str(checkout), clone=False, inspect_remote=False)
+        _seed([("t_gl3", "[implement] gl", WS, "done", {"repo": "grp/sub/app", "pr_number": 3})])
+
+    def _gl_close(self, state: Any = "open", outcome: Any = None, **kw: Any) -> tuple[dict[str, Any], mock.Mock, mock.Mock]:
+        from factonio.adapters.forges.gitlab import GitLabForgeAdapter
+        from factonio.ports import ChangeState, CloseChangeResult
+        from factonio.repos import close_pr
+
+        live = state if isinstance(state, Exception) else ChangeState(
+            forge="gitlab", change_id=3, state=state, head_sha=SHA, head_branch="feat/a", base_branch="main", url=self.MR)
+        result = outcome if outcome is not None else CloseChangeResult(ok=True, change_id=3, closed=True, head_sha=SHA)
+        with mock.patch.object(GitLabForgeAdapter, "inspect_change", side_effect=[live]) as inspect, \
+                mock.patch.object(GitLabForgeAdapter, "close_change", side_effect=[result]) as close, \
+                mock.patch("factonio.repos._run_gh", side_effect=AssertionError("gh")):
+            return close_pr("grp-sub-app", 3, **kw), inspect, close
+
+    def test_open_merge_request_closes_archives_and_records_the_forge_url(self):
+        res, _inspect, close = self._gl_close(delete_branch=True)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual((res["repo"], res["pr_closed"], res["pr_already_closed"], res["state"], res["url"]),
+                         ("grp/sub/app", True, False, "CLOSED", self.MR))
+        self.assertEqual(res["archived_card_ids"], ["t_gl3"])
+        req = close.call_args.args[0]
+        self.assertEqual((req.repo.path, req.change_id, req.reason, req.delete_branch, req.expected_head_sha),
+                         ("grp/sub/app", 3, "abandoned", True, SHA))
+        ev = _rows("close_change")[-1]["evidence"]
+        self.assertEqual((ev["change_id"], ev["change_closed"], ev["url"]), (3, True, self.MR))
+
+    def test_already_closed_with_delete_branch_settles_only_once_the_branch_is_gone(self):
+        from factonio.ports import CloseChangeResult
+
+        kept = CloseChangeResult(ok=True, change_id=3, closed=False, already_closed=True,
+                                 error="already closed, but glab api branch failed: 403 Forbidden")
+        res, _inspect, close = self._gl_close(state="closed", outcome=kept, delete_branch=True)
+        self.assertEqual((res["ok"], res["pr_closed"], res["state"], res["delete_branch"], res["archived_card_ids"]),
+                         (False, True, "CLOSED", False, []), res)
+        self.assertEqual(res["error"], "change 3 already closed, but glab api branch failed: 403 Forbidden")
+        self.assertTrue(close.call_args.args[0].delete_branch)
+        self.assertEqual((_statuses()["t_gl3"], _rows("close_change")[-1]["evidence"]["gate"]["check"]),
+                         ("done", "pr_close_partial"))
+        gone = CloseChangeResult(ok=True, change_id=3, closed=False, already_closed=True)
+        res, _inspect, close = self._gl_close(state="closed", outcome=gone, delete_branch=True)
+        self.assertEqual((res["ok"], res["delete_branch"], res["archived_card_ids"], close.call_count),
+                         (True, True, ["t_gl3"], 1), res)
+
+    def test_already_closed_is_idempotent_with_zero_close_calls(self):
+        from factonio.ports import CloseChangeResult
+
+        res, _inspect, close = self._gl_close(state="closed")
+        self.assertTrue(res["ok"], res)
+        self.assertEqual((res["pr_closed"], res["pr_already_closed"], close.call_count), (True, True, 0))
+        racing = CloseChangeResult(ok=True, change_id=3, closed=False, already_closed=True)
+        res, _inspect, close = self._gl_close(outcome=racing)
+        self.assertEqual((res["ok"], res["pr_already_closed"], res["state"], close.call_count), (True, True, "CLOSED", 1))
+
+    def test_merged_and_forge_failures_refuse_or_error_and_archive_nothing(self):
+        from factonio.ports import CloseChangeResult, ForgeError
+
+        cases = (
+            ({"state": "merged"}, (False, True), "already MERGED", 0),
+            ({"state": ForgeError("glab down")}, (False, False), "cannot read change 3: glab down", 0),
+            ({"outcome": ForgeError("http 500")}, (False, False), "close failed: http 500", 1),
+            ({"outcome": CloseChangeResult(ok=False, change_id=3, closed=False, error="nope")}, (False, False),
+             "close failed: nope", 1),
+        )
+        for kw, flags, error, closes in cases:
+            with self.subTest(kw=kw):
+                res, _inspect, close = self._gl_close(**kw)
+                self.assertEqual((res["ok"], res["refused"]), flags, res)
+                self.assertIn(error, res["error"])
+                self.assertEqual((res["pr_closed"], close.call_count), (False, closes))
+                self.assertEqual(_statuses()["t_gl3"], "done")
+        self.assertEqual([r["result"] for r in _rows("close_change")], ["refused", "error", "error", "error"])
+
+    def _glab_close(self, delete_rc: int, *, state: str = "opened",
+                    branch_present: bool = True) -> tuple[dict[str, Any], list[tuple[str, str]]]:
+        """`close_pr` through the real GitLab adapter close; only the ``glab`` transport is faked."""
+        from factonio.adapters.forges.gitlab import GitLabForgeAdapter
+        from factonio.ports import ChangeState
+        from factonio.repos import close_pr
+
+        mr = {"iid": 3, "state": state, "sha": SHA, "source_project_id": 42, "source_branch": "feat/a"}
+        calls: list[tuple[str, str]] = []
+
+        def glab(args: list[str], **_kw: Any) -> subprocess.CompletedProcess:
+            method, endpoint = args[2], args[3]
+            calls.append((method, endpoint))
+            if method == "PUT":
+                mr["state"] = "closed"
+            if method == "DELETE" and delete_rc:
+                return subprocess.CompletedProcess(args, delete_rc, "", "403 Forbidden: protected source branch")
+            if method == "GET" and "/repository/branches/" in endpoint and not branch_present:
+                return subprocess.CompletedProcess(args, 1, "", "glab: 404 Branch Not Found (HTTP 404)")
+            return subprocess.CompletedProcess(args, 0, json.dumps(mr) if method == "GET" else "{}", "")
+
+        live = ChangeState(forge="gitlab", change_id=3, state="closed" if state == "closed" else "open",
+                           head_sha=SHA, head_branch="feat/a",
+                           base_branch="main", url=self.MR)
+        with mock.patch.object(GitLabForgeAdapter, "inspect_change", side_effect=[live]), \
+                mock.patch("factonio.adapters.forges.gitlab.run_glab", side_effect=glab), \
+                mock.patch("factonio.repos._run_gh", side_effect=AssertionError("gh")):
+            return close_pr("grp-sub-app", 3, delete_branch=True), calls
+
+    def test_branch_delete_failure_after_close_is_an_error_that_archives_nothing(self):
+        res, calls = self._glab_close(delete_rc=1)
+        self.assertEqual([m for m, _e in calls], ["GET", "PUT", "DELETE", "GET"])
+        self.assertEqual(calls[2][1], "projects/42/repository/branches/feat%2Fa")
+        self.assertEqual((res["ok"], res["closed"], res["refused"], res["pr_closed"], res["state"], res["delete_branch"]),
+                         (False, False, False, True, "CLOSED", False), res)
+        self.assertEqual(res["error"], "change 3 closed, but glab api branch failed: 403 Forbidden: protected source branch")
+        self.assertEqual((res["archived_card_ids"], _statuses()["t_gl3"]), ([], "done"))
+        row = _rows("close_change")[-1]
+        self.assertEqual((row["result"], row["evidence"]["gate"]["check"], row["evidence"]["change_closed"],
+                          row["evidence"]["archived_card_ids"]), ("error", "pr_close_partial", True, []))
+        self.assertIn("403 Forbidden: protected source branch", row["why"])
+
+    def test_clean_close_with_branch_delete_archives(self):
+        res, calls = self._glab_close(delete_rc=0)
+        self.assertEqual([m for m, _e in calls], ["GET", "PUT", "DELETE", "GET"])
+        self.assertEqual((res["ok"], res["closed"], res["pr_closed"], res["delete_branch"], res["error"]),
+                         (True, True, True, True, None), res)
+        self.assertEqual(res["archived_card_ids"], ["t_gl3"])
+        self.assertEqual(_rows("close_change")[-1]["result"], "abandoned")
+
+    def test_already_closed_branch_is_probed_never_deleted_and_archives_only_once_gone(self):
+        branch = ("GET", "projects/42/repository/branches/feat%2Fa")
+        res, calls = self._glab_close(delete_rc=0, state="closed")
+        self.assertEqual(calls[1:], [branch])
+        self.assertEqual((res["ok"], res["closed"], res["pr_closed"], res["state"], res["delete_branch"],
+                          res["archived_card_ids"], _statuses()["t_gl3"]),
+                         (False, False, True, "CLOSED", False, [], "done"), res)
+        self.assertEqual(res["error"], "change 3 already closed, but cannot safely delete branch 'feat/a' on an "
+                         "already-closed MR without an atomic head-SHA pin; delete it manually or retry with "
+                         "delete_branch=False")
+        row = _rows("close_change")[-1]
+        self.assertEqual((row["result"], row["evidence"]["gate"]["check"], row["evidence"]["change_closed"]),
+                         ("error", "pr_close_partial", True))
+        res, calls = self._glab_close(delete_rc=0, state="closed", branch_present=False)
+        self.assertEqual(calls[1:], [branch])
+        self.assertEqual((res["ok"], res["pr_already_closed"], res["delete_branch"], res["archived_card_ids"]),
+                         (True, True, True, ["t_gl3"]), res)
+
+    def test_local_forge_refuses_before_any_forge_call(self):
+        from factonio.repos import add_repo, close_pr
+        from tests._repo_fixtures import _commit, _git, _git_env
+
+        checkout = self.home / "work" / "loc"
+        checkout.mkdir(parents=True)
+        _git(checkout, "init", "-q", "-b", "main")
+        with _git_env():
+            _commit(checkout, {"README.md": "hi\n"}, "init")
+        add_repo("local/loc", local_path=str(checkout))
+        with mock.patch("factonio.repos.close_archive.repo_forge", side_effect=AssertionError("forge")):
+            res = close_pr("local-loc", 3)
+        self.assertEqual((res["ok"], res["refused"]), (False, True))
+        self.assertEqual(_rows("close_change")[-1]["evidence"]["gate"]["check"], "local_only")
+
+
 class TestResolvingResults(unittest.TestCase):
     def test_archiving_rows_cover_listed_cards_and_only_successful_ones_their_prs(self):
         from factonio.trail.audit import _archived_scope
 
-        ev = {"archived_card_ids": ["t_a", "", 7, " "], "pr_numbers": [21, True, 0, -3, "22", 23]}
+        ev = {"archived_card_ids": ["t_a", "", 7, " "], "change_ids": [21, True, 0, -3, "22", 23]}
         self.assertEqual(_archived_scope("archive_workstream", " Archived ", ev),
                          (frozenset({"t_a"}), frozenset({21, 23})))
         for result in ("superseded", " Abandoned "):
-            self.assertEqual(_archived_scope("close_pr", result, {"archived_card_ids": ["t_a", ""]}),
+            self.assertEqual(_archived_scope("close_change", result, {"archived_card_ids": ["t_a", ""]}),
                              (frozenset({"t_a"}), frozenset()))
-        for decision in ("archive_workstream", "close_pr"):  # a partial error / refused row: its cards, never its PRs
+        for decision in ("archive_workstream", "close_change"):  # a partial error / refused row: its cards, never its PRs
             self.assertEqual(_archived_scope(decision, " Error ", ev), (frozenset({"t_a"}), frozenset()))
             self.assertEqual(_archived_scope(decision, " Refused ", ev), (frozenset({"t_a"}), frozenset()))
             for result in ("error", "refused"):  # a partial row listing no archived card resolves nothing
                 self.assertEqual(_archived_scope(decision, result, {**ev, "archived_card_ids": []}),
                                  (frozenset(), frozenset()))
-        for decision, result, evidence in (("close_pr", "archived", ev), ("other", "refused", ev),
+        for decision, result, evidence in (("close_change", "archived", ev), ("other", "refused", ev),
                                            ("other", "error", ev), ("archive_workstream", "pending", ev),
                                            ("other", "superseded", ev),
                                            ("archive_workstream", "archived", None),
-                                           ("archive_workstream", "archived", {"archived_card_ids": "t_a", "pr_numbers": 21})):
+                                           ("archive_workstream", "archived", {"archived_card_ids": "t_a", "change_ids": 21})):
             self.assertEqual(_archived_scope(decision, result, evidence), (frozenset(), frozenset()))
 
     def test_close_and_archive_results_resolve_escalations(self):
         from factonio.trail.audit import _RESOLVING_RESULTS
-        from factonio.vocabulary import CLOSE_PR_REASONS
+        from factonio.vocabulary import CLOSE_CHANGE_REASONS
 
-        self.assertEqual(CLOSE_PR_REASONS, ("superseded", "abandoned"))
+        self.assertEqual(CLOSE_CHANGE_REASONS, ("superseded", "abandoned"))
         self.assertTrue({"superseded", "abandoned", "archived"} <= _RESOLVING_RESULTS)
 
 
@@ -896,20 +1123,20 @@ class TestCli(_Base):
         _seed([("t_imp21", "[implement] a", WS, "done", _pr(21))])
         gh = FakeGh({21: "OPEN"})
         with mock.patch("factonio.repos._run_gh", gh):
-            code, out, _ = _cli("close-pr", REPO, "21", "--reason", "superseded", "--superseded-by", "22",
+            code, out, _ = _cli("close-change", REPO, "21", "--reason", "superseded", "--superseded-by", "22",
                                 "--delete-branch", "--why", "replaced", "--json")
             self.assertEqual(code, 0, out)
             res = json.loads(out)
             self.assertEqual((res["ok"], res["archived_card_ids"], res["superseded_by_pr"]), (True, ["t_imp21"], 22))
-            self.assertEqual(_rows("close_pr")[-1]["actor"], "cli")
-            code, out, _ = _cli("--json", "close-pr", REPO, "21")
+            self.assertEqual(_rows("close_change")[-1]["actor"], "cli")
+            code, out, _ = _cli("--json", "close-change", REPO, "21")
             self.assertEqual((code, json.loads(out)["pr_already_closed"]), (0, True))
-            code, out, err = _cli("close-pr", REPO, "21", "--superseded-by", "5")
+            code, out, err = _cli("close-change", REPO, "21", "--superseded-by", "5")
             self.assertEqual((code, out), (1, ""))
             self.assertIn("Refused", err)
         gh2 = FakeGh({21: "MERGED"})
         with mock.patch("factonio.repos._run_gh", gh2):
-            code, out, _ = _cli("close-pr", REPO, "21", "--json")
+            code, out, _ = _cli("close-change", REPO, "21", "--json")
         self.assertEqual((code, json.loads(out)["refused"]), (1, True))
 
     def test_archive_cli_text_json_and_refusal(self):

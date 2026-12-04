@@ -46,10 +46,15 @@ from .vocabulary import (
     normalize_card_phase,
 )
 
-_PR_REF_RE = re.compile(r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)#([1-9][0-9]{0,17})(?![0-9])")
-_PR_URL_PATTERN = r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]{0,17})"
-# Structured `published_pr` / `pr_url` values must be exactly one PR URL (fullmatch).
-_PR_URL_RE = re.compile(_PR_URL_PATTERN)
+# A Change target keeps its complete repository path (`owner/repo` or a GitLab `group/subgroup/.../repo`); a
+# `path#N` / `path!N` reference starts a token, so it never matches the tail of a longer path. It is only searched
+# before a token's first `://`, so it never matches inside a URL's path, query or fragment either.
+_PR_REF_RE = re.compile(r"(?<![A-Za-z0-9_./-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)[#!]([1-9][0-9]{0,17})(?![0-9])")
+# Structured `published_pr` / `pr_url` values must be exactly one GitHub PR or GitLab MR URL (fullmatch).
+_PR_URL_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]{0,17})"),
+    re.compile(r"https://[a-z0-9.-]+(?::[0-9]{1,5})?/([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)/-/merge_requests/([1-9][0-9]{0,17})"),
+)
 # Free text is scanned token by token: a whitespace-delimited token, or a markdown link `[label](target)` that
 # starts one. Only a token / link target that, once its outer wrappers are stripped, is exactly one PR URL counts,
 # so a PR URL embedded in another URL's path or query string never does.
@@ -939,38 +944,44 @@ def classify_phase(task: dict[str, Any]) -> str:
     return "other"
 
 
+def _change_target(repo: str, number: int, url: Optional[str]) -> dict[str, Any]:
+    """A numbered Change target; ``url`` only when the card carried a real forge URL (never synthesized here, so a
+    non-GitHub target never gets a github.com link; shells resolve it through ``ForgeAdapter.change_url``)."""
+    return {"repo": repo, "number": number, "change_id": number, "url": url}
+
+
+def _change_url_target(text: str) -> Optional[dict[str, Any]]:
+    for pattern in _PR_URL_RES:
+        m = pattern.fullmatch(text)
+        if m:
+            return _change_target(m.group(1), int(m.group(2)), m.group(0))
+    return None
+
+
 def extract_pr_ref(task: dict[str, Any], runs: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
     for r in reversed(runs):
         meta = parse_json_dict(r.get("metadata"))
         pr_url = meta.get("published_pr") or meta.get("pr_url")
-        if isinstance(pr_url, str):
-            m = _PR_URL_RE.fullmatch(pr_url)
-            if m:
-                return {"repo": m.group(1), "number": int(m.group(2)), "url": pr_url}
+        found = _change_url_target(pr_url) if isinstance(pr_url, str) else None
+        if found:
+            return found
         pr_num = _positive_int(meta.get("pr_number"))
         pr_repo = meta.get("repo")
         if pr_num is not None and pr_repo:
-            return {
-                "repo": str(pr_repo),
-                "number": pr_num,
-                "url": f"https://github.com/{pr_repo}/pull/{pr_num}",
-            }
+            return _change_target(str(pr_repo), pr_num, None)
     return pr_ref_from_text(task)
 
 
 def pr_ref_from_text(task: dict[str, Any]) -> Optional[dict[str, Any]]:
     blob = f"{task.get('title') or ''}\n{task.get('body') or ''}\n{task.get('result') or ''}"
     for tok in _TEXT_TOKEN_RE.finditer(blob):
-        m_url = _PR_URL_RE.fullmatch((tok.group(1) or tok.group(0)).strip(_TOKEN_WRAPPERS))
-        if m_url:
-            return {"repo": m_url.group(1), "number": int(m_url.group(2)), "url": m_url.group(0)}
-    m_ref = _PR_REF_RE.search(blob)
-    if m_ref:
-        return {
-            "repo": m_ref.group(1),
-            "number": int(m_ref.group(2)),
-            "url": f"https://github.com/{m_ref.group(1)}/pull/{int(m_ref.group(2))}",
-        }
+        found = _change_url_target((tok.group(1) or tok.group(0)).strip(_TOKEN_WRAPPERS))
+        if found:
+            return found
+    for word in blob.split():
+        m_ref = _PR_REF_RE.search(word.partition("://")[0])
+        if m_ref:
+            return _change_target(m_ref.group(1), int(m_ref.group(2)), None)
     return None
 
 def expected_panel_lane_ids(

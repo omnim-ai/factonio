@@ -613,14 +613,14 @@ class TestMechanicalOnlySingleCard(unittest.TestCase):
         self.assertNotIn("fast_path", _SPAWN_VERIFY_TOOL.parameters["required"])
         with isolated_hermes_home() as home:
             _register(home)
-            res = _tool_spawn_verify({"repo": "acme/svc", "workstream": "t-la", "pr_number": 5, "head_sha": SHA,
+            res = _tool_spawn_verify({"repo": "acme/svc", "workstream": "t-la", "change_id": 5, "head_sha": SHA,
                                       "fast_path": _eligible_fast_path()})
             self.assertEqual((res["blackbox_mode"], _task_count()), ("mechanical_only", 1))
             for bad in ({**_eligible_fast_path(), "surprise": 1}, ["enabled"], "yes"):
                 with self.assertRaises(ValueError):
-                    _tool_spawn_verify({"repo": "acme/svc", "workstream": "t-la", "pr_number": 6, "fast_path": bad})
+                    _tool_spawn_verify({"repo": "acme/svc", "workstream": "t-la", "change_id": 6, "fast_path": bad})
             self.assertEqual(_task_count(), 1)
-            weak = _tool_spawn_verify({"repo": "acme/svc", "workstream": "t-la", "pr_number": 7,
+            weak = _tool_spawn_verify({"repo": "acme/svc", "workstream": "t-la", "change_id": 7,
                                        "fast_path": _eligible_fast_path(enabled="true")})
             self.assertEqual((weak["blackbox_mode"], weak["verification_mode"]["diff_mode"]), ("full", "full"))
 
@@ -945,7 +945,7 @@ class TestStrictMechanicalChecksBooleanFlags(unittest.TestCase):
                 with self.subTest(flag=flag, value=value):
                     before = _task_count()
                     fast_path = _eligible_fast_path(mechanical_checks_result=receipt)
-                    res = (_tool_spawn_verify({"repo": "acme/svc", "workstream": "t-la", "pr_number": pr, "head_sha": SHA,
+                    res = (_tool_spawn_verify({"repo": "acme/svc", "workstream": "t-la", "change_id": pr, "head_sha": SHA,
                                                "fast_path": fast_path})
                            if pr % 2 else spawn_verification_pair("acme/svc", "t-la", pr, head_sha=SHA,
                                                                   fast_path=fast_path))

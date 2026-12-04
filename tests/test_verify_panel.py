@@ -563,19 +563,19 @@ class TestPanelSpawn(unittest.TestCase):
             self.assertIn("panel_models", props)
             handler = tools["factonio_spawn_verify"]["handler"]
             bad = json.loads(handler({
-                "repo": "acme/svc", "workstream": "t-tool", "pr_number": 3, "rigor": "high",
+                "repo": "acme/svc", "workstream": "t-tool", "change_id": 3, "rigor": "high",
                 "panel_models": ROUTED_SAME_VENDOR,
             }))
             self.assertFalse(bad["ok"])
             self.assertIn("single vendor family", bad["error"])
             res = json.loads(handler({
-                "repo": "acme/svc", "workstream": "t-tool", "pr_number": 3, "rigor": "high",
+                "repo": "acme/svc", "workstream": "t-tool", "change_id": 3, "rigor": "high",
                 "panel_models": ["anthropic/claude-opus-4-6", {"provider": "google", "model": "gemini-2.5-pro"}],
             }))
             self.assertTrue(res["ok"], res)
             self.assertEqual(res["panel"]["vendors"], ["anthropic", "google"])
             self.assertEqual(res["panel"]["source"], "override")
-            std = json.loads(handler({"repo": "acme/svc", "workstream": "t-tool", "pr_number": 4}))
+            std = json.loads(handler({"repo": "acme/svc", "workstream": "t-tool", "change_id": 4}))
             self.assertEqual((std["rigor"], std["panel"]), ("standard", None))
 
 
@@ -884,7 +884,7 @@ class TestEvaluatePanel(unittest.TestCase):
         for spoof in (f"https://attacker.example/?x=({url})", f"https://attacker.example/?x=;{url}"):
             self.assertIsNone(extract_pr_ref({"body": spoof}, []), spoof)
         for text in (f"({url})", f"<{url}>", f"See {url}.", f"[PR]({url})"):
-            self.assertEqual(extract_pr_ref({"body": text}, []), {"repo": "o/r", "number": 42, "url": url}, text)
+            self.assertEqual(extract_pr_ref({"body": text}, []), {"repo": "o/r", "number": 42, "change_id": 42, "url": url}, text)
 
     def test_delimiter_bearing_labels_keep_every_lane(self):
         from factonio.orchestrator import evaluate_verification_panel, spawn_verification_pair
@@ -982,13 +982,16 @@ class TestEvaluatePanel(unittest.TestCase):
             self.assertEqual((out["consensus"], out["merge_allowed"], out["recorded"]), ("inconclusive", False, False))
             self.assertEqual(len(out["disclosed_limits"]), 2)
             self.assertFalse(json.loads(handler({}))["ok"])
+            retired = json.loads(handler({"workstream": "t-cli", "pr_number": 21}))
+            self.assertFalse(retired["ok"])
+            self.assertIn("pass change_id", retired["error"])
 
             run = _cli()
             code, text, _ = run("panel", pid, "--json")
             self.assertEqual(code, 0)
             self.assertEqual(json.loads(text)["consensus"], "inconclusive")
             self.assertEqual(_trail_rows("verify_panel_consensus"), [])
-            code, text, _ = run("panel", "--workstream", "t-cli", "--pr", "21", "--record")
+            code, text, _ = run("panel", "--workstream", "t-cli", "--change", "21", "--record")
             self.assertEqual(code, 0)
             self.assertIn(f"INCONCLUSIVE: Verification Panel {pid} acme/svc#21 (merge blocked)", text)
             self.assertIn("| verify-code     |", text)

@@ -1073,8 +1073,8 @@ class TestWorkstreamEnrichment(unittest.TestCase):
     """Additive ``max_retries`` / ``merged_prs`` on ``thread_cards()`` ``workstreams`` (read-only, fail-closed)."""
 
     def _merge(self, trail, number, *, workstream="", repo="acme/api", result="merged", **evidence):
-        return trail.log_decision("merge_pr", workstream=workstream, repo_slug=repo, phase="merge",
-                                  evidence={"pr_number": number, **evidence}, result=result)
+        return trail.log_decision("land_change", workstream=workstream, repo_slug=repo, phase="merge",
+                                  evidence={"change_id": number, **evidence}, result=result)
 
     def test_workstream_repos_newest_public_slug_and_read_only(self):
         from factonio import trail
@@ -1088,7 +1088,7 @@ class TestWorkstreamEnrichment(unittest.TestCase):
             trail.log_decision("start_workstream", workstream="ws", repo_slug="")
             trail.log_decision("start_workstream", workstream="ws-leak", repo_slug="acme-ok")
             trail.log_decision("start_workstream", workstream="ws-leak", repo_slug="acme/holdout-x")
-            trail.log_decision("merge_pr", workstream="ws-merge", repo_slug="acme-api")
+            trail.log_decision("land_change", workstream="ws-merge", repo_slug="acme-api")
             before = db.read_bytes()
             self.assertEqual(trail.workstream_repos_from_trail(["ws", "ws-leak", "ws-merge", "", "ws-none"]),
                              {"ws": "acme-api", "ws-leak": "acme-ok"})
@@ -1122,14 +1122,14 @@ class TestWorkstreamEnrichment(unittest.TestCase):
             self._merge(trail, 9, workstream="ws-a", result="refused")
             self._merge(trail, 10, workstream="ws-a", result="queued")
             sup = self._merge(trail, 11, workstream="ws-a")
-            trail.log_decision("merge_pr", workstream="ws-a", repo_slug="acme/api", evidence={"pr_number": 11},
+            trail.log_decision("land_change", workstream="ws-a", repo_slug="acme/api", evidence={"change_id": 11},
                                result="refused", supersedes_id=sup["id"])
             for bad in (True, "6", 0, -1, 6.0, None):
                 self._merge(trail, bad, workstream="ws-a")
             self._merge(trail, 20, workstream="ws-b")
             self._merge(trail, 21, repo="acme/other")                  # blank workstream, on no card
-            trail.log_decision("merge_pr", workstream="ws-a", repo_slug="acme/api", evidence=None, result="merged")
-            trail.log_decision("pr_gate", workstream="ws-a", repo_slug="acme/api", evidence={"pr_number": 30},
+            trail.log_decision("land_change", workstream="ws-a", repo_slug="acme/api", evidence=None, result="merged")
+            trail.log_decision("change_gate", workstream="ws-a", repo_slug="acme/api", evidence={"pr_number": 30},
                                result="merged")
             before = db.read_bytes()
 
@@ -1270,13 +1270,13 @@ class TestWorkstreamEnrichmentFailClosed(unittest.TestCase):
         with isolated_hermes_home() as home:
             _write_registry(home, {"acme-api": {"repo": "acme/api"}}, None)
             _seed_pr_cards(home / "kanban.db", time.time(), self._CARDS)
-            trail.log_decision("merge_pr", workstream="other-unrelated-workstream", repo_slug="", phase="merge",
+            trail.log_decision("land_change", workstream="other-unrelated-workstream", repo_slug="", phase="merge",
                                result="merged",
-                               evidence={"pr_number": 7, "url": "https://github.com/acme/api/pull/" + "7" * 4400})
-            trail.log_decision("merge_pr", workstream="acme-api-i1", repo_slug="acme/api", phase="merge",
-                               result="merged", evidence={"pr_number": 7})
-            trail.log_decision("merge_pr", workstream="ws-other", repo_slug="", phase="merge", result="merged",
-                               evidence={"pr_number": 9, "url": "https://github.com/acme/web/pull/9"})
+                               evidence={"change_id": 7, "url": "https://github.com/acme/api/pull/" + "7" * 4400})
+            trail.log_decision("land_change", workstream="acme-api-i1", repo_slug="acme/api", phase="merge",
+                               result="merged", evidence={"change_id": 7})
+            trail.log_decision("land_change", workstream="ws-other", repo_slug="", phase="merge", result="merged",
+                               evidence={"change_id": 9, "url": "https://github.com/acme/web/pull/9"})
             for direct in self._both(home):
                 self.assertEqual(direct["merged_prs"], [{"repo": "acme/api", "number": 7}])
             out = trail.merged_prs_from_trail(["other-unrelated-workstream", "ws-other"])
@@ -1870,11 +1870,11 @@ class TestPublishPrApi(unittest.TestCase):
             with mock.patch.object(mod._repos, "publish_pr", side_effect=AssertionError("must not publish")):
                 for payload in bad:
                     with self.subTest(payload=payload):
-                        r = client.post(f"{_CP}/publish-pr", json=payload)
+                        r = client.post(f"{_CP}/publish-change", json=payload)
                         self.assertEqual(r.status_code, 422, r.text)
-                r = client.post(f"{_CP}/publish-pr", json={**self.OK, "repo": "acme/unknown"})
+                r = client.post(f"{_CP}/publish-change", json={**self.OK, "repo": "acme/unknown"})
                 self.assertEqual(r.status_code, 404, r.text)
-            self.assertEqual(_trail_rows("publish_pr"), [])
+            self.assertEqual(_trail_rows("publish_change"), [])
 
     def test_unverified_refuses_without_git_or_gh(self):
         import subprocess as sp
@@ -1887,13 +1887,13 @@ class TestPublishPrApi(unittest.TestCase):
             with mock.patch.object(mod._repos, "publish_pr", side_effect=AssertionError("must not publish")), \
                     mock.patch.object(sp, "run", side_effect=AssertionError("no subprocess")), \
                     mock.patch.object(sp, "Popen", side_effect=AssertionError("no subprocess")):
-                r = client.post(f"{_CP}/publish-pr", json=self.OK)
+                r = client.post(f"{_CP}/publish-change", json=self.OK)
             self.assertEqual(r.status_code, 409, r.text)
             detail = r.json()["detail"]
             self.assertEqual({k: detail[k] for k in ("ok", "published", "pushed", "created", "refused")},
                              {"ok": False, "published": False, "pushed": False, "created": False, "refused": True})
             self.assertFalse(detail["verification"]["verified"])
-            rows = _trail_rows("publish_pr")
+            rows = _trail_rows("publish_change")
             self.assertEqual(len(rows), 1)
             self.assertEqual((rows[0]["actor"], rows[0]["result"], rows[0]["phase"]), ("human", "refused", "publish"))
             self.assertEqual(rows[0]["evidence"]["expected_head_sha"], _SHA)
@@ -1901,10 +1901,10 @@ class TestPublishPrApi(unittest.TestCase):
 
             self._verified(home)
             with mock.patch.object(mod._repos, "publish_pr", side_effect=AssertionError("must not publish")):
-                drifted = client.post(f"{_CP}/publish-pr", json={**self.OK, "expected_head_sha": "cd" * 20})
-                wrong_base = client.post(f"{_CP}/publish-pr", json={**self.OK, "base_branch": "develop"})
+                drifted = client.post(f"{_CP}/publish-change", json={**self.OK, "expected_head_sha": "cd" * 20})
+                wrong_base = client.post(f"{_CP}/publish-change", json={**self.OK, "base_branch": "develop"})
             self.assertEqual((drifted.status_code, wrong_base.status_code), (409, 409))
-            self.assertEqual(len(_trail_rows("publish_pr")), 3)
+            self.assertEqual(len(_trail_rows("publish_change")), 3)
 
     def test_verified_publish_maps_outcomes(self):
         from unittest import mock
@@ -1917,7 +1917,7 @@ class TestPublishPrApi(unittest.TestCase):
             published = {"ok": True, "published": True, "refused": False, "pr_number": 12,
                          "url": "https://github.com/acme/svc/pull/12", "head_sha": _SHA}
             with mock.patch.object(mod._repos, "publish_pr", return_value=published) as pub:
-                r = client.post(f"{_CP}/publish-pr", json={**self.OK, "expected_head_sha": _SHA.upper(),
+                r = client.post(f"{_CP}/publish-change", json={**self.OK, "expected_head_sha": _SHA.upper(),
                                                            "body": "## Why\nx", "draft": True, "workstream": "ws-pub"})
             self.assertEqual(r.status_code, 200, r.text)
             self.assertEqual((r.json()["pr_number"], r.json()["verification"]["mode"]), (12, "standard"))
@@ -1932,7 +1932,7 @@ class TestPublishPrApi(unittest.TestCase):
             for res, code in (({"ok": False, "refused": True, "error": "HEAD drift"}, 409),
                               ({"ok": False, "refused": False, "pushed": True, "error": "gh pr create failed"}, 502)):
                 with self.subTest(code=code), mock.patch.object(mod._repos, "publish_pr", return_value=res):
-                    self.assertEqual(client.post(f"{_CP}/publish-pr", json=self.OK).status_code, code)
+                    self.assertEqual(client.post(f"{_CP}/publish-change", json=self.OK).status_code, code)
 
     def test_real_head_drift_is_refused_before_push(self):
         from tests._repo_fixtures import _git, _git_env
@@ -1948,13 +1948,13 @@ class TestPublishPrApi(unittest.TestCase):
             (repo / "new.txt").write_text("y\n", encoding="utf-8")
             _git(repo, "commit", "-q", "-am", "moved after verification")
             client = _api()
-            r = client.post(f"{_CP}/publish-pr", json={**self.OK, "expected_head_sha": head})
+            r = client.post(f"{_CP}/publish-change", json={**self.OK, "expected_head_sha": head})
             self.assertEqual(r.status_code, 409, r.text)
             self.assertIn("drift", r.json()["detail"]["error"].lower())
             self.assertFalse(r.json()["detail"]["pushed"])
             self.assertIs(r.json()["detail"]["ok"], False)
             self.assertIs(r.json()["detail"]["refused"], True)
-            row = _trail_rows("publish_pr")[0]
+            row = _trail_rows("publish_change")[0]
             self.assertEqual((row["actor"], row["result"]), ("human", "refused"))
 
 
@@ -3027,8 +3027,8 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
     def _merge(self, number: int, workstream: str = "ws-u") -> None:
         from factonio import trail
 
-        trail.log_decision("merge_pr", workstream=workstream, repo_slug="acme/api", phase="merge",
-                           evidence={"pr_number": number}, result="merged")
+        trail.log_decision("land_change", workstream=workstream, repo_slug="acme/api", phase="merge",
+                           evidence={"change_id": number}, result="merged")
 
     def test_units_unify_repeat_build_cards_and_runs(self):
         from factonio import metrics
@@ -3120,8 +3120,8 @@ class TestWorkstreamUnitProjection(unittest.TestCase):
                 {"id": "t_3", "unit": "search", "runs": [_pr_meta(9)]},
             ], now)
             for number in (7, 8, 9):  # workstream-less rows: correlated only through a card's PR
-                trail.log_decision("merge_pr", repo_slug="acme/api", phase="merge",
-                                   evidence={"pr_number": number}, result="merged")
+                trail.log_decision("land_change", repo_slug="acme/api", phase="merge",
+                                   evidence={"change_id": number}, result="merged")
             expected = [{"repo": "acme/api", "number": n} for n in (7, 8, 9)]
             for limit in (1, 2, 100):
                 with self.subTest(limit=limit):

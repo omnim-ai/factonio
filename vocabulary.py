@@ -26,6 +26,8 @@ DESIGN_APPROVAL_POLICIES: tuple[str, ...] = ("ask", "auto")
 MERGE_POLICIES: tuple[str, ...] = ("auto", "ask")
 # `gh pr merge` strategy flags; `squash` is the global default.
 MERGE_METHODS: tuple[str, ...] = ("squash", "merge", "rebase")
+# Every method a `land_change` row may record: a local checkout also lands a pure fast-forward.
+LAND_METHODS: tuple[str, ...] = (*MERGE_METHODS, "fast-forward")
 PUBLISH_POLICIES: tuple[str, ...] = ("auto", "ask")
 RIGOR_LEVELS: tuple[str, ...] = ("standard", "high")
 # Remote GitHub CI pre-gate before AI Verification: `auto` gates only `rigor: high`, `always` gates every PR, `never` none.
@@ -65,8 +67,6 @@ WORKTREE_BUCKETS: tuple[str, ...] = ("hold-wip", "hold-active-card", "hold-open-
 INACTIVE_CARD_STATUSES: tuple[str, ...] = ("done", "archived", "cancelled")
 # Reasons a Change (PR / MR / local branch) closes; each is also the success `result` of its close trail row.
 CLOSE_CHANGE_REASONS: tuple[str, ...] = ("superseded", "abandoned")
-# shortcut: legacy alias kept until the `change` rename migrates every caller, then delete it.
-CLOSE_PR_REASONS: tuple[str, ...] = CLOSE_CHANGE_REASONS
 # Built-in Forge Adapter ids (`ports.ForgeAdapter.id`); `github` is the legacy default for entries without `forge`.
 FORGE_IDS: tuple[str, ...] = ("github", "gitlab", "local")
 

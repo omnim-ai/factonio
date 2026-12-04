@@ -23,6 +23,14 @@ class ForgeError(RuntimeError):
     """A forge command failed or returned something unusable (exit code, invalid JSON, readback mismatch)."""
 
 
+class ChangeCreatedError(ForgeError):
+    """The forge created the Change, but reading it back failed: callers must still report it as created."""
+
+    def __init__(self, message: str, *, url: Optional[str] = None) -> None:
+        super().__init__(message)
+        self.url = url
+
+
 def _require_member(value: str, allowed: tuple[str, ...], what: str) -> None:
     if value not in allowed:
         raise ValueError(f"{what} must be one of {', '.join(allowed)}; got {value!r}")

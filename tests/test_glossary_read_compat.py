@@ -324,7 +324,7 @@ class TestTrailPhaseCompat(unittest.TestCase):
             trail.log_decision("spawn_build", workstream="t1", phase="build", why="canonical")
             trail.log_decision("note", workstream="t1", phase="verify-diff", why="d")
             trail.log_decision("note", workstream="t1", phase="verify-code", why="c")
-            trail.log_decision("merge_pr", workstream="t1", phase="merge", why="m")
+            trail.log_decision("land_change", workstream="t1", phase="merge", why="m")
             for spelling in ("build", "implement", " Build "):
                 rows = trail.query_decisions(workstream="t1", phase=spelling)
                 self.assertEqual(sorted(r["phase"] for r in rows), ["build", "implement"], spelling)
@@ -1592,8 +1592,8 @@ class TestRetiredTenantInputs(unittest.TestCase):
                                          "Query parameter 'tenant' is no longer accepted: pass 'workstream'.")
                 self.assertEqual(client.get(f"/api/plugins/factonio{route}?workstream=ws-a").status_code, 200)
             for route, body in (("/trail/decisions", {"decision": "note", "why": "w", "confirmed": True}),
-                                ("/publish-pr", {"repo": "acme/sample", "branch": "b"}),
-                                ("/merge-pr", {"repo": "acme/sample", "pr_number": 1}),
+                                ("/publish-change", {"repo": "acme/sample", "branch": "b"}),
+                                ("/land-change", {"repo": "acme/sample", "pr_number": 1}),
                                 ("/panels/evaluate", {}), ("/arenas/evaluate", {})):
                 with self.subTest(route=route):
                     res = client.post(f"/api/plugins/factonio{route}", json={**body, "tenant": "ws-a"})

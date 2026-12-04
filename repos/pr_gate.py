@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
+from ..ports import ChangeState
 from ..config import get_repo, resolve_overlap_rebase_policy
 from ..harness import check_formal_specs_at_commit
 from ..summaries import enqueue_best_effort
@@ -18,7 +19,6 @@ from ..vocabulary import scrub_loosening_hints
 from .git_ops import (
     assess_trunk_drift,
     fetch_branch,
-    fetch_pull_head,
     gh_api_args,
     gh_call_kwargs,
     is_local_only_repo,
@@ -29,6 +29,7 @@ from .git_ops import (
     verify_commit,
     verify_patch_continuity,
 )
+from .forge import FORGE_ERRORS, fetch_change_head, inspect_forge_change, repo_forge, repo_forge_id
 from .registry import registered_checkout
 
 # Patch seams (`factonio.repos._run_gh`, ...) resolve through the package facade at call time.
@@ -462,7 +463,8 @@ def _classify_contexts(
     return passed, failed, pending, approval_gates, automations
 
 
-def _fetch_head_branch_quietly(cwd: Path, remote: str, head_branch: Optional[str]) -> None:
+def fetch_head_branch_quietly(cwd: Path, remote: str, head_branch: Optional[str]) -> None:
+    """Fetch ``head_branch`` into ``<remote>/<head_branch>`` when it is a valid branch name; never raises on a bad one."""
     if not head_branch:
         return
     try:
@@ -477,14 +479,16 @@ def _fetch_gate_refs(
     head_sha: Optional[str],
     head_branch: Optional[str],
     base_branch: str,
-    pr_number: int,
+    entry: Optional[Mapping[str, Any]],
+    change_id: Any,
     remote: str,
 ) -> None:
-    """Best-effort fetch of ``<remote>/<base>`` and the PR head commit for local gate checks.
+    """Best-effort fetch of ``<remote>/<base>`` and the Change head commit for local gate checks.
 
-    The head branch is tried first, but a fork PR's ``headRefName`` may collide with an unrelated
-    branch on ``remote`` (e.g. ``main``), so ``refs/pull/<n>/head`` is fetched whenever the exact
-    head commit is still missing afterwards.
+    The head branch is tried first, but a fork Change's head branch may be absent from ``remote`` or collide with an
+    unrelated branch on it (e.g. ``main``), so the forge's head ref (`forge.change_head_refspec`: GitHub
+    ``refs/pull/<n>/head``, GitLab ``refs/merge-requests/<iid>/head``) is fetched whenever the exact head commit is
+    still missing afterwards.
     """
     if cwd is None:
         return
@@ -495,9 +499,12 @@ def _fetch_gate_refs(
         head = validate_git_ref(str(head_sha), "head_sha")
         if verify_commit(cwd, head):
             return
-        _fetch_head_branch_quietly(cwd, remote, head_branch)
+        try:
+            fetch_head_branch_quietly(cwd, remote, head_branch)
+        except (OSError, subprocess.SubprocessError):
+            pass  # a timed-out or unlaunchable branch fetch still falls through to the forge head ref
         if not verify_commit(cwd, head):
-            fetch_pull_head(cwd, remote, pr_number)
+            fetch_change_head(cwd, remote, entry, change_id)
     except (ValueError, OSError, subprocess.SubprocessError):
         return
 
@@ -509,6 +516,7 @@ def _local_trunk_drift(
     base_branch: str,
     default_branch: str,
     remote: str,
+    workflow_globs: Optional[tuple[str, ...]] = None,
 ) -> Optional[dict[str, Any]]:
     """Run `assess_trunk_drift` only when the checkout resolves both `<remote>/<base>` and the PR head."""
     if cwd is None or not head_sha:
@@ -520,7 +528,10 @@ def _local_trunk_drift(
             return None
     except (ValueError, OSError, subprocess.SubprocessError):
         return None
-    return assess_trunk_drift(cwd, head, base_branch=base, default_branch=default_branch, remote=remote)
+    if workflow_globs is None:
+        return assess_trunk_drift(cwd, head, base_branch=base, default_branch=default_branch, remote=remote)
+    return assess_trunk_drift(cwd, head, base_branch=base, default_branch=default_branch, remote=remote,
+                              workflow_globs=workflow_globs)
 
 
 def _gate_patch_continuity(
@@ -574,8 +585,9 @@ def record_gate_row(
     workstream: Optional[str],
     card_id: Optional[str],
     actor: Optional[str],
-) -> None:
-    """One best-effort trail row; prose that merely names an override knob is scrubbed from ``why``.
+) -> Optional[dict[str, Any]]:
+    """One best-effort trail row (returned; ``None`` when skipped); prose that merely names an override knob is
+    scrubbed from ``why``.
 
     Recorded under ``trail.best_effort()`` so a held or contended ``trail.db`` lock skips the row
     within a bounded budget instead of stalling the gate or a confirmed merge.
@@ -583,7 +595,7 @@ def record_gate_row(
     from ..trail import best_effort, record_transition
 
     with best_effort():
-        record_transition(
+        return record_transition(
             decision,
             repo_slug=str(repo_spec or ""),
             phase=phase,
@@ -617,10 +629,11 @@ def enqueue_gate_hold(repo_spec: str, gate: dict[str, Any], *, decision: str, re
     )
 
 
-def _record_pr_gate(
-    repo_spec: str, pr_number: Any, gate: dict[str, Any], *,
+def record_change_gate(
+    repo_spec: str, change_id: Any, gate: dict[str, Any], *,
     workstream: Optional[str], card_id: Optional[str], actor: Optional[str],
 ) -> None:
+    """One ``change_gate`` row (``change_id``: a change number, or a local branch name)."""
     checks = _as_dict(gate.get("checks"))
     blockers = list(gate.get("blockers") or [])
     result = _gate_result(gate)
@@ -630,10 +643,11 @@ def _record_pr_gate(
         else ("; ".join(blockers) if blockers else str(gate.get("error") or "gate inspection failed"))
     )
     record_gate_row(
-        "pr_gate", phase="gate", repo_spec=repo_spec, why=why, fallback=f"PR gate {result}",
+        "change_gate", phase="gate", repo_spec=repo_spec, why=why, fallback=f"PR gate {result}",
         evidence={
-            "pr_number": int(pr_number),
+            "change_id": change_id if isinstance(change_id, str) else int(change_id),
             "head_sha": gate.get("head_sha"),
+            "url": gate.get("url"),
             "blocker_category": gate.get("blocker_category"),
             "checks_passed": len(checks.get("passed") or []),
             "checks_failed": len(checks.get("failed") or []),
@@ -642,7 +656,7 @@ def _record_pr_gate(
         result=result, workstream=workstream, card_id=card_id, actor=actor,
     )
     if result != "ready" and not _only_waiting_on_ci(gate):
-        enqueue_gate_hold(repo_spec, gate, decision="pr_gate", result=result, reason=why)
+        enqueue_gate_hold(repo_spec, gate, decision="change_gate", result=result, reason=why)
 
 
 def _unverified_formal_spec_gate(head: str, reason: str) -> dict[str, Any]:
@@ -694,9 +708,11 @@ def _local_gates(
     fetch: bool,
     true_base: str,
     default_branch: str,
-    pr_number: int,
+    entry: Optional[Mapping[str, Any]],
+    change_id: Any,
     remote: str,
     merge_pinned: bool = False,
+    workflow_globs: Optional[tuple[str, ...]] = None,
 ) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]], Optional[dict[str, Any]]]:
     """``(trunk_drift, patch_continuity, formal_spec_gate)`` computed from the registered local checkout.
 
@@ -707,13 +723,14 @@ def _local_gates(
     pinned_missing = merge_pinned and is_open and _head_missing_locally(cwd, head_sha)
     if (fetch and (is_open or verified_head_sha)) or pinned_missing:
         _fetch_gate_refs(
-            cwd, head_sha=head_sha, head_branch=head_branch, base_branch=true_base, pr_number=pr_number,
-            remote=remote,
+            cwd, head_sha=head_sha, head_branch=head_branch, base_branch=true_base, entry=entry,
+            change_id=change_id, remote=remote,
         )
     trunk_drift: Optional[dict[str, Any]] = None
     if want_drift:
         trunk_drift = _local_trunk_drift(
             cwd, head_sha=head_sha, base_branch=true_base, default_branch=default_branch, remote=remote,
+            workflow_globs=workflow_globs,
         )
     patch_continuity: Optional[dict[str, Any]] = None
     if verified_head_sha:
@@ -738,7 +755,8 @@ def inspect_pr_gate(
     actor: str = "orchestrator",
     merge_pinned: bool = False,
 ) -> dict[str, Any]:
-    """Inspect a PR's merge gate; with ``record_trail`` append one ``pr_gate`` row to ``trail.db``.
+    """Inspect a numbered Change's (GitHub PR / GitLab MR) merge gate; with ``record_trail`` append one
+    ``change_gate`` row to ``trail.db``.
 
     Internal callers (stack gate, merge, patch-id, restack) pass ``record_trail=False`` so each
     user-facing call records exactly one row. See ``_inspect_pr_gate`` for the gate semantics.
@@ -748,7 +766,7 @@ def inspect_pr_gate(
         fetch=fetch, remote=remote, merge_pinned=merge_pinned,
     )
     if record_trail:
-        _record_pr_gate(repo_spec, pr_number, gate, workstream=workstream, card_id=card_id, actor=actor)
+        record_change_gate(repo_spec, pr_number, gate, workstream=workstream, card_id=card_id, actor=actor)
     return gate
 
 
@@ -959,6 +977,79 @@ def _query_gate(full_repo: str, pr_number: int, host: Optional[str]) -> _GateQue
     return data, threads, threads_truncated, rollup, contexts, contexts_truncated
 
 
+_FORGE_MERGEABLE = {True: "MERGEABLE", False: "CONFLICTING", None: "UNKNOWN"}
+_FORGE_REVIEW = {True: "APPROVED", False: "REVIEW_REQUIRED", None: None}
+
+
+def _forge_thread(thread: Any) -> dict[str, Any]:
+    return {"id": thread.thread_id, "path": thread.path, "author": thread.author, "is_review_bot": thread.is_review_bot,
+            "comment_id": thread.comment_id, "body": _thread_snippet(thread.body)}
+
+
+def forge_gate_categories(state: ChangeState, trunk_drift: Optional[dict[str, Any]],
+                          formal_spec_gate: Optional[dict[str, Any]]) -> dict[str, list[str]]:
+    """Pure: the `BLOCKER_CATEGORIES` of a forge-neutral `ChangeState` (GitLab / local), same wording as GitHub."""
+    checks = {s: [c.name for c in state.checks if c.status == s] for s in ("fail", "pending")}
+    categories: dict[str, list[str]] = {cat: [] for cat in BLOCKER_CATEGORIES}
+    _gate_conflicts(categories, _FORGE_MERGEABLE[state.mergeable], "", trunk_drift)
+    if state.review_threads:
+        categories["review_threads"].append(f"Unresolved review threads ({len(state.review_threads)})")
+    _gate_ci(categories, checks["fail"], checks["pending"], False, merge_blocked_by_rollup=False,
+             head_rollup_state=None, formal_spec_gate=formal_spec_gate)
+    _gate_human_approval(categories, state.state.upper(), state.state.upper(), state.draft,
+                         str(_FORGE_REVIEW[state.approved] or ""), [])
+    return categories
+
+
+def inspect_forge_gate(
+    repo_spec: str, entry: dict[str, Any], change_id: Any, *, verified_head_sha: Optional[str],
+    check_trunk_drift: bool, fetch: bool, remote: str, merge_pinned: bool,
+) -> dict[str, Any]:
+    """The Merge Gate of a GitLab merge request or a local branch Change through its `ports.ForgeAdapter`, in the
+    same result shape as the GitHub gate (local checks: trunk drift, patch continuity, `formal_spec` gate)."""
+    forge, full_repo = repo_forge_id(entry), str(entry["repo"])
+    try:
+        state = inspect_forge_change(entry, change_id)
+    except FORGE_ERRORS as exc:
+        return {"ok": False, "forge": forge, "repo": full_repo, "change_id": change_id,
+                "pr_number": change_id if isinstance(change_id, int) else None, "error": str(exc)}
+    default_branch = str(entry.get("default_branch") or "main")
+    state_u = state.state.upper()
+    _, cwd = registered_checkout(repo_spec)
+    trunk_drift, patch_continuity, formal_spec_gate = _local_gates(
+        cwd, state_u=state_u, head_sha=state.head_sha, head_branch=state.head_branch,
+        verified_head_sha=verified_head_sha, check_trunk_drift=check_trunk_drift and forge != "local",
+        fetch=fetch and forge != "local", true_base=state.base_branch or default_branch, default_branch=default_branch,
+        entry=entry, change_id=state.change_id, remote=remote, merge_pinned=merge_pinned,
+        workflow_globs=repo_forge(entry).workflow_globs,
+    )
+    trunk_drift = evaluate_overlap_rebase_drift(
+        trunk_drift, overlap_rebase_policy=_resolve_gate_overlap_policy(entry),
+        mergeable_u=_FORGE_MERGEABLE[state.mergeable], merge_state_u="",
+    )
+    categories = forge_gate_categories(state, trunk_drift, formal_spec_gate)
+    blockers = [b for cat in BLOCKER_CATEGORIES for b in categories[cat]]
+    return {
+        "ok": True, "forge": forge, "repo": full_repo, "change_id": state.change_id,
+        "pr_number": state.change_id if isinstance(state.change_id, int) else None, "url": state.url, "title": None,
+        "state": state_u, "is_draft": state.draft, "head_branch": state.head_branch, "head_sha": state.head_sha,
+        "base_branch": state.base_branch, "mergeable": _FORGE_MERGEABLE[state.mergeable], "merge_state_status": None,
+        "checks": {"passed": [c.name for c in state.checks if c.status in ("pass", "skipped")],
+                   "failed": [c.name for c in state.checks if c.status == "fail"],
+                   "pending": [c.name for c in state.checks if c.status == "pending"]},
+        "checks_green": not categories["ci_failed"] and not categories["ci_pending"], "contexts_truncated": False,
+        "ready_to_merge": not blockers, "blockers": blockers, "review_decision": _FORGE_REVIEW[state.approved],
+        "unresolved_threads": [_forge_thread(t) for t in state.review_threads],
+        "blocker_category": next((cat for cat in BLOCKER_CATEGORIES if categories[cat]), None),
+        "head_rollup_state": None, "default_branch": default_branch,
+        "is_stacked": bool(state.base_branch and state.base_branch != default_branch), "approval_gates": [],
+        "review_automation_running": False, "pending_review_automations": [], "had_previous_passing_ci": False,
+        "trunk_drift": trunk_drift, "overlap_rebase_policy": _resolve_gate_overlap_policy(entry),
+        "patch_continuity": patch_continuity, "formal_spec_gate": formal_spec_gate,
+        "blocker_categories": {cat: list(categories[cat]) for cat in BLOCKER_CATEGORIES},
+    }
+
+
 def _inspect_pr_gate(
     repo_spec: str,
     pr_number: int,
@@ -990,6 +1081,11 @@ def _inspect_pr_gate(
     """
     remote = validate_remote(remote)
     repo_entry = get_repo(repo_spec)
+    if repo_entry is not None and repo_forge_id(repo_entry) == "gitlab":
+        return inspect_forge_gate(
+            repo_spec, repo_entry, pr_number, verified_head_sha=verified_head_sha, check_trunk_drift=check_trunk_drift,
+            fetch=fetch, remote=remote, merge_pinned=merge_pinned,
+        )
     full_repo = str(repo_entry["repo"]) if repo_entry else normalize_repo(repo_spec)[0]
     identity = repo_entry or {"repo": full_repo}
     if is_local_only_repo(identity):
@@ -1023,7 +1119,8 @@ def _inspect_pr_gate(
     trunk_drift, patch_continuity, formal_spec_gate = _local_gates(
         cwd, state_u=state_u, head_sha=head_sha, head_branch=data.get("headRefName"),
         verified_head_sha=verified_head_sha, check_trunk_drift=check_trunk_drift, fetch=fetch, true_base=true_base,
-        default_branch=default_branch, pr_number=int(pr_number), remote=remote, merge_pinned=merge_pinned,
+        default_branch=default_branch, entry=repo_entry, change_id=int(pr_number), remote=remote,
+        merge_pinned=merge_pinned,
     )
 
     overlap_rebase_policy = _resolve_gate_overlap_policy(repo_entry)
@@ -1073,7 +1170,9 @@ def _inspect_pr_gate(
     )
     return {
         "ok": True,
+        "forge": "github",
         "repo": full_repo,
+        "change_id": int(data.get("number") or pr_number),
         "pr_number": int(data.get("number") or pr_number),
         "url": data.get("url"),
         "title": data.get("title"),
@@ -1201,9 +1300,9 @@ def _record_stack_gate(
             str(b) for b in (next_action.get("blockers") or [])
         )
     record_gate_row(
-        "pr_gate", phase="gate", repo_spec=repo_spec, why=why, fallback=f"Stack gate {result}",
+        "change_gate", phase="gate", repo_spec=repo_spec, why=why, fallback=f"Stack gate {result}",
         evidence={
-            "stack_pr_numbers": pr_numbers,
+            "stack_change_ids": pr_numbers,
             "order": stack.get("order"),
             "contiguous_ready_run": stack.get("contiguous_ready_run"),
             "ceiling": stack.get("ceiling"),
@@ -1225,7 +1324,7 @@ def inspect_stack_gate(
     card_id: Optional[str] = None,
     actor: str = "orchestrator",
 ) -> dict[str, Any]:
-    """Gate a PR stack; with ``record_trail`` append one stack ``pr_gate`` row (never per-PR rows).
+    """Gate a PR stack; with ``record_trail`` append one stack ``change_gate`` row (never per-PR rows).
 
     Invalid ``pr_numbers`` raise ``ValueError`` before any row is written. See ``_inspect_stack_gate``.
     """

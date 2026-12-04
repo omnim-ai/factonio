@@ -23,12 +23,14 @@ from ..store_kanban import (
     resolve_kanban_db_path,
 )
 from ..summaries import enqueue_best_effort
+from ..registries import resolve_repo_forge_id
 from ..trail import record_transition
 from ..validators import validate_default_branch, validate_pr_number, validate_workstream_slug
 from .common import (
     completion_contract_for_repo,
     enqueue_unit_name,
     facade,
+    forge_publication_section,
     has_design_artifacts,
     local_only_delivery_section,
     optional_unit,
@@ -44,26 +46,29 @@ from .guards import guard_closed_workstream, guard_unit_retry_budget
 
 
 def stack_sections(
-    *, full_repo: str, target_base: str, default_branch: str, stack_parent_pr: Optional[int], publish_policy: str
+    *, full_repo: str, target_base: str, default_branch: str, stack_parent_pr: Optional[int], publish_policy: str,
+    forge: str = "github",
 ) -> tuple[str, str]:
-    """``(header lines, ## Stacked PR section)`` of a stacked Implementation card."""
+    """``(header lines, ## Stacked Change section)`` of a stacked Implementation card."""
     stack_lines = f"- Target base branch: `{target_base}`\n"
     if stack_parent_pr is not None:
-        stack_lines += f"- Stack parent PR: `{full_repo}#{stack_parent_pr}`\n"
+        stack_lines += f"- Stack parent Change: `{full_repo}#{stack_parent_pr}`\n"
     if publish_policy == "ask":
         return stack_lines, (
-            f"\n## Stacked PR\n"
+            f"\n## Stacked Change\n"
             f"This unit stacks on `{target_base}`, not `{default_branch}`. Rebase onto and diff against "
-            f"`{target_base}` locally and report `base_branch: {target_base}`; the orchestrator opens the PR "
-            f"against `{target_base}` with `factonio_publish_pr` after approval.\n"
+            f"`{target_base}` locally and report `base_branch: {target_base}`; the orchestrator opens the Change "
+            f"against `{target_base}` with `factonio_publish_change` after approval.\n"
         )
     q = shlex.quote
+    create = (f"glab mr create --target-branch {q(target_base)}" if forge == "gitlab"
+              else f"gh pr create --base {q(target_base)}")
     return stack_lines, (
-        f"\n## Stacked PR\n"
+        f"\n## Stacked Change\n"
         f"This unit stacks on `{target_base}`, not `{default_branch}`. Run `git fetch origin {q(target_base)}`, "
-        f"rebase onto and diff against `{q(f'origin/{target_base}...HEAD')}`, and open the PR with "
-        f"`gh pr create --base {q(target_base)}`. After the parent lands, the orchestrator restacks this PR "
-        f"with `factonio_restack_pr`.\n"
+        f"rebase onto and diff against `{q(f'origin/{target_base}...HEAD')}`, and open the Change with "
+        f"`{create}`. After the parent lands, the orchestrator restacks this Change "
+        f"with `factonio_restack_change`.\n"
     )
 
 
@@ -189,9 +194,12 @@ def spawn_build_locked(
     if is_stacked:
         stack_lines, stack_section = stack_sections(
             full_repo=full_repo, target_base=target_base, default_branch=default_branch,
-            stack_parent_pr=stack_parent_pr, publish_policy=publish_policy,
+            stack_parent_pr=stack_parent_pr, publish_policy=publish_policy, forge=resolve_repo_forge_id(repo),
         )
-    local_section = "\n" + local_only_delivery_section(target_base) if publish_policy == "ask" else ""
+    if publish_policy == "ask":
+        local_section = "\n" + local_only_delivery_section(target_base)
+    else:
+        local_section = "\n" + forge_publication_section(repo, target_base)
     contract_section = facade()._format_impl_verification_contract(repo_path)
     contract_block = f"{contract_section}\n" if contract_section else ""
 

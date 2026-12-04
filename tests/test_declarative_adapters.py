@@ -19,8 +19,8 @@ if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
 
 CLI_COMMANDS = [
-    "init", "add", "update", "remove", "list", "models", "panel", "start", "status", "verify", "pr-gate",
-    "restack", "publish-pr", "merge-pr", "close-pr", "archive", "worktrees", "trail", "metrics", "harness", "issues", "eval", "doctor", "arena",
+    "init", "add", "update", "remove", "list", "models", "panel", "start", "status", "verify", "change-gate",
+    "restack-change", "publish-change", "land-change", "close-change", "archive", "worktrees", "trail", "metrics", "harness", "issues", "eval", "doctor", "arena",
 ]
 
 
@@ -104,7 +104,7 @@ class TestCommandSpecRegistry(unittest.TestCase):
             self.assertIn("--json", opts, name)
         samples = {
             "list": [], "models": [], "doctor": [], "init": [], "remove": ["acme/x"], "add": ["acme/x"],
-            "pr-gate": ["acme/x", "7"], "status": [], "trail": [], "close-pr": ["acme/x", "7"], "archive": ["ws-1"],
+            "change-gate": ["acme/x", "7"], "status": [], "trail": [], "close-change": ["acme/x", "7"], "archive": ["ws-1"],
         }
         for name, rest in samples.items():
             with self.subTest(name=name):
@@ -129,11 +129,11 @@ class TestCommandSpecRegistry(unittest.TestCase):
             code, out, _ = run("remove", "acme/missing", "--json")
             self.assertEqual(code, 1)
             self.assertFalse(json.loads(out)["ok"])
-            code, out, _ = run("pr-gate", "acme/x", "--json")
+            code, out, _ = run("change-gate", "acme/x", "--json")
             self.assertEqual(code, 1)
-            self.assertEqual(json.loads(out), {"ok": False, "error": "pass a pr_number or --stack 12,13,14"})
-            code, out, _ = run("pr-gate", "acme/x")
-            self.assertEqual((code, out), (1, "Error: pass a pr_number or --stack 12,13,14\n"))
+            self.assertEqual(json.loads(out), {"ok": False, "error": "pass a change_id or --stack 12,13,14"})
+            code, out, _ = run("change-gate", "acme/x")
+            self.assertEqual((code, out), (1, "Error: pass a change_id or --stack 12,13,14\n"))
 
     def test_no_subcommand_prints_usage(self):
         _, run = _cli()
@@ -177,12 +177,12 @@ class TestToolSpecRegistry(unittest.TestCase):
         register_tools(ctx)  # registered BEFORE patching: handlers must still see the patched names
         tools = {name: entry["handler"] for name, entry in ctx.tools.items()}
         cases = [
-            ("inspect_pr_gate", "factonio_pr_gate", {"repo": "acme/x", "pr_number": 3}),
-            ("inspect_stack_gate", "factonio_pr_gate", {"repo": "acme/x", "stack_pr_numbers": [3, 4]}),
-            ("merge_pr", "factonio_merge_pr", {"repo": "acme/x", "pr_number": 3}),
-            ("publish_pr", "factonio_publish_pr", {"repo": "acme/x", "branch": "b"}),
-            ("restack_pr", "factonio_restack_pr", {"repo": "acme/x", "pr_number": 3}),
-            ("restack_stack", "factonio_restack_pr", {"repo": "acme/x", "parent_pr": 2}),
+            ("inspect_change_gate", "factonio_change_gate", {"repo": "acme/x", "change_id": 3}),
+            ("inspect_stack_gate", "factonio_change_gate", {"repo": "acme/x", "stack_change_ids": [3, 4]}),
+            ("land_change", "factonio_land_change", {"repo": "acme/x", "change_id": 3}),
+            ("publish_pr", "factonio_publish_change", {"repo": "acme/x", "branch": "b"}),
+            ("restack_pr", "factonio_restack_change", {"repo": "acme/x", "change_id": 3}),
+            ("restack_stack", "factonio_restack_change", {"repo": "acme/x", "parent_change_id": 2}),
         ]
         auto = mock.patch("factonio.agent_tools.effective_tool_policy", return_value="auto")  # merge/publish gate
         for attr, tool, args in cases:

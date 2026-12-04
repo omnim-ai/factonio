@@ -102,7 +102,7 @@ class TestPluginRegistration(unittest.TestCase):
                                                             "pre_tool_call", "post_approval_response"})
             # 4b. The merge/publish policy gate is live: other tools pass, an unapproved `ask` merge is vetoed.
             self.assertEqual(mgr.invoke_hook("pre_tool_call", tool_name="terminal", args={}), [])
-            vetoes = mgr.invoke_hook("pre_tool_call", tool_name="factonio_merge_pr", args={"repo": "acme/x"})
+            vetoes = mgr.invoke_hook("pre_tool_call", tool_name="factonio_land_change", args={"repo": "acme/x"})
             self.assertEqual([v["action"] for v in vetoes], ["block"])
             self.assertEqual(mgr.invoke_hook("post_approval_response", pattern_key="plugin_rule:x", choice="once"), [])
             self.assertIn("factonio:retro", mgr._automation_blueprints)
@@ -121,7 +121,7 @@ class TestPluginRegistration(unittest.TestCase):
             def register_tool(self, **kw: object) -> None:
                 self.tools[kw["name"]] = kw
 
-        self.assertEqual(WORKER_SAFE_TOOLS, frozenset({"factonio_pr_gate", "factonio_log_decision"}))
+        self.assertEqual(WORKER_SAFE_TOOLS, frozenset({"factonio_change_gate", "factonio_log_decision"}))
         with isolated_hermes_home():
             owner = Ctx()
             register_tools(owner)
@@ -208,8 +208,8 @@ class TestManifestGlossaryLabels(unittest.TestCase):
                                                       "pre_tool_call", "post_approval_response"])
         self.assertEqual(len(manifest["provides_tools"]), 17)
         self.assertEqual(len(set(manifest["provides_tools"])), 17)
-        for tool in ("factonio_start", "factonio_spawn_build", "factonio_spawn_verify", "factonio_merge_pr",
-                     "factonio_publish_pr", "factonio_evaluate_panel", "factonio_triage_issues"):
+        for tool in ("factonio_start", "factonio_spawn_build", "factonio_spawn_verify", "factonio_land_change",
+                     "factonio_publish_change", "factonio_evaluate_panel", "factonio_triage_issues"):
             self.assertIn(tool, manifest["provides_tools"])
         self.assertEqual((manifest["name"], manifest["label"]), ("factonio", "Factonio"))
 
@@ -803,12 +803,12 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "`publish_policy: ask`",
             "local-only",
             "factonio_spawn_verify(branch=..., head_sha=...)",
-            "`factonio_publish_pr` only after explicit human approval",
+            "`factonio_publish_change` only after explicit human approval",
             "factonio_update_repo",
             "hermes factonio update",
         ), "orchestrator prompt section")
         manifest = self._read("plugin.yaml")
-        self._assert_all_in(manifest, ("default_publish_policy:", "- factonio_publish_pr"), "plugin.yaml")
+        self._assert_all_in(manifest, ("default_publish_policy:", "- factonio_publish_change"), "plugin.yaml")
 
     def test_orchestrator_skill_local_first_publish_flow(self):
         text = self._read("skills/orchestrator/SKILL.md")
@@ -877,8 +877,8 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
     def test_docs_cover_publish_policy_and_gate(self):
         readme = self._read("README.md")
         self._assert_all_in(readme, (
-            "`publish_policy: ask`", "`default_publish_policy`", "`factonio_publish_pr`",
-            "hermes factonio publish-pr", "--publish-policy auto\\|ask",
+            "`publish_policy: ask`", "`default_publish_policy`", "`factonio_publish_change`",
+            "hermes factonio publish-change", "--publish-policy auto\\|ask",
         ), "README")
         security = self._read("SECURITY.md")
         self._assert_all_in(security, (
@@ -1406,8 +1406,8 @@ class TestCanonicalSkillsAndGlossaryCopy(unittest.TestCase):
                      "Decision Trail", "Retry", "Repository", "Workstream", "Unit"):
             self.assertIn(term, prompt)
         for tool in ("factonio_add_repo", "factonio_update_repo", "factonio_start", "factonio_spawn_design",
-                     "factonio_spawn_build", "factonio_spawn_verify", "factonio_pr_gate", "factonio_merge_pr",
-                     "factonio_publish_pr", "factonio_restack_pr", "factonio_evaluate_panel", "factonio_spawn_arena",
+                     "factonio_spawn_build", "factonio_spawn_verify", "factonio_change_gate", "factonio_land_change",
+                     "factonio_publish_change", "factonio_restack_change", "factonio_evaluate_panel", "factonio_spawn_arena",
                      "factonio_evaluate_arena", "factonio_bootstrap_verify", "factonio_triage_issues",
                      "factonio_log_decision"):
             self.assertIn(tool, prompt)

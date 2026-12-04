@@ -1,4 +1,5 @@
-"""Stacked PRs: true-base patch-ids and clean-worktree restacks of one PR or a whole stack."""
+"""Stacked Changes (GitHub PRs / GitLab MRs): true-base patch-ids and clean-worktree restacks of one Change or a
+whole stack (``restack_change`` rows); GitLab reads, retargets and lists children through its Forge Adapter."""
 
 from __future__ import annotations
 
@@ -25,7 +26,6 @@ from .git_ops import (
     compute_patch_id,
     display_paths,
     fetch_branch,
-    fetch_pull_head,
     fetch_refspec,
     gh_call_kwargs,
     gh_repo_arg,
@@ -36,7 +36,8 @@ from .git_ops import (
     validate_remote,
     verify_commit,
 )
-from .pr_gate import inspect_pr_gate
+from .forge import FORGE_ERRORS, fetch_change_head, inspect_forge_change, is_github, repo_forge, repo_identity
+from .pr_gate import fetch_head_branch_quietly, inspect_pr_gate
 from .registry import registered_checkout
 
 # Patch seams (`factonio.repos._run_gh`, ...) resolve through the package facade at call time.
@@ -69,13 +70,13 @@ def inspect_pr_patch_id(
     }
     try:
         remote = validate_remote(remote)
-        _, cwd = registered_checkout(repo_spec)
+        entry, cwd = registered_checkout(repo_spec)
         if cwd is None:
             return {**out, "error": "local checkout not registered or missing"}
         base_branch = validate_default_branch(gate.get("base_branch") or gate.get("default_branch") or "main")
         head = validate_full_sha(gate.get("head_sha"), "head_sha")
         if fetch:
-            _fetch_patch_id_refs(cwd, remote, base_branch, head, gate.get("head_branch"), pr_number)
+            _fetch_patch_id_refs(cwd, remote, base_branch, head, gate.get("head_branch"), entry, pr_number)
         resolved_base = validate_git_ref(base_ref, "base_ref") if base_ref else f"{remote}/{base_branch}"
         if not verify_commit(cwd, head):
             return {**out, "base_ref": resolved_base, "error": f"PR head {head} is not available locally (try fetch=True)"}
@@ -89,14 +90,38 @@ def inspect_pr_patch_id(
 
 
 def _fetch_patch_id_refs(
-    cwd: Path, remote: str, base_branch: str, head: str, head_branch: Any, pr_number: int
+    cwd: Path, remote: str, base_branch: str, head: str, head_branch: Optional[str], entry: Optional[dict[str, Any]],
+    pr_number: int,
 ) -> None:
     fetch_branch(cwd, remote, base_branch)
-    if not verify_commit(cwd, head) and not (head_branch and fetch_branch(cwd, remote, str(head_branch))):
-        fetch_pull_head(cwd, remote, int(pr_number))
+    if verify_commit(cwd, head):
+        return
+    fetch_head_branch_quietly(cwd, remote, head_branch)
+    # A fork's source branch may share a target branch name: fetching it succeeds without the exact head.
+    if not verify_commit(cwd, head):
+        fetch_change_head(cwd, remote, entry, int(pr_number))
+
+
+def _forge_entry(full_repo: str) -> Optional[dict[str, Any]]:
+    """The registered entry of a non-GitHub forge (its Changes route through the Forge Adapter), else ``None``."""
+    entry = get_repo(full_repo)
+    return entry if entry is not None and not is_github(entry) else None
+
+
+def _forge_change_view(entry: dict[str, Any], number: int) -> Optional[dict[str, Any]]:
+    """`_gh_pr_view`'s ``gh``-shaped fields of a merge request read through its Forge Adapter."""
+    try:
+        state = inspect_forge_change(entry, number)
+    except FORGE_ERRORS:
+        return None
+    return {"headRefOid": state.head_sha, "headRefName": state.head_branch, "baseRefName": state.base_branch,
+            "state": state.state.upper(), "number": state.change_id}
 
 
 def _gh_pr_view(full_repo: str, pr_number: int, fields: str, host: Optional[str] = None) -> Optional[dict[str, Any]]:
+    entry = _forge_entry(full_repo)
+    if entry is not None:
+        return _forge_change_view(entry, int(pr_number))
     try:
         proc = _facade._run_gh(
             ["pr", "view", str(int(pr_number)), "--repo", gh_repo_arg(full_repo, host), "--json", fields],
@@ -133,7 +158,9 @@ def _resolve_parent_pr_base(
 ) -> Optional[tuple[Optional[str], str]]:
     parent = _gh_pr_view(full_repo, parent_pr, "headRefOid,headRefName,baseRefName,state", host) or {}
     oid = str(parent.get("headRefOid") or "").lower()
-    sha = is_full_sha(oid) and _verify_or_fetch_commit(cwd, oid, lambda: fetch_pull_head(cwd, remote, parent_pr))
+    sha = is_full_sha(oid) and _verify_or_fetch_commit(
+        cwd, oid, lambda: fetch_change_head(cwd, remote, get_repo(full_repo), parent_pr)
+    )
     return (sha, f"parent_pr #{int(parent_pr)}") if sha else None
 
 
@@ -186,21 +213,21 @@ def _record_restack(result: dict[str, Any], *, repo_slug: str, workstream: Optio
         + ("patch-id unchanged" if result.get("verdict_continuous") else "patch-id changed; re-verify")
     )
     keys = (
-        "pr_number", "head_branch", "old_head_sha", "new_head_sha", "old_base_branch", "target_base",
+        "head_branch", "old_head_sha", "new_head_sha", "old_base_branch", "target_base",
         "old_base_commit", "old_base_source", "rebase_mode", "before_patch_id", "after_patch_id",
         "verdict_continuous", "reverify_required", "conflict", "conflict_files", "pushed", "retargeted", "dry_run",
         "generated_conflict_files", "generated_only_conflict", "generated_overlapping_files",
         "generated_overlap_checked", "generated_rebuilt",
     )
     record_transition(
-        "restack_pr",
+        "restack_change",
         workstream=workstream or "",
         repo_slug=repo_slug,
         phase="gate",
         card_id=card_id or "",
         actor=actor,
         why=str(why)[:500],
-        evidence={k: result.get(k) for k in keys},
+        evidence={"change_id": result.get("pr_number"), **{k: result.get(k) for k in keys}},
         result=outcome,
     )
 
@@ -228,12 +255,13 @@ def _validate_restack_args(
 
 def _fetch_restack_refs(
     cwd: Path, remote: str, *, target_base: str, target_ref: str, head_branch: str, old_head: str, pr_number: int,
+    entry: Optional[dict[str, Any]],
 ) -> Optional[str]:
     if not fetch_branch(cwd, remote, target_base) and not verify_commit(cwd, f"refs/remotes/{target_ref}"):
         return f"cannot fetch {remote} {target_base}"
     if not verify_commit(cwd, old_head):
         if not fetch_branch(cwd, remote, head_branch) or not verify_commit(cwd, old_head):
-            fetch_pull_head(cwd, remote, pr_number)
+            fetch_change_head(cwd, remote, entry, pr_number)
     if not verify_commit(cwd, old_head):
         return f"PR head {old_head} is not available locally after fetch"
     return None
@@ -343,6 +371,14 @@ def _restack_publish(
             return finish(error=git_err(pushed, "push --force-with-lease"))
         result["pushed"] = True
     if not dry_run and retarget and old_base_branch != target_base:
+        forge_entry = _forge_entry(full_repo)
+        if forge_entry is not None:
+            try:
+                repo_forge(forge_entry).retarget_change(repo_identity(forge_entry), pr_number, target_base)
+            except FORGE_ERRORS as exc:
+                return finish(error=f"retarget to {target_base} failed: {exc}")
+            result["retargeted"] = True
+            return None
         edit = _facade._run_gh(
             ["pr", "edit", str(pr_number), "--repo", gh_repo_arg(full_repo, host), "--base", target_base],
             **gh_call_kwargs(host, timeout=60),
@@ -539,7 +575,7 @@ def restack_pr(
 
     fetch_error = _fetch_restack_refs(
         cwd, remote, target_base=target_base, target_ref=target_ref, head_branch=head_branch,
-        old_head=old_head, pr_number=pr_number,
+        old_head=old_head, pr_number=pr_number, entry=entry,
     )
     if fetch_error is not None:
         return finish(error=fetch_error)
@@ -576,6 +612,13 @@ def _list_open_child_prs(
     full_repo: str, from_branch: str, host: Optional[str] = None,
 ) -> tuple[Optional[str], list[int]]:
     """Open PR numbers targeting ``from_branch``, or an error message."""
+    entry = _forge_entry(full_repo)
+    if entry is not None:
+        try:
+            changes = repo_forge(entry).list_open_changes(repo_identity(entry), base_branch=from_branch)
+        except FORGE_ERRORS as exc:
+            return f"listing open changes failed: {str(exc)[:200]}", []
+        return None, sorted(int(c.change_id) for c in changes if isinstance(c.change_id, int))
     proc = _facade._run_gh([
         "pr", "list", "--repo", gh_repo_arg(full_repo, host), "--base", from_branch, "--state", "open",
         "--json", "number,headRefName,headRefOid,baseRefName", "--limit", "100",

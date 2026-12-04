@@ -10,6 +10,8 @@ from types import ModuleType
 from typing import Any, Mapping, Optional
 
 from ..config import resolve_phase_model, resolve_publish_policy, run_data_dir
+from ..registries import resolve_repo_forge_id
+from ..repos.forge import repo_forge, repo_identity
 from ..summaries import enqueue_best_effort, stable_unit_key, unit_entity_key
 from ..validators import validate_unit_slug
 from ..verification import parse_unit_slug, unit_slug_anywhere
@@ -148,13 +150,24 @@ def mode_contract_section(mode: str, *, report_path: Optional[Path] = None, repr
     return ""
 
 
-def completion_contract_for_repo(repo: dict[str, Any]) -> str:
-    """Use native GitHub PR contract when branch protection defines required checks.
+def _self_hosted(repo: Mapping[str, Any]) -> bool:
+    """Whether the entry names any host other than ``github.com`` (a malformed one counts: fail closed)."""
+    host = repo.get("host")
+    return host is not None and not (isinstance(host, str) and host.strip().lower() in ("", "github.com"))
 
-    ``publish_policy: ask`` always yields ``"local-only"``: the card delivers a verified local
-    branch and no PR exists until an explicit ``factonio_publish_pr``. Invalid policy raises.
+
+def completion_contract_for_repo(repo: dict[str, Any]) -> str:
+    """Use the native Hermes Kanban GitHub PR contract only for ``github.com`` repos whose branch protection
+    defines required checks.
+
+    ``publish_policy: ask`` always yields ``"local-only"``: the card delivers a verified local branch and no Change
+    exists until an explicit ``factonio_publish_change``. Every non-``github.com`` repository (``gitlab``, a
+    self-hosted GitHub Enterprise host, or ``local``) also yields ``"local-only"``: Kanban's checker only speaks
+    github.com, and Factonio's Forge Adapter owns their remote CI gating. Invalid policy or forge raises.
     """
     if resolve_publish_policy(repo=repo) == "ask":
+        return "local-only"
+    if resolve_repo_forge_id(repo) != "github" or _self_hosted(repo):
         return "local-only"
     ci_mode = str(repo.get("ci_contract") or "auto").lower()
     if ci_mode == "local-only":
@@ -170,8 +183,8 @@ def local_only_delivery_section(base_branch: str) -> str:
         "## Local-Only Delivery (publish_policy: ask)\n"
         "This repository requires an explicit publish approval, so these rules replace the skill's publish steps. "
         "Deliver a verified local branch only:\n"
-        "1. Commit on this local worktree branch. Do NOT run `git push` and do NOT run `gh pr create`: no remote "
-        "branch, no pull request, and no `factonio_pr_gate` from this card.\n"
+        "1. Commit on this local worktree branch. Do NOT run `git push` and do NOT open a pull / merge request: no "
+        "remote branch, no Change on the forge, and no `factonio_change_gate` from this card.\n"
         "2. Run the repository's local build, lint and test commands (and the `.factonio/` harness when present) "
         "until they pass.\n"
         "3. Prepare a PR briefing of <= 40 lines (Why / What changed / Scope / Tradeoffs / Blast Radius / "
@@ -180,7 +193,29 @@ def local_only_delivery_section(base_branch: str) -> str:
         "`head_sha` (the full `git rev-parse HEAD`), `pr_title`, and `pr_body` (the briefing), plus `repo` and "
         "`checks_run`.\n"
         "The orchestrator verifies this exact local `head_sha` (`factonio_spawn_verify` with `branch` + `head_sha`) "
-        "and publishes it only after explicit approval with `factonio_publish_pr`.\n"
+        "and publishes it only after explicit approval with `factonio_publish_change`.\n"
+    )
+
+
+# Stands in for the worker's worktree branch (unknown until Hermes creates the card); '+' never occurs in a
+# repository path, and the shell-quoted token is swapped for a `git branch --show-current` substitution.
+_CURRENT_BRANCH_TOKEN = "factonio+worktree+branch"
+
+
+def forge_publication_section(repo: Mapping[str, Any], base_branch: str) -> str:
+    """Build-card section for ``publish_policy: auto``: the forge's exact create command
+    (`ForgeAdapter.card_snippets`: ``gh pr create`` / ``glab mr create``, host-pinned); ``""`` when it has none."""
+    snippets = repo_forge(repo).card_snippets(repo_identity(repo), branch=_CURRENT_BRANCH_TOKEN, base_branch=base_branch)
+    if not snippets.create_change:
+        return ""
+    create = snippets.create_change.replace(_CURRENT_BRANCH_TOKEN, '"$(git branch --show-current)"')
+    return (
+        f"## Change Publication (forge: `{resolve_repo_forge_id(repo)}`)\n"
+        f"Push this worktree branch (`git push -u origin HEAD`), then open the Change against `{base_branch}` with "
+        "this command from the worktree, adding your title and <= 40-line briefing:\n"
+        f"```sh\n{create}\n```\n"
+        "Record `pr_number` (the Change number), `published_pr` (its URL), `head_sha`, and `repo` in completion "
+        "metadata.\n"
     )
 
 

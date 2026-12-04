@@ -24,7 +24,7 @@ if str(PLUGIN_ROOT.parent) not in sys.path:
 
 from factonio import git_cli  # noqa: E402
 from factonio.adapters.forges import GitHubForgeAdapter, GitLabForgeAdapter, LocalForgeAdapter  # noqa: E402
-from factonio.ports import CloseChangeReq, CreateChangeReq, ForgeError, LandReq  # noqa: E402
+from factonio.ports import ChangeCreatedError, CloseChangeReq, CreateChangeReq, ForgeError, LandReq  # noqa: E402
 
 SHA = "ab" * 20
 SHA2 = "cd" * 20
@@ -477,12 +477,26 @@ class TestGitLabAdapter(unittest.TestCase):
         self.assertEqual([(i.number, i.labels) for i in issues], [(1, ("bug",)), (2, ("bug",)), (3, ("bug",))])
 
     def test_create_change_reads_back_the_mr(self) -> None:
-        req = CreateChangeReq(self.repo, "feat", "main", SHA, "T", "B")
-        found = Script((["glab", "mr", "create"], ""), (GLAB_API, [_mr()])).run(self.gl.create_change, req)
+        body = "Secret-ish body\nline two"
+        req = CreateChangeReq(self.repo, "feat", "main", SHA, "T", body)
+        script = Script((["glab", "mr", "create"], ""), (GLAB_API, [_mr()]))
+        found = script.run(self.gl.create_change, req)
         self.assertEqual((found.change_id, found.head_sha), (7, SHA))
-        for rows in ([], [_mr(), _mr()], [_mr(sha=SHA2)]):
-            with self.subTest(rows=len(rows)), self.assertRaises(ForgeError):
-                Script((["glab", "mr", "create"], ""), (GLAB_API, rows)).run(self.gl.create_change, req)
+        argv, kwargs = script.calls[0]
+        self.assertFalse(any(body in arg or "Secret" in arg for arg in argv), argv)
+        self.assertEqual((argv[argv.index("--description-file") + 1], kwargs["input"]), ("-", body))
+        url = "https://gitlab.internal:8443/grp/sub/svc/-/merge_requests/7"
+        for rows in ([], [_mr(), _mr()], [_mr(sha=SHA2)], (1, "503")):
+            with self.subTest(rows=rows), self.assertRaises(ChangeCreatedError) as caught:
+                Script((["glab", "mr", "create"], f"!7 T\n{url}\n"), (GLAB_API, rows)).run(self.gl.create_change, req)
+            self.assertTrue(str(caught.exception).startswith("glab mr create succeeded, but glab"), caught.exception)
+            self.assertEqual(caught.exception.url, url)
+        with self.assertRaises(ForgeError) as refused:
+            Script((["glab", "mr", "create"], (1, "403 forbidden"))).run(self.gl.create_change, req)
+        self.assertNotIsInstance(refused.exception, ChangeCreatedError)
+        with self.assertRaises(ChangeCreatedError) as unlinked:
+            Script((["glab", "mr", "create"], "created"), (GLAB_API, [])).run(self.gl.create_change, req)
+        self.assertIsNone(unlinked.exception.url)
 
     def test_land_change_exact_head_merge(self) -> None:
         req = LandReq(self.repo, 7, SHA, "squash", delete_branch=True, commit_title="T")
@@ -563,8 +577,27 @@ class TestGitLabAdapter(unittest.TestCase):
                         (["glab", "api", "--method", "DELETE", "projects/10/repository/branches/feat"], ""),
                         (GLAB_API, _mr("closed")))
         self.assertEqual(script.run(self.gl.close_change, req).closed, True)
-        already = Script((GLAB_API, _mr("closed"))).run(self.gl.close_change, req)
-        self.assertEqual((already.ok, already.already_closed), (True, True))
+        probe = ["glab", "api", "--method", "GET", "projects/10/repository/branches/feat"]
+        gone = Script((GLAB_API, _mr("closed")), (probe, (1, "glab: 404 Branch Not Found (HTTP 404)")))
+        already = gone.run(self.gl.close_change, req)
+        self.assertEqual((already.ok, already.closed, already.already_closed, already.error), (True, False, True, None))
+        self.assertFalse(any("DELETE" in argv for argv, _ in gone.calls))
+        refusals = {
+            "": "already closed, but cannot safely delete branch 'feat' on an already-closed MR without an atomic "
+                "head-SHA pin; delete it manually or retry with delete_branch=False",
+            "glab: 403 Forbidden (HTTP 403)": "already closed, but cannot confirm branch 'feat' is gone: "
+                                              "glab api branch failed: glab: 403 Forbidden (HTTP 403)",
+        }
+        for err, error in refusals.items():
+            with self.subTest(err=err):
+                kept = Script((GLAB_API, _mr("closed")), (probe, (1, err) if err else {}))
+                res = kept.run(self.gl.close_change, req)
+                self.assertEqual((res.ok, res.closed, res.already_closed, res.error), (True, False, True, error))
+                self.assertFalse(any("DELETE" in argv for argv, _ in kept.calls))
+        unknown = Script((GLAB_API, _mr("closed", source_project_id=None))).run(self.gl.close_change, req)
+        self.assertIn("already closed, but !7 has no valid source_project_id", unknown.error)
+        untouched = Script((GLAB_API, _mr("closed"))).run(self.gl.close_change, CloseChangeReq(self.repo, 7, "abandoned"))
+        self.assertEqual((untouched.ok, untouched.already_closed, untouched.error), (True, True, None))
         merged = Script((GLAB_API, _mr("merged"))).run(self.gl.close_change, req)
         self.assertFalse(merged.ok)
         drift = Script((GLAB_API, _mr(sha=SHA2))).run(

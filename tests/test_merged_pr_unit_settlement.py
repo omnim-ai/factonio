@@ -118,10 +118,10 @@ class TestMergedPrUnitSettlement(unittest.TestCase):
                 ],
             )
             trail.log_decision(
-                "merge_pr",
+                "land_change",
                 workstream="ws-pr152",
                 repo_slug="omnim-ai/factonio",
-                evidence={"repo": "omnim-ai/factonio", "pr_number": 152},
+                evidence={"repo": "omnim-ai/factonio", "change_id": 152},
                 result="merged",
             )
             res = metrics.thread_cards(home / "kanban.db", workstream="ws-pr152")
@@ -158,10 +158,10 @@ class TestMergedPrUnitSettlement(unittest.TestCase):
 
             # Merged under a dedicated re-verification workstream for the same (repo, pr_number).
             trail.log_decision(
-                "merge_pr",
+                "land_change",
                 workstream="ws-reverify-155",
                 repo_slug="omnim-ai/factonio",
-                evidence={"repo": "omnim-ai/factonio", "pr_number": 155},
+                evidence={"repo": "omnim-ai/factonio", "change_id": 155},
                 result="merged",
             )
             client = _client(_load_plugin_api("factonio_repro_merged_t2"))

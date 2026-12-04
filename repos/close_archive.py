@@ -1,4 +1,4 @@
-"""Atomic, fail-closed PR close/supersede (``close_pr``) and workstream archive (``archive_workstream``).
+"""Atomic, fail-closed Change close/supersede (``close_change`` rows) and workstream archive (``archive_workstream``).
 
 Pure planning (``plan_workstream_archive``, ``plan_pr_close_scope``, ``_validate_close_pr_inputs``) decides
 the scope; the shell pre-reads ``kanban.db`` strictly read-only, calls ``gh`` through the package facade
@@ -16,6 +16,7 @@ from contextlib import closing
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Mapping, Optional, Sequence
+from urllib.parse import quote
 
 from ..config import get_repo
 from ..metrics import card_targets, classify_phase
@@ -28,9 +29,11 @@ from ..store_kanban import (
     select_list,
     table_columns,
 )
-from ..validators import normalize_repo, validate_workstream_slug
-from ..vocabulary import CLOSE_PR_REASONS, WORKER_PROFILE, scrub_loosening_hints
-from .git_ops import gh_call_kwargs, gh_repo_arg, is_local_only_repo, local_only_error, repo_host
+from ..validators import normalize_repo, validate_default_branch, validate_workstream_slug
+from ..vocabulary import CLOSE_CHANGE_REASONS, WORKER_PROFILE, scrub_loosening_hints
+from ..ports import CloseChangeReq, CloseChangeResult
+from .forge import FORGE_ERRORS, inspect_forge_change, is_github, repo_forge, repo_identity
+from .git_ops import gh_api_args, gh_call_kwargs, gh_repo_arg, is_local_only_repo, local_only_error, repo_host
 
 # Patch seams (`factonio.repos._run_gh`, `_require_clean_str`) resolve through the package facade at call time.
 _facade = sys.modules[__package__]
@@ -206,8 +209,8 @@ def _validate_close_pr_inputs(
     """Pure: strictly validated ``close_pr`` inputs (``ValueError`` on any bad value, never coerced)."""
     _facade._require_clean_str(repo_spec, "repo", non_empty=True)
     number = _strict_pr(pr_number, "pr_number")
-    if not isinstance(reason, str) or reason not in CLOSE_PR_REASONS:
-        raise ValueError(f"reason must be one of {', '.join(CLOSE_PR_REASONS)}; got {reason!r}")
+    if not isinstance(reason, str) or reason not in CLOSE_CHANGE_REASONS:
+        raise ValueError(f"reason must be one of {', '.join(CLOSE_CHANGE_REASONS)}; got {reason!r}")
     return {
         "repo_spec": str(repo_spec).strip(),
         "pr_number": number,
@@ -469,7 +472,7 @@ def _record_archive(res: dict[str, Any], *, result: str, why: Optional[str], act
         why=f"{default}: {why}" if why else default, fallback=f"workstream {result}",
         evidence={
             "workstream": res["workstream"], "archived_card_ids": res["archived_card_ids"], "archived_count": count,
-            "running_card_ids": res["running_card_ids"], "pr_numbers": res["pr_numbers"],
+            "running_card_ids": res["running_card_ids"], "change_ids": res["pr_numbers"],
             "gate": {"check": "no_running_cards", "archived_count": count, "running_count": len(res["running_card_ids"])},
         },
         result=result, workstream=res["workstream"], card_id=None, actor=actor,
@@ -551,7 +554,7 @@ def _close_result(repo_spec: Any, pr_number: Any, reason: Any, superseded_by_pr:
         "ok": False, "closed": False, "pr_closed": False, "pr_already_closed": False, "refused": False,
         "db_error": False, "repo": _echo(repo_spec),
         "pr_number": pr_number if isinstance(pr_number, int) and not isinstance(pr_number, bool) else None,
-        "reason": reason if reason in CLOSE_PR_REASONS else None,
+        "reason": reason if reason in CLOSE_CHANGE_REASONS else None,
         "superseded_by_pr": superseded_by_pr if isinstance(superseded_by_pr, int) and not isinstance(superseded_by_pr, bool) else None,
         "url": None, "head_sha": None, "state": None, "delete_branch": False, "archive_workstream": False,
         "workstream": None, "card_id": None, "archived_card_ids": [], "archived_count": 0, "running_card_ids": [],
@@ -560,7 +563,7 @@ def _close_result(repo_spec: Any, pr_number: Any, reason: Any, superseded_by_pr:
 
 
 class _CloseRun:
-    """One ``close_pr`` attempt: shared result dict plus its single trail row on finish."""
+    """One close attempt: shared result dict plus its single ``close_change`` trail row on finish."""
 
     def __init__(self, res: dict[str, Any], *, why: Optional[str], actor: str, record_trail: bool) -> None:
         self.res, self.why, self.actor, self.record_trail = res, why, actor, record_trail
@@ -571,7 +574,7 @@ class _CloseRun:
         if error:
             res["error"] = error
         res["refused"] = outcome == "refused"
-        res["ok"] = outcome in CLOSE_PR_REASONS
+        res["ok"] = outcome in CLOSE_CHANGE_REASONS
         res["closed"] = res["ok"]
         if self.record_trail:
             self._record(outcome, check)
@@ -579,22 +582,24 @@ class _CloseRun:
 
     def _record(self, outcome: str, check: str) -> None:
         res = self.res
-        if outcome in CLOSE_PR_REASONS:
+        if outcome in CLOSE_CHANGE_REASONS:
             sup = f" by #{res['superseded_by_pr']}" if res.get("superseded_by_pr") else ""
-            default = f"Closed PR #{res['pr_number']} as {outcome}{sup}; archived {res['archived_count']} card(s)"
+            default = f"Closed change #{res['pr_number']} as {outcome}{sup}; archived {res['archived_count']} card(s)"
         else:
-            default = str(res.get("error") or f"close_pr {outcome}")
+            default = str(res.get("error") or f"close_change {outcome}")
         evidence = {k: res.get(k) for k in (
-            "repo", "pr_number", "reason", "url", "head_sha", "delete_branch", "pr_closed", "pr_already_closed",
-            "archive_workstream", "archived_card_ids", "archived_count",
+            "repo", "reason", "url", "head_sha", "delete_branch", "archive_workstream", "archived_card_ids",
+            "archived_count",
         )}
+        evidence.update(change_id=res.get("pr_number"), change_closed=res.get("pr_closed"),
+                        change_already_closed=res.get("pr_already_closed"))
         if res.get("superseded_by_pr"):
-            evidence["superseded_by_pr"] = res["superseded_by_pr"]
+            evidence["superseded_by_change"] = res["superseded_by_pr"]
         evidence["gate"] = {"check": check, "state": res.get("state"), "running_card_ids": res["running_card_ids"]}
         _record(
-            "close_pr", phase="merge", repo_slug=str(res.get("repo") or ""),
-            why=f"{default}: {self.why}" if self.why and outcome in CLOSE_PR_REASONS else default,
-            fallback=f"close_pr {outcome}", evidence=evidence, result=outcome,
+            "close_change", phase="merge", repo_slug=str(res.get("repo") or ""),
+            why=f"{default}: {self.why}" if self.why and outcome in CLOSE_CHANGE_REASONS else default,
+            fallback=f"close_change {outcome}", evidence=evidence, result=outcome,
             workstream=res.get("workstream"), card_id=res.get("card_id"), actor=self.actor,
         )
 
@@ -603,7 +608,7 @@ def _gh_pr_view(full_repo: str, pr_number: int, host: Optional[str] = None) -> t
     try:
         view = _facade._run_gh(
             ["pr", "view", str(pr_number), "--repo", gh_repo_arg(full_repo, host),
-             "--json", "state,url,headRefName,headRefOid,baseRefName"],
+             "--json", "state,url,headRefName,headRefOid,baseRefName,isCrossRepository"],
             **gh_call_kwargs(host, timeout=30),
         )
     except (OSError, subprocess.SubprocessError) as exc:
@@ -628,6 +633,35 @@ def _gh_pr_close(full_repo: str, pr_number: int, delete_branch: bool, host: Opti
     return "" if proc.returncode == 0 else (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
 
 
+def _gh_closed_branch_refusal(full_repo: str, live: Mapping[str, Any], host: Optional[str]) -> str:
+    """An already-closed PR's same-repository head branch is never deleted: GitHub's ref DELETE has no expected-SHA
+    pin, so it could remove a recreated replacement. ``""`` only when the ref is already gone (``HTTP 404``) or the
+    head is a fork (skipped, as ``gh pr close --delete-branch`` does), else the refusal detail."""
+    cross = live.get("isCrossRepository")
+    if cross is True:
+        return ""
+    if cross is not False:
+        return "cannot tell whether its head branch belongs to a fork"
+    branch = str(live.get("headRefName") or "")
+    try:
+        validate_default_branch(branch)
+    except ValueError:
+        return f"invalid head branch {branch!r}"
+    if branch == live.get("baseRefName"):
+        return f"head branch {branch!r} is the base branch; refusing to delete it"
+    args = gh_api_args(["api", "--method", "GET", f"repos/{full_repo}/git/ref/heads/{quote(branch, safe='/')}"],
+                       host)
+    try:
+        proc = _facade._run_gh(args, **gh_call_kwargs(host, timeout=30))
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"cannot confirm branch {branch!r} is gone: {exc}"
+    if proc.returncode == 0:
+        return (f"cannot safely delete branch {branch!r} on an already-closed PR without an atomic head-SHA pin; "
+                "delete it manually or retry with delete_branch=False")
+    detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+    return "" if "HTTP 404" in detail else f"cannot confirm branch {branch!r} is gone: {detail}"
+
+
 def _apply_live(res: dict[str, Any], live: Mapping[str, Any]) -> str:
     res["url"] = str(live.get("url") or "") or None
     res["head_sha"] = str(live.get("headRefOid") or "").lower() or None
@@ -642,7 +676,7 @@ def _forge_host(
     entry = get_repo(repo_spec)
     identity = entry or {"repo": full_repo}
     if is_local_only_repo(identity):
-        return None, run.finish("refused", "local_only", local_only_error(identity, "close-pr"))
+        return None, run.finish("refused", "local_only", local_only_error(identity, "close-change"))
     try:
         return repo_host(entry), None
     except ValueError as exc:
@@ -662,6 +696,10 @@ def _close_live_pr(
         return run.finish("refused", "pr_merged", f"PR #{pr_number} is already MERGED; refusing to close or archive it")
     if state == "CLOSED":
         res.update(pr_closed=True, pr_already_closed=True)
+        failure = _gh_closed_branch_refusal(full_repo, live, host) if delete_branch else ""
+        if failure:
+            res["delete_branch"] = False
+            return run.finish("error", "pr_close_partial", f"PR #{pr_number} is closed, but {failure}")
         return None
     if state != "OPEN":
         return run.finish("error", "pr_state_unknown", f"PR #{pr_number} has unexpected state {state or '?'}")
@@ -673,6 +711,42 @@ def _close_live_pr(
         observed = detail or res.get("state") or "?"
         return run.finish("error", "readback_failed", f"gh pr close exited 0 but live state is {observed}, not CLOSED")
     res["pr_closed"] = True
+    return None
+
+
+def _close_via_forge(run: _CloseRun, entry: dict[str, Any], number: int, reason: str, delete_branch: bool,
+                     ) -> Optional[dict[str, Any]]:
+    """`_close_live_pr` for a GitLab merge request through its Forge Adapter (same refusals and readback)."""
+    res = run.res
+    try:
+        state = inspect_forge_change(entry, number)
+    except FORGE_ERRORS as exc:
+        return run.finish("error", "pr_view_failed", f"cannot read change {number}: {exc}")
+    res.update(url=state.url, head_sha=state.head_sha, state=state.state.upper())
+    if state.state == "merged":
+        return run.finish("refused", "pr_merged", f"Change {number} is already MERGED; refusing to close or archive it")
+    if state.state == "closed":
+        res.update(pr_closed=True, pr_already_closed=True)
+        if not delete_branch:
+            return None
+    try:  # an already-closed change asked for delete_branch settles only once the adapter confirms its branch is gone
+        out = repo_forge(entry).close_change(CloseChangeReq(
+            repo=repo_identity(entry), change_id=number, reason=reason, delete_branch=delete_branch,
+            expected_head_sha=state.head_sha,
+        ))
+    except FORGE_ERRORS as exc:
+        return run.finish("error", "pr_close_failed", f"close failed: {exc}")
+    return _settle_forge_close(run, number, out)
+
+
+def _settle_forge_close(run: _CloseRun, number: int, out: CloseChangeResult) -> Optional[dict[str, Any]]:
+    """A closed change whose later step (branch deletion) failed keeps ``pr_closed`` but errors, archiving nothing."""
+    if not (out.closed or out.already_closed):
+        return run.finish("error", "pr_close_failed", f"close failed: {out.error}")
+    run.res.update(pr_closed=True, pr_already_closed=out.already_closed, state="CLOSED")
+    if out.error:
+        run.res["delete_branch"] = False
+        return run.finish("error", "pr_close_partial", f"change {number} {out.error}")
     return None
 
 
@@ -732,9 +806,10 @@ def close_pr(
 
     Order: validate inputs; strictly read ``kanban.db`` (a corrupt board, an unresolvable workstream for
     ``archive_workstream``, or any ``running`` card in scope refuses with zero ``gh`` calls and zero
-    writes); read the live PR (``MERGED`` refuses, ``CLOSED`` is idempotent, ``OPEN`` is closed via
+    writes); read the live PR (``MERGED`` refuses, ``CLOSED`` is idempotent once a requested ``delete_branch`` has
+    removed (or confirmed absent) its head branch, ``OPEN`` is closed via
     ``gh pr close`` and must read back ``CLOSED``); then archive the scoped cards (a mid-archive failure reports the cards archived so far). Sibling PR
-    cards stay untouched unless ``archive_workstream``. Appends one ``close_pr`` row (phase ``merge``).
+    cards stay untouched unless ``archive_workstream``. Appends one ``close_change`` row (phase ``merge``).
     """
     res = _close_result(repo_spec, pr_number, reason, superseded_by_pr)
     run = _CloseRun(res, why=None, actor=_echo(actor) or "orchestrator", record_trail=bool(record_trail))
@@ -758,7 +833,11 @@ def close_pr(
     stop = _plan_close(run, path, clean, full_repo)
     if stop is not None:
         return stop
-    stop = _close_live_pr(run, full_repo, clean["pr_number"], clean["delete_branch"], host)
+    entry = get_repo(clean["repo_spec"])
+    if entry is not None and not is_github(entry):
+        stop = _close_via_forge(run, entry, clean["pr_number"], clean["reason"], clean["delete_branch"])
+    else:
+        stop = _close_live_pr(run, full_repo, clean["pr_number"], clean["delete_branch"], host)
     if stop is not None:
         return stop
     return _archive_scope(run, path, clean)

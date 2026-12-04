@@ -39,7 +39,7 @@ ADDED_PUBLIC = ("merged_prs_from_trail", "workstream_repos_from_trail", "mechani
                 "find_mechanical_verify_receipt", "LiveCheckTracker", "merge_live_gates", "read_live_check_progress",
                 "RESERVED_SYSTEM_DECISIONS", "validate_user_decision", "find_active_spawn_verify", "workstream_column",
                 "governing_decisions_from_trail", "query_decisions_by_name", "DecisionNotFoundError",
-                "IdempotencyConflictError", "log_decision_idempotent")
+                "IdempotencyConflictError", "log_decision_idempotent", "trail_writable")
 # Stdlib/typing names `trail.py` had at module scope (reachable as `factonio.trail.<name>`, e.g. by `mock.patch`).
 LEGACY_MODULE_SCOPE = (
     "Any", "Callable", "ContextVar", "Counter", "Iterable", "Iterator", "Mapping", "Optional", "Path", "TypeVar",
@@ -85,6 +85,25 @@ class TestFacadeParity(unittest.TestCase):
         self.assertIs(trail.recall_decisions, recall.recall_decisions)
         self.assertIs(trail.render_trail_text, render.render_trail_text)
         self.assertIs(store.facade(), trail)
+
+
+class TestTrailWritable(unittest.TestCase):
+    def test_probe_writes_nothing_and_refuses_a_read_only_store(self):
+        from factonio import trail
+
+        with isolated_hermes_home():
+            trail.log_decision("note", why="seed")
+            db = trail.trail_db_path()
+            self.assertTrue(trail.trail_writable())
+            self.assertEqual(len(trail.query_decisions(limit=10)), 1)
+            if os.geteuid() != 0:  # root ignores file modes
+                db.chmod(0o444)
+                try:
+                    self.assertFalse(trail.trail_writable())
+                finally:
+                    db.chmod(0o644)
+            with mock.patch.object(trail, "_connect", side_effect=OSError("disk gone")):
+                self.assertFalse(trail.trail_writable())
 
 
 class TestSeamsResolveThroughFacade(unittest.TestCase):

@@ -13,7 +13,7 @@ from typing import Any, Mapping, NamedTuple, Optional
 
 from ..vocabulary import (
     AUDIT_FINDING_KINDS,
-    CLOSE_PR_REASONS,
+    CLOSE_CHANGE_REASONS,
     MECHANICAL_VERIFY_DECISIONS,
     GATE_LOOSENING_TOKENS,
     norm_token_text,
@@ -23,7 +23,7 @@ from .store import facade, filter_sql, read_trail_snapshot, resolve_db_path, row
 _HIGH_STAKES_PHASES = frozenset({"verify", "escape", "retro", "merge", "publish"})
 _OVERRIDE_DECISION_TOKENS = ("override", "countersign")
 _ARTIFACT_KEYS = (
-    "pr_number", "head_sha", "commit", "patch_id", "command", "proof", "proof_command", "repro",
+    "change_id", "pr_number", "head_sha", "commit", "patch_id", "command", "proof", "proof_command", "repro",
     "panel_id", "tests_passed", "tests_run", "occurrences", "url", "files", "decision_id", "gate",
     "verdict", "lane_count",
 )
@@ -88,11 +88,12 @@ def _override_keys(evidence: Mapping[str, Any]) -> list[str]:
 
 
 def _evidence_pr_number(evidence: Any) -> Optional[int]:
-    """Positive ``pr_number`` from ``evidence`` or ``evidence["gate"]``; ``None`` otherwise."""
+    """Positive numbered ``change_id`` / ``pr_number`` from ``evidence`` or ``evidence["gate"]``; ``None`` otherwise."""
     if not isinstance(evidence, Mapping):
         return None
-    gate = evidence.get("gate")
-    for value in (evidence.get("pr_number"), gate.get("pr_number") if isinstance(gate, Mapping) else None):
+    raw_gate = evidence.get("gate")
+    gate: Mapping[str, Any] = raw_gate if isinstance(raw_gate, Mapping) else {}
+    for value in (evidence.get("change_id"), evidence.get("pr_number"), gate.get("change_id"), gate.get("pr_number")):
         if isinstance(value, bool):
             continue
         if isinstance(value, int) and value > 0:
@@ -114,14 +115,14 @@ def _evidence_pr_number(evidence: Any) -> Optional[int]:
 
 _ARCHIVING_RESULTS: Mapping[str, tuple[str, ...]] = {
     "archive_workstream": ("archived",),
-    "close_pr": CLOSE_PR_REASONS,
+    "close_change": CLOSE_CHANGE_REASONS,
 }
 # A partial-archive ``error`` / ``refused`` row resolves only the cards it lists as durably archived, never its PRs.
 _PARTIAL_ARCHIVE_RESULTS = ("error", "refused")
 
 
 def _archived_scope(decision: Any, result: Any, evidence: Any) -> tuple[frozenset[str], frozenset[int]]:
-    """Cards / PRs an ``archive_workstream`` / ``close_pr`` row explicitly lists in its evidence.
+    """Cards / numbered Changes an ``archive_workstream`` / ``close_change`` row explicitly lists in its evidence.
 
     A successful row covers its listed cards and PRs; a partial-archive ``error`` / ``refused`` row only its
     listed cards.
@@ -130,7 +131,7 @@ def _archived_scope(decision: Any, result: Any, evidence: Any) -> tuple[frozense
     partial = decision_s in _ARCHIVING_RESULTS and result_l in _PARTIAL_ARCHIVE_RESULTS
     if not (partial or result_l in _ARCHIVING_RESULTS.get(decision_s, ())) or not isinstance(evidence, Mapping):
         return frozenset(), frozenset()
-    cards, prs = evidence.get("archived_card_ids"), evidence.get("pr_numbers")
+    cards, prs = evidence.get("archived_card_ids"), evidence.get("change_ids")
     return (
         frozenset(c for c in cards if isinstance(c, str) and c.strip()) if isinstance(cards, list) else frozenset(),
         frozenset(
@@ -140,13 +141,17 @@ def _archived_scope(decision: Any, result: Any, evidence: Any) -> tuple[frozense
 
 
 def _target_identity(evidence: Any) -> Optional[tuple[str, Any]]:
-    """Exact target of a row: ``("pr", n)`` for a non-bool positive int ``pr_number``, else ``("branch", name)``."""
+    """Exact target of a row: ``("pr", n)`` for a non-bool positive int ``change_id`` / ``pr_number``, else
+    ``("branch", name)`` for a ``branch`` (or a local branch ``change_id``)."""
     if not isinstance(evidence, Mapping):
         return None
-    pr_number = evidence.get("pr_number")
-    if type(pr_number) is int and pr_number > 0:
-        return ("pr", pr_number)
+    for key in ("change_id", "pr_number"):
+        number = evidence.get(key)
+        if type(number) is int and number > 0:
+            return ("pr", number)
     branch = evidence.get("branch")
+    if not (isinstance(branch, str) and branch.strip()):
+        branch = evidence.get("change_id")
     if isinstance(branch, str) and branch.strip():
         return ("branch", branch)
     return None
@@ -359,13 +364,13 @@ def audit_trail_evidence(
       countersign decision, whose evidence names no verifiable artifact (`_ARTIFACT_KEYS`).
     - ``unclosed_escalation``: an ``escape`` row or an escalating ``result`` with no later active
       resolving row in the same scope (``(workstream, card_id)``, or the workstream when no card is set).
-      A row whose evidence names a ``pr_number`` (or ``gate.pr_number``) is also closed by a later
-      resolving row in the same workstream for the same PR, whichever card logged it. A later
+      A row whose evidence names a numbered ``change_id`` / ``pr_number`` (or its ``gate.`` form) is also closed by
+      a later resolving row in the same workstream for the same Change, whichever card logged it. A later
       ``archive_workstream`` ``archived`` row in the same workstream also closes rows whose card is listed in
-      its ``evidence.archived_card_ids`` or whose PR is listed in its ``evidence.pr_numbers``; a partial-archive
-      ``archive_workstream`` / ``close_pr`` ``error`` or ``refused`` row closes only rows whose card it lists. A ``fail`` row
+      its ``evidence.archived_card_ids`` or whose Change is listed in its ``evidence.change_ids``; a partial-archive
+      ``archive_workstream`` / ``close_change`` ``error`` or ``refused`` row closes only rows whose card it lists. A ``fail`` row
       is closed only by a later ``pass`` / ``merged`` / ``published`` row in the same workstream and repo for the
-      exact same target (integer ``pr_number``, or ``branch`` plus matching ``base_branch``); without a
+      exact same target (integer ``change_id`` / ``pr_number``, or ``branch`` plus matching ``base_branch``); without a
       target, only by one on the same card.
     - ``gate_loosening``: a gate-loosening token in ``decision``/``why``/``result``/``evidence``.
       Non-enacting rows (``start`` / ``spawn_*`` dispatches, ``refused`` results, rejecting

@@ -347,6 +347,23 @@ def best_effort(seconds: float = BEST_EFFORT_BUDGET_S) -> Any:
     return _deadline_scope(seconds, BEST_EFFORT_BUSY_TIMEOUT_MS)
 
 
+def trail_writable(db_path: Optional[Path] = None) -> bool:
+    """Whether ``trail.db`` accepts a write now: a no-op ``DELETE`` in a rolled-back write transaction under
+    `best_effort` (a held lock or read-only store is ``False``); never appends a row."""
+    try:
+        with best_effort():
+            conn = facade()._connect(db_path, retry=False)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("DELETE FROM decisions WHERE 0")
+                conn.rollback()
+            finally:
+                conn.close()
+    except (sqlite3.Error, OSError):
+        return False
+    return True
+
+
 def _remaining() -> float:
     budget = _BUDGET.get()
     return float("inf") if budget is None else budget.deadline - time.monotonic()
@@ -659,7 +676,7 @@ def enrich(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> list[dict[str, 
 # --- shared `decisions` WHERE builder (queries, summaries, audit) -------------------------------
 
 # Routine machine ticks the `key` signal folds away (a human, superseding or failing row is never routine).
-_ROUTINE_DECISIONS = ("pr_gate", "bootstrap_verify")
+_ROUTINE_DECISIONS = ("change_gate", "bootstrap_verify")
 _KEY_EXEMPT_PHASES = ("escape", "retro")
 _KEY_EXEMPT_RESULTS = ("proof_failed", "product_regression", "error", "refused", "escalated")
 _ATTENTION_PHASES = ("escape", "watchdog")
@@ -675,7 +692,7 @@ def _sql_list(values: Iterable[str]) -> str:
 
 
 def _routine_sql(a: str) -> str:
-    """Routine machine tick (`pr_gate` / `bootstrap_verify` polls): never human, superseding or failing."""
+    """Routine machine tick (`change_gate` / `bootstrap_verify` polls): never human, superseding or failing."""
     return (
         f"(lower(trim({a}decision)) IN ({_sql_list(_ROUTINE_DECISIONS)})"
         f" AND lower(trim({a}actor)) != 'human' AND {a}supersedes_id IS NULL"
