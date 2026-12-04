@@ -1082,6 +1082,10 @@ class TestEnvRunnerExecution(unittest.TestCase):
             self.assertEqual((head_root.resolve(), clone.name), (repo.resolve(), "wt"))
             self.assertEqual(rec["closed"], [(head_root, True), (clone, True)])
             self.assertEqual([c for c, _, _ in rec["runs"]][-1], FLAG_IS_NEW)
+            with fake_env_runner(fail="mise is not on PATH"):
+                broken = prove_red_before_green(str(repo), base_ref=base, command=FLAG_IS_NEW)
+            self.assertEqual((broken["red_proven"], broken["head_result"]), (False, None))
+            self.assertEqual(broken["errors"], ["the head runtime session failed: mise is not on PATH"])
             self.assertTrue(approve_harness(str(repo), revoke=True)["ok"])
             with fake_env_runner() as rec:
                 unapproved = prove_red_before_green(str(repo), base_ref=base, command=FLAG_IS_NEW)
