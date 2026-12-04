@@ -503,11 +503,11 @@ describe('card rows without footer actions', () => {
   })
 
   test('a row with a PR link keeps its footer, chevron last', () => {
-    const m = mountWith('feature', [c({ id: 'pi', phase: 'implement', title: '[implement] x', pr: pr(8) }), c({ id: 'pd', phase: 'verify-diff', verdict: 'reject', title: '[verify:diff] r', pr: pr(8), parents: ['pi'], at: 1 }), c({ id: 'pi2', phase: 'implement', status: 'running', title: '[implement] y', pr: pr(8), parents: ['pd'], at: 2 })])
+    const m = mountWith('feature', [c({ id: 'pi', phase: 'implement', title: '[implement] x', pr: pr(8), change: { forge: 'github', change_id: 8, url: pr(8).url } }), c({ id: 'pd', phase: 'verify-diff', verdict: 'reject', title: '[verify:diff] r', pr: pr(8), parents: ['pi'], at: 1 }), c({ id: 'pi2', phase: 'implement', status: 'running', title: '[implement] y', pr: pr(8), parents: ['pd'], at: 2 })])
     const tree = expandDisclosures(m, selectStage(m, m.render(), 'pr:acme/api#8', 'history'), { cards: true })
     const art = get(tree, n => n.type === 'article' && n.props['data-id'] === 'pi')
     const foot = get(art, byCls('fc-sb-card-foot'))
     const kids = (foot.props['children'] as HostNode[]).filter(Boolean)
-    expect([kids.some(k => k.props['data-action'] === 'open-pr'), kids.at(-1)?.props['data-action'], topTail(art)]).toEqual([true, 'toggle-card', null])
+    expect([kids.some(k => k.props['data-action'] === 'open-change'), kids.at(-1)?.props['data-action'], topTail(art)]).toEqual([true, 'toggle-card', null])
   })
 })
