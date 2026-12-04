@@ -10,6 +10,8 @@ import time
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
+from ..git_cli import clean_git_env
+from ..ports import EnvRunnerError, EnvSession
 from ..validators import validate_full_sha
 from ..vocabulary import HOLDOUT_REDACTED, contains_holdout_reference
 from .approval import HarnessApprovalError, require_harness_approved, resolve_approval_key
@@ -32,6 +34,7 @@ from .runtime import (
     execution_approval_kwargs,
     facade,
     git_common_dir,
+    open_runner_session,
     path_is_file,
     resolve_commit,
     resolve_repo,
@@ -304,7 +307,7 @@ def _detect_git_advisories(wt: Path) -> dict[str, Any]:
         lfs_scan_truncated=len(files) > MAX_LFS_SCAN_FILES)
 
 
-def _symbolic_full_name(root: Path, ref: str) -> str:
+def symbolic_full_name(root: Path, ref: str) -> str:
     """The full ref name ``ref`` resolves to in ``root`` (e.g. ``refs/remotes/origin/main``), ``""`` for a raw SHA,
     a relative revspec or an ambiguous name (read-only)."""
     proc = facade()._git_ro(root, ["rev-parse", "--symbolic-full-name", ref])
@@ -313,7 +316,9 @@ def _symbolic_full_name(root: Path, ref: str) -> str:
 
 
 def _clone_git(args: list[str], cwd: Path, timeout: int) -> bool:
-    return facade().run_git(args, cwd=cwd, timeout=timeout, capture_errors=True).returncode == 0
+    """Run git on the throwaway clone without inherited `git_cli.GIT_LOCATION_ENV_VARS`, so a caller's Git hook
+    environment (``GIT_DIR``, ``GIT_WORK_TREE``, ...) can never redirect it to the registered checkout."""
+    return facade().run_git(args, cwd=cwd, timeout=timeout, capture_errors=True, env=clean_git_env()).returncode == 0
 
 
 def _pin_base_ref(wt: Path, base_ref: str, base_sha: str, base_sym: str) -> str:
@@ -442,14 +447,14 @@ def _gate(gate: dict[str, Any], removed: list[str], hidden: tuple[str, ...]) -> 
 
 
 def _harness_result(work: Path, base_ref: str, hidden: tuple[str, ...],
-                    progress_cb: Optional[ProgressCallback] = None, approval_key: Optional[str] = None
-                    ) -> dict[str, Any]:
+                    progress_cb: Optional[ProgressCallback] = None, approval_key: Optional[str] = None,
+                    runner_session: Optional[EnvSession] = None) -> dict[str, Any]:
     """`check_harness` (schema, Doctor, every hook, read-only probes, formal specs, gate loosening vs ``base_ref``) in ``work``,
-    approved under the registered checkout's ``approval_key`` (never the throwaway clone's path)."""
+    approved under the registered checkout's ``approval_key`` (never the throwaway clone's path), in ``runner_session``."""
     checker = facade().check_harness
     chk = checker(str(work), run_doctor=True, run_hooks=True, run_read_only_probes=True, base_ref=base_ref,
                   progress_cb=progress_cb, **supported_kwargs(checker, parallel_hooks=True, approval_key=approval_key,
-                                                              run_setup=False))
+                                                              run_setup=False, runner_session=runner_session))
     flags = harness_flags(chk)
     required, results = hook_evidence(chk, timings=True)
     removed = _removed_harness_files(work, base_ref)
@@ -563,13 +568,14 @@ def _approval_failure(work: Path, info: dict[str, Any], plan: Optional[dict[str,
     return None if verdict["approved"] else str(verdict["error"])
 
 
-def _run_setup(work: Path, sha: str, plan: dict[str, Any], public: tuple[PathSpellings, PathSpellings]
-               ) -> tuple[dict[str, Any], Optional[str]]:
-    """``(setup receipt, public error or None)``: runs the setup steps once in ``work`` with ``shell=False`` (their
+def _run_setup(work: Path, sha: str, plan: dict[str, Any], public: tuple[PathSpellings, PathSpellings],
+               runner_session: Optional[EnvSession] = None) -> tuple[dict[str, Any], Optional[str]]:
+    """``(setup receipt, public error or None)``: runs the setup steps once in ``work`` (in ``runner_session``) with ``shell=False`` (their
     writes to the clone's private git state vanish with the clone), then fails closed unless the checked-out commit
     (tracked files, index, ``HEAD``, ``.factonio/``) is untouched. ``public`` is ``(worktree_paths, hidden)``."""
     index_before = setup_index_listing(work)
-    res = run_setup_steps(work, plan["steps"], plan["timeout"], cache_env=plan["cache_env"], legacy=plan["legacy"])
+    res = run_setup_steps(work, plan["steps"], plan["timeout"], cache_env=plan["cache_env"], legacy=plan["legacy"],
+                          runner_session=runner_session)
     setup = normalize_setup_receipt(res)
     if not setup["ok"] and res["error"]:
         return setup, public_error(f"{res['error']}; {_FAILED_CLOSED}", public[1])
@@ -645,6 +651,32 @@ def _run_in_worktree(root: Path, work: Path, sha: str, refs: tuple[str, str, str
     return result
 
 
+_RUNTIME_FAILED = "Harness runtime session failed ({}); " + _FAILED_CLOSED
+
+
+def _checks_in_session(work: Path, sha: str, refs: tuple[str, str, str], plan: Optional[dict[str, Any]],
+                       result: dict[str, Any], public: tuple[PathSpellings, PathSpellings],
+                       progress: tuple[Optional[ProgressCallback], Optional[str]], session: EnvSession
+                       ) -> Optional[dict[str, bool]]:
+    """Setup (when ``plan``) then `check_harness` in ``work``, both in ``session``: the harness flags, or ``None``
+    once ``result`` records a setup that failed closed (still reporting what setup loosened, read-only on the host).
+    ``public`` is ``(worktree_paths, hidden)``, ``progress`` ``(progress_cb, approval_key)``."""
+    _, base_ref, base_sha = refs
+    hidden = public[1]
+    if plan is not None:  # before Doctor, hooks, read-only probes and gate loosening, so they all see the prepared worktree
+        result["setup"], why = _run_setup(work, sha, plan, public, session)
+        moved = _base_moved(work, base_ref, base_sha, "setup_command")
+        if why is not None or moved is not None:
+            result["setup"] = normalize_setup_receipt({**result["setup"], "status": "fail"})
+            gate = _tamper_gate(work, (base_sha if moved else base_ref, sha), hidden)
+            _setup_failed(result, why or f"{moved}; {_FAILED_CLOSED}", hidden, gate)
+            return None
+    harness = _harness_result(work, base_ref, hidden, progress[0], progress[1], session)
+    flags: dict[str, bool] = harness.pop("flags")
+    result.update(harness)
+    return flags
+
+
 def _run_checks(root: Path, work: Path, sha: str, refs: tuple[str, str, str],
                 scenario_info: tuple[Optional[list[dict[str, Any]]], tuple[str, ...]],
                 worktree_paths: PathSpellings, progress_cb: Optional[ProgressCallback] = None,
@@ -663,20 +695,19 @@ def _run_checks(root: Path, work: Path, sha: str, refs: tuple[str, str, str],
     unapproved = _approval_failure(work, info, plan, approval_key) if info.get("mode") != "absent" else None
     if unapproved is not None:
         return _unapproved(result, unapproved, hidden)
-    if plan is not None:  # before Doctor, hooks, read-only probes and gate loosening, so they all see the prepared worktree
-        result["setup"], why = _run_setup(work, sha, plan, (worktree_paths, hidden))
-        moved = _base_moved(work, base_ref, base_sha, "setup_command")
-        if why is not None or moved is not None:
-            result["setup"] = normalize_setup_receipt({**result["setup"], "status": "fail"})
-            gate = _tamper_gate(work, (base_sha if moved else base_ref, sha), hidden)
-            return _setup_failed(result, why or f"{moved}; {_FAILED_CLOSED}", hidden, gate)
     flags: dict[str, bool] = {}
-    if info.get("mode") != "absent":
-        harness = _harness_result(work, base_ref, hidden, progress_cb, approval_key)
-        flags = harness.pop("flags")
-        result.update(harness)
-    else:
+    if info.get("mode") == "absent":
         result.update(_absent_harness_result(work, base_ref, hidden))
+    else:
+        try:  # ONE runner session, only after gate loosening and owner approval passed; closed before cleanup
+            with open_runner_session(work, info["manifest"]) as session:
+                checked = _checks_in_session(work, sha, refs, plan, result, (worktree_paths, hidden),
+                                             (progress_cb, approval_key), session)
+        except EnvRunnerError as exc:
+            return _setup_failed(result, _RUNTIME_FAILED.format(exc), hidden, gate)
+        if checked is None:
+            return result
+        flags = checked
     moved = _base_moved(work, base_ref, base_sha, "a Doctor command, hook or read-only probe command")
     if moved is not None:
         result["public_errors"].append(moved)
@@ -745,7 +776,7 @@ def run_mechanical_verify_local(
     if common_dir is None:
         return _pin_failure(root, scenarios, "could not resolve the git directory of the registered checkout")
     started = time.monotonic()
-    tmp, wt, pinned, ok = create_private_checkout(root, common_dir, sha, (ref, base_sha, _symbolic_full_name(root, ref)))
+    tmp, wt, pinned, ok = create_private_checkout(root, common_dir, sha, (ref, base_sha, symbolic_full_name(root, ref)))
     if not ok:
         why = f"could not check out {sha[:12]} in a private throwaway clone"
         return _pin_failure(root, scenarios, why if remove_private_checkout(tmp) else f"{why}; partial cleanup failed")

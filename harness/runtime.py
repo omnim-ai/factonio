@@ -7,13 +7,13 @@ reaches every module of the package.
 
 from __future__ import annotations
 
+import contextlib
 import errno
 import hashlib
 import json
 import logging
 import os
 import re
-import signal
 import stat
 import subprocess
 import sys
@@ -24,7 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
 
 try:
     import tomllib
@@ -32,14 +32,17 @@ except ModuleNotFoundError:  # Python < 3.11: TOML manifests are skipped
     tomllib = None  # type: ignore[assignment]
 
 from ..git_cli import (
+    GIT_LOCATION_ENV_VARS,
     SUBPROCESS_ENV_ALLOWLIST as SUBPROCESS_ENV_ALLOWLIST,
-    is_git_repo,
+    clean_git_env,
     minimal_subprocess_env as minimal_subprocess_env,
     run_git as run_git,
     run_git_ro,
+    run_process_captured,
 )
 from ..harness_profiles import detect_stack_profiles, merge_stack_pack_metadata
-from ..validators import CACHE_DIR_PLACEHOLDER, validate_cache_env
+from ..ports import EnvRunnerConfig, EnvRunnerError, EnvSession
+from ..registries import ENV_RUNNER_REGISTRY, validate_runtime_config
 from ..vocabulary import HOOK_KINDS
 from .approval import enforce_harness_approval
 from .markdown import effective_hooks_and_phases, split_sections
@@ -55,13 +58,16 @@ from .schema import (
     REQUIRED_SECTIONS,
     SKIP_DIRS,
     SUPPORTED_HARNESS_SCHEMA_VERSIONS,
+    CONTAINER_CACHE_PREFIX,
     VERIFY_MD_NAME,
+    cache_env_subpaths,
     glob_matches,
     is_str_list,
     pruned_path_filter,
     schema_deprecation_error,
     str_list,
     validate_hooks,
+    resolve_container_cache_env as resolve_container_cache_env,
     resolve_dead_globs,
     validate_ref,
     validate_sensitivity_probes,
@@ -84,13 +90,20 @@ def now_iso() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def location_free_env() -> Optional[dict[str, str]]:
+    """`git_cli.clean_git_env()` when any inherited `GIT_LOCATION_ENV_VARS` entry could redirect a git command away
+    from its ``cwd``, else ``None`` (inherit unchanged)."""
+    return clean_git_env() if GIT_LOCATION_ENV_VARS.intersection(os.environ) else None
+
+
 def git_ro_default(repo_path: Path, args: list[str], *, timeout: int = 30,
                    text: bool = True) -> subprocess.CompletedProcess[Any]:
     """Read-only git probe: never refreshes/rewrites the index or takes optional locks; never raises. ``text=False``
     returns raw ``bytes``. Text mode decodes those bytes itself (UTF-8, ``surrogateescape``, so a path round-trips
     through `os.fsencode`) instead of subprocess's universal newlines, which would turn a filename's ``\\r`` or
-    ``\\r\\n`` in a ``-z`` listing into ``\\n`` and collapse distinct paths."""
-    proc = run_git_ro(args, cwd=repo_path, timeout=timeout, text=False, capture_errors=True)
+    ``\\r\\n`` in a ``-z`` listing into ``\\n`` and collapse distinct paths. Inherited `GIT_LOCATION_ENV_VARS`
+    (a caller's Git hook environment) are stripped, so the probe always reads ``repo_path``."""
+    proc = run_git_ro(args, cwd=repo_path, timeout=timeout, text=False, capture_errors=True, env=location_free_env())
     if not text:
         return proc
     return facade().subprocess.CompletedProcess(proc.args, proc.returncode,
@@ -99,7 +112,8 @@ def git_ro_default(repo_path: Path, args: list[str], *, timeout: int = 30,
 
 
 def is_git_repo_path(repo_path: Path) -> bool:
-    return is_git_repo(repo_path)
+    proc = run_git_ro(["rev-parse", "--is-inside-work-tree"], cwd=repo_path, capture_errors=True, env=location_free_env())
+    return proc.returncode == 0 and proc.stdout.strip() == "true"
 
 
 def head_commit(repo_path: Path) -> Optional[str]:
@@ -356,7 +370,7 @@ def _hashed_entry(path: Path) -> tuple[Any, ...]:
     """`lstat_entry` of ``path`` (``("missing",)`` when absent) with a regular file's bytes as their SHA-256."""
     if not os.path.lexists(path):
         return ("missing",)
-    entry = lstat_entry(path, False)
+    entry = lstat_entry(path, True)
     return (entry[0], hashlib.sha256(entry[1]).hexdigest(), *entry[2:]) if entry[0] == "file" else entry
 
 
@@ -749,78 +763,79 @@ def show_harness(repo_spec: str) -> dict[str, Any]:
     }
 
 
-def kill_process_tree(proc: subprocess.Popen) -> None:
-    """SIGKILL the command's whole process group (POSIX) so shell descendants cannot outlive a timeout."""
-    if os.name != "posix":
-        proc.kill()
-        return
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except (ProcessLookupError, PermissionError):
-        return
-    deadline = time.monotonic() + 2.0
-    while time.monotonic() < deadline:
-        proc.poll()  # reap the leader so its zombie does not keep the group alive
-        try:
-            os.killpg(proc.pid, 0)
-        except (ProcessLookupError, PermissionError):
-            return
-        time.sleep(0.02)
-
-
 def run_command_default(command: Any, cwd: Path, timeout: int | float,
                         env: Optional[dict[str, str]] = None) -> dict[str, Any]:
-    """Run a target-repository ``command``; ``env=None`` means `minimal_subprocess_env()`, never the full parent env."""
-    started = time.monotonic()
-    if env is None:
-        env = minimal_subprocess_env()
-    shell = isinstance(command, str)
-    # A dedicated session/process group lets a timeout kill every descendant, not just `/bin/sh`.
-    isolation: dict[str, Any] = (
-        {"start_new_session": True} if os.name == "posix"
-        else {"creationflags": getattr(facade().subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
-    )
-    code: Optional[int] = None
-    # Raw bytes: Read-only probe digests must see CRLF vs LF and invalid UTF-8; only the tails are decoded.
-    out, err, timed_out = b"", b"", False
+    """Run a target-repository ``command`` on the host (`git_cli.run_process_captured`, the ``host`` runner's
+    implementation); ``env=None`` means `minimal_subprocess_env()`, never the full parent env."""
+    return run_process_captured(command, cwd, timeout, env, max_output_chars=MAX_OUTPUT_CHARS,
+                                popen_mod=facade().subprocess)
+
+
+HOST_RUNTIME: Mapping[str, str] = {"runner": "host"}
+CONTAINER_RUNNER = "devcontainer"
+
+
+def active_runtime(manifest: Any) -> Any:
+    """The raw ``runtime`` a schema-v3 ``manifest`` declares (its owner-approval identity), else ``None``."""
+    return manifest.get("runtime") if is_v3_manifest(manifest) else None
+
+
+def resolve_runtime_config(manifest: Any) -> EnvRunnerConfig:
+    """The validated `EnvRunnerConfig` ``manifest`` runs under: ``host`` for a non-v3 manifest or an omitted
+    ``runtime``, else `registries.validate_runtime_config` of the declared one (``ValueError`` when invalid)."""
+    if not is_v3_manifest(manifest) or "runtime" not in manifest:
+        return validate_runtime_config(HOST_RUNTIME)
+    return validate_runtime_config(manifest["runtime"])
+
+
+@contextlib.contextmanager
+def open_runner_session(repo_root: Path, manifest: Any = None, *,
+                        runtime_config: Optional[EnvRunnerConfig] = None) -> Iterator[EnvSession]:
+    """ONE session of the registered `EnvRunner` ``manifest`` (or ``runtime_config``) declares, closed on exit.
+    `EnvRunnerError` (fail closed) when the runtime is invalid or the runner cannot start."""
     try:
-        proc = facade().subprocess.Popen(
-            command, cwd=str(cwd), shell=shell, stdin=facade().subprocess.DEVNULL, stdout=facade().subprocess.PIPE,
-            stderr=facade().subprocess.PIPE, env=env, **isolation,
-        )
-    except OSError as exc:
-        code, err = 127, str(exc).encode("utf-8", "replace")
-    else:
-        try:
-            try:
-                out, err = proc.communicate(timeout=timeout)
-                code = proc.returncode
-            except facade().subprocess.TimeoutExpired:
-                timed_out = True
-                kill_process_tree(proc)
-                try:
-                    out, err = proc.communicate(timeout=5)
-                except facade().subprocess.TimeoutExpired:  # a descendant escaped the group and holds the pipes
-                    out, err = b"", b""
-                err = ((err or b"") + f"\nTimed out after {timeout}s".encode()).strip()
-        finally:
-            if proc.poll() is None:
-                kill_process_tree(proc)
-            for pipe in (proc.stdout, proc.stderr):
-                if pipe is not None:
-                    pipe.close()
-            proc.wait()
-    return {
-        "command": command,
-        "exit_code": code,
-        "ok": code == 0 and not timed_out,
-        "timed_out": timed_out,
-        "duration_s": round(time.monotonic() - started, 3),
-        "stdout": tail((out or b"").decode("utf-8", errors="replace")),
-        "stderr": tail((err or b"").decode("utf-8", errors="replace")),
-        "stdout_sha256": hashlib.sha256(out or b"").hexdigest(),
-        "stderr_sha256": hashlib.sha256(err or b"").hexdigest(),
-    }
+        config = runtime_config if runtime_config is not None else resolve_runtime_config(manifest)
+    except ValueError as exc:
+        raise EnvRunnerError(f"invalid harness runtime: {exc}") from None
+    with ENV_RUNNER_REGISTRY.get(config.runner).open_session(repo_root, config) as session:
+        yield session
+
+
+@contextlib.contextmanager
+def runner_session_scope(repo_root: Path, manifest: Any, session: Optional[EnvSession]) -> Iterator[EnvSession]:
+    """``session`` as is (its opener closes it), else ONE new `open_runner_session` closed on exit."""
+    if session is not None:
+        yield session
+        return
+    with open_runner_session(repo_root, manifest) as opened:
+        yield opened
+
+
+def session_command(session: Optional[EnvSession], command: Any, cwd: Path, timeout: int | float,
+                    env: Optional[dict[str, str]] = None) -> dict[str, Any]:
+    """The Harness command-result dict of ``command`` run in ``session``. ``host`` (and no session) runs through the
+    patchable `_run_command` seam (`run_command_default`: the same `git_cli.run_process_captured` the host session
+    uses); every other runner through its `EnvSession.run`."""
+    if session is None or session.runner_id == "host":
+        return facade()._run_command(*((command, cwd, timeout) if env is None else (command, cwd, timeout, env)))
+    return session.run(command, cwd=cwd, timeout=timeout, env=env).to_dict()
+
+
+def is_container_session(session: Optional[EnvSession]) -> bool:
+    return session is not None and session.runner_id == CONTAINER_RUNNER
+
+
+def container_cache_dir(host_cache_dir: str) -> str:
+    """The container-side ``/tmp/factonio-cache-<id>`` standing in for the (unmounted) host ``host_cache_dir``."""
+    return CONTAINER_CACHE_PREFIX + hashlib.sha256(os.fsencode(host_cache_dir)).hexdigest()[:16]
+
+
+def session_cache_env(session: Optional[EnvSession], cache_env: Mapping[str, str], cache_dir: str) -> dict[str, str]:
+    """`resolve_cache_env` below the host ``cache_dir``, or for a container session `resolve_container_cache_env`
+    below ``cache_dir`` (already a container path, `container_cache_dir`)."""
+    if is_container_session(session):
+        return resolve_container_cache_env(cache_env, cache_dir)
+    return resolve_cache_env(cache_env, cache_dir)
 
 
 HOOK_ENV_VARS: dict[str, tuple[tuple[str, str], ...]] = {
@@ -949,8 +964,7 @@ def resolve_cache_env(cache_env: Mapping[str, str], cache_dir: str | Path) -> di
     anything is created (so a symlink escaping the cache directory never gets a directory made outside it)."""
     real = os.path.realpath(cache_dir)
     out: dict[str, str] = {}
-    for key, template in validate_cache_env(cache_env).items():
-        rel = template[len(CACHE_DIR_PLACEHOLDER) + 1:]
+    for key, rel in cache_env_subpaths(cache_env).items():
         path = os.path.join(real, *rel.split("/")) if rel else real
         resolved = os.path.realpath(path)
         if resolved != real and not resolved.startswith(real + os.sep):
@@ -971,11 +985,11 @@ def execution_approval_kwargs(manifest: Any, steps: Sequence[Mapping[str, Any]])
     if not is_v3_manifest(manifest):
         return {"setup_command": steps[0]["argv"]} if steps else {}
     return {"setup_steps": [dict(s) for s in steps] or None, "cache_env": manifest.get("cache_env"),
-            "runtime": manifest.get("runtime")}
+            "runtime": active_runtime(manifest)}
 
 
-def _setup_step(root: Path, idx: int, step: Mapping[str, Any], remaining: float, env: dict[str, str]
-                ) -> tuple[dict[str, Any], Optional[str]]:
+def _setup_step(root: Path, idx: int, step: Mapping[str, Any], remaining: float, env: dict[str, str],
+                session: Optional[EnvSession]) -> tuple[dict[str, Any], Optional[str]]:
     """``(command result, precondition error)`` of one setup step; nothing runs when the wall budget is spent or
     its ``cwd`` is not a real directory below ``root``."""
     skipped = {"exit_code": None, "ok": False, "timed_out": remaining <= 0, "stdout": "", "stderr": ""}
@@ -983,22 +997,25 @@ def _setup_step(root: Path, idx: int, step: Mapping[str, Any], remaining: float,
         return skipped, f"setup_steps[{idx}] did not start: the setup_timeout budget is exhausted"
     if not is_real_dir_under(root, step["cwd"]):
         return skipped, f"setup_steps[{idx}].cwd is not a real directory in the checkout (missing or a symlink)"
-    return facade()._run_command(list(step["argv"]), root / step["cwd"], remaining, env), None
+    return session_command(session, list(step["argv"]), root / step["cwd"], remaining, env), None
 
 
 def run_setup_steps(root: Path, steps: Sequence[Mapping[str, Any]], timeout: int | float, *,
-                    cache_env: Optional[Mapping[str, str]] = None, legacy: bool = False) -> dict[str, Any]:
+                    cache_env: Optional[Mapping[str, str]] = None, legacy: bool = False,
+                    runner_session: Optional[EnvSession] = None) -> dict[str, Any]:
     """Run validated ``steps`` once, in order, with ``shell=False`` under one ``timeout`` wall budget, stopping at the
-    first failure; ``cache_env`` resolves into a throwaway directory removed afterwards. ``label`` names the failed
+    first failure, in the caller's (approved) ``runner_session`` (``None``: on the host); ``cache_env`` resolves into
+    a throwaway directory removed afterwards (`session_cache_env`). ``label`` names the failed
     step (``setup_command`` for a ``legacy`` v2 manifest), ``error`` a precondition failure (spent budget, a missing
     or symlinked ``cwd``) where nothing ran, and ``stdout`` / ``stderr`` the failed step's output tails."""
     started = time.monotonic()
     out: dict[str, Any] = {"ran": True, "ok": True, "status": "pass", "exit_code": 0, "timed_out": False,
                            "label": None, "error": None, "stdout": "", "stderr": ""}
     with tempfile.TemporaryDirectory(prefix="factonio-setup-cache-", ignore_cleanup_errors=True) as caches:
-        env = minimal_subprocess_env(resolve_cache_env(cache_env or {}, caches))
+        cache_dir = container_cache_dir(caches) if is_container_session(runner_session) else caches
+        env = minimal_subprocess_env(session_cache_env(runner_session, cache_env or {}, cache_dir))
         for idx, step in enumerate(steps):
-            res, error = _setup_step(root, idx, step, timeout - (time.monotonic() - started), env)
+            res, error = _setup_step(root, idx, step, timeout - (time.monotonic() - started), env, runner_session)
             if error is None and res["ok"] is True:
                 continue
             out.update(ok=False, status="fail", exit_code=res["exit_code"], timed_out=res["timed_out"] is True,
@@ -1010,12 +1027,14 @@ def run_setup_steps(root: Path, steps: Sequence[Mapping[str, Any]], timeout: int
 
 def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref: Optional[str],
                   cache_dir: str, progress_cb: Optional[ProgressCallback],
-                  cache_env: Optional[Mapping[str, str]] = None) -> dict[str, Any]:
+                  cache_env: Optional[Mapping[str, str]] = None, session: Optional[EnvSession] = None
+                  ) -> dict[str, Any]:
     public = _hook_public(hook, hook_timeout)
     emit_progress(progress_cb, {"event": "hook_started", **public})
-    env = {**hook_cache_env(hook_env(hook, base_ref), cache_dir), **resolve_cache_env(cache_env or {}, cache_dir)}
+    cache_dir = container_cache_dir(cache_dir) if is_container_session(session) else cache_dir
+    env = {**hook_cache_env(hook_env(hook, base_ref), cache_dir), **session_cache_env(session, cache_env or {}, cache_dir)}
     started = time.monotonic()
-    res = facade()._run_command(hook["command"], root, hook_timeout, env)
+    res = session_command(session, hook["command"], root, hook_timeout, env)
     duration = round(time.monotonic() - started, 3)
     emit_progress(progress_cb, {"event": "hook_finished", **public, "ok": res["ok"] is True, "duration_s": duration})
     return {"name": hook["name"], "kind": hook["kind"], "optional": hook["optional"], **res,
@@ -1034,11 +1053,14 @@ def run_harness_hooks(
     approval_key: Optional[str] = None,
     approval: Optional[dict[str, Any]] = None,
     cache_env: Optional[Mapping[str, str]] = None,
+    runner_session: Optional[EnvSession] = None,
 ) -> dict[str, Any]:
     """Run target-repo hooks in ``repo_path``; ``ok`` is False only when a required hook fails. Fails closed
     (`HarnessApprovalError`, nothing run) unless the owner approved the live harness digest of ``approval_key``
-    (default: the checkout's key) and every selected hook command, explicit ``hooks`` included; ``approval`` is a
-    verdict the caller already holds (`enforce_harness_approval`). ``base_ref``
+    (default: the checkout's key), every selected hook command, explicit ``hooks`` included, and the discovered
+    manifest's active ``runtime``; ``approval`` is a verdict the caller already holds (`enforce_harness_approval`).
+    Hooks run in the caller's ``runner_session``, else in ONE session of that runtime opened after approval
+    (`runner_session_scope`). ``base_ref``
     reaches every hook as `FACTONIO_BASE_REF` so changed-file hooks diff against the PR base. ``parallel_hooks``
     (or `FACTONIO_PARALLEL_HOOKS=1`) runs them in a bounded thread pool; the report keeps manifest order. Each hook
     gets its own throwaway bytecode / mypy / Ruff cache directory (`hook_cache_env`), removed afterwards, into which
@@ -1051,21 +1073,24 @@ def run_harness_hooks(
     (+ ``ok`` / ``duration_s``), never commands or output."""
     root = Path(repo_path).expanduser()
     base_ref = validate_ref(base_ref) if base_ref is not None else None
+    manifest = discover_harness(root)["manifest"]
     if cache_env is None and hooks is None:
-        cache_env = effective_stack_metadata(discover_harness(root)["manifest"])["cache_env"]
+        cache_env = effective_stack_metadata(manifest)["cache_env"]
     hook_list = selected_hooks(root, hooks, kinds)
-    enforce_harness_approval(root, approval=approval, approval_key=approval_key, hooks=hook_list)
+    enforce_harness_approval(root, approval=approval, approval_key=approval_key, hooks=hook_list,
+                             runtime=active_runtime(manifest))
     planned = [(hook, int(hook.get("timeout") or timeout)) for hook in hook_list]
     emit_progress(progress_cb, {"event": "hooks_planned", "hooks": [_hook_public(h, t) for h, t in planned]})
     parallel = resolve_parallel_hooks(parallel_hooks, os.environ.get(PARALLEL_HOOKS_ENV)) and len(planned) > 1
     if parallel and progress_cb is not None:
         progress_cb = serialized_progress(progress_cb)
-    with tempfile.TemporaryDirectory(prefix="factonio-hook-caches-", ignore_cleanup_errors=True) as caches:
+    with tempfile.TemporaryDirectory(prefix="factonio-hook-caches-", ignore_cleanup_errors=True) as caches, \
+            runner_session_scope(root, manifest, runner_session) as session:
 
         def run(indexed: tuple[int, tuple[dict[str, Any], int]]) -> dict[str, Any]:
             index, (hook, hook_timeout) = indexed
             return _execute_hook(hook, root, hook_timeout, base_ref, os.path.join(caches, str(index)), progress_cb,
-                                 cache_env)
+                                 cache_env, session)
 
         if parallel:
             workers = max(1, min(len(planned), os.cpu_count() or 1, MAX_PARALLEL_HOOKS))
@@ -1077,11 +1102,15 @@ def run_harness_hooks(
 
 
 def run_doctor_default(root: Path, commands: list[str], timeout: int = DEFAULT_HOOK_TIMEOUT, *,
-                       approval_key: Optional[str] = None, approval: Optional[dict[str, Any]] = None
-                       ) -> dict[str, Any]:
-    """Run Doctor ``commands`` in ``root`` after the owner-approval check of `run_harness_hooks`."""
-    enforce_harness_approval(root, approval=approval, approval_key=approval_key, doctor_commands=commands)
-    results = [facade()._run_command(cmd, root, timeout) for cmd in commands]
+                       approval_key: Optional[str] = None, approval: Optional[dict[str, Any]] = None,
+                       runner_session: Optional[EnvSession] = None) -> dict[str, Any]:
+    """Run Doctor ``commands`` in ``root`` after the owner-approval check of `run_harness_hooks` (commands and the
+    active ``runtime``), in ``runner_session`` or ONE session of that runtime."""
+    manifest = discover_harness(root)["manifest"]
+    enforce_harness_approval(root, approval=approval, approval_key=approval_key, doctor_commands=commands,
+                             runtime=active_runtime(manifest))
+    with runner_session_scope(root, manifest, runner_session) as session:
+        results = [session_command(session, cmd, root, timeout) for cmd in commands]
     return {"ok": all(r["ok"] for r in results), "ran": len(results), "results": results}
 
 

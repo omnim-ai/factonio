@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 from typing import Any, Optional
 
+from ..ports import EnvRunnerError, EnvSession
 from .approval import HarnessApprovalError, require_harness_approved, resolve_approval_key
 from .read_only_probes import read_only_commands, run_read_only_probes
 from .loosening import (
@@ -29,6 +30,7 @@ from .runtime import (
     resolve_repo,
     run_harness_hooks,
     run_setup_steps,
+    runner_session_scope,
     setup_state_snapshot,
     verify_md_hook_errors,
 )
@@ -61,9 +63,10 @@ def check_sections(info: dict[str, Any], errors: list[str], warnings: list[str])
 
 
 def check_run_doctor(root: Path, info: dict[str, Any], errors: list[str], warnings: list[str],
-                     approval: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+                     approval: Optional[dict[str, Any]] = None, session: Optional[EnvSession] = None
+                     ) -> dict[str, Any]:
     cmds = info["phases"].get("doctor") or []
-    doctor = facade()._run_doctor(root, cmds, approval=approval)
+    doctor = facade()._run_doctor(root, cmds, approval=approval, runner_session=session)
     if not cmds:
         warnings.append("Doctor section declares no commands")
     for r in doctor["results"]:
@@ -76,12 +79,14 @@ def check_run_hooks(root: Path, info: dict[str, Any], md_hook_errors: list[str],
                      warnings: list[str], base_ref: Optional[str] = None,
                      progress_cb: Optional[ProgressCallback] = None,
                      parallel_hooks: bool = False,
-                     approval: Optional[dict[str, Any]] = None) -> Optional[dict[str, Any]]:
+                     approval: Optional[dict[str, Any]] = None, session: Optional[EnvSession] = None
+                     ) -> Optional[dict[str, Any]]:
     hooks_res = None
     try:
         hooks_res = run_harness_hooks(root, hooks=info["hooks"], base_ref=base_ref, progress_cb=progress_cb,
                                       parallel_hooks=parallel_hooks, approval=approval,
-                                      cache_env=effective_stack_metadata(info["manifest"])["cache_env"])
+                                      cache_env=effective_stack_metadata(info["manifest"])["cache_env"],
+                                      runner_session=session)
         warnings.extend(hooks_res["warnings"])
         for name in hooks_res["failed_required"]:
             errors.append(f"Required hook {name!r} failed")
@@ -113,8 +118,10 @@ def check_manifest(root: Path, info: dict[str, Any], errors: list[str],
 
 
 def check_run_read_only_probes(root: Path, info: dict[str, Any], errors: list[str],
-                               approval: Optional[dict[str, Any]] = None) -> dict[str, Any]:
-    probes = run_read_only_probes(root, feature_map=str_feature_map(info["manifest"]), approval=approval)
+                               approval: Optional[dict[str, Any]] = None, session: Optional[EnvSession] = None
+                               ) -> dict[str, Any]:
+    probes = run_read_only_probes(root, feature_map=str_feature_map(info["manifest"]), approval=approval,
+                                  runner_session=session)
     errors.extend(probes["errors"])
     return probes
 
@@ -149,11 +156,12 @@ SETUP_MUTATION_ERROR = (f"setup modified tracked files, the git index, HEAD or {
                         "add untracked or ignored files such as dependencies)")
 
 
-def check_run_setup(root: Path, info: dict[str, Any], steps: list[dict[str, Any]], errors: list[str]
-                    ) -> Optional[dict[str, Any]]:
-    """Run ``steps`` (approved, before anything else) under the manifest's ``setup_timeout`` and effective
-    ``cache_env``; a failure, or a setup that changed the `setup_state_snapshot` taken just before it (pre-existing
-    edits it left alone are fine), is an error and nothing else runs. An unreadable snapshot runs nothing."""
+def check_run_setup(root: Path, info: dict[str, Any], steps: list[dict[str, Any]], errors: list[str],
+                    session: Optional[EnvSession] = None) -> Optional[dict[str, Any]]:
+    """Run ``steps`` (approved, before anything else, in ``session``) under the manifest's ``setup_timeout`` and
+    effective ``cache_env``; a failure, or a setup that changed the host-side `setup_state_snapshot` taken just before
+    it (pre-existing edits it left alone are fine), is an error and nothing else runs. An unreadable snapshot runs
+    nothing."""
     if not steps:
         return None
     manifest = info["manifest"]
@@ -164,13 +172,43 @@ def check_run_setup(root: Path, info: dict[str, Any], steps: list[dict[str, Any]
                                "label": "setup_steps", "error": SETUP_SNAPSHOT_ERROR}
     else:
         res = run_setup_steps(root, steps, manifest.get("setup_timeout", DEFAULT_SETUP_TIMEOUT),
-                              cache_env=effective_stack_metadata(manifest)["cache_env"])
+                              cache_env=effective_stack_metadata(manifest)["cache_env"], runner_session=session)
     if res["ok"] and setup_state_snapshot(root, is_git) != before:
         res = {**res, "ok": False, "status": "fail", "label": "setup_steps", "error": SETUP_MUTATION_ERROR}
     if not res["ok"]:
         why = res["error"] or ("timed out" if res["timed_out"] else f"exited with code {res['exit_code']}")
         errors.append(f"Setup failed ({res['label']}: {why}); Doctor, hooks and read-only probes were skipped")
     return res
+
+
+RUNTIME_SESSION_ERROR = "Harness runtime session failed ({}); Doctor, hooks and read-only probes did not complete"
+
+
+def check_execute(root: Path, info: dict[str, Any], runs: tuple[bool, bool, bool], steps: list[dict[str, Any]],
+                  opts: dict[str, Any], errors: list[str], warnings: list[str],
+                  runner_session: Optional[EnvSession] = None) -> dict[str, Any]:
+    """``{setup, doctor, hooks, probes}`` of the approved setup, Doctor, hooks and read-only probes, all in ONE
+    session of the manifest's runtime (``runner_session``, else one opened here and closed before returning). A
+    runner that cannot start or fails mid-run is a fail-closed error; nothing opens when nothing runs."""
+    out: dict[str, Any] = dict.fromkeys(("setup", "doctor", "hooks", "probes"))
+    if not any(runs):
+        return out
+    run_doctor, run_hooks, run_probes = runs
+    try:
+        with runner_session_scope(root, info["manifest"], runner_session) as session:
+            out["setup"] = check_run_setup(root, info, steps, errors, session)
+            if out["setup"] is not None and not out["setup"]["ok"]:
+                return out
+            if run_doctor:
+                out["doctor"] = check_run_doctor(root, info, errors, warnings, opts["approval"], session)
+            if run_hooks:
+                out["hooks"] = check_run_hooks(root, info, opts["md_hook_errors"], errors, warnings, opts["base_ref"],
+                                               opts["progress_cb"], opts["parallel_hooks"], opts["approval"], session)
+            if run_probes:
+                out["probes"] = check_run_read_only_probes(root, info, errors, opts["approval"], session)
+    except EnvRunnerError as exc:
+        errors.append(RUNTIME_SESSION_ERROR.format(exc))
+    return out
 
 
 def execution_blocker(manifest_errors: list[str], gate: dict[str, Any]) -> Optional[str]:
@@ -184,7 +222,7 @@ def execution_blocker(manifest_errors: list[str], gate: dict[str, Any]) -> Optio
 def check_harness(
     repo_spec: str, *, run_doctor: bool = False, run_hooks: bool = False, base_ref: Optional[str] = None,
     run_read_only_probes: bool = False, progress_cb: Optional[ProgressCallback] = None, parallel_hooks: bool = False,
-    approval_key: Optional[str] = None, run_setup: bool = True,
+    approval_key: Optional[str] = None, run_setup: bool = True, runner_session: Optional[EnvSession] = None,
 ) -> dict[str, Any]:
     """Validate presence, required sections, manifest schema (v2 / v3), live globs, `formal_spec` staleness and
     gate loosening vs ``base_ref`` (default ``HEAD``); optionally run Doctor/hooks (concurrently with
@@ -192,7 +230,10 @@ def check_harness(
     ``watched_files`` vs the base are reported as non-blocking ``watched_file_changes`` + a warning.
     ``progress_cb`` receives `run_harness_hooks`'s best-effort
     per-hook progress events. Execution needs the owner's approval of the live command digest for
-    ``approval_key`` (default: ``repo_spec``'s key); without it nothing runs and the check fails."""
+    ``approval_key`` (default: ``repo_spec``'s key); without it nothing runs and the check fails. Validation, gate
+    loosening, formal specs, approval and every Git probe stay on the host; setup, Doctor, hooks and read-only
+    probes run in ONE session of the manifest's runtime (the caller's ``runner_session``, else one opened only once
+    all of those passed, `check_execute`)."""
     target = resolve_repo(repo_spec)
     root: Path = target["path"]
     gate = detect_harness_gate_loosening(root, base_ref)
@@ -208,9 +249,6 @@ def check_harness(
     errors.extend(formal["errors"])
     warnings.extend(formal["warnings"])
 
-    doctor = None
-    hooks_res = None
-    probes = None
     skipped = execution_blocker(manifest_errors, gate)
     if skipped and (run_doctor or run_hooks or run_read_only_probes):
         warnings.append(f"Skipped Doctor commands, hooks and read-only probes: {skipped}")
@@ -230,16 +268,9 @@ def check_harness(
             steps = []
     executes = run_doctor or run_hooks or run_read_only_probes
     pre_sha, pre_frozen = pre_execution_frozen_contract(root, gate, info["hooks"]) if executes else (None, {})
-    setup = check_run_setup(root, info, steps, errors)
-    if setup is not None and not setup["ok"]:
-        run_doctor = run_hooks = run_read_only_probes = False
-    if run_doctor:
-        doctor = check_run_doctor(root, info, errors, warnings, approval)
-    if run_hooks:
-        hooks_res = check_run_hooks(root, info, md_hook_errors, errors, warnings, base_ref, progress_cb,
-                                    parallel_hooks, approval)
-    if run_read_only_probes:
-        probes = check_run_read_only_probes(root, info, errors, approval)
+    ran = check_execute(root, info, (run_doctor, run_hooks, run_read_only_probes), steps,
+                        {"approval": approval, "md_hook_errors": md_hook_errors, "base_ref": base_ref,
+                         "progress_cb": progress_cb, "parallel_hooks": parallel_hooks}, errors, warnings, runner_session)
     if executes:
         formal = recheck_formal_invariants(root, info, harness_base, formal, errors, warnings)
         gate = recheck_gate(root, base_ref, gate, pre_sha, pre_frozen)
@@ -267,12 +298,12 @@ def check_harness(
         "hooks": info["hooks"],
         "errors": errors,
         "warnings": warnings,
-        "doctor": doctor,
-        "hook_results": hooks_res,
-        "read_only_probes_results": probes,
+        "doctor": ran["doctor"],
+        "hook_results": ran["hooks"],
+        "read_only_probes_results": ran["probes"],
         "gate_loosening": gate,
         "watched_file_changes": watched,
-        "setup": normalize_setup_receipt(setup),
+        "setup": normalize_setup_receipt(ran["setup"]),
         "formal_invariants": formal,
         "visual_baseline_changes": list(gate.get("visual_baseline_changes") or []),
     }

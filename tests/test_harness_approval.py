@@ -18,7 +18,7 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._harness_fixtures import (
-    _commit_all, _git, _index_fingerprint, _make_repo, _write, approve_test_repo, harness_cli,
+    _commit_all, _git, _index_fingerprint, _make_repo, _write, approve_test_repo, fake_env_runner, harness_cli,
 )
 
 if str(PLUGIN_ROOT.parent) not in sys.path:
@@ -349,15 +349,44 @@ class TestEnforcement(unittest.TestCase):
             v3 = migrate_manifest_v2_to_v3(json.loads(path.read_text(encoding="utf-8")))
             path.write_text(json.dumps({**v3, "runtime": {"runner": "mise", "tools": ["python@3.12"]}}), encoding="utf-8")
             approve_test_repo(repo)
-            self.assertTrue(harness.run_harness_hooks(repo)["ok"])
-            for runtime in ({"runner": "mise", "tools": ["python@3.13"]}, {"runner": "host"},
-                            {"runner": "mise", "tools": ["python@3.12"], "config_file": "mise.toml"}):
-                path.write_text(json.dumps({**v3, "runtime": runtime}), encoding="utf-8")
-                for call in (lambda: harness.run_harness_hooks(repo), lambda: harness.run_read_only_probes(repo),
-                             lambda: harness._run_doctor(repo, [f"touch {marks}/doctor"])):
-                    with self.assertRaises(harness.HarnessApprovalError, msg=runtime):
-                        call()
+            with fake_env_runner() as sessions:
+                self.assertTrue(harness.run_harness_hooks(repo)["ok"])
+                for runtime in ({"runner": "mise", "tools": ["python@3.13"]}, {"runner": "host"},
+                                {"runner": "mise", "tools": ["python@3.12"], "config_file": "mise.toml"}):
+                    path.write_text(json.dumps({**v3, "runtime": runtime}), encoding="utf-8")
+                    for call in (lambda: harness.run_harness_hooks(repo), lambda: harness.run_read_only_probes(repo),
+                                 lambda: harness._run_doctor(repo, [f"touch {marks}/doctor"])):
+                        with self.assertRaises(harness.HarnessApprovalError, msg=runtime):
+                            call()
             self.assertEqual(_markers(marks), ["hook"])
+            self.assertEqual(sessions["opened"], [repo])  # only the approved run opened a (mise) session
+
+    def test_held_approval_verdicts_still_require_the_active_runtime(self):
+        """`_recheck` of a verdict a caller already holds covers the live ``runtime`` at every direct entrypoint."""
+        from factonio import harness
+        from factonio.harness.schema import migrate_manifest_v2_to_v3
+
+        with isolated_hermes_home() as home:
+            marks = home / "m"
+            repo = _harness_repo(home, marks)
+            path = repo / ".factonio" / "harness.json"
+            v3 = {**migrate_manifest_v2_to_v3(json.loads(path.read_text(encoding="utf-8"))), "runtime": {"runner": "host"}}
+            path.write_text(json.dumps(v3), encoding="utf-8")
+            approve_test_repo(repo)
+            held = harness.require_harness_approved(repo)
+            mise = {"runner": "mise"}
+            self.assertTrue(harness.enforce_harness_approval(repo, approval=held, hooks=[], runtime={"runner": "host"})
+                            ["approved"])
+            with self.assertRaisesRegex(harness.HarnessApprovalError, "1 command\\(s\\) to run are not in the approved"):
+                harness.enforce_harness_approval(repo, approval=held, hooks=[], runtime=mise)
+            path.write_text(json.dumps({**v3, "runtime": mise}), encoding="utf-8")  # edited after the verdict
+            with fake_env_runner() as sessions:
+                for call in (lambda: harness.run_harness_hooks(repo, approval=held),
+                             lambda: harness.run_read_only_probes(repo, approval=held),
+                             lambda: harness._run_doctor(repo, v3["phases"]["doctor"], approval=held)):
+                    with self.assertRaises(harness.HarnessApprovalError):
+                        call()
+            self.assertEqual((sessions["opened"], _markers(marks)), ([], []))
 
     def test_check_harness_approves_the_exact_snapshot_it_discovered(self):
         from factonio.harness import check as check_mod

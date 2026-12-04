@@ -8,6 +8,7 @@ import stat
 from pathlib import Path
 from typing import Any, Optional
 
+from ..ports import EnvSession
 from ..vocabulary import redact_holdout_text
 from .approval import resolve_approval_key
 from .check import check_harness
@@ -244,6 +245,7 @@ def run_mechanical_checks(
     base_ref: Optional[str] = None,
     timeout: int = DEFAULT_HOOK_TIMEOUT,
     unit: Optional[str] = None,
+    runner_session: Optional[EnvSession] = None,
 ) -> dict[str, Any]:
     """Deterministic, zero-LLM Mechanical Checks: `check_harness` (schema, Doctor, every hook, read-only probes, formal specs,
     ``base_ref`` gate loosening). Nothing in ``holdout_dir`` is ever executed.
@@ -256,14 +258,17 @@ def run_mechanical_checks(
     The receipt is barrier-safe: no path, file name or scenario prose reaches any field. ``mechanical_checks_result`` and
     ``holdout_scenarios`` / ``required_hooks`` / ``hook_results`` / ``formal_specs_in_sync`` are the
     `spawn_verification_pair(fast_path=...)` evidence. Without the owner's approval of the Repository's command
-    digest nothing runs and the result fails. ``ValueError`` on an invalid timeout, unit or directory."""
+    digest nothing runs and the result fails. Repository commands run in ``runner_session`` (else ONE session of the
+    manifest's runtime, opened by `check_harness` after approval); the scenario listing stays on the host.
+    ``ValueError`` on an invalid timeout, unit or directory."""
     validate_timeout(timeout)
     clean_unit = optional_unit_slug(unit)
     target = resolve_repo(repo_spec)
     scenarios, hidden = _inventory(holdout_dir, clean_unit)
     chk = check_harness(repo_spec, run_doctor=True, run_hooks=True, run_read_only_probes=True, base_ref=base_ref,
                         **supported_kwargs(check_harness, parallel_hooks=True,
-                                           approval_key=resolve_approval_key(repo_spec)))
+                                           approval_key=resolve_approval_key(repo_spec),
+                                           **({} if runner_session is None else {"runner_session": runner_session})))
     flags = harness_flags(chk)
     ok = all(flags.values())
     required_hooks, hook_results = hook_evidence(chk)

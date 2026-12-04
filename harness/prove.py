@@ -24,6 +24,7 @@ from ..harness_profiles import (
     python_source_paths,
     scaffold_hooks_for_profile,
 )
+from ..ports import EnvRunnerError, EnvSession
 from .approval import enforce_harness_approval, require_harness_approved, resolve_approval_key
 from .detect import DOCTOR_TOOL_CHECKS, build_feature_map, detect_repo_profile
 from .loosening import committed_text
@@ -33,8 +34,10 @@ from .mechanical_verify import (
     remove_private_checkout,
     setup_index_listing,
     setup_mutation_error,
+    symbolic_full_name,
 )
 from .runtime import (
+    active_runtime,
     atomic_write,
     discover_harness,
     effective_stack_metadata,
@@ -49,11 +52,14 @@ from .runtime import (
     list_repo_files,
     load_json,
     now_iso,
+    open_runner_session,
     resolve_commit,
+    resolve_runtime_config,
     resolve_repo,
     restore_tree,
     run_harness_hooks,
     run_setup_steps,
+    session_command,
     snapshot_tree,
     walk_files,
 )
@@ -625,9 +631,10 @@ def red_failure_error(res: dict[str, Any]) -> Optional[str]:
 
 
 def red_setup_plan(root: Path, base_sha: str) -> Optional[dict[str, Any]]:
-    """The base commit's own committed harness setup (``{manifest, snapshot, steps, timeout, cache_env, legacy}``)
-    `prove_red_before_green` runs in the base worktree before the command, or ``None`` when ``base_sha`` commits no
-    harness.json or no setup; ``ValueError`` (fail closed) on an unreadable, non-object or invalid committed setup."""
+    """The base commit's own committed harness setup and runtime (``{manifest, snapshot, steps, timeout, cache_env,
+    legacy}``) `prove_red_before_green` runs in the base worktree before the command, or ``None`` when ``base_sha``
+    commits no harness.json, or neither setup nor a non-``host`` runtime; ``ValueError`` (fail closed) on an
+    unreadable, non-object or invalid committed setup or runtime."""
     try:
         text = committed_text(root, base_sha, f"{HARNESS_DIR_NAME}/{HARNESS_JSON_NAME}", strict=True)
         md_text = committed_text(root, base_sha, f"{HARNESS_DIR_NAME}/{VERIFY_MD_NAME}", strict=True)
@@ -646,7 +653,7 @@ def red_setup_plan(root: Path, base_sha: str) -> Optional[dict[str, Any]]:
     if errors:
         raise ValueError(f"prove-red refuses a base harness with invalid setup fields: {'; '.join(errors)}")
     steps = normalize_setup_steps(manifest)
-    if not steps:
+    if not steps and resolve_runtime_config(manifest).runner == "host":
         return None
     return {"manifest": manifest, "snapshot": (manifest, md_text), "steps": steps,
             "timeout": manifest.get("setup_timeout", DEFAULT_SETUP_TIMEOUT),
@@ -663,14 +670,26 @@ def red_setup_unapproved(repo_spec: str, root: Path, plan: Optional[dict[str, An
     return None if verdict["approved"] else str(verdict["error"])
 
 
-def run_red_setup(wt: Path, base_sha: str, plan: Optional[dict[str, Any]], result: dict[str, Any]) -> bool:
+def red_head_unapproved(repo_spec: str, root: Path, manifest: Any) -> Optional[str]:
+    """Why the owner has not approved the non-``host`` runtime the live ``manifest`` runs the head command under,
+    else None (a ``host`` runtime needs no approval)."""
+    if resolve_runtime_config(manifest).runner == "host":
+        return None
+    verdict = require_harness_approved(root, approval_key=resolve_approval_key(repo_spec),
+                                       runtime=active_runtime(manifest))
+    return None if verdict["approved"] else str(verdict["error"])
+
+
+def run_red_setup(wt: Path, base_sha: str, plan: Optional[dict[str, Any]], result: dict[str, Any],
+                  session: Optional[EnvSession] = None) -> bool:
     """Run the approved base setup ``plan`` in the pristine base worktree ``wt`` (before the test files are
-    overlaid); a setup failure, or a setup that changed a tracked file, the index, ``HEAD`` or the harness, is recorded
-    as an error (never as a red proof) and returns False so the command is not run at the base."""
-    if plan is None:
+    overlaid, in ``session``); a setup failure, or a setup that changed a tracked file, the index, ``HEAD`` or the
+    harness, is recorded as an error (never as a red proof) and returns False so the command is not run at the base."""
+    if plan is None or not plan["steps"]:
         return True
     index_before = setup_index_listing(wt)
-    res = run_setup_steps(wt, plan["steps"], plan["timeout"], cache_env=plan["cache_env"], legacy=plan["legacy"])
+    res = run_setup_steps(wt, plan["steps"], plan["timeout"], cache_env=plan["cache_env"], legacy=plan["legacy"],
+                          runner_session=session)
     if res["ok"]:
         why = setup_mutation_error(wt, base_sha, index_before, ((str(wt), os.path.realpath(wt)), ()))
         res = {**res, "status": "fail", "ok": False} if why else res
@@ -709,24 +728,33 @@ def prove_red_before_green(
     in a private throwaway clone detached at ``base_ref`` (with ``test_files`` overlaid from the checkout). The base
     commit's own committed setup (a v2 ``setup_command`` or v3 ``setup_steps``) runs in that clone first, only
     once the owner approved that harness (else nothing runs); a setup failure, or a setup that mutates the base's
-    tracked files / index / ``HEAD`` / harness, fails closed instead of counting as red. The clone (which shares
-    no git config or hooks with the registered checkout) is always removed."""
+    tracked files / index / ``HEAD`` / harness, fails closed instead of counting as red. A non-``host`` runtime
+    (the live harness's for the head run, the base commit's for setup and the base run) needs the owner's approval
+    and runs the command in ONE session of that runner per side. ``base_ref`` is pinned privately in the clone (named
+    base-ref probes resolve there). The clone (which shares no git config or hooks with the registered checkout) is
+    always removed, after the base session closed."""
     target, root, ref, base_sha = _resolve_red_base(repo_spec, base_ref)
     cmd = validate_command(command, "command")
     timeout = validate_timeout(timeout)
     rels = validate_test_files(root, test_files)
     plan = red_setup_plan(root, base_sha)
+    head_manifest = discover_harness(root)["manifest"]
     result: dict[str, Any] = {
         "ok": False, "red_proven": False, "repo": target["repo"], "repo_path": str(root), "base_ref": ref,
         "base_commit": base_sha, "head_commit": head_commit(root), "command": cmd, "test_files": rels,
         "head_result": None, "base_result": None, "worktree_removed": None, "errors": [],
         "setup": normalize_setup_receipt(None),
     }
-    unapproved = red_setup_unapproved(repo_spec, root, plan)
+    unapproved = red_setup_unapproved(repo_spec, root, plan) or red_head_unapproved(repo_spec, root, head_manifest)
     if unapproved is not None:
         result["errors"].append(unapproved)
         return result
-    head_res = facade()._run_command(cmd, root, timeout)
+    try:
+        with open_runner_session(root, head_manifest) as session:
+            head_res = session_command(session, cmd, root, timeout)
+    except EnvRunnerError as exc:
+        result["errors"].append(f"the head runtime session failed: {exc}")
+        return result
     result["head_result"] = head_res
     if not head_res["ok"]:
         why = "timed out" if head_res["timed_out"] else f"exit {head_res['exit_code']}"
@@ -737,13 +765,15 @@ def prove_red_before_green(
         result["errors"].append("could not resolve the git directory of the checkout")
         return result
     # A private alternates-backed clone, never a linked worktree: base setup cannot touch the registered .git/.
-    tmp_dir, wt, _, cloned = create_private_checkout(root, common_dir, base_sha, (base_sha, base_sha, ""))
+    tmp_dir, wt, _, cloned = create_private_checkout(root, common_dir, base_sha,
+                                                     (ref, base_sha, symbolic_full_name(root, ref)))
     try:
         if not cloned:
             result["errors"].append(f"could not check out {base_sha[:12]} in a private throwaway clone")
         else:
-            _run_base_in_clone(root, wt, base_sha, plan, rels, cmd, timeout, result)
-    except (OSError, ValueError) as exc:
+            with open_runner_session(wt, plan["manifest"] if plan else None) as session:
+                _run_base_in_clone(root, wt, base_sha, plan, rels, cmd, timeout, result, session)
+    except (OSError, ValueError, EnvRunnerError) as exc:
         result["errors"].append(f"prove-red setup failed: {exc}")
     finally:
         result["worktree_removed"] = remove_private_checkout(tmp_dir)
@@ -753,13 +783,14 @@ def prove_red_before_green(
 
 def _run_base_in_clone(
     root: Path, wt: Path, base_sha: str, plan: Optional[dict[str, Any]], rels: list[str], cmd: list[str], timeout: int,
-    result: dict[str, Any],
+    result: dict[str, Any], session: Optional[EnvSession] = None,
 ) -> None:
-    """Run the approved base setup, overlay ``rels`` and the command in clone ``wt``; record the red verdict."""
+    """Run the approved base setup, overlay ``rels`` and the command in clone ``wt`` (in ``session``); record the red
+    verdict."""
     base_res = None
-    if run_red_setup(wt, base_sha, plan, result):
+    if run_red_setup(wt, base_sha, plan, result, session):
         overlay_test_files(root, wt, rels)
-        base_res = facade()._run_command(cmd, wt, timeout)
+        base_res = session_command(session, cmd, wt, timeout)
     result["base_result"] = base_res
     error = red_failure_error(base_res) if base_res is not None else None
     if error:

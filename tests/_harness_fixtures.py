@@ -15,7 +15,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator, Optional
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT
@@ -270,3 +270,37 @@ class TemplateRepoTestCase(unittest.TestCase):
         super().setUpClass()
         cls.template = TemplateRepo(cls.template_builder)
         cls.addClassCleanup(cls.template.cleanup)
+
+
+@contextlib.contextmanager
+def fake_env_runner(runner_id: str = "mise", *, fail: Optional[str] = None) -> Iterator[dict[str, Any]]:
+    """The registered ``runner_id`` Env Runner (its real ``validate_config``) with ``open_session`` replaced by a
+    recorder whose sessions run every command for real on the host: ``opened`` repo roots, ``closed`` ``(root,
+    root still existed)`` pairs and ``runs`` ``(command, cwd, env)``. ``fail`` makes ``open_session`` raise
+    `EnvRunnerError` with that message before anything runs."""
+    from factonio.git_cli import run_process_captured
+    from factonio.ports import EnvCommandResult, EnvRunnerError
+    from factonio.registries import ENV_RUNNER_REGISTRY
+
+    rec: dict[str, Any] = {"opened": [], "closed": [], "runs": []}
+
+    class Session:
+        def __init__(self) -> None:
+            self.runner_id = runner_id
+
+        def run(self, command: Any, *, cwd: Path, timeout: float, env: Optional[dict[str, str]] = None) -> Any:
+            rec["runs"].append((command, Path(cwd), dict(env or {})))
+            return EnvCommandResult(**run_process_captured(command, cwd, timeout, env))
+
+    @contextlib.contextmanager
+    def open_session(repo_root: Path, config: Any) -> Iterator[Session]:
+        if fail is not None:
+            raise EnvRunnerError(fail)
+        rec["opened"].append(Path(repo_root))
+        try:
+            yield Session()
+        finally:
+            rec["closed"].append((Path(repo_root), Path(repo_root).exists()))
+
+    with mock.patch.object(ENV_RUNNER_REGISTRY.get(runner_id), "open_session", open_session):
+        yield rec

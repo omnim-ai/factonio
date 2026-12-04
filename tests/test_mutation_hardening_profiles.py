@@ -861,3 +861,35 @@ class TestPureHelpers(unittest.TestCase):
         self.assertEqual(hm.update_verify_md_schema_line(crlf, 3), crlf.replace("json` (schema_version 2)", "json` (schema_version 3)"))
         self.assertEqual(hm.update_verify_md_schema_line(crlf.replace(")\r\n", ") \r\n", 1), 3),
                          crlf.replace(")\r\n", ") \r\n", 1))
+
+    def test_cache_env_subpaths(self) -> None:
+        self.assertEqual(hs.cache_env_subpaths({"A_DIR": "{cache_dir}", "B_DIR": "{cache_dir}/x/y"}),
+                         {"A_DIR": "", "B_DIR": "x/y"})
+        self.assertEqual(hs.cache_env_subpaths({}), {})
+        self.assertRaises(ValueError, hs.cache_env_subpaths, {"A_DIR": "{cache_dir}/../x"})
+
+    def test_resolve_container_cache_env_is_confined_to_a_container_cache_root(self) -> None:
+        root = "/tmp/factonio-cache-0a1b/3"
+        self.assertEqual(hs.resolve_container_cache_env({"A_DIR": "{cache_dir}", "B_DIR": "{cache_dir}/x/y"}, root),
+                         {"A_DIR": root, "B_DIR": root + "/x/y"})
+        self.assertEqual(hs.resolve_container_cache_env({"A_DIR": "{cache_dir}/z"}, "/tmp/factonio-cache-q"),
+                         {"A_DIR": "/tmp/factonio-cache-q/z"})
+        self.assertEqual(hs.resolve_container_cache_env({}, "/tmp/factonio-cache-z"), {})
+        self.assertEqual(hs.CONTAINER_CACHE_PREFIX, "/tmp/factonio-cache-")
+        for bad_dir in ("/tmp/other", "/tmp/factonio-cache-", "/var/factonio-cache-x", "/tmp", "/tmp/factonio-cache-_x",
+                        "/x/tmp/factonio-cache-a", "/tmp/factonio-cache-" + "a" * 65):
+            with self.subTest(bad_dir=bad_dir), self.assertRaisesRegex(
+                    ValueError, "container cache dir must be at or under /tmp/factonio-cache-<id>"):
+                hs.resolve_container_cache_env({"A_DIR": "{cache_dir}"}, bad_dir)
+        for bad_dir in ("tmp/factonio-cache-x", "/tmp/factonio-cache-x/../y", "/tmp/factonio-cache-x/", None, "/"):
+            with self.subTest(bad_dir=bad_dir), self.assertRaisesRegex(ValueError, "container cache dir"):
+                hs.resolve_container_cache_env({"A_DIR": "{cache_dir}"}, bad_dir)
+        for bad_env in ({"A_DIR": "{cache_dir}/../x"}, {"PATH": "{cache_dir}"}, {"A_DIR": "/abs"}, ["A_DIR"]):
+            with self.subTest(bad_env=bad_env), self.assertRaises(ValueError):
+                hs.resolve_container_cache_env(bad_env, root)
+        with mock.patch.object(hs, "cache_env_subpaths", return_value={"A_DIR": "../escape"}), \
+                self.assertRaisesRegex(ValueError, "cache_env A_DIR resolves outside the container cache directory"):
+            hs.resolve_container_cache_env({}, root)
+        with mock.patch.object(hs, "cache_env_subpaths", return_value={"A_DIR": "../3x"}), \
+                self.assertRaisesRegex(ValueError, "resolves outside"):
+            hs.resolve_container_cache_env({}, root)

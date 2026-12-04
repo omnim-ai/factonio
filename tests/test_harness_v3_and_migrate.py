@@ -8,6 +8,7 @@ import copy
 import hashlib
 import json
 import os
+import shlex
 import sys
 import tempfile
 import unittest
@@ -16,12 +17,15 @@ from typing import Any
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
-from tests._harness_fixtures import _commit_all, _git, _harnessed_repo, _make_repo, _write, approve_test_repo, harness_cli
+from tests._harness_fixtures import (
+    _commit_all, _git, _harnessed_repo, _make_repo, _write, approve_test_repo, fake_env_runner, harness_cli,
+)
 
 if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
 
 from factonio.harness import approval as ha
+from factonio.ports import EnvRunnerError
 from factonio.harness import runtime as hr
 from factonio.harness import schema as hs
 
@@ -154,6 +158,65 @@ class TestRuntimeHelpers(unittest.TestCase):
             self.assertEqual(os.listdir(outside), [])  # refused before any directory was created outside
             self.assertRaises(ValueError, hr.resolve_cache_env, {"PATH": "{cache_dir}"}, tmp)
             self.assertEqual(hr.resolve_cache_env({}, tmp), {})
+
+    def test_container_cache_dir_is_a_stable_per_host_dir_container_cache_root(self) -> None:
+        host_dir = "/home/u/tmp/factonio-hook-caches-x/0"
+        self.assertRegex(hr.container_cache_dir(host_dir), r"\A/tmp/factonio-cache-[0-9a-f]{16}\Z")
+        self.assertEqual(hr.container_cache_dir(host_dir), hr.container_cache_dir(host_dir))
+        self.assertNotEqual(hr.container_cache_dir(host_dir), hr.container_cache_dir(host_dir[:-1] + "1"))
+
+    def test_container_sessions_get_unmounted_free_container_cache_paths(self) -> None:
+        cache_env = {"MY_CACHE_DIR": "{cache_dir}/m"}
+        hook = {"name": "h", "kind": "static_check", "optional": False, "command": "true"}
+        with tempfile.TemporaryDirectory() as tmp, fake_env_runner("devcontainer") as rec, \
+                hr.open_runner_session(Path(tmp), _v3(runtime={"runner": "devcontainer"})) as session:
+            setup = hr.run_setup_steps(Path(tmp), [{"cwd": ".", "argv": ["true"]}], 30, cache_env=cache_env,
+                                       runner_session=session)
+            hooked = hr._execute_hook(hook, Path(tmp), 30, None, os.path.join(tmp, "0"), None, cache_env, session)
+            host = hr._execute_hook(hook, Path(tmp), 30, None, os.path.join(tmp, "1"), None, cache_env, None)
+        self.assertTrue(setup["ok"] and hooked["ok"] and host["ok"])
+        setup_env, hook_env = rec["runs"][0][2], rec["runs"][1][2]
+        for env in (setup_env, hook_env):
+            self.assertRegex(env["MY_CACHE_DIR"], r"\A/tmp/factonio-cache-[0-9a-f]{16}/m\Z")
+        container_root = hook_env["MY_CACHE_DIR"].rsplit("/", 1)[0]
+        for var, sub in hr.HOOK_CACHE_ENV:
+            self.assertEqual(hook_env[var], f"{container_root}/{sub}")
+        self.assertEqual(len(rec["runs"]), 2)  # the session-less hook ran on the host, through `_run_command`
+
+    def test_resolve_runtime_config_and_open_runner_session(self) -> None:
+        mise = {"runner": "mise", "tools": ["python@3.12"]}
+        for manifest in (_v2(), _v3(), None, {"schema_version": "3", "runtime": mise}):
+            self.assertEqual(hr.resolve_runtime_config(manifest).to_dict(), {"runner": "host"})
+        self.assertEqual(hr.resolve_runtime_config(_v3(runtime=mise)).to_dict(), mise)
+        for bad in ({"runner": "docker"}, None, {"runner": "host", "x": 1}):
+            with self.subTest(bad=bad):
+                self.assertRaises(ValueError, hr.resolve_runtime_config, _v3(runtime=bad))
+                with self.assertRaisesRegex(EnvRunnerError, "invalid harness runtime"), \
+                        hr.open_runner_session(Path("."), _v3(runtime=bad)):
+                    self.fail("an invalid runtime opened a session")
+        with hr.open_runner_session(Path("."), _v2()) as session:
+            self.assertEqual(session.runner_id, "host")
+        config = hr.resolve_runtime_config(_v3(runtime=mise))
+        with fake_env_runner() as rec, hr.open_runner_session(Path("/x"), runtime_config=config) as session:
+            self.assertEqual((session.runner_id, rec["opened"], rec["closed"]), ("mise", [Path("/x")], []))
+            self.assertEqual(hr.session_command(session, ["true"], Path("."), 5)["exit_code"], 0)
+        self.assertEqual(rec["closed"], [(Path("/x"), False)])
+
+    def test_host_sessions_keep_the_run_command_seam(self) -> None:
+        with hr.open_runner_session(Path(".")) as session, \
+                mock.patch("factonio.harness._run_command", return_value={"ok": True}) as run:
+            self.assertEqual(hr.session_command(session, "x", Path("."), 5), {"ok": True})
+            hr.session_command(None, ["y"], Path("."), 5, {"A": "1"})
+        self.assertEqual(run.call_args_list, [mock.call("x", Path("."), 5), mock.call(["y"], Path("."), 5, {"A": "1"})])
+
+    def test_git_ro_probes_ignore_inherited_git_location_variables(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            mine, other = _make_repo(Path(tmp), "mine"), _make_repo(Path(tmp), "other")
+            _write(other, "x.txt", "x\n")
+            other_head, mine_head = _commit_all(other, "other"), _git(mine, "rev-parse", "HEAD")
+            self.assertNotEqual(mine_head, other_head)
+            with mock.patch.dict(os.environ, {"GIT_DIR": str(other / ".git"), "GIT_WORK_TREE": str(other)}):
+                self.assertEqual((hr.head_commit(mine), hr.is_git_repo_path(mine)), (mine_head, True))
 
     def test_effective_stack_metadata_is_v3_only_and_manifest_wins(self) -> None:
         self.assertEqual(hr.effective_stack_metadata(_v2(stack=["python"])), {"cache_env": {}, "regenerable_dirs": []})
@@ -477,6 +540,35 @@ class TestCheckAndAudit(unittest.TestCase):
             self.assertIn(f"Setup failed (setup_steps: {SETUP_SNAPSHOT_ERROR}); Doctor, hooks and read-only probes "
                           "were skipped", res["errors"])
             self.assertFalse((repo / "dep").exists())
+
+    @unittest.skipIf(os.name != "posix" or os.geteuid() == 0, "needs a non-root POSIX user")
+    def test_write_only_tracked_file_fails_the_pre_setup_snapshot_closed(self) -> None:
+        from factonio.harness import check_harness
+        from factonio.harness.check import SETUP_SNAPSHOT_ERROR
+
+        with isolated_hermes_home() as home:
+            repo = self._v3_repo(home, [{"cwd": ".", "argv": _py("open('dep', 'w')")}])
+            _write(repo, "secret.txt", "x\n")
+            _commit_all(repo, "tracked secret")
+            secret, config = repo / "secret.txt", repo / ".git" / "config"
+            secret.chmod(0o200)
+            try:
+                self.assertIsNone(hr.setup_state_snapshot(repo, True))
+                res = check_harness(str(repo), run_hooks=True)
+            finally:
+                secret.chmod(0o600)
+            self.assertEqual((res["ok"], res["setup"]["status"], res["hook_results"]), (False, "fail", None))
+            self.assertIn(f"Setup failed (setup_steps: {SETUP_SNAPSHOT_ERROR}); Doctor, hooks and read-only probes "
+                          "were skipped", res["errors"])
+            self.assertFalse((repo / "dep").exists())
+            self.assertIsNotNone(hr.setup_state_snapshot(repo, True))
+            with mock.patch.object(hr, "strict_git_probe", return_value="config\0"), \
+                    mock.patch.object(hr, "git_common_dir", return_value=repo / ".git"):
+                config.chmod(0o200)  # an unreadable git config fails closed too
+                try:
+                    self.assertIsNone(hr.setup_state_snapshot(repo, True))
+                finally:
+                    config.chmod(0o600)
 
     def test_hooks_run_with_the_resolved_cache_env(self) -> None:
         from factonio.harness import check_harness
@@ -867,3 +959,131 @@ class TestMechanicalVerifyWatchedFiles(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def _runtime_repo(home: Path, marks: Path, runtime: dict[str, Any]) -> Path:
+    """A committed, owner-approved v3 harness under ``runtime`` whose setup step, Doctor command, hook and read-only
+    probe command each drop a marker in ``marks`` (outside the checkout)."""
+    marks.mkdir()
+    repo = _harnessed_repo(home)
+    data = hs.migrate_manifest_v2_to_v3({**_load(repo), "schema_version": 2})
+    data["phases"]["doctor"] = [f"touch {shlex.quote(str(marks / 'doctor'))}"]
+    data["hooks"] = [{"name": "arch", "kind": "architecture", "optional": False,
+                      "command": _py(f"open({str(marks / 'hook')!r}, 'w')")}]
+    data["feature_map"].append({"id": "q", "paths": data["feature_map"][0]["paths"], "read_only": True,
+                                "commands": [f"touch {shlex.quote(str(marks / 'probe'))}"]})
+    _save(repo, {**data, "setup_steps": [{"cwd": ".", "argv": _py(f"open({str(marks / 'setup')!r}, 'w')")}],
+                 "runtime": runtime})
+    _commit_all(repo, "runtime harness")
+    approve_test_repo(repo)
+    return repo
+
+
+def _markers(marks: Path) -> list[str]:
+    return sorted(p.name for p in marks.iterdir())
+
+
+def _git_invocations(runs: list[Any]) -> list[Any]:
+    return [c for c, _, _ in runs if (c.split() if isinstance(c, str) else c)[0].rsplit("/", 1)[-1] == "git"]
+
+
+MISE = {"runner": "mise", "tools": ["python@3.12"]}
+ALL_RUNS = {"run_doctor": True, "run_hooks": True, "run_read_only_probes": True}
+
+
+class TestEnvRunnerExecution(unittest.TestCase):
+    """Setup, Doctor, hooks, read-only probes and prove-red commands run in ONE session of the declared runner per run,
+    opened only after validation, gate loosening and owner approval passed; every Git probe stays on the host."""
+
+    def test_check_runs_everything_in_one_session_and_keeps_git_probes_on_the_host(self) -> None:
+        from factonio.harness import check_harness
+
+        with isolated_hermes_home() as home:
+            marks = home / "m"
+            repo = _runtime_repo(home, marks, MISE)
+            with fake_env_runner() as rec:
+                res = check_harness(str(repo), **ALL_RUNS)
+            self.assertTrue(res["ok"], res["errors"])
+            self.assertEqual(_markers(marks), ["doctor", "hook", "probe", "setup"])
+            self.assertEqual(([p.resolve() for p in rec["opened"]], len(rec["closed"])), ([repo.resolve()], 1))
+            ran = [c for c, _, _ in rec["runs"]]
+            self.assertEqual((ran[0], len(ran)), (_load(repo)["setup_steps"][0]["argv"], 5))  # probes run twice
+            self.assertEqual(_git_invocations(rec["runs"]), [])
+
+    def test_zero_sessions_open_when_unapproved_loosened_or_invalid(self) -> None:
+        from factonio.harness import check_harness
+
+        edits = {"unapproved": lambda d: {**d, "phases": {**d["phases"], "doctor": ["true"]}},
+                 "loosened": lambda d: {**d, "hooks": []},
+                 "invalid runtime": lambda d: {**d, "runtime": {"runner": "docker"}}}
+        for label, edit in edits.items():
+            with self.subTest(label), isolated_hermes_home() as home:
+                marks = home / "m"
+                repo = _runtime_repo(home, marks, MISE)
+                _save(repo, edit(_load(repo)))
+                with fake_env_runner() as rec:
+                    res = check_harness(str(repo), base_ref="HEAD", **ALL_RUNS)
+                self.assertEqual((res["ok"], rec["opened"], _markers(marks)), (False, [], []), res["errors"])
+
+    def test_a_runner_that_cannot_start_fails_closed(self) -> None:
+        from factonio.harness import check_harness
+        from factonio.harness.check import RUNTIME_SESSION_ERROR
+
+        with isolated_hermes_home() as home:
+            marks = home / "m"
+            repo = _runtime_repo(home, marks, MISE)
+            with fake_env_runner(fail="mise is not on PATH"):
+                res = check_harness(str(repo), **ALL_RUNS)
+            self.assertEqual((res["ok"], res["valid"], res["setup"]["status"], res["hook_results"]),
+                             (False, False, "skipped", None))
+            self.assertIn(RUNTIME_SESSION_ERROR.format("mise is not on PATH"), res["errors"])
+            self.assertEqual(_markers(marks), [])
+
+    def test_mechanical_verify_uses_one_session_closed_before_the_clone_is_removed(self) -> None:
+        from factonio.harness import run_mechanical_verify_local
+
+        with isolated_hermes_home() as home:
+            marks = home / "m"
+            repo = _runtime_repo(home, marks, MISE)
+            base = _git(repo, "rev-parse", "HEAD")
+            _write(repo, "svc/extra.py", "X = 1\n")
+            head = _commit_all(repo, "feature")
+            with fake_env_runner() as rec:
+                res = run_mechanical_verify_local(str(repo), head_sha=head, base_ref=base)
+            self.assertEqual(res["mechanical_checks"]["status"], "pass", res["public_errors"])
+            self.assertEqual((len(rec["opened"]), rec["opened"][0].name, rec["closed"]), (1, "wt", [(rec["opened"][0], True)]))
+            self.assertFalse(rec["opened"][0].exists())
+            self.assertEqual((res["setup"]["status"], _markers(marks)), ("pass", ["doctor", "hook", "probe", "setup"]))
+            self.assertEqual(_git_invocations(rec["runs"]), [])
+            for path in marks.iterdir():
+                path.unlink()
+            with fake_env_runner(fail="mise is not on PATH"):
+                failed = run_mechanical_verify_local(str(repo), head_sha=head, base_ref=base)
+            self.assertEqual(failed["mechanical_checks"]["status"], "fail")
+            self.assertIn("Harness runtime session failed (mise is not on PATH)", failed["public_errors"][0])
+            self.assertNotIn("factonio-mechanical-verify-wt-", json.dumps(failed["public_errors"]))
+            self.assertEqual(_markers(marks), [])
+
+    def test_prove_red_runs_head_and_base_in_their_own_approved_sessions(self) -> None:
+        from factonio.harness import approve_harness, prove_red_before_green
+
+        with isolated_hermes_home() as home:
+            marks = home / "m"
+            repo = _runtime_repo(home, marks, MISE)
+            _write(repo, "flag.txt", "old\n")
+            base = _commit_all(repo, "base")
+            _write(repo, "flag.txt", "new\n")
+            _commit_all(repo, "feature")
+            with fake_env_runner() as rec:
+                res = prove_red_before_green(str(repo), base_ref=base, command=FLAG_IS_NEW)
+            self.assertTrue(res["red_proven"], res["errors"])
+            self.assertEqual(res["setup"]["status"], "pass")
+            head_root, clone = rec["opened"]
+            self.assertEqual((head_root.resolve(), clone.name), (repo.resolve(), "wt"))
+            self.assertEqual(rec["closed"], [(head_root, True), (clone, True)])
+            self.assertEqual([c for c, _, _ in rec["runs"]][-1], FLAG_IS_NEW)
+            self.assertTrue(approve_harness(str(repo), revoke=True)["ok"])
+            with fake_env_runner() as rec:
+                unapproved = prove_red_before_green(str(repo), base_ref=base, command=FLAG_IS_NEW)
+            self.assertEqual((unapproved["red_proven"], unapproved["head_result"], rec["opened"]), (False, None, []))
+            self.assertIn("not approved by the owner", unapproved["errors"][0])
