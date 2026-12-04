@@ -44,7 +44,7 @@ Read from the Card body:
 
 ### 1b. Architect Before Locking the Approach
 
-Before writing the Technical approach, sketch **2 candidate shapes** (core types, state ownership, module/API boundaries). Pick one by the Core Principles; record the rejected shape and why it lost in one line.
+Before the Technical approach, sketch **2 candidate shapes** (core types, state ownership, module/API boundaries). Pick one by the Core Principles; record the rejected shape and why it lost in one line.
 
 **API & client work:** when a Workstream adds or modifies an HTTP/RPC/IPC API, wire payload, or client data-fetching flow, load [references/api-and-client-design.md](references/api-and-client-design.md) (`skill_view(name="factonio:define", file_path="references/api-and-client-design.md")`), add `### API & Client Contract` to `spec.md`, and pair it with observable `acceptance.md` checks and prose edge-case Holdouts.
 
@@ -77,7 +77,7 @@ Keep independent Units parallel (`depends on: none`). Never mention or leak `hol
 3. **Shared mutable state:** where do Units share a file, schema, config, or global? Put it behind an explicit interface (or its own blocking Unit) before serializing.
 4. **Smallest safe decomposition:** is each Unit the smallest independently verifiable, mergeable PR?
 
-**Rigor:** mark Units touching security, authentication, data migrations, money movement, or a public API contract (`rigor: high recommended`) for the `rigor: high` Verification Panel; others stay `standard`.
+**Rigor:** mark Units touching security, authentication, data migrations, money movement, or a public API contract (`rigor: high recommended`) so the Orchestrator can opt them into the Verification Panel; others stay `standard`.
 
 ### 2b. Write `acceptance.md`
 
