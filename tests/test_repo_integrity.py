@@ -1,9 +1,14 @@
-"""In-process tests for tools/check_repo_integrity.py manifest, skill-frontmatter and entrypoint checks."""
+"""In-process tests for tools/check_repo_integrity.py manifest, skill-frontmatter and entrypoint checks, and for
+tools/generate_arch_map.py on temp fixture repositories."""
 
 from __future__ import annotations
 
 import contextlib
 import io
+import json
+import os
+import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -15,6 +20,7 @@ PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PLUGIN_ROOT / "tools"))
 try:
     import check_repo_integrity as integrity
+    import generate_arch_map as archmap
 finally:
     sys.path.pop(0)
 
@@ -196,6 +202,346 @@ class TestMain(unittest.TestCase):
         self.assertIn("ERROR: Missing dashboard/manifest.json\n", err)
         self.assertIn("ERROR: Missing skill file: skills/build/SKILL.md\n", err)
         self.assertIn("ERROR: Missing template: templates/python_architecture_invariants.py\n", err)
+
+
+ARCH_SPEC = '''LAYER_ORDER: tuple[str, ...] = ("Base", "Store", "Core", "Ops", "Edge")
+MODULE_LAYERS: dict[str, str] = {
+    **dict.fromkeys(("vocab", "util"), "Base"),
+    "store": "Store",
+    **dict.fromkeys(("core",), "Core"),
+    "ops": "Ops",
+    **dict.fromkeys(("dashboard", ""), "Edge"),
+}
+PURE_CORE_RATCHET: dict[str, frozenset[str]] = {"core.calc": frozenset(), "vocab": frozenset({"json"})}
+'''
+ARCH_FILES = {
+    "__init__.py": '"""Root plugin.\n\nDetails."""\nfrom . import ops\n',
+    "vocab.py": '"""Vocabulary terms."""\n',
+    "util.py": '"""Utility helpers."""\nfrom .vocab import TERM\n',
+    "store.py": "import os\nfrom os import path\nfrom . import vocab\n",
+    "core/__init__.py": '"""Core package."""\nfrom .calc import f\n',
+    "core/calc.py": "from factonio.store import s\nimport factonio.util\n\n\ndef g():\n    from ..vocab import v\n",
+    "ops.py": '"""Operations."""\nfrom .core import calc\nfrom .store import x\n',
+    # Single-file package without `__init__.py`: the lexicographically first file supplies the summary.
+    "dashboard/plugin_api.py": ('"""Dashboard routes."""\nimport importlib\n_PKG_NAME = "factonio"\n'
+                                '_ops = importlib.import_module(f"{_PKG_NAME}.ops")\n_gone = importlib.import_module(f"{_PKG_NAME}.gone")\n'
+                                '\n\ndef h():\n    from .. import vocab\n'),
+    "dashboard/zz_extra.py": '"""Later file."""\n\n\ndef k():\n    from . import plugin_api\n',
+    "tools/tool.py": "from factonio import ops\n",
+    ".hidden/x.py": "import factonio.ops\n",
+}
+DEPCRUISE_PAYLOAD = {"modules": [
+    {"source": "desktop-src/index.tsx",
+     "dependencies": [{"resolved": "desktop-src/views/App.tsx"}, {"resolved": "react"}]},
+    {"source": "desktop-src/views/App.tsx",
+     "dependencies": [{"resolved": "desktop-src/api/clock.ts"}, {"resolved": "desktop-src/views/Other.tsx"}]},
+    {"source": "desktop-src/views/Other.tsx", "dependencies": []},
+    {"source": "desktop-src/api/clock.ts", "dependencies": [{"resolved": "desktop-src/pure/time.ts"}]},
+    {"source": "desktop-src/pure/time.ts"},
+    {"source": "desktop-src/pure/time.test.ts",
+     "dependencies": [{"resolved": "bun:test"}, {"resolved": "desktop-src/pure/time.ts"}]},
+    {"source": "desktop-src/views/App.test.tsx", "dependencies": [{"resolved": "desktop-src/types/t.ts"}]},
+    {"source": "desktop-src/test/render.tsx", "dependencies": [{"resolved": "desktop-src/index.tsx"}]},
+    {"source": "node_modules/react/index.js", "dependencies": []},
+    {"source": "bun:test"},
+    {"source": "@hermes/plugin-sdk"},
+    {"source": "desktop-src/extra/x.ts", "dependencies": [{"resolved": "desktop-src/types/t.ts"}]},
+    {"source": "desktop-src/types/t.ts"},
+]}
+
+
+class _ArchRepo(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        for rel, text in {**ARCH_FILES, "tests/test_architecture_invariants.py": ARCH_SPEC}.items():
+            self.write(rel, text)
+        patcher = mock.patch.object(archmap.shutil, "which", return_value=None)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def write(self, rel: str, text: str) -> Path:
+        path = self.root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    def run_map(self, *argv: str) -> tuple[int, str, str]:
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = archmap.main(["--repo", str(self.root), *argv])
+        return code, out.getvalue(), err.getvalue()
+
+    def run_json(self, *argv: str) -> dict:
+        code, out, err = self.run_map("--json", *argv)
+        self.assertEqual(code, 0, err)
+        return json.loads(out)
+
+    def assert_fails(self, message: str, *argv: str, code: int = 1) -> str:
+        out_path = self.root / "map.md"
+        got, out, err = self.run_map("--out", str(out_path), *argv)
+        self.assertEqual((got, out), (code, ""), err)
+        self.assertIn(message, err)
+        self.assertFalse(out_path.exists(), "nothing is written on failure")
+        return err
+
+
+class TestArchMapSpec(unittest.TestCase):
+    MINI = 'LAYER_ORDER = ("A", "B")\nMODULE_LAYERS = {"x": "A", **dict.fromkeys(("y", ""), "B")}\nPURE_CORE_RATCHET = {}\n'
+
+    def test_parses_spreads_direct_entries_and_ratchet(self) -> None:
+        spec = archmap.parse_layer_spec(ARCH_SPEC)
+        self.assertEqual(spec.layer_order, ("Base", "Store", "Core", "Ops", "Edge"))
+        self.assertEqual(dict(spec.module_layers), {"vocab": "Base", "util": "Base", "store": "Store", "core": "Core",
+                                                    "ops": "Ops", "dashboard": "Edge", "": "Edge"})
+        self.assertEqual(dict(spec.pure_core), {"core.calc": frozenset(), "vocab": frozenset({"json"})})
+        self.assertEqual(archmap.parse_layer_spec(self.MINI).module_layers, {"x": "A", "y": "B", "": "B"})
+
+    def test_missing_malformed_empty_or_unknown_specs_fail_closed(self) -> None:
+        cases = {
+            "does not define PURE_CORE_RATCHET": self.MINI.replace("PURE_CORE_RATCHET = {}\n", ""),
+            "LAYER_ORDER must be a non-empty": self.MINI.replace('("A", "B")', "()"),
+            "MODULE_LAYERS is empty": self.MINI.replace('{"x": "A", **dict.fromkeys(("y", ""), "B")}', "{}"),
+            "to unknown layer 'Nope'": self.MINI.replace('"x": "A"', '"x": "Nope"'),
+            "MODULE_LAYERS maps 'x' twice": self.MINI.replace('"x": "A"', '"x": "A", "x": "B"'),
+            "MODULE_LAYERS must be a dict literal": self.MINI.replace('{"x"', 'dict(x=1) or {"x"'),
+            "a ** spread must be dict.fromkeys": self.MINI.replace("dict.fromkeys", "make"),
+            "expected a string literal": self.MINI.replace('"x": "A"', 'X: "A"'),
+            "must be frozenset()": self.MINI.replace("PURE_CORE_RATCHET = {}", 'PURE_CORE_RATCHET = {"x": set()}'),
+            "does not parse": "LAYER_ORDER = (\n",
+            "LAYER_ORDER: expected a literal collection": self.MINI.replace('("A", "B")', '"A"'),
+            "PURE_CORE_RATCHET must be a dict literal": self.MINI.replace("PURE_CORE_RATCHET = {}", "PURE_CORE_RATCHET = []"),
+        }
+        for message, source in cases.items():
+            with self.subTest(message=message), self.assertRaises(ValueError) as ctx:
+                archmap.parse_layer_spec(source)
+            self.assertIn(message, str(ctx.exception))
+
+
+class TestArchMapGraph(unittest.TestCase):
+    def test_transitive_reduction_drops_only_implied_edges(self) -> None:
+        graph = {"a": {"b", "c", "d"}, "b": {"d"}, "c": {"d"}, "d": set()}
+        self.assertEqual(archmap.transitive_reduction(graph), [("a", "b"), ("a", "c"), ("b", "d"), ("c", "d")])
+
+    def test_component_level_cycle_without_a_module_cycle_fails(self) -> None:
+        spec = archmap.LayerSpec(("L",), {"x": "L", "y": "L"}, {})
+        scan = archmap.ModuleScan
+        scans = {"x.a": scan(frozenset({"y"}), frozenset()), "y": scan(frozenset(), frozenset({"x.b"})),
+                 "x.b": scan(frozenset(), frozenset())}
+        self.assertEqual(archmap.validate_graph(spec, scans), ["import cycle between components: x, y"])
+
+
+class TestArchMapCli(_ArchRepo):
+    def test_json_map_reports_backbone_wiring_hubs_and_inventory(self) -> None:
+        report = self.run_json("--no-desktop")
+        self.assertEqual((report["mode"], report["repo"]), ("map", str(self.root)))
+        self.assertEqual(report["edges"]["backbone"], [
+            ["__init__", "ops"], ["core", "store"], ["core", "util"], ["dashboard", "ops"], ["ops", "core"],
+            ["store", "vocab"], ["util", "vocab"]])
+        self.assertEqual(len(report["edges"]["direct"]), 10)
+        self.assertEqual(report["edges"]["upper_layer_wiring"], [["__init__", "ops"], ["dashboard", "ops"], ["ops", "core"]])
+        self.assertEqual([(h["component"], h["fan_in"], h["callers"]) for h in report["hubs"]], [
+            ("vocab", 4, ["core", "dashboard", "store", "util"]), ("store", 2, ["core", "ops"]), ("util", 1, ["core"])])
+        self.assertEqual(report["layers"][4], {"name": "Edge", "rank": 4, "components": ["__init__", "dashboard"]})
+        rows = {c["name"]: c for c in report["components"]}
+        self.assertEqual(list(rows), ["__init__", "core", "dashboard", "ops", "store", "util", "vocab"])
+        self.assertEqual({n: c["summary"] for n, c in rows.items()}, {
+            "__init__": "Root plugin.", "core": "Core package.", "dashboard": "Dashboard routes.", "ops": "Operations.",
+            "store": "", "util": "Utility helpers.", "vocab": "Vocabulary terms."})
+        self.assertEqual(rows["core"], {"name": "core", "layer": "Core", "files": 2, "loc": 8, "fan_in": 1, "fan_out": 3,
+                                        "pure_core_modules": ["core.calc"], "summary": "Core package."})
+        self.assertEqual(report["pure_core_ratchet"], {"core.calc": [], "vocab": ["json"]})
+        self.assertEqual(report["desktop"], {"status": "skipped", "reason": "disabled by --no-desktop"})
+
+    def test_markdown_to_stdout_and_out_is_byte_identical(self) -> None:
+        code, text, err = self.run_map("--no-desktop")
+        self.assertEqual((code, err), (0, ""))
+        for needle in ("flowchart TB", "## Backbone Spine", "## Upper-Layer Direct Wiring", "## Lower-Layer Hub Fan-In",
+                       "## Component Inventory", "### Edge", "| vocab | 1 | 1 | 4 | 0 | vocab | Vocabulary terms. |",
+                       "## Desktop UI Layers", "_Skipped: disabled by --no-desktop._"):
+            self.assertIn(needle, text)
+        out = self.root / "map.md"
+        for _ in range(2):
+            self.assertEqual(self.run_map("--no-desktop", "--out", str(out)), (0, "", ""))
+            self.assertEqual(out.read_text(encoding="utf-8"), text)
+
+    def test_focus_maps_internals_and_external_neighbours(self) -> None:
+        focus = self.run_json("--focus", "core")
+        self.assertEqual(focus, {
+            "mode": "focus", "component": "core", "layer": "Core", "summary": "Core package.",
+            "internal_modules": ["core", "core.calc"],
+            "internal_edges": [{"from": "core", "to": "core.calc", "kind": "top"}],
+            "external_callers": {"components": ["ops"], "modules": [["ops", "core.calc"]]},
+            "external_callees": {"components": ["store", "util", "vocab"],
+                                 "modules": [["core.calc", "store"], ["core.calc", "util"], ["core.calc", "vocab"]]},
+        })
+        self.assertEqual(self.run_json("--focus", "__init__"), self.run_json("--focus", ""))
+        self.assertEqual(self.run_json("--focus", "__init__")["external_callees"]["modules"], [["__init__", "ops"]])
+        code, text, _ = self.run_map("--focus", "dashboard")
+        self.assertEqual(code, 0)
+        for needle in ("# Component Focus: dashboard", "n1 -.-> n0", "## External Callees",
+                       "| dashboard.plugin_api | vocab |"):
+            self.assertIn(needle, text)
+        self.assert_fails("unknown component 'nope'", "--focus", "nope", code=2)
+
+    def test_violations_fail_closed_without_writing(self) -> None:
+        self.write("extra.py", "")
+        self.assert_fails("unmapped production component: extra")
+        (self.root / "extra.py").write_bytes(b"\xff")
+        self.assert_fails("cannot read extra.py")
+        (self.root / "extra.py").unlink()
+        cases = {
+            "vocab.py": ("from . import util\n", "import cycle between modules: util, vocab"),
+            "util.py": ("from . import store\n", "upward layer edge: util (Base) -> store (Store)"),
+        }
+        for rel, (text, message) in cases.items():
+            with self.subTest(rel=rel):
+                original = (self.root / rel).read_text(encoding="utf-8")
+                self.write(rel, text)
+                self.assert_fails(message, "--no-desktop")
+                self.write(rel, original)
+        self.write("vocab.py", "import factonio\n")
+        err = self.assert_fails("upward layer edge: vocab (Base) -> __init__ (Edge)", "--no-desktop")
+        self.assertIn("import cycle between components: __init__, core, ops, store, util, vocab", err)
+        self.write("vocab.py", "def f():\n    from . import util\n")
+        err = self.assert_fails("import cycle between components: util, vocab", "--json")
+        self.assertIn("import cycle between modules: util, vocab", err)
+
+    def test_missing_spec_and_unwritable_out_fail(self) -> None:
+        (self.root / "tests" / "test_architecture_invariants.py").unlink()
+        self.assert_fails("cannot read tests/test_architecture_invariants.py")
+        self.write("tests/test_architecture_invariants.py", ARCH_SPEC)
+        code, _, err = self.run_map("--no-desktop", "--out", str(self.root / "missing" / "map.md"))
+        self.assertEqual(code, 1)
+        self.assertIn("cannot write", err)
+        self.assertEqual(list((self.root).glob("**/.map.md.*tmp")), [])
+
+    def test_unlistable_or_symlinked_production_subtree_fails_closed(self) -> None:
+        self.write("secret/unexpected.py", "")
+        scandir = os.scandir
+
+        def scandir_denying_secret(path: str) -> object:
+            if Path(path) == self.root / "secret":
+                raise PermissionError(13, "Permission denied", path)
+            return scandir(path)
+
+        with mock.patch.object(archmap.os, "scandir", side_effect=scandir_denying_secret):
+            err = self.assert_fails(f"cannot list {self.root / 'secret'}: Permission denied", "--no-desktop")
+        self.assertNotIn("Traceback", err)
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            os.chmod(self.root / "secret", 0)
+            self.addCleanup(os.chmod, self.root / "secret", stat.S_IRWXU)
+            self.assert_fails(f"cannot list {self.root / 'secret'}", "--no-desktop")
+            os.chmod(self.root / "secret", stat.S_IRWXU)
+        (self.root / "linked").symlink_to(self.root / "core", target_is_directory=True)
+        self.assert_fails("linked is a symlinked directory", "--no-desktop")
+        (self.root / "linked").unlink()
+        (self.root / "broken.py").symlink_to(self.root / "gone.py")
+        self.assert_fails("cannot read broken.py", "--no-desktop")
+        (self.root / "broken.py").unlink()
+        for repo in (self.root / "absent", self.root / "vocab.py"):
+            with self.subTest(repo=repo):
+                code, out, err = self.run_map("--repo", str(repo), "--no-desktop")
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("cannot read tests/test_architecture_invariants.py", err)
+
+    def test_out_uses_a_private_temporary_file(self) -> None:
+        out, victim = self.root / "map.md", self.root / "victim.txt"
+        victim.write_text("keep", encoding="utf-8")
+        (self.root / ".map.md.tmp").symlink_to(victim)
+        self.assertEqual(self.run_map("--no-desktop", "--out", str(out))[0], 0)
+        self.assertEqual(victim.read_text(encoding="utf-8"), "keep")
+        self.assertTrue(out.is_file() and not out.is_symlink())
+        (self.root / ".map.md.tmp").unlink()
+        (self.root / ".map.md.tmp").mkdir()
+        self.assertEqual(self.run_map("--no-desktop", "--json", "--out", str(out)), (0, "", ""))
+        self.assertEqual(json.loads(out.read_text(encoding="utf-8"))["mode"], "map")
+        self.assertEqual(sorted(p.name for p in self.root.glob(".map.md*")), [".map.md.tmp"])
+
+    def test_interleaved_out_writers_both_succeed(self) -> None:
+        out, replace, results, calls = self.root / "map.md", os.replace, [], []
+
+        def replace_after_second_writer(src: str, dst: Path) -> None:
+            calls.append(src)
+            if len(calls) == 1:
+                results.append(archmap.write_output("second", str(out)))
+            replace(src, dst)
+
+        with mock.patch.object(archmap.os, "replace", side_effect=replace_after_second_writer):
+            results.append(archmap.write_output("first", str(out)))
+        self.assertEqual(results, [0, 0])
+        self.assertEqual(out.read_text(encoding="utf-8"), "first")
+        self.assertEqual([p.name for p in self.root.glob(".map.md*")], [])
+
+    def test_runs_stdlib_only_under_python_dash_s(self) -> None:
+        proc = subprocess.run([sys.executable, "-S", str(PLUGIN_ROOT / "tools" / "generate_arch_map.py"),
+                               "--repo", str(self.root), "--no-desktop", "--json"],
+                              cwd=self.root, capture_output=True, text=True, timeout=60, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)["edges"]["upper_layer_wiring"][0], ["__init__", "ops"])
+
+
+class TestArchMapDesktop(_ArchRepo):
+    def install_depcruise(self, stdout: str, exit_code: int = 0) -> None:
+        self.write(".dependency-cruiser.cjs", "module.exports = {};\n")
+        (self.root / "desktop-src").mkdir(exist_ok=True)
+        shim = self.write("node_modules/.bin/depcruise", (
+            f"#!{sys.executable}\nimport json, sys\n"
+            "open('argv.json', 'w', encoding='utf-8').write(json.dumps(sys.argv[1:]))\n"
+            f"sys.stdout.write({stdout!r})\nsys.exit({exit_code})\n"))
+        os.chmod(shim, stat.S_IRWXU)
+
+    def test_parse_depcruise_keeps_production_layers_only(self) -> None:
+        self.assertEqual(archmap.parse_depcruise(DEPCRUISE_PAYLOAD), {
+            "status": "ok",
+            "layers": [{"layer": "index.tsx", "files": 1}, {"layer": "views/", "files": 2}, {"layer": "api/", "files": 1},
+                       {"layer": "pure/", "files": 1}, {"layer": "types/", "files": 1}, {"layer": "extra/", "files": 1}],
+            "edges": [["index.tsx", "views/"], ["views/", "api/"], ["api/", "pure/"], ["extra/", "types/"]],
+        })
+        for bad in ([], {"modules": {}}, {"modules": [{"dependencies": []}]},
+                    {"modules": [{"source": "desktop-src/a.ts", "dependencies": [{"resolved": 1}]}]}):
+            with self.subTest(bad=bad), self.assertRaises(archmap.DesktopError):
+                archmap.parse_depcruise(bad)
+
+    def test_missing_depcruise_skips_by_default_and_fails_when_required(self) -> None:
+        self.assert_fails("depcruise not found", "--require-desktop")
+        code, out, err = self.run_map("--json")
+        self.assertEqual(code, 0)
+        self.assertIn("warning: Desktop UI scan skipped: depcruise not found", err)
+        self.assertEqual(json.loads(out)["desktop"]["status"], "skipped")
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
+            archmap.main(["--repo", str(self.root), "--no-desktop", "--require-desktop"])
+        self.assertEqual(ctx.exception.code, 2)
+
+    def test_focus_skips_optional_desktop_scan_but_honours_require_desktop(self) -> None:
+        self.assert_fails("depcruise not found", "--focus", "core", "--require-desktop", "--json")
+        self.install_depcruise("", exit_code=3)
+        self.assert_fails("depcruise exited 3", "--focus", "core", "--require-desktop")
+        self.assertEqual(self.run_map("--focus", "core", "--json")[::2], (0, ""))
+        self.install_depcruise(json.dumps(DEPCRUISE_PAYLOAD))
+        self.assertEqual(self.run_json("--focus", "core", "--require-desktop")["component"], "core")
+
+    def test_required_depcruise_runs_and_renders_layers(self) -> None:
+        self.install_depcruise(json.dumps(DEPCRUISE_PAYLOAD))
+        desktop = self.run_json("--require-desktop")["desktop"]
+        self.assertEqual(desktop, archmap.parse_depcruise(DEPCRUISE_PAYLOAD))
+        self.assertEqual(json.loads((self.root / "argv.json").read_text(encoding="utf-8")), list(archmap.DEPCRUISE_ARGS))
+        code, text, err = self.run_map("--require-desktop")
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn('subgraph g0["desktop-src"]', text)
+        self.assertIn("| extra/ | 1 |", text)
+
+    def test_failing_or_invalid_depcruise_fails_closed_only_when_required(self) -> None:
+        self.install_depcruise("", exit_code=3)
+        self.assert_fails("depcruise exited 3", "--require-desktop")
+        code, out, err = self.run_map("--json")
+        self.assertEqual((code, json.loads(out)["desktop"]["status"]), (0, "skipped"))
+        self.assertIn("warning: Desktop UI scan skipped: depcruise exited 3", err)
+        self.install_depcruise("not json")
+        self.assert_fails("depcruise printed invalid JSON", "--require-desktop")
+        (self.root / ".dependency-cruiser.cjs").unlink()
+        self.assert_fails(".dependency-cruiser.cjs not found", "--require-desktop")
 
 
 if __name__ == "__main__":
