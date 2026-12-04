@@ -169,6 +169,14 @@ Apply when the Acceptance Contract or Holdouts involve APIs or client data flows
 }
 ```
 
+### Barrier-clean completion summaries
+
+The Dashboard/API scrub any string naming a restricted scenario path or term to `[redacted]` as a whole, so the Verdict `summary` would read as `[redacted]`. In Factonio worker context, the `pre_tool_call` hook blocks `kanban_complete` when its `summary` or `result` string mentions restricted scenario terms; rephrase and retry.
+
+- Use neutral wording: "all 4 hidden verification scenarios passed" or "prose verification scenarios", with zero scenario paths or names.
+- Keep follow-up or reconciliation Card titles barrier-clean the same way.
+- Integer counts such as `scenarios_run` and `scenarios_passed` stay in `metadata`.
+
 ## Error handling (long form)
 
 - **Build or startup fails:** return `verdict: "reject"` with the exact failing build/startup command and stderr output.

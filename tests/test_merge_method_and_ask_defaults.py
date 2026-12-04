@@ -1402,5 +1402,110 @@ class TestPolicyGate(unittest.TestCase):
                 self.assertFalse(gate._interactive_human())
 
 
+class TestCompletionBarrierGate(unittest.TestCase):
+    """`pre_tool_call` keeps a Factonio worker's `kanban_complete` summary/result barrier-clean, so the Dashboard/API
+    never scrub it to `[redacted]`; structured metadata, non-workers and every other tool pass untouched."""
+
+    LEAKS = ("see holdout/s1.md", "Hold-Out scenarios", "4 HOLD_OUTS passed", "\uff48\uff4f\uff4c\uff44\uff4f\uff55\uff54",
+             "hold\u200bout", "hold\x1b[31mout", "h o l d o u t / s1.md", "hold\x00out")
+
+    def setUp(self) -> None:
+        from factonio import agent_tools
+
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(isolated_hermes_home())
+        stack.enter_context(_no_worker_env())
+        stack.enter_context(mock.patch.dict(os.environ, {"HERMES_PROFILE": ""}))
+        self.gate = agent_tools
+        self.hook = agent_tools.make_pre_tool_call_hook(None)
+        self.clean = {"summary": "4 hidden verification scenarios passed", "result": "ok",
+                      "metadata": {"holdout_count": 4}}
+
+    def test_fields_flag_only_offending_summary_and_result_strings(self):
+        from factonio.vocabulary import contains_holdout_reference
+
+        fields = self.gate.completion_barrier_fields
+        for leak in self.LEAKS:
+            with self.subTest(leak=leak):
+                self.assertTrue(contains_holdout_reference(leak))
+                self.assertEqual(fields({"summary": leak, "result": "ok"}), ("summary",))
+                self.assertEqual(fields({"summary": "ok", "result": leak}), ("result",))
+                self.assertEqual(fields({"result": leak, "summary": leak}), ("summary", "result"))
+        for args in (self.clean, {"summary": "hold out for owner review"}, {"summary": None, "result": 3}, {}, None,
+                     "holdout/s1.md", ["summary"], {"metadata": {"note": "holdout/s1.md"}, "title": "holdout"}):
+            with self.subTest(args=args):
+                self.assertEqual(fields(args), ())
+
+    def test_decision_blocks_workers_only_with_a_barrier_clean_actionable_message(self):
+        from factonio.vocabulary import contains_holdout_reference
+
+        decide = self.gate.decide_completion_barrier_gate
+        leak = {"summary": "holdout/s1.md passed", "result": "HOLDOUT ok", "metadata": {"holdout_count": 4}}
+        self.assertIsNone(decide(is_worker=False, args=leak))
+        self.assertIsNone(decide(is_worker=True, args=self.clean))
+        for args, named in ((leak, "summary, result"), ({"summary": "holdouts"}, "summary"),
+                            ({"result": "hold-out"}, "result")):
+            with self.subTest(named=named):
+                out = decide(is_worker=True, args=args)
+                assert out is not None
+                self.assertEqual(out["action"], "block")
+                msg = out["message"]
+                self.assertIn(f"kanban_complete {named} mentions", msg)
+                for phrase in ("[redacted]", "hidden verification scenarios", "prose verification scenarios", "retry"):
+                    self.assertIn(phrase, msg)
+                self.assertNotIn("s1.md", msg)
+                self.assertFalse(contains_holdout_reference(msg))
+
+    def test_worker_signals_gate_the_hook_and_non_workers_pass(self):
+        import types
+
+        leak = {"summary": "holdout/s1.md passed"}
+        self.assertIsNone(self.hook(tool_name="kanban_complete", args=leak))
+        for label, ctx, env in (("kanban run", None, {"HERMES_KANBAN_TASK": "t_w"}),
+                                ("ctx profile", types.SimpleNamespace(profile_name="factonio"), {}),
+                                ("env profile", None, {"HERMES_PROFILE": "factonio"})):
+            with self.subTest(label), mock.patch.dict(os.environ, env):
+                hook = self.gate.make_pre_tool_call_hook(ctx)
+                self.assertEqual(hook(tool_name="kanban_complete", args=leak)["action"], "block")
+                self.assertIsNone(hook(tool_name="kanban_complete", args=self.clean))
+                self.assertIsNone(hook(tool_name="kanban_complete", args={"summary": "hold out for owner review"}))
+
+    def test_other_tools_skip_the_completion_gate_and_policy_gate_is_unchanged(self):
+        with mock.patch.object(self.gate, "is_worker_profile", side_effect=AssertionError("not fast")), \
+                mock.patch.object(self.gate, "contains_holdout_reference", side_effect=AssertionError("not fast")):
+            for name in ("terminal", "factonio_change_gate", "factonio_add_repo", ""):
+                self.assertIsNone(self.hook(tool_name=name, args={"summary": "holdout/s1.md"}))
+                self.assertIsNone(self.gate.completion_barrier_directive(None, name, {"summary": "holdout"}))
+        with mock.patch.object(self.gate, "policy_gate_directive", return_value={"action": "approve"}) as policy, \
+                mock.patch.object(self.gate, "completion_barrier_directive") as barrier:
+            self.assertEqual(self.hook(tool_name="factonio_land_change", args={}), {"action": "approve"})
+        self.assertEqual((policy.call_count, barrier.call_count), (1, 0))
+
+    def test_completion_gate_fails_closed_with_a_scrubbed_message(self):
+        from factonio.vocabulary import contains_holdout_reference
+
+        for target in ("completion_barrier_directive", "is_worker_profile"):
+            with self.subTest(target=target), \
+                    mock.patch.object(self.gate, target, side_effect=RuntimeError("read holdout/s1.md failed")):
+                out = self.hook(tool_name="kanban_complete", args=self.clean)
+            self.assertEqual(out["action"], "block")
+            self.assertIn("completion barrier gate failed closed: [redacted]", out["message"])
+            self.assertFalse(contains_holdout_reference(out["message"]))
+
+    def test_e2e_hermes_dispatch_blocks_then_allows_a_rephrased_retry(self):
+        from hermes_cli.plugins import _dispatch_pre_tool_call_hooks
+
+        def invoke(event: str, **kw: Any) -> list[Any]:
+            return [self.hook(**kw)] if event == "pre_tool_call" else []
+
+        with mock.patch("hermes_cli.lifecycle.invoke_hook", side_effect=invoke), \
+                mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_w"}):
+            block, _ = _dispatch_pre_tool_call_hooks("kanban_complete", {"summary": "all holdouts passed"})
+            self.assertIsNotNone(block)
+            self.assertIn("[redacted]", str(block))
+            self.assertEqual(_dispatch_pre_tool_call_hooks("kanban_complete", self.clean)[0], None)
+
+
 if __name__ == "__main__":
     unittest.main()
