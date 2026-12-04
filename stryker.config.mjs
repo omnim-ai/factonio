@@ -8,7 +8,8 @@
 export default {
   mutate: ['desktop-src/pure/*.ts', '!desktop-src/pure/*.test.ts'],
   testRunner: 'command',
-  commandRunner: { command: 'bun test desktop-src/pure' },
+  // `--bail`: a mutant is killed by its first failing test, so the rest of the suite is skipped (same verdict, ~3x faster).
+  commandRunner: { command: 'bun test --bail desktop-src/pure' },
   coverageAnalysis: 'off',
   thresholds: { high: 90, low: 80, break: 80 },
   reporters: ['clear-text', 'json'],
