@@ -54,13 +54,14 @@ Ask independent questions in one `clarify` call, recommended choice first:
 3. `watched_files`: gate-defining configs whose edits deserve review (CI workflows, lint/type/coverage configs).
 4. `cache_env`: tool caches redirected to `{cache_dir}/<name>`.
 5. `regenerable_dirs`: build output to ignore (`dist`, `target`, `node_modules`).
+6. `runtime.runner`: `host` (default); `mise` or `devcontainer` only if the Repository already uses it (a host-side `initializeCommand` is blocked).
 
 Drop commands that deploy, publish or need secrets; they never become hooks.
 
 ### 4. Write the Thin v3 Harness
 
 - Render both files with `factonio_bootstrap_verify(action="init", repo=<repo>, hooks=[...])` using the confirmed hooks; it writes `.factonio/harness.json` and the `.factonio/verify.md` playbook. If it wrote `schema_version: 2`, migrate it as in When to Use.
-- Add the confirmed v3 fields to `harness.json` (`schema_version: 3`): `runtime: {"runner": "host"}`, `setup_steps`, `watched_files`, `cache_env`, `regenerable_dirs` (shapes in the reference).
+- Add the confirmed v3 fields to `harness.json` (`schema_version: 3`): the confirmed `runtime`, `setup_steps`, `watched_files`, `cache_env`, `regenerable_dirs` (shapes in the reference).
 - Hook commands are the Repository's commands verbatim (`make test`, `npm run lint`); `setup_steps` are argv lists, never shell strings.
 - Validate without running anything: `factonio_bootstrap_verify(action="check", repo=<repo>)`; fix every schema error.
 - Show the owner the diff; the Harness lands through review like any gate change.

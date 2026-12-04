@@ -7,10 +7,10 @@ import os
 import stat
 import unicodedata
 from pathlib import Path
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, Mapping, Optional
 
 from ..config import repro_dir_path
-from ..harness import HARNESS_DIR_NAME
+from ..harness import HARNESS_DIR_NAME, validate_runtime
 from ..trail import contains_holdout_reference
 from .common import facade, shell_block
 
@@ -101,6 +101,71 @@ def contract_formal_line(entry: FormalContractEntry) -> Optional[str]:
     return line
 
 
+DEVCONTAINER_DEFAULT_CONFIG = ".devcontainer/devcontainer.json"
+
+
+RUNTIME_WRAPPED_RUNNERS = ("mise", "devcontainer")
+
+
+RUNTIME_HOST_BOUNDARY = (
+    "- Runtime boundary: Git probes, gate-loosening, owner approval and scenario isolation checks stay on the host, "
+    "and so do you (the worker); only deterministic Harness commands move into the runtime."
+)
+
+
+def runtime_option_tokens(
+    options: Mapping[str, Any], token: Callable[[Any], Optional[str]]
+) -> Optional[dict[str, str]]:
+    """Each validated runtime option rendered as one inline token (``tools`` joined); ``None`` if any value fails."""
+    rendered: dict[str, str] = {}
+    for key, value in options.items():
+        parts = [token(v) for v in value] if isinstance(value, list) else [token(value)]
+        clean = [p for p in parts if p]
+        if len(clean) != len(parts):
+            return None
+        rendered[key] = " ".join(clean)
+    return rendered
+
+
+def runtime_wrapper_line(runner: str, opts: Mapping[str, str]) -> str:
+    if runner == "mise":
+        tools = f" {opts['tools']}" if "tools" in opts else ""
+        env = f"MISE_CONFIG_FILE={opts['config_file']} " if "config_file" in opts else ""
+        return f"- Run ad hoc build and test commands the same way: `{env}mise exec{tools} -- <command>`."
+    config = opts.get("config_path", DEVCONTAINER_DEFAULT_CONFIG)
+    folder = f" mounted at `{opts['workspace_folder']}`" if "workspace_folder" in opts else ""
+    return (f"- Run ad hoc build and test commands inside the dev container from `{config}`{folder}. A config "
+            "declaring the host-side `initializeCommand` is refused before anything spawns: never add one.")
+
+
+def contract_runtime_lines(manifest: Any, *, strict_barrier: bool = True) -> list[str]:
+    """Pure: wrapper instructions for a schema v3 manifest's non-`host` ``runtime``.
+
+    ``[]`` for `host`, v2, absent or invalid runtimes, and when any validated option fails the inline token
+    check (`contract_token` when ``strict_barrier``, else `safe_inline_token`): partial instructions never render.
+    """
+    if not isinstance(manifest, Mapping) or type(manifest.get("schema_version")) is not int:
+        return []
+    if manifest["schema_version"] != 3 or "runtime" not in manifest:
+        return []
+    try:
+        runtime = validate_runtime(manifest["runtime"])
+    except (ValueError, RuntimeError):
+        return []
+    runner = runtime.pop("runner")
+    token = contract_token if strict_barrier else safe_inline_token
+    opts = runtime_option_tokens(runtime, token)
+    if runner not in RUNTIME_WRAPPED_RUNNERS or opts is None:
+        return []
+    shown = "; ".join(f"`{k}`: `{v}`" for k, v in opts.items())
+    return [
+        f"- Runtime: `{runner}`{f' ({shown})' if shown else ''}: `hermes factonio harness` runs setup steps, Doctor, "
+        "hooks, read-only probes and `prove-red` through this runner.",
+        runtime_wrapper_line(runner, opts),
+        RUNTIME_HOST_BOUNDARY,
+    ]
+
+
 def render_impl_verification_contract(
     info: Mapping[str, Any],
     formal_entries: list[FormalContractEntry],
@@ -124,6 +189,7 @@ def render_impl_verification_contract(
     specs = [s for s in (contract_relpath(p) for p in extra_formal_specs) if s]
     if specs:
         lines.append(f"- Formal models: {', '.join(f'`{s}`' for s in specs)}")
+    lines += contract_runtime_lines(info.get("manifest"))
     lines += [
         "",
         "Before opening or updating the PR (and after every fix round), run both pre-flight commands from the "

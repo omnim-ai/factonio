@@ -630,6 +630,16 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self._assert_all_in(ref, ('"schema_version": 3', '"runtime": {"runner": "host"}', '"setup_steps"',
                                   '"watched_files"', '"cache_env"', '"regenerable_dirs"', "{cache_dir}"), "onboard ref")
         self.assertNotIn("holdout", ref)
+        step3 = text[text.index("### 3. Confirm the Plan"):text.index("### 4. Write")]
+        self._assert_all_in(step3, ("`runtime.runner`", "`host` (default)", "`mise`", "`devcontainer`",
+                                    "`initializeCommand` is blocked"), "onboard runtime step")
+        self._assert_all_in(ref, (
+            '{"runner": "mise", "config_file": "mise.toml", "tools": ["node@20"]}', "`config_file?`", "`tools?`",
+            '{"runner": "devcontainer", "config_path": ".devcontainer/devcontainer.json"', "`config_path?`",
+            "`workspace_folder?`", "declaring `initializeCommand` (a host-side lifecycle hook) is blocked",
+            "Host-only boundaries: Git probes, gate-loosening detection, owner approval, hidden scenario isolation and LLM"
+            " worker sessions always stay on the host", '"Where should deterministic checks run?" choices: `host`',
+        ), "onboard runtime ref")
         self.assertLess(measure_skill_bloat(PLUGIN_ROOT / "skills" / "onboard" / "SKILL.md")["estimated_tokens"], 1500)
         self.assertEqual([c["id"] for c in rubric_checks("onboard")], [
             "repo_confirmed", "sources_inspected", "owner_confirmed", "harness_written", "owner_approval",
