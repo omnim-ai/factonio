@@ -29,6 +29,7 @@ from .runtime import (
     resolve_repo,
     run_harness_hooks,
     run_setup_steps,
+    setup_state_snapshot,
     verify_md_hook_errors,
 )
 from .schema import (
@@ -142,15 +143,30 @@ def check_setup_plan(info: dict[str, Any], run_setup: bool) -> list[dict[str, An
     return normalize_setup_steps(manifest) if run_setup and is_v3_manifest(manifest) else []
 
 
+SETUP_SNAPSHOT_ERROR = (f"could not snapshot the checkout (git metadata, tracked files or {HARNESS_DIR_NAME}/) "
+                        "before setup, so setup did not run")
+SETUP_MUTATION_ERROR = (f"setup modified tracked files, the git index, HEAD or {HARNESS_DIR_NAME}/ (setup must only "
+                        "add untracked or ignored files such as dependencies)")
+
+
 def check_run_setup(root: Path, info: dict[str, Any], steps: list[dict[str, Any]], errors: list[str]
                     ) -> Optional[dict[str, Any]]:
     """Run ``steps`` (approved, before anything else) under the manifest's ``setup_timeout`` and effective
-    ``cache_env``; a failure is an error and nothing else runs."""
+    ``cache_env``; a failure, or a setup that changed the `setup_state_snapshot` taken just before it (pre-existing
+    edits it left alone are fine), is an error and nothing else runs. An unreadable snapshot runs nothing."""
     if not steps:
         return None
     manifest = info["manifest"]
-    res = run_setup_steps(root, steps, manifest.get("setup_timeout", DEFAULT_SETUP_TIMEOUT),
-                          cache_env=effective_stack_metadata(manifest)["cache_env"])
+    is_git = is_git_repo_path(root)
+    before = setup_state_snapshot(root, is_git)
+    if before is None:
+        res: dict[str, Any] = {"ran": True, "ok": False, "status": "fail", "exit_code": None, "timed_out": False,
+                               "label": "setup_steps", "error": SETUP_SNAPSHOT_ERROR}
+    else:
+        res = run_setup_steps(root, steps, manifest.get("setup_timeout", DEFAULT_SETUP_TIMEOUT),
+                              cache_env=effective_stack_metadata(manifest)["cache_env"])
+    if res["ok"] and setup_state_snapshot(root, is_git) != before:
+        res = {**res, "ok": False, "status": "fail", "label": "setup_steps", "error": SETUP_MUTATION_ERROR}
     if not res["ok"]:
         why = res["error"] or ("timed out" if res["timed_out"] else f"exited with code {res['exit_code']}")
         errors.append(f"Setup failed ({res['label']}: {why}); Doctor, hooks and read-only probes were skipped")

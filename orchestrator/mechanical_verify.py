@@ -168,12 +168,24 @@ MAX_INLINE_WATCHED_FILES = 50
 
 
 def public_watched_files(paths: Any) -> list[str]:
-    """Every barrier-scrubbed, deduplicated non-blocking ``watched_files`` change for the receipt (backticks and
-    unprintable characters dropped so a path never breaks the Code Check stamp's code spans or lines)."""
+    """Every distinct non-blocking ``watched_files`` change for the receipt, in order: barrier-scrubbed and losslessly
+    escaped by `escape_public_path` so a path never breaks the Code Check stamp's code spans or lines, yet two
+    distinct paths never collapse into one."""
     items = paths if isinstance(paths, (list, tuple)) else []
-    clean = ("".join(ch for ch in str(scrub_public(p)) if ch.isprintable() and ch != "`")
-             for p in items if isinstance(p, str) and p)
-    return list(dict.fromkeys(c for c in clean if c))
+    raw = dict.fromkeys(p for p in items if isinstance(p, str) and p)
+    return [str(scrub_public(escape_public_path(p))) for p in raw]
+
+
+def escape_public_path(path: str) -> str:
+    r"""``path`` with a backslash doubled, a backtick as ``\x60`` and every unprintable character as its Python
+    ``repr`` escape (``\n``, ``\x00``, ``\u200b``, a lone surrogate): injective, printable and backtick-free."""
+    return "".join(ch if ch.isprintable() and ch not in "`\\" else "\\x60" if ch == "`" else repr(ch)[1:-1]
+                   for ch in path)
+
+
+def _public_display_path(path: str) -> str:
+    """A stored receipt path as-is when `public_watched_files` already made it display-safe, else escaped."""
+    return path if path.isprintable() and "`" not in path else escape_public_path(path)
 
 
 def mv_base_ref(t: dict[str, Any]) -> str:
@@ -439,7 +451,10 @@ def mv_proven_line(receipt: Mapping[str, Any]) -> str:
 def watched_files_line(receipt: Mapping[str, Any]) -> str:
     """The Code Check review bullet for non-blocking ``watched_file_changes`` (``""`` when none): at most
     `MAX_INLINE_WATCHED_FILES` inline, then an explicit count of the omitted ones (all stay on the receipt)."""
-    changed = public_watched_files(receipt.get("watched_file_changes"))
+    stored = receipt.get("watched_file_changes")
+    changed = list(dict.fromkeys(str(scrub_public(_public_display_path(p)))
+                                 for p in (stored if isinstance(stored, (list, tuple)) else [])
+                                 if isinstance(p, str) and p))
     if not changed:
         return ""
     more = len(changed) - MAX_INLINE_WATCHED_FILES

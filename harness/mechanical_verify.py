@@ -35,6 +35,7 @@ from .runtime import (
     resolve_commit,
     resolve_repo,
     run_setup_steps,
+    strict_git_probe,
 )
 from .schema import (
     DEFAULT_HOOK_TIMEOUT,
@@ -57,8 +58,6 @@ from .schema import (
 
 _SKIPPED_MECHANICAL_CHECKS: dict[str, Any] = {"status": "skipped", "ran": False, "ok": True}
 _HARNESS_FLAG_KEYS = ("harness_valid", "doctor_ok", "hooks_ok", "read_only_probes_ok", "formal_specs_in_sync")
-_STRICT_STAT_CONFIG = ("-c", "core.checkStat=default", "-c", "core.trustctime=true", "-c", "core.fsmonitor=false",
-                       *(("-c", "core.filemode=true") if os.name == "posix" else ()))
 _INDEX_LISTING = ["ls-files", "-v", "-z"]
 _SETUP_PROBES: tuple[tuple[str, ...], ...] = (
     ("diff", "--name-only", "-z", "HEAD", "--"),
@@ -507,13 +506,6 @@ def _first_output_line(res: dict[str, Any]) -> str:
     return ""
 
 
-def _git_probe(work: Path, args: list[str]) -> Optional[str]:
-    """Read-only git stdout in ``work`` with stat checks pinned strict (setup may rewrite the shared git config to
-    hide content changes behind a lax stat), or ``None`` when git fails."""
-    proc = facade()._git_ro(work, [*_STRICT_STAT_CONFIG, *args], timeout=120)
-    return proc.stdout if proc.returncode == 0 else None
-
-
 def _z_paths(out: str, *, status: bool) -> list[str]:
     entries = [e for e in out.split("\0") if e]
     return [e[3:] if status and len(e) > 3 and e[2] == " " else e for e in entries]
@@ -521,7 +513,7 @@ def _z_paths(out: str, *, status: bool) -> list[str]:
 
 def setup_index_listing(work: Path) -> Optional[str]:
     """``work``'s strict index listing (``None`` on a git failure), taken before setup for `setup_mutation_error`."""
-    return _git_probe(work, _INDEX_LISTING)
+    return strict_git_probe(work, _INDEX_LISTING)
 
 
 def setup_mutation_error(work: Path, sha: str, index_before: Optional[str],
@@ -535,14 +527,14 @@ def setup_mutation_error(work: Path, sha: str, index_before: Optional[str],
     close that if setup is ever treated as hostile rather than as a careless installer."""
     if discover_harness(work).get("unreadable"):
         return f"setup_command made the worktree or {HARNESS_DIR_NAME}/ harness files unreadable"
-    head = _git_probe(work, ["rev-parse", "--verify", "-q", "HEAD^{commit}"])
+    head = strict_git_probe(work, ["rev-parse", "--verify", "-q", "HEAD^{commit}"])
     if head is None or head.strip() != sha:
         return f"setup_command moved HEAD away from {sha[:12]}"
-    if index_before is None or _git_probe(work, _INDEX_LISTING) != index_before:
+    if index_before is None or strict_git_probe(work, _INDEX_LISTING) != index_before:
         return "setup_command changed the git index (staged, removed or flagged tracked files)"
     changed: list[str] = []
     for args in _SETUP_PROBES:
-        out = _git_probe(work, list(args))
+        out = strict_git_probe(work, list(args))
         if out is None:
             return f"could not verify that setup_command left tracked files and {HARNESS_DIR_NAME}/ unchanged"
         changed += _z_paths(out, status=args[0] == "status")

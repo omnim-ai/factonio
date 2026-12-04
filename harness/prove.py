@@ -75,6 +75,7 @@ from .schema import (
     setup_command_errors,
     validate_sensitivity_probes,
     validate_timeout,
+    schema_version_errors,
     version_key_errors,
 )
 
@@ -634,7 +635,8 @@ def red_setup_plan(root: Path, base_sha: str) -> Optional[dict[str, Any]]:
         manifest = None
     if not isinstance(manifest, dict):
         raise ValueError("prove-red refuses a base harness.json that is not a JSON object")
-    errors = setup_command_errors(manifest) + version_key_errors(manifest)
+    errors = schema_version_errors(manifest.get("schema_version")) + setup_command_errors(manifest) \
+        + version_key_errors(manifest)
     if errors:
         raise ValueError(f"prove-red refuses a base harness with invalid setup fields: {'; '.join(errors)}")
     steps = normalize_setup_steps(manifest)

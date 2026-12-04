@@ -162,6 +162,20 @@ class TestRuntimeHelpers(unittest.TestCase):
             self.assertEqual((spent["ok"], spent["timed_out"]), (False, True))
             self.assertFalse((root / "late").exists())
 
+    def test_setup_state_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(hr.setup_state_snapshot(root, False), (None,))
+            self.assertIsNone(hr.setup_state_snapshot(root, True))  # git fails outside a repository: fail closed
+            (root / "real").mkdir()
+            os.symlink(root / "real", root / ".factonio")
+            self.assertIsNone(hr.setup_state_snapshot(root, False))
+            os.unlink(root / ".factonio")
+            (root / ".factonio").mkdir()
+            before = hr.setup_state_snapshot(root, False)
+            (root / ".factonio" / "x").write_text("1")
+            self.assertNotEqual(hr.setup_state_snapshot(root, False), before)
+
     def test_changed_files_drops_untracked_regenerable_noise_only(self) -> None:
         with isolated_hermes_home() as home:
             repo = _make_repo(home)
@@ -287,6 +301,59 @@ class TestCheckAndAudit(unittest.TestCase):
             self.assertTrue(any("not approved by the owner" in e for e in res["errors"]), res["errors"])
             self.assertEqual(res["setup"]["status"], "skipped")
             self.assertFalse(marker.exists())
+
+    def test_setup_that_mutates_the_checkout_fails_closed_but_pre_existing_edits_pass(self) -> None:
+        from factonio.harness import check_harness
+        from factonio.harness.check import SETUP_MUTATION_ERROR
+
+        git_c = ["git", "-c", "user.email=s@x", "-c", "user.name=s"]
+        mutations: dict[str, Any] = {
+            "clean tracked file": "open('other.txt', 'w').write('changed\\n')",
+            "dirty tracked file": "open('flag.txt', 'w').write('good\\n')",
+            "index": [{"cwd": ".", "argv": ["git", "add", "flag.txt"]}],
+            "HEAD": [{"cwd": ".", "argv": [*git_c, "commit", "-q", "--allow-empty", "-m", "setup"]}],
+            "new harness file": "open('.factonio/extra', 'w')",
+            "edited harness file": "open('.factonio/verify.md', 'a').write('x')",
+            "pre-existing edit left alone": "open('dep', 'w')",
+        }
+        for label, code in mutations.items():
+            with self.subTest(label), isolated_hermes_home() as home:
+                marker = home / "hook-ran"
+                repo = _harnessed_repo(home)
+                _write(repo, "flag.txt", "bad\n")
+                _write(repo, "other.txt", "same\n")
+                data = _load(repo)
+                data["hooks"] = [{"name": "arch", "kind": "architecture", "optional": False,
+                                  "command": f"{PY} -c \"open({str(marker)!r}, 'w')\""}]
+                _with_setup(repo, data, code)
+                _commit_all(repo, "v3 setup")
+                approve_test_repo(repo)
+                _write(repo, "flag.txt", "dirty\n")  # the developer's own uncommitted edit
+                head = _git(repo, "rev-parse", "HEAD")
+                res = check_harness(str(repo), run_hooks=True)
+                if label == "pre-existing edit left alone":
+                    self.assertEqual((res["ok"], res["setup"]["status"]), (True, "pass"), res["errors"])
+                    self.assertTrue(marker.exists())
+                    continue
+                self.assertEqual((res["ok"], res["setup"]["status"], res["setup"]["ok"], res["hook_results"]),
+                                 (False, "fail", False, None))
+                self.assertIn(f"Setup failed (setup_steps: {SETUP_MUTATION_ERROR}); Doctor, hooks and read-only "
+                              "probes were skipped", res["errors"])
+                self.assertFalse(marker.exists())
+                self.assertEqual(_git(repo, "rev-parse", "HEAD") == head, label != "HEAD")
+
+    def test_unreadable_pre_setup_state_runs_nothing(self) -> None:
+        from factonio.harness import check_harness
+        from factonio.harness.check import SETUP_SNAPSHOT_ERROR
+
+        with isolated_hermes_home() as home:
+            repo = self._v3_repo(home, [{"cwd": ".", "argv": _py("open('dep', 'w')")}])
+            with mock.patch("factonio.harness.check.setup_state_snapshot", return_value=None):
+                res = check_harness(str(repo), run_hooks=True)
+            self.assertEqual((res["ok"], res["setup"]["status"], res["hook_results"]), (False, "fail", None))
+            self.assertIn(f"Setup failed (setup_steps: {SETUP_SNAPSHOT_ERROR}); Doctor, hooks and read-only probes "
+                          "were skipped", res["errors"])
+            self.assertFalse((repo / "dep").exists())
 
     def test_hooks_run_with_the_resolved_cache_env(self) -> None:
         from factonio.harness import check_harness
@@ -467,6 +534,27 @@ class TestProveRedSetup(unittest.TestCase):
                 self.assertRaisesRegex(ValueError, f"prove-red refuses {error}", prove_red_before_green, str(repo),
                                        base_ref=bad_base, command=FLAG_IS_NEW)
 
+    def test_unsupported_base_schema_version_never_runs_setup(self) -> None:
+        from factonio.harness import prove_red_before_green
+
+        with isolated_hermes_home() as home:
+            marker = home / "setup-ran"
+            repo = _harnessed_repo(home)
+            v2 = {k: v for k, v in _load(repo).items() if k != "schema_version"}
+            for version in (1, 4, "2", None):
+                with self.subTest(version=version):
+                    base = {**v2, "setup_command": _py(f"open({str(marker)!r}, 'w')")}
+                    _save(repo, base if version is None else {**base, "schema_version": version})
+                    _write(repo, "flag.txt", "old\n")
+                    base_sha = _commit_all(repo, f"base schema_version {version!r}")
+                    approve_test_repo(repo)
+                    _write(repo, "flag.txt", "new\n")
+                    _commit_all(repo, "feature")
+                    with self.assertRaisesRegex(ValueError, "prove-red refuses a base harness with invalid setup "
+                                                            "fields: harness.json schema_version "):
+                        prove_red_before_green(str(repo), base_ref=base_sha, command=FLAG_IS_NEW)
+                    self.assertFalse(marker.exists())
+
     def test_the_base_commits_own_failing_setup_fails_closed(self) -> None:
         from factonio.harness import prove_red_before_green
 
@@ -539,15 +627,33 @@ class TestMechanicalVerifyWatchedFiles(unittest.TestCase):
                  "base_branch": "main", "local": True, "unit": None}
             receipt = mv_receipt(t, {"status": "skipped", "ok": True, "reasons": []},
                                  {**res, "watched_file_changes": ["Makefile", "a`b\nc", "Makefile", 3]})
-            self.assertEqual(receipt["watched_file_changes"], ["Makefile", "abc"])
+            self.assertEqual(receipt["watched_file_changes"], ["Makefile", "a\\x60b\\nc"])
             gate = {"status": "pass", "decision_id": "d_1", "receipt": receipt}
             diff, blackbox = mechanical_verify_sections(gate)
             line = ("- Watched files changed vs the base (non-blocking; review them for indirect gate loosening): "
-                    "`Makefile`, `abc`\n")
+                    "`Makefile`, `a\\x60b\\nc`\n")
             self.assertIn(line, diff)
             self.assertNotIn("Watched files", blackbox)
             receipt["watched_file_changes"] = []
             self.assertNotIn("Watched files", mechanical_verify_sections(gate)[0])
+
+    def test_distinct_watched_paths_stay_distinct_printable_and_backtick_free(self) -> None:
+        from factonio.orchestrator.mechanical_verify import mv_receipt, public_watched_files, watched_files_line
+
+        paths = ["ab", "a`b", "a\nb", "`", "a\\nb", "\u200b", "\ud800", "\\"]
+        expected = ["ab", "a\\x60b", "a\\nb", "\\x60", "a\\\\nb", "\\u200b", "\\ud800", "\\\\"]
+        self.assertEqual(public_watched_files([*paths, "ab", "", 3, None]), expected)
+        t = {"target_mode": "local", "full_repo": "acme/svc", "head_sha": SHA, "pr": None, "branch": "feat",
+             "base_branch": "main", "local": True, "unit": None}
+        receipt = mv_receipt(t, {"status": "skipped", "ok": True, "reasons": []}, {"watched_file_changes": paths[:5]})
+        stored = receipt["watched_file_changes"]
+        self.assertEqual(stored, expected[:5])
+        self.assertEqual(len(set(stored)), 5)
+        self.assertTrue(all(p and p.isprintable() and "`" not in p for p in stored), stored)
+        self.assertIn(", ".join(f"`{p}`" for p in stored) + "\n", watched_files_line(receipt))
+        self.assertTrue(watched_files_line({"watched_file_changes": ["a`b\n", "ok", "ok", 3]})
+                        .endswith("`a\\x60b\\n`, `ok`\n"))
+        self.assertEqual(watched_files_line({"watched_file_changes": "ab"}), "")
 
     def test_receipt_keeps_every_watched_file_and_the_bullet_names_the_omitted_count(self) -> None:
         from factonio.orchestrator.mechanical_verify import mv_receipt, watched_files_line

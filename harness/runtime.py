@@ -327,6 +327,44 @@ def snapshot_tree(top: Path, *, strict: bool = True) -> TreeSnapshot:
     return snap
 
 
+STRICT_STAT_CONFIG = ("-c", "core.checkStat=default", "-c", "core.trustctime=true", "-c", "core.fsmonitor=false",
+                      *(("-c", "core.filemode=true") if os.name == "posix" else ()))
+
+
+def strict_git_probe(work: Path, args: list[str]) -> Optional[str]:
+    """Read-only git stdout in ``work`` with stat checks pinned strict (setup may rewrite the shared git config to
+    hide content changes behind a lax stat), or ``None`` when git fails."""
+    proc = facade()._git_ro(work, [*STRICT_STAT_CONFIG, *args], timeout=120)
+    return proc.stdout if proc.returncode == 0 else None
+
+
+_LIVE_STATE_PROBES: tuple[tuple[str, ...], ...] = (
+    ("rev-parse", "--verify", "-q", "HEAD^{commit}"),
+    ("ls-files", "-s", "-v", "-z"),
+    ("diff", "--name-only", "-z", "HEAD", "--"),
+)
+
+
+def setup_state_snapshot(root: Path, is_git: bool) -> Optional[tuple[Any, ...]]:
+    """What setup must leave untouched in a live checkout that may already carry the developer's own edits: the exact
+    ``.factonio/`` tree (untracked files included) and, in a git repository, ``HEAD``, the strict index listing (blob
+    ids, modes and flags) and the exact bytes and mode of every tracked file that differs from ``HEAD``. Compared
+    before vs after setup, so a pre-existing edit setup left alone passes; ``None`` (fail closed) when git or the
+    filesystem cannot be read."""
+    try:
+        harness = snapshot_tree(root / HARNESS_DIR_NAME)
+        if not is_git:
+            return (harness,)
+        head, index, tracked = (strict_git_probe(root, list(args)) for args in _LIVE_STATE_PROBES)
+        if head is None or index is None or tracked is None:
+            return None
+        dirty = {rel: lstat_entry(root / rel, False) if os.path.lexists(root / rel) else ("missing",)
+                 for rel in tracked.split("\0") if rel}
+    except OSError:
+        return None
+    return harness, head, index, dirty
+
+
 def remove_path(path: Path) -> None:
     if path.is_dir() and not path.is_symlink():
         facade().shutil.rmtree(path)
