@@ -206,6 +206,9 @@ describe('live Merge Gate card', () => {
   const cells = (unit: HostNode) => findAll(get(unit, hasCls('fc-vf-gate')), byCls('fc-vf-ck')).map(h => [h.node.props['data-check'], h.node.props['data-state'], normText(h.node)])
   const footer = (unit: HostNode) => get(get(unit, n => spineKind(n) === 'fc-sb-detail' && n.props['data-stage'] === 'gate'), byCls('fc-sb-detail-f'))
   const refreshBtn = (unit: HostNode) => find(unit, n => n.props['data-action'] === 'refresh-gate')
+  // The visible Refresh label (both labels share one grid cell; the inactive one is aria-hidden and invisible).
+  const shownLabel = (btn: HostNode) => findAll(get(btn, byCls('fc-sb-refresh-l')), n => n.type === 'span' && !n.props['className'] && n.props['aria-hidden'] !== 'true').map(h => normText(h.node))
+  const badgeOf = (unit: HostNode) => [normText(get(unit, byCls('fc-sb-badge'))), get(unit, byCls('fc-sb-badge')).props['data-tone'], unit.props['data-state']]
   const flush = async () => {
     for (let i = 0; i < 5; i++) await Promise.resolve()
   }
@@ -229,7 +232,7 @@ describe('live Merge Gate card', () => {
     expect(findAll(u, n => n.type === 'a').map(h => [normText(h.node), h.node.props['title']])).toEqual([['#91', 'Open #91']])
     expect(normText(get(f, byCls('fc-sb-detail-sha')))).toBe('Head aaaaaaa')
     expect(normText(get(f, byCls('fc-sb-detail-fresh')))).toMatch(/^Checked /)
-    expect(normText(must(refreshBtn(f)).node)).toBe('Refresh')
+    expect(shownLabel(must(refreshBtn(f)).node)).toEqual(['Refresh'])
     expect(strings(u).join(' ')).not.toMatch(/\.hermes|\/home\//)
   })
 
@@ -274,13 +277,14 @@ describe('live Merge Gate card', () => {
     expect(strings(local).filter(x => /\bCI\b/.test(x))).toEqual([])
   })
 
-  test('Refresh is single-flight, disables to Refreshing… and applies the fresh snapshot', async () => {
+  test('Refresh is single-flight, disables to Refreshing… without moving the footer, and applies the fresh snapshot', async () => {
     let resolve: (v: unknown) => void = () => undefined
     const { m, tree } = mount(path => (path.endsWith('/refresh-gate') ? new Promise(r => { resolve = r }) : { cards: [] }))
     fire(refreshBtn(unitByKey(tree, 'pr:acme/api#91')))
     const busy = unitByKey(m.render(), 'pr:acme/api#91')
     const btn = must(refreshBtn(busy)).node
-    expect([btn.props['disabled'], normText(btn), normText(get(footer(busy), byCls('fc-sb-detail-fresh')))]).toEqual([true, 'Refreshing…', 'Checking…'])
+    expect([btn.props['disabled'], btn.props['aria-busy'], shownLabel(btn), normText(get(footer(busy), byCls('fc-sb-detail-fresh')))]).toEqual([true, 'true', ['Refreshing…'], expect.stringMatching(/^Checked /)])
+    expect(findAll(get(btn, byCls('fc-sb-refresh-l')), n => n.type === 'span' && !n.props['className']).map(h => [normText(h.node), h.node.props['aria-hidden'] ?? null])).toEqual([['Refresh', 'true'], ['Refreshing…', null]])
     fire(refreshBtn(busy))
     const posts = m.posts().filter(r => r.path.endsWith('/refresh-gate'))
     expect(posts.map(r => [r.path, r.opts?.body])).toEqual([['/changes/acme-api/91/refresh-gate', { expected_head_sha: HEAD }]])
@@ -289,7 +293,43 @@ describe('live Merge Gate card', () => {
     const after = unitByKey(m.render(), 'pr:acme/api#91')
     expect(cells(after)[0]).toEqual(['ci', 'pass', 'CI Passed 2/2 1m 1s : passed'])
     expect(normText(get(get(after, hasCls('fc-vf-gate')), byCls('fc-vf-ck-pill')))).toBe('Ready')
-    expect([must(refreshBtn(after)).node.props['disabled'], normText(must(refreshBtn(after)).node)]).toEqual([false, 'Refresh'])
+    expect([must(refreshBtn(after)).node.props['disabled'], shownLabel(must(refreshBtn(after)).node)]).toEqual([false, ['Refresh']])
+  })
+
+  test('a GitLab MR header and its accessible label read the adapter ref !N, like the gate footer', () => {
+    const u = unitByKey(mount().tree, 'pr:acme/api#92')
+    const head = get(u, byAttr('data-action', 'toggle-unit'))
+    expect([normText(get(head, hasCls('fc-sb-unit-ref'))), head.props['aria-label']]).toEqual(['!92', 'MR !92, 92, CI unavailable'])
+    const gh = get(unitByKey(mount().tree, 'pr:acme/api#91'), byAttr('data-action', 'toggle-unit'))
+    expect([normText(get(gh, hasCls('fc-sb-unit-ref'))), gh.props['aria-label']]).toEqual(['#91', 'PR #91, 91, CI failed'])
+  })
+
+  test('a manual Refresh re-derives the Unit header with its gate: green to unreachable, to failed CI and back', async () => {
+    const green = snap(91, { checked_at: CHECKED })
+    const replies: (() => unknown)[] = [
+      () => { throw Object.assign(new Error('HTTP 502'), { status: 502, body: { detail: { ok: false, snapshot: snap(91, { ok: false, error_kind: 'unreachable', head_sha: null, checked_at: '2027-03-01T00:20:00Z', ci: { checks: [] } }) } } }) },
+      () => ({ ok: true, snapshot: snap(91, { checked_at: '2027-03-01T00:30:00Z', ci: checksOf(['lint', 'pass'], ['unit', 'fail']) }) }),
+      () => ({ ok: true, snapshot: snap(91, { checked_at: '2027-03-01T00:40:00Z', ci: checksOf(['lint', 'pass'], ['unit', 'pass']) }) }),
+    ]
+    const { m, tree } = mount(path => (path.endsWith('/refresh-gate') ? must(replies.shift())() : { cards: [] }), [green])
+    const key = 'pr:acme/api#91'
+    let u = unitByKey(selectStage(m, tree, key, 'gate'), key)
+    expect(badgeOf(u)).toEqual(['Passed', 'ok', 'done'])
+    const step = async () => {
+      fire(refreshBtn(u))
+      await flush()
+      u = unitByKey(m.render(), key)
+      return [...badgeOf(u), normText(get(get(u, hasCls('fc-vf-gate')), byCls('fc-vf-ck-pill')))]
+    }
+    expect(await step()).toEqual(['CI unavailable', 'warn', 'attention', 'Waiting'])
+    expect(get(u, byAttr('data-action', 'toggle-unit')).props['aria-label']).toBe('PR #91, 91, CI unavailable')
+    expect(await step()).toEqual(['Blocked', 'bad', 'attention', 'Blocked'])
+    fire(find(u, byAttr('data-action', 'toggle-unit')))
+    const folded = unitByKey(m.render(), key)
+    expect(findAll(folded, byCls('fc-sb-attn-sub')).map(h => [h.node.props['data-tone'], normText(h.node)])).toEqual([['bad', 'Merge Gate · CI failed: unit']])
+    fire(find(folded, byAttr('data-action', 'toggle-unit')))
+    u = unitByKey(m.render(), key)
+    expect(await step()).toEqual(['Passed', 'ok', 'done', 'Ready'])
   })
 
   test('an out-of-order (older) Refresh response is discarded', async () => {

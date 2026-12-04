@@ -2,7 +2,7 @@ import type { Card, CardArenaTagView, CardCallout, FramingSteps, LooseCard, Loos
 import { ANSI_RE, FULL_SHA_RE, REPO_PATH, arrayOr, barrierStr, canonicalField, cardText, fieldOf, isPlainRecord, needsInput, recordOr, stripTag } from './barrier'
 import { latestCard, posInt } from './cards'
 import { workstreamMechanicalVerifications } from './checkTimers'
-import { isLegacyGateMeta, resolveUnitMergeGate } from './ci'
+import { isLegacyGateMeta, resolveUnitMergeGate, unitChangeRef } from './ci'
 import { resolveUnitMechanicalVerification } from './checks'
 import { ARCHIVE_DETAIL_MAX, PHASE_LABEL, PHASE_RANK, QUEUED, STATUS_FILTERS, WORKSTREAM_SLUG_RE, WS_RANK } from './constants'
 import { cardChangeUrl, changeUrlRepo } from './forge'
@@ -616,9 +616,16 @@ function gateStatus(status: UnitStatusView, gate: UnitMergeGate | null): UnitSta
 // The Unit's live Merge Gate (open remote Change only) and the badge it may hold back from green.
 function withMergeGate(unit: UnitCore, flow: UnitFlow, wsMeta: unknown): Unit {
   const mergeGate = resolveUnitMergeGate({ ...unit, flow }, recordOr(wsMeta).change_gates, isLegacyGateMeta(wsMeta))
-  const status = gateStatus(unit, mergeGate)
-  const held = status.state !== unit.state
-  return { ...unit, state: status.state, tone: status.tone, badge: status.badge, word: status.word, isComplete: unit.isComplete && !held, flow, mergeGate }
+  const preGate = { state: unit.state, tone: unit.tone, badge: unit.badge, word: unit.word, isComplete: unit.isComplete }
+  return withUnitGate({ ...unit, flow, preGate }, mergeGate)
+}
+
+/** The Unit under `gate` (e.g. a manual Refresh): badge, tone, word and completion re-derive from its pre-gate status. */
+export function withUnitGate(unit: Unit, gate: UnitMergeGate | null): Unit {
+  const core = unit.preGate ?? unit
+  const status = gateStatus(core, gate)
+  const held = status.state !== core.state
+  return { ...unit, state: status.state, tone: status.tone, badge: status.badge, word: status.word, isComplete: core.isComplete && !held, mergeGate: gate }
 }
 
 function buildUnit(key: string, cards: Card[], wsCards: LooseCards, o: UnitBuildOpts): Unit {
@@ -969,7 +976,8 @@ const FLOW_NODE_KEYS = ['impl', 'diff', 'bb'] as const
 export const flowHasRunningNode = (flow: UnitFlow | null | undefined) => !!flow && FLOW_NODE_KEYS.some(k => flow[k] === 'running')
 
 export function unitAria(unit: Unit) {
-  const ref = unit.kind === 'pr' ? `PR #${unit.number}` : unit.kind === 'local' ? `Local branch ${unit.branch}` : unit.kind === 'card' ? 'Pre-PR unit' : 'Unlinked verification'
+  const change = unitChangeRef(unit)
+  const ref = unit.kind === 'pr' ? `${change.startsWith('!') ? 'MR' : 'PR'} ${change}` : unit.kind === 'local' ? `Local branch ${unit.branch}` : unit.kind === 'card' ? 'Pre-PR unit' : 'Unlinked verification'
   const loop = unit.fixRounds ? `, Retry ${unit.fixRounds}${unit.maxFixRounds ? ` of ${unit.maxFixRounds}` : ''}` : ''
   return `${ref}, ${unit.title || 'untitled'}, ${unit.word}${loop}`
 }

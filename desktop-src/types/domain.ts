@@ -1031,6 +1031,8 @@ export interface Unit extends UnitCore {
   flow: UnitFlow
   /** The live Merge Gate of an open remote Change (PR / MR); null / absent for local, pre-Change and merged units. */
   mergeGate?: UnitMergeGate | null
+  /** The status before any Merge Gate hold, so a refreshed gate re-derives the badge (`withUnitGate`). */
+  preGate?: UnitStatusView & { isComplete: boolean }
 }
 
 /** One Merge Gate condition (`CI` / `Reviews` / `Branch`) as a card cell and a breakdown row. */

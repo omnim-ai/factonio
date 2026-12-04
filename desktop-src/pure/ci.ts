@@ -193,12 +193,24 @@ export interface RefreshPin {
   checkedAt: string | null
 }
 
-/** Apply a Refresh response only when it is the newest request and the Unit's head and Build are unchanged. */
+/**
+ * Apply a Refresh response only when it is the newest request, the Unit's head and Build are unchanged, and the
+ * snapshot belongs to them: a success must be for the pinned full head and no older than the Build; an error
+ * snapshot may omit its head but never names another one.
+ */
 export function shouldApplyRefreshResponse(sent: RefreshPin, now: RefreshPin, snap: unknown): boolean {
   if (sent.epoch !== now.epoch || sent.head !== now.head || sent.buildAt !== now.buildAt || !isPlainRecord(snap)) return false
+  if (!snapshotFitsPin(snap as ChangeGateSnapshot, now)) return false
   const at = trailMs(snap.checked_at)
   const shown = trailMs(now.checkedAt)
   return at !== null && (shown === null || at >= shown)
+}
+
+function snapshotFitsPin(snap: ChangeGateSnapshot, pin: RefreshPin): boolean {
+  if (snap.ok === true) return !isSnapshotOutdated(snap, pin.head, pin.buildAt)
+  if (snap.head_sha === null || snap.head_sha === undefined) return true
+  const head = fullSha(snap.head_sha)
+  return head !== null && (pin.head === null || head === pin.head)
 }
 
 /** `POST /changes/{slug}/{change_id}/refresh-gate`. */
@@ -257,8 +269,12 @@ function unitForge(cards: readonly Card[]): string | null {
   return null
 }
 
-const changeRefOf = (forge: string | null, n: number, ref: unknown) =>
+const changeRefOf = (forge: string | null, n: number | null, ref: unknown) =>
   (typeof ref === 'string' && /^[#!][1-9]\d*$/.test(ref) && ref.slice(1) === String(n) ? ref : `${forge === 'gitlab' ? '!' : '#'}${n}`)
+
+/** A Change's reference: the live gate's adapter ref, else `!N` for a GitLab Change and `#N` otherwise. */
+export const unitChangeRef = (u: { number: number | null; cards: readonly Card[]; mergeGate?: UnitMergeGate | null }): string =>
+  u.mergeGate?.changeRef ?? changeRefOf(unitForge(u.cards), u.number, null)
 
 interface GateCells {
   ci: GateCell

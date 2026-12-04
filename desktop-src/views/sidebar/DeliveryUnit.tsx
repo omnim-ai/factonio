@@ -3,7 +3,7 @@ import { GitIcon, Icon } from '../../components/Icons'
 import { arrayOr, domToken, needsInput } from '../../pure/barrier'
 import { cardPrimaryTimer } from '../../pure/cardTimers'
 import type { CardTimerTarget } from '../../pure/cardTimers'
-import { isGateUrgent, isLegacyGateMeta, refreshFailure, refreshGatePath, resolveUnitMergeGate, shouldApplyRefreshResponse } from '../../pure/ci'
+import { isGateUrgent, isLegacyGateMeta, refreshFailure, refreshGatePath, resolveUnitMergeGate, shouldApplyRefreshResponse, unitChangeRef } from '../../pure/ci'
 import type { RefreshPin } from '../../pure/ci'
 import { canonicalRepoKey, localChecksView } from '../../pure/checks'
 import { restErrorParts } from '../../pure/repos'
@@ -12,7 +12,7 @@ import { cardsOfStage, defaultUnitStage, flowUrgentPhases, isUnitStage, unitGitK
 import type { UnitStage } from '../../pure/sidebar'
 import { collapsedUnitAttentionSubtitle, unitDisplayTitle, unitGateSummary, unitPanelAttentionSummaries } from '../../pure/summaries'
 import type { AttentionSubtitle } from '../../pure/summaries'
-import { isAttention, unitAria } from '../../pure/workstreams'
+import { isAttention, unitAria, withUnitGate } from '../../pure/workstreams'
 import type { partitionWorkstreamUnits } from '../../pure/workstreams'
 import type { Card, RefreshGateResponse, UnitMergeGate } from '../../types/domain'
 import { AttentionSubtitleLine } from './InitiativeHeader'
@@ -29,7 +29,7 @@ type UnitArena = ReturnType<typeof computeWorkstreamArenas>[number]
 export type { UnitUi } from './UnitDetail'
 
 export function unitRefText(unit: UnitModel) {
-  if (unit.kind === 'pr') return `#${unit.number}`
+  if (unit.kind === 'pr') return unitChangeRef(unit)
   if (unit.kind === 'local') return unit.branch || 'local branch'
   return unit.kind === 'card' ? 'pre-PR' : 'unlinked'
 }
@@ -191,12 +191,14 @@ function unitSubtitle(p: DeliveryUnitProps): AttentionSubtitle | null {
   })
 }
 
-export function DeliveryUnit(p: DeliveryUnitProps) {
+export function DeliveryUnit(props: DeliveryUnitProps) {
+  const live = useGateRefresh(props.ui, props.unit)
+  // One effective Unit: a manual Refresh re-derives the header badge, subtitle and completion with the pipeline.
+  const p = live.gate === (props.unit.mergeGate ?? null) ? props : { ...props, unit: withUnitGate(props.unit, live.gate) }
   const { unit, open } = p
   const bodyId = `fc-sb-unit-${domToken(p.wsKey)}-${domToken(unit.key)}`
   const sub = unitSubtitle(p)
   const subId = sub ? `${bodyId}-attn` : null
-  const live = useGateRefresh(p.ui, unit)
   return <div className="fc-sb-unit" data-unit={unit.key} data-kind={unit.kind} data-state={unit.state} data-open={String(open)}>
     {unitHead(unit, open, bodyId, p.onToggle, unitDisplayTitle(unit, p.ui.meta?.unit_names), subId)}
     {sub && subId ? <AttentionSubtitleLine key="attn" id={subId} sub={sub} onToggle={p.onToggle} /> : null}

@@ -1,13 +1,13 @@
 import { describe, expect, test } from 'bun:test'
 import fc from 'fast-check'
-import type { Card, ChangeGateSnapshot, GateCell, GateCheckRow, UnitChecks, UnitMergeGate } from '../types/domain'
+import type { Card, ChangeGateSnapshot, GateCell, GateCheckRow, Unit, UnitChecks, UnitMergeGate } from '../types/domain'
 import {
   WITHHELD_CHECK, deriveBranchCell, deriveCiCell, deriveGatePill, derivePreVerifyHold, deriveReviewsCell, formatFreshness, fullSha, gateAttentionFallback,
   isGateUrgent, isLegacyGateMeta, isSnapshotOutdated, latestBuildAt, pickSnapshot, refreshFailure, refreshGatePath, resolveUnitMergeGate, sanitizeCheckName,
-  shouldApplyRefreshResponse, sortGateChecks, unitHeadSha
+  shouldApplyRefreshResponse, sortGateChecks, unitChangeRef, unitHeadSha
 } from './ci'
 import type { GateUnitInput } from './ci'
-import { partitionWorkstreamUnits } from './workstreams'
+import { partitionWorkstreamUnits, unitAria, withUnitGate } from './workstreams'
 
 // Deterministic: every property runs with a fixed seed.
 const FC = { seed: 2204, numRuns: 150 } as const
@@ -264,6 +264,32 @@ describe('manual Refresh', () => {
     expect(shouldApplyRefreshResponse(pin, pin, snap({ checked_at: 'x' }))).toBe(false)
     for (const bad of [null, [], 'snap']) expect(shouldApplyRefreshResponse(pin, pin, bad)).toBe(false)
   })
+  test('a snapshot for another head or an earlier Build is discarded; an error snapshot may omit its head', () => {
+    const later = '2027-01-01T00:20:00Z'
+    expect(shouldApplyRefreshResponse(pin, pin, snap({ head_sha: OLD, checked_at: later }))).toBe(false)
+    expect(shouldApplyRefreshResponse(pin, pin, snap({ head_sha: HEAD.toUpperCase() }))).toBe(true)
+    for (const head of [null, undefined, 'a'.repeat(7)]) expect(shouldApplyRefreshResponse(pin, pin, snap({ head_sha: head }))).toBe(false)
+    const built = { ...pin, buildAt: T_MS / 1000 + 60 }
+    expect(shouldApplyRefreshResponse(built, built, snap())).toBe(false)
+    expect(shouldApplyRefreshResponse(built, built, snap({ checked_at: later }))).toBe(true)
+    const err = (o: Rec) => snap({ ok: false, checked_at: later, ...o })
+    for (const head of [null, undefined, HEAD, HEAD.toUpperCase()]) expect(shouldApplyRefreshResponse(pin, pin, err({ head_sha: head }))).toBe(true)
+    for (const head of [OLD, 'a'.repeat(7), 7, '']) expect(shouldApplyRefreshResponse(pin, pin, err({ head_sha: head }))).toBe(false)
+    expect(shouldApplyRefreshResponse(pin, pin, err({ ok: undefined, head_sha: OLD }))).toBe(false)
+    const unpinned = { ...pin, head: null }
+    expect(shouldApplyRefreshResponse(unpinned, unpinned, err({ head_sha: OLD }))).toBe(true)
+    expect(shouldApplyRefreshResponse(unpinned, unpinned, snap({ head_sha: OLD }))).toBe(true)
+  })
+  test('a discarded newer response for another head leaves current-head Passed / Ready intact', () => {
+    const u = unit({ checks: checks() })
+    const current = snap()
+    const shown = must(resolveUnitMergeGate(u, [current]))
+    const now = { epoch: 1, head: shown.head, buildAt: shown.buildAt, checkedAt: shown.checkedAt }
+    const newer = snap({ head_sha: OLD, checked_at: '2027-01-01T00:30:00Z' })
+    const applied = shouldApplyRefreshResponse(now, now, newer)
+    const gate = must(resolveUnitMergeGate(u, applied ? [newer, current] : [current]))
+    expect([applied, gate.ci.state, gate.ci.value, gate.pill, gate.checks.length]).toEqual([false, 'pass', 'Passed 2/2', 'Ready', 2])
+  })
   test('the route path and fail-closed failure mapping', () => {
     expect(refreshGatePath('acme/api x', 7)).toBe('/changes/acme%2Fapi%20x/7/refresh-gate')
     expect(refreshFailure(404, null)).toEqual({ error: 'unavailable', snapshot: null })
@@ -393,5 +419,37 @@ describe('buildUnit wiring', () => {
     expect(statusOf(at({ ci: ci('fail') }), [built, vd({ status: 'running', verdict: null }), vb])).toEqual(['running', 'info', 'Verifying', 'verifying', false])
     const merged = unitOf([built, vd(), vb], { merged_prs: [7], ...at({ ci: ci('fail') }) })
     expect([merged.state, merged.badge, merged.mergeGate]).toEqual(['merged', 'Merged', null])
+  })
+  test('a refreshed gate re-derives the badge from the pre-gate status, including recovery to green', () => {
+    const green = unitOf([built, vd(), vb], at({ ci: ci('pass') }))
+    const regate = (o: Rec) => withUnitGate(green, resolveUnitMergeGate(green, at(o).change_gates))
+    const view = (u: Unit) => [u.state, u.tone, u.badge, u.word, u.isComplete, u.mergeGate?.pill]
+    const down = regate({ ok: false, checked_at: '2027-01-01T00:05:00Z' })
+    expect(view(down)).toEqual(['attention', 'warn', 'CI unavailable', 'CI unavailable', false, 'Waiting'])
+    const failed = withUnitGate(down, resolveUnitMergeGate(green, at({ ci: ci('fail') }).change_gates))
+    expect(view(failed)).toEqual(['attention', 'bad', 'Blocked', 'CI failed', false, 'Blocked'])
+    expect(view(withUnitGate(failed, green.mergeGate ?? null))).toEqual(['done', 'ok', 'Passed', 'passed', true, 'Ready'])
+    expect(view(withUnitGate(failed, null))).toEqual(['done', 'ok', 'Passed', 'passed', true, undefined])
+    const { preGate: _p, ...legacy } = green
+    expect(view(withUnitGate(legacy, failed.mergeGate ?? null))).toEqual(['attention', 'bad', 'Blocked', 'CI failed', false, 'Blocked'])
+    const busy = unitOf([built, vd({ status: 'running', verdict: null }), vb], at({ ci: ci('pass') }))
+    expect(withUnitGate(busy, failed.mergeGate ?? null).badge).toBe('Verifying')
+  })
+})
+
+describe('unitChangeRef', () => {
+  const glCard = card({ change: { forge: 'gitlab', change_id: 42, url: 'https://gitlab.com/acme/api/-/merge_requests/42' } })
+  test('the adapter ref of the live gate, else the Change forge sigil', () => {
+    expect(unitChangeRef({ number: 42, cards: [glCard] })).toBe('!42')
+    expect(unitChangeRef({ number: 42, cards: [card()] })).toBe('#42')
+    expect(unitChangeRef({ number: 42, cards: [] })).toBe('#42')
+    expect(unitChangeRef({ number: 42, cards: [card()], mergeGate: ({ changeRef: '!42' } as unknown as UnitMergeGate) })).toBe('!42')
+    expect(unitChangeRef({ number: 42, cards: [glCard], mergeGate: null })).toBe('!42')
+    const g = resolveUnitMergeGate(unit({ number: 42, cards: [glCard] }), [])
+    expect(g?.changeRef).toBe('!42')
+  })
+  test('the Unit aria label names an MR !N or a PR #N', () => {
+    const aria = (o: Partial<Unit>) => unitAria({ kind: 'pr', number: 42, title: 'T', word: 'passed', fixRounds: 0, cards: [card()], ...o } as Unit)
+    expect([aria({}), aria({ cards: [glCard] }), aria({ mergeGate: { changeRef: '!42' } as UnitMergeGate })]).toEqual(['PR #42, T, passed', 'MR !42, T, passed', 'MR !42, T, passed'])
   })
 })

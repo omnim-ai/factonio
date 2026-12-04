@@ -1751,6 +1751,9 @@ button.fc-sb-lg-row:hover { background: var(--ui-row-hover-background); }
 .fc-sb-detail-fresh { flex: none; font-size: 10.5px; color: var(--ui-text-tertiary); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .fc-sb-detail-fresh[data-tone="warn"] { color: var(--fc-sb-warn-text); font-weight: 600; }
 .fc-sb-btn.fc-sb-refresh { height: 22px; min-width: 88px; justify-content: center; padding: 0 7px; font-size: 11px; color: var(--ui-text-secondary); }
+.fc-sb-refresh-l { display: inline-grid; }
+.fc-sb-refresh-l > span { grid-area: 1 / 1; text-align: center; }
+.fc-sb-refresh-l > [aria-hidden="true"] { visibility: hidden; }
 .fc-sb-btn.fc-sb-refresh:hover:not(:disabled) { color: var(--ui-text-primary); }
 .fc-sb-btn.fc-sb-refresh:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 1px; }
 .fc-sb .fc-sb-btn.fc-sb-refresh:disabled { opacity: 1; cursor: default; background: transparent; color: var(--ui-text-tertiary); border-style: dashed; }
@@ -7047,9 +7050,19 @@ function gateAttentionFallback(g) {
 function shouldApplyRefreshResponse(sent, now, snap) {
   if (sent.epoch !== now.epoch || sent.head !== now.head || sent.buildAt !== now.buildAt || !isPlainRecord(snap))
     return false;
+  if (!snapshotFitsPin(snap, now))
+    return false;
   const at = trailMs(snap.checked_at);
   const shown = trailMs(now.checkedAt);
   return at !== null && (shown === null || at >= shown);
+}
+function snapshotFitsPin(snap, pin) {
+  if (snap.ok === true)
+    return !isSnapshotOutdated(snap, pin.head, pin.buildAt);
+  if (snap.head_sha === null || snap.head_sha === undefined)
+    return true;
+  const head = fullSha(snap.head_sha);
+  return head !== null && (pin.head === null || head === pin.head);
 }
 var refreshGatePath = (slug, changeId) => `/changes/${encodeURIComponent(slug)}/${changeId}/refresh-gate`;
 function jsonOr(v) {
@@ -7090,6 +7103,7 @@ function unitForge(cards) {
   return null;
 }
 var changeRefOf = (forge, n, ref) => typeof ref === "string" && /^[#!][1-9]\d*$/.test(ref) && ref.slice(1) === String(n) ? ref : `${forge === "gitlab" ? "!" : "#"}${n}`;
+var unitChangeRef = (u) => u.mergeGate?.changeRef ?? changeRefOf(unitForge(u.cards), u.number, null);
 var NOT_CHECKED = { reviews: cell("reviews", "unchecked", "Not checked"), branch: cell("branch", "unchecked", "Not checked") };
 var RECEIPT_CI = { pass: ["pass", "Passed"], fail: ["fail", "Failed"] };
 function receiptCells(checks, head) {
@@ -7744,9 +7758,14 @@ function gateStatus(status, gate) {
 }
 function withMergeGate(unit, flow, wsMeta) {
   const mergeGate = resolveUnitMergeGate({ ...unit, flow }, recordOr(wsMeta).change_gates, isLegacyGateMeta(wsMeta));
-  const status = gateStatus(unit, mergeGate);
-  const held = status.state !== unit.state;
-  return { ...unit, state: status.state, tone: status.tone, badge: status.badge, word: status.word, isComplete: unit.isComplete && !held, flow, mergeGate };
+  const preGate = { state: unit.state, tone: unit.tone, badge: unit.badge, word: unit.word, isComplete: unit.isComplete };
+  return withUnitGate({ ...unit, flow, preGate }, mergeGate);
+}
+function withUnitGate(unit, gate) {
+  const core = unit.preGate ?? unit;
+  const status = gateStatus(core, gate);
+  const held = status.state !== core.state;
+  return { ...unit, state: status.state, tone: status.tone, badge: status.badge, word: status.word, isComplete: core.isComplete && !held, mergeGate: gate };
 }
 function buildUnit(key, cards, wsCards, o) {
   const kind = unitKindOf(key);
@@ -8054,7 +8073,8 @@ function cardAttn(c, attn, rej) {
   return "warn";
 }
 function unitAria(unit) {
-  const ref = unit.kind === "pr" ? `PR #${unit.number}` : unit.kind === "local" ? `Local branch ${unit.branch}` : unit.kind === "card" ? "Pre-PR unit" : "Unlinked verification";
+  const change = unitChangeRef(unit);
+  const ref = unit.kind === "pr" ? `${change.startsWith("!") ? "MR" : "PR"} ${change}` : unit.kind === "local" ? `Local branch ${unit.branch}` : unit.kind === "card" ? "Pre-PR unit" : "Unlinked verification";
   const loop = unit.fixRounds ? `, Retry ${unit.fixRounds}${unit.maxFixRounds ? ` of ${unit.maxFixRounds}` : ""}` : "";
   return `${ref}, ${unit.title || "untitled"}, ${unit.word}${loop}`;
 }
@@ -14598,10 +14618,25 @@ var VIEWS = {
   history: historyView
 };
 var footSha = (stage, args) => stage === "checks" ? args.unit.checks?.headSha ?? null : null;
+function refreshLabel(busy) {
+  return /* @__PURE__ */ jsxs37("span", {
+    className: "fc-sb-refresh-l",
+    children: [
+      /* @__PURE__ */ jsx40("span", {
+        "aria-hidden": busy ? "true" : undefined,
+        children: "Refresh"
+      }, "r"),
+      /* @__PURE__ */ jsx40("span", {
+        "aria-hidden": busy ? undefined : "true",
+        children: "Refreshing…"
+      }, "b")
+    ]
+  }, "l");
+}
 function gateFoot(a, g) {
   const r = a.refresh;
   const busy = !!r?.busy;
-  const fresh = busy ? { text: "Checking…", tone: null } : formatFreshness(g, a.ui.nowMs, r?.error === "failed");
+  const fresh = formatFreshness(g, a.ui.nowMs, r?.error === "failed");
   return /* @__PURE__ */ jsxs37("div", {
     className: "fc-sb-detail-f",
     children: [
@@ -14639,6 +14674,7 @@ function gateFoot(a, g) {
         className: "fc-sb-btn fc-sb-refresh",
         "data-action": "refresh-gate",
         disabled: busy || r.error === "unavailable",
+        "aria-busy": busy ? "true" : undefined,
         "aria-label": "Refresh the Merge Gate from the forge",
         onClick: (e) => stop(e, r.onRefresh),
         children: [
@@ -14646,7 +14682,7 @@ function gateFoot(a, g) {
             name: "retry",
             size: 11
           }, "i"),
-          busy ? "Refreshing…" : "Refresh"
+          refreshLabel(busy)
         ]
       }, "rf") : null
     ]
@@ -15081,7 +15117,7 @@ function UnitPipeline(p) {
 import { jsx as jsx42, jsxs as jsxs39 } from "react/jsx-runtime";
 function unitRefText(unit) {
   if (unit.kind === "pr")
-    return `#${unit.number}`;
+    return unitChangeRef(unit);
   if (unit.kind === "local")
     return unit.branch || "local branch";
   return unit.kind === "card" ? "pre-PR" : "unlinked";
@@ -15252,12 +15288,13 @@ function unitSubtitle(p) {
     fallbacks: [...p.activePanels.map((x) => x.dissent?.lead), p.unit.checks?.lead]
   });
 }
-function DeliveryUnit(p) {
+function DeliveryUnit(props) {
+  const live = useGateRefresh(props.ui, props.unit);
+  const p = live.gate === (props.unit.mergeGate ?? null) ? props : { ...props, unit: withUnitGate(props.unit, live.gate) };
   const { unit, open } = p;
   const bodyId = `fc-sb-unit-${domToken(p.wsKey)}-${domToken(unit.key)}`;
   const sub = unitSubtitle(p);
   const subId = sub ? `${bodyId}-attn` : null;
-  const live = useGateRefresh(p.ui, unit);
   return /* @__PURE__ */ jsxs39("div", {
     className: "fc-sb-unit",
     "data-unit": unit.key,

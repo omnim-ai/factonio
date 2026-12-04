@@ -313,16 +313,25 @@ const VIEWS: Readonly<Record<UnitStage, (a: DetailArgs) => DetailView>> = {
 // the Mechanical Verification receipt, and `Full log ▸` into round history.
 const footSha = (stage: UnitStage, args: DetailArgs) => (stage === 'checks' ? args.unit.checks?.headSha ?? null : null)
 
+// Both labels share one grid cell, so the button keeps one width while `Refreshing…` (zero footer shift).
+function refreshLabel(busy: boolean) {
+  return <span key="l" className="fc-sb-refresh-l">
+    <span key="r" aria-hidden={busy ? 'true' : undefined}>Refresh</span>
+    <span key="b" aria-hidden={busy ? undefined : 'true'}>Refreshing…</span>
+  </span>
+}
+
 // The live Merge Gate footer: one change link (`#N ↗` / `!N ↗`), `Head`, freshness and a single-flight Refresh.
 function gateFoot(a: DetailArgs, g: UnitMergeGate) {
   const r = a.refresh
   const busy = !!r?.busy
-  const fresh = busy ? { text: 'Checking…', tone: null } : formatFreshness(g, a.ui.nowMs, r?.error === 'failed')
+  // In flight the last freshness stays (still true until the response), so nothing in the footer moves.
+  const fresh = formatFreshness(g, a.ui.nowMs, r?.error === 'failed')
   return <div key="f" className="fc-sb-detail-f">
     {g.url ? <PrLink key="pr" ctx={a.ui.ctx} pr={{ url: g.url }} className="fc-sb-pr" title={`Open ${g.changeRef}`}>{g.changeRef}<Icon key="ext" name="ext" size={10} /></PrLink> : null}
     {g.head ? <span key="sha" className="fc-sb-detail-sha" title="Exact head commit">{'Head '}<code>{g.head.slice(0, 7)}</code></span> : null}
     <span key="fr" className="fc-sb-detail-fresh" data-tone={fresh.tone ?? undefined} aria-live="polite">{fresh.text}</span>
-    {r ? <button key="rf" type="button" className="fc-sb-btn fc-sb-refresh" data-action="refresh-gate" disabled={busy || r.error === 'unavailable'} aria-label="Refresh the Merge Gate from the forge" onClick={(e: MouseEvent) => stop(e, r.onRefresh)}><Icon key="i" name="retry" size={11} />{busy ? 'Refreshing…' : 'Refresh'}</button> : null}
+    {r ? <button key="rf" type="button" className="fc-sb-btn fc-sb-refresh" data-action="refresh-gate" disabled={busy || r.error === 'unavailable'} aria-busy={busy ? 'true' : undefined} aria-label="Refresh the Merge Gate from the forge" onClick={(e: MouseEvent) => stop(e, r.onRefresh)}><Icon key="i" name="retry" size={11} />{refreshLabel(busy)}</button> : null}
   </div>
 }
 
