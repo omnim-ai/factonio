@@ -10,7 +10,7 @@ plugin.yaml                  Hermes plugin manifest (v2) and config_schema
 agent_tools.py               17 agent-callable tools (`factonio_*`) as a declarative `ToolSpec` registry (`TOOL_SPECS`), including `factonio_log_decision`, `factonio_bootstrap_verify`, `factonio_restack_pr`, `factonio_evaluate_panel` and `factonio_spawn_arena` / `factonio_evaluate_arena`
 commands.py                  CLI subcommands as a declarative `CommandSpec` registry (`COMMAND_SPECS`: `hermes factonio init|add|update|remove|list|models|start|status|panel|pr-gate|restack|publish-pr|merge-pr|worktrees|trail|metrics|harness|issues|eval|doctor|arena`)
 vocabulary.py                Foundation canonical vocabularies (canonical + legacy phase aliases) + Holdout barrier / Gate Loosening text helpers (stdlib only)
-validators.py                Foundation validators: single `FULL_SHA_RE`, Repository/tenant/branch/PR checks, `normalize_repo`, `make_tenant`
+validators.py                Foundation validators: single `FULL_SHA_RE`, Repository/Workstream/branch/PR checks, `normalize_repo`, `make_workstream`
 git_cli.py                   Foundation `git` / `gh` subprocess seam (`run_git`, `run_git_ro`, `run_gh`, injectable runner)
 store_kanban.py              Foundation read-only `kanban.db` access: path resolution, `mode=ro` opener, chunked `IN (...)` queries, card/run loaders
 verification.py              Pure Core (zero I/O imports): phase classification, panel/arena/mode stamps, card targets, panel consensus, local-branch verification

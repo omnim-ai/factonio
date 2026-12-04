@@ -1598,6 +1598,33 @@ class TestRetiredTenantInputs(unittest.TestCase):
                     self.assertIn("tenant", str(res.json()["detail"]))
             self.assertFalse((home / "plugin-data" / "factonio" / "trail.db").exists())
 
+    # Explicit read-only compatibility helpers fold a pre-rename gateway's wire keys onto the canonical ones.
+    DESKTOP_COMPAT_HELPERS = re.compile(r"\b(?:canonicalField|withCanonicalKey|canonicalParam|routeQueryParam)\(")
+    _SOURCE_SKIP = {"tests", "node_modules", "__pycache__", "desktop", "templates"}
+
+    def test_python_modules_and_desktop_source_have_no_track4_retired_spellings(self):
+        from tests.test_plugin_registration import TRACK4_RETIRED, track4_retired_hits
+
+        python = [p for p in sorted(PLUGIN_ROOT.rglob("*.py"))
+                  if not any(part in self._SOURCE_SKIP or part.startswith(".")
+                             for part in p.relative_to(PLUGIN_ROOT).parts)]
+        desktop = [p for p in sorted((PLUGIN_ROOT / "desktop-src").rglob("*.ts*")) if ".test." not in p.name]
+        self.assertTrue({"store_kanban.py", "commands.py", "agent_tools.py", "plugin_api.py", "eval_skills.py"}
+                        <= {p.name for p in python})
+        self.assertGreater(len(desktop), 40)
+        for path in python:
+            with self.subTest(source=path.relative_to(PLUGIN_ROOT).as_posix()):
+                self.assertEqual(track4_retired_hits(path.read_text(encoding="utf-8")), [])
+        # shortcut: Desktop scans identifiers only; its visible "tenant slug" copy waits for a visual-change Unit.
+        for path in desktop:
+            with self.subTest(source=path.relative_to(PLUGIN_ROOT).as_posix()):
+                text = path.read_text(encoding="utf-8")
+                self.assertEqual(track4_retired_hits(text, (TRACK4_RETIRED,), self.DESKTOP_COMPAT_HELPERS), [])
+        self.assertEqual(track4_retired_hits("const by = canonicalField(s, 'by_workstream', 'by_tenant')",
+                                             (TRACK4_RETIRED,), self.DESKTOP_COMPAT_HELPERS), [])
+        self.assertEqual(len(track4_retired_hits("<div data-tenant={ws}>", (TRACK4_RETIRED,),
+                                                 self.DESKTOP_COMPAT_HELPERS)), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

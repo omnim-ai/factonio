@@ -482,7 +482,7 @@ class TestSkillContracts(unittest.TestCase):
         text = self._read("skills/define/SKILL.md")
         self.assertIn("`repro/`", self._section(text, "## Inputs"))
         bug = self._section(text, "### 1. Ground in the Live Repository")
-        for needle in ("`runs/<tenant>/repro/`", "`## Failing Regression Test`"):
+        for needle in ("`runs/<workstream>/repro/`", "`## Failing Regression Test`"):
             self.assertIn(needle, bug)
         holdout = self._section(text, "### 3. Author Hidden Holdout Checks")
         for needle in ("prose `.md`", "never write `.py` / `.js` / `.mjs` / `.cjs` / `.sh`", "nothing there is ever executed",

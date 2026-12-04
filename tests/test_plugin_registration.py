@@ -718,7 +718,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         trail_section = text.split("## Decision Trail", 1)[1].split("\n## ", 1)[0]
         self._assert_all_in(trail_section, (
             "**Pre-handoff Decision Trail audit (multi-PR and `rigor: \"high\"` runs):**",
-            "hermes factonio trail --audit --tenant <t> --json",
+            "hermes factonio trail --audit --workstream <w> --json",
             "different vendor family",
             "**Attention**",
             "`unclosed_escalation`",
@@ -770,7 +770,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self._assert_all_in(intake, ("`publish_policy`", "`auto`", "`ask`", "--publish-policy ask"), "orchestrator intake")
         local = text.split("### 4b. Local-First Verify and Publish (`publish_policy: ask`)", 1)[1].split("### 5.", 1)[0]
         self._assert_all_in(local, (
-            "factonio_spawn_verify(repo, tenant, branch=<branch>, head_sha=<head_sha>, base_branch=<base_branch>",
+            "factonio_spawn_verify(repo, workstream, branch=<branch>, head_sha=<head_sha>, base_branch=<base_branch>",
             'rigor="high"',
             "factonio_evaluate_panel(panel_id=..., branch=<branch>)",
             "bounded local Retries",
@@ -1307,6 +1307,34 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
                 self.assertEqual(license_text, pstack_license.replace("Copyright (c) 2026 Lauren Tan", copyright_line))
 
 
+# Track 4 retired spellings: Workstream Mode `kind` and the Factonio-owned Workstream `tenant`. Hermes Agent's own
+# Kanban `tenant` (`HERMES_TENANT`, `create_task(..., tenant=...)`) is guarded by `test_architecture_invariants`.
+TRACK4_RETIRED = re.compile(
+    r"--kind\b|--tenant\b|\bfactonio_start\([^)\n]*\bkind=|\bkind=[\"'](?:feature|bug|quick|refactor|perf|investigate)\b|"
+    r"\bfactonio_\w+\([^)\n]*\btenant\b|\bWORKSTREAM_KINDS\b|"
+    r"\bworkstream_kind\b|\bmake_tenant\b|\bvalidate_tenant_slug\b|\bsafe_tenant_dirname\b|\bquery_tenants?_cards\b|"
+    r"\bby_tenant\b|\bexclude_tenant\b|\bextra_tenant_names\b|\bTENANT_SLUG_RE\b|\bdata-tenant\b|\?tenant=|runs/<tenant>"
+)
+TRACK4_RETIRED_PROSE = re.compile(r"(?i:\bworkstream tenant\b|\btenant slug\b|\bworkstream kind\b)")
+# A hit is legal only as documented read compatibility: a marker earlier on its line, at most 240 chars before it.
+TRACK4_COMPAT_MARKER = re.compile(r"(?i)historical|retired|legacy|pre-rename")
+
+
+def track4_retired_hits(text: str, patterns: tuple[re.Pattern[str], ...] = (TRACK4_RETIRED, TRACK4_RETIRED_PROSE),
+                        exempt_line: re.Pattern[str] | None = None) -> list[str]:
+    """``"<line>: <spelling>"`` for every retired spelling outside documented read-compatibility context."""
+    hits = []
+    for pattern in patterns:
+        for m in pattern.finditer(text):
+            start = text.rfind("\n", 0, m.start()) + 1
+            end = text.find("\n", m.end())
+            if exempt_line is not None and exempt_line.search(text[start:len(text) if end < 0 else end]):
+                continue
+            if not TRACK4_COMPAT_MARKER.search(text, max(start, m.start() - 240), m.start()):
+                hits.append(f"{text.count(chr(10), 0, m.start()) + 1}: {m.group(0)}")
+    return hits
+
+
 class TestCanonicalSkillsAndGlossaryCopy(unittest.TestCase):
     """Bundled skills, worker SOUL and prompts use GLOSSARY.md names; retired skill dirs stay gone."""
 
@@ -1467,6 +1495,54 @@ class TestCanonicalSkillsAndGlossaryCopy(unittest.TestCase):
             for phrase in stale:
                 with self.subTest(doc=rel, retired=phrase):
                     self.assertNotIn(phrase, text)
+
+    def test_track4_guard_catches_retired_spellings_and_allows_documented_compat(self):
+        for retired in ("hermes factonio start <repo> <request> --kind bug", "`trail --audit --tenant <t>`",
+                        'factonio_start(repo="a/b", request="x", kind="bug")', "factonio_spawn_verify(repo, tenant, pr)",
+                        'factonio_evaluate_arena(tenant="ws")', "`WORKSTREAM_KINDS`", "`card.workstream_kind`",
+                        "`make_tenant`", "`validate_tenant_slug`", "`safe_tenant_dirname`", "`query_tenant_cards`",
+                        "`query_tenants_cards`", "`summary.by_tenant`", "`exclude_tenant=`", "`extra_tenant_names`",
+                        "`TENANT_SLUG_RE`", 'data-tenant="ws"', "GET /trail?tenant=ws", "`runs/<tenant>/repro/`",
+                        "- Workstream tenant: `ws`", "must be a tenant slug", "the Workstream Kind",
+                        '**Bug (`kind="bug"`):**', "kind='investigate'"):
+            with self.subTest(retired=retired):
+                self.assertEqual(len(track4_retired_hits(retired)), 1, retired)
+        for allowed in ("hermes factonio start <repo> <request> --mode bug", "`trail --audit --workstream <w>`",
+                        'factonio_start(repo="a/b", mode="bug")', 'kanban_block(kind="needs_input")',
+                        "`workstream_mode`", "`by_workstream`", "`runs/<workstream>/repro/`", "`_WORKSTREAM_KINDS`",
+                        "a historical `?tenant=` link still resolves", "the retired `--tenant` flag exits 2",
+                        "legacy `workstream_kind` / `by_tenant` fields", "`kanban_list(tenant=...)`"):
+            with self.subTest(allowed=allowed):
+                self.assertEqual(track4_retired_hits(allowed), [], allowed)
+        far = "historical " + "x" * 250 + " `--tenant`"
+        self.assertEqual(len(track4_retired_hits(far)), 1)
+        self.assertEqual(len(track4_retired_hits("historical\n`--tenant`")), 1)
+
+    def test_skills_docs_and_prompts_have_no_track4_retired_spellings(self):
+        import factonio
+        from factonio.eval_skills import score_skill_contract
+        from factonio.profile_setup import WORKER_SOUL_MD
+
+        surfaces = dict(self._repo_docs())
+        for rel in ("GLOSSARY.md", "THIRD_PARTY_NOTICES.md", ".factonio/verify.md"):
+            text = (PLUGIN_ROOT / rel).read_text(encoding="utf-8")
+            surfaces[rel] = "\n".join(line for line in text.splitlines() if not line.startswith("_Avoid_:"))
+        surfaces.update({str(p.relative_to(PLUGIN_ROOT)): p.read_text(encoding="utf-8")
+                         for p in sorted((PLUGIN_ROOT / "skills").rglob("*.md"))})
+        for name in ("ORCHESTRATOR_PROMPT_SECTION", "RETRO_BLUEPRINT_PROMPT", "HARNESS_AUDIT_BLUEPRINT_PROMPT",
+                     "ISSUE_INTAKE_BLUEPRINT_PROMPT"):
+            surfaces[name] = getattr(factonio, name)
+        surfaces["WORKER_SOUL_MD"] = WORKER_SOUL_MD
+        surfaces["skill contracts"] = json.dumps([c["missing"] for skill in factonio.SKILL_NAMES
+                                                  for c in score_skill_contract(skill, "")["checks"]])
+        self.assertGreaterEqual(len(surfaces), 35)
+        for rel, text in surfaces.items():
+            with self.subTest(surface=rel):
+                self.assertEqual(track4_retired_hits(text), [])
+        prompt = factonio.ORCHESTRATOR_PROMPT_SECTION
+        self.assertLess(len(prompt), 2900)
+        self.assertNotRegex(prompt, r"\btenant\b|\bkind\b")
+        self.assertIn('mode="bug", issue_number=N)', factonio.ISSUE_INTAKE_BLUEPRINT_PROMPT)
 
 
 class TestMarketplaceCatalogReadiness(unittest.TestCase):

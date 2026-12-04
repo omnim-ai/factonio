@@ -108,7 +108,7 @@ Never cut trust-boundary validation, data-loss error handling, security, accessi
 
 ### Bug regression test from Define
 
-A `bug` Workstream's Define Card authors one failing regression test under `runs/<tenant>/repro/` and records it in `spec.md` under `## Failing Regression Test` (artifact path, Repository destination, command, base exit code and error signature). The Build Card links it in a `## Failing Bug Regression Test (from define)` section and allows reading that path in `## Information Barrier`.
+A `bug` Workstream's Define Card authors one failing regression test under `runs/<workstream>/repro/` and records it in `spec.md` under `## Failing Regression Test` (artifact path, Repository destination, command, base exit code and error signature). The Build Card links it in a `## Failing Bug Regression Test (from define)` section and allows reading that path in `## Information Barrier`.
 
 1. Copy the linked test verbatim to the Repository destination named in `spec.md` and commit it on its own, before the fix. Only trivial import/path boilerplate may change; list each such edit in the PR body.
 2. Confirm it fails on the base and passes on your branch (after the fix):

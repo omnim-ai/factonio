@@ -17,7 +17,7 @@ Audit a PR diff against the Specification before merge.
 
 ## Information Barrier
 
-- Read `spec.md` (if linked), a linked `runs/<tenant>/repro/` regression test (`bug` mode), the pull request metadata, and the git diff (`gh pr diff <pr> --repo <owner/repo>`).
+- Read `spec.md` (if linked), a linked `runs/<workstream>/repro/` regression test (`bug` mode), the pull request metadata, and the git diff (`gh pr diff <pr> --repo <owner/repo>`).
 - Never search for, open, or read any `holdout/` directory. Holdouts belong exclusively to Behavior Check.
 - **Panel lanes:** a Card stamped `- Verification panel: \`vp_...\`` is one independent lane of a `rigor: high` Verification Panel. Review alone: never read, wait for, or echo other lanes; lanes aggregate fail-closed, so your dissenting `reject` alone blocks the merge.
 
