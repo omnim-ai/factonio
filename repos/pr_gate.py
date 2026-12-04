@@ -1016,6 +1016,10 @@ def inspect_forge_gate(
         fetch=fetch and forge != "local", true_base=state.base_branch or default_branch, default_branch=default_branch,
         pr_number=numbered, remote=remote, merge_pinned=merge_pinned, workflow_globs=repo_forge(entry).workflow_globs,
     )
+    trunk_drift = evaluate_overlap_rebase_drift(
+        trunk_drift, overlap_rebase_policy=_resolve_gate_overlap_policy(entry),
+        mergeable_u=_FORGE_MERGEABLE[state.mergeable], merge_state_u="",
+    )
     categories = forge_gate_categories(state, trunk_drift, formal_spec_gate)
     blockers = [b for cat in BLOCKER_CATEGORIES for b in categories[cat]]
     return {

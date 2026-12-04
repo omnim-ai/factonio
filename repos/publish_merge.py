@@ -1404,7 +1404,8 @@ def _gate_refusal(gate: dict[str, Any], sha: str, allow_stacked_merge: bool) -> 
 
 def _land_via_forge(
     repo_spec: str, entry: dict[str, Any], cid: Any, res: dict[str, Any], *, expected_head_sha: Any,
-    method: Any, delete_branch: bool, allow_stacked_merge: bool, workstream: Optional[str],
+    method: Any, delete_branch: bool, allow_stacked_merge: bool, workstream: Optional[str], check_trunk_drift: bool,
+    fetch: bool,
 ) -> dict[str, Any]:
     forge = res["forge"]
     try:
@@ -1415,7 +1416,7 @@ def _land_via_forge(
     except ValueError as exc:
         return _refusal(res, str(exc))
     res.update(expected_head_sha=sha, method=resolved)
-    gate = inspect_forge_gate(repo_spec, entry, cid, verified_head_sha=sha, check_trunk_drift=True, fetch=False,
+    gate = inspect_forge_gate(repo_spec, entry, cid, verified_head_sha=sha, check_trunk_drift=check_trunk_drift, fetch=fetch,
                                remote="origin", merge_pinned=True)
     res.update(gate=gate, head_sha=gate.get("head_sha"), url=gate.get("url"), base_branch=gate.get("base_branch"))
     refusal = _gate_refusal(gate, sha, allow_stacked_merge) or _verification_refusal(entry, gate, sha, workstream)
@@ -1461,12 +1462,12 @@ def land_change(
     forge = repo_forge_id(entry)
     cid = validate_change_id(change_id, forge=forge)
     if forge == "github":
-        return merge_pr(
+        return {**merge_pr(
             repo_spec, int(cid), expected_head_sha=expected_head_sha, method=method,
             delete_branch=delete_branch, workstream=workstream, allow_patch_continuity=allow_patch_continuity,
             allow_stacked_merge=allow_stacked_merge, check_trunk_drift=check_trunk_drift, fetch=fetch,
             record_trail=record_trail, card_id=card_id, actor=actor,
-        )
+        ), "change_id": int(cid)}
     assert entry is not None  # a non-github forge id only resolves from a registered entry
     res: dict[str, Any] = {
         "ok": False, "merged": False, "queued": False, "refused": True, "forge": forge, "repo": entry.get("repo"),
@@ -1478,7 +1479,7 @@ def land_change(
     else:
         _land_via_forge(repo_spec, entry, cid, res, expected_head_sha=expected_head_sha, method=method,
                         delete_branch=bool(delete_branch), allow_stacked_merge=allow_stacked_merge,
-                        workstream=workstream)
+                        workstream=workstream, check_trunk_drift=bool(check_trunk_drift), fetch=bool(fetch))
     if record_trail:
         record_land(repo_spec, cid, res, expected_head_sha=res.get("expected_head_sha"),
                     method=res.get("method"), delete_branch=bool(delete_branch),

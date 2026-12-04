@@ -982,6 +982,9 @@ class TestEvaluatePanel(unittest.TestCase):
             self.assertEqual((out["consensus"], out["merge_allowed"], out["recorded"]), ("inconclusive", False, False))
             self.assertEqual(len(out["disclosed_limits"]), 2)
             self.assertFalse(json.loads(handler({}))["ok"])
+            retired = json.loads(handler({"workstream": "t-cli", "pr_number": 21}))
+            self.assertFalse(retired["ok"])
+            self.assertIn("pass change_id", retired["error"])
 
             run = _cli()
             code, text, _ = run("panel", pid, "--json")

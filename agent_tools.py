@@ -177,6 +177,8 @@ def _tool_add_repo(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     policy_kwargs = {k: args[k] for k in ("merge_method", "max_retries") if k in args}
     if "merge_method" in policy_kwargs:
         strict_merge_method(policy_kwargs["merge_method"], source="merge_method")
+    if "forge" in args and args["forge"] is None:
+        raise ValueError("forge must be one of github, gitlab, local when given; omit it to infer the forge")
     forge_kwargs = {k: args[k] for k in ("host", "local_only", "forge") if args.get(k) is not None}
     return add_repo(
         args.get("repo"),
@@ -607,6 +609,8 @@ _SPAWN_VERIFY_TOOL = ToolSpec(
 
 
 def _tool_evaluate_panel(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    if "pr_number" in args:
+        raise ValueError("pr_number is no longer accepted: pass change_id.")
     change_id = _strict_int(args.get("change_id"), "change_id")
     return evaluate_verification_panel(
         panel_id=args.get("panel_id") or None,

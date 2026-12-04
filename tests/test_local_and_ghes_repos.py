@@ -353,6 +353,8 @@ class TestLocalRegistration(unittest.TestCase):
                 self.assertEqual((res["repo"]["repo"], res["repo"]["local_only"]), ("local/svc", True))
                 bad = json.loads(handler({"repo": "local/svc", "local_path": str(other), "publish_policy": "auto"}))
                 self.assertIn("error", bad)
+                null_forge = json.loads(handler({"repo": "grp/sub/app", "forge": None, "clone": False}))
+                self.assertIn("omit it to infer the forge", null_forge["error"])
             schema = _tools()["factonio_add_repo"]["schema"]["parameters"]
             self.assertNotIn("repo", schema.get("required", []))
             self.assertEqual(schema["properties"]["local_only"]["type"], "boolean")
@@ -591,9 +593,11 @@ class TestForgeRouting(unittest.TestCase):
         with isolated_hermes_home() as home:
             add_repo("https://gitlab.com/grp/sub/app", local_path=str(_local_git(home, "gl")), clone=False,
                      inspect_remote=False)
-            with mock.patch("factonio.repos.publish_merge.inspect_forge_gate", return_value=gate), \
+            with mock.patch("factonio.repos.publish_merge.inspect_forge_gate", return_value=gate) as gates, \
                     mock.patch.object(GitLabForgeAdapter, "land_change", side_effect=ForgeError("network down")) as lands:
-                errored = land_change("grp-sub-app", 3, expected_head_sha=sha)
+                errored = land_change("grp-sub-app", 3, expected_head_sha=sha, fetch=True, check_trunk_drift=False)
+                self.assertEqual({k: gates.call_args.kwargs[k] for k in ("fetch", "check_trunk_drift")},
+                                 {"fetch": True, "check_trunk_drift": False})
                 with connect_closing() as conn:
                     ids = [kb.create_task(conn, title=f"[verify:{kind}] grp/sub/app#3", assignee="factonio",
                                           body="- Pull Request: `grp/sub/app#3`\n", skills=[f"factonio:verify-{kind}"])
@@ -609,6 +613,29 @@ class TestForgeRouting(unittest.TestCase):
             rows = _trail_rows("land_change")
             self.assertEqual(len(rows), 2)
             self.assertEqual({r["evidence"]["change_id"] for r in rows}, {3})
+
+    def test_gitlab_gate_applies_the_overlap_rebase_policy(self):
+        from factonio.adapters.forges.gitlab import GitLabForgeAdapter
+        from factonio.ports import ChangeState
+        from factonio.repos import add_repo, get_repo
+        from factonio.repos.pr_gate import inspect_forge_gate
+
+        live = ChangeState(forge="gitlab", change_id=3, state="open", head_sha="a" * 40, head_branch="f",
+                           base_branch="main", mergeable=True, approved=True)
+        drift = {"ok": True, "policy": "overlap_rebase_required", "rebase_required": True, "overlapping_files": ["a.py"],
+                 "generated_attr_checked": True}
+        with isolated_hermes_home() as home:
+            add_repo("https://gitlab.com/grp/sub/app", local_path=str(_local_git(home, "gl")), clone=False,
+                     inspect_remote=False)
+            outcomes = {}
+            for policy in ("strict", "conflicts_only"):
+                _set_repo_field("grp-sub-app", overlap_rebase_policy=policy)
+                with mock.patch.object(GitLabForgeAdapter, "inspect_change", return_value=live), \
+                        mock.patch("factonio.repos.pr_gate._local_gates", return_value=(dict(drift), None, None)):
+                    gate = inspect_forge_gate("grp-sub-app", get_repo("grp-sub-app"), 3, verified_head_sha=None,
+                                              check_trunk_drift=True, fetch=False, remote="origin", merge_pinned=False)
+                outcomes[policy] = (gate["ready_to_merge"], gate["trunk_drift"]["overlap_waived"])
+            self.assertEqual(outcomes, {"strict": (False, False), "conflicts_only": (True, True)})
 
     def test_local_forge_lands_the_exact_verified_head_and_keeps_provenance(self):
         from factonio.repos import add_repo, land_change

@@ -591,7 +591,7 @@ class TestMilestoneHooks(unittest.TestCase):
             with mock.patch("factonio.repos._run_gh", merged):
                 out = json.loads(tools["factonio_land_change"]["handler"](
                     {"repo": "acme/sample", "change_id": 12, "expected_head_sha": HEAD_SHA, "workstream": "acme-sample-i3"}))
-            self.assertTrue(out["merged"])
+            self.assertEqual((out["merged"], out["change_id"]), (True, 12))
             snaps = trail.query_metric_snapshots()
             self.assertEqual(len(snaps), 1)
             snap = snaps[0]
