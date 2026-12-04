@@ -133,6 +133,19 @@ describe('deriveCiCell', () => {
     expect(ci([row('pass')], { ci: { head_rollup_state: 'PENDING' } }).state).toBe('pending')
     expect(ci([row('pass')], { ci: { head_rollup_state: 'SUCCESS' } }).state).toBe('pass')
   })
+  test('a truncated check list never reads a count unless a kept check failed: amber Incomplete', () => {
+    const cut = { ci: { checks_truncated: true } }
+    const incomplete = { key: 'ci' as const, label: 'CI', state: 'unknown', value: 'Incomplete', detail: 'Incomplete', sub: 'The forge reported more checks than were kept; the rest are unknown, so CI cannot read as passed.' }
+    expect(ci([row('pass', { durationS: 7 }), row('pass'), row('skipped')], cut)).toEqual({ ...incomplete, durationS: 7 })
+    for (const rows of [[row('running'), row('pass')], [row('queued')], [row('fail', { optional: true }), row('pass')], [], [row('skipped')]]) {
+      expect(ci(rows, { ...cut, has_required_checks: false })).toMatchObject(incomplete)
+    }
+    expect(ci([row('pass'), row('fail')], cut)).toMatchObject({ state: 'fail', value: '1 failed', detail: '1 of 2 failed' })
+    for (const flag of [false, 'true', 1, null]) expect(ci([row('pass')], { ci: { checks_truncated: flag } })).toMatchObject({ state: 'pass', value: 'Passed 1/1' })
+    expect(ci([], { ci: { checks_truncated: false }, has_required_checks: false }).state).toBe('none')
+    const g = must(gate([snap({ ci: { checks: [{ name: 'lint', status: 'pass' }], checks_truncated: true } })]))
+    expect([g.ci.state, g.ci.value, g.pill, g.tone, g.truncated]).toEqual(['unknown', 'Incomplete', 'Waiting', 'warn', true])
+  })
   test('an optional failure is listed but never fails CI', () => {
     expect(ci([row('fail', { optional: true }), row('pass')])).toMatchObject({ state: 'pass', value: 'Passed 1/2' })
     expect(ci([row('fail', { optional: true }), row('fail'), row('pass')])).toMatchObject({ state: 'fail', value: '1 failed', detail: '1 of 3 failed' })
@@ -336,6 +349,25 @@ describe('resolveUnitMergeGate', () => {
     }
     expect(pickSnapshot('nope', unit())).toBeNull()
   })
+  test('an error snapshot naming another head never displaces the current head; headless or matching errors still win', () => {
+    const later = '2027-01-01T00:20:00Z'
+    const err = (head: unknown, extra: Rec = {}) => snap({ ok: false, error_kind: 'unreachable', head_sha: head, checked_at: later, ...extra })
+    for (const head of [OLD, 'a'.repeat(7), '', 7]) {
+      const g = must(gate([snap(), err(head)]))
+      expect([g.ci.state, g.pill, g.unreachable]).toEqual(['pass', 'Ready', false])
+    }
+    expect(pickSnapshot([err(OLD, { ok: undefined }), snap()], unit())?.ok).toBe(true)
+    for (const head of [null, undefined, HEAD, HEAD.toUpperCase()]) expect(must(gate([snap(), err(head)])).unreachable).toBe(true)
+    expect(pickSnapshot([err(OLD)], unit())).toBeNull()
+    expect(pickSnapshot([err(OLD)], unit({ cards: [card({ pr: { head_sha: null } })] }))?.head_sha).toBe(OLD)
+  })
+  test('the newer of a settled and an open snapshot wins by checked_at (ties: the earlier-listed Refresh)', () => {
+    const settled = (at: string) => snap({ state: 'merged', checked_at: at })
+    expect(gate([settled('2027-01-01T00:20:00Z'), snap()])).toBeNull()
+    expect(gate([settled(T), snap()])).toBeNull()
+    expect(gate([snap({ state: 'closed', checked_at: T }), snap()])).toBeNull()
+    expect(must(gate([settled('2027-01-01T00:05:00Z'), snap()])).pill).toBe('Ready')
+  })
   test('no snapshot yet: calm Waiting with Not checked Reviews / Branch, never Ready', () => {
     const g = must(gate([]))
     expect([states(g), g.ci.value, g.reviews.value, g.branch.value, g.pill, g.tone, g.checks, g.snapshot, g.unreachable, g.checkedAt]).toEqual([['pending', 'unchecked', 'unchecked'], 'Waiting', 'Not checked', 'Not checked', 'Waiting', 'wait', [], false, false, null])
@@ -361,6 +393,20 @@ describe('resolveUnitMergeGate', () => {
     expect([g.ci.state, g.ci.value, g.checks, g.pill, g.ci.sub]).toEqual(['outdated', 'Outdated', [], 'Waiting', `No CI results for head ${OLD.slice(0, 7)} yet; earlier results no longer count.`])
     const noHead = must(gate([snap()], { cards: [card({ pr: null }), card({ id: 'b2', created_at: T_MS / 1000 + 60, pr: null })] }))
     expect([noHead.ci.state, noHead.ci.sub]).toEqual(['outdated', 'No CI results for the current Build yet; earlier results no longer count.'])
+  })
+  test('an unpinned snapshot clears its Reviews / Branch: Outdated reads amber Waiting, never Blocked', () => {
+    const stale = snap({ reviews: { unresolved_threads: 2 }, branch: { conflicts: true } })
+    const cases: Partial<GateUnitInput>[] = [
+      { cards: [card({ pr: { head_sha: OLD } })] },
+      { cards: [card({ pr: { head_sha: null } })] },
+      { cards: [card(), card({ id: 'b2', created_at: T_MS / 1000 + 60, pr: null })] }
+    ]
+    for (const over of cases) {
+      const g = must(gate([stale], over))
+      expect([states(g), g.reviews.value, g.branch.value, g.pill, g.tone]).toEqual([['outdated', 'unchecked', 'unchecked'], 'Not checked', 'Not checked', 'Waiting', 'warn'])
+    }
+    const pinned = must(gate([stale]))
+    expect([states(pinned), pinned.reviews.value, pinned.branch.value, pinned.pill]).toEqual([['pass', 'fail', 'fail'], '2 open threads', 'Conflicts', 'Blocked'])
   })
   test('an unknown Unit head fails closed: a successful full-SHA snapshot is Outdated / Waiting with no rows, never Ready', () => {
     const g = must(gate([snap()], { cards: [card({ pr: { repo: 'acme/api', number: 7, head_sha: null } })] }))

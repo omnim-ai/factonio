@@ -114,7 +114,9 @@ function useGateRefresh(ui: UnitUi, unit: UnitModel): GateRefresh {
   const inFlightRef = useRef(false)
   const pinRef = useRef<RefreshPin | null>(null)
   const base = unit.mergeGate ?? null
-  const gate = base && override ? resolveUnitMergeGate(unit, [override, ...arrayOr(ui.meta?.change_gates)], isLegacyGateMeta(ui.meta)) ?? base : base
+  // The newer of the Refresh and the poll wins by `checked_at` (ties: the Refresh): a settled Refresh clears the open
+  // card, and a later open poll restores it.
+  const gate = base && override ? resolveUnitMergeGate(unit, [override, ...arrayOr(ui.meta?.change_gates)], isLegacyGateMeta(ui.meta)) : base
   const pin = gate ? { head: gate.head, buildAt: gate.buildAt, checkedAt: gate.checkedAt } : null
   useEffect(() => { pinRef.current = pin ? { ...pin, epoch: epochRef.current } : null })
   if (!gate) return { gate: null, refresh: null }

@@ -1,4 +1,5 @@
 import type { MouseEvent, ReactNode } from 'react'
+import { useEffect, useRef, useState } from '../../api/runtime'
 import { ariaBool } from '../../components/DiagStrip'
 import { Icon, SbIcon } from '../../components/Icons'
 import { CK_ICON, CK_SR, wordOf } from '../../pure/pipeline'
@@ -44,7 +45,21 @@ export interface CheckGroupCardProps {
   cells: readonly CheckCellView[]
   /** Extra `data-*` attributes of the stage. */
   data?: Readonly<Record<string, string | undefined>>
+  /** A state summary announced politely to screen readers when it changes (never on mount or an unchanged poll). */
+  announce?: string
   children?: ReactNode
+}
+
+// A visually hidden polite live region outside the cell list: empty on mount, it takes the summary only on a change.
+function ChangeAnnouncer({ text }: { text: string }) {
+  const lastRef = useRef(text)
+  const [said, setSaid] = useState('')
+  useEffect(() => {
+    if (lastRef.current === text) return
+    lastRef.current = text
+    setSaid(text)
+  }, [text])
+  return <span className="fc-sr" role="status" aria-live="polite" aria-atomic="true">{said}</span>
 }
 
 export function CheckGroupCard(p: CheckGroupCardProps) {
@@ -53,6 +68,7 @@ export function CheckGroupCard(p: CheckGroupCardProps) {
     <ul key="g" className="fc-vf-ck-grid" data-cols={String(p.cols)} aria-label={p.label}>
       {p.cells.map(c => <CheckCellItem key={c.key} c={c} />)}
     </ul>
+    {p.announce === undefined ? null : <ChangeAnnouncer key="sr" text={p.announce} />}
     {p.children}
   </div>
 }

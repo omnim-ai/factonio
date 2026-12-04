@@ -195,11 +195,9 @@ describe('live Merge Gate card', () => {
   ]
   const failing = snap(91, { ci: checksOf(['lint', 'pass'], ['unit tests (py3.12)', 'fail'], ['docs', 'skipped'], ['pages:preview', 'queued', { optional: true }], ['desktop-mutation', 'fail'], ['/home/me/.hermes/x', 'pass']) })
   const unreachable = snap(92, { forge: 'gitlab', change_ref: '!92', url: prOf(92, 'gitlab').url, ok: false, error_kind: 'unreachable', head_sha: null, ci: { checks: [] }, last_ok_at: '2027-03-01T00:00:00Z' })
+  const poll = (gates: unknown[]) => ({ data: { cards, workstreams: { [T]: { kind: 'feature', max_retries: 3, merged_prs: [], mechanical_verifications: [], change_gates: gates } } }, isLoading: false, isError: false })
   const mount = (rest?: (path: string, o?: unknown) => unknown, gates: unknown[] = [failing, unreachable]) => {
-    env.queryData = {
-      cards: { data: { cards, workstreams: { [T]: { kind: 'feature', max_retries: 3, merged_prs: [], mechanical_verifications: [], change_gates: gates } } }, isLoading: false, isError: false },
-      trail: { data: { decisions: [] }, isLoading: false, isError: false },
-    }
+    env.queryData = { cards: poll(gates), trail: { data: { decisions: [] }, isLoading: false, isError: false } }
     const m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo', ...(rest ? { rest } : {}) })
     return { m, tree: expandDisclosures(m, m.render()) }
   }
@@ -336,6 +334,38 @@ describe('live Merge Gate card', () => {
     expect(await step()).toEqual(['Passed', 'ok', 'done', 'Ready'])
   })
 
+  test('Merge Gate changes are announced once in a polite live region beside the cells; Mechanical Verification has none', async () => {
+    const { m, tree } = mount(path => (path.endsWith('/refresh-gate') ? { ok: true, snapshot: snap(91, { checked_at: '2027-03-01T00:20:00Z', ci: checksOf(['lint', 'pass'], ['unit', 'pass']) }) } : { cards: [] }))
+    const key = 'pr:acme/api#91'
+    const live = (t: unknown) => {
+      const u = unitByKey(t, key)
+      expect(findAll(get(u, byCls('fc-vf-ck-grid')), n => n.props['aria-live'] !== undefined)).toEqual([])
+      expect(findAll(get(u, byAttr('data-node', 'checks')), n => n.props['aria-live'] !== undefined)).toEqual([])
+      return findAll(get(u, hasCls('fc-vf-gate')), n => n.props['aria-live'] !== undefined).map(h => [h.node.props['role'], h.node.props['aria-live'], h.node.props['aria-atomic'], h.node.props['className'], normText(h.node)])
+    }
+    const region = (text: string) => [['status', 'polite', 'true', 'fc-sr', text]]
+    expect(live(tree)).toEqual(region(''))
+    m.render()
+    expect(live(m.render())).toEqual(region(''))
+    fire(refreshBtn(unitByKey(m.render(), key)))
+    await flush()
+    m.render()
+    const said = region('Merge Gate Ready: CI Passed 2/2, Reviews Approved, Branch Up to date')
+    expect(live(m.render())).toEqual(said)
+    expect(live(m.render())).toEqual(said)
+  })
+
+  test('a settled Refresh newer than the poll clears the open gate card; a later open poll restores it', async () => {
+    const { m, tree } = mount(path => (path.endsWith('/refresh-gate') ? { ok: true, snapshot: snap(91, { state: 'merged', checked_at: '2027-03-01T00:20:00Z' }) } : { cards: [] }))
+    const key = 'pr:acme/api#91'
+    const gateCard = () => find(unitByKey(m.render(), key), hasCls('fc-vf-gate'))
+    fire(refreshBtn(unitByKey(tree, key)))
+    await flush()
+    expect(gateCard()).toBeNull()
+    env.queryData = { ...env.queryData, cards: poll([snap(91, { checked_at: '2027-03-01T00:30:00Z', ci: checksOf(['lint', 'fail']) }), unreachable]) }
+    expect(normText(get(must(gateCard()).node, byCls('fc-vf-ck-pill')))).toBe('Blocked')
+  })
+
   test('an out-of-order (older) Refresh response is discarded', async () => {
     const { m, tree } = mount(path => (path.endsWith('/refresh-gate') ? { ok: true, snapshot: snap(91, { checked_at: '2027-03-01T00:01:00Z', ci: checksOf(['lint', 'pass']) }) } : { cards: [] }))
     fire(refreshBtn(unitByKey(tree, 'pr:acme/api#91')))
@@ -353,9 +383,13 @@ describe('live Merge Gate card', () => {
       await flush()
       const u = unitByKey(m.render(), 'pr:acme/api#91')
       expect(normText(get(u, byCls('fc-sb-detail-note')))).toBe('Refresh is not available on this gateway; the gate updates on the next poll.')
-      expect(must(refreshBtn(u)).node.props['disabled']).toBe(true)
+      expect([must(refreshBtn(u)).node.props['disabled'], must(refreshBtn(u)).node.props['aria-busy']]).toEqual([true, undefined])
       expect(cells(u)[0]?.[1]).toBe('fail')
     }
+    // The icon spins only while a request is in flight, never on a permanently disabled Refresh.
+    expect(STYLES).toContain('.fc-sb-btn.fc-sb-refresh[aria-busy="true"] .fc-sb-ico { animation: fc-sb-rot 1s linear infinite; }')
+    expect(STYLES).toContain('@media (prefers-reduced-motion: reduce) { .fc-sb-btn.fc-sb-refresh[aria-busy="true"] .fc-sb-ico { animation: none; } }')
+    expect(STYLES).not.toMatch(/fc-sb-refresh:disabled[^{]*\.fc-sb-ico/)
     const down = mount(path => {
       if (path.endsWith('/refresh-gate')) throw Object.assign(new Error('HTTP 502'), { status: 502, body: { detail: { ok: false, error: 'Merge Gate refresh failed', snapshot: snap(91, { ok: false, head_sha: null, checked_at: '2027-03-01T00:30:00Z', ci: { checks: [] } }) } } })
       return { cards: [] }

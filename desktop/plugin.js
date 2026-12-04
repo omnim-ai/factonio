@@ -1759,8 +1759,8 @@ button.fc-sb-lg-row:hover { background: var(--ui-row-hover-background); }
 .fc-sb-btn.fc-sb-refresh:hover:not(:disabled) { color: var(--ui-text-primary); }
 .fc-sb-btn.fc-sb-refresh:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 1px; }
 .fc-sb .fc-sb-btn.fc-sb-refresh:disabled { opacity: 1; cursor: default; background: transparent; color: var(--ui-text-tertiary); border-style: dashed; }
-.fc-sb-btn.fc-sb-refresh:disabled .fc-sb-ico { animation: fc-sb-rot 1s linear infinite; }
-@media (prefers-reduced-motion: reduce) { .fc-sb-btn.fc-sb-refresh:disabled .fc-sb-ico { animation: none; } }
+.fc-sb-btn.fc-sb-refresh[aria-busy="true"] .fc-sb-ico { animation: fc-sb-rot 1s linear infinite; }
+@media (prefers-reduced-motion: reduce) { .fc-sb-btn.fc-sb-refresh[aria-busy="true"] .fc-sb-ico { animation: none; } }
 
 /* the one contextual detail popover, inline beneath its spine stage: an upward caret, an inset accent bar */
 .fc-sb-detail { --fc-detail-edge: color-mix(in srgb, var(--fc-tone, var(--ui-stroke-primary, var(--ui-stroke-secondary))) 45%, var(--ui-stroke-primary, var(--ui-stroke-secondary))); position: relative; overflow: visible; margin-left: 16px; min-width: 0; display: flex; flex-direction: column; gap: 6px; padding: 7px 8px 7px 11px; border: 1px solid var(--fc-detail-edge); border-radius: 6px; --fc-detail-bg: linear-gradient(var(--ui-bg-card, transparent), var(--ui-bg-card, transparent)), var(--ui-bg-elevated, var(--ui-bg-sidebar)); background: var(--fc-detail-bg); font-size: 11.5px; }
@@ -6969,7 +6969,8 @@ function emptyCiCell(snap, ref) {
 }
 function deriveCiCell(snap, rows, ref) {
   const counted = rows.filter((r) => r.status !== "skipped");
-  if (!counted.length)
+  const truncated = recordOr(snap.ci).checks_truncated === true;
+  if (!counted.length && !truncated)
     return emptyCiCell(snap, ref);
   const n = (s) => counted.filter((r) => r.status === s).length;
   const failed = counted.filter((r) => r.status === "fail" && !r.optional).length;
@@ -6977,6 +6978,8 @@ function deriveCiCell(snap, rows, ref) {
   const durationS = longest(counted);
   if (failed)
     return cell("ci", "fail", `${failed} failed`, { detail: `${failed} of ${counted.length} failed`, durationS });
+  if (truncated)
+    return cell("ci", "unknown", "Incomplete", { sub: "The forge reported more checks than were kept; the rest are unknown, so CI cannot read as passed.", durationS });
   if (n("running"))
     return cell("ci", "running", `Running ${ratio}`, { durationS });
   if (n("queued") || ROLLUP_WAITING.has(recordOr(snap.ci).head_rollup_state))
@@ -7069,12 +7072,13 @@ function shouldApplyRefreshResponse(sent, now, snap) {
   return at !== null && (shown === null || at >= shown);
 }
 function snapshotFitsPin(snap, pin) {
-  if (snap.ok === true)
-    return !isSnapshotOutdated(snap, pin.head, pin.buildAt);
+  return snap.ok === true ? !isSnapshotOutdated(snap, pin.head, pin.buildAt) : errorFitsHead(snap, pin.head);
+}
+function errorFitsHead(snap, unitHead) {
   if (snap.head_sha === null || snap.head_sha === undefined)
     return true;
   const head = fullSha(snap.head_sha);
-  return head !== null && (pin.head === null || head === pin.head);
+  return head !== null && (unitHead === null || head === unitHead);
 }
 var refreshGatePath = (slug, changeId) => `/changes/${encodeURIComponent(slug)}/${changeId}/refresh-gate`;
 function jsonOr(v) {
@@ -7098,10 +7102,11 @@ function snapshotFor(raw, u) {
   return isPlainRecord(raw) && REMOTE_FORGES.has(s.forge) && s.change_id === u.number && same && isoOrNull(s.checked_at) ? raw : null;
 }
 function pickSnapshot(snapshots, u) {
+  const head = unitHeadSha(u.cards);
   let best = null;
   for (const raw of arrayOr(snapshots)) {
     const s = snapshotFor(raw, u);
-    if (s && (!best || trailMs(s.checked_at) > trailMs(best.checked_at)))
+    if (s && (s.ok === true || errorFitsHead(s, head)) && (!best || trailMs(s.checked_at) > trailMs(best.checked_at)))
       best = s;
   }
   return best;
@@ -7127,14 +7132,12 @@ function receiptCells(checks, head) {
 function snapshotCells(snap, head, buildAt, ref) {
   if (snap.ok !== true)
     return { ci: unknownCell("ci"), reviews: unknownCell("reviews"), branch: unknownCell("branch"), checks: [] };
-  const reviews = deriveReviewsCell(snap.reviews);
-  const branch = deriveBranchCell(snap.branch);
   if (isSnapshotOutdated(snap, head, buildAt)) {
     const sub = head ? `No CI results for head ${head.slice(0, 7)} yet; earlier results no longer count.` : "No CI results for the current Build yet; earlier results no longer count.";
-    return { ci: cell("ci", "outdated", "Outdated", { sub }), reviews, branch, checks: [] };
+    return { ci: cell("ci", "outdated", "Outdated", { sub }), ...NOT_CHECKED, checks: [] };
   }
   const checks = sortGateChecks(recordOr(snap.ci).checks);
-  return { ci: deriveCiCell(snap, checks, ref), reviews, branch, checks };
+  return { ci: deriveCiCell(snap, checks, ref), reviews: deriveReviewsCell(snap.reviews), branch: deriveBranchCell(snap.branch), checks };
 }
 function gateCells(snap, u, legacy, pin) {
   if (snap)
@@ -13817,6 +13820,23 @@ function CheckCellItem({ c }) {
     ]
   });
 }
+function ChangeAnnouncer({ text }) {
+  const lastRef = useRef(text);
+  const [said, setSaid] = useState("");
+  useEffect(() => {
+    if (lastRef.current === text)
+      return;
+    lastRef.current = text;
+    setSaid(text);
+  }, [text]);
+  return /* @__PURE__ */ jsx37("span", {
+    className: "fc-sr",
+    role: "status",
+    "aria-live": "polite",
+    "aria-atomic": "true",
+    children: said
+  });
+}
 function CheckGroupCard(p) {
   return /* @__PURE__ */ jsxs34("div", {
     className: p.className ? `fc-vf-stage fc-vf-checks ${p.className}` : "fc-vf-stage fc-vf-checks",
@@ -13834,6 +13854,9 @@ function CheckGroupCard(p) {
           c
         }, c.key))
       }, "g"),
+      p.announce === undefined ? null : /* @__PURE__ */ jsx37(ChangeAnnouncer, {
+        text: p.announce
+      }, "sr"),
       p.children
     ]
   });
@@ -15064,6 +15087,7 @@ function gateCard(p, g) {
     head,
     label: "Merge Gate",
     cells: [gateCell(g.ci), gateCell(g.reviews), gateCell(g.branch)],
+    announce: `Merge Gate ${g.pill}: CI ${g.ci.value}, Reviews ${g.reviews.value}, Branch ${g.branch.value}`,
     data: { "data-state": p.flow.gate.state, "data-pill": g.pill.toLowerCase() },
     children: sweep(run)
   }, "gate");
@@ -15219,7 +15243,7 @@ function useGateRefresh(ui, unit) {
   const inFlightRef = useRef(false);
   const pinRef = useRef(null);
   const base = unit.mergeGate ?? null;
-  const gate = base && override ? resolveUnitMergeGate(unit, [override, ...arrayOr(ui.meta?.change_gates)], isLegacyGateMeta(ui.meta)) ?? base : base;
+  const gate = base && override ? resolveUnitMergeGate(unit, [override, ...arrayOr(ui.meta?.change_gates)], isLegacyGateMeta(ui.meta)) : base;
   const pin = gate ? { head: gate.head, buildAt: gate.buildAt, checkedAt: gate.checkedAt } : null;
   useEffect(() => {
     pinRef.current = pin ? { ...pin, epoch: epochRef.current } : null;

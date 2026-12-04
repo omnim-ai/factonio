@@ -95,15 +95,18 @@ function emptyCiCell(snap: ChangeGateSnapshot, ref: string): GateCell {
   return cell('ci', 'pending', 'Waiting', { sub: 'Required checks have not reported for this head yet.' })
 }
 
-/** The CI cell of a pinned snapshot: skipped checks are listed but never counted (`passed / counted`). */
+/** The CI cell of a pinned snapshot: skipped checks are listed but never counted (`passed / counted`). A truncated
+ *  list (the forge returned more checks than were kept) never reads a count unless a kept check already failed. */
 export function deriveCiCell(snap: ChangeGateSnapshot, rows: readonly GateCheckRow[], ref: string): GateCell {
   const counted = rows.filter(r => r.status !== 'skipped')
-  if (!counted.length) return emptyCiCell(snap, ref)
+  const truncated = recordOr(snap.ci).checks_truncated === true
+  if (!counted.length && !truncated) return emptyCiCell(snap, ref)
   const n = (s: string) => counted.filter(r => r.status === s).length
   const failed = counted.filter(r => r.status === 'fail' && !r.optional).length
   const ratio = `${n('pass')}/${counted.length}`
   const durationS = longest(counted)
   if (failed) return cell('ci', 'fail', `${failed} failed`, { detail: `${failed} of ${counted.length} failed`, durationS })
+  if (truncated) return cell('ci', 'unknown', 'Incomplete', { sub: 'The forge reported more checks than were kept; the rest are unknown, so CI cannot read as passed.', durationS })
   if (n('running')) return cell('ci', 'running', `Running ${ratio}`, { durationS })
   if (n('queued') || ROLLUP_WAITING.has(recordOr(snap.ci).head_rollup_state)) return cell('ci', 'pending', `Waiting ${ratio}`, { durationS })
   return cell('ci', 'pass', `Passed ${ratio}`, { durationS })
@@ -209,10 +212,14 @@ export function shouldApplyRefreshResponse(sent: RefreshPin, now: RefreshPin, sn
 }
 
 function snapshotFitsPin(snap: ChangeGateSnapshot, pin: RefreshPin): boolean {
-  if (snap.ok === true) return !isSnapshotOutdated(snap, pin.head, pin.buildAt)
+  return snap.ok === true ? !isSnapshotOutdated(snap, pin.head, pin.buildAt) : errorFitsHead(snap, pin.head)
+}
+
+// An error snapshot may omit its head, but never names another (or a malformed) one.
+function errorFitsHead(snap: ChangeGateSnapshot, unitHead: string | null): boolean {
   if (snap.head_sha === null || snap.head_sha === undefined) return true
   const head = fullSha(snap.head_sha)
-  return head !== null && (pin.head === null || head === pin.head)
+  return head !== null && (unitHead === null || head === unitHead)
 }
 
 /** `POST /changes/{slug}/{change_id}/refresh-gate`. */
@@ -252,12 +259,14 @@ function snapshotFor(raw: unknown, u: GateUnitInput): ChangeGateSnapshot | null 
   return isPlainRecord(raw) && REMOTE_FORGES.has(s.forge) && s.change_id === u.number && same && isoOrNull(s.checked_at) ? (raw as ChangeGateSnapshot) : null
 }
 
-/** The newest matching snapshot (by `checked_at`) among the workstream's `change_gates`. */
+/** The newest matching snapshot (by `checked_at`) among the workstream's `change_gates`; an error snapshot naming
+ *  another head than the Unit's never displaces it (as on Refresh). */
 export function pickSnapshot(snapshots: unknown, u: GateUnitInput): ChangeGateSnapshot | null {
+  const head = unitHeadSha(u.cards)
   let best: ChangeGateSnapshot | null = null
   for (const raw of arrayOr(snapshots)) {
     const s = snapshotFor(raw, u)
-    if (s && (!best || trailMs(s.checked_at)! > trailMs(best.checked_at)!)) best = s
+    if (s && (s.ok === true || errorFitsHead(s, head)) && (!best || trailMs(s.checked_at)! > trailMs(best.checked_at)!)) best = s
   }
   return best
 }
@@ -299,14 +308,13 @@ function receiptCells(checks: UnitChecks | null, head: string | null): GateCells
 
 function snapshotCells(snap: ChangeGateSnapshot, head: string | null, buildAt: number | null, ref: string): GateCells {
   if (snap.ok !== true) return { ci: unknownCell('ci'), reviews: unknownCell('reviews'), branch: unknownCell('branch'), checks: [] }
-  const reviews = deriveReviewsCell(snap.reviews)
-  const branch = deriveBranchCell(snap.branch)
+  // An unpinned snapshot's Reviews / Branch no longer count either: Not checked, so it reads Waiting, never Blocked.
   if (isSnapshotOutdated(snap, head, buildAt)) {
     const sub = head ? `No CI results for head ${head.slice(0, 7)} yet; earlier results no longer count.` : 'No CI results for the current Build yet; earlier results no longer count.'
-    return { ci: cell('ci', 'outdated', 'Outdated', { sub }), reviews, branch, checks: [] }
+    return { ci: cell('ci', 'outdated', 'Outdated', { sub }), ...NOT_CHECKED, checks: [] }
   }
   const checks = sortGateChecks(recordOr(snap.ci).checks)
-  return { ci: deriveCiCell(snap, checks, ref), reviews, branch, checks }
+  return { ci: deriveCiCell(snap, checks, ref), reviews: deriveReviewsCell(snap.reviews), branch: deriveBranchCell(snap.branch), checks }
 }
 
 function gateCells(snap: ChangeGateSnapshot | null, u: GateUnitInput, legacy: boolean, pin: { head: string | null; buildAt: number | null; ref: string }): GateCells {

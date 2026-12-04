@@ -175,7 +175,7 @@ function gateCard(p: SpineProps, g: UnitMergeGate) {
     <span key="l" className="fc-vf-l">{'Merge Gate'}</span>,
     <span key="w" className="fc-vf-ck-pill" data-tone={g.tone}>{g.pill}</span>
   ], `Merge Gate ${g.pill}`)
-  return <CheckGroupCard key="gate" node="gate" className="fc-vf-gate" cols={3} tone={g.tone} running={run} head={head} label="Merge Gate" cells={[gateCell(g.ci), gateCell(g.reviews), gateCell(g.branch)]} data={{ 'data-state': p.flow.gate.state, 'data-pill': g.pill.toLowerCase() }}>
+  return <CheckGroupCard key="gate" node="gate" className="fc-vf-gate" cols={3} tone={g.tone} running={run} head={head} label="Merge Gate" cells={[gateCell(g.ci), gateCell(g.reviews), gateCell(g.branch)]} announce={`Merge Gate ${g.pill}: CI ${g.ci.value}, Reviews ${g.reviews.value}, Branch ${g.branch.value}`} data={{ 'data-state': p.flow.gate.state, 'data-pill': g.pill.toLowerCase() }}>
     {sweep(run)}
   </CheckGroupCard>
 }
