@@ -877,7 +877,7 @@ def _seed_mode_cards(db_path: Path, now_ts: float, report: Path) -> None:
 
 # Additive fail-closed enrichment: no registered repo and no merged `merge_pr` rows.
 _UNENRICHED = {
-    "max_retries": None, "merged_prs": [], "mechanical_verifications": [],
+    "repo": None, "max_retries": None, "merged_prs": [], "mechanical_verifications": [],
     "closed": False, "closed_reason": None, "units": {}, "planned_units": None, "governing_trail": [],
     # Opt-in `summaries.db` fields: empty while no summary row exists.
     "display_name": None, "unit_names": {}, "panel_summaries": {}, "gate_summaries": {},
@@ -1092,6 +1092,7 @@ class TestWorkstreamEnrichment(unittest.TestCase):
             before = db.read_bytes()
             self.assertEqual(trail.workstream_repos_from_trail(["ws", "ws-leak", "ws-merge", "", "ws-none"]),
                              {"ws": "acme-api", "ws-leak": "acme-ok"})
+            self.assertEqual(trail.workstream_repos_from_trail(["ws", "ws-leak"], fail_closed=True)["ws-leak"], "[redacted]")
             self.assertEqual(db.read_bytes(), before)
             self.assertEqual(trail.workstream_repos_from_trail([]), {})
             corrupt = home / "corrupt.db"

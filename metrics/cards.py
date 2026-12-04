@@ -33,7 +33,7 @@ from ..store_kanban import (
     read_snapshot,
 )
 from ..trail import merge_live_gates
-from ..validators import OWNER_REPO_RE, SLUG_RE, safe_workstream_dirname
+from ..validators import OWNER_REPO_RE, SLUG_RE, safe_workstream_dirname, validate_repo_path
 from ..verification import (
     card_targets,
     card_verdict,
@@ -48,6 +48,7 @@ from ..verification import (
     text_or_none,
 )
 from ..vocabulary import (
+    HOLDOUT_REDACTED,
     INCONCLUSIVE_VERDICTS,
     PLUGIN_ID,
     REJECT_VERDICTS,
@@ -222,6 +223,15 @@ def _body_repo(card: Mapping[str, Any]) -> Optional[str]:
     return match.group(1).strip() if match else None
 
 
+def _repo_needles(cards_newest_first: Sequence[Mapping[str, Any]], trail_repo: Optional[str]) -> Iterable[Optional[str]]:
+    """The shared repo resolution chain: each card's PR / local target then ``- Repository:`` stamp, then the
+    trail slug (the registered workstream prefix is the callers' last fallback)."""
+    for card in cards_newest_first:
+        yield _card_repo(card)
+        yield _body_repo(card)
+    yield trail_repo
+
+
 def _resolve_repo_max_retries(
     workstream: str,
     cards_for_workstream: Sequence[Mapping[str, Any]],
@@ -238,6 +248,7 @@ def _resolve_repo_max_retries(
     card_infos = (
         _registered_repo(needle, repos) for card in cards_for_workstream for needle in (_card_repo(card), _body_repo(card))
     )
+    # Not `_repo_needles`: an empty (falsy) card-matched entry must still fall through to the trail slug.
     info = (
         next((i for i in card_infos if i is not None), None)
         or _registered_repo(trail_repo, repos)
@@ -247,6 +258,38 @@ def _resolve_repo_max_retries(
         return None
     # A present key is authoritative (explicit null fails closed); only an omitted key inherits the default.
     return resolve_repo_max_retries(info, default_max=default_max)
+
+
+def _repo_path(value: Any) -> Optional[str]:
+    try:
+        return validate_repo_path(value)
+    except ValueError:
+        return None
+
+
+def _resolve_workstream_repo(
+    workstream: str,
+    cards_for_workstream: Sequence[Mapping[str, Any]],
+    trail_repo: Optional[str],
+    repos: Mapping[str, Any],
+) -> Optional[str]:
+    """Public ``owner/repo`` of the workstream, PR or not: the first `_repo_needles` value that is (or names a
+    registered slug of) a valid repo path, else the registered repo whose prefix names the workstream.
+
+    Fails closed to ``None`` when nothing resolves or the first barrier-tainted candidate is reached (a
+    ``HOLDOUT_REDACTED`` ``trail_repo`` marks a tainted newest trail slug: no older row or prefix stands in).
+    """
+    for needle in _repo_needles(cards_for_workstream, trail_repo):
+        if needle is None:
+            continue
+        info = _registered_repo(needle, repos)
+        candidate = info.get("repo") if info is not None else needle
+        if needle == HOLDOUT_REDACTED or contains_holdout_reference(needle) or contains_holdout_reference(candidate):
+            return None
+        if (repo := _repo_path(candidate)) is not None:
+            return repo
+    info = _workstream_prefix_repo(workstream.lower(), repos)
+    return _repo_path(info.get("repo")) if info is not None else None
 
 
 def _repo_cards(snapshot: WorkstreamSnapshot, page_cards: Sequence[Mapping[str, Any]]) -> Sequence[Mapping[str, Any]]:
@@ -278,15 +321,16 @@ def _repo_aliases(repos: Mapping[str, Any]) -> dict[str, str]:
     return aliases
 
 
-def _registry_snapshot() -> tuple[dict[str, Any], Any]:
-    """``(repos, default_max_retries)`` read-only from the root profile; fail-closed ``({}, None)``."""
+def _registry_snapshot() -> tuple[Optional[dict[str, Any]], Any]:
+    """``(repos, default_max_retries)`` read-only from the root profile; fail-closed ``(None, None)`` when the
+    registry is unreadable (an absent ``repos.json`` reads as ``{}``)."""
     try:
         repos = _facade().list_repos()
         default_max = _facade().resolve_default_max_retries()
     except (ImportError, OSError, ValueError, TypeError) as exc:  # the enrichment degrades; /cards never fails
         _facade().logger.debug("factonio metrics: repo registry unavailable: %s", exc)
-        return {}, None
-    return (repos if isinstance(repos, dict) else {}), default_max
+        return None, None
+    return (repos if isinstance(repos, dict) else None), default_max
 
 
 _UNIT_FIELDS = (
@@ -411,7 +455,7 @@ def _resolve_workstreams(
     assignee: str = WORKER_PROFILE,
     snapshots: Optional[Mapping[str, WorkstreamSnapshot]] = None,
 ) -> dict[str, dict[str, Any]]:
-    """``{workstream: {mode, read_only, report_exists, max_retries, merged_prs,
+    """``{workstream: {mode, read_only, report_exists, repo, max_retries, merged_prs,
     mechanical_verifications, closed, closed_reason, units, planned_units, governing_trail}}``; ``mechanical_verifications`` merges completed receipts with
     active live Mechanical Verification progress per ``(repo_slug, target)`` (`merge_live_gates`); ``governing_trail``
     is every panel, design and merged-PR `trail.db` row of the workstream, unwindowed and projected to its allowlisted
@@ -427,8 +471,10 @@ def _resolve_workstreams(
             snapshots = _load_snapshots(conn, db_path, workstream_ids, assignee)
     trail_modes = _facade().workstream_modes_from_trail(workstream_ids, db_path=trail_db)
     runs_root = _facade().get_root_hermes_home_path() / "plugin-data" / PLUGIN_ID / "runs"
-    repos, default_max = _registry_snapshot() if workstream_ids else ({}, None)
+    registry, default_max = _registry_snapshot() if workstream_ids else ({}, None)
+    repos = registry if registry is not None else {}
     trail_repos = _facade().workstream_repos_from_trail(workstream_ids, db_path=trail_db)
+    newest_trail_repos = _facade().workstream_repos_from_trail(workstream_ids, db_path=trail_db, fail_closed=True)
     # Merge correlation spans every workstream card, so closure never depends on the displayed page (`limit`).
     snapshot_rows = [row for snap in snapshots.values() if snap is not None for row in snap[0]]
     merged = _facade().merged_prs_from_trail(
@@ -450,8 +496,15 @@ def _resolve_workstreams(
         if mode == "investigate":
             entry["read_only"] = True
             entry["report_exists"] = _report_exists(runs_root, workstream)
+        repo_cards = _repo_cards(snapshot, page_by_workstream.get(workstream, []))
+        # Fail closed before any fallback: an unreadable snapshot, `repos.json` or `trail.db` (governing ``None``).
+        stores_readable = snapshot is not None and registry is not None and governing.get(workstream) is not None
+        entry["repo"] = (
+            _resolve_workstream_repo(workstream, repo_cards, newest_trail_repos.get(workstream), repos)
+            if stores_readable else None
+        )
         entry["max_retries"] = _resolve_repo_max_retries(
-            workstream, _repo_cards(snapshot, page_by_workstream.get(workstream, [])), trail_repos.get(workstream), repos, default_max
+            workstream, repo_cards, trail_repos.get(workstream), repos, default_max
         )
         entry["merged_prs"] = merged.get(workstream, [])
         entry["mechanical_verifications"] = merge_live_gates(gates.get(workstream, []), live.get(workstream, []))
@@ -653,7 +706,7 @@ def _status_unresolved(
     if named:
         snapshots = _load_snapshots(conn, db_path, named, assignee)
         snapshot_rows = [row for snap in snapshots.values() if snap is not None for row in snap[0]]
-        registry = repos if repos is not None else _registry_snapshot()[0]
+        registry = repos if repos is not None else (_registry_snapshot()[0] or {})
         merged = _facade().merged_prs_from_trail(
             named, card_prs_by_workstream=_collect_card_prs_by_workstream([*cards, *snapshot_rows]),
             repo_aliases=_repo_aliases(registry), db_path=trail_db,

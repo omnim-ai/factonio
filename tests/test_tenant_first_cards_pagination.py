@@ -389,6 +389,35 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
         self.assertEqual((stray["has_stray_running"], stray["can_archive"], stray["state"]), (True, False, "active"))
         self.assertEqual(empty_session()["counts"]["total_cards"], 0)
 
+    def test_repo_prefers_resolved_meta_then_normalized_longest_prefix(self):
+        cards = [_wire("d", "define", at=1)]
+        cases = [
+            ({"repo": "acme/web"}, ["acme/api"], "acme/web"),          # resolved pre-PR repo wins
+            ({"repo": "acme/holdout-x"}, ["acme/api"], None),          # tainted resolved value: fail closed
+            ({"repo": "not a repo"}, ["acme/api"], None),              # malformed resolved value: fail closed
+            ({"repo": None}, ["acme/api"], None),                      # served null is authoritative
+            ({}, ["Acme/API"], "Acme/API"),                            # legacy meta: case-insensitive prefix
+            (None, ["acme/api", "acme/api-v2"], "acme/api-v2"),        # longest prefix wins
+            (None, ["acme/my.api"], None),                              # `acme-my-api-` does not prefix
+            (None, ["acme/holdout-api", "x", 7], None),                 # tainted / invalid candidates skipped
+        ]
+        for meta, repos, expected in cases:
+            with self.subTest(meta=meta, repos=repos):
+                self.assertEqual(self._ws(cards, meta, workstream="acme-api-v2-feature", repos=repos)["repo"],
+                                 expected)
+        self.assertEqual(self._ws(cards, None, workstream="acme-my-api-x", repos=["acme/my.api"])["repo"],
+                         "acme/my.api")
+        self.assertEqual(self._ws(cards, {}, workstream="ACME-API-feature", repos=["acme/api"])["repo"], "acme/api")
+        self.assertIsNone(self._ws(cards, None, workstream="acme-api-", repos=["acme/api"])["repo"])
+
+    def test_empty_card_matched_registry_entry_falls_through_to_trail_budget(self):
+        from factonio.metrics.cards import _resolve_repo_max_retries
+
+        repos = {"acme-empty": {}, "acme-api": {"repo": "acme/api", "max_fix_rounds": 5}}
+        cards = [{"pr": {"repo": "acme-empty", "pr_number": 1}}]
+        self.assertEqual(_resolve_repo_max_retries("zz-x", cards, "acme-api", repos, 4), 5)
+        self.assertEqual(_resolve_repo_max_retries("acme-api-x", cards, None, repos, 4), 5)
+
     def test_local_branch_ready_to_publish_and_panel_consensus(self):
         target = {"repo": "acme/api", "branch": "feat/x", "head_sha": SHA}
         lanes = [_wire(f"v{i}", "verify-code", at=2 + i, local_target=target, verdict="pass", panel_id="vp_1",
@@ -607,6 +636,127 @@ class TestWorkstreamsApi(unittest.TestCase):
             self.assertEqual(len(limited["cards"]), 1)
             self.assertEqual(set(limited["workstreams"]), {"acme-api-alpha", "acme-api-beta", "acme-api-sub"})
             self.assertEqual(client.get("/api/plugins/factonio/cards?limit=2001").status_code, 422)
+
+    def _seed_repo_board(self, home: Path, cards: dict[str, tuple[str, Any]], registry: Any) -> Path:
+        """``{workstream: (card body, run metadata)}`` running define cards in ``sess_r`` plus a ``repos.json``."""
+        data = home / "plugin-data" / "factonio"
+        data.mkdir(parents=True)
+        (data / "repos.json").write_text(registry if isinstance(registry, str) else json.dumps(registry), "utf-8")
+        now = time.time() - 1_000.0
+        with contextlib.closing(_init_kanban_db(home / "kanban.db")) as conn:
+            for i, (ws, (body, run_meta)) in enumerate(cards.items()):
+                _insert_card(conn, task_id=f"t_{i}", title="[define] D", workstream=ws, session_id="sess_r",
+                             skill="factonio:define", created_at=now + i, status="running", body=body,
+                             run_meta=run_meta)
+            conn.commit()
+        return data
+
+    def test_pre_pr_repo_resolves_in_chain_order_and_fails_closed(self):
+        from factonio import metrics, trail
+
+        local = {"publish_policy": "ask", "repo": "acme/local", "branch": "feat/x", "base_branch": "main",
+                 "head_sha": "a" * 40}
+        stamp = "- Repository: `{}` (`/src`)\n".format
+        cards = {  # workstream: (body, run metadata), trail slug, expected repo
+            "ws-stamp": ((stamp("acme/web"), None), "acme-api", "acme/web"),        # card stamp beats trail
+            "ws-local": ((stamp("acme/web"), local), None, "acme/local"),           # local target beats stamp
+            "ws-trail": (("- Repository: `not a repo`\n", None), "acme-api", "acme/api"),  # registered slug
+            "ws-raw": (("", None), "Acme/Raw", "Acme/Raw"),                          # public unregistered path
+            "acme-api-feature": (("", None), None, "acme/api"),                     # registered prefix
+            "ws-none": (("", None), "unregistered-slug", None),
+            "ws-taint": ((stamp("acme/holdout-x"), None), "acme-api", None),        # no fallthrough past taint
+            "ws-taint-slug": (("", None), "taint", None),                           # registered tainted repo
+            "taint-feature": (("", None), None, None),                              # tainted registered prefix
+        }
+        with isolated_hermes_home() as home:
+            data = self._seed_repo_board(home, {ws: c[0] for ws, c in cards.items()},
+                                         {"acme-api": {"repo": "acme/api", "max_retries": 2},
+                                          "taint": {"repo": "acme/holdout-x"}})
+            for ws, (_card, slug, _want) in cards.items():
+                if slug:
+                    trail.log_decision("start_workstream", workstream=ws, repo_slug=slug)
+            stores = [home / "kanban.db", data / "repos.json", trail.trail_db_path()]
+            before = [p.read_bytes() for p in stores]
+            expected = {ws: want for ws, (_c, _s, want) in cards.items()}
+            client = _api_client()
+            with mock.patch.object(metrics, "_open_ro", wraps=metrics.open_kanban_ro) as opener:
+                summary = client.get("/api/plugins/factonio/workstreams?session_id=sess_r").json()
+                self.assertEqual(opener.call_count, 1)
+            self.assertEqual({w["workstream"]: w["repo"] for w in summary["workstreams"]}, expected)
+            for limit in (1, 100):
+                page = client.get(f"/api/plugins/factonio/cards?session_id=sess_r&limit={limit}").json()
+                self.assertEqual({ws: e["repo"] for ws, e in page["workstreams"].items()}, expected, limit)
+            for ws, want in expected.items():
+                scoped = client.get(f"/api/plugins/factonio/cards?workstream={ws}&session_id=sess_r").json()
+                self.assertEqual(scoped["workstreams"][ws]["repo"], want, ws)
+                self.assertTrue(all(c["pr"] is None for c in scoped["cards"]), ws)
+            # The retry budget walks the same chain but only stops at a *registered* repo (the trail slug here).
+            self.assertEqual((page["workstreams"]["ws-stamp"]["max_retries"],
+                              page["workstreams"]["ws-trail"]["max_retries"]), (2, 2))
+            self.assertNotIn("holdout", json.dumps(summary).lower())
+            self.assertEqual([p.read_bytes() for p in stores], before)
+
+    def test_pre_pr_repo_fails_closed_when_the_newest_trail_slug_is_tainted(self):
+        from factonio import trail
+
+        slugs = {  # workstream: start_workstream slugs oldest-first, expected repo
+            "ws-newer-taint": (("acme-api", "acme/holdout-x"), None),  # no older public row stands in
+            "acme-api-taint": (("acme/holdout-x",), None),             # nor a valid registered prefix
+            "ws-older-taint": (("acme/holdout-x", "acme-api"), "acme/api"),
+        }
+        with isolated_hermes_home() as home:
+            self._seed_repo_board(home, dict.fromkeys(slugs, ("", None)), {"acme-api": {"repo": "acme/api",
+                                                                                         "max_retries": 2}})
+            for ws, (logged, _want) in slugs.items():
+                for slug in logged:
+                    trail.log_decision("start_workstream", workstream=ws, repo_slug=slug)
+            client = _api_client()
+            expected = {ws: want for ws, (_logged, want) in slugs.items()}
+            summary = client.get("/api/plugins/factonio/workstreams?session_id=sess_r").json()
+            self.assertEqual({w["workstream"]: w["repo"] for w in summary["workstreams"]}, expected)
+            page = client.get("/api/plugins/factonio/cards?session_id=sess_r").json()
+            self.assertEqual({ws: e["repo"] for ws, e in page["workstreams"].items()}, expected)
+            # The retry budget keeps reading the newest *public* trail slug (and the registered prefix).
+            self.assertEqual({ws: e["max_retries"] for ws, e in page["workstreams"].items()}, dict.fromkeys(slugs, 2))
+            self.assertNotIn("holdout", (json.dumps(summary) + json.dumps(page)).lower())
+
+    def test_pre_pr_repo_fails_closed_on_each_unreadable_store(self):
+        registry = json.dumps({"acme-api": {"repo": "acme/api"}})
+        with isolated_hermes_home() as home:
+            data = self._seed_repo_board(home, {"ws-stamp": ("- Repository: `acme/web`\n", None),
+                                                "acme-api-feature": ("", None)}, registry)
+            client = _api_client()
+            healthy = {"ws-stamp": "acme/web", "acme-api-feature": "acme/api"}
+            failed = dict.fromkeys(healthy)
+
+            def repos() -> tuple[dict[str, Any], dict[str, Any]]:
+                summary = client.get("/api/plugins/factonio/workstreams?session_id=sess_r")
+                page = client.get("/api/plugins/factonio/cards?session_id=sess_r")
+                self.assertEqual((summary.status_code, page.status_code), (200, 200), summary.text + page.text)
+                return ({w["workstream"]: w["repo"] for w in summary.json()["workstreams"]},
+                        {ws: e["repo"] for ws, e in page.json()["workstreams"].items()})
+
+            self.assertEqual(repos(), (healthy, healthy))  # absent trail.db is healthy, not unreadable
+            self.assertFalse((data / "trail.db").exists(), "a missing trail.db is never created")
+            (data / "repos.json").write_text("{not json", "utf-8")
+            self.assertEqual(repos(), (failed, failed), "corrupt repos.json")
+            (data / "repos.json").write_text(registry, "utf-8")
+            (data / "trail.db").write_bytes(b"not sqlite" * 50)
+            self.assertEqual(repos(), (failed, failed), "corrupt trail.db")
+            (data / "trail.db").unlink()
+            with mock.patch("factonio.metrics.cards.query_workstreams_cards", return_value=("unreadable", {}, {})):
+                self.assertEqual(repos(), (failed, failed), "unreadable kanban snapshot")
+            self.assertEqual(repos(), (healthy, healthy))
+            before = sorted((p.name, p.read_bytes()) for p in data.iterdir())
+            (home / "kanban.db").chmod(0o000)
+            try:
+                self.assertEqual(repos(), ({}, {}))
+                for ws in healthy:  # a valid registry prefix never stands in for an unreadable kanban.db
+                    resp = client.get(f"/api/plugins/factonio/cards?workstream={ws}")
+                    self.assertEqual((resp.status_code, resp.json()["workstreams"][ws]["repo"]), (200, None), ws)
+            finally:
+                (home / "kanban.db").chmod(0o600)
+            self.assertEqual(sorted((p.name, p.read_bytes()) for p in data.iterdir()), before)
 
     def test_ascii_whitespace_workstreams_are_ungrouped_on_both_routes(self):
         with isolated_hermes_home() as home:
