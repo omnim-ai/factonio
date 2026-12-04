@@ -70,13 +70,25 @@ _GREEN_PIPELINE_STATUSES = ("success", "skipped")
 _LINEAR_MERGE_METHODS = ("ff",)
 
 
-def check_from_job(job: Mapping[str, Any]) -> ChangeCheck:
+def _is_head(value: Any, head_sha: str) -> bool:
+    """Whether ``value`` is a full commit SHA equal (case-insensitively) to the validated lowercase ``head_sha``."""
+    try:
+        return validate_full_sha(value, "sha") == head_sha
+    except ValueError:
+        return False
+
+
+def check_from_job(job: Mapping[str, Any], head_sha: str) -> ChangeCheck:
     """One pipeline job as a `ChangeCheck`; an allowed-to-fail job's failure is ``skipped``, never ``fail``, and a
-    manual job is ``pending`` (it blocks the pipeline) unless it is explicitly allowed to fail."""
+    manual job is ``pending`` (it blocks the pipeline) unless it is explicitly allowed to fail. A job whose
+    ``commit.id`` is present but is not ``head_sha`` is evidence for another commit, so it is ``pending``."""
     optional = job.get("allow_failure") is True
     status = _JOB_STATUSES.get(text_field(job, "status"), "pending")
     if optional and (status == "fail" or text_field(job, "status") == "manual"):
         status = "skipped"
+    commit_id = dict_field(job, "commit").get("id")
+    if commit_id is not None and not _is_head(commit_id, head_sha):
+        status = "pending"
     return ChangeCheck(name=text_field(job, "name"), status=status, url=text_field(job, "web_url") or None)
 
 
@@ -223,19 +235,23 @@ class GitLabForgeAdapter:
             forge=self.id, change_id=iid, state=state, head_sha=head_sha, head_branch=summary.head_branch,
             base_branch=summary.base_branch, draft=summary.draft,
             mergeable=_MERGE_STATUSES.get(text_field(mr, "detailed_merge_status")),
-            approved=self._approved(repo, iid), checks=self._pipeline_checks(repo, mr.get("head_pipeline")),
+            approved=self._approved(repo, iid), checks=self._pipeline_checks(repo, mr.get("head_pipeline"), head_sha),
             review_threads=tuple(t for d in self._paged(repo, f"/merge_requests/{iid}/discussions", {})
                                  for t in threads_from_discussion(d)),
             url=summary.url or self.change_url(repo, iid),
         )
 
-    def _pipeline_checks(self, repo: RepoIdentity, pipeline: Any) -> tuple[ChangeCheck, ...]:
+    def _pipeline_checks(self, repo: RepoIdentity, pipeline: Any, head_sha: str) -> tuple[ChangeCheck, ...]:
         pipeline_id = pipeline.get("id") if isinstance(pipeline, dict) else None
         if not isinstance(pipeline_id, int) or isinstance(pipeline_id, bool):
             return ()
+        if not _is_head(pipeline.get("sha"), head_sha):
+            # A head_pipeline not proven to run on the MR head (stale, missing or malformed sha) is never evidence
+            # for it: its jobs are not read and the change stays blocked until a pipeline for head_sha exists.
+            return (ChangeCheck(name="pipeline", status="pending", url=text_field(pipeline, "web_url") or None),)
         project = self._pipeline_project(repo, pipeline.get("project_id"))
         jobs = self._paged(repo, f"/pipelines/{pipeline_id}/jobs", {}, project=project)
-        checks = tuple(check_from_job(job) for job in jobs)
+        checks = tuple(check_from_job(job, head_sha) for job in jobs)
         aggregate = pipeline_check(pipeline, checks)
         return checks if aggregate is None else (*checks, aggregate)
 
