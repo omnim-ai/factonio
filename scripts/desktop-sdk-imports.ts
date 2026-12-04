@@ -26,7 +26,8 @@ export interface Violation {
     | "sdk-free-pure-core"
     | "sdk-runtime-only-in-api"
     | "pure-test-seeded-fc"
-    | "pure-test-no-math-random";
+    | "pure-test-no-math-random"
+    | "no-legacy-nullish-fallback";
   readonly text: string;
 }
 
@@ -123,15 +124,35 @@ function pureTestViolation(node: ts.Node, hasSeed: boolean): Violation["rule"] |
   return undefined;
 }
 
+const LEGACY_NULLISH_PAIRS: ReadonlyMap<string, string> = new Map([
+  ["max_retries", "max_fix_rounds"],
+  ["workstream", "tenant"],
+  ["workstream_mode", "workstream_kind"],
+]);
+
+function propName(node: ts.Expression): string | undefined {
+  return ts.isPropertyAccessExpression(node) ? node.name.text : undefined;
+}
+
+function isLegacyNullishFallback(node: ts.Node): boolean {
+  if (!ts.isBinaryExpression(node) || node.operatorToken.kind !== ts.SyntaxKind.QuestionQuestionToken) return false;
+  const left = propName(node.left);
+  const right = propName(node.right);
+  return left !== undefined && right !== undefined && LEGACY_NULLISH_PAIRS.get(left) === right;
+}
+
 /** Violations in one desktop-src/ file; `file` is the repo-relative POSIX path. */
 export function sdkViolations(file: string, text: string): Violation[] {
   const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKind(file));
   const found: Violation[] = [];
   const checkPureTest = PURE_RE.test(file) && TEST_RE.test(file);
+  const checkLegacyNullish = !TEST_RE.test(file);
   const hasSeed = checkPureTest ? hasNumericSeedProp(source) : false;
   const visit = (node: ts.Node): void => {
     const use = sdkUse(node);
-    const rule = use !== undefined ? ruleFor(file, use) : (checkPureTest ? pureTestViolation(node, hasSeed) : undefined);
+    const rule = use !== undefined
+      ? ruleFor(file, use)
+      : (checkPureTest ? pureTestViolation(node, hasSeed) : (checkLegacyNullish && isLegacyNullishFallback(node) ? "no-legacy-nullish-fallback" : undefined));
     if (rule !== undefined) {
       const line = source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
       found.push({ file, line, rule, text: node.getText(source).split("\n")[0] ?? "" });

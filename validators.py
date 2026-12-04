@@ -15,6 +15,12 @@ from typing import Any, Callable, Mapping, Optional
 
 from .vocabulary import contains_holdout_reference
 
+
+def _safe_repr(value: Any) -> str:
+    """Fail-closed barrier-safe ``repr(value)`` so rejected inputs never echo Holdout references."""
+    raw = repr(value)
+    return "<redacted>" if contains_holdout_reference(raw) else raw
+
 # A full commit id: SHA-1 (40 hex) or SHA-256 (64 hex). Callers lowercase before storing.
 FULL_SHA_RE = re.compile(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}")
 # Lowercase-only alternation for card stamps the orchestrator writes from a validated (lowercased) SHA.
@@ -274,19 +280,19 @@ def validate_full_sha(value: Any, field: str = "expected_head_sha") -> str:
     control character are refused (strip raw ``git`` stdout at the subprocess boundary, never here)."""
     sha = value.lower() if isinstance(value, str) else ""
     if not FULL_SHA_RE.fullmatch(sha):
-        raise ValueError(f"{field} must be a full 40- or 64-character hex commit SHA; got {value!r}")
+        raise ValueError(f"{field} must be a full 40- or 64-character hex commit SHA; got {_safe_repr(value)}")
     return sha
 
 
 def validate_pr_number(value: Any, field: str = "pr_number") -> int:
     if isinstance(value, bool):
-        raise ValueError(f"{field} must be a positive integer; got {value!r}")
+        raise ValueError(f"{field} must be a positive integer; got {_safe_repr(value)}")
     try:
         number = int(value)
     except (TypeError, ValueError):
-        raise ValueError(f"{field} must be a positive integer; got {value!r}") from None
+        raise ValueError(f"{field} must be a positive integer; got {_safe_repr(value)}") from None
     if number < 1 or (isinstance(value, float) and value != number):
-        raise ValueError(f"{field} must be a positive integer; got {value!r}")
+        raise ValueError(f"{field} must be a positive integer; got {_safe_repr(value)}")
     return number
 
 
@@ -312,7 +318,7 @@ def validate_change_id(value: Any, *, forge: str = "github", field: str = "chang
 def validate_retry_limit(value: Any, field: str = "max_retries") -> int:
     """A Retry limit: a real ``int`` (never ``bool``) ``>= 1``; anything else raises ``ValueError``."""
     if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise ValueError(f"{field} must be an integer >= 1; got {value!r}")
+        raise ValueError(f"{field} must be an integer >= 1; got {_safe_repr(value)}")
     return value
 
 
@@ -344,15 +350,15 @@ def validate_default_branch(value: Any) -> str:
     """A plain branch name, never stripped: never a refspec (``:``, leading ``+``), an option (leading ``-``), a range
     (``..``), any ASCII / Unicode whitespace (even leading or trailing), or a control / C1 / line-separator character."""
     if not isinstance(value, str) or not value:
-        raise ValueError(f"default_branch must be a non-empty branch name; got {value!r}")
+        raise ValueError(f"default_branch must be a non-empty branch name; got {_safe_repr(value)}")
     if _CONTROL_CHARS_RE.search(value):
-        raise ValueError(f"default_branch must not contain control characters; got {value!r}")
+        raise ValueError(f"default_branch must not contain control characters; got {_safe_repr(value)}")
     if value[0] in "-+":
-        raise ValueError(f"default_branch must not start with '-' or '+'; got {value!r}")
+        raise ValueError(f"default_branch must not start with '-' or '+'; got {_safe_repr(value)}")
     if ".." in value or ":" in value:
-        raise ValueError(f"default_branch must not contain '..' or ':'; got {value!r}")
+        raise ValueError(f"default_branch must not contain '..' or ':'; got {_safe_repr(value)}")
     if any(ch.isspace() for ch in value):
-        raise ValueError(f"default_branch must not contain whitespace; got {value!r}")
+        raise ValueError(f"default_branch must not contain whitespace; got {_safe_repr(value)}")
     return value
 
 

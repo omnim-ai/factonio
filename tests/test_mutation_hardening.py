@@ -1667,6 +1667,19 @@ class TestUnitRetryClosureHardening(unittest.TestCase):
                                report_exists=True)["closed"])
         self.assertEqual(close("investigate", [*defines, done], [], report_exists=True)["units_total"], 0)
 
+    def test_validator_diagnostics_scrub_holdout_references(self):
+        from factonio import validators
+        from factonio.vocabulary import contains_holdout_reference
+
+        for fn in (validators.validate_full_sha, validators.validate_pr_number, validators.validate_retry_limit):
+            with self.assertRaises(ValueError) as ctx:
+                fn(["holdout/secret"])
+            self.assertFalse(contains_holdout_reference(str(ctx.exception)))
+        for bad_branch in ("-holdout/x", "a..holdout", "holdout x", "holdout\nx", ["holdout/x"]):
+            with self.assertRaises(ValueError) as ctx:
+                validators.validate_default_branch(bad_branch)
+            self.assertFalse(contains_holdout_reference(str(ctx.exception)))
+
 
 if __name__ == "__main__":
     unittest.main()

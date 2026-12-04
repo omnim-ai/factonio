@@ -721,6 +721,17 @@ class TestQualityFloor(unittest.TestCase):
         self.assertTrue(labels, "ci.yml should name the C901 threshold")
         self.assertEqual(set(labels), {max_cc}, f"ci.yml C901 labels {labels} != pyproject max-complexity {max_cc}")
 
+    MAX_AGENTS_MD_BYTES = 1500
+
+    def test_agents_md_stays_within_minimal_byte_budget(self):
+        agents = ROOT / "AGENTS.md"
+        self.assertTrue(agents.is_file())
+        size = agents.stat().st_size
+        self.assertLessEqual(
+            size, self.MAX_AGENTS_MD_BYTES,
+            f"AGENTS.md is {size} bytes (ceiling {self.MAX_AGENTS_MD_BYTES} B); move rules into tests/lints, not prose",
+        )
+
 
 # Test-suite governance: every `tests/test_*.py` belongs to one `.factonio/harness.json` `feature_map` subsystem, and
 # the ratchets below only ever shrink (a grown file, a new oversized file and a stale entry all fail).

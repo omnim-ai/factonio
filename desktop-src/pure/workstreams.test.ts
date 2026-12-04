@@ -515,7 +515,7 @@ describe('partitionWorkstreamUnits', () => {
     expect(partitionWorkstreamUnits([], [], {}, [], null)).toEqual(empty)
     expect(partitionWorkstreamUnits(null, null, null, null, null)).toEqual(empty)
     expect(partitionWorkstreamUnits(bad<Card[]>('x'), null, { max_retries: 0, max_fix_rounds: 4 }, null, null)).toEqual(empty)
-    expect(partitionWorkstreamUnits([null], null, { max_fix_rounds: 2 }, null, null)).toEqual({ ...empty, maxFixRounds: 2 })
+    expect([partitionWorkstreamUnits([null], null, { max_fix_rounds: 2 }, null, null), partitionWorkstreamUnits([null], null, { max_retries: null, max_fix_rounds: 4 }, null, null)]).toEqual([{ ...empty, maxFixRounds: 2 }, empty])
   })
   test('one verified PR unit', () => {
     const cards = [vb(), def, vd(), i1]

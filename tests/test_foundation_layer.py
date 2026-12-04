@@ -800,5 +800,22 @@ class TestWatchdogBatchedQueries(unittest.TestCase):
         self.assertAlmostEqual(activity["last_event"]["t_0001"], now - 60, places=3)
 
 
+class TestValidatorBarrierDiagnostics(unittest.TestCase):
+    def test_rejected_inputs_never_echo_holdout_references_in_value_error(self):
+        from factonio import validators
+        from factonio.vocabulary import contains_holdout_reference
+
+        tainted = ("holdout/private", ["holdout/s1.md"], {"k": "HoLdOuT/x"})
+        for bad in tainted:
+            for fn in (validators.validate_full_sha, validators.validate_pr_number, validators.validate_retry_limit):
+                with self.subTest(fn=fn.__name__, bad=bad), self.assertRaises(ValueError) as ctx:
+                    fn(bad)
+                self.assertFalse(contains_holdout_reference(str(ctx.exception)), str(ctx.exception))
+        for bad_branch in ("-holdout/x", "a..holdout", "holdout bad", "holdout\n1", ["holdout/x"]):
+            with self.subTest(branch=bad_branch), self.assertRaises(ValueError) as ctx:
+                validators.validate_default_branch(bad_branch)
+            self.assertFalse(contains_holdout_reference(str(ctx.exception)), str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

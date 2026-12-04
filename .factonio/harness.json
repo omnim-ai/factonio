@@ -350,10 +350,9 @@
     },
     {
       "id": "skills",
-      "surface": "Bundled & contributor skills",
+      "surface": "Bundled skills",
       "paths": [
-        "skills/**",
-        ".agents/skills/**"
+        "skills/**"
       ],
       "commands": [
         "uv run --with pyyaml python tools/check_repo_integrity.py"

@@ -94,6 +94,12 @@ describe("sdkViolations", () => {
     // Non-pure tests are outside this rule.
     expect(rules("desktop-src/test/x.test.tsx", "const n = Math.random();\n")).toEqual([]);
   });
+
+  test("rejects canonical ?? retired-alias fallbacks in production desktop-src/", () => {
+    expect(rules("desktop-src/pure/x.ts", "export const m = (o: any) => o.max_retries ?? o.max_fix_rounds;\n")).toEqual(["no-legacy-nullish-fallback"]);
+    expect(rules("desktop-src/views/x.tsx", "export const w = (o: any) => o.workstream ?? o.tenant;\n")).toEqual(["no-legacy-nullish-fallback"]);
+    expect(rules("desktop-src/pure/x.ts", "export const m = (o: any) => Object.hasOwn(o, 'max_retries') ? o.max_retries : o.max_fix_rounds;\n")).toEqual([]);
+  });
 });
 
 function fixture(files: Record<string, string>): string {
