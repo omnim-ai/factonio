@@ -1869,11 +1869,12 @@ class TestFixRound4PR57MinimalExecuteCode(TestFixRoundPR57AllowlistTightening):
 
 
 class TestSkillContractRubric(unittest.TestCase):
-    """Mechanical Verification no-duplicate-work and `.factonio/formal/` gate-integrity contracts in bundled skills."""
+    """Mechanical Verification, `.factonio/formal/` gate-integrity and executable-over-prose skill contracts."""
 
     CONTRACT_SKILLS = {
-        "verify-code": ["mechanical_verify_no_rerun", "formal_gate_integrity"],
-        "verify-behavior": ["exploratory_checks_only"],
+        "define": ["executable_checks_over_prose"], "verify-behavior": ["exploratory_checks_only"],
+        "build": ["executable_guards_over_prose", "fail_closed_validation_and_keys"],
+        "verify-code": ["mechanical_verify_no_rerun", "formal_gate_integrity", "agent_prose_bloat_audit"],
         "orchestrator": ["mechanical_verification_gate"],
     }
 
@@ -1897,8 +1898,7 @@ class TestSkillContractRubric(unittest.TestCase):
         for skill, ids in self.CONTRACT_SKILLS.items():
             text = self._skill(skill)
             empty = score_skill_contract(skill, "")
-            self.assertEqual(empty["failed"], ids)
-            self.assertFalse(empty["ok"])
+            self.assertEqual((empty["failed"], empty["ok"]), (ids, False))
             for check in empty["checks"]:
                 self.assertTrue(check["missing"], check["id"])
                 for phrase in check["missing"]:
@@ -1911,7 +1911,7 @@ class TestSkillContractRubric(unittest.TestCase):
     def test_softening_one_contract_phrase_fails_only_that_check_under_every_alias(self):
         from factonio.eval_skills import score_skill_contract
 
-        aliases = {"verify-code": ("verify-code", "verify-diff"),
+        aliases = {"define": ("define",), "build": ("build", "implement"), "verify-code": ("verify-code", "verify-diff"),
                    "verify-behavior": ("verify-behavior", "verify:blackbox"), "orchestrator": ("orchestrator",)}
         for skill in self.CONTRACT_SKILLS:
             text = self._skill(skill)
@@ -1924,7 +1924,7 @@ class TestSkillContractRubric(unittest.TestCase):
     def test_phases_without_contract_and_invalid_inputs(self):
         from factonio.eval_skills import score_skill_contract
 
-        for phase in ("define", "design", "build", "verify-formal"):
+        for phase in ("design", "verify-formal"):
             self.assertEqual(score_skill_contract(phase, ""),
                              {"skill": phase, "ok": True, "passed": [], "failed": [], "checks": []})
         with self.assertRaises(ValueError):

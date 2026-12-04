@@ -249,6 +249,8 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             self.assertIn(needle, text, f"{where} is missing {needle!r}")
 
     def test_define_skill_rigor_sections(self):
+        from factonio.eval_skills import score_skill_contract
+
         text = self._read("skills/define/SKILL.md")
         self._assert_all_in(text, (
             "## Core Principles",
@@ -272,6 +274,9 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self.assertLess(text.index("## Task DAG"), text.index("**Throughput Checkpoint**"))
         self.assertLess(text.index("**Throughput Checkpoint**"), text.index("### 3. Author Hidden Holdout Checks"))
         self.assertIn("Never mention or leak `holdout/` scenarios inside `spec.md`.", text)
+        self.assertEqual(score_skill_contract("define", text)["failed"], [])
+        rung = text.split("### 1d. Core vs. Shell and Verification Rung", 1)[1].split("\n### ", 1)[0]
+        self.assertLess(rung.index("- **Verification Rung:**"), rung.index("- **Executable checks over agent prose:**"))
 
     _DESIGN_STATES = ("`loading/pending`", "`empty/no-results`", "`error/validation`", "`hover`", "`focus-visible`",
                       "`active/pressed`", "`selected/current`", "`disabled/read-only`", "`post-success`")
@@ -359,6 +364,8 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self.assertIn("Never search for, open, or reference any `holdout/` directory", text)
 
     def test_implement_skill_pre_pr_verification_contract_and_spiral_breaker(self):
+        from factonio.eval_skills import score_skill_contract
+
         text = self._read("skills/build/SKILL.md")
         heading = "### 2a. Pre-PR Verification Contract"
         self.assertLess(text.index("### 2. Build and Verify Locally"), text.index(heading))
@@ -374,8 +381,36 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         ), "implement 2a")
         self.assertEqual(len(re.findall(r"^[1-5]\. \*\*", contract, re.M)), 5, "self-audit must have 5 points")
         self.assertNotIn("holdout", contract)
+        self.assertEqual(score_skill_contract("build", text)["failed"], [])
+        self.assertLess(contract.index("- **Executable guards over prose:**"), contract.index("**5-point fail-closed"))
+        boundary = re.search(r"^1\. \*\*Boundary inputs:\*\*.*$", contract, re.M).group(0)
+        self._assert_all_in(boundary, ("validation errors unscrubbed", "nullish-coalescing (`??`)"), "build 2a item 1")
         premise = text.split("### 3c. Attack the Premise (Retry Circuit Breaker)", 1)[1].split("\n### ", 1)[0]
         self.assertIn("**Fix the defect class, not the reproducer:**", premise)
+
+    def test_reversed_executable_over_prose_directives_fail_only_their_contract(self):
+        from factonio.eval_skills import score_skill_contract
+
+        reversals = (  # (skill, check, operative directive, semantic reversal)
+            ("build", "fail_closed_validation_and_keys", "or let nullish-coalescing (`??`) fallbacks onto retired/legacy"
+             " keys mask", "; allow nullish-coalescing (`??`) fallbacks onto retired/legacy keys to mask"),
+            ("build", "fail_closed_validation_and_keys", "never echo raw", "freely echo raw"),
+            ("build", "executable_guards_over_prose", "prefer executable guards", "never prefer executable guards"),
+            ("build", "executable_guards_over_prose", "; delete prose superseded", "; keep prose superseded"),
+            ("verify-code", "agent_prose_bloat_audit", "flag added or bloated", "ignore added or bloated"),
+            ("verify-code", "agent_prose_bloat_audit", "instead of encoding it", "and never encode it"),
+            ("define", "executable_checks_over_prose", "never plan new agent-facing", "freely plan new agent-facing"),
+            ("define", "executable_checks_over_prose", "; assign enforceable rules to executable rungs",
+             "; assign enforceable rules to prose, not executable rungs"),
+            ("define", "executable_checks_over_prose", "and delete superseded prose", "and keep superseded prose"),
+        )
+        aliases = {"build": ("build", "implement"), "verify-code": ("verify-code", "verify-diff"), "define": ("define",)}
+        for skill, check, directive, reversal in reversals:
+            text = self._read(f"skills/{skill}/SKILL.md")
+            self.assertEqual(text.count(directive), 1, directive)
+            for alias in aliases[skill]:
+                with self.subTest(alias=alias, reversal=reversal):
+                    self.assertEqual(score_skill_contract(alias, text.replace(directive, reversal))["failed"], [check])
 
     def test_define_skill_acceptance_md_and_holdout_guardrails(self):
         text = self._read("skills/define/SKILL.md")
@@ -566,6 +601,8 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         checklist = text.split("## Review Checklist", 1)[1].split("\n## ", 1)[0]
         item10 = checklist.split("10. **Gate-Integrity Audit (mandatory):**", 1)[1].split("11. **Mode-specific", 1)[0]
         self.assertIn("**`.factonio/formal/` audit:**", item10)
+        item9 = checklist.split("9. **Comment-slop and lint-suppression audit:**", 1)[1].split("\n10. ", 1)[0]
+        self._assert_all_in(item9, ("**`MUST KILL` rule:**", "**Agent-facing prose audit:**"), "verify-code item 9")
         self.assertIn('"mechanical_verify_receipt"', text.split("## Output Format", 1)[1])
         ref = self._read("skills/verify-code/references/review-reference.md")
         self._assert_all_in(ref, (
@@ -744,6 +781,15 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "hermes factonio metrics --history --json",
         ), "retro blueprint prompt")
         self.assertNotIn("Rule-to-Enforcer", HARNESS_AUDIT_BLUEPRINT_PROMPT)
+        # The ledger is optional prose-only watch state; retros prune dead prose and ablate before keeping text.
+        self.assertNotIn("propose creating it", prompt)
+        self._assert_all_in(prompt, (
+            "only when present", "prose-only watch items strictly", "A missing table is not a finding",
+            "never restate already-enforced CI/test rules in `AGENTS.md`", "Dead-prose pruning", "opened vs left unopened",
+            "pre-registered blinded ablation", "empirical margin over a smaller text set", "never propose a new ledger table",
+        ), "retro prose discipline")
+        self.assertLess(prompt.index("Pruning"), prompt.index("Dead-prose pruning"))
+        self.assertLess(prompt.index("Dead-prose pruning"), prompt.index("5. Prove before adopting"))
         # The ladder is applied before ledger maintenance, and hardening cards precede the trail log.
         self.assertLess(prompt.index("Skill text last"), prompt.index("Ledger maintenance"))
         self.assertLess(prompt.index("Hardening Cards"), prompt.index("Record the outcome with `factonio_log_decision`"))

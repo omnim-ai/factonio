@@ -31,31 +31,32 @@ When the Card carries a `## Mechanical Verification Receipt` section (`d_<id>`) 
 
 ## Earned Fast Path (`## Verification Mode`)
 
-When the Card says `Diff mode: \`fast_path\``, every prerequisite passed fail-closed (list in the reference). Run only the **Gate-Integrity + Intent** pass: the diff touches only the listed pure-core files and no `.factonio/`, CI, dependency, schema, auth or public-API path; nothing was weakened (items 10, 12-14); the change matches the Specification intent. Any doubt or mismatch with the Card's claims escalates to the full checklist. `Diff mode: \`full\`` (or no section) means the full review below.
+When the Card says `Diff mode: \`fast_path\``, every prerequisite passed fail-closed (list in the reference). Run only the **Gate-Integrity + Intent** pass: the diff touches only the listed pure-core files and no `.factonio/`, CI, dependency, schema, auth or public-API path; nothing was weakened (items 10, 12-14); the change matches the Specification intent. Any doubt or mismatch with the Card's claims escalates to the full checklist.
 
 ## Local Unpublished Branch Mode (`publish_policy: ask`)
 
 A Card titled `[verify:code] <owner/repo>@<branch>` carries `branch`, `expected_head_sha`, and `base_branch` instead of a PR number.
 
 - **Exact HEAD check:** `git -C <repo_path> rev-parse refs/heads/<branch>` must equal `expected_head_sha`, else `kanban_block(kind="needs_input", ...)` quoting both SHAs.
-- **Diff:** audit `git -C <repo_path> diff <base_ref>...<head_sha>` (`git -C <repo_path> log <base_ref>..<head_sha>` too).
-- **Skip `gh pr diff` and `factonio_pr_gate`:** there is no PR yet. Never push, open a PR, or call `factonio_publish_pr`.
+- **Diff:** audit `git -C <repo_path> diff <base_ref>...<head_sha>`.
+- **Skip `gh pr diff` and `factonio_pr_gate`:** there is no PR yet. Never call `factonio_publish_pr`.
 - Otherwise unchanged: run tests (only targeted repros under a pinned receipt) in a scratch Worktree at `<head_sha>` (never the Build worker's), apply the whole checklist, and never search for, open, or read any `holdout/` directory. Report `branch`, `base_branch`, and `head_sha` (with `pr_number: null`).
 
 ## Review Checklist
 
 **Brownfield/external Repositories:** judge the diff by the target Repository's own `AGENTS.md`, contributing guides, and idioms; apply items 12-13 (DB-level constraints, Pure Core vs Thin Shell), git `-z` plumbing, and `.factonio/` hooks (only if `.factonio/` exists) where relevant to the diff and stack, never rejecting idiomatic Rails, Django, React, Go, or Rust code for Factonio-internal conventions.
 
-1. **Exact HEAD check:** `factonio_pr_gate(repo, pr_number)`: confirm the live `head_sha` matches the Card's expected SHA (local branch mode: the `rev-parse` check above).
+1. **Exact HEAD check:** `factonio_pr_gate(repo, pr_number)`: confirm the live `head_sha` matches the Card's expected SHA (local branch: the `rev-parse` check above).
 2. **Specification fidelity:** every requirement and non-goal in `spec.md` vs the diff; flag gaps and unrequested scope creep.
 3. **Correctness and edge cases:** boundary values, error paths, concurrency races, resource cleanup, backwards compatibility.
 4. **Security and hygiene:** secret leaks, injection vectors, unsafe shell/SQL construction, path traversal, bypassed validation.
 5. **Test substance:** tests verify real behavior (not mocked tautologies) and cover happy and failure paths; flag gratuitous per-PR test files when an owning domain suite exists, duplicated fixtures, or cross-layer pure-core re-testing.
 6. **Simplicity:** flag unnecessary abstractions, new dead code, or needless indirection.
 7. **Blast-radius proof:** For each non-trivial change, name **the one fact it's safe because of** — beyond grepable callers: schemas/persisted data, wire formats/API keys, lifecycle/teardown, config defaults, downstream consumers. Prove it by running code or mark it `unproven`. Grade every `blast_radius` entry on the **Blast-Radius Certainty Ladder** as `level: 1..5`: 1. `asserted`, 2. `file:line`, 3. `traced impossible`, 4. `ran test/probe` (command + output in `proof`), 5. `reproduced in running app`. Level 1-2 entries on schemas, persisted data, wire formats, or lifecycle/teardown are `unproven`; climb to level 4 before passing them.
-8. **Base-vs-PR attribution:** rerun each repro on `origin/<default_branch>` in a scratch Worktree. Pre-existing base defects do not block unless the PR newly reaches them or copies them into new code.
-9. **Comment-slop and lint-suppression audit:** flag added comments that narrate code, retell debugging history, or describe removed workarounds, and every new `# noqa`, `# type: ignore`, `eslint-disable`, `@ts-ignore`, skipped test, or broadened exception handler without a one-line justification.
+8. **Base-vs-PR attribution:** rerun each repro on `origin/<default_branch>` in a scratch Worktree. Pre-existing base defects do not block unless the PR newly reaches or copies them.
+9. **Comment-slop and lint-suppression audit:** flag added comments narrating code, debugging history, or removed workarounds, and every new `# noqa`, `# type: ignore`, `eslint-disable`, `@ts-ignore`, skipped test, or broadened exception handler without a one-line justification.
    - **`MUST KILL` rule:** a comment that explains a surprise in *our own* code, or claims `IMPORTANT` / `do not remove`, is a `MUST KILL` finding: reshape the code so the surprise disappears, or encode the invariant structurally (type, test, or lint rule) and only then delete the comment; deleting it alone is not a fix.
+   - **Agent-facing prose audit:** flag added or bloated agent-facing prose (`AGENTS.md`, rules, skills, architecture markdown) restating code/types/file layouts or documenting a mechanically enforceable rule instead of encoding it in executable checks.
 10. **Gate-Integrity Audit (mandatory):** flag anything that makes a gate easier to pass: a weakened test assertion, a skipped/`xfail`/deleted test, a disabled or soft-failed CI check (`continue-on-error`, `|| true`, removed job), a loosened lint or typecheck rule, a raised budget/timeout/threshold, or a removed/downgraded `.factonio/` required hook. Each one is a blocking `reject` unless `spec.md` explicitly authorizes it **and** a countersign row exists via `factonio_log_decision` (check `hermes factonio trail --card <card> --json`). Record the outcome even when clean (`"gate_integrity": "clean"` or the loosened gates). Behavior-preserving test consolidation or fixture deduplication (every assertion kept) is not Gate Loosening.
    - **`.factonio/formal/` audit:** audit every edit under `.factonio/formal/` and every `formal_spec` hook in `.factonio/harness.json`: a weakened Quint/TLA+ invariant or loosened bound, a dropped `covers` glob, a weakened trace replay assertion, a weakened `mutation_proof` broken variant or `sensitivity_probes` negative control, or a `sync_commit` bump without matching re-proof is unauthorized gate loosening -> `verdict: "reject"` (same countersign rule).
 11. **Mode-specific checks (from the Card's `Mode:`):**
@@ -63,7 +64,7 @@ A Card titled `[verify:code] <owner/repo>@<branch>` carries `branch`, `expected_
    - **`refactor`:** prove zero unintended behavioral drift: pinned contract/characterization tests are unchanged and pass on base and PR; any changed output, error, side effect, schema, or wire format blocks unless `spec.md` authorizes it.
    - **`perf`:** rerun the before/after benchmark on identical inputs (base vs PR) with warmup and repeated runs; report median plus variance. Reject unproven speedups and any correctness regression.
 12. **DB/Schema invariants:** for changed schemas or persisted models, uniqueness, state transitions and tenancy belong in the database (`UNIQUE`, `CHECK`, foreign keys, RLS), not app code concurrent writers can bypass.
-13. **No shadow policy in adapters:** I/O shells (CLI, HTTP routes, UI, jobs) must call the pure core, not re-derive its rules; flag a rule re-implemented in an adapter while the core version is only unit-tested.
+13. **No shadow policy in adapters:** I/O shells (CLI, HTTP routes, UI, jobs) must call the pure core; flag rules re-derived in an adapter.
 14. **Gate & ratchet integrity:** no ratchet baseline, coverage/CRAP threshold (`max_crap` / `max_clone_percent`), property assertion, model bound or `mutation_proof` was silently loosened; baselines only shrink (no regenerated baseline absorbing new violations) unless `spec.md` authorizes growth (same countersign rule as item 10).
 15. **API and client contracts (conditional):** API routes, wire projections, or client data fetchers get `## API and Client Contract Audit` (`skill_view(name="factonio:verify-code", file_path="references/review-reference.md")`).
 
