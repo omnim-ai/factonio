@@ -955,6 +955,22 @@ describe('historical merge_pr trail rows settle units', () => {
     expect(isUnitMerged(unit, {}, [legacy({ pr_number: 5, repo: 'acme/web' })])).toBe(false)
     expect(isUnitMerged(unit, {}, [legacy({ pr_number: 5, repo: 'acme/api' })])).toBe(true)
   })
+  test('a present-but-invalid change_id never falls back to pr_number', () => {
+    for (const bad of [null, 'feat/x', true, 0, -1, 5.5]) {
+      expect(isUnitMerged({ number: 203, repo: 'acme/api' }, {}, [legacy({ change_id: bad, pr_number: 203 })])).toBe(false)
+      expect(isUnitMerged({ number: 203, repo: 'acme/api' }, { governing_trail: [legacy({ change_id: bad, pr_number: 203 })] }, [])).toBe(false)
+    }
+  })
+  test('GET /cards governing_trail settles like /trail rows: repository-matched and unsuperseded only', () => {
+    const gov = (...rows: TrailDecision[]) => ({ merged_prs: [], governing_trail: rows })
+    expect(isUnitMerged(unit, gov(legacy({ pr_number: 5, repo: 'acme/api' })), [])).toBe(true)
+    expect(isUnitMerged(unit, gov(legacy({ change_id: 5 }, { decision: 'land_change' })), null)).toBe(true)
+    expect(isUnitMerged(unit, gov(legacy({ pr_number: 5, repo: 'acme/web' })), [])).toBe(false)
+    expect(isUnitMerged(unit, gov(legacy({ pr_number: 5 }, { is_superseded: true })), [])).toBe(false)
+    expect(isUnitMerged(unit, gov(legacy({ pr_number: 6 })), [])).toBe(false)
+    expect(isUnitMerged(unit, { governing_trail: 'x' }, [])).toBe(false)
+    expect(isUnitMerged(unit, { governing_trail: [null, 7, legacy({ pr_number: 5 }, { evidence: null })] }, [])).toBe(false)
+  })
   test('canonical land_change never falls back to pr_number; other decisions never settle', () => {
     expect(isUnitMerged(unit, {}, [legacy({ pr_number: 5 }, { decision: 'land_change' })])).toBe(false)
     expect(isUnitMerged(unit, {}, [legacy({ pr_number: 5 }, { decision: 'publish_pr' })])).toBe(false)

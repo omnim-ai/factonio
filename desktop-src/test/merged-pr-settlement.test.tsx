@@ -157,3 +157,36 @@ describe('Trigger 2: an inconclusive Behavior Check', () => {
     expect(must(pillOf(tree, 'open')).props['data-hot']).toBeUndefined()
   })
 })
+
+// A merge settlement present only in a workstream's GET /cards `governing_trail` (empty `merged_prs`, absent from
+// the bounded /trail poll) settles its unit; wrong-repository and superseded rows stay unsettled controls.
+describe('GET /cards governing_trail-only settlement', () => {
+  const row = (ev: Raw, o: Raw = {}): Raw => ({ id: 'd_gov', decision: 'merge_pr', phase: 'merge', result: 'merged', is_superseded: false, evidence: ev, ts: at(50), ...o })
+  const CASES: [string, number, Raw][] = [
+    ['acme-api-gov181', 181, row({ pr_number: 181, repo: 'acme/api' })],
+    ['acme-api-gov182', 182, row({ change_id: 182, repo: 'acme/api' }, { decision: 'land_change' })],
+    ['acme-api-gov183', 183, row({ pr_number: 183, repo: 'acme/web' })],
+    ['acme-api-gov184', 184, row({ pr_number: 184, repo: 'acme/api' }, { is_superseded: true })],
+  ]
+  const payload = (): Payload => ({
+    cards: CASES.flatMap(([w, n]) => trigger2(w, n)),
+    workstreams: Object.fromEntries(CASES.map(([w, , r]) => [w, { mode: 'feature', merged_prs: [], governing_trail: [r] }])),
+    unresolved: 2,
+  })
+
+  test('matching rows render Merged and completed; controls stay unsettled', () => {
+    const m = mount(payload())
+    let tree = m.render()
+    expect(CASES.map(([w]) => section(tree, w).props['data-state'])).toEqual(['completed', 'completed', 'attention', 'attention'])
+    tree = expandDisclosures(m, tree)
+    expect(CASES.map(([, n]) => unitHead(tree, `pr:acme/api#${n}`).badge)).toEqual(['Merged', 'Merged', 'Inconclusive', 'Inconclusive'])
+  })
+
+  test('the Active filter hides only the settled workstreams', () => {
+    const m = mount(payload())
+    fire(find(m.render(), byAttr('data-value', 'open')))
+    const tree = m.render()
+    const shown = CASES.map(([w]) => !!find(tree, n => n.type === 'section' && n.props['data-workstream'] === w))
+    expect(shown).toEqual([false, false, true, true])
+  })
+})

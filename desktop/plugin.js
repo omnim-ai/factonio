@@ -7188,8 +7188,8 @@ function mergedChangeId(decision, ev) {
   return posInt(id) ? id : undefined;
 }
 function trailMergesPr(d, n, mine) {
-  const ev = d?.evidence;
-  if (!isPlainRecord(ev) || d?.result !== "merged" || d.is_superseded)
+  const ev = fieldOf(d, "evidence");
+  if (!isPlainRecord(d) || !isPlainRecord(ev) || d.result !== "merged" || d.is_superseded)
     return false;
   const id = mergedChangeId(d.decision, ev);
   if (id !== n && id !== String(n))
@@ -7204,7 +7204,7 @@ function isUnitMerged(unit, wsMeta, wsTrail) {
   if (metaMergesPr(wsMeta, n, repo))
     return true;
   const mine = repoSpellings(repo);
-  return (Array.isArray(wsTrail) ? wsTrail : []).some((d) => trailMergesPr(d, n, mine));
+  return [...arrayOr(wsTrail), ...arrayOr(recordOr(wsMeta).governing_trail)].some((d) => trailMergesPr(d, n, mine));
 }
 function landedLocalMatches(e, t) {
   if (!isPlainRecord(e) || e.number != null || e.change_id !== t.branch || low(e.head_sha) !== low(t.head_sha))
