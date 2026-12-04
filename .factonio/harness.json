@@ -463,12 +463,12 @@
       "covers": [
         "verification.py"
       ],
-      "sync_commit": "fc2373ea41c20645999838434d6ef04e4c245d3c",
+      "sync_commit": "fab6352b89c7463a9dd745764831b7344eb8077c",
       "bounds": "<= 4 lanes over vendors openai/anthropic/google/unknown; lanes are complete (done + pass/reject/inconclusive) or pending (running, no verdict) and may resolve; quint run --backend typescript --max-samples 500 --max-steps 8 --seed 42",
       "mutation_proof": {
         "command": "python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --spec .factonio/formal/panel_consensus_broken.qnt --module panel_consensus_broken --json",
-        "verified_commit": "fc2373ea41c20645999838434d6ef04e4c245d3c",
-        "verified_at": "2026-12-03T22:47:06Z",
+        "verified_commit": "fab6352b89c7463a9dd745764831b7344eb8077c",
+        "verified_at": "2026-12-04T10:42:32Z",
         "exit_code": 1
       },
       "trace_config": ".factonio/formal/panel_consensus_trace.json"
@@ -585,8 +585,8 @@
       "negative_command": "python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --skip-model-check --trace .factonio/formal/panel_consensus_invalid_trace.jsonl --json",
       "timeout": 300,
       "description": "The Quint trace replay passes on 5 real verification.aggregate_panel_verdicts traces and rejects a forged single-vendor pass trace (read-only, temp dir only).",
-      "verified_commit": "fc2373ea41c20645999838434d6ef04e4c245d3c",
-      "verified_at": "2026-12-03T22:47:06Z",
+      "verified_commit": "fab6352b89c7463a9dd745764831b7344eb8077c",
+      "verified_at": "2026-12-04T10:42:32Z",
       "exit_code": 1
     },
     {
