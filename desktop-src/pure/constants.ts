@@ -115,7 +115,7 @@ export const TRAIL_KNOWN_EVIDENCE = new Set(['change_id', 'pr_number', 'head_sha
 // Evidence Inspector and confirmation-gated human decisions (POST /trail/decisions).
 // ---------------------------------------------------------------------------
 
-export const ROUTINE_DECISIONS = new Set(['change_gate', 'bootstrap_verify'])
+export const ROUTINE_DECISIONS = new Set(['change_gate', 'pr_gate', 'bootstrap_verify']) // pr_gate: historical read-only
 
 // Mirrors trail.py `_routine_sql`: these results keep a routine code visible under Key Decisions.
 export const ROUTINE_KEEP_RESULTS = new Set(['proof_failed', 'product_regression', 'error', 'refused', 'escalated'])

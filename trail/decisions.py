@@ -697,8 +697,8 @@ _PR_URL_RE = re.compile(
     r"\Ahttps://[a-z0-9.:-]+/([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+?)/(?:pull|-/merge_requests)/([0-9]{1,18})(?![0-9])"
 )
 _MERGED_PRS_SQL = (
-    "SELECT d.{ws} AS workstream, d.repo_slug, d.evidence_json FROM decisions d "
-    "WHERE d.decision = 'land_change' AND d.result = 'merged' "
+    "SELECT d.{ws} AS workstream, d.decision, d.repo_slug, d.evidence_json FROM decisions d "
+    "WHERE d.decision IN ('land_change', 'merge_pr') AND d.result = 'merged' "
     "AND NOT EXISTS (SELECT 1 FROM decisions s WHERE s.supersedes_id = d.id) "
     "ORDER BY d.ts DESC, d.rowid DESC"
 )
@@ -782,15 +782,19 @@ def _landed_local_branch(ev: Mapping[str, Any]) -> Optional[dict[str, Any]]:
 
 def _extract_merged_pr(row: Union[sqlite3.Row, Mapping[str, Any]], repo_aliases: Mapping[str, str]) -> Optional[dict[str, Any]]:
     """``{"repo": path | None, "number": int}`` from one merged numbered ``land_change`` row, or a merged local
-    branch Change (`_landed_local_branch`, ``number`` ``None``); ``None`` when malformed."""
+    branch Change (`_landed_local_branch`, ``number`` ``None``); ``None`` when malformed.
+
+    A historical read-only ``merge_pr`` row (pre-rename) settles only a positive integer ``change_id`` /
+    ``pr_number``, never a local branch."""
     try:
         ev = json.loads(row["evidence_json"] or "{}")
     except (TypeError, ValueError):
         return None
     if not isinstance(ev, dict):
         return None
-    number = ev.get("change_id")
-    if isinstance(number, str):
+    historical = "decision" in row.keys() and row["decision"] == "merge_pr"
+    number = canonical_or_legacy(ev, "change_id", "pr_number") if historical else ev.get("change_id")
+    if isinstance(number, str) and not historical:
         return _landed_local_branch(ev)
     if type(number) is not int or number < 1:
         return None
@@ -883,13 +887,13 @@ def merged_prs_from_trail(
 
 
 # Every panel / design / merge decision the workstream summary reads: the exact `spawn_verify` /
-# `verify_panel_consensus` names, merged `land_change` rows, plus a case-insensitive ``design`` superset of the design
-# approval / revision names (consumers re-filter).
+# `verify_panel_consensus` names, merged `land_change` (or historical read-only `merge_pr`) rows, plus a
+# case-insensitive ``design`` superset of the design approval / revision names (consumers re-filter).
 # ``{ws}`` is the `decisions` Workstream column (`workstream_column`, so a pre-v4 store reads as is).
 _GOVERNING_SQL = (
     "SELECT * FROM decisions WHERE {ws} IN ({workstreams}) "
     "AND (decision IN ('spawn_verify', 'verify_panel_consensus') "
-    "OR (decision = 'land_change' AND result = 'merged') OR decision LIKE '%design%') ORDER BY ts DESC, rowid DESC"
+    "OR (decision IN ('land_change', 'merge_pr') AND result = 'merged') OR decision LIKE '%design%') ORDER BY ts DESC, rowid DESC"
 )
 _GOVERNING_CHUNK = 500  # workstreams per statement, well under SQLite's bound-variable limit
 

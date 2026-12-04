@@ -676,7 +676,7 @@ def enrich(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> list[dict[str, 
 # --- shared `decisions` WHERE builder (queries, summaries, audit) -------------------------------
 
 # Routine machine ticks the `key` signal folds away (a human, superseding or failing row is never routine).
-_ROUTINE_DECISIONS = ("change_gate", "bootstrap_verify")
+_ROUTINE_DECISIONS = ("change_gate", "pr_gate", "bootstrap_verify")  # pr_gate: historical read-only name
 _KEY_EXEMPT_PHASES = ("escape", "retro")
 _KEY_EXEMPT_RESULTS = ("proof_failed", "product_regression", "error", "refused", "escalated")
 _ATTENTION_PHASES = ("escape", "watchdog")

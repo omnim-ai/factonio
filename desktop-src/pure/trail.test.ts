@@ -64,7 +64,9 @@ describe('humanDecision', () => {
       ['verify_panel_consensus', 'Panel consensus'], ['escape_detected', 'Escape detected'], ['harness_audit', 'Harness audit'], ['spawn_verify', 'Spawn verification'],
       ['spawn_build', 'Spawn build'], ['spawn_implement', 'Spawn build'],
       ['arena_synthesis', 'Arena synthesis'], ['gate_policy_change', 'Gate policy change'], ['override_gate', 'Human gate override'],
-      ['close_change', 'Change closed'], ['restack_change', 'Change restacked'], ['archive_workstream', 'Workstream archived'], ['mechanical_verify', 'Automated checks']
+      ['close_change', 'Change closed'], ['restack_change', 'Change restacked'], ['archive_workstream', 'Workstream archived'], ['mechanical_verify', 'Automated checks'],
+      // historical read-only pre-rename codes
+      ['pr_gate', 'Change gate check'], ['merge_pr', 'Change landed'], ['publish_pr', 'Publish change'], ['restack_pr', 'Change restacked'], ['close_pr', 'Change closed']
     ]
     for (const [code, title] of titles) expect(humanDecision(code)).toBe(title)
   })
@@ -405,6 +407,9 @@ describe('routine / attention / importance', () => {
   test('isRoutineDecision', () => {
     expect(isRoutineDecision(routine)).toBe(true)
     expect(isRoutineDecision({ ...routine, decision: ' CHANGE_GATE ' })).toBe(true)
+    expect(isRoutineDecision({ ...routine, decision: 'pr_gate' })).toBe(true)
+    expect(isRoutineDecision({ ...routine, decision: 'pr_gate', result: 'refused' })).toBe(false)
+    expect(isRoutineDecision({ ...routine, decision: 'merge_pr' })).toBe(false)
     expect(isRoutineDecision({ ...routine, decision: 'bootstrap_verify', result: 'fail' })).toBe(true)
     expect(isRoutineDecision({ ...routine, actor: 'Human ' })).toBe(false)
     expect(isRoutineDecision({ ...routine, supersedes_id: 'x' })).toBe(false)

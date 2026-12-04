@@ -1151,6 +1151,10 @@ def _pub_change_id(value: Any) -> Optional[int | str]:
         return None
 
 
+def _pub_pr_number(value: Any) -> Optional[int]:
+    return value if _pub_count(value) else None
+
+
 def _pub_repo(value: Any) -> Optional[str]:
     return value if isinstance(value, str) and _REPO_PATH_RE.match(value) else None
 
@@ -1190,6 +1194,8 @@ _EVIDENCE_PROJECTIONS: dict[str, dict[str, Any]] = {
                                "lane_count": _pub_count, "missing_lane_ids": _pub_ids,
                                "has_disagreement": _pub_bool, "disagreement_summary": _pub_text},
     "land_change": {"change_id": _pub_change_id, "repo": _pub_repo, "url": _pub_change_url},
+    # Historical read-only pre-rename rows: numbered Changes only, never a branch string.
+    "merge_pr": {"pr_number": _pub_pr_number, "change_id": _pub_pr_number, "repo": _pub_repo, "url": _pub_change_url},
 }
 
 

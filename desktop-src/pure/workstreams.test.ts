@@ -318,6 +318,22 @@ describe('isUnitMerged', () => {
     expect(isUnitMerged({ number: 5 }, {}, [merge({ change_id: 5, repo: 'acme/api' })])).toBe(false)
     expect(isUnitMerged({ number: 5 }, {}, [merge({ change_id: 5 })])).toBe(true)
   })
+  test('historical read-only merge_pr rows settle by positive integer change_id / pr_number only', () => {
+    const legacy = (ev: Record<string, string | number | boolean | null>, o: Partial<TrailDecision> = {}) =>
+      row({ decision: 'merge_pr', result: 'merged', evidence: ev, ...o })
+    expect(isUnitMerged(unit, {}, [legacy({ pr_number: 5 })])).toBe(true)
+    expect(isUnitMerged(unit, {}, [legacy({ change_id: 5, pr_number: 6 })])).toBe(true)
+    expect(isUnitMerged(unit, {}, [legacy({ change_id: null, pr_number: 5 })])).toBe(false)
+    for (const bad of ['5', 0, -5, 5.5, true, 'feat/x']) expect(isUnitMerged(unit, {}, [legacy({ pr_number: bad })])).toBe(false)
+    expect(isUnitMerged(unit, {}, [legacy({ change_id: '5' })])).toBe(false)
+    expect(isUnitMerged(unit, {}, [legacy({ pr_number: 5 }, { is_superseded: true })])).toBe(false)
+    expect(isUnitMerged(unit, {}, [legacy({ pr_number: 5 }, { result: 'refused' })])).toBe(false)
+    expect(isUnitMerged(unit, {}, [legacy({ pr_number: 5, repo: 'acme/web' })])).toBe(false)
+    expect(isUnitMerged(unit, {}, [legacy({ pr_number: 5, repo: 'acme/api' })])).toBe(true)
+    // canonical land_change never falls back to pr_number; other decisions never settle
+    expect(isUnitMerged(unit, {}, [merge({ pr_number: 5 })])).toBe(false)
+    expect(isUnitMerged(unit, {}, [legacy({ pr_number: 5 }, { decision: 'publish_pr' })])).toBe(false)
+  })
 })
 
 describe('computeUnitRounds', () => {

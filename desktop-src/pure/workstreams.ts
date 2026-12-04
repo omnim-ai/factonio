@@ -1,5 +1,5 @@
 import type { Card, CardArenaTagView, CardCallout, FramingSteps, LooseCard, LooseCards, PrRef, PublishPanel, TrailDecision, Unit, UnitChecks, UnitCore, UnitFixLoop, UnitFlow, UnitFlowInput, UnitGate, UnitPrChip, UnitRetry, UnitRound, UnitStatusView, UnitSummaryPart, VerifyLanes, VerifyPhase, WorkstreamGroup, WorkstreamUnits } from '../types/domain'
-import { ANSI_RE, FULL_SHA_RE, REPO_PATH, arrayOr, barrierStr, cardText, fieldOf, isPlainRecord, needsInput, recordOr, stripTag } from './barrier'
+import { ANSI_RE, FULL_SHA_RE, REPO_PATH, arrayOr, barrierStr, canonicalField, cardText, fieldOf, isPlainRecord, needsInput, recordOr, stripTag } from './barrier'
 import { latestCard, posInt } from './cards'
 import { workstreamMechanicalVerifications } from './checkTimers'
 import { resolveUnitMechanicalVerification } from './checks'
@@ -252,11 +252,21 @@ function metaMergesPr(wsMeta: unknown, n: number, repo: string) {
   return arrayOr(recordOr(wsMeta).merged_prs).some(e => e === n || (!!e && typeof e === 'object' && fieldOf(e, 'number') === n && sameRepo(fieldOf(e, 'repo'))))
 }
 
-// An unsuperseded `land_change` /trail row merged change `n` and names only the unit's repositories.
+// The Change a merged row names: `land_change.change_id`, or a historical read-only `merge_pr` row's
+// `change_id` / `pr_number` as a positive integer only (never a branch).
+function mergedChangeId(decision: unknown, ev: Readonly<Record<string, unknown>>): unknown {
+  if (decision === 'land_change') return ev.change_id
+  const id = decision === 'merge_pr' ? canonicalField(ev, 'change_id', 'pr_number') : undefined
+  return posInt(id) ? id : undefined
+}
+
+// An unsuperseded merged `land_change` (or historical `merge_pr`) /trail row merged change `n` and names only the
+// unit's repositories.
 function trailMergesPr(d: TrailDecision | null | undefined, n: number, mine: readonly string[]) {
   const ev = d?.evidence
-  if (!isPlainRecord(ev) || d?.decision !== 'land_change' || d.result !== 'merged' || d.is_superseded) return false
-  if (ev.change_id !== n && ev.change_id !== String(n)) return false
+  if (!isPlainRecord(ev) || d?.result !== 'merged' || d.is_superseded) return false
+  const id = mergedChangeId(d.decision, ev)
+  if (id !== n && id !== String(n)) return false
   return mergeRowRepos(d, ev).every(r => mine.includes(r))
 }
 

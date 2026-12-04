@@ -1083,6 +1083,20 @@ class TestResolvingResults(unittest.TestCase):
                                            ("archive_workstream", "archived", {"archived_card_ids": "t_a", "change_ids": 21})):
             self.assertEqual(_archived_scope(decision, result, evidence), (frozenset(), frozenset()))
 
+    def test_historical_close_pr_and_pr_numbers_are_read_only_archiving_scope(self):
+        from factonio.trail.audit import _archived_scope
+
+        legacy = {"archived_card_ids": ["t_a"], "pr_numbers": [21, True, 0, "22"]}
+        self.assertEqual(_archived_scope("archive_workstream", "archived", legacy),
+                         (frozenset({"t_a"}), frozenset({21})))
+        for result in ("superseded", "abandoned"):
+            self.assertEqual(_archived_scope("close_pr", result, legacy), (frozenset({"t_a"}), frozenset({21})))
+        self.assertEqual(_archived_scope("close_pr", "error", legacy), (frozenset({"t_a"}), frozenset()))
+        self.assertEqual(_archived_scope("close_pr", "archived", legacy), (frozenset(), frozenset()))
+        # An explicit canonical key wins even when malformed: never masked by the legacy list (fail closed).
+        self.assertEqual(_archived_scope("close_change", "abandoned", {**legacy, "change_ids": None}),
+                         (frozenset({"t_a"}), frozenset()))
+
     def test_close_and_archive_results_resolve_escalations(self):
         from factonio.trail.audit import _RESOLVING_RESULTS
         from factonio.vocabulary import CLOSE_CHANGE_REASONS

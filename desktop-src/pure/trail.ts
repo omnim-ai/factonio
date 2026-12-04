@@ -18,6 +18,9 @@ export const resultTone = (r: unknown) => TRAIL_TONE[String(r || '').toLowerCase
 const DECISION_TITLES: Readonly<Record<string, string>> = {
   change_gate: 'Change gate check', bootstrap_verify: 'Bootstrap verify', land_change: 'Change landed', publish_change: 'Publish change',
   restack_change: 'Change restacked', close_change: 'Change closed',
+  // Historical read-only pre-rename trail.db codes read like their canonical names.
+  pr_gate: 'Change gate check', merge_pr: 'Change landed', publish_pr: 'Publish change', restack_pr: 'Change restacked',
+  close_pr: 'Change closed',
   start_workstream: 'Start workstream', approve_design: 'Design approved', request_design_revision: 'Design revision requested',
   verify_code_verdict: 'Code check verdict', verify_behavior_verdict: 'Behavior check verdict', verify_diff_verdict: 'Code check verdict', verify_blackbox_verdict: 'Behavior check verdict', verify_panel_consensus: 'Panel consensus', escape_detected: 'Escape detected',
   harness_audit: 'Harness audit', spawn_verify: 'Spawn verification', spawn_build: 'Spawn build', spawn_implement: 'Spawn build',

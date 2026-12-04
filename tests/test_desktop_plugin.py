@@ -132,10 +132,14 @@ class TestDesktopBundle(unittest.TestCase):
         self.assertRegex(source, r"[\"']/publish-change[\"']")
         # Change / issue / repository links come only from forge-provided `url` DTOs: no hardcoded host.
         self.assertNotIn("github.com", source)
-        self.assertNotIn("/publish-pr", source)
-        self.assertNotIn("/merge-pr", source)
         for retired in ("pr_gate", "merge_pr", "publish_pr", "close_pr", "restack_pr"):
-            self.assertNotRegex(source, rf"[\"']{retired}[\"']")
+            self.assertNotIn(f"/{retired.replace('_', '-')}", source)
+            self.assertNotIn(f"factonio_{retired}", source)
+            # Historical `trail.db` codes are read-only: a quoted code appears only in the routine-tick set or a
+            # read-side `decision === ...` comparison (display titles use bare object keys), never as a written value.
+            for line in source.splitlines():
+                if re.search(rf"[\"']{retired}[\"']", line):
+                    self.assertRegex(line, rf"ROUTINE_DECISIONS = new Set\(|decision === \"{retired}\"", line)
 
     def test_plugin_id_matches_manifest_and_schema_intact(self):
         manifest = yaml.safe_load((PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8"))

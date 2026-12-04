@@ -95,7 +95,7 @@ var TRAIL_TONE = {
 };
 var TRAIL_SB_TONE = { ok: "pass", bad: "reject", warn: "warn", info: "info" };
 var TRAIL_KNOWN_EVIDENCE = new Set(["change_id", "pr_number", "head_sha", "patch_id", "tests_passed", "tests_failed", "escaped_from", "side_effect_age_s", "worker_pid", "card_id", "branch", "base_branch", "draft"]);
-var ROUTINE_DECISIONS = new Set(["change_gate", "bootstrap_verify"]);
+var ROUTINE_DECISIONS = new Set(["change_gate", "pr_gate", "bootstrap_verify"]);
 var ROUTINE_KEEP_RESULTS = new Set(["proof_failed", "product_regression", "error", "refused", "escalated"]);
 var ATTENTION_RESULTS = new Set(["fail", "reject", "blocked", "escalated", "needs_input", "inconclusive", "conflict", "proof_failed", "refused", "error", "stalled", "dead_worker", "stop_the_line", "product_regression", "changes_requested", "fix_incomplete"]);
 var ATTENTION_IMPORTANCE_RESULTS = new Set(["fail", "reject", "product_regression", "refused", "proof_failed", "stalled", "inconclusive"]);
@@ -2839,6 +2839,11 @@ var DECISION_TITLES = {
   publish_change: "Publish change",
   restack_change: "Change restacked",
   close_change: "Change closed",
+  pr_gate: "Change gate check",
+  merge_pr: "Change landed",
+  publish_pr: "Publish change",
+  restack_pr: "Change restacked",
+  close_pr: "Change closed",
   start_workstream: "Start workstream",
   approve_design: "Design approved",
   request_design_revision: "Design revision requested",
@@ -4392,6 +4397,7 @@ function splitVerificationBadges(v) {
 }
 var GLOSSARY_TITLES = {
   change_gate: "Merge Gate check",
+  pr_gate: "Merge Gate check",
   panel_consensus: "Panel consensus",
   ci_pre_gate: "CI pre-gate",
   verify_diff_verdict: "Code Check verdict",
@@ -4405,7 +4411,7 @@ function rewriteFixRound(text) {
 }
 var ID_SPLIT = /((?<![A-Za-z0-9])[td]_[0-9a-f]{6,}(?![A-Za-z0-9]))/;
 var LEADING_ID = /^[td]_[0-9a-f]{6,}(?![A-Za-z0-9])/;
-var GLOSSARY_PHRASES = { ...GLOSSARY_TITLES, change_gate: "Merge Gate" };
+var GLOSSARY_PHRASES = { ...GLOSSARY_TITLES, change_gate: "Merge Gate", pr_gate: "Merge Gate" };
 var GLOSSARY_RE = new RegExp(`(?<![A-Za-z0-9])(${Object.keys(GLOSSARY_PHRASES).join("|")})(?![A-Za-z0-9])`, "g");
 var ACRONYM_RE = /(?<![A-Za-z0-9])(?:pr|ci|ui|api|sha|cli)(?![A-Za-z0-9])/gi;
 var humanizeWords = (s) => s.replace(GLOSSARY_RE, (m) => GLOSSARY_PHRASES[m]).replace(/[_\s]+/g, " ").replace(ACRONYM_RE, (m) => m.toUpperCase());
@@ -7175,11 +7181,18 @@ function metaMergesPr(wsMeta, n, repo) {
   const sameRepo = (r) => !repo || typeof r !== "string" || !r || low(r) === repo;
   return arrayOr(recordOr(wsMeta).merged_prs).some((e) => e === n || !!e && typeof e === "object" && fieldOf(e, "number") === n && sameRepo(fieldOf(e, "repo")));
 }
+function mergedChangeId(decision, ev) {
+  if (decision === "land_change")
+    return ev.change_id;
+  const id = decision === "merge_pr" ? canonicalField(ev, "change_id", "pr_number") : undefined;
+  return posInt(id) ? id : undefined;
+}
 function trailMergesPr(d, n, mine) {
   const ev = d?.evidence;
-  if (!isPlainRecord(ev) || d?.decision !== "land_change" || d.result !== "merged" || d.is_superseded)
+  if (!isPlainRecord(ev) || d?.result !== "merged" || d.is_superseded)
     return false;
-  if (ev.change_id !== n && ev.change_id !== String(n))
+  const id = mergedChangeId(d.decision, ev);
+  if (id !== n && id !== String(n))
     return false;
   return mergeRowRepos(d, ev).every((r) => mine.includes(r));
 }

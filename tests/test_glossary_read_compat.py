@@ -1124,6 +1124,51 @@ class TestDropControlsCodepointParity(unittest.TestCase):
             ascii_text = "".join(every[:128]) * 3
             self.assertEqual(vocabulary._drop_controls(ascii_text, keep), _reference_drop_controls(ascii_text, keep))
 
+class TestHistoricalMergeRows(unittest.TestCase):
+    """Pre-rename ``merge_pr`` rows settle only positive integer Changes; ``land_change`` never reads ``pr_number``."""
+
+    @staticmethod
+    def _extract(decision: str, ev: Any) -> Any:
+        from factonio.trail.decisions import _extract_merged_pr
+
+        row = {"decision": decision, "repo_slug": "omnim-ai/factonio", "evidence_json": json.dumps(ev)}
+        return _extract_merged_pr(row, {})
+
+    def test_historical_merge_pr_reads_positive_int_change_id_or_pr_number_only(self):
+        hit = {"repo": "omnim-ai/factonio", "number": 203}
+        self.assertEqual(self._extract("merge_pr", {"pr_number": 203}), hit)
+        self.assertEqual(self._extract("merge_pr", {"change_id": 203, "pr_number": 9}), hit)
+        branch = {"change_id": "feat/x", "repo": "local/app", "base_branch": "main", "head_sha": "a" * 40}
+        for ev in ({"pr_number": "203"}, {"pr_number": True}, {"pr_number": 203.0}, {"pr_number": 0},
+                   {"pr_number": -2}, {}, branch, {"change_id": None, "pr_number": 203}):
+            self.assertIsNone(self._extract("merge_pr", ev), ev)
+        self.assertEqual(self._extract("land_change", branch)["change_id"], "feat/x")
+
+    def test_land_change_never_falls_back_to_pr_number(self):
+        self.assertIsNone(self._extract("land_change", {"pr_number": 203}))
+        self.assertEqual(self._extract("land_change", {"change_id": 7})["number"], 7)
+
+    def test_governing_projection_of_merge_pr_is_numeric_and_path_free(self):
+        from factonio.metrics.workstream_summary import public_governing_row
+
+        ev = {"pr_number": 203, "change_id": "feat/x", "repo": "omnim-ai/factonio", "head_sha": "a" * 40,
+              "url": "https://github.com/omnim-ai/factonio/pull/203", "worktree": "/home/u/wt"}
+        self.assertEqual(public_governing_row({"decision": "merge_pr", "evidence": ev})["evidence"],
+                         {"pr_number": 203, "repo": "omnim-ai/factonio",
+                          "url": "https://github.com/omnim-ai/factonio/pull/203"})
+        for bad in (0, -1, True, "203"):
+            self.assertEqual(public_governing_row({"decision": "merge_pr", "evidence": {"pr_number": bad}})["evidence"],
+                             {})
+
+    def test_retired_names_stay_reserved_and_pr_gate_is_routine(self):
+        from factonio.trail.decisions import RESERVED_SYSTEM_DECISIONS
+        from factonio.trail.store import _ROUTINE_DECISIONS
+
+        for name in ("merge_pr", "publish_pr", "pr_gate", "restack_pr", "close_pr"):
+            self.assertIn(name, RESERVED_SYSTEM_DECISIONS)
+        self.assertEqual(set(_ROUTINE_DECISIONS), {"change_gate", "pr_gate", "bootstrap_verify"})
+
+
 class TestMechanicalVerifyHistoricalReceipts(unittest.TestCase):
     """Pre-rename `trail.db` receipts and live snapshots read exactly like canonical ones (fail closed)."""
 
