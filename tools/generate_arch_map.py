@@ -669,13 +669,23 @@ def _source_file(root: Path, rel: Path) -> SourceFile:
     return SourceFile(".".join(parts[:-1] if parts[-1] == "__init__" else parts), rel.as_posix(), text)
 
 
+def _walk_error(exc: OSError) -> None:
+    raise ArchError(f"cannot list {exc.filename}: {exc.strerror or exc}") from exc
+
+
 def discover_sources(root: Path) -> list[SourceFile]:
-    """Production `.py` files under ``root`` (skips `NON_PRODUCTION` top-level dirs and dot-prefixed paths)."""
+    """Production `.py` files under ``root`` (skips `NON_PRODUCTION` top-level dirs and dot-prefixed paths).
+
+    Unlistable or symlinked production directories raise `ArchError` rather than silently dropping a subtree."""
     found: list[SourceFile] = []
-    for dirpath, dirnames, filenames in os.walk(root):
+    for dirpath, dirnames, filenames in os.walk(root, onerror=_walk_error):
         rel_dir = Path(dirpath).relative_to(root)
         dirnames[:] = sorted(d for d in dirnames
                              if not d.startswith(".") and not (rel_dir.parts == () and d in NON_PRODUCTION))
+        for name in dirnames:
+            if (Path(dirpath) / name).is_symlink():
+                raise ArchError(f"{(rel_dir / name).as_posix()} is a symlinked directory; production code must not "
+                                "be reached through symlinks")
         found += [_source_file(root, rel_dir / name) for name in filenames
                   if name.endswith(".py") and not name.startswith(".")]
     return sorted(found, key=lambda src: src.path)

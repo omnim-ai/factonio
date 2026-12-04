@@ -414,6 +414,35 @@ class TestArchMapCli(_ArchRepo):
         self.assertIn("cannot write", err)
         self.assertEqual(list((self.root).glob("**/.map.md.*tmp")), [])
 
+    def test_unlistable_or_symlinked_production_subtree_fails_closed(self) -> None:
+        self.write("secret/unexpected.py", "")
+        scandir = os.scandir
+
+        def scandir_denying_secret(path: str) -> object:
+            if Path(path) == self.root / "secret":
+                raise PermissionError(13, "Permission denied", path)
+            return scandir(path)
+
+        with mock.patch.object(archmap.os, "scandir", side_effect=scandir_denying_secret):
+            err = self.assert_fails(f"cannot list {self.root / 'secret'}: Permission denied", "--no-desktop")
+        self.assertNotIn("Traceback", err)
+        if hasattr(os, "geteuid") and os.geteuid() != 0:
+            os.chmod(self.root / "secret", 0)
+            self.addCleanup(os.chmod, self.root / "secret", stat.S_IRWXU)
+            self.assert_fails(f"cannot list {self.root / 'secret'}", "--no-desktop")
+            os.chmod(self.root / "secret", stat.S_IRWXU)
+        (self.root / "linked").symlink_to(self.root / "core", target_is_directory=True)
+        self.assert_fails("linked is a symlinked directory", "--no-desktop")
+        (self.root / "linked").unlink()
+        (self.root / "broken.py").symlink_to(self.root / "gone.py")
+        self.assert_fails("cannot read broken.py", "--no-desktop")
+        (self.root / "broken.py").unlink()
+        for repo in (self.root / "absent", self.root / "vocab.py"):
+            with self.subTest(repo=repo):
+                code, out, err = self.run_map("--repo", str(repo), "--no-desktop")
+                self.assertEqual((code, out), (1, ""))
+                self.assertIn("cannot read tests/test_architecture_invariants.py", err)
+
     def test_out_uses_a_private_temporary_file(self) -> None:
         out, victim = self.root / "map.md", self.root / "victim.txt"
         victim.write_text("keep", encoding="utf-8")
