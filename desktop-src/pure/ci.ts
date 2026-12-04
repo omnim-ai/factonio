@@ -65,11 +65,12 @@ export function latestBuildAt(cards: unknown): number | null {
   return at
 }
 
-/** A snapshot of an earlier head (full-SHA mismatch, or no pinned head) or taken before the newest Build started. */
+/** A snapshot not proven current: no full snapshot or Unit head, a full-SHA mismatch, or taken before the newest Build. */
 export function isSnapshotOutdated(snap: ChangeGateSnapshot, head: string | null, buildAt: number | null): boolean {
   const snapHead = fullSha(snap.head_sha)
+  const unitHead = fullSha(head)
   const checkedMs = trailMs(snap.checked_at)
-  if (!snapHead || (head !== null && snapHead !== head)) return true
+  if (!snapHead || !unitHead || snapHead !== unitHead) return true
   return buildAt !== null && (checkedMs === null || buildAt * 1000 > checkedMs)
 }
 
@@ -195,7 +196,7 @@ export interface RefreshPin {
 
 /**
  * Apply a Refresh response only when it is the newest request, the Unit's head and Build are unchanged, and the
- * snapshot belongs to them: a success must be for the pinned full head and no older than the Build; an error
+ * snapshot belongs to them: a success must be for the pinned (known) full head and no older than the Build; an error
  * snapshot may omit its head but never names another one.
  */
 export function shouldApplyRefreshResponse(sent: RefreshPin, now: RefreshPin, snap: unknown): boolean {

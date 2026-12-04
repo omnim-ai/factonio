@@ -945,6 +945,8 @@ export interface UnitChecks extends CheckTiming {
   live: boolean
   fastPath: boolean
   blocked: boolean
+  /** A local (non-CI) failure fact: failing Mechanical Checks or sub-checks (scripts, Doctor, read-only probes) or Gate Loosening. */
+  localFailed: boolean
   harness: CheckGroup
   formal: CheckTiming & { state: string }
   ci: CheckGroup & { policy: string | null }

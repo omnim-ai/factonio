@@ -199,6 +199,14 @@ export function mechanicalCheckFailedTokens(wire: Wire): MechanicalCheckFailureT
   return isPlainRecord(g.mechanical_checks) ? rawMechanicalCheckTokens(g.mechanical_checks, g.harness_present === true) : []
 }
 
+// Any failing Mechanical Checks fact (status, a listed failed sub-check such as scripts / Doctor / read-only probes,
+// or a failing raw flag), whether or not a Harness is declared.
+function localMechanicalFailed(g: Wire) {
+  const listed = g.mechanical_checks_failed
+  const raw = isPlainRecord(g.mechanical_checks) && rawMechanicalCheckTokens(g.mechanical_checks, g.harness_present === true).length > 0
+  return mechanicalChecksStatus(g.mechanical_checks) === 'fail' || (listed != null && !(Array.isArray(listed) && listed.length === 0)) || raw
+}
+
 function mechanicalCheckFields(g: Wire, counts: Wire) {
   const la = isPlainRecord(g.mechanical_checks) ? g.mechanical_checks : {}
   const scriptsRun = countOf(counts.scripts_run ?? la.scripts_run)
@@ -257,7 +265,9 @@ function timingFields(g: Wire) {
 function normalizeGate(wire: Wire, decisionId: unknown) {
   const g = canonicalWire(wire)
   const counts = isPlainRecord(g.counts) ? g.counts : {}
+  const loosen = loosenFields(g, counts)
   return {
+    localFailed: loosen.loosened || localMechanicalFailed(g),
     status: g.status,
     ...timingFields(g),
     harnessPresent: g.harness_present,
@@ -267,7 +277,7 @@ function normalizeGate(wire: Wire, decisionId: unknown) {
     ...mechanicalCheckFields(g, counts),
     ...formalFields(g, counts),
     ...ciFields(g, counts),
-    ...loosenFields(g, counts),
+    ...loosen,
     fastMode: isMechanicalOnlyMode(g.blackbox_mode),
     headSha: headShaOf(g.head_sha),
     ts: g.ts,
@@ -319,8 +329,8 @@ function failReason(n: NormalizedGate, harness: CheckGroupState, formal: CheckGr
   if (n.loosened) return `Gate Loosening detected (${plural(n.findings || 1, 'finding', 'findings')})`
   if (harness.state === 'fail') return harnessFailText(n, harness)
   if (formal.state === 'fail') return formalFailText(n)
-  if (ci.state === 'fail') return failedText('CI', ci.n)
-  return n.harnessFailed.length > 0 ? mechanicalCheckReason(n) : 'Mechanical Verification failed'
+  if (n.harnessFailed.length > 0) return mechanicalCheckReason(n)
+  return ci.state === 'fail' ? failedText('CI', ci.n) : 'Mechanical Verification failed'
 }
 
 function gateReason(n: NormalizedGate, status: string, harness: CheckGroupState, formal: CheckGroupState, ci: CheckGroupState): [string | null, string | null] {
@@ -399,14 +409,14 @@ export function resolveUnitMechanicalVerification(unit: UnitCheckTarget | null |
   const ci = ciCheckGroup(n, ciState)
   const [lead, reason] = checksLead(n, status, fastPath, [harness, formal, ci])
   const timing = { live: n.live, startedAt: n.startedAt, durationS: n.durationS, hooks: n.hooks }
-  return { status, ...timing, fastPath, blocked: status === 'fail' || status === 'pending', harness, formal, ci, lead, reason, decisionId: n.decisionId, headSha: n.headSha }
+  return { status, ...timing, fastPath, blocked: status === 'fail' || status === 'pending', localFailed: n.localFailed, harness, formal, ci, lead, reason, decisionId: n.decisionId, headSha: n.headSha }
 }
 
 const QUEUED_TIMING: CheckTiming = { startedAt: null, durationS: null }
 
 /** The Mechanical Verification of a Unit before any run or receipt applies (pre-verify, or after a Retry reset). */
 export const QUEUED_CHECKS: UnitChecks = Object.freeze({
-  status: 'queued', live: false, fastPath: false, blocked: false, ...QUEUED_TIMING,
+  status: 'queued', live: false, fastPath: false, blocked: false, localFailed: false, ...QUEUED_TIMING,
   harness: { state: 'queued', n: null, ...QUEUED_TIMING },
   formal: { state: 'queued', ...QUEUED_TIMING },
   ci: { state: 'queued', n: null, policy: null, ...QUEUED_TIMING },
@@ -430,9 +440,9 @@ export function blockingCheckGroup(c: UnitChecks): CheckGroupKey | null {
 
 const LOCAL_HOLD: ReadonlySet<unknown> = new Set(['fail', 'pending'])
 
-/** Checks held only by the CI pre-gate: Harness and Formal are clear while CI waits or fails. */
+/** Checks held only by the CI pre-gate: no local failure fact, Harness and Formal clear, while CI waits or fails. */
 export const ciOnlyHold = (c: UnitChecks): boolean =>
-  c.blocked && LOCAL_HOLD.has(c.ci.state) && !LOCAL_HOLD.has(c.harness.state) && !LOCAL_HOLD.has(c.formal.state)
+  c.blocked && c.localFailed === false && LOCAL_HOLD.has(c.ci.state) && !LOCAL_HOLD.has(c.harness.state) && !LOCAL_HOLD.has(c.formal.state)
 
 /** The local-only Mechanical Verification view: a CI pre-gate hold shows on AI Verification, never here. */
 export function localChecksView(c: UnitChecks): UnitChecks {

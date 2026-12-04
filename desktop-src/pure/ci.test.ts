@@ -30,7 +30,7 @@ const snap = (extra: Rec = {}): ChangeGateSnapshot => ({
 } as ChangeGateSnapshot)
 const card = (extra: Rec = {}): Card => ({ id: 'b1', phase: 'build', status: 'done', created_at: T_MS / 1000 - 600, pr: { repo: 'acme/api', number: 7, head_sha: HEAD }, change: { forge: 'github', change_id: 7, url: 'https://github.com/acme/api/pull/7' }, ...extra } as Card)
 const checks = (over: Partial<UnitChecks> = {}): UnitChecks => ({
-  status: 'pass', live: false, fastPath: false, blocked: false, ...T0,
+  status: 'pass', live: false, fastPath: false, blocked: false, localFailed: false, ...T0,
   harness: { state: 'pass', n: '3/3', ...T0 }, formal: { state: 'pass', ...T0 }, ci: { state: 'pass', n: '2/2', policy: null, ...T0 },
   hooks: [], lead: null, reason: null, decisionId: null, headSha: HEAD, ...over
 })
@@ -101,11 +101,11 @@ describe('unit head and Build generation', () => {
     expect(latestBuildAt([card({ created_at: 'x' }), card({ phase: 'verify-behavior', created_at: 4 })])).toBeNull()
     expect(latestBuildAt(null)).toBeNull()
   })
-  test('isSnapshotOutdated: full-SHA mismatch, an unpinned snapshot, or a Build newer than checked_at', () => {
+  test('isSnapshotOutdated: full-SHA mismatch, an unpinned snapshot or Unit head, or a Build newer than checked_at', () => {
     const buildBefore = T_MS / 1000 - 1
     expect(isSnapshotOutdated(snap(), HEAD, buildBefore)).toBe(false)
     expect(isSnapshotOutdated(snap(), HEAD, T_MS / 1000)).toBe(false)
-    expect(isSnapshotOutdated(snap(), null, null)).toBe(false)
+    for (const head of [null, HEAD.slice(0, 7), '']) expect(isSnapshotOutdated(snap(), head, null)).toBe(true)
     expect(isSnapshotOutdated(snap({ head_sha: HEAD.toUpperCase() }), HEAD, null)).toBe(false)
     expect(isSnapshotOutdated(snap(), OLD, null)).toBe(true)
     expect(isSnapshotOutdated(snap({ head_sha: HEAD.slice(0, 7) }), HEAD, null)).toBe(true)
@@ -278,7 +278,7 @@ describe('manual Refresh', () => {
     expect(shouldApplyRefreshResponse(pin, pin, err({ ok: undefined, head_sha: OLD }))).toBe(false)
     const unpinned = { ...pin, head: null }
     expect(shouldApplyRefreshResponse(unpinned, unpinned, err({ head_sha: OLD }))).toBe(true)
-    expect(shouldApplyRefreshResponse(unpinned, unpinned, snap({ head_sha: OLD }))).toBe(true)
+    for (const head of [OLD, HEAD]) expect(shouldApplyRefreshResponse(unpinned, unpinned, snap({ head_sha: head, checked_at: later }))).toBe(false)
   })
   test('a discarded newer response for another head leaves current-head Passed / Ready intact', () => {
     const u = unit({ checks: checks() })
@@ -359,6 +359,14 @@ describe('resolveUnitMergeGate', () => {
     expect([g.ci.state, g.ci.value, g.checks, g.pill, g.ci.sub]).toEqual(['outdated', 'Outdated', [], 'Waiting', `No CI results for head ${OLD.slice(0, 7)} yet; earlier results no longer count.`])
     const noHead = must(gate([snap()], { cards: [card({ pr: null }), card({ id: 'b2', created_at: T_MS / 1000 + 60, pr: null })] }))
     expect([noHead.ci.state, noHead.ci.sub]).toEqual(['outdated', 'No CI results for the current Build yet; earlier results no longer count.'])
+  })
+  test('an unknown Unit head fails closed: a successful full-SHA snapshot is Outdated / Waiting with no rows, never Ready', () => {
+    const g = must(gate([snap()], { cards: [card({ pr: { repo: 'acme/api', number: 7, head_sha: null } })] }))
+    expect([g.head, g.ci.state, g.ci.value, g.checks, g.pill]).toEqual([null, 'outdated', 'Outdated', [], 'Waiting'])
+    const pin = { epoch: 1, head: g.head, buildAt: g.buildAt, checkedAt: null }
+    expect(shouldApplyRefreshResponse(pin, pin, snap())).toBe(false)
+    const err = must(gate([snap({ ok: false, error_kind: 'unreachable' })], { cards: [card({ pr: { head_sha: null } })] }))
+    expect([err.ci.state, err.checks, err.pill]).toEqual(['unknown', [], 'Waiting'])
   })
   test('forge-neutral refs, links and truncation', () => {
     const gl = must(gate([snap({ forge: 'gitlab', change_ref: '!7', url: 'https://gitlab.example/acme/api/-/merge_requests/7' })]))

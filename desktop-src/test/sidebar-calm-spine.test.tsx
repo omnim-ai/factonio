@@ -206,8 +206,10 @@ describe('live Merge Gate card', () => {
   const cells = (unit: HostNode) => findAll(get(unit, hasCls('fc-vf-gate')), byCls('fc-vf-ck')).map(h => [h.node.props['data-check'], h.node.props['data-state'], normText(h.node)])
   const footer = (unit: HostNode) => get(get(unit, n => spineKind(n) === 'fc-sb-detail' && n.props['data-stage'] === 'gate'), byCls('fc-sb-detail-f'))
   const refreshBtn = (unit: HostNode) => find(unit, n => n.props['data-action'] === 'refresh-gate')
-  // The visible Refresh label (both labels share one grid cell; the inactive one is aria-hidden and invisible).
-  const shownLabel = (btn: HostNode) => findAll(get(btn, byCls('fc-sb-refresh-l')), n => n.type === 'span' && !n.props['className'] && n.props['aria-hidden'] !== 'true').map(h => normText(h.node))
+  // A swap slot's labels (both share one grid cell; the inactive one is aria-hidden and invisible) and the visible one.
+  const swapLabels = (slot: HostNode) => findAll(get(slot, hasCls('fc-sb-swap')), n => n.type === 'span' && !n.props['className']).map(h => [normText(h.node), h.node.props['aria-hidden'] ?? null])
+  const shownLabel = (slot: HostNode) => swapLabels(slot).filter(([, hidden]) => hidden !== 'true').map(([t]) => t)
+  const freshOf = (unit: HostNode) => get(footer(unit), byCls('fc-sb-detail-fresh'))
   const badgeOf = (unit: HostNode) => [normText(get(unit, byCls('fc-sb-badge'))), get(unit, byCls('fc-sb-badge')).props['data-tone'], unit.props['data-state']]
   const flush = async () => {
     for (let i = 0; i < 5; i++) await Promise.resolve()
@@ -231,7 +233,7 @@ describe('live Merge Gate card', () => {
     const f = footer(u)
     expect(findAll(u, n => n.type === 'a').map(h => [normText(h.node), h.node.props['title']])).toEqual([['#91', 'Open #91']])
     expect(normText(get(f, byCls('fc-sb-detail-sha')))).toBe('Head aaaaaaa')
-    expect(normText(get(f, byCls('fc-sb-detail-fresh')))).toMatch(/^Checked /)
+    expect(shownLabel(get(f, byCls('fc-sb-detail-fresh')))).toEqual([expect.stringMatching(/^Checked /)])
     expect(shownLabel(must(refreshBtn(f)).node)).toEqual(['Refresh'])
     expect(strings(u).join(' ')).not.toMatch(/\.hermes|\/home\//)
   })
@@ -245,7 +247,7 @@ describe('live Merge Gate card', () => {
     const callout = get(u, n => n.props['data-kind'] === 'gate' && hasCls('fc-sb-callout')(n))
     expect([callout.props['data-tone'], normText(callout)]).toEqual(['warn', "Merge Gate Couldn't reach GitLab. The gate stays closed until CI is confirmed for head aaaaaaa."])
     const fresh = get(footer(u), byCls('fc-sb-detail-fresh'))
-    expect([fresh.props['data-tone'], normText(fresh)]).toEqual(['warn', expect.stringMatching(/^Last checked \d+[smhd] ago$/)])
+    expect([fresh.props['data-tone'], ...shownLabel(fresh)]).toEqual(['warn', expect.stringMatching(/^Last checked \d+[smhd] ago$/)])
     expect(findAll(u, n => n.type === 'a').map(h => normText(h.node))).toEqual(['!92'])
   })
 
@@ -277,14 +279,15 @@ describe('live Merge Gate card', () => {
     expect(strings(local).filter(x => /\bCI\b/.test(x))).toEqual([])
   })
 
-  test('Refresh is single-flight, disables to Refreshing… without moving the footer, and applies the fresh snapshot', async () => {
+  test('Refresh is single-flight, disables to Refreshing… and reads Checking… without moving the footer, and applies the fresh snapshot', async () => {
     let resolve: (v: unknown) => void = () => undefined
     const { m, tree } = mount(path => (path.endsWith('/refresh-gate') ? new Promise(r => { resolve = r }) : { cards: [] }))
     fire(refreshBtn(unitByKey(tree, 'pr:acme/api#91')))
     const busy = unitByKey(m.render(), 'pr:acme/api#91')
     const btn = must(refreshBtn(busy)).node
-    expect([btn.props['disabled'], btn.props['aria-busy'], shownLabel(btn), normText(get(footer(busy), byCls('fc-sb-detail-fresh')))]).toEqual([true, 'true', ['Refreshing…'], expect.stringMatching(/^Checked /)])
-    expect(findAll(get(btn, byCls('fc-sb-refresh-l')), n => n.type === 'span' && !n.props['className']).map(h => [normText(h.node), h.node.props['aria-hidden'] ?? null])).toEqual([['Refresh', 'true'], ['Refreshing…', null]])
+    expect([btn.props['disabled'], btn.props['aria-busy'], shownLabel(btn), shownLabel(freshOf(busy))]).toEqual([true, 'true', ['Refreshing…'], ['Checking…']])
+    expect(swapLabels(btn)).toEqual([['Refresh', 'true'], ['Refreshing…', null]])
+    expect(swapLabels(freshOf(busy))).toEqual([[expect.stringMatching(/^Checked /), 'true'], ['Checking…', null]])
     fire(refreshBtn(busy))
     const posts = m.posts().filter(r => r.path.endsWith('/refresh-gate'))
     expect(posts.map(r => [r.path, r.opts?.body])).toEqual([['/changes/acme-api/91/refresh-gate', { expected_head_sha: HEAD }]])
@@ -294,6 +297,7 @@ describe('live Merge Gate card', () => {
     expect(cells(after)[0]).toEqual(['ci', 'pass', 'CI Passed 2/2 1m 1s : passed'])
     expect(normText(get(get(after, hasCls('fc-vf-gate')), byCls('fc-vf-ck-pill')))).toBe('Ready')
     expect([must(refreshBtn(after)).node.props['disabled'], shownLabel(must(refreshBtn(after)).node)]).toEqual([false, ['Refresh']])
+    expect(swapLabels(freshOf(after))).toEqual([[expect.stringMatching(/^Checked /), null], ['Checking…', 'true']])
   })
 
   test('a GitLab MR header and its accessible label read the adapter ref !N, like the gate footer', () => {
@@ -371,7 +375,7 @@ describe('live Merge Gate card', () => {
     expect(cells(f)[0]?.[1]).toBe('fail')
     expect(normText(get(f, n => n.props['data-kind'] === 'gate' && hasCls('fc-sb-callout')(n)))).toBe("Merge Gate Couldn't refresh the Merge Gate. Showing the last result.")
     const fresh = get(footer(f), byCls('fc-sb-detail-fresh'))
-    expect([fresh.props['data-tone'], normText(fresh)]).toEqual(['warn', expect.stringMatching(/^Last checked /)])
+    expect([fresh.props['data-tone'], ...shownLabel(fresh)]).toEqual(['warn', expect.stringMatching(/^Last checked /)])
     expect(must(refreshBtn(f)).node.props['disabled']).toBe(false)
   })
 })

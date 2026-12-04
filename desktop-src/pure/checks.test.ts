@@ -32,6 +32,7 @@ const BASE = {
   hooks: [],
   fastPath: false,
   blocked: false,
+  localFailed: false,
   harness: { state: 'pass', n: null, ...T0 },
   formal: { state: 'skipped', ...T0 },
   ci: { state: 'pending', n: null, policy: null, ...T0 },
@@ -204,7 +205,7 @@ describe('resolveUnitMechanicalVerification fail reasons', () => {
   const fail = (extra: G) => ok(run({ status: 'fail', ...extra }))
   test('loosening verdicts', () => {
     const r = fail({ gate_loosening: true, counts: { harness_passed: 1, harness_total: 2 } })
-    expect(r).toEqual({ ...BASE, status: 'fail', blocked: true, harness: { state: 'fail', n: null, ...T0 }, lead: 'AI checks held', reason: 'Gate Loosening detected (1 finding)' })
+    expect(r).toEqual({ ...BASE, status: 'fail', blocked: true, localFailed: true, harness: { state: 'fail', n: null, ...T0 }, lead: 'AI checks held', reason: 'Gate Loosening detected (1 finding)' })
     expect(fail({ gate_loosening: undefined }).reason).toBe('Gate Loosening detected (1 finding)')
     expect(fail({ gate_loosening: {} }).reason).toBe('Gate Loosening detected (1 finding)')
     expect(fail({ gate_loosening: { loosened: 0 } }).reason).toBe('Gate Loosening detected (1 finding)')
@@ -370,11 +371,12 @@ describe('non-hook Harness failures', () => {
     const r = ok(resolveUnitMechanicalVerification(PR, null, [trailRow(ev)]))
     expect([r.harness, r.reason, checkValues(r).harness]).toEqual([H('fail', null), 'Doctor failed', 'Failed'])
   })
-  test('without a Harness, failing non-hook checks name the cause after Formal / CI', () => {
+  test('without a Harness, failing non-hook checks name the cause after Formal, before CI', () => {
     const nh = (extra: G) => ok(run({ status: 'fail', harness_present: false, mechanical_checks: 'fail', mechanical_checks_failed: ['scripts'], counts: { scripts_passed: 1, scripts_run: 2 }, ...extra }))
     expect(nh({})).toMatchObject({ harness: { state: 'skipped', n: null }, reason: 'Verification scripts failed (1/2 passed)' })
     expect(nh({ formal_spec: 'fail', formal_in_sync: true }).reason).toBe('Formal Check failed')
-    expect(nh({ ci_gate: { status: 'fail' } }).reason).toBe('CI failed')
+    expect(nh({ ci_gate: { status: 'fail' } }).reason).toBe('Verification scripts failed (1/2 passed)')
+    expect(nh({ mechanical_checks_failed: [], ci_gate: { status: 'fail' } }).reason).toBe('CI failed')
     expect(nh({ mechanical_checks_failed: [] }).reason).toBe('Mechanical Verification failed')
   })
   test('direct callers with an all-passed ratio degrade safely', () => {
@@ -528,7 +530,7 @@ describe('head commit SHA', () => {
 })
 
 const C = (over: Partial<UnitChecks> = {}): UnitChecks => ({
-  status: 'pass', live: false, ...T0, hooks: [], fastPath: false, blocked: false, harness: { state: 'pass', n: '4/4', ...T0 }, formal: { state: 'pass', ...T0 },
+  status: 'pass', live: false, ...T0, hooks: [], fastPath: false, blocked: false, localFailed: false, harness: { state: 'pass', n: '4/4', ...T0 }, formal: { state: 'pass', ...T0 },
   ci: { state: 'pass', n: '6/6', policy: null, ...T0 }, lead: null, reason: null, decisionId: null, headSha: null, ...over
 })
 
@@ -570,6 +572,33 @@ describe('blockingCheckGroup', () => {
       expect(ciOnlyHold(c)).toBe(false)
       expect(localChecksView(c)).toBe(c)
     }
+    const missing = { ...held } as Partial<UnitChecks>
+    delete missing.localFailed
+    expect(ciOnlyHold(missing as UnitChecks)).toBe(false)
+  })
+  test('a non-hook local failure without a Harness stays failed and blocked while CI waits or fails', () => {
+    const scripts = { target_mode: 'pr', pr_number: 7, repo: 'acme/api', status: 'fail', harness_present: false, mechanical_checks: 'fail', mechanical_checks_failed: ['scripts'], formal_spec: 'skipped', gate_loosening: false, counts: { scripts_passed: 1, scripts_run: 2 } }
+    const unit = { kind: 'pr', number: 7, repo: 'acme/api', cards: [] }
+    for (const status of ['pending', 'fail']) {
+      const c = ok(resolveUnitMechanicalVerification(unit, [{ ...scripts, ci_gate: { status, policy: 'always' } }]))
+      expect([c.harness.state, c.localFailed, ciOnlyHold(c)]).toEqual(['skipped', true, false])
+      expect(localChecksView(c)).toMatchObject({ status: 'fail', blocked: true, reason: 'Verification scripts failed (1/2 passed)' })
+    }
+    const localFailed = (f: G) => ok(resolveUnitMechanicalVerification(unit, [{ ...scripts, status: 'pending', mechanical_checks_failed: undefined, ci_gate: { status: 'pending', policy: 'always' }, ...f }])).localFailed
+    const facts: [G, boolean][] = [
+      [{ mechanical_checks: 'fail', mechanical_checks_failed: [] }, true],
+      [{ mechanical_checks: 'pass', mechanical_checks_failed: ['doctor'] }, true],
+      [{ mechanical_checks: 'pass', mechanical_checks_failed: 'bogus' }, true],
+      [{ mechanical_checks: 'pass', mechanical_checks_failed: [] }, false],
+      [{ mechanical_checks: { status: 'pass', scripts_ok: false } }, true],
+      [{ mechanical_checks: { status: 'pass', scripts_ok: true, repo_clean: true } }, false],
+      [{ mechanical_checks: { status: 'pass', read_only_probes_ok: false }, harness_present: true }, true],
+      [{ mechanical_checks: { status: 'pass', read_only_probes_ok: false } }, false],
+      [{ mechanical_checks: 'pass', gate_loosening: true }, true]
+    ]
+    for (const [f, want] of facts) expect([f, localFailed(f)]).toEqual([f, want])
+    const clean = ok(resolveUnitMechanicalVerification(unit, [{ ...scripts, status: 'pending', mechanical_checks: 'skipped', mechanical_checks_failed: [], ci_gate: { status: 'pending', policy: 'always' } }]))
+    expect([clean.localFailed, ciOnlyHold(clean), localChecksView(clean).status]).toEqual([false, true, 'skipped'])
   })
   test('unknown, fast-path and skipped check group states never block', () => {
     expect(blockingCheckGroup(C({ blocked: true, harness: { state: 'fast', n: null, ...T0 }, formal: { state: 'skipped', ...T0 }, ci: { state: 'bogus', n: null, policy: null, ...T0 } }))).toBeNull()
@@ -737,7 +766,7 @@ describe('live runs, timings and hooks', () => {
 
 describe('displayUnitChecks', () => {
   test('null / undefined read the canonical queued view; anything else passes through', () => {
-    const q = { status: 'queued', live: false, fastPath: false, blocked: false, ...T0, harness: { state: 'queued', n: null, ...T0 }, formal: { state: 'queued', ...T0 }, ci: { state: 'queued', n: null, policy: null, ...T0 }, hooks: [], lead: null, reason: null, decisionId: null, headSha: null }
+    const q = { status: 'queued', live: false, fastPath: false, blocked: false, localFailed: false, ...T0, harness: { state: 'queued', n: null, ...T0 }, formal: { state: 'queued', ...T0 }, ci: { state: 'queued', n: null, policy: null, ...T0 }, hooks: [], lead: null, reason: null, decisionId: null, headSha: null }
     expect(displayUnitChecks(null)).toEqual(q)
     expect(displayUnitChecks(undefined)).toEqual(q)
     expect(QUEUED_CHECKS).toEqual(q)

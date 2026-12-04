@@ -1119,13 +1119,14 @@ button.fc-sb-lg-row:hover { background: var(--ui-row-hover-background); }
 .fc-vf-hold-go { flex: none; font-weight: 500; color: var(--ui-text-secondary); white-space: nowrap; }
 .fc-vf-hold .fc-sb-chev { width: 10px; height: 10px; }
 .fc-vf-verify:has(.fc-vf-hold) .fc-vf-vf-grid { border-radius: 0; }
-/* freshness + Refresh in the Merge Gate detail footer; the button keeps one width so Refreshing… never shifts layout */
+/* freshness + Refresh in the Merge Gate detail footer; both swap labels in one grid cell so Checking… / Refreshing… never shift layout */
 .fc-sb-detail-fresh { flex: none; font-size: 10.5px; color: var(--ui-text-tertiary); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .fc-sb-detail-fresh[data-tone="warn"] { color: var(--fc-sb-warn-text); font-weight: 600; }
 .fc-sb-btn.fc-sb-refresh { height: 22px; min-width: 88px; justify-content: center; padding: 0 7px; font-size: 11px; color: var(--ui-text-secondary); }
-.fc-sb-refresh-l { display: inline-grid; }
-.fc-sb-refresh-l > span { grid-area: 1 / 1; text-align: center; }
-.fc-sb-refresh-l > [aria-hidden="true"] { visibility: hidden; }
+.fc-sb-swap { display: inline-grid; }
+.fc-sb-swap > span { grid-area: 1 / 1; }
+.fc-sb-refresh-l > span { text-align: center; }
+.fc-sb-swap > [aria-hidden="true"] { visibility: hidden; }
 .fc-sb-btn.fc-sb-refresh:hover:not(:disabled) { color: var(--ui-text-primary); }
 .fc-sb-btn.fc-sb-refresh:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 1px; }
 .fc-sb .fc-sb-btn.fc-sb-refresh:disabled { opacity: 1; cursor: default; background: transparent; color: var(--ui-text-tertiary); border-style: dashed; }

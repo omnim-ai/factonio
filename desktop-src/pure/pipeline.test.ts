@@ -14,7 +14,7 @@ const flow = (over: Partial<UnitFlow> = {}): UnitFlow => ({
 const T0 = { startedAt: null, durationS: null }
 
 const checks = (over: Partial<UnitChecks> = {}): UnitChecks => ({
-  status: 'pass', live: false, ...T0, hooks: [], fastPath: false, blocked: false, harness: { state: 'pass', n: null, ...T0 }, formal: { state: 'pass', ...T0 },
+  status: 'pass', live: false, ...T0, hooks: [], fastPath: false, blocked: false, localFailed: false, harness: { state: 'pass', n: null, ...T0 }, formal: { state: 'pass', ...T0 },
   ci: { state: 'pass', n: null, policy: null, ...T0 }, lead: null, reason: null, decisionId: null, headSha: null, ...over
 })
 

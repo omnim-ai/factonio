@@ -1747,13 +1747,14 @@ button.fc-sb-lg-row:hover { background: var(--ui-row-hover-background); }
 .fc-vf-hold-go { flex: none; font-weight: 500; color: var(--ui-text-secondary); white-space: nowrap; }
 .fc-vf-hold .fc-sb-chev { width: 10px; height: 10px; }
 .fc-vf-verify:has(.fc-vf-hold) .fc-vf-vf-grid { border-radius: 0; }
-/* freshness + Refresh in the Merge Gate detail footer; the button keeps one width so Refreshing… never shifts layout */
+/* freshness + Refresh in the Merge Gate detail footer; both swap labels in one grid cell so Checking… / Refreshing… never shift layout */
 .fc-sb-detail-fresh { flex: none; font-size: 10.5px; color: var(--ui-text-tertiary); white-space: nowrap; font-variant-numeric: tabular-nums; }
 .fc-sb-detail-fresh[data-tone="warn"] { color: var(--fc-sb-warn-text); font-weight: 600; }
 .fc-sb-btn.fc-sb-refresh { height: 22px; min-width: 88px; justify-content: center; padding: 0 7px; font-size: 11px; color: var(--ui-text-secondary); }
-.fc-sb-refresh-l { display: inline-grid; }
-.fc-sb-refresh-l > span { grid-area: 1 / 1; text-align: center; }
-.fc-sb-refresh-l > [aria-hidden="true"] { visibility: hidden; }
+.fc-sb-swap { display: inline-grid; }
+.fc-sb-swap > span { grid-area: 1 / 1; }
+.fc-sb-refresh-l > span { text-align: center; }
+.fc-sb-swap > [aria-hidden="true"] { visibility: hidden; }
 .fc-sb-btn.fc-sb-refresh:hover:not(:disabled) { color: var(--ui-text-primary); }
 .fc-sb-btn.fc-sb-refresh:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 1px; }
 .fc-sb .fc-sb-btn.fc-sb-refresh:disabled { opacity: 1; cursor: default; background: transparent; color: var(--ui-text-tertiary); border-style: dashed; }
@@ -2175,6 +2176,11 @@ function mechanicalCheckFailedTokens(wire) {
     return Array.isArray(failed) ? ordered(new Set(failed.map(wireToken))) : ["other"];
   return isPlainRecord(g.mechanical_checks) ? rawMechanicalCheckTokens(g.mechanical_checks, g.harness_present === true) : [];
 }
+function localMechanicalFailed(g) {
+  const listed = g.mechanical_checks_failed;
+  const raw = isPlainRecord(g.mechanical_checks) && rawMechanicalCheckTokens(g.mechanical_checks, g.harness_present === true).length > 0;
+  return mechanicalChecksStatus(g.mechanical_checks) === "fail" || listed != null && !(Array.isArray(listed) && listed.length === 0) || raw;
+}
 function mechanicalCheckFields(g, counts) {
   const la = isPlainRecord(g.mechanical_checks) ? g.mechanical_checks : {};
   const scriptsRun = countOf(counts.scripts_run ?? la.scripts_run);
@@ -2225,7 +2231,9 @@ function timingFields(g) {
 function normalizeGate(wire, decisionId) {
   const g = canonicalWire(wire);
   const counts = isPlainRecord(g.counts) ? g.counts : {};
+  const loosen = loosenFields(g, counts);
   return {
+    localFailed: loosen.loosened || localMechanicalFailed(g),
     status: g.status,
     ...timingFields(g),
     harnessPresent: g.harness_present,
@@ -2235,7 +2243,7 @@ function normalizeGate(wire, decisionId) {
     ...mechanicalCheckFields(g, counts),
     ...formalFields(g, counts),
     ...ciFields(g, counts),
-    ...loosenFields(g, counts),
+    ...loosen,
     fastMode: isMechanicalOnlyMode(g.blackbox_mode),
     headSha: headShaOf(g.head_sha),
     ts: g.ts,
@@ -2275,9 +2283,9 @@ function failReason(n, harness, formal, ci) {
     return harnessFailText(n, harness);
   if (formal.state === "fail")
     return formalFailText(n);
-  if (ci.state === "fail")
-    return failedText("CI", ci.n);
-  return n.harnessFailed.length > 0 ? mechanicalCheckReason(n) : "Mechanical Verification failed";
+  if (n.harnessFailed.length > 0)
+    return mechanicalCheckReason(n);
+  return ci.state === "fail" ? failedText("CI", ci.n) : "Mechanical Verification failed";
 }
 function gateReason(n, status, harness, formal, ci) {
   if (status === "fail")
@@ -2346,7 +2354,7 @@ function resolveUnitMechanicalVerification(unit, gates, trailRows = null) {
   const ci = ciCheckGroup(n, ciState);
   const [lead, reason] = checksLead(n, status, fastPath, [harness, formal, ci]);
   const timing = { live: n.live, startedAt: n.startedAt, durationS: n.durationS, hooks: n.hooks };
-  return { status, ...timing, fastPath, blocked: status === "fail" || status === "pending", harness, formal, ci, lead, reason, decisionId: n.decisionId, headSha: n.headSha };
+  return { status, ...timing, fastPath, blocked: status === "fail" || status === "pending", localFailed: n.localFailed, harness, formal, ci, lead, reason, decisionId: n.decisionId, headSha: n.headSha };
 }
 var QUEUED_TIMING = { startedAt: null, durationS: null };
 var QUEUED_CHECKS = Object.freeze({
@@ -2354,6 +2362,7 @@ var QUEUED_CHECKS = Object.freeze({
   live: false,
   fastPath: false,
   blocked: false,
+  localFailed: false,
   ...QUEUED_TIMING,
   harness: { state: "queued", n: null, ...QUEUED_TIMING },
   formal: { state: "queued", ...QUEUED_TIMING },
@@ -2373,7 +2382,7 @@ function blockingCheckGroup(c) {
   return CHECK_GROUP_KEYS.find((k) => checkGroupState(c, k) === "fail") ?? CHECK_GROUP_KEYS.find((k) => checkGroupState(c, k) === "pending") ?? null;
 }
 var LOCAL_HOLD = new Set(["fail", "pending"]);
-var ciOnlyHold = (c) => c.blocked && LOCAL_HOLD.has(c.ci.state) && !LOCAL_HOLD.has(c.harness.state) && !LOCAL_HOLD.has(c.formal.state);
+var ciOnlyHold = (c) => c.blocked && c.localFailed === false && LOCAL_HOLD.has(c.ci.state) && !LOCAL_HOLD.has(c.harness.state) && !LOCAL_HOLD.has(c.formal.state);
 function localChecksView(c) {
   if (!ciOnlyHold(c))
     return c;
@@ -6935,8 +6944,9 @@ function latestBuildAt(cards) {
 }
 function isSnapshotOutdated(snap, head, buildAt) {
   const snapHead = fullSha(snap.head_sha);
+  const unitHead = fullSha(head);
   const checkedMs = trailMs(snap.checked_at);
-  if (!snapHead || head !== null && snapHead !== head)
+  if (!snapHead || !unitHead || snapHead !== unitHead)
     return true;
   return buildAt !== null && (checkedMs === null || buildAt * 1000 > checkedMs);
 }
@@ -14618,17 +14628,17 @@ var VIEWS = {
   history: historyView
 };
 var footSha = (stage, args) => stage === "checks" ? args.unit.checks?.headSha ?? null : null;
-function refreshLabel(busy) {
+function swapLabel(busy, rest, active, className = "") {
   return /* @__PURE__ */ jsxs37("span", {
-    className: "fc-sb-refresh-l",
+    className: `fc-sb-swap ${className}`.trim(),
     children: [
       /* @__PURE__ */ jsx40("span", {
         "aria-hidden": busy ? "true" : undefined,
-        children: "Refresh"
+        children: rest
       }, "r"),
       /* @__PURE__ */ jsx40("span", {
         "aria-hidden": busy ? undefined : "true",
-        children: "Refreshing…"
+        children: active
       }, "b")
     ]
   }, "l");
@@ -14667,7 +14677,7 @@ function gateFoot(a, g) {
         className: "fc-sb-detail-fresh",
         "data-tone": fresh.tone ?? undefined,
         "aria-live": "polite",
-        children: fresh.text
+        children: swapLabel(busy, fresh.text, "Checking…")
       }, "fr"),
       r ? /* @__PURE__ */ jsxs37("button", {
         type: "button",
@@ -14682,7 +14692,7 @@ function gateFoot(a, g) {
             name: "retry",
             size: 11
           }, "i"),
-          refreshLabel(busy)
+          swapLabel(busy, "Refresh", "Refreshing…", "fc-sb-refresh-l")
         ]
       }, "rf") : null
     ]
