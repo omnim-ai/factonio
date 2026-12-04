@@ -16,3 +16,9 @@ uv.lock
 # JS/TS tooling (`bun install`) and Stryker sandboxes; desktop/plugin.js is the committed bundle.
 node_modules/
 .stryker-tmp/
+
+# On-demand C4 L3 architecture maps from `tools/generate_arch_map.py` (never committed).
+/architecture-map*.md
+/architecture-map*.json
+/docs/architecture-map*.md
+/docs/architecture-map*.json
