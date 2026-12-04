@@ -8,6 +8,7 @@ import os
 import secrets
 import threading
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Callable, Optional
 
@@ -63,7 +64,7 @@ from .repos import (
 )
 from .registries import resolve_repo_forge_id
 from .store_kanban import resolve_env_workstream
-from .vocabulary import FORGE_IDS, LAND_METHODS
+from .vocabulary import FORGE_IDS, LAND_METHODS, contains_holdout_reference, scrub_public
 from .trail import log_decision
 from .validators import is_full_sha, validate_change_id, validate_default_branch
 
@@ -1144,16 +1145,67 @@ def policy_gate_directive(ctx: Any, tool_name: str, args: Any) -> Optional[dict[
     return {"action": "approve", "message": _approval_message(key), "rule_key": rule_key}
 
 
+# --- Information Barrier on worker completion summaries: the Dashboard/API scrub any string naming a restricted
+# scenario to ``[redacted]`` whole, so a worker's ``kanban_complete`` summary/result must stay barrier-clean.
+
+COMPLETION_BARRIER_TOOLS: tuple[str, ...] = ("kanban_complete",)
+COMPLETION_SUMMARY_FIELDS: tuple[str, ...] = ("summary", "result")
+
+
+def completion_barrier_fields(args: Any) -> tuple[str, ...]:
+    """The ``summary`` / ``result`` string fields of ``args`` that reference a restricted scenario (``metadata``
+    and non-string values are never inspected)."""
+    if not isinstance(args, Mapping):
+        return ()
+    return tuple(
+        field for field in COMPLETION_SUMMARY_FIELDS
+        if isinstance(args.get(field), str) and contains_holdout_reference(args[field])
+    )
+
+
+def _completion_barrier_block_message(fields: tuple[str, ...]) -> str:
+    return (
+        f"BLOCKED: kanban_complete {', '.join(fields)} mentions restricted verification-scenario terms, so the "
+        "Dashboard/API would scrub the whole string to [redacted]. Rephrase with neutral wording such as "
+        "\"hidden verification scenarios\" or \"prose verification scenarios\", with zero scenario paths or names, "
+        "then retry kanban_complete."
+    )
+
+
+def decide_completion_barrier_gate(*, is_worker: bool, args: Any) -> Optional[dict[str, Any]]:
+    """Pure ``pre_tool_call`` decision for ``kanban_complete``: block a worker summary/result that is not
+    barrier-clean, else ``None``."""
+    if not is_worker:
+        return None
+    blocked = completion_barrier_fields(args)
+    if not blocked:
+        return None
+    return {"action": "block", "message": _completion_barrier_block_message(blocked)}
+
+
+def completion_barrier_directive(ctx: Any, tool_name: str, args: Any) -> Optional[dict[str, Any]]:
+    """``pre_tool_call`` directive for ``kanban_complete`` in a Factonio worker (``None`` for every other tool)."""
+    if tool_name not in COMPLETION_BARRIER_TOOLS:
+        return None
+    return decide_completion_barrier_gate(is_worker=is_worker_profile(ctx), args=args)
+
+
 def make_pre_tool_call_hook(ctx: Any) -> Callable[..., Optional[dict[str, Any]]]:
     """The ``pre_tool_call`` hook ``register`` binds to ``ctx`` (fast ``None`` for non-gated tools)."""
 
     def pre_tool_call(tool_name: str = "", args: Any = None, **_: Any) -> Optional[dict[str, Any]]:
-        if tool_name not in POLICY_GATED_TOOLS:
-            return None
-        try:
-            return policy_gate_directive(ctx, tool_name, args)
-        except Exception as exc:
-            return {"action": "block", "message": f"BLOCKED: {tool_name} policy gate failed closed: {exc}"}
+        if tool_name in POLICY_GATED_TOOLS:
+            try:
+                return policy_gate_directive(ctx, tool_name, args)
+            except Exception as exc:
+                return {"action": "block", "message": f"BLOCKED: {tool_name} policy gate failed closed: {exc}"}
+        if tool_name in COMPLETION_BARRIER_TOOLS:
+            try:
+                return completion_barrier_directive(ctx, tool_name, args)
+            except Exception as exc:
+                return {"action": "block", "message": (
+                    f"BLOCKED: {tool_name} completion barrier gate failed closed: {scrub_public(str(exc))}")}
+        return None
 
     return pre_tool_call
 

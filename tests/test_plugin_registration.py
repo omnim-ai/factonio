@@ -105,6 +105,14 @@ class TestPluginRegistration(unittest.TestCase):
             self.assertEqual(mgr.invoke_hook("pre_tool_call", tool_name="terminal", args={}), [])
             vetoes = mgr.invoke_hook("pre_tool_call", tool_name="factonio_land_change", args={"repo": "acme/x"})
             self.assertEqual([v["action"] for v in vetoes], ["block"])
+            # 4c. Worker `kanban_complete` summaries stay barrier-clean; non-workers and clean summaries pass.
+            leak, clean = {"summary": "holdout/s1.md passed"}, {"summary": "4 hidden verification scenarios passed"}
+            self.assertEqual(mgr.invoke_hook("pre_tool_call", tool_name="kanban_complete", args=leak), [])
+            with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker123"}):
+                vetoes = mgr.invoke_hook("pre_tool_call", tool_name="kanban_complete", args=leak)
+                self.assertEqual([v["action"] for v in vetoes], ["block"])
+                self.assertIn("[redacted]", vetoes[0]["message"])
+                self.assertEqual(mgr.invoke_hook("pre_tool_call", tool_name="kanban_complete", args=clean), [])
             self.assertEqual(mgr.invoke_hook("post_approval_response", pattern_key="plugin_rule:x", choice="once"), [])
             self.assertIn("factonio:retro", mgr._automation_blueprints)
             self.assertIn("factonio:harness-audit", mgr._automation_blueprints)
@@ -1116,6 +1124,32 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         res = measure_skill_bloat(PLUGIN_ROOT / "skills" / "define" / "SKILL.md")
         self.assertLessEqual(res["estimated_tokens"], 2850)
         self.assertLessEqual(res["chars"], 11400)
+
+    def test_define_and_behavior_skills_keep_completion_summaries_barrier_clean(self):
+        from factonio.eval_skills import measure_skill_bloat
+        from factonio.vocabulary import contains_holdout_reference
+
+        retired = TestCanonicalSkillsAndGlossaryCopy.RETIRED_PROSE
+        prose = TestCanonicalSkillsAndGlossaryCopy.CODE_SPAN
+        neutral = ('"hidden verification scenarios"', '"prose verification scenarios"', "`[redacted]`")
+        for skill, section, ref in (("define", "### 4. Complete the Card", "spec-and-modes-reference.md"),
+                                    ("verify-behavior", "## Output Format", "harness-and-verdict-reference.md")):
+            with self.subTest(skill=skill):
+                text = self._read(f"skills/{skill}/SKILL.md")
+                rule = text.split(section, 1)[1].split("\n## ", 1)[0]
+                self._assert_all_in(rule, (*neutral, "`summary`", "follow-up card titles", "barrier-clean"), skill)
+                guide = self._read(f"skills/{skill}/references/{ref}")
+                guide = guide.split("### Barrier-clean completion summaries", 1)[1].split("\n## ", 1)[0]
+                self._assert_all_in(guide, ("`[redacted]`", "`pre_tool_call`", "`kanban_complete`", "`summary`",
+                                            "hidden verification scenarios", "prose verification scenarios",
+                                            "reconciliation Card titles"), f"{skill} reference")
+                self.assertFalse(contains_holdout_reference(prose.sub("", rule)))
+                for body in (text, guide):
+                    self.assertEqual(retired.findall(prose.sub("", body)), [])
+                res = measure_skill_bloat(PLUGIN_ROOT / "skills" / skill / "SKILL.md")
+                self.assertLessEqual(res["estimated_tokens"], 2850)
+                self.assertLessEqual(res["chars"], 11400)
+        self.assertIn("integer `holdout_count`", self._read("skills/define/references/spec-and-modes-reference.md"))
 
     def test_build_skill_ponytail_prose_follows_glossary_and_stays_out_of_other_skills(self):
         retired = TestCanonicalSkillsAndGlossaryCopy.RETIRED_PROSE
