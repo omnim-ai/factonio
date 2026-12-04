@@ -418,6 +418,60 @@ class TestGitCli(unittest.TestCase):
         self.assertEqual(git_err(subprocess.CompletedProcess([], 2, "", " bad \n"), "fetch"), "git fetch failed: bad")
         self.assertEqual(git_err(subprocess.CompletedProcess([], 2, "", ""), "fetch"), "git fetch failed: exit 2")
 
+    def test_clean_git_env_strips_every_repository_location_override(self):
+        from factonio import git_cli
+
+        base = {k: "/elsewhere" for k in git_cli.GIT_LOCATION_ENV_VARS} | {"PATH": "/bin", "GIT_AUTHOR_NAME": "a"}
+        self.assertEqual(git_cli.clean_git_env(base), {"PATH": "/bin", "GIT_AUTHOR_NAME": "a"})
+        self.assertEqual(len(git_cli.GIT_LOCATION_ENV_VARS), 8)
+        with mock.patch.dict(os.environ, {"GIT_DIR": "/x/.git", "GIT_WORK_TREE": "/x"}):
+            self.assertTrue({"GIT_DIR", "GIT_WORK_TREE"}.isdisjoint(git_cli.clean_git_env()))
+
+    def test_run_process_captured_digests_raw_bytes_and_tails_decoded_text(self):
+        import hashlib
+
+        from factonio import git_cli
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"GH_TOKEN": "s3cr3t"}):
+            res = git_cli.run_process_captured(r"printf 'ab\r\n\377'; printf 0123456789 >&2; exit 3", tmp, 10,
+                                               max_output_chars=4)
+            env = git_cli.run_process_captured(["sh", "-c", 'printf %s "${GH_TOKEN-none}${X-}"'], Path(tmp), 10)
+            given = git_cli.run_process_captured(["sh", "-c", 'printf %s "$X"'], tmp, 10, {"X": "1"})
+            missing = git_cli.run_process_captured(["true"], Path(tmp) / "gone", 10)
+        self.assertEqual((res["exit_code"], res["ok"], res["timed_out"]), (3, False, False))
+        self.assertEqual(res["stdout_sha256"], hashlib.sha256(b"ab\r\n\xff").hexdigest())
+        self.assertEqual((res["stdout"], res["stderr"]), ("...b\r\n\ufffd", "...6789"))
+        self.assertEqual(res["stderr_sha256"], hashlib.sha256(b"0123456789").hexdigest())
+        self.assertEqual(sorted(res), ["command", "duration_s", "exit_code", "ok", "stderr", "stderr_sha256", "stdout",
+                                       "stdout_sha256", "timed_out"])
+        self.assertEqual((env["stdout"], env["ok"], given["stdout"]), ("none", True, "1"))
+        self.assertEqual((missing["exit_code"], missing["ok"], missing["stdout"]), (127, False, ""))
+
+    def test_run_process_captured_kills_the_process_group_on_timeout(self):
+        from factonio import git_cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            started = time.monotonic()
+            res = git_cli.run_process_captured("sleep 30 & sleep 30", tmp, 0.3)
+        self.assertLess(time.monotonic() - started, 10)
+        self.assertEqual((res["exit_code"], res["ok"], res["timed_out"], res["stderr"]),
+                         (None, False, True, "Timed out after 0.3s"))
+
+    def test_run_process_captured_survives_escaped_pipe_holders(self):
+        from factonio import git_cli
+
+        proc = mock.Mock(returncode=0, stdout=mock.Mock(), stderr=mock.Mock())
+        proc.communicate.side_effect = [subprocess.TimeoutExpired("x", 1), subprocess.TimeoutExpired("x", 5)]
+        fake = mock.Mock(Popen=mock.Mock(return_value=proc), TimeoutExpired=subprocess.TimeoutExpired)
+        with mock.patch.object(git_cli, "kill_process_tree") as kill:
+            res = git_cli.run_process_captured(["x"], "/", 1, {}, popen_mod=fake)
+        kill.assert_called_once_with(proc)
+        self.assertEqual((res["stdout"], res["stderr"], res["timed_out"]), ("", "Timed out after 1s", True))
+        self.assertIs(fake.Popen.call_args.kwargs["shell"], False)
+        self.assertEqual(fake.Popen.call_args.kwargs["env"], {})
+        proc.stdout.close.assert_called_once_with()
+        proc.wait.assert_called_once_with()
+
 
 def _make_db(path: Path, rows: int = 0) -> None:
     conn = sqlite3.connect(path)

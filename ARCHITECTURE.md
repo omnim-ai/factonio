@@ -30,6 +30,7 @@ flowchart LR
 | Code Forges (GitHub `gh`, GitLab `glab`, local `git`) | Changes, CI status, review threads, merges | Every call is an argv list through [git_cli.py](git_cli.py); forge specifics live behind [ports.py](ports.py) |
 | Target Repositories and `.factonio/` Harness | Code under delivery; Harness hooks, probes and formal models | Harness commands run as the OS user in a throwaway copy at the exact `head_sha` |
 | LLM Providers | Phase models for workers, Verification Panels and summaries | Reached only through Hermes model routing; CI never holds model credentials |
+| Env Runner toolchains (optional: `mise`, `devcontainer` CLI with `docker` / `podman`) | Opt-in execution environments for deterministic Harness commands | Spawned only as explicit argv through `git_cli.run_process_captured` by [adapters/runners/](adapters/runners/__init__.py); a `devcontainer.json` declaring the host-side `initializeCommand` is refused before anything spawns, and session containers are removed in `finally` |
 | `claude` CLI (optional) | Interactive Claude Design for the Design Phase | Probed on `PATH` only when `design_provider: claude-design`; vendor credential stores are never read |
 
 ## Containers, Processes & Ownership (C4 Level 2)
@@ -91,10 +92,14 @@ production component, and an unmapped component fails closed.
 | Config & Storage | Settings, `trail.db` and `summaries.db` stores | Owns persistence; fails closed on corrupt or unreadable stores |
 | Pure Core | Verification, Formal Check, Harness, Arena, metrics | Decisions and state transitions; I/O imports only under the shrink-only `PURE_CORE_RATCHET` |
 | Domain Operations | Repositories, Orchestrator, issues, watchdog, summary hooks | Compose core decisions with forge and storage effects |
-| Adapters | CLI, agent tools, Dashboard router, forge adapters, Stack Packs, root `__init__` | Gather inputs, call the core, render; no shadow policy |
+| Adapters | CLI, agent tools, Dashboard router, forge adapters, Env Runners, Stack Packs, root `__init__` | Gather inputs, call the core, render; no shadow policy |
 
 Forge adapters ([adapters/](adapters/__init__.py)) are registered explicitly in code and reached only through
-`registries.FORGE_REGISTRY` and the `ports.ForgeAdapter` protocol, never imported by core modules. The declarative
+`registries.FORGE_REGISTRY` and the `ports.ForgeAdapter` protocol, never imported by core modules. The built-in Env
+Runners ([adapters/runners/](adapters/runners/__init__.py): `host`, `mise`, `devcontainer`) are registered the same way
+into `registries.ENV_RUNNER_REGISTRY` behind the `ports.EnvRunner` / `ports.EnvSession` protocols; a Harness `runtime`
+object becomes an immutable `ports.EnvRunnerConfig` only through `registries.validate_runtime_config`, and every runner
+spawns its commands through `git_cli.run_process_captured`, never `subprocess` directly. The declarative
 Stack Packs ([adapters/stacks/](adapters/stacks/__init__.py)) are the checked-in `*.yaml` files named in its
 `BUILTIN_STACK_PACK_FILES` tuple (never a directory glob), decoded by a safe YAML loader or its strict stdlib
 fallback, validated by `registries.validate_stack_pack` and registered once into `registries.STACK_PACK_REGISTRY`
@@ -118,10 +123,10 @@ index.tsx -> views/ -> components/ -> api/ -> pure/ | styles/ | types/
 | Seam | Owns | Never |
 | --- | --- | --- |
 | [vocabulary.py](vocabulary.py) | Canonical Phase, policy, Verdict and Workstream vocabularies and barrier text helpers | Redefine a vocabulary elsewhere |
-| [validators.py](validators.py) | Boundary validation and identifier normalization (`FULL_SHA_RE`, `cache_env`, `regenerable_dirs`) | Coerce invalid input in an adapter |
-| [git_cli.py](git_cli.py) | Every `git` / `gh` / `glab` subprocess call | Shell strings or ad hoc `subprocess` calls |
+| [validators.py](validators.py) | Boundary validation and identifier normalization (`FULL_SHA_RE`, `cache_env`, `regenerable_dirs`, runner paths and `mise` tool specs) | Coerce invalid input in an adapter |
+| [git_cli.py](git_cli.py) | Every `git` / `gh` / `glab` subprocess call, the captured target-command runner (`run_process_captured`: process-group timeouts, raw-byte output digests) and Git location env scrubbing (`clean_git_env`) | Shell strings or ad hoc `subprocess` calls |
 | [store_kanban.py](store_kanban.py) | Locating and opening `kanban.db` read-only; `tenant` -> `workstream` translation | Raw Kanban DML from Factonio |
-| [ports.py](ports.py) + [registries.py](registries.py) | Forge Adapter protocol, `StackPack` records, normalized shapes and explicit registries (`FORGE_REGISTRY`, `STACK_PACK_REGISTRY`) | Runtime plugin discovery or core imports of concrete adapters |
+| [ports.py](ports.py) + [registries.py](registries.py) | Forge Adapter and Env Runner protocols, `StackPack` / `EnvRunnerConfig` records, normalized shapes and explicit registries (`FORGE_REGISTRY`, `ENV_RUNNER_REGISTRY`, `STACK_PACK_REGISTRY`) | Runtime plugin discovery or core imports of concrete adapters |
 
 ## Component Map (On-Demand C4 Level 3)
 

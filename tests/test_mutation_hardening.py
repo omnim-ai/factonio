@@ -478,7 +478,7 @@ class TestForgePortHardening(unittest.TestCase):
         from factonio import ports
 
         shapes = [v for v in vars(ports).values() if dataclasses.is_dataclass(v)]
-        self.assertEqual(len(shapes), 16)
+        self.assertEqual(len(shapes), 18)
         for shape in shapes:
             self.assertTrue(shape.__dataclass_params__.frozen, shape.__name__)
         defaults = {f"{s.__name__}.{f.name}": f.default for s in shapes for f in dataclasses.fields(s)
@@ -1870,6 +1870,70 @@ class TestStackPackRegistryHardening(unittest.TestCase):
         for bad in ({"cache_env": None}, {"regenerable_dirs": None}):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 merge_stack_pack_metadata(["go"], bad)
+
+
+class TestEnvRunnerFoundationHardening(unittest.TestCase):
+    def test_runner_path_tool_and_container_validators(self):
+        from factonio import validators as v
+
+        self.assertEqual(v.validate_runner_rel_path("a/.mise.toml"), "a/.mise.toml")
+        self.assertEqual(v.validate_runner_rel_path("x.yml", allowed_suffixes=(".json", ".yml")), "x.yml")
+        for bad, suffixes in ((None, ()), ("", ()), ("/a", ()), ("a/../b", ()), ("a/.factonio/x", ()),
+                              ("holdout/x", ()), ("x.jsonc", (".json",))):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "^f "):
+                v.validate_runner_rel_path(bad, "f", allowed_suffixes=suffixes)
+        with self.assertRaisesRegex(ValueError, r"^p '\.git/c' must not name \.git or \.factonio$"):
+            v.validate_runner_rel_path(".git/c", "p")
+        with self.assertRaisesRegex(ValueError, r"^p must end with \.json or \.yml; got 'a\.txt'$"):
+            v.validate_runner_rel_path("a.txt", "p", allowed_suffixes=(".json", ".yml"))
+        for ok in ("python@3.12", "npm:prettier@3.3.3", "a@b", "A" * 64 + "@" + "1" * 64):
+            self.assertEqual(v.validate_mise_tool_spec(ok), ok)
+        for bad in (None, 1, "a", "a@", "@1", "-a@1", "a@-1", "a@1 b", "a" * 65 + "@1", "a@" + "1" * 65, "holdout@1"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "^t entry must be a 'name@version'"):
+                v.validate_mise_tool_spec(bad, "t")
+        for ok in ("/w", "/workspaces/a.b"):
+            self.assertEqual(v.validate_container_abs_path(ok), ok)
+        for bad in (None, "", "/", "w", "/w/", "//w", "/w/../x", "/w x", "/holdout", "/" + "a" * 300):
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "^c must be a normalized absolute"):
+                v.validate_container_abs_path(bad, "c")
+
+    def test_env_runner_config_freezes_options_and_thaws_canonically(self):
+        from factonio.ports import EnvCommandResult, EnvRunnerConfig
+
+        cfg = EnvRunnerConfig("mise", {"tools": ("a@1",), "m": {"k": ("x",)}})
+        self.assertEqual(cfg.to_dict(), {"runner": "mise", "tools": ["a@1"], "m": {"k": ["x"]}})
+        self.assertIs(type(cfg.to_dict()["m"]), dict)
+        self.assertEqual(type(cfg.options).__name__, "mappingproxy")
+        self.assertEqual((EnvRunnerConfig("host").to_dict(), hash(EnvRunnerConfig("host"))),
+                         ({"runner": "host"}, hash(EnvRunnerConfig("host"))))
+        for args in (("",), (1,), ("h", []), ("h", {"runner": "x"})):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                EnvRunnerConfig(*args)
+        result = EnvCommandResult(["a"], 0, True, False, 0.5, "o", "e", "s1", "s2")
+        self.assertEqual(result.command, ("a",))
+        self.assertEqual(result.to_dict(), {"command": ["a"], "exit_code": 0, "ok": True, "timed_out": False,
+                                            "duration_s": 0.5, "stdout": "o", "stderr": "e", "stdout_sha256": "s1",
+                                            "stderr_sha256": "s2"})
+        self.assertEqual(EnvCommandResult("x", None, False, True, 1.0, "", "", "", "").to_dict()["command"], "x")
+
+    def test_validate_runtime_config_fails_closed(self):
+        from unittest import mock
+
+        from factonio.ports import EnvRunnerConfig
+        from factonio.registries import Registry, validate_runtime_config
+
+        self.assertEqual(validate_runtime_config({"runner": "host"}), EnvRunnerConfig("host"))
+        with self.assertRaisesRegex(ValueError, "^runtime must be a mapping with a 'runner' key$"):
+            validate_runtime_config(["host"])
+        for raw in ({"runner": "nix"}, {"runner": 1}, {}):
+            with self.subTest(raw=raw), self.assertRaisesRegex(ValueError, "^runtime.runner must be one of host, "
+                                                                             "mise, devcontainer$"):
+                validate_runtime_config(raw)
+        liar: Registry[Any] = Registry("env_runner")
+        liar.register("liar", mock.Mock(validate_config=mock.Mock(return_value=EnvRunnerConfig("host"))))
+        for registry, error in ((liar, ValueError), (Registry("env_runner"), RuntimeError)):
+            with mock.patch("factonio.registries.ENV_RUNNER_REGISTRY", registry), self.assertRaises(error):
+                validate_runtime_config({"runner": "liar"})
 
 
 if __name__ == "__main__":

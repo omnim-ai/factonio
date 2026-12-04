@@ -65,6 +65,10 @@ live_progress = _load("trail.live_progress")
 config = _load("config")
 summaries_core = _load("summaries.core")
 registries = _load("registries")
+runner_common = _load("adapters.runners.common")
+_runners = _load("adapters.runners")
+for _runner in (_runners.HostEnvRunner(), _runners.MiseEnvRunner(), _runners.DevcontainerEnvRunner()):
+    registries.ENV_RUNNER_REGISTRY.register_once(_runner.id, _runner)
 template = _load_template()
 
 BOUNDED = settings(max_examples=60, deadline=None, derandomize=True, database=None)
@@ -1723,6 +1727,54 @@ class TestPolyglotProperties(unittest.TestCase):
         import shlex
 
         self.assertEqual(shlex.split(f"cd {harness_profiles.posix_quote(word)}"), ["cd", word])
+
+
+JSON_VALUES = st.recursive(
+    st.none() | st.booleans() | st.integers() | st.text(alphabet='ab/*,"\\ \n{}[]', max_size=8),
+    lambda inner: st.lists(inner, max_size=3) | st.dictionaries(st.text(alphabet="ab/*,", max_size=4), inner, max_size=3),
+    max_leaves=8,
+)
+TOOL_NAME = st.text(alphabet="abcXYZ019_./:-", min_size=0, max_size=10).map(lambda s: "a" + s)
+
+
+class TestEnvRunnerProperties(unittest.TestCase):
+    @BOUNDED
+    @given(value=JSON_VALUES, indent=st.sampled_from([None, 1]))
+    def test_strip_jsonc_is_the_identity_on_json_and_drops_comments_and_trailing_commas(self, value: Any,
+                                                                                    indent: Any) -> None:
+        text = json.dumps(value, indent=indent)
+        self.assertEqual(json.loads(runner_common.strip_jsonc(text)), value)
+        wrapped = f'// lead\n{{"v": /* c, ] */ {text}, // tail\n "w": [{text},],}}'
+        self.assertEqual(json.loads(runner_common.strip_jsonc(wrapped)), {"v": value, "w": [value]})
+
+    @BOUNDED
+    @given(rel=REL_PATH, bad=st.sampled_from(["..", ".", "", ".git", ".factonio"]), pos=st.integers(0, 3))
+    def test_runner_paths_are_normalized_relative_and_container_paths_absolute(self, rel: str, bad: str,
+                                                                               pos: int) -> None:
+        self.assertEqual(validators.validate_runner_rel_path(rel), rel)
+        self.assertEqual(validators.validate_container_abs_path("/" + rel), "/" + rel)
+        segments = rel.split("/")
+        segments.insert(min(pos, len(segments)), bad)
+        for value in ("/".join(segments), "/" + rel, rel + "/"):
+            with self.assertRaises(ValueError):
+                validators.validate_runner_rel_path(value)
+        container_bad = [rel, "/" + rel + "/"] + ([] if bad in validators.PROTECTED_REPO_DIRS else ["/" + "/".join(segments)])
+        for value in container_bad:
+            with self.assertRaises(ValueError):
+                validators.validate_container_abs_path(value)
+
+    @BOUNDED
+    @given(tools=st.lists(st.tuples(TOOL_NAME, NAME.filter(lambda s: s[0].isalnum() and "holdout" not in s.lower())),
+                          min_size=1, max_size=16, unique=True),
+           config=st.none() | REL_PATH.map(lambda p: p + ".toml"), junk=st.sampled_from([" ", ";", "$", "`", "\n"]))
+    def test_mise_runtime_round_trips_and_rejects_shell_characters(self, tools: list[tuple[str, str]],
+                                                                   config: Any, junk: str) -> None:
+        specs = [f"{name}@{version}" for name, version in tools]
+        raw: dict[str, Any] = {"runner": "mise", "tools": specs, **({} if config is None else {"config_file": config})}
+        self.assertEqual(registries.validate_runtime_config(raw).to_dict(), raw)
+        for i, spec in enumerate(specs):
+            with self.assertRaises(ValueError):
+                registries.validate_runtime_config({**raw, "tools": [*specs[:i], spec + junk, *specs[i + 1:]]})
 
 
 if __name__ == "__main__":

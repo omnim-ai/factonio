@@ -271,6 +271,15 @@ class TestImportGraph(unittest.TestCase):
                 outside = {d for d in scan.top | scan.lazy if d.split(".")[0] not in foundation | {"adapters"}}
                 self.assertEqual(outside, set(), mod)
 
+    def test_env_runners_spawn_processes_only_through_git_cli(self):
+        runners = sorted(m for m in MODULES if m.startswith("adapters.runners"))
+        self.assertEqual(runners, ["adapters.runners", *(f"adapters.runners.{n}" for n in
+                                                         ("common", "devcontainer", "host", "mise"))])
+        self.assertEqual({m: sorted(_io_imports(_source(m)) & {"subprocess"}) for m in runners}, dict.fromkeys(runners, []))
+        shell_kwargs = [m for m in runners for n in ast.walk(ast.parse(_source(m))) if isinstance(n, ast.Call)
+                        for k in n.keywords if k.arg == "shell"]
+        self.assertEqual(shell_kwargs, [])
+
     def test_no_runtime_plugin_loaders(self):
         loader = re.compile(r"\bentry_points\s*\(|^\s*(?:import|from)\s+pluggy\b", re.MULTILINE)
         self.assertEqual(sorted(m for m in MODULES if loader.search(_source(m))), [])
@@ -766,7 +775,8 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("harness", "code_health_and_profiles", "harness_approval", "harness_gates_and_baselines",
               "harness_non_hook_failure_display", "large_repo_scan_truncation", "mechanical_checks",
               "mechanical_verify_git_edges", "mechanical_verify_setup_command", "mutation_and_sensitivity",
-              "polyglot_adaptability", "stack_pack_contracts", "verify_harness", "harness_v3_and_migrate"),
+              "polyglot_adaptability", "stack_pack_contracts", "verify_harness", "harness_v3_and_migrate",
+              "runner_contracts"),
     **_domain("issue-intake", "issue_intake"),
     **_domain("observability", "historical_merge_pr_compat", "merged_pr_unit_settlement", "metrics_history",
               "pre_pr_sequential_unit_folding", "recall_and_principles", "tenant_first_cards_pagination", "trail", "trail_package",

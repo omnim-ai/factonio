@@ -1,6 +1,6 @@
 """Foundation-layer explicit adapter registries (zero I/O, no runtime plugin loaders).
 
-Forge Adapters and the checked-in Stack Packs are registered in code, once, by ``adapters.register_builtin_adapters()``
+Forge Adapters, Env Runners and the checked-in Stack Packs are registered in code, once, by ``adapters.register_builtin_adapters()``
 on package import; there is no entry-point, ``pluggy`` or drop-in-directory discovery. A duplicate id is a programming error and raises.
 """
 
@@ -10,7 +10,7 @@ import dataclasses
 import re
 from typing import Any, Generic, Iterable, Mapping, Optional, TypeVar
 
-from .ports import ForgeAdapter, StackHookDefault, StackPack as StackPack
+from .ports import EnvRunner, EnvRunnerConfig, ForgeAdapter, StackHookDefault, StackPack as StackPack
 from .validators import is_local_only_entry, validate_cache_env, validate_regenerable_dirs
 # `harness_profiles` (Pure Core, one consumer) reaches Foundation only through this module, so the Stable
 # Dependencies check keeps it at a single efferent component: it imports these names from here.
@@ -77,6 +77,7 @@ class Registry(Generic[T]):
 
 FORGE_REGISTRY: Registry[ForgeAdapter] = Registry("forge")
 STACK_PACK_REGISTRY: Registry[StackPack] = Registry("stack_pack", id_re=STACK_PACK_ID_RE)
+ENV_RUNNER_REGISTRY: Registry[EnvRunner] = Registry("env_runner")
 
 _HOOK_NAME_RE = re.compile(r"[a-z][a-z0-9-]{0,63}")
 _CAPABILITY_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
@@ -175,3 +176,22 @@ def infer_forge_from_url_host(host: Any) -> Optional[str]:
     """``github`` for ``github.com``, ``gitlab`` for ``gitlab.com`` (with or without a ``:port``); ``None`` for any
     other host so callers fail closed on ambiguous self-hosted URLs instead of guessing."""
     return KNOWN_FORGE_HOSTS.get(host.rsplit(":", 1)[0]) if isinstance(host, str) else None
+
+
+def validate_runtime_config(value: Any) -> EnvRunnerConfig:
+    """The `EnvRunnerConfig` of a Harness ``runtime`` object, validated by its registered `EnvRunner`.
+
+    ``RuntimeError`` when no runner is registered (the package ``__init__`` never ran); ``ValueError`` on a
+    non-mapping, a missing / unregistered ``runner`` or a runner returning a config for another runner id."""
+    ids = ENV_RUNNER_REGISTRY.ids()
+    if not ids:
+        raise RuntimeError("no env_runner adapter is registered; import the factonio package first")
+    if not isinstance(value, Mapping):
+        raise ValueError("runtime must be a mapping with a 'runner' key")
+    runner_id = value.get("runner")
+    if not isinstance(runner_id, str) or not ENV_RUNNER_REGISTRY.has(runner_id):
+        raise ValueError(f"runtime.runner must be one of {', '.join(ids)}")
+    config = ENV_RUNNER_REGISTRY.get(runner_id).validate_config(value)
+    _require(isinstance(config, EnvRunnerConfig) and config.runner == runner_id,
+             f"env_runner adapter {runner_id!r} returned a config for another runner")
+    return config
