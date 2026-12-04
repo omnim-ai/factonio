@@ -99,7 +99,11 @@ Forge adapters ([adapters/](adapters/__init__.py)) are registered explicitly in 
 Runners ([adapters/runners/](adapters/runners/__init__.py): `host`, `mise`, `devcontainer`) are registered the same way
 into `registries.ENV_RUNNER_REGISTRY` behind the `ports.EnvRunner` / `ports.EnvSession` protocols; a Harness `runtime`
 object becomes an immutable `ports.EnvRunnerConfig` only through `registries.validate_runtime_config`, and every runner
-spawns its commands through `git_cli.run_process_captured`, never `subprocess` directly. The declarative
+spawns its commands through `git_cli.run_process_captured`, never `subprocess` directly. The runner is opt-in per
+Repository (`host` by default) and only ever runs deterministic Harness commands: Git probes, gate-loosening, owner
+approval, hidden scenario isolation and LLM worker sessions stay on the host, and a `devcontainer.json` declaring
+`initializeCommand` is refused before anything spawns. `orchestrator/contracts.py` (`contract_runtime_lines`)
+renders the matching wrapper instructions into Build and Behavior Check Cards for non-`host` runners only. The declarative
 Stack Packs ([adapters/stacks/](adapters/stacks/__init__.py)) are the checked-in `*.yaml` files named in its
 `BUILTIN_STACK_PACK_FILES` tuple (never a directory glob), decoded by a safe YAML loader or its strict stdlib
 fallback, validated by `registries.validate_stack_pack` and registered once into `registries.STACK_PACK_REGISTRY`

@@ -929,5 +929,95 @@ class TestDesignProviderResolution(unittest.TestCase):
                 resolve_design_provider(override="claude")
 
 
+MISE_RUNTIME = {"runner": "mise", "config_file": "mise.toml", "tools": ["node@20", "python@3.12"]}
+DEVCONTAINER_RUNTIME = {"runner": "devcontainer", "config_path": ".devcontainer/ci.json", "workspace_folder": "/workspaces/app"}
+
+
+def _write_harness(root: Path, manifest: dict) -> Path:
+    hdir = root / ".factonio"
+    hdir.mkdir(parents=True, exist_ok=True)
+    (hdir / "verify.md").write_text("# Verify\n", encoding="utf-8")
+    (hdir / "harness.json").write_text(json.dumps(manifest), encoding="utf-8")
+    return root
+
+
+class TestCardRuntimeWrapperInstructions(unittest.TestCase):
+    """Build and Behavior Check Cards carry runner wrapper lines only for a v3 non-`host` runtime."""
+
+    def test_host_v2_absent_and_invalid_runtimes_render_nothing(self):
+        from factonio.orchestrator.contracts import contract_runtime_lines
+
+        for manifest in (None, [], {}, {"schema_version": 3}, {"schema_version": 3, "runtime": {"runner": "host"}},
+                         {"schema_version": 2, "runtime": MISE_RUNTIME}, {"schema_version": True, "runtime": MISE_RUNTIME},
+                         {"schema_version": 3.0, "runtime": MISE_RUNTIME}, {"schema_version": "3", "runtime": MISE_RUNTIME},
+                         {"schema_version": 3, "runtime": {"runner": "docker"}}, {"schema_version": 3, "runtime": None},
+                         {"schema_version": 3, "runtime": {"runner": "mise", "tools": "node@20"}},
+                         {"schema_version": 3, "runtime": {"runner": "devcontainer", "initializeCommand": "x"}}):
+            for strict in (True, False):
+                with self.subTest(manifest=manifest, strict=strict):
+                    self.assertEqual(contract_runtime_lines(manifest, strict_barrier=strict), [])
+
+    def test_mise_and_devcontainer_render_runner_options_and_host_boundary(self):
+        from factonio.orchestrator.contracts import contract_runtime_lines
+
+        mise = contract_runtime_lines({"schema_version": 3, "runtime": MISE_RUNTIME})
+        self.assertTrue(mise[0].startswith("- Runtime: `mise` (`config_file`: `mise.toml`; `tools`: `node@20 python@3.12`): "
+                                           "`hermes factonio harness` runs setup steps"))
+        self.assertIn("`MISE_CONFIG_FILE=mise.toml mise exec node@20 python@3.12 -- <command>`", mise[1])
+        self.assertIn("`mise exec -- <command>`", contract_runtime_lines({"schema_version": 3, "runtime": {"runner": "mise"}})[1])
+        dev = contract_runtime_lines({"schema_version": 3, "runtime": DEVCONTAINER_RUNTIME}, strict_barrier=False)
+        self.assertIn("(`config_path`: `.devcontainer/ci.json`; `workspace_folder`: `/workspaces/app`)", dev[0])
+        self.assertIn("from `.devcontainer/ci.json` mounted at `/workspaces/app`", dev[1])
+        self.assertIn("host-side `initializeCommand` is refused", dev[1])
+        bare = contract_runtime_lines({"schema_version": 3, "runtime": {"runner": "devcontainer"}})
+        self.assertTrue(bare[0].startswith("- Runtime: `devcontainer`: "))
+        self.assertIn("from `.devcontainer/devcontainer.json`. A config", bare[1])
+        for lines in (mise, dev, bare):
+            self.assertEqual(len(lines), 3)
+            self.assertIn("Git probes, gate-loosening, owner approval and scenario isolation checks stay on the host", lines[2])
+            self.assertTrue(all(line.startswith("- ") and "\n" not in line for line in lines))
+
+    def test_option_tokens_fail_closed_and_only_strict_mode_drops_barrier_references(self):
+        from factonio.orchestrator import contracts
+
+        manifest = {"schema_version": 3, "runtime": {"runner": "mise"}}
+        cases = {"barrier": ({"runner": "mise", "config_file": "x/holdout/m.toml"}, True),
+                 "barrier tool": ({"runner": "mise", "tools": ["node@20", "holdout@1"]}, True),
+                 "backtick": ({"runner": "mise", "config_file": "a`b"}, False),
+                 "control": ({"runner": "devcontainer", "workspace_folder": "/w\u202e"}, False),
+                 "partial tools": ({"runner": "mise", "tools": ["node@20", ""]}, False)}
+        for name, (canonical, inline_ok) in cases.items():
+            with self.subTest(name), mock.patch.object(contracts, "validate_runtime",
+                                                                side_effect=lambda _raw, c=canonical: dict(c)):
+                self.assertEqual(contracts.contract_runtime_lines(manifest), [])
+                relaxed = contracts.contract_runtime_lines(manifest, strict_barrier=False)
+                self.assertEqual(bool(relaxed), inline_ok)
+        with mock.patch.object(contracts, "validate_runtime", side_effect=RuntimeError("no runner registered")):
+            self.assertEqual(contracts.contract_runtime_lines(manifest), [])
+
+    def test_build_and_behavior_cards_render_runtime_only_for_non_host_runners(self):
+        from factonio.orchestrator import _format_harness_section, _format_impl_verification_contract
+
+        hooks = [{"name": "unit", "kind": "static_check", "command": "true"}]
+        with isolated_hermes_home() as home:
+            sections = {}
+            for name, runtime in (("absent", None), ("host", {"runner": "host"}), ("mise", MISE_RUNTIME),
+                                  ("devcontainer", DEVCONTAINER_RUNTIME)):
+                manifest = {"schema_version": 3, "hooks": hooks, **({"runtime": runtime} if runtime else {})}
+                repo = _write_harness(home / name, manifest)
+                sections[name] = (_format_impl_verification_contract(repo), _format_harness_section(repo))
+            for impl, bb in sections.values():
+                self.assertIn("## Repo Verification Contract", impl)
+                self.assertIn("## Repo Verification Harness", bb)
+            for card in (0, 1):
+                self.assertNotIn("Runtime", sections["absent"][card])
+                self.assertEqual(sections["host"][card], sections["absent"][card].replace(str(home / "absent"), str(home / "host")))
+                self.assertIn("- Runtime: `mise` (`config_file`: `mise.toml`", sections["mise"][card])
+                self.assertIn("host-side `initializeCommand` is refused", sections["devcontainer"][card])
+                self.assertNotIn("holdout", sections["mise"][card])
+            impl = sections["mise"][0]
+            self.assertLess(impl.index("- Runtime:"), impl.index("Before opening or updating the PR"))
+
+
 if __name__ == "__main__":
     unittest.main()

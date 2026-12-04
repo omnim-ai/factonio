@@ -23,7 +23,7 @@ from ..validators import (
     validate_pr_number,
 )
 from .common import facade, shell_block
-from .contracts import contract_hooks_line, safe_inline_token
+from .contracts import contract_hooks_line, contract_runtime_lines, safe_inline_token
 
 
 def format_harness_section(repo_path: str | Path, *, checkout: str = "the PR head", fallback: str = "the PR",
@@ -47,6 +47,7 @@ def format_harness_section(repo_path: str | Path, *, checkout: str = "the PR hea
     hooks_line = contract_hooks_line(info.get("hooks") or [], forbid_holdout=False)
     if hooks_line:
         lines.append(hooks_line)
+    lines += contract_runtime_lines(info.get("manifest"), strict_barrier=False)
     run_hooks = (
         f"Mechanical Verification already ran Doctor, every declared hook ({', '.join(HOOK_KINDS)}) and read-only probes on this exact head (see "
         f"the Mechanical Verification receipt): do not re-run them; use the playbook only to launch, drive and clean up Exploratory Checks. "
