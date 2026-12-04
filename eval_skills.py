@@ -1636,26 +1636,26 @@ def score_rubric_compliance(transcript: Any, *, phase: str, audit: Optional[Mapp
 
 # Exact phrases each bundled SKILL.md must keep so its verification contract cannot silently
 # erode in a trim: Mechanical Verification no-rerun / Exploratory-Checks-only rules, the `.factonio/formal/` audit,
-# and executable-checks-over-agent-prose rules.
+# and executable-checks-over-agent-prose rules. Directive rules pin whole sentences (verb included) so a
+# reversed or negated instruction fails, not just a deleted one.
 _SKILL_CONTRACTS: dict[str, tuple[tuple[str, str, tuple[str, ...]], ...]] = {
     "define": (
         ("executable_checks_over_prose", "Plans enforceable rules as executable checks, never new agent prose", (
-            "**Executable checks over agent prose:**",
-            "never plan new agent-facing prose (`AGENTS.md`, rules, skills, architecture markdown)",
-            "restating code, types, or file layouts", "covering a mechanically enforceable invariant",
-            "assign enforceable rules to executable rungs (types, lints, AST/architecture checks, tests, or `.factonio/` hooks)",
-            "delete superseded prose",
+            "**Executable checks over agent prose:** never plan new agent-facing prose (`AGENTS.md`, rules, skills,"
+            " architecture markdown) restating code, types, or file layouts or covering a mechanically enforceable"
+            " invariant; assign enforceable rules to executable rungs (types, lints, AST/architecture checks, tests, or"
+            " `.factonio/` hooks) and delete superseded prose.",
         )),
     ),
     "build": (
         ("executable_guards_over_prose", "Prefers executable guards over growing agent-facing prose", (
-            "**Executable guards over prose:**",
-            "prefer executable guards (types, lints, AST/architecture checks, tests) over adding or growing agent-facing prose",
-            "delete prose superseded by new checks", "keep remaining agent-facing text to concise, irreducible judgment calls",
+            "**Executable guards over prose:** prefer executable guards (types, lints, AST/architecture checks, tests)"
+            " over adding or growing agent-facing prose; delete prose superseded by new checks; keep remaining"
+            " agent-facing text to concise, irreducible judgment calls.",
         )),
         ("fail_closed_validation_and_keys", "Scrubs validation errors and never masks canonical null with legacy keys", (
-            "never echo raw untrusted/sensitive inputs in validation errors unscrubbed",
-            "nullish-coalescing (`??`) fallbacks onto retired/legacy keys", "mask explicit canonical `null`/invalid values",
+            "; never echo raw untrusted/sensitive inputs in validation errors unscrubbed or let nullish-coalescing (`??`)"
+            " fallbacks onto retired/legacy keys mask explicit canonical `null`/invalid values.",
         )),
     ),
     "verify-code": (
@@ -1672,10 +1672,9 @@ _SKILL_CONTRACTS: dict[str, tuple[tuple[str, str, tuple[str, ...]], ...]] = {
             'unauthorized gate loosening -> `verdict: "reject"`',
         )),
         ("agent_prose_bloat_audit", "Flags agent-facing prose that should be an executable check", (
-            "**Agent-facing prose audit:**",
-            "added or bloated agent-facing prose (`AGENTS.md`, rules, skills, architecture markdown)",
-            "restating code/types/file layouts",
-            "documenting a mechanically enforceable rule instead of encoding it in executable checks",
+            "**Agent-facing prose audit:** flag added or bloated agent-facing prose (`AGENTS.md`, rules, skills,"
+            " architecture markdown) restating code/types/file layouts or documenting a mechanically enforceable rule"
+            " instead of encoding it in executable checks.",
         )),
     ),
     "verify-behavior": (

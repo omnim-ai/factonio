@@ -388,6 +388,30 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         premise = text.split("### 3c. Attack the Premise (Retry Circuit Breaker)", 1)[1].split("\n### ", 1)[0]
         self.assertIn("**Fix the defect class, not the reproducer:**", premise)
 
+    def test_reversed_executable_over_prose_directives_fail_only_their_contract(self):
+        from factonio.eval_skills import score_skill_contract
+
+        reversals = (  # (skill, check, operative directive, semantic reversal)
+            ("build", "fail_closed_validation_and_keys", "or let nullish-coalescing (`??`) fallbacks onto retired/legacy"
+             " keys mask", "; allow nullish-coalescing (`??`) fallbacks onto retired/legacy keys to mask"),
+            ("build", "fail_closed_validation_and_keys", "never echo raw", "freely echo raw"),
+            ("build", "executable_guards_over_prose", "prefer executable guards", "never prefer executable guards"),
+            ("build", "executable_guards_over_prose", "; delete prose superseded", "; keep prose superseded"),
+            ("verify-code", "agent_prose_bloat_audit", "flag added or bloated", "ignore added or bloated"),
+            ("verify-code", "agent_prose_bloat_audit", "instead of encoding it", "and never encode it"),
+            ("define", "executable_checks_over_prose", "never plan new agent-facing", "freely plan new agent-facing"),
+            ("define", "executable_checks_over_prose", "; assign enforceable rules to executable rungs",
+             "; assign enforceable rules to prose, not executable rungs"),
+            ("define", "executable_checks_over_prose", "and delete superseded prose", "and keep superseded prose"),
+        )
+        aliases = {"build": ("build", "implement"), "verify-code": ("verify-code", "verify-diff"), "define": ("define",)}
+        for skill, check, directive, reversal in reversals:
+            text = self._read(f"skills/{skill}/SKILL.md")
+            self.assertEqual(text.count(directive), 1, directive)
+            for alias in aliases[skill]:
+                with self.subTest(alias=alias, reversal=reversal):
+                    self.assertEqual(score_skill_contract(alias, text.replace(directive, reversal))["failed"], [check])
+
     def test_define_skill_acceptance_md_and_holdout_guardrails(self):
         text = self._read("skills/define/SKILL.md")
         inputs = text.split("## Inputs", 1)[1].split("\n## ", 1)[0]
