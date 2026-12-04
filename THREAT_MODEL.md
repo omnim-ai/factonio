@@ -1,6 +1,6 @@
 # Factonio Threat Model
 
-This document names what Factonio protects, where trust changes hands, which inputs an attacker controls, and which controls enforce each security invariant. Report vulnerabilities through [SECURITY.md](SECURITY.md); domain terms follow [GLOSSARY.md](GLOSSARY.md).
+This document names what Factonio protects, where trust changes hands, which inputs an attacker controls, and which controls enforce each security invariant. Report vulnerabilities through [SECURITY.md](SECURITY.md).
 
 ## Assets & Privileges
 

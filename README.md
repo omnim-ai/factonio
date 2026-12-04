@@ -13,7 +13,7 @@ Define, optional UI Design, parallel git-Worktree Build, and mutually isolated C
 [![Hermes Upstream](https://github.com/omnim-ai/factonio/actions/workflows/hermes-upstream.yml/badge.svg)](https://github.com/omnim-ai/factonio/actions/workflows/hermes-upstream.yml)
 [![MIT License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-**[Quick Start](#quick-start)** · **[How It Works](#how-it-works)** · **[Desktop UI](#desktop-ui)** · **[Develop & Contribute](#developing-and-contributing)** · [Glossary](GLOSSARY.md) · [Architecture](docs/architecture.md)
+**[Quick Start](#quick-start)** · **[How It Works](#how-it-works)** · **[Desktop UI](#desktop-ui)** · **[Develop & Contribute](#developing-and-contributing)**
 
 ![Animated walkthrough of Factonio taking an issue from Define and Design through parallel Build, an isolated Behavior Check catch, Retry 1, a Verify pass, and PR merge in Hermes Desktop](docs/images/demo-workflow.gif)
 
@@ -23,8 +23,8 @@ Define, optional UI Design, parallel git-Worktree Build, and mutually isolated C
 
 | Run Factonio on your Repositories | Tune cross-model Verify | Develop or contribute |
 |---|---|---|
-| [Quick Start](#quick-start) | [Configure phase models](#3-configure-phase-models) | [Development guide](docs/development.md) |
-| Install the plugin, initialize the headless `factonio` worker profile, and register a GitHub Repository. | Assign distinct models to the Build slot (`factonio_build`) and `factonio_verify` in Hermes Auxiliary Models. | Run the clean-room test suite locally, inspect the Desktop UI harness, and read [CONTRIBUTING.md](CONTRIBUTING.md). |
+| [Quick Start](#quick-start) | [Configure phase models](#3-configure-phase-models) | [Work guide](AGENTS.md) |
+| Install the plugin, initialize the headless `factonio` worker profile, and register a GitHub Repository. | Assign distinct models to the Build slot (`factonio_build`) and `factonio_verify` in Hermes Auxiliary Models. | Run the clean-room test suite locally, inspect the Desktop UI harness, and run the checks in [AGENTS.md](AGENTS.md). |
 
 ## How it works
 
@@ -43,7 +43,7 @@ Factonio runs autonomous software delivery on a dedicated headless `factonio` wo
    - On a rejected **Verdict**, Factonio runs bounded **Retries** (up to the Repository's `max_retries` limit; reporting only observable symptoms). Once GitHub CI and both checks pass on the **exact live `head_sha`**, the PR merges with the Repository's `merge_method` (`squash` by default) when `merge_policy: auto`, or waits for your approval under the default `merge_policy: ask`.
    - **Local-first publishing (`publish_policy: ask`):** `publish_policy` and `merge_policy` default to `ask` (globals `default_publish_policy` / `default_merge_policy`); Repositories that already persist an explicit `auto` keep it. With `publish_policy: auto`, Build pushes its branch and opens the PR itself. With `publish_policy: ask`, Build commits only on a local Worktree branch (no `git push`, no `gh pr create`), both checks (and `rigor="high"` Verification Panels) verify the unpublished branch at its exact `head_sha`, and nothing reaches GitHub until you approve. The Orchestrator then publishes that exact verified SHA with `factonio_publish_pr` (`hermes factonio publish-pr`), and the normal GitHub CI, **Merge Gate**, and `merge_policy` flow takes over.
 
-For canonical domain terminology see [GLOSSARY.md](GLOSSARY.md). For a full technical breakdown of Worktrees, storage locking, Watchdog ticks, and API endpoints, see [docs/architecture.md](docs/architecture.md).
+Canonical domain terms and pipeline boundaries are enforced in `vocabulary.py` and `tests/test_architecture_invariants.py`.
 
 ## Desktop UI
 
@@ -196,13 +196,13 @@ Owner and Orchestrator sessions register all 17 tools below; inside the `factoni
 
 ### Canonical names and historical read compatibility
 
-Every live contract uses [GLOSSARY.md](GLOSSARY.md) names: skills `factonio:build`, `factonio:verify-code` and `factonio:verify-behavior` (`skills/build/`, `skills/verify-code/`, `skills/verify-behavior/`), Card prefixes `[build]`, `[verify:code]` and `[verify:behavior]`, `phase="build"` / `spawn_build` for Build spawns in `trail.db`, and `verify-code` / `verify-behavior` for Verify phases.
+Every live contract uses canonical names: skills `factonio:build`, `factonio:verify-code` and `factonio:verify-behavior` (`skills/build/`, `skills/verify-code/`, `skills/verify-behavior/`), Card prefixes `[build]`, `[verify:code]` and `[verify:behavior]`, `phase="build"` / `spawn_build` for Build spawns in `trail.db`, and `verify-code` / `verify-behavior` for Verify phases.
 
 - **Sole live contracts:** all 17 agent tool names (including `factonio_spawn_build`) and all 24 CLI subcommands; the Retry limit `--max-retries` / `max_retries` (global `default_max_retries`); the `factonio_build` Auxiliary Model slot; and the canonical `verify_code_task_id` / `verify_behavior_task_id` / `code_model` / `behavior_model` keys in `factonio_spawn_verify` results and `spawn_verify` evidence; the Workstream scope `--workstream` / `workstream` (CLI, agent tools, `?workstream=` queries, `/workstreams/{workstream}/...` paths and JSON bodies) and the Workstream Mode `--mode` / `mode` (`vocabulary.WORKSTREAM_MODES`, `GET /cards` `workstreams[id].mode` and `card.workstream_mode`, `start_workstream` `evidence.mode`). The retired Workstream Mode and Workstream scope inputs fail closed with no side effects: the CLI rejects `--kind` / `--tenant` (non-zero exit), agent tools return `ok: false` for a `kind` / `tenant` argument, and the Dashboard API answers `422`. New writes to `trail.db`, `kanban.db`, `repos.json`, `config.yaml` and HTTP responses never emit the legacy spellings (except Hermes's own `kanban.db` `tasks.tenant` column, see the External Hermes Kanban boundary below), and the retired `--max-fix-rounds` / `max_fix_rounds` input is refused with no write.
 - **Historical read compatibility (read-only):** historical Kanban Cards (`[implement]`, `[verify:diff]`, `[verify:blackbox]`, `factonio:implement` / `factonio:verify-diff` / `factonio:verify-blackbox`) and historical `trail.db` rows (`implement`, `verify-diff`, `verify-blackbox`, `spawn_implement`, `verify_diff_task_id` / `verify_blackbox_task_id`) are still read, filtered, audited and counted exactly like their canonical spellings across `status`, `trail`, `trail --audit`, `metrics`, the Dashboard API and the Desktop UI; a persisted `repos.json` `max_fix_rounds`, a `config.yaml` `default_max_fix_rounds` and an `auxiliary.factonio_implement` route are still read (canonical keys win), and updating a Repository rewrites it with `max_retries` only. Legacy `--phase` spellings in `models`, `eval` and `trail` still select the canonical Phase. Historical `trail.db` v1-v3 stores (Workstream column `tenant`) are read under canonical `workstream` keys by read-only queries without being migrated, and are renamed in place to `workstream` (schema v4, now v5) on their first write; historical `start_workstream` rows with `evidence.kind` still resolve their Workstream Mode, and the Desktop UI still reads mixed-era wire fields from an older gateway.
 - **External Hermes Kanban boundary:** Hermes Agent's own Kanban still spells a Card's Workstream `tenant` (`kanban.db` `tasks.tenant`, `kanban_create(..., tenant=...)`, `kanban_list(tenant=...)`, `HERMES_TENANT`); `store_kanban.py` is the only Factonio module that translates it, so every other Factonio surface says `workstream`.
 
-Factory transitions (start, Escaped Regression, Design/Build/Verify spawns, PR publication, Merge Gate and merge outcomes) are recorded in `<HERMES_HOME>/plugin-data/factonio/trail.db` automatically and served at `GET /api/plugins/factonio/trail?workstream=&repo=&phase=&card_id=&limit=` (single rows at `GET /api/plugins/factonio/trail/{decision_id}`; additive `actor`, `q`, `signal=all|key|attention` and `include_superseded` filters; read-only `trail --audit` findings at `GET /api/plugins/factonio/trail/audit`; confirmation-gated human decisions via `POST /api/plugins/factonio/trail/decisions`). The same API exposes the Desktop control-plane actions documented in [docs/architecture.md](docs/architecture.md): `POST /publish-pr` (locally verified branches only), `POST /merge-pr` (owner merge at an exact verified HEAD SHA), `POST /repos/{slug}/harness/audit`, `POST /panels/evaluate`, `POST /arenas/evaluate`, and the read-only `GET /workstreams/{workstream}/report` investigation viewer. Merges, terminal Verification Panel consensus, and `retro` decisions also append a factory KPI snapshot to `trail.db` (schema v5; `metric_snapshots` since v2 (canonical columns since v3); a pre-v5 store is read as-is and upgraded in place on its first write), so trends survive `kanban.db` resets; read them at `GET /api/plugins/factonio/metrics/history?repo=&workstream=&source=&since=1d|3d|7d|30d|90d|all|<ISO-8601>&limit=` or with `hermes factonio metrics --history`.
+Factory transitions (start, Escaped Regression, Design/Build/Verify spawns, PR publication, Merge Gate and merge outcomes) are recorded in `<HERMES_HOME>/plugin-data/factonio/trail.db` automatically and served at `GET /api/plugins/factonio/trail?workstream=&repo=&phase=&card_id=&limit=` (single rows at `GET /api/plugins/factonio/trail/{decision_id}`; additive `actor`, `q`, `signal=all|key|attention` and `include_superseded` filters; read-only `trail --audit` findings at `GET /api/plugins/factonio/trail/audit`; confirmation-gated human decisions via `POST /api/plugins/factonio/trail/decisions`). The same API exposes the Desktop control-plane actions documented in `AGENTS.md`: `POST /publish-pr` (locally verified branches only), `POST /merge-pr` (owner merge at an exact verified HEAD SHA), `POST /repos/{slug}/harness/audit`, `POST /panels/evaluate`, `POST /arenas/evaluate`, and the read-only `GET /workstreams/{workstream}/report` investigation viewer. Merges, terminal Verification Panel consensus, and `retro` decisions also append a factory KPI snapshot to `trail.db` (schema v5; `metric_snapshots` since v2 (canonical columns since v3); a pre-v5 store is read as-is and upgraded in place on its first write), so trends survive `kanban.db` resets; read them at `GET /api/plugins/factonio/metrics/history?repo=&workstream=&source=&since=1d|3d|7d|30d|90d|all|<ISO-8601>&limit=` or with `hermes factonio metrics --history`.
 
 ## Security, permissions, and local storage
 
@@ -227,7 +227,6 @@ git clone git@github.com:omnim-ai/factonio.git
 cd factonio
 ln -sfn "$PWD" "${HERMES_HOME:-$HOME/.hermes}/plugins/factonio"
 hermes plugins enable factonio
-hermes skills trust   # auto-loads contributor skills in .agents/skills/ (e.g. update-readme-media)
 ```
 
 ### Run tests and checks
@@ -246,7 +245,7 @@ node --check desktop/plugin.js
 python3 tools/check_repo_integrity.py
 ```
 
-Read **[CONTRIBUTING.md](CONTRIBUTING.md)** for PR expectations, core invariants, and the change-to-checks guide, and **[docs/development.md](docs/development.md)** for setting up a pinned Hermes checkout, understanding the zero-build Node ESM Desktop test harness, and keeping README screenshots/GIFs up to date via the [`.agents/skills/update-readme-media/SKILL.md`](.agents/skills/update-readme-media/SKILL.md) contributor skill (enforced on UI PRs in CI).
+Read **[AGENTS.md](AGENTS.md)** for local verification commands (`python3 tools/run_tests.py`, `bun run desktop:*`, and `python3 tools/capture_readme_media.py --capture`).
 
 Report security vulnerabilities privately through **[SECURITY.md](SECURITY.md)**. See **[GitHub Releases](https://github.com/omnim-ai/factonio/releases)** for release history.
 

@@ -672,7 +672,7 @@ function prChip(u: Unit): UnitPrChip {
 
 const metaMaxFixRounds = (wsMeta: unknown) => {
   const meta = recordOr(wsMeta)
-  const m = meta.max_retries ?? meta.max_fix_rounds
+  const m = Object.hasOwn(meta, 'max_retries') ? meta.max_retries : meta.max_fix_rounds
   return posInt(m) ? m : null
 }
 
