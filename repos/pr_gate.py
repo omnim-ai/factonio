@@ -499,7 +499,10 @@ def _fetch_gate_refs(
         head = validate_git_ref(str(head_sha), "head_sha")
         if verify_commit(cwd, head):
             return
-        fetch_head_branch_quietly(cwd, remote, head_branch)
+        try:
+            fetch_head_branch_quietly(cwd, remote, head_branch)
+        except (OSError, subprocess.SubprocessError):
+            pass  # a timed-out or unlaunchable branch fetch still falls through to the forge head ref
         if not verify_commit(cwd, head):
             fetch_change_head(cwd, remote, entry, change_id)
     except (ValueError, OSError, subprocess.SubprocessError):
@@ -582,8 +585,9 @@ def record_gate_row(
     workstream: Optional[str],
     card_id: Optional[str],
     actor: Optional[str],
-) -> None:
-    """One best-effort trail row; prose that merely names an override knob is scrubbed from ``why``.
+) -> Optional[dict[str, Any]]:
+    """One best-effort trail row (returned; ``None`` when skipped); prose that merely names an override knob is
+    scrubbed from ``why``.
 
     Recorded under ``trail.best_effort()`` so a held or contended ``trail.db`` lock skips the row
     within a bounded budget instead of stalling the gate or a confirmed merge.
@@ -591,7 +595,7 @@ def record_gate_row(
     from ..trail import best_effort, record_transition
 
     with best_effort():
-        record_transition(
+        return record_transition(
             decision,
             repo_slug=str(repo_spec or ""),
             phase=phase,

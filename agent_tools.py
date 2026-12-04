@@ -774,12 +774,13 @@ _STATUS_TOOL = ToolSpec(
 
 
 def _tool_change_gate(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    fetch = _strict_flag(args, "fetch", False)
     stack_ids = args.get("stack_change_ids")
     if stack_ids:
         if not isinstance(stack_ids, list):
             raise ValueError("stack_change_ids must be a list of change numbers")
         return inspect_stack_gate(
-            str(args["repo"]), stack_ids, fetch=bool(args.get("fetch", False)),
+            str(args["repo"]), stack_ids, fetch=fetch,
             **_domain_trail_kwargs(args, kwargs.get("plugin_ctx")),
         )
     if args.get("change_id") is not None:
@@ -787,7 +788,7 @@ def _tool_change_gate(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
             str(args["repo"]),
             args["change_id"],
             verified_head_sha=args.get("verified_head_sha") or None,
-            fetch=bool(args.get("fetch", False)),
+            fetch=fetch,
             **_domain_trail_kwargs(args, kwargs.get("plugin_ctx")),
         )
     raise ValueError("pass change_id or stack_change_ids")
@@ -1101,7 +1102,7 @@ def _approval_message(key: EscalationKey) -> str:
     if key[0] == "factonio_land_change":
         _, slug, target, sha, method, *flags, destination = key
         shown = ", ".join(f"{name}={value}" for (name, _), value in zip(_MERGE_FLAGS, flags, strict=True))
-        shown_target = f"#{target}" if str(target).isdigit() else f"branch {target}"
+        shown_target = f"#{target}" if destination is None else f"branch {target}"
         onto = f" onto branch {destination}" if destination is not None else ""
         return (f"Land change {shown_target} in {slug}{onto} at head {sha} with method {method} ({shown}); "
                 "merge_policy is ask.")

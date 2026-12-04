@@ -1461,6 +1461,13 @@ class TestCliAndTools(unittest.TestCase):
 
             handler = tools["factonio_change_gate"]["handler"]
             self.assertFalse(json.loads(handler({"repo": "acme/sample"}))["ok"])
+            gh_calls = Gh(_stack_prs())
+            with mock.patch("factonio.repos._run_gh", gh_calls):
+                for bad in ("false", 0, 1, None):
+                    for target in ({"change_id": 10}, {"stack_change_ids": [10, 11]}):
+                        out = json.loads(handler({"repo": "acme/sample", **target, "fetch": bad}))
+                        self.assertEqual((out["ok"], out["error"]), (False, "fetch must be a boolean"), (bad, target))
+            self.assertEqual(gh_calls.calls, [])
             with mock.patch("factonio.repos._run_gh", Gh(_stack_prs())):
                 stack = json.loads(handler({"repo": "acme/sample", "stack_change_ids": [11, 10, 12]}))
                 single = json.loads(handler({"repo": "acme/sample", "change_id": 10}))

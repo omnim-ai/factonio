@@ -488,6 +488,25 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
             self.assertEqual(unit(b, rnd(b, SHA, 1) + extra), (badge, False, False), badge)
         targetless = _wire("bx", "build", at=4, status="running", parents=["hc"])
         self.assertEqual(unit(b, rnd(b, SHA, 1) + [targetless]), ("Building", False, False))
+        late = _wire("lc", "verify-code", at=5, verdict="pass",
+                     local_target={"repo": "group/sub/app", "branch": b, "head_sha": SHA, "base_branch": "main"})
+        self.assertEqual(unit(b, rnd(b, SHA, 1) + [targetless, late]), ("Building", False, False))
+        self.assertEqual(unit(b, rnd(b, SHA, 1) + [late]), ("Merged", True, True))
+
+    def test_a_superseded_verified_round_of_a_landed_unit_never_asks_to_publish(self):
+        def rnd(sha: str, at: int) -> list[dict[str, Any]]:
+            t = {"repo": "group/sub/app", "branch": "feat/kept", "head_sha": sha, "base_branch": "main"}
+            return [_wire(f"b{sha[0]}", "build", at=at, local_target=t),
+                    _wire(f"c{sha[0]}", "verify-code", at=at + 1, local_target=t, verdict="pass"),
+                    _wire(f"h{sha[0]}", "verify-behavior", at=at + 2, local_target=t, verdict="pass")]
+
+        landed = {"repo": "group/sub/app", "number": None, "change_id": "feat/kept", "head_sha": SHA,
+                  "base_branch": "main"}
+        settled = self._ws(rnd("a" * 40, 1) + rnd(SHA, 4), {"merged_prs": [landed]})
+        self.assertEqual([(u["badge"], u["merged"]) for u in settled["units"]], [("Merged", True)])
+        self.assertEqual((settled["human_turn"], settled["human_badge"], settled["state"]), (False, None, "completed"))
+        current = self._ws(rnd("a" * 40, 1), {"merged_prs": [landed]})
+        self.assertEqual((current["human_turn"], current["human_badge"]), (True, "Ready to publish"))
 
     def test_session_ordering_and_counts(self):
         from factonio.metrics.workstream_summary import clip_line, order_workstreams, served_line, session_counts

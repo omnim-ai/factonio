@@ -347,6 +347,23 @@ def best_effort(seconds: float = BEST_EFFORT_BUDGET_S) -> Any:
     return _deadline_scope(seconds, BEST_EFFORT_BUSY_TIMEOUT_MS)
 
 
+def trail_writable(db_path: Optional[Path] = None) -> bool:
+    """Whether ``trail.db`` accepts a write now: a no-op ``DELETE`` in a rolled-back write transaction under
+    `best_effort` (a held lock or read-only store is ``False``); never appends a row."""
+    try:
+        with best_effort():
+            conn = facade()._connect(db_path, retry=False)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute("DELETE FROM decisions WHERE 0")
+                conn.rollback()
+            finally:
+                conn.close()
+    except (sqlite3.Error, OSError):
+        return False
+    return True
+
+
 def _remaining() -> float:
     budget = _BUDGET.get()
     return float("inf") if budget is None else budget.deadline - time.monotonic()

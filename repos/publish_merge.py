@@ -17,7 +17,7 @@ from typing import Any, Callable, Mapping, Optional, Sequence
 from ..config import get_repo, resolve_merge_method, single_line
 from ..git_cli import git_err
 from ..metrics import capture_metrics_snapshot, card_targets, classify_phase
-from ..ports import CreateChangeReq, LandReq
+from ..ports import ChangeCreatedError, CreateChangeReq, LandReq
 from ..store_kanban import (
     KANBAN_WORKSTREAM_COLUMN,
     chunked_in_query,
@@ -28,7 +28,7 @@ from ..store_kanban import (
     table_columns,
     task_workstream,
 )
-from ..trail import find_active_spawn_verify
+from ..trail import find_active_spawn_verify, trail_writable
 from ..validators import (
     is_full_sha,
     normalize_repo,
@@ -97,10 +97,10 @@ def record_land(
     repo_spec: str, change_id: Any, res: dict[str, Any], *,
     expected_head_sha: Optional[str], method: Optional[str], delete_branch: bool, allow_patch_continuity: bool,
     allow_stacked_merge: bool, workstream: Optional[str], card_id: Optional[str], actor: Optional[str],
-) -> None:
+) -> bool:
     """One durable ``land_change`` row (merged / queued / refused) for a change number or a local branch: the
     landed exact head, the ``landed_sha`` it produced, the method and whether the branch was deleted (kept
-    branches stay traceable through this row)."""
+    branches stay traceable through this row). ``False`` when the row could not be recorded."""
     if res.get("merged"):
         result = "merged"
     elif res.get("queued"):
@@ -116,7 +116,7 @@ def record_land(
     else:
         why = str(res.get("error") or f"{label} {result}")
     used_method = res.get("method") or method
-    record_gate_row(
+    row = record_gate_row(
         "land_change", phase="merge", repo_spec=repo_spec, why=why, fallback=f"{label} {result}",
         evidence={
             "change_id": change_id if isinstance(change_id, str) else int(change_id),
@@ -140,6 +140,7 @@ def record_land(
     if result == "refused" and not isinstance(change_id, str):
         target = {**gate, "repo": gate.get("repo") or _canonical_repo(repo_spec), "pr_number": int(change_id)}
         enqueue_gate_hold(repo_spec, target, decision="land_change", result=result, reason=why)
+    return row is not None
 
 
 def merge_pr(
@@ -1176,6 +1177,7 @@ def _resolve_publish_checkout(
     if is_local_only_repo(entry):
         return None, None, "", finish("refused", "local_only", local_only_error(entry, "publish (git push + PR)"))
     try:
+        repo_forge_id(entry)
         repo_host(entry)
     except ValueError as exc:
         return None, None, "", finish("refused", "invalid_input", str(exc))
@@ -1197,6 +1199,9 @@ def _create_via_forge(
             repo=repo_identity(entry), head_branch=clean_branch, base_branch=target_base, head_sha=sha,
             title=clean_title, body=body_text, draft=draft, checkout=entry_checkout(entry),
         ))
+    except ChangeCreatedError as exc:
+        result.update(created=True, url=exc.url)
+        return finish("error", "readback_failed", f"change created, but its readback failed: {exc}")
     except FORGE_ERRORS as exc:
         return finish("error", "create_failed", f"change creation failed: {exc}")
     result.update(created=True, change_id=summary.change_id, url=summary.url, draft=summary.draft, state="OPEN")
@@ -1471,7 +1476,9 @@ def land_change(
     a local branch), and the adapter lands it by ``method`` (`config.resolve_merge_method`) onto its base. The trail
     row keeps ``change_id``, ``head_sha``, ``landed_sha``, ``method``, ``delete_branch`` and ``merged`` even when
     the branch is kept. An invalid ``change_id`` raises ``ValueError`` before any forge call or row.
-    ``expected_base_branch`` (GitLab / local only) refuses landing onto any other destination."""
+    ``expected_base_branch`` (GitLab / local only) refuses landing onto any other destination. A local branch is
+    refused before any Git update while ``trail.db`` is unwritable, and a landing whose row then fails to record
+    returns ``merged`` with ``ok: False`` and ``trail_recorded: False`` (settlement pending, never re-land)."""
     entry = get_repo(repo_spec)
     forge = repo_forge_id(entry)
     cid = validate_change_id(change_id, forge=forge)
@@ -1492,14 +1499,29 @@ def land_change(
     }
     if allow_patch_continuity:
         _refusal(res, f"allow_patch_continuity is not supported on the {forge} forge; re-verify the live head")
+    elif forge == "local" and record_trail and not trail_writable():
+        # A local landing settles only through its land_change row, so never move the base unrecordably.
+        _refusal(res, "trail.db is not writable; refusing to land a local branch whose landing cannot be recorded")
     else:
         _land_via_forge(repo_spec, entry, cid, res, expected_head_sha=expected_head_sha, method=method,
                         delete_branch=bool(delete_branch), allow_stacked_merge=allow_stacked_merge,
                         workstream=workstream, check_trunk_drift=bool(check_trunk_drift), fetch=bool(fetch),
                         expected_base_branch=expected_base_branch)
     if record_trail:
-        record_land(repo_spec, cid, res, expected_head_sha=res.get("expected_head_sha"),
-                    method=res.get("method"), delete_branch=bool(delete_branch),
-                    allow_patch_continuity=bool(allow_patch_continuity), allow_stacked_merge=bool(allow_stacked_merge),
-                    workstream=workstream, card_id=card_id, actor=actor)
+        recorded = record_land(repo_spec, cid, res, expected_head_sha=res.get("expected_head_sha"),
+                               method=res.get("method"), delete_branch=bool(delete_branch),
+                               allow_patch_continuity=bool(allow_patch_continuity),
+                               allow_stacked_merge=bool(allow_stacked_merge),
+                               workstream=workstream, card_id=card_id, actor=actor)
+        if forge == "local":
+            _settle_local_record(res, recorded)
     return res
+
+
+def _settle_local_record(res: dict[str, Any], recorded: bool) -> None:
+    """A landed local branch whose ``land_change`` row was not recorded stays ``merged`` but not ``ok``: its
+    workstream cannot settle until the row exists, and landing it again must never be the remedy."""
+    res["trail_recorded"] = recorded
+    if res.get("merged") and not recorded:
+        res.update(ok=False, error="local git update succeeded, but its land_change trail row could not be "
+                                   "recorded: settlement is pending; do not land it again")

@@ -16,6 +16,7 @@ from contextlib import closing
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Mapping, Optional, Sequence
+from urllib.parse import quote
 
 from ..config import get_repo
 from ..metrics import card_targets, classify_phase
@@ -28,11 +29,11 @@ from ..store_kanban import (
     select_list,
     table_columns,
 )
-from ..validators import normalize_repo, validate_workstream_slug
+from ..validators import normalize_repo, validate_default_branch, validate_workstream_slug
 from ..vocabulary import CLOSE_CHANGE_REASONS, WORKER_PROFILE, scrub_loosening_hints
 from ..ports import CloseChangeReq, CloseChangeResult
 from .forge import FORGE_ERRORS, inspect_forge_change, is_github, repo_forge, repo_identity
-from .git_ops import gh_call_kwargs, gh_repo_arg, is_local_only_repo, local_only_error, repo_host
+from .git_ops import gh_api_args, gh_call_kwargs, gh_repo_arg, is_local_only_repo, local_only_error, repo_host
 
 # Patch seams (`factonio.repos._run_gh`, `_require_clean_str`) resolve through the package facade at call time.
 _facade = sys.modules[__package__]
@@ -607,7 +608,7 @@ def _gh_pr_view(full_repo: str, pr_number: int, host: Optional[str] = None) -> t
     try:
         view = _facade._run_gh(
             ["pr", "view", str(pr_number), "--repo", gh_repo_arg(full_repo, host),
-             "--json", "state,url,headRefName,headRefOid,baseRefName"],
+             "--json", "state,url,headRefName,headRefOid,baseRefName,isCrossRepository"],
             **gh_call_kwargs(host, timeout=30),
         )
     except (OSError, subprocess.SubprocessError) as exc:
@@ -630,6 +631,33 @@ def _gh_pr_close(full_repo: str, pr_number: int, delete_branch: bool, host: Opti
     except (OSError, subprocess.SubprocessError) as exc:
         return str(exc)
     return "" if proc.returncode == 0 else (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+
+
+def _gh_delete_closed_branch(full_repo: str, live: Mapping[str, Any], host: Optional[str]) -> str:
+    """Delete an already-closed PR's same-repository head branch like ``gh pr close --delete-branch`` would (a fork
+    head is skipped, as gh does); ``""`` once it is gone (already-absent counts), else the failure detail."""
+    cross = live.get("isCrossRepository")
+    if cross is True:
+        return ""
+    if cross is not False:
+        return "cannot tell whether its head branch belongs to a fork"
+    branch = str(live.get("headRefName") or "")
+    try:
+        validate_default_branch(branch)
+    except ValueError:
+        return f"invalid head branch {branch!r}"
+    if branch == live.get("baseRefName"):
+        return f"head branch {branch!r} is the base branch; refusing to delete it"
+    args = gh_api_args(["api", "--method", "DELETE", f"repos/{full_repo}/git/refs/heads/{quote(branch, safe='/')}"],
+                       host)
+    try:
+        proc = _facade._run_gh(args, **gh_call_kwargs(host, timeout=60))
+    except (OSError, subprocess.SubprocessError) as exc:
+        return f"branch {branch} delete failed: {exc}"
+    detail = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+    if proc.returncode == 0 or "Reference does not exist" in detail:
+        return ""
+    return f"branch {branch} delete failed: {detail}"
 
 
 def _apply_live(res: dict[str, Any], live: Mapping[str, Any]) -> str:
@@ -666,6 +694,10 @@ def _close_live_pr(
         return run.finish("refused", "pr_merged", f"PR #{pr_number} is already MERGED; refusing to close or archive it")
     if state == "CLOSED":
         res.update(pr_closed=True, pr_already_closed=True)
+        failure = _gh_delete_closed_branch(full_repo, live, host) if delete_branch else ""
+        if failure:
+            res["delete_branch"] = False
+            return run.finish("error", "pr_close_partial", f"PR #{pr_number} is closed, but {failure}")
         return None
     if state != "OPEN":
         return run.finish("error", "pr_state_unknown", f"PR #{pr_number} has unexpected state {state or '?'}")
@@ -693,8 +725,9 @@ def _close_via_forge(run: _CloseRun, entry: dict[str, Any], number: int, reason:
         return run.finish("refused", "pr_merged", f"Change {number} is already MERGED; refusing to close or archive it")
     if state.state == "closed":
         res.update(pr_closed=True, pr_already_closed=True)
-        return None
-    try:
+        if not delete_branch:
+            return None
+    try:  # an already-closed change asked for delete_branch still has its source branch deleted (or confirmed gone)
         out = repo_forge(entry).close_change(CloseChangeReq(
             repo=repo_identity(entry), change_id=number, reason=reason, delete_branch=delete_branch,
             expected_head_sha=state.head_sha,
@@ -771,7 +804,8 @@ def close_pr(
 
     Order: validate inputs; strictly read ``kanban.db`` (a corrupt board, an unresolvable workstream for
     ``archive_workstream``, or any ``running`` card in scope refuses with zero ``gh`` calls and zero
-    writes); read the live PR (``MERGED`` refuses, ``CLOSED`` is idempotent, ``OPEN`` is closed via
+    writes); read the live PR (``MERGED`` refuses, ``CLOSED`` is idempotent once a requested ``delete_branch`` has
+    removed (or confirmed absent) its head branch, ``OPEN`` is closed via
     ``gh pr close`` and must read back ``CLOSED``); then archive the scoped cards (a mid-archive failure reports the cards archived so far). Sibling PR
     cards stay untouched unless ``archive_workstream``. Appends one ``close_change`` row (phase ``merge``).
     """

@@ -129,6 +129,7 @@ from .store import (
     SNAPSHOT_KPI_COLUMNS as SNAPSHOT_KPI_COLUMNS,
     best_effort as best_effort,
     trail_db_path as trail_db_path,
+    trail_writable as trail_writable,
     workstream_column as workstream_column,
 )
 
@@ -224,6 +225,7 @@ __all__ = [
     "summarize_trail",
     "trail_db_path",
     "trail_payload",
+    "trail_writable",
     "validate_user_decision",
     "workstream_column",
     "workstream_modes_from_trail",

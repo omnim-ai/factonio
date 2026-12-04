@@ -209,15 +209,19 @@ def local_target_landed(card: Card, merged_prs: Iterable[Any]) -> bool:
 
 
 def _local_round_landed(cards: Iterable[Card], merged_prs: Sequence[Any]) -> bool:
-    """A local unit's current round (its newest targeted card) landed at exactly its head and no newer card is in
-    flight, so older landings on a kept/reused branch never settle a newer target."""
+    """A local unit's current round (its newest card targeting a not-yet-seen head) landed at exactly its head and
+    no newer card is in flight, so older landings on a kept/reused branch never settle a newer target. A late card
+    targeting an already-seen head belongs to that earlier round: it never clears a later round's cards."""
     current: Optional[Card] = None
     later: list[Card] = []
+    heads: set[tuple[Any, str]] = set()
     for card in sorted(cards, key=chrono_key):
-        if isinstance(card.get("local_target"), Mapping):
-            current, later = card, []
-        else:
+        target = card.get("local_target")
+        if not isinstance(target, Mapping):
             later.append(card)
+        elif (head := (target.get("branch"), _low(target.get("head_sha")))) not in heads:
+            heads.add(head)
+            current, later = card, []
     return (current is not None and local_target_landed(current, merged_prs)
             and all(c.get("status") == "done" for c in later))
 
@@ -1016,9 +1020,11 @@ def _partition(scope: _Scope, meta: Mapping[str, Any], panels: Panels
     return shared, [build_unit(key, cards, scope, meta, panels) for key, cards in groups.items()]
 
 
-def _human_turn(scope: _Scope, panels: Panels,
-                trail_rows: Optional[Sequence[Mapping[str, Any]]]) -> tuple[bool, bool]:
-    publishable = any(c.get("local_target") and not local_target_landed(c, scope.merged_prs)
+def _human_turn(scope: _Scope, panels: Panels, trail_rows: Optional[Sequence[Mapping[str, Any]]],
+                units: Sequence[Mapping[str, Any]]) -> tuple[bool, bool]:
+    """Publication candidates come only from unsettled units: a superseded round of a landed unit never asks."""
+    settled = {id(c) for u in units if u["merged"] for c in u["cards"]}
+    publishable = any(id(c) not in settled and c.get("local_target") and not local_target_landed(c, scope.merged_prs)
                       and can_publish(c, scope.cards, panels) for c in scope.cards)
     awaiting = any(design_awaiting(c, scope.cards, trail_rows) for c in scope.cards)
     return publishable, awaiting
@@ -1035,7 +1041,7 @@ def summarize_workstream(workstream: str, cards: Sequence[Card], meta: Optional[
     shared, units = _partition(scope, meta, panels)
     raw_state = _ws_state(scope)
     state = initiative_state(raw_state, units)
-    human_badge = _human_badge(scope, *_human_turn(scope, panels, trail_rows))
+    human_badge = _human_badge(scope, *_human_turn(scope, panels, trail_rows, units))
     running = sum(1 for c in scope.cards if c.get("status") == "running")
     settled = {id(c) for u in units if u["merged"] for c in u["cards"]}
     held_attention = int(state != raw_state and state == "attention")

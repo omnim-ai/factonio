@@ -707,6 +707,121 @@ class TestForgeRouting(unittest.TestCase):
             self.assertEqual(out["head_sha"], sha)
             self.assertTrue(out["patch_id"])
 
+    def _gitlab_publish_fixture(self, home: Path) -> tuple[Path, Path, str]:
+        from factonio.repos import add_repo
+
+        remote = home / "remote.git"
+        _git(home, "init", "--bare", "-q", "-b", "main", str(remote))
+        checkout = _local_git(home, "gl", branch="main", origin="https://gitlab.com/grp/sub/app.git")
+        _git(checkout, "remote", "add", "pushme", str(remote))
+        with _git_env():
+            _git(checkout, "checkout", "-q", "-b", "feat/x")
+            sha = _commit(checkout, {"x.txt": "x\n"}, "feat")
+            _git(checkout, "checkout", "-q", "main")
+        add_repo("https://gitlab.com/grp/sub/app", local_path=str(checkout), clone=False, inspect_remote=False,
+                 default_branch="main")
+        seed_local_verification("grp/sub/app", "feat/x", sha, "main")
+        return checkout, remote, sha
+
+    def test_gitlab_publish_reports_a_created_mr_whose_readback_failed(self):
+        from factonio.adapters.forges.gitlab import GitLabForgeAdapter
+        from factonio.ports import ChangeCreatedError
+        from factonio.repos import publish_pr
+        from tests._repo_fixtures import _trail_rows
+
+        url = "https://gitlab.com/grp/sub/app/-/merge_requests/4"
+        with isolated_hermes_home() as home:
+            _checkout, remote, sha = self._gitlab_publish_fixture(home)
+            failure = ChangeCreatedError("glab mr create succeeded, but glab api failed: 503", url=url)
+            with mock.patch.object(GitLabForgeAdapter, "create_change", side_effect=failure) as create:
+                pub = publish_pr("grp-sub-app", "feat/x", expected_head_sha=sha, title="T", body="B\n",
+                                 remote="pushme")
+            create.assert_called_once()
+            self.assertEqual({k: pub[k] for k in ("ok", "pushed", "created", "published", "refused", "url")},
+                             {"ok": False, "pushed": True, "created": True, "published": False, "refused": False,
+                              "url": url})
+            self.assertEqual(pub["error"], f"change created, but its readback failed: {failure}")
+            self.assertEqual(_git(remote, "rev-parse", "refs/heads/feat/x").strip(), sha)
+            (row,) = _trail_rows("publish_change")
+            self.assertEqual(row["result"], "error")
+            self.assertEqual(row["evidence"]["gate"],
+                             {"check": "readback_failed", "pushed": True, "created": True, "published": False})
+
+    def test_malformed_stored_forge_refuses_publish_before_any_push(self):
+        from factonio.repos import publish_pr
+        from tests._repo_fixtures import _set_repo_field, _trail_rows
+
+        with isolated_hermes_home() as home:
+            _checkout, remote, sha = self._gitlab_publish_fixture(home)
+            _set_repo_field("grp-sub-app", forge="bitbucket")
+            with mock.patch("factonio.repos.publish_merge._publish_push") as push:
+                pub = publish_pr("grp-sub-app", "feat/x", expected_head_sha=sha, title="T", remote="pushme")
+            push.assert_not_called()
+            self.assertEqual((pub["ok"], pub["refused"], pub["pushed"], pub["check"]),
+                             (False, True, False, "invalid_input"))
+            self.assertIn("forge must be one of", pub["error"])
+            self.assertEqual(_git(remote, "for-each-ref").strip(), "")
+            (row,) = _trail_rows("publish_change")
+            self.assertEqual(row["result"], "refused")
+
+    def test_gate_fetch_falls_back_to_the_mr_head_ref_when_the_head_branch_fetch_times_out(self):
+        from factonio.config import get_repo
+        from factonio.repos import add_repo, pr_gate
+        from factonio.repos.git_ops import verify_commit
+
+        with isolated_hermes_home() as home:
+            remote, checkout = home / "remote.git", home / "work" / "gl"
+            seed = _local_git(home, "seed", branch="main")
+            _git(home, "init", "--bare", "-q", str(remote))
+            _git(seed, "push", "-q", str(remote), "main")
+            _git(home, "clone", "--no-local", "-q", str(remote), str(checkout))
+            with _git_env():
+                sha = _commit(seed, {"fork.txt": "fork\n"}, "MR head")
+            _git(seed, "push", "-q", str(remote), f"{sha}:refs/merge-requests/7/head")
+            add_repo("https://gitlab.com/grp/sub/app", local_path=str(checkout), clone=False, inspect_remote=False)
+            self.assertFalse(verify_commit(checkout, sha))
+            timeout = subprocess.TimeoutExpired(["git", "fetch"], 1)
+            with mock.patch.object(pr_gate, "fetch_head_branch_quietly", side_effect=timeout) as branch_fetch:
+                pr_gate._fetch_gate_refs(checkout, head_sha=sha, head_branch="feat/slow", base_branch="main",
+                                         entry=get_repo("grp-sub-app"), change_id=7, remote="origin")
+            branch_fetch.assert_called_once()
+            self.assertTrue(verify_commit(checkout, sha))
+
+    def test_local_landing_fails_closed_when_its_trail_row_cannot_be_recorded(self):
+        import sqlite3
+        from contextlib import closing
+
+        from factonio import trail
+        from factonio.repos import add_repo, land_change
+
+        with isolated_hermes_home() as home:
+            repo = _local_git(home, branch="main")
+            with _git_env():
+                _git(repo, "checkout", "-q", "-b", "feat/x")
+                sha = _commit(repo, {"x.txt": "x\n"}, "feat")
+                _git(repo, "checkout", "-q", "main")
+            add_repo("local/app", local_path=str(repo))
+            seed_local_verification("local/app", "feat/x", sha, "main")
+            main = _git(repo, "rev-parse", "main").strip()
+            self.assertTrue(trail.trail_writable())
+            with closing(sqlite3.connect(trail.trail_db_path())) as holder:
+                holder.execute("BEGIN IMMEDIATE")  # another writer holds trail.db's write lock
+                self.assertFalse(trail.trail_writable())
+                with _git_env():
+                    locked = land_change("local-app", "feat/x", expected_head_sha=sha, delete_branch=False)
+                holder.rollback()
+            self.assertEqual((locked["ok"], locked["merged"], locked["refused"], locked["trail_recorded"]),
+                             (False, False, True, False), locked)
+            self.assertIn("trail.db is not writable", locked["error"])
+            self.assertEqual(_git(repo, "rev-parse", "main").strip(), main)  # refused before any Git update
+            with _git_env(), mock.patch("factonio.repos.publish_merge.record_gate_row", return_value=None):
+                landed = land_change("local-app", "feat/x", expected_head_sha=sha, delete_branch=False)
+            self.assertEqual((landed["ok"], landed["merged"], landed["trail_recorded"]), (False, True, False), landed)
+            self.assertEqual(landed["error"], "local git update succeeded, but its land_change trail row could not "
+                                              "be recorded: settlement is pending; do not land it again")
+            self.assertEqual(_git(repo, "rev-parse", "main").strip(), landed["landed_sha"])
+            self.assertNotEqual(landed["landed_sha"], main)
+
     def test_local_forge_lands_the_exact_verified_head_and_keeps_provenance(self):
         from factonio.repos import add_repo, land_change
         from tests._repo_fixtures import _trail_rows

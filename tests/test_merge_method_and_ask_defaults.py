@@ -1239,6 +1239,14 @@ class TestPolicyGate(unittest.TestCase):
             self.assertTrue(_tool("factonio_publish_change")(self.publish_args)["published"])
         self.assertEqual(fake.call_args.kwargs["base_branch"], "main")
 
+    def test_land_prompt_labels_a_numeric_local_branch_as_a_branch_and_a_forge_number_as_a_change(self):
+        flags = (True, False, False, False)
+        local = self.gate._approval_message(("factonio_land_change", "local-app", "123", "a" * 40, "merge", *flags, "main"))
+        forge = self.gate._approval_message(("factonio_land_change", REPO, "123", "a" * 40, "squash", *flags, None))
+        self.assertIn("Land change branch 123 in local-app onto branch main", local)
+        self.assertNotIn("#123", local)
+        self.assertIn(f"Land change #123 in {REPO} at head", forge)
+
     def test_local_landing_approval_binds_and_enforces_its_destination_branch(self):
         from factonio.repos import add_repo, update_repo
         from tests._repo_fixtures import _commit, _git, _git_env, seed_local_verification
