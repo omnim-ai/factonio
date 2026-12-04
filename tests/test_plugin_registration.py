@@ -477,7 +477,15 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             "**Safe replies (never shell-interpolate comment text):**",
             'gh api --method POST "repos/<owner>/<repo>/pulls/<pr>/comments/<comment_id>/replies" --input',
             "--body-file",
+            "GitLab MR: reply/resolve via `glab api --input`",
         ), "implement skill 3b")
+        reference = self._read("skills/build/references/workflow-reference.md")
+        self._assert_all_in(reference, (
+            'glab api --method POST "projects/:fullpath/merge_requests/<iid>/discussions/<discussion_id>/notes" '
+            '--input "$TMPDIR/reply.json"',
+            'glab api --method PUT "projects/:fullpath/merge_requests/<iid>/discussions/<discussion_id>" '
+            "-F resolved=true",
+        ), "build workflow reference GitLab replies")
 
     def test_verify_diff_skill_rigor_and_barrier(self):
         text = self._read("skills/verify-code/SKILL.md")
