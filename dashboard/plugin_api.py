@@ -1094,8 +1094,8 @@ def land_change_route(payload: Any = Body(None), profile: Optional[str] = Query(
     if not _validators.is_full_sha(sha_raw or ""):
         raise _unprocessable("expected_head_sha must be a full 40- or 64-character hex commit SHA.")
     method = _require_clean_str(body, "method")
-    if method is not None and method not in _config.MERGE_METHODS:
-        raise _unprocessable(f"method must be one of {', '.join(_config.MERGE_METHODS)}.")
+    if method is not None and method not in _vocabulary.LAND_METHODS:
+        raise _unprocessable(f"method must be one of {', '.join(_vocabulary.LAND_METHODS)}.")
     flags = {k: bool(_require_strict_bool(body, k, default=d)) for k, d in (
         ("delete_branch", True), ("allow_patch_continuity", False), ("allow_stacked_merge", False), ("fetch", False))}
     workstream = _validate_workstream_slug(body["workstream"]) if "workstream" in body else None

@@ -885,6 +885,151 @@ class TestForgeRouting(unittest.TestCase):
             })
 
 
+class TestLocalLandingWorkstreamAndFastForward(unittest.TestCase):
+    """A local landing without ``workstream`` binds the one verified Workstream (else refuses before Git), and a
+    local branch lands ``fast-forward`` (ff-only) while remote forges keep refusing it."""
+
+    def _fixture(self, home: Path, branches: tuple[str, ...] = ("feat/x",)) -> tuple[Path, dict[str, str]]:
+        from factonio.repos import add_repo
+
+        repo, shas = _local_git(home, branch="main"), {}
+        with _git_env():
+            for branch in branches:
+                _git(repo, "checkout", "-q", "-b", branch, "main")
+                shas[branch] = _commit(repo, {f"{branch.replace('/', '_')}.txt": "x\n"}, branch)
+            _git(repo, "checkout", "-q", "main")
+        add_repo("local/app", local_path=str(repo))
+        return repo, shas
+
+    def _land(self, branch: str, sha: str, **kw: Any) -> dict[str, Any]:
+        from factonio.repos import land_change
+
+        with _git_env(), mock.patch("factonio.repos._run_gh", _NoGh()):
+            return land_change("local-app", branch, expected_head_sha=sha, delete_branch=False, **kw)
+
+    def _main(self, repo: Path) -> str:
+        return _git(repo, "rev-parse", "main").strip()
+
+    def test_omitted_workstream_binds_the_single_verified_workstream_and_settles_it(self):
+        from factonio.trail import merged_prs_from_trail
+        from tests._repo_fixtures import _trail_rows
+
+        with isolated_hermes_home() as home:
+            _repo, shas = self._fixture(home)
+            seed_local_verification("local/app", "feat/x", shas["feat/x"], "main", workstream="ws-a")
+            seed_local_verification("local/app", "feat/x", shas["feat/x"], "main", verdict="reject", workstream="ws-b")
+            seed_local_verification("local/app", "feat/other", "c" * 40, "main", workstream="ws-c")
+            out = self._land("feat/x", shas["feat/x"])
+            self.assertEqual((out["ok"], out["merged"], out["workstream"]), (True, True, "ws-a"), out)
+            (row,) = _trail_rows("land_change")
+            self.assertEqual(row["workstream"], "ws-a")
+            self.assertEqual(merged_prs_from_trail(["ws-a"])["ws-a"], [
+                {"repo": "local/app", "number": None, "change_id": "feat/x", "head_sha": shas["feat/x"],
+                 "base_branch": "main"}])
+
+    def test_omitted_workstream_refuses_before_git_when_ambiguous_or_split_across_workstreams(self):
+        from hermes_cli.kanban_db_connect import connect_closing
+
+        with isolated_hermes_home() as home:
+            repo, shas = self._fixture(home, ("feat/x", "feat/y", "feat/z"))
+            main = self._main(repo)
+            for ws in ("ws-a", "ws-b"):
+                seed_local_verification("local/app", "feat/x", shas["feat/x"], "main", workstream=ws)
+            ambiguous = self._land("feat/x", shas["feat/x"])
+            self.assertEqual((ambiguous["merged"], ambiguous["refused"]), (False, True), ambiguous)
+            self.assertIn("verified in several workstreams (ws-a, ws-b); pass workstream explicitly",
+                          ambiguous["error"])
+            # Code Check passed in ws-a, Behavior Check in ws-b: no single delivery unit verified it.
+            _code, behavior = seed_local_verification("local/app", "feat/y", shas["feat/y"], "main", workstream="ws-a")
+            with connect_closing() as conn:
+                conn.execute("UPDATE tasks SET tenant = 'ws-b' WHERE id = ?", (behavior,))
+            split = self._land("feat/y", shas["feat/y"])
+            self.assertEqual((split["merged"], split["refused"]), (False, True), split)
+            self.assertIn("not verified within any single workstream; pass workstream explicitly", split["error"])
+            seed_local_verification("local/app", "feat/z", shas["feat/z"], "main", verdict="reject", workstream="ws-a")
+            unverified = self._land("feat/z", shas["feat/z"])
+            self.assertEqual((unverified["merged"], unverified["refused"]), (False, True), unverified)
+            self.assertIn("Not locally verified", unverified["error"])
+            self.assertEqual(self._main(repo), main)
+            explicit = self._land("feat/x", shas["feat/x"], workstream="ws-b")
+            self.assertEqual((explicit["merged"], explicit["workstream"]), (True, "ws-b"), explicit)
+
+    def test_fast_forward_lands_linear_history_and_refuses_divergence_before_moving_the_base(self):
+        from tests._repo_fixtures import _trail_rows
+
+        with isolated_hermes_home() as home:
+            repo, shas = self._fixture(home, ("feat/x", "feat/y"))
+            for branch in ("feat/x", "feat/y"):
+                seed_local_verification("local/app", branch, shas[branch], "main", workstream="ws-a")
+            out = self._land("feat/x", shas["feat/x"], method=" Fast-Forward ")
+            self.assertEqual((out["ok"], out["merged"], out["method"]), (True, True, "fast-forward"), out)
+            self.assertEqual((self._main(repo), out["landed_sha"]), (shas["feat/x"], shas["feat/x"]))
+            diverged = self._land("feat/y", shas["feat/y"], method="fast-forward")  # main moved past feat/y's base
+            self.assertEqual((diverged["ok"], diverged["merged"]), (False, False), diverged)
+            self.assertIn("is not a fast-forward of 'main'", diverged["error"])
+            self.assertEqual(self._main(repo), shas["feat/x"])
+            self.assertEqual([r["evidence"]["method"] for r in _trail_rows("land_change")],
+                             ["fast-forward", "fast-forward"])
+
+    def test_remote_forges_refuse_fast_forward_before_any_forge_call(self):
+        from factonio.agent_tools import escalation_key
+        from factonio.repos import add_repo, land_change
+
+        with isolated_hermes_home() as home:
+            _repo, shas = self._fixture(home)
+            for spec in ("acme/sample", "https://gitlab.com/grp/app"):
+                path = home / "dev" / spec.rsplit("/", 1)[-1]
+                path.mkdir(parents=True)
+                add_repo(spec, local_path=str(path), clone=False, inspect_remote=False)
+            gh = _NoGh()
+            with mock.patch("factonio.repos._run_gh", gh), \
+                    mock.patch("factonio.repos.publish_merge.inspect_forge_gate") as gate:
+                for slug in ("acme-sample", "grp-app"):
+                    with self.subTest(slug=slug):
+                        res = land_change(slug, 7, expected_head_sha="a" * 40, method="fast-forward")
+                        self.assertEqual((res["ok"], res["merged"], res["refused"]), (False, False, True), res)
+                        self.assertIn("got 'fast-forward'", res["error"])
+                        args = {"repo": slug, "change_id": 7, "expected_head_sha": "a" * 40, "method": "fast-forward"}
+                        self.assertIsNone(escalation_key("factonio_land_change", args))
+            gate.assert_not_called()
+            self.assertEqual(gh.calls, [])
+            local = {"repo": "local-app", "change_id": "feat/x", "expected_head_sha": shas["feat/x"],
+                     "method": "fast-forward"}
+            self.assertEqual(escalation_key("factonio_land_change", local)[4], "fast-forward")
+
+    def test_cli_and_http_land_a_local_branch_with_omitted_workstream_and_fast_forward(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from factonio.dashboard import plugin_api
+        from factonio.trail import merged_prs_from_trail
+
+        with isolated_hermes_home() as home:
+            repo, shas = self._fixture(home, ("feat/x", "feat/y", "feat/z"))
+            for branch in shas:
+                for ws in ("ws-a", "ws-b") if branch == "feat/z" else ("ws-a",):
+                    seed_local_verification("local/app", branch, shas[branch], "main", workstream=ws)
+            with _git_env(), mock.patch("factonio.repos._run_gh", _NoGh()):
+                code, out, _ = _cli()("land-change", "local-app", "feat/x", "--expected-head-sha", shas["feat/x"],
+                                      "--method", "fast-forward", "--keep-branch", "--json")
+                post = TestClient(FastAPI(routes=plugin_api.router.routes)).post
+                body = {"confirmed": True, "repo": "local-app", "expected_head_sha": shas["feat/z"],
+                        "change_id": "feat/z", "delete_branch": False}
+                ambiguous = post("/land-change", json=body)
+                landed = post("/land-change", json={**body, "change_id": "feat/y", "method": "merge",
+                                                     "expected_head_sha": shas["feat/y"]})
+            self.assertEqual(code, 0, out)
+            self.assertEqual({k: json.loads(out)[k] for k in ("merged", "method", "workstream")},
+                             {"merged": True, "method": "fast-forward", "workstream": "ws-a"})
+            self.assertEqual(ambiguous.status_code, 409, ambiguous.text)
+            self.assertIn("pass workstream explicitly", ambiguous.json()["detail"]["error"])
+            self.assertEqual(landed.status_code, 200, landed.text)
+            self.assertEqual(landed.json()["workstream"], "ws-a")
+            self.assertEqual(_git(repo, "merge-base", shas["feat/y"], "main").strip(), shas["feat/y"])
+            self.assertEqual(sorted(e["change_id"] for e in merged_prs_from_trail(["ws-a"])["ws-a"]),
+                             ["feat/x", "feat/y"])
+
+
 class TestOfflineLocalFlow(unittest.TestCase):
     def test_build_mechanical_verify_and_verify_run_without_gh_or_network(self):
         from factonio import git_cli

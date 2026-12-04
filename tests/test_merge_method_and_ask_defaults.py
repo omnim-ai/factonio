@@ -378,7 +378,7 @@ class TestMergePrMethod(unittest.TestCase):
         register_tools(schema)
         method_schema = schema.tools["factonio_land_change"]["schema"]["parameters"]["properties"]["method"]
         self.assertNotIn("default", method_schema)
-        self.assertEqual(method_schema["enum"], ["squash", "merge", "rebase"])
+        self.assertEqual(method_schema["enum"], ["squash", "merge", "rebase", "fast-forward"])
         tool = _tool("factonio_land_change")
         for args, want in (({}, ["--rebase"]), ({"method": None}, ["--rebase"]), ({"method": "merge"}, ["--merge"])):
             with self.subTest(args=args):
@@ -387,7 +387,7 @@ class TestMergePrMethod(unittest.TestCase):
                     out = tool({"repo": REPO, "change_id": 21, "expected_head_sha": SHA, **args})
                 self.assertTrue(out["merged"], out)
                 self.assertEqual(gh.merge_flags(), want)
-        for bad in ("", 0, "octopus"):
+        for bad in ("", 0, "octopus", "fast-forward"):  # fast-forward lands only a local-forge branch
             with self.subTest(bad=bad):
                 gh = FakeGh()
                 with mock.patch("factonio.repos._run_gh", gh):

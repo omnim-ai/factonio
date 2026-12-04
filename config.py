@@ -1266,6 +1266,24 @@ def resolve_merge_method(
     return resolve_default_merge_method()
 
 
+def resolve_land_method(
+    *,
+    forge: str,
+    repo_slug: Optional[str] = None,
+    repo: Optional[Mapping[str, Any]] = None,
+    override: Any = None,
+) -> str:
+    """Resolve a ``land_change`` method: `resolve_merge_method`, except that a ``local`` forge also accepts an
+    explicit ``override`` of ``"fast-forward"`` (``git merge --ff-only``). Remote forges keep only
+    ``MERGE_METHODS``, so ``"fast-forward"`` raises ``ValueError`` there.
+
+    shortcut: a persisted ``merge_method`` stays one of ``MERGE_METHODS``; allow ``"fast-forward"`` there only when
+    per-repo local landing defaults are requested."""
+    if forge == "local" and isinstance(override, str) and override.strip().lower() == "fast-forward":
+        return "fast-forward"
+    return resolve_merge_method(repo_slug=repo_slug, repo=repo, override=override)
+
+
 def _clean_argv_element(arg: Any) -> bool:
     return (
         isinstance(arg, str) and bool(arg.strip())

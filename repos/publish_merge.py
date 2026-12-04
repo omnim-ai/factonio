@@ -14,7 +14,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
-from ..config import get_repo, resolve_merge_method, single_line
+from ..config import get_repo, resolve_land_method, resolve_merge_method, single_line
 from ..git_cli import git_err
 from ..metrics import capture_metrics_snapshot, card_targets, classify_phase
 from ..ports import ChangeCreatedError, CreateChangeReq, LandReq
@@ -23,6 +23,7 @@ from ..store_kanban import (
     chunked_in_query,
     load_runs_by_task,
     open_kanban_ro,
+    query_local_verify_cards,
     resolve_kanban_db_path,
     select_list,
     table_columns,
@@ -1396,6 +1397,28 @@ def _verification_refusal(entry: dict[str, Any], gate: dict[str, Any], sha: str,
                                 base_branch=base)
 
 
+def _bind_local_workstream(res: dict[str, Any], entry: dict[str, Any], gate: dict[str, Any], sha: str) -> Optional[str]:
+    """Bind an omitted ``workstream`` on a local landing to the one Workstream whose Verify cards pass at the exact
+    ``(repo, branch, head_sha)`` and base, so its ``land_change`` row settles that delivery unit. Refuses (before any
+    Git update) when several Workstreams verify it, or when cards exist but no single Workstream verifies it."""
+    if gate.get("forge") != "local" or res.get("workstream"):
+        return None
+    full_repo, branch, base = str(entry["repo"]), str(gate["change_id"]), gate.get("base_branch")
+    _, tasks, _ = query_local_verify_cards(resolve_kanban_db_path(), branch=branch)
+    candidates = sorted({task_workstream(t) for t in tasks} - {""})
+    verified = [ws for ws in candidates if local_verification_refusal(full_repo, branch, sha, base, ws)[0] is None]
+    if len(verified) > 1:
+        return (f"{branch!r} at {sha} is verified in several workstreams ({', '.join(verified)}); "
+                "pass workstream explicitly to choose the delivery unit this landing settles")
+    if verified:
+        res["workstream"] = verified[0]
+        return None
+    if candidates:
+        return local_verification_refusal(full_repo, branch, sha, base, None)[0] or (
+            f"{branch!r} at {sha} is not verified within any single workstream; pass workstream explicitly")
+    return None
+
+
 def _base_refusal(gate: dict[str, Any], expected_base_branch: Optional[str]) -> Optional[str]:
     if expected_base_branch is None or gate.get("base_branch") == expected_base_branch:
         return None
@@ -1418,8 +1441,8 @@ def _gate_refusal(gate: dict[str, Any], sha: str, allow_stacked_merge: bool) -> 
 
 def _land_via_forge(
     repo_spec: str, entry: dict[str, Any], cid: Any, res: dict[str, Any], *, expected_head_sha: Any,
-    method: Any, delete_branch: bool, allow_stacked_merge: bool, workstream: Optional[str], check_trunk_drift: bool,
-    fetch: bool, expected_base_branch: Optional[str],
+    method: Any, delete_branch: bool, allow_stacked_merge: bool, check_trunk_drift: bool, fetch: bool,
+    expected_base_branch: Optional[str],
 ) -> dict[str, Any]:
     forge = res["forge"]
     try:
@@ -1428,7 +1451,7 @@ def _land_via_forge(
         sha = validate_full_sha(expected_head_sha)
         if expected_base_branch is not None:
             validate_default_branch(expected_base_branch)
-        resolved = resolve_merge_method(repo_slug=str(entry["slug"]), override=method)
+        resolved = resolve_land_method(forge=forge, repo_slug=str(entry["slug"]), override=method)
     except ValueError as exc:
         return _refusal(res, str(exc))
     res.update(expected_head_sha=sha, method=resolved)
@@ -1436,7 +1459,7 @@ def _land_via_forge(
                                remote="origin", merge_pinned=True)
     res.update(gate=gate, head_sha=gate.get("head_sha"), url=gate.get("url"), base_branch=gate.get("base_branch"))
     refusal = _base_refusal(gate, expected_base_branch) or _gate_refusal(gate, sha, allow_stacked_merge) or \
-        _verification_refusal(entry, gate, sha, workstream)
+        _bind_local_workstream(res, entry, gate, sha) or _verification_refusal(entry, gate, sha, res["workstream"])
     if refusal is not None:
         return _refusal(res, refusal)
     try:
@@ -1473,7 +1496,8 @@ def land_change(
     ``github``: `merge_pr` (unchanged ``gh`` gate, ``--match-head-commit``, patch-continuity option). ``gitlab`` /
     ``local``: ``expected_head_sha`` is required and must equal the live head (no patch-continuity rebase
     allowance); the forge Merge Gate must be clean, the Verify state at that SHA must pass (local verification for
-    a local branch), and the adapter lands it by ``method`` (`config.resolve_merge_method`) onto its base. The trail
+    a local branch), and the adapter lands it by ``method`` (`config.resolve_land_method`: a local branch can also
+    ``fast-forward``) onto its base; a local landing without ``workstream`` binds the one verified Workstream. The trail
     row keeps ``change_id``, ``head_sha``, ``landed_sha``, ``method``, ``delete_branch`` and ``merged`` even when
     the branch is kept. An invalid ``change_id`` raises ``ValueError`` before any forge call or row.
     ``expected_base_branch`` (GitLab / local only) refuses landing onto any other destination. A local branch is
@@ -1495,7 +1519,7 @@ def land_change(
     res: dict[str, Any] = {
         "ok": False, "merged": False, "queued": False, "refused": True, "forge": forge, "repo": entry.get("repo"),
         "change_id": cid, "head_sha": None, "landed_sha": None,
-        "method": None, "delete_branch": bool(delete_branch), "url": None, "error": None,
+        "method": None, "delete_branch": bool(delete_branch), "url": None, "error": None, "workstream": workstream,
     }
     if allow_patch_continuity:
         _refusal(res, f"allow_patch_continuity is not supported on the {forge} forge; re-verify the live head")
@@ -1505,14 +1529,14 @@ def land_change(
     else:
         _land_via_forge(repo_spec, entry, cid, res, expected_head_sha=expected_head_sha, method=method,
                         delete_branch=bool(delete_branch), allow_stacked_merge=allow_stacked_merge,
-                        workstream=workstream, check_trunk_drift=bool(check_trunk_drift), fetch=bool(fetch),
+                        check_trunk_drift=bool(check_trunk_drift), fetch=bool(fetch),
                         expected_base_branch=expected_base_branch)
     if record_trail:
         recorded = record_land(repo_spec, cid, res, expected_head_sha=res.get("expected_head_sha"),
                                method=res.get("method"), delete_branch=bool(delete_branch),
                                allow_patch_continuity=bool(allow_patch_continuity),
                                allow_stacked_merge=bool(allow_stacked_merge),
-                               workstream=workstream, card_id=card_id, actor=actor)
+                               workstream=res["workstream"], card_id=card_id, actor=actor)
         if forge == "local":
             _settle_local_record(res, recorded)
     return res

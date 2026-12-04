@@ -23,7 +23,7 @@ from .config import (
     resolve_all_phase_models,
     MERGE_METHODS,
     resolve_design_provider,
-    resolve_merge_method,
+    resolve_land_method,
     resolve_merge_policy,
     resolve_publish_policy,
     strict_merge_method,
@@ -63,7 +63,7 @@ from .repos import (
 )
 from .registries import resolve_repo_forge_id
 from .store_kanban import resolve_env_workstream
-from .vocabulary import FORGE_IDS
+from .vocabulary import FORGE_IDS, LAND_METHODS
 from .trail import log_decision
 from .validators import is_full_sha, validate_change_id, validate_default_branch
 
@@ -938,7 +938,7 @@ def _land_binding(entry: dict[str, Any], args: dict[str, Any]) -> Optional[tuple
         return None
     forge = resolve_repo_forge_id(entry)
     change_id = validate_change_id(raw, forge=forge)
-    method = resolve_merge_method(repo_slug=str(entry["slug"]), repo=entry, override=args.get("method"))
+    method = resolve_land_method(forge=forge, repo_slug=str(entry["slug"]), repo=entry, override=args.get("method"))
     flags = (_strict_flag(args, name, default) for name, default in _MERGE_FLAGS)
     destination = validate_default_branch(str(entry.get("default_branch") or "main")) if forge == "local" else None
     return (str(change_id), method, *flags, destination)
@@ -1217,8 +1217,11 @@ _LAND_CHANGE_TOOL = ToolSpec(
             "expected_head_sha": {"type": "string", "description": "Exact HEAD commit SHA verified by the Code Check and Behavior Check."},
             "method": {
                 "type": "string",
-                "enum": list(MERGE_METHODS),
-                "description": "Omit to use the Repository's merge_method, then settings.default_merge_method (squash).",
+                "enum": list(LAND_METHODS),
+                "description": (
+                    "Omit to use the Repository's merge_method, then settings.default_merge_method (squash). "
+                    "'fast-forward' (ff-only, refuses divergent history) lands only a local-forge branch."
+                ),
             },
             "delete_branch": {
                 "type": "boolean",

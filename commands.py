@@ -91,7 +91,7 @@ from .trail import (
     trail_payload,
 )
 from .validators import MODEL_PHASE_SELECTORS, resolve_model_phase_selector, validate_full_sha
-from .vocabulary import CLOSE_CHANGE_REASONS, FORGE_IDS, canonical_glossary_phase
+from .vocabulary import CLOSE_CHANGE_REASONS, FORGE_IDS, LAND_METHODS, canonical_glossary_phase
 
 
 def _cli_trail_context() -> dict[str, Any]:
@@ -1560,8 +1560,9 @@ def _parser_land_change(sub: Any) -> Any:
     p.add_argument("repo", help="Registered Repository slug or 'owner/repo'.")
     p.add_argument("change_id", help="Change id: PR / MR number, or the branch on a local-forge Repository.")
     p.add_argument("--expected-head-sha", required=True, help="Full commit SHA the Code Check and Behavior Check passed on.")
-    p.add_argument("--method", choices=list(MERGE_METHODS), default=None,
-                   help="Merge method (default: the Repository's merge_method, then settings.default_merge_method).")
+    p.add_argument("--method", choices=list(LAND_METHODS), default=None,
+                   help="Merge method (default: the Repository's merge_method, then settings.default_merge_method); "
+                        "fast-forward (ff-only) lands only a local-forge branch.")
     p.add_argument("--keep-branch", action="store_true", help="Keep the head branch after landing.")
     p.add_argument("--allow-patch-continuity", action="store_true",
                    help="Accept a live head whose `git patch-id --stable` matches the verified patch.")
