@@ -34,7 +34,8 @@ TEARDOWN_TIMEOUT_S = 120
 CD_AND_EXEC = 'cd "$1" && shift && exec "$@"'
 _ENV_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,127}")
 _KEYS = frozenset({"runner", "config_path", "workspace_folder"})
-# Never copied into the container: only these names, `FACTONIO_*` hook controls and container-scoped cache dirs.
+# The only variables copied into the container: these names, `FACTONIO_*` hook controls and safe cache variables
+# pointing under `CONTAINER_CACHE_PREFIX` (see `container_env`).
 _FORWARD_NAMES = frozenset({"CI", "NO_COLOR", "PYTHONDONTWRITEBYTECODE"})
 # Container-engine selection the host-side `devcontainer` CLI needs on top of `minimal_subprocess_env()`.
 _ENGINE_ENV = ("DOCKER_HOST", "DOCKER_CONTEXT", "DOCKER_CONFIG", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY",
