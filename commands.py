@@ -42,6 +42,7 @@ from .harness import (
     audit_harness,
     bootstrap_verify_harness,
     check_harness,
+    migrate_harness,
     prove_probe_sensitivity,
     prove_red_before_green,
     run_mechanical_checks,
@@ -346,6 +347,10 @@ def _fmt_cmd(cmd: Any) -> str:
 
 def _approval_command_lines(commands: dict[str, Any]) -> list[str]:
     lines = [f"  setup_command: {_fmt_cmd(commands['setup_command'])}"] if commands.get("setup_command") else []
+    lines += [f"  setup_steps: ({step.get('cwd')}) {_fmt_cmd(step.get('argv'))}"
+              for step in commands.get("setup_steps") or [] if isinstance(step, dict)]
+    lines += [f"  {key}: {json.dumps(commands[key], sort_keys=True)}" for key in ("cache_env", "runtime")
+              if commands.get(key) is not None]
     for source in ("doctor", "hooks", "mutation_proofs", "read_only_probe_commands"):
         lines += [f"  {source}: {_fmt_cmd(cmd)}" for cmd in commands.get(source) or []]
     for probe in commands.get("sensitivity_probes") or []:
@@ -396,6 +401,20 @@ def _print_harness_audit(res: dict[str, Any]) -> None:
         print(f"  -> {rec}")
 
 
+def _print_harness_migrate(res: dict[str, Any]) -> None:
+    if res.get("already_v3"):
+        print(f"OK: {res['repo']} harness is already schema_version 3 (nothing written)")
+        return
+    verb = "WOULD MIGRATE" if res.get("dry_run") else "MIGRATED"
+    print(f"{verb}: {res['repo']} harness schema_version {res.get('from_schema_version')} -> 3")
+    if res.get("converted_setup_command"):
+        print("  setup_command -> setup_steps")
+    if res.get("verify_md_updated"):
+        print("  verify.md schema header updated")
+    if res.get("approval_reminder"):
+        print(f"  -> {res['approval_reminder']}")
+
+
 _HARNESS_PRINTERS: dict[str, Callable[[dict[str, Any]], None]] = {
     "init": _print_harness_init,
     "show": _print_harness_show,
@@ -406,6 +425,7 @@ _HARNESS_PRINTERS: dict[str, Callable[[dict[str, Any]], None]] = {
     "verify-trace": _print_harness_verify_trace,
     "run-mechanical-checks": _print_harness_run_mechanical_checks,
     "approve": _print_harness_approve,
+    "migrate": _print_harness_migrate,
 }
 
 
@@ -1823,15 +1843,17 @@ def _parser_harness(sub: Any) -> Any:
     p = sub.add_parser(
         "harness",
         help="Bootstrap, validate, show, drift-audit, prove red-before-green, prove probe sensitivity, replay a "
-        "formal JSONL trace, run the zero-LLM Mechanical Checks, or (owner only) approve the exact "
-        "auto-executed command digest of a Repository's .factonio/ harness.",
+        "formal JSONL trace, run the zero-LLM Mechanical Checks, migrate schema v2 to v3, or (owner only) approve "
+        "the exact auto-executed command digest of a Repository's .factonio/ harness.",
     )
     p.add_argument("action", choices=["init", "check", "show", "audit", "prove-red", "prove-sensitivity",
-                                      "verify-trace", "run-mechanical-checks", "approve"],
+                                      "verify-trace", "run-mechanical-checks", "approve", "migrate"],
                    help="Harness action.")
     p.add_argument("repo", help="Repository slug, 'owner/repo', or local checkout path.")
     p.add_argument("--force", action="store_true", help="init: overwrite an existing harness (hooks are kept).")
-    p.add_argument("--dry-run", action="store_true", help="init: print the generated harness without writing.")
+    p.add_argument("--dry-run", action="store_true",
+                   help="init / migrate: print the generated or migrated harness without writing (migrate "
+                        "--dry-run --json prints the full migrated manifest, including the converted setup argv).")
     p.add_argument(
         "--base",
         dest="base_ref",
@@ -1908,6 +1930,14 @@ def _run_harness_run_mechanical_checks(args: Any) -> dict[str, Any]:
                                 timeout=getattr(args, "timeout", DEFAULT_HOOK_TIMEOUT), unit=getattr(args, "unit", None))
 
 
+def _run_harness_migrate(args: Any) -> dict[str, Any]:
+    dry_run = bool(getattr(args, "dry_run", False))
+    if not dry_run:
+        _refuse_in_worker("harness migrate", bool(getattr(args, "json", False)))
+    return migrate_harness(args.repo, dry_run=dry_run,
+                           **{k: v for k, v in _cli_trail_context().items() if k != "actor"})
+
+
 _HARNESS_RUNNERS: dict[str, Callable[[Any], dict[str, Any]]] = {
     "prove-red": _run_harness_prove_red,
     "prove-sensitivity": _run_harness_prove_sensitivity,
@@ -1915,6 +1945,7 @@ _HARNESS_RUNNERS: dict[str, Callable[[Any], dict[str, Any]]] = {
     "run-mechanical-checks": _run_harness_run_mechanical_checks,
     "approve": lambda args: approve_harness(args.repo, ref=getattr(args, "ref", None),
                                             revoke=bool(getattr(args, "revoke", False))),
+    "migrate": _run_harness_migrate,
 }
 
 

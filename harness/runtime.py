@@ -24,7 +24,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from types import ModuleType
-from typing import Any, Callable, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 try:
     import tomllib
@@ -38,6 +38,8 @@ from ..git_cli import (
     run_git as run_git,
     run_git_ro,
 )
+from ..harness_profiles import detect_stack_profiles, merge_stack_pack_metadata
+from ..validators import CACHE_DIR_PLACEHOLDER, validate_cache_env
 from ..vocabulary import HOOK_KINDS
 from .approval import enforce_harness_approval
 from .markdown import effective_hooks_and_phases, split_sections
@@ -45,7 +47,6 @@ from .schema import (
     DEFAULT_HOOK_TIMEOUT,
     HARNESS_DIR_NAME,
     HARNESS_JSON_NAME,
-    HARNESS_SCHEMA_VERSION,
     INVARIANT_SKIP_DIRS,
     MAX_DEPTH,
     MAX_FILE_BYTES,
@@ -53,6 +54,7 @@ from .schema import (
     MAX_SCAN_FILES,
     REQUIRED_SECTIONS,
     SKIP_DIRS,
+    SUPPORTED_HARNESS_SCHEMA_VERSIONS,
     VERIFY_MD_NAME,
     glob_matches,
     is_str_list,
@@ -64,6 +66,7 @@ from .schema import (
     validate_ref,
     validate_sensitivity_probes,
     setup_command_errors,
+    version_key_errors,
 )
 
 logger = logging.getLogger(__name__)
@@ -84,8 +87,15 @@ def now_iso() -> str:
 def git_ro_default(repo_path: Path, args: list[str], *, timeout: int = 30,
                    text: bool = True) -> subprocess.CompletedProcess[Any]:
     """Read-only git probe: never refreshes/rewrites the index or takes optional locks; never raises. ``text=False``
-    returns raw ``bytes`` (no universal-newline ``\\r`` translation) for ``-z`` listings of arbitrary paths."""
-    return run_git_ro(args, cwd=repo_path, timeout=timeout, text=text, capture_errors=True)
+    returns raw ``bytes``. Text mode decodes those bytes itself (UTF-8, ``surrogateescape``, so a path round-trips
+    through `os.fsencode`) instead of subprocess's universal newlines, which would turn a filename's ``\\r`` or
+    ``\\r\\n`` in a ``-z`` listing into ``\\n`` and collapse distinct paths."""
+    proc = run_git_ro(args, cwd=repo_path, timeout=timeout, text=False, capture_errors=True)
+    if not text:
+        return proc
+    return facade().subprocess.CompletedProcess(proc.args, proc.returncode,
+                                                proc.stdout.decode("utf-8", "surrogateescape"),
+                                                proc.stderr.decode("utf-8", "replace"))
 
 
 def is_git_repo_path(repo_path: Path) -> bool:
@@ -322,6 +332,54 @@ def snapshot_tree(top: Path, *, strict: bool = True) -> TreeSnapshot:
             path = Path(dirpath) / name
             snap[path.relative_to(top).as_posix()] = lstat_entry(path, strict)
     return snap
+
+
+STRICT_STAT_CONFIG = ("-c", "core.checkStat=default", "-c", "core.trustctime=true", "-c", "core.fsmonitor=false",
+                      *(("-c", "core.filemode=true") if os.name == "posix" else ()))
+
+
+def strict_git_probe(work: Path, args: list[str]) -> Optional[str]:
+    """Read-only git stdout in ``work`` with stat checks pinned strict (setup may rewrite the shared git config to
+    hide content changes behind a lax stat), or ``None`` when git fails."""
+    proc = facade()._git_ro(work, [*STRICT_STAT_CONFIG, *args], timeout=120)
+    return proc.stdout if proc.returncode == 0 else None
+
+
+_LIVE_STATE_PROBES: tuple[tuple[str, ...], ...] = (
+    ("rev-parse", "--verify", "-q", "HEAD^{commit}"),
+    ("ls-files", "-s", "-v", "-z"),
+    ("ls-files", "-z"),
+)
+
+
+def _hashed_entry(path: Path) -> tuple[Any, ...]:
+    """`lstat_entry` of ``path`` (``("missing",)`` when absent) with a regular file's bytes as their SHA-256."""
+    if not os.path.lexists(path):
+        return ("missing",)
+    entry = lstat_entry(path, False)
+    return (entry[0], hashlib.sha256(entry[1]).hexdigest(), *entry[2:]) if entry[0] == "file" else entry
+
+
+def setup_state_snapshot(root: Path, is_git: bool) -> Optional[tuple[Any, ...]]:
+    """What setup must leave untouched in a live checkout that may already carry the developer's own edits: the exact
+    ``.factonio/`` tree (untracked files included) and, in a git repository, ``HEAD``, the strict index listing (blob
+    ids, modes and flags), the hashed bytes and mode of every tracked file (`git ls-files`, so an ``assume-unchanged``
+    or ``skip-worktree`` file is covered too) and the git ``config`` and ``hooks/`` of the common git dir. Compared
+    before vs after setup, so a pre-existing edit setup left alone passes; ``None`` (fail closed) when git or the
+    filesystem cannot be read."""
+    try:
+        harness = snapshot_tree(root / HARNESS_DIR_NAME)
+        if not is_git:
+            return (harness,)
+        head, index, tracked = (strict_git_probe(root, list(args)) for args in _LIVE_STATE_PROBES)
+        common = git_common_dir(root)
+        if head is None or index is None or tracked is None or common is None:
+            return None
+        files = {rel: _hashed_entry(root / rel) for rel in tracked.split("\0") if rel}
+        git_meta = (_hashed_entry(common / "config"), snapshot_tree(common / "hooks", strict=False))
+    except OSError:
+        return None
+    return harness, head, index, files, git_meta
 
 
 def remove_path(path: Path) -> None:
@@ -618,9 +676,9 @@ def summarize_harness_readonly(repo_path: Optional[str | Path]) -> dict[str, Any
     """Dashboard-safe `.factonio/` summary from direct file reads only.
 
     Runs no subprocess, git command, Doctor check or hook. A missing or non-directory path reads as
-    absent; malformed `harness.json` (invalid JSON, non-object, a schema_version other than 2, non-list
-    or non-object hooks, an invalid ``setup_command`` / ``setup_timeout``) or a deprecated/unknown hook kind sets
-    ``has_manifest_error`` instead of raising. ``setup_command`` is never executed here.
+    absent; malformed `harness.json` (invalid JSON, non-object, a schema_version other than 2 or 3, non-list
+    or non-object hooks, an invalid ``setup_command`` / ``setup_timeout`` or schema-v3 field, a v3-only key on v2)
+    or a deprecated/unknown hook kind sets ``has_manifest_error`` instead of raising. No setup ever runs here.
     """
     summary: dict[str, Any] = {
         "present": False,
@@ -649,14 +707,14 @@ def summarize_harness_readonly(repo_path: Optional[str | Path]) -> dict[str, Any
         isinstance(manifest, dict)
         and (
             type(manifest.get("schema_version")) is not int
-            or manifest.get("schema_version") != HARNESS_SCHEMA_VERSION
+            or manifest.get("schema_version") not in SUPPORTED_HARNESS_SCHEMA_VERSIONS
             or not isinstance(raw_hooks, list)
             or not all(isinstance(h, dict) for h in raw_hooks)
         )
     )
     hooks = [h for h in info.get("hooks") or [] if isinstance(h, dict)]
     error = error or any("kind" in h and h["kind"] not in HOOK_KINDS for h in hooks)
-    error = error or (isinstance(manifest, dict) and bool(setup_command_errors(manifest)))
+    error = error or (isinstance(manifest, dict) and bool(setup_command_errors(manifest) or version_key_errors(manifest)))
     formal = sum(1 for h in hooks if h.get("kind") == "formal_spec")
     visual = [h for h in hooks if h.get("kind") == "visual_diff"]
     summary.update({
@@ -872,11 +930,90 @@ def hook_cache_env(env: dict[str, str], cache_dir: str) -> dict[str, str]:
     return {"PYTHONDONTWRITEBYTECODE": "1", **redirected, **env}
 
 
+def is_v3_manifest(manifest: Any) -> bool:
+    return isinstance(manifest, dict) and type(manifest.get("schema_version")) is int and manifest["schema_version"] == 3
+
+
+def effective_stack_metadata(manifest: Any) -> dict[str, Any]:
+    """``{cache_env, regenerable_dirs}`` of a schema-v3 manifest: the defaults of the Stack Packs its ``stack``
+    tokens match, overridden / extended by its own declarations (`merge_stack_pack_metadata`); empty for any other
+    manifest (v2 keeps its exact pre-v3 environment). ``ValueError`` on an invalid declaration (fail closed)."""
+    if not is_v3_manifest(manifest):
+        return {"cache_env": {}, "regenerable_dirs": []}
+    return merge_stack_pack_metadata(detect_stack_profiles(str_list(manifest.get("stack")), set()), manifest)
+
+
+def resolve_cache_env(cache_env: Mapping[str, str], cache_dir: str | Path) -> dict[str, str]:
+    """``cache_env`` templates (`validators.validate_cache_env`) resolved below ``os.path.realpath(cache_dir)``,
+    creating each directory; ``ValueError`` when any resolved path is not inside that directory, raised before
+    anything is created (so a symlink escaping the cache directory never gets a directory made outside it)."""
+    real = os.path.realpath(cache_dir)
+    out: dict[str, str] = {}
+    for key, template in validate_cache_env(cache_env).items():
+        rel = template[len(CACHE_DIR_PLACEHOLDER) + 1:]
+        path = os.path.join(real, *rel.split("/")) if rel else real
+        resolved = os.path.realpath(path)
+        if resolved != real and not resolved.startswith(real + os.sep):
+            raise ValueError(f"cache_env {key} resolves outside the throwaway cache directory")
+        os.makedirs(resolved, exist_ok=True)
+        out[key] = resolved
+    return out
+
+
+def is_real_dir_under(base: Path, rel: str) -> bool:
+    """Whether ``rel`` is ``"."`` or a real (never symlinked) directory chain below ``base``."""
+    return rel == "." or is_real_file_under(base, rel, stat.S_ISDIR)
+
+
+def execution_approval_kwargs(manifest: Any, steps: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """The `require_harness_approved` keywords covering setup and its environment: a v2 ``setup_command`` argv, or
+    for schema v3 the ``setup_steps`` plus the ``cache_env`` / ``runtime`` every setup step and hook runs under."""
+    if not is_v3_manifest(manifest):
+        return {"setup_command": steps[0]["argv"]} if steps else {}
+    return {"setup_steps": [dict(s) for s in steps] or None, "cache_env": manifest.get("cache_env"),
+            "runtime": manifest.get("runtime")}
+
+
+def _setup_step(root: Path, idx: int, step: Mapping[str, Any], remaining: float, env: dict[str, str]
+                ) -> tuple[dict[str, Any], Optional[str]]:
+    """``(command result, precondition error)`` of one setup step; nothing runs when the wall budget is spent or
+    its ``cwd`` is not a real directory below ``root``."""
+    skipped = {"exit_code": None, "ok": False, "timed_out": remaining <= 0, "stdout": "", "stderr": ""}
+    if remaining <= 0:
+        return skipped, f"setup_steps[{idx}] did not start: the setup_timeout budget is exhausted"
+    if not is_real_dir_under(root, step["cwd"]):
+        return skipped, f"setup_steps[{idx}].cwd is not a real directory in the checkout (missing or a symlink)"
+    return facade()._run_command(list(step["argv"]), root / step["cwd"], remaining, env), None
+
+
+def run_setup_steps(root: Path, steps: Sequence[Mapping[str, Any]], timeout: int | float, *,
+                    cache_env: Optional[Mapping[str, str]] = None, legacy: bool = False) -> dict[str, Any]:
+    """Run validated ``steps`` once, in order, with ``shell=False`` under one ``timeout`` wall budget, stopping at the
+    first failure; ``cache_env`` resolves into a throwaway directory removed afterwards. ``label`` names the failed
+    step (``setup_command`` for a ``legacy`` v2 manifest), ``error`` a precondition failure (spent budget, a missing
+    or symlinked ``cwd``) where nothing ran, and ``stdout`` / ``stderr`` the failed step's output tails."""
+    started = time.monotonic()
+    out: dict[str, Any] = {"ran": True, "ok": True, "status": "pass", "exit_code": 0, "timed_out": False,
+                           "label": None, "error": None, "stdout": "", "stderr": ""}
+    with tempfile.TemporaryDirectory(prefix="factonio-setup-cache-", ignore_cleanup_errors=True) as caches:
+        env = minimal_subprocess_env(resolve_cache_env(cache_env or {}, caches))
+        for idx, step in enumerate(steps):
+            res, error = _setup_step(root, idx, step, timeout - (time.monotonic() - started), env)
+            if error is None and res["ok"] is True:
+                continue
+            out.update(ok=False, status="fail", exit_code=res["exit_code"], timed_out=res["timed_out"] is True,
+                       label="setup_command" if legacy else f"setup_steps[{idx}]", error=error,
+                       stdout=res.get("stdout") or "", stderr=res.get("stderr") or "")
+            break
+    return {**out, "duration_s": round(time.monotonic() - started, 3)}
+
+
 def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref: Optional[str],
-                  cache_dir: str, progress_cb: Optional[ProgressCallback]) -> dict[str, Any]:
+                  cache_dir: str, progress_cb: Optional[ProgressCallback],
+                  cache_env: Optional[Mapping[str, str]] = None) -> dict[str, Any]:
     public = _hook_public(hook, hook_timeout)
     emit_progress(progress_cb, {"event": "hook_started", **public})
-    env = hook_cache_env(hook_env(hook, base_ref), cache_dir)
+    env = {**hook_cache_env(hook_env(hook, base_ref), cache_dir), **resolve_cache_env(cache_env or {}, cache_dir)}
     started = time.monotonic()
     res = facade()._run_command(hook["command"], root, hook_timeout, env)
     duration = round(time.monotonic() - started, 3)
@@ -896,6 +1033,7 @@ def run_harness_hooks(
     parallel_hooks: bool = False,
     approval_key: Optional[str] = None,
     approval: Optional[dict[str, Any]] = None,
+    cache_env: Optional[Mapping[str, str]] = None,
 ) -> dict[str, Any]:
     """Run target-repo hooks in ``repo_path``; ``ok`` is False only when a required hook fails. Fails closed
     (`HarnessApprovalError`, nothing run) unless the owner approved the live harness digest of ``approval_key``
@@ -903,7 +1041,9 @@ def run_harness_hooks(
     verdict the caller already holds (`enforce_harness_approval`). ``base_ref``
     reaches every hook as `FACTONIO_BASE_REF` so changed-file hooks diff against the PR base. ``parallel_hooks``
     (or `FACTONIO_PARALLEL_HOOKS=1`) runs them in a bounded thread pool; the report keeps manifest order. Each hook
-    gets its own throwaway bytecode / mypy / Ruff cache directory (`hook_cache_env`), removed afterwards.
+    gets its own throwaway bytecode / mypy / Ruff cache directory (`hook_cache_env`), removed afterwards, into which
+    the schema-v3 ``cache_env`` templates resolve (`resolve_cache_env`; default: `effective_stack_metadata` of the
+    discovered manifest when ``hooks`` is None, else none).
 
     Each result carries its effective ``timeout_s`` and monotonic wall ``duration_s``. ``progress_cb`` (optional,
     best effort; serialized under parallel runs) receives ``hooks_planned`` once, then ``hook_started`` /
@@ -911,6 +1051,8 @@ def run_harness_hooks(
     (+ ``ok`` / ``duration_s``), never commands or output."""
     root = Path(repo_path).expanduser()
     base_ref = validate_ref(base_ref) if base_ref is not None else None
+    if cache_env is None and hooks is None:
+        cache_env = effective_stack_metadata(discover_harness(root)["manifest"])["cache_env"]
     hook_list = selected_hooks(root, hooks, kinds)
     enforce_harness_approval(root, approval=approval, approval_key=approval_key, hooks=hook_list)
     planned = [(hook, int(hook.get("timeout") or timeout)) for hook in hook_list]
@@ -922,7 +1064,8 @@ def run_harness_hooks(
 
         def run(indexed: tuple[int, tuple[dict[str, Any], int]]) -> dict[str, Any]:
             index, (hook, hook_timeout) = indexed
-            return _execute_hook(hook, root, hook_timeout, base_ref, os.path.join(caches, str(index)), progress_cb)
+            return _execute_hook(hook, root, hook_timeout, base_ref, os.path.join(caches, str(index)), progress_cb,
+                                 cache_env)
 
         if parallel:
             workers = max(1, min(len(planned), os.cpu_count() or 1, MAX_PARALLEL_HOOKS))
@@ -1047,12 +1190,14 @@ def audit_base(root: Path, base_ref: Optional[str], manifest: Optional[dict[str,
 
 def changed_files(
     root: Path, base_sha: Optional[str], *, include_harness_dir: bool = False, trust_filemode: bool = False,
-    failed: Optional[list[str]] = None,
+    failed: Optional[list[str]] = None, regenerable_dirs: Sequence[str] = (),
 ) -> list[str]:
     """Paths changed in ``base_sha..HEAD`` plus the working tree; ``trust_filemode`` forces `core.filemode=true` so
     an exec-bit flip is never hidden by a repository's `core.filemode=false`. Each failing git probe is appended
-    to ``failed`` when given."""
+    to ``failed`` when given. Untracked-only paths under ``regenerable_dirs`` (`pruned_path_filter`: build output)
+    are dropped as noise; tracked and committed changes there are always kept."""
     failures = failed if failed is not None else []
+    noise = pruned_path_filter((), regenerable_dirs)
     changed: set[str] = set()
     filemode = ["-c", "core.filemode=true"] if trust_filemode else []
     if base_sha:
@@ -1064,9 +1209,8 @@ def changed_files(
     proc = facade()._git_ro(root, [*filemode, "status", "--porcelain=v1", "-z", "--untracked-files=all", "--no-renames"],
                    timeout=60)
     if proc.returncode == 0:
-        for rec in proc.stdout.split("\0"):
-            if len(rec) > 3:
-                changed.add(rec[3:])
+        changed.update(rec[3:] for rec in proc.stdout.split("\0")
+                       if len(rec) > 3 and not (rec.startswith("??") and noise(rec[3:])))
     else:
         failures.append("git status")
     if include_harness_dir:

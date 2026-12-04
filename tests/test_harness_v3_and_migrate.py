@@ -1,0 +1,774 @@
+"""Harness `schema_version: 3`: fail-closed v2 / v3 validation, `setup_steps` / `runtime` / `watched_files` /
+`cache_env` / `regenerable_dirs`, owner-approval coverage, setup execution (`check`, Mechanical Verification,
+`prove-red`), gate loosening, non-blocking watched-file changes and the idempotent `harness migrate`."""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._harness_fixtures import _commit_all, _git, _harnessed_repo, _make_repo, _write, approve_test_repo, harness_cli
+
+if str(PLUGIN_ROOT.parent) not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+
+from factonio.harness import approval as ha
+from factonio.harness import runtime as hr
+from factonio.harness import schema as hs
+
+PY = sys.executable
+SHA = "b" * 40
+PHASES = {k: ["true"] for k in hs.PHASE_KEYS}
+
+
+def _v2(**kw: Any) -> dict[str, Any]:
+    return {"schema_version": 2, "phases": copy.deepcopy(PHASES), "feature_map": [{"id": "a", "paths": ["x"]}], **kw}
+
+
+def _v3(**kw: Any) -> dict[str, Any]:
+    return {**_v2(), "schema_version": 3, **kw}
+
+
+def _manifest_path(repo: Path) -> Path:
+    return repo / ".factonio" / "harness.json"
+
+
+def _load(repo: Path) -> dict[str, Any]:
+    return json.loads(_manifest_path(repo).read_text(encoding="utf-8"))
+
+
+def _save(repo: Path, data: dict[str, Any]) -> None:
+    _manifest_path(repo).write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def _py(code: str) -> list[str]:
+    return [PY, "-c", code]
+
+
+def _digest(payload: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+                          .encode("ascii")).hexdigest()
+
+
+class TestApprovalCoverage(unittest.TestCase):
+    def test_v2_digest_is_the_six_source_digest_byte_for_byte(self) -> None:
+        v2 = _v2(setup_command=["uv", "sync"], hooks=[{"name": "h", "kind": "static_check", "command": " x "}])
+        digest, commands = ha.compute_harness_command_digest(v2)
+        self.assertEqual(sorted(commands), sorted(ha.COMMAND_SOURCES))
+        expected = {"schema_version": 1, "setup_command": ["uv", "sync"], "doctor": ["true"], "hooks": ["x"],
+                    "mutation_proofs": [], "sensitivity_probes": [], "read_only_probe_commands": []}
+        self.assertEqual(digest, _digest(expected))
+
+    def test_v3_covers_setup_steps_cache_env_and_runtime(self) -> None:
+        v3 = _v3(setup_steps=[{"cwd": ".", "argv": ["make"]}], cache_env={"UV_CACHE_DIR": "{cache_dir}/uv"},
+                 runtime={"runner": "host"})
+        digest, commands = ha.compute_harness_command_digest(v3)
+        self.assertEqual({k: commands[k] for k in ha.V3_COMMAND_SOURCES},
+                         {"setup_steps": v3["setup_steps"], "cache_env": v3["cache_env"], "runtime": v3["runtime"]})
+        for edit in ({"setup_steps": [{"cwd": ".", "argv": ["make", "all"]}]}, {"cache_env": {}},
+                     {"runtime": None}, {"setup_steps": [{"cwd": "web", "argv": ["make"]}]}):
+            self.assertNotEqual(ha.compute_harness_command_digest({**v3, **edit})[0], digest, edit)
+        bare = ha.extract_harness_commands(_v3())
+        self.assertEqual({k: bare[k] for k in ha.V3_COMMAND_SOURCES}, dict.fromkeys(ha.V3_COMMAND_SOURCES))
+        self.assertTrue(ha.declares_v3_execution({**_v2(), "cache_env": {}}))
+        self.assertFalse(ha.declares_v3_execution(_v2()) or ha.declares_v3_execution(None))
+        self.assertFalse(ha.declares_v3_execution({"schema_version": True}))
+
+    def test_required_commands_must_be_in_the_approved_set(self) -> None:
+        step = {"cwd": ".", "argv": ["make"]}
+        v3 = _v3(setup_steps=[step], cache_env={"A_DIR": "{cache_dir}"}, runtime={"runner": "host"})
+        digest, commands = ha.compute_harness_command_digest(v3)
+        keys = ha.approved_command_keys(commands)
+        for entry in (step, {"cache_env": {"A_DIR": "{cache_dir}"}}, {"runtime": {"runner": "host"}}):
+            self.assertIn(ha.command_key(entry), keys)
+        self.assertEqual(ha.v3_required_entries(None, None, None), [])
+        self.assertEqual(ha.required_commands(setup_steps=[step], cache_env={}, runtime=None),
+                         [step, {"cache_env": {}}])
+        self.assertIsNone(ha.required_commands(setup_steps=None))
+        record = {"digest": digest, "commands": commands}
+        self.assertEqual(ha.evaluate_approval_match(digest, record, required_commands=[step]), (True, None))
+        other = {"cwd": ".", "argv": ["make", "evil"]}
+        self.assertFalse(ha.evaluate_approval_match(digest, record, required_commands=[other])[0])
+        self.assertFalse(ha.evaluate_approval_match(digest, record, required_commands=[{"cache_env": {}}])[0])
+
+
+class TestRuntimeHelpers(unittest.TestCase):
+    def test_resolve_cache_env_stays_inside_the_cache_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside:
+            real = os.path.realpath(tmp)
+            out = hr.resolve_cache_env({"A_DIR": "{cache_dir}", "B_DIR": "{cache_dir}/b/c"}, tmp)
+            self.assertEqual(out, {"A_DIR": real, "B_DIR": os.path.join(real, "b", "c")})
+            self.assertTrue(os.path.isdir(out["B_DIR"]))
+            os.symlink(outside, os.path.join(tmp, "escape"))
+            with self.assertRaisesRegex(ValueError, "cache_env E_DIR resolves outside the throwaway cache"):
+                hr.resolve_cache_env({"E_DIR": "{cache_dir}/escape/x"}, tmp)
+            self.assertEqual(os.listdir(outside), [])  # refused before any directory was created outside
+            self.assertRaises(ValueError, hr.resolve_cache_env, {"PATH": "{cache_dir}"}, tmp)
+            self.assertEqual(hr.resolve_cache_env({}, tmp), {})
+
+    def test_effective_stack_metadata_is_v3_only_and_manifest_wins(self) -> None:
+        self.assertEqual(hr.effective_stack_metadata(_v2(stack=["python"])), {"cache_env": {}, "regenerable_dirs": []})
+        self.assertEqual(hr.effective_stack_metadata(None), {"cache_env": {}, "regenerable_dirs": []})
+        eff = hr.effective_stack_metadata(_v3(stack=["python"], cache_env={"UV_CACHE_DIR": "{cache_dir}/mine"},
+                                              regenerable_dirs=["out"]))
+        self.assertEqual(eff["cache_env"]["UV_CACHE_DIR"], "{cache_dir}/mine")
+        self.assertEqual(eff["cache_env"]["PIP_CACHE_DIR"], "{cache_dir}/pip")
+        self.assertIn("out", eff["regenerable_dirs"])
+        self.assertIn("htmlcov", eff["regenerable_dirs"])
+        self.assertRaises(ValueError, hr.effective_stack_metadata, _v3(cache_env={"PATH": "{cache_dir}"}))
+
+    def test_execution_approval_kwargs(self) -> None:
+        steps = [{"cwd": ".", "argv": ["x"]}]
+        self.assertEqual(hr.execution_approval_kwargs(_v2(), steps), {"setup_command": ["x"]})
+        self.assertEqual(hr.execution_approval_kwargs(_v2(), []), {})
+        self.assertEqual(hr.execution_approval_kwargs(_v3(runtime={"runner": "host"}), []),
+                         {"setup_steps": None, "cache_env": None, "runtime": {"runner": "host"}})
+
+    def test_run_setup_steps(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "sub").mkdir()
+            os.symlink(root / "sub", root / "link")
+            write = "import os, pathlib; pathlib.Path('out.txt').write_text(os.environ['MY_CACHE'] + '|' + os.getcwd())"
+            res = hr.run_setup_steps(root, [{"cwd": "sub", "argv": _py(write)}], 30,
+                                     cache_env={"MY_CACHE": "{cache_dir}/c"})
+            self.assertEqual((res["ok"], res["status"], res["exit_code"], res["label"]), (True, "pass", 0, None))
+            cache, cwd = (root / "sub" / "out.txt").read_text().split("|")
+            self.assertEqual(os.path.realpath(cwd), os.path.realpath(root / "sub"))
+            self.assertTrue(cache.endswith(os.sep + "c") and not os.path.exists(cache), cache)
+            fail = hr.run_setup_steps(root, [{"cwd": ".", "argv": _py("import sys; sys.exit(3)")},
+                                             {"cwd": ".", "argv": _py("open('never', 'w')")}], 30)
+            self.assertEqual((fail["ok"], fail["exit_code"], fail["label"], fail["error"]),
+                             (False, 3, "setup_steps[0]", None))
+            self.assertFalse((root / "never").exists())
+            legacy = hr.run_setup_steps(root, [{"cwd": ".", "argv": _py("import sys; sys.exit(2)")}], 30, legacy=True)
+            self.assertEqual(legacy["label"], "setup_command")
+            for cwd in ("link", "missing"):
+                bad = hr.run_setup_steps(root, [{"cwd": ".", "argv": _py("pass")},
+                                                {"cwd": cwd, "argv": _py("open('ran', 'w')")}], 30)
+                self.assertEqual((bad["ok"], bad["exit_code"], bad["label"]), (False, None, "setup_steps[1]"))
+                self.assertIn("setup_steps[1].cwd is not a real directory", bad["error"])
+            self.assertFalse((root / "sub" / "ran").exists())
+            spent = hr.run_setup_steps(root, [{"cwd": ".", "argv": _py("import time; time.sleep(0.3)")},
+                                              {"cwd": ".", "argv": _py("open('late', 'w')")}], 0.2)
+            self.assertEqual((spent["ok"], spent["timed_out"]), (False, True))
+            self.assertFalse((root / "late").exists())
+
+    def test_setup_state_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.assertEqual(hr.setup_state_snapshot(root, False), (None,))
+            self.assertIsNone(hr.setup_state_snapshot(root, True))  # git fails outside a repository: fail closed
+            (root / "real").mkdir()
+            os.symlink(root / "real", root / ".factonio")
+            self.assertIsNone(hr.setup_state_snapshot(root, False))
+            os.unlink(root / ".factonio")
+            (root / ".factonio").mkdir()
+            before = hr.setup_state_snapshot(root, False)
+            (root / ".factonio" / "x").write_text("1")
+            self.assertNotEqual(hr.setup_state_snapshot(root, False), before)
+
+    def test_setup_state_snapshot_covers_assume_unchanged_files_and_git_metadata(self) -> None:
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            _write(repo, "a.txt", "a\n")
+            _commit_all(repo, "tracked")
+            _git(repo, "update-index", "--assume-unchanged", "a.txt")
+            _write(repo, "a.txt", "pre-existing\n")  # hidden from `git diff` by the flag
+            before = hr.setup_state_snapshot(repo, True)
+            self.assertIsNotNone(before)
+            self.assertEqual(hr.setup_state_snapshot(repo, True), before)
+            common = Path(_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+            edits = (lambda: _write(repo, "a.txt", "setup\n"), lambda: os.chmod(repo / "a.txt", 0o700),
+                     lambda: _git(repo, "config", "--local", "core.hooksPath", "elsewhere"),
+                     lambda: (common / "hooks" / "pre-commit").write_text("#!/bin/sh\n"))
+            for edit in edits:
+                edit()
+                after = hr.setup_state_snapshot(repo, True)
+                self.assertIsNotNone(after)
+                self.assertNotEqual(after, before)
+                before = after
+
+    def test_changed_files_drops_untracked_regenerable_noise_only(self) -> None:
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            _write(repo, "build/tracked.txt", "a\n")
+            base = _commit_all(repo, "tracked build file")
+            _write(repo, "build/tracked.txt", "b\n")
+            _write(repo, "build/new.txt", "x\n")
+            _write(repo, "pkg/build/deep.txt", "x\n")
+            _write(repo, "src/new.py", "x\n")
+            changed = hr.changed_files(repo, base, regenerable_dirs=["build"])
+            self.assertEqual(changed, ["build/tracked.txt", "src/new.py"])
+            self.assertIn("build/new.txt", hr.changed_files(repo, base))
+
+    def test_readonly_summary_accepts_v3_and_flags_invalid_v3_fields(self) -> None:
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            data = _load(repo)
+            _save(repo, {**data, "runtime": {"runner": "host"}, "watched_files": ["Makefile"]})
+            self.assertFalse(hr.summarize_harness_readonly(repo)["has_manifest_error"])
+            for bad in ({"runtime": {"runner": "docker"}}, {"setup_command": ["x"]}, {"schema_version": 2,
+                                                                                     "watched_files": ["a"]}):
+                _save(repo, {**data, **bad})
+                self.assertTrue(hr.summarize_harness_readonly(repo)["has_manifest_error"], bad)
+
+
+class TestGateLoosening(unittest.TestCase):
+    def _repo(self, home: Path, **fields: Any) -> tuple[Path, str]:
+        repo = _harnessed_repo(home)
+        _save(repo, {**_load(repo), **fields})
+        return repo, _commit_all(repo, "base harness")
+
+    def test_v2_setup_command_to_v3_setup_steps_is_no_loosening(self) -> None:
+        from factonio.harness import detect_harness_gate_loosening
+
+        with isolated_hermes_home() as home:
+            repo, base = self._repo(home, schema_version=2, setup_command=["make", "deps"])
+            _save(repo, hs.migrate_manifest_v2_to_v3(_load(repo)))
+            gate = detect_harness_gate_loosening(repo, base)
+            self.assertEqual((gate["loosened"], gate["changed_setup_command"], gate["findings"]), (False, [], []))
+            edited = _load(repo)
+            edited["setup_steps"] = [{"cwd": ".", "argv": ["make", "other"]}]
+            _save(repo, edited)
+            gate = detect_harness_gate_loosening(repo, base)
+            self.assertEqual(gate["changed_setup_command"], ["setup_steps"])
+            self.assertIn("Gate loosening: harness.json edits the committed `setup_steps`", gate["findings"][0])
+            _save(repo, {k: v for k, v in edited.items() if k != "setup_steps"})
+            self.assertIn("removes the committed `setup_command`",
+                          detect_harness_gate_loosening(repo, base)["findings"][0])
+
+    def test_removed_watched_files_pattern_is_loosening_and_changes_are_non_blocking(self) -> None:
+        from factonio.harness import detect_harness_gate_loosening
+
+        with isolated_hermes_home() as home:
+            repo, base = self._repo(home, watched_files=["Makefile", "ci/**"])
+            _write(repo, "Makefile", "all:\n")
+            _write(repo, "ci/x.yml", "x\n")
+            _write(repo, "src/y.py", "x\n")
+            gate = detect_harness_gate_loosening(repo, base)
+            self.assertEqual((gate["loosened"], gate["watched_file_changes"]), (False, ["Makefile", "ci/x.yml"]))
+            _save(repo, {**_load(repo), "watched_files": ["Makefile"]})
+            gate = detect_harness_gate_loosening(repo, base)
+            self.assertEqual((gate["loosened"], gate["loosened_watched_files"]), (True, ["ci/**"]))
+            self.assertEqual(gate["watched_file_changes"], ["Makefile", "ci/x.yml"])
+            self.assertIn("removes committed `watched_files` pattern(s) `ci/**`", gate["findings"][0])
+
+    def test_padded_watched_patterns_match_like_their_stripped_form(self) -> None:
+        paths = ["ci/x.yml", "src/y.py"]
+        self.assertEqual(hs.watched_file_matches([" ci/** ", "ci/**", "  ", 3], paths), ["ci/x.yml"])
+
+    def test_merge_gate_unions_watched_file_changes(self) -> None:
+        from factonio.harness.loosening import merge_gate
+
+        first = {**hs.unchecked_gate(None), "checked": True, "watched_file_changes": ["b", "a"]}
+        later = {**hs.unchecked_gate(None), "checked": True, "watched_file_changes": ["c", "a"]}
+        self.assertEqual(merge_gate(first, later)["watched_file_changes"], ["a", "b", "c"])
+
+
+class TestCheckAndAudit(unittest.TestCase):
+    def _v3_repo(self, home: Path, steps: list[dict[str, Any]], **fields: Any) -> Path:
+        repo = _harnessed_repo(home)
+        data = _load(repo)
+        data["hooks"] = [{"name": "arch", "kind": "architecture", "optional": False,
+                          "command": _py("import pathlib, sys; sys.exit(0 if pathlib.Path('dep').exists() else 9)")}]
+        _save(repo, {**data, "setup_steps": steps, **fields})
+        _commit_all(repo, "v3 harness")
+        approve_test_repo(repo)
+        return repo
+
+    def test_check_runs_approved_setup_steps_before_hooks(self) -> None:
+        from factonio.harness import check_harness
+
+        with isolated_hermes_home() as home:
+            repo = self._v3_repo(home, [{"cwd": ".", "argv": _py("open('dep', 'w')")}], watched_files=["dep"])
+            res = check_harness(str(repo), run_hooks=True)
+            self.assertTrue(res["ok"], res["errors"])
+            self.assertEqual((res["setup"]["status"], res["schema_version"]), ("pass", 3))
+            self.assertEqual(res["watched_file_changes"], ["dep"])
+            self.assertTrue(any(w.startswith("watched_files changed vs the base") for w in res["warnings"]))
+            os.unlink(repo / "dep")
+            skipped = check_harness(str(repo), run_hooks=True, run_setup=False)
+            self.assertEqual((skipped["ok"], skipped["setup"]["status"]), (False, "skipped"))
+            self.assertIn("Required hook 'arch' failed", skipped["errors"])
+            self.assertEqual(check_harness(str(repo))["setup"]["status"], "skipped")
+            self.assertFalse((repo / "dep").exists())
+
+    def test_failed_or_unapproved_setup_runs_nothing_else(self) -> None:
+        from factonio.harness import check_harness
+
+        with isolated_hermes_home() as home:
+            marker = home / "hook-ran"
+            repo = self._v3_repo(home, [{"cwd": ".", "argv": _py("import sys; sys.exit(5)")}])
+            data = _load(repo)
+            data["hooks"][0]["command"] = _py(f"open({str(marker)!r}, 'w')")
+            _save(repo, data)
+            _commit_all(repo, "marker hook")
+            approve_test_repo(repo)
+            res = check_harness(str(repo), run_hooks=True)
+            self.assertEqual((res["ok"], res["setup"]["status"], res["hook_results"]), (False, "fail", None))
+            self.assertIn("Setup failed (setup_steps[0]: exited with code 5); Doctor, hooks and read-only probes "
+                          "were skipped", res["errors"])
+            self.assertFalse(marker.exists())
+            data["setup_steps"] = [{"cwd": ".", "argv": _py("pass")}]
+            _save(repo, data)
+            _commit_all(repo, "edited setup")
+            res = check_harness(str(repo), run_hooks=True)
+            self.assertFalse(res["ok"])
+            self.assertTrue(any("not approved by the owner" in e for e in res["errors"]), res["errors"])
+            self.assertEqual(res["setup"]["status"], "skipped")
+            self.assertFalse(marker.exists())
+
+    def test_setup_that_mutates_the_checkout_fails_closed_but_pre_existing_edits_pass(self) -> None:
+        from factonio.harness import check_harness
+        from factonio.harness.check import SETUP_MUTATION_ERROR
+
+        git_c = ["git", "-c", "user.email=s@x", "-c", "user.name=s"]
+        mutations: dict[str, Any] = {
+            "clean tracked file": "open('other.txt', 'w').write('changed\\n')",
+            "dirty tracked file": "open('flag.txt', 'w').write('good\\n')",
+            "index": [{"cwd": ".", "argv": ["git", "add", "flag.txt"]}],
+            "HEAD": [{"cwd": ".", "argv": [*git_c, "commit", "-q", "--allow-empty", "-m", "setup"]}],
+            "new harness file": "open('.factonio/extra', 'w')",
+            "edited harness file": "open('.factonio/verify.md', 'a').write('x')",
+            "pre-existing edit left alone": "open('dep', 'w')",
+            "CR-named tracked file": "open('tracked\\rfile', 'w').write('changed\\n')",
+        }
+        for label, code in mutations.items():
+            with self.subTest(label), isolated_hermes_home() as home:
+                marker = home / "hook-ran"
+                repo = _harnessed_repo(home)
+                _write(repo, "flag.txt", "bad\n")
+                _write(repo, "other.txt", "same\n")
+                _write(repo, "tracked\rfile", "same\n")
+                data = _load(repo)
+                data["hooks"] = [{"name": "arch", "kind": "architecture", "optional": False,
+                                  "command": _py(f"open({str(marker)!r}, 'w')")}]
+                _with_setup(repo, data, code)
+                _commit_all(repo, "v3 setup")
+                approve_test_repo(repo)
+                _write(repo, "flag.txt", "dirty\n")  # the developer's own uncommitted edit
+                head = _git(repo, "rev-parse", "HEAD")
+                res = check_harness(str(repo), run_hooks=True)
+                if label == "pre-existing edit left alone":
+                    self.assertEqual((res["ok"], res["setup"]["status"]), (True, "pass"), res["errors"])
+                    self.assertTrue(marker.exists())
+                    continue
+                self.assertEqual((res["ok"], res["setup"]["status"], res["setup"]["ok"], res["hook_results"]),
+                                 (False, "fail", False, None))
+                self.assertIn(f"Setup failed (setup_steps: {SETUP_MUTATION_ERROR}); Doctor, hooks and read-only "
+                              "probes were skipped", res["errors"])
+                self.assertFalse(marker.exists())
+                self.assertEqual(_git(repo, "rev-parse", "HEAD") == head, label != "HEAD")
+
+    def test_unreadable_pre_setup_state_runs_nothing(self) -> None:
+        from factonio.harness import check_harness
+        from factonio.harness.check import SETUP_SNAPSHOT_ERROR
+
+        with isolated_hermes_home() as home:
+            repo = self._v3_repo(home, [{"cwd": ".", "argv": _py("open('dep', 'w')")}])
+            with mock.patch("factonio.harness.check.setup_state_snapshot", return_value=None):
+                res = check_harness(str(repo), run_hooks=True)
+            self.assertEqual((res["ok"], res["setup"]["status"], res["hook_results"]), (False, "fail", None))
+            self.assertIn(f"Setup failed (setup_steps: {SETUP_SNAPSHOT_ERROR}); Doctor, hooks and read-only probes "
+                          "were skipped", res["errors"])
+            self.assertFalse((repo / "dep").exists())
+
+    def test_hooks_run_with_the_resolved_cache_env(self) -> None:
+        from factonio.harness import check_harness
+
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            data = hs.migrate_manifest_v2_to_v3({**_load(repo), "schema_version": 2})
+            out = home / "env.txt"
+            data["hooks"] = [{"name": "env", "kind": "static_check", "optional": False,
+                              "command": _py(f"import os; open({str(out)!r}, 'w').write(os.environ['MY_CACHE_DIR'])")}]
+            _save(repo, {**data, "cache_env": {"MY_CACHE_DIR": "{cache_dir}/mine"}})
+            _commit_all(repo, "cache env hook")
+            approve_test_repo(repo)
+            self.assertTrue(check_harness(str(repo), run_hooks=True)["ok"])
+            self.assertTrue(out.read_text().endswith(os.sep + "mine"))
+
+    def test_audit_reports_watched_changes_and_ignores_untracked_regenerable_noise(self) -> None:
+        from factonio.harness import audit_harness
+
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            _save(repo, {**_load(repo), "watched_files": ["Makefile"], "regenerable_dirs": ["gen"]})
+            base = _commit_all(repo, "v3")
+            _write(repo, "Makefile", "x\n")
+            _write(repo, "gen/out.txt", "x\n")
+            res = audit_harness(str(repo), base_ref=base, record_trail=False)
+            self.assertEqual(res["watched_file_changes"], ["Makefile"])
+            self.assertIn("Makefile", res["changed_files"])
+            self.assertNotIn("gen/out.txt", res["changed_files"])
+            self.assertFalse(res["gate_loosening"]["loosened"])
+
+
+class TestMigrateHarness(unittest.TestCase):
+    def _v2_repo(self, home: Path) -> Path:
+        repo = _harnessed_repo(home)
+        data = _load(repo)
+        _save(repo, {**data, "schema_version": 2, "setup_command": ["make", "deps"], "setup_timeout": 30})
+        md = repo / ".factonio" / "verify.md"
+        text = md.read_text(encoding="utf-8").replace("schema_version 3)", "schema_version 2)")
+        md.write_text(text + "\nHand-written note (schema_version 2) stays.\r\n", encoding="utf-8")
+        _commit_all(repo, "v2 harness")
+        approve_test_repo(repo)
+        return repo
+
+    def test_dry_run_write_idempotence_and_trail(self) -> None:
+        from factonio import trail
+        from factonio.harness import check_harness, detect_harness_gate_loosening, migrate_harness
+
+        with isolated_hermes_home() as home:
+            repo = self._v2_repo(home)
+            base = _git(repo, "rev-parse", "HEAD")
+            before_json, md = _manifest_path(repo).read_bytes(), repo / ".factonio" / "verify.md"
+            before_md = md.read_bytes()
+            dry = migrate_harness(str(repo), dry_run=True)
+            self.assertEqual((dry["written"], dry["already_v3"], dry["verify_md_updated"]), (False, False, True))
+            self.assertEqual(dry["manifest"]["setup_steps"], [{"cwd": ".", "argv": ["make", "deps"]}])
+            self.assertEqual(dry["manifest"]["runtime"], {"runner": "host"})
+            self.assertEqual((_manifest_path(repo).read_bytes(), md.read_bytes()), (before_json, before_md))
+            res = migrate_harness(str(repo), workstream="ws-mig", card_id="t_1")
+            self.assertTrue(res["written"] and res["converted_setup_command"])
+            self.assertIn("hermes factonio harness approve", res["approval_reminder"])
+            migrated = _load(repo)
+            self.assertEqual((migrated["schema_version"], "setup_command" in migrated), (3, False))
+            self.assertEqual((migrated["runtime"], migrated["setup_timeout"]), ({"runner": "host"}, 30))
+            self.assertEqual(md.read_bytes(), before_md.replace(b"json` (schema_version 2)", b"json` (schema_version 3)"))
+            self.assertIn(b"Hand-written note (schema_version 2) stays.\r\n", md.read_bytes())
+            self.assertFalse(detect_harness_gate_loosening(repo, base)["loosened"])
+            rows = [r for r in trail.query_decisions(limit=50) if r["decision"] == "harness_migrate"]
+            self.assertEqual((len(rows), rows[0]["workstream"], rows[0]["card_id"]), (1, "ws-mig", "t_1"))
+            after = (_manifest_path(repo).read_bytes(), md.read_bytes())
+            again = migrate_harness(str(repo))
+            self.assertEqual((again["already_v3"], again["written"]), (True, False))
+            self.assertEqual((_manifest_path(repo).read_bytes(), md.read_bytes()), after)
+            blocked = check_harness(str(repo), run_hooks=True)
+            self.assertTrue(any("not approved by the owner" in e for e in blocked["errors"]), blocked["errors"])
+            approve_test_repo(repo)  # re-approved: the migrated `make deps` step now runs (and fails: no Makefile)
+            self.assertEqual(check_harness(str(repo), run_hooks=True)["setup"]["status"], "fail")
+
+    def test_crlf_playbook_header_is_migrated_and_every_crlf_kept(self) -> None:
+        from factonio.harness import migrate_harness
+
+        with isolated_hermes_home() as home:
+            repo = self._v2_repo(home)
+            md = repo / ".factonio" / "verify.md"
+            crlf = md.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+            md.write_bytes(crlf)
+            _commit_all(repo, "crlf playbook")
+            res = migrate_harness(str(repo))
+            self.assertEqual((res["written"], res["verify_md_updated"]), (True, True))
+            after = md.read_bytes()
+            self.assertEqual(after, crlf.replace(b"json` (schema_version 2)\r\n", b"json` (schema_version 3)\r\n", 1))
+            self.assertIn(b"json` (schema_version 3)\r\n", after)
+            self.assertIn(b"Hand-written note (schema_version 2) stays.\r\n", after)
+            self.assertEqual(after.count(b"\n"), after.count(b"\r\n"))
+
+    def test_invalid_or_symlinked_harness_is_refused(self) -> None:
+        from factonio.harness import migrate_harness
+
+        with isolated_hermes_home() as home:
+            repo = self._v2_repo(home)
+            _save(repo, {**_load(repo), "watched_files": ["a"]})
+            with self.assertRaisesRegex(ValueError, "cannot migrate an invalid harness.json"):
+                migrate_harness(str(repo))
+            real = home / "elsewhere.json"
+            real.write_bytes(_manifest_path(repo).read_bytes())
+            _manifest_path(repo).unlink()
+            os.symlink(real, _manifest_path(repo))
+            with self.assertRaisesRegex(ValueError, "Refusing to migrate harness: harness.json must be a regular"):
+                migrate_harness(str(repo))
+            _manifest_path(repo).unlink()
+            with self.assertRaisesRegex(ValueError, "No readable .factonio/harness.json object to migrate"):
+                migrate_harness(str(repo))
+
+    def test_cli_and_tool(self) -> None:
+        from factonio.agent_tools import register_tools
+        from tests._harness_fixtures import _FakeCtx
+
+        with isolated_hermes_home() as home:
+            repo = self._v2_repo(home)
+            code, out, _ = harness_cli()("harness", "migrate", str(repo), "--dry-run", "--json")
+            self.assertEqual(code, 0)
+            payload = json.loads(out)
+            self.assertEqual((payload["action"], payload["written"], payload["manifest"]["schema_version"]),
+                             ("migrate", False, 3))
+            self.assertEqual(payload["manifest"]["runtime"], {"runner": "host"})
+            ctx = _FakeCtx()
+            register_tools(ctx)
+            handler = ctx.tools["factonio_bootstrap_verify"]["handler"]
+            with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}):
+                refused = json.loads(handler({"action": "migrate", "repo": str(repo)}))
+                preview = json.loads(handler({"action": "migrate", "repo": str(repo), "dry_run": True}))
+            self.assertFalse(refused["ok"])
+            self.assertIn("refused in the factonio worker profile", refused["error"])
+            self.assertEqual((preview["action"], preview["written"]), ("migrate", False))
+            self.assertEqual(_load(repo)["schema_version"], 2)
+            self.assertFalse(json.loads(handler({"action": "migrate", "repo": str(repo), "dry_run": "yes"}))["ok"])
+            with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}):
+                code, out, _ = harness_cli()("harness", "migrate", str(repo), "--json")
+                self.assertEqual(code, 1)
+                self.assertIn("`hermes factonio harness migrate` is owner-only", json.loads(out)["error"])
+                self.assertEqual(_load(repo)["schema_version"], 2)
+                code, out, _ = harness_cli()("harness", "migrate", str(repo), "--dry-run", "--json")
+                self.assertEqual((code, json.loads(out)["written"]), (0, False))
+            self.assertEqual(_load(repo)["schema_version"], 2)
+            code, out, _ = harness_cli()("harness", "migrate", str(repo))
+            self.assertEqual(code, 0)
+            self.assertIn("MIGRATED:", out)
+            self.assertEqual((_load(repo)["schema_version"], _load(repo)["runtime"]), (3, {"runner": "host"}))
+
+
+FLAG_IS_NEW = _py("import pathlib, sys; sys.exit(0 if pathlib.Path('flag.txt').read_text() == 'new\\n' else 1)")
+
+
+def _with_setup(repo: Path, data: dict[str, Any], code: Any) -> dict[str, Any]:
+    out = {**data, "setup_steps": [{"cwd": ".", "argv": _py(code)}] if isinstance(code, str) else code}
+    _save(repo, out)
+    return out
+
+
+class TestProveRedSetup(unittest.TestCase):
+    def test_base_setup_runs_only_when_approved_and_never_counts_as_red(self) -> None:
+        from factonio.harness import prove_red_before_green
+
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            data = _load(repo)
+            _write(repo, "flag.txt", "old\n")
+            _with_setup(repo, data, "open('dep', 'w')")
+            base = _commit_all(repo, "base with setup")
+            _write(repo, "flag.txt", "new\n")
+            _commit_all(repo, "feature")
+            unapproved = prove_red_before_green(str(repo), base_ref=base, command=FLAG_IS_NEW)
+            self.assertFalse(unapproved["ok"])
+            self.assertIsNone(unapproved["head_result"])
+            self.assertIn("not approved by the owner", unapproved["errors"][0])
+            approve_test_repo(repo)
+            res = prove_red_before_green(str(repo), base_ref=base, command=FLAG_IS_NEW)
+            self.assertTrue(res["red_proven"], res["errors"])
+            self.assertEqual(res["setup"]["status"], "pass")
+            _with_setup(repo, data, "import sys; sys.exit(4)")  # an uncommitted HEAD edit never runs at the base
+            self.assertTrue(prove_red_before_green(str(repo), base_ref=base, command=FLAG_IS_NEW)["red_proven"])
+            for broken, error in (({**data, "setup_steps": "make"}, "a base harness with invalid setup fields"),
+                                  ([1], "a base harness.json that is not a JSON object")):
+                _manifest_path(repo).write_text(json.dumps(broken), encoding="utf-8")
+                bad_base = _commit_all(repo, "broken base harness")
+                self.assertRaisesRegex(ValueError, f"prove-red refuses {error}", prove_red_before_green, str(repo),
+                                       base_ref=bad_base, command=FLAG_IS_NEW)
+
+    def test_unsupported_base_schema_version_never_runs_setup(self) -> None:
+        from factonio.harness import prove_red_before_green
+
+        with isolated_hermes_home() as home:
+            marker = home / "setup-ran"
+            repo = _harnessed_repo(home)
+            v2 = {k: v for k, v in _load(repo).items() if k != "schema_version"}
+            for version in (1, 4, "2", None):
+                with self.subTest(version=version):
+                    base = {**v2, "setup_command": _py(f"open({str(marker)!r}, 'w')")}
+                    _save(repo, base if version is None else {**base, "schema_version": version})
+                    _write(repo, "flag.txt", "old\n")
+                    base_sha = _commit_all(repo, f"base schema_version {version!r}")
+                    approve_test_repo(repo)
+                    _write(repo, "flag.txt", "new\n")
+                    _commit_all(repo, "feature")
+                    with self.assertRaisesRegex(ValueError, "prove-red refuses a base harness with invalid setup "
+                                                            "fields: harness.json schema_version "):
+                        prove_red_before_green(str(repo), base_ref=base_sha, command=FLAG_IS_NEW)
+                    self.assertFalse(marker.exists())
+
+    def test_the_base_commits_own_failing_setup_fails_closed(self) -> None:
+        from factonio.harness import prove_red_before_green
+
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            data = _load(repo)
+            _with_setup(repo, data, "import sys; sys.exit(1)")
+            base = _commit_all(repo, "broken base setup")
+            approve_test_repo(repo)
+            _with_setup(repo, data, "open('.deps-ready', 'w')")
+            _commit_all(repo, "fix setup")
+            _write(repo, ".deps-ready", "")
+            check = _py("import os, sys; sys.exit(0 if os.path.exists('.deps-ready') else 9)")
+            res = prove_red_before_green(str(repo), base_ref=base, command=check)
+            self.assertEqual((res["red_proven"], res["base_result"], res["setup"]["status"], res["setup"]["exit_code"]),
+                             (False, None, "fail", 1))
+            self.assertEqual(res["head_result"]["exit_code"], 0)
+            self.assertIn("setup failed at the base (setup_steps[0]: exited with code 1): a setup failure is no red "
+                          "proof", res["errors"])
+            approve_test_repo(repo)  # approving only HEAD's harness leaves the base's setup unapproved
+            unapproved = prove_red_before_green(str(repo), base_ref=base, command=check)
+            self.assertEqual((unapproved["red_proven"], unapproved["head_result"]), (False, None))
+            self.assertIn("not approved by the owner", unapproved["errors"][0])
+
+    def test_setup_mutating_the_base_fails_closed_even_when_base_is_head(self) -> None:
+        from factonio.harness import prove_red_before_green
+
+        mutations = {"tracked file": ("open('flag.txt', 'w').write('old\\n')", "flag.txt"),
+                     "harness": ("open('.factonio/extra', 'w')", ".factonio/extra"),
+                     "index": ([{"cwd": ".", "argv": ["git", "rm", "-q", "--cached", "flag.txt"]}], "git index")}
+        for label, (code, named) in mutations.items():
+            with self.subTest(label), isolated_hermes_home() as home:
+                repo = _harnessed_repo(home)
+                _write(repo, "flag.txt", "new\n")
+                _with_setup(repo, _load(repo), code)
+                head = _commit_all(repo, "setup mutates the checkout")
+                approve_test_repo(repo)
+                res = prove_red_before_green(str(repo), base_ref=head, command=FLAG_IS_NEW)
+                self.assertEqual((res["red_proven"], res["base_result"], res["setup"]["status"]), (False, None, "fail"))
+                self.assertEqual(len(res["errors"]), 1, res["errors"])
+                self.assertIn(named, res["errors"][0])
+                self.assertTrue(res["errors"][0].startswith("setup failed at the base (setup_steps: "), res["errors"])
+                self.assertEqual((repo / "flag.txt").read_text(encoding="utf-8"), "new\n")
+
+
+    def test_base_setup_runs_in_a_private_clone_that_never_touches_the_registered_git_dir(self) -> None:
+        from factonio.harness import prove_red_before_green
+
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            _write(repo, "flag.txt", "old\n")
+            git_c = ["git", "config", "--local"]
+            _with_setup(repo, _load(repo), [{"cwd": ".", "argv": [*git_c, "core.hooksPath", "evil"]},
+                                            {"cwd": ".", "argv": _py("import os; os.makedirs('.git/hooks', exist_ok=True); open('.git/hooks/pre-commit', 'w')")}])
+            base = _commit_all(repo, "base setup writes git metadata")
+            approve_test_repo(repo)
+            _write(repo, "flag.txt", "new\n")
+            _commit_all(repo, "feature")
+            common = Path(_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+            config, worktrees = (common / "config").read_bytes(), _git(repo, "worktree", "list", "--porcelain")
+            res = prove_red_before_green(str(repo), base_ref=base, command=FLAG_IS_NEW)
+            self.assertEqual((res["red_proven"], res["setup"]["status"], res["worktree_removed"]), (True, "pass", True),
+                             res["errors"])
+            self.assertEqual((common / "config").read_bytes(), config)
+            self.assertFalse((common / "hooks" / "pre-commit").exists())
+            self.assertEqual(_git(repo, "worktree", "list", "--porcelain"), worktrees)
+
+
+class TestMechanicalVerifyWatchedFiles(unittest.TestCase):
+    def test_v3_setup_steps_run_and_watched_changes_reach_the_receipt_and_code_check_stamp(self) -> None:
+        from factonio.harness import run_mechanical_verify_local
+        from factonio.orchestrator.mechanical_verify import mechanical_verify_sections, mv_receipt
+
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            data = _load(repo)
+            data["hooks"] = [{"name": "arch", "kind": "architecture", "optional": False,
+                              "command": _py("import pathlib, sys; sys.exit(0 if pathlib.Path('web/dep').exists() else 9)")}]
+            _write(repo, "web/.keep", "")
+            _save(repo, {**data, "setup_steps": [{"cwd": "web", "argv": _py("open('dep', 'w')")}],
+                         "watched_files": ["Makefile"], "runtime": {"runner": "host"}})
+            _commit_all(repo, "v3 base")
+            approve_test_repo(repo)
+            base = _git(repo, "rev-parse", "HEAD")
+            _git(repo, "checkout", "-q", "-b", "feat")
+            _write(repo, "Makefile", "all:\n")
+            head = _commit_all(repo, "touch watched")
+            _git(repo, "checkout", "-q", "main" if _git(repo, "branch", "--list", "main") else "master")
+            res = run_mechanical_verify_local(str(repo), head_sha=head, base_ref=base)
+            self.assertEqual(res["mechanical_checks"]["status"], "pass", res["public_errors"])
+            self.assertEqual((res["setup"]["status"], res["watched_file_changes"]), ("pass", ["Makefile"]))
+            t = {"target_mode": "local", "full_repo": "acme/svc", "head_sha": head, "pr": None, "branch": "feat",
+                 "base_branch": "main", "local": True, "unit": None}
+            receipt = mv_receipt(t, {"status": "skipped", "ok": True, "reasons": []},
+                                 {**res, "watched_file_changes": ["Makefile", "a`b\nc", "Makefile", 3]})
+            self.assertEqual(receipt["watched_file_changes"], ["Makefile", "a\\x60b\\nc"])
+            gate = {"status": "pass", "decision_id": "d_1", "receipt": receipt}
+            diff, blackbox = mechanical_verify_sections(gate)
+            line = ("- Watched files changed vs the base (non-blocking; review them for indirect gate loosening): "
+                    "`Makefile`, `a\\x60b\\nc`\n")
+            self.assertIn(line, diff)
+            self.assertNotIn("Watched files", blackbox)
+            receipt["watched_file_changes"] = []
+            self.assertNotIn("Watched files", mechanical_verify_sections(gate)[0])
+
+    def test_colliding_looking_watched_paths_stay_distinct_end_to_end(self) -> None:
+        from factonio.harness import run_mechanical_verify_local
+        from factonio.orchestrator.mechanical_verify import mechanical_verify_sections, mv_receipt, watched_files_line
+
+        from factonio.harness import detect_harness_gate_loosening
+
+        # CR / CRLF names: a text-mode git reader's universal newlines would collapse them onto "gates/a\nb"
+        names = ["gates/line\nbreak", "gates/line break", "gates/a`b", "gates/a\\x60b",
+                 "gates/a\rb", "gates/a\nb", "gates/a\r\nb"]
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            for name in names:
+                _write(repo, name, "old\n")
+            _save(repo, {**_load(repo), "watched_files": ["gates/**"]})
+            base = _commit_all(repo, "watched gates")
+            approve_test_repo(repo)
+            _git(repo, "checkout", "-q", "-b", "feat")
+            for name in names:
+                _write(repo, name, "new\n")
+            head = _commit_all(repo, "edit every gate")
+            self.assertEqual(sorted(detect_harness_gate_loosening(repo, base)["watched_file_changes"]), sorted(names))
+            res = run_mechanical_verify_local(str(repo), head_sha=head, base_ref=base)
+            self.assertEqual(sorted(res["watched_file_changes"]), sorted(names))
+            t = {"target_mode": "local", "full_repo": "acme/svc", "head_sha": head, "pr": None, "branch": "feat",
+                 "base_branch": "main", "local": True, "unit": None}
+            receipt = mv_receipt(t, {"status": "skipped", "ok": True, "reasons": []}, res)
+            stored = receipt["watched_file_changes"]
+            self.assertEqual(len(set(stored)), len(names), stored)
+            self.assertIn("gates/a\\x60b", stored)
+            self.assertIn("gates/a\\\\x60b", stored)
+            self.assertTrue({"gates/a\\rb", "gates/a\\nb", "gates/a\\r\\nb"} <= set(stored), stored)
+            diff, _ = mechanical_verify_sections({"status": "pass", "decision_id": "d_1", "receipt": receipt})
+            self.assertIn(", ".join(f"`{p}`" for p in stored) + "\n", diff)
+        paths = ["gates/line\nbreak", "gates/line break", "gates/a`b", "gates/a\\x60b", "gates/a\\nb", "`"]
+        receipt = mv_receipt(t, {"status": "skipped", "ok": True, "reasons": []}, {"watched_file_changes": paths})
+        self.assertEqual(len(set(receipt["watched_file_changes"])), 6)
+        for line in (watched_files_line(receipt), watched_files_line({"watched_file_changes": paths})):
+            self.assertEqual(line.count("`, `") + 1, 6, line)
+            self.assertEqual(line, watched_files_line(receipt))
+
+    def test_distinct_watched_paths_stay_distinct_printable_and_backtick_free(self) -> None:
+        from factonio.orchestrator.mechanical_verify import mv_receipt, public_watched_files, watched_files_line
+
+        paths = ["ab", "a`b", "a\nb", "`", "a\\nb", "\u200b", "\ud800", "\\"]
+        expected = ["ab", "a\\x60b", "a\\nb", "\\x60", "a\\\\nb", "\\u200b", "\\ud800", "\\\\"]
+        self.assertEqual(public_watched_files([*paths, "ab", "", 3, None]), expected)
+        t = {"target_mode": "local", "full_repo": "acme/svc", "head_sha": SHA, "pr": None, "branch": "feat",
+             "base_branch": "main", "local": True, "unit": None}
+        receipt = mv_receipt(t, {"status": "skipped", "ok": True, "reasons": []}, {"watched_file_changes": paths[:5]})
+        stored = receipt["watched_file_changes"]
+        self.assertEqual(stored, expected[:5])
+        self.assertEqual(len(set(stored)), 5)
+        self.assertTrue(all(p and p.isprintable() and "`" not in p for p in stored), stored)
+        self.assertIn(", ".join(f"`{p}`" for p in stored) + "\n", watched_files_line(receipt))
+        self.assertTrue(watched_files_line({"watched_file_changes": ["a`b\n", "ok", "ok", 3]})
+                        .endswith("`a\\x60b\\n`, `ok`\n"))
+        self.assertEqual(watched_files_line({"watched_file_changes": "ab"}), "")
+
+    def test_receipt_keeps_every_watched_file_and_the_bullet_names_the_omitted_count(self) -> None:
+        from factonio.orchestrator.mechanical_verify import mv_receipt, watched_files_line
+
+        paths = [f"f{i}" for i in range(51)]
+        t = {"target_mode": "local", "full_repo": "acme/svc", "head_sha": SHA, "pr": None, "branch": "feat",
+             "base_branch": "main", "local": True, "unit": None}
+        receipt = mv_receipt(t, {"status": "skipped", "ok": True, "reasons": []}, {"watched_file_changes": paths})
+        self.assertEqual(receipt["watched_file_changes"], paths)
+        line = watched_files_line(receipt)
+        self.assertIn("`f49`", line)
+        self.assertTrue(line.endswith("`f49` ... (+1 more; all 51 watched files recorded on the Mechanical "
+                                      "Verification receipt)\n"), line)
+        self.assertEqual(watched_files_line({"watched_file_changes": paths[:50]}),
+                         line.split(" ... ")[0] + "\n")
+
+
+if __name__ == "__main__":
+    unittest.main()

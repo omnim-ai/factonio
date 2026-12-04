@@ -160,7 +160,34 @@ def mv_receipt(t: dict[str, Any], ci: dict[str, Any], fields: Mapping[str, Any],
     )
     receipt["unit"] = t["unit"]
     receipt["setup"] = normalize_setup_receipt(fields.get("setup"))
+    receipt["watched_file_changes"] = public_watched_files(fields.get("watched_file_changes"))
     return receipt
+
+
+MAX_INLINE_WATCHED_FILES = 50
+
+
+def public_watched_files(paths: Any) -> list[str]:
+    """Every distinct non-blocking ``watched_files`` change for the receipt, in order: barrier-scrubbed and losslessly
+    escaped by `escape_public_path` so a path never breaks the Code Check stamp's code spans or lines, yet two
+    distinct paths never collapse into one."""
+    items = paths if isinstance(paths, (list, tuple)) else []
+    raw = dict.fromkeys(p for p in items if isinstance(p, str) and p)
+    return [str(scrub_public(escape_public_path(p))) for p in raw]
+
+
+def escape_public_path(path: str) -> str:
+    r"""``path`` with a backslash doubled, a backtick as ``\x60`` and every unprintable character as its Python
+    ``repr`` escape (``\n``, ``\x00``, ``\u200b``, a lone surrogate): injective, printable and backtick-free."""
+    return "".join(ch if ch.isprintable() and ch not in "`\\" else "\\x60" if ch == "`" else repr(ch)[1:-1]
+                   for ch in path)
+
+
+def _display_paths(paths: list[str]) -> list[str]:
+    """``paths`` verbatim when every one is display-safe (a `public_watched_files` receipt, escaped exactly once),
+    else ALL escaped by `escape_public_path` (a raw list): per list, never per path, so a raw literal ``\\x60``
+    and an escaped backtick can never render alike."""
+    return paths if all(p.isprintable() and "`" not in p for p in paths) else [escape_public_path(p) for p in paths]
 
 
 def mv_base_ref(t: dict[str, Any]) -> str:
@@ -193,7 +220,9 @@ def mv_reuse(t: dict[str, Any], ci: Optional[dict[str, Any]]) -> Optional[tuple[
     local_only.update(status="pass", ok=True)
     if not validate_mechanical_verify_receipt(local_only, **kw)[0]:
         return None
-    return "", mv_receipt(t, ci, receipt), True
+    stored = receipt.get("watched_file_changes")  # already escaped once: never re-escaped
+    watched = [p for p in stored if isinstance(p, str)] if isinstance(stored, list) else []
+    return "", {**mv_receipt(t, ci, receipt), "watched_file_changes": watched}, True
 
 
 def canonical_receipt(receipt: Any) -> dict[str, Any]:
@@ -423,24 +452,41 @@ def mv_proven_line(receipt: Mapping[str, Any]) -> str:
             f"pre-gate `{ci}`\n")
 
 
+def watched_files_line(receipt: Mapping[str, Any]) -> str:
+    """The Code Check review bullet for non-blocking ``watched_file_changes`` (``""`` when none): at most
+    `MAX_INLINE_WATCHED_FILES` inline, then an explicit count of the omitted ones (all stay on the receipt)."""
+    stored = receipt.get("watched_file_changes")
+    items = dict.fromkeys(p for p in (stored if isinstance(stored, (list, tuple)) else []) if isinstance(p, str) and p)
+    changed = [str(scrub_public(p)) for p in _display_paths(list(items))]
+    if not changed:
+        return ""
+    more = len(changed) - MAX_INLINE_WATCHED_FILES
+    suffix = (f" ... (+{more} more; all {len(changed)} watched files recorded on the Mechanical Verification receipt)"
+              if more > 0 else "")
+    return ("- Watched files changed vs the base (non-blocking; review them for indirect gate loosening): "
+            + ", ".join(f"`{p}`" for p in changed[:MAX_INLINE_WATCHED_FILES]) + suffix + "\n")
+
+
 def mechanical_verify_sections(gate: Optional[Mapping[str, Any]]) -> tuple[str, str]:
     """``(diff_stamp, blackbox_stamp)`` for a passing pinned Mechanical Verification receipt; the Diff stamp never names the harness
-    directory or hidden scenarios. ``("", "")`` when Mechanical Verification did not pass with a recorded receipt."""
+    directory or hidden scenarios, and lists any non-blocking ``watched_file_changes`` for review. ``("", "")`` when
+    Mechanical Verification did not pass with a recorded receipt."""
     if not gate or gate.get("status") != "pass" or not gate.get("decision_id") or not gate.get("receipt"):
         return "", ""
     receipt, did = gate["receipt"], stamp_token(gate["decision_id"], "unknown")
     title = "\n## Mechanical Verification Receipt\n"
     pin = f"- Receipt: `{did}` (`mechanical_verify`, status `pass`) pinned to head `{receipt['head_sha']}`\n"
     record = f"Record `mechanical_verify_receipt: {did}` in your metadata.\n"
+    watched = watched_files_line(receipt)
     if receipt.get("harness_present") is not True:
-        diff = title + pin + "- No verification harness: Mechanical Verification proved no tests, lint or type checks here; run the full Code Check.\n"
+        diff = title + pin + "- No verification harness: Mechanical Verification proved no tests, lint or type checks here; run the full Code Check.\n" + watched
         bb_rule = "- Nothing deterministic was proven locally; run Mechanical Checks and Exploratory Checks as usual. "
         return diff, title + pin + bb_rule + record
     proven = mv_proven_line(receipt)
     diff = (title + "### Mechanical Verification (Passed — Do Not Re-Run)\n" + pin + proven
             + "- Do NOT re-run unit tests, `ruff`, `mypy`, hooks, formal specs or other deterministic checks already "
               "proven on this head. Run a targeted command ONLY to reproduce a specific new bug or counterexample you "
-              "found in the diff.\n")
+              "found in the diff.\n" + watched)
     bb = (title + "### Mechanical Verification (Passed — Exploratory Checks Only)\n" + pin + proven
           + "- Do NOT re-run Doctor, `.factonio/` hooks, unit tests, lint, type checks, formal specs or read-only probes already "
             "proven on this head. Execute ONLY Exploratory Checks: prose Holdouts, interactive, exploratory and UI scenarios. "

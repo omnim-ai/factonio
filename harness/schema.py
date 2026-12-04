@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import functools
 import json
 import math
@@ -9,7 +10,7 @@ import os
 import re
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, TypeGuard
 
-from ..validators import validate_full_sha, validate_unit_slug
+from ..validators import validate_cache_env, validate_full_sha, validate_regenerable_dirs, validate_unit_slug
 from ..vocabulary import (
     DEPRECATED_HOOK_KINDS,
     HOLDOUT_REDACTED,
@@ -23,7 +24,16 @@ from ..vocabulary import (
 HARNESS_DIR_NAME = ".factonio"
 VERIFY_MD_NAME = "verify.md"
 HARNESS_JSON_NAME = "harness.json"
-HARNESS_SCHEMA_VERSION = 2
+HARNESS_SCHEMA_VERSION = 3
+SUPPORTED_HARNESS_SCHEMA_VERSIONS: tuple[int, ...] = (2, 3)
+SUPPORTED_RUNTIME_RUNNERS: tuple[str, ...] = ("host",)
+# Top-level keys only schema v3 may declare; a v3 manifest may declare nothing outside `V3_MANIFEST_KEYS`.
+V3_ONLY_MANIFEST_KEYS = frozenset({"runtime", "setup_steps", "watched_files", "cache_env", "regenerable_dirs"})
+V3_MANIFEST_KEYS = frozenset({
+    "schema_version", "repo", "generated_at", "base_commit", "stack", "phases", "feature_map", "hooks",
+    "sensitivity_probes", "discovered_surfaces", "setup_timeout", "pure_core_globs", *V3_ONLY_MANIFEST_KEYS,
+})
+MIGRATE_HINT = "run `hermes factonio harness migrate <repo>`"
 # Live schema v1 manifests and `invariant` hooks fail closed (decision d_878d99b03add); only committed base
 # manifests read by gate-loosening comparison may still be v1.
 SCHEMA_MIGRATION_HINT = (
@@ -607,20 +617,22 @@ MAX_SETUP_TIMEOUT = 1800
 SETUP_STATUSES: tuple[str, ...] = ("skipped", "pass", "fail")
 
 
-def validate_setup_command(value: Any) -> list[str]:
-    """The opt-in Mechanical Verification ``setup_command`` argv, kept verbatim (never stripped or lowercased); run with
-    ``shell=False``, so it is never parsed as shell grammar."""
+def _validate_argv(value: Any, label: str) -> list[str]:
+    """A non-empty argv kept verbatim (never stripped or lowercased): run with ``shell=False``, so it is never
+    parsed as shell grammar."""
     if not isinstance(value, list) or not value:
-        raise ValueError(f"setup_command must be a non-empty list of strings (an argv); got {value!r}")
+        raise ValueError(f"{label} must be a non-empty list of strings (an argv); got {value!r}")
     for idx, item in enumerate(value):
         if not isinstance(item, str) or not item.strip() or "\x00" in item:
-            raise ValueError(f"setup_command[{idx}] must be a non-blank string without NUL bytes; got {item!r}")
-        try:
-            item.encode("utf-8")
-        except UnicodeEncodeError:
-            raise ValueError(f"setup_command[{idx}] must be valid UTF-8 text (no lone surrogates); got {item!r}") \
-                from None
+            raise ValueError(f"{label}[{idx}] must be a non-blank string without NUL bytes; got {item!r}")
+        if not is_utf8_text(item):
+            raise ValueError(f"{label}[{idx}] must be valid UTF-8 text (no lone surrogates); got {item!r}")
     return list(value)
+
+
+def validate_setup_command(value: Any) -> list[str]:
+    """The schema-v2 opt-in Mechanical Verification ``setup_command`` argv (`_validate_argv`)."""
+    return _validate_argv(value, "setup_command")
 
 
 def validate_setup_timeout(value: Any) -> int | float:
@@ -640,6 +652,138 @@ def setup_command_errors(manifest: dict[str, Any]) -> list[str]:
             except ValueError as exc:
                 errors.append(f"harness.json {exc}")
     return errors
+
+
+MAX_SETUP_STEPS = 32
+MAX_WATCHED_FILES = 256
+SETUP_STEP_KEYS = frozenset({"cwd", "argv"})
+# `.git` and the harness itself are guarded by gate loosening; never a setup cwd or a watched_files pattern.
+_PROTECTED_TOP_DIRS = frozenset({".git", HARNESS_DIR_NAME})
+
+
+def validate_setup_cwd(value: Any, label: str) -> str:
+    """``"."`` (the Repository root) or a normalized repo-relative directory outside ``.git`` / ``.factonio``."""
+    if value == ".":
+        return value
+    try:
+        cwd = validate_repo_file_path(value, label)
+    except ValueError:
+        cwd = None
+    if cwd is None or cwd.split("/")[0] in _PROTECTED_TOP_DIRS:
+        raise ValueError(f"{label} must be '.' or a normalized repo-relative directory outside .git and "
+                         f"{HARNESS_DIR_NAME} (no '..', globs, backslashes or a leading/trailing '/'); got {value!r}")
+    return cwd
+
+
+def validate_setup_steps(value: Any) -> list[dict[str, Any]]:
+    """The schema-v3 ``setup_steps``: 1..`MAX_SETUP_STEPS` objects of exactly ``{cwd, argv}`` (an argv list, never a
+    shell string), returned in order with fresh copies."""
+    if not isinstance(value, list) or not value or len(value) > MAX_SETUP_STEPS:
+        raise ValueError(f"setup_steps must be a non-empty list of at most {MAX_SETUP_STEPS} {{cwd, argv}} objects; "
+                         f"got {value!r}")
+    steps: list[dict[str, Any]] = []
+    for idx, step in enumerate(value):
+        label = f"setup_steps[{idx}]"
+        if not isinstance(step, dict) or set(step) != SETUP_STEP_KEYS:
+            raise ValueError(f"{label} must be an object with exactly `cwd` and `argv` (an argv list, never a shell "
+                             f"string); got {step!r}")
+        steps.append({"cwd": validate_setup_cwd(step["cwd"], f"{label}.cwd"),
+                      "argv": _validate_argv(step["argv"], f"{label}.argv")})
+    return steps
+
+
+def validate_runtime(value: Any) -> dict[str, str]:
+    """``{"runner": "host"}``: any other runner, extra key or non-object (``null`` included) fails closed."""
+    if not isinstance(value, dict) or set(value) != {"runner"} or value["runner"] not in SUPPORTED_RUNTIME_RUNNERS:
+        raise ValueError(f"runtime must be {{\"runner\": {' | '.join(map(repr, SUPPORTED_RUNTIME_RUNNERS))}}} with no "
+                         f"other keys; got {value!r}")
+    return {"runner": value["runner"]}
+
+
+def validate_watched_files(value: Any) -> list[str]:
+    """1..`MAX_WATCHED_FILES` normalized repo-relative path / glob patterns outside ``.git`` and ``.factonio``."""
+    globs = repo_glob_list(value, "watched_files")
+    if len(globs) > MAX_WATCHED_FILES:
+        raise ValueError(f"watched_files must declare at most {MAX_WATCHED_FILES} patterns")
+    protected = [g for g in globs if g.split("/")[0] in _PROTECTED_TOP_DIRS]
+    if protected:
+        raise ValueError(f"watched_files must not name .git or {HARNESS_DIR_NAME} (gate loosening already guards "
+                         f"them); got {protected!r}")
+    return globs
+
+
+V3_FIELD_VALIDATORS: dict[str, Callable[[Any], Any]] = {
+    "runtime": validate_runtime, "setup_steps": validate_setup_steps, "watched_files": validate_watched_files,
+    "cache_env": validate_cache_env, "regenerable_dirs": validate_regenerable_dirs,
+}
+
+
+def _v3_key_errors(manifest: Mapping[str, Any]) -> list[str]:
+    errors: list[str] = []
+    if "setup_command" in manifest:
+        errors.append("harness.json `setup_command` is not allowed in schema_version 3; declare `setup_steps`")
+    unknown = sorted(str(k) for k in manifest if k not in V3_MANIFEST_KEYS and k != "setup_command")
+    if unknown:
+        errors.append(f"harness.json has unknown top-level key(s) {unknown!r} for schema_version 3")
+    for key in sorted(V3_ONLY_MANIFEST_KEYS.intersection(manifest)):
+        try:
+            V3_FIELD_VALIDATORS[key](manifest[key])
+        except ValueError as exc:
+            errors.append(f"harness.json {exc}")
+    return errors
+
+
+def version_key_errors(manifest: Mapping[str, Any]) -> list[str]:
+    """Schema-version-dependent key errors: a v2 manifest may declare no `V3_ONLY_MANIFEST_KEYS`; a v3 manifest no
+    ``setup_command`` nor any key outside `V3_MANIFEST_KEYS`, and its v3 fields must validate (an explicit ``null``
+    fails). ``[]`` for an unsupported ``schema_version`` (`schema_version_errors` reports it)."""
+    version = manifest.get("schema_version")
+    if type(version) is not int or version not in SUPPORTED_HARNESS_SCHEMA_VERSIONS:
+        return []
+    if version == 3:
+        return _v3_key_errors(manifest)
+    return [f"harness.json `{key}` requires schema_version 3 ({MIGRATE_HINT})"
+            for key in sorted(V3_ONLY_MANIFEST_KEYS.intersection(manifest))]
+
+
+def normalize_setup_steps(manifest: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """The canonical ``[{cwd, argv}]`` setup of a manifest: its v3 ``setup_steps``, or a v2 ``setup_command`` as one
+    root step (``[]`` when neither is declared); ``ValueError`` when the declared value is invalid."""
+    if "setup_steps" in manifest:
+        return validate_setup_steps(manifest["setup_steps"])
+    if "setup_command" in manifest:
+        return [{"cwd": ".", "argv": validate_setup_command(manifest["setup_command"])}]
+    return []
+
+
+def migrate_manifest_v2_to_v3(manifest: Mapping[str, Any]) -> dict[str, Any]:
+    """A valid schema-v2 manifest as schema v3 (a deep copy, key order kept): ``setup_command`` becomes one root
+    ``setup_steps`` entry, the implicit host runner becomes an explicit ``runtime: {"runner": "host"}``, and every
+    hook, baseline, formal spec and sensitivity probe is kept verbatim. A valid v3
+    manifest is returned unchanged (a copy); an invalid manifest, or a v2 key that v3 does not allow, raises
+    ``ValueError`` (nothing is ever dropped silently)."""
+    errors = validate_manifest(dict(manifest))
+    if errors:
+        raise ValueError("cannot migrate an invalid harness.json: " + "; ".join(errors))
+    unknown = sorted(str(k) for k in manifest if k not in V3_MANIFEST_KEYS and k != "setup_command")
+    if unknown:
+        raise ValueError(f"cannot migrate harness.json: schema_version 3 does not allow top-level key(s) {unknown!r}")
+    out: dict[str, Any] = {}
+    for key, value in manifest.items():
+        if key == "setup_command":
+            out["setup_steps"] = [{"cwd": ".", "argv": copy.deepcopy(value)}]
+        else:
+            out[key] = copy.deepcopy(value)
+    if out["schema_version"] == 2:
+        out["schema_version"] = 3
+        out["runtime"] = {"runner": "host"}
+    return out
+
+
+def watched_file_matches(patterns: Iterable[Any], paths: Iterable[str]) -> list[str]:
+    """The sorted unique ``paths`` matching any stripped string glob of ``patterns`` (`glob_matches`)."""
+    globs = list(dict.fromkeys(p.strip() for p in patterns if isinstance(p, str) and p.strip()))
+    return sorted({p for p in paths if any_match(globs, p)}) if globs else []
 
 
 def normalize_setup_receipt(raw: Any) -> dict[str, Any]:
@@ -805,12 +949,15 @@ def schema_deprecation_error(manifest: Any, hooks: Any = None) -> Optional[str]:
     return None
 
 
+_SUPPORTED_VERSIONS_TEXT = " or ".join(str(v) for v in SUPPORTED_HARNESS_SCHEMA_VERSIONS)
+
+
 def schema_version_errors(version: Any) -> list[str]:
     if type(version) is int and version == 1:
-        return [f"harness.json schema_version 1 is deprecated (schema_version must be {HARNESS_SCHEMA_VERSION}): "
+        return [f"harness.json schema_version 1 is deprecated (schema_version must be {_SUPPORTED_VERSIONS_TEXT}): "
                 f"{SCHEMA_MIGRATION_HINT}"]
-    if type(version) is not int or version != HARNESS_SCHEMA_VERSION:
-        return [f"harness.json schema_version must be {HARNESS_SCHEMA_VERSION}; got {version!r}"]
+    if type(version) is not int or version not in SUPPORTED_HARNESS_SCHEMA_VERSIONS:
+        return [f"harness.json schema_version must be {_SUPPORTED_VERSIONS_TEXT}; got {version!r}"]
     return []
 
 
@@ -842,8 +989,9 @@ def surfaces_errors(surfaces: Any) -> list[str]:
 
 def manifest_metadata_errors(manifest: dict[str, Any]) -> list[str]:
     """Schema errors of the optional manifest fields: surfaces, base_commit, stack, hooks, sensitivity_probes,
-    setup_command / setup_timeout."""
-    errors = surfaces_errors(manifest.get("discovered_surfaces")) + setup_command_errors(manifest)
+    setup_command / setup_timeout and the schema-version-dependent keys (`version_key_errors`)."""
+    errors = (surfaces_errors(manifest.get("discovered_surfaces")) + setup_command_errors(manifest)
+              + version_key_errors(manifest))
     base_commit = manifest.get("base_commit")
     if base_commit is not None:
         try:
@@ -929,7 +1077,7 @@ ENV_EXIT_CODES = frozenset({126, 127})
 GATE_LIST_KEYS: tuple[str, ...] = (
     "removed_required_hooks", "downgraded_hooks", "removed_doctor_commands", "loosened_visual_hooks",
     "loosened_formal_hooks", "loosened_code_health_hooks", "loosened_mutation_hooks", "removed_sensitivity_probes",
-    "loosened_hook_commands", "changed_setup_command", "loosened_sensitivity_probes",
+    "loosened_hook_commands", "changed_setup_command", "loosened_sensitivity_probes", "loosened_watched_files",
 )
 
 
@@ -937,7 +1085,17 @@ def unchecked_gate(base_ref: Optional[str]) -> dict[str, Any]:
     return {
         "checked": False, "loosened": False, "base_ref": base_ref, "base_commit": None, "baseline_source": None,
         **{key: [] for key in GATE_LIST_KEYS}, "visual_baseline_changes": [], "findings": [],
+        "watched_file_changes": [],
     }
+
+
+def watched_file_warnings(gate: dict[str, Any], warnings: list[str]) -> list[str]:
+    """``gate``'s non-blocking ``watched_file_changes``, also appended to ``warnings``."""
+    changed = list(gate.get("watched_file_changes") or [])
+    if changed:
+        warnings.append(f"watched_files changed vs the base (review for indirect gate loosening; non-blocking): "
+                        f"{', '.join(changed[:20])}" + (f" (+{len(changed) - 20} more)" if len(changed) > 20 else ""))
+    return changed
 
 
 # --- Unit-scoped scenario directories (`<scenario_dir>/<unit-slug>/`) ----------------------------------------------
@@ -1023,11 +1181,12 @@ def sanitize_public_excerpt(text: str, *, worktree_paths: Sequence[str] = (), hi
 
 def format_setup_failure_error(*, exit_code: Optional[int], timed_out: bool, timeout: int | float,
                                first_output_line: str = "", worktree_paths: Sequence[str] = (),
-                               hidden: Sequence[str] = (), limit: int = PUBLIC_EXCERPT_CHARS) -> str:
-    """The public error of a ``setup_command`` that exited nonzero or timed out; only the first-output-line excerpt
-    is ever redacted, so the exit-code / timeout diagnostic always survives."""
+                               hidden: Sequence[str] = (), limit: int = PUBLIC_EXCERPT_CHARS,
+                               label: str = "setup_command") -> str:
+    """The public error of a setup ``label`` (``setup_command`` or ``setup_steps[N]``) that exited nonzero or timed
+    out; only the first-output-line excerpt is ever redacted, so the exit-code / timeout diagnostic always survives."""
     why = f"timed out after {timeout:g}s" if timed_out else f"exited with code {exit_code}"
-    text = f"setup_command {why}; Mechanical Verification failed fast before Doctor, hooks and read-only probes"
+    text = f"{label} {why}; Mechanical Verification failed fast before Doctor, hooks and read-only probes"
     if not str(first_output_line).strip():
         return text
     excerpt = sanitize_public_excerpt(str(first_output_line).strip(), worktree_paths=worktree_paths, hidden=hidden,

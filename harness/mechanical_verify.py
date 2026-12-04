@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
 from ..validators import validate_full_sha
+from ..vocabulary import HOLDOUT_REDACTED, contains_holdout_reference
 from .approval import HarnessApprovalError, require_harness_approved, resolve_approval_key
 from .read_only_probes import read_only_commands
 from .mechanical_checks import (
@@ -27,11 +28,15 @@ from .loosening import existed_at
 from .runtime import (
     ProgressCallback,
     discover_harness,
+    effective_stack_metadata,
+    execution_approval_kwargs,
     facade,
     git_common_dir,
     path_is_file,
     resolve_commit,
     resolve_repo,
+    run_setup_steps,
+    strict_git_probe,
 )
 from .schema import (
     DEFAULT_HOOK_TIMEOUT,
@@ -41,21 +46,19 @@ from .schema import (
     VERIFY_MD_NAME,
     format_setup_failure_error,
     normalize_setup_receipt,
+    normalize_setup_steps,
     optional_unit_slug,
     safe_ref,
     sanitize_mutation_paths,
     scrub_worktree_paths,
     str_feature_map,
     validate_manifest,
-    validate_setup_command,
     validate_setup_timeout,
     validate_timeout,
 )
 
 _SKIPPED_MECHANICAL_CHECKS: dict[str, Any] = {"status": "skipped", "ran": False, "ok": True}
 _HARNESS_FLAG_KEYS = ("harness_valid", "doctor_ok", "hooks_ok", "read_only_probes_ok", "formal_specs_in_sync")
-_STRICT_STAT_CONFIG = ("-c", "core.checkStat=default", "-c", "core.trustctime=true", "-c", "core.fsmonitor=false",
-                       *(("-c", "core.filemode=true") if os.name == "posix" else ()))
 _INDEX_LISTING = ["ls-files", "-v", "-z"]
 _SETUP_PROBES: tuple[tuple[str, ...], ...] = (
     ("diff", "--name-only", "-z", "HEAD", "--"),
@@ -151,6 +154,7 @@ def _base_result(*, harness_present: bool, scenarios: Optional[list[dict[str, An
         "pure_core_globs": [],
         "public_errors": [],
         "setup": normalize_setup_receipt(None),
+        "watched_file_changes": [],
         "git_advisories": _unchecked_advisories(),
     }
 
@@ -369,7 +373,7 @@ def _checkout_complete(wt: Path, base_sha: str) -> bool:
     return True
 
 
-def _create_checkout(root: Path, common_dir: Path, sha: str, base: tuple[str, str, str]
+def create_private_checkout(root: Path, common_dir: Path, sha: str, base: tuple[str, str, str]
                      ) -> tuple[Path, Path, str, bool]:
     """``(tmp_dir, checkout, effective_base_ref, ok)``: a private throwaway repository (`git init`, never `clone`, so
     no ``upload-pack`` and no auto-mapped refs) borrowing the registered checkout's objects read-only via
@@ -388,7 +392,7 @@ def _create_checkout(root: Path, common_dir: Path, sha: str, base: tuple[str, st
     return tmp, wt, effective, bool(effective)
 
 
-def _remove_checkout(tmp: Path) -> bool:
+def remove_private_checkout(tmp: Path) -> bool:
     """Remove the throwaway clone's temp dir after restoring owner ``rwx`` on every real directory (never following a
     symlink); no git command touches the registered checkout. True only when nothing is left."""
     return remove_temp_dir(tmp)
@@ -444,7 +448,8 @@ def _harness_result(work: Path, base_ref: str, hidden: tuple[str, ...],
     approved under the registered checkout's ``approval_key`` (never the throwaway clone's path)."""
     checker = facade().check_harness
     chk = checker(str(work), run_doctor=True, run_hooks=True, run_read_only_probes=True, base_ref=base_ref,
-                  progress_cb=progress_cb, **supported_kwargs(checker, parallel_hooks=True, approval_key=approval_key))
+                  progress_cb=progress_cb, **supported_kwargs(checker, parallel_hooks=True, approval_key=approval_key,
+                                                              run_setup=False))
     flags = harness_flags(chk)
     required, results = hook_evidence(chk, timings=True)
     removed = _removed_harness_files(work, base_ref)
@@ -453,6 +458,7 @@ def _harness_result(work: Path, base_ref: str, hidden: tuple[str, ...],
         "flags": flags,
         "formal_spec": _formal_spec(chk, flags["formal_specs_in_sync"], hidden),
         "gate_loosening": _gate(chk.get("gate_loosening") or {}, removed, hidden),
+        "watched_file_changes": _watched(chk.get("watched_file_changes"), hidden),
         "required_hooks": required,
         "hook_results": results,
         "optional_hook_results": optional_hook_evidence(chk),
@@ -460,25 +466,38 @@ def _harness_result(work: Path, base_ref: str, hidden: tuple[str, ...],
     }
 
 
+def _watched(paths: Any, hidden: tuple[str, ...]) -> list[str]:
+    """Non-blocking ``watched_file_changes`` as raw Git paths (never folded, so two distinct paths never merge; the
+    receipt escapes them losslessly), each redacted whole when it names a hidden scenario or a holdout."""
+    return [HOLDOUT_REDACTED if any(h and h in str(p) for h in hidden) or contains_holdout_reference(p) else str(p)
+            for p in paths or []]
+
+
 def _absent_harness_result(work: Path, base_ref: str, hidden: tuple[str, ...]) -> dict[str, Any]:
     """No `.factonio/` file at HEAD: gate loosening vs ``base_ref`` still runs, so a harness removed since the base
     fails closed while a never-harnessed repository stays clean."""
-    gate = _gate(facade().detect_harness_gate_loosening(work, base_ref), _removed_harness_files(work, base_ref),
-                 hidden)
+    loosening = facade().detect_harness_gate_loosening(work, base_ref)
+    gate = _gate(loosening, _removed_harness_files(work, base_ref), hidden)
     gate["checked"] = True
-    return {"gate_loosening": gate, "public_errors": list(gate["findings"]) if gate["loosened"] else []}
+    return {"gate_loosening": gate, "public_errors": list(gate["findings"]) if gate["loosened"] else [],
+            "watched_file_changes": _watched(loosening.get("watched_file_changes"), hidden)}
 
 
-def _setup_plan(info: dict[str, Any]) -> Optional[tuple[list[str], int | float]]:
-    """``(argv, timeout)`` of the opt-in ``setup_command`` of a valid schema-v2 manifest, else ``None`` (zero-install;
-    an invalid manifest is left to fail `check_harness`)."""
+def _setup_plan(info: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """``{steps, timeout, cache_env, legacy}`` of the setup of a valid manifest (a v2 ``setup_command`` as one
+    ``legacy`` root step, or the v3 ``setup_steps`` under their effective ``cache_env``), else ``None``
+    (zero-install; an invalid manifest is left to fail `check_harness`)."""
     manifest = info.get("manifest")
     if (not info.get("present") or info.get("manifest_error") or not isinstance(manifest, dict)
-            or "setup_command" not in manifest or validate_manifest(manifest)):
+            or validate_manifest(manifest)):
+        return None
+    steps = normalize_setup_steps(manifest)
+    if not steps:
         return None
     timeout = validate_setup_timeout(manifest["setup_timeout"]) if "setup_timeout" in manifest \
         else DEFAULT_SETUP_TIMEOUT
-    return validate_setup_command(manifest["setup_command"]), timeout
+    return {"steps": steps, "timeout": timeout, "cache_env": effective_stack_metadata(manifest)["cache_env"],
+            "legacy": "setup_steps" not in manifest}
 
 
 def _first_output_line(res: dict[str, Any]) -> str:
@@ -490,20 +509,18 @@ def _first_output_line(res: dict[str, Any]) -> str:
     return ""
 
 
-def _git_probe(work: Path, args: list[str]) -> Optional[str]:
-    """Read-only git stdout in ``work`` with stat checks pinned strict (setup may rewrite the shared git config to
-    hide content changes behind a lax stat), or ``None`` when git fails."""
-    proc = facade()._git_ro(work, [*_STRICT_STAT_CONFIG, *args], timeout=120)
-    return proc.stdout if proc.returncode == 0 else None
-
-
 def _z_paths(out: str, *, status: bool) -> list[str]:
     entries = [e for e in out.split("\0") if e]
     return [e[3:] if status and len(e) > 3 and e[2] == " " else e for e in entries]
 
 
-def _setup_mutation(work: Path, sha: str, index_before: Optional[str], public: tuple[PathSpellings, PathSpellings]
-                    ) -> Optional[str]:
+def setup_index_listing(work: Path) -> Optional[str]:
+    """``work``'s strict index listing (``None`` on a git failure), taken before setup for `setup_mutation_error`."""
+    return strict_git_probe(work, _INDEX_LISTING)
+
+
+def setup_mutation_error(work: Path, sha: str, index_before: Optional[str],
+                         public: tuple[PathSpellings, PathSpellings]) -> Optional[str]:
     """Why ``setup_command`` broke the checked-out commit, or ``None`` when it changed no tracked file, no index
     entry or flag, no ``HEAD`` and nothing under ``.factonio/`` (any git failure fails closed, and so does a checkout
     or ``.factonio/`` it made unreadable). ``public`` is ``(worktree_paths, hidden)`` for per-path sanitizing.
@@ -513,14 +530,14 @@ def _setup_mutation(work: Path, sha: str, index_before: Optional[str], public: t
     close that if setup is ever treated as hostile rather than as a careless installer."""
     if discover_harness(work).get("unreadable"):
         return f"setup_command made the worktree or {HARNESS_DIR_NAME}/ harness files unreadable"
-    head = _git_probe(work, ["rev-parse", "--verify", "-q", "HEAD^{commit}"])
+    head = strict_git_probe(work, ["rev-parse", "--verify", "-q", "HEAD^{commit}"])
     if head is None or head.strip() != sha:
         return f"setup_command moved HEAD away from {sha[:12]}"
-    if index_before is None or _git_probe(work, _INDEX_LISTING) != index_before:
+    if index_before is None or strict_git_probe(work, _INDEX_LISTING) != index_before:
         return "setup_command changed the git index (staged, removed or flagged tracked files)"
     changed: list[str] = []
     for args in _SETUP_PROBES:
-        out = _git_probe(work, list(args))
+        out = strict_git_probe(work, list(args))
         if out is None:
             return f"could not verify that setup_command left tracked files and {HARNESS_DIR_NAME}/ unchanged"
         changed += _z_paths(out, status=args[0] == "status")
@@ -531,13 +548,14 @@ def _setup_mutation(work: Path, sha: str, index_before: Optional[str], public: t
             f"files such as dependencies): {paths}")
 
 
-def _approval_failure(work: Path, info: dict[str, Any], plan: Optional[tuple[list[str], int | float]],
+def _approval_failure(work: Path, info: dict[str, Any], plan: Optional[dict[str, Any]],
                       approval_key: Optional[str]) -> Optional[str]:
-    """Why the owner has not approved what Mechanical Verification would run in ``work`` (``setup_command``, Doctor, every hook and
-    read-only probe command) under the registered checkout's ``approval_key``, or ``None`` when approved."""
+    """Why the owner has not approved what Mechanical Verification would run in ``work`` (setup and its schema-v3
+    ``cache_env`` / ``runtime``, Doctor, every hook and read-only probe command) under the registered checkout's
+    ``approval_key``, or ``None`` when approved."""
     try:
         verdict = require_harness_approved(
-            work, approval_key=approval_key, setup_command=plan[0] if plan else None,
+            work, approval_key=approval_key, **execution_approval_kwargs(info["manifest"], plan["steps"] if plan else []),
             doctor_commands=info["phases"].get("doctor") or [], hooks=info["hooks"],
             read_only_probe_commands=read_only_commands(str_feature_map(info["manifest"])))
     except HarnessApprovalError as exc:
@@ -545,20 +563,22 @@ def _approval_failure(work: Path, info: dict[str, Any], plan: Optional[tuple[lis
     return None if verdict["approved"] else str(verdict["error"])
 
 
-def _run_setup(work: Path, sha: str, plan: tuple[list[str], int | float], public: tuple[PathSpellings, PathSpellings]
+def _run_setup(work: Path, sha: str, plan: dict[str, Any], public: tuple[PathSpellings, PathSpellings]
                ) -> tuple[dict[str, Any], Optional[str]]:
-    """``(setup receipt, public error or None)``: runs ``setup_command`` once in ``work`` with ``shell=False`` (its
+    """``(setup receipt, public error or None)``: runs the setup steps once in ``work`` with ``shell=False`` (their
     writes to the clone's private git state vanish with the clone), then fails closed unless the checked-out commit
     (tracked files, index, ``HEAD``, ``.factonio/``) is untouched. ``public`` is ``(worktree_paths, hidden)``."""
-    argv, timeout = plan
-    index_before = _git_probe(work, _INDEX_LISTING)
-    res = facade()._run_command(argv, work, timeout)
-    setup = normalize_setup_receipt({**res, "ran": True, "status": "pass" if res.get("ok") is True else "fail"})
+    index_before = setup_index_listing(work)
+    res = run_setup_steps(work, plan["steps"], plan["timeout"], cache_env=plan["cache_env"], legacy=plan["legacy"])
+    setup = normalize_setup_receipt(res)
+    if not setup["ok"] and res["error"]:
+        return setup, public_error(f"{res['error']}; {_FAILED_CLOSED}", public[1])
     if not setup["ok"]:
         return setup, format_setup_failure_error(
-            exit_code=setup["exit_code"], timed_out=setup["timed_out"], timeout=timeout,
-            first_output_line=_first_output_line(res), worktree_paths=public[0], hidden=public[1])
-    mutation = _setup_mutation(work, sha, index_before, public)
+            exit_code=setup["exit_code"], timed_out=setup["timed_out"], timeout=plan["timeout"],
+            first_output_line=_first_output_line(res), worktree_paths=public[0], hidden=public[1],
+            label=res["label"])
+    mutation = setup_mutation_error(work, sha, index_before, public)
     if mutation is None:
         return setup, None
     return normalize_setup_receipt({**setup, "status": "fail"}), f"{mutation}; {_FAILED_CLOSED}"
@@ -725,16 +745,16 @@ def run_mechanical_verify_local(
     if common_dir is None:
         return _pin_failure(root, scenarios, "could not resolve the git directory of the registered checkout")
     started = time.monotonic()
-    tmp, wt, pinned, ok = _create_checkout(root, common_dir, sha, (ref, base_sha, _symbolic_full_name(root, ref)))
+    tmp, wt, pinned, ok = create_private_checkout(root, common_dir, sha, (ref, base_sha, _symbolic_full_name(root, ref)))
     if not ok:
         why = f"could not check out {sha[:12]} in a private throwaway clone"
-        return _pin_failure(root, scenarios, why if _remove_checkout(tmp) else f"{why}; partial cleanup failed")
+        return _pin_failure(root, scenarios, why if remove_private_checkout(tmp) else f"{why}; partial cleanup failed")
     worktree_paths = _worktree_paths(tmp, wt)
     try:
         result = _run_in_worktree(root, wt, sha, (ref, pinned, base_sha), scenario_info, worktree_paths,
                                   progress_cb, approval_key)
     finally:
-        cleaned = _remove_checkout(tmp)
+        cleaned = remove_private_checkout(tmp)
     result["mechanical_checks"]["duration_s"] = round(time.monotonic() - started, 3)
     if not cleaned:
         result["public_errors"].append("Mechanical Verification worktree cleanup failed.")

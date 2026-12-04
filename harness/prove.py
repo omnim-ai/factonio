@@ -24,13 +24,23 @@ from ..harness_profiles import (
     python_source_paths,
     scaffold_hooks_for_profile,
 )
-from .approval import enforce_harness_approval
+from .approval import enforce_harness_approval, require_harness_approved, resolve_approval_key
 from .detect import DOCTOR_TOOL_CHECKS, build_feature_map, detect_repo_profile
-from .markdown import render_verify_md
+from .loosening import committed_text
+from .markdown import render_verify_md, update_verify_md_schema_line
+from .mechanical_verify import (
+    create_private_checkout,
+    remove_private_checkout,
+    setup_index_listing,
+    setup_mutation_error,
+)
 from .runtime import (
     atomic_write,
     discover_harness,
+    effective_stack_metadata,
+    execution_approval_kwargs,
     facade,
+    git_common_dir,
     harness_paths,
     head_commit,
     is_git_repo_path,
@@ -43,17 +53,25 @@ from .runtime import (
     resolve_repo,
     restore_tree,
     run_harness_hooks,
+    run_setup_steps,
     snapshot_tree,
     walk_files,
 )
 from .schema import (
     DEFAULT_HOOK_TIMEOUT,
+    DEFAULT_SETUP_TIMEOUT,
     ENV_EXIT_CODES,
     HARNESS_DIR_NAME,
+    HARNESS_JSON_NAME,
     HARNESS_SCHEMA_VERSION,
+    V3_ONLY_MANIFEST_KEYS,
+    VERIFY_MD_NAME,
     as_dict,
     fmt_cmd,
     is_str_list,
+    migrate_manifest_v2_to_v3,
+    normalize_setup_receipt,
+    normalize_setup_steps,
     schema_deprecation_error,
     unnormalized_repo_glob,
     validate_command,
@@ -63,6 +81,8 @@ from .schema import (
     setup_command_errors,
     validate_sensitivity_probes,
     validate_timeout,
+    schema_version_errors,
+    version_key_errors,
 )
 
 
@@ -118,12 +138,14 @@ def run_harness_proof(repo_path: Path, manifest: dict[str, Any], *, approval_key
     doctor_cmds = list(manifest["phases"].get("doctor") or [])
     approval = enforce_harness_approval(repo_path, approval_key=approval_key, manifest=manifest,
                                         doctor_commands=doctor_cmds, hooks=required,
-                                        extra_commands=proof_extra_commands(manifest))
+                                        extra_commands=proof_extra_commands(manifest),
+                                        **execution_approval_kwargs(manifest, []))
     doctor = facade()._run_doctor(repo_path, doctor_cmds, approval=approval)
     for r in doctor["results"]:
         if not r["ok"]:
             errors.append(f"Doctor command failed: `{fmt_cmd(r['command'])}` (exit {r['exit_code']})")
-    hooks = run_harness_hooks(repo_path, hooks=required, approval=approval)
+    hooks = run_harness_hooks(repo_path, hooks=required, approval=approval,
+                              cache_env=effective_stack_metadata(manifest)["cache_env"])
     for name in hooks["failed_required"]:
         errors.append(f"Required hook {name!r} failed")
     mutation = run_mutation_proofs(repo_path, manifest["hooks"])
@@ -187,17 +209,18 @@ def record_mutation_receipts(repo_path: Path, hooks: list[dict[str, Any]], resul
         hook["mutation_proof"] = receipt
 
 
-def require_real_harness_paths(hdir: Path, files: tuple[Path, ...], *, dry_run: bool) -> None:
+def require_real_harness_paths(hdir: Path, files: tuple[Path, ...], *, dry_run: bool,
+                               verb: str = "initialize") -> None:
     """Refuse (unless ``dry_run``) a symlinked or non-directory `.factonio/` and symlinked or non-regular harness
     files: writes would go through the link to a target that the rollback snapshot never records."""
     if dry_run:
         return
     if os.path.lexists(hdir) and (hdir.is_symlink() or not hdir.is_dir()):
-        raise ValueError(f"Refusing to initialize harness: {HARNESS_DIR_NAME} must be a real directory, "
+        raise ValueError(f"Refusing to {verb} harness: {HARNESS_DIR_NAME} must be a real directory, "
                          "not a symlink or non-directory.")
     for path in files:
         if os.path.lexists(path) and (path.is_symlink() or not path.is_file()):
-            raise ValueError(f"Refusing to initialize harness: {path.name} must be a regular file, "
+            raise ValueError(f"Refusing to {verb} harness: {path.name} must be a regular file, "
                              "not a symlink or directory.")
 
 
@@ -319,15 +342,18 @@ def prior_sensitivity_probes(harness_json: Path, existing: list[str]) -> list[di
 
 
 def prior_setup_fields(harness_json: Path, existing: list[str]) -> dict[str, Any]:
-    """The committed harness's opt-in `setup_command` / `setup_timeout` (kept on ``--force``); an invalid value
-    fails closed instead of being silently dropped."""
+    """The committed harness's opt-in setup (a v2 ``setup_command`` carried forward as v3 ``setup_steps``),
+    ``setup_timeout`` and other schema-v3 fields (kept on ``--force``); an invalid value fails closed instead of
+    being silently dropped."""
     if not existing or not harness_json.is_file():
         return {}
     prior = load_json(harness_json)
-    errors = setup_command_errors(prior)
+    errors = setup_command_errors(prior) + version_key_errors(prior)
     if errors:
         raise ValueError(f"Refusing to regenerate over invalid setup fields: {'; '.join(errors)}")
-    return {key: prior[key] for key in ("setup_command", "setup_timeout") if key in prior}
+    carried = {key: prior[key] for key in ("setup_timeout", *sorted(V3_ONLY_MANIFEST_KEYS)) if key in prior}
+    steps = normalize_setup_steps(prior)
+    return {**carried, **({"setup_steps": steps} if steps else {})}
 
 
 def dry_run_proof_manifest(manifest: dict[str, Any], planned: dict[str, str], repo_path: Path,
@@ -598,6 +624,79 @@ def red_failure_error(res: dict[str, Any]) -> Optional[str]:
     return None
 
 
+def red_setup_plan(root: Path, base_sha: str) -> Optional[dict[str, Any]]:
+    """The base commit's own committed harness setup (``{manifest, snapshot, steps, timeout, cache_env, legacy}``)
+    `prove_red_before_green` runs in the base worktree before the command, or ``None`` when ``base_sha`` commits no
+    harness.json or no setup; ``ValueError`` (fail closed) on an unreadable, non-object or invalid committed setup."""
+    try:
+        text = committed_text(root, base_sha, f"{HARNESS_DIR_NAME}/{HARNESS_JSON_NAME}", strict=True)
+        md_text = committed_text(root, base_sha, f"{HARNESS_DIR_NAME}/{VERIFY_MD_NAME}", strict=True)
+    except OSError as exc:
+        raise ValueError(f"prove-red cannot read the base harness: {exc}") from exc
+    if text is None:
+        return None
+    try:
+        manifest = json.loads(text)
+    except ValueError:
+        manifest = None
+    if not isinstance(manifest, dict):
+        raise ValueError("prove-red refuses a base harness.json that is not a JSON object")
+    errors = schema_version_errors(manifest.get("schema_version")) + setup_command_errors(manifest) \
+        + version_key_errors(manifest)
+    if errors:
+        raise ValueError(f"prove-red refuses a base harness with invalid setup fields: {'; '.join(errors)}")
+    steps = normalize_setup_steps(manifest)
+    if not steps:
+        return None
+    return {"manifest": manifest, "snapshot": (manifest, md_text), "steps": steps,
+            "timeout": manifest.get("setup_timeout", DEFAULT_SETUP_TIMEOUT),
+            "cache_env": effective_stack_metadata(manifest)["cache_env"], "legacy": "setup_steps" not in manifest}
+
+
+def red_setup_unapproved(repo_spec: str, root: Path, plan: Optional[dict[str, Any]]) -> Optional[str]:
+    """Why the owner has not approved the base's setup ``plan`` (its committed harness, steps, ``cache_env`` and
+    ``runtime``), else None."""
+    if plan is None:
+        return None
+    verdict = require_harness_approved(root, approval_key=resolve_approval_key(repo_spec), snapshot=plan["snapshot"],
+                                       **execution_approval_kwargs(plan["manifest"], plan["steps"]))
+    return None if verdict["approved"] else str(verdict["error"])
+
+
+def run_red_setup(wt: Path, base_sha: str, plan: Optional[dict[str, Any]], result: dict[str, Any]) -> bool:
+    """Run the approved base setup ``plan`` in the pristine base worktree ``wt`` (before the test files are
+    overlaid); a setup failure, or a setup that changed a tracked file, the index, ``HEAD`` or the harness, is recorded
+    as an error (never as a red proof) and returns False so the command is not run at the base."""
+    if plan is None:
+        return True
+    index_before = setup_index_listing(wt)
+    res = run_setup_steps(wt, plan["steps"], plan["timeout"], cache_env=plan["cache_env"], legacy=plan["legacy"])
+    if res["ok"]:
+        why = setup_mutation_error(wt, base_sha, index_before, ((str(wt), os.path.realpath(wt)), ()))
+        res = {**res, "status": "fail", "ok": False} if why else res
+    else:
+        why = res["error"] or ("timed out" if res["timed_out"] else f"exited with code {res['exit_code']}")
+    result["setup"] = normalize_setup_receipt(res)
+    if why is None:
+        return True
+    label = res["label"] or ("setup_command" if plan["legacy"] else "setup_steps")
+    result["errors"].append(f"setup failed at the base ({label}: {why}): a setup failure is no red proof")
+    return False
+
+
+def _resolve_red_base(repo_spec: str, base_ref: str) -> tuple[dict[str, Any], Path, str, str]:
+    """``(target, root, ref, base_sha)`` for a git checkout whose ``base_ref`` resolves to a commit, else ``ValueError``."""
+    target = resolve_repo(repo_spec)
+    root: Path = target["path"]
+    if not is_git_repo_path(root):
+        raise ValueError(f"{root} is not a git repository")
+    ref = validate_ref(base_ref)
+    base_sha = resolve_commit(root, ref)
+    if not base_sha:
+        raise ValueError(f"base_ref {ref!r} does not resolve to a commit in {root}")
+    return target, root, ref, base_sha
+
+
 def prove_red_before_green(
     repo_spec: str,
     *,
@@ -607,53 +706,64 @@ def prove_red_before_green(
     timeout: int = DEFAULT_HOOK_TIMEOUT,
 ) -> dict[str, Any]:
     """Prove ``command`` passes on the current checkout and genuinely fails (nonzero, not 126/127, no timeout)
-    in a detached throwaway worktree at ``base_ref`` (with ``test_files`` overlaid from the checkout). The
-    worktree is always removed and pruned."""
-    target = resolve_repo(repo_spec)
-    root: Path = target["path"]
-    if not is_git_repo_path(root):
-        raise ValueError(f"{root} is not a git repository")
-    ref = validate_ref(base_ref)
-    base_sha = resolve_commit(root, ref)
-    if not base_sha:
-        raise ValueError(f"base_ref {ref!r} does not resolve to a commit in {root}")
+    in a private throwaway clone detached at ``base_ref`` (with ``test_files`` overlaid from the checkout). The base
+    commit's own committed setup (a v2 ``setup_command`` or v3 ``setup_steps``) runs in that clone first, only
+    once the owner approved that harness (else nothing runs); a setup failure, or a setup that mutates the base's
+    tracked files / index / ``HEAD`` / harness, fails closed instead of counting as red. The clone (which shares
+    no git config or hooks with the registered checkout) is always removed."""
+    target, root, ref, base_sha = _resolve_red_base(repo_spec, base_ref)
     cmd = validate_command(command, "command")
     timeout = validate_timeout(timeout)
     rels = validate_test_files(root, test_files)
+    plan = red_setup_plan(root, base_sha)
     result: dict[str, Any] = {
         "ok": False, "red_proven": False, "repo": target["repo"], "repo_path": str(root), "base_ref": ref,
         "base_commit": base_sha, "head_commit": head_commit(root), "command": cmd, "test_files": rels,
         "head_result": None, "base_result": None, "worktree_removed": None, "errors": [],
+        "setup": normalize_setup_receipt(None),
     }
+    unapproved = red_setup_unapproved(repo_spec, root, plan)
+    if unapproved is not None:
+        result["errors"].append(unapproved)
+        return result
     head_res = facade()._run_command(cmd, root, timeout)
     result["head_result"] = head_res
     if not head_res["ok"]:
         why = "timed out" if head_res["timed_out"] else f"exit {head_res['exit_code']}"
         result["errors"].append(f"the command does not pass on the current checkout ({why}); fix it before proving red")
         return result
-    tmp_dir = Path(tempfile.mkdtemp(prefix="factonio-prove-red-"))
-    wt = tmp_dir / "wt"
+    common_dir = git_common_dir(root)
+    if common_dir is None:
+        result["errors"].append("could not resolve the git directory of the checkout")
+        return result
+    # A private alternates-backed clone, never a linked worktree: base setup cannot touch the registered .git/.
+    tmp_dir, wt, _, cloned = create_private_checkout(root, common_dir, base_sha, (base_sha, base_sha, ""))
     try:
-        add = facade().run_git(["worktree", "add", "--detach", str(wt), base_sha], cwd=root, timeout=120, capture_errors=True)
-        if add.returncode != 0:
-            result["errors"].append(f"git worktree add failed: {(add.stderr or '').strip()[:500]}")
+        if not cloned:
+            result["errors"].append(f"could not check out {base_sha[:12]} in a private throwaway clone")
         else:
-            overlay_test_files(root, wt, rels)
-            base_res = facade()._run_command(cmd, wt, timeout)
-            result["base_result"] = base_res
-            error = red_failure_error(base_res)
-            if error:
-                result["errors"].append(error)
+            _run_base_in_clone(root, wt, base_sha, plan, rels, cmd, timeout, result)
     except (OSError, ValueError) as exc:
         result["errors"].append(f"prove-red setup failed: {exc}")
     finally:
-        facade().run_git(["worktree", "remove", "--force", str(wt)], cwd=root, timeout=120, capture_errors=True)
-        facade().shutil.rmtree(tmp_dir, ignore_errors=True)
-        # Prune after rmtree so a failed `worktree remove` still drops `.git/worktrees/<wt>`.
-        facade().run_git(["worktree", "prune"], cwd=root, timeout=120, capture_errors=True)
-        result["worktree_removed"] = not tmp_dir.exists()
+        result["worktree_removed"] = remove_private_checkout(tmp_dir)
     result["red_proven"] = result["ok"] = not result["errors"]
     return result
+
+
+def _run_base_in_clone(
+    root: Path, wt: Path, base_sha: str, plan: Optional[dict[str, Any]], rels: list[str], cmd: list[str], timeout: int,
+    result: dict[str, Any],
+) -> None:
+    """Run the approved base setup, overlay ``rels`` and the command in clone ``wt``; record the red verdict."""
+    base_res = None
+    if run_red_setup(wt, base_sha, plan, result):
+        overlay_test_files(root, wt, rels)
+        base_res = facade()._run_command(cmd, wt, timeout)
+    result["base_result"] = base_res
+    error = red_failure_error(base_res) if base_res is not None else None
+    if error:
+        result["errors"].append(error)
 
 
 def sensitivity_verdict(positive: dict[str, Any], negative: Optional[dict[str, Any]]) -> dict[str, Any]:
@@ -826,3 +936,82 @@ def record_sensitivity_receipts(repo_path: Path, probes: list[dict[str, Any]],
         probe.update(verified_at=now_iso(), exit_code=res["negative_result"]["exit_code"])
         if head:
             probe["verified_commit"] = head
+
+
+def migrate_approval_reminder(repo: str) -> str:
+    return (f"Run `hermes factonio harness approve {repo}` as the owner: the schema-v3 command digest differs from "
+            "the approved v2 one, so every Doctor command, hook and setup step stays blocked until it is re-approved.")
+
+
+def _migration_source(target: dict[str, Any]) -> tuple[Path, Path, dict[str, Any], Optional[bytes]]:
+    """``(harness_json, verify_md, manifest, verify_md bytes or None)`` of a readable `.factonio/` with regular,
+    non-symlinked files; ``ValueError`` otherwise (nothing is read through a link)."""
+    root: Path = target["path"]
+    hdir, verify_md, harness_json = harness_paths(root)
+    require_real_harness_paths(hdir, (harness_json, verify_md), dry_run=False, verb="migrate")
+    info = discover_harness(root)
+    if info["unreadable"] or info["manifest_error"] or not isinstance(info["manifest"], dict):
+        raise ValueError(f"No readable {HARNESS_DIR_NAME}/harness.json object to migrate"
+                         + (f": {info['manifest_error']}" if info["manifest_error"] else ""))
+    md = verify_md.read_bytes() if os.path.lexists(verify_md) else None
+    return harness_json, verify_md, info["manifest"], md
+
+
+def _write_migration(paths: tuple[Path, Path], manifest_text: str, md: Optional[bytes]) -> None:
+    """Write both files, restoring the previous `harness.json` bytes when the `verify.md` write fails."""
+    harness_json, verify_md = paths
+    before = harness_json.read_bytes()
+    atomic_write(harness_json, manifest_text)
+    try:
+        if md is not None:
+            atomic_write(verify_md, md)
+    except BaseException:
+        atomic_write(harness_json, before)
+        raise
+
+
+def _record_migration(target: dict[str, Any], result: dict[str, Any], workstream: Optional[str],
+                      card_id: Optional[str]) -> Optional[str]:
+    from ..trail import best_effort, record_transition
+
+    with best_effort():
+        row = record_transition(
+            "harness_migrate", workstream=workstream or "", repo_slug=target["slug"] or target["repo"],
+            phase="harness", card_id=card_id or "",
+            why=f"Migrated {HARNESS_DIR_NAME}/harness.json from schema_version 2 to 3",
+            evidence={"from_schema_version": 2, "schema_version": 3,
+                      "converted_setup_command": result["converted_setup_command"],
+                      "verify_md_updated": result["verify_md_updated"], "hooks": result["hooks"]},
+            result="migrated",
+        )
+    return (row or {}).get("id")
+
+
+def migrate_harness(repo_spec: str, *, dry_run: bool = False, workstream: Optional[str] = None,
+                    card_id: Optional[str] = None) -> dict[str, Any]:
+    """Idempotently upgrade a valid schema-v2 `.factonio/harness.json` to schema v3 (`migrate_manifest_v2_to_v3`:
+    every hook, baseline, formal spec and sensitivity probe kept, ``setup_command`` converted to one root
+    ``setup_steps`` entry) and set only the generated ``(schema_version N)`` header line of `verify.md` (hand-edited
+    prose is kept byte-for-byte). An already-v3 manifest writes nothing (``already_v3``); ``dry_run`` returns the
+    migrated manifest without writing. A write records ``harness_migrate`` in ``trail.db``; the owner must then
+    re-approve (``approval_reminder``). ``ValueError`` on an invalid or unreadable harness."""
+    target = resolve_repo(repo_spec)
+    harness_json, verify_md, manifest, md = _migration_source(target)
+    version = manifest.get("schema_version")
+    base = {"ok": True, "repo": target["repo"], "repo_path": str(target["path"]), "harness_json": str(harness_json),
+            "verify_md": str(verify_md), "dry_run": bool(dry_run), "from_schema_version": version,
+            "schema_version": 3, "written": False}
+    migrated = migrate_manifest_v2_to_v3(manifest)
+    if type(version) is int and version == 3:
+        return {**base, "already_v3": True, "changed": False, "manifest": migrated, "approval_reminder": None}
+    md_text = md.decode("utf-8") if md is not None else None
+    new_md = update_verify_md_schema_line(md_text, 3) if md_text is not None else None
+    result = {**base, "already_v3": False, "changed": True, "manifest": migrated,
+              "converted_setup_command": "setup_command" in manifest, "verify_md_updated": new_md != md_text,
+              "hooks": [h.get("name") for h in migrated.get("hooks") or [] if isinstance(h, dict)],
+              "approval_reminder": migrate_approval_reminder(target["repo"])}
+    if dry_run:
+        return result
+    _write_migration((harness_json, verify_md), json.dumps(migrated, indent=2) + "\n",
+                     new_md.encode("utf-8") if new_md is not None and new_md != md_text else None)
+    return {**result, "written": True, "trail_decision_id": _record_migration(target, result, workstream, card_id)}
