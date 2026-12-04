@@ -250,7 +250,8 @@ def _node_targets(src: SourceFile, node: ast.AST, modules: Container[str]) -> li
     if isinstance(node, ast.ImportFrom):
         return _from_targets(src, node, modules)
     if isinstance(node, ast.Import):
-        names = [a.name[len(_PACKAGE) + 1:] for a in node.names if a.name.startswith(f"{_PACKAGE}.")]
+        names = [a.name[len(_PACKAGE):].lstrip(".") for a in node.names
+                 if a.name == _PACKAGE or a.name.startswith(f"{_PACKAGE}.")]
         return [name for name in names if name in modules]
     if isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
         target = _dynamic_target(node.value, modules)
