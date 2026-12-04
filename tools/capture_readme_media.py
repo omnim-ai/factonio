@@ -1175,7 +1175,8 @@ SIDEBAR_HTML = f"""<!doctype html>
       block_kind: null, block_reason: null, pr: null, runs: 1, verdict: null,
       last_outcome: 'completed', last_error: null, summary: null, completed_at: null, session_id: 'sess_demo',
     }};
-    const c = o => ({{ ...base, ...o }});
+    // Mirrors GET /cards `_apply_forge_change`: a numbered target carries its canonical `change`.
+    const c = o => ({{ ...base, ...o, change: o.pr ? {{ forge: 'github', change_id: o.pr.number, url: o.pr.url }} : null }});
     const done = (secs, dur) => ({{ status: 'done', created_at: T(secs), started_at: T(secs - 10), completed_at: T(secs - dur - 10), elapsed_seconds: dur, active_duration_seconds: Math.round(dur * 0.8) }});
     const gpt = {{ model: 'gpt-6.1-sol', provider: 'openai' }};
     // One delivery unit: Build + Code/Behavior checks per round; `rounds` are [implTitle, diffVerdict, bbVerdict, diffTitle, bbTitle].
@@ -1420,7 +1421,8 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
       block_kind: null, block_reason: null, pr: null, runs: 1, verdict: null,
       last_outcome: 'completed', last_error: null, summary: null, completed_at: null,
     }};
-    const c = o => ({{ ...base, ...o }});
+    // Mirrors GET /cards `_apply_forge_change`: a numbered target carries its canonical `change`.
+    const c = o => ({{ ...base, ...o, change: o.pr ? {{ forge: 'github', change_id: o.pr.number, url: o.pr.url }} : null }});
 
     const STEPS = [
       {{
