@@ -188,7 +188,7 @@ class TestRuntimeHelpers(unittest.TestCase):
             self.assertIsNotNone(before)
             self.assertEqual(hr.setup_state_snapshot(repo, True), before)
             common = Path(_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
-            edits = (lambda: _write(repo, "a.txt", "setup\n"), lambda: os.chmod(repo / "a.txt", 0o755),
+            edits = (lambda: _write(repo, "a.txt", "setup\n"), lambda: os.chmod(repo / "a.txt", 0o700),
                      lambda: _git(repo, "config", "--local", "core.hooksPath", "elsewhere"),
                      lambda: (common / "hooks" / "pre-commit").write_text("#!/bin/sh\n"))
             for edit in edits:

@@ -684,6 +684,19 @@ def run_red_setup(wt: Path, base_sha: str, plan: Optional[dict[str, Any]], resul
     return False
 
 
+def _resolve_red_base(repo_spec: str, base_ref: str) -> tuple[dict[str, Any], Path, str, str]:
+    """``(target, root, ref, base_sha)`` for a git checkout whose ``base_ref`` resolves to a commit, else ``ValueError``."""
+    target = resolve_repo(repo_spec)
+    root: Path = target["path"]
+    if not is_git_repo_path(root):
+        raise ValueError(f"{root} is not a git repository")
+    ref = validate_ref(base_ref)
+    base_sha = resolve_commit(root, ref)
+    if not base_sha:
+        raise ValueError(f"base_ref {ref!r} does not resolve to a commit in {root}")
+    return target, root, ref, base_sha
+
+
 def prove_red_before_green(
     repo_spec: str,
     *,
@@ -698,14 +711,7 @@ def prove_red_before_green(
     once the owner approved that harness (else nothing runs); a setup failure, or a setup that mutates the base's
     tracked files / index / ``HEAD`` / harness, fails closed instead of counting as red. The clone (which shares
     no git config or hooks with the registered checkout) is always removed."""
-    target = resolve_repo(repo_spec)
-    root: Path = target["path"]
-    if not is_git_repo_path(root):
-        raise ValueError(f"{root} is not a git repository")
-    ref = validate_ref(base_ref)
-    base_sha = resolve_commit(root, ref)
-    if not base_sha:
-        raise ValueError(f"base_ref {ref!r} does not resolve to a commit in {root}")
+    target, root, ref, base_sha = _resolve_red_base(repo_spec, base_ref)
     cmd = validate_command(command, "command")
     timeout = validate_timeout(timeout)
     rels = validate_test_files(root, test_files)
@@ -736,20 +742,28 @@ def prove_red_before_green(
         if not cloned:
             result["errors"].append(f"could not check out {base_sha[:12]} in a private throwaway clone")
         else:
-            base_res = None
-            if run_red_setup(wt, base_sha, plan, result):
-                overlay_test_files(root, wt, rels)
-                base_res = facade()._run_command(cmd, wt, timeout)
-            result["base_result"] = base_res
-            error = red_failure_error(base_res) if base_res is not None else None
-            if error:
-                result["errors"].append(error)
+            _run_base_in_clone(root, wt, base_sha, plan, rels, cmd, timeout, result)
     except (OSError, ValueError) as exc:
         result["errors"].append(f"prove-red setup failed: {exc}")
     finally:
         result["worktree_removed"] = remove_private_checkout(tmp_dir)
     result["red_proven"] = result["ok"] = not result["errors"]
     return result
+
+
+def _run_base_in_clone(
+    root: Path, wt: Path, base_sha: str, plan: Optional[dict[str, Any]], rels: list[str], cmd: list[str], timeout: int,
+    result: dict[str, Any],
+) -> None:
+    """Run the approved base setup, overlay ``rels`` and the command in clone ``wt``; record the red verdict."""
+    base_res = None
+    if run_red_setup(wt, base_sha, plan, result):
+        overlay_test_files(root, wt, rels)
+        base_res = facade()._run_command(cmd, wt, timeout)
+    result["base_result"] = base_res
+    error = red_failure_error(base_res) if base_res is not None else None
+    if error:
+        result["errors"].append(error)
 
 
 def sensitivity_verdict(positive: dict[str, Any], negative: Optional[dict[str, Any]]) -> dict[str, Any]:
