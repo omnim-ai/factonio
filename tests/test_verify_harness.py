@@ -951,7 +951,7 @@ class TestRepoDogfoodHarness(unittest.TestCase):
         from factonio.harness import REQUIRED_SECTIONS, discover_harness
 
         manifest = self._manifest()
-        self.assertEqual(manifest["schema_version"], 2)
+        self.assertEqual(manifest["schema_version"], 3)
         self.assertIsNone(manifest["base_commit"])
         self.assertEqual(manifest["repo"], "omnim-ai/factonio")
         hooks = {h["name"]: h for h in manifest["hooks"]}
@@ -969,7 +969,7 @@ class TestRepoDogfoodHarness(unittest.TestCase):
             self.assertEqual(sum(needle in c and 'HERMES_HOME="$d"' in c and "mktemp -d" in c for c in probe["commands"]), 1,
                              needle)
         md = (PLUGIN_ROOT / ".factonio" / "verify.md").read_text(encoding="utf-8")
-        self.assertIn("schema_version 2", md)
+        self.assertIn("schema_version 3", md)
         self.assertNotIn("(`invariant`,", md)
         self.assertIn("| `cli-readonly` | Read-only CLI queries (read-only) |", md)
         drive = "\n".join(manifest["phases"]["drive"])

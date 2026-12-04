@@ -1,5 +1,5 @@
 {
-  "schema_version": 2,
+  "schema_version": 3,
   "repo": "omnim-ai/factonio",
   "generated_at": "2026-11-28T21:30:15Z",
   "base_commit": null,
@@ -676,5 +676,46 @@
     "entrypoints": [
       "plugin.yaml"
     ]
-  }
+  },
+  "runtime": {
+    "runner": "host"
+  },
+  "watched_files": [
+    "pyproject.toml",
+    "package.json",
+    "tsconfig.json",
+    "bun.lock",
+    "stryker.config.mjs",
+    ".oxlintrc.json",
+    ".dependency-cruiser.cjs",
+    ".github/workflows/**",
+    "scripts/build-desktop.ts",
+    "scripts/desktop-gate.ts",
+    "tools/run_tests.py",
+    "tools/code_health_check.py",
+    "tools/mutation_check.py",
+    "tools/check_repo_integrity.py",
+    "tools/eval_skills.py",
+    "tools/formal_trace_check.py",
+    "tools/generate_arch_map.py"
+  ],
+  "cache_env": {
+    "RUFF_CACHE_DIR": "{cache_dir}/ruff",
+    "MYPY_CACHE_DIR": "{cache_dir}/mypy",
+    "PIP_CACHE_DIR": "{cache_dir}/pip",
+    "UV_CACHE_DIR": "{cache_dir}/uv",
+    "NPM_CONFIG_CACHE": "{cache_dir}/npm",
+    "BUN_INSTALL_CACHE_DIR": "{cache_dir}/bun"
+  },
+  "regenerable_dirs": [
+    "node_modules",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".pytest_cache",
+    "__pycache__",
+    ".stryker-tmp",
+    "htmlcov",
+    "dist",
+    "coverage"
+  ]
 }
