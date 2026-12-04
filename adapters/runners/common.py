@@ -4,6 +4,7 @@ stripper, command / config validation and result conversion. Foundation imports 
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import stat
 from pathlib import Path
@@ -15,6 +16,7 @@ MAX_CONFIG_BYTES = 256 * 1024
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 _DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _NONBLOCK = getattr(os, "O_NONBLOCK", 0)
+_LINE_END = re.compile(r"[\r\n]")
 
 
 def which_binary(name: str) -> Optional[str]:
@@ -80,8 +82,8 @@ def _tokens(text: str) -> Iterator[str]:
             yield text[i:end]
             i = end
         elif text.startswith("//", i):
-            newline = text.find("\n", i)
-            i = len(text) if newline < 0 else newline
+            line_end = _LINE_END.search(text, i)  # CR or LF, as the Dev Containers CLI's jsonc-parser ends it
+            i = len(text) if line_end is None else line_end.start()
         elif text.startswith("/*", i):
             close = text.find("*/", i + 2)
             if close < 0:

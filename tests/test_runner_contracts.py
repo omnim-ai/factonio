@@ -227,6 +227,13 @@ class TestDevcontainerRunner(unittest.TestCase):
                 with self.assertRaisesRegex(EnvRunnerError, "initializeCommand"), _session("devcontainer", repo):
                     pass
                 self.assertEqual(fakes.calls(), [])
+        with fake_toolchain(DEVCONTAINER_TOOLS) as (repo, fakes):  # jsonc-parser also ends `//` comments at CR
+            write_repo_file(repo, ".devcontainer/devcontainer.json", "")
+            (repo / ".devcontainer/devcontainer.json").write_bytes(
+                b'{"image":"alpine"// note\r,"initializeCommand":"echo host"\n}')
+            with self.assertRaisesRegex(EnvRunnerError, "initializeCommand"), _session("devcontainer", repo):
+                pass
+            self.assertEqual(fakes.calls(), [])
 
     def test_missing_tools_or_unusable_configs_fail_closed_before_spawning(self) -> None:
         cases: list[tuple[tuple[str, ...], str | None, str]] = [
@@ -300,7 +307,9 @@ class TestDevcontainerRunner(unittest.TestCase):
             fakes.set_behavior(devcontainer_up=up)
             with _session("devcontainer", repo, raw) as session:
                 session.run("true", cwd=repo / "lib", timeout=30)
+                session.run("true", cwd=repo, timeout=30)
             self.assertIn("/srv/app/lib", fakes.calls("devcontainer")[1]["argv"])
+            self.assertEqual(fakes.calls("devcontainer")[2]["argv"][-8:-3], ["sh", "-c", CD_AND_EXEC, "_", "/srv/app"])
             with self.assertRaisesRegex(EnvRunnerError, "remoteWorkspaceFolder"), _session("devcontainer", repo):
                 pass
             fakes.set_behavior(devcontainer_up={"stdout": '{"outcome": "error", "containerId": "c2"}'})
@@ -316,6 +325,7 @@ class TestRunnerCommon(unittest.TestCase):
                          {"u": "http://x/*y*/", "q": 'a"//b', "l": [1, 2], "o": {"k": 1}})
         self.assertEqual(common.strip_jsonc('["a,]", 1 ,\n ]'), '["a,]", 1 \n ]')
         self.assertEqual(common.strip_jsonc('{"a": 1}// end'), '{"a": 1}')
+        self.assertEqual(common.strip_jsonc('{"a": 1// x\r, "b": 2}'), '{"a": 1\r, "b": 2}')
         for bad in ("[1,,]", "{,}"):
             with self.subTest(bad=bad), self.assertRaises(ValueError):
                 json.loads(common.strip_jsonc(bad))

@@ -121,9 +121,10 @@ def _workspace(reported: Any, configured: Optional[str]) -> str:
 class DevcontainerEnvSession:
     runner_id = "devcontainer"
 
-    def __init__(self, container: _Container, workspace: str) -> None:
+    def __init__(self, container: _Container, workspace: str, *, cd_root: bool = False) -> None:
         self.container = container
         self.workspace = workspace
+        self.cd_root = cd_root  # the CLI starts in its own folder, so a configured fallback needs an explicit cd
 
     def container_cwd(self, cwd: Path) -> str:
         """``cwd`` mapped into the container workspace; `EnvRunnerError` when it is outside the repository."""
@@ -136,7 +137,7 @@ class DevcontainerEnvSession:
     def argv(self, command: Union[str, list[str]], cwd: Path, env: Mapping[str, str]) -> list[str]:
         inner = ["sh", "-c", command] if isinstance(command, str) else command
         target = self.container_cwd(cwd)
-        if target != self.workspace:
+        if target != self.workspace or self.cd_root:
             inner = ["sh", "-c", CD_AND_EXEC, "_", target, *inner]
         remote_env = [arg for k, v in container_env(env).items() for arg in ("--remote-env", f"{k}={v}")]
         return [self.container.cli, "exec", *self.container.target_args(), *remote_env, *inner]
@@ -218,8 +219,9 @@ class DevcontainerEnvRunner:
             container_id, up = _up(container)
             if not up["ok"] or container_id is None or up.get("outcome", "success") != "success":
                 raise EnvRunnerError("devcontainer up failed or reported no containerId")
-            yield DevcontainerEnvSession(container, _workspace(up.get("remoteWorkspaceFolder"),
-                                                               cfg.options.get("workspace_folder")))
+            reported = up.get("remoteWorkspaceFolder")
+            workspace = _workspace(reported, cfg.options.get("workspace_folder"))
+            yield DevcontainerEnvSession(container, workspace, cd_root=workspace != reported)
         except BaseException as primary:
             try:
                 _remove(container, container_id)
