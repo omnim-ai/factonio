@@ -1,6 +1,6 @@
 // Rendered unified AI Verification card: Code | Behavior live inside one `.fc-vf-stage.fc-vf-verify` that
 // mirrors the Mechanical Verification card (header + combined pill over a 2-column grid of clickable cells),
-// and the spine rail / dots share one CSS geometry so every dot centre sits on the rail.
+// and the spine rail / dots / running Raster Scan nodes share one CSS geometry so every centre sits on the rail.
 import { describe, expect, test } from 'bun:test'
 import { STYLES } from '../styles/styles'
 import type { HostNode, Mounted } from './harness'
@@ -69,13 +69,14 @@ function verifyOf(u: HostNode) {
     tone: card.props['data-tone'],
     running: card.props['data-running'] ?? null,
     held: flow.props['data-held'] ?? null,
+    nodes: findAll(card, byCls('fc-vf-node')).filter(h => h.anc.at(-1) === card).map(h => findAll(h.node, byCls('fc-mtx')).length),
     title: normText(get(head, byCls('fc-vf-l'))),
     pill: [normText(pill), pill.props['data-tone']],
     cells: findAll(card, byCls('fc-vf-cell')).map(h => {
       const b = h.node
       return {
         type: b.type, stage: b.props['data-stage'], action: b.props['data-action'], state: b.props['data-state'], tone: b.props['data-tone'],
-        pressed: b.props['aria-pressed'], label: b.props['aria-label'], icon: get(b, byCls('fc-sb-i')).props['data-icon'],
+        pressed: b.props['aria-pressed'], label: b.props['aria-label'], icon: find(b, byCls('fc-mtx')) ? 'mtx' : get(b, byCls('fc-sb-i')).props['data-icon'],
         name: normText(get(b, byCls('t'))), meta: normText(get(b, byCls('fc-vf-cell-m'))),
       }
     }),
@@ -106,11 +107,13 @@ describe('unified AI Verification card anatomy', () => {
     ])
   })
 
-  test('running: the card runs with one sweep and a blue Running pill; only the running cell runs', () => {
+  test('running: the card scans on its spine node with a blue Running pill; only the running cell scans', () => {
     const v = verifyOf(unit(open().tree, 2))
-    expect([v.tone, v.pill, v.running]).toEqual(['run', ['Running', 'run'], 'true'])
-    expect(findAll(v.card, byCls('fc-vf-sweep-wrap')).length).toBe(1)
-    expect(v.cells.map(x => [x.stage, x.tone, x.icon])).toEqual([['code', 'run', 'ring'], ['behavior', 'wait', 'ring']])
+    expect([v.tone, v.pill, v.running, v.nodes]).toEqual(['run', ['Running', 'run'], 'true', [1]])
+    expect(findAll(v.card, n => /sweep/.test(String(n.props['className'] ?? ''))).length).toBe(0)
+    expect(v.cells.map(x => [x.stage, x.tone, x.icon])).toEqual([['code', 'run', 'mtx'], ['behavior', 'wait', 'ring']])
+    // Queued and finished cards wear no spine node.
+    expect([verifyOf(unit(open().tree, 1)).nodes, verifyOf(unit(open().tree, 3)).nodes]).toEqual([[], []])
   })
 
   test('passed, rejected, inconclusive and fast-path read fail-closed combined pills', () => {
@@ -122,7 +125,8 @@ describe('unified AI Verification card anatomy', () => {
     const warn = verifyOf(unit(tree, 8))
     expect([warn.pill, warn.cells.map(x => [x.tone, x.icon, x.meta])]).toEqual([['Inconclusive', 'warn'], [['ok', 'check', 'Passed'], ['warn', 'ring', 'Inconclusive']]])
     const fast = verifyOf(unit(tree, 5))
-    expect([fast.pill, fast.cells.map(x => [x.state, x.icon, x.meta])]).toEqual([['Running', 'run'], [['running', 'ring', 'Running'], ['fast', 'bolt', 'Covered by Harness']]])
+    expect([fast.pill, fast.cells.map(x => [x.state, x.icon, x.meta])]).toEqual([['Running', 'run'], [['running', 'mtx', 'Running'], ['fast', 'bolt', 'Covered by Harness']]])
+    expect(fast.nodes).toEqual([1])
   })
 
   test('held: Held pill and dash icons, the spine tints the Verify dot by why they wait', () => {
@@ -294,6 +298,32 @@ describe('spine geometry and Verify styles', () => {
     const railCenter = railX - railW / 2 + railW / 2
     const dotCenter = pad + bw + (railX - pad - bw - dotW / 2) + dotW / 2
     expect(Math.abs(dotCenter - railCenter)).toBeLessThanOrEqual(0.5)
+  })
+
+  test('a running stage swaps its dot for a Raster Scan node centred on the rail over an opaque knockout', () => {
+    expect(rule('.fc-vf')).toContain('--vf-node: 13px')
+    const node = rule('.fc-vf-node')
+    for (const decl of ['position: absolute', 'left: calc(var(--vf-rail-x) - var(--vf-pad) - var(--vf-stage-bw) - var(--vf-node) / 2)', 'top: 13px', 'width: var(--vf-node)', 'height: var(--vf-node)', 'background: var(--ui-bg-elevated, var(--ui-bg-sidebar))', 'place-items: center', 'transform: translateY(-50%)', 'pointer-events: none', 'z-index: 2']) expect(node).toContain(decl)
+    expect(rule('.fc-vf-verify > .fc-vf-node')).toContain('top: calc(var(--vf-head-h) / 2)')
+    expect(rule('.fc-vf-checks > .fc-vf-node')).toContain('top: calc(var(--vf-head-h) / 2)')
+    expect(rule('.fc-vf-stage[data-running="true"]::before')).toContain('display: none')
+    // Numeric check: the node centre (border-box aware: the stage's padding edge sits past its border) is on the rail.
+    const [pad, bw, railX, railW, nodeW] = [16, 1, 5.5, 1, 13]
+    const railCenter = railX - railW / 2 + railW / 2
+    const nodeCenter = pad + bw + (railX - pad - bw - nodeW / 2) + nodeW / 2
+    expect(Math.abs(nodeCenter - railCenter)).toBeLessThanOrEqual(0.5)
+    // The 9.2px grid sits inside the 13px knockout so the rail breaks cleanly above and below it.
+    expect(rule('.fc-mtx')).toContain('width: 9.2px; height: 9.2px')
+  })
+
+  test('a running stage wears a calm static border tint, never a background fill, before hover and selection', () => {
+    const tint = rule('.fc-vf-stage[data-running="true"]')
+    expect(tint).toContain('border-color: color-mix(in srgb, var(--fc-tone, var(--fc-sb-run)) 36%, var(--ui-stroke-secondary))')
+    expect(tint).not.toMatch(/background|animation/)
+    const at = CSS.indexOf('.fc-vf-stage[data-running="true"] { border-color')
+    expect(at).toBeGreaterThanOrEqual(0)
+    expect(CSS.indexOf('.fc-vf-stage:hover {')).toBeGreaterThan(at)
+    expect(CSS.indexOf('.fc-vf-stage:has(> .fc-vf-btn[aria-pressed="true"])')).toBeGreaterThan(at)
   })
 
   test('an Outdated CI cell and row read amber warning, never neutral gray', () => {

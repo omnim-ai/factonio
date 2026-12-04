@@ -1,6 +1,6 @@
 import type { MouseEvent, ReactNode } from 'react'
 import { CardDuration } from '../../components/CardTimer'
-import { GitIcon, Icon, SbIcon } from '../../components/Icons'
+import { GitIcon, Icon, RasterScan, SbIcon, SpineNode } from '../../components/Icons'
 import type { CardTimerTarget } from '../../pure/cardTimers'
 import { derivePreVerifyHold } from '../../pure/ci'
 import { displayUnitChecks, localChecksView } from '../../pure/checks'
@@ -49,7 +49,7 @@ const pick = (e: MouseEvent, run: () => void) => {
   run()
 }
 
-const sweep = (on: boolean) => (on ? <span key="sw" className="fc-vf-sweep-wrap" aria-hidden="true"><span className="fc-vf-sweep" /></span> : null)
+const node = (on: boolean) => (on ? <SpineNode key="node" /> : null)
 
 const running = (on: boolean) => (on ? 'true' : undefined)
 
@@ -83,7 +83,7 @@ function buildStage(p: SpineProps) {
   return <div key="build" className="fc-vf-stage" data-node="build" data-state={flow.impl} data-tone={stageTone(flow.impl)} data-running={running(run)}>
     {stageBtn(p, 'build', content, `Build ${word}${dur ? `, ${fmtDur(dur.baseSeconds)}` : ''}`)}
     {r ? retryButton(p, r) : null}
-    {sweep(run)}
+    {node(run)}
   </div>
 }
 
@@ -105,9 +105,7 @@ function checksStage(p: SpineProps, c: UnitChecks) {
   ]
   const cells = [timedCell('harness', 'Harness', c.harness, v.harness, p.nowMs), timedCell('formal', 'Formal', c.formal, v.formal, p.nowMs)]
   const head = stageBtn(p, 'checks', content, `Mechanical Verification ${word}${t.text ? `, ${t.text}` : ''}${t.slow ? ', slow' : ''}`)
-  return <CheckGroupCard key="checks" node="checks" cols={2} tone={tone} running={run} head={head} label="Mechanical Verification" cells={cells} data={{ 'data-status': c.status, 'data-fast': c.fastPath ? 'true' : undefined, 'data-slow': slowAttr(t) }}>
-    {sweep(run)}
-  </CheckGroupCard>
+  return <CheckGroupCard key="checks" node="checks" cols={2} tone={tone} running={run} head={head} label="Mechanical Verification" cells={cells} data={{ 'data-status': c.status, 'data-fast': c.fastPath ? 'true' : undefined, 'data-slow': slowAttr(t) }} />
 }
 
 // Lane rows stack vertically, one `<model> <mark> <timer>` per row (full `provider/model` on hover); a running lane's timer ticks in its own leaf.
@@ -129,8 +127,9 @@ function verifyCell(p: SpineProps, stage: 'code' | 'behavior', state: string, ph
   const word = wordOf(VF_WORD, state) ?? state
   const on = p.sel === stage
   const marks = verifyCellMarks(p.lanes, p.currentCards ?? [], stage, phase, state)
-  return <button key={stage} type="button" className="fc-vf-cell" data-node={stage} data-state={state} data-tone={stageTone(state)} data-running={running(isStageRunning(stage, p.flow, p.checks))} data-action="select-stage" data-stage={stage} aria-pressed={on ? 'true' : 'false'} aria-controls={on ? p.detailId : undefined} aria-label={`${name} Check ${word}`} onClick={(e: MouseEvent) => pick(e, () => p.onSelect(stage))}>
-    <span key="k" className="fc-vf-cell-k"><SbIcon key="i" name={wordOf(VF_ICON, state) ?? 'ring'} /><span key="t" className="t">{name}</span></span>
+  const run = isStageRunning(stage, p.flow, p.checks)
+  return <button key={stage} type="button" className="fc-vf-cell" data-node={stage} data-state={state} data-tone={stageTone(state)} data-running={running(run)} data-action="select-stage" data-stage={stage} aria-pressed={on ? 'true' : 'false'} aria-controls={on ? p.detailId : undefined} aria-label={`${name} Check ${word}`} onClick={(e: MouseEvent) => pick(e, () => p.onSelect(stage))}>
+    <span key="k" className="fc-vf-cell-k">{run ? <RasterScan key="i" /> : <SbIcon key="i" name={wordOf(VF_ICON, state) ?? 'ring'} />}<span key="t" className="t">{name}</span></span>
     <span key="m" className="fc-vf-cell-m" data-lanes={marks.length ? 'true' : undefined}>{cellMeta(marks, word, p.durations[stage], p.cardAnchorMs)}</span>
   </button>
 }
@@ -161,7 +160,7 @@ function verifyStage(p: SpineProps) {
       {[verifyCell(p, 'code', diff, 'verify-code'), verifyCell(p, 'behavior', bb, 'verify-behavior')]}
     </div>
     {holdRow(p)}
-    {sweep(run)}
+    {node(run)}
   </div>
 }
 
@@ -175,9 +174,7 @@ function gateCard(p: SpineProps, g: UnitMergeGate) {
     <span key="l" className="fc-vf-l">{'Merge Gate'}</span>,
     <span key="w" className="fc-vf-ck-pill" data-tone={g.tone}>{g.pill}</span>
   ], `Merge Gate ${g.pill}`)
-  return <CheckGroupCard key="gate" node="gate" className="fc-vf-gate" cols={3} tone={g.tone} running={run} head={head} label="Merge Gate" cells={[gateCell(g.ci), gateCell(g.reviews), gateCell(g.branch)]} announce={`Merge Gate ${g.pill}: CI ${g.ci.value}, Reviews ${g.reviews.value}, Branch ${g.branch.value}`} data={{ 'data-state': p.flow.gate.state, 'data-pill': g.pill.toLowerCase() }}>
-    {sweep(run)}
-  </CheckGroupCard>
+  return <CheckGroupCard key="gate" node="gate" className="fc-vf-gate" cols={3} tone={g.tone} running={run} head={head} label="Merge Gate" cells={[gateCell(g.ci), gateCell(g.reviews), gateCell(g.branch)]} announce={`Merge Gate ${g.pill}: CI ${g.ci.value}, Reviews ${g.reviews.value}, Branch ${g.branch.value}`} data={{ 'data-state': p.flow.gate.state, 'data-pill': g.pill.toLowerCase() }} />
 }
 
 function gateStage(p: SpineProps) {
@@ -192,7 +189,7 @@ function gateStage(p: SpineProps) {
   ]
   return <div key="gate" className="fc-vf-stage" data-node="gate" data-state={p.flow.gate.state} data-tone={tone} data-running={running(run)}>
     {stageBtn(p, 'gate', content, g.sub ? `${g.label} ${g.sub}` : g.label)}
-    {sweep(run)}
+    {node(run)}
   </div>
 }
 

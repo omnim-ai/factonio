@@ -1,5 +1,5 @@
 // Rendered sidebar Signal Spine: stage details open inline beneath their stage, running
-// stages wear a wrapped sweep, the Mechanical Verification stage is a local 2-check-group grid with a structured
+// stages wear a 3x3 Raster Scan spine node, the Mechanical Verification stage is a local 2-check-group grid with a structured
 // breakdown (the blocking check group holds, validated head SHA), the live Merge Gate card carries CI, and popover
 // card rows keep a chevron.
 import { describe, expect, test } from 'bun:test'
@@ -236,6 +236,15 @@ describe('live Merge Gate card', () => {
     expect(strings(u).join(' ')).not.toMatch(/\.hermes|\/home\//)
   })
 
+  test('a running CI scans on the gate spine node and in its CI cell only', () => {
+    const running = snap(91, { ci: checksOf(['lint', 'pass'], ['unit tests', 'running']), ready_to_merge: false })
+    const u = unitByKey(mount(undefined, [running]).tree, 'pr:acme/api#91')
+    const g = get(u, hasCls('fc-vf-gate'))
+    expect(g.props['data-running']).toBe('true')
+    const scans = findAll(g, byCls('fc-mtx')).map(h => (h.anc.at(-1)?.props['className'] === 'fc-vf-node' ? 'node' : h.anc.at(-2)?.props['data-check']))
+    expect(scans).toEqual(['ci', 'node'])
+  })
+
   test('an unreachable forge reads Unknown, warns and never leaves a green badge', () => {
     const { tree } = mount()
     const u = unitByKey(tree, 'pr:acme/api#92')
@@ -414,7 +423,7 @@ describe('live Merge Gate card', () => {
   })
 })
 
-describe('inline stage details, running sweeps and popover chevrons', () => {
+describe('inline stage details, running Raster Scans and popover chevrons', () => {
   const cards = [
     c({ id: 'def', phase: 'define', status: 'running', title: '[define] spine', at: 0 }),
     c({ id: 'i1', phase: 'implement', title: '[implement] one', pr: pr(7), at: 1 }),
@@ -451,26 +460,34 @@ describe('inline stage details, running sweeps and popover chevrons', () => {
     }
   })
 
-  test('every running stage and the framing strip wear exactly one wrapped sweep', () => {
+  test('every running stage wears exactly one spine-node Raster Scan; running cells and ledger rows wear their own', () => {
     const { tree } = open()
+    // [data-running, spine nodes, Raster Scans]
     const runOf = (unit: HostNode, node: string) => {
       const h = get(unit, n => n.props['data-node'] === node, node)
-      return [h.props['data-running'] ?? null, findAll(h, byCls('fc-vf-sweep-wrap')).length]
+      return [h.props['data-running'] ?? null, findAll(h, byCls('fc-vf-node')).length, findAll(h, byCls('fc-mtx')).length]
     }
     const u7 = unitByKey(tree, 'pr:acme/api#7')
-    // The unified Verify card wears the one sweep; its running cells keep `data-running` without their own.
-    expect(runOf(u7, 'verify')).toEqual(['true', 1])
-    expect(runOf(u7, 'code')).toEqual(['true', 0])
-    expect(runOf(u7, 'behavior')).toEqual(['true', 0])
-    expect(runOf(u7, 'build')).toEqual([null, 0])
-    expect(runOf(u7, 'gate')).toEqual([null, 0])
-    expect(runOf(unitByKey(tree, 'pr:acme/api#9'), 'build')).toEqual(['true', 1])
-    const bare = findAll(tree, byCls('fc-vf-sweep')).filter(h => h.anc[h.anc.length - 1]?.props['className'] !== 'fc-vf-sweep-wrap')
-    expect(bare.length).toBe(0)
-    // The framing ledger has no outer sweep: its running row wears the one sweep.
+    // The unified Verify card wears the one spine node; its running cells swap their ring for a Raster Scan.
+    expect(runOf(u7, 'verify')).toEqual(['true', 1, 3])
+    expect(runOf(u7, 'code')).toEqual(['true', 0, 1])
+    expect(runOf(u7, 'behavior')).toEqual(['true', 0, 1])
+    expect(runOf(u7, 'build')).toEqual([null, 0, 0])
+    // A quiet Merge Gate card Waiting on CI neither wears a spine node nor scans its pending CI cell.
+    expect(runOf(u7, 'gate')).toEqual([null, 0, 0])
+    expect(runOf(unitByKey(tree, 'pr:acme/api#9'), 'build')).toEqual(['true', 1, 1])
+    // Every spine node is a hidden knockout holding exactly one 9-dot hidden Raster Scan.
+    const nodes = findAll(tree, byCls('fc-vf-node'))
+    expect(nodes.length).toBeGreaterThan(0)
+    for (const h of nodes) {
+      const mtx = findAll(h.node, byCls('fc-mtx'))
+      expect([h.node.props['aria-hidden'], mtx.length, mtx[0]?.node.props['aria-hidden'], findAll(mtx[0]?.node ?? null, n => n.type === 'i').length]).toEqual(['true', 1, 'true', 9])
+    }
+    // No legacy sweep anywhere; the framing ledger's running row wears the Raster Scan in its dot slot.
+    expect(findAll(tree, n => /sweep/.test(String(n.props['className'] ?? ''))).length).toBe(0)
     const frame = get(tree, byCls('fc-sb-frame'))
-    const sweeps = findAll(frame, byCls('fc-vf-sweep-wrap')).map(h => h.anc[h.anc.length - 1]?.props['className'])
-    expect([frame.props['data-running'] ?? null, sweeps]).toEqual([null, ['fc-sb-lg-row']])
+    const scans = findAll(frame, byCls('fc-mtx')).map(h => [h.anc[h.anc.length - 1]?.props['className'], h.anc[h.anc.length - 1]?.props['data-tone']])
+    expect([frame.props['data-running'] ?? null, scans]).toEqual([null, [['fc-sb-lg-row', 'run']]])
   })
 
   test('card rows in the Build, Code and Behavior popovers keep a toggling chevron', () => {
@@ -505,17 +522,18 @@ describe('framing strip', () => {
     const m = mountWith(kind, cards)
     const f = find(m.render(), byCls('fc-sb-frame'))
     if (f === null) return null
-    // [the running row's tone, its sweeps]: one breathing dot + one clipped sweep per running ledger row, none on the strip.
-    const sweeps = findAll(f.node, byCls('fc-vf-sweep-wrap'))
-    expect(sweeps.every(h => h.anc[h.anc.length - 1]?.props['data-tone'] === 'run')).toBe(true)
+    // [the running row's tone, its Raster Scans]: each running ledger row swaps its dot for one Raster Scan, never a sweep.
+    const scans = findAll(f.node, byCls('fc-mtx'))
+    expect(scans.every(h => h.anc[h.anc.length - 1]?.props['data-tone'] === 'run')).toBe(true)
     expect(f.node.props['data-running']).toBeUndefined()
-    return [findAll(f.node, n => n.props['className'] === 'fc-sb-lg-row' && n.props['data-tone'] === 'run').length ? 'true' : null, sweeps.map(h => [h.node.props['aria-hidden'], find(h.node, byCls('fc-vf-sweep')) !== null])]
+    expect(findAll(f.node, n => /sweep/.test(String(n.props['className'] ?? ''))).length).toBe(0)
+    return [findAll(f.node, n => n.props['className'] === 'fc-sb-lg-row' && n.props['data-tone'] === 'run').length ? 'true' : null, scans.map(h => [h.node.props['aria-hidden'], findAll(h.node, n => n.type === 'i').length, find(h.anc[h.anc.length - 1] ?? null, byCls('fc-sb-sdot')) !== null])]
   }
   const define = (status = 'done') => c({ id: 'fd', phase: 'define', status, title: '[define] x' })
   const design = (status: string) => c({ id: 'fg', phase: 'design', status, title: '[design] x', at: 1 })
 
   test('runs (on the ledger row) for a running Define, a running Design and a pending investigation report', () => {
-    const running = ['true', [['true', true]]]
+    const running = ['true', [['true', 9, false]]]
     expect(frameOf('feature', [define('running')])).toEqual(running)
     expect(frameOf('feature', [define(), design('running')])).toEqual(running)
     expect(frameOf('investigate', [define('running')])).toEqual(running)
@@ -538,7 +556,7 @@ describe('collapsed Two-Line Signal Header', () => {
     const hit = find(sec, byCls(cls))
     return hit === null ? null : normText(hit.node)
   }
-  const badgeOf = (badge: HostNode | undefined) => (badge ? [normText(badge), badge.props['data-tone'], find(badge, byCls('fc-sb-sdot')) !== null] : null)
+  const badgeOf = (badge: HostNode | undefined) => (badge ? [normText(badge), badge.props['data-tone'], find(badge, byCls('fc-mtx')) !== null] : null)
   function header(tree: unknown) {
     const sec = ws(tree)
     return {
@@ -550,7 +568,8 @@ describe('collapsed Two-Line Signal Header', () => {
       note: row2Text(sec, 'fc-sb-ws-phase-note'),
       breakdown: row2Text(sec, 'fc-sb-ws-breakdown'),
       modes: findAll(sec, hasCls('fc-sb-mode')).map(h => [h.node.props['className'], h.node.props['data-mode']]),
-      sweep: findAll(sec, byCls('fc-sb-ws-sweep-wrap')).map(h => [h.node.props['aria-hidden'], find(h.node, byCls('fc-sb-ws-sweep')) !== null]),
+      sweep: findAll(sec, n => /sweep/.test(String(n.props['className'] ?? ''))).length,
+      sdot: findAll(sec, byCls('fc-sb-sdot')).length,
       attn: optNorm(sec, 'fc-sb-attn-sub'),
       count: find(sec, byCls('fc-sb-ws-count')) !== null,
     }
@@ -567,7 +586,7 @@ describe('collapsed Two-Line Signal Header', () => {
     expect(header(tree)).toEqual({
       open: 'false', row1: ['fc-sb-ico fc-sb-chev', 'fc-sb-ws-label', 'fc-sb-badge'], badge: ['Attention', 'bad', false],
       segs: ['bad', 'run', 'unspawned'], frac: '0/3 units', note: '', breakdown: '1 rejected · 1 building · 1 awaiting build',
-      modes: [['fc-sb-mode fc-sb-mode--quiet', 'refactor']], sweep: [], attn: 'Code Check rejected #171: missing alias guard', count: false,
+      modes: [['fc-sb-mode fc-sb-mode--quiet', 'refactor']], sweep: 0, sdot: 0, attn: 'Code Check rejected #171: missing alias guard', count: false,
     })
     // The attention subtitle still expands the workstream.
     fire(find(tree, byCls('fc-sb-attn-sub')))
@@ -580,20 +599,22 @@ describe('collapsed Two-Line Signal Header', () => {
       const m = mountWith('refactor', [rejected[0], c({ ...rejected[1], last_error: null, ...extra }), rejected[2]], [], { planned_units: 3 })
       const tree = toggle(m)
       const h = header(tree)
-      expect([h.open, h.badge, h.sweep, h.attn]).toEqual(['false', ['Attention', 'bad', false], [], line])
+      expect([h.open, h.badge, h.sweep, h.attn]).toEqual(['false', ['Attention', 'bad', false], 0, line])
       expect(find(tree, byCls('fc-sb-attn-sub'))?.node.props['data-tone']).toBe('bad')
       fire(find(tree, byCls('fc-sb-attn-sub')))
       expect(header(m.render()).open).toBe('true')
     }
   })
 
-  test('a running workstream breathes in its badge and sweeps; expanding folds Row 2, badge and sweep away', () => {
+  test('a running workstream scans in its badge with no sweep; expanding folds Row 2 and the badge away', () => {
     const m = mountWith('refactor', [rejected[2]], [], { planned_units: null })
     const tree = toggle(m)
-    expect(header(tree)).toMatchObject({ open: 'false', badge: ['In progress', 'run', true], segs: ['run'], frac: '0/1 unit', breakdown: '1 building', sweep: [['true', true]] })
+    expect(header(tree)).toMatchObject({ open: 'false', badge: ['In progress', 'run', true], segs: ['run'], frac: '0/1 unit', breakdown: '1 building', sweep: 0, sdot: 0 })
+    const scan = get(get(ws(tree), byCls('fc-sb-badge')), byCls('fc-mtx'))
+    expect([scan.props['aria-hidden'], findAll(scan, n => n.type === 'i').length]).toEqual(['true', 9])
     expect(header(toggle(m))).toEqual({
       open: 'true', row1: ['fc-sb-ico fc-sb-chev', 'fc-sb-ws-label', 'fc-sb-mode fc-sb-mode--quiet'], badge: null, segs: [], frac: null, note: null, breakdown: null,
-      modes: [['fc-sb-mode fc-sb-mode--quiet', 'refactor']], sweep: [], attn: null, count: false,
+      modes: [['fc-sb-mode fc-sb-mode--quiet', 'refactor']], sweep: 0, sdot: 0, attn: null, count: false,
     })
   })
 
@@ -604,7 +625,7 @@ describe('collapsed Two-Line Signal Header', () => {
     const planned = header(mountWith('feature', [define], [], { planned_units: 2 }).render())
     expect([planned.badge, planned.segs, planned.frac, planned.breakdown]).toEqual([['Waiting', 'wait', false], ['unspawned', 'unspawned'], '0/2 units', '2 awaiting build'])
     const running = header(toggle(mountWith('feature', [c({ ...define, status: 'running' })])))
-    expect([running.badge, running.note, running.sweep.length]).toEqual([['In progress', 'run', true], 'Define running · no units yet', 1])
+    expect([running.badge, running.note, running.sweep]).toEqual([['In progress', 'run', true], 'Define running · no units yet', 0])
   })
 
   // The collapsed Row 1 badge and note of a workstream, collapsing it first when it renders open.
@@ -646,7 +667,7 @@ describe('collapsed Two-Line Signal Header', () => {
     expect(css).toContain('.fc-sb-ws:hover > .fc-sb-ws-head > .fc-sb-ws-archive, .fc-sb-ws:focus-within > .fc-sb-ws-head > .fc-sb-ws-archive { width: 22px;')
     expect(css).toMatch(/@media \(hover: none\) \{ \.fc-sb-ws-head > \.fc-sb-ws-archive\[aria-expanded="false"\] \{ width: 22px;/)
     expect(css).toMatch(/\.fc-sb-badge\[data-tone="run"\] \{[^}]*var\(--fc-sb-run\)[^}]*\}/)
-    expect(css).toMatch(/prefers-reduced-motion: reduce\) \{[^@]*\.fc-sb \.fc-sb-ws-sweep::after, \.fc-sb \.fc-sb-badge > \.fc-sb-sdot \{ animation: none; \}/)
+    expect(css).toMatch(/prefers-reduced-motion: reduce\) \{[^@]*\.fc-sb \.fc-mtx > i \{ animation: none; opacity: 0\.85; \}/)
     expect(css.match(/\.fc-sb-ws[-\w]*[^{]*\{[^}]*ui-accent/g)).toBeNull()
   })
 
@@ -747,8 +768,7 @@ describe('framing Inline Ledger', () => {
     expect([STYLES.match(/\.fc-sb-pill \{/g)?.length, STYLES.includes('.fc-sb-lpill[data-tone="bad"]')]).toEqual([1, true])
   })
 
-  test('framing styles: per-row clipped 1.5px sweep, narrow-rail model hiding and no outer frame sweep', () => {
-    expect(STYLES).toContain('.fc-sb-lg-row .fc-vf-sweep { height: 1.5px; }')
+  test('framing styles: narrow-rail model hiding and no outer frame running cue', () => {
     expect(STYLES).toMatch(/@container fc-sb \(max-width: 275px\) \{\s*\.fc-sb-lg-model \{ display: none; \}/)
     expect(STYLES).not.toContain('.fc-sb-frame[data-running')
     expect(STYLES).toContain('.fc-sb-lg-item[data-role="judge"] { border-top: 1px dashed')
@@ -781,5 +801,31 @@ describe('card rows without footer actions', () => {
     const foot = get(art, byCls('fc-sb-card-foot'))
     const kids = (foot.props['children'] as HostNode[]).filter(Boolean)
     expect([kids.some(k => k.props['data-action'] === 'open-change'), kids.at(-1)?.props['data-action'], topTail(art)]).toEqual([true, 'toggle-card', null])
+  })
+})
+
+describe('Raster Scan running cue styles', () => {
+  const css = STYLES.replace(/\/\*[\s\S]*?\*\//g, '')
+
+  test('a host-token 9.2px 3x3 grid whose dots step down to a quiet floor over 1.62s', () => {
+    expect(css).toContain('--fc-mtx-dim: 0.24;')
+    expect(css).toContain('.fc-mtx { display: inline-grid; grid-template-columns: repeat(3, 2.2px); grid-template-rows: repeat(3, 2.2px); gap: 1.3px; width: 9.2px; height: 9.2px; flex: none; color: var(--fc-tone, var(--fc-sb-run)); }')
+    expect(css).toContain('.fc-mtx > i { display: block; width: 2.2px; height: 2.2px; border-radius: 0.65px; background: currentColor; animation: fc-mtx-scan 1.62s ease-out infinite; }')
+    expect(css).toContain('@keyframes fc-mtx-scan { 0% { opacity: 1; } 24% { opacity: 0.5; } 46%, 100% { opacity: var(--fc-mtx-dim, 0.24); } }')
+  })
+
+  test('the dots light in serpentine order 1 2 3 6 5 4 7 8 9, 0.14s apart', () => {
+    const delays = [...css.matchAll(/\.fc-mtx > i:nth-child\((\d)\) \{ animation-delay: ([\d.]+)s; \}/g)].map(m => [Number(m[1]), Number(m[2])])
+    const order = [...delays].sort((a, b) => (a[1] ?? 0) - (b[1] ?? 0)).map(d => d[0])
+    expect(order).toEqual([1, 2, 3, 6, 5, 4, 7, 8, 9])
+    expect(delays.map(d => Math.round((d[1] ?? 0) * 100)).sort((a, b) => a - b)).toEqual([0, 14, 28, 42, 56, 70, 84, 98, 112])
+  })
+
+  test('reduced motion holds all nine dots steady; no sweep or breathing cue survives', () => {
+    expect(css).toMatch(/@media \(prefers-reduced-motion: reduce\) \{[^@]*\.fc-sb \.fc-mtx > i \{ animation: none; opacity: 0\.85; \}/)
+    expect(STYLES.match(/fc-vf-sweep|fc-sb-ws-sweep|fc-sb-sweep|fc-sb-breath/g)).toBeNull()
+    expect(css).toContain('.fc-sb-dot[data-status="running"][data-calm="true"] { animation: none; border: 0; background: var(--fc-sb-run); box-shadow: none; }')
+    // Non-phase controls keep their own motion.
+    for (const kf of ['@keyframes fc-sb-rot', '@keyframes fc-sb-slide', '@keyframes fc-sb-pulse', '@keyframes fc-spin']) expect(css).toContain(kf)
   })
 })

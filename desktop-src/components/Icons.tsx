@@ -78,6 +78,17 @@ export function SbIcon({ name, className = '', label }: { name: string; classNam
   </svg>
 }
 
+// The 3x3 micro-LED Raster Scan running cue: nine dots lit in a serpentine order (styles.ts `.fc-mtx`).
+const MTX_DOTS = [0, 1, 2, 3, 4, 5, 6, 7, 8] as const
+
+export function RasterScan() {
+  return <span className="fc-mtx" aria-hidden="true">{MTX_DOTS.map(i => <i key={i} />)}</span>
+}
+
+/** A running stage's spine node: the Raster Scan on an opaque knockout that breaks the rail around it. */
+export function SpineNode() {
+  return <span className="fc-vf-node" aria-hidden="true"><RasterScan /></span>
+}
 
 // Semantic Git glyphs (16px grid, 1.5 stroke, currentColor) for units and the Merge Gate / Publish PR
 // stage: an open pull request, a merged one, or a local branch. `data-tone` colours them by state.

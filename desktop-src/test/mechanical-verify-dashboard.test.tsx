@@ -340,7 +340,13 @@ function readUnit(u: HostNode) {
     nodes: f ? findAll(f, n => typeof n.props['data-node'] === 'string').map(x => [x.node.props['data-node'], x.node.props['data-state'] ?? null]) : [],
     checks: f ? checksOf(u, f) : null,
     spinners: findAll(u, n => ['fc-vf-spin', 'fc-sb-spin'].includes(String(n.props['className']))).length,
-    sweeps: findAll(u, byCls('fc-vf-sweep')).length,
+    sweeps: findAll(u, n => /sweep/.test(String(n.props['className'] ?? ''))).length,
+    // Where each Raster Scan sits: the stage wearing a spine node, or the data-node / data-check of its cell.
+    scans: findAll(u, byCls('fc-mtx')).map(h => {
+      const host = h.anc.at(-1)
+      if (host?.props['className'] === 'fc-vf-node') return `node:${h.anc.at(-2)?.props['data-node']}`
+      return String(h.anc.findLast(a => typeof a.props['data-check'] === 'string' || typeof a.props['data-node'] === 'string')?.props['data-check'] ?? h.anc.findLast(a => typeof a.props['data-node'] === 'string')?.props['data-node'])
+    }),
   }
 }
 
@@ -397,16 +403,16 @@ describe('rendered sidebar pipeline', () => {
     const unit = must(find(r.tree, n => n.props['data-unit'] === 'pr:acme/api#88')).node
     const hold = findAll(unit, byCls('fc-vf-hold'))
     expect(hold.map(h => [h.node.props['data-tone'], h.node.props['data-stage'], normText(h.node)])).toEqual([['warn', 'gate', 'Held until CI passes Merge Gate']])
-    expect(w.sweeps).toBe(0)
+    expect([w.sweeps, w.scans]).toEqual([0, []])
   })
 
-  test('an earned fast-path covers Behavior and the running Verify card is the only live cue', () => {
+  test('an earned fast-path covers Behavior and the running Verify card and Code cell are the only live cues', () => {
     const f = must(render().units['pr:acme/api#84'])
     const fc = must(f.checks)
     expect([f.state, f.held, fc.fast, fc.word]).toEqual(['running', null, 'true', 'Fast-path'])
     expect(f.nodes).toEqual([['build', 'done'], ['checks', null], ['verify', null], ['code', 'running'], ['behavior', 'fast'], ['gate', 'pending']])
     expect(fc.why).toEqual(['Behavior Check covered by Harness', null])
-    expect([f.spinners, f.sweeps]).toEqual([0, 1])
+    expect([f.spinners, f.sweeps, f.scans]).toEqual([0, 0, ['code', 'node:verify']])
   })
 
   test('a null / invalid Harness status inside a passing mechanical-only receipt fails closed', () => {
@@ -417,6 +423,8 @@ describe('rendered sidebar pipeline', () => {
       expect([f.held, fc.fast, fc.word]).toEqual(['pending', null, 'Running'])
       expect(f.nodes).toEqual([['build', 'done'], ['checks', null], ['verify', null], ['code', 'running'], ['behavior', 'held'], ['gate', 'pending']])
       expect(fc.rows[0]).toEqual(['harness', 'pending', 'Harness Waiting : waiting'])
+      // The pending Harness fallback scans in its cell and on the running Mechanical Verification spine node.
+      expect([f.sweeps, f.scans]).toEqual([0, ['harness', 'node:checks', 'code', 'node:verify']])
       expect(fc.breakdown[0]).toEqual(['harness', 'pending', 'true', 'Harness Waiting'])
       expect(fc.why).toEqual(['Held Waiting for the Harness', 'status'])
       const node = must(findAll(render({ mechanical_verifications: bad }).tree, byCls('fc-sb-unit')).find(h => h.node.props['data-unit'] === 'pr:acme/api#84')).node

@@ -1,6 +1,6 @@
 // Rendered sidebar spine layout (decision d_a7151adfb67f): stage detail strips hold only current-round
 // cards, disclosure ids stay unique and injective, private-barrier strings and raw ids never
-// render, unresolved panel consensus never reads passed, a running unit keeps one calm sweep,
+// render, unresolved panel consensus never reads passed, a running unit keeps one calm Raster Scan node,
 // merged (post-rebase) units keep their verified checks, a pre-PR next unit stays its own unit,
 // and display copy says Build / Code Check / Behavior Check. Pure derivations live in pure/*.test.ts.
 import { describe, expect, test } from 'bun:test'
@@ -439,11 +439,13 @@ describe('calm running unit', () => {
     c({ id: 'sd', workstream: T, phase: 'verify-diff', status: 'running', title: '[verify-diff] sd', pr: p, parents: ['si'], at: 2 }),
     c({ id: 'sb', workstream: T, phase: 'verify-blackbox', status: 'ready', title: '[verify-blackbox] sb', pr: p, parents: ['si'], at: 3 }),
   ]
-  // Running cues: the Verify card's 1px sweep + breathing dot only; never a rotating spinner.
+  // Running cues: the Verify card's spine-node Raster Scan and its running cell's; never a sweep or a rotating spinner.
   const live = (node: HostNode) => ({
-    sweeps: findAll(node, byCls('fc-vf-sweep')).length,
+    sweeps: findAll(node, n => /sweep/.test(String(n.props['className'] ?? ''))).length,
     spins: findAll(node, n => /(?:^|\s)fc-(?:sb-|vf-)?spin(?:\s|$)/.test(String(n.props['className'] ?? ''))).length,
     runCells: findAll(node, n => n.props['className'] === 'fc-vf-cell' && n.props['data-tone'] === 'run').map(h => h.node.props['data-node']),
+    nodes: findAll(node, byCls('fc-vf-node')).map(h => [h.anc.at(-1)?.props['data-node'], findAll(h.node, byCls('fc-mtx')).length]),
+    scans: findAll(node, byCls('fc-mtx')).map(h => h.anc.findLast(a => a.props['data-node'] !== undefined)?.props['data-node']),
   })
   const unitView = (tree: unknown) => {
     const u = get(tree, byCls('fc-sb-unit'))
@@ -451,13 +453,13 @@ describe('calm running unit', () => {
     return { open: u.props['data-open'], unit: live(u), head: live(head), git: gitOf(head), badge: normText(get(head, byCls('fc-sb-badge'))) }
   }
 
-  test('an expanded running unit uses one calm sweep and no spinner', () => {
+  test('an expanded running unit scans on its Verify spine node and running Code cell, with no sweep or spinner', () => {
     const m = mount(cards)
     let tree = m.render()
     const e = unitView(tree)
     expect(e.open).toBe('true')
-    // Only the running Code cell animates (1px sweep + breathing dot); nothing rotates.
-    expect(e.unit).toEqual({ sweeps: 1, spins: 0, runCells: ['code'] })
+    // Only the Verify stage node and its running Code cell scan; nothing sweeps or rotates.
+    expect(e.unit).toEqual({ sweeps: 0, spins: 0, runCells: ['code'], nodes: [['verify', 1]], scans: ['code', 'verify'] })
     expect([e.git, e.badge]).toEqual([['pr', 'run'], 'Verifying'])
     tree = selectStage(m, tree, 0, 'code')
     const dots = findAll(get(tree, byCls('fc-sb-detail')), byCls('fc-sb-dot')).map(h => [h.node.props['data-status'], h.node.props['data-calm'] ?? null, h.node.props['aria-label']])
@@ -469,7 +471,7 @@ describe('calm running unit', () => {
     fire(find(m.render(), byAttr('data-action', 'toggle-unit')))
     const f = unitView(m.render())
     expect(f.open).toBe('false')
-    expect(f.unit).toEqual({ sweeps: 0, spins: 0, runCells: [] })
+    expect(f.unit).toEqual({ sweeps: 0, spins: 0, runCells: [], nodes: [], scans: [] })
     expect([f.git, f.badge]).toEqual([['pr', 'run'], 'Verifying'])
   })
 })
@@ -553,8 +555,10 @@ describe('merged and passed units', () => {
     expect(normText(get(get(unitByKey(tree, 'pr:acme/api#91'), hasClass('fc-vf-gate')), byCls('fc-vf-ck-pill')))).toBe('Waiting')
     expect(flowOf(unitByKey(tree, 'pr:acme/api#90')).labels).toEqual(['Build', 'Mechanical Verification', 'AI Verification', 'Merged'])
     // The spine's SVGs: the 12px check group icons of the (Queued) Mechanical Verification grid, the 12px
-    // Code | Behavior cell icons, the 16px semantic Git icon on the gate stage and its CI | Reviews | Branch icons.
+    // Code | Behavior cell icons, the 16px semantic Git icon on the gate stage and its CI | Reviews | Branch icons
+    // (a quiet gate Waiting on CI keeps its static icons: no Raster Scan).
     expect(f.svgs).toEqual([...Array(4).fill(['fc-sb-i', '0 0 12 12']), ['fc-sb-git', '0 0 16 16'], ...Array(3).fill(['fc-sb-i', '0 0 12 12'])])
+    expect(findAll(unitByKey(tree, 'pr:acme/api#91'), byCls('fc-mtx'))).toEqual([])
   })
 
   test('a pre-PR next unit renders as its own unit beside the merged previous unit', () => {

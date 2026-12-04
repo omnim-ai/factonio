@@ -1,7 +1,7 @@
 import type { KeyboardEvent, MouseEvent, RefObject } from 'react'
 import { useEffect, useRef } from '../../api/runtime'
 import { Banner } from '../../components/Banner'
-import { Icon } from '../../components/Icons'
+import { Icon, RasterScan } from '../../components/Icons'
 import { ModePill } from '../../components/PrLink'
 import type { workstreamMode } from '../../pure/panels'
 import type { CollapsedProgress, CollapsedStatus, CollapsedWorkstreamView } from '../../pure/sidebar'
@@ -98,7 +98,7 @@ function headerTitle(ws: HeaderWorkstream, name: string | null | undefined) {
 
 function statusBadge({ text, tone }: CollapsedStatus) {
   return <span key="b" className="fc-sb-badge" data-tone={tone}>
-    {[tone === 'run' ? <span key="d" className="fc-sb-sdot" aria-hidden="true" /> : null, text]}
+    {[tone === 'run' ? <RasterScan key="d" /> : null, text]}
   </span>
 }
 
@@ -151,10 +151,8 @@ function headerToggle(p: HeaderProps, subId: string) {
   </button>
 }
 
-const runningSweep = () => <span key="sweep" className="fc-sb-ws-sweep-wrap" aria-hidden="true"><span className="fc-sb-ws-sweep" /></span>
-
 // Two-Line Signal Header: Row 1 chevron, title (the human-readable name when ready; raw slug in the
-// tooltip) and the collapsed status badge; collapsed Row 2 and the running sweep fold away on expand.
+// tooltip) and the collapsed status badge; collapsed Row 2 and the badge fold away on expand.
 // The Archive trigger (non-running workstreams only) and the collapsed attention subtitle stay.
 export function InitiativeHeader(p: HeaderProps) {
   const subId = `${p.bodyId}-attn`
@@ -163,7 +161,6 @@ export function InitiativeHeader(p: HeaderProps) {
       {headerToggle(p, subId)}
       {archiveToggleButton(p.archive)}
     </div>,
-    ...(!p.open && p.view.status.tone === 'run' ? [runningSweep()] : []),
     ...(p.subtitle ? [<AttentionSubtitleLine key="attn" id={subId} sub={p.subtitle} onToggle={p.onToggle} />] : [])
   ]
 }

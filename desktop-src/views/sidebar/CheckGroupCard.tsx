@@ -1,7 +1,7 @@
 import type { MouseEvent, ReactNode } from 'react'
 import { useEffect, useRef, useState } from '../../api/runtime'
 import { ariaBool } from '../../components/DiagStrip'
-import { Icon, SbIcon } from '../../components/Icons'
+import { Icon, RasterScan, SbIcon, SpineNode } from '../../components/Icons'
 import { CK_ICON, CK_SR, wordOf } from '../../pure/pipeline'
 
 // One check-group card anatomy (`.fc-vf-checks` header + `.fc-vf-ck-grid` cells) shared by Mechanical Verification
@@ -19,10 +19,11 @@ export interface CheckCellView {
 
 const slowAttr = (slow: boolean | undefined) => (slow ? 'true' : undefined)
 
-function CheckCellItem({ c }: { c: CheckCellView }) {
+// A pending cell scans only inside a running group (the Harness fallback); a quiet gate Waiting on CI stays static.
+function CheckCellItem({ c, live }: { c: CheckCellView; live: boolean }) {
   return <li className="fc-vf-ck" data-check={c.key} data-state={c.state} data-slow={slowAttr(c.slow)}>
     <span key="k" className="fc-vf-ck-k">
-      <SbIcon key="i" name={wordOf(CK_ICON, c.state) ?? 'dash'} />
+      {c.state === 'running' || (live && c.state === 'pending') ? <RasterScan key="i" /> : <SbIcon key="i" name={wordOf(CK_ICON, c.state) ?? 'dash'} />}
       <span key="t" className="t">{c.label}</span>
     </span>
     <span key="v" className="v">{c.value}</span>
@@ -47,7 +48,6 @@ export interface CheckGroupCardProps {
   data?: Readonly<Record<string, string | undefined>>
   /** A state summary announced politely to screen readers when it changes (never on mount or an unchanged poll). */
   announce?: string
-  children?: ReactNode
 }
 
 // A visually hidden polite live region outside the cell list: empty on mount, it takes the summary only on a change.
@@ -66,10 +66,10 @@ export function CheckGroupCard(p: CheckGroupCardProps) {
   return <div className={p.className ? `fc-vf-stage fc-vf-checks ${p.className}` : 'fc-vf-stage fc-vf-checks'} data-node={p.node} data-tone={p.tone} data-running={p.running ? 'true' : undefined} {...p.data}>
     {p.head}
     <ul key="g" className="fc-vf-ck-grid" data-cols={String(p.cols)} aria-label={p.label}>
-      {p.cells.map(c => <CheckCellItem key={c.key} c={c} />)}
+      {p.cells.map(c => <CheckCellItem key={c.key} c={c} live={p.running} />)}
     </ul>
     {p.announce === undefined ? null : <ChangeAnnouncer key="sr" text={p.announce} />}
-    {p.children}
+    {p.running ? <SpineNode key="node" /> : null}
   </div>
 }
 
