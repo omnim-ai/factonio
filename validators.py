@@ -518,7 +518,7 @@ def validate_cache_env_key(value: Any, field: str = "cache_env") -> str:
 def _rel_segments(value: Any) -> Optional[list[str]]:
     """The ``/`` segments of a normalized relative path, or None: no empty / ``.`` / ``..`` segment, leading or
     trailing ``/``, backslash, glob, brace, whitespace or shell metacharacter, at most `MAX_REL_PATH_LEN` long."""
-    if not isinstance(value, str) or not 0 < len(value) <= MAX_REL_PATH_LEN:
+    if not isinstance(value, str) or len(value) > MAX_REL_PATH_LEN:
         return None
     segments = value.split("/")
     if not all(_REL_SEGMENT_RE.fullmatch(s) and s not in (".", "..") for s in segments):
