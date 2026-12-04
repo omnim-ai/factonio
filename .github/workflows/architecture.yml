@@ -1,0 +1,115 @@
+name: Architecture
+
+# Keeps ARCHITECTURE.md honest: the on-demand component map (tools/generate_arch_map.py) must build cleanly with and
+# without the Desktop scan, the integrity check must find every layer named in the doc, and a pull request that changes
+# a C4 Level 2 container, store or seam file (or the Python layer spec) must update ARCHITECTURE.md or carry the
+# `no-arch-change` label.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: architecture-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  arch-map-and-parity:
+    name: Architecture map & doc parity
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read  # check out the sources to map
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1  # v7
+        with:
+          node-version: "22"
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d  # v10.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6  # v2.2.0
+        with:
+          bun-version: "1.4.4"
+      - name: Install Desktop TypeScript toolchain (devDependencies only)
+        run: bun install --frozen-lockfile --ignore-scripts
+      - name: Component map, stdlib only (python3 -S, no Desktop scan)
+        run: python3 -S tools/generate_arch_map.py --no-desktop --json > /dev/null
+      - name: Component map with the required Desktop scan (dependency-cruiser)
+        run: python3 tools/generate_arch_map.py --require-desktop --json > /dev/null
+      - name: ARCHITECTURE.md layer parity and documentation link integrity
+        run: uv run --with pyyaml python tools/check_repo_integrity.py
+
+  arch-doc-freshness:
+    name: ARCHITECTURE.md freshness
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.user.login != 'dependabot[bot]' &&
+      github.event.pull_request.draft == false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read  # diff the pull request against its base
+      pull-requests: read  # read the no-arch-change label
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify ARCHITECTURE.md updated or no-arch-change label set
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          PR: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          changed=$(git diff --name-only "$BASE...HEAD")
+          trigger=""
+          if grep -qE '^(plugin\.yaml|__init__\.py|dashboard/plugin_api\.py|ports\.py|registries\.py|store_kanban\.py|trail/store\.py|summaries/store\.py|desktop-src/index\.tsx|\.dependency-cruiser\.cjs)$' <<<"$changed"; then
+            trigger="a C4 Level 2 container, store or seam file changed"
+          elif grep -qxF 'tests/test_architecture_invariants.py' <<<"$changed"; then
+            base_src="$RUNNER_TEMP/arch-invariants-base.py"
+            git show "$BASE:tests/test_architecture_invariants.py" > "$base_src" 2>/dev/null || : > "$base_src"
+            # Exit 0 only when the AST of every top-level LAYER_ORDER / MODULE_LAYERS binding is unchanged, so
+            # formatting-only or unrelated test edits never trigger; any parse failure counts as a change.
+            if ! python3 - "$base_src" tests/test_architecture_invariants.py <<'PY'
+          import ast, sys
+
+          def layer_spec(path):
+              found = {}
+              for node in ast.parse(open(path, encoding="utf-8").read()).body:
+                  targets = [node.target] if isinstance(node, ast.AnnAssign) else getattr(node, "targets", [])
+                  for t in targets:
+                      if isinstance(t, ast.Name) and t.id in ("LAYER_ORDER", "MODULE_LAYERS"):
+                          found[t.id] = ast.dump(node.value) if node.value is not None else None
+              return found
+
+          sys.exit(0 if layer_spec(sys.argv[1]) == layer_spec(sys.argv[2]) else 1)
+          PY
+            then
+              trigger="LAYER_ORDER or MODULE_LAYERS changed in tests/test_architecture_invariants.py"
+            fi
+          fi
+          if [ -z "$trigger" ]; then
+            echo "No C4 Level 2 or layer-spec changes: skipped"
+            exit 0
+          fi
+          echo "Triggered: $trigger"
+          if grep -qxF 'ARCHITECTURE.md' <<<"$changed"; then
+            echo "ARCHITECTURE.md updated alongside the change"
+            exit 0
+          fi
+          if gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json labels -q '.labels[].name' | grep -qx no-arch-change; then
+            echo "no-arch-change label present: skipped"
+            exit 0
+          fi
+          echo "::error file=ARCHITECTURE.md::$trigger without updating ARCHITECTURE.md. Update its C4 Level 1/2 diagrams, tables or layer rules (see 'python3 tools/generate_arch_map.py'), or add the 'no-arch-change' label if the architecture is unchanged."
+          exit 1

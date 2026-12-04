@@ -1,5 +1,5 @@
-"""In-process tests for tools/check_repo_integrity.py manifest, skill-frontmatter and entrypoint checks, and for
-tools/generate_arch_map.py on temp fixture repositories."""
+"""In-process tests for tools/check_repo_integrity.py manifest, skill-frontmatter, ARCHITECTURE.md and entrypoint
+checks, and for tools/generate_arch_map.py on temp fixture repositories."""
 
 from __future__ import annotations
 
@@ -180,6 +180,66 @@ class TestCheckMarkdownLinks(_TmpRepo):
         integrity.check_markdown_links(errors)
         self.assertEqual(errors, ["Broken local link in THREAT_MODEL.md: 'missing/file.py'"])
 
+    def test_architecture_doc_links_are_checked_outside_code_fences(self) -> None:
+        self.write("ports.py", "")
+        self.write("ARCHITECTURE.md", "[ok](ports.py) [gone](trail/store.py)\n```bash\n[fenced](nope.py)\n```\n")
+        errors: list[str] = []
+        integrity.check_markdown_links(errors)
+        self.assertEqual(errors, ["Broken local link in ARCHITECTURE.md: 'trail/store.py'"])
+
+
+INVARIANTS = 'LAYER_ORDER: tuple[str, ...] = ("Foundation", "Config & Storage", "Adapters")\nMODULE_LAYERS = {}\n'
+VALID_ARCH_DOC = "# Arch\nFoundation, Config & Storage and Adapters.\nRun `python3 tools/generate_arch_map.py`.\n"
+
+
+class TestCheckArchitectureDoc(_TmpRepo):
+    def run_check(self, doc: str | None = VALID_ARCH_DOC, invariants: str | None = INVARIANTS) -> list[str]:
+        if doc is not None:
+            self.write("ARCHITECTURE.md", doc)
+        if invariants is not None:
+            self.write("tests/test_architecture_invariants.py", invariants)
+        errors: list[str] = []
+        integrity.check_architecture_doc(errors)
+        return errors
+
+    def test_valid_parity_passes(self) -> None:
+        self.assertEqual(self.run_check(), [])
+        self.assertEqual(self.run_check(invariants='LAYER_ORDER = ["Adapters"]\n'), [])
+
+    def test_missing_doc_is_reported_alone(self) -> None:
+        self.assertEqual(self.run_check(doc=None, invariants=None), ["Missing ARCHITECTURE.md"])
+
+    def test_missing_or_malformed_invariants_fail_closed(self) -> None:
+        unreadable = "Cannot read a non-empty string-literal LAYER_ORDER from tests/test_architecture_invariants.py"
+        cases = {
+            "missing": None, "syntax error": "LAYER_ORDER = (\n", "no binding": "MODULE_LAYERS = {}\n",
+            "empty": "LAYER_ORDER = ()\n", "non-literal": "LAYER_ORDER = tuple(NAMES)\n",
+            "non-string": 'LAYER_ORDER = ("Foundation", 1)\n', "blank name": 'LAYER_ORDER = ("Foundation", " ")\n',
+            "bare annotation": "LAYER_ORDER: tuple[str, ...]\n", "nul byte": 'LAYER_ORDER = ("Foundation",)\0\n',
+        }
+        for label, invariants in cases.items():
+            with self.subTest(label=label):
+                self.assertEqual(self.run_check(invariants=invariants), [unreadable])
+
+    def test_only_top_level_bindings_count_and_the_last_wins(self) -> None:
+        nested = INVARIANTS + 'def f():\n    LAYER_ORDER = ("Nope",)\n\n\nif X:\n    LAYER_ORDER = ("Nope",)\n'
+        self.assertEqual(self.run_check(invariants=nested), [])
+        rebound = INVARIANTS + 'LAYER_ORDER = ("Pure Core",)\n'
+        self.assertEqual(self.run_check(invariants=rebound), ["ARCHITECTURE.md does not name layer 'Pure Core' from LAYER_ORDER"])
+
+    def test_invariants_are_parsed_never_executed(self) -> None:
+        marker = self.root / "executed"
+        self.assertEqual(self.run_check(invariants=f"open({str(marker)!r}, 'w')\n{INVARIANTS}"), [])
+        self.assertFalse(marker.exists())
+
+    def test_each_missing_layer_and_tool_reference_is_reported(self) -> None:
+        self.assertEqual(self.run_check(doc="# Arch\nFoundation only; see tools/generate_arch_map.py\n"), [
+            "ARCHITECTURE.md does not name layer 'Config & Storage' from LAYER_ORDER",
+            "ARCHITECTURE.md does not name layer 'Adapters' from LAYER_ORDER",
+        ])
+        self.assertEqual(self.run_check(doc=VALID_ARCH_DOC.replace("tools/generate_arch_map.py", "the map tool")),
+                         ["ARCHITECTURE.md does not reference tools/generate_arch_map.py"])
+
 
 class TestMain(unittest.TestCase):
     def run_main(self, root: Path) -> tuple[int, str, str]:
@@ -202,6 +262,7 @@ class TestMain(unittest.TestCase):
         self.assertIn("ERROR: Missing dashboard/manifest.json\n", err)
         self.assertIn("ERROR: Missing skill file: skills/build/SKILL.md\n", err)
         self.assertIn("ERROR: Missing template: templates/python_architecture_invariants.py\n", err)
+        self.assertIn("ERROR: Missing ARCHITECTURE.md\n", err)
 
 
 ARCH_SPEC = '''LAYER_ORDER: tuple[str, ...] = ("Base", "Store", "Core", "Ops", "Edge")
