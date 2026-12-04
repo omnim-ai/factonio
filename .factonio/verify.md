@@ -4,7 +4,7 @@ Black-box playbook for Factonio `[verify:blackbox]` cards and humans. Run every 
 (Launch -> Doctor -> Drive -> Evidence -> Cleanup) against a fresh checkout of the change under test.
 This file describes how to run and observe the software; it is not implementation source.
 
-- Schema: `.factonio/harness.json` (schema_version 2)
+- Schema: `.factonio/harness.json` (schema_version 3)
 - Detected stack: hermes-plugin, github-actions, python, node
 - Generated at: 2026-11-28T21:30:15Z from `working tree`
 
