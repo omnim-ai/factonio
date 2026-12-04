@@ -30,7 +30,7 @@ from ..store_kanban import (
 )
 from ..validators import normalize_repo, validate_workstream_slug
 from ..vocabulary import CLOSE_CHANGE_REASONS, WORKER_PROFILE, scrub_loosening_hints
-from ..ports import CloseChangeReq
+from ..ports import CloseChangeReq, CloseChangeResult
 from .forge import FORGE_ERRORS, inspect_forge_change, is_github, repo_forge, repo_identity
 from .git_ops import gh_call_kwargs, gh_repo_arg, is_local_only_repo, local_only_error, repo_host
 
@@ -701,9 +701,17 @@ def _close_via_forge(run: _CloseRun, entry: dict[str, Any], number: int, reason:
         ))
     except FORGE_ERRORS as exc:
         return run.finish("error", "pr_close_failed", f"close failed: {exc}")
+    return _settle_forge_close(run, number, out)
+
+
+def _settle_forge_close(run: _CloseRun, number: int, out: CloseChangeResult) -> Optional[dict[str, Any]]:
+    """A closed change whose later step (branch deletion) failed keeps ``pr_closed`` but errors, archiving nothing."""
     if not (out.closed or out.already_closed):
         return run.finish("error", "pr_close_failed", f"close failed: {out.error}")
-    res.update(pr_closed=True, pr_already_closed=out.already_closed, state="CLOSED")
+    run.res.update(pr_closed=True, pr_already_closed=out.already_closed, state="CLOSED")
+    if out.error:
+        run.res["delete_branch"] = False
+        return run.finish("error", "pr_close_partial", f"change {number} {out.error}")
     return None
 
 

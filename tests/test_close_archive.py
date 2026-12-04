@@ -905,6 +905,52 @@ class TestCloseViaForge(_Base):
                 self.assertEqual(_statuses()["t_gl3"], "done")
         self.assertEqual([r["result"] for r in _rows("close_change")], ["refused", "error", "error", "error"])
 
+    def _glab_close(self, delete_rc: int) -> tuple[dict[str, Any], list[tuple[str, str]]]:
+        """`close_pr` through the real GitLab adapter close; only the ``glab`` transport is faked."""
+        from factonio.adapters.forges.gitlab import GitLabForgeAdapter
+        from factonio.ports import ChangeState
+        from factonio.repos import close_pr
+
+        mr = {"iid": 3, "state": "opened", "sha": SHA, "source_project_id": 42, "source_branch": "feat/a"}
+        calls: list[tuple[str, str]] = []
+
+        def glab(args: list[str], **_kw: Any) -> subprocess.CompletedProcess:
+            method, endpoint = args[2], args[3]
+            calls.append((method, endpoint))
+            if method == "PUT":
+                mr["state"] = "closed"
+            if method == "DELETE" and delete_rc:
+                return subprocess.CompletedProcess(args, delete_rc, "", "403 Forbidden: protected source branch")
+            return subprocess.CompletedProcess(args, 0, json.dumps(mr) if method == "GET" else "{}", "")
+
+        live = ChangeState(forge="gitlab", change_id=3, state="open", head_sha=SHA, head_branch="feat/a",
+                           base_branch="main", url=self.MR)
+        with mock.patch.object(GitLabForgeAdapter, "inspect_change", side_effect=[live]), \
+                mock.patch("factonio.adapters.forges.gitlab.run_glab", side_effect=glab), \
+                mock.patch("factonio.repos._run_gh", side_effect=AssertionError("gh")):
+            return close_pr("grp-sub-app", 3, delete_branch=True), calls
+
+    def test_branch_delete_failure_after_close_is_an_error_that_archives_nothing(self):
+        res, calls = self._glab_close(delete_rc=1)
+        self.assertEqual([m for m, _e in calls], ["GET", "PUT", "DELETE", "GET"])
+        self.assertEqual(calls[2][1], "projects/42/repository/branches/feat%2Fa")
+        self.assertEqual((res["ok"], res["closed"], res["refused"], res["pr_closed"], res["state"], res["delete_branch"]),
+                         (False, False, False, True, "CLOSED", False), res)
+        self.assertEqual(res["error"], "change 3 closed, but glab api branch failed: 403 Forbidden: protected source branch")
+        self.assertEqual((res["archived_card_ids"], _statuses()["t_gl3"]), ([], "done"))
+        row = _rows("close_change")[-1]
+        self.assertEqual((row["result"], row["evidence"]["gate"]["check"], row["evidence"]["change_closed"],
+                          row["evidence"]["archived_card_ids"]), ("error", "pr_close_partial", True, []))
+        self.assertIn("403 Forbidden: protected source branch", row["why"])
+
+    def test_clean_close_with_branch_delete_archives(self):
+        res, calls = self._glab_close(delete_rc=0)
+        self.assertEqual([m for m, _e in calls], ["GET", "PUT", "DELETE", "GET"])
+        self.assertEqual((res["ok"], res["closed"], res["pr_closed"], res["delete_branch"], res["error"]),
+                         (True, True, True, True, None), res)
+        self.assertEqual(res["archived_card_ids"], ["t_gl3"])
+        self.assertEqual(_rows("close_change")[-1]["result"], "abandoned")
+
     def test_local_forge_refuses_before_any_forge_call(self):
         from factonio.repos import add_repo, close_pr
         from tests._repo_fixtures import _commit, _git, _git_env
