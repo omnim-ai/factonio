@@ -88,6 +88,16 @@ def parse_hook_metadata_md(rest: str) -> dict[str, Any]:
     return meta
 
 
+SCHEMA_LINE_PREFIX = f"- Schema: `{HARNESS_DIR_NAME}/{HARNESS_JSON_NAME}` (schema_version "
+SCHEMA_LINE_RE = re.compile(r"^" + re.escape(SCHEMA_LINE_PREFIX) + r"[0-9]+\)$", re.MULTILINE)
+
+
+def update_verify_md_schema_line(md_text: str, version: int) -> str:
+    """``md_text`` with only its first generated ``- Schema: ... (schema_version N)`` line set to ``version``; every
+    other (hand-edited) line is kept byte-for-byte, and text without that line is returned unchanged."""
+    return SCHEMA_LINE_RE.sub(f"{SCHEMA_LINE_PREFIX}{version})", md_text, count=1)
+
+
 def render_verify_md(manifest: dict[str, Any]) -> str:
     """Render the canonical `.factonio/verify.md` playbook from a harness manifest."""
     phases = manifest.get("phases") or {}
@@ -98,7 +108,7 @@ def render_verify_md(manifest: dict[str, Any]) -> str:
         "(Launch -> Doctor -> Drive -> Evidence -> Cleanup) against a fresh checkout of the change under test.",
         "This file describes how to run and observe the software; it is not implementation source.",
         "",
-        f"- Schema: `{HARNESS_DIR_NAME}/{HARNESS_JSON_NAME}` (schema_version {HARNESS_SCHEMA_VERSION})",
+        f"{SCHEMA_LINE_PREFIX}{manifest.get('schema_version') or HARNESS_SCHEMA_VERSION})",
         f"- Detected stack: {', '.join(manifest.get('stack') or []) or 'unknown'}",
         f"- Generated at: {manifest.get('generated_at') or '-'} from `{manifest.get('base_commit') or 'working tree'}`",
         "",

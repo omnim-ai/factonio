@@ -379,7 +379,7 @@ class TestBootstrap(unittest.TestCase):
             self.assertLess(md.index("## Evidence"), md.index("## Cleanup"))
             self.assertIn("**integrity** (`static_check`, required): `true`", md)
             manifest = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
-            self.assertEqual(manifest["schema_version"], 2)
+            self.assertEqual(manifest["schema_version"], 3)
             self.assertEqual(manifest["base_commit"], head)
             self.assertEqual(set(manifest["phases"]), {"launch", "doctor", "drive", "evidence", "cleanup"})
             self.assertEqual(manifest["discovered_surfaces"]["routes"], ["GET /items", "POST /items/{item_id}"])
@@ -484,7 +484,7 @@ class TestDiscoverCheckHooks(unittest.TestCase):
             md_path.write_text(md_path.read_text(encoding="utf-8").replace("## Cleanup", "## Teardown"), encoding="utf-8")
             hj = repo / ".factonio" / "harness.json"
             manifest = json.loads(hj.read_text(encoding="utf-8"))
-            manifest["schema_version"] = 3
+            manifest["schema_version"] = 4
             manifest["feature_map"].append({"id": "ghost", "paths": ["ghost/**"]})
             hj.write_text(json.dumps(manifest), encoding="utf-8")
             chk = check_harness(str(repo))
@@ -693,7 +693,7 @@ class TestSurfaces(unittest.TestCase):
             register_tools(ctx)
             tool = ctx.tools["factonio_bootstrap_verify"]
             props = tool["schema"]["parameters"]["properties"]
-            self.assertEqual(props["action"]["enum"], ["init", "check", "show", "audit", "verify-trace", "run-mechanical-checks"])
+            self.assertEqual(props["action"]["enum"], ["init", "check", "show", "audit", "verify-trace", "run-mechanical-checks", "migrate"])
             for key in ("repo", "force", "dry_run", "hooks", "base_ref", "run_doctor", "run_hooks"):
                 self.assertIn(key, props)
             handler = tool["handler"]
@@ -1964,7 +1964,7 @@ PUBLIC = (
     "run_harness_hooks", "run_mechanical_verify_local", "show_harness", "split_sections", "summarize_harness_readonly",
     "summarize_hook_results", "validate_hooks", "validate_sensitivity_probes",
     "verify_formal_trace", "DEFAULT_SETUP_TIMEOUT", "MAX_SETUP_TIMEOUT", "normalize_setup_receipt",
-    "validate_setup_command", "validate_setup_timeout",
+    "validate_setup_command", "validate_setup_timeout", "SUPPORTED_HARNESS_SCHEMA_VERSIONS", "SUPPORTED_RUNTIME_RUNNERS", "V3_MANIFEST_KEYS", "V3_ONLY_MANIFEST_KEYS", "migrate_harness", "migrate_manifest_v2_to_v3", "normalize_setup_steps", "resolve_cache_env", "run_setup_steps", "validate_runtime", "validate_setup_steps", "validate_watched_files", "watched_file_matches",
 )
 
 

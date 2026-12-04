@@ -27,11 +27,14 @@ from .loosening import existed_at
 from .runtime import (
     ProgressCallback,
     discover_harness,
+    effective_stack_metadata,
+    execution_approval_kwargs,
     facade,
     git_common_dir,
     path_is_file,
     resolve_commit,
     resolve_repo,
+    run_setup_steps,
 )
 from .schema import (
     DEFAULT_HOOK_TIMEOUT,
@@ -41,13 +44,13 @@ from .schema import (
     VERIFY_MD_NAME,
     format_setup_failure_error,
     normalize_setup_receipt,
+    normalize_setup_steps,
     optional_unit_slug,
     safe_ref,
     sanitize_mutation_paths,
     scrub_worktree_paths,
     str_feature_map,
     validate_manifest,
-    validate_setup_command,
     validate_setup_timeout,
     validate_timeout,
 )
@@ -151,6 +154,7 @@ def _base_result(*, harness_present: bool, scenarios: Optional[list[dict[str, An
         "pure_core_globs": [],
         "public_errors": [],
         "setup": normalize_setup_receipt(None),
+        "watched_file_changes": [],
         "git_advisories": _unchecked_advisories(),
     }
 
@@ -444,7 +448,8 @@ def _harness_result(work: Path, base_ref: str, hidden: tuple[str, ...],
     approved under the registered checkout's ``approval_key`` (never the throwaway clone's path)."""
     checker = facade().check_harness
     chk = checker(str(work), run_doctor=True, run_hooks=True, run_read_only_probes=True, base_ref=base_ref,
-                  progress_cb=progress_cb, **supported_kwargs(checker, parallel_hooks=True, approval_key=approval_key))
+                  progress_cb=progress_cb, **supported_kwargs(checker, parallel_hooks=True, approval_key=approval_key,
+                                                              run_setup=False))
     flags = harness_flags(chk)
     required, results = hook_evidence(chk, timings=True)
     removed = _removed_harness_files(work, base_ref)
@@ -453,6 +458,7 @@ def _harness_result(work: Path, base_ref: str, hidden: tuple[str, ...],
         "flags": flags,
         "formal_spec": _formal_spec(chk, flags["formal_specs_in_sync"], hidden),
         "gate_loosening": _gate(chk.get("gate_loosening") or {}, removed, hidden),
+        "watched_file_changes": _watched(chk.get("watched_file_changes"), hidden),
         "required_hooks": required,
         "hook_results": results,
         "optional_hook_results": optional_hook_evidence(chk),
@@ -460,25 +466,36 @@ def _harness_result(work: Path, base_ref: str, hidden: tuple[str, ...],
     }
 
 
+def _watched(paths: Any, hidden: tuple[str, ...]) -> list[str]:
+    """Barrier-safe non-blocking ``watched_file_changes`` (each path sanitized like a public error)."""
+    return [public_error(str(p), hidden) for p in paths or []]
+
+
 def _absent_harness_result(work: Path, base_ref: str, hidden: tuple[str, ...]) -> dict[str, Any]:
     """No `.factonio/` file at HEAD: gate loosening vs ``base_ref`` still runs, so a harness removed since the base
     fails closed while a never-harnessed repository stays clean."""
-    gate = _gate(facade().detect_harness_gate_loosening(work, base_ref), _removed_harness_files(work, base_ref),
-                 hidden)
+    loosening = facade().detect_harness_gate_loosening(work, base_ref)
+    gate = _gate(loosening, _removed_harness_files(work, base_ref), hidden)
     gate["checked"] = True
-    return {"gate_loosening": gate, "public_errors": list(gate["findings"]) if gate["loosened"] else []}
+    return {"gate_loosening": gate, "public_errors": list(gate["findings"]) if gate["loosened"] else [],
+            "watched_file_changes": _watched(loosening.get("watched_file_changes"), hidden)}
 
 
-def _setup_plan(info: dict[str, Any]) -> Optional[tuple[list[str], int | float]]:
-    """``(argv, timeout)`` of the opt-in ``setup_command`` of a valid schema-v2 manifest, else ``None`` (zero-install;
-    an invalid manifest is left to fail `check_harness`)."""
+def _setup_plan(info: dict[str, Any]) -> Optional[dict[str, Any]]:
+    """``{steps, timeout, cache_env, legacy}`` of the setup of a valid manifest (a v2 ``setup_command`` as one
+    ``legacy`` root step, or the v3 ``setup_steps`` under their effective ``cache_env``), else ``None``
+    (zero-install; an invalid manifest is left to fail `check_harness`)."""
     manifest = info.get("manifest")
     if (not info.get("present") or info.get("manifest_error") or not isinstance(manifest, dict)
-            or "setup_command" not in manifest or validate_manifest(manifest)):
+            or validate_manifest(manifest)):
+        return None
+    steps = normalize_setup_steps(manifest)
+    if not steps:
         return None
     timeout = validate_setup_timeout(manifest["setup_timeout"]) if "setup_timeout" in manifest \
         else DEFAULT_SETUP_TIMEOUT
-    return validate_setup_command(manifest["setup_command"]), timeout
+    return {"steps": steps, "timeout": timeout, "cache_env": effective_stack_metadata(manifest)["cache_env"],
+            "legacy": "setup_steps" not in manifest}
 
 
 def _first_output_line(res: dict[str, Any]) -> str:
@@ -531,13 +548,14 @@ def _setup_mutation(work: Path, sha: str, index_before: Optional[str], public: t
             f"files such as dependencies): {paths}")
 
 
-def _approval_failure(work: Path, info: dict[str, Any], plan: Optional[tuple[list[str], int | float]],
+def _approval_failure(work: Path, info: dict[str, Any], plan: Optional[dict[str, Any]],
                       approval_key: Optional[str]) -> Optional[str]:
-    """Why the owner has not approved what Mechanical Verification would run in ``work`` (``setup_command``, Doctor, every hook and
-    read-only probe command) under the registered checkout's ``approval_key``, or ``None`` when approved."""
+    """Why the owner has not approved what Mechanical Verification would run in ``work`` (setup and its schema-v3
+    ``cache_env`` / ``runtime``, Doctor, every hook and read-only probe command) under the registered checkout's
+    ``approval_key``, or ``None`` when approved."""
     try:
         verdict = require_harness_approved(
-            work, approval_key=approval_key, setup_command=plan[0] if plan else None,
+            work, approval_key=approval_key, **execution_approval_kwargs(info["manifest"], plan["steps"] if plan else []),
             doctor_commands=info["phases"].get("doctor") or [], hooks=info["hooks"],
             read_only_probe_commands=read_only_commands(str_feature_map(info["manifest"])))
     except HarnessApprovalError as exc:
@@ -545,19 +563,21 @@ def _approval_failure(work: Path, info: dict[str, Any], plan: Optional[tuple[lis
     return None if verdict["approved"] else str(verdict["error"])
 
 
-def _run_setup(work: Path, sha: str, plan: tuple[list[str], int | float], public: tuple[PathSpellings, PathSpellings]
+def _run_setup(work: Path, sha: str, plan: dict[str, Any], public: tuple[PathSpellings, PathSpellings]
                ) -> tuple[dict[str, Any], Optional[str]]:
-    """``(setup receipt, public error or None)``: runs ``setup_command`` once in ``work`` with ``shell=False`` (its
+    """``(setup receipt, public error or None)``: runs the setup steps once in ``work`` with ``shell=False`` (their
     writes to the clone's private git state vanish with the clone), then fails closed unless the checked-out commit
     (tracked files, index, ``HEAD``, ``.factonio/``) is untouched. ``public`` is ``(worktree_paths, hidden)``."""
-    argv, timeout = plan
     index_before = _git_probe(work, _INDEX_LISTING)
-    res = facade()._run_command(argv, work, timeout)
-    setup = normalize_setup_receipt({**res, "ran": True, "status": "pass" if res.get("ok") is True else "fail"})
+    res = run_setup_steps(work, plan["steps"], plan["timeout"], cache_env=plan["cache_env"], legacy=plan["legacy"])
+    setup = normalize_setup_receipt(res)
+    if not setup["ok"] and res["error"]:
+        return setup, public_error(f"{res['error']}; {_FAILED_CLOSED}", public[1])
     if not setup["ok"]:
         return setup, format_setup_failure_error(
-            exit_code=setup["exit_code"], timed_out=setup["timed_out"], timeout=timeout,
-            first_output_line=_first_output_line(res), worktree_paths=public[0], hidden=public[1])
+            exit_code=setup["exit_code"], timed_out=setup["timed_out"], timeout=plan["timeout"],
+            first_output_line=_first_output_line(res), worktree_paths=public[0], hidden=public[1],
+            label=res["label"])
     mutation = _setup_mutation(work, sha, index_before, public)
     if mutation is None:
         return setup, None
@@ -752,6 +772,7 @@ def _scrub_worktree_paths(result: dict[str, Any], paths: PathSpellings, hidden: 
     ``formal_spec.errors`` or the ``git_advisories`` path lists and hints."""
     advisories = result["git_advisories"]
     for holder, key in ((result, "public_errors"), (result["gate_loosening"], "findings"),
-                        (result["formal_spec"], "errors"), *((advisories, k) for k in _ADVISORY_LISTS)):
+                        (result["formal_spec"], "errors"), (result, "watched_file_changes"),
+                        *((advisories, k) for k in _ADVISORY_LISTS)):
         holder[key] = [public_error(scrub_worktree_paths(str(text), paths), hidden) for text in holder.get(key) or []]
     return result

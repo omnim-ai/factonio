@@ -17,6 +17,7 @@ from .runtime import (
     audit_base,
     changed_files,
     discover_harness,
+    effective_stack_metadata,
     find_dead_globs,
     frozen_baseline_base,
     head_commit,
@@ -39,6 +40,7 @@ from .schema import (
     str_list,
     unchecked_gate,
     validate_manifest,
+    watched_file_warnings,
 )
 
 
@@ -130,6 +132,7 @@ def audit_harness_impl(repo_spec: str, *, base_ref: Optional[str] = None) -> dic
         "manifest_errors": [],
         "recommendations": [],
         "gate_loosening": unchecked_gate(base_ref),
+        "watched_file_changes": [],
     }
     if not info["present"]:
         return audit_missing_harness(result, root, base_ref, target["repo"], info.get("manifest_error"))
@@ -142,7 +145,7 @@ def audit_harness_impl(repo_spec: str, *, base_ref: Optional[str] = None) -> dic
     result["base_commit"] = base_sha
     result["base_source"] = base_source
 
-    changed = changed_files(root, base_sha) if is_git else []
+    changed = changed_files(root, base_sha, regenerable_dirs=audit_regenerable_dirs(manifest)) if is_git else []
     result["changed_files"] = changed
     audit_feature_drift(result, manifest, changed)
 
@@ -184,6 +187,15 @@ def audit_harness_impl(repo_spec: str, *, base_ref: Optional[str] = None) -> dic
     return _finalize_audit_result(result, root, info, target["repo"], base_ref, base_sha, is_git, doc_drifted)
 
 
+def audit_regenerable_dirs(manifest: Optional[dict[str, Any]]) -> list[str]:
+    """The effective schema-v3 ``regenerable_dirs`` whose untracked files are drift noise (``[]`` for v2 or an
+    invalid declaration, which `validate_manifest` reports)."""
+    try:
+        return list(effective_stack_metadata(manifest)["regenerable_dirs"])
+    except ValueError:
+        return []
+
+
 def _collect_manifest_errors(info: dict[str, Any], manifest: Optional[dict[str, Any]]) -> list[str]:
     """Schema errors of the discovered ``harness.json`` (or its load error) plus malformed `verify.md` hooks."""
     errors: list[str] = []
@@ -202,6 +214,7 @@ def _finalize_audit_result(result: dict[str, Any], root: Path, info: dict[str, A
     recs: list[str] = result["recommendations"]
     gate = audit_gate(root, base_ref, base_sha, is_git, result["head_commit"])
     result["gate_loosening"] = gate
+    result["watched_file_changes"] = watched_file_warnings(gate, result["warnings"])
     if gate["loosened"]:
         result["warnings"].extend(gate["findings"])
         recs.append(GATE_LOOSENING_RECOMMENDATION)

@@ -19,15 +19,20 @@ from .runtime import (
     ProgressCallback,
     audit_base,
     discover_harness,
+    effective_stack_metadata,
+    execution_approval_kwargs,
     facade,
     find_dead_globs,
     invariant_files,
     is_git_repo_path,
+    is_v3_manifest,
     resolve_repo,
     run_harness_hooks,
+    run_setup_steps,
     verify_md_hook_errors,
 )
 from .schema import (
+    DEFAULT_SETUP_TIMEOUT,
     EXTRA_SECTIONS,
     FORMAL_STATUS_RANK,
     HARNESS_DIR_NAME,
@@ -35,8 +40,11 @@ from .schema import (
     VERIFY_MD_NAME,
     fmt_cmd,
     formal_spec_hooks,
+    normalize_setup_receipt,
+    normalize_setup_steps,
     str_feature_map,
     validate_manifest,
+    watched_file_warnings,
 )
 
 
@@ -71,7 +79,8 @@ def check_run_hooks(root: Path, info: dict[str, Any], md_hook_errors: list[str],
     hooks_res = None
     try:
         hooks_res = run_harness_hooks(root, hooks=info["hooks"], base_ref=base_ref, progress_cb=progress_cb,
-                                      parallel_hooks=parallel_hooks, approval=approval)
+                                      parallel_hooks=parallel_hooks, approval=approval,
+                                      cache_env=effective_stack_metadata(info["manifest"])["cache_env"])
         warnings.extend(hooks_res["warnings"])
         for name in hooks_res["failed_required"]:
             errors.append(f"Required hook {name!r} failed")
@@ -110,8 +119,9 @@ def check_run_read_only_probes(root: Path, info: dict[str, Any], errors: list[st
 
 
 def check_approval(root: Path, info: dict[str, Any], runs: tuple[bool, bool, bool],
-                   approval_key: str) -> dict[str, Any]:
-    """One owner-approval verdict covering every Doctor command, hook and read-only probe command ``runs`` would execute."""
+                   approval_key: str, steps: Optional[list[dict[str, Any]]] = None) -> dict[str, Any]:
+    """One owner-approval verdict covering every Doctor command, hook and read-only probe command ``runs`` would
+    execute, plus the schema-v3 ``setup_steps`` (``steps``) and the ``cache_env`` / ``runtime`` they run under."""
     run_doctor, run_hooks, run_read_only_probes = runs
     try:
         return require_harness_approved(
@@ -119,9 +129,32 @@ def check_approval(root: Path, info: dict[str, Any], runs: tuple[bool, bool, boo
             doctor_commands=(info["phases"].get("doctor") or []) if run_doctor else None,
             hooks=info["hooks"] if run_hooks else None,
             read_only_probe_commands=read_only_commands(str_feature_map(info["manifest"])) if run_read_only_probes else None,
+            **execution_approval_kwargs(info["manifest"], steps or []),
         )
     except HarnessApprovalError as exc:
         return {"approved": False, "approval_key": approval_key, "error": str(exc)}
+
+
+def check_setup_plan(info: dict[str, Any], run_setup: bool) -> list[dict[str, Any]]:
+    """The schema-v3 ``setup_steps`` `check_harness` runs before Doctor, hooks and read-only probes (``[]`` without
+    ``run_setup``, e.g. when Mechanical Verification already ran them; a v2 ``setup_command`` runs only there)."""
+    manifest = info["manifest"]
+    return normalize_setup_steps(manifest) if run_setup and is_v3_manifest(manifest) else []
+
+
+def check_run_setup(root: Path, info: dict[str, Any], steps: list[dict[str, Any]], errors: list[str]
+                    ) -> Optional[dict[str, Any]]:
+    """Run ``steps`` (approved, before anything else) under the manifest's ``setup_timeout`` and effective
+    ``cache_env``; a failure is an error and nothing else runs."""
+    if not steps:
+        return None
+    manifest = info["manifest"]
+    res = run_setup_steps(root, steps, manifest.get("setup_timeout", DEFAULT_SETUP_TIMEOUT),
+                          cache_env=effective_stack_metadata(manifest)["cache_env"])
+    if not res["ok"]:
+        why = res["error"] or ("timed out" if res["timed_out"] else f"exited with code {res['exit_code']}")
+        errors.append(f"Setup failed ({res['label']}: {why}); Doctor, hooks and read-only probes were skipped")
+    return res
 
 
 def execution_blocker(manifest_errors: list[str], gate: dict[str, Any]) -> Optional[str]:
@@ -135,11 +168,13 @@ def execution_blocker(manifest_errors: list[str], gate: dict[str, Any]) -> Optio
 def check_harness(
     repo_spec: str, *, run_doctor: bool = False, run_hooks: bool = False, base_ref: Optional[str] = None,
     run_read_only_probes: bool = False, progress_cb: Optional[ProgressCallback] = None, parallel_hooks: bool = False,
-    approval_key: Optional[str] = None,
+    approval_key: Optional[str] = None, run_setup: bool = True,
 ) -> dict[str, Any]:
-    """Validate presence, required sections, manifest schema (v2 only), live globs, `formal_spec` staleness and
+    """Validate presence, required sections, manifest schema (v2 / v3), live globs, `formal_spec` staleness and
     gate loosening vs ``base_ref`` (default ``HEAD``); optionally run Doctor/hooks (concurrently with
-    ``parallel_hooks``) and the read-only probes. ``progress_cb`` receives `run_harness_hooks`'s best-effort
+    ``parallel_hooks``) and the read-only probes, preceded (``run_setup``) by the schema-v3 ``setup_steps``. Edits to
+    ``watched_files`` vs the base are reported as non-blocking ``watched_file_changes`` + a warning.
+    ``progress_cb`` receives `run_harness_hooks`'s best-effort
     per-hook progress events. Execution needs the owner's approval of the live command digest for
     ``approval_key`` (default: ``repo_spec``'s key); without it nothing runs and the check fails."""
     target = resolve_repo(repo_spec)
@@ -168,14 +203,20 @@ def check_harness(
     # hook failure.
     manifest_errors = manifest_errors + md_hook_errors + formal["manifest_errors"]
     approval = None
+    steps: list[dict[str, Any]] = []
     if run_doctor or run_hooks or run_read_only_probes:
+        steps = check_setup_plan(info, run_setup)
         approval = check_approval(root, info, (run_doctor, run_hooks, run_read_only_probes),
-                                  approval_key or resolve_approval_key(repo_spec))
+                                  approval_key or resolve_approval_key(repo_spec), steps)
         if not approval["approved"]:
             errors.append(approval["error"])
             run_doctor = run_hooks = run_read_only_probes = False
+            steps = []
     executes = run_doctor or run_hooks or run_read_only_probes
     pre_sha, pre_frozen = pre_execution_frozen_contract(root, gate, info["hooks"]) if executes else (None, {})
+    setup = check_run_setup(root, info, steps, errors)
+    if setup is not None and not setup["ok"]:
+        run_doctor = run_hooks = run_read_only_probes = False
     if run_doctor:
         doctor = check_run_doctor(root, info, errors, warnings, approval)
     if run_hooks:
@@ -188,6 +229,7 @@ def check_harness(
         gate = recheck_gate(root, base_ref, gate, pre_sha, pre_frozen)
     if gate["loosened"]:
         errors.extend(gate["findings"])
+    watched = watched_file_warnings(gate, warnings)
 
     valid = bool(info["present"]) and not errors
     return {
@@ -213,6 +255,8 @@ def check_harness(
         "hook_results": hooks_res,
         "read_only_probes_results": probes,
         "gate_loosening": gate,
+        "watched_file_changes": watched,
+        "setup": normalize_setup_receipt(setup),
         "formal_invariants": formal,
         "visual_baseline_changes": list(gate.get("visual_baseline_changes") or []),
     }

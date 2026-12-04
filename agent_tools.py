@@ -34,6 +34,7 @@ from .harness import (
     HOOK_KINDS,
     audit_harness,
     bootstrap_verify_harness,
+    migrate_harness,
     check_harness,
     run_mechanical_checks,
     show_harness,
@@ -1420,6 +1421,20 @@ def _harness_audit(repo: str, args: dict[str, Any]) -> dict[str, Any]:
     return audit_harness(repo, base_ref=args.get("base_ref") or None, **_domain_trail_kwargs(args))
 
 
+def _harness_migrate(repo: str, args: dict[str, Any]) -> dict[str, Any]:
+    dry_run = args.get("dry_run", False)
+    if not isinstance(dry_run, bool):
+        raise ValueError("dry_run must be a boolean")
+    if not dry_run and is_worker_profile():
+        raise PermissionError("action=migrate writes the owner's .factonio/ harness and is refused in the factonio "
+                              "worker profile and Kanban worker runs (nothing was written): preview it with "
+                              "dry_run=true, then the owner runs `hermes factonio harness migrate <repo>` and "
+                              "`hermes factonio harness approve <repo>`.")
+    ctx_args = _trail_context(args)
+    return migrate_harness(repo, dry_run=dry_run, workstream=ctx_args["workstream"] or None,
+                           card_id=ctx_args["card_id"] or None)
+
+
 _HARNESS_ACTIONS: dict[str, Callable[[str, dict[str, Any]], dict[str, Any]]] = {
     "init": _harness_init,
     "check": _harness_check,
@@ -1427,6 +1442,7 @@ _HARNESS_ACTIONS: dict[str, Callable[[str, dict[str, Any]], dict[str, Any]]] = {
     "audit": _harness_audit,
     "verify-trace": _harness_verify_trace,
     "run-mechanical-checks": _harness_run_mechanical_checks,
+    "migrate": _harness_migrate,
 }
 
 
@@ -1449,8 +1465,9 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
     name="factonio_bootstrap_verify",
     description=(
         "Manage a Repository's git-tracked Harness under `.factonio/` (`verify.md` "
-        "Launch/Doctor/Drive/Evidence/Cleanup playbook + Feature Map + Hooks, and `harness.json` schema v2; live "
-        "schema v1 / `invariant` hooks fail closed with a migration error). action=init auto-detects "
+        "Launch/Doctor/Drive/Evidence/Cleanup playbook + Feature Map + Hooks, and `harness.json` schema v2 or v3; live "
+        "schema v1 / `invariant` hooks fail closed with a migration error; action=migrate upgrades v2 to v3, owner-only "
+        "unless dry_run). action=init auto-detects "
         "stack/routes/CLI and writes it (refuses to overwrite unless force; dry_run previews; prove runs Doctor, "
         "required hooks, every formal_spec mutation_proof and an evidence-survival probe and fails closed with "
         "rollback, and is refused with model-supplied hooks or sensitivity_probes); check validates it (optionally running Doctor commands, hooks and run_read_only_probes read-only feature "
@@ -1472,11 +1489,14 @@ _BOOTSTRAP_VERIFY_TOOL = ToolSpec(
     parameters={
         "type": "object",
         "properties": {
-            "action": {"type": "string", "enum": ["init", "check", "show", "audit", "verify-trace", "run-mechanical-checks"],
+            "action": {"type": "string", "enum": ["init", "check", "show", "audit", "verify-trace", "run-mechanical-checks",
+                                                  "migrate"],
                        "default": "init"},
             "repo": {"type": "string", "description": "Registered Repository slug, 'owner/repo', or local checkout path."},
             "force": {"type": "boolean", "default": False, "description": "init: overwrite an existing harness."},
-            "dry_run": {"type": "boolean", "default": False, "description": "init: return generated content without writing."},
+            "dry_run": {"type": "boolean", "default": False,
+                        "description": "init / migrate: return generated or migrated content without writing "
+                        "(migrate writes are owner-only: refused in worker runs unless dry_run)."},
             "prove": {
                 "type": "boolean",
                 "default": False,

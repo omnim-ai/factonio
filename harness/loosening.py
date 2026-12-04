@@ -34,6 +34,7 @@ from .schema import (
     formal_spec_hooks,
     frozen_baseline_globs,
     glob_matches,
+    normalize_setup_steps,
     positive_int,
     safe_ref,
     str_list,
@@ -44,6 +45,7 @@ from .schema import (
     valid_positive_number,
     validate_formal_spec_meta,
     validate_ref,
+    watched_file_matches,
 )
 
 
@@ -54,6 +56,8 @@ def merge_gate(gate: dict[str, Any], later: dict[str, Any]) -> dict[str, Any]:
     merged = dict(gate) if gate.get("checked") else dict(later)
     for key in (*GATE_LIST_KEYS, "findings"):
         merged[key] = list(dict.fromkeys([*(gate.get(key) or []), *(later.get(key) or [])]))
+    merged["watched_file_changes"] = sorted({*(gate.get("watched_file_changes") or []),
+                                             *(later.get("watched_file_changes") or [])})
     merged["visual_baseline_changes"] = merge_baseline_changes(
         list(gate.get("visual_baseline_changes") or []), list(later.get("visual_baseline_changes") or [])
     )
@@ -555,8 +559,24 @@ def baseline_gates(root: Path, sha: str, *, strict: bool = False) -> Optional[di
         "hooks": hooks,
         "doctor": list(phases.get("doctor") or []),
         "sensitivity_probes": (manifest or {}).get("sensitivity_probes"),
-        "setup_command": (manifest or {}).get("setup_command", _ABSENT),
+        "setup_steps": canonical_setup(manifest),
+        "setup_key": "setup_steps" if "setup_steps" in (manifest or {}) else "setup_command",
+        "watched_files": str_list((manifest or {}).get("watched_files")),
     }
+
+
+def canonical_setup(manifest: Any) -> Any:
+    """A manifest's setup as canonical ``[{cwd, argv}]`` steps (`normalize_setup_steps`: a v2 ``setup_command``
+    equals the same argv as one root v3 step, so migrating is no loosening), `_ABSENT` when it declares none, and
+    its raw values when they are invalid (still compared, never treated as absent)."""
+    data = manifest if isinstance(manifest, dict) else {}
+    if "setup_steps" not in data and "setup_command" not in data:
+        return _ABSENT
+    try:
+        return normalize_setup_steps(data)
+    except ValueError:
+        return ("invalid", json.dumps([data.get("setup_command"), data.get("setup_steps")], sort_keys=True,
+                                      default=repr))
 
 
 def gate_required_hook_findings(result: dict[str, Any], baseline_hooks: list[Any],
@@ -785,14 +805,38 @@ _ABSENT: Any = object()
 
 def gate_setup_command_findings(result: dict[str, Any], baseline: dict[str, Any], live_manifest: Any,
                                  short: str) -> None:
-    """The opt-in Mechanical Verification ``setup_command`` runs before every gate, so adding, editing or removing it is flagged."""
-    base_cmd = baseline.get("setup_command", _ABSENT)
-    live_cmd = live_manifest.get("setup_command", _ABSENT) if isinstance(live_manifest, dict) else _ABSENT
+    """The opt-in Mechanical Verification setup runs before every gate, so adding, editing or removing it is flagged;
+    a v2 ``setup_command`` and the v3 ``setup_steps`` it migrates to compare canonically (`canonical_setup`)."""
+    base_cmd = baseline.get("setup_steps", _ABSENT)
+    live_cmd = canonical_setup(live_manifest)
     if base_cmd == live_cmd or (base_cmd is _ABSENT and live_cmd is _ABSENT):
         return
     how = "adds" if base_cmd is _ABSENT else ("removes" if live_cmd is _ABSENT else "edits")
-    result["changed_setup_command"].append("setup_command")
-    result["findings"].append(f"Gate loosening: harness.json {how} the committed `setup_command` (vs {short})")
+    live_v3 = isinstance(live_manifest, dict) and "setup_steps" in live_manifest
+    key = "setup_steps" if live_v3 or baseline.get("setup_key") == "setup_steps" else "setup_command"
+    result["changed_setup_command"].append(key)
+    result["findings"].append(f"Gate loosening: harness.json {how} the committed `{key}` (vs {short})")
+
+
+def gate_watched_files_findings(result: dict[str, Any], baseline: dict[str, Any], live_manifest: Any,
+                                short: str) -> None:
+    """Removing a committed ``watched_files`` pattern stops surfacing edits to the files it watches."""
+    live = {g.strip() for g in str_list(live_manifest.get("watched_files") if isinstance(live_manifest, dict) else None)}
+    removed = [g for g in dict.fromkeys(baseline.get("watched_files") or []) if g.strip() not in live]
+    if removed:
+        result["loosened_watched_files"].extend(removed)
+        result["findings"].append("Gate loosening: harness.json removes committed `watched_files` pattern(s) "
+                                  + ", ".join(f"`{g}`" for g in removed) + f" (vs {short})")
+
+
+def watched_file_changes(root: Path, sha: str, baseline: dict[str, Any], live_manifest: Any) -> list[str]:
+    """Non-blocking: files changed since ``sha`` (committed or in the working tree) that a committed or live
+    ``watched_files`` pattern matches (they may loosen a gate indirectly, so a reviewer looks at them)."""
+    live = live_manifest.get("watched_files") if isinstance(live_manifest, dict) else None
+    patterns = [*(baseline.get("watched_files") or []), *str_list(live)]
+    if not patterns:
+        return []
+    return watched_file_matches(patterns, changed_files(root, sha))
 
 
 def detect_harness_gate_loosening(repo_path: str | Path, base_ref: Optional[str] = None) -> dict[str, Any]:
@@ -833,6 +877,7 @@ def detect_harness_gate_loosening(repo_path: str | Path, base_ref: Optional[str]
         # fails closed.
         if not broken and not any(frozen_baseline_globs(h) for h in live_hooks
                                   if isinstance(h, dict) and str(h.get("name") or "").strip()):
+            result["watched_file_changes"] = watched_file_changes(root, sha, {}, live["manifest"])
             return result
         baseline = {"source": "live", "hooks": [], "doctor": [], "sensitivity_probes": None}
     result["checked"] = True
@@ -840,6 +885,7 @@ def detect_harness_gate_loosening(repo_path: str | Path, base_ref: Optional[str]
     if broken:
         result["findings"].append(f"Gate loosening: {live.get('manifest_error') or UNREADABLE_HARNESS_ERROR}")
     committed_gate_findings(result, baseline, live, sha[:12])
+    result["watched_file_changes"] = watched_file_changes(root, sha, baseline, live["manifest"])
     # A live hook may freeze more files than the committed one (or be new): its existing baselines count too.
     frozen = collect_frozen_globs(baseline["hooks"], live_hooks)
     result["visual_baseline_changes"] = frozen_baseline_changes(root, frozen, sha)
@@ -869,6 +915,7 @@ def committed_gate_findings(result: dict[str, Any], baseline: dict[str, Any], li
                                      (live["manifest"] or {}).get("sensitivity_probes"), short)
     if baseline["source"] != "live":
         gate_setup_command_findings(result, baseline, live["manifest"], short)
+        gate_watched_files_findings(result, baseline, live["manifest"], short)
 
 
 def collect_frozen_globs(committed_hooks: Iterable[Any], live_hooks: Iterable[Any]) -> dict[str, list[str]]:

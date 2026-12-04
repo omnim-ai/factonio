@@ -1175,7 +1175,7 @@ class TestMechanicalVerifyParallelHooks(unittest.TestCase):
                     res = run_mechanical_verify_local(str(repo), head_sha=head, base_ref="refs/heads/main")
                 self.assertEqual(res["mechanical_checks"]["status"], "pass", res)
         self.assertEqual(seen, [{"run_doctor": True, "run_hooks": True, "run_read_only_probes": True, "progress_cb": None,
-                                 "parallel_hooks": True}, {"fixed": True}])
+                                 "parallel_hooks": True, "run_setup": False}, {"fixed": True}])
 
 
 class TestRunMechanicalVerifyLocal(unittest.TestCase):

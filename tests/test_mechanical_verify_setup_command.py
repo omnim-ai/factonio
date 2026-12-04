@@ -42,7 +42,7 @@ def _manifest(repo: Path) -> Path:
 def _edit_manifest(repo: Path, **fields: Any) -> None:
     path = _manifest(repo)
     data = json.loads(path.read_text(encoding="utf-8"))
-    data.update(fields)
+    data.update({"schema_version": 2} if "setup_command" in fields else {}, **fields)  # `setup_command` is v2-only
     path.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
 
 
@@ -1147,9 +1147,11 @@ class TestInitForce(unittest.TestCase):
             res = bootstrap_verify_harness(str(repo), force=True)
             self.assertTrue(res["written"])
             data = json.loads(_manifest(repo).read_text(encoding="utf-8"))
-            self.assertEqual((data["setup_command"], data["setup_timeout"]), (argv, 42.5))
+            step = [{"cwd": ".", "argv": argv}]  # regenerated as schema v3: the v2 setup_command is carried as one step
+            self.assertEqual((data["schema_version"], data["setup_steps"], data["setup_timeout"]), (3, step, 42.5))
+            self.assertNotIn("setup_command", data)
             dry = bootstrap_verify_harness(str(repo), force=True, dry_run=True)
-            self.assertEqual(dry["manifest"]["setup_command"], argv)
+            self.assertEqual(dry["manifest"]["setup_steps"], step)
 
     def test_force_without_setup_adds_none(self):
         from factonio.harness import bootstrap_verify_harness
