@@ -369,8 +369,10 @@ class TestGitLabAdapter(unittest.TestCase):
 
     def test_inspect_change_reads_mr_pipeline_discussions_and_approvals(self) -> None:
         mr = _mr(draft=True, detailed_merge_status="conflict", head_pipeline={"id": 9, "sha": SHA})
-        jobs = [{"name": "unit", "status": "success"}, {"name": "lint", "status": "failed"},
-                {"name": "flaky", "status": "failed", "allow_failure": True}, {"name": "e2e", "status": "running"},
+        jobs = [{"name": "unit", "status": "success", "duration": 61.25}, {"name": "lint", "status": "failed",
+                                                                             "duration": float("nan")},
+                {"name": "flaky", "status": "failed", "allow_failure": True, "duration": -1},
+                {"name": "e2e", "status": "running", "duration": None, "allow_failure": "true"},
                 {"name": "deploy", "status": "manual"}, {"name": "opt-deploy", "status": "manual", "allow_failure": True},
                 {"name": "gate", "status": "manual", "allow_failure": False}]
         discussions = [{"id": "d1", "notes": [{"id": 3, "resolvable": True, "resolved": False, "body": "fix",
@@ -386,6 +388,9 @@ class TestGitLabAdapter(unittest.TestCase):
         self.assertEqual([(c.name, c.status) for c in state.checks],
                          [("unit", "pass"), ("lint", "fail"), ("flaky", "skipped"), ("e2e", "pending"),
                           ("deploy", "pending"), ("opt-deploy", "skipped"), ("gate", "pending")])
+        self.assertEqual([(c.optional, c.duration_s) for c in state.checks],
+                         [(False, 61.25), (False, None), (True, None), (False, None), (False, None), (True, None),
+                          (False, None)])
         self.assertEqual([(t.thread_id, t.path, t.comment_id) for t in state.review_threads], [("d1", "a.py", 3)])
         self.assertTrue(all(kw["env"]["GITLAB_HOST"] == "gitlab.internal:8443" for _, kw in script.calls))
 

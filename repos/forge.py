@@ -2,18 +2,24 @@
 `registries.FORGE_REGISTRY` (never a concrete ``adapters.*`` import) and describe it as a `ports.RepoIdentity`.
 
 GitHub keeps Factonio's full ``gh`` GraphQL Merge Gate in `repos.pr_gate`; GitLab and local Changes are inspected,
-landed, closed and retargeted through their adapter here."""
+landed, closed and retargeted through their adapter here. `forge_display_name` / `format_change_ref` (``GitHub`` /
+``GitLab``, ``#N`` / ``!N``) are the single-source forge display helpers."""
 
 from __future__ import annotations
 
+import logging
 import subprocess
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
 from ..ports import ChangeId, ChangeState, ForgeAdapter, ForgeError, RepoIdentity
 from ..registries import FORGE_REGISTRY, resolve_repo_forge_id
+from ..trail import capture_gate_snapshot
 from ..validators import is_local_only_entry, validate_change_id
-from .git_ops import fetch_refspec, repo_host
+from ..vocabulary import forge_display_name as forge_display_name, format_change_ref as format_change_ref
+from .git_ops import fetch_refspec, is_local_only_repo, repo_host
+
+logger = logging.getLogger(__name__)
 
 # Everything an adapter call may raise for a reachable-but-failing forge (never a programming error).
 FORGE_ERRORS: tuple[type[BaseException], ...] = (ForgeError, ValueError, OSError, subprocess.SubprocessError)
@@ -78,3 +84,23 @@ def inspect_forge_change(entry: Mapping[str, Any], change_id: Any) -> ChangeStat
     cid = validate_change_id(change_id, forge=ident.forge)
     base = str(entry.get("default_branch") or "main") if ident.forge == "local" else None
     return repo_forge(entry).inspect_change(ident, cid, checkout=entry_checkout(entry), base_branch=base)
+
+
+def capture_gate_result(entry: Optional[Mapping[str, Any]], full_repo: str, change_id: Any, gate: Mapping[str, Any], *,
+                        source: str) -> None:
+    """Best-effort `trail.capture_gate_snapshot` of a numbered remote Change's gate result (healthy or failed), keyed
+    by the registered slug (else ``full_repo``) with the forge's validated Change URL; skipped for the local forge and
+    local-only repositories, and never raises or alters ``gate``."""
+    identity: Mapping[str, Any] = entry or {"repo": full_repo}
+    try:
+        forge = repo_forge_id(identity)
+        if forge == "local" or gate.get("local_only") or is_local_only_repo(identity):
+            return
+        cid = int(change_id)
+        capture_gate_snapshot(
+            gate, repo_slug=str(identity.get("slug") or full_repo), forge=forge, change_id=cid,
+            url=change_url(identity, cid) or gate.get("url"),
+            entry_has_required_checks=identity.get("has_required_checks"), source=source,
+        )
+    except (KeyError, TypeError, ValueError, OSError) as exc:
+        logger.debug("factonio gate snapshot: capture skipped: %s", exc)

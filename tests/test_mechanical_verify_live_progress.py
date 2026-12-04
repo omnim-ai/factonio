@@ -914,5 +914,258 @@ class TestFifoSnapshotNeverBlocks(unittest.TestCase):
             self.assertEqual(list(live_checks_dir().iterdir()), [])
 
 
+
+# --- remote Merge Gate snapshots (`trail.gate_snapshots`) ----------------------------------------------------------
+
+HEAD = "B" * 40
+
+
+def _gh_gate(**over: Any) -> dict[str, Any]:
+    """An `inspect_pr_gate`-shaped healthy GitHub result."""
+    details = [
+        {"name": "lint", "status": "pass", "optional": False, "duration_s": 12.5},
+        {"name": "build / test", "status": "fail", "optional": False, "duration_s": None},
+        {"name": "e2e", "status": "running", "optional": False, "duration_s": None},
+        {"name": "deploy", "status": "queued", "optional": False, "duration_s": None},
+        {"name": "docs", "status": "skipped", "optional": False, "duration_s": 0},
+        {"name": "holdout/s1.py", "status": "pass", "optional": False, "duration_s": 1},
+        {"name": "run /home/me/.hermes/x", "status": "pass", "optional": False, "duration_s": 1},
+        {"name": "bad\x1bname", "status": "pass", "optional": True, "duration_s": 1},
+    ]
+    return {"ok": True, "forge": "github", "repo": "acme/sample", "change_id": 7, "pr_number": 7, "state": "OPEN",
+            "url": "https://github.com/acme/sample/pull/7", "head_sha": HEAD, "base_branch": "main", "is_draft": False,
+            "mergeable": "MERGEABLE", "merge_state_status": "BEHIND", "review_decision": "APPROVED",
+            "unresolved_threads": [], "threads_truncated": False, "approval_gates": [], "head_rollup_state": "PENDING",
+            "contexts_truncated": False, "blocker_category": "ci_failed", "ready_to_merge": False,
+            "checks": {"passed": ["lint"], "failed": ["build / test (failure)"], "pending": ["e2e"]},
+            "check_details": details, "error": None, **over}
+
+
+def _build(gate: dict[str, Any], **over: Any) -> Any:
+    from factonio.trail.gate_snapshots import build_gate_snapshot
+
+    kw: dict[str, Any] = {"repo_slug": "acme-sample", "forge": "github", "change_id": 7,
+                          "url": "https://github.com/acme/sample/pull/7", "entry_has_required_checks": None,
+                          "source": "change_gate", "checked_at": _iso(NOW), **over}
+    return build_gate_snapshot(gate, **kw)
+
+
+class TestGateSnapshotCore(unittest.TestCase):
+    def test_build_pairs_counts_with_scrubbed_rows_and_drops_urls_and_errors(self):
+        snap = _build(_gh_gate())
+        ci = snap["ci"]
+        self.assertEqual([c["name"] for c in ci["checks"]], ["lint", "build / test", "e2e", "deploy", "docs",
+                                                             "Check name withheld", "Check name withheld",
+                                                             "Check name withheld"])
+        self.assertEqual((ci["checks_passed"], ci["checks_failed"], ci["checks_pending"], ci["checks_skipped"]),
+                         (4, 1, 2, 1))
+        self.assertEqual((ci["checks_truncated"], ci["head_rollup_state"]), (False, "PENDING"))
+        self.assertEqual(ci["checks"][0], {"name": "lint", "status": "pass", "optional": False, "duration_s": 12.5})
+        self.assertIs(ci["checks"][-1]["optional"], True)
+        self.assertEqual((snap["forge_label"], snap["change_ref"], snap["state"], snap["head_sha"]),
+                         ("GitHub", "#7", "open", HEAD.lower()))
+        self.assertEqual((snap["ok"], snap["error_kind"], snap["checked_at"], snap["last_ok_at"], snap["source"]),
+                         (True, None, _iso(NOW), _iso(NOW), "change_gate"))
+        self.assertIs(snap["has_required_checks"], True)  # unknown registry value, but the rollup still expects checks
+        self.assertEqual(snap["reviews"], {"approved": True, "review_decision": "APPROVED", "unresolved_threads": 0,
+                                           "threads_truncated": False, "approval_gates": [], "clear_confirmed": True})
+        self.assertEqual(snap["branch"], {"mergeable": True, "merge_state_status": "BEHIND", "conflicts": False,
+                                          "behind": True, "draft": False})
+        text = json.dumps(snap)
+        for leaked in ("holdout", "/home/me", ".hermes", "\x1b", "failure)", "checks_green"):
+            self.assertNotIn(leaked, text)
+
+    def test_checks_cap_at_200_with_explicit_truncation(self):
+        from factonio.trail.gate_snapshots import MAX_GATE_CHECKS
+
+        many = [{"name": f"c{i}", "status": "pass", "optional": False, "duration_s": None} for i in range(201)]
+        snap = _build(_gh_gate(check_details=many))
+        self.assertEqual((len(snap["ci"]["checks"]), snap["ci"]["checks_passed"], snap["ci"]["checks_truncated"]),
+                         (MAX_GATE_CHECKS, MAX_GATE_CHECKS, True))
+        self.assertIs(_build(_gh_gate(contexts_truncated=True))["ci"]["checks_truncated"], True)
+        self.assertIs(_build(_gh_gate(check_details=many[:200]))["ci"]["checks_truncated"], False)
+
+    def test_has_required_checks_is_truthful_and_tri_state(self):
+        from factonio.trail.gate_snapshots import resolve_has_required_checks as req
+
+        self.assertEqual([req(True, None), req(None, "EXPECTED"), req(False, "PENDING"), req(False, "SUCCESS"),
+                          req(False, None), req(None, "SUCCESS"), req(None, None), req("yes", None)],
+                         [True, True, True, False, False, None, None, None])
+
+    def test_nullable_reviews_and_branch_stay_unknown_instead_of_guessed(self):
+        snap = _build(_gh_gate(review_decision=None, mergeable="UNKNOWN", merge_state_status="UNKNOWN",
+                               unresolved_threads=None, approval_gates=["owner approval"]),
+                      forge="gitlab", repo_slug="grp-app")
+        self.assertEqual(snap["reviews"], {"approved": None, "review_decision": None, "unresolved_threads": None,
+                                           "threads_truncated": False, "approval_gates": ["owner approval"],
+                                           "clear_confirmed": False})
+        self.assertEqual(snap["branch"], {"mergeable": None, "merge_state_status": "UNKNOWN", "conflicts": None,
+                                          "behind": None, "draft": False})
+        self.assertEqual((snap["forge_label"], snap["change_ref"]), ("GitLab", "!7"))
+        dirty = _build(_gh_gate(mergeable="CONFLICTING", merge_state_status="DIRTY", is_draft=True,
+                                review_decision="CHANGES_REQUESTED", unresolved_threads=[{"id": "t"}]))
+        self.assertEqual((dirty["branch"]["conflicts"], dirty["branch"]["behind"], dirty["branch"]["draft"]),
+                         (True, False, True))
+        self.assertEqual((dirty["reviews"]["approved"], dirty["reviews"]["unresolved_threads"],
+                          dirty["reviews"]["clear_confirmed"]), (False, 1, False))
+        drift = _build(_gh_gate(merge_state_status="CLEAN", trunk_drift={"ok": True, "rebase_required": True}))
+        self.assertIs(drift["branch"]["behind"], True)
+        # GitHub without a required review: no approval to report, but the review state is authoritatively clear.
+        clear = _build(_gh_gate(review_decision=None))["reviews"]
+        self.assertEqual((clear["approved"], clear["clear_confirmed"]), (None, True))
+
+    def test_error_snapshot_clears_checks_classifies_and_keeps_last_ok_at(self):
+        from factonio.trail.gate_snapshots import classify_gate_error
+
+        previous = _build(_gh_gate(), checked_at=_iso(NOW - timedelta(minutes=5)))
+        err = _build({"ok": False, "repo": "acme/sample", "pr_number": 7,
+                      "error": "dial tcp: lookup api.github.com at /home/me/.hermes: no such host"}, previous=previous)
+        self.assertEqual((err["ok"], err["error_kind"], err["head_sha"], err["state"], err["ready_to_merge"]),
+                         (False, "unreachable", None, None, False))
+        self.assertEqual((err["ci"]["checks"], err["ci"]["checks_passed"], err["ci"]["checks_pending"]), ([], 0, 0))
+        self.assertEqual((err["checked_at"], err["last_ok_at"]), (_iso(NOW), previous["checked_at"]))
+        self.assertNotIn("/home/me", json.dumps(err))
+        self.assertIsNone(_build({"ok": False, "repo": "acme/sample", "error": "x"})["last_ok_at"])
+        self.assertEqual([classify_gate_error(m) for m in (
+            "Could not resolve to a PullRequest", "HTTP 401: Bad credentials", "gh api graphql failed: timed out",
+            "GraphQL error: weird", None)], ["not_found", "auth", "unreachable", "query_error", "query_error"])
+
+    def test_normalize_fails_closed_on_malformed_identity_and_enums(self):
+        from factonio.trail.gate_snapshots import normalize_gate_snapshot
+
+        good = _build(_gh_gate())
+        self.assertEqual(normalize_gate_snapshot(good), good)
+        bad_cases = {
+            "schema_version": 2, "head_sha": "abc123", "change_id": 0, "forge": "local", "error_kind": "unreachable",
+            "checked_at": "yesterday", "last_ok_at": True, "source": "cron", "state": "OPEN", "repo": "holdout/x",
+            "repo_slug": "Acme/Sample", "url": "javascript:alert(1)", "ok": 1, "ready_to_merge": None,
+            "has_required_checks": "yes", "blocker_category": "Bad Category",
+        }
+        for key, value in bad_cases.items():
+            with self.subTest(key=key):
+                self.assertIsNone(normalize_gate_snapshot({**good, key: value}))
+        self.assertIsNone(normalize_gate_snapshot({**good, "change_id": True}))
+        self.assertIsNone(normalize_gate_snapshot({**good, "ci": {**good["ci"], "checks": [{"name": "x"}]}}))
+        self.assertIsNone(normalize_gate_snapshot({**good, "ci": {**good["ci"], "checks": [
+            {"name": "x", "status": "pass", "optional": False, "duration_s": float("nan")}]}}))
+        self.assertIsNone(normalize_gate_snapshot({**good, "ok": False, "error_kind": "auth"}))  # error keeps checks
+        self.assertIsNone(normalize_gate_snapshot({**good, "reviews": {**good["reviews"], "unresolved_threads": -1}}))
+        self.assertIsNone(normalize_gate_snapshot({**good, "branch": {**good["branch"], "conflicts": "no"}}))
+        self.assertIsNone(normalize_gate_snapshot([good]))
+        # Counts are always recomputed from the stored rows, never trusted.
+        forged = {**good, "ci": {**good["ci"], "checks_passed": 99}}
+        self.assertEqual(normalize_gate_snapshot(forged)["ci"]["checks_passed"], 4)
+
+    def test_ttl_is_short_while_pending_errored_or_mismatched_and_long_when_terminal(self):
+        from factonio.trail.gate_snapshots import (
+            PENDING_TTL_S,
+            TERMINAL_TTL_S,
+            gate_snapshot_ttl_s,
+            is_gate_snapshot_due,
+        )
+
+        self.assertEqual((PENDING_TTL_S, TERMINAL_TTL_S), (25, 180))
+        done = [{"name": "a", "status": "pass", "optional": False, "duration_s": None}]
+        terminal = _build(_gh_gate(check_details=done, head_rollup_state="SUCCESS"))
+        self.assertEqual(gate_snapshot_ttl_s(terminal), TERMINAL_TTL_S)
+        self.assertEqual(gate_snapshot_ttl_s(terminal, HEAD), TERMINAL_TTL_S)
+        self.assertEqual(gate_snapshot_ttl_s(terminal, "c" * 40), PENDING_TTL_S)
+        self.assertEqual(gate_snapshot_ttl_s(_build(_gh_gate())), PENDING_TTL_S)
+        self.assertEqual(gate_snapshot_ttl_s(_build({"ok": False, "repo": "acme/sample", "error": "x"})), PENDING_TTL_S)
+        none_required = _build(_gh_gate(check_details=[], head_rollup_state=None), entry_has_required_checks=False)
+        unknown_empty = _build(_gh_gate(check_details=[], head_rollup_state=None))
+        self.assertEqual((gate_snapshot_ttl_s(none_required), gate_snapshot_ttl_s(unknown_empty)),
+                         (TERMINAL_TTL_S, PENDING_TTL_S))
+        self.assertTrue(is_gate_snapshot_due(None, NOW))
+        self.assertTrue(is_gate_snapshot_due({**terminal, "checked_at": "bad"}, NOW))
+        self.assertFalse(is_gate_snapshot_due(terminal, NOW + timedelta(seconds=179)))
+        self.assertTrue(is_gate_snapshot_due(terminal, NOW + timedelta(seconds=180)))
+        self.assertTrue(is_gate_snapshot_due(terminal, NOW - timedelta(seconds=1)))  # future-dated fails closed
+        self.assertFalse(is_gate_snapshot_due(_build(_gh_gate()), NOW + timedelta(seconds=24)))
+        self.assertTrue(is_gate_snapshot_due(_build(_gh_gate()), NOW + timedelta(seconds=25)))
+
+    def test_keys_separate_repositories_and_change_numbers(self):
+        from factonio.trail.gate_snapshots import gate_snapshot_key
+
+        keys = {gate_snapshot_key(slug, n) for slug in ("acme-api", "acme-web") for n in (1, 2)}
+        self.assertEqual(len(keys), 4)
+        self.assertEqual(gate_snapshot_key("acme/api", 1), gate_snapshot_key("acme-api", 1))
+        self.assertEqual([gate_snapshot_key(*bad) for bad in (("", 1), ("a", 0), ("a", True), ("a", "1"))],
+                         [None] * 4)
+
+
+class TestGateSnapshotFiles(unittest.TestCase):
+    def test_write_read_roundtrip_dedupes_targets_and_reads_never_create_the_directory(self):
+        from factonio.trail import read_gate_snapshots_for_targets, write_gate_snapshot
+        from factonio.trail.gate_snapshots import gate_snapshots_dir, read_gate_snapshot
+
+        with isolated_hermes_home():
+            target = {"repo_slug": "acme-sample", "change_id": 7}
+            self.assertEqual(read_gate_snapshots_for_targets([target]), [])
+            self.assertIsNone(read_gate_snapshot("acme-sample", 7))
+            self.assertFalse(gate_snapshots_dir().exists())
+            path = write_gate_snapshot(_build(_gh_gate()))
+            other = write_gate_snapshot(_build(_gh_gate(), repo_slug="acme-web", change_id=8))
+            self.assertEqual(sorted(gate_snapshots_dir().iterdir()), sorted([path, other]))
+            self.assertEqual(oct(gate_snapshots_dir().stat().st_mode & 0o777), "0o700")
+            out = read_gate_snapshots_for_targets([target, {"repo_slug": "acme/sample", "change_id": 7}, None,
+                                                    {"repo_slug": "acme-web", "change_id": 8},
+                                                    {"repo_slug": "acme-web", "change_id": 9}])
+            self.assertEqual([(s["repo_slug"], s["change_id"]) for s in out], [("acme-sample", 7), ("acme-web", 8)])
+            self.assertEqual(read_gate_snapshot("acme-sample", 7)["head_sha"], HEAD.lower())
+            with self.assertRaises(ValueError):
+                write_gate_snapshot({**_build(_gh_gate()), "head_sha": "zz"})
+
+    def test_reads_fail_closed_on_irregular_files_and_symlinked_directories(self):
+        from factonio.trail import read_gate_snapshots_for_targets, write_gate_snapshot
+        from factonio.trail.gate_snapshots import gate_snapshot_key, gate_snapshots_dir
+
+        with isolated_hermes_home() as home:
+            path = write_gate_snapshot(_build(_gh_gate()))
+            d = gate_snapshots_dir()
+            payload = path.read_text(encoding="utf-8")
+            targets = [{"repo_slug": "acme-sample", "change_id": n} for n in (7, 8, 9, 10, 11)]
+            (d / f"{gate_snapshot_key('acme-sample', 8)}.json").write_text("{", encoding="utf-8")
+            (d / f"{gate_snapshot_key('acme-sample', 9)}.json").write_text(payload, encoding="utf-8")  # misnamed
+            outside = home / "outside.json"
+            outside.write_text(payload.replace('"change_id": 7', '"change_id": 10'), encoding="utf-8")
+            os.symlink(outside, d / f"{gate_snapshot_key('acme-sample', 10)}.json")
+            os.mkfifo(d / f"{gate_snapshot_key('acme-sample', 11)}.json")
+            self.assertEqual([s["change_id"] for s in read_gate_snapshots_for_targets(targets)], [7])
+            # A tainted name written straight to disk is withheld on read, never echoed.
+            tainted = json.loads(payload)
+            tainted["ci"]["checks"][0]["name"] = "holdout/scenario-01"
+            path.write_text(json.dumps(tainted), encoding="utf-8")
+            self.assertEqual(read_gate_snapshots_for_targets(targets[:1])[0]["ci"]["checks"][0]["name"],
+                             "Check name withheld")
+            moved = home / "real-pr-gates"
+            os.rename(d, moved)
+            os.symlink(moved, d)
+            self.assertEqual(read_gate_snapshots_for_targets(targets), [])
+            with self.assertRaises(OSError):
+                write_gate_snapshot(_build(_gh_gate()))
+
+    def test_capture_is_best_effort_skips_the_local_forge_and_keeps_last_ok_at(self):
+        from factonio.trail import capture_gate_snapshot, read_gate_snapshot
+        from factonio.trail.gate_snapshots import gate_snapshots_dir
+
+        with isolated_hermes_home():
+            self.assertIsNone(capture_gate_snapshot(_gh_gate(), repo_slug="acme-sample", forge="local", change_id=7))
+            self.assertIsNone(capture_gate_snapshot(_gh_gate(), repo_slug="acme-sample", forge="github", change_id=0))
+            self.assertIsNone(capture_gate_snapshot("nope", repo_slug="acme-sample", forge="github", change_id=7))
+            self.assertFalse(gate_snapshots_dir().exists())
+            ok = capture_gate_snapshot(_gh_gate(), repo_slug="acme-sample", forge="github", change_id=7, now=NOW,
+                                       source="mechanical_verify")
+            self.assertEqual((ok["source"], ok["last_ok_at"]), ("mechanical_verify", _iso(NOW)))
+            later = NOW + timedelta(minutes=1)
+            err = capture_gate_snapshot({"ok": False, "repo": "acme/sample", "error": "HTTP 403"},
+                                        repo_slug="acme-sample", forge="github", change_id=7, now=later)
+            self.assertEqual((err["error_kind"], err["last_ok_at"], err["checked_at"]), ("auth", _iso(NOW), _iso(later)))
+            self.assertEqual(read_gate_snapshot("acme-sample", 7), err)
+            with mock.patch("factonio.trail.gate_snapshots.atomic_write_json", side_effect=OSError("disk full")):
+                self.assertIsNone(capture_gate_snapshot(_gh_gate(), repo_slug="acme-sample", forge="github",
+                                                        change_id=7))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -483,18 +483,20 @@ def cards(
     view keeps the newest 100 by default.
 
     ``workstreams[workstream].mechanical_verifications`` (read-only Mechanical Verification summaries: completed receipts with
-    timings, merged with active live Mechanical Verification progress) and ``workstreams[workstream].governing_trail``
+    timings, merged with active live Mechanical Verification progress), ``workstreams[workstream].governing_trail``
     (unwindowed panel / design / merged-PR `trail.db` rows, projected to an allowlisted public shape; ``null`` when
-    unreadable) are re-scrubbed here, and the opt-in `summaries.db` fields
+    unreadable) and ``workstreams[workstream].change_gates`` (stored remote Merge Gate snapshots) are re-scrubbed here, and the opt-in `summaries.db` fields
     are re-checked against the barrier (tainted values are dropped); the whole payload then goes through the public
     serializer. Due `pending` summaries kick the background drainer without blocking; nothing is ever enqueued here.
+    An explicit ``workstream`` fetch (an expanded workstream) also kicks the bounded background Merge Gate refresher for
+    its open, unmerged remote Changes whose snapshot is missing or stale; the response never waits on the forge.
     """
     _reject_retired_tenant(tenant)
     result = _metrics.thread_cards(
         _kanban_db(), session_id=session_id, workstream=workstream, limit=limit, ungrouped=ungrouped
     )
     for entry in (result.get("workstreams") or {}).values():
-        for key in ("mechanical_verifications", "governing_trail"):
+        for key in ("mechanical_verifications", "governing_trail", "change_gates"):
             if isinstance(entry, dict) and key in entry:
                 entry[key] = _scrub_public(entry[key])
         if isinstance(entry, dict):
@@ -503,8 +505,28 @@ def cards(
     for card in result.get("cards") or []:
         _recheck_card_summaries(card)
         _apply_forge_change(card, entries)
+    if isinstance(workstream, str) and workstream.strip():
+        _kick_gate_refresh(result, workstream)
     _kick_summary_drainer()
     return _scrub_public(result)
+
+
+def _kick_gate_refresh(result: dict[str, Any], workstream: str) -> None:
+    """Non-blocking TTL refresh of the expanded ``workstream``'s open, unmerged remote Changes (only from an explicit
+    `GET /cards?workstream=` fetch, never from `GET /workstreams`); never raises."""
+    entry = (result.get("workstreams") or {}).get(workstream)
+    if not isinstance(entry, dict) or entry.get("closed") is True:
+        return
+    try:
+        repos = _config.list_repos()
+    except (ValueError, OSError):
+        return
+    merged = {(str(m.get("repo") or "").lower(), m.get("number")) for m in entry.get("merged_prs") or []
+              if isinstance(m, dict)}
+    cards = [c for c in result.get("cards") or [] if isinstance(c, dict) and c.get("workstream") == workstream]
+    targets = [{**t, "merged": (str(t["repo"]).lower(), t["change_id"]) in merged}
+               for t in _metrics.change_gate_targets(cards, repos)]
+    _repos.kick_gate_refresh_if_due(targets)
 
 
 def _apply_forge_change(card: dict[str, Any], entries: dict[str, Any]) -> None:
@@ -555,7 +577,7 @@ def workstreams(
 
 
 _SUMMARY_TEXT_FIELDS = ("display_name", "attention_subtitle")
-_SUMMARY_FORBIDDEN_KEYS = ("cards", "mechanical_verifications", "report_path", "governing_trail")
+_SUMMARY_FORBIDDEN_KEYS = ("cards", "mechanical_verifications", "report_path", "governing_trail", "change_gates")
 _CARD_SUMMARY_FIELDS = ("display_title", "attention_summary", "watchdog_alert")
 _WORKSTREAM_SUMMARY_MAPS = ("unit_names", "panel_summaries", "gate_summaries")
 
@@ -1076,6 +1098,54 @@ def _require_change_id(body: dict[str, Any], entry: dict[str, Any]) -> Any:
     if change_id is None:
         raise _unprocessable("change_id is required.")
     return change_id
+
+
+_REFRESH_GATE_FIELDS = ("expected_head_sha", "workstream")
+_CHANGE_NUMBER_RE = re.compile(r"[1-9][0-9]{0,9}")
+
+
+@router.post("/changes/{slug}/{change_id}/refresh-gate")
+def refresh_change_gate_route(slug: str, change_id: str, payload: Any = Body(None),
+                              profile: Optional[str] = Query(None)):
+    """Bounded, deduplicated live Merge Gate refresh of one numbered remote Change (GitHub PR / GitLab MR).
+
+    Optional JSON body ``{expected_head_sha?, workstream?}``. ``200`` ``{ok: true, snapshot, head_sha_matches}`` on
+    success; ``502`` ``{ok: false, error, snapshot, head_sha_matches}`` (the error snapshot, or the last stored one)
+    when the forge query fails or times out; ``422`` for an invalid ``change_id`` / body or a local-forge / local-only
+    repository; ``404`` for an unregistered ``slug``; ``503`` when ``repos.json`` is unreadable. Barrier-scrubbed and
+    never echoes raw forge output.
+    """
+    body = _require_json_object(payload, optional=True)
+    _reject_unknown_keys(body, _REFRESH_GATE_FIELDS)
+    if not _CHANGE_NUMBER_RE.fullmatch(change_id):
+        raise _unprocessable("change_id must be a positive integer change number.")
+    expected = _require_clean_str(body, "expected_head_sha")
+    if expected is not None and not _validators.is_full_sha(expected):
+        raise _unprocessable("expected_head_sha must be a full 40- or 64-character hex commit SHA.")
+    if "workstream" in body:
+        _validate_workstream_slug(body["workstream"])
+    entry = _registered_repo(slug)
+    if not isinstance(entry, dict) or not entry.get("slug"):
+        raise HTTPException(status_code=404, detail=_scrub_public(f"Repository not registered: {slug}"))
+    _require_remote_forge(entry)
+    ok, snapshot, error = _repos.refresh_change_gate(str(entry["slug"]), int(change_id), source="manual_refresh")
+    head = (snapshot or {}).get("head_sha")
+    matches = None if expected is None or head is None else head == expected.lower()
+    if ok and snapshot is not None:
+        return _scrub_public({"ok": True, "snapshot": snapshot, "head_sha_matches": matches})
+    raise HTTPException(status_code=502, detail=_scrub_public({
+        "ok": False, "error": error or "Merge Gate refresh failed", "snapshot": snapshot, "head_sha_matches": matches,
+    }))
+
+
+def _require_remote_forge(entry: dict[str, Any]) -> None:
+    """``422`` unless ``entry`` is a GitHub / GitLab repository with a remote (local forge and local-only refused)."""
+    try:
+        forge = _repos_forge.repo_forge_id(entry)
+    except ValueError as exc:
+        raise _unprocessable(_scrub_public(str(exc))) from None
+    if forge == "local" or _validators.is_local_only_entry(entry):
+        raise _unprocessable("Merge Gate refresh needs a GitHub or GitLab repository; local Changes have no remote CI.")
 
 
 @router.post("/land-change")

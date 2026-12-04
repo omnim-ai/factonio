@@ -457,6 +457,35 @@ class TestForgePortHardening(unittest.TestCase):
                 with self.assertRaises(dataclasses.FrozenInstanceError):
                     res.state = "X"  # type: ignore[misc]
 
+    def test_change_check_optional_and_duration_are_validated_at_their_boundaries(self):
+        from factonio.ports import ChangeCheck
+
+        self.assertEqual((ChangeCheck("a", "pass").optional, ChangeCheck("a", "pass").duration_s), (False, None))
+        for ok in (0, 0.0, 1.5, 10**6):
+            self.assertEqual(ChangeCheck("a", "pass", duration_s=ok).duration_s, ok)
+        for bad in (-0.001, -1, float("inf"), float("nan"), True, "3", [1]):
+            with self.subTest(duration=bad), self.assertRaises(ValueError):
+                ChangeCheck("a", "pass", duration_s=bad)
+        self.assertIs(ChangeCheck("a", "fail", optional=True).optional, True)
+        for bad in (1, "true", None):
+            with self.subTest(optional=bad), self.assertRaises(ValueError):
+                ChangeCheck("a", "pass", optional=bad)  # type: ignore[arg-type]
+
+    def test_forge_display_helpers_are_single_sourced_and_fail_closed(self):
+        from factonio.repos import forge
+        from factonio.vocabulary import FORGE_DISPLAY_NAMES, forge_display_name, format_change_ref
+
+        self.assertIs(forge.format_change_ref, format_change_ref)
+        self.assertIs(forge.forge_display_name, forge_display_name)
+        self.assertEqual(dict(FORGE_DISPLAY_NAMES), {"github": "GitHub", "gitlab": "GitLab"})
+        self.assertEqual([forge_display_name(f) for f in ("github", "gitlab", "local", None, ["github"])],
+                         ["GitHub", "GitLab", None, None, None])
+        self.assertEqual([format_change_ref("github", 1), format_change_ref("gitlab", 42)], ["#1", "!42"])
+        for forge_id, change_id in (("github", 0), ("github", -1), ("github", True), ("gitlab", "7"), ("gitlab", 7.0),
+                                    ("local", 7), (None, 7), (["github"], 7)):
+            with self.subTest(forge=forge_id, change_id=change_id):
+                self.assertIsNone(format_change_ref(forge_id, change_id))
+
     def test_port_shapes_are_frozen_with_pinned_defaults(self):
         import dataclasses
 
@@ -472,7 +501,7 @@ class TestForgePortHardening(unittest.TestCase):
             "RepoIdentity.local_only": False, "ReviewThread.is_review_bot": False, "ChangeState.draft": False,
             "CreateChangeReq.draft": False, "ChangeSummary.draft": False, "LandReq.delete_branch": False,
             "CloseChangeReq.delete_branch": False, "CloseChangeResult.already_closed": False,
-            "DoctorCheck.required": True,
+            "DoctorCheck.required": True, "ChangeCheck.optional": False,
         })
         repo = ports.RepoIdentity("github", None, "a/b", "a-b")
         with self.assertRaises(dataclasses.FrozenInstanceError):

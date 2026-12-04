@@ -879,6 +879,7 @@ def _seed_mode_cards(db_path: Path, now_ts: float, report: Path) -> None:
 _UNENRICHED = {
     "repo": None, "max_retries": None, "merged_prs": [], "mechanical_verifications": [],
     "closed": False, "closed_reason": None, "units": {}, "planned_units": None, "governing_trail": [],
+    "change_gates": [],
     # Opt-in `summaries.db` fields: empty while no summary row exists.
     "display_name": None, "unit_names": {}, "panel_summaries": {}, "gate_summaries": {},
 }

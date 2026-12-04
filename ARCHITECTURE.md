@@ -60,7 +60,7 @@ flowchart TB
 | Container | Process boundary | Responsibility |
 | --- | --- | --- |
 | Plugin Runtime ([__init__.py](__init__.py), [agent_tools.py](agent_tools.py)) | Long-lived Gateway host | Registers hooks, agent tools and the CLI; dispatch-tick watchdog and summary drain; `pre_tool_call` approval gate for publish and merge |
-| Dashboard FastAPI router ([dashboard/plugin_api.py](dashboard/plugin_api.py)) | Long-lived Gateway host | Read-mostly JSON API at `/api/plugins/factonio/`; scrubs `holdout` text and Hermes home paths from every response |
+| Dashboard FastAPI router ([dashboard/plugin_api.py](dashboard/plugin_api.py)) | Long-lived Gateway host | Read-mostly JSON API at `/api/plugins/factonio/`; scrubs `holdout` text and Hermes home paths from every response; `GET /cards?workstream=` kicks the bounded background Merge Gate refresher and `POST /changes/{slug}/{change_id}/refresh-gate` runs one deduplicated manual refresh |
 | Desktop UI ([desktop-src/index.tsx](desktop-src/index.tsx) -> `desktop/plugin.js`) | Browser renderer | Zero-build bundle on public `@hermes/plugin-sdk` surfaces; narrows untrusted JSON, never renders HTML |
 | Owner CLI ([commands.py](commands.py)) | Fresh subprocess per `hermes factonio ...` | Owner actions such as `init`, `add`, `start`, `status`, `trail`, `harness`, `publish-change` and `land-change` |
 | Worker Profile (`factonio`) | Fresh headless subprocess per Kanban Card | Runs one Phase skill in a Worktree; the Information Barrier hides `holdout/` from Design, Build, Code Check and Formal Check, and source and diffs from Behavior Check |
@@ -74,6 +74,7 @@ flowchart TB
 | `summaries.db` | `<HERMES_HOME>/plugin-data/factonio/` | [summaries/store.py](summaries/store.py) (queue + cache) | Dashboard, Desktop UI via API |
 | `repos.json` and `config.yaml` | Plugin data / root Hermes home | [config.py](config.py) atomic writes | Every layer through `config` |
 | `runs/` | `<HERMES_HOME>/plugin-data/factonio/runs/<workstream>/` | Orchestrator and Define/Design workers (`spec.md`, `holdout/`, `design/`) | Workers within their Information Barrier |
+| `pr-gates/` | `<HERMES_HOME>/plugin-data/factonio/pr-gates/` | [trail/gate_snapshots.py](trail/gate_snapshots.py) atomic per-Change files, captured by every remote Merge Gate inspection and [repos/gate_refresh.py](repos/gate_refresh.py) | `GET /cards` (`change_gates`), read-only |
 | Repo checkouts and Worktrees | `<repos_root>/<owner>/<name>` and its Worktrees | [repos/](repos/__init__.py) operations and Build workers | Mechanical Verification copies at `head_sha` |
 
 ## Enforced Layering & Placement Rules

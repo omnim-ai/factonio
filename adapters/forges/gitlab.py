@@ -43,6 +43,7 @@ from ...validators import (
     validate_change_id,
     validate_full_sha,
 )
+from ...vocabulary import duration_or_none
 from .common import (
     close_outcome,
     command_error,
@@ -92,7 +93,8 @@ def check_from_job(job: Mapping[str, Any], head_sha: str) -> ChangeCheck:
     commit_id = dict_field(job, "commit").get("id")
     if commit_id is not None and not _is_head(commit_id, head_sha):
         status = "pending"
-    return ChangeCheck(name=text_field(job, "name"), status=status, url=text_field(job, "web_url") or None)
+    return ChangeCheck(name=text_field(job, "name"), status=status, url=text_field(job, "web_url") or None,
+                       optional=optional, duration_s=duration_or_none(job.get("duration")))
 
 
 def pipeline_check(pipeline: Mapping[str, Any], checks: tuple[ChangeCheck, ...]) -> Optional[ChangeCheck]:

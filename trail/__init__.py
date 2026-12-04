@@ -7,8 +7,9 @@ append-only, enforced by SQLite triggers; a correction is a new row whose
 `metric_snapshots` time series, so factory KPIs survive `kanban.db` archival or reset.
 
 This package is the public facade over `store` (schema, migration, locking, retry budget),
-`decisions`, `audit`, `snapshots`, `recall`, `render` and `live_progress` (atomic live Mechanical Verification progress
-snapshots outside `trail.db`). It is also the single home of every
+`decisions`, `audit`, `snapshots`, `recall`, `render`, `live_progress` (atomic live Mechanical Verification progress
+snapshots outside `trail.db`) and `gate_snapshots` (atomic remote Merge Gate snapshots outside `trail.db`). It is
+also the single home of every
 patchable seam: the submodules look `_connect`, `_open`, `_open_trail_ro`, `log_decision`,
 `trail_db_path`, `audit_trail_evidence` and the `_BUSY_TIMEOUT_MS` / `_DURABLE_DEADLINE_S` /
 `_RETRY_ATTEMPTS` tunables up here at call time, so `mock.patch("factonio.trail.<name>")` reaches them.
@@ -93,6 +94,17 @@ from .decisions import (
     workstream_modes_from_trail as workstream_modes_from_trail,
     workstream_repos_from_trail as workstream_repos_from_trail,
 )
+from .gate_snapshots import (
+    MAX_GATE_CHECKS as MAX_GATE_CHECKS,
+    PENDING_TTL_S as PENDING_TTL_S,
+    TERMINAL_TTL_S as TERMINAL_TTL_S,
+    capture_gate_snapshot as capture_gate_snapshot,
+    is_gate_snapshot_due as is_gate_snapshot_due,
+    public_gate_snapshot as public_gate_snapshot,
+    read_gate_snapshot as read_gate_snapshot,
+    read_gate_snapshots_for_targets as read_gate_snapshots_for_targets,
+    write_gate_snapshot as write_gate_snapshot,
+)
 from .live_progress import (
     LiveCheckTracker as LiveCheckTracker,
     merge_live_gates as merge_live_gates,
@@ -160,6 +172,15 @@ _recall_has_holdout = has_holdout_reference
 _recall_redact_text = redact_holdout_text
 
 __all__ = [
+    "MAX_GATE_CHECKS",
+    "PENDING_TTL_S",
+    "TERMINAL_TTL_S",
+    "capture_gate_snapshot",
+    "is_gate_snapshot_due",
+    "public_gate_snapshot",
+    "read_gate_snapshot",
+    "read_gate_snapshots_for_targets",
+    "write_gate_snapshot",
     "AUDIT_FINDING_KINDS",
     "BEST_EFFORT_BUDGET_S",
     "DEFAULT_LIMIT",
