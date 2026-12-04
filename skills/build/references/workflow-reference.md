@@ -160,23 +160,25 @@ Before committing, reread your own diff (`git diff origin/<default_branch>...HEA
 
 ## Stacked Units (long form)
 
-When the Card lists `Target base branch` (and usually `Stack parent PR`), this Unit stacks on a parent PR's branch instead of the default branch. Use that branch as `<base>` everywhere the steps say `<default_branch>`:
+When the Card lists `Target base branch` (and usually `Stack parent Change`), this Unit stacks on a parent Change's branch instead of the default branch. Use that branch as `<base>` everywhere the steps say `<default_branch>`:
 
-- `git fetch origin <base>` and diff/rebase against `origin/<base>...HEAD` so the PR contains only this Unit's commits.
-- Open the PR with `gh pr create --base <base>`; never target the default branch for a stacked Unit.
-- Do not restack after the parent merges yourself; the Orchestrator runs `factonio_restack_pr`, which reports whether earlier Verdicts still apply.
+- `git fetch origin <base>` and diff/rebase against `origin/<base>...HEAD` so the Change contains only this Unit's commits.
+- Open the Change against `<base>` (`gh pr create --base <base>`; GitLab: `glab mr create --target-branch <base>`, as the Card's `## Stacked Change` section shows); never target the default branch for a stacked Unit.
+- Do not restack after the parent lands yourself; the Orchestrator runs `factonio_restack_change`, which reports whether earlier Verdicts still apply.
 
 ## Local-only delivery (long form)
 
 When the Card says `Publish policy: ask` (or carries a `## Local-Only Delivery (publish_policy: ask)` section), nothing leaves this machine until a human approves publishing:
 
 - Commit on the local Worktree branch and run the Repository's local build, lint, and test commands as usual.
-- Never run `git push` or `gh pr create` (and never call `factonio_publish_pr`); skip the push, PR, and CI steps. The Orchestrator publishes the exact verified SHA later with `factonio_publish_pr`.
-- Prepare the PR title and a `<= 40`-line briefing using the PR Briefing Template, but keep them in Card metadata instead of a GitHub PR.
+- Never run `git push`, `gh pr create` or `glab mr create` (and never call `factonio_publish_change`); skip the push, Change, and CI steps. The Orchestrator publishes the exact verified SHA later with `factonio_publish_change`.
+- Prepare the PR title and a `<= 40`-line briefing using the PR Briefing Template, but keep them in Card metadata instead of a forge Change.
 - Complete with `branch`, `base_branch`, `head_sha` (full SHA of the committed tip, `git rev-parse HEAD`), `pr_title`, and `pr_body` in `kanban_complete` metadata.
 - Local-only Retries: when local Verify rejects, commit the fix on the same local branch (still no push or PR), re-run local checks, and report the new `head_sha`. Do not rewrite history the verifiers already saw unless the Card asks for it.
 
 ## Publish or update the PR (long form)
+
+The Card's `## Change Publication (forge: ...)` section carries the exact create command for the Repository's forge (`gh pr create` on GitHub, `glab mr create` with `GITLAB_HOST` on GitLab); prefer it over the generic example below.
 
 1. Stage and commit only intended files with a clear commit message.
 2. Push the branch: `git push -u origin HEAD`.
@@ -185,8 +187,8 @@ When the Card says `Publish policy: ask` (or carries a `## Local-Only Delivery (
    gh pr create --repo <owner/repo> --base <default_branch or Target base branch> --title "<concise title>" --body-file <briefing.md>
    ```
    If updating an existing PR for a Retry, push the fix commits to the same branch and leave a brief comment summarizing what changed.
-4. Capture the live PR number, URL, and `head_sha` once via `factonio_pr_gate(repo, pr_number)`.
-5. **Never sleep-poll pending CI:** once local tests and `.factonio/` pre-flight pass and the branch is pushed, complete the Card immediately so the worker slot is freed (the orchestrator tracks pending GitHub CI via `factonio_pr_gate` and Mechanical Verification). Only inspect `gh run view <id> --log-failed`, fix, and push when CI has already failed or on a CI-fix Retry (up to `max_retries`).
+4. Capture the live Change number, URL, and `head_sha` once via `factonio_change_gate(repo, change_id)`.
+5. **Never sleep-poll pending CI:** once local tests and `.factonio/` pre-flight pass and the branch is pushed, complete the Card immediately so the worker slot is freed (the orchestrator tracks pending forge CI via `factonio_change_gate` and Mechanical Verification). Only inspect `gh run view <id> --log-failed`, fix, and push when CI has already failed or on a CI-fix Retry (up to `max_retries`).
 
 Keep the PR body a crisp briefing of at most 40 lines that a reviewer can read in one pass. Drop any heading that would be empty. Put verbose logs, full test output, or long traces in a PR comment or a linked file, not in the body.
 
@@ -210,7 +212,7 @@ Triage every unresolved thread into exactly one bucket and record the decision i
 
 Ask-by-default risk boundary: never auto-dismiss a finding that touches security, privacy, auth, billing, data-retention, migration, schema, idempotency, or concurrency. Either `fix` it with a reproducing test or `escalate` it; a bot's confidence is not evidence that it is safe to ignore.
 
-Bot triage rubric: `factonio_pr_gate` marks each unresolved thread with `is_review_bot` (Bugbot, CodeRabbit, Copilot, `[bot]` accounts) and its numeric `comment_id`. Bot findings get the same three buckets, but verify each one against the tip before acting. Valid `dismiss` evidence includes:
+Bot triage rubric: `factonio_change_gate` marks each unresolved thread with `is_review_bot` (Bugbot, CodeRabbit, Copilot, `[bot]` accounts) and its numeric `comment_id`. Bot findings get the same three buckets, but verify each one against the tip before acting. Valid `dismiss` evidence includes:
 
 - Upstack usage: the "unused" symbol or parameter is consumed by a later stacked PR (cite the PR and file).
 - Stale finding already fixed on tip: the flagged line no longer exists or is already corrected at the current `head_sha` (cite the commit).
@@ -223,6 +225,13 @@ Safe replies (never shell-interpolate comment text): write the reply to a file a
 printf '%s' '{"body": "dismiss: fixed on tip in <sha>"}' > "$TMPDIR/reply.json"   # or build it with python3 -c 'import json; ...'
 gh api --method POST "repos/<owner>/<repo>/pulls/<pr>/comments/<comment_id>/replies" --input "$TMPDIR/reply.json"
 gh pr comment <pr> --repo <owner/repo> --body-file "$TMPDIR/reply.md"   # top-level PR comment
+```
+
+On a GitLab MR, `factonio_change_gate` reports each unresolved discussion's id as the thread `id` and its note id as `comment_id`. Reply in the discussion with the JSON body read from the file (`--input` sends it as `application/json`), then resolve it; run from the registered checkout so `:fullpath` expands:
+
+```bash
+glab api --method POST "projects/:fullpath/merge_requests/<iid>/discussions/<discussion_id>/notes" --input "$TMPDIR/reply.json"
+glab api --method PUT "projects/:fullpath/merge_requests/<iid>/discussions/<discussion_id>" -F resolved=true
 ```
 
 Never paste a reviewer's text into `--body "..."`, `-f body=...`, or an `echo` inside double quotes.
@@ -290,6 +299,6 @@ Steps:
 1. Read spec.md and src/webhooks.py.
 2. Add test_retry_backoff in tests/test_webhooks.py (confirm it fails).
 3. Add capped backoff in src/webhooks.py; run pytest (14 passed).
-4. Commit, push, run `gh pr create`, and capture `pr_number` / `head_sha` once with `factonio_pr_gate` (do not sleep-poll pending CI).
+4. Commit, push, run `gh pr create`, and capture `pr_number` / `head_sha` once with `factonio_change_gate` (do not sleep-poll pending CI).
 5. Call `kanban_complete` with pr_number, published_pr, head_sha, and changed_files.
 ```

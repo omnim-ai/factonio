@@ -49,12 +49,12 @@ A Card titled `[verify:code] <owner/repo>@<branch>` (legacy `[verify:diff]`) car
 
 - Exact HEAD check: a missing branch or any mismatch between `git -C <repo_path> rev-parse refs/heads/<branch>` and `expected_head_sha` means the target moved: call `kanban_block(kind="needs_input", ...)` quoting both SHAs instead of reviewing a different commit.
 - Diff: the Card names `<base_ref>`, normally `base_branch` or `origin/<base_branch>`; `git -C <repo_path> log <base_ref>..<head_sha>` is fine for commit context.
-- Never push, open a PR, or call `factonio_publish_pr`; publication is the Orchestrator's decision after human approval.
+- Never push, open a PR / MR, or call `factonio_publish_change`; publication is the Orchestrator's decision after human approval.
 - Run tests from a scratch Worktree or clone at `<head_sha>` (never edit the Build worker's Worktree) and apply the whole checklist. Report `branch`, `base_branch`, and `head_sha` in metadata (with `pr_number: null`).
 
 ## Checklist detail
 
-- **Exact HEAD check:** note any mismatch between the live `head_sha` from `factonio_pr_gate(repo, pr_number)` and the Card's expected SHA.
+- **Exact HEAD check:** note any mismatch between the live `head_sha` from `factonio_change_gate(repo, change_id)` and the Card's expected SHA.
 - **Specification fidelity:** check every requirement and non-goal in `spec.md` against the diff. Flag missing requirements or unrequested scope creep.
 - **Correctness and edge cases:** trace boundary values, error paths, concurrency/race conditions, resource cleanup, and backwards compatibility.
 - **Security and hygiene:** check for secret leaks, injection vectors, unsafe shell/SQL construction, path traversal, or bypassed validation.

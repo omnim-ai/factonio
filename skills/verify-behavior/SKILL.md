@@ -1,12 +1,12 @@
 ---
 name: verify-behavior
-description: "Use inside a Factonio Behavior Check Card to execute Holdouts and Acceptance Contract checks against the built PR artifact without reading git diffs or source code. Do not edit code or merge PRs."
+description: "Use inside a Factonio Behavior Check Card to execute Holdouts and Acceptance Contract checks against the built Change artifact without reading git diffs or source code. Do not edit code or merge."
 license: MIT
 ---
 
 # Factonio Behavior Check
 
-Verify observable behavior end to end against the Acceptance Contract and Holdouts, blind to the code.
+Verify observable behavior end to end against the Acceptance Contract and Holdouts, code-blind.
 
 ## When to Use
 
@@ -30,14 +30,14 @@ When the Card carries a `## Mechanical Verification Receipt` section (`d_<id>`) 
 
 ### 1. Prepare an Isolated Checkout of the PR
 
-1. Confirm live PR state and `head_sha` using `factonio_pr_gate(repo, pr_number)`.
-2. In your scratch workspace, full clone (no `--depth`): `gh repo clone <owner/repo> app`, then `cd app && gh pr checkout <pr_number>` (no diffs). If it fails (shallow/partial clone, branch far behind base): `git fetch origin pull/<pr_number>/head && git checkout --detach FETCH_HEAD` (or `git fetch --unshallow`). Verify `git rev-parse HEAD` matches the PR's `head_sha`. With `.gitmodules`, run `git submodule update --init --recursive`; with `filter=lfs` in `.gitattributes`, run `git lfs pull` (no `git-lfs` and required pointer files remain: `inconclusive`).
-   **Local unpublished branch mode (`publish_policy: ask`):** a Card titled `[verify:behavior] <owner/repo>@<branch>` (legacy `[verify:blackbox]`) gives `repo_path`, `branch`, and `head_sha`. Skip `factonio_pr_gate` and `gh pr checkout`; build a scratch checkout of the exact commit (no network, never the Build worker's Worktree):
+1. Confirm live state and `head_sha` with `factonio_change_gate(repo, change_id)`.
+2. In your scratch workspace, full clone (no `--depth`): `gh repo clone <owner/repo> app`, then `cd app && gh pr checkout <pr_number>` (no diffs). If it fails: `git fetch origin pull/<pr_number>/head && git checkout --detach FETCH_HEAD` (or `git fetch --unshallow`). GitLab: `glab repo clone`, `glab mr checkout <iid>`. Verify `git rev-parse HEAD` matches the PR's `head_sha`. With `.gitmodules`, run `git submodule update --init --recursive`; with `filter=lfs` in `.gitattributes`, run `git lfs pull` (no `git-lfs` and required pointer files remain: `inconclusive`).
+   **Local unpublished branch mode (`publish_policy: ask`):** a Card titled `[verify:behavior] <owner/repo>@<branch>` (legacy `[verify:blackbox]`) gives `repo_path`, `branch`, and `head_sha`. Skip `factonio_change_gate` and `gh pr checkout`; build a scratch checkout of the exact commit (no network, never the Build worker's Worktree):
    ```bash
    git clone --no-hardlinks <repo_path> app && cd app && git checkout --detach <head_sha>
    git rev-parse HEAD
    ```
-   Verify `git rev-parse HEAD` equals the Card's `head_sha` (missing commit or mismatch is `inconclusive`, never `pass`), then run the `.factonio/` Harness as usual; never run `git diff`, `git log -p`, or read source in the clone; never push, open a PR, or call `factonio_publish_pr`. Report `branch` and `head_sha` (with `pr_number: null`).
+   Verify `git rev-parse HEAD` equals the Card's `head_sha` (missing commit or mismatch is `inconclusive`, never `pass`), then run the `.factonio/` Harness as usual; never run `git diff`, `git log -p`, or read source in the clone; never push, open a PR, or call `factonio_publish_change`. Report `branch` and `head_sha` (with `pr_number: null`).
 3. **Pin an isolated Hermes home only when verifying Hermes Agent or a Hermes plugin** (`hermes ...` writes `HERMES_HOME` and the Kanban DB). On other Repositories skip it; isolate state with the target Repository's own temp directory, test DB, or env vars.
    ```bash
    export HERMES_HOME="$(mktemp -d)"   # own statement: later exports must expand the NEW home

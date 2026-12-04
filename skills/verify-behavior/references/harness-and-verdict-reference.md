@@ -45,6 +45,15 @@ git rev-parse HEAD
 
 Verify `git rev-parse HEAD` matches the PR's `head_sha` (a mismatch is `inconclusive`, never `pass`).
 
+GitLab merge requests use the same full clone through `glab` (prefix `GITLAB_HOST=<host>` for a self-managed instance, as the Card's commands do), with the merge-request head ref as the fallback:
+
+```bash
+glab repo clone <group/.../repo> app
+cd app && glab mr checkout <iid>
+git fetch origin merge-requests/<iid>/head && git checkout --detach FETCH_HEAD   # fallback
+git rev-parse HEAD
+```
+
 Submodules and Git LFS: after checkout, materialize nested content the build needs; none of these commands print diffs, so the barrier holds.
 
 ```bash
@@ -54,14 +63,14 @@ grep -qs 'filter=lfs' .gitattributes && git lfs pull
 
 If the Repository tracks Git LFS objects but `git-lfs` is unavailable and required assets remain pointer files, list each affected scenario under `disclosed_limits` (`verified-unreachable: <surface> — git lfs pull -> <observed output>`) and return `inconclusive` (or `reject` if anything runnable failed).
 
-Local unpublished branch mode (`publish_policy: ask`): a Card titled `[verify:behavior] <owner/repo>@<branch>` (legacy `[verify:blackbox]`) has no PR yet; it gives `repo_path`, `branch`, and `head_sha`. Skip `factonio_pr_gate` and `gh pr checkout`, and build an isolated scratch checkout of the exact commit from the local Repository (no network, never inside the Build worker's Worktree):
+Local unpublished branch mode (`publish_policy: ask`): a Card titled `[verify:behavior] <owner/repo>@<branch>` (legacy `[verify:blackbox]`) has no PR yet; it gives `repo_path`, `branch`, and `head_sha`. Skip `factonio_change_gate` and `gh pr checkout`, and build an isolated scratch checkout of the exact commit from the local Repository (no network, never inside the Build worker's Worktree):
 
 ```bash
 git clone --no-hardlinks <repo_path> app && cd app && git checkout --detach <head_sha>
 git rev-parse HEAD
 ```
 
-A missing commit or a `head_sha` mismatch is `inconclusive` with the exact output, never `pass`. Run the `.factonio/` Harness and acceptance criteria as usual. The barrier is unchanged: never run `git diff`, `git log -p`, or read source files in the clone, and never push, open a PR, or call `factonio_publish_pr`. Report `branch` and `head_sha` (with `pr_number: null`) in metadata.
+A missing commit or a `head_sha` mismatch is `inconclusive` with the exact output, never `pass`. Run the `.factonio/` Harness and acceptance criteria as usual. The barrier is unchanged: never run `git diff`, `git log -p`, or read source files in the clone, and never push, open a PR / MR, or call `factonio_publish_change`. Report `branch` and `head_sha` (with `pr_number: null`) in metadata.
 
 Isolated Hermes home (only when verifying Hermes Agent or a Hermes plugin): on any other Repository, skip the `HERMES_HOME` recipe and isolate state with that Repository's own temp directory, test DB, or env vars (e.g. a `mktemp -d` data dir, a throwaway database URL). For Hermes Agent or a Hermes plugin, commands such as `hermes factonio init`, `doctor`, `add`, or `harness` read and write `HERMES_HOME` and the Kanban DB, so run them from the scratch checkout only with a throwaway home (recipe in the skill) so real profiles, `kanban.db`, and `plugins/` symlinks are never mutated. Export `HERMES_HOME` in its own statement so later exports expand the new home. Never run `hermes factonio init --force-link` against a real profile from a scratch checkout; the persistent worker link guard refuses ephemeral targets for exactly this reason. Remove the temporary home during cleanup.
 

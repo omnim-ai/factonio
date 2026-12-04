@@ -9,6 +9,7 @@ Validates:
 - Local Markdown links and image paths in README.md, GLOSSARY.md, CONTRIBUTING.md, SECURITY.md, THREAT_MODEL.md, AGENTS.md, ARCHITECTURE.md, and docs/*.md
 - ARCHITECTURE.md names every Python layer in LAYER_ORDER and points to tools/generate_arch_map.py
 - Standalone reference templates (templates/*.py) exist and parse
+- Bundled skills and live top-level docs name no retired `*_pr` tool, CLI, route, parameter or decision
 """
 
 from __future__ import annotations
@@ -221,6 +222,32 @@ def check_architecture_doc(errors: list[str]) -> None:
         errors.append(f"ARCHITECTURE.md does not reference {ARCH_MAP_TOOL}")
 
 
+# Hard-renamed to the canonical `change` names with no alias, so prose naming one points at a dead surface.
+RETIRED_CHANGE_NAME_RE = re.compile(
+    r"\bfactonio_(?:pr_gate|merge_pr|publish_pr|restack_pr|close_pr)\b|"
+    r"(?<![\w-])(?:pr-gate|merge-pr|publish-pr|close-pr|restack-pr)(?![\w-])|"
+    r"\bhermes factonio restack(?![\w-])|"
+    r"\b(?:stack_parent_pr|stack_pr_numbers|parent_pr)\b|"
+    r"`(?:pr_gate|merge_pr|publish_pr|restack_pr|close_pr)`"
+)
+CHANGE_NAME_DOCS = ("README.md", "SECURITY.md", "THREAT_MODEL.md", "AGENTS.md", "ARCHITECTURE.md",
+                    "THIRD_PARTY_NOTICES.md", ".github/pull_request_template.md")
+
+
+def retired_change_name_hits(text: str) -> list[str]:
+    """``\"<line>: <name>\"`` for every retired `*_pr` spelling in ``text``."""
+    return [f"{text.count(chr(10), 0, m.start()) + 1}: {m.group(0)}" for m in RETIRED_CHANGE_NAME_RE.finditer(text)]
+
+
+def check_retired_change_names(errors: list[str]) -> None:
+    files = [*sorted((REPO_ROOT / "skills").rglob("*.md")), *(REPO_ROOT / rel for rel in CHANGE_NAME_DOCS)]
+    for path in files:
+        if path.is_file():
+            for hit in retired_change_name_hits(path.read_text(encoding="utf-8")):
+                errors.append(f"Retired *_pr name in {path.relative_to(REPO_ROOT)}:{hit}; use the canonical change name "
+                              "(factonio_change_gate, land-change, publish_change, ...)")
+
+
 EXPECTED_TEMPLATES = ("python_architecture_invariants.py",)
 
 
@@ -246,12 +273,13 @@ def main() -> int:
     check_markdown_links(errors)
     check_architecture_doc(errors)
     check_templates(errors)
+    check_retired_change_names(errors)
 
     if errors:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)
         return 1
-    print("OK: plugin manifest, hook parity, dashboard manifest, 7 skills, templates, architecture doc parity, and all local documentation links verified.")
+    print("OK: plugin manifest, hook parity, dashboard manifest, 7 skills, templates, architecture doc parity, all local documentation links, and canonical change names verified.")
     return 0
 
 
