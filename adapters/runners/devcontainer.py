@@ -159,15 +159,23 @@ def _up(container: _Container) -> tuple[Optional[str], dict[str, Any]]:
     return (container_id if isinstance(container_id, str) and container_id else None), {**parsed, "ok": raw["ok"]}
 
 
+def _engine(container: _Container, args: list[str], action: str) -> str:
+    """The engine's stdout for ``args``; `EnvRunnerError` (without its output) on any nonzero exit, including the
+    ``128`` `run_command` reports for a spawn failure or timeout, so teardown is never silently unconfirmed."""
+    proc = run_command([container.engine, *args], timeout=TEARDOWN_TIMEOUT_S, capture_errors=True, env=_engine_env())
+    if proc.returncode != 0:
+        raise EnvRunnerError(f"devcontainer teardown could not {action} (exit {proc.returncode}); the session "
+                             f"container labelled factonio.session={container.session_id} may still be running")
+    return proc.stdout
+
+
 def _remove(container: _Container, container_id: Optional[str]) -> None:
     """Force-remove the session container, by id or else by its ``factonio.session`` label."""
-    ids = [container_id] if container_id else run_command(
-        [container.engine, "ps", "-aq", "--filter", f"label=factonio.session={container.session_id}"],
-        timeout=TEARDOWN_TIMEOUT_S, capture_errors=True, env=_engine_env(),
-    ).stdout.split()
+    label = f"label=factonio.session={container.session_id}"
+    ids = [container_id] if container_id else _engine(container, ["ps", "-aq", "--filter", label],
+                                                      "look up the session container").split()
     if ids:
-        run_command([container.engine, "rm", "-f", *ids], timeout=TEARDOWN_TIMEOUT_S, capture_errors=True,
-                    env=_engine_env())
+        _engine(container, ["rm", "-f", *ids], "remove the session container")
 
 
 class DevcontainerEnvRunner:
@@ -200,8 +208,9 @@ class DevcontainerEnvRunner:
 
     @contextlib.contextmanager
     def open_session(self, repo_root: Path, config: EnvRunnerConfig) -> Iterator[EnvSession]:
-        """Validate, start one labelled container, yield its session, and remove the container in ``finally``
-        (also after a failed or interrupted ``devcontainer up``)."""
+        """Validate, start one labelled container, yield its session, and always remove the container (also after a
+        failed or interrupted ``devcontainer up``). Unconfirmed removal raises `EnvRunnerError`, chained from the
+        session's own exception when there was one."""
         cfg = revalidate(self, config)
         container = self._container(repo_root, cfg)
         container_id: Optional[str] = None
@@ -211,5 +220,10 @@ class DevcontainerEnvRunner:
                 raise EnvRunnerError("devcontainer up failed or reported no containerId")
             yield DevcontainerEnvSession(container, _workspace(up.get("remoteWorkspaceFolder"),
                                                                cfg.options.get("workspace_folder")))
-        finally:
-            _remove(container, container_id)
+        except BaseException as primary:
+            try:
+                _remove(container, container_id)
+            except EnvRunnerError as cleanup:
+                raise cleanup from primary
+            raise
+        _remove(container, container_id)

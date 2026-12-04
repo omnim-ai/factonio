@@ -263,6 +263,34 @@ class TestDevcontainerRunner(unittest.TestCase):
                 raise KeyError("boom")
             self.assertEqual(fakes.calls("docker")[-1]["argv"], ["rm", "-f", "c0ffee"])
 
+    def test_unconfirmed_teardown_fails_closed_and_chains_the_session_error(self) -> None:
+        def teardown_error(body: Any = None, **behavior: Any) -> EnvRunnerError:
+            fakes.set_behavior(**behavior)
+            with self.assertRaises(EnvRunnerError) as caught, _session("devcontainer", repo) as session:
+                if body is not None:
+                    body(session)
+            return caught.exception
+
+        with fake_toolchain(DEVCONTAINER_TOOLS) as (repo, fakes):
+            write_repo_file(repo, ".devcontainer/devcontainer.json", DEVCONTAINER_JSON)
+            rm_failed = teardown_error(docker_rm={"exit": 1})
+            self.assertRegex(str(rm_failed), r"could not remove the session container \(exit 1\)")
+            self.assertIsNone(rm_failed.__cause__)
+            ps_failed = teardown_error(devcontainer_up={"exit": 1}, docker_ps={"stdout": "c9\n", "exit": 2})
+            self.assertIn("could not look up the session container (exit 2)", str(ps_failed))
+            self.assertRegex(str(ps_failed.__cause__), "devcontainer up failed")
+            self.assertNotIn(["rm", "-f", "c9"], [c["argv"] for c in fakes.calls("docker")])
+
+            def boom(_: Any) -> None:
+                raise KeyError("boom")
+            with mock.patch("factonio.adapters.runners.devcontainer.TEARDOWN_TIMEOUT_S", 1e-9):
+                timed_out = teardown_error(body=boom)
+            self.assertIn("(exit 128)", str(timed_out))
+            self.assertIsInstance(timed_out.__cause__, KeyError)
+            spawn_failed = teardown_error(body=lambda _: (fakes.bindir / "docker").unlink())
+            self.assertIn("could not remove the session container (exit 128)", str(spawn_failed))
+            self.assertNotIn("No such file", str(spawn_failed))
+
     def test_workspace_falls_back_to_the_configured_folder_or_fails_closed(self) -> None:
         up = {"stdout": '{"outcome": "success", "containerId": "c1", "remoteWorkspaceFolder": "/w s"}\n'}
         raw = {"runner": "devcontainer", "workspace_folder": "/srv/app"}
