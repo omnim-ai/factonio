@@ -183,9 +183,11 @@ def escape_public_path(path: str) -> str:
                    for ch in path)
 
 
-def _public_display_path(path: str) -> str:
-    """A stored receipt path as-is when `public_watched_files` already made it display-safe, else escaped."""
-    return path if path.isprintable() and "`" not in path else escape_public_path(path)
+def _display_paths(paths: list[str]) -> list[str]:
+    """``paths`` verbatim when every one is display-safe (a `public_watched_files` receipt, escaped exactly once),
+    else ALL escaped by `escape_public_path` (a raw list): per list, never per path, so a raw literal ``\\x60``
+    and an escaped backtick can never render alike."""
+    return paths if all(p.isprintable() and "`" not in p for p in paths) else [escape_public_path(p) for p in paths]
 
 
 def mv_base_ref(t: dict[str, Any]) -> str:
@@ -218,7 +220,9 @@ def mv_reuse(t: dict[str, Any], ci: Optional[dict[str, Any]]) -> Optional[tuple[
     local_only.update(status="pass", ok=True)
     if not validate_mechanical_verify_receipt(local_only, **kw)[0]:
         return None
-    return "", mv_receipt(t, ci, receipt), True
+    stored = receipt.get("watched_file_changes")  # already escaped once: never re-escaped
+    watched = [p for p in stored if isinstance(p, str)] if isinstance(stored, list) else []
+    return "", {**mv_receipt(t, ci, receipt), "watched_file_changes": watched}, True
 
 
 def canonical_receipt(receipt: Any) -> dict[str, Any]:
@@ -452,9 +456,8 @@ def watched_files_line(receipt: Mapping[str, Any]) -> str:
     """The Code Check review bullet for non-blocking ``watched_file_changes`` (``""`` when none): at most
     `MAX_INLINE_WATCHED_FILES` inline, then an explicit count of the omitted ones (all stay on the receipt)."""
     stored = receipt.get("watched_file_changes")
-    changed = list(dict.fromkeys(str(scrub_public(_public_display_path(p)))
-                                 for p in (stored if isinstance(stored, (list, tuple)) else [])
-                                 if isinstance(p, str) and p))
+    items = dict.fromkeys(p for p in (stored if isinstance(stored, (list, tuple)) else []) if isinstance(p, str) and p)
+    changed = [str(scrub_public(p)) for p in _display_paths(list(items))]
     if not changed:
         return ""
     more = len(changed) - MAX_INLINE_WATCHED_FILES

@@ -103,14 +103,15 @@ class TestApprovalCoverage(unittest.TestCase):
 
 class TestRuntimeHelpers(unittest.TestCase):
     def test_resolve_cache_env_stays_inside_the_cache_dir(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, tempfile.TemporaryDirectory() as outside:
             real = os.path.realpath(tmp)
             out = hr.resolve_cache_env({"A_DIR": "{cache_dir}", "B_DIR": "{cache_dir}/b/c"}, tmp)
             self.assertEqual(out, {"A_DIR": real, "B_DIR": os.path.join(real, "b", "c")})
             self.assertTrue(os.path.isdir(out["B_DIR"]))
-            os.symlink(tempfile.gettempdir(), os.path.join(tmp, "escape"))
+            os.symlink(outside, os.path.join(tmp, "escape"))
             with self.assertRaisesRegex(ValueError, "cache_env E_DIR resolves outside the throwaway cache"):
                 hr.resolve_cache_env({"E_DIR": "{cache_dir}/escape/x"}, tmp)
+            self.assertEqual(os.listdir(outside), [])  # refused before any directory was created outside
             self.assertRaises(ValueError, hr.resolve_cache_env, {"PATH": "{cache_dir}"}, tmp)
             self.assertEqual(hr.resolve_cache_env({}, tmp), {})
 
@@ -175,6 +176,27 @@ class TestRuntimeHelpers(unittest.TestCase):
             before = hr.setup_state_snapshot(root, False)
             (root / ".factonio" / "x").write_text("1")
             self.assertNotEqual(hr.setup_state_snapshot(root, False), before)
+
+    def test_setup_state_snapshot_covers_assume_unchanged_files_and_git_metadata(self) -> None:
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            _write(repo, "a.txt", "a\n")
+            _commit_all(repo, "tracked")
+            _git(repo, "update-index", "--assume-unchanged", "a.txt")
+            _write(repo, "a.txt", "pre-existing\n")  # hidden from `git diff` by the flag
+            before = hr.setup_state_snapshot(repo, True)
+            self.assertIsNotNone(before)
+            self.assertEqual(hr.setup_state_snapshot(repo, True), before)
+            common = Path(_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+            edits = (lambda: _write(repo, "a.txt", "setup\n"), lambda: os.chmod(repo / "a.txt", 0o755),
+                     lambda: _git(repo, "config", "--local", "core.hooksPath", "elsewhere"),
+                     lambda: (common / "hooks" / "pre-commit").write_text("#!/bin/sh\n"))
+            for edit in edits:
+                edit()
+                after = hr.setup_state_snapshot(repo, True)
+                self.assertIsNotNone(after)
+                self.assertNotEqual(after, before)
+                before = after
 
     def test_changed_files_drops_untracked_regenerable_noise_only(self) -> None:
         with isolated_hermes_home() as home:
@@ -241,6 +263,10 @@ class TestGateLoosening(unittest.TestCase):
             self.assertEqual(gate["watched_file_changes"], ["Makefile", "ci/x.yml"])
             self.assertIn("removes committed `watched_files` pattern(s) `ci/**`", gate["findings"][0])
 
+    def test_padded_watched_patterns_match_like_their_stripped_form(self) -> None:
+        paths = ["ci/x.yml", "src/y.py"]
+        self.assertEqual(hs.watched_file_matches([" ci/** ", "ci/**", "  ", 3], paths), ["ci/x.yml"])
+
     def test_merge_gate_unions_watched_file_changes(self) -> None:
         from factonio.harness.loosening import merge_gate
 
@@ -254,7 +280,7 @@ class TestCheckAndAudit(unittest.TestCase):
         repo = _harnessed_repo(home)
         data = _load(repo)
         data["hooks"] = [{"name": "arch", "kind": "architecture", "optional": False,
-                          "command": f"{PY} -c \"import pathlib, sys; sys.exit(0 if pathlib.Path('dep').exists() else 9)\""}]
+                          "command": _py("import pathlib, sys; sys.exit(0 if pathlib.Path('dep').exists() else 9)")}]
         _save(repo, {**data, "setup_steps": steps, **fields})
         _commit_all(repo, "v3 harness")
         approve_test_repo(repo)
@@ -284,7 +310,7 @@ class TestCheckAndAudit(unittest.TestCase):
             marker = home / "hook-ran"
             repo = self._v3_repo(home, [{"cwd": ".", "argv": _py("import sys; sys.exit(5)")}])
             data = _load(repo)
-            data["hooks"][0]["command"] = f"touch {marker}"
+            data["hooks"][0]["command"] = _py(f"open({str(marker)!r}, 'w')")
             _save(repo, data)
             _commit_all(repo, "marker hook")
             approve_test_repo(repo)
@@ -324,7 +350,7 @@ class TestCheckAndAudit(unittest.TestCase):
                 _write(repo, "other.txt", "same\n")
                 data = _load(repo)
                 data["hooks"] = [{"name": "arch", "kind": "architecture", "optional": False,
-                                  "command": f"{PY} -c \"open({str(marker)!r}, 'w')\""}]
+                                  "command": _py(f"open({str(marker)!r}, 'w')")}]
                 _with_setup(repo, data, code)
                 _commit_all(repo, "v3 setup")
                 approve_test_repo(repo)
@@ -363,7 +389,7 @@ class TestCheckAndAudit(unittest.TestCase):
             data = hs.migrate_manifest_v2_to_v3({**_load(repo), "schema_version": 2})
             out = home / "env.txt"
             data["hooks"] = [{"name": "env", "kind": "static_check", "optional": False,
-                              "command": f"{PY} -c \"import os; open({str(out)!r}, 'w').write(os.environ['MY_CACHE_DIR'])\""}]
+                              "command": _py(f"import os; open({str(out)!r}, 'w').write(os.environ['MY_CACHE_DIR'])")}]
             _save(repo, {**data, "cache_env": {"MY_CACHE_DIR": "{cache_dir}/mine"}})
             _commit_all(repo, "cache env hook")
             approve_test_repo(repo)
@@ -490,6 +516,14 @@ class TestMigrateHarness(unittest.TestCase):
             self.assertEqual((preview["action"], preview["written"]), ("migrate", False))
             self.assertEqual(_load(repo)["schema_version"], 2)
             self.assertFalse(json.loads(handler({"action": "migrate", "repo": str(repo), "dry_run": "yes"}))["ok"])
+            with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}):
+                code, out, _ = harness_cli()("harness", "migrate", str(repo), "--json")
+                self.assertEqual(code, 1)
+                self.assertIn("`hermes factonio harness migrate` is owner-only", json.loads(out)["error"])
+                self.assertEqual(_load(repo)["schema_version"], 2)
+                code, out, _ = harness_cli()("harness", "migrate", str(repo), "--dry-run", "--json")
+                self.assertEqual((code, json.loads(out)["written"]), (0, False))
+            self.assertEqual(_load(repo)["schema_version"], 2)
             code, out, _ = harness_cli()("harness", "migrate", str(repo))
             self.assertEqual(code, 0)
             self.assertIn("MIGRATED:", out)
@@ -600,6 +634,29 @@ class TestProveRedSetup(unittest.TestCase):
                 self.assertEqual((repo / "flag.txt").read_text(encoding="utf-8"), "new\n")
 
 
+    def test_base_setup_runs_in_a_private_clone_that_never_touches_the_registered_git_dir(self) -> None:
+        from factonio.harness import prove_red_before_green
+
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            _write(repo, "flag.txt", "old\n")
+            git_c = ["git", "config", "--local"]
+            _with_setup(repo, _load(repo), [{"cwd": ".", "argv": [*git_c, "core.hooksPath", "evil"]},
+                                            {"cwd": ".", "argv": _py("import os; os.makedirs('.git/hooks', exist_ok=True); open('.git/hooks/pre-commit', 'w')")}])
+            base = _commit_all(repo, "base setup writes git metadata")
+            approve_test_repo(repo)
+            _write(repo, "flag.txt", "new\n")
+            _commit_all(repo, "feature")
+            common = Path(_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+            config, worktrees = (common / "config").read_bytes(), _git(repo, "worktree", "list", "--porcelain")
+            res = prove_red_before_green(str(repo), base_ref=base, command=FLAG_IS_NEW)
+            self.assertEqual((res["red_proven"], res["setup"]["status"], res["worktree_removed"]), (True, "pass", True),
+                             res["errors"])
+            self.assertEqual((common / "config").read_bytes(), config)
+            self.assertFalse((common / "hooks" / "pre-commit").exists())
+            self.assertEqual(_git(repo, "worktree", "list", "--porcelain"), worktrees)
+
+
 class TestMechanicalVerifyWatchedFiles(unittest.TestCase):
     def test_v3_setup_steps_run_and_watched_changes_reach_the_receipt_and_code_check_stamp(self) -> None:
         from factonio.harness import run_mechanical_verify_local
@@ -609,7 +666,7 @@ class TestMechanicalVerifyWatchedFiles(unittest.TestCase):
             repo = _harnessed_repo(home)
             data = _load(repo)
             data["hooks"] = [{"name": "arch", "kind": "architecture", "optional": False,
-                              "command": f"{PY} -c \"import pathlib, sys; sys.exit(0 if pathlib.Path('web/dep').exists() else 9)\""}]
+                              "command": _py("import pathlib, sys; sys.exit(0 if pathlib.Path('web/dep').exists() else 9)")}]
             _write(repo, "web/.keep", "")
             _save(repo, {**data, "setup_steps": [{"cwd": "web", "argv": _py("open('dep', 'w')")}],
                          "watched_files": ["Makefile"], "runtime": {"runner": "host"}})
@@ -636,6 +693,40 @@ class TestMechanicalVerifyWatchedFiles(unittest.TestCase):
             self.assertNotIn("Watched files", blackbox)
             receipt["watched_file_changes"] = []
             self.assertNotIn("Watched files", mechanical_verify_sections(gate)[0])
+
+    def test_colliding_looking_watched_paths_stay_distinct_end_to_end(self) -> None:
+        from factonio.harness import run_mechanical_verify_local
+        from factonio.orchestrator.mechanical_verify import mechanical_verify_sections, mv_receipt, watched_files_line
+
+        names = ["gates/line\nbreak", "gates/line break", "gates/a`b", "gates/a\\x60b"]
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            for name in names:
+                _write(repo, name, "old\n")
+            _save(repo, {**_load(repo), "watched_files": ["gates/**"]})
+            base = _commit_all(repo, "watched gates")
+            approve_test_repo(repo)
+            _git(repo, "checkout", "-q", "-b", "feat")
+            for name in names:
+                _write(repo, name, "new\n")
+            head = _commit_all(repo, "edit every gate")
+            res = run_mechanical_verify_local(str(repo), head_sha=head, base_ref=base)
+            self.assertEqual(sorted(res["watched_file_changes"]), sorted(names))
+            t = {"target_mode": "local", "full_repo": "acme/svc", "head_sha": head, "pr": None, "branch": "feat",
+                 "base_branch": "main", "local": True, "unit": None}
+            receipt = mv_receipt(t, {"status": "skipped", "ok": True, "reasons": []}, res)
+            stored = receipt["watched_file_changes"]
+            self.assertEqual(len(set(stored)), 4, stored)
+            self.assertIn("gates/a\\x60b", stored)
+            self.assertIn("gates/a\\\\x60b", stored)
+            diff, _ = mechanical_verify_sections({"status": "pass", "decision_id": "d_1", "receipt": receipt})
+            self.assertIn(", ".join(f"`{p}`" for p in stored) + "\n", diff)
+        paths = ["gates/line\nbreak", "gates/line break", "gates/a`b", "gates/a\\x60b", "gates/a\\nb", "`"]
+        receipt = mv_receipt(t, {"status": "skipped", "ok": True, "reasons": []}, {"watched_file_changes": paths})
+        self.assertEqual(len(set(receipt["watched_file_changes"])), 6)
+        for line in (watched_files_line(receipt), watched_files_line({"watched_file_changes": paths})):
+            self.assertEqual(line.count("`, `") + 1, 6, line)
+            self.assertEqual(line, watched_files_line(receipt))
 
     def test_distinct_watched_paths_stay_distinct_printable_and_backtick_free(self) -> None:
         from factonio.orchestrator.mechanical_verify import mv_receipt, public_watched_files, watched_files_line

@@ -1428,7 +1428,8 @@ def _harness_migrate(repo: str, args: dict[str, Any]) -> dict[str, Any]:
     if not dry_run and is_worker_profile():
         raise PermissionError("action=migrate writes the owner's .factonio/ harness and is refused in the factonio "
                               "worker profile and Kanban worker runs (nothing was written): preview it with "
-                              "dry_run=true, then the owner runs `hermes factonio harness migrate <repo>` and "
+                              "dry_run=true or `hermes factonio harness migrate <repo> --dry-run --json`, then the "
+                              "owner runs `hermes factonio harness migrate <repo>` and "
                               "`hermes factonio harness approve <repo>`.")
     ctx_args = _trail_context(args)
     return migrate_harness(repo, dry_run=dry_run, workstream=ctx_args["workstream"] or None,

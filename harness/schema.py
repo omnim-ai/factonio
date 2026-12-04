@@ -781,8 +781,8 @@ def migrate_manifest_v2_to_v3(manifest: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def watched_file_matches(patterns: Iterable[Any], paths: Iterable[str]) -> list[str]:
-    """The sorted unique ``paths`` matching any string glob of ``patterns`` (`glob_matches`)."""
-    globs = list(dict.fromkeys(p for p in patterns if isinstance(p, str) and p.strip()))
+    """The sorted unique ``paths`` matching any stripped string glob of ``patterns`` (`glob_matches`)."""
+    globs = list(dict.fromkeys(p.strip() for p in patterns if isinstance(p, str) and p.strip()))
     return sorted({p for p in paths if any_match(globs, p)}) if globs else []
 
 

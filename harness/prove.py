@@ -28,13 +28,19 @@ from .approval import enforce_harness_approval, require_harness_approved, resolv
 from .detect import DOCTOR_TOOL_CHECKS, build_feature_map, detect_repo_profile
 from .loosening import committed_text
 from .markdown import render_verify_md, update_verify_md_schema_line
-from .mechanical_verify import setup_index_listing, setup_mutation_error
+from .mechanical_verify import (
+    create_private_checkout,
+    remove_private_checkout,
+    setup_index_listing,
+    setup_mutation_error,
+)
 from .runtime import (
     atomic_write,
     discover_harness,
     effective_stack_metadata,
     execution_approval_kwargs,
     facade,
+    git_common_dir,
     harness_paths,
     head_commit,
     is_git_repo_path,
@@ -687,11 +693,11 @@ def prove_red_before_green(
     timeout: int = DEFAULT_HOOK_TIMEOUT,
 ) -> dict[str, Any]:
     """Prove ``command`` passes on the current checkout and genuinely fails (nonzero, not 126/127, no timeout)
-    in a detached throwaway worktree at ``base_ref`` (with ``test_files`` overlaid from the checkout). The base
-    commit's own committed setup (a v2 ``setup_command`` or v3 ``setup_steps``) runs in that worktree first, only
+    in a private throwaway clone detached at ``base_ref`` (with ``test_files`` overlaid from the checkout). The base
+    commit's own committed setup (a v2 ``setup_command`` or v3 ``setup_steps``) runs in that clone first, only
     once the owner approved that harness (else nothing runs); a setup failure, or a setup that mutates the base's
-    tracked files / index / ``HEAD`` / harness, fails closed instead of counting as red. The worktree is always
-    removed and pruned."""
+    tracked files / index / ``HEAD`` / harness, fails closed instead of counting as red. The clone (which shares
+    no git config or hooks with the registered checkout) is always removed."""
     target = resolve_repo(repo_spec)
     root: Path = target["path"]
     if not is_git_repo_path(root):
@@ -720,12 +726,15 @@ def prove_red_before_green(
         why = "timed out" if head_res["timed_out"] else f"exit {head_res['exit_code']}"
         result["errors"].append(f"the command does not pass on the current checkout ({why}); fix it before proving red")
         return result
-    tmp_dir = Path(tempfile.mkdtemp(prefix="factonio-prove-red-"))
-    wt = tmp_dir / "wt"
+    common_dir = git_common_dir(root)
+    if common_dir is None:
+        result["errors"].append("could not resolve the git directory of the checkout")
+        return result
+    # A private alternates-backed clone, never a linked worktree: base setup cannot touch the registered .git/.
+    tmp_dir, wt, _, cloned = create_private_checkout(root, common_dir, base_sha, (base_sha, base_sha, ""))
     try:
-        add = facade().run_git(["worktree", "add", "--detach", str(wt), base_sha], cwd=root, timeout=120, capture_errors=True)
-        if add.returncode != 0:
-            result["errors"].append(f"git worktree add failed: {(add.stderr or '').strip()[:500]}")
+        if not cloned:
+            result["errors"].append(f"could not check out {base_sha[:12]} in a private throwaway clone")
         else:
             base_res = None
             if run_red_setup(wt, base_sha, plan, result):
@@ -738,11 +747,7 @@ def prove_red_before_green(
     except (OSError, ValueError) as exc:
         result["errors"].append(f"prove-red setup failed: {exc}")
     finally:
-        facade().run_git(["worktree", "remove", "--force", str(wt)], cwd=root, timeout=120, capture_errors=True)
-        facade().shutil.rmtree(tmp_dir, ignore_errors=True)
-        # Prune after rmtree so a failed `worktree remove` still drops `.git/worktrees/<wt>`.
-        facade().run_git(["worktree", "prune"], cwd=root, timeout=120, capture_errors=True)
-        result["worktree_removed"] = not tmp_dir.exists()
+        result["worktree_removed"] = remove_private_checkout(tmp_dir)
     result["red_proven"] = result["ok"] = not result["errors"]
     return result
 

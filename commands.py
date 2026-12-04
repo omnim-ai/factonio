@@ -1852,7 +1852,8 @@ def _parser_harness(sub: Any) -> Any:
     p.add_argument("repo", help="Repository slug, 'owner/repo', or local checkout path.")
     p.add_argument("--force", action="store_true", help="init: overwrite an existing harness (hooks are kept).")
     p.add_argument("--dry-run", action="store_true",
-                   help="init / migrate: print the generated or migrated harness without writing.")
+                   help="init / migrate: print the generated or migrated harness without writing (migrate "
+                        "--dry-run --json prints the full migrated manifest, including the converted setup argv).")
     p.add_argument(
         "--base",
         dest="base_ref",
@@ -1929,6 +1930,14 @@ def _run_harness_run_mechanical_checks(args: Any) -> dict[str, Any]:
                                 timeout=getattr(args, "timeout", DEFAULT_HOOK_TIMEOUT), unit=getattr(args, "unit", None))
 
 
+def _run_harness_migrate(args: Any) -> dict[str, Any]:
+    dry_run = bool(getattr(args, "dry_run", False))
+    if not dry_run:
+        _refuse_in_worker("harness migrate", bool(getattr(args, "json", False)))
+    return migrate_harness(args.repo, dry_run=dry_run,
+                           **{k: v for k, v in _cli_trail_context().items() if k != "actor"})
+
+
 _HARNESS_RUNNERS: dict[str, Callable[[Any], dict[str, Any]]] = {
     "prove-red": _run_harness_prove_red,
     "prove-sensitivity": _run_harness_prove_sensitivity,
@@ -1936,8 +1945,7 @@ _HARNESS_RUNNERS: dict[str, Callable[[Any], dict[str, Any]]] = {
     "run-mechanical-checks": _run_harness_run_mechanical_checks,
     "approve": lambda args: approve_harness(args.repo, ref=getattr(args, "ref", None),
                                             revoke=bool(getattr(args, "revoke", False))),
-    "migrate": lambda args: migrate_harness(args.repo, dry_run=bool(getattr(args, "dry_run", False)),
-                                            **{k: v for k, v in _cli_trail_context().items() if k != "actor"}),
+    "migrate": _run_harness_migrate,
 }
 
 

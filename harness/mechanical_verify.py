@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
 from ..validators import validate_full_sha
+from ..vocabulary import HOLDOUT_REDACTED, contains_holdout_reference
 from .approval import HarnessApprovalError, require_harness_approved, resolve_approval_key
 from .read_only_probes import read_only_commands
 from .mechanical_checks import (
@@ -372,7 +373,7 @@ def _checkout_complete(wt: Path, base_sha: str) -> bool:
     return True
 
 
-def _create_checkout(root: Path, common_dir: Path, sha: str, base: tuple[str, str, str]
+def create_private_checkout(root: Path, common_dir: Path, sha: str, base: tuple[str, str, str]
                      ) -> tuple[Path, Path, str, bool]:
     """``(tmp_dir, checkout, effective_base_ref, ok)``: a private throwaway repository (`git init`, never `clone`, so
     no ``upload-pack`` and no auto-mapped refs) borrowing the registered checkout's objects read-only via
@@ -391,7 +392,7 @@ def _create_checkout(root: Path, common_dir: Path, sha: str, base: tuple[str, st
     return tmp, wt, effective, bool(effective)
 
 
-def _remove_checkout(tmp: Path) -> bool:
+def remove_private_checkout(tmp: Path) -> bool:
     """Remove the throwaway clone's temp dir after restoring owner ``rwx`` on every real directory (never following a
     symlink); no git command touches the registered checkout. True only when nothing is left."""
     return remove_temp_dir(tmp)
@@ -466,8 +467,10 @@ def _harness_result(work: Path, base_ref: str, hidden: tuple[str, ...],
 
 
 def _watched(paths: Any, hidden: tuple[str, ...]) -> list[str]:
-    """Barrier-safe non-blocking ``watched_file_changes`` (each path sanitized like a public error)."""
-    return [public_error(str(p), hidden) for p in paths or []]
+    """Non-blocking ``watched_file_changes`` as raw Git paths (never folded, so two distinct paths never merge; the
+    receipt escapes them losslessly), each redacted whole when it names a hidden scenario or a holdout."""
+    return [HOLDOUT_REDACTED if any(h and h in str(p) for h in hidden) or contains_holdout_reference(p) else str(p)
+            for p in paths or []]
 
 
 def _absent_harness_result(work: Path, base_ref: str, hidden: tuple[str, ...]) -> dict[str, Any]:
@@ -742,16 +745,16 @@ def run_mechanical_verify_local(
     if common_dir is None:
         return _pin_failure(root, scenarios, "could not resolve the git directory of the registered checkout")
     started = time.monotonic()
-    tmp, wt, pinned, ok = _create_checkout(root, common_dir, sha, (ref, base_sha, _symbolic_full_name(root, ref)))
+    tmp, wt, pinned, ok = create_private_checkout(root, common_dir, sha, (ref, base_sha, _symbolic_full_name(root, ref)))
     if not ok:
         why = f"could not check out {sha[:12]} in a private throwaway clone"
-        return _pin_failure(root, scenarios, why if _remove_checkout(tmp) else f"{why}; partial cleanup failed")
+        return _pin_failure(root, scenarios, why if remove_private_checkout(tmp) else f"{why}; partial cleanup failed")
     worktree_paths = _worktree_paths(tmp, wt)
     try:
         result = _run_in_worktree(root, wt, sha, (ref, pinned, base_sha), scenario_info, worktree_paths,
                                   progress_cb, approval_key)
     finally:
-        cleaned = _remove_checkout(tmp)
+        cleaned = remove_private_checkout(tmp)
     result["mechanical_checks"]["duration_s"] = round(time.monotonic() - started, 3)
     if not cleaned:
         result["public_errors"].append("Mechanical Verification worktree cleanup failed.")
@@ -769,7 +772,6 @@ def _scrub_worktree_paths(result: dict[str, Any], paths: PathSpellings, hidden: 
     ``formal_spec.errors`` or the ``git_advisories`` path lists and hints."""
     advisories = result["git_advisories"]
     for holder, key in ((result, "public_errors"), (result["gate_loosening"], "findings"),
-                        (result["formal_spec"], "errors"), (result, "watched_file_changes"),
-                        *((advisories, k) for k in _ADVISORY_LISTS)):
+                        (result["formal_spec"], "errors"), *((advisories, k) for k in _ADVISORY_LISTS)):
         holder[key] = [public_error(scrub_worktree_paths(str(text), paths), hidden) for text in holder.get(key) or []]
     return result

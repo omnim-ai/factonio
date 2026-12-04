@@ -341,14 +341,23 @@ def strict_git_probe(work: Path, args: list[str]) -> Optional[str]:
 _LIVE_STATE_PROBES: tuple[tuple[str, ...], ...] = (
     ("rev-parse", "--verify", "-q", "HEAD^{commit}"),
     ("ls-files", "-s", "-v", "-z"),
-    ("diff", "--name-only", "-z", "HEAD", "--"),
+    ("ls-files", "-z"),
 )
+
+
+def _hashed_entry(path: Path) -> tuple[Any, ...]:
+    """`lstat_entry` of ``path`` (``("missing",)`` when absent) with a regular file's bytes as their SHA-256."""
+    if not os.path.lexists(path):
+        return ("missing",)
+    entry = lstat_entry(path, False)
+    return (entry[0], hashlib.sha256(entry[1]).hexdigest(), *entry[2:]) if entry[0] == "file" else entry
 
 
 def setup_state_snapshot(root: Path, is_git: bool) -> Optional[tuple[Any, ...]]:
     """What setup must leave untouched in a live checkout that may already carry the developer's own edits: the exact
     ``.factonio/`` tree (untracked files included) and, in a git repository, ``HEAD``, the strict index listing (blob
-    ids, modes and flags) and the exact bytes and mode of every tracked file that differs from ``HEAD``. Compared
+    ids, modes and flags), the hashed bytes and mode of every tracked file (`git ls-files`, so an ``assume-unchanged``
+    or ``skip-worktree`` file is covered too) and the git ``config`` and ``hooks/`` of the common git dir. Compared
     before vs after setup, so a pre-existing edit setup left alone passes; ``None`` (fail closed) when git or the
     filesystem cannot be read."""
     try:
@@ -356,13 +365,14 @@ def setup_state_snapshot(root: Path, is_git: bool) -> Optional[tuple[Any, ...]]:
         if not is_git:
             return (harness,)
         head, index, tracked = (strict_git_probe(root, list(args)) for args in _LIVE_STATE_PROBES)
-        if head is None or index is None or tracked is None:
+        common = git_common_dir(root)
+        if head is None or index is None or tracked is None or common is None:
             return None
-        dirty = {rel: lstat_entry(root / rel, False) if os.path.lexists(root / rel) else ("missing",)
-                 for rel in tracked.split("\0") if rel}
+        files = {rel: _hashed_entry(root / rel) for rel in tracked.split("\0") if rel}
+        git_meta = (_hashed_entry(common / "config"), snapshot_tree(common / "hooks", strict=False))
     except OSError:
         return None
-    return harness, head, index, dirty
+    return harness, head, index, files, git_meta
 
 
 def remove_path(path: Path) -> None:
@@ -928,16 +938,17 @@ def effective_stack_metadata(manifest: Any) -> dict[str, Any]:
 
 def resolve_cache_env(cache_env: Mapping[str, str], cache_dir: str | Path) -> dict[str, str]:
     """``cache_env`` templates (`validators.validate_cache_env`) resolved below ``os.path.realpath(cache_dir)``,
-    creating each directory; ``ValueError`` when any resolved path is not inside that directory."""
+    creating each directory; ``ValueError`` when any resolved path is not inside that directory, raised before
+    anything is created (so a symlink escaping the cache directory never gets a directory made outside it)."""
     real = os.path.realpath(cache_dir)
     out: dict[str, str] = {}
     for key, template in validate_cache_env(cache_env).items():
         rel = template[len(CACHE_DIR_PLACEHOLDER) + 1:]
         path = os.path.join(real, *rel.split("/")) if rel else real
-        os.makedirs(path, exist_ok=True)
         resolved = os.path.realpath(path)
         if resolved != real and not resolved.startswith(real + os.sep):
             raise ValueError(f"cache_env {key} resolves outside the throwaway cache directory")
+        os.makedirs(resolved, exist_ok=True)
         out[key] = resolved
     return out
 
