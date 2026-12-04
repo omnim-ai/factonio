@@ -74,8 +74,8 @@ export const REPO_FIELD_LABELS: Readonly<Record<string, string>> = {
 export const CI_PREGATE_OPTIONS: readonly string[] = ['auto', 'always', 'never']
 
 export const CI_PREGATE_TITLES: Readonly<Record<string, string>> = {
-  auto: 'auto: high-rigor PRs wait for GitHub CI',
-  always: 'always: every PR waits for GitHub CI',
+  auto: 'auto: high-rigor PRs wait for CI',
+  always: 'always: every PR waits for CI',
   never: 'never: automated checks run locally only'
 }
 

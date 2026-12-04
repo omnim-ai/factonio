@@ -6,6 +6,7 @@ import {
   collapsedUnitAttentionSubtitle, collapsedWorkstreamAttentionSubtitle, currentPanelSummary, enhanceCardCallouts, formatSlotModelLabel, panelAttentionSummary,
   matchesTrailQueryWithNames, rawDiagnostics, servedLine, summaryAt, trailWorkstreamLabel, unitActivePanels, unitGateSummary, unitPanelAttentionSummaries, workstreamNamesOf, unitDisplayTitle, unitStableKey, withNameSearch, workstreamDisplayName,
 } from './summaries'
+import { resolveUnitMergeGate } from './ci'
 
 // Deterministic: every property runs with a fixed seed.
 const FC = { seed: 1131, numRuns: 100 } as const
@@ -335,6 +336,20 @@ describe('collapsedUnitAttentionSubtitle', () => {
   })
   test('property: open units never get a subtitle', () => {
     fc.assert(fc.property(fc.constantFrom('attention', 'needs_input', 'running', 'done'), fc.string(), (state, reason) => sub({ open: true, unit: unit(state, [card({ status: 'blocked', block_reason: reason })]) }) === null), FC)
+  })
+  test('a live Merge Gate leads the deterministic fallbacks: CI failed names two checks, an unreachable forge names the forge', () => {
+    const head = 'a'.repeat(40)
+    const pr = card({ id: 't_p', phase: 'implement', status: 'done', pr: { repo: 'acme/api', number: 7, head_sha: head }, change: { forge: 'gitlab', change_id: 7 } })
+    const snapshot = (o: Record<string, unknown>) => ({ repo: 'acme/api', forge: 'gitlab', change_id: 7, head_sha: head, ok: true, checked_at: '2027-01-01T00:00:00Z', ...o })
+    const gateOf = (o: Record<string, unknown>) => resolveUnitMergeGate({ kind: 'pr', number: 7, repo: 'acme/api', url: null, merged: false, cards: [pr], checks: null, flow: { diff: 'done', bb: 'done' } }, [snapshot(o)])
+    const failed = gateOf({ ci: { checks: [{ name: 'unit tests (py3.12)', status: 'fail' }, { name: 'desktop-mutation', status: 'fail' }, { name: 'lint', status: 'fail' }] } })
+    expect(sub({ unit: unit('attention', [pr]), wsCards: [pr], gate: failed, fallbacks: ['Checks failed'] })).toEqual({ text: 'Merge Gate · CI failed: unit tests (py3.12), desktop-mutation', tone: 'bad' })
+    expect(sub({ unit: unit('attention', [pr], 'warn'), wsCards: [pr], gate: gateOf({ ok: false }) })).toEqual({ text: "Merge Gate · Couldn't reach GitLab", tone: 'warn' })
+    expect(sub({ unit: unit('attention', [pr]), wsCards: [pr], gate: failed, gateSummary: att('CI red') })).toEqual({ text: 'CI red', tone: 'bad' })
+    expect(sub({ unit: unit('done', [pr]), wsCards: [pr], gate: failed })).toBeNull()
+    expect(sub({ unit: unit('attention', [pr]), wsCards: [pr], gate: gateOf({}), fallbacks: ['Checks failed'] })).toEqual({ text: 'Checks failed', tone: 'bad' })
+    const wsGate = { state: 'attention', kind: 'pr', repo: 'acme/api', number: 7, merged: false, activePanelIds: [], cards: [pr], mergeGate: failed }
+    expect(collapsedWorkstreamAttentionSubtitle({ open: false, state: 'attention', wsCards: [pr], meta: null, units: [wsGate], panels: [] })).toEqual({ text: 'Merge Gate · CI failed: unit tests (py3.12), desktop-mutation', tone: 'bad' })
   })
 })
 

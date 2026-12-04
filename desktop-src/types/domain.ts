@@ -143,6 +143,81 @@ export interface WorkstreamMeta {
   governing_trail?: TrailDecision[] | null
   /** The workstream's `owner/repo` (barrier-scrubbed), resolved even before a PR exists; older backends omit it. */
   repo?: string | null
+  /** Stored barrier-scrubbed Merge Gate snapshot of each remote Change (PR / MR); absent on older backends. */
+  change_gates?: ChangeGateSnapshot[] | null
+}
+
+/** One CI check of a Merge Gate snapshot: public name (or `Check name withheld`), never a URL or log. */
+export interface ChangeGateCheck {
+  name?: string | null
+  /** `pass` / `fail` / `running` / `queued` / `skipped` (open enum on read). */
+  status?: string | null
+  optional?: boolean | null
+  duration_s?: number | null
+}
+
+/** The Merge Gate snapshot's CI rollup: counts are paired with `checks` (skipped counted apart from passed). */
+export interface ChangeGateCi {
+  checks_passed?: number | null
+  checks_failed?: number | null
+  checks_pending?: number | null
+  checks_skipped?: number | null
+  checks_truncated?: boolean | null
+  head_rollup_state?: string | null
+  checks?: ChangeGateCheck[] | null
+}
+
+/** Review gate of a remote Change; null fields were not queried (never guessed). */
+export interface ChangeGateReviews {
+  approved?: boolean | null
+  review_decision?: string | null
+  unresolved_threads?: number | null
+  threads_truncated?: boolean | null
+  approval_gates?: string[] | null
+  clear_confirmed?: boolean | null
+}
+
+/** Branch gate of a remote Change; null fields were not queried (never guessed). */
+export interface ChangeGateBranch {
+  mergeable?: boolean | null
+  merge_state_status?: string | null
+  conflicts?: boolean | null
+  behind?: boolean | null
+  draft?: boolean | null
+}
+
+/** `GET /cards` `workstreams[ws].change_gates[]`: the newest forge snapshot of one remote Change. */
+export interface ChangeGateSnapshot {
+  schema_version?: number | null
+  repo?: string | null
+  repo_slug?: string | null
+  forge?: string | null
+  forge_label?: string | null
+  change_id?: number | null
+  change_ref?: string | null
+  url?: string | null
+  state?: string | null
+  head_sha?: string | null
+  base_branch?: string | null
+  ok?: boolean | null
+  error_kind?: string | null
+  has_required_checks?: boolean | null
+  ci?: ChangeGateCi | null
+  reviews?: ChangeGateReviews | null
+  branch?: ChangeGateBranch | null
+  blocker_category?: string | null
+  ready_to_merge?: boolean | null
+  checked_at?: string | null
+  last_ok_at?: string | null
+  source?: string | null
+}
+
+/** `POST /changes/{slug}/{change_id}/refresh-gate` body (200), or its `detail` (502). */
+export interface RefreshGateResponse {
+  ok?: boolean | null
+  snapshot?: ChangeGateSnapshot | null
+  head_sha_matches?: boolean | null
+  error?: string | null
 }
 
 /** Arena summary row (`list_arena_summaries`). */
@@ -870,6 +945,8 @@ export interface UnitChecks extends CheckTiming {
   live: boolean
   fastPath: boolean
   blocked: boolean
+  /** A local (non-CI) failure fact: failing Mechanical Checks or sub-checks (scripts, Doctor, read-only probes) or Gate Loosening. */
+  localFailed: boolean
   harness: CheckGroup
   formal: CheckTiming & { state: string }
   ci: CheckGroup & { policy: string | null }
@@ -881,8 +958,8 @@ export interface UnitChecks extends CheckTiming {
   headSha: string | null
 }
 
-/** One of the three Mechanical Verification check groups. */
-export type CheckGroupKey = 'harness' | 'formal' | 'ci'
+/** One of the two local Mechanical Verification check groups (remote CI lives on the Merge Gate). */
+export type CheckGroupKey = 'harness' | 'formal'
 
 /** One structured row of the Mechanical Verification breakdown (`checkGroupRows`). */
 export interface CheckGroupRow {
@@ -954,6 +1031,60 @@ export interface UnitCore extends UnitStatusView {
 /** One delivery unit of a workstream (`partitionWorkstreamUnits` units). */
 export interface Unit extends UnitCore {
   flow: UnitFlow
+  /** The live Merge Gate of an open remote Change (PR / MR); null / absent for local, pre-Change and merged units. */
+  mergeGate?: UnitMergeGate | null
+  /** The status before any Merge Gate hold, so a refreshed gate re-derives the badge (`withUnitGate`). */
+  preGate?: UnitStatusView & { isComplete: boolean }
+}
+
+/** One Merge Gate condition (`CI` / `Reviews` / `Branch`) as a card cell and a breakdown row. */
+export interface GateCell {
+  key: 'ci' | 'reviews' | 'branch'
+  label: string
+  /** `pass` / `fail` / `running` / `pending` / `none` / `outdated` / `unknown` / `warn` / `unchecked`. */
+  state: string
+  value: string
+  /** The breakdown row value (`2 of 7 failed`). */
+  detail: string
+  sub: string | null
+  durationS: number | null
+}
+
+/** One barrier-safe, read-only CI check row (no URL, no log). */
+export interface GateCheckRow {
+  name: string
+  status: string
+  optional: boolean
+  durationS: number | null
+}
+
+/** `resolveUnitMergeGate`: the live Merge Gate card of an open remote Change, pinned to the Unit's head. */
+export interface UnitMergeGate {
+  forge: string | null
+  forgeLabel: string
+  /** Adapter change ref (`#N` / `!N`). */
+  changeRef: string
+  url: string | null
+  /** The refresh route's repository slug and change number. */
+  repoSlug: string | null
+  changeId: number
+  /** The Unit's full head SHA, lower-cased; null when unknown. */
+  head: string | null
+  /** Newest Build card start (epoch seconds): the Build generation a refresh is pinned to. */
+  buildAt: number | null
+  pill: string
+  tone: string
+  ci: GateCell
+  reviews: GateCell
+  branch: GateCell
+  /** Sorted check rows of the current head only (cleared when Outdated / Unknown). */
+  checks: GateCheckRow[]
+  truncated: boolean
+  unreachable: boolean
+  checkedAt: string | null
+  lastOkAt: string | null
+  /** The pinned snapshot drives the cells (false: no snapshot yet or a receipt fallback). */
+  snapshot: boolean
 }
 
 /** The loose unit shape `computeUnitFlow` accepts (tests pass partial units). */

@@ -46,7 +46,7 @@ describe('resolveUnitMechanicalVerification', () => {
     const f = view(gate({ pr_number: 1, blackbox_mode: 'mechanical_only' }))
     expect([f.fastPath, f.harness.state, f.ci, f.lead]).toEqual([true, 'fast', { state: 'skipped', n: null, policy: 'auto', ...t0 }, 'Behavior Check covered by Harness'])
     const local = must(resolveUnitMechanicalVerification({ kind: 'local', branch: 'feat/x', cards: [] } as never, [gate({ target_mode: 'local', pr_number: null, branch: 'feat/x', formal_spec: 'skipped' })]))
-    expect([local.lead, local.reason]).toEqual(['Local branch', 'GitHub CI skipped'])
+    expect([local.lead, local.reason]).toEqual([null, null])
     // A failing receipt never earns the fast-path.
     expect(view(gate({ pr_number: 1, status: 'fail', blackbox_mode: 'mechanical_only' })).fastPath).toBe(false)
   })
@@ -61,9 +61,9 @@ describe('resolveUnitMechanicalVerification', () => {
     expect(formalFail.reason).toBe('Formal Check out of sync (1 of 1 stale)')
     expect(loosened.reason).toBe('Gate Loosening detected (1 finding)')
     expect(loosened.harness).toEqual({ state: 'fail', n: null, startedAt: null, durationS: null })
-    expect(ciFail.reason).toBe('GitHub CI failed (5/6 checks passed)')
+    expect(ciFail.reason).toBe('CI failed (5/6 checks passed)')
     const w = view(gate({ pr_number: 1, status: 'pending', ci_gate: { policy: 'auto', required: true, status: 'pending' }, counts: counts({ ci_passed: 4, ci_pending: 2 }) }))
-    expect([w.status, w.blocked, w.lead, w.reason, w.ci.n]).toEqual(['pending', true, 'Waiting on GitHub CI', '2 checks pending', '4/6'])
+    expect([w.status, w.blocked, w.lead, w.reason, w.ci.n]).toEqual(['pending', true, 'Waiting on CI', '2 checks pending', '4/6'])
     const n = view(gate({ pr_number: 1, harness_present: false, mechanical_checks: 'skipped', formal_spec: 'skipped' }))
     expect([n.status, n.harness.state, n.lead, n.reason]).toEqual(['skipped', 'skipped', 'No Harness in this repository', 'AI checks run directly'])
   })
@@ -76,9 +76,9 @@ describe('resolveUnitMechanicalVerification', () => {
     const ci = (status: string) => ({ policy: 'always', required: true, status })
     const held = [
       [bare({ status: 'fail', ok: false, mechanical_checks: 'fail' }), ['fail', true, 'skipped', 'AI checks held', 'Mechanical Verification failed']],
-      [bare({ status: 'fail', ok: false, ci_gate: ci('fail'), counts: counts({ ci_passed: 5, ci_failed: 1 }) }), ['fail', true, 'skipped', 'AI checks held', 'GitHub CI failed (5/6 checks passed)']],
-      [bare({ status: 'pending', ok: false, ci_gate: ci('pending'), counts: counts({ ci_passed: 4, ci_pending: 2 }) }), ['pending', true, 'skipped', 'Waiting on GitHub CI', '2 checks pending']],
-      [bare({ ci_gate: { policy: 'auto', required: true, status: 'pending' }, counts: counts({ ci_pending: 1 }) }), ['pending', true, 'skipped', 'Waiting on GitHub CI', '1 check pending']],
+      [bare({ status: 'fail', ok: false, ci_gate: ci('fail'), counts: counts({ ci_passed: 5, ci_failed: 1 }) }), ['fail', true, 'skipped', 'AI checks held', 'CI failed (5/6 checks passed)']],
+      [bare({ status: 'pending', ok: false, ci_gate: ci('pending'), counts: counts({ ci_passed: 4, ci_pending: 2 }) }), ['pending', true, 'skipped', 'Waiting on CI', '2 checks pending']],
+      [bare({ ci_gate: { policy: 'auto', required: true, status: 'pending' }, counts: counts({ ci_pending: 1 }) }), ['pending', true, 'skipped', 'Waiting on CI', '1 check pending']],
     ] as const
     for (const [g, want] of held) {
       const got = shape(g)
@@ -259,12 +259,12 @@ describe('CI pre-gate policy', () => {
 
   test('ciPreGateHint reads plain English', () => {
     expect(ciPreGateHint({ gate_verify_on_ci: '', default_rigor: 'high' }, {}, d as never))
-      .toBe('High-rigor PRs wait for GitHub CI before AI checks run — this repository is high rigor, so its PRs wait. Local branches always skip remote CI. (inherited)')
+      .toBe('High-rigor PRs wait for CI before AI checks run — this repository is high rigor, so its PRs wait. Local branches always skip remote CI. (inherited)')
     expect(ciPreGateHint({ gate_verify_on_ci: 'auto', default_rigor: '' }, {}, d as never))
-      .toBe('High-rigor PRs wait for GitHub CI before AI checks run; this repository is standard, so automated checks run locally. Local branches always skip remote CI.')
-    expect(ciPreGateHint({ gate_verify_on_ci: 'always' }, {}, d as never)).toBe('Every PR waits for GitHub CI before AI checks run. Local branches always skip remote CI.')
+      .toBe('High-rigor PRs wait for CI before AI checks run; this repository is standard, so automated checks run locally. Local branches always skip remote CI.')
+    expect(ciPreGateHint({ gate_verify_on_ci: 'always' }, {}, d as never)).toBe('Every PR waits for CI before AI checks run. Local branches always skip remote CI.')
     expect(ciPreGateHint({ gate_verify_on_ci: 'never' }, {}, d as never))
-      .toBe('Automated checks run locally only; GitHub CI is checked at the Merge Gate. Local branches always skip remote CI.')
+      .toBe('Automated checks run locally only; CI is checked at the Merge Gate. Local branches always skip remote CI.')
   })
 })
 
@@ -282,7 +282,7 @@ describe('Decision Trail pills', () => {
       ['pr_number', null, 'PR #88', null], ['harness', 'Harness', 'pass', 'ok'], ['formal', 'Formal', 'skipped', 'muted'],
       ['ci', 'CI', 'pending', 'warn'], ['fast', null, 'Fast-path', 'info'], ['head_sha', null, '3e2f1a0', null],
     ])
-    expect(pills[3]?.title).toBe('GitHub CI pending · CI pre-gate auto')
+    expect(pills[3]?.title).toBe('CI pending · CI pre-gate auto')
     expect(pills[4]?.title).toBe('Behavior Check covered by Harness')
     const local = trailEvidencePills(row('pass', { branch: 'feat/x', base_branch: 'main', head_sha: 'b7c8d9e0f1a2', mechanical_checks: { status: 'pass' } }) as never, null)
     expect(local.map(p => p.text)).toEqual(['feat/x → main', 'pass', 'b7c8d9e'])
@@ -377,22 +377,27 @@ describe('rendered sidebar pipeline', () => {
     expect([b.state, b.badge, b.open, b.held]).toEqual(['attention', 'Blocked', 'true', 'fail'])
     // The Signal Spine puts the Mechanical Verification stage (status in `data-status`) between Build and the split.
     expect(b.nodes).toEqual([['build', 'done'], ['checks', null], ['verify', null], ['code', 'held'], ['behavior', 'held'], ['gate', 'pending']])
-    expect(bc.rows).toEqual([['harness', 'fail', 'Harness 2/3 : failed'], ['formal', 'pass', 'Formal Passed : passed'], ['ci', 'skipped', 'CI Skipped : skipped']])
+    // Mechanical Verification is local-only: Harness and Formal, never a CI cell or row.
+    expect(bc.rows).toEqual([['harness', 'fail', 'Harness 2/3 : failed'], ['formal', 'pass', 'Formal Passed : passed']])
     // The inline breakdown: the blocking check group starts expanded and carries the `Held` callout.
-    expect(bc.breakdown).toEqual([['harness', 'fail', 'true', 'Harness 2/3'], ['formal', 'pass', 'false', 'Formal Check Passed'], ['ci', 'skipped', 'false', 'GitHub CI Skipped']])
+    expect(bc.breakdown).toEqual([['harness', 'fail', 'true', 'Harness 2/3'], ['formal', 'pass', 'false', 'Formal Check Passed']])
     expect(bc.why).toEqual(['Held AI checks held · Harness failed (2/3 checks passed)', 'status'])
     expect([bc.word, bc.sha]).toEqual(['Blocked', 'Head aaaaaaa'])
     expect(b.aria).toContain('Mechanical Verification Blocked; Code Check Held; Behavior Check Held; Merge Gate Waiting')
   })
 
-  test('pending CI waits with a calm sweep', () => {
-    const w = must(render().units['pr:acme/api#88'])
+  test('a CI pre-gate hold lives on AI Verification: local checks read Passed, one calm hold row, no CI counts', () => {
+    const r = render()
+    const w = must(r.units['pr:acme/api#88'])
     const wc = must(w.checks)
-    expect([w.state, w.badge, w.held, wc.word]).toEqual(['gate_wait', 'Waiting on CI', 'pending', 'Running'])
-    expect(wc.rows[2]).toEqual(['ci', 'pending', 'CI Waiting 4/6 : waiting'])
-    expect(wc.breakdown[2]).toEqual(['ci', 'pending', 'true', 'GitHub CI Waiting 4/6'])
-    expect(wc.why).toEqual(['Held Waiting on GitHub CI · 2 checks pending', 'status'])
-    expect(w.sweeps).toBe(1)
+    expect([w.state, w.badge, w.held, wc.word]).toEqual(['gate_wait', 'Waiting on CI', 'pending', 'Passed'])
+    expect(wc.rows).toEqual([['harness', 'pass', 'Harness 3/3 : passed'], ['formal', 'pass', 'Formal Passed : passed']])
+    expect(wc.breakdown.map(b => b[0])).toEqual(['harness', 'formal'])
+    expect(wc.why).toBeNull()
+    const unit = must(find(r.tree, n => n.props['data-unit'] === 'pr:acme/api#88')).node
+    const hold = findAll(unit, byCls('fc-vf-hold'))
+    expect(hold.map(h => [h.node.props['data-tone'], h.node.props['data-stage'], normText(h.node)])).toEqual([['warn', 'gate', 'Held until CI passes Merge Gate']])
+    expect(w.sweeps).toBe(0)
   })
 
   test('an earned fast-path covers Behavior and the running Verify card is the only live cue', () => {
@@ -457,7 +462,7 @@ describe('Repositories CI pre-gate', () => {
       .map(h => [h.node.props['data-src'], h.node.props['data-pol'] ?? null, normText(h.node), h.node.props['title']])
     // The `CI` label sits in the Merge Gate label column; the value cell carries the policy only.
     expect(pills.map(p => p.slice(0, 3))).toEqual([['inherit', 'auto', 'auto (inherited)'], ['set', 'always', 'always'], ['set', 'never', 'never'], ['inherit', null, '— (inherited)']])
-    expect(pills[1]?.[3]).toBe('CI pre-gate always: every PR waits for GitHub CI (repository override)')
+    expect(pills[1]?.[3]).toBe('CI pre-gate always: every PR waits for CI (repository override)')
     fire(find(tree, byAttr('data-action', 'edit-repo')))
     tree = m.render()
     const field = () => get(tree, n => n.props['className'] === 'fc-field' && n.props['data-field'] === 'gate_verify_on_ci', 'CI pre-gate field')

@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import fc from 'fast-check'
 import type { UnitCheckTarget, UnitChecks } from '../types/domain'
-import { CHECK_STATUSES, QUEUED_CHECKS, blockingCheckGroup, checkGroupRows, displayUnitChecks, hasCiPreGate, headShaOf, isCheckStatus, isCiPreGate, isMechanicalOnlyMode, isMechanicalVerifyDecision, mechanicalCheckFailedTokens, resolveGateVerifyOnCi, resolveUnitMechanicalVerification, statusOf } from './checks'
+import { CHECK_STATUSES, QUEUED_CHECKS, blockingCheckGroup, checkGroupRows, ciOnlyHold, displayUnitChecks, hasCiPreGate, headShaOf, isCheckStatus, isCiPreGate, isMechanicalOnlyMode, isMechanicalVerifyDecision, localChecksView, mechanicalCheckFailedTokens, resolveGateVerifyOnCi, resolveUnitMechanicalVerification, statusOf } from './checks'
 import { checkTimer } from './checkTimers'
 import { checkValues } from './pipeline'
 
@@ -32,6 +32,7 @@ const BASE = {
   hooks: [],
   fastPath: false,
   blocked: false,
+  localFailed: false,
   harness: { state: 'pass', n: null, ...T0 },
   formal: { state: 'skipped', ...T0 },
   ci: { state: 'pending', n: null, policy: null, ...T0 },
@@ -81,7 +82,7 @@ describe('resolveUnitMechanicalVerification matching', () => {
     expect(resolveUnitMechanicalVerification({ kind: 'other', number: 7 }, [gate()])).toBeNull()
   })
   test('local branch matching', () => {
-    expect(resolveUnitMechanicalVerification(LOCAL, [lgate()])).toEqual({ ...BASE, lead: 'Local branch', reason: 'GitHub CI skipped' })
+    expect(resolveUnitMechanicalVerification(LOCAL, [lgate()])).toEqual(BASE)
     expect(resolveUnitMechanicalVerification(LOCAL, [lgate({ branch: 'feat/y' })])).toBeNull()
     expect(resolveUnitMechanicalVerification(LOCAL, [lgate({ target_mode: 'pr' })])).toBeNull()
     expect(resolveUnitMechanicalVerification({ kind: 'pr', branch: 'feat/x' }, [lgate()])).toBeNull()
@@ -118,7 +119,7 @@ describe('resolveUnitMechanicalVerification status & check groups', () => {
   test('unknown statuses fail closed to pending', () => {
     expect(run({ status: 'weird', mechanical_checks: 'odd' })).toEqual({
       ...BASE, status: 'pending', blocked: true, harness: { state: 'pending', n: null, ...T0 },
-      lead: 'Waiting on GitHub CI', reason: '0 checks pending'
+      lead: 'Waiting on CI', reason: '0 checks pending'
     })
   })
   test('harness counts from hook_results or counts', () => {
@@ -157,8 +158,8 @@ describe('resolveUnitMechanicalVerification status & check groups', () => {
     // a failing Harness status under a passing overall verdict reads fail
     const f = R({ ...fast, mechanical_checks: 'fail' })
     expect([f.status, f.fastPath, f.harness.state, f.lead]).toEqual(['fail', false, 'fail', 'AI checks held'])
-    // CI still pending keeps the GitHub CI lead
-    expect(R({ ...fast, mechanical_checks: null, ci_gate: { status: 'pending', checks_pending: 2 } }).lead).toBe('Waiting on GitHub CI')
+    // CI still pending keeps the CI lead
+    expect(R({ ...fast, mechanical_checks: null, ci_gate: { status: 'pending', checks_pending: 2 } }).lead).toBe('Waiting on CI')
     // valid canonical and historical passing receipts keep the fast-path
     expect(R({ ...fast, mechanical_checks: { status: 'pass' } }).harness).toEqual({ state: 'fast', n: '3/3', ...T0 })
     const { mechanical_checks: _drop, ...historical } = gate({ ...fast, local_layer_a: 'pass', blackbox_mode: 'layer_a_deterministic' })
@@ -171,9 +172,9 @@ describe('resolveUnitMechanicalVerification status & check groups', () => {
     expect(run({ harness_present: false, ci_gate: { status: 'pass' }, counts: { harness_passed: 1, harness_total: 1 } })).toEqual({ ...sk, ci: { state: 'pass', n: null, policy: null, ...T0 } })
     expect(run({ harness_present: false, status: 'skipped', ci_gate: { status: 'skipped', checks_passed: 3 } })).toEqual({ ...sk, ci: { state: 'skipped', n: null, policy: null, ...T0 } })
     expect(run({ harness_present: false, ci_gate: { status: 'fail', checks_passed: 1, checks_failed: 1 } })).toEqual({
-      ...sk, status: 'fail', blocked: true, ci: { state: 'fail', n: '1/2', policy: null, ...T0 }, lead: 'AI checks held', reason: 'GitHub CI failed (1/2 checks passed)'
+      ...sk, status: 'fail', blocked: true, ci: { state: 'fail', n: '1/2', policy: null, ...T0 }, lead: 'AI checks held', reason: 'CI failed (1/2 checks passed)'
     })
-    expect(run({ harness_present: false })).toEqual({ ...sk, status: 'pending', blocked: true, lead: 'Waiting on GitHub CI', reason: '0 checks pending' })
+    expect(run({ harness_present: false })).toEqual({ ...sk, status: 'pending', blocked: true, lead: 'Waiting on CI', reason: '0 checks pending' })
     expect(R({ harness_present: false, status: 'fail', ci_gate: { status: 'pass' } }).status).toBe('fail')
     expect(R({ harness_present: false, status: 'bogus', ci_gate: { status: 'pass' } }).status).toBe('pending')
     expect(R({ harness_present: false, status: 'skipped', ci_gate: { status: 'fail' } }).status).toBe('fail')
@@ -204,7 +205,7 @@ describe('resolveUnitMechanicalVerification fail reasons', () => {
   const fail = (extra: G) => ok(run({ status: 'fail', ...extra }))
   test('loosening verdicts', () => {
     const r = fail({ gate_loosening: true, counts: { harness_passed: 1, harness_total: 2 } })
-    expect(r).toEqual({ ...BASE, status: 'fail', blocked: true, harness: { state: 'fail', n: null, ...T0 }, lead: 'AI checks held', reason: 'Gate Loosening detected (1 finding)' })
+    expect(r).toEqual({ ...BASE, status: 'fail', blocked: true, localFailed: true, harness: { state: 'fail', n: null, ...T0 }, lead: 'AI checks held', reason: 'Gate Loosening detected (1 finding)' })
     expect(fail({ gate_loosening: undefined }).reason).toBe('Gate Loosening detected (1 finding)')
     expect(fail({ gate_loosening: {} }).reason).toBe('Gate Loosening detected (1 finding)')
     expect(fail({ gate_loosening: { loosened: 0 } }).reason).toBe('Gate Loosening detected (1 finding)')
@@ -227,8 +228,8 @@ describe('resolveUnitMechanicalVerification fail reasons', () => {
     expect(fail({ formal_spec: { status: 'fail', stale_count: 2, hook_count: 5 } }).reason).toBe('Formal Check out of sync (2 of 5 stale)')
     expect(fail({ formal_spec: { status: 'fail', stale_count: 2, hook_count: 5 }, counts: { formal_stale: 3, formal_hooks: 4 } }).reason).toBe('Formal Check out of sync (3 of 4 stale)')
     expect(fail({ formal_spec: 'fail', formal_in_sync: 'true' }).reason).toBe('Formal Check out of sync (1 of 1 stale)')
-    expect(fail({ ci_gate: { status: 'fail', checks_passed: 2, checks_failed: 1 } }).reason).toBe('GitHub CI failed (2/3 checks passed)')
-    expect(fail({ ci_gate: { status: 'fail' } }).reason).toBe('GitHub CI failed')
+    expect(fail({ ci_gate: { status: 'fail', checks_passed: 2, checks_failed: 1 } }).reason).toBe('CI failed (2/3 checks passed)')
+    expect(fail({ ci_gate: { status: 'fail' } }).reason).toBe('CI failed')
     expect(fail({}).reason).toBe('Mechanical Verification failed')
   })
 })
@@ -370,11 +371,12 @@ describe('non-hook Harness failures', () => {
     const r = ok(resolveUnitMechanicalVerification(PR, null, [trailRow(ev)]))
     expect([r.harness, r.reason, checkValues(r).harness]).toEqual([H('fail', null), 'Doctor failed', 'Failed'])
   })
-  test('without a Harness, failing non-hook checks name the cause after Formal / CI', () => {
+  test('without a Harness, failing non-hook checks name the cause after Formal, before CI', () => {
     const nh = (extra: G) => ok(run({ status: 'fail', harness_present: false, mechanical_checks: 'fail', mechanical_checks_failed: ['scripts'], counts: { scripts_passed: 1, scripts_run: 2 }, ...extra }))
     expect(nh({})).toMatchObject({ harness: { state: 'skipped', n: null }, reason: 'Verification scripts failed (1/2 passed)' })
     expect(nh({ formal_spec: 'fail', formal_in_sync: true }).reason).toBe('Formal Check failed')
-    expect(nh({ ci_gate: { status: 'fail' } }).reason).toBe('GitHub CI failed')
+    expect(nh({ ci_gate: { status: 'fail' } }).reason).toBe('Verification scripts failed (1/2 passed)')
+    expect(nh({ mechanical_checks_failed: [], ci_gate: { status: 'fail' } }).reason).toBe('CI failed')
     expect(nh({ mechanical_checks_failed: [] }).reason).toBe('Mechanical Verification failed')
   })
   test('direct callers with an all-passed ratio degrade safely', () => {
@@ -528,7 +530,7 @@ describe('head commit SHA', () => {
 })
 
 const C = (over: Partial<UnitChecks> = {}): UnitChecks => ({
-  status: 'pass', live: false, ...T0, hooks: [], fastPath: false, blocked: false, harness: { state: 'pass', n: '4/4', ...T0 }, formal: { state: 'pass', ...T0 },
+  status: 'pass', live: false, ...T0, hooks: [], fastPath: false, blocked: false, localFailed: false, harness: { state: 'pass', n: '4/4', ...T0 }, formal: { state: 'pass', ...T0 },
   ci: { state: 'pass', n: '6/6', policy: null, ...T0 }, lead: null, reason: null, decisionId: null, headSha: null, ...over
 })
 
@@ -537,19 +539,66 @@ describe('blockingCheckGroup', () => {
     expect(blockingCheckGroup(C())).toBeNull()
     expect(blockingCheckGroup(C({ harness: { state: 'fail', n: null, ...T0 } }))).toBeNull()
   })
-  test('first failing check group in Harness → Formal → CI order', () => {
+  test('first failing local check group in Harness → Formal order; CI never blocks Mechanical Verification', () => {
     const fail = { state: 'fail', n: null, ...T0 }
     expect(blockingCheckGroup(C({ blocked: true, harness: fail, formal: { state: 'fail', ...T0 }, ci: { ...fail, policy: null } }))).toBe('harness')
     expect(blockingCheckGroup(C({ blocked: true, formal: { state: 'fail', ...T0 }, ci: { ...fail, policy: null } }))).toBe('formal')
-    expect(blockingCheckGroup(C({ blocked: true, ci: { ...fail, policy: null } }))).toBe('ci')
+    expect(blockingCheckGroup(C({ blocked: true, ci: { ...fail, policy: null } }))).toBeNull()
     expect(blockingCheckGroup(C({ blocked: true, ci: { state: 'pending', n: null, policy: null, ...T0 }, formal: { state: 'fail', ...T0 } }))).toBe('formal')
   })
-  test('else the first pending check group in CI → Harness → Formal order', () => {
+  test('else the first pending local check group in Harness → Formal order', () => {
     const pend = { state: 'pending', n: null, ...T0 }
-    expect(blockingCheckGroup(C({ blocked: true, harness: pend, formal: { state: 'pending', ...T0 }, ci: { ...pend, policy: null } }))).toBe('ci')
+    expect(blockingCheckGroup(C({ blocked: true, harness: pend, formal: { state: 'pending', ...T0 }, ci: { ...pend, policy: null } }))).toBe('harness')
+    expect(blockingCheckGroup(C({ blocked: true, ci: { ...pend, policy: null } }))).toBeNull()
     expect(blockingCheckGroup(C({ blocked: true, harness: pend, formal: { state: 'pending', ...T0 } }))).toBe('harness')
     expect(blockingCheckGroup(C({ blocked: true, formal: { state: 'pending', ...T0 } }))).toBe('formal')
     expect(blockingCheckGroup(C({ blocked: true }))).toBeNull()
+  })
+  test('localChecksView: a CI-only pre-gate hold reads local Passed / Skipped, any local hold stays', () => {
+    const ci = (state: string) => ({ state, n: null, policy: 'always', ...T0 })
+    const held = C({ status: 'pending', blocked: true, ci: ci('pending'), lead: 'Waiting on CI', reason: '2 checks pending' })
+    expect(ciOnlyHold(held)).toBe(true)
+    expect(localChecksView(held)).toMatchObject({ status: 'pass', blocked: false, lead: null, reason: null, ci: ci('pending') })
+    const failed = C({ status: 'fail', blocked: true, ci: ci('fail') })
+    expect(localChecksView(failed)).toMatchObject({ status: 'pass', blocked: false })
+    const noHarness = C({ status: 'fail', blocked: true, harness: { state: 'skipped', n: null, ...T0 }, ci: ci('fail') })
+    expect(localChecksView(noHarness)).toMatchObject({ status: 'skipped', blocked: false, lead: 'No Harness in this repository', reason: null })
+    for (const local of [{ harness: { state: 'fail', n: null, ...T0 } }, { harness: { state: 'pending', n: null, ...T0 } }, { formal: { state: 'fail', ...T0 } }, { formal: { state: 'pending', ...T0 } }]) {
+      const c = C({ status: 'fail', blocked: true, ci: ci('fail'), ...local })
+      expect(ciOnlyHold(c)).toBe(false)
+      expect(localChecksView(c)).toBe(c)
+    }
+    for (const c of [C(), C({ ci: ci('fail') }), C({ status: 'pending', blocked: true, ci: ci('pass') }), C({ status: 'pending', blocked: true, ci: ci('running') })]) {
+      expect(ciOnlyHold(c)).toBe(false)
+      expect(localChecksView(c)).toBe(c)
+    }
+    const missing = { ...held } as Partial<UnitChecks>
+    delete missing.localFailed
+    expect(ciOnlyHold(missing as UnitChecks)).toBe(false)
+  })
+  test('a non-hook local failure without a Harness stays failed and blocked while CI waits or fails', () => {
+    const scripts = { target_mode: 'pr', pr_number: 7, repo: 'acme/api', status: 'fail', harness_present: false, mechanical_checks: 'fail', mechanical_checks_failed: ['scripts'], formal_spec: 'skipped', gate_loosening: false, counts: { scripts_passed: 1, scripts_run: 2 } }
+    const unit = { kind: 'pr', number: 7, repo: 'acme/api', cards: [] }
+    for (const status of ['pending', 'fail']) {
+      const c = ok(resolveUnitMechanicalVerification(unit, [{ ...scripts, ci_gate: { status, policy: 'always' } }]))
+      expect([c.harness.state, c.localFailed, ciOnlyHold(c)]).toEqual(['skipped', true, false])
+      expect(localChecksView(c)).toMatchObject({ status: 'fail', blocked: true, reason: 'Verification scripts failed (1/2 passed)' })
+    }
+    const localFailed = (f: G) => ok(resolveUnitMechanicalVerification(unit, [{ ...scripts, status: 'pending', mechanical_checks_failed: undefined, ci_gate: { status: 'pending', policy: 'always' }, ...f }])).localFailed
+    const facts: [G, boolean][] = [
+      [{ mechanical_checks: 'fail', mechanical_checks_failed: [] }, true],
+      [{ mechanical_checks: 'pass', mechanical_checks_failed: ['doctor'] }, true],
+      [{ mechanical_checks: 'pass', mechanical_checks_failed: 'bogus' }, true],
+      [{ mechanical_checks: 'pass', mechanical_checks_failed: [] }, false],
+      [{ mechanical_checks: { status: 'pass', scripts_ok: false } }, true],
+      [{ mechanical_checks: { status: 'pass', scripts_ok: true, repo_clean: true } }, false],
+      [{ mechanical_checks: { status: 'pass', read_only_probes_ok: false }, harness_present: true }, true],
+      [{ mechanical_checks: { status: 'pass', read_only_probes_ok: false } }, false],
+      [{ mechanical_checks: 'pass', gate_loosening: true }, true]
+    ]
+    for (const [f, want] of facts) expect([f, localFailed(f)]).toEqual([f, want])
+    const clean = ok(resolveUnitMechanicalVerification(unit, [{ ...scripts, status: 'pending', mechanical_checks: 'skipped', mechanical_checks_failed: [], ci_gate: { status: 'pending', policy: 'always' } }]))
+    expect([clean.localFailed, ciOnlyHold(clean), localChecksView(clean).status]).toEqual([false, true, 'skipped'])
   })
   test('unknown, fast-path and skipped check group states never block', () => {
     expect(blockingCheckGroup(C({ blocked: true, harness: { state: 'fast', n: null, ...T0 }, formal: { state: 'skipped', ...T0 }, ci: { state: 'bogus', n: null, policy: null, ...T0 } }))).toBeNull()
@@ -557,23 +606,22 @@ describe('blockingCheckGroup', () => {
 })
 
 describe('checkGroupRows', () => {
-  test('three Title Case rows with scrubbed summaries', () => {
+  test('two local Title Case rows with scrubbed summaries: never a CI row', () => {
     expect(checkGroupRows(C())).toEqual([
       { key: 'harness', label: 'Harness', state: 'pass', value: '4/4', tone: 'ok', detail: '4 of 4 hooks passed', heldLead: null, heldReason: null },
-      { key: 'formal', label: 'Formal Check', state: 'pass', value: 'Passed', tone: 'ok', detail: 'Formal specs in sync with this commit', heldLead: null, heldReason: null },
-      { key: 'ci', label: 'GitHub CI', state: 'pass', value: 'Passed 6/6', tone: 'ok', detail: '6 of 6 checks passed', heldLead: null, heldReason: null }
+      { key: 'formal', label: 'Formal Check', state: 'pass', value: 'Passed', tone: 'ok', detail: 'Formal specs in sync with this commit', heldLead: null, heldReason: null }
     ])
   })
   test('the blocking check group carries the Held lead and reason', () => {
     const rows = checkGroupRows(C({ status: 'fail', blocked: true, formal: { state: 'fail', ...T0 }, lead: 'AI checks held', reason: 'Formal Check out of sync (1 of 1 stale)' }))
-    expect(rows.map(r => [r.key, r.heldLead, r.heldReason])).toEqual([['harness', null, null], ['formal', 'AI checks held', 'Formal Check out of sync (1 of 1 stale)'], ['ci', null, null]])
+    expect(rows.map(r => [r.key, r.heldLead, r.heldReason])).toEqual([['harness', null, null], ['formal', 'AI checks held', 'Formal Check out of sync (1 of 1 stale)']])
     expect(rows[1]).toMatchObject({ value: 'Failed', tone: 'bad', detail: 'Formal Check failed or out of sync' })
     const noLead = checkGroupRows(C({ status: 'fail', blocked: true, harness: { state: 'fail', n: null, ...T0 } }))
     expect([noLead[0]?.heldLead, noLead[0]?.heldReason]).toEqual(['AI checks held', null])
   })
-  test('pending CI: counts, policy and the CI wait lead', () => {
-    const rows = checkGroupRows(C({ status: 'pending', blocked: true, ci: { state: 'pending', n: '4/6', policy: 'always', ...T0 }, lead: 'Waiting on GitHub CI', reason: '2 checks pending' }))
-    expect(rows[2]).toEqual({ key: 'ci', label: 'GitHub CI', state: 'pending', value: 'Waiting 4/6', tone: 'run', detail: '4 of 6 checks passed · CI pre-gate always', heldLead: 'Waiting on GitHub CI', heldReason: '2 checks pending' })
+  test('a CI pre-gate hold adds no row and holds no local check group', () => {
+    const c = C({ status: 'pending', blocked: true, ci: { state: 'pending', n: '4/6', policy: 'always', ...T0 }, lead: 'Waiting on CI', reason: '2 checks pending' })
+    expect(checkGroupRows(c).map(r => [r.key, r.heldLead])).toEqual([['harness', null], ['formal', null]])
   })
   test('fixed phrases for every check group state, never raw input', () => {
     const row = (over: Partial<UnitChecks>, i: number) => checkGroupRows(C(over))[i]
@@ -587,11 +635,7 @@ describe('checkGroupRows', () => {
     expect(row({ harness: { state: 'toString', n: null, ...T0 } }, 0)).toMatchObject({ tone: 'wait', detail: 'Status unknown' })
     expect(row({ formal: { state: 'pending', ...T0 } }, 1)?.detail).toBe('Waiting for the Formal Check')
     expect(row({ formal: { state: 'skipped', ...T0 } }, 1)).toMatchObject({ value: 'Skipped', detail: 'No formal specs declared' })
-    expect(row({ ci: { state: 'pass', n: null, policy: null, ...T0 } }, 2)?.detail).toBe('GitHub CI passed')
-    expect(row({ ci: { state: 'fail', n: '1/4', policy: null, ...T0 } }, 2)).toMatchObject({ value: 'Failed 1/4', tone: 'bad', detail: '1 of 4 checks passed' })
-    expect(row({ ci: { state: 'fail', n: null, policy: 'never', ...T0 } }, 2)?.detail).toBe('GitHub CI failed · CI pre-gate never')
-    expect(row({ ci: { state: 'pending', n: null, policy: null, ...T0 } }, 2)?.detail).toBe('Waiting on GitHub CI')
-    expect(row({ ci: { state: 'skipped', n: '2/2', policy: null, ...T0 } }, 2)).toMatchObject({ value: 'Skipped', detail: 'GitHub CI skipped' })
+    expect(row({ ci: { state: 'fail', n: '1/4', policy: null, ...T0 } }, 2)).toBeUndefined()
   })
 })
 
@@ -703,7 +747,7 @@ describe('live runs, timings and hooks', () => {
   test('running / queued check group rows: tones and fixed phrases', () => {
     const rows = checkGroupRows(R(live({ mechanical_checks: 'running', formal_spec: 'running', ci_gate: { status: 'running' }, counts: {} })))
     expect(rows.map(r => [r.state, r.value, r.tone, r.detail])).toEqual([
-      ['running', 'Running', 'run', 'Running required hooks'], ['running', 'Running', 'run', 'Checking formal specs'], ['running', 'Running', 'run', 'Checking GitHub CI']
+      ['running', 'Running', 'run', 'Running required hooks'], ['running', 'Running', 'run', 'Checking formal specs']
     ])
   })
   test('property: never throws; live iff live:true and status running; durations finite and >= 0', () => {
@@ -722,7 +766,7 @@ describe('live runs, timings and hooks', () => {
 
 describe('displayUnitChecks', () => {
   test('null / undefined read the canonical queued view; anything else passes through', () => {
-    const q = { status: 'queued', live: false, fastPath: false, blocked: false, ...T0, harness: { state: 'queued', n: null, ...T0 }, formal: { state: 'queued', ...T0 }, ci: { state: 'queued', n: null, policy: null, ...T0 }, hooks: [], lead: null, reason: null, decisionId: null, headSha: null }
+    const q = { status: 'queued', live: false, fastPath: false, blocked: false, localFailed: false, ...T0, harness: { state: 'queued', n: null, ...T0 }, formal: { state: 'queued', ...T0 }, ci: { state: 'queued', n: null, policy: null, ...T0 }, hooks: [], lead: null, reason: null, decisionId: null, headSha: null }
     expect(displayUnitChecks(null)).toEqual(q)
     expect(displayUnitChecks(undefined)).toEqual(q)
     expect(QUEUED_CHECKS).toEqual(q)
@@ -731,7 +775,7 @@ describe('displayUnitChecks', () => {
     expect(displayUnitChecks(c)).toBe(c)
     expect(blockingCheckGroup(displayUnitChecks(null))).toBeNull()
     expect(checkGroupRows(displayUnitChecks(null)).map(r => [r.value, r.tone, r.detail, r.heldLead])).toEqual([
-      ['Queued', 'wait', 'Waiting to start', null], ['Queued', 'wait', 'Waiting to start', null], ['Queued', 'wait', 'Waiting to start', null]
+      ['Queued', 'wait', 'Waiting to start', null], ['Queued', 'wait', 'Waiting to start', null]
     ])
   })
 })

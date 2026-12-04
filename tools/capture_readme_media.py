@@ -924,7 +924,7 @@ const d = trailDecision;
 const W5 = 'omnim-ai-factonio-wave-5-desktop-ui';
 const AC = (pr, sha, harness, formal, ci, policy, extra = {}) => ({ pr_number: pr, head_sha: sha, target_mode: 'pr', mechanical_checks: { status: harness }, formal_spec: { status: formal }, ci_gate: { status: ci, policy }, ...extra });
 export const DASHBOARD_TRAIL = [
-  d({ id: 'd_ac0e7a1c2b01', ts: trailIso(2), workstream: W5, repo_slug: 'omnim-ai-factonio', phase: 'verify', decision: 'mechanical_verify', why: 'Waiting on GitHub CI · 2 checks pending. Code Check and Behavior Check held.', evidence: AC(88, '3e2f1a0b9c8d', 'pass', 'pass', 'pending', 'auto'), result: 'pending' }),
+  d({ id: 'd_ac0e7a1c2b01', ts: trailIso(2), workstream: W5, repo_slug: 'omnim-ai-factonio', phase: 'verify', decision: 'mechanical_verify', why: 'Waiting on CI · 2 checks pending. Code Check and Behavior Check held.', evidence: AC(88, '3e2f1a0b9c8d', 'pass', 'pass', 'pending', 'auto'), result: 'pending' }),
   d({ id: 'd_ac0e7a1c2b02', ts: trailIso(3), workstream: W5, repo_slug: 'omnim-ai-factonio', phase: 'verify', decision: 'mechanical_verify', why: 'AI checks held · Formal Check out of sync (1 of 1 stale). Retry 2/3 sent back to Build.', evidence: AC(86, '5b4a3c2d1e0f', 'pass', 'fail', 'skipped', 'auto'), result: 'fail' }),
   d({ id: 'd_ac0e7a1c2b03', ts: trailIso(7), workstream: W5, repo_slug: 'omnim-ai-factonio', phase: 'verify', decision: 'mechanical_verify', why: 'Behavior Check covered by Harness. Code Check runs next.', evidence: AC(84, '9f8e7d6c5b4a', 'pass', 'pass', 'skipped', 'auto', { blackbox_mode: 'mechanical_only' }), result: 'pass' }),
   d({ id: 'd_e5a10c7b3f01', ts: trailIso(4), workstream: W5, repo_slug: 'omnim-ai-factonio', phase: 'eval', actor: 'eval', decision: 'skill_eval', why: 'Blind A/B (define, judge): define-v3 beat define-v2 on 6 of 8 fixtures; no barrier leaks.', evidence: { eval_phase: 'define', winner: 'B', winner_label: 'define-v3', verdict: 'B', decided_by: 'judge', disqualified: [] }, result: 'decided' }),
@@ -1169,7 +1169,9 @@ SIDEBAR_HTML = f"""<!doctype html>
     const INV = 'omnim-ai-factonio-cache-miss-spike';
     const LOCAL = {{ repo: 'omnim-ai/factonio', branch: 'feat/cards-enrichment', base_branch: 'main', head_sha: 'e4a1d90b7c3f5a2e8d61b0c9f47a3e2d1b5c8a90', source: 'metadata', pr_title: 'feat(metrics): enrich /cards metadata', pr_body: 'Adds additive card fields. Verified locally: Code Check PASS · Behavior Check PASS.' }};
     const IDEM = {{ repo: 'omnim-ai/factonio', branch: 'feat/idempotency-key', base_branch: 'main', head_sha: null, source: 'metadata' }};
-    const pr = n => ({{ repo: 'omnim-ai/factonio', number: n, url: `https://github.com/omnim-ai/factonio/pull/${{n}}` }});
+    // GET /cards `pr.head_sha`: the newest run's full head commit per PR.
+    const HEADS = {{ 63: '7c1e9a04d2b3f5a6c7d8e9f0a1b2c3d4e5f6a7b8', 65: '5b7c1d9e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c', 68: 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678', 70: 'e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3' }};
+    const pr = n => ({{ repo: 'omnim-ai/factonio', number: n, url: `https://github.com/omnim-ai/factonio/pull/${{n}}`, head_sha: HEADS[n] ?? null }});
     const base = {{
       provider: 'anthropic', model: 'claude-sonnet-4-5', parents: [],
       block_kind: null, block_reason: null, pr: null, runs: 1, verdict: null,
@@ -1243,13 +1245,24 @@ SIDEBAR_HTML = f"""<!doctype html>
       [META]: [gate({{ target_mode: 'local', pr_number: null, branch: 'feat/cards-enrichment', ts: iso(4800), formal_spec: 'skipped', counts: counts({{ formal_hooks: 0 }}) }})],
       [CHK]: [gate({{ pr_number: 68, ts: iso(3000), duration_s: 96.7, check_group_durations: {{ harness: 71.4, formal: 25.3, ci: null }} }}), gate({{ pr_number: 70, ts: iso(1000), status: 'fail', ok: false, formal_spec: 'fail', formal_in_sync: false, counts: counts({{ formal_stale: 1 }}), hooks: HOOKS70 }})],
     }};
-    // GET /cards additive context: modes, max_retries, planned_units, merged_prs and mechanical_verifications per workstream.
+    // GET /cards `change_gates`: the stored, barrier-scrubbed Merge Gate snapshot of each open remote Change.
+    const ck = (name, status, duration_s, optional = false) => ({{ name, status, optional, duration_s }});
+    const cg = (n, o) => ({{ schema_version: 1, repo: 'omnim-ai/factonio', repo_slug: 'omnim-ai-factonio', forge: 'github', forge_label: 'GitHub', change_id: n, change_ref: `#${{n}}`, url: pr(n).url, state: 'open', head_sha: HEADS[n], base_branch: 'main', ok: true, error_kind: null, has_required_checks: true,
+      ci: {{ checks: [], checks_truncated: false, head_rollup_state: null }}, reviews: {{ approved: null, review_decision: null, unresolved_threads: 0, threads_truncated: false, approval_gates: [], clear_confirmed: true }},
+      branch: {{ mergeable: true, merge_state_status: 'CLEAN', conflicts: false, behind: false, draft: false }}, blocker_category: null, ready_to_merge: false, checked_at: iso(40), last_ok_at: iso(40), source: 'background_refresh', ...o }});
+    const CI_RUN = [ck('e2e:desktop', 'running', 192), ck('test:integration', 'running', 170), ck('pages:preview', 'queued', null, true), ck('lint', 'pass', 41), ck('test:unit', 'pass', 130), ck('build:image', 'pass', 115), ck('sast', 'pass', 62)];
+    const CI_PASS = [ck('ruff', 'pass', 18), ck('mypy', 'pass', 52), ck('unit tests (py3.12)', 'pass', 161), ck('unit tests (py3.14)', 'pass', 158), ck('desktop-typecheck', 'pass', 70), ck('desktop-lint', 'pass', 34)];
+    const CHANGE_GATES = {{
+      [IA]: [cg(65, {{ ci: {{ checks: CI_RUN }} }})],
+      [CHK]: [cg(68, {{ ci: {{ checks: CI_PASS }}, checked_at: iso(70), last_ok_at: iso(70) }}), cg(70, {{ head_sha: '0c4f8a1b2c3d4e5f60718293a4b5c6d7e8f90123', ci: {{ checks: CI_PASS }}, checked_at: iso(2400), last_ok_at: iso(2400) }})],
+    }};
+    // GET /cards additive context: modes, max_retries, planned_units, merged_prs, mechanical_verifications and change_gates per workstream.
     // Opt-in factonio_summary enrichment: human-readable workstream / unit names and panel summaries.
     const WORKSTREAMS = {{
-      [IA]: {{ mode: 'feature', read_only: false, report_path: null, report_exists: false, max_retries: 3, planned_units: 3, merged_prs: [{{ repo: 'omnim-ai/factonio', number: 63 }}], mechanical_verifications: GATES[IA],
+      [IA]: {{ mode: 'feature', read_only: false, report_path: null, report_exists: false, max_retries: 3, planned_units: 3, merged_prs: [{{ repo: 'omnim-ai/factonio', number: 63 }}], mechanical_verifications: GATES[IA], change_gates: CHANGE_GATES[IA],
         display_name: 'Sidebar IA v2: multi-PR delivery units', unit_names: {{ 'card:t_63r1i': 'Settings tab and repositories table', 'card:t_65r1i': 'Delivery units with live cues' }} }},
-      [META]: {{ mode: 'feature', read_only: false, report_path: null, report_exists: false, max_retries: 3, planned_units: 1, merged_prs: [], mechanical_verifications: GATES[META], display_name: 'Richer /cards metadata' }},
-      [CHK]: {{ mode: 'refactor', read_only: false, report_path: null, report_exists: false, max_retries: 3, planned_units: 3, merged_prs: [], mechanical_verifications: GATES[CHK],
+      [META]: {{ mode: 'feature', read_only: false, report_path: null, report_exists: false, max_retries: 3, planned_units: 1, merged_prs: [], mechanical_verifications: GATES[META], change_gates: [], display_name: 'Richer /cards metadata' }},
+      [CHK]: {{ mode: 'refactor', read_only: false, report_path: null, report_exists: false, max_retries: 3, planned_units: 3, merged_prs: [], mechanical_verifications: GATES[CHK], change_gates: CHANGE_GATES[CHK],
         display_name: 'Idempotent checkout retries', unit_names: {{ 'card:t_68i': 'Retry declined card captures', 'card:t_70i': 'Ledger rows for declined captures', 'card:t_idem': 'Idempotency keys for capture retries' }},
         panel_summaries: {{ vp_3c19e0: {{ headline: 'Vendors split on capture idempotency', detail: 'Anthropic passed while OpenAI found the retry loop re-captures without the idempotency key. Fix the retry path and re-check the panel.' }} }} }},
       [INV]: {{ mode: 'investigate', read_only: true, report_path: '~/.hermes/plugin-data/factonio/runs/omnim-ai-factonio-cache-miss-spike/investigation.md', report_exists: true, max_retries: null, merged_prs: [] }},
@@ -1264,6 +1277,11 @@ SIDEBAR_HTML = f"""<!doctype html>
         content: '# Cache-miss spike\\n\\nThe `/cards` cache key omits `session_id`.\\n',
       }};
       if (path.startsWith('/workstreams/') && path.endsWith('/archive')) return {{ ok: true, archived: true, archived_count: 0 }};
+      if (path.endsWith('/refresh-gate')) {{
+        const n = Number(path.split('/')[3]);
+        const fresh = Object.values(CHANGE_GATES).flat().find(g => g.change_id === n);
+        return {{ ok: true, snapshot: {{ ...fresh, checked_at: new Date().toISOString() }}, head_sha_matches: true }};
+      }}
       return {{}};
     }});
 
@@ -1414,7 +1432,7 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
     const NOW = Math.floor(Date.now() / 1000);
     const T = s => NOW - s;
     const WORKSTREAM = 'acme-payments-api-rate-limit-i42';
-    const PR = {{ repo: 'acme/payments-api', number: 42, url: 'https://github.com/acme/payments-api/pull/42' }};
+    const PR = {{ repo: 'acme/payments-api', number: 42, url: 'https://github.com/acme/payments-api/pull/42', head_sha: 'f8b30d9a1c2e4f5061728394a5b6c7d8e9f0a1b2' }};
     const base = {{
       workstream: WORKSTREAM, session_id: 'sess_demo',
       provider: 'anthropic', model: 'claude-sonnet-4-5', parents: [],
@@ -1542,7 +1560,7 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
             <div class="hd-tool-chip"><span class="dot"></span>verify-diff PASS + verify-blackbox PASS (round 2 · head f8b30d9)</div>
             <div class="hd-tool-chip"><span class="dot"></span>factonio_change_gate → ready_to_merge: true (CI green, exact HEAD match)</div>
             <div class="hd-tool-chip"><span class="dot"></span>factonio_land_change → squash-merged acme/payments-api#42</div>
-            <div><strong>Shipped!</strong> PR #42 passed GitHub CI, independent Code Check, and hidden Behavior Check on commit <code>f8b30d9</code> and was squash-merged to <code>main</code>.</div>
+            <div><strong>Shipped!</strong> PR #42 passed CI, independent Code Check, and hidden Behavior Check on commit <code>f8b30d9</code> and was squash-merged to <code>main</code>.</div>
           </div></div>`,
         cards: [
           c({{ id: 't_def42', phase: 'define', status: 'done', model: 'claude-opus-4-1', title: '[define] Spec & holdout checks for /v1/events rate limiting', created_at: T(2400), active_duration_seconds: 185 }}),
@@ -1584,7 +1602,15 @@ WORKFLOW_DEMO_HTML = f"""<!doctype html>
       // Mechanical Verification receipt for PR #42 per step (seconds ago); step 6's Retry Build is newer, so it resets to Queued.
       const gateAgo = {{ 3: 280, 4: 900, 5: 1100, 6: 600, 7: 600 }}[currentStep];
       const gates = gateAgo == null ? [] : [{{ decision_id: 'd_42c0ffee0001', live: false, ts: new Date(T(gateAgo) * 1000).toISOString(), repo: 'acme/payments-api', repo_slug: 'acme-payments-api', target_mode: 'pr', pr_number: 42, branch: null, base_branch: 'main', head_sha: 'f8b30d9a1c2e', status: 'pass', ok: true, harness_present: true, mechanical_checks: 'pass', formal_spec: 'skipped', ci_gate: {{ policy: 'auto', required: false, status: 'pass' }}, gate_loosening: false, formal_in_sync: true, counts: {{ harness_passed: 5, harness_total: 5, formal_hooks: 0, formal_stale: 0, ci_passed: 4, ci_failed: 0, ci_pending: 0, gate_loosening_findings: 0 }}, blackbox_mode: null, duration_s: 84.6, check_group_durations: {{ harness: 52.3, formal: null, ci: 31.9 }}, hooks: [] }}];
-      if (path.startsWith('/cards')) return {{ cards: currentCards, counts: {{}}, workstreams: {{ [WORKSTREAM]: {{ mode: 'feature', read_only: false, max_retries: 3, merged_prs: merged, mechanical_verifications: gates }} }} }};
+      // Merge Gate snapshot for PR #42 per step: [checked secs ago, check statuses]; step 6's Retry Build makes it Outdated.
+      const snapAt = {{ 2: [20, ['running', 'running', 'queued', 'queued']], 3: [40, ['pass', 'pass', 'running', 'pass']], 4: [60, ['pass', 'pass', 'pass', 'pass']], 5: [900, ['pass', 'pass', 'pass', 'pass']] }}[currentStep];
+      const ciNames = ['lint', 'unit', 'integration', 'build'];
+      const changeGates = snapAt == null ? [] : [{{ schema_version: 1, repo: 'acme/payments-api', repo_slug: 'acme-payments-api', forge: 'github', forge_label: 'GitHub', change_id: 42, change_ref: '#42', url: PR.url, state: 'open', head_sha: PR.head_sha, base_branch: 'main', ok: true, error_kind: null, has_required_checks: true,
+        ci: {{ checks: snapAt[1].map((status, i) => ({{ name: ciNames[i], status, optional: false, duration_s: status === 'queued' ? null : 40 + i * 25 }})), checks_truncated: false, head_rollup_state: null }},
+        reviews: {{ approved: null, review_decision: null, unresolved_threads: 0, threads_truncated: false, approval_gates: [], clear_confirmed: true }},
+        branch: {{ mergeable: true, merge_state_status: 'CLEAN', conflicts: false, behind: false, draft: false }}, blocker_category: null, ready_to_merge: false,
+        checked_at: new Date(T(snapAt[0]) * 1000).toISOString(), last_ok_at: new Date(T(snapAt[0]) * 1000).toISOString(), source: 'background_refresh' }}];
+      if (path.startsWith('/cards')) return {{ cards: currentCards, counts: {{}}, workstreams: {{ [WORKSTREAM]: {{ mode: 'feature', read_only: false, max_retries: 3, merged_prs: merged, mechanical_verifications: gates, change_gates: changeGates }} }} }};
       if (path.startsWith('/trail')) return trailPayload(workflowTrail(currentStep), path);
       return {{}};
     }});
@@ -1789,7 +1815,7 @@ REPO_EDITOR_DEMO_HTML = f"""<!doctype html>
           await new Promise(r => setTimeout(r, 40));
           scrollToRepos();
         }} else if (i === 4) {{
-          setCaption(5, 'Raise Rigor to High — CI pre-gate auto now holds high-rigor PRs for GitHub CI; live counter tracks 3 unsaved changes');
+          setCaption(5, 'Raise Rigor to High — CI pre-gate auto now holds high-rigor PRs for CI; live counter tracks 3 unsaved changes');
           setControlValue('default_rigor', 'high');
           await new Promise(r => setTimeout(r, 40));
           scrollToRepos();

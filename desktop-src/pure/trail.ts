@@ -290,7 +290,7 @@ function mechanicalVerifyPills(e: Evidence, links: ForgeLinks | null | undefined
     acTargetPill(e, links),
     acStatusPill('harness', 'Harness', 'Harness', e.mechanical_checks),
     acStatusPill('formal', 'Formal', 'Formal Check', e.formal_spec),
-    acStatusPill('ci', 'CI', 'GitHub CI', e.ci_gate, acCiPolicy(e))
+    acStatusPill('ci', 'CI', 'CI', e.ci_gate, acCiPolicy(e))
   ].filter((p): p is EvidencePill => !!p)
   // Only a passing Harness covers Behavior Check: a null / malformed / failing status earns no Fast-path pill.
   if (isMechanicalOnlyMode(e.blackbox_mode) && statusOf(e.mechanical_checks) === 'pass') out.push({ key: 'fast', text: 'Fast-path', tone: 'info', title: 'Behavior Check covered by Harness' })

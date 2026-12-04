@@ -1,22 +1,26 @@
 import type { MouseEvent, ReactNode } from 'react'
 import { CardDuration } from '../../components/CardTimer'
-import { GitIcon, SbIcon } from '../../components/Icons'
+import { GitIcon, Icon, SbIcon } from '../../components/Icons'
 import type { CardTimerTarget } from '../../pure/cardTimers'
-import { displayUnitChecks } from '../../pure/checks'
+import { derivePreVerifyHold } from '../../pure/ci'
+import { displayUnitChecks, localChecksView } from '../../pure/checks'
 import { checkTimer } from '../../pure/checkTimers'
 import type { CheckTimerView } from '../../pure/checkTimers'
 import { fmtDur } from '../../pure/formatters'
-import { BUILD_WORD, CK_ICON, CK_SR, VF_ICON, VF_WORD, checkValues, checksWord, detailAnchor, flowAria, gateNodeView, isStageRunning, pipelineChecks, retryTitle, verifyWord, wordOf } from '../../pure/pipeline'
+import { BUILD_WORD, VF_ICON, VF_WORD, checkValues, checksWord, detailAnchor, flowAria, gateNodeView, isStageRunning, pipelineChecks, retryTitle, verifyWord, wordOf } from '../../pure/pipeline'
 import type { DetailAnchor } from '../../pure/pipeline'
 import { checksTone, gateTone, retryChip, splitTone, stageTone, verifyCellMarks } from '../../pure/sidebar'
 import type { GitKind, LaneMark, UnitStage } from '../../pure/sidebar'
-import type { Card, CheckTiming, PanelLane, UnitChecks, UnitFlow } from '../../types/domain'
+import type { Card, CheckTiming, GateCell, PanelLane, UnitChecks, UnitFlow, UnitMergeGate } from '../../types/domain'
+import { CheckGroupCard } from './CheckGroupCard'
+import type { CheckCellView } from './CheckGroupCard'
 
 // Sidebar Signal Spine (`.fc-vf`): a static 1px hairline rail down the left connecting Build (with
-// its `↻ n/m` Retry chip), always-visible Mechanical Verification [Harness · Formal · CI] (`Queued` until a
+// its `↻ n/m` Retry chip), always-visible local Mechanical Verification [Harness | Formal] (`Queued` until a
 // run or receipt applies, with live / final timers), the unified AI Verification card [Code | Behavior] and
-// Merge Gate / Publish PR / Merged. Every stage selects the one detail popover,
-// which opens inline directly beneath that stage while the rail runs on past it.
+// the Merge Gate: a live [CI | Reviews | Branch] card while a remote Change is open, else one line (Publish change /
+// Merge Gate / Merged). Every stage selects the one detail popover, which opens inline directly beneath that stage
+// while the rail runs on past it.
 
 /** What the spine reads beyond the flow: per-stage durations, panel lanes, the selection and its detail. */
 export interface SpineProps {
@@ -36,6 +40,8 @@ export interface SpineProps {
   nowMs: number
   /** The `/cards` snapshot anchor (ms) running-card timers tick from; null freezes them. */
   cardAnchorMs: number | null
+  /** The live Merge Gate of an open remote Change; null keeps the one-line gate. */
+  gate?: UnitMergeGate | null
 }
 
 const pick = (e: MouseEvent, run: () => void) => {
@@ -81,17 +87,9 @@ function buildStage(p: SpineProps) {
   </div>
 }
 
-function CheckCell({ name, label, check, value, nowMs }: { name: string; label: string; check: CheckTiming & { state: string }; value: string; nowMs: number }) {
+function timedCell(key: string, label: string, check: CheckTiming & { state: string }, value: string, nowMs: number): CheckCellView {
   const t = checkTimer(check, check.state, nowMs)
-  return <li className="fc-vf-ck" data-check={name} data-state={check.state} data-slow={slowAttr(t)}>
-    <span key="k" className="fc-vf-ck-k">
-      <SbIcon key="i" name={wordOf(CK_ICON, check.state) ?? 'dash'} />
-      <span key="t" className="t">{label}</span>
-    </span>
-    <span key="v" className="v">{value}</span>
-    {t.text ? <span key="d" className="fc-vf-ck-dur">{t.text}</span> : null}
-    <span key="sr" className="fc-sr">{`: ${wordOf(CK_SR, check.state) ?? check.state}${t.slow ? ', slow' : ''}`}</span>
-  </li>
+  return { key, label, state: check.state, value, duration: t.text || null, slow: t.slow }
 }
 
 function checksStage(p: SpineProps, c: UnitChecks) {
@@ -105,15 +103,11 @@ function checksStage(p: SpineProps, c: UnitChecks) {
     t.text ? <span key="d" className="fc-vf-meta">{t.text}</span> : null,
     <span key="w" className="fc-vf-ck-pill" data-tone={tone}>{c.fastPath ? [<SbIcon key="b" name="bolt" />, word] : word}</span>
   ]
-  return <div key="checks" className="fc-vf-stage fc-vf-checks" data-node="checks" data-status={c.status} data-fast={c.fastPath ? 'true' : undefined} data-tone={tone} data-running={running(run)} data-slow={slowAttr(t)}>
-    {stageBtn(p, 'checks', content, `Mechanical Verification ${word}${t.text ? `, ${t.text}` : ''}${t.slow ? ', slow' : ''}`)}
-    <ul key="g" className="fc-vf-ck-grid" aria-label="Mechanical Verification">
-      <CheckCell key="h" name="harness" label="Harness" check={c.harness} value={v.harness} nowMs={p.nowMs} />
-      <CheckCell key="f" name="formal" label="Formal" check={c.formal} value={v.formal} nowMs={p.nowMs} />
-      <CheckCell key="c" name="ci" label="CI" check={c.ci} value={v.ci} nowMs={p.nowMs} />
-    </ul>
+  const cells = [timedCell('harness', 'Harness', c.harness, v.harness, p.nowMs), timedCell('formal', 'Formal', c.formal, v.formal, p.nowMs)]
+  const head = stageBtn(p, 'checks', content, `Mechanical Verification ${word}${t.text ? `, ${t.text}` : ''}${t.slow ? ', slow' : ''}`)
+  return <CheckGroupCard key="checks" node="checks" cols={2} tone={tone} running={run} head={head} label="Mechanical Verification" cells={cells} data={{ 'data-status': c.status, 'data-fast': c.fastPath ? 'true' : undefined, 'data-slow': slowAttr(t) }}>
     {sweep(run)}
-  </div>
+  </CheckGroupCard>
 }
 
 // Lane rows stack vertically, one `<model> <mark> <timer>` per row (full `provider/model` on hover); a running lane's timer ticks in its own leaf.
@@ -141,6 +135,18 @@ function verifyCell(p: SpineProps, stage: 'code' | 'behavior', state: string, ph
   </button>
 }
 
+// The CI pre-gate hold: one row that jumps to the Merge Gate (the one home of CI), never repeating counts.
+function holdRow(p: SpineProps) {
+  const h = derivePreVerifyHold(p.flow, p.checks)
+  if (!h) return null
+  return <button key="hold" type="button" className="fc-vf-hold" data-tone={h.tone} data-action="select-stage" data-stage="gate" aria-pressed={p.sel === 'gate' ? 'true' : 'false'} aria-label={`${h.text}. Show CI in the Merge Gate`} onClick={(e: MouseEvent) => pick(e, () => p.onSelect('gate'))}>
+    <SbIcon key="i" name={h.tone === 'bad' ? 'x' : 'ring'} />
+    <span key="t" className="fc-vf-hold-t">{h.text}</span>
+    <span key="g" className="fc-vf-hold-go">{'Merge Gate'}</span>
+    <Icon key="c" name="chev" size={10} className="fc-sb-chev" />
+  </button>
+}
+
 // AI Verification mirrors the Mechanical Verification card: a header + combined pill over a Code | Behavior grid.
 function verifyStage(p: SpineProps) {
   const { diff, bb } = p.flow
@@ -154,11 +160,28 @@ function verifyStage(p: SpineProps) {
     <div key="g" className="fc-vf-vf-grid" role="group" aria-label="AI Verification">
       {[verifyCell(p, 'code', diff, 'verify-code'), verifyCell(p, 'behavior', bb, 'verify-behavior')]}
     </div>
+    {holdRow(p)}
     {sweep(run)}
   </div>
 }
 
+const gateCell = (c: GateCell): CheckCellView => ({ key: c.key, label: c.label, state: c.state, value: c.value, duration: c.durationS === null ? null : fmtDur(c.durationS) })
+
+// A live remote Change: the Merge Gate card (pill over CI | Reviews | Branch), the same anatomy as Mechanical Verification.
+function gateCard(p: SpineProps, g: UnitMergeGate) {
+  const run = g.ci.state === 'running'
+  const head = stageBtn(p, 'gate', [
+    <GitIcon key="g" kind={p.git} tone={g.tone === 'wait' ? 'muted' : g.tone} />,
+    <span key="l" className="fc-vf-l">{'Merge Gate'}</span>,
+    <span key="w" className="fc-vf-ck-pill" data-tone={g.tone}>{g.pill}</span>
+  ], `Merge Gate ${g.pill}`)
+  return <CheckGroupCard key="gate" node="gate" className="fc-vf-gate" cols={3} tone={g.tone} running={run} head={head} label="Merge Gate" cells={[gateCell(g.ci), gateCell(g.reviews), gateCell(g.branch)]} announce={`Merge Gate ${g.pill}: CI ${g.ci.value}, Reviews ${g.reviews.value}, Branch ${g.branch.value}`} data={{ 'data-state': p.flow.gate.state, 'data-pill': g.pill.toLowerCase() }}>
+    {sweep(run)}
+  </CheckGroupCard>
+}
+
 function gateStage(p: SpineProps) {
+  if (p.gate) return gateCard(p, p.gate)
   const g = gateNodeView(p.flow.gate)
   const tone = gateTone(p.flow.gate)
   const run = isStageRunning('gate', p.flow, p.checks)
@@ -175,14 +198,15 @@ function gateStage(p: SpineProps) {
 
 export function UnitPipeline(p: SpineProps) {
   const { ck, held } = pipelineChecks(p.flow, p.checks)
+  const local = ck ? localChecksView(ck) : null
   const r = p.flow.retry
   const anchor = p.detail ? detailAnchor(p.sel, true) : null
   const after = (a: DetailAnchor) => (anchor === a ? p.detail : null)
-  return <div className="fc-vf" role="group" data-retry={r ? r.state : undefined} data-held={held} aria-label={flowAria(p.flow, ck)}>
+  return <div className="fc-vf" role="group" data-retry={r ? r.state : undefined} data-held={held} aria-label={flowAria(p.flow, local, p.gate?.pill)}>
     {[
       buildStage(p),
       after('build'),
-      checksStage(p, displayUnitChecks(ck)),
+      checksStage(p, displayUnitChecks(local)),
       after('checks'),
       verifyStage(p),
       after('split'),

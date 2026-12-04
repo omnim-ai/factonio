@@ -7,11 +7,22 @@ from __future__ import annotations
 
 import contextlib
 import os
+import sys
 import tempfile
 from pathlib import Path
 from typing import Iterator
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+
+
+def _join_gate_refresher() -> None:
+    """Wait for a background Merge Gate refresher kicked by ``GET /cards`` inside this home: it persists its
+    snapshot under ``HERMES_HOME``, so outliving the fixture races the temp-dir cleanup (or writes elsewhere)."""
+    for name, module in list(sys.modules.items()):
+        if name.endswith("repos.gate_refresh"):
+            worker = getattr(module, "_WORKER", {}).get("thread")
+            if worker is not None:
+                worker.join()
 
 
 @contextlib.contextmanager
@@ -64,6 +75,7 @@ def isolated_hermes_home() -> Iterator[Path]:
         try:
             yield home
         finally:
+            _join_gate_refresher()
             for k, v in saved.items():
                 if v is None:
                     os.environ.pop(k, None)

@@ -89,8 +89,8 @@ describe('repository editor', () => {
       rebase: 'Rebase replays each PR commit onto the base branch.'
     })
     expect(C.CI_PREGATE_TITLES).toEqual({
-      auto: 'auto: high-rigor PRs wait for GitHub CI',
-      always: 'always: every PR waits for GitHub CI',
+      auto: 'auto: high-rigor PRs wait for CI',
+      always: 'always: every PR waits for CI',
       never: 'never: automated checks run locally only'
     })
   })

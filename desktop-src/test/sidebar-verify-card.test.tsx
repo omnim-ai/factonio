@@ -296,6 +296,14 @@ describe('spine geometry and Verify styles', () => {
     expect(Math.abs(dotCenter - railCenter)).toBeLessThanOrEqual(0.5)
   })
 
+  test('an Outdated CI cell and row read amber warning, never neutral gray', () => {
+    for (const sel of ['.fc-vf-ck[data-state="outdated"] > .v', '.fc-vf-ck[data-state="outdated"] .fc-sb-i', '.fc-vf-ck-row[data-state="outdated"] .fc-sb-i', '.fc-vf-ck-row[data-state="outdated"] .fc-vf-ck-row-val']) {
+      expect(rule(sel)).toContain('color: var(--fc-sb-warn-text)')
+      expect(rule(sel)).not.toContain('--ui-text-tertiary')
+    }
+    expect(rule('.fc-vf-ck[data-state="outdated"]')).toContain('var(--fc-sb-warn)')
+  })
+
   test('the AI Verification card mirrors the Mechanical Verification card with uniform 1px borders', () => {
     for (const decl of ['flex-direction: column', 'padding: 0', 'gap: 0']) expect(rule('.fc-vf-verify')).toContain(decl)
     expect(rule('.fc-vf-head')).toContain('min-height: var(--vf-head-h)')

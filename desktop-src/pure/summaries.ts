@@ -2,9 +2,10 @@
 // human-readable names and plain-English `{headline, detail}` attention summaries. Every served
 // value is re-checked (string, single line, length, information barrier); anything else falls
 // back to the deterministic text the caller already renders.
-import type { Card, CardCallout, LooseCard, PhaseModel, TrailDecision, TrailFilters, WorkstreamMeta } from '../types/domain'
+import type { Card, CardCallout, LooseCard, PhaseModel, TrailDecision, TrailFilters, UnitMergeGate, WorkstreamMeta } from '../types/domain'
 import { fieldOf, isPlainRecord, mentionsHoldout } from './barrier'
 import { posInt } from './cards'
+import { gateAttentionFallback } from './ci'
 import { formatPhaseModelLabel, normalizeWirePhase, verdictTone } from './formatters'
 import { matchesTrailQuery, renderedMentionsHoldout } from './labels'
 import { cardAttn, isAttention, isUnresolvedReject } from './workstreams'
@@ -187,13 +188,15 @@ export interface UnitSubtitleInput {
   panelSummaries: readonly unknown[]
   gateSummary: unknown
   fallbacks: readonly unknown[]
+  /** The Unit's live Merge Gate: CI failures and an unreachable forge lead the deterministic fallbacks. */
+  gate?: UnitMergeGate | null
 }
 
 /** Calm invariant: only a collapsed Unit that needs the user gets a one-line subtitle. */
 export function collapsedUnitAttentionSubtitle(p: UnitSubtitleInput): AttentionSubtitle | null {
   if (p.open || !ATTENTION_UNIT_STATES.has(p.unit.state)) return null
   const cards = p.unit.cards.filter(c => isAttention(c, p.wsCards))
-  const text = attentionHeadline(cards, [...p.panelSummaries, p.gateSummary], p.fallbacks)
+  const text = attentionHeadline(cards, [...p.panelSummaries, p.gateSummary], [gateAttentionFallback(p.gate), ...p.fallbacks])
   return text ? { text, tone: p.unit.tone === 'bad' ? 'bad' : 'warn' } : null
 }
 
@@ -207,6 +210,7 @@ export interface WorkstreamSubtitleUnit {
   activePanelIds?: readonly string[] | null
   checks?: { status?: unknown; lead?: unknown } | null
   cards?: readonly Card[]
+  mergeGate?: UnitMergeGate | null
 }
 
 export interface WorkstreamSubtitleInput {
@@ -235,7 +239,7 @@ function currentWorkstreamSummaries(p: WorkstreamSubtitleInput): (AttentionLine 
 function currentWorkstreamFallbacks(p: WorkstreamSubtitleInput): unknown[] {
   const open = attentionUnits(p)
   const dissent = open.flatMap(u => unitActivePanels(p.panels, u).filter(panelIsOpen).map(x => x.dissent?.lead))
-  return [...dissent, ...open.map(u => (u.checks?.status === 'fail' ? u.checks.lead : null))]
+  return [...open.map(u => gateAttentionFallback(u.mergeGate)), ...dissent, ...open.map(u => (u.checks?.status === 'fail' ? u.checks.lead : null))]
 }
 
 /** Calm invariant: only a collapsed Workstream in the `attention` state gets a one-line subtitle. */

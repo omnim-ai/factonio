@@ -1,5 +1,5 @@
-// Vertical Delivery Unit pipeline (`.fc-vf`) words: Build → Mechanical Verification [Harness · Formal Check · CI]
-// → AI Verification [Code Check | Behavior Check] → Merge Gate / Publish / Merged, with a Retry rail. GLOSSARY copy only,
+// Vertical Delivery Unit pipeline (`.fc-vf`) words: Build → Mechanical Verification [Harness · Formal Check]
+// → AI Verification [Code Check | Behavior Check] → Merge Gate [CI · Reviews · Branch] / Publish / Merged, with a Retry rail. GLOSSARY copy only,
 // in one Title Case vocabulary (`Done`, `Passed`, `Rejected`, `Blocked`, `Running`, `Waiting`, ...).
 import type { UnitChecks, UnitFlow, UnitGate } from '../types/domain'
 
@@ -13,16 +13,14 @@ export const CK_WORD: Readonly<Record<string, string>> = { pass: 'Passed', fail:
 
 export const CHECK_GROUP_WORD: Readonly<Record<string, string>> = { pass: 'Passed', fast: 'Fast-path', fail: 'Failed', pending: 'Waiting', skipped: 'Skipped', queued: 'Queued', running: 'Running' }
 
-export const CK_ICON: Readonly<Record<string, string>> = { pass: 'check', fast: 'bolt', fail: 'x', pending: 'ring', skipped: 'dash', queued: 'ring', running: 'ring' }
+export const CK_ICON: Readonly<Record<string, string>> = { pass: 'check', fast: 'bolt', fail: 'x', pending: 'ring', skipped: 'dash', queued: 'ring', running: 'ring', none: 'dash', unchecked: 'dash', outdated: 'ring', unknown: 'ring', warn: 'ring' }
 
-export const CK_SR: Readonly<Record<string, string>> = { pass: 'passed', fast: 'passed, fast-path', fail: 'failed', pending: 'waiting', skipped: 'skipped', queued: 'queued', running: 'running' }
+export const CK_SR: Readonly<Record<string, string>> = { pass: 'passed', fast: 'passed, fast-path', fail: 'failed', pending: 'waiting', skipped: 'skipped', queued: 'queued', running: 'running', none: 'no checks', unchecked: 'not checked', outdated: 'outdated', unknown: 'unknown', warn: 'needs a human' }
 
 export const CK_SHIELD_MARK: Readonly<Record<string, string>> = { pass: 'M4.2 6.1 5.5 7.4 7.9 4.8', fail: 'M4.6 4.6l2.8 2.8M7.4 4.6 4.6 7.4', pending: 'M6 4.2V6.3l1.3.8', skipped: 'M4.4 6h3.2', fast: 'M6.4 3.6 4.6 6.3h1.6L5.6 8.4l1.8-2.7H5.8z' }
 
 /** An own-property word lookup (never an inherited `toString`); undefined when unmapped. */
 export const wordOf = (table: Readonly<Record<string, string>>, key: unknown): string | undefined => (typeof key === 'string' && Object.hasOwn(table, key) ? table[key] : undefined)
-
-const CI_WORD: Readonly<Record<string, string>> = { pass: 'Passed', fail: 'Failed', pending: 'Waiting', queued: 'Queued', running: 'Running' }
 
 const GATE_SUB: Readonly<Record<string, string>> = { ready: 'Ready', running: 'Running' }
 
@@ -59,9 +57,9 @@ export function verifyWord(diff: unknown, bb: unknown): string {
 const retryWord = (r: UnitFlow['retry']) => (r ? `Retry ${r.n}${r.max ? ` of ${r.max}` : ''}` : null)
 
 // The Mechanical Verification stage is always on the spine: no receipt reads `Queued`.
-export function flowAria(flow: UnitFlow, checks: UnitChecks | null) {
+export function flowAria(flow: UnitFlow, checks: UnitChecks | null, gatePill?: string | null) {
   const ck = checksWord(checks) ?? 'Queued'
-  const g = gateNodeView(flow.gate)
+  const g = gatePill ? { label: 'Merge Gate', sub: gatePill } : gateNodeView(flow.gate)
   return [
     `Pipeline: Build ${wordOf(BUILD_WORD, flow.impl) ?? flow.impl}`,
     `Mechanical Verification ${ck}`,
@@ -103,16 +101,9 @@ function harnessValue(h: UnitChecks['harness']) {
   return h.n || (h.state === 'fast' ? 'Passed' : checkGroupWord(h.state))
 }
 
-function ciValue(ci: UnitChecks['ci']) {
-  if (ci.state === 'skipped') return 'Skipped'
-  const word = wordOf(CI_WORD, ci.state) ?? ci.state
-  return ci.n ? `${word} ${ci.n}` : word
-}
-
-// Check group values in Title Case: Harness reads its `passed/total` ratio (or its state word), Formal its
-// state word, CI its state word plus ratio (`Passed 6/6`, `Waiting 4/6`).
+// Check group values in Title Case: Harness reads its `passed/total` ratio (or its state word), Formal its state word.
 export function checkValues(c: UnitChecks) {
-  return { harness: harnessValue(c.harness), formal: checkGroupWord(c.formal.state), ci: ciValue(c.ci) }
+  return { harness: harnessValue(c.harness), formal: checkGroupWord(c.formal.state) }
 }
 
 // A running stage wears the breathing dot and the bottom sweep. Fast-path checks never run; queued

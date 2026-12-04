@@ -330,7 +330,7 @@ describe('evidencePills: automated checks', () => {
       { key: 'pr_number', text: 'PR #9', href: 'https://github.com/a/b/pull/9', title: 'Open a/b#9' },
       { key: 'harness', label: 'Harness', text: 'pass', tone: 'ok', title: 'Harness pass' },
       { key: 'formal', label: 'Formal', text: 'fail', tone: 'bad', title: 'Formal Check fail' },
-      { key: 'ci', label: 'CI', text: 'pending', tone: 'warn', title: 'GitHub CI pending · CI pre-gate auto' },
+      { key: 'ci', label: 'CI', text: 'pending', tone: 'warn', title: 'CI pending · CI pre-gate auto' },
       { key: 'fast', text: 'Fast-path', tone: 'info', title: 'Behavior Check covered by Harness' },
       { key: 'head_sha', text: '0123456', title: 'Commit' }
     ])
@@ -345,7 +345,7 @@ describe('evidencePills: automated checks', () => {
     expect(evidencePills(ev('mechanical_verify', b), links('a/b'))).toEqual([
       { key: 'branch', text: `${'f'.repeat(48)} → main`, title: `Branch ${'f'.repeat(50)} → main` },
       { key: 'harness', label: 'Harness', text: 'skipped', tone: 'muted', title: 'Harness skipped' },
-      { key: 'ci', label: 'CI', text: 'skipped', tone: 'muted', title: 'GitHub CI skipped' }
+      { key: 'ci', label: 'CI', text: 'skipped', tone: 'muted', title: 'CI skipped' }
     ])
     expect(evidencePills(ev('mechanical_verify', { branch: 'f', base_branch: 5 }), null)).toEqual([{ key: 'branch', text: 'f', title: 'Branch f' }])
     expect(evidencePills(ev('mechanical_verify', { pr_number: '3', branch: 'f' }), null)).toEqual([{ key: 'pr_number', text: 'Change #3', href: null, title: 'Change #3' }])
@@ -355,8 +355,8 @@ describe('evidencePills: automated checks', () => {
     expect(evidencePills(ev('mechanical_verify', { head_sha: '' }), null)).toEqual([])
   })
   test('CI pre-gate suffix only with a status and a known policy', () => {
-    expect(evidencePills(ev('mechanical_verify', { ci_gate: { status: 'pass', policy: 'bogus' } }), null)).toEqual([{ key: 'ci', label: 'CI', text: 'pass', tone: 'ok', title: 'GitHub CI pass' }])
-    expect(evidencePills(ev('mechanical_verify', { ci_gate: { status: 'fail', policy: 'never' } }), null)).toEqual([{ key: 'ci', label: 'CI', text: 'fail', tone: 'bad', title: 'GitHub CI fail · CI pre-gate never' }])
+    expect(evidencePills(ev('mechanical_verify', { ci_gate: { status: 'pass', policy: 'bogus' } }), null)).toEqual([{ key: 'ci', label: 'CI', text: 'pass', tone: 'ok', title: 'CI pass' }])
+    expect(evidencePills(ev('mechanical_verify', { ci_gate: { status: 'fail', policy: 'never' } }), null)).toEqual([{ key: 'ci', label: 'CI', text: 'fail', tone: 'bad', title: 'CI fail · CI pre-gate never' }])
     expect(evidencePills(ev('mechanical_verify', { ci_gate: { policy: 'auto' } }), null)).toEqual([])
   })
 })

@@ -1,15 +1,16 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { MouseEvent, ReactNode } from 'react'
 import { useState } from '../../api/runtime'
-import { ariaBool } from '../../components/DiagStrip'
 import { Icon, SbIcon } from '../../components/Icons'
 import { PrLink } from '../../components/PrLink'
 import { SummaryText } from '../../components/SummaryText'
 import { domToken } from '../../pure/barrier'
 import { posInt } from '../../pure/cards'
-import { blockingCheckGroup, checkGroupRows, displayUnitChecks } from '../../pure/checks'
+import { formatFreshness } from '../../pure/ci'
+import { blockingCheckGroup, checkGroupRows, displayUnitChecks, localChecksView } from '../../pure/checks'
 import { checkTimer } from '../../pure/checkTimers'
 import type { CheckTimerView } from '../../pure/checkTimers'
+import { fmtDur } from '../../pure/formatters'
 import { BUILD_WORD, CK_ICON, CK_SR, VF_WORD, checksWord, gateNodeView, retryTitle, wordOf } from '../../pure/pipeline'
 import { calloutKindLabel, cardsOfStage, checksTone, gateTone, shouldHideCardPrLink, shouldInlinePanelFooter, shouldShowPanelQuote, stageOfPhase, stageTone } from '../../pure/sidebar'
 import type { StageTone, UnitStage } from '../../pure/sidebar'
@@ -17,8 +18,9 @@ import type { computeWorkstreamArenas, computeWorkstreamPanels } from '../../pur
 import { panelAttentionSummary, unitGateSummary } from '../../pure/summaries'
 import { spotlightCardTitle } from '../../pure/workstreams'
 import type { partitionWorkstreamUnits } from '../../pure/workstreams'
-import type { Card, CheckHook, CheckGroupRow, UnitChecks, WorkstreamMeta } from '../../types/domain'
+import type { Card, CheckHook, CheckGroupRow, GateCell, GateCheckRow, UnitChecks, UnitMergeGate, WorkstreamMeta } from '../../types/domain'
 import { ArenaStrip } from './ArenaStrip'
+import { CheckGroupRowView } from './CheckGroupCard'
 import { PanelStrip } from './PanelStrip'
 import { RoundHistoryGroup } from './RoundHistoryGroup'
 import type { RenderCard } from './RoundHistoryGroup'
@@ -54,6 +56,16 @@ export interface DetailArgs {
   renderCard: RenderCard
   histOpen: boolean
   onHist: () => void
+  /** The live Merge Gate (with any applied manual refresh) and its Refresh control; null on one-line gates. */
+  gate?: UnitMergeGate | null
+  refresh?: GateRefreshUi | null
+}
+
+/** The single-flight `[↻ Refresh]` of a live Merge Gate (`unavailable`: an older gateway without the route). */
+export interface GateRefreshUi {
+  busy: boolean
+  error: 'unavailable' | 'failed' | null
+  onRefresh: () => void
 }
 
 interface DetailView {
@@ -118,21 +130,11 @@ function rowValue(row: CheckGroupRow, t: CheckTimerView) {
   </span>
 }
 
-function CheckGroupRowView({ id, row, c, open, onToggle, nowMs }: { id: string; row: CheckGroupRow; c: UnitChecks; open: boolean; onToggle: () => void; nowMs: number }) {
-  const subId = `${id}-${row.key}`
+function CheckGroupRow({ id, row, c, open, onToggle, nowMs }: { id: string; row: CheckGroupRow; c: UnitChecks; open: boolean; onToggle: () => void; nowMs: number }) {
   const t = checkTimer(c[row.key], row.state, nowMs)
-  return <li className="fc-vf-ck-row" data-check={row.key} data-state={row.state} data-tone={row.tone} data-slow={slowAttr(t)}>
-    <button key="b" type="button" className="fc-vf-ck-row-btn" data-action="toggle-check-group" data-check={row.key} aria-expanded={ariaBool(open)} aria-controls={open ? subId : undefined} onClick={(e: MouseEvent) => stop(e, onToggle)}>
-      <SbIcon key="i" name={wordOf(CK_ICON, row.state) ?? 'dash'} />
-      <span key="m" className="fc-vf-ck-row-main">
-        <span key="n" className="fc-vf-ck-row-name">{row.label}</span>
-        {slowCue(t)}
-        {rowValue(row, t)}
-      </span>
-      <Icon key="c" name="chev" className="fc-sb-chev" />
-    </button>
-    {open ? checkGroupBody(row, c, subId) : null}
-  </li>
+  return <CheckGroupRowView id={id} rowKey={row.key} label={row.label} state={row.state} tone={row.tone} value={rowValue(row, t)} cue={slowCue(t)} slow={t.slow} open={open} onToggle={onToggle}>
+    {checkGroupBody(row, c, `${id}-${row.key}`)}
+  </CheckGroupRowView>
 }
 
 // One read-only hook row: status icon, public name, `Slow` cue and live / final timer.
@@ -157,7 +159,7 @@ function hookList(c: UnitChecks, nowMs: number) {
   </div>
 }
 
-// Harness · Formal Check · GitHub CI disclosure rows; the blocking check group starts expanded and carries the
+// Harness · Formal Check disclosure rows; the blocking check group starts expanded and carries the
 // `Held` callout. Blocked checks with no single blocking check group fall back to one stage-level callout.
 // The per-hook list follows whenever the run reported hooks.
 function ChecksBreakdown({ id, c, nowMs }: { id: string; c: UnitChecks; nowMs: number }) {
@@ -170,7 +172,7 @@ function ChecksBreakdown({ id, c, nowMs }: { id: string; c: UnitChecks; nowMs: n
     <ul key="rows" className="fc-vf-ck-rows" aria-label="Mechanical Verification breakdown">
       {rows.map(row => {
         const open = choice[row.key] ?? row.key === blocking
-        return <CheckGroupRowView key={row.key} id={id} row={row} c={c} open={open} onToggle={() => setChoice({ ...choice, [row.key]: !open })} nowMs={nowMs} />
+        return <CheckGroupRow key={row.key} id={id} row={row} c={c} open={open} onToggle={() => setChoice({ ...choice, [row.key]: !open })} nowMs={nowMs} />
       })}
     </ul>
     {stageHeld}
@@ -180,7 +182,7 @@ function ChecksBreakdown({ id, c, nowMs }: { id: string; c: UnitChecks; nowMs: n
 }
 
 function checksView(a: DetailArgs): DetailView {
-  const c = displayUnitChecks(a.unit.checks)
+  const c = localChecksView(displayUnitChecks(a.unit.checks))
   const body = <ChecksBreakdown key={`ck:${domToken(a.unit.key)}`} id={`fc-sb-ck-${domToken(a.wsKey)}-${domToken(a.unit.key)}`} c={c} nowMs={a.ui.nowMs} />
   return { title: `Mechanical Verification · ${checksWord(c) || c.status}`, tone: checksTone(c.status, c.fastPath), body }
 }
@@ -220,7 +222,66 @@ function gateHoldCallout(a: DetailArgs) {
     : null
 }
 
+// One read-only CI check: status icon, public name, `Optional`, duration. Never a URL or log.
+function GateCheckItem({ c }: { c: GateCheckRow }) {
+  return <li className="fc-vf-hook" data-state={c.status}>
+    <SbIcon key="i" name={wordOf(CK_ICON, c.status) ?? 'dash'} />
+    <span key="n" className="fc-vf-hook-name" title={c.name}>{c.name}</span>
+    {c.optional ? <span key="o" className="fc-vf-hook-opt">{'Optional'}</span> : null}
+    {c.durationS !== null ? <span key="d" className="fc-vf-hook-dur">{fmtDur(c.durationS)}</span> : null}
+    <span key="sr" className="fc-sr">{`: ${wordOf(CK_SR, c.status) ?? c.status}${c.optional ? ', optional' : ''}`}</span>
+  </li>
+}
+
+function gateRowBody(g: UnitMergeGate, cell: GateCell, id: string) {
+  const rows = cell.key === 'ci' ? g.checks : []
+  const sub = cell.key === 'ci' && g.truncated ? `${cell.sub ?? cell.detail} · Showing the first ${rows.length} checks.` : cell.sub ?? (rows.length ? null : cell.detail)
+  return [
+    sub ? <p key="s" className="fc-vf-ck-row-sub" id={id}>{sub}</p> : null,
+    rows.length ? <ul key="l" id={sub ? undefined : id} className="fc-vf-hooks fc-vf-ci-checks" aria-label="CI checks">{rows.map((c, i) => <GateCheckItem key={`${i}:${c.name}`} c={c} />)}</ul> : null
+  ]
+}
+
+const gateRowValue = (cell: GateCell) => <span key="v" className="fc-vf-ck-row-val">
+  {cell.detail}
+  {cell.durationS !== null ? [<span key="sep" className="fc-vf-ck-sep" aria-hidden="true">{' · '}</span>, <span key="d" className="fc-vf-ck-dur">{fmtDur(cell.durationS)}</span>] : null}
+</span>
+
+// CI · Reviews · Branch disclosure rows; CI starts open unless it passed.
+function GateBreakdown({ id, g }: { id: string; g: UnitMergeGate }) {
+  const [choice, setChoice] = useState<Readonly<Record<string, boolean>>>({})
+  return <ul className="fc-vf-ck-rows" aria-label="Merge Gate breakdown">
+    {[g.ci, g.reviews, g.branch].map(cell => {
+      const open = choice[cell.key] ?? (cell.key === 'ci' && cell.state !== 'pass')
+      return <CheckGroupRowView key={cell.key} id={id} rowKey={cell.key} label={cell.label} state={cell.state} value={gateRowValue(cell)} open={open} onToggle={() => setChoice({ ...choice, [cell.key]: !open })}>
+        {gateRowBody(g, cell, `${id}-${cell.key}`)}
+      </CheckGroupRowView>
+    })}
+  </ul>
+}
+
+const gateCallout = (key: string, text: string) => <div key={key} className="fc-sb-callout" data-tone="warn" data-kind="gate" role="note">
+  <Icon key="i" name="attention" />
+  <span key="b" className="fc-sb-callout-body"><span key="k" className="fc-sb-kind">{'Merge Gate'}</span>{text}</span>
+</div>
+
+function refreshNotice(r: GateRefreshUi | null | undefined) {
+  if (r?.error === 'unavailable') return note('Refresh is not available on this gateway; the gate updates on the next poll.')
+  return r?.error === 'failed' ? gateCallout('refresh-failed', "Couldn't refresh the Merge Gate. Showing the last result.") : null
+}
+
+function liveGateView(a: DetailArgs, g: UnitMergeGate): DetailView {
+  const head = g.head ? ` for head ${g.head.slice(0, 7)}` : ''
+  const body = [
+    g.unreachable ? gateCallout('gate-error', `Couldn't reach ${g.forgeLabel}. The gate stays closed until CI is confirmed${head}.`) : gateHoldCallout(a),
+    refreshNotice(a.refresh),
+    <GateBreakdown key={`gate:${domToken(a.unit.key)}`} id={`fc-sb-gate-${domToken(a.wsKey)}-${domToken(a.unit.key)}`} g={g} />
+  ]
+  return { title: `Merge Gate · ${g.pill}`, tone: g.tone as StageTone, body, prInBody: true }
+}
+
 function gateView(a: DetailArgs): DetailView {
+  if (a.gate) return liveGateView(a, a.gate)
   const u = a.unit
   const g = gateNodeView(u.flow.gate)
   const pub = u.cards.filter((c: Card) => u.publishIds.includes(c.id))
@@ -252,7 +313,29 @@ const VIEWS: Readonly<Record<UnitStage, (a: DetailArgs) => DetailView>> = {
 // the Mechanical Verification receipt, and `Full log ▸` into round history.
 const footSha = (stage: UnitStage, args: DetailArgs) => (stage === 'checks' ? args.unit.checks?.headSha ?? null : null)
 
+// Both labels share one grid cell (`.fc-sb-swap`), so the slot keeps one width while busy (zero footer shift).
+function swapLabel(busy: boolean, rest: string, active: string, className = '') {
+  return <span key="l" className={`fc-sb-swap ${className}`.trim()}>
+    <span key="r" aria-hidden={busy ? 'true' : undefined}>{rest}</span>
+    <span key="b" aria-hidden={busy ? undefined : 'true'}>{active}</span>
+  </span>
+}
+
+// The live Merge Gate footer: one change link (`#N ↗` / `!N ↗`), `Head`, freshness and a single-flight Refresh.
+function gateFoot(a: DetailArgs, g: UnitMergeGate) {
+  const r = a.refresh
+  const busy = !!r?.busy
+  const fresh = formatFreshness(g, a.ui.nowMs, r?.error === 'failed')
+  return <div key="f" className="fc-sb-detail-f">
+    {g.url ? <PrLink key="pr" ctx={a.ui.ctx} pr={{ url: g.url }} className="fc-sb-pr" title={`Open ${g.changeRef}`}>{g.changeRef}<Icon key="ext" name="ext" size={10} /></PrLink> : null}
+    {g.head ? <span key="sha" className="fc-sb-detail-sha" title="Exact head commit">{'Head '}<code>{g.head.slice(0, 7)}</code></span> : null}
+    <span key="fr" className="fc-sb-detail-fresh" data-tone={fresh.tone ?? undefined} aria-live="polite">{swapLabel(busy, fresh.text, 'Checking…')}</span>
+    {r ? <button key="rf" type="button" className="fc-sb-btn fc-sb-refresh" data-action="refresh-gate" disabled={busy || r.error === 'unavailable'} aria-busy={busy ? 'true' : undefined} aria-label="Refresh the Merge Gate from the forge" onClick={(e: MouseEvent) => stop(e, r.onRefresh)}><Icon key="i" name="retry" size={11} />{swapLabel(busy, 'Refresh', 'Refreshing…', 'fc-sb-refresh-l')}</button> : null}
+  </div>
+}
+
 function detailFoot(stage: UnitStage, v: DetailView, args: DetailArgs, onSelect: (stage: UnitStage | '') => void) {
+  if (stage === 'gate' && args.gate) return gateFoot(args, args.gate)
   const pr = v.prInBody ? null : unitPrLink(args)
   const sha = footSha(stage, args)
   const log = stage !== 'history' && args.hist.length > 0
