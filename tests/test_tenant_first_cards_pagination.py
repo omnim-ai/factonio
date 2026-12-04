@@ -462,6 +462,33 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
                 unsettled = self._ws(cards, {"merged_prs": [{**landed, **other}]})["units"][0]
                 self.assertEqual((unsettled["badge"], unsettled["merged"]), ("Ready to publish", False))
 
+    def test_older_landing_on_a_reused_local_branch_never_settles_a_newer_round(self):
+        def rnd(branch: str, sha: str, at: int, code: str = "pass") -> list[dict[str, Any]]:
+            t = {"repo": "group/sub/app", "branch": branch, "head_sha": sha, "base_branch": "main"}
+            return [_wire(f"b{sha[0]}", "build", at=at, local_target=t),
+                    _wire(f"c{sha[0]}", "verify-code", at=at + 1, local_target=t, verdict=code),
+                    _wire(f"h{sha[0]}", "verify-behavior", at=at + 2, local_target=t, verdict="pass")]
+
+        def unit(branch: str, cards: list[dict[str, Any]]) -> tuple[Any, ...]:
+            landed = {"repo": "group/sub/app", "number": None, "change_id": branch, "head_sha": SHA,
+                      "base_branch": "main"}
+            (u,) = self._ws(cards, {"merged_prs": [landed]})["units"]
+            return u["badge"], u["merged"], u["is_complete"]
+
+        for branch in ("feat/kept", "feat/gone"):
+            self.assertEqual(unit(branch, rnd(branch, SHA, 1)), ("Merged", True, True), branch)
+        new, b = "e" * 40, "feat/kept"
+        newer = {
+            "Building": [_wire("be", "build", at=4, status="running",
+                               local_target={"repo": "group/sub/app", "branch": b, "head_sha": new})],
+            "Rejected": rnd(b, new, 4, code="reject"),
+            "Ready to publish": rnd(b, new, 4),
+        }
+        for badge, extra in newer.items():
+            self.assertEqual(unit(b, rnd(b, SHA, 1) + extra), (badge, False, False), badge)
+        targetless = _wire("bx", "build", at=4, status="running", parents=["hc"])
+        self.assertEqual(unit(b, rnd(b, SHA, 1) + [targetless]), ("Building", False, False))
+
     def test_session_ordering_and_counts(self):
         from factonio.metrics.workstream_summary import clip_line, order_workstreams, served_line, session_counts
 

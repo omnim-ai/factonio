@@ -208,6 +208,20 @@ def local_target_landed(card: Card, merged_prs: Iterable[Any]) -> bool:
     return any(_landed_local_matches(entry, target) for entry in merged_prs)
 
 
+def _local_round_landed(cards: Iterable[Card], merged_prs: Sequence[Any]) -> bool:
+    """A local unit's current round (its newest targeted card) landed at exactly its head and no newer card is in
+    flight, so older landings on a kept/reused branch never settle a newer target."""
+    current: Optional[Card] = None
+    later: list[Card] = []
+    for card in sorted(cards, key=chrono_key):
+        if isinstance(card.get("local_target"), Mapping):
+            current, later = card, []
+        else:
+            later.append(card)
+    return (current is not None and local_target_landed(current, merged_prs)
+            and all(c.get("status") == "done" for c in later))
+
+
 def _accept_inherited_key(node: Card, key: str, merged_prs: Sequence[Any]) -> bool:
     """Never ``unlinked``; a targetless Build never folds into an already-merged PR unit."""
     if key == "unlinked":
@@ -749,14 +763,15 @@ def build_unit(key: str, cards: list[Card], scope: _Scope, meta: Mapping[str, An
     kind = key.partition(":")[0] if ":" in key else key
     number, repo = _unit_pr(key, cards)
     merged = kind == "pr" and number is not None and key_is_merged(f"pr:{repo.lower()}#{number}", scope.merged_prs)
-    merged = merged or (kind == "local" and any(local_target_landed(c, scope.merged_prs) for c in cards))
+    merged = merged or (kind == "local" and _local_round_landed(cards, scope.merged_prs))
     verify = _last_round_verify(cards)
     panel_ids = _active_panel_ids(verify)
     gates = canonical_or_legacy(meta, "mechanical_verifications", "deterministic_gates")
     branch = key[len("local:"):] if kind == "local" else None
     checks = unit_checks({"kind": kind, "number": number, "repo": repo, "branch": branch, "cards": cards}, gates)
     facts = {
-        "human": kind == "local" and not merged and any(can_publish(c, scope.cards, panels) for c in cards),
+        "human": kind == "local" and not merged and any(
+            can_publish(c, scope.cards, panels) and not local_target_landed(c, scope.merged_prs) for c in cards),
         "merged": merged,
         "all_done": all(scope.bucket(c) == "done" for c in cards),
         "panel_hold": None if merged else _panel_hold(panel_ids, panels),
