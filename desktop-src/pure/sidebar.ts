@@ -394,10 +394,10 @@ const capitalize = (text: string) => text.charAt(0).toUpperCase() + text.slice(1
 /** Initiative badges are human actions: Sentence case and amber (`warn`). */
 export const initiativeBadge = (badge: { text: string } | null | undefined) => (badge ? { tone: 'warn', text: capitalize(badge.text) } : null)
 
-// A local branch's gate reads `Publish PR`; a unit waiting on its human wears the amber
+// A local branch's gate reads `Publish change`; a unit waiting on its human wears the amber
 // `Ready to publish` badge (and Git icon), never the blue running tone.
 function spineUnit(u: Unit): Unit {
-  const gate = u.flow.gate.label === 'Publish' ? { ...u.flow.gate, label: 'Publish PR' } : u.flow.gate
+  const gate = u.flow.gate.label === 'Publish' ? { ...u.flow.gate, label: 'Publish change' } : u.flow.gate
   const human = u.state === 'human'
   return { ...u, tone: human ? 'warn' : u.tone, badge: human ? 'Ready to publish' : u.badge, flow: { ...u.flow, gate } }
 }

@@ -37,7 +37,7 @@ const CARDS: Card[] = [
   sb({ id: 't_4ab36a11', phase: 'verify-blackbox', status: 'done', verdict: 'reject', last_outcome: 'changes_requested', title: '[verify-blackbox] Keyboard and theme acceptance run', ...gpt, parents: ['t_4ab36a0d'], pr: PR44, created_at: T(4500), started_at: T(4480), completed_at: T(3300), elapsed_seconds: 1180, active_duration_seconds: 960, summary: 'Collapsed workstream header is skipped by Tab.' }),
   sb({ id: 't_4ab36a14', phase: 'implement', status: 'blocked', block_kind: 'needs_input', block_reason: 'Should expanded/collapsed workstreams persist across app restarts?', last_outcome: null, title: '[implement] Fix round 1: focus order and callout contrast', parents: ['t_4ab36a11'], created_at: T(3200), started_at: T(3190), elapsed_seconds: 3190, active_duration_seconds: 212 }),
   meta({ id: 't_7d21c0e5', phase: 'define', status: 'done', title: '[define] Spec: additive /cards metadata fields', created_at: T(6200), started_at: T(6190), completed_at: T(5900), elapsed_seconds: 290, active_duration_seconds: 240 }),
-  meta({ id: 't_7d21c0e6', phase: 'implement', status: 'done', title: '[implement] Add workstream index to kanban card query', parents: ['t_7d21c0e5'], pr: PR42, created_at: T(5800), started_at: T(5790), completed_at: T(5200), elapsed_seconds: 590, active_duration_seconds: 410 }),
+  meta({ id: 't_7d21c0e6', phase: 'implement', status: 'done', title: '[implement] Add workstream index to kanban card query', parents: ['t_7d21c0e5'], pr: PR42, change: { forge: 'github', change_id: 42, url: PR42.url }, created_at: T(5800), started_at: T(5790), completed_at: T(5200), elapsed_seconds: 590, active_duration_seconds: 410 }),
   meta({ id: 't_a1b2c3d4', phase: 'implement', status: 'review', runs: 2, title: '[implement] Enrich /cards metadata in metrics.py', parents: ['t_7d21c0e5', 't_7d21c0e6'], pr: PR42, created_at: T(5100), started_at: T(1200), completed_at: null, elapsed_seconds: 412, active_duration_seconds: 185, summary: 'Added additive card fields and updated unit tests.', last_outcome: 'review_requested' }),
   meta({ id: 't_a1b2c3e0', phase: 'verify-diff', status: 'running', runs: 2, last_outcome: 'failed', last_error: 'Run 1 exited: GitHub API 502 while fetching the PR diff.', title: '[verify-diff] Re-check PR #42 after rework', ...gpt, parents: ['t_a1b2c3d4'], pr: PR42, created_at: T(700), started_at: T(220), elapsed_seconds: 700, active_duration_seconds: 96 }),
   meta({ id: 't_a1b2c3e1', phase: 'verify-blackbox', status: 'todo', last_outcome: null, title: '[verify-blackbox] API contract run for /cards', model: null, provider: null, parents: ['t_a1b2c3d4'], created_at: T(700), started_at: null, elapsed_seconds: 0, active_duration_seconds: 0 }),
@@ -1019,10 +1019,10 @@ describe('control-plane strips in the pane', () => {
     expect([prop(badge, 'data-tone'), normText(badge)]).toEqual(['warn', 'Ready to publish'])
     expect(unitsOf(sec)[0]?.git).toEqual(['branch', 'warn'])
     expect(prop(art(tree, 't_pimpl'), 'data-human')).toBe('true')
-    // The Publish PR stage opens its detail strip with only the actionable card; the trail strip closes the body.
+    // The Publish change stage opens its detail strip with only the actionable card; the trail strip closes the body.
     expect(bodyItemsOf(wsBody(tree, PUBT))).toEqual(['fc-sb-unit', 'fc-sb-detail', 'card:t_pimpl', 'fc-sb-trail'])
     const detail = get(sec, byCls('fc-sb-detail'))
-    expect([prop(detail, 'data-stage'), normText(get(detail, byCls('fc-sb-detail-h')))]).toEqual(['gate', 'Publish PR · Ready'])
+    expect([prop(detail, 'data-stage'), normText(get(detail, byCls('fc-sb-detail-h')))]).toEqual(['gate', 'Publish change · Ready'])
     // The clean-pass panel strip folds inside the Code stage's detail strip.
     const unitKey = String(unitsOf(sec)[0]?.key)
     tree = selectStage(m, tree, unitKey, 'code')
@@ -1063,7 +1063,7 @@ describe('control-plane strips in the pane', () => {
     const os = makeOs()
     const m = mountControlPlane(os)
     let tree = expandDisclosures(m, m.render(), { cards: true })
-    fire(find(art(tree, 't_pimpl'), byAttr('data-action', 'publish-pr')))
+    fire(find(art(tree, 't_pimpl'), byAttr('data-action', 'publish-change')))
     tree = m.render()
     const modal = () => get(tree, hasClass('fc-m'), 'publish modal')
     const copy = () => get(modal(), byAttr('data-action', 'copy-sha'))
@@ -1080,8 +1080,8 @@ describe('control-plane strips in the pane', () => {
       const go = get(modal(), n => n.type === 'button' && hasClass('fc-btn--primary')(n))
       return { text: normText(go), disabled: go.props['disabled'] === true, action: prop(go, 'data-action') }
     }
-    expect(draft(true)).toEqual({ text: 'Publish Draft PR', disabled: false, action: 'publish-go' })
-    expect(draft(false).text).toBe('Publish to GitHub')
+    expect(draft(true)).toEqual({ text: 'Publish draft change', disabled: false, action: 'publish-go' })
+    expect(draft(false).text).toBe('Publish change')
   })
 })
 
@@ -1118,5 +1118,28 @@ describe('Overview model routing chip and Phase Durations header', () => {
         .toEqual([state, state, ['fc-route-k fc-route-title', 'fc-route-sep']])
       expect(normText(get(tree, hasClass('fc-dur-head')))).toBe('Phase Durations median & P90 per card')
     }
+  })
+})
+
+describe('forge-neutral Change chips', () => {
+  const MR = 'https://gitlab.internal:8443/grp/sub/app/-/merge_requests/5'
+  const loose = (id: string, o: Card) => card({ id, workstream: null, phase: 'other', status: 'triage', title: `Loose ${id}`, created_at: 600, ...o })
+  const CHANGES: Card[] = [
+    loose('t_gl', { pr: { repo: 'grp/sub/app', number: 5, url: MR }, change: { forge: 'gitlab', change_id: 5, url: MR } }),
+    loose('t_lo', { pr: { repo: 'local/tool', number: 3, url: null }, change: { forge: 'local', change_id: 3, url: null } }),
+    loose('t_nf', { pr: { repo: 'acme/app', number: 4, url: 'https://github.com/acme/app/pull/4' }, change: { forge: 'local', change_id: 4, url: null } }),
+  ]
+  test('a GitLab MR links from its change url; a null url renders a plain label, never a github.com link', () => {
+    const m = mountCards(cardsOk(CHANGES))
+    let tree = m.render()
+    for (const id of ['t_gl', 't_lo', 't_nf']) tree = revealCard(m, tree, id)
+    const chip = (id: string) => {
+      const h = must(find(art(tree, id), byCls('fc-sb-pr')), `${id} chip`).node
+      return [h.type, prop(h, 'href') ?? null, prop(h, 'data-link') ?? null, normText(h)]
+    }
+    expect(chip('t_gl')).toEqual(['a', MR, null, 'app#5'])
+    expect(chip('t_lo')).toEqual(['span', null, 'none', 'tool#3'])
+    expect(chip('t_nf')).toEqual(['span', null, 'none', 'app#4'])
+    expect(findAll(tree, n => typeof n.props['href'] === 'string').map(h => prop(h.node, 'href'))).toEqual([MR])
   })
 })

@@ -107,7 +107,7 @@ export const TRAIL_TONE: Readonly<Record<string, string>> = {
 
 export const TRAIL_SB_TONE: Readonly<Record<string, string>> = { ok: 'pass', bad: 'reject', warn: 'warn', info: 'info' }
 
-export const TRAIL_KNOWN_EVIDENCE = new Set(['pr_number', 'head_sha', 'patch_id', 'tests_passed', 'tests_failed', 'escaped_from', 'side_effect_age_s', 'worker_pid', 'card_id', 'branch', 'base_branch', 'draft'])
+export const TRAIL_KNOWN_EVIDENCE = new Set(['change_id', 'pr_number', 'head_sha', 'patch_id', 'tests_passed', 'tests_failed', 'escaped_from', 'side_effect_age_s', 'worker_pid', 'card_id', 'branch', 'base_branch', 'draft'])
 
 // ---------------------------------------------------------------------------
 // Decision History (approved Design `d_889fc8b89d65`): Attention banner from
@@ -115,7 +115,7 @@ export const TRAIL_KNOWN_EVIDENCE = new Set(['pr_number', 'head_sha', 'patch_id'
 // Evidence Inspector and confirmation-gated human decisions (POST /trail/decisions).
 // ---------------------------------------------------------------------------
 
-export const ROUTINE_DECISIONS = new Set(['pr_gate', 'bootstrap_verify'])
+export const ROUTINE_DECISIONS = new Set(['change_gate', 'bootstrap_verify'])
 
 // Mirrors trail.py `_routine_sql`: these results keep a routine code visible under Key Decisions.
 export const ROUTINE_KEEP_RESULTS = new Set(['proof_failed', 'product_regression', 'error', 'refused', 'escalated'])

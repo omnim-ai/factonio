@@ -1,7 +1,7 @@
 import type { PluginContext } from '@hermes/plugin-sdk'
 import type { MouseEvent, ReactNode } from 'react'
 import { openExternalUrl } from '../api/host'
-import { barrierStr, safePrUrl } from '../pure/barrier'
+import { barrierStr, safeHttpsUrl } from '../pure/barrier'
 import { BADGED_MODES, MODE_GLYPH, MODE_TITLE, PHASE_LABEL } from '../pure/constants'
 import { PANEL_GLYPH } from '../pure/panels'
 import { resolveLaneModel } from '../pure/vendor'
@@ -48,10 +48,12 @@ export function ModePill({ mode, quiet }: { mode: ModeBadge | null | undefined; 
 /** `data-*` attributes spread onto a rendered element. */
 export type DataAttrs = Readonly<Record<string, string | null | undefined>>
 
-export function PrLink({ ctx, pr, className, title, data, children }: { ctx: PluginContext; pr: { url?: string | null } | null | undefined; className: string; title?: string; data?: DataAttrs; children?: ReactNode }) {
-  const url = safePrUrl(pr)
-  if (!url) return null
-  return <a {...data} className={className} href={url} target="_blank" rel="noopener noreferrer" title={title} data-action="open-pr" onClick={(e: MouseEvent<HTMLAnchorElement>) => {
+// A Change link from its forge-provided url; without one (local forge, unregistered repository) the optional
+// `plain` label renders as text, never a guessed link.
+export function PrLink({ ctx, pr, className, title, data, plain, children }: { ctx: PluginContext; pr: { url?: string | null } | null | undefined; className: string; title?: string; data?: DataAttrs; plain?: ReactNode; children?: ReactNode }) {
+  const url = safeHttpsUrl(pr?.url)
+  if (!url) return plain ? <span {...data} className={className} data-link="none" title={title}>{plain}</span> : null
+  return <a {...data} className={className} href={url} target="_blank" rel="noopener noreferrer" title={title} data-action="open-change" onClick={(e: MouseEvent<HTMLAnchorElement>) => {
       e?.stopPropagation?.()
       e?.preventDefault?.()
       openExternalUrl(ctx, url)

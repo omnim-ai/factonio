@@ -299,7 +299,7 @@ describe('two-tier summary polling', () => {
 // --- summary-mode Decision Trail: governing_trail drives the expanded workstream, the rest loads lazily ---
 
 describe('summary-mode governing trail and lazy workstream trail', () => {
-  const MERGE_150 = { id: 'd_m150', ts: '2099-01-01T00:00:00Z', workstream: T, decision: 'merge_pr', phase: 'merge', result: 'merged', evidence: { repo: 'acme/api', pr_number: 150 }, is_superseded: false }
+  const MERGE_150 = { id: 'd_m150', ts: '2099-01-01T00:00:00Z', workstream: T, decision: 'land_change', phase: 'merge', result: 'merged', evidence: { repo: 'acme/api', change_id: 150 }, is_superseded: false }
   const ROW = { id: 'd_note', ts: '2099-01-02T00:00:00Z', tenant: T, decision: 'note', phase: 'build', result: 'ok' }
   const meta = (extra: Rec) => ({ [T]: { mode: 'feature', max_retries: 3, merged_prs: [], mechanical_verifications: [], ...extra } })
   const detailWith = (extra: Rec) => ({ cards: unitCards(150, 'done', true), workstreams: meta(extra) })

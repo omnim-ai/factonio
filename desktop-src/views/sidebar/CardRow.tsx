@@ -8,6 +8,7 @@ import { PrLink } from '../../components/PrLink'
 import { SummaryText } from '../../components/SummaryText'
 import { barrierStr, domSafe, mentionsHoldout, needsInput } from '../../pure/barrier'
 import { PHASE_LABEL } from '../../pure/constants'
+import { cardChangeUrl } from '../../pure/forge'
 import { shortSha, verdictTone } from '../../pure/formatters'
 import type { computeWorkstreamArenas, computeWorkstreamPanels, workstreamMode } from '../../pure/panels'
 import type { publishEligibility } from '../../pure/publish'
@@ -118,12 +119,12 @@ function cardTop(c: Card, f: CardFlags, { open, round, calmRunning, hidePhaseTag
 
 function cardPublishButton(c: Card, publish: RowPublish | null, onPublish: CardRowProps['onPublish']) {
   return publish?.eligible && onPublish
-      ? <button key="pub" type="button" className="fc-sb-btn fc-sb-btn--primary fc-sb-pub" data-action="publish-pr" aria-haspopup="dialog" title={`Publish ${publish.target?.branch} at ${shortSha(publish.target?.head_sha)}`} onClick={(e: MouseEvent) => {
+      ? <button key="pub" type="button" className="fc-sb-btn fc-sb-btn--primary fc-sb-pub" data-action="publish-change" aria-haspopup="dialog" title={`Publish ${publish.target?.branch} at ${shortSha(publish.target?.head_sha)}`} onClick={(e: MouseEvent) => {
             e?.stopPropagation?.()
             onPublish(c, publish)
           }}>
         <Icon key="i" name="up" size={11} />
-        {'Publish PR'}
+        {'Publish'}
       </button>
       : null
 }
@@ -137,10 +138,11 @@ function cardPublishNote(publish: RowPublish | null, onPublish: CardRowProps['on
 }
 
 function cardPrLink(ctx: PluginContext, c: Card) {
-  const pr = c.pr && !mentionsHoldout(c.pr) ? c.pr : null
+  const pr = c.pr && !mentionsHoldout(c.pr) && !mentionsHoldout(c.change) ? c.pr : null
   const repoName = pr?.repo ? String(pr.repo).split('/').pop() : ''
-  return <PrLink ctx={ctx} pr={pr} className="fc-sb-pr" title={pr ? `Open ${pr.repo}#${pr.number}` : ''}>
-    {`${repoName}#${pr?.number ?? ''}`}
+  const label = pr ? `${repoName}#${pr.number ?? ''}` : null
+  return <PrLink ctx={ctx} pr={{ url: pr ? cardChangeUrl(c) : null }} className="fc-sb-pr" title={pr ? `Open ${pr.repo}#${pr.number}` : ''} plain={label}>
+    {label}
     <Icon key="ext" name="ext" size={10} />
   </PrLink>
 }

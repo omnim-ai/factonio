@@ -4,16 +4,17 @@ import { prefersReducedMotion, routeQueryParam } from '../../api/host'
 import { TRAIL_QUERY_KEY, invalidateKeys, retryQuery } from '../../api/queries'
 import { host, useEffect, useMemo, useQuery, useQueryClient, useRef } from '../../api/runtime'
 import { Icon } from '../../components/Icons'
-import { mentionsHoldout } from '../../pure/barrier'
+import { REPO_PATH, mentionsHoldout } from '../../pure/barrier'
 import { DH_MAX_LIMIT, DH_PAGE, SIGNAL_PRESETS, TRAIL_LIMIT, TRAIL_PHASE_ORDER } from '../../pure/constants'
+import { forgeLinksBySlug } from '../../pure/forge'
 import { fmtTrailClock, groupBy, normalizeWirePhase, phaseDisplayLabel, plural } from '../../pure/formatters'
 import { decisionTitle, trailRowPredicate } from '../../pure/labels'
 import { workstreamMode } from '../../pure/panels'
 import { mergeDecisionPages, trailQueryPlan, withFilteredPage } from '../../pure/decisions'
 import { describeSaveError } from '../../pure/repos'
 import { trailWorkstreamLabel, withNameSearch, workstreamNamesOf } from '../../pure/summaries'
-import { buildSupersessionChains, canonicalDecision, classifyDecisionLookupError, isAttentionDecision, isRoutineDecision, summarizeTrailAudit, trailDecisions, trailGithubRepo, trailImportance, trailWorkstreamCounts, trailWsLabel } from '../../pure/trail'
-import type { Repo, ReposPayload, TrailAuditPayload, TrailDecision, TrailPayload } from '../../types/domain'
+import { buildSupersessionChains, canonicalDecision, classifyDecisionLookupError, isAttentionDecision, isRoutineDecision, summarizeTrailAudit, trailDecisions, trailForgeLinks, trailImportance, trailWorkstreamCounts, trailWsLabel } from '../../pure/trail'
+import type { ReposPayload, TrailAuditPayload, TrailDecision, TrailPayload } from '../../types/domain'
 import { type DecisionRowProps, isBadgedMode } from './DecisionRow'
 import { LogDecisionModal } from './LogDecisionModal'
 import { TrailAuditBanner } from './TrailAuditBanner'
@@ -243,11 +244,11 @@ export function TrailSection({ ctx, reposQ, openAuditTick, routeWorkstream = rou
   const empty = isEmptyLedger(hasData, loaded.length, scoped, signalRows.length)
 
   const repoList = reposOfQuery(reposQ)
-  const { registered, ghBySlug, ghRepos } = useMemo(() => {
+  const { registered, linksBySlug, ghRepos } = useMemo(() => {
     const regs = Array.isArray(repoList) ? repoList : []
-    const bySlug = Object.fromEntries(regs.filter((r): r is Repo & { repo: string } => !!(r?.slug && r?.repo)).map(r => [r.slug, r.repo]))
-    const repos = [...new Set([...regs.map(r => r?.repo).filter(isTruthyText), ...all.map(d => trailGithubRepo(d.repo_slug, bySlug)).filter(isTruthyText)])]
-    return { registered: regs, ghBySlug: bySlug, ghRepos: repos }
+    const literal = all.map(d => d.repo_slug).filter((s): s is string => typeof s === 'string' && REPO_PATH.test(s))
+    const repos = [...new Set([...regs.map(r => r?.repo).filter(isTruthyText), ...literal])]
+    return { registered: regs, linksBySlug: forgeLinksBySlug(regs), ghRepos: repos }
   }, [repoList, all])
   const { summary, total } = trailSummaryTotal(data, all.length)
 
@@ -472,7 +473,7 @@ export function TrailSection({ ctx, reposQ, openAuditTick, routeWorkstream = rou
   const rowProps = (d: TrailDecision): DecisionRowProps => ({
     ctx,
     d,
-    gh: trailGithubRepo(d.repo_slug, ghBySlug),
+    links: trailForgeLinks(d.repo_slug, linksBySlug),
     importance: trailImportance(d, audit.ids),
     findings: audit.byId.get(d.id) || [],
     open: !!s.open[d.id],

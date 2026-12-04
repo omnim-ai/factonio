@@ -77,7 +77,7 @@ describe('merged PR #192: a Build child of its verify cards stays out of the mer
     card('t_87e621d3', 'build', { workstream: T, status: 'running', pr: null, local_target: null, parents: ['t_22df9d0f', 't_4a95dc08'], at: 60, ...child }),
   ]
   const merged = { merged_prs: [{ repo: 'omnim-ai/factonio', number: 192 }] }
-  const mergeRow = { id: 'd_merge', decision: 'merge_pr', result: 'merged', repo_slug: 'omnim-ai/factonio', evidence: { repo: 'omnim-ai/factonio', pr_number: 192 } } as unknown as TrailDecision
+  const mergeRow = { id: 'd_merge', decision: 'land_change', result: 'merged', repo_slug: 'omnim-ai/factonio', evidence: { repo: 'omnim-ai/factonio', change_id: 192 } } as unknown as TrailDecision
   const evidence: ReadonlyArray<readonly [Record<string, unknown>, TrailDecision[]]> = [
     [{ max_retries: 5, mechanical_verifications: [gate], ...merged }, []],
     [{ max_retries: 5, mechanical_verifications: [gate] }, [mergeRow]],

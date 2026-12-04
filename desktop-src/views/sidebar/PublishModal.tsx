@@ -10,8 +10,8 @@ import { Icon } from '../../components/Icons'
 import { safeHttpsUrl } from '../../pure/barrier'
 import { shortSha } from '../../pure/formatters'
 import { splitVerificationBadges } from '../../pure/labels'
-import { PUBLISH_ERROR_TITLES, errorDetailObject, publishDefaults, publishDrift, publishErrorText, publishRequestBody } from '../../pure/publish'
-import type { PublishPrResponse } from '../../types/domain'
+import { PUBLISH_ERROR_TITLES, errorDetailObject, publishDefaults, publishedChangeId, publishDrift, publishErrorText, publishRequestBody } from '../../pure/publish'
+import type { PublishChangeResponse } from '../../types/domain'
 
 type PublishCard = NonNullable<Parameters<typeof publishDefaults>[0]> & NonNullable<Parameters<typeof publishRequestBody>[2]>
 type PublishTarget = NonNullable<Parameters<typeof publishDefaults>[1]> & NonNullable<Parameters<typeof publishRequestBody>[0]>
@@ -64,31 +64,32 @@ function publishFacts(target: PublishTarget, verification: PublishVerification, 
   ]
 }
 
-const publishedPrUrl = (done: PublishPrResponse): string | null => safeHttpsUrl(done.url)
+// The opened Change: its forge-provided url (never synthesized) and barrier-safe id.
+const changeIdText = (done: PublishChangeResponse) => publishedChangeId(done.change_id) ?? '?'
 
-function publishedModal(v: PublishFormView, done: PublishPrResponse, onClose: () => void) {
+function publishedModal(v: PublishFormView, done: PublishChangeResponse, onClose: () => void) {
   const { ctx, target, form, sha, titleRef } = v
-  const url = publishedPrUrl(done)
-  return <ConfirmModal id="fc-publish" title="PR published" sub="Readback confirmed on GitHub." onClose={onClose} initialFocusRef={titleRef} lastRef={titleRef} foot={(close: () => void) => [<span key="s" className="fc-spacer" />, <button key="d" type="button" className="fc-btn fc-btn--primary" ref={titleRef} data-action="close-modal" onClick={close}>
+  const url = safeHttpsUrl(done.url)
+  return <ConfirmModal id="fc-publish" title="Change published" sub="Readback confirmed on the forge." onClose={onClose} initialFocusRef={titleRef} lastRef={titleRef} foot={(close: () => void) => [<span key="s" className="fc-spacer" />, <button key="d" type="button" className="fc-btn fc-btn--primary" ref={titleRef} data-action="close-modal" onClick={close}>
       {'Done'}
     </button>]}>
-    <Banner key="ok" tone="ok" icon="check" title={`${target.repo} #${done.pr_number ?? '?'} is open${form.draft ? ' as a draft' : ''}.`}>
+    <Banner key="ok" tone="ok" icon="check" title={`${target.repo} #${changeIdText(done)} is open${form.draft ? ' as a draft' : ''}.`}>
       {form.title}
     </Banner>
     <dl key="facts" className="fc-m-facts">
-      <dt>{'Pull request'}</dt>
+      <dt>{'Change'}</dt>
       <dd>
         {url
-              ? <a className="fc-chip" data-tone="ok" href={url} target="_blank" rel="noopener noreferrer" data-action="open-pr" onClick={(e: MouseEvent<HTMLAnchorElement>) => { e?.preventDefault?.(); openExternalUrl(ctx, url) }}>
+              ? <a className="fc-chip" data-tone="ok" href={url} target="_blank" rel="noopener noreferrer" data-action="open-change" onClick={(e: MouseEvent<HTMLAnchorElement>) => { e?.preventDefault?.(); openExternalUrl(ctx, url) }}>
                 {url.replace(/^https:\/\//, '')}
                 <Icon key="e" name="ext" size={10} />
               </a>
-              : `#${done.pr_number ?? '?'}`}
+              : `#${changeIdText(done)}`}
       </dd>
       <dt>{'Head'}</dt>
       <dd><code>{sha}</code>{' (unchanged)'}</dd>
       <dt>{'Decision Trail'}</dt>
-      <dd><code>{'publish_pr'}</code>{' · actor human'}</dd>
+      <dd><code>{'publish_change'}</code>{' · actor human'}</dd>
     </dl>
   </ConfirmModal>
 }
@@ -97,7 +98,7 @@ function publishFormFoot(v: PublishFormView, close: () => void) {
   const { busy, err } = v
   return [
     <span key="n" className="fc-m-note" aria-live="polite">
-      {busy ? 'Publishing… pushing branch and reading the PR back' : ''}
+      {busy ? 'Publishing… pushing branch and reading the change back' : ''}
     </span>,
     <span key="s" className="fc-spacer" />,
     <button key="c" type="button" className="fc-btn" data-action="cancel-modal" disabled={busy} onClick={close}>
@@ -105,7 +106,7 @@ function publishFormFoot(v: PublishFormView, close: () => void) {
     </button>,
     <button key="go" type="button" className="fc-btn fc-btn--primary" ref={v.goRef} data-action="publish-go" disabled={busy} onClick={v.submit}>
       {busy ? <span key="sp" className="fc-spin" aria-hidden="true" /> : <Icon key="i" name="up" size={12} />}
-      {err ? 'Retry publish' : busy ? 'Publishing…' : v.form.draft ? 'Publish Draft PR' : 'Publish to GitHub'}
+      {err ? 'Retry publish' : busy ? 'Publishing…' : v.form.draft ? 'Publish draft change' : 'Publish change'}
     </button>
   ]
 }
@@ -143,7 +144,7 @@ function publishErrorBanner(err: ActionError, drift: PublishDrift, sha: string) 
 
 function publishTitleField(v: PublishFormView) {
   return <div key="title" className="fc-field" data-field="title">
-    <label htmlFor="fc-pp-title">{'PR title'}</label>
+    <label htmlFor="fc-pp-title">{'Title'}</label>
     <input id="fc-pp-title" ref={v.titleRef} className="fc-input" type="text" value={v.form.title} disabled={v.busy} aria-invalid={v.titleErr ? 'true' : undefined} aria-describedby={v.titleErr ? 'fc-pp-title-e' : undefined} onChange={(ev: ChangeEvent<HTMLInputElement>) => v.set('title', ev?.target?.value ?? '')} />
     {v.titleErr ? <span className="fc-field-err" id="fc-pp-title-e">{'A title is required.'}</span> : null}
   </div>
@@ -151,7 +152,7 @@ function publishTitleField(v: PublishFormView) {
 
 function publishBodyField(v: PublishFormView) {
   return <div key="body" className="fc-field" data-field="body">
-    <label htmlFor="fc-pp-body">{'PR body'}<span key="o" className="fc-field-hint">{' (optional)'}</span></label>
+    <label htmlFor="fc-pp-body">{'Description'}<span key="o" className="fc-field-hint">{' (optional)'}</span></label>
     <textarea id="fc-pp-body" className="fc-input" rows={6} value={v.form.body} disabled={v.busy} onChange={(ev: ChangeEvent<HTMLTextAreaElement>) => v.set('body', ev?.target?.value ?? '')} />
   </div>
 }
@@ -159,7 +160,7 @@ function publishBodyField(v: PublishFormView) {
 function publishDraftField(v: PublishFormView) {
   return <label key="draft" className="fc-chk">
     <input type="checkbox" data-field="draft" checked={!!v.form.draft} disabled={v.busy} onChange={(ev: ChangeEvent<HTMLInputElement>) => v.set('draft', !!ev?.target?.checked)} />
-    {'Open as draft PR'}
+    {'Open as draft'}
   </label>
 }
 
@@ -167,7 +168,7 @@ export function PublishModal({ ctx, card, target, verification, onClose }: { ctx
   const queryClient = useQueryClient()
   const [form, setForm] = useState(() => publishDefaults(card, target, verification))
   const [tried, setTried] = useState(false)
-  const [state, run] = useAction<PublishPrResponse | null>()
+  const [state, run] = useAction<PublishChangeResponse | null>()
   const [errInfo, setErrInfo] = useState<ReturnType<typeof errorDetailObject>>(null)
   const [copied, setCopied] = useState(false)
   const titleRef = useRef<TitleFocusEl>(null)
@@ -185,15 +186,15 @@ export function PublishModal({ ctx, card, target, verification, onClose }: { ctx
     setErrInfo(null)
     const res = await run(async () => {
       try {
-        return await ctx.rest<PublishPrResponse | null>('/publish-pr', { method: 'POST', body: publishRequestBody(target, form, card) })
+        return await ctx.rest<PublishChangeResponse | null>('/publish-change', { method: 'POST', body: publishRequestBody(target, form, card) })
       } catch (error) {
         setErrInfo(errorDetailObject(error))
         throw error
       }
     })
     if (res.ok) {
-      const n = res.result?.pr_number
-      host.notify?.({ kind: 'info', message: n ? `Published PR #${n}` : 'Published the PR' })
+      const n = publishedChangeId(res.result?.change_id)
+      host.notify?.({ kind: 'info', message: n ? `Published change #${n}` : 'Published the change' })
       invalidateKeys(queryClient, [['factonio', 'cards'], ['factonio', 'trail']])
     }
   }
@@ -202,7 +203,7 @@ export function PublishModal({ ctx, card, target, verification, onClose }: { ctx
   const facts = publishFacts(target, verification, sha, copyShaButton(ctx, target, copied, setCopied))
   const v: PublishFormView = { ctx, target, form, sha, busy, err, titleErr, titleRef, goRef, set, submit }
   if (done) return publishedModal(v, done, onClose)
-  return <ConfirmModal id="fc-publish" title="Publish PR to GitHub" sub={['Pushes the verified branch to ', <code key="o">{'origin'}</code>, ' and opens a pull request.']} busy={busy} onClose={onClose} initialFocusRef={titleRef} lastRef={goRef} foot={(close: () => void) => publishFormFoot(v, close)}>
+  return <ConfirmModal id="fc-publish" title="Publish change" sub={['Pushes the verified branch to ', <code key="o">{'origin'}</code>, ' and opens a pull / merge request on its forge.']} busy={busy} onClose={onClose} initialFocusRef={titleRef} lastRef={goRef} foot={(close: () => void) => publishFormFoot(v, close)}>
     <form className="fc-m-form" noValidate={true} onSubmit={submit}>
       {err ? publishErrorBanner(err, drift, sha) : null}
       <dl key="facts" className="fc-m-facts">

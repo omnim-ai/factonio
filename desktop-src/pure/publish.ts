@@ -1,5 +1,5 @@
 import type { Card, LocalTarget, LocalVerification, PublishEligibility, PublishForm, PublishPanel, PublishRequestBody, PublishTarget, SaveError } from '../types/domain'
-import { FULL_SHA_RE, GH_SLUG, HEX_SHA, barrierStr, fieldOf, isPlainRecord, recordOr, stripTag } from './barrier'
+import { FULL_SHA_RE, HEX_SHA, REPO_PATH, barrierStr, fieldOf, isPlainRecord, recordOr, stripTag } from './barrier'
 import { WORKSTREAM_SLUG_RE } from './constants'
 import { low, normalizeWirePhase, plural, shortSha, verdictTone } from './formatters'
 
@@ -57,7 +57,7 @@ function publishTargetOf(t: Record<string, unknown>): PublishTarget | null {
   const repo = barrierStr(t.repo)
   if (!branch || !FULL_SHA_RE.test(sha)) return null
   return {
-    repo: repo && GH_SLUG.test(repo) ? repo : null,
+    repo: repo && REPO_PATH.test(repo) ? repo : null,
     branch,
     base_branch: barrierStr(t.base_branch),
     head_sha: sha,
@@ -66,8 +66,8 @@ function publishTargetOf(t: Record<string, unknown>): PublishTarget | null {
   }
 }
 
-// Publish PR is offered only for a non-verify card with an unpublished local target, a known
-// owner/repo, a full head SHA and passing local verification at exactly that SHA.
+// Publish is offered only for a non-verify card with an unpublished local target, a known
+// repository path, a full head SHA and passing local verification at exactly that SHA.
 export function publishEligibility(card: Card | null | undefined, wsCards: WsCards, panels: Panels): PublishEligibility {
   if (!card || !isPlainRecord(card.local_target)) return { eligible: false, reason: 'no-local-target' }
   if (card.pr) return { eligible: false, reason: 'has-pr' }
@@ -100,7 +100,7 @@ function addPublishScope(body: PublishRequestBody, card: Card | null | undefined
   if (typeof card?.id === 'string' && card.id) body.card_id = card.id
 }
 
-// POST /publish-pr body: the exact verified target plus the confirmed, edited title / body.
+// POST /publish-change body: the exact verified target plus the confirmed, edited title / body.
 export function publishRequestBody(target: PublishTarget, form: PublishForm | null | undefined, card: Card | null | undefined): PublishRequestBody {
   const body: PublishRequestBody = {
     repo: target.repo,
@@ -115,11 +115,17 @@ export function publishRequestBody(target: PublishTarget, form: PublishForm | nu
   return body
 }
 
-export const PUBLISH_ERROR_TITLES: Readonly<Record<string, string>> = { 404: 'Repository not registered', 409: 'Publish refused', 422: 'Request rejected', 502: 'GitHub push failed' }
+/** A published `change_id` for display: a finite positive number or a barrier-safe string, else null. */
+export function publishedChangeId(v: unknown): string | null {
+  if (typeof v === 'number') return Number.isFinite(v) && v > 0 ? String(v) : null
+  return barrierStr(v)
+}
+
+export const PUBLISH_ERROR_TITLES: Readonly<Record<string, string>> = { 404: 'Repository not registered', 409: 'Publish refused', 422: 'Request rejected', 502: 'Push failed' }
 
 export function publishErrorText(err: SaveError | null | undefined, sha: string) {
   if (err?.status === 409) return `Nothing was pushed: ${sha} is no longer the verified head, or its verification changed. Re-verify before publishing.`
-  if (err?.status === 502) return 'GitHub push or PR readback failed. Retry is safe; no duplicate PR is created.'
+  if (err?.status === 502) return 'Push or change readback failed. Retry is safe; no duplicate change is created.'
   return err?.status ? err.detail : 'Network error. Nothing was pushed.'
 }
 

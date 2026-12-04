@@ -20,7 +20,7 @@ const TRAIL: Rec[] = [
   dec({ id: 'd_7e30f91b5c04', ts: '2026-11-25T16:25:00.000000Z', phase: 'escape', card_id: 't_1658b10a', actor: 'orchestrator', decision: 'escape_gap_opened', why: 'A liveness bug from #9 reached main despite a passing verify.', evidence: { escaped_from: 'omnim-ai/factonio#9', card_id: 't_1658b10a' }, result: 'recorded' }),
   dec({ id: 'd_c4f08e2a91b7', ts: '2026-11-25T16:12:00.000000Z', phase: 'verify', card_id: 't_bcf5502a', actor: 'orchestrator', decision: 'verify_carryover', why: 'Reused the prior verify-diff pass after git patch-id matched the unchanged hunks.', evidence: { pr_number: 12, head_sha: '5d178304', patch_id: '91e4f0a2c7b1', tests_passed: 114, tests_failed: 0 }, result: 'pass', supersedes_id: 'd_9a1e4c0b2f31' }),
   dec({ id: 'd_2d67a4e8f012', ts: '2026-11-25T15:58:00.000000Z', phase: 'watchdog', card_id: 't_caf57a3b', actor: 'watchdog', decision: 'stall_detected', why: 'Worker 48219 is alive but has made no side effect for 27 minutes.', evidence: { card_id: 't_caf57a3b', worker_pid: 48219, side_effect_age_s: 1620 }, result: 'stalled' }),
-  dec({ id: 'd_9a1e4c0b2f31', ts: '2026-11-25T15:41:00.000000Z', phase: 'verify', card_id: 't_bcf5502a', actor: 'orchestrator', decision: 'pr_gate_wait', why: 'Held the PR gate: e2e-linux failed once on a known-flaky timeout.', evidence: { pr_number: 12, head_sha: '5d178304', failing_check: 'e2e-linux', nested: { a: 1 } }, result: 'inconclusive', superseded_by: ['d_c4f08e2a91b7'], is_superseded: true }),
+  dec({ id: 'd_9a1e4c0b2f31', ts: '2026-11-25T15:41:00.000000Z', phase: 'verify', card_id: 't_bcf5502a', actor: 'orchestrator', decision: 'change_gate_wait', why: 'Held the PR gate: e2e-linux failed once on a known-flaky timeout.', evidence: { pr_number: 12, head_sha: '5d178304', failing_check: 'e2e-linux', nested: { a: 1 } }, result: 'inconclusive', superseded_by: ['d_c4f08e2a91b7'], is_superseded: true }),
   dec({ id: 'd_11aa82b90c3e', ts: '2026-11-25T15:02:00.000000Z', workstream: ACME_T, repo_slug: 'acme-api', phase: 'implement', card_id: 't_77d0e3a1', actor: 'worker', decision: 'spawn_implement', why: 'Spawned the implement worker for issue #42.', evidence: { card_id: 't_77d0e3a1', pr_number: 7 }, result: 'spawned' }),
   dec({ id: 'd_6f19b3d28e45', ts: '2026-11-25T14:38:00.000000Z', phase: 'design', card_id: 't_8bee4979', actor: 'human', decision: 'design_approved', why: 'Approved the Decision Trail UI.', evidence: { card_id: 't_8bee4979', design_provider: 'claude-design' }, result: 'approved' }),
   dec({ id: 'd_4b81e2c0a119', ts: '2026-11-25T14:05:00.123456Z', phase: 'define', card_id: 't_5a2c91e0', actor: 'worker', decision: 'attack_the_premise_pivot', why: 'Pivoted to a dedicated append-only trail.db.', evidence: { card_id: 't_5a2c91e0', rejected: 'kanban.db table' }, result: 'pivot' }),
@@ -29,7 +29,7 @@ const TRAIL_SUMMARY = { total: 8, active: 7, superseded: 1, by_phase: {}, by_act
 const TRAIL_DATA = { decisions: TRAIL, summary: TRAIL_SUMMARY, filters: { workstream: null, repo: null, phase: null, card_id: null, limit: 200 } }
 const REPO_DEFAULTS = { merge_policy: 'auto', publish_policy: 'ask', max_retries: 3, design_provider: 'hermes', design_approval: 'ask' }
 const repo = (slug: string, full: string, o: Rec): Rec => ({
-  slug, repo: full, url: `https://github.com/${full}`, path: `/home/tozes/dev/${slug}`, max_retries: 3, design_provider: null, design_approval: null,
+  slug, repo: full, forge: 'github', host: null, url: `https://github.com/${full}`, path: `/home/tozes/dev/${slug}`, max_retries: 3, design_provider: null, design_approval: null,
   effective_design_provider: 'hermes', effective_design_approval: 'ask', resolved_design_provider: 'hermes', has_required_checks: false, models: {}, ...o,
 })
 const TRAIL_REPOS = [
@@ -41,7 +41,7 @@ const AUDIT_FINDINGS = {
   ok: true, clean: false, inspected: 8, active_inspected: 7, counts: { gate_loosening: 1, missing_evidence: 1, weak_evidence: 1 }, filters: {},
   findings: [
     { kind: 'gate_loosening', decision_id: 'd_f012c8a47b99', severity: 'high', message: 'A required hook was removed without a human countersign.' },
-    { kind: 'missing_evidence', decision_id: 'd_9a1e4c0b2f31', message: 'pr_gate_wait carries no head_sha proof.' },
+    { kind: 'missing_evidence', decision_id: 'd_9a1e4c0b2f31', message: 'change_gate_wait carries no head_sha proof.' },
     { kind: 'weak_evidence', decision_id: 'd_6f19b3d28e45', message: 'See holdout/scenario-3.md for the proof.' },
     { kind: 'unknown_kind', decision_id: 'd_4b81e2c0a119', message: 'dropped' },
   ],
@@ -788,16 +788,16 @@ describe('Decision Trail attention banner and Show decision', () => {
 })
 
 describe('Decision Trail routine folding', () => {
-  const tickRow = (i: number, o: Rec = {}) => dec({ id: `d_rt${String(i).padStart(2, '0')}`, ts: `2026-11-25T17:${String(58 - i * 6).padStart(2, '0')}:00.000000Z`, phase: 'gate', actor: 'orchestrator', decision: 'pr_gate', why: 'Gate tick.', result: 'pass', evidence: { pr_number: 12 }, ...o })
+  const tickRow = (i: number, o: Rec = {}) => dec({ id: `d_rt${String(i).padStart(2, '0')}`, ts: `2026-11-25T17:${String(58 - i * 6).padStart(2, '0')}:00.000000Z`, phase: 'gate', actor: 'orchestrator', decision: 'change_gate', why: 'Gate tick.', result: 'pass', evidence: { pr_number: 12 }, ...o })
   const ROUTINE = [
-    dec({ id: 'd_rk01', ts: '2026-11-25T17:59:00.000000Z', phase: 'merge', actor: 'orchestrator', decision: 'merge_pr', why: 'Merged.', result: 'merged', evidence: { pr_number: 12 } }),
+    dec({ id: 'd_rk01', ts: '2026-11-25T17:59:00.000000Z', phase: 'merge', actor: 'orchestrator', decision: 'land_change', why: 'Merged.', result: 'merged', evidence: { change_id: 12 } }),
     tickRow(1), tickRow(2, { result: 'blocked' }), tickRow(3), tickRow(4),
     dec({ id: 'd_rk02', ts: '2026-11-25T17:30:00.000000Z', phase: 'gate', actor: 'human', decision: 'override_gate', why: 'Accepted the flake.', result: 'approved' }),
     tickRow(7, { decision: 'bootstrap_verify', phase: 'verify' }),
     tickRow(8, { result: 'proof_failed' }),
   ]
 
-  test('Key hides routine ticks; All folds consecutive pr_gate runs; a fold expands into routine rows', () => {
+  test('Key hides routine ticks; All folds consecutive change_gate runs; a fold expands into routine rows', () => {
     setTrail(routeTrail({ decisions: ROUTINE, summary: { total: ROUTINE.length, active: ROUTINE.length, superseded: 0, by_workstream: { [W2]: ROUTINE.length } } }, AUDIT_CLEAN))
     const m = mountDash()
     let tree = m.render()
@@ -818,7 +818,7 @@ describe('Decision Trail routine folding', () => {
     expect(fold.rows).toEqual(['d_rt01', 'd_rt02', 'd_rt03', 'd_rt04'])
     const folded = fold.rows.map(id => row(tree, String(id)))
     expect(folded.every(r => r.inFold)).toBe(true)
-    // pr_gate rows use Merge Gate terminology; routine rows carry no scan pills.
+    // change_gate rows use Merge Gate terminology; routine rows carry no scan pills.
     expect([...new Set(folded.map(r => r.title))]).toEqual(['Merge Gate check'])
     expect(folded.every(r => r.pills.length === 0)).toBe(true)
   })

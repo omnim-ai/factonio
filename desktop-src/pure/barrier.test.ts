@@ -1,9 +1,9 @@
 import { describe, expect, test } from 'bun:test'
 import fc from 'fast-check'
-import type { Card, PrRef } from '../types/domain'
+import type { Card } from '../types/domain'
 import {
-  ANSI_RE, FULL_SHA_RE, GH_PR_URL, GH_SLUG, HEX_SHA, WITHHELD, arrayOr, barrierStr, cardText, domSafe, domToken, fieldOf,
-  formatReplyPrompt, isPlainRecord, mentionsHoldout, needsInput, recordOr, safeBasename, safeEvidence, safeHttpsUrl, safePrUrl,
+  ANSI_RE, FULL_SHA_RE, HEX_SHA, REPO_PATH, WITHHELD, arrayOr, barrierStr, cardText, domSafe, domToken, fieldOf,
+  formatReplyPrompt, isPlainRecord, mentionsHoldout, needsInput, recordOr, safeBasename, safeEvidence, safeHttpsUrl,
   stripHoldout, stripTag, withCanonicalKey,
 } from './barrier'
 
@@ -14,10 +14,10 @@ const nest = (n: number, leaf: unknown): unknown => (n <= 0 ? leaf : [nest(n - 1
 const nestObj = (n: number, leaf: unknown): unknown => (n <= 0 ? leaf : { k: nestObj(n - 1, leaf) })
 const safeWord = fc.stringMatching(/^[a-gi-z ]{0,8}$/)
 
-describe('GH_SLUG', () => {
-  test('owner/repo only', () => {
-    for (const s of ['a/b', 'A_.-9/x.Y_-', 'o/r']) expect(GH_SLUG.test(s)).toBe(true)
-    for (const s of ['', 'a', 'a/', '/b', 'a/b/c', ' a/b', 'a/b ', 'a b/c', 'a/b\n', 'a\\b', 'é/b']) expect(GH_SLUG.test(s)).toBe(false)
+describe('REPO_PATH', () => {
+  test('owner/repo or a nested group path', () => {
+    for (const s of ['a/b', 'A_.-9/x.Y_-', 'o/r', 'g/sub/deep/r']) expect(REPO_PATH.test(s)).toBe(true)
+    for (const s of ['', 'a', 'a/', '/b', 'a//b', 'a/b/', ' a/b', 'a/b ', 'a b/c', 'a/b\n', 'a\\b', 'é/b']) expect(REPO_PATH.test(s)).toBe(false)
   })
 })
 
@@ -285,25 +285,6 @@ describe('safeHttpsUrl', () => {
     expect(new URL('https://%68oldout.example/a').href).toBe('https://holdout.example/a')
     for (const raw of ['https://%68oldout.example/a', 'https://HOLD%4fUT.example/']) expect([raw, safeHttpsUrl(raw)]).toEqual([raw, null])
     expect(safeHttpsUrl('https://%68ello.example/a')).toBe('https://hello.example/a')
-  })
-})
-
-describe('safePrUrl', () => {
-  test('https only', () => {
-    expect(safePrUrl({ url: 'https://x/y' })).toBe('https://x/y')
-    expect(safePrUrl({ url: 'HTTPS://x' })).toBe('https://x/')
-    expect(safePrUrl({ url: 'https://u:p@x/y' })).toBeNull()
-    expect(safePrUrl({ url: 'https://x/holdout' })).toBeNull()
-    for (const pr of [null, undefined, {}, { url: null }, { url: 5 }, { url: 'http://x' }, { url: ' https://x' }, { url: 'javascript:https://' }, { url: 'https:/x' }, { url: ['https://x'] }]) expect(safePrUrl(pr as PrRef | null | undefined)).toBeNull()
-  })
-})
-
-describe('GH_PR_URL', () => {
-  test('captures owner/repo', () => {
-    expect(GH_PR_URL.exec('https://github.com/o/r/pull/12')?.[1]).toBe('o/r')
-    expect(GH_PR_URL.exec('https://github.com/owner/repo.js/pull/1234#x')?.slice(0, 2)).toEqual(['https://github.com/owner/repo.js/pull/1234', 'owner/repo.js'])
-    expect(GH_PR_URL.exec('HTTPS://GITHUB.COM/O/R/PULL/1/files')?.[1]).toBe('O/R')
-    for (const s of ['https://github.com/o/r/pull/', 'https://githubXcom/o/r/pull/1', 'https://github.com/o/pull/1', 'x https://github.com/o/r/pull/1', 'http://github.com/o/r/pull/1', 'https://github.com/o/r/issues/1']) expect(GH_PR_URL.test(s)).toBe(false)
   })
 })
 

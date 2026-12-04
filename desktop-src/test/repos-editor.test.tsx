@@ -15,9 +15,9 @@ type Rec = Record<string, unknown>
 // --- fixtures ------------------------------------------------------------------------------------
 
 const REPO_DEFAULTS: Rec = { merge_policy: 'auto', publish_policy: 'ask', max_retries: 3, design_provider: 'hermes', design_approval: 'ask' }
-const R0: Rec = { slug: 'tozes-factonio', repo: 'tozes/factonio', url: 'https://github.com/tozes/factonio', path: '/home/tozes/dev/factonio', default_branch: 'main', merge_policy: 'auto', publish_policy: 'auto', max_retries: 3, design_provider: null, design_approval: null, effective_design_provider: 'hermes', effective_design_approval: 'ask', resolved_design_provider: 'hermes', has_required_checks: false, models: {}, generated_rebuild_command: null }
-const R1: Rec = { slug: 'acme-web-dashboard', repo: 'acme/web-dashboard', url: 'https://github.com/acme/web-dashboard', path: '/home/tozes/workspace/projects/acme-web-dashboard', default_branch: 'develop', merge_policy: 'ask', publish_policy: 'ask', max_retries: 5, design_provider: 'hermes', design_approval: 'auto', effective_design_provider: 'hermes', effective_design_approval: 'auto', resolved_design_provider: 'hermes', has_required_checks: true, models: {}, generated_rebuild_command: ['bun', 'run', 'build:desktop'] }
-const R2: Rec = { slug: 'acme-cli-tools', repo: 'acme/cli-tools', url: 'https://github.com/acme/cli-tools', path: '/home/tozes/workspace/acme-cli-tools', default_branch: 'release/v2', merge_policy: 'auto', publish_policy: 'auto', max_retries: 2, design_provider: 'off', design_approval: null, effective_design_provider: 'off', effective_design_approval: 'ask', resolved_design_provider: 'off', has_required_checks: false, models: {} }
+const R0: Rec = { slug: 'tozes-factonio', repo: 'tozes/factonio', forge: 'github', host: null, url: 'https://github.com/tozes/factonio', path: '/home/tozes/dev/factonio', default_branch: 'main', merge_policy: 'auto', publish_policy: 'auto', max_retries: 3, design_provider: null, design_approval: null, effective_design_provider: 'hermes', effective_design_approval: 'ask', resolved_design_provider: 'hermes', has_required_checks: false, models: {}, generated_rebuild_command: null }
+const R1: Rec = { slug: 'acme-web-dashboard', repo: 'acme/web-dashboard', forge: 'github', host: null, url: 'https://github.com/acme/web-dashboard', path: '/home/tozes/workspace/projects/acme-web-dashboard', default_branch: 'develop', merge_policy: 'ask', publish_policy: 'ask', max_retries: 5, design_provider: 'hermes', design_approval: 'auto', effective_design_provider: 'hermes', effective_design_approval: 'auto', resolved_design_provider: 'hermes', has_required_checks: true, models: {}, generated_rebuild_command: ['bun', 'run', 'build:desktop'] }
+const R2: Rec = { slug: 'acme-cli-tools', repo: 'acme/cli-tools', forge: 'github', host: null, url: 'https://github.com/acme/cli-tools', path: '/home/tozes/workspace/acme-cli-tools', default_branch: 'release/v2', merge_policy: 'auto', publish_policy: 'auto', max_retries: 2, design_provider: 'off', design_approval: null, effective_design_provider: 'off', effective_design_approval: 'ask', resolved_design_provider: 'off', has_required_checks: false, models: {} }
 const REPOS = [R0, R1, R2]
 const DATA: Rec = { repos: REPOS, defaults: REPO_DEFAULTS }
 const withR0 = (patch: Rec): Rec => ({ repos: [{ ...R0, ...patch }, R1, R2], defaults: REPO_DEFAULTS })
@@ -1147,12 +1147,12 @@ const W2 = 'omnim-ai-factonio-wave-2-watchdog-liveness'
 const dec = (o: Rec): Rec => ({ workstream: W2, repo_slug: 'omnim-ai-factonio', supersedes_id: null, superseded_by: [], is_superseded: false, evidence: {}, ...o })
 const AUDIT_CLEAN = { ok: true, clean: true, inspected: 8, active_inspected: 7, counts: {}, findings: [], filters: {} }
 const PUB = [
-  dec({ id: 'dec_9a8c4f10b2', ts: '2026-11-25T17:10:00.000000Z', phase: 'publish', card_id: 't_pub1', actor: 'human', decision: 'publish_pr', why: 'Published the verified branch.', evidence: { pr_number: 42, head_sha: '8f2c1a9e77', branch: 'feat/publish-policy', base_branch: 'main', draft: false }, result: 'published', supersedes_id: 'dec_7f2e1d84c1' }),
-  dec({ id: 'dec_7f2e1d84c1', ts: '2026-11-25T17:00:00.000000Z', phase: 'publish', card_id: 't_pub1', actor: 'orchestrator', decision: 'publish_pr', why: 'Refused: publish_policy is ask.', evidence: { head_sha: '3b9e014c2d', branch: 'feat/publish-policy', base_branch: 'main' }, result: 'refused', superseded_by: ['dec_9a8c4f10b2'], is_superseded: true }),
-  dec({ id: 'dec_draftlong01', ts: '2026-11-25T16:55:00.000000Z', phase: 'publish', card_id: 't_pub2', actor: 'orchestrator', decision: 'publish_pr', why: 'Draft PR.', evidence: { branch: 'b'.repeat(60), base_branch: 'develop', draft: true }, result: 'published' }),
+  dec({ id: 'dec_9a8c4f10b2', ts: '2026-11-25T17:10:00.000000Z', phase: 'publish', card_id: 't_pub1', actor: 'human', decision: 'publish_change', why: 'Published the verified branch.', evidence: { pr_number: 42, head_sha: '8f2c1a9e77', branch: 'feat/publish-policy', base_branch: 'main', draft: false }, result: 'published', supersedes_id: 'dec_7f2e1d84c1' }),
+  dec({ id: 'dec_7f2e1d84c1', ts: '2026-11-25T17:00:00.000000Z', phase: 'publish', card_id: 't_pub1', actor: 'orchestrator', decision: 'publish_change', why: 'Refused: publish_policy is ask.', evidence: { head_sha: '3b9e014c2d', branch: 'feat/publish-policy', base_branch: 'main' }, result: 'refused', superseded_by: ['dec_9a8c4f10b2'], is_superseded: true }),
+  dec({ id: 'dec_draftlong01', ts: '2026-11-25T16:55:00.000000Z', phase: 'publish', card_id: 't_pub2', actor: 'orchestrator', decision: 'publish_change', why: 'Draft PR.', evidence: { branch: 'b'.repeat(60), base_branch: 'develop', draft: true }, result: 'published' }),
   dec({ id: 'd_f012c8a47b99', ts: '2026-11-25T16:40:00.000000Z', phase: 'merge', card_id: 't_bcf5502a', actor: 'orchestrator', decision: 'pr_merged', why: 'Squash-merged PR #12 after GraphQL readback confirmed all four gate tiers green.', evidence: { pr_number: 12, head_sha: '5d178304', tests_passed: 114 }, result: 'merged' }),
 ]
-const TRAIL_REPOS = [{ ...R0, slug: 'omnim-ai-factonio', repo: 'omnim-ai/factonio' }, { ...R1, slug: 'acme-api', repo: 'acme/api' }]
+const TRAIL_REPOS = [{ ...R0, slug: 'omnim-ai-factonio', repo: 'omnim-ai/factonio', url: 'https://github.com/omnim-ai/factonio' }, { ...R1, slug: 'acme-api', repo: 'acme/api', url: 'https://github.com/acme/api' }]
 
 const trailSec = (tree: unknown): HostNode => get(tree, n => n.type === 'section' && n.props['aria-labelledby'] === 'fc-trail-h', 'trail section')
 
@@ -1193,7 +1193,7 @@ describe('Decision Trail publish rows', () => {
     // The refused attempt nests under its correction.
     expect(rows['dec_7f2e1d84c1']).toBeUndefined()
     const pub = must(rows['dec_9a8c4f10b2'])
-    expect([pub.phase, pub.result, pub.tone, pub.title, pub.human]).toEqual(['publish', 'published', 'ok', 'Publish PR', 'true'])
+    expect([pub.phase, pub.result, pub.tone, pub.title, pub.human]).toEqual(['publish', 'published', 'ok', 'Publish change', 'true'])
     // Fixed scan order: PR, branch → base, sha; base_branch folds into the branch pill.
     expect(pub.pills).toEqual([
       { ev: 'pr_number', text: 'PR #42', title: 'Open omnim-ai/factonio#42' },
@@ -1210,5 +1210,30 @@ describe('Decision Trail publish rows', () => {
     ui.render()
     expect(trailRows(ui.tree).map(r => r.phase)).toEqual(['publish', 'publish'])
     expect(phaseSelect(ui.tree).props['value']).toBe('publish')
+  })
+})
+
+describe('repository forge', () => {
+  const GL = { ...R1, slug: 'grp-sub-app', repo: 'grp/sub/app', forge: 'gitlab', host: 'gitlab.internal:8443', url: 'https://gitlab.internal:8443/grp/sub/app' }
+  const LOCAL = { ...R2, slug: 'local-tool', repo: 'local/tool', forge: 'local', host: null, url: null }
+  const BROKEN = { ...R0, slug: 'broken', repo: 'acme/broken', forge: null }
+  const forgeCell = (tree: unknown, slug: string) => {
+    const tr = must(find(tree, n => n.type === 'tr' && n.props['data-slug'] === slug), slug).node
+    const cell = must(find(tr, n => n.props['data-field'] === 'forge'), `${slug} forge`).node
+    expect(cell.props['title']).toBe(normText(cell))
+    return [cell.props['data-forge'], normText(cell)]
+  }
+
+  test('each row names its forge, a self-hosted host:port and nested GitLab path; an invalid forge is never guessed', () => {
+    const ui = new ReposUi({ repos: [R0, GL, LOCAL, BROKEN], defaults: REPO_DEFAULTS })
+    expect(['tozes-factonio', 'grp-sub-app', 'local-tool', 'broken'].map(s => forgeCell(ui.tree, s))).toEqual([
+      ['github', 'GitHub'], ['gitlab', 'GitLab · gitlab.internal:8443'], ['local', 'Local'], ['unknown', 'Unknown forge']
+    ])
+    expect(normText(must(find(ui.tree, n => n.type === 'tr' && n.props['data-slug'] === 'grp-sub-app')).node)).toContain('grp/sub/app')
+  })
+
+  test('the editor header repeats the forge', () => {
+    const ui = openOn('grp/sub/app', { repos: [R0, GL], defaults: REPO_DEFAULTS })
+    expect(normText(must(find(ui.tree, n => n.props['data-field'] === 'panel-forge'), 'panel forge').node)).toBe('GitLab · gitlab.internal:8443')
   })
 })

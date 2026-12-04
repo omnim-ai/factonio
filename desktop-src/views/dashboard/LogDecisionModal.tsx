@@ -221,7 +221,7 @@ export function LogDecisionModal({ ctx, target, workstream, repoOpts, workstream
           {field('card_id', 'Card ID', input({ mono: true, placeholder: 't_…', ref: refFor('card_id') }))}
           {field('repo', 'Repository', choice(repoOpts, form.repo, (o: string) => o, 'None'))}
           {field('workstream', 'Workstream', choice(workstreamOpts, form.workstream, (o: string) => o, 'None'))}
-          {field('evidence', 'Evidence JSON', textarea(3, { mono: true, placeholder: '{"pr_number": 44}', ref: refFor('evidence') }), { hint: 'A JSON object, up to 16 KB.', full: true })}
+          {field('evidence', 'Evidence JSON', textarea(3, { mono: true, placeholder: '{"change_id": 44}', ref: refFor('evidence') }), { hint: 'A JSON object, up to 16 KB.', full: true })}
         </div>
       </details>
       <p key="attr" className="fc-hd-attr" data-field="attribution">

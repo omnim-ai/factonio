@@ -1,8 +1,10 @@
 import type { AuditFindingView, Card, AuditSummary, DecisionDraft, DecisionDraftErrors, Evidence, EvidencePill, HumanDecisionBody, LooseDecisionDraft, SupersessionChainView, TrailDayGroup, TrailDecision, TrailFilters, TrailFold, TrailImportance, TrailListItem } from '../types/domain'
-import { GH_SLUG, barrierStr, canonicalField, canonicalWorkstreamRow, fieldOf, isPlainRecord, mentionsHoldout, safeEvidence, stripHoldout, withCanonicalKey } from './barrier'
+import { barrierStr, canonicalField, canonicalWorkstreamRow, fieldOf, isPlainRecord, mentionsHoldout, safeEvidence, stripHoldout, withCanonicalKey } from './barrier'
 import { isCheckStatus, isCiPreGate, isMechanicalOnlyMode, isMechanicalVerifyDecision, statusOf } from './checks'
 import { ATTENTION_IMPORTANCE_RESULTS, ATTENTION_RESULTS, AUDIT_KINDS, AUDIT_KIND_LABEL, AUDIT_SEVERITY, EVIDENCE_MAX_BYTES, HUMAN_DECISION_PHASES, ROUTINE_DECISIONS, ROUTINE_KEEP_RESULTS, WORKSTREAM_SLUG_RE, TRAIL_KNOWN_EVIDENCE, TRAIL_LIMIT, TRAIL_TONE } from './constants'
 import { dayKeyOfMs, fmtIdle, fmtTrailClock, low, normalizeWirePhase, phaseDisplayLabel, trailMs, utf8Bytes, wsName } from './formatters'
+import type { ForgeLinks } from './forge'
+import { changeLabel, changeUrl, issueUrl } from './forge'
 import { describeSaveError } from './repos'
 
 type Decision = TrailDecision | null | undefined
@@ -14,12 +16,13 @@ export const resultTone = (r: unknown) => TRAIL_TONE[String(r || '').toLowerCase
 
 // Decision History titles for the common codes (DESIGN.md); everything else is humanized.
 const DECISION_TITLES: Readonly<Record<string, string>> = {
-  pr_gate: 'PR gate check', bootstrap_verify: 'Bootstrap verify', merge_pr: 'PR merged', publish_pr: 'Publish PR',
+  change_gate: 'Change gate check', bootstrap_verify: 'Bootstrap verify', land_change: 'Change landed', publish_change: 'Publish change',
+  restack_change: 'Change restacked', close_change: 'Change closed',
   start_workstream: 'Start workstream', approve_design: 'Design approved', request_design_revision: 'Design revision requested',
   verify_code_verdict: 'Code check verdict', verify_behavior_verdict: 'Behavior check verdict', verify_diff_verdict: 'Code check verdict', verify_blackbox_verdict: 'Behavior check verdict', verify_panel_consensus: 'Panel consensus', escape_detected: 'Escape detected',
   harness_audit: 'Harness audit', spawn_verify: 'Spawn verification', spawn_build: 'Spawn build', spawn_implement: 'Spawn build',
   arena_synthesis: 'Arena synthesis', gate_policy_change: 'Gate policy change', override_gate: 'Human gate override',
-  close_pr: 'PR closed', archive_workstream: 'Workstream archived',
+  archive_workstream: 'Workstream archived',
   mechanical_verify: 'Automated checks', deterministic_verify: 'Automated checks'
 }
 
@@ -49,14 +52,10 @@ export function trailDecisions(data: unknown): TrailDecision[] {
   return list.map((d, i): [TrailDecision, number] => [d, i]).sort((a, b) => (trailMs(b[0].ts) ?? 0) - (trailMs(a[0].ts) ?? 0) || a[1] - b[1]).map(x => x[0])
 }
 
-// GitHub owner/repo for a decision's repo_slug: registered repo mapping first,
-// then a literal "owner/repo" slug. Anything else gets no PR link.
-export function trailGithubRepo(slug: unknown, ghBySlug: Readonly<Record<string, string>> | null | undefined): string | null {
-  const s = String(slug || '')
-  const mapped = ghBySlug?.[s]
-  if (mapped && GH_SLUG.test(mapped)) return mapped
-  return GH_SLUG.test(s) ? s : null
-}
+// The forge link base of a decision's repo_slug: its registered repository only (by slug or path). An
+// unregistered or local-forge repository gets no change / issue link (never a guessed forge host).
+export const trailForgeLinks = (slug: unknown, linksBySlug: ReadonlyMap<string, ForgeLinks> | null | undefined): ForgeLinks | null =>
+  linksBySlug?.get(low(slug)) ?? null
 
 const evidenceList = (v: unknown): unknown[] => (Array.isArray(v) ? v.filter((x: unknown) => x != null && x !== '') : [])
 
@@ -117,14 +116,13 @@ function arenaPills(d: Decision, ctx: PillCtx) {
   if (scalarEvidence(e, 'judge_vendor')) addPill(ctx, 'judge_vendor', { label: 'judge', text: shortEvidence(e.judge_vendor) })
 }
 
-function intakeIssuePill(ctx: PillCtx, gh: string | null | undefined) {
+function intakeIssuePill(ctx: PillCtx, links: ForgeLinks | null | undefined) {
   const { e } = ctx
   if (!evHas(e, 'issue_number')) return
   const n = Number(e.issue_number)
-  const repo = gh || (typeof e.repo === 'string' && GH_SLUG.test(e.repo) ? e.repo : null)
-  const href = repo && Number.isSafeInteger(n) && n > 0 ? `https://github.com/${repo}/issues/${n}` : null
+  const href = issueUrl(links, n)
   addPill(ctx, 'issue_number', href
-    ? { text: `#${n}`, href, title: `Open ${repo} issue #${n}` }
+    ? { text: `#${n}`, href, title: `Open ${links?.repo} issue #${n}` }
     : { label: 'issue', text: `#${shortEvidence(e.issue_number)}` })
 }
 
@@ -157,9 +155,9 @@ function intakeCountPill(ctx: PillCtx) {
   if (issues || evHas(e, 'issue_numbers')) addPill(ctx, 'issue_numbers', { label: 'issues', text: String(issues), title: `issues ${issues}` }, ['issue_numbers', 'counts'])
 }
 
-function intakePills(d: Decision, gh: string | null | undefined, ctx: PillCtx) {
+function intakePills(d: Decision, links: ForgeLinks | null | undefined, ctx: PillCtx) {
   if (!isIntakeDecision(d)) return
-  intakeIssuePill(ctx, gh)
+  intakeIssuePill(ctx, links)
   intakeVerdictPill(ctx)
   intakeFlagPills(ctx)
   intakeCountPill(ctx)
@@ -192,11 +190,11 @@ function skillEvalPills(d: Decision, ctx: PillCtx) {
 }
 
 // Workflow-event structured pills (start_workstream, arena, issue intake, skill eval). Marks handled keys in `used`.
-function workflowEventPills(d: Decision, e: Evidence, gh: string | null | undefined, used: Set<string>): EvidencePill[] {
+function workflowEventPills(d: Decision, e: Evidence, links: ForgeLinks | null | undefined, used: Set<string>): EvidencePill[] {
   const ctx: PillCtx = { e, used, out: [] }
   startWorkstreamPills(d, ctx)
   arenaPills(d, ctx)
-  intakePills(d, gh, ctx)
+  intakePills(d, links, ctx)
   skillEvalPills(d, ctx)
   return ctx.out
 }
@@ -204,10 +202,17 @@ function workflowEventPills(d: Decision, e: Evidence, gh: string | null | undefi
 // The decision's evidence object; anything else (missing, array, scalar) reads as empty.
 const decisionEvidence = (d: Decision): Evidence => (d?.evidence && typeof d.evidence === 'object' && !Array.isArray(d.evidence) ? d.evidence : {})
 
-function prNumberPill(e: Evidence, gh: string | null | undefined): EvidencePill {
-  const n = Number(e.pr_number)
-  const href = gh && Number.isSafeInteger(n) && n > 0 ? `https://github.com/${gh}/pull/${n}` : null
-  return { key: 'pr_number', text: `PR #${e.pr_number}`, href, title: href ? `Open ${gh}#${n}` : `pr_number ${e.pr_number}` }
+// A change id is a finite number or a non-blank string; anything else (objects, booleans) is never coerced.
+const changeIdOf = (v: unknown): number | string | null => ((typeof v === 'number' && Number.isFinite(v)) || (typeof v === 'string' && v.trim() !== '') ? v : null)
+
+// A numbered Change links on its repository's own forge; a local forge `change_id` is its branch (no link).
+function changePill(e: Evidence, links: ForgeLinks | null | undefined): EvidencePill | null {
+  const key = changeIdOf(e.change_id) != null ? 'change_id' : 'pr_number'
+  const v = changeIdOf(e[key])
+  if (v == null) return null
+  if (key === 'change_id' && typeof v === 'string' && !/^\d+$/.test(v)) return { key, label: 'branch', text: v.slice(0, 48), title: `${key} ${v}` }
+  const href = changeUrl(links, Number(v))
+  return { key, text: changeLabel(links, v), href, title: href ? `Open ${links?.repo}#${v}` : `${key} ${v}` }
 }
 
 function branchPill(e: Evidence): EvidencePill | null {
@@ -223,9 +228,10 @@ function branchPill(e: Evidence): EvidencePill | null {
   return hasBase ? { key: 'base_branch', label: 'base branch', text: String(e.base_branch).slice(0, 32), title: `base_branch ${e.base_branch}` } : null
 }
 
-// PR, head, branch -> base and draft pills.
-function deliveryPills(e: Evidence, gh: string | null | undefined, out: EvidencePill[]) {
-  if (evHas(e, 'pr_number')) out.push(prNumberPill(e, gh))
+// Change, head, branch -> base and draft pills.
+function deliveryPills(e: Evidence, links: ForgeLinks | null | undefined, out: EvidencePill[]) {
+  const change = changePill(e, links)
+  if (change) out.push(change)
   if (evHas(e, 'head_sha')) out.push({ key: 'head_sha', text: String(e.head_sha).slice(0, 7), title: `head_sha ${e.head_sha}` })
   const branch = branchPill(e)
   if (branch) out.push(branch)
@@ -255,11 +261,11 @@ function otherEvidencePills(e: Evidence, used: Set<string>, out: EvidencePill[])
 // Fast-path, short SHA. Only enums and the target reach a pill; the receipt's objects never fall through.
 const AC_TONE: Readonly<Record<string, string>> = { pass: 'ok', fail: 'bad', pending: 'warn', skipped: 'muted' }
 
-function acTargetPill(e: Evidence, gh: string | null | undefined): EvidencePill | null {
-  const n = Number(e.pr_number)
-  if (evHas(e, 'pr_number') && Number.isSafeInteger(n) && n > 0) {
-    const href = gh ? `https://github.com/${gh}/pull/${n}` : null
-    return { key: 'pr_number', text: `PR #${n}`, href, title: href ? `Open ${gh}#${n}` : `PR #${n}` }
+function acTargetPill(e: Evidence, links: ForgeLinks | null | undefined): EvidencePill | null {
+  const n = Number(changeIdOf(e.pr_number))
+  if (Number.isSafeInteger(n) && n > 0) {
+    const href = changeUrl(links, n)
+    return { key: 'pr_number', text: changeLabel(links, n), href, title: href ? `Open ${links?.repo}#${n}` : changeLabel(links, n) }
   }
   if (typeof e.branch !== 'string' || !e.branch) return null
   const base = typeof e.base_branch === 'string' && e.base_branch ? ` → ${e.base_branch}` : ''
@@ -276,9 +282,9 @@ const acCiPolicy = (e: Evidence) => {
   return statusOf(e.ci_gate) !== undefined && isCiPreGate(policy) ? ` · CI pre-gate ${policy}` : ''
 }
 
-function mechanicalVerifyPills(e: Evidence, gh: string | null | undefined): EvidencePill[] {
+function mechanicalVerifyPills(e: Evidence, links: ForgeLinks | null | undefined): EvidencePill[] {
   const out = [
-    acTargetPill(e, gh),
+    acTargetPill(e, links),
     acStatusPill('harness', 'Harness', 'Harness', e.mechanical_checks),
     acStatusPill('formal', 'Formal', 'Formal Check', e.formal_spec),
     acStatusPill('ci', 'CI', 'GitHub CI', e.ci_gate, acCiPolicy(e))
@@ -298,14 +304,14 @@ function startWorkstreamModeSelected(d: Decision, e: Evidence): Evidence {
 }
 
 // Ordered evidence pills: { key, text, label?, tone?, href?, title }.
-export function evidencePills(d: Decision, gh: string | null | undefined): EvidencePill[] {
-  if (isMechanicalVerifyDecision(d?.decision)) return mechanicalVerifyPills(safeEvidence(withCanonicalKey(decisionEvidence(d), 'mechanical_checks', 'local_layer_a')), gh)
+export function evidencePills(d: Decision, links: ForgeLinks | null | undefined): EvidencePill[] {
+  if (isMechanicalVerifyDecision(d?.decision)) return mechanicalVerifyPills(safeEvidence(withCanonicalKey(decisionEvidence(d), 'mechanical_checks', 'local_layer_a')), links)
   const e = safeEvidence(startWorkstreamModeSelected(d, decisionEvidence(d)))
   const out: EvidencePill[] = []
-  deliveryPills(e, gh, out)
+  deliveryPills(e, links, out)
   signalPills(e, out)
   const used = new Set<string>()
-  out.push(...workflowEventPills(d, e, gh, used))
+  out.push(...workflowEventPills(d, e, links, used))
   otherEvidencePills(e, used, out)
   return out
 }
@@ -314,7 +320,7 @@ export function trailWsLabel(workstream: string | null | undefined, ghRepos: Ite
   return wsName(workstream, ghRepos).slug
 }
 
-// Routine tick (the server `signal=key` exclusion): a non-human pr_gate / bootstrap_verify row that
+// Routine tick (the server `signal=key` exclusion): a non-human change_gate / bootstrap_verify row that
 // supersedes nothing, is not an escape/retro and did not fail hard.
 export function isRoutineDecision(d: Decision): boolean {
   return !!d && ROUTINE_DECISIONS.has(low(d.decision)) && low(d.actor) !== 'human' && !d.supersedes_id &&
@@ -542,17 +548,17 @@ export function trailPath({ workstream, limit = TRAIL_LIMIT, signal, q }: TrailQ
   return `/trail?${parts.join('&')}`
 }
 
-// At most 3 scan-line pills in a fixed order (PR, branch -> base, head sha, then the first other key)
+// At most 3 scan-line pills in a fixed order (Change, branch -> base, head sha, then the first other key)
 // plus the number of further safe evidence keys left for the inspector.
-const SCAN_ORDER = ['pr_number', 'branch', 'base_branch', 'head_sha']
+const SCAN_ORDER = ['change_id', 'pr_number', 'branch', 'base_branch', 'head_sha']
 
 const scanRank = (key: string) => {
   const r = SCAN_ORDER.indexOf(key)
   return r < 0 ? 99 : r
 }
 
-export function scanEvidence(d: Decision, gh: string | null | undefined, max = 3): { top: EvidencePill[]; more: number } {
-  const pills = evidencePills(d, gh)
+export function scanEvidence(d: Decision, links: ForgeLinks | null | undefined, max = 3): { top: EvidencePill[]; more: number } {
+  const pills = evidencePills(d, links)
   // Automated checks keep their fixed order: the target plus Harness, Formal and CI stay visible.
   if (isMechanicalVerifyDecision(d?.decision)) return { top: pills.slice(0, max + 1), more: Math.max(0, pills.length - max - 1) }
   const ranked = [...pills].sort((a, b) => scanRank(a.key) - scanRank(b.key))

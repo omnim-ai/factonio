@@ -348,7 +348,7 @@ describe('sidebar filters', () => {
     const merged = { ws: { merged_prs: [{ repo: PR.repo, number: PR.number }] } }
     expect(ids(sidebarCards(scoped, byWs, 'open', new Set(), merged))).toEqual(['blk'])
     expect(ids(sidebarCards(scoped, byWs, 'open', new Set(), { other: merged.ws }))).toEqual(['fix', 'ask', 'blk'])
-    const mergeRow = { id: 'm', decision: 'merge_pr', result: 'merged', evidence: { pr_number: PR.number } }
+    const mergeRow = { id: 'm', decision: 'land_change', result: 'merged', evidence: { change_id: PR.number } }
     expect(ids(sidebarCards(scoped, byWs, 'open', new Set(), null, new Map([['ws', [mergeRow]]])))).toEqual(['blk'])
     expect(ids(sidebarCards(scoped, byWs, 'open', new Set(), null, new Map([['', [mergeRow]]])))).toEqual(['fix', 'ask', 'blk'])
     expect(ids(sidebarCards(scoped, byWs, 'all', new Set(), merged))).toEqual(ids(scoped))
@@ -391,18 +391,18 @@ describe('spinePartition', () => {
   const part = (cards: Card[]) => partitionWorkstreamUnits(cards, null, {}, [], null)
   const spine = (cards: Card[]) => spinePartition(part(cards), cards)
   const status = (u: Unit | undefined) => [u?.state, u?.tone, u?.badge, u?.word, u?.flow.gate]
-  test('a locally verified branch reads amber `Ready to publish` with a `Publish PR` gate', () => {
+  test('a locally verified branch reads amber `Ready to publish` with a `Publish change` gate', () => {
     const cards = [il, local('ld', 'verify-diff'), local('lb', 'verify-blackbox')]
     const base = part(cards)
     expect(status(base.units[0])).toEqual(['human', 'info', 'Ready', 'ready to publish', { label: 'Publish', state: 'ready' }])
     const out = spinePartition(base, cards)
-    expect(status(out.units[0])).toEqual(['human', 'warn', 'Ready to publish', 'ready to publish', { label: 'Publish PR', state: 'ready' }])
+    expect(status(out.units[0])).toEqual(['human', 'warn', 'Ready to publish', 'ready to publish', { label: 'Publish change', state: 'ready' }])
     // The shared model is untouched.
     expect(status(base.units[0])).toEqual(['human', 'info', 'Ready', 'ready to publish', { label: 'Publish', state: 'ready' }])
   })
-  test('an unverified local branch keeps its badge but its gate still reads `Publish PR`', () => {
+  test('an unverified local branch keeps its badge but its gate still reads `Publish change`', () => {
     const u = spine([il, local('ld', 'verify-diff')]).units[0]
-    expect(status(u)).toEqual(['done', 'ok', 'Passed', 'passed', { label: 'Publish PR', state: 'pending' }])
+    expect(status(u)).toEqual(['done', 'ok', 'Passed', 'passed', { label: 'Publish change', state: 'pending' }])
   })
   test('PR units keep their status, badge and gate', () => {
     const pr = { repo: 'acme/api', number: 9 }

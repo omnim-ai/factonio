@@ -484,7 +484,7 @@ describe('trail workstream names', () => {
     expect(trailWorkstreamLabel(null, names, 'fb')).toBe('fb')
     expect(trailWorkstreamLabel('acme-oauth', null, 'fb')).toBe('fb')
   })
-  const row = (o: Partial<TrailDecision> = {}): TrailDecision => ({ id: 'd_1', workstream: 'acme-oauth', decision: 'pr_gate', why: 'ok', result: 'pass', ...o })
+  const row = (o: Partial<TrailDecision> = {}): TrailDecision => ({ id: 'd_1', workstream: 'acme-oauth', decision: 'change_gate', why: 'ok', result: 'pass', ...o })
   test('matchesTrailQueryWithNames matches the human name and the raw slug', () => {
     expect(matchesTrailQueryWithNames(row(), 'token refresh', names)).toBe(true)
     expect(matchesTrailQueryWithNames(row(), ' TOKEN ', names)).toBe(true)

@@ -5,6 +5,7 @@ import { host, useEffect, useQueryClient, useRef, useState } from '../../api/run
 import { AlertIcon } from '../../components/Icons'
 import { hasCiPreGate, resolveGateVerifyOnCi } from '../../pure/checks'
 import { CI_PREGATE_OPTIONS, DESIGN_APPROVAL_OPTIONS, DESIGN_PROVIDER_OPTIONS, MERGE_METHOD_OPTIONS, MERGE_POLICY_OPTIONS, PUBLISH_POLICY_OPTIONS, REPO_FIELD_LABELS, RIGOR_OPTIONS } from '../../pure/constants'
+import { repoForgeText } from '../../pure/forge'
 import { plural } from '../../pure/formatters'
 import { rigorFieldHint } from '../../pure/repoCells'
 import { ciPreGateHint, describeSaveError, inheritedMergeMethod, mergeMethodHint, repoDraftChanges, seedRepoDraft, validateRepoDraft } from '../../pure/repos'
@@ -374,7 +375,7 @@ export function RepoEditor({ ctx, repo, defaults, reposQ, editorId, saving, setS
           cancel()
         }
       }}>
-      <RepoPanelHead kind="Edit settings" label={label} />
+      <RepoPanelHead kind="Edit settings" label={label} forge={repoForgeText(repo)} />
       <fieldset className="fc-ed-grid" disabled={saving}>
         {repoEdPolicyRow(field, select, { methodHint: mergeMethodHint(draft, repo, defaults), inheritMethod: inheritedMergeMethod(repo, defaults), branchRef, roundsRef })}
         {repoEdDesignRow(field, select, hints, defaults)}

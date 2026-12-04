@@ -7,6 +7,7 @@ import { barrierStr, cardText, domSafe, stripHoldout } from '../../pure/barrier'
 import { isMechanicalVerifyDecision } from '../../pure/checks'
 import { ATTENTION_IMPORTANCE_RESULTS, BADGED_MODES } from '../../pure/constants'
 import { type InspectorRow, inspectorRows } from '../../pure/decisions'
+import type { ForgeLinks } from '../../pure/forge'
 import { fmtAgo, fmtTrailClock, low, phaseDisplayLabel, plural } from '../../pure/formatters'
 import { decisionTitle, decisionTitleSpans, decisionTooltip, inlineTextSpans, trailScanEvidence } from '../../pure/labels'
 import { ROW_TONE, type buildSupersessionChains } from '../../pure/trail'
@@ -140,7 +141,7 @@ function SupersessionChain({ d, chain, open, loading, failed, onToggle }: { d: T
 export interface DecisionRowProps {
   ctx: PluginContext
   d: TrailDecision
-  gh: string | null
+  links: ForgeLinks | null
   importance: TrailImportance
   findings: TrailAuditFindingView[]
   open: boolean
@@ -181,8 +182,8 @@ function supersededByOf(d: TrailDecision, superseded: boolean) {
 }
 
 // Collapsed rows stay scannable: 2 evidence pills after an audit / superseded badge, else 3.
-function rowEvidenceScan(d: TrailDecision, gh: string | null, importance: TrailImportance, findingsN: number, supBy: string | null): EvidenceScan {
-  return importance === 'routine' ? { top: [], more: 0 } : trailScanEvidence(d, gh, findingsN || supBy ? 2 : 3)
+function rowEvidenceScan(d: TrailDecision, links: ForgeLinks | null, importance: TrailImportance, findingsN: number, supBy: string | null): EvidenceScan {
+  return importance === 'routine' ? { top: [], more: 0 } : trailScanEvidence(d, links, findingsN || supBy ? 2 : 3)
 }
 
 function renderRowTitle(d: TrailDecision, superseded: boolean, human: boolean) {
@@ -284,12 +285,12 @@ function renderRowChain(p: DecisionRowProps) {
 }
 
 export function DecisionRow(props: DecisionRowProps) {
-  const { ctx, d, gh, importance, findings, open, tab, flash, superseded, showWs, wsLabel, wsMode, wsHuman = false, onToggle, onTab, onSupersede, onJump, rowRef, chevRef } = props
+  const { ctx, d, links, importance, findings, open, tab, flash, superseded, showWs, wsLabel, wsMode, wsHuman = false, onToggle, onTab, onSupersede, onJump, rowRef, chevRef } = props
   const human = low(d.actor) === 'human'
   const accent = decisionAccent(d, importance, findings)
   const title = decisionTitle(d.decision)
   const supBy = supersededByOf(d, superseded)
-  const scan = rowEvidenceScan(d, gh, importance, findings.length, supBy)
+  const scan = rowEvidenceScan(d, links, importance, findings.length, supBy)
   const why = barrierStr(d.why)
   const inspId = `insp-${domSafe(d.id)}`
   const toggle = (e?: ClickEvent) => {
