@@ -39,7 +39,6 @@ from ..validators import (
     is_local_repo_name,
     is_network_remote_url,
     normalize_repo,
-    parse_repo_spec,
     validate_default_branch,
     validate_retry_limit,
 )
@@ -382,7 +381,7 @@ _ORIGIN_USERINFO: dict[str, Optional[bool]] = {"https": None, "http": None, "ssh
 
 
 def _split_url_origin(raw: str) -> Optional[tuple[str, str]]:
-    """``(host, path)`` of an ``http(s)://`` / ``ssh://`` / ``git://`` URL; userinfo and port dropped."""
+    """``(host[:port], path)`` of an ``http(s)://`` / ``ssh://`` / ``git://`` URL; userinfo dropped."""
     try:
         parts = urlsplit(raw)
         _ = parts.port  # raises ValueError on a malformed port
@@ -390,7 +389,7 @@ def _split_url_origin(raw: str) -> Optional[tuple[str, str]]:
         return None
     if parts.scheme not in _ORIGIN_USERINFO or parts.query or parts.fragment:
         return None
-    return parts.netloc.rpartition("@")[2].partition(":")[0], parts.path.removeprefix("/")
+    return parts.netloc.rpartition("@")[2], parts.path.removeprefix("/")
 
 
 def _userinfo_fits_scheme(raw: str) -> bool:
@@ -411,7 +410,8 @@ def _split_origin(raw: str) -> Optional[tuple[str, str]]:
 
 
 def _origin_host(url: str) -> Optional[str]:
-    """The lowercased ASCII host of a network origin URL (never its userinfo, path or query), else ``None``."""
+    """The lowercased ASCII ``host[:port]`` of a network origin URL (never its userinfo, path or query), else
+    ``None``."""
     split = _split_origin(url.strip())
     return split[0].lower() if split is not None and split[0].isascii() else None
 
@@ -420,16 +420,21 @@ def _parse_github_origin(url: str, *, host: Optional[str] = None) -> Optional[st
     """``owner/repo`` for an HTTPS / ``git://`` / SCP-SSH / ``ssh://`` remote URL on exactly ``host``, else ``None``.
 
     ``host`` defaults to ``github.com``; the URL host is compared ASCII-only and case-insensitively (a non-ASCII
-    host such as ``\u212a.example.com`` never folds onto ``k.example.com``). Userinfo and ports are ignored.
+    host such as ``\u212a.example.com`` never folds onto ``k.example.com``). Userinfo is ignored, and so is an
+    origin's port unless ``host`` itself carries one (a GHES ``host:port`` needs exactly that origin port).
     """
     raw = url.strip() if isinstance(url, str) else ""
     split = _split_origin(raw)
-    if split is None or _origin_host(raw) != (host or DEFAULT_GITHUB_HOST) or not _userinfo_fits_scheme(raw):
+    expected, origin = host or DEFAULT_GITHUB_HOST, _origin_host(raw) or ""
+    on_host = origin == expected or (":" not in expected and origin.partition(":")[0] == expected)
+    if split is None or not on_host or not _userinfo_fits_scheme(raw):
         return None
     try:
         if host is None:
             return normalize_repo("https://github.com/" + split[1])[0]
-        return parse_repo_spec(f"https://{host}/{split[1]}", host=host)[0]
+        return parse_forge_repo_spec(
+            f"https://{host}/{split[1]}", default_host=DEFAULT_GITHUB_HOST, host=host, max_segments=2,
+        )[0]
     except ValueError:
         return None
 
@@ -756,8 +761,8 @@ def resolve_add_identity(
 
     Local-only (forge ``local``) when ``forge="local"``, ``local_only=True``, ``repo_spec`` is ``local/<name>``, or
     ``repo_spec`` is omitted with a ``local_path``. Otherwise the forge is explicit or inferred (`infer_add_forge`);
-    ``github`` parses ``owner/repo`` (`parse_repo_spec`), ``gitlab`` a ``group/.../repo`` path with an optional
-    ``host[:port]``. ``host`` is ``None`` on the forge's default host.
+    ``github`` parses ``owner/repo`` and ``gitlab`` a ``group/.../repo`` path through the forge's adapter
+    (`ForgeAdapter.parse_spec`), each with an optional self-hosted ``host[:port]`` (GitHub Enterprise / GitLab). ``host`` is ``None`` on the forge's default host.
     """
     if repo_spec is not None and not isinstance(repo_spec, str):
         raise ValueError(f"repo must be a string; got {type(repo_spec).__name__}")
@@ -778,7 +783,8 @@ def resolve_add_identity(
     else:
         _refuse_known_host_conflict(spec, host, forge)
     if forge == "github":
-        full_repo, slug, resolved_host = parse_repo_spec(spec, host=host)
+        ident = FORGE_REGISTRY.get("github").parse_spec(spec, host=host)
+        full_repo, slug, resolved_host = ident.path, ident.slug, ident.host
     else:
         full_repo, slug, resolved_host = parse_forge_repo_spec(spec, default_host=DEFAULT_GITLAB_HOST, host=host)
     if has_local_owner(full_repo):

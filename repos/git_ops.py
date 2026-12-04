@@ -502,11 +502,6 @@ def fetch_branch(cwd: Path, remote: str, branch: str) -> bool:
     return fetch_refspec(cwd, remote, f"+refs/heads/{branch}:refs/remotes/{remote}/{branch}")
 
 
-def fetch_pull_head(cwd: Path, remote: str, pr_number: int) -> bool:
-    n = int(pr_number)
-    return fetch_refspec(cwd, remote, f"+refs/pull/{n}/head:refs/factonio/pull/{n}/head")
-
-
 def seed_stacked_branch(
     repo_path: str | Path,
     base_branch: str,

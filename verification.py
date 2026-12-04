@@ -47,13 +47,13 @@ from .vocabulary import (
 )
 
 # A Change target keeps its complete repository path (`owner/repo` or a GitLab `group/subgroup/.../repo`); a
-# `path#N` / `path!N` reference starts a token, so it never matches the tail of a longer path or URL.
-_REPO_PATH_PATTERN = r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+"
-_PR_REF_RE = re.compile(r"(?<![A-Za-z0-9_./-])(" + _REPO_PATH_PATTERN + r")[#!]([1-9][0-9]{0,17})(?![0-9])")
+# `path#N` / `path!N` reference starts a token, so it never matches the tail of a longer path. It is only searched
+# before a token's first `://`, so it never matches inside a URL's path, query or fragment either.
+_PR_REF_RE = re.compile(r"(?<![A-Za-z0-9_./-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)[#!]([1-9][0-9]{0,17})(?![0-9])")
 # Structured `published_pr` / `pr_url` values must be exactly one GitHub PR or GitLab MR URL (fullmatch).
 _PR_URL_RES: tuple[re.Pattern[str], ...] = (
     re.compile(r"https://github\.com/([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)/pull/([1-9][0-9]{0,17})"),
-    re.compile(r"https://[a-z0-9.-]+(?::[0-9]{1,5})?/(" + _REPO_PATH_PATTERN + r")/-/merge_requests/([1-9][0-9]{0,17})"),
+    re.compile(r"https://[a-z0-9.-]+(?::[0-9]{1,5})?/([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)/-/merge_requests/([1-9][0-9]{0,17})"),
 )
 # Free text is scanned token by token: a whitespace-delimited token, or a markdown link `[label](target)` that
 # starts one. Only a token / link target that, once its outer wrappers are stripped, is exactly one PR URL counts,
@@ -978,9 +978,10 @@ def pr_ref_from_text(task: dict[str, Any]) -> Optional[dict[str, Any]]:
         found = _change_url_target((tok.group(1) or tok.group(0)).strip(_TOKEN_WRAPPERS))
         if found:
             return found
-    m_ref = _PR_REF_RE.search(blob)
-    if m_ref:
-        return _change_target(m_ref.group(1), int(m_ref.group(2)), None)
+    for word in blob.split():
+        m_ref = _PR_REF_RE.search(word.partition("://")[0])
+        if m_ref:
+            return _change_target(m_ref.group(1), int(m_ref.group(2)), None)
     return None
 
 def expected_panel_lane_ids(

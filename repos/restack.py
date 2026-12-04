@@ -26,7 +26,6 @@ from .git_ops import (
     compute_patch_id,
     display_paths,
     fetch_branch,
-    fetch_pull_head,
     fetch_refspec,
     gh_call_kwargs,
     gh_repo_arg,
@@ -37,7 +36,7 @@ from .git_ops import (
     validate_remote,
     verify_commit,
 )
-from .forge import FORGE_ERRORS, inspect_forge_change, is_github, repo_forge, repo_identity
+from .forge import FORGE_ERRORS, fetch_change_head, inspect_forge_change, is_github, repo_forge, repo_identity
 from .pr_gate import inspect_pr_gate
 from .registry import registered_checkout
 
@@ -71,13 +70,13 @@ def inspect_pr_patch_id(
     }
     try:
         remote = validate_remote(remote)
-        _, cwd = registered_checkout(repo_spec)
+        entry, cwd = registered_checkout(repo_spec)
         if cwd is None:
             return {**out, "error": "local checkout not registered or missing"}
         base_branch = validate_default_branch(gate.get("base_branch") or gate.get("default_branch") or "main")
         head = validate_full_sha(gate.get("head_sha"), "head_sha")
         if fetch:
-            _fetch_patch_id_refs(cwd, remote, base_branch, head, gate.get("head_branch"), pr_number)
+            _fetch_patch_id_refs(cwd, remote, base_branch, head, gate.get("head_branch"), entry, pr_number)
         resolved_base = validate_git_ref(base_ref, "base_ref") if base_ref else f"{remote}/{base_branch}"
         if not verify_commit(cwd, head):
             return {**out, "base_ref": resolved_base, "error": f"PR head {head} is not available locally (try fetch=True)"}
@@ -91,11 +90,12 @@ def inspect_pr_patch_id(
 
 
 def _fetch_patch_id_refs(
-    cwd: Path, remote: str, base_branch: str, head: str, head_branch: Any, pr_number: int
+    cwd: Path, remote: str, base_branch: str, head: str, head_branch: Any, entry: Optional[dict[str, Any]],
+    pr_number: int,
 ) -> None:
     fetch_branch(cwd, remote, base_branch)
     if not verify_commit(cwd, head) and not (head_branch and fetch_branch(cwd, remote, str(head_branch))):
-        fetch_pull_head(cwd, remote, int(pr_number))
+        fetch_change_head(cwd, remote, entry, int(pr_number))
 
 
 def _forge_entry(full_repo: str) -> Optional[dict[str, Any]]:
@@ -154,7 +154,9 @@ def _resolve_parent_pr_base(
 ) -> Optional[tuple[Optional[str], str]]:
     parent = _gh_pr_view(full_repo, parent_pr, "headRefOid,headRefName,baseRefName,state", host) or {}
     oid = str(parent.get("headRefOid") or "").lower()
-    sha = is_full_sha(oid) and _verify_or_fetch_commit(cwd, oid, lambda: fetch_pull_head(cwd, remote, parent_pr))
+    sha = is_full_sha(oid) and _verify_or_fetch_commit(
+        cwd, oid, lambda: fetch_change_head(cwd, remote, get_repo(full_repo), parent_pr)
+    )
     return (sha, f"parent_pr #{int(parent_pr)}") if sha else None
 
 
@@ -249,12 +251,13 @@ def _validate_restack_args(
 
 def _fetch_restack_refs(
     cwd: Path, remote: str, *, target_base: str, target_ref: str, head_branch: str, old_head: str, pr_number: int,
+    entry: Optional[dict[str, Any]],
 ) -> Optional[str]:
     if not fetch_branch(cwd, remote, target_base) and not verify_commit(cwd, f"refs/remotes/{target_ref}"):
         return f"cannot fetch {remote} {target_base}"
     if not verify_commit(cwd, old_head):
         if not fetch_branch(cwd, remote, head_branch) or not verify_commit(cwd, old_head):
-            fetch_pull_head(cwd, remote, pr_number)
+            fetch_change_head(cwd, remote, entry, pr_number)
     if not verify_commit(cwd, old_head):
         return f"PR head {old_head} is not available locally after fetch"
     return None
@@ -568,7 +571,7 @@ def restack_pr(
 
     fetch_error = _fetch_restack_refs(
         cwd, remote, target_base=target_base, target_ref=target_ref, head_branch=head_branch,
-        old_head=old_head, pr_number=pr_number,
+        old_head=old_head, pr_number=pr_number, entry=entry,
     )
     if fetch_error is not None:
         return finish(error=fetch_error)

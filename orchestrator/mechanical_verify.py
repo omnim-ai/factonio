@@ -17,6 +17,7 @@ from ..formal_verification import (
     validate_mechanical_verify_receipt,
 )
 from ..git_cli import run_git
+from ..repos.forge import change_head_refspec
 from ..harness import DEFAULT_HOOK_TIMEOUT, normalize_setup_receipt, run_mechanical_verify_local
 from ..trail import LiveCheckTracker, find_mechanical_verify_receipt, log_decision, scrub_public
 from ..validators import is_full_sha, require_clean_str, stamp_token, validate_branch_field, validate_workstream_slug
@@ -47,17 +48,18 @@ def git_ok(cwd: str, args: list[str]) -> Optional[str]:
     return proc.stdout.strip() if proc.returncode == 0 else None
 
 
-def fetch_pr_commit(repo_path: str, pr: int, sha: str, base: str) -> None:
-    """Best effort: fetch the PR head and ``origin/<base>`` when either is missing (Mechanical Verification then fails closed)."""
+def fetch_pr_commit(repo_path: str, head_refspec: Optional[str], sha: str, base: str) -> None:
+    """Best effort: fetch the Change head (its forge's ``head_refspec``, `repos.forge.change_head_refspec`) and
+    ``origin/<base>`` when either is missing (Mechanical Verification then fails closed)."""
     have_head = git_ok(repo_path, ["cat-file", "-e", f"{sha}^{{commit}}"]) is not None
     have_base = git_ok(repo_path, ["rev-parse", "--verify", "-q", f"refs/remotes/origin/{base}^{{commit}}"])
     if have_head and have_base:
         return
     try:
-        run_git(["fetch", "--no-tags", "origin", f"refs/pull/{pr}/head", f"+refs/heads/{base}:refs/remotes/origin/{base}"],
-                cwd=repo_path, timeout=300, capture_errors=True)
+        run_git(["fetch", "--no-tags", "origin", *([head_refspec] if head_refspec else []),
+                 f"+refs/heads/{base}:refs/remotes/origin/{base}"], cwd=repo_path, timeout=300, capture_errors=True)
     except Exception as exc:
-        facade().logger.warning("factonio mechanical verify: fetching PR #%s failed: %s", pr, exc)
+        facade().logger.warning("factonio mechanical verify: fetching %s failed: %s", head_refspec, exc)
 
 
 def safe_pr_gate(pr_gate_fn: Any, full_repo: str, pr: int) -> dict[str, Any]:
@@ -85,7 +87,8 @@ def mv_target(repo: dict[str, Any], workstream: Any, pr_number: Any, branch: Any
     base = local["base_branch"] if local else None  # a PR's actual base is resolved from live PR metadata
     return {
         "workstream": str(workstream).strip(), "slug": slug, "full_repo": str(repo["repo"]), "path": str(repo.get("path") or ""),
-        "pr": pr, "local": local, "target_mode": mode, "rigor": eff_rigor, "policy": policy, "head_sha": sha,
+        "pr": pr, "head_refspec": change_head_refspec(repo, pr) if pr is not None else None,
+        "local": local, "target_mode": mode, "rigor": eff_rigor, "policy": policy, "head_sha": sha,
         "base_branch": base, "branch": local["branch"] if local else None,
         "ci_required": ci_pre_gate_required(policy=policy, rigor=eff_rigor, target_mode=mode), "unit": clean_unit,
     }
@@ -226,7 +229,7 @@ def mv_local(t: dict[str, Any], *, run_mechanical_checks_fn: Any, timeout: int, 
     if head_drift:
         return {"mechanical_checks": {**MV_SKIPPED_LOCAL, "status": "fail", "ok": False}, "public_errors": [head_drift]}
     if t["pr"] is not None and t["head_sha"] and t["path"] and Path(t["path"]).is_dir():
-        fetch_pr_commit(t["path"], t["pr"], t["head_sha"], t["base_branch"])
+        fetch_pr_commit(t["path"], t["head_refspec"], t["head_sha"], t["base_branch"])
     runner = run_mechanical_checks_fn or run_mechanical_verify_local
     extra = {"progress_cb": progress_cb} if progress_cb is not None and accepts_progress_cb(runner) else {}
     started = time.monotonic()

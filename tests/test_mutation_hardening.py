@@ -778,8 +778,14 @@ class TestVerificationParsingHardening(unittest.TestCase):
         for ref in ("group/sub/app#1", "group/sub/app!1", "[verify:code] group/sub/app#1", "`group/sub/app!1`"):
             self.assertEqual(pr_ref_from_text({"title": ref}),
                              {"repo": "group/sub/app", "number": 1, "change_id": 1, "url": None}, ref)
-        for spoof in ("https://gitlab.com/group/sub/app#1", "ssh://h/group/sub/app!1", "group//app#1"):
+        for spoof in ("https://gitlab.com/group/sub/app#1", "ssh://h/group/sub/app!1", "group//app#1",
+                      "https://example.test/?next=group/sub/app!4", "https://e.x/p#group/sub/app#4",
+                      "see (https://e.x/?a=1&next=o/r#4).", "`https://e.x/?next=group/sub/app!4`"):
             self.assertIsNone(pr_ref_from_text({"title": spoof}), spoof)
+        for label in ("PR:group/sub/app#4", "(group/sub/app!4)", "`group/sub/app#4`",
+                      "https://e.x/?next=c/d!9 then group/sub/app!4", "[group/sub/app!4](https://e.x/?n=c/d!9)"):
+            self.assertEqual(pr_ref_from_text({"body": label}),
+                             {"repo": "group/sub/app", "number": 4, "change_id": 4, "url": None}, label)
         mr = "https://gitlab.internal:8443/group/sub/app/-/merge_requests/4"
         self.assertEqual(extract_pr_ref({}, [{"metadata": json.dumps({"published_pr": mr})}]),
                          {"repo": "group/sub/app", "number": 4, "change_id": 4, "url": mr})

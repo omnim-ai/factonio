@@ -13,7 +13,7 @@ from typing import Any, Mapping, Optional
 from ..ports import ChangeId, ChangeState, ForgeAdapter, ForgeError, RepoIdentity
 from ..registries import FORGE_REGISTRY, resolve_repo_forge_id
 from ..validators import is_local_only_entry, validate_change_id
-from .git_ops import repo_host
+from .git_ops import fetch_refspec, repo_host
 
 # Everything an adapter call may raise for a reachable-but-failing forge (never a programming error).
 FORGE_ERRORS: tuple[type[BaseException], ...] = (ForgeError, ValueError, OSError, subprocess.SubprocessError)
@@ -57,6 +57,18 @@ def change_url(entry: Optional[Mapping[str, Any]], change_id: ChangeId) -> Optio
         return repo_forge(entry).change_url(repo_identity(entry), change_id)
     except (KeyError, ValueError):
         return None
+
+
+def change_head_refspec(entry: Optional[Mapping[str, Any]], change_id: ChangeId) -> Optional[str]:
+    """The entry's forge refspec fetching ``change_id``'s head into ``refs/factonio/change/<id>/head`` (GitHub
+    ``refs/pull/<n>/head``, GitLab ``refs/merge-requests/<iid>/head``; ``None`` on the local forge)."""
+    return repo_forge(entry).fetch_change_refspec(repo_identity(entry or {}), change_id)
+
+
+def fetch_change_head(cwd: Path, remote: str, entry: Optional[Mapping[str, Any]], change_id: ChangeId) -> bool:
+    """Fetch ``change_id``'s head from ``remote`` through its forge's refspec (``False`` when there is none)."""
+    refspec = change_head_refspec(entry, change_id)
+    return refspec is not None and fetch_refspec(cwd, remote, refspec)
 
 
 def inspect_forge_change(entry: Mapping[str, Any], change_id: Any) -> ChangeState:

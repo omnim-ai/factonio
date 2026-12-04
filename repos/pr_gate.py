@@ -19,7 +19,6 @@ from ..vocabulary import scrub_loosening_hints
 from .git_ops import (
     assess_trunk_drift,
     fetch_branch,
-    fetch_pull_head,
     gh_api_args,
     gh_call_kwargs,
     is_local_only_repo,
@@ -30,7 +29,7 @@ from .git_ops import (
     verify_commit,
     verify_patch_continuity,
 )
-from .forge import FORGE_ERRORS, inspect_forge_change, repo_forge, repo_forge_id
+from .forge import FORGE_ERRORS, fetch_change_head, inspect_forge_change, repo_forge, repo_forge_id
 from .registry import registered_checkout
 
 # Patch seams (`factonio.repos._run_gh`, ...) resolve through the package facade at call time.
@@ -479,14 +478,16 @@ def _fetch_gate_refs(
     head_sha: Optional[str],
     head_branch: Optional[str],
     base_branch: str,
-    pr_number: int,
+    entry: Optional[Mapping[str, Any]],
+    change_id: Any,
     remote: str,
 ) -> None:
-    """Best-effort fetch of ``<remote>/<base>`` and the PR head commit for local gate checks.
+    """Best-effort fetch of ``<remote>/<base>`` and the Change head commit for local gate checks.
 
-    The head branch is tried first, but a fork PR's ``headRefName`` may collide with an unrelated
-    branch on ``remote`` (e.g. ``main``), so ``refs/pull/<n>/head`` is fetched whenever the exact
-    head commit is still missing afterwards.
+    The head branch is tried first, but a fork Change's head branch may be absent from ``remote`` or collide with an
+    unrelated branch on it (e.g. ``main``), so the forge's head ref (`forge.change_head_refspec`: GitHub
+    ``refs/pull/<n>/head``, GitLab ``refs/merge-requests/<iid>/head``) is fetched whenever the exact head commit is
+    still missing afterwards.
     """
     if cwd is None:
         return
@@ -499,7 +500,7 @@ def _fetch_gate_refs(
             return
         _fetch_head_branch_quietly(cwd, remote, head_branch)
         if not verify_commit(cwd, head):
-            fetch_pull_head(cwd, remote, pr_number)
+            fetch_change_head(cwd, remote, entry, change_id)
     except (ValueError, OSError, subprocess.SubprocessError):
         return
 
@@ -702,7 +703,8 @@ def _local_gates(
     fetch: bool,
     true_base: str,
     default_branch: str,
-    pr_number: int,
+    entry: Optional[Mapping[str, Any]],
+    change_id: Any,
     remote: str,
     merge_pinned: bool = False,
     workflow_globs: Optional[tuple[str, ...]] = None,
@@ -716,8 +718,8 @@ def _local_gates(
     pinned_missing = merge_pinned and is_open and _head_missing_locally(cwd, head_sha)
     if (fetch and (is_open or verified_head_sha)) or pinned_missing:
         _fetch_gate_refs(
-            cwd, head_sha=head_sha, head_branch=head_branch, base_branch=true_base, pr_number=pr_number,
-            remote=remote,
+            cwd, head_sha=head_sha, head_branch=head_branch, base_branch=true_base, entry=entry,
+            change_id=change_id, remote=remote,
         )
     trunk_drift: Optional[dict[str, Any]] = None
     if want_drift:
@@ -1008,13 +1010,13 @@ def inspect_forge_gate(
                 "pr_number": change_id if isinstance(change_id, int) else None, "error": str(exc)}
     default_branch = str(entry.get("default_branch") or "main")
     state_u = state.state.upper()
-    numbered = state.change_id if isinstance(state.change_id, int) else 0
     _, cwd = registered_checkout(repo_spec)
     trunk_drift, patch_continuity, formal_spec_gate = _local_gates(
         cwd, state_u=state_u, head_sha=state.head_sha, head_branch=state.head_branch,
         verified_head_sha=verified_head_sha, check_trunk_drift=check_trunk_drift and forge != "local",
         fetch=fetch and forge != "local", true_base=state.base_branch or default_branch, default_branch=default_branch,
-        pr_number=numbered, remote=remote, merge_pinned=merge_pinned, workflow_globs=repo_forge(entry).workflow_globs,
+        entry=entry, change_id=state.change_id, remote=remote, merge_pinned=merge_pinned,
+        workflow_globs=repo_forge(entry).workflow_globs,
     )
     trunk_drift = evaluate_overlap_rebase_drift(
         trunk_drift, overlap_rebase_policy=_resolve_gate_overlap_policy(entry),
@@ -1112,7 +1114,8 @@ def _inspect_pr_gate(
     trunk_drift, patch_continuity, formal_spec_gate = _local_gates(
         cwd, state_u=state_u, head_sha=head_sha, head_branch=data.get("headRefName"),
         verified_head_sha=verified_head_sha, check_trunk_drift=check_trunk_drift, fetch=fetch, true_base=true_base,
-        default_branch=default_branch, pr_number=int(pr_number), remote=remote, merge_pinned=merge_pinned,
+        default_branch=default_branch, entry=repo_entry, change_id=int(pr_number), remote=remote,
+        merge_pinned=merge_pinned,
     )
 
     overlap_rebase_policy = _resolve_gate_overlap_policy(repo_entry)

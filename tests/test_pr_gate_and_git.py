@@ -1121,7 +1121,7 @@ class TestTieredTrunkDrift(unittest.TestCase):
             self.assertEqual(gate["trunk_drift"]["overlapping_files"], ["b.txt"])
             self.assertEqual(gate["blocker_category"], "conflicts")
             self.assertFalse(gate["ready_to_merge"])
-            self.assertEqual(_git(repo.local, "rev-parse", "refs/factonio/pull/12/head"), fork_head)
+            self.assertEqual(_git(repo.local, "rev-parse", "refs/factonio/change/12/head"), fork_head)
 
     def test_fetch_applies_to_patch_continuity_without_trunk_drift(self):
         from factonio.repos import inspect_pr_gate, merge_pr
@@ -1196,7 +1196,7 @@ class TestMergePinnedFormalGate(unittest.TestCase):
 
         kw = {"state_u": "OPEN", "head_sha": "a" * 40, "head_branch": "feat/x", "verified_head_sha": "a" * 40,
               "check_trunk_drift": False, "fetch": False, "true_base": "main", "default_branch": "main",
-              "pr_number": 12, "remote": "origin"}
+              "entry": None, "change_id": 12, "remote": "origin"}
         with mock.patch.object(pr_gate, "verify_commit", return_value=None), \
                 mock.patch.object(pr_gate, "check_formal_specs_at_commit", return_value={"formal_specs": specs}), \
                 mock.patch.object(pr_gate, "_fetch_gate_refs") as fetch:

@@ -539,7 +539,7 @@ class TestForgeRouting(unittest.TestCase):
                 ("a/b", {"host": "git.example.com"}, "explicit forge"),
                 ("a/b", {"forge": "bitbucket"}, "forge must be one of"),
                 ("local/x", {"forge": "gitlab"}, "local forge"),
-                ("grp/sub/app", {"forge": "github"}, "Invalid GitHub repository"),
+                ("grp/sub/app", {"forge": "github"}, "repo must be a .* path"),
                 ("https://github.com/acme/app", {"forge": "gitlab"}, "contradicts the github host"),
                 ("https://gitlab.com/acme/app", {"forge": "github"}, "contradicts the gitlab host"),
                 ("git@gitlab.com:grp/sub/app.git", {"forge": "github"}, "contradicts the gitlab host"),
@@ -636,6 +636,53 @@ class TestForgeRouting(unittest.TestCase):
                                               check_trunk_drift=True, fetch=False, remote="origin", merge_pinned=False)
                 outcomes[policy] = (gate["ready_to_merge"], gate["trunk_drift"]["overlap_waived"])
             self.assertEqual(outcomes, {"strict": (False, False), "conflicts_only": (True, True)})
+
+    def test_gitlab_fork_mr_head_is_fetched_through_the_forge_refspec_and_lands_pinned(self):
+        from factonio.adapters.forges.gitlab import GitLabForgeAdapter
+        from factonio.orchestrator.mechanical_verify import fetch_pr_commit
+        from factonio.ports import ChangeState, LandResult
+        from factonio.repos import add_repo, get_repo, inspect_change_gate, land_change
+        from factonio.repos.forge import change_head_refspec
+
+        with isolated_hermes_home() as home:
+            remote, checkout = home / "remote.git", home / "work" / "gl"
+            seed = _local_git(home, "seed", branch="main")
+            _git(home, "init", "--bare", "-q", str(remote))
+            _git(seed, "push", "-q", str(remote), "main")
+            _git(home, "clone", "--no-local", "-q", str(remote), str(checkout))
+            with _git_env():
+                sha = _commit(seed, {"fork.txt": "fork\n"}, "MR head")
+            _git(seed, "push", "-q", str(remote), f"{sha}:refs/merge-requests/7/head")  # no source branch on remote
+
+            def head_available(drop: bool = False) -> bool:
+                if drop:  # forget the fetched MR head again, so the next path must fetch it itself
+                    _git(checkout, "update-ref", "-d", "refs/factonio/change/7/head")
+                    _git(checkout, "reflog", "expire", "--expire=now", "--all")
+                    _git(checkout, "gc", "-q", "--prune=now")
+                return subprocess.run(["git", "cat-file", "-e", f"{sha}^{{commit}}"], cwd=checkout).returncode == 0
+
+            add_repo("https://gitlab.com/grp/sub/app", local_path=str(checkout), clone=False, inspect_remote=False)
+            entry = get_repo("grp-sub-app")
+            self.assertEqual(change_head_refspec(entry, 7), "+refs/merge-requests/7/head:refs/factonio/change/7/head")
+            live = ChangeState(forge="gitlab", change_id=7, state="open", head_sha=sha, head_branch="fork-feature",
+                               base_branch="main", mergeable=True, approved=True)
+            landed = LandResult(ok=True, change_id=7, method="squash", merged=True, landed_sha="c" * 40)
+            fetched = []
+            with mock.patch.object(GitLabForgeAdapter, "inspect_change", return_value=live), \
+                    mock.patch.object(GitLabForgeAdapter, "land_change", return_value=landed) as lands:
+                self.assertFalse(head_available())
+                gate = inspect_change_gate("grp-sub-app", 7, fetch=True, verified_head_sha=sha, record_trail=False)
+                fetched.append(head_available())
+                self.assertFalse(head_available(drop=True))
+                out = land_change("grp-sub-app", 7, expected_head_sha=sha, fetch=True, record_trail=False)
+            fetched.append(head_available())
+            self.assertFalse(head_available(drop=True))
+            fetch_pr_commit(str(checkout), change_head_refspec(entry, 7), sha, "main")  # Mechanical Verification
+            fetched.append(head_available())
+            self.assertEqual(fetched, [True, True, True])
+            self.assertTrue(gate["ready_to_merge"], gate["blockers"])
+            self.assertEqual((out["merged"], out["refused"], lands.call_count), (True, False, 1), out)
+            self.assertEqual(lands.call_args.args[0].expected_head_sha, sha)
 
     def test_local_forge_lands_the_exact_verified_head_and_keeps_provenance(self):
         from factonio.repos import add_repo, land_change
@@ -772,6 +819,21 @@ class TestGhesRegistration(unittest.TestCase):
             self.assertTrue(res["cloned"])
             self.assertEqual(gh.calls[0], (["repo", "clone", f"{GHE}/acme/svc", str(home / "clones" / "svc")],
                                            {"timeout": 120, "host": GHE}))
+
+    def test_explicit_github_registration_accepts_a_ghes_host_port(self):
+        from factonio.repos import add_repo
+
+        ghe = "ghe.internal:8443"
+        for form, spec, kw in (("url", f"https://{ghe}/acme/app", {}), ("host", "acme/app", {"host": ghe})):
+            with self.subTest(form=form), isolated_hermes_home() as home:
+                repo = _local_git(home, "app", origin=f"https://{ghe}/acme/app.git")
+                entry = add_repo(spec, forge="github", local_path=str(repo), clone=False, inspect_remote=False, **kw)
+                stored = _store(home)["acme-app"]
+                self.assertEqual({k: stored.get(k) for k in ("repo", "host", "forge", "url")},
+                                 {"repo": "acme/app", "host": ghe, "forge": "github", "url": f"https://{ghe}/acme/app"})
+                self.assertEqual(entry["repo"]["host"], ghe)
+        with isolated_hermes_home(), self.assertRaisesRegex(ValueError, "repo must be a .* path"):
+            add_repo(f"https://{ghe}/grp/sub/app", forge="github", clone=False, inspect_remote=False)
 
     def test_github_com_is_unchanged(self):
         from factonio.repos import add_repo
