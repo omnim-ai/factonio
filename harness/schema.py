@@ -217,8 +217,9 @@ def pruned_path_filter(skip_dirs: Iterable[str], regenerable_dirs: Iterable[str]
     """A predicate over repo-relative paths (every ``/``-separated component before the last is a directory, so
     ``"a/b/"`` names directory ``a/b``): True when a directory component is in ``skip_dirs`` or is a single-segment
     regenerable dir (at any depth), or when the path lies under a nested regenerable dir (anchored at the root)."""
-    nested = tuple(d + "/" for d in regenerable_dirs if "/" in d)
-    names = frozenset(skip_dirs) | {d for d in regenerable_dirs if "/" not in d}
+    dirs = tuple(regenerable_dirs)
+    nested = tuple(d + "/" for d in dirs if "/" in d)
+    names = frozenset(skip_dirs) | {d for d in dirs if "/" not in d}
 
     def pruned(rel: str) -> bool:
         return not names.isdisjoint(rel.split("/")[:-1]) or rel.startswith(nested)
