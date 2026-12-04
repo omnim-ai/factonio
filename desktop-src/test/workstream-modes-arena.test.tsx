@@ -119,7 +119,7 @@ function readArena(sec: HostNode) {
     title: normText(title),
     topic: title.props['title'],
     headOrder: childClasses(head),
-    tag: readTag(within(head, hasCls('fc-sb-pill'), 'status pill')),
+    tag: readTag(within(head, hasCls('fc-sb-lpill'), 'status pill')),
     recheck: re === undefined ? null : normText(re),
     rawIds: `${text(head)} ${rowText}`.match(/\b(?:vp|ar|t)_[a-z0-9_]+\b/gi) ?? [],
     rows: rowsOf(s),
@@ -558,7 +558,7 @@ describe('sidebar arena Inline Ledger', () => {
   test('anatomy: <Target> · Arena, status pill and a text-labelled Re-check in the header; candidates then the judge', () => {
     const a = must(section(PERF).arena)
     expect([a.role, a.label]).toEqual(['group', 'Arena on design: judging. 1 of 2 candidate artifacts ready. Judge google running, cross-vendor.'])
-    expect(a.headOrder).toEqual(['fc-sb-ledger-title', 'fc-sb-pill', 'fc-sb-btn fc-sb-ghost'])
+    expect(a.headOrder).toEqual(['fc-sb-ledger-title', 'fc-sb-lpill', 'fc-sb-btn fc-sb-ghost'])
     expect([a.title, a.topic, a.recheck, a.rawIds]).toEqual(['Design · Arena', 'Arena · Sidebar layout', 'Re-check', []])
     expect(a.tag).toEqual({ text: 'judging · 1/2', tone: 'run', title: 'Status: judging · 1 of 2 candidate artifacts ready' })
     expect(a.rows.map(r => [r.role, r.name, r.model, r.tone, r.dur])).toEqual([
@@ -666,6 +666,12 @@ describe('pre-PR workstream header', () => {
     expect(head({ cards: [card], counts: {}, workstreams: { [ws]: { repo: GH } } }).text).toBe('wave-5-desktop-ui')
     expect(head({ cards: [{ ...card, local_target: { repo: GH, branch: 'feat/x' } }], counts: {} }).text).toBe('wave-5-desktop-ui')
     expect(head({ cards: [def], counts: {}, workstreams: { [SLUG]: { display_name: 'Inline ledger' } } })).toMatchObject({ text: 'Inline ledger', human: 'true' })
+  })
+
+  test('each workstream strips only its own repo prefix, never an overlapping sibling repo', () => {
+    const w = (id: string, workstream: string) => wcard({ id, workstream, phase: 'define', status: 'running', title: '[define] alpha', created_at: 10 })
+    const p = renderPane({ cards: [w('t_ab', 'acme-a-b-x'), w('t_a', 'acme-a-b-task')], counts: {}, workstreams: { 'acme-a-b-x': { repo: 'acme/a-b' }, 'acme-a-b-task': { repo: 'acme/a' } } })
+    expect(findAll(p.tree, hasCls('fc-sb-ws-label')).map(h => normText(h.node)).sort()).toEqual(['b-task', 'x'])
   })
 })
 

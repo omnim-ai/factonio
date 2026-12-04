@@ -65,7 +65,7 @@ export function ArenaLedger({ view, arena, ui }: { view: ArenaLedgerView; arena:
   return <div className="fc-sb-ledger fc-sb-arena-ledger" role="group" aria-label={arenaStripLabel(arena)} data-arena={view.arenaId} data-status={arena.status || (arena.legacy ? 'legacy' : '')} data-tone={view.tone ?? undefined}>
     <div key="h" className="fc-sb-ledger-head">
       <span key="t" className="fc-sb-ledger-title" title={view.topic ? `Arena · ${view.topic}` : 'Arena'}>{view.title}</span>
-      <span key="p" className="fc-sb-pill" data-tone={view.pill.tone} title={view.pill.title}>{view.pill.text}</span>
+      <span key="p" className="fc-sb-lpill" data-tone={view.pill.tone} title={view.pill.title}>{view.pill.text}</span>
       {canEval ? <ReevalButton key="re" label="arena" state={action} onRun={reeval} ghost /> : null}
     </div>
     {canEval ? <ReevalMessage key="msg" state={action} onRun={reeval} what="arena" /> : null}

@@ -209,8 +209,10 @@ export function wsName(workstream: string | null | undefined, repos: Iterable<un
   for (const r of repos) {
     const [owner, name] = String(r).split('/')
     if (!owner || !name) continue
-    const p = `${kebabSlug(owner)}-${kebabSlug(name)}-`
-    if (/^-|--/.test(p)) continue
+    const o = kebabSlug(owner)
+    const n = kebabSlug(name)
+    if (!o || !n) continue
+    const p = `${o}-${n}-`
     if (low.startsWith(p) && workstream.length > p.length) return { repo: name, slug: workstream.slice(p.length) }
   }
   return { repo: null, slug: workstream }

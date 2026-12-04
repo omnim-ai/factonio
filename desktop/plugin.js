@@ -434,9 +434,11 @@ function wsName(workstream, repos) {
     const [owner, name] = String(r).split("/");
     if (!owner || !name)
       continue;
-    const p = `${kebabSlug(owner)}-${kebabSlug(name)}-`;
-    if (/^-|--/.test(p))
+    const o = kebabSlug(owner);
+    const n = kebabSlug(name);
+    if (!o || !n)
       continue;
+    const p = `${o}-${n}-`;
     if (low.startsWith(p) && workstream.length > p.length)
       return { repo: name, slug: workstream.slice(p.length) };
   }
@@ -1501,11 +1503,11 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 .fc-sb-ledger-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; min-width: 0; padding: 4px 6px 4px 8px; border-bottom: 1px solid var(--ui-stroke-tertiary); background: var(--ui-bg-elevated, transparent); }
 .fc-sb-ledger-head > .fc-sb-step { min-width: 0; }
 .fc-sb-ledger-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 11px; font-weight: 600; color: var(--ui-text-primary); white-space: nowrap; }
-.fc-sb-pill { flex: none; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10px; line-height: 16px; padding: 0 5px; border-radius: 4px; white-space: nowrap; background: color-mix(in srgb, var(--fc-tone, var(--ui-text-primary)) 14%, transparent); color: var(--ui-text-secondary); }
-.fc-sb-pill[data-tone="run"] { color: var(--fc-sb-run-text); }
-.fc-sb-pill[data-tone="ok"] { color: var(--fc-sb-success-text); }
-.fc-sb-pill[data-tone="warn"] { color: var(--fc-sb-warn-text); }
-.fc-sb-pill[data-tone="bad"] { color: var(--fc-sb-danger-text); }
+.fc-sb-lpill { flex: none; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10px; line-height: 16px; padding: 0 5px; border-radius: 4px; white-space: nowrap; background: color-mix(in srgb, var(--fc-tone, var(--ui-text-primary)) 14%, transparent); color: var(--ui-text-secondary); }
+.fc-sb-lpill[data-tone="run"] { color: var(--fc-sb-run-text); }
+.fc-sb-lpill[data-tone="ok"] { color: var(--fc-sb-success-text); }
+.fc-sb-lpill[data-tone="warn"] { color: var(--fc-sb-warn-text); }
+.fc-sb-lpill[data-tone="bad"] { color: var(--fc-sb-danger-text); }
 /* the header's quiet ghost action (Re-check / Open report): always a text label, never icon-only */
 .fc-sb .fc-sb-btn.fc-sb-ghost { flex: none; margin-left: auto; height: 20px; gap: 4px; padding: 0 6px; border-color: transparent; border-radius: 4px; background: transparent; color: var(--ui-text-secondary); font-size: 10.5px; }
 .fc-sb .fc-sb-btn.fc-sb-ghost:hover:not(:disabled) { border-color: var(--ui-stroke-secondary); background: var(--ui-row-hover-background); color: var(--ui-text-primary); }
@@ -11341,7 +11343,7 @@ function framingCallouts(cards, wsCards, a) {
   const out = new Map;
   for (const c of cards) {
     for (const co of enhanceCardCallouts(c, cardCallouts(c, wsCards), wsCards)) {
-      out.set(`${co.kind}|${co.headline ?? co.text}`, { key: `${c.id}:${co.kind}`, kind: co.kind, tone: co.tone, text: co.text, title: null, headline: co.headline, detail: co.detail, ask: needsInput(c) ? c : null });
+      out.set(`${co.kind}|${co.headline ?? co.text}|${co.detail ?? ""}`, { key: `${c.id}:${co.kind}`, kind: co.kind, tone: co.tone, text: co.text, title: null, headline: co.headline, detail: co.detail, ask: needsInput(c) ? c : null });
     }
   }
   const aco = a ? arenaCallout(a) : null;
@@ -14752,7 +14754,7 @@ function ArenaLedger({ view, arena, ui }) {
             children: view.title
           }, "t"),
           /* @__PURE__ */ jsx42("span", {
-            className: "fc-sb-pill",
+            className: "fc-sb-lpill",
             "data-tone": view.pill.tone,
             title: view.pill.title,
             children: view.pill.text
@@ -14781,7 +14783,27 @@ function ArenaLedger({ view, arena, ui }) {
 
 // desktop-src/views/sidebar/InitiativeFramingStrip.tsx
 import { jsx as jsx43, jsxs as jsxs40 } from "react/jsx-runtime";
-function foldToggle(view, open, bodyId, onToggle) {
+function foldSteps(view, shared) {
+  if (!view.steps.length)
+    return [/* @__PURE__ */ jsx43("span", {
+      className: "fc-sb-step",
+      "data-tone": "wait",
+      children: plural(shared, "shared card", "shared cards")
+    }, "n")];
+  return view.steps.map((i) => /* @__PURE__ */ jsxs40("span", {
+    className: "fc-sb-step",
+    "data-step": i.key,
+    "data-tone": i.tone,
+    children: [
+      /* @__PURE__ */ jsx43("span", {
+        className: "fc-sb-sdot",
+        "aria-hidden": "true"
+      }),
+      i.label
+    ]
+  }, i.key));
+}
+function foldToggle(view, shared, open, bodyId, onToggle) {
   return /* @__PURE__ */ jsxs40("button", {
     type: "button",
     className: "fc-sb-frame-fold",
@@ -14792,18 +14814,7 @@ function foldToggle(view, open, bodyId, onToggle) {
     children: [
       /* @__PURE__ */ jsx43("span", {
         className: "fc-sb-frame-steps",
-        children: view.steps.map((i) => /* @__PURE__ */ jsxs40("span", {
-          className: "fc-sb-step",
-          "data-step": i.key,
-          "data-tone": i.tone,
-          children: [
-            /* @__PURE__ */ jsx43("span", {
-              className: "fc-sb-sdot",
-              "aria-hidden": "true"
-            }),
-            i.label
-          ]
-        }, i.key))
+        children: foldSteps(view, shared)
       }, "s"),
       /* @__PURE__ */ jsx43(Icon, {
         name: "chev",
@@ -14901,7 +14912,7 @@ function InitiativeFramingStrip(p) {
     className: "fc-sb-frame",
     "data-open": String(!view.folded),
     "data-attn": p.designState === "awaiting" && p.designCard ? "true" : undefined,
-    children: [view.foldable ? foldToggle(view, p.open, bodyId, p.onToggle) : null, body]
+    children: [view.foldable ? foldToggle(view, p.part.sharedCards.length, p.open, bodyId, p.onToggle) : null, body]
   });
 }
 
@@ -16237,11 +16248,13 @@ function paneWorkstreams(a) {
       onCta: a.showAll
     });
   }
-  const repos = [...byWorkstream].flatMap(([t, cs]) => workstreamRepoCandidates(t, [workstreamMeta(data?.workstreams, t)?.repo], data?.arenas, cs));
+  const own = new Map([...byWorkstream].map(([t, cs]) => [t, workstreamRepoCandidates(t, [workstreamMeta(data?.workstreams, t)?.repo], data?.arenas, cs)]));
+  const all = [...own.values()].flat();
+  const reposOf = (t) => [...own.get(t) ?? [], ...all];
   const ui = { ...a.ui, workstreams: data?.workstreams, arenas: data?.arenas };
-  return groupWorkstreams(byWorkstream, visibleCards, repos, states.byWorkstream).map((ws) => /* @__PURE__ */ jsx48(Workstream, {
+  return groupWorkstreams(byWorkstream, visibleCards, [], states.byWorkstream).map((ws) => /* @__PURE__ */ jsx48(Workstream, {
     ctx,
-    ws,
+    ws: { ...ws, name: wsName(ws.workstream, reposOf(ws.workstream)) },
     ui
   }, ws.workstream || "__ungrouped"));
 }

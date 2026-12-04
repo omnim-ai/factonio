@@ -2,6 +2,7 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import type { MouseEvent } from 'react'
 import { Icon } from '../../components/Icons'
 import { domToken } from '../../pure/barrier'
+import { plural } from '../../pure/formatters'
 import { buildFramingView } from '../../pure/framing'
 import type { FramingCallout, FramingViewModel } from '../../pure/framing'
 import type { computeWorkstreamArenas, workstreamMode } from '../../pure/panels'
@@ -29,14 +30,18 @@ export interface FramingStripProps {
   ui: LedgerUi
 }
 
-function foldToggle(view: FramingViewModel, open: boolean, bodyId: string, onToggle: () => void) {
+// Without Define/Design steps the toggle names the shared card count, so it is never icon-only.
+function foldSteps(view: FramingViewModel, shared: number) {
+  if (!view.steps.length) return [<span key="n" className="fc-sb-step" data-tone="wait">{plural(shared, 'shared card', 'shared cards')}</span>]
+  return view.steps.map(i => <span key={i.key} className="fc-sb-step" data-step={i.key} data-tone={i.tone}>
+    <span className="fc-sb-sdot" aria-hidden="true" />
+    {i.label}
+  </span>)
+}
+
+function foldToggle(view: FramingViewModel, shared: number, open: boolean, bodyId: string, onToggle: () => void) {
   return <button key="fold" type="button" className="fc-sb-frame-fold" data-action="toggle-frame" aria-expanded={open ? 'true' : 'false'} aria-controls={open ? bodyId : undefined} onClick={onToggle}>
-    <span key="s" className="fc-sb-frame-steps">
-      {view.steps.map(i => <span key={i.key} className="fc-sb-step" data-step={i.key} data-tone={i.tone}>
-        <span className="fc-sb-sdot" aria-hidden="true" />
-        {i.label}
-      </span>)}
-    </span>
+    <span key="s" className="fc-sb-frame-steps">{foldSteps(view, shared)}</span>
     <Icon key="c" name="chev" className="fc-sb-chev" />
   </button>
 }
@@ -87,6 +92,6 @@ export function InitiativeFramingStrip(p: FramingStripProps) {
       ]}
     </div>
   return <div className="fc-sb-frame" data-open={String(!view.folded)} data-attn={p.designState === 'awaiting' && p.designCard ? 'true' : undefined}>
-    {[view.foldable ? foldToggle(view, p.open, bodyId, p.onToggle) : null, body]}
+    {[view.foldable ? foldToggle(view, p.part.sharedCards.length, p.open, bodyId, p.onToggle) : null, body]}
   </div>
 }

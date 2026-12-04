@@ -8,7 +8,7 @@ import { cardTimerAnchorMs } from '../../pure/cardTimers'
 import { NO_LIVE_DETAIL, hasLiveChecks, liveDetailActive } from '../../pure/checkTimers'
 import type { LiveDetail } from '../../pure/checkTimers'
 import { CARDS_POLL_MS, LIVE_CHECKS_POLL_MS, LIVE_TICK_MS, TRAIL_LIMIT } from '../../pure/constants'
-import { groupBy } from '../../pure/formatters'
+import { groupBy, wsName } from '../../pure/formatters'
 import { workstreamRepoCandidates } from '../../pure/framing'
 import { shouldPollLegacySidebarTrail } from '../../pure/sidebarTrail'
 import { SIDEBAR_FILTERS, canonicalSidebarPayload, filterWorkstreamSummaries, hotAttention, isWorkstreamsSummaryPayload, shouldFallbackToCards, sidebarCards, sidebarWorkstreamsRequest, summaryFilterCounts, summaryHasLiveChecks, workstreamFilterCounts } from '../../pure/sidebar'
@@ -132,10 +132,14 @@ function paneWorkstreams(a: PaneBodyArgs): ReactNode {
   if (!visibleCards.length) {
     return <SidebarEmpty icon="filter" title="No active workstreams" text={`Every workstream in this scope is complete (${scoped.length} cards).`} cta="Show all" onCta={a.showAll} />
   }
-  const repos = [...byWorkstream].flatMap(([t, cs]) => workstreamRepoCandidates(t, [workstreamMeta(data?.workstreams, t)?.repo], data?.arenas, cs))
+  // A workstream's own repos match first, so an overlapping sibling repo (`acme/a-b` vs `acme/a`) cannot win;
+  // sibling repos still strip the prefix of workstreams with no repo of their own.
+  const own = new Map([...byWorkstream].map(([t, cs]) => [t, workstreamRepoCandidates(t, [workstreamMeta(data?.workstreams, t)?.repo], data?.arenas, cs)]))
+  const all = [...own.values()].flat()
+  const reposOf = (t: string) => [...(own.get(t) ?? []), ...all]
   const ui: SidebarUi = { ...a.ui, workstreams: data?.workstreams, arenas: data?.arenas }
-  return groupWorkstreams(byWorkstream, visibleCards, repos, states.byWorkstream).map((ws: ReturnType<typeof groupWorkstreams>[number]) =>
-    <Workstream key={ws.workstream || '__ungrouped'} ctx={ctx} ws={ws} ui={ui} />
+  return groupWorkstreams(byWorkstream, visibleCards, [], states.byWorkstream).map((ws: ReturnType<typeof groupWorkstreams>[number]) =>
+    <Workstream key={ws.workstream || '__ungrouped'} ctx={ctx} ws={{ ...ws, name: wsName(ws.workstream, reposOf(ws.workstream)) }} ui={ui} />
   )
 }
 

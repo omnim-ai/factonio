@@ -166,12 +166,12 @@ export function arenaLedger(a: WorkstreamArena, wsCards: Card[]): ArenaLedgerVie
 
 const phaseRank = (c: Card) => PHASE_RANK[normalizeWirePhase(c.phase)] ?? 5
 
-// Every framing card's callouts (once per kind and text), then the arena's.
+// Every framing card's callouts (once per kind, headline or text, and detail), then the arena's.
 function framingCallouts(cards: Card[], wsCards: Card[], a: WorkstreamArena | null): FramingCallout[] {
   const out = new Map<string, FramingCallout>()
   for (const c of cards) {
     for (const co of enhanceCardCallouts(c, cardCallouts(c, wsCards), wsCards)) {
-      out.set(`${co.kind}|${co.headline ?? co.text}`, { key: `${c.id}:${co.kind}`, kind: co.kind, tone: co.tone, text: co.text, title: null, headline: co.headline, detail: co.detail, ask: needsInput(c) ? c : null })
+      out.set(`${co.kind}|${co.headline ?? co.text}|${co.detail ?? ''}`, { key: `${c.id}:${co.kind}`, kind: co.kind, tone: co.tone, text: co.text, title: null, headline: co.headline, detail: co.detail, ask: needsInput(c) ? c : null })
     }
   }
   const aco = a ? arenaCallout(a) : null

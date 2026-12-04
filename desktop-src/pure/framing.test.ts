@@ -200,6 +200,9 @@ describe('framing callouts', () => {
     const c = card({ id: 's', phase: 'define', status: 'blocked', block_kind: 'needs_input', block_reason: 'raw', attention_summary: { kind: 'card_attention', headline: 'Pick a retention', detail: 'Choose 7d or 30d.' } })
     const [co] = buildFramingView(part([c]), MODE, null, [c], null).callouts
     expect([co?.headline, co?.detail, co?.text]).toEqual(['Pick a retention', 'Choose 7d or 30d.', 'raw'])
+    const sum = (id: string, detail: string) => card({ id, phase: 'define', status: 'blocked', block_kind: 'needs_input', block_reason: 'raw', attention_summary: { kind: 'card_attention', headline: 'Pick a retention', detail } })
+    const [a, b, dup] = [sum('a', 'Choose 7d or 30d.'), sum('b', 'Keep audit rows?'), sum('d', 'Keep audit rows?')]
+    expect(buildFramingView(part([a, b, dup]), MODE, null, [a, b, dup], null).callouts.map(x => [x.detail, x.ask?.id])).toEqual([['Choose 7d or 30d.', 'a'], ['Keep audit rows?', 'd']])
   })
 })
 

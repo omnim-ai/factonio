@@ -475,6 +475,18 @@ describe('framing Inline Ledger', () => {
     expect([get(tree, byAttr('data-action', 'toggle-frame')).props['aria-expanded'], ledgerRows(tree).map(r => r[1])]).toEqual(['true', ['Define', 'Design']])
   })
 
+  test('a fold without Define/Design steps names its shared cards, never an icon-only toggle', () => {
+    const m = mountWith('feature', [
+      c({ id: 'fx', phase: 'other', title: 'x' }),
+      c({ id: 'fi', phase: 'implement', title: '[implement] x', pr: pr(5), at: 2 }),
+    ])
+    expect(normText(get(m.render(), byAttr('data-action', 'toggle-frame')))).toBe('1 shared card')
+  })
+
+  test('the ledger status pill has its own class, leaving the scope-filter .fc-sb-pill rule unique', () => {
+    expect([STYLES.match(/\.fc-sb-pill \{/g)?.length, STYLES.includes('.fc-sb-lpill[data-tone="bad"]')]).toEqual([1, true])
+  })
+
   test('framing styles: per-row clipped 1.5px sweep, narrow-rail model hiding and no outer frame sweep', () => {
     expect(STYLES).toContain('.fc-sb-lg-row .fc-vf-sweep { height: 1.5px; }')
     expect(STYLES).toMatch(/@container fc-sb \(max-width: 275px\) \{\s*\.fc-sb-lg-model \{ display: none; \}/)

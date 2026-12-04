@@ -328,6 +328,7 @@ describe('verdicts, grouping, workspaces', () => {
     expect(wsName('x-fix', ['../x', 'x/..', null, undefined])).toEqual({ repo: null, slug: 'x-fix' })
     expect(wsName('x--fix', ['x/..'])).toEqual({ repo: null, slug: 'x--fix' })
     expect(wsName('-x-fix', ['../x'])).toEqual({ repo: null, slug: '-x-fix' })
+    expect(wsName('acme-my--repo-fix', ['acme/my--repo'])).toEqual({ repo: 'my--repo', slug: 'fix' })
   })
 
   test('kebabSlug mirrors validators.make_workstream', () => {
