@@ -1,0 +1,185 @@
+"""Stack Pack conformance suite: the shared `tests/contracts/stack_pack_contract.py` contract run against every
+checked-in ``adapters/stacks/*.yaml`` pack, plus the explicit loader, its strict stdlib grammar, the
+`STACK_PACK_REGISTRY` and the zero-I/O registry-derived `harness_profiles` surface."""
+
+from __future__ import annotations
+
+import ast
+import dataclasses
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from typing import Any
+from unittest import mock
+
+from tests._env import PLUGIN_ROOT
+from tests.contracts.stack_pack_contract import PACK_DIR, StackPackContract, yaml_loaders
+
+if str(PLUGIN_ROOT.parent) not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+
+from factonio import harness_profiles as hp  # noqa: E402
+from factonio.adapters import stacks  # noqa: E402
+from factonio.ports import StackHookDefault, StackPack  # noqa: E402
+from factonio.registries import STACK_PACK_REGISTRY, Registry  # noqa: E402
+
+BUILTIN_IDS = ("python", "js_ts", "go", "rust", "jvm", "dotnet", "ruby", "php", "elixir", "cpp", "generic")
+
+
+def _contract_case(pack_file: str) -> type[unittest.TestCase]:
+    name = f"TestStackPackContract_{Path(pack_file).stem}"
+    return type(name, (StackPackContract, unittest.TestCase), {"pack_file": pack_file, "__module__": __name__})
+
+
+for _file in stacks.BUILTIN_STACK_PACK_FILES:
+    _case = _contract_case(_file)
+    globals()[_case.__name__] = _case
+
+
+class TestBuiltinStackPackLoader(unittest.TestCase):
+    def test_explicit_file_tuple_covers_exactly_the_checked_in_packs_in_registry_order(self) -> None:
+        self.assertEqual(stacks.BUILTIN_STACK_PACK_FILES, tuple(f"{i}.yaml" for i in BUILTIN_IDS))
+        self.assertEqual(sorted(p.name for p in PACK_DIR.iterdir() if p.suffix in (".yaml", ".yml")),
+                         sorted(stacks.BUILTIN_STACK_PACK_FILES))
+        self.assertEqual(STACK_PACK_REGISTRY.ids(), BUILTIN_IDS)
+        self.assertEqual(len(set(STACK_PACK_REGISTRY.ids())), len(BUILTIN_IDS))
+
+    def test_loader_never_globs_or_discovers_plugins(self) -> None:
+        source = (PACK_DIR / "__init__.py").read_text(encoding="utf-8")
+        for banned in ("glob(", "iterdir(", "listdir(", "scandir(", "entry_points", "pluggy", "import_module"):
+            self.assertNotIn(banned, source)
+
+    def test_registration_is_idempotent_and_conflicting_packs_raise(self) -> None:
+        before = STACK_PACK_REGISTRY.items()
+        stacks.register_builtin_stack_packs()
+        self.assertEqual(STACK_PACK_REGISTRY.items(), before)
+        changed = dataclasses.replace(STACK_PACK_REGISTRY.get("go"), label="Golang")
+        with self.assertRaisesRegex(ValueError, "conflicting stack_pack adapter for id 'go'"):
+            STACK_PACK_REGISTRY.register_once("go", changed)
+
+    def test_every_installed_loader_and_the_stdlib_parser_load_the_same_packs(self) -> None:
+        expected = stacks.load_builtin_stack_packs(stacks.parse_stack_pack_yaml)
+        self.assertEqual(expected, tuple(p for _, p in STACK_PACK_REGISTRY.items()))
+        for name, load in yaml_loaders().items():
+            with self.subTest(loader=name):
+                self.assertEqual(stacks.load_builtin_stack_packs(load), expected)
+
+    def test_bare_python_s_imports_the_packs_with_the_stdlib_parser(self) -> None:
+        code = ("import sys, types, importlib; pkg = types.ModuleType('_sp'); pkg.__path__ = [sys.argv[1]]; "
+                "sys.modules['_sp'] = pkg; s = importlib.import_module('_sp.adapters.stacks'); "
+                "print(s._yaml_loader() is s.parse_stack_pack_yaml, len(s.load_builtin_stack_packs()))")
+        proc = subprocess.run([sys.executable, "-S", "-I", "-c", code, str(PLUGIN_ROOT)], capture_output=True,
+                              text=True, timeout=60, check=False)
+        self.assertEqual((proc.returncode, proc.stdout.strip()), (0, "True 11"), proc.stderr)
+
+    def test_document_shape_fails_closed(self) -> None:
+        good = stacks.parse_stack_pack_yaml((PACK_DIR / "jvm.yaml").read_text(encoding="utf-8"))
+        hook = dict(good["default_hooks"][0])
+        bad_docs: list[Any] = [
+            None, [], {k: v for k, v in good.items() if k != "label"}, good | {"extra": 1},
+            good | {"stack_tokens": "jvm"}, good | {"cache_env": []}, good | {"default_hooks": [hook | {"x": 1}]},
+            good | {"default_hooks": [hook | {"optional": False}]}, good | {"default_hooks": [hook | {"kind": "lint"}]},
+            good | {"cache_env": {"PATH": "{cache_dir}"}}, good | {"regenerable_dirs": [".factonio"]},
+            good | {"optional_hooks": False}, good | {"default_hooks": [hook, hook]}, good | {"id": "Java"},
+        ]
+        for doc in bad_docs:
+            with self.subTest(doc=doc), self.assertRaises(ValueError):
+                stacks.stack_pack_from_document(doc, "jvm.yaml")
+        self.assertEqual(stacks.stack_pack_from_document(good, "jvm.yaml"), STACK_PACK_REGISTRY.get("jvm"))
+
+    def test_file_id_mismatch_and_oversized_files_fail_closed(self) -> None:
+        go = (PACK_DIR / "go.yaml").read_text(encoding="utf-8")
+        with mock.patch.object(Path, "read_bytes", return_value=go.encode()):
+            with self.assertRaisesRegex(ValueError, "declares id 'go'; expected 'rust'"):
+                stacks.load_stack_pack(PACK_DIR / "rust.yaml", stacks.parse_stack_pack_yaml)
+        with mock.patch.object(Path, "read_bytes", return_value=b"#" * (stacks.MAX_PACK_BYTES + 1)):
+            with self.assertRaisesRegex(ValueError, "exceeds"):
+                stacks.load_stack_pack(PACK_DIR / "go.yaml", stacks.parse_stack_pack_yaml)
+
+
+class TestStrictStackPackGrammar(unittest.TestCase):
+    def test_parser_decodes_the_supported_grammar_like_yaml(self) -> None:
+        text = ('# c\n\nid: "x"\nflag: true\nunset: false\nnone: null\nempty: []\nmap: {}\nlist: ["a", "b c"]\n'
+                'cache_env:\n  A_DIR: "{cache_dir}/a"\nhooks:\n  - name: "n"\n    optional: true\n  - name: "m"\n'
+                'bare:\n')
+        want = {"id": "x", "flag": True, "unset": False, "none": None, "empty": [], "map": {}, "list": ["a", "b c"],
+                "cache_env": {"A_DIR": "{cache_dir}/a"}, "hooks": [{"name": "n", "optional": True}, {"name": "m"}],
+                "bare": None}
+        self.assertEqual(stacks.parse_stack_pack_yaml(text), want)
+        for name, load in yaml_loaders().items():
+            with self.subTest(loader=name):
+                self.assertEqual(load(text), want)
+
+    def test_parser_rejects_everything_outside_the_grammar(self) -> None:
+        bad = ['id: python', 'id: "a" # c', 'id: "a\\"b"', 'id: "a"\nid: "b"', "id: 'a'", '\tid: "a"', 'id: 1',
+               'list: ["a",]', 'list: [a]', '  orphan: "x"', 'cache_env:\n  - name: "x"', 'h:\n  A: "x"',
+               'h:\n    name: "x"', 'cache_env:\n  A: "x"\n  A: "y"', 'h:\n  - n: "x"\n    n: "y"', 'id: "a"\r',
+               'Id: "a"', 'id:  "a"', 'off: "a"', 'cache_env:\n  YES: "x"', 'id: &a "x"', 'id: "\u2028"', 'cache_env:\n   A: "x"']
+        for text in bad:
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                stacks.parse_stack_pack_yaml(text)
+
+
+class TestRegistryDerivedHarnessProfiles(unittest.TestCase):
+    def test_legacy_constants_are_derived_from_the_registry(self) -> None:
+        packs = tuple(p for _, p in STACK_PACK_REGISTRY.items())
+        self.assertEqual(hp.STACK_PROFILES, packs)
+        self.assertIs(hp.StackProfile, StackPack)
+        self.assertEqual(hp.OPTIONAL_HOOK_STACKS, tuple(p.id for p in packs if p.optional_hooks))
+        self.assertEqual(hp._OPTIONAL_STACK_HOOKS, tuple(
+            (p.id, h.name, h.kind, h.category, h.capability, h.command, h.description)
+            for p in packs for h in p.default_hooks))
+        self.assertEqual(hp._MUTATION_TEMPLATES, {p.id: p.mutation_template for p in packs if p.mutation_template})
+        self.assertFalse(hasattr(hp, "NOT_A_STACK_CONSTANT"))
+
+    def test_harness_profiles_fail_closed_on_an_empty_registry(self) -> None:
+        with mock.patch.object(STACK_PACK_REGISTRY, "_items", {}):
+            with self.assertRaisesRegex(RuntimeError, "STACK_PACK_REGISTRY is empty"):
+                hp.detect_stack_profiles(["python"], set())
+
+    def test_pure_core_reads_packs_without_io_imports(self) -> None:
+        tree = ast.parse((PLUGIN_ROOT / "harness_profiles.py").read_text(encoding="utf-8"))
+        imported = {a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+        imported |= {n.module.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module}
+        self.assertEqual(imported & {"os", "pathlib", "io", "subprocess", "yaml", "hermes_yaml", "adapters"}, set())
+        self.assertIn("registries", imported)
+
+    def test_merge_stack_pack_metadata_overrides_and_unions(self) -> None:
+        merged = hp.merge_stack_pack_metadata(["rust", "python", "rust"], {
+            "cache_env": {"PIP_CACHE_DIR": "{cache_dir}/mine", "X_HOME": "{cache_dir}"},
+            "regenerable_dirs": ["target", "gen/out"]})
+        self.assertEqual(merged["cache_env"], {"CARGO_TARGET_DIR": "{cache_dir}/cargo-target",
+                                               "PIP_CACHE_DIR": "{cache_dir}/mine", "UV_CACHE_DIR": "{cache_dir}/uv",
+                                               "MYPY_CACHE_DIR": "{cache_dir}/mypy", "RUFF_CACHE_DIR": "{cache_dir}/ruff",
+                                               "X_HOME": "{cache_dir}"})
+        self.assertEqual(merged["regenerable_dirs"], sorted({*STACK_PACK_REGISTRY.get("python").regenerable_dirs,
+                                                             "target", "gen/out"}))
+        self.assertEqual(hp.merge_stack_pack_metadata([], None), {"cache_env": {}, "regenerable_dirs": []})
+        for bad in ({"cache_env": None}, {"regenerable_dirs": None}, {"cache_env": {"GIT_DIR": "{cache_dir}"}},
+                    {"regenerable_dirs": ["../x"]}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                hp.merge_stack_pack_metadata(["python"], bad)
+        with self.assertRaises(KeyError):
+            hp.merge_stack_pack_metadata(["cobol"], {})
+
+
+class TestStackPackRegistry(unittest.TestCase):
+    def test_stack_pack_ids_allow_underscores_but_forge_ids_do_not(self) -> None:
+        packs: Registry[StackPack] = Registry("stack_pack", id_re=STACK_PACK_REGISTRY.id_re)
+        packs.register("js_ts", STACK_PACK_REGISTRY.get("js_ts"))
+        forges: Registry[Any] = Registry("forge")
+        with self.assertRaisesRegex(ValueError, r"forge adapter id must match \[a-z\]\[a-z0-9-\]\{0,31\}"):
+            forges.register("js_ts", object())
+
+    def test_hook_default_is_a_plain_frozen_record(self) -> None:
+        hook = StackHookDefault("lint-x", "static_check", "x", "code_health_tools", "x", "X.")
+        self.assertIs(hook.optional, True)
+        pack = StackPack("x", "X", cache_env={"A_DIR": "{cache_dir}"})
+        self.assertEqual(dict(pack.cache_env), {"A_DIR": "{cache_dir}"})
+        with self.assertRaises(TypeError):
+            pack.cache_env["B"] = "y"  # type: ignore[index]
+
+
+if __name__ == "__main__":
+    unittest.main()

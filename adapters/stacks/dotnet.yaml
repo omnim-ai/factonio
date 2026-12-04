@@ -1,0 +1,26 @@
+# Built-in `dotnet` Stack Pack: declarative fallback metadata loaded by adapters/stacks/__init__.py.
+# Strict grammar: every string is double-quoted (see `parse_stack_pack_yaml`).
+id: "dotnet"
+label: ".NET"
+stack_tokens: ["dotnet"]
+manifests: ["*.sln", "*.csproj", "*.fsproj"]
+optional_hooks: true
+default_hooks:
+  - name: "format-dotnet"
+    kind: "static_check"
+    command: "dotnet format --verify-no-changes"
+    category: "code_health_tools"
+    capability: "dotnet-format"
+    description: "dotnet format verification (no pending edits)."
+    optional: true
+  - name: "property-tests-dotnet"
+    kind: "property_test"
+    command: "dotnet test"
+    category: "property_frameworks"
+    capability: "fscheck"
+    description: "FsCheck properties run by dotnet test."
+    optional: true
+cache_env:
+  NUGET_PACKAGES: "{cache_dir}/nuget"
+regenerable_dirs: ["bin", "obj"]
+mutation_template: "dotnet stryker"

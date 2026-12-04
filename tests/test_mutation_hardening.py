@@ -478,7 +478,7 @@ class TestForgePortHardening(unittest.TestCase):
         from factonio import ports
 
         shapes = [v for v in vars(ports).values() if dataclasses.is_dataclass(v)]
-        self.assertEqual(len(shapes), 14)
+        self.assertEqual(len(shapes), 16)
         for shape in shapes:
             self.assertTrue(shape.__dataclass_params__.frozen, shape.__name__)
         defaults = {f"{s.__name__}.{f.name}": f.default for s in shapes for f in dataclasses.fields(s)
@@ -487,7 +487,8 @@ class TestForgePortHardening(unittest.TestCase):
             "RepoIdentity.local_only": False, "ReviewThread.is_review_bot": False, "ChangeState.draft": False,
             "CreateChangeReq.draft": False, "ChangeSummary.draft": False, "LandReq.delete_branch": False,
             "CloseChangeReq.delete_branch": False, "CloseChangeResult.already_closed": False,
-            "DoctorCheck.required": True, "ChangeCheck.optional": False,
+            "DoctorCheck.required": True, "ChangeCheck.optional": False, "StackHookDefault.optional": True,
+            "StackPack.optional_hooks": False,
         })
         repo = ports.RepoIdentity("github", None, "a/b", "a-b")
         with self.assertRaises(dataclasses.FrozenInstanceError):

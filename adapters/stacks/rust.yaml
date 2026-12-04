@@ -1,0 +1,12 @@
+# Built-in `rust` Stack Pack: declarative fallback metadata loaded by adapters/stacks/__init__.py.
+# Strict grammar: every string is double-quoted (see `parse_stack_pack_yaml`).
+id: "rust"
+label: "Rust"
+stack_tokens: ["rust"]
+manifests: ["Cargo.toml"]
+optional_hooks: false
+default_hooks: []
+cache_env:
+  CARGO_TARGET_DIR: "{cache_dir}/cargo-target"
+regenerable_dirs: ["target"]
+mutation_template: "cargo mutants --in-place"

@@ -1,0 +1,13 @@
+# Built-in `go` Stack Pack: declarative fallback metadata loaded by adapters/stacks/__init__.py.
+# Strict grammar: every string is double-quoted (see `parse_stack_pack_yaml`).
+id: "go"
+label: "Go"
+stack_tokens: ["go"]
+manifests: ["go.mod", "go.work"]
+optional_hooks: false
+default_hooks: []
+cache_env:
+  GOCACHE: "{cache_dir}/go-build"
+  GOMODCACHE: "{cache_dir}/go-mod"
+regenerable_dirs: []
+mutation_template: "gremlins unleash"

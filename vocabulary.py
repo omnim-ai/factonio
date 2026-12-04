@@ -49,6 +49,11 @@ ARENA_TARGETS: tuple[str, ...] = ("define", "design")
 HOOK_KINDS: tuple[str, ...] = (
     "static_check", "architecture", "code_health", "property_test", "mutation", "formal_spec", "visual_diff", "custom",
 )
+# Verification capability categories `harness_profiles` detects and a `ports.StackHookDefault` names.
+CAPABILITY_CATEGORIES: tuple[str, ...] = (
+    "typecheckers", "db_schemas", "architecture_linters", "property_frameworks", "code_health_tools",
+    "formal_verifiers", "mutation_tools",
+)
 # Schema v1 hook kinds that schema v2 refuses on live manifests (decision d_878d99b03add).
 DEPRECATED_HOOK_KINDS: frozenset[str] = frozenset({"invariant"})
 

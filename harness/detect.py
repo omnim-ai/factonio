@@ -10,9 +10,7 @@ from typing import Any, Callable
 from ..harness_profiles import (
     CI_VERIFY_RE,
     LOCAL_INSTALL_PATHS,
-    STACK_PROFILES,
     STACK_DOC_NAMES,
-    OPTIONAL_HOOK_STACKS,
     detect_capabilities,
     detect_node_package_manager,
     detect_python_setup_command,
@@ -25,17 +23,40 @@ from ..harness_profiles import (
     extract_justfile_targets,
     extract_workflow_run_commands,
     matched_manifests,
+    merge_stack_pack_metadata,
     node_script_command,
     node_setup_command,
     parse_cargo_workspaces,
     parse_go_work_uses,
     parse_package_json_workspaces,
+    optional_hook_stacks,
     parse_pnpm_workspace_yaml,
     scoped_command_body,
     stack_commands,
+    stack_packs,
 )
 from .runtime import facade, list_repo_files, load_json, load_toml, path_is_file, read_text
-from .schema import LANG_BY_EXT, SCAN_EXTS, SOURCE_EXTS, TEST_DIRS, as_dict, slug_id, unique_id
+from .schema import (
+    HARNESS_DIR_NAME,
+    HARNESS_JSON_NAME,
+    LANG_BY_EXT,
+    SCAN_EXTS,
+    SOURCE_EXTS,
+    TEST_DIRS,
+    as_dict,
+    pruned_path_filter,
+    slug_id,
+    unique_id,
+)
+
+STACK_METADATA_KEYS: tuple[str, ...] = ("cache_env", "regenerable_dirs")
+
+
+def harness_stack_metadata(root: Path) -> dict[str, Any]:
+    """The ``cache_env`` / ``regenerable_dirs`` keys a readable ``.factonio/harness.json`` declares (else ``{}``);
+    their values are validated later by `merge_stack_pack_metadata`, so an invalid declaration fails closed."""
+    manifest = load_json(root / HARNESS_DIR_NAME / HARNESS_JSON_NAME)
+    return {key: manifest[key] for key in STACK_METADATA_KEYS if key in manifest}
 
 
 HTTP_VERBS = "get|post|put|patch|delete|head|options"
@@ -306,8 +327,9 @@ def profile_optional_stack_manifests(root: Path, file_set: set[str], manifests: 
     """Root JVM / .NET / Ruby / PHP / Elixir / C++ manifests: stack token and setup / build / test / lint."""
     root_names = {f for f in file_set if "/" not in f} | dir_markers(file_set, "")
     docs = {name: load_stack_doc(root / name) for name in STACK_DOC_NAMES if name in root_names}
-    for profile in STACK_PROFILES:
-        found = matched_manifests(profile, root_names) if profile.id in OPTIONAL_HOOK_STACKS else []
+    optional = optional_hook_stacks()
+    for profile in stack_packs():
+        found = matched_manifests(profile, root_names) if profile.id in optional else []
         if not found:
             continue
         manifests.extend(m for m in found if m not in manifests)
@@ -336,7 +358,7 @@ def profile_polyglot_subdirs(root: Path, file_set: set[str], workspaces: list[st
     dirs = sorted({rel.split("/", 1)[0] for rel in file_set if rel.count("/") == 1} | set(workspaces))
     rels = [f"{d}/{n}" for d in dirs for n in STACK_DOC_NAMES if f"{d}/{n}" in file_set][:MAX_POLYGLOT_DOCS]
     docs: dict[str, Any] = {rel: load_stack_doc(root / rel) for rel in rels}
-    tokens = {p.id: p.stack_tokens[0] for p in STACK_PROFILES if p.stack_tokens}
+    tokens = {p.id: p.stack_tokens[0] for p in stack_packs() if p.stack_tokens}
     subdirs = detect_subdir_polyglot(file_set, workspaces, docs)
     for entry in subdirs:
         manifests.extend(m for m in entry["manifests"] if m not in manifests)
@@ -475,7 +497,13 @@ def detect_repo_profile(repo_path: str | Path) -> dict[str, Any]:
     root = Path(repo_path).expanduser().resolve()
     if not root.is_dir():
         raise ValueError(f"Repository path {root} is not a directory")
-    files, truncated = list_repo_files(root)
+    manifest = harness_stack_metadata(root)
+    declared = merge_stack_pack_metadata([], manifest)["regenerable_dirs"]
+    files, truncated = list_repo_files(root, regenerable_dirs=declared)
+    # Prune the regenerable dirs of the stacks the manifests alone match before any further detection.
+    prepass = merge_stack_pack_metadata(detect_stack_profiles([], set(files)), manifest)["regenerable_dirs"]
+    pruned = pruned_path_filter((), prepass)
+    files = [f for f in files if not pruned(f)]
     file_set = set(files)
 
     stack: list[str] = []
@@ -510,6 +538,7 @@ def detect_repo_profile(repo_path: str | Path) -> dict[str, Any]:
         profile_python_defaults(files, pyproject, add_cmd)
     profile_entrypoint_files(files, entrypoints)
     stack_profiles = detect_stack_profiles(stack, file_set)
+    effective = merge_stack_pack_metadata(stack_profiles, manifest)
     capabilities = detect_capabilities(file_set, manifests=capability_manifests(root, file_set, pyproject),
                                        stack_profiles=stack_profiles, which=facade().shutil.which,
                                        local_installs=[p for p in LOCAL_INSTALL_PATHS if path_is_file(root / p)])
@@ -533,6 +562,8 @@ def detect_repo_profile(repo_path: str | Path) -> dict[str, Any]:
         "capabilities": capabilities,
         "workspaces": workspaces,
         "polyglot_subdirs": polyglot,
+        "effective_cache_env": effective["cache_env"],
+        "effective_regenerable_dirs": effective["regenerable_dirs"],
     }
 
 
