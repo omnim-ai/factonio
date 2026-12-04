@@ -1,0 +1,137 @@
+# Factonio Architecture
+
+Factonio is a Hermes Agent plugin that runs a phase-based software factory (Define, optional Design, Build,
+Verify, Merge Gate) over Kanban Cards. This page is the stable C4 Level 1 and Level 2 view plus the placement
+rules the build enforces. Component-level detail (C4 Level 3) is generated on demand, never committed.
+
+- Security boundaries and controls: [THREAT_MODEL.md](THREAT_MODEL.md)
+- Python layering source of truth: [tests/test_architecture_invariants.py](tests/test_architecture_invariants.py)
+- Desktop layering source of truth: [.dependency-cruiser.cjs](.dependency-cruiser.cjs) and
+  [scripts/desktop-sdk-imports.ts](scripts/desktop-sdk-imports.ts)
+- Freshness gate: [.github/workflows/architecture.yml](.github/workflows/architecture.yml) fails a pull request that
+  changes a container, store or seam file below without touching this page (or the `no-arch-change` label).
+
+## System Context (C4 Level 1)
+
+```mermaid
+flowchart LR
+  owner([Owner]) -->|CLI, Desktop UI, chat| factonio[Factonio plugin]
+  factonio -->|plugin API, hooks, kanban_* tools| hermes[Hermes Agent and Kanban]
+  hermes -->|dispatches Cards to| factonio
+  factonio -->|git / gh / glab argv via git_cli.py| forge[(Code Forges)]
+  factonio -->|Worktrees, .factonio/ Harness| repo[(Target Repositories)]
+  hermes -->|model calls| llm[LLM Providers]
+  factonio -.->|design_provider: claude-design only| claude[claude CLI]
+```
+
+| External system | Role | Constraint |
+| --- | --- | --- |
+| Hermes Agent and Kanban | Hosts the plugin, owns profiles, sessions, the Kanban dispatcher and `kanban.db` | Factonio uses public Hermes APIs only; board reads are read-only (see storage below) |
+| Code Forges (GitHub `gh`, GitLab `glab`, local `git`) | Changes, CI status, review threads, merges | Every call is an argv list through [git_cli.py](git_cli.py); forge specifics live behind [ports.py](ports.py) |
+| Target Repositories and `.factonio/` Harness | Code under delivery; Harness hooks, probes and formal models | Harness commands run as the OS user in a throwaway copy at the exact `head_sha` |
+| LLM Providers | Phase models for workers, Verification Panels and summaries | Reached only through Hermes model routing; CI never holds model credentials |
+| `claude` CLI (optional) | Interactive Claude Design for the Design Phase | Probed on `PATH` only when `design_provider: claude-design`; vendor credential stores are never read |
+
+## Containers, Processes & Ownership (C4 Level 2)
+
+```mermaid
+flowchart TB
+  subgraph gateway["Gateway host (long-lived Hermes process)"]
+    runtime["Plugin Runtime: __init__.py register(), hooks, agent tools"]
+    api["Dashboard FastAPI router: dashboard/plugin_api.py"]
+  end
+  subgraph browser["Browser (Hermes Desktop)"]
+    ui["Desktop UI: desktop-src/ bundled to desktop/plugin.js"]
+  end
+  subgraph fresh["Fresh subprocesses"]
+    cli["Owner CLI: hermes factonio (commands.py)"]
+    worker["Headless factonio Worker Profile (Information Barrier)"]
+  end
+  ui -->|/api/plugins/factonio/*| api
+  runtime --> stores[(Plugin data stores)]
+  api --> stores
+  cli --> stores
+  worker -->|factonio_* tools| stores
+  runtime -->|read-only| kanban[(kanban.db)]
+  api -->|read-only| kanban
+  worker --> wt[(Repo checkouts and Worktrees)]
+```
+
+| Container | Process boundary | Responsibility |
+| --- | --- | --- |
+| Plugin Runtime ([__init__.py](__init__.py), [agent_tools.py](agent_tools.py)) | Long-lived Gateway host | Registers hooks, agent tools and the CLI; dispatch-tick watchdog and summary drain; `pre_tool_call` approval gate for publish and merge |
+| Dashboard FastAPI router ([dashboard/plugin_api.py](dashboard/plugin_api.py)) | Long-lived Gateway host | Read-mostly JSON API at `/api/plugins/factonio/`; scrubs `holdout` text and Hermes home paths from every response |
+| Desktop UI ([desktop-src/index.tsx](desktop-src/index.tsx) -> `desktop/plugin.js`) | Browser renderer | Zero-build bundle on public `@hermes/plugin-sdk` surfaces; narrows untrusted JSON, never renders HTML |
+| Owner CLI ([commands.py](commands.py)) | Fresh subprocess per `hermes factonio ...` | Owner actions such as `init`, `add`, `start`, `status`, `trail`, `harness`, `publish-pr` and `merge-pr` |
+| Worker Profile (`factonio`) | Fresh headless subprocess per Kanban Card | Runs one Phase skill in a Worktree; the Information Barrier hides `holdout/` from Design, Build, Code Check and Formal Check, and source and diffs from Behavior Check |
+
+### Storage Write Ownership
+
+| Store | Location | Writer | Readers |
+| --- | --- | --- | --- |
+| `kanban.db` | Hermes home | Hermes Agent (Factonio only through public Kanban APIs) | Factonio, read-only `mode=ro` via [store_kanban.py](store_kanban.py) |
+| `trail.db` (Decision Trail) | `<HERMES_HOME>/plugin-data/factonio/` | [trail/store.py](trail/store.py), append-only | CLI, Dashboard, Orchestrator |
+| `summaries.db` | `<HERMES_HOME>/plugin-data/factonio/` | [summaries/store.py](summaries/store.py) (queue + cache) | Dashboard, Desktop UI via API |
+| `repos.json` and `config.yaml` | Plugin data / root Hermes home | [config.py](config.py) atomic writes | Every layer through `config` |
+| `runs/` | `<HERMES_HOME>/plugin-data/factonio/runs/<workstream>/` | Orchestrator and Define/Design workers (`spec.md`, `holdout/`, `design/`) | Workers within their Information Barrier |
+| Repo checkouts and Worktrees | `<repos_root>/<owner>/<name>` and its Worktrees | [repos/](repos/__init__.py) operations and Build workers | Mechanical Verification copies at `head_sha` |
+
+## Enforced Layering & Placement Rules
+
+### Python layers
+
+A module imports only from its own layer or a layer below; cycles (including lazy imports) fail the build.
+`MODULE_LAYERS` in [tests/test_architecture_invariants.py](tests/test_architecture_invariants.py) assigns every
+production component, and an unmapped component fails closed.
+
+| Layer | Holds | Placement rule |
+| --- | --- | --- |
+| Foundation | Vocabularies, validators, subprocess and Kanban seams, ports and registries | Stdlib-first, no upward imports, zero policy duplication |
+| Config & Storage | Settings, `trail.db` and `summaries.db` stores | Owns persistence; fails closed on corrupt or unreadable stores |
+| Pure Core | Verification, Formal Check, Harness, Arena, metrics | Decisions and state transitions; I/O imports only under the shrink-only `PURE_CORE_RATCHET` |
+| Domain Operations | Repositories, Orchestrator, issues, watchdog, summary hooks | Compose core decisions with forge and storage effects |
+| Adapters | CLI, agent tools, Dashboard router, forge adapters, root `__init__` | Gather inputs, call the core, render; no shadow policy |
+
+Forge adapters ([adapters/](adapters/__init__.py)) are registered explicitly in code and reached only through
+`registries.FORGE_REGISTRY` and the `ports.ForgeAdapter` protocol, never imported by core modules.
+
+### Desktop layers
+
+```text
+index.tsx -> views/ -> components/ -> api/ -> pure/ | styles/ | types/
+```
+
+- Strictly downward and acyclic, enforced by [.dependency-cruiser.cjs](.dependency-cruiser.cjs) (`bun run desktop:arch`).
+- `pure/` is I/O-, React-, DOM- and SDK-free; host externals (`react`, `@hermes/plugin-sdk`) enter as runtime
+  values only through `api/`, enforced on the AST by [scripts/desktop-sdk-imports.ts](scripts/desktop-sdk-imports.ts).
+- `desktop/plugin.js` is generated: edit `desktop-src/` and run `bun run build:desktop`.
+
+### Single-Source Seams
+
+| Seam | Owns | Never |
+| --- | --- | --- |
+| [vocabulary.py](vocabulary.py) | Canonical Phase, policy, Verdict and Workstream vocabularies and barrier text helpers | Redefine a vocabulary elsewhere |
+| [validators.py](validators.py) | Boundary validation and identifier normalization (`FULL_SHA_RE`) | Coerce invalid input in an adapter |
+| [git_cli.py](git_cli.py) | Every `git` / `gh` / `glab` subprocess call | Shell strings or ad hoc `subprocess` calls |
+| [store_kanban.py](store_kanban.py) | Locating and opening `kanban.db` read-only; `tenant` -> `workstream` translation | Raw Kanban DML from Factonio |
+| [ports.py](ports.py) + [registries.py](registries.py) | Forge Adapter protocol, normalized shapes and explicit registries | Runtime plugin discovery or core imports of concrete adapters |
+
+## Component Map (On-Demand C4 Level 3)
+
+`tools/generate_arch_map.py` derives the component map from the code itself: it reads `LAYER_ORDER`,
+`MODULE_LAYERS` and `PURE_CORE_RATCHET` from the invariants test via AST (never importing it), scans production
+imports, and fails closed on unmapped components, cycles or upward edges.
+
+```bash
+python3 tools/generate_arch_map.py                         # Markdown: backbone spine, wiring, hubs, inventory
+python3 tools/generate_arch_map.py --focus orchestrator    # one component: internal DAG, callers, callees
+python3 tools/generate_arch_map.py --json                  # deterministic machine-readable report
+python3 -S tools/generate_arch_map.py --no-desktop --json  # stdlib-only, skip the Desktop scan
+python3 tools/generate_arch_map.py --require-desktop       # fail unless depcruise scans desktop-src/
+python3 tools/generate_arch_map.py --out <path>            # write atomically instead of stdout
+python3 tools/generate_arch_map.py --repo <path>           # map another checkout
+```
+
+The Level 3 map is generated rather than committed because it changes with nearly every pull request: a
+committed copy would go stale or cause merge churn between parallel Units, while the generator is always
+exact for the checkout it runs on. CI runs it on every pull request, so a layering violation fails there first.

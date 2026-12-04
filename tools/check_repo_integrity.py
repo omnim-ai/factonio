@@ -6,7 +6,8 @@ Validates:
 - plugin.yaml `provides_hooks` in exact parity with the hooks `__init__.py` registers
 - dashboard/manifest.json structure and version parity with plugin.yaml
 - All bundled skills/*/SKILL.md YAML frontmatter
-- Local Markdown links and image paths in README.md, GLOSSARY.md, CONTRIBUTING.md, SECURITY.md, THREAT_MODEL.md, AGENTS.md, and docs/*.md
+- Local Markdown links and image paths in README.md, GLOSSARY.md, CONTRIBUTING.md, SECURITY.md, THREAT_MODEL.md, AGENTS.md, ARCHITECTURE.md, and docs/*.md
+- ARCHITECTURE.md names every Python layer in LAYER_ORDER and points to tools/generate_arch_map.py
 - Standalone reference templates (templates/*.py) exist and parse
 """
 
@@ -162,6 +163,7 @@ def check_markdown_links(errors: list[str]) -> None:
         REPO_ROOT / "SECURITY.md",
         REPO_ROOT / "THREAT_MODEL.md",
         REPO_ROOT / "AGENTS.md",
+        REPO_ROOT / "ARCHITECTURE.md",
         *sorted((REPO_ROOT / "docs").rglob("*.md")),
         *sorted((REPO_ROOT / ".agents" / "skills").glob("*/SKILL.md")),
     ]
@@ -175,6 +177,48 @@ def check_markdown_links(errors: list[str]) -> None:
             _check_target(md_file, match.group(1), errors)
         for match in HTML_SRC_RE.finditer(stripped):
             _check_target(md_file, match.group(1), errors)
+
+
+ARCH_MAP_TOOL = "tools/generate_arch_map.py"
+
+
+def _string_literals(value: ast.expr | None) -> list[str] | None:
+    if not isinstance(value, (ast.Tuple, ast.List)) or not value.elts:
+        return None
+    names = [e.value for e in value.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)]
+    return names if len(names) == len(value.elts) and all(n.strip() for n in names) else None
+
+
+def _extract_layer_order(invariants_path: Path) -> list[str] | None:
+    """`LAYER_ORDER` string literals from the invariants test, read via AST only (the test is never imported)."""
+    try:
+        tree = ast.parse(invariants_path.read_text(encoding="utf-8"), filename=str(invariants_path))
+    except (OSError, UnicodeDecodeError, SyntaxError, ValueError):
+        return None
+    found: list[str] | None = None
+    for node in tree.body:
+        targets = [node.target] if isinstance(node, ast.AnnAssign) else getattr(node, "targets", [])
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and any(
+                isinstance(t, ast.Name) and t.id == "LAYER_ORDER" for t in targets):
+            found = _string_literals(node.value)  # the last top-level binding wins, as at import time
+    return found
+
+
+def check_architecture_doc(errors: list[str]) -> None:
+    """ARCHITECTURE.md must name every Python layer and point to the on-demand component map."""
+    doc = REPO_ROOT / "ARCHITECTURE.md"
+    if not doc.is_file():
+        errors.append("Missing ARCHITECTURE.md")
+        return
+    text = doc.read_text(encoding="utf-8")
+    layers = _extract_layer_order(REPO_ROOT / "tests" / "test_architecture_invariants.py")
+    if layers is None:
+        errors.append("Cannot read a non-empty string-literal LAYER_ORDER from tests/test_architecture_invariants.py")
+    for name in layers or ():
+        if name not in text:
+            errors.append(f"ARCHITECTURE.md does not name layer {name!r} from LAYER_ORDER")
+    if ARCH_MAP_TOOL not in text:
+        errors.append(f"ARCHITECTURE.md does not reference {ARCH_MAP_TOOL}")
 
 
 EXPECTED_TEMPLATES = ("python_architecture_invariants.py",)
@@ -200,13 +244,14 @@ def main() -> int:
     check_dashboard_manifest(errors)
     check_skills(errors)
     check_markdown_links(errors)
+    check_architecture_doc(errors)
     check_templates(errors)
 
     if errors:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)
         return 1
-    print("OK: plugin manifest, hook parity, dashboard manifest, 7 skills, templates, and all local documentation links verified.")
+    print("OK: plugin manifest, hook parity, dashboard manifest, 7 skills, templates, architecture doc parity, and all local documentation links verified.")
     return 0
 
 
