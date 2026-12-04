@@ -721,11 +721,14 @@ def _read_rows_ro(path: Path, sql: str, params: list[Any]) -> Optional[list[sqli
         return None
 
 
-def workstream_repos_from_trail(workstreams: Iterable[str], *, db_path: Optional[Path] = None) -> dict[str, str]:
+def workstream_repos_from_trail(
+    workstreams: Iterable[str], *, db_path: Optional[Path] = None, fail_closed: bool = False
+) -> dict[str, str]:
     """``{workstream: repo_slug}`` from each workstream's newest ``start_workstream`` row with a public, non-empty slug.
 
     Strictly read-only: an absent or unreadable `trail.db` yields ``{}``; barrier-tainted (or already redacted)
-    slugs are skipped.
+    slugs are skipped, or with ``fail_closed`` a tainted newest non-empty slug maps to ``HOLDOUT_REDACTED`` so no
+    older row stands in for it.
     """
     wanted = _wanted_workstreams(workstreams)
     if not wanted:
@@ -739,8 +742,12 @@ def workstream_repos_from_trail(workstreams: Iterable[str], *, db_path: Optional
     repos: dict[str, str] = {}
     for row in rows or []:
         workstream, slug = str(row["workstream"]), str(row["repo_slug"] or "").strip()
-        if workstream not in repos and slug and slug != HOLDOUT_REDACTED and not contains_holdout_reference(slug):
+        if workstream in repos or not slug:
+            continue
+        if slug != HOLDOUT_REDACTED and not contains_holdout_reference(slug):
             repos[workstream] = slug
+        elif fail_closed:
+            repos[workstream] = HOLDOUT_REDACTED
     return repos
 
 

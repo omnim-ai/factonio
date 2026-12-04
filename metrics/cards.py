@@ -48,6 +48,7 @@ from ..verification import (
     text_or_none,
 )
 from ..vocabulary import (
+    HOLDOUT_REDACTED,
     INCONCLUSIVE_VERDICTS,
     PLUGIN_ID,
     REJECT_VERDICTS,
@@ -268,14 +269,15 @@ def _resolve_workstream_repo(
     """Public ``owner/repo`` of the workstream, PR or not: the first `_repo_needles` value that is (or names a
     registered slug of) a valid repo path, else the registered repo whose prefix names the workstream.
 
-    Fails closed to ``None`` when nothing resolves or the first barrier-tainted candidate is reached.
+    Fails closed to ``None`` when nothing resolves or the first barrier-tainted candidate is reached (a
+    ``HOLDOUT_REDACTED`` ``trail_repo`` marks a tainted newest trail slug: no older row or prefix stands in).
     """
     for needle in _repo_needles(cards_for_workstream, trail_repo):
         if needle is None:
             continue
         info = _registered_repo(needle, repos)
         candidate = info.get("repo") if info is not None else needle
-        if contains_holdout_reference(needle) or contains_holdout_reference(candidate):
+        if needle == HOLDOUT_REDACTED or contains_holdout_reference(needle) or contains_holdout_reference(candidate):
             return None
         if (repo := _repo_path(candidate)) is not None:
             return repo
@@ -465,6 +467,7 @@ def _resolve_workstreams(
     registry, default_max = _registry_snapshot() if workstream_ids else ({}, None)
     repos = registry if registry is not None else {}
     trail_repos = _facade().workstream_repos_from_trail(workstream_ids, db_path=trail_db)
+    newest_trail_repos = _facade().workstream_repos_from_trail(workstream_ids, db_path=trail_db, fail_closed=True)
     # Merge correlation spans every workstream card, so closure never depends on the displayed page (`limit`).
     snapshot_rows = [row for snap in snapshots.values() if snap is not None for row in snap[0]]
     merged = _facade().merged_prs_from_trail(
@@ -490,7 +493,8 @@ def _resolve_workstreams(
         # Fail closed before any fallback: an unreadable snapshot, `repos.json` or `trail.db` (governing ``None``).
         stores_readable = snapshot is not None and registry is not None and governing.get(workstream) is not None
         entry["repo"] = (
-            _resolve_workstream_repo(workstream, repo_cards, trail_repos.get(workstream), repos) if stores_readable else None
+            _resolve_workstream_repo(workstream, repo_cards, newest_trail_repos.get(workstream), repos)
+            if stores_readable else None
         )
         entry["max_retries"] = _resolve_repo_max_retries(
             workstream, repo_cards, trail_repos.get(workstream), repos, default_max

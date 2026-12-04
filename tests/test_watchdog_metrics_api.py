@@ -1092,6 +1092,7 @@ class TestWorkstreamEnrichment(unittest.TestCase):
             before = db.read_bytes()
             self.assertEqual(trail.workstream_repos_from_trail(["ws", "ws-leak", "ws-merge", "", "ws-none"]),
                              {"ws": "acme-api", "ws-leak": "acme-ok"})
+            self.assertEqual(trail.workstream_repos_from_trail(["ws", "ws-leak"], fail_closed=True)["ws-leak"], "[redacted]")
             self.assertEqual(db.read_bytes(), before)
             self.assertEqual(trail.workstream_repos_from_trail([]), {})
             corrupt = home / "corrupt.db"

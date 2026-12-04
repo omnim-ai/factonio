@@ -684,6 +684,30 @@ class TestWorkstreamsApi(unittest.TestCase):
             self.assertNotIn("holdout", json.dumps(summary).lower())
             self.assertEqual([p.read_bytes() for p in stores], before)
 
+    def test_pre_pr_repo_fails_closed_when_the_newest_trail_slug_is_tainted(self):
+        from factonio import trail
+
+        slugs = {  # workstream: start_workstream slugs oldest-first, expected repo
+            "ws-newer-taint": (("acme-api", "acme/holdout-x"), None),  # no older public row stands in
+            "acme-api-taint": (("acme/holdout-x",), None),             # nor a valid registered prefix
+            "ws-older-taint": (("acme/holdout-x", "acme-api"), "acme/api"),
+        }
+        with isolated_hermes_home() as home:
+            self._seed_repo_board(home, dict.fromkeys(slugs, ("", None)), {"acme-api": {"repo": "acme/api",
+                                                                                         "max_retries": 2}})
+            for ws, (logged, _want) in slugs.items():
+                for slug in logged:
+                    trail.log_decision("start_workstream", workstream=ws, repo_slug=slug)
+            client = _api_client()
+            expected = {ws: want for ws, (_logged, want) in slugs.items()}
+            summary = client.get("/api/plugins/factonio/workstreams?session_id=sess_r").json()
+            self.assertEqual({w["workstream"]: w["repo"] for w in summary["workstreams"]}, expected)
+            page = client.get("/api/plugins/factonio/cards?session_id=sess_r").json()
+            self.assertEqual({ws: e["repo"] for ws, e in page["workstreams"].items()}, expected)
+            # The retry budget keeps reading the newest *public* trail slug (and the registered prefix).
+            self.assertEqual({ws: e["max_retries"] for ws, e in page["workstreams"].items()}, dict.fromkeys(slugs, 2))
+            self.assertNotIn("holdout", (json.dumps(summary) + json.dumps(page)).lower())
+
     def test_pre_pr_repo_fails_closed_on_each_unreadable_store(self):
         registry = json.dumps({"acme-api": {"repo": "acme/api"}})
         with isolated_hermes_home() as home:
