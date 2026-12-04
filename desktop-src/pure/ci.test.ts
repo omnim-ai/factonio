@@ -191,11 +191,13 @@ describe('deriveGatePill', () => {
     expect(deriveGatePill(cells('pass'), { diff: 'held', bb: 'done' }, snap())).toEqual({ pill: 'Waiting', tone: 'wait' })
     for (const s of ['outdated', 'pending', 'unchecked', 'skipped']) expect(deriveGatePill(cells(s), done, snap()).pill).toBe('Waiting')
   })
-  test('Blocked on any failing cell; amber on Unknown or a human-needed cell; blue only while CI runs', () => {
+  test('Blocked on any failing cell; amber on Outdated, Unknown or a human-needed cell; blue only while CI runs', () => {
     for (const cs of [cells('fail'), cells('pass', 'fail'), cells('pass', 'pass', 'fail'), cells('unknown', 'fail')]) expect(deriveGatePill(cs, done, snap())).toEqual({ pill: 'Blocked', tone: 'bad' })
     expect(deriveGatePill(cells('unknown', 'unknown', 'unknown'), done, snap())).toEqual({ pill: 'Waiting', tone: 'warn' })
     expect(deriveGatePill(cells('pass', 'warn'), done, snap())).toEqual({ pill: 'Waiting', tone: 'warn' })
     expect(deriveGatePill(cells('pass', 'pass', 'warn'), done, snap())).toEqual({ pill: 'Waiting', tone: 'warn' })
+    expect(deriveGatePill(cells('outdated'), done, snap())).toEqual({ pill: 'Waiting', tone: 'warn' })
+    expect(deriveGatePill(cells('outdated', 'unchecked', 'unchecked'), done, null)).toEqual({ pill: 'Waiting', tone: 'warn' })
     expect(deriveGatePill(cells('running'), done, snap())).toEqual({ pill: 'Waiting', tone: 'run' })
     expect(deriveGatePill(cells('pending'), done, snap())).toEqual({ pill: 'Waiting', tone: 'wait' })
   })

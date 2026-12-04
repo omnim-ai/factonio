@@ -1094,13 +1094,14 @@ button.fc-sb-lg-row:hover { background: var(--ui-row-hover-background); }
 .fc-vf-gate::before { top: calc(var(--vf-head-h) / 2); }
 .fc-vf-gate .fc-vf-ck > .v { white-space: normal; overflow-wrap: anywhere; }
 @container fc-sb (min-width: 266px) { .fc-vf-ck-grid[data-cols="2"] { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
-/* gate cell / row states: none + unchecked (neutral), outdated (an earlier head), unknown (forge unreachable), warn (needs a human) */
-.fc-vf-ck[data-state="none"] .fc-sb-i, .fc-vf-ck[data-state="none"] > .v, .fc-vf-ck[data-state="unchecked"] .fc-sb-i, .fc-vf-ck[data-state="unchecked"] > .v,
-.fc-vf-ck[data-state="outdated"] .fc-sb-i, .fc-vf-ck[data-state="outdated"] > .v { color: var(--ui-text-tertiary); font-weight: 500; }
-.fc-vf-ck[data-state="unknown"], .fc-vf-ck[data-state="warn"] { background: color-mix(in srgb, var(--fc-sb-warn) 8%, transparent); }
+/* gate cell / row states: none + unchecked (neutral); amber outdated (an earlier head), unknown (forge unreachable), warn (needs a human) */
+.fc-vf-ck[data-state="none"] .fc-sb-i, .fc-vf-ck[data-state="none"] > .v, .fc-vf-ck[data-state="unchecked"] .fc-sb-i, .fc-vf-ck[data-state="unchecked"] > .v { color: var(--ui-text-tertiary); font-weight: 500; }
+.fc-vf-ck[data-state="outdated"], .fc-vf-ck[data-state="unknown"], .fc-vf-ck[data-state="warn"] { background: color-mix(in srgb, var(--fc-sb-warn) 8%, transparent); }
+.fc-vf-ck[data-state="outdated"] .fc-sb-i, .fc-vf-ck[data-state="outdated"] > .v,
 .fc-vf-ck[data-state="unknown"] .fc-sb-i, .fc-vf-ck[data-state="unknown"] > .v,
 .fc-vf-ck[data-state="warn"] .fc-sb-i, .fc-vf-ck[data-state="warn"] > .v { color: var(--fc-sb-warn-text); font-weight: 600; }
-.fc-vf-ck-row[data-state="none"] .fc-sb-i, .fc-vf-ck-row[data-state="unchecked"] .fc-sb-i, .fc-vf-ck-row[data-state="outdated"] .fc-sb-i { color: var(--ui-text-tertiary); }
+.fc-vf-ck-row[data-state="none"] .fc-sb-i, .fc-vf-ck-row[data-state="unchecked"] .fc-sb-i { color: var(--ui-text-tertiary); }
+.fc-vf-ck-row[data-state="outdated"] .fc-sb-i, .fc-vf-ck-row[data-state="outdated"] .fc-vf-ck-row-val,
 .fc-vf-ck-row[data-state="unknown"] .fc-sb-i, .fc-vf-ck-row[data-state="unknown"] .fc-vf-ck-row-val,
 .fc-vf-ck-row[data-state="warn"] .fc-sb-i, .fc-vf-ck-row[data-state="warn"] .fc-vf-ck-row-val { color: var(--fc-sb-warn-text); font-weight: 600; }
 .fc-vf-ck-row[data-state="pass"] .fc-vf-ck-row-val { color: var(--fc-sb-success-text); }

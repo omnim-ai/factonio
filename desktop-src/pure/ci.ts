@@ -133,14 +133,15 @@ export function deriveBranchCell(raw: unknown): GateCell {
 const CI_CLEAR: ReadonlySet<unknown> = new Set(['pass', 'none'])
 const NOT_READY: ReadonlySet<unknown> = new Set(['fail', 'warn', 'unknown', 'pending', 'running', 'outdated'])
 const AI_PASSED: ReadonlySet<unknown> = new Set(['done', 'fast'])
+const WARN_TONE: ReadonlySet<unknown> = new Set(['outdated', 'unknown', 'warn'])
 
 /** The gate pill: `Blocked` on any failing cell; `Ready` only with CI clear, AI checks passed and the forge's
- *  own confirmed readiness; else `Waiting` (amber when anything is Unknown or needs a human, blue while CI runs). */
+ *  own confirmed readiness; else `Waiting` (amber when anything is Outdated, Unknown or needs a human, blue while CI runs). */
 export function deriveGatePill(cells: readonly GateCell[], flow: Pick<UnitFlow, 'diff' | 'bb'>, snap: ChangeGateSnapshot | null): { pill: string; tone: string } {
   const states = cells.map(c => c.state)
   if (states.includes('fail')) return { pill: 'Blocked', tone: 'bad' }
   if (isReady(states, flow, snap)) return { pill: 'Ready', tone: 'ok' }
-  if (states.includes('unknown') || states.includes('warn')) return { pill: 'Waiting', tone: 'warn' }
+  if (states.some(s => WARN_TONE.has(s))) return { pill: 'Waiting', tone: 'warn' }
   return { pill: 'Waiting', tone: states[0] === 'running' ? 'run' : 'wait' }
 }
 
