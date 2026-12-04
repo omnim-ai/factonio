@@ -1601,9 +1601,20 @@ class TestRetiredTenantInputs(unittest.TestCase):
     # Explicit read-only compatibility helpers fold a pre-rename gateway's wire keys onto the canonical ones.
     DESKTOP_COMPAT_HELPERS = re.compile(r"\b(?:canonicalField|withCanonicalKey|canonicalParam|routeQueryParam)\(")
     _SOURCE_SKIP = {"tests", "node_modules", "__pycache__", "desktop", "templates"}
+    # The one pre-existing visible copy left for follow-up t_95c51393 (no-visual-change Unit): exactly
+    # once, in this file only. Delete this pin when that follow-up rewrites the copy.
+    LEGACY_DESKTOP_COPY = ("desktop-src/pure/trail.ts", "Workstream must be a tenant slug (letters, digits, . _ -).")
+
+    def _desktop_retired_hits(self, rel: str, text: str) -> list[str]:
+        from tests.test_plugin_registration import track4_retired_hits
+
+        pinned_path, pinned_copy = self.LEGACY_DESKTOP_COPY
+        if rel == pinned_path:
+            text = text.replace(pinned_copy, "", 1)  # a duplicate stays and is reported
+        return track4_retired_hits(text, exempt_line=self.DESKTOP_COMPAT_HELPERS)
 
     def test_python_modules_and_desktop_source_have_no_track4_retired_spellings(self):
-        from tests.test_plugin_registration import TRACK4_RETIRED, track4_retired_hits
+        from tests.test_plugin_registration import track4_retired_hits
 
         python = [p for p in sorted(PLUGIN_ROOT.rglob("*.py"))
                   if not any(part in self._SOURCE_SKIP or part.startswith(".")
@@ -1615,16 +1626,30 @@ class TestRetiredTenantInputs(unittest.TestCase):
         for path in python:
             with self.subTest(source=path.relative_to(PLUGIN_ROOT).as_posix()):
                 self.assertEqual(track4_retired_hits(path.read_text(encoding="utf-8")), [])
-        # shortcut: Desktop scans identifiers only; its visible "tenant slug" copy waits for a visual-change Unit.
         for path in desktop:
-            with self.subTest(source=path.relative_to(PLUGIN_ROOT).as_posix()):
-                text = path.read_text(encoding="utf-8")
-                self.assertEqual(track4_retired_hits(text, (TRACK4_RETIRED,), self.DESKTOP_COMPAT_HELPERS), [])
-        self.assertEqual(track4_retired_hits("const by = canonicalField(s, 'by_workstream', 'by_tenant')",
-                                             (TRACK4_RETIRED,), self.DESKTOP_COMPAT_HELPERS), [])
-        self.assertEqual(len(track4_retired_hits("<div data-tenant={ws}>", (TRACK4_RETIRED,),
-                                                 self.DESKTOP_COMPAT_HELPERS)), 1)
+            rel = path.relative_to(PLUGIN_ROOT).as_posix()
+            with self.subTest(source=rel):
+                self.assertEqual(self._desktop_retired_hits(rel, path.read_text(encoding="utf-8")), [])
+        pinned_path, pinned_copy = self.LEGACY_DESKTOP_COPY
+        self.assertEqual((PLUGIN_ROOT / pinned_path).read_text(encoding="utf-8").count(pinned_copy), 1,
+                         "stale legacy-copy pin: remove LEGACY_DESKTOP_COPY once the copy is gone")
 
+    def test_desktop_retired_guard_rejects_new_identifiers_and_prose(self):
+        pinned_path, pinned_copy = self.LEGACY_DESKTOP_COPY
+        line = f"  return bad ? '{pinned_copy}' : null\n"
+        for rel, text in (("desktop-src/views/Board.tsx", 'const label = "Workstream tenant";\n'),
+                          ("desktop-src/pure/cards.ts", 'const error = "Invalid tenant slug";\n'),
+                          ("desktop-src/views/Start.tsx", 'const label = "Workstream kind";\n'),
+                          ("desktop-src/pure/trail.ts", 'const label = "Workstream kind";\n' + line),
+                          ("desktop-src/components/Card.tsx", "<div data-tenant={ws}>\n"),
+                          (pinned_path, line + line),
+                          ("desktop-src/pure/cards.ts", line),
+                          ("desktop-src/pure/trail.ts.bak", line)):
+            with self.subTest(source=rel, text=text):
+                self.assertEqual(len(self._desktop_retired_hits(rel, text)), 1)
+        self.assertEqual(self._desktop_retired_hits(pinned_path, "// ok\n" + line), [])
+        self.assertEqual(self._desktop_retired_hits(
+            "desktop-src/api/cards.ts", "const by = canonicalField(s, 'by_workstream', 'by_tenant')\n"), [])
 
 if __name__ == "__main__":
     unittest.main()
