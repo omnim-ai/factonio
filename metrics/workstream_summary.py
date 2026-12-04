@@ -1205,6 +1205,10 @@ def _public_governing_evidence(decision: Any, ev: Any) -> dict[str, Any]:
     if not isinstance(ev, Mapping):
         return {}
     projected = {key: project(ev.get(key)) for key, project in fields.items()}
+    if decision == "merge_pr" and "change_id" in ev and projected["change_id"] is None:
+        # A present-but-invalid canonical key wins over the legacy one (`merged_prs_from_trail`): never expose
+        # `pr_number` as a usable fallback target.
+        projected["pr_number"] = None
     return {key: value for key, value in projected.items() if value is not None}
 
 

@@ -1151,7 +1151,7 @@ class TestHistoricalMergeRows(unittest.TestCase):
     def test_governing_projection_of_merge_pr_is_numeric_and_path_free(self):
         from factonio.metrics.workstream_summary import public_governing_row
 
-        ev = {"pr_number": 203, "change_id": "feat/x", "repo": "omnim-ai/factonio", "head_sha": "a" * 40,
+        ev = {"pr_number": 203, "repo": "omnim-ai/factonio", "head_sha": "a" * 40,
               "url": "https://github.com/omnim-ai/factonio/pull/203", "worktree": "/home/u/wt"}
         self.assertEqual(public_governing_row({"decision": "merge_pr", "evidence": ev})["evidence"],
                          {"pr_number": 203, "repo": "omnim-ai/factonio",
@@ -1159,6 +1159,12 @@ class TestHistoricalMergeRows(unittest.TestCase):
         for bad in (0, -1, True, "203"):
             self.assertEqual(public_governing_row({"decision": "merge_pr", "evidence": {"pr_number": bad}})["evidence"],
                              {})
+        # A present-but-invalid canonical change_id never leaves a usable legacy pr_number fallback behind.
+        for bad in (None, "feat/x", True, 0, -1, 5.5):
+            ev = {"change_id": bad, "pr_number": 203, "repo": "omnim-ai/factonio"}
+            self.assertEqual(public_governing_row({"decision": "merge_pr", "evidence": ev})["evidence"],
+                             {"repo": "omnim-ai/factonio"}, bad)
+            self.assertIsNone(self._extract("merge_pr", ev), bad)
 
     def test_retired_names_stay_reserved_and_pr_gate_is_routine(self):
         from factonio.trail.decisions import RESERVED_SYSTEM_DECISIONS
