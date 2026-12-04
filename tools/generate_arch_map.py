@@ -15,11 +15,13 @@ from __future__ import annotations
 
 import argparse
 import ast
+import contextlib
 import json
 import os
 import shutil
 import subprocess
 import sys
+import tempfile
 from collections.abc import Container, Iterable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
@@ -696,10 +698,12 @@ def render(args: argparse.Namespace) -> str:
     spec = _read_spec(root)
     sources = discover_sources(root)
     scans = analyze(spec, sources)
+    mode = "off" if args.no_desktop else "require" if args.require_desktop else "auto"
     if args.focus is not None:
         focus = build_focus(spec, sources, scans, args.focus)
+        if mode == "require":
+            scan_desktop(root, mode)
         return _dumps(focus) if args.json else render_focus_markdown(focus)
-    mode = "off" if args.no_desktop else "require" if args.require_desktop else "auto"
     report = {**build_map(spec, sources, scans, scan_desktop(root, mode)), "repo": str(root)}
     return _dumps(report) if args.json else render_markdown(report)
 
@@ -710,12 +714,16 @@ def write_output(text: str, out: str | None) -> int:
         sys.stdout.write(text)
         return 0
     target = Path(out)
-    tmp = target.with_name(f".{target.name}.tmp")
+    tmp: str | None = None
     try:
-        tmp.write_text(text, encoding="utf-8")
+        fd, tmp = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
         os.replace(tmp, target)
     except OSError as exc:
-        tmp.unlink(missing_ok=True)
+        if tmp is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
         print(f"error: cannot write {out}: {exc}", file=sys.stderr)
         return 1
     return 0
@@ -727,7 +735,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="repository root (default: this checkout)")
     parser.add_argument("--out", help="write the output to this path instead of stdout")
     parser.add_argument("--focus", metavar="COMPONENT",
-                        help="map one component's internal modules and external callers/callees (no Desktop scan)")
+                        help="map one component's internal modules and external callers/callees (Desktop is scanned only "
+                             "under --require-desktop)")
     parser.add_argument("--json", action="store_true", help="emit deterministic sorted JSON instead of Markdown")
     desktop = parser.add_mutually_exclusive_group()
     desktop.add_argument("--no-desktop", action="store_true", help="skip the Desktop UI depcruise scan")

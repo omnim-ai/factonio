@@ -7,6 +7,7 @@ import contextlib
 import io
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -411,7 +412,35 @@ class TestArchMapCli(_ArchRepo):
         code, _, err = self.run_map("--no-desktop", "--out", str(self.root / "missing" / "map.md"))
         self.assertEqual(code, 1)
         self.assertIn("cannot write", err)
-        self.assertEqual(list((self.root).glob("**/.map.md.tmp")), [])
+        self.assertEqual(list((self.root).glob("**/.map.md.*tmp")), [])
+
+    def test_out_uses_a_private_temporary_file(self) -> None:
+        out, victim = self.root / "map.md", self.root / "victim.txt"
+        victim.write_text("keep", encoding="utf-8")
+        (self.root / ".map.md.tmp").symlink_to(victim)
+        self.assertEqual(self.run_map("--no-desktop", "--out", str(out))[0], 0)
+        self.assertEqual(victim.read_text(encoding="utf-8"), "keep")
+        self.assertTrue(out.is_file() and not out.is_symlink())
+        (self.root / ".map.md.tmp").unlink()
+        (self.root / ".map.md.tmp").mkdir()
+        self.assertEqual(self.run_map("--no-desktop", "--json", "--out", str(out)), (0, "", ""))
+        self.assertEqual(json.loads(out.read_text(encoding="utf-8"))["mode"], "map")
+        self.assertEqual(sorted(p.name for p in self.root.glob(".map.md*")), [".map.md.tmp"])
+
+    def test_interleaved_out_writers_both_succeed(self) -> None:
+        out, replace, results, calls = self.root / "map.md", os.replace, [], []
+
+        def replace_after_second_writer(src: str, dst: Path) -> None:
+            calls.append(src)
+            if len(calls) == 1:
+                results.append(archmap.write_output("second", str(out)))
+            replace(src, dst)
+
+        with mock.patch.object(archmap.os, "replace", side_effect=replace_after_second_writer):
+            results.append(archmap.write_output("first", str(out)))
+        self.assertEqual(results, [0, 0])
+        self.assertEqual(out.read_text(encoding="utf-8"), "first")
+        self.assertEqual([p.name for p in self.root.glob(".map.md*")], [])
 
     def test_runs_stdlib_only_under_python_dash_s(self) -> None:
         proc = subprocess.run([sys.executable, "-S", str(PLUGIN_ROOT / "tools" / "generate_arch_map.py"),
@@ -429,7 +458,7 @@ class TestArchMapDesktop(_ArchRepo):
             f"#!{sys.executable}\nimport json, sys\n"
             "open('argv.json', 'w', encoding='utf-8').write(json.dumps(sys.argv[1:]))\n"
             f"sys.stdout.write({stdout!r})\nsys.exit({exit_code})\n"))
-        os.chmod(shim, 0o755)
+        os.chmod(shim, stat.S_IRWXU)
 
     def test_parse_depcruise_keeps_production_layers_only(self) -> None:
         self.assertEqual(archmap.parse_depcruise(DEPCRUISE_PAYLOAD), {
@@ -452,6 +481,14 @@ class TestArchMapDesktop(_ArchRepo):
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as ctx:
             archmap.main(["--repo", str(self.root), "--no-desktop", "--require-desktop"])
         self.assertEqual(ctx.exception.code, 2)
+
+    def test_focus_skips_optional_desktop_scan_but_honours_require_desktop(self) -> None:
+        self.assert_fails("depcruise not found", "--focus", "core", "--require-desktop", "--json")
+        self.install_depcruise("", exit_code=3)
+        self.assert_fails("depcruise exited 3", "--focus", "core", "--require-desktop")
+        self.assertEqual(self.run_map("--focus", "core", "--json")[::2], (0, ""))
+        self.install_depcruise(json.dumps(DEPCRUISE_PAYLOAD))
+        self.assertEqual(self.run_json("--focus", "core", "--require-desktop")["component"], "core")
 
     def test_required_depcruise_runs_and_renders_layers(self) -> None:
         self.install_depcruise(json.dumps(DEPCRUISE_PAYLOAD))
