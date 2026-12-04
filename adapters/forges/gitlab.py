@@ -166,14 +166,17 @@ class GitLabForgeAdapter:
     def _project(repo: RepoIdentity) -> str:
         return f"projects/{quote(repo.path, safe='')}"
 
-    def _api(self, repo: RepoIdentity, path: str, *fields: str, method: str = "GET") -> subprocess.CompletedProcess:
-        return self._glab(repo, ["api", "--method", method, f"{self._project(repo)}{path}", *fields], timeout=60)
+    def _api(self, repo: RepoIdentity, path: str, *fields: str, method: str = "GET",
+             project: Optional[str] = None) -> subprocess.CompletedProcess:
+        endpoint = f"{project or self._project(repo)}{path}"
+        return self._glab(repo, ["api", "--method", method, endpoint, *fields], timeout=60)
 
-    def _paged(self, repo: RepoIdentity, path: str, query: Mapping[str, str], *, limit: int = 0) -> list[dict[str, Any]]:
+    def _paged(self, repo: RepoIdentity, path: str, query: Mapping[str, str], *, limit: int = 0,
+               project: Optional[str] = None) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
         for page in range(1, MAX_PAGES + 1):
             params = urlencode({**query, "per_page": str(PAGE_SIZE), "page": str(page)})
-            batch = json_list(self._api(repo, f"{path}?{params}"), f"glab api {path}")
+            batch = json_list(self._api(repo, f"{path}?{params}", project=project), f"glab api {path}")
             rows += batch
             if len(batch) < PAGE_SIZE or (limit and len(rows) >= limit):
                 return rows[:limit] if limit else rows
@@ -230,9 +233,20 @@ class GitLabForgeAdapter:
         pipeline_id = pipeline.get("id") if isinstance(pipeline, dict) else None
         if not isinstance(pipeline_id, int) or isinstance(pipeline_id, bool):
             return ()
-        checks = tuple(check_from_job(job) for job in self._paged(repo, f"/pipelines/{pipeline_id}/jobs", {}))
+        project = self._pipeline_project(repo, pipeline.get("project_id"))
+        jobs = self._paged(repo, f"/pipelines/{pipeline_id}/jobs", {}, project=project)
+        checks = tuple(check_from_job(job) for job in jobs)
         aggregate = pipeline_check(pipeline, checks)
         return checks if aggregate is None else (*checks, aggregate)
+
+    def _pipeline_project(self, repo: RepoIdentity, project_id: Any) -> str:
+        """The project owning ``head_pipeline`` (a fork MR's pipeline runs in the fork): ``project_id`` when given,
+        else the target project; anything but a positive integer is refused rather than guessed."""
+        if project_id is None:
+            return self._project(repo)
+        if type(project_id) is not int or project_id <= 0:
+            raise ForgeError(f"glab api returned an invalid head_pipeline.project_id {project_id!r}")
+        return f"projects/{project_id}"
 
     def _approved(self, repo: RepoIdentity, iid: int) -> Optional[bool]:
         data = json_object(self._api(repo, f"/merge_requests/{iid}/approvals"), "glab api approvals")

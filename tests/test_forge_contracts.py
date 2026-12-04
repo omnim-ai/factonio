@@ -415,6 +415,31 @@ class TestGitLabAdapter(unittest.TestCase):
                 aggregate = [(c.status, c.url) for c in checks if c.name == "pipeline"]
                 self.assertEqual(aggregate, [] if expected is None else [(expected, "https://p/9")])
 
+    def test_pipeline_jobs_are_read_from_the_project_owning_head_pipeline(self) -> None:
+        jobs = [{"name": "unit", "status": "success"}]
+        cases = {"fork-owned": (99, "projects/99/pipelines/42/jobs"),
+                 "parent-owned": (10, "projects/10/pipelines/42/jobs"),
+                 "omitted": (None, "projects/grp%2Fsub%2Fsvc/pipelines/42/jobs")}
+        for name, (project_id, endpoint) in cases.items():
+            with self.subTest(name):
+                pipeline = {"id": 42, "status": "success", **({} if project_id is None else {"project_id": project_id})}
+                mr = _mr(source_project_id=99, target_project_id=10, head_pipeline=pipeline)
+                script = Script((GLAB_API + [MR], mr), (GLAB_API + [MR + "/approvals"], {"approved": True}),
+                                (GLAB_API + [endpoint + "?per_page=100&page=1"], jobs),
+                                (GLAB_API + [MR + "/discussions?per_page=100&page=1"], []))
+                state = script.run(self.gl.inspect_change, self.repo, 7)
+                self.assertEqual([(c.name, c.status) for c in state.checks], [("unit", "pass")])
+                self.assertTrue(all(kw["env"]["GITLAB_HOST"] == "gitlab.internal:8443" for _, kw in script.calls))
+        mr = _mr(head_pipeline={"id": 42, "project_id": None})
+        script = Script((GLAB_API + [MR], mr), (GLAB_API + [MR + "/approvals"], {"approved": True}),
+                        (GLAB_API + ["projects/grp%2Fsub%2Fsvc/pipelines/42/jobs?per_page=100&page=1"], []),
+                        (GLAB_API + [MR + "/discussions?per_page=100&page=1"], []))
+        self.assertEqual(script.run(self.gl.inspect_change, self.repo, 7).checks, ())
+        for bad in (True, False, "99", 0, -1, 99.0, [99]):
+            with self.subTest(project_id=bad), self.assertRaisesRegex(ForgeError, "head_pipeline.project_id"):
+                Script((GLAB_API + [MR], _mr(head_pipeline={"id": 42, "project_id": bad})),
+                       (GLAB_API + [MR + "/approvals"], {"approved": True})).run(self.gl.inspect_change, self.repo, 7)
+
     def test_pagination_reads_every_page_and_is_bounded(self) -> None:
         full = [{"iid": i, "sha": SHA, "source_branch": f"b{i}", "target_branch": "main"} for i in range(1, 101)]
         mrs = "projects/grp%2Fsub%2Fsvc/merge_requests?state=opened&target_branch=main&per_page=100&page="
