@@ -127,6 +127,16 @@ class TestDesktopBundle(unittest.TestCase):
         assert styles is not None
         self.assertIsNone(_COLOR_LITERAL_RE.search(source[styles.end() : source.index("`", styles.end())]))
 
+    def test_bundle_speaks_canonical_change_routes_and_never_synthesizes_forge_urls(self):
+        source = PLUGIN_JS.read_text(encoding="utf-8")
+        self.assertRegex(source, r"[\"']/publish-change[\"']")
+        # Change / issue / repository links come only from forge-provided `url` DTOs: no hardcoded host.
+        self.assertNotIn("github.com", source)
+        self.assertNotIn("/publish-pr", source)
+        self.assertNotIn("/merge-pr", source)
+        for retired in ("pr_gate", "merge_pr", "publish_pr", "close_pr", "restack_pr"):
+            self.assertNotRegex(source, rf"[\"']{retired}[\"']")
+
     def test_plugin_id_matches_manifest_and_schema_intact(self):
         manifest = yaml.safe_load((PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8"))
         self.assertEqual(manifest["name"], "factonio")

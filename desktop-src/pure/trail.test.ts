@@ -1,17 +1,20 @@
 import { afterEach, describe, expect, setSystemTime, test } from 'bun:test'
 import fc from 'fast-check'
 import type { AuditSummary, Card, Evidence, LooseDecisionDraft, TrailDecision, TrailFold } from '../types/domain'
+import { forgeLinks, forgeLinksBySlug } from './forge'
 import { fmtTrailClock } from './formatters'
 import {
   OPTIONAL_DECISION_FIELDS, ROW_TONE, buildSupersessionChains, canonicalDecision, classifyDecisionLookupError, decisionDraftFor, decisionMatchesQuery, designApprovalState, evidencePills,
   foldRoutineDecisions, foldText, formatDecisionCountMeta, groupTrailRows, humanDecision, humanDecisionBody, isAttentionDecision,
-  isRoutineDecision, isUnknownIdempotencyKeyError, resultTone, scanEvidence, summarizeTrailAudit, trailDecisions, trailFilterPredicate, trailGithubRepo, trailPath,
+  isRoutineDecision, isUnknownIdempotencyKeyError, resultTone, scanEvidence, summarizeTrailAudit, trailDecisions, trailFilterPredicate, trailForgeLinks, trailPath,
   trailImportance, trailWorkstreamCounts, trailWsLabel, validateDecisionDraft
 } from './trail'
 
 // Deterministic: every property runs with a fixed seed.
 const FC = { seed: 1110, numRuns: 100 } as const
 
+// A registered repository's forge link base (`GET /repos` forge + web url).
+const links = (repo: string, forge = 'github') => forgeLinks({ forge, repo, url: `https://${forge}.com/${repo}` })
 const dec = (id: string, extra: Partial<TrailDecision> = {}): TrailDecision => ({ id, ...extra })
 const ev = (decision: string, evidence: Evidence): TrailDecision => ({ id: 'd', decision, evidence })
 // Local-time ISO timestamps (Nov 2026), so day keys and clocks are timezone-robust.
@@ -37,7 +40,7 @@ describe('resultTone / ROW_TONE', () => {
 
 describe('humanDecision', () => {
   test('known titles, humanized fallbacks and PR casing', () => {
-    expect(humanDecision('pr_gate')).toBe('PR gate check')
+    expect(humanDecision('change_gate')).toBe('Change gate check')
     expect(humanDecision('mechanical_verify')).toBe('Automated checks')
     expect(humanDecision('deterministic_verify')).toBe('Automated checks')
     expect(humanDecision('implement_spawn')).toBe('Implement spawn')
@@ -55,13 +58,13 @@ describe('humanDecision', () => {
   })
   test('every Decision History title', () => {
     const titles: [string, string][] = [
-      ['pr_gate', 'PR gate check'], ['bootstrap_verify', 'Bootstrap verify'], ['merge_pr', 'PR merged'], ['publish_pr', 'Publish PR'],
+      ['change_gate', 'Change gate check'], ['bootstrap_verify', 'Bootstrap verify'], ['land_change', 'Change landed'], ['publish_change', 'Publish change'],
       ['start_workstream', 'Start workstream'], ['approve_design', 'Design approved'], ['request_design_revision', 'Design revision requested'],
       ['verify_code_verdict', 'Code check verdict'], ['verify_behavior_verdict', 'Behavior check verdict'], ['verify_diff_verdict', 'Code check verdict'], ['verify_blackbox_verdict', 'Behavior check verdict'],
       ['verify_panel_consensus', 'Panel consensus'], ['escape_detected', 'Escape detected'], ['harness_audit', 'Harness audit'], ['spawn_verify', 'Spawn verification'],
       ['spawn_build', 'Spawn build'], ['spawn_implement', 'Spawn build'],
       ['arena_synthesis', 'Arena synthesis'], ['gate_policy_change', 'Gate policy change'], ['override_gate', 'Human gate override'],
-      ['close_pr', 'PR closed'], ['archive_workstream', 'Workstream archived'], ['mechanical_verify', 'Automated checks']
+      ['close_change', 'Change closed'], ['restack_change', 'Change restacked'], ['archive_workstream', 'Workstream archived'], ['mechanical_verify', 'Automated checks']
     ]
     for (const [code, title] of titles) expect(humanDecision(code)).toBe(title)
   })
@@ -96,38 +99,54 @@ describe('trailDecisions', () => {
   })
 })
 
-describe('trailGithubRepo', () => {
-  test('mapping first, then a literal owner/repo slug', () => {
-    expect(trailGithubRepo('acme-api', { 'acme-api': 'acme/api' })).toBe('acme/api')
-    expect(trailGithubRepo('acme-api', { 'acme-api': 'bad' })).toBeNull()
-    expect(trailGithubRepo('o/r', { 'o/r': 'bad' })).toBe('o/r')
-    expect(trailGithubRepo('o/r', null)).toBe('o/r')
-    expect(trailGithubRepo('x', { x: 'a/b/c' })).toBeNull()
-    expect(trailGithubRepo(null, undefined)).toBeNull()
-    expect(trailGithubRepo('', { '': 'a/b' })).toBe('a/b')
+describe('trailForgeLinks', () => {
+  test('only a registered remote-forge repository (by slug or path) links; never a literal slug', () => {
+    const m = forgeLinksBySlug([{ slug: 'acme-api', forge: 'gitlab', repo: 'acme/api', url: 'https://gitlab.com/acme/api' }])
+    expect(trailForgeLinks('ACME-API', m)?.base).toBe('https://gitlab.com/acme/api')
+    expect(trailForgeLinks('acme/api', m)?.forge).toBe('gitlab')
+    expect(trailForgeLinks('o/r', m)).toBeNull()
+    expect(trailForgeLinks('o/r', null)).toBeNull()
+    expect(trailForgeLinks(null, undefined)).toBeNull()
   })
 })
 
 describe('evidencePills: delivery and signals', () => {
   test('PR, head, branch -> base and draft in order', () => {
-    const d = ev('merge_pr', { pr_number: 12, head_sha: 'abcdef0123', branch: 'feat', base_branch: 'main', draft: true })
-    expect(evidencePills(d, 'acme/api')).toEqual([
-      { key: 'pr_number', text: 'PR #12', href: 'https://github.com/acme/api/pull/12', title: 'Open acme/api#12' },
+    const d = ev('land_change', { change_id: 12, head_sha: 'abcdef0123', branch: 'feat', base_branch: 'main', draft: true })
+    expect(evidencePills(d, links('acme/api'))).toEqual([
+      { key: 'change_id', text: 'PR #12', href: 'https://github.com/acme/api/pull/12', title: 'Open acme/api#12' },
       { key: 'head_sha', text: 'abcdef0', title: 'head_sha abcdef0123' },
       { key: 'branch', label: 'branch', text: 'feat → main', title: 'branch feat → base main' },
       { key: 'draft', text: 'draft', title: 'draft true' }
     ])
-    expect(evidencePills(d, null)[0]).toEqual({ key: 'pr_number', text: 'PR #12', href: null, title: 'pr_number 12' })
+    expect(evidencePills(d, null)[0]).toEqual({ key: 'change_id', text: 'Change #12', href: null, title: 'change_id 12' })
   })
   test('PR links need a positive safe integer and a repo', () => {
     for (const n of [0, -3, 1.5, 'abc', 2 ** 60]) {
-      const p = evidencePills(ev('x', { pr_number: n }), 'a/b')
+      const p = evidencePills(ev('x', { pr_number: n }), links('a/b'))
       expect(p).toEqual([{ key: 'pr_number', text: `PR #${n}`, href: null, title: `pr_number ${n}` }])
     }
-    expect(evidencePills(ev('x', { pr_number: '7' }), 'a/b')[0]?.href).toBe('https://github.com/a/b/pull/7')
-    expect(evidencePills(ev('x', { pr_number: 1 }), 'a/b')[0]?.href).toBe('https://github.com/a/b/pull/1')
-    expect(evidencePills(ev('x', { pr_number: '' }), 'a/b')).toEqual([])
-    expect(evidencePills(ev('x', { pr_number: null }), 'a/b')).toEqual([])
+    expect(evidencePills(ev('x', { pr_number: 4 }), null)[0]?.href).toBeNull()
+    expect(evidencePills(ev('x', { pr_number: '7' }), links('a/b'))[0]?.href).toBe('https://github.com/a/b/pull/7')
+    expect(evidencePills(ev('x', { pr_number: 1 }), links('a/b'))[0]?.href).toBe('https://github.com/a/b/pull/1')
+    expect(evidencePills(ev('x', { pr_number: '' }), links('a/b'))).toEqual([])
+    expect(evidencePills(ev('x', { pr_number: null }), links('a/b'))).toEqual([])
+  })
+  test('canonical change_id: forge-labelled link, nested GitLab path, local branch as plain text', () => {
+    const gl = links('grp/sub/app', 'gitlab')
+    expect(evidencePills(ev('land_change', { change_id: 5, pr_number: 9 }), gl)).toEqual([
+      { key: 'change_id', text: 'MR !5', href: 'https://gitlab.com/grp/sub/app/-/merge_requests/5', title: 'Open grp/sub/app#5' }
+    ])
+    expect(evidencePills(ev('land_change', { change_id: 'feat/x', base_branch: 'main' }), links('a/b'))).toEqual([
+      { key: 'change_id', label: 'branch', text: 'feat/x', title: 'change_id feat/x' },
+      { key: 'base_branch', label: 'base branch', text: 'main', title: 'base_branch main' }
+    ])
+    expect(evidencePills(ev('land_change', { change_id: '6' }), links('a/b'))[0]).toEqual({ key: 'change_id', text: 'PR #6', href: 'https://github.com/a/b/pull/6', title: 'Open a/b#6' })
+    expect(evidencePills(ev('land_change', { change_id: 'c'.repeat(60) }), null)[0]?.text).toBe('c'.repeat(48))
+    expect(evidencePills(ev('land_change', { change_id: 7 }), null)[0]).toEqual({ key: 'change_id', text: 'Change #7', href: null, title: 'change_id 7' })
+    for (const branch of ['feat/12', '12abc', '1-2']) expect(evidencePills(ev('land_change', { change_id: branch }), links('a/b'))[0]).toMatchObject({ label: 'branch', text: branch })
+    expect(evidencePills(ev('land_change', { change_id: '123' }), links('a/b'))[0]?.href).toBe('https://github.com/a/b/pull/123')
+    expect(evidencePills(ev('land_change', { change_id: true }), null)[0]).toEqual({ key: 'change_id', text: 'Change #true', href: null, title: 'change_id true' })
   })
   test('branch variants', () => {
     const long = 'b'.repeat(60)
@@ -166,10 +185,10 @@ describe('evidencePills: delivery and signals', () => {
     ])
   })
   test('missing or non-object evidence reads as empty', () => {
-    expect(evidencePills(null, 'a/b')).toEqual([])
-    expect(evidencePills(dec('x'), 'a/b')).toEqual([])
-    expect(evidencePills(dec('x', { evidence: [{ pr_number: 1 }] as unknown as Evidence }), 'a/b')).toEqual([])
-    expect(evidencePills(dec('x', { evidence: 'pr' as unknown as Evidence }), 'a/b')).toEqual([])
+    expect(evidencePills(null, links('a/b'))).toEqual([])
+    expect(evidencePills(dec('x'), links('a/b'))).toEqual([])
+    expect(evidencePills(dec('x', { evidence: [{ pr_number: 1 }] as unknown as Evidence }), links('a/b'))).toEqual([])
+    expect(evidencePills(dec('x', { evidence: 'pr' as unknown as Evidence }), links('a/b'))).toEqual([])
   })
 })
 
@@ -182,7 +201,7 @@ describe('evidencePills: start_workstream and arena', () => {
     ])
     expect(evidencePills(ev('start_workstream', { kind: 5, read_only: 'true' }), null)).toEqual([])
     expect(evidencePills(ev('start_workstream', { kind: '', read_only: false }), null)).toEqual([])
-    expect(evidencePills(ev('merge_pr', { read_only: true }), null)).toEqual([{ key: 'read_only', label: 'read only', text: 'true', title: 'read_only true' }])
+    expect(evidencePills(ev('land_change', { read_only: true }), null)).toEqual([{ key: 'read_only', label: 'read only', text: 'true', title: 'read_only true' }])
   })
   test('arena pills', () => {
     const d = ev('arena_synthesis', { arena_id: 'a'.repeat(40), target: 'design', candidates: [{ vendor: 'claude' }, { vendor: 'gpt' }], judge_vendor: 'opus', extra: 1 })
@@ -220,26 +239,27 @@ describe('evidencePills: start_workstream and arena', () => {
 })
 
 describe('evidencePills: issue intake', () => {
-  test('issue link from repo evidence, verdict, flags and counts', () => {
+  test('issue link only from the registered forge (never the evidence repo), verdict, flags and counts', () => {
     const d = ev('issue_intake', { issue_number: 7, verdict: 'verified_fix', stop_the_line: true, actionable: ['a', '', null, 'b'], issue_numbers: [1, 2, null], repo: 'o/r' })
     expect(evidencePills(d, null)).toEqual([
-      { key: 'issue_number', text: '#7', href: 'https://github.com/o/r/issues/7', title: 'Open o/r issue #7' },
+      { key: 'issue_number', label: 'issue', text: '#7', title: 'issue_number 7' },
       { key: 'verdict', title: 'verdict verified_fix', label: 'verdict', text: 'verified_fix', tone: 'ok' },
       { key: 'stop_the_line', title: 'stop_the_line true', text: 'stop the line', tone: 'bad' },
       { key: 'actionable', title: 'actionable a, , , b', text: 'actionable 2', tone: 'info' },
       { key: 'issue_numbers', title: 'issues 2', label: 'issues', text: '2' },
       { key: 'repo', label: 'repo', text: 'o/r', title: 'repo o/r' }
     ])
-    expect(evidencePills(d, 'g/h')[0]).toEqual({ key: 'issue_number', text: '#7', href: 'https://github.com/g/h/issues/7', title: 'Open g/h issue #7' })
+    expect(evidencePills(d, links('g/h'))[0]).toEqual({ key: 'issue_number', text: '#7', href: 'https://github.com/g/h/issues/7', title: 'Open g/h issue #7' })
+    expect(evidencePills(d, links('g/sub/h', 'gitlab'))[0]?.href).toBe('https://gitlab.com/g/sub/h/-/issues/7')
   })
   test('unlinkable issue, bad verdict and summed counts', () => {
     const d = ev('issue_intake_triage', { issue_number: 'abc', verdict: 'fix_incomplete', counts: { a: 2, b: 3, c: -1, d: 1.5, e: '4' } })
-    expect(evidencePills(d, 'g/h')).toEqual([
+    expect(evidencePills(d, links('g/h'))).toEqual([
       { key: 'issue_number', title: 'issue_number abc', label: 'issue', text: '#abc' },
       { key: 'verdict', title: 'verdict fix_incomplete', label: 'verdict', text: 'fix_incomplete', tone: 'bad' },
       { key: 'issue_numbers', title: 'issues 5', label: 'issues', text: '5' }
     ])
-    expect(evidencePills(ev('issue_intake', { issue_number: 0 }), 'g/h')).toEqual([{ key: 'issue_number', title: 'issue_number 0', label: 'issue', text: '#0' }])
+    expect(evidencePills(ev('issue_intake', { issue_number: 0 }), links('g/h'))).toEqual([{ key: 'issue_number', title: 'issue_number 0', label: 'issue', text: '#0' }])
     expect(evidencePills(ev('issue_intake', { issue_number: 'x'.repeat(40), repo: 'bad' }), null)[0]).toEqual({ key: 'issue_number', title: `issue_number ${'x'.repeat(40)}`, label: 'issue', text: `#${'x'.repeat(32)}` })
     expect(evidencePills(ev('issue_intake', { issue_number: 3, repo: 5 }), null)[0]).toEqual({ key: 'issue_number', title: 'issue_number 3', label: 'issue', text: '#3' })
   })
@@ -295,7 +315,7 @@ describe('evidencePills: skill eval', () => {
 describe('evidencePills: automated checks', () => {
   const full: Evidence = { pr_number: 9, mechanical_checks: 'pass', formal_spec: { status: 'fail' }, ci_gate: { status: 'pending', policy: 'auto' }, blackbox_mode: 'mechanical_only', head_sha: '0123456789', extra: 'x' }
   test('fixed order: target, Harness, Formal, CI, Fast-path, Commit', () => {
-    expect(evidencePills(ev('mechanical_verify', full), 'a/b')).toEqual([
+    expect(evidencePills(ev('mechanical_verify', full), links('a/b'))).toEqual([
       { key: 'pr_number', text: 'PR #9', href: 'https://github.com/a/b/pull/9', title: 'Open a/b#9' },
       { key: 'harness', label: 'Harness', text: 'pass', tone: 'ok', title: 'Harness pass' },
       { key: 'formal', label: 'Formal', text: 'fail', tone: 'bad', title: 'Formal Check fail' },
@@ -303,20 +323,20 @@ describe('evidencePills: automated checks', () => {
       { key: 'fast', text: 'Fast-path', tone: 'info', title: 'Behavior Check covered by Harness' },
       { key: 'head_sha', text: '0123456', title: 'Commit' }
     ])
-    expect(evidencePills(ev('mechanical_verify', { pr_number: 9 }), null)).toEqual([{ key: 'pr_number', text: 'PR #9', href: null, title: 'PR #9' }])
+    expect(evidencePills(ev('mechanical_verify', { pr_number: 9 }), null)).toEqual([{ key: 'pr_number', text: 'Change #9', href: null, title: 'Change #9' }])
     for (const mechanical_checks of [null, 'bogus', { status: 'fail' }, 'pending']) {
       expect(evidencePills(ev('mechanical_verify', { ...full, mechanical_checks, local_layer_a: 'pass' }), null).map(p => p.key)).not.toContain('fast')
     }
   })
   test('branch fallback and partial receipts', () => {
     const b = { pr_number: 0, branch: 'f'.repeat(50), base_branch: 'main', mechanical_checks: 'skipped', ci_gate: 'skipped', formal_spec: 'weird' }
-    expect(evidencePills(ev('mechanical_verify', b), 'a/b')).toEqual([
+    expect(evidencePills(ev('mechanical_verify', b), links('a/b'))).toEqual([
       { key: 'branch', text: `${'f'.repeat(48)} → main`, title: `Branch ${'f'.repeat(50)} → main` },
       { key: 'harness', label: 'Harness', text: 'skipped', tone: 'muted', title: 'Harness skipped' },
       { key: 'ci', label: 'CI', text: 'skipped', tone: 'muted', title: 'GitHub CI skipped' }
     ])
     expect(evidencePills(ev('mechanical_verify', { branch: 'f', base_branch: 5 }), null)).toEqual([{ key: 'branch', text: 'f', title: 'Branch f' }])
-    expect(evidencePills(ev('mechanical_verify', { pr_number: '3', branch: 'f' }), null)).toEqual([{ key: 'pr_number', text: 'PR #3', href: null, title: 'PR #3' }])
+    expect(evidencePills(ev('mechanical_verify', { pr_number: '3', branch: 'f' }), null)).toEqual([{ key: 'pr_number', text: 'Change #3', href: null, title: 'Change #3' }])
     expect(evidencePills(ev('mechanical_verify', { pr_number: -1, branch: '' }), null)).toEqual([])
     expect(evidencePills(ev('mechanical_verify', { pr_number: 1.5, branch: 5 }), null)).toEqual([])
     expect(evidencePills(ev('mechanical_verify', { blackbox_mode: 'other', head_sha: 5 }), null)).toEqual([])
@@ -332,7 +352,7 @@ describe('evidencePills: automated checks', () => {
 describe('scanEvidence', () => {
   const e: Evidence = { foo: '1', head_sha: 'abc', pr_number: 5, branch: 'b', base_branch: 'm', bar: '', baz: null, qux: { a: 1 }, holdout: 'x' }
   test('ranked top pills and the count of further safe keys', () => {
-    const d = ev('merge_pr', e)
+    const d = ev('land_change', e)
     const s = scanEvidence(d, null)
     expect(s.top.map(p => p.key)).toEqual(['pr_number', 'branch', 'head_sha'])
     expect(s.more).toBe(2)
@@ -349,6 +369,7 @@ describe('scanEvidence', () => {
     expect(scanEvidence(ev('x', { z: 'z', a: 'a', y: 'y', w: 'w' }), null)).toEqual({ top: scanEvidence(ev('x', { z: 'z', a: 'a', y: 'y' }), null, 9).top, more: 1 })
     expect(scanEvidence(ev('x', { base_branch: 'm', x: '1' }), null, 1)).toEqual({ top: [{ key: 'base_branch', label: 'base branch', text: 'm', title: 'base_branch m' }], more: 1 })
     expect(scanEvidence(null, null)).toEqual({ top: [], more: 0 })
+    expect(scanEvidence(ev('land_change', { branch: 'b', change_id: 5 }), null, 1).top.map(p => p.key)).toEqual(['change_id'])
   })
   test('automated checks keep their fixed order with one extra slot', () => {
     const d = ev('mechanical_verify', { pr_number: 9, mechanical_checks: 'pass', formal_spec: 'pass', ci_gate: 'pass', blackbox_mode: 'mechanical_only', head_sha: 'abc' })
@@ -358,7 +379,7 @@ describe('scanEvidence', () => {
     const s2 = scanEvidence(d, null, 2)
     expect(s2.top.map(p => p.key)).toEqual(['pr_number', 'harness', 'formal'])
     expect(s2.more).toBe(3)
-    expect(scanEvidence(ev('mechanical_verify', { pr_number: 9 }), null)).toEqual({ top: [{ key: 'pr_number', text: 'PR #9', href: null, title: 'PR #9' }], more: 0 })
+    expect(scanEvidence(ev('mechanical_verify', { pr_number: 9 }), null)).toEqual({ top: [{ key: 'pr_number', text: 'Change #9', href: null, title: 'Change #9' }], more: 0 })
   })
 })
 
@@ -371,10 +392,10 @@ describe('trailWsLabel', () => {
 })
 
 describe('routine / attention / importance', () => {
-  const routine = dec('r', { decision: 'pr_gate', actor: 'bot', phase: 'gate', result: 'pass' })
+  const routine = dec('r', { decision: 'change_gate', actor: 'bot', phase: 'gate', result: 'pass' })
   test('isRoutineDecision', () => {
     expect(isRoutineDecision(routine)).toBe(true)
-    expect(isRoutineDecision({ ...routine, decision: ' PR_GATE ' })).toBe(true)
+    expect(isRoutineDecision({ ...routine, decision: ' CHANGE_GATE ' })).toBe(true)
     expect(isRoutineDecision({ ...routine, decision: 'bootstrap_verify', result: 'fail' })).toBe(true)
     expect(isRoutineDecision({ ...routine, actor: 'Human ' })).toBe(false)
     expect(isRoutineDecision({ ...routine, supersedes_id: 'x' })).toBe(false)
@@ -382,7 +403,7 @@ describe('routine / attention / importance', () => {
     expect(isRoutineDecision({ ...routine, phase: 'retro' })).toBe(false)
     expect(isRoutineDecision({ ...routine, result: 'ERROR' })).toBe(false)
     expect(isRoutineDecision({ ...routine, result: 'escalated' })).toBe(false)
-    expect(isRoutineDecision({ ...routine, decision: 'merge_pr' })).toBe(false)
+    expect(isRoutineDecision({ ...routine, decision: 'land_change' })).toBe(false)
     expect(isRoutineDecision(null)).toBe(false)
     expect(isRoutineDecision(undefined)).toBe(false)
   })
@@ -394,7 +415,7 @@ describe('routine / attention / importance', () => {
     expect(isAttentionDecision(routine, null)).toBe(false)
     expect(isAttentionDecision({ ...routine, phase: 'watchdog' }, null)).toBe(false)
     expect(isAttentionDecision(routine, {} as unknown as Set<unknown>)).toBe(false)
-    const m = dec('m', { decision: 'merge_pr', phase: 'merge', result: 'merged' })
+    const m = dec('m', { decision: 'land_change', phase: 'merge', result: 'merged' })
     expect(isAttentionDecision(m, undefined)).toBe(false)
     expect(isAttentionDecision({ ...m, phase: ' Escape' }, undefined)).toBe(true)
     expect(isAttentionDecision({ ...m, phase: 'watchdog' }, undefined)).toBe(true)
@@ -402,7 +423,7 @@ describe('routine / attention / importance', () => {
     expect(isAttentionDecision({ ...m, result: 'needs_input' }, new Set())).toBe(true)
   })
   test('trailImportance', () => {
-    const m = dec('m', { decision: 'merge_pr', phase: 'merge', result: 'merged' })
+    const m = dec('m', { decision: 'land_change', phase: 'merge', result: 'merged' })
     expect(trailImportance(null, null)).toBe('key')
     expect(trailImportance(m, null)).toBe('key')
     expect(trailImportance(routine, null)).toBe('routine')
@@ -419,13 +440,13 @@ describe('routine / attention / importance', () => {
 })
 
 describe('decisionMatchesQuery', () => {
-  const d = dec('d_42', { decision: 'pr_gate', why: 'Because CI', result: 'merged', card_id: 't_card', workstream: 'acme-api-x', repo_slug: 'acme-repo', phase: 'implement', actor: 'robot', evidence: { pr_number: 5, note: 'holdout x', secret: 'plain' } })
+  const d = dec('d_42', { decision: 'change_gate', why: 'Because CI', result: 'merged', card_id: 't_card', workstream: 'acme-api-x', repo_slug: 'acme-repo', phase: 'implement', actor: 'robot', evidence: { pr_number: 5, note: 'holdout x', secret: 'plain' } })
   test('empty queries match everything, even null rows', () => {
     for (const q of ['', '   ', null, undefined]) expect(decisionMatchesQuery(null, q)).toBe(true)
     expect(decisionMatchesQuery(null, 'x')).toBe(false)
   })
   test('matches every public field case-insensitively', () => {
-    for (const q of ['PR_GATE', ' gate check ', 'because', 'MERGED', 't_card', 'acme-api', 'acme-repo', 'd_42', 'implement', 'build', 'robot', '"pr_number":5', 'plain']) {
+    for (const q of ['CHANGE_GATE', ' gate check ', 'because', 'MERGED', 't_card', 'acme-api', 'acme-repo', 'd_42', 'implement', 'build', 'robot', '"pr_number":5', 'plain']) {
       expect(decisionMatchesQuery(d, q)).toBe(true)
     }
     for (const q of ['note', 'zzz', 'holdout', 'HOLDOUT x']) expect(decisionMatchesQuery(d, q)).toBe(false)
@@ -445,18 +466,18 @@ describe('decisionMatchesQuery', () => {
 })
 
 describe('foldRoutineDecisions / foldText', () => {
-  const r = (id: string, day: number, h: number, extra: Partial<TrailDecision> = {}) => dec(id, { decision: 'pr_gate', phase: 'gate', actor: 'bot', result: 'pass', ts: at(day, h, 5), ...extra })
+  const r = (id: string, day: number, h: number, extra: Partial<TrailDecision> = {}) => dec(id, { decision: 'change_gate', phase: 'gate', actor: 'bot', result: 'pass', ts: at(day, h, 5), ...extra })
   test('folds same-code same-day routine runs of two or more', () => {
     const r1 = r('r1', 27, 10)
     const r2 = r('r2', 27, 9, { result: 'fail' })
-    const r3 = r('r3', 27, 8, { result: 'pending', decision: ' PR_Gate' })
-    const r4 = dec('r4', { decision: 'merge_pr', ts: at(27, 7, 0) })
+    const r3 = r('r3', 27, 8, { result: 'pending', decision: ' Change_Gate' })
+    const r4 = dec('r4', { decision: 'land_change', ts: at(27, 7, 0) })
     const r5 = r('r5', 27, 6, { decision: 'bootstrap_verify' })
     const r6 = r('r6', 27, 5)
     const r7 = r('r7', 26, 23)
     const out = foldRoutineDecisions([r1, null, r2, r3, r4, r5, r6, undefined, r7])
     expect(out).toEqual([
-      { kind: 'fold', key: 'fold:r1', decision: 'pr_gate', phase: 'gate', rows: [r1, r2, r3], count: 3, passed: 1, blocked: 1, other: 1, from: fmtTrailClock(r3.ts), to: fmtTrailClock(r1.ts) },
+      { kind: 'fold', key: 'fold:r1', decision: 'change_gate', phase: 'gate', rows: [r1, r2, r3], count: 3, passed: 1, blocked: 1, other: 1, from: fmtTrailClock(r3.ts), to: fmtTrailClock(r1.ts) },
       { kind: 'row', d: r4 }, { kind: 'row', d: r5 }, { kind: 'row', d: r6 }, { kind: 'row', d: r7 }
     ])
   })
@@ -467,7 +488,7 @@ describe('foldRoutineDecisions / foldText', () => {
     const e = r('e', 27, 7, { decision: 'bootstrap_verify', result: 'blocked' })
     const out = foldRoutineDecisions([a, b, c, e])
     expect(out).toEqual([
-      { kind: 'fold', key: 'fold:a', decision: 'pr_gate', phase: '', rows: [a, b], count: 2, passed: 2, blocked: 0, other: 0, from: '—', to: '—' },
+      { kind: 'fold', key: 'fold:a', decision: 'change_gate', phase: '', rows: [a, b], count: 2, passed: 2, blocked: 0, other: 0, from: '—', to: '—' },
       { kind: 'fold', key: 'fold:c', decision: 'bootstrap_verify', phase: 'gate', rows: [c, e], count: 2, passed: 1, blocked: 1, other: 0, from: fmtTrailClock(e.ts), to: fmtTrailClock(c.ts) }
     ])
     expect(foldRoutineDecisions(null)).toEqual([])
@@ -476,14 +497,14 @@ describe('foldRoutineDecisions / foldText', () => {
     expect(foldRoutineDecisions([r('x', 27, 9), human, r('y', 27, 5)]).map(i => i.kind)).toEqual(['row', 'row', 'row'])
   })
   test('custom routine predicate', () => {
-    const m1 = dec('m1', { decision: 'merge_pr', ts: at(27, 9, 0) })
-    const m2 = dec('m2', { decision: 'merge_pr', ts: at(27, 8, 0) })
+    const m1 = dec('m1', { decision: 'land_change', ts: at(27, 9, 0) })
+    const m2 = dec('m2', { decision: 'land_change', ts: at(27, 8, 0) })
     expect(foldRoutineDecisions([m1, m2], () => true).map(i => i.kind)).toEqual(['fold'])
     expect(foldRoutineDecisions([m1, m2], d => d.id === 'm1').map(i => i.kind)).toEqual(['row', 'row'])
     expect(foldRoutineDecisions([r('x', 27, 9), r('y', 27, 8)], () => false).map(i => i.kind)).toEqual(['row', 'row'])
   })
   test('property: folding preserves every row in order', () => {
-    const arb = fc.array(fc.record({ code: fc.constantFrom('pr_gate', 'bootstrap_verify', 'merge_pr'), day: fc.integer({ min: 26, max: 27 }), present: fc.boolean() }), { maxLength: 12 })
+    const arb = fc.array(fc.record({ code: fc.constantFrom('change_gate', 'bootstrap_verify', 'land_change'), day: fc.integer({ min: 26, max: 27 }), present: fc.boolean() }), { maxLength: 12 })
     fc.assert(fc.property(arb, specs => {
       const rows = specs.map((s, i) => (s.present ? r(`i${i}`, s.day, 5, { decision: s.code }) : null))
       const out = foldRoutineDecisions(rows)
@@ -493,9 +514,9 @@ describe('foldRoutineDecisions / foldText', () => {
     }), FC)
   })
   test('foldText', () => {
-    const f = { passed: 3, blocked: 0, other: 0, count: 3, decision: 'pr_gate', from: '09:00', to: '10:05' } as TrailFold
-    expect(foldText(f)).toEqual({ lead: '3 routine pr_gate checks', detail: '3 passed', span: '09:00–10:05' })
-    expect(foldText({ ...f, passed: 0, blocked: 1, other: 2 })).toEqual({ lead: '3 routine pr_gate checks', detail: '0 passed, 1 blocked, 2 other', span: '09:00–10:05' })
+    const f = { passed: 3, blocked: 0, other: 0, count: 3, decision: 'change_gate', from: '09:00', to: '10:05' } as TrailFold
+    expect(foldText(f)).toEqual({ lead: '3 routine change_gate checks', detail: '3 passed', span: '09:00–10:05' })
+    expect(foldText({ ...f, passed: 0, blocked: 1, other: 2 })).toEqual({ lead: '3 routine change_gate checks', detail: '0 passed, 1 blocked, 2 other', span: '09:00–10:05' })
     expect(foldText({ ...f, from: '10:05' }).span).toBe('10:05')
   })
 })
@@ -504,10 +525,10 @@ describe('groupTrailRows', () => {
   afterEach(() => { setSystemTime() })
   test('calendar-day groups with Today / Yesterday labels', () => {
     const now = new Date(2026, 10, 27, 12, 0).getTime()
-    const g1 = dec('g1', { decision: 'pr_gate', actor: 'bot', ts: at(27, 10, 5), result: 'pass' })
-    const g2 = dec('g2', { decision: 'pr_gate', actor: 'bot', ts: at(27, 9, 0), result: 'pass' })
-    const m = dec('m', { decision: 'merge_pr', ts: at(27, 8, 0) })
-    const y = dec('y', { decision: 'merge_pr', ts: at(26, 8, 0) })
+    const g1 = dec('g1', { decision: 'change_gate', actor: 'bot', ts: at(27, 10, 5), result: 'pass' })
+    const g2 = dec('g2', { decision: 'change_gate', actor: 'bot', ts: at(27, 9, 0), result: 'pass' })
+    const m = dec('m', { decision: 'land_change', ts: at(27, 8, 0) })
+    const y = dec('y', { decision: 'land_change', ts: at(26, 8, 0) })
     const o = dec('o', { ts: at(20, 8, 0) })
     const t2 = dec('t2', { ts: at(27, 1, 0) })
     const u = dec('u')
@@ -588,12 +609,12 @@ describe('summarizeTrailAudit', () => {
     expect(summarizeTrailAudit({ findings: [], ok: false }, null)).toEqual(none)
   })
   test('scrubbed findings, counts, ids and byId', () => {
-    const v1 = { kind: 'gate_loosening', label: 'gate loosening', decisionId: 'd1', message: 'loosened', severity: 'low', decision: 'pr_gate' }
+    const v1 = { kind: 'gate_loosening', label: 'gate loosening', decisionId: 'd1', message: 'loosened', severity: 'low', decision: 'change_gate' }
     const v2 = { kind: 'weak_evidence', label: 'weak evidence', decisionId: 'd1', message: 'weak evidence', severity: 'medium', decision: null }
     const v3 = { kind: 'missing_evidence', label: 'missing evidence', decisionId: 'd2', message: 'missing evidence', severity: 'low', decision: null }
     const v4 = { kind: 'missing_evidence', label: 'missing evidence', decisionId: 'd3', message: 'm', severity: 'high', decision: null }
     const findings = [
-      { kind: 'gate_loosening', decision_id: 'd1', message: 'loosened', severity: 'low', decision: 'pr_gate' },
+      { kind: 'gate_loosening', decision_id: 'd1', message: 'loosened', severity: 'low', decision: 'change_gate' },
       { kind: 'weak_evidence', decision_id: 'd1' },
       { kind: 'missing_evidence', decision_id: 'd2', severity: 'bogus', message: 'holdout leak', decision: 'holdout_x' },
       { kind: 'bogus', decision_id: 'd3' },
@@ -718,7 +739,7 @@ describe('humanDecisionBody / decisionDraftFor', () => {
     expect(decisionDraftFor(undefined, null)).toEqual({ ...blank, workstream: '' })
     const t = dec('x', { phase: 'merge', decision: 'override_gate', repo_slug: 'acme-api', workstream: 't', card_id: 'c' })
     expect(decisionDraftFor(t, 'ignored')).toEqual({ ...blank, phase: 'merge', decision: 'override_gate', repo: 'acme-api', workstream: 't', card_id: 'c' })
-    expect(decisionDraftFor(dec('x', { phase: 'verify-diff', decision: 'pr_gate', workstream: '  ', repo_slug: 'holdout-x' }), 't')).toEqual({ ...blank, workstream: '', decision: 'override_pr_gate' })
+    expect(decisionDraftFor(dec('x', { phase: 'verify-diff', decision: 'change_gate', workstream: '  ', repo_slug: 'holdout-x' }), 't')).toEqual({ ...blank, workstream: '', decision: 'override_change_gate' })
     expect(decisionDraftFor(dec('x', { phase: 'implement' }), 't')).toEqual({ ...blank, workstream: '', phase: 'build', decision: 'override_decision' })
     expect(decisionDraftFor(dec('x', { decision: 'x_override_y' }), 't').decision).toBe('override_x_override_y')
     expect(OPTIONAL_DECISION_FIELDS).toEqual(['result', 'repo', 'workstream', 'card_id', 'evidence'])
@@ -726,11 +747,11 @@ describe('humanDecisionBody / decisionDraftFor', () => {
 })
 
 describe('trailFilterPredicate', () => {
-  const k = dec('k', { decision: 'merge_pr', repo_slug: 'r1', workstream: 't1', phase: 'merge', result: 'merged' })
-  const rt = dec('rt', { decision: 'pr_gate', actor: 'bot', repo_slug: 'r1', workstream: 't1', phase: 'gate', result: 'pass' })
-  const a1 = dec('a1', { decision: 'pr_gate', actor: 'bot', phase: 'gate', result: 'pass' })
-  const s1 = dec('s1', { decision: 'merge_pr', phase: 'escape' })
-  const esc = dec('esc', { decision: 'merge_pr', phase: 'escape', is_superseded: true })
+  const k = dec('k', { decision: 'land_change', repo_slug: 'r1', workstream: 't1', phase: 'merge', result: 'merged' })
+  const rt = dec('rt', { decision: 'change_gate', actor: 'bot', repo_slug: 'r1', workstream: 't1', phase: 'gate', result: 'pass' })
+  const a1 = dec('a1', { decision: 'change_gate', actor: 'bot', phase: 'gate', result: 'pass' })
+  const s1 = dec('s1', { decision: 'land_change', phase: 'escape' })
+  const esc = dec('esc', { decision: 'land_change', phase: 'escape', is_superseded: true })
   const pred = trailFilterPredicate(new Set(['s1']), new Set(['a1']))
   const shown = (f: object) => [k, rt, a1, s1, esc].filter(d => pred(d, f)).map(d => d.id)
   test('presets', () => {
@@ -743,7 +764,7 @@ describe('trailFilterPredicate', () => {
   test('repo, workstream, phase and query filters', () => {
     expect(shown({ preset: 'all', repo: 'r1' })).toEqual(['k', 'rt'])
     expect(shown({ preset: 'all', workstream: 't1', phase: 'gate' })).toEqual(['rt'])
-    expect(shown({ preset: 'all', q: 'merge', showSup: true })).toEqual(['k', 's1', 'esc'])
+    expect(shown({ preset: 'all', q: 'land', showSup: true })).toEqual(['k', 's1', 'esc'])
     expect(shown({ preset: 'all', repo: '', workstream: null, phase: undefined, q: '' })).toEqual(['k', 'rt', 'a1', 'esc'])
     expect(trailFilterPredicate(new Set(), null)(rt, { preset: 'attention' })).toBe(false)
   })
@@ -774,7 +795,7 @@ describe('designApprovalState', () => {
     expect(designApprovalState(card, [], [{ ...ap, card_id: null, phase: 'Design' }])).toBe('approved')
     expect(designApprovalState(card, [], [{ ...ap, card_id: '', phase: 'merge' }])).toBe('awaiting')
     expect(designApprovalState(card, [], [{ ...ap, card_id: 'c2', phase: 'design' }])).toBe('awaiting')
-    expect(designApprovalState(card, [], [row('z', 'merge_pr', '2026-01-03T00:00:00Z')])).toBe('awaiting')
+    expect(designApprovalState(card, [], [row('z', 'land_change', '2026-01-03T00:00:00Z')])).toBe('awaiting')
   })
   test('a newer Implementation card hides the strip unless a row decided', () => {
     const impl = (created_at: number | null, id = 'i1', phase = 'build') => ({ id, phase, created_at }) as Card
@@ -798,7 +819,7 @@ describe('historical deterministic_verify rows', () => {
   ]
   test('pills and scan evidence match the canonical mechanical_verify rows exactly', () => {
     for (const e of receipts) {
-      expect(evidencePills(ev('deterministic_verify', legacy(e)), 'a/b')).toEqual(evidencePills(ev('mechanical_verify', e), 'a/b'))
+      expect(evidencePills(ev('deterministic_verify', legacy(e)), links('a/b'))).toEqual(evidencePills(ev('mechanical_verify', e), links('a/b')))
       expect(scanEvidence(ev('deterministic_verify', legacy(e)), null)).toEqual(scanEvidence(ev('mechanical_verify', e), null))
     }
     expect(evidencePills(ev('deterministic_verify', { blackbox_mode: 'layer_a_and_b' }), null)).toEqual([])
@@ -826,7 +847,7 @@ describe('historical deterministic_verify rows', () => {
 })
 
 describe('mixed-era /trail wire reads (canonical workstream / mode first, legacy tenant / kind read-only)', () => {
-  const raw = (o: Record<string, unknown>) => ({ id: 'd1', ts: '2026-01-01T00:00:00Z', decision: 'pr_gate', ...o }) as unknown as TrailDecision
+  const raw = (o: Record<string, unknown>) => ({ id: 'd1', ts: '2026-01-01T00:00:00Z', decision: 'change_gate', ...o }) as unknown as TrailDecision
   test('a historical tenant row reads as workstream; canonical rows keep their identity', () => {
     expect(canonicalDecision(raw({ tenant: 'old-ws' }))).toEqual(raw({ workstream: 'old-ws' }))
     const modern = raw({ workstream: 'new-ws' })

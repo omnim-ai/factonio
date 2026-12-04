@@ -2,7 +2,10 @@ import { describe, expect, test } from 'bun:test'
 import fc from 'fast-check'
 import type { EvidencePill, LocalVerification, TrailDecision, TrailFold } from '../types/domain'
 import { attentionFlagTitle, decisionTitle, decisionTitleSpans, decisionTooltip, humanizeEvidencePill, inlineTextSpans, humanizeSnapshotSource, matchesTrailQuery, rewriteFixRound, routineFoldLabel, routineFoldText, splitVerificationBadges, trailEvidencePills, trailRowPredicate, trailScanEvidence } from './labels'
+import { forgeLinks } from './forge'
 import { evidencePills, humanDecision, scanEvidence } from './trail'
+
+const OR = forgeLinks({ forge: 'github', repo: 'o/r', url: 'https://github.com/o/r' })
 
 // Deterministic: every property runs with a fixed seed.
 const FC = { seed: 5501, numRuns: 150 } as const
@@ -53,12 +56,12 @@ describe('splitVerificationBadges', () => {
   })
 })
 
-const row = (id: string, over: Partial<TrailDecision> = {}): TrailDecision => ({ id, decision: 'merge_pr', why: '', ts: '2026-11-30T10:00:00Z', ...over } as TrailDecision)
+const row = (id: string, over: Partial<TrailDecision> = {}): TrailDecision => ({ id, decision: 'land_change', why: '', ts: '2026-11-30T10:00:00Z', ...over } as TrailDecision)
 
 describe('decisionTitle', () => {
-  test('pr_gate reads as the Merge Gate; every other code keeps its trail title', () => {
-    expect(decisionTitle('pr_gate')).toBe('Merge Gate check')
-    for (const code of ['merge_pr', 'bootstrap_verify', 'mechanical_verify', 'custom_code', 'toString', 'hasOwnProperty', '', null, undefined, 0]) {
+  test('change_gate reads as the Merge Gate; every other code keeps its trail title', () => {
+    expect(decisionTitle('change_gate')).toBe('Merge Gate check')
+    for (const code of ['land_change', 'bootstrap_verify', 'mechanical_verify', 'custom_code', 'toString', 'hasOwnProperty', '', null, undefined, 0]) {
       expect(decisionTitle(code)).toBe(humanDecision(code))
     }
     // Only the exact canonical code is retitled.
@@ -70,10 +73,10 @@ describe('decisionTitle', () => {
       ['verify_diff_verdict', 'Code Check verdict'], ['verify_blackbox_verdict', 'Behavior Check verdict'],
       ['ci_pre_gate', 'CI pre-gate'], ['ci_pre_gate_wait', 'CI pre-gate wait'], ['ui_api_sha_cli', 'UI API SHA CLI'], ['pr_review', 'PR review'], ['api', 'API'],
       ['escape_gap_analysis_t_9e7cc799', 'Escape gap analysis t_9e7cc799'], ['t_9e7cc799_retro', 't_9e7cc799 retro'],
-      ['supersede_d_9fe3796cb0cb', 'Supersede d_9fe3796cb0cb'], ['rerun_pr_gate_for_t_abcdef12', 'Rerun Merge Gate for t_abcdef12'], ['pr_gate_wait', 'Merge Gate wait'],
+      ['supersede_d_9fe3796cb0cb', 'Supersede d_9fe3796cb0cb'], ['rerun_change_gate_for_t_abcdef12', 'Rerun Merge Gate for t_abcdef12'], ['change_gate_wait', 'Merge Gate wait'],
       ['fix_round_2', 'Retry 2'], ['bump_fix_rounds', 'Bump retries'], ['  spaced__out  ', 'Spaced out'],
       ['cip_shape', 'Cip shape'], ['apis_ok', 'Apis ok'], ['x_t_12345', 'X t 12345'], ['t_xyz123', 'T xyz123'],
-      ['merge_pr', 'PR merged'], ['mechanical_verify', 'Automated checks'], ['verify_panel_consensus', 'Panel consensus']
+      ['land_change', 'Change landed'], ['mechanical_verify', 'Automated checks'], ['verify_panel_consensus', 'Panel consensus']
     ]
     for (const [code, title] of cases) expect([code, decisionTitle(code)]).toEqual([code, title])
   })
@@ -108,7 +111,7 @@ describe('decisionTitle', () => {
 
 describe('decisionTooltip', () => {
   test('the canonical code without backticks; blank, non-string or holdout codes get no tooltip', () => {
-    expect(decisionTooltip('merge `pr_gate` now')).toBe('merge pr_gate now')
+    expect(decisionTooltip('merge `change_gate` now')).toBe('merge change_gate now')
     expect(decisionTooltip('unpaired ` tick')).toBe('unpaired tick')
     expect(decisionTooltip('spawn_fix_round')).toBe('spawn_fix_round')
     expect(decisionTooltip(' `ci_pre_gate` ')).toBe('ci_pre_gate')
@@ -133,9 +136,9 @@ describe('inlineTextSpans', () => {
 })
 
 describe('routine fold captions', () => {
-  const f = { kind: 'fold', key: 'fold:a', passed: 3, blocked: 0, other: 0, count: 3, decision: 'pr_gate', from: '09:00', to: '10:05', rows: [] } as unknown as TrailFold
+  const f = { kind: 'fold', key: 'fold:a', passed: 3, blocked: 0, other: 0, count: 3, decision: 'change_gate', from: '09:00', to: '10:05', rows: [] } as unknown as TrailFold
   test('routineFoldLabel strips only a trailing check suffix', () => {
-    expect(routineFoldLabel('pr_gate')).toBe('Merge Gate')
+    expect(routineFoldLabel('change_gate')).toBe('Merge Gate')
     expect(routineFoldLabel('bootstrap_verify')).toBe('Bootstrap verify')
     expect(routineFoldLabel('check_pr')).toBe('Check PR')
     expect(routineFoldLabel('a_check_b')).toBe('A check b')
@@ -146,16 +149,16 @@ describe('routine fold captions', () => {
     expect(routineFoldText(f)).toEqual({ lead: '3 routine Merge Gate checks', detail: '3 passed', span: '09:00–10:05' })
     expect(routineFoldText({ ...f, passed: 0, blocked: 1, other: 2 })).toEqual({ lead: '3 routine Merge Gate checks', detail: '0 passed, 1 blocked, 2 other', span: '09:00–10:05' })
     expect(routineFoldText({ ...f, count: 2, decision: 'bootstrap_verify', from: '10:05' })).toEqual({ lead: '2 routine Bootstrap verify checks', detail: '3 passed', span: '10:05' })
-    expect(routineFoldText(f).lead).not.toContain('pr_gate')
+    expect(routineFoldText(f).lead).not.toContain('change_gate')
   })
 })
 
 describe('matchesTrailQuery', () => {
-  const gate = row('d_1', { decision: 'pr_gate', why: 'Flaky E2E', result: 'pass' })
+  const gate = row('d_1', { decision: 'change_gate', why: 'Flaky E2E', result: 'pass' })
   test('glossary title, canonical code and every canonical field match', () => {
-    for (const q of ['Merge Gate check', ' merge gate ', 'GATE CHECK', 'pr_gate', 'flaky', 'pass', 'd_1', '', '  ', null]) expect(matchesTrailQuery(gate, q)).toBe(true)
+    for (const q of ['Merge Gate check', ' merge gate ', 'GATE CHECK', 'change_gate', 'flaky', 'pass', 'd_1', '', '  ', null]) expect(matchesTrailQuery(gate, q)).toBe(true)
     for (const q of ['merge gate x', 'zzz']) expect(matchesTrailQuery(gate, q)).toBe(false)
-    expect(matchesTrailQuery(row('m', { decision: 'merge_pr' }), 'merge gate')).toBe(false)
+    expect(matchesTrailQuery(row('m', { decision: 'land_change' }), 'merge gate')).toBe(false)
   })
   test('null rows match only empty queries; holdout needles and titles never match', () => {
     expect(matchesTrailQuery(null, '')).toBe(true)
@@ -171,16 +174,17 @@ describe('matchesTrailQuery', () => {
 })
 
 describe('trailRowPredicate', () => {
-  const k = row('k', { decision: 'merge_pr', repo_slug: 'r1', phase: 'merge', result: 'merged' })
-  const g = row('g', { decision: 'pr_gate', actor: 'bot', repo_slug: 'r1', phase: 'gate', result: 'pass' })
-  const s = row('s', { decision: 'merge_pr', phase: 'escape' })
+  const k = row('k', { decision: 'land_change', repo_slug: 'r1', phase: 'merge', result: 'merged' })
+  const g = row('g', { decision: 'change_gate', actor: 'bot', repo_slug: 'r1', phase: 'gate', result: 'pass' })
+  const s = row('s', { decision: 'land_change', phase: 'escape' })
   const pred = trailRowPredicate(new Set(['s']), null)
   const shown = (f: object) => [k, g, s].filter(d => pred(d, f)).map(d => d.id)
   test('free text also matches glossary titles; other filters still apply', () => {
     expect(shown({ preset: 'all', q: 'merge gate' })).toEqual(['g'])
-    // `merge` hits both the merge_pr rows and the pr_gate title `Merge Gate check`.
-    expect(shown({ preset: 'all', q: 'merge', showSup: true })).toEqual(['k', 'g', 's'])
-    expect(shown({ preset: 'all', q: 'merged', showSup: true })).toEqual(['k', 's'])
+    // `merge` hits the merge-phase land_change row and the change_gate title `Merge Gate check`.
+    expect(shown({ preset: 'all', q: 'merge', showSup: true })).toEqual(['k', 'g'])
+    expect(shown({ preset: 'all', q: 'change landed', showSup: true })).toEqual(['k', 's'])
+    expect(shown({ preset: 'all', q: 'merged', showSup: true })).toEqual(['k'])
     expect(shown({ preset: 'all', q: 'merge' })).toEqual(['k', 'g'])
     expect(shown({ preset: 'all', q: 'merge gate', repo: 'r2' })).toEqual([])
     expect(shown({ preset: 'all', q: 'merge gate', phase: 'merge' })).toEqual([])
@@ -242,14 +246,14 @@ describe('decisionTitle Retry terminology', () => {
     expect(routineFoldLabel('fix_round_check')).toBe('Retry')
     expect(routineFoldText(f).lead).toBe('2 routine Retry checks')
     expect(routineFoldText({ ...f, decision: 'spawn_fix_round' }).lead).toBe('2 routine Spawn retry checks')
-    expect(routineFoldText({ ...f, decision: 'pr_gate' }).lead).toBe('2 routine Merge Gate checks')
+    expect(routineFoldText({ ...f, decision: 'change_gate' }).lead).toBe('2 routine Merge Gate checks')
     expect(routineFoldText({ ...f, decision: 'bootstrap_verify' }).lead).toBe('2 routine Bootstrap verify checks')
   })
 })
 
 describe('Retry evidence pills', () => {
   const spawn = row('d_1', { decision: 'spawn_fix_round', evidence: { pr_number: 65, fix_round: 2 } })
-  const evOnly = row('d_2', { decision: 'pr_gate', evidence: { pr_number: 65, fix_round: 2, max_fix_rounds: 3, prefix_round: 4, note: 'x' } })
+  const evOnly = row('d_2', { decision: 'change_gate', evidence: { pr_number: 65, fix_round: 2, max_fix_rounds: 3, prefix_round: 4, note: 'x' } })
   test('humanizeEvidencePill rewrites only the label and returns a copy', () => {
     const p: EvidencePill = { key: 'fix_round', label: 'fix round', text: '2', title: 'fix_round 2', tone: 'warn', href: 'h' }
     const h = humanizeEvidencePill(p)
@@ -263,8 +267,8 @@ describe('Retry evidence pills', () => {
   })
   test('trailEvidencePills relabels fix_round pills and keeps every other field', () => {
     const snap = JSON.stringify(evOnly.evidence)
-    const raw = evidencePills(evOnly, 'o/r')
-    const got = trailEvidencePills(evOnly, 'o/r')
+    const raw = evidencePills(evOnly, OR)
+    const got = trailEvidencePills(evOnly, OR)
     expect(got.map(p => p.key)).toEqual(raw.map(p => p.key))
     expect(got.find(p => p.key === 'fix_round')).toMatchObject({ label: 'retry', text: '2', title: 'fix_round 2' })
     expect(got.find(p => p.key === 'max_fix_rounds')).toMatchObject({ label: 'max retries', text: '3' })
@@ -279,8 +283,8 @@ describe('Retry evidence pills', () => {
   })
   test('trailScanEvidence relabels the top pills and keeps more', () => {
     for (const max of [1, 2, 3, 5]) {
-      const raw = scanEvidence(evOnly, 'o/r', max)
-      const got = trailScanEvidence(evOnly, 'o/r', max)
+      const raw = scanEvidence(evOnly, OR, max)
+      const got = trailScanEvidence(evOnly, OR, max)
       expect(got.more).toBe(raw.more)
       expect(got.top.map(p => p.key)).toEqual(raw.top.map(p => p.key))
       expect(got.top.map(p => p.label ?? '').join('|')).not.toMatch(LEGACY)
@@ -300,8 +304,8 @@ describe('Retry evidence pills', () => {
 
 describe('matchesTrailQuery Retry and legacy queries', () => {
   const spawn = row('d_1', { decision: 'spawn_fix_round', why: 'Token-only arc stroke.', evidence: { pr_number: 65, fix_round: 2 } })
-  const evOnly = row('d_2', { decision: 'pr_gate', why: 'All clear.', evidence: { pr_number: 65, fix_round: 2, max_fix_rounds: 3 } })
-  const plain = row('d_3', { decision: 'merge_pr', why: 'Merged.', evidence: { pr_number: 7, prefix_round: 2 } })
+  const evOnly = row('d_2', { decision: 'change_gate', why: 'All clear.', evidence: { pr_number: 65, fix_round: 2, max_fix_rounds: 3 } })
+  const plain = row('d_3', { decision: 'land_change', why: 'Merged.', evidence: { change_id: 7, prefix_round: 2 } })
   test('title-bearing rows match Retry and legacy queries', () => {
     for (const q of ['retry', 'spawn retry', 'Spawn Retry', 'retry 2', 'fix round', 'fix round 2', 'spawn_fix_round', 'fix_round']) expect(matchesTrailQuery(spawn, q)).toBe(true)
   })
@@ -315,7 +319,7 @@ describe('matchesTrailQuery Retry and legacy queries', () => {
   test('holdout stays fail-closed', () => {
     expect(matchesTrailQuery(spawn, 'holdout')).toBe(false)
     expect(matchesTrailQuery(spawn, 'retry holdout')).toBe(false)
-    const leaky = row('d_4', { decision: 'merge_pr', evidence: { fix_round: 'holdout/x' } })
+    const leaky = row('d_4', { decision: 'land_change', evidence: { fix_round: 'holdout/x' } })
     expect(matchesTrailQuery(leaky, 'retry')).toBe(false)
     expect(matchesTrailQuery(leaky, 'retry holdout')).toBe(false)
   })
@@ -347,12 +351,12 @@ describe('post-transform barrier: split-backtick references', () => {
   })
   test('a row whose decision, why or result renders a restricted word matches no non-blank query', () => {
     for (const field of ['decision', 'why', 'result'] as const) {
-      const d = row('d_s', { decision: 'merge_pr', [field]: 'See `hold`out/scenarios.json' })
+      const d = row('d_s', { decision: 'land_change', [field]: 'See `hold`out/scenarios.json' })
       for (const q of ['holdout', 'scenarios.json', 'withheld', 'see', 'd_s', 'merge']) expect(matchesTrailQuery(d, q)).toBe(false)
       for (const q of ['', '  ', null, undefined]) expect(matchesTrailQuery(d, q)).toBe(true)
       expect(trailRowPredicate(new Set(), null)(d, { preset: 'all', q: 'scenarios.json', showSup: true })).toBe(false)
     }
-    expect(matchesTrailQuery(row('d_o', { decision: 'merge_pr', why: 'See `hold` out' }), 'hold')).toBe(true)
+    expect(matchesTrailQuery(row('d_o', { decision: 'land_change', why: 'See `hold` out' }), 'hold')).toBe(true)
   })
   test('property: no rendered title, tooltip, inline text or search hit reveals a split restricted word', () => {
     const word = 'HoldOut'

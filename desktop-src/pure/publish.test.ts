@@ -122,8 +122,13 @@ describe('publishEligibility', () => {
       { ...TARGET, head_sha: SHA.slice(0, 39) }, { ...TARGET, head_sha: `${SHA}0` }, { ...TARGET, head_sha: `${SHA.slice(0, 39)}g` }, { ...TARGET, head_sha: null }
     ]) expect(bad(lt)).toEqual({ eligible: false, reason: 'invalid-target' })
   })
+  test('a nested GitLab repository path is a known repo', () => {
+    const nested = { ...TARGET, repo: 'grp/sub/app' }
+    const lanes = [DIFF, BB].map(c => ({ ...c, local_target: nested }))
+    expect(publishEligibility(card({ local_target: { ...nested } }), lanes, [])).toMatchObject({ eligible: true, target: { repo: 'grp/sub/app' } })
+  })
   test('unknown repo keeps the scrubbed target', () => {
-    for (const repo of [null, '', 'no-slash', 'a/b/c', 'acme/holdout', 'a b/c']) {
+    for (const repo of [null, '', 'no-slash', 'a//c', 'acme/holdout', 'a b/c']) {
       const r = publishEligibility(card({ local_target: { ...TARGET, repo, base_branch: ' ', pr_title: 'holdout', pr_body: null } as Card['local_target'] }), [], [])
       expect(r).toEqual({ eligible: false, reason: 'unknown-repo', target: { repo: null, branch: 'feat/x', base_branch: null, head_sha: SHA, pr_title: null, pr_body: null } })
     }
@@ -195,9 +200,9 @@ describe('publishRequestBody', () => {
 
 describe('publishErrorText', () => {
   test('exact messages', () => {
-    expect(PUBLISH_ERROR_TITLES).toEqual({ 404: 'Repository not registered', 409: 'Publish refused', 422: 'Request rejected', 502: 'GitHub push failed' })
+    expect(PUBLISH_ERROR_TITLES).toEqual({ 404: 'Repository not registered', 409: 'Publish refused', 422: 'Request rejected', 502: 'Push failed' })
     expect(publishErrorText({ status: 409, detail: 'd' }, 'abc')).toBe('Nothing was pushed: abc is no longer the verified head, or its verification changed. Re-verify before publishing.')
-    expect(publishErrorText({ status: 502, detail: 'd' }, 'abc')).toBe('GitHub push or PR readback failed. Retry is safe; no duplicate PR is created.')
+    expect(publishErrorText({ status: 502, detail: 'd' }, 'abc')).toBe('Push or change readback failed. Retry is safe; no duplicate change is created.')
     expect(publishErrorText({ status: 404, detail: 'nope' }, 'abc')).toBe('nope')
     for (const e of [null, undefined, { status: null, detail: 'x' }, { status: 0, detail: 'x' }] as (SaveError | null | undefined)[]) expect(publishErrorText(e, 'abc')).toBe('Network error. Nothing was pushed.')
   })

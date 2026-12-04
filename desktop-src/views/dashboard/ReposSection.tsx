@@ -6,6 +6,7 @@ import { Icon, PanelGlyph } from '../../components/Icons'
 import { domSafe } from '../../pure/barrier'
 import { hasCiPreGate, resolveGateVerifyOnCi } from '../../pure/checks'
 import { CI_PREGATE_TITLES, POLICY_TITLES } from '../../pure/constants'
+import { forgeId, repoForgeText } from '../../pure/forge'
 import { plural } from '../../pure/formatters'
 import { HARNESS_ICON, describeSaveError, hasMergeMethod, resolveMergeMethod, resolvePublishPolicy, summarizeHarnessBadge } from '../../pure/repos'
 import { type InheritSource, designOffSource, hasMoreRight, rebuildCommandView, retriesView } from '../../pure/repoCells'
@@ -118,6 +119,7 @@ function HarnessBadge({ harness, label, audit, auditId, onAudit }: { harness: Re
 function repoNameCell(r: Repo, label: string) {
   return <td key="repo">
     <span className="fc-trunc fc-repo-name" title={label}>{label}</span>
+    <span className="fc-trunc fc-repo-forge" data-field="forge" data-forge={forgeId(r.forge) ?? 'unknown'}>{repoForgeText(r)}</span>
     <span className="fc-trunc fc-repo-path" title={r.path || ''}>{r.path || '—'}</span>
   </td>
 }
@@ -300,7 +302,7 @@ export function ReposSection({ ctx, reposQ }: { ctx: PluginContext; reposQ: UseQ
   if (repos.length === 0) {
     return <div className="fc-sec">
       <h2>{'Registered repositories'}</h2>
-      <EmptyState title="No repositories registered" description="Run `hermes factonio add owner/repo` or ask in chat to register a GitHub repository." />
+      <EmptyState title="No repositories registered" description="Run `hermes factonio add owner/repo` (`--forge gitlab` or `--forge local` for other forges) or ask in chat to register a repository." />
     </div>
   }
 

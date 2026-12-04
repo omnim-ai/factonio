@@ -241,7 +241,7 @@ describe('Merged PR Units: a targetless Build never inherits a merged PR key acr
   const PR = { repo: 'Acme/API', number: 9 }
   const KEY = 'pr:acme/api#9'
   const META = { merged_prs: [{ repo: 'acme/api', number: 9 }] }
-  const TRAIL = [{ id: 'm', decision: 'merge_pr', result: 'merged', evidence: { repo: 'acme/api', pr_number: 9 } }] as unknown as TrailDecision[]
+  const TRAIL = [{ id: 'm', decision: 'land_change', result: 'merged', evidence: { repo: 'acme/api', change_id: 9 } }] as unknown as TrailDecision[]
   const MERGES: ReadonlyArray<DeliveryUnitMergeContext & { wsTrail?: TrailDecision[] }> = [{ wsMeta: META }, { wsTrail: TRAIL }, { wsMeta: META, wsTrail: TRAIL }]
   const BUILDS = ['implement', 'build'] as const
   const CODES = ['verify-diff', 'verify-code'] as const

@@ -1063,7 +1063,7 @@ describe('control-plane strips in the pane', () => {
     const os = makeOs()
     const m = mountControlPlane(os)
     let tree = expandDisclosures(m, m.render(), { cards: true })
-    fire(find(art(tree, 't_pimpl'), byAttr('data-action', 'publish-pr')))
+    fire(find(art(tree, 't_pimpl'), byAttr('data-action', 'publish-change')))
     tree = m.render()
     const modal = () => get(tree, hasClass('fc-m'), 'publish modal')
     const copy = () => get(modal(), byAttr('data-action', 'copy-sha'))
@@ -1080,8 +1080,8 @@ describe('control-plane strips in the pane', () => {
       const go = get(modal(), n => n.type === 'button' && hasClass('fc-btn--primary')(n))
       return { text: normText(go), disabled: go.props['disabled'] === true, action: prop(go, 'data-action') }
     }
-    expect(draft(true)).toEqual({ text: 'Publish Draft PR', disabled: false, action: 'publish-go' })
-    expect(draft(false).text).toBe('Publish to GitHub')
+    expect(draft(true)).toEqual({ text: 'Publish draft change', disabled: false, action: 'publish-go' })
+    expect(draft(false).text).toBe('Publish change')
   })
 })
 
@@ -1118,5 +1118,28 @@ describe('Overview model routing chip and Phase Durations header', () => {
         .toEqual([state, state, ['fc-route-k fc-route-title', 'fc-route-sep']])
       expect(normText(get(tree, hasClass('fc-dur-head')))).toBe('Phase Durations median & P90 per card')
     }
+  })
+})
+
+describe('forge-neutral Change chips', () => {
+  const MR = 'https://gitlab.internal:8443/grp/sub/app/-/merge_requests/5'
+  const loose = (id: string, o: Card) => card({ id, workstream: null, phase: 'other', status: 'triage', title: `Loose ${id}`, created_at: 600, ...o })
+  const CHANGES: Card[] = [
+    loose('t_gl', { pr: { repo: 'grp/sub/app', number: 5, url: MR }, change: { forge: 'gitlab', change_id: 5, url: MR } }),
+    loose('t_lo', { pr: { repo: 'local/tool', number: 3, url: null }, change: { forge: 'local', change_id: 3, url: null } }),
+    loose('t_nf', { pr: { repo: 'acme/app', number: 4, url: 'https://github.com/acme/app/pull/4' }, change: { forge: 'local', change_id: 4, url: null } }),
+  ]
+  test('a GitLab MR links from its change url; a null url renders a plain label, never a github.com link', () => {
+    const m = mountCards(cardsOk(CHANGES))
+    let tree = m.render()
+    for (const id of ['t_gl', 't_lo', 't_nf']) tree = revealCard(m, tree, id)
+    const chip = (id: string) => {
+      const h = must(find(art(tree, id), byCls('fc-sb-pr')), `${id} chip`).node
+      return [h.type, prop(h, 'href') ?? null, prop(h, 'data-link') ?? null, normText(h)]
+    }
+    expect(chip('t_gl')).toEqual(['a', MR, null, 'app#5'])
+    expect(chip('t_lo')).toEqual(['span', null, 'none', 'tool#3'])
+    expect(chip('t_nf')).toEqual(['span', null, 'none', 'app#4'])
+    expect(findAll(tree, n => typeof n.props['href'] === 'string').map(h => prop(h.node, 'href'))).toEqual([MR])
   })
 })

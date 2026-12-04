@@ -1,6 +1,7 @@
 import type { EvidencePill, LocalVerification, TrailDecision, TrailFilters, TrailFold } from '../types/domain'
 import { type InlineSpan, parseInlineCodeSpans } from './audit'
 import { WITHHELD, barrierStr, cardText, mentionsHoldout } from './barrier'
+import type { ForgeLinks } from './forge'
 import { plural } from './formatters'
 import { decisionMatchesQuery, evidencePills, foldText, humanDecision, scanEvidence, trailFilterPredicate } from './trail'
 
@@ -28,10 +29,10 @@ export function splitVerificationBadges(v: LocalVerification | null | undefined)
 }
 
 // Glossary titles for canonical Decision Trail codes (DESIGN.md Feature Word List, GLOSSARY.md). The
-// wire code stays `pr_gate`; only the visible title says Merge Gate. Whole codes and `snake_case`
+// wire code stays `change_gate`; only the visible title says Merge Gate. Whole codes and `snake_case`
 // phrases inside a label both read in glossary terms; everything else layers over trail.ts `humanDecision`.
 const GLOSSARY_TITLES: Readonly<Record<string, string>> = {
-  pr_gate: 'Merge Gate check',
+  change_gate: 'Merge Gate check',
   panel_consensus: 'Panel consensus',
   ci_pre_gate: 'CI pre-gate',
   verify_diff_verdict: 'Code Check verdict',
@@ -53,8 +54,8 @@ export function rewriteFixRound(text: string): string {
 const ID_SPLIT = /((?<![A-Za-z0-9])[td]_[0-9a-f]{6,}(?![A-Za-z0-9]))/
 const LEADING_ID = /^[td]_[0-9a-f]{6,}(?![A-Za-z0-9])/
 // Longest phrase first, so `verify_diff_verdict` wins over `verify_diff`.
-// Inside a longer label the gate reads as a noun (`pr_gate_wait` -> `Merge Gate wait`).
-const GLOSSARY_PHRASES: Readonly<Record<string, string>> = { ...GLOSSARY_TITLES, pr_gate: 'Merge Gate' }
+// Inside a longer label the gate reads as a noun (`change_gate_wait` -> `Merge Gate wait`).
+const GLOSSARY_PHRASES: Readonly<Record<string, string>> = { ...GLOSSARY_TITLES, change_gate: 'Merge Gate' }
 const GLOSSARY_RE = new RegExp(`(?<![A-Za-z0-9])(${Object.keys(GLOSSARY_PHRASES).join('|')})(?![A-Za-z0-9])`, 'g')
 const ACRONYM_RE = /(?<![A-Za-z0-9])(?:pr|ci|ui|api|sha|cli)(?![A-Za-z0-9])/gi
 
@@ -133,13 +134,13 @@ export function humanizeEvidencePill(p: EvidencePill): EvidencePill {
 }
 
 /** trail.ts `evidencePills` with glossary labels (`fix_round: 2` -> `retry 2`). */
-export function trailEvidencePills(d: TrailDecision | null | undefined, gh: string | null | undefined): EvidencePill[] {
-  return evidencePills(d, gh).map(humanizeEvidencePill)
+export function trailEvidencePills(d: TrailDecision | null | undefined, links: ForgeLinks | null | undefined): EvidencePill[] {
+  return evidencePills(d, links).map(humanizeEvidencePill)
 }
 
 /** trail.ts `scanEvidence` with glossary labels; `more` is unchanged. */
-export function trailScanEvidence(d: TrailDecision | null | undefined, gh: string | null | undefined, max = 3): { top: EvidencePill[]; more: number } {
-  const scan = scanEvidence(d, gh, max)
+export function trailScanEvidence(d: TrailDecision | null | undefined, links: ForgeLinks | null | undefined, max = 3): { top: EvidencePill[]; more: number } {
+  const scan = scanEvidence(d, links, max)
   return { top: scan.top.map(humanizeEvidencePill), more: scan.more }
 }
 
@@ -155,7 +156,7 @@ function retryPillPhrases(d: TrailDecision): string[] {
   return out
 }
 
-// Fold caption noun: the decision title without its trailing ` check` (`pr_gate` -> `Merge Gate`).
+// Fold caption noun: the decision title without its trailing ` check` (`change_gate` -> `Merge Gate`).
 export const routineFoldLabel = (code: unknown) => decisionTitle(code).replace(/ check$/, '')
 
 /** `foldText` with the routine caption in glossary terms: `4 routine Merge Gate checks`. */
@@ -164,7 +165,7 @@ export function routineFoldText(f: TrailFold) {
 }
 
 // Trail search over every canonical field plus the visible glossary title and Retry pill phrases,
-// so `merge gate` finds pr_gate rows and `retry 2` / `fix round 2` find fix_round evidence. Holdout-mentioning needles or titles never match,
+// so `merge gate` finds change_gate rows and `retry 2` / `fix round 2` find fix_round evidence. Holdout-mentioning needles or titles never match,
 // and a row whose decision, why or result renders as a restricted reference matches no non-blank query.
 export function matchesTrailQuery(d: TrailDecision | null | undefined, q: unknown): boolean {
   if (d && [d.decision, d.why, d.result].some(renderedMentionsHoldout)) return !String(q ?? '').trim()

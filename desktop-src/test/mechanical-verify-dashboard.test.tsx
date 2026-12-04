@@ -7,6 +7,7 @@ import type { HostNode } from './harness'
 import { byAttr, byCls, env, expandDisclosures, find, findAll, fire, get, makeStorage, mountPage, mountPane, must, normText, selectStage } from './harness'
 import { checkGroupRows, resolveGateVerifyOnCi, resolveUnitMechanicalVerification } from '../pure/checks'
 import { trailEvidencePills, trailScanEvidence } from '../pure/labels'
+import { forgeLinks } from '../pure/forge'
 import { checkValues } from '../pure/pipeline'
 import { ciPreGateHint } from '../pure/repos'
 import { isAttentionDecision, trailImportance } from '../pure/trail'
@@ -276,7 +277,7 @@ describe('Decision Trail pills', () => {
   }
 
   test('ordered, scrubbed and toned', () => {
-    const pills = trailEvidencePills(row('pending', ev) as never, 'acme/api')
+    const pills = trailEvidencePills(row('pending', ev) as never, forgeLinks({ forge: 'github', repo: 'acme/api', url: 'https://github.com/acme/api' }))
     expect(pills.map(p => [p.key, p.label ?? null, p.text, p.tone ?? null])).toEqual([
       ['pr_number', null, 'PR #88', null], ['harness', 'Harness', 'pass', 'ok'], ['formal', 'Formal', 'skipped', 'muted'],
       ['ci', 'CI', 'pending', 'warn'], ['fast', null, 'Fast-path', 'info'], ['head_sha', null, '3e2f1a0', null],

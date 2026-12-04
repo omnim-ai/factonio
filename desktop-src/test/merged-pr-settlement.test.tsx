@@ -1,5 +1,5 @@
 // Rendered merged-PR settlement: a confirmed-merged PR unit (GET /cards `merged_prs` or an
-// unsuperseded `merge_pr` /trail row) renders a green Merged header and merge icon, leaves the
+// unsuperseded `land_change` /trail row) renders a green Merged header and merge icon, leaves the
 // Workstream completed (no Active card, no hot dot, no `Needs reply` badge, no auto-opened stage
 // popover) while every historical card stays inspectable; an unmerged single-card inconclusive
 // verdict renders an amber Inconclusive badge, and a newer Retry settles an older hard block.
@@ -31,7 +31,7 @@ const trigger2 = (workstream: string, n: number): Raw[] => [
   card(workstream, `t_${n}_c`, 'verify-code', { verdict: 'pass', parents: [`t_${n}_i`], at: 10 }),
   card(workstream, `t_${n}_b`, 'verify-behavior', { verdict: 'inconclusive', summary: 'Flaky browser run', parents: [`t_${n}_i`], at: 11 }),
 ]
-const MERGE_155 = { id: 'd_m155', workstream: T2, decision: 'merge_pr', phase: 'merge', result: 'merged', evidence: { repo: 'acme/api', pr_number: 155 }, ts: at(50) }
+const MERGE_155 = { id: 'd_m155', workstream: T2, decision: 'land_change', phase: 'merge', result: 'merged', evidence: { repo: 'acme/api', change_id: 155 }, ts: at(50) }
 
 interface Payload { cards: Raw[]; workstreams?: Raw; unresolved?: number; trail?: Raw[] }
 
@@ -112,7 +112,7 @@ describe('Trigger 1: a merged PR with stale Retry-2 blocks, triage and question'
 })
 
 describe('Trigger 2: an inconclusive Behavior Check', () => {
-  test('merged via an unsuperseded merge_pr trail row: Merged, completed, hidden under Active', () => {
+  test('merged via an unsuperseded land_change trail row: Merged, completed, hidden under Active', () => {
     const m = mount({ cards: trigger2(T2, 155), trail: [MERGE_155] })
     let tree = m.render()
     expect(section(tree, T2).props['data-state']).toBe('completed')

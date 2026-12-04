@@ -64,7 +64,7 @@ const TRAIL = [
   dec({ id: 'd_7e30f91b5c04', ts: '2026-11-25T16:25:00.000000Z', phase: 'escape', card_id: 't_1658b10a', actor: 'orchestrator', decision: 'escape_gap_opened', why: 'A liveness bug from #9 reached main despite a passing verify.', evidence: { escaped_from: 'omnim-ai/factonio#9', card_id: 't_1658b10a' }, result: 'recorded' }),
   dec({ id: 'd_c4f08e2a91b7', ts: '2026-11-25T16:12:00.000000Z', phase: 'verify', card_id: 't_bcf5502a', actor: 'orchestrator', decision: 'verify_carryover', why: 'Reused the prior verify-diff pass after git patch-id matched the unchanged hunks.', evidence: { pr_number: 12, head_sha: '5d178304', patch_id: '91e4f0a2c7b1', tests_passed: 114, tests_failed: 0 }, result: 'pass', supersedes_id: 'd_9a1e4c0b2f31' }),
   dec({ id: 'd_2d67a4e8f012', ts: '2026-11-25T15:58:00.000000Z', phase: 'watchdog', card_id: 't_caf57a3b', actor: 'watchdog', decision: 'stall_detected', why: 'Worker 48219 is alive but has made no side effect for 27 minutes.', evidence: { card_id: 't_caf57a3b', worker_pid: 48219, side_effect_age_s: 1620 }, result: 'stalled' }),
-  dec({ id: 'd_9a1e4c0b2f31', ts: '2026-11-25T15:41:00.000000Z', phase: 'verify', card_id: 't_bcf5502a', actor: 'orchestrator', decision: 'pr_gate_wait', why: 'Held the PR gate: e2e-linux failed once on a known-flaky timeout.', evidence: { pr_number: 12, head_sha: '5d178304', failing_check: 'e2e-linux', nested: { a: 1 } }, result: 'inconclusive', superseded_by: ['d_c4f08e2a91b7'], is_superseded: true }),
+  dec({ id: 'd_9a1e4c0b2f31', ts: '2026-11-25T15:41:00.000000Z', phase: 'verify', card_id: 't_bcf5502a', actor: 'orchestrator', decision: 'change_gate_wait', why: 'Held the PR gate: e2e-linux failed once on a known-flaky timeout.', evidence: { pr_number: 12, head_sha: '5d178304', failing_check: 'e2e-linux', nested: { a: 1 } }, result: 'inconclusive', superseded_by: ['d_c4f08e2a91b7'], is_superseded: true }),
   dec({ id: 'd_11aa82b90c3e', ts: '2026-11-25T15:02:00.000000Z', workstream: ACME_T, repo_slug: 'acme-api', phase: 'implement', card_id: 't_77d0e3a1', actor: 'worker', decision: 'spawn_implement', why: 'Spawned the implement worker for issue #42.', evidence: { card_id: 't_77d0e3a1', pr_number: 7 }, result: 'spawned' }),
   dec({ id: 'd_6f19b3d28e45', ts: '2026-11-25T14:38:00.000000Z', phase: 'design', card_id: 't_8bee4979', actor: 'human', decision: 'design_approved', why: 'Approved the Decision Trail UI.', evidence: { card_id: 't_8bee4979', design_provider: 'claude-design' }, result: 'approved' }),
   dec({ id: 'd_4b81e2c0a119', ts: '2026-11-25T14:05:00.123456Z', phase: 'define', card_id: 't_5a2c91e0', actor: 'worker', decision: 'attack_the_premise_pivot', why: 'Pivoted to a dedicated append-only trail.db.', evidence: { card_id: 't_5a2c91e0', rejected: 'kanban.db table' }, result: 'pivot' }),
@@ -76,7 +76,7 @@ const AUDIT_FINDINGS = {
   ok: true, clean: false, inspected: 8, active_inspected: 7, counts: { gate_loosening: 1, missing_evidence: 1, weak_evidence: 1 }, filters: {},
   findings: [
     { kind: 'gate_loosening', decision_id: 'd_f012c8a47b99', severity: 'high', message: 'A required hook was removed without a human countersign.' },
-    { kind: 'missing_evidence', decision_id: 'd_9a1e4c0b2f31', message: 'pr_gate_wait carries no head_sha proof.' },
+    { kind: 'missing_evidence', decision_id: 'd_9a1e4c0b2f31', message: 'change_gate_wait carries no head_sha proof.' },
     { kind: 'weak_evidence', decision_id: 'd_6f19b3d28e45', message: 'See holdout/scenario-3.md for the proof.' },
     { kind: 'unknown_kind', decision_id: 'd_4b81e2c0a119', message: 'dropped' },
   ],
@@ -84,7 +84,7 @@ const AUDIT_FINDINGS = {
 const FINDING_IDS = ['d_f012c8a47b99', 'd_9a1e4c0b2f31', 'd_6f19b3d28e45']
 const REPO_DEFAULTS = { merge_policy: 'auto', publish_policy: 'ask', max_retries: 3, design_provider: 'hermes', design_approval: 'ask' }
 const repoRow = (slug: string, repo: string): Rec => ({
-  slug, repo, url: `https://github.com/${repo}`, path: `/home/tozes/dev/${slug}`, default_branch: 'main', merge_policy: 'auto', publish_policy: 'auto',
+  slug, repo, forge: 'github', host: null, url: `https://github.com/${repo}`, path: `/home/tozes/dev/${slug}`, default_branch: 'main', merge_policy: 'auto', publish_policy: 'auto',
   max_retries: 3, design_provider: null, design_approval: null, effective_design_provider: 'hermes', effective_design_approval: 'ask',
   resolved_design_provider: 'hermes', has_required_checks: false, models: {}, generated_rebuild_command: null,
 })
@@ -222,7 +222,7 @@ function windowFixture() {
   const correction = 'd_316f2c31721a'
   const row = (o: Rec) => wire({ workstream: T, repo_slug: 'omnim-ai-factonio', ...o })
   const beats = Array.from({ length: 200 }, (_, i) => row({ id: `d_${(0xbe0000000000 + i).toString(16)}`, ts: tsAt(1 + i), phase: 'watchdog', decision: 'heartbeat_ok', evidence: { n: i }, result: 'recorded' }))
-  const orig = row({ id: original, ts: tsAt(0), phase: 'verify', decision: 'pr_gate_wait', why: 'Held the gate on a flaky check.', evidence: { pr_number: 16 }, result: 'inconclusive', superseded_by: [correction], is_superseded: true })
+  const orig = row({ id: original, ts: tsAt(0), phase: 'verify', decision: 'change_gate_wait', why: 'Held the gate on a flaky check.', evidence: { pr_number: 16 }, result: 'inconclusive', superseded_by: [correction], is_superseded: true })
   const fix = row({ id: correction, ts: tsAt(201), phase: 'verify', decision: 'verify_carryover', why: 'Re-ran the flaky check green.', result: 'pass', supersedes_id: original })
   const all = [fix, ...beats.reverse(), orig]
   const summary = { total: 202, active: 201, superseded: 1, by_phase: { verify: 2, watchdog: 200 }, by_actor: { orchestrator: 202 }, by_workstream: { [T]: 202 }, latest_ts: fix['ts'] }
@@ -237,9 +237,9 @@ function scopeFixture() {
   const original = 'd_d8529a27c807'
   const correction = 'd_e2b6df0185e5'
   const row = (o: Rec) => wire({ repo_slug: 'acme-api', ...o })
-  const other = row({ id: original, ts: tsAt(0), workstream: 'lineage-a', phase: 'gate', decision: 'pr_gate_wait', result: 'blocked', superseded_by: [correction], is_superseded: true })
+  const other = row({ id: original, ts: tsAt(0), workstream: 'lineage-a', phase: 'gate', decision: 'change_gate_wait', result: 'blocked', superseded_by: [correction], is_superseded: true })
   const spawn = row({ id: 'd_a1f84e1d215a', ts: tsAt(1), workstream: 'lineage-a', phase: 'implement', actor: 'worker', decision: 'spawn_implement', result: 'spawned' })
-  const fix = row({ id: correction, ts: tsAt(2), workstream: 'lineage-b', phase: 'gate', actor: 'human', decision: 'pr_gate', why: 'Override recorded in the follow-up workstream.', result: 'ready', supersedes_id: original })
+  const fix = row({ id: correction, ts: tsAt(2), workstream: 'lineage-b', phase: 'gate', actor: 'human', decision: 'change_gate', why: 'Override recorded in the follow-up workstream.', result: 'ready', supersedes_id: original })
   const scoped = { decisions: [fix], summary: { total: 1, active: 1, superseded: 0, by_workstream: { 'lineage-b': 1 } }, filters: filters({ workstream: 'lineage-b' }) }
   const unscoped = { decisions: [fix, spawn, other], summary: { total: 3, active: 2, superseded: 1, by_workstream: { 'lineage-a': 2, 'lineage-b': 1 } }, filters: filters() }
   return { workstream: 'lineage-b', original, correction, scoped, responses: { '/trail?workstream=lineage-b&limit=200': scoped, '/trail?limit=200': unscoped, [`/trail/${original}`]: { decision: other } } as Rec }
@@ -979,10 +979,10 @@ const CARDS = [
 const sbDec = (o: Rec): Rec => dec({ workstream: SB_META, repo_slug: 'tozes-factonio', ...o })
 const SB_TRAIL = [
   sbDec({ id: 'd_m7', ts: '2026-11-25T16:40:00.000000Z', phase: 'verify', card_id: 't_a1b2c3e0', actor: 'watchdog', decision: 'stall_detected', why: 'No side effect for 27 minutes.', evidence: { worker_pid: 4821, side_effect_age_s: 1620, card_id: 't_a1b2c3e0' }, result: 'stalled' }),
-  sbDec({ id: 'd_m6', ts: '2026-11-25T16:30:00.000000Z', phase: 'gate', card_id: 't_a1b2c3d4', actor: 'orchestrator', decision: 'pr_gate', why: 'All merge gate tiers clear.', evidence: { pr_number: 42, head_sha: 'abcdef1234', patch_id: '91e4f0a2c7', tests_passed: 88, card_id: 't_a1b2c3d4' }, result: 'ready', supersedes_id: 'd_m3' }),
+  sbDec({ id: 'd_m6', ts: '2026-11-25T16:30:00.000000Z', phase: 'gate', card_id: 't_a1b2c3d4', actor: 'orchestrator', decision: 'change_gate', why: 'All merge gate tiers clear.', evidence: { pr_number: 42, head_sha: 'abcdef1234', patch_id: '91e4f0a2c7', tests_passed: 88, card_id: 't_a1b2c3d4' }, result: 'ready', supersedes_id: 'd_m3' }),
   sbDec({ id: 'd_m5', ts: '2026-11-25T16:20:00.000000Z', phase: 'implement', card_id: 't_a1b2c3d4', actor: 'worker', decision: 'fix_round', why: 'Rework after diff review.', evidence: {}, result: 'recorded' }),
   sbDec({ id: 'd_m4', ts: '2026-11-25T16:10:00.000000Z', phase: 'design', card_id: 't_x', actor: 'human', decision: 'design_approved', why: '', evidence: {}, result: 'approved' }),
-  sbDec({ id: 'd_m3', ts: '2026-11-25T16:00:00.000000Z', phase: 'gate', card_id: 't_a1b2c3d4', actor: 'orchestrator', decision: 'pr_gate', why: 'e2e flaked.', evidence: { pr_number: 42 }, result: 'blocked', superseded_by: ['d_m6'], is_superseded: true }),
+  sbDec({ id: 'd_m3', ts: '2026-11-25T16:00:00.000000Z', phase: 'gate', card_id: 't_a1b2c3d4', actor: 'orchestrator', decision: 'change_gate', why: 'e2e flaked.', evidence: { pr_number: 42 }, result: 'blocked', superseded_by: ['d_m6'], is_superseded: true }),
   sbDec({ id: 'd_m2', ts: '2026-11-25T15:50:00.000000Z', phase: 'define', card_id: 't_7d21c0e5', actor: 'orchestrator', decision: 'start_workstream', why: 'Started.', evidence: {}, result: 'spawned' }),
   sbDec({ id: 'd_m1', ts: '2026-11-25T15:40:00.000000Z', phase: 'define', card_id: 't_7d21c0e5', actor: 'orchestrator', decision: 'escape_noted', why: '', evidence: {}, result: 'recorded' }),
   sbDec({ id: 'd_s1', ts: '2026-11-25T14:00:00.000000Z', workstream: SB_SIDEBAR, phase: 'verify', card_id: 't_4ab36a11', actor: 'orchestrator', decision: 'spawn_verify', why: 'PR #44 opened.', evidence: { pr_number: 44 }, result: 'spawned' }),
@@ -1112,7 +1112,7 @@ describe('sidebar trail strip', () => {
     expect(m7.tags).toEqual([{ text: 'verify', tone: null, phase: 'verify' }, { text: 'stalled', tone: 'reject' }])
     expect(m5.tags[0]).toEqual({ text: 'build', tone: null, phase: 'implement' })
     expect(m6.tags[1]).toEqual({ text: 'ready', tone: 'pass' })
-    expect(m6.chips.map(c => c.text)).toEqual(['PR #42', 'abcdef1', 'patch-id 91e4f0a', '+2'])
+    expect(m6.chips.map(c => c.text)).toEqual(['Change #42', 'abcdef1', 'patch-id 91e4f0a', '+2'])
     expect(m6.chips[3]?.title).toBe('tests_passed 88, card_id t_a1b2c3d4')
     // No why text in the workstream list.
     expect(m6.why).toBeNull()

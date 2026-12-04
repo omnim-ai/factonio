@@ -10,14 +10,13 @@ import { hasLiveChecks, nextLiveDetail } from '../../pure/checkTimers'
 import type { LiveDetail } from '../../pure/checkTimers'
 import { BADGED_MODES, TRAIL_LIMIT } from '../../pure/constants'
 import { arenaOfCards, computeWorkstreamArenas, computeWorkstreamPanels, newestFirst, panelOfUnit, workstreamMode } from '../../pure/panels'
-import { publishEligibility } from '../../pure/publish'
 import { governingTrailFromMeta, workstreamTrailRequest, workstreamTrailView } from '../../pure/sidebarTrail'
 import type { TrailView } from '../../pure/sidebarTrail'
 import { designApprovalState, trailDecisions } from '../../pure/trail'
 import { wsName } from '../../pure/formatters'
 import { canonicalSidebarPayload, collapsedWorkstreamHeader, initiativeBadge, sidebarCards, spinePartition, summaryCollapsedHeader, workstreamCardsRequest } from '../../pure/sidebar'
 import { collapsedWorkstreamAttentionSubtitle, unitActivePanels, workstreamDisplayName } from '../../pure/summaries'
-import { archiveWorkstreamPath, canArchiveWorkstream, effectiveWsState, initiativeState, isActiveUnit, partitionWorkstreamUnits, sortCards, wsBadge, wsState } from '../../pure/workstreams'
+import { archiveWorkstreamPath, canArchiveWorkstream, cardPublishState, effectiveWsState, initiativeState, isActiveUnit, partitionWorkstreamUnits, sortCards, wsBadge, wsState } from '../../pure/workstreams'
 import type { groupWorkstreams } from '../../pure/workstreams'
 import type { ApiError, Card, CardsPayload, EligiblePublish, TrailDecision, TrailPayload, WorkstreamSummary } from '../../types/domain'
 import { CardRow } from './CardRow'
@@ -89,12 +88,13 @@ function reportOpener(mode: WsMode, workstream: string, open: () => void) {
 }
 
 // Cards waiting on a human (publish or design approval) keep their workstream open.
-function humanChecks(wsCards: Card[], panels: WsPanels, trailRows: TrailDecision[] | null) {
-  const canPublish = (c: Card) => (c.local_target ? !!publishEligibility(c, wsCards, panels).eligible : false)
+function humanChecks(wsCards: Card[], panels: WsPanels, trailRows: TrailDecision[] | null, meta: unknown, wsTrail: TrailDecision[] | null) {
+  const publishOf = (c: Card) => cardPublishState(c, wsCards, panels, meta, trailRows || wsTrail)
+  const canPublish = (c: Card) => !!publishOf(c)?.eligible
   const designOf = (c: Card) => (trailRows ? designApprovalState(c, wsCards, trailRows) : null)
   const awaitsDesign = (c: Card) => designOf(c) === 'awaiting'
   const needsHuman = (c: Card) => canPublish(c) || awaitsDesign(c)
-  return { canPublish, designOf, awaitsDesign, needsHuman }
+  return { publishOf, canPublish, designOf, awaitsDesign, needsHuman }
 }
 
 const wsDefaultOpen = (state: string, humanTurn: boolean) => state !== 'completed' || humanTurn
@@ -158,6 +158,7 @@ interface WorkstreamBodyArgs {
   filtering: boolean
   designOf: (c: Card) => DesignState
   needsHuman: (c: Card) => boolean
+  publishOf: (c: Card) => ReturnType<typeof cardPublishState>
   onReport: (() => void) | null
   setModal: (modal: WsModal | null) => void
   /** A non-destructive stale-refresh banner above the cached cards, if the last refresh failed. */
@@ -184,7 +185,7 @@ function workstreamBody(a: WorkstreamBodyArgs) {
   const lazy = ui.lazyTrail !== undefined
   const shownTrail = lazy ? ui.lazyTrail ?? null : ui.trail
   // Spotlight rows pass { calmRunning, hidePhaseTag, hidePrLink, titleOverride }; framing and history rows pass none.
-  const renderCard = (c: Card, round: number, spot: SpotlightOpts = {}) => <CardRow key={c.id} ctx={ctx} card={c} wsCards={ws.wsCards} open={!!ui.cardOpen[c.id]} onToggle={() => toggleCard(c.id)} trail={shownTrail} panel={cardPanelOf(c, panels)} mode={mode} arena={cardArenaOf(c, arenas)} publish={c.local_target ? publishEligibility(c, ws.wsCards, panels) : null} design={c === designAwaiting ? null : designOf(c)} human={needsHuman(c)} round={round} calmRunning={!!spot.calmRunning} hidePhaseTag={!!spot.hidePhaseTag} titleOverride={spot.titleOverride || null} hidePrLink={!!spot.hidePrLink} onPublish={(card: Card, publish: EligiblePublish) => a.setModal({ kind: 'publish', card, publish })} onReport={a.onReport} cardAnchorMs={ui.cardAnchorMs} />
+  const renderCard = (c: Card, round: number, spot: SpotlightOpts = {}) => <CardRow key={c.id} ctx={ctx} card={c} wsCards={ws.wsCards} open={!!ui.cardOpen[c.id]} onToggle={() => toggleCard(c.id)} trail={shownTrail} panel={cardPanelOf(c, panels)} mode={mode} arena={cardArenaOf(c, arenas)} publish={a.publishOf(c)} design={c === designAwaiting ? null : designOf(c)} human={needsHuman(c)} round={round} calmRunning={!!spot.calmRunning} hidePhaseTag={!!spot.hidePhaseTag} titleOverride={spot.titleOverride || null} hidePrLink={!!spot.hidePrLink} onPublish={(card: Card, publish: EligiblePublish) => a.setModal({ kind: 'publish', card, publish })} onReport={a.onReport} cardAnchorMs={ui.cardAnchorMs} />
   renderCard.toggle = toggleCard
 
   const unitUi: SidebarUi & UnitUi = { ...ui, ctx, workstream: ws.workstream, wsCards: ws.wsCards, meta: workstreamMeta(ui.workstreams, ws.workstream) || null }
@@ -283,7 +284,7 @@ function WorkstreamSection({ ctx, ws: wsIn, ui, archive, stale }: { ctx: PluginC
   const bodyId = wsBodyId(key)
   const { wsTrail, trailRows, panels, part } = workstreamParts(wsIn, ui)
   const ws: WorkstreamGroup = { ...wsIn, state: initiativeState(wsIn.state, part.units) }
-  const { canPublish, designOf, awaitsDesign, needsHuman } = humanChecks(ws.wsCards, panels, trailRows)
+  const { publishOf, canPublish, designOf, awaitsDesign, needsHuman } = humanChecks(ws.wsCards, panels, trailRows, workstreamMeta(ui.workstreams, ws.workstream), wsTrail)
   const humanTurn = ws.wsCards.some(needsHuman)
   const filtering = ui.status !== 'all'
   const open = ui.wsOpen[key] ?? wsDefaultOpen(ws.state, humanTurn)
@@ -302,7 +303,7 @@ function WorkstreamSection({ ctx, ws: wsIn, ui, archive, stale }: { ctx: PluginC
   return <section {...sectionProps}>
     {[
       ...head,
-      workstreamBody({ ctx, ws, ui, wsKey: key, bodyId, part, panels, mode, trailRows, filtering, designOf, needsHuman, onReport, setModal, stale }),
+      workstreamBody({ ctx, ws, ui, wsKey: key, bodyId, part, panels, mode, trailRows, filtering, designOf, needsHuman, publishOf, onReport, setModal, stale }),
       modalEl
     ]}
   </section>

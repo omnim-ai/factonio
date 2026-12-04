@@ -17,7 +17,8 @@ export type Dict<T> = Record<string, T>
 // Cards (`GET /cards`)
 // ---------------------------------------------------------------------------------------------
 
-/** GitHub pull request a card targets (`verification.card_targets`). */
+/** Numbered Change (GitHub PR / GitLab MR) a card targets (`verification.card_targets`); `url` comes from the
+ *  repository's own forge (`ForgeAdapter.change_url`), never synthesized client-side. */
 export interface PrRef {
   repo?: string | null
   number?: number | string | null
@@ -25,6 +26,22 @@ export interface PrRef {
   head_sha?: string | null
   state?: string | null
   merged?: boolean | null
+}
+
+/** `GET /cards` forge-neutral Change of a card's numbered target: `url` is null on the local forge. */
+export interface ChangeRef {
+  forge?: string | null
+  change_id?: number | string | null
+  url?: string | null
+}
+
+/** A `GET /cards` `merged_prs` entry: a landed numbered Change, or a landed local branch (`number` null). */
+export interface MergedChange {
+  repo?: string | null
+  number?: number | null
+  change_id?: number | string | null
+  head_sha?: string | null
+  base_branch?: string | null
 }
 
 /** Local-only delivery target (`publish_policy: ask`): a branch that has not left the machine. */
@@ -48,6 +65,7 @@ export interface Card {
   block_kind?: string | null
   block_reason?: string | null
   pr?: PrRef | null
+  change?: ChangeRef | null
   local_target?: LocalTarget | null
   unit?: string | null
   runs?: number | null
@@ -166,7 +184,7 @@ export interface WorkstreamSummary {
   max_retries?: number | null
   closed?: boolean | null
   closed_reason?: string | null
-  merged_prs?: number[] | null
+  merged_prs?: (number | MergedChange)[] | null
   card_count?: number | null
   running_count?: number | null
   can_archive?: boolean | null
@@ -286,6 +304,11 @@ export interface HarnessSummary {
 export interface Repo {
   slug: string
   repo?: string | null
+  /** `github` | `gitlab` | `local`; null when the stored forge is invalid. */
+  forge?: string | null
+  /** Self-hosted forge `host[:port]`; null on the forge's default host. */
+  host?: string | null
+  /** The forge's repository web URL (null on the local forge). */
   url?: string | null
   path?: string | null
   default_branch?: string | null
@@ -383,7 +406,7 @@ export interface ReportPayload {
   updated_at?: string | null
 }
 
-/** `POST /publish-pr` request body. */
+/** `POST /publish-change` request body. */
 export interface PublishRequest {
   card_id: string
   title?: string
@@ -617,7 +640,7 @@ export interface PublishForm {
   draft?: unknown
 }
 
-/** `POST /publish-pr` body as built by `publishRequestBody`. */
+/** `POST /publish-change` body as built by `publishRequestBody`. */
 export interface PublishRequestBody {
   repo: string | null
   branch: string
@@ -714,7 +737,7 @@ export interface ModelsStatusPayload {
 // --- group F ---
 
 /**
- * `POST /publish-pr` body exactly as `publishRequestBody` sends it (`dashboard/plugin_api.py`
+ * `POST /publish-change` body exactly as `publishRequestBody` sends it (`dashboard/plugin_api.py`
  * `_PUBLISH_FIELDS`): the verified target plus the confirmed, edited title / body. Supersedes
  * `PublishRequest` above, which predates the verified-SHA contract.
  */
@@ -731,9 +754,9 @@ export interface PublishPrRequest {
   card_id?: string
 }
 
-/** `POST /publish-pr` response: the opened PR as read back from GitHub. */
-export interface PublishPrResponse {
-  pr_number?: number | string | null
+/** `POST /publish-change` response: the opened Change as read back from its forge. */
+export interface PublishChangeResponse {
+  change_id?: number | string | null
   url?: string | null
 }
 

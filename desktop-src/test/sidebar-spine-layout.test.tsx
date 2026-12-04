@@ -485,7 +485,7 @@ describe('merged and passed units', () => {
   ]
   // PR #90 merged after a rebase-only implement card; PR #91 passed but unmerged.
   const cards = [...unit(90, 1), c({ id: 'm90r', workstream: T, phase: 'implement', status: 'done', title: '[implement] rebase', pr: pr(90), at: 9 }), ...unit(91, 20)]
-  const merged = [{ id: 'mm90', workstream: T, decision: 'merge_pr', phase: 'merge', result: 'merged', why: 'PR #90 merged', ts: '2026-11-30T00:00:00Z', evidence: { pr_number: 90, url: 'https://github.com/acme/api/pull/90' }, repo_slug: 'acme-api' }]
+  const merged = [{ id: 'mm90', workstream: T, decision: 'land_change', phase: 'merge', result: 'merged', why: 'PR #90 merged', ts: '2026-11-30T00:00:00Z', evidence: { change_id: 90, url: 'https://github.com/acme/api/pull/90' }, repo_slug: 'acme-api' }]
   const open = () => {
     const m = mount(cards, merged)
     return { m, tree: expandDisclosures(m, m.render()) }

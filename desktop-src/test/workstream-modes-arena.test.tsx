@@ -7,6 +7,7 @@ import type { HostNode, Mounted, RecordedQuery } from './harness'
 import { byAttr, byCls, env, expandDisclosures, find, findAll, fire, hasCls, mountPage, mountPane, must, normText, openDrawer, text } from './harness'
 import { computeWorkstreamArenas, workstreamMode } from '../pure/panels'
 import { summarizeHarnessBadge } from '../pure/repos'
+import { type ForgeLinks, forgeLinks } from '../pure/forge'
 import { evidencePills } from '../pure/trail'
 
 type Rec = Record<string, unknown>
@@ -254,6 +255,7 @@ const INV = 'omnim-ai-factonio-cache-miss-spike'
 const REF = 'omnim-ai-factonio-split-orchestrator'
 const BUG = 'omnim-ai-factonio-fix-login'
 const GH = 'omnim-ai/factonio'
+const GH_LINKS = forgeLinks({ forge: 'github', repo: GH, url: `https://github.com/${GH}` })
 const PR = { repo: GH, number: 141, url: 'https://github.com/omnim-ai/factonio/pull/141' }
 const base = { provider: 'anthropic', model: 'claude-sonnet-4-5', parents: [], block_kind: null, block_reason: null, pr: null, runs: 1, verdict: null, last_outcome: 'completed', last_error: null, summary: null, completed_at: null }
 const wcard = (o: Rec): Rec => ({ ...base, status: 'done', created_at: 100, ...o })
@@ -347,7 +349,7 @@ describe('computeWorkstreamArenas', () => {
 })
 
 interface PillRow { key: unknown; label: unknown; text: unknown; tone: unknown; href: unknown; title: unknown }
-const pills = (decision: string, evidence: Rec, gh: string | null = GH): PillRow[] =>
+const pills = (decision: string, evidence: Rec, gh: ForgeLinks | null = GH_LINKS): PillRow[] =>
   (J(evidencePills({ decision, evidence } as never, gh)) as Rec[]).map(p => ({ key: p['key'], label: p['label'] || null, text: p['text'], tone: p['tone'] || null, href: p['href'] || null, title: p['title'] }))
 const brief = (ps: readonly PillRow[]) => ps.map(x => [x.key, x.label, x.text, x.tone])
 const byKey = (ps: readonly PillRow[]): Record<string, PillRow> => Object.fromEntries(ps.map(p => [String(p.key), p]))
@@ -716,12 +718,12 @@ describe('sidebar private barrier', () => {
 // --- dashboard ------------------------------------------------------------------------------------
 
 const REPO_DEFAULTS = { merge_policy: 'auto', publish_policy: 'ask', max_retries: 3, design_provider: 'hermes', design_approval: 'ask' }
-const REPO_A = { slug: 'tozes-factonio', repo: 'tozes/factonio', url: 'https://github.com/tozes/factonio', path: '/home/tozes/dev/factonio', default_branch: 'main', merge_policy: 'auto', publish_policy: 'auto', max_retries: 3, design_provider: null, design_approval: null, effective_design_provider: 'hermes', effective_design_approval: 'ask', resolved_design_provider: 'hermes', has_required_checks: false, models: {}, generated_rebuild_command: null }
-const REPO_B = { slug: 'acme-web-dashboard', repo: 'acme/web-dashboard', url: 'https://github.com/acme/web-dashboard', path: '/home/tozes/workspace/projects/acme-web-dashboard', default_branch: 'develop', merge_policy: 'ask', publish_policy: 'ask', max_retries: 5, design_provider: 'hermes', design_approval: 'auto', effective_design_provider: 'hermes', effective_design_approval: 'auto', resolved_design_provider: 'hermes', has_required_checks: true, models: {}, generated_rebuild_command: ['bun', 'run', 'build:desktop'] }
+const REPO_A = { slug: 'tozes-factonio', repo: 'tozes/factonio', forge: 'github', host: null, url: 'https://github.com/tozes/factonio', path: '/home/tozes/dev/factonio', default_branch: 'main', merge_policy: 'auto', publish_policy: 'auto', max_retries: 3, design_provider: null, design_approval: null, effective_design_provider: 'hermes', effective_design_approval: 'ask', resolved_design_provider: 'hermes', has_required_checks: false, models: {}, generated_rebuild_command: null }
+const REPO_B = { slug: 'acme-web-dashboard', repo: 'acme/web-dashboard', forge: 'github', host: null, url: 'https://github.com/acme/web-dashboard', path: '/home/tozes/workspace/projects/acme-web-dashboard', default_branch: 'develop', merge_policy: 'ask', publish_policy: 'ask', max_retries: 5, design_provider: 'hermes', design_approval: 'auto', effective_design_provider: 'hermes', effective_design_approval: 'auto', resolved_design_provider: 'hermes', has_required_checks: true, models: {}, generated_rebuild_command: ['bun', 'run', 'build:desktop'] }
 const FULL_HARNESS = { present: true, mode: 'full', required_hooks: 4, optional_hooks: 1, invariant_hooks: 2, visual_diff_hooks: 2, frozen_visual_hooks: 1, has_manifest_error: false }
 const REPOS = [
-  { ...REPO_A, slug: 'omnim-ai-factonio', repo: GH, harness: FULL_HARNESS },
-  { ...REPO_B, slug: 'acme-api', repo: 'acme/api', harness: { ...FULL_HARNESS, mode: 'verify_md_only', required_hooks: 0, optional_hooks: 0, frozen_visual_hooks: 0 } },
+  { ...REPO_A, slug: 'omnim-ai-factonio', repo: GH, url: `https://github.com/${GH}`, harness: FULL_HARNESS },
+  { ...REPO_B, slug: 'acme-api', repo: 'acme/api', url: 'https://github.com/acme/api', harness: { ...FULL_HARNESS, mode: 'verify_md_only', required_hooks: 0, optional_hooks: 0, frozen_visual_hooks: 0 } },
   { ...REPO_A, slug: 'acme-web', repo: 'acme/web', harness: { ...FULL_HARNESS, has_manifest_error: true } },
   { ...REPO_B, slug: 'acme-cli', repo: 'acme/cli', harness: { present: false, mode: 'absent', required_hooks: 0, optional_hooks: 0, invariant_hooks: 0, visual_diff_hooks: 0, frozen_visual_hooks: 0, has_manifest_error: false } },
   { ...REPO_A, slug: 'acme-old', repo: 'acme/old' },
@@ -770,7 +772,7 @@ describe('dashboard repository harness badge', () => {
     expect(Object.keys(r)).toEqual(['omnim-ai-factonio', 'acme-api', 'acme-web', 'acme-cli', 'acme-old'])
     for (const [slug, x] of Object.entries(r)) expect([slug, x.cells]).toEqual([slug, 7])
     const om = must(r['omnim-ai-factonio'])
-    expect(om.firstCell).toEqual(['fc-trunc fc-repo-name', 'fc-trunc fc-repo-path'])
+    expect(om.firstCell).toEqual(['fc-trunc fc-repo-name', 'fc-trunc fc-repo-forge', 'fc-trunc fc-repo-path'])
     expect(om.actions).toEqual(['fc-harness', 'fc-btn fc-btn--s'])
     expect(om.badge).toEqual({ state: 'ok', key: 'harness', text: '5 hooks · 1 frozen', icon: 'shieldOk' })
     const badge = (slug: string) => must(must(r[slug]).badge, `${slug} badge`)

@@ -9,9 +9,10 @@ export function RepoPanel({ slug, panel, children }: { slug: string; panel: 'edi
   </div>
 }
 
-export function RepoPanelHead({ kind, label }: { kind: string; label: string }) {
+export function RepoPanelHead({ kind, label, forge }: { kind: string; label: string; forge?: string }) {
   return <div key="repo-h" className="fc-repo-panel-h">
     <span key="k" className="fc-repo-panel-k">{kind}</span>
     <span key="t" className="fc-repo-panel-t" data-field="panel-repo" title={label}>{label}</span>
+    {forge ? <span key="f" className="fc-repo-forge" data-field="panel-forge">{forge}</span> : null}
   </div>
 }

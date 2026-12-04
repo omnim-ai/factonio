@@ -1,9 +1,10 @@
 import type { Card, CardArenaTagView, CardCallout, FramingSteps, LooseCard, LooseCards, PrRef, PublishPanel, TrailDecision, Unit, UnitChecks, UnitCore, UnitFixLoop, UnitFlow, UnitFlowInput, UnitGate, UnitPrChip, UnitRetry, UnitRound, UnitStatusView, UnitSummaryPart, VerifyLanes, VerifyPhase, WorkstreamGroup, WorkstreamUnits } from '../types/domain'
-import { ANSI_RE, GH_PR_URL, GH_SLUG, arrayOr, barrierStr, cardText, fieldOf, needsInput, recordOr, safePrUrl, stripTag } from './barrier'
+import { ANSI_RE, FULL_SHA_RE, REPO_PATH, arrayOr, barrierStr, cardText, fieldOf, isPlainRecord, needsInput, recordOr, stripTag } from './barrier'
 import { latestCard, posInt } from './cards'
 import { workstreamMechanicalVerifications } from './checkTimers'
 import { resolveUnitMechanicalVerification } from './checks'
 import { ARCHIVE_DETAIL_MAX, PHASE_LABEL, PHASE_RANK, QUEUED, STATUS_FILTERS, WORKSTREAM_SLUG_RE, WS_RANK } from './constants'
+import { cardChangeUrl, changeUrlRepo } from './forge'
 import { groupBy, low, normalizeWirePhase, plural, verdictTone, wsName } from './formatters'
 import { PANEL_NODE, computeWorkstreamPanels } from './panels'
 import { publishEligibility } from './publish'
@@ -227,18 +228,18 @@ export function isSupersededVerdict(card: LooseCard, unitCards: unknown) {
   return arrayOr(unitCards).some(o => supersedes(o, card))
 }
 
-// Every repository a `merge_pr` row names (evidence.repo, evidence.url, row.repo_slug), lower-cased.
+// Every repository a `land_change` row names (evidence.repo, evidence.url, row.repo_slug), lower-cased.
 function mergeRowRepos(d: TrailDecision, ev: Readonly<Record<string, unknown>>) {
   const out = []
-  if (typeof ev.repo === 'string' && GH_SLUG.test(ev.repo.trim())) out.push(low(ev.repo))
-  const m = typeof ev.url === 'string' ? GH_PR_URL.exec(ev.url.trim()) : null
-  if (m) out.push(low(m[1]))
+  if (typeof ev.repo === 'string' && REPO_PATH.test(ev.repo.trim())) out.push(low(ev.repo))
+  const urlRepo = changeUrlRepo(ev.url)
+  if (urlRepo) out.push(low(urlRepo))
   if (typeof d.repo_slug === 'string' && d.repo_slug.trim()) out.push(low(d.repo_slug))
   return out
 }
 
-// A unit repo is named either `owner/repo` or by the hyphenated `owner-repo` slug.
-const repoSpellings = (repo: string) => (repo ? [repo, repo.replace('/', '-')] : [])
+// A unit repo is named either by its path (`owner/repo`, `group/sub/repo`) or by its hyphenated slug.
+const repoSpellings = (repo: string) => (repo ? [repo, repo.replaceAll('/', '-')] : [])
 
 interface UnitRef {
   number?: unknown
@@ -251,15 +252,15 @@ function metaMergesPr(wsMeta: unknown, n: number, repo: string) {
   return arrayOr(recordOr(wsMeta).merged_prs).some(e => e === n || (!!e && typeof e === 'object' && fieldOf(e, 'number') === n && sameRepo(fieldOf(e, 'repo'))))
 }
 
-// An unsuperseded `merge_pr` /trail row merged PR `n` and names only the unit's repositories.
+// An unsuperseded `land_change` /trail row merged change `n` and names only the unit's repositories.
 function trailMergesPr(d: TrailDecision | null | undefined, n: number, mine: readonly string[]) {
   const ev = d?.evidence
-  if (!d || !ev || typeof ev !== 'object' || d.decision !== 'merge_pr' || d.result !== 'merged' || d.is_superseded) return false
-  if (ev.pr_number !== n && ev.pr_number !== String(n)) return false
+  if (!isPlainRecord(ev) || d?.decision !== 'land_change' || d.result !== 'merged' || d.is_superseded) return false
+  if (ev.change_id !== n && ev.change_id !== String(n)) return false
   return mergeRowRepos(d, ev).every(r => mine.includes(r))
 }
 
-// Merged when GET /cards `merged_prs` confirms it, else an unsuperseded `merge_pr` /trail row
+// Merged when GET /cards `merged_prs` confirms it, else an unsuperseded `land_change` /trail row
 // for the same number whose named repositories all match the unit's (no repo named = any).
 export function isUnitMerged(unit: UnitRef | null | undefined, wsMeta: unknown, wsTrail: readonly (TrailDecision | null | undefined)[] | null | undefined) {
   const n = unit?.number
@@ -268,6 +269,40 @@ export function isUnitMerged(unit: UnitRef | null | undefined, wsMeta: unknown, 
   if (metaMergesPr(wsMeta, n, repo)) return true
   const mine = repoSpellings(repo)
   return (Array.isArray(wsTrail) ? wsTrail : []).some(d => trailMergesPr(d, n, mine))
+}
+
+// A landed local branch `merged_prs` entry (`number` null) at exactly the target's branch and head; the target's
+// repo and destination branch must agree when it names them (`workstream_summary._landed_local_matches`).
+function landedLocalMatches(e: unknown, t: Readonly<Record<string, unknown>>) {
+  if (!isPlainRecord(e) || e.number != null || e.change_id !== t.branch || low(e.head_sha) !== low(t.head_sha)) return false
+  const repo = low(t.repo)
+  return (!repo || low(e.repo) === repo) && (!t.base_branch || e.base_branch === t.base_branch)
+}
+
+/** The card's local branch target already landed at its exact head (GET /cards `merged_prs`). */
+export function localTargetLanded(card: LooseCard, wsMeta: unknown): boolean {
+  const t = card?.local_target
+  if (!isPlainRecord(t) || !barrierStr(t.branch) || !FULL_SHA_RE.test(low(t.head_sha))) return false
+  return arrayOr(recordOr(wsMeta).merged_prs).some(e => landedLocalMatches(e, t))
+}
+
+// A local unit's current round (its newest card targeting a not-yet-seen head) landed at exactly its head and no
+// newer card is in flight, so an older landing on a reused branch never settles a newer target; a late card for an
+// already-seen head belongs to that earlier round (`workstream_summary._local_round_landed`).
+function localRoundLanded(cards: readonly LooseCard[], wsMeta: unknown): boolean {
+  let current: Card | null = null
+  let later: Card[] = []
+  const heads = new Set<string>()
+  for (const c of cards.filter(isCardObj).sort(byChrono)) {
+    const t = c.local_target
+    if (!isPlainRecord(t)) later.push(c)
+    else if (!heads.has(`${t.branch}\0${low(t.head_sha)}`)) {
+      heads.add(`${t.branch}\0${low(t.head_sha)}`)
+      current = c
+      later = []
+    }
+  }
+  return !!current && localTargetLanded(current, wsMeta) && later.every(c => c.status === 'done')
 }
 
 // The round a verify card joins: the newest Build card it links to, else the newest
@@ -366,7 +401,7 @@ export function mergedVerifyFallback(rounds: unknown, phase: VerifyPhase, panels
 }
 
 function unitGate(unit: UnitFlowInput | null | undefined, isMerged: unknown, panelHeld: boolean, ck: UnitChecks | null): UnitGate {
-  if (unit?.kind === 'local') return { label: 'Publish', state: unit.publishReady && !panelHeld && !ck?.blocked ? 'ready' : 'pending' }
+  if (unit?.kind === 'local' && !isMerged) return { label: 'Publish', state: unit.publishReady && !panelHeld && !ck?.blocked ? 'ready' : 'pending' }
   return isMerged ? { label: 'Merged', state: 'merged' } : { label: 'Merge Gate', state: 'pending' }
 }
 
@@ -536,12 +571,13 @@ function unitPr(key: string, cards: readonly Card[]) {
   return {
     number: pr && posInt(pr.number) ? pr.number : null,
     repo: pr ? barrierStr(pr.repo) || '' : '',
-    url: prCards.map(c => safePrUrl(c.pr)).find(Boolean) || null
+    url: prCards.map(cardChangeUrl).find(Boolean) || null
   }
 }
 
-const unitPublishIds = (kind: string, cards: readonly Card[], wsCards: LooseCards, panels: UnitPanels) =>
-  (kind === 'local' ? cards.filter(c => publishEligibility(c, wsCards, panels).eligible).map(c => c.id) : [])
+// Only local cards are publish-eligible; a landed unit, or a card whose own head landed, never asks to publish.
+const unitPublishIds = (merged: boolean, cards: readonly Card[], wsCards: LooseCards, o: UnitBuildOpts) =>
+  (merged ? [] : cards.filter(c => publishEligibility(c, wsCards, o.panels).eligible && !localTargetLanded(c, o.wsMeta)).map(c => c.id))
 
 const unitIsComplete = (status: UnitStatusView, f: UnitFacts) =>
   !f.human && status.state !== 'needs_input' && (f.merged || (f.allDone && f.verified && !f.panelHold && !f.checks && !f.checksRunning))
@@ -561,8 +597,9 @@ function buildUnit(key: string, cards: Card[], wsCards: LooseCards, o: UnitBuild
   const impls = cards.filter(c => phaseOf(c) === 'build')
   const titleCard = impls[0] || cards[0]
   const rounds = computeUnitRounds(cards)
-  const merged = kind === 'pr' && isUnitMerged({ number: pr.number, repo: pr.repo }, o.wsMeta, o.trailRows)
-  const publishIds = unitPublishIds(kind, cards, wsCards, o.panels)
+  // Only a local unit's cards carry local targets, so only it can settle by landing.
+  const merged = kind === 'pr' ? isUnitMerged({ number: pr.number, repo: pr.repo }, o.wsMeta, o.trailRows) : localRoundLanded(cards, o.wsMeta)
+  const publishIds = unitPublishIds(merged, cards, wsCards, o)
   const human = publishIds.length > 0
   const allDone = cards.every(c => statusBucket(c, wsCards, o.wsMeta, o.trailRows) === 'done')
   const panelHold = merged ? null : unitPanelHold(rounds, o.panels)
@@ -711,10 +748,18 @@ function prRefFromUnitKey(key: string | null | undefined) {
   return m ? { number: Number(m[2]), repo: m[1] } : null
 }
 
-// The card belongs to a PR unit that GET /cards `merged_prs` or an unsuperseded `merge_pr` row confirms merged.
+// The card belongs to a settled unit: a PR unit that GET /cards `merged_prs` or an unsuperseded `land_change` row
+// confirms merged, or a local unit whose current round landed.
 export function isCardInMergedUnit(c: LooseCard, wsCards: LooseCards, wsMeta?: unknown, wsTrail?: WsTrail) {
   const key = unitKeyOf(c, wsCards, wsMeta, wsTrail)
+  if (key?.startsWith('local:')) return localRoundLanded(unitCardsOf(c, wsCards, wsMeta, wsTrail), wsMeta)
   return isUnitMerged(prRefFromUnitKey(key), wsMeta, wsTrail)
+}
+
+/** A local card's publish state; null without a local target, once its head landed or its unit settled. */
+export function cardPublishState(c: Card, wsCards: LooseCards, panels: UnitPanels, wsMeta?: unknown, wsTrail?: WsTrail) {
+  if (!c.local_target || localTargetLanded(c, wsMeta) || isCardInMergedUnit(c, wsCards, wsMeta, wsTrail)) return null
+  return publishEligibility(c, wsCards, panels)
 }
 
 // Derived from statusBucket so any card the Active tile counts keeps its workstream active

@@ -348,7 +348,7 @@ describe('sidebar filters', () => {
     const merged = { ws: { merged_prs: [{ repo: PR.repo, number: PR.number }] } }
     expect(ids(sidebarCards(scoped, byWs, 'open', new Set(), merged))).toEqual(['blk'])
     expect(ids(sidebarCards(scoped, byWs, 'open', new Set(), { other: merged.ws }))).toEqual(['fix', 'ask', 'blk'])
-    const mergeRow = { id: 'm', decision: 'merge_pr', result: 'merged', evidence: { pr_number: PR.number } }
+    const mergeRow = { id: 'm', decision: 'land_change', result: 'merged', evidence: { change_id: PR.number } }
     expect(ids(sidebarCards(scoped, byWs, 'open', new Set(), null, new Map([['ws', [mergeRow]]])))).toEqual(['blk'])
     expect(ids(sidebarCards(scoped, byWs, 'open', new Set(), null, new Map([['', [mergeRow]]])))).toEqual(['fix', 'ask', 'blk'])
     expect(ids(sidebarCards(scoped, byWs, 'all', new Set(), merged))).toEqual(ids(scoped))

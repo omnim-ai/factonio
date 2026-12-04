@@ -14,6 +14,7 @@ import { stripHoldout } from '../pure/barrier'
 import { trailFilterPath as trailPath } from '../pure/decisions'
 import { parseInlineMarkdown, parseMarkdownBlocks, reportView, safeMarkdownHref } from '../pure/markdown'
 import { publishEligibility, publishRequestBody } from '../pure/publish'
+import { forgeLinks } from '../pure/forge'
 import { formatHarnessAudit } from '../pure/repos'
 import { matchesTrailQuery as decisionMatchesQuery, trailScanEvidence as scanEvidence } from '../pure/labels'
 import {
@@ -21,6 +22,8 @@ import {
   isRoutineDecision, summarizeTrailAudit, trailImportance, validateDecisionDraft,
 } from '../pure/trail'
 import type { TrailListItem } from '../types/domain'
+
+const OMNIM = forgeLinks({ forge: 'github', repo: 'omnim-ai/factonio', url: 'https://github.com/omnim-ai/factonio' })
 
 type Rec = Record<string, unknown>
 /** JSON round-trip (Sets / Maps as arrays / objects), like the payload a host would serialize. */
@@ -37,9 +40,9 @@ const LT = { repo: 'omnim-ai/factonio', branch: 'feat/x', base_branch: 'main', h
 // --- pure-helper scenario parity ------------------------------------------------------------------
 
 const row = (id: string, ts: string, o: Rec = {}): Rec & { id: string } =>
-  ({ id, ts, phase: 'gate', actor: 'orchestrator', decision: 'pr_gate', result: 'pass', supersedes_id: null, evidence: {}, ...o })
+  ({ id, ts, phase: 'gate', actor: 'orchestrator', decision: 'change_gate', result: 'pass', supersedes_id: null, evidence: {}, ...o })
 const ROWS = [
-  row('a', '2026-11-27T17:00:00Z', { decision: 'merge_pr', phase: 'merge', result: 'merged' }),
+  row('a', '2026-11-27T17:00:00Z', { decision: 'land_change', phase: 'merge', result: 'merged' }),
   row('b', '2026-11-27T16:55:00Z'), row('c', '2026-11-27T16:50:00Z', { result: 'blocked' }), row('d', '2026-11-27T16:45:00Z'),
   row('e', '2026-11-27T16:40:00Z', { decision: 'bootstrap_verify', phase: 'verify' }),
   row('f', '2026-11-27T16:35:00Z', { actor: 'human' }),
@@ -57,16 +60,16 @@ describe('control-plane pure helpers (smoke parity)', () => {
   afterAll(() => { if (prevTz === undefined) Reflect.deleteProperty(process.env, 'TZ'); else process.env['TZ'] = prevTz })
 
   test('routine decisions fold per day; day groups label Today / Yesterday; routine, attention and importance classify', () => {
-    expect(foldIds(foldRoutineDecisions(ROWS as never))).toEqual(['a', '[3:bcd|2/1/0|pr_gate]', 'e', 'f', 'g', 'h', 'i'])
+    expect(foldIds(foldRoutineDecisions(ROWS as never))).toEqual(['a', '[3:bcd|2/1/0|change_gate]', 'e', 'f', 'g', 'h', 'i'])
     expect(foldRoutineDecisions(null)).toEqual([])
     const groups = groupTrailRows(ROWS as never, Date.parse('2026-11-27T18:00:00Z')).map(g => ({ key: g.key, label: g.label, count: g.count, items: foldIds(g.items) }))
     expect(groups).toEqual([
-      { key: '2026-11-27', label: 'Today · Nov 27', count: 7, items: ['a', '[3:bcd|2/1/0|pr_gate]', 'e', 'f', 'g'] },
+      { key: '2026-11-27', label: 'Today · Nov 27', count: 7, items: ['a', '[3:bcd|2/1/0|change_gate]', 'e', 'f', 'g'] },
       { key: '2026-11-26', label: 'Yesterday · Nov 26', count: 2, items: ['h', 'i'] },
     ])
     expect({
       gate: routine({}), human: routine({ actor: 'human' }), supersedes: routine({ supersedes_id: 'y' }), escape: routine({ phase: 'escape' }),
-      proofFailed: routine({ result: 'proof_failed' }), blocked: routine({ result: 'blocked' }), merge: routine({ decision: 'merge_pr' }),
+      proofFailed: routine({ result: 'proof_failed' }), blocked: routine({ result: 'blocked' }), merge: routine({ decision: 'land_change' }),
     }).toEqual({ gate: true, human: false, supersedes: false, escape: false, proofFailed: false, blocked: true, merge: false })
     const ids = new Set(['flagged'])
     expect({
@@ -77,7 +80,7 @@ describe('control-plane pure helpers (smoke parity)', () => {
       reject: attention({ decision: 'verify', result: 'reject' }),
       pass: attention({ decision: 'verify', result: 'pass' }),
     }).toEqual({ watchdog: true, superseded: false, audit: true, routineBlocked: false, reject: true, pass: false })
-    const importance = [row('x', 'z', { phase: 'escape', decision: 'escape_detected' }), row('flagged', 'z', { decision: 'merge_pr' }), row('x', 'z', { decision: 'override_gate', actor: 'human' }), row('x', 'z'), row('x', 'z', { decision: 'merge_pr' })]
+    const importance = [row('x', 'z', { phase: 'escape', decision: 'escape_detected' }), row('flagged', 'z', { decision: 'land_change' }), row('x', 'z', { decision: 'override_gate', actor: 'human' }), row('x', 'z'), row('x', 'z', { decision: 'land_change' })]
     expect(importance.map(d => trailImportance(d as never, ids))).toEqual(['attention', 'attention', 'attention', 'routine', 'key'])
   })
 
@@ -98,7 +101,7 @@ describe('control-plane pure helpers (smoke parity)', () => {
   })
 
   test('search never matches holdout; holdout is stripped; the trail audit fails closed and scrubs findings', () => {
-    const qd = { id: 'd_1', decision: 'pr_gate', why: 'Flaky E2E', result: 'pass', card_id: 't_9', workstream: 'ws-a', repo_slug: 'acme', evidence: { head_sha: 'abc1234', note: 'see holdout/x.md' } }
+    const qd = { id: 'd_1', decision: 'change_gate', why: 'Flaky E2E', result: 'pass', card_id: 't_9', workstream: 'ws-a', repo_slug: 'acme', evidence: { head_sha: 'abc1234', note: 'see holdout/x.md' } }
     expect(['flaky', 'ABC1234', 't_9', 'Merge Gate check', 'holdout', 'nothing', '', 'see holdout'].map(q => decisionMatchesQuery(qd as never, q)))
       .toEqual([true, true, true, true, false, false, true, false])
     expect(J(stripHoldout({ a: 1, holdout_files: 2, b: ['ok', 'holdout/x'], c: { d: 'HOLDOUT', e: 'fine' } }))).toEqual({ a: 1, b: ['ok'], c: { e: 'fine' } })
@@ -124,10 +127,10 @@ describe('control-plane pure helpers (smoke parity)', () => {
 
   test('evidence scan ranks delivery keys, reads fix rounds as Retry, and trail paths never carry holdout', () => {
     const ev = { tests_passed: 4, head_sha: '8f2c1a9e77', pr_number: 42, branch: 'feat/x', base_branch: 'main', patch_id: '91e4f0a2c7', note: 'n' }
-    expect(scanEvidence({ id: 'p', decision: 'publish_pr', evidence: ev } as never, 'omnim-ai/factonio').top.map(p => p.key)).toEqual(['pr_number', 'branch', 'head_sha'])
-    expect(scanEvidence({ id: 'p', decision: 'publish_pr', evidence: { ...ev, holdout_x: 1 } } as never, 'omnim-ai/factonio').more).toBe(3)
+    expect(scanEvidence({ id: 'p', decision: 'publish_change', evidence: ev } as never, OMNIM).top.map(p => p.key)).toEqual(['pr_number', 'branch', 'head_sha'])
+    expect(scanEvidence({ id: 'p', decision: 'publish_change', evidence: { ...ev, holdout_x: 1 } } as never, OMNIM).more).toBe(3)
     const retryRow = { id: 'd_r', decision: 'spawn_fix_round', why: 'w', evidence: { pr_number: 65, fix_round: 2, max_fix_rounds: 3 } }
-    expect(scanEvidence(retryRow as never, 'omnim-ai/factonio', 5).top.map(p => [p.key, p.label ?? null, p.text, p.title])).toEqual([
+    expect(scanEvidence(retryRow as never, OMNIM, 5).top.map(p => [p.key, p.label ?? null, p.text, p.title])).toEqual([
       ['pr_number', null, 'PR #65', 'Open omnim-ai/factonio#65'], ['fix_round', 'retry', '2', 'fix_round 2'], ['max_fix_rounds', 'max retries', '3', 'max_fix_rounds 3'],
     ])
     expect(['retry 2', 'fix round 2', 'max retries 3', 'spawn retry', 'retries 2'].map(q => decisionMatchesQuery(retryRow as never, q))).toEqual([true, true, true, true, false])
@@ -265,7 +268,7 @@ const REPORT = { ok: true, exists: true, workstream: INV, filename: 'investigati
   content: `# Cache-miss spike\n\n## Findings\n- Misses follow deploys\n- See [run](${RUN_URL}) and [bad](javascript:alert(1))\n\n| metric | value |\n|---|---|\n| p95 | \`41ms\` |\n\n\`\`\`\n<script>alert(1)</script>\n\`\`\`\n\n> Root cause: cold cache\n\nSee holdout/s1.md for proof\n<img src=x onerror=alert(1)>` }
 const CONSENSUS = { id: 'd_vpc_vp_9a1_pass', ts: '2026-11-25T17:00:00.000000Z', workstream: PUBT, repo_slug: 'omnim-ai-factonio', supersedes_id: null, superseded_by: [], is_superseded: false,
   phase: 'verify', actor: 'orchestrator', decision: 'verify_panel_consensus', why: 'panel', result: 'pass', evidence: { panel_id: 'vp_9a1', has_disagreement: false, disagreement_summary: null } }
-const PUB_OK = { ok: true, published: true, pr_number: 47, url: PR_URL, head_sha: SHA }
+const PUB_OK = { ok: true, published: true, change_id: 47, url: PR_URL, head_sha: SHA }
 
 interface FakeOs { opened: string[]; clipboard: string[]; openExternal(u: string): Promise<boolean>; writeClipboard(t: string): Promise<boolean> }
 function makeOs(): FakeOs {
@@ -284,7 +287,7 @@ interface CpRig {
   m: Mounted
   os: FakeOs
   pubBodies: unknown[]
-  /** The `/publish-pr` answer; swap per step. */
+  /** The `/publish-change` answer; swap per step. */
   pub: { impl: () => Promise<unknown> }
   /** Polled cards query keys (`refetchInterval` set). */
   polled: string[]
@@ -298,7 +301,7 @@ function cpRest(rig: Omit<CpRig, 'm'>): RestHandler {
   return (p, opts) => {
     const body = (opts?.body ?? {}) as Rec
     if (p === `/workstreams/${INV}/report`) return J(REPORT)
-    if (p === '/publish-pr') { rig.pubBodies.push(J(body)); return rig.pub.impl() }
+    if (p === '/publish-change') { rig.pubBodies.push(J(body)); return rig.pub.impl() }
     if (p === '/panels/evaluate') return throwing('404: {"detail":"panel not found"}')()
     if (p === '/arenas/evaluate') return { ok: true, arena_id: 'ar_7f2c9a10', status: 'judging' }
     if (p === '/trail/decisions') return rig.decide.impl(body)
@@ -406,7 +409,7 @@ const holdoutStrings = (node: unknown) => allStrings(node).filter(x => /holdout/
 
 // --- Publish PR -------------------------------------------------------------------------------------
 
-const pubBtn = (tree: unknown) => action(artOf(tree, 't_pimpl'), 'publish-pr')
+const pubBtn = (tree: unknown) => action(artOf(tree, 't_pimpl'), 'publish-change')
 const EDITED = { title: 'feat(desktop): control plane', body: 'Verified locally.\n\nEdited body.' }
 
 /** Open the publish modal on t_pimpl (drawer first, like a user). */
@@ -449,9 +452,9 @@ function readDrift(tree: unknown) {
 describe('Publish PR flow', () => {
   test('only the verified local-only card offers Publish PR; its drawer shows the local target', () => {
     const { rig, tree } = mountCp()
-    expect(findAll(tree, byAttr('data-action', 'publish-pr')).map(h => must(h.anc.find(a => a.type === 'article')).props['data-id'])).toEqual(['t_pimpl'])
+    expect(findAll(tree, byAttr('data-action', 'publish-change')).map(h => must(h.anc.find(a => a.type === 'article')).props['data-id'])).toEqual(['t_pimpl'])
     const btn = pubBtn(tree).node
-    expect({ text: normText(btn), title: btn.props['title'], popup: btn.props['aria-haspopup'] }).toEqual({ text: 'Publish PR', title: 'Publish feat/x at aaaaaaaaaaaa', popup: 'dialog' })
+    expect({ text: normText(btn), title: btn.props['title'], popup: btn.props['aria-haspopup'] }).toEqual({ text: 'Publish', title: 'Publish feat/x at aaaaaaaaaaaa', popup: 'dialog' })
     fire(action(artOf(tree, 't_pimpl'), 'toggle-card'))
     const dl = get(artOf(rig.m.render(), 't_pimpl'), n => n.type === 'dl')
     const rows = Object.fromEntries(findAll(dl, n => n.type === 'dd' && ['branch', 'head', 'verify', 'pr'].includes(String(n.props['data-field']))).map(h => [h.node.props['data-field'], normText(h.node)]))
@@ -463,13 +466,13 @@ describe('Publish PR flow', () => {
     const { tree, stopped } = openPublish(rig, t0)
     expect(stopped).toBe(true)
     const m = readModal(tree)
-    expect([m.id, m.role, m.modal, m.title]).toEqual(['fc-publish', 'dialog', 'true', 'Publish PR to GitHub'])
+    expect([m.id, m.role, m.modal, m.title]).toEqual(['fc-publish', 'dialog', 'true', 'Publish change'])
     expect(m.facts).toEqual(['omnim-ai/factonio', 'feat/x → main', 'aaaaaaaaaaaa Copy', 'Code Check Behavior Check Verification Panel'])
     expect(m.checkPills).toEqual([['code', 'Code Check'], ['behavior', 'Behavior Check'], ['panel', 'Verification Panel']])
     expect([m.titleInput, m.bodyInput, m.draft]).toEqual(['feat(desktop): control-plane actions', 'Verified locally.', false])
     // The same 12-character SHA everywhere it is shown.
     expect(m.shield).toBe('Nothing is pushed unless aaaaaaaaaaaa is still the verified head.')
-    expect(m.go).toEqual({ text: 'Publish to GitHub', disabled: false, action: 'publish-go' })
+    expect(m.go).toEqual({ text: 'Publish change', disabled: false, action: 'publish-go' })
     expect(rig.m.focusLog).toEqual(['fc-pp-title'])
   })
 
@@ -524,14 +527,14 @@ describe('Publish PR flow', () => {
     await pending
     tree = rig.m.render()
     const d = readModal(tree)
-    expect(d.title).toBe('PR published')
-    expect(d.facts).toEqual(['github.com/omnim-ai/factonio/pull/47', 'aaaaaaaaaaaa (unchanged)', 'publish_pr · actor human'])
+    expect(d.title).toBe('Change published')
+    expect(d.facts).toEqual(['github.com/omnim-ai/factonio/pull/47', 'aaaaaaaaaaaa (unchanged)', 'publish_change · actor human'])
     expect(rig.pubBodies).toHaveLength(4)
     for (const body of rig.pubBodies) {
       expect(body).toEqual({ repo: 'omnim-ai/factonio', branch: 'feat/x', expected_head_sha: SHA, title: EDITED.title, draft: true, confirmed: true, body: EDITED.body, base_branch: 'main', workstream: PUBT, card_id: 't_pimpl' })
     }
     expect(rig.m.client.invalidated).toEqual(['factonio/cards', 'factonio/trail'])
-    fire(action(modal(tree), 'open-pr'))
+    fire(action(modal(tree), 'open-change'))
     await tick()
     expect(rig.os.opened).toEqual([PR_URL])
     fire(action(modal(tree), 'close-modal'))
@@ -544,16 +547,28 @@ describe('Publish PR flow', () => {
       const { rig, tree: t0 } = mountCp()
       rig.pub.impl = () => Promise.resolve({ ...PUB_OK, url })
       const tree = await publishGo(rig, openPublish(rig, t0).tree)
-      const links = findAll(modal(tree), byAttr('data-action', 'open-pr')).map(h => h.node.props['href'])
+      const links = findAll(modal(tree), byAttr('data-action', 'open-change')).map(h => h.node.props['href'])
       const row = { url, pr: readModal(tree).facts?.[0], links, leaks: allStrings(modal(tree)).filter(x => /hold-?out|evil\.example/i.test(x)) }
       expect(row).toEqual(url === PR_URL ? { url, pr: 'github.com/omnim-ai/factonio/pull/47', links: [PR_URL], leaks: [] } : { url, pr: '#47', links: [], leaks: [] })
+    }
+  })
+
+  test('a GitLab merge request links from its forge-provided url; none (local forge) renders the id without a link', async () => {
+    const MR = 'https://gitlab.internal:8443/grp/sub/factonio/-/merge_requests/47'
+    for (const url of [MR, null]) {
+      const { rig, tree: t0 } = mountCp()
+      rig.pub.impl = () => Promise.resolve({ ...PUB_OK, url })
+      const tree = await publishGo(rig, openPublish(rig, t0).tree)
+      const links = findAll(modal(tree), byAttr('data-action', 'open-change')).map(h => h.node.props['href'])
+      expect({ pr: readModal(tree).facts?.[0], links, github: allStrings(modal(tree)).filter(x => /github\.com/.test(x)) })
+        .toEqual(url ? { pr: 'gitlab.internal:8443/grp/sub/factonio/-/merge_requests/47', links: [MR], github: [] } : { pr: '#47', links: [], github: [] })
     }
   })
 
   test('an older host without local_target or design approval renders neither control', () => {
     env.queryData = { cards: ready({ cards: [card({ id: 't_old', workstream: 'old-ws', phase: 'implement', status: 'running', title: '[implement] old' })], counts: {} }), trail: ready({ decisions: [], summary: {} }) }
     const tree = mountPane({ focused: 'sess_demo', ctx: { os: makeOs() } }).render()
-    expect({ publish: findAll(tree, byAttr('data-action', 'publish-pr')).length, appr: findAll(tree, hasCls('fc-sb-appr')).length }).toEqual({ publish: 0, appr: 0 })
+    expect({ publish: findAll(tree, byAttr('data-action', 'publish-change')).length, appr: findAll(tree, hasCls('fc-sb-appr')).length }).toEqual({ publish: 0, appr: 0 })
   })
 })
 
@@ -860,9 +875,9 @@ describe('panel and arena Re-evaluate', () => {
 
 const REPO_DEFAULTS = { merge_policy: 'auto', publish_policy: 'ask', max_retries: 3, design_provider: 'hermes', design_approval: 'ask' }
 const REPOS = [
-  { slug: 'tozes-factonio', repo: 'tozes/factonio', url: 'https://github.com/tozes/factonio', path: '/home/tozes/dev/factonio', default_branch: 'main', merge_policy: 'auto', publish_policy: 'auto', max_retries: 3, design_provider: null, design_approval: null, effective_design_provider: 'hermes', effective_design_approval: 'ask', resolved_design_provider: 'hermes', has_required_checks: false, models: {}, generated_rebuild_command: null },
-  { slug: 'acme-web-dashboard', repo: 'acme/web-dashboard', url: 'https://github.com/acme/web-dashboard', path: '/home/tozes/workspace/projects/acme-web-dashboard', default_branch: 'develop', merge_policy: 'ask', publish_policy: 'ask', max_retries: 5, design_provider: 'hermes', design_approval: 'auto', effective_design_provider: 'hermes', effective_design_approval: 'auto', resolved_design_provider: 'hermes', has_required_checks: true, models: {}, generated_rebuild_command: ['bun', 'run', 'build:desktop'] },
-  { slug: 'acme-cli-tools', repo: 'acme/cli-tools', url: 'https://github.com/acme/cli-tools', path: '/home/tozes/workspace/acme-cli-tools', default_branch: 'release/v2', merge_policy: 'auto', publish_policy: 'auto', max_retries: 2, design_provider: 'off', design_approval: null, effective_design_provider: 'off', effective_design_approval: 'ask', resolved_design_provider: 'off', has_required_checks: false, models: {} },
+  { slug: 'tozes-factonio', repo: 'tozes/factonio', forge: 'github', host: null, url: 'https://github.com/tozes/factonio', path: '/home/tozes/dev/factonio', default_branch: 'main', merge_policy: 'auto', publish_policy: 'auto', max_retries: 3, design_provider: null, design_approval: null, effective_design_provider: 'hermes', effective_design_approval: 'ask', resolved_design_provider: 'hermes', has_required_checks: false, models: {}, generated_rebuild_command: null },
+  { slug: 'acme-web-dashboard', repo: 'acme/web-dashboard', forge: 'github', host: null, url: 'https://github.com/acme/web-dashboard', path: '/home/tozes/workspace/projects/acme-web-dashboard', default_branch: 'develop', merge_policy: 'ask', publish_policy: 'ask', max_retries: 5, design_provider: 'hermes', design_approval: 'auto', effective_design_provider: 'hermes', effective_design_approval: 'auto', resolved_design_provider: 'hermes', has_required_checks: true, models: {}, generated_rebuild_command: ['bun', 'run', 'build:desktop'] },
+  { slug: 'acme-cli-tools', repo: 'acme/cli-tools', forge: 'github', host: null, url: 'https://github.com/acme/cli-tools', path: '/home/tozes/workspace/acme-cli-tools', default_branch: 'release/v2', merge_policy: 'auto', publish_policy: 'auto', max_retries: 2, design_provider: 'off', design_approval: null, effective_design_provider: 'off', effective_design_approval: 'ask', resolved_design_provider: 'off', has_required_checks: false, models: {} },
 ]
 const STALE = { ok: true, repo: 'tozes/factonio', repo_path: '/home/tozes/dev/factonio', severity: 'stale', mode: 'advisory', drifted: true, drift_classification: { classification: 'harness_gap' },
   uncovered_changed_files: ['desktop/plugin.js'], stale_invariants: ['skill-bloat'], gate_loosening: { checked: true, loosened: false, findings: [] }, manifest_errors: [], recommendations: ['Run `hermes factonio harness sync`.'], head_commit: '9c4e1a2f60' }

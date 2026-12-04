@@ -1,7 +1,8 @@
-import type { Card, JsonValue, PrRef } from '../types/domain'
+import type { Card, JsonValue } from '../types/domain'
 import { PHASE_LABEL } from './constants'
 
-export const GH_SLUG = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/
+// A registered repository path: `owner/repo` or a nested GitLab `group/sub/.../repo`.
+export const REPO_PATH = /^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+$/
 
 // --- untrusted JSON narrowing --------------------------------------------------
 
@@ -149,10 +150,6 @@ export function safeHttpsUrl(raw: unknown): string | null {
   // Canonicalization can decode a hidden reference (`%68oldout` -> `holdout`), so the returned href is re-checked.
   return clean && !mentionsHoldout(url.href) ? url.href : null
 }
-
-export const safePrUrl = (pr: PrRef | null | undefined) => safeHttpsUrl(pr?.url)
-
-export const GH_PR_URL = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/\d+/i
 
 // Card text as displayed: `absent` when empty, WITHHELD when the information barrier drops it.
 export const WITHHELD = 'Details withheld'

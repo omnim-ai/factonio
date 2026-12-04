@@ -94,8 +94,8 @@ var TRAIL_TONE = {
   archived: "info"
 };
 var TRAIL_SB_TONE = { ok: "pass", bad: "reject", warn: "warn", info: "info" };
-var TRAIL_KNOWN_EVIDENCE = new Set(["pr_number", "head_sha", "patch_id", "tests_passed", "tests_failed", "escaped_from", "side_effect_age_s", "worker_pid", "card_id", "branch", "base_branch", "draft"]);
-var ROUTINE_DECISIONS = new Set(["pr_gate", "bootstrap_verify"]);
+var TRAIL_KNOWN_EVIDENCE = new Set(["change_id", "pr_number", "head_sha", "patch_id", "tests_passed", "tests_failed", "escaped_from", "side_effect_age_s", "worker_pid", "card_id", "branch", "base_branch", "draft"]);
+var ROUTINE_DECISIONS = new Set(["change_gate", "bootstrap_verify"]);
 var ROUTINE_KEEP_RESULTS = new Set(["proof_failed", "product_regression", "error", "refused", "escalated"]);
 var ATTENTION_RESULTS = new Set(["fail", "reject", "blocked", "escalated", "needs_input", "inconclusive", "conflict", "proof_failed", "refused", "error", "stalled", "dead_worker", "stop_the_line", "product_regression", "changes_requested", "fix_incomplete"]);
 var ATTENTION_IMPORTANCE_RESULTS = new Set(["fail", "reject", "product_regression", "refused", "proof_failed", "stalled", "inconclusive"]);
@@ -134,7 +134,7 @@ var HIST_NAME = { build: "Build", "verify-code": "Code Check", "verify-behavior"
 var ARCHIVE_DETAIL_MAX = 160;
 
 // desktop-src/pure/barrier.ts
-var GH_SLUG = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+var REPO_PATH = /^[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)+$/;
 var isPlainRecord = (v) => !!v && typeof v === "object" && !Array.isArray(v);
 var recordOr = (v) => v && typeof v === "object" ? v : {};
 var fieldOf = (v, k) => v == null ? undefined : v[k];
@@ -241,8 +241,6 @@ function safeHttpsUrl(raw) {
   const clean = url.protocol === "https:" && url.username === "" && url.password === "" && url.hostname !== "";
   return clean && !mentionsHoldout(url.href) ? url.href : null;
 }
-var safePrUrl = (pr) => safeHttpsUrl(pr?.url);
-var GH_PR_URL = /^https:\/\/github\.com\/([^/]+\/[^/]+)\/pull\/\d+/i;
 var WITHHELD = "Details withheld";
 var cardText = (v, absent = null) => v == null || String(v).trim() === "" ? absent : barrierStr(String(v)) ?? WITHHELD;
 var domSafe = (s) => String(s || "").replace(/[^A-Za-z0-9_-]/g, "_");
@@ -699,6 +697,8 @@ var STYLES = `
 .fc-trunc { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fc-repo-name { font-family: var(--dt-font-mono, ui-monospace, monospace); font-size: 11.5px; color: var(--ui-text-primary); }
 .fc-repo-path { font-family: var(--dt-font-mono, ui-monospace, monospace); font-size: 10.5px; color: var(--ui-text-secondary); margin-top: 1px; }
+.fc-repo-forge { font-size: 10.5px; color: var(--ui-text-secondary); margin-top: 1px; }
+.fc-repo-panel-h .fc-repo-forge { margin: 0 0 0 6px; }
 .fc-tag { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; height: 20px; box-sizing: border-box; padding: 0 7px; border-radius: 999px; border: 1px solid transparent; font-family: var(--dt-font-mono, ui-monospace, monospace); font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; vertical-align: middle; }
 .fc-tag[data-field="generated_rebuild_command"] { display: inline-block; line-height: 18px; }
 .fc-tag--set { border-color: color-mix(in srgb, var(--ui-accent) 55%, transparent); background: color-mix(in srgb, var(--ui-accent) 15%, transparent); color: var(--ui-text-primary); font-weight: 600; }
@@ -2734,13 +2734,67 @@ function formatHarnessAudit(res) {
   };
 }
 
+// desktop-src/pure/forge.ts
+var FORGE_NAMES = { github: "GitHub", gitlab: "GitLab", local: "Local" };
+var forgeId = (v) => v === "github" || v === "gitlab" || v === "local" ? v : null;
+function forgeName(v) {
+  const id = forgeId(v);
+  return id && FORGE_NAMES[id];
+}
+function repoForgeText(r) {
+  const host = barrierStr(r?.host);
+  return `${forgeName(r?.forge) ?? "Unknown forge"}${host ? ` · ${host}` : ""}`;
+}
+var LINK_PATHS = { github: { change: "pull", issue: "issues" }, gitlab: { change: "-/merge_requests", issue: "-/issues" } };
+function forgeLinks(r) {
+  const forge = forgeId(r?.forge);
+  const repo = barrierStr(r?.repo);
+  const url = safeHttpsUrl(r?.url);
+  if (forge === null || forge === "local" || !repo || !url)
+    return null;
+  const base = url.replace(/(?:\.git)?\/*$/, "");
+  return base.toLowerCase().endsWith(`/${repo.toLowerCase()}`) ? { forge, repo, base } : null;
+}
+var isNumber = (n) => Number.isSafeInteger(n) && n > 0;
+function forgeLinksBySlug(repos) {
+  const out = new Map;
+  for (const r of repos) {
+    const links = forgeLinks(r);
+    if (!links)
+      continue;
+    out.set(links.repo.toLowerCase(), links);
+    if (typeof r?.slug === "string" && r.slug)
+      out.set(r.slug.toLowerCase(), links);
+  }
+  return out;
+}
+var linkTo = (links, kind, n) => links && isNumber(n) ? `${links.base}/${LINK_PATHS[links.forge][kind]}/${n}` : null;
+var changeUrl = (links, n) => linkTo(links, "change", n);
+var issueUrl = (links, n) => linkTo(links, "issue", n);
+function changeLabel(links, n) {
+  if (links?.forge === "gitlab")
+    return `MR !${n}`;
+  return links?.forge === "github" ? `PR #${n}` : `Change #${n}`;
+}
+var CHANGE_URL_RE = /^https:\/\/[^/\s]+((?:\/[A-Za-z0-9_.-]+){2,}?)\/(?:pull|-\/merge_requests)\/\d+(?:[/?#]\S*)?$/i;
+function changeUrlRepo(url) {
+  const m = typeof url === "string" ? CHANGE_URL_RE.exec(url.trim()) : null;
+  return m ? m[1].slice(1) : null;
+}
+function cardChangeUrl(card) {
+  const change = card?.change;
+  return safeHttpsUrl(isPlainRecord(change) ? change.url : card?.pr?.url);
+}
+
 // desktop-src/pure/trail.ts
 var resultTone = (r) => TRAIL_TONE[String(r || "").toLowerCase()] || null;
 var DECISION_TITLES = {
-  pr_gate: "PR gate check",
+  change_gate: "Change gate check",
   bootstrap_verify: "Bootstrap verify",
-  merge_pr: "PR merged",
-  publish_pr: "Publish PR",
+  land_change: "Change landed",
+  publish_change: "Publish change",
+  restack_change: "Change restacked",
+  close_change: "Change closed",
   start_workstream: "Start workstream",
   approve_design: "Design approved",
   request_design_revision: "Design revision requested",
@@ -2757,7 +2811,6 @@ var DECISION_TITLES = {
   arena_synthesis: "Arena synthesis",
   gate_policy_change: "Gate policy change",
   override_gate: "Human gate override",
-  close_pr: "PR closed",
   archive_workstream: "Workstream archived",
   mechanical_verify: "Automated checks",
   deterministic_verify: "Automated checks"
@@ -2779,13 +2832,7 @@ function trailDecisions(data) {
   const list = Array.isArray(decisions) ? decisions.filter(isDecisionRow).map(canonicalDecision) : [];
   return list.map((d, i) => [d, i]).sort((a, b) => (trailMs(b[0].ts) ?? 0) - (trailMs(a[0].ts) ?? 0) || a[1] - b[1]).map((x) => x[0]);
 }
-function trailGithubRepo(slug, ghBySlug) {
-  const s = String(slug || "");
-  const mapped = ghBySlug?.[s];
-  if (mapped && GH_SLUG.test(mapped))
-    return mapped;
-  return GH_SLUG.test(s) ? s : null;
-}
+var trailForgeLinks = (slug, linksBySlug) => linksBySlug?.get(low(slug)) ?? null;
 var evidenceList = (v) => Array.isArray(v) ? v.filter((x) => x != null && x !== "") : [];
 var evidenceCount = (v) => Array.isArray(v) ? evidenceList(v).length : typeof v === "number" && Number.isSafeInteger(v) && v > 0 ? v : 0;
 var isArenaDecision = (d, e) => /(^|_)arena(_|$)/.test(String(d?.decision || "")) || e.arena_id != null && e.arena_id !== "";
@@ -2832,14 +2879,13 @@ function arenaPills(d, ctx) {
   if (scalarEvidence(e, "judge_vendor"))
     addPill(ctx, "judge_vendor", { label: "judge", text: shortEvidence(e.judge_vendor) });
 }
-function intakeIssuePill(ctx, gh) {
+function intakeIssuePill(ctx, links) {
   const { e } = ctx;
   if (!evHas(e, "issue_number"))
     return;
   const n = Number(e.issue_number);
-  const repo = gh || (typeof e.repo === "string" && GH_SLUG.test(e.repo) ? e.repo : null);
-  const href = repo && Number.isSafeInteger(n) && n > 0 ? `https://github.com/${repo}/issues/${n}` : null;
-  addPill(ctx, "issue_number", href ? { text: `#${n}`, href, title: `Open ${repo} issue #${n}` } : { label: "issue", text: `#${shortEvidence(e.issue_number)}` });
+  const href = issueUrl(links, n);
+  addPill(ctx, "issue_number", href ? { text: `#${n}`, href, title: `Open ${links?.repo} issue #${n}` } : { label: "issue", text: `#${shortEvidence(e.issue_number)}` });
 }
 var intakeVerdictTone = (v) => v === "verified_fix" ? "ok" : v === "fix_incomplete" ? "bad" : undefined;
 function intakeVerdictPill(ctx) {
@@ -2866,10 +2912,10 @@ function intakeCountPill(ctx) {
   if (issues || evHas(e, "issue_numbers"))
     addPill(ctx, "issue_numbers", { label: "issues", text: String(issues), title: `issues ${issues}` }, ["issue_numbers", "counts"]);
 }
-function intakePills(d, gh, ctx) {
+function intakePills(d, links, ctx) {
   if (!isIntakeDecision(d))
     return;
-  intakeIssuePill(ctx, gh);
+  intakeIssuePill(ctx, links);
   intakeVerdictPill(ctx);
   intakeFlagPills(ctx);
   intakeCountPill(ctx);
@@ -2902,19 +2948,22 @@ function skillEvalPills(d, ctx) {
   if (scalarEvidence(e, "decided_by"))
     addPill(ctx, "decided_by", { label: "decided by", text: shortEvidence(e.decided_by) });
 }
-function workflowEventPills(d, e, gh, used) {
+function workflowEventPills(d, e, links, used) {
   const ctx = { e, used, out: [] };
   startWorkstreamPills(d, ctx);
   arenaPills(d, ctx);
-  intakePills(d, gh, ctx);
+  intakePills(d, links, ctx);
   skillEvalPills(d, ctx);
   return ctx.out;
 }
 var decisionEvidence = (d) => d?.evidence && typeof d.evidence === "object" && !Array.isArray(d.evidence) ? d.evidence : {};
-function prNumberPill(e, gh) {
-  const n = Number(e.pr_number);
-  const href = gh && Number.isSafeInteger(n) && n > 0 ? `https://github.com/${gh}/pull/${n}` : null;
-  return { key: "pr_number", text: `PR #${e.pr_number}`, href, title: href ? `Open ${gh}#${n}` : `pr_number ${e.pr_number}` };
+function changePill(e, links) {
+  const key = evHas(e, "change_id") ? "change_id" : "pr_number";
+  const v = e[key];
+  if (key === "change_id" && typeof v === "string" && !/^\d+$/.test(v))
+    return { key, label: "branch", text: v.slice(0, 48), title: `${key} ${v}` };
+  const href = changeUrl(links, Number(v));
+  return { key, text: changeLabel(links, v), href, title: href ? `Open ${links?.repo}#${v}` : `${key} ${v}` };
 }
 function branchPill(e) {
   const hasBase = scalarEvidence(e, "base_branch");
@@ -2928,9 +2977,9 @@ function branchPill(e) {
   }
   return hasBase ? { key: "base_branch", label: "base branch", text: String(e.base_branch).slice(0, 32), title: `base_branch ${e.base_branch}` } : null;
 }
-function deliveryPills(e, gh, out) {
-  if (evHas(e, "pr_number"))
-    out.push(prNumberPill(e, gh));
+function deliveryPills(e, links, out) {
+  if (evHas(e, "change_id") || evHas(e, "pr_number"))
+    out.push(changePill(e, links));
   if (evHas(e, "head_sha"))
     out.push({ key: "head_sha", text: String(e.head_sha).slice(0, 7), title: `head_sha ${e.head_sha}` });
   const branch = branchPill(e);
@@ -2963,11 +3012,11 @@ function otherEvidencePills(e, used, out) {
   }
 }
 var AC_TONE = { pass: "ok", fail: "bad", pending: "warn", skipped: "muted" };
-function acTargetPill(e, gh) {
+function acTargetPill(e, links) {
   const n = Number(e.pr_number);
   if (evHas(e, "pr_number") && Number.isSafeInteger(n) && n > 0) {
-    const href = gh ? `https://github.com/${gh}/pull/${n}` : null;
-    return { key: "pr_number", text: `PR #${n}`, href, title: href ? `Open ${gh}#${n}` : `PR #${n}` };
+    const href = changeUrl(links, n);
+    return { key: "pr_number", text: changeLabel(links, n), href, title: href ? `Open ${links?.repo}#${n}` : changeLabel(links, n) };
   }
   if (typeof e.branch !== "string" || !e.branch)
     return null;
@@ -2982,9 +3031,9 @@ var acCiPolicy = (e) => {
   const policy = isPlainRecord(e.ci_gate) ? e.ci_gate.policy : undefined;
   return statusOf(e.ci_gate) !== undefined && isCiPreGate(policy) ? ` · CI pre-gate ${policy}` : "";
 };
-function mechanicalVerifyPills(e, gh) {
+function mechanicalVerifyPills(e, links) {
   const out = [
-    acTargetPill(e, gh),
+    acTargetPill(e, links),
     acStatusPill("harness", "Harness", "Harness", e.mechanical_checks),
     acStatusPill("formal", "Formal", "Formal Check", e.formal_spec),
     acStatusPill("ci", "CI", "GitHub CI", e.ci_gate, acCiPolicy(e))
@@ -3001,15 +3050,15 @@ function startWorkstreamModeSelected(d, e) {
   const { kind: _legacy, ...rest } = e;
   return rest;
 }
-function evidencePills(d, gh) {
+function evidencePills(d, links) {
   if (isMechanicalVerifyDecision(d?.decision))
-    return mechanicalVerifyPills(safeEvidence(withCanonicalKey(decisionEvidence(d), "mechanical_checks", "local_layer_a")), gh);
+    return mechanicalVerifyPills(safeEvidence(withCanonicalKey(decisionEvidence(d), "mechanical_checks", "local_layer_a")), links);
   const e = safeEvidence(startWorkstreamModeSelected(d, decisionEvidence(d)));
   const out = [];
-  deliveryPills(e, gh, out);
+  deliveryPills(e, links, out);
   signalPills(e, out);
   const used = new Set;
-  out.push(...workflowEventPills(d, e, gh, used));
+  out.push(...workflowEventPills(d, e, links, used));
   otherEvidencePills(e, used, out);
   return out;
 }
@@ -3217,13 +3266,13 @@ function trailPath({ workstream, limit = TRAIL_LIMIT, signal, q } = {}) {
     parts.push(`q=${encodeURIComponent(q)}`);
   return `/trail?${parts.join("&")}`;
 }
-var SCAN_ORDER = ["pr_number", "branch", "base_branch", "head_sha"];
+var SCAN_ORDER = ["change_id", "pr_number", "branch", "base_branch", "head_sha"];
 var scanRank = (key) => {
   const r = SCAN_ORDER.indexOf(key);
   return r < 0 ? 99 : r;
 };
-function scanEvidence(d, gh, max = 3) {
-  const pills = evidencePills(d, gh);
+function scanEvidence(d, links, max = 3) {
+  const pills = evidencePills(d, links);
   if (isMechanicalVerifyDecision(d?.decision))
     return { top: pills.slice(0, max + 1), more: Math.max(0, pills.length - max - 1) };
   const ranked = [...pills].sort((a, b) => scanRank(a.key) - scanRank(b.key));
@@ -4297,7 +4346,7 @@ function splitVerificationBadges(v) {
   return v.mode === "panel" ? [...badges, { key: "panel", text: "Verification Panel" }] : badges;
 }
 var GLOSSARY_TITLES = {
-  pr_gate: "Merge Gate check",
+  change_gate: "Merge Gate check",
   panel_consensus: "Panel consensus",
   ci_pre_gate: "CI pre-gate",
   verify_diff_verdict: "Code Check verdict",
@@ -4311,7 +4360,7 @@ function rewriteFixRound(text) {
 }
 var ID_SPLIT = /((?<![A-Za-z0-9])[td]_[0-9a-f]{6,}(?![A-Za-z0-9]))/;
 var LEADING_ID = /^[td]_[0-9a-f]{6,}(?![A-Za-z0-9])/;
-var GLOSSARY_PHRASES = { ...GLOSSARY_TITLES, pr_gate: "Merge Gate" };
+var GLOSSARY_PHRASES = { ...GLOSSARY_TITLES, change_gate: "Merge Gate" };
 var GLOSSARY_RE = new RegExp(`(?<![A-Za-z0-9])(${Object.keys(GLOSSARY_PHRASES).join("|")})(?![A-Za-z0-9])`, "g");
 var ACRONYM_RE = /(?<![A-Za-z0-9])(?:pr|ci|ui|api|sha|cli)(?![A-Za-z0-9])/gi;
 var humanizeWords = (s) => s.replace(GLOSSARY_RE, (m) => GLOSSARY_PHRASES[m]).replace(/[_\s]+/g, " ").replace(ACRONYM_RE, (m) => m.toUpperCase());
@@ -4363,11 +4412,11 @@ function inlineTextSpans(text) {
 function humanizeEvidencePill(p) {
   return p.label === undefined ? { ...p } : { ...p, label: rewriteFixRound(p.label) };
 }
-function trailEvidencePills(d, gh) {
-  return evidencePills(d, gh).map(humanizeEvidencePill);
+function trailEvidencePills(d, links) {
+  return evidencePills(d, links).map(humanizeEvidencePill);
 }
-function trailScanEvidence(d, gh, max = 3) {
-  const scan = scanEvidence(d, gh, max);
+function trailScanEvidence(d, links, max = 3) {
+  const scan = scanEvidence(d, links, max);
   return { top: scan.top.map(humanizeEvidencePill), more: scan.more };
 }
 function retryPillPhrases(d) {
@@ -5330,7 +5379,7 @@ function RepoPanel({ slug, panel, children }) {
     children
   });
 }
-function RepoPanelHead({ kind, label }) {
+function RepoPanelHead({ kind, label, forge }) {
   return /* @__PURE__ */ jsxs7("div", {
     className: "fc-repo-panel-h",
     children: [
@@ -5343,7 +5392,12 @@ function RepoPanelHead({ kind, label }) {
         "data-field": "panel-repo",
         title: label,
         children: label
-      }, "t")
+      }, "t"),
+      forge ? /* @__PURE__ */ jsx7("span", {
+        className: "fc-repo-forge",
+        "data-field": "panel-forge",
+        children: forge
+      }, "f") : null
     ]
   }, "repo-h");
 }
@@ -5989,7 +6043,8 @@ function RepoEditor({ ctx, repo, defaults, reposQ, editorId, saving, setSaving, 
       children: [
         /* @__PURE__ */ jsx9(RepoPanelHead, {
           kind: "Edit settings",
-          label
+          label,
+          forge: repoForgeText(repo)
         }),
         /* @__PURE__ */ jsxs9("fieldset", {
           className: "fc-ed-grid",
@@ -6202,6 +6257,12 @@ function repoNameCell(r, label) {
         className: "fc-trunc fc-repo-name",
         title: label,
         children: label
+      }),
+      /* @__PURE__ */ jsx10("span", {
+        className: "fc-trunc fc-repo-forge",
+        "data-field": "forge",
+        "data-forge": forgeId(r.forge) ?? "unknown",
+        children: repoForgeText(r)
       }),
       /* @__PURE__ */ jsx10("span", {
         className: "fc-trunc fc-repo-path",
@@ -6486,7 +6547,7 @@ function ReposSection({ ctx, reposQ }) {
         }),
         /* @__PURE__ */ jsx10(EmptyState, {
           title: "No repositories registered",
-          description: "Run `hermes factonio add owner/repo` or ask in chat to register a GitHub repository."
+          description: "Run `hermes factonio add owner/repo` (`--forge gitlab` or `--forge local` for other forges) or ask in chat to register a repository."
         })
       ]
     });
@@ -6796,7 +6857,7 @@ function publishTargetOf(t) {
   if (!branch || !FULL_SHA_RE.test(sha))
     return null;
   return {
-    repo: repo && GH_SLUG.test(repo) ? repo : null,
+    repo: repo && REPO_PATH.test(repo) ? repo : null,
     branch,
     base_branch: barrierStr(t.base_branch),
     head_sha: sha,
@@ -6852,12 +6913,12 @@ function publishRequestBody(target, form, card) {
   addPublishScope(body, card);
   return body;
 }
-var PUBLISH_ERROR_TITLES = { 404: "Repository not registered", 409: "Publish refused", 422: "Request rejected", 502: "GitHub push failed" };
+var PUBLISH_ERROR_TITLES = { 404: "Repository not registered", 409: "Publish refused", 422: "Request rejected", 502: "Push failed" };
 function publishErrorText(err, sha) {
   if (err?.status === 409)
     return `Nothing was pushed: ${sha} is no longer the verified head, or its verification changed. Re-verify before publishing.`;
   if (err?.status === 502)
-    return "GitHub push or PR readback failed. Retry is safe; no duplicate PR is created.";
+    return "Push or change readback failed. Retry is safe; no duplicate change is created.";
   return err?.status ? err.detail : "Network error. Nothing was pushed.";
 }
 function restErrorBody(err) {
@@ -7048,25 +7109,25 @@ function isSupersededVerdict(card, unitCards) {
 }
 function mergeRowRepos(d, ev) {
   const out = [];
-  if (typeof ev.repo === "string" && GH_SLUG.test(ev.repo.trim()))
+  if (typeof ev.repo === "string" && REPO_PATH.test(ev.repo.trim()))
     out.push(low(ev.repo));
-  const m = typeof ev.url === "string" ? GH_PR_URL.exec(ev.url.trim()) : null;
-  if (m)
-    out.push(low(m[1]));
+  const urlRepo = changeUrlRepo(ev.url);
+  if (urlRepo)
+    out.push(low(urlRepo));
   if (typeof d.repo_slug === "string" && d.repo_slug.trim())
     out.push(low(d.repo_slug));
   return out;
 }
-var repoSpellings = (repo) => repo ? [repo, repo.replace("/", "-")] : [];
+var repoSpellings = (repo) => repo ? [repo, repo.replaceAll("/", "-")] : [];
 function metaMergesPr(wsMeta, n, repo) {
   const sameRepo = (r) => !repo || typeof r !== "string" || !r || low(r) === repo;
   return arrayOr(recordOr(wsMeta).merged_prs).some((e) => e === n || !!e && typeof e === "object" && fieldOf(e, "number") === n && sameRepo(fieldOf(e, "repo")));
 }
 function trailMergesPr(d, n, mine) {
   const ev = d?.evidence;
-  if (!d || !ev || typeof ev !== "object" || d.decision !== "merge_pr" || d.result !== "merged" || d.is_superseded)
+  if (!isPlainRecord(ev) || d?.decision !== "land_change" || d.result !== "merged" || d.is_superseded)
     return false;
-  if (ev.pr_number !== n && ev.pr_number !== String(n))
+  if (ev.change_id !== n && ev.change_id !== String(n))
     return false;
   return mergeRowRepos(d, ev).every((r) => mine.includes(r));
 }
@@ -7079,6 +7140,34 @@ function isUnitMerged(unit, wsMeta, wsTrail) {
     return true;
   const mine = repoSpellings(repo);
   return (Array.isArray(wsTrail) ? wsTrail : []).some((d) => trailMergesPr(d, n, mine));
+}
+function landedLocalMatches(e, t) {
+  if (!isPlainRecord(e) || e.number != null || e.change_id !== t.branch || low(e.head_sha) !== low(t.head_sha))
+    return false;
+  const repo = low(t.repo);
+  return (!repo || low(e.repo) === repo) && (!t.base_branch || e.base_branch === t.base_branch);
+}
+function localTargetLanded(card, wsMeta) {
+  const t = card?.local_target;
+  if (!isPlainRecord(t) || !barrierStr(t.branch) || !FULL_SHA_RE.test(low(t.head_sha)))
+    return false;
+  return arrayOr(recordOr(wsMeta).merged_prs).some((e) => landedLocalMatches(e, t));
+}
+function localRoundLanded(cards, wsMeta) {
+  let current = null;
+  let later = [];
+  const heads = new Set;
+  for (const c of cards.filter(isCardObj).sort(byChrono)) {
+    const t = c.local_target;
+    if (!isPlainRecord(t))
+      later.push(c);
+    else if (!heads.has(`${t.branch}\x00${low(t.head_sha)}`)) {
+      heads.add(`${t.branch}\x00${low(t.head_sha)}`);
+      current = c;
+      later = [];
+    }
+  }
+  return !!current && localTargetLanded(current, wsMeta) && later.every((c) => c.status === "done");
 }
 function roundIndexOf(c, roundOf, impls) {
   const linked = (Array.isArray(c.parents) ? c.parents : []).map((p) => roundOf.get(String(p))).filter((i) => i != null);
@@ -7163,7 +7252,7 @@ function mergedVerifyFallback(rounds, phase, panels) {
   return "pending";
 }
 function unitGate(unit, isMerged, panelHeld, ck) {
-  if (unit?.kind === "local")
+  if (unit?.kind === "local" && !isMerged)
     return { label: "Publish", state: unit.publishReady && !panelHeld && !ck?.blocked ? "ready" : "pending" };
   return isMerged ? { label: "Merged", state: "merged" } : { label: "Merge Gate", state: "pending" };
 }
@@ -7288,10 +7377,10 @@ function unitPr(key, cards) {
   return {
     number: pr && posInt(pr.number) ? pr.number : null,
     repo: pr ? barrierStr(pr.repo) || "" : "",
-    url: prCards.map((c) => safePrUrl(c.pr)).find(Boolean) || null
+    url: prCards.map(cardChangeUrl).find(Boolean) || null
   };
 }
-var unitPublishIds = (kind, cards, wsCards, panels) => kind === "local" ? cards.filter((c) => publishEligibility(c, wsCards, panels).eligible).map((c) => c.id) : [];
+var unitPublishIds = (merged, cards, wsCards, o) => merged ? [] : cards.filter((c) => publishEligibility(c, wsCards, o.panels).eligible && !localTargetLanded(c, o.wsMeta)).map((c) => c.id);
 var unitIsComplete = (status, f) => !f.human && status.state !== "needs_input" && (f.merged || f.allDone && f.verified && !f.panelHold && !f.checks && !f.checksRunning);
 function checkFacts(rounds, merged, checks) {
   return {
@@ -7306,8 +7395,8 @@ function buildUnit(key, cards, wsCards, o) {
   const impls = cards.filter((c) => phaseOf(c) === "build");
   const titleCard = impls[0] || cards[0];
   const rounds = computeUnitRounds(cards);
-  const merged = kind === "pr" && isUnitMerged({ number: pr.number, repo: pr.repo }, o.wsMeta, o.trailRows);
-  const publishIds = unitPublishIds(kind, cards, wsCards, o.panels);
+  const merged = kind === "pr" ? isUnitMerged({ number: pr.number, repo: pr.repo }, o.wsMeta, o.trailRows) : localRoundLanded(cards, o.wsMeta);
+  const publishIds = unitPublishIds(merged, cards, wsCards, o);
   const human = publishIds.length > 0;
   const allDone = cards.every((c) => statusBucket(c, wsCards, o.wsMeta, o.trailRows) === "done");
   const panelHold = merged ? null : unitPanelHold(rounds, o.panels);
@@ -7453,7 +7542,14 @@ function prRefFromUnitKey(key) {
 }
 function isCardInMergedUnit(c, wsCards, wsMeta, wsTrail) {
   const key = unitKeyOf(c, wsCards, wsMeta, wsTrail);
+  if (key?.startsWith("local:"))
+    return localRoundLanded(unitCardsOf(c, wsCards, wsMeta, wsTrail), wsMeta);
   return isUnitMerged(prRefFromUnitKey(key), wsMeta, wsTrail);
+}
+function cardPublishState(c, wsCards, panels, wsMeta, wsTrail) {
+  if (!c.local_target || localTargetLanded(c, wsMeta) || isCardInMergedUnit(c, wsCards, wsMeta, wsTrail))
+    return null;
+  return publishEligibility(c, wsCards, panels);
 }
 function wsState(wsCards, wsMeta, wsTrail) {
   const buckets = wsCards.map((c) => statusBucket(c, wsCards, wsMeta, wsTrail));
@@ -8069,8 +8165,8 @@ function supersededByOf(d, superseded) {
   const by = d.superseded_by;
   return superseded && Array.isArray(by) && by.length ? String(by[0]) : null;
 }
-function rowEvidenceScan(d, gh, importance, findingsN, supBy) {
-  return importance === "routine" ? { top: [], more: 0 } : trailScanEvidence(d, gh, findingsN || supBy ? 2 : 3);
+function rowEvidenceScan(d, links, importance, findingsN, supBy) {
+  return importance === "routine" ? { top: [], more: 0 } : trailScanEvidence(d, links, findingsN || supBy ? 2 : 3);
 }
 function renderRowTitle(d, superseded, human) {
   return /* @__PURE__ */ jsxs11("h3", {
@@ -8251,12 +8347,12 @@ function renderRowChain(p) {
   }, "chain");
 }
 function DecisionRow(props) {
-  const { ctx, d, gh, importance, findings, open, tab, flash, superseded, showWs, wsLabel, wsMode, wsHuman = false, onToggle, onTab, onSupersede, onJump, rowRef, chevRef } = props;
+  const { ctx, d, links, importance, findings, open, tab, flash, superseded, showWs, wsLabel, wsMode, wsHuman = false, onToggle, onTab, onSupersede, onJump, rowRef, chevRef } = props;
   const human = low(d.actor) === "human";
   const accent = decisionAccent(d, importance, findings);
   const title = decisionTitle(d.decision);
   const supBy = supersededByOf(d, superseded);
-  const scan = rowEvidenceScan(d, gh, importance, findings.length, supBy);
+  const scan = rowEvidenceScan(d, links, importance, findings.length, supBy);
   const why = barrierStr(d.why);
   const inspId = `insp-${domSafe(d.id)}`;
   const toggle = (e) => {
@@ -8790,7 +8886,7 @@ function LogDecisionModal({ ctx, target, workstream, repoOpts, workstreamOpts, o
                 field("card_id", "Card ID", input({ mono: true, placeholder: "t_…", ref: refFor("card_id") })),
                 field("repo", "Repository", choice(repoOpts, form.repo, (o) => o, "None")),
                 field("workstream", "Workstream", choice(workstreamOpts, form.workstream, (o) => o, "None")),
-                field("evidence", "Evidence JSON", textarea(3, { mono: true, placeholder: '{"pr_number": 44}', ref: refFor("evidence") }), { hint: "A JSON object, up to 16 KB.", full: true })
+                field("evidence", "Evidence JSON", textarea(3, { mono: true, placeholder: '{"change_id": 44}', ref: refFor("evidence") }), { hint: "A JSON object, up to 16 KB.", full: true })
               ]
             }, "b")
           ]
@@ -9700,11 +9796,11 @@ function TrailSection({ ctx, reposQ, openAuditTick, routeWorkstream = routeQuery
   const chainMap = useMemo(() => buildSupersessionChains(all), [all]);
   const empty = isEmptyLedger(hasData, loaded.length, scoped, signalRows.length);
   const repoList = reposOfQuery(reposQ);
-  const { registered, ghBySlug, ghRepos } = useMemo(() => {
+  const { registered, linksBySlug, ghRepos } = useMemo(() => {
     const regs = Array.isArray(repoList) ? repoList : [];
-    const bySlug = Object.fromEntries(regs.filter((r) => !!(r?.slug && r?.repo)).map((r) => [r.slug, r.repo]));
-    const repos = [...new Set([...regs.map((r) => r?.repo).filter(isTruthyText), ...all.map((d) => trailGithubRepo(d.repo_slug, bySlug)).filter(isTruthyText)])];
-    return { registered: regs, ghBySlug: bySlug, ghRepos: repos };
+    const literal = all.map((d) => d.repo_slug).filter((s) => typeof s === "string" && REPO_PATH.test(s));
+    const repos = [...new Set([...regs.map((r) => r?.repo).filter(isTruthyText), ...literal])];
+    return { registered: regs, linksBySlug: forgeLinksBySlug(regs), ghRepos: repos };
   }, [repoList, all]);
   const { summary, total } = trailSummaryTotal(data, all.length);
   const facets = useMemo(() => {
@@ -9928,7 +10024,7 @@ function TrailSection({ ctx, reposQ, openAuditTick, routeWorkstream = routeQuery
   const rowProps = (d) => ({
     ctx,
     d,
-    gh: trailGithubRepo(d.repo_slug, ghBySlug),
+    links: trailForgeLinks(d.repo_slug, linksBySlug),
     importance: trailImportance(d, audit.ids),
     findings: audit.byId.get(d.id) || [],
     open: !!s.open[d.id],
@@ -11345,10 +11441,16 @@ function ModePill({ mode, quiet }) {
     ]
   });
 }
-function PrLink({ ctx, pr, className, title, data, children }) {
-  const url = safePrUrl(pr);
+function PrLink({ ctx, pr, className, title, data, plain, children }) {
+  const url = safeHttpsUrl(pr?.url);
   if (!url)
-    return null;
+    return plain ? /* @__PURE__ */ jsx28("span", {
+      ...data,
+      className,
+      "data-link": "none",
+      title,
+      children: plain
+    }) : null;
   return /* @__PURE__ */ jsx28("a", {
     ...data,
     className,
@@ -11356,7 +11458,7 @@ function PrLink({ ctx, pr, className, title, data, children }) {
     target: "_blank",
     rel: "noopener noreferrer",
     title,
-    "data-action": "open-pr",
+    "data-action": "open-change",
     onClick: (e) => {
       e?.stopPropagation?.();
       e?.preventDefault?.();
@@ -12664,7 +12766,7 @@ function cardPublishButton(c, publish, onPublish) {
   return publish?.eligible && onPublish ? /* @__PURE__ */ jsxs32("button", {
     type: "button",
     className: "fc-sb-btn fc-sb-btn--primary fc-sb-pub",
-    "data-action": "publish-pr",
+    "data-action": "publish-change",
     "aria-haspopup": "dialog",
     title: `Publish ${publish.target?.branch} at ${shortSha(publish.target?.head_sha)}`,
     onClick: (e) => {
@@ -12676,7 +12778,7 @@ function cardPublishButton(c, publish, onPublish) {
         name: "up",
         size: 11
       }, "i"),
-      "Publish PR"
+      "Publish"
     ]
   }, "pub") : null;
 }
@@ -12687,15 +12789,17 @@ function cardPublishNote(publish, onPublish) {
   }, "pubnote") : null;
 }
 function cardPrLink(ctx, c) {
-  const pr = c.pr && !mentionsHoldout(c.pr) ? c.pr : null;
+  const pr = c.pr && !mentionsHoldout(c.pr) && !mentionsHoldout(c.change) ? c.pr : null;
   const repoName = pr?.repo ? String(pr.repo).split("/").pop() : "";
+  const label = pr ? `${repoName}#${pr.number ?? ""}` : null;
   return /* @__PURE__ */ jsxs32(PrLink, {
     ctx,
-    pr,
+    pr: { url: pr ? cardChangeUrl(c) : null },
     className: "fc-sb-pr",
     title: pr ? `Open ${pr.repo}#${pr.number}` : "",
+    plain: label,
     children: [
-      `${repoName}#${pr?.number ?? ""}`,
+      label,
       /* @__PURE__ */ jsx35(Icon, {
         name: "ext",
         size: 10
@@ -14478,14 +14582,14 @@ function publishFacts(target, verification, sha, copyButton) {
     ["Local verification", verificationPills(verification)]
   ];
 }
-var publishedPrUrl = (done) => safeHttpsUrl(done.url);
+var publishedChangeId = (done) => done.change_id ?? "?";
 function publishedModal(v, done, onClose) {
   const { ctx, target, form, sha, titleRef } = v;
-  const url = publishedPrUrl(done);
+  const url = safeHttpsUrl(done.url);
   return /* @__PURE__ */ jsxs40(ConfirmModal, {
     id: "fc-publish",
-    title: "PR published",
-    sub: "Readback confirmed on GitHub.",
+    title: "Change published",
+    sub: "Readback confirmed on the forge.",
     onClose,
     initialFocusRef: titleRef,
     lastRef: titleRef,
@@ -14503,14 +14607,14 @@ function publishedModal(v, done, onClose) {
       /* @__PURE__ */ jsx43(Banner, {
         tone: "ok",
         icon: "check",
-        title: `${target.repo} #${done.pr_number ?? "?"} is open${form.draft ? " as a draft" : ""}.`,
+        title: `${target.repo} #${publishedChangeId(done)} is open${form.draft ? " as a draft" : ""}.`,
         children: form.title
       }, "ok"),
       /* @__PURE__ */ jsxs40("dl", {
         className: "fc-m-facts",
         children: [
           /* @__PURE__ */ jsx43("dt", {
-            children: "Pull request"
+            children: "Change"
           }),
           /* @__PURE__ */ jsx43("dd", {
             children: url ? /* @__PURE__ */ jsxs40("a", {
@@ -14519,7 +14623,7 @@ function publishedModal(v, done, onClose) {
               href: url,
               target: "_blank",
               rel: "noopener noreferrer",
-              "data-action": "open-pr",
+              "data-action": "open-change",
               onClick: (e) => {
                 e?.preventDefault?.();
                 openExternalUrl(ctx, url);
@@ -14531,7 +14635,7 @@ function publishedModal(v, done, onClose) {
                   size: 10
                 }, "e")
               ]
-            }) : `#${done.pr_number ?? "?"}`
+            }) : `#${publishedChangeId(done)}`
           }),
           /* @__PURE__ */ jsx43("dt", {
             children: "Head"
@@ -14550,7 +14654,7 @@ function publishedModal(v, done, onClose) {
           /* @__PURE__ */ jsxs40("dd", {
             children: [
               /* @__PURE__ */ jsx43("code", {
-                children: "publish_pr"
+                children: "publish_change"
               }),
               " · actor human"
             ]
@@ -14566,7 +14670,7 @@ function publishFormFoot(v, close) {
     /* @__PURE__ */ jsx43("span", {
       className: "fc-m-note",
       "aria-live": "polite",
-      children: busy ? "Publishing… pushing branch and reading the PR back" : ""
+      children: busy ? "Publishing… pushing branch and reading the change back" : ""
     }, "n"),
     /* @__PURE__ */ jsx43("span", {
       className: "fc-spacer"
@@ -14594,7 +14698,7 @@ function publishFormFoot(v, close) {
           name: "up",
           size: 12
         }, "i"),
-        err ? "Retry publish" : busy ? "Publishing…" : v.form.draft ? "Publish Draft PR" : "Publish to GitHub"
+        err ? "Retry publish" : busy ? "Publishing…" : v.form.draft ? "Publish draft change" : "Publish change"
       ]
     }, "go")
   ];
@@ -14642,7 +14746,7 @@ function publishTitleField(v) {
     children: [
       /* @__PURE__ */ jsx43("label", {
         htmlFor: "fc-pp-title",
-        children: "PR title"
+        children: "Title"
       }),
       /* @__PURE__ */ jsx43("input", {
         id: "fc-pp-title",
@@ -14671,7 +14775,7 @@ function publishBodyField(v) {
       /* @__PURE__ */ jsxs40("label", {
         htmlFor: "fc-pp-body",
         children: [
-          "PR body",
+          "Description",
           /* @__PURE__ */ jsx43("span", {
             className: "fc-field-hint",
             children: " (optional)"
@@ -14700,7 +14804,7 @@ function publishDraftField(v) {
         disabled: v.busy,
         onChange: (ev) => v.set("draft", !!ev?.target?.checked)
       }),
-      "Open as draft PR"
+      "Open as draft"
     ]
   }, "draft");
 }
@@ -14728,15 +14832,15 @@ function PublishModal({ ctx, card, target, verification, onClose }) {
     setErrInfo(null);
     const res = await run(async () => {
       try {
-        return await ctx.rest("/publish-pr", { method: "POST", body: publishRequestBody(target, form, card) });
+        return await ctx.rest("/publish-change", { method: "POST", body: publishRequestBody(target, form, card) });
       } catch (error) {
         setErrInfo(errorDetailObject(error));
         throw error;
       }
     });
     if (res.ok) {
-      const n = res.result?.pr_number;
-      host.notify?.({ kind: "info", message: n ? `Published PR #${n}` : "Published the PR" });
+      const n = res.result?.change_id;
+      host.notify?.({ kind: "info", message: n ? `Published change #${n}` : "Published the change" });
       invalidateKeys(queryClient, [["factonio", "cards"], ["factonio", "trail"]]);
     }
   };
@@ -14748,10 +14852,10 @@ function PublishModal({ ctx, card, target, verification, onClose }) {
     return publishedModal(v, done, onClose);
   return /* @__PURE__ */ jsx43(ConfirmModal, {
     id: "fc-publish",
-    title: "Publish PR to GitHub",
+    title: "Publish change",
     sub: ["Pushes the verified branch to ", /* @__PURE__ */ jsx43("code", {
       children: "origin"
-    }, "o"), " and opens a pull request."],
+    }, "o"), " and opens a pull / merge request on its forge."],
     busy,
     onClose,
     initialFocusRef: titleRef,
@@ -15249,12 +15353,13 @@ function workstreamParts(ws, ui) {
 function reportOpener(mode, workstream, open) {
   return mode.mode === "investigate" && workstream ? open : null;
 }
-function humanChecks(wsCards, panels, trailRows) {
-  const canPublish = (c) => c.local_target ? !!publishEligibility(c, wsCards, panels).eligible : false;
+function humanChecks(wsCards, panels, trailRows, meta, wsTrail) {
+  const publishOf = (c) => cardPublishState(c, wsCards, panels, meta, trailRows || wsTrail);
+  const canPublish = (c) => !!publishOf(c)?.eligible;
   const designOf = (c) => trailRows ? designApprovalState(c, wsCards, trailRows) : null;
   const awaitsDesign = (c) => designOf(c) === "awaiting";
   const needsHuman = (c) => canPublish(c) || awaitsDesign(c);
-  return { canPublish, designOf, awaitsDesign, needsHuman };
+  return { publishOf, canPublish, designOf, awaitsDesign, needsHuman };
 }
 var wsDefaultOpen = (state, humanTurn) => state !== "completed" || humanTurn;
 function archiveVisibility(archiveOpen, canArchive, archivePinned) {
@@ -15335,7 +15440,7 @@ function workstreamBody(a) {
     panel: cardPanelOf(c, panels),
     mode,
     arena: cardArenaOf(c, arenas),
-    publish: c.local_target ? publishEligibility(c, ws.wsCards, panels) : null,
+    publish: a.publishOf(c),
     design: c === designAwaiting ? null : designOf(c),
     human: needsHuman(c),
     round,
@@ -15465,7 +15570,7 @@ function WorkstreamSection({ ctx, ws: wsIn, ui, archive, stale }) {
   const bodyId = wsBodyId(key);
   const { wsTrail, trailRows, panels, part } = workstreamParts(wsIn, ui);
   const ws = { ...wsIn, state: initiativeState(wsIn.state, part.units) };
-  const { canPublish, designOf, awaitsDesign, needsHuman } = humanChecks(ws.wsCards, panels, trailRows);
+  const { publishOf, canPublish, designOf, awaitsDesign, needsHuman } = humanChecks(ws.wsCards, panels, trailRows, workstreamMeta(ui.workstreams, ws.workstream), wsTrail);
   const humanTurn = ws.wsCards.some(needsHuman);
   const filtering = ui.status !== "all";
   const open = ui.wsOpen[key] ?? wsDefaultOpen(ws.state, humanTurn);
@@ -15490,7 +15595,7 @@ function WorkstreamSection({ ctx, ws: wsIn, ui, archive, stale }) {
     ...sectionProps,
     children: [
       ...head,
-      workstreamBody({ ctx, ws, ui, wsKey: key, bodyId, part, panels, mode, trailRows, filtering, designOf, needsHuman, onReport, setModal, stale }),
+      workstreamBody({ ctx, ws, ui, wsKey: key, bodyId, part, panels, mode, trailRows, filtering, designOf, needsHuman, publishOf, onReport, setModal, stale }),
       modalEl
     ]
   });
