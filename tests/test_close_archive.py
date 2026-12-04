@@ -436,7 +436,7 @@ class TestArchiveWorkstream(_Base):
         res, _gh = self._close(workstream=WS)
         self.assertEqual((res["ok"], res["db_error"], res["pr_closed"], res["archived_card_ids"], res["archived_count"]),
                          (False, True, True, ["t_a"], 1), res)
-        row = _rows("close_pr")[-1]
+        row = _rows("close_change")[-1]
         self.assertEqual((row["result"], row["evidence"]["archived_card_ids"]), ("error", ["t_a"]))
 
     def _race_t_b_during_t_a_archive(self, race: Any, cards: Optional[list[Any]] = None, run: Any = None) -> dict[str, Any]:
@@ -495,7 +495,7 @@ class TestArchiveWorkstream(_Base):
         from factonio.repos import archive_workstream
 
         for decision, run in (("archive_workstream", lambda: archive_workstream(WS)),
-                              ("close_pr", lambda: self._close(workstream=WS)[0])):
+                              ("close_change", lambda: self._close(workstream=WS)[0])):
             with self.subTest(decision=decision), isolated_hermes_home():
                 res = self._fail_after_t_a_commits(run)
                 self.assertEqual((res["ok"], res["db_error"], res["archived_card_ids"], res["archived_count"]),
@@ -511,7 +511,7 @@ class TestArchiveWorkstream(_Base):
         from factonio.repos import archive_workstream
 
         for decision, run in (("archive_workstream", lambda: archive_workstream(WS)),
-                              ("close_pr", lambda: self._close(workstream=WS)[0])):
+                              ("close_change", lambda: self._close(workstream=WS)[0])):
             with self.subTest(decision=decision), isolated_hermes_home():
                 for card, pr in (("t_a", 21), ("t_b", None), ("t_x", 21)):
                     trail.log_decision("verify_diff", workstream=WS, repo_slug=REPO, phase="verify", card_id=card,
@@ -539,7 +539,7 @@ class TestArchiveWorkstream(_Base):
 
         cards = [("t_a", "[implement] a", WS, "done", _pr(21)), ("t_b", "[verify:diff] b", WS, "ready", _pr(21))]
         for decision, run in (("archive_workstream", lambda: archive_workstream(WS)),
-                              ("close_pr", lambda: self._close(workstream=WS)[0])):
+                              ("close_change", lambda: self._close(workstream=WS)[0])):
             with self.subTest(decision=decision), isolated_hermes_home():
                 for card, pr in (("t_a", None), ("t_b", None), ("t_x", 21)):
                     trail.log_decision("verify_diff", workstream=WS, repo_slug=REPO, phase="verify", card_id=card,
@@ -643,13 +643,13 @@ class TestClosePr(_Base):
         st = _statuses()
         self.assertEqual((st["t_imp21"], st["t_vd21"], st["t_imp22"], st["t_def"]), ("archived", "archived", "running", "done"))
         self.assertEqual(sorted(c["id"] for c in thread_cards(_board(), workstream=WS)["cards"]), ["t_def", "t_imp22"])
-        rows = _rows("close_pr")
+        rows = _rows("close_change")
         self.assertEqual(len(rows), 1)
         row = rows[0]
         self.assertEqual((row["phase"], row["result"], row["workstream"], row["card_id"]), ("merge", "superseded", WS, "t_imp21"))
         ev = row["evidence"]
-        self.assertEqual((ev["pr_number"], ev["superseded_by_pr"], ev["reason"], ev["delete_branch"]), (21, 22, "superseded", True))
-        self.assertEqual((ev["pr_closed"], ev["archived_count"], ev["url"]), (True, 2, f"https://github.com/{REPO}/pull/21"))
+        self.assertEqual((ev["change_id"], ev["superseded_by_change"], ev["reason"], ev["delete_branch"]), (21, 22, "superseded", True))
+        self.assertEqual((ev["change_closed"], ev["archived_count"], ev["url"]), (True, 2, f"https://github.com/{REPO}/pull/21"))
         self.assertIn("replaced", row["why"])
 
     def test_abandoned_without_delete_branch_omits_superseded_by(self):
@@ -657,9 +657,9 @@ class TestClosePr(_Base):
         res, gh = self._close()
         self.assertTrue(res["ok"])
         self.assertEqual(gh.mutations(), [["pr", "close", "21", "--repo", REPO]])
-        ev = _rows("close_pr")[-1]["evidence"]
+        ev = _rows("close_change")[-1]["evidence"]
         self.assertNotIn("superseded_by_pr", ev)
-        self.assertEqual(_rows("close_pr")[-1]["result"], "abandoned")
+        self.assertEqual(_rows("close_change")[-1]["result"], "abandoned")
 
     def test_merged_pr_refuses_with_zero_mutations(self):
         self._seed_two_prs()
@@ -668,7 +668,7 @@ class TestClosePr(_Base):
         self.assertEqual((res["ok"], res["refused"], res["pr_closed"]), (False, True, False))
         self.assertEqual(gh.mutations(), [])
         self.assertEqual(_digest(_board()), before)
-        self.assertEqual(_rows("close_pr")[-1]["result"], "refused")
+        self.assertEqual(_rows("close_change")[-1]["result"], "refused")
 
     def test_already_closed_pr_is_idempotent_and_still_archives(self):
         self._seed_two_prs()
@@ -686,7 +686,7 @@ class TestClosePr(_Base):
         res, gh = self._close()
         self.assertEqual((res["refused"], res["running_card_ids"], gh.calls), (True, ["t_imp21"], []))
         self.assertEqual(_digest(_board()), before)
-        row = _rows("close_pr")[-1]
+        row = _rows("close_change")[-1]
         self.assertEqual((row["result"], row["evidence"]["gate"]["check"]), ("refused", "no_running_cards"))
 
         res, gh = self._close(pr_number=99, archive_workstream=True)
@@ -733,7 +733,7 @@ class TestClosePr(_Base):
         res, _gh = self._close(gh=FakeGh({21: "DRAFTISH"}))
         self.assertFalse(res["ok"])
         self.assertEqual(_statuses(), before)
-        self.assertEqual([r["result"] for r in _rows("close_pr")], ["error", "error", "error"])
+        self.assertEqual([r["result"] for r in _rows("close_change")], ["error", "error", "error"])
 
     def test_absent_board_still_closes_and_never_creates_kanban_db(self):
         res, gh = self._close()
@@ -752,7 +752,7 @@ class TestClosePr(_Base):
         self.assertEqual((again["ok"], again["refused"], again["error"]), (True, False, None))
         self.assertEqual((again["pr_already_closed"], again["archived_count"], again["workstream"]), (True, 0, WS))
         self.assertEqual(len(gh.mutations()), 1, "the retry never closes the PR again")
-        self.assertEqual([r["result"] for r in _rows("close_pr")], ["abandoned", "abandoned"])
+        self.assertEqual([r["result"] for r in _rows("close_change")], ["abandoned", "abandoned"])
 
     def test_pr_only_close_then_wide_close_infers_workstream_and_archives_the_rest(self):
         self._seed_two_prs()
@@ -837,30 +837,30 @@ class TestResolvingResults(unittest.TestCase):
     def test_archiving_rows_cover_listed_cards_and_only_successful_ones_their_prs(self):
         from factonio.trail.audit import _archived_scope
 
-        ev = {"archived_card_ids": ["t_a", "", 7, " "], "pr_numbers": [21, True, 0, -3, "22", 23]}
+        ev = {"archived_card_ids": ["t_a", "", 7, " "], "change_ids": [21, True, 0, -3, "22", 23]}
         self.assertEqual(_archived_scope("archive_workstream", " Archived ", ev),
                          (frozenset({"t_a"}), frozenset({21, 23})))
         for result in ("superseded", " Abandoned "):
-            self.assertEqual(_archived_scope("close_pr", result, {"archived_card_ids": ["t_a", ""]}),
+            self.assertEqual(_archived_scope("close_change", result, {"archived_card_ids": ["t_a", ""]}),
                              (frozenset({"t_a"}), frozenset()))
-        for decision in ("archive_workstream", "close_pr"):  # a partial error / refused row: its cards, never its PRs
+        for decision in ("archive_workstream", "close_change"):  # a partial error / refused row: its cards, never its PRs
             self.assertEqual(_archived_scope(decision, " Error ", ev), (frozenset({"t_a"}), frozenset()))
             self.assertEqual(_archived_scope(decision, " Refused ", ev), (frozenset({"t_a"}), frozenset()))
             for result in ("error", "refused"):  # a partial row listing no archived card resolves nothing
                 self.assertEqual(_archived_scope(decision, result, {**ev, "archived_card_ids": []}),
                                  (frozenset(), frozenset()))
-        for decision, result, evidence in (("close_pr", "archived", ev), ("other", "refused", ev),
+        for decision, result, evidence in (("close_change", "archived", ev), ("other", "refused", ev),
                                            ("other", "error", ev), ("archive_workstream", "pending", ev),
                                            ("other", "superseded", ev),
                                            ("archive_workstream", "archived", None),
-                                           ("archive_workstream", "archived", {"archived_card_ids": "t_a", "pr_numbers": 21})):
+                                           ("archive_workstream", "archived", {"archived_card_ids": "t_a", "change_ids": 21})):
             self.assertEqual(_archived_scope(decision, result, evidence), (frozenset(), frozenset()))
 
     def test_close_and_archive_results_resolve_escalations(self):
         from factonio.trail.audit import _RESOLVING_RESULTS
-        from factonio.vocabulary import CLOSE_PR_REASONS
+        from factonio.vocabulary import CLOSE_CHANGE_REASONS
 
-        self.assertEqual(CLOSE_PR_REASONS, ("superseded", "abandoned"))
+        self.assertEqual(CLOSE_CHANGE_REASONS, ("superseded", "abandoned"))
         self.assertTrue({"superseded", "abandoned", "archived"} <= _RESOLVING_RESULTS)
 
 
@@ -896,20 +896,20 @@ class TestCli(_Base):
         _seed([("t_imp21", "[implement] a", WS, "done", _pr(21))])
         gh = FakeGh({21: "OPEN"})
         with mock.patch("factonio.repos._run_gh", gh):
-            code, out, _ = _cli("close-pr", REPO, "21", "--reason", "superseded", "--superseded-by", "22",
+            code, out, _ = _cli("close-change", REPO, "21", "--reason", "superseded", "--superseded-by", "22",
                                 "--delete-branch", "--why", "replaced", "--json")
             self.assertEqual(code, 0, out)
             res = json.loads(out)
             self.assertEqual((res["ok"], res["archived_card_ids"], res["superseded_by_pr"]), (True, ["t_imp21"], 22))
-            self.assertEqual(_rows("close_pr")[-1]["actor"], "cli")
-            code, out, _ = _cli("--json", "close-pr", REPO, "21")
+            self.assertEqual(_rows("close_change")[-1]["actor"], "cli")
+            code, out, _ = _cli("--json", "close-change", REPO, "21")
             self.assertEqual((code, json.loads(out)["pr_already_closed"]), (0, True))
-            code, out, err = _cli("close-pr", REPO, "21", "--superseded-by", "5")
+            code, out, err = _cli("close-change", REPO, "21", "--superseded-by", "5")
             self.assertEqual((code, out), (1, ""))
             self.assertIn("Refused", err)
         gh2 = FakeGh({21: "MERGED"})
         with mock.patch("factonio.repos._run_gh", gh2):
-            code, out, _ = _cli("close-pr", REPO, "21", "--json")
+            code, out, _ = _cli("close-change", REPO, "21", "--json")
         self.assertEqual((code, json.loads(out)["refused"]), (1, True))
 
     def test_archive_cli_text_json_and_refusal(self):

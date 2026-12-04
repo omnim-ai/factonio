@@ -64,9 +64,9 @@ from .repos import (
     archive_workstream,
     audit_worktrees,
     close_pr,
-    inspect_pr_gate,
+    inspect_change_gate,
     inspect_stack_gate,
-    merge_pr,
+    land_change,
     owner_only_fields_error,
     prune_safe_worktrees,
     publish_pr,
@@ -91,7 +91,7 @@ from .trail import (
     trail_payload,
 )
 from .validators import MODEL_PHASE_SELECTORS, resolve_model_phase_selector, validate_full_sha
-from .vocabulary import CLOSE_PR_REASONS, canonical_glossary_phase
+from .vocabulary import CLOSE_CHANGE_REASONS, FORGE_IDS, canonical_glossary_phase
 
 
 def _cli_trail_context() -> dict[str, Any]:
@@ -723,7 +723,7 @@ def _print_issue_triage(res: dict[str, Any]) -> None:
 # Each builder calls the subparser factory with a literal command name: `harness/detect.py` discovers CLI surfaces by
 # scanning this file for those literals, and multi-action commands keep a positional `action` (no nested subparsers).
 
-_POLICY_HELP = "Publish Policy: 'ask' keeps each Unit on a verified local branch until publish-pr."
+_POLICY_HELP = "Publish Policy: 'ask' keeps each Unit on a verified local branch until publish-change."
 _MERGE_METHOD_HELP = "Merge method `gh pr merge` uses at the Merge Gate (default: settings.default_merge_method)"
 _GATE_CI_HELP = (
     "Remote CI pre-gate before the AI Code Check and Behavior Check: 'auto' (green CI before a high-Rigor "
@@ -831,17 +831,21 @@ def _cli_int(text: str) -> Any:
 
 
 def _parser_add(sub: Any) -> Any:
-    p = sub.add_parser("add", help="Register a GitHub Repository (`owner/repo`) with Factonio.")
+    p = sub.add_parser("add", help="Register a GitHub, GitLab or local Repository with Factonio.")
     p.add_argument(
         "repo", nargs="?", default=None,
-        help="'owner/repo', a GitHub / GitHub Enterprise URL, or 'local/<name>' (omit with --local --path).",
+        help="'owner/repo', 'group/subgroup/.../repo', a forge URL, or 'local/<name>' (omit with --local --path).",
     )
+    p.add_argument("--forge", choices=list(FORGE_IDS), default=None,
+                   help="Forge (inferred from github.com / gitlab.com URLs and local specs; required with --host or a "
+                        "self-hosted URL).")
     p.add_argument("--path", dest="local_path", default=None, help="Local checkout path override.")
     p.add_argument(
         "--local", dest="local_only", action="store_true",
-        help="Register an existing local Git checkout (--path) with no GitHub remote (publish policy 'ask').",
+        help="Register an existing local Git checkout (--path) on the local forge (publish policy 'ask').",
     )
-    p.add_argument("--host", default=None, help="GitHub Enterprise Server hostname (omit for github.com).")
+    p.add_argument("--host", default=None,
+                   help="Self-hosted forge host, optionally host:port (GitHub Enterprise or GitLab; needs --forge).")
     p.add_argument("--merge-policy", choices=["auto", "ask"], default=None, help="Merge Gate policy.")
     p.add_argument("--publish-policy", choices=["auto", "ask"], default=None, help=_POLICY_HELP)
     p.add_argument("--merge-method", choices=list(MERGE_METHODS), default=None, help=_MERGE_METHOD_HELP + ".")
@@ -896,6 +900,7 @@ def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
             clone=not bool(args.no_clone),
             host=args.host,
             local_only=bool(args.local_only),
+            forge=args.forge,
             **policy_kwargs,
         )
     except ValueError as exc:
@@ -905,8 +910,8 @@ def _handle_add(args: Any, as_json: bool, plugin_dir: Path) -> None:
         return
     r = res["repo"]
     print(f"Registered {r['repo']} (slug: {r['slug']})")
-    if r.get("local_only") or r.get("host"):
-        print(f"  Forge: {'local-only (no remote)' if r.get('local_only') else r['host']}")
+    print(f"  Forge: {r.get('forge') or 'github'}" + (f" ({r['host']})" if r.get("host") else "")
+          + (" (local-only, no remote)" if r.get("local_only") else ""))
     print(f"  Path: {r['path']} (project: {r['project_slug']})")
     print(f"  Default branch: {r['default_branch']} | Required checks: {len(r['required_checks'])}")
     print(
@@ -1139,7 +1144,7 @@ def _parser_panel(sub: Any) -> Any:
     )
     p.add_argument("panel_id", nargs="?", default=None, help="Panel id (vp_...); default: latest match.")
     p.add_argument("--workstream", default=None, help="Workstream (latest Verification Panel when panel_id is omitted).")
-    p.add_argument("--pr", dest="pr_number", type=int, default=None, help="PR number filter.")
+    p.add_argument("--change", dest="pr_number", type=int, default=None, help="Change number filter.")
     p.add_argument("--branch", default=None, help="Unpublished local branch target filter (publish_policy: ask).")
     p.add_argument(
         "--record",
@@ -1268,7 +1273,8 @@ def _parser_verify(sub: Any) -> Any:
     )
     p.add_argument("repo", help="Registered Repository slug or 'owner/repo'.")
     p.add_argument("--workstream", required=True, help="Workstream.")
-    p.add_argument("--pr", dest="pr_number", type=int, default=None, help="Pull request number (PR target).")
+    p.add_argument("--change", dest="pr_number", type=int, default=None,
+                   help="Change number: GitHub PR / GitLab MR (change target).")
     p.add_argument("--branch", default=None, help="Unpublished local branch (local target; needs --head-sha).")
     p.add_argument("--head-sha", default=None, help="Expected full head commit SHA.")
     p.add_argument("--base-branch", default=None, help="Local target only: base branch (default: the Repository default).")
@@ -1325,14 +1331,15 @@ def _handle_verify(args: Any, as_json: bool, plugin_dir: Path) -> None:
     _exit_unless(res.get("ok"))
 
 
-def _parser_pr_gate(sub: Any) -> Any:
-    p = sub.add_parser("pr-gate", help="Inspect a GitHub PR's live HEAD and CI check status.")
+def _parser_change_gate(sub: Any) -> Any:
+    p = sub.add_parser("change-gate", help="Inspect a Change's live HEAD, review and CI status on its forge.")
     p.add_argument("repo", help="Repository slug or 'owner/repo'.")
-    p.add_argument("pr_number", type=int, nargs="?", default=None, help="Pull request number (or --stack).")
+    p.add_argument("change_id", nargs="?", default=None,
+                   help="Change id: PR / MR number, or the branch on a local-forge Repository (or --stack).")
     p.add_argument(
         "--stack",
         default=None,
-        help="Comma-separated stacked PR numbers (e.g. 12,13,14) gated bottom-to-top in blocker-category order.",
+        help="Comma-separated stacked change numbers (e.g. 12,13,14) gated bottom-to-top in blocker-category order.",
     )
     p.add_argument("--verified-sha", default=None, help="HEAD the verdicts were given on (patch continuity).")
     p.add_argument("--fetch", action="store_true", help="Fetch base/head into the registered checkout first.")
@@ -1398,7 +1405,7 @@ def _print_pr_gate(res: dict[str, Any]) -> None:
     if not res.get("ok"):
         print(f"Error: {res.get('error')}")
         sys.exit(1)
-    print(f"{_pr_gate_verdict(res)}: {res['repo']}#{res['pr_number']} ({res['state']}, head={str(res['head_sha'])[:10]})")
+    print(f"{_pr_gate_verdict(res)}: {res['repo']}#{res['change_id']} ({res['state']}, head={str(res['head_sha'])[:10]})")
     print(f"  Checks: passed={len(res['checks']['passed'])} failed={len(res['checks']['failed'])} pending={len(res['checks']['pending'])}")
     print(
         f"  Review: decision={res.get('review_decision') or 'NONE'} "
@@ -1409,16 +1416,19 @@ def _print_pr_gate(res: dict[str, Any]) -> None:
         print(f"  Blocker: {b}")
 
 
-def _handle_pr_gate(args: Any, as_json: bool, plugin_dir: Path) -> None:
+def _handle_change_gate(args: Any, as_json: bool, plugin_dir: Path) -> None:
     if getattr(args, "stack", None):
         _handle_stack_gate(args, as_json)
         return
-    if args.pr_number is None:
-        _emit_error_and_exit("pass a pr_number or --stack 12,13,14", as_json, stream=sys.stdout)
-    res = inspect_pr_gate(
-        args.repo, args.pr_number, verified_head_sha=args.verified_sha, fetch=bool(args.fetch),
-        **_cli_trail_context(),
-    )
+    if args.change_id is None:
+        _emit_error_and_exit("pass a change_id or --stack 12,13,14", as_json, stream=sys.stdout)
+    try:
+        res = inspect_change_gate(
+            args.repo, args.change_id, verified_head_sha=args.verified_sha, fetch=bool(args.fetch),
+            **_cli_trail_context(),
+        )
+    except (RepoNotFoundError, ValueError) as exc:
+        _emit_error_and_exit(exc, as_json, stream=sys.stdout)
     if as_json:
         _emit_json(res)
     else:
@@ -1428,18 +1438,20 @@ def _handle_pr_gate(args: Any, as_json: bool, plugin_dir: Path) -> None:
 
 def _parser_restack(sub: Any) -> Any:
     p = sub.add_parser(
-        "restack",
-        help="Rebase a stacked PR (or every child of a parent) onto its new base with patch-id continuity.",
+        "restack-change",
+        help="Rebase a stacked Change (or every child of a parent) onto its new base with patch-id continuity.",
     )
     p.add_argument("repo", help="Repository slug or 'owner/repo'.")
-    p.add_argument("pr_number", type=int, nargs="?", default=None, help="Child PR (omit to restack all children).")
-    p.add_argument("--parent-pr", type=int, default=None, help="Parent PR whose head was the old base.")
-    p.add_argument("--from-branch", default=None, help="Restack all open PRs targeting this branch.")
+    p.add_argument("change_id", type=int, nargs="?", default=None,
+                   help="Child change number (omit to restack all children).")
+    p.add_argument("--parent-change", dest="parent_change", type=int, default=None,
+                   help="Parent change number whose head was the old base.")
+    p.add_argument("--from-branch", default=None, help="Restack all open Changes targeting this branch.")
     p.add_argument("--new-base", default=None, help="New base branch (default: parent's base or the Repository default).")
-    p.add_argument("--old-base-sha", default=None, help="Commit the PR was stacked on (overrides --parent-pr).")
+    p.add_argument("--old-base-sha", default=None, help="Commit the Change was stacked on (overrides --parent-change).")
     p.add_argument("--verified-sha", default=None, help="HEAD the existing verdict was given on.")
     p.add_argument("--no-push", action="store_true", help="Do not push the rebased head.")
-    p.add_argument("--no-retarget", action="store_true", help="Do not retarget the PR base via gh pr edit.")
+    p.add_argument("--no-retarget", action="store_true", help="Do not retarget the Change base on its forge.")
     p.add_argument("--dry-run", action="store_true", help="Rebase and compare patch-ids only; no push/retarget.")
     return p
 
@@ -1454,18 +1466,18 @@ def _run_restack(args: Any) -> dict[str, Any]:
         "dry_run": bool(args.dry_run),
         "actor": "cli",
     }
-    if args.pr_number is not None:
-        return restack_pr(args.repo, args.pr_number, parent_pr=args.parent_pr, **common)
-    if args.parent_pr is None and not args.from_branch:
-        raise ValueError("pass a pr_number, --parent-pr, or --from-branch")
-    return restack_stack(args.repo, parent_pr=args.parent_pr, from_branch=args.from_branch, **common)
+    if args.change_id is not None:
+        return restack_pr(args.repo, args.change_id, parent_pr=args.parent_change, **common)
+    if args.parent_change is None and not args.from_branch:
+        raise ValueError("pass a change_id, --parent-change, or --from-branch")
+    return restack_stack(args.repo, parent_pr=args.parent_change, from_branch=args.from_branch, **common)
 
 
 def _print_restack(res: dict[str, Any]) -> None:
     if "results" not in res:
         _print_restack_one(res)
         return
-    print(f"Restack children of {res.get('from_branch')} -> {res.get('new_base') or '(default)'}: {len(res['results'])} PR(s)")
+    print(f"Restack children of {res.get('from_branch')} -> {res.get('new_base') or '(default)'}: {len(res['results'])} change(s)")
     if res.get("error"):
         print(f"  Error: {res['error']}")
     for item in res["results"]:
@@ -1484,22 +1496,22 @@ def _handle_restack(args: Any, as_json: bool, plugin_dir: Path) -> None:
     _exit_unless(res.get("ok"))
 
 
-def _parser_publish_pr(sub: Any) -> Any:
+def _parser_publish_change(sub: Any) -> Any:
     p = sub.add_parser(
-        "publish-pr",
-        help="Push a verified local branch by exact SHA and open its GitHub PR (fail-closed on drift).",
+        "publish-change",
+        help="Push a verified local branch by exact SHA and open its Change (GitHub PR / GitLab MR; fail-closed on drift).",
     )
     p.add_argument("repo", help="Registered Repository slug or 'owner/repo'.")
     p.add_argument("branch", help="Local feature branch to publish.")
     p.add_argument("--expected-head-sha", required=True, help="Full commit SHA local verification passed on.")
-    p.add_argument("--title", required=True, help="Single-line PR title.")
+    p.add_argument("--title", required=True, help="Single-line Change title.")
     body_group = p.add_mutually_exclusive_group()
-    body_group.add_argument("--body", default=None, help="PR body text.")
+    body_group.add_argument("--body", default=None, help="Change body text.")
     body_group.add_argument("--body-file", default=None,
-                            help="UTF-8 PR body file, relative to the registered repository checkout (a regular, "
+                            help="UTF-8 Change body file, relative to the registered repository checkout (a regular, "
                                  "non-hidden, non-symlink file inside it).")
-    p.add_argument("--base", dest="base_branch", default=None, help="PR base branch (default: the Repository default).")
-    p.add_argument("--draft", action="store_true", help="Open the PR as a draft.")
+    p.add_argument("--base", dest="base_branch", default=None, help="Change base branch (default: the Repository default).")
+    p.add_argument("--draft", action="store_true", help="Open the Change as a draft.")
     p.add_argument("--remote", default="origin", help="Git remote to push to (default: origin).")
     p.add_argument("--workstream", default=None, help="Workstream for the Decision Trail.")
     p.add_argument("--card-id", default=None, help="Kanban Card id for the Decision Trail.")
@@ -1509,7 +1521,7 @@ def _parser_publish_pr(sub: Any) -> Any:
 def _print_publish(res: dict[str, Any]) -> None:
     if res.get("published"):
         state = "draft " if res.get("draft") else ""
-        print(f"Published {state}PR {res['repo']}#{res['pr_number']}: {res['url']}")
+        print(f"Published {state}change {res['repo']}#{res['change_id']}: {res['url'] or '(no URL)'}")
         print(f"  {res['branch']} -> {res['base_branch']} at {res['head_sha']}")
         return
     label = "Refused" if res.get("refused") else "Error"
@@ -1517,8 +1529,8 @@ def _print_publish(res: dict[str, Any]) -> None:
     print(f"  pushed={bool(res.get('pushed'))} created={bool(res.get('created'))}", file=sys.stderr)
 
 
-def _handle_publish_pr(args: Any, as_json: bool, plugin_dir: Path) -> None:
-    _refuse_in_worker("publish-pr", as_json)
+def _handle_publish_change(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    _refuse_in_worker("publish-change", as_json)
     res = publish_pr(
         args.repo,
         args.branch,
@@ -1540,39 +1552,39 @@ def _handle_publish_pr(args: Any, as_json: bool, plugin_dir: Path) -> None:
     _exit_unless(res.get("published"))
 
 
-def _parser_merge_pr(sub: Any) -> Any:
+def _parser_land_change(sub: Any) -> Any:
     p = sub.add_parser(
-        "merge-pr",
-        help="Owner-only: merge a verified PR at its exact HEAD SHA through the Merge Gate (any merge_policy).",
+        "land-change",
+        help="Owner-only: land a verified Change at its exact HEAD SHA through the Merge Gate (any merge_policy).",
     )
     p.add_argument("repo", help="Registered Repository slug or 'owner/repo'.")
-    p.add_argument("pr_number", type=int, help="GitHub pull request number.")
+    p.add_argument("change_id", help="Change id: PR / MR number, or the branch on a local-forge Repository.")
     p.add_argument("--expected-head-sha", required=True, help="Full commit SHA the Code Check and Behavior Check passed on.")
     p.add_argument("--method", choices=list(MERGE_METHODS), default=None,
                    help="Merge method (default: the Repository's merge_method, then settings.default_merge_method).")
-    p.add_argument("--keep-branch", action="store_true", help="Keep the head branch after merging.")
+    p.add_argument("--keep-branch", action="store_true", help="Keep the head branch after landing.")
     p.add_argument("--allow-patch-continuity", action="store_true",
                    help="Accept a live head whose `git patch-id --stable` matches the verified patch.")
-    p.add_argument("--allow-stacked-merge", action="store_true", help="Merge a stacked PR into its parent branch.")
+    p.add_argument("--allow-stacked-merge", action="store_true", help="Land a stacked Change into its parent branch.")
     p.add_argument("--fetch", action="store_true", help="Fetch base/head into the registered checkout first.")
     p.add_argument("--workstream", default=None, help="Workstream for the Decision Trail.")
     p.add_argument("--card-id", default=None, help="Kanban Card id for the Decision Trail.")
     return p
 
 
-def _print_merge(res: dict[str, Any], repo: str, pr_number: int) -> None:
+def _print_land(res: dict[str, Any], repo: str, change_id: Any) -> None:
     if res.get("merged") or res.get("queued"):
-        state = "Merged" if res.get("merged") else "Queued"
-        print(f"{state} {repo}#{pr_number} at {res.get('head_sha')} ({res.get('method')})")
+        state = "Landed" if res.get("merged") else "Queued"
+        print(f"{state} {repo}#{change_id} at {res.get('head_sha')} ({res.get('method')})")
         return
     print(f"Refused: {res.get('error')}", file=sys.stderr)
 
 
-def _handle_merge_pr(args: Any, as_json: bool, plugin_dir: Path) -> None:
-    _refuse_in_worker("merge-pr", as_json)
+def _handle_land_change(args: Any, as_json: bool, plugin_dir: Path) -> None:
+    _refuse_in_worker("land-change", as_json)
     try:
-        res = merge_pr(
-            args.repo, args.pr_number, expected_head_sha=validate_full_sha(args.expected_head_sha),
+        res = land_change(
+            args.repo, args.change_id, expected_head_sha=validate_full_sha(args.expected_head_sha),
             method=args.method, delete_branch=not args.keep_branch,
             allow_patch_continuity=bool(args.allow_patch_continuity),
             allow_stacked_merge=bool(args.allow_stacked_merge), fetch=bool(args.fetch),
@@ -1583,33 +1595,34 @@ def _handle_merge_pr(args: Any, as_json: bool, plugin_dir: Path) -> None:
     if as_json:
         _emit_json(res)
     else:
-        _print_merge(res, args.repo, args.pr_number)
+        _print_land(res, args.repo, args.change_id)
     _exit_unless(res.get("merged") or res.get("queued"))
 
 
-def _parser_close_pr(sub: Any) -> Any:
+def _parser_close_change(sub: Any) -> Any:
     p = sub.add_parser(
-        "close-pr",
-        help="Close (abandon) or supersede a Factonio PR and archive its Kanban Cards (fail-closed).",
+        "close-change",
+        help="Close (abandon) or supersede a Factonio Change (PR / MR) and archive its Kanban Cards (fail-closed).",
     )
     p.add_argument("repo", help="Registered Repository slug or 'owner/repo'.")
-    p.add_argument("pr_number", type=int, help="PR number to close.")
-    p.add_argument("--reason", choices=CLOSE_PR_REASONS, default="abandoned", help="Why the PR closes (default: abandoned).")
+    p.add_argument("change_id", type=int, help="Change number to close.")
+    p.add_argument("--reason", choices=CLOSE_CHANGE_REASONS, default="abandoned",
+                   help="Why the Change closes (default: abandoned).")
     p.add_argument("--superseded-by", dest="superseded_by", type=int, default=None,
-                   help="Replacement PR number (only with --reason superseded).")
-    p.add_argument("--delete-branch", action="store_true", help="Delete the PR head branch when closing it.")
+                   help="Replacement change number (only with --reason superseded).")
+    p.add_argument("--delete-branch", action="store_true", help="Delete the Change's head branch when closing it.")
     p.add_argument("--archive-workstream", action="store_true",
-                   help="Archive every Card of the PR's Workstream, not only the Cards targeting this PR.")
+                   help="Archive every Card of the Change's Workstream, not only the Cards targeting this Change.")
     p.add_argument("--workstream", default=None, help="Workstream (default: inferred from kanban.db).")
     p.add_argument("--card-id", default=None, help="Kanban Card id for the Decision Trail.")
     p.add_argument("--why", default=None, help="Rationale recorded in the Decision Trail.")
     return p
 
 
-def _print_close_pr(res: dict[str, Any]) -> None:
+def _print_close_change(res: dict[str, Any]) -> None:
     if res.get("ok"):
         how = "already closed" if res.get("pr_already_closed") else "closed"
-        print(f"PR {res['repo']}#{res['pr_number']} {how} ({res['reason']}); archived {res['archived_count']} Card(s)")
+        print(f"Change {res['repo']}#{res['pr_number']} {how} ({res['reason']}); archived {res['archived_count']} Card(s)")
         return
     label = "Refused" if res.get("refused") else "Error"
     print(f"{label}: {res.get('error')}", file=sys.stderr)
@@ -1617,10 +1630,10 @@ def _print_close_pr(res: dict[str, Any]) -> None:
         print(f"  running: {', '.join(res['running_card_ids'])}", file=sys.stderr)
 
 
-def _handle_close_pr(args: Any, as_json: bool, plugin_dir: Path) -> None:
+def _handle_close_change(args: Any, as_json: bool, plugin_dir: Path) -> None:
     res = close_pr(
         args.repo,
-        args.pr_number,
+        args.change_id,
         reason=args.reason,
         superseded_by_pr=args.superseded_by,
         delete_branch=bool(args.delete_branch),
@@ -1633,7 +1646,7 @@ def _handle_close_pr(args: Any, as_json: bool, plugin_dir: Path) -> None:
     if as_json:
         _emit_json(res)
     else:
-        _print_close_pr(res)
+        _print_close_change(res)
     _exit_unless(res.get("ok"))
 
 
@@ -2077,11 +2090,11 @@ COMMAND_SPECS: tuple[CommandSpec, ...] = (
     CommandSpec("start", _parser_start, _handle_start),
     CommandSpec("status", _parser_status, _handle_status),
     CommandSpec("verify", _parser_verify, _handle_verify),
-    CommandSpec("pr-gate", _parser_pr_gate, _handle_pr_gate),
-    CommandSpec("restack", _parser_restack, _handle_restack),
-    CommandSpec("publish-pr", _parser_publish_pr, _handle_publish_pr),
-    CommandSpec("merge-pr", _parser_merge_pr, _handle_merge_pr),
-    CommandSpec("close-pr", _parser_close_pr, _handle_close_pr),
+    CommandSpec("change-gate", _parser_change_gate, _handle_change_gate),
+    CommandSpec("restack-change", _parser_restack, _handle_restack),
+    CommandSpec("publish-change", _parser_publish_change, _handle_publish_change),
+    CommandSpec("land-change", _parser_land_change, _handle_land_change),
+    CommandSpec("close-change", _parser_close_change, _handle_close_change),
     CommandSpec("archive", _parser_archive, _handle_archive),
     CommandSpec("worktrees", _parser_worktrees, _handle_worktrees),
     CommandSpec("trail", _parser_trail, _handle_trail, json_help="Output the {decisions, summary, filters} JSON contract."),
@@ -2098,8 +2111,8 @@ _COMMANDS_BY_NAME: dict[str, CommandSpec] = {
 }
 
 _USAGE = (
-    "Usage: hermes factonio {init|add|update|remove|list|models|start|status|verify|panel|pr-gate|publish-pr|merge-pr|close-pr|archive"
-    "|restack|worktrees"
+    "Usage: hermes factonio {init|add|update|remove|list|models|start|status|verify|panel|change-gate|publish-change"
+    "|land-change|close-change|archive|restack-change|worktrees"
     "|harness|eval|issues|trail|metrics|arena|doctor} [--json]"
 )
 
@@ -2129,7 +2142,7 @@ def register_cli(ctx: Any, plugin_dir: Path) -> None:
         "factonio",
         help=(
             "Manage the Factonio pure-Hermes software factory "
-            "(init, add, update, models, start, status, verify, panel, publish-pr, merge-pr, close-pr, archive, restack, worktrees, "
+            "(init, add, update, models, start, status, verify, panel, change-gate, publish-change, land-change, close-change, archive, restack-change, worktrees, "
             "harness, "
             "eval, issues, "
             "trail, metrics, arena, doctor)."

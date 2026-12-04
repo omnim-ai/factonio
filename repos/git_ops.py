@@ -5,6 +5,7 @@ Also owns the default `git` / `gh` seam implementations the package facade binds
 
 from __future__ import annotations
 
+import fnmatch
 import os
 import subprocess
 import sys
@@ -14,10 +15,11 @@ from typing import Any, Iterable, Mapping, Optional
 from ..git_cli import git_err, run_gh, run_git
 from ..validators import (
     DEFAULT_GITHUB_HOST,
+    DEFAULT_GITLAB_HOST,
     FULL_SHA_RE,
     is_local_only_entry,
     validate_default_branch,
-    validate_github_host,
+    validate_forge_host,
 )
 
 # Patch seams (`factonio.repos._run_gh`, ...) resolve through the package facade at call time.
@@ -41,15 +43,17 @@ is_local_only_repo = is_local_only_entry
 
 
 def repo_host(entry: Optional[Mapping[str, Any]]) -> Optional[str]:
-    """The registry entry's validated GitHub Enterprise host, or ``None`` for ``github.com`` / no host.
+    """The registry entry's validated self-hosted forge host (optionally ``host:port``: GitHub Enterprise or a
+    self-managed GitLab), or ``None`` on its forge's default host (``github.com`` / ``gitlab.com``) or no host.
 
-    A present but malformed ``host`` raises ``ValueError`` (fail closed) instead of falling back to github.com.
+    A present but malformed ``host`` raises ``ValueError`` (fail closed) instead of falling back to a default host.
     """
     raw = entry.get("host") if isinstance(entry, Mapping) else None
     if raw is None:
         return None
-    host = validate_github_host(raw, "repos.host")
-    return None if host == DEFAULT_GITHUB_HOST else host
+    host = validate_forge_host(raw, "repos.host")
+    default = DEFAULT_GITLAB_HOST if isinstance(entry, Mapping) and entry.get("forge") == "gitlab" else DEFAULT_GITHUB_HOST
+    return None if host == default else host
 
 
 def local_only_error(entry: Mapping[str, Any], op: str) -> str:
@@ -247,7 +251,8 @@ def verify_patch_continuity(
     }
 
 
-_WORKFLOW_DIR_B = b".github/workflows/"
+# CI definition paths when the caller names no forge (`ports.ForgeAdapter.workflow_globs` otherwise).
+DEFAULT_WORKFLOW_GLOBS: tuple[str, ...] = (".github/workflows/*", ".gitlab-ci.yml")
 _LOCKFILE_NAMES_B = frozenset(n.encode("ascii") for n in {
     "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb",
     "poetry.lock", "pipfile.lock", "uv.lock", "pdm.lock", "cargo.lock", "gemfile.lock", "composer.lock",
@@ -429,12 +434,13 @@ def assess_trunk_drift(
     default_branch: str = "main",
     remote: str = "origin",
     fetch: bool = False,
+    workflow_globs: Optional[Iterable[str]] = None,
 ) -> dict[str, Any]:
     """Compare files changed on `<remote>/<base>` vs. the PR since their merge-base.
 
     ``base_branch`` (a stacked PR's true ``baseRefName``) takes precedence over ``default_branch``.
-    ``policy`` tiers the drift: ``clean`` (trunk not ahead), ``workflow_rebase_required`` (trunk touched
-    ``.github/workflows/``), ``generated_rebase_required`` (every overlapping file is ``linguist-generated``
+    ``policy`` tiers the drift: ``clean`` (trunk not ahead), ``workflow_rebase_required`` (trunk touched a
+    CI definition matching ``workflow_globs``, the forge's; default `DEFAULT_WORKFLOW_GLOBS`), ``generated_rebase_required`` (every overlapping file is ``linguist-generated``
     per the trunk ref's ``.gitattributes``), ``overlap_rebase_required`` (trunk and PR touched the same file),
     ``lockfile_only`` (trunk only touched lockfiles), ``disjoint`` (anything else), or ``unavailable`` on
     error; ``rebase_required`` is True only for the ``*_rebase_required`` policies. A failed attribute lookup
@@ -455,7 +461,8 @@ def assess_trunk_drift(
             "generated_only_overlap": False, "generated_attr_checked": False,
         }
     overlap_raw = trunk_raw & pr_raw
-    workflow_raw = {p for p in trunk_raw if p.startswith(_WORKFLOW_DIR_B)}
+    globs = tuple(DEFAULT_WORKFLOW_GLOBS if workflow_globs is None else workflow_globs)
+    workflow_raw = {p for p in trunk_raw if any(fnmatch.fnmatchcase(p.decode("utf-8", "replace"), g) for g in globs)}
     overlapping = display_paths(overlap_raw)
     gen_raw, gen_checked = classify_generated_paths(cwd, trunk_ref, overlap_raw)
     generated_only = bool(overlap_raw) and gen_checked and len(gen_raw) == len(overlap_raw)

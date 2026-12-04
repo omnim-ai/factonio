@@ -343,7 +343,7 @@ class TestLocalRegistration(unittest.TestCase):
                 code, out, err = run("add", "--local", "--path", str(repo))
                 self.assertEqual(code, 0, err)
                 self.assertIn("Registered local/app", out)
-                self.assertIn("Forge: local-only (no remote)", out)
+                self.assertIn("Forge: local (local-only, no remote)", out)
                 code, _, _ = run("add", "local/app", "--path", str(repo), "--publish-policy", "auto")
                 self.assertNotEqual(code, 0)
                 code, _, _ = run("add", "--local", "--path", str(repo), "--host", GHE)
@@ -512,6 +512,97 @@ class TestLocalOnlyRemoteOpsFailClosed(unittest.TestCase):
             self.assertIn("local-only", res["repos"][0]["pr_error"])
 
 
+class TestForgeRouting(unittest.TestCase):
+    """Explicit ``forge`` registration, forge-neutral cards and doctor, and exact-HEAD local landing."""
+
+    def test_registration_persists_forge_and_fails_closed_on_ambiguity(self):
+        from factonio.repos import add_repo
+
+        with isolated_hermes_home() as home:
+            offline = dict(clone=False, inspect_remote=False)
+            gh = add_repo("acme/app", local_path=str(_local_git(home, "gh")), **offline)["repo"]
+            local = add_repo("local/app", local_path=str(_local_git(home, "loc")))["repo"]
+            nested = add_repo("https://gitlab.internal:8443/grp/sub/app.git", forge="gitlab",
+                              local_path=str(_local_git(home, "gl")), **offline)["repo"]
+            saas = add_repo("https://gitlab.com/grp/svc", local_path=str(_local_git(home, "gls")), **offline)["repo"]
+            self.assertEqual((gh["forge"], local["forge"], saas["forge"], saas.get("host")),
+                             ("github", "local", "gitlab", None))
+            self.assertEqual({k: nested.get(k) for k in ("repo", "slug", "host", "forge", "url")}, {
+                "repo": "grp/sub/app", "slug": "grp-sub-app", "host": "gitlab.internal:8443", "forge": "gitlab",
+                "url": "https://gitlab.internal:8443/grp/sub/app"})
+            self.assertEqual(_store(home)["grp-sub-app"]["forge"], "gitlab")
+            before = _store(home)
+            for spec, kw, pattern in (
+                ("https://git.example.com/a/b", {}, "cannot infer the forge"),
+                ("a/b", {"host": "git.example.com"}, "explicit forge"),
+                ("a/b", {"forge": "bitbucket"}, "forge must be one of"),
+                ("local/x", {"forge": "gitlab"}, "local forge"),
+                ("grp/sub/app", {"forge": "github"}, "Invalid GitHub repository"),
+            ):
+                with self.subTest(spec=spec, kw=kw), self.assertRaisesRegex(ValueError, pattern):
+                    add_repo(spec, local_path=str(home / "work" / "gh"), **offline, **kw)
+            self.assertEqual(_store(home), before)
+
+    def test_completion_contract_and_doctor_plan_are_forge_aware(self):
+        from factonio.orchestrator.common import completion_contract_for_repo
+        from factonio.profile_setup import doctor_forge_plan
+
+        auto = {"repo": "acme/app", "publish_policy": "auto", "ci_contract": "github", "has_required_checks": True}
+        self.assertEqual(completion_contract_for_repo(auto), "acme/app")
+        for extra in ({"forge": "gitlab"}, {"host": GHE}, {"forge": "local"}, {"host": 7}):
+            with self.subTest(extra=extra):
+                self.assertEqual(completion_contract_for_repo({**auto, **extra}), "local-only")
+        self.assertEqual(doctor_forge_plan(set()), ("github",))
+        self.assertEqual(doctor_forge_plan({"local"}), ())
+        self.assertEqual(doctor_forge_plan({"gitlab", "local"}), ("gitlab",))
+        self.assertEqual(doctor_forge_plan({"local", "gitlab", "github"}), ("github", "gitlab"))
+
+    def test_code_check_diff_uses_the_forge_cli(self):
+        from factonio.orchestrator.verify_cards import diff_forge_kwargs
+
+        gl = {"repo": "grp/sub/app", "slug": "grp-sub-app", "forge": "gitlab", "host": "gitlab.internal:8443"}
+        self.assertIn("glab mr diff 5 --repo grp/sub/app", diff_forge_kwargs(gl, 5)["diff_command"])
+        self.assertIn("GITLAB_HOST=gitlab.internal:8443", diff_forge_kwargs(gl, 5)["diff_command"])
+        self.assertEqual(diff_forge_kwargs({"repo": "local/app", "slug": "local-app", "local_only": True}, 5),
+                         {"local_only": True, "diff_command": None})
+
+    def test_local_forge_lands_the_exact_verified_head_and_keeps_provenance(self):
+        from factonio.repos import add_repo, land_change
+        from tests._repo_fixtures import _trail_rows
+
+        with isolated_hermes_home() as home:
+            repo = _local_git(home, branch="main")
+            with _git_env():
+                _git(repo, "checkout", "-q", "-b", "feat/x")
+                sha = _commit(repo, {"x.txt": "x\n"}, "feat")
+                _git(repo, "checkout", "-q", "main")
+            add_repo("local/app", local_path=str(repo))
+            gh = _NoGh()
+            with mock.patch("factonio.repos._run_gh", gh):
+                drift = land_change("local-app", "feat/x", expected_head_sha="b" * 40)
+                unverified = land_change("local-app", "feat/x", expected_head_sha=sha)
+                seed_local_verification("local/app", "feat/x", sha, "main")
+                with _git_env():
+                    landed = land_change("local-app", "feat/x", expected_head_sha=sha, delete_branch=False,
+                                         workstream="t-pub")
+            self.assertEqual((drift["merged"], drift["refused"]), (False, True))
+            self.assertIn("HEAD mismatch", drift["error"])
+            self.assertIn("Not locally verified", unverified["error"])
+            self.assertTrue(landed["merged"], landed)
+            main = _git(repo, "rev-parse", "refs/heads/main").strip()
+            self.assertEqual(landed["landed_sha"], main)
+            self.assertEqual(_git(repo, "show", "main:x.txt").strip(), "x")
+            self.assertEqual(_git(repo, "rev-parse", "refs/heads/feat/x").strip(), sha)  # kept branch
+            self.assertEqual(gh.calls, [])
+            rows = _trail_rows("land_change")
+            self.assertEqual([r["result"] for r in rows], ["merged", "refused", "refused"])
+            ev = rows[0]["evidence"]
+            self.assertEqual({k: ev[k] for k in ("change_id", "head_sha", "landed_sha", "method", "delete_branch",
+                                                 "merged", "url")},
+                             {"change_id": "feat/x", "head_sha": sha, "landed_sha": main, "method": "squash",
+                              "delete_branch": False, "merged": True, "url": None})
+
+
 class TestOfflineLocalFlow(unittest.TestCase):
     def test_build_mechanical_verify_and_verify_run_without_gh_or_network(self):
         from factonio import git_cli
@@ -576,7 +667,7 @@ class TestGhesRegistration(unittest.TestCase):
             repo = _local_git(home, "app", origin=f"git@{GHE}:acme/app.git")
             gh = _RecordingGh({"repo view": {"defaultBranchRef": {"name": "trunk"}, "url": f"https://{GHE}/acme/app"}})
             with mock.patch("factonio.repos._run_gh", gh):
-                entry = add_repo(f"https://{GHE}/acme/app.git", local_path=str(repo))["repo"]
+                entry = add_repo(f"https://{GHE}/acme/app.git", local_path=str(repo), forge="github")["repo"]
             self.assertEqual((entry["repo"], entry["host"], entry["url"]), ("acme/app", GHE, f"https://{GHE}/acme/app"))
             self.assertEqual(entry["default_branch"], "trunk")
             self.assertEqual(_store(home)["acme-app"]["host"], GHE)
@@ -594,7 +685,7 @@ class TestGhesRegistration(unittest.TestCase):
         from factonio.repos import add_repo
 
         with isolated_hermes_home() as home:
-            entry = add_repo("acme/app", host=GHE, local_path=str(_local_git(home, "app", origin=f"https://{GHE}/acme/app")),
+            entry = add_repo("acme/app", host=GHE, forge="github", local_path=str(_local_git(home, "app", origin=f"https://{GHE}/acme/app")),
                              clone=False, inspect_remote=False)["repo"]
             self.assertEqual((entry["host"], entry["url"]), (GHE, f"https://{GHE}/acme/app"))
             gh = _RecordingGh()
@@ -605,7 +696,7 @@ class TestGhesRegistration(unittest.TestCase):
                 return _proc()
 
             with mock.patch("factonio.repos._run_gh", clone):
-                res = add_repo(f"ssh://git@{GHE}/acme/svc", local_path=str(home / "clones" / "svc"),
+                res = add_repo(f"ssh://git@{GHE}/acme/svc", forge="github", local_path=str(home / "clones" / "svc"),
                                inspect_remote=False)
             self.assertTrue(res["cloned"])
             self.assertEqual(gh.calls[0], (["repo", "clone", f"{GHE}/acme/svc", str(home / "clones" / "svc")],
@@ -639,8 +730,8 @@ class TestGhesRegistration(unittest.TestCase):
             cases = (
                 dict(repo_spec=f"https://{GHE}/acme/app", host="other.example.com", local_path=str(ghe_origin)),
                 dict(repo_spec="acme/app", host="bad host", local_path=str(ghe_origin)),
-                dict(repo_spec="acme/app", host=GHE, local_path=str(gh_origin)),
-                dict(repo_spec="acme/app", host=GHE, local_path=str(gitlab)),
+                dict(repo_spec="acme/app", host=GHE, forge="github", local_path=str(gh_origin)),
+                dict(repo_spec="acme/app", host=GHE, forge="github", local_path=str(gitlab)),
                 dict(repo_spec="acme/app", local_path=str(lookalike)),
             )
             with mock.patch("factonio.repos._run_gh", _NoGh()):
@@ -650,7 +741,7 @@ class TestGhesRegistration(unittest.TestCase):
                 self.assertEqual(_store(home), {})
                 add_repo("acme/app", local_path=str(gh_origin), clone=False, inspect_remote=False)
                 with self.assertRaisesRegex(ValueError, "on github.com; refusing to register it on " + GHE):
-                    add_repo("acme/app", host=GHE, local_path=str(ghe_origin), clone=False, inspect_remote=False)
+                    add_repo("acme/app", host=GHE, forge="github", local_path=str(ghe_origin), clone=False, inspect_remote=False)
             self.assertNotIn("host", _store(home)["acme-app"])
 
     def test_default_host_refuses_foreign_network_origins(self):
@@ -732,7 +823,7 @@ class TestGhesRegistration(unittest.TestCase):
             run = _cli()
             gh = _RecordingGh()
             with mock.patch("factonio.repos._run_gh", gh):
-                code, out, err = run("add", "acme/app", "--host", GHE, "--path", str(repo), "--no-clone", "--json")
+                code, out, err = run("add", "acme/app", "--forge", "github", "--host", GHE, "--path", str(repo), "--no-clone", "--json")
                 self.assertEqual(code, 0, err)
                 self.assertEqual(json.loads(out)["repo"]["host"], GHE)
                 self.assertEqual({kw.get("host") for _, kw in gh.calls}, {GHE})
@@ -744,7 +835,7 @@ def _ghes_entry(home: Path, *, repo_dir: Path | None = None) -> Path:
     from factonio.repos import add_repo
 
     path = repo_dir or _local_git(home, "app", origin=f"https://{GHE}/acme/app.git")
-    add_repo("acme/app", host=GHE, local_path=str(path), clone=False, inspect_remote=False, default_branch="trunk")
+    add_repo("acme/app", host=GHE, forge="github", local_path=str(path), clone=False, inspect_remote=False, default_branch="trunk")
     return path
 
 

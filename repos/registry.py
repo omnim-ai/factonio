@@ -27,10 +27,14 @@ from ..config import (
     strict_merge_method,
     strict_overlap_rebase_policy,
 )
+from ..ports import RepoIdentity
+from ..registries import FORGE_REGISTRY, infer_forge_from_url_host, resolve_repo_forge_id
 from ..validators import (
     LOCAL_REPO_OWNER,
     derive_local_repo_name,
     DEFAULT_GITHUB_HOST,
+    DEFAULT_GITLAB_HOST,
+    parse_forge_repo_spec,
     has_local_owner,
     is_local_repo_name,
     is_network_remote_url,
@@ -39,6 +43,7 @@ from ..validators import (
     validate_default_branch,
     validate_retry_limit,
 )
+from ..vocabulary import FORGE_IDS
 from .git_ops import gh_api_args, gh_call_kwargs, gh_repo_arg, is_local_only_repo
 
 # Patch seams (`factonio.repos._run_gh`, ...) resolve through the package facade at call time.
@@ -488,12 +493,23 @@ def _stored_host(entry: Any) -> Optional[str]:
     return None if not host or host == "github.com" else host
 
 
-def _forge_name(host: Optional[str], local_only: bool) -> str:
-    return "local-only" if local_only else host or DEFAULT_GITHUB_HOST
+def _forge_name(host: Optional[str], local_only: bool, forge: Optional[str] = None) -> str:
+    if local_only:
+        return "local-only"
+    default = DEFAULT_GITLAB_HOST if forge == "gitlab" else DEFAULT_GITHUB_HOST
+    return f"{forge} ({host or default})" if forge and forge != "github" else host or default
+
+
+def _stored_forge(entry: Any) -> Optional[str]:
+    try:
+        return resolve_repo_forge_id(entry)
+    except ValueError:
+        return None
 
 
 def _assert_registry_identity(
     repos: dict[str, Any], slug: str, full_repo: str, host: Optional[str] = None, local_only: bool = False,
+    forge: Optional[str] = None,
 ) -> None:
     """Fail closed unless ``slug`` is free or held by ``full_repo`` on the same forge, and no other key holds it.
 
@@ -510,12 +526,13 @@ def _assert_registry_identity(
             raise ValueError(
                 f"Registry slug {slug!r} is already registered to {shown!r}; refusing to register {full_repo}"
             )
-        stored_local = is_local_only_repo(entry)
-        if stored_local != local_only or _stored_host(entry) != host:
+        stored_local, stored_forge = is_local_only_repo(entry), _stored_forge(entry)
+        forge = forge or ("local" if local_only else "github")
+        if stored_local != local_only or _stored_host(entry) != host or stored_forge != forge:
             raise ValueError(
                 f"Registry slug {slug!r} is already registered to {full_repo} on "
-                f"{_forge_name(_stored_host(entry), stored_local)}; refusing to register it on "
-                f"{_forge_name(host, local_only)}"
+                f"{_forge_name(_stored_host(entry), stored_local, stored_forge)}; refusing to register it on "
+                f"{_forge_name(host, local_only, forge)}"
             )
     for other_slug, entry in repos.items():
         if other_slug != slug and isinstance(entry, dict) and _same_repo(entry.get("repo"), full_repo):
@@ -700,30 +717,64 @@ def _resolve_local_identity(spec: str, local_path: Optional[str], host: Optional
     return normalize_repo(f"{LOCAL_REPO_OWNER}/{name.split('/', 1)[1]}")
 
 
+def _validated_forge(forge: Any) -> Optional[str]:
+    if forge is None or (isinstance(forge, str) and forge in FORGE_IDS):
+        return forge
+    raise ValueError(f"forge must be one of {', '.join(FORGE_IDS)}; got {forge!r}")
+
+
+def infer_add_forge(spec: str, host: Optional[str]) -> str:
+    """The forge of a remote registration without an explicit ``forge``: ``github`` for a bare path, the known
+    forge of a ``github.com`` / ``gitlab.com`` host or URL; any other ``host`` or URL host fails closed (ambiguous)."""
+    if host is not None and infer_forge_from_url_host(host) is None:
+        raise ValueError(f"host {host!r} needs an explicit forge (github or gitlab); refusing to guess")
+    url_host = parse_forge_repo_spec(spec, default_host=None, host=host)[2]
+    if url_host is None:
+        return "github"
+    inferred = infer_forge_from_url_host(url_host)
+    if inferred is None:
+        raise ValueError(
+            f"cannot infer the forge of self-hosted {url_host!r}; pass forge='github' (GitHub Enterprise) or "
+            "forge='gitlab' explicitly"
+        )
+    return inferred
+
+
 def resolve_add_identity(
     repo_spec: Any, *, host: Optional[str] = None, local_only: Any = False, local_path: Optional[str] = None,
-) -> tuple[str, str, Optional[str], bool]:
-    """``(full_repo, slug, host, local_only)`` for `add_repo` (pure apart from resolving ``local_path``'s name).
+    forge: Any = None,
+) -> tuple[str, str, Optional[str], bool, str]:
+    """``(full_repo, slug, host, local_only, forge)`` for `add_repo` (pure apart from resolving ``local_path``).
 
-    Local-only when ``local_only=True``, ``repo_spec`` is ``local/<name>``, or ``repo_spec`` is omitted with a
-    ``local_path``; otherwise `parse_repo_spec` (``host`` is ``None`` for github.com).
+    Local-only (forge ``local``) when ``forge="local"``, ``local_only=True``, ``repo_spec`` is ``local/<name>``, or
+    ``repo_spec`` is omitted with a ``local_path``. Otherwise the forge is explicit or inferred (`infer_add_forge`);
+    ``github`` parses ``owner/repo`` (`parse_repo_spec`), ``gitlab`` a ``group/.../repo`` path with an optional
+    ``host[:port]``. ``host`` is ``None`` on the forge's default host.
     """
     if repo_spec is not None and not isinstance(repo_spec, str):
         raise ValueError(f"repo must be a string; got {type(repo_spec).__name__}")
     if not isinstance(local_only, bool):
         raise ValueError(f"local_only must be a boolean; got {local_only!r}")
+    forge = _validated_forge(forge)
     spec = repo_spec or ""
-    if not (local_only or spec) and local_path:
+    if not (local_only or spec or forge) and local_path:
         _refuse_malformed_network_origin(_canonical_path(local_path))
-    if local_only or is_local_repo_name(spec) or (not spec and local_path):
+    is_local = local_only or forge == "local" or is_local_repo_name(spec) or (not spec and local_path)
+    if is_local:
+        if forge not in (None, "local"):
+            raise ValueError(f"a local-only repository is on the local forge, not {forge!r}")
         full_repo, slug = _resolve_local_identity(spec, local_path, host)
-        return full_repo, slug, None, True
-    full_repo, slug, resolved_host = parse_repo_spec(spec, host=host)
+        return full_repo, slug, None, True, "local"
+    forge = forge or infer_add_forge(spec, host)
+    if forge == "github":
+        full_repo, slug, resolved_host = parse_repo_spec(spec, host=host)
+    else:
+        full_repo, slug, resolved_host = parse_forge_repo_spec(spec, default_host=DEFAULT_GITLAB_HOST, host=host)
     if has_local_owner(full_repo):
         raise ValueError(
             f"the '{LOCAL_REPO_OWNER}/' owner is reserved for local-only repositories; refusing remote {spec!r}"
         )
-    return full_repo, slug, resolved_host, False
+    return full_repo, slug, resolved_host, False, forge
 
 
 def _is_git_checkout(path: Path) -> bool:
@@ -752,14 +803,57 @@ def _local_remote_info(full_repo: str, checkout: Path) -> dict[str, Any]:
     return {"repo": full_repo, "url": None, "default_branch": branch, "required_checks": [], "has_required_checks": False}
 
 
+def _forge_remote_info(ident: RepoIdentity, checkout: Path, inspect_remote: bool) -> dict[str, Any]:
+    """Registration facts from a non-GitHub Forge Adapter (`ForgeAdapter.inspect_repo`), or offline ones."""
+    adapter = FORGE_REGISTRY.get(ident.forge)
+    if not inspect_remote:
+        return {"repo": ident.path, "url": adapter.repo_url(ident), "default_branch": "main", "required_checks": [],
+                "has_required_checks": False}
+    meta = adapter.inspect_repo(ident, checkout=checkout if checkout.exists() else None)
+    return {"repo": ident.path, "url": meta.url or adapter.repo_url(ident), "default_branch": meta.default_branch,
+            "required_checks": [], "has_required_checks": bool(meta.has_required_checks)}
+
+
+def _prepare_forge_checkout(
+    ident: RepoIdentity, local_path: Optional[str], settings: dict[str, Any], repos: dict[str, Any], *,
+    clone: bool, inspect_remote: bool,
+) -> tuple[Path, bool, dict[str, Any]]:
+    """`_prepare_checkout` for a GitLab repository: its adapter parses ``origin`` and clones (never ``gh``)."""
+    saved = _saved_checkout(repos.get(ident.slug), _other_registered_paths(repos, ident.slug))
+    if local_path:
+        checkout = _canonical_path(local_path)
+    elif saved is not None:
+        checkout = saved
+    else:
+        checkout = _canonical_path(str(settings.get("repos_root") or "~/dev")).joinpath(*ident.path.split("/"))
+    _assert_checkout_unclaimed(checkout, repos, ident.slug)
+    adapter = FORGE_REGISTRY.get(ident.forge)
+    cloned = False
+    if (checkout / ".git").exists():
+        url = _git_origin_url(checkout)
+        origin = adapter.parse_origin_url(url) if url else None
+        if url is not None and is_network_remote_url(url) and (
+            origin is None or origin.path.lower() != ident.path.lower() or origin.host != ident.host
+        ):
+            raise ValueError(f"Checkout path {checkout} has an origin remote that is not {ident.path} on {ident.forge}")
+    elif clone:
+        checkout.parent.mkdir(parents=True, exist_ok=True)
+        adapter.clone_repo(ident, checkout)
+        cloned = True
+    return checkout, cloned, _forge_remote_info(ident, checkout, inspect_remote)
+
+
 def _prepare_checkout(
     full_repo: str, slug: str, local_path: Optional[str], settings: dict[str, Any], repos: dict[str, Any], *,
-    host: Optional[str], local_only: bool, clone: bool, inspect_remote: bool,
+    host: Optional[str], local_only: bool, clone: bool, inspect_remote: bool, forge: str = "github",
 ) -> tuple[Path, bool, dict[str, Any]]:
     """``(checkout, cloned, remote_info)``; a local-only repository never touches ``gh`` or the network."""
     if local_only:
         checkout = _local_checkout(local_path, repos, slug)
         return checkout, False, _local_remote_info(full_repo, checkout)
+    if forge != "github":
+        ident = RepoIdentity(forge=forge, host=host, path=full_repo, slug=slug)
+        return _prepare_forge_checkout(ident, local_path, settings, repos, clone=clone, inspect_remote=inspect_remote)
     checkout = _resolve_checkout(full_repo, local_path, settings, repos, slug, host)
     cloned = _ensure_local_clone(full_repo, checkout, clone, host)
     if inspect_remote:
@@ -796,8 +890,10 @@ def add_repo(
     merge_method: Any = _UNSET,
     host: Optional[str] = None,
     local_only: bool = False,
+    forge: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Register a GitHub, GitHub Enterprise or local-only Git repository with Factonio and anchor a Hermes Project.
+    """Register a GitHub, GitHub Enterprise, GitLab or local-only Git repository with Factonio and anchor a Hermes
+    Project.
 
     Re-running on an already-registered repository preserves existing per-repo overrides
     (merge policy, merge method, publish policy, Retry limit, default branch, design settings, CI contract, models)
@@ -805,18 +901,20 @@ def add_repo(
     ``max_fix_rounds`` still reads), while ``None`` or an invalid value fails closed before any side effect; the
     written entry carries only ``max_retries``.
 
-    ``host`` (or a URL on a non-github.com host) registers a GitHub Enterprise repository: ``host`` is persisted
-    only when it is not ``github.com`` and every ``gh`` call targets it. A local-only repository (``local_only``,
-    ``local/<name>``, or no ``repo_spec`` with ``local_path``) needs an existing Git checkout, never calls ``gh``,
-    and persists ``local_only: true`` with ``publish_policy: ask`` (``auto`` fails closed).
+    Every new entry persists an explicit ``forge`` (`resolve_add_identity`): ``host`` or a self-hosted URL needs
+    an explicit ``forge`` (a GitHub Enterprise or GitLab host, optionally ``host:port``), persisted only when it is
+    not the forge's default host. A ``gitlab`` repository accepts ``group/subgroup/.../repo`` paths and is
+    inspected and cloned through its Forge Adapter (``glab``). A local-only repository (``forge="local"``,
+    ``local_only``, ``local/<name>``, or no ``repo_spec`` with ``local_path``) needs an existing Git checkout, never
+    calls a forge CLI, and persists ``local_only: true`` with ``publish_policy: ask`` (``auto`` fails closed).
     """
-    full_repo, slug, host, local_only = resolve_add_identity(
-        repo_spec, host=host, local_only=local_only, local_path=local_path
+    full_repo, slug, host, local_only, forge = resolve_add_identity(
+        repo_spec, host=host, local_only=local_only, local_path=local_path, forge=forge
     )
     settings = load_settings(use_root=True)
 
     current_repos = list_repos()
-    _assert_registry_identity(current_repos, slug, full_repo, host, local_only)
+    _assert_registry_identity(current_repos, slug, full_repo, host, local_only, forge)
     existing: dict[str, Any] = current_repos.get(slug) or {}
 
     # Validate every explicit argument before any side effects (clone, project, disk writes).
@@ -839,7 +937,7 @@ def add_repo(
 
     checkout, cloned, remote_info = _prepare_checkout(
         full_repo, slug, local_path, settings, current_repos,
-        host=host, local_only=local_only, clone=clone, inspect_remote=inspect_remote,
+        host=host, local_only=local_only, clone=clone, inspect_remote=inspect_remote, forge=forge,
     )
     project_slug = _ensure_hermes_project(slug, full_repo, checkout) if checkout.exists() else None
 
@@ -847,7 +945,7 @@ def add_repo(
     # landed during the (slow, unlocked) clone/inspect above are merged, not clobbered.
     with repos_store_lock():
         repos = list_repos()
-        _assert_registry_identity(repos, slug, full_repo, host, local_only)
+        _assert_registry_identity(repos, slug, full_repo, host, local_only, forge)
         _assert_checkout_unclaimed(checkout, repos, slug)
         existing = repos.get(slug) or {}
         policy, publish, rounds = _refresh_inherited_options(
@@ -866,7 +964,7 @@ def add_repo(
             design_updates=design_updates,
             publish_policy=_local_publish_policy(local_only, _UNSET, publish),
         )
-        _apply_forge_identity(entry, host=host, local_only=local_only)
+        _apply_forge_identity(entry, host=host, local_only=local_only, forge=forge)
         repos[slug] = entry
         save_settings({"repos": repos})
 
@@ -877,10 +975,12 @@ def add_repo(
     }
 
 
-def _apply_forge_identity(entry: dict[str, Any], *, host: Optional[str], local_only: bool) -> None:
-    """Persist ``host`` only for GitHub Enterprise and ``local_only`` only for local-only repositories."""
+def _apply_forge_identity(entry: dict[str, Any], *, host: Optional[str], local_only: bool, forge: str) -> None:
+    """Persist the explicit ``forge``, ``host`` only off the forge's default host and ``local_only`` only for
+    local-only repositories."""
     entry.pop("host", None)
     entry.pop("local_only", None)
+    entry["forge"] = forge
     if local_only:
         entry["local_only"] = True
     elif host is not None:

@@ -15,7 +15,7 @@ import unicodedata
 from datetime import datetime
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
-from ..validators import FULL_SHA_RE, OWNER_REPO_RE, WORKSTREAM_RE
+from ..validators import FULL_SHA_RE, OWNER_REPO_RE, WORKSTREAM_RE, validate_change_id
 from ..vocabulary import (
     INCONCLUSIVE_VERDICTS,
     REJECT_VERDICTS,
@@ -1049,7 +1049,11 @@ _GOVERNING_ROW_KEYS = ("id", "ts", "workstream", "repo_slug", "phase", "card_id"
 _SAFE_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
 # Any slash, backslash or tilde (``/srv/x``, ``file://``, ``~/``, ``C:\``, ``\\host``) or control character.
 _UNSAFE_TEXT_RE = re.compile(r"[/\\~\x00-\x1f\x7f-\x9f\u2028\u2029]")
-_GITHUB_PR_URL_RE = re.compile(r"\Ahttps://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]{0,9}\Z")
+# A forge change URL: GitHub ``/pull/<n>`` or GitLab ``/-/merge_requests/<n>`` on any host (nested group paths).
+_CHANGE_URL_RE = re.compile(
+    r"\Ahttps://[a-z0-9.-]+(?::[0-9]{1,5})?(?:/[A-Za-z0-9_.-]+){2,}/(?:pull|-/merge_requests)/[1-9][0-9]{0,9}\Z"
+)
+_REPO_PATH_RE = re.compile(r"\A[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\Z")
 _LANE_REF_KEYS = ("task_id", "id")
 
 
@@ -1070,16 +1074,22 @@ def _pub_bool(value: Any) -> Optional[bool]:
     return value if isinstance(value, bool) else None
 
 
-def _pub_pr_number(value: Any) -> Optional[int]:
-    return value if _pub_count(value) else None
+def _pub_change_id(value: Any) -> Optional[int | str]:
+    """A positive change number, or a local branch name (`validate_change_id` on the ``local`` forge)."""
+    if isinstance(value, int):
+        return value if _pub_count(value) else None
+    try:
+        return validate_change_id(value, forge="local") if isinstance(value, str) and len(value) <= 200 else None
+    except ValueError:
+        return None
 
 
 def _pub_repo(value: Any) -> Optional[str]:
-    return value if isinstance(value, str) and OWNER_REPO_RE.match(value) else None
+    return value if isinstance(value, str) and _REPO_PATH_RE.match(value) else None
 
 
-def _pub_pr_url(value: Any) -> Optional[str]:
-    return value if isinstance(value, str) and _GITHUB_PR_URL_RE.match(value) else None
+def _pub_change_url(value: Any) -> Optional[str]:
+    return value if isinstance(value, str) and _CHANGE_URL_RE.match(value) else None
 
 
 def _pub_ids(value: Any) -> Optional[list[str]]:
@@ -1112,7 +1122,7 @@ _EVIDENCE_PROJECTIONS: dict[str, dict[str, Any]] = {
                                "expected_lane_ids": _pub_ids, "expected_lane_count": _pub_count,
                                "lane_count": _pub_count, "missing_lane_ids": _pub_ids,
                                "has_disagreement": _pub_bool, "disagreement_summary": _pub_text},
-    "merge_pr": {"pr_number": _pub_pr_number, "repo": _pub_repo, "url": _pub_pr_url},
+    "land_change": {"change_id": _pub_change_id, "repo": _pub_repo, "url": _pub_change_url},
 }
 
 

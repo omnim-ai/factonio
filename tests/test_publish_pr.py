@@ -57,7 +57,7 @@ def _register_stub(home: Path, spec: str = "acme/sample", **kw: Any) -> dict:
 def _publish_rows() -> list[dict]:
     from factonio import trail
 
-    return [r for r in trail.query_decisions(limit=500) if r["decision"] == "publish_pr"]
+    return [r for r in trail.query_decisions(limit=500) if r["decision"] == "publish_change"]
 
 
 class TestPublishPolicyConfig(unittest.TestCase):
@@ -70,7 +70,7 @@ class TestPublishPolicyConfig(unittest.TestCase):
         manifest = yaml.safe_load((PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8"))
         schema = manifest["config_schema"]["default_publish_policy"]
         self.assertEqual((schema["type"], schema["choices"], schema["default"]), ("str", ["auto", "ask"], "ask"))
-        self.assertIn("factonio_publish_pr", manifest["provides_tools"])
+        self.assertIn("factonio_publish_change", manifest["provides_tools"])
 
     def test_resolution_precedence(self):
         from factonio.config import resolve_publish_policy, save_settings
@@ -265,7 +265,7 @@ class TestPublishPr(unittest.TestCase):
                 (res["published"], res["pushed"], res["created"], res["refused"]), (True, True, True, False)
             )
             self.assertEqual(
-                (res["repo"], res["pr_number"], res["url"], res["state"], res["draft"]),
+                (res["repo"], res["change_id"], res["url"], res["state"], res["draft"]),
                 ("acme/sample", 42, "https://github.com/acme/sample/pull/42", "OPEN", False),
             )
             self.assertEqual((res["head_sha"], res["expected_head_sha"]), (fx.sha, fx.sha))
@@ -294,10 +294,10 @@ class TestPublishPr(unittest.TestCase):
             )
             ev = row["evidence"]
             self.assertEqual(
-                {k: ev[k] for k in ("repo", "branch", "base_branch", "head_sha", "expected_head_sha", "pr_number",
+                {k: ev[k] for k in ("repo", "branch", "base_branch", "head_sha", "expected_head_sha", "change_id",
                                     "url", "draft")},
                 {"repo": "acme/sample", "branch": "feat/x", "base_branch": "main", "head_sha": fx.sha,
-                 "expected_head_sha": fx.sha, "pr_number": 42, "url": "https://github.com/acme/sample/pull/42",
+                 "expected_head_sha": fx.sha, "change_id": 42, "url": "https://github.com/acme/sample/pull/42",
                  "draft": False},
             )
 
@@ -694,7 +694,7 @@ class TestPublishPr(unittest.TestCase):
             audit = trail.audit_trail_evidence(workstream="t-pub")
             self.assertTrue(audit["clean"], audit["findings"])
 
-            trail.log_decision("publish_pr", workstream="t-weak", phase="publish", why="no artifact",
+            trail.log_decision("publish_change", workstream="t-weak", phase="publish", why="no artifact",
                                evidence={"note": "x"}, result="published")
             kinds = {f["kind"] for f in trail.audit_trail_evidence(workstream="t-weak")["findings"]}
             self.assertEqual(kinds, {"weak_evidence"})
@@ -718,14 +718,14 @@ class TestPublishToolAndCli(unittest.TestCase):
         register_tools(ctx)
         manifest = yaml.safe_load((PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8"))
         self.assertEqual(sorted(manifest["provides_tools"]), sorted(ctx.tools))
-        schema = ctx.tools["factonio_publish_pr"]["schema"]["parameters"]
+        schema = ctx.tools["factonio_publish_change"]["schema"]["parameters"]
         self.assertEqual(schema["required"], ["repo", "branch", "expected_head_sha", "title"])
         self.assertTrue({"body", "base_branch", "draft", "remote", "workstream", "card_id"} <= set(schema["properties"]))
         self.assertNotIn("body_file", schema["properties"])  # an agent never names a local file to publish
         for tool in ("factonio_add_repo", "factonio_update_repo"):  # owner-only field
             self.assertNotIn("publish_policy", ctx.tools[tool]["schema"]["parameters"]["properties"])
 
-        handler = ctx.tools["factonio_publish_pr"]["handler"]
+        handler = ctx.tools["factonio_publish_change"]["handler"]
         args = {"repo": "acme/sample", "branch": "feat/x", "expected_head_sha": "a" * 40, "title": "T", "body": "B",
                 "draft": True, "card_id": "t_card"}
         with mock.patch("factonio.agent_tools.publish_pr", return_value={"ok": True, "published": True}) as pub, \
@@ -736,7 +736,7 @@ class TestPublishToolAndCli(unittest.TestCase):
             body_file = json.loads(handler({**args, "body_file": "README.md"}))
         self.assertTrue(res["published"])
         self.assertEqual((body_file["ok"], body_file["error"]),
-                         (False, "factonio_publish_pr refused: body_file is not accepted; pass the PR body inline as body"))
+                         (False, "factonio_publish_change refused: body_file is not accepted; pass the body inline as body"))
         self.assertIn("owner-only", refused["error"])
         self.assertEqual(pub.call_count, 1)
         self.assertEqual(pub.call_args.args, ("acme/sample", "feat/x"))
@@ -752,7 +752,7 @@ class TestPublishToolAndCli(unittest.TestCase):
 
         ctx = _FakeCtx()
         register_tools(ctx)
-        handler = ctx.tools["factonio_publish_pr"]["handler"]
+        handler = ctx.tools["factonio_publish_change"]["handler"]
         good = {"repo": "acme/sample", "branch": "feat/x", "expected_head_sha": "a" * 40, "title": "T"}
         cases = {
             "title None": ({**good, "title": None}, "title"),
@@ -852,7 +852,7 @@ class TestPublishToolAndCli(unittest.TestCase):
             fx = PublishFixture(home)
             ctx = _FakeCtx()
             register_tools(ctx)
-            handler = ctx.tools["factonio_publish_pr"]["handler"]
+            handler = ctx.tools["factonio_publish_change"]["handler"]
             good = {"repo": "acme/sample", "branch": "feat/x", "expected_head_sha": fx.sha, "title": "T"}
             cases = {
                 "draft str": ({**good, "draft": "false"}, "draft"),
@@ -883,7 +883,7 @@ class TestPublishToolAndCli(unittest.TestCase):
             (fx.local / "nul.md").write_bytes(b"Summary\x00hidden payload\n")
             ctx = _FakeCtx()
             register_tools(ctx)
-            handler = ctx.tools["factonio_publish_pr"]["handler"]
+            handler = ctx.tools["factonio_publish_change"]["handler"]
             good = {"repo": "acme/sample", "branch": "feat/x", "expected_head_sha": fx.sha, "title": "T"}
             tool_cases = {
                 "body": {**good, "body": "Hello\x00World"},
@@ -906,7 +906,7 @@ class TestPublishToolAndCli(unittest.TestCase):
                         )
                 for name, extra in cli_cases.items():
                     with self.subTest(cli=name):
-                        argv = ["publish-pr", "acme/sample", "feat/x", "--expected-head-sha", fx.sha, "--json"]
+                        argv = ["publish-change", "acme/sample", "feat/x", "--expected-head-sha", fx.sha, "--json"]
                         if name != "title":
                             argv += ["--title", "T"]
                         code, out, _ = _run_cli(*argv, *extra)
@@ -961,10 +961,10 @@ class TestPublishToolAndCli(unittest.TestCase):
                 self.assertEqual(_store(home)["acme-sample"]["publish_policy"], bad)
 
     def test_cli_publish_pr_exit_codes_and_json_placement(self):
-        code, out, _ = _run_cli("publish-pr", "--help")
+        code, out, _ = _run_cli("publish-change", "--help")
         self.assertEqual(code, 0)
         self.assertIn("--expected-head-sha", out)
-        code, _, err = _run_cli("publish-pr", "acme/sample", "feat/x", "--expected-head-sha", "a" * 40,
+        code, _, err = _run_cli("publish-change", "acme/sample", "feat/x", "--expected-head-sha", "a" * 40,
                                 "--title", "T", "--body", "b", "--body-file", "f")
         self.assertEqual(code, 2)
         self.assertIn("not allowed with", err)
@@ -972,21 +972,21 @@ class TestPublishToolAndCli(unittest.TestCase):
         with isolated_hermes_home() as home, _git_env():
             fx = PublishFixture(home)
             with mock.patch("factonio.repos._run_gh", PublishGh(head=fx.sha)):
-                code, out, err = _run_cli("publish-pr", "acme/sample", "feat/x", "--expected-head-sha", fx.base_sha,
+                code, out, err = _run_cli("publish-change", "acme/sample", "feat/x", "--expected-head-sha", fx.base_sha,
                                           "--title", "T")
                 self.assertEqual(code, 1)
                 self.assertIn("Refused: HEAD drift", err)
-                code, out, _ = _run_cli("--json", "publish-pr", "acme/sample", "feat/x", "--expected-head-sha",
+                code, out, _ = _run_cli("--json", "publish-change", "acme/sample", "feat/x", "--expected-head-sha",
                                         fx.base_sha, "--title", "T")
                 self.assertEqual(code, 1)
                 self.assertTrue(json.loads(out)["refused"])
                 self.assertIsNone(fx.origin_ref("feat/x"))
 
-                code, out, _ = _run_cli("publish-pr", "acme/sample", "feat/x", "--expected-head-sha", fx.sha,
+                code, out, _ = _run_cli("publish-change", "acme/sample", "feat/x", "--expected-head-sha", fx.sha,
                                         "--title", "T", "--draft", "--json", "--card-id", "t_c", "--workstream", "t-pub")
             self.assertEqual(code, 0, out)
             data = json.loads(out)
-            self.assertEqual((data["published"], data["draft"], data["pr_number"]), (True, True, 42))
+            self.assertEqual((data["published"], data["draft"], data["change_id"]), (True, True, 42))
             self.assertEqual(fx.origin_ref("feat/x"), fx.sha)
             row = [r for r in _publish_rows() if r["result"] == "published"][0]
             self.assertEqual((row["actor"], row["workstream"], row["card_id"]), ("cli", "t-pub", "t_c"))
@@ -994,10 +994,10 @@ class TestPublishToolAndCli(unittest.TestCase):
             fx.verify(branch="feat/y")
             with mock.patch("factonio.repos._run_gh", PublishGh(head=fx.sha, number=43)):
                 _git(fx.local, "branch", "feat/y", fx.sha)
-                code, out, _ = _run_cli("publish-pr", "acme-sample", "feat/y", "--expected-head-sha", fx.sha,
+                code, out, _ = _run_cli("publish-change", "acme-sample", "feat/y", "--expected-head-sha", fx.sha,
                                         "--title", "Y")
             self.assertEqual(code, 0, out)
-            self.assertIn("Published PR acme/sample#43", out)
+            self.assertIn("Published change acme/sample#43", out)
 
 
 # ---------------------------------------------------------------------------
@@ -1039,11 +1039,11 @@ class TestLocalOnlyImplementation(unittest.TestCase):
     def _assert_local_only(self, body: str, base: str) -> None:
         self.assertIn("- Publish policy: `ask`", body)
         self.assertIn(self.SECTION, body)
-        self.assertIn("Do NOT run `git push` and do NOT run `gh pr create`", body)
+        self.assertIn("Do NOT run `git push` and do NOT open a pull / merge request", body)
         self.assertIn("<= 40 lines", body)
         for key in ("`branch`", f"`base_branch` (`{base}`)", "`head_sha`", "`pr_title`", "`pr_body`"):
             self.assertIn(key, body)
-        self.assertIn("factonio_publish_pr", body)
+        self.assertIn("factonio_publish_change", body)
         self.assertNotIn("/holdout", body)
 
     def test_start_workstream_direct_paths_under_ask(self):
@@ -1107,7 +1107,7 @@ class TestLocalOnlyImplementation(unittest.TestCase):
             stacked = spawn_build_card("acme/svc", "t-ask", "Unit 2", "Next", base_branch="feat/base")
             body = _get_task(stacked["task_id"]).body
             self._assert_local_only(body, "feat/base")
-            self.assertIn("## Stacked PR", body)
+            self.assertIn("## Stacked Change", body)
             self.assertNotIn("gh pr create --base", body)
 
             _set_repo_field("acme-svc", publish_policy="auto")
@@ -1172,13 +1172,13 @@ class TestLocalVerifyTargetValidation(unittest.TestCase):
             tool = _tools()["factonio_spawn_verify"]
             params = tool["schema"]["parameters"]
             self.assertEqual(params["required"], ["repo", "workstream"])
-            for key in ("pr_number", "branch", "base_branch", "head_sha"):
+            for key in ("change_id", "branch", "base_branch", "head_sha"):
                 self.assertIn(key, params["properties"])
             handler = tool["handler"]
             for args in (
-                {}, {"pr_number": 2, "branch": "feat/x", "head_sha": SHA}, {"branch": "feat/x"},
+                {}, {"change_id": 2, "branch": "feat/x", "head_sha": SHA}, {"branch": "feat/x"},
                 {"branch": "feat/x", "head_sha": SHA[:12]}, {"branch": "main", "head_sha": SHA},
-                {"branch": None, "head_sha": SHA}, {"pr_number": True}, {"pr_number": 2.5},
+                {"branch": None, "head_sha": SHA}, {"change_id": True}, {"change_id": 2.5},
                 {"branch": "feat/x", "head_sha": SHA, "base_branch": "HEAD"},
             ):
                 with self.subTest(args=args):
@@ -1189,7 +1189,7 @@ class TestLocalVerifyTargetValidation(unittest.TestCase):
             self.assertTrue(ok["ok"], ok)
             self.assertEqual((ok["target_mode"], ok["branch"], ok["base_branch"]), ("local", "feat/x", "main"))
             self.assertEqual((ok["head_sha"], ok["pr_number"]), (SHA, None))
-            pr = json.loads(handler({"repo": "acme/svc", "workstream": "t-tool", "pr_number": 4}))
+            pr = json.loads(handler({"repo": "acme/svc", "workstream": "t-tool", "change_id": 4}))
             self.assertEqual((pr["target_mode"], pr["pr_number"], pr["branch"]), ("pr", 4, None))
 
 
@@ -1225,7 +1225,7 @@ class TestLocalVerifyCards(unittest.TestCase):
             self.assertIn(f"git -C {repo} diff refs/heads/develop...{SHA256}\n", diff.body)
             self.assertIn("`origin/develop`", diff.body)
             self.assertIn("`refs/heads/develop`", diff.body)
-            self.assertIn("skip `gh pr diff`, `factonio_pr_gate`", diff.body)
+            self.assertIn("skip the forge diff, `factonio_change_gate`", diff.body)
             self.assertNotIn("gh pr diff feat", diff.body)
             self.assertNotIn(holdout, diff.body)
             self.assertNotIn(".factonio", diff.body)
@@ -1510,7 +1510,7 @@ class TestLocalTargetMetrics(unittest.TestCase):
             code, _, err = run("panel", "--branch", "missing")
             self.assertEqual(code, 1)
             self.assertIn("No verification panel", err)
-            code, _, err = run("panel", "--pr", "9", "--branch", "feat/x#12")
+            code, _, err = run("panel", "--change", "9", "--branch", "feat/x#12")
             self.assertEqual(code, 1)
             self.assertIn("not both", err)
 
@@ -1612,7 +1612,7 @@ class TestLocalTargetMetrics(unittest.TestCase):
             _register(home, publish_policy="ask")
             res = spawn_build_card("acme/svc", "t-stk", "Unit 2", "Next", base_branch="feat/u1",
                                             stack_parent_pr=12)
-            self.assertIn("- Stack parent PR: `acme/svc#12`", _get_task(res["task_id"]).body)
+            self.assertIn("- Stack parent Change: `acme/svc#12`", _get_task(res["task_id"]).body)
             self._assert_local_handoff_wins(home, "t-stk", res["task_id"], "factonio/u2", "[acme/svc#12]")
 
     def test_body_pr_ref_fallback_only_without_structured_target(self):

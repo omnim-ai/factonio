@@ -52,18 +52,20 @@ from .orchestrator import (
 from .repos import (
     AGENT_EDITABLE_REPO_FIELDS,
     add_repo,
-    inspect_pr_gate,
+    inspect_change_gate,
     inspect_stack_gate,
-    merge_pr,
+    land_change,
     owner_only_fields_error,
     publish_pr,
     restack_pr,
     restack_stack,
     update_repo,
 )
+from .registries import resolve_repo_forge_id
 from .store_kanban import resolve_env_workstream
+from .vocabulary import FORGE_IDS
 from .trail import log_decision
-from .validators import is_full_sha, validate_default_branch
+from .validators import is_full_sha, validate_change_id, validate_default_branch
 
 
 def _json_ok(payload: dict[str, Any]) -> str:
@@ -151,7 +153,7 @@ _GATE_VERIFY_ON_CI_HELP = (
 
 
 _MERGE_METHOD_HELP = (
-    "Merge method factonio_merge_pr passes to `gh pr merge` when the call omits one (global default: "
+    "Merge method factonio_land_change lands a Change with when the call omits one (global default: "
     "settings.default_merge_method, squash)."
 )
 _MAX_RETRIES_HELP = "Max Retries per Unit before escalating (>= 1)."
@@ -175,7 +177,7 @@ def _tool_add_repo(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     policy_kwargs = {k: args[k] for k in ("merge_method", "max_retries") if k in args}
     if "merge_method" in policy_kwargs:
         strict_merge_method(policy_kwargs["merge_method"], source="merge_method")
-    forge_kwargs = {k: args[k] for k in ("host", "local_only") if args.get(k) is not None}
+    forge_kwargs = {k: args[k] for k in ("host", "local_only", "forge") if args.get(k) is not None}
     return add_repo(
         args.get("repo"),
         local_path=args.get("local_path"),
@@ -188,9 +190,10 @@ def _tool_add_repo(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
 _ADD_REPO_TOOL = ToolSpec(
     name="factonio_add_repo",
     description=(
-        "Register a GitHub repository (`owner/repo` or URL) with Factonio, clone it locally if missing, "
-        "anchor a Hermes Project for deterministic worktrees, and inspect required GitHub CI checks. Also "
-        "accepts GitHub Enterprise hosts (`host`) and local-only Git repositories (`local_only`)."
+        "Register a repository (`owner/repo`, `group/subgroup/repo` or URL) on its forge (`github`, `gitlab` or "
+        "`local`) with Factonio, clone it locally if missing, anchor a Hermes Project for deterministic worktrees, "
+        "and inspect required CI checks. Self-hosted hosts (`host`, optionally `host:port`) need an explicit `forge`; "
+        "local-only Git repositories use `local_only` (or forge='local')."
     ),
     parameters={
         "type": "object",
@@ -198,8 +201,8 @@ _ADD_REPO_TOOL = ToolSpec(
             "repo": {
                 "type": "string",
                 "description": (
-                    "Repository as 'owner/repo', a GitHub / GitHub Enterprise URL, or 'local/<name>' for a "
-                    "local-only Git repository. Omit with local_path + local_only=true to derive local/<dir name>."
+                    "Repository as 'owner/repo', 'group/subgroup/.../repo' (GitLab), a forge URL, or 'local/<name>' "
+                    "for a local-only Git repository. Omit with local_path + local_only=true to derive local/<dir name>."
                 ),
             },
             "local_path": {
@@ -209,22 +212,32 @@ _ADD_REPO_TOOL = ToolSpec(
             "host": {
                 "type": "string",
                 "description": (
-                    "GitHub Enterprise Server hostname (e.g. 'github.example.com'); must match a URL's host. "
-                    "Omit for github.com."
+                    "Self-hosted forge host, optionally with ':port' (e.g. 'github.example.com', "
+                    "'gitlab.internal:8443'); must match a URL's host and needs an explicit forge. Omit for "
+                    "github.com / gitlab.com."
+                ),
+            },
+            "forge": {
+                "type": "string",
+                "enum": list(FORGE_IDS),
+                "description": (
+                    "Forge: 'github', 'gitlab' or 'local'. Inferred from github.com / gitlab.com URLs, local-only "
+                    "specs and bare 'owner/repo' (github); required for a self-hosted URL or host."
                 ),
             },
             "local_only": {
                 "type": "boolean",
                 "description": (
-                    "Register an existing local Git checkout with no GitHub remote: never calls gh, forces "
-                    "publish_policy 'ask', and refuses PR, merge, restack and issue operations."
+                    "Register an existing local Git checkout on the local forge: never calls gh / glab, forces "
+                    "publish_policy 'ask', and lands verified branches locally (land_change) instead of remote "
+                    "changes."
                 ),
             },
             "merge_method": {
                 "type": "string", "enum": list(MERGE_METHODS), "description": _MERGE_METHOD_HELP + " Omit to inherit.",
             },
             "max_retries": {"type": "integer", "minimum": 1, "description": _MAX_RETRIES_HELP},
-            "clone": {"type": "boolean", "default": True, "description": "Clone via gh if not present locally."},
+            "clone": {"type": "boolean", "default": True, "description": "Clone via gh / glab if not present locally."},
         },
     },
     handler=_tool_add_repo,
@@ -397,7 +410,7 @@ def _tool_spawn_build(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         session_id=kwargs.get("session_id"),
         idempotency_key=args.get("idempotency_key"),
         base_branch=args.get("base_branch") or None,
-        stack_parent_pr=args.get("stack_parent_pr"),
+        stack_parent_pr=args.get("stack_parent_change_id"),
         **extra,
     )
 
@@ -407,7 +420,7 @@ _SPAWN_BUILD_TOOL = ToolSpec(
     description=(
         "Create one scoped Build Card (isolated Worktree) for one Unit in an existing Factonio Workstream, "
         "linked to the Specification (`spec.md`) without exposing `holdout/`, using the configured Build model. "
-        "Pass `base_branch` (and `stack_parent_pr`) to Stack the Unit on a parent PR's branch."
+        "Pass `base_branch` (and `stack_parent_change_id`) to Stack the Unit on a parent Change's branch."
     ),
     parameters={
         "type": "object",
@@ -422,10 +435,10 @@ _SPAWN_BUILD_TOOL = ToolSpec(
                 "type": "string",
                 "description": "Stack parent base branch (default: the Repository's default branch).",
             },
-            "stack_parent_pr": {
+            "stack_parent_change_id": {
                 "type": "integer",
                 "minimum": 1,
-                "description": "Parent PR number this unit stacks on.",
+                "description": "Parent Change number (GitHub PR / GitLab MR) this unit stacks on.",
             },
             "repro_test_path": {
                 "type": "string",
@@ -452,7 +465,7 @@ def _tool_spawn_verify(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     return spawn_verification_pair(
         str(args["repo"]),
         str(args["workstream"]),
-        args.get("pr_number"),
+        args.get("change_id"),
         branch=args.get("branch"),
         base_branch=args.get("base_branch"),
         impl_card_id=args.get("impl_card_id"),
@@ -512,7 +525,7 @@ _SPAWN_VERIFY_TOOL = ToolSpec(
     description=(
         "Spawn Factonio's two isolated parallel Verify Cards for a Unit: Code Check (Specification + git diff, "
         "no Holdouts) and Behavior Check (built artifact + Holdouts, no diff), both using the Verify model. "
-        "Target either pr_number OR (publish_policy: ask) an unpublished local branch via branch + full head_sha "
+        "Target either change_id OR (publish_policy: ask) an unpublished local branch via branch + full head_sha "
         "(+ optional base_branch); passing both, neither, or a branch without a full SHA fails closed. "
         "rigor='high' (or the Repository's default_rigor) instead fans out one Code Check + Behavior Check pair per "
         "member of a multi-vendor Verification Panel under a shared panel_id, failing closed unless it spans >= 2 vendor "
@@ -529,9 +542,9 @@ _SPAWN_VERIFY_TOOL = ToolSpec(
         "properties": {
             "repo": {"type": "string", "description": "Registered Repository slug or 'owner/repo'."},
             "workstream": {"type": "string", "description": "Workstream slug."},
-            "pr_number": {
+            "change_id": {
                 "type": "integer",
-                "description": "GitHub pull request number (PR target; mutually exclusive with branch).",
+                "description": "Change number: GitHub PR / GitLab MR (mutually exclusive with branch).",
             },
             "branch": {
                 "type": "string",
@@ -594,11 +607,11 @@ _SPAWN_VERIFY_TOOL = ToolSpec(
 
 
 def _tool_evaluate_panel(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-    pr_number = args.get("pr_number")
+    change_id = _strict_int(args.get("change_id"), "change_id")
     return evaluate_verification_panel(
         panel_id=args.get("panel_id") or None,
         workstream=args.get("workstream") or None,
-        pr_number=int(pr_number) if pr_number is not None else None,
+        pr_number=change_id,
         branch=args.get("branch"),
         record_trail=bool(args.get("record", True)),
     )
@@ -617,7 +630,7 @@ _EVALUATE_PANEL_TOOL = ToolSpec(
         "properties": {
             "panel_id": {"type": "string", "description": "Panel id (vp_...) from factonio_spawn_verify."},
             "workstream": {"type": "string", "description": "Workstream (latest Verification Panel when panel_id is omitted)."},
-            "pr_number": {"type": "integer", "description": "PR number (latest Verification Panel when panel_id is omitted)."},
+            "change_id": {"type": "integer", "description": "Change number (latest Verification Panel when panel_id is omitted)."},
             "branch": {
                 "type": "string",
                 "description": "Local branch target filter (latest local-branch Verification Panel when panel_id is omitted).",
@@ -756,45 +769,52 @@ _STATUS_TOOL = ToolSpec(
 )
 
 
-def _tool_pr_gate(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-    stack_numbers = args.get("stack_pr_numbers")
-    if stack_numbers:
-        if not isinstance(stack_numbers, list):
-            raise ValueError("stack_pr_numbers must be a list of PR numbers")
+def _tool_change_gate(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    stack_ids = args.get("stack_change_ids")
+    if stack_ids:
+        if not isinstance(stack_ids, list):
+            raise ValueError("stack_change_ids must be a list of change numbers")
         return inspect_stack_gate(
-            str(args["repo"]), stack_numbers, fetch=bool(args.get("fetch", False)),
+            str(args["repo"]), stack_ids, fetch=bool(args.get("fetch", False)),
             **_domain_trail_kwargs(args, kwargs.get("plugin_ctx")),
         )
-    if args.get("pr_number") is not None:
-        return inspect_pr_gate(
+    if args.get("change_id") is not None:
+        return inspect_change_gate(
             str(args["repo"]),
-            int(args["pr_number"]),
+            args["change_id"],
             verified_head_sha=args.get("verified_head_sha") or None,
             fetch=bool(args.get("fetch", False)),
             **_domain_trail_kwargs(args, kwargs.get("plugin_ctx")),
         )
-    raise ValueError("pass pr_number or stack_pr_numbers")
+    raise ValueError("pass change_id or stack_change_ids")
 
 
-_PR_GATE_TOOL = ToolSpec(
-    name="factonio_pr_gate",
+# A Change id: the PR / MR number on github / gitlab, the branch name on the local forge.
+_CHANGE_ID_SCHEMA: dict[str, Any] = {
+    "anyOf": [{"type": "integer", "minimum": 1}, {"type": "string"}],
+    "description": "Change id: GitHub PR / GitLab MR number, or the branch name on a local-forge repository.",
+}
+
+_CHANGE_GATE_TOOL = ToolSpec(
+    name="factonio_change_gate",
     description=(
-        "Check a GitHub PR's live HEAD SHA, draft/mergeable status, and CI status checks via `gh`. "
-        "Always run before reporting a PR ready or merging. Reports `blocker_category` (priority order "
-        "`conflicts`, `review_threads`, `ci_failed`, `human_approval`, `ci_pending`), `human_approval` "
-        "`approval_gates`, `review_automation_running`, `had_previous_passing_ci` (flake signal), tiered "
-        "`trunk_drift` and `patch_continuity`; pass `stack_pr_numbers` to gate a whole stack bottom-to-top in "
-        "blocker-category order."
+        "Check a Change's (GitHub PR, GitLab MR or local branch) live HEAD SHA, draft/mergeable status, review "
+        "threads and CI checks through its forge. Always run before reporting a Change ready or landing it. Reports "
+        "`blocker_category` (priority order `conflicts`, `review_threads`, `ci_failed`, `human_approval`, "
+        "`ci_pending`), `human_approval` `approval_gates`, `review_automation_running`, `had_previous_passing_ci` "
+        "(flake signal), tiered `trunk_drift` and `patch_continuity`; pass `stack_change_ids` to gate a whole "
+        "GitHub stack bottom-to-top in blocker-category order."
     ),
     parameters={
         "type": "object",
         "properties": {
             "repo": {"type": "string", "description": "Registered Repository slug or 'owner/repo'."},
-            "pr_number": {"type": "integer", "description": "GitHub pull request number (or use stack_pr_numbers)."},
-            "stack_pr_numbers": {
+            "change_id": {**_CHANGE_ID_SCHEMA, "description": _CHANGE_ID_SCHEMA["description"] + " (or use "
+                          "stack_change_ids)."},
+            "stack_change_ids": {
                 "type": "array",
                 "items": {"type": "integer"},
-                "description": "Gate a stack of PRs (any order; ordered root-to-tip via base/head branches).",
+                "description": "Gate a stack of Changes (any order; ordered root-to-tip via base/head branches).",
             },
             "verified_head_sha": {
                 "type": "string",
@@ -810,29 +830,30 @@ _PR_GATE_TOOL = ToolSpec(
         },
         "required": ["repo"],
     },
-    handler=_tool_pr_gate,
+    handler=_tool_change_gate,
 )
 
 
 # --- merge_policy / publish_policy "ask": pre_tool_call gate and post-consent one-shot authorizations ----------
 
-POLICY_GATED_TOOLS: tuple[str, ...] = ("factonio_merge_pr", "factonio_publish_pr")
+POLICY_GATED_TOOLS: tuple[str, ...] = ("factonio_land_change", "factonio_publish_change")
 ESCALATION_TTL_SECONDS = 600.0
-_POLICY_FIELD = {"factonio_merge_pr": "merge_policy", "factonio_publish_pr": "publish_policy"}
+_POLICY_FIELD = {"factonio_land_change": "merge_policy", "factonio_publish_change": "publish_policy"}
 _OWNER_SURFACE = {
-    "factonio_merge_pr": (
-        "`hermes factonio merge-pr <repo> <pr_number> --expected-head-sha <sha>` or the Dashboard (POST /merge-pr)"
+    "factonio_land_change": (
+        "`hermes factonio land-change <repo> <change_id> --expected-head-sha <sha>` or the Dashboard "
+        "(POST /land-change)"
     ),
-    "factonio_publish_pr": (
-        "`hermes factonio publish-pr <repo> <branch> --expected-head-sha <sha> --title <title>` or the Dashboard "
-        "(POST /publish-pr)"
+    "factonio_publish_change": (
+        "`hermes factonio publish-change <repo> <branch> --expected-head-sha <sha> --title <title>` or the Dashboard "
+        "(POST /publish-change)"
     ),
 }
 _UNATTENDED_PLATFORMS = frozenset({"webhook", "msgraph_webhook", "api_server"})
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 
 # Every effect-bearing input of one gated call, normalized identically in the hook and the handler:
-# merge:   (tool, slug, pr_number, head_sha, method, delete_branch, allow_patch_continuity, allow_stacked_merge, fetch)
+# land:    (tool, slug, change_id, head_sha, method, delete_branch, allow_patch_continuity, allow_stacked_merge, fetch)
 # publish: (tool, slug, branch, head_sha, base_branch, title, body, draft, remote)
 EscalationKey = tuple[Any, ...]
 _MERGE_FLAGS: tuple[tuple[str, bool], ...] = (
@@ -877,7 +898,7 @@ def effective_tool_policy(tool_name: str, repo: Any) -> str:
     if entry is None:
         return "ask"
     try:
-        if tool_name == "factonio_merge_pr":
+        if tool_name == "factonio_land_change":
             policy = resolve_merge_policy(repo_slug=str(entry["slug"]), repo=entry)
         else:
             policy = resolve_publish_policy(repo_slug=str(entry["slug"]), repo=entry)
@@ -903,16 +924,18 @@ def _strict_flag(args: dict[str, Any], name: str, default: bool) -> bool:
     return value
 
 
-def _merge_binding(entry: dict[str, Any], args: dict[str, Any]) -> Optional[tuple[Any, ...]]:
-    number = _strict_int(args.get("pr_number"), "pr_number")
-    if number is None:
+def _land_binding(entry: dict[str, Any], args: dict[str, Any]) -> Optional[tuple[Any, ...]]:
+    """The validated change id (a number, or a local branch name on the local forge) plus method and flags."""
+    raw = args.get("change_id")
+    if raw is None or isinstance(raw, bool):
         return None
+    change_id = validate_change_id(raw, forge=resolve_repo_forge_id(entry))
     method = resolve_merge_method(repo_slug=str(entry["slug"]), repo=entry, override=args.get("method"))
-    return (str(number), method, *(_strict_flag(args, name, default) for name, default in _MERGE_FLAGS))
+    return (str(change_id), method, *(_strict_flag(args, name, default) for name, default in _MERGE_FLAGS))
 
 
 def _publish_base(entry: dict[str, Any], args: dict[str, Any]) -> Optional[str]:
-    """The base branch ``publish_pr`` targets: the explicit ``base_branch`` or the registered default branch."""
+    """The base branch a publish targets: the explicit ``base_branch`` or the registered default branch."""
     if args.get("base_branch") is None:
         return validate_default_branch(str(entry.get("default_branch") or "main"))
     return _exact_line(args.get("base_branch"))
@@ -933,7 +956,7 @@ def _publish_binding(entry: dict[str, Any], args: dict[str, Any]) -> Optional[tu
 def escalation_key(tool_name: str, args: Any) -> Optional[EscalationKey]:
     """Canonical binding of every effect-bearing input of a gated call, shared by the hook and the handler;
     ``None`` (fail closed) when any input is missing or invalid: unregistered repo, non-full ``expected_head_sha``,
-    bad PR number, merge method or non-boolean flag (merge), or a bad branch, title, base, body, remote, draft or
+    bad change id, merge method or non-boolean flag (land), or a bad branch, title, base, body, remote, draft or
     any ``body_file`` (publish)."""
     if tool_name not in POLICY_GATED_TOOLS or not isinstance(args, dict):
         return None
@@ -941,7 +964,7 @@ def escalation_key(tool_name: str, args: Any) -> Optional[EscalationKey]:
     sha = args.get("expected_head_sha")
     if entry is None or not is_full_sha(sha):
         return None
-    binding = _merge_binding if tool_name == "factonio_merge_pr" else _publish_binding
+    binding = _land_binding if tool_name == "factonio_land_change" else _publish_binding
     try:
         bound = binding(entry, args)
     except (TypeError, ValueError):
@@ -1066,17 +1089,18 @@ def _interactive_human() -> bool:
 
 def _approval_message(key: EscalationKey) -> str:
     """The prompt shows exactly what the escalation key binds."""
-    if key[0] == "factonio_merge_pr":
+    if key[0] == "factonio_land_change":
         _, slug, target, sha, method, *flags = key
         shown = ", ".join(f"{name}={value}" for (name, _), value in zip(_MERGE_FLAGS, flags, strict=True))
-        return f"Merge PR #{target} in {slug} at head {sha} with method {method} ({shown}); merge_policy is ask."
+        shown_target = f"#{target}" if str(target).isdigit() else f"branch {target}"
+        return f"Land change {shown_target} in {slug} at head {sha} with method {method} ({shown}); merge_policy is ask."
     _, slug, branch, sha, base, title, body, draft, remote = key
-    return (f"Publish branch {branch} of {slug} at head {sha} to remote {remote} as a PR to base_branch {base} "
+    return (f"Publish branch {branch} of {slug} at head {sha} to remote {remote} as a change to base_branch {base} "
             f"titled {title!r} (draft={draft}, body: {len(body)} chars); publish_policy is ask.")
 
 
 def policy_gate_directive(ctx: Any, tool_name: str, args: Any) -> Optional[dict[str, Any]]:
-    """``pre_tool_call`` directive for ``factonio_merge_pr`` / ``factonio_publish_pr`` (``None`` for every other
+    """``pre_tool_call`` directive for ``factonio_land_change`` / ``factonio_publish_change`` (``None`` for every other
     tool or an explicit ``auto`` policy): ``block`` in workers and whenever no human can approve an ``ask`` call,
     else ``approve`` with a per-invocation ``rule_key`` and a NON-authorizing pending escalation for the exact call
     (only a human approval seen by ``post_approval_response`` arms it)."""
@@ -1101,7 +1125,7 @@ def policy_gate_directive(ctx: Any, tool_name: str, args: Any) -> Optional[dict[
     if key is None:
         return {"action": "block", "message": (
             f"BLOCKED: {tool_name} under {field}: ask needs a registered repo, a full 40/64-hex expected_head_sha "
-            "and a valid PR number, merge method and boolean flags (merge) or single-line branch, title, base_branch "
+            "and a valid change id, merge method and boolean flags (land) or single-line branch, title, base_branch "
             "and remote, a boolean draft and an inline body instead of body_file (publish).")}
     rule_key = escalation_rule_key(key)
     _register_pending_escalation(f"plugin_rule:{rule_key}", key)
@@ -1144,17 +1168,19 @@ def require_policy_clearance(tool_name: str, args: dict[str, Any]) -> Optional[E
     return key
 
 
-def _tool_merge_pr(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
-    cleared_key = require_policy_clearance("factonio_merge_pr", args)
+def _tool_land_change(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+    cleared_key = require_policy_clearance("factonio_land_change", args)
     flags = {name: _strict_flag(args, name, default) for name, default in _MERGE_FLAGS}
-    pr_number = _strict_int(args.get("pr_number"), "pr_number")
-    if pr_number is None:
-        raise ValueError("pr_number is required")
+    change_id = args.get("change_id")
+    if isinstance(change_id, bool):
+        raise ValueError("change_id must be a change number or local branch name, not a boolean")
+    if change_id is None:
+        raise ValueError("change_id is required")
     # An approved call runs the method resolved at approval time, even if the repo's merge_method changed since.
     method = cleared_key[4] if cleared_key is not None else args.get("method")
-    return merge_pr(
+    return land_change(
         str(args["repo"]),
-        pr_number,
+        change_id,
         expected_head_sha=args.get("expected_head_sha"),
         method=method,
         **flags,
@@ -1162,17 +1188,18 @@ def _tool_merge_pr(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     )
 
 
-_MERGE_PR_TOOL = ToolSpec(
-    name="factonio_merge_pr",
+_LAND_CHANGE_TOOL = ToolSpec(
+    name="factonio_land_change",
     description=(
-        "Verify PR gates and exact HEAD commit SHA, then merge a verified GitHub PR (the Repository's merge_method, "
-        "default squash) and delete its branch."
+        "Verify the Change's Merge Gate and exact HEAD commit SHA, then land the verified Change on its forge (GitHub "
+        "PR, GitLab MR, or a local branch onto the default branch) with the Repository's merge_method (default "
+        "squash) and delete its branch."
     ),
     parameters={
         "type": "object",
         "properties": {
             "repo": {"type": "string", "description": "Registered Repository slug or 'owner/repo'."},
-            "pr_number": {"type": "integer", "description": "GitHub pull request number."},
+            "change_id": _CHANGE_ID_SCHEMA,
             "expected_head_sha": {"type": "string", "description": "Exact HEAD commit SHA verified by the Code Check and Behavior Check."},
             "method": {
                 "type": "string",
@@ -1182,12 +1209,12 @@ _MERGE_PR_TOOL = ToolSpec(
             "delete_branch": {
                 "type": "boolean",
                 "default": True,
-                "description": "Delete the head branch after merging (keep it while child PRs still target it).",
+                "description": "Delete the head branch after landing (keep it while child Changes still target it).",
             },
             "allow_stacked_merge": {
                 "type": "boolean",
                 "default": False,
-                "description": "Merge a stacked PR into its parent branch. Default refuses: land stacks bottom-up.",
+                "description": "Land a stacked Change into its parent branch. Default refuses: land stacks bottom-up.",
             },
             "allow_patch_continuity": {
                 "type": "boolean",
@@ -1205,16 +1232,16 @@ _MERGE_PR_TOOL = ToolSpec(
             "workstream": {"type": "string", "description": "Workstream for the Decision Trail (defaults to the worker's workstream)."},
             "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail (defaults to the worker's Card)."},
         },
-        "required": ["repo", "pr_number"],
+        "required": ["repo", "change_id"],
     },
-    handler=_tool_merge_pr,
+    handler=_tool_land_change,
 )
 
 
-def _tool_publish_pr(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+def _tool_publish_change(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     if "body_file" in args:
-        raise ValueError("factonio_publish_pr refused: body_file is not accepted; pass the PR body inline as body")
-    cleared_key = require_policy_clearance("factonio_publish_pr", args)
+        raise ValueError("factonio_publish_change refused: body_file is not accepted; pass the body inline as body")
+    cleared_key = require_policy_clearance("factonio_publish_change", args)
     ctx_args = _trail_context(args)
     # An approved call publishes onto the base resolved at approval time, even if default_branch changed since.
     base_branch = cleared_key[4] if cleared_key is not None else args.get("base_branch")
@@ -1234,12 +1261,12 @@ def _tool_publish_pr(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     )
 
 
-_PUBLISH_PR_TOOL = ToolSpec(
-    name="factonio_publish_pr",
+_PUBLISH_CHANGE_TOOL = ToolSpec(
+    name="factonio_publish_change",
     description=(
         "Explicitly publish a verified local branch (publish_policy: ask): refuse unless refs/heads/<branch> "
-        "is exactly expected_head_sha and passed local verification, push that SHA, open the GitHub PR, and "
-        "confirm it live."
+        "is exactly expected_head_sha and passed local verification, push that SHA, open the Change on the "
+        "Repository's forge (GitHub PR / GitLab MR), and confirm it live."
     ),
     parameters={
         "type": "object",
@@ -1250,17 +1277,17 @@ _PUBLISH_PR_TOOL = ToolSpec(
                 "type": "string",
                 "description": "Full 40/64-hex commit SHA that local verification passed on.",
             },
-            "title": {"type": "string", "description": "Single-line PR title."},
-            "body": {"type": "string", "description": "PR body text."},
-            "base_branch": {"type": "string", "description": "PR base branch (defaults to the Repository default branch)."},
-            "draft": {"type": "boolean", "default": False, "description": "Open the PR as a draft."},
+            "title": {"type": "string", "description": "Single-line Change title."},
+            "body": {"type": "string", "description": "Change body text."},
+            "base_branch": {"type": "string", "description": "Change base branch (defaults to the Repository default branch)."},
+            "draft": {"type": "boolean", "default": False, "description": "Open the Change as a draft."},
             "remote": {"type": "string", "default": "origin", "description": "Git remote to push to."},
             "workstream": {"type": "string", "description": "Workstream for the Decision Trail (defaults to the worker's workstream)."},
             "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail (defaults to the worker's Card)."},
         },
         "required": ["repo", "branch", "expected_head_sha", "title"],
     },
-    handler=_tool_publish_pr,
+    handler=_tool_publish_change,
 )
 
 
@@ -1507,35 +1534,39 @@ def _tool_restack(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         "card_id": trail["card_id"],
         "actor": trail["actor"],
     }
-    if args.get("pr_number") is not None:
-        return restack_pr(str(args["repo"]), int(args["pr_number"]), parent_pr=args.get("parent_pr"), **common)
+    if args.get("change_id") is not None:
+        change_id = _strict_int(args.get("change_id"), "change_id")
+        return restack_pr(str(args["repo"]), int(change_id or 0), parent_pr=args.get("parent_change_id"), **common)
     return restack_stack(
         str(args["repo"]),
-        parent_pr=args.get("parent_pr"),
+        parent_pr=args.get("parent_change_id"),
         from_branch=args.get("from_branch") or None,
         **common,
     )
 
 
-_RESTACK_PR_TOOL = ToolSpec(
-    name="factonio_restack_pr",
+_RESTACK_CHANGE_TOOL = ToolSpec(
+    name="factonio_restack_change",
     description=(
-        "Restack a stacked PR (or every open child of a parent PR) onto its new base after the parent lands: "
-        "rebases in a throwaway worktree with `git rebase --onto`, pushes with --force-with-lease, retargets via "
-        "`gh pr edit --base`, and reports `verdict_continuous` by comparing `git patch-id --stable` before/after."
+        "Restack a stacked Change (or every open child of a parent Change) onto its new base after the parent lands: "
+        "rebases in a throwaway worktree with `git rebase --onto`, pushes with --force-with-lease, retargets it on "
+        "its forge (GitHub PR / GitLab MR), and reports `verdict_continuous` by comparing `git patch-id --stable` "
+        "before/after."
     ),
     parameters={
         "type": "object",
         "properties": {
             "repo": {"type": "string", "description": "Registered Repository slug or 'owner/repo'."},
-            "pr_number": {"type": "integer", "description": "Child PR to restack (omit to restack all children)."},
-            "parent_pr": {"type": "integer", "description": "Parent PR whose head was the old base."},
-            "from_branch": {"type": "string", "description": "Restack all open PRs targeting this branch."},
+            "change_id": {"type": "integer", "minimum": 1,
+                          "description": "Child Change number to restack (omit to restack all children)."},
+            "parent_change_id": {"type": "integer", "minimum": 1,
+                                 "description": "Parent Change number whose head was the old base."},
+            "from_branch": {"type": "string", "description": "Restack all open Changes targeting this branch."},
             "new_base": {"type": "string", "description": "New base branch (default: parent's base or the Repository default)."},
-            "old_base_sha": {"type": "string", "description": "Commit the PR was stacked on (overrides parent_pr)."},
+            "old_base_sha": {"type": "string", "description": "Commit the Change was stacked on (overrides parent_change_id)."},
             "verified_head_sha": {"type": "string", "description": "HEAD the existing verdict was given on."},
             "push": {"type": "boolean", "default": True, "description": "Force-with-lease push the rebased head."},
-            "retarget": {"type": "boolean", "default": True, "description": "Retarget the PR base via gh pr edit."},
+            "retarget": {"type": "boolean", "default": True, "description": "Retarget the Change base on its forge."},
             "dry_run": {"type": "boolean", "default": False, "description": "Rebase and compare only; no push/retarget."},
             "workstream": {"type": "string", "description": "Workstream for the Decision Trail."},
             "card_id": {"type": "string", "description": "Kanban Card id for the Decision Trail."},
@@ -1581,7 +1612,7 @@ _LOG_DECISION_TOOL = ToolSpec(
     description=(
         "Append a decision to Factonio's append-only trail.db (show-me-your-work): forks, pivots, "
         "Attack the Premise probes, gate countersigns, and corrections. Rows are immutable; to correct one, "
-        "log a new row with `supersedes_id` set to the old row's id. Factonio's own system decisions (merge_pr, "
+        "log a new row with `supersedes_id` set to the old row's id. Factonio's own system decisions (land_change, "
         "spawn_verify, mechanical_verify, ...) are reserved, and the actor comes from the runtime context."
     ),
     parameters={
@@ -1596,7 +1627,7 @@ _LOG_DECISION_TOOL = ToolSpec(
             "result": {"type": "string", "description": "Outcome, e.g. 'adopted', 'rejected', 'pass', 'blocked'."},
             "evidence": {
                 "type": "object",
-                "description": "Structured evidence (pr_number, head_sha, patch_id, tests_passed, command, ...).",
+                "description": "Structured evidence (change_id, head_sha, patch_id, tests_passed, command, ...).",
             },
             "repo": {"type": "string", "description": "Registered Repository slug or 'owner/repo'."},
             "workstream": {"type": "string", "description": "Workstream (defaults to the worker's workstream)."},
@@ -1610,9 +1641,9 @@ _LOG_DECISION_TOOL = ToolSpec(
 
 
 def _verify_existing_fix(args: dict[str, Any], trail: dict[str, Any], issue_number: Optional[int]) -> dict[str, Any]:
-    pr_number = _strict_int(args.get("pr_number"), "pr_number")
+    pr_number = _strict_int(args.get("change_id"), "change_id")
     if pr_number is None or not args.get("head_sha"):
-        raise ValueError("verify_existing_fix requires pr_number and the PR's exact head_sha")
+        raise ValueError("verify_existing_fix requires change_id and the Change's exact head_sha")
     return verify_existing_fix(
         args.get("before_runs") if args.get("before_runs") is not None else [],
         args.get("after_runs") if args.get("after_runs") is not None else [],
@@ -1668,8 +1699,8 @@ _TRIAGE_ISSUES_TOOL = ToolSpec(
             "allowed_authors": {"type": "array", "items": {"type": "string"}, "description": "triage: logins allowed regardless of association."},
             "allowed_labels": {"type": "array", "items": {"type": "string"}, "description": "triage: maintainer labels that pass the author gate."},
             "limit": {"type": "integer", "minimum": 1, "default": 30, "description": "triage: total issue budget (<= 100). Every stop-the-line issue is always included, even beyond the limit; the remaining max(0, limit - stop_the_line) slots go to the oldest non-urgent issues."},
-            "pr_number": {"type": "integer", "minimum": 1, "description": "verify_existing_fix: the existing open PR."},
-            "head_sha": {"type": "string", "description": "verify_existing_fix: the PR's exact full 40-char (or 64-char SHA-256) head SHA (from factonio_pr_gate); abbreviated SHAs are rejected."},
+            "change_id": {"type": "integer", "minimum": 1, "description": "verify_existing_fix: the existing open Change number."},
+            "head_sha": {"type": "string", "description": "verify_existing_fix: the Change's exact full 40-char (or 64-char SHA-256) head SHA (from factonio_change_gate); abbreviated SHAs are rejected."},
             "base_sha": {
                 "type": "string",
                 "description": (
@@ -1708,11 +1739,11 @@ TOOL_SPECS: tuple[ToolSpec, ...] = (
     _SPAWN_ARENA_TOOL,
     _EVALUATE_ARENA_TOOL,
     _STATUS_TOOL,
-    _PR_GATE_TOOL,
-    _MERGE_PR_TOOL,
-    _PUBLISH_PR_TOOL,
+    _CHANGE_GATE_TOOL,
+    _LAND_CHANGE_TOOL,
+    _PUBLISH_CHANGE_TOOL,
     _BOOTSTRAP_VERIFY_TOOL,
-    _RESTACK_PR_TOOL,
+    _RESTACK_CHANGE_TOOL,
     _LOG_DECISION_TOOL,
     _TRIAGE_ISSUES_TOOL,
 )
@@ -1737,8 +1768,8 @@ def _json_tool_handler(spec: ToolSpec, ctx: Any = None) -> Callable[..., str]:
     return handler
 
 
-# The only tools a worker profile / Kanban worker session sees: read-only PR inspection and Decision Trail notes.
-WORKER_SAFE_TOOLS: frozenset[str] = frozenset({"factonio_pr_gate", "factonio_log_decision"})
+# The only tools a worker profile / Kanban worker session sees: read-only Change inspection and Decision Trail notes.
+WORKER_SAFE_TOOLS: frozenset[str] = frozenset({"factonio_change_gate", "factonio_log_decision"})
 
 
 def register_tools(ctx: Any) -> None:

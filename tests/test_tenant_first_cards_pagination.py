@@ -137,7 +137,7 @@ def _record_merged_pr(workstream: str, pr_number: int) -> None:
     from factonio import trail
 
     trail.log_decision(
-        "merge_pr",
+        "land_change",
         workstream=workstream,
         repo_slug="omnim-ai-factonio",
         phase="merge",
@@ -146,7 +146,7 @@ def _record_merged_pr(workstream: str, pr_number: int) -> None:
         why=f"Merged PR #{pr_number}",
         evidence={
             "repo": "omnim-ai/factonio",
-            "pr_number": pr_number,
+            "change_id": pr_number,
             "url": f"https://github.com/omnim-ai/factonio/pull/{pr_number}",
         },
         result="merged",
@@ -606,7 +606,7 @@ class TestGoverningTrailRowsSurviveUnrelatedActivity(unittest.TestCase):
         from factonio import trail
 
         for _ in range(count):
-            trail.log_decision("pr_gate", workstream=self.T, phase="verify", actor="orchestrator", why="poll",
+            trail.log_decision("change_gate", workstream=self.T, phase="verify", actor="orchestrator", why="poll",
                                evidence={"repo": "omnim-ai/factonio", "pr_number": 7}, result="pending")
 
     def test_panel_consensus_pass_survives_205_unrelated_rows_until_superseded(self):
@@ -784,15 +784,15 @@ class TestEmbeddedGoverningTrail(unittest.TestCase):
                                            why="holdout/s1.md agreed", evidence={"panel_id": "vp_abc"})
             design = trail.log_decision("design_approved", workstream=self.T, phase="design", card_id="t_g", actor="human")
             _record_merged_pr(self.T, 7)
-            trail.log_decision("merge_pr", workstream=self.T, phase="merge", result="refused", evidence={"pr_number": 7})
+            trail.log_decision("land_change", workstream=self.T, phase="merge", result="refused", evidence={"change_id": 7})
             for _ in range(205):
-                trail.log_decision("pr_gate", workstream=self.T, phase="verify", result="pending")
+                trail.log_decision("change_gate", workstream=self.T, phase="verify", result="pending")
             client = _api_client()
             body = client.get(f"/api/plugins/factonio/cards?workstream={self.T}")
             self.assertEqual(body.status_code, 200, body.text)
             rows = body.json()["workstreams"][self.T]["governing_trail"]
-            self.assertEqual([(r["decision"], r["result"]) for r in rows][:1], [("merge_pr", "merged")])
-            self.assertEqual({r["decision"] for r in rows}, {"merge_pr", "design_approved", "verify_panel_consensus"})
+            self.assertEqual([(r["decision"], r["result"]) for r in rows][:1], [("land_change", "merged")])
+            self.assertEqual({r["decision"] for r in rows}, {"land_change", "design_approved", "verify_panel_consensus"})
             self.assertIn(consensus["id"], [r["id"] for r in rows])
             self.assertIn(design["id"], [r["id"] for r in rows])
             self.assertNotIn("holdout", body.text.lower())
@@ -825,8 +825,8 @@ class TestEmbeddedGoverningTrail(unittest.TestCase):
                                          "lane_fingerprint": [["t_v0", "pass"], ["t_v1", "pass"]]})
             trail.log_decision("design_approved", workstream=self.T, phase="design", card_id="t_g", actor="human",
                                evidence=paths)
-            trail.log_decision("merge_pr", workstream=self.T, repo_slug="omnim-ai-factonio", phase="merge",
-                               result="merged", evidence={**paths, "repo": "omnim-ai/factonio", "pr_number": 7,
+            trail.log_decision("land_change", workstream=self.T, repo_slug="omnim-ai-factonio", phase="merge",
+                               result="merged", evidence={**paths, "repo": "omnim-ai/factonio", "change_id": 7,
                                                           "url": "https://github.com/omnim-ai/factonio/pull/7"})
             client = _api_client()
             body = client.get(f"/api/plugins/factonio/cards?workstream={self.T}")
@@ -843,9 +843,9 @@ class TestEmbeddedGoverningTrail(unittest.TestCase):
                 self.assertEqual(set(row), set(_PUBLIC_GOVERNING_KEYS), row["decision"])
             self.assertEqual((rows["design_approved"]["card_id"], rows["design_approved"]["phase"],
                               rows["design_approved"]["evidence"]), ("t_g", "design", {}))
-            self.assertEqual(rows["merge_pr"]["evidence"], {"repo": "omnim-ai/factonio", "pr_number": 7,
+            self.assertEqual(rows["land_change"]["evidence"], {"repo": "omnim-ai/factonio", "change_id": 7,
                                                             "url": "https://github.com/omnim-ai/factonio/pull/7"})
-            self.assertEqual((rows["merge_pr"]["result"], rows["merge_pr"]["repo_slug"]), ("merged", "omnim-ai-factonio"))
+            self.assertEqual((rows["land_change"]["result"], rows["land_change"]["repo_slug"]), ("merged", "omnim-ai-factonio"))
             self.assertFalse({"why", "actor", "evidence_json"} & {k for r in rows.values() for k in r})
             summary = client.get("/api/plugins/factonio/workstreams?session_id=s_gov")
             self.assertEqual(summary.json()["workstreams"][0]["state"], "completed")
@@ -898,20 +898,20 @@ class TestEmbeddedGoverningTrail(unittest.TestCase):
                                 "disagreement_summary": "code=pass, behavior=reject", "missing_lane_ids": ["t_ok"]})
         self.assertEqual([("disagreement_summary" in ev) for ev in by_panel.values()], [False] * len(unsafe))
 
-    def test_merge_pr_evidence_keeps_only_positive_prs_canonical_repos_and_github_urls(self):
-        bad = {"pr_number": -1, "repo": "file:///srv/private/repo", "url": "file:///srv/private/report", "why": "x"}
+    def test_land_change_evidence_keeps_only_positive_ids_canonical_repos_and_forge_urls(self):
+        bad = {"change_id": -1, "repo": "file:///srv/private/repo", "url": "file:///srv/private/report", "why": "x"}
         text, rows = self._governing(
-            ("merge_pr", {"phase": "merge", "result": "merged", "card_id": "t_bad", "evidence": bad}),
-            ("merge_pr", {"phase": "merge", "result": "merged", "card_id": "t_bool", "evidence": {
-                "pr_number": True, "repo": "omnim-ai/factonio", "url": "http://github.com/omnim-ai/factonio/pull/7"}}),
-            ("merge_pr", {"phase": "merge", "result": "merged", "card_id": "t_ok", "evidence": {
-                "pr_number": 7, "repo": "omnim-ai/factonio", "url": "https://github.com/omnim-ai/factonio/pull/7"}}),
+            ("land_change", {"phase": "merge", "result": "merged", "card_id": "t_bad", "evidence": bad}),
+            ("land_change", {"phase": "merge", "result": "merged", "card_id": "t_bool", "evidence": {
+                "change_id": True, "repo": "omnim-ai/factonio", "url": "http://github.com/omnim-ai/factonio/pull/7"}}),
+            ("land_change", {"phase": "merge", "result": "merged", "card_id": "t_ok", "evidence": {
+                "change_id": 7, "repo": "omnim-ai/factonio", "url": "https://github.com/omnim-ai/factonio/pull/7"}}),
         )
         self.assertNotIn("/srv/private", text)
         self.assertNotIn("file://", text)
-        self.assertEqual({r["card_id"]: r["evidence"] for r in rows["merge_pr"]}, {
+        self.assertEqual({r["card_id"]: r["evidence"] for r in rows["land_change"]}, {
             "t_bad": {}, "t_bool": {"repo": "omnim-ai/factonio"},
-            "t_ok": {"pr_number": 7, "repo": "omnim-ai/factonio", "url": "https://github.com/omnim-ai/factonio/pull/7"},
+            "t_ok": {"change_id": 7, "repo": "omnim-ai/factonio", "url": "https://github.com/omnim-ai/factonio/pull/7"},
         })
 
 

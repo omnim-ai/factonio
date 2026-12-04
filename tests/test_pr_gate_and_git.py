@@ -309,32 +309,32 @@ class TestPrGateCli(unittest.TestCase):
 
     def test_text_output_ready_blocked_and_error(self):
         with isolated_hermes_home():
-            code, out = self._run(_pr(), "pr-gate", "acme/sample", "12")
+            code, out = self._run(_pr(), "change-gate", "acme/sample", "12")
             self.assertEqual(code, 0)
             self.assertIn("READY: acme/sample#12", out)
             self.assertIn("Review: decision=APPROVED unresolved_threads=0", out)
 
             blocked = _pr(reviewDecision=None, thread_pages=[_page([_thread("T1"), _thread("T2")])])
-            code, out = self._run(blocked, "pr-gate", "acme/sample", "12")
+            code, out = self._run(blocked, "change-gate", "acme/sample", "12")
             self.assertEqual(code, 1)
             self.assertIn("BLOCKED (review_threads): acme/sample#12", out)
             self.assertIn("Review: decision=NONE unresolved_threads=2", out)
             self.assertIn("Blocker: Unresolved review threads (2)", out)
 
             err = mock.Mock(return_value=_proc("", rc=1, stderr="no auth"))
-            code, out = self._run(err, "pr-gate", "acme/sample", "12")
+            code, out = self._run(err, "change-gate", "acme/sample", "12")
             self.assertEqual(code, 1)
             self.assertIn("Error: no auth", out)
 
     def test_json_output_preserved(self):
         with isolated_hermes_home():
-            code, out = self._run(_pr(mergeable="CONFLICTING"), "--json", "pr-gate", "acme/sample", "12")
+            code, out = self._run(_pr(mergeable="CONFLICTING"), "--json", "change-gate", "acme/sample", "12")
             self.assertEqual(code, 1)
             data = json.loads(out)
             self.assertEqual(data["blocker_category"], "conflicts")
             for key in (*LEGACY_KEYS, *NEW_KEYS):
                 self.assertIn(key, data)
-            code, out = self._run(_pr(), "--json", "pr-gate", "acme/sample", "12")
+            code, out = self._run(_pr(), "--json", "change-gate", "acme/sample", "12")
             self.assertEqual(code, 0)
             self.assertTrue(json.loads(out)["ready_to_merge"])
 
@@ -365,7 +365,7 @@ class TestMergeReadbackAndLocalSync(unittest.TestCase):
             for key in ("repo", "pr_number", "url", "head_sha", "method"):
                 self.assertIn(key, res)
             view = [c for c in fake.calls if c[:2] == ["pr", "view"]][0]
-            self.assertEqual(view[view.index("--json") + 1], "state,mergedAt,baseRefName")
+            self.assertEqual(view[view.index("--json") + 1], "state,mergedAt,baseRefName,mergeCommit")
 
             res, _ = self._merge({"state": "CLOSED", "mergedAt": None, "baseRefName": "main"})
             self.assertFalse(res["ok"])
@@ -1071,7 +1071,7 @@ class TestTieredTrunkDrift(unittest.TestCase):
                 self.assertFalse(refused["ok"], refused)
                 self.assertFalse(any(c[:2] == ["pr", "merge"] for c in gh.calls))
 
-                code, out = TestCliAndTools()._cli({12: node}, "--json", "pr-gate", "acme/sample", "12")
+                code, out = TestCliAndTools()._cli({12: node}, "--json", "change-gate", "acme/sample", "12")
                 self.assertEqual(code, 1, out)
                 data = json.loads(out)
                 self.assertFalse(data["ready_to_merge"])
@@ -1372,7 +1372,7 @@ class TestStackGate(unittest.TestCase):
 
 class TestCliAndTools(unittest.TestCase):
     def setUp(self) -> None:
-        gate = auto_policy_gate()  # exercise the merge domain behind factonio_merge_pr
+        gate = auto_policy_gate()  # exercise the merge domain behind factonio_land_change
         gate.start()
         self.addCleanup(gate.stop)
 
@@ -1414,12 +1414,12 @@ class TestCliAndTools(unittest.TestCase):
 
     def test_cli_stack_and_single_gate(self):
         with isolated_hermes_home():
-            code, out = self._cli(_stack_prs(), "pr-gate", "acme/sample", "--stack", "12,11,10")
+            code, out = self._cli(_stack_prs(), "change-gate", "acme/sample", "--stack", "12,11,10")
             self.assertEqual(code, 0, out)
             self.assertIn("READY: acme/sample stack #10 -> #11 -> #12", out)
             self.assertIn("Next action: merge_bottom on #10", out)
 
-            code, out = self._cli(_stack_prs(p11={"isDraft": True}), "--json", "pr-gate", "acme/sample", "--stack", "10,11,12")
+            code, out = self._cli(_stack_prs(p11={"isDraft": True}), "--json", "change-gate", "acme/sample", "--stack", "10,11,12")
             self.assertEqual(code, 1)
             data = json.loads(out)
             self.assertEqual(data["ceiling"]["pr_number"], 11)
@@ -1427,22 +1427,22 @@ class TestCliAndTools(unittest.TestCase):
             self.assertIsNone(data["lowest_pending_frontier"])
 
             pending = _stack_prs(p11={"contexts": [_check("ci", None, "QUEUED")], "rollup_state": "PENDING"})
-            code, out = self._cli(pending, "pr-gate", "acme/sample", "--stack", "10,11,12")
+            code, out = self._cli(pending, "change-gate", "acme/sample", "--stack", "10,11,12")
             self.assertEqual(code, 1)
             self.assertIn("BLOCKED (ci_pending): acme/sample stack #10 -> #11 -> #12", out)
             self.assertIn("Ready run: #10; ceiling: #11; pending frontier: #11", out)
             self.assertEqual(data["contiguous_ready_run"], [10])
 
-            code, out = self._cli(_stack_prs(), "pr-gate", "acme/sample", "--stack", "10,abc")
+            code, out = self._cli(_stack_prs(), "change-gate", "acme/sample", "--stack", "10,abc")
             self.assertEqual(code, 1)
             self.assertIn("Error:", out)
 
-            code, out = self._cli(_stack_prs(), "pr-gate", "acme/sample")
+            code, out = self._cli(_stack_prs(), "change-gate", "acme/sample")
             self.assertEqual(code, 1)
-            self.assertIn("pass a pr_number or --stack", out)
+            self.assertIn("pass a change_id or --stack", out)
 
             node = _pr_node(10, contexts=[_check("ci"), _check("Code Review Gate", "ACTION_REQUIRED")])
-            code, out = self._cli({10: node}, "pr-gate", "acme/sample", "10")
+            code, out = self._cli({10: node}, "change-gate", "acme/sample", "10")
             self.assertEqual(code, 1)
             self.assertIn("BLOCKED (human_approval)", out)
             self.assertIn("Approval gates: Code Review Gate", out)
@@ -1450,20 +1450,20 @@ class TestCliAndTools(unittest.TestCase):
     def test_tool_schemas_and_stack_handler(self):
         with isolated_hermes_home():
             tools = self._tools()
-            gate_schema = tools["factonio_pr_gate"]["schema"]["parameters"]
+            gate_schema = tools["factonio_change_gate"]["schema"]["parameters"]
             self.assertEqual(gate_schema["required"], ["repo"])
-            for key in ("pr_number", "stack_pr_numbers", "verified_head_sha", "fetch"):
+            for key in ("change_id", "stack_change_ids", "verified_head_sha", "fetch"):
                 self.assertIn(key, gate_schema["properties"])
-            merge_props = tools["factonio_merge_pr"]["schema"]["parameters"]["properties"]
+            merge_props = tools["factonio_land_change"]["schema"]["parameters"]["properties"]
             for key in ("allow_stacked_merge", "allow_patch_continuity", "fetch"):
                 self.assertIn(key, merge_props)
                 self.assertFalse(merge_props[key]["default"])
 
-            handler = tools["factonio_pr_gate"]["handler"]
+            handler = tools["factonio_change_gate"]["handler"]
             self.assertFalse(json.loads(handler({"repo": "acme/sample"}))["ok"])
             with mock.patch("factonio.repos._run_gh", Gh(_stack_prs())):
-                stack = json.loads(handler({"repo": "acme/sample", "stack_pr_numbers": [11, 10, 12]}))
-                single = json.loads(handler({"repo": "acme/sample", "pr_number": 10}))
+                stack = json.loads(handler({"repo": "acme/sample", "stack_change_ids": [11, 10, 12]}))
+                single = json.loads(handler({"repo": "acme/sample", "change_id": 10}))
             self.assertEqual(stack["order"], [10, 11, 12])
             self.assertTrue(stack["ready_to_merge"])
             self.assertTrue(single["ready_to_merge"])
@@ -1471,24 +1471,24 @@ class TestCliAndTools(unittest.TestCase):
 
             from factonio import trail
 
-            rows = [r for r in trail.query_decisions(limit=50) if r["decision"] == "pr_gate"]
-            self.assertTrue(any((r.get("evidence") or {}).get("stack_pr_numbers") == [11, 10, 12] for r in rows), rows)
+            rows = [r for r in trail.query_decisions(limit=50) if r["decision"] == "change_gate"]
+            self.assertTrue(any((r.get("evidence") or {}).get("stack_change_ids") == [11, 10, 12] for r in rows), rows)
 
     def test_merge_tool_refuses_stacked_by_default(self):
         with isolated_hermes_home():
-            handler = self._tools()["factonio_merge_pr"]["handler"]
+            handler = self._tools()["factonio_land_change"]["handler"]
             views = {11: {"state": "MERGED", "mergedAt": "2026-11-26T00:00:00Z", "baseRefName": "s/1"}}
             gh = Gh(_stack_prs(), views=views)
             with mock.patch("factonio.repos._run_gh", gh):
-                refused = json.loads(handler({"repo": "acme/sample", "pr_number": 11}))
-                forced = json.loads(handler({"repo": "acme/sample", "pr_number": 11, "allow_stacked_merge": True}))
+                refused = json.loads(handler({"repo": "acme/sample", "change_id": 11}))
+                forced = json.loads(handler({"repo": "acme/sample", "change_id": 11, "allow_stacked_merge": True}))
             self.assertEqual((refused["ok"], refused["refused"]), (False, True))
             self.assertIn("stacked", refused["error"])
             self.assertTrue(forced["merged"], forced)
 
             from factonio import trail
 
-            rows = [r for r in trail.query_decisions(limit=50) if r["decision"] == "merge_pr"]
+            rows = [r for r in trail.query_decisions(limit=50) if r["decision"] == "land_change"]
             flags = sorted(bool((r.get("evidence") or {}).get("allow_stacked_merge")) for r in rows)
             self.assertEqual(flags, [False, True])
 
@@ -1499,7 +1499,7 @@ class TestMergeTrailAudit(unittest.TestCase):
     CTX = {"repo": "acme/sample", "workstream": "demo-stack", "card_id": "t_demo", "actor": "orchestrator"}
 
     def setUp(self) -> None:
-        gate = auto_policy_gate()  # exercise the merge domain behind factonio_merge_pr
+        gate = auto_policy_gate()  # exercise the merge domain behind factonio_land_change
         gate.start()
         self.addCleanup(gate.stop)
 
@@ -1516,7 +1516,7 @@ class TestMergeTrailAudit(unittest.TestCase):
                 return lambda *a, **k: None
 
         register_tools(_Ctx())
-        return tools["factonio_merge_pr"]["handler"]
+        return tools["factonio_land_change"]["handler"]
 
     def _audit(self) -> dict:
         from factonio import trail
@@ -1530,15 +1530,15 @@ class TestMergeTrailAudit(unittest.TestCase):
             views = {10: {"state": "MERGED", "mergedAt": "2026-11-26T00:00:00Z", "baseRefName": "main"},
                      11: {"state": "MERGED", "mergedAt": "2026-11-26T00:01:00Z", "baseRefName": "main"}}
             with mock.patch("factonio.repos._run_gh", Gh(prs, views=views)):
-                refused = json.loads(handler({**self.CTX, "pr_number": 11}))
+                refused = json.loads(handler({**self.CTX, "change_id": 11}))
             self.assertFalse(refused["ok"])
             self.assertIn("allow_stacked_merge=True", refused["error"])
 
             restacked = dict(prs)
             restacked[11] = _pr_node(11, head_branch="s/2", head_sha="2" * 40, base_branch="main")
             with mock.patch("factonio.repos._run_gh", Gh(restacked, views=views)):
-                first = json.loads(handler({**self.CTX, "pr_number": 10}))
-                second = json.loads(handler({**self.CTX, "pr_number": 11}))
+                first = json.loads(handler({**self.CTX, "change_id": 10}))
+                second = json.loads(handler({**self.CTX, "change_id": 11}))
             self.assertTrue(first["merged"], first)
             self.assertTrue(second["merged"], second)
 
@@ -1550,7 +1550,7 @@ class TestMergeTrailAudit(unittest.TestCase):
         with isolated_hermes_home():
             handler = self._handler()
             with mock.patch("factonio.repos._run_gh", Gh({12: _pr_node(12)})):
-                refused = json.loads(handler({**self.CTX, "pr_number": 12, "expected_head_sha": "b" * 40}))
+                refused = json.loads(handler({**self.CTX, "change_id": 12, "expected_head_sha": "b" * 40}))
             self.assertFalse(refused["ok"])
             self.assertIn("HEAD mismatch", refused["error"])
             self.assertEqual(self._audit()["counts"]["gate_loosening"], 0)
@@ -1570,7 +1570,7 @@ class TestMergeTrailAudit(unittest.TestCase):
             _git(repo.seed, "checkout", "-q", "main")
             _git(repo.local, "fetch", "-q", "origin")
             views = {12: {"state": "MERGED", "mergedAt": "2026-11-26T00:00:00Z", "baseRefName": "main"}}
-            args = {**self.CTX, "pr_number": 12, "expected_head_sha": verified}
+            args = {**self.CTX, "change_id": 12, "expected_head_sha": verified}
 
             with mock.patch("factonio.repos._run_gh", Gh({12: _pr_node(head_sha=rebased)}, views=views)):
                 refused = json.loads(handler(args))
@@ -1592,7 +1592,7 @@ class TestMergeTrailAudit(unittest.TestCase):
             handler = self._handler()
             views = {11: {"state": "MERGED", "mergedAt": "2026-11-26T00:00:00Z", "baseRefName": "s/1"}}
             with mock.patch("factonio.repos._run_gh", Gh(_stack_prs(), views=views)):
-                forced = json.loads(handler({**self.CTX, "pr_number": 11, "allow_stacked_merge": True}))
+                forced = json.loads(handler({**self.CTX, "change_id": 11, "allow_stacked_merge": True}))
             self.assertTrue(forced["merged"], forced)
             audit = self._audit()
             self.assertFalse(audit["clean"])

@@ -83,7 +83,9 @@ _harness = importlib.import_module(f"{_PKG_NAME}.harness")
 _metrics = importlib.import_module(f"{_PKG_NAME}.metrics")
 _orchestrator = importlib.import_module(f"{_PKG_NAME}.orchestrator")
 _profile_setup = importlib.import_module(f"{_PKG_NAME}.profile_setup")
+_registries = importlib.import_module(f"{_PKG_NAME}.registries")
 _repos = importlib.import_module(f"{_PKG_NAME}.repos")
+_repos_forge = importlib.import_module(f"{_PKG_NAME}.repos.forge")
 _store_kanban = importlib.import_module(f"{_PKG_NAME}.store_kanban")
 _summaries = importlib.import_module(f"{_PKG_NAME}.summaries")
 _trail = importlib.import_module(f"{_PKG_NAME}.trail")
@@ -313,6 +315,14 @@ def _safe_rigor(repo_slug: Optional[str] = None) -> Optional[str]:
         return None
 
 
+def _safe_forge(info: dict[str, Any]) -> Optional[str]:
+    """The entry's forge id (legacy entries resolve to ``local`` / ``github``); ``None`` when the stored one is invalid."""
+    try:
+        return str(_registries.resolve_repo_forge_id(info))
+    except ValueError:
+        return None
+
+
 def _serialize_repo(slug: str, info: dict[str, Any], settings: dict[str, Any]) -> dict[str, Any]:
     """Serialize one registered repository with explicit and effective settings."""
     defaults = _repo_defaults(settings)
@@ -330,6 +340,8 @@ def _serialize_repo(slug: str, info: dict[str, Any], settings: dict[str, Any]) -
     return {
         "slug": slug,
         "repo": info.get("repo"),
+        "forge": _safe_forge(info),
+        "host": info.get("host") if isinstance(info.get("host"), str) else None,
         "url": info.get("url"),
         "path": info.get("path"),
         "default_branch": info.get("default_branch", "main"),
@@ -487,10 +499,35 @@ def cards(
                 entry[key] = _scrub_public(entry[key])
         if isinstance(entry, dict):
             _recheck_workstream_summaries(entry)
+    entries: dict[str, Any] = {}
     for card in result.get("cards") or []:
         _recheck_card_summaries(card)
+        _apply_forge_change(card, entries)
     _kick_summary_drainer()
     return _scrub_public(result)
+
+
+def _apply_forge_change(card: dict[str, Any], entries: dict[str, Any]) -> None:
+    """Forge-neutral ``change`` (``{forge, change_id, url}``) of a card's numbered target, its ``url`` from the
+    registered forge (`ForgeAdapter.change_url`; ``None`` on the local forge) so no client hardcodes github.com."""
+    pr = card.get("pr")
+    if not isinstance(pr, dict) or not isinstance(pr.get("repo"), str):
+        card["change"] = None
+        return
+    key = pr["repo"].strip().lower()
+    if key not in entries:
+        try:
+            entries[key] = _repos.get_repo(pr["repo"])
+        except ValueError:  # an unreadable repos.json is reported by the cards projection itself
+            entries[key] = None
+    entry = entries[key]
+    try:
+        forge = _repos_forge.repo_forge_id(entry)
+    except ValueError:
+        forge = None
+    url = pr.get("url") if entry is None else _repos_forge.change_url(entry, pr.get("number"))
+    pr["url"] = url
+    card["change"] = {"forge": forge, "change_id": pr.get("number"), "url": url}
 
 
 @router.get("/workstreams")
@@ -953,8 +990,8 @@ _PUBLISH_FIELDS = (
 )
 
 
-@router.post("/publish-pr")
-def publish_pr_route(payload: Any = Body(None), profile: Optional[str] = Query(None)):
+@router.post("/publish-change")
+def publish_change_route(payload: Any = Body(None), profile: Optional[str] = Query(None)):
     """Publish a locally verified branch at its exact verified SHA (explicit human confirmation)."""
     body = _require_json_object(payload)
     _reject_unknown_keys(body, _PUBLISH_FIELDS)
@@ -987,7 +1024,7 @@ def publish_pr_route(payload: Any = Body(None), profile: Optional[str] = Query(N
     verification = {k: status.get(k) for k in ("verified", "mode", "consensus", "reason", "panel_id", "base_branch")}
     if refusal is not None:
         _trail.record_transition(
-            "publish_pr",
+            "publish_change",
             workstream=workstream or "",
             repo_slug=repo_slug,
             phase="publish",
@@ -996,7 +1033,7 @@ def publish_pr_route(payload: Any = Body(None), profile: Optional[str] = Query(N
             why=refusal[:500],
             evidence={
                 "repo": full_repo, "branch": branch, "base_branch": base_branch, "head_sha": None,
-                "expected_head_sha": sha, "pr_number": None, "url": None, "draft": draft,
+                "expected_head_sha": sha, "change_id": None, "url": None, "draft": draft,
                 "gate": {"check": "local_verification", "pushed": False, "created": False, "published": False},
                 "verification": verification,
             },
@@ -1020,25 +1057,39 @@ def publish_pr_route(payload: Any = Body(None), profile: Optional[str] = Query(N
     raise HTTPException(status_code=409 if res.get("refused") else 502, detail=public)
 
 
-_MERGE_FIELDS = (
-    "repo", "pr_number", "expected_head_sha", "method", "delete_branch", "allow_patch_continuity",
+_LAND_FIELDS = (
+    "repo", "change_id", "expected_head_sha", "method", "delete_branch", "allow_patch_continuity",
     "allow_stacked_merge", "fetch", "workstream", "card_id", "confirmed",
 )
 
 
-@router.post("/merge-pr")
-def merge_pr_route(payload: Any = Body(None), profile: Optional[str] = Query(None)):
-    """Merge a verified PR at its exact HEAD SHA through the Merge Gate (explicit human confirmation, actor human)."""
+def _require_change_id(body: dict[str, Any], entry: dict[str, Any]) -> Any:
+    """A strict positive change number on a numbered forge, or a branch-name string on the local forge (the domain
+    validates the branch); any other type is a ``422``."""
+    try:
+        local = _repos_forge.repo_forge_id(entry) == "local"
+    except ValueError as exc:
+        raise _unprocessable(str(exc)) from None
+    if local:
+        return _require_clean_str(body, "change_id", required=True)
+    change_id = _require_strict_pos_int(body, "change_id")
+    if change_id is None:
+        raise _unprocessable("change_id is required.")
+    return change_id
+
+
+@router.post("/land-change")
+def land_change_route(payload: Any = Body(None), profile: Optional[str] = Query(None)):
+    """Land a verified Change (PR / MR number, or a local branch) at its exact HEAD SHA through the Merge Gate
+    (explicit human confirmation, actor human)."""
     body = _require_json_object(payload)
-    _reject_unknown_keys(body, _MERGE_FIELDS)
+    _reject_unknown_keys(body, _LAND_FIELDS)
     _require_confirmed(body)
     repo = _require_clean_str(body, "repo", required=True)
-    pr_number = _require_strict_pos_int(body, "pr_number")
-    if pr_number is None:
-        raise _unprocessable("pr_number is required.")
     entry = _registered_repo(str(repo))
     if not isinstance(entry, dict) or not entry.get("slug"):
         raise HTTPException(status_code=404, detail=_scrub_public(f"Repository {repo!r} is not registered."))
+    change_id = _require_change_id(body, entry)
     sha_raw = _require_clean_str(body, "expected_head_sha", required=True)
     if not _validators.is_full_sha(sha_raw or ""):
         raise _unprocessable("expected_head_sha must be a full 40- or 64-character hex commit SHA.")
@@ -1049,10 +1100,13 @@ def merge_pr_route(payload: Any = Body(None), profile: Optional[str] = Query(Non
         ("delete_branch", True), ("allow_patch_continuity", False), ("allow_stacked_merge", False), ("fetch", False))}
     workstream = _validate_workstream_slug(body["workstream"]) if "workstream" in body else None
     card_id = _require_clean_str(body, "card_id")
-    res = _repos.merge_pr(
-        str(entry["slug"]), pr_number, expected_head_sha=str(sha_raw).lower(), method=method,
-        workstream=workstream, card_id=card_id, actor="human", **flags,
-    )
+    try:
+        res = _repos.land_change(
+            str(entry["slug"]), change_id, expected_head_sha=str(sha_raw).lower(), method=method,
+            workstream=workstream, card_id=card_id, actor="human", **flags,
+        )
+    except ValueError as exc:
+        raise _unprocessable(str(exc)) from None
     public = _scrub_public(res)
     if res.get("merged") or res.get("queued"):
         return public

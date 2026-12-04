@@ -19,6 +19,7 @@ from ..git_cli import git_err, parse_status_z
 from ..store_kanban import open_kanban_ro, resolve_kanban_db_path
 from ..validators import normalize_repo
 from ..vocabulary import INACTIVE_CARD_STATUSES, WORKTREE_BUCKETS
+from .forge import FORGE_ERRORS, is_github, repo_forge, repo_identity
 from .git_ops import gh_call_kwargs, gh_repo_arg, is_local_only_repo, repo_host, validate_git_ref
 from .registry import RepoNotFoundError
 
@@ -342,6 +343,8 @@ def _gh_pr_list(full_repo: str) -> tuple[Any, Optional[str]]:
     entry = get_repo(full_repo) or {"repo": full_repo}
     if is_local_only_repo(entry):
         return None, "local-only repository: no pull requests to look up"
+    if not is_github(entry):
+        return _forge_change_list(entry)
     try:
         host = repo_host(entry)
         proc = _facade._run_gh(
@@ -359,6 +362,19 @@ def _gh_pr_list(full_repo: str) -> tuple[Any, Optional[str]]:
         return json.loads(proc.stdout or "[]"), None
     except ValueError:
         return None, "gh pr list returned invalid JSON"
+
+
+def _forge_change_list(entry: dict[str, Any]) -> tuple[Any, Optional[str]]:
+    """Open Changes of a non-GitHub forge in ``gh pr list`` shape (`ForgeAdapter.list_open_changes`).
+
+    shortcut: only open Changes are listed (no merged / closed history), so a worktree whose Change already landed
+    reports no Change; upgrade when the Forge Adapter port grows a state-filtered listing."""
+    try:
+        changes = repo_forge(entry).list_open_changes(repo_identity(entry))
+    except FORGE_ERRORS as exc:
+        return None, f"change listing failed: {exc}"
+    return [{"number": c.change_id, "state": "OPEN", "isDraft": c.draft, "headRefName": c.head_branch, "url": c.url}
+            for c in changes], None
 
 
 def _list_prs_by_branch(full_repo: Optional[str]) -> tuple[dict[str, dict[str, Any]], Optional[str]]:

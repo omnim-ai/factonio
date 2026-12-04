@@ -12,7 +12,8 @@ from ..config import holdout_dir_path
 from ..formal_verification import evaluate_verification_fast_path
 from ..git_cli import run_git
 from ..harness import HOOK_KINDS, REQUIRED_SECTIONS, resolve_holdout_scope
-from ..repos.git_ops import gh_repo_arg, is_local_only_repo, repo_host
+from ..repos.forge import repo_forge, repo_identity
+from ..repos.git_ops import is_local_only_repo
 from ..validators import (
     require_clean_str,
     stamp_token,
@@ -78,7 +79,7 @@ def diff_card_body(
     local: Optional[dict[str, str]] = None,
     unit_line: str = "",
     local_only: bool = False,
-    gh_repo: Optional[str] = None,
+    diff_command: Optional[str] = None,
 ) -> str:
     # Code Check: sees spec + approved design (if any) + PR diff; NEVER given holdout_dir.
     design_line = f"- Approved Design directory: `{design_dir}`\n" if design_dir else ""
@@ -110,7 +111,7 @@ def diff_card_body(
             f"with finding `head_drift`; never verify a moving tip.\n"
             f"{shell_block(cmds['rev_parse'])}"
             f"{diff_step}"
-            f"3. There is no PR: skip `gh pr diff`, `factonio_pr_gate` and GitHub CI. Do not push, create branches "
+            f"3. There is no pull / merge request: skip the forge diff, `factonio_change_gate` and remote CI. Do not push, create branches "
             f"or edit the checkout; run probes in a scratch clone.\n\n"
             f"## Information Barrier\n"
             f"Audit the local diff against `{spec_path}`{design_note}. "
@@ -128,16 +129,20 @@ def diff_card_body(
         f"- Specification: `{spec_path}`\n"
         f"{design_line}\n"
         f"## Information Barrier\n"
-        f"Audit the PR diff (`gh pr diff {pr_number} --repo {gh_repo or full_repo}`) against `{spec_path}`"
+        f"Audit the Change diff (`{diff_command or f'git -C {shlex.quote(repo_path)} diff'}`) against `{spec_path}`"
         f"{design_note}. "
         f"Do not inspect any `holdout/` directory. Return structured metadata with `verdict: pass|reject`, "
         f"`pr_number: {pr_number}`, `repo: {full_repo}`, and `findings: [...]`.\n"
     )
 
 
-def diff_forge_kwargs(repo: Mapping[str, Any]) -> dict[str, Any]:
-    """Code Check card kwargs for the repository's forge: local-only diffs and the GitHub Enterprise ``--repo``."""
-    return {"local_only": is_local_only_repo(repo), "gh_repo": gh_repo_arg(str(repo["repo"]), repo_host(repo))}
+def diff_forge_kwargs(repo: Mapping[str, Any], change_id: Optional[int] = None) -> dict[str, Any]:
+    """Code Check card kwargs for the repository's forge: local-only diffs and the forge's own diff command for
+    ``change_id`` (`ForgeAdapter.card_snippets`: ``gh pr diff`` / ``glab mr diff``, host-pinned)."""
+    diff = None
+    if change_id is not None and not is_local_only_repo(repo):
+        diff = repo_forge(repo).card_snippets(repo_identity(repo), change_id=change_id).view_diff or None
+    return {"local_only": is_local_only_repo(repo), "diff_command": diff}
 
 
 def bb_acceptance_line(spec_path: Path, acceptance_path: Optional[Path]) -> str:
@@ -278,7 +283,7 @@ def local_target_lines(local: dict[str, str]) -> str:
     # The `Local branch target:` stamp is parsed by verification.local_target_from_body; keep the format stable.
     return (
         f"- Local branch target: `{local['branch']}` (base=`{local['base_branch']}`, head=`{local['head_sha']}`)\n"
-        f"- Pull Request: none (unpublished local branch; publish later with `factonio_publish_pr`)\n"
+        f"- Change: none (unpublished local branch; publish later with `factonio_publish_change`)\n"
     )
 
 

@@ -582,15 +582,15 @@ class TestMilestoneHooks(unittest.TestCase):
             tools = _tools()
             queued = FakeGh(_pr(), readback={"state": "OPEN", "mergedAt": None, "baseRefName": "main"})
             with mock.patch("factonio.repos._run_gh", queued):
-                out = json.loads(tools["factonio_merge_pr"]["handler"](
-                    {"repo": "acme/sample", "pr_number": 12, "expected_head_sha": HEAD_SHA, "workstream": "acme-sample-i3"}))
+                out = json.loads(tools["factonio_land_change"]["handler"](
+                    {"repo": "acme/sample", "change_id": 12, "expected_head_sha": HEAD_SHA, "workstream": "acme-sample-i3"}))
             self.assertTrue(out["queued"])
             self.assertEqual(trail.query_metric_snapshots(), [])
 
             merged = FakeGh(_pr(), readback={"state": "MERGED", "mergedAt": "2026-11-25T12:00:00Z", "baseRefName": "main"})
             with mock.patch("factonio.repos._run_gh", merged):
-                out = json.loads(tools["factonio_merge_pr"]["handler"](
-                    {"repo": "acme/sample", "pr_number": 12, "expected_head_sha": HEAD_SHA, "workstream": "acme-sample-i3"}))
+                out = json.loads(tools["factonio_land_change"]["handler"](
+                    {"repo": "acme/sample", "change_id": 12, "expected_head_sha": HEAD_SHA, "workstream": "acme-sample-i3"}))
             self.assertTrue(out["merged"])
             snaps = trail.query_metric_snapshots()
             self.assertEqual(len(snaps), 1)
@@ -601,7 +601,7 @@ class TestMilestoneHooks(unittest.TestCase):
             self.assertEqual(snap["payload"]["extra"]["head_sha"], HEAD_SHA)
             # Factory-wide KPIs, not scoped to the triggering workstream.
             self.assertEqual(snap["workstreams_total"], 3)
-            merge_rows = [r for r in trail.query_decisions(workstream="acme-sample-i3") if r["decision"] == "merge_pr"]
+            merge_rows = [r for r in trail.query_decisions(workstream="acme-sample-i3") if r["decision"] == "land_change"]
             self.assertEqual([r["result"] for r in merge_rows], ["merged", "queued"])
 
             with mock.patch("factonio.trail._connect", side_effect=sqlite3.DatabaseError("file is not a database")):
@@ -1140,8 +1140,8 @@ class TestTrailReadPathsKeepJournalMode(unittest.TestCase):
 
         from factonio import trail
 
-        trail.log_decision("merge_pr", workstream="ws-u", repo_slug="acme/api", phase="merge",
-                           evidence={"pr_number": 7}, result="merged")
+        trail.log_decision("land_change", workstream="ws-u", repo_slug="acme/api", phase="merge",
+                           evidence={"change_id": 7}, result="merged")
         trail.record_metric_snapshot({"trail": {}}, source="manual", workstream="ws-u")
         path = trail.trail_db_path()
         conn = sqlite3.connect(str(path))
@@ -1652,10 +1652,10 @@ class TestMergedPrVerifyParentFolding(unittest.TestCase):
             workstream = "ws-merged-vp"
             _seed_merged_verify_parent_cards(home / "kanban.db", workstream)
             trail.log_decision(
-                "merge_pr",
+                "land_change",
                 workstream=workstream,
                 repo_slug="omnim-ai/factonio",
-                evidence={"repo": "omnim-ai/factonio", "pr_number": 192},
+                evidence={"repo": "omnim-ai/factonio", "change_id": 192},
                 result="merged",
             )
             res = metrics.thread_cards(home / "kanban.db", workstream=workstream)
@@ -1901,7 +1901,7 @@ class TestSingleSnapshotHistoryAndUnwindowedKpi(unittest.TestCase):
             trail.log_decision("spawn_verify", workstream="ws", phase="verify",
                                evidence={"blackbox_mode": "mechanical_only", "verify_code_task_id": "t_d"})
             bulk_trail_rows(trail.trail_db_path(), 600, workstream="ws")
-            self.assertEqual(trail.query_decisions(workstream="ws", phase="verify", limit=500)[-1]["decision"], "pr_gate")
+            self.assertEqual(trail.query_decisions(workstream="ws", phase="verify", limit=500)[-1]["decision"], "change_gate")
             rows = kpi._mechanical_checks_rows(workstream="ws", since=None, trail_db=None)
             self.assertEqual([(r["_row_workstream"], r["verify_code_task_id"]) for r in rows], [("ws", "t_d")])
 

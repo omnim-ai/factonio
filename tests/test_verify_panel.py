@@ -563,19 +563,19 @@ class TestPanelSpawn(unittest.TestCase):
             self.assertIn("panel_models", props)
             handler = tools["factonio_spawn_verify"]["handler"]
             bad = json.loads(handler({
-                "repo": "acme/svc", "workstream": "t-tool", "pr_number": 3, "rigor": "high",
+                "repo": "acme/svc", "workstream": "t-tool", "change_id": 3, "rigor": "high",
                 "panel_models": ROUTED_SAME_VENDOR,
             }))
             self.assertFalse(bad["ok"])
             self.assertIn("single vendor family", bad["error"])
             res = json.loads(handler({
-                "repo": "acme/svc", "workstream": "t-tool", "pr_number": 3, "rigor": "high",
+                "repo": "acme/svc", "workstream": "t-tool", "change_id": 3, "rigor": "high",
                 "panel_models": ["anthropic/claude-opus-4-6", {"provider": "google", "model": "gemini-2.5-pro"}],
             }))
             self.assertTrue(res["ok"], res)
             self.assertEqual(res["panel"]["vendors"], ["anthropic", "google"])
             self.assertEqual(res["panel"]["source"], "override")
-            std = json.loads(handler({"repo": "acme/svc", "workstream": "t-tool", "pr_number": 4}))
+            std = json.loads(handler({"repo": "acme/svc", "workstream": "t-tool", "change_id": 4}))
             self.assertEqual((std["rigor"], std["panel"]), ("standard", None))
 
 
@@ -988,7 +988,7 @@ class TestEvaluatePanel(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertEqual(json.loads(text)["consensus"], "inconclusive")
             self.assertEqual(_trail_rows("verify_panel_consensus"), [])
-            code, text, _ = run("panel", "--workstream", "t-cli", "--pr", "21", "--record")
+            code, text, _ = run("panel", "--workstream", "t-cli", "--change", "21", "--record")
             self.assertEqual(code, 0)
             self.assertIn(f"INCONCLUSIVE: Verification Panel {pid} acme/svc#21 (merge blocked)", text)
             self.assertIn("| verify-code     |", text)

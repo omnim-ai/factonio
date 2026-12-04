@@ -177,16 +177,16 @@ class TestPrGateParity(_Base):
         gh = FakeGh(failed=("unit",))
         with mock.patch("factonio.repos._run_gh", gh):
             gate = inspect_pr_gate(REPO, 21, workstream=WORKSTREAM, card_id="t_dom", actor="orchestrator")
-            self.assertEqual(len(_rows("pr_gate")), 1)
-            code, _ = _cli("--json", "pr-gate", REPO, "21")
-            self.assertEqual(len(_rows("pr_gate")), 2)
+            self.assertEqual(len(_rows("change_gate")), 1)
+            code, _ = _cli("--json", "change-gate", REPO, "21")
+            self.assertEqual(len(_rows("change_gate")), 2)
             with mock.patch.dict(os.environ, {"HERMES_TENANT": WORKSTREAM, "HERMES_KANBAN_TASK": "t_tool"}):
-                out = _tool("factonio_pr_gate")({"repo": REPO, "pr_number": 21})
+                out = _tool("factonio_change_gate")({"repo": REPO, "change_id": 21})
         self.assertFalse(gate["ready_to_merge"])
         self.assertEqual(code, 1, "a blocked gate still exits 1")
         self.assertEqual(out["blocker_category"], "ci_failed")
 
-        domain, cli, tool = _rows("pr_gate")
+        domain, cli, tool = _rows("change_gate")
         self.assertTrue(TRAIL_KEYS <= set(domain))
         self.assertEqual(self._expected(domain), self._expected(cli))
         self.assertEqual(self._expected(domain), self._expected(tool))
@@ -195,7 +195,7 @@ class TestPrGateParity(_Base):
             ("blocked", "gate", "acme-sample", "Failed checks: unit (failure)"),
         )
         self.assertEqual(domain["evidence"], {
-            "pr_number": 21, "head_sha": SHA_A, "blocker_category": "ci_failed",
+            "change_id": 21, "head_sha": SHA_A, "url": f"https://github.com/{REPO}/pull/21", "blocker_category": "ci_failed",
             "checks_passed": 1, "checks_failed": 1, "checks_pending": 0,
         })
         self.assertEqual((domain["workstream"], domain["card_id"], domain["actor"]), (WORKSTREAM, "t_dom", "orchestrator"))
@@ -209,23 +209,23 @@ class TestPrGateParity(_Base):
         with mock.patch("factonio.repos._run_gh", FakeGh()):
             self.assertTrue(inspect_pr_gate(REPO, 21, record_trail=False)["ok"])
             self.assertTrue(inspect_stack_gate(REPO, [22, 21], record_trail=False)["ok"])
-        self.assertEqual(_rows("pr_gate"), [])
+        self.assertEqual(_rows("change_gate"), [])
 
     def test_stack_gate_records_one_row_not_one_per_pr(self):
         from factonio.repos import inspect_stack_gate
 
         with mock.patch("factonio.repos._run_gh", FakeGh()):
             stack = inspect_stack_gate(REPO, [22, 21], workstream=WORKSTREAM)
-            code, _ = _cli("--json", "pr-gate", REPO, "--stack", "22,21")
-            tool = _tool("factonio_pr_gate")({"repo": REPO, "stack_pr_numbers": [22, 21], "workstream": WORKSTREAM})
+            code, _ = _cli("--json", "change-gate", REPO, "--stack", "22,21")
+            tool = _tool("factonio_change_gate")({"repo": REPO, "stack_change_ids": [22, 21], "workstream": WORKSTREAM})
         self.assertEqual(stack["order"], [21, 22])
         self.assertEqual((code, tool["order"]), (0, [21, 22]))
-        rows = _rows("pr_gate")
+        rows = _rows("change_gate")
         self.assertEqual(len(rows), 3, "one row per stack call, none for the per-PR inspections")
         for row in rows:
             self.assertEqual((row["result"], row["phase"]), ("ready", "gate"))
             self.assertEqual(row["why"], "All stacked PRs clear every merge gate category")
-            self.assertEqual(row["evidence"]["stack_pr_numbers"], [22, 21])
+            self.assertEqual(row["evidence"]["stack_change_ids"], [22, 21])
             self.assertEqual(row["evidence"]["order"], [21, 22])
         self.assertEqual([r["workstream"] for r in rows], [WORKSTREAM, "", WORKSTREAM])
 
@@ -234,8 +234,8 @@ class TestPrGateParity(_Base):
 
         with self.assertRaises(ValueError):
             inspect_stack_gate(REPO, [])
-        self.assertFalse(_tool("factonio_pr_gate")({"repo": REPO, "stack_pr_numbers": "21"})["ok"])
-        self.assertEqual(_rows("pr_gate"), [])
+        self.assertFalse(_tool("factonio_change_gate")({"repo": REPO, "stack_change_ids": "21"})["ok"])
+        self.assertEqual(_rows("change_gate"), [])
 
 
 class TestMergeParity(_Base):
@@ -244,17 +244,17 @@ class TestMergeParity(_Base):
 
         with mock.patch("factonio.repos._run_gh", FakeGh()), auto_policy_gate():
             res = merge_pr(REPO, 21, expected_head_sha=SHA_A, workstream=WORKSTREAM, card_id="t_m", actor="orchestrator")
-            tool = _tool("factonio_merge_pr")({"repo": REPO, "pr_number": 21, "expected_head_sha": SHA_A, "workstream": WORKSTREAM})
+            tool = _tool("factonio_land_change")({"repo": REPO, "change_id": 21, "expected_head_sha": SHA_A, "workstream": WORKSTREAM})
         self.assertTrue(res["merged"] and tool["merged"])
-        self.assertEqual(_rows("pr_gate"), [], "merge's internal gate inspection never records a pr_gate row")
-        domain, via_tool = _rows("merge_pr")
+        self.assertEqual(_rows("change_gate"), [], "merge's internal gate inspection never records a pr_gate row")
+        domain, via_tool = _rows("land_change")
         for row in (domain, via_tool):
             self.assertEqual((row["result"], row["phase"], row["repo_slug"]), ("merged", "merge", "acme-sample"))
             self.assertEqual(row["evidence"], {
-                "pr_number": 21, "head_sha": SHA_A, "expected_head_sha": SHA_A, "method": "squash",
-                "url": f"https://github.com/{REPO}/pull/21",
+                "change_id": 21, "repo": REPO, "head_sha": SHA_A, "expected_head_sha": SHA_A, "landed_sha": None,
+                "method": "squash", "delete_branch": True, "merged": True, "url": f"https://github.com/{REPO}/pull/21",
             })
-            self.assertEqual(row["why"], "PR #21 merged")
+            self.assertEqual(row["why"], "Change #21 merged")
         self.assertEqual((domain["card_id"], via_tool["card_id"]), ("t_m", ""))
         self.assert_audit_has_no_gate_loosening()
 
@@ -272,10 +272,10 @@ class TestMergeParity(_Base):
         self.assertFalse(stale["ok"])
         self.assertEqual((bogus["ok"], bogus["merged"], bogus["queued"]), (False, False, False))
         self.assertEqual(bogus_gh.calls, [], "an invalid method fails closed before any gh call")
-        refused_stacked, refused_stale, refused_method = _rows("merge_pr")
+        refused_stacked, refused_stale, refused_method = _rows("land_change")
         self.assertEqual(refused_stacked["result"], "refused")
         self.assertEqual(
-            refused_stacked["why"], "Refused stacked PR #22 on 'feat/a': merge the stack bottom-up and restack"
+            refused_stacked["why"], "Refused stacked Change #22 on 'feat/a': merge the stack bottom-up and restack"
         )
         self.assertNotIn("allow_stacked_merge", json.dumps(refused_stacked))
         self.assertIn("HEAD mismatch", refused_stale["why"])
@@ -286,7 +286,7 @@ class TestMergeParity(_Base):
         with mock.patch("factonio.repos._run_gh", FakeGh()):
             forced = merge_pr(REPO, 22, allow_stacked_merge=True, workstream=WORKSTREAM)
         self.assertTrue(forced["merged"])
-        override = _rows("merge_pr")[-1]
+        override = _rows("land_change")[-1]
         self.assertIs(override["evidence"]["allow_stacked_merge"], True)
         audit = trail.audit_trail_evidence()
         self.assertEqual(audit["counts"]["gate_loosening"], 1, "a real override is still flagged")
@@ -296,11 +296,11 @@ class TestMergeParity(_Base):
 
         with mock.patch("factonio.repos._run_gh", FakeGh()):
             inspect_pr_patch_id(REPO, 21)
-            self.assertEqual(_rows("pr_gate"), [])
+            self.assertEqual(_rows("change_gate"), [])
             restacked = restack_pr(REPO, 21, dry_run=True, workstream=WORKSTREAM)
         self.assertEqual(restacked["old_head_sha"], SHA_A, "restack inspected the live PR gate")
-        self.assertEqual(len(_rows("restack_pr")), 1, "restack records only its own row")
-        self.assertEqual(_rows("pr_gate"), [])
+        self.assertEqual(len(_rows("restack_change")), 1, "restack records only its own row")
+        self.assertEqual(_rows("change_gate"), [])
 
 
 class TestHarnessAuditParity(_Base):
@@ -429,7 +429,7 @@ class TestMergeWorkstreamInference(_Base):
         snap = mock.MagicMock(wraps=publish_merge.capture_metrics_snapshot)
         with mock.patch("factonio.repos._run_gh", FakeGh()), mock.patch.object(publish_merge, "capture_metrics_snapshot", snap):
             res = merge_pr(REPO, 21, expected_head_sha=SHA_A, **kw)
-        return res, _rows("merge_pr")[-1], snap
+        return res, _rows("land_change")[-1], snap
 
     def _board(self) -> Path:
         return Path(os.environ["HERMES_KANBAN_DB"])
@@ -448,7 +448,7 @@ class TestMergeWorkstreamInference(_Base):
             self.assertTrue(res["merged"])
             self.assertEqual((row["workstream"], row["card_id"]), (self.WS, "t_imp69"), repr(blank))
             self.assertEqual(snap.call_args.kwargs["workstream"], self.WS, "the merge metrics snapshot gets it too")
-        visible = [r for r in trail.query_decisions(limit=50, workstream=self.WS) if r["decision"] == "merge_pr"]
+        visible = [r for r in trail.query_decisions(limit=50, workstream=self.WS) if r["decision"] == "land_change"]
         self.assertEqual(len(visible), 3, "rows are visible to /trail?workstream=<ws>")
 
     def test_explicit_card_id_is_kept_when_workstream_is_inferred(self):

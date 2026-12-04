@@ -123,7 +123,7 @@ def verify_context(repo: dict[str, Any], workstream: str, pr: Optional[int], loc
         "unit": unit,
         "mv_stamps": stamps,
         "mv_evidence": {"mechanical_verify_decision_id": gate.get("decision_id"), "mechanical_verify": mv_summary(gate)} if gate else {},
-        "diff_forge": diff_forge_kwargs(repo),
+        "diff_forge": diff_forge_kwargs(repo, pr),
         "common": {
             "full_repo": full_repo,
             "repo_path": repo_path,

@@ -155,8 +155,8 @@ class TestUpdateCli(unittest.TestCase):
                          ("update", "acme/sample", "--default-rigor", "inherit"),
                          ("add", "acme/sample", "--no-clone", "--gate-verify-on-ci", "never"),
                          ("add", "acme/sample", "--no-clone", "--merge-policy", "auto"),
-                         ("merge-pr", "acme/sample", "7", "--expected-head-sha", sha),
-                         ("publish-pr", "acme/sample", "feat", "--expected-head-sha", sha, "--title", "t")):
+                         ("land-change", "acme/sample", "7", "--expected-head-sha", sha),
+                         ("publish-change", "acme/sample", "feat", "--expected-head-sha", sha, "--title", "t")):
                 with self.subTest(argv=argv), mock.patch("factonio.repos._run_gh") as gh, \
                         mock.patch("factonio.repos._run_git") as git:
                     code, out, _ = run("--json", *argv)
@@ -169,29 +169,29 @@ class TestUpdateCli(unittest.TestCase):
             self.assertEqual(code, 0, out)
             self.assertEqual(_store(home)["acme-sample"]["max_retries"], 4)
 
-    def test_owner_merge_pr_cli_forwards_every_flag_and_exit_code(self):
+    def test_owner_land_change_cli_forwards_every_flag_and_exit_code(self):
         sha = "B" * 40
         with isolated_hermes_home() as home:
             _register(home)
             run = self._cli()
             merged = {"ok": True, "merged": True, "queued": False, "head_sha": sha.lower(), "method": "rebase"}
-            with mock.patch("factonio.commands.merge_pr", return_value=merged) as merge:
-                code, out, _ = run("merge-pr", "acme/sample", "7", "--expected-head-sha", sha, "--method", "rebase",
+            with mock.patch("factonio.commands.land_change", return_value=merged) as merge:
+                code, out, _ = run("land-change", "acme/sample", "7", "--expected-head-sha", sha, "--method", "rebase",
                                    "--keep-branch", "--allow-patch-continuity", "--allow-stacked-merge", "--fetch",
                                    "--workstream", "ten", "--card-id", "t_1")
             self.assertEqual(code, 0, out)
-            self.assertIn("Merged acme/sample#7", out)
+            self.assertIn("Landed acme/sample#7", out)
             merge.assert_called_once_with(
-                "acme/sample", 7, expected_head_sha=sha.lower(), method="rebase", delete_branch=False,
+                "acme/sample", "7", expected_head_sha=sha.lower(), method="rebase", delete_branch=False,
                 allow_patch_continuity=True, allow_stacked_merge=True, fetch=True, workstream="ten", card_id="t_1",
                 actor="cli",
             )
             refused = {"ok": False, "merged": False, "queued": False, "refused": True, "error": "PR failed merge gate"}
-            with mock.patch("factonio.commands.merge_pr", return_value=refused):
-                code, out, _ = run("merge-pr", "acme/sample", "7", "--expected-head-sha", sha, "--json")
+            with mock.patch("factonio.commands.land_change", return_value=refused):
+                code, out, _ = run("land-change", "acme/sample", "7", "--expected-head-sha", sha, "--json")
             self.assertEqual((code, json.loads(out)["refused"]), (1, True))
-            with mock.patch("factonio.commands.merge_pr") as merge:
-                code, out, _ = run("--json", "merge-pr", "acme/sample", "7", "--expected-head-sha", "abc123")
+            with mock.patch("factonio.commands.land_change") as merge:
+                code, out, _ = run("--json", "land-change", "acme/sample", "7", "--expected-head-sha", "abc123")
                 merge.assert_not_called()
             self.assertEqual(code, 1)
             self.assertIn("expected_head_sha", json.loads(out)["error"])

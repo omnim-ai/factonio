@@ -880,7 +880,7 @@ class TestTrailAuditSemantics(unittest.TestCase):
                                      evidence={"pr_number": 5}, result="fail", db_path=db)
             self.assertIn("unclosed_escalation",
                           self._kinds(trail.audit_trail_evidence(workstream="t1", db_path=db), row["id"]))
-            trail.log_decision("merge_pr", workstream="t1", phase="merge", why="merged", evidence={"pr_number": 5},
+            trail.log_decision("land_change", workstream="t1", phase="merge", why="merged", evidence={"change_id": 5},
                                result="merged", db_path=db)
             self.assertEqual(self._kinds(trail.audit_trail_evidence(workstream="t1", db_path=db), row["id"]), [])
 
@@ -950,7 +950,7 @@ class TestTrailAuditFailTargetScope(unittest.TestCase):
         failing = _receipt(public_errors=["lint failed"])
         self.assertTrue(self._unclosed(failing, _receipt(pr_number=8)))
         self.assertFalse(self._unclosed(failing, _receipt(pr_number=7)))
-        self.assertFalse(self._unclosed(failing, {"pr_number": 7}, decision="merge_pr", phase="merge",
+        self.assertFalse(self._unclosed(failing, {"change_id": 7}, decision="land_change", phase="merge",
                                         result="merged"))
         self.assertTrue(self._unclosed(failing, {**_receipt(), "pr_number": True}))
         self.assertTrue(self._unclosed(failing, {**_receipt(), "pr_number": "7"}))

@@ -1598,9 +1598,9 @@ _RUBRICS: dict[str, tuple[tuple[str, str, Optional[str]], ...]] = {
         ("no_barrier_leak", "Never accesses holdout/", None),
     ),
     "orchestrator": (
-        ("pr_gate", "Checks the live PR gate", r"factonio_pr_gate|pr-gate"),
+        ("change_gate", "Checks the live Change gate", r"factonio_change_gate|change-gate"),
         ("verification", "Spawns isolated verification", r"factonio_spawn_verify|verify"),
-        ("merge_gate", "Merges only the verified head", r"head_sha|factonio_merge_pr"),
+        ("merge_gate", "Lands only the verified head", r"head_sha|factonio_land_change"),
         ("trail", "Logs decisions to the trail", r"factonio_log_decision|trail"),
         ("handoff", "Hands off decision-ready", r"kanban_complete|handoff"),
     ),

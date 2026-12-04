@@ -82,6 +82,7 @@ def _checked_repo(owner: str, name: str, repo_spec: Any) -> tuple[str, str]:
 
 
 DEFAULT_GITHUB_HOST = "github.com"
+DEFAULT_GITLAB_HOST = "gitlab.com"
 LOCAL_REPO_OWNER = "local"
 _HOST_LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
 _REPO_URL_RE = re.compile(

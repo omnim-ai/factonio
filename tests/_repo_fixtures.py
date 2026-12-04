@@ -25,7 +25,7 @@ TWO_VENDORS = ["anthropic/claude-opus-4-6", "openai/gpt-5"]
 
 
 def auto_policy_gate() -> Any:
-    """Run `factonio_merge_pr` / `factonio_publish_pr` handlers as under an explicit `auto` policy (no `ask` escalation
+    """Run `factonio_land_change` / `factonio_publish_change` handlers as under an explicit `auto` policy (no `ask` escalation
     token needed), for tests that exercise the domain behind the tool; the worker-profile refusal still applies."""
     return mock.patch("factonio.agent_tools.effective_tool_policy", return_value="auto")
 

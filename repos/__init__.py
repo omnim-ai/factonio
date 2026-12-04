@@ -1,4 +1,4 @@
-"""GitHub repository registration, Hermes Project anchoring, and PR gate operations.
+"""Repository registration (GitHub, GitLab, local), Hermes Project anchoring, and Change gate / land operations.
 
 Public facade for the ``repos/`` subpackage. Every public name and every legacy test seam of the
 former monolithic ``repos.py`` is importable from here. Submodules call the patchable seams
@@ -62,7 +62,7 @@ from .git_ops import (
     verify_patch_continuity,
 )
 from .pr_gate import inspect_pr_gate, inspect_stack_gate
-from .publish_merge import merge_pr, publish_pr
+from .publish_merge import inspect_change_gate, land_change, merge_pr, publish_pr
 from .registry import (
     AGENT_EDITABLE_REPO_FIELDS,
     EDITABLE_REPO_FIELDS,
@@ -89,10 +89,12 @@ __all__ = [
     "audit_worktrees",
     "close_pr",
     "compute_patch_id",
+    "inspect_change_gate",
     "inspect_github_repo",
     "inspect_pr_gate",
     "inspect_pr_patch_id",
     "inspect_stack_gate",
+    "land_change",
     "merge_pr",
     "normalize_repo",
     "owner_only_fields_error",

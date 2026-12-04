@@ -234,7 +234,7 @@ class TestRecallSelection(unittest.TestCase):
                 trail.log_decision("escaped_regression", workstream=f"old-{n}", repo_slug="acme-sample",
                                    phase="escape", why=f"escape {n}", result="recorded")
             for n in range(6):
-                trail.log_decision("pr_gate", workstream=f"old-{n}", repo_slug="acme-sample", phase="gate",
+                trail.log_decision("change_gate", workstream=f"old-{n}", repo_slug="acme-sample", phase="gate",
                                    why=f"blocked {n}", result="blocked")
             res = trail.recall_decisions(repo="acme-sample", limit=4)
             self.assertEqual(res["count"], 4)

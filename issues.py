@@ -18,6 +18,9 @@ from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
 from .config import get_repo
+from .ports import RepoIdentity
+from .registries import FORGE_REGISTRY
+from .repos.forge import repo_forge_id, repo_identity
 from .repos.git_ops import gh_api_args, gh_call_kwargs, is_local_only_repo, local_only_error, repo_host
 from .git_cli import is_git_repo, run_gh, run_git_ro
 from .harness import (
@@ -1250,8 +1253,11 @@ def fetch_open_prs(
 # ---------------------------------------------------------------------------
 
 
-def _resolve_target(repo_spec: str, repo_path: Optional[str | Path]) -> tuple[str, str, Optional[Path], Optional[str]]:
-    """``(full_repo, slug, checkout, host)``; a local-only repository has no issues to read (``ValueError``)."""
+def _resolve_target(
+    repo_spec: str, repo_path: Optional[str | Path],
+) -> tuple[str, str, Optional[Path], Optional[str], Optional[RepoIdentity]]:
+    """``(full_repo, slug, checkout, host, forge_identity)``; ``forge_identity`` is set for a registered non-GitHub
+    forge (read through its `ForgeAdapter`). A local-only repository has no issues to read (``ValueError``)."""
     spec = str(repo_spec or "").strip()
     if not spec:
         raise ValueError("repo is required (registered slug or 'owner/repo')")
@@ -1262,15 +1268,34 @@ def _resolve_target(repo_spec: str, repo_path: Optional[str | Path]) -> tuple[st
         entry = None
     if is_local_only_repo(entry or {"repo": spec}):
         raise ValueError(local_only_error(entry or {"repo": spec}, "GitHub issue intake"))
+    ident = repo_identity(entry) if entry is not None and repo_forge_id(entry) != "github" else None
     host = repo_host(entry)
-    full = str((entry or {}).get("repo") or spec)
-    full, slug = normalize_repo(full)
+    full, slug = (ident.path, ident.slug) if ident else normalize_repo(str((entry or {}).get("repo") or spec))
     path: Optional[Path] = Path(repo_path).expanduser() if repo_path else None
     if path is None and entry and entry.get("path"):
         path = Path(str(entry["path"])).expanduser()
     if path is not None and not path.is_dir():
         path = None
-    return full, slug, path, host
+    return full, slug, path, host, ident
+
+
+def _forge_issue_reads(
+    ident: RepoIdentity, issue_number: Optional[int],
+) -> tuple[Optional[list[dict[str, Any]]], list[dict[str, Any]], bool, list[dict[str, Any]], Optional[str]]:
+    """``(targets, open_issues, issues_truncated, open_changes, change_dedup_reason)`` of a non-GitHub forge via
+    `ForgeAdapter.list_open_issues`. Its open Changes carry no closing references, so linked-Change detection
+    is always reported incomplete and no issue is automated (fail closed)."""
+    rows = FORGE_REGISTRY.get(ident.forge).list_open_issues(ident, limit=_MAX_ISSUE_PAGES * _GH_PAGE_SIZE)
+    issues = [{"number": i.number, "title": i.title, "body": i.body, "labels": list(i.labels), "url": i.url,
+               "html_url": i.url, "state": "open"} for i in rows]
+    truncated = len(rows) >= _MAX_ISSUE_PAGES * _GH_PAGE_SIZE
+    targets = None
+    if issue_number is not None:
+        targets = [i for i in issues if i["number"] == issue_number]
+        if not targets:
+            raise ValueError(f"#{issue_number} is not an open issue on {ident.path}")
+    reason = f"linked-change detection is not available on the {ident.forge} forge"
+    return targets, issues, truncated, [], reason
 
 
 def _is_closed(issue: Mapping[str, Any]) -> bool:
@@ -1462,14 +1487,18 @@ def triage_repo_issues(
         isinstance(issue_number, bool) or not isinstance(issue_number, int) or issue_number <= 0
     ):
         raise ValueError("issue_number must be a positive integer")
-    full, slug, path, host = _resolve_target(repo_spec, repo_path)
+    full, slug, path, host, ident = _resolve_target(repo_spec, repo_path)
 
     wanted_labels = _str_items(labels)
     stl_outside_filter: list[int] = []
-    if issue_number is not None:
-        targets = [fetch_issue(full, int(issue_number), host=host)]
-    open_issues, issues_truncated = _fetch_open_issue_pages(full, host=host)
-    open_prs, pr_dedup_reason = _fetch_open_pr_pages(full, host=host)
+    if ident is not None:
+        forge_targets, open_issues, issues_truncated, open_prs, pr_dedup_reason = _forge_issue_reads(ident, issue_number)
+        targets = forge_targets or []
+    else:
+        if issue_number is not None:
+            targets = [fetch_issue(full, int(issue_number), host=host)]
+        open_issues, issues_truncated = _fetch_open_issue_pages(full, host=host)
+        open_prs, pr_dedup_reason = _fetch_open_pr_pages(full, host=host)
     pr_dedup_truncated = pr_dedup_reason is not None
     if issue_number is None:
         wanted = {w.casefold() for w in wanted_labels}

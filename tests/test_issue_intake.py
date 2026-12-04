@@ -964,7 +964,7 @@ class TestFullShaProvenance(unittest.TestCase):
             handler = ctx.tools["factonio_triage_issues"]["handler"]
             props = ctx.tools["factonio_triage_issues"]["schema"]["parameters"]["properties"]
             self.assertIn("40-char", props["base_sha"]["description"])
-            good = {"action": "verify_existing_fix", "pr_number": 40, "head_sha": HEAD,
+            good = {"action": "verify_existing_fix", "change_id": 40, "head_sha": HEAD,
                     "before_runs": [_run(True, "b1"), _run(True, "b2")], "after_runs": self._after()}
             cases = [
                 {"head_sha": "aaaaaaa"},
@@ -1599,7 +1599,7 @@ class TestToolCliAndBlueprint(unittest.TestCase):
             props = tool["schema"]["parameters"]["properties"]
             self.assertEqual(props["action"]["enum"], ["triage", "verify_existing_fix"])
             for key in ("repo", "issue_number", "labels", "require_opt_in_label", "allowed_authors", "limit",
-                        "pr_number", "head_sha", "before_runs", "after_runs"):
+                        "change_id", "head_sha", "before_runs", "after_runs"):
                 self.assertIn(key, props)
             handler = tool["handler"]
             with mock.patch.object(issues, "_run_gh", TestTriageRepoIssues()._fixture()):
@@ -1607,7 +1607,7 @@ class TestToolCliAndBlueprint(unittest.TestCase):
             self.assertEqual(res["issues"][0]["disposition"], "verify_existing_fix")
 
             res = json.loads(handler({
-                "action": "verify_existing_fix", "repo": "acme/sample", "issue_number": 5, "pr_number": 40,
+                "action": "verify_existing_fix", "repo": "acme/sample", "issue_number": 5, "change_id": 40,
                 "head_sha": HEAD, "before_runs": [_run(True, "1"), _run(True, "2")],
                 "after_runs": [_run(True, "3", sha=HEAD), _run(False, "4", sha=HEAD)],
             }))
@@ -1616,7 +1616,7 @@ class TestToolCliAndBlueprint(unittest.TestCase):
             self.assertEqual((row["decision"], row["result"]), ("issue_intake_verify_fix", "fix_incomplete"))
             self.assertEqual(row["evidence"]["head_sha"], HEAD)
 
-            bad = json.loads(handler({"action": "verify_existing_fix", "pr_number": 40}))
+            bad = json.loads(handler({"action": "verify_existing_fix", "change_id": 40}))
             self.assertFalse(bad["ok"])
             self.assertFalse(json.loads(handler({"action": "explode", "repo": "acme/sample"}))["ok"])
 
@@ -1631,11 +1631,11 @@ class TestToolCliAndBlueprint(unittest.TestCase):
             tool = ctx.tools["factonio_triage_issues"]
             props = tool["schema"]["parameters"]["properties"]
             self.assertEqual(props["required_runs"]["minimum"], 2)
-            for key in ("pr_number", "issue_number", "limit"):
+            for key in ("change_id", "issue_number", "limit"):
                 self.assertEqual(props[key]["minimum"], 1, key)
             self.assertIn("base_sha", props)
             handler = tool["handler"]
-            one_each = {"action": "verify_existing_fix", "pr_number": 40, "head_sha": HEAD,
+            one_each = {"action": "verify_existing_fix", "change_id": 40, "head_sha": HEAD,
                         "before_runs": [_run(True, "1")], "after_runs": [_run(False, "2", sha=HEAD)]}
             for required in (1, 0, True, False, -2, 1.5):
                 res = json.loads(handler({**one_each, "required_runs": required}))
@@ -1643,7 +1643,7 @@ class TestToolCliAndBlueprint(unittest.TestCase):
                 self.assertNotIn("verdict", res)
             two_each = {**one_each, "before_runs": [_run(True, "1"), _run(True, "2")],
                         "after_runs": [_run(False, "3", sha=HEAD), _run(False, "4", sha=HEAD)]}
-            for key, value in (("pr_number", True), ("pr_number", 0), ("issue_number", True), ("issue_number", 0)):
+            for key, value in (("change_id", True), ("change_id", 0), ("issue_number", True), ("issue_number", 0)):
                 res = json.loads(handler({**two_each, key: value}))
                 self.assertFalse(res["ok"], (key, value))
             self.assertEqual(query_decisions(phase="intake"), [], "rejected inputs never log a verdict")
