@@ -106,26 +106,35 @@ def parse_stack_pack_yaml(text: str) -> dict[str, Any]:
     return doc
 
 
+def _ruamel_loader() -> YamlLoader:
+    from ruamel.yaml import YAML
+
+    return YAML(typ="safe", pure=True).load
+
+
+def _pyyaml_loader() -> YamlLoader:
+    import yaml
+
+    return yaml.safe_load
+
+
+def _hermes_loader() -> YamlLoader:
+    from hermes_yaml import safe_load
+
+    return safe_load
+
+
+SAFE_YAML_LOADERS: tuple[Callable[[], YamlLoader], ...] = (_ruamel_loader, _pyyaml_loader, _hermes_loader)
+
+
 def _yaml_loader() -> YamlLoader:
-    """The first installed safe YAML loader (never a C loader), else `parse_stack_pack_yaml`."""
-    try:
-        from ruamel.yaml import YAML
-
-        return YAML(typ="safe", pure=True).load
-    except ImportError:
-        pass
-    try:
-        import yaml
-
-        return yaml.safe_load
-    except ImportError:
-        pass
-    try:
-        from hermes_yaml import safe_load
-
-        return safe_load
-    except ImportError:
-        return parse_stack_pack_yaml
+    """The first installed `SAFE_YAML_LOADERS` loader (never a C loader), else `parse_stack_pack_yaml`."""
+    for factory in SAFE_YAML_LOADERS:
+        try:
+            return factory()
+        except ImportError:
+            continue
+    return parse_stack_pack_yaml
 
 
 def _exact_keys(raw: Any, keys: tuple[str, ...], what: str) -> dict[str, Any]:

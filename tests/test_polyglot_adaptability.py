@@ -654,6 +654,26 @@ class TestUncappedGitDiscovery(unittest.TestCase):
         self.assertEqual(profile["effective_cache_env"]["PIP_CACHE_DIR"], "{cache_dir}/pip")
         self.assertEqual(profile["source_files"], ["app/main.py"])
 
+    def test_detect_repo_profile_prunes_pack_dirs_of_stacks_matched_without_a_root_manifest(self) -> None:
+        from factonio.harness.detect import build_feature_map
+
+        cases = {
+            # python matched only by the `.py` extension scan, no packaging manifest
+            "ext": ({"app.py": "x = 1\n", "htmlcov/generated.py": "y = 2\n"}, "htmlcov", ["app.py"]),
+            # ruby matched only through a nested workspace package (no `.rb` file, no 1-level Gemfile)
+            "workspace": ({"package.json": json.dumps({"name": "m", "workspaces": ["packages/*"]}),
+                           "packages/core/package.json": "{}", "packages/core/Gemfile": "source 'x'\n",
+                           "index.js": "", "tmp/gen.sh": "echo\n"}, "tmp", ["index.js"]),
+        }
+        for name, (files, generated_dir, sources) in cases.items():
+            with isolated_hermes_home() as home, self.subTest(name=name):
+                profile = _profile(_repo(home, name, files))
+                self.assertIn(generated_dir, profile["effective_regenerable_dirs"])
+                self.assertEqual(profile["source_files"], sources)
+                self.assertFalse([f for f in profile["route_sources"].values() if f.startswith(generated_dir)])
+                paths = [p for feature in build_feature_map(profile) for p in feature["paths"]]
+                self.assertNotIn(f"{generated_dir}/**", paths)
+
     def test_detect_repo_profile_fails_closed_on_invalid_manifest_metadata(self) -> None:
         for bad in ({"regenerable_dirs": [".git"]}, {"regenerable_dirs": None}, {"cache_env": {"PATH": "{cache_dir}"}}):
             with isolated_hermes_home() as home, self.subTest(bad=bad):

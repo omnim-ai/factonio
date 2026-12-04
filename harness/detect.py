@@ -490,20 +490,36 @@ def capability_manifests(root: Path, file_set: set[str], pyproject: dict[str, An
     }
 
 
+def without_regenerable(files: list[str], regenerable_dirs: list[str]) -> list[str]:
+    pruned = pruned_path_filter((), regenerable_dirs)
+    return [f for f in files if not pruned(f)]
+
+
 def detect_repo_profile(repo_path: str | Path) -> dict[str, Any]:
     """Detect stack, manifests, entrypoints, CI commands, HTTP routes and CLI commands (stdlib only), plus the
     matched `stack_profiles` and verification `capabilities` (`harness_profiles`; `shutil.which`, no
-    subprocess)."""
+    subprocess). No reported file lies under an ``effective_regenerable_dirs`` entry."""
     root = Path(repo_path).expanduser().resolve()
     if not root.is_dir():
         raise ValueError(f"Repository path {root} is not a directory")
     manifest = harness_stack_metadata(root)
     declared = merge_stack_pack_metadata([], manifest)["regenerable_dirs"]
     files, truncated = list_repo_files(root, regenerable_dirs=declared)
-    # Prune the regenerable dirs of the stacks the manifests alone match before any further detection.
-    prepass = merge_stack_pack_metadata(detect_stack_profiles([], set(files)), manifest)["regenerable_dirs"]
-    pruned = pruned_path_filter((), prepass)
-    files = [f for f in files if not pruned(f)]
+    # Prune the dirs of the stacks the manifests and source extensions match before reading any source; a stack
+    # only later detection matches (a nested workspace package) prunes on a rerun, so the result is a fixpoint.
+    by_ext = {LANG_BY_EXT[ext] for ext in (Path(f).suffix.lower() for f in files) if ext in LANG_BY_EXT}
+    files = without_regenerable(files, merge_stack_pack_metadata(detect_stack_profiles(by_ext, set(files)),
+                                                                 manifest)["regenerable_dirs"])
+    while True:
+        profile = profile_repo_files(root, files, truncated, manifest)
+        kept = without_regenerable(files, profile["effective_regenerable_dirs"])
+        if kept == files:
+            return profile
+        files = kept
+
+
+def profile_repo_files(root: Path, files: list[str], truncated: bool, manifest: dict[str, Any]) -> dict[str, Any]:
+    """The `detect_repo_profile` result over the already listed and pruned ``files``."""
     file_set = set(files)
 
     stack: list[str] = []

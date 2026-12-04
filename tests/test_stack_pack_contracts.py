@@ -73,6 +73,29 @@ class TestBuiltinStackPackLoader(unittest.TestCase):
                               text=True, timeout=60, check=False)
         self.assertEqual((proc.returncode, proc.stdout.strip()), (0, "True 11"), proc.stderr)
 
+    def test_yaml_loader_falls_back_in_order_to_the_stdlib_parser(self) -> None:
+        def ruamel_yaml() -> Any:
+            mod = mock.Mock()
+            mod.YAML.return_value.load = "ruamel-load"
+            return mod
+
+        ruamel = {"ruamel": mock.Mock(), "ruamel.yaml": ruamel_yaml()}
+        pyyaml = {"yaml": mock.Mock(safe_load="pyyaml-load")}
+        hermes = {"hermes_yaml": mock.Mock(safe_load="hermes-load")}
+        missing = {"ruamel": None, "ruamel.yaml": None, "yaml": None, "hermes_yaml": None}
+        cases = [
+            (missing | ruamel | pyyaml | hermes, "ruamel-load"),
+            (missing | pyyaml | hermes, "pyyaml-load"),
+            (missing | hermes, "hermes-load"),
+            (missing, stacks.parse_stack_pack_yaml),
+        ]
+        for modules, expected in cases:
+            with self.subTest(expected=expected), mock.patch.dict(sys.modules, modules):
+                self.assertEqual(stacks._yaml_loader(), expected)
+        with mock.patch.dict(sys.modules, missing | ruamel):
+            stacks._yaml_loader()
+            sys.modules["ruamel.yaml"].YAML.assert_called_with(typ="safe", pure=True)
+
     def test_document_shape_fails_closed(self) -> None:
         good = stacks.parse_stack_pack_yaml((PACK_DIR / "jvm.yaml").read_text(encoding="utf-8"))
         hook = dict(good["default_hooks"][0])
