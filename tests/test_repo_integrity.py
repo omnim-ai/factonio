@@ -280,6 +280,11 @@ class TestCheckRetiredChangeNames(_TmpRepo):
 
 
 class TestMain(unittest.TestCase):
+    def test_expected_skills_match_every_bundled_skill_dir(self) -> None:
+        on_disk = sorted(p.parent.name for p in (PLUGIN_ROOT / "skills").glob("*/SKILL.md"))
+        self.assertEqual(sorted(integrity.EXPECTED_SKILLS), on_disk)
+        self.assertIn("onboard", integrity.EXPECTED_SKILLS)
+
     def run_main(self, root: Path) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
         with mock.patch.object(integrity, "REPO_ROOT", root), \
@@ -299,6 +304,7 @@ class TestMain(unittest.TestCase):
         self.assertIn("ERROR: Missing plugin.yaml\n", err)
         self.assertIn("ERROR: Missing dashboard/manifest.json\n", err)
         self.assertIn("ERROR: Missing skill file: skills/build/SKILL.md\n", err)
+        self.assertIn("ERROR: Missing skill file: skills/onboard/SKILL.md\n", err)
         self.assertIn("ERROR: Missing template: templates/python_architecture_invariants.py\n", err)
         self.assertIn("ERROR: Missing ARCHITECTURE.md\n", err)
 

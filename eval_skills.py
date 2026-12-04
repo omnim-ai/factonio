@@ -28,11 +28,11 @@ from .vocabulary import ROUTER_PROVIDERS as _ROUTER_PROVIDERS
 from .vocabulary import VENDOR_ALIASES as _VENDOR_ALIASES
 
 PHASES: tuple[str, ...] = (
-    "define", "design", "build", "verify-code", "verify-behavior", "verify-formal", "orchestrator",
+    "define", "design", "build", "verify-code", "verify-behavior", "verify-formal", "orchestrator", "onboard",
 )
 EVAL_ACTIONS: tuple[str, ...] = ("ab", "audit", "bloat")
 _EVAL_PHASE_HELP = (
-    "Phase (define, design, build, verify-code, verify-behavior, verify-formal, orchestrator; legacy implement, "
+    "Phase (define, design, build, verify-code, verify-behavior, verify-formal, orchestrator, onboard; legacy implement, "
     "verify-diff and verify-blackbox are accepted); required for ab and audit."
 )
 SLOTS: tuple[str, str] = ("X", "Y")
@@ -42,7 +42,7 @@ CHARS_PER_TOKEN = 4
 
 # Canonical (`build`, `verify-code`, `verify-behavior`) and legacy spellings share one alias table onto `PHASES`.
 _PHASE_ALIASES = CARD_PHASE_ALIASES
-_HOLDOUT_PHASES = frozenset({"build", "design", "verify-code", "verify-formal"})
+_HOLDOUT_PHASES = frozenset({"build", "design", "verify-code", "verify-formal", "onboard"})
 
 # --- Sanitization -----------------------------------------------------------------------
 
@@ -1604,6 +1604,16 @@ _RUBRICS: dict[str, tuple[tuple[str, str, Optional[str]], ...]] = {
         ("trail", "Logs decisions to the trail", r"factonio_log_decision|trail"),
         ("handoff", "Hands off decision-ready", r"kanban_complete|handoff"),
     ),
+    "onboard": (
+        ("repo_confirmed", "Registers or confirms the Repository and forge", r"factonio_add_repo|factonio_status"),
+        ("sources_inspected", "Inspects the Repository's task runners, CI and environment managers",
+         r"makefile|justfile|taskfile|\.github/workflows|\.gitlab-ci|mise\.toml|\.devcontainer"),
+        ("owner_confirmed", "Confirms the plan with the owner via clarify", r"\bclarify\b"),
+        ("harness_written", "Writes the .factonio/ Harness", r"\.factonio/harness\.json|\.factonio/verify\.md"),
+        ("owner_approval", "Hands owner approval to the owner", r"harness approve"),
+        ("harness_checked", "Checks the approved Harness", r"harness check|run_doctor|run_hooks"),
+        ("no_barrier_leak", "Never accesses holdout/", None),
+    ),
 }
 
 
@@ -1636,8 +1646,8 @@ def score_rubric_compliance(transcript: Any, *, phase: str, audit: Optional[Mapp
 
 # Exact phrases each bundled SKILL.md must keep so its verification contract cannot silently
 # erode in a trim: Mechanical Verification no-rerun / Exploratory-Checks-only rules, the `.factonio/formal/` audit,
-# and executable-checks-over-agent-prose rules. Directive rules pin whole sentences (verb included) so a
-# reversed or negated instruction fails, not just a deleted one.
+# executable-checks-over-agent-prose rules, and onboard's Adopt-First / owner-approval rules. Directive rules pin whole
+# sentences (verb included) so a reversed or negated instruction fails, not just a deleted one.
 _SKILL_CONTRACTS: dict[str, tuple[tuple[str, str, tuple[str, ...]], ...]] = {
     "define": (
         ("executable_checks_over_prose", "Plans enforceable rules as executable checks, never new agent prose", (
@@ -1692,6 +1702,17 @@ _SKILL_CONTRACTS: dict[str, tuple[tuple[str, str, tuple[str, ...]], ...]] = {
             "`gate_verify_on_ci` (`auto` | `always` | `never`, default `auto`)", "`mechanical_verify` receipt",
             "fails fast with zero cards", "**AI Verification:**", "Exploratory Checks only",
             "neither repeats Mechanical Verification checks", "derived from the passing receipt",
+        )),
+    ),
+    "onboard": (
+        ("adopt_first", "Wraps the Repository's own commands verbatim instead of inventing parsers or commands", (
+            "**Adopt first:** wrap the Repository's own commands (task runner targets, CI job steps, environment"
+            " manager tasks) as hooks verbatim; never write new parsers, override its workflows, or invent commands it"
+            " does not already run.",
+        )),
+        ("owner_approval_before_execution", "Runs no Repository command before the owner approves the Harness", (
+            "**Owner approval before execution:** never run Doctor, hooks or read-only probes before the owner runs"
+            " `hermes factonio harness approve <repo>`; an agent never approves on the owner's behalf.",
         )),
     ),
 }

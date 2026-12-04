@@ -49,7 +49,7 @@ class TestPluginRegistration(unittest.TestCase):
                 f"Missing aux tasks: {aux_keys}",
             )
 
-            # 2. All 7 bundled skills resolvable as `factonio:<name>`
+            # 2. All 8 bundled skills resolvable as `factonio:<name>`
             expected_skills = {
                 "factonio:orchestrator",
                 "factonio:define",
@@ -58,6 +58,7 @@ class TestPluginRegistration(unittest.TestCase):
                 "factonio:verify-code",
                 "factonio:verify-behavior",
                 "factonio:verify-formal",
+                "factonio:onboard",
             }
             factonio_skills = {name for name in mgr._plugin_skills if name.startswith("factonio:")}
             self.assertEqual(factonio_skills, expected_skills)
@@ -597,6 +598,36 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self.assertNotIn("holdout", ref)
         res = measure_skill_bloat(PLUGIN_ROOT / "skills" / "verify-formal" / "SKILL.md")
         self.assertLess(res["estimated_tokens"], 3000)
+
+    def test_onboard_skill_adopt_first_workflow_contract_and_budget(self):
+        import factonio
+        from factonio import SKILL_NAMES
+        from factonio.eval_skills import measure_skill_bloat, rubric_checks, score_skill_contract
+
+        self.assertIn("onboard", SKILL_NAMES)
+        text = self._read("skills/onboard/SKILL.md")
+        self._assert_all_in(text, (
+            "name: onboard", "## Information Barrier", "Never search for, open, or reference any `holdout/` directory",
+            "`factonio_add_repo`", "`factonio_status`", "`forge`", "`Makefile`", "`justfile`", "`Taskfile.yml`",
+            "`.github/workflows/*.yml`", "`.gitlab-ci.yml`", "`mise.toml`", "`.devcontainer/`", "`clarify`",
+            "`setup_steps`", "`watched_files`", "`cache_env`", "`regenerable_dirs`", "`schema_version: 3`",
+            "`.factonio/harness.json`", "`.factonio/verify.md`", "hermes factonio harness approve <repo>",
+            "hermes factonio harness check <repo> --run-doctor --run-hooks --json", "hermes factonio harness migrate <repo>",
+        ), "onboard skill")
+        steps = [text.index(h) for h in ("### 1. Register or Confirm", "### 2. Inspect", "### 3. Confirm the Plan with",
+                                         "### 4. Write the Thin v3 Harness", "### 5. Hand Off Owner Approval")]
+        self.assertEqual(steps, sorted(steps))
+        self.assertEqual(score_skill_contract("onboard", text)["failed"], [])
+        ref = self._read("skills/onboard/references/onboard-reference.md")
+        self._assert_all_in(ref, ('"schema_version": 3', '"runtime": {"runner": "host"}', '"setup_steps"',
+                                  '"watched_files"', '"cache_env"', '"regenerable_dirs"', "{cache_dir}"), "onboard ref")
+        self.assertNotIn("holdout", ref)
+        self.assertLess(measure_skill_bloat(PLUGIN_ROOT / "skills" / "onboard" / "SKILL.md")["estimated_tokens"], 1500)
+        self.assertEqual([c["id"] for c in rubric_checks("onboard")], [
+            "repo_confirmed", "sources_inspected", "owner_confirmed", "harness_written", "owner_approval",
+            "harness_checked", "no_barrier_leak"])
+        self.assertIn("`factonio:onboard`", factonio.ORCHESTRATOR_PROMPT_SECTION)
+        self.assertLess(len(factonio.ORCHESTRATOR_PROMPT_SECTION), 2900)
 
     def test_verify_diff_mechanical_verify_receipt_and_formal_gate_integrity(self):
         from factonio.eval_skills import score_skill_contract
@@ -1187,7 +1218,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         from factonio import SKILL_NAMES
         from factonio.eval_skills import measure_skill_bloat
 
-        disclosed = {"define", "design", "build", "orchestrator", "verify-behavior", "verify-code"}
+        disclosed = {"define", "design", "build", "orchestrator", "verify-behavior", "verify-code", "onboard"}
         self.assertLessEqual(disclosed, set(SKILL_NAMES))
         for skill in SKILL_NAMES:
             with self.subTest(skill=skill):
@@ -1333,7 +1364,7 @@ def track4_retired_hits(text: str, patterns: tuple[re.Pattern[str], ...] = (TRAC
 class TestCanonicalSkillsAndGlossaryCopy(unittest.TestCase):
     """Bundled skills, worker SOUL and prompts use GLOSSARY.md names; retired skill dirs stay gone."""
 
-    CANONICAL = ("orchestrator", "define", "design", "build", "verify-code", "verify-behavior", "verify-formal")
+    CANONICAL = ("orchestrator", "define", "design", "build", "verify-code", "verify-behavior", "verify-formal", "onboard")
     RETIRED_SKILLS = ("implement", "verify-diff", "verify-blackbox")
     # Retired prose outside code spans, in any casing (headings included); wire values such as
     # `[verify:blackbox]`, `--repo` or `owner/repo` stay legal in backticks and fenced blocks.

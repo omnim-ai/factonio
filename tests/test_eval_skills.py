@@ -811,7 +811,7 @@ class TestFixRound1Cli(unittest.TestCase):
 
     def test_bloat_accepts_skill_directories(self):
         expected = sorted(str(p) for p in (PLUGIN_ROOT / "skills").rglob("SKILL.md"))
-        self.assertEqual(len(expected), 7)
+        self.assertEqual(len(expected), 8)
         with isolated_hermes_home() as home:
             run = TestEvalCli()._cli()
             code, out = run("eval", "bloat", str(PLUGIN_ROOT / "skills"), "--json")
@@ -839,7 +839,7 @@ class TestFixRound1Cli(unittest.TestCase):
             st = self._standalone("bloat", "skills", "--json", home=home)
             sres = json.loads(st.stdout)
             self.assertTrue(sres["ok"], st.stdout + st.stderr)
-            self.assertEqual(len(sres["results"]), 7)
+            self.assertEqual(len(sres["results"]), 8)
             self.assertEqual(st.returncode, 0, st.stderr)
 
     def test_standalone_strict_vendor_and_metadata_labels(self):
@@ -912,7 +912,7 @@ class TestFixRound3BloatExitCodes(unittest.TestCase):
             code, out = run("eval", "bloat", str(PLUGIN_ROOT / "skills"), "--json")
             res = json.loads(out)
             self.assertEqual(code, 0, out)
-            self.assertEqual(len(res["results"]), 7)
+            self.assertEqual(len(res["results"]), 8)
             self.assertTrue(all((r["soft_tokens"], r["hard_tokens"]) == (3000, 4500) for r in res["results"]))
             for r in res["results"]:
                 expected = "over_budget" if r["estimated_tokens"] > 4500 else "warn" if r["estimated_tokens"] > 3000 else "ok"
@@ -939,7 +939,7 @@ class TestFixRound3BloatExitCodes(unittest.TestCase):
                 st = subprocess.run([sys.executable, "-S", str(self.SCRIPT), "bloat", "skills", *extra, "--json"],
                                     capture_output=True, text=True, cwd=str(PLUGIN_ROOT), env=env, timeout=60)
                 self.assertEqual(st.returncode, expect, st.stdout + st.stderr)
-                self.assertEqual(len(json.loads(st.stdout)["results"]), 7)
+                self.assertEqual(len(json.loads(st.stdout)["results"]), 8)
 
 
 class TestFixRound4DefaultLabelRedaction(unittest.TestCase):
@@ -1057,7 +1057,7 @@ class TestFixRound6DefaultIdentityHeadings(unittest.TestCase):
 
 # --- Allowlist-first fail-closed barrier contract (decisions d_708be9862999 / d_7bb5a9480480) ---
 
-HOLDOUT_PHASES = ("implement", "design", "verify-diff", "verify-formal")
+HOLDOUT_PHASES = ("implement", "design", "verify-diff", "verify-formal", "onboard")
 
 
 def _rules(transcript: Any, phase: str) -> list[str]:
@@ -1875,7 +1875,7 @@ class TestSkillContractRubric(unittest.TestCase):
         "define": ["executable_checks_over_prose"], "verify-behavior": ["exploratory_checks_only"],
         "build": ["executable_guards_over_prose", "fail_closed_validation_and_keys"],
         "verify-code": ["mechanical_verify_no_rerun", "formal_gate_integrity", "agent_prose_bloat_audit"],
-        "orchestrator": ["mechanical_verification_gate"],
+        "orchestrator": ["mechanical_verification_gate"], "onboard": ["adopt_first", "owner_approval_before_execution"],
     }
 
     @staticmethod
@@ -1911,13 +1911,13 @@ class TestSkillContractRubric(unittest.TestCase):
     def test_softening_one_contract_phrase_fails_only_that_check_under_every_alias(self):
         from factonio.eval_skills import score_skill_contract
 
-        aliases = {"define": ("define",), "build": ("build", "implement"), "verify-code": ("verify-code", "verify-diff"),
-                   "verify-behavior": ("verify-behavior", "verify:blackbox"), "orchestrator": ("orchestrator",)}
+        aliases = {"build": ("build", "implement"), "verify-code": ("verify-code", "verify-diff"),
+                   "verify-behavior": ("verify-behavior", "verify:blackbox"), "onboard": ("onboard", " Onboard ")}
         for skill in self.CONTRACT_SKILLS:
             text = self._skill(skill)
             for check in score_skill_contract(skill, "")["checks"]:
                 softened = text.replace(check["missing"][0], "worth a comment")
-                for alias in aliases[skill]:
+                for alias in aliases.get(skill, (skill,)):
                     with self.subTest(skill=skill, alias=alias, check=check["id"]):
                         self.assertEqual(score_skill_contract(alias, softened)["failed"], [check["id"]])
 

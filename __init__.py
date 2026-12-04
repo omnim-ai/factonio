@@ -36,6 +36,7 @@ SKILL_NAMES: tuple[str, ...] = (
     "verify-code",
     "verify-behavior",
     "verify-formal",
+    "onboard",
 )
 
 ORCHESTRATOR_PROMPT_SECTION = """## Factonio Software Factory
@@ -51,7 +52,7 @@ Factonio delivers Changes into registered Repositories through Phases: Define, o
 - For risky Changes, `factonio_spawn_verify(rigor="high")` (or `default_rigor: high`) fans out a multi-vendor Verification Panel; land only when `factonio_evaluate_panel` returns `consensus: pass`.
 - For a contested Specification or Design, `factonio_spawn_arena` (opt-in Arena) runs competing cross-vendor candidates plus a judge; track it with `factonio_evaluate_arena`.
 - For an Escaped Regression in verified work, start the fix with `escaped_from=<verify_card_id>`.
-- Bootstrap or refresh a Repository's `.factonio/verify.md` Harness with `factonio_bootstrap_verify` (or `hermes factonio harness init|check|show|audit <repo>`); Verify feeds it to Behavior Check Cards.
+- Onboard a Repository's `.factonio/` Harness with `factonio:onboard`, or `factonio_bootstrap_verify` (`hermes factonio harness init|check|show|audit <repo>`); Verify feeds it to Behavior Check Cards.
 - Triage forge issues via `factonio_triage_issues`.
 - Factory transitions land in the append-only Decision Trail (`trail.db`); log forks, pivots, and merge countersigns with `factonio_log_decision`, and correct a decision by logging a new row with `supersedes_id`.
 """
