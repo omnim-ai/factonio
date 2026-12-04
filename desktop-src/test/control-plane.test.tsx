@@ -407,6 +407,13 @@ function allStrings(node: unknown, out: string[] = []): string[] {
 }
 const holdoutStrings = (node: unknown) => allStrings(node).filter(x => /holdout/i.test(x))
 
+/** Hostname of an http(s) URL string; [] for anything that does not parse as one. */
+function webHost(s: string): string[] {
+  if (!URL.canParse(s)) return []
+  const u = new URL(s)
+  return u.protocol === 'http:' || u.protocol === 'https:' ? [u.hostname] : []
+}
+
 // --- Publish PR -------------------------------------------------------------------------------------
 
 const pubBtn = (tree: unknown) => action(artOf(tree, 't_pimpl'), 'publish-change')
@@ -560,8 +567,9 @@ describe('Publish PR flow', () => {
       rig.pub.impl = () => Promise.resolve({ ...PUB_OK, url })
       const tree = await publishGo(rig, openPublish(rig, t0).tree)
       const links = findAll(modal(tree), byAttr('data-action', 'open-change')).map(h => h.node.props['href'])
-      expect({ pr: readModal(tree).facts?.[0], links, github: allStrings(modal(tree)).filter(x => x.includes('github.com')) })
-        .toEqual(url ? { pr: 'gitlab.internal:8443/grp/sub/factonio/-/merge_requests/47', links: [MR], github: [] } : { pr: '#47', links: [], github: [] })
+      const hosts = [...new Set([...links.map(String), ...allStrings(modal(tree))].flatMap(webHost))]
+      expect({ pr: readModal(tree).facts?.[0], links, hosts })
+        .toEqual(url ? { pr: 'gitlab.internal:8443/grp/sub/factonio/-/merge_requests/47', links: [MR], hosts: ['gitlab.internal'] } : { pr: '#47', links: [], hosts: [] })
     }
   })
 
