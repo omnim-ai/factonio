@@ -659,5 +659,18 @@ class TestHarnessSchemaGlobHardening(unittest.TestCase):
         self.assertTrue(hs.glob_matches("*a*b*c", "xaybzc"))  # 3 star runs: the linear path
         self.assertFalse(hs.glob_matches("*a*b*c", "xay/bzc"))
 
+class TestHarnessSchemaPrunedPathHardening(unittest.TestCase):
+    def test_pruned_path_filter_skip_dirs_single_segment_and_nested_regenerable_dirs(self) -> None:
+        pruned = hs.pruned_path_filter({"node_modules"}, iter(["out", "gen/proto"]))
+        cases = {"node_modules/a.js": True, "pkg/node_modules/a.js": True, "node_modules": False, "out/x": True,
+                 "a/out/x": True, "out": False, "outer/x": False, "gen/proto/x.py": True, "gen/proto/": True,
+                 "gen/proto": False, "gen/protos/x": False, "sub/gen/proto/x": False, "gen/x": False, "a/b/c.py": False}
+        for rel, want in cases.items():
+            with self.subTest(rel=rel):
+                self.assertIs(pruned(rel), want)
+        self.assertFalse(hs.pruned_path_filter(())("a/b/c"))
+        self.assertTrue(hs.pruned_path_filter((), ["a/b"])("a/b/c"))
+
+
 if __name__ == "__main__":
     unittest.main()

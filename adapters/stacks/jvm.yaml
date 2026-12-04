@@ -1,0 +1,26 @@
+# Built-in `jvm` Stack Pack: declarative fallback metadata loaded by adapters/stacks/__init__.py.
+# Strict grammar: every string is double-quoted (see `parse_stack_pack_yaml`).
+id: "jvm"
+label: "JVM (Java / Kotlin)"
+stack_tokens: ["jvm"]
+manifests: ["pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradlew"]
+optional_hooks: true
+default_hooks:
+  - name: "lint-jvm"
+    kind: "static_check"
+    command: "mvn -B checkstyle:check"
+    category: "code_health_tools"
+    capability: "checkstyle"
+    description: "Checkstyle rules over the JVM sources."
+    optional: true
+  - name: "property-tests-jvm"
+    kind: "property_test"
+    command: "mvn -B test"
+    category: "property_frameworks"
+    capability: "jqwik"
+    description: "jqwik properties run by the build's test task."
+    optional: true
+cache_env:
+  GRADLE_USER_HOME: "{cache_dir}/gradle"
+regenerable_dirs: ["target", "build", ".gradle"]
+mutation_template: "mvn -B org.pitest:pitest-maven:mutationCoverage"

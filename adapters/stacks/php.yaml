@@ -1,0 +1,19 @@
+# Built-in `php` Stack Pack: declarative fallback metadata loaded by adapters/stacks/__init__.py.
+# Strict grammar: every string is double-quoted (see `parse_stack_pack_yaml`).
+id: "php"
+label: "PHP"
+stack_tokens: ["php"]
+manifests: ["composer.json", "composer.lock"]
+optional_hooks: true
+default_hooks:
+  - name: "typecheck-php"
+    kind: "static_check"
+    command: "vendor/bin/phpstan analyse"
+    category: "typecheckers"
+    capability: "phpstan"
+    description: "PHPStan static analysis."
+    optional: true
+cache_env:
+  COMPOSER_CACHE_DIR: "{cache_dir}/composer"
+regenerable_dirs: ["vendor", "var/cache"]
+mutation_template: "vendor/bin/infection"

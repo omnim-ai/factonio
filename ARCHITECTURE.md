@@ -91,10 +91,16 @@ production component, and an unmapped component fails closed.
 | Config & Storage | Settings, `trail.db` and `summaries.db` stores | Owns persistence; fails closed on corrupt or unreadable stores |
 | Pure Core | Verification, Formal Check, Harness, Arena, metrics | Decisions and state transitions; I/O imports only under the shrink-only `PURE_CORE_RATCHET` |
 | Domain Operations | Repositories, Orchestrator, issues, watchdog, summary hooks | Compose core decisions with forge and storage effects |
-| Adapters | CLI, agent tools, Dashboard router, forge adapters, root `__init__` | Gather inputs, call the core, render; no shadow policy |
+| Adapters | CLI, agent tools, Dashboard router, forge adapters, Stack Packs, root `__init__` | Gather inputs, call the core, render; no shadow policy |
 
 Forge adapters ([adapters/](adapters/__init__.py)) are registered explicitly in code and reached only through
-`registries.FORGE_REGISTRY` and the `ports.ForgeAdapter` protocol, never imported by core modules.
+`registries.FORGE_REGISTRY` and the `ports.ForgeAdapter` protocol, never imported by core modules. The declarative
+Stack Packs ([adapters/stacks/](adapters/stacks/__init__.py)) are the checked-in `*.yaml` files named in its
+`BUILTIN_STACK_PACK_FILES` tuple (never a directory glob), decoded by a safe YAML loader or its strict stdlib
+fallback, validated by `registries.validate_stack_pack` and registered once into `registries.STACK_PACK_REGISTRY`
+as immutable `ports.StackPack` records. [harness_profiles.py](harness_profiles.py) derives stack profiles, fallback
+hooks, mutation templates, `cache_env` and `regenerable_dirs` from that registry with zero I/O, reaching Foundation
+through `registries` alone so it stays at one efferent component under the Stable Dependencies check.
 
 ### Desktop layers
 
@@ -112,10 +118,10 @@ index.tsx -> views/ -> components/ -> api/ -> pure/ | styles/ | types/
 | Seam | Owns | Never |
 | --- | --- | --- |
 | [vocabulary.py](vocabulary.py) | Canonical Phase, policy, Verdict and Workstream vocabularies and barrier text helpers | Redefine a vocabulary elsewhere |
-| [validators.py](validators.py) | Boundary validation and identifier normalization (`FULL_SHA_RE`) | Coerce invalid input in an adapter |
+| [validators.py](validators.py) | Boundary validation and identifier normalization (`FULL_SHA_RE`, `cache_env`, `regenerable_dirs`) | Coerce invalid input in an adapter |
 | [git_cli.py](git_cli.py) | Every `git` / `gh` / `glab` subprocess call | Shell strings or ad hoc `subprocess` calls |
 | [store_kanban.py](store_kanban.py) | Locating and opening `kanban.db` read-only; `tenant` -> `workstream` translation | Raw Kanban DML from Factonio |
-| [ports.py](ports.py) + [registries.py](registries.py) | Forge Adapter protocol, normalized shapes and explicit registries | Runtime plugin discovery or core imports of concrete adapters |
+| [ports.py](ports.py) + [registries.py](registries.py) | Forge Adapter protocol, `StackPack` records, normalized shapes and explicit registries (`FORGE_REGISTRY`, `STACK_PACK_REGISTRY`) | Runtime plugin discovery or core imports of concrete adapters |
 
 ## Component Map (On-Demand C4 Level 3)
 

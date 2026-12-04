@@ -58,6 +58,7 @@ render = _load("trail.render")
 harness = _load("harness")
 harness_schema = _load("harness.schema")
 harness_profiles = _load("harness_profiles")
+_load("adapters.stacks").register_builtin_stack_packs()  # the synthetic package never runs `__init__` registration
 verification = _load("verification")
 formal = _load("formal_verification")
 live_progress = _load("trail.live_progress")

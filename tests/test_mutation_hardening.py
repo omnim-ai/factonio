@@ -478,7 +478,7 @@ class TestForgePortHardening(unittest.TestCase):
         from factonio import ports
 
         shapes = [v for v in vars(ports).values() if dataclasses.is_dataclass(v)]
-        self.assertEqual(len(shapes), 14)
+        self.assertEqual(len(shapes), 16)
         for shape in shapes:
             self.assertTrue(shape.__dataclass_params__.frozen, shape.__name__)
         defaults = {f"{s.__name__}.{f.name}": f.default for s in shapes for f in dataclasses.fields(s)
@@ -487,7 +487,8 @@ class TestForgePortHardening(unittest.TestCase):
             "RepoIdentity.local_only": False, "ReviewThread.is_review_bot": False, "ChangeState.draft": False,
             "CreateChangeReq.draft": False, "ChangeSummary.draft": False, "LandReq.delete_branch": False,
             "CloseChangeReq.delete_branch": False, "CloseChangeResult.already_closed": False,
-            "DoctorCheck.required": True, "ChangeCheck.optional": False,
+            "DoctorCheck.required": True, "ChangeCheck.optional": False, "StackHookDefault.optional": True,
+            "StackPack.optional_hooks": False,
         })
         repo = ports.RepoIdentity("github", None, "a/b", "a-b")
         with self.assertRaises(dataclasses.FrozenInstanceError):
@@ -1727,6 +1728,148 @@ class TestUnitRetryClosureHardening(unittest.TestCase):
         with self.assertRaises(ValueError) as ctx:
             validators.validate_retry_limit({"clean": [1, b"ok"]})
         self.assertIn("'clean'", str(ctx.exception))
+
+
+class TestCacheEnvAndRegenerableDirsHardening(unittest.TestCase):
+    def test_cache_env_key_blocks_names_prefixes_suffixes_and_secret_markers(self):
+        from factonio import validators as v
+
+        for ok in ("PIP_CACHE_DIR", "A", "A" * 64, "X1_"):
+            self.assertEqual(v.validate_cache_env_key(ok), ok)
+        bad = (None, 1, "", "a", "1A", "A" * 65, "A-B", "PATH", "CC", "HOME", "LD_PRELOAD", "AWS_REGION", "GIT_DIR",
+               "JAVA_OPTS", "X_FLAGS", "MY_KEY", "TOKEN_FILE", "PASSWORDLESS_DIR", "MY_SECRETS_DIR", "CREDENTIALS_PATH",
+               "HOLDOUT_CACHE")
+        for value in bad:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                v.validate_cache_env_key(value)
+        with self.assertRaisesRegex(ValueError, "^cache_env key 'PATH' is a blocked environment variable$"):
+            v.validate_cache_env_key("PATH")
+        with self.assertRaisesRegex(ValueError, "^cache_env key must not contain Information Barrier references$"):
+            v.validate_cache_env_key("HOLDOUT_CACHE")
+
+    def test_cache_env_templates_are_cache_dir_relative(self):
+        from factonio import validators as v
+
+        seg = "a" * 128
+        for ok in ("{cache_dir}", "{cache_dir}/pip", "{cache_dir}/a/.b_c-d", f"{{cache_dir}}/{seg}/{'b' * 127}"):
+            self.assertEqual(v.validate_cache_env_template(ok), ok)
+        bad = (None, 1, "", "{cache}/x", "{cache_dir}x", "{cache_dir}/", "{cache_dir}//x", "{cache_dir}/./x",
+               "{cache_dir}/../x", "{cache_dir}/x/..", "{cache_dir}/a b", "{cache_dir}/a\\b", "{cache_dir}/{x}",
+               "{cache_dir}/$HOME", "{cache_dir}/holdout", "/tmp/x", f"{{cache_dir}}/{seg}/{'b' * 128}", f"{{cache_dir}}/{'a' * 129}")
+        for value in bad:
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                v.validate_cache_env_template(value)
+
+    def test_cache_env_mapping_bounds_and_copy(self):
+        from types import MappingProxyType
+
+        from factonio import validators as v
+
+        env = {f"K{i}": "{cache_dir}" for i in range(v.MAX_CACHE_ENV_ENTRIES)}
+        self.assertEqual(list(v.validate_cache_env(MappingProxyType(env))), list(env))
+        self.assertIsNot(v.validate_cache_env(env), env)
+        for bad in (None, [], "x", env | {"K99": "{cache_dir}"}, {"PATH": "{cache_dir}"}, {"OK": "x"}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                v.validate_cache_env(bad)
+        with self.assertRaisesRegex(ValueError, "^cache_env.OK value must be"):
+            v.validate_cache_env({"OK": "x"})
+
+    def test_regenerable_dirs_are_normalized_and_never_protected(self):
+        from factonio import validators as v
+        from factonio.vocabulary import contains_holdout_reference
+
+        for ok in ("build", "vendor/bundle", ".gradle", ".github", "a" * 128 + "/" + "b" * 127):
+            self.assertEqual(v.validate_regenerable_dir(ok), ok)
+        bad = (None, "", ".", "..", "/abs", "a/", "a//b", "a/./b", "a/../b", "a\\b", "a b", "*.egg", ".git", ".factonio",
+               "a/.git", "x/.factonio/y", "holdout/cases", "a/Holdout", "a" * 128 + "/" + "b" * 128)
+        for value in bad:
+            with self.subTest(value=value), self.assertRaises(ValueError) as ctx:
+                v.validate_regenerable_dir(value)
+            self.assertFalse(contains_holdout_reference(str(ctx.exception)))
+        dirs = [f"d{i}" for i in range(v.MAX_REGENERABLE_DIRS)]
+        self.assertEqual(v.validate_regenerable_dirs(dirs), dirs)
+        self.assertIsNot(v.validate_regenerable_dirs(dirs), dirs)
+        for bad_list in (None, ("a",), "a", dirs + ["x"], ["a", "a"], ["a", ".git"]):
+            with self.subTest(bad=bad_list), self.assertRaises(ValueError):
+                v.validate_regenerable_dirs(bad_list)
+
+
+class TestStackPackRegistryHardening(unittest.TestCase):
+    def _pack(self, pack_id: str = "jvm") -> Any:
+        from factonio.registries import STACK_PACK_REGISTRY
+
+        return STACK_PACK_REGISTRY.get(pack_id)
+
+    def test_register_once_returns_an_equal_record_and_refuses_a_different_one(self):
+        import dataclasses
+
+        from factonio.registries import Registry
+
+        reg: Registry[Any] = Registry("stack_pack", id_re=re.compile(r"[a-z_]+"))
+        first = reg.register_once("js_ts", self._pack("js_ts"))
+        self.assertIs(reg.register_once("js_ts", dataclasses.replace(first)), first)
+        with self.assertRaisesRegex(ValueError, "^conflicting stack_pack adapter for id 'js_ts'"):
+            reg.register_once("js_ts", dataclasses.replace(first, label="JS"))
+        self.assertEqual(reg.id_re.pattern, "[a-z_]+")
+        with self.assertRaisesRegex(ValueError, r"^stack_pack adapter id must match \[a-z_\]\+; got 'a1'$"):
+            reg.register("a1", first)
+
+    def test_validate_stack_pack_accepts_every_builtin_pack(self):
+        from factonio.registries import STACK_PACK_REGISTRY, validate_stack_pack
+
+        for _, pack in STACK_PACK_REGISTRY.items():
+            self.assertIs(validate_stack_pack(pack), pack)
+        self.assertIsNone(self._pack("generic").mutation_template)
+
+    def test_validate_stack_pack_rejects_each_malformed_field(self):
+        import dataclasses
+
+        from factonio.ports import StackHookDefault
+        from factonio.registries import validate_stack_pack
+
+        pack = self._pack()
+        hook = pack.default_hooks[0]
+
+        def with_hook(**changes: Any) -> Any:
+            return dataclasses.replace(pack, default_hooks=(dataclasses.replace(hook, **changes),))
+
+        bad = [
+            "jvm", dataclasses.replace(pack, id=1), dataclasses.replace(pack, id="Jvm"),
+            dataclasses.replace(pack, label=""), dataclasses.replace(pack, label=" x"),
+            dataclasses.replace(pack, label="a\nb"), dataclasses.replace(pack, label="x" * 513),
+            dataclasses.replace(pack, label=1), dataclasses.replace(pack, stack_tokens=["jvm"]),
+            dataclasses.replace(pack, stack_tokens=(1,)), dataclasses.replace(pack, stack_tokens=("J",)),
+            dataclasses.replace(pack, stack_tokens=("a", "a")), dataclasses.replace(pack, manifests=("a/b",)),
+            dataclasses.replace(pack, manifests=("*.",)), dataclasses.replace(pack, default_hooks=[hook]),
+            dataclasses.replace(pack, default_hooks=(hook, hook)), dataclasses.replace(pack, default_hooks=()),
+            dataclasses.replace(pack, optional_hooks=1), dataclasses.replace(pack, default_hooks=("x",)),
+            with_hook(name=1), with_hook(name="Lint"), with_hook(kind="lint"), with_hook(command=""),
+            with_hook(description=""), with_hook(command="a\nb"), with_hook(category="tools"), with_hook(capability=1),
+            with_hook(capability="-x"), with_hook(optional=False), with_hook(optional=1),
+            dataclasses.replace(pack, cache_env={"PATH": "{cache_dir}"}),
+            dataclasses.replace(pack, regenerable_dirs=["target"]), dataclasses.replace(pack, regenerable_dirs=(".git",)),
+            dataclasses.replace(pack, mutation_template=""), dataclasses.replace(pack, mutation_template=1),
+            dataclasses.replace(self._pack("generic"), optional_hooks=True),
+        ]
+        for item in bad:
+            with self.subTest(item=item), self.assertRaises(ValueError):
+                validate_stack_pack(item)
+        longest = dataclasses.replace(pack, label="x" * 512, mutation_template=None,
+                                      default_hooks=(StackHookDefault("a", "custom", "c", "mutation_tools", "0", "d"),))
+        self.assertIs(validate_stack_pack(longest), longest)
+
+    def test_merge_stack_pack_metadata_validates_present_manifest_keys(self):
+        from factonio.registries import merge_stack_pack_metadata
+
+        go = merge_stack_pack_metadata(["go"], {})
+        self.assertEqual(go, {"cache_env": {"GOCACHE": "{cache_dir}/go-build", "GOMODCACHE": "{cache_dir}/go-mod"},
+                              "regenerable_dirs": []})
+        both = merge_stack_pack_metadata(["go"], {"cache_env": {"GOCACHE": "{cache_dir}/g"}, "regenerable_dirs": ["z", "a"]})
+        self.assertEqual(both, {"cache_env": {"GOCACHE": "{cache_dir}/g", "GOMODCACHE": "{cache_dir}/go-mod"},
+                                "regenerable_dirs": ["a", "z"]})
+        for bad in ({"cache_env": None}, {"regenerable_dirs": None}):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                merge_stack_pack_metadata(["go"], bad)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,19 @@
+# Built-in `cpp` Stack Pack: declarative fallback metadata loaded by adapters/stacks/__init__.py.
+# Strict grammar: every string is double-quoted (see `parse_stack_pack_yaml`).
+id: "cpp"
+label: "C / C++"
+stack_tokens: ["cpp"]
+manifests: ["CMakeLists.txt", "meson.build"]
+optional_hooks: true
+default_hooks:
+  - name: "lint-cpp"
+    kind: "static_check"
+    command: "cppcheck --error-exitcode=1 --quiet ."
+    category: "code_health_tools"
+    capability: "cppcheck"
+    description: "cppcheck static analysis."
+    optional: true
+cache_env:
+  CCACHE_DIR: "{cache_dir}/ccache"
+regenerable_dirs: ["build", "builddir", "cmake-build-debug", "cmake-build-release"]
+mutation_template: null

@@ -1,0 +1,26 @@
+# Built-in `elixir` Stack Pack: declarative fallback metadata loaded by adapters/stacks/__init__.py.
+# Strict grammar: every string is double-quoted (see `parse_stack_pack_yaml`).
+id: "elixir"
+label: "Elixir"
+stack_tokens: ["elixir"]
+manifests: ["mix.exs", "mix.lock"]
+optional_hooks: true
+default_hooks:
+  - name: "lint-elixir"
+    kind: "static_check"
+    command: "mix credo --strict"
+    category: "code_health_tools"
+    capability: "credo"
+    description: "Credo checks."
+    optional: true
+  - name: "typecheck-elixir"
+    kind: "static_check"
+    command: "mix dialyzer"
+    category: "typecheckers"
+    capability: "dialyzer"
+    description: "Dialyzer analysis."
+    optional: true
+cache_env:
+  HEX_HOME: "{cache_dir}/hex"
+regenerable_dirs: ["_build", "deps", ".elixir_ls"]
+mutation_template: null

@@ -7,7 +7,7 @@ import json
 import math
 import os
 import re
-from typing import Any, Iterable, Mapping, Optional, Sequence, TypeGuard
+from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, TypeGuard
 
 from ..validators import validate_full_sha, validate_unit_slug
 from ..vocabulary import (
@@ -211,6 +211,20 @@ def glob_matches(pattern: str, rel_path: str) -> bool:
 
 def any_match(patterns: Iterable[str], rel_path: str) -> bool:
     return any(glob_matches(p, rel_path) for p in patterns)
+
+
+def pruned_path_filter(skip_dirs: Iterable[str], regenerable_dirs: Iterable[str] = ()) -> Callable[[str], bool]:
+    """A predicate over repo-relative paths (every ``/``-separated component before the last is a directory, so
+    ``"a/b/"`` names directory ``a/b``): True when a directory component is in ``skip_dirs`` or is a single-segment
+    regenerable dir (at any depth), or when the path lies under a nested regenerable dir (anchored at the root)."""
+    dirs = tuple(regenerable_dirs)
+    nested = tuple(d + "/" for d in dirs if "/" in d)
+    names = frozenset(skip_dirs) | {d for d in dirs if "/" not in d}
+
+    def pruned(rel: str) -> bool:
+        return not names.isdisjoint(rel.split("/")[:-1]) or rel.startswith(nested)
+
+    return pruned
 
 
 # Formal invariants may cover the harness's own files (e.g. `.factonio/model.cfg`), so their inventory keeps

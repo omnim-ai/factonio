@@ -473,3 +473,100 @@ def decision_request_fingerprint(
     payload["evidence"] = dict(evidence or {})
     canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+# `cache_env`: environment variables a Harness may point into an isolated throwaway cache directory. Names that
+# change how a program is found, loaded or executed, or that carry credentials, are refused.
+CACHE_ENV_KEY_RE = re.compile(r"[A-Z][A-Z0-9_]{0,63}")
+BLOCKED_CACHE_ENV_KEYS: frozenset[str] = frozenset({
+    "PATH", "HOME", "USER", "LOGNAME", "SHELL", "PWD", "OLDPWD", "IFS", "ENV", "BASH_ENV", "TMPDIR", "TMP", "TEMP",
+    "PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONUSERBASE", "NODE_OPTIONS", "NODE_PATH", "JAVA_TOOL_OPTIONS",
+    "RUSTFLAGS", "GOFLAGS", "CC", "CXX", "CFLAGS", "CXXFLAGS", "LDFLAGS", "RUBYOPT", "RUBYLIB", "PERL5LIB",
+    "PERL5OPT", "CLASSPATH",
+})
+BLOCKED_CACHE_ENV_PREFIXES: tuple[str, ...] = (
+    "LD_", "DYLD_", "FACTONIO_", "HERMES_", "GIT_", "SSH_", "AWS_", "GITHUB_", "GITLAB_", "OPENAI_", "ANTHROPIC_",
+    "GOOGLE_", "VERTEX_",
+)
+BLOCKED_CACHE_ENV_SUFFIXES: tuple[str, ...] = ("_OPTIONS", "_OPTS", "_FLAGS", "_TOKEN", "_SECRET", "_KEY", "_PASSWORD")
+_SECRET_MARKERS: tuple[str, ...] = ("TOKEN", "SECRET", "PASSWORD", "CREDENTIAL")
+CACHE_DIR_PLACEHOLDER = "{cache_dir}"
+MAX_CACHE_ENV_ENTRIES = 64
+_REL_SEGMENT_RE = re.compile(r"[A-Za-z0-9_.-]{1,128}")
+MAX_REL_PATH_LEN = 256
+MAX_REGENERABLE_DIRS = 64
+# Never regenerable: pruning these would hide the repository itself or its Harness from every check.
+PROTECTED_REPO_DIRS: frozenset[str] = frozenset({".git", ".factonio"})
+
+
+def validate_cache_env_key(value: Any, field: str = "cache_env") -> str:
+    """An uppercase `CACHE_ENV_KEY_RE` environment variable name outside every blocked name, prefix and suffix
+    (loader / interpreter / toolchain switches, Factonio / Hermes / Git / cloud namespaces and credentials)."""
+    if not isinstance(value, str) or CACHE_ENV_KEY_RE.fullmatch(value) is None:
+        raise ValueError(f"{field} key must match {CACHE_ENV_KEY_RE.pattern}; got {_safe_repr(value)}")
+    if contains_holdout_reference(value):
+        raise ValueError(f"{field} key must not contain Information Barrier references")
+    blocked = (
+        value in BLOCKED_CACHE_ENV_KEYS
+        or value.startswith(BLOCKED_CACHE_ENV_PREFIXES)
+        or value.endswith(BLOCKED_CACHE_ENV_SUFFIXES)
+        or any(marker in value for marker in _SECRET_MARKERS)
+    )
+    if blocked:
+        raise ValueError(f"{field} key {_safe_repr(value)} is a blocked environment variable")
+    return value
+
+
+def _rel_segments(value: Any) -> Optional[list[str]]:
+    """The ``/`` segments of a normalized relative path, or None: no empty / ``.`` / ``..`` segment, leading or
+    trailing ``/``, backslash, glob, brace, whitespace, shell metacharacter or Information Barrier reference, at most
+    `MAX_REL_PATH_LEN` long."""
+    if not isinstance(value, str) or len(value) > MAX_REL_PATH_LEN or contains_holdout_reference(value):
+        return None
+    segments = value.split("/")
+    if not all(_REL_SEGMENT_RE.fullmatch(s) and s not in (".", "..") for s in segments):
+        return None
+    return segments
+
+
+def validate_cache_env_template(value: Any, field: str = "cache_env") -> str:
+    """Exactly ``{cache_dir}`` or ``{cache_dir}/<normalized relative path>`` (see `_rel_segments`)."""
+    if value == CACHE_DIR_PLACEHOLDER:
+        return value
+    prefix = CACHE_DIR_PLACEHOLDER + "/"
+    if not isinstance(value, str) or not value.startswith(prefix) or _rel_segments(value[len(prefix):]) is None:
+        raise ValueError(f"{field} value must be {CACHE_DIR_PLACEHOLDER!r} or '{prefix}<relative path>' without "
+                         f"'.', '..', backslashes, braces or shell metacharacters; got {_safe_repr(value)}")
+    return value
+
+
+def validate_cache_env(value: Any, field: str = "cache_env") -> dict[str, str]:
+    """A ``{NAME: template}`` mapping of at most `MAX_CACHE_ENV_ENTRIES` validated entries (a copy, in order)."""
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{field} must be a mapping of environment variable names to templates")
+    if len(value) > MAX_CACHE_ENV_ENTRIES:
+        raise ValueError(f"{field} must declare at most {MAX_CACHE_ENV_ENTRIES} variables")
+    return {validate_cache_env_key(k, field): validate_cache_env_template(v, f"{field}.{k}") for k, v in value.items()}
+
+
+def validate_regenerable_dir(value: Any, field: str = "regenerable_dirs") -> str:
+    """A normalized repository-relative directory (see `_rel_segments`) with no `PROTECTED_REPO_DIRS` segment."""
+    segments = _rel_segments(value)
+    if segments is None:
+        raise ValueError(f"{field} entry must be a normalized repository-relative directory without '.', '..', "
+                         f"globs, backslashes or a leading/trailing '/'; got {_safe_repr(value)}")
+    if PROTECTED_REPO_DIRS.intersection(segments):
+        raise ValueError(f"{field} entry {_safe_repr(value)} must not name .git or .factonio")
+    return value
+
+
+def validate_regenerable_dirs(value: Any, field: str = "regenerable_dirs") -> list[str]:
+    """A list of at most `MAX_REGENERABLE_DIRS` unique `validate_regenerable_dir` entries (a copy, in order)."""
+    if not isinstance(value, list):
+        raise ValueError(f"{field} must be a list of repository-relative directories")
+    if len(value) > MAX_REGENERABLE_DIRS:
+        raise ValueError(f"{field} must declare at most {MAX_REGENERABLE_DIRS} directories")
+    dirs = [validate_regenerable_dir(item, field) for item in value]
+    if len(set(dirs)) != len(dirs):
+        raise ValueError(f"{field} must not repeat a directory")
+    return dirs

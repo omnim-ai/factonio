@@ -1,4 +1,5 @@
-"""Foundation-layer Forge Adapter port: the `ForgeAdapter` protocol and its normalized, immutable data shapes.
+"""Foundation-layer ports: the `ForgeAdapter` protocol, the declarative `StackPack` record and their normalized,
+immutable data shapes.
 
 Stdlib only and zero I/O. Core modules depend on this port (and `registries`), never on a concrete
 ``adapters.forges.*`` module; adapters translate one forge CLI (``gh``, ``glab``, ``git``) into these shapes and
@@ -10,7 +11,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional, Protocol, Union, runtime_checkable
+from types import MappingProxyType
+from typing import Mapping, Optional, Protocol, Union, runtime_checkable
 
 ChangeId = Union[int, str]
 
@@ -262,3 +264,39 @@ class ForgeAdapter(Protocol):
     ) -> ForgeCardSnippets: ...
 
     def doctor_checks(self) -> tuple[DoctorCheck, ...]: ...
+
+
+
+@dataclass(frozen=True)
+class StackHookDefault:
+    """One always-``optional`` fallback hook a `StackPack` scaffolds; a configured ``capability`` of ``category``
+    replaces ``command``."""
+
+    name: str
+    kind: str
+    command: str
+    category: str
+    capability: str
+    description: str
+    optional: bool = True
+
+
+@dataclass(frozen=True)
+class StackPack:
+    """Declarative metadata of one built-in stack (validated by `registries.validate_stack_pack`): detection
+    tokens and manifests (``*.ext`` matches by suffix), fallback hooks (only on ``optional_hooks`` stacks), safe
+    ``cache_env`` templates (frozen into a read-only mapping), ``regenerable_dirs`` pruned from discovery and an
+    optional fallback ``mutation_template``."""
+
+    id: str
+    label: str
+    stack_tokens: tuple[str, ...] = ()
+    manifests: tuple[str, ...] = ()
+    optional_hooks: bool = False
+    default_hooks: tuple[StackHookDefault, ...] = ()
+    cache_env: Mapping[str, str] = field(default_factory=dict, hash=False)  # MappingProxyType is unhashable
+    regenerable_dirs: tuple[str, ...] = ()
+    mutation_template: Optional[str] = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "cache_env", MappingProxyType(dict(self.cache_env)))

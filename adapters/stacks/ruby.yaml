@@ -1,0 +1,19 @@
+# Built-in `ruby` Stack Pack: declarative fallback metadata loaded by adapters/stacks/__init__.py.
+# Strict grammar: every string is double-quoted (see `parse_stack_pack_yaml`).
+id: "ruby"
+label: "Ruby"
+stack_tokens: ["ruby"]
+manifests: ["Gemfile", "Gemfile.lock", "*.gemspec"]
+optional_hooks: true
+default_hooks:
+  - name: "lint-ruby"
+    kind: "static_check"
+    command: "bundle exec rubocop"
+    category: "code_health_tools"
+    capability: "rubocop"
+    description: "RuboCop offenses."
+    optional: true
+cache_env:
+  BUNDLE_USER_CACHE: "{cache_dir}/bundler"
+regenerable_dirs: [".bundle", "vendor/bundle", "tmp"]
+mutation_template: null

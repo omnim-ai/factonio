@@ -56,6 +56,7 @@ from .schema import (
     VERIFY_MD_NAME,
     glob_matches,
     is_str_list,
+    pruned_path_filter,
     schema_deprecation_error,
     str_list,
     validate_hooks,
@@ -153,14 +154,20 @@ def resolve_repo(repo_spec: Any) -> dict[str, Any]:
     )
 
 
-def walk_files(repo_path: Path, skip_dirs: frozenset[str] = SKIP_DIRS) -> tuple[list[str], bool]:
-    """Bounded walk returning POSIX relative paths (skipping vendored/cache dirs)."""
+def walk_files(
+    repo_path: Path, skip_dirs: frozenset[str] = SKIP_DIRS, *, regenerable_dirs: Sequence[str] = (),
+) -> tuple[list[str], bool]:
+    """Bounded walk (`MAX_SCAN_FILES` / `MAX_DEPTH`) returning POSIX relative paths, pruning vendored / cache dirs
+    and ``regenerable_dirs`` (`pruned_path_filter`)."""
     files: list[str] = []
     truncated = False
+    pruned = pruned_path_filter(skip_dirs, regenerable_dirs)
     root_depth = len(repo_path.parts)
     for dirpath, dirnames, filenames in os.walk(repo_path):
-        depth = len(Path(dirpath).parts) - root_depth
-        eligible = sorted(d for d in dirnames if d not in skip_dirs and not d.endswith(".egg-info"))
+        here = Path(dirpath)
+        depth = len(here.parts) - root_depth
+        prefix = "" if depth == 0 else here.relative_to(repo_path).as_posix() + "/"
+        eligible = sorted(d for d in dirnames if not pruned(f"{prefix}{d}/") and not d.endswith(".egg-info"))
         if depth >= MAX_DEPTH:
             truncated = truncated or bool(eligible)
             eligible = []
@@ -168,30 +175,23 @@ def walk_files(repo_path: Path, skip_dirs: frozenset[str] = SKIP_DIRS) -> tuple[
         for name in sorted(filenames):
             if len(files) >= MAX_SCAN_FILES:
                 return files, True
-            files.append((Path(dirpath) / name).relative_to(repo_path).as_posix())
+            files.append(f"{prefix}{name}")
     return files, truncated
 
 
-def list_repo_files(repo_path: Path, skip_dirs: frozenset[str] = SKIP_DIRS) -> tuple[list[str], bool]:
-    """Tracked + untracked (non-ignored) files via read-only git, else a bounded walk."""
+def list_repo_files(
+    repo_path: Path, skip_dirs: frozenset[str] = SKIP_DIRS, *, regenerable_dirs: Sequence[str] = (),
+) -> tuple[list[str], bool]:
+    """Every tracked + untracked (non-ignored) existing file of a Git repository, uncapped (never truncated), outside
+    ``skip_dirs`` and ``regenerable_dirs`` (`pruned_path_filter`); a non-git tree, or a failing read-only
+    ``git ls-files``, falls back to the bounded `walk_files`."""
     if is_git_repo_path(repo_path):
         proc = facade()._git_ro(repo_path, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], timeout=60)
         if proc.returncode == 0:
-            seen: set[str] = set()
-            files: list[str] = []
-            for rel in proc.stdout.split("\0"):
-                if not rel or rel in seen:
-                    continue
-                if any(part in skip_dirs for part in rel.split("/")[:-1]):
-                    continue
-                if not path_exists(repo_path / rel):
-                    continue
-                seen.add(rel)
-                files.append(rel)
-            files.sort()
-            truncated = len(files) > MAX_SCAN_FILES
-            return files[:MAX_SCAN_FILES], truncated
-    return walk_files(repo_path, skip_dirs)
+            pruned = pruned_path_filter(skip_dirs, regenerable_dirs)
+            listed = {rel for rel in proc.stdout.split("\0") if rel and not pruned(rel)}
+            return sorted(rel for rel in listed if path_exists(repo_path / rel)), False
+    return walk_files(repo_path, skip_dirs, regenerable_dirs=regenerable_dirs)
 
 
 def verify_unmatched_globs_git(

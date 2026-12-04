@@ -1,5 +1,5 @@
-"""Large-repository scan truncation: `walk_files` truncation reporting and truncation-aware dead feature_map globs
-in `harness check` / `harness audit` (unbounded read-only git verification, non-git suppression)."""
+"""Large-repository scans: the uncapped Git inventory, bounded non-git `walk_files` truncation reporting and
+truncation-aware dead feature_map globs in `harness check` / `harness audit` (non-git suppression)."""
 
 from __future__ import annotations
 
@@ -101,19 +101,19 @@ class TestLargeGitRepository(unittest.TestCase):
                                  globs={"late": "zz/**", "filler": "a/**", "ghost": "ghost/**"})
             index = (repo / ".git" / "index").read_bytes()
             status = _git(repo, "status", "--porcelain", "-uall")
-            self.assertTrue(runtime.list_repo_files(repo)[1])
+            self.assertEqual(runtime.list_repo_files(repo)[0][-3:], [f"a/f{MAX_SCAN_FILES + 49:05d}.txt", "app.py", "zz/late.py"])
 
             chk = check_harness(str(repo))
             self.assertFalse(chk["valid"])
             self.assertEqual(chk["dead_globs"], [{"feature": "ghost", "glob": "ghost/**"}])
             self.assertIn("feature_map `ghost` glob `ghost/**` matches no files", chk["errors"])
             self.assertFalse(any("zz/**" in e for e in chk["errors"]))
-            self.assertEqual((chk["scan_truncated"], chk["unverified_globs"]), (True, []))
+            self.assertEqual((chk["scan_truncated"], chk["unverified_globs"]), (False, []))
 
             audit = audit_harness(str(repo), record_trail=False)
             self.assertEqual(audit["orphaned_globs"], ["ghost/**"])
             self.assertEqual((audit["drifted"], audit["severity"]), (True, "stale"))
-            self.assertEqual((audit["scan_truncated"], audit["unverified_globs"]), (True, []))
+            self.assertEqual((audit["scan_truncated"], audit["unverified_globs"]), (False, []))
 
             self.assertEqual((repo / ".git" / "index").read_bytes(), index)
             self.assertEqual(_git(repo, "status", "--porcelain", "-uall"), status)
@@ -126,7 +126,7 @@ class TestLargeGitRepository(unittest.TestCase):
             chk = check_harness(str(repo))
             self.assertEqual(chk["dead_globs"], [], chk["errors"])
             self.assertFalse(any("matches no files" in e for e in chk["errors"]))
-            self.assertTrue(chk["scan_truncated"])
+            self.assertFalse(chk["scan_truncated"])
             audit = audit_harness(str(repo), record_trail=False)
             self.assertEqual((audit["orphaned_globs"], audit["unverified_globs"]), ([], []))
 
@@ -134,11 +134,11 @@ class TestLargeGitRepository(unittest.TestCase):
         with isolated_hermes_home() as home:
             repo = _harness_repo(home, git=True, bulk=MAX_SCAN_FILES + 5, globs={"late": "zz/**"})
             manifest = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
-            with mock.patch.object(runtime, "verify_unmatched_globs_git", return_value=(set(), False)):
+            with mock.patch.object(runtime, "list_repo_files", return_value=([], True)), mock.patch.object(
+                    runtime, "verify_unmatched_globs_git", return_value=(set(), False)):
                 verdict = runtime.find_dead_globs(repo, manifest)
             self.assertEqual(verdict["dead"], [])
-            self.assertEqual(verdict["unverified"], [{"feature": "late", "glob": "zz/**"}])
-            self.assertTrue(verdict["scan_truncated"])
+            self.assertEqual((verdict["unverified"], verdict["scan_truncated"]), ([{"feature": "late", "glob": "zz/**"}], True))
 
     def test_git_verification_skips_ignored_deleted_and_skip_dir_paths(self) -> None:
         with isolated_hermes_home() as home:

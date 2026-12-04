@@ -766,7 +766,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("harness", "code_health_and_profiles", "harness_approval", "harness_gates_and_baselines",
               "harness_non_hook_failure_display", "large_repo_scan_truncation", "mechanical_checks",
               "mechanical_verify_git_edges", "mechanical_verify_setup_command", "mutation_and_sensitivity",
-              "polyglot_adaptability", "verify_harness"),
+              "polyglot_adaptability", "stack_pack_contracts", "verify_harness"),
     **_domain("issue-intake", "issue_intake"),
     **_domain("observability", "merged_pr_unit_settlement", "metrics_history", "pre_pr_sequential_unit_folding",
               "recall_and_principles", "tenant_first_cards_pagination", "trail", "trail_package",

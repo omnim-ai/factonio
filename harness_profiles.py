@@ -16,12 +16,15 @@ from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from typing import Any, Callable, Iterable, Mapping, Optional
 
-from .vocabulary import HOOK_KINDS, QUINT_RUN_COMMAND
-
-CAPABILITY_CATEGORIES: tuple[str, ...] = (
-    "typecheckers", "db_schemas", "architecture_linters", "property_frameworks", "code_health_tools",
-    "formal_verifiers", "mutation_tools",
+from .registries import (
+    CAPABILITY_CATEGORIES,
+    HOOK_KINDS,
+    QUINT_RUN_COMMAND,
+    STACK_PACK_REGISTRY,
+    StackPack,
+    merge_stack_pack_metadata as merge_stack_pack_metadata,
 )
+
 DEFAULT_IO_IMPORTS: frozenset[str] = frozenset({
     "subprocess", "socket", "urllib", "http", "sqlite3", "ftplib", "smtplib", "ssl", "shutil", "tempfile",
     "fcntl", "multiprocessing", "asyncio", "webbrowser",
@@ -39,33 +42,36 @@ MUTATION_MANIFEST = ".factonio/mutation_manifest.json"
 _TEST_DIRS = frozenset({"tests", "test", "spec", "__tests__"})
 
 
-@dataclass(frozen=True)
-class StackProfile:
-    id: str
-    label: str
-    stack_tokens: tuple[str, ...]
-    manifests: tuple[str, ...]
+# Stack profiles are the checked-in `StackPack` records in `STACK_PACK_REGISTRY` (registration order).
+StackProfile = StackPack
 
 
-STACK_PROFILES: tuple[StackProfile, ...] = (
-    StackProfile("python", "Python", ("python",),
-                 ("pyproject.toml", "setup.py", "setup.cfg", "requirements.txt", "Pipfile", "Pipfile.lock", "uv.lock",
-                  "poetry.lock")),
-    StackProfile("js_ts", "JavaScript / TypeScript", ("node",),
-                 ("package.json", "tsconfig.json", "pnpm-workspace.yaml", "pnpm-lock.yaml", "yarn.lock", "bun.lock",
-                  "bun.lockb", "package-lock.json")),
-    StackProfile("go", "Go", ("go",), ("go.mod", "go.work")),
-    StackProfile("rust", "Rust", ("rust",), ("Cargo.toml",)),
-    StackProfile("jvm", "JVM (Java / Kotlin)", ("jvm",),
-                 ("pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts", "gradlew")),
-    StackProfile("dotnet", ".NET", ("dotnet",), ("*.sln", "*.csproj", "*.fsproj")),
-    StackProfile("ruby", "Ruby", ("ruby",), ("Gemfile", "Gemfile.lock", "*.gemspec")),
-    StackProfile("php", "PHP", ("php",), ("composer.json", "composer.lock")),
-    StackProfile("elixir", "Elixir", ("elixir",), ("mix.exs", "mix.lock")),
-    StackProfile("cpp", "C / C++", ("cpp",), ("CMakeLists.txt", "meson.build")),
-    StackProfile("generic", "Generic fallback", (), ()),
-)
-OPTIONAL_HOOK_STACKS: tuple[str, ...] = ("jvm", "dotnet", "ruby", "php", "elixir", "cpp")
+def stack_packs() -> tuple[StackPack, ...]:
+    """Every registered `StackPack` in registration order; fails closed when none is registered yet."""
+    packs = tuple(pack for _, pack in STACK_PACK_REGISTRY.items())
+    if not packs:
+        raise RuntimeError("STACK_PACK_REGISTRY is empty: adapters.register_builtin_adapters() has not run")
+    return packs
+
+
+def optional_hook_stacks() -> tuple[str, ...]:
+    """Ids of the stacks whose pack scaffolds always-optional native `default_hooks`."""
+    return tuple(p.id for p in stack_packs() if p.optional_hooks)
+
+
+def __getattr__(name: str) -> Any:
+    """Registry-derived legacy constants, computed on access so they always reflect `STACK_PACK_REGISTRY`."""
+    if name == "STACK_PROFILES":
+        return stack_packs()
+    if name == "OPTIONAL_HOOK_STACKS":
+        return optional_hook_stacks()
+    if name == "_OPTIONAL_STACK_HOOKS":
+        return _optional_stack_hook_rows()
+    if name == "_MUTATION_TEMPLATES":
+        return _mutation_templates()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 # Non-hidden `harness.schema.SKIP_DIRS` (vendored / build output): never a polyglot subproject.
 _VENDOR_DIRS = frozenset({
     "node_modules", "venv", "env", "__pycache__", "dist", "build", "target", "vendor", "coverage", "site-packages",
@@ -262,7 +268,7 @@ def _is_project_dir(name: str) -> bool:
     return bool(name) and name[0] not in ".-" and name not in _TEST_DIRS and name not in _VENDOR_DIRS
 
 
-def matched_manifests(profile: StackProfile, names: Iterable[str]) -> list[str]:
+def matched_manifests(profile: StackPack, names: Iterable[str]) -> list[str]:
     """Sorted ``names`` that are a manifest of ``profile`` (``*.ext`` patterns match by suffix)."""
     exact = {m for m in profile.manifests if not m.startswith("*")}
     suffixes = tuple(m[1:] for m in profile.manifests if m.startswith("*"))
@@ -270,12 +276,12 @@ def matched_manifests(profile: StackProfile, names: Iterable[str]) -> list[str]:
 
 
 def detect_stack_profiles(stack: Iterable[str], file_set: set[str]) -> list[str]:
-    """Matched profile ids in `STACK_PROFILES` order, or ``["generic"]`` when none match: a stack token, a root
+    """Matched profile ids in `stack_packs` order, or ``["generic"]`` when none match: a stack token, a root
     manifest (``*.sln`` style patterns included) or one in a 1-level project subdirectory (`manifest_names`)."""
     tokens = set(stack)
     names = set().union(*manifest_names(file_set).values())
     matched = [
-        p.id for p in STACK_PROFILES
+        p.id for p in stack_packs()
         if p.id != "generic" and (tokens & set(p.stack_tokens) or matched_manifests(p, names))
     ]
     return matched or ["generic"]
@@ -696,7 +702,7 @@ _STACK_COMMANDS: dict[str, Callable[[set[str], Mapping[str, Any]], _Commands]] =
 def stack_commands(stack_id: str, names: Iterable[str], docs: Optional[Mapping[str, Any]] = None) -> _Commands:
     """``{setup, build, test, lint}`` commands of one stack profile for a directory holding ``names`` (plus its
     `dir_markers`; ``docs``: its pre-read `STACK_DOC_NAMES` by file name), or ``{}`` when no manifest of it is there."""
-    profile = next((p for p in STACK_PROFILES if p.id == stack_id), None)
+    profile = next((p for p in stack_packs() if p.id == stack_id), None)
     name_set = set(names)
     if profile is None or stack_id not in _STACK_COMMANDS or not matched_manifests(profile, name_set):
         return {}
@@ -733,7 +739,7 @@ def _dir_names(file_set: Iterable[str], directory: str) -> set[str]:
 
 def _subdir_entry(directory: str, names: set[str], root_stacks: set[str],
                   manifests: Mapping[str, Any]) -> Optional[dict[str, Any]]:
-    stacks = [p for p in STACK_PROFILES if p.id != "generic" and matched_manifests(p, names)]
+    stacks = [p for p in stack_packs() if p.id != "generic" and matched_manifests(p, names)]
     if not stacks or not ({p.id for p in stacks} - root_stacks or names & LOCKFILES):
         return None
     docs = {name: manifests.get(f"{directory}/{name}") for name in STACK_DOC_NAMES}
@@ -754,7 +760,7 @@ def detect_subdir_polyglot(file_set: Iterable[str], workspaces: Iterable[str] = 
     files = set(file_set)
     by_dir = manifest_names(files)
     root_names = by_dir.pop("")
-    root_stacks = {p.id for p in STACK_PROFILES if matched_manifests(p, root_names)}
+    root_stacks = {p.id for p in stack_packs() if matched_manifests(p, root_names)}
     for ws in workspaces:
         safe = _safe_subdir(ws)
         if safe is not None and safe not in by_dir:
@@ -1346,12 +1352,9 @@ def _code_health_hook() -> dict[str, Any]:
                  **CODE_HEALTH_DEFAULTS)
 
 
-# Stack -> fallback mutation template when no mutation tool is configured (always scaffolded optional).
-_MUTATION_TEMPLATES: dict[str, str] = {
-    "python": "mutmut run", "js_ts": "npx --no-install stryker run", "go": "gremlins unleash",
-    "rust": "cargo mutants --in-place", "jvm": f"{_MAVEN} org.pitest:pitest-maven:mutationCoverage",
-    "dotnet": "dotnet stryker", "php": "vendor/bin/infection",
-}
+def _mutation_templates() -> dict[str, str]:
+    """Stack -> fallback pack `mutation_template` when no mutation tool is configured (always scaffolded optional)."""
+    return {p.id: p.mutation_template for p in stack_packs() if p.mutation_template}
 
 
 def _mutation_hook(profile: Mapping[str, Any], files: set[str]) -> dict[str, Any]:
@@ -1366,7 +1369,8 @@ def _mutation_hook(profile: Mapping[str, Any], files: set[str]) -> dict[str, Any
         if tools[0]["name"] == "python-mutation-check" and MUTATION_MANIFEST in files:
             meta["manifest_path"] = MUTATION_MANIFEST
     else:
-        command = next((_MUTATION_TEMPLATES[s] for s in stacks if s in _MUTATION_TEMPLATES), _placeholder("mutation"))
+        templates = _mutation_templates()
+        command = next((templates[s] for s in stacks if s in templates), _placeholder("mutation"))
         ready = False
     return _native("mutation", "mutation", command, ready,
                    "Differential mutation testing of changed code (kill-rate floor vs FACTONIO_BASE_REF).") | meta
@@ -1450,30 +1454,16 @@ def _generic_hooks() -> list[dict[str, Any]]:
     ]
 
 
-# Optional-hook stack native hooks: (stack, hook, kind, capability category, capability, fallback command, description).
-_OPTIONAL_STACK_HOOKS: tuple[tuple[str, str, str, str, str, str, str], ...] = (
-    ("jvm", "lint-jvm", "static_check", "code_health_tools", "checkstyle", f"{_MAVEN} checkstyle:check",
-     "Checkstyle rules over the JVM sources."),
-    ("jvm", "property-tests-jvm", "property_test", "property_frameworks", "jqwik", f"{_MAVEN} test",
-     "jqwik properties run by the build's test task."),
-    ("dotnet", "format-dotnet", "static_check", "code_health_tools", "dotnet-format",
-     "dotnet format --verify-no-changes", "dotnet format verification (no pending edits)."),
-    ("dotnet", "property-tests-dotnet", "property_test", "property_frameworks", "fscheck", "dotnet test",
-     "FsCheck properties run by dotnet test."),
-    ("ruby", "lint-ruby", "static_check", "code_health_tools", "rubocop", "bundle exec rubocop", "RuboCop offenses."),
-    ("php", "typecheck-php", "static_check", "typecheckers", "phpstan", "vendor/bin/phpstan analyse",
-     "PHPStan static analysis."),
-    ("elixir", "lint-elixir", "static_check", "code_health_tools", "credo", "mix credo --strict", "Credo checks."),
-    ("elixir", "typecheck-elixir", "static_check", "typecheckers", "dialyzer", "mix dialyzer", "Dialyzer analysis."),
-    ("cpp", "lint-cpp", "static_check", "code_health_tools", "cppcheck", "cppcheck --error-exitcode=1 --quiet .",
-     "cppcheck static analysis."),
-)
+def _optional_stack_hook_rows() -> tuple[tuple[str, str, str, str, str, str, str], ...]:
+    """Pack `default_hooks` as ``(stack, hook, kind, capability category, capability, fallback command, description)``."""
+    return tuple((p.id, h.name, h.kind, h.category, h.capability, h.command, h.description)
+                 for p in stack_packs() for h in p.default_hooks)
 
 
 def _optional_stack_hooks(profile: Mapping[str, Any], stacks: list[str]) -> list[dict[str, Any]]:
     """Always-optional native hooks of the matched optional-hook stacks (a configured capability's command wins)."""
     hooks: list[dict[str, Any]] = []
-    for stack, name, kind, category, cap_name, fallback, description in _OPTIONAL_STACK_HOOKS:
+    for stack, name, kind, category, cap_name, fallback, description in _optional_stack_hook_rows():
         if stack in stacks:
             cap = _caps(profile, category, cap_name)
             command = str(cap["command"]) if cap.get("configured") and cap.get("command") else fallback

@@ -1,0 +1,15 @@
+# Built-in `js_ts` Stack Pack: declarative fallback metadata loaded by adapters/stacks/__init__.py.
+# Strict grammar: every string is double-quoted (see `parse_stack_pack_yaml`).
+id: "js_ts"
+label: "JavaScript / TypeScript"
+stack_tokens: ["node"]
+manifests: ["package.json", "tsconfig.json", "pnpm-workspace.yaml", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb", "package-lock.json"]
+optional_hooks: false
+default_hooks: []
+cache_env:
+  NPM_CONFIG_CACHE: "{cache_dir}/npm"
+  YARN_CACHE_FOLDER: "{cache_dir}/yarn"
+  PNPM_STORE_DIR: "{cache_dir}/pnpm-store"
+  BUN_INSTALL_CACHE_DIR: "{cache_dir}/bun"
+regenerable_dirs: ["node_modules", "dist", "coverage", ".next", ".nuxt", ".turbo", ".svelte-kit", ".parcel-cache"]
+mutation_template: "npx --no-install stryker run"

@@ -607,5 +607,80 @@ class TestSurfaceDiscovery(unittest.TestCase):
         self.assertEqual(profile["cli_commands"], ["deploy", "legacy", "rtool", "serve", "sync-all"])
 
 
+class TestUncappedGitDiscovery(unittest.TestCase):
+    """`list_repo_files` / `detect_repo_profile`: the full Git inventory past `MAX_SCAN_FILES` / `MAX_DEPTH`, pruned
+    by `SKIP_DIRS` and effective `regenerable_dirs` (single-segment names at any depth, nested paths at the root)."""
+
+    def test_git_inventory_lifts_the_file_and_depth_caps(self) -> None:
+        from factonio.harness import runtime
+
+        deep = "/".join(f"d{i}" for i in range(12)) + "/leaf.py"
+        with isolated_hermes_home() as home, mock.patch.object(runtime, "MAX_SCAN_FILES", 3), \
+                mock.patch.object(runtime, "MAX_DEPTH", 2):
+            repo = _repo(home, "big", {f"src/m{i}.py": "x = 1\n" for i in range(5)} | {deep: "y = 2\n"})
+            _write(repo, "untracked.py", "z = 3\n")
+            files, truncated = runtime.list_repo_files(repo)
+            self.assertEqual((len(files), truncated), (7, False))
+            self.assertIn(deep, files)
+            self.assertIn("untracked.py", files)
+            walked, walk_truncated = runtime.list_repo_files(_repo(home, "plain", {deep: ""}, git=False))
+            self.assertEqual((walked, walk_truncated), ([], True))
+
+    def test_regenerable_dirs_prune_single_segment_names_anywhere_and_nested_paths_at_the_root(self) -> None:
+        from factonio.harness import runtime
+
+        files = {"keep/a.py": "", "out/x.js": "", "pkg/out/y.js": "", "gen/proto/z.py": "", "gen/other/w.py": "",
+                 "sub/gen/proto/v.py": "", "node_modules/m.js": ""}
+        want = ["gen/other/w.py", "keep/a.py", "sub/gen/proto/v.py"]
+        with isolated_hermes_home() as home:
+            for git in (True, False):
+                repo = _repo(home, f"r{git}", files, git=git)
+                with self.subTest(git=git):
+                    listed = runtime.list_repo_files(repo, regenerable_dirs=["out", "gen/proto"])
+                    self.assertEqual(listed, (want, False))
+                    self.assertEqual(len(runtime.list_repo_files(repo)[0]), 6)
+
+    def test_detect_repo_profile_applies_pack_and_manifest_metadata(self) -> None:
+        manifest = {"schema_version": 2, "regenerable_dirs": ["gen"], "cache_env": {"UV_CACHE_DIR": "{cache_dir}/u"}}
+        with isolated_hermes_home() as home:
+            repo = _repo(home, "py", {"pyproject.toml": "[project]\nname = 'p'\n", "app/main.py": "x = 1\n",
+                                      "htmlcov/index.py": "", "gen/g.py": "", ".factonio/harness.json": json.dumps(manifest)})
+            profile = _profile(repo)
+        self.assertEqual(profile["stack_profiles"], ["python"])
+        self.assertEqual(profile["effective_regenerable_dirs"],
+                         sorted([".mypy_cache", ".nox", ".pytest_cache", ".ruff_cache", ".tox", "build", "dist", "gen",
+                                 "htmlcov"]))
+        self.assertEqual(profile["effective_cache_env"]["UV_CACHE_DIR"], "{cache_dir}/u")
+        self.assertEqual(profile["effective_cache_env"]["PIP_CACHE_DIR"], "{cache_dir}/pip")
+        self.assertEqual(profile["source_files"], ["app/main.py"])
+
+    def test_detect_repo_profile_prunes_pack_dirs_of_stacks_matched_without_a_root_manifest(self) -> None:
+        from factonio.harness.detect import build_feature_map
+
+        cases = {
+            # python matched only by the `.py` extension scan, no packaging manifest
+            "ext": ({"app.py": "x = 1\n", "htmlcov/generated.py": "y = 2\n"}, "htmlcov", ["app.py"]),
+            # ruby matched only through a nested workspace package (no `.rb` file, no 1-level Gemfile)
+            "workspace": ({"package.json": json.dumps({"name": "m", "workspaces": ["packages/*"]}),
+                           "packages/core/package.json": "{}", "packages/core/Gemfile": "source 'x'\n",
+                           "index.js": "", "tmp/gen.sh": "echo\n"}, "tmp", ["index.js"]),
+        }
+        for name, (files, generated_dir, sources) in cases.items():
+            with isolated_hermes_home() as home, self.subTest(name=name):
+                profile = _profile(_repo(home, name, files))
+                self.assertIn(generated_dir, profile["effective_regenerable_dirs"])
+                self.assertEqual(profile["source_files"], sources)
+                self.assertFalse([f for f in profile["route_sources"].values() if f.startswith(generated_dir)])
+                paths = [p for feature in build_feature_map(profile) for p in feature["paths"]]
+                self.assertNotIn(f"{generated_dir}/**", paths)
+
+    def test_detect_repo_profile_fails_closed_on_invalid_manifest_metadata(self) -> None:
+        for bad in ({"regenerable_dirs": [".git"]}, {"regenerable_dirs": None}, {"cache_env": {"PATH": "{cache_dir}"}}):
+            with isolated_hermes_home() as home, self.subTest(bad=bad):
+                repo = _repo(home, "bad", {"a.py": "", ".factonio/harness.json": json.dumps(bad)})
+                with self.assertRaises(ValueError):
+                    _profile(repo)
+
+
 if __name__ == "__main__":
     unittest.main()

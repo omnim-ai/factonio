@@ -1,0 +1,11 @@
+# Built-in `generic` Stack Pack: declarative fallback metadata loaded by adapters/stacks/__init__.py.
+# Strict grammar: every string is double-quoted (see `parse_stack_pack_yaml`).
+id: "generic"
+label: "Generic fallback"
+stack_tokens: []
+manifests: []
+optional_hooks: false
+default_hooks: []
+cache_env: {}
+regenerable_dirs: []
+mutation_template: null
