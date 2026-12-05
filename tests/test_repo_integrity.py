@@ -187,6 +187,58 @@ class TestCheckMarkdownLinks(_TmpRepo):
         integrity.check_markdown_links(errors)
         self.assertEqual(errors, ["Broken local link in ARCHITECTURE.md: 'trail/store.py'"])
 
+    def run_check(self) -> list[str]:
+        errors: list[str] = []
+        integrity.check_markdown_links(errors)
+        return errors
+
+    def test_same_and_cross_file_anchors_resolve(self) -> None:
+        self.write("README.md", "# Factonio\n## Quick start\n[g](docs/guide.md#a-heading) [s](#quick-start) [top](#)\n"
+                                "[enc](docs/guide.md#caf%C3%A9-notes) [img](docs/a.png#frag) [blank]( )\n")
+        self.write("docs/guide.md", "# Guide\n## A Heading\n### Café notes\n[back](../README.md#quick-start)\n")
+        self.write("docs/a.png", "")
+        self.assertEqual(self.run_check(), [])
+
+    def test_missing_same_file_cross_file_and_case_mismatched_anchors_fail(self) -> None:
+        self.write("README.md", "## Quick start\n[a](#missing) [b](docs/guide.md#missing) [c](#Quick-Start)\n"
+                                '<a href="docs/guide.md#nope">x</a>\n')
+        self.write("docs/guide.md", "# Guide\n```\n## Missing\n```\n")
+        self.assertEqual(self.run_check(), [
+            "Broken anchor in README.md: '#missing'",
+            "Broken anchor in README.md: 'docs/guide.md#missing'",
+            "Broken anchor in README.md: '#Quick-Start'",
+            "Broken anchor in README.md: 'docs/guide.md#nope'",
+        ])
+
+    def test_links_escaping_the_repository_fail_even_when_the_target_exists(self) -> None:
+        self.write("outside.md", "# Outside\n")
+        self.write("other/outside.md", "# Outside\n")
+        self.root = self.root / "other" / "repo"
+        (self.root / "docs").mkdir(parents=True)
+        os.symlink(self.root.parent.parent / "outside.md", self.root / "docs" / "link.md")
+        self.write("docs/x.md", "[up](../../outside.md) [sym](link.md) [symanchor](link.md#outside)\n")
+        with mock.patch.object(integrity, "REPO_ROOT", self.root):
+            errors = self.run_check()
+        self.assertTrue((self.root / "docs" / "../../outside.md").resolve().is_file())
+        self.assertEqual(errors, [
+            "Local link escapes the repository in docs/x.md: '../../outside.md'",
+            "Local link escapes the repository in docs/x.md: 'link.md'",
+            "Local link escapes the repository in docs/x.md: 'link.md#outside'",
+        ])
+        self.write("docs/x.md", "[gone](../../missing.md)\n")
+        with mock.patch.object(integrity, "REPO_ROOT", self.root):
+            self.assertEqual(self.run_check(), ["Local link escapes the repository in docs/x.md: '../../missing.md'"])
+
+    def test_heading_anchors_follow_github_slug_rules(self) -> None:
+        text = ("# CLI subcommands (`hermes factonio ...`)\n## Docked Right-Sidebar Tab & Settings\n"
+                "## Dup\n## Dup\n## dup\n```bash\n# Fenced\n```\n~~~~\n# Tilde\n~~~\n# Still fenced\n~~~~\n"
+                "### [Linked](x.md) text ##\n#NoSpace\n    # Indented code\n#### snake_case-ok\n")
+        self.assertEqual(integrity.heading_anchors(text), {
+            "cli-subcommands-hermes-factonio-", "docked-right-sidebar-tab--settings", "dup", "dup-1", "dup-2",
+            "linked-text", "snake_case-ok",
+        })
+        self.assertEqual(integrity.heading_anchors("```\n# Unclosed\n"), set())
+
 
 INVARIANTS = 'LAYER_ORDER: tuple[str, ...] = ("Foundation", "Config & Storage", "Adapters")\nMODULE_LAYERS = {}\n'
 VALID_ARCH_DOC = "# Arch\nFoundation, Config & Storage and Adapters.\nRun `python3 tools/generate_arch_map.py`.\n"
@@ -269,11 +321,19 @@ class TestCheckRetiredChangeNames(_TmpRepo):
         self.write("ARCHITECTURE.md", "# Arch\n`harness`, `merge-pr`\n")
         self.write("docs/notes.md", "factonio_merge_pr is out of scope\n")
         errors = self.run_check()
-        self.assertEqual(len(errors), 4, errors)
+        self.assertEqual(len(errors), 5, errors)
+        self.assertIn("docs/notes.md:1: factonio_merge_pr", "\n".join(errors))
         self.assertIn("ARCHITECTURE.md:2: merge-pr", "\n".join(errors))
         self.assertIn("skills/build/references/workflow-reference.md:2: factonio_pr_gate", errors[0])
         self.assertIn("README.md:1: merge-pr", "\n".join(errors))
         self.assertIn(".github/pull_request_template.md:1: publish-pr", "\n".join(errors))
+
+    def test_nested_docs_are_scanned_with_line_numbers(self) -> None:
+        self.write("docs/a/b.md", "# Guide\n\nuse `close_pr` here\n")
+        self.write("docs/clean.md", "`factonio_land_change`\n")
+        errors = self.run_check()
+        self.assertEqual(len(errors), 1, errors)
+        self.assertIn("Retired *_pr name in docs/a/b.md:3: `close_pr`", errors[0])
 
     def test_missing_docs_are_left_to_other_checks(self) -> None:
         self.assertEqual(self.run_check(), [])

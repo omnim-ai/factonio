@@ -6,10 +6,12 @@ Validates:
 - plugin.yaml `provides_hooks` in exact parity with the hooks `__init__.py` registers
 - dashboard/manifest.json structure and version parity with plugin.yaml
 - All bundled skills/*/SKILL.md YAML frontmatter
-- Local Markdown links and image paths in README.md, GLOSSARY.md, CONTRIBUTING.md, SECURITY.md, THREAT_MODEL.md, AGENTS.md, ARCHITECTURE.md, and docs/*.md
+- Local Markdown links and image paths in README.md, GLOSSARY.md, CONTRIBUTING.md, SECURITY.md, THREAT_MODEL.md, AGENTS.md,
+  ARCHITECTURE.md, docs/**/*.md and .agents/skills/*/SKILL.md: each target stays inside the repository root (symlinks
+  resolved), exists, and every `#fragment` on a `.md` target or the same file names a GitHub heading anchor
 - ARCHITECTURE.md names every Python layer in LAYER_ORDER and points to tools/generate_arch_map.py
 - Standalone reference templates (templates/*.py) exist and parse
-- Bundled skills and live top-level docs name no retired `*_pr` tool, CLI, route, parameter or decision
+- Bundled skills, docs/**/*.md and live top-level docs name no retired `*_pr` tool, CLI, route, parameter or decision
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ import json
 import re
 import sys
 from pathlib import Path
+from urllib.parse import unquote
 
 try:
     from yaml import safe_load
@@ -145,16 +148,68 @@ def check_skills(errors: list[str]) -> None:
             _check_skill_file(skill_md, skill_md.parent.name, errors)
 
 
-def _check_target(md_file: Path, raw_target: str, errors: list[str]) -> None:
-    target = raw_target.strip().split()[0]
-    if not target or target.startswith(("#", "http://", "https://", "mailto:", "data:")):
+FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$")
+INLINE_LINK_TEXT_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+SLUG_DROP_RE = re.compile(r"[^\w\- ]")
+
+
+def _unfenced_lines(markdown: str) -> list[str]:
+    """Lines outside ``` / ~~~ fenced code blocks; an unclosed fence runs to the end of the document."""
+    lines: list[str] = []
+    close: re.Pattern[str] | None = None
+    for line in markdown.splitlines():
+        if close is not None:
+            if close.fullmatch(line):
+                close = None
+            continue
+        opener = FENCE_OPEN_RE.match(line)
+        if opener:
+            fence = opener.group(1)
+            close = re.compile(rf" {{0,3}}{re.escape(fence[0])}{{{len(fence)},}}[ \t]*")
+            continue
+        lines.append(line)
+    return lines
+
+
+def heading_anchors(markdown: str) -> set[str]:
+    """GitHub anchor slugs of every ATX heading outside fenced code; duplicates get ``-1``, ``-2``, ... suffixes."""
+    anchors: set[str] = set()
+    seen: dict[str, int] = {}
+    for line in _unfenced_lines(markdown):
+        heading = ATX_HEADING_RE.match(line)
+        if not heading:
+            continue
+        text = INLINE_LINK_TEXT_RE.sub(r"\1", heading.group(1))
+        slug = SLUG_DROP_RE.sub("", text.lower()).replace(" ", "-")
+        count = seen.get(slug, 0)
+        seen[slug] = count + 1
+        anchors.add(f"{slug}-{count}" if count else slug)
+    return anchors
+
+
+def _target_anchors(path: Path, cache: dict[Path, set[str]]) -> set[str]:
+    if path not in cache:
+        cache[path] = heading_anchors(path.read_text(encoding="utf-8"))
+    return cache[path]
+
+
+def _check_target(md_file: Path, raw_target: str, errors: list[str],
+                  anchor_cache: dict[Path, set[str]] | None = None) -> None:
+    parts = raw_target.split()
+    if not parts or parts[0].startswith(("http://", "https://", "mailto:", "data:")):
         return
-    rel_part = target.split("#", 1)[0].split("?", 1)[0]
-    if not rel_part:
-        return
-    resolved = (md_file.parent / rel_part).resolve()
-    if not resolved.exists():
-        errors.append(f"Broken local link in {md_file.relative_to(REPO_ROOT)}: {raw_target!r}")
+    path_part, _, fragment = parts[0].partition("#")
+    path_part = path_part.split("?", 1)[0]
+    resolved = (md_file.parent / path_part).resolve() if path_part else md_file.resolve()
+    rel = md_file.relative_to(REPO_ROOT)
+    if not resolved.is_relative_to(REPO_ROOT.resolve()):
+        errors.append(f"Local link escapes the repository in {rel}: {raw_target!r}")
+    elif not resolved.exists():
+        errors.append(f"Broken local link in {rel}: {raw_target!r}")
+    elif fragment and resolved.suffix == ".md" and resolved.is_file() and \
+            unquote(fragment) not in _target_anchors(resolved, {} if anchor_cache is None else anchor_cache):
+        errors.append(f"Broken anchor in {rel}: {raw_target!r}")
 
 
 def check_markdown_links(errors: list[str]) -> None:
@@ -169,6 +224,7 @@ def check_markdown_links(errors: list[str]) -> None:
         *sorted((REPO_ROOT / "docs").rglob("*.md")),
         *sorted((REPO_ROOT / ".agents" / "skills").glob("*/SKILL.md")),
     ]
+    anchor_cache: dict[Path, set[str]] = {}
     for md_file in md_files:
         if not md_file.is_file():
             continue
@@ -176,9 +232,9 @@ def check_markdown_links(errors: list[str]) -> None:
         # Strip fenced code blocks so example snippets are not checked as links
         stripped = re.sub(r"```.*?```", "", text, flags=re.DOTALL)
         for match in MD_LINK_RE.finditer(stripped):
-            _check_target(md_file, match.group(1), errors)
+            _check_target(md_file, match.group(1), errors, anchor_cache)
         for match in HTML_SRC_RE.finditer(stripped):
-            _check_target(md_file, match.group(1), errors)
+            _check_target(md_file, match.group(1), errors, anchor_cache)
 
 
 ARCH_MAP_TOOL = "tools/generate_arch_map.py"
@@ -241,7 +297,8 @@ def retired_change_name_hits(text: str) -> list[str]:
 
 
 def check_retired_change_names(errors: list[str]) -> None:
-    files = [*sorted((REPO_ROOT / "skills").rglob("*.md")), *(REPO_ROOT / rel for rel in CHANGE_NAME_DOCS)]
+    files = [*sorted((REPO_ROOT / "skills").rglob("*.md")), *sorted((REPO_ROOT / "docs").rglob("*.md")),
+             *(REPO_ROOT / rel for rel in CHANGE_NAME_DOCS)]
     for path in files:
         if path.is_file():
             for hit in retired_change_name_hits(path.read_text(encoding="utf-8")):
