@@ -898,7 +898,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("dashboard-api", "dashboard_identity_and_settings", "mechanical_verify_dashboard",
               "mechanical_verify_live_progress"),
     **_domain("desktop-ui", "desktop_plugin"),
-    **_domain("eval", "eval_skills"),
+    **_domain("eval", "eval_skills", "eval_portability"),
     **_domain("formal-verification", "formal_verification", "formal_backend_contracts"),
     **_domain("foundation", "architecture_invariants", "foundation_layer", "glossary_canonical_writers",
               "glossary_read_compat", "mutation_hardening", "mutation_hardening_core",

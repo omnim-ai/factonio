@@ -5,8 +5,9 @@ Usage:
     python3 tools/eval_skills.py ab A.json B.json --phase build [--seed S] [--judge-model M] [--dry-run] [--json]
     python3 tools/eval_skills.py audit transcript.json --phase verify-behavior [--json]
     python3 tools/eval_skills.py bloat skills [--baseline OLD.md] [--strict] [--json]   # file(s) or skill directories
+    python3 -S tools/eval_skills.py portability skills [--json]   # *.md file(s) or directories, recursively
 
-Same behavior as `hermes factonio eval ...`; exits 1 on errors or barrier leaks
+Same behavior as `hermes factonio eval ...`; exits 1 on errors, barrier leaks or portability findings
 (and on over-budget skills only with `bloat --strict` / `--fail-on-over-budget`).
 """
 
@@ -36,7 +37,7 @@ def main(argv: list[str] | None = None) -> int:
     mod = _load_eval_module()
     parser = argparse.ArgumentParser(
         prog="eval_skills.py",
-        description="Deterministic blind A/B, Information Barrier audit, and skill bloat checks for Factonio.",
+        description="Deterministic blind A/B, Information Barrier audit, skill bloat and portability checks for Factonio.",
     )
     mod.add_eval_arguments(parser)
     return mod.run_eval_cli(parser.parse_args(argv))

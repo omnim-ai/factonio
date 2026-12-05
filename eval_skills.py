@@ -2,8 +2,8 @@
 
 Blinds two candidate transcripts into ``Candidate X`` / ``Candidate Y`` packets (stripping
 model/provider/vendor names, candidate labels, card ids and local home paths), audits
-transcripts for Information Barrier leaks, measures skill prompt bloat, checks bundled skill contracts, and scores
-phase rubric compliance. Nothing here calls a model: a caller-supplied ``judge_fn``
+transcripts for Information Barrier leaks, measures skill prompt bloat, lints skill forge/language portability, checks
+bundled skill contracts, and scores phase rubric compliance. Nothing here calls a model: a caller-supplied ``judge_fn``
 is optional and the default scorer is fully offline and reproducible.
 """
 
@@ -30,7 +30,7 @@ from .vocabulary import VENDOR_ALIASES as _VENDOR_ALIASES
 PHASES: tuple[str, ...] = (
     "define", "design", "build", "verify-code", "verify-behavior", "verify-formal", "orchestrator", "onboard",
 )
-EVAL_ACTIONS: tuple[str, ...] = ("ab", "audit", "bloat")
+EVAL_ACTIONS: tuple[str, ...] = ("ab", "audit", "bloat", "portability")
 _EVAL_PHASE_HELP = (
     "Phase (define, design, build, verify-code, verify-behavior, verify-formal, orchestrator, onboard; legacy implement, "
     "verify-diff and verify-blackbox are accepted); required for ab and audit."
@@ -1540,6 +1540,57 @@ def measure_skill_bloat(
     return result
 
 
+# --- Skill portability ------------------------------------------------------------------
+
+_CODE_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+# (rule, trigger, exemption): a trigger is a finding only when its scope names none of the exemption terms.
+_PORTABILITY_RULES: tuple[tuple[str, re.Pattern[str], re.Pattern[str]], ...] = (
+    ("github_only", re.compile(r"(?<![\w.-])gh\s+(?:pr|run|api|repo|issue|auth|release|workflow)\b"),
+     re.compile(r"(?<![A-Za-z])(?:glab|gitlab|github|forges?)(?![A-Za-z])", re.IGNORECASE)),
+    ("python_only", re.compile(r"(?<![\w-])pytest\b|(?<![\w-])python3\s+(?:-m\s+(?:unittest|pytest)\b|tools/)"),
+     re.compile(r"(?<![\w-])(?:e\.g\.|for example|Factonio's own|npm|bun|cargo|go test|mvn|gradle|dotnet)(?![\w-])",
+                re.IGNORECASE)),
+)
+
+
+def _portability_scopes(lines: list[str]) -> list[str]:
+    """Each line's scope: the line itself or, inside a fenced code block, the whole block plus the nearest
+    non-blank line before its opening fence (an unclosed fence runs to the end of the text)."""
+    scopes = list(lines)
+    i = 0
+    while i < len(lines):
+        opener = _CODE_FENCE_RE.match(lines[i])
+        if opener is None:
+            i += 1
+            continue
+        fence = opener.group(1)
+        close = re.compile(" {0,3}" + re.escape(fence[0]) + "{" + str(len(fence)) + r",}\s*$")
+        end = next((j for j in range(i + 1, len(lines)) if close.match(lines[j])), len(lines) - 1)
+        before = next((lines[k] for k in range(i - 1, -1, -1) if lines[k].strip()), "")
+        scopes[i:end + 1] = ["\n".join([before, *lines[i:end + 1]])] * (end + 1 - i)
+        i = end + 1
+    return scopes
+
+
+def portability_findings(text: str) -> list[dict[str, Any]]:
+    """Forge- and language-specific skill wording: ``[{rule, line, text}]`` with a 1-based ``line``.
+
+    ``github_only``: a ``gh <pr|run|api|repo|issue|auth|release|workflow>`` invocation whose scope names none of
+    ``glab`` / ``GitLab`` / ``GitHub`` / ``forge``. ``python_only``: ``pytest``, ``python3 -m unittest|pytest`` or
+    ``python3 tools/`` whose scope names none of ``e.g.`` / ``for example`` / ``Factonio's own`` or a non-Python
+    runner (``npm``, ``bun``, ``cargo``, ``go test``, ``mvn``, ``gradle``, ``dotnet``).
+    """
+    if not isinstance(text, str):
+        raise ValueError(f"skill text must be a string, got {type(text).__name__}")
+    lines = text.splitlines()
+    return [
+        {"rule": rule, "line": number, "text": line.strip()[:200]}
+        for number, (line, scope) in enumerate(zip(lines, _portability_scopes(lines), strict=True), start=1)
+        for rule, trigger, exemption in _PORTABILITY_RULES
+        if trigger.search(line) and not exemption.search(scope)
+    ]
+
+
 # --- Rubric compliance ------------------------------------------------------------------
 
 _SHA_RE = r"\b[0-9a-f]{40}\b|head_sha"
@@ -1980,10 +2031,12 @@ def evaluate_blind_ab(
 
 
 def add_eval_arguments(parser: argparse.ArgumentParser, *, json_default: Any = False) -> None:
-    """Add the `eval {ab|audit|bloat}` arguments (positional action, no nested subparsers)."""
-    parser.add_argument("action", choices=list(EVAL_ACTIONS), help="ab: blind A/B; audit: barrier leaks; bloat: skill size.")
+    """Add the `eval {ab|audit|bloat|portability}` arguments (positional action, no nested subparsers)."""
+    parser.add_argument("action", choices=list(EVAL_ACTIONS),
+                        help="ab: blind A/B; audit: barrier leaks; bloat: skill size; portability: forge/language wording.")
     parser.add_argument("inputs", nargs="+",
-                        help="ab: two candidate files; audit: transcript file(s); bloat: SKILL.md path(s) or skill directories.")
+                        help="ab: two candidate files; audit: transcript file(s); bloat: SKILL.md path(s) or skill directories; "
+                             "portability: Markdown file(s) or directories (every *.md, recursively).")
     parser.add_argument("--phase", default=None, help=_EVAL_PHASE_HELP)
     parser.add_argument("--seed", default=None, help="ab: deterministic blinding seed (default: content hash).")
     parser.add_argument("--label-a", default=None, help="ab: label of the first candidate (default: file name).")
@@ -2103,6 +2156,23 @@ def _run_bloat(args: Any) -> tuple[dict[str, Any], int]:
             1 if over and gate else 0)
 
 
+def _portability_files(path_str: str) -> list[Path]:
+    root = Path(path_str).expanduser()
+    if not root.exists():
+        raise ValueError(f"input file not found: {path_str}")
+    files = sorted(p for p in root.rglob("*.md") if p.is_file()) if root.is_dir() else [root]
+    if not files:
+        raise ValueError(f"no *.md files under directory: {path_str}")
+    return files
+
+
+def _run_portability(args: Any) -> tuple[dict[str, Any], int]:
+    files = [f for p in args.inputs for f in _portability_files(p)]
+    findings = [{"path": str(f), **finding} for f in files for finding in portability_findings(f.read_text(encoding="utf-8"))]
+    return ({"ok": True, "action": "portability", "clean": not findings, "files": [str(f) for f in files],
+             "findings": findings}, 1 if findings else 0)
+
+
 def _run(args: Any) -> tuple[dict[str, Any], int]:
     action = args.action
     if action != "bloat" and getattr(args, "fail_on_over_budget", False):
@@ -2111,6 +2181,8 @@ def _run(args: Any) -> tuple[dict[str, Any], int]:
         return _run_ab(args)
     if action == "audit":
         return _run_audit(args)
+    if action == "portability":
+        return _run_portability(args)
     return _run_bloat(args)
 
 
@@ -2150,8 +2222,16 @@ def _render_ab(res: Mapping[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _render_portability(res: Mapping[str, Any]) -> str:
+    lines = [f"{f['path']}:{f['line']}: [{f['rule']}] {f['text']}" for f in res["findings"]]
+    verdict = "PORTABLE" if res["clean"] else f"NOT PORTABLE: {len(res['findings'])} finding(s)"
+    return "\n".join([*lines, f"{verdict} in {len(res['files'])} file(s)"])
+
+
 def _render(res: Mapping[str, Any]) -> str:
     action = res.get("action")
+    if action == "portability":
+        return _render_portability(res)
     if action == "audit":
         return _render_audit(res)
     if action == "bloat":
@@ -2160,7 +2240,7 @@ def _render(res: Mapping[str, Any]) -> str:
 
 
 def run_eval_cli(args: Any) -> int:
-    """Run `eval {ab|audit|bloat}`, print the result, and return the process exit code."""
+    """Run `eval {ab|audit|bloat|portability}`, print the result, and return the process exit code."""
     as_json = bool(getattr(args, "json", False))
     try:
         res, code = _run(args)
