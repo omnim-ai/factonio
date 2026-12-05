@@ -284,9 +284,7 @@ class TestImportGraph(unittest.TestCase):
         banned = IO_IMPORTS | REPORT_PARSER_EXTRA_IO_IMPORTS
         found = {m: sorted(_all_imports(_source(m)) & banned) for m in parsers}
         self.assertEqual(found, dict.fromkeys(parsers, []))
-        calls = [f"{m}: {_dotted(c.func)}" for m in parsers for c in _calls(_source(m))
-                 if _dotted(c.func) in _FILE_CALLS | _PROCESS_CALLS]
-        self.assertEqual(calls, [])
+        self.assertEqual({m: _report_io_calls(_source(m)) for m in parsers}, dict.fromkeys(parsers, []))
 
     def test_formal_backends_spawn_processes_only_through_git_cli(self):
         backends = sorted(m for m in MODULES if m == "adapters.formal" or m.startswith("adapters.formal."))
@@ -302,6 +300,23 @@ class TestImportGraph(unittest.TestCase):
         self.assertEqual([_dotted(c.func) for c in _calls(src)], ["os.system", "open", "os.posix_spawn", "f"])
         self.assertEqual(_spawn_violations(src), ["3: from os import execv", "4: os.system", "6: os.posix_spawn",
                                                   "7: f(shell=...)"])
+        launchers = ("from .. import git_cli as g\nfrom ..git_cli import run_git as rg, run_process_captured\n"
+                     "import factonio.git_cli\ng.run_gh([])\nrg([])\nrun_process_captured([], '.', 1)\n"
+                     "factonio.git_cli.run_command([])\ngit_cli.run_glab([])\nparse(b'')\n")
+        self.assertEqual(_report_io_calls(launchers), ["4: git_cli.run_gh", "5: git_cli.run_git",
+                                                       "6: git_cli.run_process_captured", "7: git_cli.run_command",
+                                                       "8: git_cli.run_glab"])
+        aliased = "import os as o\no.execv('x', [])\no.posix_spawnp('x')\no.forkpty()\no.spawnl(0, 'x')\no.getcwd()\n"
+        self.assertEqual(_spawn_violations(aliased), ["2: os.execv", "3: os.posix_spawnp", "4: os.forkpty",
+                                                      "5: os.spawnl"])
+        shell = ("from ..git_cli import run_process_captured as rpc\nfrom .. import git_cli\n"
+                 "rpc('quint run', '.', 1)\ngit_cli.run_process_captured(f'tlc {x}', '.', 1)\n"
+                 "rpc(command='a' + b, cwd='.', timeout=1)\nrpc(cmd=' '.join(argv), cwd='.', timeout=1)\n"
+                 "rpc(str(p), '.', 1)\nrpc('%s' % p, '.', 1)\nrpc('a' if c else ['a'], '.', 1)\n"
+                 "rpc(['quint', 'run'], '.', 1)\ngit_cli.run_process_captured(argv, '.', 1)\n"
+                 "rpc(command=[*argv, f'--out={o}'], cwd='.', timeout=1)\nrpc(('java', '-jar'), '.', 1)\n")
+        self.assertEqual(_spawn_violations(shell), [f"{n}: git_cli.run_process_captured(<shell string>)"
+                                                    for n in range(3, 10)])
 
     def test_env_runners_spawn_processes_only_through_git_cli(self):
         runners = sorted(m for m in MODULES if m.startswith("adapters.runners"))
@@ -579,18 +594,67 @@ def _adapter_import_allowlist(mod: str) -> frozenset[str]:
                                if mod == pkg or mod.startswith(f"{pkg}.")))
 
 
+def _import_aliases(tree: ast.AST) -> dict[str, str]:
+    """Local name -> dotted name for each aliased or ``from`` import binding (``import os as o`` -> ``os``; ``from
+    ..git_cli import run_git as g`` -> ``..git_cli.run_git``; relative names keep their leading dots)."""
+    aliases: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            aliases.update({a.asname: a.name for a in node.names if a.asname})
+        elif isinstance(node, ast.ImportFrom):
+            prefix = "." * node.level + (f"{node.module}." if node.module else "")
+            aliases.update({a.asname or a.name: f"{prefix}{a.name}" for a in node.names})
+    return aliases
+
+
+def _resolved_calls(source: str) -> list[tuple[ast.Call, str]]:
+    """Every call in ``source`` with its callee's dotted name: the leading import alias resolved and any package
+    prefix before a ``git_cli`` segment dropped (``factonio.git_cli.run_git`` -> ``git_cli.run_git``)."""
+    tree = ast.parse(source)
+    aliases = _import_aliases(tree)
+    out = []
+    for call in (n for n in ast.walk(tree) if isinstance(n, ast.Call)):
+        head, dot, rest = _dotted(call.func).partition(".")
+        parts = f"{aliases.get(head, head)}{dot}{rest}".split(".")
+        out.append((call, ".".join(parts[parts.index("git_cli"):] if "git_cli" in parts else parts)))
+    return out
+
+
+def _str_typed(node: ast.AST | None) -> bool:
+    """A string literal, f-string, string concatenation / ``%`` format, ``str()`` / ``.format()`` / ``.join()``."""
+    if isinstance(node, ast.Constant):
+        return isinstance(node.value, str)
+    if isinstance(node, ast.JoinedStr):
+        return True
+    if isinstance(node, ast.BinOp) and isinstance(node.op, (ast.Add, ast.Mod)):
+        return _str_typed(node.left) or _str_typed(node.right)
+    if isinstance(node, ast.IfExp):
+        return _str_typed(node.body) or _str_typed(node.orelse)
+    if isinstance(node, ast.Call):
+        return _dotted(node.func) in {"str", "shlex.join"} or (
+            isinstance(node.func, ast.Attribute) and node.func.attr in {"format", "join"})
+    return False
+
+
+def _report_io_calls(source: str) -> list[str]:
+    """File, process and `git_cli` launcher calls a zero-I/O Report Parser must not make (aliases resolved)."""
+    banned = _FILE_CALLS | _PROCESS_CALLS | _GIT_CLI_LAUNCHERS
+    return [f"{call.lineno}: {name}" for call, name in _resolved_calls(source) if name in banned]
+
+
 def _spawn_violations(source: str) -> list[str]:
     """Process spawns that bypass `git_cli`: ``from os import`` of a spawn function, a process / ``os`` spawn call
-    and any ``shell=`` keyword."""
+    (``os`` aliases resolved), any ``shell=`` keyword and a shell-mode (string) `git_cli.run_process_captured`."""
     tree = ast.parse(source)
     found = [f"{n.lineno}: from os import {a.name}" for n in ast.walk(tree)
              if isinstance(n, ast.ImportFrom) and n.module == "os" for a in n.names if _OS_SPAWN_NAME.match(a.name)]
-    for call in (n for n in ast.walk(tree) if isinstance(n, ast.Call)):
-        name = _dotted(call.func)
+    for call, name in _resolved_calls(source):
         if name in _PROCESS_CALLS or name.startswith(("os.exec", "os.spawn", "os.posix_spawn", "os.fork")):
             found.append(f"{call.lineno}: {name}")
         elif any(k.arg == "shell" for k in call.keywords):
             found.append(f"{call.lineno}: {name}(shell=...)")
+        elif name == "git_cli.run_process_captured" and _str_typed(_arg(call, frozenset({"cmd", "command"}))):
+            found.append(f"{call.lineno}: {name}(<shell string>)")
     return found
 
 
@@ -930,6 +994,8 @@ _SHELL_CALLS = frozenset({"os.system", "os.popen"})
 _PROCESS_CALLS = frozenset({"subprocess.run", "subprocess.Popen", "subprocess.check_output", "subprocess.check_call",
                             "subprocess.call", *_SHELL_CALLS})
 _FILE_CALLS = frozenset({"Path", "pathlib.Path", "open", "io.open", "os.path.join"})
+_GIT_CLI_LAUNCHERS = frozenset(f"git_cli.{f}" for f in ("run_process_captured", "run_command", "run_git", "run_git_ro",
+                                                        "run_gh", "run_glab"))
 LIVE_ROOT_NAMES = frozenset({"PLUGIN_ROOT", "ROOT", "REPO_ROOT"})
 _LIVE_ROOT_STRINGS = frozenset({".", "./"})
 _DOGFOOD_TOOLS = ("mutation_check.py", "formal_trace_check.py")

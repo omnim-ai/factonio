@@ -976,6 +976,43 @@ class TestReportAndFormalPorts(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 FormalVerifyResult(**{**vars(result), **changes})
         self.assertFalse(FormalVerifyResult(False, "tlc", "tlc", (bad,), False, None, 0, 0, ("x",), True).ok)
+        failed = FormalVerifyResult(False, "tlc", "tlc", (ok, bad), False, None, 0, 0, (), False)
+        self.assertFalse(failed.unrunnable)
+        self.assertTrue(FormalVerifyResult(False, "tlc", "tlc", (), None, None, 0, 0, ("no java",), True).unrunnable)
+        for step in (FormalStep("tlc", None, False, True, False, "", ""), FormalStep("tlc", 127, False, False, True, "", "")):
+            self.assertTrue(FormalVerifyResult(**{**vars(failed), "steps": (ok, step), "unrunnable": True}).unrunnable)
+            with self.subTest(step=step), self.assertRaisesRegex(ValueError, "timed-out or unrunnable step"):
+                FormalVerifyResult(**{**vars(failed), "steps": (ok, step)})
+
+    def test_formal_config_options_are_deep_frozen_and_detached(self):
+        import operator
+
+        from factonio.ports import EnvRunnerConfig, FormalBackendConfig
+
+        invariants, actions = ["Safe"], {"init": {"vars": ["x"]}}
+        config = FormalBackendConfig("tlc", {"invariants": invariants, "event_actions": actions, "t": (["a"],)})
+        expected = {"backend": "tlc", "invariants": ["Safe"], "event_actions": {"init": {"vars": ["x"]}}, "t": [["a"]]}
+        invariants.clear()
+        actions["init"]["vars"].append("y")
+        actions["boot"] = {}
+        self.assertEqual(config.to_dict(), expected)
+        self.assertEqual(config.options["invariants"], ("Safe",))
+        self.assertEqual(config.options["t"], (("a",),))
+        nested = config.options["event_actions"]
+        for mutate in (lambda: operator.setitem(nested, "boot", {}), lambda: operator.setitem(nested["init"], "v", 1),
+                       lambda: config.options["invariants"].append("x"), lambda: nested["init"]["vars"].append("y"),
+                       lambda: operator.setitem(config.options["t"][0], 0, "b")):
+            with self.assertRaises((TypeError, AttributeError)):
+                mutate()
+        thawed = config.to_dict()
+        thawed["invariants"].append("Live")
+        thawed["event_actions"]["init"]["vars"].clear()
+        thawed["t"][0].append("b")
+        self.assertEqual(config.to_dict(), expected)
+        self.assertEqual(config, FormalBackendConfig("tlc", {k: v for k, v in expected.items() if k != "backend"}))
+        shallow = ["a"]
+        runtime = EnvRunnerConfig("host", {"a": shallow})
+        self.assertIs(runtime.options["a"], shallow)
 
     def test_ports_conform_and_registries_are_wired_through_the_adapters_package(self):
         from factonio import adapters, ports, registries
@@ -984,6 +1021,11 @@ class TestReportAndFormalPorts(unittest.TestCase):
                          ("report_parser", "formal_backend"))
         self.assertIs(registries.REPORT_PARSER_REGISTRY.id_re, registries.STACK_PACK_ID_RE)
         before = (registries.REPORT_PARSER_REGISTRY.items(), registries.FORMAL_BACKEND_REGISTRY.items())
+        with mock.patch.object(adapters, "register_builtin_report_parsers") as reports, \
+                mock.patch.object(adapters, "register_builtin_formal_backends") as formal:
+            adapters.register_builtin_adapters()
+        reports.assert_called_once_with()
+        formal.assert_called_once_with()
         adapters.register_builtin_adapters()
         self.assertEqual((registries.REPORT_PARSER_REGISTRY.items(), registries.FORMAL_BACKEND_REGISTRY.items()), before)
         self.assertTrue(issubclass(ports.ReportParseError, ValueError))

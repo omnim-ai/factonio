@@ -327,6 +327,15 @@ def _keyed_options(ident: Any, options: Any, what: str, key: str) -> Mapping[str
     return MappingProxyType(dict(options))
 
 
+def _deep_freeze(value: Any) -> Any:
+    """A detached read-only copy: mappings become ``MappingProxyType`` and lists / tuples ``tuple``, recursively."""
+    if isinstance(value, Mapping):
+        return MappingProxyType({k: _deep_freeze(v) for k, v in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_deep_freeze(v) for v in value)
+    return value
+
+
 @dataclass(frozen=True)
 class EnvRunnerConfig:
     """A validated Harness ``runtime``: the registered ``runner`` id plus its runner-specific ``options`` (frozen
@@ -566,14 +575,15 @@ def _frozen_strings(values: Any, what: str, key_ok: Callable[[Any], bool]) -> Ma
 
 @dataclass(frozen=True)
 class FormalBackendConfig:
-    """A validated formal trace config: the registered ``backend`` id plus its backend-specific ``options`` (frozen
-    into a read-only mapping; ``options`` never repeats ``backend``)."""
+    """A validated formal trace config: the registered ``backend`` id plus its backend-specific ``options`` (deep-
+    frozen: nested mappings are read-only and lists become tuples; ``options`` never repeats ``backend``)."""
 
     backend: str
     options: Mapping[str, Any] = field(default_factory=dict, hash=False)
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "options", _keyed_options(self.backend, self.options, "formal", "backend"))
+        options = _keyed_options(self.backend, self.options, "formal", "backend")
+        object.__setattr__(self, "options", _deep_freeze(options))
 
     def to_dict(self) -> dict[str, Any]:
         """The canonical trace config: ``{"backend": ..., **options}`` as plain, mutable JSON values."""
@@ -661,6 +671,8 @@ class FormalVerifyResult:
         if self.ok and (self.unrunnable or self.errors or False in (self.model_check_ok, self.trace_ok)
                         or not all(step.ok for step in self.steps)):
             raise ValueError("a passing formal result has no error, unrunnable tool, failed check or failed step")
+        if not self.unrunnable and any(step.timed_out or step.unrunnable for step in self.steps):
+            raise ValueError("a formal result with a timed-out or unrunnable step must be unrunnable")
 
 
 @runtime_checkable
