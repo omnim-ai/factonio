@@ -339,6 +339,25 @@ class TestKnownFieldsAreCheckedOnEveryPath(unittest.TestCase):
             _parse("sarif", sarif({"ruleIndex": 0, "level": "error"},
                                   rules=[{"defaultConfiguration": {"level": "fatal"}}]))
 
+    def test_sarif_checks_every_rule_suppression_and_location_whatever_a_result_references(self) -> None:
+        fatal = {"id": "F", "defaultConfiguration": {"level": "fatal"}}
+        cases = (
+            sarif({"ruleIndex": 0}, rules=[{"id": None, "defaultConfiguration": {"level": "error"}}]),
+            sarif({"ruleId": "R"}, rules=[{"id": "R", "defaultConfiguration": {"level": "note"}}, fatal]),
+            sarif({"ruleId": "R"}, rules=[{"id": "R", "defaultConfiguration": {"level": "note"}}, None]),
+            sarif(rules=[fatal]), sarif({"level": "error"}, rules=[{"id": "R"}, 1]),
+            sarif({"level": "error"}, rules=[{"id": 1}]), sarif(rules=[{"defaultConfiguration": "error"}]),
+            sarif({"level": "error", "suppressions": [{"status": "accepted"}, None]}),
+            sarif({"level": "error", "suppressions": [{}, {"status": "maybe"}]}),
+            sarif({"level": "error", "locations": [{}, None]}),
+            sarif({"level": "error", "locations": [{}, {"physicalLocation": {"artifactLocation": {"uri": 1}}}]}),
+        )
+        for data in cases:
+            with self.subTest(data=data), self.assertRaises(ReportParseError):
+                _parse("sarif", data)
+        rules = [{"id": "R", "defaultConfiguration": {"level": "note"}, "x": 1}, {"id": "R"}, {"name": "anon"}]
+        self.assertEqual(_metrics("sarif", sarif({"ruleId": "R"}, {"ruleIndex": 2}, rules=rules))["note_count"], 1)
+
     def test_sarif_valid_fields_on_the_same_paths_still_parse(self) -> None:
         good = {"ruleIndex": 0, "rule": {"index": -1, "id": "R"}, "ruleId": "R", "message": {"text": "m"},
                 "locations": [{"physicalLocation": {"region": {"startLine": 3}}}, {}]}

@@ -30,7 +30,20 @@ def _is_suppressed(result: dict[str, Any]) -> bool:
     return suppressed
 
 
-def _rule_index(rules: list[Any], result: dict[str, Any]) -> Optional[int]:
+RuleTable = tuple[tuple[Optional[str], str], ...]
+
+
+def _rule_table(rules: list[Any]) -> RuleTable:
+    """Every ``tool.driver.rules`` entry checked once as ``(id, default level)``, before any result references it."""
+    table = []
+    for rule in rules:
+        rule = require(rule, dict, "sarif rule")
+        level = _level(nested(rule, ("defaultConfiguration", "level"), str, "sarif rule"), "sarif rule level")
+        table.append((optional(rule, "id", str, "sarif rule"), level or "warning"))
+    return tuple(table)
+
+
+def _rule_index(rules: RuleTable, result: dict[str, Any]) -> Optional[int]:
     """The result's ``ruleIndex`` (else ``rule.index``); ``None`` for absent or SARIF's ``-1`` "no index". Both
     fields must name a ``rules`` entry (or be ``-1``) whichever one wins."""
     indices = (optional(result, "ruleIndex", int, "sarif result"), nested(result, ("rule", "index"), int,
@@ -42,26 +55,16 @@ def _rule_index(rules: list[Any], result: dict[str, Any]) -> Optional[int]:
     return None if index == -1 else index
 
 
-def _rule(rules: list[Any], result: dict[str, Any]) -> Optional[dict[str, Any]]:
-    """The ``tool.driver.rules`` entry the result references by index, else by ``ruleId``; ``None`` when none."""
+def _effective_level(rules: RuleTable, result: dict[str, Any]) -> str:
+    """The result's ``level``, else the default level of the rule it references by index (else of the first rule
+    matching its ``ruleId``), else ``warning``."""
     index = _rule_index(rules, result)
-    if index is not None:
-        return require(rules[index], dict, "sarif rule")
     rule_id = optional(result, "ruleId", str, "sarif result")
-    if rule_id is None:
-        return None
-    for rule in rules:
-        if optional(require(rule, dict, "sarif rule"), "id", str, "sarif rule") == rule_id:
-            return rule
-    return None
-
-
-def _effective_level(rules: list[Any], result: dict[str, Any]) -> str:
-    """The result's ``level``, else its rule's default level, else ``warning``; both levels are always checked."""
-    rule = _rule(rules, result)
-    default = None if rule is None else _level(nested(rule, ("defaultConfiguration", "level"), str, "sarif rule"),
-                                               "sarif rule level")
-    return _level(optional(result, "level", str, "sarif result"), "sarif result.level") or default or "warning"
+    if index is not None:
+        default = rules[index][1]
+    else:
+        default = next((level for known, level in rules if rule_id is not None and known == rule_id), "warning")
+    return _level(optional(result, "level", str, "sarif result"), "sarif result.level") or default
 
 
 def _location(location: Any) -> tuple[Optional[str], Optional[int]]:
@@ -107,7 +110,7 @@ class SarifReportParser:
         findings = Findings()
         for run in require(doc.get("runs"), list, "sarif runs"):
             run = require(run, dict, "sarif run")
-            rules = nested(run, ("tool", "driver", "rules"), list, "sarif run") or []
+            rules = _rule_table(nested(run, ("tool", "driver", "rules"), list, "sarif run") or [])
             for result in require(run.get("results"), list, "sarif run.results"):
                 bucket = self._bucket(rules, require(result, dict, "sarif result"), findings)
                 counts[bucket] += 1
@@ -116,7 +119,7 @@ class SarifReportParser:
         return findings.summary(self.id, metrics)
 
     @staticmethod
-    def _bucket(rules: list[Any], result: dict[str, Any], findings: Findings) -> str:
+    def _bucket(rules: RuleTable, result: dict[str, Any], findings: Findings) -> str:
         """Checks every known field of ``result`` before classifying it, so no bucket skips validation."""
         level = _effective_level(rules, result)
         suppressed = _is_suppressed(result)
