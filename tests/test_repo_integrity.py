@@ -249,6 +249,14 @@ class TestCheckMarkdownLinks(_TmpRepo):
         self.assertEqual(integrity.heading_anchors("## _Install_\n## __Bold__ and `_code_`\n## snake_case_name\n"),
                          {"install", "bold-and-_code_", "snake_case_name"})
 
+    def test_escaped_underscores_stay_literal_in_heading_anchors(self) -> None:
+        # GitHub renders `\_Install\_` as `_Install_`, `\\_Install\\_` as `\<em>Install\</em>`, `_a\_b_` as `<em>a_b</em>`.
+        self.assertEqual(integrity.heading_anchors("## \\_Install\\_\n"), {"_install_"})
+        self.assertEqual(integrity.heading_anchors("## \\\\_Install\\\\_\n## _a\\_b_\n"), {"install", "a_b"})
+        self.assertEqual(integrity.heading_anchors("## `\\_x_` and \\*star\\*\n"), {"_x_-and-star"})
+        self.write("README.md", "## \\_Install\\_\n[valid](#_install_) [bad](#install)\n")
+        self.assertEqual(self.run_check(), ["Broken anchor in README.md: '#install'"])
+
     def test_backtick_line_with_backticks_in_info_string_is_not_a_fence(self) -> None:
         self.write("README.md", "```literal```\n# Real\n[go](#real)\n")
         self.assertEqual(self.run_check(), [])

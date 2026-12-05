@@ -152,8 +152,25 @@ FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}(?!.*`)|~{3,})")  # GFM: a backtick fe
 ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$")
 INLINE_LINK_TEXT_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 SLUG_DROP_RE = re.compile(r"[^\w\- ]")
-CODE_SPAN_SPLIT_RE = re.compile(r"(`[^`]*`)")
+INLINE_TOKEN_RE = re.compile(r"(`[^`]*`|\\[!-/:-@\[-`{-~])")  # code span or backslash-escaped ASCII punctuation
 UNDERSCORE_EMPHASIS_RE = re.compile(r"(?<!\w)(_+)(?=\S)(.+?)(?<=\S)\1(?!\w)")
+LITERAL_UNDERSCORE = "\ue000"  # private-use stand-in so an escaped `\_` is never an emphasis delimiter
+
+
+def _rendered_inline_text(text: str) -> str:
+    """Heading text as rendered: escapes resolved, ``_`` emphasis delimiters stripped, code spans kept verbatim."""
+    rendered: list[str] = []
+    run = ""
+    for index, part in enumerate(INLINE_TOKEN_RE.split(text.replace(LITERAL_UNDERSCORE, ""))):  # slug drops it anyway
+        if index % 2 == 0:
+            run += part
+        elif part.startswith("\\"):
+            run += LITERAL_UNDERSCORE if part[1] == "_" else part[1]
+        else:
+            rendered += [UNDERSCORE_EMPHASIS_RE.sub(r"\2", run), part]
+            run = ""
+    rendered.append(UNDERSCORE_EMPHASIS_RE.sub(r"\2", run))
+    return "".join(rendered).replace(LITERAL_UNDERSCORE, "_")
 
 
 def _unfenced_lines(markdown: str) -> list[str]:
@@ -181,11 +198,7 @@ def heading_anchors(markdown: str) -> set[str]:
         heading = ATX_HEADING_RE.match(line)
         if not heading:
             continue
-        text = INLINE_LINK_TEXT_RE.sub(r"\1", heading.group(1))
-        # shortcut: strips matched `_` emphasis outside code spans only, not full GFM delimiter rules; upgrade to a
-        # Markdown parser if docs need nested or unmatched emphasis in headings.
-        text = "".join(part if part.startswith("`") else UNDERSCORE_EMPHASIS_RE.sub(r"\2", part)
-                       for part in CODE_SPAN_SPLIT_RE.split(text))
+        text = _rendered_inline_text(INLINE_LINK_TEXT_RE.sub(r"\1", heading.group(1)))
         base = slug = SLUG_DROP_RE.sub("", text.lower()).replace(" ", "-")
         while slug in occurrences:
             occurrences[base] += 1
