@@ -4,7 +4,7 @@ Backend metrics & Dashboard API (`metrics.thread_cards`, `GET /api/plugins/facto
 `GET /api/plugins/factonio/status`): unit-scoped `counts.unresolved_attention` must not fold a
 sequential pre-PR Build card into its parent Delivery Unit. The Desktop half
 (`deliveryUnitKey` / `partitionWorkstreamUnits`) lives in
-`desktop-src/test/pre-pr-sequential-unit.test.ts`.
+`src/desktop/test/pre-pr-sequential-unit.test.ts`.
 """
 
 from __future__ import annotations

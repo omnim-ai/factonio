@@ -16,5 +16,5 @@
     "noEmit": true,
     "types": ["bun"]
   },
-  "include": ["desktop-src/**/*.ts", "desktop-src/**/*.tsx", "scripts/**/*.ts"]
+  "include": ["src/desktop/**/*.ts", "src/desktop/**/*.tsx", "scripts/**/*.ts"]
 }

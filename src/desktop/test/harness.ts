@@ -1,4 +1,4 @@
-// Minimal Bun render harness for desktop-src/ rendered tests (verification code; never bundled).
+// Minimal Bun render harness for src/desktop/ rendered tests (verification code; never bundled).
 //
 // `mock.module` replaces `react`, `react/jsx-runtime` and `@hermes/plugin-sdk` with in-memory
 // stubs before the plugin entry is imported, so components run as plain functions: `expand()`

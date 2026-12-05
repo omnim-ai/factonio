@@ -42,7 +42,7 @@ flowchart TB
     api["Dashboard FastAPI router: dashboard/plugin_api.py"]
   end
   subgraph browser["Browser (Hermes Desktop)"]
-    ui["Desktop UI: desktop-src/ bundled to desktop/plugin.js"]
+    ui["Desktop UI: src/desktop/ bundled to desktop/plugin.js"]
   end
   subgraph fresh["Fresh subprocesses"]
     cli["Owner CLI: hermes factonio (commands.py)"]
@@ -62,7 +62,7 @@ flowchart TB
 | --- | --- | --- |
 | Plugin Runtime ([__init__.py](__init__.py), [agent_tools.py](agent_tools.py)) | Long-lived Gateway host | Registers hooks, agent tools, the CLI and the bundled `factonio:*` skills (`SKILL_NAMES`; the interactive `factonio:onboard` Harness setup runs only in owner chat sessions, never on the worker profile); dispatch-tick watchdog and summary drain; `pre_tool_call` approval gate for publish and merge |
 | Dashboard FastAPI router ([dashboard/plugin_api.py](dashboard/plugin_api.py)) | Long-lived Gateway host | Read-mostly JSON API at `/api/plugins/factonio/`; scrubs `holdout` text and Hermes home paths from every response; `GET /cards?workstream=` kicks the bounded background Merge Gate refresher and `POST /changes/{slug}/{change_id}/refresh-gate` runs one deduplicated manual refresh |
-| Desktop UI ([desktop-src/index.tsx](desktop-src/index.tsx) -> `desktop/plugin.js`) | Browser renderer | Zero-build bundle on public `@hermes/plugin-sdk` surfaces; narrows untrusted JSON, never renders HTML |
+| Desktop UI ([src/desktop/index.tsx](src/desktop/index.tsx) -> `desktop/plugin.js`) | Browser renderer | Zero-build bundle on public `@hermes/plugin-sdk` surfaces; narrows untrusted JSON, never renders HTML |
 | Owner CLI ([commands.py](commands.py)) | Fresh subprocess per `hermes factonio ...` | Owner actions such as `init`, `add`, `start`, `status`, `trail`, `harness`, `publish-change` and `land-change` |
 | Worker Profile (`factonio`) | Fresh headless subprocess per Kanban Card | Runs one Phase skill in a Worktree; the Information Barrier hides `holdout/` from Design, Build, Code Check and Formal Check, and source and diffs from Behavior Check |
 
@@ -135,7 +135,7 @@ index.tsx -> views/ -> components/ -> api/ -> pure/ | styles/ | types/
 - Strictly downward and acyclic, enforced by [.dependency-cruiser.cjs](.dependency-cruiser.cjs) (`bun run desktop:arch`).
 - `pure/` is I/O-, React-, DOM- and SDK-free; host externals (`react`, `@hermes/plugin-sdk`) enter as runtime
   values only through `api/`, enforced on the AST by [scripts/desktop-sdk-imports.ts](scripts/desktop-sdk-imports.ts).
-- `desktop/plugin.js` is generated: edit `desktop-src/` and run `bun run build:desktop`.
+- `desktop/plugin.js` is generated: edit `src/desktop/` and run `bun run build:desktop`.
 
 ### Single-Source Seams
 
@@ -159,7 +159,7 @@ python3 tools/generate_arch_map.py                         # Markdown: backbone 
 python3 tools/generate_arch_map.py --focus orchestrator    # one component: internal DAG, callers, callees
 python3 tools/generate_arch_map.py --json                  # deterministic machine-readable report
 python3 -S tools/generate_arch_map.py --no-desktop --json  # stdlib-only, skip the Desktop scan
-python3 tools/generate_arch_map.py --require-desktop       # fail unless depcruise scans desktop-src/
+python3 tools/generate_arch_map.py --require-desktop       # fail unless depcruise scans src/desktop/
 python3 tools/generate_arch_map.py --out docs/architecture-map.md  # write atomically (gitignored)
 python3 tools/generate_arch_map.py --repo <path>           # map another checkout
 ```

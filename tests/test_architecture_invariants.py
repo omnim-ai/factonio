@@ -27,7 +27,7 @@ from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parent.parent
 # `templates/` holds standalone reference files materialized into other repositories, never imported here.
-_NON_PRODUCTION = {"tests", "tools", "docs", "skills", "desktop", "desktop-src", "scripts", "node_modules", "templates", "__pycache__"}
+_NON_PRODUCTION = {"tests", "tools", "docs", "skills", "desktop", "scripts", "node_modules", "templates", "__pycache__"}
 
 
 def _production_files() -> dict[str, Path]:
@@ -511,7 +511,7 @@ RETIRED_LABEL_RATCHET: frozenset[str] = frozenset({"formal_verification.py"})
 
 def _label_surfaces() -> list[Path]:
     docs = [p for p in ROOT.glob("*.md") if p.name != "THIRD_PARTY_NOTICES.md"]
-    desktop = [p for ext in ("*.ts", "*.tsx") for p in (ROOT / "desktop-src").rglob(ext)]
+    desktop = [p for ext in ("*.ts", "*.tsx") for p in (ROOT / "src/desktop").rglob(ext)]
     return [*docs, *(ROOT / "docs").rglob("*.md"), *(ROOT / ".factonio").glob("*.*"), *desktop, *MODULES.values()]
 
 
@@ -950,7 +950,7 @@ LARGE_TEST_FILE_RATCHET: dict[str, int] = {
     "tests/test_watchdog_metrics_api.py": 3618,
 }
 MAX_DESKTOP_TEST_LOC = 1250
-DESKTOP_LARGE_TEST_FILE_RATCHET: dict[str, int] = {"desktop-src/pure/workstreams.test.ts": 1257}
+DESKTOP_LARGE_TEST_FILE_RATCHET: dict[str, int] = {"src/desktop/pure/workstreams.test.ts": 1257}
 DESKTOP_PLUGIN_TEST = "tests/test_desktop_plugin.py"
 MAX_DESKTOP_PLUGIN_TEST_LOC = 250
 
@@ -1208,7 +1208,7 @@ def _python_tests() -> dict[str, Path]:
 
 
 def _desktop_tests() -> dict[str, Path]:
-    paths = [*(ROOT / "desktop-src").rglob("*.test.ts"), *(ROOT / "desktop-src").rglob("*.test.tsx")]
+    paths = [*(ROOT / "src/desktop").rglob("*.test.ts"), *(ROOT / "src/desktop").rglob("*.test.tsx")]
     return {p.relative_to(ROOT).as_posix(): p for p in sorted(paths) if "node_modules" not in p.parts}
 
 

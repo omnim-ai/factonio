@@ -65,7 +65,7 @@ jobs:
 
   media:
     name: README media freshness
-    # Enforces that PRs modifying Desktop UI (`desktop/plugin.js`, `desktop-src/`) or the capture harness also
+    # Enforces that PRs modifying Desktop UI (`desktop/plugin.js`, `src/desktop/`) or the capture harness also
     # refresh `docs/images/` (using `python3 tools/capture_readme_media.py --capture`), unless the
     # PR carries the `no-visual-change` label for non-visual refactors.
     if: >-
@@ -88,7 +88,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           changed=$(git diff --name-only "$BASE...HEAD")
-          if ! printf '%s\n' "$changed" | grep -qE '^(desktop/plugin\.js|desktop-src/.*|tools/capture_readme_media\.py)$'; then
+          if ! printf '%s\n' "$changed" | grep -qE '^(desktop/plugin\.js|src/desktop/.*|tools/capture_readme_media\.py)$'; then
             echo "No Desktop UI or media harness changes: skipped"
             exit 0
           fi

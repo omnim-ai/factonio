@@ -1657,7 +1657,7 @@ class TestRetiredTenantInputs(unittest.TestCase):
     _SOURCE_SKIP = {"tests", "node_modules", "__pycache__", "desktop", "templates"}
     # The one pre-existing visible copy left for follow-up t_95c51393 (no-visual-change Unit): exactly
     # once, in this file only. Delete this pin when that follow-up rewrites the copy.
-    LEGACY_DESKTOP_COPY = ("desktop-src/pure/trail.ts", "Workstream must be a tenant slug (letters, digits, . _ -).")
+    LEGACY_DESKTOP_COPY = ("src/desktop/pure/trail.ts", "Workstream must be a tenant slug (letters, digits, . _ -).")
 
     def _desktop_retired_hits(self, rel: str, text: str) -> list[str]:
         from tests.test_plugin_registration import track4_retired_hits
@@ -1673,7 +1673,7 @@ class TestRetiredTenantInputs(unittest.TestCase):
         python = [p for p in sorted(PLUGIN_ROOT.rglob("*.py"))
                   if not any(part in self._SOURCE_SKIP or part.startswith(".")
                              for part in p.relative_to(PLUGIN_ROOT).parts)]
-        desktop = [p for p in sorted((PLUGIN_ROOT / "desktop-src").rglob("*.ts*")) if ".test." not in p.name]
+        desktop = [p for p in sorted((PLUGIN_ROOT / "src/desktop").rglob("*.ts*")) if ".test." not in p.name]
         self.assertTrue({"store_kanban.py", "commands.py", "agent_tools.py", "plugin_api.py", "eval_skills.py"}
                         <= {p.name for p in python})
         self.assertGreater(len(desktop), 40)
@@ -1691,23 +1691,23 @@ class TestRetiredTenantInputs(unittest.TestCase):
     def test_desktop_retired_guard_rejects_new_identifiers_and_prose(self):
         pinned_path, pinned_copy = self.LEGACY_DESKTOP_COPY
         line = f"  return bad ? '{pinned_copy}' : null\n"
-        for rel, text in (("desktop-src/views/Board.tsx", 'const label = "Workstream tenant";\n'),
-                          ("desktop-src/pure/cards.ts", 'const error = "Invalid tenant slug";\n'),
-                          ("desktop-src/views/Start.tsx", 'const label = "Workstream kind";\n'),
-                          ("desktop-src/pure/trail.ts", 'const label = "Workstream kind";\n' + line),
-                          ("desktop-src/components/Card.tsx", "<div data-tenant={ws}>\n"),
+        for rel, text in (("src/desktop/views/Board.tsx", 'const label = "Workstream tenant";\n'),
+                          ("src/desktop/pure/cards.ts", 'const error = "Invalid tenant slug";\n'),
+                          ("src/desktop/views/Start.tsx", 'const label = "Workstream kind";\n'),
+                          ("src/desktop/pure/trail.ts", 'const label = "Workstream kind";\n' + line),
+                          ("src/desktop/components/Card.tsx", "<div data-tenant={ws}>\n"),
                           (pinned_path, line + line),
-                          ("desktop-src/pure/cards.ts", line),
-                          ("desktop-src/pure/trail.ts.bak", line),
-                          ("desktop-src/api/cards.ts", "const by = canonicalField(s, 'by_workstream', 'by_tenant'); "
+                          ("src/desktop/pure/cards.ts", line),
+                          ("src/desktop/pure/trail.ts.bak", line),
+                          ("src/desktop/api/cards.ts", "const by = canonicalField(s, 'by_workstream', 'by_tenant'); "
                                                        'const label = "Workstream tenant";\n'),
-                          ("desktop-src/api/cards.ts", "const k = canonicalField(s, 'mode', 'kind'); const t = by_tenant\n"),
-                          ("desktop-src/api/cards.ts", "const k = canonicalField(s, f('x'), 'by_tenant')\n")):
+                          ("src/desktop/api/cards.ts", "const k = canonicalField(s, 'mode', 'kind'); const t = by_tenant\n"),
+                          ("src/desktop/api/cards.ts", "const k = canonicalField(s, f('x'), 'by_tenant')\n")):
             with self.subTest(source=rel, text=text):
                 self.assertEqual(len(self._desktop_retired_hits(rel, text)), 1)
         self.assertEqual(self._desktop_retired_hits(pinned_path, "// ok\n" + line), [])
         self.assertEqual(self._desktop_retired_hits(
-            "desktop-src/api/cards.ts", "const by = canonicalField(s, 'by_workstream', 'by_tenant')\n"), [])
+            "src/desktop/api/cards.ts", "const by = canonicalField(s, 'by_workstream', 'by_tenant')\n"), [])
 
 if __name__ == "__main__":
     unittest.main()

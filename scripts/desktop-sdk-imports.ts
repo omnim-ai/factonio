@@ -1,18 +1,18 @@
 // AST half of the Desktop architecture gate (`bun run desktop:arch` runs it after dependency-cruiser).
 //
 // `@hermes/plugin-sdk` is an ambient `declare module`, so dependency-cruiser cannot tell its
-// type-only imports from runtime ones. This check parses every desktop-src/ .ts / .tsx file
+// type-only imports from runtime ones. This check parses every src/desktop/ .ts / .tsx file
 // (except .d.ts) with the TypeScript compiler API and fails closed:
-//   - sdk-free-pure-core: desktop-src/pure/ production files reference the SDK in no form at all
+//   - sdk-free-pure-core: src/desktop/pure/ production files reference the SDK in no form at all
 //     (value, type-only, re-export, dynamic import(), require() or `import("…")` type).
-//   - sdk-runtime-only-in-api: outside desktop-src/api/ the SDK may be imported as types only.
+//   - sdk-runtime-only-in-api: outside src/desktop/api/ the SDK may be imported as types only.
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import ts from "typescript";
 
 export const SDK = "@hermes/plugin-sdk";
-const PURE_RE = /^desktop-src\/pure\//;
-const API_RE = /^desktop-src\/api\//;
+const PURE_RE = /^src\/desktop\/pure\//;
+const API_RE = /^src\/desktop\/api\//;
 const TEST_RE = /\.test\.tsx?$/;
 const SOURCE_RE = /\.tsx?$/;
 const DECLARATION_RE = /\.d\.tsx?$/;
@@ -163,7 +163,7 @@ function isLegacyNullishFallback(node: ts.Node): boolean {
   return left !== undefined && right !== undefined && LEGACY_NULLISH_PAIRS.get(left) === right;
 }
 
-/** Violations in one desktop-src/ file; `file` is the repo-relative POSIX path. */
+/** Violations in one src/desktop/ file; `file` is the repo-relative POSIX path. */
 export function sdkViolations(file: string, text: string): Violation[] {
   const source = ts.createSourceFile(file, text, ts.ScriptTarget.Latest, true, scriptKind(file));
   const found: Violation[] = [];
@@ -195,9 +195,9 @@ export function sourceFiles(root: string, dir: string): string[] {
 }
 
 export function main(root: string): number {
-  const files = sourceFiles(root, "desktop-src");
+  const files = sourceFiles(root, "src/desktop");
   if (files.length === 0) {
-    console.error("desktop-sdk-imports: no desktop-src/ sources found");
+    console.error("desktop-sdk-imports: no src/desktop/ sources found");
     return 1;
   }
   const violations = files.flatMap(f => sdkViolations(f, readFileSync(join(root, f), "utf8")));

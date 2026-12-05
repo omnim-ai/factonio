@@ -51,7 +51,7 @@ reviews:
         text, terminal control characters and Hermes home paths in every response. Kanban board
         reads must go through the shared read-only `store_kanban` opener. Flag any new
         write endpoint without input validation or any module-level `assert` guard.
-    - path: "desktop-src/**"
+    - path: "src/desktop/**"
       instructions: >-
         Hermes Desktop UI source (bundled into `desktop/plugin.js`). Treat every API payload as
         untrusted JSON: narrow it through `pure/barrier.ts`, never render it as HTML

@@ -45,61 +45,61 @@ const rules = (file: string, text: string) => sdkViolations(file, text).map(v =>
 
 describe("sdkViolations", () => {
   test.each(RUNTIME)("rejects runtime SDK use outside api/: %s", code => {
-    for (const file of ["desktop-src/components/Leak.ts", "desktop-src/views/x/Leak.tsx", "desktop-src/index.tsx"]) {
+    for (const file of ["src/desktop/components/Leak.ts", "src/desktop/views/x/Leak.tsx", "src/desktop/index.tsx"]) {
       expect(rules(file, code)).toEqual(["sdk-runtime-only-in-api"]);
     }
   });
 
   test.each(TYPE_ONLY)("allows type-only SDK use outside pure/: %s", code => {
-    for (const file of ["desktop-src/api/host.ts", "desktop-src/components/TypeOnly.ts", "desktop-src/index.tsx"]) {
+    for (const file of ["src/desktop/api/host.ts", "src/desktop/components/TypeOnly.ts", "src/desktop/index.tsx"]) {
       expect(rules(file, code)).toEqual([]);
     }
   });
 
   test.each(RUNTIME)("allows runtime SDK use in api/: %s", code => {
-    expect(rules("desktop-src/api/runtime.ts", code)).toEqual([]);
+    expect(rules("src/desktop/api/runtime.ts", code)).toEqual([]);
   });
 
   test.each([...RUNTIME, ...TYPE_ONLY])("rejects every SDK reference in pure/: %s", code => {
-    expect(rules("desktop-src/pure/Leak.ts", code)).toEqual(["sdk-free-pure-core"]);
+    expect(rules("src/desktop/pure/Leak.ts", code)).toEqual(["sdk-free-pure-core"]);
   });
 
   test("pure/ tests fall under the runtime rule only", () => {
-    expect(rules("desktop-src/pure/x.test.ts", TYPE_ONLY[0] ?? "")).toEqual([]);
-    expect(rules("desktop-src/pure/x.test.ts", RUNTIME[0] ?? "")).toEqual(["sdk-runtime-only-in-api"]);
+    expect(rules("src/desktop/pure/x.test.ts", TYPE_ONLY[0] ?? "")).toEqual([]);
+    expect(rules("src/desktop/pure/x.test.ts", RUNTIME[0] ?? "")).toEqual(["sdk-runtime-only-in-api"]);
   });
 
   test.each(UNRELATED)("ignores non-SDK modules and strings: %s", code => {
-    expect(rules("desktop-src/pure/cards.ts", code)).toEqual([]);
-    expect(rules("desktop-src/components/Banner.tsx", code)).toEqual([]);
+    expect(rules("src/desktop/pure/cards.ts", code)).toEqual([]);
+    expect(rules("src/desktop/components/Banner.tsx", code)).toEqual([]);
   });
 
   test("reports file, 1-based line and source text", () => {
     const text = `export const a = 1;\n\nimport { host } from "@hermes/plugin-sdk";\n`;
-    expect(sdkViolations("desktop-src/components/Leak.ts", text)).toEqual([
-      { file: "desktop-src/components/Leak.ts", line: 3, rule: "sdk-runtime-only-in-api", text: `import { host } from "@hermes/plugin-sdk";` },
+    expect(sdkViolations("src/desktop/components/Leak.ts", text)).toEqual([
+      { file: "src/desktop/components/Leak.ts", line: 3, rule: "sdk-runtime-only-in-api", text: `import { host } from "@hermes/plugin-sdk";` },
     ]);
   });
 
   test("finds nested dynamic imports and parses TSX", () => {
     const text = `export const C = () => <div onClick={() => void import("@hermes/plugin-sdk")} />;\n`;
-    expect(rules("desktop-src/views/x/C.tsx", text)).toEqual(["sdk-runtime-only-in-api"]);
+    expect(rules("src/desktop/views/x/C.tsx", text)).toEqual(["sdk-runtime-only-in-api"]);
   });
 
   test("enforces deterministic seeded fc.assert and bans Math.random in pure/ tests", () => {
-    expect(rules("desktop-src/pure/x.test.ts", "const FC = { seed: 42, numRuns: 50 } as const;\nfc.assert(p, FC);\n")).toEqual([]);
-    expect(rules("desktop-src/pure/x.test.ts", "fc.assert(p);\n")).toEqual(["pure-test-seeded-fc"]);
-    expect(rules("desktop-src/pure/x.test.ts", "fc.assert(p, { numRuns: 50 });\n")).toEqual(["pure-test-seeded-fc"]);
-    expect(rules("desktop-src/pure/x.test.ts", "const FC = { seed: 42 };\nfc.assert(p, FC);\nfc.assert(q, { numRuns: 50 });\n")).toEqual(["pure-test-seeded-fc"]);
-    expect(rules("desktop-src/pure/x.test.ts", "const n = Math.random();\n")).toEqual(["pure-test-no-math-random"]);
+    expect(rules("src/desktop/pure/x.test.ts", "const FC = { seed: 42, numRuns: 50 } as const;\nfc.assert(p, FC);\n")).toEqual([]);
+    expect(rules("src/desktop/pure/x.test.ts", "fc.assert(p);\n")).toEqual(["pure-test-seeded-fc"]);
+    expect(rules("src/desktop/pure/x.test.ts", "fc.assert(p, { numRuns: 50 });\n")).toEqual(["pure-test-seeded-fc"]);
+    expect(rules("src/desktop/pure/x.test.ts", "const FC = { seed: 42 };\nfc.assert(p, FC);\nfc.assert(q, { numRuns: 50 });\n")).toEqual(["pure-test-seeded-fc"]);
+    expect(rules("src/desktop/pure/x.test.ts", "const n = Math.random();\n")).toEqual(["pure-test-no-math-random"]);
     // Non-pure tests are outside this rule.
-    expect(rules("desktop-src/test/x.test.tsx", "const n = Math.random();\n")).toEqual([]);
+    expect(rules("src/desktop/test/x.test.tsx", "const n = Math.random();\n")).toEqual([]);
   });
 
-  test("rejects canonical ?? retired-alias fallbacks in production desktop-src/", () => {
-    expect(rules("desktop-src/pure/x.ts", "export const m = (o: any) => o.max_retries ?? o.max_fix_rounds;\n")).toEqual(["no-legacy-nullish-fallback"]);
-    expect(rules("desktop-src/views/x.tsx", "export const w = (o: any) => o.workstream ?? o.tenant;\n")).toEqual(["no-legacy-nullish-fallback"]);
-    expect(rules("desktop-src/pure/x.ts", "export const m = (o: any) => Object.hasOwn(o, 'max_retries') ? o.max_retries : o.max_fix_rounds;\n")).toEqual([]);
+  test("rejects canonical ?? retired-alias fallbacks in production src/desktop/", () => {
+    expect(rules("src/desktop/pure/x.ts", "export const m = (o: any) => o.max_retries ?? o.max_fix_rounds;\n")).toEqual(["no-legacy-nullish-fallback"]);
+    expect(rules("src/desktop/views/x.tsx", "export const w = (o: any) => o.workstream ?? o.tenant;\n")).toEqual(["no-legacy-nullish-fallback"]);
+    expect(rules("src/desktop/pure/x.ts", "export const m = (o: any) => Object.hasOwn(o, 'max_retries') ? o.max_retries : o.max_fix_rounds;\n")).toEqual([]);
   });
 });
 
@@ -115,12 +115,12 @@ function fixture(files: Record<string, string>): string {
 describe("main", () => {
   test("scans nested .ts / .tsx sources but skips .d.ts", () => {
     const root = fixture({
-      "desktop-src/types/sdk.d.ts": `declare module "@hermes/plugin-sdk" { export const host: unknown; }\n`,
-      "desktop-src/views/a/B.tsx": "export const b = 1;\n",
-      "desktop-src/api/host.ts": "export const h = 1;\n",
+      "src/desktop/types/sdk.d.ts": `declare module "@hermes/plugin-sdk" { export const host: unknown; }\n`,
+      "src/desktop/views/a/B.tsx": "export const b = 1;\n",
+      "src/desktop/api/host.ts": "export const h = 1;\n",
     });
     try {
-      expect(sourceFiles(root, "desktop-src")).toEqual(["desktop-src/api/host.ts", "desktop-src/views/a/B.tsx"]);
+      expect(sourceFiles(root, "src/desktop")).toEqual(["src/desktop/api/host.ts", "src/desktop/views/a/B.tsx"]);
       expect(main(root)).toBe(0);
     } finally {
       rmSync(root, { recursive: true, force: true });
@@ -128,8 +128,8 @@ describe("main", () => {
   });
 
   test("fails on a violation and on an empty tree", () => {
-    const leak = fixture({ "desktop-src/components/Leak.ts": `import { host } from "@hermes/plugin-sdk";\n` });
-    const empty = fixture({ "desktop-src/types/sdk.d.ts": "export {};\n" });
+    const leak = fixture({ "src/desktop/components/Leak.ts": `import { host } from "@hermes/plugin-sdk";\n` });
+    const empty = fixture({ "src/desktop/types/sdk.d.ts": "export {};\n" });
     try {
       expect(main(leak)).toBe(1);
       expect(main(empty)).toBe(1);
