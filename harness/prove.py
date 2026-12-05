@@ -956,7 +956,8 @@ def verify_formal_trace(
     absolute or ``..`` path raises ``ValueError``); the config, spec, sibling spec files and trace must be regular
     non-symlink files inside the repository. The config's optional ``backend`` (``quint`` when omitted) selects the
     registered `ports.FormalBackend`, which validates the trace fail-closed before replaying it in a temp dir
-    (``quint``: `quint test --backend typescript`, pinned `npx --yes @informalsystems/quint@0.35.0`). ``ValueError``
+    (``quint``: `quint test --backend typescript`, pinned `npx --yes @informalsystems/quint@0.35.0`; ``tlc``: one TLC
+    run per trace from ``$FACTONIO_TLA2TOOLS_JAR``). ``ValueError``
     on an invalid repo / config / timeout; an invalid trace or failed replay is ``ok: False``.
     """
     target = resolve_repo(repo_spec)
@@ -977,8 +978,8 @@ def verify_formal_trace(
         out["errors"].append(f"invalid trace: {exc}")
         return out
     result = backend.verify(FormalVerifyRequest(config, sources, text, False, False, timeout))
-    if not result.steps:
-        out["errors"].extend(result.errors)
+    if not result.steps:  # rejected before any spawn: an invalid trace, or (tlc) a missing jar is unrunnable
+        out.update({"unrunnable": result.unrunnable, "errors": list(result.errors)})
         return out
     step = result.steps[-1]
     out.update({"ok": result.ok, "trace_count": result.trace_count, "record_count": result.record_count,
