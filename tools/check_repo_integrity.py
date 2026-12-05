@@ -148,10 +148,12 @@ def check_skills(errors: list[str]) -> None:
             _check_skill_file(skill_md, skill_md.parent.name, errors)
 
 
-FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
+FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}(?!.*`)|~{3,})")  # GFM: a backtick fence info string has no backticks
 ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$")
 INLINE_LINK_TEXT_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 SLUG_DROP_RE = re.compile(r"[^\w\- ]")
+CODE_SPAN_SPLIT_RE = re.compile(r"(`[^`]*`)")
+UNDERSCORE_EMPHASIS_RE = re.compile(r"(?<!\w)(_+)(?=\S)(.+?)(?<=\S)\1(?!\w)")
 
 
 def _unfenced_lines(markdown: str) -> list[str]:
@@ -174,18 +176,22 @@ def _unfenced_lines(markdown: str) -> list[str]:
 
 def heading_anchors(markdown: str) -> set[str]:
     """GitHub anchor slugs of every ATX heading outside fenced code; duplicates get ``-1``, ``-2``, ... suffixes."""
-    anchors: set[str] = set()
-    seen: dict[str, int] = {}
+    occurrences: dict[str, int] = {}  # github-slugger: every emitted slug, natural or suffixed, is reserved
     for line in _unfenced_lines(markdown):
         heading = ATX_HEADING_RE.match(line)
         if not heading:
             continue
         text = INLINE_LINK_TEXT_RE.sub(r"\1", heading.group(1))
-        slug = SLUG_DROP_RE.sub("", text.lower()).replace(" ", "-")
-        count = seen.get(slug, 0)
-        seen[slug] = count + 1
-        anchors.add(f"{slug}-{count}" if count else slug)
-    return anchors
+        # shortcut: strips matched `_` emphasis outside code spans only, not full GFM delimiter rules; upgrade to a
+        # Markdown parser if docs need nested or unmatched emphasis in headings.
+        text = "".join(part if part.startswith("`") else UNDERSCORE_EMPHASIS_RE.sub(r"\2", part)
+                       for part in CODE_SPAN_SPLIT_RE.split(text))
+        base = slug = SLUG_DROP_RE.sub("", text.lower()).replace(" ", "-")
+        while slug in occurrences:
+            occurrences[base] += 1
+            slug = f"{base}-{occurrences[base]}"
+        occurrences[slug] = 0
+    return set(occurrences)
 
 
 def _target_anchors(path: Path, cache: dict[Path, set[str]]) -> set[str]:
@@ -228,9 +234,7 @@ def check_markdown_links(errors: list[str]) -> None:
     for md_file in md_files:
         if not md_file.is_file():
             continue
-        text = md_file.read_text(encoding="utf-8")
-        # Strip fenced code blocks so example snippets are not checked as links
-        stripped = re.sub(r"```.*?```", "", text, flags=re.DOTALL)
+        stripped = "\n".join(_unfenced_lines(md_file.read_text(encoding="utf-8")))
         for match in MD_LINK_RE.finditer(stripped):
             _check_target(md_file, match.group(1), errors, anchor_cache)
         for match in HTML_SRC_RE.finditer(stripped):

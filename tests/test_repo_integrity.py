@@ -239,6 +239,24 @@ class TestCheckMarkdownLinks(_TmpRepo):
         })
         self.assertEqual(integrity.heading_anchors("```\n# Unclosed\n"), set())
 
+    def test_heading_anchors_reserve_emitted_suffixed_slugs(self) -> None:
+        self.assertEqual(integrity.heading_anchors("# A\n# A-1\n# A\n"), {"a", "a-1", "a-2"})
+        self.assertEqual(integrity.heading_anchors("# A\n# A\n# A-1\n"), {"a", "a-1", "a-1-1"})
+        self.write("README.md", "# A\n# A-1\n# A\n[x](#a-2) [y](#a-3)\n")
+        self.assertEqual(self.run_check(), ["Broken anchor in README.md: '#a-3'"])
+
+    def test_heading_anchors_strip_underscore_emphasis_but_keep_code_and_identifiers(self) -> None:
+        self.assertEqual(integrity.heading_anchors("## _Install_\n## __Bold__ and `_code_`\n## snake_case_name\n"),
+                         {"install", "bold-and-_code_", "snake_case_name"})
+
+    def test_backtick_line_with_backticks_in_info_string_is_not_a_fence(self) -> None:
+        self.write("README.md", "```literal```\n# Real\n[go](#real)\n")
+        self.assertEqual(self.run_check(), [])
+
+    def test_links_inside_longer_fences_with_nested_shorter_fences_are_skipped(self) -> None:
+        self.write("README.md", "# Top\n````markdown\n```bash\nx\n```\n[example](#missing)\n````\n[ok](#top) [bad](#gone)\n")
+        self.assertEqual(self.run_check(), ["Broken anchor in README.md: '#gone'"])
+
 
 INVARIANTS = 'LAYER_ORDER: tuple[str, ...] = ("Foundation", "Config & Storage", "Adapters")\nMODULE_LAYERS = {}\n'
 VALID_ARCH_DOC = "# Arch\nFoundation, Config & Storage and Adapters.\nRun `python3 tools/generate_arch_map.py`.\n"
