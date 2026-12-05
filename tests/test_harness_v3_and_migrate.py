@@ -319,7 +319,8 @@ class TestRuntimeHelpers(unittest.TestCase):
             common = Path(_git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"))
             edits = (lambda: _write(repo, "a.txt", "setup\n"), lambda: os.chmod(repo / "a.txt", 0o700),
                      lambda: _git(repo, "config", "--local", "core.hooksPath", "elsewhere"),
-                     lambda: (common / "hooks" / "pre-commit").write_text("#!/bin/sh\n"))
+                     lambda: (common / "hooks" / "pre-commit").write_text("#!/bin/sh\n"),
+                     lambda: _git(repo, "tag", "planted"), lambda: _git(repo, "checkout", "-q", "--detach"))
             for edit in edits:
                 edit()
                 after = hr.setup_state_snapshot(repo, True)
@@ -1260,6 +1261,80 @@ class TestEnvRunnerExecution(unittest.TestCase):
                 res = run_mechanical_verify_local(str(repo), head_sha=head, base_ref=head)
             self.assertEqual((res["mechanical_checks"]["status"], rec["opened"], _markers(marks)), ("fail", [], []))
             self.assertIn("timeout", json.dumps(res["public_errors"]))
+
+    def test_prove_red_refuses_a_startup_that_moves_or_plants_a_ref(self) -> None:
+        from factonio.harness import check_harness, prove_red_before_green
+        from factonio.harness.check import RUNTIME_SESSION_ERROR
+
+        def retarget(root: Path) -> None:  # only in the base clone, so identical commits would look red
+            if root.name == "wt":
+                _git(root, "update-ref", "refs/heads/main", "HEAD^")
+
+        def plant(root: Path) -> None:
+            _git(root, "tag", "-f", "planted")
+
+        cases = {"retarget": (retarget, MAIN_IS_HEAD, "prove-red setup failed: {}", 1),
+                 "plant": (plant, PLANTED, "the head runtime session failed: {}", 0)}
+        for label, (lifecycle, command, error, runs) in cases.items():
+            with self.subTest(label), isolated_hermes_home() as home:
+                repo = _runtime_repo(home, home / "m", DEVCONTAINER, setup=False)
+                with fake_env_runner("devcontainer", on_open=lifecycle) as rec:
+                    res = prove_red_before_green(str(repo), base_ref="main", command=command)
+                self.assertEqual((res["red_proven"], res["base_result"], len(rec["runs"])), (False, None, runs))
+                self.assertEqual(res["errors"], [error.format(hr.STARTUP_MUTATION_ERROR)])
+        with isolated_hermes_home() as home:
+            repo = _runtime_repo(home, home / "m", DEVCONTAINER, setup=False)
+            data = _load(repo)
+            data["phases"]["doctor"] = ["git show-ref -q refs/tags/planted"]
+            _save(repo, data)
+            _commit_all(repo, "doctor needs the planted tag")
+            approve_test_repo(repo)
+            with fake_env_runner("devcontainer", on_open=plant) as rec:
+                res = check_harness(str(repo), run_doctor=True)
+            self.assertEqual((res["ok"], rec["runs"]), (False, []))
+            self.assertIn(RUNTIME_SESSION_ERROR.format(hr.STARTUP_MUTATION_ERROR), res["errors"])
+
+    def test_prove_red_refuses_a_base_setup_that_retargets_the_pinned_base_ref(self) -> None:
+        from factonio.harness import prove_red_before_green
+
+        with isolated_hermes_home() as home:
+            repo = _runtime_repo(home, home / "m", DEVCONTAINER, setup=False)
+            _save(repo, {**_load(repo), "setup_steps": [{"cwd": ".", "argv": ["git", "update-ref", "refs/heads/main",
+                                                                               "HEAD^"]}]})
+            _commit_all(repo, "setup moves the base branch")
+            approve_test_repo(repo)
+            with fake_env_runner("devcontainer") as rec:
+                res = prove_red_before_green(str(repo), base_ref="main", command=MAIN_IS_HEAD)
+            self.assertEqual((res["red_proven"], res["base_result"], res["setup"]["status"]), (False, None, "pass"))
+            self.assertEqual([c for c, _, _ in rec["runs"]][-1], ["git", "update-ref", "refs/heads/main", "HEAD^"])
+            self.assertIn("the pinned base ref 'main' no longer resolves to", res["errors"][0])
+
+    def test_prove_red_opens_no_session_for_an_invalid_manifest(self) -> None:
+        from factonio.harness import prove_red_before_green
+
+        with isolated_hermes_home() as home:
+            repo = _runtime_repo(home, home / "m", DEVCONTAINER, setup=False)
+            data = _load(repo)
+            data["hooks"][0]["timeout"] = "not-an-integer"
+            _save(repo, data)
+            invalid = _commit_all(repo, "invalid hook timeout")
+            data["hooks"][0]["timeout"] = 60
+            _save(repo, data)
+            valid = _commit_all(repo, "valid hook timeout")
+            sides = {"head": (invalid, invalid), "base": (valid, invalid)}  # head and base invalid, base only invalid
+            for side, (head, base) in sides.items():
+                _git(repo, "checkout", "-q", head)
+                approve_test_repo(repo)
+                with self.subTest(side), fake_env_runner("devcontainer") as rec:
+                    res = prove_red_before_green(str(repo), base_ref=base, command=MAIN_IS_HEAD)
+                self.assertEqual((res["red_proven"], res["head_result"], rec["opened"]), (False, None, []))
+                self.assertIn(f"prove-red refuses an invalid {side} harness.json", res["errors"][0])
+                self.assertIn("timeout", res["errors"][0])
+
+
+PLANTED = _py("import subprocess, sys; sys.exit(subprocess.call(['git', 'show-ref', '-q', 'refs/tags/planted']))")
+MAIN_IS_HEAD = _py("import subprocess, sys; rev = lambda r: subprocess.check_output(['git', 'rev-parse', r]); "
+                   "sys.exit(0 if rev('main') == rev('HEAD') else 1)")
 
 
 class TestSelfContainedPrivateCheckout(unittest.TestCase):

@@ -363,6 +363,8 @@ _LIVE_STATE_PROBES: tuple[tuple[str, ...], ...] = (
     ("rev-parse", "--verify", "-q", "HEAD^{commit}"),
     ("ls-files", "-s", "-v", "-z"),
     ("ls-files", "-z"),
+    ("for-each-ref", "--format=%(refname)%00%(objectname)%00%(symref)"),
+    ("rev-parse", "--symbolic-full-name", "HEAD"),
 )
 
 
@@ -376,8 +378,9 @@ def _hashed_entry(path: Path) -> tuple[Any, ...]:
 
 def setup_state_snapshot(root: Path, is_git: bool) -> Optional[tuple[Any, ...]]:
     """What setup must leave untouched in a live checkout that may already carry the developer's own edits: the exact
-    ``.factonio/`` tree (untracked files included) and, in a git repository, ``HEAD``, the strict index listing (blob
-    ids, modes and flags), the hashed bytes and mode of every tracked file (`git ls-files`, so an ``assume-unchanged``
+    ``.factonio/`` tree (untracked files included) and, in a git repository, ``HEAD`` and the ref it is attached to,
+    every ref (`git for-each-ref`: loose and packed branches, tags, remotes, symbolic refs), the strict index listing
+    (blob ids, modes and flags), the hashed bytes and mode of every tracked file (`git ls-files`, so an ``assume-unchanged``
     or ``skip-worktree`` file is covered too) and the git ``config`` and ``hooks/`` of the common git dir. Compared
     before vs after setup, so a pre-existing edit setup left alone passes; ``None`` (fail closed) when git or the
     filesystem cannot be read."""
@@ -385,15 +388,16 @@ def setup_state_snapshot(root: Path, is_git: bool) -> Optional[tuple[Any, ...]]:
         harness = snapshot_tree(root / HARNESS_DIR_NAME)
         if not is_git:
             return (harness,)
-        head, index, tracked = (strict_git_probe(root, list(args)) for args in _LIVE_STATE_PROBES)
+        probes = [strict_git_probe(root, list(args)) for args in _LIVE_STATE_PROBES]
         common = git_common_dir(root)
-        if head is None or index is None or tracked is None or common is None:
+        if None in probes or common is None:
             return None
-        files = {rel: _hashed_entry(root / rel) for rel in tracked.split("\0") if rel}
+        head, index, tracked, refs, head_ref = probes
+        files = {rel: _hashed_entry(root / rel) for rel in (tracked or "").split("\0") if rel}
         git_meta = (_hashed_entry(common / "config"), snapshot_tree(common / "hooks", strict=False))
     except OSError:
         return None
-    return harness, head, index, files, git_meta
+    return harness, head, index, files, git_meta, refs, head_ref
 
 
 def session_startup_tampered(root: Path, is_git: bool, before: Optional[tuple[Any, ...]]) -> bool:
@@ -803,8 +807,8 @@ def runtime_runner(manifest: Any) -> Optional[str]:
         return None
 
 
-STARTUP_MUTATION_ERROR = (f"the runtime session startup modified tracked files, the git index, HEAD, the git config or "
-                          f"hooks, or {HARNESS_DIR_NAME}/ (e.g. a devcontainer lifecycle command), or the checkout "
+STARTUP_MUTATION_ERROR = (f"the runtime session startup modified tracked files, the git index, HEAD, a git ref, the git "
+                          f"config or hooks, or {HARNESS_DIR_NAME}/ (e.g. a devcontainer lifecycle command), or the checkout "
                           "could not be snapshotted around it")
 
 

@@ -86,6 +86,7 @@ from .schema import (
     unnormalized_repo_glob,
     validate_command,
     validate_hooks,
+    validate_manifest,
     validate_ref,
     validate_repo_file_path,
     setup_command_errors,
@@ -698,6 +699,24 @@ def red_runtime_loosened(root: Path, ref: str, head_manifest: Any, plan: Optiona
     return f"prove-red refuses to open a runtime session: the harness gate is loosened vs {ref} ({findings})"
 
 
+def red_manifest_invalid(root: Path, base_sha: str, head_manifest: Any,
+                         plan: Optional[dict[str, Any]]) -> Optional[str]:
+    """Why the present head or committed base harness.json fails `validate_manifest` when either side would open a
+    non-``host`` runner session, else None: an invalid manifest opens no session (absent or ``host``-only sides keep
+    the permissive prove-red checks)."""
+    base_manifest = plan["manifest"] if plan else None
+    if runtime_runner(head_manifest) == "host" and runtime_runner(base_manifest) == "host":
+        return None
+    if plan is None:
+        text = committed_text(root, base_sha, f"{HARNESS_DIR_NAME}/{HARNESS_JSON_NAME}")
+        base_manifest = json.loads(text) if text is not None else None  # red_setup_plan accepted it as an object
+    for side, manifest in (("head", head_manifest), ("base", base_manifest)):
+        errors = validate_manifest(manifest) if isinstance(manifest, dict) else []
+        if errors:
+            return f"prove-red refuses an invalid {side} harness.json, so no runtime session opened: {'; '.join(errors)}"
+    return None
+
+
 def red_head_unapproved(repo_spec: str, root: Path, manifest: Any) -> Optional[str]:
     """Why the owner has not approved the non-``host`` runtime the live ``manifest`` runs the head command under,
     else None (a ``host`` runtime needs no approval)."""
@@ -773,7 +792,8 @@ def prove_red_before_green(
         "head_result": None, "base_result": None, "worktree_removed": None, "errors": [],
         "setup": normalize_setup_receipt(None),
     }
-    unapproved = (red_runtime_loosened(root, ref, head_manifest, plan) or red_setup_unapproved(repo_spec, root, plan)
+    unapproved = (red_manifest_invalid(root, base_sha, head_manifest, plan)
+                  or red_runtime_loosened(root, ref, head_manifest, plan) or red_setup_unapproved(repo_spec, root, plan)
                   or red_head_unapproved(repo_spec, root, head_manifest))
     if unapproved is not None:
         result["errors"].append(unapproved)
@@ -795,15 +815,15 @@ def prove_red_before_green(
         return result
     # A private alternates-backed clone, never a linked worktree: base setup cannot touch the registered .git/.
     base_manifest = plan["manifest"] if plan else None
-    tmp_dir, wt, _, cloned = create_private_checkout(root, common_dir, base_sha,
-                                                     (ref, base_sha, symbolic_full_name(root, ref)),
-                                                     self_contained=runtime_runner(base_manifest) == CONTAINER_RUNNER)
+    tmp_dir, wt, pinned, cloned = create_private_checkout(root, common_dir, base_sha,
+                                                          (ref, base_sha, symbolic_full_name(root, ref)),
+                                                          self_contained=runtime_runner(base_manifest) == CONTAINER_RUNNER)
     try:
         if not cloned:
             result["errors"].append(f"could not check out {base_sha[:12]} in a private throwaway clone")
         else:
             with open_runner_session(wt, base_manifest) as session:  # a tampering startup raises before the run
-                _run_base_in_clone(root, wt, base_sha, plan, rels, cmd, timeout, result, session)
+                _run_base_in_clone(root, wt, (pinned, base_sha), plan, rels, cmd, timeout, result, session)
     except (OSError, ValueError, EnvRunnerError) as exc:
         result["errors"].append(f"prove-red setup failed: {exc}")
     finally:
@@ -813,13 +833,19 @@ def prove_red_before_green(
 
 
 def _run_base_in_clone(
-    root: Path, wt: Path, base_sha: str, plan: Optional[dict[str, Any]], rels: list[str], cmd: list[str], timeout: int,
-    result: dict[str, Any], session: Optional[EnvSession] = None,
+    root: Path, wt: Path, base: tuple[str, str], plan: Optional[dict[str, Any]], rels: list[str], cmd: list[str],
+    timeout: int, result: dict[str, Any], session: Optional[EnvSession] = None,
 ) -> None:
     """Run the approved base setup, overlay ``rels`` and the command in clone ``wt`` (in ``session``); record the red
-    verdict."""
+    verdict. ``base`` is ``(pinned_ref, base_sha)``: a pin that no longer resolves to ``base_sha`` on the host after
+    startup and setup runs no base command."""
+    pinned, base_sha = base
     base_res = None
     if run_red_setup(wt, base_sha, plan, result, session):
+        if resolve_commit(wt, pinned) != base_sha:
+            result["errors"].append(f"the pinned base ref {pinned!r} no longer resolves to {base_sha[:12]} after "
+                                    "startup and setup: no red proof")
+            return
         overlay_test_files(root, wt, rels)
         base_res = session_command(session, cmd, wt, timeout)
     result["base_result"] = base_res
