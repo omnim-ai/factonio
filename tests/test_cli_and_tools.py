@@ -44,7 +44,8 @@ def _store(home: Path) -> dict:
 
 
 class TestUpdateCli(unittest.TestCase):
-    def _cli(self):
+    @staticmethod
+    def _cli():
         from factonio.commands import register_cli
 
         ctx = _FakeCtx()
@@ -537,6 +538,105 @@ class TestHarnessApprovalSurfaces(unittest.TestCase):
             self.assertFalse(res["ok"])
             self.assertEqual((list(marks.iterdir()), list(fresh.iterdir())), ([], []))
             self.assertFalse((home / "plugin-data" / "factonio" / "harness_approvals.json").exists())
+
+
+class TestHumanCliPrinters(unittest.TestCase):
+    """Characterization pins for the human (non-`--json`) `init`, `doctor` and `issues` output."""
+
+    def _run(self, target: str, result: dict[str, Any], *argv: str) -> tuple[int, str, mock.MagicMock]:
+        run = TestUpdateCli._cli()
+        with isolated_hermes_home(), mock.patch(f"factonio.commands.{target}", return_value=result) as stub:
+            code, out, _ = run(*argv)
+        return code, out, stub
+
+    def test_init_created_linked_with_warnings_worker_changes_and_pending_root_config(self):
+        res = {
+            "created": True, "profile": "factonio", "profile_dir": "/h/profiles/factonio",
+            "plugin_link": {"action": "created", "target": "/src/factonio"},
+            "warnings": ["checkout looks ephemeral", "second"],
+            "worker_config": {"changed": ["model", "toolsets"]},
+            "root_config": {"pending": {"kanban.max_workers": {"current": None, "recommended": 4},
+                                        "kanban.mode": {"current": "a", "recommended": "b"}}, "applied": []},
+        }
+        code, out, stub = self._run("init_factonio_profile", res, "init", "--workers", "3", "--force-link")
+        self.assertEqual(code, 0)
+        self.assertEqual(stub.call_args.kwargs, {"apply_root_config": False, "force_soul": False,
+                                                 "max_concurrent_workers": 3, "force_plugin_link": True})
+        self.assertEqual(out.splitlines(), [
+            "Created dedicated profile 'factonio' at /h/profiles/factonio",
+            "  Plugin link: created -> /src/factonio",
+            "  Warning: checkout looks ephemeral",
+            "  Warning: second",
+            "  Worker config updated: model, toolsets",
+            "  Recommended root config.yaml updates (re-run with --apply-config to apply):",
+            "    kanban.max_workers: None -> 4",
+            "    kanban.mode: 'a' -> 'b'",
+        ])
+
+    def test_init_updated_unlinked_root_config_applied_or_absent(self):
+        base = {"created": False, "profile": "factonio", "profile_dir": "/p",
+                "plugin_link": {"action": "skipped", "target": None}, "worker_config": {"changed": []}}
+        head = ["Updated dedicated profile 'factonio' at /p", "  Plugin link: skipped -> (not linked)"]
+        cases = (({"pending": {"k": {"current": 1, "recommended": 2}}, "applied": ["k", "j"]},
+                  head + ["  Applied root config: k, j"]),
+                 ({"pending": {}, "applied": []}, head))
+        for root_config, expected in cases:
+            with self.subTest(root_config=root_config):
+                code, out, _ = self._run("init_factonio_profile", {**base, "warnings": None,
+                                                                   "root_config": root_config}, "init")
+                self.assertEqual((code, out.splitlines()), (0, expected))
+
+    def test_doctor_prints_every_check_status_and_warnings(self):
+        checks = [{"name": "git", "ok": True, "detail": "git 2.47"}, {"name": "gh auth", "ok": False, "detail": "no"}]
+        code, out, _ = self._run("run_doctor", {"ok": False, "checks": checks, "warnings": ["w1", "w2"]}, "doctor")
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "  [OK  ] git: git 2.47\n  [FAIL] gh auth: no\n\nWarnings:\n  - w1\n  - w2\n")
+        code, out, _ = self._run("run_doctor", {"ok": True, "checks": checks[:1], "warnings": []}, "doctor")
+        self.assertEqual((code, out), (0, "  [OK  ] git: git 2.47\n"))
+
+    def test_issues_prints_every_triage_line(self):
+        stop = {"number": 7, "disposition": "stop_the_line", "stop_the_line": True, "title": "CI 'red'",
+                "next_action": "fix main first",
+                "dedup": {"linked_prs": [{"number": 9, "head_sha": "a" * 40}, {"number": 10, "head_sha": None}],
+                          "duplicate_of": [{"number": 3, "reason": "same title"}]},
+                "environment": {"matched_features": [{"id": "desktop-ui"}, {"id": "cli"}]},
+                "untrusted_issue": {"injection_signals": ["ignore previous", "curl|sh"]}}
+        plain = {"number": 8, "disposition": "ready", "stop_the_line": False, "title": "feat",
+                 "next_action": "build", "dedup": {"linked_prs": [], "duplicate_of": []}, "environment": None,
+                 "untrusted_issue": {"injection_signals": []}}
+        res = {"repo": "acme/sample", "issues": [stop, plain], "issues_truncated": True, "pr_dedup_truncated": True,
+               "trail_decision_id": "d_123",
+               "summary": {"total": 2, "counts": {"stop_the_line": 1, "skipped": 0, "ready": 1},
+                           "stop_the_line_outside_filter": [7, 11]}}
+        code, out, stub = self._run("triage_repo_issues", res, "issues", "acme/sample", "--label", "bug")
+        self.assertEqual(code, 0)
+        self.assertEqual(stub.call_args.args, ("acme/sample",))
+        self.assertEqual(stub.call_args.kwargs["labels"], ["bug"])
+        self.assertEqual(out.splitlines(), [
+            "Issue intake for acme/sample (read-only): 2 issue(s): stop_the_line=1, ready=1",
+            "  #7 stop_the_line [STOP THE LINE] (untrusted title: \"CI 'red'\")",
+            "      next: fix main first",
+            "      linked PR #9 head=aaaaaaaaaaaa",
+            "      linked PR #10 head=?",
+            "      duplicate of #3 (same title)",
+            "      .factonio/ features: desktop-ui, cli",
+            "      untrusted-text signals (ignored): ignore previous, curl|sh",
+            "  #8 ready (untrusted title: 'feat')",
+            "      next: build",
+            "Stop-the-line issues outside --label filter (included): #7, #11",
+            "WARNING: open issues exceeded the enumeration safety cap; automation is blocked for every issue.",
+            "WARNING: open pull requests exceeded the enumeration safety cap; automation is blocked for every issue.",
+            "Logged issue_intake_triage to trail.db (d_123).",
+        ])
+
+    def test_issues_empty_counts_and_custom_pr_dedup_reason(self):
+        res = {"repo": "acme/sample", "issues": [], "pr_dedup_truncated": True, "pr_dedup_reason": "PR listing failed",
+               "summary": {"total": 0, "counts": {"ready": 0}}}
+        code, out, _ = self._run("triage_repo_issues", res, "issues", "acme/sample")
+        self.assertEqual((code, out.splitlines()), (0, [
+            "Issue intake for acme/sample (read-only): 0 issue(s)",
+            "WARNING: PR listing failed; automation is blocked for every issue.",
+        ]))
 
 
 if __name__ == "__main__":
