@@ -257,6 +257,13 @@ class TestCheckMarkdownLinks(_TmpRepo):
         self.write("README.md", "## \\_Install\\_\n[valid](#_install_) [bad](#install)\n")
         self.assertEqual(self.run_check(), ["Broken anchor in README.md: '#install'"])
 
+    def test_underscore_emphasis_spans_inline_code(self) -> None:
+        # GitHub renders `_Install `now`_` as `<em>Install <code>now</code></em>` and `_`a_b`_` as `<em><code>a_b</code></em>`.
+        self.assertEqual(integrity.heading_anchors("## _Install `now`_\n"), {"install-now"})
+        self.assertEqual(integrity.heading_anchors("## _`a_b`_\n"), {"a_b"})
+        self.write("README.md", "## _Install `now`_\n[valid](#install-now) [bad](#_install-now_)\n")
+        self.assertEqual(self.run_check(), ["Broken anchor in README.md: '#_install-now_'"])
+
     def test_backtick_line_with_backticks_in_info_string_is_not_a_fence(self) -> None:
         self.write("README.md", "```literal```\n# Real\n[go](#real)\n")
         self.assertEqual(self.run_check(), [])

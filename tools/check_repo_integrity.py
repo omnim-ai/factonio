@@ -154,23 +154,24 @@ INLINE_LINK_TEXT_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 SLUG_DROP_RE = re.compile(r"[^\w\- ]")
 INLINE_TOKEN_RE = re.compile(r"(`[^`]*`|\\[!-/:-@\[-`{-~])")  # code span or backslash-escaped ASCII punctuation
 UNDERSCORE_EMPHASIS_RE = re.compile(r"(?<!\w)(_+)(?=\S)(.+?)(?<=\S)\1(?!\w)")
-LITERAL_UNDERSCORE = "\ue000"  # private-use stand-in so an escaped `\_` is never an emphasis delimiter
+PROTECTED = "\ue000"  # private-use, non-word, non-space stand-in for a code span or escape (like its `/\\ source)
 
 
 def _rendered_inline_text(text: str) -> str:
-    """Heading text as rendered: escapes resolved, ``_`` emphasis delimiters stripped, code spans kept verbatim."""
-    rendered: list[str] = []
-    run = ""
-    for index, part in enumerate(INLINE_TOKEN_RE.split(text.replace(LITERAL_UNDERSCORE, ""))):  # slug drops it anyway
-        if index % 2 == 0:
-            run += part
-        elif part.startswith("\\"):
-            run += LITERAL_UNDERSCORE if part[1] == "_" else part[1]
-        else:
-            rendered += [UNDERSCORE_EMPHASIS_RE.sub(r"\2", run), part]
-            run = ""
-    rendered.append(UNDERSCORE_EMPHASIS_RE.sub(r"\2", run))
-    return "".join(rendered).replace(LITERAL_UNDERSCORE, "_")
+    """Heading text as rendered: escapes resolved, ``_`` emphasis delimiters stripped, code spans kept verbatim.
+
+    Code spans and escapes are masked first so emphasis can span a code span but never match an escaped ``\\_``.
+    """
+    protected: list[str] = []
+
+    def protect(token: re.Match[str]) -> str:
+        literal = token.group(0)
+        protected.append(literal[1] if literal.startswith("\\") else literal)
+        return PROTECTED
+
+    masked = INLINE_TOKEN_RE.sub(protect, text.replace(PROTECTED, ""))  # slug drops the sentinel anyway
+    restored = iter(protected)
+    return re.sub(PROTECTED, lambda _: next(restored), UNDERSCORE_EMPHASIS_RE.sub(r"\2", masked))
 
 
 def _unfenced_lines(markdown: str) -> list[str]:
