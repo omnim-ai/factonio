@@ -1194,7 +1194,9 @@ class TestEnvRunnerExecution(unittest.TestCase):
             self.assertEqual((res["red_proven"], res["head_result"], res["base_result"], res["worktree_removed"]),
                              (False, None, None, None))
             self.assertEqual(res["errors"], [f"the head runtime session failed: {hr.STARTUP_MUTATION_ERROR}"])
-            self.assertEqual((rec["opened"], rec["closed"], rec["runs"]), ([repo], [(repo, True)], []))
+            resolved = repo.resolve()
+            self.assertEqual(([p.resolve() for p in rec["opened"]], [(p.resolve(), ok) for p, ok in rec["closed"]],
+                              rec["runs"]), ([resolved], [(resolved, True)], []))
 
     def test_direct_entrypoints_refuse_a_tampering_startup_before_running_anything(self) -> None:
         from factonio.harness import discover_harness, run_harness_hooks, run_read_only_probes
@@ -1366,4 +1368,33 @@ class TestSelfContainedPrivateCheckout(unittest.TestCase):
             with mock.patch.object(mv, "_clone_git", lambda args, cwd, t: "repack" not in args and real(args, cwd, t)):
                 failed = create_private_checkout(hidden, hidden / ".git", sha, ("HEAD", sha, ""), self_contained=True)
             self.assertEqual(failed[2:], ("", False))  # a failed repack fails closed
+            self.assertTrue(remove_private_checkout(failed[0]))
+
+    def test_self_contained_clone_keeps_a_raw_sha_base_that_is_not_an_ancestor_of_head(self) -> None:
+        from factonio.harness import mechanical_verify as mv
+        from factonio.harness.mechanical_verify import create_private_checkout, remove_private_checkout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(Path(tmp))
+            _git(repo, "checkout", "-q", "-b", "side")
+            _write(repo, "side.txt", "only on the side branch\n")
+            base = _commit_all(repo, "side base")
+            _git(repo, "checkout", "-q", "main")
+            _git(repo, "branch", "-D", "side")  # base is now reachable from no ref at all
+            head = _git(repo, "rev-parse", "HEAD")
+            tmp_dir, wt, pinned, ok = create_private_checkout(repo, repo / ".git", head, (base, base, ""),
+                                                              self_contained=True)
+            try:
+                self.assertEqual((ok, pinned), (True, base))
+                hidden = repo.rename(Path(tmp) / "moved")  # as inside a container that mounts only the clone
+                probe = [subprocess.run(["git", "-C", str(wt), *args], capture_output=True, text=True)
+                         for args in (["cat-file", "-t", base], ["show", f"{base}:side.txt"],
+                                      ["rev-parse", "refs/factonio/base"])]
+                self.assertEqual([p.stdout.strip() for p in probe], ["commit", "only on the side branch", base], probe)
+            finally:
+                self.assertTrue(remove_private_checkout(tmp_dir))
+            real = mv._clone_git
+            with mock.patch.object(mv, "_clone_git", lambda args, cwd, t: "update-ref" not in args and real(args, cwd, t)):
+                failed = create_private_checkout(hidden, hidden / ".git", head, (base, base, ""), self_contained=True)
+            self.assertEqual(failed[2:], ("", False))  # a failed base pin fails closed before the repack
             self.assertTrue(remove_private_checkout(failed[0]))

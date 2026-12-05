@@ -682,15 +682,17 @@ def red_setup_unapproved(repo_spec: str, root: Path, plan: Optional[dict[str, An
     return None if verdict["approved"] else str(verdict["error"])
 
 
-def red_runtime_loosened(root: Path, ref: str, head_manifest: Any, plan: Optional[dict[str, Any]]) -> Optional[str]:
-    """Why the live harness gate is loosened vs ``ref`` (host-side `detect_harness_gate_loosening`, e.g. a changed
-    ``runtime``) when the head or base side would open a non-``host`` runner session, else None: a loosened gate
-    opens no session (an uncomparable one fails closed too)."""
+def red_runtime_loosened(root: Path, ref: str, base_sha: str, head_manifest: Any,
+                         plan: Optional[dict[str, Any]]) -> Optional[str]:
+    """Why the live harness gate is loosened vs the immutable ``base_sha`` that ``ref`` resolved to (host-side
+    `detect_harness_gate_loosening`, e.g. a changed ``runtime``; ``ref`` only names it in messages) when the head or
+    base side would open a non-``host`` runner session, else None: a loosened gate opens no session (an uncomparable
+    one fails closed too)."""
     base_runner = runtime_runner(plan["manifest"]) if plan else "host"
     if runtime_runner(head_manifest) == "host" and base_runner == "host":
         return None
     try:
-        gate = facade().detect_harness_gate_loosening(root, ref)
+        gate = facade().detect_harness_gate_loosening(root, base_sha)
     except (ValueError, OSError) as exc:
         return f"prove-red could not compare the harness gate against {ref}, so no runtime session opened: {exc}"
     if not gate["loosened"]:
@@ -793,7 +795,8 @@ def prove_red_before_green(
         "setup": normalize_setup_receipt(None),
     }
     unapproved = (red_manifest_invalid(root, base_sha, head_manifest, plan)
-                  or red_runtime_loosened(root, ref, head_manifest, plan) or red_setup_unapproved(repo_spec, root, plan)
+                  or red_runtime_loosened(root, ref, base_sha, head_manifest, plan)
+                  or red_setup_unapproved(repo_spec, root, plan)
                   or red_head_unapproved(repo_spec, root, head_manifest))
     if unapproved is not None:
         result["errors"].append(unapproved)

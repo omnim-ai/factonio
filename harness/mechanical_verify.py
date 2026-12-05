@@ -400,8 +400,9 @@ def create_private_checkout(root: Path, common_dir: Path, sha: str, base: tuple[
     no ``upload-pack`` and no auto-mapped refs) borrowing the registered checkout's objects read-only via
     ``objects/info/alternates`` (zero copying, zero writes to the registered ``.git/``, no registered hook ever runs;
     a shallow checkout's boundary is copied), detached at ``sha`` with ``base_ref`` pinned. ``self_contained`` (a
-    ``devcontainer`` runtime, which mounts only the clone) then copies the borrowed objects in and drops the
-    alternates (`_dissociate`, fail closed). The temp dir is returned even when ``ok`` is False, so the caller rolls
+    ``devcontainer`` runtime, which mounts only the clone) pins ``base_sha`` to ``refs/factonio/base`` (so a raw-SHA,
+    non-ancestor base survives the repack), copies the borrowed objects in and drops the alternates (`_dissociate`,
+    fail closed). The temp dir is returned even when ``ok`` is False, so the caller rolls
     back the partial clone."""
     base_ref, base_sha, base_sym = base
     tmp = Path(tempfile.mkdtemp(prefix="factonio-mechanical-verify-wt-"))
@@ -412,7 +413,8 @@ def create_private_checkout(root: Path, common_dir: Path, sha: str, base: tuple[
             and _checkout_complete(wt, base_sha)):
         return tmp, wt, "", False
     effective = _pin_base_ref(wt, base_ref, base_sha, base_sym)
-    if effective and self_contained and not _dissociate(wt, base_sha):
+    if effective and self_contained and not (_clone_git(["update-ref", "refs/factonio/base", base_sha], wt, 60)
+                                             and _dissociate(wt, base_sha)):
         return tmp, wt, "", False
     return tmp, wt, effective, bool(effective)
 
