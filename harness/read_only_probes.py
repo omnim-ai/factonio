@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from typing import Any, Optional
 
-from ..ports import EnvSession
+from ..ports import EnvRunnerError, EnvSession
 from .approval import enforce_harness_approval
 from .runtime import (
     active_runtime,
@@ -14,6 +14,7 @@ from .runtime import (
     facade,
     is_git_repo_path,
     minimal_subprocess_env,
+    owned_session_failure,
     path_fingerprint,
     runner_session_scope,
     session_command,
@@ -154,13 +155,16 @@ def run_read_only_probes(
     is_git = is_git_repo_path(root)
     results: list[dict[str, Any]] = []
     errors: list[str] = []
-    with runner_session_scope(root, manifest, runner_session) as session:
-        for feat, command in _probe_plan(fmap):
-            res = {"feature": str(feat.get("id")),
-                   **run_read_only_probe(root, command, str_list(feat.get("watch_paths")), is_git, timeout, session)}
-            results.append(res)
-            if not res["ok"]:
-                errors.append(f"Read-only probe for feature {res['feature']!r} command `{command}` is not a pure query: "
-                              + "; ".join(res["reasons"]))
+    try:
+        with runner_session_scope(root, manifest, runner_session) as session:
+            for feat, command in _probe_plan(fmap):
+                res = {"feature": str(feat.get("id")), **run_read_only_probe(
+                    root, command, str_list(feat.get("watch_paths")), is_git, timeout, session)}
+                results.append(res)
+                if not res["ok"]:
+                    errors.append(f"Read-only probe for feature {res['feature']!r} command `{command}` is not a pure "
+                                  "query: " + "; ".join(res["reasons"]))
+    except EnvRunnerError as exc:
+        errors.append(owned_session_failure(exc, runner_session))
     return {"ok": not errors, "ran": len(results), "passed": sum(1 for r in results if r["ok"]),
             "results": results, "errors": errors}

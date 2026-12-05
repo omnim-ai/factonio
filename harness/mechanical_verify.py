@@ -42,8 +42,6 @@ from .runtime import (
     resolve_repo,
     run_setup_steps,
     runtime_runner,
-    session_startup_tampered,
-    setup_state_snapshot,
     strict_git_probe,
 )
 from .schema import (
@@ -525,10 +523,9 @@ def _setup_plan(info: dict[str, Any]) -> Optional[dict[str, Any]]:
     """``{steps, timeout, cache_env, legacy}`` of the setup of a valid manifest (a v2 ``setup_command`` as one
     ``legacy`` root step, or the v3 ``setup_steps`` under their effective ``cache_env``), else ``None``
     (zero-install; an invalid manifest is left to fail `check_harness`)."""
-    manifest = info.get("manifest")
-    if (not info.get("present") or info.get("manifest_error") or not isinstance(manifest, dict)
-            or validate_manifest(manifest)):
+    if not _valid_manifest(info):
         return None
+    manifest = info["manifest"]
     steps = normalize_setup_steps(manifest)
     if not steps:
         return None
@@ -685,25 +682,31 @@ def _run_in_worktree(root: Path, work: Path, sha: str, refs: tuple[str, str, str
 
 
 _RUNTIME_FAILED = "Harness runtime session failed ({}); " + _FAILED_CLOSED
-_SESSION_STARTUP = "the harness runtime session startup"
-_STARTUP_TAMPERED = (f"{_SESSION_STARTUP} changed the checked-out commit (tracked files, the git index, HEAD, the "
-                     f"clone's git config or hooks, or {HARNESS_DIR_NAME}/), or it could not be snapshotted; "
-                     + _FAILED_CLOSED)
+
+
+def _harness_flags(work: Path, base_ref: str, result: dict[str, Any], hidden: tuple[str, ...],
+                   progress: tuple[Optional[ProgressCallback], Optional[str]],
+                   session: Optional[EnvSession] = None) -> dict[str, bool]:
+    """`_harness_result` merged into ``result``; its harness flags. ``progress`` is ``(progress_cb, approval_key)``."""
+    harness = _harness_result(work, base_ref, hidden, progress[0], progress[1], session)
+    flags: dict[str, bool] = harness.pop("flags")
+    result.update(harness)
+    return flags
 
 
 def _checks_in_session(work: Path, sha: str, refs: tuple[str, str, str], plan: Optional[dict[str, Any]],
                        result: dict[str, Any], public: tuple[PathSpellings, PathSpellings],
-                       progress: tuple[Optional[ProgressCallback], Optional[str]], session: EnvSession,
-                       before: Optional[tuple[Any, ...]]) -> Optional[dict[str, bool]]:
-    """Setup (when ``plan``) then `check_harness` in ``work``, both in ``session``: the harness flags, or ``None``
-    once ``result`` records a session startup (e.g. devcontainer lifecycle commands; vs the pristine ``before``
-    snapshot of the clone at ``sha``) or setup that failed closed (still reporting what they loosened, read-only on
-    the host). ``public`` is ``(worktree_paths, hidden)``, ``progress`` ``(progress_cb, approval_key)``."""
+                       progress: tuple[Optional[ProgressCallback], Optional[str]], session: EnvSession
+                       ) -> Optional[dict[str, bool]]:
+    """Setup (when ``plan``) then `check_harness` in ``work``, both in ``session`` (whose startup `open_runner_session`
+    already proved left the clone untouched): the harness flags, or ``None`` once ``result`` records a startup that
+    moved the pinned base or a setup that failed closed (still reporting what they loosened, read-only on the host).
+    ``public`` is ``(worktree_paths, hidden)``, ``progress`` ``(progress_cb, approval_key)``."""
     _, base_ref, base_sha = refs
     hidden = public[1]
-    why = _STARTUP_TAMPERED if session_startup_tampered(work, True, before) else None
-    moved = _base_moved(work, base_ref, base_sha, _SESSION_STARTUP)
-    if why is None and moved is None and plan is not None:  # before Doctor, hooks, probes and gate loosening
+    why = None
+    moved = _base_moved(work, base_ref, base_sha, "the harness runtime session startup")
+    if moved is None and plan is not None:  # before Doctor, hooks, probes and gate loosening
         result["setup"], why = _run_setup(work, sha, plan, public, session)
         moved = _base_moved(work, base_ref, base_sha, "setup_command")
         if why is not None or moved is not None:
@@ -712,10 +715,30 @@ def _checks_in_session(work: Path, sha: str, refs: tuple[str, str, str], plan: O
         gate = _tamper_gate(work, (base_sha if moved else base_ref, sha), hidden)
         _setup_failed(result, why or f"{moved}; {_FAILED_CLOSED}", hidden, gate)
         return None
-    harness = _harness_result(work, base_ref, hidden, progress[0], progress[1], session)
-    flags: dict[str, bool] = harness.pop("flags")
-    result.update(harness)
-    return flags
+    return _harness_flags(work, base_ref, result, hidden, progress, session)
+
+
+def _checks_in_runner(work: Path, sha: str, refs: tuple[str, str, str], plan: Optional[dict[str, Any]],
+                      result: dict[str, Any], public: tuple[PathSpellings, PathSpellings],
+                      progress: tuple[Optional[ProgressCallback], Optional[str]], manifest: Any
+                      ) -> Optional[dict[str, bool]]:
+    """`_checks_in_session` in ONE runner session of ``manifest``'s runtime, closed before the clone is removed; a
+    runner that cannot start, or whose startup tampered with the clone, fails closed (``None``) reporting the gate
+    loosening of the clone as it stands against the pinned base and ``sha`` (read-only)."""
+    try:
+        with open_runner_session(work, manifest) as session:
+            return _checks_in_session(work, sha, refs, plan, result, public, progress, session)
+    except EnvRunnerError as exc:
+        gate = _tamper_gate(work, (refs[2], sha), public[1])
+        _setup_failed(result, _RUNTIME_FAILED.format(exc), public[1], gate)
+        return None
+
+
+def _valid_manifest(info: dict[str, Any]) -> bool:
+    """Whether ``info`` carries a present, readable, schema-valid manifest (host-side, before any runner opens)."""
+    manifest = info.get("manifest")
+    return bool(info.get("present") and not info.get("manifest_error") and isinstance(manifest, dict)
+                and not validate_manifest(manifest))
 
 
 def _run_checks(root: Path, work: Path, sha: str, refs: tuple[str, str, str],
@@ -723,7 +746,8 @@ def _run_checks(root: Path, work: Path, sha: str, refs: tuple[str, str, str],
                 worktree_paths: PathSpellings, progress_cb: Optional[ProgressCallback] = None,
                 approval_key: Optional[str] = None) -> dict[str, Any]:
     """``refs`` is ``(base_ref on the registered checkout, the same base pinned in the clone, base_sha)``. Nothing
-    runs in ``work`` unless the owner approved its command digest under ``approval_key``."""
+    runs in ``work`` unless the owner approved its command digest under ``approval_key``; an invalid manifest opens
+    no runner session (`check_harness` reports why and runs nothing)."""
     scenarios, hidden = scenario_info
     root_base, base_ref, base_sha = refs
     info = discover_harness(work)
@@ -739,14 +763,11 @@ def _run_checks(root: Path, work: Path, sha: str, refs: tuple[str, str, str],
     flags: dict[str, bool] = {}
     if info.get("mode") == "absent":
         result.update(_absent_harness_result(work, base_ref, hidden))
+    elif not _valid_manifest(info):
+        flags = _harness_flags(work, base_ref, result, hidden, (progress_cb, approval_key))
     else:
-        before = setup_state_snapshot(work, True)
-        try:  # ONE runner session, only after gate loosening and owner approval passed; closed before cleanup
-            with open_runner_session(work, info["manifest"]) as session:
-                checked = _checks_in_session(work, sha, refs, plan, result, (worktree_paths, hidden),
-                                             (progress_cb, approval_key), session, before)
-        except EnvRunnerError as exc:
-            return _setup_failed(result, _RUNTIME_FAILED.format(exc), hidden, gate)
+        checked = _checks_in_runner(work, sha, refs, plan, result, (worktree_paths, hidden),
+                                    (progress_cb, approval_key), info["manifest"])
         if checked is None:
             return result
         flags = checked

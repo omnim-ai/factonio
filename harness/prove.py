@@ -38,6 +38,7 @@ from .mechanical_verify import (
 )
 from .runtime import (
     CONTAINER_RUNNER,
+    SESSION_FAILED_ERROR,
     active_runtime,
     atomic_write,
     discover_harness,
@@ -62,8 +63,7 @@ from .runtime import (
     run_setup_steps,
     runtime_runner,
     session_command,
-    session_startup_tampered,
-    setup_state_snapshot,
+    summarize_hook_results,
     snapshot_tree,
     walk_files,
 )
@@ -150,12 +150,19 @@ def run_harness_proof(repo_path: Path, manifest: dict[str, Any], *, approval_key
                                         doctor_commands=doctor_cmds, hooks=required,
                                         extra_commands=proof_extra_commands(manifest),
                                         **execution_approval_kwargs(manifest, []))
-    doctor = facade()._run_doctor(repo_path, doctor_cmds, approval=approval)
+    try:  # ONE session of ``manifest``'s runtime; a failed (e.g. tampering) startup runs nothing and proves nothing
+        with open_runner_session(repo_path, manifest) as session:
+            doctor = facade()._run_doctor(repo_path, doctor_cmds, approval=approval, runner_session=session)
+            hooks = run_harness_hooks(repo_path, hooks=required, approval=approval,
+                                      cache_env=effective_stack_metadata(manifest)["cache_env"], runner_session=session)
+    except EnvRunnerError as exc:
+        failed = SESSION_FAILED_ERROR.format(exc)
+        return {"ran": True, "ok": False, "doctor": {"ok": False, "ran": 0, "results": [], "error": failed},
+                "hooks": {**summarize_hook_results([]), "ok": False, "error": failed}, "mutation_proofs": [],
+                "sensitivity_proofs": [], "evidence_survived": False, "errors": [failed]}
     for r in doctor["results"]:
         if not r["ok"]:
             errors.append(f"Doctor command failed: `{fmt_cmd(r['command'])}` (exit {r['exit_code']})")
-    hooks = run_harness_hooks(repo_path, hooks=required, approval=approval,
-                              cache_env=effective_stack_metadata(manifest)["cache_env"])
     for name in hooks["failed_required"]:
         errors.append(f"Required hook {name!r} failed")
     mutation = run_mutation_proofs(repo_path, manifest["hooks"])
@@ -674,6 +681,23 @@ def red_setup_unapproved(repo_spec: str, root: Path, plan: Optional[dict[str, An
     return None if verdict["approved"] else str(verdict["error"])
 
 
+def red_runtime_loosened(root: Path, ref: str, head_manifest: Any, plan: Optional[dict[str, Any]]) -> Optional[str]:
+    """Why the live harness gate is loosened vs ``ref`` (host-side `detect_harness_gate_loosening`, e.g. a changed
+    ``runtime``) when the head or base side would open a non-``host`` runner session, else None: a loosened gate
+    opens no session (an uncomparable one fails closed too)."""
+    base_runner = runtime_runner(plan["manifest"]) if plan else "host"
+    if runtime_runner(head_manifest) == "host" and base_runner == "host":
+        return None
+    try:
+        gate = facade().detect_harness_gate_loosening(root, ref)
+    except (ValueError, OSError) as exc:
+        return f"prove-red could not compare the harness gate against {ref}, so no runtime session opened: {exc}"
+    if not gate["loosened"]:
+        return None
+    findings = "; ".join(str(f) for f in gate.get("findings") or []) or "loosened"
+    return f"prove-red refuses to open a runtime session: the harness gate is loosened vs {ref} ({findings})"
+
+
 def red_head_unapproved(repo_spec: str, root: Path, manifest: Any) -> Optional[str]:
     """Why the owner has not approved the non-``host`` runtime the live ``manifest`` runs the head command under,
     else None (a ``host`` runtime needs no approval)."""
@@ -749,7 +773,8 @@ def prove_red_before_green(
         "head_result": None, "base_result": None, "worktree_removed": None, "errors": [],
         "setup": normalize_setup_receipt(None),
     }
-    unapproved = red_setup_unapproved(repo_spec, root, plan) or red_head_unapproved(repo_spec, root, head_manifest)
+    unapproved = (red_runtime_loosened(root, ref, head_manifest, plan) or red_setup_unapproved(repo_spec, root, plan)
+                  or red_head_unapproved(repo_spec, root, head_manifest))
     if unapproved is not None:
         result["errors"].append(unapproved)
         return result
@@ -777,30 +802,14 @@ def prove_red_before_green(
         if not cloned:
             result["errors"].append(f"could not check out {base_sha[:12]} in a private throwaway clone")
         else:
-            before = setup_state_snapshot(wt, True)
-            with open_runner_session(wt, base_manifest) as session:
-                if base_startup_ok(wt, before, result):
-                    _run_base_in_clone(root, wt, base_sha, plan, rels, cmd, timeout, result, session)
+            with open_runner_session(wt, base_manifest) as session:  # a tampering startup raises before the run
+                _run_base_in_clone(root, wt, base_sha, plan, rels, cmd, timeout, result, session)
     except (OSError, ValueError, EnvRunnerError) as exc:
         result["errors"].append(f"prove-red setup failed: {exc}")
     finally:
         result["worktree_removed"] = remove_private_checkout(tmp_dir)
     result["red_proven"] = result["ok"] = not result["errors"]
     return result
-
-
-BASE_STARTUP_TAMPERED = ("the base runtime session startup changed the checked-out base commit (tracked files, the git "
-                         f"index, HEAD, the clone's git config or hooks, or {HARNESS_DIR_NAME}/), or it could not be "
-                         "snapshotted: a tampered base is no red proof")
-
-
-def base_startup_ok(wt: Path, before: Optional[tuple[Any, ...]], result: dict[str, Any]) -> bool:
-    """False (`BASE_STARTUP_TAMPERED`, never a red proof) when opening the base runtime session (e.g. devcontainer
-    lifecycle commands) changed the pristine base clone's ``before`` snapshot."""
-    if session_startup_tampered(wt, True, before):
-        result["errors"].append(BASE_STARTUP_TAMPERED)
-        return False
-    return True
 
 
 def _run_base_in_clone(

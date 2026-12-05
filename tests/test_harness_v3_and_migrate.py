@@ -19,7 +19,8 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._harness_fixtures import (
-    _commit_all, _git, _harnessed_repo, _make_repo, _write, approve_test_repo, fake_env_runner, harness_cli,
+    _commit_all, _git, _harnessed_repo, _make_repo, _write, approval_stub, approve_test_repo, fake_env_runner,
+    harness_cli,
 )
 
 if str(PLUGIN_ROOT.parent) not in sys.path:
@@ -1134,7 +1135,7 @@ class TestEnvRunnerExecution(unittest.TestCase):
 
     def test_devcontainer_startup_rewriting_a_tracked_file_fails_closed(self) -> None:
         from factonio.harness import check_harness, run_mechanical_verify_local
-        from factonio.harness.check import STARTUP_MUTATION_ERROR
+        from factonio.harness.check import RUNTIME_SESSION_ERROR
 
         def lifecycle(root: Path) -> None:  # a postCreateCommand on the read-write bind-mounted checkout
             (root / "svc" / "cli.py").write_text("tampered\n", encoding="utf-8")
@@ -1146,14 +1147,13 @@ class TestEnvRunnerExecution(unittest.TestCase):
                 with fake_env_runner("devcontainer", on_open=lifecycle):
                     res = check_harness(str(repo), **ALL_RUNS)
                 self.assertEqual((res["ok"], res["setup"]["status"], res["hook_results"]), (False, "skipped", None))
-                self.assertIn(STARTUP_MUTATION_ERROR, res["errors"])
+                self.assertIn(RUNTIME_SESSION_ERROR.format(hr.STARTUP_MUTATION_ERROR), res["errors"])
                 _git(repo, "checkout", "--", "svc/cli.py")
                 head = _git(repo, "rev-parse", "HEAD")
                 with fake_env_runner("devcontainer", on_open=lifecycle) as rec:
                     mv = run_mechanical_verify_local(str(repo), head_sha=head, base_ref="HEAD")
                 self.assertEqual((mv["mechanical_checks"]["status"], mv["setup"]["status"]), ("fail", "skipped"))
-                self.assertIn("the harness runtime session startup changed the checked-out commit",
-                              mv["public_errors"][0])
+                self.assertIn(f"Harness runtime session failed ({hr.STARTUP_MUTATION_ERROR})", mv["public_errors"][0])
                 self.assertEqual((len(rec["opened"]), rec["runs"], _markers(marks)), (1, [], []))
                 with fake_env_runner("devcontainer"):
                     clean = run_mechanical_verify_local(str(repo), head_sha=head, base_ref="HEAD")
@@ -1176,7 +1176,90 @@ class TestEnvRunnerExecution(unittest.TestCase):
             with fake_env_runner("devcontainer", on_open=lifecycle) as rec:
                 res = prove_red_before_green(str(repo), base_ref=base, command=FLAG_IS_NEW)
             self.assertEqual((res["red_proven"], res["base_result"], len(rec["opened"])), (False, None, 2))
-            self.assertIn("the base runtime session startup changed the checked-out base commit", res["errors"][0])
+            self.assertEqual(res["errors"], [f"prove-red setup failed: {hr.STARTUP_MUTATION_ERROR}"])
+
+    def test_prove_red_refuses_a_head_its_runtime_startup_tampered(self) -> None:
+        from factonio.harness import prove_red_before_green
+
+        def lifecycle(root: Path) -> None:  # rewrites the registered checkout, so head == base would look red
+            (root / "flag.txt").write_text("new\n", encoding="utf-8")
+
+        with isolated_hermes_home() as home:
+            repo = _runtime_repo(home, home / "m", DEVCONTAINER, setup=False)
+            _write(repo, "flag.txt", "old\n")
+            head = _commit_all(repo, "same commit at head and base")
+            with fake_env_runner("devcontainer", on_open=lifecycle) as rec:
+                res = prove_red_before_green(str(repo), base_ref=head, command=FLAG_IS_NEW)
+            self.assertEqual((res["red_proven"], res["head_result"], res["base_result"], res["worktree_removed"]),
+                             (False, None, None, None))
+            self.assertEqual(res["errors"], [f"the head runtime session failed: {hr.STARTUP_MUTATION_ERROR}"])
+            self.assertEqual((rec["opened"], rec["closed"], rec["runs"]), ([repo], [(repo, True)], []))
+
+    def test_direct_entrypoints_refuse_a_tampering_startup_before_running_anything(self) -> None:
+        from factonio.harness import discover_harness, run_harness_hooks, run_read_only_probes
+        from factonio.harness.prove import run_harness_proof
+
+        def lifecycle(root: Path) -> None:
+            (root / "svc" / "cli.py").write_text("tampered\n", encoding="utf-8")
+
+        failed = hr.SESSION_FAILED_ERROR.format(hr.STARTUP_MUTATION_ERROR)
+        with isolated_hermes_home() as home:
+            marks = home / "m"
+            repo = _runtime_repo(home, marks, DEVCONTAINER, setup=False)
+            doctor = discover_harness(repo)["phases"]["doctor"]
+            calls = {  # each call's fail-closed errors
+                "hooks": lambda: (run_harness_hooks(repo), "error"),
+                "doctor": lambda: (hr.run_doctor_default(repo, doctor), "error"),
+                "probes": lambda: (run_read_only_probes(repo), "errors"),
+                "proof": lambda: (run_harness_proof(repo, _load(repo)), "errors"),  # under approval_stub
+            }
+            for name, call in calls.items():
+                with self.subTest(name), approval_stub(), fake_env_runner("devcontainer", on_open=lifecycle) as rec:
+                    res, key = call()
+                    _git(repo, "checkout", "--", "svc/cli.py")
+                    self.assertEqual((res["ok"], rec["runs"], _markers(marks)), (False, [], []))
+                    self.assertIn(failed, res[key] if key == "errors" else [res[key]])
+                    self.assertEqual(len(rec["opened"]), len(rec["closed"]))
+            with self.assertRaises(EnvRunnerError):  # the caller's own session failure goes back to its opener
+                hr.owned_session_failure(EnvRunnerError("boom"), mock.Mock())
+
+    def test_prove_red_opens_no_session_when_the_runtime_gate_is_loosened(self) -> None:
+        from factonio.harness import detect_harness_gate_loosening, prove_red_before_green
+
+        with isolated_hermes_home() as home:
+            repo = _runtime_repo(home, home / "m", {"runner": "host"}, setup=False)
+            _write(repo, "flag.txt", "old\n")
+            base = _commit_all(repo, "host base")
+            _save(repo, {**_load(repo), "runtime": DEVCONTAINER})
+            _write(repo, "flag.txt", "new\n")
+            _commit_all(repo, "devcontainer head")
+            approve_test_repo(repo)
+            self.assertTrue(detect_harness_gate_loosening(repo, base)["loosened"])
+            with fake_env_runner("devcontainer") as rec:
+                res = prove_red_before_green(str(repo), base_ref=base, command=FLAG_IS_NEW)
+            self.assertEqual((res["red_proven"], res["head_result"], rec["opened"]), (False, None, []))
+            self.assertIn(f"the harness gate is loosened vs {base}", res["errors"][0])
+            with mock.patch("factonio.harness.detect_harness_gate_loosening", side_effect=ValueError("bad ref")), \
+                    fake_env_runner("devcontainer") as rec:
+                broken = prove_red_before_green(str(repo), base_ref=base, command=FLAG_IS_NEW)
+            self.assertEqual((broken["red_proven"], rec["opened"]), (False, []))
+            self.assertIn("could not compare the harness gate", broken["errors"][0])
+
+    def test_mechanical_verify_opens_no_session_for_an_invalid_manifest(self) -> None:
+        from factonio.harness import run_mechanical_verify_local
+
+        with isolated_hermes_home() as home:
+            marks = home / "m"
+            repo = _runtime_repo(home, marks, MISE)
+            data = _load(repo)
+            data["hooks"][0]["timeout"] = "not-an-integer"
+            _save(repo, data)
+            head = _commit_all(repo, "invalid hook timeout")
+            approve_test_repo(repo)
+            with fake_env_runner() as rec:
+                res = run_mechanical_verify_local(str(repo), head_sha=head, base_ref=head)
+            self.assertEqual((res["mechanical_checks"]["status"], rec["opened"], _markers(marks)), ("fail", [], []))
+            self.assertIn("timeout", json.dumps(res["public_errors"]))
 
 
 class TestSelfContainedPrivateCheckout(unittest.TestCase):

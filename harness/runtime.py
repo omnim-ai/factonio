@@ -803,17 +803,40 @@ def runtime_runner(manifest: Any) -> Optional[str]:
         return None
 
 
+STARTUP_MUTATION_ERROR = (f"the runtime session startup modified tracked files, the git index, HEAD, the git config or "
+                          f"hooks, or {HARNESS_DIR_NAME}/ (e.g. a devcontainer lifecycle command), or the checkout "
+                          "could not be snapshotted around it")
+
+
 @contextlib.contextmanager
 def open_runner_session(repo_root: Path, manifest: Any = None, *,
                         runtime_config: Optional[EnvRunnerConfig] = None) -> Iterator[EnvSession]:
     """ONE session of the registered `EnvRunner` ``manifest`` (or ``runtime_config``) declares, closed on exit.
-    `EnvRunnerError` (fail closed) when the runtime is invalid or the runner cannot start."""
+    `EnvRunnerError` (fail closed) when the runtime is invalid or the runner cannot start, and for a non-``host``
+    runner whose startup changed (or left unreadable) the host-side `setup_state_snapshot` taken just before it
+    opened (`STARTUP_MUTATION_ERROR`, raised and the session closed before any caller gets it)."""
     try:
         config = runtime_config if runtime_config is not None else resolve_runtime_config(manifest)
     except ValueError as exc:
         raise EnvRunnerError(f"invalid harness runtime: {exc}") from None
+    guarded = config.runner != "host"
+    is_git = guarded and is_git_repo_path(repo_root)
+    before = setup_state_snapshot(repo_root, is_git) if guarded else None
     with ENV_RUNNER_REGISTRY.get(config.runner).open_session(repo_root, config) as session:
+        if guarded and session_startup_tampered(repo_root, is_git, before):
+            raise EnvRunnerError(STARTUP_MUTATION_ERROR)
         yield session
+
+
+SESSION_FAILED_ERROR = "Harness runtime session failed ({}); nothing ran after the failure"
+
+
+def owned_session_failure(exc: EnvRunnerError, runner_session: Optional[EnvSession]) -> str:
+    """The fail-closed `SESSION_FAILED_ERROR` of ``exc`` from a session the callee opened itself
+    (`runner_session_scope`); one raised in the caller's ``runner_session`` propagates to that session's opener."""
+    if runner_session is not None:
+        raise exc
+    return SESSION_FAILED_ERROR.format(exc)
 
 
 @contextlib.contextmanager
@@ -1096,7 +1119,8 @@ def run_harness_hooks(
     cache_env: Optional[Mapping[str, str]] = None,
     runner_session: Optional[EnvSession] = None,
 ) -> dict[str, Any]:
-    """Run target-repo hooks in ``repo_path``; ``ok`` is False only when a required hook fails. Fails closed
+    """Run target-repo hooks in ``repo_path``; ``ok`` is False only when a required hook fails or the session this
+    call opened failed (its `SESSION_FAILED_ERROR` in ``error``; nothing ran after a failed startup). Fails closed
     (`HarnessApprovalError`, nothing run) unless the owner approved the live harness digest of ``approval_key``
     (default: the checkout's key), every selected hook command, explicit ``hooks`` included, and the discovered
     manifest's active ``runtime``; ``approval`` is a verdict the caller already holds (`enforce_harness_approval`).
@@ -1125,20 +1149,23 @@ def run_harness_hooks(
     parallel = resolve_parallel_hooks(parallel_hooks, os.environ.get(PARALLEL_HOOKS_ENV)) and len(planned) > 1
     if parallel and progress_cb is not None:
         progress_cb = serialized_progress(progress_cb)
-    with tempfile.TemporaryDirectory(prefix="factonio-hook-caches-", ignore_cleanup_errors=True) as caches, \
-            runner_session_scope(root, manifest, runner_session) as session:
+    try:
+        with tempfile.TemporaryDirectory(prefix="factonio-hook-caches-", ignore_cleanup_errors=True) as caches, \
+                runner_session_scope(root, manifest, runner_session) as session:
 
-        def run(indexed: tuple[int, tuple[dict[str, Any], int]]) -> dict[str, Any]:
-            index, (hook, hook_timeout) = indexed
-            return _execute_hook(hook, root, hook_timeout, base_ref, os.path.join(caches, str(index)), progress_cb,
-                                 cache_env, session)
+            def run(indexed: tuple[int, tuple[dict[str, Any], int]]) -> dict[str, Any]:
+                index, (hook, hook_timeout) = indexed
+                return _execute_hook(hook, root, hook_timeout, base_ref, os.path.join(caches, str(index)),
+                                     progress_cb, cache_env, session)
 
-        if parallel:
-            workers = max(1, min(len(planned), os.cpu_count() or 1, MAX_PARALLEL_HOOKS))
-            with ThreadPoolExecutor(max_workers=workers) as pool:
-                entries = list(pool.map(run, enumerate(planned)))
-        else:
-            entries = [run(indexed) for indexed in enumerate(planned)]
+            if parallel:
+                workers = max(1, min(len(planned), os.cpu_count() or 1, MAX_PARALLEL_HOOKS))
+                with ThreadPoolExecutor(max_workers=workers) as pool:
+                    entries = list(pool.map(run, enumerate(planned)))
+            else:
+                entries = [run(indexed) for indexed in enumerate(planned)]
+    except EnvRunnerError as exc:
+        return {**summarize_hook_results([]), "ok": False, "error": owned_session_failure(exc, runner_session)}
     return summarize_hook_results(entries)
 
 
@@ -1146,12 +1173,16 @@ def run_doctor_default(root: Path, commands: list[str], timeout: int = DEFAULT_H
                        approval_key: Optional[str] = None, approval: Optional[dict[str, Any]] = None,
                        runner_session: Optional[EnvSession] = None) -> dict[str, Any]:
     """Run Doctor ``commands`` in ``root`` after the owner-approval check of `run_harness_hooks` (commands and the
-    active ``runtime``), in ``runner_session`` or ONE session of that runtime."""
+    active ``runtime``), in ``runner_session`` or ONE session of that runtime (``ok`` False, ``error`` set, when that
+    own session fails)."""
     manifest = discover_harness(root)["manifest"]
     enforce_harness_approval(root, approval=approval, approval_key=approval_key, doctor_commands=commands,
                              runtime=active_runtime(manifest))
-    with runner_session_scope(root, manifest, runner_session) as session:
-        results = [session_command(session, cmd, root, timeout) for cmd in commands]
+    try:
+        with runner_session_scope(root, manifest, runner_session) as session:
+            results = [session_command(session, cmd, root, timeout) for cmd in commands]
+    except EnvRunnerError as exc:
+        return {"ok": False, "ran": 0, "results": [], "error": owned_session_failure(exc, runner_session)}
     return {"ok": all(r["ok"] for r in results), "ran": len(results), "results": results}
 
 
