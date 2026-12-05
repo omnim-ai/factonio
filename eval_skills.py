@@ -1542,21 +1542,25 @@ def measure_skill_bloat(
 
 # --- Skill portability ------------------------------------------------------------------
 
-_CODE_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
-# (rule, trigger, exemption): a trigger is a finding only when its scope names none of the exemption terms.
-_PORTABILITY_RULES: tuple[tuple[str, re.Pattern[str], re.Pattern[str]], ...] = (
+# CommonMark: a backtick fence's info string cannot contain a backtick (```` ```gh pr list``` ```` is inline code).
+_CODE_FENCE_RE = re.compile(r"^ {0,3}(`{3,}(?=[^`]*$)|~{3,})")
+# (rule, trigger, exemption, label): a trigger is a finding unless its scope names an exemption term or its label
+# scope (the line itself, plus the nearest non-blank line before an enclosing fence) matches the label pattern.
+_PORTABILITY_RULES: tuple[tuple[str, re.Pattern[str], re.Pattern[str], re.Pattern[str] | None], ...] = (
     ("github_only", re.compile(r"(?<![\w.-])gh\s+(?:pr|run|api|repo|issue|auth|release|workflow)\b"),
-     re.compile(r"(?<![A-Za-z])(?:glab|gitlab|github|forges?)(?![A-Za-z])", re.IGNORECASE)),
+     re.compile(r"(?<![A-Za-z])(?:glab|gitlab|github|forges?)(?![A-Za-z])", re.IGNORECASE), None),
     ("python_only", re.compile(r"(?<![\w-])pytest\b|(?<![\w-])python3\s+(?:-m\s+(?:unittest|pytest)\b|tools/)"),
-     re.compile(r"(?<![\w-])(?:e\.g\.|for example|Factonio's own|npm|bun|cargo|go test|mvn|gradle|dotnet)(?![\w-])"
-                r"|(?<![\w-])examples?:", re.IGNORECASE)),
+     re.compile(r"(?<![\w-])(?:e\.g\.|for example|Factonio's own|npm|bun|cargo|go test|mvn|gradle|dotnet)(?![\w-])",
+                re.IGNORECASE),
+     re.compile(r"(?<![\w-])examples?:", re.IGNORECASE)),
 )
 
 
-def _portability_scopes(lines: list[str]) -> list[str]:
-    """Each line's scope: the line itself or, inside a fenced code block, the whole block plus the nearest
-    non-blank line before its opening fence (an unclosed fence runs to the end of the text)."""
-    scopes = list(lines)
+def _portability_scopes(lines: list[str]) -> list[tuple[str, str]]:
+    """Each line's ``(scope, label_scope)``: the line itself or, inside a fenced code block, the whole block plus
+    the nearest non-blank line before its opening fence, and that line plus the line itself (an unclosed fence runs
+    to the end of the text)."""
+    scopes = [(line, line) for line in lines]
     i = 0
     while i < len(lines):
         opener = _CODE_FENCE_RE.match(lines[i])
@@ -1567,7 +1571,8 @@ def _portability_scopes(lines: list[str]) -> list[str]:
         close = re.compile(" {0,3}" + re.escape(fence[0]) + "{" + str(len(fence)) + r",}\s*$")
         end = next((j for j in range(i + 1, len(lines)) if close.match(lines[j])), len(lines) - 1)
         before = next((lines[k] for k in range(i - 1, -1, -1) if lines[k].strip()), "")
-        scopes[i:end + 1] = ["\n".join([before, *lines[i:end + 1]])] * (end + 1 - i)
+        block = "\n".join([before, *lines[i:end + 1]])
+        scopes[i:end + 1] = [(block, before + "\n" + line) for line in lines[i:end + 1]]
         i = end + 1
     return scopes
 
@@ -1577,17 +1582,19 @@ def portability_findings(text: str) -> list[dict[str, Any]]:
 
     ``github_only``: a ``gh <pr|run|api|repo|issue|auth|release|workflow>`` invocation whose scope names none of
     ``glab`` / ``GitLab`` / ``GitHub`` / ``forge``. ``python_only``: ``pytest``, ``python3 -m unittest|pytest`` or
-    ``python3 tools/`` whose scope names none of ``e.g.`` / ``for example`` / ``Example:`` / ``Factonio's own`` or a
-    non-Python runner (``npm``, ``bun``, ``cargo``, ``go test``, ``mvn``, ``gradle``, ``dotnet``).
+    ``python3 tools/`` whose scope names none of ``e.g.`` / ``for example`` / ``Factonio's own`` or a non-Python
+    runner (``npm``, ``bun``, ``cargo``, ``go test``, ``mvn``, ``gradle``, ``dotnet``) and whose own line (or the line
+    before its enclosing fence) has no ``Example:`` / ``Examples:`` label.
     """
     if not isinstance(text, str):
         raise ValueError(f"skill text must be a string, got {type(text).__name__}")
     lines = text.splitlines()
     return [
         {"rule": rule, "line": number, "text": line.strip()[:200]}
-        for number, (line, scope) in enumerate(zip(lines, _portability_scopes(lines), strict=True), start=1)
-        for rule, trigger, exemption in _PORTABILITY_RULES
-        if trigger.search(line) and not exemption.search(scope)
+        for number, (line, (scope, label_scope)) in enumerate(zip(lines, _portability_scopes(lines), strict=True),
+                                                              start=1)
+        for rule, trigger, exemption, label in _PORTABILITY_RULES
+        if trigger.search(line) and not exemption.search(scope) and not (label and label.search(label_scope))
     ]
 
 

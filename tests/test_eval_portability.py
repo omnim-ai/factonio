@@ -101,6 +101,12 @@ class TestFencedScope(unittest.TestCase):
         self.assertEqual(_rules("Examples:\n```\ngh pr list\npython3 -m unittest\n```\n"), [("github_only", 3)])
         self.assertEqual(_rules("Example:\nProse.\n```sh\npython3 tools/check.py\n```\n"), [("python_only", 4)])
 
+    def test_an_example_label_inside_a_fence_exempts_only_its_own_line(self):
+        text = "```sh\nExample: python3 tools/demo.py\npytest -q\n```\n"
+        self.assertEqual(_rules(text), [("python_only", 3)])
+        self.assertEqual(_rules("Example:\n" + text), [])
+        self.assertEqual(_rules("```\nExample: x\ngh pr list\npytest\n```\n"), [("github_only", 3), ("python_only", 4)])
+
     def test_only_the_nearest_non_blank_line_before_the_fence_counts(self):
         text = "GitHub e.g.\nUnrelated prose.\n\n```\ngh pr list\npytest\n```\n"
         self.assertEqual(_rules(text), [("github_only", 5), ("python_only", 6)])
@@ -123,6 +129,11 @@ class TestFencedScope(unittest.TestCase):
         self.assertEqual(_rules("```\n~~~\nGitHub\n```\ngh pr list"), [("github_only", 5)])
         self.assertEqual(_rules("```\ngh pr list\n``` trailing\nGitHub\n"), [])
         self.assertEqual(_rules("    ```\ngh pr list\n    ```\nGitHub"), [("github_only", 2)])
+
+    def test_backtick_info_strings_with_a_backtick_do_not_open_a_fence(self):
+        self.assertEqual(_rules("```gh pr list```\ngh pr view 1\nGitHub"), [("github_only", 1), ("github_only", 2)])
+        self.assertEqual(_rules("~~~ a`b\ngh pr view 1\nGitHub"), [])
+        self.assertEqual(_rules("```` \ngh pr view 1\nGitHub"), [])
 
     def test_fence_lines_themselves_are_scoped_to_their_block(self):
         self.assertEqual(_rules("GitHub:\n```gh pr list\nx\n```"), [])
