@@ -48,9 +48,9 @@ def require(value: Any, kind: type, what: str) -> Any:
 
 
 def optional(mapping: dict[str, Any], key: str, kind: type, what: str) -> Any:
-    """``mapping[key]`` checked as a ``kind``, or ``None`` when the key is absent."""
-    value = mapping.get(key)
-    return None if value is None else require(value, kind, f"{what}.{key}")
+    """``mapping[key]`` checked as a ``kind``, or ``None`` when the key is absent; an explicit JSON ``null`` is no
+    ``kind`` and fails closed."""
+    return require(mapping[key], kind, f"{what}.{key}") if key in mapping else None
 
 
 def nested(mapping: dict[str, Any], keys: tuple[str, ...], kind: type, what: str) -> Any:

@@ -51,7 +51,7 @@ def _rule(rules: list[Any], result: dict[str, Any]) -> Optional[dict[str, Any]]:
     if rule_id is None:
         return None
     for rule in rules:
-        if require(rule, dict, "sarif rule").get("id") == rule_id:
+        if optional(require(rule, dict, "sarif rule"), "id", str, "sarif rule") == rule_id:
             return rule
     return None
 
@@ -61,7 +61,7 @@ def _effective_level(rules: list[Any], result: dict[str, Any]) -> str:
     rule = _rule(rules, result)
     default = None if rule is None else _level(nested(rule, ("defaultConfiguration", "level"), str, "sarif rule"),
                                                "sarif rule level")
-    return _level(result.get("level"), "sarif result.level") or default or "warning"
+    return _level(optional(result, "level", str, "sarif result"), "sarif result.level") or default or "warning"
 
 
 def _location(location: Any) -> tuple[Optional[str], Optional[int]]:

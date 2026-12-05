@@ -7,7 +7,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from ...ports import ReportSummary, ReportThreshold
-from .common import MAX_REPORT_BYTES, Findings, decode_report, line_number, non_negative, require
+from .common import MAX_REPORT_BYTES, Findings, decode_report, line_number, non_negative, optional, require
 
 FunctionKey = tuple[str, str, Optional[int]]
 
@@ -21,7 +21,7 @@ def _function(entry: dict[str, Any]) -> tuple[FunctionKey, float]:
     """An entry's ``(path, function, line)`` identity and its ``crap`` score."""
     key = (require(entry.get("path"), str, "code_health entry path"),
            require(entry.get("function"), str, "code_health entry function"),
-           line_number(entry.get("line"), "code_health entry line"))
+           line_number(optional(entry, "line", int, "code_health entry"), "code_health entry line"))
     return key, non_negative(entry.get("crap"), "code_health entry crap")
 
 

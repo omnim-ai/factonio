@@ -6,8 +6,11 @@ in-test fake JSON parser (and shown to catch a parser that accepts non-finite nu
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from typing import Any
 from unittest import mock
 
@@ -367,6 +370,67 @@ class TestKnownFieldsAreCheckedOnEveryPath(unittest.TestCase):
                 _parse("code_health", data)
 
 
+class TestExplicitNullIsNotAbsent(unittest.TestCase):
+    """An absent known field takes its default; an explicit JSON ``null`` on it is malformed and fails closed."""
+
+    def test_sarif_explicit_null_on_any_known_field_is_rejected(self) -> None:
+        located = {"physicalLocation": {"artifactLocation": {"uri": "a"}, "region": {"startLine": 1}}}
+        results = (
+            {"level": "error", "suppressions": [{"status": None}]}, {"level": None}, {"suppressions": None},
+            {"kind": None}, {"ruleIndex": None}, {"rule": None}, {"rule": {"index": None}}, {"rule": {"id": None}},
+            {"ruleId": None}, {"message": None}, {"message": {"text": None}}, {"locations": None},
+            {"locations": [{"physicalLocation": None}]}, {"locations": [{"physicalLocation": {"artifactLocation": None}}]},
+            {"locations": [{"physicalLocation": {"artifactLocation": {"uri": None}}}]},
+            {"locations": [{"physicalLocation": {"region": None}}]},
+            {"locations": [{"physicalLocation": {"region": {"startLine": None}}}]}, {"locations": [located, None]},
+        )
+        for result in results:
+            with self.subTest(result=result), self.assertRaises(ReportParseError):
+                _parse("sarif", sarif(result, rules=[{"id": "R"}]))
+        runs = ({"tool": None}, {"tool": {"driver": None}}, {"tool": {"driver": {"rules": None}}})
+        rules = ([{"id": None}], [{"id": "R", "defaultConfiguration": None}],
+                 [{"id": "R", "defaultConfiguration": {"level": None}}], [None])
+        for run in runs:
+            with self.subTest(run=run), self.assertRaises(ReportParseError):
+                _parse("sarif", _dump({"version": "2.1.0", "runs": [{**run, "results": [{"level": "note"}]}]}))
+        for rule_list in rules:
+            with self.subTest(rules=rule_list), self.assertRaises(ReportParseError):
+                _parse("sarif", sarif({"ruleId": "R"}, {"ruleIndex": 0}, rules=rule_list))
+
+    def test_sarif_null_suppression_status_never_hides_an_error(self) -> None:
+        self.assertEqual(_metrics("sarif", sarif({"level": "error", "suppressions": [{}]}))["suppressed_count"], 1)
+        with self.assertRaises(ReportParseError):
+            _parse("sarif", sarif({"level": "error", "suppressions": [{"status": None}]}))
+
+    def test_mutation_v2_explicit_null_on_any_known_field_is_rejected(self) -> None:
+        def doc(mutant: Any = None, files: Any = None, **top: Any) -> bytes:
+            mutant = {"status": "Survived", "mutatorName": "M", "location": {"start": {"line": 1}}, **(mutant or {})}
+            return _dump({"schemaVersion": "2", "files": {"a": {"mutants": [mutant]}} if files is None else files,
+                          **top})
+        _parse("mutation_v2", doc())
+        cases = (doc({"status": None}), doc({"mutatorName": None}), doc({"location": None}),
+                 doc({"location": {"start": None}}), doc({"location": {"start": {"line": None}}}),
+                 doc(files={"a": {"mutants": None}}), doc(files={"a": None}), doc(files={"a": {"mutants": [None]}}),
+                 _dump({"schemaVersion": "2", "files": None}), doc(schemaVersion=None))
+        for data in cases:
+            with self.subTest(data=data), self.assertRaises(ReportParseError):
+                _parse("mutation_v2", data)
+
+    def test_code_health_explicit_null_on_any_non_nullable_field_is_rejected(self) -> None:
+        base = json.loads(health([fn("f", 1.0)], [fn("f", 1.0)], [fn("f", 1.0)], ["e"]))
+        cases = [{**base, key: None} for key in ("checked", "violations", "exempt", "errors", "dry")]
+        cases += [{**base, "dry": {"ran": None, "ok": True}}, {**base, "dry": {"ran": True, "ok": None}},
+                  {**base, "errors": [None]}, *({**base, kind: [None]} for kind in ("checked", "violations", "exempt"))]
+        cases += [{**base, kind: [{**fn("f", 1.0), field: None}]} for kind in ("checked", "violations", "exempt")
+                  for field in ("path", "function", "line", "crap")]
+        for doc in cases:
+            with self.subTest(doc=doc), self.assertRaises(ReportParseError):
+                _parse("code_health", _dump(doc))
+        lineless = {k: v for k, v in fn("f", 1.0).items() if k != "line"}
+        self.assertEqual(_metrics("code_health", health([lineless, {**fn("g", 2.0), "coverage": None}]))
+                         ["worst_crap"], 2.0)
+
+
 class TestMutationV2ParserContract(ReportContractTests, unittest.TestCase):
     parser_id = "mutation_v2"
     valid_reports = (mutation("Killed", "Survived"), mutation(), _dump({"schemaVersion": "2.1", "files": {}}))
@@ -456,6 +520,23 @@ class TestCodeHealthParserMetrics(unittest.TestCase):
                   "ok": True}
         self.assertEqual(_metrics("code_health", json.dumps(report, indent=2, sort_keys=True).encode())
                          ["checked_count"], 1)
+
+    def test_parses_output_of_running_the_real_tool(self) -> None:
+        """``coverage`` is the only field the tool emits as ``null`` (no coverage report); it is never read."""
+        tool = PLUGIN_ROOT / "tools" / "code_health_check.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "a.py").write_text("def f(x):\n    return 1 if x else 2\n", encoding="utf-8")
+            Path(tmp, "cov.json").write_text(json.dumps({"files": {"a.py": {"executed_lines": [1, 2],
+                                                                           "missing_lines": []}}}), encoding="utf-8")
+            for extra in ([], ["--coverage-json", str(Path(tmp, "cov.json"))]):
+                proc = subprocess.run([sys.executable, str(tool), "--root", tmp, "--files", "a.py", "--no-dry",
+                                       "--json", *extra], capture_output=True, check=True)
+                with self.subTest(coverage=bool(extra)):
+                    entry = json.loads(proc.stdout)["checked"][0]
+                    self.assertEqual(entry["coverage"] is None, not extra)
+                    self.assertEqual(_metrics("code_health", proc.stdout),
+                                     {"checked_count": 1, "violation_count": 0, "error_count": 0,
+                                      "worst_crap": entry["crap"], "dry_failed": 0})
 
 
 class TestBuiltinReportParsers(unittest.TestCase):
