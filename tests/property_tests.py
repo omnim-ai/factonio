@@ -1875,5 +1875,83 @@ class TestReportParserProperties(unittest.TestCase):
             self.assertLessEqual(len(summary.findings), ports.MAX_REPORT_FINDINGS)
 
 
+tlc = _load("adapters.formal.tlc")
+TLC_RAW: dict[str, Any] = {"spec_path": "specs/Counter.tla", "module": "Counter", "invariants": ["Safe"],
+                           "state_vars": ["n", "seen"], "set_vars": ["seen"],
+                           "event_actions": {"init": [], "Inc": ["by"]}}
+TLC_ANY = st.recursive(st.none() | st.booleans() | st.integers() | st.floats() | st.text(max_size=6),
+                       lambda kids: st.lists(kids, max_size=3) | st.dictionaries(st.text(max_size=3), kids, max_size=3),
+                       max_leaves=8)
+TLA_IDENT = st.from_regex(r"[A-Za-z][A-Za-z0-9_]{0,10}", fullmatch=True).filter(tlc.is_tla_identifier)
+
+
+class TestTlcFormalBackendProperties(unittest.TestCase):
+    @BOUNDED
+    @given(value=TLC_ANY, is_set=st.booleans())
+    def test_tla_literal_renders_or_fails_closed_with_value_error(self, value: Any, is_set: bool) -> None:
+        try:
+            lit = tlc.tla_literal(value, is_set=is_set)
+        except ValueError:
+            return
+        self.assertTrue(lit.isascii() and lit.isprintable(), lit)
+        if is_set:
+            self.assertTrue(lit.startswith("{") and lit.endswith("}"), lit)
+
+    @BOUNDED
+    @given(text=st.text(max_size=12), number=st.integers(-(2 ** 40), 2 ** 40), flag=st.booleans())
+    def test_scalars_quote_cleanly_and_bools_never_render_as_ints(self, text: str, number: int, flag: bool) -> None:
+        self.assertEqual(tlc.tla_literal(flag), "TRUE" if flag else "FALSE")
+        if -(2 ** 31) <= number < 2 ** 31:
+            self.assertEqual(tlc.tla_literal(number), str(number))
+        else:
+            with self.assertRaises(ValueError):
+                tlc.tla_literal(number)
+        clean = all(" " <= ch <= "~" and ch not in '"\\' for ch in text)
+        if clean:
+            self.assertEqual(tlc.tla_literal(text), f'"{text}"')
+        else:
+            with self.assertRaises(ValueError):
+                tlc.tla_literal(text)
+
+    @BOUNDED
+    @given(values=st.one_of(st.lists(st.integers(-50, 50), max_size=6), st.lists(st.text("abc", max_size=3),
+                                                                               max_size=6)))
+    def test_set_literals_are_order_and_duplicate_invariant(self, values: list[Any]) -> None:
+        lit = tlc.tla_literal(values, is_set=True)
+        self.assertEqual(lit, tlc.tla_literal(list(reversed(values)) + values, is_set=True))
+        self.assertEqual(lit.count(",") + (1 if values else 0), len(set(values)))
+
+    @BOUNDED
+    @given(key=st.sampled_from(sorted(tlc.CONFIG_KEYS | {"stutter_action", "backend", "extra"})), value=TLC_ANY)
+    def test_config_validation_fails_closed_or_is_canonical_and_idempotent(self, key: str, value: Any) -> None:
+        try:
+            options = tlc.validate_tlc_config({**TLC_RAW, key: value})
+        except ValueError:
+            return
+        self.assertNotIn(key, ("stutter_action", "backend", "extra"))
+        self.assertEqual(tlc.validate_tlc_config(options), options)
+        self.assertEqual(set(options), tlc.CONFIG_KEYS)
+        stem = options["spec_path"].rpartition("/")[2][: -len(".tla")]
+        self.assertEqual(stem, options["module"])
+        names = [options["module"], options["init"], options["next"], *options["invariants"], *options["state_vars"]]
+        self.assertTrue(all(tlc.is_tla_identifier(n) for n in names), names)
+
+    @BOUNDED
+    @given(name=TLA_IDENT, reserved=st.sampled_from(sorted(tlc.TLA_RESERVED | tlc.INTERNAL_NAMES | {"_ft_k"})),
+           slot=st.sampled_from(["module", "init", "next", "invariants", "state_vars"]))
+    def test_identifiers_are_accepted_and_reserved_words_rejected_in_every_slot(self, name: str, reserved: str,
+                                                                               slot: str) -> None:
+        def config(ident: str) -> dict[str, Any]:
+            if slot == "module":
+                return {**TLC_RAW, "module": ident, "spec_path": f"specs/{ident}.tla"}
+            return {**TLC_RAW, slot: [ident] if slot in ("invariants", "state_vars") else ident, "set_vars": []}
+
+        if slot != "state_vars" or formal.is_identifier(name):
+            self.assertEqual(tlc.validate_tlc_config(config(name))[slot], [name] if slot in ("invariants",
+                                                                                         "state_vars") else name)
+        with self.assertRaises(ValueError):
+            tlc.validate_tlc_config(config(reserved))
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -6,9 +6,11 @@ from __future__ import annotations
 
 from ...registries import FORMAL_BACKEND_REGISTRY
 from .quint import QuintFormalBackend
+from .tlc import TlcFormalBackend
 
 
 def register_builtin_formal_backends() -> None:
-    """Register the built-in Formal Backends (``quint``, the default) once; repeating it is a no-op."""
-    for backend in (QuintFormalBackend(),):
+    """Register the built-in Formal Backends (``quint``, the default, and the opt-in ``tlc``) once; repeating it
+    is a no-op."""
+    for backend in (QuintFormalBackend(), TlcFormalBackend()):
         FORMAL_BACKEND_REGISTRY.register_once(backend.id, backend)

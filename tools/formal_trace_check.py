@@ -13,7 +13,10 @@ Dispatches on the trace config's optional `backend` (`quint` when omitted) throu
 `registries.FORMAL_BACKEND_REGISTRY`; the `quint` backend (`adapters/formal/quint.py`) runs the pinned
 `npx --yes @informalsystems/quint@0.35.0` with `--backend typescript` (no Java, no Apalache, no binary download)
 inside a throwaway `factonio-quint-*` temp directory: `parse` -> `typecheck` -> `run` (model check) -> `test` (trace
-replay); the trace is validated (an invalid one fails without `test`) only once the earlier steps pass. The checkout is never written. The trace is
+replay); the trace is validated (an invalid one fails without `test`) only once the earlier steps pass. The opt-in
+`tlc` backend (`adapters/formal/tlc.py`, `"backend": "tlc"`) runs `java -cp $FACTONIO_TLA2TOOLS_JAR` SANY (`sany`),
+a bounded TLC simulation (`tlc`) and one TLC replay per trace (`replay`) in a `factonio-tlc-*` temp directory, after
+rejecting an invalid trace before any process starts. The checkout is never written. The trace is
 `--trace`, else `$FACTONIO_FORMAL_TRACE_JSONL`, else (with `--self-trace-panel`) 5 real traces emitted from
 `verification.aggregate_panel_verdicts`.
 `--self-trace-fast-path` replays `$FACTONIO_FAST_PATH_TRACE_JSONL` when set, else 5 real traces emitted from
@@ -43,6 +46,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 _PKG = "_factonio_formal_standalone"
 EXIT_PASS, EXIT_FAIL, EXIT_USAGE = 0, 1, 2
 _INVALID_TRACE = "invalid trace: "  # the formal backends' invalid-trace error prefix
+# The model-check and trace-replay step names of every backend (quint `run` / `test`, tlc `tlc` / `replay`).
+_CHECK_STEPS = (("run", "tlc"), ("test", "replay"))
 
 # (trace_id, steps): `add_lane` appends a lane; `resolve_pending_lane` completes the first pending lane.
 PANEL_SCENARIOS: tuple[tuple[str, tuple[tuple[str, dict[str, str]], ...]], ...] = (
@@ -317,8 +322,8 @@ def _non_negative(text: str) -> int:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="formal_trace_check.py", description=(__doc__ or "").split("\n\n")[0])
     p.add_argument("--config", help="Trace config JSON (default: $FACTONIO_FORMAL_TRACE_CONFIG).")
-    p.add_argument("--spec", help="Override the config's repo-relative `.qnt` spec_path.")
-    p.add_argument("--module", help="Override the config's Quint module name.")
+    p.add_argument("--spec", help="Override the config's repo-relative spec_path (`.qnt`; `.tla` for tlc).")
+    p.add_argument("--module", help="Override the config's module name.")
     p.add_argument("--invariant", action="append", help="Override the config's invariants (repeatable).")
     p.add_argument("--trace", help="JSONL trace to replay (default: $FACTONIO_FORMAL_TRACE_JSONL).")
     p.add_argument("--self-trace-panel", action="store_true",
@@ -332,7 +337,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-samples", type=_positive)
     p.add_argument("--max-steps", type=_positive)
     p.add_argument("--seed", type=_non_negative)
-    p.add_argument("--timeout", type=_positive, default=60, help="Per Quint command timeout in seconds.")
+    p.add_argument("--timeout", type=_positive, default=60, help="Per formal tool command timeout in seconds.")
     p.add_argument("--json", action="store_true", help="Print the JSON receipt.")
     return p
 
@@ -459,11 +464,12 @@ def _apply(receipt: dict[str, Any], result: Any, trace_path: Optional[str]) -> N
     """Map a `ports.FormalVerifyResult` onto the receipt (a check "ran" once its result is known); an invalid-trace
     error names ``trace_path``."""
     exits = {step.name: step.exit_code for step in result.steps}
+    model_exit, trace_exit = (next((exits[n] for n in names if n in exits), None) for names in _CHECK_STEPS)
     receipt["steps"] = [{"name": s.name, "exit_code": s.exit_code, "ok": s.ok} for s in result.steps]
     if result.model_check_ok is not None:
-        receipt["model_check"].update({"ran": True, "ok": result.model_check_ok, "exit_code": exits.get("run")})
+        receipt["model_check"].update({"ran": True, "ok": result.model_check_ok, "exit_code": model_exit})
     if result.trace_ok is not None:
-        receipt["trace_validation"].update({"ran": True, "ok": result.trace_ok, "exit_code": exits.get("test"),
+        receipt["trace_validation"].update({"ran": True, "ok": result.trace_ok, "exit_code": trace_exit,
                                             "trace_count": result.trace_count, "record_count": result.record_count})
     errors = [f"invalid trace {trace_path}: {e[len(_INVALID_TRACE):]}" if e.startswith(_INVALID_TRACE) else e
               for e in result.errors]
