@@ -3,6 +3,13 @@ only Foundation, registered into `registries.REPORT_PARSER_REGISTRY`."""
 
 from __future__ import annotations
 
+from ...registries import REPORT_PARSER_REGISTRY, validate_report_parser
+from .code_health import CodeHealthReportParser
+from .mutation_v2 import MutationV2ReportParser
+from .sarif import SarifReportParser
+
 
 def register_builtin_report_parsers() -> None:
-    """Register the built-in Report Parsers once (none are built in yet); repeating it is a no-op."""
+    """Register ``sarif``, ``mutation_v2`` and ``code_health`` once, in that order; repeating it is a no-op."""
+    for parser in (SarifReportParser(), MutationV2ReportParser(), CodeHealthReportParser()):
+        REPORT_PARSER_REGISTRY.register_once(parser.id, validate_report_parser(parser))

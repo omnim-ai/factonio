@@ -6,8 +6,11 @@ in-test fake JSON parser (and shown to catch a parser that accepts non-finite nu
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from typing import Any
 from unittest import mock
 
@@ -206,6 +209,418 @@ class TestValidateReportConfig(unittest.TestCase):
         install_parsers(self)
         with self.assertRaisesRegex(RuntimeError, "no report_parser adapter is registered"):
             validate_report_config({"parser": "fake_json", "path": "r.fake.json"}, hook_kind="custom")
+
+
+def _dump(doc: Any) -> bytes:
+    return json.dumps(doc).encode()
+
+
+def sarif(*results: Any, rules: Any = None, **extra: Any) -> bytes:
+    run: dict[str, Any] = {"tool": {"driver": {"name": "t", **({} if rules is None else {"rules": rules})}},
+                           "results": list(results)}
+    return _dump({"version": "2.1.0", "runs": [run], **extra})
+
+
+def mutation(*statuses: str, **extra: Any) -> bytes:
+    mutants = [{"id": str(i), "mutatorName": "M", "status": s, "location": {"start": {"line": i + 1, "column": 1}}}
+               for i, s in enumerate(statuses)]
+    return _dump({"schemaVersion": "2", "thresholds": {"high": 80, "low": 60}, "files": {"src/a.ts": {
+        "language": "typescript", "source": "x", "mutants": mutants}}, **extra})
+
+
+def fn(name: str, crap: float, line: int = 1, path: str = "core.py") -> dict[str, Any]:
+    return {"path": path, "function": name, "line": line, "complexity": 2, "coverage": 0.5, "crap": crap}
+
+
+def health(checked: Any = (), violations: Any = (), exempt: Any = (), errors: Any = (),
+           dry: Any = None, **extra: Any) -> bytes:
+    return _dump({"base": "origin/main", "files": ["core.py"], "checked": list(checked),
+                  "violations": list(violations), "exempt": list(exempt), "errors": list(errors),
+                  "dry": {"ran": False, "ok": True, "files": 0} if dry is None else dry, "ok": True, **extra})
+
+
+def _parse(parser_id: str, data: bytes) -> ReportSummary:
+    return registries.REPORT_PARSER_REGISTRY.get(parser_id).parse(data)
+
+
+def _metrics(parser_id: str, data: bytes) -> dict[str, Any]:
+    return dict(_parse(parser_id, data).metrics)
+
+
+class TestSarifParserContract(ReportContractTests, unittest.TestCase):
+    parser_id = "sarif"
+    valid_reports = (sarif(), sarif({"ruleId": "R", "level": "error", "message": {"text": "x"}}),
+                     _dump({"version": "2.1.0", "runs": []}))
+    malformed_reports = (
+        _dump({"version": "2.0.0", "runs": []}), _dump({"version": 2.1, "runs": []}), _dump({"runs": []}),
+        _dump({"version": "2.1.0"}), _dump({"version": "2.1.0", "runs": {}}), _dump({"version": "2.1.0", "runs": [1]}),
+        _dump({"version": "2.1.0", "runs": [{}]}), _dump({"version": "2.1.0", "runs": [{"results": None}]}),
+        sarif(1), sarif({"level": "fatal"}), sarif({"level": 1}), sarif({"kind": 1}),
+        sarif({"suppressions": {}}), sarif({"suppressions": [1]}), sarif({"suppressions": [{"status": "maybe"}]}),
+        sarif({"ruleIndex": 0}), sarif({"ruleIndex": 1}, rules=[{"id": "R"}]), sarif({"ruleIndex": -2}),
+        sarif({"ruleIndex": True}, rules=[{"id": "R"}]), sarif({"rule": {"index": "0"}}), sarif({"ruleIndex": 0},
+                                                                                              rules=[1]),
+        sarif({"ruleIndex": 0}, rules=[{"defaultConfiguration": {"level": "fatal"}}]),
+        sarif({"ruleId": "R"}, rules=[{"id": "R", "defaultConfiguration": []}]), sarif({"ruleId": "R"}, rules={}),
+        sarif({"level": "error", "locations": [{"physicalLocation": {"region": {"startLine": 0}}}]}),
+        sarif({"level": "error", "locations": [1]}), sarif({"level": "error", "message": "x"}),
+    )
+
+
+class TestSarifParserMetrics(unittest.TestCase):
+    def test_levels_kinds_and_suppressions_bucket_every_result_once(self) -> None:
+        results = (
+            {"level": "error"}, {"level": "warning"}, {"level": "note"}, {"level": "none"}, {},
+            {"kind": "pass", "level": "error"}, {"kind": "informational"}, {"kind": "fail", "level": "note"},
+            {"suppressions": [{"kind": "inSource"}], "level": "error"},
+            {"suppressions": [{"status": "accepted"}], "kind": "pass"},
+            {"suppressions": [{"status": "rejected"}, {"status": "underReview"}], "level": "error"},
+            {"suppressions": [], "level": "error"}, {"suppressions": [{"status": "rejected"}, {}]},
+        )
+        summary = _parse("sarif", sarif(*results))
+        self.assertEqual(dict(summary.metrics), {"error_count": 3, "warning_count": 2, "note_count": 2,
+                                                 "none_count": 3, "suppressed_count": 3, "total_count": 13})
+        self.assertEqual(summary.finding_count, 7)
+        self.assertEqual([f.level for f in summary.findings], ["error", "warning", "note", "warning", "note",
+                                                               "error", "error"])
+
+    def test_suppressed_results_still_reject_an_unknown_level(self) -> None:
+        with self.assertRaises(ReportParseError):
+            _parse("sarif", sarif({"suppressions": [{}], "level": "fatal"}))
+
+    def test_rule_default_level_via_rule_index_rule_reference_and_rule_id(self) -> None:
+        rules = [{"id": "E", "defaultConfiguration": {"level": "error"}}, {"id": "N", "defaultConfiguration":
+                                                                           {"level": "note"}},
+                 {"id": "D"}, {"id": "C", "defaultConfiguration": {"enabled": True}}]
+        results = ({"ruleIndex": 0}, {"rule": {"index": 1}}, {"ruleId": "N"}, {"ruleId": "E", "ruleIndex": 1},
+                   {"ruleIndex": 2}, {"ruleIndex": 3}, {"ruleId": "missing"}, {"ruleIndex": -1, "ruleId": "E"},
+                   {"ruleIndex": 1, "level": "error"}, {"ruleIndex": 0, "kind": "pass"})
+        self.assertEqual(_metrics("sarif", sarif(*results, rules=rules)),
+                         {"error_count": 3, "warning_count": 3, "note_count": 3, "none_count": 1,
+                          "suppressed_count": 0, "total_count": 10})
+        self.assertEqual(_metrics("sarif", sarif({"ruleId": "E"}))["warning_count"], 1)
+
+    def test_every_run_is_counted_and_unknown_keys_are_ignored(self) -> None:
+        doc = {"version": "2.1.0", "$schema": "x", "runs": [{"results": [{"level": "error"}], "extra": [1]},
+                                                             {"results": [{"level": "error", "x": {}}]}]}
+        self.assertEqual(_metrics("sarif", _dump(doc))["error_count"], 2)
+
+    def test_findings_carry_rule_level_message_and_first_location(self) -> None:
+        location = {"physicalLocation": {"artifactLocation": {"uri": "src/a.py"}, "region": {"startLine": 7}}}
+        result = {"ruleId": "R1", "level": "error", "message": {"text": "bad\r\nthing"},
+                  "locations": [location, {"physicalLocation": {"artifactLocation": {"uri": "b.py"}}}]}
+        bare = {"rule": {"id": "R2"}, "level": "note", "locations": []}
+        summary = _parse("sarif", sarif(result, bare))
+        self.assertEqual(summary.findings, (ReportFinding("R1", "error", "bad thing", "src/a.py", 7),
+                                            ReportFinding("R2", "note", "", None, None)))
+
+
+class TestKnownFieldsAreCheckedOnEveryPath(unittest.TestCase):
+    """A malformed known field fails closed whatever the item's level, suppression, kind, status or finding rank."""
+
+    def test_sarif_rejects_malformed_fields_on_every_classification_path(self) -> None:
+        paths = ({}, {"level": "warning"}, {"level": "none"}, {"kind": "pass"}, {"suppressions": [{}]},
+                 {"kind": "pass", "level": "error", "suppressions": [{"status": "accepted"}]})
+        bad_fields = ({"ruleIndex": True}, {"ruleIndex": 99}, {"ruleIndex": -2}, {"rule": {"index": 99}},
+                      {"ruleIndex": 0, "rule": {"index": 99}}, {"kind": 123}, {"message": "wrong type"},
+                      {"message": {"text": 1}}, {"locations": {}}, {"locations": [1]}, {"ruleId": 1},
+                      {"rule": {"id": 1}}, {"suppressions": [{"status": "maybe"}]},
+                      {"locations": [{}, {"physicalLocation": {"region": {"startLine": 0}}}]})
+        capped = [{"level": "warning"}] * MAX_REPORT_FINDINGS
+        for path in paths:
+            for bad in bad_fields:
+                for prefix in ([], capped):
+                    with self.subTest(path=path, bad=bad, capped=bool(prefix)), self.assertRaises(ReportParseError):
+                        _parse("sarif", sarif(*prefix, {**path, **bad}, rules=[{"id": "R"}]))
+        for bad in ({"ruleIndex": 0}, {"rule": {"index": 0}}):
+            with self.subTest(bad=bad, rules=None), self.assertRaises(ReportParseError):
+                _parse("sarif", sarif({**bad, "level": "warning"}))
+        with self.assertRaises(ReportParseError):
+            _parse("sarif", sarif({"ruleIndex": 0, "level": "error"},
+                                  rules=[{"defaultConfiguration": {"level": "fatal"}}]))
+
+    def test_sarif_checks_every_rule_suppression_and_location_whatever_a_result_references(self) -> None:
+        fatal = {"id": "F", "defaultConfiguration": {"level": "fatal"}}
+        cases = (
+            sarif({"ruleIndex": 0}, rules=[{"id": None, "defaultConfiguration": {"level": "error"}}]),
+            sarif({"ruleId": "R"}, rules=[{"id": "R", "defaultConfiguration": {"level": "note"}}, fatal]),
+            sarif({"ruleId": "R"}, rules=[{"id": "R", "defaultConfiguration": {"level": "note"}}, None]),
+            sarif(rules=[fatal]), sarif({"level": "error"}, rules=[{"id": "R"}, 1]),
+            sarif({"level": "error"}, rules=[{"id": 1}]), sarif(rules=[{"defaultConfiguration": "error"}]),
+            sarif({"level": "error", "suppressions": [{"status": "accepted"}, None]}),
+            sarif({"level": "error", "suppressions": [{}, {"status": "maybe"}]}),
+            sarif({"level": "error", "locations": [{}, None]}),
+            sarif({"level": "error", "locations": [{}, {"physicalLocation": {"artifactLocation": {"uri": 1}}}]}),
+        )
+        for data in cases:
+            with self.subTest(data=data), self.assertRaises(ReportParseError):
+                _parse("sarif", data)
+        rules = [{"id": "R", "defaultConfiguration": {"level": "note"}, "x": 1}, {"id": "R"}, {"name": "anon"}]
+        self.assertEqual(_metrics("sarif", sarif({"ruleId": "R"}, {"ruleIndex": 2}, rules=rules))["note_count"], 1)
+
+    def test_sarif_valid_fields_on_the_same_paths_still_parse(self) -> None:
+        good = {"ruleIndex": 0, "rule": {"index": -1, "id": "R"}, "ruleId": "R", "message": {"text": "m"},
+                "locations": [{"physicalLocation": {"region": {"startLine": 3}}}, {}]}
+        results = ({**good, "level": "none"}, {**good, "kind": "pass"}, {**good, "suppressions": [{}]})
+        self.assertEqual(_metrics("sarif", sarif(*results, rules=[{"id": "R"}])),
+                         {"error_count": 0, "warning_count": 0, "note_count": 0, "none_count": 2,
+                          "suppressed_count": 1, "total_count": 3})
+
+    def test_mutation_v2_rejects_malformed_fields_on_every_mutant(self) -> None:
+        bad_fields = ({"mutatorName": 1}, {"location": []}, {"location": {"start": {"line": 0}}},
+                      {"location": {"start": {"line": "1"}}})
+        survivors = [{"status": "Survived"}] * MAX_REPORT_FINDINGS
+        for status in ("Killed", "Timeout", "Ignored", "Survived"):
+            for bad in bad_fields:
+                for prefix in ([], survivors):
+                    mutants = [*prefix, {"status": status, **bad}]
+                    with self.subTest(status=status, bad=bad, capped=bool(prefix)), \
+                            self.assertRaises(ReportParseError):
+                        _parse("mutation_v2", _dump({"schemaVersion": "2", "files": {"a": {"mutants": mutants}}}))
+
+    def test_code_health_rejects_malformed_entries_past_the_finding_cap(self) -> None:
+        violations = [fn(f"f{i}", 11.0, i + 1) for i in range(MAX_REPORT_FINDINGS)]
+        cases = (health(violations=[*violations, {**fn("g", 11.0), "line": 0}]),
+                 health(violations=[*violations, {**fn("g", 11.0), "crap": "x"}]),
+                 health(violations=violations, errors=["e", 1]),
+                 health(errors=[f"e{i}" for i in range(MAX_REPORT_FINDINGS)] + [None]))
+        for data in cases:
+            with self.subTest(data=data[-80:]), self.assertRaises(ReportParseError):
+                _parse("code_health", data)
+
+
+class TestExplicitNullIsNotAbsent(unittest.TestCase):
+    """An absent known field takes its default; an explicit JSON ``null`` on it is malformed and fails closed."""
+
+    def test_sarif_explicit_null_on_any_known_field_is_rejected(self) -> None:
+        located = {"physicalLocation": {"artifactLocation": {"uri": "a"}, "region": {"startLine": 1}}}
+        results = (
+            {"level": "error", "suppressions": [{"status": None}]}, {"level": None}, {"suppressions": None},
+            {"kind": None}, {"ruleIndex": None}, {"rule": None}, {"rule": {"index": None}}, {"rule": {"id": None}},
+            {"ruleId": None}, {"message": None}, {"message": {"text": None}}, {"locations": None},
+            {"locations": [{"physicalLocation": None}]}, {"locations": [{"physicalLocation": {"artifactLocation": None}}]},
+            {"locations": [{"physicalLocation": {"artifactLocation": {"uri": None}}}]},
+            {"locations": [{"physicalLocation": {"region": None}}]},
+            {"locations": [{"physicalLocation": {"region": {"startLine": None}}}]}, {"locations": [located, None]},
+        )
+        for result in results:
+            with self.subTest(result=result), self.assertRaises(ReportParseError):
+                _parse("sarif", sarif(result, rules=[{"id": "R"}]))
+        runs = ({"tool": None}, {"tool": {"driver": None}}, {"tool": {"driver": {"rules": None}}})
+        rules = ([{"id": None}], [{"id": "R", "defaultConfiguration": None}],
+                 [{"id": "R", "defaultConfiguration": {"level": None}}], [None])
+        for run in runs:
+            with self.subTest(run=run), self.assertRaises(ReportParseError):
+                _parse("sarif", _dump({"version": "2.1.0", "runs": [{**run, "results": [{"level": "note"}]}]}))
+        for rule_list in rules:
+            with self.subTest(rules=rule_list), self.assertRaises(ReportParseError):
+                _parse("sarif", sarif({"ruleId": "R"}, {"ruleIndex": 0}, rules=rule_list))
+
+    def test_sarif_null_suppression_status_never_hides_an_error(self) -> None:
+        self.assertEqual(_metrics("sarif", sarif({"level": "error", "suppressions": [{}]}))["suppressed_count"], 1)
+        with self.assertRaises(ReportParseError):
+            _parse("sarif", sarif({"level": "error", "suppressions": [{"status": None}]}))
+
+    def test_mutation_v2_explicit_null_on_any_known_field_is_rejected(self) -> None:
+        def doc(mutant: Any = None, files: Any = None, **top: Any) -> bytes:
+            mutant = {"status": "Survived", "mutatorName": "M", "location": {"start": {"line": 1}}, **(mutant or {})}
+            return _dump({"schemaVersion": "2", "files": {"a": {"mutants": [mutant]}} if files is None else files,
+                          **top})
+        _parse("mutation_v2", doc())
+        cases = (doc({"status": None}), doc({"mutatorName": None}), doc({"location": None}),
+                 doc({"location": {"start": None}}), doc({"location": {"start": {"line": None}}}),
+                 doc(files={"a": {"mutants": None}}), doc(files={"a": None}), doc(files={"a": {"mutants": [None]}}),
+                 _dump({"schemaVersion": "2", "files": None}), doc(schemaVersion=None))
+        for data in cases:
+            with self.subTest(data=data), self.assertRaises(ReportParseError):
+                _parse("mutation_v2", data)
+
+    def test_code_health_explicit_null_on_any_non_nullable_field_is_rejected(self) -> None:
+        base = json.loads(health([fn("f", 1.0)], [fn("f", 1.0)], [fn("f", 1.0)], ["e"]))
+        cases = [{**base, key: None} for key in ("checked", "violations", "exempt", "errors", "dry")]
+        cases += [{**base, "dry": {"ran": None, "ok": True}}, {**base, "dry": {"ran": True, "ok": None}},
+                  {**base, "errors": [None]}, *({**base, kind: [None]} for kind in ("checked", "violations", "exempt"))]
+        cases += [{**base, kind: [{**fn("f", 1.0), field: None}]} for kind in ("checked", "violations", "exempt")
+                  for field in ("path", "function", "line", "crap")]
+        for doc in cases:
+            with self.subTest(doc=doc), self.assertRaises(ReportParseError):
+                _parse("code_health", _dump(doc))
+        lineless = {k: v for k, v in fn("f", 1.0).items() if k != "line"}
+        self.assertEqual(_metrics("code_health", health([lineless, {**fn("g", 2.0), "coverage": None}]))
+                         ["worst_crap"], 2.0)
+
+
+class TestMutationV2ParserContract(ReportContractTests, unittest.TestCase):
+    parser_id = "mutation_v2"
+    valid_reports = (mutation("Killed", "Survived"), mutation(), _dump({"schemaVersion": "2.1", "files": {}}))
+    malformed_reports = (
+        *(_dump({"schemaVersion": v, "files": {}}) for v in ("1", "3", "20", "", 2, None, "2x", "1.2")),
+        _dump({"files": {}}), _dump({"schemaVersion": "2"}), _dump({"schemaVersion": "2", "files": []}),
+        _dump({"schemaVersion": "2", "files": {"a": []}}), _dump({"schemaVersion": "2", "files": {"a": {}}}),
+        _dump({"schemaVersion": "2", "files": {"a": {"mutants": [1]}}}), mutation("killed"), mutation("Unknown"),
+        _dump({"schemaVersion": "2", "files": {"a": {"mutants": [{}]}}}),
+        _dump({"schemaVersion": "2", "files": {"a": {"mutants": [{"status": "Survived", "location": {
+            "start": {"line": 0}}}]}}}),
+        _dump({"schemaVersion": "2", "files": {"a": {"mutants": [{"status": "NoCoverage", "mutatorName": 1}]}}}),
+    )
+
+
+class TestMutationV2ParserMetrics(unittest.TestCase):
+    def test_every_status_is_counted_and_the_score_recomputed(self) -> None:
+        statuses = ("Killed", "Killed", "Timeout", "Survived", "NoCoverage", "CompileError", "RuntimeError",
+                    "Ignored", "Pending", "Killed")
+        metrics = _metrics("mutation_v2", mutation(*statuses, mutationScore=100.0, ok=True))
+        self.assertEqual(metrics, {"killed_count": 3, "survived_count": 1, "timeout_count": 1,
+                                   "no_coverage_count": 1, "compile_error_count": 1, "runtime_error_count": 1,
+                                   "ignored_count": 1, "pending_count": 1, "mutant_count": 10,
+                                   "mutation_score": 100.0 * 4 / 6})
+
+    def test_score_is_null_without_detected_or_surviving_mutants(self) -> None:
+        for statuses in ((), ("Ignored", "CompileError", "RuntimeError", "Pending")):
+            with self.subTest(statuses=statuses):
+                self.assertIsNone(_metrics("mutation_v2", mutation(*statuses))["mutation_score"])
+        self.assertEqual(_metrics("mutation_v2", mutation("Timeout"))["mutation_score"], 100.0)
+        self.assertEqual(_metrics("mutation_v2", mutation("NoCoverage"))["mutation_score"], 0.0)
+
+    def test_survived_and_no_coverage_mutants_are_findings_across_files(self) -> None:
+        doc = {"schemaVersion": "2.0", "files": {
+            "a.ts": {"mutants": [{"status": "Survived", "mutatorName": "Eq", "location": {"start": {"line": 4}}},
+                                 {"status": "Killed", "mutatorName": "Eq"}]},
+            "b.ts": {"mutants": [{"status": "NoCoverage"}]}}}
+        summary = _parse("mutation_v2", _dump(doc))
+        self.assertEqual(summary.findings, (ReportFinding("Eq", "Survived", "Eq Survived", "a.ts", 4),
+                                            ReportFinding("", "NoCoverage", "mutant NoCoverage", "b.ts", None)))
+        self.assertEqual(summary.finding_count, 2)
+
+
+class TestCodeHealthParserContract(ReportContractTests, unittest.TestCase):
+    parser_id = "code_health"
+    valid_reports = (health(), health([fn("f", 2.0), fn("g", 30.0, 9)], [fn("g", 30.0, 9)], errors=["x.py: boom"]))
+    malformed_reports = (
+        _dump({**json.loads(health()), "checked": None}),
+        _dump({k: v for k, v in json.loads(health()).items() if k != "dry"}),
+        _dump({k: v for k, v in json.loads(health()).items() if k != "errors"}),
+        _dump({k: v for k, v in json.loads(health()).items() if k != "exempt"}),
+        _dump({k: v for k, v in json.loads(health()).items() if k != "violations"}),
+        health(checked=[1]), health(checked=[{**fn("f", 1.0), "crap": -1}]),
+        health(checked=[{**fn("f", 1.0), "crap": "3"}]), health(checked=[{**fn("f", 1.0), "crap": True}]),
+        health(checked=[{**fn("f", 1.0), "crap": None}]), health(checked=[{**fn("f", 1.0), "path": None}]),
+        health(checked=[{**fn("f", 1.0), "line": 0}]), health(violations=[{"function": "f"}]),
+        health(exempt=[{"crap": 1}]), health(errors=[1]), _dump({**json.loads(health()), "errors": "boom"}),
+        health(dry={"ran": 1, "ok": True}), health(dry={"ran": True, "ok": "no"}), health(dry={"ran": True}),
+        health(dry=[]), health(checked=[{**fn("f", 1.0), "crap": 10**400}]),
+    )
+
+
+class TestCodeHealthParserMetrics(unittest.TestCase):
+    def test_metrics_come_from_raw_items_not_the_tool_ok(self) -> None:
+        checked = [fn("a", 3.0), fn("b", 42.0, 5), fn("c", 12.5, 9), fn("b", 7.0, 5, "other.py")]
+        report = health(checked, [fn("c", 12.5, 9)], [fn("b", 42.0, 5)], ["x.py: SyntaxError"], ok=True)
+        summary = _parse("code_health", report)
+        self.assertEqual(dict(summary.metrics), {"checked_count": 4, "violation_count": 1, "error_count": 1,
+                                                 "worst_crap": 12.5, "dry_failed": 0})
+        self.assertEqual(summary.findings, (ReportFinding("crap", "error", "c CRAP 12.5", "core.py", 9),
+                                            ReportFinding("error", "error", "x.py: SyntaxError")))
+        self.assertEqual(summary.finding_count, 2)
+
+    def test_worst_crap_is_zero_when_every_checked_function_is_exempt(self) -> None:
+        self.assertEqual(_metrics("code_health", health([fn("b", 42.0)], exempt=[fn("b", 42.0)]))["worst_crap"], 0.0)
+        self.assertEqual(_metrics("code_health", health())["worst_crap"], 0.0)
+
+    def test_dry_failed_only_when_the_clone_check_ran_and_failed(self) -> None:
+        for ran, ok, failed in ((True, False, 1), (True, True, 0), (False, True, 0), (False, False, 0)):
+            with self.subTest(ran=ran, ok=ok):
+                dry = {"ran": ran, "ok": ok, "files": 1, "output": "clones"}
+                self.assertEqual(_metrics("code_health", health(dry=dry, ok=True))["dry_failed"], failed)
+
+    def test_parses_the_real_tool_output(self) -> None:
+        report = {"base": None, "files": ["a.py"], "checked": [fn("f", 1.0)], "violations": [], "exempt": [],
+                  "errors": [], "dry": {"ran": True, "ok": True, "files": 1, "exit_code": 0, "output": ""},
+                  "ok": True}
+        self.assertEqual(_metrics("code_health", json.dumps(report, indent=2, sort_keys=True).encode())
+                         ["checked_count"], 1)
+
+    def test_parses_output_of_running_the_real_tool(self) -> None:
+        """``coverage`` is the only field the tool emits as ``null`` (no coverage report); it is never read."""
+        tool = PLUGIN_ROOT / "tools" / "code_health_check.py"
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "a.py").write_text("def f(x):\n    return 1 if x else 2\n", encoding="utf-8")
+            Path(tmp, "cov.json").write_text(json.dumps({"files": {"a.py": {"executed_lines": [1, 2],
+                                                                           "missing_lines": []}}}), encoding="utf-8")
+            for extra in ([], ["--coverage-json", str(Path(tmp, "cov.json"))]):
+                proc = subprocess.run([sys.executable, str(tool), "--root", tmp, "--files", "a.py", "--no-dry",
+                                       "--json", *extra], capture_output=True, check=True)
+                with self.subTest(coverage=bool(extra)):
+                    entry = json.loads(proc.stdout)["checked"][0]
+                    self.assertEqual(entry["coverage"] is None, not extra)
+                    self.assertEqual(_metrics("code_health", proc.stdout),
+                                     {"checked_count": 1, "violation_count": 0, "error_count": 0,
+                                      "worst_crap": entry["crap"], "dry_failed": 0})
+
+
+class TestBuiltinReportParsers(unittest.TestCase):
+    def test_registered_in_order_with_published_metadata(self) -> None:
+        self.assertEqual(registries.REPORT_PARSER_REGISTRY.ids(), ("sarif", "mutation_v2", "code_health"))
+        expected = {
+            "sarif": ((".sarif", ".sarif.json"), ("static_check", "architecture", "code_health", "custom",
+                                                  "property_test"),
+                      {"max_error_count": 0.0, "max_warning_count": None, "max_note_count": None,
+                       "max_total_count": None}),
+            "mutation_v2": ((".json",), ("mutation",), {"min_mutation_score": 80.0, "max_pending_count": 0.0,
+                                                        "max_survived_count": None, "max_no_coverage_count": None}),
+            "code_health": ((".json",), ("code_health",), {"max_violation_count": 0.0, "max_error_count": 0.0,
+                                                           "max_dry_failed": 0.0, "max_worst_crap": None}),
+        }
+        for pid, (suffixes, kinds, thresholds) in expected.items():
+            parser = registries.REPORT_PARSER_REGISTRY.get(pid)
+            with self.subTest(parser=pid):
+                self.assertEqual((parser.suffixes, parser.hook_kinds, parser.max_bytes),
+                                 (suffixes, kinds, 16 * 1024 * 1024))
+                self.assertEqual({t.key: t.default for t in parser.thresholds}, thresholds)
+
+    def test_findings_are_capped_with_the_true_count(self) -> None:
+        cases = {
+            "sarif": sarif(*({"level": "warning", "message": {"text": f"w{i}"}} for i in range(45))),
+            "mutation_v2": mutation(*(["Survived"] * 30 + ["NoCoverage"] * 15 + ["Killed"] * 5)),
+            "code_health": health(violations=[fn(f"f{i}", 11.0, i + 1) for i in range(40)],
+                                  errors=[f"e{i}" for i in range(5)]),
+        }
+        for pid, data in cases.items():
+            with self.subTest(parser=pid):
+                summary = _parse(pid, data)
+                self.assertEqual((summary.finding_count, len(summary.findings)), (45, MAX_REPORT_FINDINGS))
+
+    def test_finding_text_is_scrubbed_single_line_and_capped(self) -> None:
+        cases = {
+            "sarif": lambda text: sarif({"ruleId": text, "level": "error", "message": {"text": text}, "locations": [
+                {"physicalLocation": {"artifactLocation": {"uri": text}}}]}),
+            "mutation_v2": lambda text: _dump({"schemaVersion": "2", "files": {text: {"mutants": [
+                {"status": "Survived", "mutatorName": text}]}}}),
+            "code_health": lambda text: health(violations=[fn(text, 11.0, path=text)], errors=[text]),
+        }
+        texts = ("see holdout/s1.md", "ho\x1b[31mldout", "a\nb\rc\u2028d", "x" * 1000)
+        for pid, build in cases.items():
+            for text in texts:
+                with self.subTest(parser=pid, text=text[:20]):
+                    for finding in _parse(pid, build(text)).findings:
+                        for value in (finding.rule, finding.message, finding.path or ""):
+                            self.assertNotIn("holdout", value.lower())
+                            self.assertNotRegex(value, r"[\r\n\u2028\x1b]")
+                            self.assertLessEqual(len(value), 240)
+        long = _parse("code_health", health(errors=["y" * 1000])).findings[0].message
+        self.assertEqual(long, "y" * 239 + "\u2026")
+        self.assertEqual(_parse("code_health", health(errors=["a\nb holdout/x"])).findings[0].message, "[redacted]")
+
+    def test_non_finite_and_oversized_input_fails_closed_before_decoding(self) -> None:
+        bodies = (b'{"version": "2.1.0", "runs": [], "x": 1e400}', b'{"version": "2.1.0", "runs": [], "x": -Infinity}',
+                  b"[" * 100000 + b"]" * 100000, b'{"x": ' + b"9" * 5000 + b"}")
+        for pid in registries.REPORT_PARSER_REGISTRY.ids():
+            for data in bodies:
+                with self.subTest(parser=pid, data=data[:30]), self.assertRaises(ReportParseError):
+                    _parse(pid, data)
+            with self.subTest(parser=pid), mock.patch("json.loads") as loads, self.assertRaises(ReportParseError):
+                _parse(pid, b" " * (16 * 1024 * 1024 + 1))
+            loads.assert_not_called()
 
 
 if __name__ == "__main__":
