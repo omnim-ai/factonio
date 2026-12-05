@@ -1,7 +1,8 @@
 """Foundation-layer explicit adapter registries (zero I/O, no runtime plugin loaders).
 
-Forge Adapters, Env Runners and the checked-in Stack Packs are registered in code, once, by ``adapters.register_builtin_adapters()``
-on package import; there is no entry-point, ``pluggy`` or drop-in-directory discovery. A duplicate id is a programming error and raises.
+Forge Adapters, Env Runners, Report Parsers, Formal Backends and the checked-in Stack Packs are registered in code,
+once, by ``adapters.register_builtin_adapters()`` on package import; there is no entry-point, ``pluggy`` or
+drop-in-directory discovery. A duplicate id is a programming error and raises.
 """
 
 from __future__ import annotations
@@ -10,8 +11,11 @@ import dataclasses
 import re
 from typing import Any, Generic, Iterable, Mapping, Optional, TypeVar
 
-from .ports import EnvRunner, EnvRunnerConfig, ForgeAdapter, StackHookDefault, StackPack as StackPack
-from .validators import is_local_only_entry, validate_cache_env, validate_regenerable_dirs
+from .ports import (
+    EnvRunner, EnvRunnerConfig, FormalBackend, FormalBackendConfig, ForgeAdapter, ReportConfig, ReportParser,
+    ReportThreshold, StackHookDefault, StackPack as StackPack, is_report_bound,
+)
+from .validators import is_local_only_entry, validate_cache_env, validate_regenerable_dirs, validate_runner_rel_path
 # `harness_profiles` (Pure Core, one consumer) reaches Foundation only through this module, so the Stable
 # Dependencies check keeps it at a single efferent component: it imports these names from here.
 from .vocabulary import CAPABILITY_CATEGORIES, FORGE_IDS, HOOK_KINDS, QUINT_RUN_COMMAND as QUINT_RUN_COMMAND
@@ -78,6 +82,14 @@ class Registry(Generic[T]):
 FORGE_REGISTRY: Registry[ForgeAdapter] = Registry("forge")
 STACK_PACK_REGISTRY: Registry[StackPack] = Registry("stack_pack", id_re=STACK_PACK_ID_RE)
 ENV_RUNNER_REGISTRY: Registry[EnvRunner] = Registry("env_runner")
+REPORT_PARSER_REGISTRY: Registry[ReportParser] = Registry("report_parser", id_re=STACK_PACK_ID_RE)
+FORMAL_BACKEND_REGISTRY: Registry[FormalBackend] = Registry("formal_backend")
+
+REPORT_CONFIG_KEYS: tuple[str, ...] = ("parser", "path", "thresholds")
+DEFAULT_FORMAL_BACKEND = "quint"
+_REPORT_SUFFIX_RE = re.compile(r"(?:\.[a-z0-9]+){1,3}")
+# Metrics on a 0..100 scale: a bound above 100 can never fail (min) or never pass (max), so it is a typo.
+_PERCENT_METRIC_RE = re.compile(r"score|percent")
 
 _HOOK_NAME_RE = re.compile(r"[a-z][a-z0-9-]{0,63}")
 _CAPABILITY_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
@@ -194,4 +206,88 @@ def validate_runtime_config(value: Any) -> EnvRunnerConfig:
     config = ENV_RUNNER_REGISTRY.get(runner_id).validate_config(value)
     _require(isinstance(config, EnvRunnerConfig) and config.runner == runner_id,
              f"env_runner adapter {runner_id!r} returned a config for another runner")
+    return config
+
+
+def _report_bound(threshold: ReportThreshold, value: Any, what: str) -> Optional[float]:
+    """``value`` as an effective bound of ``threshold``: ``None`` or a finite non-negative ``float``, at most 100 on a
+    percentage metric, else ``ValueError``."""
+    _require(is_report_bound(value), f"{what} must be null or a finite non-negative number")
+    if value is None:
+        return None
+    _require(value <= 100 or _PERCENT_METRIC_RE.search(threshold.metric) is None, f"{what} must be at most 100")
+    return float(value)
+
+
+def validate_report_parser(parser: Any) -> ReportParser:
+    """``parser`` unchanged when its metadata is well formed, else ``ValueError``: a `STACK_PACK_ID_RE` id, unique
+    lowercase ``.ext`` suffixes and known hook kinds (at least one each), a positive integer ``max_bytes`` and
+    uniquely keyed `ReportThreshold` records whose defaults are valid bounds."""
+    _require(isinstance(parser, ReportParser), "report parser must implement ports.ReportParser")
+    pid = parser.id
+    _require(isinstance(pid, str) and STACK_PACK_ID_RE.fullmatch(pid) is not None,
+             f"report parser id must match {STACK_PACK_ID_RE.pattern}")
+    _require_tokens(parser.suffixes, _REPORT_SUFFIX_RE, f"report parser {pid!r} suffixes")
+    kinds = parser.hook_kinds
+    _require(isinstance(kinds, tuple) and all(k in HOOK_KINDS for k in kinds) and len(set(kinds)) == len(kinds),
+             f"report parser {pid!r} hook_kinds must be a tuple of distinct hook kinds")
+    _require(len(parser.suffixes) > 0 and len(kinds) > 0, f"report parser {pid!r} needs a suffix and a hook kind")
+    _require(type(parser.max_bytes) is int and parser.max_bytes > 0,
+             f"report parser {pid!r} max_bytes must be a positive integer")
+    thresholds = parser.thresholds
+    _require(isinstance(thresholds, tuple) and all(isinstance(t, ReportThreshold) for t in thresholds)
+             and len({t.key for t in thresholds}) == len(thresholds),
+             f"report parser {pid!r} thresholds must be a tuple of uniquely keyed ReportThreshold")
+    for threshold in thresholds:
+        _report_bound(threshold, threshold.default, f"report parser {pid!r} threshold {threshold.key} default")
+    return parser
+
+
+def _effective_thresholds(parser: ReportParser, raw: Any) -> dict[str, Optional[float]]:
+    published = {t.key: t for t in parser.thresholds}
+    _require(isinstance(raw, Mapping) and all(k in published for k in raw),
+             f"report.thresholds must be a mapping with keys among {', '.join(published) or 'none'}")
+    return {key: _report_bound(t, raw.get(key, t.default), f"report.thresholds.{key}") for key, t in published.items()}
+
+
+def validate_report_config(value: Any, *, hook_kind: str) -> ReportConfig:
+    """The `ReportConfig` of a Harness hook ``report`` object on a ``hook_kind`` hook, with every threshold the
+    parser publishes filled from its default unless given (an explicit ``null`` unbounds it).
+
+    ``RuntimeError`` when no parser is registered (the package ``__init__`` never ran); ``ValueError`` on a
+    non-mapping, a key other than ``parser`` / ``path`` / ``thresholds``, an unregistered parser, a hook kind the
+    parser does not support, a path `validators.validate_runner_rel_path` rejects (``.git`` / ``.factonio`` included)
+    or without the parser's suffix, an unknown threshold or an invalid bound."""
+    ids = REPORT_PARSER_REGISTRY.ids()
+    if not ids:
+        raise RuntimeError("no report_parser adapter is registered; import the factonio package first")
+    _require(isinstance(value, Mapping) and all(k in REPORT_CONFIG_KEYS for k in value),
+             "report must be a mapping with parser, path and optional thresholds keys")
+    parser_id = value.get("parser")
+    _require(isinstance(parser_id, str) and REPORT_PARSER_REGISTRY.has(parser_id),
+             f"report.parser must be one of {', '.join(ids)}")
+    parser = validate_report_parser(REPORT_PARSER_REGISTRY.get(parser_id))
+    _require(hook_kind in parser.hook_kinds,
+             f"report parser {parser_id!r} supports only {', '.join(parser.hook_kinds)} hooks")
+    path = validate_runner_rel_path(value.get("path"), "report.path", allowed_suffixes=parser.suffixes)
+    return ReportConfig(parser_id, path, _effective_thresholds(parser, value.get("thresholds", {})))
+
+
+def validate_formal_config(value: Any) -> FormalBackendConfig:
+    """The `FormalBackendConfig` of a formal trace config, validated by the `FormalBackend` its optional ``backend``
+    key names (`DEFAULT_FORMAL_BACKEND` when omitted), which receives the config without that key.
+
+    ``RuntimeError`` when no backend is registered; ``ValueError`` on a non-mapping, an unregistered or non-string
+    ``backend``, an invalid config or a backend returning a config for another backend id."""
+    ids = FORMAL_BACKEND_REGISTRY.ids()
+    if not ids:
+        raise RuntimeError("no formal_backend adapter is registered; import the factonio package first")
+    _require(isinstance(value, Mapping), "formal trace config must be a mapping")
+    raw = dict(value)
+    backend_id = raw.pop("backend", DEFAULT_FORMAL_BACKEND)
+    _require(isinstance(backend_id, str) and FORMAL_BACKEND_REGISTRY.has(backend_id),
+             f"formal trace config backend must be one of {', '.join(ids)}")
+    config = FORMAL_BACKEND_REGISTRY.get(backend_id).validate_config(raw)
+    _require(isinstance(config, FormalBackendConfig) and config.backend == backend_id,
+             f"formal_backend adapter {backend_id!r} returned a config for another backend")
     return config

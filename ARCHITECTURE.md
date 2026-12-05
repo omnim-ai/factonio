@@ -92,7 +92,7 @@ production component, and an unmapped component fails closed.
 | Config & Storage | Settings, `trail.db` and `summaries.db` stores | Owns persistence; fails closed on corrupt or unreadable stores |
 | Pure Core | Verification, Formal Check, Harness, Arena, metrics | Decisions and state transitions; I/O imports only under the shrink-only `PURE_CORE_RATCHET` |
 | Domain Operations | Repositories, Orchestrator, issues, watchdog, summary hooks | Compose core decisions with forge and storage effects |
-| Adapters | CLI, agent tools, Dashboard router, forge adapters, Env Runners, Stack Packs, root `__init__` | Gather inputs, call the core, render; no shadow policy |
+| Adapters | CLI, agent tools, Dashboard router, forge adapters, Env Runners, Report Parsers, Formal Backends, Stack Packs, root `__init__` | Gather inputs, call the core, render; no shadow policy |
 
 Forge adapters ([adapters/](adapters/__init__.py)) are registered explicitly in code and reached only through
 `registries.FORGE_REGISTRY` and the `ports.ForgeAdapter` protocol, never imported by core modules. The built-in Env
@@ -103,7 +103,18 @@ spawns its commands through `git_cli.run_process_captured`, never `subprocess` d
 Repository (`host` by default) and only ever runs deterministic Harness commands: Git probes, gate-loosening, owner
 approval, hidden scenario isolation and LLM worker sessions stay on the host, and a `devcontainer.json` declaring
 `initializeCommand` is refused before anything spawns. `orchestrator/contracts.py` (`contract_runtime_lines`)
-renders the matching wrapper instructions into Build and Behavior Check Cards for non-`host` runners only. The declarative
+renders the matching wrapper instructions into Build and Behavior Check Cards for non-`host` runners only. Report
+Parsers ([adapters/reports/](adapters/reports/__init__.py)) and Formal Backends
+([adapters/formal/](adapters/formal/__init__.py)) are registered the same way into
+`registries.REPORT_PARSER_REGISTRY` and `registries.FORMAL_BACKEND_REGISTRY` behind the `ports.ReportParser` and
+`ports.FormalBackend` protocols. A parser is pure and zero-I/O (bytes in, an immutable `ports.ReportSummary` out,
+`ports.ReportParseError` on any malformed, oversized or non-finite input); a hook `report` object becomes an
+immutable `ports.ReportConfig` with every published threshold default filled in only through
+`registries.validate_report_config`. A backend stages its files in a throwaway temp dir and spawns argv lists only
+through `git_cli.run_process_captured`; a formal trace config becomes a `ports.FormalBackendConfig` only through
+`registries.validate_formal_config`, which defaults its `backend` key to `quint`. `adapters/formal` is the only
+adapter package allowed one non-Foundation import, `formal_verification`, on an explicit allowlist in the
+architecture test. The declarative
 Stack Packs ([adapters/stacks/](adapters/stacks/__init__.py)) are the checked-in `*.yaml` files named in its
 `BUILTIN_STACK_PACK_FILES` tuple (never a directory glob), decoded by a safe YAML loader or its strict stdlib
 fallback, validated by `registries.validate_stack_pack` and registered once into `registries.STACK_PACK_REGISTRY`
@@ -130,7 +141,8 @@ index.tsx -> views/ -> components/ -> api/ -> pure/ | styles/ | types/
 | [validators.py](validators.py) | Boundary validation and identifier normalization (`FULL_SHA_RE`, `cache_env`, `regenerable_dirs`, runner paths and `mise` tool specs) | Coerce invalid input in an adapter |
 | [git_cli.py](git_cli.py) | Every `git` / `gh` / `glab` subprocess call, the captured target-command runner (`run_process_captured`: process-group timeouts, raw-byte output digests) and Git location env scrubbing (`clean_git_env`) | Shell strings or ad hoc `subprocess` calls |
 | [store_kanban.py](store_kanban.py) | Locating and opening `kanban.db` read-only; `tenant` -> `workstream` translation | Raw Kanban DML from Factonio |
-| [ports.py](ports.py) + [registries.py](registries.py) | Forge Adapter and Env Runner protocols, `StackPack` / `EnvRunnerConfig` records, normalized shapes and explicit registries (`FORGE_REGISTRY`, `ENV_RUNNER_REGISTRY`, `STACK_PACK_REGISTRY`) | Runtime plugin discovery or core imports of concrete adapters |
+| [ports.py](ports.py) + [registries.py](registries.py) | Forge Adapter, Env Runner, Report Parser and Formal Backend protocols, `StackPack` / `EnvRunnerConfig` / `ReportConfig` / `FormalBackendConfig` records, normalized shapes and explicit registries (`FORGE_REGISTRY`, `ENV_RUNNER_REGISTRY`, `REPORT_PARSER_REGISTRY`, `FORMAL_BACKEND_REGISTRY`, `STACK_PACK_REGISTRY`) | Runtime plugin discovery or core imports of concrete adapters |
+| `registries.validate_report_config` / `validate_formal_config` | Turning a hook `report` object or a formal trace config into its immutable, registry-validated config | Validate report or formal configs anywhere else |
 
 ## Component Map (On-Demand C4 Level 3)
 

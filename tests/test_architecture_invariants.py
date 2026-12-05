@@ -268,8 +268,40 @@ class TestImportGraph(unittest.TestCase):
         foundation = {m for m, layer in MODULE_LAYERS.items() if layer == "Foundation"}
         for mod, scan in SCANS.items():
             if mod.split(".")[0] == "adapters":
-                outside = {d for d in scan.top | scan.lazy if d.split(".")[0] not in foundation | {"adapters"}}
+                allowed = foundation | {"adapters"} | _adapter_import_allowlist(mod)
+                outside = {d for d in scan.top | scan.lazy if d.split(".")[0] not in allowed}
                 self.assertEqual(outside, set(), mod)
+
+    def test_adapter_import_allowlist_is_narrow_and_scoped_to_its_package(self):
+        self.assertEqual(ADAPTER_IMPORT_ALLOWLIST, {"adapters.formal": frozenset({"formal_verification"})})
+        self.assertEqual(_adapter_import_allowlist("adapters.formal.tlc"), {"formal_verification"})
+        for mod in ("adapters", "adapters.reports", "adapters.formalx", "adapters.runners.host"):
+            self.assertEqual(_adapter_import_allowlist(mod), frozenset(), mod)
+
+    def test_report_parsers_are_zero_io(self):
+        parsers = sorted(m for m in MODULES if m == "adapters.reports" or m.startswith("adapters.reports."))
+        self.assertIn("adapters.reports", parsers)
+        banned = IO_IMPORTS | REPORT_PARSER_EXTRA_IO_IMPORTS
+        found = {m: sorted(_all_imports(_source(m)) & banned) for m in parsers}
+        self.assertEqual(found, dict.fromkeys(parsers, []))
+        calls = [f"{m}: {_dotted(c.func)}" for m in parsers for c in _calls(_source(m))
+                 if _dotted(c.func) in _FILE_CALLS | _PROCESS_CALLS]
+        self.assertEqual(calls, [])
+
+    def test_formal_backends_spawn_processes_only_through_git_cli(self):
+        backends = sorted(m for m in MODULES if m == "adapters.formal" or m.startswith("adapters.formal."))
+        self.assertIn("adapters.formal", backends)
+        self.assertEqual({m: sorted(_all_imports(_source(m)) & {"subprocess", "multiprocessing", "pty"})
+                          for m in backends}, dict.fromkeys(backends, []))
+        self.assertEqual({m: _spawn_violations(_source(m)) for m in backends}, dict.fromkeys(backends, []))
+
+    def test_report_and_formal_scanners_flag_io_and_spawns(self):
+        src = ("import os.path\nimport pathlib\nfrom os import execv, environ\nos.system('x')\nopen('f')\n"
+               "os.posix_spawn('x')\nf(shell=True)\nfrom .x import y\n")
+        self.assertEqual(_all_imports(src), {"os", "pathlib"})
+        self.assertEqual([_dotted(c.func) for c in _calls(src)], ["os.system", "open", "os.posix_spawn", "f"])
+        self.assertEqual(_spawn_violations(src), ["3: from os import execv", "4: os.system", "6: os.posix_spawn",
+                                                  "7: f(shell=...)"])
 
     def test_env_runners_spawn_processes_only_through_git_cli(self):
         runners = sorted(m for m in MODULES if m.startswith("adapters.runners"))
@@ -519,15 +551,47 @@ PURE_CORE_RATCHET: dict[str, frozenset[str]] = {
 }
 
 
-def _io_imports(source: str) -> set[str]:
-    """Top-level names of stdlib I/O modules imported anywhere in ``source`` (lazy imports included)."""
+def _all_imports(source: str) -> set[str]:
+    """Top-level names of every absolute import in ``source`` (lazy imports included)."""
     found: set[str] = set()
     for node in ast.walk(ast.parse(source)):
         if isinstance(node, ast.Import):
             found.update(a.name.split(".")[0] for a in node.names)
         elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
             found.add(node.module.split(".")[0])
-    return found & IO_IMPORTS
+    return found
+
+
+def _io_imports(source: str) -> set[str]:
+    """Top-level names of stdlib I/O modules imported anywhere in ``source`` (lazy imports included)."""
+    return _all_imports(source) & IO_IMPORTS
+
+
+# Report Parsers turn bytes into a summary: beyond the Pure Core I/O ban they import no filesystem or OS module.
+REPORT_PARSER_EXTRA_IO_IMPORTS = frozenset({"os", "io", "pathlib", "glob", "builtins", "importlib", "pty"})
+# The only non-Foundation modules an adapter package (and its submodules) may import.
+ADAPTER_IMPORT_ALLOWLIST: dict[str, frozenset[str]] = {"adapters.formal": frozenset({"formal_verification"})}
+_OS_SPAWN_NAME = re.compile(r"exec|spawn|posix_spawn|fork|system|popen")
+
+
+def _adapter_import_allowlist(mod: str) -> frozenset[str]:
+    return frozenset().union(*(deps for pkg, deps in ADAPTER_IMPORT_ALLOWLIST.items()
+                               if mod == pkg or mod.startswith(f"{pkg}.")))
+
+
+def _spawn_violations(source: str) -> list[str]:
+    """Process spawns that bypass `git_cli`: ``from os import`` of a spawn function, a process / ``os`` spawn call
+    and any ``shell=`` keyword."""
+    tree = ast.parse(source)
+    found = [f"{n.lineno}: from os import {a.name}" for n in ast.walk(tree)
+             if isinstance(n, ast.ImportFrom) and n.module == "os" for a in n.names if _OS_SPAWN_NAME.match(a.name)]
+    for call in (n for n in ast.walk(tree) if isinstance(n, ast.Call)):
+        name = _dotted(call.func)
+        if name in _PROCESS_CALLS or name.startswith(("os.exec", "os.spawn", "os.posix_spawn", "os.fork")):
+            found.append(f"{call.lineno}: {name}")
+        elif any(k.arg == "shell" for k in call.keywords):
+            found.append(f"{call.lineno}: {name}(shell=...)")
+    return found
 
 
 class TestPureCore(unittest.TestCase):
@@ -768,7 +832,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "mechanical_verify_live_progress"),
     **_domain("desktop-ui", "desktop_plugin"),
     **_domain("eval", "eval_skills"),
-    **_domain("formal-verification", "formal_verification"),
+    **_domain("formal-verification", "formal_verification", "formal_backend_contracts"),
     **_domain("foundation", "architecture_invariants", "foundation_layer", "glossary_canonical_writers",
               "glossary_read_compat", "mutation_hardening", "mutation_hardening_core",
               "mutation_hardening_profiles"),
@@ -776,7 +840,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
               "harness_non_hook_failure_display", "large_repo_scan_truncation", "mechanical_checks",
               "mechanical_verify_git_edges", "mechanical_verify_setup_command", "mutation_and_sensitivity",
               "polyglot_adaptability", "stack_pack_contracts", "verify_harness", "harness_v3_and_migrate",
-              "runner_contracts"),
+              "runner_contracts", "report_parser_contracts"),
     **_domain("issue-intake", "issue_intake"),
     **_domain("observability", "historical_merge_pr_compat", "merged_pr_unit_settlement", "metrics_history",
               "pre_pr_sequential_unit_folding", "recall_and_principles", "tenant_first_cards_pagination", "trail", "trail_package",

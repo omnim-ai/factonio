@@ -1,0 +1,9 @@
+"""Built-in Formal Backends: `ports.FormalBackend` adapters that stage files in a throwaway temp dir and spawn argv
+lists only through `git_cli.run_process_captured`, importing only Foundation plus `formal_verification`, registered
+into `registries.FORMAL_BACKEND_REGISTRY`."""
+
+from __future__ import annotations
+
+
+def register_builtin_formal_backends() -> None:
+    """Register the built-in Formal Backends once (none are built in yet); repeating it is a no-op."""
