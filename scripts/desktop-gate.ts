@@ -196,6 +196,33 @@ export function parseNameStatusZ(raw: string): { added: string[]; modified: stri
   return { added: newFiles, modified: pureTargets(modified).filter(p => !newFiles.includes(p)) };
 }
 
+const LEGACY_PURE_PREFIX = "desktop-src/pure/";
+const PURE_PREFIX = "src/desktop/pure/";
+
+/**
+ * Production pure files that `git diff --name-status -z -M100% --diff-filter=R` reports as exact (`R100`)
+ * relocations from `desktop-src/pure/<f>.ts` to `src/desktop/pure/<f>.ts` (same basename); every other
+ * rename is ignored. Truncated output or a non-rename status throws.
+ */
+export function exactRelocations(raw: string): string[] {
+  const tokens = raw.split("\0");
+  const moved: string[] = [];
+  let i = 0;
+  while (i < tokens.length) {
+    const status = tokens[i] ?? "";
+    if (status === "") {
+      i += 1;
+      continue;
+    }
+    if (!/^R\d+$/.test(status)) throw new Error(`unexpected git diff --diff-filter=R entry: ${JSON.stringify(status)}`);
+    const source = token(tokens, i + 1);
+    const dest = token(tokens, i + 2);
+    if (status === "R100" && dest.startsWith(PURE_PREFIX) && source === LEGACY_PURE_PREFIX + dest.slice(PURE_PREFIX.length)) moved.push(dest);
+    i += 3;
+  }
+  return pureTargets(moved);
+}
+
 const HUNK_RE = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@(?:\s|$)/gm;
 
 function hunkRange(startText: string, countText: string | undefined): LineRange {
@@ -275,17 +302,33 @@ function changedLineTargets(file: string, mergeBase: string, root: string): stri
   return formatMutateTargets(file, parseHunkRanges(diff));
 }
 
+/** True when `file` has no index or working-tree change against HEAD (`git diff --quiet` exit 0). */
+function unchangedSinceHead(file: string, root: string): boolean {
+  const args = ["--no-optional-locks", "--literal-pathspecs", "diff", "--quiet", "--no-ext-diff", "--no-textconv", "HEAD", "--", file];
+  const proc = Bun.spawnSync(["git", ...args], { cwd: root, env: gitEnv(), stdin: "ignore", stdout: "ignore", stderr: "pipe" });
+  if (proc.exitCode === 0 || proc.exitCode === 1) return proc.exitCode === 0;
+  throw new Error(`git ${args.join(" ")} failed: ${proc.stderr.toString().trim()}`);
+}
+
+/** Committed exact `desktop-src/pure/` -> `src/desktop/pure/` relocations with no later index, working-tree or untracked change. */
+function untouchedRelocations(mergeBase: string, untracked: readonly string[], root: string): Set<string> {
+  const raw = git(["diff", "--name-status", "-z", "--no-relative", "-M100%", "--diff-filter=R", mergeBase, "HEAD", "--", "desktop-src/pure", "src/desktop/pure"], root);
+  return new Set(exactRelocations(raw).filter(f => !untracked.includes(f) && unchangedSinceHead(f, root)));
+}
+
 /**
  * Stryker `--mutate` specs for the pure-core changes since merge-base(base, HEAD), working tree included:
- * changed line ranges of modified files, whole files for added, renamed and untracked ones.
+ * changed line ranges of modified files, whole files for added, renamed and untracked ones. Byte-identical
+ * committed relocations from `desktop-src/pure/` (see `exactRelocations`) carry no change and are skipped.
  */
 export function changedPureTargets(base: string, root: string = ROOT): string[] {
   const mergeBase = git(["merge-base", validateBaseRef(base), "HEAD"], root).trim();
   const status = parseNameStatusZ(git(["diff", "--name-status", "-z", "--no-relative", "--no-renames", "--diff-filter=ACMR", mergeBase, "--", "src/desktop/pure"], root));
   const untracked = git(["ls-files", "-z", "--others", "--exclude-standard", "--", "src/desktop/pure"], root).split("\0");
-  const onDisk = (p: string): boolean => existsSync(join(root, p));
-  const full = new Set(pureTargets([...status.added, ...untracked]).filter(onDisk));
-  const files = pureTargets([...full, ...status.modified]).filter(onDisk);
+  const relocated = untouchedRelocations(mergeBase, untracked, root);
+  const mutatable = (p: string): boolean => existsSync(join(root, p)) && !relocated.has(p);
+  const full = new Set(pureTargets([...status.added, ...untracked]).filter(mutatable));
+  const files = pureTargets([...full, ...status.modified]).filter(mutatable);
   return files.flatMap(file => (full.has(file) ? formatMutateTargets(file, "full") : changedLineTargets(file, mergeBase, root)));
 }
 

@@ -9,6 +9,7 @@ import {
   MIN_KILL_RATE,
   type MutationSummary,
   changedPureTargets,
+  exactRelocations,
   formatMutateTargets,
   main,
   mergeLineRanges,
@@ -63,6 +64,39 @@ describe("validateBaseRef", () => {
   test("rejects empty, option-like and untrimmed refs", () => {
     for (const ref of ["", " ", "\t", " HEAD", "HEAD ", "HEAD\n", "-x", "--all", "--output=/tmp/x"]) {
       expect(() => validateBaseRef(ref)).toThrow();
+    }
+  });
+});
+
+describe("exactRelocations", () => {
+  const LEGACY = "desktop-src/pure/cards.ts";
+  test("keeps exact same-basename relocations from desktop-src/pure/ into src/desktop/pure/, sorted and unique", () => {
+    const raw = ["R100", "desktop-src/pure/b.ts", "src/desktop/pure/b.ts", "R100", LEGACY, CARDS, "R100", LEGACY, CARDS, ""].join("\0");
+    expect(exactRelocations(raw)).toEqual(["src/desktop/pure/b.ts", CARDS]);
+  });
+  test("ignores partial, renamed, cross-layer, nested, test and out-of-tree relocations", () => {
+    for (const [status, from, to] of [
+      ["R099", LEGACY, CARDS],
+      ["R100", LEGACY, "src/desktop/pure/other.ts"],
+      ["R100", "src/desktop/pure/old.ts", CARDS],
+      ["R100", "desktop-src/api/cards.ts", CARDS],
+      ["R100", "xdesktop-src/pure/cards.ts", CARDS],
+      ["R100", "desktop-src/pure/sub/a.ts", "src/desktop/pure/sub/a.ts"],
+      ["R100", "desktop-src/pure/a.test.ts", "src/desktop/pure/a.test.ts"],
+      ["R100", "desktop-src/pure/a.tsx", "src/desktop/pure/a.tsx"],
+      ["R100", "desktop-src/api/a.ts", "src/desktop/api/a.ts"],
+      ["R100", "desktop-src/pure/a.ts", "x/src/desktop/pure/a.ts"],
+    ] as const) {
+      expect(exactRelocations([status, from, to, ""].join("\0"))).toEqual([]);
+    }
+  });
+  test("empty output has no relocations", () => {
+    expect(exactRelocations("")).toEqual([]);
+    expect(exactRelocations("\0")).toEqual([]);
+  });
+  test("non-rename statuses and truncated entries fail closed", () => {
+    for (const raw of ["M\0src/desktop/pure/a.ts\0", "A\0src/desktop/pure/a.ts\0", "C100\0a\0b\0", "R\0a\0b\0x", "R100\0" + LEGACY + "\0", "R100\0" + LEGACY, "R100", "R10a\0a\0b\0"]) {
+      expect(() => exactRelocations(raw)).toThrow();
     }
   });
 });
@@ -517,6 +551,97 @@ describe("changedPureTargets (temporary git repos)", () => {
     withRepo(repo => {
       write(repo, CARDS, edit(20, [3]));
       for (const base of ["", " HEAD", "HEAD ", "-x", "--all", "no-such-ref"]) expect(() => changedPureTargets(base, repo)).toThrow();
+    });
+  });
+});
+
+/** A feature branch that committed `git mv desktop-src src/desktop` on top of a legacy-layout main. */
+function withRelocatedRepo(body: (repo: string) => void): void {
+  const repo = mkdtempSync(join(tmpdir(), "factonio-desktop-gate-test-"));
+  try {
+    sh(repo, "init", "-q", "-b", "main");
+    write(repo, "desktop-src/pure/cards.ts", numbered(20));
+    write(repo, "desktop-src/pure/other.ts", "export const o = 1;\n");
+    write(repo, "desktop-src/pure/cards.test.ts", "test\n");
+    write(repo, "desktop-src/api/client.ts", "export const c = 1;\n");
+    sh(repo, "add", "-A");
+    sh(repo, "commit", "-q", "-m", "init");
+    sh(repo, "checkout", "-q", "-b", "feature");
+    mkdirSync(join(repo, "src"));
+    sh(repo, "mv", "desktop-src", "src/desktop");
+    body(repo);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+}
+
+const commitAll = (repo: string): void => {
+  sh(repo, "add", "-A");
+  sh(repo, "commit", "-q", "-m", "change");
+};
+
+describe("changedPureTargets: desktop-src/ -> src/desktop/ relocation guard (temporary git repos)", () => {
+  const OTHER = "src/desktop/pure/other.ts";
+  test("a committed byte-identical relocation mutates nothing", () => {
+    withRelocatedRepo(repo => {
+      commitAll(repo);
+      expect(changedPureTargets("main", repo)).toEqual([]);
+    });
+  });
+  test("a relocated file changed in a later commit, or with < 100% similarity, is a full-file target", () => {
+    withRelocatedRepo(repo => {
+      commitAll(repo);
+      write(repo, CARDS, edit(20, [3]));
+      commitAll(repo);
+      expect(changedPureTargets("main", repo)).toEqual([CARDS]);
+    });
+    withRelocatedRepo(repo => {
+      write(repo, CARDS, edit(20, [3]));
+      commitAll(repo);
+      expect(changedPureTargets("main", repo)).toEqual([CARDS]);
+    });
+  });
+  test("reordered lines are a change, not an exact relocation", () => {
+    withRelocatedRepo(repo => {
+      const lines = numbered(20).split("\n");
+      write(repo, CARDS, [lines[1], lines[0], ...lines.slice(2)].join("\n"));
+      commitAll(repo);
+      expect(changedPureTargets("main", repo)).toEqual([CARDS]);
+    });
+  });
+  test("a basename change, a move from api/ into pure/ and a new pure file are full-file targets", () => {
+    withRelocatedRepo(repo => {
+      sh(repo, "mv", OTHER, "src/desktop/pure/renamed.ts");
+      sh(repo, "mv", "src/desktop/api/client.ts", "src/desktop/pure/client.ts");
+      write(repo, "src/desktop/pure/fresh.ts", "export const f = 1;\n");
+      commitAll(repo);
+      expect(changedPureTargets("main", repo)).toEqual(["src/desktop/pure/client.ts", "src/desktop/pure/fresh.ts", "src/desktop/pure/renamed.ts"]);
+    });
+  });
+  test("a later rename inside src/desktop/pure/ is a full-file target", () => {
+    withRelocatedRepo(repo => {
+      commitAll(repo);
+      sh(repo, "mv", OTHER, "src/desktop/pure/moved.ts");
+      commitAll(repo);
+      expect(changedPureTargets("main", repo)).toEqual(["src/desktop/pure/moved.ts"]);
+    });
+  });
+  test("working-tree, staged and untracked changes to a relocated file keep it a full-file target", () => {
+    withRelocatedRepo(repo => {
+      commitAll(repo);
+      write(repo, CARDS, edit(20, [3]));
+      expect(changedPureTargets("main", repo)).toEqual([CARDS]);
+      sh(repo, "add", CARDS);
+      expect(changedPureTargets("main", repo)).toEqual([CARDS]);
+      sh(repo, "checkout", "-q", "HEAD", "--", CARDS);
+      expect(changedPureTargets("main", repo)).toEqual([]);
+      sh(repo, "rm", "-q", "--cached", OTHER);
+      expect(changedPureTargets("main", repo)).toEqual([OTHER]);
+    });
+  });
+  test("an uncommitted (index-only) relocation is not trusted", () => {
+    withRelocatedRepo(repo => {
+      expect(changedPureTargets("main", repo)).toEqual([CARDS, OTHER]);
     });
   });
 });
