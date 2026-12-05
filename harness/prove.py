@@ -966,7 +966,7 @@ def verify_formal_trace(
     backend = FORMAL_BACKEND_REGISTRY.get(config.backend)
     trace_rel = validate_repo_file_path(trace_path, "trace_path")
     out: dict[str, Any] = {"ok": False, "repo": target["repo"], "spec": config.options["spec_path"],
-                           "module": config.options["module"], "backend": backend.engine,
+                           "module": config.options.get("module"), "backend": backend.engine,
                            "formal_backend": config.backend, "trace_path": str(root / trace_rel),
                            "trace_count": 0, "record_count": 0, "exit_code": None, "timed_out": False,
                            "unrunnable": False, "stdout": "", "stderr": "", "errors": []}

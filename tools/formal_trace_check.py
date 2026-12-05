@@ -446,9 +446,9 @@ def _trace_text(trace_path: str) -> str:
 def _receipt(config: Any, engine: str, trace_path: Optional[str]) -> dict[str, Any]:
     options = config.options
     return {
-        "ok": False, "spec": options["spec_path"], "module": options["module"], "backend": engine,
+        "ok": False, "spec": options["spec_path"], "module": options.get("module"), "backend": engine,
         "formal_backend": config.backend,
-        "model_check": {"ran": False, "ok": None, "exit_code": None, "invariants": list(options["invariants"])},
+        "model_check": {"ran": False, "ok": None, "exit_code": None, "invariants": list(options.get("invariants", ()))},
         "trace_validation": {"ran": False, "ok": None, "trace_path": trace_path, "trace_count": 0,
                              "record_count": 0, "exit_code": None},
         "steps": [], "errors": [],
@@ -483,8 +483,11 @@ def _verify(config: Any, args: argparse.Namespace, trace_path: Optional[str]) ->
         except (OSError, UnicodeDecodeError, ValueError) as exc:
             unreadable = f"invalid trace {trace_path}: {exc}"
     # An unreadable trace still runs the syntax / model steps first (legacy order); it fails only once they pass.
-    request = ports.FormalVerifyRequest(config, sources, text, not args.skip_model_check, True, args.timeout,
-                                        {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+    try:
+        request = ports.FormalVerifyRequest(config, sources, text, not args.skip_model_check, True, args.timeout,
+                                            {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+    except ValueError as exc:  # e.g. a NUL byte in the spec or a sibling source
+        raise UsageError(str(exc)) from exc
     try:
         result = backend.verify(request)
     except ports.FormalBackendError as exc:

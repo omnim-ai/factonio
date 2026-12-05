@@ -134,7 +134,7 @@ def run_process_captured(
     """Run a target-repository ``command`` (a string through the shell, an argv list without one) in its own
     process group; ``env=None`` means `minimal_subprocess_env()`, never the full parent environment.
 
-    Returns the Harness command-result dict: ``exit_code`` (127 when it cannot spawn, ``None`` on timeout), ``ok``,
+    Returns the Harness command-result dict: ``exit_code`` (126 when spawning is denied, 127 when it otherwise cannot spawn, ``None`` on timeout), ``ok``,
     ``timed_out``, ``duration_s``, decoded ``stdout`` / ``stderr`` tails of ``max_output_chars`` and SHA-256
     digests of the raw output bytes (CRLF vs LF and invalid UTF-8 change the digest). ``popen_mod`` (default
     ``subprocess``, looked up per call) supplies ``Popen`` / ``PIPE`` / ``DEVNULL`` / ``TimeoutExpired``."""
@@ -152,8 +152,8 @@ def run_process_captured(
             command, cwd=str(cwd), shell=isinstance(command, str), stdin=mod.DEVNULL, stdout=mod.PIPE,
             stderr=mod.PIPE, env=minimal_subprocess_env() if env is None else dict(env), **isolation,
         )
-    except OSError as exc:
-        code, err = 127, str(exc).encode("utf-8", "replace")
+    except OSError as exc:  # POSIX shell exit codes: 126 found but not executable, 127 not found
+        code, err = 126 if isinstance(exc, PermissionError) else 127, str(exc).encode("utf-8", "replace")
     else:
         try:
             out, err, timed_out = _communicate(proc, timeout, mod)

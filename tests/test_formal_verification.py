@@ -801,6 +801,41 @@ class TestFormalTraceCheckUsage(unittest.TestCase):
         self.assertEqual(code, 2, res)
         self.assertEqual(res["steps"][0]["exit_code"], 127)
 
+    def test_a_non_executable_npx_keeps_the_legacy_exit_126_receipt(self):
+        with tempfile.TemporaryDirectory(prefix="factonio-npx-denied-") as tmp:
+            root, bindir = Path(tmp), Path(tmp) / "bin"
+            bindir.mkdir()
+            (bindir / "npx").write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+            (bindir / "npx").chmod(0o644)
+            env = {**CLEAN_ENV, "FACTONIO_FORMAL_TRACE_CONFIG": "", "PATH": str(bindir)}
+            code, res, leftovers = _tool_proc(root, "--config", PANEL_CONFIG_REL, env=env, cwd=_formal_fixture(root))
+        self.assertEqual(code, 2, res)
+        self.assertEqual([(s["name"], s["exit_code"], s["ok"]) for s in res["steps"]], [("parse", 126, False)])
+        self.assertEqual(len(res["errors"]), 1, res)
+        self.assertTrue(res["errors"][0].startswith("quint parse failed (exit 126): "), res["errors"])
+        self.assertIn("Permission denied", res["errors"][0])
+        self.assertEqual((res["model_check"]["ran"], res["trace_validation"]["ran"]), (False, False))
+        self.assertEqual(leftovers, [])
+
+    def test_a_nul_byte_in_a_spec_source_is_a_clean_usage_error(self):
+        with tempfile.TemporaryDirectory(prefix="factonio-formal-nul-") as tmp:
+            shutil.copytree(FORMAL, Path(tmp) / ".factonio" / "formal")
+            (Path(tmp) / ".factonio" / "formal" / "nul.qnt").write_text("module nul {\0}\n", encoding="utf-8")
+            cwd = os.getcwd()
+            try:
+                os.chdir(tmp)
+                with mock.patch.object(tool._load("adapters.formal.quint"), "run_process_captured") as run, \
+                        contextlib.redirect_stdout(io.StringIO()) as out, \
+                        contextlib.redirect_stderr(io.StringIO()) as err:
+                    code = tool.main(["--config", PANEL_CONFIG_REL, "--json"])
+            finally:
+                os.chdir(cwd)
+        run.assert_not_called()
+        self.assertEqual((code, err.getvalue()), (2, ""))
+        res = json.loads(out.getvalue())
+        self.assertEqual(res["ok"], False)
+        self.assertEqual(res["errors"], ["formal sources must be a mapping of valid names to NUL-free strings"])
+
     def test_bad_trace_files_fail_after_the_syntax_steps_and_an_unrunnable_quint_wins(self):
         ok = {"exit_code": 0, "timed_out": False, "stdout": "", "stderr": ""}
         with tempfile.TemporaryDirectory(prefix="factonio-bad-trace-") as tmp:
@@ -1004,7 +1039,56 @@ def _formal_repo(home: Path) -> Path:
     return repo
 
 
+def _moduleless_backend(ports: types.ModuleType) -> Any:
+    """A registered `FormalBackend` whose config is only ``{"spec_path": "<x>.fk"}`` (no Quint ``module``)."""
+
+    class Moduleless:
+        id, engine, spec_suffix = "moduleless", "fake-engine", ".fk"
+
+        def validate_config(self, raw: Any) -> Any:
+            return ports.FormalBackendConfig(self.id, {"spec_path": raw["spec_path"]})
+
+        def verify(self, request: Any) -> Any:
+            step = ports.FormalStep("check", 0, True, False, False, "", "")
+            return ports.FormalVerifyResult(True, self.id, self.engine, (step,), None, True, 1, 1, (), False)
+
+    return Moduleless()
+
+
 class TestVerifyFormalTrace(unittest.TestCase):
+    def test_a_registered_backend_without_a_module_option_runs_on_every_surface(self):
+        from factonio import ports, registries
+        from factonio.harness import verify_formal_trace
+
+        config = {"backend": "moduleless", "spec_path": ".factonio/formal/m.fk"}
+        with isolated_hermes_home() as home:
+            repo = _formal_repo(home)
+            _write(repo, ".factonio/formal/m.fk", "ok\n")
+            _write(repo, ".factonio/formal/moduleless.json", json.dumps(config))
+            with mock.patch.dict(registries.FORMAL_BACKEND_REGISTRY._items, moduleless=_moduleless_backend(ports)):
+                res = verify_formal_trace(str(repo), config_path=".factonio/formal/moduleless.json",
+                                          trace_path="traces/real.jsonl")
+        self.assertEqual((res["ok"], res["module"], res["formal_backend"], res["backend"], res["errors"]),
+                         (True, None, "moduleless", "fake-engine", []), res)
+        tool._load("adapters").register_builtin_adapters()
+        cli_registry = tool._load("registries").FORMAL_BACKEND_REGISTRY
+        with tempfile.TemporaryDirectory(prefix="factonio-moduleless-") as tmp:
+            formal = Path(tmp) / ".factonio" / "formal"
+            formal.mkdir(parents=True)
+            (formal / "m.fk").write_text("ok\n", encoding="utf-8")
+            (formal / "moduleless.json").write_text(json.dumps(config), encoding="utf-8")
+            cwd = os.getcwd()
+            try:
+                os.chdir(tmp)
+                with mock.patch.dict(cli_registry._items, moduleless=_moduleless_backend(tool._load("ports"))), \
+                        contextlib.redirect_stdout(io.StringIO()) as out:
+                    code = tool.main(["--config", ".factonio/formal/moduleless.json", "--self-trace-panel", "--json"])
+            finally:
+                os.chdir(cwd)
+        receipt = json.loads(out.getvalue())
+        self.assertEqual((code, receipt["ok"], receipt["module"], receipt["model_check"]["invariants"],
+                          receipt["formal_backend"]), (0, True, None, [], "moduleless"), receipt)
+
     def test_invalid_inputs_fail_closed_without_running_quint(self):
         from factonio.harness import verify_formal_trace
 
