@@ -43,13 +43,14 @@ from ..git_cli import (
 from ..harness_profiles import detect_stack_profiles, merge_stack_pack_metadata
 from ..ports import EnvRunnerConfig, EnvRunnerError, EnvSession
 from ..registries import ENV_RUNNER_REGISTRY, validate_runtime_config
-from ..vocabulary import HOOK_KINDS
 from .approval import HarnessApprovalError, enforce_harness_approval
 from .markdown import effective_hooks_and_phases, split_sections
+from .reports import check_preexisting_report, gate_report, report_config
 from .schema import (
     DEFAULT_HOOK_TIMEOUT,
     HARNESS_DIR_NAME,
     HARNESS_JSON_NAME,
+    HOOK_KINDS,
     INVARIANT_SKIP_DIRS,
     MAX_DEPTH,
     MAX_FILE_BYTES,
@@ -62,6 +63,7 @@ from .schema import (
     VERIFY_MD_NAME,
     cache_env_subpaths,
     glob_matches,
+    hook_report_version_errors,
     is_str_list,
     normalize_setup_steps,
     pruned_path_filter,
@@ -1025,6 +1027,9 @@ def selected_hooks(root: Path, hooks: Optional[list[dict[str, Any]]],
         if info["schema_error"]:
             raise ValueError(info["schema_error"])
         hooks = info["hooks"]
+        version_errors = hook_report_version_errors(info["manifest"], hooks)
+        if version_errors:
+            raise ValueError(version_errors[0])
     hook_list = validate_hooks(hooks)
     return hook_list if kinds is None else [h for h in hook_list if h["kind"] in kinds]
 
@@ -1066,18 +1071,41 @@ def resolve_parallel_hooks(parallel_hooks: bool = False, env_value: Optional[str
     return bool(parallel_hooks) or (env_value or "").strip().lower() in ("1", "true", "yes")
 
 
+def _report_failure_reason(report: Mapping[str, Any]) -> str:
+    """A report failure named for humans: its ``error_code`` and first error, or its first threshold violations."""
+    if report.get("error_code") is not None:
+        errors = report.get("errors") or []
+        return f"report {report['error_code']} ({errors[0] if errors else report.get('path')})"
+    violations = list(report.get("violations") or [])
+    more = f" (+{len(violations) - 3} more)" if len(violations) > 3 else ""
+    return "report thresholds not met: " + "; ".join(violations[:3]) + more
+
+
+def _hook_failure_reason(entry: Mapping[str, Any]) -> str:
+    report = entry.get("report")
+    command_ok = entry.get("exit_code") == 0 and entry.get("timed_out") is not True
+    why = "timed out" if entry["timed_out"] else f"exit {entry['exit_code']}"
+    if not isinstance(report, Mapping) or report.get("ok") is True:
+        return why
+    reason = _report_failure_reason(report)
+    return reason if command_ok or report.get("error_code") == "stale" else f"{why}; {reason}"
+
+
 def summarize_hook_results(entries: list[dict[str, Any]]) -> dict[str, Any]:
-    """The `run_harness_hooks` report of per-hook ``entries``, every list in ``entries`` order."""
+    """The `run_harness_hooks` report of per-hook ``entries``, every list in ``entries`` order. A failed hook report
+    is named in ``warnings`` (required hooks too, which also land in ``failed_required``)."""
     warnings: list[str] = []
     failed_required: list[str] = []
     for entry in entries:
         if entry["ok"]:
             continue
-        why = "timed out" if entry["timed_out"] else f"exit {entry['exit_code']}"
+        why = _hook_failure_reason(entry)
         if entry["optional"]:
             warnings.append(f"Optional hook {entry['name']!r} ({entry['kind']}) failed: {why}")
         else:
             failed_required.append(entry["name"])
+            if "report" in entry:
+                warnings.append(f"Required hook {entry['name']!r} ({entry['kind']}) failed: {why}")
     return {
         "ok": not failed_required,
         "ran": len(entries),
@@ -1264,20 +1292,38 @@ def _failed_setup_step(root: Path, steps: Sequence[Mapping[str, Any]], budget: t
     return None
 
 
+def _hook_command(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref: Optional[str],
+                  caches: tuple[str, Optional[Mapping[str, str]]], session: Optional[EnvSession]) -> dict[str, Any]:
+    """The command result of ``hook`` run in ``session`` with its own caches (``(cache_dir, cache_env)``)."""
+    cache_dir, cache_env = caches
+    cache_dir = container_cache_dir(cache_dir) if is_container_session(session) else cache_dir
+    env = {**hook_cache_env(hook_env(hook, base_ref), cache_dir), **session_cache_env(session, cache_env or {}, cache_dir, root)}
+    return session_command(session, hook["command"], root, hook_timeout, env)
+
+
 def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref: Optional[str],
                   cache_dir: str, progress_cb: Optional[ProgressCallback],
                   cache_env: Optional[Mapping[str, str]] = None, session: Optional[EnvSession] = None
                   ) -> dict[str, Any]:
+    """One hook's result. A hook declaring ``report`` is gated on the host around its command: an entry already at
+    the report path fails it without running the command (`check_preexisting_report`); afterwards it passes only when
+    the command passed and `gate_report` passed, and its result gains the ``report`` object (absent otherwise)."""
     public = _hook_public(hook, hook_timeout)
     emit_progress(progress_cb, {"event": "hook_started", **public})
-    cache_dir = container_cache_dir(cache_dir) if is_container_session(session) else cache_dir
-    env = {**hook_cache_env(hook_env(hook, base_ref), cache_dir), **session_cache_env(session, cache_env or {}, cache_dir, root)}
+    config = report_config(hook)
+    blocked = check_preexisting_report(root, config) if config is not None else None
     started = time.monotonic()
-    res = session_command(session, hook["command"], root, hook_timeout, env)
+    res = _hook_command(hook, root, hook_timeout, base_ref, (cache_dir, cache_env), session) if blocked is None else {
+        "command": hook["command"], "exit_code": None, "ok": False, "timed_out": False, "stdout": "", "stderr": ""}
+    report = blocked if blocked is not None or config is None else gate_report(
+        root, config, timed_out=res["timed_out"] is True)
     duration = round(time.monotonic() - started, 3)
-    emit_progress(progress_cb, {"event": "hook_finished", **public, "ok": res["ok"] is True, "duration_s": duration})
-    return {"name": hook["name"], "kind": hook["kind"], "optional": hook["optional"], **res,
-            "timeout_s": hook_timeout, "duration_s": duration}
+    entry = {"name": hook["name"], "kind": hook["kind"], "optional": hook["optional"], **res,
+             "timeout_s": hook_timeout, "duration_s": duration}
+    if report is not None:  # never let a passing report override a failing command
+        entry.update(ok=res["ok"] is True and report["ok"] is True, report=report)
+    emit_progress(progress_cb, {"event": "hook_finished", **public, "ok": entry["ok"] is True, "duration_s": duration})
+    return entry
 
 
 def run_harness_hooks(
@@ -1451,11 +1497,12 @@ def verify_md_hook_errors(info: dict[str, Any]) -> list[str]:
     manifest = info.get("manifest")
     if not info.get("present") or not info.get("hooks") or (manifest is not None and manifest.get("hooks") is not None):
         return []
+    errors = [f"{VERIFY_MD_NAME} {e}" for e in hook_report_version_errors(manifest, info["hooks"])]
     try:
         validate_hooks(info["hooks"])
     except ValueError as exc:
-        return [f"{VERIFY_MD_NAME} hooks invalid: {exc}"]
-    return []
+        return [*errors, f"{VERIFY_MD_NAME} hooks invalid: {exc}"]
+    return errors
 
 
 def audit_base(root: Path, base_ref: Optional[str], manifest: Optional[dict[str, Any]]) -> tuple[Optional[str], str]:

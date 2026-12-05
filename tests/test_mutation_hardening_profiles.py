@@ -673,6 +673,61 @@ class TestHarnessSchemaPrunedPathHardening(unittest.TestCase):
         self.assertTrue(hs.pruned_path_filter((), ["a/b"])("a/b/c"))
 
 
+class TestHarnessSchemaReportHardening(unittest.TestCase):
+    REPORT = {"parser": "sarif", "path": "a.sarif"}
+    CANONICAL = {"parser": "sarif", "path": "a.sarif", "thresholds": {
+        "max_error_count": 0.0, "max_note_count": None, "max_total_count": None, "max_warning_count": None}}
+
+    def _hook(self, name: str = "h", **extra: Any) -> dict[str, Any]:
+        return {"name": name, "kind": "static_check", "command": "x", **extra}
+
+    def test_report_is_kept_canonical_only_when_declared(self) -> None:
+        self.assertEqual(hs.validate_hooks([self._hook()]), [self._hook(optional=False)])
+        self.assertEqual(hs.validate_hooks([self._hook(report=self.REPORT)])[0]["report"], self.CANONICAL)
+
+    def test_validate_hook_report_messages(self) -> None:
+        self.assertEqual(hs.validate_hook_report(self.REPORT, "static_check", "L"), self.CANONICAL)
+        for value in (None, [], "x", 1):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError) as ctx:
+                    hs.validate_hook_report(value, "static_check", "L")
+                self.assertEqual(str(ctx.exception), "L.report must be an object with parser, path and optional thresholds")
+        with self.assertRaises(ValueError) as ctx:
+            hs.validate_hook_report(self.REPORT, "mutation", "L")
+        self.assertTrue(str(ctx.exception).startswith("L.report is invalid: report parser 'sarif' supports only "))
+
+    def test_report_paths_are_unique_case_insensitively(self) -> None:
+        owners: dict[str, str] = {}
+        hs._claim_report_path({"name": "a"}, owners)
+        self.assertEqual(owners, {})
+        hs._claim_report_path({"name": "a", "report": {"path": "Dir/A.sarif"}}, owners)
+        self.assertEqual(owners, {"dir/a.sarif": "a"})
+        hs._claim_report_path({"name": "b", "report": {"path": "b.sarif"}}, owners)
+        with self.assertRaises(ValueError) as ctx:
+            hs._claim_report_path({"name": "c", "report": {"path": "dir/a.SARIF"}}, owners)
+        self.assertEqual(str(ctx.exception), "hooks 'a' and 'c' share report.path 'dir/a.SARIF'")
+        hooks = [self._hook("a", report=self.REPORT), self._hook("b"), self._hook("c", report={**self.REPORT,
+                                                                                               "path": "c.sarif"})]
+        self.assertEqual([h["name"] for h in hs.validate_hooks(hooks)], ["a", "b", "c"])
+        with self.assertRaises(ValueError):
+            hs.validate_hooks([*hooks, self._hook("d", report=self.REPORT)])
+
+    def test_hook_report_version_errors(self) -> None:
+        hooks = [self._hook(), self._hook("r", report={}), "junk", {"report": None}]
+        want = [f"L[1].report requires a schema_version 3 harness.json ({hs.MIGRATE_HINT})",
+                f"L[3].report requires a schema_version 3 harness.json ({hs.MIGRATE_HINT})"]
+        for manifest in (None, [3], {}, {"schema_version": 2}, {"schema_version": 3.0}, {"schema_version": 4}):
+            with self.subTest(manifest=manifest):
+                self.assertEqual(hs.hook_report_version_errors(manifest, hooks, "L"), want)
+        self.assertEqual(hs.hook_report_version_errors({"schema_version": 3}, hooks, "L"), [])
+        self.assertEqual(hs.hook_report_version_errors(None, {"hooks": hooks}), [])
+        self.assertTrue(hs.hook_report_version_errors(None, hooks)[0].startswith("hooks[1].report"))
+        v2 = {"schema_version": 2, "runtime": {"runner": "host"}, "hooks": hooks}
+        self.assertEqual(hs.version_key_errors(v2), [f"harness.json `runtime` requires schema_version 3 "
+                                                     f"({hs.MIGRATE_HINT})", *(f"harness.json hooks{w[1:]}"
+                                                                              for w in want)])
+
+
 if __name__ == "__main__":
     unittest.main()
 

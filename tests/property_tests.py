@@ -1953,5 +1953,54 @@ class TestTlcFormalBackendProperties(unittest.TestCase):
             tlc.validate_tlc_config(config(reserved))
 
 
+harness_reports = _load("harness.reports")
+MUTATION_KEYS = ("min_mutation_score", "max_pending_count", "max_survived_count", "max_no_coverage_count")
+BOUND = st.one_of(st.none(), st.integers(min_value=0, max_value=100), st.floats(min_value=0, max_value=100))
+
+
+def _passes(key: str, limit: Any, value: Any) -> bool:
+    if limit is None:
+        return True
+    if value is None:
+        return False
+    return value >= limit if key.startswith("min_") else value <= limit
+
+
+class TestReportGateProperties(unittest.TestCase):
+    def _config(self, thresholds: dict[str, Any]) -> Any:
+        return registries.validate_report_config({"parser": "mutation_v2", "path": "m.json", "thresholds": thresholds},
+                                                 hook_kind="mutation")
+
+    @BOUNDED
+    @given(thresholds=st.dictionaries(st.sampled_from(MUTATION_KEYS), BOUND),
+           metrics=st.fixed_dictionaries({k.split("_", 1)[1]: BOUND for k in MUTATION_KEYS}))
+    def test_a_report_passes_iff_every_bounded_threshold_holds(self, thresholds: dict[str, Any],
+                                                                 metrics: dict[str, Any]) -> None:
+        config = self._config(thresholds)
+        res = harness_reports.evaluate_report(config, ports.ReportSummary("mutation_v2", metrics, (), 0))
+        failing = [k for k, limit in config.thresholds.items() if not _passes(k, limit, metrics[k.split("_", 1)[1]])]
+        self.assertEqual(res["ok"], not failing)
+        self.assertEqual(len(res["violations"]), len(failing))
+        self.assertEqual(res["thresholds"], dict(sorted(config.thresholds.items())))
+
+    @BOUNDED
+    @given(base=st.dictionaries(st.sampled_from(MUTATION_KEYS), BOUND),
+           live=st.dictionaries(st.sampled_from(MUTATION_KEYS), BOUND))
+    def test_loosening_is_exactly_a_weakened_effective_threshold(self, base: dict[str, Any],
+                                                                 live: dict[str, Any]) -> None:
+        hook = {"name": "m", "kind": "mutation", "command": "x"}
+        report = {"parser": "mutation_v2", "path": "m.json"}
+        found = harness_reports.report_loosening([{**hook, "report": {**report, "thresholds": base}}],
+                                                 [{**hook, "report": {**report, "thresholds": live}}])
+        b, lv = self._config(base).thresholds, self._config(live).thresholds
+        looser = sorted(k for k in MUTATION_KEYS if b[k] is not None and (
+            lv[k] is None or (lv[k] < b[k] if k.startswith("min_") else lv[k] > b[k])))
+        self.assertEqual(sorted(k for k in MUTATION_KEYS if any(f"`{k}`" in f["reason"] for f in found)), looser)
+        self.assertEqual(len(found), len(looser))
+        # An unchanged report is never a finding.
+        self.assertEqual(harness_reports.report_loosening([{**hook, "report": {**report, "thresholds": base}}],
+                                                          [{**hook, "report": {**report, "thresholds": base}}]), [])
+
+
 if __name__ == "__main__":
     unittest.main()

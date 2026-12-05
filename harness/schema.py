@@ -11,7 +11,7 @@ import posixpath
 import re
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, TypeGuard
 
-from ..registries import validate_runtime_config
+from ..registries import validate_report_config, validate_runtime_config
 from ..validators import (
     CACHE_DIR_PLACEHOLDER,
     validate_cache_env,
@@ -349,18 +349,57 @@ def _validate_single_hook(raw: Any, idx: int, seen: set[str]) -> dict[str, Any]:
     if raw.get("description"):
         hook["description"] = str(raw["description"])
     hook.update(validate_hook_metadata(raw, kind, f"hooks[{idx}] ({name})"))
+    if "report" in raw:
+        hook["report"] = validate_hook_report(raw["report"], kind, f"hooks[{idx}] ({name})")
     return hook
 
 
+def validate_hook_report(value: Any, kind: str, label: str) -> dict[str, Any]:
+    """The canonical ``report`` of a ``kind`` hook (`registries.validate_report_config`, defaults filled); an explicit
+    ``null``, a non-object or any invalid config raises ``ValueError``."""
+    if not isinstance(value, dict):
+        raise ValueError(f"{label}.report must be an object with parser, path and optional thresholds")
+    try:
+        return validate_report_config(value, hook_kind=kind).to_dict()
+    except ValueError as exc:
+        raise ValueError(f"{label}.report is invalid: {exc}") from None
+
+
+def _claim_report_path(hook: dict[str, Any], owners: dict[str, str]) -> None:
+    """Record ``hook``'s report path in ``owners`` (casefolded: one file on a case-insensitive filesystem), raising
+    ``ValueError`` when another hook already declared it."""
+    report = hook.get("report")
+    if report is None:
+        return
+    key = report["path"].casefold()
+    if key in owners:
+        raise ValueError(f"hooks {owners[key]!r} and {hook['name']!r} share report.path {report['path']!r}")
+    owners[key] = hook["name"]
+
+
 def validate_hooks(hooks: Any) -> list[dict[str, Any]]:
-    """Validate and normalize hook declarations; raises ``ValueError`` on any invalid entry."""
+    """Validate and normalize hook declarations; raises ``ValueError`` on any invalid entry or a report path that
+    two hooks share."""
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
+    report_paths: dict[str, str] = {}
     for idx, raw in enumerate(_parse_hooks_input(hooks)):
         hook = _validate_single_hook(raw, idx, seen)
         seen.add(hook["name"])
+        _claim_report_path(hook, report_paths)
         out.append(hook)
     return out
+
+
+def hook_report_version_errors(manifest: Any, hooks: Any, label: str = "hooks") -> list[str]:
+    """One error per hook of ``hooks`` declaring ``report`` unless ``manifest`` is a schema-v3 harness.json (``report``
+    is a schema-v3 hook key: a v2, unsupported or absent manifest never runs a report gate)."""
+    version = manifest.get("schema_version") if isinstance(manifest, Mapping) else None
+    if type(version) is int and version == 3:
+        return []
+    items = hooks if isinstance(hooks, list) else []
+    return [f"{label}[{idx}].report requires a schema_version 3 harness.json ({MIGRATE_HINT})"
+            for idx, hook in enumerate(items) if isinstance(hook, dict) and "report" in hook]
 
 
 # Per-kind hook metadata: `formal_spec` hooks require all four FORMAL_SPEC_META_KEYS; `visual_diff` hooks may
@@ -750,7 +789,8 @@ def version_key_errors(manifest: Mapping[str, Any]) -> list[str]:
     if version == 3:
         return _v3_key_errors(manifest)
     return [f"harness.json `{key}` requires schema_version 3 ({MIGRATE_HINT})"
-            for key in sorted(V3_ONLY_MANIFEST_KEYS.intersection(manifest))]
+            for key in sorted(V3_ONLY_MANIFEST_KEYS.intersection(manifest))] + [
+        f"harness.json {err}" for err in hook_report_version_errors(manifest, manifest.get("hooks"))]
 
 
 def normalize_setup_steps(manifest: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -1085,7 +1125,7 @@ GATE_LIST_KEYS: tuple[str, ...] = (
     "removed_required_hooks", "downgraded_hooks", "removed_doctor_commands", "loosened_visual_hooks",
     "loosened_formal_hooks", "loosened_code_health_hooks", "loosened_mutation_hooks", "removed_sensitivity_probes",
     "loosened_hook_commands", "changed_setup_command", "loosened_sensitivity_probes", "loosened_watched_files",
-    "changed_runtime",
+    "changed_runtime", "loosened_report_hooks",
 )
 
 

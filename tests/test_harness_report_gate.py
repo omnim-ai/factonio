@@ -1,0 +1,427 @@
+"""The opt-in hook report gate (`harness/reports.py`): host-only post-hook gating in `run_harness_hooks` (every
+``error_code``, symlink confinement, stale / idempotent cleanup), the pure `evaluate_report` thresholds, the
+`verify.md` ``report`` span and `report_loosening` wired into `harness check` / `harness audit --base`. Schema-v3
+validation lives in `tests/test_harness_v3_and_migrate.py`, approval in `tests/test_harness_approval.py`.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import sys
+import unittest
+from pathlib import Path
+from typing import Any
+
+from tests._env import PLUGIN_ROOT, isolated_hermes_home
+from tests._harness_fixtures import _commit_all, _make_repo, _write, start_approval_stub
+
+if str(PLUGIN_ROOT.parent) not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+
+from factonio.harness import markdown as hm
+
+setUpModule = start_approval_stub
+
+
+def _rewrite_manifest(checkout: Path, /, **changes: Any) -> dict[str, Any]:
+    path = checkout / ".factonio" / "harness.json"
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    manifest.update(changes)
+    path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    return manifest
+
+
+def _sarif(*levels: str, message: str = "boom") -> str:
+    results = [{"level": level, "ruleId": "R", "message": {"text": f"{message} {i}"}} for i, level in enumerate(levels)]
+    return json.dumps({"version": "2.1.0", "runs": [{"results": results}]})
+
+
+def _write_hook(rel: str, text: str, *, exit_code: int = 0, sleep: float = 0) -> list[str]:
+    """An argv hook that writes ``text`` to ``rel`` (parents created), optionally sleeps, then exits ``exit_code``."""
+    code = (f"import os, sys, time; p = {rel!r}; os.makedirs(os.path.dirname(p) or '.', exist_ok=True); "
+            f"open(p, 'w').write({text!r}); time.sleep({sleep}); sys.exit({exit_code})")
+    return [sys.executable, "-c", code]
+
+
+class TestReportHookGate(unittest.TestCase):
+    """Host-only post-hook report gating in `run_harness_hooks` (`harness/reports.py`)."""
+
+    REPORT = {"parser": "sarif", "path": "out/lint.sarif"}
+
+    def _hook(self, command: Any, **report: Any) -> dict[str, Any]:
+        return {"name": "lint", "kind": "static_check", "command": command, "report": {**self.REPORT, **report}}
+
+    def _run(self, repo: Path, *hooks: dict[str, Any], timeout: int = 60) -> dict[str, Any]:
+        from factonio.harness import run_harness_hooks
+
+        return run_harness_hooks(repo, hooks=list(hooks), timeout=timeout)
+
+    def test_passing_report_passes_and_is_removed_so_reruns_are_idempotent(self):
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            hook = self._hook(_write_hook("out/lint.sarif", _sarif("warning", "note")))
+            for _ in range(2):
+                res = self._run(repo, hook)
+                self.assertTrue(res["ok"], res)
+                report = res["results"][0]["report"]
+                self.assertEqual(sorted(report), ["error_code", "errors", "finding_count", "findings", "metrics", "ok",
+                                                  "parser", "path", "thresholds", "violations"])
+                self.assertEqual((report["ok"], report["error_code"], report["violations"], report["errors"]),
+                                 (True, None, [], []))
+                self.assertEqual((report["metrics"]["warning_count"], report["finding_count"]), (1, 2))
+                self.assertEqual(report["thresholds"]["max_error_count"], 0.0)
+                self.assertFalse((repo / "out" / "lint.sarif").exists())
+
+    def test_threshold_violation_fails_and_a_passing_report_never_overrides_a_failing_exit(self):
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            bad = self._run(repo, self._hook(_write_hook("out/lint.sarif", _sarif("error", "error"))))
+            entry = bad["results"][0]
+            self.assertEqual((bad["ok"], entry["ok"], entry["exit_code"], entry["report"]["ok"]), (False, False, 0, False))
+            self.assertEqual(entry["report"]["violations"], ["error_count 2 exceeds max_error_count 0"])
+            self.assertEqual(bad["failed_required"], ["lint"])
+            self.assertEqual(bad["warnings"], ["Required hook 'lint' (static_check) failed: report thresholds not met: "
+                                               "error_count 2 exceeds max_error_count 0"])
+            loose = self._run(repo, self._hook(_write_hook("out/lint.sarif", _sarif("error")),
+                                               thresholds={"max_error_count": None}))
+            self.assertTrue(loose["ok"], loose)
+            failing = self._run(repo, self._hook(_write_hook("out/lint.sarif", _sarif(), exit_code=3)))
+            entry = failing["results"][0]
+            self.assertEqual((failing["ok"], entry["ok"], entry["exit_code"], entry["report"]["ok"]),
+                             (False, False, 3, True))
+            self.assertEqual(failing["warnings"], ["Required hook 'lint' (static_check) failed: exit 3"])
+
+    def test_stale_report_skips_the_command_and_keeps_the_file(self):
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            _write(repo, "out/lint.sarif", "stale bytes")
+            marker = home / "ran"
+            hook = self._hook([sys.executable, "-c", f"open({str(marker)!r}, 'w').close()"])
+            res = self._run(repo, {**hook, "optional": True})
+            entry = res["results"][0]
+            self.assertTrue(res["ok"])
+            self.assertEqual((entry["ok"], entry["exit_code"], entry["report"]["error_code"]), (False, None, "stale"))
+            self.assertFalse(marker.exists())
+            self.assertEqual((repo / "out" / "lint.sarif").read_text(encoding="utf-8"), "stale bytes")
+            self.assertIn("report stale", res["warnings"][0])
+            os.unlink(repo / "out" / "lint.sarif")
+            os.symlink(home / "elsewhere.sarif", repo / "out" / "lint.sarif")  # a dangling link is an entry too
+            self.assertEqual(self._run(repo, hook)["results"][0]["report"]["error_code"], "stale")
+            self.assertTrue(os.path.islink(repo / "out" / "lint.sarif"))
+            self.assertFalse(marker.exists())
+
+    def test_missing_invalid_too_large_and_timed_out_reports_fail_closed(self):
+        from factonio.registries import REPORT_PARSER_REGISTRY
+
+        cap = REPORT_PARSER_REGISTRY.get("sarif").max_bytes
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            big = [sys.executable, "-c", f"import os; os.makedirs('out', exist_ok=True); "
+                                         f"f = open('out/lint.sarif', 'wb'); f.truncate({cap + 1})"]
+            cases = (("missing", [sys.executable, "-c", "pass"], 60),
+                     ("invalid", _write_hook("out/lint.sarif", "{not json"), 60),
+                     ("too_large", big, 60),
+                     ("not_run", _write_hook("out/lint.sarif", _sarif(), sleep=30), 1))
+            for code, command, timeout in cases:
+                with self.subTest(code=code):
+                    entry = self._run(repo, self._hook(command), timeout=timeout)["results"][0]
+                    self.assertEqual((entry["ok"], entry["report"]["ok"], entry["report"]["error_code"]),
+                                     (False, False, code))
+                    self.assertEqual(len(entry["report"]["errors"]), 1)
+                    self.assertEqual((entry["report"]["metrics"], entry["report"]["findings"]), ({}, []))
+                    self.assertFalse(os.path.lexists(repo / "out" / "lint.sarif"))
+
+    def test_symlinked_leaf_or_parent_and_non_regular_reports_are_unreadable(self):
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            outside = home / "outside"
+            outside.mkdir()
+            (outside / "lint.sarif").write_text(_sarif(), encoding="utf-8")
+            leaf = [sys.executable, "-c", f"import os; os.makedirs('out'); os.symlink({str(outside / 'lint.sarif')!r}, "
+                                          "'out/lint.sarif')"]
+            parent = [sys.executable, "-c", f"import os; os.symlink({str(outside)!r}, 'out')"]
+            directory = [sys.executable, "-c", "import os; os.makedirs('out/lint.sarif')"]
+            fifo = [sys.executable, "-c", "import os; os.makedirs('out'); os.mkfifo('out/lint.sarif')"]
+            for name, command in (("leaf", leaf), ("parent", parent), ("directory", directory), ("fifo", fifo)):
+                with self.subTest(name=name):
+                    entry = self._run(repo, self._hook(command))["results"][0]
+                    self.assertEqual((entry["ok"], entry["report"]["error_code"]), (False, "unreadable"))
+                    self.assertEqual((outside / "lint.sarif").read_text(encoding="utf-8"), _sarif())
+                    self.assertTrue(os.path.lexists(repo / "out"))  # links, dirs and FIFOs are never removed
+                    pre = self._run(repo, self._hook(_write_hook("out/lint.sarif", _sarif())))["results"][0]
+                    self.assertIn(pre["report"]["error_code"], ("stale", "unreadable"))
+                    self.assertIsNone(pre["exit_code"])
+                    out = repo / "out"
+                    if out.is_symlink():
+                        out.unlink()
+                    else:
+                        shutil.rmtree(out)
+            self.assertEqual(sorted(p.name for p in outside.iterdir()), ["lint.sarif"])
+
+    def test_undefined_metric_fails_a_bound_and_null_unbounds_it(self):
+        empty = json.dumps({"schemaVersion": "2", "files": {}})
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            hook = {"name": "mut", "kind": "mutation", "command": _write_hook("out/m.json", empty),
+                    "report": {"parser": "mutation_v2", "path": "out/m.json"}}
+            entry = self._run(repo, hook)["results"][0]
+            self.assertEqual(entry["report"]["metrics"]["mutation_score"], None)
+            self.assertEqual(entry["report"]["violations"],
+                             ["mutation_score is undefined (null) but min_mutation_score is 80"])
+            unbounded = {**hook, "report": {**hook["report"], "thresholds": {"min_mutation_score": None}}}
+            self.assertTrue(self._run(repo, unbounded)["ok"])
+
+    def test_findings_are_capped_scrubbed_and_hooks_without_report_are_unchanged(self):
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            plain = {"name": "plain", "kind": "custom", "command": "echo fine"}
+            res = self._run(repo, plain, self._hook(_write_hook("out/lint.sarif", _sarif(
+                *["warning"] * 25, message="see holdout/s1.md\nnext"))))
+            plain_entry, entry = res["results"]
+            self.assertNotIn("report", plain_entry)
+            self.assertEqual(sorted(plain_entry), sorted(["name", "kind", "optional", "command", "exit_code", "ok",
+                                                          "timed_out", "duration_s", "stdout", "stderr",
+                                                          "stdout_sha256", "stderr_sha256", "timeout_s"]))
+            report = entry["report"]
+            self.assertEqual((report["finding_count"], len(report["findings"])), (25, 20))
+            for finding in report["findings"]:
+                self.assertNotIn("holdout", json.dumps(finding).lower())
+                self.assertNotIn("\n", finding["message"])
+
+    def test_mechanical_verification_receipt_records_no_report_blob(self):
+        from factonio.harness.mechanical_checks import hook_evidence, optional_hook_evidence
+
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            res = self._run(repo, self._hook(_write_hook("out/lint.sarif", _sarif("error"))),
+                            {**self._hook(_write_hook("out/o.sarif", _sarif())), "name": "opt", "optional": True,
+                             "report": {"parser": "sarif", "path": "out/o.sarif"}})
+            chk = {"hooks": [], "hook_results": res}
+            _, results = hook_evidence(chk, timings=True)
+            self.assertEqual([sorted(r) for r in results], [["duration_s", "kind", "name", "ok", "timeout_s"]])
+            self.assertEqual(results[0]["ok"], False)
+            self.assertEqual([sorted(r) for r in optional_hook_evidence(chk)],
+                             [["duration_s", "kind", "name", "ok", "timeout_s"]])
+
+
+class TestEvaluateReport(unittest.TestCase):
+    """Pure `reports.evaluate_report` / `report_text` and the report reasons `summarize_hook_results` names."""
+
+    def _config(self, **thresholds: Any) -> Any:
+        from factonio.registries import validate_report_config
+
+        return validate_report_config({"parser": "mutation_v2", "path": "m.json", "thresholds": thresholds},
+                                      hook_kind="mutation")
+
+    def _summary(self, parser: str = "mutation_v2", findings: tuple[Any, ...] = (), count: int = 0,
+                 **metrics: Any) -> Any:
+        from factonio.ports import ReportSummary
+
+        return ReportSummary(parser, {"mutation_score": 90.0, "pending_count": 0.0, "survived_count": 2.0,
+                                      "no_coverage_count": 0.0, **metrics}, findings, max(count, len(findings)))
+
+    def test_directions_null_bounds_and_undefined_metrics(self):
+        from factonio.harness.reports import evaluate_report
+
+        ok = evaluate_report(self._config(), self._summary())
+        self.assertEqual((ok["ok"], ok["violations"], ok["finding_count"], ok["findings"]), (True, [], 0, []))
+        self.assertEqual(list(ok["metrics"]), sorted(ok["metrics"]))
+        self.assertEqual(ok["thresholds"], {"max_no_coverage_count": None, "max_pending_count": 0.0,
+                                            "max_survived_count": None, "min_mutation_score": 80.0})
+        cases = (({"min_mutation_score": 90.5}, {}, ["mutation_score 90 is below min_mutation_score 90.5"]),
+                 ({"min_mutation_score": 90}, {}, []),
+                 ({"max_survived_count": 1}, {}, ["survived_count 2 exceeds max_survived_count 1"]),
+                 ({"max_survived_count": 2}, {}, []),
+                 ({}, {"mutation_score": None}, ["mutation_score is undefined (null) but min_mutation_score is 80"]),
+                 ({"min_mutation_score": None}, {"mutation_score": None}, []),
+                 ({"max_pending_count": None}, {"pending_count": 7.0}, []))
+        for thresholds, metrics, want in cases:
+            with self.subTest(thresholds=thresholds, metrics=metrics):
+                res = evaluate_report(self._config(**thresholds), self._summary(**metrics))
+                self.assertEqual((res["ok"], res["violations"]), (not want, want))
+
+    def test_foreign_parser_unpublished_threshold_and_missing_metric_fail_closed(self):
+        from factonio.harness.reports import evaluate_report
+        from factonio.ports import ReportConfig, ReportSummary
+
+        self.assertEqual(evaluate_report(self._config(), self._summary(parser="sarif"))["violations"],
+                         ["report was parsed by 'sarif', not 'mutation_v2'"])
+        odd = ReportConfig("mutation_v2", "m.json", {"max_bogus": 1.0, "max_other": None})
+        self.assertEqual(evaluate_report(odd, self._summary())["violations"],
+                         ["max_bogus 1 is not a threshold its parser publishes"])
+        missing = ReportSummary("mutation_v2", {}, (), 0)
+        self.assertEqual(evaluate_report(self._config(), missing)["violations"],
+                         ["pending_count is undefined (null) but max_pending_count is 0",
+                          "mutation_score is undefined (null) but min_mutation_score is 80"])
+
+    def test_findings_are_rescrubbed_single_lined_capped_and_counted(self):
+        from factonio.harness.reports import MAX_REPORT_TEXT, evaluate_report, report_text
+        from factonio.ports import ReportFinding
+
+        findings = tuple(ReportFinding("rule\nx", "warning", "a holdout/s.md leak", "p\tq", 3) for _ in range(20))
+        res = evaluate_report(self._config(), self._summary(findings=findings, count=99))
+        self.assertEqual((res["finding_count"], len(res["findings"])), (99, 20))
+        self.assertEqual(res["findings"][0], {"rule": "rule x", "level": "warning", "message": "[redacted]",
+                                              "path": "p q", "line": 3})
+        long = report_text("x" * 500)
+        self.assertEqual((len(long), long[-1]), (MAX_REPORT_TEXT, "\u2026"))
+        self.assertEqual(report_text("y" * MAX_REPORT_TEXT), "y" * MAX_REPORT_TEXT)
+
+    def test_summarize_names_each_report_failure(self):
+        from factonio.harness.runtime import summarize_hook_results
+
+        def entry(name: str, optional: bool, exit_code: Any, report: dict[str, Any]) -> dict[str, Any]:
+            return {"name": name, "kind": "custom", "optional": optional, "ok": False, "timed_out": exit_code is None
+                    and report.get("error_code") == "not_run", "exit_code": exit_code, "report": report}
+
+        many = [f"v{i}" for i in range(5)]
+        res = summarize_hook_results([
+            entry("a", False, 0, {"ok": False, "error_code": None, "violations": many}),
+            entry("b", True, 0, {"ok": False, "error_code": "missing", "errors": ["no file"], "path": "b.json"}),
+            entry("c", False, None, {"ok": False, "error_code": "stale", "errors": [], "path": "c.json"}),
+            entry("d", True, None, {"ok": False, "error_code": "not_run", "errors": ["timed out"]}),
+            entry("e", False, 2, {"ok": False, "error_code": "invalid", "errors": ["bad"]}),
+        ])
+        self.assertEqual(res["failed_required"], ["a", "c", "e"])
+        self.assertEqual(res["warnings"], [
+            "Required hook 'a' (custom) failed: report thresholds not met: v0; v1; v2 (+2 more)",
+            "Optional hook 'b' (custom) failed: report missing (no file)",
+            "Required hook 'c' (custom) failed: report stale (c.json)",
+            "Optional hook 'd' (custom) failed: timed out; report not_run (timed out)",
+            "Required hook 'e' (custom) failed: exit 2; report invalid (bad)",
+        ])
+
+
+
+SARIF = {"parser": "sarif", "path": "out/lint.sarif"}
+MUTATION = {"parser": "mutation_v2", "path": "out/mutation.json"}
+
+
+def _rh(report: Any = None, *, name: str = "lint", kind: str = "static_check", **extra: Any) -> dict[str, Any]:
+    hook = {"name": name, "kind": kind, "command": "true", **extra}
+    return hook if report is None else {**hook, "report": report}
+
+
+class TestReportGateLoosening(unittest.TestCase):
+    """`reports.report_loosening` and its `harness check` / `harness audit --base` wiring (`loosened_report_hooks`)."""
+
+    def _reasons(self, base: dict[str, Any], live: dict[str, Any]) -> list[str]:
+        from factonio.harness.reports import report_loosening
+
+        found = report_loosening([base], [live])
+        self.assertTrue(all(f["name"] == base["name"] for f in found))
+        return [f["reason"] for f in found]
+
+    def test_weakening_a_committed_report_is_a_finding(self):
+        mut = dict(kind="mutation", name="mut")
+        cases = [
+            (_rh(SARIF), _rh(), ["removes its committed `report`"]),
+            (_rh(SARIF), _rh({**SARIF, "parser": "sarif", "path": "out/b.sarif"}),
+             ["changes its committed report `path` from 'out/lint.sarif' to 'out/b.sarif'"]),
+            (_rh({**SARIF, "path": "a.sarif"}, kind="code_health"),
+             _rh({"parser": "code_health", "path": "a.json"}, kind="code_health"),
+             ["changes its committed report `parser` from 'sarif' to 'code_health'",
+              "changes its committed report `path` from 'a.sarif' to 'a.json'"]),
+            (_rh(SARIF), _rh({**SARIF, "thresholds": {"max_error_count": 1}}),
+             ["loosens its committed report threshold `max_error_count` from 0 to 1"]),
+            (_rh(SARIF), _rh({**SARIF, "thresholds": {"max_error_count": None}}),
+             ["unbounds its committed report threshold `max_error_count` (was 0)"]),
+            (_rh({**SARIF, "thresholds": {"max_warning_count": 2}}), _rh(SARIF),
+             ["unbounds its committed report threshold `max_warning_count` (was 2)"]),
+            (_rh(MUTATION, **mut), _rh({**MUTATION, "thresholds": {"min_mutation_score": 79.5}}, **mut),
+             ["loosens its committed report threshold `min_mutation_score` from 80 to 79.5"]),
+            (_rh({**MUTATION, "thresholds": {"min_mutation_score": 90}}, **mut), _rh(MUTATION, **mut),
+             ["loosens its committed report threshold `min_mutation_score` from 90 to 80"]),
+            (_rh(MUTATION, **mut), _rh({**MUTATION, "thresholds": {"min_mutation_score": None,
+                                                                   "max_pending_count": 3}}, **mut),
+             ["loosens its committed report threshold `max_pending_count` from 0 to 3",
+              "unbounds its committed report threshold `min_mutation_score` (was 80)"]),
+            (_rh(SARIF), _rh({**SARIF, "thresholds": {"max_bogus": 0}}),
+             ["replaces its committed `report` with an invalid one"]),
+            (_rh(SARIF), _rh(SARIF, kind="mutation"), ["replaces its committed `report` with an invalid one"]),
+            (_rh({"parser": "junit", "path": "x"}), _rh(SARIF), ["changes its committed (invalid) `report`"]),
+        ]
+        for base, live, want in cases:
+            with self.subTest(base=base.get("report"), live=live.get("report")):
+                self.assertEqual(self._reasons(base, live), want)
+
+    def test_adding_tightening_or_keeping_a_report_is_no_finding(self):
+        mut = dict(kind="mutation", name="mut")
+        cases = [
+            (_rh(), _rh(SARIF)),
+            (_rh(SARIF), _rh(SARIF)),
+            (_rh(SARIF), _rh({**SARIF, "thresholds": {"max_error_count": 0, "max_warning_count": 4}})),
+            (_rh({**SARIF, "thresholds": {"max_warning_count": 4}}), _rh({**SARIF, "thresholds": {
+                "max_warning_count": 1}})),
+            (_rh(MUTATION, **mut), _rh({**MUTATION, "thresholds": {"min_mutation_score": 95}}, **mut)),
+            (_rh({**MUTATION, "thresholds": {"min_mutation_score": None}}, **mut), _rh(MUTATION, **mut)),
+            (_rh({"parser": "junit", "path": "x"}), _rh({"parser": "junit", "path": "x"})),
+        ]
+        for base, live in cases:
+            with self.subTest(base=base.get("report"), live=live.get("report")):
+                self.assertEqual(self._reasons(base, live), [])
+        from factonio.harness.reports import report_loosening
+
+        self.assertEqual(report_loosening([_rh(SARIF)], [_rh(SARIF, name="other")]), [])  # removal: required-hook
+        self.assertEqual(report_loosening([_rh(SARIF), "junk", {"name": " "}], [{"name": "lint"}, None]),
+                         [{"name": "lint", "reason": "removes its committed `report`"}])
+
+    def test_check_and_audit_flag_a_loosened_committed_report(self):
+        from factonio.harness import audit_harness, bootstrap_verify_harness, check_harness
+
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            bootstrap_verify_harness(str(repo), hooks=[_rh(SARIF), _rh(name="types", kind="custom")])
+            base = _commit_all(repo, "harness with a report")
+            manifest = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
+            self.assertEqual(manifest["hooks"][0]["report"]["thresholds"]["max_error_count"], 0.0)
+            self.assertTrue(check_harness(str(repo), base_ref=base)["valid"])
+            manifest["hooks"][1]["report"] = {"parser": "sarif", "path": "out/types.sarif"}
+            manifest["hooks"][0]["report"]["thresholds"]["max_warning_count"] = 1
+            _rewrite_manifest(repo, **manifest)
+            tightened = check_harness(str(repo), base_ref=base)
+            self.assertEqual((tightened["valid"], tightened["gate_loosening"]["loosened_report_hooks"]), (True, []))
+            manifest["hooks"][0]["report"]["thresholds"]["max_error_count"] = 5
+            del manifest["hooks"][1]["report"]
+            _rewrite_manifest(repo, **manifest)
+            for res in (check_harness(str(repo), base_ref=base), audit_harness(str(repo), base_ref=base)):
+                gate = res["gate_loosening"]
+                self.assertEqual((gate["loosened"], gate["loosened_report_hooks"]), (True, ["lint"]))
+                self.assertEqual(gate["findings"], [
+                    f"Gate loosening: hook 'lint' loosens its committed report threshold `max_error_count` from 0 to 5 "
+                    f"(vs {base[:12]})"])
+            del manifest["hooks"][0]["report"]
+            _rewrite_manifest(repo, **manifest)
+            chk = check_harness(str(repo), base_ref=base, run_hooks=True)
+            self.assertFalse(chk["valid"])
+            self.assertIsNone(chk["hook_results"])
+            self.assertIn(f"Gate loosening: hook 'lint' removes its committed `report` (vs {base[:12]})", chk["errors"])
+
+
+class TestReportMarkdown(unittest.TestCase):
+    """`verify.md` ``report: `<compact JSON>``` rendering and parsing (`harness/markdown.py`)."""
+
+    def test_report_md_is_compact_ascii_and_backtick_free(self) -> None:
+        self.assertEqual(hm.report_md({"b": 1, "a": ["\u00e9", "`"]}), '{"b":1,"a":["\\u00e9","\\u0060"]}')
+        self.assertEqual(json.loads(hm.report_md({"p": "a`b"})), {"p": "a`b"})
+
+    def test_parse_report_md(self) -> None:
+        self.assertEqual(hm.parse_report_md('{"a":1}'), {"a": 1})
+        self.assertEqual(hm.parse_report_md("null"), None)
+        self.assertEqual(hm.parse_report_md("{bad"), "{bad")
+        self.assertEqual(hm.parse_report_md("[" * 100000), "[" * 100000)
+
+    def test_hook_metadata_renders_and_parses_report_last(self) -> None:
+        report = {"parser": "sarif", "path": "a.sarif"}
+        hook = {"name": "h", "kind": "static_check", "command": "x", "bounds": "b", "report": report}
+        md = hm.hook_metadata_md(hook)
+        self.assertEqual(md, ' [bounds: `b`; report: `{"parser":"sarif","path":"a.sarif"}`]')
+        self.assertEqual(hm.parse_hook_metadata_md(md), {"bounds": "b", "report": report})
+        self.assertEqual(hm.hook_metadata_md({**hook, "report": None, "bounds": None}), "")
+        self.assertEqual(hm.parse_hook_metadata_md(' [bounds: `x report: `]'), {"bounds": "x report: "})
+
+
+if __name__ == "__main__":
+    unittest.main()

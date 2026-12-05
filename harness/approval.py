@@ -8,8 +8,9 @@ locked, atomic fsync + replace), the read-only `git show` reader for ``--ref`` a
 any Doctor command, hook, `mutation_proof`, sensitivity probe, read-only probe command, ``setup_command`` or schema-v3
 ``setup_steps`` executes.
 
-Deliberately imports only `config`, `git_cli` and `harness.markdown` (never `harness.runtime` / `harness.schema`) so
-it stays more stable than every harness module that depends on it.
+Deliberately imports only `config`, `git_cli`, `registries` (to canonicalize hook ``report`` configs) and
+`harness.markdown` (never `harness.runtime` / `harness.schema`) so it stays more stable than every harness module
+that depends on it.
 """
 
 from __future__ import annotations
@@ -34,6 +35,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback (in-process lock on
 
 from ..config import PLUGIN_ID, get_repo, get_root_hermes_home_path, is_worker_profile, list_repos
 from ..git_cli import run_git_ro
+from ..registries import validate_report_config
 from .markdown import effective_hooks_and_phases, split_sections
 
 APPROVAL_SCHEMA_VERSION = 1
@@ -99,13 +101,32 @@ def declares_v3_execution(manifest: Any) -> bool:
     return (type(version) is int and version == 3) or any(key in manifest for key in V3_COMMAND_SOURCES)
 
 
+def hook_report_entry(hook: dict[str, Any]) -> dict[str, Any]:
+    """The approval identity ``{"hook": name, "report": ...}`` of a hook declaring ``report``: its canonical config
+    (`registries.validate_report_config`, defaults filled), or ``{"invalid": raw}`` when it does not validate."""
+    raw = hook["report"]
+    try:
+        report: Any = validate_report_config(raw, hook_kind=str(hook.get("kind") or "custom")).to_dict()
+    except ValueError:
+        report = {"invalid": raw}
+    return {"hook": str(hook.get("name") or "").strip(), "report": report}
+
+
+def hook_report_entries(hooks: Any) -> list[dict[str, Any]]:
+    """`hook_report_entry` of every dict hook declaring ``report`` (manifest order)."""
+    items = hooks if isinstance(hooks, list) else []
+    return [hook_report_entry(h) for h in items if isinstance(h, dict) and "report" in h]
+
+
 def extract_harness_commands(manifest: Optional[dict[str, Any]], verify_md_text: Optional[str] = None
                              ) -> dict[str, Any]:
     """The 6 auto-executed command sources of a harness: ``setup_command``, Doctor (``phases.doctor``), every hook
     ``command``, every ``mutation_proof.command``, every sensitivity probe ``command`` / ``negative_command`` pair
     and every ``read_only: true`` feature command; a v3 manifest (`declares_v3_execution`) adds its raw
     ``setup_steps``, ``cache_env`` and ``runtime`` (``None`` when absent; v3 validation accepts only their
-    canonical form, so raw is normalized), so editing any of them invalidates the approval. Hooks and Doctor follow the same per-field harness.json /
+    canonical form, so raw is normalized), so editing any of them invalidates the approval; when any hook declares a
+    ``report``, ``hook_reports`` adds each one's `hook_report_entry` (absent otherwise, so a report-free digest is
+    unchanged). Hooks and Doctor follow the same per-field harness.json /
     verify.md fallback as discovery (``verify_md_text`` None = no verify.md). Metadata (``sync_commit``,
     ``base_commit``, ``generated_at``, ``paths``, ``scenarios``, ``bounds``, ``discovered_surfaces``, Launch / Drive /
     Evidence / Cleanup prose, ...) is never part of the result."""
@@ -115,6 +136,7 @@ def extract_harness_commands(manifest: Optional[dict[str, Any]], verify_md_text:
     data = raw or {}
     probes = data.get("sensitivity_probes")
     v3 = {key: data.get(key) for key in V3_COMMAND_SOURCES} if declares_v3_execution(raw) else {}
+    reports = hook_report_entries(hooks)
     return {
         "setup_command": data.get("setup_command"),
         "doctor": list(phases.get("doctor") or []),
@@ -125,6 +147,7 @@ def extract_harness_commands(manifest: Optional[dict[str, Any]], verify_md_text:
                                for p in (probes if isinstance(probes, list) else []) if isinstance(p, dict)],
         "read_only_probe_commands": _read_only_probe_commands(data.get("feature_map")),
         **v3,
+        **({"hook_reports": reports} if reports else {}),
     }
 
 
@@ -158,6 +181,7 @@ def approved_command_keys(commands: Any) -> frozenset[str]:
         if isinstance(probe, dict):
             flat.extend([probe.get("command"), probe.get("negative_command")])
     flat.extend(v3_required_entries(commands.get("setup_steps"), commands.get("cache_env"), commands.get("runtime")))
+    flat.extend(commands.get("hook_reports") or [])
     return frozenset(command_key(c) for c in flat)
 
 
@@ -191,13 +215,15 @@ def required_commands(*, doctor_commands: Optional[Iterable[Any]] = None,
                       setup_command: Any = None, extra_commands: Optional[Iterable[Any]] = None,
                       setup_steps: Any = None, cache_env: Any = None, runtime: Any = None,
                       ) -> Optional[list[Any]]:
-    """Every command an entrypoint is about to run (hook dicts contribute their ``command``; v3 ``setup_steps`` /
-    ``cache_env`` / ``runtime`` their `v3_required_entries`), or None when the caller named none (a digest-only
-    check)."""
+    """Every command an entrypoint is about to run (hook dicts contribute their ``command`` and, when they declare
+    one, their `hook_report_entry`; v3 ``setup_steps`` / ``cache_env`` / ``runtime`` their `v3_required_entries`), or
+    None when the caller named none (a digest-only check)."""
     v3 = v3_required_entries(setup_steps, cache_env, runtime)
+    hook_list = list(hooks) if hooks is not None else None
     # Hooks always run through `validate_command` (stripped), exactly like their approved form.
-    groups = (doctor_commands, [_stripped(h.get("command")) for h in hooks or [] if isinstance(h, dict)]
-              if hooks is not None else None, read_only_probe_commands, [setup_command] if setup_command is not None else None, extra_commands,
+    groups = (doctor_commands, [*(_stripped(h.get("command")) for h in hook_list if isinstance(h, dict)),
+                                *hook_report_entries(hook_list)] if hook_list is not None else None,
+              read_only_probe_commands, [setup_command] if setup_command is not None else None, extra_commands,
               v3 or None)
     if all(g is None for g in groups):
         return None

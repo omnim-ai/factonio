@@ -1948,7 +1948,7 @@ class TestNonStringFormalSpecNames(unittest.TestCase):
 # -- `harness/` package: facade parity, call-time seam resolution and alternate package roots ----------
 
 SUBMODULES = ("schema", "markdown", "runtime", "detect", "read_only_probes", "loosening", "check", "mechanical_checks", "mechanical_verify", "prove",
-              "audit", "approval")
+              "audit", "approval", "reports")
 
 
 PUBLIC = (
@@ -1964,7 +1964,7 @@ PUBLIC = (
     "run_harness_hooks", "run_mechanical_verify_local", "show_harness", "split_sections", "summarize_harness_readonly",
     "summarize_hook_results", "validate_hooks", "validate_sensitivity_probes",
     "verify_formal_trace", "DEFAULT_SETUP_TIMEOUT", "MAX_SETUP_TIMEOUT", "normalize_setup_receipt",
-    "validate_setup_command", "validate_setup_timeout", "SUPPORTED_HARNESS_SCHEMA_VERSIONS", "SUPPORTED_RUNTIME_RUNNERS", "V3_MANIFEST_KEYS", "V3_ONLY_MANIFEST_KEYS", "migrate_harness", "migrate_manifest_v2_to_v3", "normalize_setup_steps", "resolve_cache_env", "run_setup_steps", "validate_runtime", "validate_setup_steps", "validate_watched_files", "watched_file_matches",
+    "validate_setup_command", "validate_setup_timeout", "SUPPORTED_HARNESS_SCHEMA_VERSIONS", "SUPPORTED_RUNTIME_RUNNERS", "V3_MANIFEST_KEYS", "V3_ONLY_MANIFEST_KEYS", "migrate_harness", "migrate_manifest_v2_to_v3", "normalize_setup_steps", "resolve_cache_env", "run_setup_steps", "validate_runtime", "validate_setup_steps", "validate_watched_files", "watched_file_matches", "canonical_report", "evaluate_report", "report_loosening",
 )
 
 
@@ -2111,6 +2111,7 @@ class TestAlternatePackageRoot(unittest.TestCase):
         finally:
             for name in [m for m in sys.modules if m == pkg_name or m.startswith(pkg_name + ".")]:
                 del sys.modules[name]
+
 
 if __name__ == "__main__":
     unittest.main()

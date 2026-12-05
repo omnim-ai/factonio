@@ -2448,7 +2448,7 @@ class TestHarnessSchemaManifestHardening(_HsBase):
                                     "baseline_source": None, "visual_baseline_changes": [], "findings": [], "watched_file_changes": []}
         expected.update({key: [] for key in hs.GATE_LIST_KEYS})
         self.assertEqual(gate, expected)
-        self.assertEqual(len(hs.GATE_LIST_KEYS), 13)
+        self.assertEqual((len(hs.GATE_LIST_KEYS), hs.GATE_LIST_KEYS[-1]), (14, "loosened_report_hooks"))
         self.assertIsNone(hs.unchecked_gate(None)["base_ref"])
 
     def test_constants(self) -> None:
@@ -2686,8 +2686,8 @@ class TestHarnessMarkdownMetadataHardening(unittest.TestCase):
 
     def test_metadata_round_trip(self) -> None:
         hook = {
-            "covers": ["src/**"], "sync_commit": "deadbeef", "mutation_proof": {"command": ["a", "b c"]},
-            "frozen_baseline": False, "min_kill_rate": 80, "max_clone_percent": 2.5, "trace_config": "t.json",
+            "covers": ["src/**"], "sync_commit": "deadbeef", "mutation_proof": {"command": ["a", "b c"]}, "frozen_baseline": False,
+            "min_kill_rate": 80, "max_clone_percent": 2.5, "trace_config": "t.json", "report": {"parser": "sarif", "path": "a.sarif"},
         }
         self.assertEqual(hm.parse_hook_metadata_md(hm.hook_metadata_md(hook)), hook)
 

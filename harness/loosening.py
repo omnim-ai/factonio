@@ -12,6 +12,7 @@ from typing import Any, Callable, Iterable, Optional, TypeGuard
 from ..git_cli import run_git_ro
 from ..vocabulary import DEPRECATED_HOOK_KINDS
 from .markdown import effective_hooks_and_phases, split_sections
+from .reports import report_loosening
 from .runtime import (
     changed_files,
     discover_harness,
@@ -761,6 +762,17 @@ def gate_mutation_hook_findings(result: dict[str, Any], baseline_hooks: list[Any
     gate_kind_hook_findings(result, baseline_hooks, live_by_name, short, "mutation", mutation_loosening)
 
 
+def gate_report_hook_findings(result: dict[str, Any], baseline_hooks: list[Any],
+                               live_by_name: dict[str, Any], short: str) -> None:
+    """A committed hook ``report`` may not be removed, have its ``parser`` / ``path`` changed, be invalidated or have
+    an effective threshold weakened (`reports.report_loosening`); adding one or tightening it is free."""
+    for finding in report_loosening(baseline_hooks, live_by_name.values()):
+        name = finding["name"]
+        if name not in result["loosened_report_hooks"]:
+            result["loosened_report_hooks"].append(name)
+        result["findings"].append(f"Gate loosening: hook {name!r} {finding['reason']} (vs {short})")
+
+
 def probe_names(probes: Any) -> list[str]:
     items = probes if isinstance(probes, list) else []
     names = (str(p.get("name") or "").strip() for p in items if isinstance(p, dict))
@@ -871,7 +883,8 @@ def detect_harness_gate_loosening(repo_path: str | Path, base_ref: Optional[str]
     kind changes or whose `max_crap` / `max_clone_percent` is raised or removed, committed `mutation` hooks whose
     kind, `manifest_path` or `changed_only: false` scope changes or whose `min_kill_rate` / `max_mutants` is lowered
     or removed, newly added `code_health` / `mutation` threshold overrides, committed `formal_spec` `bounds` /
-    `mutation_proof` edits, any edited committed hook command, an added / edited / removed `setup_command`, removed
+    `mutation_proof` edits, any edited committed hook command, a committed hook `report` removed, re-pointed or with a
+    weakened effective threshold, an added / edited / removed `setup_command`, removed
     or edited committed `sensitivity_probes`, an unreadable or corrupt live harness, and frozen
     baseline files modified since ``base_ref`` (default ``HEAD``: working-tree edits only), comparing the live
     `.factonio/` with the harness committed at ``base_ref``. A committed schema v1 base (`invariant` hooks) is
@@ -936,6 +949,7 @@ def committed_gate_findings(result: dict[str, Any], baseline: dict[str, Any], li
     gate_formal_hook_findings(result, hooks, live_by_name, short)
     gate_code_health_hook_findings(result, hooks, live_by_name, short)
     gate_mutation_hook_findings(result, hooks, live_by_name, short)
+    gate_report_hook_findings(result, hooks, live_by_name, short)
     gate_sensitivity_probe_findings(result, baseline["sensitivity_probes"],
                                      (live["manifest"] or {}).get("sensitivity_probes"), short)
     if baseline["source"] != "live":
