@@ -1,5 +1,5 @@
-"""Foundation-layer ports: the `ForgeAdapter` and `EnvRunner` protocols, the declarative `StackPack` record and
-their normalized, immutable data shapes.
+"""Foundation-layer ports: the `ForgeAdapter`, `EnvRunner`, `ReportParser` and `FormalBackend` protocols, the
+declarative `StackPack` record and their normalized, immutable data shapes.
 
 Stdlib only and zero I/O. Core modules depend on this port (and `registries`), never on a concrete
 ``adapters.forges.*`` module; adapters translate one forge CLI (``gh``, ``glab``, ``git``) into these shapes and
@@ -9,11 +9,12 @@ make no policy decisions. A Change is a GitHub pull request, a GitLab merge requ
 
 from __future__ import annotations
 
+import math
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Mapping, Optional, Protocol, Sequence, Union, runtime_checkable
+from typing import Any, Callable, Literal, Mapping, Optional, Protocol, Sequence, Union, runtime_checkable
 
 ChangeId = Union[int, str]
 
@@ -307,12 +308,45 @@ class EnvRunnerError(RuntimeError):
     """An `EnvRunner` cannot open a session or run a command safely (missing tool, unsafe or malformed config)."""
 
 
-def _thaw(value: Any) -> Any:
+_MAX_OPTION_DEPTH = 32
+
+
+def _check_depth(depth: int) -> int:
+    """``depth + 1``, else ``ValueError`` once nested options pass `_MAX_OPTION_DEPTH` (never ``RecursionError``)."""
+    if depth >= _MAX_OPTION_DEPTH:
+        raise ValueError("formal options exceed maximum nesting depth")
+    return depth + 1
+
+
+def _thaw(value: Any, depth: int = 0) -> Any:
     """A plain JSON-shaped copy: mappings become ``dict`` and tuples / lists become ``list``, recursively."""
     if isinstance(value, Mapping):
-        return {k: _thaw(v) for k, v in value.items()}
+        depth = _check_depth(depth)
+        return {k: _thaw(v, depth) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
-        return [_thaw(v) for v in value]
+        depth = _check_depth(depth)
+        return [_thaw(v, depth) for v in value]
+    return value
+
+
+def _keyed_options(ident: Any, options: Any, what: str, key: str) -> Mapping[str, Any]:
+    """``options`` frozen into a read-only mapping for a ``{key: ident, **options}`` config object, else
+    ``ValueError``: ``ident`` is a non-empty string and ``options`` a mapping that never repeats ``key``."""
+    if not isinstance(ident, str) or not ident:
+        raise ValueError(f"{what} {key} must be a non-empty string")
+    if not isinstance(options, Mapping) or key in options:
+        raise ValueError(f"{what} options must be a mapping without a {key!r} key")
+    return MappingProxyType(dict(options))
+
+
+def _deep_freeze(value: Any, depth: int = 0) -> Any:
+    """A detached read-only copy: mappings become ``MappingProxyType`` and lists / tuples ``tuple``, recursively."""
+    if isinstance(value, Mapping):
+        depth = _check_depth(depth)
+        return MappingProxyType({k: _deep_freeze(v, depth) for k, v in value.items()})
+    if isinstance(value, (list, tuple)):
+        depth = _check_depth(depth)
+        return tuple(_deep_freeze(v, depth) for v in value)
     return value
 
 
@@ -325,11 +359,7 @@ class EnvRunnerConfig:
     options: Mapping[str, Any] = field(default_factory=dict, hash=False)  # MappingProxyType is unhashable
 
     def __post_init__(self) -> None:
-        if not isinstance(self.runner, str) or not self.runner:
-            raise ValueError("runtime runner must be a non-empty string")
-        if not isinstance(self.options, Mapping) or "runner" in self.options:
-            raise ValueError("runtime options must be a mapping without a 'runner' key")
-        object.__setattr__(self, "options", MappingProxyType(dict(self.options)))
+        object.__setattr__(self, "options", _keyed_options(self.runner, self.options, "runtime", "runner"))
 
     def to_dict(self) -> dict[str, Any]:
         """The canonical ``runtime`` object: ``{"runner": ..., **options}`` as plain, mutable JSON values."""
@@ -392,3 +422,285 @@ class EnvRunner(Protocol):
     def validate_config(self, raw: Mapping[str, Any]) -> EnvRunnerConfig: ...
 
     def open_session(self, repo_root: Path, config: EnvRunnerConfig) -> AbstractContextManager[EnvSession]: ...
+
+
+REPORT_THRESHOLD_DIRECTIONS: tuple[str, ...] = ("max", "min")
+MAX_REPORT_FINDINGS = 20
+
+
+class ReportParseError(ValueError):
+    """A report is malformed, of an unsupported version, over the parser's byte cap or holds a non-finite number."""
+
+
+def is_finite_number(value: Any) -> bool:
+    """An ``int`` or ``float`` (never a ``bool``) that is neither ``NaN``, infinite nor too large for a float."""
+    if type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
+def is_report_bound(value: Any) -> bool:
+    """``None`` (unbounded / undefined) or a finite non-negative number: a report threshold or metric value."""
+    return value is None or (is_finite_number(value) and value >= 0)
+
+
+def _require_text(value: Any, what: str) -> None:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{what} must be a non-empty string")
+
+
+def _require_tuple_of(value: Any, kind: type, what: str) -> None:
+    if not isinstance(value, tuple) or not all(isinstance(item, kind) for item in value):
+        raise ValueError(f"{what} must be a tuple of {kind.__name__}")
+
+
+def _require_bools(owner: Any, names: tuple[str, ...], what: str) -> None:
+    bad = [name for name in names if type(getattr(owner, name)) is not bool]
+    if bad:
+        raise ValueError(f"{what} {', '.join(bad)} must be booleans")
+
+
+def _frozen_bounds(values: Any, what: str) -> Mapping[str, Optional[float]]:
+    """``values`` as a read-only ``{non-empty str: is_report_bound}`` mapping, else ``ValueError``."""
+    if not isinstance(values, Mapping):
+        raise ValueError(f"{what} must be a mapping")
+    for key, value in values.items():
+        _require_text(key, f"{what} key")
+        if not is_report_bound(value):
+            raise ValueError(f"{what} {key!r} must be null or a finite non-negative number")
+    return MappingProxyType(dict(values))
+
+
+@dataclass(frozen=True)
+class ReportThreshold:
+    """One bound a `ReportParser` publishes: ``key`` is ``<direction>_<metric>``; a ``max`` bound fails a metric above
+    it, a ``min`` bound one below it; ``default`` (``None``: unbounded) applies when a config omits ``key``."""
+
+    key: str
+    metric: str
+    direction: Literal["max", "min"]
+    default: Optional[float] = None
+
+    def __post_init__(self) -> None:
+        _require_member(self.direction, REPORT_THRESHOLD_DIRECTIONS, "report threshold direction")
+        _require_text(self.metric, "report threshold metric")
+        if self.key != f"{self.direction}_{self.metric}":
+            raise ValueError(f"report threshold key must be '{self.direction}_{self.metric}'")
+        if not is_report_bound(self.default):
+            raise ValueError(f"report threshold {self.key} default must be null or a finite non-negative number")
+
+
+@dataclass(frozen=True)
+class ReportFinding:
+    """One actionable report item; the parser scrubs, single-lines and caps its text."""
+
+    rule: str
+    level: str
+    message: str
+    path: Optional[str] = None
+    line: Optional[int] = None
+
+    def __post_init__(self) -> None:
+        texts = (self.rule, self.level, self.message, "" if self.path is None else self.path)
+        if not all(isinstance(text, str) for text in texts):
+            raise ValueError("report finding rule, level, message and path must be strings")
+        if self.line is not None and (type(self.line) is not int or self.line < 1):
+            raise ValueError("report finding line must be null or a positive integer")
+
+
+@dataclass(frozen=True)
+class ReportSummary:
+    """A parsed report: read-only ``metrics`` (``None`` when undefined, e.g. a score over zero mutants), at most
+    `MAX_REPORT_FINDINGS` ``findings`` and ``finding_count``, the true number of actionable items."""
+
+    parser: str
+    metrics: Mapping[str, Optional[float]] = field(hash=False)  # MappingProxyType is unhashable
+    findings: tuple[ReportFinding, ...]
+    finding_count: int
+
+    def __post_init__(self) -> None:
+        _require_text(self.parser, "report parser")
+        object.__setattr__(self, "metrics", _frozen_bounds(self.metrics, "report metric"))
+        _require_tuple_of(self.findings, ReportFinding, "report findings")
+        if len(self.findings) > MAX_REPORT_FINDINGS:
+            raise ValueError(f"a report summary holds at most {MAX_REPORT_FINDINGS} findings")
+        if type(self.finding_count) is not int or self.finding_count < len(self.findings):
+            raise ValueError("report finding_count must be an integer of at least the number of findings")
+
+
+@dataclass(frozen=True)
+class ReportConfig:
+    """A validated hook ``report`` (build it with `registries.validate_report_config`): the parser id, the
+    repository-relative report path and the effective, read-only thresholds (parser defaults filled in; ``None``
+    unbounds one)."""
+
+    parser: str
+    path: str
+    thresholds: Mapping[str, Optional[float]] = field(default_factory=dict, hash=False)
+
+    def __post_init__(self) -> None:
+        _require_text(self.parser, "report parser")
+        _require_text(self.path, "report path")
+        object.__setattr__(self, "thresholds", _frozen_bounds(self.thresholds, "report threshold"))
+
+    def to_dict(self) -> dict[str, Any]:
+        """The canonical ``report`` object with key-sorted thresholds, as plain mutable JSON values."""
+        return {"parser": self.parser, "path": self.path, "thresholds": dict(sorted(self.thresholds.items()))}
+
+
+@runtime_checkable
+class ReportParser(Protocol):
+    """One registered report format: ``parse`` is pure (no files, processes or network), rejects input over
+    ``max_bytes`` and raises `ReportParseError` on anything malformed; ``suffixes`` and ``hook_kinds`` bound where a
+    config may point it, ``thresholds`` are the bounds it publishes."""
+
+    id: str
+    suffixes: tuple[str, ...]
+    hook_kinds: tuple[str, ...]
+    max_bytes: int
+    thresholds: tuple[ReportThreshold, ...]
+
+    def parse(self, data: bytes) -> ReportSummary: ...
+
+
+class FormalBackendError(RuntimeError):
+    """A `FormalBackend` was handed a request it must not run (a foreign or unvalidated config)."""
+
+
+def _is_file_name(value: Any) -> bool:
+    return isinstance(value, str) and value not in ("", ".", "..") and not any(c in value for c in "/\\\0")
+
+
+def _is_env_name(value: Any) -> bool:
+    return isinstance(value, str) and value != "" and "=" not in value and "\0" not in value
+
+
+def _frozen_strings(values: Any, what: str, key_ok: Callable[[Any], bool]) -> Mapping[str, str]:
+    """``values`` as a read-only ``{key_ok key: NUL-free str}`` mapping, else ``ValueError``."""
+    ok = isinstance(values, Mapping) and all(key_ok(k) and isinstance(v, str) and "\0" not in v
+                                             for k, v in values.items())
+    if not ok:
+        raise ValueError(f"{what} must be a mapping of valid names to NUL-free strings")
+    return MappingProxyType(dict(values))
+
+
+@dataclass(frozen=True)
+class FormalBackendConfig:
+    """A validated formal trace config: the registered ``backend`` id plus its backend-specific ``options`` (deep-
+    frozen: nested mappings are read-only and lists become tuples; ``options`` never repeats ``backend``)."""
+
+    backend: str
+    options: Mapping[str, Any] = field(default_factory=dict, hash=False)
+
+    def __post_init__(self) -> None:
+        options = _keyed_options(self.backend, self.options, "formal", "backend")
+        object.__setattr__(self, "options", _deep_freeze(options))
+
+    def to_dict(self) -> dict[str, Any]:
+        """The canonical trace config: ``{"backend": ..., **options}`` as plain, mutable JSON values."""
+        return {"backend": self.backend, **_thaw(self.options)}
+
+
+@dataclass(frozen=True)
+class FormalVerifyRequest:
+    """One verification run: the validated ``config``; the spec and sibling ``sources`` as ``{file name: text}``
+    (single path segments the backend stages in its own temp dir); the JSONL ``trace_text`` to replay (``None``: no
+    replay); which checks run; the positive per-step ``timeout`` in seconds; the child ``env`` (``None``: the
+    backend's default)."""
+
+    config: FormalBackendConfig
+    sources: Mapping[str, str] = field(hash=False)
+    trace_text: Optional[str]
+    model_check: bool
+    syntax_check: bool
+    timeout: float
+    env: Optional[Mapping[str, str]] = field(default=None, hash=False)
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.config, FormalBackendConfig):
+            raise ValueError("formal request config must be a FormalBackendConfig")
+        object.__setattr__(self, "sources", _frozen_strings(self.sources, "formal sources", _is_file_name))
+        if self.trace_text is not None and not isinstance(self.trace_text, str):
+            raise ValueError("formal request trace_text must be null or a string")
+        _require_bools(self, ("model_check", "syntax_check"), "formal request")
+        if not is_finite_number(self.timeout) or self.timeout <= 0:
+            raise ValueError("formal request timeout must be a finite positive number")
+        if self.env is not None:
+            object.__setattr__(self, "env", _frozen_strings(self.env, "formal env", _is_env_name))
+
+
+@dataclass(frozen=True)
+class FormalStep:
+    """One spawned tool step (Quint ``parse`` / ``typecheck`` / ``run`` / ``test``, TLC ``sany`` / ``tlc`` /
+    ``replay``); ``ok`` requires exit code 0, no timeout and a runnable tool; ``stdout`` / ``stderr`` are tails."""
+
+    name: str
+    exit_code: Optional[int]
+    ok: bool
+    timed_out: bool
+    unrunnable: bool
+    stdout: str
+    stderr: str
+
+    def __post_init__(self) -> None:
+        _require_text(self.name, "formal step name")
+        if self.exit_code is not None and type(self.exit_code) is not int:
+            raise ValueError("formal step exit_code must be null or an integer")
+        _require_bools(self, ("ok", "timed_out", "unrunnable"), "formal step")
+        if not isinstance(self.stdout, str) or not isinstance(self.stderr, str):
+            raise ValueError("formal step stdout and stderr must be strings")
+        if self.ok and (self.exit_code != 0 or self.timed_out or self.unrunnable):
+            raise ValueError("a formal step is ok only with exit code 0, no timeout and a runnable tool")
+
+
+@dataclass(frozen=True)
+class FormalVerifyResult:
+    """The outcome of `FormalBackend.verify`: ``ok`` only when every step passed, no check failed (``None``: not
+    run), nothing errored and every tool ran; ``unrunnable`` marks a missing tool or jar, or a timeout."""
+
+    ok: bool
+    backend: str
+    engine: str
+    steps: tuple[FormalStep, ...]
+    model_check_ok: Optional[bool]
+    trace_ok: Optional[bool]
+    trace_count: int
+    record_count: int
+    errors: tuple[str, ...]
+    unrunnable: bool
+
+    def __post_init__(self) -> None:
+        _require_text(self.backend, "formal result backend")
+        _require_text(self.engine, "formal result engine")
+        _require_bools(self, ("ok", "unrunnable"), "formal result")
+        if not all(flag is None or type(flag) is bool for flag in (self.model_check_ok, self.trace_ok)):
+            raise ValueError("formal result model_check_ok and trace_ok must be null or booleans")
+        _require_tuple_of(self.steps, FormalStep, "formal result steps")
+        _require_tuple_of(self.errors, str, "formal result errors")
+        if not all(type(n) is int and n >= 0 for n in (self.trace_count, self.record_count)):
+            raise ValueError("formal result trace_count and record_count must be non-negative integers")
+        if self.ok and (self.unrunnable or self.errors or False in (self.model_check_ok, self.trace_ok)
+                        or not all(step.ok for step in self.steps)):
+            raise ValueError("a passing formal result has no error, unrunnable tool, failed check or failed step")
+        if not self.unrunnable and any(step.timed_out or step.unrunnable for step in self.steps):
+            raise ValueError("a formal result with a timed-out or unrunnable step must be unrunnable")
+
+
+@runtime_checkable
+class FormalBackend(Protocol):
+    """One registered formal backend (``quint`` by default, ``tlc``) for ``spec_suffix`` models run by ``engine``:
+    ``validate_config`` takes a trace config without its ``backend`` key and raises ``ValueError`` when invalid;
+    ``verify`` raises `FormalBackendError` on a foreign or unvalidated config, reports every other failure (an
+    unrunnable tool included) in its `FormalVerifyResult`, stages files only in a temp dir it removes and spawns
+    argv lists only through `git_cli.run_process_captured`."""
+
+    id: str
+    engine: str
+    spec_suffix: str
+
+    def validate_config(self, raw: Mapping[str, Any]) -> FormalBackendConfig: ...
+
+    def verify(self, request: FormalVerifyRequest) -> FormalVerifyResult: ...

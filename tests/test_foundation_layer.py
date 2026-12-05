@@ -886,5 +886,178 @@ class TestValidatorBarrierDiagnostics(unittest.TestCase):
         self.assertIn("'abc'", str(ctx.exception))
 
 
+class TestReportAndFormalPorts(unittest.TestCase):
+    def test_report_threshold_key_direction_and_default(self):
+        from factonio.ports import ReportThreshold
+
+        self.assertEqual(ReportThreshold("min_mutation_score", "mutation_score", "min", 80).default, 80)
+        self.assertIsNone(ReportThreshold("max_worst_crap", "worst_crap", "max").default)
+        for args in (("max_x", "x", "upper"), ("min_x", "x", "max"), ("max_", "", "max"), ("max_x", "x", "max", -1),
+                     ("max_x", "x", "max", float("nan")), ("max_x", "x", "max", True), ("max_x", "x", "max", "1")):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                ReportThreshold(*args)
+
+    def test_report_summary_freezes_metrics_and_caps_findings(self):
+        import dataclasses
+        import operator
+
+        from factonio.ports import MAX_REPORT_FINDINGS, ReportFinding, ReportSummary
+
+        finding = ReportFinding("py/sql", "error", "tainted query", "app/db.py", 1)
+        metrics = {"error_count": 1, "mutation_score": None}
+        summary = ReportSummary("sarif", metrics, (finding,), 30)
+        metrics["error_count"] = 9
+        self.assertEqual(dict(summary.metrics), {"error_count": 1, "mutation_score": None})
+        self.assertEqual(hash(summary), hash(ReportSummary("sarif", {}, (finding,), 30)))
+        with self.assertRaises(TypeError):
+            operator.setitem(summary.metrics, "x", 1)
+        frozen_field = "finding_count"
+        with self.assertRaises(dataclasses.FrozenInstanceError):
+            setattr(summary, frozen_field, 1)
+        self.assertEqual(len(ReportSummary("s", {}, (finding,) * MAX_REPORT_FINDINGS, 20).findings), 20)
+        for args in (("", {}, (), 0), ("s", [], (), 0), ("s", {"": 1}, (), 0), ("s", {"m": -1}, (), 0),
+                     ("s", {"m": float("inf")}, (), 0), ("s", {"m": False}, (), 0), ("s", {}, [finding], 1),
+                     ("s", {}, ("x",), 1), ("s", {}, (finding,) * 21, 21), ("s", {}, (finding,), 0),
+                     ("s", {}, (), -1), ("s", {}, (), True), ("s", {}, (), 1.0)):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                ReportSummary(*args)
+        for args in ((1, "error", "m"), ("r", "error", "m", 3), ("r", "e", "m", None, 0), ("r", "e", "m", "p", True)):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                ReportFinding(*args)
+
+    def test_report_config_is_canonical_and_immutable(self):
+        from factonio.ports import ReportConfig
+
+        config = ReportConfig("mutation_v2", "reports/m.json", {"min_mutation_score": 80.0, "max_pending_count": None})
+        self.assertEqual(list(config.to_dict()), ["parser", "path", "thresholds"])
+        self.assertEqual(list(config.to_dict()["thresholds"]), ["max_pending_count", "min_mutation_score"])
+        self.assertIsNot(config.to_dict()["thresholds"], config.to_dict()["thresholds"])
+        self.assertEqual(ReportConfig("p", "r.json").to_dict(), {"parser": "p", "path": "r.json", "thresholds": {}})
+        self.assertEqual(hash(ReportConfig("p", "r.json")), hash(ReportConfig("p", "r.json", {"x": 1})))
+        for args in (("", "r.json"), ("p", ""), ("p", None), ("p", "r.json", {"x": -0.5}), ("p", "r.json", None)):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                ReportConfig(*args)
+
+    def test_formal_config_request_step_and_result_invariants(self):
+        import operator
+
+        from factonio.ports import FormalBackendConfig, FormalStep, FormalVerifyRequest, FormalVerifyResult
+
+        config = FormalBackendConfig("tlc", {"init": "Init", "invariants": ("Safe",)})
+        self.assertEqual(config.to_dict(), {"backend": "tlc", "init": "Init", "invariants": ["Safe"]})
+        for args in (("",), ("tlc", {"backend": "tlc"}), ("tlc", [])):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                FormalBackendConfig(*args)
+        req = FormalVerifyRequest(config, {"M.tla": "---- MODULE M ----"}, "{}\n", True, False, 30, {"PATH": "/bin"})
+        with self.assertRaises(TypeError):
+            operator.setitem(req.sources, "x.tla", "")
+        self.assertIsNone(FormalVerifyRequest(config, {}, None, False, False, 0.5).env)
+        self.assertIsInstance(hash(req), int)
+        for changes in ({"config": config.to_dict()}, {"sources": {"../M.tla": ""}}, {"sources": {"a/M.tla": ""}},
+                        {"sources": {"..": ""}}, {"sources": {"M.tla": 1}}, {"sources": {"M.tla": "\0"}},
+                        {"trace_text": b"{}"}, {"model_check": 1}, {"syntax_check": None}, {"timeout": 0},
+                        {"timeout": float("inf")}, {"timeout": True}, {"env": {"A=B": "1"}}, {"env": {"": "1"}},
+                        {"env": {"A": None}}, {"env": []}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                FormalVerifyRequest(**{**vars(req), **changes})
+        ok = FormalStep("sany", 0, True, False, False, "", "")
+        for args in (("x", 1, True, False, False, "", ""), ("x", 0, True, True, False, "", ""),
+                     ("x", 0, True, False, True, "", ""), ("x", None, True, False, False, "", ""),
+                     ("", 0, False, False, False, "", ""), ("x", 0, 1, False, False, "", ""),
+                     ("x", "0", False, False, False, "", ""), ("x", 0, False, False, False, None, "")):
+            with self.subTest(args=args), self.assertRaises(ValueError):
+                FormalStep(*args)
+        result = FormalVerifyResult(True, "tlc", "tlc", (ok,), True, None, 1, 3, (), False)
+        self.assertEqual(result.steps, (ok,))
+        bad = FormalStep("tlc", 12, False, False, False, "", "invariant violated")
+        for changes in ({"unrunnable": True}, {"errors": ("x",)}, {"model_check_ok": False}, {"trace_ok": False},
+                        {"steps": (ok, bad)}, {"steps": [ok]}, {"errors": [1]}, {"trace_count": -1},
+                        {"record_count": True}, {"trace_ok": 1}, {"backend": ""}, {"engine": None}, {"ok": None}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                FormalVerifyResult(**{**vars(result), **changes})
+        self.assertFalse(FormalVerifyResult(False, "tlc", "tlc", (bad,), False, None, 0, 0, ("x",), True).ok)
+        failed = FormalVerifyResult(False, "tlc", "tlc", (ok, bad), False, None, 0, 0, (), False)
+        self.assertFalse(failed.unrunnable)
+        self.assertTrue(FormalVerifyResult(False, "tlc", "tlc", (), None, None, 0, 0, ("no java",), True).unrunnable)
+        for step in (FormalStep("tlc", None, False, True, False, "", ""), FormalStep("tlc", 127, False, False, True, "", "")):
+            self.assertTrue(FormalVerifyResult(**{**vars(failed), "steps": (ok, step), "unrunnable": True}).unrunnable)
+            with self.subTest(step=step), self.assertRaisesRegex(ValueError, "timed-out or unrunnable step"):
+                FormalVerifyResult(**{**vars(failed), "steps": (ok, step)})
+
+    def test_formal_config_options_are_deep_frozen_and_detached(self):
+        import operator
+
+        from factonio.ports import EnvRunnerConfig, FormalBackendConfig
+
+        invariants, actions = ["Safe"], {"init": {"vars": ["x"]}}
+        config = FormalBackendConfig("tlc", {"invariants": invariants, "event_actions": actions, "t": (["a"],)})
+        expected = {"backend": "tlc", "invariants": ["Safe"], "event_actions": {"init": {"vars": ["x"]}}, "t": [["a"]]}
+        invariants.clear()
+        actions["init"]["vars"].append("y")
+        actions["boot"] = {}
+        self.assertEqual(config.to_dict(), expected)
+        self.assertEqual(config.options["invariants"], ("Safe",))
+        self.assertEqual(config.options["t"], (("a",),))
+        nested = config.options["event_actions"]
+        for mutate in (lambda: operator.setitem(nested, "boot", {}), lambda: operator.setitem(nested["init"], "v", 1),
+                       lambda: config.options["invariants"].append("x"), lambda: nested["init"]["vars"].append("y"),
+                       lambda: operator.setitem(config.options["t"][0], 0, "b")):
+            with self.assertRaises((TypeError, AttributeError)):
+                mutate()
+        thawed = config.to_dict()
+        thawed["invariants"].append("Live")
+        thawed["event_actions"]["init"]["vars"].clear()
+        thawed["t"][0].append("b")
+        self.assertEqual(config.to_dict(), expected)
+        self.assertEqual(config, FormalBackendConfig("tlc", {k: v for k, v in expected.items() if k != "backend"}))
+        shallow = ["a"]
+        runtime = EnvRunnerConfig("host", {"a": shallow})
+        self.assertIs(runtime.options["a"], shallow)
+
+    def test_formal_config_options_nesting_is_bounded(self):
+        from factonio.ports import _MAX_OPTION_DEPTH, FormalBackendConfig
+
+        def nest(levels, leaf):
+            value = leaf
+            for i in range(levels):
+                value = {"k": value} if i % 2 else [value]
+            return value
+
+        legit = FormalBackendConfig("tlc", {"o": nest(4, "x")})
+        self.assertEqual(legit.to_dict(), {"backend": "tlc", "o": nest(4, "x")})
+        edge = {"o": nest(_MAX_OPTION_DEPTH - 1, "x")}
+        self.assertEqual(FormalBackendConfig("tlc", edge).to_dict(), {"backend": "tlc", **edge})
+        for levels in (_MAX_OPTION_DEPTH, 5000):
+            with self.assertRaisesRegex(ValueError, "maximum nesting depth"):
+                FormalBackendConfig("tlc", {"o": nest(levels, "x")})
+
+    def test_ports_conform_and_registries_are_wired_through_the_adapters_package(self):
+        from factonio import adapters, ports, registries
+
+        self.assertEqual((registries.REPORT_PARSER_REGISTRY.kind, registries.FORMAL_BACKEND_REGISTRY.kind),
+                         ("report_parser", "formal_backend"))
+        self.assertIs(registries.REPORT_PARSER_REGISTRY.id_re, registries.STACK_PACK_ID_RE)
+        before = (registries.REPORT_PARSER_REGISTRY.items(), registries.FORMAL_BACKEND_REGISTRY.items())
+        with mock.patch.object(adapters, "register_builtin_report_parsers") as reports, \
+                mock.patch.object(adapters, "register_builtin_formal_backends") as formal:
+            adapters.register_builtin_adapters()
+        reports.assert_called_once_with()
+        formal.assert_called_once_with()
+        adapters.register_builtin_adapters()
+        self.assertEqual((registries.REPORT_PARSER_REGISTRY.items(), registries.FORMAL_BACKEND_REGISTRY.items()), before)
+        self.assertTrue(issubclass(ports.ReportParseError, ValueError))
+        self.assertTrue(issubclass(ports.FormalBackendError, RuntimeError))
+        self.assertNotIsInstance(object(), ports.ReportParser)
+        self.assertNotIsInstance(object(), ports.FormalBackend)
+
+    def test_bare_python_s_imports_and_registers_every_adapter(self):
+        code = ("import sys, types, importlib; pkg = types.ModuleType('_fa'); pkg.__path__ = [sys.argv[1]]; "
+                "sys.modules['_fa'] = pkg; a = importlib.import_module('_fa.adapters'); a.register_builtin_adapters(); "
+                "r = importlib.import_module('_fa.registries'); print(len(r.ENV_RUNNER_REGISTRY.ids()))")
+        proc = subprocess.run([sys.executable, "-S", "-I", "-c", code, str(PLUGIN_ROOT)], capture_output=True,
+                              text=True, timeout=60, check=False)
+        self.assertEqual((proc.returncode, proc.stdout.strip()), (0, "3"), proc.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

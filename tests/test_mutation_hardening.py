@@ -21,6 +21,13 @@ from tests._env import PLUGIN_ROOT, isolated_hermes_home
 if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
 
+# The Report Parser / Formal Backend port suites are this module's mutation hardening for those `ports` / `registries`
+# shapes: the `mutation-core` manifest runs only this module, so it re-exports them instead of duplicating them.
+from tests.test_foundation_layer import TestReportAndFormalPorts as TestReportAndFormalPorts
+from tests.test_formal_backend_contracts import TestValidateFormalConfig as TestValidateFormalConfig
+from tests.test_report_parser_contracts import TestValidateReportConfig as TestValidateReportConfig
+from tests.test_report_parser_contracts import TestValidateReportParser as TestValidateReportParser
+
 SHA = "a" * 40
 SHA2 = "b" * 40
 
@@ -478,7 +485,7 @@ class TestForgePortHardening(unittest.TestCase):
         from factonio import ports
 
         shapes = [v for v in vars(ports).values() if dataclasses.is_dataclass(v)]
-        self.assertEqual(len(shapes), 18)
+        self.assertEqual(len(shapes), 26)
         for shape in shapes:
             self.assertTrue(shape.__dataclass_params__.frozen, shape.__name__)
         defaults = {f"{s.__name__}.{f.name}": f.default for s in shapes for f in dataclasses.fields(s)
