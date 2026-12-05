@@ -241,8 +241,11 @@ class TestQuintFormalBackend(unittest.TestCase):
         self.assertEqual((backend.id, backend.engine, backend.spec_suffix), ("quint", "typescript", ".qnt"))
         self.assertEqual(validate_formal_config(dict(QUINT_RAW)), validate_formal_config({"backend": "quint",
                                                                                           **QUINT_RAW}))
-        with self.assertRaisesRegex(ValueError, "backend must be one of"):
-            validate_formal_config({"backend": "apalache", **QUINT_RAW})
+        for given, shown in (("apalache", "'apalache'"), ("QUINT", "'QUINT'"), (1, "1"), ("", "''"),
+                             ("holdout/s1.md", "'[redacted]'")):
+            with self.subTest(backend=given), self.assertRaises(ValueError) as err:
+                validate_formal_config({"backend": given, **QUINT_RAW})
+            self.assertEqual(str(err.exception), f"formal trace config backend must be one of quint; got {shown}")
 
     def test_steps_spawn_pinned_argv_lists_in_a_staged_temp_dir(self) -> None:
         result = self._verify(quint_request("ok"))
@@ -258,11 +261,11 @@ class TestQuintFormalBackend(unittest.TestCase):
         replay = formal_verification.generate_quint_trace_replay(
             formal_verification.parse_and_validate_trace(QUINT_TRACE), formal_verification.validate_trace_config(
                 dict(QUINT_RAW)))
+        sources = {"counter.qnt": QUINT_SPEC, "lib.qnt": "module lib {}"}
         for call in self.fake.calls:
             self.assertTrue(call["cwd"].startswith("factonio-quint-"), call)
             self.assertEqual((call["timeout"], dict(call["env"])), (5, {"FAKE_QUINT": "ok"}))
-            self.assertEqual(call["files"], {"counter.qnt": QUINT_SPEC, "lib.qnt": "module lib {}",
-                                             REPLAY_MODULE: replay})
+            self.assertEqual(call["files"], {**sources, REPLAY_MODULE: replay} if call["sub"] == "test" else sources)
         self.assertEqual(result.steps[0], FormalStep("parse", 0, True, False, False, "parse out", "parse err"))
 
     def test_requested_checks_select_the_steps(self) -> None:
@@ -273,19 +276,37 @@ class TestQuintFormalBackend(unittest.TestCase):
                          (["parse", "typecheck"], None, True))
         self.assertNotIn(REPLAY_MODULE, self.fake.calls[-1]["files"])
 
-    def test_invalid_traces_and_missing_specs_spawn_nothing(self) -> None:
+    def test_invalid_traces_fail_only_after_the_requested_steps_and_never_spawn_test(self) -> None:
         bad = {"out of order": '{"seq": 2, "event": "init", "state": {"n": 0}}\n', "empty": "",
                "unknown event": QUINT_TRACE.replace('"inc"', '"dec"'), "unknown state": QUINT_TRACE.replace('"n"', '"m"')}
         for why, trace in bad.items():
             with self.subTest(why=why):
+                self.fake.calls.clear()
                 result = self._verify(quint_request("ok", trace=trace))
-                self.assertEqual((result.ok, result.unrunnable, result.steps, result.trace_ok, result.model_check_ok),
-                                 (False, False, (), False, None), result)
+                self.assertEqual([s.name for s in result.steps], ["parse", "typecheck", "run"])
+                self.assertEqual((result.ok, result.unrunnable, result.trace_ok, result.model_check_ok),
+                                 (False, False, False, True), result)
+                self.assertEqual(len(result.errors), 1)
                 self.assertTrue(result.errors[0].startswith("invalid trace: "), result.errors)
+                self.assertEqual([c["sub"] for c in self.fake.calls], ["parse", "typecheck", "run"])
+                self.fake.calls.clear()
+                replay_only = self._verify(quint_request("ok", trace=trace, model_check=False, syntax_check=False))
+                self.assertEqual((replay_only.ok, replay_only.steps, replay_only.trace_ok), (False, (), False))
+                self.assertEqual(self.fake.calls, [])
+        self.fake.calls.clear()
         missing = self._verify(quint_request("ok", sources={"lib.qnt": "module lib {}"}))
         self.assertEqual((missing.ok, missing.steps, missing.trace_ok), (False, (), None))
         self.assertIn("counter.qnt", missing.errors[0])
         self.assertEqual(self.fake.calls, [])
+
+    def test_an_unrunnable_step_takes_precedence_over_an_invalid_trace(self) -> None:
+        for mode in ("missing", "slow", "fail:parse"):
+            with self.subTest(mode=mode):
+                result = self._verify(quint_request(mode, trace=""))
+                self.assertEqual(([s.name for s in result.steps], result.trace_ok, result.trace_count),
+                                 (["parse"], None, 0))
+                self.assertEqual(result.unrunnable, mode != "fail:parse")
+                self.assertTrue(result.errors[0].startswith("quint parse failed"), result.errors)
 
     def test_a_failed_step_stops_the_run_and_is_a_violation(self) -> None:
         for sub, checks in (("parse", (None, None)), ("run", (False, None)), ("test", (True, False))):

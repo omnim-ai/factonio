@@ -1,7 +1,8 @@
 """The ``quint`` Formal Backend (the default): `formal_verification` validates the trace config, parses the JSONL
 trace and generates the replay module; this adapter stages the files in a throwaway ``factonio-quint-*`` temp dir and
 runs the pinned ``npx --yes @informalsystems/quint@0.35.0`` (``--backend typescript``) ``parse`` -> ``typecheck`` ->
-``run`` (model check) -> ``test`` (trace replay), stopping at the first failed step."""
+``run`` (model check) -> ``test`` (trace replay), stopping at the first failed step; the trace is validated only once
+the requested earlier steps pass, so it never masks their (possibly unrunnable) failure."""
 
 from __future__ import annotations
 
@@ -36,6 +37,11 @@ def _step_error(step: FormalStep, timeout: float) -> str:
     return f"quint {step.name} failed (exit {step.exit_code}): {detail.strip()}"
 
 
+def _check(steps: list[FormalStep], name: str) -> Optional[bool]:
+    """``ok`` of the step ``name`` (``None``: it did not run)."""
+    return next((s.ok for s in steps if s.name == name), None)
+
+
 class QuintFormalBackend:
     id = "quint"
     engine = QUINT_BACKEND
@@ -63,29 +69,32 @@ class QuintFormalBackend:
         return options
 
     def verify(self, request: FormalVerifyRequest) -> FormalVerifyResult:
-        """Validate the trace and generate its replay module before any process starts, then run the requested
-        steps in a temp dir that is always removed."""
+        """Run the requested ``parse`` / ``typecheck`` / ``run`` steps first (legacy order: a failed or unrunnable
+        step ends the run with the trace unevaluated); only then validate the trace and generate its replay module,
+        so an invalid trace never spawns ``test``. The steps run in a temp dir that is always removed."""
         config = self._checked(request.config)
         spec = config["spec_path"].rpartition("/")[2]
         if spec not in request.sources:
             return self._result((), None, None, (0, 0), (f"spec {spec} is not among the staged sources",))
-        replay, counts, error = self._replay(config, request.trace_text)
-        if error is not None:
-            return self._result((), None, False, counts, (error,))
-        plan = self._plan(config, spec, request, replay is not None)
         tmp = Path(tempfile.mkdtemp(prefix="factonio-quint-"))
         try:
-            for name, text in {**request.sources, **({} if replay is None else {REPLAY_MODULE: replay})}.items():
+            for name, text in request.sources.items():
                 (tmp / name).write_text(text, encoding="utf-8")
-            return self._run(plan, tmp, request, counts)
+            steps = self._run(self._plan(config, spec, request), tmp, request)
+            if not all(s.ok for s in steps) or request.trace_text is None:
+                return self._finish(steps, (0, 0), request.timeout)
+            replay, counts, error = self._replay(config, request.trace_text)
+            if error is not None:
+                return self._result(tuple(steps), _check(steps, "run"), False, counts, (error,))
+            (tmp / REPLAY_MODULE).write_text(replay, encoding="utf-8")
+            steps += self._run([("test", quint_argv("test", REPLAY_MODULE))], tmp, request)
+            return self._finish(steps, counts, request.timeout)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
     @staticmethod
-    def _replay(config: dict[str, Any], text: Optional[str]) -> tuple[Optional[str], tuple[int, int], Optional[str]]:
-        """``(replay module, (trace_count, record_count), error)`` of the JSONL ``text`` (``None``: no replay)."""
-        if text is None:
-            return None, (0, 0), None
+    def _replay(config: dict[str, Any], text: str) -> tuple[str, tuple[int, int], Optional[str]]:
+        """``(replay module, (trace_count, record_count), error)`` of the JSONL ``text``."""
         counts = (0, 0)
         try:
             parsed = parse_and_validate_trace(text, allowed_events=config["event_actions"],
@@ -93,30 +102,30 @@ class QuintFormalBackend:
             counts = (parsed["trace_count"], parsed["record_count"])
             return generate_quint_trace_replay(parsed, config), counts, None
         except ValueError as exc:
-            return None, counts, f"invalid trace: {exc}"
+            return "", counts, f"invalid trace: {exc}"
 
     @staticmethod
-    def _plan(config: dict[str, Any], spec: str, request: FormalVerifyRequest,
-              replay: bool) -> list[tuple[str, list[str]]]:
+    def _plan(config: dict[str, Any], spec: str, request: FormalVerifyRequest) -> list[tuple[str, list[str]]]:
         plan = [(sub, quint_argv(sub, spec)) for sub in ("parse", "typecheck") if request.syntax_check]
         if request.model_check:
             plan.append(("run", quint_argv("run", spec, invariants=config["invariants"],
                                            max_samples=config["max_samples"], max_steps=config["max_steps"],
                                            seed=config["seed"])))
-        if replay:
-            plan.append(("test", quint_argv("test", REPLAY_MODULE)))
         return plan
 
-    def _run(self, plan: list[tuple[str, list[str]]], tmp: Path, request: FormalVerifyRequest,
-             counts: tuple[int, int]) -> FormalVerifyResult:
+    @staticmethod
+    def _run(plan: list[tuple[str, list[str]]], tmp: Path, request: FormalVerifyRequest) -> list[FormalStep]:
+        """The steps of ``plan``, stopping at the first failed one."""
         steps: list[FormalStep] = []
         for name, argv in plan:
             steps.append(_step(name, run_process_captured(argv, tmp, request.timeout, request.env)))
             if not steps[-1].ok:
                 break
-        checks = {s.name: s.ok for s in steps}
-        errors = tuple(_step_error(s, request.timeout) for s in steps if not s.ok)
-        return self._result(tuple(steps), checks.get("run"), checks.get("test"), counts, errors)
+        return steps
+
+    def _finish(self, steps: list[FormalStep], counts: tuple[int, int], timeout: float) -> FormalVerifyResult:
+        errors = tuple(_step_error(s, timeout) for s in steps if not s.ok)
+        return self._result(tuple(steps), _check(steps, "run"), _check(steps, "test"), counts, errors)
 
     def _result(self, steps: tuple[FormalStep, ...], model_check_ok: Optional[bool], trace_ok: Optional[bool],
                 counts: tuple[int, int], errors: tuple[str, ...]) -> FormalVerifyResult:

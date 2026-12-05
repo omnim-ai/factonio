@@ -801,6 +801,30 @@ class TestFormalTraceCheckUsage(unittest.TestCase):
         self.assertEqual(code, 2, res)
         self.assertEqual(res["steps"][0]["exit_code"], 127)
 
+    def test_bad_trace_files_fail_after_the_syntax_steps_and_an_unrunnable_quint_wins(self):
+        ok = {"exit_code": 0, "timed_out": False, "stdout": "", "stderr": ""}
+        with tempfile.TemporaryDirectory(prefix="factonio-bad-trace-") as tmp:
+            bad, missing = Path(tmp) / "bad.jsonl", Path(tmp) / "missing.jsonl"
+            bad.write_text("{not json\n", encoding="utf-8")
+            for trace in (bad, missing):
+                env = {"FACTONIO_FORMAL_TRACE_JSONL": str(trace), "FACTONIO_FORMAL_TRACE_CONFIG": ""}
+                with mock.patch.object(tool._load("adapters.formal.quint"), "run_process_captured",
+                                       return_value=ok) as run:
+                    code, res = _run_tool("--config", PANEL_CONFIG_REL, "--skip-model-check", env=env)
+                self.assertEqual(code, 1, res)
+                self.assertEqual([(s["name"], s["ok"]) for s in res["steps"]], [("parse", True), ("typecheck", True)])
+                self.assertEqual([c.args[0][3] for c in run.call_args_list], ["parse", "typecheck"])
+                self.assertEqual(len(res["errors"]), 1, res)
+                self.assertTrue(res["errors"][0].startswith(f"invalid trace {trace}: "), res["errors"])
+                tv = res["trace_validation"]
+                self.assertEqual((tv["ran"], tv["ok"], tv["exit_code"], tv["trace_path"]), (True, False, None, str(trace)))
+                with tempfile.TemporaryDirectory() as empty:
+                    code, res = _run_tool("--config", PANEL_CONFIG_REL, env={**env, "PATH": empty})
+                self.assertEqual(code, 2, res)
+                self.assertEqual([(s["name"], s["exit_code"], s["ok"]) for s in res["steps"]], [("parse", 127, False)])
+                self.assertEqual((res["trace_validation"]["ran"], res["model_check"]["ran"]), (False, False))
+                self.assertTrue(res["errors"][0].startswith("quint parse failed (exit 127)"), res["errors"])
+
     def test_trace_check_reads_only_regular_traces_in_process(self):
         tool._load("adapters").register_builtin_adapters()
         config = tool._load("registries").validate_formal_config(_panel_config())
@@ -826,7 +850,9 @@ class TestFormalTraceCheckUsage(unittest.TestCase):
                 os.chdir(cwd)
             self.assertEqual(results, {"t.jsonl": True, "link.jsonl": False, "missing.jsonl": False,
                                        "bad.jsonl": False, str(outside): True})
-            self.assertEqual([c.args[0][3] for c in run.call_args_list], ["parse", "typecheck", "test"] * 2)
+            # Legacy order: parse/typecheck always run first; only readable valid traces reach `test`.
+            self.assertEqual([c.args[0][3] for c in run.call_args_list],
+                             ["parse", "typecheck", "test"] + ["parse", "typecheck"] * 3 + ["parse", "typecheck", "test"])
             outside.unlink()
             outside.symlink_to(root / "t.jsonl")
             with self.assertRaises(OSError):

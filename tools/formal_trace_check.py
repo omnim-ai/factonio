@@ -13,7 +13,7 @@ Dispatches on the trace config's optional `backend` (`quint` when omitted) throu
 `registries.FORMAL_BACKEND_REGISTRY`; the `quint` backend (`adapters/formal/quint.py`) runs the pinned
 `npx --yes @informalsystems/quint@0.35.0` with `--backend typescript` (no Java, no Apalache, no binary download)
 inside a throwaway `factonio-quint-*` temp directory: `parse` -> `typecheck` -> `run` (model check) -> `test` (trace
-replay); an invalid trace is rejected before any process starts. The checkout is never written. The trace is
+replay); the trace is validated (an invalid one fails without `test`) only once the earlier steps pass. The checkout is never written. The trace is
 `--trace`, else `$FACTONIO_FORMAL_TRACE_JSONL`, else (with `--self-trace-panel`) 5 real traces emitted from
 `verification.aggregate_panel_verdicts`.
 `--self-trace-fast-path` replays `$FACTONIO_FAST_PATH_TRACE_JSONL` when set, else 5 real traces emitted from
@@ -42,6 +42,7 @@ sys.dont_write_bytecode = True
 REPO_ROOT = Path(__file__).resolve().parent.parent
 _PKG = "_factonio_formal_standalone"
 EXIT_PASS, EXIT_FAIL, EXIT_USAGE = 0, 1, 2
+_INVALID_TRACE = "invalid trace: "  # the formal backends' invalid-trace error prefix
 
 # (trace_id, steps): `add_lane` appends a lane; `resolve_pending_lane` completes the first pending lane.
 PANEL_SCENARIOS: tuple[tuple[str, tuple[tuple[str, dict[str, str]], ...]], ...] = (
@@ -454,8 +455,9 @@ def _receipt(config: Any, engine: str, trace_path: Optional[str]) -> dict[str, A
     }
 
 
-def _apply(receipt: dict[str, Any], result: Any) -> None:
-    """Map a `ports.FormalVerifyResult` onto the receipt (a check "ran" once its result is known)."""
+def _apply(receipt: dict[str, Any], result: Any, trace_path: Optional[str]) -> None:
+    """Map a `ports.FormalVerifyResult` onto the receipt (a check "ran" once its result is known); an invalid-trace
+    error names ``trace_path``."""
     exits = {step.name: step.exit_code for step in result.steps}
     receipt["steps"] = [{"name": s.name, "exit_code": s.exit_code, "ok": s.ok} for s in result.steps]
     if result.model_check_ok is not None:
@@ -463,7 +465,9 @@ def _apply(receipt: dict[str, Any], result: Any) -> None:
     if result.trace_ok is not None:
         receipt["trace_validation"].update({"ran": True, "ok": result.trace_ok, "exit_code": exits.get("test"),
                                             "trace_count": result.trace_count, "record_count": result.record_count})
-    receipt.update({"ok": result.ok, "formal_backend": result.backend, "errors": list(result.errors)})
+    errors = [f"invalid trace {trace_path}: {e[len(_INVALID_TRACE):]}" if e.startswith(_INVALID_TRACE) else e
+              for e in result.errors]
+    receipt.update({"ok": result.ok, "formal_backend": result.backend, "errors": errors})
 
 
 def _verify(config: Any, args: argparse.Namespace, trace_path: Optional[str]) -> tuple[dict[str, Any], bool]:
@@ -472,21 +476,23 @@ def _verify(config: Any, args: argparse.Namespace, trace_path: Optional[str]) ->
     backend = registries.FORMAL_BACKEND_REGISTRY.get(config.backend)
     sources = _sources(config.options["spec_path"], backend.spec_suffix)
     receipt = _receipt(config, backend.engine, trace_path)
-    text = None
+    text, unreadable = None, None
     if trace_path is not None:
         try:
             text = _trace_text(trace_path)
-        except (OSError, UnicodeDecodeError) as exc:
-            receipt["trace_validation"].update({"ran": True, "ok": False})
-            receipt["errors"].append(f"invalid trace {trace_path}: {exc}")
-            return receipt, False
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            unreadable = f"invalid trace {trace_path}: {exc}"
+    # An unreadable trace still runs the syntax / model steps first (legacy order); it fails only once they pass.
     request = ports.FormalVerifyRequest(config, sources, text, not args.skip_model_check, True, args.timeout,
                                         {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
     try:
         result = backend.verify(request)
     except ports.FormalBackendError as exc:
         raise UsageError(str(exc)) from exc
-    _apply(receipt, result)
+    _apply(receipt, result, trace_path)
+    if unreadable is not None and result.ok:
+        receipt["trace_validation"].update({"ran": True, "ok": False})
+        receipt.update({"ok": False, "errors": [unreadable]})
     return receipt, result.unrunnable
 
 

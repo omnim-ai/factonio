@@ -18,7 +18,7 @@ from .ports import (
 from .validators import is_local_only_entry, validate_cache_env, validate_regenerable_dirs, validate_runner_rel_path
 # `harness_profiles` (Pure Core, one consumer) reaches Foundation only through this module, so the Stable
 # Dependencies check keeps it at a single efferent component: it imports these names from here.
-from .vocabulary import CAPABILITY_CATEGORIES, FORGE_IDS, HOOK_KINDS, QUINT_RUN_COMMAND as QUINT_RUN_COMMAND
+from .vocabulary import CAPABILITY_CATEGORIES, FORGE_IDS, HOOK_KINDS, QUINT_RUN_COMMAND as QUINT_RUN_COMMAND, scrub_public
 
 T = TypeVar("T")
 
@@ -286,7 +286,7 @@ def validate_formal_config(value: Any) -> FormalBackendConfig:
     raw = dict(value)
     backend_id = raw.pop("backend", DEFAULT_FORMAL_BACKEND)
     _require(isinstance(backend_id, str) and FORMAL_BACKEND_REGISTRY.has(backend_id),
-             f"formal trace config backend must be one of {', '.join(ids)}")
+             f"formal trace config backend must be one of {', '.join(ids)}; got {scrub_public(backend_id)!r}")
     config = FORMAL_BACKEND_REGISTRY.get(backend_id).validate_config(raw)
     _require(isinstance(config, FormalBackendConfig) and config.backend == backend_id,
              f"formal_backend adapter {backend_id!r} returned a config for another backend")
