@@ -308,12 +308,24 @@ class EnvRunnerError(RuntimeError):
     """An `EnvRunner` cannot open a session or run a command safely (missing tool, unsafe or malformed config)."""
 
 
-def _thaw(value: Any) -> Any:
+_MAX_OPTION_DEPTH = 32
+
+
+def _check_depth(depth: int) -> int:
+    """``depth + 1``, else ``ValueError`` once nested options pass `_MAX_OPTION_DEPTH` (never ``RecursionError``)."""
+    if depth >= _MAX_OPTION_DEPTH:
+        raise ValueError("formal options exceed maximum nesting depth")
+    return depth + 1
+
+
+def _thaw(value: Any, depth: int = 0) -> Any:
     """A plain JSON-shaped copy: mappings become ``dict`` and tuples / lists become ``list``, recursively."""
     if isinstance(value, Mapping):
-        return {k: _thaw(v) for k, v in value.items()}
+        depth = _check_depth(depth)
+        return {k: _thaw(v, depth) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
-        return [_thaw(v) for v in value]
+        depth = _check_depth(depth)
+        return [_thaw(v, depth) for v in value]
     return value
 
 
@@ -327,12 +339,14 @@ def _keyed_options(ident: Any, options: Any, what: str, key: str) -> Mapping[str
     return MappingProxyType(dict(options))
 
 
-def _deep_freeze(value: Any) -> Any:
+def _deep_freeze(value: Any, depth: int = 0) -> Any:
     """A detached read-only copy: mappings become ``MappingProxyType`` and lists / tuples ``tuple``, recursively."""
     if isinstance(value, Mapping):
-        return MappingProxyType({k: _deep_freeze(v) for k, v in value.items()})
+        depth = _check_depth(depth)
+        return MappingProxyType({k: _deep_freeze(v, depth) for k, v in value.items()})
     if isinstance(value, (list, tuple)):
-        return tuple(_deep_freeze(v) for v in value)
+        depth = _check_depth(depth)
+        return tuple(_deep_freeze(v, depth) for v in value)
     return value
 
 

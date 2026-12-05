@@ -306,6 +306,8 @@ class TestImportGraph(unittest.TestCase):
         self.assertEqual(_report_io_calls(launchers), ["4: git_cli.run_gh", "5: git_cli.run_git",
                                                        "6: git_cli.run_process_captured", "7: git_cli.run_command",
                                                        "8: git_cli.run_glab"])
+        reexported = "from ...ports import Path\nPath('x').read_bytes()\n"
+        self.assertEqual(_report_io_calls(reexported), ["2: ...ports.Path"])
         aliased = "import os as o\no.execv('x', [])\no.posix_spawnp('x')\no.forkpty()\no.spawnl(0, 'x')\no.getcwd()\n"
         self.assertEqual(_spawn_violations(aliased), ["2: os.execv", "3: os.posix_spawnp", "4: os.forkpty",
                                                       "5: os.spawnl"])
@@ -639,7 +641,8 @@ def _str_typed(node: ast.AST | None) -> bool:
 def _report_io_calls(source: str) -> list[str]:
     """File, process and `git_cli` launcher calls a zero-I/O Report Parser must not make (aliases resolved)."""
     banned = _FILE_CALLS | _PROCESS_CALLS | _GIT_CLI_LAUNCHERS
-    return [f"{call.lineno}: {name}" for call, name in _resolved_calls(source) if name in banned]
+    return [f"{call.lineno}: {name}" for call, name in _resolved_calls(source)
+            if name in banned or _dotted(call.func) in banned]
 
 
 def _spawn_violations(source: str) -> list[str]:

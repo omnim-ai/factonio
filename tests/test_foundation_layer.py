@@ -1014,6 +1014,23 @@ class TestReportAndFormalPorts(unittest.TestCase):
         runtime = EnvRunnerConfig("host", {"a": shallow})
         self.assertIs(runtime.options["a"], shallow)
 
+    def test_formal_config_options_nesting_is_bounded(self):
+        from factonio.ports import _MAX_OPTION_DEPTH, FormalBackendConfig
+
+        def nest(levels, leaf):
+            value = leaf
+            for i in range(levels):
+                value = {"k": value} if i % 2 else [value]
+            return value
+
+        legit = FormalBackendConfig("tlc", {"o": nest(4, "x")})
+        self.assertEqual(legit.to_dict(), {"backend": "tlc", "o": nest(4, "x")})
+        edge = {"o": nest(_MAX_OPTION_DEPTH - 1, "x")}
+        self.assertEqual(FormalBackendConfig("tlc", edge).to_dict(), {"backend": "tlc", **edge})
+        for levels in (_MAX_OPTION_DEPTH, 5000):
+            with self.assertRaisesRegex(ValueError, "maximum nesting depth"):
+                FormalBackendConfig("tlc", {"o": nest(levels, "x")})
+
     def test_ports_conform_and_registries_are_wired_through_the_adapters_package(self):
         from factonio import adapters, ports, registries
 
