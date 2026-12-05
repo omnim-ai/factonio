@@ -56,6 +56,8 @@ module _factonio_trace_replay {
 
 ## Commands
 
+Factonio's own dogfood commands (another Repository wraps the same checks in its `formal_spec` hook):
+
 ```bash
 # Model check + replay 5 real traces emitted from verification.aggregate_panel_verdicts (exit 0)
 python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --self-trace-panel --json
@@ -68,6 +70,25 @@ hermes factonio harness verify-trace . --config .factonio/formal/panel_consensus
 ```
 
 `tools/formal_trace_check.py` runs `parse -> typecheck -> run -> test` in a `factonio-quint-*` temp dir (removed afterwards; the checkout is never written). Trace source precedence: `--trace`, then `$FACTONIO_FORMAL_TRACE_JSONL`, then `--self-trace-panel`. The `formal_spec` hook receives its `trace_config` as `$FACTONIO_FORMAL_TRACE_CONFIG` (also the tool's default `--config`). Exit `0` pass, `1` model / trace violation or invalid JSONL, `2` invalid arguments / config or an unrunnable verifier (`126` / `127` / timeout). The same replay is `factonio_bootstrap_verify(action="verify-trace", config_path=..., trace_path=...)`.
+
+## TLC backend (`backend: "tlc"`)
+
+The trace config's optional `backend` selects the Formal Backend: `quint` (default when omitted, every config above) or the opt-in `tlc`. A `tlc` config takes the same `invariants`, `state_vars`, `set_vars`, `event_actions`, `max_samples`, `max_steps` and `seed`, plus optional `init` / `next` (TLA+ operator names, default `Init` / `Next`); it has no `stutter_action`.
+
+```json
+{
+  "schema_version": 1, "backend": "tlc",
+  "spec_path": ".factonio/formal/counter.tla", "module": "counter", "init": "Init", "next": "Next",
+  "invariants": ["TypeOK"], "state_vars": ["count"], "event_actions": {"init": [], "Inc": []},
+  "max_samples": 500, "max_steps": 8, "seed": 42
+}
+```
+
+- `spec_path` is a `.tla` file whose stem equals `module`; identifiers are TLA+ identifiers (no reserved words, no `_ft_` prefix).
+- Tools: `$FACTONIO_TLA2TOOLS_JAR` must be an absolute path to `tla2tools.jar` and `java` must be on `PATH`; Factonio never downloads either.
+- Steps `sany` (parse), `tlc` (bounded simulation: `-simulate num=<max_samples> -depth <max_steps> -seed <seed>` checking every invariant) and `replay` (one TLC run per JSONL trace through a generated replay module). The receipt's `backend` is `"tlc"`.
+- Fail closed: a diverging trace (TLC deadlock, exit 11), an invariant violation (exit 12), any other non-zero exit, or a replay whose output lacks `<n> distinct states found` with `n` at least the trace's record count (the recorded `init` matches no initial state) rejects the trace (tool exit `1`). An unset, relative, missing or non-regular-file jar, a missing `java` (`126` / `127`) or a timeout is unrunnable (tool exit `2`). An invalid trace is rejected before any process starts.
+- Files are staged in a throwaway `factonio-tlc-*` temp dir (TLC writes `*_TTrace_*.tla` into its working directory); the checkout is never written.
 
 ## Drift classifier
 

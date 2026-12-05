@@ -23,7 +23,7 @@ Deliver one scoped, tested Change for independent Verify.
 
 ### 1. Orient in the Worktree
 
-Confirm `git status` and `git branch --show-current`; read the Unit, `spec.md`, and `AGENTS.md`/contributing guides.
+Confirm `git status`/branch; read the Unit, `spec.md`, and `AGENTS.md`/contributing guides.
 
 **Brownfield/external Repositories:** the target Repository's `AGENTS.md`, contributing guides, and idioms govern; apply Pure Core vs Thin Shell, DB-level constraints, and git `-z` plumbing only where relevant to the diff and stack, never Factonio-internal conventions over idiomatic Rails, Django, React, Go, or Rust.
 
@@ -31,7 +31,7 @@ Confirm `git status` and `git branch --show-current`; read the Unit, `spec.md`, 
 
 ### 1b. Crash-Pickup Protocol
 
-On a Retry, first inspect prior Retries/comments (`kanban_show`), `git status`, `git log origin/<base>..HEAD`, the remote branch, and any open PR (`gh pr list --head <branch>`).
+On a Retry, first inspect prior Retries/comments (`kanban_show`), `git status`, `git log origin/<base>..HEAD`, the remote branch, and any open PR (forge: `gh pr list --head <branch>`).
 
 - **Resume** when the state is coherent (builds, tests run, PR matches); never open a second PR.
 - **Cold-restart** when state is corrupted or circular: comment why, reset to `origin/<base>`, redo the Unit, reuse the PR with `--force-with-lease`.
@@ -40,7 +40,7 @@ Working rules: **Idempotency** (check before creating anything); **Minimize Read
 
 ### 2. Build and Verify Locally
 
-Write failing tests first; run targeted, then full test, build, and lint suites.
+Write failing tests first; run targeted, then full test/build/lint suites.
 
 **Smallest-complete-change ladder** (first rung that fully works): (1) skip if unnecessary, (2) reuse a Repository helper/component/pattern, (3) stdlib/platform feature unless the Repository has its own, (4) installed dependency, (5) one readable line, (6) minimum working code.
 
@@ -88,7 +88,7 @@ When the Card lists `Target base branch` (often with `Stack parent Change`), use
 
 With `Publish policy: ask`, nothing leaves this machine unapproved:
 
-- Commit locally, run local checks; **NEVER run `git push` or `gh pr create`** (or `factonio_publish_change`).
+- Commit locally, run local checks; **NEVER run `git push` or `gh pr create`** (or `glab mr create`, `factonio_publish_change`).
 - Put the PR title and a `<= 40`-line briefing in metadata: `branch`, `base_branch`, `head_sha` (full `git rev-parse HEAD`), `pr_title`, and `pr_body`.
 - **Local-only Retries:** commit fixes on the same branch (no push), re-run checks, report the new `head_sha`; never rewrite history verifiers saw unless asked.
 
@@ -99,11 +99,11 @@ Skip for `publish_policy: ask` (§2d).
 1. Commit intended files; `git push -u origin HEAD`.
 2. If no Change exists, `gh pr create --repo <owner/repo> --base <base> --title "<title>" --body-file <briefing.md>` (GitLab: Card's `glab mr create`); on a Retry push to the same branch, comment what changed.
 3. Capture its number, URL, and `head_sha` once via `factonio_change_gate(repo, change_id)`.
-4. **Never sleep-poll pending CI:** complete once pushed. On a CI-fix Retry, read `gh run view <id> --log-failed`, fix, push, complete.
+4. **Never sleep-poll pending CI:** complete once pushed. On a CI-fix Retry, read `gh run view <id> --log-failed` (GitLab: `glab ci trace`), fix, push, complete.
 
 #### PR Briefing Template (<=40 lines)
 
-Keep the PR body **at most 40 lines**; drop empty headings.
+Keep the PR body **at most 40 lines**.
 
 ```markdown
 ## Why

@@ -181,6 +181,8 @@ Apply when the PR touches API routes, wire projections, or client data fetchers 
 
 ## Full metadata example
 
+For example, a Python Repository (cite the Repository's own runner, such as `npm test` or `go test`, elsewhere):
+
 ```json
 {
   "phase": "verify-code",

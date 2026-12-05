@@ -51,6 +51,27 @@ Opt in to `mise` or `devcontainer` only when the Repository already uses that en
 - Host-only boundaries: Git probes, gate-loosening detection, owner approval, hidden scenario isolation and LLM worker sessions always stay on the host; only `setup_steps`, Doctor, hooks, read-only probes and `prove-red` commands run inside the runner.
 - Any edit to `runtime` (runner or option) invalidates approval, and changing or removing a committed non-`host` runtime counts as gate loosening.
 
+### Hook `report` (opt-in)
+
+A schema-v3 hook may declare `report` when its command already writes a machine-readable report; the hook then passes only when the command exits `0` **and** the parsed report meets every effective threshold. Without `report`, the exit code alone is the gate.
+
+```json
+{"name": "lint", "kind": "static_check", "command": "npm run lint:sarif", "optional": false,
+ "report": {"parser": "sarif", "path": "reports/lint.sarif", "thresholds": {"max_warning_count": 10}}}
+```
+
+| `parser` | Hook kinds | Suffix | Default thresholds |
+| --- | --- | --- | --- |
+| `sarif` (SARIF `2.1.0`) | `static_check`, `architecture`, `code_health`, `custom`, `property_test` | `.sarif` / `.sarif.json` | `max_error_count: 0` |
+| `mutation_v2` (Stryker schema `2`) | `mutation` | `.json` | `min_mutation_score: 80`, `max_pending_count: 0` |
+| `code_health` (`code_health_check.py --json`) | `code_health` | `.json` | `max_violation_count: 0`, `max_error_count: 0`, `max_dry_failed: 0` |
+
+- `thresholds` keys are the parser's `max_<metric>` / `min_<metric>`; an explicit `null` unbounds one, and a bounded metric that is `null` fails closed. Unknown keys, negative / non-finite / boolean values, a score above 100 and a parser on the wrong hook kind are schema errors.
+- `path` is a Repository-relative file (no absolute path, `..`, globs, whitespace or Information Barrier directories; never under `.git/` or `.factonio/`) unique across hooks, with the parser's suffix.
+- Parsing runs on the host only, never inside a `mise` / `devcontainer` session: a report already present before the hook starts fails it as `stale` without running the command; the file is read without following symlinks, capped at 16 MiB, then removed. Failures are `ok: false` with `error_code` `missing`, `stale`, `unreadable`, `too_large`, `invalid` or `not_run`.
+- Adding, changing or removing any `report` changes the approval digest: the owner re-runs `hermes factonio harness approve <repo>` before Doctor or hooks run again.
+- Against the committed Harness, a removed `report`, a changed `parser` or `path`, or any weakened effective threshold (a `max_*` raised or unbounded, a `min_*` lowered or unbounded) is gate loosening; adding a report or tightening a threshold is not.
+
 ## 3. `clarify` Templates
 
 Batch independent questions into one call; put the recommended choice first.
