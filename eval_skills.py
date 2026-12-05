@@ -1548,8 +1548,8 @@ _PORTABILITY_RULES: tuple[tuple[str, re.Pattern[str], re.Pattern[str]], ...] = (
     ("github_only", re.compile(r"(?<![\w.-])gh\s+(?:pr|run|api|repo|issue|auth|release|workflow)\b"),
      re.compile(r"(?<![A-Za-z])(?:glab|gitlab|github|forges?)(?![A-Za-z])", re.IGNORECASE)),
     ("python_only", re.compile(r"(?<![\w-])pytest\b|(?<![\w-])python3\s+(?:-m\s+(?:unittest|pytest)\b|tools/)"),
-     re.compile(r"(?<![\w-])(?:e\.g\.|for example|Factonio's own|npm|bun|cargo|go test|mvn|gradle|dotnet)(?![\w-])",
-                re.IGNORECASE)),
+     re.compile(r"(?<![\w-])(?:e\.g\.|for example|Factonio's own|npm|bun|cargo|go test|mvn|gradle|dotnet)(?![\w-])"
+                r"|(?<![\w-])examples?:", re.IGNORECASE)),
 )
 
 
@@ -1577,8 +1577,8 @@ def portability_findings(text: str) -> list[dict[str, Any]]:
 
     ``github_only``: a ``gh <pr|run|api|repo|issue|auth|release|workflow>`` invocation whose scope names none of
     ``glab`` / ``GitLab`` / ``GitHub`` / ``forge``. ``python_only``: ``pytest``, ``python3 -m unittest|pytest`` or
-    ``python3 tools/`` whose scope names none of ``e.g.`` / ``for example`` / ``Factonio's own`` or a non-Python
-    runner (``npm``, ``bun``, ``cargo``, ``go test``, ``mvn``, ``gradle``, ``dotnet``).
+    ``python3 tools/`` whose scope names none of ``e.g.`` / ``for example`` / ``Example:`` / ``Factonio's own`` or a
+    non-Python runner (``npm``, ``bun``, ``cargo``, ``go test``, ``mvn``, ``gradle``, ``dotnet``).
     """
     if not isinstance(text, str):
         raise ValueError(f"skill text must be a string, got {type(text).__name__}")

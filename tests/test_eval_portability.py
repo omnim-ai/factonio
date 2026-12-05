@@ -69,8 +69,16 @@ class TestPythonOnly(unittest.TestCase):
 
     def test_lookalike_labels_do_not_exempt(self):
         for word in ("eg", "e.g", "bundle", "npmx", "cargos", "ago test", "go tests", "mvnw", "gradlew",
-                     "for examples", "Factonio's ownership"):
+                     "for examples", "Factonio's ownership", "Example", "examples :", "Counterexample:",
+                     "examplesx:", "my_example:"):
             self.assertEqual(_rules(f"run pytest -q ({word})"), [("python_only", 1)], word)
+
+    def test_explicit_example_labels_exempt_the_line(self):
+        for text in ("Example: pytest -q", "Examples: python3 -m unittest", "EXAMPLE: python3 tools/check.py",
+                     "- example: `pytest`", "pytest -q (Example:)"):
+            self.assertEqual(_rules(text), [], text)
+        self.assertEqual(_rules("Example: pytest -q\npytest -q\npython3 tools/check.py"),
+                         [("python_only", 2), ("python_only", 3)])
 
     def test_both_rules_report_separately_on_one_line(self):
         self.assertEqual(_rules("gh run view 1 && pytest"), [("github_only", 1), ("python_only", 1)])
@@ -86,6 +94,12 @@ class TestFencedScope(unittest.TestCase):
     def test_any_block_line_exempts_every_block_line(self):
         text = "Run:\n```sh\ngh pr create\nglab mr create\npytest\nnpm test\n```\n"
         self.assertEqual(_rules(text), [])
+
+    def test_an_example_label_before_the_fence_exempts_python_in_the_block(self):
+        text = "Example:\n\n```sh\npython3 tools/check.py\npytest -q\n```\npython3 tools/check.py\n"
+        self.assertEqual(_rules(text), [("python_only", 7)])
+        self.assertEqual(_rules("Examples:\n```\ngh pr list\npython3 -m unittest\n```\n"), [("github_only", 3)])
+        self.assertEqual(_rules("Example:\nProse.\n```sh\npython3 tools/check.py\n```\n"), [("python_only", 4)])
 
     def test_only_the_nearest_non_blank_line_before_the_fence_counts(self):
         text = "GitHub e.g.\nUnrelated prose.\n\n```\ngh pr list\npytest\n```\n"
@@ -144,6 +158,18 @@ class TestFindingShape(unittest.TestCase):
         found = {f.relative_to(PLUGIN_ROOT).as_posix(): eval_skills.portability_findings(f.read_text(encoding="utf-8"))
                  for f in files}
         self.assertEqual({k: v for k, v in found.items() if v}, {})
+
+
+class TestReportParserDocs(unittest.TestCase):
+    def test_public_docs_name_every_built_in_report_parser(self):
+        from factonio.registries import REPORT_PARSER_REGISTRY
+
+        names = sorted(REPORT_PARSER_REGISTRY.ids())
+        self.assertEqual(names, ["code_health", "mutation_v2", "sarif"])
+        for doc in ("ARCHITECTURE.md", "README.md", "THREAT_MODEL.md"):
+            text = (PLUGIN_ROOT / doc).read_text(encoding="utf-8")
+            for name in names:
+                self.assertIn(f"`{name}`", text, f"{doc} must name report parser {name}")
 
 
 class TestPortabilityCli(unittest.TestCase):
