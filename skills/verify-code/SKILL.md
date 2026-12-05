@@ -18,7 +18,7 @@ Audit a Change diff against the Specification before merge.
 ## Information Barrier
 
 - Read `spec.md` (if linked), a linked `runs/<workstream>/repro/` regression test (`bug` mode), the Change metadata, and its diff (the Card's `gh pr diff` / `glab mr diff`).
-- Never search for, open, or read any `holdout/` directory. Holdouts belong exclusively to Behavior Check.
+- Never search for, open, or read any `holdout/` directory. Holdouts belong to Behavior Check alone.
 - **Panel lanes:** a Card stamped `- Verification panel: \`vp_...\`` is one independent lane of a `rigor: high` Verification Panel. Review alone: never read, wait for, or echo other lanes; lanes aggregate fail-closed, so your dissenting `reject` alone blocks the merge.
 
 ## Deterministic Rungs First
@@ -39,7 +39,7 @@ A Card titled `[verify:code] <owner/repo>@<branch>` carries `branch`, `expected_
 
 - **Exact HEAD check:** `git -C <repo_path> rev-parse refs/heads/<branch>` must equal `expected_head_sha`, else `kanban_block(kind="needs_input", ...)` quoting both SHAs.
 - **Diff:** audit `git -C <repo_path> diff <base_ref>...<head_sha>`.
-- **Skip `gh pr diff` and `factonio_change_gate`:** no PR exists yet; never call `factonio_publish_change`.
+- **Skip `gh pr diff` and `factonio_change_gate`:** no forge PR exists yet; never call `factonio_publish_change`.
 - Otherwise unchanged: run tests (only targeted repros under a pinned receipt) in a scratch Worktree at `<head_sha>` (never the Build worker's), apply the whole checklist, and never search for, open, or read any `holdout/` directory. Report `branch`, `base_branch`, and `head_sha` (with `pr_number: null`).
 
 ## Review Checklist

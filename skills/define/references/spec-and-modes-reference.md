@@ -30,7 +30,7 @@ The Card lists `- Regression test artifact directory: <runs/<workstream>/repro/>
 - Run it read-only against the current base checkout and confirm a real failure (nonzero exit, not `126`/`127` or a timeout).
 - This regression test is shared with Build and Code Check. Keep hidden Holdout bug checks separate and keep both `spec.md` and `repro/` free of hidden-scenario paths or content.
 
-Record it in `spec.md`:
+Record it in `spec.md` (for example, a Python Repository; use its own runner, such as `npm test` or `go test`):
 
 ```markdown
 ## Failing Regression Test
@@ -190,7 +190,7 @@ Log the gap Verdict with `factonio_log_decision` (phase `escape`, evidence = gat
 }
 ```
 
-`holdout_count` is an integer only: never put scenario paths or names in metadata. `planned_units` is an integer `>= 1` equal to the number of Units planned in `spec.md` (the length of `units`); the Dashboard shows it as the Workstream's total Unit count before every Build Card is spawned, and fails closed to unknown on any other value. For `mode: bug`, add:
+`holdout_count` is an integer only: never put scenario paths or names in metadata. `planned_units` is an integer `>= 1` equal to the number of Units planned in `spec.md` (the length of `units`); the Dashboard shows it as the Workstream's total Unit count before every Build Card is spawned, and fails closed to unknown on any other value. For `mode: bug`, add (for example, a Python Repository):
 
 ```json
 {

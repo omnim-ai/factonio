@@ -55,7 +55,7 @@ A Card may be a Retry of a crashed or reclaimed run. Before writing code, inspec
 - prior Retries and comments in `kanban_show`;
 - `git status` and `git log origin/<base>..HEAD`;
 - the remote branch;
-- any open PR for it (`gh pr list --head <branch>`).
+- any open Change for it (GitHub `gh pr list --head <branch>`; GitLab `glab mr list --source-branch <branch>`).
 
 Resume when the existing state is coherent: commits build, tests run, and the PR (if any) matches the Unit. Continue from it; never open a second PR for the same branch.
 
@@ -182,7 +182,7 @@ The Card's `## Change Publication (forge: ...)` section carries the exact create
 
 1. Stage and commit only intended files with a clear commit message.
 2. Push the branch: `git push -u origin HEAD`.
-3. Create a PR if none exists yet, using the PR briefing template:
+3. Create a PR if none exists yet, using the PR briefing template (GitHub shown; GitLab uses the Card's `glab mr create`):
    ```bash
    gh pr create --repo <owner/repo> --base <default_branch or Target base branch> --title "<concise title>" --body-file <briefing.md>
    ```
@@ -219,7 +219,7 @@ Bot triage rubric: `factonio_change_gate` marks each unresolved thread with `is_
 - Deliberate narrow error handling: catching one specific case on purpose (for example only `ENOENT` / `FileNotFoundError`) is not a "swallowed error"; widening it would hide real failures.
 - Prose-pinning contract tests first: before rewording a skill, doc, or prompt a bot flagged, run the tests that pin that prose (for example `tests/test_plugin_registration.py`) and keep every asserted phrase.
 
-Safe replies (never shell-interpolate comment text): write the reply to a file and send it by reference, so no review text is ever expanded by a shell:
+Safe replies (never shell-interpolate comment text): write the reply to a file and send it by reference, so no review text is ever expanded by a shell (GitHub shown; GitLab below):
 
 ```bash
 printf '%s' '{"body": "dismiss: fixed on tip in <sha>"}' > "$TMPDIR/reply.json"   # or build it with python3 -c 'import json; ...'
@@ -260,7 +260,7 @@ Published PR:
   "published_pr": "https://github.com/owner/repo/pull/42",
   "head_sha": "<40-char commit sha>",
   "changed_files": ["src/foo.py", "tests/test_foo.py"],
-  "checks_run": ["pytest -q"]
+  "checks_run": ["pytest -q", "npm test"]
 }
 ```
 
@@ -279,7 +279,7 @@ Local-only (`publish_policy: ask`): omit `pr_number` / `published_pr` and report
   "pr_title": "<concise title>",
   "pr_body": "<= 40-line PR briefing",
   "changed_files": ["src/foo.py", "tests/test_foo.py"],
-  "checks_run": ["pytest -q"]
+  "checks_run": ["pytest -q", "npm test"]
 }
 ```
 
@@ -298,7 +298,7 @@ Unit: Add exponential backoff to webhook retries (spec.md unit-1).
 Steps:
 1. Read spec.md and src/webhooks.py.
 2. Add test_retry_backoff in tests/test_webhooks.py (confirm it fails).
-3. Add capped backoff in src/webhooks.py; run pytest (14 passed).
-4. Commit, push, run `gh pr create`, and capture `pr_number` / `head_sha` once with `factonio_change_gate` (do not sleep-poll pending CI).
+3. Add capped backoff in src/webhooks.py; run the Repository's tests (e.g. pytest: 14 passed).
+4. Commit, push, run the Card's forge command (`gh pr create` / `glab mr create`), and capture `pr_number` / `head_sha` once with `factonio_change_gate` (do not sleep-poll pending CI).
 5. Call `kanban_complete` with pr_number, published_pr, head_sha, and changed_files.
 ```

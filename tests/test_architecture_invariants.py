@@ -504,7 +504,7 @@ def _layer(mod: str) -> int:
 
 # Numbered layers and leaked roadmap labels are retired in favour of the named layers above. The two
 # formal-spec-covered modules keep theirs until a re-proof touches them (shrink-only ratchet).
-_RETIRED_LABEL_RE = re.compile(r"\bLayer [0-4]\b|Verification Stack Phase|\bWave [2-5]\b|\bIA v2\b|Calm Signal Spine|"
+_RETIRED_LABEL_RE = re.compile(r"\bLayer [0-4]\b|Verification Stack Phase|\bWave \d+\b|\bIA v2\b|Calm Signal Spine|"
                                r"DESIGN\.md Part 2")
 RETIRED_LABEL_RATCHET: frozenset[str] = frozenset({"formal_verification.py"})
 
@@ -528,6 +528,12 @@ class TestLayeredDag(unittest.TestCase):
                  if _RETIRED_LABEL_RE.search(p.read_text(encoding="utf-8"))}
         self.assertEqual(found - RETIRED_LABEL_RATCHET, set())
         self.assertEqual(RETIRED_LABEL_RATCHET - found, set(), "stale ratchet entry, tighten RETIRED_LABEL_RATCHET")
+
+    def test_retired_label_pattern_catches_every_wave_number(self):
+        for label in ("Wave 1", "Wave 6", "Wave 10", "(Wave 42)", "Layer 0", "Layer 4"):
+            self.assertRegex(label, _RETIRED_LABEL_RE)
+        for text in ("Wave", "Waves 2", "Wave two", "Wave1", "Wave 1x", "microwave 3"):
+            self.assertNotRegex(text, _RETIRED_LABEL_RE)
 
     def test_imports_never_point_up_a_layer(self):
         upward = sorted(
@@ -898,7 +904,7 @@ TEST_SUITE_DOMAIN: dict[str, str] = {
     **_domain("dashboard-api", "dashboard_identity_and_settings", "mechanical_verify_dashboard",
               "mechanical_verify_live_progress"),
     **_domain("desktop-ui", "desktop_plugin"),
-    **_domain("eval", "eval_skills"),
+    **_domain("eval", "eval_skills", "eval_portability"),
     **_domain("formal-verification", "formal_verification", "formal_backend_contracts"),
     **_domain("foundation", "architecture_invariants", "foundation_layer", "glossary_canonical_writers",
               "glossary_read_compat", "mutation_hardening", "mutation_hardening_core",

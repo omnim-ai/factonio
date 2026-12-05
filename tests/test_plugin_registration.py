@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import unittest
+from typing import Any
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
@@ -148,6 +149,52 @@ class TestPluginRegistration(unittest.TestCase):
             finally:
                 os.environ.update({k: v for k, v in hidden.items() if v is not None})
             self.assertEqual(out["decision"]["actor"], "worker", out)
+
+    def test_eval_portability_cli_matches_the_standalone_tool(self):
+        import argparse
+        import contextlib
+        import io
+        import subprocess
+        import tempfile
+
+        from factonio.commands import register_cli
+
+        class Ctx:
+            def __init__(self) -> None:
+                self.cli: dict[str, Any] = {}
+
+            def register_cli_command(self, name: str, **kw: Any) -> None:
+                self.cli[name] = kw
+
+        def hermes(*argv: str) -> tuple[int, str]:
+            ctx = Ctx()
+            register_cli(ctx, PLUGIN_ROOT)
+            parser = argparse.ArgumentParser(prog="hermes factonio")
+            ctx.cli["factonio"]["setup_fn"](parser)
+            out, code = io.StringIO(), 0
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+                try:
+                    ctx.cli["factonio"]["handler_fn"](parser.parse_args(list(argv)))
+                except SystemExit as exc:
+                    code = int(exc.code or 0)
+            return code, out.getvalue()
+
+        def standalone(*argv: str) -> tuple[int, str]:
+            proc = subprocess.run([sys.executable, "-S", str(PLUGIN_ROOT / "tools" / "eval_skills.py"), *argv],
+                                  cwd=PLUGIN_ROOT, capture_output=True, text=True, timeout=120)
+            return proc.returncode, proc.stdout
+
+        with isolated_hermes_home(), tempfile.TemporaryDirectory() as tmp:
+            bad = os.path.join(tmp, "bad.md")
+            with open(bad, "w", encoding="utf-8") as fh:
+                fh.write("Run `gh pr checks 1` then pytest -q.\n")
+            for argv, code in (((str(PLUGIN_ROOT / "skills"), "--json"), 0), ((bad, "--json"), 1), ((bad,), 1)):
+                with self.subTest(argv=argv):
+                    self.assertEqual(hermes("eval", "portability", *argv), standalone("portability", *argv))
+                    self.assertEqual(hermes("eval", "portability", *argv)[0], code)
+            found = json.loads(standalone("portability", bad, "--json")[1])["findings"]
+        self.assertEqual([(f["rule"], f["line"]) for f in found], [("github_only", 1), ("python_only", 1)])
+        self.assertIn("portability: forge/language wording", " ".join(hermes("eval", "--help")[1].split()))
 
     def test_contributor_project_skill_discoverable_and_not_quarantined(self):
         from agent.skill_utils import is_quarantined_project_skill, iter_skill_index_files

@@ -63,6 +63,7 @@ Drop commands that deploy, publish or need secrets; they never become hooks.
 - Render both files with `factonio_bootstrap_verify(action="init", repo=<repo>, hooks=[...])` using the confirmed hooks; it writes `.factonio/harness.json` and the `.factonio/verify.md` playbook. If it wrote `schema_version: 2`, migrate it as in When to Use.
 - Add the confirmed v3 fields to `harness.json` (`schema_version: 3`): the confirmed `runtime`, `setup_steps`, `watched_files`, `cache_env`, `regenerable_dirs` (shapes in the reference).
 - Hook commands are the Repository's commands verbatim (`make test`, `npm run lint`); `setup_steps` are argv lists, never shell strings.
+- Opt-in hook `report` gates: reference §2.
 - Validate without running anything: `factonio_bootstrap_verify(action="check", repo=<repo>)`; fix every schema error.
 - Show the owner the diff; the Harness lands through review like any gate change.
 

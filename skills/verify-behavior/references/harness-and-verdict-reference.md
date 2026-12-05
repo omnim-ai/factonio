@@ -27,7 +27,7 @@ When the Card carries a `## Mechanical Verification Receipt` section naming a re
 
 ## Isolated checkout (long form)
 
-PR mode uses a default full clone (never `--depth`), so branches far behind base still check out:
+PR mode uses a default full clone (never `--depth`), so branches far behind base still check out (GitHub shown; on GitLab use `glab repo clone` and `glab mr checkout <iid>`):
 
 ```bash
 gh repo clone <owner/repo> app
@@ -35,7 +35,7 @@ cd app && gh pr checkout <pr_number>
 git rev-parse HEAD
 ```
 
-Fallback when `gh pr checkout` fails (a huge Repository cloned with `--filter=blob:none`, or a pre-existing shallow clone whose PR branch is more than 50 commits behind base): fetch the PR head ref directly and detach on it, or deepen history when the build needs it:
+Fallback when `gh pr checkout` (or `glab mr checkout`) fails (a huge Repository cloned with `--filter=blob:none`, or a pre-existing shallow clone whose PR branch is more than 50 commits behind base): fetch the PR head ref directly and detach on it, or deepen history when the build needs it:
 
 ```bash
 git fetch origin pull/<pr_number>/head && git checkout --detach FETCH_HEAD
@@ -63,7 +63,7 @@ grep -qs 'filter=lfs' .gitattributes && git lfs pull
 
 If the Repository tracks Git LFS objects but `git-lfs` is unavailable and required assets remain pointer files, list each affected scenario under `disclosed_limits` (`verified-unreachable: <surface> — git lfs pull -> <observed output>`) and return `inconclusive` (or `reject` if anything runnable failed).
 
-Local unpublished branch mode (`publish_policy: ask`): a Card titled `[verify:behavior] <owner/repo>@<branch>` (legacy `[verify:blackbox]`) has no PR yet; it gives `repo_path`, `branch`, and `head_sha`. Skip `factonio_change_gate` and `gh pr checkout`, and build an isolated scratch checkout of the exact commit from the local Repository (no network, never inside the Build worker's Worktree):
+Local unpublished branch mode (`publish_policy: ask`): a Card titled `[verify:behavior] <owner/repo>@<branch>` (legacy `[verify:blackbox]`) has no PR yet; it gives `repo_path`, `branch`, and `head_sha`. Skip `factonio_change_gate` and `gh pr checkout` / `glab mr checkout`, and build an isolated scratch checkout of the exact commit from the local Repository (no network, never inside the Build worker's Worktree):
 
 ```bash
 git clone --no-hardlinks <repo_path> app && cd app && git checkout --detach <head_sha>

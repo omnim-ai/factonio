@@ -22,16 +22,22 @@ Prove that the promises a Repository makes about a stateful core (consensus, lif
 ## 1. Author the Model
 
 1. **Pick the promise, not the code.** Write down the 3-7 safety properties the covered code promises (e.g. "only `pass` sets `merge_allowed`", "a pass needs >= 2 vendors"). Each becomes an invariant; combine them in one `safety_inv`.
-2. **Quint by default** (Node 22, no Java): put `.factonio/formal/<name>.qnt` next to the code's promise. Model state as `var`s that mirror observable outputs, one `action` per real transition (`init`, `add_lane(...)`, ...), plus `step` (nondeterministic choice) and `stutter` (all vars unchanged). Parameterized actions need an explicit `: bool =` return type in Quint 0.35. TLA+ is fine when the Repository already uses TLC; keep the same hook contract.
+2. **Quint by default** (Node 22, no Java): put `.factonio/formal/<name>.qnt` next to the code's promise. Model state as `var`s that mirror observable outputs, one `action` per real transition (`init`, `add_lane(...)`, ...), plus `step` (nondeterministic choice) and `stutter` (all vars unchanged). Parameterized actions need an explicit `: bool =` return type in Quint 0.35.
+   **Opt-in TLA+ (`backend: "tlc"`):** when the Repository already uses TLC, set `"backend": "tlc"` in the trace config (omitted means `quint`): a `.tla` spec whose stem equals `module`, optional `init` / `next` (default `Init` / `Next`), and the TLA+ tools from `$FACTONIO_TLA2TOOLS_JAR` with `java` on `PATH` (SANY parse, bounded TLC simulation, then trace replay). Same hook contract and exit codes (`0` pass, `1` violation or rejected trace, `2` unrunnable); see the reference.
 3. **Bound it explicitly:** small domains (<= 4 lanes, 3-4 vendor names) and `--max-steps 8 --max-samples 500`. Record the bounds in the hook's `bounds` (one line) so reviewers know what was not explored.
 4. **Run it with the pinned toolchain** (`--backend typescript`: zero Java/Apalache, zero binary download):
    ```bash
    npx --yes @informalsystems/quint@0.35.0 typecheck .factonio/formal/<name>.qnt
    npx --yes @informalsystems/quint@0.35.0 run --backend typescript --max-samples 500 --max-steps 8 --seed 42 --invariant safety_inv .factonio/formal/<name>.qnt
    ```
+   **TLC (`backend: "tlc"`):** model-check with the trace checker and no trace (no `--trace`, `$FACTONIO_FORMAL_TRACE_JSONL` unset): SANY parse plus bounded TLC simulation over the config's `max_samples` / `max_steps` / `seed`, using `$FACTONIO_TLA2TOOLS_JAR` and `java`; e.g. Factonio's own checker:
+   ```bash
+   python3 tools/formal_trace_check.py --config .factonio/formal/<name>_trace.json --json
+   ```
 5. **Prove the model can fail (`mutation_proof`).** Commit a deliberately broken variant `<name>_broken.qnt` that weakens exactly one promise (e.g. `lc >= 1 and vc >= 1` instead of `>= 2`). Its model check must exit nonzero with `Invariant violated`; a broken variant that passes means the invariant is vacuous.
+   For TLC, commit `<name>_broken.tla` (module `<name>_broken`) and run the step 4 TLC command with `--spec .factonio/formal/<name>_broken.tla --module <name>_broken`: it must exit `1` (TLC invariant violation, exit `12`); exit `2` is unrunnable, not a proof.
 6. **Bind the model to real code with a trace.** Emit schema-v1 JSONL boundary traces from the real implementation (one record per transition with the observed state) and replay them against the model; see [references/quint-trace-reference.md](references/quint-trace-reference.md) for the schema, the trace config and the commands. A model that never replays real traces only proves itself.
-7. **Register the hook** in `.factonio/harness.json` (mirrored in `verify.md`):
+7. **Register the hook** in `.factonio/harness.json` (mirrored in `verify.md`; the command below is e.g. Factonio's own checker):
    ```json
    {"name": "<name>-formal", "kind": "formal_spec", "optional": false,
     "command": "python3 tools/formal_trace_check.py --config .factonio/formal/<name>_trace.json --self-trace-panel --json",
@@ -94,6 +100,6 @@ Gate integrity: removing or downgrading a required `formal_spec`, dropping a `co
 
 ## Error Handling
 
-- **Quint unrunnable** (`npx` missing, exit `126` / `127`, timeout): `inconclusive` with the exact command and output; never `pass`.
+- **Quint or TLC unrunnable** (`npx` / `java` missing, unset `$FACTONIO_TLA2TOOLS_JAR`, exit `126` / `127`, timeout): `inconclusive` with the exact command and output; never `pass`.
 - **Broken variant passes:** the invariant is vacuous: `reject` and strengthen the invariant.
 - **Trace replay fails:** decide model drift vs product bug with a live replay before reporting; never edit the trace to match the model.

@@ -2028,7 +2028,7 @@ def _handle_issues(args: Any, as_json: bool, plugin_dir: Path) -> None:
 def _parser_eval(sub: Any) -> Any:
     p = sub.add_parser(
         "eval",
-        help="Blind A/B skill/model eval, Information Barrier transcript audit, or skill bloat check (offline).",
+        help="Blind A/B skill/model eval, Information Barrier transcript audit, skill bloat or portability check (offline).",
     )
     add_eval_arguments(p, json_default=argparse.SUPPRESS)
     return p
