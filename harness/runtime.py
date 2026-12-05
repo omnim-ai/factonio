@@ -1017,8 +1017,10 @@ def hook_env(hook: dict[str, Any], base_ref: Optional[str]) -> dict[str, str]:
 
 
 def selected_hooks(root: Path, hooks: Optional[list[dict[str, Any]]],
-                    kinds: Optional[list[str]]) -> list[dict[str, Any]]:
-    """Validated hooks to run (the discovered harness's when ``hooks`` is None), filtered to ``kinds``."""
+                    kinds: Optional[list[str]], manifest: Optional[dict[str, Any]] = None) -> list[dict[str, Any]]:
+    """Validated hooks to run (the discovered harness's when ``hooks`` is None), filtered to ``kinds``. A hook
+    declaring ``report`` is rejected unless the harness (the discovered one, else ``manifest``: explicit ``hooks``
+    run against the caller's discovered manifest) is a schema-v3 harness.json (`hook_report_version_errors`)."""
     bad = [k for k in kinds or [] if k not in HOOK_KINDS]
     if bad:
         raise ValueError(f"Unknown hook kind(s): {', '.join(bad)}. Allowed: {', '.join(HOOK_KINDS)}")
@@ -1026,10 +1028,10 @@ def selected_hooks(root: Path, hooks: Optional[list[dict[str, Any]]],
         info = discover_harness(root)
         if info["schema_error"]:
             raise ValueError(info["schema_error"])
-        hooks = info["hooks"]
-        version_errors = hook_report_version_errors(info["manifest"], hooks)
-        if version_errors:
-            raise ValueError(version_errors[0])
+        hooks, manifest = info["hooks"], info["manifest"]
+    version_errors = hook_report_version_errors(manifest, hooks)
+    if version_errors:
+        raise ValueError(version_errors[0])
     hook_list = validate_hooks(hooks)
     return hook_list if kinds is None else [h for h in hook_list if h["kind"] in kinds]
 
@@ -1363,7 +1365,7 @@ def run_harness_hooks(
     manifest = discover_harness(root)["manifest"]
     if cache_env is None and hooks is None:
         cache_env = effective_stack_metadata(manifest)["cache_env"]
-    hook_list = selected_hooks(root, hooks, kinds)
+    hook_list = selected_hooks(root, hooks, kinds, manifest)
     enforce_harness_approval(root, approval=approval, approval_key=approval_key, hooks=hook_list,
                              runtime=active_runtime(manifest))
     planned = [(hook, int(hook.get("timeout") or timeout)) for hook in hook_list]

@@ -214,7 +214,7 @@ class TestReportApproval(unittest.TestCase):
 
         base = compute_harness_command_digest(MANIFEST)[0]
         added = _with_report(MANIFEST)
-        self.assertEqual(extract_harness_commands(added)["hook_reports"], [{"hook": "arch", "report": {
+        self.assertEqual(extract_harness_commands(added)["hook_reports"], [{"hook": "arch", "command": "make arch", "report": {
             "parser": "sarif", "path": "out/lint.sarif", "thresholds": {
                 "max_error_count": 0.0, "max_note_count": None, "max_total_count": None, "max_warning_count": None}}}])
         digests = {compute_harness_command_digest(m)[0] for m in (
@@ -230,7 +230,8 @@ class TestReportApproval(unittest.TestCase):
         self.assertEqual(compute_harness_command_digest(removed)[0], base)
         invalid = _with_report(MANIFEST, parser="junit")
         self.assertEqual(extract_harness_commands(invalid)["hook_reports"],
-                         [{"hook": "arch", "report": {"invalid": {"parser": "junit", "path": "out/lint.sarif"}}}])
+                         [{"hook": "arch", "command": "make arch",
+                           "report": {"invalid": {"parser": "junit", "path": "out/lint.sarif"}}}])
 
     def test_required_commands_need_each_selected_hooks_report_entry(self):
         from factonio.harness.approval import evaluate_approval_match, extract_harness_commands, required_commands
@@ -247,6 +248,51 @@ class TestReportApproval(unittest.TestCase):
         other = {**hook, "report": {**REPORT, "thresholds": {"max_error_count": 4}}}
         self.assertFalse(evaluate_approval_match("f" * 64, record, required_commands=required_commands(
             hooks=[other]))[0])
+
+    def test_hook_copies_that_drop_an_approved_report_are_refused(self):
+        from factonio.harness.approval import evaluate_approval_match, extract_harness_commands, omitted_report_hooks
+
+        commands = extract_harness_commands(_with_report(MANIFEST))
+        hook = {"name": "arch", "kind": "architecture", "command": "make arch"}
+        renamed = {**hook, "name": "copy", "command": " make arch "}
+        self.assertEqual(omitted_report_hooks(commands, [hook, renamed, {**hook, "report": REPORT}, "junk"]),
+                         ["arch", "copy"])
+        self.assertEqual(omitted_report_hooks(commands, None), [])
+        self.assertEqual(omitted_report_hooks(extract_harness_commands(MANIFEST), [hook]), [])
+        self.assertEqual(omitted_report_hooks(None, [hook]), [])
+        # A report-free approved hook running the same command keeps running; only the name still binds the gate.
+        twin = copy.deepcopy(_with_report(MANIFEST))
+        twin["hooks"].append({"name": "plain", "kind": "custom", "command": "make arch"})
+        shared = extract_harness_commands(twin)
+        self.assertEqual(omitted_report_hooks(shared, [twin["hooks"][2], renamed, hook]), ["arch"])
+        record = {"digest": "f" * 64, "commands": commands}
+        self.assertEqual(evaluate_approval_match("f" * 64, record, required_commands=["make arch"], hooks=[hook]),
+                         (False, "hook(s) 'arch' omit the `report` their approved form declares"))
+
+    def test_explicit_hook_copies_without_the_approved_report_never_run(self):
+        from factonio import harness
+        from factonio.harness.approval import _recheck, require_harness_approved
+
+        with isolated_hermes_home() as home:
+            marks = home / "m"
+            repo = _harness_repo(home, marks)
+            path = repo / ".factonio" / "harness.json"
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            manifest["hooks"][0]["report"] = REPORT
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            _commit_all(repo, "report")
+            approve_test_repo(repo)
+            stripped = {k: v for k, v in manifest["hooks"][0].items() if k != "report"}
+            verdict = require_harness_approved(repo)
+            self.assertTrue(verdict["approved"])
+            for copy_ in (stripped, {**stripped, "name": "renamed"}):
+                for held in (None, verdict):
+                    with self.subTest(name=copy_["name"], held=held is not None):
+                        with self.assertRaisesRegex(harness.HarnessApprovalError, "omit the `report`"):
+                            harness.run_harness_hooks(repo, hooks=[copy_], approval=held)
+                        self.assertEqual(_markers(marks), [])
+                self.assertFalse(_recheck(verdict, {"hooks": [copy_]})["approved"])
+            self.assertTrue(_recheck(verdict, {"hooks": [manifest["hooks"][0]]})["approved"])
 
     def test_editing_a_report_blocks_hooks_until_re_approved(self):
         from factonio import harness

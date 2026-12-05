@@ -348,10 +348,19 @@ def _validate_single_hook(raw: Any, idx: int, seen: set[str]) -> dict[str, Any]:
             raise ValueError(f"hooks[{idx}].timeout must be an integer from 1 to {MAX_HOOK_TIMEOUT} (seconds)") from None
     if raw.get("description"):
         hook["description"] = str(raw["description"])
+    reject_unknown_hook_keys(raw, f"hooks[{idx}] ({name})")
     hook.update(validate_hook_metadata(raw, kind, f"hooks[{idx}] ({name})"))
     if "report" in raw:
         hook["report"] = validate_hook_report(raw["report"], kind, f"hooks[{idx}] ({name})")
     return hook
+
+
+def reject_unknown_hook_keys(raw: Mapping[Any, Any], label: str) -> None:
+    """``ValueError`` naming every key of ``raw`` outside `HOOK_KEYS`: never silently drop an unsupported gate."""
+    unknown = sorted(repr(key) for key in raw if key not in HOOK_KEYS)
+    if unknown:
+        raise ValueError(f"{label} has unknown key(s) {', '.join(unknown)}; allowed: {', '.join(HOOK_KEYS)} "
+                         "(this Factonio version does not support them)")
 
 
 def validate_hook_report(value: Any, kind: str, label: str) -> dict[str, Any]:
@@ -397,7 +406,10 @@ def hook_report_version_errors(manifest: Any, hooks: Any, label: str = "hooks") 
     version = manifest.get("schema_version") if isinstance(manifest, Mapping) else None
     if type(version) is int and version == 3:
         return []
-    items = hooks if isinstance(hooks, list) else []
+    try:
+        items = _parse_hooks_input(hooks)
+    except ValueError:  # `validate_hooks` reports the parse error itself
+        return []
     return [f"{label}[{idx}].report requires a schema_version 3 harness.json ({MIGRATE_HINT})"
             for idx, hook in enumerate(items) if isinstance(hook, dict) and "report" in hook]
 
@@ -415,6 +427,10 @@ MUTATION_META_KEYS: tuple[str, ...] = ("manifest_path", "min_kill_rate", "max_mu
 HOOK_META_KEYS: tuple[str, ...] = tuple(dict.fromkeys(
     (*FORMAL_SPEC_META_KEYS, *FORMAL_SPEC_OPTIONAL_META_KEYS, *VISUAL_META_KEYS, *CODE_HEALTH_META_KEYS,
      *MUTATION_META_KEYS)))
+# Every key a hook may declare: any other key is rejected rather than silently dropped, so a gate a newer Factonio
+# adds (like `report`) can never run ungated on a version that does not know it.
+HOOK_KEYS: tuple[str, ...] = ("name", "kind", "command", "optional", "timeout", "description", "report",
+                              *HOOK_META_KEYS)
 META_OWNERS: dict[str, tuple[str, ...]] = {
     **{k: ("formal_spec",) for k in (*FORMAL_SPEC_META_KEYS, *FORMAL_SPEC_OPTIONAL_META_KEYS)},
     **{k: ("visual_diff",) for k in VISUAL_META_KEYS},

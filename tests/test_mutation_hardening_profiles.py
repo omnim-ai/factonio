@@ -8,6 +8,7 @@ injected mutant, so it stays pure in-memory (stdlib `unittest` + `factonio` pure
 
 from __future__ import annotations
 
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -726,6 +727,19 @@ class TestHarnessSchemaReportHardening(unittest.TestCase):
         self.assertEqual(hs.version_key_errors(v2), [f"harness.json `runtime` requires schema_version 3 "
                                                      f"({hs.MIGRATE_HINT})", *(f"harness.json hooks{w[1:]}"
                                                                               for w in want)])
+        self.assertEqual(hs.hook_report_version_errors(None, json.dumps(hooks), "L"), want)
+        self.assertEqual(hs.hook_report_version_errors(None, "{bad", "L"), [])
+        self.assertEqual(hs.hook_report_version_errors(None, None, "L"), [])
+
+    def test_unknown_hook_keys_are_rejected_with_the_allowed_list(self) -> None:
+        self.assertEqual(hs.HOOK_KEYS, ("name", "kind", "command", "optional", "timeout", "description", "report",
+                                        *hs.HOOK_META_KEYS))
+        with self.assertRaises(ValueError) as ctx:
+            hs.validate_hooks([self._hook(), self._hook("u", zeta=1, alpha=None)])
+        self.assertEqual(str(ctx.exception), f"hooks[1] (u) has unknown key(s) 'alpha', 'zeta'; allowed: "
+                                             f"{', '.join(hs.HOOK_KEYS)} (this Factonio version does not support them)")
+        self.assertEqual(hs.validate_hooks([self._hook(description="d", timeout=3)])[0],
+                         self._hook(description="d", timeout=3, optional=False))
 
 
 if __name__ == "__main__":

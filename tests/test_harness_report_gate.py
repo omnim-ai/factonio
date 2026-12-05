@@ -38,6 +38,13 @@ def _sarif(*levels: str, message: str = "boom") -> str:
     return json.dumps({"version": "2.1.0", "runs": [{"results": results}]})
 
 
+def _v3_repo(home: Path) -> Path:
+    """`_make_repo` with a schema-v3 `.factonio/harness.json` (no hooks): explicit ``report`` hooks may run on it."""
+    repo = _make_repo(home)
+    _write(repo, ".factonio/harness.json", json.dumps({"schema_version": 3, "hooks": []}))
+    return repo
+
+
 def _write_hook(rel: str, text: str, *, exit_code: int = 0, sleep: float = 0) -> list[str]:
     """An argv hook that writes ``text`` to ``rel`` (parents created), optionally sleeps, then exits ``exit_code``."""
     code = (f"import os, sys, time; p = {rel!r}; os.makedirs(os.path.dirname(p) or '.', exist_ok=True); "
@@ -60,7 +67,7 @@ class TestReportHookGate(unittest.TestCase):
 
     def test_passing_report_passes_and_is_removed_so_reruns_are_idempotent(self):
         with isolated_hermes_home() as home:
-            repo = _make_repo(home)
+            repo = _v3_repo(home)
             hook = self._hook(_write_hook("out/lint.sarif", _sarif("warning", "note")))
             for _ in range(2):
                 res = self._run(repo, hook)
@@ -76,7 +83,7 @@ class TestReportHookGate(unittest.TestCase):
 
     def test_threshold_violation_fails_and_a_passing_report_never_overrides_a_failing_exit(self):
         with isolated_hermes_home() as home:
-            repo = _make_repo(home)
+            repo = _v3_repo(home)
             bad = self._run(repo, self._hook(_write_hook("out/lint.sarif", _sarif("error", "error"))))
             entry = bad["results"][0]
             self.assertEqual((bad["ok"], entry["ok"], entry["exit_code"], entry["report"]["ok"]), (False, False, 0, False))
@@ -95,7 +102,7 @@ class TestReportHookGate(unittest.TestCase):
 
     def test_stale_report_skips_the_command_and_keeps_the_file(self):
         with isolated_hermes_home() as home:
-            repo = _make_repo(home)
+            repo = _v3_repo(home)
             _write(repo, "out/lint.sarif", "stale bytes")
             marker = home / "ran"
             hook = self._hook([sys.executable, "-c", f"open({str(marker)!r}, 'w').close()"])
@@ -117,7 +124,7 @@ class TestReportHookGate(unittest.TestCase):
 
         cap = REPORT_PARSER_REGISTRY.get("sarif").max_bytes
         with isolated_hermes_home() as home:
-            repo = _make_repo(home)
+            repo = _v3_repo(home)
             big = [sys.executable, "-c", f"import os; os.makedirs('out', exist_ok=True); "
                                          f"f = open('out/lint.sarif', 'wb'); f.truncate({cap + 1})"]
             cases = (("missing", [sys.executable, "-c", "pass"], 60),
@@ -135,21 +142,19 @@ class TestReportHookGate(unittest.TestCase):
 
     def test_symlinked_leaf_or_parent_and_non_regular_reports_are_unreadable(self):
         with isolated_hermes_home() as home:
-            repo = _make_repo(home)
+            repo = _v3_repo(home)
             outside = home / "outside"
             outside.mkdir()
             (outside / "lint.sarif").write_text(_sarif(), encoding="utf-8")
-            leaf = [sys.executable, "-c", f"import os; os.makedirs('out'); os.symlink({str(outside / 'lint.sarif')!r}, "
-                                          "'out/lint.sarif')"]
             parent = [sys.executable, "-c", f"import os; os.symlink({str(outside)!r}, 'out')"]
             directory = [sys.executable, "-c", "import os; os.makedirs('out/lint.sarif')"]
             fifo = [sys.executable, "-c", "import os; os.makedirs('out'); os.mkfifo('out/lint.sarif')"]
-            for name, command in (("leaf", leaf), ("parent", parent), ("directory", directory), ("fifo", fifo)):
+            for name, command in (("parent", parent), ("directory", directory), ("fifo", fifo)):
                 with self.subTest(name=name):
                     entry = self._run(repo, self._hook(command))["results"][0]
                     self.assertEqual((entry["ok"], entry["report"]["error_code"]), (False, "unreadable"))
                     self.assertEqual((outside / "lint.sarif").read_text(encoding="utf-8"), _sarif())
-                    self.assertTrue(os.path.lexists(repo / "out"))  # links, dirs and FIFOs are never removed
+                    self.assertTrue(os.path.lexists(repo / "out"))  # parent links, dirs and FIFOs are never removed
                     pre = self._run(repo, self._hook(_write_hook("out/lint.sarif", _sarif())))["results"][0]
                     self.assertIn(pre["report"]["error_code"], ("stale", "unreadable"))
                     self.assertIsNone(pre["exit_code"])
@@ -160,10 +165,50 @@ class TestReportHookGate(unittest.TestCase):
                         shutil.rmtree(out)
             self.assertEqual(sorted(p.name for p in outside.iterdir()), ["lint.sarif"])
 
+    def test_explicit_report_hooks_need_a_schema_v3_harness_json(self):
+        from factonio.harness import run_harness_hooks
+
+        with isolated_hermes_home() as home:
+            marker = home / "ran"
+            hook = self._hook([sys.executable, "-c", f"open({str(marker)!r}, 'w').close()"])
+            for name, path, text in (("v2", "harness.json", json.dumps({"schema_version": 2, "hooks": []})),
+                                     ("verify_md", "verify.md", "# Verification Playbook\n"),
+                                     ("json_string", "harness.json", json.dumps({"schema_version": 2}))):
+                with self.subTest(name=name):
+                    repo = _make_repo(home, name)
+                    _write(repo, f".factonio/{path}", text)
+                    hooks: Any = json.dumps([hook]) if name == "json_string" else [hook]
+                    with self.assertRaisesRegex(ValueError, r"hooks\[0\]\.report requires a schema_version 3"):
+                        run_harness_hooks(repo, hooks=hooks)
+                    self.assertFalse(marker.exists())
+                    plain = {k: v for k, v in hook.items() if k != "report"}
+                    self.assertTrue(run_harness_hooks(repo, hooks=[plain])["ok"])
+                    marker.unlink()
+
+    def test_hook_created_leaf_symlink_is_unlinked_without_touching_its_target(self):
+        with isolated_hermes_home() as home:
+            repo = _v3_repo(home)
+            target = home / "outside.sarif"
+            target.write_bytes(_sarif("error").encode())
+            before = target.read_bytes()
+            marker = home / "ran"
+            link = [sys.executable, "-c", f"import os; os.makedirs('out', exist_ok=True); open({str(marker)!r}, 'a')"
+                                          f".write('x'); os.symlink({str(target)!r}, 'out/lint.sarif')"]
+            for run in (1, 2):
+                with self.subTest(run=run):
+                    res = self._run(repo, self._hook(link))
+                    entry = res["results"][0]
+                    self.assertFalse(res["ok"])
+                    self.assertEqual((entry["exit_code"], entry["report"]["error_code"]), (0, "unreadable"))
+                    self.assertEqual(target.read_bytes(), before)
+                    self.assertFalse(os.path.lexists(repo / "out" / "lint.sarif"))
+                    self.assertTrue((repo / "out").is_dir())
+                    self.assertEqual(marker.read_text(encoding="utf-8"), "x" * run)  # the rerun ran: never stale
+
     def test_undefined_metric_fails_a_bound_and_null_unbounds_it(self):
         empty = json.dumps({"schemaVersion": "2", "files": {}})
         with isolated_hermes_home() as home:
-            repo = _make_repo(home)
+            repo = _v3_repo(home)
             hook = {"name": "mut", "kind": "mutation", "command": _write_hook("out/m.json", empty),
                     "report": {"parser": "mutation_v2", "path": "out/m.json"}}
             entry = self._run(repo, hook)["results"][0]
@@ -175,7 +220,7 @@ class TestReportHookGate(unittest.TestCase):
 
     def test_findings_are_capped_scrubbed_and_hooks_without_report_are_unchanged(self):
         with isolated_hermes_home() as home:
-            repo = _make_repo(home)
+            repo = _v3_repo(home)
             plain = {"name": "plain", "kind": "custom", "command": "echo fine"}
             res = self._run(repo, plain, self._hook(_write_hook("out/lint.sarif", _sarif(
                 *["warning"] * 25, message="see holdout/s1.md\nnext"))))
@@ -194,7 +239,7 @@ class TestReportHookGate(unittest.TestCase):
         from factonio.harness.mechanical_checks import hook_evidence, optional_hook_evidence
 
         with isolated_hermes_home() as home:
-            repo = _make_repo(home)
+            repo = _v3_repo(home)
             res = self._run(repo, self._hook(_write_hook("out/lint.sarif", _sarif("error"))),
                             {**self._hook(_write_hook("out/o.sarif", _sarif())), "name": "opt", "optional": True,
                              "report": {"parser": "sarif", "path": "out/o.sarif"}})
@@ -342,6 +387,12 @@ class TestReportGateLoosening(unittest.TestCase):
              ["replaces its committed `report` with an invalid one"]),
             (_rh(SARIF), _rh(SARIF, kind="mutation"), ["replaces its committed `report` with an invalid one"]),
             (_rh({"parser": "junit", "path": "x"}), _rh(SARIF), ["changes its committed (invalid) `report`"]),
+            (_rh({**SARIF, "thresholds": {"max_error_count": True}}), _rh({**SARIF, "thresholds": {"max_error_count": 1}}),
+             ["changes its committed (invalid) `report`"]),  # type-sensitive: True is not 1
+            (_rh({**SARIF, "thresholds": {"max_error_count": False}}),
+             _rh({**SARIF, "thresholds": {"max_error_count": 0.0}}), ["changes its committed (invalid) `report`"]),
+            (_rh([SARIF]), _rh([{**SARIF, "path": "b.sarif"}]), ["changes its committed (invalid) `report`"]),
+            (_rh([SARIF]), _rh([SARIF, SARIF]), ["changes its committed (invalid) `report`"]),
         ]
         for base, live, want in cases:
             with self.subTest(base=base.get("report"), live=live.get("report")):
@@ -358,6 +409,9 @@ class TestReportGateLoosening(unittest.TestCase):
             (_rh(MUTATION, **mut), _rh({**MUTATION, "thresholds": {"min_mutation_score": 95}}, **mut)),
             (_rh({**MUTATION, "thresholds": {"min_mutation_score": None}}, **mut), _rh(MUTATION, **mut)),
             (_rh({"parser": "junit", "path": "x"}), _rh({"parser": "junit", "path": "x"})),
+            (_rh({**SARIF, "thresholds": {"max_error_count": True}}),
+             _rh({**SARIF, "thresholds": {"max_error_count": True}})),
+            (_rh([SARIF]), _rh([SARIF])),
         ]
         for base, live in cases:
             with self.subTest(base=base.get("report"), live=live.get("report")):

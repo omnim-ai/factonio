@@ -5,7 +5,8 @@ Pure core: `evaluate_report` (thresholds against parsed metrics), `canonical_rep
 committed report config weakened by the live one). Thin host-only shell: `check_preexisting_report` before the hook
 command and `gate_report` after it. Both walk the report path from the real Repository root one component at a
 time with ``O_NOFOLLOW`` (never following a symlink anywhere below the root), read at most the parser's byte cap and
-remove only a regular file the hook created, so re-running is idempotent. They never run inside a runner session.
+remove only the regular file or symlink entry the hook created (never a symlink's target or a directory), so
+re-running is idempotent. They never run inside a runner session.
 """
 
 from __future__ import annotations
@@ -134,12 +135,23 @@ def _threshold_loosening(base: Mapping[str, Any], live: Mapping[str, Any]) -> li
     return reasons
 
 
+def _identical(a: Any, b: Any) -> bool:
+    """Structural equality that never equates values of different types (``True`` vs ``1``, ``1`` vs ``1.0``)."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_identical(a[key], b[key]) for key in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(map(_identical, a, b))
+    return bool(a == b)
+
+
 def _report_reasons(base_hook: Mapping[str, Any], live_hook: Mapping[str, Any]) -> list[str]:
     if "report" not in live_hook:
         return ["removes its committed `report`"]
     (base_state, base), (live_state, live) = _comparable(base_hook), _comparable(live_hook)
     if base_state == _INVALID:
-        return [] if live_hook.get("report") == base else ["changes its committed (invalid) `report`"]
+        return [] if _identical(live_hook.get("report"), base) else ["changes its committed (invalid) `report`"]
     if live_state == _INVALID:
         return ["replaces its committed `report` with an invalid one"]
     reasons = [f"changes its committed report `{key}` from {base[key]!r} to {live[key]!r}"
@@ -238,12 +250,14 @@ def _read_report(root: Path, rel: str, limit: int) -> bytes:
 
 
 def _remove_created_report(root: Path, rel: str) -> None:
-    """Unlink ``rel`` when it is a regular file (never a symlink, its target or a directory); best effort: a file
-    left behind fails the next run as ``stale``."""
+    """Unlink ``rel`` when it is a regular file or a symlink (``unlinkat`` removes the link entry itself, never its
+    target; a directory is never removed). Only reached when `check_preexisting_report` found nothing there, so the
+    hook created it; best effort: an entry left behind fails the next run as ``stale``."""
     with contextlib.suppress(OSError):
         fd, leaf = _open_parent(root, rel)
         try:
-            if stat.S_ISREG(os.stat(leaf, dir_fd=fd, follow_symlinks=False).st_mode):
+            mode = os.stat(leaf, dir_fd=fd, follow_symlinks=False).st_mode
+            if stat.S_ISREG(mode) or stat.S_ISLNK(mode):
                 os.unlink(leaf, dir_fd=fd)
         finally:
             os.close(fd)
@@ -279,8 +293,8 @@ def _evaluate_created_report(root: Path, config: ReportConfig, timed_out: bool) 
 def gate_report(root: Path, config: ReportConfig, *, timed_out: bool) -> dict[str, Any]:
     """After the hook command ran (on the host checkout, never inside a runner session): the report result of the
     file the hook created at ``config.path`` (``not_run`` when the command ``timed_out``; ``missing`` /
-    ``unreadable`` / ``too_large`` / ``invalid`` when it cannot be evaluated), then that file is removed when it is a
-    regular file. `check_preexisting_report` must have found nothing there before the command ran."""
+    ``unreadable`` / ``too_large`` / ``invalid`` when it cannot be evaluated), then that entry is removed when it is a
+    regular file or a symlink (never following it). `check_preexisting_report` must have found nothing there before the command ran."""
     try:
         return _evaluate_created_report(Path(root), config, timed_out)
     finally:

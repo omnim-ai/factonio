@@ -1731,6 +1731,32 @@ class TestReportSchema(unittest.TestCase):
         self.assertEqual(hs.hook_report_version_errors({"schema_version": 3}, [_report_hook()]), [])
         self.assertEqual(hs.hook_report_version_errors(None, [{"name": "x"}, "junk"]), [])
 
+    def test_json_string_hooks_declaring_report_are_schema_v3_only(self) -> None:
+        plain = {"name": "plain", "kind": "custom", "command": "x"}
+        errors = hs.validate_manifest(_v2(hooks=json.dumps([plain, _report_hook()])))
+        self.assertEqual(errors, [f"harness.json hooks[1].report requires a schema_version 3 harness.json "
+                                  f"({hs.MIGRATE_HINT})"])
+        self.assertEqual(hs.validate_manifest(_v2(hooks=json.dumps([plain]))), [])
+        self.assertEqual(hs.validate_manifest(_v3(hooks=json.dumps([plain, _report_hook()]))), [])
+        self.assertEqual(hs.hook_report_version_errors(None, "{not json"), [])
+        self.assertEqual(hs.hook_report_version_errors(None, json.dumps({"report": {}})), [])
+
+    def test_unknown_hook_keys_are_rejected_not_dropped(self) -> None:
+        for extra in ({"future_gate": True}, {"reports": SARIF_REPORT}, {"Report": SARIF_REPORT}):
+            with self.subTest(extra=extra):
+                hook = {"name": "lint", "kind": "static_check", "command": "x", **extra}
+                errors = hs.validate_manifest(_v3(hooks=[hook]))
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn(f"hooks[0] (lint) has unknown key(s) {next(iter(extra))!r}", errors[0])
+                with self.assertRaisesRegex(ValueError, "unknown key"):
+                    hs.validate_hooks([hook])
+        full = {"name": "f", "kind": "formal_spec", "command": "x", "optional": True, "timeout": 5,
+                "description": "d", "covers": ["a/**"], "sync_commit": "a" * 40, "bounds": "b",
+                "mutation_proof": {"command": "y", "verified_commit": "a" * 40}, "trace_config": "t.json"}
+        self.assertEqual(sorted(hs.validate_hooks([full])[0]), sorted(full))
+        self.assertEqual(set(hs.HOOK_KEYS), {"name", "kind", "command", "optional", "timeout", "description",
+                                              "report", *hs.HOOK_META_KEYS})
+
     def test_invalid_report_configs_are_schema_errors(self) -> None:
         bad: list[tuple[Any, str]] = [
             (None, "must be an object"), ([], "must be an object"), ("sarif", "must be an object"),
