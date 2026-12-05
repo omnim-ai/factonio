@@ -6,8 +6,19 @@ import os
 from pathlib import Path
 from typing import Any, Optional
 
+from ..ports import EnvRunnerError, EnvSession
 from .approval import enforce_harness_approval
-from .runtime import discover_harness, facade, is_git_repo_path, minimal_subprocess_env, path_fingerprint
+from .runtime import (
+    active_runtime,
+    discover_harness,
+    facade,
+    is_git_repo_path,
+    minimal_subprocess_env,
+    owned_session_failure,
+    path_fingerprint,
+    runner_session_scope,
+    session_command,
+)
 from .schema import DEFAULT_HOOK_TIMEOUT, MAX_SCAN_FILES, any_match, could_prefix_match, str_feature_map, str_list
 
 
@@ -82,13 +93,15 @@ def probe_digest(res: dict[str, Any]) -> tuple[Any, ...]:
     return res["exit_code"], res["stdout_sha256"], res["stderr_sha256"]
 
 
-def run_read_only_probe(root: Path, command: str, watch: list[str], is_git: bool, timeout: int) -> dict[str, Any]:
-    """Run ``command`` twice between snapshots; a query must succeed, change nothing and answer identically."""
+def run_read_only_probe(root: Path, command: str, watch: list[str], is_git: bool, timeout: int,
+                        session: Optional[EnvSession] = None) -> dict[str, Any]:
+    """Run ``command`` twice (in ``session``) between host-side snapshots; a query must succeed, change nothing and
+    answer identically."""
     env = minimal_subprocess_env({"PYTHONDONTWRITEBYTECODE": "1"})
     s0 = snapshot_probe_state(root, watch, is_git)
-    r1 = facade()._run_command(command, root, timeout, env)
+    r1 = session_command(session, command, root, timeout, env)
     s1 = snapshot_probe_state(root, watch, is_git)
-    r2 = facade()._run_command(command, root, timeout, env)
+    r2 = session_command(session, command, root, timeout, env)
     s2 = snapshot_probe_state(root, watch, is_git)
     reasons = [f"{label} {'timed out' if r['timed_out'] else 'exited ' + str(r['exit_code'])}"
                for label, r in (("run 1", r1), ("run 2", r2)) if not r["ok"]]
@@ -112,35 +125,46 @@ def run_read_only_probe(root: Path, command: str, watch: list[str], is_git: bool
             "output_diverged": diverged, "runs": [r1, r2]}
 
 
+def _probe_plan(feature_map: list[Any]) -> list[tuple[dict[str, Any], str]]:
+    """``(feature, command)`` of every `read_only: true` feature command, in order."""
+    return [(f, c) for f in feature_map if isinstance(f, dict) and f.get("read_only") is True
+            for c in str_list(f.get("commands"))]
+
+
 def read_only_commands(feature_map: list[Any]) -> list[str]:
     """Every command `run_read_only_probes` would run for ``feature_map``."""
-    return [c for f in feature_map if isinstance(f, dict) and f.get("read_only") is True
-            for c in str_list(f.get("commands"))]
+    return [command for _, command in _probe_plan(feature_map)]
 
 
 def run_read_only_probes(
     repo_path: str | Path, *, feature_map: Optional[list[Any]] = None, timeout: int = DEFAULT_HOOK_TIMEOUT,
     approval_key: Optional[str] = None, approval: Optional[dict[str, Any]] = None,
+    runner_session: Optional[EnvSession] = None,
 ) -> dict[str, Any]:
     """Verify every `read_only: true` feature command is a pure query: each runs twice, must exit 0 both times,
     leave git status, the git index and every tracked/untracked/`watch_paths` file untouched, and return the same
     `(exit_code, stdout_sha256, stderr_sha256)`. ``ok`` is False on any violation. Fails closed
-    (`HarnessApprovalError`, nothing run) unless the owner approved every command (see `run_harness_hooks`)."""
+    (`HarnessApprovalError`, nothing run) unless the owner approved every command and the active ``runtime`` (see
+    `run_harness_hooks`); commands run in ``runner_session`` or ONE session of that runtime, while every snapshot
+    stays on the host."""
     root = Path(repo_path).expanduser()
-    fmap = feature_map if feature_map is not None else str_feature_map(discover_harness(root)["manifest"])
-    enforce_harness_approval(root, approval=approval, approval_key=approval_key, read_only_probe_commands=read_only_commands(fmap))
+    manifest = discover_harness(root)["manifest"]
+    fmap = feature_map if feature_map is not None else str_feature_map(manifest)
+    enforce_harness_approval(root, approval=approval, approval_key=approval_key,
+                             read_only_probe_commands=read_only_commands(fmap), runtime=active_runtime(manifest))
     is_git = is_git_repo_path(root)
     results: list[dict[str, Any]] = []
     errors: list[str] = []
-    for feat in fmap:
-        if not isinstance(feat, dict) or feat.get("read_only") is not True:
-            continue
-        watch = str_list(feat.get("watch_paths"))
-        for command in str_list(feat.get("commands")):
-            res = {"feature": str(feat.get("id")), **run_read_only_probe(root, command, watch, is_git, timeout)}
-            results.append(res)
-            if not res["ok"]:
-                errors.append(f"Read-only probe for feature {res['feature']!r} command `{command}` is not a pure query: "
-                              + "; ".join(res["reasons"]))
+    try:
+        with runner_session_scope(root, manifest, runner_session) as session:
+            for feat, command in _probe_plan(fmap):
+                res = {"feature": str(feat.get("id")), **run_read_only_probe(
+                    root, command, str_list(feat.get("watch_paths")), is_git, timeout, session)}
+                results.append(res)
+                if not res["ok"]:
+                    errors.append(f"Read-only probe for feature {res['feature']!r} command `{command}` is not a pure "
+                                  "query: " + "; ".join(res["reasons"]))
+    except EnvRunnerError as exc:
+        errors.append(owned_session_failure(exc, runner_session))
     return {"ok": not errors, "ran": len(results), "passed": sum(1 for r in results if r["ok"]),
             "results": results, "errors": errors}

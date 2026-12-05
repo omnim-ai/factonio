@@ -7,11 +7,19 @@ import functools
 import json
 import math
 import os
+import posixpath
 import re
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, TypeGuard
 
 from ..registries import validate_runtime_config
-from ..validators import validate_cache_env, validate_full_sha, validate_regenerable_dirs, validate_unit_slug
+from ..validators import (
+    CACHE_DIR_PLACEHOLDER,
+    validate_cache_env,
+    validate_container_abs_path,
+    validate_full_sha,
+    validate_regenerable_dirs,
+    validate_unit_slug,
+)
 from ..vocabulary import (
     DEPRECATED_HOOK_KINDS,
     HOLDOUT_REDACTED,
@@ -1208,3 +1216,30 @@ def sanitize_mutation_paths(paths: Sequence[str], *, worktree_paths: Sequence[st
     shown = ", ".join(_public_mutation_path(p, worktree_paths, hidden) for p in unique[:max(0, max_items)])
     more = len(unique) - max(0, max_items)
     return shown + (f" (+{more} more)" if more > 0 else "")
+
+
+def cache_env_subpaths(cache_env: Any) -> dict[str, str]:
+    """``{NAME: relative POSIX subpath}`` of validated ``cache_env`` templates (``""`` for ``{cache_dir}`` itself);
+    ``ValueError`` on an invalid declaration."""
+    return {key: template[len(CACHE_DIR_PLACEHOLDER) + 1:] for key, template in validate_cache_env(cache_env).items()}
+
+
+CONTAINER_CACHE_PREFIX = "/tmp/factonio-cache-"
+_CONTAINER_CACHE_ROOT_RE = re.compile(r"factonio-cache-[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+
+
+def resolve_container_cache_env(cache_env: Any, container_cache_dir: Any) -> dict[str, str]:
+    """``cache_env`` templates resolved (pure, nothing created) to normalized POSIX paths below
+    ``container_cache_dir``, itself a normalized absolute path at or under ``/tmp/factonio-cache-<id>`` (the only
+    absolute paths a container session forwards); ``ValueError`` otherwise or when a resolved path leaves it."""
+    base = validate_container_abs_path(container_cache_dir, "container cache dir")
+    segments = base.split("/")
+    if len(segments) < 3 or segments[1] != "tmp" or not _CONTAINER_CACHE_ROOT_RE.fullmatch(segments[2]):
+        raise ValueError(f"container cache dir must be at or under {CONTAINER_CACHE_PREFIX}<id>")
+    out: dict[str, str] = {}
+    for key, rel in cache_env_subpaths(cache_env).items():
+        path = posixpath.normpath(posixpath.join(base, rel)) if rel else base
+        if path != base and not path.startswith(base + "/"):
+            raise ValueError(f"cache_env {key} resolves outside the container cache directory")
+        out[key] = path
+    return out

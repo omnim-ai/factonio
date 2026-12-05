@@ -24,6 +24,7 @@ from ..harness_profiles import (
     python_source_paths,
     scaffold_hooks_for_profile,
 )
+from ..ports import EnvRunnerError, EnvSession
 from .approval import enforce_harness_approval, require_harness_approved, resolve_approval_key
 from .detect import DOCTOR_TOOL_CHECKS, build_feature_map, detect_repo_profile
 from .loosening import committed_text
@@ -33,8 +34,12 @@ from .mechanical_verify import (
     remove_private_checkout,
     setup_index_listing,
     setup_mutation_error,
+    symbolic_full_name,
 )
 from .runtime import (
+    CONTAINER_RUNNER,
+    SESSION_FAILED_ERROR,
+    active_runtime,
     atomic_write,
     discover_harness,
     effective_stack_metadata,
@@ -49,11 +54,19 @@ from .runtime import (
     list_repo_files,
     load_json,
     now_iso,
+    open_runner_session,
     resolve_commit,
+    resolve_runtime_config,
     resolve_repo,
     restore_tree,
     run_harness_hooks,
     run_setup_steps,
+    runner_session_scope,
+    private_clone_setup_error,
+    private_clone_snapshot,
+    runtime_runner,
+    session_command,
+    summarize_hook_results,
     snapshot_tree,
     walk_files,
 )
@@ -76,6 +89,7 @@ from .schema import (
     unnormalized_repo_glob,
     validate_command,
     validate_hooks,
+    validate_manifest,
     validate_ref,
     validate_repo_file_path,
     setup_command_errors,
@@ -129,8 +143,8 @@ def proof_extra_commands(manifest: dict[str, Any]) -> list[Any]:
 
 def run_harness_proof(repo_path: Path, manifest: dict[str, Any], *, approval_key: Optional[str] = None
                       ) -> dict[str, Any]:
-    """Run Doctor, every required hook, every `formal_spec` mutation_proof, every `sensitivity_probes` entry and
-    the evidence-survival probe; ``ok`` only when all pass (receipts are recorded in ``manifest`` then). Raises
+    """Run Doctor, every required hook, every `formal_spec` mutation_proof and every `sensitivity_probes` entry in
+    ONE session of ``manifest``'s runtime, then the host-side evidence-survival probe; ``ok`` only when all pass (receipts are recorded in ``manifest`` then). Raises
     `HarnessApprovalError` before running anything unless the owner approved ``manifest``'s command digest for
     ``approval_key`` (default: the checkout's key)."""
     errors: list[str] = []
@@ -140,18 +154,25 @@ def run_harness_proof(repo_path: Path, manifest: dict[str, Any], *, approval_key
                                         doctor_commands=doctor_cmds, hooks=required,
                                         extra_commands=proof_extra_commands(manifest),
                                         **execution_approval_kwargs(manifest, []))
-    doctor = facade()._run_doctor(repo_path, doctor_cmds, approval=approval)
+    probes = list(manifest.get("sensitivity_probes") or [])
+    try:  # ONE session of ``manifest``'s runtime; a failed (e.g. tampering) startup runs nothing and proves nothing
+        with runner_session_scope(repo_path, manifest, None) as session:
+            doctor = facade()._run_doctor(repo_path, doctor_cmds, approval=approval, runner_session=session)
+            hooks = run_harness_hooks(repo_path, hooks=required, approval=approval,
+                                      cache_env=effective_stack_metadata(manifest)["cache_env"], runner_session=session)
+            mutation = run_mutation_proofs(repo_path, manifest["hooks"], runner_session=session)
+            sensitivity = run_sensitivity_probes(repo_path, probes, runner_session=session)
+    except EnvRunnerError as exc:
+        failed = SESSION_FAILED_ERROR.format(exc)
+        return {"ran": True, "ok": False, "doctor": {"ok": False, "ran": 0, "results": [], "error": failed},
+                "hooks": {**summarize_hook_results([]), "ok": False, "error": failed}, "mutation_proofs": [],
+                "sensitivity_proofs": [], "evidence_survived": False, "errors": [failed]}
     for r in doctor["results"]:
         if not r["ok"]:
             errors.append(f"Doctor command failed: `{fmt_cmd(r['command'])}` (exit {r['exit_code']})")
-    hooks = run_harness_hooks(repo_path, hooks=required, approval=approval,
-                              cache_env=effective_stack_metadata(manifest)["cache_env"])
     for name in hooks["failed_required"]:
         errors.append(f"Required hook {name!r} failed")
-    mutation = run_mutation_proofs(repo_path, manifest["hooks"])
     errors.extend(m["error"] for m in mutation if m["error"])
-    probes = list(manifest.get("sensitivity_probes") or [])
-    sensitivity = run_sensitivity_probes(repo_path, probes)
     errors.extend(e for s in sensitivity for e in s["errors"])
     evidence = prove_evidence_survives()
     if not evidence["ok"]:
@@ -182,14 +203,16 @@ def mutation_proof_error(name: str, res: dict[str, Any]) -> Optional[str]:
     return None
 
 
-def run_mutation_proofs(repo_path: Path, hooks: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Run every `formal_spec` hook's `mutation_proof.command`; each must exit with a real nonzero code."""
+def run_mutation_proofs(repo_path: Path, hooks: list[dict[str, Any]], *,
+                        runner_session: Optional[EnvSession] = None) -> list[dict[str, Any]]:
+    """Run every `formal_spec` hook's `mutation_proof.command` (in ``runner_session``, else on the host); each must
+    exit with a real nonzero code."""
     out: list[dict[str, Any]] = []
     for hook in hooks:
         if hook.get("kind") != "formal_spec":
             continue
         command = as_dict(hook.get("mutation_proof")).get("command")
-        res = facade()._run_command(command, repo_path, int(hook.get("timeout") or DEFAULT_HOOK_TIMEOUT))
+        res = session_command(runner_session, command, repo_path, int(hook.get("timeout") or DEFAULT_HOOK_TIMEOUT))
         error = mutation_proof_error(hook["name"], res)
         out.append({**res, "name": hook["name"], "ok": error is None, "error": error})
     return out
@@ -625,9 +648,10 @@ def red_failure_error(res: dict[str, Any]) -> Optional[str]:
 
 
 def red_setup_plan(root: Path, base_sha: str) -> Optional[dict[str, Any]]:
-    """The base commit's own committed harness setup (``{manifest, snapshot, steps, timeout, cache_env, legacy}``)
-    `prove_red_before_green` runs in the base worktree before the command, or ``None`` when ``base_sha`` commits no
-    harness.json or no setup; ``ValueError`` (fail closed) on an unreadable, non-object or invalid committed setup."""
+    """The base commit's own committed harness setup and runtime (``{manifest, snapshot, steps, timeout, cache_env,
+    legacy}``) `prove_red_before_green` runs in the base worktree before the command, or ``None`` when ``base_sha``
+    commits no harness.json, or neither setup nor a non-``host`` runtime; ``ValueError`` (fail closed) on an
+    unreadable, non-object or invalid committed setup or runtime."""
     try:
         text = committed_text(root, base_sha, f"{HARNESS_DIR_NAME}/{HARNESS_JSON_NAME}", strict=True)
         md_text = committed_text(root, base_sha, f"{HARNESS_DIR_NAME}/{VERIFY_MD_NAME}", strict=True)
@@ -646,7 +670,7 @@ def red_setup_plan(root: Path, base_sha: str) -> Optional[dict[str, Any]]:
     if errors:
         raise ValueError(f"prove-red refuses a base harness with invalid setup fields: {'; '.join(errors)}")
     steps = normalize_setup_steps(manifest)
-    if not steps:
+    if not steps and resolve_runtime_config(manifest).runner == "host":
         return None
     return {"manifest": manifest, "snapshot": (manifest, md_text), "steps": steps,
             "timeout": manifest.get("setup_timeout", DEFAULT_SETUP_TIMEOUT),
@@ -663,16 +687,67 @@ def red_setup_unapproved(repo_spec: str, root: Path, plan: Optional[dict[str, An
     return None if verdict["approved"] else str(verdict["error"])
 
 
-def run_red_setup(wt: Path, base_sha: str, plan: Optional[dict[str, Any]], result: dict[str, Any]) -> bool:
-    """Run the approved base setup ``plan`` in the pristine base worktree ``wt`` (before the test files are
-    overlaid); a setup failure, or a setup that changed a tracked file, the index, ``HEAD`` or the harness, is recorded
-    as an error (never as a red proof) and returns False so the command is not run at the base."""
+def red_runtime_loosened(root: Path, ref: str, base_sha: str, head_manifest: Any,
+                         plan: Optional[dict[str, Any]]) -> Optional[str]:
+    """Why the live harness gate is loosened vs the immutable ``base_sha`` that ``ref`` resolved to (host-side
+    `detect_harness_gate_loosening`, e.g. a changed ``runtime``; ``ref`` only names it in messages) when the head or
+    base side would open a non-``host`` runner session, else None: a loosened gate opens no session (an uncomparable
+    one fails closed too)."""
+    base_runner = runtime_runner(plan["manifest"]) if plan else "host"
+    if runtime_runner(head_manifest) == "host" and base_runner == "host":
+        return None
+    try:
+        gate = facade().detect_harness_gate_loosening(root, base_sha)
+    except (ValueError, OSError) as exc:
+        return f"prove-red could not compare the harness gate against {ref}, so no runtime session opened: {exc}"
+    if not gate["loosened"]:
+        return None
+    findings = "; ".join(str(f) for f in gate.get("findings") or []) or "loosened"
+    return f"prove-red refuses to open a runtime session: the harness gate is loosened vs {ref} ({findings})"
+
+
+def red_manifest_invalid(root: Path, base_sha: str, head_manifest: Any,
+                         plan: Optional[dict[str, Any]]) -> Optional[str]:
+    """Why the present head or committed base harness.json fails `validate_manifest` when either side would open a
+    non-``host`` runner session, else None: an invalid manifest opens no session (absent or ``host``-only sides keep
+    the permissive prove-red checks)."""
+    base_manifest = plan["manifest"] if plan else None
+    if runtime_runner(head_manifest) == "host" and runtime_runner(base_manifest) == "host":
+        return None
     if plan is None:
+        text = committed_text(root, base_sha, f"{HARNESS_DIR_NAME}/{HARNESS_JSON_NAME}")
+        base_manifest = json.loads(text) if text is not None else None  # red_setup_plan accepted it as an object
+    for side, manifest in (("head", head_manifest), ("base", base_manifest)):
+        errors = validate_manifest(manifest) if isinstance(manifest, dict) else []
+        if errors:
+            return f"prove-red refuses an invalid {side} harness.json, so no runtime session opened: {'; '.join(errors)}"
+    return None
+
+
+def red_head_unapproved(repo_spec: str, root: Path, manifest: Any) -> Optional[str]:
+    """Why the owner has not approved the non-``host`` runtime the live ``manifest`` runs the head command under,
+    else None (a ``host`` runtime needs no approval)."""
+    if resolve_runtime_config(manifest).runner == "host":
+        return None
+    verdict = require_harness_approved(root, approval_key=resolve_approval_key(repo_spec),
+                                       runtime=active_runtime(manifest))
+    return None if verdict["approved"] else str(verdict["error"])
+
+
+def run_red_setup(wt: Path, base_sha: str, plan: Optional[dict[str, Any]], result: dict[str, Any],
+                  session: Optional[EnvSession] = None) -> bool:
+    """Run the approved base setup ``plan`` in the pristine base worktree ``wt`` (before the test files are
+    overlaid, in ``session``); a setup failure, or a setup that changed a tracked file, the index, ``HEAD``, the
+    harness or the clone's `private_clone_snapshot` (e.g. planted a ref), is recorded as an error (never as a red proof) and returns False so the command is not run at the base."""
+    if plan is None or not plan["steps"]:
         return True
+    before = private_clone_snapshot(wt)
     index_before = setup_index_listing(wt)
-    res = run_setup_steps(wt, plan["steps"], plan["timeout"], cache_env=plan["cache_env"], legacy=plan["legacy"])
+    res = run_setup_steps(wt, plan["steps"], plan["timeout"], cache_env=plan["cache_env"], legacy=plan["legacy"],
+                          runner_session=session)
     if res["ok"]:
-        why = setup_mutation_error(wt, base_sha, index_before, ((str(wt), os.path.realpath(wt)), ()))
+        why = (setup_mutation_error(wt, base_sha, index_before, ((str(wt), os.path.realpath(wt)), ()))
+               or private_clone_setup_error(wt, before))
         res = {**res, "status": "fail", "ok": False} if why else res
     else:
         why = res["error"] or ("timed out" if res["timed_out"] else f"exited with code {res['exit_code']}")
@@ -709,24 +784,36 @@ def prove_red_before_green(
     in a private throwaway clone detached at ``base_ref`` (with ``test_files`` overlaid from the checkout). The base
     commit's own committed setup (a v2 ``setup_command`` or v3 ``setup_steps``) runs in that clone first, only
     once the owner approved that harness (else nothing runs); a setup failure, or a setup that mutates the base's
-    tracked files / index / ``HEAD`` / harness, fails closed instead of counting as red. The clone (which shares
-    no git config or hooks with the registered checkout) is always removed."""
+    tracked files / index / ``HEAD`` / harness, fails closed instead of counting as red. A non-``host`` runtime
+    (the live harness's for the head run, the base commit's for setup and the base run) needs the owner's approval
+    and runs the command in ONE session of that runner per side. ``base_ref`` is pinned privately in the clone (named
+    base-ref probes resolve there). The clone (which shares no git config or hooks with the registered checkout) is
+    always removed, after the base session closed."""
     target, root, ref, base_sha = _resolve_red_base(repo_spec, base_ref)
     cmd = validate_command(command, "command")
     timeout = validate_timeout(timeout)
     rels = validate_test_files(root, test_files)
     plan = red_setup_plan(root, base_sha)
+    head_manifest = discover_harness(root)["manifest"]
     result: dict[str, Any] = {
         "ok": False, "red_proven": False, "repo": target["repo"], "repo_path": str(root), "base_ref": ref,
         "base_commit": base_sha, "head_commit": head_commit(root), "command": cmd, "test_files": rels,
         "head_result": None, "base_result": None, "worktree_removed": None, "errors": [],
         "setup": normalize_setup_receipt(None),
     }
-    unapproved = red_setup_unapproved(repo_spec, root, plan)
+    unapproved = (red_manifest_invalid(root, base_sha, head_manifest, plan)
+                  or red_runtime_loosened(root, ref, base_sha, head_manifest, plan)
+                  or red_setup_unapproved(repo_spec, root, plan)
+                  or red_head_unapproved(repo_spec, root, head_manifest))
     if unapproved is not None:
         result["errors"].append(unapproved)
         return result
-    head_res = facade()._run_command(cmd, root, timeout)
+    try:
+        with open_runner_session(root, head_manifest) as session:
+            head_res = session_command(session, cmd, root, timeout)
+    except EnvRunnerError as exc:
+        result["errors"].append(f"the head runtime session failed: {exc}")
+        return result
     result["head_result"] = head_res
     if not head_res["ok"]:
         why = "timed out" if head_res["timed_out"] else f"exit {head_res['exit_code']}"
@@ -737,13 +824,17 @@ def prove_red_before_green(
         result["errors"].append("could not resolve the git directory of the checkout")
         return result
     # A private alternates-backed clone, never a linked worktree: base setup cannot touch the registered .git/.
-    tmp_dir, wt, _, cloned = create_private_checkout(root, common_dir, base_sha, (base_sha, base_sha, ""))
+    base_manifest = plan["manifest"] if plan else None
+    tmp_dir, wt, pinned, cloned = create_private_checkout(root, common_dir, base_sha,
+                                                          (ref, base_sha, symbolic_full_name(root, ref)),
+                                                          self_contained=runtime_runner(base_manifest) == CONTAINER_RUNNER)
     try:
         if not cloned:
             result["errors"].append(f"could not check out {base_sha[:12]} in a private throwaway clone")
         else:
-            _run_base_in_clone(root, wt, base_sha, plan, rels, cmd, timeout, result)
-    except (OSError, ValueError) as exc:
+            with open_runner_session(wt, base_manifest) as session:  # a tampering startup raises before the run
+                _run_base_in_clone(root, wt, (pinned, base_sha), plan, rels, cmd, timeout, result, session)
+    except (OSError, ValueError, EnvRunnerError) as exc:
         result["errors"].append(f"prove-red setup failed: {exc}")
     finally:
         result["worktree_removed"] = remove_private_checkout(tmp_dir)
@@ -752,14 +843,21 @@ def prove_red_before_green(
 
 
 def _run_base_in_clone(
-    root: Path, wt: Path, base_sha: str, plan: Optional[dict[str, Any]], rels: list[str], cmd: list[str], timeout: int,
-    result: dict[str, Any],
+    root: Path, wt: Path, base: tuple[str, str], plan: Optional[dict[str, Any]], rels: list[str], cmd: list[str],
+    timeout: int, result: dict[str, Any], session: Optional[EnvSession] = None,
 ) -> None:
-    """Run the approved base setup, overlay ``rels`` and the command in clone ``wt``; record the red verdict."""
+    """Run the approved base setup, overlay ``rels`` and the command in clone ``wt`` (in ``session``); record the red
+    verdict. ``base`` is ``(pinned_ref, base_sha)``: a pin that no longer resolves to ``base_sha`` on the host after
+    startup and setup runs no base command."""
+    pinned, base_sha = base
     base_res = None
-    if run_red_setup(wt, base_sha, plan, result):
+    if run_red_setup(wt, base_sha, plan, result, session):
+        if resolve_commit(wt, pinned) != base_sha:
+            result["errors"].append(f"the pinned base ref {pinned!r} no longer resolves to {base_sha[:12]} after "
+                                    "startup and setup: no red proof")
+            return
         overlay_test_files(root, wt, rels)
-        base_res = facade()._run_command(cmd, wt, timeout)
+        base_res = session_command(session, cmd, wt, timeout)
     result["base_result"] = base_res
     error = red_failure_error(base_res) if base_res is not None else None
     if error:
@@ -786,9 +884,12 @@ def sensitivity_verdict(positive: dict[str, Any], negative: Optional[dict[str, A
     return {"ok": True, "vacuous": False, "unrunnable": False, "errors": []}
 
 
-def prove_sensitivity_pair(root: Path, command: Any, negative_command: Any, timeout: int) -> dict[str, Any]:
-    positive = facade()._run_command(command, root, timeout)
-    negative = facade()._run_command(negative_command, root, timeout) if positive["ok"] else None
+def prove_sensitivity_pair(root: Path, command: Any, negative_command: Any, timeout: int, *,
+                           runner_session: Optional[EnvSession] = None) -> dict[str, Any]:
+    """`sensitivity_verdict` of ``command`` then ``negative_command`` (only after a passing positive control), both
+    run in ``runner_session``, else on the host."""
+    positive = session_command(runner_session, command, root, timeout)
+    negative = session_command(runner_session, negative_command, root, timeout) if positive["ok"] else None
     return {**sensitivity_verdict(positive, negative), "positive_result": positive, "negative_result": negative}
 
 
@@ -910,12 +1011,15 @@ def verify_formal_trace(
     return out
 
 
-def run_sensitivity_probes(repo_path: Path, probes: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Prove every declared `sensitivity_probes` entry (`harness init --prove`)."""
+def run_sensitivity_probes(repo_path: Path, probes: list[dict[str, Any]], *,
+                           runner_session: Optional[EnvSession] = None) -> list[dict[str, Any]]:
+    """Prove every declared `sensitivity_probes` entry (`harness init --prove`) in ``runner_session``, else on the
+    host."""
     out: list[dict[str, Any]] = []
     for probe in probes:
         timeout = int(probe.get("timeout") or DEFAULT_HOOK_TIMEOUT)
-        proof = prove_sensitivity_pair(repo_path, probe["command"], probe["negative_command"], timeout)
+        proof = prove_sensitivity_pair(repo_path, probe["command"], probe["negative_command"], timeout,
+                                       runner_session=runner_session)
         errors = [f"sensitivity probe {probe['name']!r}: {e}" for e in proof["errors"]]
         negative_exit = (proof["negative_result"] or {}).get("exit_code")
         out.append({**proof, "name": probe["name"], "exit_code": negative_exit, "errors": errors,

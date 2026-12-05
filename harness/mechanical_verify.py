@@ -3,6 +3,7 @@ commit."""
 
 from __future__ import annotations
 
+import json
 import os
 import stat
 import tempfile
@@ -10,6 +11,8 @@ import time
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
+from ..git_cli import clean_git_env
+from ..ports import EnvRunnerError, EnvSession
 from ..validators import validate_full_sha
 from ..vocabulary import HOLDOUT_REDACTED, contains_holdout_reference
 from .approval import HarnessApprovalError, require_harness_approved, resolve_approval_key
@@ -24,18 +27,23 @@ from .mechanical_checks import (
     resolve_holdout_scope,
     supported_kwargs,
 )
-from .loosening import existed_at
+from .loosening import committed_text, existed_at
 from .runtime import (
+    CONTAINER_RUNNER,
     ProgressCallback,
     discover_harness,
     effective_stack_metadata,
     execution_approval_kwargs,
     facade,
     git_common_dir,
+    open_runner_session,
     path_is_file,
     resolve_commit,
     resolve_repo,
     run_setup_steps,
+    private_clone_setup_error,
+    private_clone_snapshot,
+    runtime_runner,
     strict_git_probe,
 )
 from .schema import (
@@ -304,7 +312,7 @@ def _detect_git_advisories(wt: Path) -> dict[str, Any]:
         lfs_scan_truncated=len(files) > MAX_LFS_SCAN_FILES)
 
 
-def _symbolic_full_name(root: Path, ref: str) -> str:
+def symbolic_full_name(root: Path, ref: str) -> str:
     """The full ref name ``ref`` resolves to in ``root`` (e.g. ``refs/remotes/origin/main``), ``""`` for a raw SHA,
     a relative revspec or an ambiguous name (read-only)."""
     proc = facade()._git_ro(root, ["rev-parse", "--symbolic-full-name", ref])
@@ -313,7 +321,9 @@ def _symbolic_full_name(root: Path, ref: str) -> str:
 
 
 def _clone_git(args: list[str], cwd: Path, timeout: int) -> bool:
-    return facade().run_git(args, cwd=cwd, timeout=timeout, capture_errors=True).returncode == 0
+    """Run git on the throwaway clone without inherited `git_cli.GIT_LOCATION_ENV_VARS`, so a caller's Git hook
+    environment (``GIT_DIR``, ``GIT_WORK_TREE``, ...) can never redirect it to the registered checkout."""
+    return facade().run_git(args, cwd=cwd, timeout=timeout, capture_errors=True, env=clean_git_env()).returncode == 0
 
 
 def _pin_base_ref(wt: Path, base_ref: str, base_sha: str, base_sym: str) -> str:
@@ -373,13 +383,39 @@ def _checkout_complete(wt: Path, base_sha: str) -> bool:
     return True
 
 
-def create_private_checkout(root: Path, common_dir: Path, sha: str, base: tuple[str, str, str]
-                     ) -> tuple[Path, Path, str, bool]:
+# Outside `refs/factonio/` so no requested base (e.g. ``refs/factonio/base/release``) can D/F-conflict with it.
+RETAINED_BASE_REF = "refs/factonio-retain/base"
+
+
+def _retain_base(wt: Path, effective: str, base_sha: str) -> bool:
+    """Keep ``base_sha`` reachable through the repack: a named pin (`_pin_base_ref`) or ``HEAD``-relative revspec
+    already does; a raw SHA gets `RETAINED_BASE_REF`. False when that ref cannot be written."""
+    return effective != base_sha or _clone_git(["update-ref", RETAINED_BASE_REF, base_sha], wt, 60)
+
+
+def _dissociate(wt: Path, base_sha: str) -> bool:
+    """Copy every object the clone borrows into its own store (`git repack -a -d`, no ``--local``) and drop
+    ``objects/info/alternates``, so a container that mounts only the clone still resolves ``HEAD`` and the base;
+    False when the repack, the removal or the re-check (`_checkout_complete`, now without alternates) fails."""
+    if not _clone_git([*_NO_HOOKS, "repack", "-a", "-d", "-q"], wt, 900):
+        return False
+    try:
+        (wt / ".git" / "objects" / "info" / "alternates").unlink()
+    except OSError:
+        return False
+    return _checkout_complete(wt, base_sha)
+
+
+def create_private_checkout(root: Path, common_dir: Path, sha: str, base: tuple[str, str, str], *,
+                            self_contained: bool = False) -> tuple[Path, Path, str, bool]:
     """``(tmp_dir, checkout, effective_base_ref, ok)``: a private throwaway repository (`git init`, never `clone`, so
     no ``upload-pack`` and no auto-mapped refs) borrowing the registered checkout's objects read-only via
     ``objects/info/alternates`` (zero copying, zero writes to the registered ``.git/``, no registered hook ever runs;
-    a shallow checkout's boundary is copied), detached at ``sha`` with ``base_ref`` pinned. The temp dir is returned
-    even when ``ok`` is False, so the caller rolls back the partial clone."""
+    a shallow checkout's boundary is copied), detached at ``sha`` with ``base_ref`` pinned. ``self_contained`` (a
+    ``devcontainer`` runtime, which mounts only the clone) keeps ``base_sha`` reachable (`_retain_base`, so a raw-SHA,
+    non-ancestor base survives the repack), copies the borrowed objects in and drops the alternates (`_dissociate`,
+    fail closed). The temp dir is returned even when ``ok`` is False, so the caller rolls
+    back the partial clone."""
     base_ref, base_sha, base_sym = base
     tmp = Path(tempfile.mkdtemp(prefix="factonio-mechanical-verify-wt-"))
     wt = tmp / "wt"
@@ -389,7 +425,20 @@ def create_private_checkout(root: Path, common_dir: Path, sha: str, base: tuple[
             and _checkout_complete(wt, base_sha)):
         return tmp, wt, "", False
     effective = _pin_base_ref(wt, base_ref, base_sha, base_sym)
+    if effective and self_contained and not (_retain_base(wt, effective, base_sha) and _dissociate(wt, base_sha)):
+        return tmp, wt, "", False
     return tmp, wt, effective, bool(effective)
+
+
+def _container_runtime_at(root: Path, sha: str) -> bool:
+    """Whether the harness.json committed at ``sha`` declares the ``devcontainer`` runtime (read-only; an unreadable
+    or invalid manifest is not one, and fails closed later anyway)."""
+    text = committed_text(root, sha, f"{HARNESS_DIR_NAME}/{HARNESS_JSON_NAME}")
+    try:
+        manifest = json.loads(text) if text is not None else None
+    except ValueError:
+        return False
+    return runtime_runner(manifest) == CONTAINER_RUNNER
 
 
 def remove_private_checkout(tmp: Path) -> bool:
@@ -442,14 +491,14 @@ def _gate(gate: dict[str, Any], removed: list[str], hidden: tuple[str, ...]) -> 
 
 
 def _harness_result(work: Path, base_ref: str, hidden: tuple[str, ...],
-                    progress_cb: Optional[ProgressCallback] = None, approval_key: Optional[str] = None
-                    ) -> dict[str, Any]:
+                    progress_cb: Optional[ProgressCallback] = None, approval_key: Optional[str] = None,
+                    runner_session: Optional[EnvSession] = None) -> dict[str, Any]:
     """`check_harness` (schema, Doctor, every hook, read-only probes, formal specs, gate loosening vs ``base_ref``) in ``work``,
-    approved under the registered checkout's ``approval_key`` (never the throwaway clone's path)."""
+    approved under the registered checkout's ``approval_key`` (never the throwaway clone's path), in ``runner_session``."""
     checker = facade().check_harness
     chk = checker(str(work), run_doctor=True, run_hooks=True, run_read_only_probes=True, base_ref=base_ref,
                   progress_cb=progress_cb, **supported_kwargs(checker, parallel_hooks=True, approval_key=approval_key,
-                                                              run_setup=False))
+                                                              run_setup=False, runner_session=runner_session))
     flags = harness_flags(chk)
     required, results = hook_evidence(chk, timings=True)
     removed = _removed_harness_files(work, base_ref)
@@ -487,10 +536,9 @@ def _setup_plan(info: dict[str, Any]) -> Optional[dict[str, Any]]:
     """``{steps, timeout, cache_env, legacy}`` of the setup of a valid manifest (a v2 ``setup_command`` as one
     ``legacy`` root step, or the v3 ``setup_steps`` under their effective ``cache_env``), else ``None``
     (zero-install; an invalid manifest is left to fail `check_harness`)."""
-    manifest = info.get("manifest")
-    if (not info.get("present") or info.get("manifest_error") or not isinstance(manifest, dict)
-            or validate_manifest(manifest)):
+    if not _valid_manifest(info):
         return None
+    manifest = info["manifest"]
     steps = normalize_setup_steps(manifest)
     if not steps:
         return None
@@ -563,13 +611,17 @@ def _approval_failure(work: Path, info: dict[str, Any], plan: Optional[dict[str,
     return None if verdict["approved"] else str(verdict["error"])
 
 
-def _run_setup(work: Path, sha: str, plan: dict[str, Any], public: tuple[PathSpellings, PathSpellings]
-               ) -> tuple[dict[str, Any], Optional[str]]:
-    """``(setup receipt, public error or None)``: runs the setup steps once in ``work`` with ``shell=False`` (their
-    writes to the clone's private git state vanish with the clone), then fails closed unless the checked-out commit
-    (tracked files, index, ``HEAD``, ``.factonio/``) is untouched. ``public`` is ``(worktree_paths, hidden)``."""
+def _run_setup(work: Path, sha: str, plan: dict[str, Any], public: tuple[PathSpellings, PathSpellings],
+               runner_session: Optional[EnvSession] = None) -> tuple[dict[str, Any], Optional[str]]:
+    """``(setup receipt, public error or None)``: runs the setup steps once in ``work`` (in ``runner_session``) with
+    ``shell=False``, then fails closed unless the checked-out commit (tracked files, index, ``HEAD``, ``.factonio/``)
+    and the clone's whole `private_clone_snapshot` (every ref, ``shallow``, ``info/grafts``, ``objects/info/``, ...;
+    only its private config / hooks / ``info/exclude`` may change) are untouched. ``public`` is
+    ``(worktree_paths, hidden)``."""
+    before = private_clone_snapshot(work)
     index_before = setup_index_listing(work)
-    res = run_setup_steps(work, plan["steps"], plan["timeout"], cache_env=plan["cache_env"], legacy=plan["legacy"])
+    res = run_setup_steps(work, plan["steps"], plan["timeout"], cache_env=plan["cache_env"], legacy=plan["legacy"],
+                          runner_session=runner_session)
     setup = normalize_setup_receipt(res)
     if not setup["ok"] and res["error"]:
         return setup, public_error(f"{res['error']}; {_FAILED_CLOSED}", public[1])
@@ -578,7 +630,7 @@ def _run_setup(work: Path, sha: str, plan: dict[str, Any], public: tuple[PathSpe
             exit_code=setup["exit_code"], timed_out=setup["timed_out"], timeout=plan["timeout"],
             first_output_line=_first_output_line(res), worktree_paths=public[0], hidden=public[1],
             label=res["label"])
-    mutation = setup_mutation_error(work, sha, index_before, public)
+    mutation = setup_mutation_error(work, sha, index_before, public) or private_clone_setup_error(work, before)
     if mutation is None:
         return setup, None
     return normalize_setup_receipt({**setup, "status": "fail"}), f"{mutation}; {_FAILED_CLOSED}"
@@ -645,12 +697,73 @@ def _run_in_worktree(root: Path, work: Path, sha: str, refs: tuple[str, str, str
     return result
 
 
+_RUNTIME_FAILED = "Harness runtime session failed ({}); " + _FAILED_CLOSED
+
+
+def _harness_flags(work: Path, base_ref: str, result: dict[str, Any], hidden: tuple[str, ...],
+                   progress: tuple[Optional[ProgressCallback], Optional[str]],
+                   session: Optional[EnvSession] = None) -> dict[str, bool]:
+    """`_harness_result` merged into ``result``; its harness flags. ``progress`` is ``(progress_cb, approval_key)``."""
+    harness = _harness_result(work, base_ref, hidden, progress[0], progress[1], session)
+    flags: dict[str, bool] = harness.pop("flags")
+    result.update(harness)
+    return flags
+
+
+def _checks_in_session(work: Path, sha: str, refs: tuple[str, str, str], plan: Optional[dict[str, Any]],
+                       result: dict[str, Any], public: tuple[PathSpellings, PathSpellings],
+                       progress: tuple[Optional[ProgressCallback], Optional[str]], session: EnvSession
+                       ) -> Optional[dict[str, bool]]:
+    """Setup (when ``plan``) then `check_harness` in ``work``, both in ``session`` (whose startup `open_runner_session`
+    already proved left the clone untouched): the harness flags, or ``None`` once ``result`` records a startup that
+    moved the pinned base or a setup that failed closed (still reporting what they loosened, read-only on the host).
+    ``public`` is ``(worktree_paths, hidden)``, ``progress`` ``(progress_cb, approval_key)``."""
+    _, base_ref, base_sha = refs
+    hidden = public[1]
+    why = None
+    moved = _base_moved(work, base_ref, base_sha, "the harness runtime session startup")
+    if moved is None and plan is not None:  # before Doctor, hooks, probes and gate loosening
+        result["setup"], why = _run_setup(work, sha, plan, public, session)
+        moved = _base_moved(work, base_ref, base_sha, "setup_command")
+        if why is not None or moved is not None:
+            result["setup"] = normalize_setup_receipt({**result["setup"], "status": "fail"})
+    if why is not None or moved is not None:
+        gate = _tamper_gate(work, (base_sha if moved else base_ref, sha), hidden)
+        _setup_failed(result, f"{moved}; {_FAILED_CLOSED}" if moved else str(why), hidden, gate)
+        return None
+    return _harness_flags(work, base_ref, result, hidden, progress, session)
+
+
+def _checks_in_runner(work: Path, sha: str, refs: tuple[str, str, str], plan: Optional[dict[str, Any]],
+                      result: dict[str, Any], public: tuple[PathSpellings, PathSpellings],
+                      progress: tuple[Optional[ProgressCallback], Optional[str]], manifest: Any
+                      ) -> Optional[dict[str, bool]]:
+    """`_checks_in_session` in ONE runner session of ``manifest``'s runtime, closed before the clone is removed; a
+    runner that cannot start, or whose startup tampered with the clone, fails closed (``None``) reporting the gate
+    loosening of the clone as it stands against the pinned base and ``sha`` (read-only)."""
+    try:
+        with open_runner_session(work, manifest) as session:
+            return _checks_in_session(work, sha, refs, plan, result, public, progress, session)
+    except EnvRunnerError as exc:
+        gate = _tamper_gate(work, (refs[2], sha), public[1])
+        _setup_failed(result, _RUNTIME_FAILED.format(exc), public[1], gate)
+        return None
+
+
+def _valid_manifest(info: dict[str, Any]) -> bool:
+    """Whether ``info`` carries a present, readable, schema-valid manifest (host-side, before any runner opens)."""
+    manifest = info.get("manifest")
+    return bool(info.get("present") and not info.get("manifest_error") and isinstance(manifest, dict)
+                and not validate_manifest(manifest))
+
+
 def _run_checks(root: Path, work: Path, sha: str, refs: tuple[str, str, str],
                 scenario_info: tuple[Optional[list[dict[str, Any]]], tuple[str, ...]],
                 worktree_paths: PathSpellings, progress_cb: Optional[ProgressCallback] = None,
                 approval_key: Optional[str] = None) -> dict[str, Any]:
     """``refs`` is ``(base_ref on the registered checkout, the same base pinned in the clone, base_sha)``. Nothing
-    runs in ``work`` unless the owner approved its command digest under ``approval_key``."""
+    runs in ``work`` unless the owner approved its command digest under ``approval_key``; an invalid manifest opens
+    no runner session (`check_harness` reports why and runs nothing)."""
     scenarios, hidden = scenario_info
     root_base, base_ref, base_sha = refs
     info = discover_harness(work)
@@ -663,20 +776,17 @@ def _run_checks(root: Path, work: Path, sha: str, refs: tuple[str, str, str],
     unapproved = _approval_failure(work, info, plan, approval_key) if info.get("mode") != "absent" else None
     if unapproved is not None:
         return _unapproved(result, unapproved, hidden)
-    if plan is not None:  # before Doctor, hooks, read-only probes and gate loosening, so they all see the prepared worktree
-        result["setup"], why = _run_setup(work, sha, plan, (worktree_paths, hidden))
-        moved = _base_moved(work, base_ref, base_sha, "setup_command")
-        if why is not None or moved is not None:
-            result["setup"] = normalize_setup_receipt({**result["setup"], "status": "fail"})
-            gate = _tamper_gate(work, (base_sha if moved else base_ref, sha), hidden)
-            return _setup_failed(result, why or f"{moved}; {_FAILED_CLOSED}", hidden, gate)
     flags: dict[str, bool] = {}
-    if info.get("mode") != "absent":
-        harness = _harness_result(work, base_ref, hidden, progress_cb, approval_key)
-        flags = harness.pop("flags")
-        result.update(harness)
-    else:
+    if info.get("mode") == "absent":
         result.update(_absent_harness_result(work, base_ref, hidden))
+    elif not _valid_manifest(info):
+        flags = _harness_flags(work, base_ref, result, hidden, (progress_cb, approval_key))
+    else:
+        checked = _checks_in_runner(work, sha, refs, plan, result, (worktree_paths, hidden),
+                                    (progress_cb, approval_key), info["manifest"])
+        if checked is None:
+            return result
+        flags = checked
     moved = _base_moved(work, base_ref, base_sha, "a Doctor command, hook or read-only probe command")
     if moved is not None:
         result["public_errors"].append(moved)
@@ -745,7 +855,8 @@ def run_mechanical_verify_local(
     if common_dir is None:
         return _pin_failure(root, scenarios, "could not resolve the git directory of the registered checkout")
     started = time.monotonic()
-    tmp, wt, pinned, ok = create_private_checkout(root, common_dir, sha, (ref, base_sha, _symbolic_full_name(root, ref)))
+    tmp, wt, pinned, ok = create_private_checkout(root, common_dir, sha, (ref, base_sha, symbolic_full_name(root, ref)),
+                                                  self_contained=_container_runtime_at(root, sha))
     if not ok:
         why = f"could not check out {sha[:12]} in a private throwaway clone"
         return _pin_failure(root, scenarios, why if remove_private_checkout(tmp) else f"{why}; partial cleanup failed")

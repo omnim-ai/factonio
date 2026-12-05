@@ -773,6 +773,37 @@ class TestPrivateCloneIsolation(_CloneCase):
         self.assertNotIn("failed closed before Doctor", moved[0], "Doctor, hooks and read-only probes already ran")
 
 
+class TestIssue237PrivateCheckoutHardening(_CloneCase):
+    """Inherited Git location variables never redirect the private clone, and prove-red pins its named base ref
+    privately inside the throwaway clone; zero writes to the registered `.git/` either way."""
+
+    def test_inherited_git_dir_and_work_tree_cannot_redirect_the_private_clone(self):
+        repo, head = _setup_repo(self.home)
+        index, tree = (repo / ".git" / "index").read_bytes(), _git(repo, "status", "--porcelain", "--ignored")
+        inherited = {"GIT_DIR": str(repo / ".git"), "GIT_WORK_TREE": str(repo), "GIT_COMMON_DIR": str(repo / ".git"),
+                     "GIT_INDEX_FILE": str(repo / ".git" / "index"), "GIT_OBJECT_DIRECTORY": str(repo / ".git" / "objects")}
+        with mock.patch.dict(os.environ, inherited):
+            res = self._phase(repo, head)
+        self.assertEqual(res["mechanical_checks"]["status"], "pass", res["public_errors"])
+        self.assertEqual(((repo / ".git" / "index").read_bytes(), _git(repo, "rev-parse", "HEAD")),
+                         (index, _git(repo, "rev-parse", "main")))
+        self.assertEqual(_git(repo, "status", "--porcelain", "--ignored"), tree)
+
+    def test_prove_red_resolves_a_named_base_ref_inside_the_clone(self):
+        from factonio.harness import prove_red_before_green
+
+        repo, _ = _setup_repo(self.home)
+        _git(repo, "checkout", "-q", "feat")
+        _quiesce(repo)
+        git_before = _git_state(repo)
+        res = prove_red_before_green(str(repo), base_ref="main", command=["git", "rev-parse", "--verify", "refs/heads/main"])
+        self.assertEqual(_git_state(repo), git_before)
+        self.assertEqual((res["head_result"]["exit_code"], res["base_result"]["exit_code"]), (0, 0), res["errors"])
+        self.assertEqual((res["red_proven"], res["worktree_removed"]), (False, True))
+        self.assertEqual(res["errors"], ["the command already passes at the base: the test does not prove the change"])
+        self.assertEqual(list(self.tmp.iterdir()), [])
+
+
 class TestExcerptOnlyRedaction(_CloneCase):
     """Only the first-output-line excerpt (or one unsafe path) is redacted; the diagnostic itself survives."""
 
