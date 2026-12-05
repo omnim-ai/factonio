@@ -1390,7 +1390,7 @@ class TestSelfContainedPrivateCheckout(unittest.TestCase):
                 hidden = repo.rename(Path(tmp) / "moved")  # as inside a container that mounts only the clone
                 probe = [subprocess.run(["git", "-C", str(wt), *args], capture_output=True, text=True)
                          for args in (["cat-file", "-t", base], ["show", f"{base}:side.txt"],
-                                      ["rev-parse", "refs/factonio/base"])]
+                                      ["rev-parse", mv.RETAINED_BASE_REF])]
                 self.assertEqual([p.stdout.strip() for p in probe], ["commit", "only on the side branch", base], probe)
             finally:
                 self.assertTrue(remove_private_checkout(tmp_dir))
@@ -1399,6 +1399,34 @@ class TestSelfContainedPrivateCheckout(unittest.TestCase):
                 failed = create_private_checkout(hidden, hidden / ".git", head, (base, base, ""), self_contained=True)
             self.assertEqual(failed[2:], ("", False))  # a failed base pin fails closed before the repack
             self.assertTrue(remove_private_checkout(failed[0]))
+
+    def test_a_named_base_under_refs_factonio_base_is_its_own_retention_pin(self) -> None:
+        from factonio.harness import mechanical_verify as mv
+        from factonio.harness.mechanical_verify import create_private_checkout, remove_private_checkout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = _make_repo(Path(tmp))
+            _git(repo, "checkout", "-q", "-b", "side")
+            _write(repo, "side.txt", "only on the release base\n")
+            base = _commit_all(repo, "release base")
+            _git(repo, "checkout", "-q", "main")
+            ref = "refs/factonio/base/release"  # would D/F-conflict with a `refs/factonio/base` retention ref
+            _git(repo, "update-ref", ref, base)
+            _git(repo, "branch", "-D", "side")
+            head = _git(repo, "rev-parse", "HEAD")
+            tmp_dir, wt, pinned, ok = create_private_checkout(repo, repo / ".git", head, (ref, base, ref),
+                                                              self_contained=True)
+            try:
+                self.assertEqual((ok, pinned), (True, ref))
+                repo.rename(Path(tmp) / "moved")
+                refs = subprocess.run(["git", "-C", str(wt), "for-each-ref", "--format=%(refname) %(objectname)"],
+                                      capture_output=True, text=True).stdout.split("\n")
+                self.assertEqual([r for r in refs if r], [f"{ref} {base}"])  # no second retention ref needed
+                shown = subprocess.run(["git", "-C", str(wt), "show", f"{ref}:side.txt"], capture_output=True, text=True)
+                self.assertEqual(shown.stdout, "only on the release base\n")
+                self.assertEqual(mv.RETAINED_BASE_REF.split("/")[1], "factonio-retain")
+            finally:
+                self.assertTrue(remove_private_checkout(tmp_dir))
 
 
 NO_PLANTED_REF = _py("import subprocess, sys; out = subprocess.run(['git', 'for-each-ref', 'refs/tags/planted', "
@@ -1506,3 +1534,84 @@ class TestWholeGitMetadataAndStandalonePreflight(unittest.TestCase):
             self.assertEqual((pinned["ok"], pinned["ran"], len(rec["opened"])), (False, 0, 1))
             self.assertIn(f"the harness gate is loosened vs {base}", pinned["error"])
             self.assertEqual(hr.runner_preflight_error(repo, {"schema_version": 3, "runtime": {"runner": "host"}}), None)
+
+
+class TestRunnerBaselineAndSessionFailureReports(unittest.TestCase):
+    """An unreadable baseline starts no non-``host`` runner; a session failure mid-run stops queued hooks and keeps
+    finished ones; `run_harness_proof` runs mutation and sensitivity proofs in its one session."""
+
+    @unittest.skipIf(os.name != "posix" or os.geteuid() == 0, "needs a non-root POSIX user")
+    def test_an_unsearchable_tracked_parent_fails_the_snapshot_and_starts_no_runner(self) -> None:
+        with isolated_hermes_home() as home:
+            repo = _runtime_repo(home, home / "m", DEVCONTAINER, setup=False)
+            self.assertEqual(hr._hashed_entry(repo / "gone.txt"), ("missing",))
+            self.assertEqual(hr._hashed_entry(repo / "svc" / "cli.py" / "x"), ("missing",))  # parent is a file
+            (repo / "svc").chmod(0o000)
+            try:
+                self.assertIsNone(hr.setup_state_snapshot(repo, True))
+                with fake_env_runner("devcontainer") as rec:
+                    with self.assertRaisesRegex(EnvRunnerError, "could not be snapshotted"), \
+                            hr.open_runner_session(repo, _load(repo)):
+                        self.fail("a runner started without a baseline")
+            finally:
+                (repo / "svc").chmod(0o755)
+            self.assertEqual((rec["opened"], rec["runs"]), ([], []))
+            self.assertIsNotNone(hr.setup_state_snapshot(repo, True))
+
+    def test_a_missing_baseline_opens_no_session(self) -> None:
+        with isolated_hermes_home() as home:
+            repo = _runtime_repo(home, home / "m", DEVCONTAINER, setup=False)
+            with fake_env_runner("devcontainer") as rec, mock.patch.object(hr, "setup_state_snapshot", return_value=None):
+                with self.assertRaisesRegex(EnvRunnerError, "startup modified"), hr.open_runner_session(repo, _load(repo)):
+                    self.fail("a runner started without a baseline")
+            self.assertEqual(rec["opened"], [])
+
+    def test_a_session_failure_stops_queued_hooks_and_keeps_finished_results(self) -> None:
+        from factonio.harness import run_harness_hooks
+
+        hooks = [{"name": n, "kind": "architecture", "optional": False, "command": _py("pass")} for n in "abcd"]
+        real, started = hr._execute_hook, []
+
+        def execute(hook: dict[str, Any], *args: Any, **kwargs: Any) -> dict[str, Any]:
+            started.append(hook["name"])
+            if hook["name"] == "b":
+                raise EnvRunnerError("runner died")
+            return real(hook, *args, **kwargs)
+
+        for parallel in (True, False):
+            started.clear()
+            with self.subTest(parallel=parallel), isolated_hermes_home() as home:
+                repo = _runtime_repo(home, home / "m", MISE, setup=False)
+                with approval_stub(), fake_env_runner() as rec, mock.patch.object(hr, "_execute_hook", execute), \
+                        mock.patch.object(hr.os, "cpu_count", return_value=1):  # one worker: a deterministic queue
+                    res = run_harness_hooks(repo, hooks=hooks, parallel_hooks=parallel)
+                self.assertEqual(started, ["a", "b"])
+                self.assertEqual((res["ok"], res["ran"], [r["name"] for r in res["results"]]), (False, 1, ["a"]))
+                self.assertEqual(res["error"], hr.SESSION_FAILED_ERROR.format("runner died"))
+                self.assertEqual(len(rec["opened"]), 1)
+                with approval_stub(), fake_env_runner(fail="cannot start"):
+                    startup = run_harness_hooks(repo, hooks=hooks, parallel_hooks=parallel)
+                self.assertEqual((startup["ok"], startup["ran"], startup["results"]), (False, 0, []))
+
+    def test_harness_proof_runs_mutation_and_sensitivity_proofs_in_its_one_session(self) -> None:
+        from factonio.harness.prove import run_harness_proof
+
+        with isolated_hermes_home() as home:
+            repo = _runtime_repo(home, home / "m", MISE, setup=False)
+            manifest = _load(repo)
+            sha = _git(repo, "rev-parse", "HEAD").strip()
+            mutant, positive, negative = _py("raise SystemExit(3)"), _py("pass"), _py("raise SystemExit(1)")
+            manifest["hooks"].append({"name": "model", "kind": "formal_spec", "optional": True, "command": positive,
+                                      "covers": ["svc/**"], "sync_commit": sha, "bounds": "single process",
+                                      "mutation_proof": {"command": mutant}})
+            manifest["sensitivity_probes"] = [{"name": "p", "command": positive, "negative_command": negative}]
+            with approval_stub(), fake_env_runner() as rec:
+                res = run_harness_proof(repo, manifest)
+            self.assertTrue(res["ok"], res["errors"])
+            ran = [c for c, _, _ in rec["runs"]]
+            self.assertEqual((len(rec["opened"]), ran[-3:]), (1, [mutant, positive, negative]))
+            self.assertEqual(([m["exit_code"] for m in res["mutation_proofs"]], res["sensitivity_proofs"][0]["exit_code"]),
+                             ([3], 1))
+            vacuous = {**manifest, "sensitivity_probes": [{"name": "p", "command": positive, "negative_command": positive}]}
+            with approval_stub(), fake_env_runner():
+                self.assertTrue(run_harness_proof(repo, vacuous)["sensitivity_proofs"][0]["vacuous"])

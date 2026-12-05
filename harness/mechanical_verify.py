@@ -383,6 +383,16 @@ def _checkout_complete(wt: Path, base_sha: str) -> bool:
     return True
 
 
+# Outside `refs/factonio/` so no requested base (e.g. ``refs/factonio/base/release``) can D/F-conflict with it.
+RETAINED_BASE_REF = "refs/factonio-retain/base"
+
+
+def _retain_base(wt: Path, effective: str, base_sha: str) -> bool:
+    """Keep ``base_sha`` reachable through the repack: a named pin (`_pin_base_ref`) or ``HEAD``-relative revspec
+    already does; a raw SHA gets `RETAINED_BASE_REF`. False when that ref cannot be written."""
+    return effective != base_sha or _clone_git(["update-ref", RETAINED_BASE_REF, base_sha], wt, 60)
+
+
 def _dissociate(wt: Path, base_sha: str) -> bool:
     """Copy every object the clone borrows into its own store (`git repack -a -d`, no ``--local``) and drop
     ``objects/info/alternates``, so a container that mounts only the clone still resolves ``HEAD`` and the base;
@@ -402,7 +412,7 @@ def create_private_checkout(root: Path, common_dir: Path, sha: str, base: tuple[
     no ``upload-pack`` and no auto-mapped refs) borrowing the registered checkout's objects read-only via
     ``objects/info/alternates`` (zero copying, zero writes to the registered ``.git/``, no registered hook ever runs;
     a shallow checkout's boundary is copied), detached at ``sha`` with ``base_ref`` pinned. ``self_contained`` (a
-    ``devcontainer`` runtime, which mounts only the clone) pins ``base_sha`` to ``refs/factonio/base`` (so a raw-SHA,
+    ``devcontainer`` runtime, which mounts only the clone) keeps ``base_sha`` reachable (`_retain_base`, so a raw-SHA,
     non-ancestor base survives the repack), copies the borrowed objects in and drops the alternates (`_dissociate`,
     fail closed). The temp dir is returned even when ``ok`` is False, so the caller rolls
     back the partial clone."""
@@ -415,8 +425,7 @@ def create_private_checkout(root: Path, common_dir: Path, sha: str, base: tuple[
             and _checkout_complete(wt, base_sha)):
         return tmp, wt, "", False
     effective = _pin_base_ref(wt, base_ref, base_sha, base_sym)
-    if effective and self_contained and not (_clone_git(["update-ref", "refs/factonio/base", base_sha], wt, 60)
-                                             and _dissociate(wt, base_sha)):
+    if effective and self_contained and not (_retain_base(wt, effective, base_sha) and _dissociate(wt, base_sha)):
         return tmp, wt, "", False
     return tmp, wt, effective, bool(effective)
 

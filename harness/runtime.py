@@ -370,10 +370,12 @@ _LIVE_STATE_PROBES: tuple[tuple[str, ...], ...] = (
 
 
 def _hashed_entry(path: Path) -> tuple[Any, ...]:
-    """`lstat_entry` of ``path`` (``("missing",)`` when absent) with a regular file's bytes as their SHA-256."""
-    if not os.path.lexists(path):
+    """`lstat_entry` of ``path`` (``("missing",)`` only when absent: an unsearchable parent raises) with a regular
+    file's bytes as their SHA-256."""
+    try:
+        entry = lstat_entry(path, True)
+    except (FileNotFoundError, NotADirectoryError):
         return ("missing",)
-    entry = lstat_entry(path, True)
     return (entry[0], hashlib.sha256(entry[1]).hexdigest(), *entry[2:]) if entry[0] == "file" else entry
 
 
@@ -890,6 +892,8 @@ def open_runner_session(repo_root: Path, manifest: Any = None, *,
     guarded = config.runner != "host"
     is_git = guarded and is_git_repo_path(repo_root)
     before = setup_state_snapshot(repo_root, is_git) if guarded else None
+    if guarded and before is None:  # no baseline: the runner must not even start
+        raise EnvRunnerError(STARTUP_MUTATION_ERROR)
     with ENV_RUNNER_REGISTRY.get(config.runner).open_session(repo_root, config) as session:
         if guarded and setup_state_changed(repo_root, is_git, before):
             raise EnvRunnerError(STARTUP_MUTATION_ERROR)
@@ -1218,7 +1222,8 @@ def run_harness_hooks(
     runner_session: Optional[EnvSession] = None,
 ) -> dict[str, Any]:
     """Run target-repo hooks in ``repo_path``; ``ok`` is False only when a required hook fails or the session this
-    call opened failed (its `SESSION_FAILED_ERROR` in ``error``; nothing ran after a failed startup). Fails closed
+    call opened failed (its `SESSION_FAILED_ERROR` in ``error``; nothing ran after a failed startup, and after a failed
+    hook no queued hook starts while those that already finished stay in the report). Fails closed
     (`HarnessApprovalError`, nothing run) unless the owner approved the live harness digest of ``approval_key``
     (default: the checkout's key), every selected hook command, explicit ``hooks`` included, and the discovered
     manifest's active ``runtime``; ``approval`` is a verdict the caller already holds (`enforce_harness_approval`).
@@ -1247,24 +1252,36 @@ def run_harness_hooks(
     parallel = resolve_parallel_hooks(parallel_hooks, os.environ.get(PARALLEL_HOOKS_ENV)) and len(planned) > 1
     if parallel and progress_cb is not None:
         progress_cb = serialized_progress(progress_cb)
+    aborted, lock = threading.Event(), threading.Lock()
+    completed: dict[int, dict[str, Any]] = {}  # manifest index -> result of each hook that finished
     try:
         with tempfile.TemporaryDirectory(prefix="factonio-hook-caches-", ignore_cleanup_errors=True) as caches, \
                 runner_session_scope(root, manifest, runner_session, base_ref=base_ref) as session:
 
-            def run(indexed: tuple[int, tuple[dict[str, Any], int]]) -> dict[str, Any]:
+            def run(indexed: tuple[int, tuple[dict[str, Any], int]]) -> None:
                 index, (hook, hook_timeout) = indexed
-                return _execute_hook(hook, root, hook_timeout, base_ref, os.path.join(caches, str(index)),
-                                     progress_cb, cache_env, session)
+                if aborted.is_set():  # the session failed: no queued hook starts on it
+                    return
+                try:
+                    entry = _execute_hook(hook, root, hook_timeout, base_ref, os.path.join(caches, str(index)),
+                                          progress_cb, cache_env, session)
+                except EnvRunnerError:
+                    aborted.set()
+                    raise
+                with lock:
+                    completed[index] = entry
 
             if parallel:
                 workers = max(1, min(len(planned), os.cpu_count() or 1, MAX_PARALLEL_HOOKS))
                 with ThreadPoolExecutor(max_workers=workers) as pool:
-                    entries = list(pool.map(run, enumerate(planned)))
+                    list(pool.map(run, enumerate(planned)))
             else:
-                entries = [run(indexed) for indexed in enumerate(planned)]
+                for indexed in enumerate(planned):
+                    run(indexed)
     except EnvRunnerError as exc:
-        return {**summarize_hook_results([]), "ok": False, "error": owned_session_failure(exc, runner_session)}
-    return summarize_hook_results(entries)
+        done = [completed[i] for i in sorted(completed)]
+        return {**summarize_hook_results(done), "ok": False, "error": owned_session_failure(exc, runner_session)}
+    return summarize_hook_results([completed[i] for i in sorted(completed)])
 
 
 def run_doctor_default(root: Path, commands: list[str], timeout: int = DEFAULT_HOOK_TIMEOUT, *,

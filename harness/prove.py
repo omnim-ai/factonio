@@ -143,8 +143,8 @@ def proof_extra_commands(manifest: dict[str, Any]) -> list[Any]:
 
 def run_harness_proof(repo_path: Path, manifest: dict[str, Any], *, approval_key: Optional[str] = None
                       ) -> dict[str, Any]:
-    """Run Doctor, every required hook, every `formal_spec` mutation_proof, every `sensitivity_probes` entry and
-    the evidence-survival probe; ``ok`` only when all pass (receipts are recorded in ``manifest`` then). Raises
+    """Run Doctor, every required hook, every `formal_spec` mutation_proof and every `sensitivity_probes` entry in
+    ONE session of ``manifest``'s runtime, then the host-side evidence-survival probe; ``ok`` only when all pass (receipts are recorded in ``manifest`` then). Raises
     `HarnessApprovalError` before running anything unless the owner approved ``manifest``'s command digest for
     ``approval_key`` (default: the checkout's key)."""
     errors: list[str] = []
@@ -154,11 +154,14 @@ def run_harness_proof(repo_path: Path, manifest: dict[str, Any], *, approval_key
                                         doctor_commands=doctor_cmds, hooks=required,
                                         extra_commands=proof_extra_commands(manifest),
                                         **execution_approval_kwargs(manifest, []))
+    probes = list(manifest.get("sensitivity_probes") or [])
     try:  # ONE session of ``manifest``'s runtime; a failed (e.g. tampering) startup runs nothing and proves nothing
         with runner_session_scope(repo_path, manifest, None) as session:
             doctor = facade()._run_doctor(repo_path, doctor_cmds, approval=approval, runner_session=session)
             hooks = run_harness_hooks(repo_path, hooks=required, approval=approval,
                                       cache_env=effective_stack_metadata(manifest)["cache_env"], runner_session=session)
+            mutation = run_mutation_proofs(repo_path, manifest["hooks"], runner_session=session)
+            sensitivity = run_sensitivity_probes(repo_path, probes, runner_session=session)
     except EnvRunnerError as exc:
         failed = SESSION_FAILED_ERROR.format(exc)
         return {"ran": True, "ok": False, "doctor": {"ok": False, "ran": 0, "results": [], "error": failed},
@@ -169,10 +172,7 @@ def run_harness_proof(repo_path: Path, manifest: dict[str, Any], *, approval_key
             errors.append(f"Doctor command failed: `{fmt_cmd(r['command'])}` (exit {r['exit_code']})")
     for name in hooks["failed_required"]:
         errors.append(f"Required hook {name!r} failed")
-    mutation = run_mutation_proofs(repo_path, manifest["hooks"])
     errors.extend(m["error"] for m in mutation if m["error"])
-    probes = list(manifest.get("sensitivity_probes") or [])
-    sensitivity = run_sensitivity_probes(repo_path, probes)
     errors.extend(e for s in sensitivity for e in s["errors"])
     evidence = prove_evidence_survives()
     if not evidence["ok"]:
@@ -203,14 +203,16 @@ def mutation_proof_error(name: str, res: dict[str, Any]) -> Optional[str]:
     return None
 
 
-def run_mutation_proofs(repo_path: Path, hooks: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Run every `formal_spec` hook's `mutation_proof.command`; each must exit with a real nonzero code."""
+def run_mutation_proofs(repo_path: Path, hooks: list[dict[str, Any]], *,
+                        runner_session: Optional[EnvSession] = None) -> list[dict[str, Any]]:
+    """Run every `formal_spec` hook's `mutation_proof.command` (in ``runner_session``, else on the host); each must
+    exit with a real nonzero code."""
     out: list[dict[str, Any]] = []
     for hook in hooks:
         if hook.get("kind") != "formal_spec":
             continue
         command = as_dict(hook.get("mutation_proof")).get("command")
-        res = facade()._run_command(command, repo_path, int(hook.get("timeout") or DEFAULT_HOOK_TIMEOUT))
+        res = session_command(runner_session, command, repo_path, int(hook.get("timeout") or DEFAULT_HOOK_TIMEOUT))
         error = mutation_proof_error(hook["name"], res)
         out.append({**res, "name": hook["name"], "ok": error is None, "error": error})
     return out
@@ -882,9 +884,12 @@ def sensitivity_verdict(positive: dict[str, Any], negative: Optional[dict[str, A
     return {"ok": True, "vacuous": False, "unrunnable": False, "errors": []}
 
 
-def prove_sensitivity_pair(root: Path, command: Any, negative_command: Any, timeout: int) -> dict[str, Any]:
-    positive = facade()._run_command(command, root, timeout)
-    negative = facade()._run_command(negative_command, root, timeout) if positive["ok"] else None
+def prove_sensitivity_pair(root: Path, command: Any, negative_command: Any, timeout: int, *,
+                           runner_session: Optional[EnvSession] = None) -> dict[str, Any]:
+    """`sensitivity_verdict` of ``command`` then ``negative_command`` (only after a passing positive control), both
+    run in ``runner_session``, else on the host."""
+    positive = session_command(runner_session, command, root, timeout)
+    negative = session_command(runner_session, negative_command, root, timeout) if positive["ok"] else None
     return {**sensitivity_verdict(positive, negative), "positive_result": positive, "negative_result": negative}
 
 
@@ -1006,12 +1011,15 @@ def verify_formal_trace(
     return out
 
 
-def run_sensitivity_probes(repo_path: Path, probes: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Prove every declared `sensitivity_probes` entry (`harness init --prove`)."""
+def run_sensitivity_probes(repo_path: Path, probes: list[dict[str, Any]], *,
+                           runner_session: Optional[EnvSession] = None) -> list[dict[str, Any]]:
+    """Prove every declared `sensitivity_probes` entry (`harness init --prove`) in ``runner_session``, else on the
+    host."""
     out: list[dict[str, Any]] = []
     for probe in probes:
         timeout = int(probe.get("timeout") or DEFAULT_HOOK_TIMEOUT)
-        proof = prove_sensitivity_pair(repo_path, probe["command"], probe["negative_command"], timeout)
+        proof = prove_sensitivity_pair(repo_path, probe["command"], probe["negative_command"], timeout,
+                                       runner_session=runner_session)
         errors = [f"sensitivity probe {probe['name']!r}: {e}" for e in proof["errors"]]
         negative_exit = (proof["negative_result"] or {}).get("exit_code")
         out.append({**proof, "name": probe["name"], "exit_code": negative_exit, "errors": errors,
