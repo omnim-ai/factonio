@@ -114,8 +114,12 @@ immutable `ports.ReportConfig` with every published threshold default filled in 
 through `git_cli.run_process_captured`; a formal trace config becomes a `ports.FormalBackendConfig` only through
 `registries.validate_formal_config`, which defaults its `backend` key to `quint`. `adapters/formal` is the only
 adapter package allowed one non-Foundation import, `formal_verification`, on an explicit allowlist in the
-architecture test. The declarative
-Stack Packs ([adapters/stacks/](adapters/stacks/__init__.py)) are the checked-in `*.yaml` files named in its
+architecture test. Report parsing is opt-in per hook and host-only: the Pure Core `harness/reports.py` evaluates
+thresholds (`evaluate_report`) and canonical gate loosening (`report_loosening`), while its thin shell reads the report
+confined to the Repository root without following symlinks, at most the parser's 16 MiB cap, and never inside a
+runner session; owner approval digests every hook `report`. The `quint` backend is the default; `tlc` is opt-in and
+runs `java` with `$FACTONIO_TLA2TOOLS_JAR`, rejecting a replay whose distinct-states count is below its record count.
+The declarative Stack Packs ([adapters/stacks/](adapters/stacks/__init__.py)) are the checked-in `*.yaml` files named in its
 `BUILTIN_STACK_PACK_FILES` tuple (never a directory glob), decoded by a safe YAML loader or its strict stdlib
 fallback, validated by `registries.validate_stack_pack` and registered once into `registries.STACK_PACK_REGISTRY`
 as immutable `ports.StackPack` records. [harness_profiles.py](harness_profiles.py) derives stack profiles, fallback

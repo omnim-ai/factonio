@@ -24,6 +24,7 @@ This document names what Factonio protects, where trust changes hands, which inp
 
 - **Target Repository `.factonio/` Harnesses:** hook commands, globs, baselines and formal model paths authored by anyone who can land a commit.
 - **Change diffs & review threads:** code, commit messages, PR / MR text and review comments (including review bots) that may embed prompt injection.
+- **Hook report files:** SARIF, mutation and `code_health` reports written by a Harness hook command and parsed on the host.
 - **Forge issues:** GitHub or GitLab issue titles, bodies and labels triaged into new **Workstreams**.
 - **Kanban & Decision Trail SQLite rows:** Card bodies, comments and metadata written by workers that may echo untrusted text.
 - **Registration input:** Repository specs, URLs, `--host` values and nested GitLab paths passed to `hermes factonio add` / `factonio_add_repo`.
@@ -41,6 +42,8 @@ This document names what Factonio protects, where trust changes hands, which inp
 | Repository registration fails closed on slug, path or `origin` collisions | [`repos/registry.py`](repos/registry.py) |
 | Harness commands run in a throwaway copy at the exact `head_sha` and never write the registered Repository's `.git/`; receipts stay barrier-safe | [`harness/mechanical_verify.py`](harness/mechanical_verify.py) |
 | Weakened hooks, frozen baselines, stale formal models and vacuous probes are flagged as **Gate Loosening** | [`harness/loosening.py`](harness/loosening.py), [`harness/prove.py`](harness/prove.py) |
+| Hook reports are parsed on the host only by zero-I/O parsers: the path is confined to the checkout and read without following symlinks, capped at 16 MiB, fails closed on malformed or non-finite data (`ReportParseError`), and every `report` is covered by owner approval and canonical gate-loosening detection | [`harness/reports.py`](harness/reports.py), [`adapters/reports/`](adapters/reports/__init__.py), [`harness/approval.py`](harness/approval.py), [`harness/loosening.py`](harness/loosening.py) |
+| Formal backends (`quint` default, opt-in `tlc` via an absolute `$FACTONIO_TLA2TOOLS_JAR` and `java`) stage files in throwaway temp dirs, never write the checkout, spawn argv lists only, and reject a TLC replay whose distinct-states count is below its record count | [`adapters/formal/`](adapters/formal/__init__.py) |
 | Issue text is quarantined as untrusted data (hash, excerpts, injection signals), never instructions | [`issues.py`](issues.py) |
 | Dashboard responses scrub `holdout` text, control characters and Hermes home paths; board reads go through the single read-only `kanban.db` opener; the module fails closed with `ImportError` when its package cannot load | [`dashboard/plugin_api.py`](dashboard/plugin_api.py), [`store_kanban.py`](store_kanban.py) |
 | Desktop UI narrows untrusted JSON, never renders HTML, and links only absolute `https://` URLs | [`desktop-src/pure/barrier.ts`](desktop-src/pure/barrier.ts), [`desktop-src/pure/markdown.ts`](desktop-src/pure/markdown.ts), [`desktop-src/api/host.ts`](desktop-src/api/host.ts) |
