@@ -30,51 +30,57 @@ def _is_suppressed(result: dict[str, Any]) -> bool:
     return suppressed
 
 
-def _rule_index(result: dict[str, Any]) -> Optional[int]:
-    """The result's ``ruleIndex`` (else ``rule.index``); ``None`` for absent or SARIF's ``-1`` "no index"."""
-    index = optional(result, "ruleIndex", int, "sarif result")
-    if index is None:
-        index = nested(result, ("rule", "index"), int, "sarif result")
-    if index is not None and index < -1:
-        raise ReportParseError("sarif rule index must be at least -1")
+def _rule_index(rules: list[Any], result: dict[str, Any]) -> Optional[int]:
+    """The result's ``ruleIndex`` (else ``rule.index``); ``None`` for absent or SARIF's ``-1`` "no index". Both
+    fields must name a ``rules`` entry (or be ``-1``) whichever one wins."""
+    indices = (optional(result, "ruleIndex", int, "sarif result"), nested(result, ("rule", "index"), int,
+                                                                          "sarif result"))
+    for index in indices:
+        if index is not None and not -1 <= index < len(rules):
+            raise ReportParseError(f"sarif rule index {index} names no tool.driver.rules entry")
+    index = indices[1] if indices[0] is None else indices[0]
     return None if index == -1 else index
 
 
-def _rule(rules: Optional[list[Any]], result: dict[str, Any]) -> Optional[dict[str, Any]]:
+def _rule(rules: list[Any], result: dict[str, Any]) -> Optional[dict[str, Any]]:
     """The ``tool.driver.rules`` entry the result references by index, else by ``ruleId``; ``None`` when none."""
-    index = _rule_index(result)
+    index = _rule_index(rules, result)
     if index is not None:
-        if rules is None or index >= len(rules):
-            raise ReportParseError(f"sarif rule index {index} names no tool.driver.rules entry")
         return require(rules[index], dict, "sarif rule")
     rule_id = optional(result, "ruleId", str, "sarif result")
     if rule_id is None:
         return None
-    for rule in rules or ():
+    for rule in rules:
         if require(rule, dict, "sarif rule").get("id") == rule_id:
             return rule
     return None
 
 
-def _effective_level(rules: Optional[list[Any]], result: dict[str, Any]) -> str:
-    level = _level(result.get("level"), "sarif result.level")
-    if level is None:
-        rule = _rule(rules, result)
-        level = None if rule is None else _level(
-            nested(rule, ("defaultConfiguration", "level"), str, "sarif rule"), "sarif rule level")
-    return level or "warning"
+def _effective_level(rules: list[Any], result: dict[str, Any]) -> str:
+    """The result's ``level``, else its rule's default level, else ``warning``; both levels are always checked."""
+    rule = _rule(rules, result)
+    default = None if rule is None else _level(nested(rule, ("defaultConfiguration", "level"), str, "sarif rule"),
+                                               "sarif rule level")
+    return _level(result.get("level"), "sarif result.level") or default or "warning"
 
 
-def _add_finding(findings: Findings, result: dict[str, Any], level: str) -> None:
-    rule = optional(result, "ruleId", str, "sarif result") or nested(result, ("rule", "id"), str, "sarif result")
-    message = nested(result, ("message", "text"), str, "sarif result")
-    locations = optional(result, "locations", list, "sarif result") or [{}]
-    location = require(locations[0], dict, "sarif location")
+def _location(location: Any) -> tuple[Optional[str], Optional[int]]:
+    location = require(location, dict, "sarif location")
     physical = ("physicalLocation",)
     uri = nested(location, (*physical, "artifactLocation", "uri"), str, "sarif location")
     line = line_number(nested(location, (*physical, "region", "startLine"), int, "sarif location"),
                        "sarif region.startLine")
-    findings.add(rule, level, message, uri, line)
+    return uri, line
+
+
+def _finding_fields(result: dict[str, Any]) -> tuple[Optional[str], Optional[str], Optional[str], Optional[int]]:
+    """The checked ``(rule, message, uri, line)`` of a result: every location is checked, the first one is kept."""
+    rule_id = optional(result, "ruleId", str, "sarif result")
+    rule_ref = nested(result, ("rule", "id"), str, "sarif result")
+    message = nested(result, ("message", "text"), str, "sarif result")
+    places = [_location(entry) for entry in optional(result, "locations", list, "sarif result") or ()]
+    uri, line = places[0] if places else (None, None)
+    return rule_id or rule_ref, message, uri, line
 
 
 class SarifReportParser:
@@ -101,7 +107,7 @@ class SarifReportParser:
         findings = Findings()
         for run in require(doc.get("runs"), list, "sarif runs"):
             run = require(run, dict, "sarif run")
-            rules = nested(run, ("tool", "driver", "rules"), list, "sarif run")
+            rules = nested(run, ("tool", "driver", "rules"), list, "sarif run") or []
             for result in require(run.get("results"), list, "sarif run.results"):
                 bucket = self._bucket(rules, require(result, dict, "sarif result"), findings)
                 counts[bucket] += 1
@@ -110,14 +116,16 @@ class SarifReportParser:
         return findings.summary(self.id, metrics)
 
     @staticmethod
-    def _bucket(rules: Optional[list[Any]], result: dict[str, Any], findings: Findings) -> str:
-        _level(result.get("level"), "sarif result.level")
-        if _is_suppressed(result):
-            return "suppressed"
+    def _bucket(rules: list[Any], result: dict[str, Any], findings: Findings) -> str:
+        """Checks every known field of ``result`` before classifying it, so no bucket skips validation."""
+        level = _effective_level(rules, result)
+        suppressed = _is_suppressed(result)
         kind = optional(result, "kind", str, "sarif result")
+        rule, message, uri, line = _finding_fields(result)
+        if suppressed:
+            return "suppressed"
         if kind is not None and kind != "fail":
             return "none"
-        level = _effective_level(rules, result)
         if level in ACTIONABLE_LEVELS:
-            _add_finding(findings, result, level)
+            findings.add(rule, level, message, uri, line)
         return level

@@ -312,6 +312,61 @@ class TestSarifParserMetrics(unittest.TestCase):
                                             ReportFinding("R2", "note", "", None, None)))
 
 
+class TestKnownFieldsAreCheckedOnEveryPath(unittest.TestCase):
+    """A malformed known field fails closed whatever the item's level, suppression, kind, status or finding rank."""
+
+    def test_sarif_rejects_malformed_fields_on_every_classification_path(self) -> None:
+        paths = ({}, {"level": "warning"}, {"level": "none"}, {"kind": "pass"}, {"suppressions": [{}]},
+                 {"kind": "pass", "level": "error", "suppressions": [{"status": "accepted"}]})
+        bad_fields = ({"ruleIndex": True}, {"ruleIndex": 99}, {"ruleIndex": -2}, {"rule": {"index": 99}},
+                      {"ruleIndex": 0, "rule": {"index": 99}}, {"kind": 123}, {"message": "wrong type"},
+                      {"message": {"text": 1}}, {"locations": {}}, {"locations": [1]}, {"ruleId": 1},
+                      {"rule": {"id": 1}}, {"suppressions": [{"status": "maybe"}]},
+                      {"locations": [{}, {"physicalLocation": {"region": {"startLine": 0}}}]})
+        capped = [{"level": "warning"}] * MAX_REPORT_FINDINGS
+        for path in paths:
+            for bad in bad_fields:
+                for prefix in ([], capped):
+                    with self.subTest(path=path, bad=bad, capped=bool(prefix)), self.assertRaises(ReportParseError):
+                        _parse("sarif", sarif(*prefix, {**path, **bad}, rules=[{"id": "R"}]))
+        for bad in ({"ruleIndex": 0}, {"rule": {"index": 0}}):
+            with self.subTest(bad=bad, rules=None), self.assertRaises(ReportParseError):
+                _parse("sarif", sarif({**bad, "level": "warning"}))
+        with self.assertRaises(ReportParseError):
+            _parse("sarif", sarif({"ruleIndex": 0, "level": "error"},
+                                  rules=[{"defaultConfiguration": {"level": "fatal"}}]))
+
+    def test_sarif_valid_fields_on_the_same_paths_still_parse(self) -> None:
+        good = {"ruleIndex": 0, "rule": {"index": -1, "id": "R"}, "ruleId": "R", "message": {"text": "m"},
+                "locations": [{"physicalLocation": {"region": {"startLine": 3}}}, {}]}
+        results = ({**good, "level": "none"}, {**good, "kind": "pass"}, {**good, "suppressions": [{}]})
+        self.assertEqual(_metrics("sarif", sarif(*results, rules=[{"id": "R"}])),
+                         {"error_count": 0, "warning_count": 0, "note_count": 0, "none_count": 2,
+                          "suppressed_count": 1, "total_count": 3})
+
+    def test_mutation_v2_rejects_malformed_fields_on_every_mutant(self) -> None:
+        bad_fields = ({"mutatorName": 1}, {"location": []}, {"location": {"start": {"line": 0}}},
+                      {"location": {"start": {"line": "1"}}})
+        survivors = [{"status": "Survived"}] * MAX_REPORT_FINDINGS
+        for status in ("Killed", "Timeout", "Ignored", "Survived"):
+            for bad in bad_fields:
+                for prefix in ([], survivors):
+                    mutants = [*prefix, {"status": status, **bad}]
+                    with self.subTest(status=status, bad=bad, capped=bool(prefix)), \
+                            self.assertRaises(ReportParseError):
+                        _parse("mutation_v2", _dump({"schemaVersion": "2", "files": {"a": {"mutants": mutants}}}))
+
+    def test_code_health_rejects_malformed_entries_past_the_finding_cap(self) -> None:
+        violations = [fn(f"f{i}", 11.0, i + 1) for i in range(MAX_REPORT_FINDINGS)]
+        cases = (health(violations=[*violations, {**fn("g", 11.0), "line": 0}]),
+                 health(violations=[*violations, {**fn("g", 11.0), "crap": "x"}]),
+                 health(violations=violations, errors=["e", 1]),
+                 health(errors=[f"e{i}" for i in range(MAX_REPORT_FINDINGS)] + [None]))
+        for data in cases:
+            with self.subTest(data=data[-80:]), self.assertRaises(ReportParseError):
+                _parse("code_health", data)
+
+
 class TestMutationV2ParserContract(ReportContractTests, unittest.TestCase):
     parser_id = "mutation_v2"
     valid_reports = (mutation("Killed", "Survived"), mutation(), _dump({"schemaVersion": "2.1", "files": {}}))

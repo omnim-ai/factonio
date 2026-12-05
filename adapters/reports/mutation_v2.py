@@ -54,11 +54,12 @@ class MutationV2ReportParser:
             mutants = require(require(file_result, dict, "mutation_v2 file").get("mutants"), list,
                               "mutation_v2 file mutants")
             for mutant in mutants:
-                status = self._count(require(mutant, dict, "mutation_v2 mutant"), counts)
+                mutant = require(mutant, dict, "mutation_v2 mutant")
+                status = self._count(mutant, counts)
+                name = optional(mutant, "mutatorName", str, "mutation_v2 mutant")
+                line = line_number(nested(mutant, ("location", "start", "line"), int, "mutation_v2 mutant"),
+                                   "mutation_v2 mutant location.start.line")
                 if status in ACTIONABLE_STATUSES:
-                    name = optional(mutant, "mutatorName", str, "mutation_v2 mutant")
-                    line = line_number(nested(mutant, ("location", "start", "line"), int, "mutation_v2 mutant"),
-                                       "mutation_v2 mutant location.start.line")
                     findings.add(name, status, f"{name or 'mutant'} {status}", path, line)
         metrics: dict[str, Optional[float]] = {**counts, "mutant_count": sum(counts.values()),
                                                "mutation_score": mutation_score(counts)}
