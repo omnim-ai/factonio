@@ -18,6 +18,7 @@ from .schema import (
     fmt_cmd,
     is_str_list,
     md_json_argv,
+    parse_hooks_list,
 )
 
 
@@ -43,12 +44,29 @@ def hook_metadata_md(hook: dict[str, Any]) -> str:
             parts.append(f"{key}: " + ", ".join(f"`{v}`" for v in value))
         else:
             parts.append(f"{key}: `{str(value).lower() if isinstance(value, bool) else value}`")
+    if hook.get("report") is not None:
+        parts.append(f"report: `{report_md(hook['report'])}`")
     return f" [{'; '.join(parts)}]" if parts else ""
+
+
+def report_md(report: Any) -> str:
+    """A hook ``report`` (canonical: `ports.ReportConfig.to_dict` key order) as compact JSON for a `verify.md` code
+    span (a backtick is escaped as ``\\u0060``, which JSON decodes back, so the span never breaks)."""
+    return json.dumps(report, separators=(",", ":")).replace("`", "\\u0060")
+
+
+def parse_report_md(text: str) -> Any:
+    """The JSON value a `verify.md` ``report`` code span spells; unparsable text stays a string so validation
+    rejects it."""
+    try:
+        return json.loads(text)
+    except (ValueError, RecursionError):
+        return text
 
 
 HOOK_META_RE = re.compile(
     r"\b(covers|sync_commit|bounds|mutation_proof|baseline_paths|frozen_baseline|max_diff|max_crap|max_clone_percent"
-    r"|changed_only|manifest_path|min_kill_rate|max_mutants|trace_config):\s*((?:`[^`\n]*`\s*,?\s*)+)"
+    r"|changed_only|manifest_path|min_kill_rate|max_mutants|trace_config|report):\s*((?:`[^`\n]*`\s*,?\s*)+)"
 )
 JSON_NUMBER_RE = re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", re.ASCII)
 
@@ -83,6 +101,8 @@ def parse_hook_metadata_md(rest: str) -> dict[str, Any]:
             meta[key] = md_number(first)
         elif key == "mutation_proof":
             meta[key] = {"command": md_json_argv(first) or first}
+        elif key == "report":
+            meta[key] = parse_report_md(first)
         else:
             meta[key] = first
     return meta
@@ -217,8 +237,7 @@ def effective_hooks_and_phases(
     Malformed manifest fields are reported by check_harness; only well-typed values are exposed here."""
     hooks: list[dict[str, Any]] = []
     if manifest is not None and manifest.get("hooks") is not None:
-        raw_hooks = manifest["hooks"]
-        hooks = [h for h in raw_hooks if isinstance(h, dict)] if isinstance(raw_hooks, list) else []
+        hooks = [h for h in parse_hooks_list(manifest["hooks"]) if isinstance(h, dict)]
     elif md_sections is not None and "Hooks" in md_sections:
         hooks = parse_md_hooks(md_sections["Hooks"])
     phases: dict[str, list[str]] = {}

@@ -1692,3 +1692,138 @@ class TestStandaloneSetupSteps(unittest.TestCase):
                     res, rec, _ = self._run(repo, _load(repo)["setup_steps"], fail)
                 self.assertEqual((res["ok"], rec["opened"], rec["runs"]), (False, [], []))
                 self.assertIn(why, res["error"])
+
+
+SARIF_REPORT: dict[str, Any] = {"parser": "sarif", "path": "reports/lint.sarif"}
+SARIF_CANONICAL: dict[str, Any] = {"parser": "sarif", "path": "reports/lint.sarif", "thresholds": {
+    "max_error_count": 0.0, "max_note_count": None, "max_total_count": None, "max_warning_count": None}}
+
+
+def _report_hook(name: str = "lint", kind: str = "static_check", **report: Any) -> dict[str, Any]:
+    return {"name": name, "kind": kind, "command": "make lint", "report": {**SARIF_REPORT, **report}}
+
+
+class TestReportSchema(unittest.TestCase):
+    """Schema-v3 hook ``report``: validation, unique paths, the schema-v2 refusal and the `verify.md` round trip."""
+
+    def test_v3_report_validates_to_its_canonical_form_and_report_free_hooks_are_unchanged(self) -> None:
+        hooks = [{"name": "plain", "kind": "custom", "command": " x "}, _report_hook()]
+        self.assertEqual(hs.validate_manifest(_v3(hooks=hooks)), [])
+        plain, lint = hs.validate_hooks(hooks)
+        self.assertEqual(plain, {"name": "plain", "kind": "custom", "command": "x", "optional": False})
+        self.assertEqual(lint["report"], SARIF_CANONICAL)
+        explicit = _report_hook(thresholds={"max_error_count": 0, "max_warning_count": None})
+        self.assertEqual(hs.validate_hooks([explicit])[0]["report"], SARIF_CANONICAL)
+        mutation = {"name": "m", "kind": "mutation", "command": "x",
+                    "report": {"parser": "mutation_v2", "path": "a/m.json", "thresholds": {"min_mutation_score": 100}}}
+        self.assertEqual(hs.validate_hooks([mutation])[0]["report"]["thresholds"]["min_mutation_score"], 100.0)
+
+    def test_report_is_schema_v3_only(self) -> None:
+        errors = hs.validate_manifest(_v2(hooks=[{"name": "plain", "kind": "custom", "command": "x"}, _report_hook()]))
+        self.assertEqual(errors, [f"harness.json hooks[1].report requires a schema_version 3 harness.json "
+                                  f"({hs.MIGRATE_HINT})"])
+        self.assertEqual(hs.validate_manifest(_v2(hooks=[{"name": "plain", "kind": "custom", "command": "x"}])), [])
+        with self.assertRaises(ValueError):
+            hs.migrate_manifest_v2_to_v3(_v2(hooks=[_report_hook()]))
+        for manifest in (None, {}, {"schema_version": 2}, {"schema_version": "3"}, {"schema_version": True}):
+            with self.subTest(manifest=manifest):
+                self.assertEqual(len(hs.hook_report_version_errors(manifest, [_report_hook()])), 1)
+        self.assertEqual(hs.hook_report_version_errors({"schema_version": 3}, [_report_hook()]), [])
+        self.assertEqual(hs.hook_report_version_errors(None, [{"name": "x"}, "junk"]), [])
+
+    def test_json_string_hooks_declaring_report_are_schema_v3_only(self) -> None:
+        plain = {"name": "plain", "kind": "custom", "command": "x"}
+        errors = hs.validate_manifest(_v2(hooks=json.dumps([plain, _report_hook()])))
+        self.assertEqual(errors, [f"harness.json hooks[1].report requires a schema_version 3 harness.json "
+                                  f"({hs.MIGRATE_HINT})"])
+        self.assertEqual(hs.validate_manifest(_v2(hooks=json.dumps([plain]))), [])
+        self.assertEqual(hs.validate_manifest(_v3(hooks=json.dumps([plain, _report_hook()]))), [])
+        self.assertEqual(hs.hook_report_version_errors(None, "{not json"), [])
+        self.assertEqual(hs.hook_report_version_errors(None, json.dumps({"report": {}})), [])
+
+    def test_unknown_hook_keys_are_rejected_not_dropped(self) -> None:
+        for extra in ({"future_gate": True}, {"reports": SARIF_REPORT}, {"Report": SARIF_REPORT}):
+            with self.subTest(extra=extra):
+                hook = {"name": "lint", "kind": "static_check", "command": "x", **extra}
+                errors = hs.validate_manifest(_v3(hooks=[hook]))
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn(f"hooks[0] (lint) has unknown key(s) {next(iter(extra))!r}", errors[0])
+                with self.assertRaisesRegex(ValueError, "unknown key"):
+                    hs.validate_hooks([hook])
+        full = {"name": "f", "kind": "formal_spec", "command": "x", "optional": True, "timeout": 5,
+                "description": "d", "covers": ["a/**"], "sync_commit": "a" * 40, "bounds": "b",
+                "mutation_proof": {"command": "y", "verified_commit": "a" * 40}, "trace_config": "t.json"}
+        self.assertEqual(sorted(hs.validate_hooks([full])[0]), sorted(full))
+        self.assertEqual(set(hs.HOOK_KEYS), {"name", "kind", "command", "optional", "timeout", "description",
+                                              "report", *hs.HOOK_META_KEYS})
+
+    def test_invalid_report_configs_are_schema_errors(self) -> None:
+        bad: list[tuple[Any, str]] = [
+            (None, "must be an object"), ([], "must be an object"), ("sarif", "must be an object"),
+            ({**SARIF_REPORT, "extra": 1}, "parser, path and optional thresholds"),
+            ({"parser": "junit", "path": "a.sarif"}, "report.parser must be one of"),
+            ({"parser": "mutation_v2", "path": "a.json"}, "supports only mutation hooks"),
+            ({**SARIF_REPORT, "thresholds": {"max_bogus": 1}}, "keys among"),
+            ({**SARIF_REPORT, "thresholds": []}, "keys among"),
+            ({**SARIF_REPORT, "thresholds": {"max_error_count": -1}}, "finite non-negative"),
+            ({**SARIF_REPORT, "thresholds": {"max_error_count": float("nan")}}, "finite non-negative"),
+            ({**SARIF_REPORT, "thresholds": {"max_error_count": float("inf")}}, "finite non-negative"),
+            ({**SARIF_REPORT, "thresholds": {"max_error_count": True}}, "finite non-negative"),
+            ({**SARIF_REPORT, "thresholds": {"max_error_count": "0"}}, "finite non-negative"),
+        ]
+        bad += [({"parser": "sarif", "path": path}, "report.path") for path in (
+            None, "", "/abs/a.sarif", "../a.sarif", "a/../b.sarif", "./a.sarif", "a//b.sarif", "a/*.sarif",
+            "a\\b.sarif", "a b.sarif", "a/", "holdout/a.sarif", ".git/a.sarif", "x/.factonio/a.sarif", "a.json",
+            "a.sarif.txt", "a" * 300 + ".sarif")]
+        for raw, needle in bad:
+            with self.subTest(raw=raw):
+                hook = {"name": "lint", "kind": "static_check", "command": "x", "report": raw}
+                errors = hs.validate_manifest(_v3(hooks=[hook]))
+                self.assertEqual(len(errors), 1, errors)
+                self.assertIn("hooks[0] (lint).report", errors[0])
+                self.assertIn(needle, errors[0])
+        score = {"name": "m", "kind": "mutation", "command": "x",
+                 "report": {"parser": "mutation_v2", "path": "m.json", "thresholds": {"min_mutation_score": 100.5}}}
+        self.assertIn("at most 100", hs.validate_manifest(_v3(hooks=[score]))[0])
+
+    def test_two_hooks_may_not_share_a_report_path(self) -> None:
+        for second in ("reports/lint.sarif", "Reports/LINT.sarif"):
+            with self.subTest(second=second):
+                hooks = [_report_hook(), _report_hook("types", path=second)]
+                errors = hs.validate_manifest(_v3(hooks=hooks))
+                self.assertEqual(len(errors), 1)
+                self.assertIn("'lint' and 'types' share report.path", errors[0])
+        self.assertEqual(hs.validate_manifest(_v3(hooks=[_report_hook(), _report_hook("t", path="b.sarif")])), [])
+
+    def test_verify_md_round_trips_report_losslessly_and_omits_it_when_absent(self) -> None:
+        from factonio.harness import markdown as hm
+
+        hooks = hs.validate_hooks([_report_hook(thresholds={"max_warning_count": 3}),
+                                   {"name": "plain", "kind": "custom", "command": "x"}])
+        md = hm.render_verify_md(_v3(hooks=hooks))
+        self.assertIn('report: `{"parser":"sarif","path":"reports/lint.sarif","thresholds":{"max_error_count":0.0,',
+                      md)
+        self.assertIn("- **plain** (`custom`, required): `x`\n", md)
+        parsed = hm.parse_md_hooks(hm.split_sections(md)["Hooks"])
+        self.assertEqual(hs.validate_hooks(parsed), hooks)
+        self.assertEqual(hm.parse_hook_metadata_md(" [report: `{not json`]"), {"report": "{not json"})
+        self.assertEqual(hm.parse_hook_metadata_md(" [report: `null`]"), {"report": None})
+        with self.assertRaises(ValueError):
+            hs.validate_hooks([{"name": "x", "kind": "custom", "command": "x", "report": "{not json"}])
+
+    def test_verify_md_hooks_with_report_need_a_v3_manifest(self) -> None:
+        md_hooks = [_report_hook()]
+        for manifest, errors in ((None, 1), (_v2(), 1), (_v3(), 0), (_v3(hooks=[]), 0)):
+            with self.subTest(manifest=manifest):
+                info = {"present": True, "hooks": md_hooks, "manifest": manifest}
+                got = hr.verify_md_hook_errors(info)
+                self.assertEqual(len(got), errors, got)
+                if got:
+                    self.assertTrue(got[0].startswith("verify.md hooks[0].report requires a schema_version 3"))
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            _write(repo, ".factonio/harness.json", json.dumps(_v2()))
+            _write(repo, ".factonio/verify.md", "## Hooks\n- **lint** (`static_check`): `true` [report: "
+                                                '`{"parser":"sarif","path":"a.sarif"}`]\n')
+            with self.assertRaisesRegex(ValueError, "requires a schema_version 3"):
+                hr.selected_hooks(repo, None, None)

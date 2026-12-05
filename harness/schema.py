@@ -11,7 +11,7 @@ import posixpath
 import re
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, TypeGuard
 
-from ..registries import validate_runtime_config
+from ..registries import validate_report_config, validate_runtime_config
 from ..validators import (
     CACHE_DIR_PLACEHOLDER,
     validate_cache_env,
@@ -326,6 +326,15 @@ def _parse_hooks_input(hooks: Any) -> list[Any]:
     return hooks
 
 
+def parse_hooks_list(hooks: Any) -> list[Any]:
+    """`_parse_hooks_input` for readers that must see the hooks `validate_hooks` accepts (a JSON-string list
+    included): ``[]`` when unparseable or not a list (`validate_hooks` reports that error itself)."""
+    try:
+        return _parse_hooks_input(hooks)
+    except ValueError:
+        return []
+
+
 def _validate_single_hook(raw: Any, idx: int, seen: set[str]) -> dict[str, Any]:
     """One normalized hook entry; ``seen`` holds the names of the entries validated before it."""
     if not isinstance(raw, dict):
@@ -348,19 +357,66 @@ def _validate_single_hook(raw: Any, idx: int, seen: set[str]) -> dict[str, Any]:
             raise ValueError(f"hooks[{idx}].timeout must be an integer from 1 to {MAX_HOOK_TIMEOUT} (seconds)") from None
     if raw.get("description"):
         hook["description"] = str(raw["description"])
+    reject_unknown_hook_keys(raw, f"hooks[{idx}] ({name})")
     hook.update(validate_hook_metadata(raw, kind, f"hooks[{idx}] ({name})"))
+    if "report" in raw:
+        hook["report"] = validate_hook_report(raw["report"], kind, f"hooks[{idx}] ({name})")
     return hook
 
 
+def reject_unknown_hook_keys(raw: Mapping[Any, Any], label: str) -> None:
+    """``ValueError`` naming every key of ``raw`` outside `HOOK_KEYS`: never silently drop an unsupported gate."""
+    unknown = sorted(repr(key) for key in raw if key not in HOOK_KEYS)
+    if unknown:
+        raise ValueError(f"{label} has unknown key(s) {', '.join(unknown)}; allowed: {', '.join(HOOK_KEYS)} "
+                         "(this Factonio version does not support them)")
+
+
+def validate_hook_report(value: Any, kind: str, label: str) -> dict[str, Any]:
+    """The canonical ``report`` of a ``kind`` hook (`registries.validate_report_config`, defaults filled); an explicit
+    ``null``, a non-object or any invalid config raises ``ValueError``."""
+    if not isinstance(value, dict):
+        raise ValueError(f"{label}.report must be an object with parser, path and optional thresholds")
+    try:
+        return validate_report_config(value, hook_kind=kind).to_dict()
+    except ValueError as exc:
+        raise ValueError(f"{label}.report is invalid: {exc}") from None
+
+
+def _claim_report_path(hook: dict[str, Any], owners: dict[str, str]) -> None:
+    """Record ``hook``'s report path in ``owners`` (casefolded: one file on a case-insensitive filesystem), raising
+    ``ValueError`` when another hook already declared it."""
+    report = hook.get("report")
+    if report is None:
+        return
+    key = report["path"].casefold()
+    if key in owners:
+        raise ValueError(f"hooks {owners[key]!r} and {hook['name']!r} share report.path {report['path']!r}")
+    owners[key] = hook["name"]
+
+
 def validate_hooks(hooks: Any) -> list[dict[str, Any]]:
-    """Validate and normalize hook declarations; raises ``ValueError`` on any invalid entry."""
+    """Validate and normalize hook declarations; raises ``ValueError`` on any invalid entry or a report path that
+    two hooks share."""
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
+    report_paths: dict[str, str] = {}
     for idx, raw in enumerate(_parse_hooks_input(hooks)):
         hook = _validate_single_hook(raw, idx, seen)
         seen.add(hook["name"])
+        _claim_report_path(hook, report_paths)
         out.append(hook)
     return out
+
+
+def hook_report_version_errors(manifest: Any, hooks: Any, label: str = "hooks") -> list[str]:
+    """One error per hook of ``hooks`` declaring ``report`` unless ``manifest`` is a schema-v3 harness.json (``report``
+    is a schema-v3 hook key: a v2, unsupported or absent manifest never runs a report gate)."""
+    version = manifest.get("schema_version") if isinstance(manifest, Mapping) else None
+    if type(version) is int and version == 3:
+        return []
+    return [f"{label}[{idx}].report requires a schema_version 3 harness.json ({MIGRATE_HINT})"
+            for idx, hook in enumerate(parse_hooks_list(hooks)) if isinstance(hook, dict) and "report" in hook]
 
 
 # Per-kind hook metadata: `formal_spec` hooks require all four FORMAL_SPEC_META_KEYS; `visual_diff` hooks may
@@ -376,6 +432,10 @@ MUTATION_META_KEYS: tuple[str, ...] = ("manifest_path", "min_kill_rate", "max_mu
 HOOK_META_KEYS: tuple[str, ...] = tuple(dict.fromkeys(
     (*FORMAL_SPEC_META_KEYS, *FORMAL_SPEC_OPTIONAL_META_KEYS, *VISUAL_META_KEYS, *CODE_HEALTH_META_KEYS,
      *MUTATION_META_KEYS)))
+# Every key a hook may declare: any other key is rejected rather than silently dropped, so a gate a newer Factonio
+# adds (like `report`) can never run ungated on a version that does not know it.
+HOOK_KEYS: tuple[str, ...] = ("name", "kind", "command", "optional", "timeout", "description", "report",
+                              *HOOK_META_KEYS)
 META_OWNERS: dict[str, tuple[str, ...]] = {
     **{k: ("formal_spec",) for k in (*FORMAL_SPEC_META_KEYS, *FORMAL_SPEC_OPTIONAL_META_KEYS)},
     **{k: ("visual_diff",) for k in VISUAL_META_KEYS},
@@ -750,7 +810,8 @@ def version_key_errors(manifest: Mapping[str, Any]) -> list[str]:
     if version == 3:
         return _v3_key_errors(manifest)
     return [f"harness.json `{key}` requires schema_version 3 ({MIGRATE_HINT})"
-            for key in sorted(V3_ONLY_MANIFEST_KEYS.intersection(manifest))]
+            for key in sorted(V3_ONLY_MANIFEST_KEYS.intersection(manifest))] + [
+        f"harness.json {err}" for err in hook_report_version_errors(manifest, manifest.get("hooks"))]
 
 
 def normalize_setup_steps(manifest: Mapping[str, Any]) -> list[dict[str, Any]]:
@@ -938,8 +999,7 @@ def feature_read_only_probe_errors(label: str, feat: dict[str, Any]) -> list[str
 
 
 def deprecated_kinds(hooks: Any) -> list[str]:
-    items = hooks if isinstance(hooks, list) else []
-    return sorted({h["kind"].strip() for h in items if isinstance(h, dict) and isinstance(h.get("kind"), str)
+    return sorted({h["kind"].strip() for h in parse_hooks_list(hooks) if isinstance(h, dict) and isinstance(h.get("kind"), str)
                    and h["kind"].strip() in DEPRECATED_HOOK_KINDS})
 
 
@@ -1085,7 +1145,7 @@ GATE_LIST_KEYS: tuple[str, ...] = (
     "removed_required_hooks", "downgraded_hooks", "removed_doctor_commands", "loosened_visual_hooks",
     "loosened_formal_hooks", "loosened_code_health_hooks", "loosened_mutation_hooks", "removed_sensitivity_probes",
     "loosened_hook_commands", "changed_setup_command", "loosened_sensitivity_probes", "loosened_watched_files",
-    "changed_runtime",
+    "changed_runtime", "loosened_report_hooks",
 )
 
 

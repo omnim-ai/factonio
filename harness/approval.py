@@ -8,8 +8,9 @@ locked, atomic fsync + replace), the read-only `git show` reader for ``--ref`` a
 any Doctor command, hook, `mutation_proof`, sensitivity probe, read-only probe command, ``setup_command`` or schema-v3
 ``setup_steps`` executes.
 
-Deliberately imports only `config`, `git_cli` and `harness.markdown` (never `harness.runtime` / `harness.schema`) so
-it stays more stable than every harness module that depends on it.
+Deliberately imports only `config`, `git_cli`, `registries` (to canonicalize hook ``report`` configs) and
+`harness.markdown` (never `harness.runtime` / `harness.schema`) so it stays more stable than every harness module
+that depends on it.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ import re
 import stat
 import tempfile
 import threading
+from collections import Counter
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Iterator, Optional
@@ -34,6 +36,7 @@ except ImportError:  # pragma: no cover - non-POSIX fallback (in-process lock on
 
 from ..config import PLUGIN_ID, get_repo, get_root_hermes_home_path, is_worker_profile, list_repos
 from ..git_cli import run_git_ro
+from ..registries import validate_report_config
 from .markdown import effective_hooks_and_phases, split_sections
 
 APPROVAL_SCHEMA_VERSION = 1
@@ -99,13 +102,33 @@ def declares_v3_execution(manifest: Any) -> bool:
     return (type(version) is int and version == 3) or any(key in manifest for key in V3_COMMAND_SOURCES)
 
 
+def hook_report_entry(hook: dict[str, Any]) -> dict[str, Any]:
+    """The approval identity ``{"hook": name, "command": command, "report": ...}`` of a hook declaring ``report``:
+    its (stripped) command and canonical config (`registries.validate_report_config`, defaults filled), or
+    ``{"invalid": raw}`` when it does not validate."""
+    raw = hook["report"]
+    try:
+        report: Any = validate_report_config(raw, hook_kind=str(hook.get("kind") or "custom")).to_dict()
+    except ValueError:
+        report = {"invalid": raw}
+    return {"hook": str(hook.get("name") or "").strip(), "command": _stripped(hook.get("command")), "report": report}
+
+
+def hook_report_entries(hooks: Any) -> list[dict[str, Any]]:
+    """`hook_report_entry` of every dict hook declaring ``report`` (manifest order)."""
+    items = hooks if isinstance(hooks, list) else []
+    return [hook_report_entry(h) for h in items if isinstance(h, dict) and "report" in h]
+
+
 def extract_harness_commands(manifest: Optional[dict[str, Any]], verify_md_text: Optional[str] = None
                              ) -> dict[str, Any]:
     """The 6 auto-executed command sources of a harness: ``setup_command``, Doctor (``phases.doctor``), every hook
     ``command``, every ``mutation_proof.command``, every sensitivity probe ``command`` / ``negative_command`` pair
     and every ``read_only: true`` feature command; a v3 manifest (`declares_v3_execution`) adds its raw
     ``setup_steps``, ``cache_env`` and ``runtime`` (``None`` when absent; v3 validation accepts only their
-    canonical form, so raw is normalized), so editing any of them invalidates the approval. Hooks and Doctor follow the same per-field harness.json /
+    canonical form, so raw is normalized), so editing any of them invalidates the approval; when any hook declares a
+    ``report``, ``hook_reports`` adds each one's `hook_report_entry` (absent otherwise, so a report-free digest is
+    unchanged). Hooks and Doctor follow the same per-field harness.json /
     verify.md fallback as discovery (``verify_md_text`` None = no verify.md). Metadata (``sync_commit``,
     ``base_commit``, ``generated_at``, ``paths``, ``scenarios``, ``bounds``, ``discovered_surfaces``, Launch / Drive /
     Evidence / Cleanup prose, ...) is never part of the result."""
@@ -115,6 +138,7 @@ def extract_harness_commands(manifest: Optional[dict[str, Any]], verify_md_text:
     data = raw or {}
     probes = data.get("sensitivity_probes")
     v3 = {key: data.get(key) for key in V3_COMMAND_SOURCES} if declares_v3_execution(raw) else {}
+    reports = hook_report_entries(hooks)
     return {
         "setup_command": data.get("setup_command"),
         "doctor": list(phases.get("doctor") or []),
@@ -125,6 +149,7 @@ def extract_harness_commands(manifest: Optional[dict[str, Any]], verify_md_text:
                                for p in (probes if isinstance(probes, list) else []) if isinstance(p, dict)],
         "read_only_probe_commands": _read_only_probe_commands(data.get("feature_map")),
         **v3,
+        **({"hook_reports": reports} if reports else {}),
     }
 
 
@@ -158,6 +183,7 @@ def approved_command_keys(commands: Any) -> frozenset[str]:
         if isinstance(probe, dict):
             flat.extend([probe.get("command"), probe.get("negative_command")])
     flat.extend(v3_required_entries(commands.get("setup_steps"), commands.get("cache_env"), commands.get("runtime")))
+    flat.extend(commands.get("hook_reports") or [])
     return frozenset(command_key(c) for c in flat)
 
 
@@ -169,10 +195,27 @@ def v3_required_entries(setup_steps: Any = None, cache_env: Any = None, runtime:
             *([{"runtime": runtime}] if runtime is not None else [])]
 
 
-def evaluate_approval_match(live_digest: str, record: Any, *, required_commands: Optional[Iterable[Any]] = None
-                            ) -> tuple[bool, Optional[str]]:
-    """``(approved, reason)``: ``record`` must carry a well-formed digest equal to ``live_digest``, and every one of
-    ``required_commands`` (when given) must belong to the approved command set."""
+def omitted_report_hooks(commands: Any, hooks: Optional[Iterable[Any]]) -> list[str]:
+    """Names of the ``hooks`` about to run that declare no ``report`` although the approved ``commands``
+    (`extract_harness_commands`) gate that hook on one: same name, or a command that every approved hook running it
+    gates with a report. Running such a copy would skip the approved report gate."""
+    reported = [e for e in (commands.get("hook_reports") if isinstance(commands, dict) else None) or []
+                if isinstance(e, dict)]
+    if hooks is None or not reported:
+        return []
+    names = {e.get("hook") for e in reported}
+    totals = Counter(command_key(c) for c in commands.get("hooks") or [])
+    gated = Counter(command_key(e.get("command")) for e in reported)
+    always = {key for key, count in gated.items() if count == totals[key]}
+    return [str(h.get("name")) for h in hooks if isinstance(h, dict) and "report" not in h and (
+        str(h.get("name") or "").strip() in names or command_key(_stripped(h.get("command"))) in always)]
+
+
+def evaluate_approval_match(live_digest: str, record: Any, *, required_commands: Optional[Iterable[Any]] = None,
+                            hooks: Optional[Iterable[Any]] = None) -> tuple[bool, Optional[str]]:
+    """``(approved, reason)``: ``record`` must carry a well-formed digest equal to ``live_digest``, every one of
+    ``required_commands`` (when given) must belong to the approved command set, and no hook of ``hooks`` may drop
+    the ``report`` its approved form declares (`omitted_report_hooks`)."""
     digest = record.get("digest") if isinstance(record, dict) else None
     if not isinstance(digest, str) or not _DIGEST_RE.match(digest):
         return False, "no owner approval is recorded"
@@ -183,6 +226,9 @@ def evaluate_approval_match(live_digest: str, record: Any, *, required_commands:
         missing = [c for c in required_commands if command_key(c) not in approved]
         if missing:
             return False, f"{len(missing)} command(s) to run are not in the approved command set"
+    omitted = omitted_report_hooks(record.get("commands"), hooks)
+    if omitted:
+        return False, f"hook(s) {', '.join(map(repr, omitted))} omit the `report` their approved form declares"
     return True, None
 
 
@@ -191,13 +237,15 @@ def required_commands(*, doctor_commands: Optional[Iterable[Any]] = None,
                       setup_command: Any = None, extra_commands: Optional[Iterable[Any]] = None,
                       setup_steps: Any = None, cache_env: Any = None, runtime: Any = None,
                       ) -> Optional[list[Any]]:
-    """Every command an entrypoint is about to run (hook dicts contribute their ``command``; v3 ``setup_steps`` /
-    ``cache_env`` / ``runtime`` their `v3_required_entries`), or None when the caller named none (a digest-only
-    check)."""
+    """Every command an entrypoint is about to run (hook dicts contribute their ``command`` and, when they declare
+    one, their `hook_report_entry`; v3 ``setup_steps`` / ``cache_env`` / ``runtime`` their `v3_required_entries`), or
+    None when the caller named none (a digest-only check)."""
     v3 = v3_required_entries(setup_steps, cache_env, runtime)
+    hook_list = list(hooks) if hooks is not None else None
     # Hooks always run through `validate_command` (stripped), exactly like their approved form.
-    groups = (doctor_commands, [_stripped(h.get("command")) for h in hooks or [] if isinstance(h, dict)]
-              if hooks is not None else None, read_only_probe_commands, [setup_command] if setup_command is not None else None, extra_commands,
+    groups = (doctor_commands, [*(_stripped(h.get("command")) for h in hook_list if isinstance(h, dict)),
+                                *hook_report_entries(hook_list)] if hook_list is not None else None,
+              read_only_probe_commands, [setup_command] if setup_command is not None else None, extra_commands,
               v3 or None)
     if all(g is None for g in groups):
         return None
@@ -536,6 +584,7 @@ def require_harness_approved(
     is then computed from it (``None`` halves included) and `.factonio/` is never re-read, so the approved plan is
     the one that runs. Nothing to run is trivially approved. Read-only."""
     key = approval_key or resolve_approval_key(repo_path)
+    hooks = list(hooks) if hooks is not None else None
     required = required_commands(doctor_commands=doctor_commands, hooks=hooks, read_only_probe_commands=read_only_probe_commands,
                                  setup_command=setup_command, extra_commands=extra_commands, setup_steps=setup_steps,
                                  cache_env=cache_env, runtime=runtime)
@@ -550,7 +599,7 @@ def require_harness_approved(
     record = load_approval_record(key) or {}
     if required is not None:
         required = [*required, *active_runtime_entries(manifest, runtime)]
-    approved, reason = evaluate_approval_match(digest, record, required_commands=required)
+    approved, reason = evaluate_approval_match(digest, record, required_commands=required, hooks=hooks)
     return {"approved": approved, "approval_key": key, "live_digest": digest,
             "approved_digest": record.get("digest"), "commands": record.get("commands") if approved else None,
             "error": None if approved else approval_error(key, digest, reason)}
@@ -576,7 +625,8 @@ def _recheck(approval: dict[str, Any], kwargs: dict[str, Any]) -> dict[str, Any]
     if approval.get("approved") is not True or (required is not None and not required):
         return approval
     record = {"digest": approval.get("approved_digest"), "commands": approval.get("commands")}
-    ok, reason = evaluate_approval_match(str(approval.get("live_digest")), record, required_commands=required)
+    ok, reason = evaluate_approval_match(str(approval.get("live_digest")), record, required_commands=required,
+                                         hooks=kwargs.get("hooks"))
     if ok:
         return approval
     key, digest = str(approval.get("approval_key")), str(approval.get("live_digest"))

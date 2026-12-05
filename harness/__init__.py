@@ -11,8 +11,9 @@ base ref, classifies drift (`doc_drift` / `harness_gap` / `product_regression`),
 
 This package is the public facade over `schema` and `markdown` (pure core: constants, validation, glob
 matching, playbook rendering / parsing), `runtime` (git / filesystem / subprocess primitives), `detect`, `read_only_probes`,
-`loosening`, `check`, `mechanical_checks`, `mechanical_verify`, `prove`, `audit` and `approval` (owner approval of the
-auto-executed `.factonio/` commands, pinned by a SHA-256 digest). It is also the single home of every patchable seam: the
+`loosening`, `check`, `mechanical_checks`, `mechanical_verify`, `prove`, `audit`, `approval` (owner approval of the
+auto-executed `.factonio/` commands, pinned by a SHA-256 digest) and `reports` (the opt-in host-only hook report gate). It
+is also the single home of every patchable seam: the
 submodules look `_git_ro`, `_run_command`, `_run_doctor`, `_toolchain_prober`, `_phases_for`,
 `_ARCHITECTURE_TEMPLATE`, `_MAX_LIVE_SCAN`, `run_git`, `shutil` and `subprocess` up here at
 call time (`runtime.facade()`), so `mock.patch("factonio.harness.<name>")` reaches them.
@@ -128,6 +129,11 @@ from .approval import (
     require_harness_approved as require_harness_approved,
     resolve_approval_key as resolve_approval_key,
 )
+from .reports import (
+    canonical_report as canonical_report,
+    evaluate_report as evaluate_report,
+    report_loosening as report_loosening,
+)
 from .runtime import (
     SUBPROCESS_ENV_ALLOWLIST as SUBPROCESS_ENV_ALLOWLIST,
     minimal_subprocess_env as minimal_subprocess_env,
@@ -214,6 +220,7 @@ __all__ = [
     "VISUAL_META_KEYS",
     "audit_harness",
     "bootstrap_verify_harness",
+    "canonical_report",
     "check_formal_specs_at_commit",
     "check_harness",
     "classify_harness_drift",
@@ -221,6 +228,7 @@ __all__ = [
     "detect_repo_profile",
     "discover_harness",
     "effective_hooks_and_phases",
+    "evaluate_report",
     "glob_matches",
     "migrate_harness",
     "migrate_manifest_v2_to_v3",
@@ -229,6 +237,7 @@ __all__ = [
     "prove_probe_sensitivity",
     "prove_red_before_green",
     "render_verify_md",
+    "report_loosening",
     "resolve_cache_env",
     "resolve_holdout_scope",
     "resolve_parallel_hooks",

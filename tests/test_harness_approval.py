@@ -184,6 +184,182 @@ class TestCommandDigest(unittest.TestCase):
         self.assertFalse(evaluate_approval_match(digest, record, required_commands=[["make", "arch"]])[0])
 
 
+# The live dogfood harness declares no hook `report`, so its digest must stay the exact pre-report digest; update it
+# only when `.factonio/` intentionally changes an auto-executed command.
+DOGFOOD_DIGEST = "7e35570d9e3e0dabc5bd57808427af3948d7b0099eb12fe0e934922e57c22ac7"
+REPORT = {"parser": "sarif", "path": "out/lint.sarif"}
+
+
+def _with_report(manifest: dict[str, Any], **report: Any) -> dict[str, Any]:
+    out = copy.deepcopy(manifest)
+    out["hooks"][0]["report"] = {**REPORT, **report}
+    return out
+
+
+class TestReportApproval(unittest.TestCase):
+    """Hook ``report`` configs are part of the approved digest only when a hook declares one."""
+
+    def test_report_free_digests_are_unchanged_and_the_dogfood_digest_is_pinned(self):
+        from factonio.harness import compute_harness_command_digest, extract_harness_commands
+        from factonio.harness.approval import read_live_harness
+
+        self.assertNotIn("hook_reports", extract_harness_commands(MANIFEST))
+        manifest, md = read_live_harness(PLUGIN_ROOT)
+        digest, commands = compute_harness_command_digest(manifest, md)
+        self.assertNotIn("hook_reports", commands)
+        self.assertEqual(digest, DOGFOOD_DIGEST)
+
+    def test_adding_changing_or_removing_a_report_moves_the_digest(self):
+        from factonio.harness import compute_harness_command_digest, extract_harness_commands
+
+        base = compute_harness_command_digest(MANIFEST)[0]
+        added = _with_report(MANIFEST)
+        self.assertEqual(extract_harness_commands(added)["hook_reports"], [{"hook": "arch", "command": "make arch", "report": {
+            "parser": "sarif", "path": "out/lint.sarif", "thresholds": {
+                "max_error_count": 0.0, "max_note_count": None, "max_total_count": None, "max_warning_count": None}}}])
+        digests = {compute_harness_command_digest(m)[0] for m in (
+            MANIFEST, added, _with_report(MANIFEST, path="out/other.sarif"),
+            _with_report(MANIFEST, thresholds={"max_error_count": 1}),
+            _with_report(MANIFEST, thresholds={"max_warning_count": 5}),
+            _with_report(MANIFEST, thresholds={"max_error_count": None}))}
+        self.assertEqual(len(digests), 6)
+        self.assertEqual(compute_harness_command_digest(_with_report(MANIFEST, thresholds={"max_error_count": 0}))[0],
+                         compute_harness_command_digest(added)[0])  # defaults filled: canonical, not raw
+        removed = copy.deepcopy(added)
+        del removed["hooks"][0]["report"]
+        self.assertEqual(compute_harness_command_digest(removed)[0], base)
+        invalid = _with_report(MANIFEST, parser="junit")
+        self.assertEqual(extract_harness_commands(invalid)["hook_reports"],
+                         [{"hook": "arch", "command": "make arch",
+                           "report": {"invalid": {"parser": "junit", "path": "out/lint.sarif"}}}])
+
+    def test_required_commands_need_each_selected_hooks_report_entry(self):
+        from factonio.harness.approval import evaluate_approval_match, extract_harness_commands, required_commands
+
+        hook = {"name": "arch", "kind": "architecture", "command": "make arch", "report": REPORT}
+        required = required_commands(hooks=[hook])
+        self.assertEqual(required[0], "make arch")
+        self.assertEqual(required[1]["hook"], "arch")
+        record = {"digest": "f" * 64, "commands": extract_harness_commands(MANIFEST)}
+        self.assertEqual(evaluate_approval_match("f" * 64, record, required_commands=required),
+                         (False, "1 command(s) to run are not in the approved command set"))
+        record["commands"] = extract_harness_commands(_with_report(MANIFEST))
+        self.assertEqual(evaluate_approval_match("f" * 64, record, required_commands=required), (True, None))
+        other = {**hook, "report": {**REPORT, "thresholds": {"max_error_count": 4}}}
+        self.assertFalse(evaluate_approval_match("f" * 64, record, required_commands=required_commands(
+            hooks=[other]))[0])
+
+    def test_hook_copies_that_drop_an_approved_report_are_refused(self):
+        from factonio.harness.approval import evaluate_approval_match, extract_harness_commands, omitted_report_hooks
+
+        commands = extract_harness_commands(_with_report(MANIFEST))
+        hook = {"name": "arch", "kind": "architecture", "command": "make arch"}
+        renamed = {**hook, "name": "copy", "command": " make arch "}
+        self.assertEqual(omitted_report_hooks(commands, [hook, renamed, {**hook, "report": REPORT}, "junk"]),
+                         ["arch", "copy"])
+        self.assertEqual(omitted_report_hooks(commands, None), [])
+        self.assertEqual(omitted_report_hooks(extract_harness_commands(MANIFEST), [hook]), [])
+        self.assertEqual(omitted_report_hooks(None, [hook]), [])
+        # A report-free approved hook running the same command keeps running; only the name still binds the gate.
+        twin = copy.deepcopy(_with_report(MANIFEST))
+        twin["hooks"].append({"name": "plain", "kind": "custom", "command": "make arch"})
+        shared = extract_harness_commands(twin)
+        self.assertEqual(omitted_report_hooks(shared, [twin["hooks"][2], renamed, hook]), ["arch"])
+        record = {"digest": "f" * 64, "commands": commands}
+        self.assertEqual(evaluate_approval_match("f" * 64, record, required_commands=["make arch"], hooks=[hook]),
+                         (False, "hook(s) 'arch' omit the `report` their approved form declares"))
+
+    def test_explicit_hook_copies_without_the_approved_report_never_run(self):
+        from factonio import harness
+        from factonio.harness.approval import _recheck, require_harness_approved
+
+        with isolated_hermes_home() as home:
+            marks = home / "m"
+            repo = _harness_repo(home, marks)
+            path = repo / ".factonio" / "harness.json"
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            manifest["hooks"][0]["report"] = REPORT
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            _commit_all(repo, "report")
+            approve_test_repo(repo)
+            stripped = {k: v for k, v in manifest["hooks"][0].items() if k != "report"}
+            verdict = require_harness_approved(repo)
+            self.assertTrue(verdict["approved"])
+            for copy_ in (stripped, {**stripped, "name": "renamed"}):
+                for held in (None, verdict):
+                    with self.subTest(name=copy_["name"], held=held is not None):
+                        with self.assertRaisesRegex(harness.HarnessApprovalError, "omit the `report`"):
+                            harness.run_harness_hooks(repo, hooks=[copy_], approval=held)
+                        self.assertEqual(_markers(marks), [])
+                self.assertFalse(_recheck(verdict, {"hooks": [copy_]})["approved"])
+            self.assertTrue(_recheck(verdict, {"hooks": [manifest["hooks"][0]]})["approved"])
+
+    def test_json_string_hooks_carry_the_same_report_identity(self):
+        from factonio.harness import extract_harness_commands
+        from factonio.harness.markdown import effective_hooks_and_phases
+        from factonio.harness.schema import schema_deprecation_error
+
+        for manifest in (MANIFEST, _with_report(MANIFEST), _with_report(MANIFEST, thresholds={"max_error_count": 100})):
+            stringly = {**manifest, "hooks": json.dumps(manifest["hooks"])}
+            self.assertEqual(extract_harness_commands(stringly), extract_harness_commands(manifest))
+        self.assertIn("hook_reports", extract_harness_commands({**MANIFEST, "hooks": json.dumps(
+            _with_report(MANIFEST)["hooks"])}))
+        for bad in ("not json", "{}", "3"):
+            self.assertEqual(effective_hooks_and_phases({"hooks": bad}, None)[0], [])
+        self.assertIn("deprecated hook kind(s) invariant", str(schema_deprecation_error(
+            {"hooks": json.dumps([{"name": "x", "kind": "invariant", "command": "true"}])})))
+
+    def test_editing_a_report_blocks_hooks_until_re_approved(self):
+        from factonio import harness
+
+        for as_string in (False, True):
+            with self.subTest(json_string_hooks=as_string), isolated_hermes_home() as home:
+                self._edit_report_blocks_hooks(harness, home, as_string)
+
+    def _edit_report_blocks_hooks(self, harness: Any, home: Path, as_string: bool) -> None:
+        marks = home / "m"
+        repo = _harness_repo(home, marks)
+        path = repo / ".factonio" / "harness.json"
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["schema_version"], 3)
+
+        def write() -> None:
+            hooks = json.dumps(manifest["hooks"]) if as_string else manifest["hooks"]
+            path.write_text(json.dumps({**manifest, "hooks": hooks}), encoding="utf-8")
+
+        report_cmd = [sys.executable, "-c", f"open({str(marks / 'hook')!r}, 'w').close(); import os; "
+                                            "os.makedirs('out', exist_ok=True); open('out/lint.sarif', 'w').write("
+                                            "'{\"version\": \"2.1.0\", \"runs\": [{\"results\": []}]}')"]
+        manifest["hooks"][0].update(command=report_cmd, report=REPORT)
+        write()
+        _commit_all(repo, "report")
+        approve_test_repo(repo)
+        self.assertEqual(harness.discover_harness(repo)["hooks"][0]["report"], REPORT)
+        self.assertTrue(harness.run_harness_hooks(repo)["ok"])
+        self.assertEqual(_markers(marks), ["hook"])
+        (marks / "hook").unlink()
+        # A tightened threshold (no gate loosening vs HEAD) still needs a fresh approval before anything runs.
+        manifest["hooks"][0]["report"] = {**REPORT, "thresholds": {"max_warning_count": 3}}
+        write()
+        chk = harness.check_harness(str(repo), run_doctor=True, run_hooks=True)
+        self.assertEqual((chk["ok"], chk["hook_results"], chk["gate_loosening"]["loosened"]), (False, None, False))
+        self.assertTrue(any("not approved" in e for e in chk["errors"]), chk["errors"])
+        self.assertEqual(_markers(marks), [])
+        for edit in ({**REPORT, "thresholds": {"max_error_count": 100}}, None):
+            if edit is None:
+                del manifest["hooks"][0]["report"]
+            else:
+                manifest["hooks"][0]["report"] = edit
+            write()
+            with self.subTest(report=edit):
+                with self.assertRaises(harness.HarnessApprovalError):
+                    harness.run_harness_hooks(repo)
+                self.assertEqual(_markers(marks), [])
+                approve_test_repo(repo)
+                self.assertTrue(harness.run_harness_hooks(repo)["ok"])
+                (marks / "hook").unlink()
+
+
 class TestApprovalStore(unittest.TestCase):
     def test_approve_reapprove_revoke_and_the_store_lives_outside_the_repo(self):
         from factonio.harness import approve_harness, get_harness_approval_status
