@@ -348,6 +348,7 @@ class TestEnforcement(unittest.TestCase):
             path = repo / ".factonio" / "harness.json"
             v3 = migrate_manifest_v2_to_v3(json.loads(path.read_text(encoding="utf-8")))
             path.write_text(json.dumps({**v3, "runtime": {"runner": "mise", "tools": ["python@3.12"]}}), encoding="utf-8")
+            _commit_all(repo, "mise runtime")  # an uncommitted runtime edit is a loosened gate: no session opens
             approve_test_repo(repo)
             with fake_env_runner() as sessions:
                 self.assertTrue(harness.run_harness_hooks(repo)["ok"])

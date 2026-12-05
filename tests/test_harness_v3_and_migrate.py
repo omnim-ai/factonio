@@ -1307,9 +1307,10 @@ class TestEnvRunnerExecution(unittest.TestCase):
             approve_test_repo(repo)
             with fake_env_runner("devcontainer") as rec:
                 res = prove_red_before_green(str(repo), base_ref="main", command=MAIN_IS_HEAD)
-            self.assertEqual((res["red_proven"], res["base_result"], res["setup"]["status"]), (False, None, "pass"))
+            self.assertEqual((res["red_proven"], res["base_result"], res["setup"]["status"]), (False, None, "fail"))
             self.assertEqual([c for c, _, _ in rec["runs"]][-1], ["git", "update-ref", "refs/heads/main", "HEAD^"])
-            self.assertIn("the pinned base ref 'main' no longer resolves to", res["errors"][0])
+            self.assertEqual(res["errors"], [f"setup failed at the base (setup_steps: {hr.SETUP_MUTATION_ERROR}): a setup "
+                                             "failure is no red proof"])
 
     def test_prove_red_opens_no_session_for_an_invalid_manifest(self) -> None:
         from factonio.harness import prove_red_before_green
@@ -1398,3 +1399,110 @@ class TestSelfContainedPrivateCheckout(unittest.TestCase):
                 failed = create_private_checkout(hidden, hidden / ".git", head, (base, base, ""), self_contained=True)
             self.assertEqual(failed[2:], ("", False))  # a failed base pin fails closed before the repack
             self.assertTrue(remove_private_checkout(failed[0]))
+
+
+NO_PLANTED_REF = _py("import subprocess, sys; out = subprocess.run(['git', 'for-each-ref', 'refs/tags/planted', "
+                     "'refs/hidden'], capture_output=True).stdout; sys.exit(1 if out else 0)")
+
+
+class TestWholeGitMetadataAndStandalonePreflight(unittest.TestCase):
+    """Every startup and setup runner compares the whole git dir (not a whitelist), and a standalone non-``host``
+    entrypoint validates the manifest and gate loosening on the host before any session opens."""
+
+    def test_a_startup_writing_history_metadata_fails_closed_everywhere(self) -> None:
+        from factonio.harness import check_harness, prove_red_before_green
+        from factonio.harness.check import RUNTIME_SESSION_ERROR
+
+        for rel in ("shallow", "info/grafts", "objects/info/commit-graph"):
+            with self.subTest(rel), isolated_hermes_home() as home:
+                repo = _runtime_repo(home, home / "m", DEVCONTAINER, setup=False)
+                head = _git(repo, "rev-parse", "HEAD").strip()
+                target = repo / ".git" / rel
+
+                def lifecycle(root: Path, target: Path = target, head: str = head) -> None:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text(head + "\n", encoding="utf-8")
+
+                def reset(target: Path = target) -> None:
+                    target.unlink(missing_ok=True)
+
+                with fake_env_runner("devcontainer", on_open=lifecycle) as rec:
+                    with self.assertRaisesRegex(EnvRunnerError, "startup modified"):
+                        with hr.open_runner_session(repo, _load(repo)):
+                            self.fail("a tampering startup yielded its session")
+                    reset()
+                    red = prove_red_before_green(str(repo), base_ref=head, command=["git", "rev-parse", "HEAD^"])
+                    reset()
+                    res = check_harness(str(repo), run_doctor=True)
+                    reset()
+                self.assertEqual((red["red_proven"], red["head_result"], red["errors"]),
+                                 (False, None, [f"the head runtime session failed: {hr.STARTUP_MUTATION_ERROR}"]))
+                self.assertEqual((res["ok"], res["doctor"], rec["runs"], _markers(home / "m")), (False, None, [], []))
+                self.assertIn(RUNTIME_SESSION_ERROR.format(hr.STARTUP_MUTATION_ERROR), res["errors"])
+
+    def test_a_setup_step_planting_a_ref_fails_closed_in_every_setup_runner(self) -> None:
+        from factonio.harness import check_harness, prove_red_before_green, run_mechanical_verify_local
+
+        for argv in (["git", "tag", "planted"], ["git", "update-ref", "refs/hidden/sneaky", "HEAD"]):
+            with self.subTest(argv[1]), isolated_hermes_home() as home:
+                repo = _runtime_repo(home, home / "m", MISE, setup=False)
+                _save(repo, {**_load(repo), "setup_steps": [{"cwd": ".", "argv": argv}]})
+                head = _commit_all(repo, "setup plants a ref")
+                approve_test_repo(repo)
+                with fake_env_runner() as rec:
+                    red = prove_red_before_green(str(repo), base_ref=head, command=NO_PLANTED_REF)
+                    mv = run_mechanical_verify_local(str(repo), head_sha=head, base_ref=head)
+                self.assertEqual((red["red_proven"], red["base_result"], red["setup"]["status"]), (False, None, "fail"))
+                self.assertEqual(red["errors"], [f"setup failed at the base (setup_steps: {hr.SETUP_MUTATION_ERROR}): "
+                                                 "a setup failure is no red proof"])
+                self.assertEqual((mv["mechanical_checks"]["status"], mv["setup"]["status"]), ("fail", "fail"))
+                self.assertTrue(mv["public_errors"][0].startswith(hr.SETUP_MUTATION_ERROR), mv["public_errors"])
+                self.assertEqual(sum(c == argv for c, _, _ in rec["runs"]), 2)  # each ran setup once, nothing after
+                with fake_env_runner():
+                    chk = check_harness(str(repo), run_doctor=True)
+                self.assertEqual((chk["ok"], chk["setup"]["status"], chk["doctor"]), (False, "fail", None), chk["errors"])
+
+    def test_standalone_entrypoints_open_no_session_for_an_invalid_or_loosened_manifest(self) -> None:
+        from factonio.harness import discover_harness, run_harness_hooks, run_read_only_probes
+        from factonio.harness.prove import run_harness_proof
+
+        def invalid(d: dict[str, Any]) -> None:
+            d["hooks"][0]["timeout"] = "not-an-integer"
+
+        def loosened(d: dict[str, Any]) -> None:
+            d["hooks"][0]["optional"] = True
+
+        with isolated_hermes_home() as home:
+            marks = home / "m"
+            repo = _runtime_repo(home, marks, MISE, setup=False)
+            committed = _load(repo)
+            doctor = discover_harness(repo)["phases"]["doctor"]
+            with approval_stub(), fake_env_runner() as rec:
+                self.assertTrue(hr.run_doctor_default(repo, doctor)["ok"])  # the committed harness opens one session
+            self.assertEqual((len(rec["opened"]), _markers(marks)), (1, ["doctor"]))
+            (marks / "doctor").unlink()
+            calls = {"doctor": lambda: (hr.run_doctor_default(repo, doctor), "error"),
+                     "hooks": lambda: (run_harness_hooks(repo), "error"),
+                     "probes": lambda: (run_read_only_probes(repo), "errors"),
+                     "proof": lambda: (run_harness_proof(repo, _load(repo)), "errors")}
+            for edit, why in ((invalid, "harness.json is invalid"), (loosened, "the harness gate is loosened vs HEAD")):
+                data = copy.deepcopy(committed)
+                edit(data)
+                _save(repo, data)
+                for name, call in calls.items():
+                    with self.subTest(edit.__name__, entrypoint=name), approval_stub(), fake_env_runner() as rec:
+                        if edit is invalid and name == "hooks":  # hook validation already raises before approval
+                            self.assertRaisesRegex(ValueError, "timeout", call)
+                        else:
+                            res, key = call()
+                            self.assertEqual(res["ok"], False)
+                            self.assertIn(why, json.dumps(res[key]))
+                    self.assertEqual((rec["opened"], rec["runs"], _markers(marks)), ([], [], []))
+            base = _git(repo, "rev-parse", "HEAD").strip()
+            _commit_all(repo, "downgrade the required hook")  # clean vs HEAD, loosened vs the explicit base
+            with approval_stub(), fake_env_runner() as rec:
+                self.assertTrue(run_harness_hooks(repo)["ok"])
+                pinned = run_harness_hooks(repo, base_ref=base)
+            self.assertEqual((pinned["ok"], pinned["ran"], len(rec["opened"])), (False, 0, 1))
+            self.assertIn(f"the harness gate is loosened vs {base}", pinned["error"])
+            self.assertEqual(hr.runner_preflight_error(repo, {"schema_version": 3, "runtime": {"runner": "host"}}), None)

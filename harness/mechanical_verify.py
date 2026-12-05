@@ -41,6 +41,8 @@ from .runtime import (
     resolve_commit,
     resolve_repo,
     run_setup_steps,
+    private_clone_setup_error,
+    private_clone_snapshot,
     runtime_runner,
     strict_git_probe,
 )
@@ -602,9 +604,12 @@ def _approval_failure(work: Path, info: dict[str, Any], plan: Optional[dict[str,
 
 def _run_setup(work: Path, sha: str, plan: dict[str, Any], public: tuple[PathSpellings, PathSpellings],
                runner_session: Optional[EnvSession] = None) -> tuple[dict[str, Any], Optional[str]]:
-    """``(setup receipt, public error or None)``: runs the setup steps once in ``work`` (in ``runner_session``) with ``shell=False`` (their
-    writes to the clone's private git state vanish with the clone), then fails closed unless the checked-out commit
-    (tracked files, index, ``HEAD``, ``.factonio/``) is untouched. ``public`` is ``(worktree_paths, hidden)``."""
+    """``(setup receipt, public error or None)``: runs the setup steps once in ``work`` (in ``runner_session``) with
+    ``shell=False``, then fails closed unless the checked-out commit (tracked files, index, ``HEAD``, ``.factonio/``)
+    and the clone's whole `private_clone_snapshot` (every ref, ``shallow``, ``info/grafts``, ``objects/info/``, ...;
+    only its private config / hooks / ``info/exclude`` may change) are untouched. ``public`` is
+    ``(worktree_paths, hidden)``."""
+    before = private_clone_snapshot(work)
     index_before = setup_index_listing(work)
     res = run_setup_steps(work, plan["steps"], plan["timeout"], cache_env=plan["cache_env"], legacy=plan["legacy"],
                           runner_session=runner_session)
@@ -616,7 +621,7 @@ def _run_setup(work: Path, sha: str, plan: dict[str, Any], public: tuple[PathSpe
             exit_code=setup["exit_code"], timed_out=setup["timed_out"], timeout=plan["timeout"],
             first_output_line=_first_output_line(res), worktree_paths=public[0], hidden=public[1],
             label=res["label"])
-    mutation = setup_mutation_error(work, sha, index_before, public)
+    mutation = setup_mutation_error(work, sha, index_before, public) or private_clone_setup_error(work, before)
     if mutation is None:
         return setup, None
     return normalize_setup_receipt({**setup, "status": "fail"}), f"{mutation}; {_FAILED_CLOSED}"
@@ -715,7 +720,7 @@ def _checks_in_session(work: Path, sha: str, refs: tuple[str, str, str], plan: O
             result["setup"] = normalize_setup_receipt({**result["setup"], "status": "fail"})
     if why is not None or moved is not None:
         gate = _tamper_gate(work, (base_sha if moved else base_ref, sha), hidden)
-        _setup_failed(result, why or f"{moved}; {_FAILED_CLOSED}", hidden, gate)
+        _setup_failed(result, f"{moved}; {_FAILED_CLOSED}" if moved else str(why), hidden, gate)
         return None
     return _harness_flags(work, base_ref, result, hidden, progress, session)
 

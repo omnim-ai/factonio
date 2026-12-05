@@ -69,6 +69,7 @@ from .schema import (
     validate_hooks,
     resolve_container_cache_env as resolve_container_cache_env,
     resolve_dead_globs,
+    validate_manifest,
     validate_ref,
     validate_sensitivity_probes,
     setup_command_errors,
@@ -376,34 +377,87 @@ def _hashed_entry(path: Path) -> tuple[Any, ...]:
     return (entry[0], hashlib.sha256(entry[1]).hexdigest(), *entry[2:]) if entry[0] == "file" else entry
 
 
-def setup_state_snapshot(root: Path, is_git: bool) -> Optional[tuple[Any, ...]]:
-    """What setup must leave untouched in a live checkout that may already carry the developer's own edits: the exact
-    ``.factonio/`` tree (untracked files included) and, in a git repository, ``HEAD`` and the ref it is attached to,
-    every ref (`git for-each-ref`: loose and packed branches, tags, remotes, symbolic refs), the strict index listing
-    (blob ids, modes and flags), the hashed bytes and mode of every tracked file (`git ls-files`, so an ``assume-unchanged``
-    or ``skip-worktree`` file is covered too) and the git ``config`` and ``hooks/`` of the common git dir. Compared
-    before vs after setup, so a pre-existing edit setup left alone passes; ``None`` (fail closed) when git or the
-    filesystem cannot be read."""
+def _git_meta_entry(path: Path) -> tuple[Any, ...]:
+    """`_hashed_entry` of a git-dir entry, except a socket or FIFO (e.g. an fsmonitor IPC socket) is its type only."""
+    mode = os.lstat(path).st_mode
+    if stat.S_ISREG(mode) or stat.S_ISDIR(mode) or stat.S_ISLNK(mode):
+        return _hashed_entry(path)
+    return ("other", stat.S_IFMT(mode))
+
+
+# Content-addressed object stores (new objects there change no history) and, at the top of the common dir, the
+# private state of the OTHER linked worktrees (this checkout's own git dir is walked on its own).
+_UNHASHED_GIT_DIRS = re.compile(r"(?:.+/)?objects/(?:[0-9a-f]{2}|pack)|worktrees")
+_UNHASHED_GIT_FILES = frozenset({"index"})
+# The private throwaway clone's own git state setup may write (Husky's core.hooksPath, `hooks/`, `info/exclude`):
+# it vanishes with the clone and moves no ref, history or tracked content.
+PRIVATE_CLONE_GIT_STATE = re.compile(r"config|hooks(?:/.*)?|info|info/exclude")
+
+
+def git_meta_snapshot(git_dirs: Sequence[Path]) -> dict[str, tuple[Any, ...]]:
+    """Every file, symlink and directory under each of ``git_dirs`` (`_git_meta_entry`: hashed bytes + mode, never
+    following a symlink) except `_UNHASHED_GIT_DIRS`: ``HEAD``, ``index``, ``config``, ``packed-refs``, ``shallow``,
+    ``refs/``, ``logs/``, ``hooks/``, ``info/`` (``grafts``, ``exclude``, ``attributes``), ``objects/info/``
+    (``commit-graph``, ``alternates``) and anything else git may consult. `OSError` on any unreadable entry."""
+    snap: dict[str, tuple[Any, ...]] = {}
+    for idx, top in enumerate(dict.fromkeys(git_dirs)):
+        for dirpath, dirnames, filenames in os.walk(top, onerror=raise_walk_error, followlinks=False):
+            rel = Path(dirpath).relative_to(top)
+            dirnames[:] = [d for d in dirnames if not _UNHASHED_GIT_DIRS.fullmatch((rel / d).as_posix())]
+            for name in [*dirnames, *filenames]:
+                key = (rel / name).as_posix()
+                if key not in _UNHASHED_GIT_FILES:
+                    snap[f"{idx}:{key}"] = _git_meta_entry(Path(dirpath) / name)
+    return snap
+
+
+def setup_state_snapshot(root: Path, is_git: bool, *, private_clone: bool = False) -> Optional[tuple[Any, ...]]:
+    """What setup (and a runtime session's startup) must leave untouched in a live checkout that may already carry
+    the developer's own edits: the exact ``.factonio/`` tree (untracked files included) and, in a git repository,
+    ``HEAD`` and the ref it is attached to, every ref (`git for-each-ref`), the strict index listing (blob ids, modes
+    and flags), the hashed bytes and mode of every tracked file (`git ls-files`, so an ``assume-unchanged`` or
+    ``skip-worktree`` file is covered too) and the whole git dir and common git dir (`git_meta_snapshot`: shallow,
+    grafts, commit-graph, config, hooks, ...; a ``private_clone`` minus `PRIVATE_CLONE_GIT_STATE`). Compared before
+    vs after setup, so a pre-existing edit setup left alone passes; ``None`` (fail closed) when git or the
+    filesystem cannot be read. The raw ``index`` file is left to the strict index listing: a read-only `git status`
+    rewrites its stat cache without changing any entry."""
     try:
         harness = snapshot_tree(root / HARNESS_DIR_NAME)
         if not is_git:
             return (harness,)
         probes = [strict_git_probe(root, list(args)) for args in _LIVE_STATE_PROBES]
-        common = git_common_dir(root)
-        if None in probes or common is None:
+        own, common = git_dir(root), git_common_dir(root)
+        if None in probes or own is None or common is None:
             return None
         head, index, tracked, refs, head_ref = probes
         files = {rel: _hashed_entry(root / rel) for rel in (tracked or "").split("\0") if rel}
-        git_meta = (_hashed_entry(common / "config"), snapshot_tree(common / "hooks", strict=False))
+        git_meta = {key: entry for key, entry in git_meta_snapshot((own, common)).items()
+                    if not (private_clone and PRIVATE_CLONE_GIT_STATE.fullmatch(key.split(":", 1)[1]))}
     except OSError:
         return None
     return harness, head, index, files, git_meta, refs, head_ref
 
 
-def session_startup_tampered(root: Path, is_git: bool, before: Optional[tuple[Any, ...]]) -> bool:
-    """Whether opening a runtime session (e.g. devcontainer lifecycle commands on the bind-mounted checkout) changed
-    the `setup_state_snapshot` ``before`` taken just before it opened; an unreadable snapshot fails closed."""
+def setup_state_changed(root: Path, is_git: bool, before: Optional[tuple[Any, ...]]) -> bool:
+    """Whether setup or a runtime session's startup (e.g. devcontainer lifecycle commands on the bind-mounted
+    checkout) changed the `setup_state_snapshot` ``before`` taken just before it; an unreadable snapshot fails
+    closed."""
     return before is None or setup_state_snapshot(root, is_git) != before
+
+
+SETUP_MUTATION_ERROR = (f"setup modified tracked files, the git index, HEAD, a git ref or other git metadata, or "
+                        f"{HARNESS_DIR_NAME}/ (setup must only add untracked or ignored files such as dependencies)")
+
+
+def private_clone_snapshot(root: Path) -> Optional[tuple[Any, ...]]:
+    """`setup_state_snapshot` of the private throwaway git clone ``root``, taken before its setup runs."""
+    return setup_state_snapshot(root, True, private_clone=True)
+
+
+def private_clone_setup_error(root: Path, before: Optional[tuple[Any, ...]]) -> Optional[str]:
+    """`SETUP_MUTATION_ERROR` when setup changed (or left unreadable) the private clone's `private_clone_snapshot`
+    ``before`` (e.g. planted a ref or wrote ``shallow`` / ``info/grafts`` / ``objects/info/commit-graph``), else None."""
+    return SETUP_MUTATION_ERROR if before is None or private_clone_snapshot(root) != before else None
 
 
 def remove_path(path: Path) -> None:
@@ -543,10 +597,8 @@ def _restore_dir_modes(top: Path, snap: dict[str, tuple[Any, ...]]) -> None:
             fchmod_nofollow(top, rel, want[1], directory=True)
 
 
-def git_common_dir(root: Path) -> Optional[Path]:
-    """The registered checkout's shared git common dir (`git rev-parse --git-common-dir`), or None when git fails or
-    it is not a real directory."""
-    proc = facade()._git_ro(root, ["rev-parse", "--git-common-dir"])
+def _git_dir_probe(root: Path, flag: str) -> Optional[Path]:
+    proc = facade()._git_ro(root, ["rev-parse", flag])
     raw = proc.stdout.strip() if proc.returncode == 0 else ""
     if not raw:
         return None
@@ -555,6 +607,18 @@ def git_common_dir(root: Path) -> Optional[Path]:
         return path if stat.S_ISDIR(os.stat(path).st_mode) else None
     except (OSError, RuntimeError):
         return None
+
+
+def git_common_dir(root: Path) -> Optional[Path]:
+    """The registered checkout's shared git common dir (`git rev-parse --git-common-dir`), or None when git fails or
+    it is not a real directory."""
+    return _git_dir_probe(root, "--git-common-dir")
+
+
+def git_dir(root: Path) -> Optional[Path]:
+    """The checkout's own git dir (`git rev-parse --git-dir`; a linked worktree's lives below the common dir), or
+    None when git fails or it is not a real directory."""
+    return _git_dir_probe(root, "--git-dir")
 
 
 def path_exists(path: Path) -> bool:
@@ -807,8 +871,8 @@ def runtime_runner(manifest: Any) -> Optional[str]:
         return None
 
 
-STARTUP_MUTATION_ERROR = (f"the runtime session startup modified tracked files, the git index, HEAD, a git ref, the git "
-                          f"config or hooks, or {HARNESS_DIR_NAME}/ (e.g. a devcontainer lifecycle command), or the checkout "
+STARTUP_MUTATION_ERROR = (f"the runtime session startup modified tracked files, the git index, HEAD, a git ref or other "
+                          f"git metadata, or {HARNESS_DIR_NAME}/ (e.g. a devcontainer lifecycle command), or the checkout "
                           "could not be snapshotted around it")
 
 
@@ -827,7 +891,7 @@ def open_runner_session(repo_root: Path, manifest: Any = None, *,
     is_git = guarded and is_git_repo_path(repo_root)
     before = setup_state_snapshot(repo_root, is_git) if guarded else None
     with ENV_RUNNER_REGISTRY.get(config.runner).open_session(repo_root, config) as session:
-        if guarded and session_startup_tampered(repo_root, is_git, before):
+        if guarded and setup_state_changed(repo_root, is_git, before):
             raise EnvRunnerError(STARTUP_MUTATION_ERROR)
         yield session
 
@@ -843,12 +907,42 @@ def owned_session_failure(exc: EnvRunnerError, runner_session: Optional[EnvSessi
     return SESSION_FAILED_ERROR.format(exc)
 
 
+def runner_preflight_error(repo_root: Path, manifest: Any, base_ref: Optional[str] = None) -> Optional[str]:
+    """Why a non-``host`` session of ``manifest`` must not open in ``repo_root`` (host-side, before any runner
+    starts), else None: a corrupt, unreadable or schema-invalid harness (`discover_harness`, `validate_manifest`), or
+    a harness gate loosened vs ``base_ref`` (default ``HEAD``: uncommitted edits such as ``optional: true``) or not
+    comparable against it. A ``host`` runtime needs no preflight."""
+    if runtime_runner(manifest) == "host":
+        return None
+    info = discover_harness(repo_root)
+    problems = [str(e) for e in (info["manifest_error"], info["schema_error"]) if e]
+    problems += validate_manifest(manifest) if isinstance(manifest, dict) else ["harness.json is not a JSON object"]
+    if problems:
+        return f"harness.json is invalid ({'; '.join(problems)})"
+    try:
+        gate = facade().detect_harness_gate_loosening(repo_root, base_ref)
+    except (ValueError, OSError) as exc:
+        return f"could not compare the harness gate against {base_ref or 'HEAD'} ({exc})"
+    if gate["loosened"]:
+        return f"the harness gate is loosened vs {base_ref or 'HEAD'} ({'; '.join(map(str, gate['findings']))})"
+    return None
+
+
+PREFLIGHT_ERROR = "the host-side preflight refused to open it: {}"
+
+
 @contextlib.contextmanager
-def runner_session_scope(repo_root: Path, manifest: Any, session: Optional[EnvSession]) -> Iterator[EnvSession]:
-    """``session`` as is (its opener closes it), else ONE new `open_runner_session` closed on exit."""
+def runner_session_scope(repo_root: Path, manifest: Any, session: Optional[EnvSession], *,
+                         base_ref: Optional[str] = None, preflighted: bool = False) -> Iterator[EnvSession]:
+    """``session`` as is (its opener closes it), else ONE new `open_runner_session` closed on exit, opened only once
+    `runner_preflight_error` passed against ``base_ref`` (`EnvRunnerError` `PREFLIGHT_ERROR` before anything opens)
+    unless the caller already ran that validation and gate check (``preflighted``)."""
     if session is not None:
         yield session
         return
+    why = None if preflighted else runner_preflight_error(repo_root, manifest, base_ref)
+    if why is not None:
+        raise EnvRunnerError(PREFLIGHT_ERROR.format(why))
     with open_runner_session(repo_root, manifest) as opened:
         yield opened
 
@@ -1155,7 +1249,7 @@ def run_harness_hooks(
         progress_cb = serialized_progress(progress_cb)
     try:
         with tempfile.TemporaryDirectory(prefix="factonio-hook-caches-", ignore_cleanup_errors=True) as caches, \
-                runner_session_scope(root, manifest, runner_session) as session:
+                runner_session_scope(root, manifest, runner_session, base_ref=base_ref) as session:
 
             def run(indexed: tuple[int, tuple[dict[str, Any], int]]) -> dict[str, Any]:
                 index, (hook, hook_timeout) = indexed

@@ -31,6 +31,7 @@ from .runtime import (
     run_harness_hooks,
     run_setup_steps,
     runner_session_scope,
+    SETUP_MUTATION_ERROR,
     setup_state_snapshot,
     verify_md_hook_errors,
 )
@@ -152,8 +153,6 @@ def check_setup_plan(info: dict[str, Any], run_setup: bool) -> list[dict[str, An
 
 SETUP_SNAPSHOT_ERROR = (f"could not snapshot the checkout (git metadata, tracked files or {HARNESS_DIR_NAME}/) "
                         "before setup, so setup did not run")
-SETUP_MUTATION_ERROR = (f"setup modified tracked files, the git index, HEAD or {HARNESS_DIR_NAME}/ (setup must only "
-                        "add untracked or ignored files such as dependencies)")
 # (is_git, the pre-session `setup_state_snapshot` or None when unreadable)
 SessionBaseline = tuple[bool, Optional[tuple[Any, ...]]]
 
@@ -207,7 +206,7 @@ def check_execute(root: Path, info: dict[str, Any], runs: tuple[bool, bool, bool
     run_doctor, run_hooks, run_probes = runs
     baseline = session_baseline(root, steps)
     try:  # a non-host startup that tampered with the checkout raises before anything runs (`open_runner_session`)
-        with runner_session_scope(root, info["manifest"], runner_session) as session:
+        with runner_session_scope(root, info["manifest"], runner_session, preflighted=True) as session:
             out["setup"] = check_run_setup(root, info, steps, errors, session, baseline)
             if out["setup"] is not None and not out["setup"]["ok"]:
                 return out

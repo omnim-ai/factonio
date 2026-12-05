@@ -61,6 +61,9 @@ from .runtime import (
     restore_tree,
     run_harness_hooks,
     run_setup_steps,
+    runner_session_scope,
+    private_clone_setup_error,
+    private_clone_snapshot,
     runtime_runner,
     session_command,
     summarize_hook_results,
@@ -152,7 +155,7 @@ def run_harness_proof(repo_path: Path, manifest: dict[str, Any], *, approval_key
                                         extra_commands=proof_extra_commands(manifest),
                                         **execution_approval_kwargs(manifest, []))
     try:  # ONE session of ``manifest``'s runtime; a failed (e.g. tampering) startup runs nothing and proves nothing
-        with open_runner_session(repo_path, manifest) as session:
+        with runner_session_scope(repo_path, manifest, None) as session:
             doctor = facade()._run_doctor(repo_path, doctor_cmds, approval=approval, runner_session=session)
             hooks = run_harness_hooks(repo_path, hooks=required, approval=approval,
                                       cache_env=effective_stack_metadata(manifest)["cache_env"], runner_session=session)
@@ -732,15 +735,17 @@ def red_head_unapproved(repo_spec: str, root: Path, manifest: Any) -> Optional[s
 def run_red_setup(wt: Path, base_sha: str, plan: Optional[dict[str, Any]], result: dict[str, Any],
                   session: Optional[EnvSession] = None) -> bool:
     """Run the approved base setup ``plan`` in the pristine base worktree ``wt`` (before the test files are
-    overlaid, in ``session``); a setup failure, or a setup that changed a tracked file, the index, ``HEAD`` or the
-    harness, is recorded as an error (never as a red proof) and returns False so the command is not run at the base."""
+    overlaid, in ``session``); a setup failure, or a setup that changed a tracked file, the index, ``HEAD``, the
+    harness or the clone's `private_clone_snapshot` (e.g. planted a ref), is recorded as an error (never as a red proof) and returns False so the command is not run at the base."""
     if plan is None or not plan["steps"]:
         return True
+    before = private_clone_snapshot(wt)
     index_before = setup_index_listing(wt)
     res = run_setup_steps(wt, plan["steps"], plan["timeout"], cache_env=plan["cache_env"], legacy=plan["legacy"],
                           runner_session=session)
     if res["ok"]:
-        why = setup_mutation_error(wt, base_sha, index_before, ((str(wt), os.path.realpath(wt)), ()))
+        why = (setup_mutation_error(wt, base_sha, index_before, ((str(wt), os.path.realpath(wt)), ()))
+               or private_clone_setup_error(wt, before))
         res = {**res, "status": "fail", "ok": False} if why else res
     else:
         why = res["error"] or ("timed out" if res["timed_out"] else f"exited with code {res['exit_code']}")
