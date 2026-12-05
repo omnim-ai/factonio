@@ -69,6 +69,8 @@ runner_common = _load("adapters.runners.common")
 _runners = _load("adapters.runners")
 for _runner in (_runners.HostEnvRunner(), _runners.MiseEnvRunner(), _runners.DevcontainerEnvRunner()):
     registries.ENV_RUNNER_REGISTRY.register_once(_runner.id, _runner)
+_load("adapters.reports").register_builtin_report_parsers()
+ports = _load("ports")
 template = _load_template()
 
 BOUNDED = settings(max_examples=60, deadline=None, derandomize=True, database=None)
@@ -1795,6 +1797,82 @@ class TestEnvRunnerProperties(unittest.TestCase):
         self.assertEqual(live == runtime, junk == runtime)
         if not isinstance(live, dict):
             self.assertEqual(live, ("invalid", json.dumps(junk, sort_keys=True, default=repr)))
+
+
+SARIF_RESULT = st.fixed_dictionaries({}, optional={
+    "level": st.sampled_from(["error", "warning", "note", "none"]),
+    "kind": st.sampled_from(["fail", "pass", "review", "open"]),
+    "suppressions": st.lists(st.fixed_dictionaries({}, optional={
+        "status": st.sampled_from(["accepted", "underReview", "rejected"])}), max_size=2),
+    "ruleIndex": st.sampled_from([-1, 0, 1]),
+    "message": st.fixed_dictionaries({"text": ANY_TEXT}),
+})
+SARIF_RULES = [{"id": "A", "defaultConfiguration": {"level": "error"}}, {"id": "B"}]
+MUTANT_STATUS = st.sampled_from(["Killed", "Survived", "Timeout", "NoCoverage", "CompileError", "RuntimeError",
+                                 "Ignored", "Pending"])
+CRAP = st.floats(min_value=0, max_value=1e6, allow_nan=False, allow_infinity=False)
+
+
+def _report_parser(parser_id: str) -> Any:
+    return registries.REPORT_PARSER_REGISTRY.get(parser_id)
+
+
+class TestReportParserProperties(unittest.TestCase):
+    @BOUNDED
+    @given(runs=st.lists(st.lists(SARIF_RESULT, max_size=30), max_size=3))
+    def test_sarif_buckets_partition_every_result(self, runs: list[list[dict[str, Any]]]) -> None:
+        doc = {"version": "2.1.0", "runs": [{"tool": {"driver": {"rules": SARIF_RULES}}, "results": r} for r in runs]}
+        summary = _report_parser("sarif").parse(json.dumps(doc).encode())
+        m = summary.metrics
+        buckets = ("error_count", "warning_count", "note_count", "none_count", "suppressed_count")
+        self.assertEqual(m["total_count"], sum(m[b] for b in buckets))
+        self.assertEqual(m["total_count"], sum(len(r) for r in runs))
+        self.assertEqual(summary.finding_count, m["error_count"] + m["warning_count"] + m["note_count"])
+        self.assertEqual(len(summary.findings), min(summary.finding_count, ports.MAX_REPORT_FINDINGS))
+        for finding in summary.findings:
+            self.assertNotIn("\n", finding.message)
+            self.assertFalse(vocabulary.contains_holdout_reference(finding.message))
+
+    @BOUNDED
+    @given(files=st.dictionaries(REL_PATH, st.lists(MUTANT_STATUS, max_size=30), max_size=3),
+           claimed=st.floats(allow_nan=False, allow_infinity=False))
+    def test_mutation_score_is_bounded_or_null_and_ignores_the_claimed_score(self, files: dict[str, list[str]],
+                                                                            claimed: float) -> None:
+        doc = {"schemaVersion": "2", "mutationScore": claimed,
+               "files": {p: {"mutants": [{"status": s} for s in statuses]} for p, statuses in files.items()}}
+        summary = _report_parser("mutation_v2").parse(json.dumps(doc).encode())
+        m, statuses = summary.metrics, [s for ss in files.values() for s in ss]
+        self.assertEqual(m["mutant_count"], len(statuses))
+        valid = sum(statuses.count(s) for s in ("Killed", "Timeout", "Survived", "NoCoverage"))
+        if valid == 0:
+            self.assertIsNone(m["mutation_score"])
+        else:
+            self.assertTrue(0.0 <= m["mutation_score"] <= 100.0)
+        self.assertEqual(summary.finding_count, statuses.count("Survived") + statuses.count("NoCoverage"))
+        self.assertLessEqual(len(summary.findings), ports.MAX_REPORT_FINDINGS)
+
+    @BOUNDED
+    @given(craps=st.lists(st.tuples(CRAP, st.booleans()), max_size=30))
+    def test_worst_crap_is_the_max_over_non_exempt_functions(self, craps: list[tuple[float, bool]]) -> None:
+        entries = [({"path": "a.py", "function": f"f{i}", "line": i + 1, "crap": c}, ex)
+                   for i, (c, ex) in enumerate(craps)]
+        doc = {"checked": [e for e, _ in entries], "violations": [], "exempt": [e for e, ex in entries if ex],
+               "errors": [], "dry": {"ran": False, "ok": True}, "ok": False}
+        summary = _report_parser("code_health").parse(json.dumps(doc).encode())
+        self.assertEqual(summary.metrics["worst_crap"], max((c for c, ex in craps if not ex), default=0.0))
+        self.assertEqual(summary.metrics["checked_count"], len(craps))
+
+    @BOUNDED
+    @given(data=st.one_of(st.binary(max_size=200), JSON_VALUES.map(lambda v: json.dumps(v).encode()),
+                          st.sampled_from([b'{"version": "2.1.0", "runs": [{"results": [{"level": NaN}]}]}',
+                                           b'{"schemaVersion": "2", "files": {}, "x": 1e999}'])))
+    def test_any_bytes_parse_or_raise_only_report_parse_error(self, data: bytes) -> None:
+        for parser_id in registries.REPORT_PARSER_REGISTRY.ids():
+            try:
+                summary = _report_parser(parser_id).parse(data)
+            except ports.ReportParseError:
+                continue
+            self.assertLessEqual(len(summary.findings), ports.MAX_REPORT_FINDINGS)
 
 
 if __name__ == "__main__":
