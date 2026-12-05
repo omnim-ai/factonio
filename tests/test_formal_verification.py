@@ -1485,5 +1485,140 @@ class TestFastPathManifestWiring(unittest.TestCase):
         self.assertEqual(diff.stdout.strip(), "")
 
 
+class TestFormalCoversCommittedRename(unittest.TestCase):
+    """A literal `covers` path renamed in a committed `git diff -M` is no dropped glob; every other shape is."""
+
+    def test_parse_committed_renames_is_fail_closed(self):
+        from factonio.harness.loosening import parse_committed_renames as parse
+
+        self.assertEqual(parse("R100\0a.py\0b.py\0R087\0c d\0e\nf\0"), {"a.py": "b.py", "c d": "e\nf"})
+        self.assertEqual(parse("M\0x\0C075\0e\0f\0A\0g\0D\0h\0R100\0a\0b\0T\0i\0"), {"a": "b"})
+        for bad in ("R100\0a\0b", "R100\0a\0", "R100\0a", "R100\0\0b\0", "R100\0a\0\0", "R\0a\0b\0",
+                    "R1000\0a\0b\0", "r100\0a\0b\0", "Z\0a\0", "\0", "M\0\0", "C075\0a\0", " R100\0a\0b\0",
+                    "R100\0a\0b\0R100\0a\0c\0", "R100\0a\0b\0M\0x"):
+            self.assertEqual(parse(bad), {}, repr(bad))
+        self.assertEqual(parse(""), {})
+
+    def test_formal_loosening_accepts_only_a_proven_literal_rename(self):
+        from factonio.harness.loosening import formal_loosening
+
+        base = {"kind": "formal_spec", "covers": [" api/server.py ", "svc/**"]}
+        live = {"kind": "formal_spec", "covers": ["pkg/**", "svc/**"]}
+        moved = {"api/server.py": "pkg/server.py"}
+        drops = ["drops covers glob(s) ` api/server.py `"]
+
+        def gone(_: str) -> bool:
+            return False
+
+        self.assertEqual(formal_loosening(base, live, renames=moved, old_present=gone), [])
+        self.assertEqual(formal_loosening(base, {**live, "covers": ["pkg/server.py", "svc/**"]}, renames=moved,
+                                          old_present=gone), [])
+        for kwargs in ({}, {"renames": moved}, {"old_present": gone},
+                       {"renames": moved, "old_present": lambda p: p == "api/server.py"},
+                       {"renames": {"api/server.py": "lib/server.py"}, "old_present": gone},
+                       {"renames": {"api/other.py": "pkg/server.py"}, "old_present": gone}):
+            self.assertEqual(formal_loosening(base, live, **kwargs), drops, kwargs)
+        for glob in ("api/*.py", "api/serve?.py", "api/[s]erver.py", "api/server.py]"):
+            self.assertEqual(formal_loosening({**base, "covers": [glob]}, live, renames={glob: "pkg/server.py"},
+                                              old_present=gone), [f"drops covers glob(s) `{glob}`"], glob)
+        self.assertEqual(formal_loosening(base, {"kind": "custom"}, renames=moved, old_present=gone),
+                         ["changes its kind from `formal_spec` to 'custom'"])
+
+    def _repo(self, home: Path, covers: list[str]) -> tuple[Path, str]:
+        from factonio.harness import bootstrap_verify_harness
+
+        repo = _make_repo(home)
+        bootstrap_verify_harness(str(repo), hooks=[_formal("m", covers, _git(repo, "rev-parse", "HEAD"))])
+        return repo, _commit_all(repo, "harness")
+
+    def _covers(self, repo: Path, covers: list[str]) -> None:
+        path = repo / ".factonio" / "harness.json"
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        manifest["hooks"] = [{**h, "covers": covers} if h["name"] == "m" else h for h in manifest["hooks"]]
+        path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    def _gate(self, repo: Path, base: str | None) -> dict[str, Any]:
+        from factonio.harness import detect_harness_gate_loosening
+
+        return detect_harness_gate_loosening(repo, base)
+
+    def _assert_drops(self, res: dict[str, Any], glob: str = "api/server.py") -> None:
+        self.assertEqual(res["loosened_formal_hooks"], ["m"], res["findings"])
+        self.assertIn(f"drops covers glob(s) `{glob}`", " ".join(res["findings"]))
+
+    def _rename(self, live_covers: list[str], *, commit: bool = True) -> tuple[Path, str]:
+        home = Path(self.enterContext(isolated_hermes_home()))
+        repo, base = self._repo(home, ["api/server.py"])
+        (repo / "pkg").mkdir()
+        _git(repo, "mv", "api/server.py", "pkg/server.py")
+        self._covers(repo, live_covers)
+        if commit:
+            _commit_all(repo, "move")
+        return repo, base
+
+    def test_committed_rename_with_live_covers_matching_new_is_not_loosening(self):
+        for covers in (["pkg/server.py"], ["pkg/**"]):
+            repo, base = self._rename(covers)
+            res = self._gate(repo, base)
+            self.assertEqual(res["loosened_formal_hooks"], [], res["findings"])
+            self.assertFalse(any("formal_spec" in f for f in res["findings"]), res["findings"])
+
+    def test_every_other_shape_still_drops_the_cover(self):
+        repo, base = self._rename(["svc/**"])
+        self._assert_drops(self._gate(repo, base))
+        repo, base = self._rename(["pkg/server.py"], commit=False)
+        self._assert_drops(self._gate(repo, base))
+        self._assert_drops(self._gate(repo, None))
+        for recreate in ("file", "symlink"):
+            repo, base = self._rename(["pkg/server.py"])
+            old = repo / "api" / "server.py"
+            if recreate == "file":
+                old.write_text("x = 1\n", encoding="utf-8")
+            else:
+                old.symlink_to("missing-target")
+            self._assert_drops(self._gate(repo, base))
+
+    def test_deleted_copied_and_glob_covers_fail_closed(self):
+        home = Path(self.enterContext(isolated_hermes_home()))
+        repo, base = self._repo(home / "deleted", ["api/server.py"])
+        _git(repo, "rm", "-q", "api/server.py")
+        _write(repo, "pkg/server.py", "UNRELATED = [1, 2, 3]\n" * 20)
+        self._covers(repo, ["pkg/server.py"])
+        _commit_all(repo, "delete")
+        self._assert_drops(self._gate(repo, base))
+        repo, base = self._repo(home / "copied", ["api/server.py"])
+        shutil.copy(repo / "api" / "server.py", repo / "pkg.py")
+        self._covers(repo, ["pkg.py"])
+        _commit_all(repo, "copy")
+        self._assert_drops(self._gate(repo, base))
+        repo, base = self._repo(home / "glob", ["api/**"])
+        _git(repo, "mv", "api", "pkg")
+        self._covers(repo, ["pkg/**"])
+        _commit_all(repo, "move")
+        self._assert_drops(self._gate(repo, base), "api/**")
+
+    def test_rename_probe_failure_and_default_head_fail_closed(self):
+        import factonio.harness as harness
+
+        repo, base = self._rename(["pkg/server.py"])
+        real = harness._git_ro
+        calls: list[list[str]] = []
+
+        def failing(root: Path, args: list[str], **kw: Any) -> Any:
+            calls.append(args)
+            if "--diff-filter=R" in args:
+                return subprocess.CompletedProcess(args, 128, stdout="R100\0api/server.py\0pkg/server.py\0")
+            return real(root, args, **kw)
+
+        with mock.patch.object(harness, "_git_ro", failing):
+            self._assert_drops(self._gate(repo, base))
+            self.assertIn(["diff", "-M", "--diff-filter=R", "--name-status", "-z", "--no-relative", base, "HEAD"],
+                          calls)
+            calls.clear()
+            res = self._gate(repo, None)
+        self.assertEqual(res["loosened_formal_hooks"], [], res["findings"])
+        self.assertFalse(any("--diff-filter=R" in c for c in calls), calls)
+
+
 if __name__ == "__main__":
     unittest.main()

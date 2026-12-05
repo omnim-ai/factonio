@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
+import itertools
 import json
 import os
+import re
 import stat
 from pathlib import Path
-from typing import Any, Callable, Iterable, Optional, TypeGuard
+from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, TypeGuard
 
 from ..git_cli import run_git_ro
 from ..vocabulary import DEPRECATED_HOOK_KINDS
@@ -638,13 +641,63 @@ def gate_visual_hook_findings(result: dict[str, Any], baseline_hooks: list[Any],
             )
 
 
-def formal_loosening(base_hook: dict[str, Any], live_hook: dict[str, Any]) -> list[str]:
+_DIFF_STATUS_RE = re.compile(r"[RC][0-9]{1,3}|[ADMTUXB]")
+
+
+def parse_committed_renames(stdout: str) -> dict[str, str]:
+    """old -> new for every `R<score>` record of a `git diff --name-status -z` stream; ``{}`` when the stream is
+    malformed or truncated (fail closed). Other records (one path, two for `C<score>`) are skipped."""
+    *tokens, tail = stdout.split("\0")
+    if tail:
+        return {}
+    renames: dict[str, str] = {}
+    records = iter(tokens)
+    for status in records:
+        paths = _diff_record_paths(status, records)
+        if paths is None or (status[0] == "R" and paths[0] in renames):
+            return {}
+        if status[0] == "R":
+            renames[paths[0]] = paths[1]
+    return renames
+
+
+def _diff_record_paths(status: str, records: Iterator[str]) -> Optional[list[str]]:
+    """The non-empty path(s) following a valid ``status`` token (consumed from ``records``), else None."""
+    if not _DIFF_STATUS_RE.fullmatch(status):
+        return None
+    width = 2 if status[0] in "RC" else 1
+    paths = list(itertools.islice(records, width))
+    return paths if len(paths) == width and all(paths) else None
+
+
+def committed_renames(root: Path, base_sha: str) -> dict[str, str]:
+    """old -> new for files renamed in commits ``base_sha..HEAD`` (read-only; ``{}`` when the diff fails)."""
+    proc = facade()._git_ro(root, ["diff", "-M", "--diff-filter=R", "--name-status", "-z", "--no-relative",
+                                   base_sha, "HEAD"], timeout=60)
+    return parse_committed_renames(proc.stdout) if proc.returncode == 0 else {}
+
+
+def _renamed_cover(glob: str, live_covers: set[str], renames: Optional[Mapping[str, str]],
+                   old_present: Optional[Callable[[str], bool]]) -> bool:
+    """Whether the literal `covers` path ``glob`` was renamed in a commit to a path the live covers match, and is
+    gone from the working tree. Glob patterns, missing rename data and a recreated old path never qualify."""
+    if renames is None or old_present is None or any(ch in glob for ch in "*?[]"):
+        return False
+    new = renames.get(glob)
+    return new is not None and not old_present(glob) and any_match(live_covers, new)
+
+
+def formal_loosening(base_hook: dict[str, Any], live_hook: dict[str, Any], *,
+                     renames: Optional[Mapping[str, str]] = None,
+                     old_present: Optional[Callable[[str], bool]] = None) -> list[str]:
     """Ways ``live_hook`` weakens the committed `formal_spec` ``base_hook``: a kind change, a dropped `covers`
-    glob, or a committed `trace_config` that is changed or removed."""
+    glob, or a committed `trace_config` that is changed or removed. A literal `covers` path counts as kept when
+    `_renamed_cover` proves a committed rename (``renames`` / ``old_present`` default to no renames)."""
     if live_hook.get("kind") != "formal_spec":
         return [f"changes its kind from `formal_spec` to {live_hook.get('kind')!r}"]
     live_covers = {c.strip() for c in str_list(live_hook.get("covers"))}
-    dropped = [g for g in str_list(base_hook.get("covers")) if g.strip() not in live_covers]
+    dropped = [g for g in str_list(base_hook.get("covers"))
+               if g.strip() not in live_covers and not _renamed_cover(g.strip(), live_covers, renames, old_present)]
     reasons = ["drops covers glob(s) " + ", ".join(f"`{g}`" for g in dropped)] if dropped else []
     for key in ("trace_config", "bounds"):
         if key in base_hook and live_hook.get(key) != base_hook[key]:
@@ -668,11 +721,14 @@ def mutation_proof_loosening(base: Any, live: Any) -> list[str]:
 
 
 def gate_formal_hook_findings(result: dict[str, Any], baseline_hooks: list[Any],
-                               live_by_name: dict[str, Any], short: str) -> None:
-    """A committed `formal_spec` hook may not change kind, drop a `covers` glob or change / remove its
-    `trace_config` (removal is a required-hook finding). Base hooks of other kinds, including v1 `invariant`
-    hooks migrating to v2, are not compared."""
-    gate_kind_hook_findings(result, baseline_hooks, live_by_name, short, "formal_spec", formal_loosening,
+                               live_by_name: dict[str, Any], short: str, *,
+                               renames: Optional[Mapping[str, str]] = None,
+                               old_present: Optional[Callable[[str], bool]] = None) -> None:
+    """A committed `formal_spec` hook may not change kind, drop a `covers` glob (a committed rename aside, see
+    `formal_loosening`) or change / remove its `trace_config` (removal is a required-hook finding). Base hooks of
+    other kinds, including v1 `invariant` hooks migrating to v2, are not compared."""
+    loosening = functools.partial(formal_loosening, renames=renames, old_present=old_present)
+    gate_kind_hook_findings(result, baseline_hooks, live_by_name, short, "formal_spec", loosening,
                              key="loosened_formal_hooks")
 
 
@@ -883,7 +939,8 @@ def detect_harness_gate_loosening(repo_path: str | Path, base_ref: Optional[str]
     kind changes or whose `max_crap` / `max_clone_percent` is raised or removed, committed `mutation` hooks whose
     kind, `manifest_path` or `changed_only: false` scope changes or whose `min_kill_rate` / `max_mutants` is lowered
     or removed, newly added `code_health` / `mutation` threshold overrides, committed `formal_spec` `bounds` /
-    `mutation_proof` edits, any edited committed hook command, a committed hook `report` removed, re-pointed or with a
+    `mutation_proof` edits (a literal `covers` path renamed in ``base_ref..HEAD`` is kept, only when ``base_ref``
+    is given), any edited committed hook command, a committed hook `report` removed, re-pointed or with a
     weakened effective threshold, an added / edited / removed `setup_command`, removed
     or edited committed `sensitivity_probes`, an unreadable or corrupt live harness, and frozen
     baseline files modified since ``base_ref`` (default ``HEAD``: working-tree edits only), comparing the live
@@ -922,7 +979,9 @@ def detect_harness_gate_loosening(repo_path: str | Path, base_ref: Optional[str]
     result["baseline_source"] = baseline["source"]
     if broken:
         result["findings"].append(f"Gate loosening: {live.get('manifest_error') or UNREADABLE_HARNESS_ERROR}")
-    committed_gate_findings(result, baseline, live, sha[:12])
+    committed_gate_findings(result, baseline, live, sha[:12],
+                            renames=committed_renames(root, sha) if ref is not None else None,
+                            old_present=lambda p: (root / p).exists() or (root / p).is_symlink())
     result["watched_file_changes"] = watched_file_changes(root, sha, baseline, live["manifest"])
     # A live hook may freeze more files than the committed one (or be new): its existing baselines count too.
     frozen = collect_frozen_globs(baseline["hooks"], live_hooks)
@@ -938,15 +997,17 @@ def detect_harness_gate_loosening(repo_path: str | Path, base_ref: Optional[str]
 
 
 def committed_gate_findings(result: dict[str, Any], baseline: dict[str, Any], live: dict[str, Any],
-                             short: str) -> None:
-    """Every way the live harness weakens the ``baseline`` gates committed at ``short`` (recorded in ``result``)."""
+                             short: str, *, renames: Optional[Mapping[str, str]] = None,
+                             old_present: Optional[Callable[[str], bool]] = None) -> None:
+    """Every way the live harness weakens the ``baseline`` gates committed at ``short`` (recorded in ``result``);
+    ``renames`` / ``old_present`` feed `formal_loosening`'s committed-rename rule."""
     live_by_name = {str(h.get("name") or "").strip(): h for h in live["hooks"]}
     hooks = baseline["hooks"]
     gate_required_hook_findings(result, hooks, live_by_name, short)
     gate_doctor_findings(result, baseline["doctor"], list(live["phases"].get("doctor") or []), short)
     gate_hook_command_findings(result, hooks, live_by_name, short)
     gate_visual_hook_findings(result, hooks, live_by_name, short)
-    gate_formal_hook_findings(result, hooks, live_by_name, short)
+    gate_formal_hook_findings(result, hooks, live_by_name, short, renames=renames, old_present=old_present)
     gate_code_health_hook_findings(result, hooks, live_by_name, short)
     gate_mutation_hook_findings(result, hooks, live_by_name, short)
     gate_report_hook_findings(result, hooks, live_by_name, short)
