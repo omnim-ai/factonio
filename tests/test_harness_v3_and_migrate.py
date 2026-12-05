@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import json
@@ -263,32 +264,36 @@ class TestRuntimeHelpers(unittest.TestCase):
                          {"setup_steps": None, "cache_env": None, "runtime": {"runner": "host"}})
 
     def test_run_setup_steps(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory() as tmp, hr.open_runner_session(Path(tmp)) as host:  # the in-session core
             root = Path(tmp)
             (root / "sub").mkdir()
             os.symlink(root / "sub", root / "link")
             write = "import os, pathlib; pathlib.Path('out.txt').write_text(os.environ['MY_CACHE'] + '|' + os.getcwd())"
             res = hr.run_setup_steps(root, [{"cwd": "sub", "argv": _py(write)}], 30,
-                                     cache_env={"MY_CACHE": "{cache_dir}/c"})
+                                     cache_env={"MY_CACHE": "{cache_dir}/c"}, runner_session=host)
             self.assertEqual((res["ok"], res["status"], res["exit_code"], res["label"]), (True, "pass", 0, None))
             cache, cwd = (root / "sub" / "out.txt").read_text().split("|")
             self.assertEqual(os.path.realpath(cwd), os.path.realpath(root / "sub"))
             self.assertTrue(cache.endswith(os.sep + "c") and not os.path.exists(cache), cache)
             fail = hr.run_setup_steps(root, [{"cwd": ".", "argv": _py("import sys; sys.exit(3)")},
-                                             {"cwd": ".", "argv": _py("open('never', 'w')")}], 30)
+                                             {"cwd": ".", "argv": _py("open('never', 'w')")}], 30,
+                                     runner_session=host)
             self.assertEqual((fail["ok"], fail["exit_code"], fail["label"], fail["error"]),
                              (False, 3, "setup_steps[0]", None))
             self.assertFalse((root / "never").exists())
-            legacy = hr.run_setup_steps(root, [{"cwd": ".", "argv": _py("import sys; sys.exit(2)")}], 30, legacy=True)
+            legacy = hr.run_setup_steps(root, [{"cwd": ".", "argv": _py("import sys; sys.exit(2)")}], 30, legacy=True,
+                                       runner_session=host)
             self.assertEqual(legacy["label"], "setup_command")
             for cwd in ("link", "missing"):
                 bad = hr.run_setup_steps(root, [{"cwd": ".", "argv": _py("pass")},
-                                                {"cwd": cwd, "argv": _py("open('ran', 'w')")}], 30)
+                                                {"cwd": cwd, "argv": _py("open('ran', 'w')")}], 30,
+                                         runner_session=host)
                 self.assertEqual((bad["ok"], bad["exit_code"], bad["label"]), (False, None, "setup_steps[1]"))
                 self.assertIn("setup_steps[1].cwd is not a real directory", bad["error"])
             self.assertFalse((root / "sub" / "ran").exists())
             spent = hr.run_setup_steps(root, [{"cwd": ".", "argv": _py("import time; time.sleep(0.3)")},
-                                              {"cwd": ".", "argv": _py("open('late', 'w')")}], 0.2)
+                                              {"cwd": ".", "argv": _py("open('late', 'w')")}], 0.2,
+                                      runner_session=host)
             self.assertEqual((spent["ok"], spent["timed_out"]), (False, True))
             self.assertFalse((root / "late").exists())
 
@@ -1615,3 +1620,75 @@ class TestRunnerBaselineAndSessionFailureReports(unittest.TestCase):
             vacuous = {**manifest, "sensitivity_probes": [{"name": "p", "command": positive, "negative_command": positive}]}
             with approval_stub(), fake_env_runner():
                 self.assertTrue(run_harness_proof(repo, vacuous)["sensitivity_proofs"][0]["vacuous"])
+
+
+class TestStandaloneSetupSteps(unittest.TestCase):
+    """Public standalone `run_setup_steps` runs only the approved manifest's own setup, in ONE session of the declared
+    runner (never on the host), and otherwise fails closed with zero sessions and zero commands."""
+
+    def _run(self, repo: Path, steps: list[dict[str, Any]], fail: str | None = None,
+             **kw: Any) -> tuple[dict[str, Any], dict[str, Any], int]:
+        from factonio.harness import run_setup_steps
+
+        with fake_env_runner(fail=fail) as rec, mock.patch("factonio.harness._run_command") as host_run:
+            res = run_setup_steps(repo, steps, 30, **kw)
+        return res, rec, host_run.call_count
+
+    def test_approved_setup_runs_in_one_declared_session_then_revocation_refuses_it(self) -> None:
+        with isolated_hermes_home() as home:
+            marks = home / "m"
+            repo = _runtime_repo(home, marks, MISE)
+            steps = _load(repo)["setup_steps"]
+            res, rec, host_runs = self._run(repo, steps)
+            self.assertEqual((res["ok"], res["status"], res["error"]), (True, "pass", None), res)
+            self.assertEqual((len(rec["opened"]), len(rec["closed"]), [c for c, _, _ in rec["runs"]], host_runs),
+                             (1, 1, [steps[0]["argv"]], 0))
+            self.assertEqual(_markers(marks), ["setup"])  # written by the runner session's command
+            (marks / "setup").unlink()
+            ha.approve_harness(str(repo), revoke=True)
+            res, rec, host_runs = self._run(repo, steps)
+            self.assertEqual((res["ok"], res["status"], hs.normalize_setup_receipt(res)["status"]), (False, "fail", "fail"))
+            self.assertTrue(res["error"].startswith(hr.STANDALONE_SETUP_ERROR.format("")), res["error"])
+            self.assertEqual((rec["opened"], rec["runs"], host_runs, _markers(marks)), ([], [], 0, []))
+
+    def test_unapproved_mismatched_invalid_loosened_or_mutating_setup_fails_closed(self) -> None:
+        def unapproved(d: dict[str, Any]) -> None:
+            d["phases"]["doctor"] = ["true"]
+
+        def invalid(d: dict[str, Any]) -> None:
+            d["hooks"][0]["timeout"] = "not-an-integer"
+
+        def loosened(d: dict[str, Any]) -> None:
+            d["hooks"][0]["optional"] = True
+
+        cases = [(unapproved, False, {}, "not approved"), (invalid, True, {}, "harness.json is invalid"),
+                 (loosened, True, {}, "the harness gate is loosened vs HEAD"),
+                 (None, True, {"steps": []}, "not the harness manifest's own"),
+                 (None, True, {"cache_env": {"X_DIR": "{cache_dir}"}}, "effective cache_env")]
+        for edit, stubbed, kw, why in cases:
+            with self.subTest(why), isolated_hermes_home() as home:
+                marks = home / "m"
+                repo = _runtime_repo(home, marks, MISE)
+                data = _load(repo)
+                if edit is not None:
+                    edit(data)
+                    _save(repo, data)
+                with approval_stub() if stubbed else contextlib.nullcontext():
+                    res, rec, host_runs = self._run(repo, kw.pop("steps", data["setup_steps"]), **kw)
+                self.assertEqual((res["ok"], res["status"]), (False, "fail"), res)
+                self.assertIn(why, res["error"])
+                self.assertEqual((rec["opened"], rec["runs"], host_runs, _markers(marks)), ([], [], 0, []))
+        with isolated_hermes_home() as home:
+            repo = _runtime_repo(home, home / "m", MISE, setup=False)
+            _save(repo, {**_load(repo), "setup_steps": [{"cwd": ".", "argv": ["git", "tag", "planted"]}]})
+            _commit_all(repo, "setup plants a ref")
+            approve_test_repo(repo)
+            res, rec, _ = self._run(repo, _load(repo)["setup_steps"])
+            self.assertEqual((res["ok"], res["error"], len(rec["closed"])),
+                             (False, hr.STANDALONE_SETUP_ERROR.format(hr.SETUP_MUTATION_ERROR), 1))
+            for fail, why in (("mise is gone", hr.SESSION_FAILED_ERROR.format("mise is gone")), (None, "snapshotted")):
+                snapshot = mock.patch.object(hr, "setup_state_snapshot", return_value=None) if fail is None else None
+                with self.subTest(why), snapshot or contextlib.nullcontext():
+                    res, rec, _ = self._run(repo, _load(repo)["setup_steps"], fail)
+                self.assertEqual((res["ok"], rec["opened"], rec["runs"]), (False, [], []))
+                self.assertIn(why, res["error"])

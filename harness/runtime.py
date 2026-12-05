@@ -44,7 +44,7 @@ from ..harness_profiles import detect_stack_profiles, merge_stack_pack_metadata
 from ..ports import EnvRunnerConfig, EnvRunnerError, EnvSession
 from ..registries import ENV_RUNNER_REGISTRY, validate_runtime_config
 from ..vocabulary import HOOK_KINDS
-from .approval import enforce_harness_approval
+from .approval import HarnessApprovalError, enforce_harness_approval
 from .markdown import effective_hooks_and_phases, split_sections
 from .schema import (
     DEFAULT_HOOK_TIMEOUT,
@@ -63,6 +63,7 @@ from .schema import (
     cache_env_subpaths,
     glob_matches,
     is_str_list,
+    normalize_setup_steps,
     pruned_path_filter,
     schema_deprecation_error,
     str_list,
@@ -1154,12 +1155,84 @@ def _setup_step(root: Path, idx: int, step: Mapping[str, Any], remaining: float,
 
 def run_setup_steps(root: Path, steps: Sequence[Mapping[str, Any]], timeout: int | float, *,
                     cache_env: Optional[Mapping[str, str]] = None, legacy: bool = False,
-                    runner_session: Optional[EnvSession] = None) -> dict[str, Any]:
+                    runner_session: Optional[EnvSession] = None, approval_key: Optional[str] = None,
+                    approval: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """Run validated ``steps`` once, in order, with ``shell=False`` under one ``timeout`` wall budget, stopping at the
-    first failure, in the caller's (approved) ``runner_session`` (``None``: on the host); ``cache_env`` resolves into
-    a throwaway directory removed afterwards (`session_cache_env`). ``label`` names the failed
-    step (``setup_command`` for a ``legacy`` v2 manifest), ``error`` a precondition failure (spent budget, a missing
-    or symlinked ``cwd``) where nothing ran, and ``stdout`` / ``stderr`` the failed step's output tails."""
+    first failure, in the caller's ``runner_session`` (whose opener already validated, gate-checked and approved
+    them). Standalone (no ``runner_session``) runs nothing (`STANDALONE_SETUP_ERROR`) unless ``steps`` and
+    ``cache_env`` are the discovered valid manifest's own and the owner approved them with its active ``runtime``
+    (``approval_key`` / ``approval`` as in `run_doctor_default`); they then run in ONE session of that runtime
+    (`runner_session_scope`) and fail closed when they changed the host-side `setup_state_snapshot`.
+    ``cache_env`` resolves into a throwaway directory removed afterwards (`session_cache_env`). ``label`` names the
+    failed step (``setup_command`` for a ``legacy`` v2 manifest), ``error`` a precondition failure (spent budget, a
+    missing or symlinked ``cwd``) where nothing ran, and ``stdout`` / ``stderr`` the failed step's output tails."""
+    if runner_session is None:
+        return _run_standalone_setup(Path(root), steps, timeout, (cache_env, legacy), (approval_key, approval))
+    return _run_setup_in_session(root, steps, timeout, cache_env, legacy, runner_session)
+
+
+STANDALONE_SETUP_ERROR = "setup did not run: {}"
+
+
+def standalone_setup_refusal(root: Path, manifest: Any, steps: Sequence[Mapping[str, Any]],
+                             cache_env: Optional[Mapping[str, str]], approval: tuple[Optional[str], Any]
+                             ) -> Optional[str]:
+    """Why standalone ``steps`` must not run in ``root`` (host-side, before any session opens), else None: no valid
+    manifest, ``steps`` / ``cache_env`` other than the manifest's own setup and effective ``cache_env``, or no owner
+    approval of them and the active ``runtime`` (``approval`` is ``(approval_key, verdict)``)."""
+    problems = validate_manifest(manifest) if isinstance(manifest, dict) else ["no valid harness.json was found"]
+    if problems:
+        return f"harness.json is invalid ({'; '.join(problems)})"
+    if [{"cwd": s.get("cwd"), "argv": list(s.get("argv") or [])} for s in steps] != normalize_setup_steps(manifest):
+        return "the setup steps are not the harness manifest's own"
+    if cache_env is not None and dict(cache_env) != effective_stack_metadata(manifest)["cache_env"]:
+        return "cache_env is not the harness manifest's effective cache_env"
+    try:
+        enforce_harness_approval(root, approval=approval[1], approval_key=approval[0],
+                                 **execution_approval_kwargs(manifest, steps))
+    except HarnessApprovalError as exc:
+        return str(exc)
+    return None
+
+
+def _run_standalone_setup(root: Path, steps: Sequence[Mapping[str, Any]], timeout: int | float,
+                          env: tuple[Optional[Mapping[str, str]], bool], approval: tuple[Optional[str], Any]
+                          ) -> dict[str, Any]:
+    started = time.monotonic()
+    cache_env, legacy = env
+    manifest = discover_harness(root)["manifest"]
+    why = standalone_setup_refusal(root, manifest, steps, cache_env, approval)
+    res = why if why is not None else _guarded_standalone_setup(root, manifest, steps, timeout, legacy)
+    if not isinstance(res, str):
+        return res
+    # ``ran: True`` so `normalize_setup_receipt` reads the refusal as a failure, never as a skipped setup
+    return {"ran": True, "ok": False, "status": "fail", "exit_code": None, "timed_out": False,
+            "label": "setup_command" if legacy else "setup_steps", "error": STANDALONE_SETUP_ERROR.format(res),
+            "stdout": "", "stderr": "", "duration_s": round(time.monotonic() - started, 3)}
+
+
+def _guarded_standalone_setup(root: Path, manifest: dict[str, Any], steps: Sequence[Mapping[str, Any]],
+                              timeout: int | float, legacy: bool) -> dict[str, Any] | str:
+    """The setup result of approved ``steps`` run in ONE `runner_session_scope` session, else why it failed closed:
+    an unreadable host-side `setup_state_snapshot`, a session failure, or a setup that changed that snapshot."""
+    is_git = is_git_repo_path(root)
+    before = setup_state_snapshot(root, is_git)
+    if before is None:
+        return f"the checkout (git metadata, tracked files or {HARNESS_DIR_NAME}/) could not be snapshotted"
+    try:
+        with runner_session_scope(root, manifest, None) as session:
+            res = _run_setup_in_session(root, steps, timeout, effective_stack_metadata(manifest)["cache_env"],
+                                        legacy, session)
+    except EnvRunnerError as exc:
+        return SESSION_FAILED_ERROR.format(exc)
+    if res["ok"] and setup_state_snapshot(root, is_git) != before:
+        return SETUP_MUTATION_ERROR
+    return res
+
+
+def _run_setup_in_session(root: Path, steps: Sequence[Mapping[str, Any]], timeout: int | float,
+                          cache_env: Optional[Mapping[str, str]], legacy: bool,
+                          runner_session: EnvSession) -> dict[str, Any]:
     started = time.monotonic()
     out: dict[str, Any] = {"ran": True, "ok": True, "status": "pass", "exit_code": 0, "timed_out": False,
                            "label": None, "error": None, "stdout": "", "stderr": ""}
