@@ -583,6 +583,11 @@ class TestTlcConfigAndGeneration(unittest.TestCase):
         for why, trace in _invalid_tlc_traces(init).items():
             with self.subTest(why=why), self.assertRaises(ValueError):
                 tlc.tlc_replay_files(trace, config)
+        unvalidated = {"unknown state": [{**init, "args": {}, "state": {"m": 1}}],
+                       "undeclared args": [{**init, "args": {}}, {"event": "Inc", "args": {"to": 1}, "state": {}}]}
+        for why, records in unvalidated.items():
+            with self.subTest(why=why), self.assertRaisesRegex(ValueError, "state_vars|declared"):
+                tlc.tla_replay_module("_ft_replay_1", "t", records, config)
 
     def test_resolve_jar(self) -> None:
         with tempfile.TemporaryDirectory(prefix="factonio-jar-") as tmp:
@@ -608,6 +613,7 @@ def _invalid_tlc_traces(init: Mapping[str, Any]) -> dict[str, str]:
         "empty": "", "not json": "{\n", "out of order": _jsonl({**init, "seq": 2}),
         "unknown event": _jsonl(init, step(event="Dec")), "unknown state": _jsonl(init, step(state={"m": 1})),
         "missing args": _jsonl(init, step(args={})), "no init": _jsonl({**step(), "seq": 1}),
+        "init twice": _jsonl(init, {**init, "seq": 2}),
         "float literal": _jsonl(init, step(state={"n": 1.5})), "null literal": _jsonl(init, step(state={"n": None})),
         "object literal": _jsonl(init, step(state={"n": {"a": 1}})),
         "quote literal": _jsonl(init, step(args={"by": 'a"b'})),
