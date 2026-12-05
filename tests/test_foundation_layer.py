@@ -438,6 +438,9 @@ class TestGitCli(unittest.TestCase):
             env = git_cli.run_process_captured(["sh", "-c", 'printf %s "${GH_TOKEN-none}${X-}"'], Path(tmp), 10)
             given = git_cli.run_process_captured(["sh", "-c", 'printf %s "$X"'], tmp, 10, {"X": "1"})
             missing = git_cli.run_process_captured(["true"], Path(tmp) / "gone", 10)
+            (Path(tmp) / "noexec").write_text("#!/bin/sh\n", encoding="utf-8")
+            (Path(tmp) / "noexec").chmod(0o644)
+            denied = git_cli.run_process_captured([str(Path(tmp) / "noexec")], tmp, 10)
         self.assertEqual((res["exit_code"], res["ok"], res["timed_out"]), (3, False, False))
         self.assertEqual(res["stdout_sha256"], hashlib.sha256(b"ab\r\n\xff").hexdigest())
         self.assertEqual((res["stdout"], res["stderr"]), ("...b\r\n\ufffd", "...6789"))
@@ -446,6 +449,8 @@ class TestGitCli(unittest.TestCase):
                                        "stdout_sha256", "timed_out"])
         self.assertEqual((env["stdout"], env["ok"], given["stdout"]), ("none", True, "1"))
         self.assertEqual((missing["exit_code"], missing["ok"], missing["stdout"]), (127, False, ""))
+        self.assertEqual((denied["exit_code"], denied["ok"]), (126, False))
+        self.assertIn("Permission denied", denied["stderr"])
 
     def test_run_process_captured_kills_the_process_group_on_timeout(self):
         from factonio import git_cli

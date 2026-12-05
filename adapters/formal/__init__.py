@@ -4,6 +4,11 @@ into `registries.FORMAL_BACKEND_REGISTRY`."""
 
 from __future__ import annotations
 
+from ...registries import FORMAL_BACKEND_REGISTRY
+from .quint import QuintFormalBackend
+
 
 def register_builtin_formal_backends() -> None:
-    """Register the built-in Formal Backends once (none are built in yet); repeating it is a no-op."""
+    """Register the built-in Formal Backends (``quint``, the default) once; repeating it is a no-op."""
+    for backend in (QuintFormalBackend(),):
+        FORMAL_BACKEND_REGISTRY.register_once(backend.id, backend)
