@@ -18,6 +18,7 @@ from .schema import (
     fmt_cmd,
     is_str_list,
     md_json_argv,
+    parse_hooks_list,
 )
 
 
@@ -236,8 +237,7 @@ def effective_hooks_and_phases(
     Malformed manifest fields are reported by check_harness; only well-typed values are exposed here."""
     hooks: list[dict[str, Any]] = []
     if manifest is not None and manifest.get("hooks") is not None:
-        raw_hooks = manifest["hooks"]
-        hooks = [h for h in raw_hooks if isinstance(h, dict)] if isinstance(raw_hooks, list) else []
+        hooks = [h for h in parse_hooks_list(manifest["hooks"]) if isinstance(h, dict)]
     elif md_sections is not None and "Hooks" in md_sections:
         hooks = parse_md_hooks(md_sections["Hooks"])
     phases: dict[str, list[str]] = {}

@@ -326,6 +326,15 @@ def _parse_hooks_input(hooks: Any) -> list[Any]:
     return hooks
 
 
+def parse_hooks_list(hooks: Any) -> list[Any]:
+    """`_parse_hooks_input` for readers that must see the hooks `validate_hooks` accepts (a JSON-string list
+    included): ``[]`` when unparseable or not a list (`validate_hooks` reports that error itself)."""
+    try:
+        return _parse_hooks_input(hooks)
+    except ValueError:
+        return []
+
+
 def _validate_single_hook(raw: Any, idx: int, seen: set[str]) -> dict[str, Any]:
     """One normalized hook entry; ``seen`` holds the names of the entries validated before it."""
     if not isinstance(raw, dict):
@@ -406,12 +415,8 @@ def hook_report_version_errors(manifest: Any, hooks: Any, label: str = "hooks") 
     version = manifest.get("schema_version") if isinstance(manifest, Mapping) else None
     if type(version) is int and version == 3:
         return []
-    try:
-        items = _parse_hooks_input(hooks)
-    except ValueError:  # `validate_hooks` reports the parse error itself
-        return []
     return [f"{label}[{idx}].report requires a schema_version 3 harness.json ({MIGRATE_HINT})"
-            for idx, hook in enumerate(items) if isinstance(hook, dict) and "report" in hook]
+            for idx, hook in enumerate(parse_hooks_list(hooks)) if isinstance(hook, dict) and "report" in hook]
 
 
 # Per-kind hook metadata: `formal_spec` hooks require all four FORMAL_SPEC_META_KEYS; `visual_diff` hooks may
@@ -994,8 +999,7 @@ def feature_read_only_probe_errors(label: str, feat: dict[str, Any]) -> list[str
 
 
 def deprecated_kinds(hooks: Any) -> list[str]:
-    items = hooks if isinstance(hooks, list) else []
-    return sorted({h["kind"].strip() for h in items if isinstance(h, dict) and isinstance(h.get("kind"), str)
+    return sorted({h["kind"].strip() for h in parse_hooks_list(hooks) if isinstance(h, dict) and isinstance(h.get("kind"), str)
                    and h["kind"].strip() in DEPRECATED_HOOK_KINDS})
 
 

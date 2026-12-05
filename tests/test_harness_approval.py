@@ -294,44 +294,70 @@ class TestReportApproval(unittest.TestCase):
                 self.assertFalse(_recheck(verdict, {"hooks": [copy_]})["approved"])
             self.assertTrue(_recheck(verdict, {"hooks": [manifest["hooks"][0]]})["approved"])
 
+    def test_json_string_hooks_carry_the_same_report_identity(self):
+        from factonio.harness import extract_harness_commands
+        from factonio.harness.markdown import effective_hooks_and_phases
+        from factonio.harness.schema import schema_deprecation_error
+
+        for manifest in (MANIFEST, _with_report(MANIFEST), _with_report(MANIFEST, thresholds={"max_error_count": 100})):
+            stringly = {**manifest, "hooks": json.dumps(manifest["hooks"])}
+            self.assertEqual(extract_harness_commands(stringly), extract_harness_commands(manifest))
+        self.assertIn("hook_reports", extract_harness_commands({**MANIFEST, "hooks": json.dumps(
+            _with_report(MANIFEST)["hooks"])}))
+        for bad in ("not json", "{}", "3"):
+            self.assertEqual(effective_hooks_and_phases({"hooks": bad}, None)[0], [])
+        self.assertIn("deprecated hook kind(s) invariant", str(schema_deprecation_error(
+            {"hooks": json.dumps([{"name": "x", "kind": "invariant", "command": "true"}])})))
+
     def test_editing_a_report_blocks_hooks_until_re_approved(self):
         from factonio import harness
 
-        with isolated_hermes_home() as home:
-            marks = home / "m"
-            repo = _harness_repo(home, marks)
-            path = repo / ".factonio" / "harness.json"
-            manifest = json.loads(path.read_text(encoding="utf-8"))
-            self.assertEqual(manifest["schema_version"], 3)
-            report_cmd = [sys.executable, "-c", f"open({str(marks / 'hook')!r}, 'w').close(); import os; "
-                                                "os.makedirs('out', exist_ok=True); open('out/lint.sarif', 'w').write("
-                                                "'{\"version\": \"2.1.0\", \"runs\": [{\"results\": []}]}')"]
-            manifest["hooks"][0].update(command=report_cmd, report=REPORT)
-            path.write_text(json.dumps(manifest), encoding="utf-8")
-            _commit_all(repo, "report")
-            approve_test_repo(repo)
-            self.assertTrue(harness.run_harness_hooks(repo)["ok"])
-            self.assertEqual(_markers(marks), ["hook"])
-            (marks / "hook").unlink()
-            # A tightened threshold (no gate loosening vs HEAD) still needs a fresh approval before anything runs.
-            manifest["hooks"][0]["report"] = {**REPORT, "thresholds": {"max_warning_count": 3}}
-            path.write_text(json.dumps(manifest), encoding="utf-8")
-            chk = harness.check_harness(str(repo), run_doctor=True, run_hooks=True)
-            self.assertEqual((chk["ok"], chk["hook_results"], chk["gate_loosening"]["loosened"]), (False, None, False))
-            self.assertTrue(any("not approved" in e for e in chk["errors"]), chk["errors"])
-            for edit in ({**REPORT, "thresholds": {"max_error_count": 3}}, None):
-                if edit is None:
-                    del manifest["hooks"][0]["report"]
-                else:
-                    manifest["hooks"][0]["report"] = edit
-                path.write_text(json.dumps(manifest), encoding="utf-8")
-                with self.subTest(report=edit):
-                    with self.assertRaises(harness.HarnessApprovalError):
-                        harness.run_harness_hooks(repo)
-                    self.assertEqual(_markers(marks), [])
-                    approve_test_repo(repo)
-                    self.assertTrue(harness.run_harness_hooks(repo)["ok"])
-                    (marks / "hook").unlink()
+        for as_string in (False, True):
+            with self.subTest(json_string_hooks=as_string), isolated_hermes_home() as home:
+                self._edit_report_blocks_hooks(harness, home, as_string)
+
+    def _edit_report_blocks_hooks(self, harness: Any, home: Path, as_string: bool) -> None:
+        marks = home / "m"
+        repo = _harness_repo(home, marks)
+        path = repo / ".factonio" / "harness.json"
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(manifest["schema_version"], 3)
+
+        def write() -> None:
+            hooks = json.dumps(manifest["hooks"]) if as_string else manifest["hooks"]
+            path.write_text(json.dumps({**manifest, "hooks": hooks}), encoding="utf-8")
+
+        report_cmd = [sys.executable, "-c", f"open({str(marks / 'hook')!r}, 'w').close(); import os; "
+                                            "os.makedirs('out', exist_ok=True); open('out/lint.sarif', 'w').write("
+                                            "'{\"version\": \"2.1.0\", \"runs\": [{\"results\": []}]}')"]
+        manifest["hooks"][0].update(command=report_cmd, report=REPORT)
+        write()
+        _commit_all(repo, "report")
+        approve_test_repo(repo)
+        self.assertEqual(harness.discover_harness(repo)["hooks"][0]["report"], REPORT)
+        self.assertTrue(harness.run_harness_hooks(repo)["ok"])
+        self.assertEqual(_markers(marks), ["hook"])
+        (marks / "hook").unlink()
+        # A tightened threshold (no gate loosening vs HEAD) still needs a fresh approval before anything runs.
+        manifest["hooks"][0]["report"] = {**REPORT, "thresholds": {"max_warning_count": 3}}
+        write()
+        chk = harness.check_harness(str(repo), run_doctor=True, run_hooks=True)
+        self.assertEqual((chk["ok"], chk["hook_results"], chk["gate_loosening"]["loosened"]), (False, None, False))
+        self.assertTrue(any("not approved" in e for e in chk["errors"]), chk["errors"])
+        self.assertEqual(_markers(marks), [])
+        for edit in ({**REPORT, "thresholds": {"max_error_count": 100}}, None):
+            if edit is None:
+                del manifest["hooks"][0]["report"]
+            else:
+                manifest["hooks"][0]["report"] = edit
+            write()
+            with self.subTest(report=edit):
+                with self.assertRaises(harness.HarnessApprovalError):
+                    harness.run_harness_hooks(repo)
+                self.assertEqual(_markers(marks), [])
+                approve_test_repo(repo)
+                self.assertTrue(harness.run_harness_hooks(repo)["ok"])
+                (marks / "hook").unlink()
 
 
 class TestApprovalStore(unittest.TestCase):

@@ -453,6 +453,21 @@ class TestReportGateLoosening(unittest.TestCase):
             self.assertIsNone(chk["hook_results"])
             self.assertIn(f"Gate loosening: hook 'lint' removes its committed `report` (vs {base[:12]})", chk["errors"])
 
+    def test_json_string_hooks_flag_a_loosened_report_like_list_hooks(self):
+        from factonio.harness import audit_harness, bootstrap_verify_harness, check_harness
+
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            bootstrap_verify_harness(str(repo), hooks=[_rh(SARIF)])
+            hooks = json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))["hooks"]
+            _rewrite_manifest(repo, hooks=json.dumps(hooks))
+            base = _commit_all(repo, "JSON-string hooks with a report")
+            self.assertTrue(check_harness(str(repo), base_ref=base)["valid"])
+            hooks[0]["report"]["thresholds"]["max_error_count"] = 100
+            _rewrite_manifest(repo, hooks=json.dumps(hooks))
+            for res in (check_harness(str(repo), base_ref=base), audit_harness(str(repo), base_ref=base)):
+                self.assertEqual(res["gate_loosening"]["loosened_report_hooks"], ["lint"])
+
 
 class TestReportMarkdown(unittest.TestCase):
     """`verify.md` ``report: `<compact JSON>``` rendering and parsing (`harness/markdown.py`)."""
