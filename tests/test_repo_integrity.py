@@ -264,6 +264,16 @@ class TestCheckMarkdownLinks(_TmpRepo):
         self.write("README.md", "## _Install `now`_\n[valid](#install-now) [bad](#_install-now_)\n")
         self.assertEqual(self.run_check(), ["Broken anchor in README.md: '#_install-now_'"])
 
+    def test_n_backtick_code_spans_and_link_syntax_in_code_stay_literal(self) -> None:
+        # GitHub: ``` ``_code_`` ``` -> <code>_code_</code>; `[label](target)` in code stays literal; ``` `` a `` ``` -> <code>a</code>.
+        self.assertEqual(integrity.heading_anchors("## ``_code_``\n## ``a `b` c``\n## `[label](target)`\n"),
+                         {"_code_", "a-b-c", "labeltarget"})
+        self.assertEqual(integrity.heading_anchors("## `` a `` b\n## ``x` y\n## [CLI (`foo`)](docs/cli.md)\n"),
+                         {"a-b", "x-y", "cli-foo"})
+        self.write("README.md", "## ``_code_``\n## `[label](README.md)`\n"
+                   "[ok](#_code_) [bad](#code) [ok](#labelreadmemd) [bad](#label)\n")
+        self.assertEqual(self.run_check(), ["Broken anchor in README.md: '#code'", "Broken anchor in README.md: '#label'"])
+
     def test_backtick_line_with_backticks_in_info_string_is_not_a_fence(self) -> None:
         self.write("README.md", "```literal```\n# Real\n[go](#real)\n")
         self.assertEqual(self.run_check(), [])

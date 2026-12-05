@@ -152,26 +152,32 @@ FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}(?!.*`)|~{3,})")  # GFM: a backtick fe
 ATX_HEADING_RE = re.compile(r"^ {0,3}#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$")
 INLINE_LINK_TEXT_RE = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 SLUG_DROP_RE = re.compile(r"[^\w\- ]")
-INLINE_TOKEN_RE = re.compile(r"(`[^`]*`|\\[!-/:-@\[-`{-~])")  # code span or backslash-escaped ASCII punctuation
+# CommonMark code span (an exact-length N-backtick run up to the next exact-length N run; an escaped backtick
+# cannot open one) or backslash-escaped ASCII punctuation; one left-to-right pass keeps backslashes in code literal.
+INLINE_TOKEN_RE = re.compile(r"(?<!(?<!\\)`)(`+)(?!`)(.+?)(?<!`)\1(?!`)|\\([!-/:-@\[-`{-~])")
 UNDERSCORE_EMPHASIS_RE = re.compile(r"(?<!\w)(_+)(?=\S)(.+?)(?<=\S)\1(?!\w)")
-PROTECTED = "\ue000"  # private-use, non-word, non-space stand-in for a code span or escape (like its `/\\ source)
+PLACEHOLDER_RE = re.compile("\ue000(\\d+)\ue001")  # private-use, non-word delimiters, stripped from input first
+
+
+def _code_span_text(inner: str) -> str:
+    """CommonMark §6.1: strip one leading and trailing space when both exist and the content is not all spaces."""
+    return inner[1:-1] if len(inner) > 1 and inner[0] == inner[-1] == " " and inner.strip(" ") else inner
 
 
 def _rendered_inline_text(text: str) -> str:
-    """Heading text as rendered: escapes resolved, ``_`` emphasis delimiters stripped, code spans kept verbatim.
+    """Heading text as rendered: escapes resolved, links unwrapped, ``_`` emphasis stripped, code spans kept verbatim.
 
-    Code spans and escapes are masked first so emphasis can span a code span but never match an escaped ``\\_``.
+    Code spans and escapes are masked first so neither the link nor the emphasis pass can rewrite their text.
     """
     protected: list[str] = []
 
     def protect(token: re.Match[str]) -> str:
-        literal = token.group(0)
-        protected.append(literal[1] if literal.startswith("\\") else literal)
-        return PROTECTED
+        protected.append(token.group(3) if token.group(3) is not None else _code_span_text(token.group(2)))
+        return f"\ue000{len(protected) - 1}\ue001"
 
-    masked = INLINE_TOKEN_RE.sub(protect, text.replace(PROTECTED, ""))  # slug drops the sentinel anyway
-    restored = iter(protected)
-    return re.sub(PROTECTED, lambda _: next(restored), UNDERSCORE_EMPHASIS_RE.sub(r"\2", masked))
+    masked = INLINE_TOKEN_RE.sub(protect, text.replace("\ue000", "").replace("\ue001", ""))
+    rendered = UNDERSCORE_EMPHASIS_RE.sub(r"\2", INLINE_LINK_TEXT_RE.sub(r"\1", masked))
+    return PLACEHOLDER_RE.sub(lambda m: protected[int(m.group(1))], rendered)
 
 
 def _unfenced_lines(markdown: str) -> list[str]:
@@ -199,7 +205,7 @@ def heading_anchors(markdown: str) -> set[str]:
         heading = ATX_HEADING_RE.match(line)
         if not heading:
             continue
-        text = _rendered_inline_text(INLINE_LINK_TEXT_RE.sub(r"\1", heading.group(1)))
+        text = _rendered_inline_text(heading.group(1))
         base = slug = SLUG_DROP_RE.sub("", text.lower()).replace(" ", "-")
         while slug in occurrences:
             occurrences[base] += 1
