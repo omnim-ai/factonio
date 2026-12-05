@@ -7,7 +7,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from ...ports import ReportSummary, ReportThreshold
-from .common import MAX_REPORT_BYTES, Findings, line_number, non_negative, parse_with, require
+from .common import MAX_REPORT_BYTES, Findings, decode_report, line_number, non_negative, require
 
 FunctionKey = tuple[str, str, Optional[int]]
 
@@ -47,7 +47,7 @@ class CodeHealthReportParser:
     )
 
     def parse(self, data: bytes) -> ReportSummary:
-        return parse_with(self._summary, data, self.max_bytes, "code_health")
+        return self._summary(decode_report(data, self.max_bytes, "code_health"))
 
     def _summary(self, doc: dict[str, Any]) -> ReportSummary:
         checked = [_function(entry) for entry in _entries(doc, "checked")]

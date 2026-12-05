@@ -6,7 +6,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from ...ports import ReportParseError, ReportSummary, ReportThreshold
-from .common import MAX_REPORT_BYTES, Findings, line_number, nested, optional, parse_with, require
+from .common import MAX_REPORT_BYTES, Findings, decode_report, line_number, nested, optional, require
 
 LEVELS: tuple[str, ...] = ("error", "warning", "note", "none")
 ACTIONABLE_LEVELS: tuple[str, ...] = ("error", "warning", "note")
@@ -92,7 +92,7 @@ class SarifReportParser:
     )
 
     def parse(self, data: bytes) -> ReportSummary:
-        return parse_with(self._summary, data, self.max_bytes, "sarif")
+        return self._summary(decode_report(data, self.max_bytes, "sarif"))
 
     def _summary(self, doc: dict[str, Any]) -> ReportSummary:
         if doc.get("version") != "2.1.0":

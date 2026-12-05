@@ -4,7 +4,7 @@ barrier-scrubbed, single-line, length-capped findings."""
 from __future__ import annotations
 
 import json
-from typing import Any, Callable, Optional
+from typing import Any, Optional
 
 from ...ports import MAX_REPORT_FINDINGS, ReportFinding, ReportParseError, ReportSummary, is_finite_number
 from ...validators import single_line
@@ -98,15 +98,3 @@ class Findings:
 
     def summary(self, parser: str, metrics: dict[str, Optional[float]]) -> ReportSummary:
         return ReportSummary(parser, metrics, tuple(self._kept), self.count)
-
-
-def parse_with(build: Callable[[dict[str, Any]], ReportSummary], data: Any, max_bytes: int,
-               what: str) -> ReportSummary:
-    """Decode ``data`` and ``build`` its summary; any other ``ValueError`` surfaces as `ReportParseError`."""
-    doc = decode_report(data, max_bytes, what)
-    try:
-        return build(doc)
-    except ReportParseError:
-        raise
-    except ValueError as exc:  # a summary/finding DTO refused a value: still a malformed report
-        raise ReportParseError(f"invalid {what} report: {exc}") from None

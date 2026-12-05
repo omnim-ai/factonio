@@ -7,7 +7,7 @@ from __future__ import annotations
 from typing import Any, Optional
 
 from ...ports import ReportParseError, ReportSummary, ReportThreshold
-from .common import MAX_REPORT_BYTES, Findings, line_number, nested, optional, parse_with, require
+from .common import MAX_REPORT_BYTES, Findings, decode_report, line_number, nested, optional, require
 
 STATUS_METRICS: dict[str, str] = {
     "Killed": "killed_count", "Survived": "survived_count", "Timeout": "timeout_count",
@@ -43,7 +43,7 @@ class MutationV2ReportParser:
     )
 
     def parse(self, data: bytes) -> ReportSummary:
-        return parse_with(self._summary, data, self.max_bytes, "mutation_v2")
+        return self._summary(decode_report(data, self.max_bytes, "mutation_v2"))
 
     def _summary(self, doc: dict[str, Any]) -> ReportSummary:
         if not is_schema_v2(doc.get("schemaVersion")):
