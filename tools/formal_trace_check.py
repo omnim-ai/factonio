@@ -9,10 +9,13 @@ Usage:
     python3 tools/formal_trace_check.py --emit-panel-trace OUT.jsonl
     python3 tools/formal_trace_check.py --emit-fast-path-trace OUT.jsonl
 
-Runs the pinned `npx --yes @informalsystems/quint@0.35.0` with `--backend typescript` (no Java, no Apalache, no
-binary download) inside a throwaway `factonio-quint-*` temp directory: `parse` -> `typecheck` -> `run` (model check)
--> `test` (trace replay). The checkout is never written. The trace is `--trace`, else `$FACTONIO_FORMAL_TRACE_JSONL`,
-else (with `--self-trace-panel`) 5 real traces emitted from `verification.aggregate_panel_verdicts`.
+Dispatches on the trace config's optional `backend` (`quint` when omitted) through
+`registries.FORMAL_BACKEND_REGISTRY`; the `quint` backend (`adapters/formal/quint.py`) runs the pinned
+`npx --yes @informalsystems/quint@0.35.0` with `--backend typescript` (no Java, no Apalache, no binary download)
+inside a throwaway `factonio-quint-*` temp directory: `parse` -> `typecheck` -> `run` (model check) -> `test` (trace
+replay); an invalid trace is rejected before any process starts. The checkout is never written. The trace is
+`--trace`, else `$FACTONIO_FORMAL_TRACE_JSONL`, else (with `--self-trace-panel`) 5 real traces emitted from
+`verification.aggregate_panel_verdicts`.
 `--self-trace-fast-path` replays `$FACTONIO_FAST_PATH_TRACE_JSONL` when set, else 5 real traces emitted from
 `formal_verification.evaluate_verification_fast_path`; it never reads the panel-scoped `$FACTONIO_FORMAL_TRACE_JSONL`.
 `--trace`, `--self-trace-panel` and `--self-trace-fast-path` are mutually exclusive.
@@ -27,11 +30,8 @@ import argparse
 import importlib
 import json
 import os
-import shutil
 import stat
-import subprocess
 import sys
-import tempfile
 import types
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -42,7 +42,6 @@ sys.dont_write_bytecode = True
 REPO_ROOT = Path(__file__).resolve().parent.parent
 _PKG = "_factonio_formal_standalone"
 EXIT_PASS, EXIT_FAIL, EXIT_USAGE = 0, 1, 2
-_OUTPUT_TAIL = 2000
 
 # (trace_id, steps): `add_lane` appends a lane; `resolve_pending_lane` completes the first pending lane.
 PANEL_SCENARIOS: tuple[tuple[str, tuple[tuple[str, dict[str, str]], ...]], ...] = (
@@ -388,7 +387,8 @@ def _read_outside_trace(path: str) -> str:
         return fh.read().decode("utf-8")
 
 
-def _resolve_config(args: argparse.Namespace, fv: types.ModuleType) -> dict[str, Any]:
+def _resolve_config(args: argparse.Namespace, registries: types.ModuleType) -> Any:
+    """The `ports.FormalBackendConfig` of the trace config, dispatched on its optional ``backend`` (``quint``)."""
     path = args.config or os.environ.get("FACTONIO_FORMAL_TRACE_CONFIG")
     if not path:
         raise UsageError("--config (or $FACTONIO_FORMAL_TRACE_CONFIG) is required")
@@ -398,7 +398,7 @@ def _resolve_config(args: argparse.Namespace, fv: types.ModuleType) -> dict[str,
                      "max_samples": args.max_samples, "max_steps": args.max_steps, "seed": args.seed}
         if isinstance(raw, dict):
             raw.update({k: v for k, v in overrides.items() if v is not None})
-        return fv.validate_trace_config(raw)
+        return registries.validate_formal_config(raw)
     except (OSError, ValueError) as exc:
         raise UsageError(f"invalid trace config {path}: {exc}") from exc
 
@@ -416,64 +416,19 @@ def _trace_source(args: argparse.Namespace) -> Optional[str]:
     return "<self-trace-panel>" if args.self_trace_panel else None
 
 
-def _run(argv: list[str], cwd: str, timeout: int) -> dict[str, Any]:
-    try:
-        proc = subprocess.run(argv, cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                              timeout=timeout, check=False, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
-    except subprocess.TimeoutExpired:
-        return {"exit_code": None, "timed_out": True, "unrunnable": True, "output": f"timed out after {timeout}s"}
-    except OSError as exc:
-        code = 126 if isinstance(exc, PermissionError) else 127
-        return {"exit_code": code, "timed_out": False, "unrunnable": True, "output": str(exc)}
-    output = (proc.stdout or "") + (proc.stderr or "")
-    return {"exit_code": proc.returncode, "timed_out": False, "unrunnable": proc.returncode in (126, 127),
-            "output": output[-_OUTPUT_TAIL:]}
-
-
-class _Receipt:
-    def __init__(self, config: dict[str, Any], trace_path: Optional[str]) -> None:
-        self.data: dict[str, Any] = {
-            "ok": False, "spec": config["spec_path"], "module": config["module"], "backend": "typescript",
-            "model_check": {"ran": False, "ok": None, "exit_code": None, "invariants": list(config["invariants"])},
-            "trace_validation": {"ran": False, "ok": None, "trace_path": trace_path, "trace_count": 0,
-                                 "record_count": 0, "exit_code": None},
-            "steps": [], "errors": [],
-        }
-        self.unrunnable = False
-
-    def step(self, name: str, res: dict[str, Any]) -> bool:
-        ok = res["exit_code"] == 0 and not res["timed_out"]
-        self.data["steps"].append({"name": name, "exit_code": res["exit_code"], "ok": ok})
-        if not ok:
-            self.unrunnable = self.unrunnable or res["unrunnable"]
-            self.data["errors"].append(f"quint {name} failed (exit {res['exit_code']}): {res['output'].strip()}")
-        return ok
-
-
-def _stage(config: dict[str, Any], tmp: str) -> str:
-    """Copy the spec and its sibling `.qnt` files (imports resolve there), each a regular non-symlink file inside the
-    repository, into ``tmp``; return the staged spec name."""
-    spec = _repo_path(config["spec_path"], "spec_path")
+def _sources(spec_path: str, suffix: str) -> dict[str, str]:
+    """name -> text of the spec and its sibling ``*<suffix>`` files (imports resolve there), each a regular
+    non-symlink file inside the repository."""
+    spec = _repo_path(spec_path, "spec_path")
     parent, _, name = spec.rpartition("/")
     try:
         texts = {name: _read_in_repo(spec)}
-        for sibling in sorted(n for n in os.listdir(os.path.join(os.getcwd(), parent)) if n.endswith(".qnt")):
+        for sibling in sorted(n for n in os.listdir(os.path.join(os.getcwd(), parent)) if n.endswith(suffix)):
             texts.setdefault(sibling, _read_in_repo(f"{parent}/{sibling}" if parent else sibling))
     except (OSError, UnicodeDecodeError) as exc:
-        raise UsageError(f"spec {config['spec_path']} (or a sibling .qnt) is missing, unreadable, a symlink or not a "
+        raise UsageError(f"spec {spec_path} (or a sibling {suffix}) is missing, unreadable, a symlink or not a "
                          f"regular file: {exc}") from exc
-    for staged, text in texts.items():
-        (Path(tmp) / staged).write_text(text, encoding="utf-8")
-    return name
-
-
-def _model_check(fv: types.ModuleType, config: dict[str, Any], receipt: _Receipt, tmp: str, spec_name: str,
-                 timeout: int) -> bool:
-    res = _run(fv.quint_argv("run", spec_name, invariants=config["invariants"], max_samples=config["max_samples"],
-                             max_steps=config["max_steps"], seed=config["seed"]), tmp, timeout)
-    ok = receipt.step("run", res)
-    receipt.data["model_check"].update({"ran": True, "ok": ok, "exit_code": res["exit_code"]})
-    return ok
+    return texts
 
 
 def _trace_text(trace_path: str) -> str:
@@ -487,42 +442,52 @@ def _trace_text(trace_path: str) -> str:
     return _read_in_repo(_repo_path(trace_path, "trace path"))
 
 
-def _trace_check(fv: types.ModuleType, config: dict[str, Any], receipt: _Receipt, tmp: str, trace_path: str,
-                 timeout: int) -> bool:
-    tv = receipt.data["trace_validation"]
-    tv["ran"] = True
-    try:
-        text = _trace_text(trace_path)
-        parsed = fv.parse_and_validate_trace(text, allowed_events=config["event_actions"],
-                                             state_vars=config["state_vars"])
-        tv.update({"trace_count": parsed["trace_count"], "record_count": parsed["record_count"]})
-        replay = fv.generate_quint_trace_replay(parsed, config)
-    except (OSError, UnicodeDecodeError, ValueError) as exc:
-        tv["ok"] = False
-        receipt.data["errors"].append(f"invalid trace {trace_path}: {exc}")
-        return False
-    (Path(tmp) / "_factonio_trace_replay.qnt").write_text(replay, encoding="utf-8")
-    res = _run(fv.quint_argv("test", "_factonio_trace_replay.qnt"), tmp, timeout)
-    tv.update({"ok": receipt.step("test", res), "exit_code": res["exit_code"]})
-    return bool(tv["ok"])
+def _receipt(config: Any, engine: str, trace_path: Optional[str]) -> dict[str, Any]:
+    options = config.options
+    return {
+        "ok": False, "spec": options["spec_path"], "module": options["module"], "backend": engine,
+        "formal_backend": config.backend,
+        "model_check": {"ran": False, "ok": None, "exit_code": None, "invariants": list(options["invariants"])},
+        "trace_validation": {"ran": False, "ok": None, "trace_path": trace_path, "trace_count": 0,
+                             "record_count": 0, "exit_code": None},
+        "steps": [], "errors": [],
+    }
 
 
-def _verify(fv: types.ModuleType, config: dict[str, Any], args: argparse.Namespace,
-            trace_path: Optional[str]) -> _Receipt:
-    receipt = _Receipt(config, trace_path)
-    tmp = tempfile.mkdtemp(prefix="factonio-quint-")
+def _apply(receipt: dict[str, Any], result: Any) -> None:
+    """Map a `ports.FormalVerifyResult` onto the receipt (a check "ran" once its result is known)."""
+    exits = {step.name: step.exit_code for step in result.steps}
+    receipt["steps"] = [{"name": s.name, "exit_code": s.exit_code, "ok": s.ok} for s in result.steps]
+    if result.model_check_ok is not None:
+        receipt["model_check"].update({"ran": True, "ok": result.model_check_ok, "exit_code": exits.get("run")})
+    if result.trace_ok is not None:
+        receipt["trace_validation"].update({"ran": True, "ok": result.trace_ok, "exit_code": exits.get("test"),
+                                            "trace_count": result.trace_count, "record_count": result.record_count})
+    receipt.update({"ok": result.ok, "formal_backend": result.backend, "errors": list(result.errors)})
+
+
+def _verify(config: Any, args: argparse.Namespace, trace_path: Optional[str]) -> tuple[dict[str, Any], bool]:
+    """``(receipt, unrunnable)`` of the registered backend's run on the spec, its siblings and the trace."""
+    ports, registries = _load("ports"), _load("registries")
+    backend = registries.FORMAL_BACKEND_REGISTRY.get(config.backend)
+    sources = _sources(config.options["spec_path"], backend.spec_suffix)
+    receipt = _receipt(config, backend.engine, trace_path)
+    text = None
+    if trace_path is not None:
+        try:
+            text = _trace_text(trace_path)
+        except (OSError, UnicodeDecodeError) as exc:
+            receipt["trace_validation"].update({"ran": True, "ok": False})
+            receipt["errors"].append(f"invalid trace {trace_path}: {exc}")
+            return receipt, False
+    request = ports.FormalVerifyRequest(config, sources, text, not args.skip_model_check, True, args.timeout,
+                                        {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
     try:
-        spec_name = _stage(config, tmp)
-        ok = all(receipt.step(sub, _run(fv.quint_argv(sub, spec_name), tmp, args.timeout))
-                 for sub in ("parse", "typecheck"))
-        if ok and not args.skip_model_check:
-            ok = _model_check(fv, config, receipt, tmp, spec_name, args.timeout)
-        if ok and trace_path is not None:
-            ok = _trace_check(fv, config, receipt, tmp, trace_path, args.timeout)
-        receipt.data["ok"] = ok
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
-    return receipt
+        result = backend.verify(request)
+    except ports.FormalBackendError as exc:
+        raise UsageError(str(exc)) from exc
+    _apply(receipt, result)
+    return receipt, result.unrunnable
 
 
 def _print(data: dict[str, Any], as_json: bool) -> None:
@@ -557,21 +522,21 @@ def main(argv: Optional[list[str]] = None) -> int:
     emitted = _emit(args)
     if emitted is not None:
         return emitted
-    fv = _load("formal_verification")
+    _load("adapters").register_builtin_adapters()
     try:
-        config = _resolve_config(args, fv)
+        config = _resolve_config(args, _load("registries"))
         trace_path = _trace_source(args)
         if args.skip_model_check and trace_path is None:
             raise UsageError("--skip-model-check needs a trace (--trace, $FACTONIO_FORMAL_TRACE_JSONL, "
                              "--self-trace-panel or --self-trace-fast-path)")
-        receipt = _verify(fv, config, args, trace_path)
+        receipt, unrunnable = _verify(config, args, trace_path)
     except UsageError as exc:
         _print({"ok": False, "errors": [str(exc)]}, args.json)
         return EXIT_USAGE
-    _print(receipt.data, args.json)
-    if receipt.data["ok"]:
+    _print(receipt, args.json)
+    if receipt["ok"]:
         return EXIT_PASS
-    return EXIT_USAGE if receipt.unrunnable else EXIT_FAIL
+    return EXIT_USAGE if unrunnable else EXIT_FAIL
 
 
 if __name__ == "__main__":

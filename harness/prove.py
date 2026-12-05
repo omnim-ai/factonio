@@ -10,13 +10,6 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from ..formal_verification import (
-    QUINT_BACKEND,
-    generate_quint_trace_replay,
-    parse_and_validate_trace,
-    quint_argv,
-    validate_trace_config,
-)
 from ..harness_profiles import (
     ARCHITECTURE_BASELINE,
     ARCHITECTURE_CHECK,
@@ -24,7 +17,8 @@ from ..harness_profiles import (
     python_source_paths,
     scaffold_hooks_for_profile,
 )
-from ..ports import EnvRunnerError, EnvSession
+from ..ports import EnvRunnerError, EnvSession, FormalBackendConfig, FormalVerifyRequest
+from ..registries import FORMAL_BACKEND_REGISTRY, validate_formal_config
 from .approval import enforce_harness_approval, require_harness_approved, resolve_approval_key
 from .detect import DOCTOR_TOOL_CHECKS, build_feature_map, detect_repo_profile
 from .loosening import committed_text
@@ -923,7 +917,7 @@ def _confined_text(root: Path, rel: str, what: str) -> str:
             from exc
 
 
-def load_trace_config(root: Path, config_path: Any, spec_path: Optional[str]) -> dict[str, Any]:
+def load_trace_config(root: Path, config_path: Any, spec_path: Optional[str]) -> FormalBackendConfig:
     rel = validate_repo_file_path(config_path, "config_path")
     try:
         raw = json.loads(_confined_text(root, rel, "trace config"))
@@ -931,42 +925,21 @@ def load_trace_config(root: Path, config_path: Any, spec_path: Optional[str]) ->
         raise ValueError(f"trace config {rel} is unreadable: {exc}") from exc
     if isinstance(raw, dict) and spec_path is not None:
         raw = {**raw, "spec_path": spec_path}
-    return validate_trace_config(raw)
+    return validate_formal_config(raw)
 
 
-def quint_sources(root: Path, spec_rel: str) -> dict[str, str]:
-    """name -> text of the spec and every sibling `*.qnt` (imports resolve among them), each a regular non-symlink
-    file inside the repository (`ValueError` on a missing spec or any symlinked / special sibling)."""
+def formal_sources(root: Path, spec_rel: str, suffix: str) -> dict[str, str]:
+    """name -> text of the spec and every sibling ``*<suffix>`` (imports resolve among them), each a regular
+    non-symlink file inside the repository (`ValueError` on a missing spec or any symlinked / special sibling)."""
     parent, _, name = spec_rel.rpartition("/")
     sources = {name: _confined_text(root, spec_rel, "spec")}
     try:
-        names = sorted(n for n in os.listdir(Path(os.path.realpath(root)) / parent) if n.endswith(".qnt"))
+        names = sorted(n for n in os.listdir(Path(os.path.realpath(root)) / parent) if n.endswith(suffix))
     except OSError as exc:
         raise ValueError(f"spec directory of {spec_rel} is unreadable: {exc}") from exc
     for sibling in names:
         sources.setdefault(sibling, _confined_text(root, f"{parent}/{sibling}" if parent else sibling, "spec"))
     return sources
-
-
-def formal_replay_source(root: Path, config: dict[str, Any], trace_rel: str) -> tuple[dict[str, Any], str]:
-    """``(parsed trace, replay module)``; ``ValueError`` on an unreadable, symlinked or invalid trace."""
-    parsed = parse_and_validate_trace(
-        _confined_text(root, trace_rel, "trace"), allowed_events=config["event_actions"],
-        state_vars=config["state_vars"])
-    return parsed, generate_quint_trace_replay(parsed, config)
-
-
-def run_quint_replay(sources: dict[str, str], replay: str, timeout: int) -> dict[str, Any]:
-    """`quint test --backend typescript` on ``replay`` with the staged ``sources`` in a throwaway temp dir (the
-    checkout is never written or read here)."""
-    tmp = Path(tempfile.mkdtemp(prefix="factonio-quint-"))
-    try:
-        for name, text in sources.items():
-            (tmp / name).write_text(text, encoding="utf-8")
-        (tmp / "_factonio_trace_replay.qnt").write_text(replay, encoding="utf-8")
-        return facade()._run_command(quint_argv("test", "_factonio_trace_replay.qnt"), tmp, timeout)
-    finally:
-        facade().shutil.rmtree(tmp, ignore_errors=True)
 
 
 def verify_formal_trace(
@@ -977,37 +950,43 @@ def verify_formal_trace(
     spec_path: Optional[str] = None,
     timeout: int = DEFAULT_HOOK_TIMEOUT,
 ) -> dict[str, Any]:
-    """Replay a schema-v1 JSONL boundary trace against the repo's Quint spec (`harness verify-trace`).
+    """Replay a schema-v1 JSONL boundary trace against the repo's formal spec (`harness verify-trace`).
 
     ``config_path`` (``spec_path`` overrides its spec) and ``trace_path`` are normalized repo-relative paths (an
-    absolute or ``..`` path raises ``ValueError``); the config, spec, sibling `*.qnt` files and trace must be regular
-    non-symlink files inside the repository. The trace is validated fail-closed by `formal_verification`, then
-    `quint test --backend typescript` (pinned `npx --yes @informalsystems/quint@0.35.0`) replays it in a temp
-    dir. ``ValueError`` on an invalid repo / config / timeout; an invalid trace or failed replay is ``ok: False``.
+    absolute or ``..`` path raises ``ValueError``); the config, spec, sibling spec files and trace must be regular
+    non-symlink files inside the repository. The config's optional ``backend`` (``quint`` when omitted) selects the
+    registered `ports.FormalBackend`, which validates the trace fail-closed before replaying it in a temp dir
+    (``quint``: `quint test --backend typescript`, pinned `npx --yes @informalsystems/quint@0.35.0`). ``ValueError``
+    on an invalid repo / config / timeout; an invalid trace or failed replay is ``ok: False``.
     """
     target = resolve_repo(repo_spec)
     root: Path = target["path"]
     timeout = validate_timeout(timeout)
     config = load_trace_config(root, config_path, spec_path)
+    backend = FORMAL_BACKEND_REGISTRY.get(config.backend)
     trace_rel = validate_repo_file_path(trace_path, "trace_path")
-    out: dict[str, Any] = {"ok": False, "repo": target["repo"], "spec": config["spec_path"], "module": config["module"],
-                           "backend": QUINT_BACKEND, "trace_path": str(root / trace_rel),
+    out: dict[str, Any] = {"ok": False, "repo": target["repo"], "spec": config.options["spec_path"],
+                           "module": config.options["module"], "backend": backend.engine,
+                           "formal_backend": config.backend, "trace_path": str(root / trace_rel),
                            "trace_count": 0, "record_count": 0, "exit_code": None, "timed_out": False,
                            "unrunnable": False, "stdout": "", "stderr": "", "errors": []}
     try:
-        parsed, replay = formal_replay_source(root, config, trace_rel)
-        sources = quint_sources(root, config["spec_path"])
+        text = _confined_text(root, trace_rel, "trace")
+        sources = formal_sources(root, config.options["spec_path"], backend.spec_suffix)
     except ValueError as exc:
         out["errors"].append(f"invalid trace: {exc}")
         return out
-    out.update({"trace_count": parsed["trace_count"], "record_count": parsed["record_count"]})
-    res = run_quint_replay(sources, replay, timeout)
-    unrunnable = bool(res["timed_out"]) or res["exit_code"] in (126, 127)
-    out.update({"ok": bool(res["ok"]), "exit_code": res["exit_code"], "timed_out": res["timed_out"],
-                "unrunnable": unrunnable, "stdout": res["stdout"], "stderr": res["stderr"]})
-    if not res["ok"]:
-        why = "could not run" if unrunnable else "rejected the trace"
-        out["errors"].append(f"quint test {why} (exit {res['exit_code']})")
+    result = backend.verify(FormalVerifyRequest(config, sources, text, False, False, timeout))
+    if not result.steps:
+        out["errors"].extend(result.errors)
+        return out
+    step = result.steps[-1]
+    out.update({"ok": result.ok, "trace_count": result.trace_count, "record_count": result.record_count,
+                "exit_code": step.exit_code, "timed_out": step.timed_out, "unrunnable": result.unrunnable,
+                "stdout": step.stdout, "stderr": step.stderr})
+    if not result.ok:
+        why = "could not run" if result.unrunnable else "rejected the trace"
+        out["errors"].append(f"{config.backend} {step.name} {why} (exit {step.exit_code})")
     return out
 
 

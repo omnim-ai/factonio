@@ -82,9 +82,10 @@ def _jsonl(*records: Any) -> str:
     return "".join((r if isinstance(r, str) else json.dumps(r)) + "\n" for r in records)
 
 
-# `tools/formal_trace_check.py` plus the production modules its `_load` imports (the checkout is never the cwd).
+# `tools/formal_trace_check.py` plus the production modules its `_load` imports, `adapters/` included (the checkout is
+# never the cwd).
 _FIXTURE_FILES = ("tools/formal_trace_check.py", "vocabulary.py", "validators.py", "verification.py",
-                  "formal_verification.py", "store_kanban.py", "config.py")
+                  "formal_verification.py", "store_kanban.py", "config.py", "ports.py", "registries.py", "git_cli.py")
 
 
 def _formal_fixture(root: Path) -> Path:
@@ -94,6 +95,7 @@ def _formal_fixture(root: Path) -> Path:
         (fixture / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(PLUGIN_ROOT / rel, fixture / rel)
     shutil.copytree(PLUGIN_ROOT / "trail", fixture / "trail", ignore=shutil.ignore_patterns("__pycache__"))
+    shutil.copytree(PLUGIN_ROOT / "adapters", fixture / "adapters", ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copytree(FORMAL, fixture / ".factonio" / "formal")
     return fixture
 
@@ -742,6 +744,7 @@ class TestFormalTraceCheckTool(unittest.TestCase):
         code, res, leftovers = _quint("panel_cold")
         self.assertEqual(code, 0, res)
         self.assertEqual((res["ok"], res["backend"], res["module"]), (True, "typescript", "panel_consensus"))
+        self.assertEqual(res["formal_backend"], "quint")
         self.assertEqual((res["model_check"]["ran"], res["model_check"]["ok"], res["model_check"]["invariants"]),
                          (True, True, ["safety_inv"]))
         tv = res["trace_validation"]
@@ -799,31 +802,61 @@ class TestFormalTraceCheckUsage(unittest.TestCase):
         self.assertEqual(res["steps"][0]["exit_code"], 127)
 
     def test_trace_check_reads_only_regular_traces_in_process(self):
-        config = fv.validate_trace_config(_panel_config())
+        tool._load("adapters").register_builtin_adapters()
+        config = tool._load("registries").validate_formal_config(_panel_config())
+        args = tool.build_parser().parse_args(["--skip-model-check"])
         with tempfile.TemporaryDirectory(prefix="factonio-trace-check-") as tmp:
             root = Path(tmp)
+            shutil.copytree(FORMAL, root / ".factonio" / "formal")
             (root / "t.jsonl").write_text(tool.emit_panel_traces(), encoding="utf-8")
+            (root / "bad.jsonl").write_text(_jsonl(_rec(1), _rec(3)), encoding="utf-8")
             (root / "link.jsonl").symlink_to(root / "t.jsonl")
             outside = root / "outside.jsonl"
             outside.write_text(tool.emit_panel_traces(), encoding="utf-8")
             cwd = os.getcwd()
-            ok = {"exit_code": 0, "timed_out": False, "unrunnable": False, "output": ""}
+            ok = {"exit_code": 0, "timed_out": False, "stdout": "", "stderr": ""}
             try:
                 os.chdir(root)
-                with mock.patch.object(tool, "_run", return_value=ok) as run:
-                    results = {path: tool._trace_check(fv, config, tool._Receipt(config, path), tmp, path, 5)
-                               for path in ("t.jsonl", "link.jsonl", "missing.jsonl", str(outside))}
+                with mock.patch.object(tool._load("adapters.formal.quint"), "run_process_captured", return_value=ok) as run:
+                    results = {path: tool._verify(config, args, path)[0]["trace_validation"]["ok"]
+                               for path in ("t.jsonl", "link.jsonl", "missing.jsonl", "bad.jsonl", str(outside))}
                     with self.assertRaises(tool.UsageError):
-                        tool._trace_check(fv, config, tool._Receipt(config, "x"), tmp, "../t.jsonl", 5)
+                        tool._verify(config, args, "../t.jsonl")
             finally:
                 os.chdir(cwd)
             self.assertEqual(results, {"t.jsonl": True, "link.jsonl": False, "missing.jsonl": False,
-                                       str(outside): True})
-            self.assertEqual(run.call_count, 2)
+                                       "bad.jsonl": False, str(outside): True})
+            self.assertEqual([c.args[0][3] for c in run.call_args_list], ["parse", "typecheck", "test"] * 2)
             outside.unlink()
             outside.symlink_to(root / "t.jsonl")
             with self.assertRaises(OSError):
                 tool._trace_text(str(outside))
+
+    def test_the_config_backend_dispatches_through_the_registry(self):
+        quint = {"exit_code": 0, "timed_out": False, "stdout": "", "stderr": ""}
+        with tempfile.TemporaryDirectory(prefix="factonio-formal-backend-") as tmp:
+            formal = Path(tmp) / ".factonio" / "formal"
+            shutil.copytree(FORMAL, formal)
+            for name, backend in (("explicit.json", "quint"), ("unknown.json", "apalache"), ("blank.json", "")):
+                (formal / name).write_text(json.dumps({**_panel_config(), "backend": backend}), encoding="utf-8")
+            receipts, cwd = {}, os.getcwd()
+            try:
+                os.chdir(tmp)
+                with mock.patch.object(tool._load("adapters.formal.quint"), "run_process_captured", return_value=quint) as run:
+                    for name in ("panel_consensus_trace.json", "explicit.json", "unknown.json", "blank.json"):
+                        with contextlib.redirect_stdout(io.StringIO()) as out:
+                            code = tool.main(["--config", f".factonio/formal/{name}", "--self-trace-panel", "--json"])
+                        receipts[name] = (code, json.loads(out.getvalue()))
+            finally:
+                os.chdir(cwd)
+        implicit, explicit = receipts["panel_consensus_trace.json"], receipts["explicit.json"]
+        self.assertEqual(implicit, explicit)
+        self.assertEqual((implicit[0], implicit[1]["formal_backend"], implicit[1]["backend"]), (0, "quint", "typescript"))
+        self.assertEqual(run.call_count, 8)
+        for name in ("unknown.json", "blank.json"):
+            code, res = receipts[name]
+            self.assertEqual(code, 2, res)
+            self.assertIn("backend must be one of quint", res["errors"][0])
 
     def test_symlinked_config_spec_or_sibling_qnt_is_refused(self):
         with tempfile.TemporaryDirectory(prefix="factonio-formal-link-") as tmp:
@@ -952,7 +985,7 @@ class TestVerifyFormalTrace(unittest.TestCase):
         with isolated_hermes_home() as home:
             repo = _formal_repo(home)
             _write(repo, "traces/bad.jsonl", _jsonl(_rec(1), _rec(1, "add_lane")))
-            with mock.patch("factonio.harness._run_command") as run:
+            with mock.patch("factonio.adapters.formal.quint.run_process_captured") as run:
                 res = verify_formal_trace(str(repo), config_path=PANEL_CONFIG_REL, trace_path="traces/bad.jsonl")
                 missing = verify_formal_trace(str(repo), config_path=PANEL_CONFIG_REL, trace_path="traces/none.jsonl")
                 no_spec = verify_formal_trace(str(repo), config_path=PANEL_CONFIG_REL, trace_path="traces/real.jsonl",
@@ -966,7 +999,7 @@ class TestVerifyFormalTrace(unittest.TestCase):
             outside.write_text(tool.emit_panel_traces(), encoding="utf-8")
             (repo / "traces" / "link.jsonl").symlink_to(outside)
             (repo / ".factonio" / "formal" / "evil.qnt").symlink_to(outside)
-            with mock.patch("factonio.harness._run_command") as run:
+            with mock.patch("factonio.adapters.formal.quint.run_process_captured") as run:
                 linked = verify_formal_trace(str(repo), config_path=PANEL_CONFIG_REL, trace_path="traces/link.jsonl")
                 sibling = verify_formal_trace(str(repo), config_path=PANEL_CONFIG_REL, trace_path="traces/real.jsonl")
             run.assert_not_called()
@@ -976,6 +1009,19 @@ class TestVerifyFormalTrace(unittest.TestCase):
             for trace in (str(repo / "traces/real.jsonl"), "../outside.jsonl", "traces/../traces/real.jsonl"):
                 with self.assertRaisesRegex(ValueError, "trace_path", msg=trace):
                     verify_formal_trace(str(repo), config_path=PANEL_CONFIG_REL, trace_path=trace)
+            (repo / ".factonio" / "formal" / "evil.qnt").unlink()
+            _write(repo, ".factonio/formal/explicit.json", json.dumps({**_panel_config(), "backend": "quint"}))
+            _write(repo, ".factonio/formal/unknown.json", json.dumps({**_panel_config(), "backend": "apalache"}))
+            replayed = {"exit_code": 0, "timed_out": False, "stdout": "ok", "stderr": ""}
+            with mock.patch("factonio.adapters.formal.quint.run_process_captured", return_value=replayed) as run:
+                runs = [verify_formal_trace(str(repo), config_path=cfg, trace_path="traces/real.jsonl")
+                        for cfg in (PANEL_CONFIG_REL, ".factonio/formal/explicit.json")]
+            self.assertEqual(runs[0], runs[1])
+            self.assertEqual((runs[0]["ok"], runs[0]["formal_backend"], runs[0]["backend"], runs[0]["record_count"]),
+                             (True, "quint", "typescript", 19), runs[0])
+            self.assertEqual([c.args[0][3] for c in run.call_args_list], ["test", "test"])
+            with self.assertRaisesRegex(ValueError, "backend must be one of quint"):
+                verify_formal_trace(str(repo), config_path=".factonio/formal/unknown.json", trace_path="traces/real.jsonl")
             for kwargs in ({"config_path": "/abs.json"}, {"config_path": "missing.json"},
                            {"config_path": PANEL_CONFIG_REL, "spec_path": "../x.qnt"}, {"config_path": PANEL_CONFIG_REL,
                                                                                   "timeout": 0}):
@@ -994,6 +1040,7 @@ class TestVerifyFormalTrace(unittest.TestCase):
             ok = verify_formal_trace(str(repo), config_path=PANEL_CONFIG_REL, trace_path="traces/real.jsonl")
             self.assertEqual((ok["ok"], ok["exit_code"], ok["trace_count"], ok["record_count"], ok["backend"]),
                              (True, 0, 5, 19, "typescript"), ok)
+            self.assertEqual(ok["formal_backend"], "quint")
             jobs = _start_quint_jobs()
             bad_job = jobs["pool"].submit(verify_formal_trace, str(repo), config_path=PANEL_CONFIG_REL,
                                           trace_path=".factonio/formal/panel_consensus_invalid_trace.jsonl")
