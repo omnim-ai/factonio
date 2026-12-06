@@ -256,6 +256,8 @@ export interface CompactUnitSummary {
 export interface WorkstreamSummary {
   workstream?: string | null
   display_name?: string | null
+  /** Barrier-clean pre-PR topic shown instead of a slug that hides it; null when `display_name` is served. */
+  fallback_name?: string | null
   repo?: string | null
   mode?: string | null
   read_only?: boolean | null

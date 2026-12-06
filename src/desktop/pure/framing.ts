@@ -213,7 +213,7 @@ export function workstreamRepoCandidates(workstream: string, known: readonly unk
 
 function topicOf(wsCards: readonly Card[], arenas: readonly WorkstreamArena[]): string | null {
   for (const a of arenas) if (barrierStr(a.title)) return a.title
-  const framing = wsCards.filter(c => phaseRank(c) < 2).sort((a, b) => (a.created_at || 0) - (b.created_at || 0))
+  const framing = wsCards.filter(c => phaseRank(c) < 2).sort((a, b) => (a.created_at || 0) - (b.created_at || 0) || (String(a.id) < String(b.id) ? -1 : String(a.id) > String(b.id) ? 1 : 0))
   for (const c of framing) {
     const t = barrierStr(stripTag(c.title))
     if (t) return t
