@@ -115,11 +115,11 @@ describe('published local target (older backend)', () => {
       row({ is_superseded: true }), row({ result: 'failed' }), row({ result: undefined }), row({ decision: 'land_change' }), row({ decision: undefined }), row({ evidence: null }), row({ evidence: ['x'] }),
       row({}, { change_id: 0 }), row({}, { change_id: -1 }), row({}, { change_id: '7' }), row({}, { change_id: 1.5 }), row({}, { change_id: true }), row({}, { change_id: null }), row({}, { change_id: undefined, pr_number: 7 }),
       legacy({ change_id: null, pr_number: 7 }), legacy({ change_id: '7', pr_number: 7 }), legacy({ pr_number: 0 }), legacy({}),
-      row({}, { repo: 'acme/other' }), row({}, { repo: 'acme' }), row({}, { repo: ' acme/api' }), row({}, { repo: 5 }), row({}, { repo: undefined }),
+      row({}, { repo: 'acme/other' }), row({}, { repo: 'acme' }), row({}, { repo: ' acme/api' }), row({}, { repo: 5 }), row({}, { repo: ['acme/api'] }), row({}, { repo: undefined }),
       row({}, { branch: 'feat/y' }), row({}, { branch: undefined }), row({}, { head_sha: 'b'.repeat(40) }), row({}, { head_sha: SHA.slice(0, 7) }), row({}, { base_branch: 'dev' }),
     ]
     for (const r of bad) expect([r, pub([r])]).toEqual([r, false])
-    for (const lt of [{ ...LT, repo: null }, { ...LT, repo: 'acme' }, { ...LT, repo: 7 }, { ...LT, branch: ' ' }, { ...LT, branch: 3 }, { ...LT, head_sha: 'abc' }, null, 'x']) expect(pub([row()], lt)).toBe(false)
+    for (const lt of [{ ...LT, repo: null }, { ...LT, repo: 'acme' }, { ...LT, repo: 7 }, { ...LT, repo: ['acme/api'] }, { ...LT, branch: ' ' }, { ...LT, branch: 3 }, { ...LT, head_sha: 'abc' }, null, 'x']) expect(pub([row()], lt)).toBe(false)
     expect(pub([row()], { ...LT, base_branch: 'dev' })).toBe(false)
     expect(localTargetPublished(null, { governing_trail: [row()] }, [row()] as never)).toBe(false)
     expect(localTargetPublished(impl(), null, null)).toBe(false)
