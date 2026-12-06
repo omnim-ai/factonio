@@ -72,6 +72,9 @@ describe('countersignRequest: the exact failing set of an open round', () => {
     merged: [cards(), { merged_prs: [{ number: 7, repo: 'acme/api' }] }],
     headless: [[wire('b1', 'build', 1, { pr: pr(null) }), wire('v1', 'verify-code', 2, { verdict: 'reject', pr: pr(null) })]],
     two_heads: [cards({}, { verdict: 'reject', pr: pr(O) })],
+    covered_card_without_head: [cards({}, { verdict: 'reject', pr: pr(null) })],
+    covered_card_with_short_head: [cards({}, { verdict: 'reject', pr: pr('abc1234') })],
+    panel_lane_without_head: [cards({ verdict: 'pass' }, {}, PANEL({ pr: pr(null) }))],
     panel_lane_on_other_head: [cards({ verdict: 'pass' }, {}, PANEL({ pr: pr(O) }))],
     pending_lane: [cards({}, { verdict: null, status: 'ready' })],
     running_lane: [cards({}, { verdict: null, status: 'running' })],
@@ -130,6 +133,8 @@ describe('countersign responses', () => {
     expect(countersignSuccess({ reconciled: { merged: 'true' }, countersign: { id: 'x_1' } })).toEqual({ title: 'Rejection countersigned', id: null })
     expect(countersignSuccess(null)).toEqual({ title: 'Rejection countersigned', id: null })
     expect(countersignSuccess({ countersign: { id: 'd_a b' } }).id).toBeNull()
+    expect(countersignSuccess({ countersign: { id: 'd_holdout' } }).id).toBeNull()
+    expect(countersignSuccess({ countersign: { id: 'd_Holdout2' } }).id).toBeNull()
   })
 
   test('409 names the expected failing set from the FastAPI detail envelope', () => {

@@ -9,7 +9,7 @@ import { fullSha, isRepoPath } from './countersign'
 import type { CountersignTarget } from './countersign'
 import { normalizeWirePhase } from './formatters'
 import { describeSaveError, restErrorParts } from './repos'
-import { unitFailingTarget } from './workstreams'
+import { cardHeads, unitFailingSet } from './workstreams'
 
 /** The pinned identity of one countersign (`POST /countersign` minus `why` / `confirmed` / `idempotency_key`). */
 export interface CountersignRequest {
@@ -64,23 +64,23 @@ function workstreamOf(v: unknown): string | null | false {
 
 const safeCards = (ids: readonly string[], current: ReadonlySet<string>) => ids.every(id => isSafeId(id) && current.has(id))
 
-// The failing set of an open Unit's settled current round and that round's card ids, else null.
+// The failing set of an open Unit's settled current round, the cards it covers and that round's card ids, else null.
 function openTarget(unit: RequestUnit, panels: readonly PublishPanel[] | null | undefined) {
   const current = isOpenUnit(unit) ? settledRoundIds(unit) : null
-  const t = current ? unitFailingTarget(unit, panels ? [...panels] : null) : null
-  return t && current ? { t, current } : null
+  const f = current ? unitFailingSet(unit, panels ? [...panels] : null) : null
+  return f && current ? { t: f.target, covered: f.covered, current } : null
 }
 
-// One full head SHA, a safe repo, and safe card / panel ids that all belong to the current round.
-const isSafeTarget = (t: CountersignTarget, current: ReadonlySet<string>) =>
-  t.heads.length === 1 && isRepoPath(t.repo) && safeCards(t.cardIds, current) && (t.panelId === null || isSafeId(t.panelId))
+// One full head SHA every covered card names, a safe repo, and safe card / panel ids that all belong to the current round.
+const isSafeTarget = (t: CountersignTarget, covered: readonly Card[], current: ReadonlySet<string>) =>
+  t.heads.length === 1 && covered.every(c => cardHeads(c).length > 0) && isRepoPath(t.repo) && safeCards(t.cardIds, current) && (t.panelId === null || isSafeId(t.panelId))
 
 /** The countersign target of `unit`'s settled current-round failing set, else null (the action is then omitted). */
 export function countersignRequest(unit: RequestUnit, panels: readonly PublishPanel[] | null | undefined, workstream: unknown): CountersignRequest | null {
   const open = openTarget(unit, panels)
   const ws = workstreamOf(workstream)
   const t = open?.t
-  if (!open || !t || ws === false || !posInt(t.changeId) || !isSafeTarget(t, open.current)) return null
+  if (!open || !t || ws === false || !posInt(t.changeId) || !isSafeTarget(t, open.covered, open.current)) return null
   return { repo: t.repo, change_id: t.changeId, expected_head_sha: t.heads[0]!, verify_card_ids: [...t.cardIds], panel_id: t.panelId, workstream: ws }
 }
 
@@ -116,7 +116,7 @@ export interface CountersignSuccess {
 
 const DECISION_ID_RE = /^d_[A-Za-z0-9]{1,64}$/
 
-const decisionId = (v: unknown) => (typeof v === 'string' && DECISION_ID_RE.test(v) ? v : null)
+const decisionId = (v: unknown) => (typeof v === 'string' && DECISION_ID_RE.test(v) && barrierStr(v) === v ? v : null)
 
 /** `201` / `200` answer: settled pre-land, or reconciled as merged (an out-of-band merge at the countersigned head). */
 export function countersignSuccess(res: unknown): CountersignSuccess {

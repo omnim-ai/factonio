@@ -7880,7 +7880,7 @@ function failingTarget(key, cards, panels) {
     return null;
   return { target: { ...change, cardIds: failing.cardIds, panelId: failing.panelId, heads: [...new Set(failing.covered.flatMap(cardHeads))] }, covered: failing.covered };
 }
-var unitFailingTarget = (unit, panels) => failingTarget(unit.key, unit.cards, panels)?.target ?? null;
+var unitFailingSet = (unit, panels) => failingTarget(unit.key, unit.cards, panels);
 function unitCountersign(key, cards, rows, panels) {
   const f = failingTarget(key, cards, panels);
   return f ? { key, covered: f.covered, countersign: countersignForUnit(f.target, rows) } : { key, covered: [], countersign: null };
@@ -13809,15 +13809,15 @@ function workstreamOf(v) {
 var safeCards = (ids, current) => ids.every((id) => isSafeId(id) && current.has(id));
 function openTarget(unit, panels) {
   const current = isOpenUnit2(unit) ? settledRoundIds(unit) : null;
-  const t = current ? unitFailingTarget(unit, panels ? [...panels] : null) : null;
-  return t && current ? { t, current } : null;
+  const f = current ? unitFailingSet(unit, panels ? [...panels] : null) : null;
+  return f && current ? { t: f.target, covered: f.covered, current } : null;
 }
-var isSafeTarget = (t, current) => t.heads.length === 1 && isRepoPath(t.repo) && safeCards(t.cardIds, current) && (t.panelId === null || isSafeId(t.panelId));
+var isSafeTarget = (t, covered, current) => t.heads.length === 1 && covered.every((c) => cardHeads(c).length > 0) && isRepoPath(t.repo) && safeCards(t.cardIds, current) && (t.panelId === null || isSafeId(t.panelId));
 function countersignRequest(unit, panels, workstream) {
   const open = openTarget(unit, panels);
   const ws = workstreamOf(workstream);
   const t = open?.t;
-  if (!open || !t || ws === false || !posInt(t.changeId) || !isSafeTarget(t, open.current))
+  if (!open || !t || ws === false || !posInt(t.changeId) || !isSafeTarget(t, open.covered, open.current))
     return null;
   return { repo: t.repo, change_id: t.changeId, expected_head_sha: t.heads[0], verify_card_ids: [...t.cardIds], panel_id: t.panelId, workstream: ws };
 }
@@ -13841,7 +13841,7 @@ function countersignCovers2(req, cards) {
   return req.panel_id ? [...ordered, "Verification Panel"] : ordered;
 }
 var DECISION_ID_RE = /^d_[A-Za-z0-9]{1,64}$/;
-var decisionId = (v) => typeof v === "string" && DECISION_ID_RE.test(v) ? v : null;
+var decisionId = (v) => typeof v === "string" && DECISION_ID_RE.test(v) && barrierStr(v) === v ? v : null;
 function countersignSuccess(res) {
   const merged = fieldOf(fieldOf(res, "reconciled"), "merged") === true;
   return { title: merged ? "Countersigned and reconciled as merged" : "Rejection countersigned", id: decisionId(fieldOf(fieldOf(res, "countersign"), "id")) };
@@ -14450,14 +14450,20 @@ function triggerBar(onOpen) {
   });
 }
 var targetOf = (req, covers) => req ? { key: countersignTargetKey(req), req, covers } : null;
-async function attemptCountersign(ctx, body, key) {
+async function attemptCountersign(ctx, body, idempotencyKey, target) {
   try {
-    return { ok: true, success: countersignSuccess(await postCountersign(ctx, body, key)) };
+    return { key: target.key, ok: true, success: countersignSuccess(await postCountersign(ctx, body, idempotencyKey)) };
   } catch (err) {
-    return { ok: false, failure: countersignFailure(err) };
+    return { key: target.key, ok: false, failure: countersignFailure(err) };
   }
 }
-var failureFor = (outcome, sent, shown) => outcome && !outcome.ok && sent?.key === shown.key ? outcome.failure : null;
+var failureFor = (outcome, shown) => outcome && !outcome.ok && outcome.key === shown.key ? outcome.failure : null;
+function shownTarget(busy, sent, current, outcome) {
+  if (busy && sent)
+    return sent;
+  return current ?? (outcome && !outcome.ok && sent?.key === outcome.key ? sent : null);
+}
+var recordedFor = (outcome, current) => outcome?.ok && (!current || current.key === outcome.key) ? outcome.success : null;
 function CountersignAction({ ctx, request, changeRef, covers, onEngage }) {
   const queryClient = useQueryClient();
   const [open, setOpen] = useState(false);
@@ -14466,15 +14472,17 @@ function CountersignAction({ ctx, request, changeRef, covers, onEngage }) {
   const [sent, setSent] = useState(null);
   const [action, run, setAction] = useAction();
   const busy = action.status === "busy";
-  const shown = busy && sent ? sent : targetOf(request, covers);
+  const current = targetOf(request, covers);
   const attempt = useDecisionAttempt();
   const outcome = action.status === "ok" ? action.result : null;
-  if (outcome?.ok)
+  const recorded = recordedFor(outcome, current);
+  if (recorded)
     return /* @__PURE__ */ jsx38("div", {
       className: "fc-sb-cs",
       "data-state": "recorded",
-      children: successBanner(outcome.success)
+      children: successBanner(recorded)
     });
+  const shown = shownTarget(busy, sent, current, outcome);
   if (!shown)
     return null;
   const ack = ackKey === shown.key;
@@ -14484,7 +14492,7 @@ function CountersignAction({ ctx, request, changeRef, covers, onEngage }) {
     const body = countersignBody(shown.req, why);
     const key = attempt.keyFor(body);
     setSent(shown);
-    const res = await run(() => attemptCountersign(ctx, body, key));
+    const res = await run(() => attemptCountersign(ctx, body, key, shown));
     if (res.ok && res.result.ok) {
       attempt.clear();
       invalidateKeys(queryClient, COUNTERSIGN_INVALIDATE);
@@ -14497,7 +14505,7 @@ function CountersignAction({ ctx, request, changeRef, covers, onEngage }) {
     setAction({ status: "idle" });
   };
   const setAck = (on) => setAckKey(on ? shown.key : null);
-  const body = open ? confirmForm({ req: shown.req, changeRef, covers: shown.covers, why, ack, busy, failure: failureFor(outcome, sent, shown), setWhy, setAck, send, cancel }) : triggerBar(() => {
+  const body = open ? confirmForm({ req: shown.req, changeRef, covers: shown.covers, why, ack, busy, failure: failureFor(outcome, shown), setWhy, setAck, send, cancel }) : triggerBar(() => {
     onEngage?.();
     setOpen(true);
   });

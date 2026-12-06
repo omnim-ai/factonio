@@ -581,6 +581,61 @@ describe('owner Countersign action', () => {
     expect(csPosts(m).map(b => [b['expected_head_sha'], b['verify_card_ids']])).toEqual([[HEAD, ['d30']]])
   })
 
+  test('a late old-target success after a newer rejected round shows the new target, not the old success', async () => {
+    const gate = deferred<unknown>()
+    let answer: RestHandler = () => gate.promise
+    const { m, tree } = ready((path, o) => answer(path, o))
+    const sent = fire({ node: act(tree, 'countersign-confirm'), anc: [] })
+    env.queryData = { ...env.queryData, cards: csAnswer(NEXT_ROUND, {}) }
+    gate.resolve({ ok: true, countersign: { id: 'd_old' } })
+    await Promise.all(sent.results)
+    let t = m.render()
+    expect(normText(csBlock(t))).not.toContain('countersigned')
+    expect([normText(get(drawer(t), hasCls('fc-sb-cs-facts'))), field(t, 'countersign-ack').props['checked'], act(t, 'countersign-confirm').props['disabled']]).toEqual(['Change #30 Head ddddddd Covers Code Check', false, true])
+    typeIn(field(t, 'countersign-ack'), { checked: true })
+    answer = () => ({ ok: true, countersign: { id: 'd_new' } })
+    await press(m.render(), 'countersign-confirm')
+    t = m.render()
+    expect(normText(csBlock(t))).toBe('Rejection countersigned d_new logged to the Decision Trail.')
+    expect(csPosts(m).map(b => b['expected_head_sha'])).toEqual([HEAD, HEAD2])
+  })
+
+  test('a completed success keeps its banner as its target settles; a later rejected round brings back a fresh action', async () => {
+    const { m, tree } = ready(() => ({ ok: true, countersign: { id: 'd_cs3000000001' } }))
+    await press(tree, 'countersign-confirm')
+    env.queryData = { ...env.queryData, cards: csAnswer(CS_CARDS, { governing_trail: [CS_ROW] }) }
+    expect(normText(csBlock(m.render()))).toBe('Rejection countersigned d_cs3000000001 logged to the Decision Trail.')
+    env.queryData = { ...env.queryData, cards: csAnswer(NEXT_ROUND, { governing_trail: [CS_ROW] }) }
+    const t = m.render()
+    expect(normText(csBlock(t))).not.toContain('countersigned')
+    expect([normText(get(drawer(t), hasCls('fc-sb-cs-facts'))), field(t, 'countersign-ack').props['checked']]).toEqual(['Change #30 Head ddddddd Covers Code Check', false])
+  })
+
+  test('a failed 503 stays replayable with its pinned target and key after a refresh shows the Unit countersigned', async () => {
+    const countersigned = () => { env.queryData = { ...env.queryData, cards: csAnswer(CS_CARDS, { governing_trail: [CS_ROW] }) } }
+    for (const end of ['cancel', 'replay'] as const) {
+      let answer: RestHandler = rejectWith(503, { detail: 'Countersign recorded; reconciliation write failed.' })
+      const { m, tree } = ready((path, o) => answer(path, o))
+      await press(tree, 'countersign-confirm')
+      countersigned()
+      let t = m.render()
+      expect(normText(get(drawer(t), hasCls('fc-banner')))).toBe('Not recorded (503). Countersign recorded; reconciliation write failed. Your rationale is kept.')
+      expect([normText(get(drawer(t), hasCls('fc-sb-cs-facts'))), field(t, 'countersign-why').props['value'], field(t, 'countersign-ack').props['checked'], normText(act(t, 'countersign-confirm'))]).toEqual(['Change #30 Head ccccccc Covers Code Check', 'Parser is behind a feature flag.', true, 'Retry countersign'])
+      if (end === 'cancel') {
+        fire({ node: act(t, 'countersign-cancel'), anc: [] })
+        t = m.render()
+        expect([csBlock(t), find(drawer(t), byAttr('data-action', 'countersign-open'))]).toEqual([null, null])
+        expect(csPosts(m).length).toBe(1)
+        continue
+      }
+      answer = () => ({ ok: true, countersign: { id: 'd_cs3000000001' }, reconciled: null })
+      await press(t, 'countersign-confirm')
+      expect(normText(csBlock(m.render()))).toBe('Rejection countersigned d_cs3000000001 logged to the Decision Trail.')
+      const [first, replay] = csPosts(m)
+      expect([replay?.['idempotency_key'], replay?.['expected_head_sha'], replay?.['verify_card_ids']]).toEqual([first?.['idempotency_key'], HEAD, ['d30']])
+    }
+  })
+
   test('success invalidates the scoped summary-mode cards and trail at once', async () => {
     const summary = { workstreams: [{ workstream: CS, repo: 'acme/api', mode: 'feature', state: 'attention', card_count: 3, running_count: 0, units: [] }], counts: { unresolved_attention: 1, total_cards: 3 } }
     env.queryData = { workstreams: { data: summary, isLoading: false, isError: false }, 'workstream-cards': csAnswer(CS_CARDS, {}), 'workstream-trail': { data: { decisions: [] }, isLoading: false, isError: false } }

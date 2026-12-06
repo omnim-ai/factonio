@@ -8,8 +8,8 @@ import { countersignBody, countersignFailure, countersignRecordView, countersign
 import type { CountersignBody, CountersignFailure, CountersignRequest, CountersignSuccess } from '../../pure/countersignRequest'
 import type { TrailDecision } from '../../types/domain'
 
-/** One `POST /countersign` attempt: recorded, or refused / unreachable (never thrown, so the 409 body survives). */
-type Outcome = { ok: true; success: CountersignSuccess } | { ok: false; failure: CountersignFailure }
+/** One `POST /countersign` attempt for target `key`: recorded, or refused / unreachable (never thrown, so the 409 body survives). */
+type Outcome = { key: string } & ({ ok: true; success: CountersignSuccess } | { ok: false; failure: CountersignFailure })
 
 interface FormView {
   req: CountersignRequest
@@ -110,22 +110,33 @@ interface Target { key: string; req: CountersignRequest; covers: readonly string
 
 const targetOf = (req: CountersignRequest | null, covers: readonly string[]): Target | null => (req ? { key: countersignTargetKey(req), req, covers } : null)
 
-async function attemptCountersign(ctx: PluginContext, body: CountersignBody, key: string): Promise<Outcome> {
+async function attemptCountersign(ctx: PluginContext, body: CountersignBody, idempotencyKey: string, target: Target): Promise<Outcome> {
   try {
-    return { ok: true, success: countersignSuccess(await postCountersign(ctx, body, key)) }
+    return { key: target.key, ok: true, success: countersignSuccess(await postCountersign(ctx, body, idempotencyKey)) }
   } catch (err) {
-    return { ok: false, failure: countersignFailure(err) }
+    return { key: target.key, ok: false, failure: countersignFailure(err) }
   }
 }
 
 // A refusal only describes the target it was sent for.
-const failureFor = (outcome: Outcome | null, sent: Target | null, shown: Target) => (outcome && !outcome.ok && sent?.key === shown.key ? outcome.failure : null)
+const failureFor = (outcome: Outcome | null, shown: Target) => (outcome && !outcome.ok && outcome.key === shown.key ? outcome.failure : null)
+
+// The target to show: the in-flight one; else the current one; else (the Unit refreshed to countersigned, e.g. after a
+// 503 that committed the countersign but not its reconciliation) the failed attempt's own snapshot, for an explicit replay.
+function shownTarget(busy: boolean, sent: Target | null, current: Target | null, outcome: Outcome | null): Target | null {
+  if (busy && sent) return sent
+  return current ?? (outcome && !outcome.ok && sent?.key === outcome.key ? sent : null)
+}
+
+// Success is shown only while no other target is current (the same one, or the Unit settled).
+const recordedFor = (outcome: Outcome | null, current: Target | null) => (outcome?.ok && (!current || current.key === outcome.key) ? outcome.success : null)
 
 /** The owner Countersign of a rejected / inconclusive round: one inline confirmation with a required rationale and a
  *  single-flight `POST /countersign` whose idempotency key is reused on retry until success, cancel or an edit.
  *  The acknowledgment and a shown failure bind to the target identity, and the key to the posted body: a refresh to
  *  another head, failing set or panel unchecks the acknowledgment and posts under a fresh key (the rationale draft is
- *  kept); an in-flight submission keeps showing the exact target it sent. */
+ *  kept); an in-flight submission keeps showing the exact target it sent. Success binds to its target too, and a failed
+ *  attempt stays replayable (same key) after a refresh shows the Unit countersigned, until Cancel or a successful replay. */
 export function CountersignAction({ ctx, request, changeRef, covers, onEngage }: CountersignActionProps) {
   const queryClient = useQueryClient()
   const [open, setOpen] = useState(false)
@@ -134,10 +145,12 @@ export function CountersignAction({ ctx, request, changeRef, covers, onEngage }:
   const [sent, setSent] = useState<Target | null>(null)
   const [action, run, setAction] = useAction<Outcome>()
   const busy = action.status === 'busy'
-  const shown = busy && sent ? sent : targetOf(request, covers)
+  const current = targetOf(request, covers)
   const attempt = useDecisionAttempt()
   const outcome = action.status === 'ok' ? action.result : null
-  if (outcome?.ok) return <div className="fc-sb-cs" data-state="recorded">{successBanner(outcome.success)}</div>
+  const recorded = recordedFor(outcome, current)
+  if (recorded) return <div className="fc-sb-cs" data-state="recorded">{successBanner(recorded)}</div>
+  const shown = shownTarget(busy, sent, current, outcome)
   if (!shown) return null
   const ack = ackKey === shown.key
   const send = async () => {
@@ -145,7 +158,7 @@ export function CountersignAction({ ctx, request, changeRef, covers, onEngage }:
     const body = countersignBody(shown.req, why)
     const key = attempt.keyFor(body)
     setSent(shown)
-    const res = await run(() => attemptCountersign(ctx, body, key))
+    const res = await run(() => attemptCountersign(ctx, body, key, shown))
     if (res.ok && res.result.ok) {
       attempt.clear()
       invalidateKeys(queryClient, COUNTERSIGN_INVALIDATE)
@@ -154,7 +167,7 @@ export function CountersignAction({ ctx, request, changeRef, covers, onEngage }:
   const cancel = () => { attempt.clear(); setOpen(false); setAckKey(null); setAction({ status: 'idle' }) }
   const setAck = (on: boolean) => setAckKey(on ? shown.key : null)
   const body = open
-    ? confirmForm({ req: shown.req, changeRef, covers: shown.covers, why, ack, busy, failure: failureFor(outcome, sent, shown), setWhy, setAck, send, cancel })
+    ? confirmForm({ req: shown.req, changeRef, covers: shown.covers, why, ack, busy, failure: failureFor(outcome, shown), setWhy, setAck, send, cancel })
     : triggerBar(() => { onEngage?.(); setOpen(true) })
   return <div className="fc-sb-cs" data-state={open ? 'confirm' : 'idle'} onClick={stopClick}>{body}</div>
 }

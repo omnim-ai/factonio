@@ -543,7 +543,7 @@ function unitPanelHold(rounds: readonly UnitRound[], panels: UnitPanels) {
 // --- Owner countersigns (`workstream_summary.countersigned_card_ids`) ---------
 
 // The full head SHAs a card's `pr` / `local_target` name.
-const cardHeads = (c: Card) => [fullSha(fieldOf(c.pr, 'head_sha')), fullSha(fieldOf(c.local_target, 'head_sha'))].filter((h): h is string => !!h)
+export const cardHeads = (c: Card) => [fullSha(fieldOf(c.pr, 'head_sha')), fullSha(fieldOf(c.local_target, 'head_sha'))].filter((h): h is string => !!h)
 
 // The Change a PR unit (its number) or a local unit (its branch; repo from a local target) is pinned to.
 function unitChange(key: string, cards: readonly Card[]): Pick<CountersignTarget, 'repo' | 'changeId'> | null {
@@ -589,7 +589,11 @@ function failingTarget(key: string, cards: Card[], panels: UnitPanels): { target
 
 /** The Unit's settled current-round failing set (the one an owner countersign must name), else null. */
 export const unitFailingTarget = (unit: Pick<Unit, 'key' | 'cards'>, panels: UnitPanels): CountersignTarget | null =>
-  failingTarget(unit.key, unit.cards, panels)?.target ?? null
+  unitFailingSet(unit, panels)?.target ?? null
+
+/** The Unit's settled current-round failing set and the cards it covers (failing cards plus failing panel lanes), else null. */
+export const unitFailingSet = (unit: Pick<Unit, 'key' | 'cards'>, panels: UnitPanels): { target: CountersignTarget; covered: Card[] } | null =>
+  failingTarget(unit.key, unit.cards, panels)
 
 function unitCountersign(key: string, cards: Card[], rows: readonly TrailDecision[], panels: UnitPanels) {
   const f = failingTarget(key, cards, panels)
