@@ -126,42 +126,51 @@ function mergedLandingMs(row: TrailDecision, vetoed: Set<unknown>): number | nul
   return landingTsMs(row.ts)
 }
 
-function latestCardEndSeconds(cards: readonly CompletionCard[]): number | null {
-  let end: number | null = null
+// Every finite double is an integer multiple of 2^-1074, so `x * 2^1074` is an exact bigint: wall and active arithmetic
+// stay exact over the whole finite domain (parity with the Python `Fraction` path), never rounding or overflowing.
+const EXACT_BITS = 1074n
+const MS_UNIT = 1000n << EXACT_BITS
+
+// `x * 2^1074` exactly for a finite `x >= 0`: whole part, then the fraction (a multiple of 2^-1074) in two exact halves.
+function exactScaled(x: number): bigint {
+  const whole = Math.floor(x)
+  const hi = (x - whole) * 2 ** 1023
+  const mid = Math.floor(hi)
+  return (BigInt(whole) << EXACT_BITS) + (BigInt(mid) << 51n) + BigInt((hi - mid) * 2 ** 51)
+}
+
+const maxOrNull = (a: bigint | null, b: bigint): bigint => (a === null || b > a ? b : a)
+
+// The latest end candidate in exact `ms * 2^1074` units: card `completed_at` seconds or a landing's whole ms.
+function latestEndUnits(cards: readonly CompletionCard[], rows: readonly TrailDecision[]): bigint | null {
+  let end: bigint | null = null
   for (const c of cards) {
     const done = positiveTs(c.completed_at)
-    if (done !== null) end = Math.max(end ?? done, done)
+    if (done !== null) end = maxOrNull(end, exactScaled(done) * 1000n)
   }
-  return end
-}
-
-function latestLandingMs(rows: readonly TrailDecision[]): number | null {
   const vetoed = supersededIds(rows)
-  let end: number | null = null
   for (const row of rows) {
     const ms = mergedLandingMs(row, vetoed)
-    if (ms !== null) end = Math.max(end ?? ms, ms)
+    if (ms !== null) end = maxOrNull(end, BigInt(ms) << EXACT_BITS)
   }
   return end
 }
 
-// floor(max(0, end_ms - start_ms) / 1000) per the spec, always finite. When a card time overflows ms scaling, fall
-// back to seconds: a card end that large dominates every 4-digit-year landing, and a start that large precedes none.
-function wallSecondsBetween(startSec: number, cardEndSec: number | null, landingMs: number | null): number | null {
-  if (cardEndSec === null && landingMs === null) return null
-  const cardEnd = cardEndSec ?? Number.NEGATIVE_INFINITY
-  const ms = Math.max(cardEnd * 1000, landingMs ?? Number.NEGATIVE_INFINITY) - startSec * 1000
-  return Number.isFinite(ms) ? Math.floor(Math.max(0, ms) / 1000) : Math.floor(Math.max(0, cardEnd - startSec))
+// floor(max(0, end_ms - start_ms) / 1000) per the spec, exact; null without an end.
+function wallSecondsBetween(startSec: number, endUnits: bigint | null): number | null {
+  if (endUnits === null) return null
+  const span = endUnits - exactScaled(startSec) * 1000n
+  return span > 0n ? Number(span / MS_UNIT) : 0
 }
 
-// The floored sum, or null when no card qualifies or the float sum overflows.
+// floor of the exact sum, or null when no card qualifies or it exceeds the largest finite number.
 function completionActiveSeconds(cards: readonly CompletionCard[]): number | null {
-  let sum: number | null = null
+  let sum: bigint | null = null
   for (const c of cards) {
     const active = durationOrNull(c.active_duration_seconds)
-    if (active !== null) sum = (sum ?? 0) + active
+    if (active !== null) sum = (sum ?? 0n) + exactScaled(active)
   }
-  return sum === null ? null : durationOrNull(Math.floor(sum))
+  return sum === null ? null : durationOrNull(Number(sum >> EXACT_BITS))
 }
 
 /** The measurement contract (spec `completion duration`): wall = floor((latest card `completed_at` or unsuperseded
@@ -172,7 +181,7 @@ export function workstreamCompletion(cards: readonly CompletionCard[], rows: rea
     const created = positiveTs(c.created_at)
     if (created !== null) start = Math.min(start ?? created, created)
   }
-  const wallSeconds = start === null || rows === null ? null : wallSecondsBetween(start, latestCardEndSeconds(cards), latestLandingMs(rows))
+  const wallSeconds = start === null || rows === null ? null : wallSecondsBetween(start, latestEndUnits(cards, rows))
   return { wallSeconds, activeSeconds: completionActiveSeconds(cards) }
 }
 

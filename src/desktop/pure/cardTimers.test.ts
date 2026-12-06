@@ -247,10 +247,37 @@ describe('workstreamCompletion', () => {
     expect(workstreamCompletion([{ created_at: 1e306 }], GOLD_ROWS).wallSeconds).toBe(0)
     expect(workstreamCompletion([{ created_at: 1e306 }, { completed_at: -1 }], [land('x', '9999-12-31T23:59:59Z')]).wallSeconds).toBe(0)
   })
-  test('wall uses the spec ms arithmetic (parity with Python), not a seconds difference', () => {
-    // 1.4 - 0.4 = 0.9999999999999999 s, but 1400 - 400 = 1000 ms.
-    expect(workstreamCompletion([{ created_at: 0.4, completed_at: 1.4 }], []).wallSeconds).toBe(1)
+  test('wall is exact over the doubles (parity with Python `Fraction`), never rounded by float scaling', () => {
+    // The doubles 1.4 and 0.4 differ by just under 1s exactly, though 1.4 * 1000 - 0.4 * 1000 rounds to 1000.
+    expect(workstreamCompletion([{ created_at: 0.4, completed_at: 1.4 }], []).wallSeconds).toBe(0)
     expect(workstreamCompletion([...GOLD_CARDS].reverse(), []).wallSeconds).toBe(1231)
+    // 1e14 * 1000 exceeds 2^53: float ms scaling rounds this exact 1s interval to 992ms.
+    expect(workstreamCompletion([{ created_at: 100000000000000, completed_at: 100000000000001 }], []).wallSeconds).toBe(1)
+    expect(workstreamCompletion([{ created_at: Number.MAX_SAFE_INTEGER - 1, completed_at: Number.MAX_SAFE_INTEGER }], []).wallSeconds).toBe(1)
+    expect(workstreamCompletion([{ created_at: 2 ** 53, completed_at: 2 ** 53 + 2 }], GOLD_ROWS).wallSeconds).toBe(2)
+    expect(workstreamCompletion([{ created_at: 0.25, completed_at: 1.25 }], []).wallSeconds).toBe(1)
+    expect(workstreamCompletion([{ created_at: 0.25, completed_at: 1.24 }], []).wallSeconds).toBe(0)
+    expect(workstreamCompletion([{ created_at: 5e-324, completed_at: 1 }], []).wallSeconds).toBe(0)
+    expect(workstreamCompletion([{ created_at: 5e-324, completed_at: 1 + 2 ** -52 }], []).wallSeconds).toBe(1)
+  })
+  test('a fractional card start against a whole-ms landing compares exactly', () => {
+    const at100 = (ts: string, created_at = 100.5) => workstreamCompletion([{ created_at }], [land('x', `1970-01-01T00:${ts}Z`)]).wallSeconds
+    expect(at100('01:41.499')).toBe(0)
+    expect(at100('01:41.500')).toBe(1)
+    expect(at100('01:40.499')).toBe(0)
+    expect(at100('01:42.499')).toBe(1)
+    expect(at100('01:42.500')).toBe(2)
+    // The double 100.2 is just above 100.2, so a landing at 101.200 is just under 1s later; 100.1 is just below.
+    expect(at100('01:41.200', 100.2)).toBe(0)
+    expect(at100('01:41.201', 100.2)).toBe(1)
+    expect(at100('01:41.099', 100.1)).toBe(0)
+    expect(at100('01:41.100', 100.1)).toBe(1)
+    expect(at100('01:41.100', 100.125)).toBe(0)
+    expect(at100('01:41.125', 100.125)).toBe(1)
+    expect(workstreamCompletion([{ created_at: 100.5, completed_at: 101.4 }], [land('x', '1970-01-01T00:01:41.500Z')]).wallSeconds).toBe(1)
+    expect(workstreamCompletion([{ created_at: 100.5, completed_at: 101.6 }], [land('x', '1970-01-01T00:01:41.400Z')]).wallSeconds).toBe(1)
+    expect(workstreamCompletion([{ created_at: 1, completed_at: 2.5 }], [land('x', '1969-12-31T23:59:59Z')]).wallSeconds).toBe(1)
+    expect(workstreamCompletion([{ created_at: 1 }], [land('x', '1969-12-31T23:59:59Z')]).wallSeconds).toBe(0)
   })
   test('the Done header of huge equal card times reads 0s, and of an overflowing active sum omits Active', () => {
     const done = { text: 'Done', tone: 'ok', running: false } as const
@@ -263,6 +290,14 @@ describe('workstreamCompletion', () => {
     expect(workstreamCompletion([{ active_duration_seconds: 1e308 }, { active_duration_seconds: 1e308 }], []).activeSeconds).toBeNull()
     expect(workstreamCompletion([{ active_duration_seconds: 1e308 }, { active_duration_seconds: 5 }], []).activeSeconds).toBe(1e308)
     expect(workstreamCompletion([{ active_duration_seconds: Number.MAX_VALUE }], []).activeSeconds).toBe(Number.MAX_VALUE)
+  })
+  test('the active sum is floored exactly (parity with Python `Fraction`), not as a rounded float sum', () => {
+    const active = (...xs: number[]) => workstreamCompletion(xs.map(a => ({ active_duration_seconds: a })), []).activeSeconds
+    expect(active(0.7, 0.1, 0.2)).toBe(0)
+    expect(active(1 - 2 ** -53, 2 ** -54)).toBe(0)
+    expect(active(0.25, 0.75)).toBe(1)
+    expect(active(0.5, 2.5, 5e-324)).toBe(3)
+    expect(active(2 ** 53, 1, 1)).toBe(2 ** 53 + 2)
   })
   test('the earliest start and latest end win regardless of order', () => {
     const rev = [...GOLD_CARDS].reverse()
