@@ -648,6 +648,133 @@ class TestCountersignLandFlow(unittest.TestCase):
         self.assertEqual((landed["merged"], landed["countersign_decision_id"]), (True, row["id"]),
                          "a newer passing rerun at that head restores the countersign")
 
+    def _refused_both_ways(self, marker: str) -> None:
+        """Landing and a fresh countersign both refuse (an earlier countersign, if any, never lands)."""
+        from factonio.repos.countersign import CountersignConflictError
+
+        refused = self._land()
+        self.assertEqual((refused["merged"], refused.get("countersign_decision_id")), (False, None), refused)
+        self.assertIn(marker, refused["error"])
+        with self.assertRaisesRegex(CountersignConflictError, marker) as ctx:
+            self._countersign(verify_card_ids=self.cards, idempotency_key="k-fresh")
+        self.assertEqual(ctx.exception.expected["verify_card_ids"], [])
+
+    def test_a_numbered_mechanical_only_round_needs_a_passing_replacement_mechanical_checks_receipt(self):
+        from tests._repo_fixtures import _complete
+        from tests.test_merge_method_and_ask_defaults import _spawn_row, _verify_card
+
+        passing = {"ran": True, "ok": True, "hooks_ok": True}
+        refusing: dict[str, dict[str, Any]] = {
+            "missing": {},
+            "failed": {"mechanical_checks_receipt": {**passing, "ok": False, "hooks_ok": False}},
+            "malformed": {"mechanical_checks_receipt": "passed"},
+            "null canonical masks a passing legacy": {"mechanical_checks_receipt": None, "layer_a_receipt": passing},
+            "failed legacy": {"layer_a_receipt": {**passing, "hooks_ok": False}},
+            "Behavior Check named": {"mechanical_checks_receipt": passing, "blackbox_card_id": "t_vb"},
+        }
+        for name, receipt in refusing.items():
+            with self.subTest(receipt=name):
+                self.setUp()
+                code = _verify_card("code")
+                _complete(code, "reject")
+                self.cards = [code]
+                _spawn_row(blackbox_mode="mechanical_only", verify_code_task_id=code, head_sha=_HEAD, **receipt)
+                self._refused_both_ways("Mechanical Checks receipt")
+                self.assertEqual(self._rows("countersign_rejection"), [])
+        for key in ("mechanical_checks_receipt", "layer_a_receipt"):
+            with self.subTest(control=key):
+                self.setUp()
+                code = _verify_card("code")
+                _complete(code, "reject")
+                evidence: dict[str, Any] = {key: passing}
+                _spawn_row(blackbox_mode="mechanical_only", verify_code_task_id=code, head_sha=_HEAD, **evidence)
+                row = self._countersign(verify_card_ids=[code])["countersign"]
+                self.assertEqual(row["evidence"]["verdicts"], {code: "reject"})
+                if key == "layer_a_receipt":  # a newer round of the same card with a failed receipt: prior countersign
+                    _spawn_row(blackbox_mode="mechanical_only", verify_code_task_id=code, head_sha=_HEAD,
+                               mechanical_checks_receipt={**passing, "ok": False})
+                    self.cards = [code]
+                    self._refused_both_ways("Mechanical Checks receipt")
+                    continue
+                landed = self._land()
+                self.assertEqual((landed["merged"], landed["countersign_decision_id"]), (True, row["id"]), landed)
+
+    @staticmethod
+    def _corrupt(decision_id: str, evidence_json: Any = "{not json") -> None:
+        import sqlite3
+        from contextlib import closing
+
+        from factonio.trail.store import resolve_db_path
+
+        # Simulates on-disk corruption: the append-only guard is lifted only around the fixture rewrite.
+        with closing(sqlite3.connect(resolve_db_path(None))) as conn, conn:
+            guards = conn.execute("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'decisions'"
+                                  ).fetchall()
+            for name, _ in guards:
+                conn.execute(f'DROP TRIGGER "{name}"')
+            conn.execute("UPDATE decisions SET evidence_json = ? WHERE id = ?", (evidence_json, decision_id))
+            for _, sql in guards:
+                conn.execute(sql)
+
+    def test_an_unreadable_or_unusable_referenced_mechanical_verify_receipt_fails_closed(self):
+        from factonio import trail
+        from tests._repo_fixtures import _complete
+        from tests.test_merge_method_and_ask_defaults import _spawn_row, _verify_card
+
+        def round_on_round(receipt: str) -> None:
+            ids = _verify_card("code"), _verify_card("behavior")
+            _complete(ids[0], "pass")
+            _complete(ids[1], "reject")
+            self.cards = [ids[1]]
+            _spawn_row(verify_code_task_id=ids[0], verify_behavior_task_id=ids[1], head_sha=_HEAD,
+                       mechanical_verify_decision_id=receipt)
+
+        def round_on_card(receipt: str) -> None:
+            ids = _verify_card("code"), _verify_card("behavior")
+            _complete(ids[0], "pass", mechanical_verify_receipt=receipt)
+            _complete(ids[1], "reject")
+            self.cards = [ids[1]]
+            _spawn_row(verify_code_task_id=ids[0], verify_behavior_task_id=ids[1], head_sha=_HEAD)
+
+        def other_head() -> str:
+            return str(self._receipt_row(head_sha="b" * 40)["id"])
+
+        faults: dict[str, Any] = {
+            "invalid JSON": lambda rid: self._corrupt(rid),
+            "non-object JSON": lambda rid: self._corrupt(rid, "[1, 2]"),
+            "empty evidence": lambda rid: self._corrupt(rid, ""),
+            "superseded": lambda rid: trail.log_decision("note", why="retracted", supersedes_id=rid),
+        }
+        for seed in (round_on_round, round_on_card):
+            for name, fault in faults.items():
+                for prior in (False, True):
+                    with self.subTest(reference=seed.__name__, fault=name, prior_countersign=prior):
+                        self.setUp()
+                        rid = str(self._receipt_row()["id"])
+                        seed(rid)
+                        if prior:
+                            self._countersign(verify_card_ids=self.cards)
+                        fault(rid)
+                        self._refused_both_ways("Mechanical Verification")
+                        self.assertEqual({r["result"] for r in self._rows("land_change")}, {"refused"})
+        for name, ref in (("missing", lambda: "d_missing"), ("another head", other_head)):
+            with self.subTest(reference=name):
+                self.setUp()
+                round_on_round(ref())
+                self._refused_both_ways("Mechanical Verification")
+        with self.subTest(unreferenced="corrupt receipt of the workstream"):
+            self.setUp()
+            round_on_round(str(self._receipt_row()["id"]))
+            self._countersign(verify_card_ids=self.cards)
+            self._corrupt(str(self._receipt_row(workstream="t-m", pr_number=_PR + 1)["id"]))
+            self._refused_both_ways("unreadable evidence")
+        with self.subTest(control="referenced passing receipt"):
+            self.setUp()
+            round_on_card(str(self._receipt_row()["id"]))
+            row = self._countersign(verify_card_ids=self.cards)["countersign"]
+            landed = self._land()
+            self.assertEqual((landed["merged"], landed["countersign_decision_id"]), (True, row["id"]), landed)
+
     def test_a_rejecting_panel_is_countersigned_by_its_panel_id(self):
         from factonio.repos.countersign import CountersignConflictError
         from tests._repo_fixtures import _complete

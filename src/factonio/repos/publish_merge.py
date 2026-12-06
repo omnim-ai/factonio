@@ -37,6 +37,7 @@ from ..trail.countersign import (
     countersign_covers,
     find_countersigns,
     latest_mechanical_verify_receipts,
+    mechanical_verify_rows,
     merged_landing,
 )
 from ..foundation.validators import (
@@ -55,6 +56,7 @@ from ..verification.panel import (
     explicit_verify_verdict,
     load_panel_lanes,
     local_branch_verification_status,
+    parse_json_dict,
     parse_panel_tag,
     summarize_panel,
     valid_mechanical_checks_receipt,
@@ -580,7 +582,17 @@ def _standard_round_outcome(evidence: Mapping[str, Any], cards: CardRuns) -> Ver
         return VerifyOutcome(None)
     if len(verdicts) != len(refusals):
         return VerifyOutcome(refusals[0])
+    if lanes == ["code"] and not _replaces_behavior_check(evidence):
+        return VerifyOutcome(f"{refusals[0]}; the Mechanical Checks receipt replacing its Behavior Check is missing, "
+                             "malformed or not passing")
     return VerifyOutcome(refusals[0], verdicts=verdicts, workstreams=tuple(sorted(workstreams - {""})))
+
+
+def _replaces_behavior_check(ev: Mapping[str, Any]) -> bool:
+    """Whether a ``mechanical_only`` round's evidence names no Behavior Check card and carries a passing
+    `valid_mechanical_checks_receipt` (canonical ``mechanical_checks_receipt``, else legacy ``layer_a_receipt``)."""
+    return (_first_id(ev, (*_LANE_KEYS["behavior"], "behavior_card_id", "blackbox_card_id")) is None
+            and valid_mechanical_checks_receipt(canonical_or_legacy(ev, "mechanical_checks_receipt", "layer_a_receipt")))
 
 
 _LEGACY_REQUIRED_PHASES = (("verify-code", "Code Check"), ("verify-behavior", "Behavior Check"))
@@ -759,8 +771,10 @@ def verify_state_outcome(
         return VerifyOutcome(f"Verification is pending: card(s) {', '.join(active)} are still active")
     bind = _head_binding(head_sha, allow_patch_continuity=allow_patch_continuity, cwd=cwd, base_branch=base_branch)
     if row is not None:
-        return _mechanical_verify_hold(_active_round_outcome(row, mine, bind), full_repo, pr_number,
-                                       live_head=head_sha, base_branch=base_branch)
+        outcome = _active_round_outcome(row, mine, bind)
+        refs = _receipt_refs(row["evidence"], [r for t, r in mine if str(t["id"]) in _round_card_ids(row["evidence"])])
+        return _mechanical_verify_hold(outcome, full_repo, pr_number, live_head=head_sha, base_branch=base_branch,
+                                       refs=refs, workstreams=(str(row.get("workstream") or ""), *outcome.workstreams))
     panels = _card_panel_ids(mine)
     if panels:
         return VerifyOutcome(f"Verification panel(s) {', '.join(panels)} have no active spawn_verify roster for this "
@@ -768,6 +782,45 @@ def verify_state_outcome(
     if not mine:
         return VerifyOutcome(None)
     return VerifyOutcome(_newest_per_phase_refusal(mine) or _legacy_head_refusal(mine, bind))
+
+
+_RECEIPT_REF_KEYS = ("mechanical_verify_decision_id", "phase_3a_decision_id", "mechanical_verify_receipt")
+
+
+def _round_card_ids(evidence: Mapping[str, Any]) -> set[str]:
+    """Every Code / Behavior Check card id a round's evidence names (standard lanes and panel roster)."""
+    keys = (*_LANE_KEYS["code"], *_LANE_KEYS["behavior"])
+    return {str(evidence[k]) for k in keys if evidence.get(k) is not None} | set(_roster_lane_ids(evidence))
+
+
+def _receipt_refs(evidence: Mapping[str, Any], card_runs: Sequence[list[dict[str, Any]]]) -> list[str]:
+    """Every Mechanical Verification receipt id a round references: on its own evidence or on its cards' latest run
+    metadata (an embedded receipt object is not a reference; any other non-null value is, so a malformed one fails)."""
+    sources = [evidence, *(parse_json_dict(runs[-1].get("metadata")) for runs in card_runs if runs)]
+    return sorted({str(src[k]) for src in sources for k in _RECEIPT_REF_KEYS
+                   if src.get(k) is not None and not isinstance(src[k], Mapping)})
+
+
+def _receipt_integrity(full_repo: str, change_id: Any, heads: Sequence[str], base_branch: Optional[str],
+                       refs: Sequence[str], workstreams: Sequence[str]) -> Optional[str]:
+    """Why the Mechanical Verification receipts a round references (or any receipt row of its Workstreams or repo)
+    forbid a countersign: unreadable `trail.db` or evidence, or a referenced receipt that is missing, superseded or
+    not a passing receipt for this exact target at one of ``heads``; ``None`` otherwise."""
+    found = mechanical_verify_rows(refs, repo=full_repo, workstreams=workstreams)
+    if found is None:
+        return "the Mechanical Verification receipts could not be read"
+    referenced, unreadable = found
+    if unreadable:
+        return f"Mechanical Verification receipt(s) {', '.join(sorted(unreadable))} have unreadable evidence"
+    target: dict[str, Any] = {"branch": change_id} if isinstance(change_id, str) else {"pr_number": change_id}
+    mode = "local" if isinstance(change_id, str) else "pr"
+    for ref in refs:
+        row = referenced.get(ref)
+        if row is None or row["evidence"] is None or row.get("is_superseded") is not False or not any(
+                validate_mechanical_verify_receipt(row["evidence"], target_mode=mode, head_sha=head,
+                                                   base_branch=base_branch, **target)[0] for head in heads):
+            return "a Mechanical Verification receipt the round references is missing, superseded or not passing"
+    return None
 
 
 def _failing_receipt(full_repo: str, change_id: Any, head: str, base_branch: Optional[str]) -> Optional[str]:
@@ -791,13 +844,17 @@ def _failing_receipt(full_repo: str, change_id: Any, head: str, base_branch: Opt
 
 def _mechanical_verify_hold(
     outcome: VerifyOutcome, full_repo: str, change_id: Any, *, live_head: Optional[str], base_branch: Optional[str],
+    refs: Sequence[str] = (), workstreams: Sequence[str] = (),
 ) -> VerifyOutcome:
-    """``outcome`` without its failing set (and with a ``hold``) when a latest exact-target Mechanical Verification
-    receipt at the live or the round's head fails: a countersign never covers a Mechanical Verification failure."""
+    """``outcome`` without its failing set (and with a ``hold``) when a Mechanical Verification receipt the round
+    references (``refs``) or any receipt of its ``workstreams`` / repo is unusable (`_receipt_integrity`), or a latest
+    exact-target receipt at the live or the round's head fails: a countersign never covers a Mechanical Verification
+    failure."""
     if not outcome.countersignable:
         return outcome
-    for head in dict.fromkeys(h for h in (live_head, outcome.round_head_sha) if is_full_sha(h)):
-        why = _failing_receipt(full_repo, change_id, str(head).lower(), base_branch)
+    heads = [str(h).lower() for h in dict.fromkeys(h for h in (live_head, outcome.round_head_sha) if is_full_sha(h))]
+    integrity = _receipt_integrity(full_repo, change_id, heads, base_branch, refs, workstreams)
+    for why in (integrity, *(_failing_receipt(full_repo, change_id, head, base_branch) for head in heads)):
         if why is not None:
             return VerifyOutcome(outcome.refusal, hold=f"A countersign never covers a Mechanical Verification "
                                  f"failure: {why}", round_head_sha=outcome.round_head_sha)
@@ -1241,10 +1298,8 @@ def _local_mechanical_checks_pass(code_ids: set[str], *, branch: str, base_branc
         raw = row.get("evidence")
         ev: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
         if ev.get("blackbox_mode") in BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY and _first_id(ev, _LANE_KEYS["code"]) in code_ids:
-            return (_first_id(ev, (*_LANE_KEYS["behavior"], "behavior_card_id", "blackbox_card_id")) is None
-                    and (ev.get("branch"), ev.get("base_branch"), ev.get("head_sha")) == (branch, base_branch, sha)
-                    and valid_mechanical_checks_receipt(canonical_or_legacy(ev, "mechanical_checks_receipt",
-                                                                            "layer_a_receipt")))
+            return ((ev.get("branch"), ev.get("base_branch"), ev.get("head_sha")) == (branch, base_branch, sha)
+                    and _replaces_behavior_check(ev))
     return False
 
 
@@ -1258,14 +1313,30 @@ def local_verify_outcome(
         return VerifyOutcome(None)
     if target_base != status.get("base_branch"):
         return VerifyOutcome(refusal)
-    _, tasks, _ = query_local_verify_cards(resolve_kanban_db_path(), branch=branch, workstream=workstream)
+    _, tasks, runs = query_local_verify_cards(resolve_kanban_db_path(), branch=branch, workstream=workstream)
 
     def mechanical(code_ids: set[str]) -> bool:
         return _local_mechanical_checks_pass(code_ids, branch=branch, base_branch=target_base, sha=sha,
                                             workstream=workstream)
 
     outcome = replace(_local_failing_outcome(refusal, status, tasks, mechanical), round_head_sha=sha)
-    return _mechanical_verify_hold(outcome, full_repo, branch, live_head=sha, base_branch=target_base)
+    lane_ids = {str(lane.get("task_id")) for lane in status.get("lanes") or [] if isinstance(lane, Mapping)}
+    refs = _receipt_refs(_local_round_evidence(lane_ids, branch=branch, workstream=workstream),
+                         [runs.get(card, []) for card in sorted(lane_ids)])
+    return _mechanical_verify_hold(outcome, full_repo, branch, live_head=sha, base_branch=target_base, refs=refs,
+                                   workstreams=(workstream or "", *outcome.workstreams))
+
+
+def _local_round_evidence(lane_ids: set[str], *, branch: str, workstream: Optional[str]) -> Mapping[str, Any]:
+    """Evidence of the newest unsuperseded ``spawn_verify`` row of ``branch`` naming one of ``lane_ids`` (``{}``
+    when there is none; an unreadable `trail.db` is caught by `_receipt_integrity`)."""
+    rows = query_decisions_by_name_safe("spawn_verify", workstream=workstream or None, phase="verify",
+                                        include_superseded=False)
+    for row in rows or []:
+        ev = row.get("evidence")
+        if isinstance(ev, Mapping) and ev.get("branch") == branch and _round_card_ids(ev) & lane_ids:
+            return ev
+    return {}
 
 
 def _publish_verification_refusal(

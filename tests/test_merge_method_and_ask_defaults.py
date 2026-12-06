@@ -881,6 +881,9 @@ class TestMergePrHardening(unittest.TestCase):
         self.assertEqual((dict(out.verdicts), out.panel_id, out.round_head_sha, out.workstreams),
                          ({code: "reject", behavior: "inconclusive"}, None, SHA, ("t-m",)))
         _spawn_row(verify_code_task_id=code, blackbox_mode="mechanical_only")
+        self.assertFalse(outcome().countersignable, "no Mechanical Checks receipt replaces the Behavior Check")
+        _spawn_row(verify_code_task_id=code, blackbox_mode="mechanical_only",
+                   mechanical_checks_receipt={"ran": True, "ok": True, "hooks_ok": True})
         self.assertEqual((dict(outcome().verdicts), outcome().round_head_sha), ({code: "reject"}, None))
         _spawn_row(verify_code_task_id=code, verify_behavior_task_id="t_gone")
         self.assertFalse(outcome().countersignable, "a missing card")

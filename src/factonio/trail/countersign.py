@@ -24,7 +24,7 @@ from ..foundation.validators import (
     validate_repo_path,
 )
 from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS, contains_holdout_reference
-from .store import enrich, query_trail_ro, read_trail_snapshot, resolve_db_path, trail_db_exists
+from .store import enrich, query_trail_ro, read_trail_snapshot, resolve_db_path, resolve_repo_slug, trail_db_exists
 
 COUNTERSIGN_DECISION = "countersign_rejection"
 COUNTERSIGN_ACTORS = ("cli", "human")
@@ -299,3 +299,41 @@ def latest_mechanical_verify_receipts(
         if _names_target(row["evidence"], wanted_repo, wanted_change, sha):
             latest.setdefault(json.dumps([row.get("workstream"), row["evidence"].get("unit")], default=str), row)
     return list(latest.values())
+
+
+def _json_object(raw: Any) -> Optional[dict[str, Any]]:
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def mechanical_verify_rows(
+    ids: Iterable[str], *, repo: str, workstreams: Iterable[str], db_path: Optional[Path] = None,
+) -> Optional[tuple[dict[str, dict[str, Any]], list[str]]]:
+    """``(referenced, unreadable)``: the Mechanical Verification receipt rows among ``ids`` (enriched, active or
+    superseded; ``evidence`` is ``None`` when ``evidence_json`` is not a JSON object), and the ids of every receipt row
+    of ``workstreams`` or of ``repo`` (its registered slug or spelling, case-insensitive) whose ``evidence_json`` is
+    not a JSON object. Strictly read-only: an absent `trail.db` yields ``({}, [])``, an unreadable one ``None``."""
+    wanted, scope = set(ids), {w for w in workstreams if w}
+    slugs = {s.strip().lower() for s in (repo, resolve_repo_slug(repo)) if s and s.strip()}
+    try:
+        path = resolve_db_path(db_path)
+        if not trail_db_exists(path):
+            return {}, []
+        with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
+            raw = conn.execute(_RECEIPTS_SQL, MECHANICAL_VERIFY_DECISIONS).fetchall()
+            rows = enrich(conn, raw)
+    except (sqlite3.Error, OSError):
+        return None
+    referenced: dict[str, dict[str, Any]] = {}
+    unreadable: list[str] = []
+    for stored, row in zip(raw, rows, strict=True):
+        evidence = _json_object(stored["evidence_json"])
+        if row["id"] in wanted:
+            referenced[str(row["id"])] = {**row, "evidence": evidence}
+        if evidence is None and (row.get("workstream") in scope
+                                 or str(row.get("repo_slug") or "").strip().lower() in slugs):
+            unreadable.append(str(row["id"]))
+    return referenced, unreadable
