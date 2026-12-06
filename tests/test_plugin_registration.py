@@ -16,6 +16,22 @@ from tests._env import PLUGIN_ROOT, isolated_hermes_home
 if str(PLUGIN_ROOT.parent) not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT.parent))
 
+TOPIC_GUIDES = ("docs/pipeline.md", "docs/configuration.md", "docs/cli-and-tools.md", "docs/compatibility.md")
+
+
+def readme_and_guides() -> str:
+    """README plus every topic guide it links, each linking back, so no orphan file can carry a documented contract."""
+    readme = (PLUGIN_ROOT / "README.md").read_text(encoding="utf-8")
+    parts = [readme]
+    for rel in TOPIC_GUIDES:
+        if f"]({rel})" not in readme:
+            raise AssertionError(f"README.md must link {rel}")
+        guide = (PLUGIN_ROOT / rel).read_text(encoding="utf-8")
+        if "](../README.md)" not in guide:
+            raise AssertionError(f"{rel} must link back to ../README.md")
+        parts.append(guide)
+    return "\n\n".join(parts)
+
 
 class TestPluginRegistration(unittest.TestCase):
     def test_hermes_plugin_manager_loads_factonio_cleanly(self):
@@ -979,7 +995,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self.assertIn("Never run `git diff`, `git show`, `gh pr diff`, or read source files", bb)
 
     def test_docs_cover_publish_policy_and_gate(self):
-        readme = self._read("README.md")
+        readme = readme_and_guides()
         self._assert_all_in(readme, (
             "`publish_policy: ask`", "`default_publish_policy`", "`factonio_publish_change`",
             "hermes factonio publish-change", "--publish-policy auto\\|ask",
@@ -1562,10 +1578,8 @@ class TestCanonicalSkillsAndGlossaryCopy(unittest.TestCase):
 
     def _repo_docs(self) -> dict[str, str]:
         rels = ["README.md", "AGENTS.md", "CONTRIBUTING.md", "SECURITY.md", "THREAT_MODEL.md",
-                ".github/pull_request_template.md", "docs/architecture.md", "docs/development.md"]
-        arch_dir = PLUGIN_ROOT / "docs" / "architecture"
-        if arch_dir.is_dir():
-            rels += sorted(str(p.relative_to(PLUGIN_ROOT)) for p in arch_dir.glob("*.md"))
+                ".github/pull_request_template.md"]
+        rels += [p.relative_to(PLUGIN_ROOT).as_posix() for p in sorted((PLUGIN_ROOT / "docs").rglob("*.md"))]
         return {rel: (PLUGIN_ROOT / rel).read_text(encoding="utf-8")
                 for rel in rels if (PLUGIN_ROOT / rel).is_file()}
 
@@ -1574,6 +1588,7 @@ class TestCanonicalSkillsAndGlossaryCopy(unittest.TestCase):
         self.assertIn("README.md", docs)
         self.assertIn("AGENTS.md", docs)
         self.assertIn(".github/pull_request_template.md", docs)
+        self.assertTrue(set(TOPIC_GUIDES) <= set(docs))
         for rel, text in docs.items():
             with self.subTest(doc=rel):
                 # Link targets such as `pr-gate-and-repos.md` are file names, not prose.
@@ -1581,9 +1596,10 @@ class TestCanonicalSkillsAndGlossaryCopy(unittest.TestCase):
                 self.assertEqual(self.RETIRED_PROSE.findall(prose), [])
                 for retired in ("skills/implement/", "skills/verify-diff/", "skills/verify-blackbox/"):
                     self.assertNotIn(retired, text)
+        corpus = readme_and_guides()
         for path in ("skills/build/", "skills/verify-code/", "skills/verify-behavior/"):
-            with self.subTest(doc="README.md", path=path):
-                self.assertIn(path, docs["README.md"])
+            with self.subTest(doc="README.md + guides", path=path):
+                self.assertIn(path, corpus)
 
     def test_prompts_manifest_skills_and_docs_use_canonical_change_names(self):
         """Skills and live docs are scanned by `tools/check_repo_integrity.py` (repo-integrity hook); the prompts,
@@ -1617,7 +1633,7 @@ class TestCanonicalSkillsAndGlossaryCopy(unittest.TestCase):
 
     def test_repo_docs_document_canonical_contracts_and_historical_read_compat(self):
         docs = self._repo_docs()
-        targets: list[tuple[str, str, tuple[str, ...]]] = [("README.md", docs["README.md"], (
+        targets: list[tuple[str, str, tuple[str, ...]]] = [("README.md + guides", readme_and_guides(), (
             "--max-retries N", "`max_retries`", "`default_max_retries`", "`factonio_add_repo`", "`factonio_update_repo`",
             "`PATCH /repos/{slug}`", "hermes factonio models [--repo SLUG] [--phase P]", "--phase build",
             "`factonio:build`", "`factonio:verify-code`", "`factonio:verify-behavior`",
@@ -1741,7 +1757,7 @@ class TestMarketplaceCatalogReadiness(unittest.TestCase):
     def test_readme_documents_every_cli_subcommand_and_agent_tool(self):
         from factonio.commands import COMMAND_SPECS
 
-        readme = self._read("README.md")
+        readme = readme_and_guides()
         self.assertEqual(len(COMMAND_SPECS), 24)
         for spec in COMMAND_SPECS:
             self.assertRegex(readme, rf"`hermes factonio {re.escape(spec.name)}[ `\\|]", spec.name)
@@ -1750,8 +1766,56 @@ class TestMarketplaceCatalogReadiness(unittest.TestCase):
         for tool in tools:
             self.assertIn(f"- `{tool}` —", readme, tool)
 
+    def test_cli_guide_rows_list_every_live_flag_and_positional_choice(self):
+        import argparse
+
+        from factonio.commands import COMMAND_SPECS
+
+        lines = self._read("docs/cli-and-tools.md").splitlines()
+        for spec in COMMAND_SPECS:
+            rows = [ln for ln in lines if re.match(rf"\| `hermes factonio {re.escape(spec.name)}[ `\\]", ln)]
+            self.assertEqual(len(rows), 1, spec.name)
+            synopsis = rows[0].split("` | ", 1)[0]
+            parser = spec.register_parser(argparse.ArgumentParser().add_subparsers())
+            needles = {"--json"}
+            for action in parser._actions:
+                needles |= {o for o in action.option_strings if o.startswith("--") and o != "--help"}
+                if not action.option_strings and action.choices:
+                    needles |= set(action.choices)
+            for needle in sorted(needles):
+                with self.subTest(command=spec.name, needle=needle):
+                    self.assertRegex(synopsis, rf"(?<![\w-]){re.escape(needle)}(?![\w-])")
+
+    def test_cli_guide_documents_every_dashboard_route_and_bundled_skill(self):
+        sys.path.insert(0, str(PLUGIN_ROOT / "tools"))
+        try:
+            import check_repo_integrity as integrity
+        finally:
+            sys.path.pop(0)
+        guide = self._read("docs/cli-and-tools.md")
+        routes = re.findall(r'@router\.(get|post|patch|put|delete)\("([^"]+)"', self._read("dashboard/plugin_api.py"))
+        self.assertEqual(len(routes), 24)
+        for verb, path in routes:
+            self.assertIn(f"`{verb.upper()} /api/plugins/factonio{path}`", guide)
+        self.assertEqual(len(integrity.EXPECTED_SKILLS), 8)
+        for skill in integrity.EXPECTED_SKILLS:
+            self.assertIn(f"`factonio:{skill}`", guide)
+
+    def test_topic_guides_link_readme_and_each_other(self):
+        self.assertIn("](docs/cli-and-tools.md)", readme_and_guides())
+        for rel in TOPIC_GUIDES:
+            guide = self._read(rel)
+            self.assertTrue(guide.startswith("# "), rel)
+            for other in TOPIC_GUIDES:
+                if other != rel:
+                    with self.subTest(guide=rel, link=other):
+                        self.assertIn(f"]({other.removeprefix('docs/')})", guide)
+
     def test_readme_is_marketplace_markdown_with_disclosures(self):
         readme = self._read("README.md")
+        self.assertLessEqual(len(readme.encode("utf-8")), 13000)
+        for doc in ("ARCHITECTURE.md", "SECURITY.md", "THREAT_MODEL.md", "AGENTS.md"):
+            self.assertIn(f"]({doc})", readme)
         banner, rest = readme.split("</picture>\n</p>\n", 1)
         self.assertIn("<picture>", banner)
         for tag in ("<details", "<summary", '<p align="center">', "<br>", "<sub>"):

@@ -1,0 +1,113 @@
+# Configuration
+
+Scope: phase models, Repository registration and per-Repository settings, the `.factonio/` Harness (schema v3, Stack Packs, Env Runners, Report Parsers), the worker profile and local storage.
+
+**[← README](../README.md)** · [Pipeline](pipeline.md) · [CLI, tools and API](cli-and-tools.md) · [Compatibility](compatibility.md)
+
+## Prerequisites and forges
+
+- `git`, plus the CLI of each forge you register: GitHub CLI (`gh`, authenticated via `gh auth login`) for GitHub or GitHub Enterprise, GitLab CLI (`glab`, authenticated via `glab auth login`) for GitLab; registering a local Repository needs only `git`, but on a fresh install with no registered Repository `hermes factonio doctor` (step 2) still checks `gh` and reports a failing `gh` row until a local Repository is registered or `gh` is installed
+- Optional: the `claude` CLI on `PATH`, only if you explicitly opt in to interactive Claude Design (`/design`) for Design with `design_provider: claude-design`; the default `design_provider: hermes` needs nothing beyond Hermes
+
+## Phase models
+
+Factonio registers six native Hermes Auxiliary Model slots:
+
+| Slot | Phase | Recommendation |
+|---|---|---|
+| `factonio_define` | Define | Strong reasoning/planning model |
+| `factonio_design` | Design (optional) | UI/frontend-capable model |
+| `factonio_build` | Build (a historical `factonio_implement` route is still read) | Fast, accurate coding model |
+| `factonio_verify` | Verify (Code Check + Behavior Check) | **Different vendor family from Build** for cross-model independence (e.g. Claude vs GPT or Gemini) |
+| `factonio_watchdog` | Ambiguous stall triage (optional) | Low-cost fast model |
+| `factonio_summary` | Human-readable names and plain-English attention summaries (opt-in: `Off (not configured)` until set; never falls back to the profile default) | Low-cost fast model |
+
+> **Single-provider multi-vendor routers work out of the box:** If you use **Nous Portal (`nous`)**, **OpenRouter (`openrouter`)**, **Vertex (`vertex`)**, **Bedrock (`bedrock`)**, or another multi-vendor router, you do **not** need a second chat provider for cross-vendor Verify or `rigor="high"` Verification Panels — simply pick models from different vendor families on that same provider (for example `nous` with `anthropic/claude-...` for `factonio_build` and `nous` with `openai/gpt-...` or `google/gemini-...` for `factonio_verify`).
+
+Set them in `hermes model` → **Auxiliary Models** or Hermes Desktop **Settings → Model → Auxiliary**, then verify the resolved matrix (add `--phase build`, `verify-code` or `verify-behavior` to show one Phase or Verify pass; historical `implement` / `verify-diff` / `verify-blackbox` spellings are still read):
+
+```bash
+hermes factonio models
+hermes factonio models --phase build
+```
+
+## Worker profile, root config and subprocesses
+
+`hermes factonio init` creates the dedicated headless `factonio` profile (`approvals.mode: off`), links the Factonio plugin into it so workers resolve every `factonio:*` skill, and applies the recommended root Kanban settings (`kanban.dispatch_in_gateway: true`, `kanban.auto_decompose: false`).
+
+- **Subprocesses:** Factonio runs `git`, the GitHub CLI `gh` (GitHub Repositories) and the GitLab CLI `glab` (GitLab Repositories, always pinned to the registered host through `GITLAB_HOST`), your Repositories' own build/test/verification commands (from `.factonio/harness.json` and the Kanban Cards; on the host by default, or as explicit argv through `mise exec` or a `devcontainer` session container only when the Harness `runtime` opts in, which also requires the `mise` or `devcontainer` CLI with `docker` / `podman`), and the `claude` CLI only when you explicitly set `design_provider: claude-design`. It never reads vendor credential stores such as `~/.claude/`.
+- **Dedicated worker profile:** `hermes factonio init` (run explicitly, never on install) creates a separate headless `factonio` profile with `approvals.mode: off` so Kanban workers can run non-interactively. It never changes your active profile's approval settings.
+- **Root config:** `hermes factonio init` only *recommends* root `config.yaml` Kanban settings (`kanban.dispatch_in_gateway`, `kanban.auto_decompose`, `kanban.max_in_progress`); it writes them only when you pass `--apply-config`. Plugin settings you change live under `plugins.entries.factonio.settings`.
+
+## Registering Repositories
+
+```bash
+hermes factonio add owner/repo                                      # GitHub (github.com)
+hermes factonio add https://gitlab.com/group/subgroup/repo          # GitLab (gitlab.com, nested groups)
+hermes factonio add group/repo --host gitlab.internal:8443 --forge gitlab   # self-managed GitLab
+hermes factonio add owner/repo --host ghe.example.com --forge github        # GitHub Enterprise
+hermes factonio add --local --path ~/src/app                        # local Git checkout, no remote
+```
+
+Every Repository persists one `forge` (`github`, `gitlab` or `local`) in `repos.json`. It is inferred from `github.com` / `gitlab.com` URLs, a bare `owner/repo` (GitHub) and `--local` / `local/<name>` (local); a self-hosted URL or `--host` without `--forge` fails closed with no write instead of guessing. Every `glab` call pins `GITLAB_HOST` to the Repository's host (gitlab.com by default), so an ambient `GITLAB_HOST` never redirects it. A Change is a PR on GitHub, an MR on GitLab, and a branch on a `local` Repository (`change_id` is the number or the branch name).
+
+## Per-Repository settings
+
+Adjust any registered Repository's settings without re-adding it (only passed flags change):
+
+```bash
+hermes factonio update owner/repo --merge-policy ask --max-retries 5
+hermes factonio update owner/repo --publish-policy ask   # verify locally, publish PRs only on approval
+hermes factonio update owner-repo --default-branch develop
+hermes factonio update owner/repo --design-provider hermes --design-approval auto
+hermes factonio update owner/repo --design-provider inherit   # revert to global default
+hermes factonio update owner/repo --overlap-rebase-policy conflicts_only   # Merge Gate allows GitHub-MERGEABLE trunk overlap
+hermes factonio edit owner/repo --merge-policy auto --json    # `edit` is an alias
+```
+
+You can also edit settings from chat via `factonio_update_repo`, or inline on `/factonio` (`PATCH /api/plugins/factonio/repos/<slug>`, which requires `"confirmed": true`). Every successful update appends an immutable `update_repo` row to `trail.db` naming the changed fields and the actor (`human` Dashboard, `cli`, `orchestrator` agent tool). The safety/policy fields `merge_policy`, `publish_policy`, `generated_rebuild_command`, `gate_verify_on_ci`, `overlap_rebase_policy`, `default_rigor` and `design_approval` are owner-only: agent tools (`factonio_add_repo` / `factonio_update_repo`) and CLI runs inside the `factonio` worker profile refuse them, while the owner CLI and `PATCH /repos/{slug}` keep every field editable. The Retry limit is set only with `--max-retries N` / `max_retries` (an integer `>= 1`) on `add`, `update` / `edit`, `factonio_add_repo`, `factonio_update_repo` and `PATCH /repos/{slug}`, and is persisted as `max_retries` in `repos.json`; the retired `--max-fix-rounds` / `max_fix_rounds` input and invalid values fail closed with no write (CLI exit `2` / `1`, tool `ok: false`, HTTP `422`).
+
+- **Retry limits:** `max_retries` defaults to the global `default_max_retries` (3) Retries per Unit after a rejected Verdict, CI failure, crash or timeout before Factonio escalates to you.
+- **`overlap_rebase_policy`** (`strict` / `conflicts_only` / `inherit`): the Repository override, else the global default, else `strict`. `conflicts_only` lets the Merge Gate report trunk overlap as `overlap_allowed` only when GitHub reports the Change `MERGEABLE`; actual conflicts, workflow rebases and unknown mergeability stay blockers, and invalid config fails closed to `strict`.
+- **`generated_rebuild_command`:** the operator rebuild command for linguist-generated files (e.g. `bun run build:desktop`), run without a shell during restack; set it with `--generated-rebuild-command CMD` and remove it with `--clear-generated-rebuild-command`.
+- **`gate_verify_on_ci`** (`auto` / `always` / `never`): the remote CI pre-gate before AI Verification (see [Pipeline](pipeline.md#the-four-phases)); `inherit` clears the override.
+
+## Harness (schema v3)
+
+Onboard the Repository's verification Harness by asking your Hermes chat session to onboard `owner/repo`: the bundled `factonio:onboard` skill (`skills/onboard/`) is Adopt-First. It inspects the Repository's own task runners (`Makefile`, `justfile`, `Taskfile.yml`), CI configs (`.github/workflows/`, `.gitlab-ci.yml`) and environment managers (`mise.toml`, `.devcontainer/`), confirms `setup_steps`, required and optional hooks, `watched_files`, `cache_env`, `regenerable_dirs` and the `runtime` runner with you via `clarify`, and writes a thin schema v3 `.factonio/harness.json` + `.factonio/verify.md` that wraps those existing commands verbatim. Stack Packs (`adapters/stacks/*.yaml`) supply fallback hooks only where the Repository has none. The `runtime` runner is `host` by default; opt in to `mise` (`config_file`, `tools`) or `devcontainer` (`config_path`, `workspace_folder`) only when the Repository already uses that environment, and Build and Behavior Check Cards then carry matching wrapper instructions. Nothing runs until you approve it.
+
+```bash
+hermes factonio harness approve owner/repo
+hermes factonio harness check owner/repo --run-doctor --run-hooks --json
+```
+
+Then ask your Hermes chat session to build a feature or fix an issue on `owner/repo` — Factonio's Orchestrator coordinates Define, optional Design, parallel Build, isolated Verify, and the Merge Gate automatically.
+
+A schema v3 `.factonio/harness.json` declares:
+
+- **`runtime`:** the Env Runner (`host` by default, or `mise` / `devcontainer`; see below).
+- **`setup_steps`:** argv install steps with a `cwd` (e.g. `["npm", "ci"]`).
+- **`cache_env`:** tool caches redirected to `{cache_dir}/<name>`.
+- **`watched_files`:** gate-defining configs whose edits deserve review (CI workflows, lint / type / coverage configs).
+- **`regenerable_dirs`:** build output to ignore (`dist`, `target`, `node_modules`).
+- **Hooks** (`static_check` / `architecture` / `code_health` / `property_test` / `mutation` / `formal_spec` / `visual_diff` / `custom`), each `required` or optional, with an optional `report` (see Report Parsers).
+
+`hermes factonio harness migrate <repo>` converts a schema v2 Harness to schema v3 (`--dry-run --json` prints the full migrated manifest without writing). `hermes factonio harness approve <repo>` pins the exact SHA-256 digest of the auto-executed commands; Doctor, hooks, read-only probes and Mechanical Verification refuse to run until the live digest matches, so re-approve after any Harness edit.
+
+### Stack Packs
+
+The 11 declarative Stack Packs in `adapters/stacks/*.yaml` (`cpp`, `dotnet`, `elixir`, `generic`, `go`, `js_ts`, `jvm`, `php`, `python`, `ruby`, `rust`) supply fallback hooks only where the Repository has none of its own.
+
+### Env Runners
+
+The `runtime` runner is `host` by default. `mise` (`config_file`, `tools`) and `devcontainer` (`config_path`, `workspace_folder`) are opt-in, for Repositories that already use that environment; they need the `mise` or `devcontainer` CLI with `docker` / `podman`, and run commands as explicit argv through `mise exec` or a `devcontainer` session container.
+
+**Host-only boundaries:** a `mise` or `devcontainer` runtime only runs deterministic Harness commands (`setup_steps`, Doctor, hooks, read-only probes, `prove-red`). Git probes, gate-loosening detection, owner approval, hidden scenario isolation and every LLM worker session stay on the host. A `devcontainer.json` declaring the host-side `initializeCommand` is refused before anything spawns, session containers are removed afterwards, and any `runtime` edit invalidates owner approval.
+
+### Report Parsers
+
+A schema-v3 hook may declare `report` (`parser`: `sarif`, `mutation_v2` or `code_health`; a Repository-relative `path`; `thresholds`), and then passes only when its command passes **and** the parsed report meets every threshold. Parsing always runs on the host, never inside a runner session: the parsers are zero-I/O, the report path is confined to the checkout (no `..`, absolute paths, `.git/` or `.factonio/`), opened without following any symlink, capped at 16 MiB, and a malformed, oversized or non-finite report fails closed (`ReportParseError`, `ok: false`). Every `report` is part of the owner approval digest (re-run `hermes factonio harness approve <repo>` after editing one), and a removed report, a changed parser or path, or a weakened threshold is flagged as gate loosening.
+
+## Local storage
+
+Factonio stores registered Repositories in `<HERMES_HOME>/plugin-data/factonio/repos.json`, per-Workstream Specifications, designs, and reports under `<HERMES_HOME>/plugin-data/factonio/runs/`, and the append-only Decision Trail in `<HERMES_HOME>/plugin-data/factonio/trail.db`. `hermes factonio add` clones a Repository (unless `--no-clone`) to `--path` or `<repos_root>/<path>` (e.g. `<repos_root>/<owner>/<name>` or `<repos_root>/group/subgroup/repo`; default `~/dev`; an existing `<repos_root>/<name>` checkout whose `origin` is the same Repository is reused, and a path claimed by another registered Repository or occupied by an unrelated checkout fails closed), and Build works in git Worktrees under that checkout.
