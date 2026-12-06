@@ -86,6 +86,7 @@ _orchestrator = importlib.import_module(f"{_PKG_NAME}.orchestrator")
 _profile_setup = importlib.import_module(f"{_PKG_NAME}.setup.profile_setup")
 _registries = importlib.import_module(f"{_PKG_NAME}.foundation.registries")
 _repos = importlib.import_module(f"{_PKG_NAME}.repos")
+_repos_countersign = importlib.import_module(f"{_PKG_NAME}.repos.countersign")
 _repos_forge = importlib.import_module(f"{_PKG_NAME}.repos.forge")
 _store_kanban = importlib.import_module(f"{_PKG_NAME}.foundation.store_kanban")
 _summaries = importlib.import_module(f"{_PKG_NAME}.summaries")
@@ -1203,6 +1204,71 @@ def land_change_route(payload: Any = Body(None), profile: Optional[str] = Query(
         return public
     refused = res.get("refused") or res.get("local_only")
     raise HTTPException(status_code=409 if refused else 502, detail=public)
+
+
+_COUNTERSIGN_FIELDS = (
+    "repo", "change_id", "expected_head_sha", "verify_card_ids", "panel_id", "why", "confirmed", "workstream", "revoke",
+    "idempotency_key",
+)
+
+
+def _countersign_call(body: dict[str, Any], entry: dict[str, Any], key: Optional[str]) -> dict[str, Any]:
+    """The domain call for a validated body (``revoke`` excludes the failing-set and head fields)."""
+    change_id = _require_change_id(body, entry)
+    why = _require_clean_str(body, "why", required=True, max_len=4000, multiline=True)
+    if "revoke" in body:
+        if any(k in body for k in ("verify_card_ids", "panel_id", "expected_head_sha")):
+            raise _unprocessable("revoke excludes verify_card_ids, panel_id and expected_head_sha.")
+        revoke = _require_clean_str(body, "revoke", required=True)
+        return _repos_countersign.revoke_countersign(str(entry["slug"]), change_id, revoke, why=why, actor="human",
+                                                     idempotency_key=key)
+    sha = _require_clean_str(body, "expected_head_sha", required=True)
+    if "panel_id" in body and body["panel_id"] is not None:
+        _require_clean_str(body, "panel_id")
+    workstream = _validate_workstream_slug(body["workstream"]) if "workstream" in body else None
+    return _repos_countersign.countersign_change(
+        str(entry["slug"]), change_id, expected_head_sha=sha, verify_card_ids=body.get("verify_card_ids", []),
+        panel_id=body.get("panel_id"), why=why, actor="human", workstream=workstream, idempotency_key=key,
+    )
+
+
+@router.post("/countersign", status_code=201)
+def countersign_route(
+    request: Request, response: Response, payload: Any = Body(None), profile: Optional[str] = Query(None)
+):
+    """Owner countersign of a rejected / inconclusive verification round (``actor`` is always ``human``), or a
+    ``revoke`` of one. ``201`` ``{ok, countersign, reconciled}`` / ``{ok, revoked}``; ``200`` with ``replayed`` or
+    ``already_countersigned``; ``403`` from a worker origin (checked first); ``422`` invalid input; ``404``
+    unregistered repo; ``409`` ``{ok: false, error, expected: {verify_card_ids, panel_id}}`` state conflict; ``502``
+    forge read failure; ``503`` `trail.db` / `repos.json` unavailable. Nothing is written on any error."""
+    if _config.is_worker_profile():
+        raise _forbidden(_repos_countersign.OWNER_ONLY_ERROR)
+    body = _require_json_object(payload)
+    if "actor" in body:
+        raise _unprocessable("actor is set by the server (always 'human') and must not be supplied.")
+    _reject_unknown_keys(body, _COUNTERSIGN_FIELDS)
+    _require_confirmed(body)
+    key = _human_decision_idempotency_key(request, body)
+    repo = _require_clean_str(body, "repo", required=True)
+    entry = _registered_repo(str(repo))
+    if not isinstance(entry, dict) or not entry.get("slug"):
+        raise HTTPException(status_code=404, detail=_scrub_public(f"Repository {repo!r} is not registered."))
+    try:
+        res = _countersign_call(body, entry, key)
+    except _repos_countersign.CountersignOwnerOnlyError as exc:
+        raise _forbidden(_scrub_public(str(exc))) from exc
+    except _repos_countersign.CountersignConflictError as exc:
+        raise HTTPException(status_code=409, detail=_scrub_public(
+            {"ok": False, "error": str(exc), "expected": exc.expected})) from exc
+    except _repos_countersign.CountersignForgeError as exc:
+        raise HTTPException(status_code=502, detail=_scrub_public(str(exc))) from exc
+    except _repos_countersign.CountersignUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=_scrub_public(str(exc))) from exc
+    except ValueError as exc:
+        raise _unprocessable(_scrub_public(str(exc))) from exc
+    if res.get("replayed") or res.get("already_countersigned"):
+        response.status_code = 200
+    return _scrub_public({k: _scrub_host_paths(v) if k in ("countersign", "revoked") else v for k, v in res.items()})
 
 
 PANEL_ID_RE = re.compile(r"\Avp_[0-9a-f]{6,32}\Z")

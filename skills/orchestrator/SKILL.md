@@ -82,6 +82,7 @@ When Define reports `has_ui: true` (or the user asks) and `design_provider` is n
      - **Merge-result check on disjoint drift:** test the merge result when trunk touched used APIs.
 5. **Stacked Changes:** land the parent, then `factonio_restack_change(repo, parent_change_id=...)`; generated overlap forces re-verify. Gate stacks with `factonio_change_gate(repo, stack_change_ids=[...])` (CLI `--stack 12,13,14`) and merge only the bottom of `contiguous_ready_run`; `allow_stacked_merge: true` only for a deliberate, logged parent-branch merge.
 6. `merge_policy` `auto` calls `factonio_land_change(repo, change_id, expected_head_sha=...)` after both passes; `ask` presents Change, checks, Verdicts, limits, then needs a one-shot user approval of that Change and `head_sha` (or `hermes factonio land-change`).
+   - **Owner countersign:** only an owner `hermes factonio countersign` lets `factonio_land_change` accept a rejected / inconclusive round at that exact head; agents never countersign.
 7. **Live merge readback:** report merged only on live `MERGED`, `queued` as queued, and `local_synced`.
 
 ## Decision Trail (Show Your Work)

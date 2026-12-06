@@ -11,6 +11,8 @@ import stat
 import subprocess
 import sys
 from contextlib import closing
+from dataclasses import dataclass, replace
+from dataclasses import field as dataclass_field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
@@ -30,6 +32,7 @@ from ..foundation.store_kanban import (
     task_workstream,
 )
 from ..trail import find_active_spawn_verify, trail_writable
+from ..trail.countersign import COUNTERSIGN_VERDICTS, countersign_covers, find_countersigns
 from ..foundation.validators import (
     is_full_sha,
     normalize_repo,
@@ -42,6 +45,7 @@ from ..foundation.validators import (
     validate_repo_path,
 )
 from ..verification.panel import (
+    expected_panel_lane_ids,
     explicit_verify_verdict,
     load_panel_lanes,
     local_branch_verification_status,
@@ -98,10 +102,13 @@ def record_land(
     repo_spec: str, change_id: Any, res: dict[str, Any], *,
     expected_head_sha: Optional[str], method: Optional[str], delete_branch: bool, allow_patch_continuity: bool,
     allow_stacked_merge: bool, workstream: Optional[str], card_id: Optional[str], actor: Optional[str],
-) -> bool:
+    countersign_decision_id: Optional[str] = None, reconciled: bool = False,
+) -> Optional[dict[str, Any]]:
     """One durable ``land_change`` row (merged / queued / refused) for a change number or a local branch: the
     landed exact head, the ``landed_sha`` it produced, the method and whether the branch was deleted (kept
-    branches stay traceable through this row). ``False`` when the row could not be recorded."""
+    branches stay traceable through this row). A landing accepted through an owner countersign adds
+    ``countersigned`` / ``countersign_decision_id``; an out-of-band merge settled by one also adds ``reconciled``.
+    Returns the row, or ``None`` when it could not be recorded."""
     if res.get("merged"):
         result = "merged"
     elif res.get("queued"):
@@ -135,13 +142,16 @@ def record_land(
             # Overrides are logged only when used so trail audits can flag them.
             **({"allow_stacked_merge": True} if allow_stacked_merge else {}),
             **({"allow_patch_continuity": True} if allow_patch_continuity else {}),
+            **({"countersigned": True, "countersign_decision_id": countersign_decision_id}
+               if countersign_decision_id else {}),
+            **({"reconciled": True} if reconciled else {}),
         },
         result=result, workstream=workstream, card_id=card_id, actor=actor,
     )
     if result == "refused" and not isinstance(change_id, str):
         target = {**gate, "repo": gate.get("repo") or _canonical_repo(repo_spec), "pr_number": int(change_id)}
         enqueue_gate_hold(repo_spec, target, decision="land_change", result=result, reason=why)
-    return row is not None
+    return row
 
 
 def merge_pr(
@@ -187,6 +197,7 @@ def merge_pr(
             else None, method=resolved, delete_branch=bool(delete_branch),
             allow_patch_continuity=bool(allow_patch_continuity), allow_stacked_merge=bool(allow_stacked_merge),
             workstream=workstream, card_id=card_id, actor=actor,
+            countersign_decision_id=res.get("countersign_decision_id"),
         )
     return res
 
@@ -460,31 +471,80 @@ def _roster_lane_ids(evidence: Mapping[str, Any]) -> list[str]:
     return list(dict.fromkeys(ids))
 
 
-def _panel_refusal(panel_id: str, evidence: Mapping[str, Any]) -> Optional[str]:
-    """Fail-closed consensus over the roster of the active ``spawn_verify`` row itself (never re-queried)."""
+@dataclass(frozen=True)
+class VerifyOutcome:
+    """The Verify / Panel decision for one Change: ``refusal`` (``None`` when it passes or there is no state) and,
+    only when that refusal is solely a rejected / inconclusive verdict or panel consensus, its countersignable failing
+    set: failing Code / Behavior Check ``verdicts`` (card id -> ``reject`` / ``inconclusive``) or the failing
+    ``panel_id`` with its ``panel_consensus``, the round's recorded head and the failing cards' Workstreams."""
+
+    refusal: Optional[str]
+    verdicts: Mapping[str, str] = dataclass_field(default_factory=dict)
+    panel_id: Optional[str] = None
+    panel_consensus: Optional[str] = None
+    round_head_sha: Optional[str] = None
+    workstreams: tuple[str, ...] = ()
+
+    @property
+    def failing_card_ids(self) -> list[str]:
+        return sorted(self.verdicts)
+
+    @property
+    def countersignable(self) -> bool:
+        return self.refusal is not None and (bool(self.verdicts) or self.panel_id is not None)
+
+
+def _panel_outcome(panel_id: str, evidence: Mapping[str, Any]) -> VerifyOutcome:
+    """Fail-closed consensus over the roster of the active ``spawn_verify`` row itself (never re-queried); only a
+    complete roster whose every lane is done can be a countersignable ``reject`` / ``inconclusive``."""
     lanes = load_panel_lanes(resolve_kanban_db_path(), panel_ids=[panel_id]).get(panel_id, [])
     expected = _roster_lane_ids(evidence)
     if not expected:
-        return f"Verification panel {panel_id} has no recorded lane roster; consensus cannot be proven"
+        return VerifyOutcome(f"Verification panel {panel_id} has no recorded lane roster; consensus cannot be proven")
     summary = summarize_panel(panel_id, lanes, expected_lane_ids=expected)
-    if summary.get("consensus") == "pass" and summary.get("merge_allowed") is True:
-        return None
-    return f"Verification panel {panel_id} consensus is {summary.get('consensus')}: {summary.get('reason')}"
+    consensus = summary.get("consensus")
+    if consensus == "pass" and summary.get("merge_allowed") is True:
+        return VerifyOutcome(None)
+    refusal = f"Verification panel {panel_id} consensus is {consensus}: {summary.get('reason')}"
+    if consensus not in COUNTERSIGN_VERDICTS or summary.get("missing_lane_ids") \
+            or summary.get("completed_count") != summary.get("lane_count"):
+        return VerifyOutcome(refusal)
+    workstreams = sorted({str(lane["workstream"]) for lane in lanes if lane.get("workstream")})
+    return VerifyOutcome(refusal, panel_id=panel_id, panel_consensus=str(consensus), workstreams=tuple(workstreams))
 
 
-def _standard_round_refusal(evidence: Mapping[str, Any], cards: CardRuns) -> Optional[str]:
+def _failing_bucket(task: Mapping[str, Any], runs: list[dict[str, Any]]) -> Optional[str]:
+    """``reject`` / ``inconclusive`` for a ``done`` card with that explicit verdict, else ``None``."""
+    bucket = verdict_bucket(explicit_verify_verdict(runs))
+    return bucket if task.get("status") == "done" and bucket in COUNTERSIGN_VERDICTS else None
+
+
+def _standard_round_outcome(evidence: Mapping[str, Any], cards: CardRuns) -> VerifyOutcome:
     """Every card the newest standard round spawned is ``done`` with an explicit ``pass`` (Behavior Check only when
-    a Mechanical Checks receipt did not replace it)."""
+    a Mechanical Checks receipt did not replace it); the first refusal in lane order decides the message, and the
+    round is countersignable only when every non-passing lane is a done ``reject`` / ``inconclusive``."""
     by_id = {str(t["id"]): (t, runs) for t, runs in cards}
     lanes = ["code"] if evidence.get("blackbox_mode") in BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY else ["code", "behavior"]
+    refusals: list[str] = []
+    verdicts: dict[str, str] = {}
+    workstreams: set[str] = set()
     for lane in lanes:
         task_id = next((evidence[k] for k in _LANE_KEYS[lane] if evidence.get(k)), None)
         if task_id is None or str(task_id) not in by_id:
-            return f"Verification is incomplete: the {lane} check card {task_id or '(none)'} was not found"
-        refusal = _card_verdict_refusal(*by_id[str(task_id)])
-        if refusal is not None:
-            return refusal
-    return None
+            refusals.append(f"Verification is incomplete: the {lane} check card {task_id or '(none)'} was not found")
+            continue
+        task, runs = by_id[str(task_id)]
+        refusal = _card_verdict_refusal(task, runs)
+        bucket = _failing_bucket(task, runs) if refusal is not None else None
+        if bucket is not None:
+            verdicts[str(task_id)] = bucket
+            workstreams.add(task_workstream(task))
+        refusals.extend([refusal] if refusal is not None else [])
+    if not refusals:
+        return VerifyOutcome(None)
+    if len(verdicts) != len(refusals):
+        return VerifyOutcome(refusals[0])
+    return VerifyOutcome(refusals[0], verdicts=verdicts, workstreams=tuple(sorted(workstreams - {""})))
 
 
 _LEGACY_REQUIRED_PHASES = (("verify-code", "Code Check"), ("verify-behavior", "Behavior Check"))
@@ -606,20 +666,42 @@ def _legacy_head_refusal(cards: CardRuns, bind: HeadBinding) -> Optional[str]:
     return None
 
 
-def _active_round_refusal(row: Mapping[str, Any], cards: CardRuns, bind: HeadBinding) -> Optional[str]:
+def _recorded_head(value: Any) -> Optional[str]:
+    return value.strip().lower() if isinstance(value, str) and value.strip() else None
+
+
+def _active_round_outcome(row: Mapping[str, Any], cards: CardRuns, bind: HeadBinding) -> VerifyOutcome:
     evidence = row["evidence"]
     panel_id = evidence.get("panel_id")
-    verdict = _panel_refusal(str(panel_id), evidence) if panel_id else _standard_round_refusal(evidence, cards)
-    if verdict is not None:
-        return verdict
+    verdict = _panel_outcome(str(panel_id), evidence) if panel_id else _standard_round_outcome(evidence, cards)
+    if verdict.refusal is not None:
+        return replace(verdict, round_head_sha=_recorded_head(evidence.get("head_sha")))
     head = bind(evidence.get("head_sha"))
-    return f"Verification round: {head}" if head is not None else None
+    return VerifyOutcome(f"Verification round: {head}" if head is not None else None)
+
+
+def _head_binding(
+    live_head: Optional[str], *, allow_patch_continuity: bool, cwd: Optional[Path], base_branch: Optional[str],
+) -> HeadBinding:
+    def bind(recorded: Any) -> Optional[str]:
+        return _verified_head_refusal(recorded, live_head=live_head, allow_patch_continuity=allow_patch_continuity,
+                                      cwd=cwd, base_branch=base_branch)
+    return bind
 
 
 def verify_state_refusal(
     full_repo: str, pr_number: int, *, head_sha: Optional[str] = None, allow_patch_continuity: bool = False,
     cwd: Optional[Path] = None, base_branch: Optional[str] = None,
 ) -> Optional[str]:
+    """`verify_state_outcome`'s ``refusal`` alone."""
+    return verify_state_outcome(full_repo, pr_number, head_sha=head_sha, allow_patch_continuity=allow_patch_continuity,
+                                cwd=cwd, base_branch=base_branch).refusal
+
+
+def verify_state_outcome(
+    full_repo: str, pr_number: int, *, head_sha: Optional[str] = None, allow_patch_continuity: bool = False,
+    cwd: Optional[Path] = None, base_branch: Optional[str] = None,
+) -> VerifyOutcome:
     """Why existing Verify / Panel state for ``full_repo#pr_number`` forbids a merge, or ``None`` when there is none
     or it passes. Cards and ``spawn_verify`` rows are matched by the PR identity alone, never by a caller workstream.
     Any active Verification card is pending; the newest active ``spawn_verify`` round decides (a panel by
@@ -628,30 +710,65 @@ def verify_state_refusal(
     Code Check and Behavior Check (whatever their status) to be ``done`` passes; no matching cards at all is no
     state. A verdict that records a head SHA (the round's ``head_sha``, a legacy card's stamp or run metadata) must
     match the live ``head_sha`` unless ``allow_patch_continuity`` proves a mechanical rebase in ``cwd``. Unreadable
-    state refuses. Strictly read-only."""
+    state refuses. Strictly read-only. Only the newest active round's rejected / inconclusive verdict or consensus
+    carries a countersignable failing set (`VerifyOutcome`); every other refusal carries none."""
     cards = _read_verify_cards()
     readable, row = _latest_spawn_verify(full_repo, pr_number)
     if cards is None or not readable:
-        return "Verification state for this PR could not be read; refusing to merge"
+        return VerifyOutcome("Verification state for this PR could not be read; refusing to merge")
     key = full_repo.lower()
     mine = [(t, r) for t, r in cards if _card_pr_matches(t, r, key, pr_number)]
     active = sorted(str(t["id"]) for t, _ in mine if t.get("status") not in INACTIVE_CARD_STATUSES)
     if active:
-        return f"Verification is pending: card(s) {', '.join(active)} are still active"
-
-    def bind(recorded: Any) -> Optional[str]:
-        return _verified_head_refusal(recorded, live_head=head_sha, allow_patch_continuity=allow_patch_continuity,
-                                      cwd=cwd, base_branch=base_branch)
-
+        return VerifyOutcome(f"Verification is pending: card(s) {', '.join(active)} are still active")
+    bind = _head_binding(head_sha, allow_patch_continuity=allow_patch_continuity, cwd=cwd, base_branch=base_branch)
     if row is not None:
-        return _active_round_refusal(row, mine, bind)
+        return _active_round_outcome(row, mine, bind)
     panels = _card_panel_ids(mine)
     if panels:
-        return (f"Verification panel(s) {', '.join(panels)} have no active spawn_verify roster for this PR; "
-                "consensus cannot be proven")
+        return VerifyOutcome(f"Verification panel(s) {', '.join(panels)} have no active spawn_verify roster for this "
+                             "PR; consensus cannot be proven")
     if not mine:
+        return VerifyOutcome(None)
+    return VerifyOutcome(_newest_per_phase_refusal(mine) or _legacy_head_refusal(mine, bind))
+
+
+def countersign_acceptance(
+    outcome: VerifyOutcome, *, full_repo: str, change_id: Any, live_head: Optional[str], bind: HeadBinding,
+) -> Optional[str]:
+    """The id of the newest unsuperseded owner ``countersign_rejection`` covering ``outcome``'s failing set, pinned
+    to the round's head and to ``live_head`` (or, through ``bind``, to a head proven rebase-equivalent to it);
+    ``None`` when there is none, the outcome is not countersignable or `trail.db` is unreadable (fail closed)."""
+    if not outcome.countersignable or not is_full_sha(live_head):
         return None
-    return _newest_per_phase_refusal(mine) or _legacy_head_refusal(mine, bind)
+    try:
+        rows = find_countersigns(full_repo, change_id) or []
+    except ValueError:
+        return None
+    for row in rows:
+        head = row["evidence"].get("head_sha")
+        if outcome.round_head_sha is not None and _recorded_head(head) != outcome.round_head_sha:
+            continue
+        if countersign_covers(row, repo=full_repo, change_id=change_id, head_sha=head,
+                              failing_card_ids=outcome.failing_card_ids, panel_id=outcome.panel_id) \
+                and bind(head) is None:
+            return str(row["id"])
+    return None
+
+
+def _verify_gate(
+    full_repo: str, change_id: int, *, live_head: str, allow_patch_continuity: bool, cwd: Optional[Path],
+    base_branch: Optional[str],
+) -> tuple[Optional[str], Optional[str]]:
+    """``(countersign id, refusal)`` of a numbered Change's Verify gate at ``live_head``: a refusal stands unless an
+    owner countersign covers exactly its rejected / inconclusive failing set."""
+    bind = _head_binding(live_head, allow_patch_continuity=allow_patch_continuity, cwd=cwd, base_branch=base_branch)
+    outcome = verify_state_outcome(full_repo, change_id, head_sha=live_head,
+                                   allow_patch_continuity=allow_patch_continuity, cwd=cwd, base_branch=base_branch)
+    if outcome.refusal is None:
+        return None, None
+    accepted = countersign_acceptance(outcome, full_repo=full_repo, change_id=change_id, live_head=live_head, bind=bind)
+    return (accepted, None) if accepted else (None, outcome.refusal)
 
 
 def _merge_base_result(
@@ -780,8 +897,8 @@ def _merge_pr(
     if refusal is not None:
         return refusal
     _entry, cwd = registered_checkout(str(gate["repo"]))
-    verify_refusal = verify_state_refusal(
-        str(gate["repo"]), int(pr_number), head_sha=str(gate["head_sha"]),
+    countersign_id, verify_refusal = _verify_gate(
+        str(gate["repo"]), int(pr_number), live_head=str(gate["head_sha"]),
         allow_patch_continuity=allow_patch_continuity, cwd=cwd, base_branch=gate.get("base_branch"),
     )
     if verify_refusal is not None:
@@ -801,6 +918,8 @@ def _merge_pr(
             "gate": gate,
         }
     base_result = _merge_base_result(gate, resolved, delete_branch, expected_head_sha)
+    if countersign_id:
+        base_result.update(countersigned=True, countersign_decision_id=countersign_id)
     return _readback_merge_state(repo_spec, gate, pr_number, base_result, workstream=workstream, host=host)
 
 
@@ -989,6 +1108,50 @@ def local_verification_refusal(
     if target_base != status.get("base_branch"):
         return f"base_branch {target_base!r} differs from the verified base {status.get('base_branch')!r}", status
     return None, status
+
+
+def _local_failing_outcome(refusal: str, status: Mapping[str, Any], tasks: Sequence[Mapping[str, Any]]) -> VerifyOutcome:
+    """The countersignable failing set of a local branch's refused verification: a standard pair whose Code Check
+    and Behavior Check cards are all ``done`` passes or ``reject`` / ``inconclusive`` (the ``blockers``), or a panel
+    whose rostered consensus is ``reject`` / ``inconclusive`` with every lane done; anything else carries none."""
+    lanes = [lane for lane in status.get("lanes") or [] if isinstance(lane, Mapping)]
+    by_id = {str(t.get("id")): t for t in tasks}
+    if status.get("consensus") not in COUNTERSIGN_VERDICTS or not lanes or any(
+            lane.get("status") != "done" for lane in lanes):
+        return VerifyOutcome(refusal)
+    if status.get("mode") == "panel":
+        panel_id = str(status.get("panel_id") or "")
+        members = [str(lane["task_id"]) for lane in lanes if panel_id and lane.get("panel_id") == panel_id]
+        workstreams = _card_workstreams(by_id, members)
+        roster = expected_panel_lane_ids(panel_id, [{"workstream": ws} for ws in workstreams]) if members else None
+        if roster is None or not set(roster) <= set(members):
+            return VerifyOutcome(refusal)  # an unknown roster or a missing lane never proves the consensus
+        return VerifyOutcome(refusal, panel_id=panel_id, panel_consensus=str(status["consensus"]),
+                             workstreams=workstreams)
+    buckets = {str(lane["task_id"]): verdict_bucket(lane.get("verdict")) for lane in lanes if not lane.get("panel_id")}
+    phases = {lane.get("phase") for lane in lanes if not lane.get("panel_id")}
+    if not phases >= {"verify-code", "verify-behavior"} or any(b not in ("pass", *COUNTERSIGN_VERDICTS)
+                                                                for b in buckets.values()):
+        return VerifyOutcome(refusal)
+    failing = {card: str(b) for card, b in buckets.items() if b in COUNTERSIGN_VERDICTS}
+    return VerifyOutcome(refusal, verdicts=failing, workstreams=_card_workstreams(by_id, list(failing)))
+
+
+def _card_workstreams(by_id: Mapping[str, Mapping[str, Any]], card_ids: Sequence[str]) -> tuple[str, ...]:
+    return tuple(sorted({task_workstream(by_id[c]) for c in card_ids if c in by_id} - {""}))
+
+
+def local_verify_outcome(
+    full_repo: str, branch: str, sha: str, target_base: Optional[str], workstream: Optional[str],
+) -> VerifyOutcome:
+    """`local_verification_refusal` as a `VerifyOutcome` (round head ``sha``) with its countersignable failing set."""
+    refusal, status = local_verification_refusal(full_repo, branch, sha, target_base, workstream)
+    if refusal is None:
+        return VerifyOutcome(None)
+    if target_base != status.get("base_branch"):
+        return VerifyOutcome(refusal)
+    _, tasks, _ = query_local_verify_cards(resolve_kanban_db_path(), branch=branch, workstream=workstream)
+    return replace(_local_failing_outcome(refusal, status, tasks), round_head_sha=sha)
 
 
 def _publish_verification_refusal(
@@ -1388,14 +1551,32 @@ def _refusal(res: dict[str, Any], error: str, *, refused: bool = True) -> dict[s
     return res
 
 
-def _verification_refusal(entry: dict[str, Any], gate: dict[str, Any], sha: str, workstream: Optional[str]) -> Optional[str]:
+def _local_gate(full_repo: str, branch: str, sha: str, base: Optional[str],
+                workstream: Optional[str]) -> tuple[Optional[str], Optional[str]]:
+    """``(countersign id, refusal)`` of a local branch's verification at exactly ``sha`` against ``base``."""
+    outcome = local_verify_outcome(full_repo, branch, sha, base, workstream)
+    if outcome.refusal is None:
+        return None, None
+    bind = _head_binding(sha, allow_patch_continuity=False, cwd=None, base_branch=base)
+    accepted = countersign_acceptance(outcome, full_repo=full_repo, change_id=branch, live_head=sha, bind=bind)
+    return (accepted, None) if accepted else (None, outcome.refusal)
+
+
+def _verification_refusal(
+    res: dict[str, Any], entry: dict[str, Any], gate: dict[str, Any], sha: str, workstream: Optional[str],
+) -> Optional[str]:
     """Why the Verify state at exactly ``sha`` forbids landing: a local branch needs passing local verification
-    against its base; a merge request needs the same Verify / Panel state as a GitHub PR."""
+    against its base; a merge request needs the same Verify / Panel state as a GitHub PR. A rejected / inconclusive
+    failing set covered by an owner countersign is accepted and marks ``res`` ``countersigned``."""
     full_repo, base = str(entry["repo"]), gate.get("base_branch")
     if gate.get("forge") == "local":
-        return local_verification_refusal(full_repo, str(gate["change_id"]), sha, base, workstream)[0]
-    return verify_state_refusal(full_repo, int(gate["change_id"]), head_sha=sha, cwd=entry_checkout(entry),
-                                base_branch=base)
+        accepted, refusal = _local_gate(full_repo, str(gate["change_id"]), sha, base, workstream)
+    else:
+        accepted, refusal = _verify_gate(full_repo, int(gate["change_id"]), live_head=sha, allow_patch_continuity=False,
+                                         cwd=entry_checkout(entry), base_branch=base)
+    if accepted:
+        res.update(countersigned=True, countersign_decision_id=accepted)
+    return refusal
 
 
 def _bind_local_workstream(res: dict[str, Any], entry: dict[str, Any], gate: dict[str, Any], sha: str) -> Optional[str]:
@@ -1407,7 +1588,7 @@ def _bind_local_workstream(res: dict[str, Any], entry: dict[str, Any], gate: dic
     full_repo, branch, base = str(entry["repo"]), str(gate["change_id"]), gate.get("base_branch")
     _, tasks, _ = query_local_verify_cards(resolve_kanban_db_path(), branch=branch)
     candidates = sorted({task_workstream(t) for t in tasks} - {""})
-    verified = [ws for ws in candidates if local_verification_refusal(full_repo, branch, sha, base, ws)[0] is None]
+    verified = [ws for ws in candidates if _local_gate(full_repo, branch, sha, base, ws)[1] is None]
     if len(verified) > 1:
         return (f"{branch!r} at {sha} is verified in several workstreams ({', '.join(verified)}); "
                 "pass workstream explicitly to choose the delivery unit this landing settles")
@@ -1460,7 +1641,7 @@ def _land_via_forge(
                                remote="origin", merge_pinned=True, source="land_change")
     res.update(gate=gate, head_sha=gate.get("head_sha"), url=gate.get("url"), base_branch=gate.get("base_branch"))
     refusal = _base_refusal(gate, expected_base_branch) or _gate_refusal(gate, sha, allow_stacked_merge) or \
-        _bind_local_workstream(res, entry, gate, sha) or _verification_refusal(entry, gate, sha, res["workstream"])
+        _bind_local_workstream(res, entry, gate, sha) or _verification_refusal(res, entry, gate, sha, res["workstream"])
     if refusal is not None:
         return _refusal(res, refusal)
     try:
@@ -1537,9 +1718,10 @@ def land_change(
                                method=res.get("method"), delete_branch=bool(delete_branch),
                                allow_patch_continuity=bool(allow_patch_continuity),
                                allow_stacked_merge=bool(allow_stacked_merge),
-                               workstream=res["workstream"], card_id=card_id, actor=actor)
+                               workstream=res["workstream"], card_id=card_id, actor=actor,
+                               countersign_decision_id=res.get("countersign_decision_id"))
         if forge == "local":
-            _settle_local_record(res, recorded)
+            _settle_local_record(res, recorded is not None)
     return res
 
 

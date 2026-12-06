@@ -860,6 +860,34 @@ class TestMergePrHardening(unittest.TestCase):
         self._refused(*self._merge(workstream="t-m"), "vp_miss01 have no active spawn_verify roster")
         self.assertEqual({r["result"] for r in _merge_rows()}, {"refused"})
 
+    def test_only_an_active_rounds_rejected_verdicts_carry_a_countersignable_failing_set(self):
+        from factonio.repos.publish_merge import verify_state_outcome, verify_state_refusal
+        from tests._repo_fixtures import _complete
+
+        def outcome() -> Any:
+            out = verify_state_outcome(REPO, 21, head_sha=SHA)
+            self.assertEqual(out.refusal, verify_state_refusal(REPO, 21, head_sha=SHA))
+            return out
+
+        self.assertEqual((outcome().refusal, outcome().countersignable), (None, False))
+        code, behavior = _verify_card("code"), _verify_card("behavior")
+        self.assertFalse(outcome().countersignable, "pending cards")
+        _complete(code, "reject")
+        _complete(behavior, "inconclusive")
+        self.assertFalse(outcome().countersignable, "legacy cards without an active round")
+        _spawn_row(verify_code_task_id=code, verify_behavior_task_id=behavior, head_sha=SHA.upper())
+        out = outcome()
+        self.assertEqual(out.refusal, f"Verify card {code} is done with verdict reject")
+        self.assertEqual((dict(out.verdicts), out.panel_id, out.round_head_sha, out.workstreams),
+                         ({code: "reject", behavior: "inconclusive"}, None, SHA, ("t-m",)))
+        _spawn_row(verify_code_task_id=code, blackbox_mode="mechanical_only")
+        self.assertEqual((dict(outcome().verdicts), outcome().round_head_sha), ({code: "reject"}, None))
+        _spawn_row(verify_code_task_id=code, verify_behavior_task_id="t_gone")
+        self.assertFalse(outcome().countersignable, "a missing card")
+        _spawn_row(panel_id="vp_rej001", panel_lanes=self._panel("vp_rej001", {"openai": "reject", "google": "pass"}))
+        self.assertEqual((outcome().panel_id, outcome().panel_consensus, outcome().failing_card_ids),
+                         ("vp_rej001", "reject", []))
+
 
 class TestAdapters(unittest.TestCase):
     def test_add_and_update_tools(self):
