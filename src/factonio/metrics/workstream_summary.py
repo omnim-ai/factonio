@@ -355,10 +355,14 @@ def _unresolved_count(cards: Sequence[Card], merged_prs: Sequence[Any], covered:
 
 
 def workstream_unresolved_attention(workstream_cards: Sequence[Card], merged_prs: Sequence[Any] = (),
-                                    governing_rows: Optional[Sequence[Mapping[str, Any]]] = None) -> int:
+                                    governing_rows: Optional[Sequence[Mapping[str, Any]]] = None,
+                                    coverage_cards: Optional[Sequence[Card]] = None) -> int:
     """Cards of one workstream needing attention, each counted once; merged PR / landed local units are settled and
-    verdicts covered by an owner countersign in ``governing_rows`` (`countersigned_card_ids`) are resolved."""
-    covered = countersigned_card_ids(workstream_cards, governing_rows, None, merged_prs)
+    verdicts covered by an owner countersign in ``governing_rows`` (`countersigned_card_ids`) are resolved.
+    Coverage is decided over ``coverage_cards`` (default ``workstream_cards``): the complete workstream when
+    ``workstream_cards`` is a page, so an off-page pending / failing lane still voids the countersign."""
+    covered = countersigned_card_ids(workstream_cards if coverage_cards is None else coverage_cards,
+                                     governing_rows, None, merged_prs)
     return _unresolved_count(workstream_cards, merged_prs, covered)
 
 

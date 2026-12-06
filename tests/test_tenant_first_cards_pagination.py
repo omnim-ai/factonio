@@ -787,6 +787,40 @@ class TestCountersignedUnitState(unittest.TestCase):
         self.assertEqual(_unresolved_attention_count(cards, governing_by_workstream={"ws": [row]}), 0)
         self.assertEqual(_unresolved_attention_count(cards, governing_by_workstream={"ws": None}), 1)
 
+    def test_paginated_cards_decide_countersign_coverage_over_the_complete_workstream(self):
+        from factonio import trail
+        from factonio.metrics.cards import thread_cards
+
+        for behavior, expected in ((("ready", None), 1), (("done", "pass"), 0)):
+            with self.subTest(behavior=behavior), isolated_hermes_home() as home:
+                db = home / "kanban.db"
+                with contextlib.closing(_init_kanban_db(db)) as conn:
+                    # Newest first: the rejected Code Check `v1` alone fills a `limit=1` page.
+                    for cid, phase, at, (status, verdict) in (("b1", "build", 1, ("done", None)),
+                                                              ("v2", "verify-behavior", 2, behavior),
+                                                              ("v1", "verify-code", 3, ("done", "reject"))):
+                        _insert_card(conn, task_id=cid, title=f"[{phase}] acme/api#7", workstream="ws",
+                                     session_id="s", skill=f"factonio:{phase}", created_at=at, status=status,
+                                     body=f"- Repository: `acme/api`\n- Expected HEAD SHA: `{CS_HEAD}`\n"
+                                          "- Pull Request: `acme/api#7`",
+                                     run_meta={"phase": phase, "verdict": verdict, "repo": "acme/api", "pr_number": 7,
+                                               "head_sha": CS_HEAD,
+                                               "published_pr": "https://github.com/acme/api/pull/7"})
+                    conn.commit()
+                trail.log_decision("countersign_rejection", workstream="ws", repo_slug="acme-api", actor="cli",
+                                   phase="merge", why="Owner accepted the rejection", result="countersigned",
+                                   evidence={"repo": "acme/api", "change_id": 7, "head_sha": CS_HEAD,
+                                             "verify_card_ids": ["v1"], "panel_id": None})
+                for limit in (None, 1):
+                    out = thread_cards(db, workstream="ws", limit=limit)
+                    self.assertEqual(out["cards"][0]["id"], "v1")
+                    self.assertEqual(len(out["cards"]), 3 if limit is None else 1)
+                    self.assertEqual(out["counts"]["unresolved_attention"], expected, f"limit={limit}")
+        from factonio.metrics.cards import _complete_live_cards
+
+        self.assertEqual(_complete_live_cards(None, [{"id": "v1", "workstream": "ws"}], {"ws": None}, "factonio"),
+                         {"ws": []}, "an unreadable snapshot never lends a page countersign coverage")
+
 
 def summarize_workstream_units(cards: list[dict[str, Any]], rows: list[dict[str, Any]]) -> dict[str, Any]:
     from factonio.metrics.workstream_summary import summarize_workstream
