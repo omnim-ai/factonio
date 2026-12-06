@@ -624,12 +624,31 @@ class TestSurfaceDiscovery(unittest.TestCase):
             "cmd/README.md": "package main\n", "cmd/-bad/main.go": main, "internal/cmd/inner/main.go": main,
             "go.work": "go 1.22\n\nuse (\n\t.\n\t./svc\n)\n", "svc/go.mod": "module example.com/svc\n",
             "svc/cmd/svcctl/main.go": main, "other/cmd/stray/main.go": main,
+            "cmd/library/doc.go": "/* Example:\npackage main\n*/\npackage library\n",
+            "cmd/indented/main.go": "  \tpackage main\n", "cmd/tool.v2/main.go": main, "cmd/a+b~c/main.go": main,
+            "cmd/mainlib/x.go": "package mainlib\n", "cmd/open/x.go": "/* package main\n",
+            "cmd/_skip/main.go": main, "cmd/testdata/main.go": main, "cmd/trail./main.go": main,
         }
         with isolated_hermes_home() as home:
             profile = _profile(_repo(home, "gocmd", files))
             no_root = _profile(_repo(home, "work", {k: v for k, v in files.items() if k != "go.mod"}))
-        self.assertEqual(profile["cli_sources"], {"svcctl": "svc/cmd/svcctl/main.go", "tzs": "cmd/tzs/flags.go"})
+        self.assertEqual(profile["cli_sources"], {
+            "a+b~c": "cmd/a+b~c/main.go", "indented": "cmd/indented/main.go", "svcctl": "svc/cmd/svcctl/main.go",
+            "tool.v2": "cmd/tool.v2/main.go", "tzs": "cmd/tzs/flags.go"})
         self.assertEqual(no_root["cli_sources"], {"svcctl": "svc/cmd/svcctl/main.go"})
+
+    def test_go_package_main_reads_only_the_package_clause(self) -> None:
+        from factonio.harness.detect import go_declares_package_main as is_main
+        for text in ("package main", "\ufeffpackage main\n", " \t\r\npackage main;", "// c\npackage main\n",
+                     "/* a */ /**/package /* b */ main // x", "package//c\nmain", "package\tmain/*x*/",
+                     "//\n//\n\npackage main", "/* x */\npackage main"):
+            self.assertTrue(is_main(text), repr(text))
+        for text in ("", "package", "package main2", "package mainlib", "packagemain", "package_main",
+                     "/* package main", "/* x */ package /* main", "package lib\npackage main",
+                     "/* Example:\npackage main\n*/\npackage library\n", "// package main", "x\ufeffpackage main",
+                     "\ufeff\ufeffpackage main", "package mai", "Package main", "package\u00a0main", "package mainé",
+                     "/* package main */", "/*/ package main", "func main() {}\npackage main"):
+            self.assertFalse(is_main(text), repr(text))
 
     def test_hidden_directory_files_never_add_stacks_routes_or_cli_commands(self) -> None:
         from factonio.harness import bootstrap_verify_harness, detect_repo_profile

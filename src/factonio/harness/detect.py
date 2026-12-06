@@ -97,7 +97,9 @@ CLAP_RE = re.compile(
     r"|\.subcommand\(\s*(?:\w+::)*Command::new\(\s*\"([^\"]+)\""
     r"|\bSubCommand::with_name\(\s*\"([^\"]+)\"")
 CLI_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
-GO_PACKAGE_MAIN_RE = re.compile(r"^package[ \t]+main\b", re.MULTILINE)
+# `go list ./...` command dirs: import-path-legal ASCII, no leading `.`/`_`/`-`, no trailing `.`.
+GO_CMD_DIR_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._~+-]*(?<!\.)")
+GO_SPACE = " \t\r\n"
 LANGUAGE_TOKENS: frozenset[str] = frozenset(LANG_BY_EXT.values())
 MAKE_TARGET_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9_.-]*)\s*:(?!=)", re.MULTILINE)
 # Make / just targets that become build / test / lint / start commands.
@@ -372,8 +374,35 @@ def profile_workspace_bins(root: Path, file_set: set[str], workspaces: list[str]
                 cli_commands.setdefault(name, rel)
 
 
+def _skip_go_space(text: str, i: int) -> int | None:
+    """Index of the first token at or after ``i`` past whitespace and comments; ``None`` on an unclosed ``/*``."""
+    while i < len(text):
+        if text[i] in GO_SPACE:
+            i += 1
+        elif text.startswith("//", i):
+            end = text.find("\n", i)
+            i = len(text) if end == -1 else end
+        elif text.startswith("/*", i):
+            end = text.find("*/", i + 2)
+            if end == -1:
+                return None
+            i = end + 2
+        else:
+            break
+    return i
+
+
 def go_declares_package_main(text: str) -> bool:
-    return GO_PACKAGE_MAIN_RE.search(text) is not None
+    """True when the Go file's package clause (its first token after an optional BOM, whitespace and comments)
+    is ``package main``."""
+    start = _skip_go_space(text, 1 if text.startswith("\ufeff") else 0)
+    if start is None or not text.startswith("package", start):
+        return False
+    name = _skip_go_space(text, start + len("package"))
+    if name is None or name == start + len("package") or not text.startswith("main", name):
+        return False
+    end = name + len("main")
+    return end == len(text) or text[end] in GO_SPACE + "/;"
 
 
 def profile_go_cmd_bins(root: Path, file_set: set[str], go_dirs: list[str], cli_commands: dict[str, str]) -> None:
@@ -383,7 +412,7 @@ def profile_go_cmd_bins(root: Path, file_set: set[str], go_dirs: list[str], cli_
         prefix = f"{go_dir}/cmd/" if go_dir else "cmd/"
         for rel in sorted(f for f in file_set if f.startswith(prefix) and not is_hidden_scan_path(f)):
             parts = rel[len(prefix):].split("/")
-            if (len(parts) != 2 or not CLI_NAME_RE.fullmatch(parts[0]) or parts[0] in cli_commands
+            if (len(parts) != 2 or not GO_CMD_DIR_RE.fullmatch(parts[0]) or parts[0] in ("testdata", *cli_commands)
                     or not parts[1].endswith(".go") or parts[1].endswith("_test.go")):
                 continue
             if go_declares_package_main(read_text(root / rel, CAPABILITY_TEXT_BYTES)):
