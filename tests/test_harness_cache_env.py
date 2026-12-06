@@ -143,6 +143,20 @@ class TestPersistentCacheRoot(unittest.TestCase):
             self.assertEqual((res["ok"], res["warnings"]), (True, []))
             self.assertEqual(out.read_text(), os.path.realpath(hr.cache_root_path(home, "repo:acme") / "s"))
 
+    def test_setup_fails_closed_without_running_when_a_cache_entry_escapes_the_root(self) -> None:
+        with isolated_hermes_home() as home, hr.open_runner_session(home) as host, \
+                tempfile.TemporaryDirectory() as outside:
+            out = home / "setup-ran"
+            root = Path(hr.persistent_cache_root("repo:acme")[0])
+            (root / "s").symlink_to(outside, target_is_directory=True)
+            res = hr.run_setup_steps(home, [{"cwd": ".", "argv": _py(f"open({str(out)!r}, 'w')")}], 30,
+                                     cache_env={"MY_CACHE_DIR": "{cache_dir}/s"}, runner_session=host,
+                                     approval_key="repo:acme")
+            self.assertEqual((res["ok"], res["status"], res["label"]), (False, "fail", "setup_steps"))
+            self.assertIn("cache_env MY_CACHE_DIR resolves outside", res["error"])
+            self.assertFalse(out.exists())
+            self.assertEqual(os.listdir(outside), [])
+
     def test_mechanical_verify_keys_setup_hooks_and_probes_by_the_registered_checkout(self) -> None:
         from factonio.harness import run_mechanical_verify_local
 
@@ -205,3 +219,47 @@ class TestCacheEnvRuns(unittest.TestCase):
             self.assertEqual(len(parents), 2, parents)  # one cache dir per hook
             self.assertFalse(any(os.path.lexists(p) for p in parents), "per-hook caches must be removed")
             self.assertFalse((home / "plugin-data" / "factonio" / "caches").exists())
+
+
+class TestParallelUnsafeCacheEnv(unittest.TestCase):
+    """Concurrent hooks get their own persistent `PARALLEL_UNSAFE_CACHE_ENV_KEYS` cache; every other key stays shared."""
+
+    PROBE = 'printf "%s|%s" "$NPM_CONFIG_CACHE" "$GOCACHE"'
+    CACHE_ENV = {"NPM_CONFIG_CACHE": "{cache_dir}/npm", "GOCACHE": "{cache_dir}/go"}
+
+    def _run(self, repo: Path, parallel: bool) -> list[list[str]]:
+        from factonio.harness import run_harness_hooks
+
+        hooks = [{"name": f"formal-{i}", "kind": "custom", "command": self.PROBE} for i in range(3)]
+        with mock.patch.dict(os.environ, {hr.PARALLEL_HOOKS_ENV: ""}):
+            res = run_harness_hooks(repo, hooks=hooks, cache_env=self.CACHE_ENV, parallel_hooks=parallel,
+                                    approval_key="repo:acme")
+        self.assertTrue(res["ok"], res["results"])
+        return [r["stdout"].split("|") for r in res["results"]]
+
+    def test_parallel_hooks_isolate_npm_cache_per_hook_and_share_every_other_key(self) -> None:
+        with isolated_hermes_home() as home, approval_stub():
+            repo = _make_repo(home)
+            first, second = self._run(repo, True), self._run(repo, True)
+            serial = self._run(repo, False)
+            root = os.path.realpath(hr.cache_root_path(home, "repo:acme"))
+            self.assertTrue(all(os.path.isdir(r[0]) for r in first + serial))
+        npm = [r[0] for r in first]
+        self.assertEqual(len(set(npm)), 3, npm)  # zero collision between concurrent hooks
+        self.assertEqual(npm, [r[0] for r in second])  # persistent: the same hook reuses its dir across runs
+        for i, path in enumerate(npm):
+            digest = hashlib.sha256(f"formal-{i}".encode()).hexdigest()[:12]
+            self.assertEqual(path, os.path.join(root, "npm", f"hook-{digest}"))
+        self.assertEqual({r[1] for r in first + second + serial}, {os.path.join(root, "go")})
+        self.assertEqual({r[0] for r in serial}, {os.path.join(root, "npm")})  # serial hooks share npm
+
+    def test_rewritten_templates_stay_inside_the_container_cache_dir_and_fail_closed(self) -> None:
+        isolated = hr.parallel_hook_cache_env({**self.CACHE_ENV, "WHOLE": "{cache_dir}"}, "h")
+        self.assertIsNotNone(isolated)
+        resolved = hr.resolve_container_cache_env(isolated, "/tmp/factonio-cache-abc")
+        digest = hashlib.sha256(b"h").hexdigest()[:12]
+        self.assertEqual(resolved, {"NPM_CONFIG_CACHE": f"/tmp/factonio-cache-abc/npm/hook-{digest}",
+                                    "GOCACHE": "/tmp/factonio-cache-abc/go", "WHOLE": "/tmp/factonio-cache-abc"})
+        self.assertIsNone(hr.parallel_hook_cache_env({}, "h"))
+        with self.assertRaises(ValueError):  # a rewritten template over the path-length limit is rejected
+            hr.parallel_hook_cache_env({"NPM_CONFIG_CACHE": "{cache_dir}/" + "n" * 128 + "/" + "m" * 127}, "h")

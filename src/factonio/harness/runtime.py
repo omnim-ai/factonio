@@ -1158,6 +1158,22 @@ def resolve_cache_env(cache_env: Mapping[str, str], cache_dir: str | Path) -> di
     return out
 
 
+# npm / npx unpack into ``$NPM_CONFIG_CACHE/_npx/<hash>/`` without locking: concurrent hooks sharing it corrupt it.
+PARALLEL_UNSAFE_CACHE_ENV_KEYS: frozenset[str] = frozenset({"NPM_CONFIG_CACHE"})
+
+
+def parallel_hook_cache_env(cache_env: Optional[Mapping[str, str]], hook_name: str) -> Optional[dict[str, str]]:
+    """``cache_env`` of one of several concurrent hooks: each `PARALLEL_UNSAFE_CACHE_ENV_KEYS` template gains the
+    persistent per-hook ``hook-<sha256(hook_name)[:12]>`` subdirectory (still below ``{cache_dir}``, reused by later
+    runs); every other key stays shared. ``ValueError`` when a rewritten template is invalid (fail closed)."""
+    if not cache_env:
+        return None
+    suffix = "/hook-" + hashlib.sha256(hook_name.encode("utf-8")).hexdigest()[:12]
+    isolated = {k: v + suffix if k in PARALLEL_UNSAFE_CACHE_ENV_KEYS else v for k, v in cache_env.items()}
+    cache_env_subpaths(isolated)  # validates every rewritten template
+    return isolated
+
+
 CACHE_ROOT_WARNING = "cache_env root unusable; using a throwaway cache directory"
 
 
@@ -1344,6 +1360,8 @@ def _run_setup_in_session(root: Path, steps: Sequence[Mapping[str, Any]], timeou
             failed = _failed_setup_step(root, steps, (started, timeout), env, runner_session)
         except EnvRunnerError as exc:  # the session broke once setup started: a failed (never skipped) setup
             failed = (None, {"exit_code": None, "timed_out": False}, f"the runtime session failed: {exc}")
+        except ValueError as exc:  # e.g. a persistent cache entry symlinked out of the root: nothing ran
+            failed = (None, {"exit_code": None, "timed_out": False}, f"setup did not run: {exc}")
         if failed is not None:
             idx, res, error = failed
             out.update(ok=False, status="fail", exit_code=res["exit_code"], timed_out=res["timed_out"] is True,
@@ -1430,7 +1448,8 @@ def run_harness_hooks(
     gets its own throwaway bytecode / mypy / Ruff cache directory (`hook_cache_env`), removed afterwards; the
     schema-v3 ``cache_env`` templates (default: `effective_stack_metadata` of the discovered manifest when ``hooks``
     is None, else none) resolve below ONE `cache_root_scope` root shared by every hook, keyed by ``approval_key`` (else
-    ``approval``'s key, else the checkout's); its fallback warning leads ``warnings``.
+    ``approval``'s key, else the checkout's); its fallback warning leads ``warnings``. Concurrent hooks each get their
+    own persistent subdirectory of a `PARALLEL_UNSAFE_CACHE_ENV_KEYS` cache (`parallel_hook_cache_env`).
 
     Each result carries its effective ``timeout_s`` and monotonic wall ``duration_s``. ``progress_cb`` (optional,
     best effort; serialized under parallel runs) receives ``hooks_planned`` once, then ``hook_started`` /
@@ -1452,6 +1471,7 @@ def run_harness_hooks(
     aborted, lock = threading.Event(), threading.Lock()
     completed: dict[int, dict[str, Any]] = {}  # manifest index -> result of each hook that finished
     cache_warnings: list[str] = []
+    hook_cache_envs = [parallel_hook_cache_env(cache_env, h["name"]) if parallel else cache_env for h, _ in planned]
     try:
         with tempfile.TemporaryDirectory(prefix="factonio-hook-caches-", ignore_cleanup_errors=True) as caches, \
                 cache_root_scope(root, cache_env, approval_key, verdict) as (cache_root, cache_warnings), \
@@ -1463,7 +1483,8 @@ def run_harness_hooks(
                     return
                 try:
                     entry = _execute_hook(hook, root, hook_timeout, base_ref,
-                                          (os.path.join(caches, str(index)), cache_root), progress_cb, cache_env,
+                                          (os.path.join(caches, str(index)), cache_root), progress_cb,
+                                          hook_cache_envs[index],
                                           session)
                 except EnvRunnerError:
                     aborted.set()

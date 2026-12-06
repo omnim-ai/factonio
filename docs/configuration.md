@@ -87,7 +87,7 @@ A schema v3 `.factonio/harness.json` declares:
 
 - **`runtime`:** the Env Runner (`host` by default, or `mise` / `devcontainer`; see below).
 - **`setup_steps`:** argv install steps with a `cwd` (e.g. `["npm", "ci"]`).
-- **`cache_env`:** tool caches redirected to `{cache_dir}/<name>`. `{cache_dir}` is one persistent per-repository root, `<root HERMES_HOME>/plugin-data/factonio/caches/<sha256(approval key)[:16]>/` (mode `0700`), shared by setup, hooks, read-only probes and later runs. A symlinked, non-directory or foreign-owned root falls back to a throwaway directory per call, with a warning.
+- **`cache_env`:** tool caches redirected to `{cache_dir}/<name>`. `{cache_dir}` is one persistent per-repository root, `<root HERMES_HOME>/plugin-data/factonio/caches/<sha256(approval key)[:16]>/` (mode `0700`), shared by setup, hooks, read-only probes and later runs. Under `--parallel-hooks`, `NPM_CONFIG_CACHE` (npm/npx unpack without locking) gets a persistent `hook-<sha256(hook name)[:12]>` subdirectory per hook. Under the `devcontainer` runtime the root maps to `/tmp/factonio-cache-<id>` inside the session container, which is removed afterwards, so those caches last one session only. A symlinked, non-directory or foreign-owned root falls back to a throwaway directory per call, with a warning.
 - **`watched_files`:** gate-defining configs whose edits deserve review (CI workflows, lint / type / coverage configs).
 - **`regenerable_dirs`:** build output to ignore (`dist`, `target`, `node_modules`).
 - **Hooks** (`static_check` / `architecture` / `code_health` / `property_test` / `mutation` / `formal_spec` / `visual_diff` / `custom`), each `required` or optional, with an optional `report` (see Report Parsers).
