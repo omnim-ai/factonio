@@ -771,7 +771,12 @@ describe('collapsed Done completion duration', () => {
 
   test('calm tabular styling that never hides or shrinks at narrow pane widths', () => {
     const css = STYLES.replace(/\/\*[\s\S]*?\*\//g, '')
-    const rule = (sel: string) => css.match(new RegExp(`(?:^|\\n)${sel.replace(/[.()>:-]/g, '\\$&')} \\{([^}]*)\\}`))?.[1] ?? ''
+    const rule = (sel: string) => {
+      const open = `\n${sel} {`
+      const start = css.indexOf(open)
+      const end = start < 0 ? -1 : css.indexOf('}', start + open.length)
+      return end < 0 ? '' : css.slice(start + open.length, end)
+    }
     expect(rule('.fc-sb-ws-dur')).toBe(' flex: none; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10.5px; color: var(--ui-text-secondary); white-space: nowrap; ')
     expect(rule('.fc-sb-ws-r2-right:has(> .fc-sb-ws-dur)')).toBe(' flex-shrink: 0; ')
     // No container / media rule ever hides, clips or shrinks it.
