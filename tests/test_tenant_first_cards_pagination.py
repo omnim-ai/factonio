@@ -412,6 +412,11 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
         for ts in ("1970-01-01T00:20:00", "1970-01-01 00:20:00Z", "1970-01-01T00:20:00+0100", 1200, 1200.0, True,
                    None, "", "1970-01-01T00:20:00z", "\u0661970-01-01T00:20:00Z", "1970-02-30T00:20:00Z"):
             self.assertEqual(completion_durations(base, [late | {"ts": ts}])[0], 10, repr(ts))
+        day = [{"created_at": 1796515200, "completed_at": 1796515260}]  # Desktop `trailMs` agrees on every offset below
+        for offset in ("+00:60", "-00:60", "+24:00", "-24:00", "+99:00", "+23:60"):
+            self.assertEqual(completion_durations(day, [late | {"ts": f"2026-12-06T23:59:59{offset}"}])[0], 60, offset)
+        for offset, wall in (("+23:58", 119), ("-23:59", 172739), ("-00:00", 86399)):
+            self.assertEqual(completion_durations(day, [late | {"ts": f"2026-12-06T23:59:59{offset}"}])[0], wall, offset)
         for bad_row in (late | {"result": "pass"}, late | {"decision": "publish_change"}, late | {"is_superseded": True},
                         late | {"decision": ["land_change"]}, "land_change", None):
             self.assertEqual(completion_durations(base, [bad_row])[0], 10, repr(bad_row))

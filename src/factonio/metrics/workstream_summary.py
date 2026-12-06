@@ -1285,7 +1285,10 @@ def _created_at(cards: Sequence[Card]) -> Optional[float]:
 _EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
 _LANDING_DECISIONS = ("land_change", "merge_pr")
 # Extended ISO-8601 date-time with an explicit ``Z`` / ``±HH:MM`` offset (offset-less local times never count).
-_OFFSET_TS_RE = re.compile(r"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})\Z", re.ASCII)
+# Offsets are range-checked (00-23 : 00-59) because `fromisoformat` normalizes ``+00:60`` where `Date.parse` rejects it.
+_OFFSET_TS_RE = re.compile(
+    r"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)\Z", re.ASCII
+)
 
 
 def _finite(value: Any) -> Optional[float]:
