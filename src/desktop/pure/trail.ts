@@ -16,7 +16,7 @@ export const resultTone = (r: unknown) => TRAIL_TONE[String(r || '').toLowerCase
 
 // Decision History titles for the common codes (DESIGN.md); everything else is humanized.
 const DECISION_TITLES: Readonly<Record<string, string>> = {
-  change_gate: 'Change gate check', bootstrap_verify: 'Bootstrap verify', land_change: 'Change landed', publish_change: 'Publish change',
+  change_gate: 'Change gate check', bootstrap_verify: 'Bootstrap verify', land_change: 'Change landed', countersign_rejection: 'Rejection countersigned', publish_change: 'Publish change',
   restack_change: 'Change restacked', close_change: 'Change closed',
   // Historical read-only pre-rename trail.db codes read like their canonical names.
   pr_gate: 'Change gate check', merge_pr: 'Change landed', publish_pr: 'Publish change', restack_pr: 'Change restacked',

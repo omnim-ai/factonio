@@ -686,6 +686,15 @@ describe('collapsedWorkstreamProgress', () => {
     expect(prog(all.slice(0, 6), 8).breakdown).toBe('1 merged · 1 passed · 2 awaiting build')
     expect(prog([BLOCKED_U, INCONCLUSIVE_U, cu(), cu()]).breakdown).toBe('1 blocked · 1 inconclusive · 2 queued')
   })
+  test('a Countersigned unit counts after merged, waits calmly and never reads Attention', () => {
+    const pre = cu({ state: 'countersigned', badge: 'Countersigned', tone: 'muted' })
+    const landed = cu({ state: 'merged', badge: 'Countersigned', tone: 'muted', merged: true, isComplete: true })
+    expect(prog([BUILDING_U, PASSED_U, pre, MERGED_U]).breakdown).toBe('1 merged · 1 countersigned · 1 passed')
+    expect(prog([pre, landed]).segments.map(s => s.tone)).toEqual(['wait', 'wait'])
+    expect(st({ wsState: 'active', units: [pre, landed] })).toEqual(['Waiting', 'wait', false])
+    expect(st({ units: [landed, MERGED_U] })).toEqual(['Done', 'ok', false])
+    expect(unitGitTone(pre.tone)).toBe('muted')
+  })
 })
 
 describe('collapsedFramingNote', () => {

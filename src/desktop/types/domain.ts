@@ -320,9 +320,12 @@ export interface TrailDecision {
   repo_slug?: string | null
   phase?: string | null
   card_id?: string | null
+  /** A `countersign_rejection` row's owner surface (`cli` / `human`); null in `governing_trail` otherwise. */
   actor?: string | null
   decision?: string | null
+  /** A `countersign_rejection` row's path-free owner rationale (`governing_trail`: at most 500 chars). */
   why?: string | null
+  /** `countersign_rejection`: `{change_id, repo, head_sha, verify_card_ids, panel_id}` (`countersign.ts`). */
   evidence?: Evidence | null
   result?: string | null
   supersedes_id?: string | null
@@ -1021,6 +1024,10 @@ export interface UnitCore extends UnitStatusView {
   fixRounds: number
   maxFixRounds: number | null
   merged: boolean
+  /** An owner countersign covers the current round's rejected / inconclusive checks (`countersignCoverage`). */
+  countersigned: boolean
+  /** That covering `countersign_rejection` row, else null. */
+  countersign: TrailDecision | null
   publishReady: boolean
   publishIds: string[]
   panelHold: string | null
@@ -1096,6 +1103,7 @@ export interface UnitFlowInput {
   kind?: string | null
   publishReady?: boolean | null
   isComplete?: boolean | null
+  countersign?: TrailDecision | null
 }
 
 /** One PR chip in the Initiative header. */

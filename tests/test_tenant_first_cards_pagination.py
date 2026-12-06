@@ -342,7 +342,7 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
                          [("pr:acme/api#8", "merged", "Merged", True, True), ("pr:acme/api#7", "merged", "Merged",
                                                                              True, True)])
         self.assertEqual(set(ws["units"][0]), {"key", "kind", "title", "state", "badge", "tone", "merged",
-                                               "is_complete"})
+                                               "is_complete", "countersigned"})
         self.assertEqual((ws["framing"], ws["repo"], ws["display_name"]),
                          ({"define": "done", "design": "skipped"}, "acme/api", "Auth rework"))
         self.assertTrue(ws["can_archive"])
@@ -642,6 +642,139 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
                          ("Name", None, None))
         self.assertIsNone(served_line("see holdout/scenario.md", 55))
         self.assertEqual((clip_line("a\x00 \n b", 80), clip_line("   ", 80), clip_line(3, 80)), ("a b", None, None))
+
+
+# --- Countersigned Unit state (Python twin of `src/desktop/pure/countersign.test.ts`, same named cases) -----------
+
+CS_HEAD, CS_OTHER = "a" * 40, "b" * 40
+
+
+def _cs_pr(head: str = CS_HEAD) -> dict[str, Any]:
+    return {**_pr(7), "head_sha": head}
+
+
+def _countersign(**over: Any) -> dict[str, Any]:
+    """One public `governing_trail` ``countersign_rejection`` row covering PR acme/api#7 card ``v1`` at `CS_HEAD`."""
+    ev = {"change_id": 7, "repo": "acme/api", "head_sha": CS_HEAD, "verify_card_ids": ["v1"], **over.pop("ev", {})}
+    return {"id": "d_cs1", "ts": "2026-01-02T00:00:00Z", "workstream": "ws", "decision": "countersign_rejection",
+            "phase": "merge", "result": "countersigned", "actor": "cli", "why": "flaky e2e accepted",
+            "is_superseded": False, "evidence": ev, **over}
+
+
+def _cs_cards(**over: Any) -> list[dict[str, Any]]:
+    """Build ``b1`` -> rejected Code Check ``v1`` + passing Behavior Check ``v2`` on PR acme/api#7."""
+    head = over.pop("head", CS_HEAD)
+    cards = [_wire("b1", "build", at=1, pr=_cs_pr(head)),
+             _wire("v1", "verify-code", at=2, pr=_cs_pr(head), verdict="reject", summary="Unsafe parser"),
+             _wire("v2", "verify-behavior", at=3, pr=_cs_pr(head), verdict="pass")]
+    for card in cards:
+        card.update(over.pop(card["id"], {}))
+    return cards + over.pop("extra", [])
+
+
+_CS_PANEL = [_wire(f"p{i}", "verify-code", at=2.5 + i, pr=_cs_pr(), verdict=v, panel_id="vp_1", panel_vendor=vendor)
+             for i, (v, vendor) in enumerate((("reject", "openai"), ("pass", "anthropic")))]
+_CS_GATE = {"target_mode": "pr", "pr_number": 7, "repo_slug": "acme-api", "ts": "2099-01-01T00:00:00Z"}
+
+# name -> (cards, meta, governing rows, (unit state, badge, tone, countersigned, merged, is_complete), ws state)
+COUNTERSIGN_PARITY: dict[str, tuple[Any, ...]] = {
+    "pre_land_covered": (_cs_cards(), {}, [_countersign()],
+                         ("countersigned", "Countersigned", "muted", True, False, False), "active"),
+    "no_countersign": (_cs_cards(), {}, [], ("attention", "Rejected", "bad", False, False, False), "attention"),
+    "merged_and_covered": (_cs_cards(), {"merged_prs": [{"number": 7, "repo": "acme/api"}]}, [_countersign()],
+                           ("merged", "Countersigned", "muted", True, True, True), "completed"),
+    "merged_uncovered": (_cs_cards(), {"merged_prs": [{"number": 7, "repo": "acme/api"}]}, [],
+                         ("merged", "Merged", "ok", False, True, True), "completed"),
+    "revoked": (_cs_cards(), {}, [_countersign(is_superseded=True)],
+                ("attention", "Rejected", "bad", False, False, False), "attention"),
+    "head_moved": (_cs_cards(head=CS_OTHER), {}, [_countersign()],
+                   ("attention", "Rejected", "bad", False, False, False), "attention"),
+    "headless_cards": (_cs_cards(head=None), {}, [_countersign()],
+                       ("countersigned", "Countersigned", "muted", True, False, False), "active"),
+    "partial_failing_set": (_cs_cards(v2={"verdict": "inconclusive"}), {}, [_countersign()],
+                            ("attention", "Rejected", "bad", False, False, False), "attention"),
+    "inconclusive_covered": (_cs_cards(v1={"verdict": "inconclusive"}), {}, [_countersign()],
+                             ("countersigned", "Countersigned", "muted", True, False, False), "active"),
+    "other_change": (_cs_cards(), {}, [_countersign(ev={"change_id": 8})],
+                     ("attention", "Rejected", "bad", False, False, False), "attention"),
+    "agent_actor": (_cs_cards(), {}, [_countersign(actor=None)],
+                    ("attention", "Rejected", "bad", False, False, False), "attention"),
+    "newer_retry_round": (_cs_cards(extra=[_wire("b2", "build", at=4, pr=_cs_pr(), status="running")]), {},
+                          [_countersign()], ("running", "Building", "info", False, False, False), "active"),
+    "pending_lane": (_cs_cards(v2={"verdict": None, "status": "ready"}), {}, [_countersign()],
+                     ("attention", "Rejected", "bad", False, False, False), "attention"),
+    "hard_block_wins": (_cs_cards(extra=[_wire("x", "verify-behavior", at=4, pr=_cs_pr(), status="blocked")]), {},
+                        [_countersign()], ("attention", "Rejected", "bad", False, False, False), "attention"),
+    "needs_input_wins": (_cs_cards(v2={"verdict": None, "status": "blocked", "block_kind": "needs_input"}), {},
+                         [_countersign()], ("needs_input", "Needs reply", "warn", False, False, False), "attention"),
+    "mechanical_fail_wins": (_cs_cards(), {"mechanical_verifications": [{**_CS_GATE, "status": "fail"}]},
+                             [_countersign()], ("attention", "Blocked", "bad", True, False, False), "attention"),
+    "ci_wait_wins": (_cs_cards(), {"mechanical_verifications": [{**_CS_GATE, "status": "pending"}]},
+                     [_countersign()], ("gate_wait", "Waiting on CI", "warn", True, False, False), "active"),
+    "panel_covered": (_cs_cards(v1={"verdict": "pass"}, extra=_CS_PANEL), {},
+                      [_countersign(ev={"verify_card_ids": [], "panel_id": "vp_1"})],
+                      ("countersigned", "Countersigned", "muted", True, False, False), "active"),
+    "panel_uncovered": (_cs_cards(v1={"verdict": "pass"}, extra=_CS_PANEL), {}, [_countersign()],
+                        ("attention", "Rejected", "bad", False, False, False), "attention"),
+}
+
+
+class TestCountersignedUnitState(unittest.TestCase):
+    def test_python_typescript_parity_cases(self):
+        from factonio.metrics.workstream_summary import summarize_workstream
+
+        for name, (cards, meta, rows, unit, state) in COUNTERSIGN_PARITY.items():
+            with self.subTest(name):
+                ws = summarize_workstream("acme-api-cs", cards, meta, rows, repos=["acme/api"])
+                self.assertEqual(len(ws["units"]), 1)
+                u = ws["units"][0]
+                self.assertEqual(tuple(u[k] for k in ("state", "badge", "tone", "countersigned", "merged",
+                                                      "is_complete")), unit)
+                self.assertEqual(ws["state"], state)
+                settled = unit[0] in ("countersigned", "merged", "running", "gate_wait")
+                self.assertEqual(ws["unresolved_attention"] == 0, settled)
+
+    def test_covered_cards_leave_unresolved_attention_and_the_subtitle(self):
+        from factonio.metrics.workstream_summary import (
+            build_unit, compute_panels, countersigned_card_ids, workstream_unresolved_attention, _Scope,
+        )
+
+        cards, rows = _cs_cards(), [_countersign()]
+        self.assertEqual(workstream_unresolved_attention(cards), 1)
+        self.assertEqual(workstream_unresolved_attention(cards, (), rows), 0)
+        covered = countersigned_card_ids(cards, rows, None)
+        self.assertEqual(covered, {"v1": rows[0]})
+        self.assertEqual(countersigned_card_ids(cards, [{"decision": "land_change"}, "x"], None), {})
+        panels = compute_panels(cards, rows)
+        unit = build_unit("pr:acme/api#7", cards, _Scope(cards, (), covered), {}, panels)
+        self.assertEqual((unit["countersigned"], unit["countersign_id"], unit["panel_hold"]), (True, "d_cs1", None))
+        newer = _countersign(id="d_cs2", ts="2026-01-03T00:00:00Z")
+        self.assertEqual(countersigned_card_ids(cards, [rows[0], newer], None)["v1"]["id"], "d_cs2")
+        two_heads = _cs_cards(v2={"verdict": "reject", "pr": _cs_pr(CS_OTHER)})
+        both = _countersign(ev={"verify_card_ids": ["v1", "v2"]})
+        self.assertEqual(countersigned_card_ids(two_heads, [both], None), {}, "covered cards disagree on the head")
+
+    def test_local_branch_countersign_and_cards_counts(self):
+        from factonio.metrics.cards import _unresolved_attention_count
+
+        target = {"repo": "acme/api", "branch": "feat/x", "head_sha": CS_HEAD}
+        cards = [_wire("b1", "build", at=1, local_target=target),
+                 _wire("v1", "verify-code", at=2, local_target=target, verdict="reject")]
+        row = _countersign(ev={"change_id": "feat/x"})
+        ws = summarize_workstream_units(cards, [row])
+        self.assertEqual((ws["state"], ws["units"][0]["state"]), ("active", "countersigned"))
+        self.assertEqual(summarize_workstream_units(cards, [_countersign()])["units"][0]["badge"], "Rejected")
+        no_repo = [c | {"local_target": {k: v for k, v in target.items() if k != "repo"}} for c in cards]
+        self.assertEqual(summarize_workstream_units(no_repo, [row])["units"][0]["badge"], "Rejected")
+        self.assertEqual(_unresolved_attention_count(cards), 1)
+        self.assertEqual(_unresolved_attention_count(cards, governing_by_workstream={"ws": [row]}), 0)
+        self.assertEqual(_unresolved_attention_count(cards, governing_by_workstream={"ws": None}), 1)
+
+
+def summarize_workstream_units(cards: list[dict[str, Any]], rows: list[dict[str, Any]]) -> dict[str, Any]:
+    from factonio.metrics.workstream_summary import summarize_workstream
+
+    return summarize_workstream("acme-api-cs", cards, {}, rows, repos=["acme/api"])
 
 
 def _seed_session(db_path: Path) -> None:

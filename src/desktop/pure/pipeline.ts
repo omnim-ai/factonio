@@ -3,9 +3,9 @@
 // in one Title Case vocabulary (`Done`, `Passed`, `Rejected`, `Blocked`, `Running`, `Waiting`, ...).
 import type { UnitChecks, UnitFlow, UnitGate } from '../types/domain'
 
-export const VF_WORD: Readonly<Record<string, string>> = { done: 'Passed', running: 'Running', queued: 'Queued', pending: 'Queued', held: 'Held', fast: 'Covered by Harness', attention: 'Rejected', needs_input: 'Inconclusive' }
+export const VF_WORD: Readonly<Record<string, string>> = { done: 'Passed', running: 'Running', queued: 'Queued', pending: 'Queued', held: 'Held', fast: 'Covered by Harness', attention: 'Rejected', needs_input: 'Inconclusive', countersigned: 'Countersigned' }
 
-export const VF_ICON: Readonly<Record<string, string>> = { done: 'check', queued: 'ring', pending: 'ring', held: 'dash', fast: 'bolt', attention: 'x', needs_input: 'ring', running: 'ring' }
+export const VF_ICON: Readonly<Record<string, string>> = { done: 'check', queued: 'ring', pending: 'ring', held: 'dash', fast: 'bolt', attention: 'x', needs_input: 'ring', running: 'ring', countersigned: 'shield' }
 
 export const BUILD_WORD: Readonly<Record<string, string>> = { done: 'Done', running: 'Running', attention: 'Blocked', needs_input: 'Needs reply', queued: 'Queued', pending: 'Queued' }
 
@@ -40,13 +40,13 @@ export function gateNodeView(gate: UnitGate): GateNodeView {
 export const checksWord = (checks: Pick<UnitChecks, 'status' | 'fastPath'> | null | undefined): string | null =>
   (checks ? (checks.fastPath ? 'Fast-path' : wordOf(CK_WORD, checks.status) ?? null) : null)
 
-const VERIFY_PRIORITY: readonly (readonly [string, string])[] = [['attention', 'Rejected'], ['needs_input', 'Inconclusive'], ['running', 'Running'], ['held', 'Held']]
+const VERIFY_PRIORITY: readonly (readonly [string, string])[] = [['attention', 'Rejected'], ['needs_input', 'Inconclusive'], ['running', 'Running'], ['held', 'Held'], ['countersigned', 'Countersigned']]
 
 const passed = (state: unknown) => state === 'done' || state === 'fast'
 
 /**
  * The unified Verify pill over Code | Behavior, symmetric and fail-closed: the more urgent lane wins
- * (`Rejected` > `Inconclusive` > `Running` > `Held`), `Passed` only when both lanes passed or were
+ * (`Rejected` > `Inconclusive` > `Running` > `Held` > owner `Countersigned`), `Passed` only when both lanes passed or were
  * covered by Harness, else `Queued`.
  */
 export function verifyWord(diff: unknown, bb: unknown): string {

@@ -27,6 +27,12 @@ const PANEL_SEVERITY: Readonly<Record<string, number>> = { reject: 3, inconclusi
 
 export const PANEL_TONE: Readonly<Record<string, string>> = { pass: 'pass', reject: 'reject', inconclusive: 'warn', pending: 'info' }
 
+/** A panel's tag tone; a rejecting / inconclusive panel an owner countersign names reads calm `muted`. */
+export function panelTone(p: Pick<WorkstreamPanel, 'id' | 'consensus'>, countersign: TrailDecision | null | undefined): string | undefined {
+  const covered = fieldOf(countersign?.evidence, 'panel_id') === p.id && (p.consensus === 'reject' || p.consensus === 'inconclusive')
+  return covered ? 'muted' : PANEL_TONE[p.consensus]
+}
+
 export const PANEL_GLYPH: Readonly<Record<string, string>> = { pass: 'check', reject: 'x', inconclusive: 'attention', pending: 'spin' }
 
 const PASS_VERDICTS = new Set(['pass'])

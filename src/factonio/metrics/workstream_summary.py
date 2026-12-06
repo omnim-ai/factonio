@@ -13,7 +13,7 @@ import math
 import re
 import unicodedata
 from datetime import datetime
-from typing import Any, Iterable, Mapping, Optional, Sequence
+from typing import Any, Container, Iterable, Mapping, Optional, Sequence
 
 from ..foundation.validators import FULL_SHA_RE, WORKSTREAM_RE, validate_change_id, validate_default_branch, validate_repo_path
 from ..foundation.vocabulary import (
@@ -23,7 +23,7 @@ from ..foundation.vocabulary import (
     contains_holdout_reference,
     normalize_card_phase,
 )
-from ..trail.countersign import COUNTERSIGN_ACTORS, COUNTERSIGN_DECISION
+from ..trail.countersign import COUNTERSIGN_ACTORS, COUNTERSIGN_DECISION, countersign_covers
 
 Card = Mapping[str, Any]
 
@@ -334,32 +334,44 @@ def _unresolved_verdict(card: Card, unit_cards: Sequence[Card], tone: str) -> bo
     return _tone(card.get("verdict")) == tone and not is_superseded_verdict(card, unit_cards)
 
 
-def card_needs_attention(card: Card, unit_key: str, unit_cards: Sequence[Card]) -> bool:
+def card_needs_attention(card: Card, unit_key: str, unit_cards: Sequence[Card], covered: Container[str] = ()) -> bool:
+    """An unresolved block, or an unsuperseded reject / inconclusive verdict no countersign ``covered`` (card ids)."""
     if _unresolved_block(card, unit_key, unit_cards):
         return True
-    return card.get("verdict") in _OPEN_VERDICTS and not is_superseded_verdict(card, unit_cards)
+    return (_is_str_in(card.get("verdict"), _OPEN_VERDICTS) and str(card.get("id")) not in covered
+            and not is_superseded_verdict(card, unit_cards))
 
 
-def workstream_unresolved_attention(workstream_cards: Sequence[Card], merged_prs: Sequence[Any] = ()) -> int:
-    """Cards of one workstream needing attention, each counted once; merged PR / landed local units are settled."""
-    by_id = {str(c.get("id")): c for c in workstream_cards}
-    keyed = [(c, card_unit_key(c, by_id, merged_prs=merged_prs)) for c in workstream_cards]
+def _unresolved_count(cards: Sequence[Card], merged_prs: Sequence[Any], covered: Container[str]) -> int:
+    by_id = {str(c.get("id")): c for c in cards}
+    keyed = [(c, card_unit_key(c, by_id, merged_prs=merged_prs)) for c in cards]
     units: dict[str, list[Card]] = {}
     for card, key in keyed:
         units.setdefault(key, []).append(card)
     return sum(
         1 for card, key in keyed
-        if not unit_is_settled(key, units[key], merged_prs) and card_needs_attention(card, key, units[key])
+        if not unit_is_settled(key, units[key], merged_prs) and card_needs_attention(card, key, units[key], covered)
     )
 
 
-class _Scope:
-    """One workstream's cards with lazily resolved unit keys, merge-aware (``merged=True``) or not."""
+def workstream_unresolved_attention(workstream_cards: Sequence[Card], merged_prs: Sequence[Any] = (),
+                                    governing_rows: Optional[Sequence[Mapping[str, Any]]] = None) -> int:
+    """Cards of one workstream needing attention, each counted once; merged PR / landed local units are settled and
+    verdicts covered by an owner countersign in ``governing_rows`` (`countersigned_card_ids`) are resolved."""
+    covered = countersigned_card_ids(workstream_cards, governing_rows, None, merged_prs)
+    return _unresolved_count(workstream_cards, merged_prs, covered)
 
-    def __init__(self, cards: Sequence[Card], merged_prs: Sequence[Any]) -> None:
+
+class _Scope:
+    """One workstream's cards with lazily resolved unit keys, merge-aware (``merged=True``) or not; ``covered`` maps
+    the card ids an owner countersign covers to that countersign (`countersigned_card_ids`)."""
+
+    def __init__(self, cards: Sequence[Card], merged_prs: Sequence[Any],
+                 covered: Optional[Mapping[str, Mapping[str, Any]]] = None) -> None:
         self.cards = list(cards)
         self.by_id = {str(c.get("id")): c for c in self.cards}
         self.merged_prs = tuple(merged_prs)
+        self.covered: Mapping[str, Mapping[str, Any]] = covered or {}
         self._keys: dict[bool, dict[int, str]] = {}
         self._units: dict[bool, dict[str, list[Card]]] = {}
 
@@ -388,10 +400,11 @@ class _Scope:
         unit = self.unit_cards(card, merged)
         if kind == "block":
             return _unresolved_block(card, self.key(card, merged), unit)
-        return _unresolved_verdict(card, unit, "reject" if kind == "reject" else "warn")
+        tone = "reject" if kind == "reject" else "warn"
+        return str(card.get("id")) not in self.covered and _unresolved_verdict(card, unit, tone)
 
     def is_attention(self, card: Card, merged: bool = False) -> bool:
-        return card_needs_attention(card, self.key(card, merged), self.unit_cards(card, merged))
+        return card_needs_attention(card, self.key(card, merged), self.unit_cards(card, merged), self.covered)
 
     def bucket(self, card: Card) -> str:
         """Desktop `statusBucket`: merged unit -> done, attention, done / superseded hard block, else active."""
@@ -732,6 +745,102 @@ def _panel_hold(panel_ids: Sequence[str], panels: Panels) -> Optional[str]:
     return hold
 
 
+# --- Owner countersigns (desktop `countersign.ts` + `workstreams.ts` `countersignCoverage`) ---------------------
+
+
+def _card_heads(card: Card) -> set[str]:
+    """The lowercase full head SHAs ``card``'s ``pr`` / ``local_target`` name (abbreviated or absent heads: none)."""
+    heads = set()
+    for field in ("pr", "local_target"):
+        ref = card.get(field)
+        head = _low(ref.get("head_sha")) if isinstance(ref, Mapping) else ""
+        if FULL_SHA_RE.fullmatch(head):
+            heads.add(head)
+    return heads
+
+
+def _unit_change(key: str, cards: Sequence[Card]) -> Optional[tuple[str, int | str]]:
+    """``(repo, change_id)`` of a PR unit (its number) or a local unit (its branch, repo from a local target)."""
+    kind = key.partition(":")[0]
+    if kind == "pr":
+        number, repo = _unit_pr(key, cards)
+        return (repo, number) if number is not None and repo else None
+    if kind != "local":
+        return None
+    targets = [c.get("local_target") for c in cards]
+    local_repo = next((r for t in targets if isinstance(t, Mapping) for r in (barrier_str(t.get("repo")),) if r), None)
+    return (local_repo, key[len("local:"):]) if local_repo else None
+
+
+def _failing_set(cards: Sequence[Card], panels: Panels) -> Optional[tuple[list[str], Optional[str], list[Card]]]:
+    """``(failing card ids, failing panel id, covered cards)`` of a unit's current round, else ``None``.
+
+    Only a settled round has one: every current-round verify card ``done``, no pending panel and at most one
+    rejecting / inconclusive panel. Failing cards are the unsuperseded reject / inconclusive verdicts outside that
+    panel; the covered cards add the panel's lanes. An empty failing set is ``None``.
+    """
+    verify = _last_round_verify(cards)
+    if any(c.get("status") != "done" for c in verify):
+        return None
+    holds = {pid: _panel_hold([pid], panels) for pid in _active_panel_ids(verify)}
+    failing_panels = [pid for pid, hold in holds.items() if hold]
+    if "pending" in holds.values() or len(failing_panels) > 1:
+        return None
+    panel = failing_panels[0] if failing_panels else None
+    lanes = [c for c in cards if panel is not None and c.get("panel_id") == panel]
+    failing = [c for c in cards if not (panel is not None and c.get("panel_id") == panel)
+               and _tone(c.get("verdict")) in ("reject", "warn") and not is_superseded_verdict(c, cards)]
+    if not failing and panel is None:
+        return None
+    return sorted(str(c.get("id")) for c in failing), panel, failing + lanes
+
+
+def _unit_countersign(key: str, cards: Sequence[Card], rows: Sequence[Mapping[str, Any]], panels: Panels
+                      ) -> Optional[tuple[Mapping[str, Any], list[Card]]]:
+    """The newest countersign covering the unit's current failing set (`countersign_covers`) and the cards it
+    covers. A covered card's full head must equal the countersign's (two distinct heads never match)."""
+    change, failing = _unit_change(key, cards), _failing_set(cards, panels)
+    if change is None or failing is None:
+        return None
+    card_ids, panel, covered = failing
+    heads = set().union(*(_card_heads(c) for c in covered))
+    if len(heads) > 1:
+        return None
+
+    def covers(row: Mapping[str, Any]) -> bool:
+        ev = row.get("evidence")
+        head = next(iter(heads)) if heads else ev.get("head_sha") if isinstance(ev, Mapping) else None
+        return countersign_covers(row, repo=change[0], change_id=change[1], head_sha=head,
+                                  failing_card_ids=card_ids, panel_id=panel)
+
+    row = _newest_row(r for r in rows if covers(r))
+    return (row, covered) if row is not None else None
+
+
+def countersigned_card_ids(cards: Sequence[Card], governing_rows: Optional[Sequence[Mapping[str, Any]]],
+                           panels: Optional[Panels], merged_prs: Sequence[Any] = ()) -> dict[str, Mapping[str, Any]]:
+    """``{card id: countersign row}`` of every card whose reject / inconclusive an owner ``countersign_rejection``
+    in ``governing_rows`` covers: per merge-aware delivery unit, the newest unsuperseded countersign pinned to the
+    unit's repo, Change, head and exact current-round failing set (`_unit_countersign`). ``panels`` defaults to
+    `compute_panels` over ``governing_rows``. The single source of the summary's Countersigned state."""
+    rows = [r for r in governing_rows or () if isinstance(r, Mapping) and r.get("decision") == COUNTERSIGN_DECISION]
+    if not rows:
+        return {}
+    cards = [c for c in cards if isinstance(c, Mapping)]
+    by_id = {str(c.get("id")): c for c in cards}
+    units: dict[str, list[Card]] = {}
+    for card in sorted(cards, key=chrono_key):
+        if norm_phase(card) in UNIT_PHASES:
+            units.setdefault(card_unit_key(card, by_id, merged_prs=merged_prs), []).append(card)
+    panels = compute_panels(cards, governing_rows) if panels is None else panels
+    out: dict[str, Mapping[str, Any]] = {}
+    for key, unit in units.items():
+        found = _unit_countersign(key, unit, rows, panels)
+        if found is not None:
+            out.update((str(c.get("id")), found[0]) for c in found[1])
+    return out
+
+
 def _status(state: str, tone: Optional[str], badge: str) -> dict[str, Any]:
     return {"state": state, "tone": tone, "badge": badge}
 
@@ -757,6 +866,8 @@ def _settled_status(cards: Sequence[Card], f: Mapping[str, Any]) -> dict[str, An
         return _status("running", "info", "Building" if norm_phase(running) == "build" else "Verifying")
     if f["checks_running"]:
         return _status("running", "info", "Verifying")
+    if f["countersigned"]:
+        return _status("countersigned", "muted", "Countersigned")
     if f["panel_hold"]:
         return _status("queued", None, "Pending")
     return _status("done", "ok", "Passed") if f["all_done"] and f["verified"] else _status("queued", None, "Queued")
@@ -766,14 +877,14 @@ def _unit_status(scope: _Scope, cards: Sequence[Card], f: Mapping[str, Any]) -> 
     if f["human"]:
         return _status("human", "warn", "Ready to publish")  # the Signal Spine `spineUnit` view
     if f["merged"]:
-        return _status("merged", "ok", "Merged")
+        return _status("merged", "muted", "Countersigned") if f["countersigned"] else _status("merged", "ok", "Merged")
     if any(_needs_input(c) for c in cards):
         return _status("needs_input", "warn", "Needs reply")
     return _attention_status(scope, cards) or _settled_status(cards, f)
 
 
 def _is_complete(status: Mapping[str, Any], f: Mapping[str, Any]) -> bool:
-    if f["human"] or status["state"] == "needs_input":
+    if f["human"] or status["state"] in ("needs_input", "countersigned"):
         return False
     return bool(f["merged"] or (f["all_done"] and f["verified"] and not f["panel_hold"] and not f["checks"]
                                 and not f["checks_running"]))
@@ -796,15 +907,17 @@ def build_unit(key: str, cards: list[Card], scope: _Scope, meta: Mapping[str, An
     gates = canonical_or_legacy(meta, "mechanical_verifications", "deterministic_gates")
     branch = key[len("local:"):] if kind == "local" else None
     checks = unit_checks({"kind": kind, "number": number, "repo": repo, "branch": branch, "cards": cards}, gates)
+    countersign = next((scope.covered[i] for i in (str(c.get("id")) for c in cards) if i in scope.covered), None)
     facts = {
         "human": kind == "local" and not merged and any(
             can_publish(c, scope.cards, panels) and not local_target_landed(c, scope.merged_prs) for c in cards),
         "merged": merged,
         "all_done": all(scope.bucket(c) == "done" for c in cards),
-        "panel_hold": None if merged else _panel_hold(panel_ids, panels),
+        "panel_hold": None if merged or countersign else _panel_hold(panel_ids, panels),
         "checks": checks["status"] if checks and checks["blocked"] and not merged else None,
         "verified": bool(verify),
         "checks_running": bool(checks and not merged and checks["live"] and checks["status"] == "running"),
+        "countersigned": countersign is not None,
     }
     status = _unit_status(scope, cards, facts)
     title_card = next((c for c in cards if norm_phase(c) == "build"), cards[0])
@@ -812,6 +925,7 @@ def build_unit(key: str, cards: list[Card], scope: _Scope, meta: Mapping[str, An
         "key": key, "kind": kind, "number": number, "repo": repo,
         "title": barrier_str(_strip_tag(title_card.get("title"))) or "",
         **status, "merged": merged, "is_complete": _is_complete(status, facts),
+        "countersigned": countersign is not None, "countersign_id": countersign.get("id") if countersign else None,
         "cards": cards, "panel_ids": panel_ids, "panel_hold": facts["panel_hold"], "checks": checks,
     }
 
@@ -1072,8 +1186,9 @@ def summarize_workstream(workstream: str, cards: Sequence[Card], meta: Optional[
     """One collapsed workstream summary from its live serialized cards, meta and trail rows (``None``: unknown)."""
     meta = meta if isinstance(meta, Mapping) else {}
     merged_prs = _list(meta.get("merged_prs"))
-    scope = _Scope([c for c in cards if isinstance(c, Mapping)], merged_prs)
-    panels = compute_panels(scope.cards, trail_rows)
+    live = [c for c in cards if isinstance(c, Mapping)]
+    panels = compute_panels(live, trail_rows)
+    scope = _Scope(live, merged_prs, countersigned_card_ids(live, trail_rows, panels, merged_prs))
     shared, units = _partition(scope, meta, panels)
     raw_state = _ws_state(scope)
     state = initiative_state(raw_state, units)
@@ -1100,12 +1215,13 @@ def summarize_workstream(workstream: str, cards: Sequence[Card], meta: Optional[
         "state": state,
         "human_turn": human_badge is not None,
         "human_badge": human_badge,
-        "unresolved_attention": workstream_unresolved_attention(scope.cards, merged_prs) + held_attention,
+        "unresolved_attention": _unresolved_count(scope.cards, merged_prs, scope.covered) + held_attention,
         "attention_subtitle": attention_subtitle(scope, state, units, meta, panels),
         "framing": _framing(scope, shared, bool(units), trail_rows),
         "shared_attention": _shared_attention(scope, shared),
         "has_stray_running": any(c.get("status") == "running" and id(c) not in settled for c in scope.cards),
-        "units": [{k: u[k] for k in ("key", "kind", "title", "state", "badge", "tone", "merged", "is_complete")}
+        "units": [{k: u[k] for k in ("key", "kind", "title", "state", "badge", "tone", "merged", "is_complete",
+                                     "countersigned")}
                   for u in units],
     }
 
@@ -1280,7 +1396,7 @@ def empty_session() -> dict[str, Any]:
 
 __all__ = [
     "EMPTY_COUNTS", "UNIT_PHASES", "barrier_str", "build_unit", "can_publish", "card_needs_attention",
-    "card_unit_key", "chrono_key", "clip_line", "compute_panels", "design_awaiting", "empty_session",
+    "card_unit_key", "chrono_key", "clip_line", "compute_panels", "countersigned_card_ids", "design_awaiting", "empty_session",
     "has_live_checks", "initiative_state", "is_superseded_block", "is_superseded_verdict", "key_is_merged", "norm_phase", "order_workstreams", "parse_pr_unit_key",
     "positive_int", "public_governing_row", "served_line", "session_counts", "summarize_workstream", "workstream_unresolved_attention",
     "unit_checks",

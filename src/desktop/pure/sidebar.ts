@@ -580,11 +580,11 @@ export function collapsedWorkstreamStatus(i: CollapsedHeaderInput): CollapsedSta
 }
 
 // Breakdown words in signal order; badges outside the table (`Pending`) read `queued`.
-const BREAKDOWN_ORDER = ['needs reply', 'ready to publish', 'rejected', 'blocked', 'inconclusive', 'merged', 'passed', 'building', 'verifying', 'waiting on CI', 'queued'] as const
+const BREAKDOWN_ORDER = ['needs reply', 'ready to publish', 'rejected', 'blocked', 'inconclusive', 'merged', 'countersigned', 'passed', 'building', 'verifying', 'waiting on CI', 'queued'] as const
 
 const BREAKDOWN_OF_BADGE: Readonly<Record<string, string>> = {
   'Needs reply': 'needs reply', 'Ready to publish': 'ready to publish', Ready: 'ready to publish', Rejected: 'rejected', Blocked: 'blocked',
-  Inconclusive: 'inconclusive', Merged: 'merged', Passed: 'passed', Building: 'building', Verifying: 'verifying', 'Waiting on CI': 'waiting on CI', Queued: 'queued'
+  Inconclusive: 'inconclusive', Merged: 'merged', Countersigned: 'countersigned', Passed: 'passed', Building: 'building', Verifying: 'verifying', 'Waiting on CI': 'waiting on CI', Queued: 'queued'
 }
 
 const BREAKDOWN_MAX = 3

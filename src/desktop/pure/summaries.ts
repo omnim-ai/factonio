@@ -8,6 +8,7 @@ import { posInt } from './cards'
 import { gateAttentionFallback } from './ci'
 import { formatPhaseModelLabel, normalizeWirePhase, verdictTone } from './formatters'
 import { matchesTrailQuery, renderedMentionsHoldout } from './labels'
+import { countersignNamesCard } from './countersign'
 import { cardAttn, isAttention, isUnresolvedReject } from './workstreams'
 
 export const MAX_NAME_CHARS = 55
@@ -183,7 +184,7 @@ function attentionHeadline(cards: readonly Card[], summaries: readonly unknown[]
 
 export interface UnitSubtitleInput {
   open: boolean
-  unit: { state: string; tone: string | undefined; cards: readonly Card[] }
+  unit: { state: string; tone: string | undefined; cards: readonly Card[]; countersign?: TrailDecision | null }
   wsCards: Card[]
   panelSummaries: readonly unknown[]
   gateSummary: unknown
@@ -195,7 +196,7 @@ export interface UnitSubtitleInput {
 /** Calm invariant: only a collapsed Unit that needs the user gets a one-line subtitle. */
 export function collapsedUnitAttentionSubtitle(p: UnitSubtitleInput): AttentionSubtitle | null {
   if (p.open || !ATTENTION_UNIT_STATES.has(p.unit.state)) return null
-  const cards = p.unit.cards.filter(c => isAttention(c, p.wsCards))
+  const cards = p.unit.cards.filter(c => !countersignNamesCard(p.unit.countersign, c) && isAttention(c, p.wsCards))
   const text = attentionHeadline(cards, [...p.panelSummaries, p.gateSummary], [gateAttentionFallback(p.gate), ...p.fallbacks])
   return text ? { text, tone: p.unit.tone === 'bad' ? 'bad' : 'warn' } : null
 }
@@ -211,6 +212,7 @@ export interface WorkstreamSubtitleUnit {
   checks?: { status?: unknown; lead?: unknown } | null
   cards?: readonly Card[]
   mergeGate?: UnitMergeGate | null
+  countersign?: TrailDecision | null
 }
 
 export interface WorkstreamSubtitleInput {
@@ -245,8 +247,8 @@ function currentWorkstreamFallbacks(p: WorkstreamSubtitleInput): unknown[] {
 /** Calm invariant: only a collapsed Workstream in the `attention` state gets a one-line subtitle. */
 export function collapsedWorkstreamAttentionSubtitle(p: WorkstreamSubtitleInput): AttentionSubtitle | null {
   if (p.open || p.state !== 'attention') return null
-  // Cards of a merged PR unit are settled history: they never lead the Workstream subtitle.
-  const settled = new Set(p.units.flatMap(u => (u.merged === true ? u.cards ?? [] : [])))
+  // Cards of a merged PR unit and an owner countersign's covered checks are settled: they never lead the subtitle.
+  const settled = new Set(p.units.flatMap(u => (u.cards ?? []).filter(c => u.merged === true || countersignNamesCard(u.countersign, c))))
   const cards = p.wsCards.filter(c => !settled.has(c) && isAttention(c, p.wsCards))
   const text = attentionHeadline(cards, currentWorkstreamSummaries(p), currentWorkstreamFallbacks(p))
   if (!text) return null

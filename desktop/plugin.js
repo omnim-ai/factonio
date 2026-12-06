@@ -87,6 +87,8 @@ var TRAIL_TONE = {
   spawned: "info",
   recorded: "info",
   queued: "info",
+  countersigned: "info",
+  revoked: "warn",
   actionable: "info",
   no_action: "info",
   superseded: "info",
@@ -1974,8 +1976,8 @@ function checkTimer(t, state, nowMs, timeoutS = null) {
 }
 
 // src/desktop/pure/pipeline.ts
-var VF_WORD = { done: "Passed", running: "Running", queued: "Queued", pending: "Queued", held: "Held", fast: "Covered by Harness", attention: "Rejected", needs_input: "Inconclusive" };
-var VF_ICON = { done: "check", queued: "ring", pending: "ring", held: "dash", fast: "bolt", attention: "x", needs_input: "ring", running: "ring" };
+var VF_WORD = { done: "Passed", running: "Running", queued: "Queued", pending: "Queued", held: "Held", fast: "Covered by Harness", attention: "Rejected", needs_input: "Inconclusive", countersigned: "Countersigned" };
+var VF_ICON = { done: "check", queued: "ring", pending: "ring", held: "dash", fast: "bolt", attention: "x", needs_input: "ring", running: "ring", countersigned: "shield" };
 var BUILD_WORD = { done: "Done", running: "Running", attention: "Blocked", needs_input: "Needs reply", queued: "Queued", pending: "Queued" };
 var CK_WORD = { pass: "Passed", fail: "Blocked", pending: "Running", skipped: "Skipped", queued: "Queued", running: "Running" };
 var CHECK_GROUP_WORD = { pass: "Passed", fast: "Fast-path", fail: "Failed", pending: "Waiting", skipped: "Skipped", queued: "Queued", running: "Running" };
@@ -1991,7 +1993,7 @@ function gateNodeView(gate) {
   return { label: gate.label, icon: "ring", sub: wordOf(GATE_SUB, gate.state) ?? "Waiting" };
 }
 var checksWord = (checks) => checks ? checks.fastPath ? "Fast-path" : wordOf(CK_WORD, checks.status) ?? null : null;
-var VERIFY_PRIORITY = [["attention", "Rejected"], ["needs_input", "Inconclusive"], ["running", "Running"], ["held", "Held"]];
+var VERIFY_PRIORITY = [["attention", "Rejected"], ["needs_input", "Inconclusive"], ["running", "Running"], ["held", "Held"], ["countersigned", "Countersigned"]];
 var passed = (state) => state === "done" || state === "fast";
 function verifyWord(diff, bb) {
   for (const [state, word] of VERIFY_PRIORITY)
@@ -2888,6 +2890,7 @@ var DECISION_TITLES = {
   change_gate: "Change gate check",
   bootstrap_verify: "Bootstrap verify",
   land_change: "Change landed",
+  countersign_rejection: "Rejection countersigned",
   publish_change: "Publish change",
   restack_change: "Change restacked",
   close_change: "Change closed",
@@ -7202,6 +7205,61 @@ function snapshotMeta(snap) {
 var isLegacyGateMeta = (meta) => !(isPlainRecord(meta) && Object.hasOwn(meta, "change_gates"));
 var isGateUrgent = (g) => !!g && (g.unreachable || g.tone === "bad");
 
+// src/desktop/pure/countersign.ts
+var COUNTERSIGN_DECISION = "countersign_rejection";
+var COUNTERSIGN_ACTORS = new Set(["cli", "human"]);
+var isRepoPath = (v) => typeof v === "string" && REPO_PATH.test(v) && !v.split("/").some((s) => s === "." || s === ".." || s.startsWith("-")) && !!barrierStr(v);
+var fullSha2 = (v) => typeof v === "string" && FULL_SHA_RE.test(v.toLowerCase()) ? v.toLowerCase() : null;
+var sameChange = (a, b) => typeof a === typeof b && a === b && (typeof a === "string" ? a !== "" : Number.isInteger(a) && a !== 0);
+var sameRepo2 = (a, b) => isRepoPath(a) && isRepoPath(b) && low(a) === low(b);
+var supportedSchema = (ev) => !Object.hasOwn(ev, "schema_version") || ev.schema_version === 1;
+var isActive = (d) => d.decision === COUNTERSIGN_DECISION && d.result === "countersigned" && d.is_superseded === false && COUNTERSIGN_ACTORS.has(d.actor);
+var pinnedTo = (t, head) => (t.cardIds.length > 0 || t.panelId !== null) && t.heads.every((h) => h === head);
+function activeEvidence(row) {
+  if (!isPlainRecord(row) || !isActive(row))
+    return null;
+  const ev = row.evidence;
+  return isPlainRecord(ev) && supportedSchema(ev) && Array.isArray(ev.verify_card_ids) ? ev : null;
+}
+function countersignCovers(row, t) {
+  const ev = activeEvidence(row);
+  const head = fullSha2(ev?.head_sha);
+  if (!ev || !head || !pinnedTo(t, head))
+    return false;
+  const named = new Set(arrayOr(ev.verify_card_ids).filter((x) => typeof x === "string"));
+  return sameRepo2(ev.repo, t.repo) && sameChange(ev.change_id, t.changeId) && t.cardIds.every((id) => named.has(id)) && (t.panelId === null || ev.panel_id === t.panelId);
+}
+function countersignRows(wsMeta, wsTrail) {
+  return [...arrayOr(wsTrail), ...arrayOr(recordOr(wsMeta).governing_trail)].filter((d) => isPlainRecord(d) && d.decision === COUNTERSIGN_DECISION);
+}
+function countersignForUnit(target, rows) {
+  if (!target)
+    return null;
+  let best = null;
+  for (const d of rows) {
+    if (countersignCovers(d, target) && (!best || (trailMs(d.ts) ?? 0) > (trailMs(best.ts) ?? 0)))
+      best = d;
+  }
+  return best;
+}
+function countersignNamesCard(row, card) {
+  const ev = recordOr(row?.evidence);
+  if (!row || !card)
+    return false;
+  return arrayOr(ev.verify_card_ids).includes(String(card.id)) || !!card.panel_id && card.panel_id === ev.panel_id;
+}
+function countersignedCardIds(units) {
+  const out = new Map;
+  for (const u of units) {
+    if (!u.countersign)
+      continue;
+    for (const c of u.covered)
+      if (c)
+        out.set(String(c.id), u.countersign);
+  }
+  return out;
+}
+
 // src/desktop/pure/publish.ts
 var isVerifyPhase = (phase) => {
   const p = normalizeWirePhase(phase);
@@ -7358,7 +7416,7 @@ function publishDrift(info, verifiedSha) {
 // src/desktop/pure/workstreams.ts
 var isCardObj = (c) => !!c && typeof c === "object";
 function isUnresolvedVerdict(c, wsCards, tone, wsMeta, wsTrail) {
-  if (verdictTone(c?.verdict) !== tone)
+  if (verdictTone(c?.verdict) !== tone || countersignCoverage(wsCards, wsMeta, wsTrail).byCard.has(String(c?.id)))
     return false;
   return !isSupersededVerdict(c, unitCardsOf(c, wsCards, wsMeta, wsTrail));
 }
@@ -7553,10 +7611,8 @@ function publishedChangeIdOf(decision, ev) {
   const id = decision === "publish_change" ? ev.change_id : decision === "publish_pr" ? canonicalField(ev, "change_id", "pr_number") : undefined;
   return posInt(id) ? id : null;
 }
-var isRepoPath = (v) => typeof v === "string" && REPO_PATH.test(v) && !v.split("/").some((s) => s === "." || s === ".." || s.startsWith("-")) && !!barrierStr(v);
 var BAD_BRANCH_RE = /^[-+./]|\.\.|[:~^?*[\\\s\p{Cc}]|@\{|\/\/|\/\.|\.lock(?:\/|$)|[./]$|^@$|^HEAD$/u;
 var isBranchName = (v) => !!barrierStr(v) && !BAD_BRANCH_RE.test(v);
-var fullSha2 = (v) => typeof v === "string" && FULL_SHA_RE.test(v.toLowerCase()) ? v.toLowerCase() : null;
 var sameBase = (a, b) => a == null || b == null || typeof a === "string" && a === b;
 function publishRowMatches(d, t) {
   const ev = fieldOf(d, "evidence");
@@ -7686,9 +7742,10 @@ function retryOf(loop, rounds, ck) {
   const from = (prev?.verifyCards || []).length || !ck ? "verify" : "checks";
   return { n: loop.count, max: loop.max, state: loop.state, from };
 }
+var countersignedNode = (state, countersign) => countersign && (state === "attention" || state === "needs_input") ? "countersigned" : state;
 function verifyNodeState(ph, x) {
   if (x.active[ph].length)
-    return flowNodeState(x.active[ph], x.cards, x.panels);
+    return countersignedNode(flowNodeState(x.active[ph], x.cards, x.panels), x.countersign);
   if (x.isMerged)
     return mergedVerifyFallback(x.rounds, ph, x.panels);
   if (x.ck?.blocked)
@@ -7708,7 +7765,7 @@ function computeUnitFlow(unit, panels, isMerged, maxFixRounds, checks = null) {
   const active = activeVerifyLanes(rounds[rounds.length - 1]);
   const impls = cards.filter((c) => !!c && phaseOf(c) === "build");
   const ck = checks && typeof checks === "object" ? checks : null;
-  const x = { active, cards, rounds, panels, isMerged, ck };
+  const x = { countersign: unit?.countersign, active, cards, rounds, panels, isMerged, ck };
   const diff = verifyNodeState("verify-code", x);
   const bb = verifyNodeState("verify-behavior", x);
   const panelHeld = [["verify-code", diff], ["verify-behavior", bb]].some(([ph, s]) => s !== "done" && lanesPanelId(active[ph]));
@@ -7740,6 +7797,61 @@ function unitPanelHold(rounds, panels) {
   }
   return hold;
 }
+var cardHeads = (c) => [fullSha2(fieldOf(c.pr, "head_sha")), fullSha2(fieldOf(c.local_target, "head_sha"))].filter((h) => !!h);
+function unitChange(key, cards) {
+  const kind = unitKindOf(key);
+  if (kind === "pr") {
+    const pr = unitPr(key, cards);
+    return pr.number !== null && pr.repo ? { repo: pr.repo, changeId: pr.number } : null;
+  }
+  const repo = cards.map((c) => barrierStr(fieldOf(c.local_target, "repo"))).find(Boolean);
+  return kind === "local" && repo ? { repo, changeId: key.slice("local:".length) } : null;
+}
+var isOpenVerdict = (c) => verdictTone(c.verdict) === "reject" || verdictTone(c.verdict) === "warn";
+function failingSet(cards, rounds, panels) {
+  if ((rounds[rounds.length - 1]?.verifyCards ?? []).some((c) => c.status !== "done"))
+    return null;
+  const holds = activePanelIds(rounds).map((id) => [id, panelHoldOf(panels, id)]);
+  const failing = holds.filter(([, h]) => h).map(([id]) => id);
+  if (holds.some(([, h]) => h === "pending") || failing.length > 1)
+    return null;
+  const panelId = failing[0] ?? null;
+  const inPanel = (c) => panelId !== null && c.panel_id === panelId;
+  const open = cards.filter((c) => !inPanel(c) && isOpenVerdict(c) && !isSupersededVerdict(c, cards));
+  if (!open.length && panelId === null)
+    return null;
+  return { cardIds: open.map((c) => String(c.id)).sort(), panelId, covered: [...open, ...cards.filter(inPanel)] };
+}
+function unitCountersign(key, cards, rows, panels) {
+  const change = unitChange(key, cards);
+  const failing = failingSet(cards, computeUnitRounds(cards), panels);
+  if (!change || !failing)
+    return { key, covered: [], countersign: null };
+  const target = { ...change, cardIds: failing.cardIds, panelId: failing.panelId, heads: [...new Set(failing.covered.flatMap(cardHeads))] };
+  return { key, covered: failing.covered, countersign: countersignForUnit(target, rows) };
+}
+var NO_COVERAGE = { byUnit: new Map, byCard: new Map };
+var COVERAGE = new WeakMap;
+function computeCoverage(wsCards, wsMeta, wsTrail) {
+  const rows = countersignRows(wsMeta, wsTrail);
+  if (!rows.length)
+    return NO_COVERAGE;
+  const keys = unitKeysOf(wsCards, wsMeta, wsTrail);
+  const panels = computeWorkstreamPanels(wsCards, [...arrayOr(wsTrail), ...arrayOr(recordOr(wsMeta).governing_trail)]);
+  const groups = groupBy(wsCards.filter(isCardObj).filter((c) => keys.get(c) != null).sort(byChrono), (c) => String(keys.get(c)));
+  const units = [...groups].map(([key, cards]) => unitCountersign(key, cards, rows, panels));
+  return { byUnit: new Map(units.flatMap((u) => u.countersign ? [[u.key, u.countersign]] : [])), byCard: countersignedCardIds(units) };
+}
+function countersignCoverage(wsCards, wsMeta, wsTrail) {
+  if (!Array.isArray(wsCards) || wsMeta == null && wsTrail == null)
+    return NO_COVERAGE;
+  const hit = COVERAGE.get(wsCards);
+  if (hit && hit.wsMeta === wsMeta && hit.wsTrail === wsTrail)
+    return hit.cov;
+  const cov = computeCoverage(wsCards, wsMeta, wsTrail);
+  COVERAGE.set(wsCards, { wsMeta, wsTrail, cov });
+  return cov;
+}
 function attentionStatus(cards, wsCards, wsMeta, wsTrail) {
   if (cards.some((c) => isUnresolvedReject(c, wsCards, wsMeta, wsTrail)))
     return { state: "attention", tone: "bad", badge: "Rejected", word: "rejected" };
@@ -7761,6 +7873,7 @@ function checksHoldStatus(checks) {
   return null;
 }
 var VERIFYING = { state: "running", tone: "info", badge: "Verifying", word: "running mechanical verification" };
+var COUNTERSIGNED = { state: "countersigned", tone: "muted", badge: "Countersigned", word: "countersigned" };
 function settledStatus(cards, f) {
   const held = checksHoldStatus(f.checks);
   if (held)
@@ -7775,6 +7888,8 @@ function settledStatus(cards, f) {
 function idleStatus(f) {
   if (f.checksRunning)
     return VERIFYING;
+  if (f.countersigned)
+    return COUNTERSIGNED;
   if (f.panelHold)
     return { state: "queued", tone: undefined, badge: "Pending", word: "panel consensus pending" };
   if (f.allDone && f.verified)
@@ -7785,7 +7900,7 @@ function unitStatus(cards, wsCards, f, wsMeta, wsTrail) {
   if (f.human)
     return { state: "human", tone: "info", badge: "Ready", word: "ready to publish" };
   if (f.merged)
-    return { state: "merged", tone: "ok", badge: "Merged", word: "merged" };
+    return f.countersigned ? { state: "merged", tone: "muted", badge: "Countersigned", word: "merged, countersigned" } : { state: "merged", tone: "ok", badge: "Merged", word: "merged" };
   if (cards.some(needsInput))
     return { state: "needs_input", tone: "warn", badge: "Needs reply", word: "needs your reply" };
   return attentionStatus(cards, wsCards, wsMeta, wsTrail) ?? settledStatus(cards, f);
@@ -7801,7 +7916,7 @@ function unitPr(key, cards) {
   };
 }
 var unitPublishIds = (merged, cards, wsCards, o) => merged ? [] : cards.filter((c) => publishEligibility(c, wsCards, o.panels).eligible && !targetDelivered(c, o.wsMeta, o.trailRows)).map((c) => c.id);
-var unitIsComplete = (status, f) => !f.human && status.state !== "needs_input" && (f.merged || f.allDone && f.verified && !f.panelHold && !f.checks && !f.checksRunning);
+var unitIsComplete = (status, f) => !f.human && status.state !== "needs_input" && status.state !== "countersigned" && (f.merged || f.allDone && f.verified && !f.panelHold && !f.checks && !f.checksRunning);
 function checkFacts(rounds, merged, checks) {
   return {
     checks: !merged && checks?.blocked ? checks.status : null,
@@ -7811,7 +7926,7 @@ function checkFacts(rounds, merged, checks) {
 }
 var CI_CLEAR2 = new Set(["pass", "none"]);
 function gateStatus(status, gate) {
-  if (!gate?.snapshot || status.state !== "done")
+  if (!gate?.snapshot || status.state !== "done" && status.state !== "countersigned")
     return status;
   if (gate.unreachable)
     return { state: "attention", tone: "warn", badge: "CI unavailable", word: "CI unavailable" };
@@ -7840,10 +7955,11 @@ function buildUnit(key, cards, wsCards, o) {
   const publishIds = unitPublishIds(merged, cards, wsCards, o);
   const human = publishIds.length > 0;
   const allDone = cards.every((c) => statusBucket(c, wsCards, o.wsMeta, o.trailRows) === "done");
-  const panelHold = merged ? null : unitPanelHold(rounds, o.panels);
+  const countersign = countersignCoverage(wsCards, o.wsMeta, o.trailRows).byUnit.get(key) ?? null;
+  const panelHold = merged || countersign ? null : unitPanelHold(rounds, o.panels);
   const branch = kind === "local" ? key.slice("local:".length) : null;
   const checks = resolveUnitMechanicalVerification({ kind, number: pr.number, repo: pr.repo, branch, cards }, workstreamMechanicalVerifications(o.wsMeta), o.trailRows);
-  const facts = { human, merged, allDone, panelHold, ...checkFacts(rounds, merged, checks) };
+  const facts = { human, merged, allDone, panelHold, countersigned: !!countersign, ...checkFacts(rounds, merged, checks) };
   const status = unitStatus(cards, wsCards, facts, o.wsMeta, o.trailRows);
   const unit = {
     key,
@@ -7859,6 +7975,8 @@ function buildUnit(key, cards, wsCards, o) {
     fixRounds: Math.max(0, impls.length - 1),
     maxFixRounds: o.maxFixRounds,
     merged,
+    countersigned: !!countersign,
+    countersign,
     publishReady: human,
     publishIds,
     panelHold,
@@ -7934,18 +8052,21 @@ function unitSummary(units, framing) {
     out.push({ text: readyText(n.ready, units.length) });
   return out;
 }
-var PR_CHIP_WORDS = { merged: "merged", running: "running", reject: "rejected", open: "open" };
+var PR_CHIP_WORDS = { merged: "merged", running: "running", reject: "rejected", countersigned: "countersigned", open: "open" };
 function prChipState(u) {
   if (u.merged)
     return "merged";
   if (u.cards.some((c) => c.status === "running"))
     return "running";
+  if (u.state === "countersigned")
+    return "countersigned";
   return u.state === "attention" && u.badge === "Rejected" ? "reject" : "open";
 }
 function prChip(u) {
   const state = prChipState(u);
   const fix = u.fixRounds ? ` · Retry ${u.fixRounds}` : "";
-  return { key: u.key, number: u.number, repo: u.repo, url: u.url, state, fixRounds: u.fixRounds, words: `${PR_CHIP_WORDS[state]}${fix}` };
+  const words = state === "merged" && u.countersigned ? "merged · countersigned" : PR_CHIP_WORDS[state];
+  return { key: u.key, number: u.number, repo: u.repo, url: u.url, state, fixRounds: u.fixRounds, words: `${words}${fix}` };
 }
 var metaMaxFixRounds = (wsMeta) => {
   const meta = recordOr(wsMeta);
@@ -8336,7 +8457,7 @@ function attentionHeadline(cards, summaries, fallbacks) {
 function collapsedUnitAttentionSubtitle(p) {
   if (p.open || !ATTENTION_UNIT_STATES.has(p.unit.state))
     return null;
-  const cards = p.unit.cards.filter((c) => isAttention(c, p.wsCards));
+  const cards = p.unit.cards.filter((c) => !countersignNamesCard(p.unit.countersign, c) && isAttention(c, p.wsCards));
   const text = attentionHeadline(cards, [...p.panelSummaries, p.gateSummary], [gateAttentionFallback(p.gate), ...p.fallbacks]);
   return text ? { text, tone: p.unit.tone === "bad" ? "bad" : "warn" } : null;
 }
@@ -8356,7 +8477,7 @@ function currentWorkstreamFallbacks(p) {
 function collapsedWorkstreamAttentionSubtitle(p) {
   if (p.open || p.state !== "attention")
     return null;
-  const settled = new Set(p.units.flatMap((u) => u.merged === true ? u.cards ?? [] : []));
+  const settled = new Set(p.units.flatMap((u) => (u.cards ?? []).filter((c) => u.merged === true || countersignNamesCard(u.countersign, c))));
   const cards = p.wsCards.filter((c) => !settled.has(c) && isAttention(c, p.wsCards));
   const text = attentionHeadline(cards, currentWorkstreamSummaries(p), currentWorkstreamFallbacks(p));
   if (!text)
@@ -11574,7 +11695,7 @@ function waitingTierStatus(i) {
 function collapsedWorkstreamStatus(i) {
   return humanTurnStatus(i) ?? attentionTierStatus(i) ?? runningTierStatus(i) ?? waitingTierStatus(i) ?? collapsed("Done", "ok");
 }
-var BREAKDOWN_ORDER = ["needs reply", "ready to publish", "rejected", "blocked", "inconclusive", "merged", "passed", "building", "verifying", "waiting on CI", "queued"];
+var BREAKDOWN_ORDER = ["needs reply", "ready to publish", "rejected", "blocked", "inconclusive", "merged", "countersigned", "passed", "building", "verifying", "waiting on CI", "queued"];
 var BREAKDOWN_OF_BADGE = {
   "Needs reply": "needs reply",
   "Ready to publish": "ready to publish",
@@ -11583,6 +11704,7 @@ var BREAKDOWN_OF_BADGE = {
   Blocked: "blocked",
   Inconclusive: "inconclusive",
   Merged: "merged",
+  Countersigned: "countersigned",
   Passed: "passed",
   Building: "building",
   Verifying: "verifying",

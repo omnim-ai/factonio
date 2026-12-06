@@ -106,19 +106,23 @@ _is_superseded_verdict = is_superseded_verdict
 
 
 def _unresolved_attention_count(
-    cards: Iterable[Mapping[str, Any]], *, merged_prs_by_workstream: Optional[Mapping[str, Sequence[Any]]] = None
+    cards: Iterable[Mapping[str, Any]], *, merged_prs_by_workstream: Optional[Mapping[str, Sequence[Any]]] = None,
+    governing_by_workstream: Optional[Mapping[str, Optional[Sequence[Mapping[str, Any]]]]] = None,
 ) -> int:
     """Cards that are blocked, in triage, or carry an unresolved reject / inconclusive (each counted once).
 
     Cards are grouped by ``workstream or ""``; ``cards`` are already non-archived (filtered in SQL). A
-    non-``needs_input`` block or triage card superseded inside its unit is resolved, and every card of a
-    PR unit confirmed merged in ``merged_prs_by_workstream`` (`GET /cards` ``merged_prs``) is settled.
+    non-``needs_input`` block or triage card superseded inside its unit is resolved, every card of a
+    PR unit confirmed merged in ``merged_prs_by_workstream`` (`GET /cards` ``merged_prs``) is settled, and a verdict
+    an owner countersign in ``governing_by_workstream`` (`GET /cards` ``governing_trail``) covers is resolved.
     """
     by_workstream: dict[str, list[Mapping[str, Any]]] = {}
     for card in cards:
         by_workstream.setdefault(str(card.get("workstream") or ""), []).append(card)
     merged = merged_prs_by_workstream or {}
-    return sum(workstream_unresolved_attention(group, merged.get(t) or ()) for t, group in by_workstream.items())
+    governing = governing_by_workstream or {}
+    return sum(workstream_unresolved_attention(group, merged.get(t) or (), governing.get(t))
+               for t, group in by_workstream.items())
 
 
 def _active_duration_seconds(runs: list[dict[str, Any]], now_ts: float) -> Optional[int]:
@@ -681,7 +685,8 @@ def thread_cards(
         card["workstream_mode"] = (workstreams.get(str(card.get("workstream") or "")) or {}).get("mode")
     result["workstreams"] = workstreams
     result["counts"]["unresolved_attention"] = _unresolved_attention_count(
-        result["cards"], merged_prs_by_workstream={t: entry.get("merged_prs") or () for t, entry in workstreams.items()}
+        result["cards"], merged_prs_by_workstream={t: entry.get("merged_prs") or () for t, entry in workstreams.items()},
+        governing_by_workstream={t: entry.get("governing_trail") for t, entry in workstreams.items()},
     )
     result["arenas"] = _arena_summaries(workstream_ids, db_path)
     enrich_with_summaries(result["cards"], workstreams, run_starts)

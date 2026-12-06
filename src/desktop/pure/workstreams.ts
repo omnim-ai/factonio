@@ -2,6 +2,8 @@ import type { Card, CardArenaTagView, CardCallout, FramingSteps, LooseCard, Loos
 import { ANSI_RE, FULL_SHA_RE, REPO_PATH, arrayOr, barrierStr, canonicalField, cardText, fieldOf, isPlainRecord, needsInput, recordOr, stripTag } from './barrier'
 import { latestCard, posInt } from './cards'
 import { workstreamMechanicalVerifications } from './checkTimers'
+import { countersignForUnit, countersignRows, countersignedCardIds, fullSha, isRepoPath } from './countersign'
+import type { CountersignTarget } from './countersign'
 import { isLegacyGateMeta, resolveUnitMergeGate, unitChangeRef } from './ci'
 import { resolveUnitMechanicalVerification } from './checks'
 import { ARCHIVE_DETAIL_MAX, PHASE_LABEL, STATUS_FILTERS, WORKSTREAM_SLUG_RE } from './constants'
@@ -20,8 +22,9 @@ const isCardObj = (c: unknown): c is Card => !!c && typeof c === 'object'
 
 // A reject / inconclusive is unresolved until it is superseded inside its own delivery unit
 // (isSupersededVerdict): a pass or fix round on another PR never clears it.
+// An owner countersign covering the card's current-round failing set resolves it too (countersignCoverage).
 export function isUnresolvedVerdict(c: LooseCard, wsCards: LooseCards, tone: string, wsMeta?: unknown, wsTrail?: WsTrail) {
-  if (verdictTone(c?.verdict) !== tone) return false
+  if (verdictTone(c?.verdict) !== tone || countersignCoverage(wsCards, wsMeta, wsTrail).byCard.has(String(c?.id))) return false
   return !isSupersededVerdict(c, unitCardsOf(c, wsCards, wsMeta, wsTrail))
 }
 
@@ -294,15 +297,10 @@ function publishedChangeIdOf(decision: unknown, ev: Readonly<Record<string, unkn
   return posInt(id) ? id : null
 }
 
-// Raw (never trimmed) values as `foundation/validators.validate_repo_path` / `validate_default_branch` accept them:
-// a repo path of 2+ segments, none `.`, `..` or `-`-leading; a plain branch name that is no option, refspec, range,
-// git ref-format violation, whitespace or control character. Barrier-clean.
-const isRepoPath = (v: unknown): v is string =>
-  typeof v === 'string' && REPO_PATH.test(v) && !v.split('/').some(s => s === '.' || s === '..' || s.startsWith('-')) && !!barrierStr(v)
+// A raw (never trimmed) plain branch name as `foundation/validators.validate_default_branch` accepts it: no option,
+// refspec, range, git ref-format violation, whitespace or control character. Barrier-clean.
 const BAD_BRANCH_RE = /^[-+./]|\.\.|[:~^?*[\\\s\p{Cc}]|@\{|\/\/|\/\.|\.lock(?:\/|$)|[./]$|^@$|^HEAD$/u
 const isBranchName = (v: unknown): v is string => !!barrierStr(v) && !BAD_BRANCH_RE.test(v as string)
-// A raw full SHA string (either case), lowercased; never trimmed or coerced from another type.
-const fullSha = (v: unknown): string | null => (typeof v === 'string' && FULL_SHA_RE.test(v.toLowerCase()) ? v.toLowerCase() : null)
 // Destinations agree unless one is absent (null / undefined); a present one must be the identical string.
 const sameBase = (a: unknown, b: unknown) => a == null || b == null || (typeof a === 'string' && a === b)
 
@@ -462,6 +460,7 @@ function retryOf(loop: UnitFixLoop, rounds: readonly UnitRound[], ck: UnitChecks
 }
 
 interface VerifyNodeCtx {
+  countersign: TrailDecision | null | undefined
   active: VerifyLanes
   cards: readonly LooseCard[]
   rounds: readonly UnitRound[]
@@ -470,10 +469,14 @@ interface VerifyNodeCtx {
   ck: UnitChecks | null
 }
 
+// A rejected / inconclusive AI Verification node of a countersigned Unit reads `countersigned`.
+const countersignedNode = (state: string, countersign: TrailDecision | null | undefined) =>
+  countersign && (state === 'attention' || state === 'needs_input') ? 'countersigned' : state
+
 // A lane-less Code / Behavior Check is `held` while Mechanical Verification fail or wait, and a lane-less
 // Behavior Check reads `fast` on an earned Harness fast-path.
 function verifyNodeState(ph: VerifyPhase, x: VerifyNodeCtx) {
-  if (x.active[ph].length) return flowNodeState(x.active[ph], x.cards, x.panels)
+  if (x.active[ph].length) return countersignedNode(flowNodeState(x.active[ph], x.cards, x.panels), x.countersign)
   if (x.isMerged) return mergedVerifyFallback(x.rounds, ph, x.panels)
   if (x.ck?.blocked) return 'held'
   return x.ck?.fastPath && ph === 'verify-behavior' ? 'fast' : 'pending'
@@ -499,7 +502,7 @@ export function computeUnitFlow(unit: UnitFlowInput | null | undefined, panels: 
   const active = activeVerifyLanes(rounds[rounds.length - 1])
   const impls = cards.filter((c): c is Card => !!c && phaseOf(c) === 'build')
   const ck = checks && typeof checks === 'object' ? checks : null
-  const x: VerifyNodeCtx = { active, cards, rounds, panels, isMerged, ck }
+  const x: VerifyNodeCtx = { countersign: unit?.countersign, active, cards, rounds, panels, isMerged, ck }
   const diff = verifyNodeState('verify-code', x)
   const bb = verifyNodeState('verify-behavior', x)
   const panelHeld = ([['verify-code', diff], ['verify-behavior', bb]] as const).some(([ph, s]) => s !== 'done' && lanesPanelId(active[ph]))
@@ -537,6 +540,82 @@ function unitPanelHold(rounds: readonly UnitRound[], panels: UnitPanels) {
   return hold
 }
 
+// --- Owner countersigns (`workstream_summary.countersigned_card_ids`) ---------
+
+// The full head SHAs a card's `pr` / `local_target` name.
+const cardHeads = (c: Card) => [fullSha(fieldOf(c.pr, 'head_sha')), fullSha(fieldOf(c.local_target, 'head_sha'))].filter((h): h is string => !!h)
+
+// The Change a PR unit (its number) or a local unit (its branch; repo from a local target) is pinned to.
+function unitChange(key: string, cards: readonly Card[]): Pick<CountersignTarget, 'repo' | 'changeId'> | null {
+  const kind = unitKindOf(key)
+  if (kind === 'pr') {
+    const pr = unitPr(key, cards)
+    return pr.number !== null && pr.repo ? { repo: pr.repo, changeId: pr.number } : null
+  }
+  const repo = cards.map(c => barrierStr(fieldOf(c.local_target, 'repo'))).find(Boolean)
+  return kind === 'local' && repo ? { repo, changeId: key.slice('local:'.length) } : null
+}
+
+interface FailingSet {
+  cardIds: string[]
+  panelId: string | null
+  /** The failing cards plus the failing panel's lanes. */
+  covered: Card[]
+}
+
+const isOpenVerdict = (c: Card) => verdictTone(c.verdict) === 'reject' || verdictTone(c.verdict) === 'warn'
+
+// The current round's failing set, only once it settled: every verify card `done`, no pending panel and at most one
+// rejecting / inconclusive panel. Failing cards are the unsuperseded reject / inconclusive verdicts outside that panel.
+function failingSet(cards: readonly Card[], rounds: readonly UnitRound[], panels: UnitPanels): FailingSet | null {
+  if ((rounds[rounds.length - 1]?.verifyCards ?? []).some(c => c.status !== 'done')) return null
+  const holds = activePanelIds(rounds).map(id => [id, panelHoldOf(panels, id)] as const)
+  const failing = holds.filter(([, h]) => h).map(([id]) => id)
+  if (holds.some(([, h]) => h === 'pending') || failing.length > 1) return null
+  const panelId = failing[0] ?? null
+  const inPanel = (c: Card) => panelId !== null && c.panel_id === panelId
+  const open = cards.filter(c => !inPanel(c) && isOpenVerdict(c) && !isSupersededVerdict(c, cards))
+  if (!open.length && panelId === null) return null
+  return { cardIds: open.map(c => String(c.id)).sort(), panelId, covered: [...open, ...cards.filter(inPanel)] }
+}
+
+function unitCountersign(key: string, cards: Card[], rows: readonly TrailDecision[], panels: UnitPanels) {
+  const change = unitChange(key, cards)
+  const failing = failingSet(cards, computeUnitRounds(cards), panels)
+  if (!change || !failing) return { key, covered: [], countersign: null }
+  const target: CountersignTarget = { ...change, cardIds: failing.cardIds, panelId: failing.panelId, heads: [...new Set(failing.covered.flatMap(cardHeads))] }
+  return { key, covered: failing.covered, countersign: countersignForUnit(target, rows) }
+}
+
+interface Coverage {
+  byUnit: ReadonlyMap<string, TrailDecision>
+  byCard: ReadonlyMap<string, TrailDecision>
+}
+
+const NO_COVERAGE: Coverage = { byUnit: new Map(), byCard: new Map() }
+const COVERAGE = new WeakMap<LooseCard[], { wsMeta: unknown; wsTrail: unknown; cov: Coverage }>()
+
+function computeCoverage(wsCards: LooseCard[], wsMeta: unknown, wsTrail: WsTrail): Coverage {
+  const rows = countersignRows(wsMeta, wsTrail)
+  if (!rows.length) return NO_COVERAGE
+  const keys = unitKeysOf(wsCards, wsMeta, wsTrail)
+  const panels = computeWorkstreamPanels(wsCards, [...arrayOr(wsTrail), ...arrayOr(recordOr(wsMeta).governing_trail)])
+  const groups = groupBy(wsCards.filter(isCardObj).filter(c => keys.get(c) != null).sort(byChrono), c => String(keys.get(c)))
+  const units = [...groups].map(([key, cards]) => unitCountersign(key, cards, rows, panels))
+  return { byUnit: new Map(units.flatMap(u => (u.countersign ? [[u.key, u.countersign] as const] : []))), byCard: countersignedCardIds(units) }
+}
+
+/** Per merge-aware Unit key and per card id, the owner countersign covering its current-round failing set (the
+ *  /trail rows plus GET /cards `governing_trail`); cached per (wsCards, wsMeta, wsTrail) identity. */
+export function countersignCoverage(wsCards: LooseCards, wsMeta?: unknown, wsTrail?: WsTrail): Coverage {
+  if (!Array.isArray(wsCards) || (wsMeta == null && wsTrail == null)) return NO_COVERAGE
+  const hit = COVERAGE.get(wsCards)
+  if (hit && hit.wsMeta === wsMeta && hit.wsTrail === wsTrail) return hit.cov
+  const cov = computeCoverage(wsCards, wsMeta, wsTrail)
+  COVERAGE.set(wsCards, { wsMeta, wsTrail, cov })
+  return cov
+}
+
 interface UnitFacts {
   human: boolean
   merged: boolean
@@ -548,6 +627,8 @@ interface UnitFacts {
   verified: boolean
   /** A live Mechanical Verification run is executing on this (unmerged) Unit. */
   checksRunning: boolean
+  /** An owner countersign covers the current round's failing set. */
+  countersigned: boolean
 }
 
 // Worst unresolved attention on an unmerged unit: Rejected > Blocked (both red) > Inconclusive (amber).
@@ -571,6 +652,8 @@ function checksHoldStatus(checks: string | null): UnitStatusView | null {
 
 const VERIFYING: UnitStatusView = { state: 'running', tone: 'info', badge: 'Verifying', word: 'running mechanical verification' }
 
+const COUNTERSIGNED: UnitStatusView = { state: 'countersigned', tone: 'muted', badge: 'Countersigned', word: 'countersigned' }
+
 // Status once nothing needs the user: Mechanical Verification / panel holds, running, passed or queued.
 // A Unit with only a finished Build reads `Queued` (awaiting verify), never `Passed`.
 function settledStatus(cards: readonly Card[], f: UnitFacts): UnitStatusView {
@@ -585,6 +668,7 @@ function settledStatus(cards: readonly Card[], f: UnitFacts): UnitStatusView {
 // No card runs: live Mechanical Verification, a pending panel, a verified pass, or queued (awaiting verify).
 function idleStatus(f: UnitFacts): UnitStatusView {
   if (f.checksRunning) return VERIFYING
+  if (f.countersigned) return COUNTERSIGNED
   if (f.panelHold) return { state: 'queued', tone: undefined, badge: 'Pending', word: 'panel consensus pending' }
   if (f.allDone && f.verified) return { state: 'done', tone: 'ok', badge: 'Passed', word: 'passed' }
   return { state: 'queued', tone: undefined, badge: 'Queued', word: f.allDone ? 'awaiting verify' : 'queued' }
@@ -593,7 +677,7 @@ function idleStatus(f: UnitFacts): UnitStatusView {
 function unitStatus(cards: readonly Card[], wsCards: LooseCards, f: UnitFacts, wsMeta?: unknown, wsTrail?: WsTrail): UnitStatusView {
   if (f.human) return { state: 'human', tone: 'info', badge: 'Ready', word: 'ready to publish' }
   // A confirmed merge settles the unit: earlier-round blocks, triage and verdicts are history.
-  if (f.merged) return { state: 'merged', tone: 'ok', badge: 'Merged', word: 'merged' }
+  if (f.merged) return f.countersigned ? { state: 'merged', tone: 'muted', badge: 'Countersigned', word: 'merged, countersigned' } : { state: 'merged', tone: 'ok', badge: 'Merged', word: 'merged' }
   if (cards.some(needsInput)) return { state: 'needs_input', tone: 'warn', badge: 'Needs reply', word: 'needs your reply' }
   return attentionStatus(cards, wsCards, wsMeta, wsTrail) ?? settledStatus(cards, f)
 }
@@ -624,7 +708,7 @@ const unitPublishIds = (merged: boolean, cards: readonly Card[], wsCards: LooseC
   (merged ? [] : cards.filter(c => publishEligibility(c, wsCards, o.panels).eligible && !targetDelivered(c, o.wsMeta, o.trailRows)).map(c => c.id))
 
 const unitIsComplete = (status: UnitStatusView, f: UnitFacts) =>
-  !f.human && status.state !== 'needs_input' && (f.merged || (f.allDone && f.verified && !f.panelHold && !f.checks && !f.checksRunning))
+  !f.human && status.state !== 'needs_input' && status.state !== 'countersigned' && (f.merged || (f.allDone && f.verified && !f.panelHold && !f.checks && !f.checksRunning))
 
 // The Unit's Mechanical Verification hold, whether its current round has verification cards, and a live run.
 function checkFacts(rounds: readonly UnitRound[], merged: boolean, checks: UnitChecks | null) {
@@ -640,7 +724,7 @@ const CI_CLEAR: ReadonlySet<unknown> = new Set(['pass', 'none'])
 // A green Unit never sits above a non-green Merge Gate: failing CI blocks, an unreachable forge reads
 // `CI unavailable`, and CI still running, waiting or outdated reads `Waiting on CI` (only once a forge snapshot exists).
 function gateStatus(status: UnitStatusView, gate: UnitMergeGate | null): UnitStatusView {
-  if (!gate?.snapshot || status.state !== 'done') return status
+  if (!gate?.snapshot || (status.state !== 'done' && status.state !== 'countersigned')) return status
   if (gate.unreachable) return { state: 'attention', tone: 'warn', badge: 'CI unavailable', word: 'CI unavailable' }
   if (gate.ci.state === 'fail') return { state: 'attention', tone: 'bad', badge: 'Blocked', word: 'CI failed' }
   return CI_CLEAR.has(gate.ci.state) ? status : { state: 'gate_wait', tone: 'warn', badge: 'Waiting on CI', word: 'waiting on CI' }
@@ -672,10 +756,11 @@ function buildUnit(key: string, cards: Card[], wsCards: LooseCards, o: UnitBuild
   const publishIds = unitPublishIds(merged, cards, wsCards, o)
   const human = publishIds.length > 0
   const allDone = cards.every(c => statusBucket(c, wsCards, o.wsMeta, o.trailRows) === 'done')
-  const panelHold = merged ? null : unitPanelHold(rounds, o.panels)
+  const countersign = countersignCoverage(wsCards, o.wsMeta, o.trailRows).byUnit.get(key) ?? null
+  const panelHold = merged || countersign ? null : unitPanelHold(rounds, o.panels)
   const branch = kind === 'local' ? key.slice('local:'.length) : null
   const checks = resolveUnitMechanicalVerification({ kind, number: pr.number, repo: pr.repo, branch, cards }, workstreamMechanicalVerifications(o.wsMeta), o.trailRows)
-  const facts: UnitFacts = { human, merged, allDone, panelHold, ...checkFacts(rounds, merged, checks) }
+  const facts: UnitFacts = { human, merged, allDone, panelHold, countersigned: !!countersign, ...checkFacts(rounds, merged, checks) }
   const status = unitStatus(cards, wsCards, facts, o.wsMeta, o.trailRows)
   const unit: UnitCore = {
     key,
@@ -691,6 +776,8 @@ function buildUnit(key: string, cards: Card[], wsCards: LooseCards, o: UnitBuild
     fixRounds: Math.max(0, impls.length - 1),
     maxFixRounds: o.maxFixRounds,
     merged,
+    countersigned: !!countersign,
+    countersign,
     publishReady: human,
     publishIds,
     panelHold,
@@ -762,18 +849,20 @@ function unitSummary(units: readonly Unit[], framing: FramingSteps): UnitSummary
   return out
 }
 
-const PR_CHIP_WORDS: Readonly<Record<string, string>> = { merged: 'merged', running: 'running', reject: 'rejected', open: 'open' }
+const PR_CHIP_WORDS: Readonly<Record<string, string>> = { merged: 'merged', running: 'running', reject: 'rejected', countersigned: 'countersigned', open: 'open' }
 
 function prChipState(u: Unit) {
   if (u.merged) return 'merged'
   if (u.cards.some(c => c.status === 'running')) return 'running'
+  if (u.state === 'countersigned') return 'countersigned'
   return u.state === 'attention' && u.badge === 'Rejected' ? 'reject' : 'open'
 }
 
 function prChip(u: Unit): UnitPrChip {
   const state = prChipState(u)
   const fix = u.fixRounds ? ` · Retry ${u.fixRounds}` : ''
-  return { key: u.key, number: u.number, repo: u.repo, url: u.url, state, fixRounds: u.fixRounds, words: `${PR_CHIP_WORDS[state]}${fix}` }
+  const words = state === 'merged' && u.countersigned ? 'merged · countersigned' : PR_CHIP_WORDS[state]
+  return { key: u.key, number: u.number, repo: u.repo, url: u.url, state, fixRounds: u.fixRounds, words: `${words}${fix}` }
 }
 
 const metaMaxFixRounds = (wsMeta: unknown) => {
