@@ -3,7 +3,7 @@
 // skew leaks in. Deterministic: every clock read arrives as an explicit `nowMs`.
 import type { Card, TrailDecision, WorkstreamSummary } from '../types/domain'
 import { durationOrNull } from './checkTimers'
-import { fmtDur, trailMs } from './formatters'
+import { fmtDur } from './formatters'
 import { supersededIds } from './trail'
 
 type TimedCard = Pick<Card, 'status' | 'active_duration_seconds' | 'elapsed_seconds'>
@@ -94,21 +94,28 @@ export interface WorkstreamCompletion {
 type CompletionCard = Pick<Card, 'created_at' | 'completed_at' | 'active_duration_seconds'>
 
 // ISO-8601 with an explicit `Z` / `±HH:MM` offset; an offset-less `ts` would parse as local time.
-const ISO_WITH_OFFSET = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:Z|[+-](\d{2}):(\d{2}))$/
+const ISO_WITH_OFFSET = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:Z|([+-])(\d{2}):(\d{2}))$/
 
-// A real calendar date (Date.UTC normalizes Feb 30 to Mar 2, so it must round-trip).
-function isCalendarDate(y: number, m: number, d: number): boolean {
-  const at = new Date(Date.UTC(y, m - 1, d))
-  return at.getUTCFullYear() === y && at.getUTCMonth() === m - 1 && at.getUTCDate() === d
+// A `Z` (no groups) or `±HH:MM` offset in ms, or null when out of range.
+function offsetMs(sign: string | undefined, hh: number, mm: number): number | null {
+  if (hh > 23 || mm > 59) return null
+  return (sign === '-' ? -1 : 1) * (hh * 60 + mm) * 60_000
 }
 
-// The whole-ms time of an explicit-offset ISO `ts` with in-range fields (Python `fromisoformat` parity), else null.
+// The whole-ms (sub-ms truncated) time of an explicit-offset ISO `ts`, or null when any field is out of range or the
+// date does not exist. Built from the fields, not `Date.parse`, which normalizes `2026-02-30` to March 2 (Python parity).
 function landingTsMs(ts: unknown): number | null {
   const m = typeof ts === 'string' ? ISO_WITH_OFFSET.exec(ts) : null
   if (!m) return null
-  const [y, mo, d, h, mi, s, oh, om] = m.slice(1).map(g => Number(g ?? 0))
-  if (!isCalendarDate(y!, mo!, d!) || h! > 23 || mi! > 59 || s! > 59 || oh! > 23 || om! > 59) return null
-  return trailMs(ts)
+  const n = (i: number) => Number(m[i] ?? 0)
+  const [y, mo, d, h, mi, s] = [n(1), n(2), n(3), n(4), n(5), n(6)]
+  const offset = offsetMs(m[8], n(9), n(10))
+  if (offset === null || h > 23 || mi > 59 || s > 59) return null
+  const at = new Date(0)
+  at.setUTCFullYear(y, mo - 1, d)
+  if (at.getUTCMonth() !== mo - 1) return null // a nonexistent day or month rolls over into another month
+  at.setUTCHours(h, mi, s, Number((m[7] ?? '').slice(0, 3).padEnd(3, '0')))
+  return at.getTime() - offset
 }
 
 // The whole-ms time of an unsuperseded merged landing row, else null.

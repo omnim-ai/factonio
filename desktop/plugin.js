@@ -3947,19 +3947,27 @@ function cardRowDurationView(card, anchorMs, nowMs) {
     title: `Active ${at(card?.active_duration_seconds)} · Wall ${at(card?.elapsed_seconds)}`
   };
 }
-var ISO_WITH_OFFSET = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.\d+)?)?(?:Z|[+-](\d{2}):(\d{2}))$/;
-function isCalendarDate(y, m, d) {
-  const at = new Date(Date.UTC(y, m - 1, d));
-  return at.getUTCFullYear() === y && at.getUTCMonth() === m - 1 && at.getUTCDate() === d;
+var ISO_WITH_OFFSET = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})(?::(\d{2})(?:\.(\d+))?)?(?:Z|([+-])(\d{2}):(\d{2}))$/;
+function offsetMs(sign, hh, mm) {
+  if (hh > 23 || mm > 59)
+    return null;
+  return (sign === "-" ? -1 : 1) * (hh * 60 + mm) * 60000;
 }
 function landingTsMs(ts) {
   const m = typeof ts === "string" ? ISO_WITH_OFFSET.exec(ts) : null;
   if (!m)
     return null;
-  const [y, mo, d, h, mi, s, oh, om] = m.slice(1).map((g) => Number(g ?? 0));
-  if (!isCalendarDate(y, mo, d) || h > 23 || mi > 59 || s > 59 || oh > 23 || om > 59)
+  const n = (i) => Number(m[i] ?? 0);
+  const [y, mo, d, h, mi, s] = [n(1), n(2), n(3), n(4), n(5), n(6)];
+  const offset = offsetMs(m[8], n(9), n(10));
+  if (offset === null || h > 23 || mi > 59 || s > 59)
     return null;
-  return trailMs(ts);
+  const at = new Date(0);
+  at.setUTCFullYear(y, mo - 1, d);
+  if (at.getUTCMonth() !== mo - 1)
+    return null;
+  at.setUTCHours(h, mi, s, Number((m[7] ?? "").slice(0, 3).padEnd(3, "0")));
+  return at.getTime() - offset;
 }
 function mergedLandingMs(row, vetoed) {
   if (row.is_superseded === true || vetoed.has(row.id))

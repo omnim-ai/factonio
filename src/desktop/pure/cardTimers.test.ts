@@ -199,7 +199,7 @@ describe('workstreamCompletion', () => {
     expect(workstreamCompletion(GOLD_CARDS, [land('x', '2026-12-06T17:20Z')]).wallSeconds).toBe(4931)
     expect(workstreamCompletion([{ created_at: 1796573959, completed_at: null }], [land('x', '2026-12-06T16:19:19.999999Z')]).wallSeconds).toBe(0)
     expect(workstreamCompletion([{ created_at: 1796573958, completed_at: null }], [land('x', '2026-12-06T16:19:19.999999Z')]).wallSeconds).toBe(1)
-    for (const ts of ['2026-12-06T17:20:00', '2026-12-06 17:20:00Z', 'x2026-12-06T17:20:00Z', '+002026-12-06T17:20:00Z', '2026-12-06T17:20:00Zx', '2026-12-06T17:20:00+0100', 'Sun, 06 Dec 2026 17:20:00 +00:00', 1796576400, null, true, '']) {
+    for (const ts of ['2026-12-06T17:20:00', '2026-12-06 17:20:00Z', 'x2026-12-06T17:20:00Z', '+002026-12-06T17:20:00Z', '2026-12-06T17:20:00Zx', '2026-12-06T17:20:00+0100', 'Sun, 06 Dec 2026 17:20:00 +00:00', [LATE], 1796576400, null, true, '']) {
       expect(workstreamCompletion(GOLD_CARDS, [land('x', ts)]).wallSeconds).toBe(1231)
     }
   })
@@ -210,9 +210,11 @@ describe('workstreamCompletion', () => {
     expect(wallSince('2025-12-31T23:59:00Z', '2026-01-01T23:59:00+23:59')).toBe(60)
     expect(wallSince('2025-12-31T23:59:00Z', '2025-12-31T00:01:00-23:59')).toBe(60)
     for (const ts of ['2026-02-30T00:00:00Z', '2026-04-31T00:00:00Z', '2025-02-29T00:00:00Z', '2026-13-01T00:00:00Z', '2026-00-10T00:00:00Z', '2026-01-00T00:00:00Z',
-      '2026-01-01T24:00:00Z', '2026-01-01T00:60:00Z', '2026-01-01T00:00:60Z', '2026-01-01T00:00:00+00:60', '2026-01-01T00:00:00+24:00', '2026-01-01T00:00:00-24:00']) {
+      '2026-01-01T24:00:00Z', '2026-01-01T00:60:00Z', '2026-01-01T00:00:60Z', '2026-01-01T00:00:00+00:60', '2026-01-01T00:00:00+24:00', '2026-01-01T00:00:00-24:00', '2026-01-32T00:00:00Z', '2026-12-32T00:00:00Z']) {
       expect(workstreamCompletion([{ created_at: 1 }], [land('x', ts)]).wallSeconds).toBeNull()
     }
+    // A short fraction pads to ms (.5 = 500ms): 1796573960.4s -> 16:19:21.5 is 1.1s.
+    expect(workstreamCompletion([{ created_at: 1796573960.4 }], [land('x', '2026-12-06T16:19:21.5Z')]).wallSeconds).toBe(1)
     expect(workstreamCompletion([{ created_at: Date.parse('2026-02-28T23:59:00Z') / 1000, completed_at: Date.parse('2026-02-28T23:59:00Z') / 1000 + 60 }], [land('x', '2026-02-30T00:00:00Z')]).wallSeconds).toBe(60)
   })
   test('card timestamps and actives: numbers only (never bool / string / NaN / inf), positive times, non-negative actives', () => {
