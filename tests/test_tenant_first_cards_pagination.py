@@ -389,6 +389,64 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
         self.assertEqual((stray["has_stray_running"], stray["can_archive"], stray["state"]), (True, False, "active"))
         self.assertEqual(empty_session()["counts"]["total_cards"], 0)
 
+    def test_completion_durations_golden_vector_and_fail_closed_inputs(self):
+        from factonio.metrics.workstream_summary import completion_durations
+
+        cards = [{"created_at": 1796572669, "completed_at": 1796572900, "active_duration_seconds": 200},
+                 {"created_at": 1796573000, "completed_at": 1796573700, "active_duration_seconds": 900},
+                 {"created_at": 1796573710, "completed_at": 1796573900, "active_duration_seconds": None}]
+        land = {"decision": "land_change", "result": "merged", "is_superseded": False}
+        rows = [land | {"ts": "2026-12-06T16:19:19.989415Z"}, land | {"is_superseded": True, "ts": "2026-12-06T17:20:00Z"},
+                land | {"result": "blocked", "ts": "2026-12-06T17:20:00Z"}]
+        self.assertEqual(completion_durations(cards, rows), (1290, 1100))  # ms truncation: never 1291
+        self.assertEqual(completion_durations(cards, []), (1231, 1100))
+        self.assertEqual(completion_durations(cards, None), (None, 1100))
+        no_active = [c | {"active_duration_seconds": None} for c in cards]
+        self.assertEqual(completion_durations(no_active, rows), (1290, None))
+        for out in (completion_durations(cards, rows), completion_durations([], [])):
+            self.assertTrue(all(type(v) in (int, type(None)) for v in out), out)
+        base = [{"created_at": 1000, "completed_at": 1010}]
+        late = {"decision": "merge_pr", "result": "merged", "ts": "1970-01-01T00:20:00.9999Z"}
+        self.assertEqual(completion_durations(base, [late])[0], 200, "historical merge_pr rows count")
+        self.assertEqual(completion_durations(base, [late | {"ts": "1970-01-01T01:20:00+01:00"}])[0], 200)
+        for ts in ("1970-01-01T00:20:00", "1970-01-01 00:20:00Z", "1970-01-01T00:20:00+0100", 1200, 1200.0, True,
+                   None, "", "1970-01-01T00:20:00z", "\u0661970-01-01T00:20:00Z", "1970-02-30T00:20:00Z"):
+            self.assertEqual(completion_durations(base, [late | {"ts": ts}])[0], 10, repr(ts))
+        for bad_row in (late | {"result": "pass"}, late | {"decision": "publish_change"}, late | {"is_superseded": True},
+                        late | {"decision": ["land_change"]}, "land_change", None):
+            self.assertEqual(completion_durations(base, [bad_row])[0], 10, repr(bad_row))
+        self.assertEqual(completion_durations(base, [late | {"ts": "1970-01-01T00:00:01Z"}])[0], 10, "max end wins")
+        bad_numbers = (True, False, float("nan"), float("inf"), -float("inf"), -5, 0, "1500", None)
+        for bad in bad_numbers:
+            got = completion_durations([{"created_at": 1000, "completed_at": 1010}, {"created_at": bad, "completed_at": bad,
+                                        "active_duration_seconds": bad}], [])
+            self.assertEqual(got, (10, 0 if type(bad) is int and bad == 0 else None), repr(bad))  # 0s active is real
+        self.assertEqual(completion_durations([{"created_at": 1000.5, "completed_at": 999,
+                                                "active_duration_seconds": 0.9}], []), (0, 0), "clamped at zero")
+        self.assertEqual(completion_durations([{"created_at": 1000}], []), (None, None), "no end")
+        self.assertEqual(completion_durations([{"completed_at": 1000}], [late]), (None, None), "no start")
+        self.assertEqual(completion_durations([{"created_at": 1, "active_duration_seconds": 2.7},
+                                               {"active_duration_seconds": 3.6}], [])[1], 6, "floor of the sum")
+
+    def test_completion_fields_only_on_completed_workstreams(self):
+        merged = [{"decision": "land_change", "result": "merged", "is_superseded": False, "ts": "1970-01-01T00:00:40Z"}]
+        done = [_wire("b", "build", at=10, pr=_pr(7), completed_at=20, active_duration_seconds=5),
+                _wire("v", "verify-code", at=21, pr=_pr(7), verdict="pass", completed_at=30, active_duration_seconds=4)]
+        ws = self._ws(done, {"merged_prs": [{"number": 7}]}, trail=merged)
+        self.assertEqual((ws["state"], ws["completion_wall_seconds"], ws["completion_active_seconds"]),
+                         ("completed", 30, 9))
+        self.assertIsNone(self._ws(done, {"merged_prs": [{"number": 7}]}, trail=None)["completion_wall_seconds"])
+        inv = self._ws([_wire("i", "investigate", at=100, completed_at=160.7, active_duration_seconds=50.9)],
+                       {"mode": "investigate", "read_only": True}, workstream="acme-api-inv")
+        self.assertEqual((inv["state"], inv["units"], inv["completion_wall_seconds"], inv["completion_active_seconds"]),
+                         ("completed", [], 60, 50))
+        running = done + [_wire("b2", "build", at=40, status="running", unit="next", active_duration_seconds=3)]
+        reject = [done[0], done[1] | {"verdict": "reject"}]
+        for cards, state in ((running, "active"), (reject, "attention")):
+            ws = self._ws(cards, {"merged_prs": []}, trail=merged)
+            self.assertEqual((ws["state"], ws["completion_wall_seconds"], ws["completion_active_seconds"]),
+                             (state, None, None))
+
     def test_repo_prefers_resolved_meta_then_normalized_longest_prefix(self):
         cards = [_wire("d", "define", at=1)]
         cases = [
@@ -950,6 +1008,34 @@ class TestWorkstreamsApi(unittest.TestCase):
             self.assertEqual(len(limited["cards"]), 1)
             self.assertEqual(set(limited["workstreams"]), {"acme-api-alpha", "acme-api-beta", "acme-api-sub"})
             self.assertEqual(client.get("/api/plugins/factonio/cards?limit=2001").status_code, 422)
+
+    def test_completed_workstream_durations_fail_closed_on_an_unreadable_trail(self):
+        from factonio import trail
+
+        with isolated_hermes_home() as home:
+            now = time.time() - 1_000.0
+            with contextlib.closing(_init_kanban_db(home / "kanban.db")) as conn:
+                _insert_card(conn, task_id="t_inv", title="[investigate] why", workstream="acme-api-inv",
+                             session_id="sess_d", skill="factonio:investigate", created_at=now, run_meta={})
+                _insert_card(conn, task_id="t_run", title="[build] B", workstream="acme-api-live", session_id="sess_d",
+                             skill="factonio:build", created_at=now, status="running")
+                conn.commit()
+            client = _api_client()
+
+            def rows() -> dict[str, tuple[Any, ...]]:
+                resp = client.get("/api/plugins/factonio/workstreams?session_id=sess_d")
+                self.assertEqual(resp.status_code, 200, resp.text)
+                return {w["workstream"]: (w["state"], w["completion_wall_seconds"], w["completion_active_seconds"])
+                        for w in resp.json()["workstreams"]}
+
+            self.assertEqual(rows(), {"acme-api-inv": ("completed", 5, 4), "acme-api-live": ("active", None, None)})
+            _record_merged_pr("acme-api-inv", 9)
+            state, wall, active = rows()["acme-api-inv"]
+            self.assertEqual((state, type(wall), active), ("completed", int, 4))
+            self.assertGreaterEqual(wall, 999, "a later merged landing extends the wall time")
+            trail.trail_db_path().unlink()
+            trail.trail_db_path().write_bytes(b"not a database" * 100)
+            self.assertEqual(rows()["acme-api-inv"], ("completed", None, 4))
 
     def _seed_repo_board(self, home: Path, cards: dict[str, tuple[str, Any]], registry: Any) -> Path:
         """``{workstream: (card body, run metadata)}`` running define cards in ``sess_r`` plus a ``repos.json``."""
