@@ -3,13 +3,13 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build:desktop": "bun scripts/build-desktop.ts",
-    "desktop:typecheck": "bun scripts/desktop-gate.ts typecheck",
-    "desktop:lint": "bun scripts/desktop-gate.ts lint",
-    "desktop:arch": "bun scripts/desktop-gate.ts arch",
-    "desktop:test": "bun scripts/desktop-gate.ts test",
-    "desktop:health": "bun scripts/desktop-gate.ts health",
-    "desktop:mutation": "bun scripts/desktop-gate.ts mutation"
+    "build:desktop": "bun tools/desktop/build-desktop.ts",
+    "desktop:typecheck": "bun tools/desktop/desktop-gate.ts typecheck",
+    "desktop:lint": "bun tools/desktop/desktop-gate.ts lint",
+    "desktop:arch": "bun tools/desktop/desktop-gate.ts arch",
+    "desktop:test": "bun tools/desktop/desktop-gate.ts test",
+    "desktop:health": "bun tools/desktop/desktop-gate.ts health",
+    "desktop:mutation": "bun tools/desktop/desktop-gate.ts mutation"
   },
   "devDependencies": {
     "@stryker-mutator/core": "10.1.1",

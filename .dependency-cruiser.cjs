@@ -5,7 +5,7 @@
 //
 // Host externals (react, @hermes/plugin-sdk) enter as runtime values only through api/; every
 // other layer may import them as types only. React is checked here; @hermes/plugin-sdk is an
-// ambient `declare module` depcruise cannot resolve, so scripts/desktop-sdk-imports.ts (run by the
+// ambient `declare module` depcruise cannot resolve, so tools/desktop/desktop-sdk-imports.ts (run by the
 // same `desktop:arch` gate) enforces its rules on the AST. src/desktop/pure/*.test.ts are verification code:
 // they may import bun:test, fast-check and pure/ | types/, and nothing production imports them.
 // src/desktop/test/ is verification-only too: the Bun render harness and rendered suites may import
@@ -88,7 +88,7 @@ module.exports = {
     },
     {
       // React resolves to @types/react, so depcruise sees type-only imports; the unresolvable
-      // @hermes/plugin-sdk twin of this rule is scripts/desktop-sdk-imports.ts.
+      // @hermes/plugin-sdk twin of this rule is tools/desktop/desktop-sdk-imports.ts.
       name: 'react-runtime-only-in-api',
       severity: 'error',
       comment: 'React hooks enter only through src/desktop/api/; other layers import react as types only.',

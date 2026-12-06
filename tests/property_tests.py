@@ -44,7 +44,7 @@ def _load(name: str) -> types.ModuleType:
 
 
 def _load_template() -> types.ModuleType:
-    spec = importlib.util.spec_from_file_location("_architecture_template", ROOT / "templates" /
+    spec = importlib.util.spec_from_file_location("_architecture_template", ROOT / "src" / "factonio" / "harness" / "templates" /
                                                   "python_architecture_invariants.py")
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)

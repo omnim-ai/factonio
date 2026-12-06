@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import type { BunPlugin } from "bun";
 
-const ROOT = resolve(dirname(import.meta.path), "..");
+const ROOT = resolve(dirname(import.meta.path), "..", "..");
 const SRC = join(ROOT, "src/desktop");
 const ENTRY = join(SRC, "index.tsx");
 const OUTPUT = join(ROOT, "desktop", "plugin.js");

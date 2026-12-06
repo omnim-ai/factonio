@@ -42,7 +42,7 @@ def _load_path(name: str, rel: str) -> types.ModuleType:
 
 
 code_health = _load_path("_code_health_check", "tools/code_health_check.py")
-arch_template = _load_path("_architecture_template", "templates/python_architecture_invariants.py")
+arch_template = _load_path("_architecture_template", "src/factonio/harness/templates/python_architecture_invariants.py")
 
 
 def _cap(profile: dict[str, Any], category: str, name: str) -> dict[str, Any]:
@@ -196,7 +196,7 @@ class TestScaffoldedBootstrap(unittest.TestCase):
             self.assertEqual(baseline["cycles"], [["pkg.a", "pkg.b"]])
             self.assertEqual(baseline["pure_core_io"], {"pkg.domain": ["subprocess"]})
             self.assertEqual((repo / ".factonio" / "architecture_check.py").read_bytes(),
-                             (PLUGIN_ROOT / "templates" / "python_architecture_invariants.py").read_bytes())
+                             (PLUGIN_ROOT / "src" / "factonio" / "harness" / "templates" / "python_architecture_invariants.py").read_bytes())
             _commit_all(repo, "harness")
             self.assertTrue(check_harness(str(repo), run_hooks=True)["valid"])
 

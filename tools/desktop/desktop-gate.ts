@@ -1,5 +1,5 @@
-// Read-only Desktop verification runner: `bun scripts/desktop-gate.ts <gate>`, or
-// `bun scripts/desktop-gate.ts mutation [--all | --base <ref>]`.
+// Read-only Desktop verification runner: `bun tools/desktop/desktop-gate.ts <gate>`, or
+// `bun tools/desktop/desktop-gate.ts mutation [--all | --base <ref>]`.
 //
 // With a local `node_modules/` (dev, CI) read-only tools run in the checkout. Without one (a
 // tracked-only checkout such as the harness dogfood copy) `bun install --frozen-lockfile` is cached
@@ -12,7 +12,7 @@ import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, r
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
-const ROOT = resolve(dirname(import.meta.path), "..");
+const ROOT = resolve(dirname(import.meta.path), "..", "..");
 const PURE_SOURCE_RE = /^src\/desktop\/pure\/[^/]+\.ts$/;
 const TEST_RE = /\.test\.ts$/;
 export const MIN_KILL_RATE = 80;
@@ -35,23 +35,23 @@ interface Gate {
 export const GATES: Readonly<Record<string, Gate>> = {
   typecheck: {
     commands: [{ bin: "tsrs", args: ["--noEmit", "-p", "tsconfig.json"] }],
-    inputs: ["package.json", "tsconfig.json", "src/desktop", "scripts"],
+    inputs: ["package.json", "tsconfig.json", "src/desktop", "tools/desktop"],
   },
   lint: {
-    commands: [{ bin: "oxlint", args: ["-c", ".oxlintrc.json", "--deny-warnings", "src/desktop", "scripts"] }],
-    inputs: [".oxlintrc.json", "src/desktop", "scripts"],
+    commands: [{ bin: "oxlint", args: ["-c", ".oxlintrc.json", "--deny-warnings", "src/desktop", "tools/desktop"] }],
+    inputs: [".oxlintrc.json", "src/desktop", "tools/desktop"],
   },
   arch: {
     commands: [
       { bin: "depcruise", args: ["--config", ".dependency-cruiser.cjs", "src/desktop"] },
       // @hermes/plugin-sdk type-only vs runtime imports, which depcruise cannot resolve.
-      { bin: "bun", args: ["scripts/desktop-sdk-imports.ts"] },
+      { bin: "bun", args: ["tools/desktop/desktop-sdk-imports.ts"] },
     ],
-    inputs: [".dependency-cruiser.cjs", "package.json", "tsconfig.json", "src/desktop", "scripts/desktop-sdk-imports.ts"],
+    inputs: [".dependency-cruiser.cjs", "package.json", "tsconfig.json", "src/desktop", "tools/desktop/desktop-sdk-imports.ts"],
   },
   test: {
-    commands: [{ bin: "bun", args: ["test", "src/desktop/pure", "src/desktop/test", "scripts"] }],
-    inputs: ["package.json", "tsconfig.json", "src/desktop", "scripts"],
+    commands: [{ bin: "bun", args: ["test", "src/desktop/pure", "src/desktop/test", "tools/desktop"] }],
+    inputs: ["package.json", "tsconfig.json", "src/desktop", "tools/desktop"],
   },
   health: {
     commands: [{
@@ -424,7 +424,7 @@ function mutation(all: boolean, base: string): number {
 }
 
 function usage(): number {
-  console.error(`usage: bun scripts/desktop-gate.ts <${[...Object.keys(GATES), "mutation [--all | --base <ref>]"].join("|")}>`);
+  console.error(`usage: bun tools/desktop/desktop-gate.ts <${[...Object.keys(GATES), "mutation [--all | --base <ref>]"].join("|")}>`);
   return 2;
 }
 

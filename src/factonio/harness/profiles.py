@@ -1274,7 +1274,7 @@ def compute_python_architecture_baseline(
     passes while new debt fails. Pure-core modules are the pinned ``pure_core_modules`` plus, when
     ``auto_discover_pure_core`` (default: no modules pinned), every module named like a pure core, so a core
     module added later is checked too. A file that does not parse is skipped. Mirrors
-    `templates/python_architecture_invariants.py`."""
+    `src/factonio/harness/templates/python_architecture_invariants.py`."""
     pinned = set(pure_core_modules)
     auto = not pinned if auto_discover_pure_core is None else bool(auto_discover_pure_core)
     names = {path: _module_of(path) for path in sorted(sources) if path.endswith(".py")}
@@ -1384,7 +1384,7 @@ def _python_hooks(profile: Mapping[str, Any], files: set[str], sources: Mapping[
                      "Repository architecture invariants test.")
     else:
         if template is None:
-            raise ValueError("templates/python_architecture_invariants.py is required to scaffold a Python harness")
+            raise ValueError("src/factonio/harness/templates/python_architecture_invariants.py is required to scaffold a Python harness")
         planned[ARCHITECTURE_CHECK] = template
         baseline = compute_python_architecture_baseline(sources)
         planned[ARCHITECTURE_BASELINE] = json.dumps(baseline, indent=2, sort_keys=True) + "\n"

@@ -193,8 +193,7 @@
       "id": "harness",
       "surface": "Repo-local verification harness",
       "paths": [
-        "src/factonio/harness/**",
-        "templates/**"
+        "src/factonio/harness/**"
       ],
       "commands": [
         "env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=src python3 -m unittest tests.test_verify_harness tests.test_harness_gates_and_baselines tests.test_code_health_and_profiles tests.test_mutation_and_sensitivity tests.test_unified_trail_recording -v"
@@ -324,7 +323,7 @@
       "paths": [
         "desktop/**",
         "src/desktop/**",
-        "scripts/**",
+        "tools/desktop/**",
         ".oxlintrc.json",
         ".dependency-cruiser.cjs",
         "stryker.config.mjs"
@@ -510,7 +509,7 @@
       "kind": "static_check",
       "command": "bun run desktop:typecheck",
       "optional": false,
-      "description": "tsrs --noEmit over src/desktop/ and scripts/ with the strict tsconfig.json; runs from an out-of-tree bun.lock-keyed install when the checkout has no node_modules/."
+      "description": "tsrs --noEmit over src/desktop/ and tools/desktop/ with the strict tsconfig.json; runs from an out-of-tree bun.lock-keyed install when the checkout has no node_modules/."
     },
     {
       "name": "repo-integrity",
@@ -531,21 +530,21 @@
       "kind": "static_check",
       "command": "bun run desktop:lint",
       "optional": false,
-      "description": "oxlint --deny-warnings over src/desktop/ and scripts/ with .oxlintrc.json: eslint/complexity <= 10, react/rules-of-hooks, react/exhaustive-deps and typescript/no-explicit-any are errors."
+      "description": "oxlint --deny-warnings over src/desktop/ and tools/desktop/ with .oxlintrc.json: eslint/complexity <= 10, react/rules-of-hooks, react/exhaustive-deps and typescript/no-explicit-any are errors."
     },
     {
       "name": "desktop-arch",
       "kind": "architecture",
       "command": "bun run desktop:arch",
       "optional": false,
-      "description": "dependency-cruiser with .dependency-cruiser.cjs: zero cycles, an I/O-, React-, DOM- and SDK-free src/desktop/pure/ (imports only pure/ and types/) and strict downward layering index.tsx -> views/ -> components/ -> api/ -> pure/ | styles/ | types/; then scripts/desktop-sdk-imports.ts (TypeScript AST): no @hermes/plugin-sdk reference of any kind in pure/ production files and only type-only SDK imports / re-exports outside api/."
+      "description": "dependency-cruiser with .dependency-cruiser.cjs: zero cycles, an I/O-, React-, DOM- and SDK-free src/desktop/pure/ (imports only pure/ and types/) and strict downward layering index.tsx -> views/ -> components/ -> api/ -> pure/ | styles/ | types/; then tools/desktop/desktop-sdk-imports.ts (TypeScript AST): no @hermes/plugin-sdk reference of any kind in pure/ production files and only type-only SDK imports / re-exports outside api/."
     },
     {
       "name": "desktop-property-tests",
       "kind": "property_test",
       "command": "bun run desktop:test",
       "optional": false,
-      "description": "Deterministic seeded fast-check properties and boundary tests over every src/desktop/pure/ module, the rendered src/desktop/test/*.test.tsx suites (Bun render harness src/desktop/test/harness.ts) and the scripts/ gate tests (bun test src/desktop/pure src/desktop/test scripts; test files never reach desktop/plugin.js)."
+      "description": "Deterministic seeded fast-check properties and boundary tests over every src/desktop/pure/ module, the rendered src/desktop/test/*.test.tsx suites (Bun render harness src/desktop/test/harness.ts) and the tools/desktop/ gate tests (bun test src/desktop/pure src/desktop/test tools/desktop; test files never reach desktop/plugin.js)."
     },
     {
       "name": "desktop-code-health",
@@ -689,6 +688,8 @@
     ".github/workflows/**",
     "scripts/build-desktop.ts",
     "scripts/desktop-gate.ts",
+    "tools/desktop/build-desktop.ts",
+    "tools/desktop/desktop-gate.ts",
     "tools/run_tests.py",
     "tools/code_health_check.py",
     "tools/mutation_check.py",

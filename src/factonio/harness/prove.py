@@ -267,7 +267,7 @@ def prior_hooks(repo_path: Path, harness_json: Path) -> list[dict[str, Any]]:
         return []
 
 
-ARCHITECTURE_TEMPLATE = Path(__file__).resolve().parents[3] / "templates" / "python_architecture_invariants.py"
+ARCHITECTURE_TEMPLATE = Path(__file__).resolve().parent / "templates" / "python_architecture_invariants.py"
 
 
 def scaffold_hooks(repo_path: Path, profile: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, str]]:

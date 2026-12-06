@@ -177,7 +177,7 @@ class TestReportParserDocs(unittest.TestCase):
 
         names = sorted(REPORT_PARSER_REGISTRY.ids())
         self.assertEqual(names, ["code_health", "mutation_v2", "sarif"])
-        for doc in ("ARCHITECTURE.md", "README.md", "THREAT_MODEL.md"):
+        for doc in ("docs/ARCHITECTURE.md", "README.md", "docs/THREAT_MODEL.md"):
             text = (PLUGIN_ROOT / doc).read_text(encoding="utf-8")
             for name in names:
                 self.assertIn(f"`{name}`", text, f"{doc} must name report parser {name}")

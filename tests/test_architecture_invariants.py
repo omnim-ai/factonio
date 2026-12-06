@@ -557,8 +557,7 @@ class TestLayeredDag(unittest.TestCase):
         self.assertIsInstance(json.loads(proc.stdout), dict)
 
 
-ROOT_DIRS = frozenset({".factonio", ".github", "dashboard", "desktop", "docs", "scripts", "skills", "src", "templates",
-                       "tests", "tools"})
+ROOT_DIRS = frozenset({".factonio", ".github", "dashboard", "desktop", "docs", "skills", "src", "tests", "tools"})
 
 
 def _tracked_paths() -> list[str]:
