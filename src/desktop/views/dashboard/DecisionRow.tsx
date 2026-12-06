@@ -3,10 +3,10 @@ import type { MouseEvent as ReactMouseEvent } from 'react'
 import { copyText, openExternalUrl } from '../../api/host'
 import { Icon } from '../../components/Icons'
 import { InlineSpans } from '../../components/InlineCode'
-import { barrierStr, cardText, domSafe, stripHoldout } from '../../pure/barrier'
+import { barrierStr, cardText, domSafe } from '../../pure/barrier'
 import { isMechanicalVerifyDecision } from '../../pure/checks'
 import { ATTENTION_IMPORTANCE_RESULTS, BADGED_MODES } from '../../pure/constants'
-import { type InspectorRow, inspectorRows } from '../../pure/decisions'
+import { type InspectorRow, inspectorJson, inspectorRows } from '../../pure/decisions'
 import type { ForgeLinks } from '../../pure/forge'
 import { fmtAgo, fmtTrailClock, low, phaseDisplayLabel, plural } from '../../pure/formatters'
 import { decisionTitle, decisionTitleSpans, decisionTooltip, inlineTextSpans, trailScanEvidence } from '../../pure/labels'
@@ -67,7 +67,7 @@ function inspectorKv(d: TrailDecision, wsName: string | null) {
 }
 
 function EvidenceInspector({ ctx, d, tab, onTab, onSupersede, superseded, wsName }: { ctx: PluginContext; d: TrailDecision; tab: string; onTab: (tab: string) => void; onSupersede: (d: TrailDecision) => void; superseded: boolean; wsName: string | null }) {
-  const json = JSON.stringify(stripHoldout({ ...d }), null, 2)
+  const json = inspectorJson(d)
   return <div className="fc-dh-insp" id={`insp-${domSafe(d.id)}`} role="region" aria-label="Evidence inspector" onClick={stopClick}>
     <div key="tabs" className="fc-dh-insp-tabs">
       <span className="fc-seg" role="group" aria-label="Evidence view">

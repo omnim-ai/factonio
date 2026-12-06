@@ -91,7 +91,31 @@ export function mentionsHoldout(v: unknown, depth = 0): boolean {
   return false
 }
 
-export const safeEvidence = <T>(e: Readonly<Record<string, T>>): Record<string, T> => Object.fromEntries(Object.entries(e).filter(([k, v]) => !mentionsHoldout(k) && !mentionsHoldout(v)))
+// Host paths and Hermes markers in a public check name (`trail/gate_snapshots.py` `_HOST_PATH_RE`).
+export const HOST_PATH_RE = /(?:^|[\s"'=([:,])(?:\/[\w.~-]|~\/|[A-Za-z]:[\\/])|\\|\.\.|\.hermes|hermes[_-]home|plugin-data/i
+
+// A host-path evidence value (`vocabulary.is_host_path_value`): rooted at `/`, `~/`, `~\` or a drive, naming a
+// Hermes marker, or holding a host-rooted token. Narrower than HOST_PATH_RE so `...`, `a..b` and `GET /cards` survive.
+const HOST_ROOTED_START_RE = /^(?:\/|~\/|~\\|[A-Za-z]:[\\/])/
+const HERMES_MARKER_RE = /\.hermes|hermes_home|hermes-home|plugin-data/i
+const HOST_ROOTED_TOKEN_RE = /(?:^|[\s"'=([:,`])(?:\/(?:home|Users|root|tmp|var|private|opt|mnt|srv|Volumes)\/|~\/|[A-Za-z]:\\)/
+
+export const isHostPathValue = (v: unknown): boolean =>
+  typeof v === 'string' && (HOST_ROOTED_START_RE.test(v.trim()) || HERMES_MARKER_RE.test(v) || HOST_ROOTED_TOKEN_RE.test(v))
+
+/** `v` with every object entry / array element whose string value `isHostPathValue` omitted, at any depth
+ *  (`vocabulary.scrub_host_paths`); every other value passes through. */
+export function stripHostPaths(v: unknown): unknown {
+  if (Array.isArray(v)) return v.filter(x => !isHostPathValue(x)).map(stripHostPaths)
+  if (!isPlainRecord(v)) return v
+  const out: Record<string, unknown> = {}
+  for (const [k, x] of Object.entries(v)) if (!isHostPathValue(x)) out[k] = stripHostPaths(x)
+  return out
+}
+
+// Evidence as displayed: holdout-tainted entries and host-path leaves dropped (dropping leaves keeps a JSON value JSON).
+export const safeEvidence = <T>(e: Readonly<Record<string, T>>): Record<string, T> =>
+  stripHostPaths(Object.fromEntries(Object.entries(e).filter(([k, v]) => !mentionsHoldout(k) && !mentionsHoldout(v)))) as Record<string, T>
 
 export const barrierStr = (v: unknown): string | null => (typeof v === 'string' && v.trim() && !mentionsHoldout(v) ? v : null)
 

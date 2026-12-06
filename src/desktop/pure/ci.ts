@@ -3,7 +3,7 @@
 // Unit's full head SHA and Build generation. Fail closed throughout: a snapshot for an earlier head or Build reads
 // `Outdated` with no rows, an unreachable forge reads `Unknown`, and `Ready` needs the forge's own readiness.
 import type { Card, ChangeGateSnapshot, GateCell, GateCheckRow, UnitChecks, UnitFlow, UnitMergeGate } from '../types/domain'
-import { FULL_SHA_RE, arrayOr, barrierStr, isPlainRecord, recordOr, safeHttpsUrl } from './barrier'
+import { FULL_SHA_RE, HOST_PATH_RE, arrayOr, barrierStr, isPlainRecord, recordOr, safeHttpsUrl } from './barrier'
 import { posInt } from './cards'
 import { durationOrNull, isoOrNull } from './checkTimers'
 import { canonicalRepoKey, ciOnlyHold } from './checks'
@@ -14,9 +14,6 @@ export const WITHHELD_CHECK = 'Check name withheld'
 
 /** A full 40 / 64-char hex commit, lower-cased; anything else (7-char, malformed) is null. */
 export const fullSha = (v: unknown): string | null => (typeof v === 'string' && FULL_SHA_RE.test(v.toLowerCase()) ? v.toLowerCase() : null)
-
-// Host paths and Hermes markers (`trail/gate_snapshots.py` `_HOST_PATH_RE`): never shown, even from an older backend.
-const HOST_PATH_RE = /(?:^|[\s"'=([:,])(?:\/[\w.~-]|~\/|[A-Za-z]:[\\/])|\\|\.\.|\.hermes|hermes[_-]home|plugin-data/i
 
 // A public check name: barrier-clean, trimmed, at most 200 chars, no control characters or host paths; else withheld.
 export function sanitizeCheckName(v: unknown): string {

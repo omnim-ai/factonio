@@ -598,6 +598,25 @@ describe('Decision Trail evidence inspector and chain', () => {
     expect(json.fields).toBeNull()
   })
 
+  test('host-path evidence never shows in pills, the +N count, Fields or JSON (older backend)', () => {
+    const HOSTY = dec({ id: 'd_0hostpath001', ts: '2026-11-25T16:50:00.000000Z', phase: 'design', card_id: 't_8bee4979', actor: 'human', decision: 'design_approved', why: 'Approved.', result: 'approved',
+      evidence: { card_id: 't_8bee4979', design_doc: '/home/me/.hermes/plugin-data/factonio/runs/ws/design/DESIGN.md', acceptance_path: '~/x/acceptance.md', files: ['C:\\r\\verify.md', '.factonio/harness.json'], summary: 'agree... mostly', range: '3f80d2a..a0d89dd' } })
+    setTrail(routeTrail({ ...TRAIL_DATA, decisions: [HOSTY, ...TRAIL] }, AUDIT_CLEAN))
+    const m = mountDash()
+    const r0 = row(m.render(), 'd_0hostpath001')
+    expect(r0.pills.map(p => p.text).join(' | ')).not.toMatch(/home|plugin-data|acceptance\.md|C:/)
+    expect(r0.pills.map(p => p.ev)).toEqual(['card_id', 'summary', 'range', 'more'])
+    expect(r0.pills.at(-1)?.text).toBe('+1 more')
+    rowAction(m.render(), 'd_0hostpath001', 'toggle-row')
+    const fields = must(must(row(m.render(), 'd_0hostpath001').insp, 'inspector').fields, 'fields')
+    expect(Object.keys(fields.kv).filter(k => k.startsWith('evidence.'))).toEqual(['evidence.card_id', 'evidence.files', 'evidence.summary', 'evidence.range'])
+    expect(fields.kv['evidence.files']).toBe('[".factonio/harness.json"]')
+    fire(find(rowHit(m.render(), 'd_0hostpath001').node, n => n.props['data-tab'] === 'json'))
+    const json = must(must(row(m.render(), 'd_0hostpath001').insp, 'inspector').json, 'json')
+    expect(json).toContain('3f80d2a..a0d89dd')
+    expect(json).not.toMatch(/home|plugin-data|acceptance|C:/)
+  })
+
   test('the supersession chain discloses the original next to its correction', () => {
     const { m, tree: t0 } = populated()
     expect(rows(t0)[2]?.chain?.expanded).toBe('false')
