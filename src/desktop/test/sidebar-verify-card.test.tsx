@@ -42,16 +42,16 @@ const GATES = [
   gate({ pr_number: 7, status: 'pending', ci_gate: { policy: 'auto', required: true, status: 'pending' }, counts: counts({ ci_passed: 4, ci_pending: 2 }) }),
 ]
 
-function mount(): Mounted {
+function mount(meta: Record<string, unknown> = {}): Mounted {
   env.queryData = {
-    cards: { data: { cards: CARDS, workstreams: { [T]: { mode: 'feature', max_retries: 3, merged_prs: [], mechanical_verifications: GATES } } }, isLoading: false, isError: false },
+    cards: { data: { cards: CARDS, workstreams: { [T]: { mode: 'feature', max_retries: 3, merged_prs: [], mechanical_verifications: GATES, ...meta } } }, isLoading: false, isError: false },
     trail: { data: { decisions: [] }, isLoading: false, isError: false },
   }
   return mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
 }
 
-const open = () => {
-  const m = mount()
+const open = (meta: Record<string, unknown> = {}) => {
+  const m = mount(meta)
   return { m, tree: expandDisclosures(m, m.render()) }
 }
 
@@ -127,6 +127,14 @@ describe('unified AI Verification card anatomy', () => {
     const fast = verifyOf(unit(tree, 5))
     expect([fast.pill, fast.cells.map(x => [x.state, x.icon, x.meta])]).toEqual([['Running', 'run'], [['running', 'mtx', 'Running'], ['fast', 'bolt', 'Covered by Harness']]])
     expect(fast.nodes).toEqual([1])
+  })
+
+  test('countersigned: the settled tone on the card, pill and covered cell, with the shield icon', () => {
+    const evidence = { change_id: 4, repo: 'acme/api', head_sha: 'a'.repeat(40), verify_card_ids: ['d4'] }
+    const countersign = { id: 'd_cs1', ts: TS, workstream: T, decision: 'countersign_rejection', phase: 'merge', result: 'countersigned', actor: 'human', why: 'accepted', is_superseded: false, evidence }
+    const v = verifyOf(unit(open({ governing_trail: [countersign] }).tree, 4))
+    expect([v.tone, v.pill]).toEqual(['muted', ['Countersigned', 'muted']])
+    expect(v.cells.map(x => [x.state, x.tone, x.icon, x.meta])).toEqual([['countersigned', 'muted', 'shield', 'Countersigned'], ['done', 'ok', 'check', 'Passed']])
   })
 
   test('held: Held pill and dash icons, the spine tints the Verify dot by why they wait', () => {
@@ -387,6 +395,15 @@ describe('spine geometry and Verify styles', () => {
     const narrow = '.fc-vf-cell-m[data-lanes="true"] { flex: 1 0 100%; justify-content: flex-start; }'
     const block = containers(265).find(b => b.body.includes(narrow))
     expect(block?.at ?? -1).toBeGreaterThan(CSS.indexOf('.fc-vf-cell-m[data-lanes="true"] { padding-left: 0'))
+  })
+
+  test('Countersigned reads settled: a solid spine dot, a warm-neutral pill, cell, lane mark and detail accent', () => {
+    expect(rule('.fc-vf-stage[data-tone="muted"]::before')).toContain('background: var(--fc-sb-settled)')
+    expect(rule('.fc-vf-ck-pill[data-tone="muted"]')).toContain('color: var(--fc-sb-settled-text)')
+    expect(rule('.fc-vf-ck-pill[data-tone="muted"]')).toContain('background: color-mix(in srgb, var(--fc-sb-settled) 12%, transparent)')
+    expect(rule('.fc-vf-cell[data-tone="muted"]')).toContain('background: color-mix(in srgb, var(--fc-sb-settled) 9%, transparent)')
+    for (const sel of ['.fc-vf-cell[data-tone="muted"] .fc-sb-i', '.fc-vf-cell[data-tone="muted"] .v', '.fc-vf-mark[data-tone="muted"] b']) expect(rule(sel)).toContain('color: var(--fc-sb-settled-text)')
+    expect(rule('.fc-sb-detail[data-tone="muted"]::before')).toContain('background: var(--fc-sb-settled)')
   })
 
   test('host tokens only: no literal colors anywhere in the stylesheet', () => {

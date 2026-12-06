@@ -1590,6 +1590,7 @@ button.fc-sb-lg-row:hover { background: var(--ui-row-hover-background); }
 .fc-vf-stage::before { content: ""; position: absolute; left: calc(var(--vf-rail-x) - var(--vf-pad) - var(--vf-stage-bw) - var(--vf-dot) / 2); top: 13px; width: var(--vf-dot); height: var(--vf-dot); box-sizing: border-box; border-radius: 999px; border: 1.5px solid var(--fc-tone, var(--ui-text-tertiary)); background: var(--fc-tone, var(--ui-bg-elevated, var(--ui-bg-sidebar))); transform: translateY(-50%); }
 .fc-vf-checks::before, .fc-vf-verify::before { top: calc(var(--vf-head-h) / 2); }
 .fc-vf-stage[data-tone="wait"]::before { background: var(--ui-bg-elevated, var(--ui-bg-sidebar)); }
+.fc-vf-stage[data-tone="muted"]::before { border-color: var(--fc-sb-settled); background: var(--fc-sb-settled); }
 /* a running stage swaps its dot for the Raster Scan node, whose opaque knockout breaks the rail around it */
 .fc-vf-stage[data-running="true"]::before { display: none; }
 .fc-vf-node { position: absolute; left: calc(var(--vf-rail-x) - var(--vf-pad) - var(--vf-stage-bw) - var(--vf-node) / 2); top: 13px; width: var(--vf-node); height: var(--vf-node); border-radius: 3px; background: var(--ui-bg-elevated, var(--ui-bg-sidebar)); display: grid; place-items: center; transform: translateY(-50%); pointer-events: none; z-index: 2; }
@@ -1617,6 +1618,7 @@ button.fc-sb-lg-row:hover { background: var(--ui-row-hover-background); }
 .fc-vf-checks { flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 0; padding: 0; }
 .fc-vf-checks > .fc-vf-btn { width: 100%; min-height: var(--vf-head-h); padding: 5px 8px; flex-wrap: wrap; row-gap: 3px; }
 .fc-vf-ck-pill { flex: none; margin-left: auto; display: inline-flex; align-items: center; gap: 3px; height: 17px; padding: 0 6px; border-radius: 999px; font-size: 10px; font-weight: 600; white-space: nowrap; border: 1px solid color-mix(in srgb, var(--fc-tone, var(--ui-text-secondary)) 34%, transparent); background: color-mix(in srgb, var(--fc-tone, var(--ui-text-secondary)) 12%, transparent); color: color-mix(in srgb, var(--fc-tone, var(--ui-text-secondary)) 70%, var(--ui-text-primary)); }
+.fc-vf-ck-pill[data-tone="muted"] { border-color: color-mix(in srgb, var(--fc-sb-settled) 34%, transparent); background: color-mix(in srgb, var(--fc-sb-settled) 12%, transparent); color: var(--fc-sb-settled-text); }
 .fc-vf-ck-pill .fc-sb-i { width: 10px; height: 10px; }
 .fc-vf-ck-grid { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); min-width: 0; border-top: 1px solid var(--ui-stroke-tertiary); border-radius: 0 0 5px 5px; overflow: hidden; }
 .fc-vf-ck { position: relative; min-width: 0; display: flex; flex-direction: column; gap: 1px; padding: 5px 7px 6px; font-size: 10.5px; }
@@ -1663,6 +1665,7 @@ button.fc-sb-lg-row:hover { background: var(--ui-row-hover-background); }
 .fc-vf-mark { display: flex; align-items: baseline; gap: 4px; min-width: 0; white-space: nowrap; }
 .fc-vf-mark-v { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .fc-vf-mark b { flex: none; font-weight: 700; color: var(--fc-tone, var(--ui-text-secondary)); }
+.fc-vf-mark[data-tone="muted"] b { color: var(--fc-sb-settled-text); }
 .fc-vf-mark > .fc-vf-cell-dur { flex: none; margin-left: auto; }
 .fc-vf-cell[data-tone="ok"] .fc-sb-i { color: var(--ui-success); }
 .fc-vf-cell[data-tone="run"] { background: color-mix(in srgb, var(--fc-sb-run) 7%, transparent); }
@@ -1674,6 +1677,8 @@ button.fc-sb-lg-row:hover { background: var(--ui-row-hover-background); }
 .fc-vf-cell[data-tone="warn"] .fc-sb-i, .fc-vf-cell[data-tone="warn"] .v { color: var(--fc-sb-warn-text); font-weight: 600; }
 .fc-vf-cell[data-tone="warn"] .t { color: var(--ui-text-primary); }
 .fc-vf-cell[data-tone="wait"] .v { color: var(--ui-text-tertiary); font-weight: 500; }
+.fc-vf-cell[data-tone="muted"] { background: color-mix(in srgb, var(--fc-sb-settled) 9%, transparent); }
+.fc-vf-cell[data-tone="muted"] .fc-sb-i, .fc-vf-cell[data-tone="muted"] .v { color: var(--fc-sb-settled-text); }
 .fc-vf-cell:hover { background: var(--ui-row-hover-background); }
 .fc-vf-cell:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: -2px; }
 .fc-vf-cell[aria-pressed="true"] { background: color-mix(in srgb, var(--fc-tone, var(--ui-text-primary)) 11%, var(--ui-bg-card, transparent)); box-shadow: inset 0 -2px 0 var(--fc-tone, var(--ui-text-primary)); }
@@ -1790,6 +1795,7 @@ button.fc-sb-lg-row:hover { background: var(--ui-row-hover-background); }
 .fc-sb-detail[data-tone="wait"] { --fc-detail-edge: var(--ui-stroke-primary, var(--ui-stroke-secondary)); }
 .fc-sb-detail::before { content: ""; position: absolute; left: 0; top: 4px; bottom: 4px; width: 2.5px; border-radius: 2px; background: transparent; }
 .fc-sb-detail[data-tone="bad"]::before, .fc-sb-detail[data-tone="warn"]::before, .fc-sb-detail[data-tone="run"]::before, .fc-sb-detail[data-tone="ok"]::before { background: var(--fc-tone); }
+.fc-sb-detail[data-tone="muted"]::before { background: var(--fc-sb-settled); }
 .fc-sb-detail::after { content: ""; position: absolute; top: -5px; left: 20px; width: 8px; height: 8px; box-sizing: border-box; transform: rotate(45deg); background: var(--fc-detail-bg); border-left: 1px solid var(--fc-detail-edge); border-top: 1px solid var(--fc-detail-edge); clip-path: polygon(0 0, 100% 0, 100% 25%, 25% 100%, 0 100%); pointer-events: none; }
 .fc-sb-detail[data-stage="code"]::after { left: calc(25% - 4px); }
 .fc-sb-detail[data-stage="behavior"]::after { left: calc(75% - 4px); }
@@ -11378,8 +11384,8 @@ function FactonioSettingsPage({ ctx }) {
 
 // src/desktop/pure/sidebar.ts
 var UNIT_STAGES = ["build", "checks", "code", "behavior", "gate", "history"];
-var STAGE_TONE = { done: "ok", merged: "ok", fast: "ok", attention: "bad", needs_input: "warn", ready: "warn", running: "run" };
-var TONE_RANK = { ok: 0, wait: 1, run: 2, warn: 3, bad: 4 };
+var STAGE_TONE = { done: "ok", merged: "ok", fast: "ok", attention: "bad", needs_input: "warn", ready: "warn", running: "run", countersigned: "muted" };
+var TONE_RANK = { ok: 0, wait: 1, muted: 2, run: 3, warn: 4, bad: 5 };
 var own2 = (table, key) => typeof key === "string" && Object.hasOwn(table, key) ? table[key] : undefined;
 var stageTone = (state) => own2(STAGE_TONE, state) ?? "wait";
 function splitTone(diff, bb) {
@@ -11444,11 +11450,18 @@ function standardVerifyMark(cards, stage, state) {
     return [];
   const status = fieldOf(card, "status");
   const seconds = startedDurationSeconds(status, fieldOf(card, "active_duration_seconds"), fieldOf(card, "elapsed_seconds"));
-  return [timedMark({ label: model.short, full: model.full }, own2(CELL_MARK, state) ?? ["…", "run"], seconds, status, fieldOf(card, "started_at"))];
+  return [timedMark({ label: model.short, full: model.full }, cellMark(state, card), seconds, status, fieldOf(card, "started_at"))];
+}
+function cellMark(state, card) {
+  if (state === "countersigned")
+    return [verdictTone(fieldOf(card, "verdict")) === "warn" ? "?" : "✕", "muted"];
+  return own2(CELL_MARK, state) ?? ["…", "run"];
 }
 function verifyCellMarks(panelLanes, currentCards, stage, phase, state) {
   const lanes = laneMarks(panelLanes, phase);
-  return lanes.length ? lanes : standardVerifyMark(currentCards, stage, state);
+  if (!lanes.length)
+    return standardVerifyMark(currentCards, stage, state);
+  return state === "countersigned" ? lanes.map((m) => m.tone === "bad" || m.tone === "warn" ? { ...m, tone: "muted" } : m) : lanes;
 }
 var STEP_TONE = { done: "ok", running: "run", attention: "bad", awaiting: "warn" };
 var stepTone = (state) => own2(STEP_TONE, state) ?? "wait";
