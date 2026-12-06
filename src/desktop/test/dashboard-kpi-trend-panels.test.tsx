@@ -852,7 +852,7 @@ describe('sidebar panel strip, footer and disagreement callout', () => {
     // Every lane card of the panel renders above it, so the strip goes flat (no vendor chips, nested strip or callouts).
     expect(dis.bodyOrder).toEqual(['fc-sb-unit'])
     expect(dis.cardsOrder).toEqual(['fc-sb-card', 'fc-sb-card', 'fc-sb-card', 'fc-sb-panel-foot'])
-    expect(dis.cardIds).toEqual(['t_8f2a', 't_8f2b', 't_8f2c'])
+    expect(dis.cardIds).toEqual(['t_8f2c', 't_8f2b', 't_8f2a'])
     expect(sidebar().disStrip).toBeNull()
     expect([dis.inline, dis.role]).toEqual(['true', 'group'])
     expect(dis.label).toBe('Verification panel: reject, 3 of 3 lanes, lanes disagree')
@@ -869,7 +869,7 @@ describe('sidebar panel strip, footer and disagreement callout', () => {
   test('a mixed-phase panel keeps the full diagnostic strip with short model chips and a vendor disagree callout', () => {
     const full = must(sidebar().disFull, 'mixed-phase strip')
     expect(full.cardsOrder).toEqual(['fc-sb-card', 'fc-sb-card', 'fc-sb-card', 'fc-sb-panel'])
-    expect(full.cardIds).toEqual(['t_9f2a', 't_9f2b', 't_9f2c'])
+    expect(full.cardIds).toEqual(['t_9f2c', 't_9f2b', 't_9f2a'])
     expect(full.role).toBe('group')
     expect(full.label).toBe('Verification panel: reject, 3 of 4 lanes, lanes disagree')
     expect([full.consensus, full.disagree, full.tone]).toEqual(['reject', 'true', 'reject'])
@@ -897,7 +897,7 @@ describe('sidebar panel strip, footer and disagreement callout', () => {
     const pend = must(s.pendFoot, 'pending footer')
     expect([pend.inline, pend.consensus, pend.disagree]).toEqual(['true', 'pending', 'false'])
     expect(pend.summary).toBe('Pending · 1 of 2 lanes')
-    expect(pend.cardIds).toEqual(['t_w2', 't_w3'])
+    expect(pend.cardIds).toEqual(['t_w3', 't_w2'])
     expect(pend.nested).toEqual({ vendors: 0, strips: 0, callouts: 0 })
     expect(pend.prLinks).toEqual([])
     const rec = must(s.rec, 'recorded strip')

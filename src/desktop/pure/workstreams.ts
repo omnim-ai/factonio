@@ -4,19 +4,16 @@ import { latestCard, posInt } from './cards'
 import { workstreamMechanicalVerifications } from './checkTimers'
 import { isLegacyGateMeta, resolveUnitMergeGate, unitChangeRef } from './ci'
 import { resolveUnitMechanicalVerification } from './checks'
-import { ARCHIVE_DETAIL_MAX, PHASE_LABEL, PHASE_RANK, QUEUED, STATUS_FILTERS, WORKSTREAM_SLUG_RE, WS_RANK } from './constants'
+import { ARCHIVE_DETAIL_MAX, PHASE_LABEL, STATUS_FILTERS, WORKSTREAM_SLUG_RE } from './constants'
 import { cardChangeUrl, changeUrlRepo } from './forge'
 import { groupBy, low, normalizeWirePhase, plural, verdictTone, wsName } from './formatters'
-import { PANEL_NODE, computeWorkstreamPanels } from './panels'
+import { PANEL_NODE, computeWorkstreamPanels, newestFirst } from './panels'
 import { publishEligibility } from './publish'
 import { designApprovalState, unsupersededRows } from './trail'
 
 type UnitPanels = PublishPanel[] | null | undefined
 
 type StatusBucket = 'attention' | 'done' | 'active'
-
-// Wire values are compared against these sets as-is (a malformed status never matches).
-const QUEUED_STATUS: ReadonlySet<unknown> = QUEUED
 
 /** A card slot that is an object (arrays included, exactly like `c && typeof c === 'object'`). */
 const isCardObj = (c: unknown): c is Card => !!c && typeof c === 'object'
@@ -60,13 +57,6 @@ export function isUnresolvedBlock(c: LooseCard, wsCards: LooseCards, wsMeta?: un
 
 export const isAttention = (c: Card, wsCards: LooseCards, wsMeta?: unknown, wsTrail?: WsTrail) =>
   isUnresolvedBlock(c, wsCards, wsMeta, wsTrail) || isUnresolvedReject(c, wsCards, wsMeta, wsTrail) || isUnresolvedInconclusive(c, wsCards, wsMeta, wsTrail)
-
-function cardRank(c: Card, wsCards: LooseCards) {
-  if (isAttention(c, wsCards)) return 0
-  if (c.status === 'running') return 1
-  if (QUEUED_STATUS.has(c.status)) return 2
-  return 3
-}
 
 // --- Sidebar spine layout: Initiative → Delivery Units (pure core) ----------
 // Structural partition only: PR number, local branch, parent links and card order.
@@ -793,7 +783,7 @@ const metaMaxFixRounds = (wsMeta: unknown) => {
 }
 
 // { sharedCards, sharedVisible, framing, units, prs, summary, summaryText, maxFixRounds } for
-// one workstream. Units sort by their earliest card so lanes never jump between polls.
+// one workstream. Units sort newest first by their earliest card so lanes never jump between polls.
 export function partitionWorkstreamUnits(wsCards: LooseCards, visibleCards: LooseCards, wsMeta: unknown, wsTrail: TrailDecision[] | null | undefined, panels: UnitPanels): WorkstreamUnits {
   const all = (Array.isArray(wsCards) ? wsCards : []).filter(isCardObj)
   const trailRows = Array.isArray(wsTrail) ? wsTrail : null
@@ -803,7 +793,7 @@ export function partitionWorkstreamUnits(wsCards: LooseCards, visibleCards: Loos
   const maxFixRounds = metaMaxFixRounds(wsMeta)
   const o: UnitBuildOpts = { wsMeta, trailRows, panels, maxFixRounds, visibleSet }
   const groups = groupBy(all.filter(c => keys.get(c) != null).sort(byChrono), c => String(keys.get(c)))
-  const units = [...groups].map(([key, cards]) => buildUnit(key, cards, wsCards, o))
+  const units = [...groups].map(([key, cards]) => buildUnit(key, cards, wsCards, o)).reverse()
   const prs = units.filter(u => u.kind === 'pr').sort((a, b) => (a.number ?? 0) - (b.number ?? 0) || a.repo.localeCompare(b.repo)).map(prChip)
   const framing = framingSteps(sharedCards, wsCards, trailRows, units.length > 0)
   const summary = unitSummary(units, framing)
@@ -901,23 +891,38 @@ export function filterCards(scoped: readonly Card[], byWorkstream: CardsByWorkst
   return scoped.filter(c => matchStatus(c, status, byWorkstream.get(c.workstream || '') || []) && matchPhase(c, phase))
 }
 
-// Visible workstreams (>= 1 card passes the filters), ordered attention → active → completed,
-// ties by most recent max(started_at || created_at). Pipelines use every scoped card.
-// `states` overrides a workstream's card-derived state (e.g. `effectiveWsState`) for its badge and rank.
-export function groupWorkstreams(byWorkstream: ReadonlyMap<string, Card[]>, visible: readonly Card[], repos: Iterable<unknown>, states?: ReadonlyMap<string, string>): WorkstreamGroup[] {
-  const vis = groupBy(visible, c => c.workstream || '')
-  const latest = (cs: readonly Card[]) => Math.max(0, ...cs.map(c => c.started_at || c.created_at || 0))
-  return [...vis].map(([t, cards]): WorkstreamGroup => {
-    const wsCards = byWorkstream.get(t) || []
-    return { workstream: t, wsCards, visible: cards, state: states?.get(t) ?? wsState(wsCards), name: wsName(t, repos) }
-  }).sort((a, b) => WS_RANK[a.state]! - WS_RANK[b.state]! || latest(b.wsCards) - latest(a.wsCards))
+// Positive, finite `created_at` of a card, else null.
+const createdAt = (c: Card) => (typeof c.created_at === 'number' && Number.isFinite(c.created_at) && c.created_at > 0 ? c.created_at : null)
+
+// A workstream's creation time: its earliest usable card `created_at` (0 when none).
+function wsCreatedAt(cards: readonly Card[]) {
+  let min = 0
+  for (const c of cards) {
+    const t = createdAt(c)
+    if (t !== null && (min === 0 || t < min)) min = t
+  }
+  return min
 }
 
-export function sortCards(list: readonly Card[], wsCards: LooseCards) {
-  return [...list].sort((a, b) =>
-    cardRank(a, wsCards) - cardRank(b, wsCards) ||
-    (PHASE_RANK[phaseOf(a)] ?? 5) - (PHASE_RANK[phaseOf(b)] ?? 5) ||
-    (a.created_at || 0) - (b.created_at || 0))
+const codePoint = (a: string, b: string) => (a < b ? -1 : a > b ? 1 : 0)
+
+// Visible workstreams (>= 1 card passes the filters), newest first by creation time over every
+// scoped card (visible cards only when it has none), so status changes and filters never reorder;
+// ties and workstreams without a usable `created_at` (last) by `workstream` code-point order.
+// `states` overrides a workstream's card-derived state (e.g. `effectiveWsState`) for its badge only.
+export function groupWorkstreams(byWorkstream: ReadonlyMap<string, Card[]>, visible: readonly Card[], repos: Iterable<unknown>, states?: ReadonlyMap<string, string>): WorkstreamGroup[] {
+  const vis = groupBy(visible, c => c.workstream || '')
+  const born = new Map<string, number>()
+  const groups = [...vis].map(([t, cards]): WorkstreamGroup => {
+    const wsCards = byWorkstream.get(t) || []
+    born.set(t, wsCreatedAt(wsCards.length ? wsCards : cards))
+    return { workstream: t, wsCards, visible: cards, state: states?.get(t) ?? wsState(wsCards), name: wsName(t, repos) }
+  })
+  return groups.sort((a, b) => born.get(b.workstream)! - born.get(a.workstream)! || codePoint(a.workstream, b.workstream))
+}
+
+export function sortCards(list: readonly Card[]) {
+  return [...list].sort(newestFirst)
 }
 
 // Display title: a title the barrier withholds falls back to the phase name.

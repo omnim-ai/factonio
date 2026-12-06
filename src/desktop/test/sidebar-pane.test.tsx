@@ -543,16 +543,16 @@ describe('header and All / Active filters', () => {
     let tree = m.render()
     expect(pillOf(tree, 'open')).toEqual({ n: '2', pressed: 'true', hot: 'true', dot: true, label: 'Active' })
     expect(sectionsOf(tree).map(s => ({ workstream: s.workstream, units: s.units.map(u => u.key) }))).toEqual([
-      { workstream: SIDEBAR, units: ['pr:tozes/factonio#44'] }, { workstream: META, units: ['pr:tozes/factonio#42'] },
+      { workstream: META, units: ['pr:tozes/factonio#42'] }, { workstream: SIDEBAR, units: ['pr:tozes/factonio#44'] },
     ])
     expect(sets).toEqual([['sidebar.status', 'open']])
     m = mountPane({ storage, focused: 'sess_9c41e2' })
     tree = m.render()
     expect(pillOf(tree, 'open').pressed).toBe('true')
-    expect(workstreamsOf(tree)).toEqual([SIDEBAR, META])
+    expect(workstreamsOf(tree)).toEqual([META, SIDEBAR])
     fire(pillHit(tree, 'all'))
     tree = m.render()
-    expect(workstreamsOf(tree)).toEqual([SIDEBAR, META, PILL])
+    expect(workstreamsOf(tree)).toEqual([META, SIDEBAR, PILL])
     expect(storage.data['sidebar.status']).toBe('all')
   })
 
@@ -644,14 +644,14 @@ const populated = (opts: MountOptions = {}): { m: Mounted; tree: unknown } => {
 const metaUnit = (tree: unknown) => must(unitsOf(section(tree, META))[0], 'meta unit')
 
 describe('workstreams and delivery units', () => {
-  test('group by workstream in attention, active, completed order with one delivery unit each', () => {
+  test('group by workstream newest first, whatever the state, with one delivery unit each', () => {
     const secs = sectionsOf(populated().tree)
     expect(secs.map(s => s.label)).toEqual([
-      'improve-factonio-sidebar workstream, attention', 'enrich-cards-metadata workstream, active', 'statusbar-pill-counts workstream, completed',
+      'enrich-cards-metadata workstream, active', 'improve-factonio-sidebar workstream, attention', 'statusbar-pill-counts workstream, completed',
     ])
-    const [s0, s1] = [must(secs[0]), must(secs[1])]
+    const [s1, s0] = [must(secs[0]), must(secs[1])]
     // Shared framing ledger: flat inline rows above the units, Define plus Design (never a skipped Design).
-    expect(s0.frame).toEqual({ attn: null, rows: ['Define:ok', 'Design:ok'] })
+    expect(s0.frame).toEqual({ attn: null, rows: ['Design:ok', 'Define:ok'] })
     expect(s1.frame).toEqual({ attn: null, rows: ['Define:ok'] })
     expect(secs.map(s => [s.expanded, s.row2, s.count])).toEqual([['true', false, null], ['true', false, null], ['false', true, '1/1 unit']])
     const u44 = must(s0.units[0])
@@ -669,8 +669,8 @@ describe('workstreams and delivery units', () => {
     // A running unit stays calm: no detail strip until a stage is clicked.
     expect([u42.stage, u42.cards]).toEqual([null, []])
     expect(s0.text).not.toContain('/6 done')
-    // Inline framing ledger rows (Define, Design) lead each section's cards.
-    expect([s0.cards, s1.cards]).toEqual([['t_4ab36a09', 't_4ab36a0b', 't_4ab36a14'], ['t_7d21c0e5']])
+    // Inline framing ledger rows (newest first: Design, Define) lead each section's cards.
+    expect([s0.cards, s1.cards]).toEqual([['t_4ab36a0b', 't_4ab36a09', 't_4ab36a14'], ['t_7d21c0e5']])
   })
 
   test('a completed workstream is collapsed by default and expands to a folded merged unit', () => {
@@ -680,10 +680,10 @@ describe('workstreams and delivery units', () => {
     fire(find(section(tree, PILL), byAttr('data-action', 'toggle-ws')))
     const exp = sectionOf(m.render(), PILL)
     expect(exp.expanded).toBe('true')
-    expect(exp.frame).toEqual({ attn: null, rows: ['Define:ok', 'Design:ok'] })
+    expect(exp.frame).toEqual({ attn: null, rows: ['Design:ok', 'Define:ok'] })
     // A cleanly completed unit folds to one line: Git icon, ref, title and its green badge.
     expect(exp.units).toEqual([{ key: 'pr:tozes/factonio#39', state: 'done', open: 'false', head: 'Running/blocked counts in the status bar #39 Passed', git: ['pr', 'ok'], flow: null, stage: null, hist: null, cards: [] }])
-    expect(exp.cards).toEqual(['t_39c1aa01', 't_39c1aa02'])
+    expect(exp.cards).toEqual(['t_39c1aa02', 't_39c1aa01'])
   })
 
   test('spine stages open one contextual detail strip; reselecting or Close dismisses it', () => {
@@ -710,7 +710,7 @@ describe('workstreams and delivery units', () => {
     const after = sectionOf(tree, SIDEBAR)
     expect(after.units[0]?.stage).toBe('history')
     expect(after.units[0]?.hist).toEqual({ expanded: 'true', text: 'Round history · 1 retry' })
-    expect(after.cards).toEqual(['t_4ab36a09', 't_4ab36a0b', 't_4ab36a0d', 't_4ab36a10', 't_4ab36a11'])
+    expect(after.cards).toEqual(['t_4ab36a0b', 't_4ab36a09', 't_4ab36a11', 't_4ab36a10', 't_4ab36a0d'])
     const groups = findAll(section(tree, SIDEBAR), byCls('fc-sb-rgroup')).map(g => ({
       round: normText(get(g.node, n => n.type === 'h4')),
       rows: findAll(g.node, byCls('fc-sb-hrow')).map(r => ({
@@ -720,10 +720,10 @@ describe('workstreams and delivery units', () => {
     }))
     expect(groups.map(g => g.round)).toEqual(['Round 1'])
     const rows = must(groups[0]).rows
-    expect(rows.map(r => r.id)).toEqual(['t_4ab36a0d', 't_4ab36a10', 't_4ab36a11'])
+    expect(rows.map(r => r.id)).toEqual(['t_4ab36a11', 't_4ab36a10', 't_4ab36a0d'])
     // Superseded reject: struck row with a muted X stroke icon, never the pending ring.
-    expect(rows[2]).toMatchObject({ superseded: 'true', icon: 'fc-sb-i fc-sb-i--sup', text: 'BEHAVIOR Rejected Keyboard and theme acceptance run 16m 0s' })
-    expect(rows.slice(0, 2).map(r => r.icon)).toEqual(['fc-sb-dot', 'fc-sb-dot'])
+    expect(rows[0]).toMatchObject({ superseded: 'true', icon: 'fc-sb-i fc-sb-i--sup', text: 'BEHAVIOR Rejected Keyboard and theme acceptance run 16m 0s' })
+    expect(rows.slice(1).map(r => r.icon)).toEqual(['fc-sb-dot', 'fc-sb-dot'])
     const row = get(section(tree, SIDEBAR), n => n.props['className'] === 'fc-sb-hrow' && n.props['data-id'] === 't_4ab36a11')
     fire(find(row, byAttr('data-action', 'open-history-card')))
     tree = m.render()
@@ -749,7 +749,7 @@ describe('workstreams and delivery units', () => {
     // round-1 reject is superseded by the newer behavior pass.
     const rec = sectionOf(tree, REC)
     // Build-only units (no verification cards in their round) await verify: Queued, never Passed.
-    expect(rec.units.map(u => [u.key, u.state])).toEqual([['pr:tozes/factonio#42', 'queued'], ['unlinked', 'done'], ['card:t_r5', 'queued']])
+    expect(rec.units.map(u => [u.key, u.state])).toEqual([['card:t_r5', 'queued'], ['unlinked', 'done'], ['pr:tozes/factonio#42', 'queued']])
     expect([rec.expanded, rec.row2, rec.count]).toEqual(['true', false, null])
     fire(find(section(tree, REC), byAttr('data-action', 'toggle-ws')))
     expect(sectionOf(m.render(), REC).count).toBe('1/3 units')
@@ -766,7 +766,7 @@ describe('workstreams and delivery units', () => {
     test('each verify stage resolves from its newest card; only an unresolved latest reject needs attention', () => {
       const sup = read()
       const flow = (bb: string) => `Pipeline: Build Queued; Mechanical Verification Queued; Code Check Passed; Behavior Check ${bb}; Merge Gate Waiting`
-      expect(['rq', 'rr', 'rp', 'rj'].map(k => flowOf(sup, k, 1))).toEqual([flow('Queued'), flow('Running'), flow('Passed'), flow('Rejected')])
+      expect(['rq', 'rr', 'rp', 'rj'].map(k => flowOf(sup, k, 0))).toEqual([flow('Queued'), flow('Running'), flow('Passed'), flow('Rejected')])
       // rp's resolved reject is not attention; its targetless Build-only unit (Queued) keeps it active.
       expect(['rq', 'rr', 'rp', 'rj'].map(k => sup[k]?.state)).toEqual(['active', 'active', 'active', 'attention'])
       expect(flowOf(sup, 'tie', 0)).toContain('Code Check Running')
@@ -774,10 +774,10 @@ describe('workstreams and delivery units', () => {
 
     test('unlinked pre-PR implement cards are separate lanes, each showing its own state', () => {
       const sup = read()
-      expect(sup['ibr']?.units.map(u => u.state)).toEqual(['needs_input', 'running'])
-      expect(flowOf(sup, 'ibr', 1)).toContain('Build Running')
-      expect(flowOf(sup, 'ibd', 1)).toContain('Build Done')
-      expect(flowOf(sup, 'irb', 1)).toContain('Build Blocked')
+      expect(sup['ibr']?.units.map(u => u.state)).toEqual(['running', 'needs_input'])
+      expect(flowOf(sup, 'ibr', 0)).toContain('Build Running')
+      expect(flowOf(sup, 'ibd', 0)).toContain('Build Done')
+      expect(flowOf(sup, 'irb', 0)).toContain('Build Blocked')
     })
   })
 

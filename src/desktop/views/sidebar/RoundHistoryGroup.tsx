@@ -3,6 +3,7 @@ import { CardDuration } from '../../components/CardTimer'
 import { Icon, SbIcon } from '../../components/Icons'
 import { barrierStr, domToken, stripTag } from '../../pure/barrier'
 import { HIST_KIND, HIST_NAME } from '../../pure/constants'
+import { newestFirst } from '../../pure/panels'
 import { isCardRunning, startedDurationSeconds } from '../../pure/cardTimers'
 import { normalizeWirePhase, plural, verdictTone } from '../../pure/formatters'
 import { verdictLabel } from '../../pure/sidebar'
@@ -53,7 +54,8 @@ export function RoundHistoryGroup({ wsKey, unit, cards, open, onToggle, renderCa
   const listId = `fc-sb-hist-${domToken(wsKey)}-${domToken(unit.key)}`
   const ids = new Set(cards.map((c) => c.id))
   const last = unit.rounds.length - 1
-  const groups = unit.rounds.map((r: HistoryRound) => ({ r, cs: r.cards.filter((c: Card) => ids.has(c.id)) })).filter((g: { r: HistoryRound; cs: Card[] }) => g.cs.length)
+  // Newest round first, newest card first inside each round; `r.index` / `r.label` keep the chronology.
+  const groups = [...unit.rounds].reverse().map((r: HistoryRound) => ({ r, cs: r.cards.filter((c: Card) => ids.has(c.id)).sort(newestFirst) })).filter((g: { r: HistoryRound; cs: Card[] }) => g.cs.length)
   const what = unit.fixRounds ? plural(unit.fixRounds, 'retry', 'retries') : 'first pass'
   return <div className="fc-sb-hist" data-open={String(open)}>
     <button key="t" type="button" className="fc-sb-hist-toggle" data-action="toggle-history" aria-expanded={open ? 'true' : 'false'} aria-controls={listId} onClick={(e: MouseEvent) => { e?.stopPropagation?.(); onToggle() }}>

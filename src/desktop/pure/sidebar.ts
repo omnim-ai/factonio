@@ -346,7 +346,10 @@ export function summaryCollapsedHeader(ws: WorkstreamSummary): SummaryHeaderView
   const metaOf = { [workstream]: ws }
   const mode = workstreamMode(workstream, metaOf, [], null)
   const framing = { define: strOrNull(fieldOf(ws.framing, 'define')), design: strOrNull(fieldOf(ws.framing, 'design')) }
-  const part = { units: plainRecords(ws.units).map(summaryUnit), sharedCards: [], framing }
+  const units = plainRecords(ws.units).map(summaryUnit)
+  // Gateways predating the additive `created_at` key still send `units` oldest first; canonicalise to newest first.
+  if (!Object.hasOwn(ws, 'created_at')) units.reverse()
+  const part = { units, sharedCards: [], framing }
   const view = collapsedWorkstreamHeader({ wsState: state, wsCards: [], part, mode, meta: ws, humanBadge: summaryHumanBadge(ws), sharedAttention: ws.shared_attention, strayRunning: ws.has_stray_running === true })
   return {
     workstream, view, mode,
@@ -602,8 +605,9 @@ const MAX_SEGMENTS = 6
 
 const barModeOf = (total: number): CollapsedBarMode => (total === 0 ? 'none' : total <= MAX_SEGMENTS ? 'segments' : 'continuous')
 
+// Units arrive newest first; the bar fills oldest → newest, then `Awaiting build` placeholders.
 function unitSegments(units: readonly CollapsedUnit[], unspawned: number): CollapsedSegment[] {
-  const spawned = units.map((u): CollapsedSegment => ({ tone: unitSegmentTone(u), label: u.title ? `${u.title}: ${u.badge}` : u.badge }))
+  const spawned = [...units].reverse().map((u): CollapsedSegment => ({ tone: unitSegmentTone(u), label: u.title ? `${u.title}: ${u.badge}` : u.badge }))
   return [...spawned, ...Array.from({ length: unspawned }, (): CollapsedSegment => ({ tone: 'unspawned', label: 'Awaiting build' }))]
 }
 

@@ -41,13 +41,15 @@ describe('buildFramingView: Non-Arena ledger rows', () => {
     expect(v.rows.every(r => r.card !== null && !r.sameVendor)).toBe(true)
   })
 
-  test('same-phase cards keep creation order; non-framing shared cards are never ledger rows', () => {
+  test('stage rows list the newest card first, whatever the phase; non-framing shared cards are never ledger rows', () => {
     const a = card({ id: 'a', phase: 'define', created_at: 9 })
     const b = card({ id: 'b', phase: 'define', created_at: 2, model: null })
     const o = card({ id: 'o', phase: 'triage', status: 'blocked', block_kind: 'needs_input', block_reason: 'Which repo?', created_at: 1 })
-    const v = buildFramingView(part([a, o, b]), MODE, null, [a, b, o], null)
-    expect(v.rows.map(r => [r.key, r.label, r.model])).toEqual([['b', 'Define', null], ['a', 'Define', 'claude-sonnet-4-6']])
-    expect(must(v.rows[0]).title).toBe('Define: done')
+    const v = buildFramingView(part([b, o, a]), MODE, null, [a, b, o], null)
+    expect(v.rows.map(r => [r.key, r.label, r.model])).toEqual([['a', 'Define', 'claude-sonnet-4-6'], ['b', 'Define', null]])
+    const des = card({ id: 'des', phase: 'design', created_at: 10 })
+    expect(buildFramingView(part([b, a, des]), MODE, null, [a, b, des], null).rows.map(r => r.key)).toEqual(['des', 'a', 'b'])
+    expect(must(v.rows[1]).title).toBe('Define: done')
     expect([v.callouts, v.tone]).toEqual([[], null])
   })
 
@@ -73,7 +75,7 @@ describe('buildFramingView: Non-Arena ledger rows', () => {
     const todo = card({ id: 'todo', phase: 'design', status: 'todo', elapsed_seconds: 43, created_at: 12 })
     const all = [ask, bad, des, todo]
     const v = buildFramingView(part(all), MODE, null, all, des)
-    expect(v.rows.map(r => [r.key, r.tone, r.note])).toEqual([['ask', 'warn', null], ['bad', 'bad', null], ['des', 'warn', null], ['todo', 'wait', 'waiting']])
+    expect(v.rows.map(r => [r.key, r.tone, r.note])).toEqual([['todo', 'wait', 'waiting'], ['bad', 'bad', null], ['des', 'warn', null], ['ask', 'warn', null]])
     expect(v.tone).toBe('bad')
     expect(buildFramingView(part([ask]), MODE, null, [ask], null).tone).toBe('warn')
     expect(buildFramingView(part([todo]), MODE, null, [todo], null).tone).toBeNull()
@@ -86,7 +88,7 @@ describe('buildFramingView: Non-Arena ledger rows', () => {
     const tri = card({ id: 'x', phase: 'define', status: 'triage', created_at: 11 })
     const q = card({ id: 'q', phase: 'define', status: null, created_at: 12, model: null })
     const v = buildFramingView(part([t, tri, q]), MODE, null, [t, tri, q], null)
-    expect(v.rows.map(r => [r.key, r.note, r.title])).toEqual([['t', null, 'Define · anthropic/claude-sonnet-4-6: todo'], ['x', null, 'Define · anthropic/claude-sonnet-4-6: triage'], ['q', null, 'Define: queued']])
+    expect(v.rows.map(r => [r.key, r.note, r.title])).toEqual([['q', null, 'Define: queued'], ['x', null, 'Define · anthropic/claude-sonnet-4-6: triage'], ['t', null, 'Define · anthropic/claude-sonnet-4-6: todo']])
   })
 
   test('investigations label Define "Investigate" and expose report readiness', () => {
@@ -139,7 +141,7 @@ describe('buildFramingView: one Arena ledger, zero double representation', () =>
     const other = card({ id: 't_x', phase: 'design', arena_id: 'ar_other', arena_role: 'candidate' })
     const cards = [...ARENA_CARDS, other]
     expect(buildFramingView(part(cards), MODE, arena(), cards, null).rows.map(r => r.key)).toEqual(['t_x'])
-    expect(buildFramingView(part(cards), MODE, arena({ judge: null }), cards, null).rows.map(r => r.key)).toEqual(['t_j', 't_x'])
+    expect(buildFramingView(part(cards), MODE, arena({ judge: null }), cards, null).rows.map(r => r.key)).toEqual(['t_x', 't_j'])
   })
 })
 

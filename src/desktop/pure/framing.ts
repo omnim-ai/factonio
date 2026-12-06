@@ -5,7 +5,7 @@ import { arrayOr, barrierStr, fieldOf, needsInput, stripTag } from './barrier'
 import { startedDurationSeconds } from './cardTimers'
 import { PHASE_RANK } from './constants'
 import { kebabSlug, normalizeWirePhase } from './formatters'
-import { arenaCallout, arenaCounts, arenaRunState, arenaStatusInfo } from './panels'
+import { arenaCallout, arenaCounts, arenaRunState, arenaStatusInfo, newestFirst } from './panels'
 import { framingStrip, reportItem } from './sidebar'
 import type { StageTone } from './sidebar'
 import { enhanceCardCallouts } from './summaries'
@@ -187,7 +187,7 @@ export function splitSharedCards(shared: readonly Card[], arena: WorkstreamArena
 export function buildFramingView(part: WorkstreamUnits, mode: WorkstreamMode, arena: WorkstreamArena | null, wsCards: Card[], designCard: Card | null): FramingViewModel {
   const ids = arenaIds(arena)
   const { framing } = splitSharedCards(part.sharedCards, arena)
-  const stage = framing.filter(c => !ids.includes(c.id)).sort((a, b) => phaseRank(a) - phaseRank(b) || (a.created_at || 0) - (b.created_at || 0))
+  const stage = framing.filter(c => !ids.includes(c.id)).sort(newestFirst)
   const rows = stage.map(c => stageRow(c, wsCards, mode, designCard))
   const ledger = arena ? arenaLedger(arena, wsCards) : null
   const { attn } = framingStrip(part.framing, mode)

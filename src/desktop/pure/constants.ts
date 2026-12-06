@@ -169,8 +169,6 @@ export const PHASE_LABEL: Readonly<Record<string, string>> = { define: 'define',
 
 export const PHASE_RANK: Readonly<Record<string, number>> = { define: 0, design: 1, build: 2, 'verify-code': 3, 'verify-behavior': 4, other: 5 }
 
-export const WS_RANK: Readonly<Record<string, number>> = { attention: 0, active: 1, completed: 2 }
-
 // Same reject vocabulary as metrics.py `_REJECT_VERDICTS` (counts.rejected).
 export const REJECT_VERDICTS = new Set(['reject', 'fail', 'block', 'changes_requested'])
 

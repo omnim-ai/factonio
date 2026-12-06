@@ -107,9 +107,34 @@ describe('stage detail strips', () => {
     tree = expandDisclosures(m, selectStage(m, tree, 0, 'history'))
     const unit = get(tree, byCls('fc-sb-unit'))
     const history = findAll(unit, byCls('fc-sb-rgroup')).map(g => [normText(get(g.node, n => n.type === 'h4')), findAll(g.node, isCardNode).map(r => String(r.node.props['data-id']))] as const)
-    expect(history).toEqual([['Round 1', ['i1', 'd1', 'b1']]])
+    expect(history).toEqual([['Round 1', ['b1', 'd1', 'i1']]])
     for (const [, ids] of history) for (const id of ids) seen.add(id)
     expect([...seen].sort()).toEqual(['b1', 'd1', 'i1', 'i2'])
+  })
+})
+
+describe('newest-first round history and stage cards', () => {
+  test('round history lists the newest round first and the newest card first; labels, current marker and pipeline ARIA keep the chronology', () => {
+    const T = 'acme-api-rounds'
+    const p = pr(7)
+    const m = mount([
+      c({ id: 'i1', workstream: T, phase: 'implement', status: 'done', title: '[implement] i1', pr: p, at: 1 }),
+      c({ id: 'd1', workstream: T, phase: 'verify-diff', status: 'done', verdict: 'reject', title: '[verify-diff] d1', pr: p, parents: ['i1'], at: 2 }),
+      c({ id: 'b1', workstream: T, phase: 'verify-blackbox', status: 'done', verdict: 'pass', title: '[verify-blackbox] b1', pr: p, parents: ['i1'], at: 3 }),
+      c({ id: 'i2', workstream: T, phase: 'implement', status: 'done', title: '[implement] i2', pr: p, at: 4 }),
+      c({ id: 'd2', workstream: T, phase: 'verify-diff', status: 'done', verdict: 'reject', title: '[verify-diff] d2', pr: p, parents: ['i2'], at: 5 }),
+      c({ id: 'i3', workstream: T, phase: 'implement', status: 'done', title: '[implement] i3', pr: p, at: 6 }),
+      c({ id: 'd3a', workstream: T, phase: 'verify-diff', status: 'running', title: '[verify-diff] d3a', pr: p, parents: ['i3'], at: 7 }),
+      c({ id: 'd3b', workstream: T, phase: 'verify-diff', status: 'running', title: '[verify-diff] d3b', pr: p, parents: ['i3'], at: 8 }),
+    ])
+    let tree = selectStage(m, m.render(), 0, 'code')
+    expect(must(unitsOf(tree)[0]).cards).toEqual(['d3b', 'd3a'])
+    expect(String(must(unitsOf(tree)[0]).flow)).toContain('Retry 2')
+    tree = expandDisclosures(m, selectStage(m, tree, 0, 'history'))
+    const unit = get(tree, byCls('fc-sb-unit'))
+    const history = findAll(unit, byCls('fc-sb-rgroup')).map(g => [prop(g.node, 'data-round'), normText(get(g.node, n => n.type === 'h4')), findAll(g.node, isCardNode).map(r => String(r.node.props['data-id']))])
+    expect(history).toEqual([['1', 'Retry 1', ['d2', 'i2']], ['0', 'Round 1', ['b1', 'd1', 'i1']]])
+    expect(normText(get(unit, byAttr('data-action', 'toggle-history')))).toBe('Round history · 2 retries')
   })
 })
 
@@ -570,9 +595,9 @@ describe('merged and passed units', () => {
       c({ id: 'u3', workstream: W, phase: 'implement', status: 'running', unit: 'unit-3', title: '[implement] Unit 3', parents: ['u2'], at: 4 }),
     ], [], { max_retries: 3, merged_prs: [{ repo: 'acme/api', number: 123 }] })
     const units = unitsOf(expandDisclosures(m, m.render()))
-    expect(units.map(u => [u.key, u.state])).toEqual([['pr:acme/api#123', 'merged'], ['card:u3', 'running']])
-    expect(String(units[0]?.flow)).toContain('Merged')
-    expect(String(units[1]?.flow)).toContain('Build Running')
+    expect(units.map(u => [u.key, u.state])).toEqual([['card:u3', 'running'], ['pr:acme/api#123', 'merged']])
+    expect(String(units[1]?.flow)).toContain('Merged')
+    expect(String(units[0]?.flow)).toContain('Build Running')
   })
 })
 

@@ -178,10 +178,10 @@ describe('deliveryUnitKey', () => {
     ]
     const meta = { max_retries: 5, merged_prs: [pr(121), pr(123)] }
     const part = partitionWorkstreamUnits(cards, cards, meta, [], [])
-    expect(part.units.map(u => u.key)).toEqual(['pr:o/f#121', 'pr:o/f#123', 'card:c0'])
+    expect(part.units.map(u => u.key)).toEqual(['card:c0', 'pr:o/f#123', 'pr:o/f#121'])
     const u2 = part.units[1]
     expect([u2?.fixRounds, u2?.state, u2?.isComplete, flowHasRunningNode(u2?.flow)]).toEqual([2, 'merged', true, false])
-    const u3 = part.units[2]
+    const u3 = part.units[0]
     expect([u3?.fixRounds, u3?.state, u3?.flow.impl]).toEqual([0, 'running', 'running'])
   })
   test('property: the key is stable under card order and only reads structure', () => {
@@ -692,13 +692,13 @@ describe('partitionWorkstreamUnits', () => {
     const b = C({ id: 'b', phase: 'implement', status: 'done', created_at: 10, pr: { repo: 'b/b', number: 1 } })
     const p = partitionWorkstreamUnits([b, a, z, l2, un, pre, il, lv('ld', 'verify-diff'), lv('lb', 'verify-blackbox')], null, {}, [], null)
     expect(p.units.map(u => [u.key, u.kind, u.state])).toEqual([
-      ['local:feat/x', 'local', 'human'], ['card:pre', 'card', 'running'], ['unlinked', 'unlinked', 'queued'], ['local:b2', 'local', 'attention'],
-      ['pr:z/z#3', 'pr', 'queued'], ['pr:a/a#3', 'pr', 'queued'], ['pr:b/b#1', 'pr', 'queued']
+      ['pr:b/b#1', 'pr', 'queued'], ['pr:a/a#3', 'pr', 'queued'], ['pr:z/z#3', 'pr', 'queued'], ['local:b2', 'local', 'attention'],
+      ['unlinked', 'unlinked', 'queued'], ['card:pre', 'card', 'running'], ['local:feat/x', 'local', 'human']
     ])
     expect(p.prs.map(c => c.key)).toEqual(['pr:b/b#1', 'pr:a/a#3', 'pr:z/z#3'])
     expect(p.summaryText).toBe('3 PRs · 2 local · 2 pre-PR · 5 active · 1 need action · 1 ready')
     expect(p.framing).toEqual({ define: null, design: null })
-    expect(unitAria(p.units[1] as Unit)).toBe('Pre-PR unit, untitled, building')
+    expect(unitAria(p.units[5] as Unit)).toBe('Pre-PR unit, untitled, building')
   })
   test('framing steps of a workstream without units', () => {
     const framing = (cards: Card[], trail: TrailDecision[] | null = []) => {
@@ -772,7 +772,7 @@ describe('status buckets', () => {
 })
 
 describe('groupWorkstreams / sortCards / cardTitle', () => {
-  test('attention, then active, then completed; ties by most recent activity', () => {
+  test('newest first by earliest card created_at; ties by workstream code point; none last; status never ranks', () => {
     const t = (workstream: string, status: string, at: number, started?: number) => C({ id: `${workstream}${at}`, workstream, status, verdict: 'pass', created_at: at, ...(started ? { started_at: started } : {}) })
     const a = [t('acme-api-a', 'done', 1)]
     const b = [t('b', 'done', 5)]
@@ -783,21 +783,21 @@ describe('groupWorkstreams / sortCards / cardTitle', () => {
     const byWorkstream = new Map<string, Card[]>([['acme-api-a', a], ['b', b], ['c', c], ['d', d], ['e', e]])
     const groups = groupWorkstreams(byWorkstream, all, ['acme/api'])
     expect(groups.map(g => [g.workstream, g.state, g.name])).toEqual([
-      ['d', 'attention', { repo: null, slug: 'd' }],
-      ['e', 'active', { repo: null, slug: 'e' }],
-      ['c', 'active', { repo: null, slug: 'c' }],
+      ['', 'completed', { repo: null, slug: 'Ungrouped' }],
       ['b', 'completed', { repo: null, slug: 'b' }],
+      ['e', 'active', { repo: null, slug: 'e' }],
       ['acme-api-a', 'completed', { repo: 'api', slug: 'a' }],
-      ['', 'completed', { repo: null, slug: 'Ungrouped' }]
+      ['c', 'active', { repo: null, slug: 'c' }],
+      ['d', 'attention', { repo: null, slug: 'd' }]
     ])
-    expect(groups[2]?.visible).toEqual(c)
-    expect(groups[5]?.wsCards).toEqual([])
+    expect(groups[4]?.visible).toEqual(c)
+    expect(groups[0]?.wsCards).toEqual([])
     expect(groupWorkstreams(new Map(), [], [])).toEqual([])
-    // Effective (unit-aware) states override the card-level state and re-sort.
+    // Effective (unit-aware) states override the badge state only, never the order.
     const eff = groupWorkstreams(byWorkstream, all, ['acme/api'], new Map([['b', 'attention'], ['acme-api-a', 'active']]))
-    expect(eff.map(g => [g.workstream, g.state])).toEqual([['b', 'attention'], ['d', 'attention'], ['e', 'active'], ['c', 'active'], ['acme-api-a', 'active'], ['', 'completed']])
+    expect(eff.map(g => [g.workstream, g.state])).toEqual([['', 'completed'], ['b', 'attention'], ['e', 'active'], ['acme-api-a', 'active'], ['c', 'active'], ['d', 'attention']])
   })
-  test('sortCards: attention, running, queued, rest; then phase, then age', () => {
+  test('sortCards: newest created_at first, ties by id descending, whatever the status or phase', () => {
     const cs = [
       C({ id: 'done-impl', status: 'done', phase: 'implement', created_at: 1 }),
       C({ id: 'ready', status: 'ready', phase: 'other', created_at: 1 }),
@@ -810,7 +810,7 @@ describe('groupWorkstreams / sortCards / cardTitle', () => {
       C({ id: 'done-def', status: 'done', phase: 'define', created_at: 3 }),
       C({ id: 'todo', status: 'todo', phase: 'define', created_at: 0 })
     ]
-    expect(ids(sortCards(cs, cs))).toEqual(['blk', 'run', 'run-late', 'run-bb', 'run-nophase', 'todo', 'review', 'ready', 'done-def', 'done-impl'])
+    expect(ids(sortCards(cs))).toEqual(['run-late', 'done-def', 'run', 'review', 'ready', 'done-impl', 'todo', 'run-nophase', 'run-bb', 'blk'])
     expect(ids(cs)[0]).toBe('done-impl')
   })
   test('cardTitle', () => {
@@ -1084,11 +1084,11 @@ describe('edge cases pinned against mutation', () => {
   test('sortCards treats a missing created_at as 0', () => {
     const a = C({ id: 'a', status: 'done', phase: 'define' })
     const b = C({ id: 'b', status: 'done', phase: 'define', created_at: 2 })
-    expect(ids(sortCards([b, a], []))).toEqual(['a', 'b'])
+    expect(ids(sortCards([a, b]))).toEqual(['b', 'a'])
     const c = C({ id: 'c', status: 'done', phase: 'define', created_at: 9 })
     const d = C({ id: 'd', status: 'done', phase: 'define', created_at: 5 })
-    expect(ids(sortCards([c, b, d], []))).toEqual(['b', 'd', 'c'])
-    expect(ids(sortCards([d, c, b], []))).toEqual(['b', 'd', 'c'])
+    expect(ids(sortCards([c, b, d]))).toEqual(['c', 'd', 'b'])
+    expect(ids(sortCards([d, b, c]))).toEqual(['c', 'd', 'b'])
   })
   test('spotlight refs: panel suffix shape, PR 0, withheld repo / branch, null targets', () => {
     const prUnit = { kind: 'pr', repo: 'a/b', number: 76 }

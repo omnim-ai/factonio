@@ -15,6 +15,7 @@ import { BUILD_WORD, CK_ICON, CK_SR, VF_WORD, checksWord, gateNodeView, retryTit
 import { calloutKindLabel, cardsOfStage, checksTone, gateTone, shouldHideCardPrLink, shouldInlinePanelFooter, shouldShowPanelQuote, stageOfPhase, stageTone } from '../../pure/sidebar'
 import type { StageTone, UnitStage } from '../../pure/sidebar'
 import type { computeWorkstreamArenas, computeWorkstreamPanels } from '../../pure/panels'
+import { newestFirst } from '../../pure/panels'
 import { panelAttentionSummary, unitGateSummary } from '../../pure/summaries'
 import { spotlightCardTitle } from '../../pure/workstreams'
 import type { partitionWorkstreamUnits } from '../../pure/workstreams'
@@ -91,7 +92,7 @@ function unitPrLink(a: DetailArgs) {
 }
 
 function spotCards(a: DetailArgs, cards: readonly Card[]) {
-  return cards.map((c: Card) => a.renderCard(c, a.roundOf.get(c.id) ?? 0, { calmRunning: true, hidePhaseTag: true, hidePrLink: shouldHideCardPrLink(c.pr, a.unit), titleOverride: spotlightCardTitle(c, a.unit, cards) }))
+  return [...cards].sort(newestFirst).map((c: Card) => a.renderCard(c, a.roundOf.get(c.id) ?? 0, { calmRunning: true, hidePhaseTag: true, hidePrLink: shouldHideCardPrLink(c.pr, a.unit), titleOverride: spotlightCardTitle(c, a.unit, cards) }))
 }
 
 const phaseCards = (a: DetailArgs, stage: 'build' | 'code' | 'behavior') => cardsOfStage(a.current, stage)
