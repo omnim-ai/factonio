@@ -842,6 +842,7 @@ class TestV3FieldValidation(unittest.TestCase):
         self.assertEqual(hs.validate_setup_steps(steps), steps)
         self.assertIsNot(hs.validate_setup_steps(steps)[0], steps[0])
         self.assertEqual(hs.validate_setup_steps([]), [])
+        self.assertEqual(len(hs.validate_setup_steps([{"cwd": ".", "argv": ["x"]}] * 32)), 32)
         for bad in (None, {}, "make deps", [["make"]], [{"argv": ["x"]}], [{"cwd": ".", "argv": "make deps"}],
                     [{"cwd": ".", "argv": ["x"], "shell": True}], [{"cwd": ".", "argv": ["x"]}] * 33):
             self.assertRaises(ValueError, hs.validate_setup_steps, bad)
