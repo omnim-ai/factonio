@@ -106,19 +106,25 @@ _is_superseded_verdict = is_superseded_verdict
 
 
 def _unresolved_attention_count(
-    cards: Iterable[Mapping[str, Any]], *, merged_prs_by_workstream: Optional[Mapping[str, Sequence[Any]]] = None
+    cards: Iterable[Mapping[str, Any]], *, merged_prs_by_workstream: Optional[Mapping[str, Sequence[Any]]] = None,
+    governing_by_workstream: Optional[Mapping[str, Optional[Sequence[Mapping[str, Any]]]]] = None,
+    coverage_by_workstream: Optional[Mapping[str, Sequence[Mapping[str, Any]]]] = None,
 ) -> int:
     """Cards that are blocked, in triage, or carry an unresolved reject / inconclusive (each counted once).
 
     Cards are grouped by ``workstream or ""``; ``cards`` are already non-archived (filtered in SQL). A
-    non-``needs_input`` block or triage card superseded inside its unit is resolved, and every card of a
-    PR unit confirmed merged in ``merged_prs_by_workstream`` (`GET /cards` ``merged_prs``) is settled.
+    non-``needs_input`` block or triage card superseded inside its unit is resolved, every card of a
+    PR unit confirmed merged in ``merged_prs_by_workstream`` (`GET /cards` ``merged_prs``) is settled, and a verdict
+    an owner countersign in ``governing_by_workstream`` (`GET /cards` ``governing_trail``) covers is resolved; that
+    coverage is decided over ``coverage_by_workstream`` (the complete live workstream) when given, never a page.
     """
     by_workstream: dict[str, list[Mapping[str, Any]]] = {}
     for card in cards:
         by_workstream.setdefault(str(card.get("workstream") or ""), []).append(card)
     merged = merged_prs_by_workstream or {}
-    return sum(workstream_unresolved_attention(group, merged.get(t) or ()) for t, group in by_workstream.items())
+    governing, coverage = governing_by_workstream or {}, coverage_by_workstream or {}
+    return sum(workstream_unresolved_attention(group, merged.get(t) or (), governing.get(t), coverage.get(t))
+               for t, group in by_workstream.items())
 
 
 def _active_duration_seconds(runs: list[dict[str, Any]], now_ts: float) -> Optional[int]:
@@ -615,7 +621,38 @@ def _resolve_workstreams(
     return out
 
 
-Loaded = tuple[dict[str, Any], dict[str, dict[str, Any]], list[str], dict[str, Optional[float]]]
+Loaded = tuple[dict[str, Any], dict[str, dict[str, Any]], list[str], dict[str, Optional[float]],
+               dict[str, list[dict[str, Any]]]]
+
+
+def _complete_live_cards(
+    conn: Optional[sqlite3.Connection], page: Sequence[dict[str, Any]], snapshots: Mapping[str, WorkstreamSnapshot],
+    assignee: str,
+) -> dict[str, list[dict[str, Any]]]:
+    """Every in-scope workstream's complete live Thread Cards: the page's own when it already holds every live card
+    of the workstream snapshot, else one batched `_workstream_key_cards` read over the same connection (only for the
+    clipped workstreams). An unreadable snapshot or read yields ``[]`` (fail closed: no countersign coverage)."""
+    on_page: dict[str, list[dict[str, Any]]] = {}
+    for card in page:
+        on_page.setdefault(str(card.get("workstream") or ""), []).append(card)
+    out: dict[str, list[dict[str, Any]]] = {}
+    clipped: list[str] = []
+    for workstream, snapshot in snapshots.items():
+        mine = on_page.get(workstream, [])
+        if snapshot is None or conn is None:
+            out[workstream] = []
+        elif {str(r["id"]) for r in snapshot[0] if r.get("status") != "archived"} == {str(c["id"]) for c in mine}:
+            out[workstream] = mine
+        else:
+            clipped.append(workstream)
+    if clipped and conn is not None:
+        try:
+            loaded: list[dict[str, Any]] = _workstream_key_cards(conn, clipped, assignee)
+        except sqlite3.Error:
+            loaded = []
+        for workstream in clipped:
+            out[workstream] = [c for c in loaded if c.get("workstream") == workstream]
+    return out
 
 
 def _load_thread_cards(
@@ -629,7 +666,8 @@ def _load_thread_cards(
     trail_db: Optional[Path],
     gate_targets: Optional[GateTargets] = None,
 ) -> Loaded:
-    """``({cards, counts}, workstreams, workstream ids, run starts)`` read over ONE `kanban.db` connection.
+    """``({cards, counts}, workstreams, workstream ids, run starts, complete live cards per workstream)`` read over
+    ONE `kanban.db` connection and read transaction.
 
     A session scope resolves ``workstreams`` for every workstream of the session, never just the displayed page.
     """
@@ -643,13 +681,16 @@ def _load_thread_cards(
         queried = {workstream} if workstream and session_id is None else set()
         workstream_ids = sorted({str(c["workstream"]) for c in result["cards"] if c.get("workstream")} | queried | scope_workstreams)
         snapshots = _load_snapshots(conn, db_path, workstream_ids, assignee)
+        complete = _complete_live_cards(conn, result["cards"], snapshots, assignee)
+    page_ids = {id(c) for c in result["cards"]}
     _promote_published(workstream_ids, trail_db, result["cards"],
+                       [c for cards in complete.values() for c in cards if id(c) not in page_ids],
                        *(snap[0] for snap in snapshots.values() if snap is not None))
     workstreams = _resolve_workstreams(
         workstream_ids, card_modes, trail_db=trail_db, cards=result["cards"], db_path=db_path, assignee=assignee,
         snapshots=snapshots, gate_targets=gate_targets,
     )
-    return result, workstreams, workstream_ids, run_starts
+    return result, workstreams, workstream_ids, run_starts, complete
 
 
 def thread_cards(
@@ -673,7 +714,7 @@ def thread_cards(
     opt-in `summaries.db` names / attention summaries (`card_summaries`; never created or enqueued here). An optional
     ``gate_targets`` dict receives each in-scope workstream's complete `change_gate_targets` (every card, not the page).
     """
-    result, workstreams, workstream_ids, run_starts = _load_thread_cards(
+    result, workstreams, workstream_ids, run_starts, complete = _load_thread_cards(
         db_path, session_id=session_id, workstream=workstream, assignee=assignee, limit=limit, ungrouped=ungrouped,
         trail_db=trail_db, gate_targets=gate_targets,
     )
@@ -681,7 +722,9 @@ def thread_cards(
         card["workstream_mode"] = (workstreams.get(str(card.get("workstream") or "")) or {}).get("mode")
     result["workstreams"] = workstreams
     result["counts"]["unresolved_attention"] = _unresolved_attention_count(
-        result["cards"], merged_prs_by_workstream={t: entry.get("merged_prs") or () for t, entry in workstreams.items()}
+        result["cards"], merged_prs_by_workstream={t: entry.get("merged_prs") or () for t, entry in workstreams.items()},
+        governing_by_workstream={t: entry.get("governing_trail") for t, entry in workstreams.items()},
+        coverage_by_workstream=complete,
     )
     result["arenas"] = _arena_summaries(workstream_ids, db_path)
     enrich_with_summaries(result["cards"], workstreams, run_starts)
@@ -705,7 +748,7 @@ def session_workstreams(
     sid = session_id.strip() if isinstance(session_id, str) else ""
     if not sid:
         return empty_session()
-    result, workstreams, _workstream_ids, run_starts = _load_thread_cards(
+    result, workstreams, _workstream_ids, run_starts, _complete = _load_thread_cards(
         db_path, session_id=sid, workstream=None, assignee=assignee, limit=None, ungrouped=False, trail_db=trail_db
     )
     cards = result["cards"]

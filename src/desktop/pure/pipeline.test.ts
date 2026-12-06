@@ -22,10 +22,10 @@ const retry = (n: number, max: number | null, from: UnitRetry['from'] = 'verify'
 
 describe('word tables', () => {
   test('are pinned exactly', () => {
-    expect(VF_WORD).toEqual({ done: 'Passed', running: 'Running', queued: 'Queued', pending: 'Queued', held: 'Held', fast: 'Covered by Harness', attention: 'Rejected', needs_input: 'Inconclusive' })
+    expect(VF_WORD).toEqual({ done: 'Passed', running: 'Running', queued: 'Queued', pending: 'Queued', held: 'Held', fast: 'Covered by Harness', attention: 'Rejected', needs_input: 'Inconclusive', countersigned: 'Countersigned' })
     expect(BUILD_WORD).toEqual({ done: 'Done', running: 'Running', attention: 'Blocked', needs_input: 'Needs reply', queued: 'Queued', pending: 'Queued' })
     expect(CHECK_GROUP_WORD).toEqual({ pass: 'Passed', fast: 'Fast-path', fail: 'Failed', pending: 'Waiting', skipped: 'Skipped', queued: 'Queued', running: 'Running' })
-    expect(VF_ICON).toEqual({ done: 'check', queued: 'ring', pending: 'ring', held: 'dash', fast: 'bolt', attention: 'x', needs_input: 'ring', running: 'ring' })
+    expect(VF_ICON).toEqual({ done: 'check', queued: 'ring', pending: 'ring', held: 'dash', fast: 'bolt', attention: 'x', needs_input: 'ring', running: 'ring', countersigned: 'shield' })
     expect(CK_WORD).toEqual({ pass: 'Passed', fail: 'Blocked', pending: 'Running', skipped: 'Skipped', queued: 'Queued', running: 'Running' })
     expect(CK_ICON).toEqual({ pass: 'check', fast: 'bolt', fail: 'x', pending: 'ring', skipped: 'dash', queued: 'ring', running: 'ring', none: 'dash', unchecked: 'dash', outdated: 'ring', unknown: 'ring', warn: 'ring' })
     expect(CK_SR).toEqual({ pass: 'passed', fast: 'passed, fast-path', fail: 'failed', pending: 'waiting', skipped: 'skipped', queued: 'queued', running: 'running', none: 'no checks', unchecked: 'not checked', outdated: 'outdated', unknown: 'unknown', warn: 'needs a human' })
@@ -176,9 +176,9 @@ describe('checksWord', () => {
 })
 
 describe('verifyWord', () => {
-  const LANES = ['done', 'fast', 'running', 'queued', 'pending', 'held', 'attention', 'needs_input']
+  const LANES = ['done', 'fast', 'running', 'queued', 'pending', 'held', 'attention', 'needs_input', 'countersigned']
   const lane = fc.oneof(fc.constantFrom(...LANES), fc.string(), fc.constant(null), fc.constant(undefined), fc.integer(), fc.constantFrom('toString', '__proto__', 'Done', ' done'))
-  const VOCAB = ['Queued', 'Running', 'Passed', 'Rejected', 'Inconclusive', 'Held']
+  const VOCAB = ['Queued', 'Running', 'Passed', 'Rejected', 'Inconclusive', 'Held', 'Countersigned']
 
   test('the more urgent lane wins in a fixed priority', () => {
     expect(verifyWord('attention', 'needs_input')).toBe('Rejected')
@@ -189,6 +189,10 @@ describe('verifyWord', () => {
     expect(verifyWord('done', 'running')).toBe('Running')
     expect(verifyWord('held', 'done')).toBe('Held')
     expect(verifyWord('pending', 'held')).toBe('Held')
+    expect(verifyWord('held', 'countersigned')).toBe('Held')
+    expect(verifyWord('countersigned', 'running')).toBe('Running')
+    expect(verifyWord('countersigned', 'done')).toBe('Countersigned')
+    expect(verifyWord('done', 'countersigned')).toBe('Countersigned')
   })
 
   test('Passed only when both lanes passed or were covered by Harness', () => {

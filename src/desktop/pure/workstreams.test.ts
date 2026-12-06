@@ -526,7 +526,7 @@ describe('partitionWorkstreamUnits', () => {
     expect(p.framing).toEqual({ define: 'done', design: 'skipped' })
     expect(p.units.length).toBe(1)
     const { flow, rounds, cards: uc, visible, firstAt, checks, mergeGate: _gate, ...rest } = u
-    expect(rest).toEqual({ key: 'pr:acme/api#7', kind: 'pr', number: 7, repo: 'Acme/API', url: PR.url, branch: null, title: 'Add thing', fixRounds: 0, maxFixRounds: null, merged: false, publishReady: false, publishIds: [], panelHold: null, activePanelIds: [], state: 'done', tone: 'ok', badge: 'Passed', word: 'passed', isComplete: true, preGate: { state: 'done', tone: 'ok', badge: 'Passed', word: 'passed', isComplete: true } })
+    expect(rest).toEqual({ key: 'pr:acme/api#7', kind: 'pr', number: 7, repo: 'Acme/API', url: PR.url, branch: null, title: 'Add thing', fixRounds: 0, maxFixRounds: null, merged: false, countersigned: false, countersign: null, publishReady: false, publishIds: [], panelHold: null, activePanelIds: [], state: 'done', tone: 'ok', badge: 'Passed', word: 'passed', isComplete: true, preGate: { state: 'done', tone: 'ok', badge: 'Passed', word: 'passed', isComplete: true } })
     expect(ids(uc)).toEqual(['i1', 'vd', 'vb'])
     expect(visible).toEqual([])
     expect(firstAt).toBe(i1)

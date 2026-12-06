@@ -18,7 +18,7 @@ describe('stageTone', () => {
   test('maps every known node state and waits otherwise', () => {
     const cases: [unknown, ReturnType<typeof stageTone>][] = [
       ['done', 'ok'], ['merged', 'ok'], ['fast', 'ok'], ['attention', 'bad'], ['needs_input', 'warn'], ['ready', 'warn'], ['running', 'run'],
-      ['pending', 'wait'], ['queued', 'wait'], ['held', 'wait'], ['', 'wait'], [null, 'wait'], [undefined, 'wait'], [3, 'wait'], ['toString', 'wait'], ['__proto__', 'wait'],
+      ['countersigned', 'muted'], ['pending', 'wait'], ['queued', 'wait'], ['held', 'wait'], ['', 'wait'], [null, 'wait'], [undefined, 'wait'], [3, 'wait'], ['toString', 'wait'], ['__proto__', 'wait'],
     ]
     for (const [state, tone] of cases) expect(stageTone(state)).toBe(tone)
   })
@@ -41,8 +41,16 @@ describe('splitTone', () => {
     expect(splitTone('needs_input', 'attention')).toBe('bad')
     expect(splitTone('pending', 'attention')).toBe('bad')
   })
+  test('a Countersigned tile reads settled over pass / wait, never over run / warn / bad', () => {
+    for (const other of ['done', 'fast', 'pending', 'held']) {
+      expect(splitTone('countersigned', other)).toBe('muted')
+      expect(splitTone(other, 'countersigned')).toBe('muted')
+    }
+    expect(splitTone('countersigned', 'countersigned')).toBe('muted')
+    expect([splitTone('countersigned', 'running'), splitTone('countersigned', 'needs_input'), splitTone('attention', 'countersigned')]).toEqual(['run', 'warn', 'bad'])
+  })
   test('is symmetric', () => {
-    const st = fc.constantFrom('done', 'fast', 'attention', 'needs_input', 'running', 'pending', 'held', 'x')
+    const st = fc.constantFrom('done', 'fast', 'attention', 'needs_input', 'running', 'pending', 'held', 'countersigned', 'x')
     fc.assert(fc.property(st, st, (a, b) => splitTone(a, b) === splitTone(b, a)), FC)
   })
 })
@@ -245,6 +253,15 @@ describe('standardVerifyMark / verifyCellMarks', () => {
     expect(verifyCellMarks(lanes, [vc()], 'behavior', 'verify-behavior', 'running')).toEqual([])
     expect(verifyCellMarks([], [vc({ phase: 'verify-diff' })], 'code', 'verify-code', 'running')).toEqual(verifyCellMarks(null, [vc()], 'code', 'verify-code', 'running'))
     expect(verifyCellMarks(undefined, [vc()], 'code', 'verify-code', 'running')).toHaveLength(1)
+  })
+  test('a countersigned cell keeps its original ✕ / ? marks in the settled tone; passing and running lanes keep theirs', () => {
+    const done = { status: 'done', verdict: 'reject' }
+    expect(standardVerifyMark([vc(done)], 'code', 'countersigned').map(m => [m.mark, m.tone])).toEqual([['✕', 'muted']])
+    expect(standardVerifyMark([vc({ ...done, verdict: 'inconclusive' })], 'code', 'countersigned').map(m => [m.mark, m.tone])).toEqual([['?', 'muted']])
+    expect(verifyCellMarks(null, [vc(done)], 'code', 'verify-code', 'countersigned')).toEqual(standardVerifyMark([vc(done)], 'code', 'countersigned'))
+    const lanes = ['reject', 'inconclusive', 'pass'].map(bucket => ({ phase: 'verify-code', vendor: 'openai', status: 'done', bucket })).concat([{ phase: 'verify-code', vendor: 'openai', status: 'running', bucket: 'reject' }])
+    expect(verifyCellMarks(lanes, [], 'code', 'verify-code', 'countersigned').map(m => [m.mark, m.tone])).toEqual([['✕', 'muted'], ['?', 'muted'], ['✓', 'ok'], ['…', 'run']])
+    expect(verifyCellMarks(lanes, [], 'code', 'verify-code', 'attention').map(m => m.tone)).toEqual(['bad', 'warn', 'ok', 'run'])
   })
 })
 
@@ -552,7 +569,7 @@ describe('validPlannedUnits', () => {
 
 describe('unitSegmentTone', () => {
   test('maps badge tones to segment tones; info runs blue; anything else waits', () => {
-    const cases: [unknown, ReturnType<typeof unitSegmentTone>][] = [['ok', 'ok'], ['bad', 'bad'], ['warn', 'warn'], ['info', 'run'], ['run', 'wait'], [undefined, 'wait'], ['', 'wait'], ['toString', 'wait']]
+    const cases: [unknown, ReturnType<typeof unitSegmentTone>][] = [['ok', 'ok'], ['bad', 'bad'], ['warn', 'warn'], ['info', 'run'], ['muted', 'muted'], ['Muted', 'wait'], ['run', 'wait'], [undefined, 'wait'], ['', 'wait'], ['toString', 'wait']]
     for (const [tone, want] of cases) expect(unitSegmentTone({ tone } as Pick<Unit, 'tone'>)).toBe(want)
   })
 })
@@ -685,6 +702,16 @@ describe('collapsedWorkstreamProgress', () => {
     expect(prog(all.slice(0, 3)).breakdown).toBe('1 verifying · 1 waiting on CI · 1 queued')
     expect(prog(all.slice(0, 6), 8).breakdown).toBe('1 merged · 1 passed · 2 awaiting build')
     expect(prog([BLOCKED_U, INCONCLUSIVE_U, cu(), cu()]).breakdown).toBe('1 blocked · 1 inconclusive · 2 queued')
+  })
+  test('a Countersigned unit counts after merged, reads a settled muted segment and never reads Attention', () => {
+    const pre = cu({ state: 'countersigned', badge: 'Countersigned', tone: 'muted' })
+    const landed = cu({ state: 'merged', badge: 'Countersigned', tone: 'muted', merged: true, isComplete: true })
+    expect(prog([BUILDING_U, PASSED_U, pre, MERGED_U]).breakdown).toBe('1 merged · 1 countersigned · 1 passed')
+    expect(prog([pre, landed])).toMatchObject({ breakdown: '2 countersigned', doneUnits: 1, segments: [{ tone: 'muted', label: 'Countersigned' }, { tone: 'muted', label: 'Countersigned' }] })
+    expect(prog([cu(), pre], 3)).toMatchObject({ breakdown: '1 countersigned · 1 queued · 1 awaiting build', segments: [{ tone: 'muted' }, { tone: 'wait' }, { tone: 'unspawned' }] })
+    expect(st({ wsState: 'active', units: [pre, landed] })).toEqual(['Waiting', 'wait', false])
+    expect(st({ units: [landed, MERGED_U] })).toEqual(['Done', 'ok', false])
+    expect(unitGitTone(pre.tone)).toBe('muted')
   })
 })
 
