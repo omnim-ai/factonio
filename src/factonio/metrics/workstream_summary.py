@@ -12,7 +12,8 @@ from __future__ import annotations
 import math
 import re
 import unicodedata
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
+from fractions import Fraction
 from typing import Any, Container, Iterable, Mapping, Optional, Sequence
 
 from ..foundation.validators import FULL_SHA_RE, WORKSTREAM_RE, validate_change_id, validate_default_branch, validate_repo_path
@@ -1280,6 +1281,71 @@ def _created_at(cards: Sequence[Card]) -> Optional[float]:
     return min((t for c in cards if 0 < (t := _num(c.get("created_at"))) < math.inf), default=None)
 
 
+# --- Completion duration (desktop `workstreamCompletion`) ---------------------------------------------------
+
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+_LANDING_DECISIONS = ("land_change", "merge_pr")
+# Extended ISO-8601 date-time with an explicit ``Z`` / ``±HH:MM`` offset (offset-less local times never count).
+# Offsets are range-checked (00-23 : 00-59) because `fromisoformat` normalizes ``+00:60`` where `Date.parse` rejects it.
+_OFFSET_TS_RE = re.compile(
+    r"\A\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)\Z", re.ASCII
+)
+
+
+def _finite(value: Any) -> Optional[Fraction]:
+    """A non-bool finite JSON number as an exact rational (no float overflow on scaling or summing), else ``None``.
+
+    Floats go through ``str`` (the shortest round-trip decimal, as serialized in JSON) so decimal sums such as
+    0.3 + 0.7 are exactly 1 rather than the binary 0.99999...; ints stay exact."""
+    if type(value) is int:
+        return Fraction(value)
+    return Fraction(str(value)) if type(value) is float and math.isfinite(value) else None
+
+
+def _positive_seconds(value: Any) -> Optional[Fraction]:
+    t = _finite(value)
+    return t if t is not None and t > 0 else None
+
+
+def _offset_ts_ms(value: Any) -> Optional[int]:
+    """Epoch milliseconds (sub-millisecond digits truncated, as JS `Date.parse`) of an offset-explicit ISO string."""
+    if not isinstance(value, str) or not _OFFSET_TS_RE.match(value):
+        return None
+    try:
+        dt = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+    except ValueError:
+        return None
+    return (dt - _EPOCH) // timedelta(milliseconds=1)
+
+
+def _landing_ms(row: Any) -> Optional[int]:
+    """The ``ts`` of an unsuperseded merged ``land_change`` / ``merge_pr`` row, else ``None``."""
+    if not isinstance(row, Mapping) or row.get("is_superseded") is True or row.get("result") != "merged":
+        return None
+    return _offset_ts_ms(row.get("ts")) if _is_str_in(row.get("decision"), _LANDING_DECISIONS) else None
+
+
+def _wall_seconds(cards: Sequence[Card], trail_rows: Sequence[Any]) -> Optional[int]:
+    # Exact start (not `_created_at`, whose float projection rounds integers above 2**53 and overflows on 10**400).
+    start = min((t for c in cards if (t := _positive_seconds(c.get("created_at"))) is not None), default=None)
+    ends = [t * 1000 for c in cards if (t := _positive_seconds(c.get("completed_at"))) is not None]
+    ends += [Fraction(ms) for row in trail_rows if (ms := _landing_ms(row)) is not None]
+    if start is None or not ends:
+        return None
+    return math.floor(max(Fraction(0), max(ends) - start * 1000) / 1000)
+
+
+def completion_durations(cards: Sequence[Card], trail_rows: Optional[Sequence[Any]]
+                         ) -> tuple[Optional[int], Optional[int]]:
+    """``(wall_seconds, active_seconds)`` of a workstream: wall runs from the smallest card ``created_at`` to the
+    latest card ``completed_at`` or merged landing ``ts`` (``None`` when either end is missing or the trail is
+    unknown, ``trail_rows is None``); active is the floored sum of valid ``active_duration_seconds`` (``None`` when
+    no card has one)."""
+    wall = None if trail_rows is None else _wall_seconds(cards, trail_rows)
+    active = [a for c in cards if (a := _finite(c.get("active_duration_seconds"))) is not None and a >= 0]
+    return wall, (math.floor(sum(active)) if active else None)
+
+
 def _repo_kebab(repo: str) -> str:
     """`make_workstream`'s lowercase kebab base of a repo path (``Acme/My.API`` -> ``acme-my-api``)."""
     return re.sub(r"[^a-z0-9-]+", "-", repo.lower()).strip("-")
@@ -1334,6 +1400,7 @@ def summarize_workstream(workstream: str, cards: Sequence[Card], meta: Optional[
     running = sum(1 for c in scope.cards if c.get("status") == "running")
     settled = {id(c) for u in units if u["merged"] for c in u["cards"]}
     held_attention = int(state != raw_state and state == "attention")
+    wall, active = completion_durations(scope.cards, trail_rows) if state == "completed" else (None, None)
     return {
         "workstream": workstream,
         "display_name": served_line(meta.get("display_name"), MAX_NAME_CHARS),
@@ -1358,6 +1425,8 @@ def summarize_workstream(workstream: str, cards: Sequence[Card], meta: Optional[
         "framing": _framing(scope, shared, bool(units), trail_rows),
         "shared_attention": _shared_attention(scope, shared),
         "has_stray_running": any(c.get("status") == "running" and id(c) not in settled for c in scope.cards),
+        "completion_wall_seconds": wall,
+        "completion_active_seconds": active,
         "units": [{k: u[k] for k in ("key", "kind", "title", "state", "badge", "tone", "merged", "is_complete",
                                      "countersigned")}
                   for u in units],
@@ -1534,7 +1603,7 @@ def empty_session() -> dict[str, Any]:
 
 __all__ = [
     "EMPTY_COUNTS", "UNIT_PHASES", "barrier_str", "build_unit", "can_publish", "card_needs_attention",
-    "card_unit_key", "chrono_key", "clip_line", "compute_panels", "countersigned_card_ids", "design_awaiting", "empty_session",
+    "card_unit_key", "chrono_key", "clip_line", "completion_durations", "compute_panels", "countersigned_card_ids", "design_awaiting", "empty_session",
     "has_live_checks", "initiative_state", "is_superseded_block", "is_superseded_verdict", "key_is_merged", "norm_phase", "order_workstreams", "parse_pr_unit_key",
     "positive_int", "public_governing_row", "served_line", "session_counts", "summarize_workstream", "workstream_unresolved_attention",
     "unit_checks",
