@@ -119,13 +119,17 @@ function progressGroup(p: CollapsedProgress) {
   </span>
 }
 
-// Row 2 (collapsed only): unit progress or framing copy, then the live breakdown and the quiet mode label.
-function signalRow({ progress, note }: CollapsedWorkstreamView, mode: HeaderMode) {
+// Row 2 (collapsed only): unit progress or framing copy, then the live breakdown, the quiet mode label and a Done duration.
+function signalRow({ progress, note, duration }: CollapsedWorkstreamView, mode: HeaderMode) {
   return <span key="r2" className="fc-sb-ws-r2">
     {[
       progress.totalUnits > 0 ? progressGroup(progress) : <span key="l" className="fc-sb-ws-phase-note">{note}</span>,
       <span key="r" className="fc-sb-ws-r2-right">
-        {[progress.breakdown ? <span key="k" className="fc-sb-ws-breakdown">{progress.breakdown}</span> : null, <ModePill key="m" mode={mode} quiet />]}
+        {[
+          progress.breakdown ? <span key="k" className="fc-sb-ws-breakdown">{progress.breakdown}</span> : null,
+          <ModePill key="m" mode={mode} quiet />,
+          duration ? <span key="d" className="fc-sb-ws-dur" data-role="ws-duration" title={duration.title}>{duration.text}</span> : null
+        ]}
       </span>
     ]}
   </span>

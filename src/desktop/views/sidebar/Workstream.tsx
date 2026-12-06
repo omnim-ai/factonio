@@ -5,7 +5,7 @@ import { ARCHIVE_INVALIDATE, invalidateKeys, retryQuery, useAction } from '../..
 import { host, useEffect, useQuery, useQueryClient, useRef, useState } from '../../api/runtime'
 import { Icon } from '../../components/Icons'
 import { domToken } from '../../pure/barrier'
-import { cardTimerAnchorMs } from '../../pure/cardTimers'
+import { cardTimerAnchorMs, workstreamCompletion } from '../../pure/cardTimers'
 import { hasLiveChecks, nextLiveDetail } from '../../pure/checkTimers'
 import type { LiveDetail } from '../../pure/checkTimers'
 import { BADGED_MODES, TRAIL_LIMIT } from '../../pure/constants'
@@ -82,6 +82,12 @@ function workstreamParts(ws: WorkstreamGroup, ui: SidebarUi) {
   const panels = computeWorkstreamPanels(ws.wsCards, wsTrail)
   const part = spinePartition(partitionWorkstreamUnits(ws.wsCards, ws.visible, workstreamMeta(ui.workstreams, ws.workstream), trailRows || wsTrail, panels))
   return { wsTrail, trailRows, panels, part }
+}
+
+// The completion duration's trail: `governing_trail` (joined by loaded rows) when served, else the loaded `/trail` (null: unknown).
+function completionTrail(meta: ReturnType<typeof workstreamMeta>, trailRows: TrailDecision[] | null): TrailDecision[] | null {
+  const gov = governingTrailFromMeta(meta)
+  return gov.present ? withLoadedTrail(gov.rows, trailRows) : trailRows
 }
 
 // Only a named investigate workstream opens its read-only report.
@@ -307,7 +313,7 @@ function WorkstreamSection({ ctx, ws: wsIn, ui, archive, stale }: { ctx: PluginC
   const subtitle = collapsedWorkstreamAttentionSubtitle({ open, state: ws.state, wsCards: ws.wsCards, meta: workstreamMeta(ui.workstreams, ws.workstream), units: part.units, panels })
   const meta = workstreamMeta(ui.workstreams, ws.workstream)
   const humanBadge = initiativeBadge(wsBadge(ws, canPublish, awaitsDesign, meta, trailRows || wsTrail))
-  const view = collapsedWorkstreamHeader({ wsState: ws.state, wsCards: ws.wsCards, part, mode, meta, humanBadge })
+  const view = collapsedWorkstreamHeader({ wsState: ws.state, wsCards: ws.wsCards, part, mode, meta, humanBadge, completion: workstreamCompletion(ws.wsCards, completionTrail(meta, trailRows)) })
   const head = InitiativeHeader({ ws, open, bodyId, view, mode, archive: archive.trigger, displayName, fallbackName, subtitle, onToggle: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }) })
   if (archive.confirm) head.push(archive.confirm)
   const sectionProps = wsSectionProps(ws, mode, humanTurn, open, displayName || fallbackName || ws.name.slug)

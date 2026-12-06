@@ -281,6 +281,9 @@ export interface WorkstreamSummary {
   shared_attention?: 'reject' | 'block' | 'inconclusive' | null
   has_stray_running?: boolean | null
   units?: CompactUnitSummary[] | null
+  /** Completed rows only: whole wall-clock / summed active seconds (null when unknown or not completed). */
+  completion_wall_seconds?: number | null
+  completion_active_seconds?: number | null
 }
 
 /** Session-level counts of `GET /workstreams`. */

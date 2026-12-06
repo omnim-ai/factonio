@@ -2,7 +2,8 @@
 // kind / tone, retry chip, lane glyphs, the shared framing strip and panel-quote dedup.
 import type { Card, FramingSteps, LooseCard, PrRef, Unit, UnitFlow, UnitGate, WorkstreamMode, WorkstreamPanel, WorkstreamSummary, WorkstreamsSummaryCounts, WorkstreamsSummaryPayload, WorkstreamUnits } from '../types/domain'
 import { arrayOr, barrierStr, canonicalField, canonicalWorkstreamRow, fieldOf, isPlainRecord, needsCanonicalWorkstream } from './barrier'
-import { positiveTs, startedDurationSeconds } from './cardTimers'
+import { positiveTs, startedDurationSeconds, summaryCompletion } from './cardTimers'
+import type { WorkstreamCompletion } from './cardTimers'
 import { latestCard, posInt } from './cards'
 import { durationOrNull } from './checkTimers'
 import { REJECT_VERDICTS, WORKSTREAM_SLUG_RE } from './constants'
@@ -358,7 +359,7 @@ export function summaryCollapsedHeader(ws: WorkstreamSummary): SummaryHeaderView
   // Gateways predating the additive `created_at` key still send `units` oldest first; canonicalise to newest first.
   if (!Object.hasOwn(ws, 'created_at')) units.reverse()
   const part = { units, sharedCards: [], framing }
-  const view = collapsedWorkstreamHeader({ wsState: state, wsCards: [], part, mode, meta: ws, humanBadge: summaryHumanBadge(ws), sharedAttention: ws.shared_attention, strayRunning: ws.has_stray_running === true })
+  const view = collapsedWorkstreamHeader({ wsState: state, wsCards: [], part, mode, meta: ws, humanBadge: summaryHumanBadge(ws), sharedAttention: ws.shared_attention, strayRunning: ws.has_stray_running === true, completion: summaryCompletion(ws) })
   return {
     workstream, view, mode,
     head: { workstream, state, name: wsName(workstream, [ws.repo]) },
@@ -497,6 +498,8 @@ export interface CollapsedWorkstreamView {
   status: CollapsedStatus
   progress: CollapsedProgress
   note: string | null
+  /** A `Done` workstream's completion time (Row 2, flush right) and its `Wall … · Active …` tooltip. */
+  duration: { text: string; title: string } | null
 }
 
 export type CollapsedUnit = Pick<Unit, 'state' | 'badge' | 'tone' | 'merged' | 'isComplete' | 'title' | 'cards'>
@@ -512,6 +515,7 @@ export interface CollapsedHeaderInput {
   /** `GET /workstreams` summaries carry no cards: the shared framing attention and stray running facts. */
   sharedAttention?: unknown
   strayRunning?: boolean
+  completion?: WorkstreamCompletion | null
 }
 
 const isPlannedCount = (v: unknown): v is number => posInt(v) && Number.isSafeInteger(v)
@@ -658,5 +662,13 @@ export function collapsedFramingNote(framing: Pick<FramingSteps, 'define' | 'des
 export function collapsedWorkstreamHeader(i: CollapsedHeaderInput): CollapsedWorkstreamView {
   const mode = i.mode?.mode
   const progress = collapsedWorkstreamProgress(i.part.units, validPlannedUnits(i.meta, mode), mode)
-  return { status: collapsedWorkstreamStatus(i), progress, note: progress.totalUnits === 0 ? collapsedFramingNote(i.part.framing, mode, i.mode?.reportExists) : null }
+  const status = collapsedWorkstreamStatus(i)
+  return { status, progress, note: progress.totalUnits === 0 ? collapsedFramingNote(i.part.framing, mode, i.mode?.reportExists) : null, duration: completionDuration(status, i.completion) }
+}
+
+/** Only a `Done` workstream with a known wall time shows its duration. */
+export function completionDuration(status: CollapsedStatus, completion: WorkstreamCompletion | null | undefined): CollapsedWorkstreamView['duration'] {
+  if (status.text !== 'Done' || completion == null || completion.wallSeconds === null) return null
+  const { wallSeconds: wall, activeSeconds: active } = completion
+  return { text: fmtDur(wall), title: active === null ? `Wall ${fmtDur(wall)}` : `Wall ${fmtDur(wall)} · Active ${fmtDur(active)}` }
 }
