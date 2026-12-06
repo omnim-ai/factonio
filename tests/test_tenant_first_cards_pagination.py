@@ -1627,5 +1627,41 @@ class TestStatusCountsParseVerdictJson(unittest.TestCase):
             self.assertEqual((resp.status_code, {k: resp.json()["counts"][k] for k in expected}), (200, expected))
 
 
+STAMP = "- Repository: `omnim-ai/factonio` (`/src/factonio`)\n"
+
+
+class TestWorkstreamsFallbackNameRepro(unittest.TestCase):
+    def test_summary_serves_the_fallback_topic_the_expanded_header_shows(self) -> None:
+        truncated = "omnim-ai-factonio-collapsed-workstream-tit"  # make_workstream: 24-char tail, hard-truncated
+        tagged = "omnim-ai-factonio-sidebar-framing-inline-l"
+        fits = "omnim-ai-factonio-wave-5-desktop-ui"  # the slug already spells the whole topic
+        with isolated_hermes_home() as home:
+            now = time.time() - 1_000.0
+            with contextlib.closing(_init_kanban_db(home / "kanban.db")) as conn:
+                _insert_card(conn, task_id="t_trunc", title="[define] Collapsed workstream title parity",
+                             workstream=truncated, session_id="sess_fb", skill="factonio:define", created_at=now,
+                             status="running", body=STAMP)
+                # Oldest framing card's title is tags only: skipped; ALL leading tags are stripped from the next.
+                _insert_card(conn, task_id="t_tag0", title="[design]", workstream=tagged, session_id="sess_fb",
+                             skill="factonio:design", created_at=now + 1, status="running", body=STAMP)
+                _insert_card(conn, task_id="t_tag1", title="[define] [arena:a1] Sidebar framing inline ledger",
+                             workstream=tagged, session_id="sess_fb", skill="factonio:define", created_at=now + 2,
+                             status="running", body=STAMP)
+                _insert_card(conn, task_id="t_fits", title="[define] wave 5 desktop UI", workstream=fits,
+                             session_id="sess_fb", skill="factonio:define", created_at=now + 3, status="running",
+                             body=STAMP)
+                conn.commit()
+            resp = _api_client().get("/api/plugins/factonio/workstreams?session_id=sess_fb")
+            self.assertEqual(resp.status_code, 200, resp.text)
+            rows = {w["workstream"]: w for w in resp.json()["workstreams"]}
+            self.assertEqual({t: rows[t]["repo"] for t in rows}, dict.fromkeys((truncated, tagged, fits),
+                                                                               "omnim-ai/factonio"))
+            self.assertEqual({t: rows[t].get("fallback_name", "<missing>") for t in rows}, {
+                truncated: "Collapsed workstream title parity",
+                tagged: "Sidebar framing inline ledger",
+                fits: None,
+            })
+
+
 if __name__ == "__main__":
     unittest.main()
