@@ -638,7 +638,7 @@ class TestCountersignRoute(unittest.TestCase):
                 self.assertEqual(conflict.json()["detail"]["expected"], {"verify_card_ids": [behavior], "panel_id": None})
                 with mock.patch.object(cs, "repo_forge", _FakeForge(error=True)):
                     self.assertEqual(post("/countersign", json=good).status_code, 502)
-                with mock.patch.object(cs, "log_decision_idempotent", side_effect=sqlite3.OperationalError("ro")):
+                with mock.patch.object(cs, "log_decision_once", side_effect=sqlite3.OperationalError("ro")):
                     self.assertEqual(post("/countersign", json=good).status_code, 503)
                 self.assertEqual(rows(), [])
                 created = post("/countersign", json=good, headers={"Idempotency-Key": "k-1"})
@@ -660,6 +660,43 @@ class TestCountersignRoute(unittest.TestCase):
                 registry = home / "plugin-data" / "factonio" / "repos.json"
                 registry.write_text("{corrupt", encoding="utf-8")
                 self.assertEqual(post("/countersign", json=good).status_code, 503)
+
+    def test_unavailable_trail_storage_is_503_before_any_forge_read(self):
+        import shutil
+
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+
+        from dashboard import plugin_api
+        from factonio import trail
+        from factonio.repos import add_repo
+        from factonio.repos import countersign as cs
+        from tests.test_countersign import _FakeForge
+        from tests._repo_fixtures import _complete
+        from tests.test_merge_method_and_ask_defaults import _spawn_row, _verify_card
+
+        sha = "a" * 40
+        with isolated_hermes_home() as home, mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HERMES_KANBAN_TASK", None)
+            (home / "dev" / "sample").mkdir(parents=True)
+            add_repo("acme/sample", local_path=str(home / "dev" / "sample"), clone=False, inspect_remote=False)
+            code, behavior = _verify_card("code"), _verify_card("behavior")
+            _complete(code, "pass")
+            _complete(behavior, "reject")
+            _spawn_row(verify_code_task_id=code, verify_behavior_task_id=behavior, head_sha=sha)
+            post = TestClient(FastAPI(routes=plugin_api.router.routes)).post
+            good = {"confirmed": True, "repo": "acme/sample", "change_id": 21, "expected_head_sha": sha,
+                    "verify_card_ids": [behavior], "why": "owner accepts the rejected Behavior Check"}
+            db = trail.trail_db_path()
+            for broken in ("directory", "corrupt"):
+                for path in (db, db.with_name(db.name + "-wal"), db.with_name(db.name + "-shm")):
+                    shutil.rmtree(path) if path.is_dir() else path.unlink(missing_ok=True)
+                db.mkdir() if broken == "directory" else db.write_bytes(b"not a sqlite database" * 64)
+                forge = _FakeForge()
+                with self.subTest(trail_db=broken), mock.patch.object(cs, "repo_forge", forge):
+                    unavailable = post("/countersign", json={**good, "idempotency_key": f"k-{broken}"})
+                    self.assertEqual(unavailable.status_code, 503, unavailable.text)
+                    self.assertEqual(forge.calls, 0, "storage is checked before the forge read")
 
 
 if __name__ == "__main__":

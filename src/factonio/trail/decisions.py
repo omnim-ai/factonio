@@ -152,7 +152,22 @@ def log_decision_idempotent(decision: str, **kwargs: Any) -> tuple[dict[str, Any
     ``replayed=True`` and writes nothing; a different fingerprint raises `IdempotencyConflictError`. Rejected
     requests (``ValueError``, `DecisionNotFoundError`) never record the key.
     """
-    return _append_decision(decision, **kwargs)
+    row, status = _append_decision(decision, **kwargs)
+    return row, status == "replayed"
+
+
+def log_decision_once(
+    decision: str, *, existing: Callable[[sqlite3.Connection], Optional[str]],
+    request_evidence: Optional[Mapping[str, Any]] = None, **kwargs: Any,
+) -> tuple[dict[str, Any], str]:
+    """`log_decision_idempotent` that appends at most one row per ``existing`` identity: ``(row, status)``.
+
+    In the same ``BEGIN IMMEDIATE`` transaction as the append: a committed ``idempotency_key`` replays
+    (``"replayed"``); else ``existing(conn)`` names an already recorded row id, which is returned (``"existing"``)
+    and the key, if any, is bound to it; else the row is appended (``"written"``). ``request_evidence`` (default:
+    the evidence) is what the key's request fingerprint covers, so mutable observations can stay out of it.
+    """
+    return _append_decision(decision, existing=existing, request_evidence=request_evidence, **kwargs)
 
 
 def _public(value: Any) -> str:
@@ -187,7 +202,9 @@ def _append_decision(
     db_path: Optional[Path] = None,
     reject_reserved: bool = False,
     idempotency_key: Optional[str] = None,
-) -> tuple[dict[str, Any], bool]:
+    existing: Optional[Callable[[sqlite3.Connection], Optional[str]]] = None,
+    request_evidence: Optional[Mapping[str, Any]] = None,
+) -> tuple[dict[str, Any], str]:
     text = str(decision or "").strip()
     if not text:
         raise ValueError("decision must be a non-empty string")
@@ -204,7 +221,7 @@ def _append_decision(
         request_hash = decision_request_fingerprint(
             decision=text, actor=str(actor or "").strip() or "orchestrator", phase=phase, why=why,
             workstream=workstream, repo_slug=repo, card_id=card_id, result=result, supersedes_id=sup,
-            evidence=plain_evidence,
+            evidence=plain_evidence if request_evidence is None else _decision_evidence(request_evidence),
         )
         idem = (_sha256(key), request_hash)
     if sup is not None and not trail_db_exists(resolve_db_path(db_path)):
@@ -215,23 +232,23 @@ def _append_decision(
         _public(actor) or "orchestrator", _public(text), _public(why), evidence_json, _public(result), sup,
     )
 
-    def _append() -> tuple[dict[str, Any], bool]:
+    def _append() -> tuple[dict[str, Any], str]:
         with closing(facade()._connect(db_path, retry=False)) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
-                stored_id = _append_in_transaction(conn, values, idem, reject_reserved=reject_reserved)
+                stored_id, status = _append_in_transaction(conn, values, idem, reject_reserved=reject_reserved,
+                                                           existing=existing)
                 stored = conn.execute("SELECT * FROM decisions WHERE id = ?", (stored_id,)).fetchone()
                 row = enrich(conn, [stored])[0]
                 # A replay wrote nothing: release the write lock without a commit.
-                if stored_id == row_id:
-                    conn.commit()
-                else:
+                if status == "replayed":
                     conn.rollback()
+                else:
+                    conn.commit()
             except BaseException:
                 conn.rollback()
                 raise
-            # A `with_retry` rerun after a commit that landed before a transient error finds its own row: not a replay.
-            return row, stored_id != row_id
+            return row, status
 
     return with_retry(_append)
 
@@ -243,9 +260,11 @@ _APPEND_SQL = (
 
 
 def _append_in_transaction(
-    conn: sqlite3.Connection, values: tuple[Any, ...], idem: Optional[tuple[str, str]], *, reject_reserved: bool
-) -> str:
-    """Inside one write transaction: the id of the replayed or newly appended row (nothing written on a replay)."""
+    conn: sqlite3.Connection, values: tuple[Any, ...], idem: Optional[tuple[str, str]], *, reject_reserved: bool,
+    existing: Optional[Callable[[sqlite3.Connection], Optional[str]]] = None,
+) -> tuple[str, str]:
+    """Inside one write transaction: ``(row id, "written" | "replayed" | "existing")`` (nothing appended unless
+    ``"written"``; an ``"existing"`` row gets the idempotency key bound)."""
     row_id, sup = values[0], values[-1]
     if idem is not None:
         known = conn.execute(
@@ -254,18 +273,22 @@ def _append_in_transaction(
         if known is not None:
             if known[0] != idem[1]:
                 raise IdempotencyConflictError("idempotency_key was already used for a different decision request")
-            return str(known[1])
+            # A `with_retry` rerun after a commit that landed before a transient error finds its own row: not a replay.
+            return str(known[1]), "written" if known[1] == row_id else "replayed"
     if sup is not None:
         _check_supersedes_target(conn, sup, reject_reserved=reject_reserved)
     # Idempotent under retry: a commit that landed before a transient error is not duplicated.
-    if conn.execute("SELECT 1 FROM decisions WHERE id = ?", (row_id,)).fetchone() is None:
+    if conn.execute("SELECT 1 FROM decisions WHERE id = ?", (row_id,)).fetchone() is not None:
+        return str(row_id), "written"
+    found = existing(conn) if existing is not None else None
+    if found is None:
         conn.execute(_APPEND_SQL, values)
-        if idem is not None:
-            conn.execute(
-                "INSERT INTO decision_idempotency(key_hash, request_hash, decision_id, created_at) VALUES (?, ?, ?, ?)",
-                (idem[0], idem[1], row_id, values[1]),
-            )
-    return str(row_id)
+    if idem is not None:
+        conn.execute(
+            "INSERT INTO decision_idempotency(key_hash, request_hash, decision_id, created_at) VALUES (?, ?, ?, ?)",
+            (idem[0], idem[1], found or row_id, values[1]),
+        )
+    return (str(found), "existing") if found is not None else (str(row_id), "written")
 
 
 def record_transition(decision: str, **kwargs: Any) -> Optional[dict[str, Any]]:

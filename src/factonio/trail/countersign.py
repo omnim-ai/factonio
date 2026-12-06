@@ -197,6 +197,37 @@ def countersign_covers(
 
 
 _FIND_SQL = "SELECT * FROM decisions WHERE decision = ? ORDER BY ts DESC, rowid DESC"
+_MERGED_LANDINGS_SQL = (
+    "SELECT * FROM decisions WHERE decision = 'land_change' AND result = 'merged' ORDER BY ts DESC, rowid DESC"
+)
+
+
+def _change_rows(
+    conn: sqlite3.Connection, sql: str, params: tuple[Any, ...], repo: Any, change_id: Any
+) -> list[dict[str, Any]]:
+    """Enriched rows of ``sql`` on ``conn`` whose evidence names ``repo`` (case-insensitive) and ``change_id``."""
+    rows = enrich(conn, conn.execute(sql, params).fetchall())
+    return [r for r in rows
+            if _same_repo(r["evidence"].get("repo"), repo) and _same_change(r["evidence"].get("change_id"), change_id)]
+
+
+def covering_countersign_id(
+    conn: sqlite3.Connection, *, repo: Any, change_id: Any, head_sha: Any, failing_card_ids: Iterable[Any],
+    panel_id: Any,
+) -> Optional[str]:
+    """Id of the newest active countersign that `countersign_covers` the target, read on the caller's ``conn`` (e.g.
+    inside the write transaction that would otherwise append one)."""
+    for row in _change_rows(conn, _FIND_SQL, (COUNTERSIGN_DECISION,), repo, change_id):
+        if countersign_covers(row, repo=repo, change_id=change_id, head_sha=head_sha, failing_card_ids=failing_card_ids,
+                              panel_id=panel_id):
+            return str(row["id"])
+    return None
+
+
+def merged_landing(conn: sqlite3.Connection, repo: Any, change_id: Any) -> Optional[dict[str, Any]]:
+    """The newest unsuperseded merged ``land_change`` row of (``repo``, ``change_id``) on the caller's ``conn``."""
+    rows = _change_rows(conn, _MERGED_LANDINGS_SQL, (), repo, change_id)
+    return next((r for r in rows if r.get("is_superseded") is False), None)
 
 
 def find_countersigns(repo: Any, change_id: Any, *, db_path: Optional[Path] = None) -> Optional[list[dict[str, Any]]]:
@@ -214,10 +245,6 @@ def find_countersigns(repo: Any, change_id: Any, *, db_path: Optional[Path] = No
         if not trail_db_exists(path):
             return []
         with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
-            rows = enrich(conn, conn.execute(_FIND_SQL, (COUNTERSIGN_DECISION,)).fetchall())
+            return _change_rows(conn, _FIND_SQL, (COUNTERSIGN_DECISION,), wanted_repo, wanted_change)
     except (sqlite3.Error, OSError):
         return None
-    return [
-        r for r in rows
-        if _same_repo(r["evidence"].get("repo"), wanted_repo) and _same_change(r["evidence"].get("change_id"), wanted_change)
-    ]

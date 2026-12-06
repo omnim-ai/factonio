@@ -31,8 +31,8 @@ from ..foundation.store_kanban import (
     table_columns,
     task_workstream,
 )
-from ..trail import find_active_spawn_verify, trail_writable
-from ..trail.countersign import COUNTERSIGN_VERDICTS, countersign_covers, find_countersigns
+from ..trail import find_active_spawn_verify, log_decision_once, trail_writable
+from ..trail.countersign import COUNTERSIGN_VERDICTS, countersign_covers, find_countersigns, merged_landing
 from ..foundation.validators import (
     is_full_sha,
     normalize_repo,
@@ -59,6 +59,7 @@ from ..foundation.vocabulary import (
     LAND_METHODS,
     VERIFY_PHASES,
     contains_holdout_reference,
+    scrub_loosening_hints,
 )
 from .git_ops import (
     gh_call_kwargs,
@@ -108,7 +109,7 @@ def record_land(
     landed exact head, the ``landed_sha`` it produced, the method and whether the branch was deleted (kept
     branches stay traceable through this row). A landing accepted through an owner countersign adds
     ``countersigned`` / ``countersign_decision_id``; an out-of-band merge settled by one also adds ``reconciled``.
-    Returns the row, or ``None`` when it could not be recorded."""
+    Returns the row, or ``None`` when it could not be recorded; a ``reconciled`` row is `_record_reconciled_land`."""
     if res.get("merged"):
         result = "merged"
     elif res.get("queued"):
@@ -124,33 +125,50 @@ def record_land(
     else:
         why = str(res.get("error") or f"{label} {result}")
     used_method = res.get("method") or method
-    row = record_gate_row(
-        "land_change", phase="merge", repo_spec=repo_spec, why=why, fallback=f"{label} {result}",
-        evidence={
-            "change_id": change_id if isinstance(change_id, str) else int(change_id),
-            "repo": res.get("repo") or gate.get("repo") or _canonical_repo(repo_spec),
-            "head_sha": res.get("head_sha") or gate.get("head_sha"),
-            "expected_head_sha": expected_head_sha,
-            "landed_sha": res.get("landed_sha"),
-            # An unresolved (invalid) method records None; never echo caller text into evidence.
-            "method": used_method if used_method in LAND_METHODS else None,
-            "delete_branch": bool(delete_branch),
-            "merged": bool(res.get("merged")),
-            "url": res.get("url"),
-            # A local branch's destination settles its delivery unit (`trail.merged_prs_from_trail`).
-            **({"base_branch": res.get("base_branch") or gate.get("base_branch")} if isinstance(change_id, str) else {}),
-            # Overrides are logged only when used so trail audits can flag them.
-            **({"allow_stacked_merge": True} if allow_stacked_merge else {}),
-            **({"allow_patch_continuity": True} if allow_patch_continuity else {}),
-            **({"countersigned": True, "countersign_decision_id": countersign_decision_id}
-               if countersign_decision_id else {}),
-            **({"reconciled": True} if reconciled else {}),
-        },
-        result=result, workstream=workstream, card_id=card_id, actor=actor,
-    )
+    evidence = {
+        "change_id": change_id if isinstance(change_id, str) else int(change_id),
+        "repo": res.get("repo") or gate.get("repo") or _canonical_repo(repo_spec),
+        "head_sha": res.get("head_sha") or gate.get("head_sha"),
+        "expected_head_sha": expected_head_sha,
+        "landed_sha": res.get("landed_sha"),
+        # An unresolved (invalid) method records None; never echo caller text into evidence.
+        "method": used_method if used_method in LAND_METHODS else None,
+        "delete_branch": bool(delete_branch),
+        "merged": bool(res.get("merged")),
+        "url": res.get("url"),
+        # A local branch's destination settles its delivery unit (`trail.merged_prs_from_trail`).
+        **({"base_branch": res.get("base_branch") or gate.get("base_branch")} if isinstance(change_id, str) else {}),
+        # Overrides are logged only when used so trail audits can flag them.
+        **({"allow_stacked_merge": True} if allow_stacked_merge else {}),
+        **({"allow_patch_continuity": True} if allow_patch_continuity else {}),
+        **({"countersigned": True, "countersign_decision_id": countersign_decision_id}
+           if countersign_decision_id else {}),
+        **({"reconciled": True} if reconciled else {}),
+    }
+    context: dict[str, Any] = {"result": result, "workstream": workstream, "card_id": card_id, "actor": actor}
+    if reconciled:
+        return _record_reconciled_land(repo_spec, change_id, scrub_loosening_hints(why, f"{label} {result}")[:500],
+                                       evidence, **context)
+    row = record_gate_row("land_change", phase="merge", repo_spec=repo_spec, why=why, fallback=f"{label} {result}",
+                          evidence=evidence, **context)
     if result == "refused" and not isinstance(change_id, str):
         target = {**gate, "repo": gate.get("repo") or _canonical_repo(repo_spec), "pr_number": int(change_id)}
         enqueue_gate_hold(repo_spec, target, decision="land_change", result=result, reason=why)
+    return row
+
+
+def _record_reconciled_land(
+    repo_spec: str, change_id: Any, why: str, evidence: dict[str, Any], *, result: str, workstream: Optional[str],
+    card_id: Optional[str], actor: Optional[str],
+) -> dict[str, Any]:
+    """The one merged ``land_change`` row settling an out-of-band merge: the existing merged row of (repo, Change)
+    is looked up and the new one appended in a single write transaction, so concurrent reconciliations converge on
+    one row. Never best-effort: ``sqlite3.Error`` / ``OSError`` propagate."""
+    row, _ = log_decision_once(
+        "land_change", existing=lambda conn: (merged_landing(conn, evidence["repo"], change_id) or {}).get("id"),
+        repo_slug=str(repo_spec or ""), phase="merge", why=why, evidence=evidence, result=result,
+        workstream=workstream or "", card_id=card_id or "", actor=actor or "orchestrator",
+    )
     return row
 
 

@@ -428,6 +428,63 @@ class TestCountersignLandFlow(unittest.TestCase):
         self.assertTrue(other["already_countersigned"])
         self.assertEqual(len(self._rows("countersign_rejection")), 1)
 
+    def _concurrently(self, forge: _FakeForge, keys: list[str], card: str) -> list[dict[str, Any]]:
+        """``countersign_change`` once per key from parallel threads, all released together into the write and the
+        reconciliation (the race windows of a check-then-write outside one transaction)."""
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from unittest import mock
+
+        from factonio.repos import countersign
+
+        def synced(original: Any) -> Any:
+            barrier = Barrier(len(keys))
+
+            def call(*a: Any, **kw: Any) -> Any:
+                barrier.wait(timeout=30)
+                return original(*a, **kw)
+            return call
+
+        with mock.patch.object(countersign, "repo_forge", forge), \
+                mock.patch.object(countersign, "_write", synced(countersign._write)), \
+                mock.patch.object(countersign, "_reconcile", synced(countersign._reconcile)), \
+                ThreadPoolExecutor(max_workers=len(keys)) as pool:
+            return list(pool.map(lambda key: countersign.countersign_change(
+                _PR_REPO, _PR, expected_head_sha=_HEAD, verify_card_ids=[card], why="owner accepts the risk",
+                actor="human", idempotency_key=key), keys))
+
+    def test_concurrent_countersigns_write_one_countersign_and_one_reconciled_landing(self):
+        for keys in (["k-same"] * 8, [f"k-{i}" for i in range(8)]):
+            for state in ("open", "merged"):
+                with self.subTest(distinct_keys=len(set(keys)), state=state):
+                    self.setUp()
+                    _code, behavior = self._round()
+                    results = self._concurrently(_FakeForge(state=state), keys, behavior)
+                    countersigns, landings = self._rows("countersign_rejection"), self._rows("land_change")
+                    self.assertEqual(len(countersigns), 1, "exactly one active countersign")
+                    self.assertEqual({r["countersign"]["id"] for r in results}, {countersigns[0]["id"]})
+                    flag = "replayed" if len(set(keys)) == 1 else "already_countersigned"
+                    self.assertEqual(sorted(bool(r.get(flag)) for r in results), [False] + [True] * 7)
+                    self.assertEqual(len(landings), 1 if state == "merged" else 0, "at most one reconciled landing")
+                    expected = {landings[0]["id"]} if landings else {None}
+                    self.assertEqual({(r["reconciled"] or {}).get("land_change_id") for r in results}, expected)
+                    replay = self._countersign(_FakeForge(state=state), verify_card_ids=[behavior],
+                                               idempotency_key=keys[-1], actor="human", why="owner accepts the risk")
+                    self.assertEqual((replay["replayed"], replay["countersign"]["id"]), (True, countersigns[0]["id"]),
+                                     "a key bound to the existing countersign replays it")
+
+    def test_same_key_replay_after_an_out_of_band_merge_reconciles_once(self):
+        _code, behavior = self._round()
+        first = self._countersign(verify_card_ids=[behavior], idempotency_key="k-1")
+        merged = _FakeForge(state="merged")
+        replays = [self._countersign(merged, verify_card_ids=[behavior], idempotency_key="k-1") for _ in range(2)]
+        landing = self._rows("land_change")
+        self.assertEqual([r["result"] for r in landing], ["merged"])
+        for replay in replays:
+            self.assertEqual((replay["replayed"], replay["countersign"]["id"], replay["reconciled"]),
+                             (True, first["countersign"]["id"], {"merged": True, "land_change_id": landing[0]["id"]}))
+        self.assertEqual(landing[0]["evidence"]["countersign_decision_id"], first["countersign"]["id"])
+
     def test_revoke_restores_the_refusal_and_is_owner_only(self):
         import os
         from unittest import mock
