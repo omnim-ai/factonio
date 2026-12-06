@@ -4,7 +4,8 @@ import { settledCallouts } from './countersign'
 import { countersignBody, countersignCovers, countersignFailure, countersignRecordView, countersignRequest, countersignSuccess } from './countersignRequest'
 import type { CountersignRequest } from './countersignRequest'
 import { computeWorkstreamPanels } from './panels'
-import { partitionWorkstreamUnits } from './workstreams'
+import { calloutKindLabel } from './sidebar'
+import { partitionWorkstreamUnits, unitFailingTarget } from './workstreams'
 
 const H = 'a'.repeat(40)
 const O = 'b'.repeat(40)
@@ -49,6 +50,13 @@ describe('countersignRequest: the exact failing set of an open round', () => {
   test('a rejecting panel is named by id with no card ids; an uppercase head is lowercased', () => {
     expect(request(cards({ verdict: 'pass' }, {}, PANEL()))).toEqual({ ...REQ, verify_card_ids: [], panel_id: 'vp_1' })
     expect(request(cards({ pr: pr(H.toUpperCase()) }))?.expected_head_sha).toBe(H)
+  })
+
+  test('unitFailingTarget: null without a settled failing set', () => {
+    const passed = cards({ verdict: 'pass' })
+    const unit = partitionWorkstreamUnits(passed, passed, {}, [], []).units[0]!
+    expect(unitFailingTarget(unit, [])).toBeNull()
+    expect(unitFailingTarget({ key: 'pr:acme/api#7', cards: cards() }, [])).toEqual({ repo: 'acme/api', changeId: 7, cardIds: ['v1'], panelId: null, heads: [H] })
   })
 
   test('an empty workstream is omitted; an unsafe one hides the action', () => {
@@ -131,6 +139,8 @@ describe('countersign responses', () => {
     expect(countersignFailure(restError(405, { detail: 'Method Not Allowed' })).kind).toBe('unsupported')
     expect(countersignFailure(restError(404, { detail: "Repository 'x/y' is not registered." }))).toEqual({ kind: 'error', status: 404, detail: "Repository 'x/y' is not registered.", expected: null })
     for (const status of [403, 422, 502, 503]) expect(countersignFailure(restError(status, { detail: 'nope' }))).toEqual({ kind: 'error', status, detail: 'nope', expected: null })
+    expect(countersignFailure(restError(422, { detail: { error: 'x', expected: { verify_card_ids: ['v1'] } } })).expected).toBeNull()
+    expect(countersignFailure(restError(404, { detail: 'Not Found here' })).kind).toBe('error')
     expect(countersignFailure(new TypeError('fetch failed'))).toEqual({ kind: 'error', status: null, detail: '', expected: null })
     expect(countersignFailure(restError(422, { detail: 'see holdout/x' })).detail).toBe('')
   })
@@ -152,5 +162,6 @@ describe('countersignRecordView and settledCallouts', () => {
     expect(settledCallouts(wire('v1', 'verify-code', 1, { verdict: 'reject' }), [])).toEqual([{ tone: 'muted', kind: 'finding', text: 'Verification rejected' }])
     expect(settledCallouts(wire('v1', 'verify-code', 1, { verdict: 'inconclusive' }), [])).toEqual([{ tone: 'muted', kind: 'finding', text: 'Verification inconclusive' }])
     expect(settledCallouts(wire('v1', 'verify-code', 1, { verdict: 'pass' }), [red, err])).toEqual([err])
+    expect(calloutKindLabel('finding')).toBe('Original finding')
   })
 })
