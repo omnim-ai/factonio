@@ -5,6 +5,7 @@ from __future__ import annotations
 import fnmatch
 import json
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -12,14 +13,15 @@ import sys
 import time
 from contextlib import closing
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 from ..config.config import get_repo, list_repos
 from ..foundation.git_cli import git_err, parse_status_z
+from ..foundation.ports import CloseChangeReq
 from ..foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path
 from ..foundation.validators import normalize_repo
 from ..foundation.vocabulary import INACTIVE_CARD_STATUSES, WORKTREE_BUCKETS
-from .forge import FORGE_ERRORS, is_github, repo_forge, repo_identity
+from .forge import FORGE_ERRORS, entry_checkout, is_github, repo_forge, repo_identity
 from .git_ops import gh_call_kwargs, gh_repo_arg, is_local_only_repo, repo_host, validate_git_ref
 from .registry import RepoNotFoundError
 
@@ -1011,3 +1013,111 @@ def _fallback_refusal(
         or _nested_path_refusal(wt_path, main_path)
         or _kanban_leftover_refusal(wt_path, branch, db_path, db_required)
     )
+
+
+# --- Local-forge landing: release the landed branch's managed Build worktree, then delete the branch ---------------
+
+_MANAGED_WORKTREE_RE = re.compile(r"\At_[0-9a-f]+\Z")
+
+
+def _release_hold_reason(
+    holder: Mapping[str, Any], managed_root: Path, sha: str, owners: Optional[Mapping[str, str]],
+) -> Optional[str]:
+    real = holder.get("real")
+    if not real or Path(real).parent != managed_root or not _MANAGED_WORKTREE_RE.fullmatch(Path(real).name):
+        return "is not a managed .worktrees/<task> worktree"
+    if holder.get("locked"):
+        return "is locked"
+    if str(holder.get("head_sha") or "").lower() != sha.lower():
+        return f"is not at {sha[:12]}"
+    if holder.get("clean") is not True:
+        return "has uncommitted or untracked changes"
+    if owners is None:
+        return "ownership could not be verified (Kanban unreadable)"
+    card = owners.get(str(holder["path"]))
+    return f"is the workspace of active card {card}" if card else None
+
+
+def release_decision(
+    holders: Sequence[Mapping[str, Any]], checkout_root: str | Path, sha: str,
+    active_cards: Optional[Mapping[str, str]],
+) -> list[tuple[str, Optional[str]]]:
+    """Pure (no I/O): ``(path, hold reason or None)`` for every worktree holding a landed branch.
+
+    Each holder carries ``path`` (as git lists it), ``real`` (its resolved path when it is a real, non-symlink
+    directory, else ``None``), ``locked``, ``head_sha`` and ``clean``. ``checkout_root`` is the resolved main checkout;
+    ``active_cards`` maps a holder ``path`` to the id of the active Kanban card owning it, or is ``None`` when Kanban
+    ownership could not be read. Only a clean, unlocked ``<checkout_root>/.worktrees/t_<hex>`` worktree at exactly
+    ``sha`` that no active card owns may be released."""
+    managed_root = Path(checkout_root) / ".worktrees"
+    return [(str(h["path"]), _release_hold_reason(h, managed_root, sha, active_cards)) for h in holders]
+
+
+def _release_holder(raw: Mapping[str, Any]) -> dict[str, Any]:
+    path = Path(str(raw["path"]))
+    real_dir = path.is_dir() and not path.is_symlink()
+    clean = False
+    if real_dir:
+        inventory = _facade._dirty_inventory(path)
+        clean = inventory["dirty"] == "clean" and not inventory.get("nested_repos")
+    return {"path": str(path), "real": str(path.resolve()) if real_dir else None, "locked": bool(raw.get("locked")),
+            "head_sha": raw.get("head_sha"), "clean": clean}
+
+
+def _release_owners(
+    holders: list[dict[str, Any]], branch: str, kanban_db_path: Optional[str | Path],
+) -> Optional[dict[str, str]]:
+    """``{holder path: active card id}``, or ``None`` when a Kanban board that should exist cannot be read."""
+    db_path = _resolve_kanban_db(kanban_db_path)
+    required = bool(kanban_db_path) or db_path is None or db_path.exists()
+    cards, err = _query_active_cards(db_path, required=required)
+    if err:
+        return None
+    owners: dict[str, str] = {}
+    for holder in holders:
+        card = _match_active_card(cards, Path(holder["path"]), branch)
+        if card:
+            owners[holder["path"]] = str(card.get("id"))
+    return owners
+
+
+def release_local_branch(
+    entry: Mapping[str, Any], branch: str, sha: str, *, kanban_db_path: Optional[str | Path] = None,
+) -> Optional[str]:
+    """After a local-forge landing, delete ``branch`` (compare-and-delete at ``sha``) once every worktree holding it
+    has been removed. Each holder must pass `release_decision`; it is removed with ``git worktree remove`` (never
+    ``--force``, so git re-refuses a worktree that became dirty or locked). Returns why the branch was kept (nothing
+    is touched when any holder is held), else ``None``. Re-running after a crash, or with the branch already gone,
+    succeeds."""
+    kept = f"branch '{branch}' was kept"
+    try:
+        return _release_local_branch(entry, branch, sha, kanban_db_path, kept)
+    except FORGE_ERRORS as exc:  # the landing already happened: report, never lose its trail row
+        return f"{kept}: {exc}"
+
+
+def _release_local_branch(
+    entry: Mapping[str, Any], branch: str, sha: str, kanban_db_path: Optional[str | Path], kept: str,
+) -> Optional[str]:
+    checkout = entry_checkout(entry)
+    if checkout is None:
+        return f"{kept}: the repository checkout is missing"
+    listing, err = _live_worktree_listing(checkout)
+    if err or not listing:
+        return f"{kept}: {err or 'git worktree list returned no worktrees'}"
+    holders = [_release_holder(e) for e in listing if e.get("branch") == branch and not e.get("bare")]
+    owners = _release_owners(holders, branch, kanban_db_path) if holders else {}
+    root = Path(str(listing[0]["path"])).resolve()
+    for path, reason in release_decision(holders, root, sha, owners):
+        if reason:
+            return f"{kept}: worktree '{path}' {reason}"
+    for holder in holders:
+        proc = _facade._run_git(["worktree", "remove", holder["path"]], cwd=checkout, timeout=120)
+        if proc.returncode != 0:
+            return f"{kept}: worktree '{holder['path']}' could not be removed: {git_err(proc, 'worktree remove')}"
+    # The local adapter ignores the reason; "superseded" is the closest `CLOSE_CHANGE_REASONS` value for a landing.
+    closed = repo_forge(entry).close_change(CloseChangeReq(
+        repo=repo_identity(entry), change_id=branch, reason="superseded", delete_branch=True,
+        expected_head_sha=sha, checkout=checkout,
+    ))
+    return None if closed.ok else f"{kept}: {closed.error}"

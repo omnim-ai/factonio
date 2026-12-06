@@ -7,7 +7,9 @@ paths containing ``?`` or ``#`` can never be misparsed as URI query/fragment par
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import sqlite3
 import stat
 from contextlib import closing, contextmanager
@@ -15,7 +17,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Optional, Sequence, Union
 
 from .vocabulary import INACTIVE_CARD_STATUSES as INACTIVE_CARD_STATUSES  # re-export for callers
-from .vocabulary import WORKER_PROFILE, canonical_or_legacy
+from .vocabulary import WORKER_PROFILE, canonical_or_legacy, contains_holdout_reference
 
 PathLike = Union[str, Path]
 # Hermes Agent's external `kanban.db` contract: its `tasks` column (and `create_task` kwarg / `HERMES_TENANT` env var)
@@ -254,6 +256,53 @@ def query_local_verify_cards(
             return "ok", tasks, (load_runs_by_task(conn, [t["id"] for t in tasks]) if tasks else {})
     except sqlite3.Error:
         return "unreadable", [], {}
+
+
+BUILD_TITLE_MAX_LEN = 200
+_TITLE_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
+
+
+def valid_build_title(value: Any) -> Optional[str]:
+    """``value`` stripped when it is a usable commit subject (1..`BUILD_TITLE_MAX_LEN` characters, valid UTF-8, no
+    control / line-separator character, no Information Barrier reference), else ``None``."""
+    if not isinstance(value, str):
+        return None
+    title = value.strip()
+    try:
+        title.encode("utf-8")
+    except UnicodeEncodeError:
+        return None
+    if not 1 <= len(title) <= BUILD_TITLE_MAX_LEN or _TITLE_CONTROL_RE.search(title):
+        return None
+    return None if contains_holdout_reference(title) else title
+
+
+def query_local_build_title(
+    db_path: PathLike, *, repo: str, branch: str, open_ro: Optional[RoOpener] = None,
+) -> Optional[str]:
+    """The `valid_build_title` ``pr_title`` of the newest completed run whose metadata is ``phase: build`` for exactly
+    ``repo`` and ``branch`` (read-only; at most 20 candidate runs). ``None`` when there is none, its title is invalid,
+    or `kanban.db` is missing or unreadable."""
+    try:
+        conn = (open_ro or open_kanban_ro)(db_path)
+        if conn is None:
+            return None
+        with closing(conn):
+            rows = conn.execute(
+                "SELECT metadata FROM task_runs WHERE outcome = 'completed' AND instr(metadata, ?) > 0 "
+                "ORDER BY ended_at DESC, id DESC LIMIT 20",
+                (branch,),
+            ).fetchall()
+    except sqlite3.Error:
+        return None
+    for row in rows:
+        try:
+            meta = json.loads(row[0]) if isinstance(row[0], str) else None
+        except ValueError:
+            continue
+        if isinstance(meta, dict) and (meta.get("phase"), meta.get("repo"), meta.get("branch")) == ("build", repo, branch):
+            return valid_build_title(meta.get("pr_title"))
+    return None
 
 
 def _open_strict(db_path: PathLike, open_ro: Optional[RoOpener]) -> tuple[str, Optional[sqlite3.Connection]]:

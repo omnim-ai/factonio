@@ -1138,5 +1138,57 @@ class TestWorktreesCli(unittest.TestCase):
             self.assertIn("worktrees", out)
 
 
+class TestReleaseDecision(unittest.TestCase):
+    """Pure `release_decision`: only a clean, unlocked ``<checkout>/.worktrees/t_<hex>`` worktree at exactly the
+    landed SHA that no active card owns is released; anything else holds the branch with an exact reason."""
+
+    ROOT = "/repo"
+    SHA = "ab" * 20
+
+    def _holder(self, name: str = "t_0a1b", **over: Any) -> dict[str, Any]:
+        path = f"{self.ROOT}/.worktrees/{name}"
+        return {"path": path, "real": path, "locked": False, "head_sha": self.SHA, "clean": True, **over}
+
+    def test_reason_table(self):
+        from factonio.repos.worktrees import release_decision
+
+        managed = "is not a managed .worktrees/<task> worktree"
+        cases = [
+            ("clean managed", self._holder(), {}, None),
+            ("uppercase head sha", self._holder(head_sha=self.SHA.upper()), {}, None),
+            ("dirty", self._holder(clean=False), {}, "has uncommitted or untracked changes"),
+            ("clean unknown", self._holder(clean=None), {}, "has uncommitted or untracked changes"),
+            ("locked", self._holder(locked="maintenance"), {}, "is locked"),
+            ("wrong head", self._holder(head_sha="cd" * 20), {}, f"is not at {self.SHA[:12]}"),
+            ("missing head", self._holder(head_sha=None), {}, f"is not at {self.SHA[:12]}"),
+            ("active card", self._holder(), {f"{self.ROOT}/.worktrees/t_0a1b": "t_beef"},
+             "is the workspace of active card t_beef"),
+            ("kanban unreadable", self._holder(), None, "ownership could not be verified (Kanban unreadable)"),
+            ("main checkout", {**self._holder(), "path": self.ROOT, "real": self.ROOT}, {}, managed),
+            ("not a real directory", self._holder(real=None), {}, managed),
+            ("symlinked elsewhere", self._holder(real="/elsewhere/.worktrees/t_0a1b"), {}, managed),
+            ("nested deeper", self._holder(real=f"{self.ROOT}/.worktrees/t_0a1b/sub"), {}, managed),
+            ("non-task name", self._holder("feature"), {}, managed),
+            ("uppercase hex", self._holder("t_0A1B"), {}, managed),
+            ("bare prefix", self._holder("t_"), {}, managed),
+            ("other dir", {**self._holder(), "real": f"{self.ROOT}/worktrees/t_0a1b"}, {}, managed),
+        ]
+        for label, holder, owners, reason in cases:
+            with self.subTest(label):
+                self.assertEqual(release_decision([holder], self.ROOT, self.SHA, owners), [(holder["path"], reason)])
+
+    def test_first_failing_check_wins_and_every_holder_is_judged(self):
+        from factonio.repos.worktrees import release_decision
+
+        worst = self._holder(real=None, locked=True, clean=False, head_sha=None)
+        locked_dirty = self._holder("t_2", locked=True, clean=False)
+        self.assertEqual(release_decision([self._holder(), worst, locked_dirty], self.ROOT, self.SHA, None), [
+            (self._holder()["path"], "ownership could not be verified (Kanban unreadable)"),
+            (worst["path"], "is not a managed .worktrees/<task> worktree"),
+            (locked_dirty["path"], "is locked"),
+        ])
+        self.assertEqual(release_decision([], self.ROOT, self.SHA, None), [])
+
+
 if __name__ == "__main__":
     unittest.main()

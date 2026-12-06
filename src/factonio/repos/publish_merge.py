@@ -25,6 +25,7 @@ from ..foundation.store_kanban import (
     chunked_in_query,
     load_runs_by_task,
     open_kanban_ro,
+    query_local_build_title,
     query_local_verify_cards,
     resolve_kanban_db_path,
     select_list,
@@ -94,6 +95,7 @@ from .pr_gate import (
     record_gate_row,
 )
 from .registry import registered_checkout
+from .worktrees import release_local_branch
 
 # Patch seams (`factonio.repos._run_gh`, ...) resolve through the package facade at call time.
 _facade = sys.modules[__package__]
@@ -1829,15 +1831,22 @@ def _land_via_forge(
         _bind_local_workstream(res, entry, gate, sha) or _verification_refusal(res, entry, gate, sha, res["workstream"])
     if refusal is not None:
         return _refusal(res, refusal)
+    local = forge == "local"
+    # A local landing commits under the Build card's pr_title and defers branch deletion to `release_local_branch`.
+    title = query_local_build_title(resolve_kanban_db_path(), repo=str(entry["repo"]), branch=str(cid)) if local else None
     try:
         landed = repo_forge(entry).land_change(LandReq(
             repo=repo_identity(entry), change_id=cid, expected_head_sha=sha, method=resolved,
-            base_branch=gate.get("base_branch"), delete_branch=delete_branch, checkout=entry_checkout(entry),
+            base_branch=gate.get("base_branch"), delete_branch=delete_branch and not local,
+            commit_title=title, checkout=entry_checkout(entry),
         ))
     except FORGE_ERRORS as exc:
         return _refusal(res, f"land failed: {exc}", refused=False)
     res.update(ok=landed.ok, merged=landed.merged, queued=landed.state == "QUEUED", refused=landed.refused,
                landed_sha=landed.landed_sha, url=landed.url or res["url"], error=landed.error)
+    warning = release_local_branch(entry, str(cid), sha) if local and landed.merged and delete_branch else None
+    if warning:
+        res["error"] = f"{res['error']}; {warning}" if res["error"] else f"landed, but {warning}"
     return res
 
 
