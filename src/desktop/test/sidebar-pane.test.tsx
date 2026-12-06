@@ -1038,6 +1038,54 @@ describe('control-plane strips in the pane', () => {
     expect(find(section(tree, PUBT), byAttr('data-action', 'toggle-history'))).toBeNull()
   })
 
+  // `repos/publish_merge.py` publish_change row for the exact verified target (`/trail` row or `governing_trail`).
+  const published = (o: Record<string, unknown> = {}, ev: Record<string, unknown> = {}) => ({
+    id: 'd_pub_77', ts: '2026-11-25T17:10:00.000000Z', workstream: PUBT, repo_slug: 'omnim-ai-factonio', supersedes_id: null, superseded_by: [], is_superseded: false, phase: 'publish', actor: 'human',
+    decision: 'publish_change', why: 'Published.', result: 'published', evidence: { repo: 'omnim-ai/factonio', branch: 'feat/x', base_branch: 'main', head_sha: SHA, change_id: 77, url: 'https://github.com/omnim-ai/factonio/pull/77', draft: false, ...ev }, ...o,
+  })
+  // A historical `publish_pr` row names the Change only by `pr_number`.
+  const historicalPr = (n: unknown) => {
+    const row = published({ decision: 'publish_pr' })
+    const { change_id: _drop, ...ev } = row.evidence
+    return { ...row, evidence: { ...ev, pr_number: n } }
+  }
+  const mountPublished = (trail: unknown[], wsMeta: Record<string, unknown> = {}) => {
+    env.queryData = { cards: ok({ cards: CP_CARDS, counts: {}, arenas: ARENAS, workstreams: { [PUBT]: wsMeta } }), trail: ok({ decisions: [CONSENSUS, ...trail], summary: {} }) }
+    const m = mountPane({ focused: 'sess_demo' })
+    return expandDisclosures(m, m.render(), { cards: true })
+  }
+  const publishCtas = (tree: unknown) => findAll(section(tree, PUBT), byAttr('data-action', 'publish-change')).length
+  const pubBadge = (tree: unknown) => normText(get(section(tree, PUBT), hasClass('fc-sb-badge')))
+
+  test('an already-published exact target offers no Publish CTA or Ready to publish state, even from an older backend', () => {
+    expect([publishCtas(mountPublished([])), pubBadge(mountPublished([]))]).toEqual([1, 'Ready to publish'])
+    for (const tree of [mountPublished([published()]), mountPublished([], { governing_trail: [published()] }), mountPublished([historicalPr(77)])]) {
+      expect(publishCtas(tree)).toBe(0)
+      expect(pubBadge(tree)).not.toBe('Ready to publish')
+    }
+    for (const stale of [published({ is_superseded: true }), published({ result: 'failed' }), published({}, { head_sha: 'b'.repeat(40) }), published({}, { change_id: 0 }), published({}, { change_id: '77' }), historicalPr(0), published({ decision: 'publish_pr' }, { change_id: null, pr_number: 77 })]) {
+      expect(publishCtas(mountPublished([stale]))).toBe(1)
+    }
+  })
+
+  test('a promoted /cards payload renders the PR unit with the 3-section [CI | Reviews | Branch] Merge Gate card', () => {
+    const PR77 = { repo: 'omnim-ai/factonio', number: 77, change_id: 77, url: 'https://github.com/omnim-ai/factonio/pull/77', head_sha: SHA, published: true }
+    const promoted = CP_CARDS.map(c => (c['workstream'] === PUBT ? { ...c, pr: PR77, change: { forge: 'github', change_id: 77, url: PR77.url } } : c))
+    const gate = {
+      repo: 'omnim-ai/factonio', repo_slug: 'omnim-ai-factonio', forge: 'github', change_id: 77, change_ref: '#77', url: PR77.url, state: 'open', head_sha: SHA, ok: true, has_required_checks: true,
+      reviews: { approved: true, unresolved_threads: 0 }, branch: { mergeable: true, behind: false }, ready_to_merge: true, checked_at: '2026-11-25T17:20:00Z', last_ok_at: '2026-11-25T17:20:00Z',
+      ci: { checks: [{ name: 'lint', status: 'pass', optional: false, duration_s: 5 }] },
+    }
+    env.queryData = { cards: ok({ cards: promoted, counts: {}, arenas: ARENAS, workstreams: { [PUBT]: { change_gates: [gate], merged_prs: [] } } }), trail: ok({ decisions: [CONSENSUS, published()], summary: {} }) }
+    const m = mountPane({ focused: 'sess_demo' })
+    const tree = expandDisclosures(m, m.render(), { cards: true })
+    expect(unitsOf(section(tree, PUBT)).map(u => u.key)).toEqual(['pr:omnim-ai/factonio#77'])
+    expect(publishCtas(tree)).toBe(0)
+    const card = get(section(tree, PUBT), hasClass('fc-vf-gate'))
+    expect(get(card, byCls('fc-vf-ck-grid')).props['data-cols']).toBe('3')
+    expect(findAll(card, byCls('fc-vf-ck')).map(h => h.node.props['data-check'])).toEqual(['ci', 'reviews', 'branch'])
+  })
+
   test('the arena ledger header always reads Re-check; the verification panel strip keeps Re-evaluate', () => {
     const m = mountControlPlane()
     let tree = expandDisclosures(m, m.render(), { cards: true })

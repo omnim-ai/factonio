@@ -2,7 +2,7 @@ import type { PluginContext } from '@hermes/plugin-sdk'
 import type { ChangeEvent, MouseEvent, ReactNode, RefObject, SyntheticEvent } from 'react'
 import { copyText, openExternalUrl } from '../../api/host'
 import type { ActionError } from '../../api/queries'
-import { invalidateKeys, useAction } from '../../api/queries'
+import { PUBLISH_INVALIDATE, invalidateKeys, useAction } from '../../api/queries'
 import { host, useQueryClient, useRef, useState } from '../../api/runtime'
 import { Banner } from '../../components/Banner'
 import { ConfirmModal } from '../../components/ConfirmModal'
@@ -195,7 +195,7 @@ export function PublishModal({ ctx, card, target, verification, onClose }: { ctx
     if (res.ok) {
       const n = publishedChangeId(res.result?.change_id)
       host.notify?.({ kind: 'info', message: n ? `Published change #${n}` : 'Published the change' })
-      invalidateKeys(queryClient, [['factonio', 'cards'], ['factonio', 'trail']])
+      invalidateKeys(queryClient, PUBLISH_INVALIDATE)
     }
   }
   const sha = shortSha(target.head_sha)
