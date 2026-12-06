@@ -1940,71 +1940,8 @@ class TestReportSchema(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "requires a schema_version 3"):
                 hr.selected_hooks(repo, None, None)
 
-
-GO_HIDDEN_PY = {
-    "go.mod": "module example.com/fx\n\ngo 1.22\n", "cmd/tool/main.go": "package main\n\nfunc main() {}\n",
-    ".agents/skills/x/s.py": "p.add_parser(\"bogus\")\n", ".config/y/h.c": "int x;\n", "scripts/gen.py": "print(1)\n",
-}
-
-
-class TestInitEmitsV3FieldsAndEmptySetupSteps(unittest.TestCase):
-    """`harness init` writes schema-v3 `runtime` / `cache_env` / `regenerable_dirs`; `"setup_steps": []` is no setup."""
-
-    def _go_repo(self, home: Path) -> Path:
-        repo = home / "fx"
-        repo.mkdir()
-        _git(repo, "init", "-q")
-        for rel, text in GO_HIDDEN_PY.items():
-            _write(repo, rel, text)
-        _commit_all(repo, "initial")
-        return repo
-
-    def test_init_emits_primary_stack_defaults_that_validate(self) -> None:
-        from factonio.harness import bootstrap_verify_harness, check_harness
-
-        with isolated_hermes_home() as home:
-            repo = self._go_repo(home)
-            res = bootstrap_verify_harness(str(repo))
-            self.assertTrue(res["ok"] and res["written"], res.get("error"))
-            data = _load(repo)
-            self.assertEqual((data["stack"], data["runtime"], res["profile"]["secondary_stacks"]),
-                             (["go"], {"runner": "host"}, ["python"]))
-            self.assertEqual(data["cache_env"], res["profile"]["effective_cache_env"])
-            self.assertIn("GOCACHE", data["cache_env"])
-            self.assertEqual(list(data)[4:7], ["stack", "runtime", "cache_env"])
-            self.assertEqual(data["discovered_surfaces"]["cli_commands"], ["tool"])
-            self.assertTrue(check_harness(str(repo))["valid"])
-
-    def test_regenerable_dirs_are_emitted_only_when_a_stack_declares_them(self) -> None:
-        from factonio.harness import bootstrap_verify_harness
-
-        with isolated_hermes_home() as home:
-            repo = _make_repo(home)
-            _write(repo, "package.json", json.dumps({"name": "web"}))
-            _commit_all(repo, "node")
-            dry = bootstrap_verify_harness(str(repo), dry_run=True)
-            manifest = dry["manifest"]
-            self.assertEqual(manifest["regenerable_dirs"], dry["profile"]["effective_regenerable_dirs"])
-            self.assertIn("node_modules", manifest["regenerable_dirs"])
-            bare = home / "bare"
-            _write(bare, "Makefile", "test:\n\ttrue\n")
-            plain = bootstrap_verify_harness(str(bare), dry_run=True)["manifest"]
-            self.assertEqual((plain["stack"], plain["runtime"]), (["make"], {"runner": "host"}))
-            self.assertNotIn("cache_env", plain)
-            self.assertNotIn("regenerable_dirs", plain)
-
-    def test_prior_declarations_win_on_force(self) -> None:
-        from factonio.harness import bootstrap_verify_harness
-
-        with isolated_hermes_home() as home:
-            repo = self._go_repo(home)
-            self.assertTrue(bootstrap_verify_harness(str(repo))["written"])
-            mine = {"runtime": {"runner": "host"}, "cache_env": {"GOCACHE": "{cache_dir}/mine"},
-                    "regenerable_dirs": ["out"]}
-            _save(repo, {**_load(repo), **mine})
-            res = bootstrap_verify_harness(str(repo), force=True)
-            self.assertTrue(res["ok"] and res["written"], res.get("error"))
-            self.assertEqual({k: _load(repo)[k] for k in mine}, mine)
+class TestEmptySetupSteps(unittest.TestCase):
+    """`"setup_steps": []` validates and behaves like an omitted key (no setup runs)."""
 
     def test_empty_setup_steps_validates_and_runs_no_setup(self) -> None:
         from factonio.harness import check_harness

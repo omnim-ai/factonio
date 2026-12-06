@@ -370,6 +370,68 @@ def _arch_check(repo: Path) -> tuple[int, str]:
     return proc.returncode, proc.stdout
 
 
+GO_HIDDEN_PY = {
+    "go.mod": "module example.com/fx\n\ngo 1.22\n", "cmd/tool/main.go": "package main\n\nfunc main() {}\n",
+    ".agents/skills/x/s.py": "p.add_parser(\"bogus\")\n", ".config/y/h.c": "int x;\n", "scripts/gen.py": "print(1)\n",
+}
+
+
+class TestInitEmitsV3Fields(unittest.TestCase):
+    """`harness init` writes schema-v3 `runtime` / `cache_env` / `regenerable_dirs` for the primary stacks."""
+
+    @staticmethod
+    def _manifest(repo: Path) -> dict[str, Any]:
+        return json.loads((repo / ".factonio" / "harness.json").read_text(encoding="utf-8"))
+
+    def _go_repo(self, home: Path) -> Path:
+        return _new_repo(home, GO_HIDDEN_PY, name="fx")
+
+    def test_init_emits_primary_stack_defaults_that_validate(self) -> None:
+        from factonio.harness import bootstrap_verify_harness, check_harness
+
+        with isolated_hermes_home() as home:
+            repo = self._go_repo(home)
+            res = bootstrap_verify_harness(str(repo))
+            self.assertTrue(res["ok"] and res["written"], res.get("error"))
+            data = self._manifest(repo)
+            self.assertEqual((data["stack"], data["runtime"], res["profile"]["secondary_stacks"]),
+                             (["go"], {"runner": "host"}, ["python"]))
+            self.assertEqual(data["cache_env"], res["profile"]["effective_cache_env"])
+            self.assertIn("GOCACHE", data["cache_env"])
+            self.assertEqual(list(data)[4:7], ["stack", "runtime", "cache_env"])
+            self.assertEqual(data["discovered_surfaces"]["cli_commands"], ["tool"])
+            self.assertTrue(check_harness(str(repo))["valid"])
+
+    def test_regenerable_dirs_are_emitted_only_when_a_stack_declares_them(self) -> None:
+        from factonio.harness import bootstrap_verify_harness
+
+        with isolated_hermes_home() as home:
+            repo = _new_repo(home, {**LEGACY_PY, "package.json": json.dumps({"name": "web"})})
+            dry = bootstrap_verify_harness(str(repo), dry_run=True)
+            manifest = dry["manifest"]
+            self.assertEqual(manifest["regenerable_dirs"], dry["profile"]["effective_regenerable_dirs"])
+            self.assertIn("node_modules", manifest["regenerable_dirs"])
+            bare = _new_repo(home, {"Makefile": "test:\n\ttrue\n"}, name="bare")
+            plain = bootstrap_verify_harness(str(bare), dry_run=True)["manifest"]
+            self.assertEqual((plain["stack"], plain["runtime"]), (["make"], {"runner": "host"}))
+            self.assertNotIn("cache_env", plain)
+            self.assertNotIn("regenerable_dirs", plain)
+
+    def test_prior_declarations_win_on_force(self) -> None:
+        from factonio.harness import bootstrap_verify_harness
+
+        with isolated_hermes_home() as home:
+            repo = self._go_repo(home)
+            self.assertTrue(bootstrap_verify_harness(str(repo))["written"])
+            mine = {"runtime": {"runner": "host"}, "cache_env": {"GOCACHE": "{cache_dir}/mine"},
+                    "regenerable_dirs": ["out"]}
+            path = repo / ".factonio" / "harness.json"
+            path.write_text(json.dumps({**self._manifest(repo), **mine}), encoding="utf-8")
+            res = bootstrap_verify_harness(str(repo), force=True)
+            self.assertTrue(res["ok"] and res["written"], res.get("error"))
+            self.assertEqual({k: self._manifest(repo)[k] for k in mine}, mine)
+
+
 class TestScaffoldingRunnability(unittest.TestCase):
     """Fix round 1: only an installed, configured and runnable native check becomes a required hook."""
 

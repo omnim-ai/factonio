@@ -12,7 +12,7 @@ from typing import Any
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
-from tests._harness_fixtures import _commit_all, _git, _write, start_approval_stub
+from tests._harness_fixtures import _commit_all, _git, _make_repo, _write, start_approval_stub
 
 if str(PLUGIN_ROOT / "src") not in sys.path:
     sys.path.insert(0, str(PLUGIN_ROOT / "src"))
@@ -630,6 +630,39 @@ class TestSurfaceDiscovery(unittest.TestCase):
             no_root = _profile(_repo(home, "work", {k: v for k, v in files.items() if k != "go.mod"}))
         self.assertEqual(profile["cli_sources"], {"svcctl": "svc/cmd/svcctl/main.go", "tzs": "cmd/tzs/flags.go"})
         self.assertEqual(no_root["cli_sources"], {"svcctl": "svc/cmd/svcctl/main.go"})
+
+    def test_hidden_directory_files_never_add_stacks_routes_or_cli_commands(self) -> None:
+        from factonio.harness import bootstrap_verify_harness, detect_repo_profile
+        from factonio.harness.detect import is_hidden_scan_path, split_extension_stacks
+
+        for rel, hidden in ((".agents/x.py", True), ("a/.hermes/b/c.go", True), (".gitlab-ci.yml", False),
+                            ("src/.eslintrc.js", False), ("src/a.py", False), ("..x/y.rs", True)):
+            self.assertIs(is_hidden_scan_path(rel), hidden, rel)
+        self.assertEqual(split_extension_stacks(["go", "make"], ["python", "go", "python"]),
+                         (["go", "make"], ["python"]))
+        self.assertEqual(split_extension_stacks(["make", "github-actions"], ["python", "cpp"]),
+                         (["make", "github-actions", "python", "cpp"], []))
+        hidden_files = {
+            ".agents/skills/x/s.py": "@app.get('/hidden')\ndef h():\n    pass\n\nsub.add_parser('bogus')\n",
+            ".hermes/plugins/p/server.ts": "app.post('/ts-hidden', h)\n", ".config/y/h.c": "int x;\n",
+            "svc/.claude/tool.rs": '#[command(name = "rhidden")]\n', ".web/app/api/z/route.ts": "export {}\n",
+            ".codex/main.go": 'var c = &cobra.Command{Use: "gohidden"}\n',
+        }
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            base = detect_repo_profile(repo)
+            for rel, text in hidden_files.items():
+                _write(repo, rel, text)
+            _commit_all(repo, "hidden")
+            profile = detect_repo_profile(repo)
+            for key in ("stack", "secondary_stacks", "routes", "route_sources", "cli_commands", "cli_sources"):
+                self.assertEqual(profile[key], base[key], key)
+            for rel in hidden_files:
+                self.assertIn(rel, profile["source_files"])
+            manifest = bootstrap_verify_harness(str(repo), dry_run=True)["manifest"]
+        scenarios = [s for f in manifest["feature_map"] for s in f["scenarios"]]
+        self.assertFalse([s for s in scenarios if "hidden" in s or "bogus" in s], scenarios)
+        self.assertEqual(manifest["stack"], ["python", "github-actions"])
 
 
 class TestUncappedGitDiscovery(unittest.TestCase):

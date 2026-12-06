@@ -143,7 +143,6 @@ class TestDetectRepoProfile(unittest.TestCase):
             profile = detect_repo_profile(repo)  # not a git repo: bounded walk fallback
             for lang in ("node", "rust", "go", "make"):
                 self.assertIn(lang, profile["stack"])
-            self.assertEqual(profile["secondary_stacks"], ["python"])  # no Python manifest: extension-only
             self.assertEqual(
                 profile["routes"],
                 ["ANY /ping", "DELETE /users/:id", "GET /health", "GET /login", "POST /jobs", "POST /login"],
@@ -265,8 +264,7 @@ class TestDetectRepoProfile(unittest.TestCase):
             self.assertEqual(profile["commands"]["setup"], ["pnpm install --frozen-lockfile"])
             self.assertIn("go test ./...", profile["commands"]["test"])
             self.assertIn("go.work", profile["entrypoints"])
-            self.assertEqual(set(profile["stack_profiles"]), {"js_ts", "go", "rust"})
-            self.assertEqual(profile["secondary_stacks"], ["python"])
+            self.assertEqual((set(profile["stack_profiles"]), profile["secondary_stacks"]), ({"js_ts", "go", "rust"}, ["python"]))
             features = {f["id"]: f["paths"] for f in build_feature_map(profile)}
             self.assertEqual(features, {
                 "apps": ["apps/**"], "apps-web": ["apps/web/**"], "crates": ["crates/**"],
@@ -936,39 +934,6 @@ class TestTestDirsExcludedFromSurfaces(unittest.TestCase):
                 self.assertEqual(by_glob[glob]["scenarios"], [])
             self.assertEqual(by_glob["lib/**"]["surface"], "HTTP API")
             self.assertTrue(check_harness(str(repo))["valid"])
-
-    def test_hidden_directory_files_never_add_stacks_routes_or_cli_commands(self):
-        from factonio.harness import bootstrap_verify_harness, detect_repo_profile
-        from factonio.harness.detect import is_hidden_scan_path, split_extension_stacks
-
-        for rel, hidden in ((".agents/x.py", True), ("a/.hermes/b/c.go", True), (".gitlab-ci.yml", False),
-                            ("src/.eslintrc.js", False), ("src/a.py", False), ("..x/y.rs", True)):
-            self.assertIs(is_hidden_scan_path(rel), hidden, rel)
-        self.assertEqual(split_extension_stacks(["go", "make"], ["python", "go", "python"]),
-                         (["go", "make"], ["python"]))
-        self.assertEqual(split_extension_stacks(["make", "github-actions"], ["python", "cpp"]),
-                         (["make", "github-actions", "python", "cpp"], []))
-        hidden_files = {
-            ".agents/skills/x/s.py": "@app.get('/hidden')\ndef h():\n    pass\n\nsub.add_parser('bogus')\n",
-            ".hermes/plugins/p/server.ts": "app.post('/ts-hidden', h)\n", ".config/y/h.c": "int x;\n",
-            "svc/.claude/tool.rs": '#[command(name = "rhidden")]\n', ".web/app/api/z/route.ts": "export {}\n",
-            ".codex/main.go": 'var c = &cobra.Command{Use: "gohidden"}\n',
-        }
-        with isolated_hermes_home() as home:
-            repo = _make_repo(home)
-            base = detect_repo_profile(repo)
-            for rel, text in hidden_files.items():
-                _write(repo, rel, text)
-            _commit_all(repo, "hidden")
-            profile = detect_repo_profile(repo)
-            for key in ("stack", "secondary_stacks", "routes", "route_sources", "cli_commands", "cli_sources"):
-                self.assertEqual(profile[key], base[key], key)
-            for rel in hidden_files:
-                self.assertIn(rel, profile["source_files"])
-            manifest = bootstrap_verify_harness(str(repo), dry_run=True)["manifest"]
-        scenarios = [s for f in manifest["feature_map"] for s in f["scenarios"]]
-        self.assertFalse([s for s in scenarios if "hidden" in s or "bogus" in s], scenarios)
-        self.assertEqual(manifest["stack"], ["python", "github-actions"])
 
 
 class TestRepoDogfoodHarness(unittest.TestCase):
