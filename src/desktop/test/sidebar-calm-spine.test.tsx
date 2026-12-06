@@ -3,7 +3,7 @@
 // breakdown (the blocking check group holds, validated head SHA), the live Merge Gate card carries CI, and popover
 // card rows keep a chevron.
 import { describe, expect, test } from 'bun:test'
-import type { HostNode, Mounted } from './harness'
+import type { HostNode, Mounted, QueryAnswer } from './harness'
 import { byAttr, byCls, env, expandDisclosures, find, findAll, fire, get, hasCls, keydown, makeStorage, mountPane, must, normText, selectStage, textContent, unitByKey } from './harness'
 import { STYLES } from '../styles/styles'
 
@@ -687,6 +687,97 @@ describe('collapsed Two-Line Signal Header', () => {
   })
 })
 
+
+describe('collapsed Done completion duration', () => {
+  // The spec's golden parity vector: wall 1290s (21m 30s), active 1100s; cards alone 1231s (20m 31s).
+  const GOLD = [
+    c({ id: 'd', phase: 'define', title: '[define] x', created_at: 1796572669, completed_at: 1796572900, active_duration_seconds: 200 }),
+    c({ id: 'b', phase: 'implement', title: '[implement] x', pr: pr(90), created_at: 1796573000, completed_at: 1796573700, active_duration_seconds: 900 }),
+    c({ id: 'v', phase: 'verify-diff', verdict: 'pass', title: '[verify-diff] x', pr: pr(90), parents: ['b'], created_at: 1796573710, completed_at: 1796573900, active_duration_seconds: null }),
+  ]
+  const land = (id: string, ts: string, o: Record<string, unknown> = {}) => ({ id, ts, workstream: T, decision: 'land_change', result: 'merged', ...o })
+  const ROWS = [land('t1', '2026-12-06T16:19:19.989415Z'), land('t2', '2026-12-06T17:20:00Z', { is_superseded: true }), land('t3', '2026-12-06T17:20:00Z', { result: 'blocked' })]
+  const MERGED = { merged_prs: [{ repo: 'acme/api', number: 90 }] }
+  const FULL = { text: '21m 30s', title: 'Wall 21m 30s · Active 18m 20s' }
+  const section = (tree: unknown) => get(tree, n => n.type === 'section', 'workstream')
+  // The collapsed (or open) workstream's duration element and Row 2 right-slot order.
+  function durationOf(m: Mounted) {
+    const sec = section(m.render())
+    const right = find(sec, byCls('fc-sb-ws-r2-right'))
+    const dur = find(sec, byCls('fc-sb-ws-dur'))
+    return {
+      open: sec.props['data-open'],
+      dur: dur ? { text: normText(dur.node), title: dur.node.props['title'], role: dur.node.props['data-role'] } : null,
+      right: right ? findAll(right.node, () => true).filter(h => h.anc.length === 1).map(h => String(h.node.props['className'])) : null,
+    }
+  }
+  function legacy(cards: unknown[], trail: QueryAnswer, meta: Record<string, unknown> = MERGED, kind = 'refactor'): Mounted {
+    env.queryData = {
+      cards: { data: { cards, workstreams: { [T]: { kind, max_retries: 3, merged_prs: [], mechanical_verifications: [], ...meta } } }, isLoading: false, isError: false },
+      trail,
+    }
+    return mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo' })
+  }
+  const trailOk = (decisions: unknown[]) => ({ data: { decisions }, isLoading: false, isError: false })
+  function summary(row: Record<string, unknown>): Mounted {
+    env.queryData = {
+      workstreams: { data: { workstreams: [{ workstream: T, repo: 'acme/api', mode: 'refactor', state: 'completed', planned_units: 1, card_count: 3, running_count: 0, framing: { define: 'done', design: null }, units: [{ key: 'pr:acme/api#90', kind: 'pr', title: 'x', state: 'merged', badge: 'Merged', tone: 'ok', merged: true, is_complete: true }], ...row }], counts: {} }, isLoading: false, isError: false },
+      'workstream-cards': () => ({ data: undefined, isLoading: true, isError: false }),
+      trail: trailOk([]),
+    }
+    return mountPane({ storage: makeStorage({}), focused: 'sess_demo' })
+  }
+
+  test('legacy and summary paths render the identical duration last in Row 2, right of the quiet mode label', () => {
+    const want = { open: 'false', dur: { ...FULL, role: 'ws-duration' }, right: ['fc-sb-mode fc-sb-mode--quiet', 'fc-sb-ws-dur'] }
+    expect(durationOf(legacy(GOLD, trailOk(ROWS)))).toEqual(want)
+    expect(durationOf(legacy(GOLD, trailOk([]), { ...MERGED, governing_trail: ROWS }))).toEqual(want)
+    expect(durationOf(summary({ completion_wall_seconds: 1290, completion_active_seconds: 1100 }))).toEqual(want)
+  })
+
+  test('legacy rows: an empty trail counts cards only; an unknown trail (loading, failed or null governing_trail) hides it', () => {
+    expect(durationOf(legacy(GOLD, trailOk([]))).dur).toEqual({ text: '20m 31s', title: 'Wall 20m 31s · Active 18m 20s', role: 'ws-duration' })
+    expect(durationOf(legacy(GOLD, { data: undefined, isLoading: true, isError: false })).dur).toBeNull()
+    expect(durationOf(legacy(GOLD, { data: undefined, isLoading: false, isError: true })).dur).toBeNull()
+    expect(durationOf(legacy(GOLD, trailOk(ROWS), { ...MERGED, governing_trail: null })).dur).toBeNull()
+    const noActive = GOLD.map(card => ({ ...card, active_duration_seconds: null }))
+    expect(durationOf(legacy(noActive, trailOk(ROWS))).dur).toEqual({ text: '21m 30s', title: 'Wall 21m 30s', role: 'ws-duration' })
+  })
+
+  test('summary rows without valid completion keys omit the element cleanly (no dash, no empty span)', () => {
+    for (const row of [{}, { completion_wall_seconds: null }, { completion_wall_seconds: -1 }, { completion_wall_seconds: '1290' }, { completion_wall_seconds: true }]) {
+      const m = summary(row)
+      expect(durationOf(m)).toEqual({ open: 'false', dur: null, right: ['fc-sb-mode fc-sb-mode--quiet'] })
+      expect(textContent(get(section(m.render()), byCls('fc-sb-ws-r2')))).not.toContain('—')
+    }
+    expect(durationOf(summary({ completion_wall_seconds: 1290, completion_active_seconds: 'x' })).dur).toEqual({ text: '21m 30s', title: 'Wall 21m 30s', role: 'ws-duration' })
+  })
+
+  test('only collapsed Done workstreams show it: never while running, waiting or expanded', () => {
+    const running = [...GOLD, c({ id: 'b2', phase: 'implement', status: 'running', title: '[implement] y', pr: pr(91), created_at: 1796573800 })]
+    expect(durationOf(legacy(running, trailOk(ROWS))).dur).toBeNull()
+    expect(durationOf(legacy(GOLD, trailOk(ROWS), { ...MERGED, planned_units: 3 })).dur).toBeNull()
+    expect(durationOf(summary({ state: 'active', completion_wall_seconds: 1290, units: [] })).dur).toBeNull()
+    const m = legacy(GOLD, trailOk(ROWS))
+    fire(find(m.render(), byAttr('data-action', 'toggle-ws')))
+    expect(durationOf(m)).toEqual({ open: 'true', dur: null, right: null })
+  })
+
+  test('a finished unitless investigation shows its duration next to the framing note', () => {
+    const inv = [c({ id: 'iv', phase: 'define', title: '[define] spike', created_at: 1796572669, completed_at: 1796572711, active_duration_seconds: 40 })]
+    const h = durationOf(legacy(inv, trailOk([]), { read_only: true, report_path: '/runs/x/investigation.md', report_exists: true }, 'investigate'))
+    expect(h).toEqual({ open: 'false', dur: { text: '42s', title: 'Wall 42s · Active 40s', role: 'ws-duration' }, right: ['fc-sb-mode fc-sb-mode--quiet', 'fc-sb-ws-dur'] })
+  })
+
+  test('calm tabular styling that never hides or shrinks at narrow pane widths', () => {
+    const css = STYLES.replace(/\/\*[\s\S]*?\*\//g, '')
+    const rule = (sel: string) => css.match(new RegExp(`(?:^|\\n)${sel.replace(/[.()>:-]/g, '\\$&')} \\{([^}]*)\\}`))?.[1] ?? ''
+    expect(rule('.fc-sb-ws-dur')).toBe(' flex: none; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10.5px; color: var(--ui-text-secondary); white-space: nowrap; ')
+    expect(rule('.fc-sb-ws-r2-right:has(> .fc-sb-ws-dur)')).toBe(' flex-shrink: 0; ')
+    // No container / media rule ever hides, clips or shrinks it.
+    expect(css.match(/[^{}]*fc-sb-ws-dur[^{]*\{[^}]*\}/g)?.map(r => r.trim())).toEqual([`.fc-sb-ws-r2-right:has(> .fc-sb-ws-dur) {${rule('.fc-sb-ws-r2-right:has(> .fc-sb-ws-dur)')}}`, `.fc-sb-ws-dur {${rule('.fc-sb-ws-dur')}}`])
+  })
+})
 
 // --- Option A Inline Ledger (framing) and footer-less card rows ----------------------------------
 

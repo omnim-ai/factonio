@@ -843,6 +843,8 @@ select.fc-input { padding: 0 22px 0 8px; }
 .fc-sb-ws-r2-right { flex: 0 1 auto; min-width: 0; overflow: hidden; margin-left: auto; display: inline-flex; align-items: center; gap: 11px; }
 .fc-sb-ws-breakdown { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 10.5px; font-weight: 400; color: var(--ui-text-tertiary); white-space: nowrap; }
 @container fc-sb (max-width: 370px) { .fc-sb-ws-breakdown { display: none; } }
+.fc-sb-ws-r2-right:has(> .fc-sb-ws-dur) { flex-shrink: 0; }
+.fc-sb-ws-dur { flex: none; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10.5px; color: var(--ui-text-secondary); white-space: nowrap; }
 @container fc-sb (max-width: 285px) { .fc-sb-ws-seg { width: 9px; } .fc-sb-ws-unit-word { display: none; } }
 .fc-sb-attn-text { color: var(--fc-sb-danger-text); font-weight: 600; }
 .fc-sb-tone-done { color: var(--fc-sb-success-text); }
@@ -3944,6 +3946,53 @@ function cardRowDurationView(card, anchorMs, nowMs) {
     text: at(startedDurationSeconds(card?.status, card?.active_duration_seconds, card?.elapsed_seconds)),
     title: `Active ${at(card?.active_duration_seconds)} · Wall ${at(card?.elapsed_seconds)}`
   };
+}
+var LANDING_DECISIONS = new Set(["land_change", "merge_pr"]);
+var ISO_WITH_OFFSET = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/;
+function mergedLandingMs(row, vetoed) {
+  if (row.is_superseded === true || vetoed.has(row.id))
+    return null;
+  if (!LANDING_DECISIONS.has(String(row.decision)) || row.result !== "merged")
+    return null;
+  return typeof row.ts === "string" && ISO_WITH_OFFSET.test(row.ts) ? trailMs(row.ts) : null;
+}
+function completionEndMs(cards, rows) {
+  let end = null;
+  for (const c of cards) {
+    const done = positiveTs(c.completed_at);
+    if (done !== null)
+      end = Math.max(end ?? done * 1000, done * 1000);
+  }
+  const vetoed = supersededIds(rows);
+  for (const row of rows) {
+    const ms = mergedLandingMs(row, vetoed);
+    if (ms !== null)
+      end = Math.max(end ?? ms, ms);
+  }
+  return end;
+}
+function completionActiveSeconds(cards) {
+  let sum = null;
+  for (const c of cards) {
+    const active = durationOrNull(c.active_duration_seconds);
+    if (active !== null)
+      sum = (sum ?? 0) + active;
+  }
+  return sum === null ? null : Math.floor(sum);
+}
+function workstreamCompletion(cards, rows) {
+  let start = null;
+  for (const c of cards) {
+    const created = positiveTs(c.created_at);
+    if (created !== null)
+      start = Math.min(start ?? created, created);
+  }
+  const end = rows === null ? null : completionEndMs(cards, rows);
+  const wallSeconds = start === null || end === null ? null : Math.floor(Math.max(0, end - start * 1000) / 1000);
+  return { wallSeconds, activeSeconds: completionActiveSeconds(cards) };
+}
+function summaryCompletion(ws) {
+  return { wallSeconds: durationOrNull(ws.completion_wall_seconds), activeSeconds: durationOrNull(ws.completion_active_seconds) };
 }
 
 // src/desktop/pure/vendor.ts
@@ -11620,7 +11669,7 @@ function summaryCollapsedHeader(ws) {
   if (!Object.hasOwn(ws, "created_at"))
     units.reverse();
   const part = { units, sharedCards: [], framing };
-  const view = collapsedWorkstreamHeader({ wsState: state, wsCards: [], part, mode, meta: ws, humanBadge: summaryHumanBadge(ws), sharedAttention: ws.shared_attention, strayRunning: ws.has_stray_running === true });
+  const view = collapsedWorkstreamHeader({ wsState: state, wsCards: [], part, mode, meta: ws, humanBadge: summaryHumanBadge(ws), sharedAttention: ws.shared_attention, strayRunning: ws.has_stray_running === true, completion: summaryCompletion(ws) });
   return {
     workstream,
     view,
@@ -11844,7 +11893,15 @@ function collapsedFramingNote(framing, mode, reportExists) {
 function collapsedWorkstreamHeader(i) {
   const mode = i.mode?.mode;
   const progress = collapsedWorkstreamProgress(i.part.units, validPlannedUnits(i.meta, mode), mode);
-  return { status: collapsedWorkstreamStatus(i), progress, note: progress.totalUnits === 0 ? collapsedFramingNote(i.part.framing, mode, i.mode?.reportExists) : null };
+  const status = collapsedWorkstreamStatus(i);
+  return { status, progress, note: progress.totalUnits === 0 ? collapsedFramingNote(i.part.framing, mode, i.mode?.reportExists) : null, duration: completionDuration(status, i.completion) };
+}
+function completionDuration(status, completion) {
+  const wall = completion?.wallSeconds ?? null;
+  if (status.text !== "Done" || wall === null)
+    return null;
+  const active = completion?.activeSeconds ?? null;
+  return { text: fmtDur(wall), title: active === null ? `Wall ${fmtDur(wall)}` : `Wall ${fmtDur(wall)} · Active ${fmtDur(active)}` };
 }
 
 // src/desktop/pure/framing.ts
@@ -14055,7 +14112,7 @@ function progressGroup(p) {
     ]
   }, "l");
 }
-function signalRow({ progress, note }, mode) {
+function signalRow({ progress, note, duration }, mode) {
   return /* @__PURE__ */ jsx36("span", {
     className: "fc-sb-ws-r2",
     children: [
@@ -14065,13 +14122,22 @@ function signalRow({ progress, note }, mode) {
       }, "l"),
       /* @__PURE__ */ jsx36("span", {
         className: "fc-sb-ws-r2-right",
-        children: [progress.breakdown ? /* @__PURE__ */ jsx36("span", {
-          className: "fc-sb-ws-breakdown",
-          children: progress.breakdown
-        }, "k") : null, /* @__PURE__ */ jsx36(ModePill, {
-          mode,
-          quiet: true
-        }, "m")]
+        children: [
+          progress.breakdown ? /* @__PURE__ */ jsx36("span", {
+            className: "fc-sb-ws-breakdown",
+            children: progress.breakdown
+          }, "k") : null,
+          /* @__PURE__ */ jsx36(ModePill, {
+            mode,
+            quiet: true
+          }, "m"),
+          duration ? /* @__PURE__ */ jsx36("span", {
+            className: "fc-sb-ws-dur",
+            "data-role": "ws-duration",
+            title: duration.title,
+            children: duration.text
+          }, "d") : null
+        ]
       }, "r")
     ]
   }, "r2");
@@ -17087,6 +17153,10 @@ function workstreamParts(ws, ui) {
   const part = spinePartition(partitionWorkstreamUnits(ws.wsCards, ws.visible, workstreamMeta(ui.workstreams, ws.workstream), trailRows || wsTrail, panels));
   return { wsTrail, trailRows, panels, part };
 }
+function completionTrail(meta, trailRows) {
+  const gov = governingTrailFromMeta(meta);
+  return gov.present ? withLoadedTrail(gov.rows, trailRows) : trailRows;
+}
 function reportOpener(mode, workstream, open) {
   return mode.mode === "investigate" && workstream ? open : null;
 }
@@ -17322,7 +17392,7 @@ function WorkstreamSection({ ctx, ws: wsIn, ui, archive, stale }) {
   const subtitle = collapsedWorkstreamAttentionSubtitle({ open, state: ws.state, wsCards: ws.wsCards, meta: workstreamMeta(ui.workstreams, ws.workstream), units: part.units, panels });
   const meta = workstreamMeta(ui.workstreams, ws.workstream);
   const humanBadge = initiativeBadge(wsBadge(ws, canPublish, awaitsDesign, meta, trailRows || wsTrail));
-  const view = collapsedWorkstreamHeader({ wsState: ws.state, wsCards: ws.wsCards, part, mode, meta, humanBadge });
+  const view = collapsedWorkstreamHeader({ wsState: ws.state, wsCards: ws.wsCards, part, mode, meta, humanBadge, completion: workstreamCompletion(ws.wsCards, completionTrail(meta, trailRows)) });
   const head = InitiativeHeader({ ws, open, bodyId, view, mode, archive: archive.trigger, displayName, fallbackName, subtitle, onToggle: () => ui.setWsOpen({ ...ui.wsOpen, [key]: !open }) });
   if (archive.confirm)
     head.push(archive.confirm);

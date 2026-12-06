@@ -1,9 +1,10 @@
 // Optimistic running-card timers: a running card's server-reported duration advances 1s per second
 // of client time since the `/cards` snapshot arrived (`dataUpdatedAt`), so no client/server clock
 // skew leaks in. Deterministic: every clock read arrives as an explicit `nowMs`.
-import type { Card } from '../types/domain'
+import type { Card, TrailDecision, WorkstreamSummary } from '../types/domain'
 import { durationOrNull } from './checkTimers'
-import { fmtDur } from './formatters'
+import { fmtDur, trailMs } from './formatters'
+import { supersededIds } from './trail'
 
 type TimedCard = Pick<Card, 'status' | 'active_duration_seconds' | 'elapsed_seconds'>
 
@@ -82,4 +83,64 @@ export function cardRowDurationView(card: TimedCard | null | undefined, anchorMs
     text: at(startedDurationSeconds(card?.status, card?.active_duration_seconds, card?.elapsed_seconds)),
     title: `Active ${at(card?.active_duration_seconds)} · Wall ${at(card?.elapsed_seconds)}`
   }
+}
+
+/** A finished Workstream's wall-clock and summed active seconds (null: unknown, so nothing renders). */
+export interface WorkstreamCompletion {
+  readonly wallSeconds: number | null
+  readonly activeSeconds: number | null
+}
+
+type CompletionCard = Pick<Card, 'created_at' | 'completed_at' | 'active_duration_seconds'>
+
+const LANDING_DECISIONS = new Set(['land_change', 'merge_pr'])
+// ISO-8601 with an explicit `Z` / `±HH:MM` offset; an offset-less `ts` would parse as local time.
+const ISO_WITH_OFFSET = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/
+
+// The whole-ms time of an unsuperseded merged landing row, else null.
+function mergedLandingMs(row: TrailDecision, vetoed: Set<unknown>): number | null {
+  if (row.is_superseded === true || vetoed.has(row.id)) return null
+  if (!LANDING_DECISIONS.has(String(row.decision)) || row.result !== 'merged') return null
+  return typeof row.ts === 'string' && ISO_WITH_OFFSET.test(row.ts) ? trailMs(row.ts) : null
+}
+
+function completionEndMs(cards: readonly CompletionCard[], rows: readonly TrailDecision[]): number | null {
+  let end: number | null = null
+  for (const c of cards) {
+    const done = positiveTs(c.completed_at)
+    if (done !== null) end = Math.max(end ?? done * 1000, done * 1000)
+  }
+  const vetoed = supersededIds(rows)
+  for (const row of rows) {
+    const ms = mergedLandingMs(row, vetoed)
+    if (ms !== null) end = Math.max(end ?? ms, ms)
+  }
+  return end
+}
+
+function completionActiveSeconds(cards: readonly CompletionCard[]): number | null {
+  let sum: number | null = null
+  for (const c of cards) {
+    const active = durationOrNull(c.active_duration_seconds)
+    if (active !== null) sum = (sum ?? 0) + active
+  }
+  return sum === null ? null : Math.floor(sum)
+}
+
+/** The measurement contract (spec `completion duration`): wall = floor((latest card `completed_at` or unsuperseded
+ *  merged landing `ts`) - earliest card `created_at`); an unknown (null) trail hides wall, an empty one counts cards only. */
+export function workstreamCompletion(cards: readonly CompletionCard[], rows: readonly TrailDecision[] | null): WorkstreamCompletion {
+  let start: number | null = null
+  for (const c of cards) {
+    const created = positiveTs(c.created_at)
+    if (created !== null) start = Math.min(start ?? created, created)
+  }
+  const end = rows === null ? null : completionEndMs(cards, rows)
+  const wallSeconds = start === null || end === null ? null : Math.floor(Math.max(0, end - start * 1000) / 1000)
+  return { wallSeconds, activeSeconds: completionActiveSeconds(cards) }
+}
+
+/** A `GET /workstreams` summary's completion keys; absent or invalid (null, negative, non-finite, bool, string) read null. */
+export function summaryCompletion(ws: Pick<WorkstreamSummary, 'completion_wall_seconds' | 'completion_active_seconds'>): WorkstreamCompletion {
+  return { wallSeconds: durationOrNull(ws.completion_wall_seconds), activeSeconds: durationOrNull(ws.completion_active_seconds) }
 }

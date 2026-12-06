@@ -4,9 +4,10 @@ import {
   UNIT_STAGES, checksTone, defaultUnitStage, flowUrgentPhases, gateTone, hotAttention, isUnitStage, laneMarks, framingStrip, retryChip,
   SIDEBAR_FILTERS, initiativeBadge, shouldShowPanelQuote, sidebarCards, sidebarCardsRequest, spinePartition, splitTone, stageOfPhase, stageTone, unitGitKind, unitGitTone,
   standardVerifyMark, verifyCellMarks, workstreamFilterCounts, calloutKindLabel, isFramingRunning, shouldHideCardPrLink, shouldInlinePanelFooter, verdictLabel,
-  COLLAPSED_STATUS_LABELS, collapsedFramingNote, collapsedWorkstreamHeader, collapsedWorkstreamProgress, collapsedWorkstreamStatus, unitSegmentTone, validPlannedUnits,
+  COLLAPSED_STATUS_LABELS, collapsedFramingNote, completionDuration, collapsedWorkstreamHeader, collapsedWorkstreamProgress, collapsedWorkstreamStatus, unitSegmentTone, validPlannedUnits,
   canonicalSidebarPayload, filterWorkstreamSummaries, isWorkstreamsSummaryPayload, shouldFallbackToCards, sidebarWorkstreamsRequest, summaryCollapsedHeader, summaryFilterCounts, summaryHasLiveChecks, workstreamCardsRequest,
 } from './sidebar'
+import type { WorkstreamCompletion } from './cardTimers'
 import type { CollapsedHeaderInput, CollapsedStatusText, CollapsedUnit, LaneMark, StageTone } from './sidebar'
 import { groupWorkstreams, partitionWorkstreamUnits, wsBadge } from './workstreams'
 import type { Card, LooseCard, PanelLane, Unit, WorkstreamPanel, WorkstreamSummary, WorkstreamUnits } from '../types/domain'
@@ -1003,5 +1004,35 @@ describe('newest-first sidebar order (Workstreams, Units, summaries)', () => {
     expect(segs({ units: [MERGED_SU, BUILDING_SU] })).toEqual(expected)
     expect(segs({ created_at: 10, units: [BUILDING_SU, MERGED_SU] })).toEqual(expected)
     expect(segs({ created_at: null, units: [BUILDING_SU, MERGED_SU] })).toEqual(expected)
+  })
+})
+
+describe('collapsed completion duration', () => {
+  const GOLD = { wallSeconds: 1290, activeSeconds: 1100 }
+  const dur = (o: HeadIn, completion: WorkstreamCompletion | null) => collapsedWorkstreamHeader({ ...hin(o), completion }).duration
+  test('only a Done workstream with a known wall time shows it; the tooltip adds Active when known', () => {
+    expect(dur({ units: [MERGED_U] }, GOLD)).toEqual({ text: '21m 30s', title: 'Wall 21m 30s · Active 18m 20s' })
+    expect(dur({ units: [MERGED_U] }, { wallSeconds: 1290, activeSeconds: null })).toEqual({ text: '21m 30s', title: 'Wall 21m 30s' })
+    expect(dur({ units: [MERGED_U] }, { wallSeconds: 0, activeSeconds: 0 })).toEqual({ text: '0s', title: 'Wall 0s · Active 0s' })
+    expect(dur({ units: [MERGED_U] }, { wallSeconds: null, activeSeconds: 1100 })).toBeNull()
+    expect(dur({ units: [MERGED_U] }, null)).toBeNull()
+    expect(collapsedWorkstreamHeader(hin({ units: [MERGED_U] })).duration).toBeNull()
+    // Needs you, Attention, In progress and Waiting never show it.
+    for (const o of [{ humanBadge: { text: 'Needs reply' } }, { units: [REJECTED_U] }, { units: [BUILDING_U] }, { units: [CI_U] }, { wsState: 'active' }]) {
+      expect(dur(o, GOLD)).toBeNull()
+    }
+  })
+  test('a unitless completed workstream (a finished investigation) shows it from its cards alone', () => {
+    expect(dur({ wsMode: 'investigate', define: 'done', report: true }, { wallSeconds: 42, activeSeconds: null })).toEqual({ text: '42s', title: 'Wall 42s' })
+    expect(completionDuration({ text: 'Done', tone: 'ok', running: false }, { wallSeconds: 3900, activeSeconds: 61 })).toEqual({ text: '1h 5m', title: 'Wall 1h 5m · Active 1m 1s' })
+  })
+  test('summary rows read only valid completion keys; absent or invalid keys hide the duration', () => {
+    const done = (o: Partial<WorkstreamSummary>) => summaryCollapsedHeader(wsum({ state: 'completed', units: [MERGED_SU], ...o })).view.duration
+    expect(done({ completion_wall_seconds: 1290, completion_active_seconds: 1100 })).toEqual({ text: '21m 30s', title: 'Wall 21m 30s · Active 18m 20s' })
+    expect(done({ completion_wall_seconds: 1290, completion_active_seconds: true } as never)).toEqual({ text: '21m 30s', title: 'Wall 21m 30s' })
+    expect(done({})).toBeNull()
+    for (const bad of [null, -1, Number.NaN, Number.POSITIVE_INFINITY, true, '1290']) expect(done({ completion_wall_seconds: bad, completion_active_seconds: 5 } as never)).toBeNull()
+    expect(summaryCollapsedHeader(wsum({ units: [BUILDING_SU], completion_wall_seconds: 1290 })).view.duration).toBeNull()
+    expect(summaryCollapsedHeader(wsum({ mode: 'investigate', read_only: true, state: 'completed', completion_wall_seconds: 42 })).view.duration).toEqual({ text: '42s', title: 'Wall 42s' })
   })
 })

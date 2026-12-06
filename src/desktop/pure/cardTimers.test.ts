@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import fc from 'fast-check'
-import { cardDurationText, cardPrimaryBaseSeconds, cardPrimaryTimer, cardRowDurationView, cardTimerAnchorMs, isCardRunning, optimisticDurationSeconds, shouldTickCard, shouldTickCardRow } from './cardTimers'
+import type { TrailDecision } from '../types/domain'
+import { cardDurationText, cardPrimaryBaseSeconds, cardPrimaryTimer, cardRowDurationView, cardTimerAnchorMs, isCardRunning, optimisticDurationSeconds, shouldTickCard, shouldTickCardRow, summaryCompletion, workstreamCompletion } from './cardTimers'
 
 // Deterministic: every property runs with a fixed seed.
 const FC = { seed: 1203, numRuns: 150 } as const
@@ -157,5 +158,82 @@ describe('cardDurationText / cardRowDurationView', () => {
       expect(cardRowDurationView({ status, active_duration_seconds: 7, elapsed_seconds: 43 }, A, A)).toEqual({ text: '7s', title: 'Active 7s · Wall 43s' })
     }
     expect(cardRowDurationView({ status: 'blocked', elapsed_seconds: 43 }, A, A)).toEqual({ text: '43s', title: 'Active — · Wall 43s' })
+  })
+})
+
+// The spec's golden parity vector, shared with the Python `completion_durations` suite.
+const GOLD_CARDS = [
+  { created_at: 1796572669, completed_at: 1796572900, active_duration_seconds: 200 },
+  { created_at: 1796573000, completed_at: 1796573700, active_duration_seconds: 900 },
+  { created_at: 1796573710, completed_at: 1796573900, active_duration_seconds: null }
+]
+const land = (id: string, ts: unknown, o: Partial<TrailDecision> = {}): TrailDecision => ({ id, decision: 'land_change', result: 'merged', ts: ts as string, ...o })
+const GOLD_ROWS = [
+  land('t1', '2026-12-06T16:19:19.989415Z'),
+  land('t2', '2026-12-06T17:20:00Z', { is_superseded: true }),
+  land('t3', '2026-12-06T17:20:00Z', { result: 'blocked' })
+]
+// A row landing at 17:20 that would win if counted: wall 1796577600 - 1796572669 = 4931.
+const LATE = '2026-12-06T17:20:00Z'
+
+describe('workstreamCompletion', () => {
+  test('golden vector: full rows, empty trail, unknown trail, null actives', () => {
+    expect(workstreamCompletion(GOLD_CARDS, GOLD_ROWS)).toEqual({ wallSeconds: 1290, activeSeconds: 1100 })
+    expect(workstreamCompletion(GOLD_CARDS, [])).toEqual({ wallSeconds: 1231, activeSeconds: 1100 })
+    expect(workstreamCompletion(GOLD_CARDS, null)).toEqual({ wallSeconds: null, activeSeconds: 1100 })
+    expect(workstreamCompletion(GOLD_CARDS.map(c => ({ ...c, active_duration_seconds: null })), GOLD_ROWS)).toEqual({ wallSeconds: 1290, activeSeconds: null })
+  })
+  test('merge_pr counts like land_change; superseded (flag or supersedes_id), non-merged and other decisions never do', () => {
+    expect(workstreamCompletion(GOLD_CARDS, [land('m', LATE, { decision: 'merge_pr' })]).wallSeconds).toBe(4931)
+    expect(workstreamCompletion(GOLD_CARDS, [land('a', LATE), land('b', '2026-12-06T16:00:00Z', { supersedes_id: 'a' })]).wallSeconds).toBe(1231)
+    for (const o of [{ decision: 'publish_change' }, { decision: null }, { result: 'Merged' }, { result: null }, { is_superseded: true }]) {
+      expect(workstreamCompletion(GOLD_CARDS, [land('x', LATE, o)]).wallSeconds).toBe(1231)
+    }
+    expect(workstreamCompletion(GOLD_CARDS, [land('x', LATE, { is_superseded: false })]).wallSeconds).toBe(4931)
+  })
+  test('trail ts needs an ISO string with an explicit Z or ±HH:MM offset, truncated to whole ms', () => {
+    expect(workstreamCompletion(GOLD_CARDS, [land('x', '2026-12-06T18:20:00+01:00')]).wallSeconds).toBe(4931)
+    expect(workstreamCompletion(GOLD_CARDS, [land('x', '2026-12-06T16:20:00-02:00')]).wallSeconds).toBe(8531)
+    expect(workstreamCompletion(GOLD_CARDS, [land('x', '2026-12-06T17:20Z')]).wallSeconds).toBe(4931)
+    expect(workstreamCompletion([{ created_at: 1796573959, completed_at: null }], [land('x', '2026-12-06T16:19:19.999999Z')]).wallSeconds).toBe(0)
+    expect(workstreamCompletion([{ created_at: 1796573958, completed_at: null }], [land('x', '2026-12-06T16:19:19.999999Z')]).wallSeconds).toBe(1)
+    for (const ts of ['2026-12-06T17:20:00', '2026-12-06 17:20:00Z', 'x2026-12-06T17:20:00Z', '2026-12-06T17:20:00Zx', '2026-12-06T17:20:00+0100', 'Sun, 06 Dec 2026 17:20:00 +00:00', 1796576400, null, true, '']) {
+      expect(workstreamCompletion(GOLD_CARDS, [land('x', ts)]).wallSeconds).toBe(1231)
+    }
+  })
+  test('card timestamps and actives: numbers only (never bool / string / NaN / inf), positive times, non-negative actives', () => {
+    for (const bad of [true, '1796572000', Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 0, -5, null, undefined]) {
+      expect(workstreamCompletion([...GOLD_CARDS, { created_at: bad, completed_at: bad, active_duration_seconds: bad }] as never, []).wallSeconds).toBe(1231)
+    }
+    for (const bad of [true, '5', Number.NaN, Number.POSITIVE_INFINITY, -1, null]) {
+      expect(workstreamCompletion([{ created_at: 1, active_duration_seconds: bad }] as never, []).activeSeconds).toBeNull()
+    }
+    expect(workstreamCompletion([{ created_at: 1, active_duration_seconds: 0 }, { active_duration_seconds: 1.6 }, { active_duration_seconds: 1.6 }], []).activeSeconds).toBe(3)
+    expect(workstreamCompletion([{ active_duration_seconds: 0 }], []).activeSeconds).toBe(0)
+  })
+  test('no start or no end hides wall; an end before the start clamps to 0', () => {
+    expect(workstreamCompletion([], GOLD_ROWS)).toEqual({ wallSeconds: null, activeSeconds: null })
+    expect(workstreamCompletion([{ completed_at: 1796573900 }], GOLD_ROWS).wallSeconds).toBeNull()
+    expect(workstreamCompletion([{ created_at: 1796572669 }], []).wallSeconds).toBeNull()
+    expect(workstreamCompletion([{ created_at: 1796572669 }], GOLD_ROWS).wallSeconds).toBe(1290)
+    expect(workstreamCompletion([{ created_at: 100, completed_at: 50 }], []).wallSeconds).toBe(0)
+    expect(workstreamCompletion([{ created_at: 100.4, completed_at: 101.3 }, { created_at: 100.9 }], []).wallSeconds).toBe(0)
+    expect(workstreamCompletion([{ created_at: 100.4, completed_at: 101.5 }], []).wallSeconds).toBe(1)
+  })
+  test('the earliest start and latest end win regardless of order', () => {
+    const rev = [...GOLD_CARDS].reverse()
+    expect(workstreamCompletion(rev, [...GOLD_ROWS].reverse())).toEqual({ wallSeconds: 1290, activeSeconds: 1100 })
+    expect(workstreamCompletion(GOLD_CARDS, [land('a', '2026-12-06T16:00:00Z'), land('b', '2026-12-06T16:19:19.989Z'), land('c', '2026-12-06T16:10:00Z')]).wallSeconds).toBe(1290)
+  })
+})
+
+describe('summaryCompletion', () => {
+  test('valid wire keys pass through; absent / invalid keys read null', () => {
+    expect(summaryCompletion({ completion_wall_seconds: 1290, completion_active_seconds: 1100 })).toEqual({ wallSeconds: 1290, activeSeconds: 1100 })
+    expect(summaryCompletion({ completion_wall_seconds: 0, completion_active_seconds: 0 })).toEqual({ wallSeconds: 0, activeSeconds: 0 })
+    expect(summaryCompletion({})).toEqual({ wallSeconds: null, activeSeconds: null })
+    for (const bad of [null, -1, Number.NaN, Number.POSITIVE_INFINITY, true, '1290']) {
+      expect(summaryCompletion({ completion_wall_seconds: bad, completion_active_seconds: bad } as never)).toEqual({ wallSeconds: null, activeSeconds: null })
+    }
   })
 })

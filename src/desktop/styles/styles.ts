@@ -198,6 +198,8 @@ select.fc-input { padding: 0 22px 0 8px; }
 .fc-sb-ws-r2-right { flex: 0 1 auto; min-width: 0; overflow: hidden; margin-left: auto; display: inline-flex; align-items: center; gap: 11px; }
 .fc-sb-ws-breakdown { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; font-size: 10.5px; font-weight: 400; color: var(--ui-text-tertiary); white-space: nowrap; }
 @container fc-sb (max-width: 370px) { .fc-sb-ws-breakdown { display: none; } }
+.fc-sb-ws-r2-right:has(> .fc-sb-ws-dur) { flex-shrink: 0; }
+.fc-sb-ws-dur { flex: none; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10.5px; color: var(--ui-text-secondary); white-space: nowrap; }
 @container fc-sb (max-width: 285px) { .fc-sb-ws-seg { width: 9px; } .fc-sb-ws-unit-word { display: none; } }
 .fc-sb-attn-text { color: var(--fc-sb-danger-text); font-weight: 600; }
 .fc-sb-tone-done { color: var(--fc-sb-success-text); }
