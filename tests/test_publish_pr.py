@@ -1820,7 +1820,7 @@ class TestPublishPromotionAndGateKick(unittest.TestCase):
                 "t_r2_build": fx.CHANGE_ID, "t_r2_code": fx.CHANGE_ID, "t_r2_beh": fx.CHANGE_ID})
             self.assertTrue(all(c["local_target"]["head_sha"] in (fx.SHA, new) for c in cards.values()))
             self.assertIsNone(badge)
-            self.assertEqual(units, [(f"local:{fx.BRANCH}", "Passed"), (f"pr:{fx.REPO}#{fx.CHANGE_ID}", "Passed")])
+            self.assertEqual(units, [(f"pr:{fx.REPO}#{fx.CHANGE_ID}", "Passed"), (f"local:{fx.BRANCH}", "Passed")])
         # Reverse direction: the older head was published; the newer verified head still asks to publish.
         with isolated_hermes_home() as home:
             fx._register(home)
@@ -1831,7 +1831,7 @@ class TestPublishPromotionAndGateKick(unittest.TestCase):
             cards, badge, units = view(client)
             self.assertEqual((cards["t_pub_build"]["pr"]["number"], cards["t_r2_build"]["pr"]), (fx.CHANGE_ID, None))
             self.assertEqual((badge, units), ("Ready to publish", [
-                (f"pr:{fx.REPO}#{fx.CHANGE_ID}", "Passed"), (f"local:{fx.BRANCH}", "Ready to publish")]))
+                (f"local:{fx.BRANCH}", "Ready to publish"), (f"pr:{fx.REPO}#{fx.CHANGE_ID}", "Passed")]))
         # Independent branches: publishing the newer branch never suppresses the older one.
         with isolated_hermes_home() as home:
             fx._register(home)
@@ -1841,7 +1841,7 @@ class TestPublishPromotionAndGateKick(unittest.TestCase):
             publish(new, branch="feat/other")
             _, badge, units = view(client)
             self.assertEqual((badge, units), ("Ready to publish", [
-                (f"local:{fx.BRANCH}", "Ready to publish"), (f"pr:{fx.REPO}#{fx.CHANGE_ID}", "Passed")]))
+                (f"pr:{fx.REPO}#{fx.CHANGE_ID}", "Passed"), (f"local:{fx.BRANCH}", "Ready to publish")]))
 
     def test_publish_route_kicks_gate_refresh_and_keeps_the_response(self):
         from tests import test_publish_promote_and_trail_path_scrub as fx
