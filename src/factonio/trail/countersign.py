@@ -8,6 +8,7 @@ head SHA, failing Code / Behavior Check card ids and / or Verification Panel id)
 
 from __future__ import annotations
 
+import json
 import re
 import sqlite3
 from contextlib import closing
@@ -22,7 +23,7 @@ from ..foundation.validators import (
     validate_full_sha,
     validate_repo_path,
 )
-from ..foundation.vocabulary import contains_holdout_reference
+from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISIONS, contains_holdout_reference
 from .store import enrich, query_trail_ro, read_trail_snapshot, resolve_db_path, trail_db_exists
 
 COUNTERSIGN_DECISION = "countersign_rejection"
@@ -261,3 +262,40 @@ def find_countersigns(repo: Any, change_id: Any, *, db_path: Optional[Path] = No
             return _change_rows(conn, _FIND_SQL, (COUNTERSIGN_DECISION,), wanted_repo, wanted_change)
     except (sqlite3.Error, OSError):
         return None
+
+
+_RECEIPTS_SQL = (f"SELECT * FROM decisions WHERE decision IN ({','.join('?' for _ in MECHANICAL_VERIFY_DECISIONS)}) "
+                 "ORDER BY ts DESC, rowid DESC")
+
+
+def _names_target(ev: Any, repo: str, change_id: Any, head_sha: str) -> bool:
+    """Whether receipt evidence names (repo, Change, head): a numbered Change by ``pr_number``, a branch by name."""
+    if not isinstance(ev, Mapping) or not _same_repo(ev.get("repo"), repo) \
+            or str(ev.get("head_sha") or "").lower() != head_sha:
+        return False
+    return _same_change(ev.get("branch" if isinstance(change_id, str) else "pr_number"), change_id)
+
+
+def latest_mechanical_verify_receipts(
+    repo: Any, change_id: Any, head_sha: Any, *, db_path: Optional[Path] = None,
+) -> Optional[list[dict[str, Any]]]:
+    """The newest Mechanical Verification receipt row (active or superseded, enriched) per (workstream, unit) whose
+    evidence names exactly ``repo`` (case-insensitive), ``change_id`` and ``head_sha``; whether each passes is for
+    `formal.validate_mechanical_verify_receipt`. Strictly read-only: an absent `trail.db` yields ``[]``, an unreadable
+    one ``None`` (callers fail closed). ``ValueError`` on a malformed repo, Change id or head SHA."""
+    wanted_repo = validate_repo_path(repo)
+    wanted_change = validate_change_id(change_id, forge="local" if isinstance(change_id, str) else "github")
+    sha = validate_full_sha(head_sha, "head_sha").lower()
+    try:
+        path = resolve_db_path(db_path)
+        if not trail_db_exists(path):
+            return []
+        with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
+            rows = enrich(conn, conn.execute(_RECEIPTS_SQL, MECHANICAL_VERIFY_DECISIONS).fetchall())
+    except (sqlite3.Error, OSError):
+        return None
+    latest: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if _names_target(row["evidence"], wanted_repo, wanted_change, sha):
+            latest.setdefault(json.dumps([row.get("workstream"), row["evidence"].get("unit")], default=str), row)
+    return list(latest.values())

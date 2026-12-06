@@ -111,6 +111,8 @@ def _failing_set_conflict(outcome: VerifyOutcome, cards: list[str], panel_id: Op
     if outcome.refusal is None:
         raise CountersignConflictError("Verification passed or has no state: there is no rejection to countersign",
                                        expected)
+    if outcome.hold is not None:
+        raise CountersignConflictError(outcome.hold, expected)
     if not outcome.countersignable:
         raise CountersignConflictError(f"Only a rejected or inconclusive verdict can be countersigned: {outcome.refusal}",
                                        expected)

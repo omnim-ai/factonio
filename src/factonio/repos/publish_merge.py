@@ -31,8 +31,14 @@ from ..foundation.store_kanban import (
     table_columns,
     task_workstream,
 )
-from ..trail import find_active_spawn_verify, log_decision_once, trail_writable
-from ..trail.countersign import COUNTERSIGN_VERDICTS, countersign_covers, find_countersigns, merged_landing
+from ..trail import find_active_spawn_verify, log_decision_once, query_decisions_by_name_safe, trail_writable
+from ..trail.countersign import (
+    COUNTERSIGN_VERDICTS,
+    countersign_covers,
+    find_countersigns,
+    latest_mechanical_verify_receipts,
+    merged_landing,
+)
 from ..foundation.validators import (
     is_full_sha,
     normalize_repo,
@@ -51,13 +57,16 @@ from ..verification.panel import (
     local_branch_verification_status,
     parse_panel_tag,
     summarize_panel,
+    valid_mechanical_checks_receipt,
     verdict_bucket,
 )
+from ..verification.formal import validate_mechanical_verify_receipt
 from ..foundation.vocabulary import (
     BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY,
     INACTIVE_CARD_STATUSES,
     LAND_METHODS,
     VERIFY_PHASES,
+    canonical_or_legacy,
     contains_holdout_reference,
     scrub_loosening_hints,
 )
@@ -501,9 +510,11 @@ class VerifyOutcome:
     """The Verify / Panel decision for one Change: ``refusal`` (``None`` when it passes or there is no state) and,
     only when that refusal is solely a rejected / inconclusive verdict or panel consensus, its countersignable failing
     set: failing Code / Behavior Check ``verdicts`` (card id -> ``reject`` / ``inconclusive``) or the failing
-    ``panel_id`` with its ``panel_consensus``, the round's recorded head and the failing cards' Workstreams."""
+    ``panel_id`` with its ``panel_consensus``, the round's recorded head and the failing cards' Workstreams. ``hold``
+    names a Mechanical Verification failure that no countersign covers (the outcome then carries no failing set)."""
 
     refusal: Optional[str]
+    hold: Optional[str] = None
     verdicts: Mapping[str, str] = dataclass_field(default_factory=dict)
     panel_id: Optional[str] = None
     panel_consensus: Optional[str] = None
@@ -748,7 +759,8 @@ def verify_state_outcome(
         return VerifyOutcome(f"Verification is pending: card(s) {', '.join(active)} are still active")
     bind = _head_binding(head_sha, allow_patch_continuity=allow_patch_continuity, cwd=cwd, base_branch=base_branch)
     if row is not None:
-        return _active_round_outcome(row, mine, bind)
+        return _mechanical_verify_hold(_active_round_outcome(row, mine, bind), full_repo, pr_number,
+                                       live_head=head_sha, base_branch=base_branch)
     panels = _card_panel_ids(mine)
     if panels:
         return VerifyOutcome(f"Verification panel(s) {', '.join(panels)} have no active spawn_verify roster for this "
@@ -756,6 +768,44 @@ def verify_state_outcome(
     if not mine:
         return VerifyOutcome(None)
     return VerifyOutcome(_newest_per_phase_refusal(mine) or _legacy_head_refusal(mine, bind))
+
+
+def _failing_receipt(full_repo: str, change_id: Any, head: str, base_branch: Optional[str]) -> Optional[str]:
+    """Why the latest Mechanical Verification receipts of (repo, Change) at ``head`` (one per workstream and unit)
+    forbid a countersign: unreadable, superseded, or not a passing receipt for exactly that target; ``None`` when
+    every one passes or there is none."""
+    target: dict[str, Any] = {"branch": change_id} if isinstance(change_id, str) else {"pr_number": change_id}
+    try:
+        rows = latest_mechanical_verify_receipts(full_repo, change_id, head)
+    except ValueError:
+        rows = None
+    if rows is None:
+        return f"the Mechanical Verification receipts at {head} could not be read"
+    for row in rows:
+        if row.get("is_superseded") is not False or not validate_mechanical_verify_receipt(
+                row["evidence"], target_mode="local" if isinstance(change_id, str) else "pr", head_sha=head,
+                base_branch=base_branch, **target)[0]:
+            return f"the latest Mechanical Verification receipt {row['id']} at {head} does not pass"
+    return None
+
+
+def _mechanical_verify_hold(
+    outcome: VerifyOutcome, full_repo: str, change_id: Any, *, live_head: Optional[str], base_branch: Optional[str],
+) -> VerifyOutcome:
+    """``outcome`` without its failing set (and with a ``hold``) when a latest exact-target Mechanical Verification
+    receipt at the live or the round's head fails: a countersign never covers a Mechanical Verification failure."""
+    if not outcome.countersignable:
+        return outcome
+    for head in dict.fromkeys(h for h in (live_head, outcome.round_head_sha) if is_full_sha(h)):
+        why = _failing_receipt(full_repo, change_id, str(head).lower(), base_branch)
+        if why is not None:
+            return VerifyOutcome(outcome.refusal, hold=f"A countersign never covers a Mechanical Verification "
+                                 f"failure: {why}", round_head_sha=outcome.round_head_sha)
+    return outcome
+
+
+def _held_refusal(outcome: VerifyOutcome) -> Optional[str]:
+    return f"{outcome.refusal}; {outcome.hold}" if outcome.hold else outcome.refusal
 
 
 def countersign_acceptance(
@@ -793,7 +843,7 @@ def _verify_gate(
     if outcome.refusal is None:
         return None, None
     accepted = countersign_acceptance(outcome, full_repo=full_repo, change_id=change_id, live_head=live_head, bind=bind)
-    return (accepted, None) if accepted else (None, outcome.refusal)
+    return (accepted, None) if accepted else (None, _held_refusal(outcome))
 
 
 def _merge_base_result(
@@ -1135,48 +1185,87 @@ def local_verification_refusal(
     return None, status
 
 
-def _local_failing_outcome(refusal: str, status: Mapping[str, Any], tasks: Sequence[Mapping[str, Any]]) -> VerifyOutcome:
-    """The countersignable failing set of a local branch's refused verification: a standard pair whose Code Check
-    and Behavior Check cards are all ``done`` passes or ``reject`` / ``inconclusive`` (the ``blockers``), or a panel
-    whose rostered consensus is ``reject`` / ``inconclusive`` with every lane done; anything else carries none."""
+def _local_failing_outcome(refusal: str, status: Mapping[str, Any], tasks: Sequence[Mapping[str, Any]],
+                           mechanical_checks_pass: Callable[[set[str]], bool]) -> VerifyOutcome:
+    """The countersignable failing set of a local branch's refused verification: a standard round whose cards are all
+    ``done`` passes or ``reject`` / ``inconclusive`` (the ``blockers``) with a Code Check and either a Behavior Check
+    card or passing Mechanical Checks standing in for it (``mechanical_checks_pass`` over the Code Check card ids), or
+    a panel whose rostered consensus is ``reject`` / ``inconclusive`` with every lane done; anything else carries none."""
     lanes = [lane for lane in status.get("lanes") or [] if isinstance(lane, Mapping)]
     by_id = {str(t.get("id")): t for t in tasks}
     if status.get("consensus") not in COUNTERSIGN_VERDICTS or not lanes or any(
             lane.get("status") != "done" for lane in lanes):
         return VerifyOutcome(refusal)
     if status.get("mode") == "panel":
-        panel_id = str(status.get("panel_id") or "")
-        members = [str(lane["task_id"]) for lane in lanes if panel_id and lane.get("panel_id") == panel_id]
-        workstreams = _card_workstreams(by_id, members)
-        roster = expected_panel_lane_ids(panel_id, [{"workstream": ws} for ws in workstreams]) if members else None
-        if roster is None or not set(roster) <= set(members):
-            return VerifyOutcome(refusal)  # an unknown roster or a missing lane never proves the consensus
-        return VerifyOutcome(refusal, panel_id=panel_id, panel_consensus=str(status["consensus"]),
-                             workstreams=workstreams)
-    buckets = {str(lane["task_id"]): verdict_bucket(lane.get("verdict")) for lane in lanes if not lane.get("panel_id")}
-    phases = {lane.get("phase") for lane in lanes if not lane.get("panel_id")}
-    if not phases >= {"verify-code", "verify-behavior"} or any(b not in ("pass", *COUNTERSIGN_VERDICTS)
-                                                                for b in buckets.values()):
+        return _local_panel_outcome(refusal, status, lanes, by_id)
+    standard = [lane for lane in lanes if not lane.get("panel_id")]
+    buckets = {str(lane["task_id"]): verdict_bucket(lane.get("verdict")) for lane in standard}
+    code_ids = {str(lane["task_id"]) for lane in standard if lane.get("phase") == "verify-code"}
+    behavior = any(lane.get("phase") == "verify-behavior" for lane in standard)
+    if not code_ids or any(b not in ("pass", *COUNTERSIGN_VERDICTS) for b in buckets.values()) \
+            or not (behavior or mechanical_checks_pass(code_ids)):
         return VerifyOutcome(refusal)
     failing = {card: str(b) for card, b in buckets.items() if b in COUNTERSIGN_VERDICTS}
     return VerifyOutcome(refusal, verdicts=failing, workstreams=_card_workstreams(by_id, list(failing)))
+
+
+def _local_panel_outcome(refusal: str, status: Mapping[str, Any], lanes: list[Mapping[str, Any]],
+                         by_id: Mapping[str, Mapping[str, Any]]) -> VerifyOutcome:
+    panel_id = str(status.get("panel_id") or "")
+    members = [str(lane["task_id"]) for lane in lanes if panel_id and lane.get("panel_id") == panel_id]
+    workstreams = _card_workstreams(by_id, members)
+    roster = expected_panel_lane_ids(panel_id, [{"workstream": ws} for ws in workstreams]) if members else None
+    if roster is None or not set(roster) <= set(members):
+        return VerifyOutcome(refusal)  # an unknown roster or a missing lane never proves the consensus
+    return VerifyOutcome(refusal, panel_id=panel_id, panel_consensus=str(status["consensus"]), workstreams=workstreams)
 
 
 def _card_workstreams(by_id: Mapping[str, Mapping[str, Any]], card_ids: Sequence[str]) -> tuple[str, ...]:
     return tuple(sorted({task_workstream(by_id[c]) for c in card_ids if c in by_id} - {""}))
 
 
+def _first_id(evidence: Mapping[str, Any], keys: Sequence[str]) -> Optional[str]:
+    return next((str(evidence[k]) for k in keys if evidence.get(k) is not None), None)
+
+
+def _local_mechanical_checks_pass(code_ids: set[str], *, branch: str, base_branch: Optional[str], sha: str,
+                                 workstream: Optional[str]) -> bool:
+    """Whether passing zero-LLM Mechanical Checks stand in for the Behavior Check of a local round
+    (``blackbox_mode: mechanical_only``), by the rule `local_branch_verification_status` applies: the newest
+    unsuperseded ``mechanical_only`` ``spawn_verify`` row naming one of ``code_ids`` names no Behavior Check card,
+    targets exactly (``branch``, ``base_branch``, ``sha``) and carries a `valid_mechanical_checks_receipt`. An
+    unreadable `trail.db` or no such row is ``False`` (fail closed)."""
+    rows = query_decisions_by_name_safe("spawn_verify", workstream=workstream or None, phase="verify",
+                                        include_superseded=False)
+    for row in rows or []:
+        raw = row.get("evidence")
+        ev: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
+        if ev.get("blackbox_mode") in BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY and _first_id(ev, _LANE_KEYS["code"]) in code_ids:
+            return (_first_id(ev, (*_LANE_KEYS["behavior"], "behavior_card_id", "blackbox_card_id")) is None
+                    and (ev.get("branch"), ev.get("base_branch"), ev.get("head_sha")) == (branch, base_branch, sha)
+                    and valid_mechanical_checks_receipt(canonical_or_legacy(ev, "mechanical_checks_receipt",
+                                                                            "layer_a_receipt")))
+    return False
+
+
 def local_verify_outcome(
     full_repo: str, branch: str, sha: str, target_base: Optional[str], workstream: Optional[str],
 ) -> VerifyOutcome:
-    """`local_verification_refusal` as a `VerifyOutcome` (round head ``sha``) with its countersignable failing set."""
+    """`local_verification_refusal` as a `VerifyOutcome` (round head ``sha``) with its countersignable failing set,
+    held by a failing latest exact-target Mechanical Verification receipt."""
     refusal, status = local_verification_refusal(full_repo, branch, sha, target_base, workstream)
     if refusal is None:
         return VerifyOutcome(None)
     if target_base != status.get("base_branch"):
         return VerifyOutcome(refusal)
     _, tasks, _ = query_local_verify_cards(resolve_kanban_db_path(), branch=branch, workstream=workstream)
-    return replace(_local_failing_outcome(refusal, status, tasks), round_head_sha=sha)
+
+    def mechanical(code_ids: set[str]) -> bool:
+        return _local_mechanical_checks_pass(code_ids, branch=branch, base_branch=target_base, sha=sha,
+                                            workstream=workstream)
+
+    outcome = replace(_local_failing_outcome(refusal, status, tasks, mechanical), round_head_sha=sha)
+    return _mechanical_verify_hold(outcome, full_repo, branch, live_head=sha, base_branch=target_base)
 
 
 def _publish_verification_refusal(
@@ -1584,7 +1673,7 @@ def _local_gate(full_repo: str, branch: str, sha: str, base: Optional[str],
         return None, None
     bind = _head_binding(sha, allow_patch_continuity=False, cwd=None, base_branch=base)
     accepted = countersign_acceptance(outcome, full_repo=full_repo, change_id=branch, live_head=sha, bind=bind)
-    return (accepted, None) if accepted else (None, outcome.refusal)
+    return (accepted, None) if accepted else (None, _held_refusal(outcome))
 
 
 def _verification_refusal(
@@ -1621,7 +1710,7 @@ def _bind_local_workstream(res: dict[str, Any], entry: dict[str, Any], gate: dic
         res["workstream"] = verified[0]
         return None
     if candidates:
-        return local_verification_refusal(full_repo, branch, sha, base, None)[0] or (
+        return _local_gate(full_repo, branch, sha, base, None)[1] or (
             f"{branch!r} at {sha} is not verified within any single workstream; pass workstream explicitly")
     return None
 
