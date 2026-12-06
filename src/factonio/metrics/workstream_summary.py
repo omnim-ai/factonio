@@ -589,9 +589,24 @@ def _standard_verified(standard: Sequence[Card]) -> bool:
     return passed("verify-code") and passed("verify-behavior") and clean
 
 
+def _newer_build_on_branch(card: Card, repo: str, branch: str, cards: Sequence[Card]) -> bool:
+    """A chronologically newer Build card targets the same ``(repo, branch)`` (repo case-insensitive), whether it
+    moved to a newer head or was promoted to its Change: ``card`` is an obsolete round of that branch."""
+    mine, repo = chrono_key(card), _low(repo)
+    for other in cards:
+        lt = other.get("local_target")
+        if (norm_phase(other) == "build" and isinstance(lt, Mapping) and lt.get("branch") == branch
+                and _low(lt.get("repo")) == repo and chrono_key(other) > mine):
+            return True
+    return False
+
+
 def can_publish(card: Card, cards: Sequence[Card], panels: Panels) -> bool:
-    """A local Build target verified at exactly its head (standard lanes pass, or its panel passed)."""
+    """The newest local Build target of its ``(repo, branch)``, verified at exactly its head (standard lanes pass,
+    or its panel passed)."""
     target = _publish_target(card)
+    if target is not None and _newer_build_on_branch(card, target[0], target[1], cards):
+        return False
     lanes = [c for c in cards if target is not None and _is_local_lane(c, *target)]
     if not lanes:
         return False
