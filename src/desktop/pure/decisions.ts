@@ -1,5 +1,5 @@
 import type { DecisionDraft, TrailDecision } from '../types/domain'
-import { barrierStr, isPlainRecord, mentionsHoldout, safeEvidence } from './barrier'
+import { barrierStr, isPlainRecord, mentionsHoldout, safeEvidence, stripHoldout } from './barrier'
 import { DECISION_PRESETS, HUMAN_DECISION_PHASES, TRAIL_LIMIT } from './constants'
 import { normalizeWirePhase, phaseDisplayLabel } from './formatters'
 import { decisionDraftFor, trailDecisions, trailPath } from './trail'
@@ -159,3 +159,7 @@ export function inspectorRows(d: TrailDecision): { evidence: InspectorRow[]; met
     meta: INSPECTOR_META.filter(([k]) => !isBlank(d[k])).map(([k, label]) => ({ key: k, label, value: mentionsHoldout(d[k]) ? '[redacted]' : String(d[k]) }))
   }
 }
+
+/** JSON view: the barrier-stripped row with `evidence` scrubbed exactly like the Fields view (`safeEvidence`). */
+export const inspectorJson = (d: TrailDecision): string =>
+  JSON.stringify(stripHoldout(Object.hasOwn(d, 'evidence') ? { ...d, evidence: isPlainRecord(d.evidence) ? safeEvidence(d.evidence) : {} } : { ...d }), null, 2)

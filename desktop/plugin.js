@@ -189,7 +189,23 @@ function mentionsHoldout(v, depth = 0) {
     return Object.entries(v).some(([k, x]) => mentionsHoldout(k, depth + 1) || mentionsHoldout(x, depth + 1));
   return false;
 }
-var safeEvidence = (e) => Object.fromEntries(Object.entries(e).filter(([k, v]) => !mentionsHoldout(k) && !mentionsHoldout(v)));
+var HOST_PATH_RE = /(?:^|[\s"'=([:,])(?:\/[\w.~-]|~\/|[A-Za-z]:[\\/])|\\|\.\.|\.hermes|hermes[_-]home|plugin-data/i;
+var HOST_ROOTED_START_RE = /^(?:\/|~\/|~\\|[A-Za-z]:[\\/])/;
+var HERMES_MARKER_RE = /\.hermes|hermes_home|hermes-home|plugin-data/i;
+var HOST_ROOTED_TOKEN_RE = /(?:^|[\s"'=([:,`])(?:\/(?:home|Users|root|tmp|var|private|opt|mnt|srv|Volumes)\/|~\/|[A-Za-z]:\\)/;
+var isHostPathValue = (v) => typeof v === "string" && (HOST_ROOTED_START_RE.test(v.trim()) || HERMES_MARKER_RE.test(v) || HOST_ROOTED_TOKEN_RE.test(v));
+function stripHostPaths(v) {
+  if (Array.isArray(v))
+    return v.filter((x) => !isHostPathValue(x)).map(stripHostPaths);
+  if (!isPlainRecord(v))
+    return v;
+  const out = {};
+  for (const [k, x] of Object.entries(v))
+    if (!isHostPathValue(x))
+      Object.defineProperty(out, k, { value: stripHostPaths(x), enumerable: true, writable: true, configurable: true });
+  return out;
+}
+var safeEvidence = (e) => stripHostPaths(Object.fromEntries(Object.entries(e).filter(([k, v]) => !mentionsHoldout(k) && !mentionsHoldout(v))));
 var barrierStr = (v) => typeof v === "string" && v.trim() && !mentionsHoldout(v) ? v : null;
 function safeBasename(p) {
   const s = barrierStr(p);
@@ -3273,6 +3289,11 @@ function groupTrailRows(rows, now = Date.now()) {
   }
   return days.map((day) => ({ key: day.key, label: trailDayLabel(day.key, now), count: day.rows.length, items: foldRoutineDecisions(day.rows) }));
 }
+var supersededIds = (rows) => new Set(rows.filter(isPlainRecord).flatMap((d) => [d.is_superseded === true ? d.id : null, d.supersedes_id]).filter((id) => id != null));
+function unsupersededRows(rows) {
+  const vetoed = supersededIds(rows);
+  return rows.filter(isPlainRecord).filter((d) => !vetoed.has(d.id));
+}
 function supersessionChainOf(d, byId) {
   const priors = [];
   const missing = [];
@@ -3573,6 +3594,7 @@ function sidebarTrail(query, queryClient) {
   return { status: "ready", stale: isError, byWorkstream: groupBy(all, (d) => d.workstream || ""), byCard: groupBy(all.filter((d) => d.card_id), (d) => d.card_id ?? ""), retry };
 }
 var ARCHIVE_INVALIDATE = [["factonio", "workstreams"], ["factonio", "cards"], ["factonio", "trail"], ["factonio", "status"]];
+var PUBLISH_INVALIDATE = [["factonio", "cards"], ["factonio", "trail"], ["factonio", "workstreams"], ["factonio", "workstream-cards"], ["factonio", "workstream-trail"]];
 
 // src/desktop/components/Icons.tsx
 import { jsx, jsxs } from "react/jsx-runtime";
@@ -6912,11 +6934,11 @@ function inspectorRows(d) {
     meta: INSPECTOR_META.filter(([k]) => !isBlank(d[k])).map(([k, label]) => ({ key: k, label, value: mentionsHoldout(d[k]) ? "[redacted]" : String(d[k]) }))
   };
 }
+var inspectorJson = (d) => JSON.stringify(stripHoldout(Object.hasOwn(d, "evidence") ? { ...d, evidence: isPlainRecord(d.evidence) ? safeEvidence(d.evidence) : {} } : { ...d }), null, 2);
 
 // src/desktop/pure/ci.ts
 var WITHHELD_CHECK = "Check name withheld";
 var fullSha = (v) => typeof v === "string" && FULL_SHA_RE.test(v.toLowerCase()) ? v.toLowerCase() : null;
-var HOST_PATH_RE = /(?:^|[\s"'=([:,])(?:\/[\w.~-]|~\/|[A-Za-z]:[\\/])|\\|\.\.|\.hermes|hermes[_-]home|plugin-data/i;
 function sanitizeCheckName(v) {
   const s = barrierStr(v);
   return s && s === s.trim() && s.length <= 200 && !/\p{Cc}/u.test(s) && !HOST_PATH_RE.test(s) ? s : WITHHELD_CHECK;
@@ -7524,7 +7546,7 @@ function isUnitMerged(unit, wsMeta, wsTrail) {
   if (metaMergesPr(wsMeta, n, repo))
     return true;
   const mine = repoSpellings(repo);
-  return [...arrayOr(wsTrail), ...arrayOr(recordOr(wsMeta).governing_trail)].some((d) => trailMergesPr(d, n, mine));
+  return unsupersededRows([...arrayOr(wsTrail), ...arrayOr(recordOr(wsMeta).governing_trail)]).some((d) => trailMergesPr(d, n, mine));
 }
 function landedLocalMatches(e, t) {
   if (!isPlainRecord(e) || e.number != null || e.change_id !== t.branch || low(e.head_sha) !== low(t.head_sha))
@@ -7538,6 +7560,30 @@ function localTargetLanded(card, wsMeta) {
     return false;
   return arrayOr(recordOr(wsMeta).merged_prs).some((e) => landedLocalMatches(e, t));
 }
+function publishedChangeIdOf(decision, ev) {
+  const id = decision === "publish_change" ? ev.change_id : decision === "publish_pr" ? canonicalField(ev, "change_id", "pr_number") : undefined;
+  return posInt(id) ? id : null;
+}
+var isRepoPath = (v) => typeof v === "string" && REPO_PATH.test(v) && !v.split("/").some((s) => s === "." || s === ".." || s.startsWith("-")) && !!barrierStr(v);
+var BAD_BRANCH_RE = /^[-+./]|\.\.|[:~^?*[\\\s\p{Cc}]|@\{|\/\/|\/\.|\.lock(?:\/|$)|[./]$|^@$|^HEAD$/u;
+var isBranchName = (v) => !!barrierStr(v) && !BAD_BRANCH_RE.test(v);
+var fullSha2 = (v) => typeof v === "string" && FULL_SHA_RE.test(v.toLowerCase()) ? v.toLowerCase() : null;
+var sameBase = (a, b) => a == null || b == null || typeof a === "string" && a === b;
+function publishRowMatches(d, t) {
+  const ev = fieldOf(d, "evidence");
+  if (!isPlainRecord(d) || !isPlainRecord(ev) || d.result !== "published" || d.is_superseded || publishedChangeIdOf(d.decision, ev) == null)
+    return false;
+  return isRepoPath(ev.repo) && ev.repo.toLowerCase() === t.repo && ev.branch === t.branch && fullSha2(ev.head_sha) === t.sha && sameBase(ev.base_branch, t.base);
+}
+function localTargetPublished(card, wsMeta, wsTrail) {
+  const t = card?.local_target;
+  const sha = fullSha2(fieldOf(t, "head_sha"));
+  if (!isPlainRecord(t) || !isRepoPath(t.repo) || !isBranchName(t.branch) || !sha)
+    return false;
+  const target = { repo: t.repo.toLowerCase(), branch: t.branch, base: t.base_branch, sha };
+  return unsupersededRows([...arrayOr(wsTrail), ...arrayOr(recordOr(wsMeta).governing_trail)]).some((d) => publishRowMatches(d, target));
+}
+var targetDelivered = (c, wsMeta, wsTrail) => localTargetLanded(c, wsMeta) || localTargetPublished(c, wsMeta, wsTrail);
 function localRoundLanded(cards, wsMeta) {
   let current = null;
   let later = [];
@@ -7765,7 +7811,7 @@ function unitPr(key, cards) {
     url: prCards.map(cardChangeUrl).find(Boolean) || null
   };
 }
-var unitPublishIds = (merged, cards, wsCards, o) => merged ? [] : cards.filter((c) => publishEligibility(c, wsCards, o.panels).eligible && !localTargetLanded(c, o.wsMeta)).map((c) => c.id);
+var unitPublishIds = (merged, cards, wsCards, o) => merged ? [] : cards.filter((c) => publishEligibility(c, wsCards, o.panels).eligible && !targetDelivered(c, o.wsMeta, o.trailRows)).map((c) => c.id);
 var unitIsComplete = (status, f) => !f.human && status.state !== "needs_input" && (f.merged || f.allDone && f.verified && !f.panelHold && !f.checks && !f.checksRunning);
 function checkFacts(rounds, merged, checks) {
   return {
@@ -7952,7 +7998,7 @@ function isCardInMergedUnit(c, wsCards, wsMeta, wsTrail) {
   return isUnitMerged(prRefFromUnitKey(key), wsMeta, wsTrail);
 }
 function cardPublishState(c, wsCards, panels, wsMeta, wsTrail) {
-  if (!c.local_target || localTargetLanded(c, wsMeta) || isCardInMergedUnit(c, wsCards, wsMeta, wsTrail))
+  if (!c.local_target || targetDelivered(c, wsMeta, wsTrail) || isCardInMergedUnit(c, wsCards, wsMeta, wsTrail))
     return null;
   return publishEligibility(c, wsCards, panels);
 }
@@ -8407,7 +8453,7 @@ function inspectorKv(d, wsName) {
   }, "kv");
 }
 function EvidenceInspector({ ctx, d, tab, onTab, onSupersede, superseded, wsName }) {
-  const json = JSON.stringify(stripHoldout({ ...d }), null, 2);
+  const json = inspectorJson(d);
   return /* @__PURE__ */ jsxs11("div", {
     className: "fc-dh-insp",
     id: `insp-${domSafe(d.id)}`,
@@ -11784,6 +11830,21 @@ function governingTrailFromMeta(meta) {
     return { present: false, rows: null };
   const rows = meta.governing_trail;
   return { present: true, rows: Array.isArray(rows) ? trailDecisions({ decisions: rows }) : null };
+}
+function withLoadedTrail(governing, loaded) {
+  if (governing == null || loaded == null)
+    return governing;
+  const all = [...governing, ...loaded];
+  const vetoed = supersededIds(all);
+  const seen = new Set;
+  const rows = [];
+  for (const d of all) {
+    if (seen.has(d.id))
+      continue;
+    seen.add(d.id);
+    rows.push(vetoed.has(d.id) ? { ...d, is_superseded: true } : d);
+  }
+  return trailDecisions({ decisions: rows });
 }
 function shouldPollLegacySidebarTrail(reqEnabled, summary, legacyData) {
   return reqEnabled && summary == null && legacyData != null;
@@ -15884,7 +15945,7 @@ function PublishModal({ ctx, card, target, verification, onClose }) {
     if (res.ok) {
       const n = publishedChangeId(res.result?.change_id);
       host.notify?.({ kind: "info", message: n ? `Published change #${n}` : "Published the change" });
-      invalidateKeys(queryClient, [["factonio", "cards"], ["factonio", "trail"]]);
+      invalidateKeys(queryClient, PUBLISH_INVALIDATE);
     }
   };
   const sha = shortSha(target.head_sha);
@@ -16759,7 +16820,7 @@ function useSummaryTrails(ctx, workstream, detail, ui, key, poll, retryDetail) {
   const queryClient = useQueryClient();
   const rows = query.data == null ? null : trailDecisions(query.data);
   const lazy = { ...workstreamTrailView(rows, !!query.isError, workstream), retry: () => retryQuery(query, queryClient, [...req.queryKey]), drawerShown: drawers.drawerShown };
-  const governing = gov.present ? withRetry(workstreamTrailView(gov.rows, gov.rows == null, workstream), retryDetail) : lazy;
+  const governing = gov.present ? withRetry(workstreamTrailView(withLoadedTrail(gov.rows, rows), gov.rows == null, workstream), retryDetail) : lazy;
   return { governing, lazy: workstream ? lazy : null };
 }
 function summarySection({ h, open, humanTurn, bodyId, archive, body, onToggle }) {

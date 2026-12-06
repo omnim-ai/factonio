@@ -10,7 +10,7 @@ import { hasLiveChecks, nextLiveDetail } from '../../pure/checkTimers'
 import type { LiveDetail } from '../../pure/checkTimers'
 import { BADGED_MODES, TRAIL_LIMIT } from '../../pure/constants'
 import { arenaOfCards, computeWorkstreamArenas, computeWorkstreamPanels, newestFirst, panelOfUnit, workstreamMode } from '../../pure/panels'
-import { governingTrailFromMeta, workstreamTrailRequest, workstreamTrailView } from '../../pure/sidebarTrail'
+import { governingTrailFromMeta, withLoadedTrail, workstreamTrailRequest, workstreamTrailView } from '../../pure/sidebarTrail'
 import type { TrailView } from '../../pure/sidebarTrail'
 import { designApprovalState, trailDecisions } from '../../pure/trail'
 import { wsName } from '../../pure/formatters'
@@ -428,9 +428,9 @@ function useShownDrawers() {
   return { anyShown: count > 0, drawerShown: shown.current }
 }
 
-// Summary mode: governing_trail drives panels, design approval and settlement (fail closed when null);
-// the full workstream trail loads only while its TrailStrip or a rendered card drawer is open, or when
-// an older backend omits governing_trail.
+// Summary mode: governing_trail drives panels, design approval and settlement (fail closed when null),
+// joined by whatever workstream trail rows already loaded; the full workstream trail loads only while its
+// TrailStrip or a rendered card drawer is open, or when an older backend omits governing_trail.
 function useSummaryTrails(ctx: PluginContext, workstream: string, detail: CardsPayload | undefined, ui: SidebarUi, key: string, poll: number | false, retryDetail: () => unknown) {
   const gov = governingTrailFromMeta(detail ? workstreamMeta(detail.workstreams, workstream) : null)
   const drawers = useShownDrawers()
@@ -444,7 +444,7 @@ function useSummaryTrails(ctx: PluginContext, workstream: string, detail: CardsP
   const queryClient = useQueryClient()
   const rows = query.data == null ? null : trailDecisions(query.data)
   const lazy: SidebarTrail = { ...workstreamTrailView(rows, !!query.isError, workstream), retry: () => retryQuery(query, queryClient, [...req.queryKey]), drawerShown: drawers.drawerShown }
-  const governing = gov.present ? withRetry(workstreamTrailView(gov.rows, gov.rows == null, workstream), retryDetail) : lazy
+  const governing = gov.present ? withRetry(workstreamTrailView(withLoadedTrail(gov.rows, rows), gov.rows == null, workstream), retryDetail) : lazy
   return { governing, lazy: workstream ? lazy : null }
 }
 

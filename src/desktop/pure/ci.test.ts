@@ -7,6 +7,7 @@ import {
   shouldApplyRefreshResponse, sortGateChecks, unitChangeRef, unitHeadSha
 } from './ci'
 import type { GateUnitInput } from './ci'
+import { HOST_PATH_RE, isHostPathValue } from './barrier'
 import { partitionWorkstreamUnits, unitAria, withUnitGate } from './workstreams'
 
 // Deterministic: every property runs with a fixed seed.
@@ -54,6 +55,9 @@ describe('fullSha / sanitizeCheckName', () => {
     for (const ok of ['ci / lint', 'pages:preview', 'build:image', 'a/b', 'e2e:desktop']) expect(sanitizeCheckName(ok)).toBe(ok)
     for (const bad of ['x'.repeat(201), ' lint', 'lint ', '', '   ', 'a\u0000b', 'a\u001bb', 'a\u007fb', 'holdout/s1.md', 7, null, undefined]) expect(sanitizeCheckName(bad)).toBe(WITHHELD_CHECK)
     for (const path of ['/home/me/x', 'run /tmp/x', 'cfg=/etc', '~/x', 'C:\\x', 'D:/x', 'a\\b', '../up', 'my .hermes dir', 'HERMES_HOME', 'hermes-home', 'plugin-data', 'x:(/y', "'/z"]) expect(sanitizeCheckName(path)).toBe(WITHHELD_CHECK)
+  })
+  test('check names keep the broader HOST_PATH_RE (now in barrier.ts) than evidence values', () => {
+    for (const s of ['...', 'a..b', 'GET /cards', 'a\\b']) expect([sanitizeCheckName(s), isHostPathValue(s), HOST_PATH_RE.test(s)]).toEqual([WITHHELD_CHECK, false, true])
   })
 })
 

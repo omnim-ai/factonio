@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 import fc from 'fast-check'
-import { governingTrailFromMeta, shouldPollLegacySidebarTrail, workstreamTrailRequest, workstreamTrailView } from './sidebarTrail'
+import { governingTrailFromMeta, shouldPollLegacySidebarTrail, withLoadedTrail, workstreamTrailRequest, workstreamTrailView } from './sidebarTrail'
 import type { TrailDecision, WorkstreamMeta } from '../types/domain'
 
 // Deterministic: every property runs with a fixed seed.
@@ -40,6 +40,31 @@ describe('governingTrailFromMeta', () => {
     const rows = [row('a', { ts: '2026-01-01T00:00:00Z' }), { id: '' }, null, row('b', { ts: '2026-02-01T00:00:00Z' })] as unknown as TrailDecision[]
     expect(governingTrailFromMeta({ governing_trail: rows }).rows?.map(d => d.id)).toEqual(['b', 'a'])
     expect(governingTrailFromMeta({ governing_trail: [] })).toEqual({ present: true, rows: [] })
+  })
+})
+
+describe('withLoadedTrail', () => {
+  const a = row('a', { ts: '2026-01-01T00:00:00Z', result: 'gov' })
+  const b = row('b', { ts: '2026-03-01T00:00:00Z' })
+  const c = row('c', { ts: '2026-02-01T00:00:00Z' })
+  test('an unknown governing trail stays unknown; nothing loaded keeps the governing rows as they are', () => {
+    for (const loaded of [[b], [], null, undefined]) expect(withLoadedTrail(null, loaded)).toBeNull()
+    const gov = [a]
+    for (const loaded of [null, undefined]) expect(withLoadedTrail(gov, loaded)).toBe(gov)
+  })
+  test('loaded rows join the governing ones once per id (the governing copy wins), newest first', () => {
+    const merged = withLoadedTrail([a], [c, { ...a, result: 'lazy' }, b, c])
+    expect(merged?.map(d => [d.id, d.result ?? null])).toEqual([['b', null], ['c', null], ['a', 'gov']])
+    expect(withLoadedTrail([], [c, b])?.map(d => d.id)).toEqual(['b', 'c'])
+  })
+  test('a supersession either snapshot knows vetoes the other\'s stale active copy', () => {
+    const p = row('p', { ts: '2026-01-01T00:00:00Z', result: 'published', is_superseded: false })
+    const q = row('q', { ts: '2026-02-01T00:00:00Z', result: 'failed', supersedes_id: 'p' })
+    const sup = (gov: TrailDecision[], loaded: TrailDecision[]) => withLoadedTrail(gov, loaded)?.map(d => [d.id, d.result ?? null, d.is_superseded ?? null])
+    expect(sup([p], [{ ...p, is_superseded: true }, q])).toEqual([['q', 'failed', null], ['p', 'published', true]])
+    expect(sup([p], [{ ...p, is_superseded: true }])).toEqual([['p', 'published', true]])
+    expect(sup([p, q], [p])).toEqual([['q', 'failed', null], ['p', 'published', true]])
+    expect(sup([p], [{ ...q, supersedes_id: null }, c])).toEqual([['q', 'failed', null], ['c', null, null], ['p', 'published', false]])
   })
 })
 

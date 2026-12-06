@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import fc from 'fast-check'
 import type { TrailDecision } from '../types/domain'
-import { HUMAN_PHASE_OPTIONS, decisionAttribution, decisionPresetOptions, formatDecisionCountMeta, groupRepoFilterOptions, inspectorRows, isDecisionPreset, isRiskyDecision, logDecisionDraft, mergeDecisionPages, trailFilterPath, trailQueryPlan, withFilteredPage } from './decisions'
+import { HUMAN_PHASE_OPTIONS, decisionAttribution, decisionPresetOptions, formatDecisionCountMeta, groupRepoFilterOptions, inspectorJson, inspectorRows, isDecisionPreset, isRiskyDecision, logDecisionDraft, mergeDecisionPages, trailFilterPath, trailQueryPlan, withFilteredPage } from './decisions'
 import { trailPath } from './trail'
 
 // Deterministic: every property runs with a fixed seed.
@@ -126,6 +126,13 @@ describe('inspectorRows', () => {
   test('non-object evidence yields no evidence rows', () => {
     expect(inspectorRows({ id: 'd_3', evidence: ['a'] } as unknown as TrailDecision).evidence).toEqual([])
     expect(inspectorRows({ id: 'd_3', evidence: { flag: false, n: 0 } }).evidence.map(r => r.value)).toEqual(['false', '0'])
+  })
+  test('host-path evidence never reaches the Fields or JSON view (older backend)', () => {
+    const hp: TrailDecision = { id: 'd_4', decision: 'bootstrap_verify', evidence: { repo_path: '/home/me/r', files: ['/home/me/r/.factonio/verify.md', '.factonio/harness.json'], acceptance_path: '~/.hermes/a.md', note: 'GET /cards', holdout_x: 1 }, why: 'see holdout/a' }
+    expect(inspectorRows(hp).evidence.map(r => [r.key, r.value])).toEqual([['evidence.files', '[".factonio/harness.json"]'], ['evidence.note', 'GET /cards']])
+    expect(JSON.parse(inspectorJson(hp))).toStrictEqual({ id: 'd_4', decision: 'bootstrap_verify', evidence: { files: ['.factonio/harness.json'], note: 'GET /cards' } })
+    expect(JSON.parse(inspectorJson({ id: 'd_5', evidence: ['/tmp/x'] } as unknown as TrailDecision))).toStrictEqual({ id: 'd_5', evidence: {} })
+    expect(JSON.parse(inspectorJson({ id: 'd_6', result: 'ok' }))).toStrictEqual({ id: 'd_6', result: 'ok' })
   })
 })
 

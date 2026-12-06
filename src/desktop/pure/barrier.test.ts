@@ -3,8 +3,8 @@ import fc from 'fast-check'
 import type { Card } from '../types/domain'
 import {
   ANSI_RE, FULL_SHA_RE, HEX_SHA, REPO_PATH, WITHHELD, arrayOr, barrierStr, cardText, domSafe, domToken, fieldOf,
-  formatReplyPrompt, isPlainRecord, mentionsHoldout, needsInput, recordOr, safeBasename, safeEvidence, safeHttpsUrl,
-  stripHoldout, stripTag, withCanonicalKey,
+  formatReplyPrompt, isHostPathValue, isPlainRecord, mentionsHoldout, needsInput, recordOr, safeBasename, safeEvidence, safeHttpsUrl,
+  stripHoldout, stripHostPaths, stripTag, withCanonicalKey,
 } from './barrier'
 
 // Deterministic: every property runs with a fixed seed.
@@ -169,6 +169,53 @@ describe('safeEvidence', () => {
   test('drops entries whose key or value mentions holdout', () => {
     expect(safeEvidence({ a: 'x', holdout: 'y', b: 'holdout z', c: { d: 'HOLDOUT' } as unknown, e: [1], f: null })).toStrictEqual({ a: 'x', e: [1], f: null })
     expect(safeEvidence({})).toStrictEqual({})
+    expect(safeEvidence({ branch: 'b', acceptance_path: '/home/me/.hermes/a.md', files: ['/tmp/x', 'ok'], note: 'see /etc/passwd', d: '...' })).toStrictEqual({ branch: 'b', files: ['ok'], note: 'see /etc/passwd', d: '...' })
+  })
+})
+
+// Host-path evidence values (`vocabulary.is_host_path_value` parity table).
+const HOST_PATH_VALUES = [
+  '/home/me/.hermes/plugin-data/factonio/runs/ws/acceptance.md', '/tmp/x', '  /etc/hosts', '/', '~/repo', '~\\repo', 'C:\\Users\\me', 'c:/work',
+  'see /home/me/x', 'path=/Users/me/x', "'/root/x'", '(/tmp/x)', '[/var/x]', 'k:/private/x', 'a,/opt/x', '`/mnt/x`', '"/srv/x"', 'at /Volumes/x',
+  'cfg ~/x', 'drive D:\\x', 'my .HERMES dir', 'HERMES_HOME', 'hermes-home', 'Plugin-Data/x',
+]
+const NOT_HOST_PATH_VALUES = [
+  '...', 'reviewers disagree... on the gate', '3f80d2a..a0d89dd', 'GET /cards', 'feat/x', 'acme/api', 'a\\b', 'see /etc/passwd',
+  'x/home/y', 'run /home', 'https://github.com/a/b/pull/1', '.factonio/verify.md', 'hermes', '', '   ',
+]
+
+describe('host-path evidence values', () => {
+  test('isHostPathValue: rooted, Hermes-marked or host-rooted-token strings only; legitimate prose survives', () => {
+    for (const s of HOST_PATH_VALUES) expect([s, isHostPathValue(s)]).toEqual([s, true])
+    for (const s of NOT_HOST_PATH_VALUES) expect([s, isHostPathValue(s)]).toEqual([s, false])
+    for (const v of [null, undefined, 5, true, {}, ['/tmp/x'], { p: '/tmp/x' }]) expect(isHostPathValue(v)).toBe(false)
+  })
+
+  test('stripHostPaths drops host-path entries and elements at any depth; everything else passes through', () => {
+    const ev = { branch: 'feat/x', acceptance_path: '/home/me/a.md', files: ['/home/me/r/.factonio/verify.md', '.factonio/harness.json', 3], nested: { repo_path: '~/r', n: null, ok: '3f80d2a..a0d89dd' }, deep: [[{ p: 'C:\\x', q: 1 }]] }
+    expect(stripHostPaths(ev)).toStrictEqual({ branch: 'feat/x', files: ['.factonio/harness.json', 3], nested: { n: null, ok: '3f80d2a..a0d89dd' }, deep: [[{ q: 1 }]] })
+    for (const v of ['/tmp/x', 'x', 5, null, undefined, true]) expect(stripHostPaths(v)).toBe(v)
+    expect(stripHostPaths([])).toStrictEqual([])
+  })
+
+  test('an own `__proto__` key stays an ordinary writable, deletable data property (never the prototype)', () => {
+    const stripped = stripHostPaths(JSON.parse('{"card_id":{"__proto__":{"toString":null},"p":"/home/me/x"}}')) as Record<string, Record<string, unknown>>
+    const card = stripped.card_id!
+    expect(Object.getPrototypeOf(card)).toBe(Object.prototype)
+    expect(String(card)).toBe('[object Object]')
+    expect(Object.keys(card)).toEqual(['__proto__'])
+    expect(Object.getOwnPropertyDescriptor(card, '__proto__')).toEqual({ value: { toString: null }, enumerable: true, writable: true, configurable: true })
+  })
+
+  test('property: stripHostPaths evidence never holds a host-path leaf and is idempotent', () => {
+    const leaf = fc.oneof(fc.constantFrom(...HOST_PATH_VALUES, ...NOT_HOST_PATH_VALUES), fc.integer(), fc.constant(null))
+    const tree = fc.letrec(tie => ({ node: fc.oneof({ depthSize: 'small' }, leaf, fc.array(tie('node'), { maxLength: 3 }), fc.dictionary(safeWord, tie('node'), { maxKeys: 3 })) })).node
+    const leaves = (v: unknown): unknown[] => (Array.isArray(v) ? v.flatMap(leaves) : isPlainRecord(v) ? Object.values(v).flatMap(leaves) : [v])
+    fc.assert(fc.property(fc.dictionary(safeWord, tree, { maxKeys: 4 }), v => {
+      const once = stripHostPaths(v)
+      expect(leaves(once).some(isHostPathValue)).toBe(false)
+      expect(stripHostPaths(once)).toStrictEqual(once)
+    }), FC)
   })
 })
 

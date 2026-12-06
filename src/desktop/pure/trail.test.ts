@@ -395,6 +395,17 @@ describe('scanEvidence', () => {
   })
 })
 
+describe('host-path evidence (older backend)', () => {
+  const d = ev('spawn_verify', { card_id: 't_1', acceptance_path: '/home/me/.hermes/plugin-data/factonio/runs/ws/acceptance.md', manifest_path: '~/x/m.json', repo_path: 'C:\\r', files: ['/home/me/r/.factonio/verify.md'], summary: 'reviewers disagree...', range: '3f80d2a..a0d89dd' })
+  test('pills and the +N more count never include a host-path value; other evidence still renders', () => {
+    const pills = evidencePills(d, null)
+    expect(pills.map(p => p.key)).toEqual(['card_id', 'summary', 'range'])
+    expect(JSON.stringify(pills)).not.toMatch(/home|plugin-data|~\/|C:/)
+    expect(scanEvidence(d, null, 1).more).toBe(3)
+    expect(scanEvidence(ev('x', { a: '/tmp/x', b: 'plugin-data/y' }), null)).toEqual({ top: [], more: 0 })
+  })
+})
+
 describe('trailWsLabel', () => {
   test('strips the owner-repo prefix', () => {
     expect(trailWsLabel(null, [])).toBe('Ungrouped')
@@ -968,6 +979,8 @@ describe('historical merge_pr trail rows settle units', () => {
     expect(isUnitMerged(unit, gov(legacy({ pr_number: 5, repo: 'acme/web' })), [])).toBe(false)
     expect(isUnitMerged(unit, gov(legacy({ pr_number: 5 }, { is_superseded: true })), [])).toBe(false)
     expect(isUnitMerged(unit, gov(legacy({ pr_number: 6 })), [])).toBe(false)
+    expect(isUnitMerged(unit, gov(legacy({ pr_number: 5 })), [legacy({ pr_number: 5 }, { is_superseded: true })])).toBe(false)
+    expect(isUnitMerged(unit, gov(legacy({ pr_number: 5 })), [legacy({}, { id: 'q', supersedes_id: legacy({}).id })])).toBe(false)
     expect(isUnitMerged(unit, { governing_trail: 'x' }, [])).toBe(false)
     expect(isUnitMerged(unit, { governing_trail: [null, 7, legacy({ pr_number: 5 }, { evidence: null })] }, [])).toBe(false)
   })

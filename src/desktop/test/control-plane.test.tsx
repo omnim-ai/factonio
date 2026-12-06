@@ -540,7 +540,7 @@ describe('Publish PR flow', () => {
     for (const body of rig.pubBodies) {
       expect(body).toEqual({ repo: 'omnim-ai/factonio', branch: 'feat/x', expected_head_sha: SHA, title: EDITED.title, draft: true, confirmed: true, body: EDITED.body, base_branch: 'main', workstream: PUBT, card_id: 't_pimpl' })
     }
-    expect(rig.m.client.invalidated).toEqual(['factonio/cards', 'factonio/trail'])
+    expect(rig.m.client.invalidated).toEqual(['factonio/cards', 'factonio/trail', 'factonio/workstreams', 'factonio/workstream-cards', 'factonio/workstream-trail'])
     fire(action(modal(tree), 'open-change'))
     await tick()
     expect(rig.os.opened).toEqual([PR_URL])

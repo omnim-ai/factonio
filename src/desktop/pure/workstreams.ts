@@ -9,7 +9,7 @@ import { cardChangeUrl, changeUrlRepo } from './forge'
 import { groupBy, low, normalizeWirePhase, plural, verdictTone, wsName } from './formatters'
 import { PANEL_NODE, computeWorkstreamPanels } from './panels'
 import { publishEligibility } from './publish'
-import { designApprovalState } from './trail'
+import { designApprovalState, unsupersededRows } from './trail'
 
 type UnitPanels = PublishPanel[] | null | undefined
 
@@ -279,7 +279,7 @@ export function isUnitMerged(unit: UnitRef | null | undefined, wsMeta: unknown, 
   const repo = low(unit.repo)
   if (metaMergesPr(wsMeta, n, repo)) return true
   const mine = repoSpellings(repo)
-  return [...arrayOr(wsTrail), ...arrayOr(recordOr(wsMeta).governing_trail)].some(d => trailMergesPr(d, n, mine))
+  return unsupersededRows([...arrayOr(wsTrail), ...arrayOr(recordOr(wsMeta).governing_trail)]).some(d => trailMergesPr(d, n, mine))
 }
 
 // A landed local branch `merged_prs` entry (`number` null) at exactly the target's branch and head; the target's
@@ -296,6 +296,49 @@ export function localTargetLanded(card: LooseCard, wsMeta: unknown): boolean {
   if (!isPlainRecord(t) || !barrierStr(t.branch) || !FULL_SHA_RE.test(low(t.head_sha))) return false
   return arrayOr(recordOr(wsMeta).merged_prs).some(e => landedLocalMatches(e, t))
 }
+
+// The Change an unsuperseded `publish_change` row opened: its `change_id`, or a historical `publish_pr` row's
+// `change_id` / `pr_number` (a present canonical key wins, even malformed), as a positive integer only.
+function publishedChangeIdOf(decision: unknown, ev: Readonly<Record<string, unknown>>): number | null {
+  const id = decision === 'publish_change' ? ev.change_id : decision === 'publish_pr' ? canonicalField(ev, 'change_id', 'pr_number') : undefined
+  return posInt(id) ? id : null
+}
+
+// Raw (never trimmed) values as `foundation/validators.validate_repo_path` / `validate_default_branch` accept them:
+// a repo path of 2+ segments, none `.`, `..` or `-`-leading; a plain branch name that is no option, refspec, range,
+// git ref-format violation, whitespace or control character. Barrier-clean.
+const isRepoPath = (v: unknown): v is string =>
+  typeof v === 'string' && REPO_PATH.test(v) && !v.split('/').some(s => s === '.' || s === '..' || s.startsWith('-')) && !!barrierStr(v)
+const BAD_BRANCH_RE = /^[-+./]|\.\.|[:~^?*[\\\s\p{Cc}]|@\{|\/\/|\/\.|\.lock(?:\/|$)|[./]$|^@$|^HEAD$/u
+const isBranchName = (v: unknown): v is string => !!barrierStr(v) && !BAD_BRANCH_RE.test(v as string)
+// A raw full SHA string (either case), lowercased; never trimmed or coerced from another type.
+const fullSha = (v: unknown): string | null => (typeof v === 'string' && FULL_SHA_RE.test(v.toLowerCase()) ? v.toLowerCase() : null)
+// Destinations agree unless one is absent (null / undefined); a present one must be the identical string.
+const sameBase = (a: unknown, b: unknown) => a == null || b == null || (typeof a === 'string' && a === b)
+
+// A published row at exactly the target's repo (case-insensitive), branch and full head, and its destination when
+// both name one (`metrics/cards.promote_published_cards`).
+interface PublishTarget { repo: string; branch: string; base: unknown; sha: string }
+
+function publishRowMatches(d: unknown, t: PublishTarget) {
+  const ev = fieldOf(d, 'evidence')
+  if (!isPlainRecord(d) || !isPlainRecord(ev) || d.result !== 'published' || d.is_superseded || publishedChangeIdOf(d.decision, ev) == null) return false
+  return isRepoPath(ev.repo) && ev.repo.toLowerCase() === t.repo && ev.branch === t.branch && fullSha(ev.head_sha) === t.sha && sameBase(ev.base_branch, t.base)
+}
+
+/** The card's local target was already published as a Change at its exact head (an unsuperseded published
+ *  `publish_change` / `publish_pr` row in the /trail rows or GET /cards `governing_trail`), even when an older
+ *  backend has not promoted the card to its `pr`. */
+export function localTargetPublished(card: LooseCard, wsMeta: unknown, wsTrail: WsTrail): boolean {
+  const t = card?.local_target
+  const sha = fullSha(fieldOf(t, 'head_sha'))
+  if (!isPlainRecord(t) || !isRepoPath(t.repo) || !isBranchName(t.branch) || !sha) return false
+  const target: PublishTarget = { repo: t.repo.toLowerCase(), branch: t.branch, base: t.base_branch, sha }
+  return unsupersededRows([...arrayOr(wsTrail), ...arrayOr(recordOr(wsMeta).governing_trail)]).some(d => publishRowMatches(d, target))
+}
+
+// Already landed or published at its exact head: nothing left to publish.
+const targetDelivered = (c: LooseCard, wsMeta: unknown, wsTrail: WsTrail) => localTargetLanded(c, wsMeta) || localTargetPublished(c, wsMeta, wsTrail)
 
 // A local unit's current round (its newest card targeting a not-yet-seen head) landed at exactly its head and no
 // newer card is in flight, so an older landing on a reused branch never settles a newer target; a late card for an
@@ -586,9 +629,9 @@ function unitPr(key: string, cards: readonly Card[]) {
   }
 }
 
-// Only local cards are publish-eligible; a landed unit, or a card whose own head landed, never asks to publish.
+// Only local cards are publish-eligible; a landed unit, or a card whose own head landed or was published, never asks to publish.
 const unitPublishIds = (merged: boolean, cards: readonly Card[], wsCards: LooseCards, o: UnitBuildOpts) =>
-  (merged ? [] : cards.filter(c => publishEligibility(c, wsCards, o.panels).eligible && !localTargetLanded(c, o.wsMeta)).map(c => c.id))
+  (merged ? [] : cards.filter(c => publishEligibility(c, wsCards, o.panels).eligible && !targetDelivered(c, o.wsMeta, o.trailRows)).map(c => c.id))
 
 const unitIsComplete = (status: UnitStatusView, f: UnitFacts) =>
   !f.human && status.state !== 'needs_input' && (f.merged || (f.allDone && f.verified && !f.panelHold && !f.checks && !f.checksRunning))
@@ -792,9 +835,9 @@ export function isCardInMergedUnit(c: LooseCard, wsCards: LooseCards, wsMeta?: u
   return isUnitMerged(prRefFromUnitKey(key), wsMeta, wsTrail)
 }
 
-/** A local card's publish state; null without a local target, once its head landed or its unit settled. */
+/** A local card's publish state; null without a local target, once its head landed or was published, or its unit settled. */
 export function cardPublishState(c: Card, wsCards: LooseCards, panels: UnitPanels, wsMeta?: unknown, wsTrail?: WsTrail) {
-  if (!c.local_target || localTargetLanded(c, wsMeta) || isCardInMergedUnit(c, wsCards, wsMeta, wsTrail)) return null
+  if (!c.local_target || targetDelivered(c, wsMeta, wsTrail) || isCardInMergedUnit(c, wsCards, wsMeta, wsTrail)) return null
   return publishEligibility(c, wsCards, panels)
 }
 

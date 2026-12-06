@@ -134,3 +134,6 @@ export function sidebarTrail(query: SidebarTrailQuery | null | undefined, queryC
 }
 
 export const ARCHIVE_INVALIDATE: readonly (readonly string[])[] = [['factonio', 'workstreams'], ['factonio', 'cards'], ['factonio', 'trail'], ['factonio', 'status']]
+
+// A publish promotes the unit to its Change: every sidebar card / trail query (workstream-scoped ones too) refetches.
+export const PUBLISH_INVALIDATE: readonly (readonly string[])[] = [['factonio', 'cards'], ['factonio', 'trail'], ['factonio', 'workstreams'], ['factonio', 'workstream-cards'], ['factonio', 'workstream-trail']]
