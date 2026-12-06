@@ -559,8 +559,9 @@ def workstreams(
     """Workstream-first collapsed summaries of every workstream of the focused chat session (no card payloads).
 
     ``{session_id, workstreams: [...], counts}``; a missing or blank ``session_id`` fails closed to the empty
-    payload. Opt-in names and attention subtitles are re-checked against the barrier, path keys never leave, and
-    the whole payload goes through the public serializer. The retired ``tenant`` query parameter fails closed (422).
+    payload. Opt-in names, ``fallback_name`` topics and attention subtitles are re-checked against the barrier
+    (tainted: ``null``), path keys never leave, and the whole payload goes through the public serializer. The
+    retired ``tenant`` query parameter fails closed (422).
     """
     _reject_retired_tenant(tenant)
     result = _metrics.session_workstreams(_kanban_db(), session_id=session_id)
@@ -574,7 +575,7 @@ def workstreams(
     return _scrub_public(result)
 
 
-_SUMMARY_TEXT_FIELDS = ("display_name", "attention_subtitle")
+_SUMMARY_TEXT_FIELDS = ("display_name", "fallback_name", "attention_subtitle")
 _SUMMARY_FORBIDDEN_KEYS = ("cards", "mechanical_verifications", "report_path", "governing_trail", "change_gates")
 _CARD_SUMMARY_FIELDS = ("display_title", "attention_summary", "watchdog_alert")
 _WORKSTREAM_SUMMARY_MAPS = ("unit_names", "panel_summaries", "gate_summaries")
