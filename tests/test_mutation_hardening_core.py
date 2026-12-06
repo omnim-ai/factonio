@@ -3186,6 +3186,22 @@ class TestMechanicalVerifyTimingHardening(unittest.TestCase):
         self.assertEqual(fv._timed_hook_results([{"name": "a", "ok": True, "timeout_s": 1}]),
                          [{"name": "a", "ok": True, "timeout_s": 1}])
 
+    def test_failing_hook_diagnostics(self):
+        diag = {"exit_code": None, "timed_out": True, "output_excerpt": "", "report_error_code": None, "report_violations": []}
+        for good in ({**diag, "exit_code": 2, "report_error_code": "e", "report_violations": ["v"]}, diag, {}):
+            self.assertTrue(fv._valid_hook_result({"name": "a", "ok": False, **good}), good)
+        for key, bad in (("exit_code", True), ("exit_code", "1"), ("timed_out", 1), ("output_excerpt", None),
+                         ("report_error_code", 1), ("report_violations", "v"), ("report_violations", [1])):
+            self.assertFalse(fv._valid_hook_result({"name": "a", "ok": False, **diag, key: bad}), key)
+        fail = {"name": "a", "ok": False, "stdout": "x", "exit_code": "1", "timed_out": False}
+        self.assertEqual(fv._timed_hook_results([fail, {**fail, "ok": True}], True),
+                         [{"name": "a", "ok": False, "timed_out": False}, {"name": "a", "ok": True}])
+        self.assertEqual(fv._timed_hook_results([fail]), [{"name": "a", "ok": False}])
+        hook = {"name": "arch", "kind": "architecture", "ok": False, **diag}
+        r = _mv_receipt(hook_results=[hook], optional_hook_results=[hook])
+        self.assertEqual(r["hook_results"], [hook])
+        self.assertEqual(r["optional_hook_results"], [{"name": "arch", "kind": "architecture", "ok": False}])
+
     def test_bad_timing(self):
         self.assertFalse(fv._bad_timing({}, "duration_s", fv._duration_or_none))
         self.assertFalse(fv._bad_timing({"duration_s": 0}, "duration_s", fv._duration_or_none))
