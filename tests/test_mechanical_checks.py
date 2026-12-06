@@ -324,6 +324,44 @@ class TestFailingHookDiagnostics(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertFalse(fv._valid_hook_result(bad))
 
+    def test_canonical_receipt_persists_failing_required_hook_diagnostics(self):
+        from factonio.orchestrator.mechanical_verify import mv_log, mv_receipt
+        from factonio.verification.formal import mechanical_verify_blocking_reasons
+        from factonio.trail import find_mechanical_verify_receipt
+
+        plain = {"exit_code": 127, "timed_out": False, "output_excerpt": "sh: golangci-lint: command not found"}
+        report = {"exit_code": None, "timed_out": True, "output_excerpt": "", "report_error_code": "stale",
+                  "report_violations": ["error_count 2 exceeds max_error_count 0"]}
+        passing = {"name": "ok-hook", "kind": "static_check", "ok": True, "duration_s": 1.5, "timeout_s": 60}
+        hooks = [{"name": n, "kind": "static_check", "optional": False} for n in ("ok-hook", "lint", "report")]
+        fields = {"harness_present": True, "mechanical_checks": {**PASSING_RECEIPT, "hooks_ok": False}, "required_hooks": hooks,
+                  "hook_results": [{**passing, **plain}, {"name": "lint", "ok": False, **plain},
+                                   {"name": "report", "ok": False, "kind": "static_check", **report}],
+                  "optional_hook_results": [{"name": "opt", "ok": False, **plain}]}
+        t = {"target_mode": "pr", "full_repo": "acme/svc", "slug": "acme-svc", "workstream": "ws-diag", "head_sha": SHA,
+             "pr": 7, "branch": None, "base_branch": "main", "local": False, "unit": None}
+        ci = {"status": "skipped", "ok": True, "reasons": []}
+        with isolated_hermes_home():
+            mv_log(t, mv_receipt(t, ci, fields), impl_card_id=None, actor="test")
+            row = find_mechanical_verify_receipt(workstream="ws-diag", repo_slug="acme-svc", target_mode="pr",
+                                                 head_sha=SHA, pr_number=7, branch=None, base_branch="main", unit=None)
+        stored = (row or {})["evidence"]
+        for receipt in (stored, mv_receipt(t, ci, json.loads(json.dumps(stored)))):
+            self.assertEqual(json.dumps(receipt["hook_results"][0], sort_keys=True), json.dumps(passing, sort_keys=True))
+            self.assertEqual(receipt["hook_results"][1:], [{"name": "lint", "ok": False, **plain},
+                                                           {"name": "report", "kind": "static_check", "ok": False, **report}])
+            self.assertEqual(receipt["optional_hook_results"], [{"name": "opt", "ok": False}])
+            self.assertEqual(receipt["status"], "fail")
+        bogus = mv_receipt(t, ci, {**fields, "hook_results": [{"name": "lint", "ok": False, **plain, "exit_code": "1",
+                                                               "report_violations": [2]}]})
+        self.assertEqual(bogus["hook_results"], [{"name": "lint", "ok": False, "timed_out": False,
+                                                  "output_excerpt": plain["output_excerpt"]}])
+        for bad in ({"name": "/tmp/x", "ok": False, **plain}, {"name": "lint", "ok": 0, **plain}):
+            with self.subTest(bad=bad):
+                got = mv_receipt(t, ci, {**fields, "mechanical_checks": PASSING_RECEIPT, "hook_results": [bad]})
+                self.assertEqual(got["status"], "fail")
+                self.assertTrue(any("hook_results must be a list" in r for r in mechanical_verify_blocking_reasons(got)[0]))
+
 
 class TestFailingHookPublicError(unittest.TestCase):
     """`failing_hook_error`: one public line per failing required hook in the Mechanical Verification ``public_errors``."""

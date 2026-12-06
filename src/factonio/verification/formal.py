@@ -14,7 +14,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 from ..foundation.vocabulary import (
     GATE_VERIFY_ON_CI_POLICIES,
@@ -562,10 +562,22 @@ def _valid_required_hook(hook: Any) -> bool:
             and isinstance(hook.get("optional", False), bool))
 
 
+# The sanitized diagnostics a failing required hook result carries (`failing_hook_diagnostics`), by type check.
+_HOOK_DIAGNOSTICS: dict[str, Callable[[Any], bool]] = {
+    "exit_code": lambda v: v is None or type(v) is int,
+    "timed_out": lambda v: type(v) is bool,
+    "output_excerpt": lambda v: isinstance(v, str),
+    "report_error_code": lambda v: v is None or isinstance(v, str),
+    "report_violations": lambda v: isinstance(v, list) and all(isinstance(x, str) for x in v),
+}
+
+
 def _valid_hook_result(result: Any) -> bool:
-    """A public, path-free ``name``, a bool ``ok`` and, when ``kind`` is given, a known hook kind."""
+    """A public, path-free ``name``, a bool ``ok``, when ``kind`` is given a known hook kind, and every present
+    failing-hook diagnostic well typed."""
     return (isinstance(result, Mapping) and is_public_hook_name(result.get("name"))
-            and isinstance(result.get("ok"), bool) and ("kind" not in result or result["kind"] in HOOK_KINDS))
+            and isinstance(result.get("ok"), bool) and ("kind" not in result or result["kind"] in HOOK_KINDS)
+            and all(valid(result[k]) for k, valid in _HOOK_DIAGNOSTICS.items() if k in result))
 
 
 def _duplicate_names(entries: Sequence[Mapping[str, Any]]) -> list[str]:
@@ -884,17 +896,24 @@ def _with_duration(entry: dict[str, Any], raw: Any) -> dict[str, Any]:
     return entry if duration is None else {**entry, "duration_s": duration}
 
 
-def _timed_hook_result(src: Any) -> Any:
-    """One hook result kept to ``name`` / ``kind`` / ``ok`` plus valid timings; a non-mapping becomes ``None``."""
+def _timed_hook_result(src: Any, diagnostics: bool) -> Any:
+    """One hook result kept to ``name`` / ``kind`` / ``ok`` plus valid timings and, with ``diagnostics`` on a failing
+    (``ok is False``) result, its well-typed failing-hook diagnostics; a non-mapping becomes ``None``."""
     if not isinstance(src, Mapping):
         return None
     entry = _with_duration({k: src[k] for k in ("name", "kind", "ok") if k in src}, src)
     timeout = _timeout_or_none(src.get("timeout_s"))
-    return entry if timeout is None else {**entry, "timeout_s": timeout}
+    entry = entry if timeout is None else {**entry, "timeout_s": timeout}
+    if diagnostics and src.get("ok") is False:
+        entry.update((k, src[k]) for k, valid in _HOOK_DIAGNOSTICS.items() if k in src and valid(src[k]))
+    return entry
 
 
-def _timed_hook_results(hook_results: Any) -> list[Any]:
-    return [_timed_hook_result(e) for e in hook_results] if isinstance(hook_results, (list, tuple)) else []
+def _timed_hook_results(hook_results: Any, diagnostics: bool = False) -> list[Any]:
+    """Each `_timed_hook_result`; ``diagnostics`` only for required ``hook_results`` (optional hooks never carry them)."""
+    if not isinstance(hook_results, (list, tuple)):
+        return []
+    return [_timed_hook_result(e, diagnostics) for e in hook_results]
 
 
 def _list_or_empty(value: Any) -> list[Any]:
@@ -1099,9 +1118,10 @@ def build_mechanical_verify_evidence(
     """The canonical schema-v1 ``mechanical_verify`` receipt (the `trail.db` row's evidence).
 
     Inputs are normalized fail closed (non-boolean flags count as failed, scenarios become opaque
-    ``scenario-NN`` labels, hook entries keep only ``name`` / ``kind`` / ``optional`` / ``ok``), every field is
-    scrubbed with `scrub_public`, and the overall ``status`` (``pass`` / ``fail`` / ``pending``) and ``ok`` are
-    derived by `mechanical_verify_blocking_reasons`. ``ValueError`` on an invalid target, repo or SHA, a missing
+    ``scenario-NN`` labels, hook entries keep only ``name`` / ``kind`` / ``optional`` / ``ok`` plus, on a failing
+    required hook result, its well-typed ``exit_code`` / ``timed_out`` / ``output_excerpt`` / ``report_error_code`` /
+    ``report_violations`` diagnostics), every field is scrubbed with `scrub_public`, and the overall ``status``
+    (``pass`` / ``fail`` / ``pending``) and ``ok`` are derived by `mechanical_verify_blocking_reasons`. ``ValueError`` on an invalid target, repo or SHA, a missing
     ``ci_gate``, or if any hidden-scenario reference survives serialization.
 
     Optional timings are additive: a finite non-negative ``duration_s`` (overall, and on the raw ``mechanical_checks`` /
@@ -1121,7 +1141,7 @@ def build_mechanical_verify_evidence(
         "ci_gate": _with_duration(_norm_ci_gate(ci_gate), ci_gate),
         "gate_loosening": _norm_gate_loosening(gate_loosening),
         "required_hooks": [_public_named(e) for e in _project(required_hooks, ("name", "kind", "optional"))],
-        "hook_results": [_public_named(e) for e in _timed_hook_results(hook_results)],
+        "hook_results": [_public_named(e) for e in _timed_hook_results(hook_results, diagnostics=True)],
         "scenarios": _opaque_scenarios(scenarios),
         "changed_files": list(changed_files) if isinstance(changed_files, (list, tuple)) else [],
         "pure_core_globs": _str_list(pure_core_globs),
