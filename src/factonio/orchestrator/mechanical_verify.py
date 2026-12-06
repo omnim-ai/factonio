@@ -488,8 +488,11 @@ def mechanical_verify_sections(gate: Optional[Mapping[str, Any]]) -> tuple[str, 
               "proven on this head. Run a targeted command ONLY to reproduce a specific new bug or counterexample you "
               "found in the diff.\n" + watched)
     bb = (title + "### Mechanical Verification (Passed — Exploratory Checks Only)\n" + pin + proven
-          + "- Do NOT re-run Doctor, `.factonio/` hooks, unit tests, lint, type checks, formal specs or read-only probes already "
-            "proven on this head. Execute ONLY Exploratory Checks: prose Holdouts, interactive, exploratory and UI scenarios. "
+          + "- Do NOT re-run the baseline already proven on this head: the declared Doctor, `.factonio/` hook, read-only probe "
+            "and formal-spec commands, run as declared. Execute Exploratory Checks: run EVERY prose scenario, including scenarios "
+            "that run tests or Repository commands with a varied environment (`PATH`, env vars), flags (`-run`, `-count`, "
+            "`-shuffle`), injected faults or isolated inputs (a scenario is never `inconclusive` merely because it runs a test "
+            "command), plus interactive, exploratory and UI scenarios. "
           + record)
     return diff, bb
 

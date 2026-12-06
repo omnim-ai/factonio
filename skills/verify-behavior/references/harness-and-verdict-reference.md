@@ -16,11 +16,12 @@ When the Card carries a `## Mechanical Verification Receipt` section naming a re
 | --- | --- |
 | Doctor commands | build and launch the artifact you drive |
 | every `.factonio/` hook (`static_check`, `architecture`, `code_health`, `property_test`, `mutation`, `formal_spec`, `visual_diff`) | prose scenarios and acceptance criteria that need judgment |
-| unit tests, lint, type checks | interactive and exploratory flows from the user's point of view |
+| unit tests, lint, type checks, exactly as the declared hooks run them | every prose scenario, including scenarios that run tests or Repository commands with a varied environment (`PATH`, env vars), flags (`-run`, `-count`, `-shuffle`), injected faults or isolated inputs |
+| | interactive and exploratory flows from the user's point of view |
 | formal specs (model check, trace replay, `sync_commit` freshness) | UI/visual fidelity against approved `design/` previews |
 | Read-only probes and `gate_loosening` | anything the receipt does not list as proven |
 
-- The receipt proves Repository checks only; every prose Holdout still runs here. Cite the receipt id instead of re-running the checks it proved.
+- The receipt proves the baseline only: the declared Doctor, `.factonio/` hook, read-only probe and formal-spec commands, run as declared. Every prose Holdout still runs here, including one that runs a test command under a varied environment, flags, injected faults or isolated inputs: a scenario is never `inconclusive` merely because it runs a test command. Cite the receipt id instead of re-running the baseline it proved.
 - **Earned fast path:** when zero Holdouts exist and every prerequisite holds (`blackbox_mode: mechanical_only`), no Behavior Check Card is spawned at all, because the Harness already proved deterministic behavior. If you are reading this on a Card, Exploratory Checks are required.
 - The receipt proves nothing when its `head_sha` differs from your checkout, when the section is absent, or when it reports anything other than a pass: run the full procedure (Mechanical Checks and Exploratory Checks).
 - Report `mechanical_verify_receipt` as the `d_<id>` you relied on, or `null`.

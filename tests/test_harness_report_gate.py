@@ -245,8 +245,11 @@ class TestReportHookGate(unittest.TestCase):
                              "report": {"parser": "sarif", "path": "out/o.sarif"}})
             chk = {"hooks": [], "hook_results": res}
             _, results = hook_evidence(chk, timings=True)
-            self.assertEqual([sorted(r) for r in results], [["duration_s", "kind", "name", "ok", "timeout_s"]])
-            self.assertEqual(results[0]["ok"], False)
+            self.assertEqual([sorted(r) for r in results], [["duration_s", "exit_code", "kind", "name", "ok", "output_excerpt",
+                                                             "report_error_code", "report_violations", "timed_out",
+                                                             "timeout_s"]])
+            self.assertEqual((results[0]["ok"], results[0]["report_error_code"]), (False, None))
+            self.assertEqual(results[0]["report_violations"], res["results"][0]["report"]["violations"][:5])
             self.assertEqual([sorted(r) for r in optional_hook_evidence(chk)],
                              [["duration_s", "kind", "name", "ok", "timeout_s"]])
 

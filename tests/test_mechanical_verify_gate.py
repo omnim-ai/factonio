@@ -1674,7 +1674,7 @@ class TestSpawnGate(unittest.TestCase):
             self.assertNotIn(".factonio", stamp)
             self.assertNotIn("holdout", stamp)
             self.assertIn("### Mechanical Verification (Passed — Exploratory Checks Only)", bb)
-            self.assertIn("Execute ONLY Exploratory Checks", bb)
+            self.assertIn("Do NOT re-run the baseline already proven on this head", bb)
             self.assertNotIn("--run-hooks", bb, "Mechanical Verification already proved the hooks on this head")
             row = _trail_rows("spawn_verify", WORKSTREAM)[0]
             self.assertEqual(row["evidence"]["mechanical_verify_decision_id"], did)

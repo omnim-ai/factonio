@@ -743,10 +743,37 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self.assertLess(text.index("## Strict Information Barrier"), text.index(heading))
         self.assertLess(text.index(heading), text.index("## Procedure"))
         self.assertIn("`mechanical_verify_receipt`", text.split("## Output Format", 1)[1])
+        section = text.split(heading, 1)[1].split("\n## ", 1)[0]
+        self._assert_all_in(section, (
+            "**DO NOT re-run the baseline**",
+            "the declared Doctor, `.factonio/` hook, read-only probe and formal-spec commands, run as declared",
+            "**every prose scenario**", "tests or Repository commands",
+            "with a varied environment (`PATH`, env vars), flags (`-run`, `-count`, `-shuffle`), injected faults or "
+            "isolated inputs", "a scenario is never `inconclusive` merely because it runs a test command",
+        ), "verify-behavior receipt section")
+        self.assertNotIn("unit tests, lint, type checks", section)
+        from factonio.orchestrator.mechanical_verify import mechanical_verify_sections
+        from tests._mechanical_verify import _receipt
+
+        diff, bb = mechanical_verify_sections({"status": "pass", "decision_id": "d_1", "receipt": _receipt()})
+        self._assert_all_in(bb, (
+            "### Mechanical Verification (Passed — Exploratory Checks Only)",
+            "Do NOT re-run the baseline already proven on this head: the declared Doctor, `.factonio/` hook, read-only "
+            "probe and formal-spec commands, run as declared.",
+            "run EVERY prose scenario, including scenarios that run tests or Repository commands with a varied environment "
+            "(`PATH`, env vars), flags (`-run`, `-count`, `-shuffle`), injected faults or isolated inputs (a scenario is "
+            "never `inconclusive` merely because it runs a test command)",
+        ), "Behavior Check receipt section")
+        self.assertNotIn("Execute ONLY", bb)
+        self.assertIn("Do NOT re-run unit tests, `ruff`, `mypy`, hooks, formal specs or other deterministic checks", diff)
         ref = self._read("skills/verify-behavior/references/harness-and-verdict-reference.md")
         self._assert_all_in(ref, (
             "## Exploratory Checks only when a Mechanical Verification receipt is present (long form)", "DO NOT re-run",
             "`blackbox_mode: mechanical_only`", "`scenario-NN`", "`mechanical_verify_receipt`",
+            "the declared Doctor, `.factonio/` hook, read-only probe and formal-spec commands, run as declared",
+            "every prose scenario, including scenarios that run tests or Repository commands with a varied environment "
+            "(`PATH`, env vars), flags (`-run`, `-count`, `-shuffle`), injected faults or isolated inputs",
+            "a scenario is never `inconclusive` merely because it runs a test command",
         ), "verify-blackbox reference")
 
     def test_orchestrator_two_stage_verification_and_prompt(self):
