@@ -3957,19 +3957,19 @@ function mergedLandingMs(row, vetoed) {
   return typeof row.ts === "string" && ISO_WITH_OFFSET.test(row.ts) ? trailMs(row.ts) : null;
 }
 function completionEndMs(cards, rows) {
-  let end = null;
+  const ends = [];
   for (const c of cards) {
     const done = positiveTs(c.completed_at);
     if (done !== null)
-      end = Math.max(end ?? done * 1000, done * 1000);
+      ends.push(done * 1000);
   }
   const vetoed = supersededIds(rows);
   for (const row of rows) {
     const ms = mergedLandingMs(row, vetoed);
     if (ms !== null)
-      end = Math.max(end ?? ms, ms);
+      ends.push(ms);
   }
-  return end;
+  return ends.length ? Math.max(...ends) : null;
 }
 function completionActiveSeconds(cards) {
   let sum = null;
@@ -11897,10 +11897,9 @@ function collapsedWorkstreamHeader(i) {
   return { status, progress, note: progress.totalUnits === 0 ? collapsedFramingNote(i.part.framing, mode, i.mode?.reportExists) : null, duration: completionDuration(status, i.completion) };
 }
 function completionDuration(status, completion) {
-  const wall = completion?.wallSeconds ?? null;
-  if (status.text !== "Done" || wall === null)
+  if (status.text !== "Done" || completion == null || completion.wallSeconds === null)
     return null;
-  const active = completion?.activeSeconds ?? null;
+  const { wallSeconds: wall, activeSeconds: active } = completion;
   return { text: fmtDur(wall), title: active === null ? `Wall ${fmtDur(wall)}` : `Wall ${fmtDur(wall)} · Active ${fmtDur(active)}` };
 }
 

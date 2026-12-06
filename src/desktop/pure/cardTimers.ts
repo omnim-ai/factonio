@@ -105,17 +105,17 @@ function mergedLandingMs(row: TrailDecision, vetoed: Set<unknown>): number | nul
 }
 
 function completionEndMs(cards: readonly CompletionCard[], rows: readonly TrailDecision[]): number | null {
-  let end: number | null = null
+  const ends: number[] = []
   for (const c of cards) {
     const done = positiveTs(c.completed_at)
-    if (done !== null) end = Math.max(end ?? done * 1000, done * 1000)
+    if (done !== null) ends.push(done * 1000)
   }
   const vetoed = supersededIds(rows)
   for (const row of rows) {
     const ms = mergedLandingMs(row, vetoed)
-    if (ms !== null) end = Math.max(end ?? ms, ms)
+    if (ms !== null) ends.push(ms)
   }
-  return end
+  return ends.length ? Math.max(...ends) : null
 }
 
 function completionActiveSeconds(cards: readonly CompletionCard[]): number | null {

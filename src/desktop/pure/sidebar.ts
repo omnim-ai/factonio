@@ -668,8 +668,7 @@ export function collapsedWorkstreamHeader(i: CollapsedHeaderInput): CollapsedWor
 
 /** Only a `Done` workstream with a known wall time shows its duration. */
 export function completionDuration(status: CollapsedStatus, completion: WorkstreamCompletion | null | undefined): CollapsedWorkstreamView['duration'] {
-  const wall = completion?.wallSeconds ?? null
-  if (status.text !== 'Done' || wall === null) return null
-  const active = completion?.activeSeconds ?? null
+  if (status.text !== 'Done' || completion == null || completion.wallSeconds === null) return null
+  const { wallSeconds: wall, activeSeconds: active } = completion
   return { text: fmtDur(wall), title: active === null ? `Wall ${fmtDur(wall)}` : `Wall ${fmtDur(wall)} · Active ${fmtDur(active)}` }
 }

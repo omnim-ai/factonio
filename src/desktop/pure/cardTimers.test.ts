@@ -190,6 +190,8 @@ describe('workstreamCompletion', () => {
       expect(workstreamCompletion(GOLD_CARDS, [land('x', LATE, o)]).wallSeconds).toBe(1231)
     }
     expect(workstreamCompletion(GOLD_CARDS, [land('x', LATE, { is_superseded: false })]).wallSeconds).toBe(4931)
+    // An id-less row flagged superseded never counts, though no id can be vetoed.
+    expect(workstreamCompletion(GOLD_CARDS, [land(null as never, LATE, { is_superseded: true })]).wallSeconds).toBe(1231)
   })
   test('trail ts needs an ISO string with an explicit Z or ±HH:MM offset, truncated to whole ms', () => {
     expect(workstreamCompletion(GOLD_CARDS, [land('x', '2026-12-06T18:20:00+01:00')]).wallSeconds).toBe(4931)
@@ -197,7 +199,7 @@ describe('workstreamCompletion', () => {
     expect(workstreamCompletion(GOLD_CARDS, [land('x', '2026-12-06T17:20Z')]).wallSeconds).toBe(4931)
     expect(workstreamCompletion([{ created_at: 1796573959, completed_at: null }], [land('x', '2026-12-06T16:19:19.999999Z')]).wallSeconds).toBe(0)
     expect(workstreamCompletion([{ created_at: 1796573958, completed_at: null }], [land('x', '2026-12-06T16:19:19.999999Z')]).wallSeconds).toBe(1)
-    for (const ts of ['2026-12-06T17:20:00', '2026-12-06 17:20:00Z', 'x2026-12-06T17:20:00Z', '2026-12-06T17:20:00Zx', '2026-12-06T17:20:00+0100', 'Sun, 06 Dec 2026 17:20:00 +00:00', 1796576400, null, true, '']) {
+    for (const ts of ['2026-12-06T17:20:00', '2026-12-06 17:20:00Z', 'x2026-12-06T17:20:00Z', '+002026-12-06T17:20:00Z', '2026-12-06T17:20:00Zx', '2026-12-06T17:20:00+0100', 'Sun, 06 Dec 2026 17:20:00 +00:00', 1796576400, null, true, '']) {
       expect(workstreamCompletion(GOLD_CARDS, [land('x', ts)]).wallSeconds).toBe(1231)
     }
   })
