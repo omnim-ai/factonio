@@ -599,22 +599,22 @@
     {
       "name": "desktop-arch-purity-sensitivity",
       "command": "bun run desktop:arch",
-      "negative_command": "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; mkdir -p \"$d/src\" && cp -R src/desktop \"$d/src/\" && cp -R scripts package.json bun.lock tsconfig.json .dependency-cruiser.cjs \"$d\"/ && printf \"import { useState } from \\\"react\\\"\\nexport const leak = useState\\n\" >> \"$d/src/desktop/pure/cards.ts\" && bun \"$d/scripts/desktop-gate.ts\" arch'",
+      "negative_command": "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; mkdir -p \"$d/src\" \"$d/tools\" && cp -R src/desktop \"$d/src/\" && cp -R tools/desktop \"$d/tools/\" && cp -R package.json bun.lock tsconfig.json .dependency-cruiser.cjs \"$d\"/ && printf \"import { useState } from \\\"react\\\"\\nexport const leak = useState\\n\" >> \"$d/src/desktop/pure/cards.ts\" && bun \"$d/tools/desktop/desktop-gate.ts\" arch'",
       "timeout": 600,
-      "description": "The desktop-arch gate passes on src/desktop/ and rejects a temp copy whose pure core imports React (pure-core-isolation and react-runtime-only-in-api violations); the copy runs the real scripts/desktop-gate.ts out of tree (read-only).",
-      "verified_at": "2026-12-06T06:16:10Z",
+      "description": "The desktop-arch gate passes on src/desktop/ and rejects a temp copy whose pure core imports React (pure-core-isolation and react-runtime-only-in-api violations); the copy runs the real tools/desktop/desktop-gate.ts out of tree (read-only).",
+      "verified_at": "2026-12-06T14:54:37Z",
       "exit_code": 2,
-      "verified_commit": "8d3a4084e89abe401ca2bafca38495156040c870"
+      "verified_commit": "e79731465eb5a4922809d1a89b10145aca9afc6f"
     },
     {
       "name": "desktop-arch-sdk-sensitivity",
       "command": "bun run desktop:arch",
-      "negative_command": "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; mkdir -p \"$d/src\" && cp -R src/desktop \"$d/src/\" && cp -R scripts package.json bun.lock tsconfig.json .dependency-cruiser.cjs \"$d\"/ && printf \"import { host as sdkLeak } from \\\"@hermes/plugin-sdk\\\"\\nexport const leak = sdkLeak\\n\" >> \"$d/src/desktop/components/Banner.tsx\" && bun \"$d/scripts/desktop-gate.ts\" arch'",
+      "negative_command": "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; mkdir -p \"$d/src\" \"$d/tools\" && cp -R src/desktop \"$d/src/\" && cp -R tools/desktop \"$d/tools/\" && cp -R package.json bun.lock tsconfig.json .dependency-cruiser.cjs \"$d\"/ && printf \"import { host as sdkLeak } from \\\"@hermes/plugin-sdk\\\"\\nexport const leak = sdkLeak\\n\" >> \"$d/src/desktop/components/Banner.tsx\" && bun \"$d/tools/desktop/desktop-gate.ts\" arch'",
       "timeout": 600,
-      "description": "The desktop-arch gate passes on src/desktop/ and rejects a temp copy whose components/ layer imports a @hermes/plugin-sdk runtime value (sdk-runtime-only-in-api AST violation that dependency-cruiser alone cannot see); the copy runs the real scripts/desktop-gate.ts out of tree (read-only).",
-      "verified_at": "2026-12-06T06:16:14Z",
+      "description": "The desktop-arch gate passes on src/desktop/ and rejects a temp copy whose components/ layer imports a @hermes/plugin-sdk runtime value (sdk-runtime-only-in-api AST violation that dependency-cruiser alone cannot see); the copy runs the real tools/desktop/desktop-gate.ts out of tree (read-only).",
+      "verified_at": "2026-12-06T14:54:37Z",
       "exit_code": 1,
-      "verified_commit": "8d3a4084e89abe401ca2bafca38495156040c870"
+      "verified_commit": "e79731465eb5a4922809d1a89b10145aca9afc6f"
     }
   ],
   "discovered_surfaces": {
@@ -686,8 +686,6 @@
     ".oxlintrc.json",
     ".dependency-cruiser.cjs",
     ".github/workflows/**",
-    "scripts/build-desktop.ts",
-    "scripts/desktop-gate.ts",
     "tools/desktop/build-desktop.ts",
     "tools/desktop/desktop-gate.ts",
     "tools/run_tests.py",

@@ -988,7 +988,7 @@ class TestMutationManifestWiring(unittest.TestCase):
                           "desktop-arch-sdk-sensitivity"])
         for desktop in probes[-2:]:
             self.assertEqual(desktop["command"], "bun run desktop:arch")
-            self.assertIn('bun "$d/scripts/desktop-gate.ts" arch', desktop["negative_command"])
+            self.assertIn('bun "$d/tools/desktop/desktop-gate.ts" arch', desktop["negative_command"])
         self.assertIn('@hermes/plugin-sdk', probes[-1]["negative_command"])
         self.assertIn('src/desktop/components/', probes[-1]["negative_command"])
         self.assertIn("mutation-core", (PLUGIN_ROOT / ".factonio" / "verify.md").read_text(encoding="utf-8"))
