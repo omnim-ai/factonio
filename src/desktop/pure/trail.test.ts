@@ -979,6 +979,8 @@ describe('historical merge_pr trail rows settle units', () => {
     expect(isUnitMerged(unit, gov(legacy({ pr_number: 5, repo: 'acme/web' })), [])).toBe(false)
     expect(isUnitMerged(unit, gov(legacy({ pr_number: 5 }, { is_superseded: true })), [])).toBe(false)
     expect(isUnitMerged(unit, gov(legacy({ pr_number: 6 })), [])).toBe(false)
+    expect(isUnitMerged(unit, gov(legacy({ pr_number: 5 })), [legacy({ pr_number: 5 }, { is_superseded: true })])).toBe(false)
+    expect(isUnitMerged(unit, gov(legacy({ pr_number: 5 })), [legacy({}, { id: 'q', supersedes_id: legacy({}).id })])).toBe(false)
     expect(isUnitMerged(unit, { governing_trail: 'x' }, [])).toBe(false)
     expect(isUnitMerged(unit, { governing_trail: [null, 7, legacy({ pr_number: 5 }, { evidence: null })] }, [])).toBe(false)
   })

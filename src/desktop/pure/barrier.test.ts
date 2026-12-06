@@ -198,6 +198,15 @@ describe('host-path evidence values', () => {
     expect(stripHostPaths([])).toStrictEqual([])
   })
 
+  test('an own `__proto__` key stays an ordinary writable, deletable data property (never the prototype)', () => {
+    const stripped = stripHostPaths(JSON.parse('{"card_id":{"__proto__":{"toString":null},"p":"/home/me/x"}}')) as Record<string, Record<string, unknown>>
+    const card = stripped.card_id!
+    expect(Object.getPrototypeOf(card)).toBe(Object.prototype)
+    expect(String(card)).toBe('[object Object]')
+    expect(Object.keys(card)).toEqual(['__proto__'])
+    expect(Object.getOwnPropertyDescriptor(card, '__proto__')).toEqual({ value: { toString: null }, enumerable: true, writable: true, configurable: true })
+  })
+
   test('property: stripHostPaths evidence never holds a host-path leaf and is idempotent', () => {
     const leaf = fc.oneof(fc.constantFrom(...HOST_PATH_VALUES, ...NOT_HOST_PATH_VALUES), fc.integer(), fc.constant(null))
     const tree = fc.letrec(tie => ({ node: fc.oneof({ depthSize: 'small' }, leaf, fc.array(tie('node'), { maxLength: 3 }), fc.dictionary(safeWord, tie('node'), { maxKeys: 3 })) })).node

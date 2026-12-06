@@ -448,6 +448,17 @@ export function groupTrailRows(rows: readonly Decision[] | null | undefined, now
   return days.map(day => ({ key: day.key, label: trailDayLabel(day.key, now), count: day.rows.length, items: foldRoutineDecisions(day.rows) }))
 }
 
+/** Every decision id any of `rows` reports superseded (`is_superseded`) or supersedes (`supersedes_id`), so a stale
+ *  active copy of a row from one snapshot never outlives a supersession another snapshot knows about. */
+export const supersededIds = (rows: readonly unknown[]): Set<unknown> =>
+  new Set(rows.filter(isPlainRecord).flatMap(d => [d.is_superseded === true ? d.id : null, d.supersedes_id]).filter(id => id != null))
+
+/** The plain-record rows no row of `rows` marks superseded (by id, across every snapshot merged into `rows`). */
+export function unsupersededRows(rows: readonly unknown[]): Readonly<Record<string, unknown>>[] {
+  const vetoed = supersededIds(rows)
+  return rows.filter(isPlainRecord).filter(d => !vetoed.has(d.id))
+}
+
 // Follows `supersedes_id` from `d` through the loaded rows; a cycle or a 50-hop chain stops.
 function supersessionChainOf(d: TrailDecision, byId: Map<unknown, TrailDecision>): SupersessionChainView {
   const priors: TrailDecision[] = []

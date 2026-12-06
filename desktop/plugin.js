@@ -202,7 +202,7 @@ function stripHostPaths(v) {
   const out = {};
   for (const [k, x] of Object.entries(v))
     if (!isHostPathValue(x))
-      out[k] = stripHostPaths(x);
+      Object.defineProperty(out, k, { value: stripHostPaths(x), enumerable: true, writable: true, configurable: true });
   return out;
 }
 var safeEvidence = (e) => stripHostPaths(Object.fromEntries(Object.entries(e).filter(([k, v]) => !mentionsHoldout(k) && !mentionsHoldout(v))));
@@ -3288,6 +3288,11 @@ function groupTrailRows(rows, now = Date.now()) {
     day.rows.push(d);
   }
   return days.map((day) => ({ key: day.key, label: trailDayLabel(day.key, now), count: day.rows.length, items: foldRoutineDecisions(day.rows) }));
+}
+var supersededIds = (rows) => new Set(rows.filter(isPlainRecord).flatMap((d) => [d.is_superseded === true ? d.id : null, d.supersedes_id]).filter((id) => id != null));
+function unsupersededRows(rows) {
+  const vetoed = supersededIds(rows);
+  return rows.filter(isPlainRecord).filter((d) => !vetoed.has(d.id));
 }
 function supersessionChainOf(d, byId) {
   const priors = [];
@@ -7541,7 +7546,7 @@ function isUnitMerged(unit, wsMeta, wsTrail) {
   if (metaMergesPr(wsMeta, n, repo))
     return true;
   const mine = repoSpellings(repo);
-  return [...arrayOr(wsTrail), ...arrayOr(recordOr(wsMeta).governing_trail)].some((d) => trailMergesPr(d, n, mine));
+  return unsupersededRows([...arrayOr(wsTrail), ...arrayOr(recordOr(wsMeta).governing_trail)]).some((d) => trailMergesPr(d, n, mine));
 }
 function landedLocalMatches(e, t) {
   if (!isPlainRecord(e) || e.number != null || e.change_id !== t.branch || low(e.head_sha) !== low(t.head_sha))
@@ -7559,7 +7564,9 @@ function publishedChangeIdOf(decision, ev) {
   const id = decision === "publish_change" ? ev.change_id : decision === "publish_pr" ? canonicalField(ev, "change_id", "pr_number") : undefined;
   return posInt(id) ? id : null;
 }
-var isRepoPath = (v) => typeof v === "string" && REPO_PATH.test(v);
+var isRepoPath = (v) => typeof v === "string" && REPO_PATH.test(v) && !v.split("/").some((s) => s === "." || s === ".." || s.startsWith("-")) && !!barrierStr(v);
+var BAD_BRANCH_RE = /^[-+./]|\.\.|[:~^?*[\\\s\p{Cc}]|@\{|\/\/|\/\.|\.lock(?:\/|$)|[./]$|^@$|^HEAD$/u;
+var isBranchName = (v) => typeof v === "string" && v !== "" && !BAD_BRANCH_RE.test(v) && !!barrierStr(v);
 var fullSha2 = (v) => typeof v === "string" && FULL_SHA_RE.test(v.toLowerCase()) ? v.toLowerCase() : null;
 var sameBase = (a, b) => a == null || b == null || typeof a === "string" && a === b;
 function publishRowMatches(d, t) {
@@ -7571,14 +7578,10 @@ function publishRowMatches(d, t) {
 function localTargetPublished(card, wsMeta, wsTrail) {
   const t = card?.local_target;
   const sha = fullSha2(fieldOf(t, "head_sha"));
-  const branch = barrierStr(fieldOf(t, "branch"));
-  if (!isPlainRecord(t) || !isRepoPath(t.repo) || !branch || !sha)
+  if (!isPlainRecord(t) || !isRepoPath(t.repo) || !isBranchName(t.branch) || !sha)
     return false;
-  const target = { repo: t.repo.toLowerCase(), branch, base: t.base_branch, sha };
-  for (const d of [...arrayOr(wsTrail), ...arrayOr(recordOr(wsMeta).governing_trail)])
-    if (publishRowMatches(d, target))
-      return true;
-  return false;
+  const target = { repo: t.repo.toLowerCase(), branch: t.branch, base: t.base_branch, sha };
+  return unsupersededRows([...arrayOr(wsTrail), ...arrayOr(recordOr(wsMeta).governing_trail)]).some((d) => publishRowMatches(d, target));
 }
 var targetDelivered = (c, wsMeta, wsTrail) => localTargetLanded(c, wsMeta) || localTargetPublished(c, wsMeta, wsTrail);
 function localRoundLanded(cards, wsMeta) {
@@ -11831,13 +11834,15 @@ function governingTrailFromMeta(meta) {
 function withLoadedTrail(governing, loaded) {
   if (governing == null || loaded == null)
     return governing;
+  const all = [...governing, ...loaded];
+  const vetoed = supersededIds(all);
   const seen = new Set;
   const rows = [];
-  for (const d of [...governing, ...loaded]) {
+  for (const d of all) {
     if (seen.has(d.id))
       continue;
     seen.add(d.id);
-    rows.push(d);
+    rows.push(vetoed.has(d.id) ? { ...d, is_superseded: true } : d);
   }
   return trailDecisions({ decisions: rows });
 }

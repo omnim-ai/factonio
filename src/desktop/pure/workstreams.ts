@@ -9,7 +9,7 @@ import { cardChangeUrl, changeUrlRepo } from './forge'
 import { groupBy, low, normalizeWirePhase, plural, verdictTone, wsName } from './formatters'
 import { PANEL_NODE, computeWorkstreamPanels } from './panels'
 import { publishEligibility } from './publish'
-import { designApprovalState } from './trail'
+import { designApprovalState, unsupersededRows } from './trail'
 
 type UnitPanels = PublishPanel[] | null | undefined
 
@@ -279,7 +279,7 @@ export function isUnitMerged(unit: UnitRef | null | undefined, wsMeta: unknown, 
   const repo = low(unit.repo)
   if (metaMergesPr(wsMeta, n, repo)) return true
   const mine = repoSpellings(repo)
-  return [...arrayOr(wsTrail), ...arrayOr(recordOr(wsMeta).governing_trail)].some(d => trailMergesPr(d, n, mine))
+  return unsupersededRows([...arrayOr(wsTrail), ...arrayOr(recordOr(wsMeta).governing_trail)]).some(d => trailMergesPr(d, n, mine))
 }
 
 // A landed local branch `merged_prs` entry (`number` null) at exactly the target's branch and head; the target's
@@ -304,7 +304,13 @@ function publishedChangeIdOf(decision: unknown, ev: Readonly<Record<string, unkn
   return posInt(id) ? id : null
 }
 
-const isRepoPath = (v: unknown): v is string => typeof v === 'string' && REPO_PATH.test(v)
+// Raw (never trimmed) values as `foundation/validators.validate_repo_path` / `validate_default_branch` accept them:
+// a repo path of 2+ segments, none `.`, `..` or `-`-leading; a plain branch name that is no option, refspec, range,
+// git ref-format violation, whitespace or control character. Barrier-clean.
+const isRepoPath = (v: unknown): v is string =>
+  typeof v === 'string' && REPO_PATH.test(v) && !v.split('/').some(s => s === '.' || s === '..' || s.startsWith('-')) && !!barrierStr(v)
+const BAD_BRANCH_RE = /^[-+./]|\.\.|[:~^?*[\\\s\p{Cc}]|@\{|\/\/|\/\.|\.lock(?:\/|$)|[./]$|^@$|^HEAD$/u
+const isBranchName = (v: unknown): v is string => typeof v === 'string' && v !== '' && !BAD_BRANCH_RE.test(v) && !!barrierStr(v)
 // A raw full SHA string (either case), lowercased; never trimmed or coerced from another type.
 const fullSha = (v: unknown): string | null => (typeof v === 'string' && FULL_SHA_RE.test(v.toLowerCase()) ? v.toLowerCase() : null)
 // Destinations agree unless one is absent (null / undefined); a present one must be the identical string.
@@ -326,11 +332,9 @@ function publishRowMatches(d: unknown, t: PublishTarget) {
 export function localTargetPublished(card: LooseCard, wsMeta: unknown, wsTrail: WsTrail): boolean {
   const t = card?.local_target
   const sha = fullSha(fieldOf(t, 'head_sha'))
-  const branch = barrierStr(fieldOf(t, 'branch'))
-  if (!isPlainRecord(t) || !isRepoPath(t.repo) || !branch || !sha) return false
-  const target: PublishTarget = { repo: t.repo.toLowerCase(), branch, base: t.base_branch, sha }
-  for (const d of [...arrayOr(wsTrail), ...arrayOr(recordOr(wsMeta).governing_trail)]) if (publishRowMatches(d, target)) return true
-  return false
+  if (!isPlainRecord(t) || !isRepoPath(t.repo) || !isBranchName(t.branch) || !sha) return false
+  const target: PublishTarget = { repo: t.repo.toLowerCase(), branch: t.branch, base: t.base_branch, sha }
+  return unsupersededRows([...arrayOr(wsTrail), ...arrayOr(recordOr(wsMeta).governing_trail)]).some(d => publishRowMatches(d, target))
 }
 
 // Already landed or published at its exact head: nothing left to publish.

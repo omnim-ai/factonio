@@ -2,7 +2,7 @@
 // workstream, its on-demand workstream-scoped `/trail` query, and when the legacy global poll runs.
 import { TRAIL_LIMIT } from './constants'
 import { groupBy } from './formatters'
-import { trailDecisions } from './trail'
+import { supersededIds, trailDecisions } from './trail'
 import type { TrailDecision, WorkstreamMeta } from '../types/domain'
 
 /** A workstream-scoped `GET /trail` query; disabled (no path) unless active with a named workstream. */
@@ -35,15 +35,18 @@ export function governingTrailFromMeta(meta: WorkstreamMeta | null | undefined):
 
 /** The governing rows plus any already-loaded workstream `/trail` rows they lack (by `id`; the governing copy
  *  wins), newest first, so a Decisions drawer or TrailStrip that loaded a publish row an older backend left out
- *  of `governing_trail` still settles the sidebar. An unknown (null) governing trail stays unknown (fail closed). */
+ *  of `governing_trail` still settles the sidebar. A row either snapshot reports superseded (`is_superseded` or a
+ *  `supersedes_id` reference) is superseded in the result. An unknown (null) governing trail stays unknown (fail closed). */
 export function withLoadedTrail(governing: TrailDecision[] | null, loaded: readonly TrailDecision[] | null | undefined): TrailDecision[] | null {
   if (governing == null || loaded == null) return governing
+  const all = [...governing, ...loaded]
+  const vetoed = supersededIds(all)
   const seen = new Set<unknown>()
   const rows: TrailDecision[] = []
-  for (const d of [...governing, ...loaded]) {
+  for (const d of all) {
     if (seen.has(d.id)) continue
     seen.add(d.id)
-    rows.push(d)
+    rows.push(vetoed.has(d.id) ? { ...d, is_superseded: true } : d)
   }
   return trailDecisions({ decisions: rows })
 }

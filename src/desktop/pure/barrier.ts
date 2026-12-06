@@ -109,7 +109,8 @@ export function stripHostPaths(v: unknown): unknown {
   if (Array.isArray(v)) return v.filter(x => !isHostPathValue(x)).map(stripHostPaths)
   if (!isPlainRecord(v)) return v
   const out: Record<string, unknown> = {}
-  for (const [k, x] of Object.entries(v)) if (!isHostPathValue(x)) out[k] = stripHostPaths(x)
+  // An own data property, as JSON.parse makes it: assigning an own `__proto__` key would replace the prototype.
+  for (const [k, x] of Object.entries(v)) if (!isHostPathValue(x)) Object.defineProperty(out, k, { value: stripHostPaths(x), enumerable: true, writable: true, configurable: true })
   return out
 }
 

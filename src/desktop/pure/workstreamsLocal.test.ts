@@ -166,4 +166,31 @@ describe('published local target (older backend)', () => {
     }
     expect(cardPublishState(cards[0]!, cards, [], {}, [row({ is_superseded: true })] as never)).toMatchObject({ eligible: true })
   })
+
+  // `governing_trail` and the loaded /trail are separate snapshots: a supersession either one knows about vetoes the
+  // other's stale active copy of the same decision id.
+  test('a supersession in either snapshot vetoes a stale active copy in the other', () => {
+    const cards = [impl(), C({ id: 'd1', phase: 'verify-diff', status: 'done', verdict: 'pass', created_at: 2, local_target: LT }), C({ id: 'b1', phase: 'verify-blackbox', status: 'done', verdict: 'pass', created_at: 3, local_target: LT })]
+    const p = row({ id: 'p' })
+    const q = { id: 'q', decision: 'publish_change', result: 'failed', supersedes_id: 'p', evidence: {} }
+    for (const [gov, trail] of [[[p], [{ ...p, is_superseded: true }, q]], [[p], [q]], [[{ ...p, is_superseded: true }], [p]], [[q], [p]], [[p, q], []], [[], [q, p]]]) {
+      expect(localTargetPublished(cards[0]!, { governing_trail: gov }, trail as never)).toBe(false)
+      expect(cardPublishState(cards[0]!, cards, [], { governing_trail: gov }, trail as never)).toMatchObject({ eligible: true })
+    }
+    expect(localTargetPublished(cards[0]!, { governing_trail: [p] }, [{ ...q, supersedes_id: 'other' }, { ...p, id: 'r', is_superseded: false }] as never)).toBe(true)
+    expect(localTargetPublished(cards[0]!, { governing_trail: [{ ...p, id: undefined }] }, [{ ...q, supersedes_id: null }] as never)).toBe(true)
+  })
+
+  // Branch and repo identity match `foundation/validators.validate_default_branch` / `validate_repo_path` on the raw
+  // value: a malformed one never matches, even when the card's target and the row agree on it.
+  test('malformed branch or repo never matches, even when card and row agree', () => {
+    const branches = [' feat/x', 'feat/x ', 'feat x', 'feat/x..y', 'feat/x:y', '-feat', '+feat', 'feat\x00', 'feat\x7f', 'feat\x85', 'feat\u2028', 'feat\u00a0x',
+      'feat~1', 'feat^', 'feat?', 'feat*', 'feat[x', 'feat\\x', 'feat@{1}', 'feat.lock', 'feat.lock/x', '/feat', 'feat/', 'feat//x', 'feat/.x', '.feat', 'feat.', '@', 'HEAD', '', 'holdout/x']
+    for (const v of branches) expect([v, pub([row({}, { branch: v })], { ...LT, branch: v })]).toEqual([v, false])
+    for (const v of ['feat/x.lockx', 'feat@x', 'feat-x', 'HEADS', 'x@', 'feat/x.y', 'a+b']) expect([v, pub([row({}, { branch: v })], { ...LT, branch: v })]).toEqual([v, true])
+    for (const v of ['../api', './api', 'acme/..', 'acme/.', '-acme/api', 'acme/-api', 'acme/api/..', 'acme//api', 'holdout/api']) {
+      expect([v, pub([row({}, { repo: v })], { ...LT, repo: v })]).toEqual([v, false])
+    }
+    for (const v of ['acme/a-p.i', 'a.b/c_d', 'g/s/x-']) expect([v, pub([row({}, { repo: v })], { ...LT, repo: v })]).toEqual([v, true])
+  })
 })

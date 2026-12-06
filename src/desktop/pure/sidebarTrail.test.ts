@@ -57,6 +57,15 @@ describe('withLoadedTrail', () => {
     expect(merged?.map(d => [d.id, d.result ?? null])).toEqual([['b', null], ['c', null], ['a', 'gov']])
     expect(withLoadedTrail([], [c, b])?.map(d => d.id)).toEqual(['b', 'c'])
   })
+  test('a supersession either snapshot knows vetoes the other\'s stale active copy', () => {
+    const p = row('p', { ts: '2026-01-01T00:00:00Z', result: 'published', is_superseded: false })
+    const q = row('q', { ts: '2026-02-01T00:00:00Z', result: 'failed', supersedes_id: 'p' })
+    const sup = (gov: TrailDecision[], loaded: TrailDecision[]) => withLoadedTrail(gov, loaded)?.map(d => [d.id, d.result ?? null, d.is_superseded ?? null])
+    expect(sup([p], [{ ...p, is_superseded: true }, q])).toEqual([['q', 'failed', null], ['p', 'published', true]])
+    expect(sup([p], [{ ...p, is_superseded: true }])).toEqual([['p', 'published', true]])
+    expect(sup([p, q], [p])).toEqual([['q', 'failed', null], ['p', 'published', true]])
+    expect(sup([p], [{ ...q, supersedes_id: null }, c])).toEqual([['q', 'failed', null], ['c', null, null], ['p', 'published', false]])
+  })
 })
 
 describe('shouldPollLegacySidebarTrail', () => {
