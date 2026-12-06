@@ -13,6 +13,7 @@ import math
 import re
 import unicodedata
 from datetime import datetime, timedelta, timezone
+from fractions import Fraction
 from typing import Any, Container, Iterable, Mapping, Optional, Sequence
 
 from ..foundation.validators import FULL_SHA_RE, WORKSTREAM_RE, validate_change_id, validate_default_branch, validate_repo_path
@@ -1291,12 +1292,12 @@ _OFFSET_TS_RE = re.compile(
 )
 
 
-def _finite(value: Any) -> Optional[float]:
-    """A non-bool finite JSON number, else ``None``."""
-    return float(value) if type(value) in (int, float) and math.isfinite(value) else None
+def _finite(value: Any) -> Optional[Fraction]:
+    """A non-bool finite JSON number as an exact rational (no float overflow on scaling or summing), else ``None``."""
+    return Fraction(value) if type(value) is int or (type(value) is float and math.isfinite(value)) else None
 
 
-def _positive_seconds(value: Any) -> Optional[float]:
+def _positive_seconds(value: Any) -> Optional[Fraction]:
     t = _finite(value)
     return t if t is not None and t > 0 else None
 
@@ -1322,10 +1323,10 @@ def _landing_ms(row: Any) -> Optional[int]:
 def _wall_seconds(cards: Sequence[Card], trail_rows: Sequence[Any]) -> Optional[int]:
     start = _created_at(cards)
     ends = [t * 1000 for c in cards if (t := _positive_seconds(c.get("completed_at"))) is not None]
-    ends += [ms for row in trail_rows if (ms := _landing_ms(row)) is not None]
+    ends += [Fraction(ms) for row in trail_rows if (ms := _landing_ms(row)) is not None]
     if start is None or not ends:
         return None
-    return math.floor(max(0.0, max(ends) - start * 1000) / 1000)
+    return math.floor(max(Fraction(0), max(ends) - Fraction(start) * 1000) / 1000)
 
 
 def completion_durations(cards: Sequence[Card], trail_rows: Optional[Sequence[Any]]

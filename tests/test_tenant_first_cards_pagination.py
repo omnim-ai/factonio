@@ -432,6 +432,12 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
         self.assertEqual(completion_durations([{"completed_at": 1000}], [late]), (None, None), "no start")
         self.assertEqual(completion_durations([{"created_at": 1, "active_duration_seconds": 2.7},
                                                {"active_duration_seconds": 3.6}], [])[1], 6, "floor of the sum")
+        huge = [{"created_at": 1000, "completed_at": 1e308, "active_duration_seconds": 1e308},
+                {"created_at": 2000, "completed_at": 10**400, "active_duration_seconds": 1e308}]
+        wall, active = completion_durations(huge, [])
+        self.assertEqual((type(wall), type(active)), (int, int), "finite JSON numbers never overflow")
+        self.assertEqual((wall, active), (10**400 - 1000, 2 * int(1e308)))
+        self.assertEqual(completion_durations(huge[:1], [late]), (int(1e308) - 1000, int(1e308)))
 
     def test_completion_fields_only_on_completed_workstreams(self):
         merged = [{"decision": "land_change", "result": "merged", "is_superseded": False, "ts": "1970-01-01T00:00:40Z"}]
@@ -451,6 +457,11 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
             ws = self._ws(cards, {"merged_prs": []}, trail=merged)
             self.assertEqual((ws["state"], ws["completion_wall_seconds"], ws["completion_active_seconds"]),
                              (state, None, None))
+        huge = [_wire("i", "investigate", at=100, completed_at=1e308, active_duration_seconds=1e308),
+                _wire("j", "investigate", at=101, completed_at=1e308, active_duration_seconds=1e308)]
+        big = self._ws(huge, {"mode": "investigate", "read_only": True}, workstream="acme-api-inv")
+        self.assertEqual((big["state"], big["completion_wall_seconds"], big["completion_active_seconds"]),
+                         ("completed", int(1e308) - 100, 2 * int(1e308)))
 
     def test_repo_prefers_resolved_meta_then_normalized_longest_prefix(self):
         cards = [_wire("d", "define", at=1)]
