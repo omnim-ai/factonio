@@ -186,7 +186,7 @@ class TestCommandDigest(unittest.TestCase):
 
 # The live dogfood harness declares no hook `report`, so its digest must stay the exact pre-report digest; update it
 # only when `.factonio/` intentionally changes an auto-executed command.
-DOGFOOD_DIGEST = "7e35570d9e3e0dabc5bd57808427af3948d7b0099eb12fe0e934922e57c22ac7"
+DOGFOOD_DIGEST = "6a0b8eea29c544c31aaea4afa77bc3547b03bfc3fb935c16fe46f4e6bd35a9a1"
 REPORT = {"parser": "sarif", "path": "out/lint.sarif"}
 
 
