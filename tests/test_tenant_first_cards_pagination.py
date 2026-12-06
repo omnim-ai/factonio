@@ -436,8 +436,12 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
                 {"created_at": 2000, "completed_at": 10**400, "active_duration_seconds": 1e308}]
         wall, active = completion_durations(huge, [])
         self.assertEqual((type(wall), type(active)), (int, int), "finite JSON numbers never overflow")
-        self.assertEqual((wall, active), (10**400 - 1000, 2 * int(1e308)))
-        self.assertEqual(completion_durations(huge[:1], [late]), (int(1e308) - 1000, int(1e308)))
+        self.assertEqual((wall, active), (10**400 - 1000, 2 * 10**308))  # JSON decimal 1e308, not its binary float
+        self.assertEqual(completion_durations(huge[:1], [late]), (10**308 - 1000, 10**308))
+        for parts, floor_sum in (((0.3, 0.7), 1), ((50.9, 0.1), 51), ((0.1, 0.2, 0.7), 1)):  # decimal, as JSON/JS sum
+            cards = [{"active_duration_seconds": a} for a in parts]
+            self.assertEqual(completion_durations(cards, [])[1], floor_sum, repr(parts))
+        self.assertEqual(completion_durations([{"created_at": 0.4, "completed_at": 1.4}], [])[0], 1, "decimal wall")
         for start in (2**53 + 1, 10**400):  # the start stays exact: never rounded through float
             exact = [{"created_at": start, "completed_at": start + 2}, {"created_at": start + 1, "completed_at": start}]
             self.assertEqual(completion_durations(exact, [])[0], 2, repr(start))
@@ -464,7 +468,7 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
                 _wire("j", "investigate", at=101, completed_at=1e308, active_duration_seconds=1e308)]
         big = self._ws(huge, {"mode": "investigate", "read_only": True}, workstream="acme-api-inv")
         self.assertEqual((big["state"], big["completion_wall_seconds"], big["completion_active_seconds"]),
-                         ("completed", int(1e308) - 100, 2 * int(1e308)))
+                         ("completed", 10**308 - 100, 2 * 10**308))
         exact = self._ws([_wire("i", "investigate", at=2**53 + 1, completed_at=2**53 + 3)],
                          {"mode": "investigate", "read_only": True}, workstream="acme-api-inv")
         self.assertEqual((exact["state"], exact["completion_wall_seconds"], exact["created_at"]),

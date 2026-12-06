@@ -1293,8 +1293,13 @@ _OFFSET_TS_RE = re.compile(
 
 
 def _finite(value: Any) -> Optional[Fraction]:
-    """A non-bool finite JSON number as an exact rational (no float overflow on scaling or summing), else ``None``."""
-    return Fraction(value) if type(value) is int or (type(value) is float and math.isfinite(value)) else None
+    """A non-bool finite JSON number as an exact rational (no float overflow on scaling or summing), else ``None``.
+
+    Floats go through ``str`` (the shortest round-trip decimal, as serialized in JSON) so decimal sums such as
+    0.3 + 0.7 are exactly 1 rather than the binary 0.99999...; ints stay exact."""
+    if type(value) is int:
+        return Fraction(value)
+    return Fraction(str(value)) if type(value) is float and math.isfinite(value) else None
 
 
 def _positive_seconds(value: Any) -> Optional[Fraction]:
