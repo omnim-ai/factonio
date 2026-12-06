@@ -1346,9 +1346,9 @@ def completion_durations(cards: Sequence[Card], trail_rows: Optional[Sequence[An
     return wall, (math.floor(sum(active)) if active else None)
 
 
-def _repo_kebab(repo: str) -> str:
-    """`make_workstream`'s lowercase kebab base of a repo path (``Acme/My.API`` -> ``acme-my-api``)."""
-    return re.sub(r"[^a-z0-9-]+", "-", repo.lower()).strip("-")
+def _kebab(text: str) -> str:
+    """`make_workstream`'s lowercase kebab base (desktop `kebabSlug`: ``Acme/My.API`` -> ``acme-my-api``)."""
+    return re.sub(r"[^a-z0-9-]+", "-", text.lower()).strip("-")
 
 
 def _ws_repo(workstream: str, meta: Mapping[str, Any], repos: Iterable[str]) -> Optional[str]:
@@ -1358,9 +1358,76 @@ def _ws_repo(workstream: str, meta: Mapping[str, Any], repos: Iterable[str]) -> 
         resolved = meta["repo"]
         return resolved if isinstance(resolved, str) and _is_repo_path(resolved) else None
     prefixed = ((len(base), repo) for repo in repos if isinstance(repo, str) and _is_repo_path(repo)
-                for base in (_repo_kebab(repo) + "-",) if workstream.lower().startswith(base)
+                for base in (_kebab(repo) + "-",) if workstream.lower().startswith(base)
                 and len(workstream) > len(base))
     return max(prefixed, default=(0, None))[1]
+
+
+# --- Pre-PR fallback topic (desktop `workstreamFallbackTopic`) -----------------------------------------------
+
+# `validators.make_workstream` keeps 24 characters of the label and 64 of the whole slug.
+_TAIL_MAX = 24
+_SLUG_MAX = 64
+_FRAMING_PHASES = frozenset({"define", "design"})
+
+
+def strip_tags(title: Any) -> str:
+    """``title`` without ALL leading ``[...]`` tags (desktop `stripTag`); a non-string title reads as ``""``."""
+    return re.sub(r"^(?:\s*\[[^\]]+\])+\s*", "", title) if isinstance(title, str) else ""
+
+
+def _name_parts(workstream: str, repos: Iterable[str]) -> tuple[Optional[str], str]:
+    """Desktop `wsName`: ``(repo name, slug)`` with the FIRST matching ``<owner>-<repo>-`` prefix stripped."""
+    low = workstream.lower()
+    for repo in repos:
+        owner, _, rest = repo.partition("/")
+        name = rest.split("/", 1)[0]
+        o, n = _kebab(owner), _kebab(name)
+        prefix = f"{o}-{n}-"
+        if o and n and low.startswith(prefix) and len(workstream) > len(prefix):
+            return name, workstream[len(prefix):]
+    return None, workstream
+
+
+def _repo_candidates(repo: Optional[str], arenas: Sequence[Mapping[str, Any]], cards: Sequence[Card]) -> list[str]:
+    """Desktop `workstreamRepoCandidates`: the row repo, this workstream's arena repos, then card PR / local repos."""
+    raw: list[Any] = [repo, *(a.get("repo") for a in arenas)]
+    for card in cards:
+        for key in ("pr", "local_target"):
+            ref = card.get(key)
+            raw.append(ref.get("repo") if isinstance(ref, Mapping) else None)
+    return list(dict.fromkeys(r for r in map(barrier_str, raw) if r is not None))
+
+
+def _topic(cards: Sequence[Card], arenas: Sequence[Mapping[str, Any]]) -> Optional[str]:
+    """The first barrier-clean arena title, else the oldest framing card's tag-stripped barrier-clean title."""
+    for arena in arenas:
+        if title := barrier_str(arena.get("title")):
+            return title
+    framing = sorted((c for c in cards if norm_phase(c) in _FRAMING_PHASES), key=chrono_key)
+    return next((t for c in framing if (t := barrier_str(strip_tags(c.get("title")))) is not None), None)
+
+
+def _slug_hides_topic(workstream: str, repo_name: Optional[str], slug: str, k: str) -> bool:
+    """Desktop `slugHidesTopic`: an unstripped ``<owner>-<repo>-<topic>`` slug (repo unknown), or a tail
+    hard-truncated to a strict prefix of the kebabized topic ``k``."""
+    def cut(tail: str) -> bool:
+        return k != tail and k.startswith(tail) and (len(tail) >= _TAIL_MAX or len(workstream) >= _SLUG_MAX)
+
+    if repo_name is not None:
+        return cut(slug.lower())
+    parts = workstream.lower().split("-")
+    return any(tail == k or cut(tail) for tail in ("-".join(parts[i:]) for i in range(2, len(parts))))
+
+
+def workstream_fallback_name(workstream: str, repo: Optional[str], cards: Sequence[Card],
+                             arenas: Iterable[Any]) -> Optional[str]:
+    """The barrier-clean topic the expanded desktop header shows instead of a slug that hides it, else ``None``."""
+    own = [a for a in arenas if isinstance(a, Mapping) and a.get("workstream") == workstream]
+    topic = _topic(cards, [a for a in own if barrier_str(a.get("arena_id"))])
+    k = _kebab(topic or "")
+    repo_name, slug = _name_parts(workstream, _repo_candidates(repo, own, cards))
+    return topic if k and _slug_hides_topic(workstream, repo_name, slug, k) else None
 
 
 def _partition(scope: _Scope, meta: Mapping[str, Any], panels: Panels
@@ -1385,9 +1452,10 @@ def _human_turn(scope: _Scope, panels: Panels, trail_rows: Optional[Sequence[Map
 
 
 def summarize_workstream(workstream: str, cards: Sequence[Card], meta: Optional[Mapping[str, Any]],
-                         trail_rows: Optional[Sequence[Mapping[str, Any]]], *, repos: Iterable[str] = ()
-                         ) -> dict[str, Any]:
-    """One collapsed workstream summary from its live serialized cards, meta and trail rows (``None``: unknown)."""
+                         trail_rows: Optional[Sequence[Mapping[str, Any]]], *, repos: Iterable[str] = (),
+                         arenas: Iterable[Mapping[str, Any]] = ()) -> dict[str, Any]:
+    """One collapsed workstream summary from its live serialized cards, meta, trail rows (``None``: unknown) and
+    the session's arena summaries (only this workstream's are read)."""
     meta = meta if isinstance(meta, Mapping) else {}
     merged_prs = _list(meta.get("merged_prs"))
     live = [c for c in cards if isinstance(c, Mapping)]
@@ -1401,10 +1469,13 @@ def summarize_workstream(workstream: str, cards: Sequence[Card], meta: Optional[
     settled = {id(c) for u in units if u["merged"] for c in u["cards"]}
     held_attention = int(state != raw_state and state == "attention")
     wall, active = completion_durations(scope.cards, trail_rows) if state == "completed" else (None, None)
+    display_name = served_line(meta.get("display_name"), MAX_NAME_CHARS)
+    repo = _ws_repo(workstream, meta, repos)
     return {
         "workstream": workstream,
-        "display_name": served_line(meta.get("display_name"), MAX_NAME_CHARS),
-        "repo": _ws_repo(workstream, meta, repos),
+        "display_name": display_name,
+        "fallback_name": None if display_name else workstream_fallback_name(workstream, repo, live, arenas),
+        "repo": repo,
         "mode": meta.get("mode"),
         **{field: meta.get(field) for field in _META_FIELDS},
         "read_only": meta.get("read_only") is True,

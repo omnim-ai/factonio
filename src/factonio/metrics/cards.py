@@ -743,12 +743,13 @@ def session_workstreams(
     ``{session_id, workstreams: [...], counts: {all, active, attention, done, unresolved_attention, total_cards}}``,
     ordered newest Workstream first by creation time: never ``cards``, never
     ``mechanical_verifications``, never ``report_path``. A blank / missing ``session_id`` fails closed to the
-    empty payload; `kanban.db` is opened at most once and a missing or unreadable one reads as empty.
+    empty payload; `kanban.db` is opened at most once and a missing or unreadable one reads as empty. Arena
+    summaries (each row's ``fallback_name`` topic) come from the same loader as `GET /cards`.
     """
     sid = session_id.strip() if isinstance(session_id, str) else ""
     if not sid:
         return empty_session()
-    result, workstreams, _workstream_ids, run_starts, _complete = _load_thread_cards(
+    result, workstreams, workstream_ids, run_starts, _complete = _load_thread_cards(
         db_path, session_id=sid, workstream=None, assignee=assignee, limit=None, ungrouped=False, trail_db=trail_db
     )
     cards = result["cards"]
@@ -758,9 +759,10 @@ def session_workstreams(
     for card in cards:
         workstream = card.get("workstream")
         by_workstream.setdefault(workstream if isinstance(workstream, str) and workstream.strip() else "", []).append(card)
+    arenas = _arena_summaries(workstream_ids, db_path)
     summaries = [
         summarize_workstream(t, group, workstreams.get(t), (workstreams.get(t) or {}).get("governing_trail", []),
-                             repos=repos)
+                             repos=repos, arenas=arenas)
         for t, group in by_workstream.items()
     ]
     ordered = order_workstreams(summaries)

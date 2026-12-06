@@ -1663,5 +1663,120 @@ class TestWorkstreamsFallbackNameRepro(unittest.TestCase):
             })
 
 
+
+def _arena(ws: str, title: Any, **extra: Any) -> dict[str, Any]:
+    return {"arena_id": "ar_7f4c9b", "workstream": ws, "title": title, **extra}
+
+
+class TestWorkstreamFallbackName(unittest.TestCase):
+    """Parity with desktop `workstreamFallbackTopic` (src/desktop/pure/framing.test.ts vectors)."""
+
+    WS = "omnim-ai-factonio-sidebar-framing-inline-l"
+
+    def _topic(self, ws: str, repo: Any, cards: list[dict[str, Any]], arenas: list[Any]) -> Any:
+        from factonio.metrics.workstream_summary import workstream_fallback_name
+
+        return workstream_fallback_name(ws, repo, cards, arenas)
+
+    def test_desktop_parity_table(self):
+        ws, ledger, long = self.WS, "Sidebar framing inline ledger", f"{'a' * 20}-{'b' * 20}-short".ljust(64, "x")
+        long_repo = f"{'a' * 20}/{'b' * 20}"
+        cases = [  # (workstream, repo, arena title, expected)
+            (ws, None, ledger, ledger),                                         # pre-PR, no known repo
+            (ws, "omnim-ai/factonio", ledger, ledger),                          # 24-char tail hard-truncated
+            (ws, "Omnim-AI/Factonio", ledger, ledger),
+            ("omnim-ai-factonio-wave-5-desktop-ui", "omnim-ai/factonio", "wave 5 desktop UI parity", None),
+            ("cache-miss-spike", None, "Cache miss spike", None),
+            ("wave-5-desktop-ui", None, "UI polish", None),
+            ("improve-factonio-sidebar", None, "Improve factonio sidebar", None),
+            ("acme-cache-miss-spike", None, "Cache miss spike", None),       # needs <owner> and <repo> segments
+            ("omnim-ai-factonio-improve-factonio-sidebar", "omnim-ai/factonio", "Improve factonio sidebar", None),
+            ("omnim-ai-factonio-cache-miss-spike", None, "Cache miss spike", "Cache miss spike"),
+            (long, long_repo, f"{long[42:]} and more", f"{long[42:]} and more"),  # a 64-char slug is truncated
+            (long[:63], long_repo, f"{long[42:63]} and more", None),
+            ("", None, "X", None),
+            ("-factonio-cache-miss-spike", "!!!/factonio", "Cache miss spike", "Cache miss spike"),  # empty kebab
+            ("acme--cache-miss-spike", "acme/!!!", "Cache miss spike", "Cache miss spike"),
+            (ws, None, "!!!", None),
+            ("acme-api-", None, "!!!", None),
+        ]
+        for workstream, repo, title, expected in cases:
+            with self.subTest(workstream=workstream, repo=repo):
+                self.assertEqual(self._topic(workstream, repo, [], [_arena(workstream, title)]), expected)
+        self.assertIsNone(self._topic(ws, None, [], []))
+        for words in (["a"], ["wave", "5"], ["x1", "y", "z9"]):  # equal tail never falls back once known
+            slug = f"acme-api-{'-'.join(words)}"
+            self.assertIsNone(self._topic(slug, "acme/api", [], [_arena(slug, " ".join(words))]))
+
+    def test_framing_titles_all_tags_stripped_oldest_first_id_tie_break(self):
+        ws, ledger = self.WS, "Sidebar framing inline ledger"
+        cards = [_wire("b", "build", at=1, title=f"{ledger} build"), _wire("d", "define", at=5,
+                 title=f"[define] [arena:x] {ledger}"), _wire("e", "design", at=2, title="[design]")]
+        self.assertEqual(self._topic(ws, None, cards, [_arena(ws, None)]), ledger)
+        self.assertIsNone(self._topic(ws, None, [_wire("h", "define", at=1, title="Sidebar framing holdout/x")], []))
+        newer = _wire("n", "design", at=9, title=f"{ledger} v2 redo")
+        self.assertEqual(self._topic(ws, None, [newer, _wire("o", "define", at=3, title=ledger)], []), ledger)
+        missing = _wire("u", "define", at=0, created_at=None, title=ledger)  # a missing created_at reads as 0
+        self.assertEqual(self._topic(ws, None, [missing, newer], []), ledger)
+        tie = [_wire("t_b", "define", at=4, title=f"{ledger} v2 redo"), _wire("t_a", "design", at=4, title=ledger)]
+        for order in (tie, tie[::-1]):
+            self.assertEqual(self._topic(ws, None, order, []), ledger, "equal created_at: id ASC")
+        self.assertEqual(self._topic(ws, None, [_wire("x", "define", at=1, title=7)], []), None)
+
+    def test_barrier_taint_falls_through_and_repo_candidates(self):
+        ws, ledger = self.WS, "Sidebar framing inline ledger"
+        arenas = [_arena(ws, "see holdout/x"), _arena(ws, "Hidden", arena_id="holdout/a"), _arena("other", "Other"),
+                  "junk", _arena(ws, ledger)]
+        self.assertEqual(self._topic(ws, None, [], arenas), ledger)
+        cards = [_wire("a", "define", at=1, title="[define] holdout/s1 topic"), _wire("b", "define", at=2, title=ledger)]
+        self.assertEqual(self._topic(ws, None, cards, []), ledger)
+        tail = "collapsed-workstream-tit"  # not truncated vs. this topic once the repo prefix is known
+        slug, topic = f"omnim-ai-factonio-{tail}", [_arena(f"omnim-ai-factonio-{tail}", "Collapsed workstream tit")]
+        self.assertEqual(self._topic(slug, None, [], topic), "Collapsed workstream tit")  # unstripped full slug
+        self.assertIsNone(self._topic(slug, None, [], [{**topic[0], "repo": "omnim-ai/factonio"}]), "arena repo")
+        for key in ("pr", "local_target"):
+            self.assertIsNone(self._topic(slug, None, [_wire("c", "build", at=1, **{key: {"repo": "omnim-ai/factonio"}})],
+                                          topic), key)
+        tainted = [_wire("c", "build", at=1, local_target={"repo": "omnim-ai/holdout"}), _arena("other", "x",
+                   repo="omnim-ai/factonio")]
+        self.assertEqual(self._topic(slug, None, tainted[:1], [*topic, tainted[1]]), "Collapsed workstream tit")
+
+    def test_summary_row_always_carries_fallback_name(self):
+        from factonio.metrics.workstream_summary import summarize_workstream
+
+        ws, ledger = self.WS, "Sidebar framing inline ledger"
+        card = _wire("d", "define", at=1, title=f"[define] {ledger}", workstream=ws)
+        row = summarize_workstream(ws, [card], {"repo": "omnim-ai/factonio"}, [])
+        self.assertEqual((row["repo"], row["fallback_name"]), ("omnim-ai/factonio", ledger))
+        named = summarize_workstream(ws, [card], {"display_name": "Ledger work"}, [], arenas=[_arena(ws, ledger)])
+        self.assertEqual((named["display_name"], named["fallback_name"]), ("Ledger work", None))
+        self.assertIsNone(summarize_workstream("", [card], None, [])["fallback_name"])
+        fits = summarize_workstream("acme-api-feature", [card], None, [], repos=["acme/api"])
+        self.assertIsNone(fits["fallback_name"], "the slug does not hide this topic")
+        other = summarize_workstream(ws, [], None, [], arenas=[_arena("other", ledger), _arena(ws, ledger)])
+        self.assertEqual(other["fallback_name"], ledger)
+        self.assertIsNone(summarize_workstream(ws, [], None, [], arenas=[_arena("other", ledger)])["fallback_name"])
+
+    def test_route_serves_arena_topic_and_nulls_a_tainted_value(self):
+        from factonio import metrics
+
+        ws = "omnim-ai-factonio-collapsed-workstream-tit"
+        with isolated_hermes_home() as home:
+            with contextlib.closing(_init_kanban_db(home / "kanban.db")) as conn:
+                _insert_card(conn, task_id="t_b", title="[build] x", workstream=ws, session_id="sess_ar",
+                             skill="factonio:build", created_at=time.time() - 10, status="running")
+                conn.commit()
+            client = _api_client()
+            arenas = [_arena(ws, "Collapsed workstream title parity", repo="omnim-ai/factonio")]
+            with mock.patch.object(metrics, "list_arena_summaries", return_value=arenas) as loader:
+                row = client.get("/api/plugins/factonio/workstreams?session_id=sess_ar").json()["workstreams"][0]
+            self.assertEqual(loader.call_count, 1)
+            self.assertEqual(row["fallback_name"], "Collapsed workstream title parity")
+            forged = {"session_id": "s", "counts": {}, "workstreams": [{"workstream": ws, "fallback_name": "holdout/a"}]}
+            with mock.patch.object(metrics, "session_workstreams", return_value=forged):
+                body = client.get("/api/plugins/factonio/workstreams?session_id=s").json()
+            self.assertIsNone(body["workstreams"][0]["fallback_name"])
+
+
 if __name__ == "__main__":
     unittest.main()
