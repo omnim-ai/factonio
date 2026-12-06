@@ -118,7 +118,6 @@ var PHASE_DURATION_ROWS = ["define", "design", "build", "verify-code", "verify-b
 var QUEUED = new Set(["ready", "todo", "review"]);
 var PHASE_LABEL = { define: "define", design: "design", build: "build", "verify-code": "code check", "verify-behavior": "behavior check", other: "other", implement: "build", "verify-diff": "code check", "verify-blackbox": "behavior check" };
 var PHASE_RANK = { define: 0, design: 1, build: 2, "verify-code": 3, "verify-behavior": 4, other: 5 };
-var WS_RANK = { attention: 0, active: 1, completed: 2 };
 var REJECT_VERDICTS = new Set(["reject", "fail", "block", "changes_requested"]);
 var STATUS_FILTERS = ["all", "active", "attention", "done"];
 var WORKSTREAM_MODES = new Set(["feature", "bug", "quick", "refactor", "perf", "investigate"]);
@@ -7357,7 +7356,6 @@ function publishDrift(info, verifiedSha) {
 }
 
 // src/desktop/pure/workstreams.ts
-var QUEUED_STATUS = QUEUED;
 var isCardObj = (c) => !!c && typeof c === "object";
 function isUnresolvedVerdict(c, wsCards, tone, wsMeta, wsTrail) {
   if (verdictTone(c?.verdict) !== tone)
@@ -7380,15 +7378,6 @@ function isUnresolvedBlock(c, wsCards, wsMeta, wsTrail) {
   return needsInput(c) || isHardBlock(c) && !isSupersededBlock(c, blockPeersOf(c, wsCards, wsMeta, wsTrail));
 }
 var isAttention = (c, wsCards, wsMeta, wsTrail) => isUnresolvedBlock(c, wsCards, wsMeta, wsTrail) || isUnresolvedReject(c, wsCards, wsMeta, wsTrail) || isUnresolvedInconclusive(c, wsCards, wsMeta, wsTrail);
-function cardRank(c, wsCards) {
-  if (isAttention(c, wsCards))
-    return 0;
-  if (c.status === "running")
-    return 1;
-  if (QUEUED_STATUS.has(c.status))
-    return 2;
-  return 3;
-}
 var UNIT_PHASES = new Set(["build", "verify-code", "verify-behavior"]);
 var phaseOf = (c) => normalizeWirePhase(c?.phase);
 var byChrono = (a, b) => (a.created_at || 0) - (b.created_at || 0) || String(a.id ?? "").localeCompare(String(b.id ?? ""));
@@ -7972,7 +7961,7 @@ function partitionWorkstreamUnits(wsCards, visibleCards, wsMeta, wsTrail, panels
   const maxFixRounds = metaMaxFixRounds(wsMeta);
   const o = { wsMeta, trailRows, panels, maxFixRounds, visibleSet };
   const groups = groupBy(all.filter((c) => keys.get(c) != null).sort(byChrono), (c) => String(keys.get(c)));
-  const units = [...groups].map(([key, cards]) => buildUnit(key, cards, wsCards, o));
+  const units = [...groups].map(([key, cards]) => buildUnit(key, cards, wsCards, o)).reverse();
   const prs = units.filter((u) => u.kind === "pr").sort((a, b) => (a.number ?? 0) - (b.number ?? 0) || a.repo.localeCompare(b.repo)).map(prChip);
   const framing = framingSteps(sharedCards, wsCards, trailRows, units.length > 0);
   const summary = unitSummary(units, framing);
@@ -8044,16 +8033,29 @@ function statusCounts(scoped, byWorkstream, workstreams, trailByWorkstream) {
 function filterCards(scoped, byWorkstream, status, phase) {
   return scoped.filter((c) => matchStatus(c, status, byWorkstream.get(c.workstream || "") || []) && matchPhase(c, phase));
 }
+var createdAt = (c) => typeof c.created_at === "number" && Number.isFinite(c.created_at) && c.created_at > 0 ? c.created_at : null;
+function wsCreatedAt(cards) {
+  let min = 0;
+  for (const c of cards) {
+    const t = createdAt(c);
+    if (t !== null && (min === 0 || t < min))
+      min = t;
+  }
+  return min;
+}
+var codePoint = (a, b) => a < b ? -1 : a > b ? 1 : 0;
 function groupWorkstreams(byWorkstream, visible, repos, states) {
   const vis = groupBy(visible, (c) => c.workstream || "");
-  const latest = (cs) => Math.max(0, ...cs.map((c) => c.started_at || c.created_at || 0));
-  return [...vis].map(([t, cards]) => {
+  const born = new Map;
+  const groups = [...vis].map(([t, cards]) => {
     const wsCards = byWorkstream.get(t) || [];
+    born.set(t, wsCreatedAt(wsCards.length ? wsCards : cards));
     return { workstream: t, wsCards, visible: cards, state: states?.get(t) ?? wsState(wsCards), name: wsName(t, repos) };
-  }).sort((a, b) => WS_RANK[a.state] - WS_RANK[b.state] || latest(b.wsCards) - latest(a.wsCards));
+  });
+  return groups.sort((a, b) => born.get(b.workstream) - born.get(a.workstream) || codePoint(a.workstream, b.workstream));
 }
-function sortCards(list, wsCards) {
-  return [...list].sort((a, b) => cardRank(a, wsCards) - cardRank(b, wsCards) || (PHASE_RANK[phaseOf(a)] ?? 5) - (PHASE_RANK[phaseOf(b)] ?? 5) || (a.created_at || 0) - (b.created_at || 0));
+function sortCards(list) {
+  return [...list].sort(newestFirst);
 }
 var cardTitle = (c) => barrierStr(stripTag(c.title)) || PHASE_LABEL[String(c.phase)] || "task";
 var VERIFY_SPOTLIGHT_LABEL = { "verify-code": "Code Check", "verify-behavior": "Behavior Check" };
@@ -11599,7 +11601,7 @@ function unitBreakdown(units, unspawned) {
 var MAX_SEGMENTS = 6;
 var barModeOf = (total) => total === 0 ? "none" : total <= MAX_SEGMENTS ? "segments" : "continuous";
 function unitSegments(units, unspawned) {
-  const spawned = units.map((u) => ({ tone: unitSegmentTone(u), label: u.title ? `${u.title}: ${u.badge}` : u.badge }));
+  const spawned = [...units].reverse().map((u) => ({ tone: unitSegmentTone(u), label: u.title ? `${u.title}: ${u.badge}` : u.badge }));
   return [...spawned, ...Array.from({ length: unspawned }, () => ({ tone: "unspawned", label: "Awaiting build" }))];
 }
 function collapsedWorkstreamProgress(units, plannedUnits, mode) {
@@ -11767,7 +11769,7 @@ function splitSharedCards(shared, arena) {
 function buildFramingView(part, mode, arena, wsCards, designCard) {
   const ids = arenaIds(arena);
   const { framing } = splitSharedCards(part.sharedCards, arena);
-  const stage = framing.filter((c) => !ids.includes(c.id)).sort((a, b) => phaseRank(a) - phaseRank(b) || (a.created_at || 0) - (b.created_at || 0));
+  const stage = framing.filter((c) => !ids.includes(c.id)).sort(newestFirst);
   const rows = stage.map((c) => stageRow(c, wsCards, mode, designCard));
   const ledger = arena ? arenaLedger(arena, wsCards) : null;
   const { attn } = framingStrip(part.framing, mode);
@@ -14240,7 +14242,7 @@ function RoundHistoryGroup({ wsKey, unit, cards, open, onToggle, renderCard, car
   const listId = `fc-sb-hist-${domToken(wsKey)}-${domToken(unit.key)}`;
   const ids = new Set(cards.map((c) => c.id));
   const last = unit.rounds.length - 1;
-  const groups = unit.rounds.map((r) => ({ r, cs: r.cards.filter((c) => ids.has(c.id)) })).filter((g) => g.cs.length);
+  const groups = [...unit.rounds].reverse().map((r) => ({ r, cs: r.cards.filter((c) => ids.has(c.id)).sort(newestFirst) })).filter((g) => g.cs.length);
   const what = unit.fixRounds ? plural(unit.fixRounds, "retry", "retries") : "first pass";
   return /* @__PURE__ */ jsxs36("div", {
     className: "fc-sb-hist",
@@ -14320,7 +14322,7 @@ function unitPrLink(a) {
   }, "pr") : null;
 }
 function spotCards(a, cards) {
-  return cards.map((c) => a.renderCard(c, a.roundOf.get(c.id) ?? 0, { calmRunning: true, hidePhaseTag: true, hidePrLink: shouldHideCardPrLink(c.pr, a.unit), titleOverride: spotlightCardTitle(c, a.unit, cards) }));
+  return [...cards].sort(newestFirst).map((c) => a.renderCard(c, a.roundOf.get(c.id) ?? 0, { calmRunning: true, hidePhaseTag: true, hidePrLink: shouldHideCardPrLink(c.pr, a.unit), titleOverride: spotlightCardTitle(c, a.unit, cards) }));
 }
 var phaseCards = (a, stage) => cardsOfStage(a.current, stage);
 function buildView(a) {
@@ -16524,7 +16526,7 @@ function framingStrip2(a, arenas, ledger, renderCard, designAwaiting) {
     wsCards: ws.wsCards,
     ui: ledger
   }, "frame") : null;
-  return [strip, ...sortCards(other, ws.wsCards).map((c) => renderCard(c, 0))];
+  return [strip, ...sortCards(other).map((c) => renderCard(c, 0))];
 }
 function workstreamBody(a) {
   const { ctx, ws, ui, wsKey: key, part, panels, mode, filtering, designOf, needsHuman } = a;

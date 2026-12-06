@@ -602,8 +602,9 @@ const MAX_SEGMENTS = 6
 
 const barModeOf = (total: number): CollapsedBarMode => (total === 0 ? 'none' : total <= MAX_SEGMENTS ? 'segments' : 'continuous')
 
+// Units arrive newest first; the bar fills oldest → newest, then `Awaiting build` placeholders.
 function unitSegments(units: readonly CollapsedUnit[], unspawned: number): CollapsedSegment[] {
-  const spawned = units.map((u): CollapsedSegment => ({ tone: unitSegmentTone(u), label: u.title ? `${u.title}: ${u.badge}` : u.badge }))
+  const spawned = [...units].reverse().map((u): CollapsedSegment => ({ tone: unitSegmentTone(u), label: u.title ? `${u.title}: ${u.badge}` : u.badge }))
   return [...spawned, ...Array.from({ length: unspawned }, (): CollapsedSegment => ({ tone: 'unspawned', label: 'Awaiting build' }))]
 }
 

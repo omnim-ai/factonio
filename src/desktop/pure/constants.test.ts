@@ -39,7 +39,7 @@ describe('phase glossary and tabs', () => {
       build: 'build', 'verify-code': 'code check', 'verify-behavior': 'behavior check'
     })
     expect(C.PHASE_RANK).toEqual({ define: 0, design: 1, build: 2, 'verify-code': 3, 'verify-behavior': 4, other: 5 })
-    expect(C.WS_RANK).toEqual({ attention: 0, active: 1, completed: 2 })
+    expect(C).not.toHaveProperty('WS_RANK')
     expect(C.HIST_KIND).toEqual({ build: 'BUILD', 'verify-code': 'CODE', 'verify-behavior': 'BEHAVIOR' })
     expect(C.HIST_NAME).toEqual({ build: 'Build', 'verify-code': 'Code Check', 'verify-behavior': 'Behavior Check' })
     expect(C.WS_GLYPH).toEqual({ attention: 'attention', active: 'running', completed: 'check' })

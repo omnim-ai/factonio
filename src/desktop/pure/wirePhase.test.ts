@@ -129,7 +129,7 @@ describe('Build / Code Check / Behavior Check cards: mixed-era parity', () => {
     flow: computeUnitFlow({ kind: 'pr', publishReady: false, cards: cards.slice(1) }, panels, false, 3),
     units: partitionWorkstreamUnits(cards, null, {}, [], panels),
     filtered: ['all', 'implement', 'verify', 'verify-diff'].map(f => filterCards(cards, new Map([['ws', cards]]), 'all', f).map(c => c.id)),
-    sorted: sortCards(cards, cards).map(c => c.id),
+    sorted: sortCards(cards).map(c => c.id),
     titles: cards.map(c => [cardTitle({ ...c, title: '' }), spotlightCardTitle({ ...c, title: PR.repo + '#7' }, null, cards)]),
     verification: localVerification(TARGET, lcards, panels),
     eligibility: lcards.map(c => publishEligibility(c, lcards, panels)),
@@ -322,8 +322,8 @@ describe('Merged PR Units: a targetless Build never inherits a merged PR key acr
     for (const b of BUILDS) for (const merge of MERGES) {
       const cards = board(b, 'verify-code')
       const part = partitionWorkstreamUnits(cards, cards, merge.wsMeta, merge.wsTrail, [])
-      expect(part.units.map(u => [u.key, u.state, u.fixRounds, u.isComplete, u.flow.impl])).toEqual([[KEY, 'merged', 0, true, 'done'], ['card:k', 'running', 0, false, 'running']])
-      expect(part.units.map(u => isActiveUnit(u, cards, merge.wsMeta, merge.wsTrail))).toEqual([false, true])
+      expect(part.units.map(u => [u.key, u.state, u.fixRounds, u.isComplete, u.flow.impl])).toEqual([['card:k', 'running', 0, false, 'running'], [KEY, 'merged', 0, true, 'done']])
+      expect(part.units.map(u => isActiveUnit(u, cards, merge.wsMeta, merge.wsTrail))).toEqual([true, false])
       expect(wsState(cards, merge.wsMeta, merge.wsTrail)).toBe('active')
       expect(effectiveWsState(cards, merge.wsMeta, merge.wsTrail ?? [])).toBe('active')
     }
@@ -340,11 +340,11 @@ describe('Merged PR Units: a targetless Build never inherits a merged PR key acr
     const k = cards[2]!
     const keys = (meta?: unknown, trail?: TrailDecision[]) => partitionWorkstreamUnits(cards, cards, meta, trail, []).units.map(u => u.key)
     expect(keys()).toEqual([KEY])
-    expect(keys(META)).toEqual([KEY, 'card:k'])
-    expect(keys(undefined, TRAIL)).toEqual([KEY, 'card:k'])
+    expect(keys(META)).toEqual(['card:k', KEY])
+    expect(keys(undefined, TRAIL)).toEqual(['card:k', KEY])
     expect(keys({})).toEqual([KEY])
     expect([keys(META), keys({ merged_prs: [] }), keys(META, []), keys(META, TRAIL), keys(undefined, TRAIL), keys(undefined, [])]).toEqual([
-      [KEY, 'card:k'], [KEY], [KEY, 'card:k'], [KEY, 'card:k'], [KEY, 'card:k'], [KEY]
+      ['card:k', KEY], [KEY], ['card:k', KEY], ['card:k', KEY], ['card:k', KEY], [KEY]
     ])
     expect([isCardInMergedUnit(k, cards, META), statusBucket(k, cards, META), statusBucket(k, cards)]).toEqual([false, 'attention', 'attention'])
     const fresh = board('build', 'verify-code')

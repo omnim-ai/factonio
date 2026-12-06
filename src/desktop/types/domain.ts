@@ -269,6 +269,8 @@ export interface WorkstreamSummary {
   running_count?: number | null
   can_archive?: boolean | null
   latest_activity_at?: number | null
+  /** Earliest usable card `created_at` (epoch seconds); informational, the server already orders rows. */
+  created_at?: number | null
   has_live_checks?: boolean | null
   state?: string | null
   human_turn?: boolean | null

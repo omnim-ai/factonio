@@ -182,7 +182,7 @@ function framingStrip(a: WorkstreamBodyArgs, arenas: WsArenas, ledger: LedgerUi,
   const strip = framing.length || mode.mode === 'investigate'
     ? <InitiativeFramingStrip key="frame" part={part} mode={mode} arena={arena} designCard={designCard} designState={designCard ? a.designOf(designCard) || 'awaiting' : 'awaiting'} wsCards={ws.wsCards} ui={ledger} />
     : null
-  return [strip, ...sortCards(other, ws.wsCards).map((c: Card) => renderCard(c, 0))]
+  return [strip, ...sortCards(other).map((c: Card) => renderCard(c, 0))]
 }
 
 function workstreamBody(a: WorkstreamBodyArgs) {

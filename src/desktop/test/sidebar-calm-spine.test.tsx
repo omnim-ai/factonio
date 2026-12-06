@@ -696,7 +696,7 @@ describe('framing Inline Ledger', () => {
   const rowBtn = (tree: unknown, id: string) => get(item(tree, id), byAttr('data-action', 'toggle-card'))
   const kids = (n: HostNode): HostNode[] => [n.props['children']].flat(Infinity).filter((k): k is HostNode => typeof k === 'object' && k !== null && 'type' in k)
 
-  test('Non-Arena framing is flat 1-line rows (Define, then Design) with no toggle or nested card rows', () => {
+  test('Non-Arena framing is flat 1-line rows (newest first: Design, then Define) with no toggle or nested card rows', () => {
     const m = mountWith('feature', [
       c({ id: 'fd', phase: 'define', title: '[define] x', active_duration_seconds: 252, elapsed_seconds: 260 }),
       c({ id: 'fg', phase: 'design', status: 'running', title: '[design] x', at: 1, model: 'anthropic/claude-opus-4-6', active_duration_seconds: 154, elapsed_seconds: 161 }),
@@ -704,7 +704,7 @@ describe('framing Inline Ledger', () => {
     const tree = m.render()
     expect(find(tree, byAttr('data-action', 'toggle-frame'))).toBeNull()
     expect(find(get(tree, byCls('fc-sb-frame')), byCls('fc-sb-card'))).toBeNull()
-    expect(ledgerRows(tree)).toEqual([['fd', 'Define', '4m 12s'], ['fg', 'Design', '2m 34s']])
+    expect(ledgerRows(tree)).toEqual([['fg', 'Design', '2m 34s'], ['fd', 'Define', '4m 12s']])
     expect(normText(get(item(tree, 'fg'), byCls('fc-sb-lg-model')))).toBe('claude-opus-4-6')
     expect(rowBtn(tree, 'fg').props['title']).toBe('Design · anthropic/claude-opus-4-6: running')
   })
@@ -742,7 +742,7 @@ describe('framing Inline Ledger', () => {
     const frame = get(tree, byCls('fc-sb-frame'))
     expect([find(tree, byAttr('data-action', 'toggle-frame')), find(frame, byCls('fc-sb-frame-body')), frame.props['data-open']]).toEqual([null, null, undefined])
     expect(kids(frame).map(k => k.props['className'])).toEqual(['fc-sb-ledger'])
-    expect(ledgerRows(frame).map(r => [r[0], r[1], get(item(frame, String(r[0])), byAttr('data-action', 'toggle-card')).props['data-tone']])).toEqual([['fd', 'Define', 'ok'], ['fg', 'Design', 'ok']])
+    expect(ledgerRows(frame).map(r => [r[0], r[1], get(item(frame, String(r[0])), byAttr('data-action', 'toggle-card')).props['data-tone']])).toEqual([['fg', 'Design', 'ok'], ['fd', 'Define', 'ok']])
     expect(find(tree, byCls('fc-sb-unit'))).not.toBeNull()
   })
 

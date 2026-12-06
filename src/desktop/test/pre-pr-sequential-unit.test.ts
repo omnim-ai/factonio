@@ -89,8 +89,8 @@ describe('merged PR #192: a Build child of its verify cards stays out of the mer
       expect(deliveryUnitKey(cards[3], byId(...cards))).toBe('pr:omnim-ai/factonio#192')
       expect(deliveryUnitKey(cards[3], byId(...cards), new Set(), { wsMeta: meta, wsTrail: trail })).toBe('card:t_87e621d3')
       const part = partitionWorkstreamUnits(cards, cards, meta, trail, [])
-      expect(part.units.map(u => u.key)).toEqual(['pr:omnim-ai/factonio#192', 'card:t_87e621d3'])
-      const [prUnit, child] = part.units
+      expect(part.units.map(u => u.key)).toEqual(['card:t_87e621d3', 'pr:omnim-ai/factonio#192'])
+      const [child, prUnit] = part.units
       expect(prUnit ? {
         state: prUnit.state, isComplete: prUnit.isComplete, fixRounds: prUnit.fixRounds, checks: prUnit.checks?.status,
         impl: prUnit.flow.impl, diff: prUnit.flow.diff, bb: prUnit.flow.bb, gate: prUnit.flow.gate.state, retry: prUnit.flow.retry,

@@ -8,7 +8,7 @@ import {
   canonicalSidebarPayload, filterWorkstreamSummaries, isWorkstreamsSummaryPayload, shouldFallbackToCards, sidebarWorkstreamsRequest, summaryCollapsedHeader, summaryFilterCounts, summaryHasLiveChecks, workstreamCardsRequest,
 } from './sidebar'
 import type { CollapsedHeaderInput, CollapsedStatusText, CollapsedUnit, LaneMark, StageTone } from './sidebar'
-import { partitionWorkstreamUnits, wsBadge } from './workstreams'
+import { groupWorkstreams, partitionWorkstreamUnits, wsBadge } from './workstreams'
 import type { Card, LooseCard, PanelLane, Unit, WorkstreamPanel, WorkstreamSummary, WorkstreamUnits } from '../types/domain'
 
 // Deterministic: every property runs with a fixed seed.
@@ -659,8 +659,8 @@ describe('collapsedWorkstreamProgress', () => {
     for (const bad of [0, -2, 1.5, NaN]) expect(prog([MERGED_U], bad).totalUnits).toBe(1)
     expect(prog([], 2)).toMatchObject({ doneUnits: 0, totalUnits: 2, barMode: 'segments', breakdown: '2 awaiting build', pct: 0 })
   })
-  test('segments carry unit tones, then neutral unspawned tracks', () => {
-    expect(prog([{ ...REJECTED_U, title: 'Glossary' }, BUILDING_U, cu()], 4).segments).toEqual([
+  test('segments fill newest-first units oldest → newest with their tones, then neutral unspawned tracks', () => {
+    expect(prog([cu(), BUILDING_U, { ...REJECTED_U, title: 'Glossary' }], 4).segments).toEqual([
       { tone: 'bad', label: 'Glossary: Rejected' }, { tone: 'run', label: 'Building' }, { tone: 'wait', label: 'Queued' }, { tone: 'unspawned', label: 'Awaiting build' },
     ])
     expect(prog([MERGED_U], 6).segments.length).toBe(6)
@@ -919,5 +919,57 @@ describe('canonicalSidebarPayload (mixed-era GET /cards and GET /workstreams rea
     }
     expect(canonicalSidebarPayload({ cards: [{ id: 'c', tenant: 5 }] }).cards as unknown).toEqual([{ id: 'c', workstream: null }])
     expect(canonicalSidebarPayload({ workstreams: [{ tenant: 5 }, { state: 'x' }] }).workstreams as unknown).toEqual([{ state: 'x' }])
+  })
+})
+
+describe('newest-first sidebar order (Workstreams, Units, summaries)', () => {
+  const ws = (cards: Card[]) => [...new Set(cards.map(c => c.workstream || ''))].map(t => [t, cards.filter(c => (c.workstream || '') === t)] as const)
+  const order = (cards: Card[], visible: Card[] = cards, states?: ReadonlyMap<string, string>) => groupWorkstreams(new Map(ws(cards)), visible, [], states).map(g => g.workstream)
+  const born = (cs: readonly Card[]) => Math.min(...cs.map(c => c.created_at).filter((t): t is number => typeof t === 'number' && Number.isFinite(t) && t > 0))
+  test('property: order is creation time desc then workstream code point, stable under status, verdict, started_at, states and filters', () => {
+    const at = fc.oneof(fc.integer({ min: 1, max: 9 }), fc.constantFrom(null, undefined, 0, -3, Number.NaN, Number.POSITIVE_INFINITY))
+    const arb = fc.array(fc.record({ w: fc.constantFrom('', 'a', 'B', 'b', 'é', 'a-1'), at, status: fc.constantFrom('running', 'blocked', 'done', 'todo', 'triage'), verdict: fc.constantFrom(null, 'pass', 'reject') }), { maxLength: 12 })
+    const flip = fc.array(fc.record({ status: fc.constantFrom('running', 'blocked', 'done'), verdict: fc.constantFrom(null, 'reject', 'pass'), started: fc.nat(99), state: fc.constantFrom('attention', 'active', 'completed') }), { minLength: 12, maxLength: 12 })
+    fc.assert(fc.property(arb, flip, fc.array(fc.boolean(), { minLength: 12, maxLength: 12 }), (specs, muts, keep) => {
+      const cards = specs.map((s, i) => card({ id: `c${i}`, workstream: s.w, created_at: s.at as number, status: s.status, verdict: s.verdict, phase: 'build' }))
+      const got = order(cards)
+      const key = new Map(ws(cards).map(([t, cs]) => [t, born(cs)]))
+      const rank = (t: string) => (Number.isFinite(key.get(t)) ? key.get(t)! : 0)
+      expect(got).toEqual([...key.keys()].sort((x, y) => rank(y) - rank(x) || (x < y ? -1 : x > y ? 1 : 0)))
+      const moved = cards.map((c, i) => ({ ...c, status: muts[i]!.status, verdict: muts[i]!.verdict, started_at: muts[i]!.started }))
+      expect(order(moved, moved, new Map(got.map((t, i) => [t, muts[i]!.state])))).toEqual(got)
+      const visible = cards.filter((_, i) => keep[i])
+      expect(order(cards, visible)).toEqual(got.filter(t => visible.some(c => (c.workstream || '') === t)))
+    }), FC)
+  })
+  test('ties sort by plain code point (never locale); no usable created_at sorts last; a new Workstream goes on top', () => {
+    const c = (id: string, workstream: string, created_at?: unknown) => card({ id, workstream, status: 'done', created_at: created_at as number })
+    expect(order([c('1', 'a', 5), c('2', 'B', 5), c('3', 'Z', 5)])).toEqual(['B', 'Z', 'a'])
+    expect(order([c('1', 'n', null), c('2', 'm'), c('3', 'k', 0), c('4', 'x', 2), c('5', 'j', Number.NaN), c('6', 'i', -1)])).toEqual(['x', 'i', 'j', 'k', 'm', 'n'])
+    const base = [c('1', 'old', 1), c('2', 'old', 50), c('3', 'mid', 3)]
+    expect(order(base)).toEqual(['mid', 'old'])
+    expect(order([...base, c('4', 'mid', 99), c('5', 'new', 4)])).toEqual(['new', 'mid', 'old'])
+    // Ungrouped cards have no byWorkstream entry: their visible cards date them.
+    expect(groupWorkstreams(new Map([['a', [c('1', 'a', 2)]]]), [c('1', 'a', 2), c('2', '', 7)], []).map(g => g.workstream)).toEqual(['', 'a'])
+  })
+  test('parity fixture: Units newest first by their earliest card (id desc on ties); PR chips stay by number', () => {
+    const pr = (number: number) => ({ repo: 'acme/api', number })
+    const cards = [
+      card({ id: 'd', phase: 'define', status: 'done', created_at: 1 }), card({ id: 'b7', phase: 'build', status: 'done', pr: pr(7), created_at: 2 }),
+      card({ id: 'v7', phase: 'verify-code', status: 'done', verdict: 'pass', pr: pr(7), created_at: 3 }),
+      card({ id: 'b8', phase: 'build', status: 'running', pr: pr(8), created_at: 5 }), card({ id: 'b9', phase: 'build', status: 'blocked', pr: pr(9), created_at: 5 }),
+    ]
+    for (const cs of [cards, [...cards].reverse()]) {
+      const part = partitionWorkstreamUnits(cs, cs, {}, [], [])
+      expect(part.units.map(u => u.key)).toEqual(['pr:acme/api#9', 'pr:acme/api#8', 'pr:acme/api#7'])
+      expect(part.units[2]?.cards.map(c => c.id)).toEqual(['b7', 'v7'])
+      expect(part.prs.map(p => p.key)).toEqual(['pr:acme/api#7', 'pr:acme/api#8', 'pr:acme/api#9'])
+    }
+  })
+  test('mixed-era summaries render server order verbatim, with or without created_at; the bar still fills oldest → newest', () => {
+    const rows = [wsum({ workstream: 'acme-api-b', created_at: 10 }), wsum({ workstream: 'acme-api-a', state: 'attention' }), wsum({ workstream: 'acme-api-c', created_at: null, state: 'completed' }), wsum({ workstream: 'acme-api-d', created_at: 'x' as never })]
+    for (const f of ['all', 'open']) expect(filterWorkstreamSummaries(rows, f).map(w => summaryCollapsedHeader(w).workstream)).toEqual(['acme-api-b', 'acme-api-a', 'acme-api-c', 'acme-api-d'].filter(t => f === 'all' || t !== 'acme-api-c'))
+    expect((canonicalSidebarPayload({ workstreams: rows }).workstreams as WorkstreamSummary[]).map(w => w.workstream)).toEqual(['acme-api-b', 'acme-api-a', 'acme-api-c', 'acme-api-d'])
+    expect(summaryCollapsedHeader(wsum({ planned_units: 3, units: [BUILDING_SU, MERGED_SU] })).view.progress.segments.map(sg => sg.label)).toEqual(['one: Merged', 'two: Building', 'Awaiting build'])
   })
 })
