@@ -1,0 +1,223 @@
+"""Owner ``countersign_rejection`` rows: strict evidence builder, pure coverage predicate, read-only finder.
+
+A countersign accepts the risk of one rejected / inconclusive verification round, pinned to an exact (repo, Change,
+head SHA, failing Code / Behavior Check card ids and / or Verification Panel id). Only the owner surfaces (``cli`` /
+``human``) write it, as a system decision: the name is in `RESERVED_SYSTEM_DECISIONS`, so no agent or
+``POST /trail/decisions`` can log or supersede one.
+"""
+
+from __future__ import annotations
+
+import re
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+from typing import Any, Iterable, Mapping, Optional
+
+from ..foundation.validators import (
+    is_full_sha,
+    require_clean_str,
+    validate_change_id,
+    validate_default_branch,
+    validate_full_sha,
+    validate_repo_path,
+)
+from ..foundation.vocabulary import contains_holdout_reference
+from .store import enrich, query_trail_ro, read_trail_snapshot, resolve_db_path, trail_db_exists
+
+COUNTERSIGN_DECISION = "countersign_rejection"
+COUNTERSIGN_ACTORS = ("cli", "human")
+COUNTERSIGN_SCHEMA_VERSION = 1
+COUNTERSIGN_FORGES = ("github", "gitlab", "local")
+COUNTERSIGN_VERDICTS = ("reject", "inconclusive")
+COUNTERSIGN_LIVE_STATES = ("open", "merged")
+MAX_COUNTERSIGN_WHY_CHARS = 4000
+MAX_COUNTERSIGN_CARD_IDS = 20
+# Kanban card / panel ids (``t_8e9fe4d8``, ``vp_abc``): the public governing-trail safe-id grammar.
+_COUNTERSIGN_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}\Z")
+
+
+def validate_countersign_id(value: Any, field: str) -> str:
+    """A Kanban card or panel id, unchanged; ``ValueError`` for anything else (never stripped or coerced)."""
+    if not isinstance(value, str) or not _COUNTERSIGN_ID_RE.fullmatch(value) or contains_holdout_reference(value):
+        raise ValueError(f"{field} must match {_COUNTERSIGN_ID_RE.pattern} with no Information Barrier reference")
+    return value
+
+
+def validate_countersign_why(value: Any) -> str:
+    """The owner rationale, unchanged: a non-blank UTF-8 string of at most `MAX_COUNTERSIGN_WHY_CHARS`."""
+    require_clean_str(value, "why", non_empty=True)
+    if len(value) > MAX_COUNTERSIGN_WHY_CHARS:
+        raise ValueError(f"why must be at most {MAX_COUNTERSIGN_WHY_CHARS} characters")
+    return str(value)
+
+
+def _card_ids(value: Any) -> list[str]:
+    if not isinstance(value, (list, tuple)):
+        raise ValueError("verify_card_ids must be a list of card ids")
+    ids = [validate_countersign_id(v, "verify_card_ids[]") for v in value]
+    if len(set(ids)) != len(ids):
+        raise ValueError("verify_card_ids must not repeat a card id")
+    if len(ids) > MAX_COUNTERSIGN_CARD_IDS:
+        raise ValueError(f"verify_card_ids must name at most {MAX_COUNTERSIGN_CARD_IDS} cards")
+    return sorted(ids)
+
+
+def _choice(value: Any, allowed: tuple[str, ...], field: str, *, optional: bool = False) -> Optional[str]:
+    if value is None and optional:
+        return None
+    if not isinstance(value, str) or value not in allowed:
+        raise ValueError(f"{field} must be one of {', '.join(allowed)}; got {value!r}")
+    return value
+
+
+def _verdicts(value: Any, card_ids: list[str]) -> dict[str, str]:
+    if not isinstance(value, Mapping) or sorted(value) != card_ids:
+        raise ValueError("verdicts must map exactly the verify_card_ids to their verdicts")
+    return {card: str(_choice(value[card], COUNTERSIGN_VERDICTS, f"verdicts[{card}]")) for card in card_ids}
+
+
+def build_countersign_evidence(
+    *,
+    repo: Any,
+    forge: Any,
+    change_id: Any,
+    head_sha: Any,
+    base_branch: Any,
+    verify_card_ids: Any,
+    panel_id: Any,
+    verdicts: Any,
+    panel_consensus: Any,
+    live_state: Any,
+) -> dict[str, Any]:
+    """The ``countersign_rejection`` evidence object; ``ValueError`` on any wrong type or grammar (never coerced).
+
+    ``verify_card_ids`` (sorted, unique, at most `MAX_COUNTERSIGN_CARD_IDS`) and ``panel_id`` together name a
+    non-empty failing set; ``verdicts`` maps exactly those cards, and ``panel_consensus`` is set iff ``panel_id`` is.
+    """
+    forge_name = str(_choice(forge, COUNTERSIGN_FORGES, "forge"))
+    cards = _card_ids(verify_card_ids)
+    panel = None if panel_id is None else validate_countersign_id(panel_id, "panel_id")
+    if not cards and panel is None:
+        raise ValueError("a countersign must name at least one verify card id or a panel id")
+    consensus = _choice(panel_consensus, COUNTERSIGN_VERDICTS, "panel_consensus", optional=panel is None)
+    if panel is None and consensus is not None:
+        raise ValueError("panel_consensus requires a panel_id")
+    return {
+        "schema_version": COUNTERSIGN_SCHEMA_VERSION,
+        "repo": validate_repo_path(repo),
+        "forge": forge_name,
+        "change_id": validate_change_id(change_id, forge=forge_name),
+        "head_sha": validate_full_sha(head_sha, "head_sha"),
+        "base_branch": None if base_branch is None else validate_default_branch(base_branch),
+        "verify_card_ids": cards,
+        "panel_id": panel,
+        "verdicts": _verdicts(verdicts, cards),
+        "panel_consensus": consensus,
+        "live_state": _choice(live_state, COUNTERSIGN_LIVE_STATES, "live_state", optional=True),
+    }
+
+
+def _same_change(stored: Any, wanted: Any) -> bool:
+    """Same Change id and type: a positive number (never a bool) or an exact local branch name."""
+    if isinstance(stored, bool) or isinstance(wanted, bool) or type(stored) is not type(wanted):
+        return False
+    return isinstance(stored, (int, str)) and bool(stored) and stored == wanted
+
+
+def _same_repo(stored: Any, wanted: Any) -> bool:
+    """Case-insensitive equality of two valid ``group/.../repo`` paths (never a lossy slug comparison)."""
+    try:
+        return validate_repo_path(stored).lower() == validate_repo_path(wanted).lower()
+    except ValueError:
+        return False
+
+
+def _is_active_countersign(row: Mapping[str, Any]) -> bool:
+    return (
+        row.get("decision") == COUNTERSIGN_DECISION
+        and row.get("result") == "countersigned"
+        and row.get("is_superseded") is False
+        and row.get("actor") in COUNTERSIGN_ACTORS
+    )
+
+
+def _failing_set(failing_card_ids: Iterable[Any], panel_id: Any) -> Optional[tuple[set[str], Optional[str]]]:
+    """``(card ids, panel id)`` of a non-empty, well-typed failing set, else ``None``."""
+    cards = list(failing_card_ids) if isinstance(failing_card_ids, (list, tuple, set, frozenset)) else None
+    if cards is None or not all(isinstance(c, str) and c for c in cards):
+        return None
+    if panel_id is not None and not (isinstance(panel_id, str) and panel_id):
+        return None
+    return (set(cards), panel_id) if cards or panel_id is not None else None
+
+
+def _supported_schema(ev: Mapping[str, Any]) -> bool:
+    """Stored evidence carries exact ``int`` `COUNTERSIGN_SCHEMA_VERSION`; the public governing-row projection
+    (``public_governing_row``) drops the key, so absence is accepted but any explicit other value is not."""
+    if "schema_version" not in ev:
+        return True
+    version = ev["schema_version"]
+    return type(version) is int and version == COUNTERSIGN_SCHEMA_VERSION
+
+
+def countersign_covers(
+    countersign: Mapping[str, Any],
+    *,
+    repo: Any,
+    change_id: Any,
+    head_sha: Any,
+    failing_card_ids: Iterable[Any],
+    panel_id: Any,
+) -> bool:
+    """Whether one enriched ``countersign_rejection`` trail row (`find_countersigns`, a governing-trail row or its
+    `public_governing_row` projection) covers a target's current failing set. Pure and fail-closed:
+
+    the row is an unsuperseded ``countersigned`` row by ``cli`` / ``human``; its evidence names the same repo
+    (case-insensitive) and Change id, the same full ``head_sha``, a card-id superset of ``failing_card_ids`` and,
+    when the target has a failing panel, that exact ``panel_id``; and the failing set is non-empty.
+    """
+    if not isinstance(countersign, Mapping) or not _is_active_countersign(countersign):
+        return False
+    ev = countersign.get("evidence")
+    failing = _failing_set(failing_card_ids, panel_id)
+    if not isinstance(ev, Mapping) or failing is None or not _supported_schema(ev):
+        return False
+    named = ev.get("verify_card_ids")
+    if not isinstance(named, list) or not is_full_sha(ev.get("head_sha")) or not is_full_sha(head_sha):
+        return False
+    cards, panel = failing
+    return (
+        _same_repo(ev.get("repo"), repo)
+        and _same_change(ev.get("change_id"), change_id)
+        and str(ev["head_sha"]).lower() == str(head_sha).lower()
+        and cards <= {c for c in named if isinstance(c, str)}
+        and (panel is None or ev.get("panel_id") == panel)
+    )
+
+
+_FIND_SQL = "SELECT * FROM decisions WHERE decision = ? ORDER BY ts DESC, rowid DESC"
+
+
+def find_countersigns(repo: Any, change_id: Any, *, db_path: Optional[Path] = None) -> Optional[list[dict[str, Any]]]:
+    """Every ``countersign_rejection`` row (active, revoked or superseded) whose evidence names ``repo``
+    (case-insensitive) and ``change_id``, enriched with ``is_superseded`` and newest first; never windowed.
+
+    Strictly read-only (``mode=ro``): an absent `trail.db` yields ``[]`` and is never created; an unreadable,
+    non-regular or corrupt one yields ``None`` (unknown: callers fail closed). ``ValueError`` on a malformed repo
+    path or a Change id that is neither a positive number nor a local branch name.
+    """
+    wanted_repo = validate_repo_path(repo)
+    wanted_change = validate_change_id(change_id, forge="local" if isinstance(change_id, str) else "github")
+    try:
+        path = resolve_db_path(db_path)
+        if not trail_db_exists(path):
+            return []
+        with closing(query_trail_ro(path)) as conn, read_trail_snapshot(conn):
+            rows = enrich(conn, conn.execute(_FIND_SQL, (COUNTERSIGN_DECISION,)).fetchall())
+    except (sqlite3.Error, OSError):
+        return None
+    return [
+        r for r in rows
+        if _same_repo(r["evidence"].get("repo"), wanted_repo) and _same_change(r["evidence"].get("change_id"), wanted_change)
+    ]

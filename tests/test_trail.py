@@ -546,13 +546,14 @@ class TestReservedDecisionsAndRuntimeActor(unittest.TestCase):
             "close_workstream", "archive_workstream", "start_workstream", "escaped_regression", "spawn_implement",
             "spawn_build", "spawn_design", "skip_design", "spawn_arena", "spawn_arena_judge", "evaluate_arena", "harness_approval",
             "harness_audit", "harness_migrate", "bootstrap_verify", "update_repo", "issue_intake_triage", "issue_intake_verify_fix",
-            "skill_eval"}))
+            "skill_eval", "countersign_rejection"}))
         for name in ("land_change", "LAND_CHANGE", " Spawn_Verify ", "phase_3a\t", "spawn_build", " Spawn_Build ",
-                     "spawn_implement", "SPAWN_IMPLEMENT", "merge_pr", " Close_PR "):
+                     "spawn_implement", "SPAWN_IMPLEMENT", "merge_pr", " Close_PR ", "countersign_rejection",
+                     " Countersign_Rejection\n", "COUNTERSIGN_REJECTION"):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "reserved"):
                 trail.validate_user_decision(name)
         for name in ("pivot", "fork", "merge_countersign", "override", "note", "arena_synthesis", "harness_drift",
-                     "merge_pr_note"):
+                     "merge_pr_note", "countersign", "countersign override", "countersign_rejection_note"):
             self.assertEqual(trail.validate_user_decision(name), name)
         with self.assertRaises(ValueError):
             trail.validate_user_decision(None)  # non-strings fail closed
@@ -574,6 +575,7 @@ class TestReservedDecisionsAndRuntimeActor(unittest.TestCase):
             handler = _tools()["factonio_log_decision"]["handler"]
             self.assertNotIn("actor", _tools()["factonio_log_decision"]["schema"]["parameters"]["properties"])
             for args in ({"decision": "Land_Change", "why": "x"}, {"decision": "deterministic_verify", "why": "x"},
+                         {"decision": " Countersign_Rejection ", "why": "x"},
                          {"decision": "note", "why": "x", "actor": "human"},
                          {"decision": "note", "why": "x", "actor": "orchestrator"}):
                 with self.subTest(args=args):
@@ -1661,7 +1663,8 @@ class TestHumanDecisionsApi(unittest.TestCase):
                 {**self.OK, "evidence": "{}"},
                 {**self.OK, "evidence": {"blob": "x" * (17 * 1024)}},
                 {**self.OK, "spawn": True},
-                *({**self.OK, "decision": d} for d in ("land_change", "Spawn_Verify", "DETERMINISTIC_VERIFY", "skill_eval")),
+                *({**self.OK, "decision": d} for d in ("land_change", "Spawn_Verify", "DETERMINISTIC_VERIFY", "skill_eval",
+                                                       " Countersign_Rejection ")),
             ]
             for payload in bad:
                 with self.subTest(payload=payload):

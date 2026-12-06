@@ -1177,6 +1177,50 @@ class TestHistoricalMergeRows(unittest.TestCase):
         self.assertEqual(set(_ROUTINE_DECISIONS), {"change_gate", "pr_gate", "bootstrap_verify"})
 
 
+class TestCountersignGoverningProjection(unittest.TestCase):
+    """`public_governing_row` for `countersign_rejection`: strict evidence grammar plus owner `actor` and path-free `why`."""
+
+    EV = {"schema_version": 1, "repo": "omnim-ai/factonio", "forge": "github", "change_id": 252, "head_sha": "A" * 40,
+          "base_branch": "main", "verify_card_ids": ["t_va", "t_vb"], "panel_id": "vp_abc",
+          "verdicts": {"t_va": "reject"}, "panel_consensus": "reject", "live_state": "merged"}
+
+    def _row(self, **row: Any) -> dict[str, Any]:
+        from factonio.metrics.workstream_summary import public_governing_row
+
+        return public_governing_row({"decision": "countersign_rejection", "result": "countersigned", "actor": "cli",
+                                     "why": "owner accepts the flaky e2e risk", "evidence": self.EV, **row})
+
+    def test_projects_only_the_allowlisted_identity_fields(self):
+        out = self._row(is_superseded=True)
+        self.assertEqual(out["evidence"], {"change_id": 252, "repo": "omnim-ai/factonio", "head_sha": "a" * 40,
+                                           "verify_card_ids": ["t_va", "t_vb"], "panel_id": "vp_abc"})
+        self.assertEqual((out["actor"], out["why"], out["is_superseded"], out["result"]),
+                         ("cli", "owner accepts the flaky e2e risk", True, "countersigned"))
+        self.assertEqual(self._row(actor="human", evidence={**self.EV, "change_id": "feat/x"})["evidence"]["change_id"],
+                         "feat/x")
+
+    def test_unsafe_values_become_null_or_are_dropped(self):
+        bad_ev = {**self.EV, "change_id": True, "repo": "file:///srv/private/repo", "head_sha": "a" * 12,
+                  "verify_card_ids": ["t_ok", "/srv/private/x", 7, "holdout dir"], "panel_id": "../vp"}
+        self.assertEqual(self._row(evidence=bad_ev)["evidence"], {"verify_card_ids": ["t_ok"]})
+        for sha in (" " + "a" * 40, "g" * 40, None, 40):
+            self.assertNotIn("head_sha", self._row(evidence={**self.EV, "head_sha": sha})["evidence"], sha)
+        for actor in ("worker", "orchestrator", "CLI", "", None, ["cli"]):
+            self.assertIsNone(self._row(actor=actor)["actor"], actor)
+        for why in ("see /srv/private/notes.md", "~/x", r"C:\x", "a\x00b", "   ", "x" * 501, "see holdout/s1.md", None, 5):
+            self.assertIsNone(self._row(why=why)["why"], why)
+        self.assertEqual(self._row(why="x" * 500)["why"], "x" * 500)
+        self.assertEqual(self._row(evidence="not a mapping")["evidence"], {})
+
+    def test_actor_and_why_stay_private_on_every_other_decision(self):
+        from factonio.metrics.workstream_summary import public_governing_row
+
+        for decision in ("land_change", "verify_panel_consensus", "countersign", "Countersign_Rejection"):
+            out = public_governing_row({"decision": decision, "actor": "cli", "why": "ok", "evidence": self.EV})
+            self.assertFalse({"actor", "why"} & set(out), decision)
+            self.assertNotIn("head_sha", out["evidence"], decision)
+
+
 class TestMechanicalVerifyHistoricalReceipts(unittest.TestCase):
     """Pre-rename `trail.db` receipts and live snapshots read exactly like canonical ones (fail closed)."""
 
