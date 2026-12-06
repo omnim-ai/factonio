@@ -702,6 +702,126 @@ def unit_checks(unit: Mapping[str, Any], gates: Any) -> Optional[dict[str, Any]]
     return {"status": status, "blocked": status in ("fail", "pending"), "live": live}
 
 
+# --- Live Merge Gate hold (desktop `ci.ts` `resolveUnitMergeGate` + `workstreams.ts` `gateStatus`) ------------
+
+_REMOTE_FORGES = frozenset({"github", "gitlab"})
+_ISO_DATE_TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}")
+_CHECK_ROWS = frozenset({"fail", "running", "queued", "pass", "skipped"})
+_CI_CLEAR = frozenset({"pass", "none"})
+
+
+def _full_sha(value: Any) -> Optional[str]:
+    return value.lower() if isinstance(value, str) and FULL_SHA_RE.fullmatch(value.lower()) else None
+
+
+def _iso_seconds(value: Any) -> Optional[float]:
+    """Desktop `trailMs(isoOrNull(v))` in seconds: an ISO-8601 date-time string only."""
+    return ts_seconds(value) if isinstance(value, str) and _ISO_DATE_TIME.match(value) else None
+
+
+def _unit_head(cards: Sequence[Card]) -> Optional[str]:
+    """Desktop `unitHeadSha`: the newest card (by creation, later wins ties) carrying a full head SHA on its PR."""
+    best: Optional[tuple[float, str]] = None
+    for card in cards:
+        pr = card.get("pr")
+        sha = _full_sha(pr.get("head_sha")) if isinstance(pr, Mapping) else None
+        at = _num(card.get("created_at"))
+        if sha and (best is None or at >= best[0]):
+            best = (at, sha)
+    return best[1] if best else None
+
+
+def _build_at(cards: Sequence[Card]) -> Optional[float]:
+    """Desktop `latestBuildAt`: the newest Build card's start (else creation), epoch seconds.
+    shortcut: only numeric timestamps count (served cards never carry string epochs); widen if the wire changes."""
+    starts = (c.get("started_at") if c.get("started_at") is not None else c.get("created_at")
+              for c in cards if norm_phase(c) == "build")
+    return max((float(t) for t in starts if isinstance(t, (int, float)) and not isinstance(t, bool)
+                and math.isfinite(t)), default=None)
+
+
+def _error_fits_head(snap: Mapping[str, Any], head: Optional[str]) -> bool:
+    if snap.get("head_sha") is None:
+        return True
+    sha = _full_sha(snap.get("head_sha"))
+    return sha is not None and (head is None or sha == head)
+
+
+def _snapshot_at(raw: Any, number: int, repo: str, head: Optional[str]) -> Optional[float]:
+    """A usable snapshot's ``checked_at`` (epoch seconds), else ``None`` (desktop `snapshotFor` + `errorFitsHead`)."""
+    if not isinstance(raw, Mapping) or raw.get("forge") not in _REMOTE_FORGES:
+        return None
+    same = type(raw.get("change_id")) is int and raw.get("change_id") == number
+    same = same and _repo_key(raw.get("repo_slug") or raw.get("repo")) == _repo_key(repo)
+    fits = raw.get("ok") is True or _error_fits_head(raw, head)
+    return _iso_seconds(raw.get("checked_at")) if same and fits else None
+
+
+def _pick_snapshot(snapshots: Any, number: int, repo: str, head: Optional[str]) -> Optional[Mapping[str, Any]]:
+    """Desktop `pickSnapshot`: the newest matching snapshot by ``checked_at`` (the first wins ties)."""
+    best: Optional[tuple[float, Mapping[str, Any]]] = None
+    for raw in _list(snapshots):
+        at = _snapshot_at(raw, number, repo, head)
+        if at is not None and (best is None or at > best[0]):
+            best = (at, raw)
+    return best[1] if best else None
+
+
+def _unit_forge(cards: Sequence[Card]) -> Optional[str]:
+    for card in cards:
+        change = card.get("change")
+        forge = change.get("forge") if isinstance(change, Mapping) else None
+        if forge in ("github", "gitlab", "local"):
+            return str(forge)
+    return None
+
+
+def _outdated(snap: Mapping[str, Any], head: Optional[str], build_at: Optional[float]) -> bool:
+    """Desktop `isSnapshotOutdated`: no full head on either side, a head mismatch, or checked before the Build."""
+    snap_head = _full_sha(snap.get("head_sha"))
+    if not snap_head or not head or snap_head != head:
+        return True
+    checked = ts_seconds(snap.get("checked_at"))
+    return build_at is not None and (checked is None or build_at > checked)
+
+
+def _ci_state(snap: Mapping[str, Any]) -> str:
+    """Desktop `deriveCiCell(...).state` of a pinned snapshot (skipped checks never count)."""
+    raw = snap.get("ci")
+    ci: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
+    rows = [r for r in _list(ci.get("checks")) if isinstance(r, Mapping) and _is_str_in(r.get("status"), _CHECK_ROWS)]
+    counted = [r["status"] for r in rows if r["status"] != "skipped"]
+    truncated = ci.get("checks_truncated") is True
+    if not counted and not truncated:
+        return "none" if snap.get("has_required_checks") is False else "pending"
+    if any(r["status"] == "fail" and r.get("optional") is not True for r in rows):
+        return "fail"
+    if truncated:
+        return "unknown"
+    if "running" in counted:
+        return "running"
+    return "pending" if "queued" in counted or ci.get("head_rollup_state") in ("EXPECTED", "PENDING") else "pass"
+
+
+def unit_gate_hold(unit: Mapping[str, Any], snapshots: Any) -> Optional[dict[str, Any]]:
+    """The status a live ``change_gates`` snapshot imposes on an open remote Change's Unit, else ``None``: an
+    unreachable forge reads ``CI unavailable``, failing CI ``Blocked``, and CI running, waiting, unknown or not
+    pinned to the Unit's current full head and Build ``Waiting on CI`` (desktop `gateStatus`)."""
+    cards, number = unit["cards"], unit["number"]
+    if unit["kind"] != "pr" or unit["merged"] or number is None or _unit_forge(cards) == "local":
+        return None
+    head = _unit_head(cards)
+    snap = _pick_snapshot(snapshots, number, unit["repo"], head)
+    if snap is None or snap.get("state") in ("merged", "closed"):
+        return None
+    if snap.get("ok") is not True:
+        return _status("attention", "warn", "CI unavailable")
+    ci = "outdated" if _outdated(snap, head, _build_at(cards)) else _ci_state(snap)
+    if ci == "fail":
+        return _status("attention", "bad", "Blocked")
+    return None if ci in _CI_CLEAR else _status("gate_wait", "warn", "Waiting on CI")
+
+
 # --- One delivery unit (desktop `buildUnit`) ------------------------------------------------------------------
 
 
@@ -931,11 +1051,16 @@ def build_unit(key: str, cards: list[Card], scope: _Scope, meta: Mapping[str, An
         "countersigned": countersign is not None,
     }
     status = _unit_status(scope, cards, facts)
+    complete = _is_complete(status, facts)
+    if status["state"] in ("done", "countersigned"):
+        held = unit_gate_hold({"kind": kind, "number": number, "repo": repo, "merged": merged, "cards": cards},
+                              meta.get("change_gates"))
+        status, complete = (held, False) if held else (status, complete)
     title_card = next((c for c in cards if norm_phase(c) == "build"), cards[0])
     return {
         "key": key, "kind": kind, "number": number, "repo": repo,
         "title": barrier_str(_strip_tag(title_card.get("title"))) or "",
-        **status, "merged": merged, "is_complete": _is_complete(status, facts),
+        **status, "merged": merged, "is_complete": complete,
         "countersigned": countersign is not None, "countersign_id": countersign.get("id") if countersign else None,
         "covered_panel_id": _countersign_panel_id(countersign),
         "cards": cards, "panel_ids": panel_ids, "panel_hold": facts["panel_hold"], "checks": checks,

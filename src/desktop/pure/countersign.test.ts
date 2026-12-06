@@ -71,6 +71,41 @@ const PARITY: Record<string, [Card[], Record<string, unknown>, TrailDecision[], 
   ]
 }
 
+// A live `change_gates` snapshot of PR acme/api#7 at `H` after Build `b1`, plus a passed Mechanical Verification receipt.
+function live(checks: string[] = [], over: Record<string, unknown> = {}): Record<string, unknown> {
+  const snap = { forge: 'github', repo_slug: 'acme/api', change_id: 7, state: 'open', ok: true, head_sha: H, checked_at: '2099-01-01T00:00:00Z', ci: { checks: checks.map((status, i) => ({ name: `c${i}`, status })) }, ...over }
+  return { mechanical_verifications: [{ ...GATE, status: 'pass', mechanical_checks: { status: 'pass' } }], change_gates: [snap] }
+}
+const HELD_FAIL: Expect = ['attention', 'Blocked', 'bad', true, false, false]
+const HELD_WAIT: Expect = ['gate_wait', 'Waiting on CI', 'warn', true, false, false]
+const gatesOf = (m: Record<string, unknown>) => m.change_gates as unknown[]
+
+Object.assign(PARITY, {
+  live_ci_running: [csCards(), live(['pass', 'running']), [cs()], HELD_WAIT, 'active'],
+  live_ci_queued: [csCards(), live(['queued']), [cs()], HELD_WAIT, 'active'],
+  live_ci_failed: [csCards(), live(['pass', 'fail']), [cs()], HELD_FAIL, 'attention'],
+  live_ci_optional_fail_passes: [csCards(), live([], { ci: { checks: [{ name: 'lint', status: 'fail', optional: true }, { name: 'test', status: 'pass' }] } }), [cs()], COVERED, 'active'],
+  live_ci_passed: [csCards(), live(['pass', 'skipped']), [cs()], COVERED, 'active'],
+  live_no_required_checks: [csCards(), live([], { has_required_checks: false }), [cs()], COVERED, 'active'],
+  live_checks_unreported: [csCards(), live(), [cs()], HELD_WAIT, 'active'],
+  live_ci_truncated: [csCards(), live([], { ci: { checks: [{ name: 't', status: 'pass' }], checks_truncated: true } }), [cs()], HELD_WAIT, 'active'],
+  live_rollup_pending: [csCards(), live([], { ci: { checks: [{ name: 't', status: 'pass' }], head_rollup_state: 'PENDING' } }), [cs()], HELD_WAIT, 'active'],
+  live_forge_unreachable: [csCards(), live([], { ok: false, head_sha: null, ci: null }), [cs()], ['attention', 'CI unavailable', 'warn', true, false, false], 'attention'],
+  live_outdated_head: [csCards(), live(['pass'], { head_sha: O }), [cs()], HELD_WAIT, 'active'],
+  live_pre_build_snapshot: [csCards().map(c => (c.id === 'b1' ? ({ ...c, started_at: 4_102_444_801 } as Card) : c)), live(['pass']), [cs()], HELD_WAIT, 'active'],
+  live_error_names_other_head: [csCards(), live([], { ok: false, head_sha: O }), [cs()], COVERED, 'active'],
+  live_newest_snapshot_wins: [csCards(), { change_gates: [...gatesOf(live(['fail'], { checked_at: '2098-01-01T00:00:00Z' })), ...gatesOf(live(['pass']))] }, [cs()], COVERED, 'active'],
+  live_other_change_ignored: [csCards(), live(['fail'], { change_id: 8 }), [cs()], COVERED, 'active'],
+  live_other_repo_ignored: [csCards(), live(['fail'], { repo_slug: 'acme/web' }), [cs()], COVERED, 'active'],
+  live_local_forge_ignored: [csCards(), live(['fail'], { forge: 'local' }), [cs()], COVERED, 'active'],
+  live_closed_change_ignored: [csCards(), live(['fail'], { state: 'closed' }), [cs()], COVERED, 'active'],
+  live_bad_checked_at_ignored: [csCards(), live(['fail'], { checked_at: 'yesterday' }), [cs()], COVERED, 'active'],
+  live_fail_after_merge_ignored: [csCards(), { ...live(['fail']), ...MERGED }, [cs()], ['merged', 'Countersigned', 'muted', true, true, true], 'completed'],
+  live_ci_fail_holds_uncovered_rejection: [csCards(), live(['fail']), [], REJECTED, 'attention'],
+  live_ci_fail_holds_passed_unit: [csCards({ v1: { verdict: 'pass' } }), live(['fail']), [], ['attention', 'Blocked', 'bad', false, false, false], 'attention'],
+  live_ci_pass_keeps_passed_unit: [csCards({ v1: { verdict: 'pass' } }), live(['pass']), [], ['done', 'Passed', 'ok', false, false, true], 'completed']
+} satisfies typeof PARITY)
+
 function partition(cards: Card[], meta: Record<string, unknown>, rows: TrailDecision[], trail: TrailDecision[] = []) {
   const wsMeta = { ...meta, governing_trail: rows }
   return { wsMeta, part: partitionWorkstreamUnits(cards, cards, wsMeta, trail, computeWorkstreamPanels(cards, trail)) }

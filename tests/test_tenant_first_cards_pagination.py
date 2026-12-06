@@ -725,6 +725,68 @@ COUNTERSIGN_PARITY: dict[str, tuple[Any, ...]] = {
 }
 
 
+def _cs_live(*checks: str, **over: Any) -> dict[str, Any]:
+    """A live `change_gates` Merge Gate snapshot of PR acme/api#7 at `CS_HEAD`, after Build ``b1``, plus a passed
+    Mechanical Verification receipt (so only the live forge snapshot can hold the countersigned Unit)."""
+    snap = {"forge": "github", "repo_slug": "acme/api", "change_id": 7, "state": "open", "ok": True,
+            "head_sha": CS_HEAD, "checked_at": "2099-01-01T00:00:00Z",
+            "ci": {"checks": [{"name": f"c{i}", "status": s} for i, s in enumerate(checks)]}, **over}
+    receipt = {**_CS_GATE, "status": "pass", "mechanical_checks": {"status": "pass"}}
+    return {"mechanical_verifications": [receipt], "change_gates": [snap]}
+
+
+_CS_HELD_FAIL = ("attention", "Blocked", "bad", True, False, False)
+_CS_HELD_WAIT = ("gate_wait", "Waiting on CI", "warn", True, False, False)
+_CS_COVERED = ("countersigned", "Countersigned", "muted", True, False, False)
+COUNTERSIGN_PARITY.update({
+    "live_ci_running": (_cs_cards(), _cs_live("pass", "running"), [_countersign()], _CS_HELD_WAIT, "active"),
+    "live_ci_queued": (_cs_cards(), _cs_live("queued"), [_countersign()], _CS_HELD_WAIT, "active"),
+    "live_ci_failed": (_cs_cards(), _cs_live("pass", "fail"), [_countersign()], _CS_HELD_FAIL, "attention"),
+    "live_ci_optional_fail_passes": (_cs_cards(), _cs_live(ci={"checks": [
+        {"name": "lint", "status": "fail", "optional": True}, {"name": "test", "status": "pass"}]}),
+        [_countersign()], _CS_COVERED, "active"),
+    "live_ci_passed": (_cs_cards(), _cs_live("pass", "skipped"), [_countersign()], _CS_COVERED, "active"),
+    "live_no_required_checks": (_cs_cards(), _cs_live(has_required_checks=False), [_countersign()], _CS_COVERED,
+                                "active"),
+    "live_checks_unreported": (_cs_cards(), _cs_live(), [_countersign()], _CS_HELD_WAIT, "active"),
+    "live_ci_truncated": (_cs_cards(), _cs_live("pass", ci={"checks": [{"name": "t", "status": "pass"}],
+                                                            "checks_truncated": True}),
+                          [_countersign()], _CS_HELD_WAIT, "active"),
+    "live_rollup_pending": (_cs_cards(), _cs_live("pass", ci={"checks": [{"name": "t", "status": "pass"}],
+                                                              "head_rollup_state": "PENDING"}),
+                            [_countersign()], _CS_HELD_WAIT, "active"),
+    "live_forge_unreachable": (_cs_cards(), _cs_live(ok=False, head_sha=None, ci=None), [_countersign()],
+                               ("attention", "CI unavailable", "warn", True, False, False), "attention"),
+    "live_outdated_head": (_cs_cards(), _cs_live("pass", head_sha=CS_OTHER), [_countersign()], _CS_HELD_WAIT,
+                           "active"),
+    "live_pre_build_snapshot": (_cs_cards(b1={"started_at": 4_102_444_801}), _cs_live("pass"), [_countersign()],
+                                _CS_HELD_WAIT, "active"),
+    "live_error_names_other_head": (_cs_cards(), _cs_live(ok=False, head_sha=CS_OTHER), [_countersign()],
+                                    _CS_COVERED, "active"),
+    "live_newest_snapshot_wins": (_cs_cards(), {"change_gates": [
+        *_cs_live("fail", checked_at="2098-01-01T00:00:00Z")["change_gates"], *_cs_live("pass")["change_gates"]]},
+        [_countersign()], _CS_COVERED, "active"),
+    "live_other_change_ignored": (_cs_cards(), _cs_live("fail", change_id=8), [_countersign()], _CS_COVERED,
+                                  "active"),
+    "live_other_repo_ignored": (_cs_cards(), _cs_live("fail", repo_slug="acme/web"), [_countersign()], _CS_COVERED,
+                                "active"),
+    "live_local_forge_ignored": (_cs_cards(), _cs_live("fail", forge="local"), [_countersign()], _CS_COVERED,
+                                 "active"),
+    "live_closed_change_ignored": (_cs_cards(), _cs_live("fail", state="closed"), [_countersign()], _CS_COVERED,
+                                   "active"),
+    "live_bad_checked_at_ignored": (_cs_cards(), _cs_live("fail", checked_at="yesterday"), [_countersign()],
+                                    _CS_COVERED, "active"),
+    "live_fail_after_merge_ignored": (_cs_cards(), {**_cs_live("fail"), "merged_prs": [{"number": 7, "repo": "acme/api"}]}, [_countersign()],
+                                      ("merged", "Countersigned", "muted", True, True, True), "completed"),
+    "live_ci_fail_holds_uncovered_rejection": (_cs_cards(), _cs_live("fail"), [],
+                                               ("attention", "Rejected", "bad", False, False, False), "attention"),
+    "live_ci_fail_holds_passed_unit": (_cs_cards(v1={"verdict": "pass"}), _cs_live("fail"), [],
+                                       ("attention", "Blocked", "bad", False, False, False), "attention"),
+    "live_ci_pass_keeps_passed_unit": (_cs_cards(v1={"verdict": "pass"}), _cs_live("pass"), [],
+                                       ("done", "Passed", "ok", False, False, True), "completed"),
+})
+
+
 class TestCountersignedUnitState(unittest.TestCase):
     def test_python_typescript_parity_cases(self):
         from factonio.metrics.workstream_summary import summarize_workstream
@@ -737,7 +799,7 @@ class TestCountersignedUnitState(unittest.TestCase):
                 self.assertEqual(tuple(u[k] for k in ("state", "badge", "tone", "countersigned", "merged",
                                                       "is_complete")), unit)
                 self.assertEqual(ws["state"], state)
-                settled = unit[0] in ("countersigned", "merged", "running", "gate_wait")
+                settled = unit[0] in ("countersigned", "merged", "running", "gate_wait", "done")
                 self.assertEqual(ws["unresolved_attention"] == 0, settled)
 
     def test_covered_panel_never_leads_the_attention_subtitle(self):
