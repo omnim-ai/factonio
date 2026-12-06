@@ -82,7 +82,7 @@ def md_number(text: str) -> Any:
         return text
     try:
         return json.loads(text)
-    except ValueError:  # e.g. an int past Python's int-string digit limit
+    except (ValueError, RecursionError):  # e.g. an int past Python's int-string digit limit
         return text
 
 

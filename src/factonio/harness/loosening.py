@@ -550,7 +550,7 @@ def baseline_gates(root: Path, sha: str, *, strict: bool = False) -> Optional[di
     if json_text is not None:
         try:
             loaded = json.loads(json_text)
-        except ValueError:
+        except (ValueError, RecursionError):
             loaded = None
         if isinstance(loaded, dict):
             manifest = loaded

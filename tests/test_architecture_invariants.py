@@ -384,6 +384,63 @@ class TestSingleSources(unittest.TestCase):
         self.assertEqual(tenant_kwargs, ["foundation.store_kanban"])
 
 
+def _catches_recursion_error(handler: ast.ExceptHandler) -> bool:
+    types = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+    return any(isinstance(t, ast.Name) and t.id == "RecursionError" for t in types)
+
+
+def _unguarded_json_loads(source: str) -> list[int]:
+    """Lines of ``json.loads`` calls not inside the body of a ``try`` (in the same function) catching
+    ``RecursionError``: deeply nested JSON raises it, not ``ValueError``."""
+    lines: list[int] = []
+
+    def visit(node: ast.AST, guarded: bool) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            guarded = False
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "loads" \
+                and isinstance(node.func.value, ast.Name) and node.func.value.id == "json" and not guarded:
+            lines.append(node.lineno)
+        if isinstance(node, ast.Try):
+            catches = any(_catches_recursion_error(h) for h in node.handlers)
+            for child in node.body:
+                visit(child, guarded or catches)
+            for child in [*node.handlers, *node.orelse, *node.finalbody]:
+                visit(child, guarded)
+            return
+        for child in ast.iter_child_nodes(node):
+            visit(child, guarded)
+
+    visit(ast.parse(source), False)
+    return lines
+
+
+class TestHarnessJsonDepth(unittest.TestCase):
+    def test_harness_json_loads_calls_fail_closed_on_recursion_error(self):
+        harness = [m for m in MODULES if m.startswith("harness.") and not m.startswith("harness.templates")]
+        self.assertIn("harness.runtime", harness)
+        offenders = {m: lines for m in harness if (lines := _unguarded_json_loads(_source(m)))}
+        self.assertEqual(offenders, {}, "wrap json.loads in a try whose handlers catch RecursionError")
+
+    def test_scanner_flags_json_loads_outside_a_recursion_error_guard(self):
+        flagged = (
+            "x = json.loads(t)",
+            "try:\n    x = json.loads(t)\nexcept ValueError:\n    x = None",
+            "try:\n    pass\nexcept (ValueError, RecursionError):\n    x = json.loads(t)",
+            "try:\n    def f():\n        return json.loads(t)\nexcept RecursionError:\n    pass",
+            "try:\n    pass\nexcept RecursionError:\n    pass\nelse:\n    json.loads(t)",
+        )
+        for source in flagged:
+            with self.subTest(source=source):
+                self.assertTrue(_unguarded_json_loads(source))
+        guarded = (
+            "try:\n    x = json.loads(t)\nexcept (ValueError, RecursionError):\n    x = None",
+            "try:\n    if a:\n        x = json.loads(t)\nexcept OSError:\n    pass\nexcept RecursionError:\n    pass",
+            "try:\n    x = loads(t)\nexcept ValueError:\n    pass",
+        )
+        for source in guarded:
+            with self.subTest(source=source):
+                self.assertEqual(_unguarded_json_loads(source), [])
+
 # Hermes core hygiene: production code uses only public Hermes APIs (`ctx.llm`, public `hermes_cli` functions) and
 # never writes `kanban.db` with raw DML (Hermes's `kanban_db` owns every Kanban state transition).
 HERMES_CORE_PACKAGES = frozenset({"hermes_cli", "hermes_constants", "hermes_yaml", "agent", "tools", "gateway"})

@@ -281,7 +281,7 @@ def load_json(path: Path) -> dict[str, Any]:
         return {}
     try:
         data = json.loads(read_text(path))
-    except (ValueError, OSError):
+    except (ValueError, OSError, RecursionError):
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -685,7 +685,7 @@ def _read_harness_file(root: Path, name: str) -> Optional[str]:
 def _load_manifest(text: str) -> tuple[Optional[dict[str, Any]], Optional[str]]:
     try:
         loaded = json.loads(text)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         return None, f"harness.json is not valid JSON: {exc}"
     if isinstance(loaded, dict):
         return loaded, None

@@ -495,7 +495,7 @@ class TestForgePortHardening(unittest.TestCase):
             "CreateChangeReq.draft": False, "ChangeSummary.draft": False, "LandReq.delete_branch": False,
             "CloseChangeReq.delete_branch": False, "CloseChangeResult.already_closed": False,
             "DoctorCheck.required": True, "ChangeCheck.optional": False, "StackHookDefault.optional": True,
-            "StackPack.optional_hooks": False,
+            "StackPack.optional_hooks": False, "ChangeState.had_previous_passing_ci": False,
         })
         repo = ports.RepoIdentity("github", None, "a/b", "a-b")
         with self.assertRaises(dataclasses.FrozenInstanceError):

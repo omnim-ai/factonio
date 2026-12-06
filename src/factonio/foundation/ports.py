@@ -80,7 +80,8 @@ class ReviewThread:
 
 @dataclass(frozen=True)
 class ChangeState:
-    """Live, read-only state of one Change. ``mergeable`` / ``approved`` are ``None`` when the forge cannot tell."""
+    """Live, read-only state of one Change. ``mergeable`` / ``approved`` are ``None`` when the forge cannot tell;
+    ``had_previous_passing_ci`` is whether an earlier commit of the Change had passing CI (a flake signal)."""
 
     forge: str
     change_id: ChangeId
@@ -94,6 +95,7 @@ class ChangeState:
     checks: tuple[ChangeCheck, ...] = ()
     review_threads: tuple[ReviewThread, ...] = ()
     url: Optional[str] = None
+    had_previous_passing_ci: bool = False
 
     def __post_init__(self) -> None:
         _require_member(self.state, CHANGE_STATES, "change state")

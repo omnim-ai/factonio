@@ -319,7 +319,7 @@ def _parse_hooks_input(hooks: Any) -> list[Any]:
     if isinstance(hooks, str):
         try:
             hooks = json.loads(hooks)
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             raise ValueError(f"hooks must be a JSON list of objects: {exc}") from exc
     if not isinstance(hooks, list):
         raise ValueError("hooks must be a list of {name, kind, command, optional} objects")
@@ -574,7 +574,7 @@ def md_json_argv(text: str) -> Optional[list[Any]]:
         return None
     try:
         value = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     return value if isinstance(value, list) else None
 
