@@ -141,6 +141,14 @@ class TestDesktopBundle(unittest.TestCase):
                 if re.search(rf"[\"']{retired}[\"']", line):
                     self.assertRegex(line, rf"ROUTINE_DECISIONS = new Set\(|decision === \"{retired}\"", line)
 
+    def test_owner_countersign_posts_its_route_with_the_design_word_list(self):
+        source = PLUGIN_JS.read_text(encoding="utf-8")
+        self.assertRegex(source, r"ctx\.rest\(\"/countersign\", \{ method: \"POST\"")
+        for word in ("Confirm countersign", "Retry countersign", "Rationale (required)", "Update Factonio to countersign here."):
+            self.assertIn(word, source)
+        for banned in ("Override check", "Accept failure", "Force merge", "Countersign rejection"):
+            self.assertNotIn(banned, source)
+
     def test_plugin_id_matches_manifest_and_schema_intact(self):
         manifest = yaml.safe_load((PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8"))
         self.assertEqual(manifest["name"], "factonio")
@@ -178,6 +186,11 @@ class TestCaptureStaticTargets(unittest.TestCase):
             ("http://h/__harness/sidebar.html", "sidebar.png", 1100, 1560, 2),
             ("http://h/__harness/settings.html", "settings.png", 980, 680, 2),
         ])
+
+    def test_sidebar_mock_renders_a_countersigned_unit(self):
+        html = _capture_module("capture_readme_media_countersign").SIDEBAR_HTML
+        self.assertIn("decision: 'countersign_rejection', phase: 'merge', result: 'countersigned', actor: 'human'", html)
+        self.assertIn("governing_trail: [COUNTERSIGN]", html)
 
     def test_unrequested_targets_are_skipped_and_qa_dir_adds_architecture_preview(self):
         self.assertEqual(self._run(["repo-editor"]), [])

@@ -2,9 +2,9 @@
 // and `metrics/workstream_summary._unit_countersign`. A countersign settles one Unit's current-round failing set
 // (rejected / inconclusive Code / Behavior Check cards and / or one Verification Panel) pinned to an exact repo,
 // Change and head SHA; `workstreams.ts` derives the failing set and the Countersigned state from it.
-import type { LooseCard, TrailDecision } from '../types/domain'
-import { FULL_SHA_RE, REPO_PATH, arrayOr, barrierStr, isPlainRecord, recordOr } from './barrier'
-import { low, trailMs } from './formatters'
+import type { CardCallout, LooseCard, TrailDecision } from '../types/domain'
+import { FULL_SHA_RE, REPO_PATH, arrayOr, barrierStr, cardText, isPlainRecord, recordOr } from './barrier'
+import { low, trailMs, verdictTone } from './formatters'
 
 export const COUNTERSIGN_DECISION = 'countersign_rejection'
 
@@ -98,4 +98,13 @@ export function countersignedCardIds(units: readonly { covered: readonly LooseCa
     for (const c of u.covered) if (c) out.set(String(c.id), u.countersign)
   }
   return out
+}
+
+/** A countersigned card's callouts: its red `Rejected` one becomes the calm `muted` preserved finding (an inconclusive
+ *  card's summary too), so the owner still reads what the check found. */
+export function settledCallouts(card: LooseCard, callouts: readonly CardCallout[]): CardCallout[] {
+  const tone = verdictTone(card?.verdict)
+  const rest = callouts.filter(co => co.kind !== 'rejected')
+  if (tone !== 'reject' && tone !== 'warn') return rest
+  return [{ tone: 'muted', kind: 'finding', text: cardText(card?.summary, tone === 'reject' ? 'Verification rejected' : 'Verification inconclusive') }, ...rest]
 }

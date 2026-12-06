@@ -1170,7 +1170,7 @@ SIDEBAR_HTML = f"""<!doctype html>
     const LOCAL = {{ repo: 'omnim-ai/factonio', branch: 'feat/cards-enrichment', base_branch: 'main', head_sha: 'e4a1d90b7c3f5a2e8d61b0c9f47a3e2d1b5c8a90', source: 'metadata', pr_title: 'feat(metrics): enrich /cards metadata', pr_body: 'Adds additive card fields. Verified locally: Code Check PASS · Behavior Check PASS.' }};
     const IDEM = {{ repo: 'omnim-ai/factonio', branch: 'feat/idempotency-key', base_branch: 'main', head_sha: null, source: 'metadata' }};
     // GET /cards `pr.head_sha`: the newest run's full head commit per PR.
-    const HEADS = {{ 63: '7c1e9a04d2b3f5a6c7d8e9f0a1b2c3d4e5f6a7b8', 65: '5b7c1d9e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c', 68: 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678', 70: 'e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3' }};
+    const HEADS = {{ 63: '7c1e9a04d2b3f5a6c7d8e9f0a1b2c3d4e5f6a7b8', 65: '5b7c1d9e2f3a4b5c6d7e8f9a0b1c2d3e4f5a6b7c', 66: '8f312d409c1a77e3b6f1a2d4c8e90b312d409c1a', 68: 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678', 70: 'e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d1e2f3' }};
     const pr = n => ({{ repo: 'omnim-ai/factonio', number: n, url: `https://github.com/omnim-ai/factonio/pull/${{n}}`, head_sha: HEADS[n] ?? null }});
     const base = {{
       provider: 'anthropic', model: 'claude-sonnet-4-5', parents: [],
@@ -1206,6 +1206,11 @@ SIDEBAR_HTML = f"""<!doctype html>
       ['Responsive viewBox', 'reject', 'pass', 'Hardcoded hex in arc stroke'],
       ['Token-only arc stroke', 'pass', null],
     ], 9000);
+    // PR #66: the owner countersigned its rejected Code Check (calm, settled, Merge Gate still open).
+    const U66 = unit('t_66', IA, {{ pr: pr(66) }}, [['Pin idle socket reaper', 'reject', 'pass', 'Idle socket reaper timing']], 8000);
+    U66[1].summary = 'Fallback timer can hold one idle socket open for 15s during rapid half-open flips.';
+    const COUNTERSIGN = {{ id: 'd_7c41e9a0b312', ts: new Date((NOW - 600) * 1000).toISOString(), workstream: IA, decision: 'countersign_rejection', phase: 'merge', result: 'countersigned', actor: 'human', is_superseded: false,
+      why: 'The pool reaper closes idle sockets at 15s; accepted until the v2 pool rewrite.', evidence: {{ change_id: 66, repo: 'omnim-ai/factonio', head_sha: HEADS[66], verify_card_ids: ['t_66r1d'], panel_id: null }} }};
     // Fix round 2 is mid-verification: Behavior Check still running.
     Object.assign(U65[U65.length - 1], {{ status: 'running', completed_at: null, verdict: null, title: '[verify-blackbox] Behavior Check: unit lanes at 280px & 320px', elapsed_seconds: 252, active_duration_seconds: 252 }});
     const U68 = [
@@ -1224,7 +1229,7 @@ SIDEBAR_HTML = f"""<!doctype html>
     const CARDS = [
       c({{ id: 't_7c21a9e4', workstream: IA, phase: 'define', title: '[define] Spec: Sidebar IA v2 multi-PR delivery units', model: 'claude-opus-5-5', ...done(26000, 840) }}),
       c({{ id: 't_7c21aa10', workstream: IA, phase: 'design', title: '[design] DESIGN.md + preview.html for unit lanes & flow chart', parents: ['t_7c21a9e4'], ...done(24500, 1320) }}),
-      ...U63, ...U65,
+      ...U63, ...U66, ...U65,
       c({{ id: 't_a1b2c3d0', workstream: META, phase: 'define', title: '[define] Spec: refresh /cards metadata', ...done(6200, 290) }}),
       c({{ id: 't_a1b2c3d4', workstream: META, phase: 'build', title: '[implement] Enrich /cards metadata in metrics.py', parents: ['t_a1b2c3d0'], local_target: LOCAL, summary: 'Added additive card fields and updated unit tests.', ...done(5100, 1980) }}),
       c({{ id: 't_a1b2c3e0', workstream: META, phase: 'verify-code', verdict: 'pass', title: '[verify-diff] Review feat/cards-enrichment against spec.md', parents: ['t_a1b2c3d4'], local_target: LOCAL, ...gpt, ...done(700, 200) }}),
@@ -1241,7 +1246,7 @@ SIDEBAR_HTML = f"""<!doctype html>
     const hook = (name, kind, status, duration_s, timeout_s = 600) => ({{ name, kind, optional: false, status, duration_s, timeout_s }});
     const HOOKS70 = [hook('compileall', 'static_check', 'pass', 4.2), hook('ruff-static', 'static_check', 'pass', 6.8), hook('mypy-core', 'static_check', 'pass', 38.5), hook('architecture-invariants', 'architecture', 'pass', 11.3), hook('fast-path-formal', 'formal_spec', 'fail', 42.1)];
     const GATES = {{
-      [IA]: [gate({{ pr_number: 65, ts: iso(4000), ci_gate: {{ policy: 'always', required: true, status: 'pass' }}, counts: counts({{ ci_passed: 6 }}) }}), gate({{ pr_number: 63, ts: iso(16000) }})],
+      [IA]: [gate({{ pr_number: 65, ts: iso(4000), ci_gate: {{ policy: 'always', required: true, status: 'pass' }}, counts: counts({{ ci_passed: 6 }}) }}), gate({{ pr_number: 66, ts: iso(6000), head_sha: HEADS[66] }}), gate({{ pr_number: 63, ts: iso(16000) }})],
       [META]: [gate({{ target_mode: 'local', pr_number: null, branch: 'feat/cards-enrichment', ts: iso(4800), formal_spec: 'skipped', counts: counts({{ formal_hooks: 0 }}) }})],
       [CHK]: [gate({{ pr_number: 68, ts: iso(3000), duration_s: 96.7, check_group_durations: {{ harness: 71.4, formal: 25.3, ci: null }} }}), gate({{ pr_number: 70, ts: iso(1000), status: 'fail', ok: false, formal_spec: 'fail', formal_in_sync: false, counts: counts({{ formal_stale: 1 }}), hooks: HOOKS70 }})],
     }};
@@ -1259,8 +1264,8 @@ SIDEBAR_HTML = f"""<!doctype html>
     // GET /cards additive context: modes, max_retries, planned_units, merged_prs, mechanical_verifications and change_gates per workstream.
     // Opt-in factonio_summary enrichment: human-readable workstream / unit names and panel summaries.
     const WORKSTREAMS = {{
-      [IA]: {{ mode: 'feature', read_only: false, report_path: null, report_exists: false, max_retries: 3, planned_units: 3, merged_prs: [{{ repo: 'omnim-ai/factonio', number: 63 }}], mechanical_verifications: GATES[IA], change_gates: CHANGE_GATES[IA],
-        display_name: 'Sidebar IA v2: multi-PR delivery units', unit_names: {{ 'card:t_63r1i': 'Settings tab and repositories table', 'card:t_65r1i': 'Delivery units with live cues' }} }},
+      [IA]: {{ mode: 'feature', read_only: false, report_path: null, report_exists: false, max_retries: 3, planned_units: 3, merged_prs: [{{ repo: 'omnim-ai/factonio', number: 63 }}], mechanical_verifications: GATES[IA], change_gates: CHANGE_GATES[IA], governing_trail: [COUNTERSIGN],
+        display_name: 'Sidebar IA v2: multi-PR delivery units', unit_names: {{ 'card:t_63r1i': 'Settings tab and repositories table', 'card:t_66r1i': 'Idle socket reaper', 'card:t_65r1i': 'Delivery units with live cues' }} }},
       [META]: {{ mode: 'feature', read_only: false, report_path: null, report_exists: false, max_retries: 3, planned_units: 1, merged_prs: [], mechanical_verifications: GATES[META], change_gates: [], display_name: 'Richer /cards metadata' }},
       [CHK]: {{ mode: 'refactor', read_only: false, report_path: null, report_exists: false, max_retries: 3, planned_units: 3, merged_prs: [], mechanical_verifications: GATES[CHK], change_gates: CHANGE_GATES[CHK],
         display_name: 'Idempotent checkout retries', unit_names: {{ 'card:t_68i': 'Retry declined card captures', 'card:t_70i': 'Ledger rows for declined captures', 'card:t_idem': 'Idempotency keys for capture retries' }},
@@ -1292,11 +1297,12 @@ SIDEBAR_HTML = f"""<!doctype html>
     if ([260, 280, 320, 344, 480, 560].includes(paneW)) document.documentElement.style.setProperty('--hd-pane-w', `${{paneW}}px`);
     __mount(document.getElementById('pane-mount'), () => regs.pane.render());
     await new Promise(r => setTimeout(r, 60));
-    // Framing: fold the Richer /cards Workstream plus the blocked #70 and the paused idempotency-key units so every
-    // collapsed Workstream status (including the investigation's `Done` / `Report ready`) stays in frame.
+    // Framing: fold the Richer /cards Workstream plus the #68, blocked #70 and paused idempotency-key units so every
+    // collapsed Workstream status (including the investigation's `Done` / `Report ready`) and the countersigned #66
+    // drawer stay in frame.
     const fold = el => {{ if (el?.getAttribute('aria-expanded') === 'true') el.click(); return new Promise(r => setTimeout(r, 40)); }};
     await fold([...document.querySelectorAll('[data-action="toggle-ws"]')].find(t => t.textContent.includes('Richer /cards')));
-    for (const ref of ['#70', 'feat/idempotency-key']) {{
+    for (const ref of ['#68', '#70', 'feat/idempotency-key']) {{
       await fold([...document.querySelectorAll('[data-action="toggle-unit"]')].find(u => u.textContent.includes(ref)));
     }}
     if (qs.get('archive') === '1') {{

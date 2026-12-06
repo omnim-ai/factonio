@@ -543,7 +543,7 @@ function unitPanelHold(rounds: readonly UnitRound[], panels: UnitPanels) {
 // --- Owner countersigns (`workstream_summary.countersigned_card_ids`) ---------
 
 // The full head SHAs a card's `pr` / `local_target` name.
-const cardHeads = (c: Card) => [fullSha(fieldOf(c.pr, 'head_sha')), fullSha(fieldOf(c.local_target, 'head_sha'))].filter((h): h is string => !!h)
+export const cardHeads = (c: Card) => [fullSha(fieldOf(c.pr, 'head_sha')), fullSha(fieldOf(c.local_target, 'head_sha'))].filter((h): h is string => !!h)
 
 // The Change a PR unit (its number) or a local unit (its branch; repo from a local target) is pinned to.
 function unitChange(key: string, cards: readonly Card[]): Pick<CountersignTarget, 'repo' | 'changeId'> | null {
@@ -579,12 +579,25 @@ function failingSet(cards: readonly Card[], rounds: readonly UnitRound[], panels
   return { cardIds: open.map(c => String(c.id)).sort(), panelId, covered: [...open, ...cards.filter(inPanel)] }
 }
 
-function unitCountersign(key: string, cards: Card[], rows: readonly TrailDecision[], panels: UnitPanels) {
+// The settled current-round failing set of one Unit and the Change it is pinned to, else null.
+function failingTarget(key: string, cards: Card[], panels: UnitPanels): { target: CountersignTarget; covered: Card[] } | null {
   const change = unitChange(key, cards)
   const failing = failingSet(cards, computeUnitRounds(cards), panels)
-  if (!change || !failing) return { key, covered: [], countersign: null }
-  const target: CountersignTarget = { ...change, cardIds: failing.cardIds, panelId: failing.panelId, heads: [...new Set(failing.covered.flatMap(cardHeads))] }
-  return { key, covered: failing.covered, countersign: countersignForUnit(target, rows) }
+  if (!change || !failing) return null
+  return { target: { ...change, cardIds: failing.cardIds, panelId: failing.panelId, heads: [...new Set(failing.covered.flatMap(cardHeads))] }, covered: failing.covered }
+}
+
+/** The Unit's settled current-round failing set (the one an owner countersign must name), else null. */
+export const unitFailingTarget = (unit: Pick<Unit, 'key' | 'cards'>, panels: UnitPanels): CountersignTarget | null =>
+  unitFailingSet(unit, panels)?.target ?? null
+
+/** The Unit's settled current-round failing set and the cards it covers (failing cards plus failing panel lanes), else null. */
+export const unitFailingSet = (unit: Pick<Unit, 'key' | 'cards'>, panels: UnitPanels): { target: CountersignTarget; covered: Card[] } | null =>
+  failingTarget(unit.key, unit.cards, panels)
+
+function unitCountersign(key: string, cards: Card[], rows: readonly TrailDecision[], panels: UnitPanels) {
+  const f = failingTarget(key, cards, panels)
+  return f ? { key, covered: f.covered, countersign: countersignForUnit(f.target, rows) } : { key, covered: [], countersign: null }
 }
 
 interface Coverage {
