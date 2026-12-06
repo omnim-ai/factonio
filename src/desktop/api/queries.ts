@@ -1,5 +1,6 @@
 import type { PluginContext, QueryClient, QueryKey, UseQueryResult } from '@hermes/plugin-sdk'
 import { TRAIL_LIMIT } from '../pure/constants'
+import type { CountersignBody } from '../pure/countersignRequest'
 import { groupBy } from '../pure/formatters'
 import { describeSaveError } from '../pure/repos'
 import { isUnknownIdempotencyKeyError, trailDecisions } from '../pure/trail'
@@ -88,6 +89,14 @@ export async function postTrailDecision<T = unknown>(ctx: PluginContext, body: H
   }
 }
 
+/** Owner `POST /countersign` with `idempotency_key`; every error propagates (`countersignFailure` classifies it, an
+ *  older gateway's 404 / 405 included). */
+export const postCountersign = <T = unknown>(ctx: PluginContext, body: CountersignBody, key: string): Promise<T> =>
+  ctx.rest<T>('/countersign', { method: 'POST', body: { ...body, idempotency_key: key } })
+
+/** A recorded countersign refetches `/cards`, `/workstreams` and `/trail` at once. */
+export const COUNTERSIGN_INVALIDATE: readonly (readonly string[])[] = [['factonio', 'cards'], ['factonio', 'workstreams'], ['factonio', 'trail']]
+
 /** The `{ sig, key }` attempt of a decision form. */
 interface DecisionAttempt { sig: string; key: string }
 
@@ -97,7 +106,7 @@ interface DecisionAttempt { sig: string; key: string }
  */
 export function useDecisionAttempt() {
   const attemptRef = useRef<DecisionAttempt | null>(null)
-  const keyFor = (body: HumanDecisionBody): string => {
+  const keyFor = (body: HumanDecisionBody | CountersignBody): string => {
     const sig = JSON.stringify(body)
     if (attemptRef.current?.sig !== sig) attemptRef.current = { sig, key: newIdempotencyKey() }
     return attemptRef.current.key

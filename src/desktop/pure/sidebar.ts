@@ -451,7 +451,7 @@ const firstUpper = (v: unknown) => (typeof v === 'string' ? capitalize(v.trim())
 export const verdictLabel = (verdict: unknown): string => own(VERDICT_LABEL, typeof verdict === 'string' ? verdict.trim().toLowerCase() : verdict) ?? firstUpper(verdict)
 
 const KIND_LABEL: Readonly<Record<string, string>> = {
-  rejected: 'Rejected', 'needs input': 'Needs reply', needs_input: 'Needs reply', held: 'Held', error: 'Error', blocked: 'Blocked', triage: 'Triage', missing: 'Missing', disagree: 'Disagree'
+  rejected: 'Rejected', 'needs input': 'Needs reply', needs_input: 'Needs reply', held: 'Held', error: 'Error', blocked: 'Blocked', triage: 'Triage', missing: 'Missing', disagree: 'Disagree', finding: 'Original finding'
 }
 
 /** A callout's calm Sentence case prefix (`needs_input` → `Needs reply`); `data-kind` keeps the wire key. */

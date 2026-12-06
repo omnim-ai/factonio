@@ -8,6 +8,7 @@ import { PrLink } from '../../components/PrLink'
 import { SummaryText } from '../../components/SummaryText'
 import { barrierStr, domSafe, mentionsHoldout, needsInput } from '../../pure/barrier'
 import { PHASE_LABEL } from '../../pure/constants'
+import { settledCallouts } from '../../pure/countersign'
 import { cardChangeUrl } from '../../pure/forge'
 import { shortSha, verdictTone } from '../../pure/formatters'
 import type { computeWorkstreamArenas, computeWorkstreamPanels, workstreamMode } from '../../pure/panels'
@@ -51,13 +52,18 @@ export interface CardRowProps {
   hidePhaseTag?: boolean
   titleOverride?: string | null
   hidePrLink?: boolean
+  /** An owner countersign covers the card: no red alarm, its findings kept as a calm `muted` callout. */
+  settled?: boolean
   onPublish: ((card: Card, publish: EligiblePublish) => void) | null
   onReport: (() => void) | null
   /** The `/cards` snapshot anchor (ms) a running card's timers tick from; null freezes them. */
   cardAnchorMs?: number | null
 }
 
-function cardFlags(c: Card, wsCards: Card[]): CardFlags {
+const SETTLED: CardFlags = { rej: false, inc: false, attn: false, ask: false }
+
+function cardFlags(c: Card, wsCards: Card[], settled: boolean): CardFlags {
+  if (settled) return { ...SETTLED, ask: needsInput(c) }
   const rej = isUnresolvedReject(c, wsCards)
   const inc = !rej && isUnresolvedInconclusive(c, wsCards)
   return { rej, inc, attn: isAttention(c, wsCards), ask: needsInput(c) }
@@ -97,20 +103,21 @@ function cardVendorTag(c: Card) {
       : <span className="fc-sb-vendor" data-verify-model={badge.label} title={badge.title}>{badge.label}</span>
 }
 
-function cardVerdictTag(c: Card) {
-  const tone = verdictTone(c.verdict)
+// A settled (countersigned) card's historical verdict wears the neutral default tag.
+function cardVerdictTag(c: Card, settled: boolean) {
+  const tone = settled ? null : verdictTone(c.verdict)
   const verdict = c.verdict ? barrierStr(String(c.verdict)) : null
   return verdict ? <span className="fc-sb-tag" data-tone={tone || undefined} data-verdict={verdict}>{verdictLabel(verdict)}</span> : null
 }
 
-function cardTop(c: Card, f: CardFlags, { open, round, calmRunning, hidePhaseTag, anchorMs }: { open: boolean; round: number; calmRunning: boolean; hidePhaseTag: boolean; anchorMs: number | null }, toggle: ReactElement | null) {
+function cardTop(c: Card, f: CardFlags, { open, round, calmRunning, hidePhaseTag, anchorMs, settled }: { open: boolean; round: number; calmRunning: boolean; hidePhaseTag: boolean; anchorMs: number | null; settled: boolean }, toggle: ReactElement | null) {
   const rework = stageOfPhase(c.phase) === 'build' && Number(c.runs) > 1
   const dotStatus = cardDotStatus(c, f)
   return <div className="fc-sb-card-top">
     <span className="fc-sb-dot" data-status={dotStatus} data-calm={calmRunning && dotStatus === 'running' ? 'true' : undefined} role="img" aria-label={`Status: ${cardStatusWord(c, f)}`} />
     {cardPhaseTag(c, hidePhaseTag)}
     {cardVendorTag(c)}
-    {cardVerdictTag(c)}
+    {cardVerdictTag(c, settled)}
     {round > 0 ? <span className="fc-sb-tag fc-sb-fixtag" data-tone="warn" title={`Retry ${round}`}>{`Retry ${round}`}</span> : null}
     {rework && !open ? <span className="fc-sb-tag" data-tone="warn" title="Retried after a crash, timeout or rejection">{`${c.runs} runs`}</span> : null}
     <CardRowDuration card={c} anchorMs={anchorMs} />
@@ -202,9 +209,15 @@ export function cardCallout(co: CalloutView, key: string, acts: ReactElement | n
   </div>
 }
 
+function rowCallouts(c: Card, wsCards: Card[], settled: boolean) {
+  const callouts = cardCallouts(c, wsCards)
+  return enhanceCardCallouts(c, settled ? settledCallouts(c, callouts) : callouts, wsCards)
+}
+
 export function CardRow(props: CardRowProps) {
   const { ctx, card: c, wsCards, open, onToggle, trail, panel, mode, arena, publish, design, human, round, calmRunning = false, hidePhaseTag = false, titleOverride = null, onReport, cardAnchorMs = null } = props
-  const f = cardFlags(c, wsCards)
+  const settled = !!props.settled
+  const f = cardFlags(c, wsCards, settled)
   const drawerId = `fc-sb-card-${domSafe(c.id)}`
   const title = rowTitle(c, titleOverride)
   const { foot, inlineToggle } = cardFootParts(props, f.ask, cardToggle(open, title, drawerId, onToggle))
@@ -224,9 +237,9 @@ export function CardRow(props: CardRowProps) {
       onToggle()
     }}>
     {[
-      cardTop(c, f, { open, round, calmRunning, hidePhaseTag, anchorMs: cardAnchorMs }, inlineToggle),
+      cardTop(c, f, { open, round, calmRunning, hidePhaseTag, anchorMs: cardAnchorMs, settled }, inlineToggle),
       <h4 className="fc-sb-card-title" title={barrierStr(c.title) || title}>{title}</h4>,
-      ...enhanceCardCallouts(c, cardCallouts(c, wsCards), wsCards).map((co, i) => cardCallout(co, `co-${i}`)),
+      ...rowCallouts(c, wsCards, settled).map((co, i) => cardCallout(co, `co-${i}`)),
       design ? <DesignApproval key={`design:${c.id}`} ctx={ctx} card={c} state={design} /> : null,
       open ? <CardDrawer key="drawer" ctx={ctx} card={c} id={drawerId} trail={trail} panel={panel} mode={mode} arena={arena} publish={publish} onReport={onReport} cardAnchorMs={cardAnchorMs} /> : null,
       foot

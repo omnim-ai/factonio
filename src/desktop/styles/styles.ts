@@ -721,13 +721,33 @@ a.fc-chip:hover, button.fc-chip:hover { border-color: var(--ui-stroke-primary, v
 .fc-sb-appr { margin: 0 8px 6px; padding: 6px 7px; display: grid; gap: 6px; border: 1px solid color-mix(in srgb, var(--fc-warn) 38%, var(--ui-stroke-tertiary)); border-radius: 6px; background: color-mix(in srgb, var(--fc-warn) 6%, transparent); font-size: 11px; }
 .fc-sb-appr[data-state="approved"], .fc-sb-appr[data-state="revising"] { border-color: var(--ui-stroke-tertiary); background: transparent; }
 .fc-sb-appr-top { display: flex; align-items: center; gap: 4px; }
-.fc-sb-appr-a, .fc-sb-confirm-a { display: flex; flex-wrap: wrap; gap: 6px; }
+.fc-sb-appr-a, .fc-sb-confirm-a { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; overflow-wrap: anywhere; }
 .fc-sb-appr .fc-banner { padding: 6px 8px; font-size: 11px; }
 .fc-sb-confirm { display: grid; gap: 6px; padding: 7px; border-radius: 6px; border: 1px solid color-mix(in srgb, var(--ui-accent) 35%, var(--ui-stroke-tertiary)); background: color-mix(in srgb, var(--ui-accent) 6%, transparent); }
 .fc-sb-confirm label { display: grid; gap: 3px; font-size: 11px; color: var(--ui-text-secondary); }
 .fc-sb-confirm textarea.fc-input { font-size: 11.5px; }
 .fc-sb-confirm-note { display: flex; align-items: flex-start; gap: 4px; font-size: 10.5px; color: var(--ui-text-secondary); overflow-wrap: anywhere; }
 .fc-sb-confirm-note svg { flex: none; margin-top: 2px; }
+/* Owner Countersign (DESIGN.md: the inline confirm form and the settled record in the check drawer): host tokens only; every row wraps at any width. */
+.fc-sb-cs { display: flex; flex-direction: column; gap: 6px; min-width: 0; margin-top: 4px; }
+.fc-sb-cs-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 8px; min-width: 0; padding-top: 6px; border-top: 1px solid var(--ui-stroke-tertiary); }
+.fc-sb-cs-hint { min-width: 0; font-size: 10.5px; color: var(--ui-text-secondary); overflow-wrap: anywhere; }
+.fc-sb-cs-facts { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-width: 0; overflow-wrap: anywhere; font-size: 10.5px; color: var(--ui-text-secondary); }
+.fc-sb-cs-fact { display: inline-flex; align-items: center; gap: 4px; min-width: 0; }
+.fc-sb-cs code { font-family: var(--dt-font-mono); font-size: 0.94em; font-variant-numeric: tabular-nums; }
+.fc-sb-cs-fact > code { min-width: 0; color: var(--ui-text-primary); font-weight: 600; overflow-wrap: anywhere; }
+.fc-sb-confirm label.fc-sb-cs-field { font-weight: 500; color: var(--ui-text-primary); }
+.fc-sb-confirm label.fc-chk { display: flex; gap: 6px; font-size: 11px; font-weight: 400; color: var(--ui-text-secondary); }
+.fc-sb-cs-record { display: flex; flex-direction: column; gap: 5px; min-width: 0; margin-top: 4px; padding-top: 6px; border-top: 1px solid var(--ui-stroke-tertiary); }
+.fc-sb-cs-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 4px 8px; min-width: 0; overflow-wrap: anywhere; }
+.fc-sb-cs-title { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; font-weight: 600; color: var(--fc-sb-settled-text); }
+.fc-sb-cs-title .fc-sb-i { color: var(--fc-sb-settled-text); }
+.fc-sb-cs-actor { min-width: 0; font-size: 10.5px; color: var(--ui-text-secondary); }
+.fc-sb-cs-why { margin: 0; min-width: 0; font-size: 11.5px; line-height: 1.45; color: var(--ui-text-primary); white-space: pre-wrap; overflow-wrap: anywhere; }
+.fc-sb-cs-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; min-width: 0; overflow-wrap: anywhere; font-family: var(--dt-font-mono); font-variant-numeric: tabular-nums; font-size: 10.5px; color: var(--ui-text-secondary); }
+.fc-sb-cs-meta code { color: var(--ui-text-primary); }
+.fc-sb-cs-landed { color: var(--fc-sb-settled-text); }
+.fc-sb-callout[data-tone="muted"] { color: color-mix(in srgb, var(--ui-text-primary) 82%, var(--ui-text-secondary)); border-color: color-mix(in srgb, var(--fc-sb-settled) 38%, transparent); background: color-mix(in srgb, var(--fc-sb-settled) 9%, transparent); }
 .fc-sb .fc-sb-btn:disabled { opacity: 0.6; cursor: default; }
 
 @container (max-width: 760px) {
@@ -1098,6 +1118,7 @@ button.fc-sb-lg-row:hover { background: var(--ui-row-hover-background); }
 /* calm callouts inside a detail popover: borderless with a 2px left accent (red, amber when warn) */
 .fc-sb-detail .fc-sb-callout { border: 0; border-left: 2px solid var(--dt-destructive); border-radius: 0 4px 4px 0; padding: 4px 7px; }
 .fc-sb-detail .fc-sb-callout[data-tone="warn"] { border-left-color: var(--fc-sb-warn); }
+.fc-sb-detail .fc-sb-callout[data-tone="muted"] { border-left-color: var(--fc-sb-settled); }
 .fc-vf-why { margin: 0; font-size: 11px; line-height: 1.4; color: var(--ui-text-secondary); overflow-wrap: anywhere; }
 .fc-vf-why b { font-weight: 600; color: var(--ui-text-primary); }
 /* Merge Gate card: the Mechanical Verification check-group anatomy (header + pill over a CI | Reviews | Branch grid) */
@@ -1166,7 +1187,7 @@ button.fc-sb-lg-row:hover { background: var(--ui-row-hover-background); }
 .fc-sb-detail-b > .fc-sb-card[data-open="true"] { box-shadow: none; }
 .fc-sb-detail-b > .fc-sb-hist .fc-sb-hist-list { margin-left: 4px; }
 .fc-sb-detail-note { margin: 0; color: var(--ui-text-secondary); overflow-wrap: anywhere; }
-.fc-sb-detail-f { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px 8px; min-width: 0; }
+.fc-sb-detail-f { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 4px 8px; min-width: 0; overflow-wrap: anywhere; }
 .fc-sb-detail-f > .fc-sb-pr { margin-right: auto; }
 .fc-sb-detail-sha { flex: none; font-size: 10.5px; color: var(--ui-text-tertiary); white-space: nowrap; }
 .fc-sb-detail-sha code { font-family: var(--dt-font-mono); font-size: 10.5px; color: var(--ui-text-secondary); }

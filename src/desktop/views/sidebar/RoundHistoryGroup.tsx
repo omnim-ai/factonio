@@ -20,6 +20,8 @@ export interface SpotlightOpts {
   hidePhaseTag?: boolean
   titleOverride?: string | null
   hidePrLink?: boolean
+  /** An owner countersign covers the card: its findings render calm and muted. */
+  settled?: boolean
 }
 
 /** Renders one card row; `toggle` flips that card's open state. */

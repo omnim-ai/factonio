@@ -7,7 +7,7 @@ import type { PluginContribution, UseQueryOptions } from '@hermes/plugin-sdk'
 import type { Hit, HostNode, Mounted, MountOptions, QueryAnswer, QueryResult, RecordedQuery, Storage } from './harness'
 import {
   byAttr, byCls, env, expandDisclosures, find, findAll, fire, get, isCardNode, makeStorage, mountArea, mountPage, mountPane,
-  must, normText, patchHost, registerPlugin, revealCard, selectStage, text, textContent, tick,
+  must, normText, patchHost, registerPlugin, revealCard, selectStage, text, textContent, tick, unitByKey,
 } from './harness'
 
 // --- fixtures (the approved design/preview.html data) -----------------------------------------
@@ -805,6 +805,9 @@ describe('card rows and callouts', () => {
     expect(buttonLabels(first).filter(l => /unblock|retry|delete|cancel/i.test(l) && !/^Round history · /.test(l))).toEqual([])
     // The round-1 black-box reject is superseded by PR #44's fix round: round history only.
     expect(find(first, n => n.type === 'article' && n.props['data-id'] === 't_4ab36a11')).toBeNull()
+    // ...and its paused Retry round (needs input) never offers the owner Countersign.
+    const bb = get(unitByKey(selectStage(m, first, U44, 'behavior'), U44), byCls('fc-sb-detail'))
+    expect([bb.props['data-stage'], find(bb, byAttr('data-action', 'countersign-open'))]).toEqual(['behavior', null])
     // blocked + needs_input: amber dot and tint, never the red reject / blocked treatment.
     const ask = art(first, 't_4ab36a14')
     expect(cardTop(ask)).toEqual({ attn: 'warn', dot: 'needs_input', top: 'build Retry 1 3m 32s', title: 'Fix round 1: focus order and callout contrast', fullTitle: '[implement] Fix round 1: focus order and callout contrast' })

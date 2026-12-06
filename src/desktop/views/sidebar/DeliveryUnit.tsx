@@ -6,6 +6,7 @@ import type { CardTimerTarget } from '../../pure/cardTimers'
 import { isGateUrgent, isLegacyGateMeta, refreshFailure, refreshGatePath, resolveUnitMergeGate, shouldApplyRefreshResponse, unitChangeRef } from '../../pure/ci'
 import type { RefreshPin } from '../../pure/ci'
 import { canonicalRepoKey, localChecksView } from '../../pure/checks'
+import { countersignRequest } from '../../pure/countersignRequest'
 import { restErrorParts } from '../../pure/repos'
 import type { computeWorkstreamArenas, computeWorkstreamPanels } from '../../pure/panels'
 import { cardsOfStage, defaultUnitStage, flowUrgentPhases, isUnitStage, unitGitKind, unitGitTone } from '../../pure/sidebar'
@@ -170,7 +171,7 @@ function unitBody(p: DeliveryUnitProps, bodyId: string, live: GateRefresh) {
   const pick = (s: UnitStage) => p.onStage(sel === s ? '' : s)
   const roundOf = new Map<string, number>(unit.rounds.flatMap((r: UnitRound) => r.cards.map((c: Card): [string, number] => [c.id, r.index])))
   const durations = { build: latestTimer(currentCards, 'build'), code: latestTimer(currentCards, 'code'), behavior: latestTimer(currentCards, 'behavior') }
-  const args = { wsKey: p.wsKey, unit, ui, current: currentCards, hist, roundOf, panel, arena: p.arena, renderCard: p.renderCard, histOpen: p.histOpen, onHist: p.onHist, gate: live.gate, refresh: pinGateOnRefresh(p, live.refresh) }
+  const args = { wsKey: p.wsKey, unit, ui, current: currentCards, hist, roundOf, panel, arena: p.arena, renderCard: p.renderCard, histOpen: p.histOpen, onHist: p.onHist, gate: live.gate, refresh: pinGateOnRefresh(p, live.refresh), csRequest: countersignRequest(unit, p.activePanels, ui.workstream), pin: p.stage === undefined ? (s: UnitStage) => p.onStage(s) : undefined }
   // The detail popover renders inline on the spine, directly beneath its selected stage.
   const detail = sel ? <UnitDetail key="detail" id={detailId} stage={sel} args={args} onSelect={p.onStage} /> : null
   return <div key="body" className="fc-sb-unit-body" id={bodyId}>

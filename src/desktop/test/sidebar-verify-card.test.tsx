@@ -3,8 +3,8 @@
 // and the spine rail / dots / running Raster Scan nodes share one CSS geometry so every centre sits on the rail.
 import { describe, expect, test } from 'bun:test'
 import { STYLES } from '../styles/styles'
-import type { HostNode, Mounted } from './harness'
-import { byCls, env, expandDisclosures, find, findAll, fire, get, hasCls, makeStorage, mountPane, normText, selectStage, unitByKey } from './harness'
+import type { HostNode, Mounted, RestHandler } from './harness'
+import { byAttr, byCls, deferred, env, expandDisclosures, find, findAll, fire, get, hasCls, makeStorage, mountPane, normText, selectStage, unitByKey } from './harness'
 
 const T = 'acme-api-verify'
 const at = (s: number) => 1_800_000_000 + s
@@ -408,5 +408,181 @@ describe('spine geometry and Verify styles', () => {
 
   test('host tokens only: no literal colors anywhere in the stylesheet', () => {
     expect(STYLES.match(/#[0-9a-fA-F]{3,8}\b|\b(?:rgba?|hsla?)\(/g)).toBeNull()
+  })
+})
+
+// --- Owner Countersign in the rejected / inconclusive check drawer ---------------------------------------
+
+const CS = 'acme-api-cs'
+const HEAD = 'c'.repeat(40)
+const csPr = { ...pr(30), head_sha: HEAD }
+const csCard = (o: Record<string, unknown> & { at?: number }) => c({ workstream: CS, pr: csPr, ...o })
+const CS_CARDS = [
+  csCard({ id: 'i30', phase: 'implement', title: '[implement] u30', at: 300 }),
+  csCard({ id: 'd30', phase: 'verify-diff', title: '[verify-diff] u30', parents: ['i30'], verdict: 'reject', summary: 'Unsafe parser on retries', at: 301 }),
+  csCard({ id: 'b30', phase: 'verify-blackbox', title: '[verify-blackbox] u30', parents: ['i30'], verdict: 'pass', at: 302 }),
+]
+const CS_ROW = { id: 'd_cs3000000001', ts: TS, workstream: CS, decision: 'countersign_rejection', phase: 'merge', result: 'countersigned', actor: 'human', why: 'Parser is behind a feature flag.', is_superseded: false, evidence: { change_id: 30, repo: 'acme/api', head_sha: HEAD, verify_card_ids: ['d30'] } }
+type Rec = Record<string, unknown>
+
+function csAnswer(cards: unknown[], meta: Rec) {
+  return { data: { cards, workstreams: { [CS]: { mode: 'feature', max_retries: 3, merged_prs: [], mechanical_verifications: [], ...meta } } }, isLoading: false, isError: false }
+}
+
+function mountCs(rest: RestHandler, meta: Rec = {}, cards: unknown[] = CS_CARDS) {
+  env.queryData = { cards: csAnswer(cards, meta), trail: { data: { decisions: [] }, isLoading: false, isError: false } }
+  const m = mountPane({ storage: makeStorage({ 'sidebar.scope': 'all' }), focused: 'sess_demo', rest })
+  return { m, tree: selectStage(m, expandDisclosures(m, m.render()), 'pr:acme/api#30', 'code') }
+}
+
+const drawer = (tree: unknown) => get(unitByKey(tree, 'pr:acme/api#30'), byCls('fc-sb-detail'), 'check drawer')
+const csBlock = (tree: unknown) => find(drawer(tree), hasCls('fc-sb-cs'))?.node ?? null
+const act = (tree: unknown, a: string) => get(drawer(tree), byAttr('data-action', a), a)
+const field = (tree: unknown, f: string) => get(drawer(tree), byAttr('data-field', f), f)
+const typeIn = (n: HostNode, target: Rec) => (n.props['onChange'] as (e: { target: Rec }) => void)({ target })
+const csPosts = (m: Mounted) => m.posts().filter(r => r.path === '/countersign').map(r => r.opts?.body as Rec)
+const press = async (tree: unknown, a: string) => { await Promise.all(fire({ node: act(tree, a), anc: [] }).results) }
+
+// Opens the form, types a rationale and accepts the risk.
+function ready(rest: RestHandler, why = 'Parser is behind a feature flag.') {
+  const { m, tree } = mountCs(rest)
+  fire({ node: act(tree, 'countersign-open'), anc: [] })
+  typeIn(field(m.render(), 'countersign-why'), { value: why })
+  typeIn(field(m.render(), 'countersign-ack'), { checked: true })
+  return { m, tree: m.render() }
+}
+
+const rejectWith = (status: number, body: unknown) => () => Promise.reject(new Error(`${status}: ${JSON.stringify(body)}`))
+
+describe('owner Countersign action', () => {
+  test('one Unit-level trigger in the rejected drawer opens the pinned inline confirmation', () => {
+    const { m, tree } = mountCs(() => ({}))
+    expect(normText(csBlock(tree))).toBe('Owner risk acceptance Countersign')
+    expect(findAll(drawer(tree), byAttr('data-action', 'countersign-open')).length).toBe(1)
+    fire({ node: act(tree, 'countersign-open'), anc: [] })
+    const t1 = m.render()
+    const form = get(drawer(t1), hasCls('fc-sb-confirm'))
+    expect([form.props['role'], form.props['aria-label']]).toEqual(['group', 'Confirm countersign'])
+    expect(normText(form)).toBe('Change #30 Head ccccccc Covers Code Check Rationale (required) I accept the remaining risk for head ccccccc . CI, reviews and Mechanical Verification still apply. Records an immutable owner decision: countersign_rejection Confirm countersign Cancel')
+    expect(get(form, n => n.props['title'] === HEAD).props['className']).toBe('fc-sb-cs-fact')
+    expect([field(t1, 'countersign-why').props['rows'], field(t1, 'countersign-why').props['maxLength']]).toEqual([3, 4000])
+    expect(act(t1, 'countersign-confirm').props['disabled']).toBe(true)
+    typeIn(field(t1, 'countersign-why'), { value: '   ' })
+    typeIn(field(m.render(), 'countersign-ack'), { checked: true })
+    expect(act(m.render(), 'countersign-confirm').props['disabled']).toBe(true)
+    typeIn(field(m.render(), 'countersign-why'), { value: 'ok' })
+    typeIn(field(m.render(), 'countersign-ack'), { checked: false })
+    expect(act(m.render(), 'countersign-confirm').props['disabled']).toBe(true)
+  })
+
+  test('confirm posts the exact pinned body once and refetches cards, workstreams and trail', async () => {
+    const gate = deferred<unknown>()
+    const { m, tree } = ready(() => gate.promise)
+    const first = fire({ node: act(tree, 'countersign-confirm'), anc: [] })
+    const second = fire({ node: act(tree, 'countersign-confirm'), anc: [] })
+    const busy = m.render()
+    const btn = act(busy, 'countersign-confirm')
+    expect([normText(btn), btn.props['disabled'], btn.props['aria-busy'], !!find(btn, hasCls('fc-spin'))]).toEqual(['Countersigning…', true, 'true', true])
+    expect([field(busy, 'countersign-why').props['disabled'], act(busy, 'countersign-cancel').props['disabled'], get(drawer(busy), hasCls('fc-sb-confirm')).props['aria-busy']]).toEqual([true, true, 'true'])
+    gate.resolve({ ok: true, countersign: { id: 'd_cs3000000001' }, reconciled: null })
+    await Promise.all([...first.results, ...second.results])
+    const bodies = csPosts(m)
+    expect(bodies).toEqual([{ repo: 'acme/api', change_id: 30, expected_head_sha: HEAD, verify_card_ids: ['d30'], workstream: CS, why: 'Parser is behind a feature flag.', confirmed: true, idempotency_key: bodies[0]?.['idempotency_key'] }])
+    expect(String(bodies[0]?.['idempotency_key'])).toMatch(/^dk_[0-9a-f-]{36}$/)
+    expect(normText(csBlock(m.render()))).toBe('Rejection countersigned d_cs3000000001 logged to the Decision Trail.')
+    expect(m.client.invalidated).toEqual(expect.arrayContaining(['factonio/cards', 'factonio/workstreams', 'factonio/trail']))
+  })
+
+  test('an out-of-band merge settles as reconciled', async () => {
+    const { m, tree } = ready(() => ({ ok: true, countersign: { id: 'd_1' }, reconciled: { merged: true, land_change_id: 'd_2' } }))
+    await press(tree, 'countersign-confirm')
+    expect(normText(csBlock(m.render()))).toBe('Countersigned and reconciled as merged d_1 logged to the Decision Trail.')
+  })
+
+  test('a 409 keeps the rationale, names the expected set and retries with the same key until an edit or cancel', async () => {
+    let answer: RestHandler = rejectWith(409, { detail: { ok: false, error: 'The failing set changed.', expected: { verify_card_ids: ['d30', 'b30'], panel_id: null } } })
+    const { m, tree } = ready((path, o) => answer(path, o))
+    await press(tree, 'countersign-confirm')
+    let t = m.render()
+    const banner = get(drawer(t), hasCls('fc-banner'))
+    expect([banner.props['data-tone'], normText(banner)]).toEqual(['bad', 'Not recorded (409). The failing set changed. Your rationale is kept. Expected cards: d30, b30'])
+    expect([field(t, 'countersign-why').props['value'], normText(act(t, 'countersign-confirm'))]).toEqual(['Parser is behind a feature flag.', 'Retry countersign'])
+    answer = rejectWith(502, { detail: 'Forge read failed.' })
+    await press(t, 'countersign-confirm')
+    t = m.render()
+    expect(normText(get(drawer(t), hasCls('fc-banner')))).toBe('Not recorded (502). Forge read failed. Your rationale is kept.')
+    typeIn(field(t, 'countersign-why'), { value: 'Edited rationale.' })
+    await press(m.render(), 'countersign-confirm')
+    fire({ node: act(m.render(), 'countersign-cancel'), anc: [] })
+    fire({ node: act(m.render(), 'countersign-open'), anc: [] })
+    t = m.render()
+    expect([field(t, 'countersign-why').props['value'], field(t, 'countersign-ack').props['checked']]).toEqual(['Edited rationale.', false])
+    typeIn(field(t, 'countersign-ack'), { checked: true })
+    await press(m.render(), 'countersign-confirm')
+    const keys = csPosts(m).map(b => b['idempotency_key'])
+    expect(keys.length).toBe(4)
+    expect([keys[0] === keys[1], keys[1] === keys[2], keys[2] === keys[3]]).toEqual([true, false, false])
+  })
+
+  test('an older gateway (404 / 405) reads as an update notice and never retries by itself', async () => {
+    for (const [status, detail] of [[404, 'Not Found'], [405, 'Method Not Allowed']] as const) {
+      const { m, tree } = ready(rejectWith(status, { detail }))
+      await press(tree, 'countersign-confirm')
+      const t = m.render()
+      const banner = get(drawer(t), hasCls('fc-banner'))
+      expect([banner.props['data-tone'], normText(banner)]).toEqual(['warn', 'Update Factonio to countersign here. This gateway predates POST /countersign. Your rationale is kept; no automatic retry will run.'])
+      expect([csPosts(m).length, normText(act(t, 'countersign-confirm')), field(t, 'countersign-why').props['value']]).toEqual([1, 'Confirm countersign', 'Parser is behind a feature flag.'])
+    }
+  })
+
+  test('a network error is a real error; the draft survives a background refetch', async () => {
+    const { m, tree } = ready(() => Promise.reject(new TypeError('fetch failed')))
+    await press(tree, 'countersign-confirm')
+    env.queryData = { ...env.queryData, cards: csAnswer(structuredClone(CS_CARDS), {}) }
+    const t = m.render()
+    expect(normText(get(drawer(t), hasCls('fc-banner')))).toBe('Not recorded. Factonio could not be reached. Your rationale is kept.')
+    expect(field(t, 'countersign-why').props['value']).toBe('Parser is behind a feature flag.')
+  })
+
+  test('no trigger without a full head SHA or while Mechanical Verification blocks', () => {
+    const headless = CS_CARDS.map(x => ({ ...x, pr: pr(30) }))
+    const blocked = { mechanical_verifications: [gate({ pr_number: 30, status: 'fail', mechanical_checks: 'fail' })] }
+    for (const [meta, cards] of [[{}, headless], [blocked, CS_CARDS]] as const) {
+      const { tree } = mountCs(() => ({}), meta, [...cards])
+      expect(find(tree, byAttr('data-action', 'countersign-open'))).toBeNull()
+      expect(find(tree, hasCls('fc-sb-cs'))).toBeNull()
+    }
+  })
+})
+
+describe('Countersigned check drawer', () => {
+  test('keeps the original finding calm and shows the read-only countersign record', () => {
+    const { tree } = mountCs(() => ({}), { governing_trail: [CS_ROW] })
+    const d = drawer(tree)
+    expect(d.props['data-tone']).toBe('muted')
+    const card = get(d, n => n.type === 'article' && n.props['data-id'] === 'd30')
+    const callout = get(card, hasCls('fc-sb-callout'))
+    expect([callout.props['data-tone'], callout.props['data-kind'], normText(callout)]).toEqual(['muted', 'finding', 'Original finding Unsafe parser on retries'])
+    expect([card.props['data-attn'], get(card, byAttr('data-verdict', 'reject')).props['data-tone']]).toEqual(['false', undefined])
+    const rec = get(d, byAttr('data-role', 'countersign-record'))
+    expect(normText(rec)).toBe('Countersigned Owner (Desktop) Parser is behind a feature flag. Decision d_cs3000000001 Head ccccccc')
+    expect(get(rec, n => n.props['title'] === HEAD).type).toBe('span')
+    expect(findAll(rec, n => n.type === 'button')).toEqual([])
+    expect(find(d, byAttr('data-action', 'countersign-open'))).toBeNull()
+  })
+
+  test('a CLI countersign that landed reads Owner (CLI) and Merged', () => {
+    const { m } = mountCs(() => ({}), { governing_trail: [{ ...CS_ROW, actor: 'cli' }], merged_prs: [{ repo: 'acme/api', number: 30 }] })
+    const t = selectStage(m, m.render(), 'pr:acme/api#30', 'code')
+    expect(normText(get(drawer(t), byAttr('data-role', 'countersign-record')))).toBe('Countersigned Owner (CLI) Parser is behind a feature flag. Decision d_cs3000000001 Head ccccccc Merged')
+  })
+
+  test('countersign rows wrap at every width with host tokens only', () => {
+    for (const sel of ['.fc-sb-cs-head', '.fc-sb-cs-facts', '.fc-sb-cs-meta', '.fc-sb-confirm-a', '.fc-sb-detail-f']) {
+      for (const decl of ['flex-wrap: wrap', 'min-width: 0', 'overflow-wrap: anywhere']) expect(rule(sel)).toContain(decl)
+    }
+    expect(rule('.fc-sb-callout[data-tone="muted"]')).toContain('background: color-mix(in srgb, var(--fc-sb-settled) 9%, transparent)')
+    expect(rule('.fc-sb-detail .fc-sb-callout[data-tone="muted"]')).toContain('border-left-color: var(--fc-sb-settled)')
+    expect(rule('.fc-sb-cs-title')).toContain('color: var(--fc-sb-settled-text)')
   })
 })

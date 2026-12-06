@@ -6,9 +6,12 @@ import { PrLink } from '../../components/PrLink'
 import { SummaryText } from '../../components/SummaryText'
 import { domToken } from '../../pure/barrier'
 import { posInt } from '../../pure/cards'
-import { formatFreshness } from '../../pure/ci'
+import { formatFreshness, unitChangeRef } from '../../pure/ci'
 import { blockingCheckGroup, checkGroupRows, displayUnitChecks, localChecksView } from '../../pure/checks'
 import { checkTimer } from '../../pure/checkTimers'
+import { countersignNamesCard } from '../../pure/countersign'
+import { countersignCovers } from '../../pure/countersignRequest'
+import type { CountersignRequest } from '../../pure/countersignRequest'
 import type { CheckTimerView } from '../../pure/checkTimers'
 import { fmtDur } from '../../pure/formatters'
 import { BUILD_WORD, CK_ICON, CK_SR, VF_WORD, checksWord, gateNodeView, retryTitle, wordOf } from '../../pure/pipeline'
@@ -22,6 +25,7 @@ import type { partitionWorkstreamUnits } from '../../pure/workstreams'
 import type { Card, CheckHook, CheckGroupRow, GateCell, GateCheckRow, UnitChecks, UnitMergeGate, WorkstreamMeta } from '../../types/domain'
 import { ArenaStrip } from './ArenaStrip'
 import { CheckGroupRowView } from './CheckGroupCard'
+import { CountersignAction, CountersignRecord } from './CountersignAction'
 import { PanelStrip } from './PanelStrip'
 import { RoundHistoryGroup } from './RoundHistoryGroup'
 import type { RenderCard } from './RoundHistoryGroup'
@@ -60,6 +64,10 @@ export interface DetailArgs {
   /** The live Merge Gate (with any applied manual refresh) and its Refresh control; null on one-line gates. */
   gate?: UnitMergeGate | null
   refresh?: GateRefreshUi | null
+  /** The owner countersign target of the Unit's open failing set (`countersignRequest`), else null. */
+  csRequest?: CountersignRequest | null
+  /** Pins an auto-opened stage so its drawer stays open while the Unit settles. */
+  pin?: ((stage: UnitStage) => void) | undefined
 }
 
 /** The single-flight `[↻ Refresh]` of a live Merge Gate (`unavailable`: an older gateway without the route). */
@@ -91,8 +99,9 @@ function unitPrLink(a: DetailArgs) {
   return pr ? <PrLink key="pr" ctx={a.ui.ctx} pr={{ url: pr.url }} className="fc-sb-pr" title={`Open PR #${pr.number}`}>{`#${pr.number}`}<Icon key="ext" name="ext" size={10} /></PrLink> : null
 }
 
+// A card the Unit's owner countersign covers renders settled: its findings stay, calm and muted.
 function spotCards(a: DetailArgs, cards: readonly Card[]) {
-  return [...cards].sort(newestFirst).map((c: Card) => a.renderCard(c, a.roundOf.get(c.id) ?? 0, { calmRunning: true, hidePhaseTag: true, hidePrLink: shouldHideCardPrLink(c.pr, a.unit), titleOverride: spotlightCardTitle(c, a.unit, cards) }))
+  return [...cards].sort(newestFirst).map((c: Card) => a.renderCard(c, a.roundOf.get(c.id) ?? 0, { calmRunning: true, hidePhaseTag: true, hidePrLink: shouldHideCardPrLink(c.pr, a.unit), titleOverride: spotlightCardTitle(c, a.unit, cards), settled: countersignNamesCard(a.unit.countersign, c) }))
 }
 
 const phaseCards = (a: DetailArgs, stage: 'build' | 'code' | 'behavior') => cardsOfStage(a.current, stage)
@@ -190,6 +199,20 @@ function checksView(a: DetailArgs): DetailView {
 
 const stagePanel = (a: DetailArgs, stage: 'code' | 'behavior') => (a.panel && a.panel.lanes.some(l => stageOfPhase(l.phase) === stage) ? a.panel : null)
 
+const COUNTERSIGNABLE: ReadonlySet<string> = new Set(['attention', 'needs_input', 'countersigned'])
+
+// One Unit / round-level owner action in a rejected / inconclusive check drawer (it keeps its success banner as the
+// check settles), and the read-only Countersign record once a countersign covers this check.
+function countersignBlock(a: DetailArgs, stage: 'code' | 'behavior', state: string) {
+  const req = a.csRequest ?? null
+  const row = state === 'countersigned' ? a.unit.countersign : null
+  const pin = a.pin
+  return [
+    COUNTERSIGNABLE.has(state) ? <CountersignAction key="cs" ctx={a.ui.ctx} request={req} changeRef={unitChangeRef(a.unit)} covers={req ? countersignCovers(req, a.unit.cards) : []} onEngage={pin ? () => pin(stage) : undefined} /> : null,
+    row ? <CountersignRecord key="cs-rec" row={row} merged={!!a.unit.merged} /> : null
+  ]
+}
+
 const emptyVerifyNote = (state: string) => note(state === 'fast' ? 'Covered by the Harness fast-path.' : 'Not started in this round yet.')
 
 function verifyView(a: DetailArgs, stage: 'code' | 'behavior'): DetailView {
@@ -201,7 +224,8 @@ function verifyView(a: DetailArgs, stage: 'code' | 'behavior'): DetailView {
   const body = [
     ...spotCards(a, cards),
     panel ? <PanelStrip key={`panel:${panel.id}`} ctx={a.ui.ctx} panel={panel} workstream={a.ui.workstream} showQuote={shouldShowPanelQuote(panel, cards)} inline={inline} unitPr={unitPr} summary={panelAttentionSummary(a.ui.meta?.panel_summaries, panel)} /> : null,
-    cards.length || panel ? null : emptyVerifyNote(state)
+    cards.length || panel ? null : emptyVerifyNote(state),
+    ...countersignBlock(a, stage, state)
   ]
   return { title: `${stage === 'code' ? 'Code' : 'Behavior'} Check · ${wordOf(VF_WORD, state) ?? state}`, tone: stageTone(state), body, prInBody: inline && !!unitPr }
 }
