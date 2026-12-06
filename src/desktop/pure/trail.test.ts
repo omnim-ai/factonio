@@ -718,7 +718,7 @@ describe('validateDecisionDraft', () => {
     for (const decision of ['a b', 'a\tb']) expect(validateDecisionDraft({ ...ok, decision })).toEqual({ decision: 'Use a short code without spaces, e.g. override_gate.' })
   })
   test('workstream slug', () => {
-    const err = { workstream: 'Workstream must be a tenant slug (letters, digits, . _ -).' }
+    const err = { workstream: 'Workstream must be a Workstream slug (letters, digits, . _ -).' }
     for (const workstream of ['ok-1.x_y', '  ', '', 'a'.repeat(128), ' t ']) expect(validateDecisionDraft({ ...ok, workstream })).toEqual({})
     for (const workstream of ['-bad', 'a..b', 'a'.repeat(129), 'a b', 'é']) expect(validateDecisionDraft({ ...ok, workstream })).toEqual(err)
   })
