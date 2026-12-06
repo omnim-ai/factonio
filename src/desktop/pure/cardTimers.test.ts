@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test'
 import fc from 'fast-check'
 import type { TrailDecision } from '../types/domain'
+import { completionDuration } from './sidebar'
 import { cardDurationText, cardPrimaryBaseSeconds, cardPrimaryTimer, cardRowDurationView, cardTimerAnchorMs, isCardRunning, optimisticDurationSeconds, shouldTickCard, shouldTickCardRow, summaryCompletion, workstreamCompletion } from './cardTimers'
 
 // Deterministic: every property runs with a fixed seed.
@@ -236,6 +237,32 @@ describe('workstreamCompletion', () => {
     expect(workstreamCompletion([{ created_at: 100, completed_at: 50 }], []).wallSeconds).toBe(0)
     expect(workstreamCompletion([{ created_at: 100.4, completed_at: 101.3 }, { created_at: 100.9 }], []).wallSeconds).toBe(0)
     expect(workstreamCompletion([{ created_at: 100.4, completed_at: 101.5 }], []).wallSeconds).toBe(1)
+  })
+  test('huge finite card times never overflow to NaN / Infinity (ms scaling would)', () => {
+    expect(workstreamCompletion([{ created_at: 1e306, completed_at: 1e306 }], GOLD_ROWS).wallSeconds).toBe(0)
+    expect(workstreamCompletion([{ created_at: 1, completed_at: 1e306 }], []).wallSeconds).toBe(Math.floor(1e306 - 1))
+    expect(workstreamCompletion([{ created_at: 1, completed_at: Number.MAX_VALUE }], GOLD_ROWS).wallSeconds).toBe(Number.MAX_VALUE)
+    expect(workstreamCompletion([{ created_at: 1e306, completed_at: 1e306 + 1e292 }], []).wallSeconds).toBe(1e306 + 1e292 - 1e306)
+    expect(workstreamCompletion([{ created_at: 1e306, completed_at: 5 }], GOLD_ROWS).wallSeconds).toBe(0)
+    expect(workstreamCompletion([{ created_at: 1e306 }], GOLD_ROWS).wallSeconds).toBe(0)
+    expect(workstreamCompletion([{ created_at: 1e306 }, { completed_at: -1 }], [land('x', '9999-12-31T23:59:59Z')]).wallSeconds).toBe(0)
+  })
+  test('wall uses the spec ms arithmetic (parity with Python), not a seconds difference', () => {
+    // 1.4 - 0.4 = 0.9999999999999999 s, but 1400 - 400 = 1000 ms.
+    expect(workstreamCompletion([{ created_at: 0.4, completed_at: 1.4 }], []).wallSeconds).toBe(1)
+    expect(workstreamCompletion([...GOLD_CARDS].reverse(), []).wallSeconds).toBe(1231)
+  })
+  test('the Done header of huge equal card times reads 0s, and of an overflowing active sum omits Active', () => {
+    const done = { text: 'Done', tone: 'ok', running: false } as const
+    expect(completionDuration(done, workstreamCompletion([{ created_at: 1e306, completed_at: 1e306 }], []))).toEqual({ text: '0s', title: 'Wall 0s' })
+    const big = completionDuration(done, workstreamCompletion([{ created_at: 1, completed_at: 61, active_duration_seconds: 1e308 }, { active_duration_seconds: 1e308 }], []))
+    expect(big).toEqual({ text: '1m 0s', title: 'Wall 1m 0s' })
+    expect(JSON.stringify(completionDuration(done, workstreamCompletion([{ created_at: 1, completed_at: 1e306 }], [])))).not.toMatch(/NaN|Infinity/)
+  })
+  test('an overflowing active sum reads null, never Infinity', () => {
+    expect(workstreamCompletion([{ active_duration_seconds: 1e308 }, { active_duration_seconds: 1e308 }], []).activeSeconds).toBeNull()
+    expect(workstreamCompletion([{ active_duration_seconds: 1e308 }, { active_duration_seconds: 5 }], []).activeSeconds).toBe(1e308)
+    expect(workstreamCompletion([{ active_duration_seconds: Number.MAX_VALUE }], []).activeSeconds).toBe(Number.MAX_VALUE)
   })
   test('the earliest start and latest end win regardless of order', () => {
     const rev = [...GOLD_CARDS].reverse()

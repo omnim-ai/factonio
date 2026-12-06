@@ -3977,20 +3977,31 @@ function mergedLandingMs(row, vetoed) {
     return null;
   return landingTsMs(row.ts);
 }
-function completionEndMs(cards, rows) {
-  const ends = [];
+function latestCardEndSeconds(cards) {
+  let end = null;
   for (const c of cards) {
     const done = positiveTs(c.completed_at);
     if (done !== null)
-      ends.push(done * 1000);
+      end = Math.max(end ?? done, done);
   }
+  return end;
+}
+function latestLandingMs(rows) {
   const vetoed = supersededIds(rows);
+  let end = null;
   for (const row of rows) {
     const ms = mergedLandingMs(row, vetoed);
     if (ms !== null)
-      ends.push(ms);
+      end = Math.max(end ?? ms, ms);
   }
-  return ends.length ? Math.max(...ends) : null;
+  return end;
+}
+function wallSecondsBetween(startSec, cardEndSec, landingMs) {
+  if (cardEndSec === null && landingMs === null)
+    return null;
+  const cardEnd = cardEndSec ?? Number.NEGATIVE_INFINITY;
+  const ms = Math.max(cardEnd * 1000, landingMs ?? Number.NEGATIVE_INFINITY) - startSec * 1000;
+  return Number.isFinite(ms) ? Math.floor(Math.max(0, ms) / 1000) : Math.floor(Math.max(0, cardEnd - startSec));
 }
 function completionActiveSeconds(cards) {
   let sum = null;
@@ -3999,7 +4010,7 @@ function completionActiveSeconds(cards) {
     if (active !== null)
       sum = (sum ?? 0) + active;
   }
-  return sum === null ? null : Math.floor(sum);
+  return sum === null ? null : durationOrNull(Math.floor(sum));
 }
 function workstreamCompletion(cards, rows) {
   let start = null;
@@ -4008,8 +4019,7 @@ function workstreamCompletion(cards, rows) {
     if (created !== null)
       start = Math.min(start ?? created, created);
   }
-  const end = rows === null ? null : completionEndMs(cards, rows);
-  const wallSeconds = start === null || end === null ? null : Math.floor(Math.max(0, end - start * 1000) / 1000);
+  const wallSeconds = start === null || rows === null ? null : wallSecondsBetween(start, latestCardEndSeconds(cards), latestLandingMs(rows));
   return { wallSeconds, activeSeconds: completionActiveSeconds(cards) };
 }
 function summaryCompletion(ws) {

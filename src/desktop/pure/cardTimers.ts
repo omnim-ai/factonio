@@ -126,27 +126,42 @@ function mergedLandingMs(row: TrailDecision, vetoed: Set<unknown>): number | nul
   return landingTsMs(row.ts)
 }
 
-function completionEndMs(cards: readonly CompletionCard[], rows: readonly TrailDecision[]): number | null {
-  const ends: number[] = []
+function latestCardEndSeconds(cards: readonly CompletionCard[]): number | null {
+  let end: number | null = null
   for (const c of cards) {
     const done = positiveTs(c.completed_at)
-    if (done !== null) ends.push(done * 1000)
+    if (done !== null) end = Math.max(end ?? done, done)
   }
-  const vetoed = supersededIds(rows)
-  for (const row of rows) {
-    const ms = mergedLandingMs(row, vetoed)
-    if (ms !== null) ends.push(ms)
-  }
-  return ends.length ? Math.max(...ends) : null
+  return end
 }
 
+function latestLandingMs(rows: readonly TrailDecision[]): number | null {
+  const vetoed = supersededIds(rows)
+  let end: number | null = null
+  for (const row of rows) {
+    const ms = mergedLandingMs(row, vetoed)
+    if (ms !== null) end = Math.max(end ?? ms, ms)
+  }
+  return end
+}
+
+// floor(max(0, end_ms - start_ms) / 1000) per the spec, always finite. When a card time overflows ms scaling, fall
+// back to seconds: a card end that large dominates every 4-digit-year landing, and a start that large precedes none.
+function wallSecondsBetween(startSec: number, cardEndSec: number | null, landingMs: number | null): number | null {
+  if (cardEndSec === null && landingMs === null) return null
+  const cardEnd = cardEndSec ?? Number.NEGATIVE_INFINITY
+  const ms = Math.max(cardEnd * 1000, landingMs ?? Number.NEGATIVE_INFINITY) - startSec * 1000
+  return Number.isFinite(ms) ? Math.floor(Math.max(0, ms) / 1000) : Math.floor(Math.max(0, cardEnd - startSec))
+}
+
+// The floored sum, or null when no card qualifies or the float sum overflows.
 function completionActiveSeconds(cards: readonly CompletionCard[]): number | null {
   let sum: number | null = null
   for (const c of cards) {
     const active = durationOrNull(c.active_duration_seconds)
     if (active !== null) sum = (sum ?? 0) + active
   }
-  return sum === null ? null : Math.floor(sum)
+  return sum === null ? null : durationOrNull(Math.floor(sum))
 }
 
 /** The measurement contract (spec `completion duration`): wall = floor((latest card `completed_at` or unsuperseded
@@ -157,8 +172,7 @@ export function workstreamCompletion(cards: readonly CompletionCard[], rows: rea
     const created = positiveTs(c.created_at)
     if (created !== null) start = Math.min(start ?? created, created)
   }
-  const end = rows === null ? null : completionEndMs(cards, rows)
-  const wallSeconds = start === null || end === null ? null : Math.floor(Math.max(0, end - start * 1000) / 1000)
+  const wallSeconds = start === null || rows === null ? null : wallSecondsBetween(start, latestCardEndSeconds(cards), latestLandingMs(rows))
   return { wallSeconds, activeSeconds: completionActiveSeconds(cards) }
 }
 
