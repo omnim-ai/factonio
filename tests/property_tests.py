@@ -258,7 +258,7 @@ class TestPublishPromotionProperties(unittest.TestCase):
         once = json.loads(json.dumps(cards))
         cards_mod.promote_published_cards(cards, {"ws": entries})
         self.assertEqual(cards, once)
-        for old, new in zip(before, cards):
+        for old, new in zip(before, cards, strict=True):
             self.assertEqual(new["local_target"], old["local_target"])
             if old["pr"] is not None or new["pr"] == old["pr"]:
                 self.assertEqual(new["pr"], old["pr"])
