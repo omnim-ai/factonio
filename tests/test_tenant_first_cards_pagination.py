@@ -1138,7 +1138,8 @@ class TestEmbeddedGoverningTrail(unittest.TestCase):
         self.assertEqual(body.status_code, 200, body.text)
         rows: dict[str, list[dict[str, Any]]] = {}
         for row in body.json()["workstreams"][self.T]["governing_trail"]:
-            self.assertEqual(set(row), set(_PUBLIC_GOVERNING_KEYS))
+            owner = ("actor", "why") if row["decision"] == "countersign_rejection" else ()
+            self.assertEqual(set(row), {*_PUBLIC_GOVERNING_KEYS, *owner})
             rows.setdefault(row["decision"], []).append(row)
         return body.text, rows
 
@@ -1185,6 +1186,32 @@ class TestEmbeddedGoverningTrail(unittest.TestCase):
             "t_bad": {}, "t_bool": {"repo": "omnim-ai/factonio"},
             "t_ok": {"change_id": 7, "repo": "omnim-ai/factonio", "url": "https://github.com/omnim-ai/factonio/pull/7"},
         })
+
+    def test_countersign_rows_are_governing_with_supersession_and_a_path_free_projection(self):
+        ev = {"schema_version": 1, "repo": "omnim-ai/factonio", "forge": "github", "change_id": 7, "head_sha": "a" * 40,
+              "base_branch": "main", "verify_card_ids": ["t_v0"], "panel_id": None, "verdicts": {"t_v0": "reject"},
+              "panel_consensus": None, "live_state": "open", "worktree": "/srv/private/wt"}
+        text, rows = self._governing(
+            ("countersign_rejection", {"phase": "merge", "result": "countersigned", "actor": "cli", "card_id": "t_v0",
+                                       "why": "flaky e2e accepted", "evidence": ev}),
+            ("countersign_rejection", {"phase": "merge", "result": "revoked", "actor": "human", "card_id": "t_v0",
+                                       "why": "see /srv/private/notes", "supersedes_id": "<prev>",
+                                       "evidence": {**ev, "head_sha": "b" * 40}}),
+            ("countersign_rejection", {"phase": "merge", "result": "countersigned", "actor": "worker",
+                                       "card_id": "t_v1", "why": "forged", "evidence": {**ev, "panel_id": "vp_abc"}}),
+            ("countersign", {"phase": "merge", "why": "free-form note", "evidence": ev}),
+        )
+        self.assertNotIn("/srv/private", text)
+        self.assertNotIn("countersign", rows, "free-form countersign notes are not governing rows")
+        by_card = {(r["card_id"], r["result"]): r for r in rows["countersign_rejection"]}
+        self.assertEqual(set(by_card), {("t_v0", "countersigned"), ("t_v0", "revoked"), ("t_v1", "countersigned")})
+        first, revoked, forged = by_card[("t_v0", "countersigned")], by_card[("t_v0", "revoked")], by_card[("t_v1", "countersigned")]
+        self.assertEqual((first["is_superseded"], first["actor"], first["why"]), (True, "cli", "flaky e2e accepted"))
+        self.assertEqual(first["evidence"], {"change_id": 7, "repo": "omnim-ai/factonio", "head_sha": "a" * 40,
+                                             "verify_card_ids": ["t_v0"]})
+        self.assertEqual((revoked["is_superseded"], revoked["actor"], revoked["why"], revoked["evidence"]["head_sha"]),
+                         (False, "human", None, "b" * 40))
+        self.assertEqual((forged["actor"], forged["evidence"]["panel_id"]), (None, "vp_abc"))
 
 
 class TestStatusCountsParseVerdictJson(unittest.TestCase):

@@ -80,6 +80,8 @@ RESERVED_SYSTEM_DECISIONS: frozenset[str] = frozenset({
     "archive_workstream", "start_workstream", "escaped_regression", "spawn_implement", "spawn_build", "spawn_design",
     "skip_design", "spawn_arena", "spawn_arena_judge", "evaluate_arena", "harness_approval", "harness_audit", "harness_migrate",
     "bootstrap_verify", "update_repo", "issue_intake_triage", "issue_intake_verify_fix", "skill_eval",
+    # Owner-only: written by the countersign CLI / Desktop action (`trail.countersign`), never by an agent tool.
+    "countersign_rejection",
 })
 
 
@@ -957,13 +959,13 @@ def published_changes_from_trail(
 
 
 # Every panel / design / publish / merge decision the workstream summary reads: the exact `spawn_verify` /
-# `verify_panel_consensus` names, merged `land_change` (or historical read-only `merge_pr`) rows, published
-# `publish_change` (or historical `publish_pr`) rows, plus a case-insensitive ``design`` superset of the design
-# approval / revision names (consumers re-filter).
+# `verify_panel_consensus` / `countersign_rejection` names, merged `land_change` (or historical read-only `merge_pr`)
+# rows, published `publish_change` (or historical `publish_pr`) rows, plus a case-insensitive ``design`` superset of
+# the design approval / revision names (consumers re-filter).
 # ``{ws}`` is the `decisions` Workstream column (`workstream_column`, so a pre-v4 store reads as is).
 _GOVERNING_SQL = (
     "SELECT * FROM decisions WHERE {ws} IN ({workstreams}) "
-    "AND (decision IN ('spawn_verify', 'verify_panel_consensus') "
+    "AND (decision IN ('spawn_verify', 'verify_panel_consensus', 'countersign_rejection') "
     "OR (decision IN ('land_change', 'merge_pr') AND result = 'merged') "
     "OR (decision IN ('publish_change', 'publish_pr') AND result = 'published') "
     "OR decision LIKE '%design%') ORDER BY ts DESC, rowid DESC"
@@ -987,8 +989,8 @@ def _governing_rows(conn: sqlite3.Connection, workstreams: list[str]) -> list[di
 def governing_decisions_from_trail(
     workstreams: Iterable[str], *, db_path: Optional[Path] = None
 ) -> dict[str, Optional[list[dict[str, Any]]]]:
-    """``{workstream: rows}``: every panel, design and merged ``land_change`` decision of each workstream, newest
-    first, never windowed.
+    """``{workstream: rows}``: every panel, design, ``countersign_rejection`` and merged ``land_change`` decision of
+    each workstream, newest first, never windowed.
 
     Rows are enriched like `query_decisions`, so supersession counts any later row whatever its decision.
     One read-only connection and read transaction for all workstreams: an absent `trail.db` yields ``[]`` per
