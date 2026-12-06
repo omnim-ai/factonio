@@ -358,7 +358,24 @@ class TestRuntimeHelpers(unittest.TestCase):
                 self.assertTrue(hr.summarize_harness_readonly(repo)["has_manifest_error"], bad)
 
 
-DEEP = 100_000  # deep enough to raise RecursionError (not a plain ValueError) on Python 3.11 through 3.14
+# Real depth: RecursionError on some builds/arches, but a closed document of this depth still parses on others
+# (e.g. x86_64 CPython 3.14), so the real-depth tests only assert fail-closed outcomes; the exact RecursionError
+# contracts are pinned with `_loads_raises_recursion_on`.
+DEEP = 100_000
+_REAL_LOADS = json.loads
+
+
+@contextlib.contextmanager
+def _loads_raises_recursion_on(*texts: str):
+    """`json.loads` (shared by every harness module) raises RecursionError for exactly ``texts``."""
+    def loads(s: Any, *args: Any, **kwargs: Any) -> Any:
+        if s in texts:
+            raise RecursionError("maximum recursion depth exceeded")
+        return _REAL_LOADS(s, *args, **kwargs)
+
+    with mock.patch("factonio.harness.schema.json.loads", side_effect=loads), \
+            mock.patch("factonio.harness.runtime.json.loads", side_effect=loads):
+        yield
 
 
 class TestDeeplyNestedJsonFailsClosed(unittest.TestCase):
@@ -376,17 +393,57 @@ class TestDeeplyNestedJsonFailsClosed(unittest.TestCase):
             _save(repo, {**_load(repo), "hooks": deep})
             self.assertTrue(hr.summarize_harness_readonly(repo)["has_manifest_error"])
 
-    def test_deep_harness_json_file_is_invalid_json(self) -> None:
+    def test_recursion_error_in_hooks_string_fails_closed(self) -> None:
+        hooks = json.dumps([{"name": "arch", "kind": "architecture", "command": "true"}])
+        argv = '["python3", "-c", "pass"]'
+        self.assertTrue(hs.parse_hooks_list(hooks))
+        self.assertEqual(hs.md_json_argv(argv), ["python3", "-c", "pass"])
+        with _loads_raises_recursion_on(hooks, argv):
+            self.assertEqual(hs.parse_hooks_list(hooks), [])
+            with self.assertRaisesRegex(ValueError, "^hooks must be a JSON list of objects: "):
+                hs.validate_hooks(hooks)
+            errors = hs.validate_manifest({**_v3(), "hooks": hooks})
+            self.assertTrue(any(e.startswith("harness.json hooks invalid: hooks must be a JSON list of objects: ")
+                                for e in errors), errors)
+            self.assertIsNone(hs.md_json_argv(argv))
         with isolated_hermes_home() as home:
             repo = _harnessed_repo(home)
-            for text in ("[" * DEEP, '{"hooks": ' + "[" * DEEP + "]" * DEEP + "}"):
-                with self.subTest(closed=text.startswith("{")):
-                    _manifest_path(repo).write_text(text, encoding="utf-8")
-                    self.assertTrue(hr.summarize_harness_readonly(repo)["has_manifest_error"])
-                    error = hr.discover_harness(repo)["manifest_error"]
-                    self.assertTrue(error.startswith("harness.json is not valid JSON:"), error)
-                    self.assertEqual(hr.load_json(_manifest_path(repo)), {})
-                    self.assertIsNone(ha.read_live_harness(repo)[0])
+            _save(repo, {**_load(repo), "hooks": hooks})
+            with _loads_raises_recursion_on(hooks):
+                self.assertTrue(hr.summarize_harness_readonly(repo)["has_manifest_error"])
+
+    def test_recursion_error_in_harness_json_file_is_invalid_json(self) -> None:
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            text = _manifest_path(repo).read_text(encoding="utf-8")
+            self.assertIsNone(hr.discover_harness(repo)["manifest_error"])
+            with _loads_raises_recursion_on(text):
+                error = hr.discover_harness(repo)["manifest_error"]
+                self.assertTrue(error.startswith("harness.json is not valid JSON:"), error)
+                self.assertTrue(hr.summarize_harness_readonly(repo)["has_manifest_error"])
+                self.assertEqual(hr.load_json(_manifest_path(repo)), {})
+
+    def test_deep_unclosed_harness_json_file_is_invalid_json(self) -> None:
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            _manifest_path(repo).write_text("[" * DEEP, encoding="utf-8")
+            self.assertTrue(hr.summarize_harness_readonly(repo)["has_manifest_error"])
+            error = hr.discover_harness(repo)["manifest_error"]
+            self.assertTrue(error.startswith("harness.json is not valid JSON:"), error)
+            self.assertEqual(hr.load_json(_manifest_path(repo)), {})
+            self.assertIsNone(ha.read_live_harness(repo)[0])
+
+    def test_deep_closed_harness_json_file_fails_closed(self) -> None:
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            _manifest_path(repo).write_text('{"hooks": ' + "[" * DEEP + "]" * DEEP + "}", encoding="utf-8")
+            self.assertTrue(hr.summarize_harness_readonly(repo)["has_manifest_error"])
+            discovered = hr.discover_harness(repo)
+            error = discovered["manifest_error"]
+            if error is None:  # the C stack fit this depth: a non-object hooks[0] is still a manifest error
+                self.assertTrue(hs.validate_manifest(discovered["manifest"]))
+            else:
+                self.assertTrue(error.startswith("harness.json is not valid JSON:"), error)
 
     def test_committed_deep_harness_json_fails_closed_in_git_readers(self) -> None:
         from factonio.harness import detect_harness_gate_loosening
