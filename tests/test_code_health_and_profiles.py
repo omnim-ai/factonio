@@ -398,11 +398,55 @@ class TestInitEmitsV3Fields(unittest.TestCase):
                              (["go"], {"runner": "host"}, ["python"]))
             self.assertEqual(data["cache_env"], res["profile"]["effective_cache_env"])
             self.assertIn("GOCACHE", data["cache_env"])
-            self.assertEqual(list(data)[4:7], ["stack", "runtime", "cache_env"])
+            self.assertEqual(list(data)[4:8], ["stack", "runtime", "cache_env", "regenerable_dirs"])
+            self.assertEqual(data["regenerable_dirs"], [])
             self.assertEqual(data["discovered_surfaces"]["cli_commands"], ["tool"])
             self.assertTrue(check_harness(str(repo))["valid"])
 
-    def test_regenerable_dirs_are_emitted_only_when_a_stack_declares_them(self) -> None:
+    def test_hidden_go_work_module_never_adds_cli_commands_or_scenarios(self) -> None:
+        from factonio.harness import bootstrap_verify_harness
+
+        main = "package main\n\nfunc main() {}\n"
+        files = {**GO_HIDDEN_PY, "go.work": "go 1.22\n\nuse (\n\t.\n\t./.tools\n\t./svc\n)\n",
+                 ".tools/go.mod": "module example.com/tools\n", ".tools/cmd/secret/main.go": main,
+                 "svc/go.mod": "module example.com/svc\n", "svc/cmd/svcctl/main.go": main}
+        with isolated_hermes_home() as home:
+            manifest = bootstrap_verify_harness(str(_new_repo(home, files)), dry_run=True)["manifest"]
+        self.assertEqual(manifest["discovered_surfaces"]["cli_commands"], ["svcctl", "tool"])
+        self.assertIn("svcctl", json.dumps(manifest["feature_map"]))
+        self.assertNotIn("secret", json.dumps(manifest["feature_map"]))
+
+    def test_setup_steps_empty_list_equals_omitted_in_gate_comparison(self) -> None:
+        from factonio.harness import bootstrap_verify_harness, check_harness, detect_harness_gate_loosening
+
+        with isolated_hermes_home() as home:
+            repo = self._go_repo(home)
+            self.assertTrue(bootstrap_verify_harness(str(repo))["written"])
+            omitted = self._manifest(repo)
+            self.assertNotIn("setup_steps", omitted)
+            path = repo / ".factonio" / "harness.json"
+            base = _commit_all(repo, "harness")
+
+            def gate(setup: Any) -> dict[str, Any]:
+                path.write_text(json.dumps({**omitted, "setup_steps": setup} if setup is not None else omitted),
+                                encoding="utf-8")
+                return detect_harness_gate_loosening(repo, base)
+
+            self.assertEqual((gate([])["loosened"], gate([])["findings"]), (False, []))
+            self.assertTrue(check_harness(str(repo))["valid"])
+            real = gate([{"cwd": ".", "argv": ["echo", "hi"]}])
+            self.assertTrue(real["loosened"])
+            self.assertIn("adds the committed `setup_steps`", real["findings"][0])
+            self.assertTrue(gate("make deps")["loosened"])
+            gate([])
+            empty_base = _commit_all(repo, "empty setup")
+            path.write_text(json.dumps(omitted), encoding="utf-8")
+            self.assertEqual(detect_harness_gate_loosening(repo, empty_base)["findings"], [])
+            path.write_text(json.dumps({**omitted, "setup_steps": [{"cwd": ".", "argv": ["echo", "hi"]}]}),
+                            encoding="utf-8")
+            self.assertIn("adds the committed `setup_steps`", detect_harness_gate_loosening(repo, empty_base)["findings"][0])
+
+    def test_init_always_emits_v3_cache_env_and_regenerable_dirs(self) -> None:
         from factonio.harness import bootstrap_verify_harness
 
         with isolated_hermes_home() as home:
@@ -414,8 +458,7 @@ class TestInitEmitsV3Fields(unittest.TestCase):
             bare = _new_repo(home, {"Makefile": "test:\n\ttrue\n"}, name="bare")
             plain = bootstrap_verify_harness(str(bare), dry_run=True)["manifest"]
             self.assertEqual((plain["stack"], plain["runtime"]), (["make"], {"runner": "host"}))
-            self.assertNotIn("cache_env", plain)
-            self.assertNotIn("regenerable_dirs", plain)
+            self.assertEqual((plain["cache_env"], plain["regenerable_dirs"]), ({}, []))
 
     def test_prior_declarations_win_on_force(self) -> None:
         from factonio.harness import bootstrap_verify_harness

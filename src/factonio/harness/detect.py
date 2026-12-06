@@ -381,7 +381,7 @@ def profile_go_cmd_bins(root: Path, file_set: set[str], go_dirs: list[str], cli_
     (sorted) declaring ``package main`` becomes its source."""
     for go_dir in go_dirs:
         prefix = f"{go_dir}/cmd/" if go_dir else "cmd/"
-        for rel in sorted(f for f in file_set if f.startswith(prefix)):
+        for rel in sorted(f for f in file_set if f.startswith(prefix) and not is_hidden_scan_path(f)):
             parts = rel[len(prefix):].split("/")
             if (len(parts) != 2 or not CLI_NAME_RE.fullmatch(parts[0]) or parts[0] in cli_commands
                     or not parts[1].endswith(".go") or parts[1].endswith("_test.go")):

@@ -586,13 +586,14 @@ def canonical_runtime(manifest: Any) -> Any:
 
 def canonical_setup(manifest: Any) -> Any:
     """A manifest's setup as canonical ``[{cwd, argv}]`` steps (`normalize_setup_steps`: a v2 ``setup_command``
-    equals the same argv as one root v3 step, so migrating is no loosening), `_ABSENT` when it declares none, and
-    its raw values when they are invalid (still compared, never treated as absent)."""
+    equals the same argv as one root v3 step, so migrating is no loosening), `_ABSENT` when it declares none or an
+    empty ``setup_steps: []`` (no setup runs either way), and its raw values when they are invalid (still compared,
+    never treated as absent)."""
     data = manifest if isinstance(manifest, dict) else {}
     if "setup_steps" not in data and "setup_command" not in data:
         return _ABSENT
     try:
-        return normalize_setup_steps(data)
+        return normalize_setup_steps(data) or _ABSENT
     except ValueError:
         return ("invalid", json.dumps([data.get("setup_command"), data.get("setup_steps")], sort_keys=True,
                                       default=repr))
