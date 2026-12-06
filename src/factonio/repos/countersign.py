@@ -38,7 +38,7 @@ from .forge import FORGE_ERRORS, entry_checkout, repo_forge, repo_forge_id, repo
 from .publish_merge import VerifyOutcome, local_verify_outcome, record_land, verify_state_outcome
 from .registry import RepoNotFoundError
 
-OWNER_ONLY_ERROR = (
+COUNTERSIGN_OWNER_ONLY_ERROR = (
     "Countersigning a rejected verification round is owner-only: run `hermes factonio countersign` or the Desktop "
     "action outside the factonio worker profile and outside any Kanban worker run (HERMES_KANBAN_TASK)."
 )
@@ -67,7 +67,7 @@ class CountersignUnavailableError(RuntimeError):
 
 def _require_owner() -> None:
     if is_worker_profile():
-        raise CountersignOwnerOnlyError(OWNER_ONLY_ERROR)
+        raise CountersignOwnerOnlyError(COUNTERSIGN_OWNER_ONLY_ERROR)
 
 
 def _registered(repo: Any) -> dict[str, Any]:

@@ -64,6 +64,15 @@ from .git_ops import (
 )
 from .pr_gate import inspect_pr_gate, inspect_stack_gate
 from .publish_merge import inspect_change_gate, land_change, merge_pr, publish_pr
+from .countersign import (
+    COUNTERSIGN_OWNER_ONLY_ERROR,
+    CountersignConflictError,
+    CountersignForgeError,
+    CountersignOwnerOnlyError,
+    CountersignUnavailableError,
+    countersign_change,
+    revoke_countersign,
+)
 from .registry import (
     AGENT_EDITABLE_REPO_FIELDS,
     EDITABLE_REPO_FIELDS,
@@ -79,6 +88,13 @@ from .restack import inspect_pr_patch_id, restack_pr, restack_stack
 from .worktrees import audit_worktrees, prune_safe_worktrees
 
 __all__ = [
+    "COUNTERSIGN_OWNER_ONLY_ERROR",
+    "CountersignConflictError",
+    "CountersignForgeError",
+    "CountersignOwnerOnlyError",
+    "CountersignUnavailableError",
+    "countersign_change",
+    "revoke_countersign",
     "AGENT_EDITABLE_REPO_FIELDS",
     "EDITABLE_REPO_FIELDS",
     "OWNER_ONLY_REPO_FIELDS",

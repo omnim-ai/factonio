@@ -60,11 +60,16 @@ from ..orchestrator import (
 )
 from ..setup.profile_setup import init_factonio_profile, run_doctor
 from ..repos import (
+    CountersignConflictError,
+    CountersignForgeError,
+    CountersignOwnerOnlyError,
+    CountersignUnavailableError,
     RepoNotFoundError,
     add_repo,
     archive_workstream,
     audit_worktrees,
     close_pr,
+    countersign_change,
     inspect_change_gate,
     inspect_stack_gate,
     land_change,
@@ -74,15 +79,8 @@ from ..repos import (
     remove_repo,
     restack_pr,
     restack_stack,
-    update_repo,
-)
-from ..repos.countersign import (
-    CountersignConflictError,
-    CountersignForgeError,
-    CountersignOwnerOnlyError,
-    CountersignUnavailableError,
-    countersign_change,
     revoke_countersign,
+    update_repo,
 )
 from ..foundation.store_kanban import resolve_env_workstream
 from ..trail import (

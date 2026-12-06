@@ -86,7 +86,6 @@ _orchestrator = importlib.import_module(f"{_PKG_NAME}.orchestrator")
 _profile_setup = importlib.import_module(f"{_PKG_NAME}.setup.profile_setup")
 _registries = importlib.import_module(f"{_PKG_NAME}.foundation.registries")
 _repos = importlib.import_module(f"{_PKG_NAME}.repos")
-_repos_countersign = importlib.import_module(f"{_PKG_NAME}.repos.countersign")
 _repos_forge = importlib.import_module(f"{_PKG_NAME}.repos.forge")
 _store_kanban = importlib.import_module(f"{_PKG_NAME}.foundation.store_kanban")
 _summaries = importlib.import_module(f"{_PKG_NAME}.summaries")
@@ -1220,13 +1219,13 @@ def _countersign_call(body: dict[str, Any], entry: dict[str, Any], key: Optional
         if any(k in body for k in ("verify_card_ids", "panel_id", "expected_head_sha")):
             raise _unprocessable("revoke excludes verify_card_ids, panel_id and expected_head_sha.")
         revoke = _require_clean_str(body, "revoke", required=True)
-        return _repos_countersign.revoke_countersign(str(entry["slug"]), change_id, revoke, why=why, actor="human",
+        return _repos.revoke_countersign(str(entry["slug"]), change_id, revoke, why=why, actor="human",
                                                      idempotency_key=key)
     sha = _require_clean_str(body, "expected_head_sha", required=True)
     if "panel_id" in body and body["panel_id"] is not None:
         _require_clean_str(body, "panel_id")
     workstream = _validate_workstream_slug(body["workstream"]) if "workstream" in body else None
-    return _repos_countersign.countersign_change(
+    return _repos.countersign_change(
         str(entry["slug"]), change_id, expected_head_sha=sha, verify_card_ids=body.get("verify_card_ids", []),
         panel_id=body.get("panel_id"), why=why, actor="human", workstream=workstream, idempotency_key=key,
     )
@@ -1242,7 +1241,7 @@ def countersign_route(
     unregistered repo; ``409`` ``{ok: false, error, expected: {verify_card_ids, panel_id}}`` state conflict; ``502``
     forge read failure; ``503`` `trail.db` / `repos.json` unavailable. Nothing is written on any error."""
     if _config.is_worker_profile():
-        raise _forbidden(_repos_countersign.OWNER_ONLY_ERROR)
+        raise _forbidden(_repos.COUNTERSIGN_OWNER_ONLY_ERROR)
     body = _require_json_object(payload)
     if "actor" in body:
         raise _unprocessable("actor is set by the server (always 'human') and must not be supplied.")
@@ -1255,14 +1254,14 @@ def countersign_route(
         raise HTTPException(status_code=404, detail=_scrub_public(f"Repository {repo!r} is not registered."))
     try:
         res = _countersign_call(body, entry, key)
-    except _repos_countersign.CountersignOwnerOnlyError as exc:
+    except _repos.CountersignOwnerOnlyError as exc:
         raise _forbidden(_scrub_public(str(exc))) from exc
-    except _repos_countersign.CountersignConflictError as exc:
+    except _repos.CountersignConflictError as exc:
         raise HTTPException(status_code=409, detail=_scrub_public(
             {"ok": False, "error": str(exc), "expected": exc.expected})) from exc
-    except _repos_countersign.CountersignForgeError as exc:
+    except _repos.CountersignForgeError as exc:
         raise HTTPException(status_code=502, detail=_scrub_public(str(exc))) from exc
-    except _repos_countersign.CountersignUnavailableError as exc:
+    except _repos.CountersignUnavailableError as exc:
         raise HTTPException(status_code=503, detail=_scrub_public(str(exc))) from exc
     except ValueError as exc:
         raise _unprocessable(_scrub_public(str(exc))) from exc
