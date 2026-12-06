@@ -11424,7 +11424,10 @@ function summaryCollapsedHeader(ws) {
   const metaOf = { [workstream]: ws };
   const mode = workstreamMode(workstream, metaOf, [], null);
   const framing = { define: strOrNull(fieldOf(ws.framing, "define")), design: strOrNull(fieldOf(ws.framing, "design")) };
-  const part = { units: plainRecords(ws.units).map(summaryUnit), sharedCards: [], framing };
+  const units = plainRecords(ws.units).map(summaryUnit);
+  if (!Object.hasOwn(ws, "created_at"))
+    units.reverse();
+  const part = { units, sharedCards: [], framing };
   const view = collapsedWorkstreamHeader({ wsState: state, wsCards: [], part, mode, meta: ws, humanBadge: summaryHumanBadge(ws), sharedAttention: ws.shared_attention, strayRunning: ws.has_stray_running === true });
   return {
     workstream,

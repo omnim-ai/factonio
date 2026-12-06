@@ -966,10 +966,15 @@ describe('newest-first sidebar order (Workstreams, Units, summaries)', () => {
       expect(part.prs.map(p => p.key)).toEqual(['pr:acme/api#7', 'pr:acme/api#8', 'pr:acme/api#9'])
     }
   })
-  test('mixed-era summaries render server order verbatim, with or without created_at; the bar still fills oldest → newest', () => {
+  test('mixed-era summaries render server order verbatim, with or without created_at; old ascending and new descending units both fill the bar oldest → newest', () => {
     const rows = [wsum({ workstream: 'acme-api-b', created_at: 10 }), wsum({ workstream: 'acme-api-a', state: 'attention' }), wsum({ workstream: 'acme-api-c', created_at: null, state: 'completed' }), wsum({ workstream: 'acme-api-d', created_at: 'x' as never })]
     for (const f of ['all', 'open']) expect(filterWorkstreamSummaries(rows, f).map(w => summaryCollapsedHeader(w).workstream)).toEqual(['acme-api-b', 'acme-api-a', 'acme-api-c', 'acme-api-d'].filter(t => f === 'all' || t !== 'acme-api-c'))
     expect((canonicalSidebarPayload({ workstreams: rows }).workstreams as WorkstreamSummary[]).map(w => w.workstream)).toEqual(['acme-api-b', 'acme-api-a', 'acme-api-c', 'acme-api-d'])
-    expect(summaryCollapsedHeader(wsum({ planned_units: 3, units: [BUILDING_SU, MERGED_SU] })).view.progress.segments.map(sg => sg.label)).toEqual(['one: Merged', 'two: Building', 'Awaiting build'])
+    // Old gateways omit `created_at` and send units oldest first; new ones send it (even null) with units newest first.
+    const segs = (o: Partial<WorkstreamSummary>) => summaryCollapsedHeader(wsum({ planned_units: 3, ...o })).view.progress.segments.map(sg => [sg.tone, sg.label])
+    const expected = [['ok', 'one: Merged'], ['run', 'two: Building'], ['unspawned', 'Awaiting build']]
+    expect(segs({ units: [MERGED_SU, BUILDING_SU] })).toEqual(expected)
+    expect(segs({ created_at: 10, units: [BUILDING_SU, MERGED_SU] })).toEqual(expected)
+    expect(segs({ created_at: null, units: [BUILDING_SU, MERGED_SU] })).toEqual(expected)
   })
 })
