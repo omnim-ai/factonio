@@ -8,7 +8,7 @@ import { posInt } from './cards'
 import { gateAttentionFallback } from './ci'
 import { formatPhaseModelLabel, normalizeWirePhase, verdictTone } from './formatters'
 import { matchesTrailQuery, renderedMentionsHoldout } from './labels'
-import { countersignNamesCard } from './countersign'
+import { countersignNamesCard, countersignPanelId } from './countersign'
 import { cardAttn, isAttention, isUnresolvedReject } from './workstreams'
 
 export const MAX_NAME_CHARS = 55
@@ -133,9 +133,22 @@ export function unitActivePanels<P extends SummaryPanel>(panels: readonly P[], u
   return panels.filter(x => ids.includes(x.id))
 }
 
-/** The current summaries of all of a Unit's active panels: a passed panel never hides another's rejection. */
-export function unitPanelAttentionSummaries(panelSummaries: unknown, panels: readonly SummaryPanel[], unit: { activePanelIds?: readonly string[] | null }): AttentionLine[] {
-  return unitActivePanels(panels, unit).map(x => panelAttentionSummary(panelSummaries, x)).filter((s): s is AttentionLine => s !== null)
+type PanelUnit = { activePanelIds?: readonly string[] | null; countersign?: TrailDecision | null }
+
+// A Unit's active panels minus the one its owner countersign covers: a settled panel never leads attention.
+const unitUncoveredPanels = <P extends SummaryPanel>(panels: readonly P[], unit: PanelUnit): P[] => {
+  const covered = countersignPanelId(unit.countersign)
+  return unitActivePanels(panels, unit).filter(x => x.id !== covered)
+}
+
+/** The current summaries of a Unit's uncovered active panels: a passed panel never hides another's rejection. */
+export function unitPanelAttentionSummaries(panelSummaries: unknown, panels: readonly SummaryPanel[], unit: PanelUnit): AttentionLine[] {
+  return unitUncoveredPanels(panels, unit).map(x => panelAttentionSummary(panelSummaries, x)).filter((s): s is AttentionLine => s !== null)
+}
+
+/** A collapsed Unit's deterministic fallbacks: its uncovered panels' dissent leads, then its Mechanical Verification lead. */
+export function unitAttentionFallbacks(panels: readonly SummaryPanel[], unit: PanelUnit & { checks?: { lead?: unknown } | null }): unknown[] {
+  return [...unitUncoveredPanels(panels, unit).map(x => x.dissent?.lead), unit.checks?.lead]
 }
 
 /** The Merge Gate hold summary of an unmerged PR unit (`<repo_lower>#<number>`). */
@@ -240,7 +253,7 @@ function currentWorkstreamSummaries(p: WorkstreamSubtitleInput): (AttentionLine 
 // dissent lead while it still disagrees / rejects, then their failing Mechanical Verification lead.
 function currentWorkstreamFallbacks(p: WorkstreamSubtitleInput): unknown[] {
   const open = attentionUnits(p)
-  const dissent = open.flatMap(u => unitActivePanels(p.panels, u).filter(panelIsOpen).map(x => x.dissent?.lead))
+  const dissent = open.flatMap(u => unitUncoveredPanels(p.panels, u).filter(panelIsOpen).map(x => x.dissent?.lead))
   return [...open.map(u => gateAttentionFallback(u.mergeGate)), ...dissent, ...open.map(u => (u.checks?.status === 'fail' ? u.checks.lead : null))]
 }
 

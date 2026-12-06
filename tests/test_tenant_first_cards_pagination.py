@@ -716,6 +716,12 @@ COUNTERSIGN_PARITY: dict[str, tuple[Any, ...]] = {
                       ("countersigned", "Countersigned", "muted", True, False, False), "active"),
     "panel_uncovered": (_cs_cards(v1={"verdict": "pass"}, extra=_CS_PANEL), {}, [_countersign()],
                         ("attention", "Rejected", "bad", False, False, False), "attention"),
+    "covered_panel_mechanical_fail": (
+        _cs_cards(v1={"verdict": "pass"}, extra=_CS_PANEL),
+        {"mechanical_verifications": [{**_CS_GATE, "status": "fail"}],
+         "panel_summaries": {"vp_1": {"headline": "Vendors split on the parser", "detail": "openai rejects."}}},
+        [_countersign(ev={"verify_card_ids": [], "panel_id": "vp_1"})],
+        ("attention", "Blocked", "bad", True, False, False), "attention"),
 }
 
 
@@ -733,6 +739,17 @@ class TestCountersignedUnitState(unittest.TestCase):
                 self.assertEqual(ws["state"], state)
                 settled = unit[0] in ("countersigned", "merged", "running", "gate_wait")
                 self.assertEqual(ws["unresolved_attention"] == 0, settled)
+
+    def test_covered_panel_never_leads_the_attention_subtitle(self):
+        from factonio.metrics.workstream_summary import summarize_workstream
+
+        cards, meta, rows, _, _ = COUNTERSIGN_PARITY["covered_panel_mechanical_fail"]
+        ws = summarize_workstream("acme-api-cs", cards, meta, rows, repos=["acme/api"])
+        self.assertEqual(ws["attention_subtitle"], {"text": "AI checks held", "tone": "bad"})
+        open_panel = summarize_workstream("acme-api-cs", cards, meta, [], repos=["acme/api"])
+        self.assertEqual(open_panel["attention_subtitle"], {"text": "Vendors split on the parser", "tone": "bad"})
+        no_summary = summarize_workstream("acme-api-cs", cards, {**meta, "panel_summaries": {}}, [], repos=["acme/api"])
+        self.assertEqual(no_summary["attention_subtitle"], {"text": "openai reject vs anthropic pass", "tone": "bad"})
 
     def test_covered_cards_leave_unresolved_attention_and_the_subtitle(self):
         from factonio.metrics.workstream_summary import (

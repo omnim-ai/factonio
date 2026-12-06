@@ -895,6 +895,13 @@ def _unit_pr(key: str, cards: Sequence[Card]) -> tuple[Optional[int], str]:
     return (positive_int(pr.get("number")), barrier_str(pr.get("repo")) or "") if pr else (None, "")
 
 
+def _countersign_panel_id(countersign: Optional[Mapping[str, Any]]) -> Optional[str]:
+    """The Verification Panel an owner countersign covers, else ``None`` (Desktop `countersignPanelId`)."""
+    ev = countersign.get("evidence") if countersign else None
+    pid = ev.get("panel_id") if isinstance(ev, Mapping) else None
+    return pid if isinstance(pid, str) and pid else None
+
+
 def build_unit(key: str, cards: list[Card], scope: _Scope, meta: Mapping[str, Any],
                panels: Panels) -> dict[str, Any]:
     """One delivery unit's status facts (``state``/``badge``/``tone``/``merged``/``is_complete`` and holds)."""
@@ -926,6 +933,7 @@ def build_unit(key: str, cards: list[Card], scope: _Scope, meta: Mapping[str, An
         "title": barrier_str(_strip_tag(title_card.get("title"))) or "",
         **status, "merged": merged, "is_complete": _is_complete(status, facts),
         "countersigned": countersign is not None, "countersign_id": countersign.get("id") if countersign else None,
+        "covered_panel_id": _countersign_panel_id(countersign),
         "cards": cards, "panel_ids": panel_ids, "panel_hold": facts["panel_hold"], "checks": checks,
     }
 
@@ -1076,8 +1084,9 @@ def _meta_map(meta: Mapping[str, Any], field: str) -> Mapping[str, Any]:
 
 
 def _open_panels(unit: Mapping[str, Any], panels: Panels) -> list[dict[str, Any]]:
-    """The unit's active governing panels (newest first) that still disagree, reject or are inconclusive."""
-    return [p for pid, p in panels.items() if pid in unit["panel_ids"]
+    """The unit's active governing panels (newest first) that still disagree, reject or are inconclusive, minus
+    the panel its owner countersign covers (settled: it never leads attention)."""
+    return [p for pid, p in panels.items() if pid in unit["panel_ids"] and pid != unit["covered_panel_id"]
             and (p["has_disagreement"] or p["consensus"] in ("reject", "inconclusive"))]
 
 

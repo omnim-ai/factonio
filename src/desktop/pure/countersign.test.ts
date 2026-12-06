@@ -3,7 +3,7 @@ import type { Card, TrailDecision, Unit, WorkstreamPanel } from '../types/domain
 import { COUNTERSIGN_DECISION, countersignCovers, countersignForUnit, countersignNamesCard, countersignRows, countersignedCardIds, fullSha, isRepoPath } from './countersign'
 import type { CountersignTarget } from './countersign'
 import { panelTone } from './panels'
-import { collapsedUnitAttentionSubtitle, collapsedWorkstreamAttentionSubtitle } from './summaries'
+import { collapsedUnitAttentionSubtitle, collapsedWorkstreamAttentionSubtitle, unitAttentionFallbacks, unitPanelAttentionSummaries } from './summaries'
 import { countersignCoverage, effectiveWsState, initiativeState, isAttention, isUnresolvedReject, partitionWorkstreamUnits, statusBucket, withUnitGate, wsState } from './workstreams'
 import { computeWorkstreamPanels } from './panels'
 import { humanDecision, resultTone } from './trail'
@@ -63,7 +63,12 @@ const PARITY: Record<string, [Card[], Record<string, unknown>, TrailDecision[], 
   mechanical_fail_wins: [csCards(), { mechanical_verifications: [{ ...GATE, status: 'fail' }] }, [cs()], ['attention', 'Blocked', 'bad', true, false, false], 'attention'],
   ci_wait_wins: [csCards(), { mechanical_verifications: [{ ...GATE, status: 'pending' }] }, [cs()], ['gate_wait', 'Waiting on CI', 'warn', true, false, false], 'active'],
   panel_covered: [csCards({ v1: { verdict: 'pass' }, extra: PANEL() }), {}, [cs({}, { verify_card_ids: [], panel_id: 'vp_1' })], COVERED, 'active'],
-  panel_uncovered: [csCards({ v1: { verdict: 'pass' }, extra: PANEL() }), {}, [cs()], REJECTED, 'attention']
+  panel_uncovered: [csCards({ v1: { verdict: 'pass' }, extra: PANEL() }), {}, [cs()], REJECTED, 'attention'],
+  covered_panel_mechanical_fail: [
+    csCards({ v1: { verdict: 'pass' }, extra: PANEL() }),
+    { mechanical_verifications: [{ ...GATE, status: 'fail' }], panel_summaries: { vp_1: { headline: 'Vendors split on the parser', detail: 'openai rejects.' } } },
+    [cs({}, { verify_card_ids: [], panel_id: 'vp_1' })], ['attention', 'Blocked', 'bad', true, false, false], 'attention'
+  ]
 }
 
 function partition(cards: Card[], meta: Record<string, unknown>, rows: TrailDecision[], trail: TrailDecision[] = []) {
@@ -230,6 +235,22 @@ describe('Countersigned sidebar copy', () => {
     expect([panelTone(p('reject'), row), panelTone(p('inconclusive'), row), panelTone(p('pass'), row), panelTone(p('reject', 'vp_2'), row), panelTone(p('reject'), null)]).toEqual(['muted', 'muted', 'pass', 'reject', 'reject'])
     expect(humanDecision(COUNTERSIGN_DECISION)).toBe('Rejection countersigned')
     expect([resultTone('countersigned'), resultTone('revoked')]).toEqual(['info', 'warn'])
+  })
+  test('a covered panel never leads the collapsed Workstream or Unit attention subtitle', () => {
+    const [cards, meta, rows] = PARITY.covered_panel_mechanical_fail!
+    const subtitles = (r: TrailDecision[], m: Record<string, unknown> = meta) => {
+      const wsMeta = { ...m, governing_trail: r }
+      const panels = computeWorkstreamPanels(cards, r)
+      const u = partitionWorkstreamUnits(cards, cards, wsMeta, [], panels).units[0]!
+      const unit = collapsedUnitAttentionSubtitle({ open: false, unit: u, wsCards: cards, panelSummaries: unitPanelAttentionSummaries(m.panel_summaries, panels, u), gateSummary: null, fallbacks: unitAttentionFallbacks(panels, u) })
+      return [collapsedWorkstreamAttentionSubtitle({ open: false, state: 'attention', wsCards: cards, meta: wsMeta, units: [u], panels }), unit]
+    }
+    const held = { text: 'AI checks held', tone: 'bad' as const }
+    expect(subtitles(rows)).toEqual([held, held])
+    const split = { text: 'Vendors split on the parser', tone: 'bad' as const }
+    expect(subtitles([])).toEqual([split, split])
+    const dissent = { text: 'openai reject vs anthropic pass', tone: 'bad' as const }
+    expect(subtitles([], { ...meta, panel_summaries: {} })).toEqual([dissent, dissent])
   })
   test('covered checks never lead the collapsed attention subtitles', () => {
     const cards = csCards({ extra: [wire('x', 'verify-behavior', 4, { pr: pr(), status: 'blocked', block_reason: 'Disk full' })] })

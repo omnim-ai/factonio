@@ -84,6 +84,12 @@ export function countersignNamesCard(row: TrailDecision | null | undefined, card
   return arrayOr(ev.verify_card_ids).includes(String(card.id)) || (!!card.panel_id && card.panel_id === ev.panel_id)
 }
 
+/** The Verification Panel an owner countersign covers, else null. */
+export const countersignPanelId = (row: TrailDecision | null | undefined): string | null => {
+  const id = recordOr(row?.evidence).panel_id
+  return typeof id === 'string' && id ? id : null
+}
+
 /** `{card id: countersign}` of the cards each Unit's countersign covers. */
 export function countersignedCardIds(units: readonly { covered: readonly LooseCard[]; countersign: TrailDecision | null }[]): Map<string, TrailDecision> {
   const out = new Map<string, TrailDecision>()

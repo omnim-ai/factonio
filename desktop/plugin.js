@@ -7248,6 +7248,10 @@ function countersignNamesCard(row, card) {
     return false;
   return arrayOr(ev.verify_card_ids).includes(String(card.id)) || !!card.panel_id && card.panel_id === ev.panel_id;
 }
+var countersignPanelId = (row) => {
+  const id = recordOr(row?.evidence).panel_id;
+  return typeof id === "string" && id ? id : null;
+};
 function countersignedCardIds(units) {
   const out = new Map;
   for (const u of units) {
@@ -8418,8 +8422,15 @@ function unitActivePanels(panels, unit) {
   const ids = unit.activePanelIds || [];
   return panels.filter((x) => ids.includes(x.id));
 }
+var unitUncoveredPanels = (panels, unit) => {
+  const covered = countersignPanelId(unit.countersign);
+  return unitActivePanels(panels, unit).filter((x) => x.id !== covered);
+};
 function unitPanelAttentionSummaries(panelSummaries, panels, unit) {
-  return unitActivePanels(panels, unit).map((x) => panelAttentionSummary(panelSummaries, x)).filter((s) => s !== null);
+  return unitUncoveredPanels(panels, unit).map((x) => panelAttentionSummary(panelSummaries, x)).filter((s) => s !== null);
+}
+function unitAttentionFallbacks(panels, unit) {
+  return [...unitUncoveredPanels(panels, unit).map((x) => x.dissent?.lead), unit.checks?.lead];
 }
 function unitGateSummary(gateSummaries, unit) {
   const repo = token(unit.repo);
@@ -8471,7 +8482,7 @@ function currentWorkstreamSummaries(p) {
 }
 function currentWorkstreamFallbacks(p) {
   const open = attentionUnits(p);
-  const dissent = open.flatMap((u) => unitActivePanels(p.panels, u).filter(panelIsOpen).map((x) => x.dissent?.lead));
+  const dissent = open.flatMap((u) => unitUncoveredPanels(p.panels, u).filter(panelIsOpen).map((x) => x.dissent?.lead));
   return [...open.map((u) => gateAttentionFallback(u.mergeGate)), ...dissent, ...open.map((u) => u.checks?.status === "fail" ? u.checks.lead : null)];
 }
 function collapsedWorkstreamAttentionSubtitle(p) {
@@ -15495,7 +15506,7 @@ function unitSubtitle(p) {
     panelSummaries: unitPanelAttentionSummaries(meta?.panel_summaries, p.activePanels, p.unit),
     gateSummary: unitGateSummary(meta?.gate_summaries, p.unit),
     gate: p.unit.mergeGate ?? null,
-    fallbacks: [...p.activePanels.map((x) => x.dissent?.lead), p.unit.checks?.lead]
+    fallbacks: unitAttentionFallbacks(p.activePanels, p.unit)
   });
 }
 function DeliveryUnit(props) {

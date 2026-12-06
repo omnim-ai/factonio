@@ -10,7 +10,7 @@ import { restErrorParts } from '../../pure/repos'
 import type { computeWorkstreamArenas, computeWorkstreamPanels } from '../../pure/panels'
 import { cardsOfStage, defaultUnitStage, flowUrgentPhases, isUnitStage, unitGitKind, unitGitTone } from '../../pure/sidebar'
 import type { UnitStage } from '../../pure/sidebar'
-import { collapsedUnitAttentionSubtitle, unitDisplayTitle, unitGateSummary, unitPanelAttentionSummaries } from '../../pure/summaries'
+import { collapsedUnitAttentionSubtitle, unitAttentionFallbacks, unitDisplayTitle, unitGateSummary, unitPanelAttentionSummaries } from '../../pure/summaries'
 import type { AttentionSubtitle } from '../../pure/summaries'
 import { isAttention, unitAria, withUnitGate } from '../../pure/workstreams'
 import type { partitionWorkstreamUnits } from '../../pure/workstreams'
@@ -189,7 +189,7 @@ function unitSubtitle(p: DeliveryUnitProps): AttentionSubtitle | null {
     panelSummaries: unitPanelAttentionSummaries(meta?.panel_summaries, p.activePanels, p.unit),
     gateSummary: unitGateSummary(meta?.gate_summaries, p.unit),
     gate: p.unit.mergeGate ?? null,
-    fallbacks: [...p.activePanels.map(x => x.dissent?.lead), p.unit.checks?.lead]
+    fallbacks: unitAttentionFallbacks(p.activePanels, p.unit)
   })
 }
 
