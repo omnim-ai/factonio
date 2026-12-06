@@ -438,6 +438,9 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
         self.assertEqual((type(wall), type(active)), (int, int), "finite JSON numbers never overflow")
         self.assertEqual((wall, active), (10**400 - 1000, 2 * int(1e308)))
         self.assertEqual(completion_durations(huge[:1], [late]), (int(1e308) - 1000, int(1e308)))
+        for start in (2**53 + 1, 10**400):  # the start stays exact: never rounded through float
+            exact = [{"created_at": start, "completed_at": start + 2}, {"created_at": start + 1, "completed_at": start}]
+            self.assertEqual(completion_durations(exact, [])[0], 2, repr(start))
 
     def test_completion_fields_only_on_completed_workstreams(self):
         merged = [{"decision": "land_change", "result": "merged", "is_superseded": False, "ts": "1970-01-01T00:00:40Z"}]
@@ -462,6 +465,10 @@ class TestWorkstreamSummaryCore(unittest.TestCase):
         big = self._ws(huge, {"mode": "investigate", "read_only": True}, workstream="acme-api-inv")
         self.assertEqual((big["state"], big["completion_wall_seconds"], big["completion_active_seconds"]),
                          ("completed", int(1e308) - 100, 2 * int(1e308)))
+        exact = self._ws([_wire("i", "investigate", at=2**53 + 1, completed_at=2**53 + 3)],
+                         {"mode": "investigate", "read_only": True}, workstream="acme-api-inv")
+        self.assertEqual((exact["state"], exact["completion_wall_seconds"], exact["created_at"]),
+                         ("completed", 2, float(2**53 + 1)), "exact wall; the created_at projection is unchanged")
 
     def test_repo_prefers_resolved_meta_then_normalized_longest_prefix(self):
         cards = [_wire("d", "define", at=1)]

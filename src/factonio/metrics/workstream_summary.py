@@ -1321,12 +1321,13 @@ def _landing_ms(row: Any) -> Optional[int]:
 
 
 def _wall_seconds(cards: Sequence[Card], trail_rows: Sequence[Any]) -> Optional[int]:
-    start = _created_at(cards)
+    # Exact start (not `_created_at`, whose float projection rounds integers above 2**53 and overflows on 10**400).
+    start = min((t for c in cards if (t := _positive_seconds(c.get("created_at"))) is not None), default=None)
     ends = [t * 1000 for c in cards if (t := _positive_seconds(c.get("completed_at"))) is not None]
     ends += [Fraction(ms) for row in trail_rows if (ms := _landing_ms(row)) is not None]
     if start is None or not ends:
         return None
-    return math.floor(max(Fraction(0), max(ends) - Fraction(start) * 1000) / 1000)
+    return math.floor(max(Fraction(0), max(ends) - start * 1000) / 1000)
 
 
 def completion_durations(cards: Sequence[Card], trail_rows: Optional[Sequence[Any]]
