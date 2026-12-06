@@ -745,10 +745,10 @@ def validate_setup_cwd(value: Any, label: str) -> str:
 
 
 def validate_setup_steps(value: Any) -> list[dict[str, Any]]:
-    """The schema-v3 ``setup_steps``: 1..`MAX_SETUP_STEPS` objects of exactly ``{cwd, argv}`` (an argv list, never a
-    shell string), returned in order with fresh copies."""
-    if not isinstance(value, list) or not value or len(value) > MAX_SETUP_STEPS:
-        raise ValueError(f"setup_steps must be a non-empty list of at most {MAX_SETUP_STEPS} {{cwd, argv}} objects; "
+    """The schema-v3 ``setup_steps``: 0..`MAX_SETUP_STEPS` objects of exactly ``{cwd, argv}`` (an argv list, never a
+    shell string), returned in order with fresh copies; ``[]`` declares no setup, like an omitted key."""
+    if not isinstance(value, list) or len(value) > MAX_SETUP_STEPS:
+        raise ValueError(f"setup_steps must be a list of at most {MAX_SETUP_STEPS} {{cwd, argv}} objects; "
                          f"got {value!r}")
     steps: list[dict[str, Any]] = []
     for idx, step in enumerate(value):

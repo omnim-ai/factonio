@@ -841,7 +841,8 @@ class TestV3FieldValidation(unittest.TestCase):
         steps = [{"cwd": ".", "argv": ["  Npm", "ci "]}, {"cwd": "web/app", "argv": ["make", "x y"]}]
         self.assertEqual(hs.validate_setup_steps(steps), steps)
         self.assertIsNot(hs.validate_setup_steps(steps)[0], steps[0])
-        for bad in (None, [], "make deps", [["make"]], [{"argv": ["x"]}], [{"cwd": ".", "argv": "make deps"}],
+        self.assertEqual(hs.validate_setup_steps([]), [])
+        for bad in (None, {}, "make deps", [["make"]], [{"argv": ["x"]}], [{"cwd": ".", "argv": "make deps"}],
                     [{"cwd": ".", "argv": ["x"], "shell": True}], [{"cwd": ".", "argv": ["x"]}] * 33):
             self.assertRaises(ValueError, hs.validate_setup_steps, bad)
         for cwd in ("", "/abs", "../up", "a/../b", "a/", "./a", ".git", ".git/hooks", ".factonio", ".factonio/x",
@@ -851,7 +852,7 @@ class TestV3FieldValidation(unittest.TestCase):
         for argv in ([], [""], ["  "], ["a", 1], ["a\x00"], ["\ud800"], [None]):
             with self.assertRaisesRegex(ValueError, r"setup_steps\[0\]\.argv"):
                 hs.validate_setup_steps([{"cwd": ".", "argv": argv}])
-        self.assert_invalid("setup_steps", None, "setup_steps must be a non-empty list")
+        self.assert_invalid("setup_steps", None, "setup_steps must be a list of at most 32 {cwd, argv} objects")
 
     def test_watched_files(self) -> None:
         self.assertEqual(hs.validate_watched_files([" Makefile", "ci/**", "docs/"]), ["Makefile", "ci/**", "docs/"])

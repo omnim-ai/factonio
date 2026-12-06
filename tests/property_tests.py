@@ -58,6 +58,7 @@ render = _load("trail.render")
 harness = _load("harness")
 harness_schema = _load("harness.schema")
 harness_profiles = _load("harness.profiles")
+harness_detect = _load("harness.detect")
 _load("adapters.stacks").register_builtin_stack_packs()  # the synthetic package never runs `__init__` registration
 verification = _load("verification.panel")
 formal = _load("verification.formal")
@@ -1807,6 +1808,48 @@ class TestPolyglotProperties(unittest.TestCase):
         import shlex
 
         self.assertEqual(shlex.split(f"cd {harness_profiles.posix_quote(word)}"), ["cd", word])
+
+
+# A source file per scanned extension carrying a route and a CLI name every scanner reports outside hidden dirs.
+HIDDEN_SOURCES = {
+    "s.py": "@app.get('/py')\ndef f():\n    pass\n\nsub.add_parser('pycli')\n",
+    "s.ts": "app.post('/ts', h)\n", "route.ts": "export {}\n", "main.go": 'http.HandleFunc("/go", h)\nUse: "gocli"\n',
+    "lib.rs": '#[get("/rs")]\n#[command(name = "rscli")]\n', "r.rb": "get '/rb'\n", "A.java": '@GetMapping("/j")\n',
+    "h.c": "int x;\n", "m.php": "<?php\n",
+}
+HIDDEN_DIR = st.text(alphabet="abcdefxyz", min_size=1, max_size=4).map(lambda s: "." + s)
+HIDDEN_PATH = st.tuples(st.lists(SEGMENT, max_size=2), HIDDEN_DIR, st.lists(SEGMENT, max_size=2),
+                        st.sampled_from(sorted(HIDDEN_SOURCES))).map(lambda t: "/".join([*t[0], t[1], *t[2], t[3]]))
+
+
+class TestHiddenScanPathProperties(unittest.TestCase):
+    @BOUNDED
+    @given(dirs=st.lists(st.one_of(SEGMENT, HIDDEN_DIR), max_size=4), name=st.sampled_from(sorted(HIDDEN_SOURCES)))
+    def test_hidden_means_a_dot_directory_component(self, dirs: list[str], name: str) -> None:
+        rel = "/".join([*dirs, "." + name])
+        self.assertEqual(harness_detect.is_hidden_scan_path(rel), any(d.startswith(".") for d in dirs))
+
+    @BOUNDED
+    @given(paths=st.lists(HIDDEN_PATH, min_size=1, max_size=6, unique=True), go_mod=st.booleans())
+    def test_hidden_dir_files_never_yield_stacks_or_surfaces(self, paths: list[str], go_mod: bool) -> None:
+        root = Path(tempfile.mkdtemp(prefix="factonio-hidden-"))
+        try:
+            for rel in paths:
+                (root / rel).parent.mkdir(parents=True, exist_ok=True)
+                (root / rel).write_text(HIDDEN_SOURCES[rel.rsplit("/", 1)[-1]], encoding="utf-8")
+            if go_mod:
+                (root / "go.mod").write_text("module example.com/x\n", encoding="utf-8")
+            routes: dict[str, str] = {}
+            cli: dict[str, str] = {}
+            langs: list[str] = []
+            sources = harness_detect.profile_scan_sources(root, sorted(paths), routes, cli, langs.append)
+            self.assertEqual((routes, cli, langs), ({}, {}, []))
+            self.assertEqual(sources, sorted(paths))
+            profile = harness_detect.detect_repo_profile(root)
+            self.assertEqual(profile["stack"], ["go"] if go_mod else [])
+            self.assertEqual((profile["secondary_stacks"], profile["routes"], profile["cli_commands"]), ([], [], []))
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
 
 
 JSON_VALUES = st.recursive(

@@ -599,12 +599,37 @@ class TestSurfaceDiscovery(unittest.TestCase):
                           "@app.command()\n@other\nasync def serve():\n    pass\n",
             "cmd/root.go": 'var rootCmd = &cobra.Command{\n\tUse: "deploy [flags]",\n}\n',
             "src/main.rs": '#[derive(Parser)]\n#[command(version, name = "rtool", about)]\nstruct Cli {}\n'
-                           'let m = Command::new("legacy");\n',
+                           'let sh = Command::new("/bin/sh");\nlet m = Command::new("legacy");\n'
+                           '.subcommand(clap::Command::new("sub"))\n.subcommand(SubCommand::with_name("old"))\n'
+                           '.subcommand(Command::new("-bad"))\n#[command(name = "a b")]\n',
             "tests/test_cli.py": "@app.command()\ndef hidden():\n    pass\n",
         }
         with isolated_hermes_home() as home:
             profile = _profile(_repo(home, "clis", files, git=False))
-        self.assertEqual(profile["cli_commands"], ["deploy", "legacy", "rtool", "serve", "sync-all"])
+        self.assertEqual(profile["cli_commands"], ["deploy", "old", "rtool", "serve", "sub", "sync-all"])
+
+
+    def test_js_template_interpolated_routes_are_dropped(self) -> None:
+        files = {"server.ts": "app.get(`/users/${id}`, h)\nrouter.post(`${base}/x`, h)\napp.get(`/ok`, h)\n"
+                              "app.delete('/items/:id', h)\n"}
+        with isolated_hermes_home() as home:
+            profile = _profile(_repo(home, "tpl", files, git=False))
+        self.assertEqual(profile["routes"], ["DELETE /items/:id", "GET /ok"])
+
+    def test_go_cmd_dirs_with_package_main_are_cli_commands(self) -> None:
+        main = "// Command x.\npackage main\n\nfunc main() {}\n"
+        files = {
+            "go.mod": "module example.com/x\n", "cmd/tzs/flags.go": "package main\n", "cmd/tzs/a_test.go": main,
+            "cmd/lib/lib.go": "package lib\n", "cmd/onlytest/x_test.go": main, "cmd/deep/sub/main.go": main,
+            "cmd/README.md": "package main\n", "cmd/-bad/main.go": main, "internal/cmd/inner/main.go": main,
+            "go.work": "go 1.22\n\nuse (\n\t.\n\t./svc\n)\n", "svc/go.mod": "module example.com/svc\n",
+            "svc/cmd/svcctl/main.go": main, "other/cmd/stray/main.go": main,
+        }
+        with isolated_hermes_home() as home:
+            profile = _profile(_repo(home, "gocmd", files))
+            no_root = _profile(_repo(home, "work", {k: v for k, v in files.items() if k != "go.mod"}))
+        self.assertEqual(profile["cli_sources"], {"svcctl": "svc/cmd/svcctl/main.go", "tzs": "cmd/tzs/flags.go"})
+        self.assertEqual(no_root["cli_sources"], {"svcctl": "svc/cmd/svcctl/main.go"})
 
 
 class TestUncappedGitDiscovery(unittest.TestCase):

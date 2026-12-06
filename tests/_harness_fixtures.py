@@ -106,6 +106,13 @@ def approval_stubbed(setup: Callable[[], None]) -> Callable[[], None]:
     return setup_module
 
 
+def as_v2_manifest(data: dict[str, Any], **fields: Any) -> dict[str, Any]:
+    """``data`` (an init-written v3 manifest) downgraded to schema v2: the v3-only keys init emits are dropped."""
+    from factonio.harness.schema import V3_ONLY_MANIFEST_KEYS
+
+    return {**{k: v for k, v in data.items() if k not in V3_ONLY_MANIFEST_KEYS}, "schema_version": 2, **fields}
+
+
 def _harnessed_repo(home: Path) -> Path:
     """`_make_repo` plus a committed `.factonio/` harness with two required no-op hooks (`arch`, `props`)."""
     from factonio.harness import bootstrap_verify_harness

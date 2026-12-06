@@ -299,6 +299,26 @@ class TestScaffoldedBootstrap(unittest.TestCase):
                 self.assertTrue(all(h["optional"] for h in hooks.values()), stack)
                 self.assertEqual(res["scaffolded_files"], [])
 
+    def test_stray_extension_files_never_add_python_c_or_node_gates(self):
+        from factonio.harness import bootstrap_verify_harness
+        from factonio.harness.detect import phases_for
+
+        strays = {"scripts/gen.py": "print(1)\n", "native/x.c": "int x;\n", "web/tool.mjs": "export {}\n",
+                  ".agents/skills/s.py": "p.add_parser(\"bogus\")\n"}
+        with isolated_hermes_home() as home, _which(True):
+            plain = bootstrap_verify_harness(str(_new_repo(home, GO_FILES, name="plain")), dry_run=True)
+            res = bootstrap_verify_harness(str(_new_repo(home, {**GO_FILES, **strays}, name="strays")), dry_run=True)
+        self.assertEqual(res["scaffolded_files"], [])
+        self.assertEqual((res["manifest"]["stack"], res["profile"]["secondary_stacks"]),
+                         (["go"], ["cpp", "python", "node"]))
+        self.assertEqual(res["profile"]["stack_profiles"], ["go"])
+        self.assertEqual(res["manifest"]["hooks"], plain["manifest"]["hooks"])
+        self.assertFalse(any(not h["optional"] for h in res["manifest"]["hooks"]))
+        self.assertEqual(res["manifest"]["phases"]["doctor"], plain["manifest"]["phases"]["doctor"])
+        self.assertEqual(phases_for(res["profile"])["doctor"], ["git --version", "go version"])
+        self.assertEqual(res["manifest"]["cache_env"], plain["manifest"]["cache_env"])
+        self.assertEqual(res["manifest"]["discovered_surfaces"]["cli_commands"], [])
+
     def test_configured_native_checks_stay_optional_with_a_promotion_note(self):
         from factonio import harness
         from factonio.harness import bootstrap_verify_harness
