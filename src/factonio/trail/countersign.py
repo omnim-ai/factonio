@@ -27,7 +27,6 @@ from .store import enrich, query_trail_ro, read_trail_snapshot, resolve_db_path,
 
 COUNTERSIGN_DECISION = "countersign_rejection"
 COUNTERSIGN_ACTORS = ("cli", "human")
-COUNTERSIGN_RESULTS = ("countersigned", "revoked")
 COUNTERSIGN_SCHEMA_VERSION = 1
 COUNTERSIGN_FORGES = ("github", "gitlab", "local")
 COUNTERSIGN_VERDICTS = ("reject", "inconclusive")
