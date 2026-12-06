@@ -3,7 +3,7 @@
 ``GET /repos`` / ``PATCH /repos/{slug}`` ``gate_verify_on_ci`` (set, clear, 422 without mutating ``repos.json``)
 and the read-only, barrier-scrubbed ``workstreams[workstream].mechanical_verifications`` on ``GET /cards``. The Desktop
 half (pure contracts, rendered pipeline, Repositories CI pre-gate field, Decision Trail pills) lives in
-``desktop-src/test/mechanical-verify-dashboard.test.tsx`` (``bun run desktop:test``).
+``src/desktop/test/mechanical-verify-dashboard.test.tsx`` (``bun run desktop:test``).
 """
 
 from __future__ import annotations

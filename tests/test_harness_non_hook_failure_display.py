@@ -3,7 +3,7 @@
 Exercises the public GET /cards HTTP API (``mechanical_verifications``) on a failing receipt where all 19 hooks
 pass (``hooks_ok: true``) while ``read_only_probes_ok: false``, plus a historical schema-v1 receipt carrying script counts.
 The Desktop half (``resolveUnitMechanicalVerify``, ``checkValues``, ``checkCheckGroupRows``) lives in
-``desktop-src/test/mechanical-verify-dashboard.test.tsx``.
+``src/desktop/test/mechanical-verify-dashboard.test.tsx``.
 """
 
 from __future__ import annotations

@@ -13,7 +13,7 @@ import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 
 const ROOT = resolve(dirname(import.meta.path), "..");
-const PURE_SOURCE_RE = /^desktop-src\/pure\/[^/]+\.ts$/;
+const PURE_SOURCE_RE = /^src\/desktop\/pure\/[^/]+\.ts$/;
 const TEST_RE = /\.test\.ts$/;
 export const MIN_KILL_RATE = 80;
 
@@ -35,34 +35,34 @@ interface Gate {
 export const GATES: Readonly<Record<string, Gate>> = {
   typecheck: {
     commands: [{ bin: "tsrs", args: ["--noEmit", "-p", "tsconfig.json"] }],
-    inputs: ["package.json", "tsconfig.json", "desktop-src", "scripts"],
+    inputs: ["package.json", "tsconfig.json", "src/desktop", "scripts"],
   },
   lint: {
-    commands: [{ bin: "oxlint", args: ["-c", ".oxlintrc.json", "--deny-warnings", "desktop-src", "scripts"] }],
-    inputs: [".oxlintrc.json", "desktop-src", "scripts"],
+    commands: [{ bin: "oxlint", args: ["-c", ".oxlintrc.json", "--deny-warnings", "src/desktop", "scripts"] }],
+    inputs: [".oxlintrc.json", "src/desktop", "scripts"],
   },
   arch: {
     commands: [
-      { bin: "depcruise", args: ["--config", ".dependency-cruiser.cjs", "desktop-src"] },
+      { bin: "depcruise", args: ["--config", ".dependency-cruiser.cjs", "src/desktop"] },
       // @hermes/plugin-sdk type-only vs runtime imports, which depcruise cannot resolve.
       { bin: "bun", args: ["scripts/desktop-sdk-imports.ts"] },
     ],
-    inputs: [".dependency-cruiser.cjs", "package.json", "tsconfig.json", "desktop-src", "scripts/desktop-sdk-imports.ts"],
+    inputs: [".dependency-cruiser.cjs", "package.json", "tsconfig.json", "src/desktop", "scripts/desktop-sdk-imports.ts"],
   },
   test: {
-    commands: [{ bin: "bun", args: ["test", "desktop-src/pure", "desktop-src/test", "scripts"] }],
-    inputs: ["package.json", "tsconfig.json", "desktop-src", "scripts"],
+    commands: [{ bin: "bun", args: ["test", "src/desktop/pure", "src/desktop/test", "scripts"] }],
+    inputs: ["package.json", "tsconfig.json", "src/desktop", "scripts"],
   },
   health: {
     commands: [{
       bin: "jscpd",
       args: [
-        "desktop-src", "--threshold", "5", "--format", "typescript,tsx", "--formats-exts", "typescript:ts;tsx:tsx",
-        "--ignore", "**/*.test.ts,**/*.test.tsx,desktop-src/test/**", "--max-lines", "100000", "--max-size", "10mb", "--reporters", "console",
+        "src/desktop", "--threshold", "5", "--format", "typescript,tsx", "--formats-exts", "typescript:ts;tsx:tsx",
+        "--ignore", "**/*.test.ts,**/*.test.tsx,src/desktop/test/**", "--max-lines", "100000", "--max-size", "10mb", "--reporters", "console",
         "--output", "jscpd-report",
       ],
     }],
-    inputs: ["desktop-src"],
+    inputs: ["src/desktop"],
     stage: true,
   },
 };
@@ -145,7 +145,7 @@ export interface LineRange {
 }
 
 /** `--all` targets: the `mutate` globs of stryker.config.mjs. */
-export const ALL_MUTATE_SPECS: readonly string[] = ["desktop-src/pure/*.ts", "!desktop-src/pure/*.test.ts"];
+export const ALL_MUTATE_SPECS: readonly string[] = ["src/desktop/pure/*.ts", "!src/desktop/pure/*.test.ts"];
 
 /** Fail closed on refs git could read as an option or that differ from their trimmed form. */
 export function validateBaseRef(base: string): string {
@@ -194,6 +194,33 @@ export function parseNameStatusZ(raw: string): { added: string[]; modified: stri
   }
   const newFiles = pureTargets(added);
   return { added: newFiles, modified: pureTargets(modified).filter(p => !newFiles.includes(p)) };
+}
+
+const LEGACY_PURE_PREFIX = "desktop-src/pure/";
+const PURE_PREFIX = "src/desktop/pure/";
+
+/**
+ * Production pure files that `git diff --name-status -z -M100% --diff-filter=R` reports as exact (`R100`)
+ * relocations from `desktop-src/pure/<f>.ts` to `src/desktop/pure/<f>.ts` (same basename); every other
+ * rename is ignored. Truncated output or a non-rename status throws.
+ */
+export function exactRelocations(raw: string): string[] {
+  const tokens = raw.split("\0");
+  const moved: string[] = [];
+  let i = 0;
+  while (i < tokens.length) {
+    const status = tokens[i] ?? "";
+    if (status === "") {
+      i += 1;
+      continue;
+    }
+    if (!/^R\d+$/.test(status)) throw new Error(`unexpected git diff --diff-filter=R entry: ${JSON.stringify(status)}`);
+    const source = token(tokens, i + 1);
+    const dest = token(tokens, i + 2);
+    if (status === "R100" && dest.startsWith(PURE_PREFIX) && source === LEGACY_PURE_PREFIX + dest.slice(PURE_PREFIX.length)) moved.push(dest);
+    i += 3;
+  }
+  return pureTargets(moved);
 }
 
 const HUNK_RE = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@(?:\s|$)/gm;
@@ -275,17 +302,33 @@ function changedLineTargets(file: string, mergeBase: string, root: string): stri
   return formatMutateTargets(file, parseHunkRanges(diff));
 }
 
+/** True when `file` has no index or working-tree change against HEAD (`git diff --quiet` exit 0). */
+function unchangedSinceHead(file: string, root: string): boolean {
+  const args = ["--no-optional-locks", "--literal-pathspecs", "diff", "--quiet", "--no-ext-diff", "--no-textconv", "HEAD", "--", file];
+  const proc = Bun.spawnSync(["git", ...args], { cwd: root, env: gitEnv(), stdin: "ignore", stdout: "ignore", stderr: "pipe" });
+  if (proc.exitCode === 0 || proc.exitCode === 1) return proc.exitCode === 0;
+  throw new Error(`git ${args.join(" ")} failed: ${proc.stderr.toString().trim()}`);
+}
+
+/** Committed exact `desktop-src/pure/` -> `src/desktop/pure/` relocations with no later index, working-tree or untracked change. */
+function untouchedRelocations(mergeBase: string, untracked: readonly string[], root: string): Set<string> {
+  const raw = git(["diff", "--name-status", "-z", "--no-relative", "-M100%", "--diff-filter=R", mergeBase, "HEAD", "--", "desktop-src/pure", "src/desktop/pure"], root);
+  return new Set(exactRelocations(raw).filter(f => !untracked.includes(f) && unchangedSinceHead(f, root)));
+}
+
 /**
  * Stryker `--mutate` specs for the pure-core changes since merge-base(base, HEAD), working tree included:
- * changed line ranges of modified files, whole files for added, renamed and untracked ones.
+ * changed line ranges of modified files, whole files for added, renamed and untracked ones. Byte-identical
+ * committed relocations from `desktop-src/pure/` (see `exactRelocations`) carry no change and are skipped.
  */
 export function changedPureTargets(base: string, root: string = ROOT): string[] {
   const mergeBase = git(["merge-base", validateBaseRef(base), "HEAD"], root).trim();
-  const status = parseNameStatusZ(git(["diff", "--name-status", "-z", "--no-relative", "--no-renames", "--diff-filter=ACMR", mergeBase, "--", "desktop-src/pure"], root));
-  const untracked = git(["ls-files", "-z", "--others", "--exclude-standard", "--", "desktop-src/pure"], root).split("\0");
-  const onDisk = (p: string): boolean => existsSync(join(root, p));
-  const full = new Set(pureTargets([...status.added, ...untracked]).filter(onDisk));
-  const files = pureTargets([...full, ...status.modified]).filter(onDisk);
+  const status = parseNameStatusZ(git(["diff", "--name-status", "-z", "--no-relative", "--no-renames", "--diff-filter=ACMR", mergeBase, "--", "src/desktop/pure"], root));
+  const untracked = git(["ls-files", "-z", "--others", "--exclude-standard", "--", "src/desktop/pure"], root).split("\0");
+  const relocated = untouchedRelocations(mergeBase, untracked, root);
+  const mutatable = (p: string): boolean => existsSync(join(root, p)) && !relocated.has(p);
+  const full = new Set(pureTargets([...status.added, ...untracked]).filter(mutatable));
+  const files = pureTargets([...full, ...status.modified]).filter(mutatable);
   return files.flatMap(file => (full.has(file) ? formatMutateTargets(file, "full") : changedLineTargets(file, mergeBase, root)));
 }
 
@@ -364,11 +407,11 @@ function mutation(all: boolean, base: string): number {
   const mode = all ? "all" : "changed";
   const targets = all ? undefined : changedPureTargets(base);
   if (targets !== undefined && targets.length === 0) {
-    console.log(JSON.stringify({ gate: "mutation", mode, base, ok: true, mutated: [], skipped: "no changed desktop-src/pure/*.ts lines" }));
+    console.log(JSON.stringify({ gate: "mutation", mode, base, ok: true, mutated: [], skipped: "no changed src/desktop/pure/*.ts lines" }));
     return 0;
   }
   const modules = localNodeModules() ?? cachedNodeModules();
-  const inputs = ["package.json", "tsconfig.json", "stryker.config.mjs", "desktop-src"];
+  const inputs = ["package.json", "tsconfig.json", "stryker.config.mjs", "src/desktop"];
   const { code, summary } = withStage(inputs, modules, stage => strykerRun(targets, modules, stage));
   if (summary === undefined) {
     console.error(`desktop-gate: Stryker produced no mutation report (exit ${code})`);

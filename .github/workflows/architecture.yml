@@ -73,7 +73,7 @@ jobs:
         run: |
           changed=$(git diff --name-only "$BASE...HEAD")
           trigger=""
-          if grep -qE '^(plugin\.yaml|__init__\.py|dashboard/plugin_api\.py|ports\.py|registries\.py|store_kanban\.py|trail/store\.py|summaries/store\.py|desktop-src/index\.tsx|\.dependency-cruiser\.cjs)$' <<<"$changed"; then
+          if grep -qE '^(plugin\.yaml|__init__\.py|dashboard/plugin_api\.py|ports\.py|registries\.py|store_kanban\.py|trail/store\.py|summaries/store\.py|src/desktop/index\.tsx|\.dependency-cruiser\.cjs)$' <<<"$changed"; then
             trigger="a C4 Level 2 container, store or seam file changed"
           elif grep -qxF 'tests/test_architecture_invariants.py' <<<"$changed"; then
             base_src="$RUNNER_TEMP/arch-invariants-base.py"

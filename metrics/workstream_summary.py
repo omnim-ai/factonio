@@ -1,6 +1,6 @@
 """Pure core of the workstream-first sidebar summary (`GET /workstreams`): zero I/O.
 
-Mirrors the Desktop sidebar's collapsed-workstream projection (`desktop-src/pure/workstreams.ts`, `panels.ts`,
+Mirrors the Desktop sidebar's collapsed-workstream projection (`src/desktop/pure/workstreams.ts`, `panels.ts`,
 `publish.ts`, `checks.ts`, `summaries.ts`, `sidebar.ts`) over one workstream's serialized Thread Cards, its
 `GET /cards` ``workstreams[workstream]`` meta and its `trail.db` rows, so a collapsed workstream renders exactly as
 it would from its full card set. It also owns the delivery-unit key and unit-scoped attention rules shared

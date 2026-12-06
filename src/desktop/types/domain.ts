@@ -3,7 +3,7 @@
 // REST payloads come from Factonio's own backend (`dashboard/plugin_api.py`), but every consumer
 // still normalises them defensively at runtime (`typeof` / `Array.isArray` guards, `?? {}`
 // fallbacks): a stale backend or a hand-edited store must degrade to an empty state, never throw.
-// Wire fields are therefore optional and nullable; view models derived by `desktop-src/pure/`
+// Wire fields are therefore optional and nullable; view models derived by `src/desktop/pure/`
 // are exact.
 
 /** Any JSON value as decoded by `ctx.rest` (no `undefined`, no functions). */

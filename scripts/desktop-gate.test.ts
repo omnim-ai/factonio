@@ -9,6 +9,7 @@ import {
   MIN_KILL_RATE,
   type MutationSummary,
   changedPureTargets,
+  exactRelocations,
   formatMutateTargets,
   main,
   mergeLineRanges,
@@ -34,25 +35,25 @@ const summary = (killed: number, total: number): MutationSummary => ({
 describe("constants", () => {
   test("full-mode specs and the kill-rate floor are pinned", () => {
     expect(MIN_KILL_RATE).toBe(80);
-    expect([...ALL_MUTATE_SPECS]).toEqual(["desktop-src/pure/*.ts", "!desktop-src/pure/*.test.ts"]);
+    expect([...ALL_MUTATE_SPECS]).toEqual(["src/desktop/pure/*.ts", "!src/desktop/pure/*.test.ts"]);
   });
 });
 
 describe("pureTargets", () => {
-  test("keeps only production desktop-src/pure/*.ts files, sorted and unique", () => {
+  test("keeps only production src/desktop/pure/*.ts files, sorted and unique", () => {
     expect(
       pureTargets([
-        "desktop-src/pure/b.ts",
-        "desktop-src/pure/a.ts",
-        "desktop-src/pure/b.ts",
-        "desktop-src/pure/a.test.ts",
-        "desktop-src/pure/sub/c.ts",
-        "desktop-src/api/x.ts",
-        "desktop-src/pure/d.tsx",
-        "xdesktop-src/pure/e.ts",
+        "src/desktop/pure/b.ts",
+        "src/desktop/pure/a.ts",
+        "src/desktop/pure/b.ts",
+        "src/desktop/pure/a.test.ts",
+        "src/desktop/pure/sub/c.ts",
+        "src/desktop/api/x.ts",
+        "src/desktop/pure/d.tsx",
+        "xsrc/desktop/pure/e.ts",
         "",
       ]),
-    ).toEqual(["desktop-src/pure/a.ts", "desktop-src/pure/b.ts"]);
+    ).toEqual(["src/desktop/pure/a.ts", "src/desktop/pure/b.ts"]);
   });
 });
 
@@ -67,35 +68,68 @@ describe("validateBaseRef", () => {
   });
 });
 
+describe("exactRelocations", () => {
+  const LEGACY = "desktop-src/pure/cards.ts";
+  test("keeps exact same-basename relocations from desktop-src/pure/ into src/desktop/pure/, sorted and unique", () => {
+    const raw = ["R100", "desktop-src/pure/b.ts", "src/desktop/pure/b.ts", "R100", LEGACY, CARDS, "R100", LEGACY, CARDS, ""].join("\0");
+    expect(exactRelocations(raw)).toEqual(["src/desktop/pure/b.ts", CARDS]);
+  });
+  test("ignores partial, renamed, cross-layer, nested, test and out-of-tree relocations", () => {
+    for (const [status, from, to] of [
+      ["R099", LEGACY, CARDS],
+      ["R100", LEGACY, "src/desktop/pure/other.ts"],
+      ["R100", "src/desktop/pure/old.ts", CARDS],
+      ["R100", "desktop-src/api/cards.ts", CARDS],
+      ["R100", "xdesktop-src/pure/cards.ts", CARDS],
+      ["R100", "desktop-src/pure/sub/a.ts", "src/desktop/pure/sub/a.ts"],
+      ["R100", "desktop-src/pure/a.test.ts", "src/desktop/pure/a.test.ts"],
+      ["R100", "desktop-src/pure/a.tsx", "src/desktop/pure/a.tsx"],
+      ["R100", "desktop-src/api/a.ts", "src/desktop/api/a.ts"],
+      ["R100", "desktop-src/pure/a.ts", "x/src/desktop/pure/a.ts"],
+    ] as const) {
+      expect(exactRelocations([status, from, to, ""].join("\0"))).toEqual([]);
+    }
+  });
+  test("empty output has no relocations", () => {
+    expect(exactRelocations("")).toEqual([]);
+    expect(exactRelocations("\0")).toEqual([]);
+  });
+  test("non-rename statuses and truncated entries fail closed", () => {
+    for (const raw of ["M\0src/desktop/pure/a.ts\0", "A\0src/desktop/pure/a.ts\0", "C100\0a\0b\0", "R\0a\0b\0x", "R100\0" + LEGACY + "\0", "R100\0" + LEGACY, "R100", "R10a\0a\0b\0"]) {
+      expect(() => exactRelocations(raw)).toThrow();
+    }
+  });
+});
+
 describe("parseNameStatusZ", () => {
   test("classifies modified, added, renamed and copied entries", () => {
     const raw = [
-      "M", "desktop-src/pure/cards.ts",
-      "A", "desktop-src/pure/new.ts",
-      "R100", "desktop-src/pure/old.ts", "desktop-src/pure/renamed.ts",
-      "C075", "desktop-src/pure/cards.ts", "desktop-src/pure/copy.ts",
-      "T", "desktop-src/pure/typed.ts",
-      "D", "desktop-src/pure/gone.ts",
+      "M", "src/desktop/pure/cards.ts",
+      "A", "src/desktop/pure/new.ts",
+      "R100", "src/desktop/pure/old.ts", "src/desktop/pure/renamed.ts",
+      "C075", "src/desktop/pure/cards.ts", "src/desktop/pure/copy.ts",
+      "T", "src/desktop/pure/typed.ts",
+      "D", "src/desktop/pure/gone.ts",
       "",
     ].join("\0");
     expect(parseNameStatusZ(raw)).toEqual({
-      added: ["desktop-src/pure/copy.ts", "desktop-src/pure/new.ts", "desktop-src/pure/renamed.ts"],
-      modified: ["desktop-src/pure/cards.ts", "desktop-src/pure/typed.ts"],
+      added: ["src/desktop/pure/copy.ts", "src/desktop/pure/new.ts", "src/desktop/pure/renamed.ts"],
+      modified: ["src/desktop/pure/cards.ts", "src/desktop/pure/typed.ts"],
     });
   });
   test("excludes tests and non-pure paths, dedupes, and never lists a file as both", () => {
-    const raw = ["M", "desktop-src/pure/b.ts", "M", "desktop-src/pure/a.test.ts", "A", "desktop-src/pure/b.ts", "M", "desktop-src/api/x.ts", "M", "desktop-src/pure/a.ts", "M", "desktop-src/pure/a.ts"].join("\0");
-    expect(parseNameStatusZ(raw)).toEqual({ added: ["desktop-src/pure/b.ts"], modified: ["desktop-src/pure/a.ts"] });
+    const raw = ["M", "src/desktop/pure/b.ts", "M", "src/desktop/pure/a.test.ts", "A", "src/desktop/pure/b.ts", "M", "src/desktop/api/x.ts", "M", "src/desktop/pure/a.ts", "M", "src/desktop/pure/a.ts"].join("\0");
+    expect(parseNameStatusZ(raw)).toEqual({ added: ["src/desktop/pure/b.ts"], modified: ["src/desktop/pure/a.ts"] });
   });
   test("paths with spaces, tabs and newlines stay whole", () => {
-    expect(parseNameStatusZ("M\0desktop-src/pure/a b\tc.ts\0").modified).toEqual(["desktop-src/pure/a b\tc.ts"]);
+    expect(parseNameStatusZ("M\0src/desktop/pure/a b\tc.ts\0").modified).toEqual(["src/desktop/pure/a b\tc.ts"]);
   });
   test("empty output has no entries", () => {
     expect(parseNameStatusZ("")).toEqual({ added: [], modified: [] });
     expect(parseNameStatusZ("\0")).toEqual({ added: [], modified: [] });
   });
   test("unknown statuses and truncated entries fail closed", () => {
-    for (const raw of ["X\0desktop-src/pure/a.ts\0", "M\0", "M", "R100\0desktop-src/pure/a.ts\0", "R100\0desktop-src/pure/a.ts", "MM\0desktop-src/pure/a.ts\0", "desktop-src/pure/a.ts\0"]) {
+    for (const raw of ["X\0src/desktop/pure/a.ts\0", "M\0", "M", "R100\0src/desktop/pure/a.ts\0", "R100\0src/desktop/pure/a.ts", "MM\0src/desktop/pure/a.ts\0", "src/desktop/pure/a.ts\0"]) {
       expect(() => parseNameStatusZ(raw)).toThrow();
     }
   });
@@ -104,9 +138,9 @@ describe("parseNameStatusZ", () => {
 describe("parseHunkRanges", () => {
   test("single-line, multi-line and multi-hunk headers", () => {
     const diff = [
-      "diff --git a/desktop-src/pure/cards.ts b/desktop-src/pure/cards.ts",
-      "--- a/desktop-src/pure/cards.ts",
-      "+++ b/desktop-src/pure/cards.ts",
+      "diff --git a/src/desktop/pure/cards.ts b/src/desktop/pure/cards.ts",
+      "--- a/src/desktop/pure/cards.ts",
+      "+++ b/src/desktop/pure/cards.ts",
       "@@ -3 +3 @@ export function x() {",
       "-old",
       "+new",
@@ -181,7 +215,7 @@ describe("mergeLineRanges", () => {
 });
 
 describe("formatMutateTargets", () => {
-  const file = "desktop-src/pure/cards.ts";
+  const file = "src/desktop/pure/cards.ts";
   test("full files have no range suffix; ranges are merged and 1-based inclusive", () => {
     expect(formatMutateTargets(file, "full")).toEqual([file]);
     expect(formatMutateTargets(file, [{ start: 10, end: 11 }, { start: 3, end: 3 }, { start: 4, end: 4 }])).toEqual([`${file}:3-4`, `${file}:10-11`]);
@@ -208,7 +242,7 @@ describe("formatMutateTargets", () => {
         expect(ranges.length).toBe(hunks.length);
         const specs = formatMutateTargets(file, ranges);
         const parsed = specs.map(spec => {
-          const m = /^desktop-src\/pure\/cards\.ts:(\d+)-(\d+)$/.exec(spec);
+          const m = /^src\/desktop\/pure\/cards\.ts:(\d+)-(\d+)$/.exec(spec);
           expect(m).not.toBeNull();
           const start = Number(m?.[1]);
           const end = Number(m?.[2]);
@@ -279,13 +313,13 @@ describe("main", () => {
 describe("scoreReport and mutationPassed", () => {
   const report = {
     files: {
-      "desktop-src/pure/b.ts": { mutants: [{ status: "Killed" }, { status: "Timeout" }, { status: "Survived" }, { status: "CompileError" }] },
-      "desktop-src/pure/a.ts": { mutants: [{ status: "NoCoverage" }, { status: "Ignored" }] },
+      "src/desktop/pure/b.ts": { mutants: [{ status: "Killed" }, { status: "Timeout" }, { status: "Survived" }, { status: "CompileError" }] },
+      "src/desktop/pure/a.ts": { mutants: [{ status: "NoCoverage" }, { status: "Ignored" }] },
     },
   };
   test("scores detected / valid mutants per file and overall", () => {
     const s = scoreReport(report);
-    expect(s.files.map(f => [f.file, f.killed, f.total])).toEqual([["desktop-src/pure/a.ts", 0, 1], ["desktop-src/pure/b.ts", 2, 3]]);
+    expect(s.files.map(f => [f.file, f.killed, f.total])).toEqual([["src/desktop/pure/a.ts", 0, 1], ["src/desktop/pure/b.ts", 2, 3]]);
     expect([s.killed, s.total, s.kill_rate]).toEqual([2, 4, 50]);
     expect(scoreReport({ files: {} })).toEqual({ files: [], killed: 0, total: 0, kill_rate: 100 });
   });
@@ -293,21 +327,21 @@ describe("scoreReport and mutationPassed", () => {
     for (const bad of [null, {}, { files: [] }, { files: null }, { files: { a: {} } }, { files: { a: { mutants: 1 } } }]) expect(() => scoreReport(bad)).toThrow();
   });
   test("every mutant must be an object with a recognized status, else the report throws", () => {
-    const withMutants = (mutants: unknown): unknown => ({ files: { "desktop-src/pure/x.ts": { mutants } } });
+    const withMutants = (mutants: unknown): unknown => ({ files: { "src/desktop/pure/x.ts": { mutants } } });
     const badMutants: unknown[] = [
       [{}], [null], [undefined], [1], ["Killed"], [[]], [{ status: null }], [{ status: 1 }], [{ status: "" }],
       [{ status: "Bogus" }], [{ status: "killed" }], [{ status: "Killed " }], [{ status: "Killed" }, { status: "Bogus" }],
     ];
     for (const mutants of badMutants) expect(() => scoreReport(withMutants(mutants))).toThrow(/invalid status/);
-    for (const entry of [null, 1, "x", [], [{ status: "Killed" }]]) expect(() => scoreReport({ files: { "desktop-src/pure/x.ts": entry } })).toThrow(/no mutants array/);
+    for (const entry of [null, 1, "x", [], [{ status: "Killed" }]]) expect(() => scoreReport({ files: { "src/desktop/pure/x.ts": entry } })).toThrow(/no mutants array/);
     for (const files of [1, "x", true]) expect(() => scoreReport({ files })).toThrow(/no files object/);
   });
   test("every recognized status scores; excluded ones and empty mutant lists still allow zero mutants", () => {
     const all = ["Killed", "Timeout", "Survived", "NoCoverage", "CompileError", "RuntimeError", "Ignored", "Pending"].map(status => ({ status }));
-    expect(scoreReport({ files: { "desktop-src/pure/x.ts": { mutants: all } } })).toMatchObject({ killed: 2, total: 4, kill_rate: 50 });
-    const excluded = scoreReport({ files: { "desktop-src/pure/x.ts": { mutants: all.slice(4) } } });
+    expect(scoreReport({ files: { "src/desktop/pure/x.ts": { mutants: all } } })).toMatchObject({ killed: 2, total: 4, kill_rate: 50 });
+    const excluded = scoreReport({ files: { "src/desktop/pure/x.ts": { mutants: all.slice(4) } } });
     expect([excluded.total, excluded.kill_rate]).toEqual([0, 100]);
-    const empty = scoreReport({ files: { "desktop-src/pure/x.ts": { mutants: [] } } });
+    const empty = scoreReport({ files: { "src/desktop/pure/x.ts": { mutants: [] } } });
     expect(mutationPassed(0, empty, true)).toBe(true);
     expect(mutationPassed(0, empty, false)).toBe(false);
   });
@@ -367,8 +401,8 @@ const numbered = (n: number): string => Array.from({ length: n }, (_, i) => `exp
 const edit = (n: number, changed: readonly number[]): string =>
   Array.from({ length: n }, (_, i) => (changed.includes(i + 1) ? `export const v${i + 1} = -${i + 1};\n` : `export const v${i + 1} = ${i + 1};\n`)).join("");
 
-const CARDS = "desktop-src/pure/cards.ts";
-const PROBE = "desktop-src/pure/probe.ts";
+const CARDS = "src/desktop/pure/cards.ts";
+const PROBE = "src/desktop/pure/probe.ts";
 
 /** A repo whose initial commit holds cards.ts (20 lines), a test file, and an api module. */
 function withRepo(body: (repo: string) => void): void {
@@ -377,8 +411,8 @@ function withRepo(body: (repo: string) => void): void {
     sh(repo, "init", "-q", "-b", "main");
     sh(repo, "config", "core.fileMode", "true");
     write(repo, CARDS, numbered(20));
-    write(repo, "desktop-src/pure/cards.test.ts", "test\n");
-    write(repo, "desktop-src/api/client.ts", "x\n");
+    write(repo, "src/desktop/pure/cards.test.ts", "test\n");
+    write(repo, "src/desktop/api/client.ts", "x\n");
     sh(repo, "add", "-A");
     sh(repo, "commit", "-q", "-m", "init");
     body(repo);
@@ -415,10 +449,10 @@ describe("changedPureTargets (temporary git repos)", () => {
   });
   test("binary (-diff) attributes and textconv drivers cannot hide changed lines", () => {
     const setups: ((repo: string) => void)[] = [
-      repo => write(repo, ".gitattributes", "desktop-src/pure/*.ts -diff\n"),
-      repo => write(repo, ".gitattributes", "desktop-src/pure/*.ts binary\n"),
+      repo => write(repo, ".gitattributes", "src/desktop/pure/*.ts -diff\n"),
+      repo => write(repo, ".gitattributes", "src/desktop/pure/*.ts binary\n"),
       repo => {
-        write(repo, ".gitattributes", "desktop-src/pure/*.ts diff=hide\n");
+        write(repo, ".gitattributes", "src/desktop/pure/*.ts diff=hide\n");
         sh(repo, "config", "diff.hide.textconv", "true");
       },
     ];
@@ -461,7 +495,7 @@ describe("changedPureTargets (temporary git repos)", () => {
       write(repo, CARDS, edit(20, [5]));
       sh(repo, "commit", "-q", "-am", "feature");
       sh(repo, "checkout", "-q", "main");
-      write(repo, "desktop-src/pure/mainonly.ts", "x\n");
+      write(repo, "src/desktop/pure/mainonly.ts", "x\n");
       sh(repo, "add", "-A");
       sh(repo, "commit", "-q", "-m", "main");
       sh(repo, "checkout", "-q", "feature");
@@ -480,28 +514,28 @@ describe("changedPureTargets (temporary git repos)", () => {
   test("added (staged and committed), renamed and untracked files are full-file targets", () => {
     withRepo(repo => {
       sh(repo, "checkout", "-q", "-b", "feature");
-      write(repo, "desktop-src/pure/committed.ts", "a\n");
+      write(repo, "src/desktop/pure/committed.ts", "a\n");
       sh(repo, "add", "-A");
       sh(repo, "commit", "-q", "-m", "add");
-      write(repo, "desktop-src/pure/staged.ts", "b\n");
-      sh(repo, "add", "desktop-src/pure/staged.ts");
-      write(repo, "desktop-src/pure/untracked.ts", "c\n");
-      write(repo, "desktop-src/pure/untracked.test.ts", "c\n");
-      sh(repo, "mv", CARDS, "desktop-src/pure/renamed.ts");
+      write(repo, "src/desktop/pure/staged.ts", "b\n");
+      sh(repo, "add", "src/desktop/pure/staged.ts");
+      write(repo, "src/desktop/pure/untracked.ts", "c\n");
+      write(repo, "src/desktop/pure/untracked.test.ts", "c\n");
+      sh(repo, "mv", CARDS, "src/desktop/pure/renamed.ts");
       expect(changedPureTargets("main", repo)).toEqual([
-        "desktop-src/pure/committed.ts",
-        "desktop-src/pure/renamed.ts",
-        "desktop-src/pure/staged.ts",
-        "desktop-src/pure/untracked.ts",
+        "src/desktop/pure/committed.ts",
+        "src/desktop/pure/renamed.ts",
+        "src/desktop/pure/staged.ts",
+        "src/desktop/pure/untracked.ts",
       ]);
     });
   });
   test("mode-only, test-only, non-pure and deleted changes have no targets", () => {
     withRepo(repo => {
       chmodSync(join(repo, CARDS), 0o755);
-      write(repo, "desktop-src/pure/cards.test.ts", "changed\n");
-      write(repo, "desktop-src/api/client.ts", "changed\n");
-      write(repo, "desktop-src/pure/nested/deep.ts", "x\n");
+      write(repo, "src/desktop/pure/cards.test.ts", "changed\n");
+      write(repo, "src/desktop/api/client.ts", "changed\n");
+      write(repo, "src/desktop/pure/nested/deep.ts", "x\n");
       expect(changedPureTargets("HEAD", repo)).toEqual([]);
       rmSync(join(repo, CARDS));
       expect(changedPureTargets("HEAD", repo)).toEqual([]);
@@ -509,7 +543,7 @@ describe("changedPureTargets (temporary git repos)", () => {
   });
   test("paths that would inject --mutate delimiters fail closed", () => {
     withRepo(repo => {
-      write(repo, "desktop-src/pure/a,b.ts", "x\n");
+      write(repo, "src/desktop/pure/a,b.ts", "x\n");
       expect(() => changedPureTargets("HEAD", repo)).toThrow();
     });
   });
@@ -517,6 +551,97 @@ describe("changedPureTargets (temporary git repos)", () => {
     withRepo(repo => {
       write(repo, CARDS, edit(20, [3]));
       for (const base of ["", " HEAD", "HEAD ", "-x", "--all", "no-such-ref"]) expect(() => changedPureTargets(base, repo)).toThrow();
+    });
+  });
+});
+
+/** A feature branch that committed `git mv desktop-src src/desktop` on top of a legacy-layout main. */
+function withRelocatedRepo(body: (repo: string) => void): void {
+  const repo = mkdtempSync(join(tmpdir(), "factonio-desktop-gate-test-"));
+  try {
+    sh(repo, "init", "-q", "-b", "main");
+    write(repo, "desktop-src/pure/cards.ts", numbered(20));
+    write(repo, "desktop-src/pure/other.ts", "export const o = 1;\n");
+    write(repo, "desktop-src/pure/cards.test.ts", "test\n");
+    write(repo, "desktop-src/api/client.ts", "export const c = 1;\n");
+    sh(repo, "add", "-A");
+    sh(repo, "commit", "-q", "-m", "init");
+    sh(repo, "checkout", "-q", "-b", "feature");
+    mkdirSync(join(repo, "src"));
+    sh(repo, "mv", "desktop-src", "src/desktop");
+    body(repo);
+  } finally {
+    rmSync(repo, { recursive: true, force: true });
+  }
+}
+
+const commitAll = (repo: string): void => {
+  sh(repo, "add", "-A");
+  sh(repo, "commit", "-q", "-m", "change");
+};
+
+describe("changedPureTargets: desktop-src/ -> src/desktop/ relocation guard (temporary git repos)", () => {
+  const OTHER = "src/desktop/pure/other.ts";
+  test("a committed byte-identical relocation mutates nothing", () => {
+    withRelocatedRepo(repo => {
+      commitAll(repo);
+      expect(changedPureTargets("main", repo)).toEqual([]);
+    });
+  });
+  test("a relocated file changed in a later commit, or with < 100% similarity, is a full-file target", () => {
+    withRelocatedRepo(repo => {
+      commitAll(repo);
+      write(repo, CARDS, edit(20, [3]));
+      commitAll(repo);
+      expect(changedPureTargets("main", repo)).toEqual([CARDS]);
+    });
+    withRelocatedRepo(repo => {
+      write(repo, CARDS, edit(20, [3]));
+      commitAll(repo);
+      expect(changedPureTargets("main", repo)).toEqual([CARDS]);
+    });
+  });
+  test("reordered lines are a change, not an exact relocation", () => {
+    withRelocatedRepo(repo => {
+      const lines = numbered(20).split("\n");
+      write(repo, CARDS, [lines[1], lines[0], ...lines.slice(2)].join("\n"));
+      commitAll(repo);
+      expect(changedPureTargets("main", repo)).toEqual([CARDS]);
+    });
+  });
+  test("a basename change, a move from api/ into pure/ and a new pure file are full-file targets", () => {
+    withRelocatedRepo(repo => {
+      sh(repo, "mv", OTHER, "src/desktop/pure/renamed.ts");
+      sh(repo, "mv", "src/desktop/api/client.ts", "src/desktop/pure/client.ts");
+      write(repo, "src/desktop/pure/fresh.ts", "export const f = 1;\n");
+      commitAll(repo);
+      expect(changedPureTargets("main", repo)).toEqual(["src/desktop/pure/client.ts", "src/desktop/pure/fresh.ts", "src/desktop/pure/renamed.ts"]);
+    });
+  });
+  test("a later rename inside src/desktop/pure/ is a full-file target", () => {
+    withRelocatedRepo(repo => {
+      commitAll(repo);
+      sh(repo, "mv", OTHER, "src/desktop/pure/moved.ts");
+      commitAll(repo);
+      expect(changedPureTargets("main", repo)).toEqual(["src/desktop/pure/moved.ts"]);
+    });
+  });
+  test("working-tree, staged and untracked changes to a relocated file keep it a full-file target", () => {
+    withRelocatedRepo(repo => {
+      commitAll(repo);
+      write(repo, CARDS, edit(20, [3]));
+      expect(changedPureTargets("main", repo)).toEqual([CARDS]);
+      sh(repo, "add", CARDS);
+      expect(changedPureTargets("main", repo)).toEqual([CARDS]);
+      sh(repo, "checkout", "-q", "HEAD", "--", CARDS);
+      expect(changedPureTargets("main", repo)).toEqual([]);
+      sh(repo, "rm", "-q", "--cached", OTHER);
+      expect(changedPureTargets("main", repo)).toEqual([OTHER]);
+    });
+  });
+  test("an uncommitted (index-only) relocation is not trusted", () => {
+    withRelocatedRepo(repo => {
+      expect(changedPureTargets("main", repo)).toEqual([CARDS, OTHER]);
     });
   });
 });

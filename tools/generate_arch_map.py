@@ -28,15 +28,15 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 INVARIANTS_PATH = "tests/test_architecture_invariants.py"
-NON_PRODUCTION = frozenset({"tests", "tools", "docs", "skills", "desktop", "desktop-src", "scripts", "node_modules",
+NON_PRODUCTION = frozenset({"tests", "tools", "docs", "skills", "desktop", "scripts", "node_modules",
                             "templates", "__pycache__"})
 ROOT_COMPONENT = "__init__"
 SPEC_NAMES = ("LAYER_ORDER", "MODULE_LAYERS", "PURE_CORE_RATCHET")
-DEPCRUISE_ARGS = ("--config", ".dependency-cruiser.cjs", "--output-type", "json", "desktop-src")
+DEPCRUISE_ARGS = ("--config", ".dependency-cruiser.cjs", "--output-type", "json", "src/desktop")
 DESKTOP_LAYER_ORDER = ("index.tsx", "views/", "components/", "api/", "pure/", "styles/", "types/")
 DESKTOP_TIMEOUT_S = 300
 _PACKAGE = "factonio"
-_DESKTOP_PREFIX = "desktop-src/"
+_DESKTOP_PREFIX = "src/desktop/"
 
 
 class ArchError(ValueError):
@@ -522,7 +522,7 @@ def _resolved_deps(entry: Mapping[str, Any]) -> list[str]:
 
 
 def parse_depcruise(payload: Any) -> dict[str, Any]:
-    """Production `desktop-src/` layers (file counts) and layer-to-layer edges from `depcruise` JSON."""
+    """Production `src/desktop/` layers (file counts) and layer-to-layer edges from `depcruise` JSON."""
     modules = payload.get("modules") if isinstance(payload, dict) else None
     if not isinstance(modules, list) or not all(isinstance(m, dict) and isinstance(m.get("source"), str)
                                                 for m in modules):
@@ -551,7 +551,7 @@ def run_depcruise(root: Path) -> dict[str, Any]:
     if exe is None:
         raise DesktopError("depcruise not found (run `bun install`)")
     for rel, present in ((".dependency-cruiser.cjs", (root / ".dependency-cruiser.cjs").is_file()),
-                         ("desktop-src/", (root / "desktop-src").is_dir())):
+                         ("src/desktop/", (root / "src" / "desktop").is_dir())):
         if not present:
             raise DesktopError(f"{rel} not found")
     try:
@@ -622,7 +622,7 @@ def _desktop_section(desktop: Mapping[str, Any]) -> list[str]:
     if desktop.get("status") != "ok":
         return [*lines, f"_Skipped: {desktop.get('reason', 'unavailable')}._", ""]
     names = [layer["layer"] for layer in desktop["layers"]]
-    lines += _mermaid([("desktop-src", names)], [(a, "-->", b) for a, b in desktop["edges"]])
+    lines += _mermaid([("src/desktop", names)], [(a, "-->", b) for a, b in desktop["edges"]])
     return lines + _table(("Layer", "Files"), [[layer["layer"], layer["files"]] for layer in desktop["layers"]])
 
 

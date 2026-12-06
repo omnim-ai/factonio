@@ -325,7 +325,7 @@
       "surface": "Desktop UI",
       "paths": [
         "desktop/**",
-        "desktop-src/**",
+        "src/desktop/**",
         "scripts/**",
         ".oxlintrc.json",
         ".dependency-cruiser.cjs",
@@ -341,7 +341,7 @@
         "bun run desktop:mutation"
       ],
       "scenarios": [
-        "`desktop/plugin.js` is a deterministic zero-build ESM bundle compiled from strictly typed, acyclic `desktop-src/` (`bun run build:desktop -- --check`, `desktop:typecheck`, `desktop:lint`, `desktop:arch`, `desktop:test`, `desktop:health`, `desktop:mutation` pass), importing only `@hermes/plugin-sdk`, `react`, and `react/jsx-runtime`.",
+        "`desktop/plugin.js` is a deterministic zero-build ESM bundle compiled from strictly typed, acyclic `src/desktop/` (`bun run build:desktop -- --check`, `desktop:typecheck`, `desktop:lint`, `desktop:arch`, `desktop:test`, `desktop:health`, `desktop:mutation` pass; the differential mutation run skips only committed, byte-identical (`R100`) `desktop-src/pure/` -> `src/desktop/pure/` relocations), importing only `@hermes/plugin-sdk`, `react`, and `react/jsx-runtime`.",
         "Sidebar pipeline and `/factonio` tabs use GLOSSARY copy, host CSS theme tokens, and fail-closed state rendering.",
         "Sidebar Signal Spine: compact `All` / `Active` header, framing strip, semantic Git icons, a static spine with one contextual detail strip, and Archive confirmation stay clean from 260px to 560px.",
         "Sidebar is strictly scoped to the focused session: one `/cards?session_id=<encoded id>` query from the pure `sidebarCardsRequest`, never an unscoped `/cards` request (no, blank or whitespace focused session, a focused session with 0 cards, a legacy `sidebar.scope = \"all\"` or a failed request), and an empty `No Factonio cards yet` state with no All sessions toggle.",
@@ -505,14 +505,14 @@
       "kind": "static_check",
       "command": "bun run build:desktop -- --check",
       "optional": false,
-      "description": "desktop/plugin.js is byte-identical to a fresh deterministic Bun.build of desktop-src/ (built in memory, zero writes); the build admits only @hermes/plugin-sdk, react and react/jsx-runtime imports and no eval / new Function / innerHTML / <script> / <webview>."
+      "description": "desktop/plugin.js is byte-identical to a fresh deterministic Bun.build of src/desktop/ (built in memory, zero writes); the build admits only @hermes/plugin-sdk, react and react/jsx-runtime imports and no eval / new Function / innerHTML / <script> / <webview>."
     },
     {
       "name": "desktop-typecheck",
       "kind": "static_check",
       "command": "bun run desktop:typecheck",
       "optional": false,
-      "description": "tsrs --noEmit over desktop-src/ and scripts/ with the strict tsconfig.json; runs from an out-of-tree bun.lock-keyed install when the checkout has no node_modules/."
+      "description": "tsrs --noEmit over src/desktop/ and scripts/ with the strict tsconfig.json; runs from an out-of-tree bun.lock-keyed install when the checkout has no node_modules/."
     },
     {
       "name": "repo-integrity",
@@ -533,28 +533,28 @@
       "kind": "static_check",
       "command": "bun run desktop:lint",
       "optional": false,
-      "description": "oxlint --deny-warnings over desktop-src/ and scripts/ with .oxlintrc.json: eslint/complexity <= 10, react/rules-of-hooks, react/exhaustive-deps and typescript/no-explicit-any are errors."
+      "description": "oxlint --deny-warnings over src/desktop/ and scripts/ with .oxlintrc.json: eslint/complexity <= 10, react/rules-of-hooks, react/exhaustive-deps and typescript/no-explicit-any are errors."
     },
     {
       "name": "desktop-arch",
       "kind": "architecture",
       "command": "bun run desktop:arch",
       "optional": false,
-      "description": "dependency-cruiser with .dependency-cruiser.cjs: zero cycles, an I/O-, React-, DOM- and SDK-free desktop-src/pure/ (imports only pure/ and types/) and strict downward layering index.tsx -> views/ -> components/ -> api/ -> pure/ | styles/ | types/; then scripts/desktop-sdk-imports.ts (TypeScript AST): no @hermes/plugin-sdk reference of any kind in pure/ production files and only type-only SDK imports / re-exports outside api/."
+      "description": "dependency-cruiser with .dependency-cruiser.cjs: zero cycles, an I/O-, React-, DOM- and SDK-free src/desktop/pure/ (imports only pure/ and types/) and strict downward layering index.tsx -> views/ -> components/ -> api/ -> pure/ | styles/ | types/; then scripts/desktop-sdk-imports.ts (TypeScript AST): no @hermes/plugin-sdk reference of any kind in pure/ production files and only type-only SDK imports / re-exports outside api/."
     },
     {
       "name": "desktop-property-tests",
       "kind": "property_test",
       "command": "bun run desktop:test",
       "optional": false,
-      "description": "Deterministic seeded fast-check properties and boundary tests over every desktop-src/pure/ module, the rendered desktop-src/test/*.test.tsx suites (Bun render harness desktop-src/test/harness.ts) and the scripts/ gate tests (bun test desktop-src/pure desktop-src/test scripts; test files never reach desktop/plugin.js)."
+      "description": "Deterministic seeded fast-check properties and boundary tests over every src/desktop/pure/ module, the rendered src/desktop/test/*.test.tsx suites (Bun render harness src/desktop/test/harness.ts) and the scripts/ gate tests (bun test src/desktop/pure src/desktop/test scripts; test files never reach desktop/plugin.js)."
     },
     {
       "name": "desktop-code-health",
       "kind": "code_health",
       "command": "bun run desktop:health",
       "optional": false,
-      "description": "Pinned jscpd 4.0.5 DRY check over desktop-src/ production .ts/.tsx (tests excluded), failing at >= 5% duplication; runs in a temp staging copy.",
+      "description": "Pinned jscpd 4.0.5 DRY check over src/desktop/ production .ts/.tsx (tests excluded), failing at >= 5% duplication; runs in a temp staging copy.",
       "max_clone_percent": 5
     },
     {
@@ -562,7 +562,7 @@
       "kind": "mutation",
       "command": "bun run desktop:mutation",
       "optional": false,
-      "description": "Differential Stryker mutation (stryker.config.mjs, command runner `bun test desktop-src/pure`) of desktop-src/pure/*.ts changed since merge-base(FACTONIO_BASE_REF, HEAD) in a temp staging copy; the pure-core tests must kill >= min_kill_rate percent (`bun run desktop:mutation -- --all` mutates the whole pure core).",
+      "description": "Differential Stryker mutation (stryker.config.mjs, command runner `bun test src/desktop/pure`) of src/desktop/pure/*.ts changed since merge-base(FACTONIO_BASE_REF, HEAD) in a temp staging copy; the pure-core tests must kill >= min_kill_rate percent (`bun run desktop:mutation -- --all` mutates the whole pure core).",
       "min_kill_rate": 80,
       "changed_only": true,
       "timeout": 300

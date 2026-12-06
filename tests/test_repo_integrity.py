@@ -439,22 +439,22 @@ ARCH_FILES = {
     ".hidden/x.py": "import factonio.ops\n",
 }
 DEPCRUISE_PAYLOAD = {"modules": [
-    {"source": "desktop-src/index.tsx",
-     "dependencies": [{"resolved": "desktop-src/views/App.tsx"}, {"resolved": "react"}]},
-    {"source": "desktop-src/views/App.tsx",
-     "dependencies": [{"resolved": "desktop-src/api/clock.ts"}, {"resolved": "desktop-src/views/Other.tsx"}]},
-    {"source": "desktop-src/views/Other.tsx", "dependencies": []},
-    {"source": "desktop-src/api/clock.ts", "dependencies": [{"resolved": "desktop-src/pure/time.ts"}]},
-    {"source": "desktop-src/pure/time.ts"},
-    {"source": "desktop-src/pure/time.test.ts",
-     "dependencies": [{"resolved": "bun:test"}, {"resolved": "desktop-src/pure/time.ts"}]},
-    {"source": "desktop-src/views/App.test.tsx", "dependencies": [{"resolved": "desktop-src/types/t.ts"}]},
-    {"source": "desktop-src/test/render.tsx", "dependencies": [{"resolved": "desktop-src/index.tsx"}]},
+    {"source": "src/desktop/index.tsx",
+     "dependencies": [{"resolved": "src/desktop/views/App.tsx"}, {"resolved": "react"}]},
+    {"source": "src/desktop/views/App.tsx",
+     "dependencies": [{"resolved": "src/desktop/api/clock.ts"}, {"resolved": "src/desktop/views/Other.tsx"}]},
+    {"source": "src/desktop/views/Other.tsx", "dependencies": []},
+    {"source": "src/desktop/api/clock.ts", "dependencies": [{"resolved": "src/desktop/pure/time.ts"}]},
+    {"source": "src/desktop/pure/time.ts"},
+    {"source": "src/desktop/pure/time.test.ts",
+     "dependencies": [{"resolved": "bun:test"}, {"resolved": "src/desktop/pure/time.ts"}]},
+    {"source": "src/desktop/views/App.test.tsx", "dependencies": [{"resolved": "src/desktop/types/t.ts"}]},
+    {"source": "src/desktop/test/render.tsx", "dependencies": [{"resolved": "src/desktop/index.tsx"}]},
     {"source": "node_modules/react/index.js", "dependencies": []},
     {"source": "bun:test"},
     {"source": "@hermes/plugin-sdk"},
-    {"source": "desktop-src/extra/x.ts", "dependencies": [{"resolved": "desktop-src/types/t.ts"}]},
-    {"source": "desktop-src/types/t.ts"},
+    {"source": "src/desktop/extra/x.ts", "dependencies": [{"resolved": "src/desktop/types/t.ts"}]},
+    {"source": "src/desktop/types/t.ts"},
 ]}
 
 
@@ -693,7 +693,7 @@ class TestArchMapCli(_ArchRepo):
 class TestArchMapDesktop(_ArchRepo):
     def install_depcruise(self, stdout: str, exit_code: int = 0) -> None:
         self.write(".dependency-cruiser.cjs", "module.exports = {};\n")
-        (self.root / "desktop-src").mkdir(exist_ok=True)
+        (self.root / "src/desktop").mkdir(parents=True, exist_ok=True)
         shim = self.write("node_modules/.bin/depcruise", (
             f"#!{sys.executable}\nimport json, sys\n"
             "open('argv.json', 'w', encoding='utf-8').write(json.dumps(sys.argv[1:]))\n"
@@ -708,7 +708,7 @@ class TestArchMapDesktop(_ArchRepo):
             "edges": [["index.tsx", "views/"], ["views/", "api/"], ["api/", "pure/"], ["extra/", "types/"]],
         })
         for bad in ([], {"modules": {}}, {"modules": [{"dependencies": []}]},
-                    {"modules": [{"source": "desktop-src/a.ts", "dependencies": [{"resolved": 1}]}]}):
+                    {"modules": [{"source": "src/desktop/a.ts", "dependencies": [{"resolved": 1}]}]}):
             with self.subTest(bad=bad), self.assertRaises(archmap.DesktopError):
                 archmap.parse_depcruise(bad)
 
@@ -737,7 +737,7 @@ class TestArchMapDesktop(_ArchRepo):
         self.assertEqual(json.loads((self.root / "argv.json").read_text(encoding="utf-8")), list(archmap.DEPCRUISE_ARGS))
         code, text, err = self.run_map("--require-desktop")
         self.assertEqual((code, err), (0, ""))
-        self.assertIn('subgraph g0["desktop-src"]', text)
+        self.assertIn('subgraph g0["src/desktop"]', text)
         self.assertIn("| extra/ | 1 |", text)
 
     def test_failing_or_invalid_depcruise_fails_closed_only_when_required(self) -> None:

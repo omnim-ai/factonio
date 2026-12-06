@@ -1,6 +1,6 @@
 """Bundle-and-capture contract for the Factonio Desktop plugin (desktop/plugin.js).
 
-Rendered UI behavior lives in Bun suites under ``desktop-src/test/`` (``bun run desktop:test``).
+Rendered UI behavior lives in Bun suites under ``src/desktop/test/`` (``bun run desktop:test``).
 This module keeps the checks that need the committed bundle or Python tooling: ``node --check``,
 the Hermes Desktop SDK surface/review lint, zero-build imports and host theme tokens, manifest
 ``name`` == bundle ``id`` with ``config_schema`` intact, and the README capture harness
