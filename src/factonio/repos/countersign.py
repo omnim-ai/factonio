@@ -4,12 +4,12 @@ Thin shell over the pure core (`trail.countersign`, `publish_merge.verify_state_
 ``trail.db`` read-only and the live Change through its Forge Adapter, then makes one system write whose idempotency
 key check, covering-countersign lookup and append share one ``trail.db`` write transaction. A countersign of a Change
 the forge already reports merged at the countersigned head also settles it with one reconciled ``land_change`` row
-(at most once, checked and appended in its own write transaction).
+(at most once, and only while that countersign is still active: checked and appended in its own write transaction).
+A revocation checks its target is active and unlanded in the write transaction that appends it.
 """
 
 from __future__ import annotations
 
-import hashlib
 import sqlite3
 from contextlib import closing
 from typing import Any, Callable, Mapping, Optional, Sequence, TypeVar
@@ -29,9 +29,11 @@ from ..trail.countersign import (
     COUNTERSIGN_DECISION,
     MAX_COUNTERSIGN_CARD_IDS,
     build_countersign_evidence,
+    countersign_covers,
+    countersign_landed,
+    countersign_row,
     covering_countersign_id,
     find_countersigns,
-    merged_landing,
     validate_countersign_id,
     validate_countersign_why,
 )
@@ -190,21 +192,6 @@ def _require_trail_storage() -> None:
                 "the verification state and existing countersigns cannot be read")
 
 
-def _merged_landing(full_repo: str, cid: Any) -> Optional[dict[str, Any]]:
-    """The newest unsuperseded merged ``land_change`` row of (repo, Change), read-only and never windowed."""
-    return _read_trail(lambda conn: merged_landing(conn, full_repo, cid), None, "existing landings cannot be checked")
-
-
-def _key_committed(key: Optional[str]) -> bool:
-    """Whether ``key`` already names a committed decision request (read-only; absent `trail.db` is ``False``)."""
-    if key is None:
-        return False
-    digest = hashlib.sha256(key.encode("utf-8")).hexdigest()
-    return _read_trail(lambda conn: conn.execute("SELECT 1 FROM decision_idempotency WHERE key_hash = ?",
-                                                 (digest,)).fetchone() is not None,
-                       False, "the idempotency key cannot be checked")
-
-
 def _no_existing(conn: sqlite3.Connection) -> None:
     return None
 
@@ -212,7 +199,8 @@ def _no_existing(conn: sqlite3.Connection) -> None:
 def _write(decision_kwargs: dict[str, Any], expected: dict[str, Any],
            existing: Callable[[sqlite3.Connection], Optional[str]] = _no_existing,
            request_evidence: Optional[Mapping[str, Any]] = None) -> tuple[dict[str, Any], str]:
-    """``(row, "written" | "replayed" | "existing")`` of one `log_decision_once` write transaction."""
+    """``(row, "written" | "replayed" | "existing")`` of one `log_decision_once` write transaction (``existing``
+    may also raise `CountersignConflictError` to refuse the append inside it)."""
     try:
         return log_decision_once(COUNTERSIGN_DECISION, existing=existing, request_evidence=request_evidence,
                                  **decision_kwargs)
@@ -223,8 +211,16 @@ def _write(decision_kwargs: dict[str, Any], expected: dict[str, Any],
 
 
 def _reconcile(entry: Mapping[str, Any], cid: Any, sha: str, state: Any, row: Mapping[str, Any],
-               actor: str) -> dict[str, Any]:
-    """The one reconciled merged ``land_change`` row for an out-of-band merge (an existing merged row is reused)."""
+               actor: str, covers: Callable[[Mapping[str, Any]], bool], expected: dict[str, Any]) -> dict[str, Any]:
+    """The one reconciled merged ``land_change`` row for an out-of-band merge (an existing merged row is reused),
+    written only while ``row`` is still an active countersign that ``covers`` the failing set."""
+    def still_active(conn: sqlite3.Connection) -> None:
+        current = countersign_row(conn, str(row["id"]))
+        if current is None or not covers(current):
+            raise CountersignConflictError(
+                f"Countersign {row['id']} was revoked or no longer covers the failing set: record a fresh active "
+                "countersign to settle the merge", expected)
+
     res = {"merged": True, "repo": entry["repo"], "head_sha": sha, "url": getattr(state, "url", None)}
     unwritten = CountersignUnavailableError(f"Countersign {row['id']} is recorded, but its reconciled land_change row "
                                             "could not be written; re-run the countersign to settle the merge")
@@ -233,6 +229,7 @@ def _reconcile(entry: Mapping[str, Any], cid: Any, sha: str, state: Any, row: Ma
             str(entry["slug"]), cid, res, expected_head_sha=sha, method=None, delete_branch=False,
             allow_patch_continuity=False, allow_stacked_merge=False, workstream=row.get("workstream") or None,
             card_id=row.get("card_id") or None, actor=actor, countersign_decision_id=str(row["id"]), reconciled=True,
+            reconcile_guard=still_active,
         )
     except (sqlite3.Error, OSError) as exc:
         raise unwritten from exc
@@ -294,7 +291,10 @@ def countersign_change(
         existing=lambda conn: covering_countersign_id(conn, repo=full_repo, change_id=cid, head_sha=sha,
                                                       failing_card_ids=cards, panel_id=panel),
         request_evidence={k: evidence[k] for k in _REQUEST_EVIDENCE_KEYS})
-    reconciled = _reconcile(entry, cid, sha, state, row, who) if live == "merged" else None
+    reconciled = None
+    if live == "merged":
+        reconciled = _reconcile(entry, cid, sha, state, row, who, lambda r: countersign_covers(
+            r, repo=full_repo, change_id=cid, head_sha=sha, failing_card_ids=cards, panel_id=panel), _expected(outcome))
     flag = {"replayed": "replayed", "existing": "already_countersigned"}.get(status)
     return {"ok": True, "countersign": row, "reconciled": reconciled, **({flag: True} if flag else {})}
 
@@ -304,6 +304,7 @@ def revoke_countersign(repo: Any, change_id: Any, decision_id: Any, *, why: Any,
     """Supersede one active countersign of (repo, Change) with a ``revoked`` row (same owner-only guard first).
 
     `CountersignConflictError` for an unknown, already revoked or already landed countersign; nothing is written.
+    The active / unlanded checks share the append's write transaction; a replayed ``idempotency_key`` returns it.
     """
     _require_owner()
     entry = _registered(repo)
@@ -316,13 +317,16 @@ def revoke_countersign(repo: Any, change_id: Any, decision_id: Any, *, why: Any,
     target = next((r for r in _rows(full_repo, cid) if r["id"] == target_id), None)
     if target is None or target.get("result") != "countersigned":
         raise CountersignConflictError(f"{target_id} is not a countersign of {full_repo} Change {cid}")
-    if target.get("is_superseded") and not _key_committed(key):
-        raise CountersignConflictError(f"Countersign {target_id} is already revoked or superseded")
-    landing = _merged_landing(full_repo, cid)
-    if landing is not None and landing["evidence"].get("countersign_decision_id") == target_id:
-        raise CountersignConflictError(f"Countersign {target_id} already landed Change {cid}; it cannot be revoked")
+
+    def revocable(conn: sqlite3.Connection) -> None:
+        current = countersign_row(conn, target_id)
+        if current is None or current.get("is_superseded") is not False:
+            raise CountersignConflictError(f"Countersign {target_id} is already revoked or superseded")
+        if countersign_landed(conn, full_repo, cid, target_id):
+            raise CountersignConflictError(f"Countersign {target_id} already landed Change {cid}; it cannot be revoked")
+
     row, status = _write({"workstream": target.get("workstream") or "", "repo_slug": str(entry.get("slug") or ""),
                           "phase": "merge", "card_id": target.get("card_id") or "", "actor": who, "why": why_text,
                           "evidence": target["evidence"], "result": "revoked", "supersedes_id": target_id,
-                          "idempotency_key": key}, {"verify_card_ids": [], "panel_id": None})
+                          "idempotency_key": key}, {"verify_card_ids": [], "panel_id": None}, existing=revocable)
     return {"ok": True, "revoked": row, **({"replayed": True} if status == "replayed" else {})}

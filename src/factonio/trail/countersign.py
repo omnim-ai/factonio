@@ -230,6 +230,19 @@ def merged_landing(conn: sqlite3.Connection, repo: Any, change_id: Any) -> Optio
     return next((r for r in rows if r.get("is_superseded") is False), None)
 
 
+def countersign_row(conn: sqlite3.Connection, decision_id: str) -> Optional[dict[str, Any]]:
+    """The enriched ``countersign_rejection`` row ``decision_id`` (active or not) on the caller's ``conn``."""
+    rows = conn.execute("SELECT * FROM decisions WHERE id = ? AND decision = ?",
+                        (decision_id, COUNTERSIGN_DECISION)).fetchall()
+    return enrich(conn, rows)[0] if rows else None
+
+
+def countersign_landed(conn: sqlite3.Connection, repo: Any, change_id: Any, decision_id: str) -> bool:
+    """Whether any unsuperseded merged ``land_change`` row of (``repo``, ``change_id``) cites ``decision_id``."""
+    return any(r.get("is_superseded") is False and r["evidence"].get("countersign_decision_id") == decision_id
+               for r in _change_rows(conn, _MERGED_LANDINGS_SQL, (), repo, change_id))
+
+
 def find_countersigns(repo: Any, change_id: Any, *, db_path: Optional[Path] = None) -> Optional[list[dict[str, Any]]]:
     """Every ``countersign_rejection`` row (active, revoked or superseded) whose evidence names ``repo``
     (case-insensitive) and ``change_id``, enriched with ``is_superseded`` and newest first; never windowed.

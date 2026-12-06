@@ -512,6 +512,88 @@ class TestCountersignLandFlow(unittest.TestCase):
         with self.assertRaisesRegex(countersign.CountersignConflictError, "already landed"):
             countersign.revoke_countersign(_PR_REPO, _PR, fresh["countersign"]["id"], why="late", actor="cli")
 
+    def test_a_revoked_key_replay_never_reconciles_a_merged_change(self):
+        from factonio.repos import countersign
+
+        _code, behavior = self._round()
+        row = self._countersign(verify_card_ids=[behavior], idempotency_key="k-1")["countersign"]
+        countersign.revoke_countersign(_PR_REPO, _PR, row["id"], why="risk no longer acceptable", actor="cli")
+        with self.assertRaisesRegex(countersign.CountersignConflictError, "revoked") as ctx:
+            self._countersign(_FakeForge(state="merged"), verify_card_ids=[behavior], idempotency_key="k-1")
+        self.assertEqual(ctx.exception.expected, {"verify_card_ids": [behavior], "panel_id": None})
+        self.assertEqual(self._rows("land_change"), [])
+        fresh = self._countersign(_FakeForge(state="merged"), verify_card_ids=[behavior])
+        self.assertEqual(self._rows("land_change")[0]["evidence"]["countersign_decision_id"], fresh["countersign"]["id"])
+
+    def test_concurrent_distinct_key_revocations_write_one_revocation(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from unittest import mock
+
+        from factonio.repos import countersign
+
+        _code, behavior = self._round()
+        row = self._countersign(verify_card_ids=[behavior])["countersign"]
+        barrier, original = Barrier(4), countersign._write
+
+        def synced(*a: Any, **kw: Any) -> Any:
+            barrier.wait(timeout=30)
+            return original(*a, **kw)
+
+        def revoke(key: str) -> Any:
+            try:
+                return countersign.revoke_countersign(_PR_REPO, _PR, row["id"], why="revoke", actor="human",
+                                                      idempotency_key=key)
+            except countersign.CountersignConflictError as exc:
+                return exc
+
+        keys = [f"r-{i}" for i in range(4)]
+        with mock.patch.object(countersign, "_write", synced), ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(revoke, keys))
+        wins = [r for r in results if isinstance(r, dict)]
+        self.assertEqual((len(wins), sum(isinstance(r, countersign.CountersignConflictError) for r in results)), (1, 3))
+        revoked = [r for r in self._rows("countersign_rejection") if r["result"] == "revoked"]
+        self.assertEqual([r["id"] for r in revoked], [wins[0]["revoked"]["id"]])
+        replay = countersign.revoke_countersign(_PR_REPO, _PR, row["id"], why="revoke", actor="human",
+                                                idempotency_key=keys[results.index(wins[0])])
+        self.assertEqual((replay["replayed"], replay["revoked"]["id"]), (True, wins[0]["revoked"]["id"]))
+
+    def _interleaved(self, first: str) -> None:
+        """Start a revoke (``first="reconcile"``) or a merged-Change reconciliation (``first="revoke"``) and let the
+        other operation commit after it validated, right before its own write transaction."""
+        from unittest import mock
+
+        from factonio.repos import countersign
+
+        _code, behavior = self._round()
+        row = self._countersign(verify_card_ids=[behavior])["countersign"]
+        hooked = "_write" if first == "reconcile" else "_reconcile"
+        original = getattr(countersign, hooked)
+
+        def reconcile() -> Any:
+            return self._countersign(_FakeForge(state="merged"), verify_card_ids=[behavior])
+
+        def revoke() -> Any:
+            return countersign.revoke_countersign(_PR_REPO, _PR, row["id"], why="revoke", actor="cli")
+
+        def interleave(*a: Any, **kw: Any) -> Any:
+            with mock.patch.object(countersign, hooked, original):
+                reconcile() if first == "reconcile" else revoke()
+            return original(*a, **kw)
+
+        with mock.patch.object(countersign, hooked, interleave), self.assertRaises(countersign.CountersignConflictError):
+            revoke() if first == "reconcile" else reconcile()
+        revoked = [r for r in self._rows("countersign_rejection") if r["result"] == "revoked"]
+        landings = self._rows("land_change")
+        self.assertEqual((len(revoked), len(landings)), (0, 1) if first == "reconcile" else (1, 0))
+        self.assertEqual([r["evidence"]["countersign_decision_id"] for r in landings], [row["id"]] * len(landings))
+
+    def test_revoke_and_reconciliation_serialize_in_either_order(self):
+        for first in ("reconcile", "revoke"):
+            with self.subTest(first=first):
+                self.setUp()
+                self._interleaved(first)
+
     def test_a_rejecting_panel_is_countersigned_by_its_panel_id(self):
         from factonio.repos.countersign import CountersignConflictError
         from tests._repo_fixtures import _complete

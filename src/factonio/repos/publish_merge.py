@@ -104,12 +104,14 @@ def record_land(
     expected_head_sha: Optional[str], method: Optional[str], delete_branch: bool, allow_patch_continuity: bool,
     allow_stacked_merge: bool, workstream: Optional[str], card_id: Optional[str], actor: Optional[str],
     countersign_decision_id: Optional[str] = None, reconciled: bool = False,
+    reconcile_guard: Optional[Callable[[sqlite3.Connection], None]] = None,
 ) -> Optional[dict[str, Any]]:
     """One durable ``land_change`` row (merged / queued / refused) for a change number or a local branch: the
     landed exact head, the ``landed_sha`` it produced, the method and whether the branch was deleted (kept
     branches stay traceable through this row). A landing accepted through an owner countersign adds
     ``countersigned`` / ``countersign_decision_id``; an out-of-band merge settled by one also adds ``reconciled``.
-    Returns the row, or ``None`` when it could not be recorded; a ``reconciled`` row is `_record_reconciled_land`."""
+    Returns the row, or ``None`` when it could not be recorded; a ``reconciled`` row is `_record_reconciled_land`,
+    whose ``reconcile_guard`` runs (and may raise) inside its write transaction."""
     if res.get("merged"):
         result = "merged"
     elif res.get("queued"):
@@ -148,7 +150,7 @@ def record_land(
     context: dict[str, Any] = {"result": result, "workstream": workstream, "card_id": card_id, "actor": actor}
     if reconciled:
         return _record_reconciled_land(repo_spec, change_id, scrub_loosening_hints(why, f"{label} {result}")[:500],
-                                       evidence, **context)
+                                       evidence, guard=reconcile_guard, **context)
     row = record_gate_row("land_change", phase="merge", repo_spec=repo_spec, why=why, fallback=f"{label} {result}",
                           evidence=evidence, **context)
     if result == "refused" and not isinstance(change_id, str):
@@ -159,13 +161,18 @@ def record_land(
 
 def _record_reconciled_land(
     repo_spec: str, change_id: Any, why: str, evidence: dict[str, Any], *, result: str, workstream: Optional[str],
-    card_id: Optional[str], actor: Optional[str],
+    card_id: Optional[str], actor: Optional[str], guard: Optional[Callable[[sqlite3.Connection], None]] = None,
 ) -> dict[str, Any]:
-    """The one merged ``land_change`` row settling an out-of-band merge: the existing merged row of (repo, Change)
-    is looked up and the new one appended in a single write transaction, so concurrent reconciliations converge on
-    one row. Never best-effort: ``sqlite3.Error`` / ``OSError`` propagate."""
+    """The one merged ``land_change`` row settling an out-of-band merge: ``guard`` runs, the existing merged row of
+    (repo, Change) is looked up and the new one appended in a single write transaction, so concurrent reconciliations
+    converge on one row. Never best-effort: ``sqlite3.Error`` / ``OSError`` and ``guard``'s errors propagate."""
+    def existing(conn: sqlite3.Connection) -> Optional[str]:
+        if guard is not None:
+            guard(conn)
+        return (merged_landing(conn, evidence["repo"], change_id) or {}).get("id")
+
     row, _ = log_decision_once(
-        "land_change", existing=lambda conn: (merged_landing(conn, evidence["repo"], change_id) or {}).get("id"),
+        "land_change", existing=existing,
         repo_slug=str(repo_spec or ""), phase="merge", why=why, evidence=evidence, result=result,
         workstream=workstream or "", card_id=card_id or "", actor=actor or "orchestrator",
     )
