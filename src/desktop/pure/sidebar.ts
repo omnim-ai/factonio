@@ -6,7 +6,7 @@ import { positiveTs, startedDurationSeconds } from './cardTimers'
 import { latestCard, posInt } from './cards'
 import { durationOrNull } from './checkTimers'
 import { REJECT_VERDICTS, WORKSTREAM_SLUG_RE } from './constants'
-import { fmtDur, normalizeWirePhase, wsName } from './formatters'
+import { fmtDur, normalizeWirePhase, verdictTone, wsName } from './formatters'
 import { workstreamMode } from './panels'
 import { describeSaveError } from './repos'
 import { MAX_DETAIL_CHARS, MAX_NAME_CHARS, servedLine, workstreamDisplayName } from './summaries'
@@ -16,17 +16,17 @@ import type { LaneModelDisplay } from './vendor'
 import { isUnresolvedBlock, isUnresolvedInconclusive, isUnresolvedReject, scopedBucket } from './workstreams'
 import type { WorkstreamsMeta, TrailByWorkstream } from './workstreams'
 
-/** Semantic tone of one spine stage: green pass, red reject, amber human action, blue running. */
-export type StageTone = 'ok' | 'bad' | 'warn' | 'run' | 'wait'
+/** Semantic tone of one spine stage: green pass, red reject, amber human action, blue running, warm-neutral settled (Countersigned). */
+export type StageTone = 'ok' | 'bad' | 'warn' | 'run' | 'wait' | 'muted'
 
 /** A spine stage whose contextual detail strip can open beneath the spine. */
 export type UnitStage = 'build' | 'checks' | 'code' | 'behavior' | 'gate' | 'history'
 
 export const UNIT_STAGES: readonly UnitStage[] = ['build', 'checks', 'code', 'behavior', 'gate', 'history']
 
-const STAGE_TONE: Readonly<Record<string, StageTone>> = { done: 'ok', merged: 'ok', fast: 'ok', attention: 'bad', needs_input: 'warn', ready: 'warn', running: 'run' }
+const STAGE_TONE: Readonly<Record<string, StageTone>> = { done: 'ok', merged: 'ok', fast: 'ok', attention: 'bad', needs_input: 'warn', ready: 'warn', running: 'run', countersigned: 'muted' }
 
-const TONE_RANK: Readonly<Record<StageTone, number>> = { ok: 0, wait: 1, run: 2, warn: 3, bad: 4 }
+const TONE_RANK: Readonly<Record<StageTone, number>> = { ok: 0, wait: 1, muted: 2, run: 3, warn: 4, bad: 5 }
 
 const own = <T>(table: Readonly<Record<string, T>>, key: unknown): T | undefined => (typeof key === 'string' && Object.hasOwn(table, key) ? table[key] : undefined)
 
@@ -144,13 +144,21 @@ export function standardVerifyMark(cards: readonly Card[], stage: 'code' | 'beha
   if (!model) return []
   const status = fieldOf(card, 'status')
   const seconds = startedDurationSeconds(status, fieldOf(card, 'active_duration_seconds'), fieldOf(card, 'elapsed_seconds'))
-  return [timedMark({ label: model.short, full: model.full }, own(CELL_MARK, state) ?? ['…', 'run'], seconds, status, fieldOf(card, 'started_at'))]
+  return [timedMark({ label: model.short, full: model.full }, cellMark(state, card), seconds, status, fieldOf(card, 'started_at'))]
+}
+
+// A countersigned cell keeps its card's original `✕` / `?` mark.
+function cellMark(state: string, card: Card | null): readonly [string, StageTone] {
+  if (state === 'countersigned') return [verdictTone(fieldOf(card, 'verdict')) === 'warn' ? '?' : '✕', 'muted']
+  return own(CELL_MARK, state) ?? ['…', 'run']
 }
 
 /** One lane grammar for both Rigors: the panel's lanes when it has any, else the standard Verify Card's row. */
 export function verifyCellMarks(panelLanes: unknown, currentCards: readonly Card[], stage: 'code' | 'behavior', phase: string, state: string): LaneMark[] {
   const lanes = laneMarks(panelLanes, phase)
-  return lanes.length ? lanes : standardVerifyMark(currentCards, stage, state)
+  if (!lanes.length) return standardVerifyMark(currentCards, stage, state)
+  // A countersigned cell's decided failing lanes read settled, keeping their `✕` / `?`.
+  return state === 'countersigned' ? lanes.map(m => (m.tone === 'bad' || m.tone === 'warn' ? { ...m, tone: 'muted' } : m)) : lanes
 }
 
 /** One step of the collapsible shared framing strip (Define / Design). */
@@ -467,7 +475,7 @@ export interface CollapsedStatus {
 
 /** One progress-bar segment: a spawned unit's tone, or a neutral planned-but-unspawned track. */
 export interface CollapsedSegment {
-  tone: StageTone | 'unspawned'
+  tone: StageTone | 'muted' | 'unspawned'
   label: string
 }
 
@@ -515,8 +523,8 @@ export function validPlannedUnits(wsMeta: unknown, mode: unknown): number | null
   return isPlannedCount(v) ? v : null
 }
 
-/** A unit's progress segment tone: its badge tone, `info` running reads blue, anything else waits. */
-export const unitSegmentTone = (unit: Pick<Unit, 'tone'>): StageTone => own(GIT_TONE, unit.tone) ?? 'wait'
+/** A unit's progress segment tone: its badge tone, `info` running reads blue, Countersigned `muted` reads settled, anything else waits. */
+export const unitSegmentTone = (unit: Pick<Unit, 'tone'>): StageTone | 'muted' => unit.tone === 'muted' ? 'muted' : own(GIT_TONE, unit.tone) ?? 'wait'
 
 const collapsed = (text: CollapsedStatusText, tone: StageTone): CollapsedStatus => ({ text, tone, running: tone === 'run' })
 
@@ -580,11 +588,11 @@ export function collapsedWorkstreamStatus(i: CollapsedHeaderInput): CollapsedSta
 }
 
 // Breakdown words in signal order; badges outside the table (`Pending`) read `queued`.
-const BREAKDOWN_ORDER = ['needs reply', 'ready to publish', 'rejected', 'blocked', 'inconclusive', 'merged', 'passed', 'building', 'verifying', 'waiting on CI', 'queued'] as const
+const BREAKDOWN_ORDER = ['needs reply', 'ready to publish', 'rejected', 'blocked', 'inconclusive', 'merged', 'countersigned', 'passed', 'building', 'verifying', 'waiting on CI', 'queued'] as const
 
 const BREAKDOWN_OF_BADGE: Readonly<Record<string, string>> = {
   'Needs reply': 'needs reply', 'Ready to publish': 'ready to publish', Ready: 'ready to publish', Rejected: 'rejected', Blocked: 'blocked',
-  Inconclusive: 'inconclusive', Merged: 'merged', Passed: 'passed', Building: 'building', Verifying: 'verifying', 'Waiting on CI': 'waiting on CI', Queued: 'queued'
+  Inconclusive: 'inconclusive', Merged: 'merged', Countersigned: 'countersigned', Passed: 'passed', Building: 'building', Verifying: 'verifying', 'Waiting on CI': 'waiting on CI', Queued: 'queued'
 }
 
 const BREAKDOWN_MAX = 3

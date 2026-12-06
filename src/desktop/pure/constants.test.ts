@@ -115,7 +115,7 @@ describe('decision trail', () => {
       stop_the_line: 'bad', fix_incomplete: 'bad', no_winner: 'bad', proof_failed: 'bad', product_regression: 'bad',
       inconclusive: 'warn', pending: 'warn', pivot: 'warn', escape: 'warn',
       flaky: 'warn', not_reproduced: 'warn', tie: 'warn', harness_gap: 'warn', doc_drift: 'warn',
-      spawned: 'info', recorded: 'info', queued: 'info',
+      spawned: 'info', recorded: 'info', queued: 'info', countersigned: 'info', revoked: 'warn',
       actionable: 'info', no_action: 'info', superseded: 'info', abandoned: 'warn', archived: 'info'
     })
     expect(C.TRAIL_SB_TONE).toEqual({ ok: 'pass', bad: 'reject', warn: 'warn', info: 'info' })

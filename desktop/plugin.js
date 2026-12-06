@@ -87,6 +87,8 @@ var TRAIL_TONE = {
   spawned: "info",
   recorded: "info",
   queued: "info",
+  countersigned: "info",
+  revoked: "warn",
   actionable: "info",
   no_action: "info",
   superseded: "info",
@@ -762,6 +764,8 @@ select.fc-input { padding: 0 22px 0 8px; }
   --fc-sb-run: var(--ui-info, var(--ui-accent));
   --fc-sb-run-text: color-mix(in srgb, var(--fc-sb-run) 70%, var(--ui-text-primary));
   --fc-sb-seg-track: color-mix(in srgb, var(--ui-text-primary) 16%, transparent);
+  --fc-sb-settled: color-mix(in srgb, var(--fc-sb-warn) 44%, var(--ui-text-secondary));
+  --fc-sb-settled-text: color-mix(in srgb, var(--fc-sb-warn) 38%, var(--ui-text-primary));
   --fc-mtx-dim: 0.24;
   container: fc-sb / inline-size;
   position: relative; height: 100%; min-width: 0; display: flex; flex-direction: column;
@@ -812,6 +816,7 @@ select.fc-input { padding: 0 22px 0 8px; }
 .fc-sb-badge[data-tone="info"] { background: color-mix(in srgb, var(--fc-sb-run) 14%, transparent); color: color-mix(in srgb, var(--fc-sb-run) 70%, var(--ui-text-primary)); }
 .fc-sb-badge[data-tone="run"] { background: color-mix(in srgb, var(--fc-sb-run) 14%, transparent); color: var(--fc-sb-run-text); }
 .fc-sb-badge[data-tone="wait"] { background: color-mix(in srgb, var(--ui-text-tertiary) 13%, transparent); color: var(--ui-text-secondary); }
+.fc-sb-badge[data-tone="muted"] { background: color-mix(in srgb, var(--fc-sb-warn) 9%, var(--ui-row-active-background)); color: var(--fc-sb-settled-text); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--fc-sb-warn) 26%, var(--ui-stroke-secondary)); }
 .fc-sb-ws-head { display: flex; align-items: flex-start; gap: 4px; min-width: 0; padding: 4px 8px 2px 4px; }
 .fc-sb-ws[data-open="false"] > .fc-sb-ws-head { padding-bottom: 5px; }
 .fc-sb-ws-toggle { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: stretch; gap: 5px; min-height: 26px; padding: 3px 4px; border: 0; border-radius: 6px; background: transparent; text-align: left; cursor: pointer; }
@@ -827,6 +832,7 @@ select.fc-input { padding: 0 22px 0 8px; }
 .fc-sb-ws-segs { flex: none; display: inline-flex; align-items: center; gap: 2px; }
 .fc-sb-ws-seg { flex: none; width: 12px; height: 4px; border-radius: 2px; background: var(--fc-sb-seg-track); }
 .fc-sb-ws-seg[data-tone="ok"], .fc-sb-ws-seg[data-tone="bad"], .fc-sb-ws-seg[data-tone="warn"], .fc-sb-ws-seg[data-tone="run"] { background: var(--fc-tone); }
+.fc-sb-ws-seg[data-tone="muted"] { background: var(--fc-sb-settled); }
 .fc-sb-ws-seg[data-tone="wait"] { background: color-mix(in srgb, var(--ui-text-tertiary) 45%, transparent); }
 .fc-sb-ws-bar-cont { flex: none; display: flex; width: 48px; height: 4px; overflow: hidden; border-radius: 2px; background: var(--fc-sb-seg-track); }
 .fc-sb-ws-bar-fill { height: 100%; background: var(--ui-success); }
@@ -1490,7 +1496,8 @@ svg.fc-sb-i[data-icon="merge"] { width: 12px; height: 12px; stroke-width: 1.3; }
 .fc-sb [data-tone="bad"] { --fc-tone: var(--dt-destructive); }
 .fc-sb [data-tone="warn"] { --fc-tone: var(--fc-sb-warn); }
 .fc-sb [data-tone="run"] { --fc-tone: var(--fc-sb-run); }
-.fc-sb [data-tone="wait"], .fc-sb [data-tone="muted"] { --fc-tone: var(--ui-text-tertiary); }
+.fc-sb [data-tone="wait"] { --fc-tone: var(--ui-text-tertiary); }
+.fc-sb [data-tone="muted"] { --fc-tone: var(--fc-sb-settled); }
 /* The running cue: a 3x3 micro-LED Raster Scan lit row by row in a serpentine order (1 2 3 6 5 4 7 8 9). */
 .fc-mtx { display: inline-grid; grid-template-columns: repeat(3, 2.2px); grid-template-rows: repeat(3, 2.2px); gap: 1.3px; width: 9.2px; height: 9.2px; flex: none; color: var(--fc-tone, var(--fc-sb-run)); }
 .fc-mtx > i { display: block; width: 2.2px; height: 2.2px; border-radius: 0.65px; background: currentColor; animation: fc-mtx-scan 1.62s ease-out infinite; }
@@ -1583,6 +1590,7 @@ button.fc-sb-lg-row:hover { background: var(--ui-row-hover-background); }
 .fc-vf-stage::before { content: ""; position: absolute; left: calc(var(--vf-rail-x) - var(--vf-pad) - var(--vf-stage-bw) - var(--vf-dot) / 2); top: 13px; width: var(--vf-dot); height: var(--vf-dot); box-sizing: border-box; border-radius: 999px; border: 1.5px solid var(--fc-tone, var(--ui-text-tertiary)); background: var(--fc-tone, var(--ui-bg-elevated, var(--ui-bg-sidebar))); transform: translateY(-50%); }
 .fc-vf-checks::before, .fc-vf-verify::before { top: calc(var(--vf-head-h) / 2); }
 .fc-vf-stage[data-tone="wait"]::before { background: var(--ui-bg-elevated, var(--ui-bg-sidebar)); }
+.fc-vf-stage[data-tone="muted"]::before { border-color: var(--fc-sb-settled); background: var(--fc-sb-settled); }
 /* a running stage swaps its dot for the Raster Scan node, whose opaque knockout breaks the rail around it */
 .fc-vf-stage[data-running="true"]::before { display: none; }
 .fc-vf-node { position: absolute; left: calc(var(--vf-rail-x) - var(--vf-pad) - var(--vf-stage-bw) - var(--vf-node) / 2); top: 13px; width: var(--vf-node); height: var(--vf-node); border-radius: 3px; background: var(--ui-bg-elevated, var(--ui-bg-sidebar)); display: grid; place-items: center; transform: translateY(-50%); pointer-events: none; z-index: 2; }
@@ -1610,6 +1618,7 @@ button.fc-sb-lg-row:hover { background: var(--ui-row-hover-background); }
 .fc-vf-checks { flex-direction: column; flex-wrap: nowrap; align-items: stretch; gap: 0; padding: 0; }
 .fc-vf-checks > .fc-vf-btn { width: 100%; min-height: var(--vf-head-h); padding: 5px 8px; flex-wrap: wrap; row-gap: 3px; }
 .fc-vf-ck-pill { flex: none; margin-left: auto; display: inline-flex; align-items: center; gap: 3px; height: 17px; padding: 0 6px; border-radius: 999px; font-size: 10px; font-weight: 600; white-space: nowrap; border: 1px solid color-mix(in srgb, var(--fc-tone, var(--ui-text-secondary)) 34%, transparent); background: color-mix(in srgb, var(--fc-tone, var(--ui-text-secondary)) 12%, transparent); color: color-mix(in srgb, var(--fc-tone, var(--ui-text-secondary)) 70%, var(--ui-text-primary)); }
+.fc-vf-ck-pill[data-tone="muted"] { border-color: color-mix(in srgb, var(--fc-sb-settled) 34%, transparent); background: color-mix(in srgb, var(--fc-sb-settled) 12%, transparent); color: var(--fc-sb-settled-text); }
 .fc-vf-ck-pill .fc-sb-i { width: 10px; height: 10px; }
 .fc-vf-ck-grid { list-style: none; margin: 0; padding: 0; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); min-width: 0; border-top: 1px solid var(--ui-stroke-tertiary); border-radius: 0 0 5px 5px; overflow: hidden; }
 .fc-vf-ck { position: relative; min-width: 0; display: flex; flex-direction: column; gap: 1px; padding: 5px 7px 6px; font-size: 10.5px; }
@@ -1656,6 +1665,7 @@ button.fc-sb-lg-row:hover { background: var(--ui-row-hover-background); }
 .fc-vf-mark { display: flex; align-items: baseline; gap: 4px; min-width: 0; white-space: nowrap; }
 .fc-vf-mark-v { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .fc-vf-mark b { flex: none; font-weight: 700; color: var(--fc-tone, var(--ui-text-secondary)); }
+.fc-vf-mark[data-tone="muted"] b { color: var(--fc-sb-settled-text); }
 .fc-vf-mark > .fc-vf-cell-dur { flex: none; margin-left: auto; }
 .fc-vf-cell[data-tone="ok"] .fc-sb-i { color: var(--ui-success); }
 .fc-vf-cell[data-tone="run"] { background: color-mix(in srgb, var(--fc-sb-run) 7%, transparent); }
@@ -1667,6 +1677,8 @@ button.fc-sb-lg-row:hover { background: var(--ui-row-hover-background); }
 .fc-vf-cell[data-tone="warn"] .fc-sb-i, .fc-vf-cell[data-tone="warn"] .v { color: var(--fc-sb-warn-text); font-weight: 600; }
 .fc-vf-cell[data-tone="warn"] .t { color: var(--ui-text-primary); }
 .fc-vf-cell[data-tone="wait"] .v { color: var(--ui-text-tertiary); font-weight: 500; }
+.fc-vf-cell[data-tone="muted"] { background: color-mix(in srgb, var(--fc-sb-settled) 9%, transparent); }
+.fc-vf-cell[data-tone="muted"] .fc-sb-i, .fc-vf-cell[data-tone="muted"] .v { color: var(--fc-sb-settled-text); }
 .fc-vf-cell:hover { background: var(--ui-row-hover-background); }
 .fc-vf-cell:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: -2px; }
 .fc-vf-cell[aria-pressed="true"] { background: color-mix(in srgb, var(--fc-tone, var(--ui-text-primary)) 11%, var(--ui-bg-card, transparent)); box-shadow: inset 0 -2px 0 var(--fc-tone, var(--ui-text-primary)); }
@@ -1783,6 +1795,7 @@ button.fc-sb-lg-row:hover { background: var(--ui-row-hover-background); }
 .fc-sb-detail[data-tone="wait"] { --fc-detail-edge: var(--ui-stroke-primary, var(--ui-stroke-secondary)); }
 .fc-sb-detail::before { content: ""; position: absolute; left: 0; top: 4px; bottom: 4px; width: 2.5px; border-radius: 2px; background: transparent; }
 .fc-sb-detail[data-tone="bad"]::before, .fc-sb-detail[data-tone="warn"]::before, .fc-sb-detail[data-tone="run"]::before, .fc-sb-detail[data-tone="ok"]::before { background: var(--fc-tone); }
+.fc-sb-detail[data-tone="muted"]::before { background: var(--fc-sb-settled); }
 .fc-sb-detail::after { content: ""; position: absolute; top: -5px; left: 20px; width: 8px; height: 8px; box-sizing: border-box; transform: rotate(45deg); background: var(--fc-detail-bg); border-left: 1px solid var(--fc-detail-edge); border-top: 1px solid var(--fc-detail-edge); clip-path: polygon(0 0, 100% 0, 100% 25%, 25% 100%, 0 100%); pointer-events: none; }
 .fc-sb-detail[data-stage="code"]::after { left: calc(25% - 4px); }
 .fc-sb-detail[data-stage="behavior"]::after { left: calc(75% - 4px); }
@@ -1974,8 +1987,8 @@ function checkTimer(t, state, nowMs, timeoutS = null) {
 }
 
 // src/desktop/pure/pipeline.ts
-var VF_WORD = { done: "Passed", running: "Running", queued: "Queued", pending: "Queued", held: "Held", fast: "Covered by Harness", attention: "Rejected", needs_input: "Inconclusive" };
-var VF_ICON = { done: "check", queued: "ring", pending: "ring", held: "dash", fast: "bolt", attention: "x", needs_input: "ring", running: "ring" };
+var VF_WORD = { done: "Passed", running: "Running", queued: "Queued", pending: "Queued", held: "Held", fast: "Covered by Harness", attention: "Rejected", needs_input: "Inconclusive", countersigned: "Countersigned" };
+var VF_ICON = { done: "check", queued: "ring", pending: "ring", held: "dash", fast: "bolt", attention: "x", needs_input: "ring", running: "ring", countersigned: "shield" };
 var BUILD_WORD = { done: "Done", running: "Running", attention: "Blocked", needs_input: "Needs reply", queued: "Queued", pending: "Queued" };
 var CK_WORD = { pass: "Passed", fail: "Blocked", pending: "Running", skipped: "Skipped", queued: "Queued", running: "Running" };
 var CHECK_GROUP_WORD = { pass: "Passed", fast: "Fast-path", fail: "Failed", pending: "Waiting", skipped: "Skipped", queued: "Queued", running: "Running" };
@@ -1991,7 +2004,7 @@ function gateNodeView(gate) {
   return { label: gate.label, icon: "ring", sub: wordOf(GATE_SUB, gate.state) ?? "Waiting" };
 }
 var checksWord = (checks) => checks ? checks.fastPath ? "Fast-path" : wordOf(CK_WORD, checks.status) ?? null : null;
-var VERIFY_PRIORITY = [["attention", "Rejected"], ["needs_input", "Inconclusive"], ["running", "Running"], ["held", "Held"]];
+var VERIFY_PRIORITY = [["attention", "Rejected"], ["needs_input", "Inconclusive"], ["running", "Running"], ["held", "Held"], ["countersigned", "Countersigned"]];
 var passed = (state) => state === "done" || state === "fast";
 function verifyWord(diff, bb) {
   for (const [state, word] of VERIFY_PRIORITY)
@@ -2888,6 +2901,7 @@ var DECISION_TITLES = {
   change_gate: "Change gate check",
   bootstrap_verify: "Bootstrap verify",
   land_change: "Change landed",
+  countersign_rejection: "Rejection countersigned",
   publish_change: "Publish change",
   restack_change: "Change restacked",
   close_change: "Change closed",
@@ -7202,6 +7216,65 @@ function snapshotMeta(snap) {
 var isLegacyGateMeta = (meta) => !(isPlainRecord(meta) && Object.hasOwn(meta, "change_gates"));
 var isGateUrgent = (g) => !!g && (g.unreachable || g.tone === "bad");
 
+// src/desktop/pure/countersign.ts
+var COUNTERSIGN_DECISION = "countersign_rejection";
+var COUNTERSIGN_ACTORS = new Set(["cli", "human"]);
+var isRepoPath = (v) => typeof v === "string" && REPO_PATH.test(v) && !v.split("/").some((s) => s === "." || s === ".." || s.startsWith("-")) && !!barrierStr(v);
+var fullSha2 = (v) => typeof v === "string" && FULL_SHA_RE.test(v.toLowerCase()) ? v.toLowerCase() : null;
+var sameChange = (a, b) => typeof a === typeof b && a === b && (typeof a === "string" ? a !== "" : Number.isInteger(a) && a !== 0);
+var sameRepo2 = (a, b) => isRepoPath(a) && isRepoPath(b) && low(a) === low(b);
+var supportedSchema = (ev) => !Object.hasOwn(ev, "schema_version") || ev.schema_version === 1;
+var isActive = (d) => d.decision === COUNTERSIGN_DECISION && d.result === "countersigned" && d.is_superseded === false && COUNTERSIGN_ACTORS.has(d.actor);
+var pinnedTo = (t, head) => (t.cardIds.length > 0 || t.panelId !== null) && t.heads.every((h) => h === head);
+function activeEvidence(row) {
+  if (!isPlainRecord(row) || !isActive(row))
+    return null;
+  const ev = row.evidence;
+  return isPlainRecord(ev) && supportedSchema(ev) && Array.isArray(ev.verify_card_ids) ? ev : null;
+}
+function countersignCovers(row, t) {
+  const ev = activeEvidence(row);
+  const head = fullSha2(ev?.head_sha);
+  if (!ev || !head || !pinnedTo(t, head))
+    return false;
+  const named = new Set(arrayOr(ev.verify_card_ids).filter((x) => typeof x === "string"));
+  return sameRepo2(ev.repo, t.repo) && sameChange(ev.change_id, t.changeId) && t.cardIds.every((id) => named.has(id)) && (t.panelId === null || ev.panel_id === t.panelId);
+}
+function countersignRows(wsMeta, wsTrail) {
+  return [...arrayOr(wsTrail), ...arrayOr(recordOr(wsMeta).governing_trail)].filter((d) => isPlainRecord(d) && d.decision === COUNTERSIGN_DECISION);
+}
+function countersignForUnit(target, rows) {
+  if (!target)
+    return null;
+  let best = null;
+  for (const d of rows) {
+    if (countersignCovers(d, target) && (!best || (trailMs(d.ts) ?? 0) > (trailMs(best.ts) ?? 0)))
+      best = d;
+  }
+  return best;
+}
+function countersignNamesCard(row, card) {
+  const ev = recordOr(row?.evidence);
+  if (!row || !card)
+    return false;
+  return arrayOr(ev.verify_card_ids).includes(String(card.id)) || !!card.panel_id && card.panel_id === ev.panel_id;
+}
+var countersignPanelId = (row) => {
+  const id = recordOr(row?.evidence).panel_id;
+  return typeof id === "string" && id ? id : null;
+};
+function countersignedCardIds(units) {
+  const out = new Map;
+  for (const u of units) {
+    if (!u.countersign)
+      continue;
+    for (const c of u.covered)
+      if (c)
+        out.set(String(c.id), u.countersign);
+  }
+  return out;
+}
+
 // src/desktop/pure/publish.ts
 var isVerifyPhase = (phase) => {
   const p = normalizeWirePhase(phase);
@@ -7358,7 +7431,7 @@ function publishDrift(info, verifiedSha) {
 // src/desktop/pure/workstreams.ts
 var isCardObj = (c) => !!c && typeof c === "object";
 function isUnresolvedVerdict(c, wsCards, tone, wsMeta, wsTrail) {
-  if (verdictTone(c?.verdict) !== tone)
+  if (verdictTone(c?.verdict) !== tone || countersignCoverage(wsCards, wsMeta, wsTrail).byCard.has(String(c?.id)))
     return false;
   return !isSupersededVerdict(c, unitCardsOf(c, wsCards, wsMeta, wsTrail));
 }
@@ -7553,10 +7626,8 @@ function publishedChangeIdOf(decision, ev) {
   const id = decision === "publish_change" ? ev.change_id : decision === "publish_pr" ? canonicalField(ev, "change_id", "pr_number") : undefined;
   return posInt(id) ? id : null;
 }
-var isRepoPath = (v) => typeof v === "string" && REPO_PATH.test(v) && !v.split("/").some((s) => s === "." || s === ".." || s.startsWith("-")) && !!barrierStr(v);
 var BAD_BRANCH_RE = /^[-+./]|\.\.|[:~^?*[\\\s\p{Cc}]|@\{|\/\/|\/\.|\.lock(?:\/|$)|[./]$|^@$|^HEAD$/u;
 var isBranchName = (v) => !!barrierStr(v) && !BAD_BRANCH_RE.test(v);
-var fullSha2 = (v) => typeof v === "string" && FULL_SHA_RE.test(v.toLowerCase()) ? v.toLowerCase() : null;
 var sameBase = (a, b) => a == null || b == null || typeof a === "string" && a === b;
 function publishRowMatches(d, t) {
   const ev = fieldOf(d, "evidence");
@@ -7686,9 +7757,10 @@ function retryOf(loop, rounds, ck) {
   const from = (prev?.verifyCards || []).length || !ck ? "verify" : "checks";
   return { n: loop.count, max: loop.max, state: loop.state, from };
 }
+var countersignedNode = (state, countersign) => countersign && (state === "attention" || state === "needs_input") ? "countersigned" : state;
 function verifyNodeState(ph, x) {
   if (x.active[ph].length)
-    return flowNodeState(x.active[ph], x.cards, x.panels);
+    return countersignedNode(flowNodeState(x.active[ph], x.cards, x.panels), x.countersign);
   if (x.isMerged)
     return mergedVerifyFallback(x.rounds, ph, x.panels);
   if (x.ck?.blocked)
@@ -7708,7 +7780,7 @@ function computeUnitFlow(unit, panels, isMerged, maxFixRounds, checks = null) {
   const active = activeVerifyLanes(rounds[rounds.length - 1]);
   const impls = cards.filter((c) => !!c && phaseOf(c) === "build");
   const ck = checks && typeof checks === "object" ? checks : null;
-  const x = { active, cards, rounds, panels, isMerged, ck };
+  const x = { countersign: unit?.countersign, active, cards, rounds, panels, isMerged, ck };
   const diff = verifyNodeState("verify-code", x);
   const bb = verifyNodeState("verify-behavior", x);
   const panelHeld = [["verify-code", diff], ["verify-behavior", bb]].some(([ph, s]) => s !== "done" && lanesPanelId(active[ph]));
@@ -7740,6 +7812,63 @@ function unitPanelHold(rounds, panels) {
   }
   return hold;
 }
+var cardHeads = (c) => [fullSha2(fieldOf(c.pr, "head_sha")), fullSha2(fieldOf(c.local_target, "head_sha"))].filter((h) => !!h);
+function unitChange(key, cards) {
+  const kind = unitKindOf(key);
+  if (kind === "pr") {
+    const pr = unitPr(key, cards);
+    return pr.number !== null && pr.repo ? { repo: pr.repo, changeId: pr.number } : null;
+  }
+  const repo = cards.map((c) => barrierStr(fieldOf(c.local_target, "repo"))).find(Boolean);
+  return kind === "local" && repo ? { repo, changeId: key.slice("local:".length) } : null;
+}
+var isOpenVerdict = (c) => verdictTone(c.verdict) === "reject" || verdictTone(c.verdict) === "warn";
+function failingSet(cards, rounds, panels) {
+  if ((rounds[rounds.length - 1]?.verifyCards ?? []).some((c) => c.status !== "done"))
+    return null;
+  const holds = activePanelIds(rounds).map((id) => [id, panelHoldOf(panels, id)]);
+  const failing = holds.filter(([, h]) => h).map(([id]) => id);
+  if (holds.some(([, h]) => h === "pending") || failing.length > 1)
+    return null;
+  const panelId = failing[0] ?? null;
+  const inPanel = (c) => panelId !== null && c.panel_id === panelId;
+  const open = cards.filter((c) => !inPanel(c) && isOpenVerdict(c) && !isSupersededVerdict(c, cards));
+  if (!open.length && panelId === null)
+    return null;
+  return { cardIds: open.map((c) => String(c.id)).sort(), panelId, covered: [...open, ...cards.filter(inPanel)] };
+}
+function unitCountersign(key, cards, rows, panels) {
+  const change = unitChange(key, cards);
+  const failing = failingSet(cards, computeUnitRounds(cards), panels);
+  if (!change || !failing)
+    return { key, covered: [], countersign: null };
+  const target = { ...change, cardIds: failing.cardIds, panelId: failing.panelId, heads: [...new Set(failing.covered.flatMap(cardHeads))] };
+  return { key, covered: failing.covered, countersign: countersignForUnit(target, rows) };
+}
+var NO_COVERAGE = { byUnit: new Map, byCard: new Map };
+var COVERAGE = new WeakMap;
+function computeCoverage(wsCards, wsMeta, wsTrail) {
+  const all = countersignRows(wsMeta, wsTrail);
+  const vetoed = supersededIds(all);
+  const rows = all.filter((d) => !vetoed.has(d.id));
+  if (!rows.length)
+    return NO_COVERAGE;
+  const keys = unitKeysOf(wsCards, wsMeta, wsTrail);
+  const panels = computeWorkstreamPanels(wsCards, [...arrayOr(wsTrail), ...arrayOr(recordOr(wsMeta).governing_trail)]);
+  const groups = groupBy(wsCards.filter(isCardObj).filter((c) => keys.get(c) != null).sort(byChrono), (c) => String(keys.get(c)));
+  const units = [...groups].map(([key, cards]) => unitCountersign(key, cards, rows, panels));
+  return { byUnit: new Map(units.flatMap((u) => u.countersign ? [[u.key, u.countersign]] : [])), byCard: countersignedCardIds(units) };
+}
+function countersignCoverage(wsCards, wsMeta, wsTrail) {
+  if (!Array.isArray(wsCards) || wsMeta == null && wsTrail == null)
+    return NO_COVERAGE;
+  const hit = COVERAGE.get(wsCards);
+  if (hit && hit.wsMeta === wsMeta && hit.wsTrail === wsTrail)
+    return hit.cov;
+  const cov = computeCoverage(wsCards, wsMeta, wsTrail);
+  COVERAGE.set(wsCards, { wsMeta, wsTrail, cov });
+  return cov;
+}
 function attentionStatus(cards, wsCards, wsMeta, wsTrail) {
   if (cards.some((c) => isUnresolvedReject(c, wsCards, wsMeta, wsTrail)))
     return { state: "attention", tone: "bad", badge: "Rejected", word: "rejected" };
@@ -7761,6 +7890,7 @@ function checksHoldStatus(checks) {
   return null;
 }
 var VERIFYING = { state: "running", tone: "info", badge: "Verifying", word: "running mechanical verification" };
+var COUNTERSIGNED = { state: "countersigned", tone: "muted", badge: "Countersigned", word: "countersigned" };
 function settledStatus(cards, f) {
   const held = checksHoldStatus(f.checks);
   if (held)
@@ -7775,6 +7905,8 @@ function settledStatus(cards, f) {
 function idleStatus(f) {
   if (f.checksRunning)
     return VERIFYING;
+  if (f.countersigned)
+    return COUNTERSIGNED;
   if (f.panelHold)
     return { state: "queued", tone: undefined, badge: "Pending", word: "panel consensus pending" };
   if (f.allDone && f.verified)
@@ -7785,7 +7917,7 @@ function unitStatus(cards, wsCards, f, wsMeta, wsTrail) {
   if (f.human)
     return { state: "human", tone: "info", badge: "Ready", word: "ready to publish" };
   if (f.merged)
-    return { state: "merged", tone: "ok", badge: "Merged", word: "merged" };
+    return f.countersigned ? { state: "merged", tone: "muted", badge: "Countersigned", word: "merged, countersigned" } : { state: "merged", tone: "ok", badge: "Merged", word: "merged" };
   if (cards.some(needsInput))
     return { state: "needs_input", tone: "warn", badge: "Needs reply", word: "needs your reply" };
   return attentionStatus(cards, wsCards, wsMeta, wsTrail) ?? settledStatus(cards, f);
@@ -7801,7 +7933,7 @@ function unitPr(key, cards) {
   };
 }
 var unitPublishIds = (merged, cards, wsCards, o) => merged ? [] : cards.filter((c) => publishEligibility(c, wsCards, o.panels).eligible && !targetDelivered(c, o.wsMeta, o.trailRows)).map((c) => c.id);
-var unitIsComplete = (status, f) => !f.human && status.state !== "needs_input" && (f.merged || f.allDone && f.verified && !f.panelHold && !f.checks && !f.checksRunning);
+var unitIsComplete = (status, f) => !f.human && status.state !== "needs_input" && status.state !== "countersigned" && (f.merged || f.allDone && f.verified && !f.panelHold && !f.checks && !f.checksRunning);
 function checkFacts(rounds, merged, checks) {
   return {
     checks: !merged && checks?.blocked ? checks.status : null,
@@ -7811,7 +7943,7 @@ function checkFacts(rounds, merged, checks) {
 }
 var CI_CLEAR2 = new Set(["pass", "none"]);
 function gateStatus(status, gate) {
-  if (!gate?.snapshot || status.state !== "done")
+  if (!gate?.snapshot || status.state !== "done" && status.state !== "countersigned")
     return status;
   if (gate.unreachable)
     return { state: "attention", tone: "warn", badge: "CI unavailable", word: "CI unavailable" };
@@ -7840,10 +7972,11 @@ function buildUnit(key, cards, wsCards, o) {
   const publishIds = unitPublishIds(merged, cards, wsCards, o);
   const human = publishIds.length > 0;
   const allDone = cards.every((c) => statusBucket(c, wsCards, o.wsMeta, o.trailRows) === "done");
-  const panelHold = merged ? null : unitPanelHold(rounds, o.panels);
+  const countersign = countersignCoverage(wsCards, o.wsMeta, o.trailRows).byUnit.get(key) ?? null;
+  const panelHold = merged || countersign ? null : unitPanelHold(rounds, o.panels);
   const branch = kind === "local" ? key.slice("local:".length) : null;
   const checks = resolveUnitMechanicalVerification({ kind, number: pr.number, repo: pr.repo, branch, cards }, workstreamMechanicalVerifications(o.wsMeta), o.trailRows);
-  const facts = { human, merged, allDone, panelHold, ...checkFacts(rounds, merged, checks) };
+  const facts = { human, merged, allDone, panelHold, countersigned: !!countersign, ...checkFacts(rounds, merged, checks) };
   const status = unitStatus(cards, wsCards, facts, o.wsMeta, o.trailRows);
   const unit = {
     key,
@@ -7859,6 +7992,8 @@ function buildUnit(key, cards, wsCards, o) {
     fixRounds: Math.max(0, impls.length - 1),
     maxFixRounds: o.maxFixRounds,
     merged,
+    countersigned: !!countersign,
+    countersign,
     publishReady: human,
     publishIds,
     panelHold,
@@ -7934,18 +8069,21 @@ function unitSummary(units, framing) {
     out.push({ text: readyText(n.ready, units.length) });
   return out;
 }
-var PR_CHIP_WORDS = { merged: "merged", running: "running", reject: "rejected", open: "open" };
+var PR_CHIP_WORDS = { merged: "merged", running: "running", reject: "rejected", countersigned: "countersigned", open: "open" };
 function prChipState(u) {
   if (u.merged)
     return "merged";
   if (u.cards.some((c) => c.status === "running"))
     return "running";
+  if (u.state === "countersigned")
+    return "countersigned";
   return u.state === "attention" && u.badge === "Rejected" ? "reject" : "open";
 }
 function prChip(u) {
   const state = prChipState(u);
   const fix = u.fixRounds ? ` · Retry ${u.fixRounds}` : "";
-  return { key: u.key, number: u.number, repo: u.repo, url: u.url, state, fixRounds: u.fixRounds, words: `${PR_CHIP_WORDS[state]}${fix}` };
+  const words = state === "merged" && u.countersigned ? "merged · countersigned" : PR_CHIP_WORDS[state];
+  return { key: u.key, number: u.number, repo: u.repo, url: u.url, state, fixRounds: u.fixRounds, words: `${words}${fix}` };
 }
 var metaMaxFixRounds = (wsMeta) => {
   const meta = recordOr(wsMeta);
@@ -8297,8 +8435,15 @@ function unitActivePanels(panels, unit) {
   const ids = unit.activePanelIds || [];
   return panels.filter((x) => ids.includes(x.id));
 }
+var unitUncoveredPanels = (panels, unit) => {
+  const covered = countersignPanelId(unit.countersign);
+  return unitActivePanels(panels, unit).filter((x) => x.id !== covered);
+};
 function unitPanelAttentionSummaries(panelSummaries, panels, unit) {
-  return unitActivePanels(panels, unit).map((x) => panelAttentionSummary(panelSummaries, x)).filter((s) => s !== null);
+  return unitUncoveredPanels(panels, unit).map((x) => panelAttentionSummary(panelSummaries, x)).filter((s) => s !== null);
+}
+function unitAttentionFallbacks(panels, unit) {
+  return [...unitUncoveredPanels(panels, unit).map((x) => x.dissent?.lead), unit.checks?.lead];
 }
 function unitGateSummary(gateSummaries, unit) {
   const repo = token(unit.repo);
@@ -8336,7 +8481,7 @@ function attentionHeadline(cards, summaries, fallbacks) {
 function collapsedUnitAttentionSubtitle(p) {
   if (p.open || !ATTENTION_UNIT_STATES.has(p.unit.state))
     return null;
-  const cards = p.unit.cards.filter((c) => isAttention(c, p.wsCards));
+  const cards = p.unit.cards.filter((c) => !countersignNamesCard(p.unit.countersign, c) && isAttention(c, p.wsCards));
   const text = attentionHeadline(cards, [...p.panelSummaries, p.gateSummary], [gateAttentionFallback(p.gate), ...p.fallbacks]);
   return text ? { text, tone: p.unit.tone === "bad" ? "bad" : "warn" } : null;
 }
@@ -8350,13 +8495,13 @@ function currentWorkstreamSummaries(p) {
 }
 function currentWorkstreamFallbacks(p) {
   const open = attentionUnits(p);
-  const dissent = open.flatMap((u) => unitActivePanels(p.panels, u).filter(panelIsOpen).map((x) => x.dissent?.lead));
+  const dissent = open.flatMap((u) => unitUncoveredPanels(p.panels, u).filter(panelIsOpen).map((x) => x.dissent?.lead));
   return [...open.map((u) => gateAttentionFallback(u.mergeGate)), ...dissent, ...open.map((u) => u.checks?.status === "fail" ? u.checks.lead : null)];
 }
 function collapsedWorkstreamAttentionSubtitle(p) {
   if (p.open || p.state !== "attention")
     return null;
-  const settled = new Set(p.units.flatMap((u) => u.merged === true ? u.cards ?? [] : []));
+  const settled = new Set(p.units.flatMap((u) => (u.cards ?? []).filter((c) => u.merged === true || countersignNamesCard(u.countersign, c))));
   const cards = p.wsCards.filter((c) => !settled.has(c) && isAttention(c, p.wsCards));
   const text = attentionHeadline(cards, currentWorkstreamSummaries(p), currentWorkstreamFallbacks(p));
   if (!text)
@@ -11239,8 +11384,8 @@ function FactonioSettingsPage({ ctx }) {
 
 // src/desktop/pure/sidebar.ts
 var UNIT_STAGES = ["build", "checks", "code", "behavior", "gate", "history"];
-var STAGE_TONE = { done: "ok", merged: "ok", fast: "ok", attention: "bad", needs_input: "warn", ready: "warn", running: "run" };
-var TONE_RANK = { ok: 0, wait: 1, run: 2, warn: 3, bad: 4 };
+var STAGE_TONE = { done: "ok", merged: "ok", fast: "ok", attention: "bad", needs_input: "warn", ready: "warn", running: "run", countersigned: "muted" };
+var TONE_RANK = { ok: 0, wait: 1, muted: 2, run: 3, warn: 4, bad: 5 };
 var own2 = (table, key) => typeof key === "string" && Object.hasOwn(table, key) ? table[key] : undefined;
 var stageTone = (state) => own2(STAGE_TONE, state) ?? "wait";
 function splitTone(diff, bb) {
@@ -11305,11 +11450,18 @@ function standardVerifyMark(cards, stage, state) {
     return [];
   const status = fieldOf(card, "status");
   const seconds = startedDurationSeconds(status, fieldOf(card, "active_duration_seconds"), fieldOf(card, "elapsed_seconds"));
-  return [timedMark({ label: model.short, full: model.full }, own2(CELL_MARK, state) ?? ["…", "run"], seconds, status, fieldOf(card, "started_at"))];
+  return [timedMark({ label: model.short, full: model.full }, cellMark(state, card), seconds, status, fieldOf(card, "started_at"))];
+}
+function cellMark(state, card) {
+  if (state === "countersigned")
+    return [verdictTone(fieldOf(card, "verdict")) === "warn" ? "?" : "✕", "muted"];
+  return own2(CELL_MARK, state) ?? ["…", "run"];
 }
 function verifyCellMarks(panelLanes, currentCards, stage, phase, state) {
   const lanes = laneMarks(panelLanes, phase);
-  return lanes.length ? lanes : standardVerifyMark(currentCards, stage, state);
+  if (!lanes.length)
+    return standardVerifyMark(currentCards, stage, state);
+  return state === "countersigned" ? lanes.map((m) => m.tone === "bad" || m.tone === "warn" ? { ...m, tone: "muted" } : m) : lanes;
 }
 var STEP_TONE = { done: "ok", running: "run", attention: "bad", awaiting: "warn" };
 var stepTone = (state) => own2(STEP_TONE, state) ?? "wait";
@@ -11525,7 +11677,7 @@ function validPlannedUnits(wsMeta, mode) {
   const v = fieldOf(wsMeta, "planned_units");
   return isPlannedCount(v) ? v : null;
 }
-var unitSegmentTone = (unit) => own2(GIT_TONE, unit.tone) ?? "wait";
+var unitSegmentTone = (unit) => unit.tone === "muted" ? "muted" : own2(GIT_TONE, unit.tone) ?? "wait";
 var collapsed = (text, tone) => ({ text, tone, running: tone === "run" });
 function humanTurnStatus(i) {
   return i.humanBadge?.text || i.part.framing.design === "awaiting" ? collapsed("Needs you", "warn") : null;
@@ -11574,7 +11726,7 @@ function waitingTierStatus(i) {
 function collapsedWorkstreamStatus(i) {
   return humanTurnStatus(i) ?? attentionTierStatus(i) ?? runningTierStatus(i) ?? waitingTierStatus(i) ?? collapsed("Done", "ok");
 }
-var BREAKDOWN_ORDER = ["needs reply", "ready to publish", "rejected", "blocked", "inconclusive", "merged", "passed", "building", "verifying", "waiting on CI", "queued"];
+var BREAKDOWN_ORDER = ["needs reply", "ready to publish", "rejected", "blocked", "inconclusive", "merged", "countersigned", "passed", "building", "verifying", "waiting on CI", "queued"];
 var BREAKDOWN_OF_BADGE = {
   "Needs reply": "needs reply",
   "Ready to publish": "ready to publish",
@@ -11583,6 +11735,7 @@ var BREAKDOWN_OF_BADGE = {
   Blocked: "blocked",
   Inconclusive: "inconclusive",
   Merged: "merged",
+  Countersigned: "countersigned",
   Passed: "passed",
   Building: "building",
   Verifying: "verifying",
@@ -15373,7 +15526,7 @@ function unitSubtitle(p) {
     panelSummaries: unitPanelAttentionSummaries(meta?.panel_summaries, p.activePanels, p.unit),
     gateSummary: unitGateSummary(meta?.gate_summaries, p.unit),
     gate: p.unit.mergeGate ?? null,
-    fallbacks: [...p.activePanels.map((x) => x.dissent?.lead), p.unit.checks?.lead]
+    fallbacks: unitAttentionFallbacks(p.activePanels, p.unit)
   });
 }
 function DeliveryUnit(props) {
