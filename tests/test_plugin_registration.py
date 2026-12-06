@@ -1442,7 +1442,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
 # Kanban `tenant` (`HERMES_TENANT`, `create_task(..., tenant=...)`) is guarded by `test_architecture_invariants`.
 TRACK4_RETIRED = re.compile(
     r"--kind\b|--tenant\b|\b(?:factonio_start|start_workstream)\([^)\n]*\bkind[ \t]*=|"
-    r"\bkind[ \t]*=[ \t]*[\"'](?:feature|bug|quick|refactor|perf|investigate)\b|"
+    r"\bkind[ \t]*=[ \t]*[\"']?(?:feature|bug|quick|refactor|perf|investigate|spike)\b|"
     r"\bfactonio_\w+\([^)\n]*\btenant\b|\bWORKSTREAM_KINDS\b|"
     r"\bworkstream_kind\b|\bmake_tenant\b|\bvalidate_tenant_slug\b|\bsafe_tenant_dirname\b|\bquery_tenants?_cards\b|"
     r"\bby_tenant\b|\bexclude_tenant\b|\bextra_tenant_names\b|\bTENANT_SLUG_RE\b|\bdata-tenant\b|\?tenant=|runs/<tenant>"
@@ -1674,7 +1674,9 @@ class TestCanonicalSkillsAndGlossaryCopy(unittest.TestCase):
                         "`TENANT_SLUG_RE`", 'data-tenant="ws"', "GET /trail?tenant=ws", "`runs/<tenant>/repro/`",
                         "- Workstream tenant: `ws`", "must be a tenant slug", "the Workstream Kind",
                         '**Bug (`kind="bug"`):**', "kind='investigate'", 'factonio_start(repo="a/b", kind = "bug")',
-                        'start_workstream(kind="bug")', "factonio_start(repo, kind\t=mode)", "kind = 'perf'"):
+                        'start_workstream(kind="bug")', "factonio_start(repo, kind\t=mode)", "kind = 'perf'",
+                        "kind=feature", "kind=bug", "kind = refactor", "kind=quick", "kind=investigate", "kind=spike",
+                        "factonio_start · repo=acme/payments-api · kind=feature · issue=#42"):
             with self.subTest(retired=retired):
                 self.assertEqual(len(track4_retired_hits(retired)), 1, retired)
         for allowed in ("hermes factonio start <repo> <request> --mode bug", "`trail --audit --workstream <w>`",
@@ -1682,7 +1684,10 @@ class TestCanonicalSkillsAndGlossaryCopy(unittest.TestCase):
                         'start_workstream(mode = "bug")', 'kanban_block(kind = "needs_input")',
                         "`workstream_mode`", "`by_workstream`", "`runs/<workstream>/repro/`", "`_WORKSTREAM_KINDS`",
                         "a historical `?tenant=` link still resolves", "the retired `--tenant` flag exits 2",
-                        "legacy `workstream_kind` / `by_tenant` fields", "`kanban_list(tenant=...)`"):
+                        "legacy `workstream_kind` / `by_tenant` fields", "`kanban_list(tenant=...)`",
+                        "kanban_block(kind=needs_input)", "kind=feature_flag", "subkind=bug",
+                        "the retired kind=bug spelling",
+                        "factonio_start · repo=acme/payments-api · mode=feature · issue=#42"):
             with self.subTest(allowed=allowed):
                 self.assertEqual(track4_retired_hits(allowed), [], allowed)
         far = "historical " + "x" * 250 + " `--tenant`"
