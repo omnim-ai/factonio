@@ -358,6 +358,59 @@ class TestRuntimeHelpers(unittest.TestCase):
                 self.assertTrue(hr.summarize_harness_readonly(repo)["has_manifest_error"], bad)
 
 
+DEEP = 100_000  # deep enough to raise RecursionError (not a plain ValueError) on Python 3.11 through 3.14
+
+
+class TestDeeplyNestedJsonFailsClosed(unittest.TestCase):
+    def test_deep_hooks_string_is_an_unparsable_hooks_string(self) -> None:
+        deep = "[" * DEEP
+        self.assertEqual(hs.parse_hooks_list(deep), [])
+        with self.assertRaisesRegex(ValueError, "^hooks must be a JSON list of objects: "):
+            hs.validate_hooks(deep)
+        errors = hs.validate_manifest({**_v3(), "hooks": deep})
+        self.assertTrue(any(e.startswith("harness.json hooks invalid: hooks must be a JSON list of objects: ")
+                            for e in errors), errors)
+        self.assertIsNone(hs.md_json_argv(deep))
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            _save(repo, {**_load(repo), "hooks": deep})
+            self.assertTrue(hr.summarize_harness_readonly(repo)["has_manifest_error"])
+
+    def test_deep_harness_json_file_is_invalid_json(self) -> None:
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            for text in ("[" * DEEP, '{"hooks": ' + "[" * DEEP + "]" * DEEP + "}"):
+                with self.subTest(closed=text.startswith("{")):
+                    _manifest_path(repo).write_text(text, encoding="utf-8")
+                    self.assertTrue(hr.summarize_harness_readonly(repo)["has_manifest_error"])
+                    error = hr.discover_harness(repo)["manifest_error"]
+                    self.assertTrue(error.startswith("harness.json is not valid JSON:"), error)
+                    self.assertEqual(hr.load_json(_manifest_path(repo)), {})
+                    self.assertIsNone(ha.read_live_harness(repo)[0])
+
+    def test_committed_deep_harness_json_fails_closed_in_git_readers(self) -> None:
+        from factonio.harness import detect_harness_gate_loosening
+        from factonio.harness import prove
+        from factonio.harness.mechanical_verify import _container_runtime_at
+
+        with isolated_hermes_home() as home:
+            repo = _harnessed_repo(home)
+            live = _load(repo)
+            _manifest_path(repo).write_text("[" * DEEP, encoding="utf-8")
+            (repo / "trace.json").write_text("[" * DEEP, encoding="utf-8")
+            base = _commit_all(repo, "deep harness")
+            _save(repo, live)
+            self.assertIsInstance(detect_harness_gate_loosening(repo, base)["loosened"], bool)
+            self.assertFalse(_container_runtime_at(repo, base))
+            with self.assertRaisesRegex(ValueError, "not a JSON object"):
+                prove.red_setup_plan(repo, base)
+            container = {**_v3(), "runtime": {"runner": "devcontainer"}}
+            refusal = prove.red_manifest_invalid(repo, base, container, None)
+            self.assertTrue(str(refusal).startswith("prove-red refuses an unparsable base harness.json"), refusal)
+            with self.assertRaisesRegex(ValueError, "^trace config trace.json is unreadable: "):
+                prove.load_trace_config(repo, "trace.json", None)
+
+
 class TestGateLoosening(unittest.TestCase):
     def _repo(self, home: Path, **fields: Any) -> tuple[Path, str]:
         repo = _harnessed_repo(home)

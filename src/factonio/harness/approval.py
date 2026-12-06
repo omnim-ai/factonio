@@ -342,7 +342,7 @@ def _load_store(*, strict: bool) -> dict[str, Any]:
         data = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         if strict:
             raise ValueError(f"{APPROVALS_FILE} is unreadable or corrupt ({type(exc).__name__}); fix or remove it "
                              "and re-approve") from exc
@@ -440,7 +440,7 @@ def _parse_manifest(text: Optional[str]) -> Optional[dict[str, Any]]:
         return None
     try:
         loaded = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     return loaded if isinstance(loaded, dict) else None
 

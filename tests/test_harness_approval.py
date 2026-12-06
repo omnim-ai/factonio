@@ -464,6 +464,20 @@ class TestApprovalStore(unittest.TestCase):
                 approve_harness(str(repo))
             self.assertEqual(_store_path(home).read_text(encoding="utf-8"), "{not json")
 
+    def test_deeply_nested_store_fails_closed_like_a_corrupt_one(self):
+        from factonio.harness import approve_harness, get_harness_approval_status
+
+        deep = "[" * 100_000  # RecursionError, not a plain ValueError, on Python 3.11 through 3.14
+        with isolated_hermes_home() as home:
+            repo = _harness_repo(home, home / "m")
+            self.assertTrue(approve_harness(str(repo), actor="human")["approved"])
+            _store_path(home).write_text(deep, encoding="utf-8")
+            self.assertFalse(get_harness_approval_status(str(repo))["approved"])
+            with self.assertRaisesRegex(ValueError, r"^harness_approvals\.json is unreadable or corrupt "
+                                                    r"\(RecursionError\); fix or remove it and re-approve$"):
+                approve_harness(str(repo))
+            self.assertEqual(_store_path(home).read_text(encoding="utf-8"), deep)
+
     def test_concurrent_approvals_keep_one_valid_record_per_key(self):
         from factonio.harness import approve_harness
 

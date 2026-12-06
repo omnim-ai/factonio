@@ -1726,6 +1726,38 @@ class TestGateCheckDetailsAndSnapshots(unittest.TestCase):
                              (None, None, 1))
             self.assertNotIn("jobs/1", json.dumps(snap))
 
+    def test_forge_gate_forwards_only_the_adapters_previous_passing_ci(self):
+        import dataclasses
+
+        from factonio.adapters.forges.gitlab import GitLabForgeAdapter
+        from factonio.foundation.ports import ChangeCheck, ChangeState
+        from factonio.repos import add_repo, get_repo
+        from factonio.repos.pr_gate import inspect_forge_gate
+
+        live = ChangeState(forge="gitlab", change_id=3, state="open", head_sha="a" * 40, head_branch="f",
+                           base_branch="main", checks=(ChangeCheck("lint", "fail"),))
+        kw: dict[str, Any] = {"verified_head_sha": None, "check_trunk_drift": False, "fetch": False,
+                              "remote": "origin", "merge_pinned": False}
+        with isolated_hermes_home() as home:
+            (home / "gl" / ".git").mkdir(parents=True)
+            add_repo("https://gitlab.com/grp/app", local_path=str(home / "gl"), clone=False, inspect_remote=False)
+            for value, expected in ((True, True), (False, False), ("yes", False), (1, False)):
+                state = dataclasses.replace(live, had_previous_passing_ci=value)
+                with self.subTest(value=value), mock.patch.object(GitLabForgeAdapter, "inspect_change",
+                                                                  return_value=state):
+                    gate = inspect_forge_gate("grp-app", get_repo("grp-app"), 3, **kw)
+                    self.assertIs(gate["had_previous_passing_ci"], expected)
+            local = home / "local"
+            local.mkdir()
+            _git(local, "init", "-q", "-b", "main")
+            with _git_env():
+                _commit(local, {"README.md": "hello\n"}, "init")
+                _git(local, "checkout", "-q", "-b", "feat/x")
+                _commit(local, {"x.txt": "x\n"}, "feat")
+            add_repo("local/app", local_path=str(local))
+            gate = inspect_forge_gate("local-app", get_repo("local-app"), "feat/x", **kw)
+            self.assertEqual((gate["ok"], gate["forge"], gate["had_previous_passing_ci"]), (True, "local", False))
+
     def test_mechanical_verify_pr_metadata_captures_as_mechanical_verify(self):
         from factonio.orchestrator.mechanical_verify import safe_pr_gate
 

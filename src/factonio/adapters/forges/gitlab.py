@@ -109,6 +109,21 @@ def pipeline_check(pipeline: Mapping[str, Any], checks: tuple[ChangeCheck, ...])
     return ChangeCheck(name="pipeline", status=status, url=text_field(pipeline, "web_url") or None)
 
 
+def had_previous_passing_pipeline(pipelines: list[Any], head_sha: str) -> bool:
+    """Whether a merge request pipeline for a commit other than the lowercase ``head_sha`` succeeded (a flake
+    signal); malformed rows are never evidence."""
+    for row in pipelines:
+        if not isinstance(row, dict) or row.get("status") != "success":
+            continue
+        try:
+            sha = validate_full_sha(row.get("sha"), "sha")
+        except ValueError:
+            continue
+        if sha != head_sha:
+            return True
+    return False
+
+
 def threads_from_discussion(discussion: Mapping[str, Any]) -> list[ReviewThread]:
     """The discussion's first unresolved resolvable note as a `ReviewThread` (``[]`` when it is resolved)."""
     for note in list_field(discussion, "notes"):
@@ -245,7 +260,15 @@ class GitLabForgeAdapter:
             review_threads=tuple(t for d in self._paged(repo, f"/merge_requests/{iid}/discussions", {})
                                  for t in threads_from_discussion(d)),
             url=summary.url or self.change_url(repo, iid),
+            had_previous_passing_ci=self._had_previous_passing_ci(repo, iid, head_sha),
         )
+
+    def _had_previous_passing_ci(self, repo: RepoIdentity, iid: int, head_sha: str) -> bool:
+        """The advisory flake signal; an unreadable pipelines list degrades to ``False`` instead of failing."""
+        try:
+            return had_previous_passing_pipeline(self._paged(repo, f"/merge_requests/{iid}/pipelines", {}), head_sha)
+        except ForgeError:
+            return False
 
     def _pipeline_checks(self, repo: RepoIdentity, pipeline: Any, head_sha: str) -> tuple[ChangeCheck, ...]:
         pipeline_id = pipeline.get("id") if isinstance(pipeline, dict) else None

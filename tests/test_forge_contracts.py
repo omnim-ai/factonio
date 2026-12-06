@@ -24,6 +24,7 @@ if str(PLUGIN_ROOT / "src") not in sys.path:
 
 from factonio.foundation import git_cli  # noqa: E402
 from factonio.adapters.forges import GitHubForgeAdapter, GitLabForgeAdapter, LocalForgeAdapter  # noqa: E402
+from factonio.adapters.forges.gitlab import had_previous_passing_pipeline  # noqa: E402
 from factonio.foundation.ports import ChangeCreatedError, CloseChangeReq, CreateChangeReq, ForgeError, LandReq  # noqa: E402
 
 SHA = "ab" * 20
@@ -342,6 +343,7 @@ class TestGitHubAdapter(unittest.TestCase):
 
 GLAB_API = ["glab", "api", "--method", "GET"]
 MR = "projects/grp%2Fsub%2Fsvc/merge_requests/7"
+PIPELINES = (GLAB_API + [MR + "/pipelines?per_page=100&page=1"], [])
 
 
 def _mr(state: str = "opened", sha: str = SHA, **extra: Any) -> dict[str, Any]:
@@ -381,7 +383,7 @@ class TestGitLabAdapter(unittest.TestCase):
                        {"id": "d3", "notes": [{"id": 5, "resolvable": False}, "junk"]}]
         script = Script((GLAB_API + [MR], mr), (GLAB_API + [MR + "/approvals"], {"approved": False}),
                         (GLAB_API + ["projects/grp%2Fsub%2Fsvc/pipelines/9/jobs?per_page=100&page=1"], jobs),
-                        (GLAB_API + [MR + "/discussions?per_page=100&page=1"], discussions))
+                        (GLAB_API + [MR + "/discussions?per_page=100&page=1"], discussions), PIPELINES)
         state = script.run(self.gl.inspect_change, self.repo, 7)
         self.assertEqual((state.state, state.draft, state.mergeable, state.approved, state.head_branch),
                          ("open", True, False, False, "feat"))
@@ -397,12 +399,44 @@ class TestGitLabAdapter(unittest.TestCase):
     def test_inspect_change_without_pipeline_and_bad_payloads(self) -> None:
         script = Script((GLAB_API + [MR], _mr("locked", detailed_merge_status="mergeable")),
                         (GLAB_API + [MR + "/approvals"], {"approved": "yes"}),
-                        (GLAB_API + [MR + "/discussions?per_page=100&page=1"], []))
+                        (GLAB_API + [MR + "/discussions?per_page=100&page=1"], []), PIPELINES)
         state = script.run(self.gl.inspect_change, self.repo, 7)
         self.assertEqual((state.state, state.mergeable, state.approved, state.checks), ("closed", True, None, ()))
         for mr in (_mr("weird"), _mr(sha="abc")):
             with self.subTest(mr=mr), self.assertRaises(ForgeError):
                 Script((GLAB_API + [MR], mr)).run(self.gl.inspect_change, self.repo, 7)
+
+    def test_had_previous_passing_pipeline_needs_a_successful_earlier_commit(self) -> None:
+        prior = {"sha": SHA2, "status": "success"}
+        cases = {"prior success": ([prior], True), "prior success upper-case": ([{**prior, "sha": SHA2.upper()}], True),
+                 "none": ([], False), "head only": ([{"sha": SHA, "status": "success"}], False),
+                 "head upper-case": ([{"sha": SHA.upper(), "status": "success"}], False),
+                 "malformed then prior": (["junk", {}, {"sha": None, "status": "success"}, prior], True)}
+        for status in ("failed", "canceled", "running", "pending", "skipped", "manual", "SUCCESS", None, ["success"]):
+            cases[f"status {status!r}"] = ([{"sha": SHA2, "status": status}], False)
+        for sha in (None, "abc", 7, SHA2[:12], f" {SHA2}"):
+            cases[f"sha {sha!r}"] = ([{"sha": sha, "status": "success"}], False)
+        cases["junk rows"] = (["junk", {}, 7, None], False)
+        for name, (rows, expected) in cases.items():
+            with self.subTest(name):
+                self.assertIs(had_previous_passing_pipeline(rows, SHA), expected)
+
+    def test_inspect_change_reports_previous_passing_ci_and_degrades_to_false(self) -> None:
+        steps = ((GLAB_API + [MR], _mr()), (GLAB_API + [MR + "/approvals"], {"approved": True}),
+                 (GLAB_API + [MR + "/discussions?per_page=100&page=1"], []))
+        pipelines = GLAB_API + [MR + "/pipelines?per_page=100&page=1"]
+        cases = {"prior success": ([{"sha": SHA, "status": "running"}, {"sha": SHA2, "status": "success"}], True),
+                 "head only": ([{"sha": SHA, "status": "success"}], False), "HTTP 403": ((1, "HTTP 403"), False),
+                 "not a list": ({"sha": SHA2, "status": "success"}, False), "not JSON": ("<html>", False)}
+        for name, (out, expected) in cases.items():
+            with self.subTest(name):
+                script = Script(*steps, (pipelines, out))
+                state = script.run(self.gl.inspect_change, self.repo, 7)
+                self.assertIs(state.had_previous_passing_ci, expected)
+                self.assertEqual(script.calls[-1][0][-1], MR + "/pipelines?per_page=100&page=1")
+        full = [{"sha": SHA, "status": "success"}] * 100
+        state = Script(*steps, *[(pipelines[:-1], full)] * 50).run(self.gl.inspect_change, self.repo, 7)
+        self.assertFalse(state.had_previous_passing_ci)
 
     def test_aggregate_pipeline_status_is_never_hidden_by_green_jobs(self) -> None:
         green = [{"name": "unit", "status": "success"}, {"name": "opt", "status": "manual", "allow_failure": True}]
@@ -415,7 +449,7 @@ class TestGitLabAdapter(unittest.TestCase):
             with self.subTest(status=status):
                 pipeline = {"id": 9, "sha": SHA, "status": status, "web_url": "https://p/9"}
                 script = Script((GLAB_API + [MR], _mr(head_pipeline=pipeline)), (GLAB_API, {"approved": True}),
-                                (jobs_path, jobs), (GLAB_API, []))
+                                (jobs_path, jobs), (GLAB_API, []), PIPELINES)
                 checks = script.run(self.gl.inspect_change, self.repo, 7).checks
                 aggregate = [(c.status, c.url) for c in checks if c.name == "pipeline"]
                 self.assertEqual(aggregate, [] if expected is None else [(expected, "https://p/9")])
@@ -431,14 +465,14 @@ class TestGitLabAdapter(unittest.TestCase):
                 mr = _mr(source_project_id=99, target_project_id=10, head_pipeline=pipeline)
                 script = Script((GLAB_API + [MR], mr), (GLAB_API + [MR + "/approvals"], {"approved": True}),
                                 (GLAB_API + [endpoint + "?per_page=100&page=1"], jobs),
-                                (GLAB_API + [MR + "/discussions?per_page=100&page=1"], []))
+                                (GLAB_API + [MR + "/discussions?per_page=100&page=1"], []), PIPELINES)
                 state = script.run(self.gl.inspect_change, self.repo, 7)
                 self.assertEqual([(c.name, c.status) for c in state.checks], [("unit", "pass")])
                 self.assertTrue(all(kw["env"]["GITLAB_HOST"] == "gitlab.internal:8443" for _, kw in script.calls))
         mr = _mr(head_pipeline={"id": 42, "sha": SHA, "project_id": None})
         script = Script((GLAB_API + [MR], mr), (GLAB_API + [MR + "/approvals"], {"approved": True}),
                         (GLAB_API + ["projects/grp%2Fsub%2Fsvc/pipelines/42/jobs?per_page=100&page=1"], []),
-                        (GLAB_API + [MR + "/discussions?per_page=100&page=1"], []))
+                        (GLAB_API + [MR + "/discussions?per_page=100&page=1"], []), PIPELINES)
         self.assertEqual(script.run(self.gl.inspect_change, self.repo, 7).checks, ())
         for bad in (True, False, "99", 0, -1, 99.0, [99]):
             with self.subTest(project_id=bad), self.assertRaisesRegex(ForgeError, "head_pipeline.project_id"):
@@ -453,7 +487,7 @@ class TestGitLabAdapter(unittest.TestCase):
                 {"name": "opt", "status": "failed", "allow_failure": True, "commit": {"id": SHA2}}]
         pipeline = {"id": 42, "project_id": 99, "sha": SHA.upper(), "status": "success"}
         script = Script((GLAB_API + [MR], _mr(sha=SHA.upper(), head_pipeline=pipeline)), (GLAB_API, {"approved": True}),
-                        (jobs_path, jobs), (GLAB_API, []))
+                        (jobs_path, jobs), (GLAB_API, []), PIPELINES)
         state = script.run(self.gl.inspect_change, self.repo, 7)
         self.assertEqual((state.head_sha, [(c.name, c.status) for c in state.checks]),
                          (SHA, [("unit", "pass"), ("lint", "pass"), ("stale", "pending"), ("bad", "pending"),
@@ -463,7 +497,7 @@ class TestGitLabAdapter(unittest.TestCase):
                 stale = {"id": 42, "project_id": 99, "status": "success", "web_url": "https://p/42",
                          **({} if sha == "missing" else {"sha": sha})}
                 script = Script((GLAB_API + [MR], _mr(head_pipeline=stale)), (GLAB_API, {"approved": True}),
-                                (GLAB_API + [MR + "/discussions?per_page=100&page=1"], []))
+                                (GLAB_API + [MR + "/discussions?per_page=100&page=1"], []), PIPELINES)
                 checks = script.run(self.gl.inspect_change, self.repo, 7).checks
                 self.assertEqual([(c.name, c.status, c.url) for c in checks], [("pipeline", "pending", "https://p/42")])
                 self.assertFalse(any("/jobs" in argv[-1] for argv, _ in script.calls))

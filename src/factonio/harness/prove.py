@@ -120,7 +120,7 @@ def prove_evidence_survives() -> dict[str, Any]:
             error = "Evidence artifact was altered by workdir cleanup"
         else:
             survived = True
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         error = f"Evidence survival probe failed: {exc}"
     finally:
         facade().shutil.rmtree(root, ignore_errors=True)
@@ -653,7 +653,7 @@ def red_setup_plan(root: Path, base_sha: str) -> Optional[dict[str, Any]]:
         return None
     try:
         manifest = json.loads(text)
-    except ValueError:
+    except (ValueError, RecursionError):
         manifest = None
     if not isinstance(manifest, dict):
         raise ValueError("prove-red refuses a base harness.json that is not a JSON object")
@@ -708,7 +708,10 @@ def red_manifest_invalid(root: Path, base_sha: str, head_manifest: Any,
         return None
     if plan is None:
         text = committed_text(root, base_sha, f"{HARNESS_DIR_NAME}/{HARNESS_JSON_NAME}")
-        base_manifest = json.loads(text) if text is not None else None  # red_setup_plan accepted it as an object
+        try:
+            base_manifest = json.loads(text) if text is not None else None  # red_setup_plan accepted it as an object
+        except (ValueError, RecursionError) as exc:
+            return f"prove-red refuses an unparsable base harness.json, so no runtime session opened: {exc}"
     for side, manifest in (("head", head_manifest), ("base", base_manifest)):
         errors = validate_manifest(manifest) if isinstance(manifest, dict) else []
         if errors:
@@ -919,7 +922,7 @@ def load_trace_config(root: Path, config_path: Any, spec_path: Optional[str]) ->
     rel = validate_repo_file_path(config_path, "config_path")
     try:
         raw = json.loads(_confined_text(root, rel, "trace config"))
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise ValueError(f"trace config {rel} is unreadable: {exc}") from exc
     if isinstance(raw, dict) and spec_path is not None:
         raw = {**raw, "spec_path": spec_path}

@@ -436,7 +436,7 @@ def _container_runtime_at(root: Path, sha: str) -> bool:
     text = committed_text(root, sha, f"{HARNESS_DIR_NAME}/{HARNESS_JSON_NAME}")
     try:
         manifest = json.loads(text) if text is not None else None
-    except ValueError:
+    except (ValueError, RecursionError):
         return False
     return runtime_runner(manifest) == CONTAINER_RUNNER
 
