@@ -461,12 +461,12 @@
       "covers": [
         "src/factonio/verification/panel.py"
       ],
-      "sync_commit": "965943ca29c8f68e7add70d136262dfb0e35966e",
+      "sync_commit": "d3dd1182d22a4d167886b6ace885ce47113996a4",
       "bounds": "<= 4 lanes over vendors openai/anthropic/google/unknown; lanes are complete (done + pass/reject/inconclusive) or pending (running, no verdict) and may resolve; quint run --backend typescript --max-samples 500 --max-steps 8 --seed 42",
       "mutation_proof": {
         "command": "python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --spec .factonio/formal/panel_consensus_broken.qnt --module panel_consensus_broken --json",
-        "verified_commit": "965943ca29c8f68e7add70d136262dfb0e35966e",
-        "verified_at": "2026-12-06T08:24:18Z",
+        "verified_commit": "d3dd1182d22a4d167886b6ace885ce47113996a4",
+        "verified_at": "2026-12-06T10:06:12Z",
         "exit_code": 1
       },
       "trace_config": ".factonio/formal/panel_consensus_trace.json"
@@ -481,12 +481,12 @@
       "covers": [
         "src/factonio/verification/formal.py"
       ],
-      "sync_commit": "965943ca29c8f68e7add70d136262dfb0e35966e",
+      "sync_commit": "d3dd1182d22a4d167886b6ace885ce47113996a4",
       "bounds": "<= 4 hooks (architecture/property_test/mutation/formal_spec/static_check; pass/fail/missing/duplicate); rigor standard/high/bogus; files none/pure_core/uncovered/high_risk; Mechanical Checks not_run/not_clean/subflag_bad/passed; holdouts unclassified/has_holdouts/none; quint run --backend typescript --max-samples 500 --max-steps 12 --seed 42",
       "mutation_proof": {
         "command": "python3 tools/formal_trace_check.py --config .factonio/formal/fast_path_trace.json --spec .factonio/formal/fast_path_broken.qnt --module fast_path_broken --json",
-        "verified_commit": "965943ca29c8f68e7add70d136262dfb0e35966e",
-        "verified_at": "2026-12-06T08:24:18Z",
+        "verified_commit": "d3dd1182d22a4d167886b6ace885ce47113996a4",
+        "verified_at": "2026-12-06T10:06:12Z",
         "exit_code": 1
       },
       "trace_config": ".factonio/formal/fast_path_trace.json"
