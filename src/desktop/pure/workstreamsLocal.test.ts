@@ -187,7 +187,7 @@ describe('published local target (older backend)', () => {
     const branches = [' feat/x', 'feat/x ', 'feat x', 'feat/x..y', 'feat/x:y', '-feat', '+feat', 'feat\x00', 'feat\x7f', 'feat\x85', 'feat\u2028', 'feat\u00a0x',
       'feat~1', 'feat^', 'feat?', 'feat*', 'feat[x', 'feat\\x', 'feat@{1}', 'feat.lock', 'feat.lock/x', '/feat', 'feat/', 'feat//x', 'feat/.x', '.feat', 'feat.', '@', 'HEAD', '', 'holdout/x']
     for (const v of branches) expect([v, pub([row({}, { branch: v })], { ...LT, branch: v })]).toEqual([v, false])
-    for (const v of ['feat/x.lockx', 'feat@x', 'feat-x', 'HEADS', 'x@', 'feat/x.y', 'a+b']) expect([v, pub([row({}, { branch: v })], { ...LT, branch: v })]).toEqual([v, true])
+    for (const v of ['feat/x.lockx', 'feat@x', 'feat-x', 'HEADS', 'xHEAD', '@x', 'x@', 'feat/x.y', 'a+b']) expect([v, pub([row({}, { branch: v })], { ...LT, branch: v })]).toEqual([v, true])
     for (const v of ['../api', './api', 'acme/..', 'acme/.', '-acme/api', 'acme/-api', 'acme/api/..', 'acme//api', 'holdout/api']) {
       expect([v, pub([row({}, { repo: v })], { ...LT, repo: v })]).toEqual([v, false])
     }

@@ -310,7 +310,7 @@ function publishedChangeIdOf(decision: unknown, ev: Readonly<Record<string, unkn
 const isRepoPath = (v: unknown): v is string =>
   typeof v === 'string' && REPO_PATH.test(v) && !v.split('/').some(s => s === '.' || s === '..' || s.startsWith('-')) && !!barrierStr(v)
 const BAD_BRANCH_RE = /^[-+./]|\.\.|[:~^?*[\\\s\p{Cc}]|@\{|\/\/|\/\.|\.lock(?:\/|$)|[./]$|^@$|^HEAD$/u
-const isBranchName = (v: unknown): v is string => typeof v === 'string' && v !== '' && !BAD_BRANCH_RE.test(v) && !!barrierStr(v)
+const isBranchName = (v: unknown): v is string => !!barrierStr(v) && !BAD_BRANCH_RE.test(v as string)
 // A raw full SHA string (either case), lowercased; never trimmed or coerced from another type.
 const fullSha = (v: unknown): string | null => (typeof v === 'string' && FULL_SHA_RE.test(v.toLowerCase()) ? v.toLowerCase() : null)
 // Destinations agree unless one is absent (null / undefined); a present one must be the identical string.

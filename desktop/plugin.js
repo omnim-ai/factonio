@@ -7566,7 +7566,7 @@ function publishedChangeIdOf(decision, ev) {
 }
 var isRepoPath = (v) => typeof v === "string" && REPO_PATH.test(v) && !v.split("/").some((s) => s === "." || s === ".." || s.startsWith("-")) && !!barrierStr(v);
 var BAD_BRANCH_RE = /^[-+./]|\.\.|[:~^?*[\\\s\p{Cc}]|@\{|\/\/|\/\.|\.lock(?:\/|$)|[./]$|^@$|^HEAD$/u;
-var isBranchName = (v) => typeof v === "string" && v !== "" && !BAD_BRANCH_RE.test(v) && !!barrierStr(v);
+var isBranchName = (v) => !!barrierStr(v) && !BAD_BRANCH_RE.test(v);
 var fullSha2 = (v) => typeof v === "string" && FULL_SHA_RE.test(v.toLowerCase()) ? v.toLowerCase() : null;
 var sameBase = (a, b) => a == null || b == null || typeof a === "string" && a === b;
 function publishRowMatches(d, t) {
