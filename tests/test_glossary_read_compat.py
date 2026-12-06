@@ -23,10 +23,12 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
-from factonio import config, store_kanban, validators, verification, vocabulary
+from factonio.config import config
+from factonio.foundation import store_kanban, validators, vocabulary
+from factonio.verification import panel as verification
 
 NON_STRINGS: tuple[Any, ...] = (None, True, False, 0, 1, 3.5, b"build", ["build"], {"phase": "build"})
 RETIRED = ("Implementation", "Definition", "Diff Check", "Black-Box", "Phase 1b", "Phase 3a", "Phase 3b",
@@ -338,7 +340,7 @@ class TestTrailPhaseCompat(unittest.TestCase):
 
 class TestEvalSkillsPhaseCompat(unittest.TestCase):
     def test_canonical_names_share_barrier_rules(self):
-        from factonio import eval_skills as ev
+        from factonio.evals import eval_skills as ev
 
         for canon, legacy in (("build", "implement"), ("verify-code", "verify-diff"), ("verify_code", "verify-diff"),
                               ("verify:code", "verify-diff"), ("code-check", "verify-diff"),
@@ -629,7 +631,7 @@ class TestRegistryAlias(unittest.TestCase):
     rewritten as `max_retries` on the next write."""
 
     def test_update_writes_canonical_key_and_migrates_legacy_entry(self):
-        from factonio.config import resolve_repo_max_retries
+        from factonio.config.config import resolve_repo_max_retries
         from factonio.repos import update_repo
 
         with isolated_hermes_home() as home:
@@ -690,7 +692,7 @@ class TestRegistryAlias(unittest.TestCase):
 
 
 def _tools() -> dict[str, dict[str, Any]]:
-    from factonio.agent_tools import register_tools
+    from factonio.entrypoints.agent_tools import register_tools
 
     ctx = _FakeCtx()
     register_tools(ctx)
@@ -783,7 +785,7 @@ class TestAgentToolAlias(unittest.TestCase):
 
 class _Cli:
     def __init__(self) -> None:
-        from factonio.commands import register_cli
+        from factonio.entrypoints.commands import register_cli
 
         ctx = _FakeCtx()
         register_cli(ctx, PLUGIN_ROOT)
@@ -872,7 +874,7 @@ class TestCliAlias(unittest.TestCase):
     def test_subcommands_are_stable(self):
         expected = {"add", "update", "edit", "remove", "list", "models", "trail", "eval", "metrics", "status", "verify"}
         self.assertTrue(expected <= set(_Cli().subcommands()))
-        source = (PLUGIN_ROOT / "commands.py").read_text(encoding="utf-8")
+        source = (PLUGIN_ROOT / "src/factonio/entrypoints/commands.py").read_text(encoding="utf-8")
         self.assertEqual(len(re.findall(r"\badd_parser\(", source)), 24)
 
     def test_help_text_uses_glossary_terms(self):
@@ -973,7 +975,7 @@ class TestModelsPhase(unittest.TestCase):
 
 class TestConfigAndEvalCopy(unittest.TestCase):
     def test_aux_task_specs_copy(self):
-        from factonio.config import AUX_TASK_SPECS
+        from factonio.config.config import AUX_TASK_SPECS
 
         self.assertEqual([s["key"] for s in AUX_TASK_SPECS],
                          ["factonio_define", "factonio_design", "factonio_build", "factonio_verify",
@@ -988,7 +990,7 @@ class TestConfigAndEvalCopy(unittest.TestCase):
                 self.assertNotIn(retired, spec["description"])
 
     def test_eval_phase_help_and_render(self):
-        from factonio import eval_skills
+        from factonio.evals import eval_skills
 
         parser = argparse.ArgumentParser()
         eval_skills.add_eval_arguments(parser)
@@ -997,7 +999,7 @@ class TestConfigAndEvalCopy(unittest.TestCase):
             self.assertIn(name, text)
 
     def test_eval_render_shows_canonical_phase(self):
-        from factonio import eval_skills
+        from factonio.evals import eval_skills
 
         with isolated_hermes_home() as home:
             transcript = home / "t.jsonl"
@@ -1020,7 +1022,7 @@ class TestConfigAndEvalCopy(unittest.TestCase):
 
     def test_track1_retired_verification_aliases_blocked_outside_glossary_avoid_lists(self):
         import factonio
-        from factonio.eval_skills import score_skill_contract
+        from factonio.evals.eval_skills import score_skill_contract
 
         glossary_path = PLUGIN_ROOT / "GLOSSARY.md"
         if glossary_path.is_file():
@@ -1183,7 +1185,7 @@ class TestMechanicalVerifyHistoricalReceipts(unittest.TestCase):
         return {("local_layer_a" if k == "mechanical_checks" else k): v for k, v in receipt.items()}
 
     def test_receipt_validation_blocking_and_fast_path_have_zero_drift(self):
-        from factonio import formal_verification as fv
+        from factonio.verification import formal as fv
         from tests._mechanical_verify import MECHANICAL_CHECKS, SHA, _receipt
 
         kw = {"target_mode": "pr", "head_sha": SHA, "pr_number": 7, "base_branch": "main"}
@@ -1419,7 +1421,8 @@ class TestReadOnlyProbesCleanRename(unittest.TestCase):
     """`CQS` -> Read-Only Probes is a clean breaking rename: no module shim, parameter, CLI flag or tool field."""
 
     def test_retired_cqs_surfaces_are_gone(self):
-        from factonio import agent_tools, harness
+        from factonio.entrypoints import agent_tools
+        from factonio import harness
         from factonio.harness import check_harness
         from tests._harness_fixtures import harness_cli
 

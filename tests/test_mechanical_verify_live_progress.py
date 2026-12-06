@@ -89,7 +89,7 @@ class TestReceiptTimings(unittest.TestCase):
             self.assertNotIn("timeout_s", _receipt(hook_results=hooks)["hook_results"][0], bad_timeout)
 
     def test_validate_accepts_timed_and_legacy_but_rejects_malformed_timings(self):
-        from factonio.formal_verification import validate_mechanical_verify_receipt
+        from factonio.verification.formal import validate_mechanical_verify_receipt
 
         kw = {"target_mode": "pr", "head_sha": SHA, "pr_number": 7}
         hooks = [{"name": "arch", "kind": "architecture", "ok": True, "duration_s": 1.0, "timeout_s": 60},
@@ -113,7 +113,7 @@ class TestReceiptTimings(unittest.TestCase):
             self.assertTrue(any("duration_s" in e or "timeout_s" in e for e in errors), errors)
 
     def test_timings_never_change_the_fast_path(self):
-        from factonio.formal_verification import derive_fast_path_from_receipt
+        from factonio.verification.formal import derive_fast_path_from_receipt
 
         hooks = [{"name": "arch", "kind": "architecture", "ok": True, "duration_s": 1.0, "timeout_s": 60},
                  {"name": "props", "kind": "property_test", "ok": True, "duration_s": 0.0, "timeout_s": 60}]
@@ -474,7 +474,7 @@ class TestOversizedNumbersFailClosed(unittest.TestCase):
     HUGE = 10 ** 400
 
     def test_duration_or_none_is_total(self):
-        from factonio.vocabulary import duration_or_none
+        from factonio.foundation.vocabulary import duration_or_none
 
         for bad in (self.HUGE, -self.HUGE, float("nan"), float("inf"), -1, True, "1", None):
             self.assertIsNone(duration_or_none(bad), bad)
@@ -526,7 +526,7 @@ class TestOversizedNumbersFailClosed(unittest.TestCase):
                 self.assertEqual(resp.json()["workstreams"]["t1"]["mechanical_verifications"], [])
 
     def test_validate_receipt_rejects_oversized_timings_without_raising(self):
-        from factonio.formal_verification import validate_mechanical_verify_receipt
+        from factonio.verification.formal import validate_mechanical_verify_receipt
 
         kw = {"target_mode": "pr", "head_sha": SHA, "pr_number": 7}
         hooks = [{"name": "arch", "kind": "architecture", "ok": True}, {"name": "props", "kind": "property_test", "ok": True}]
@@ -637,7 +637,7 @@ class TestOptionalHooksLiveToCompleted(unittest.TestCase):
         from tests.test_mechanical_verify_dashboard import BASE
         from tests.test_watchdog_metrics_api import _client, _load_plugin_api
 
-        from factonio.formal_verification import derive_fast_path_from_receipt
+        from factonio.verification.formal import derive_fast_path_from_receipt
         from factonio.orchestrator import run_mechanical_verify
 
         with isolated_hermes_home() as home:
@@ -778,7 +778,7 @@ class TestUnicodeAndPathBarrier(unittest.TestCase):
             trail_resp.content.decode("utf-8")
 
     def test_receipts_with_path_like_names_or_unknown_kinds_fail_validation(self):
-        from factonio.formal_verification import validate_mechanical_verify_receipt
+        from factonio.verification.formal import validate_mechanical_verify_receipt
 
         kw = {"target_mode": "pr", "head_sha": SHA, "pr_number": 7}
         good = _receipt()

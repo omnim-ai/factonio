@@ -22,11 +22,11 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
-from factonio import registries
-from factonio.ports import (
+from factonio.foundation import registries
+from factonio.foundation.ports import (
     FormalBackend, FormalBackendConfig, FormalBackendError, FormalStep, FormalVerifyRequest, FormalVerifyResult,
 )
 

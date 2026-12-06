@@ -23,8 +23,8 @@ from tests.test_verify_harness import _commit_all, _git, _index_fingerprint, _ma
 
 setUpModule = start_approval_stub
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 CATEGORIES = {"typecheckers", "db_schemas", "architecture_linters", "property_frameworks", "code_health_tools",
               "formal_verifiers", "mutation_tools"}
@@ -154,7 +154,7 @@ class TestStackProfilesAndCapabilities(unittest.TestCase):
         self.assertEqual(profile["stack_profiles"], ["python", "js_ts", "go"])
 
     def test_optional_hook_stacks_scaffold_only_optional_native_hooks(self):
-        from factonio import harness_profiles as hp
+        from factonio.harness import profiles as hp
         from factonio.harness import detect
 
         self.assertEqual(hp.OPTIONAL_HOOK_STACKS, ("jvm", "dotnet", "ruby", "php", "elixir", "cpp"))
@@ -619,7 +619,7 @@ class TestPureCoreAutoDiscovery(unittest.TestCase):
             self.assertIn("new I/O import in pure-core module app.validators: subprocess", out)
 
     def test_baseline_flag_defaults(self):
-        from factonio.harness_profiles import compute_python_architecture_baseline
+        from factonio.harness.profiles import compute_python_architecture_baseline
 
         sources = {"core.py": "import socket\n", "util.py": "import socket\n"}
         auto = compute_python_architecture_baseline(sources)
@@ -743,7 +743,7 @@ class TestMinimalSubprocessEnv(unittest.TestCase):
         self.assertEqual(env.get("PATH"), os.environ.get("PATH"))
 
     def test_pure_filter_over_an_explicit_base(self):
-        from factonio.git_cli import SUBPROCESS_ENV_ALLOWLIST, minimal_subprocess_env
+        from factonio.foundation.git_cli import SUBPROCESS_ENV_ALLOWLIST, minimal_subprocess_env
         from factonio.harness import SUBPROCESS_ENV_ALLOWLIST as reexported, minimal_subprocess_env as fn
 
         self.assertIs(reexported, SUBPROCESS_ENV_ALLOWLIST)
@@ -814,7 +814,7 @@ class TestBlackboxScriptAllowlist(unittest.TestCase):
               "/runs/t/holdout/pytest", "/runs/t/holdout/echo hi", "uv run --with ../x python3 holdout/p.py")
 
     def test_verify_blackbox_may_execute_only_normalized_hidden_scripts(self):
-        from factonio.eval_skills import audit_barrier_leaks
+        from factonio.evals.eval_skills import audit_barrier_leaks
 
         for cmd in self.ALLOWED:
             res = audit_barrier_leaks(_transcript(cmd), phase="verify-blackbox")
@@ -823,7 +823,7 @@ class TestBlackboxScriptAllowlist(unittest.TestCase):
             self.assertFalse(audit_barrier_leaks(_transcript(cmd), phase="verify-blackbox")["clean"], cmd)
 
     def test_holdout_blind_phases_never_run_hidden_scripts(self):
-        from factonio.eval_skills import _TRUSTED_BIN_DIRS, audit_barrier_leaks
+        from factonio.evals.eval_skills import _TRUSTED_BIN_DIRS, audit_barrier_leaks
 
         self.assertEqual(_TRUSTED_BIN_DIRS, frozenset({"/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"}))
         for phase in ("implement", "design", "verify-diff"):
@@ -1090,10 +1090,10 @@ class TestArchitectureTemplateCli(unittest.TestCase):
             self.assertIn("new import cycle: pkg.a -> pkg.b", json.loads(out.getvalue())["violations"])
             self.assertEqual(arch_template.main(["--root", str(repo), "--baseline", str(baseline),
                                                  "--write-baseline"]), 0)
-            from factonio.harness_profiles import compute_python_architecture_baseline
+            from factonio.harness.profiles import compute_python_architecture_baseline
 
             from factonio.harness import SKIP_DIRS, _walk_files
-            from factonio.harness_profiles import python_source_paths
+            from factonio.harness.profiles import python_source_paths
 
             # The template's walk and the baseline the harness computes at init scan the same files.
             self.assertEqual(arch_template.SKIP_DIRS, SKIP_DIRS)

@@ -17,8 +17,8 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 SHA40 = "a" * 40
 SHA64 = "b" * 64
@@ -26,7 +26,7 @@ SHA64 = "b" * 64
 
 class TestVocabulary(unittest.TestCase):
     def test_trail_phases_are_the_13_recordable_phases(self):
-        from factonio.vocabulary import TRAIL_PHASES
+        from factonio.foundation.vocabulary import TRAIL_PHASES
 
         self.assertEqual(
             TRAIL_PHASES,
@@ -36,7 +36,12 @@ class TestVocabulary(unittest.TestCase):
         self.assertEqual(len(set(TRAIL_PHASES)), 13)
 
     def test_legacy_modules_re_export_the_same_objects(self):
-        from factonio import arena, config, eval_skills, harness, issues, repos, trail, vocabulary
+        from factonio.arena import arena
+        from factonio.config import config
+        from factonio.evals import eval_skills
+        from factonio import harness, repos, trail
+        from factonio.repos import issues
+        from factonio.foundation import vocabulary
 
         pairs = [
             (config.WORKSTREAM_MODES, vocabulary.WORKSTREAM_MODES),
@@ -61,7 +66,7 @@ class TestVocabulary(unittest.TestCase):
             self.assertIs(legacy, canonical)
 
     def test_holdout_detection_and_public_scrub(self):
-        from factonio.vocabulary import contains_holdout_reference, redact_holdout_text, scrub_public
+        from factonio.foundation.vocabulary import contains_holdout_reference, redact_holdout_text, scrub_public
 
         for text in ("runs/x/holdout/case.md", "HOLD-OUT", "ho\x1b[31mldout/a", "h\u200bold\u200bout", "hol\tdout/x"):
             self.assertTrue(contains_holdout_reference(text), repr(text))
@@ -74,7 +79,7 @@ class TestVocabulary(unittest.TestCase):
         )
 
     def test_gate_loosening_hint_scrub(self):
-        from factonio.vocabulary import norm_token_text, scrub_loosening_hints
+        from factonio.foundation.vocabulary import norm_token_text, scrub_loosening_hints
 
         self.assertEqual(norm_token_text("Skip Test-now"), "skip_test_now")
         why = "PR #4 is stacked; pass allow_stacked_merge=True to override, or merge the parent first"
@@ -84,7 +89,7 @@ class TestVocabulary(unittest.TestCase):
 
 class TestValidators(unittest.TestCase):
     def test_full_sha_regex_accepts_40_or_64_hex_only(self):
-        from factonio.validators import FULL_SHA_RE, is_full_sha, validate_full_sha
+        from factonio.foundation.validators import FULL_SHA_RE, is_full_sha, validate_full_sha
 
         for good in (SHA40, SHA64, SHA40.upper()):
             self.assertTrue(FULL_SHA_RE.fullmatch(good))
@@ -99,14 +104,15 @@ class TestValidators(unittest.TestCase):
             validate_full_sha("abc1234", "head_sha")
 
     def test_issue_intake_accepts_64_hex_shas_consistently(self):
-        from factonio.issues import _validate_head_sha
+        from factonio.repos.issues import _validate_head_sha
 
         self.assertEqual(_validate_head_sha(SHA64.upper()), SHA64)
         with self.assertRaisesRegex(ValueError, "head_sha"):
             _validate_head_sha("a" * 41)
 
     def test_normalize_repo_and_workstreams(self):
-        from factonio import repos, validators
+        from factonio import repos
+        from factonio.foundation import validators
 
         self.assertIs(repos.normalize_repo, validators.normalize_repo)
         for spec in ("Omnim-AI/Factonio", "https://github.com/Omnim-AI/Factonio.git", "git@github.com:Omnim-AI/Factonio"):
@@ -123,7 +129,7 @@ class TestValidators(unittest.TestCase):
                 validators.validate_workstream_slug(bad)
 
     def test_branch_pr_and_string_validators(self):
-        from factonio.validators import (
+        from factonio.foundation.validators import (
             require_clean_str,
             single_line,
             stamp_token,
@@ -154,7 +160,7 @@ class TestValidators(unittest.TestCase):
         self.assertEqual(stamp_token(None, "unset"), "unset")
 
     def test_idempotency_key_and_decision_fingerprint(self):
-        from factonio.validators import decision_request_fingerprint, validate_idempotency_key
+        from factonio.foundation.validators import decision_request_fingerprint, validate_idempotency_key
 
         for good in ("k", "dk_0b7c-UUID.v1", "x" * 128, "café:1"):
             self.assertIs(validate_idempotency_key(good), good)
@@ -170,7 +176,7 @@ class TestValidators(unittest.TestCase):
             decision_request_fingerprint(decision="note", evidence={"x": float("nan")})
 
     def test_git_ref_name_uses_the_injected_runner(self):
-        from factonio.validators import validate_git_ref_name
+        from factonio.foundation.validators import validate_git_ref_name
 
         calls: list[list[str]] = []
 
@@ -189,7 +195,7 @@ class TestForgeFoundation(unittest.TestCase):
     def test_land_result_derives_refused_and_state_from_the_outcome(self):
         import dataclasses
 
-        from factonio.ports import LandResult
+        from factonio.foundation.ports import LandResult
 
         self.assertEqual([f.name for f in dataclasses.fields(LandResult) if not f.init], ["refused", "state"])
         landed = LandResult(ok=True, change_id=7, method="merge", merged=True, landed_sha=SHA40)
@@ -200,7 +206,7 @@ class TestForgeFoundation(unittest.TestCase):
             LandResult(ok=True, change_id=7, method="merge", merged=True, state="REFUSED")  # type: ignore[call-arg]
 
     def test_forge_host_repo_path_and_spec_parsing(self):
-        from factonio.validators import parse_forge_repo_spec, validate_forge_host, validate_repo_path
+        from factonio.foundation.validators import parse_forge_repo_spec, validate_forge_host, validate_repo_path
 
         for good in ("gitlab.com", "gitlab.internal:8443", "a.b:1", "a.b:65535"):
             self.assertEqual(validate_forge_host(good), good)
@@ -224,7 +230,7 @@ class TestForgeFoundation(unittest.TestCase):
             parse_forge_repo_spec("https://h.io/g/r", default_host="gitlab.com", host="x.io")
 
     def test_change_ids_per_forge(self):
-        from factonio.validators import validate_change_id
+        from factonio.foundation.validators import validate_change_id
 
         self.assertEqual(validate_change_id(7), 7)
         self.assertEqual(validate_change_id("12", forge="gitlab"), 12)
@@ -242,7 +248,7 @@ class TestForgeFoundation(unittest.TestCase):
             validate_change_id(1, forge="bitbucket")
 
     def test_registry_rejects_duplicates_and_resolves_forges(self):
-        from factonio.registries import (
+        from factonio.foundation.registries import (
             FORGE_REGISTRY,
             Registry,
             UnknownAdapterError,
@@ -316,7 +322,7 @@ class TestHarnessGlobs(unittest.TestCase):
 
 class TestGitCli(unittest.TestCase):
     def test_injectable_runner_and_read_only_flag(self):
-        from factonio import git_cli
+        from factonio.foundation import git_cli
 
         seen: list[tuple[list[str], dict]] = []
 
@@ -337,7 +343,7 @@ class TestGitCli(unittest.TestCase):
         self.assertEqual(explicit.returncode, 3)
 
     def test_github_com_calls_scrub_an_ambient_gh_host(self):
-        from factonio import git_cli
+        from factonio.foundation import git_cli
 
         envs: list[Any] = []
 
@@ -360,7 +366,7 @@ class TestGitCli(unittest.TestCase):
         self.assertIsNone(envs[5])
 
     def test_glab_always_pins_gitlab_host_to_gitlab_com_or_the_self_managed_host(self):
-        from factonio import git_cli
+        from factonio.foundation import git_cli
 
         envs: list[Any] = []
 
@@ -383,7 +389,7 @@ class TestGitCli(unittest.TestCase):
         self.assertEqual(envs[5][1]["GITLAB_HOST"], "gitlab.com")
 
     def test_capture_errors_never_raises(self):
-        from factonio import git_cli
+        from factonio.foundation import git_cli
 
         def boom(argv, **kwargs):
             raise subprocess.TimeoutExpired(argv, 1)
@@ -406,20 +412,21 @@ class TestGitCli(unittest.TestCase):
         self.assertEqual(info.get("default_branch"), "main")
 
     def test_parse_status_z_skips_rename_sources(self):
-        from factonio import git_cli, repos
+        from factonio.foundation import git_cli
+        from factonio import repos
 
         self.assertIs(repos.parse_status_z, git_cli.parse_status_z)
         text = "R  new.txt\0old.txt\0 M a b.py\0?? x\0!! build/\0"
         self.assertEqual(git_cli.parse_status_z(text), [("R ", "new.txt"), (" M", "a b.py"), ("??", "x"), ("!!", "build/")])
 
     def test_git_err_formats_detail(self):
-        from factonio.git_cli import git_err
+        from factonio.foundation.git_cli import git_err
 
         self.assertEqual(git_err(subprocess.CompletedProcess([], 2, "", " bad \n"), "fetch"), "git fetch failed: bad")
         self.assertEqual(git_err(subprocess.CompletedProcess([], 2, "", ""), "fetch"), "git fetch failed: exit 2")
 
     def test_clean_git_env_strips_every_repository_location_override(self):
-        from factonio import git_cli
+        from factonio.foundation import git_cli
 
         base = {k: "/elsewhere" for k in git_cli.GIT_LOCATION_ENV_VARS} | {"PATH": "/bin", "GIT_AUTHOR_NAME": "a"}
         self.assertEqual(git_cli.clean_git_env(base), {"PATH": "/bin", "GIT_AUTHOR_NAME": "a"})
@@ -430,7 +437,7 @@ class TestGitCli(unittest.TestCase):
     def test_run_process_captured_digests_raw_bytes_and_tails_decoded_text(self):
         import hashlib
 
-        from factonio import git_cli
+        from factonio.foundation import git_cli
 
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"GH_TOKEN": "s3cr3t"}):
             res = git_cli.run_process_captured(r"printf 'ab\r\n\377'; printf 0123456789 >&2; exit 3", tmp, 10,
@@ -453,7 +460,7 @@ class TestGitCli(unittest.TestCase):
         self.assertIn("Permission denied", denied["stderr"])
 
     def test_run_process_captured_kills_the_process_group_on_timeout(self):
-        from factonio import git_cli
+        from factonio.foundation import git_cli
 
         with tempfile.TemporaryDirectory() as tmp:
             started = time.monotonic()
@@ -463,7 +470,7 @@ class TestGitCli(unittest.TestCase):
                          (None, False, True, "Timed out after 0.3s"))
 
     def test_run_process_captured_survives_escaped_pipe_holders(self):
-        from factonio import git_cli
+        from factonio.foundation import git_cli
 
         proc = mock.Mock(returncode=0, stdout=mock.Mock(), stderr=mock.Mock())
         proc.communicate.side_effect = [subprocess.TimeoutExpired("x", 1), subprocess.TimeoutExpired("x", 5)]
@@ -488,7 +495,7 @@ def _make_db(path: Path, rows: int = 0) -> None:
 
 class TestStoreKanban(unittest.TestCase):
     def test_read_only_uri_survives_question_mark_and_hash_in_path(self):
-        from factonio.store_kanban import open_kanban_ro
+        from factonio.foundation.store_kanban import open_kanban_ro
 
         with tempfile.TemporaryDirectory() as tmp:
             weird = Path(tmp) / "board?x=1#frag dir"
@@ -506,7 +513,7 @@ class TestStoreKanban(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in weird.iterdir()), ["kanban.db"], "nothing created beside the db")
 
     def test_absent_and_non_regular_paths(self):
-        from factonio.store_kanban import open_kanban_ro
+        from factonio.foundation.store_kanban import open_kanban_ro
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -529,7 +536,7 @@ class TestStoreKanban(unittest.TestCase):
             conn.close()
 
     def test_chunked_in_query_handles_more_than_500_ids(self):
-        from factonio.store_kanban import chunked_in_query
+        from factonio.foundation.store_kanban import chunked_in_query
 
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "k.db"
@@ -550,7 +557,7 @@ class TestStoreKanban(unittest.TestCase):
             conn.close()
 
     def test_resolve_kanban_db_path_honors_pinned_env(self):
-        from factonio.store_kanban import resolve_kanban_db_path
+        from factonio.foundation.store_kanban import resolve_kanban_db_path
 
         with isolated_hermes_home() as home:
             pinned = home / "pinned" / "board.db"
@@ -563,7 +570,7 @@ class TestStoreKanban(unittest.TestCase):
                 self.assertEqual(resolve_kanban_db_path(), home / "kanban.db")
 
     def test_query_workstreams_cards_batches_on_one_reused_connection(self):
-        from factonio.store_kanban import open_kanban_ro, query_workstream_cards, query_workstreams_cards, read_snapshot
+        from factonio.foundation.store_kanban import open_kanban_ro, query_workstream_cards, query_workstreams_cards, read_snapshot
 
         with isolated_hermes_home() as tmp:
             db = Path(tmp) / "kanban.db"
@@ -616,7 +623,7 @@ class TestStoreKanban(unittest.TestCase):
                 query_workstreams_cards(db, workstreams=["t1", []])  # type: ignore[list-item]
 
     def test_table_columns_and_select_list(self):
-        from factonio.store_kanban import select_list, table_columns
+        from factonio.foundation.store_kanban import select_list, table_columns
 
         conn = sqlite3.connect(":memory:")
         conn.execute("CREATE TABLE t (a, b)")
@@ -628,7 +635,7 @@ class TestStoreKanban(unittest.TestCase):
     def test_hermes_tenant_contract_translates_to_workstream(self):
         from hermes_cli.kanban_db_connect import connect_closing
 
-        from factonio import store_kanban as sk
+        from factonio.foundation import store_kanban as sk
 
         self.assertEqual(sk.select_list(("id", "workstream"), {"id", "tenant"}), "id, tenant AS workstream")
         self.assertEqual(sk.select_list(("workstream",), {"id"}), "NULL AS workstream")
@@ -660,7 +667,7 @@ class TestAutoSubscribe(unittest.TestCase):
     def test_subscribes_the_calling_session_once_through_public_hermes_apis(self):
         from hermes_cli.kanban_db_connect import connect_closing
 
-        from factonio.store_kanban import auto_subscribe_task
+        from factonio.foundation.store_kanban import auto_subscribe_task
 
         gateway = {"HERMES_SESSION_PLATFORM": "telegram", "HERMES_SESSION_CHAT_ID": "c1",
                    "HERMES_SESSION_THREAD_ID": "7", "HERMES_SESSION_PROFILE": "owner"}
@@ -686,7 +693,8 @@ class TestAutoSubscribe(unittest.TestCase):
 
 class TestVerificationExtract(unittest.TestCase):
     def test_metrics_and_orchestrator_re_export_verification(self):
-        from factonio import metrics, orchestrator, verification
+        from factonio import metrics, orchestrator
+        from factonio.verification import panel as verification
 
         for name in ("classify_phase", "parse_panel_tag", "parse_arena_tag", "parse_workstream_mode",
                      "aggregate_panel_verdicts", "summarize_panel", "load_panel_lanes", "expected_panel_lane_ids",
@@ -697,10 +705,10 @@ class TestVerificationExtract(unittest.TestCase):
         self.assertIs(metrics._card_targets, verification.card_targets)
         for name in ("run_data_dir", "spec_file_path", "acceptance_file_path", "holdout_dir_path", "design_dir_path",
                      "investigation_report_path"):
-            self.assertIs(getattr(orchestrator, name), getattr(__import__("factonio.config", fromlist=[name]), name))
+            self.assertIs(getattr(orchestrator, name), getattr(__import__("factonio.config.config", fromlist=[name]), name))
 
     def test_acceptance_file_path_sits_beside_spec_md(self):
-        from factonio.config import acceptance_file_path, run_data_dir, spec_file_path
+        from factonio.config.config import acceptance_file_path, run_data_dir, spec_file_path
 
         with isolated_hermes_home():
             path = acceptance_file_path("acme-svc-i7")
@@ -709,7 +717,7 @@ class TestVerificationExtract(unittest.TestCase):
             self.assertFalse(path.exists())
 
     def test_tags_targets_and_verdicts(self):
-        from factonio.verification import (
+        from factonio.verification.panel import (
             card_targets,
             card_verdict,
             classify_phase,
@@ -802,7 +810,8 @@ def _seed_board(db_path: Path, now: float, count: int) -> None:
 
 class TestWatchdogBatchedQueries(unittest.TestCase):
     def _scan_counting(self, db: Path, now: float) -> tuple[list[dict], int]:
-        from factonio import store_kanban, watchdog
+        from factonio.foundation import store_kanban
+        from factonio.runtime import watchdog
 
         statements: list[str] = []
         real_open = store_kanban.open_kanban_ro
@@ -836,7 +845,7 @@ class TestWatchdogBatchedQueries(unittest.TestCase):
         self.assertEqual({f["run_id"] is not None for f in big_findings}, {True})
 
     def test_batched_comments_keep_newest_first_window(self):
-        from factonio import watchdog
+        from factonio.runtime import watchdog
 
         now = time.time()
         with isolated_hermes_home() as home:
@@ -861,8 +870,8 @@ class TestWatchdogBatchedQueries(unittest.TestCase):
 
 class TestValidatorBarrierDiagnostics(unittest.TestCase):
     def test_rejected_inputs_never_echo_holdout_references_in_value_error(self):
-        from factonio import validators
-        from factonio.vocabulary import contains_holdout_reference
+        from factonio.foundation import validators
+        from factonio.foundation.vocabulary import contains_holdout_reference
 
         tainted = (
             "holdout/private",
@@ -893,7 +902,7 @@ class TestValidatorBarrierDiagnostics(unittest.TestCase):
 
 class TestReportAndFormalPorts(unittest.TestCase):
     def test_report_threshold_key_direction_and_default(self):
-        from factonio.ports import ReportThreshold
+        from factonio.foundation.ports import ReportThreshold
 
         self.assertEqual(ReportThreshold("min_mutation_score", "mutation_score", "min", 80).default, 80)
         self.assertIsNone(ReportThreshold("max_worst_crap", "worst_crap", "max").default)
@@ -906,7 +915,7 @@ class TestReportAndFormalPorts(unittest.TestCase):
         import dataclasses
         import operator
 
-        from factonio.ports import MAX_REPORT_FINDINGS, ReportFinding, ReportSummary
+        from factonio.foundation.ports import MAX_REPORT_FINDINGS, ReportFinding, ReportSummary
 
         finding = ReportFinding("py/sql", "error", "tainted query", "app/db.py", 1)
         metrics = {"error_count": 1, "mutation_score": None}
@@ -931,7 +940,7 @@ class TestReportAndFormalPorts(unittest.TestCase):
                 ReportFinding(*args)
 
     def test_report_config_is_canonical_and_immutable(self):
-        from factonio.ports import ReportConfig
+        from factonio.foundation.ports import ReportConfig
 
         config = ReportConfig("mutation_v2", "reports/m.json", {"min_mutation_score": 80.0, "max_pending_count": None})
         self.assertEqual(list(config.to_dict()), ["parser", "path", "thresholds"])
@@ -946,7 +955,7 @@ class TestReportAndFormalPorts(unittest.TestCase):
     def test_formal_config_request_step_and_result_invariants(self):
         import operator
 
-        from factonio.ports import FormalBackendConfig, FormalStep, FormalVerifyRequest, FormalVerifyResult
+        from factonio.foundation.ports import FormalBackendConfig, FormalStep, FormalVerifyRequest, FormalVerifyResult
 
         config = FormalBackendConfig("tlc", {"init": "Init", "invariants": ("Safe",)})
         self.assertEqual(config.to_dict(), {"backend": "tlc", "init": "Init", "invariants": ["Safe"]})
@@ -992,7 +1001,7 @@ class TestReportAndFormalPorts(unittest.TestCase):
     def test_formal_config_options_are_deep_frozen_and_detached(self):
         import operator
 
-        from factonio.ports import EnvRunnerConfig, FormalBackendConfig
+        from factonio.foundation.ports import EnvRunnerConfig, FormalBackendConfig
 
         invariants, actions = ["Safe"], {"init": {"vars": ["x"]}}
         config = FormalBackendConfig("tlc", {"invariants": invariants, "event_actions": actions, "t": (["a"],)})
@@ -1020,7 +1029,7 @@ class TestReportAndFormalPorts(unittest.TestCase):
         self.assertIs(runtime.options["a"], shallow)
 
     def test_formal_config_options_nesting_is_bounded(self):
-        from factonio.ports import _MAX_OPTION_DEPTH, FormalBackendConfig
+        from factonio.foundation.ports import _MAX_OPTION_DEPTH, FormalBackendConfig
 
         def nest(levels, leaf):
             value = leaf
@@ -1037,7 +1046,8 @@ class TestReportAndFormalPorts(unittest.TestCase):
                 FormalBackendConfig("tlc", {"o": nest(levels, "x")})
 
     def test_ports_conform_and_registries_are_wired_through_the_adapters_package(self):
-        from factonio import adapters, ports, registries
+        from factonio import adapters
+        from factonio.foundation import ports, registries
 
         self.assertEqual((registries.REPORT_PARSER_REGISTRY.kind, registries.FORMAL_BACKEND_REGISTRY.kind),
                          ("report_parser", "formal_backend"))
@@ -1058,8 +1068,8 @@ class TestReportAndFormalPorts(unittest.TestCase):
     def test_bare_python_s_imports_and_registers_every_adapter(self):
         code = ("import sys, types, importlib; pkg = types.ModuleType('_fa'); pkg.__path__ = [sys.argv[1]]; "
                 "sys.modules['_fa'] = pkg; a = importlib.import_module('_fa.adapters'); a.register_builtin_adapters(); "
-                "r = importlib.import_module('_fa.registries'); print(len(r.ENV_RUNNER_REGISTRY.ids()))")
-        proc = subprocess.run([sys.executable, "-S", "-I", "-c", code, str(PLUGIN_ROOT)], capture_output=True,
+                "r = importlib.import_module('_fa.foundation.registries'); print(len(r.ENV_RUNNER_REGISTRY.ids()))")
+        proc = subprocess.run([sys.executable, "-S", "-I", "-c", code, str(PLUGIN_ROOT / "src" / "factonio")], capture_output=True,
                               text=True, timeout=60, check=False)
         self.assertEqual((proc.returncode, proc.stdout.strip()), (0, "3"), proc.stderr)
 

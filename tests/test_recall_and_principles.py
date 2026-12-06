@@ -16,8 +16,8 @@ from typing import Any
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 
 class _FakeCtx:
@@ -29,7 +29,7 @@ class _FakeCtx:
 
 
 def _cli():
-    from factonio.commands import register_cli
+    from factonio.entrypoints.commands import register_cli
 
     ctx = _FakeCtx()
     register_cli(ctx, PLUGIN_ROOT)
@@ -316,7 +316,7 @@ class TestStartWorkstreamRecall(unittest.TestCase):
         from factonio.orchestrator import RECALL_SECTION_MAX_CHARS, start_workstream
 
         with isolated_hermes_home() as home:
-            from factonio.config import get_repo
+            from factonio.config.config import get_repo
 
             _register(home)
             self.assertEqual(get_repo("acme/sample")["slug"], "acme-sample")

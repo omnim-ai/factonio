@@ -19,17 +19,18 @@ from typing import Any, Callable, Literal, Optional
 from fastapi import APIRouter, Body, HTTPException, Query, Request, Response
 
 _PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+_SRC_PKG_ROOT = _PLUGIN_ROOT / "src" / "factonio"
 _CANONICAL_PKG = "factonio"
 
 
 def _is_plugin_root_package(mod: Any) -> bool:
-    """True when ``mod`` is a package whose ``__path__`` (or ``__file__``) is this checkout's root."""
+    """True when ``mod`` is a package whose ``__path__`` (or ``__file__``) is this checkout's `src/factonio/`."""
     paths = list(getattr(mod, "__path__", None) or [])
     if not paths and getattr(mod, "__file__", None):
         paths = [str(Path(mod.__file__).parent)]
     for entry in paths:
         try:
-            if Path(entry).resolve() == _PLUGIN_ROOT:
+            if Path(entry).resolve() == _SRC_PKG_ROOT:
                 return True
         except (OSError, RuntimeError, TypeError, ValueError):
             continue
@@ -37,12 +38,12 @@ def _is_plugin_root_package(mod: Any) -> bool:
 
 
 def _bind_package(name: str) -> None:
-    """Import ``_PLUGIN_ROOT`` as package ``name`` (``register()`` is never called)."""
+    """Import ``_SRC_PKG_ROOT`` as package ``name`` (``register()`` is never called)."""
     spec = importlib.util.spec_from_file_location(
-        name, _PLUGIN_ROOT / "__init__.py", submodule_search_locations=[str(_PLUGIN_ROOT)]
+        name, _SRC_PKG_ROOT / "__init__.py", submodule_search_locations=[str(_SRC_PKG_ROOT)]
     )
     if spec is None or spec.loader is None:
-        raise ImportError(f"Could not load Factonio package {name!r} from {_PLUGIN_ROOT / '__init__.py'}")
+        raise ImportError(f"Could not load Factonio package {name!r} from {_SRC_PKG_ROOT / '__init__.py'}")
     module = importlib.util.module_from_spec(spec)
     sys.modules[name] = module
     try:
@@ -57,7 +58,7 @@ def _resolve_package_name() -> str:
     """One package identity per checkout, so `config` / `trail` locks are never split across copies.
 
     Reuse ``factonio`` when it is this checkout, else any already-loaded package of this checkout
-    (Hermes loads plugins as ``hermes_plugins.<slug>``); bind ``factonio`` when it is free; only when a
+    (Hermes loads it as ``hermes_plugins.<slug>.src.factonio``); bind ``factonio`` when it is free; only when a
     *different* checkout owns ``factonio`` fall back to a deterministic path-keyed name.
     """
     canonical = sys.modules.get(_CANONICAL_PKG)
@@ -77,20 +78,20 @@ def _resolve_package_name() -> str:
 
 
 _PKG_NAME = _resolve_package_name()
-_arena = importlib.import_module(f"{_PKG_NAME}.arena")
-_config = importlib.import_module(f"{_PKG_NAME}.config")
+_arena = importlib.import_module(f"{_PKG_NAME}.arena.arena")
+_config = importlib.import_module(f"{_PKG_NAME}.config.config")
 _harness = importlib.import_module(f"{_PKG_NAME}.harness")
 _metrics = importlib.import_module(f"{_PKG_NAME}.metrics")
 _orchestrator = importlib.import_module(f"{_PKG_NAME}.orchestrator")
-_profile_setup = importlib.import_module(f"{_PKG_NAME}.profile_setup")
-_registries = importlib.import_module(f"{_PKG_NAME}.registries")
+_profile_setup = importlib.import_module(f"{_PKG_NAME}.setup.profile_setup")
+_registries = importlib.import_module(f"{_PKG_NAME}.foundation.registries")
 _repos = importlib.import_module(f"{_PKG_NAME}.repos")
 _repos_forge = importlib.import_module(f"{_PKG_NAME}.repos.forge")
-_store_kanban = importlib.import_module(f"{_PKG_NAME}.store_kanban")
+_store_kanban = importlib.import_module(f"{_PKG_NAME}.foundation.store_kanban")
 _summaries = importlib.import_module(f"{_PKG_NAME}.summaries")
 _trail = importlib.import_module(f"{_PKG_NAME}.trail")
-_validators = importlib.import_module(f"{_PKG_NAME}.validators")
-_vocabulary = importlib.import_module(f"{_PKG_NAME}.vocabulary")
+_validators = importlib.import_module(f"{_PKG_NAME}.foundation.validators")
+_vocabulary = importlib.import_module(f"{_PKG_NAME}.foundation.vocabulary")
 
 router = APIRouter()
 Range = Literal["1d", "3d", "7d", "30d", "90d", "all"]

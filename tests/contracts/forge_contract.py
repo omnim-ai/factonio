@@ -17,8 +17,8 @@ from typing import Any
 
 from tests._env import PLUGIN_ROOT
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 SHA = "ab" * 20
 BAD_SPECS = ("", "a", "../x", "a/..", "./b", "-a/b", "a b/c", "a/b\n", "a//b", "holdout/x", "https://h.io/a",
@@ -38,7 +38,7 @@ class ForgeContract:
         raise NotImplementedError
 
     def setUp(self) -> None:
-        from factonio import git_cli
+        from factonio.foundation import git_cli
 
         self.adapter = self.make_adapter()
         self.repo = self.adapter.parse_spec(self.spec)
@@ -48,8 +48,8 @@ class ForgeContract:
         t.addCleanup(guard.__exit__, None, None, None)
 
     def test_satisfies_the_forge_adapter_protocol(self) -> None:
-        from factonio.ports import ForgeAdapter
-        from factonio.vocabulary import FORGE_IDS
+        from factonio.foundation.ports import ForgeAdapter
+        from factonio.foundation.vocabulary import FORGE_IDS
 
         t: Any = self
         t.assertIsInstance(self.adapter, ForgeAdapter)
@@ -61,7 +61,7 @@ class ForgeContract:
     def test_is_registered_once_on_package_import(self) -> None:
         import factonio  # noqa: F401 - package import runs register_builtin_adapters()
         from factonio.adapters import register_builtin_adapters
-        from factonio.registries import FORGE_REGISTRY
+        from factonio.foundation.registries import FORGE_REGISTRY
 
         t: Any = self
         before = FORGE_REGISTRY.ids()
@@ -97,7 +97,7 @@ class ForgeContract:
             t.assertIsNone(self.adapter.change_url(self.repo, self.change_id))
 
     def test_invalid_change_ids_fail_closed(self) -> None:
-        from factonio.ports import CloseChangeReq, LandReq
+        from factonio.foundation.ports import CloseChangeReq, LandReq
 
         t: Any = self
         for bad in self.bad_change_ids:
@@ -108,7 +108,7 @@ class ForgeContract:
                 t.assertTrue(land.error and close.error)
 
     def test_land_rejects_invalid_requests_before_any_command(self) -> None:
-        from factonio.ports import LandReq
+        from factonio.foundation.ports import LandReq
 
         t: Any = self
         for sha, method in (("abc", "merge"), (SHA[:39], "squash"), (SHA, "octopus"), (SHA.upper() + " ", "merge")):
@@ -120,7 +120,7 @@ class ForgeContract:
                 t.assertEqual(res.method, method)
 
     def test_close_rejects_unknown_reasons_before_any_command(self) -> None:
-        from factonio.ports import CloseChangeReq
+        from factonio.foundation.ports import CloseChangeReq
 
         t: Any = self
         for reason, sha in (("merged", None), ("", None), ("abandoned", "nope")):

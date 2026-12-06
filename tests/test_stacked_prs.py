@@ -19,8 +19,8 @@ from unittest import mock
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._repo_fixtures import _commit, _git, _git_env, _proc, _trail_rows
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 
 _LINES = "".join(f"line {i}\n" for i in range(1, 11))
@@ -594,7 +594,7 @@ class _ToolCtx:
 
 
 def _run_cli(*argv: str) -> tuple[int, str]:
-    from factonio.commands import register_cli
+    from factonio.entrypoints.commands import register_cli
 
     ctx = _CliCtx()
     register_cli(ctx, PLUGIN_ROOT)
@@ -634,7 +634,7 @@ class TestRestackCliAndTools(unittest.TestCase):
 
     def test_tools_registered_and_handlers_route(self):
         import hermes_yaml as yaml
-        from factonio.agent_tools import register_tools
+        from factonio.entrypoints.agent_tools import register_tools
 
         ctx = _ToolCtx()
         register_tools(ctx)
@@ -648,8 +648,8 @@ class TestRestackCliAndTools(unittest.TestCase):
         self.assertTrue({"change_id", "parent_change_id", "from_branch", "new_base", "old_base_sha", "dry_run"} <= set(rs_props))
 
         handler = ctx.tools["factonio_restack_change"]["handler"]
-        with mock.patch("factonio.agent_tools.restack_pr", return_value={"ok": True, "pr_number": 7}) as one, \
-                mock.patch("factonio.agent_tools.restack_stack", return_value={"ok": True, "results": []}) as many:
+        with mock.patch("factonio.entrypoints.agent_tools.restack_pr", return_value={"ok": True, "pr_number": 7}) as one, \
+                mock.patch("factonio.entrypoints.agent_tools.restack_stack", return_value={"ok": True, "results": []}) as many:
             self.assertTrue(json.loads(handler({"repo": "acme/sample", "change_id": 7, "dry_run": True, "workstream": "t1"}))["ok"])
             self.assertTrue(json.loads(handler({"repo": "acme/sample", "parent_change_id": 5}))["ok"])
         self.assertEqual(one.call_args.args, ("acme/sample", 7))

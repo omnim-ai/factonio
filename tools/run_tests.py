@@ -9,9 +9,9 @@ clean-room subprocess), falling back to the whole module whenever the split cann
 cover exactly the same tests.
 
 Always sets ``PYTHONDONTWRITEBYTECODE=1``, unsets ``HERMES_DELEGATED_CHILD_CONTEXT``, gives every
-target a private ``TMPDIR`` (removed afterwards), and puts a temporary ``factonio`` package symlink
-on ``PYTHONPATH`` so the suite runs cleanly from any git worktree or checkout directory name without
-mutating the repository tree. Before a parallel multi-target run it installs the pinned ``npx``
+target a private ``TMPDIR`` (removed afterwards), and puts the checkout's ``src/`` directory on
+``PYTHONPATH`` so ``import factonio`` resolves to ``src/factonio/`` from any git worktree or checkout
+directory name without mutating the repository tree. Before a parallel multi-target run it installs the pinned ``npx``
 packages once, serially, so concurrent workers never race a cold ``~/.npm/_npx`` install.
 
 With ``--coverage-dir DIR``, every worker runs under ``coverage run --parallel-mode`` writing into
@@ -275,13 +275,11 @@ def _parse_expansion(payload: object, module: str) -> Optional[list[tuple[str, i
 def _load_expansion(root: Path, modules: list[str], python_exe: str) -> object:
     """Run the TestLoader script once in a clean-room subprocess; ``None`` on any failure."""
     with tempfile.TemporaryDirectory(prefix="factonio-test-expand-") as tmp:
-        alias_dir = Path(tmp)
-        (alias_dir / "factonio").symlink_to(root.resolve(), target_is_directory=True)
-        out_path = alias_dir / "expansion.json"
+        out_path = Path(tmp) / "expansion.json"
         try:
             proc = subprocess.run(
                 [python_exe, "-c", _EXPAND_SCRIPT, str(out_path), json.dumps(modules)],
-                cwd=str(root), env=_build_env(alias_dir), stdin=subprocess.DEVNULL,
+                cwd=str(root), env=_build_env(root), stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=_EXPAND_TIMEOUT_S, check=False,
             )
             if proc.returncode != 0:
@@ -341,12 +339,13 @@ def warm_npx_cache(root: Path, env: dict[str, str]) -> None:
             continue
 
 
-def _build_env(alias_dir: Path) -> dict[str, str]:
+def _build_env(root: Path) -> dict[str, str]:
     env = dict(os.environ)
     env.pop("HERMES_DELEGATED_CHILD_CONTEXT", None)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    src_dir = root.resolve() / "src"
     existing = env.get("PYTHONPATH", "")
-    env["PYTHONPATH"] = f"{alias_dir}{os.pathsep}{existing}" if existing else str(alias_dir)
+    env["PYTHONPATH"] = f"{src_dir}{os.pathsep}{existing}" if existing else str(src_dir)
     return env
 
 
@@ -525,11 +524,8 @@ def run_suite(
     if coverage_dir is not None:
         coverage_dir.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
-    with tempfile.TemporaryDirectory(prefix="factonio-test-alias-") as tmp, \
-            tempfile.TemporaryDirectory(prefix="factonio-test-tmp-", ignore_cleanup_errors=True) as tmp_root:
-        alias_dir = Path(tmp)
-        (alias_dir / "factonio").symlink_to(root.resolve(), target_is_directory=True)
-        env = _build_env(alias_dir)
+    with tempfile.TemporaryDirectory(prefix="factonio-test-tmp-", ignore_cleanup_errors=True) as tmp_root:
+        env = _build_env(root)
         results = _run_pool(
             python_exe, root, modules, env,
             workers=workers, coverage_dir=coverage_dir, failfast=failfast, verbose=verbose, tmp_root=Path(tmp_root),

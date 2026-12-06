@@ -8,8 +8,8 @@ import unittest
 
 from tests._env import PLUGIN_ROOT
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 BUILD = "skills/build/SKILL.md"
 BUILD_REF = "skills/build/references/workflow-reference.md"
@@ -91,7 +91,7 @@ class TestCodeCheckSkillDebias(unittest.TestCase):
 
 class TestDebiasBudgetsAndGlossary(unittest.TestCase):
     def test_skills_keep_headroom(self):
-        from factonio.eval_skills import measure_skill_bloat
+        from factonio.evals.eval_skills import measure_skill_bloat
 
         for rel in (BUILD, CODE):
             with self.subTest(skill=rel):

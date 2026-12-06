@@ -13,14 +13,14 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 
 class TestProfileAndModels(unittest.TestCase):
     def test_init_profile_idempotent_and_doctor_passes_profile_checks(self):
         import hermes_yaml as yaml
-        from factonio.profile_setup import init_factonio_profile, run_doctor
+        from factonio.setup.profile_setup import init_factonio_profile, run_doctor
 
         with isolated_hermes_home() as home:
             (home / "config.yaml").write_text(
@@ -67,11 +67,11 @@ class TestProfileAndModels(unittest.TestCase):
     def test_doctor_warns_on_legacy_auto_design_provider(self):
         from unittest import mock
 
-        from factonio.config import save_settings
-        from factonio.profile_setup import run_doctor
+        from factonio.config.config import save_settings
+        from factonio.setup.profile_setup import run_doctor
 
         with isolated_hermes_home():
-            with mock.patch("factonio.config.detect_claude_design_support") as probe:
+            with mock.patch("factonio.config.config.detect_claude_design_support") as probe:
                 default = run_doctor(PLUGIN_ROOT)
                 save_settings({"design_provider": "auto"})
                 legacy = run_doctor(PLUGIN_ROOT)
@@ -89,12 +89,12 @@ class TestProfileAndModels(unittest.TestCase):
     def test_doctor_fails_closed_on_claude_design_without_claude_cli(self):
         from unittest import mock
 
-        from factonio.config import save_settings
-        from factonio.profile_setup import run_doctor
+        from factonio.config.config import save_settings
+        from factonio.setup.profile_setup import run_doctor
 
         with isolated_hermes_home():
             save_settings({"design_provider": "claude-design"})
-            with mock.patch("factonio.config.detect_claude_design_support",
+            with mock.patch("factonio.config.config.detect_claude_design_support",
                             return_value={"claude_bin": None, "available": False}):
                 doc = run_doctor(PLUGIN_ROOT)
         check = {c["name"]: c for c in doc["checks"]}["claude_design"]
@@ -104,7 +104,7 @@ class TestProfileAndModels(unittest.TestCase):
         self.assertNotIn("credentials", check["detail"])
 
     def test_worker_soul_execution_contract_preserves_information_barriers(self):
-        from factonio.profile_setup import WORKER_SOUL_MD, init_factonio_profile
+        from factonio.setup.profile_setup import WORKER_SOUL_MD, init_factonio_profile
 
         with isolated_hermes_home() as home:
             init_factonio_profile(PLUGIN_ROOT)
@@ -138,8 +138,8 @@ class TestProfileAndModels(unittest.TestCase):
         self.assertLess(soul.index("5. Never invent secrets"), soul.index("## Execution Contract"))
 
     def test_phase_model_resolution_precedence_and_cross_model_warning(self):
-        from factonio.config import check_cross_model_warning, resolve_phase_model, save_settings
-        from factonio.profile_setup import init_factonio_profile
+        from factonio.config.config import check_cross_model_warning, resolve_phase_model, save_settings
+        from factonio.setup.profile_setup import init_factonio_profile
 
         with isolated_hermes_home() as home:
             # Seed root profile with default model and distinct auxiliary task slots
@@ -195,7 +195,7 @@ auxiliary:
 
 def _neutral_temp_base() -> str:
     """A writable temp base outside every path the link guard treats as ephemeral."""
-    from factonio.profile_setup import _is_ephemeral_path
+    from factonio.setup.profile_setup import _is_ephemeral_path
 
     for cand in (tempfile.gettempdir(), "/tmp", "/var/tmp"):
         if os.path.isdir(cand) and os.access(cand, os.W_OK) and not _is_ephemeral_path(cand):
@@ -212,7 +212,7 @@ def _persistent_profile_home() -> Iterator[Path]:
     try:
         elsewhere = str(home.parent / "not-the-system-temp-dir")
         env = {k: v for k, v in os.environ.items() if k != "HERMES_SCRATCH_DIR"}
-        with mock.patch("factonio.profile_setup.tempfile.gettempdir", return_value=elsewhere), \
+        with mock.patch("factonio.setup.profile_setup.tempfile.gettempdir", return_value=elsewhere), \
                 mock.patch.dict(os.environ, env, clear=True):
             yield home
     finally:
@@ -227,7 +227,7 @@ class TestWorkerPluginLinkGuard(unittest.TestCase):
         return stable, ephemeral
 
     def test_ephemeral_path_and_isolated_profile_detection(self):
-        from factonio.profile_setup import _is_ephemeral_path, _is_isolated_profile_dir
+        from factonio.setup.profile_setup import _is_ephemeral_path, _is_isolated_profile_dir
 
         with isolated_hermes_home() as home:
             self.assertTrue(_is_ephemeral_path(home / "kanban" / "workspaces" / "t_1"))
@@ -247,7 +247,7 @@ class TestWorkerPluginLinkGuard(unittest.TestCase):
             self.assertFalse(_is_isolated_profile_dir(home / "profiles" / "factonio"))
 
     def test_persistent_profile_refuses_ephemeral_target_without_force(self):
-        from factonio.profile_setup import _ensure_plugin_link, init_factonio_profile
+        from factonio.setup.profile_setup import _ensure_plugin_link, init_factonio_profile
 
         with _persistent_profile_home() as home:
             stable, ephemeral = self._dirs(home)
@@ -285,7 +285,7 @@ class TestWorkerPluginLinkGuard(unittest.TestCase):
             self.assertEqual(link.resolve(), stable.resolve())
 
     def test_isolated_temp_home_may_link_ephemeral_checkout(self):
-        from factonio.profile_setup import init_factonio_profile
+        from factonio.setup.profile_setup import init_factonio_profile
 
         with isolated_hermes_home() as home:
             _, ephemeral = self._dirs(home)
@@ -295,7 +295,7 @@ class TestWorkerPluginLinkGuard(unittest.TestCase):
             self.assertEqual((home / "profiles" / "factonio" / "plugins" / "factonio").resolve(), ephemeral.resolve())
 
     def test_doctor_warns_when_persistent_link_points_into_ephemeral_path(self):
-        from factonio.profile_setup import init_factonio_profile, run_doctor
+        from factonio.setup.profile_setup import init_factonio_profile, run_doctor
 
         with _persistent_profile_home() as home:
             stable, ephemeral = self._dirs(home)
@@ -326,7 +326,7 @@ class TestWorkerPluginLinkGuard(unittest.TestCase):
         import io
         import json
 
-        from factonio.commands import register_cli
+        from factonio.entrypoints.commands import register_cli
 
         class _Ctx:
             def __init__(self) -> None:
@@ -379,7 +379,7 @@ def _plugin_settings(home: Path, body: str) -> None:
 
 class TestPolicyPrimitives(unittest.TestCase):
     def test_is_worker_profile_accepts_property_and_callable_profile_names(self):
-        from factonio.config import is_worker_profile
+        from factonio.config.config import is_worker_profile
 
         class _PropertyCtx:
             def __init__(self, name: str) -> None:
@@ -409,7 +409,7 @@ class TestPolicyPrimitives(unittest.TestCase):
                 self.assertTrue(is_worker_profile())
 
     def test_default_merge_policy_is_auto_only_when_explicitly_configured(self):
-        from factonio.config import resolve_default_merge_policy
+        from factonio.config.config import resolve_default_merge_policy
 
         cases = {"absent": None, "auto": "auto", "padded": "' AUTO '", "ask": "ask", "null": "null",
                  "blank": "''", "unknown": "yolo", "list": "[auto]"}
@@ -422,7 +422,7 @@ class TestPolicyPrimitives(unittest.TestCase):
             self.assertEqual(resolve_default_merge_policy(), "ask")
 
     def test_resolve_merge_policy_fails_closed_to_ask(self):
-        from factonio import config
+        from factonio.config import config
 
         with isolated_hermes_home() as home:
             _plugin_settings(home, "        default_merge_policy: auto\n")
@@ -443,7 +443,7 @@ class TestPolicyPrimitives(unittest.TestCase):
             self.assertEqual(resolve(repo={}), "ask", "corrupt config: legacy entries fail closed")
 
     def test_aux_slot_reads_public_config_then_yaml_fallback(self):
-        from factonio.config import _read_aux_slot
+        from factonio.config.config import _read_aux_slot
 
         with isolated_hermes_home() as home:
             (home / "config.yaml").write_text(
@@ -457,7 +457,7 @@ class TestPolicyPrimitives(unittest.TestCase):
 
 class TestMultiVendorRouterInference(unittest.TestCase):
     def test_nous_and_hermes_routers_infer_underlying_vendor_families(self):
-        from factonio.config import infer_model_vendor
+        from factonio.config.config import infer_model_vendor
 
         cases = [
             (("nous", "anthropic/claude-opus-5.5"), "anthropic"),
@@ -495,7 +495,7 @@ class TestMultiVendorRouterInference(unittest.TestCase):
                 self.assertEqual(infer_model_vendor(provider, model), expected)
 
     def test_nous_single_provider_cross_vendor_verification_and_panel(self):
-        from factonio.config import check_cross_model_warning, save_settings, validate_verify_panel
+        from factonio.config.config import check_cross_model_warning, save_settings, validate_verify_panel
 
         with isolated_hermes_home() as home:
             def configure(implement: dict[str, str], verify: dict[str, str]) -> None:

@@ -17,8 +17,8 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 GIT_ENV = {
     "GIT_AUTHOR_NAME": "Factonio Test",
@@ -156,7 +156,7 @@ class _FakeCtx:
 
 
 def _cli():
-    from factonio.commands import register_cli
+    from factonio.entrypoints.commands import register_cli
 
     ctx = _FakeCtx()
     register_cli(ctx, PLUGIN_ROOT)

@@ -24,38 +24,10 @@ warn_unused_ignores = true
 warn_redundant_casts = true
 check_untyped_defs = true
 ignore_missing_imports = true
-# Module names come from the listed files, not the checkout directory, so `uvx mypy` also passes in a
-# hyphenated checkout or worktree (e.g. `factonio-audit/`), whose name is not a valid package name.
+# Module names come from `mypy_path` (`src/factonio/` -> `factonio`), not the checkout directory, so `uvx mypy`
+# also passes in a hyphenated checkout or worktree (e.g. `factonio-audit/`), whose name is not a valid package name.
 explicit_package_bases = true
 # Incremental floor: only the listed modules are checked; imported-but-unlisted modules stay silent.
 follow_imports = "silent"
-files = [
-    "vocabulary.py",
-    "validators.py",
-    "git_cli.py",
-    "ports.py",
-    "registries.py",
-    "adapters",
-    "store_kanban.py",
-    "config.py",
-    "verification.py",
-    "formal_verification.py",
-    "harness_profiles.py",
-    "watchdog.py",
-    "summary_hooks.py",
-    "profile_setup.py",
-    "commands.py",
-    "trail",
-    "summaries",
-    "repos",
-    "harness",
-    "orchestrator",
-    "__init__.py",
-    "agent_tools.py",
-    "issues.py",
-    "arena.py",
-    "metrics",
-    "eval_skills.py",
-    "dashboard",
-    "tools",
-]
+mypy_path = "src"
+files = ["__init__.py", "src/factonio", "dashboard", "tools"]

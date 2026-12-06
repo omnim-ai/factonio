@@ -15,8 +15,8 @@ from unittest import mock
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests.test_verify_harness import _commit_all, _git, _write
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 WORKSTREAM = "acme-sample-i9"
 REPRO_HEADING = "## Failing Bug Regression Test (from define)"
@@ -55,7 +55,7 @@ def _spawn(**kwargs: Any) -> dict[str, Any]:
 
 
 def _seed_repro(names: tuple[str, ...] = ("test_repro_crash.py",)) -> Path:
-    from factonio.config import repro_dir_path
+    from factonio.config.config import repro_dir_path
 
     repro = repro_dir_path(WORKSTREAM)
     repro.mkdir()
@@ -73,7 +73,7 @@ class _ToolCtx:
 
 
 def _spawn_tool() -> dict[str, Any]:
-    from factonio.agent_tools import register_tools
+    from factonio.entrypoints.agent_tools import register_tools
 
     ctx = _ToolCtx()
     register_tools(ctx)
@@ -82,8 +82,9 @@ def _spawn_tool() -> dict[str, Any]:
 
 class TestReproDirPath(unittest.TestCase):
     def test_lazy_path_reexported_and_disjoint_from_holdout(self):
-        from factonio import config, orchestrator
-        from factonio.vocabulary import contains_holdout_reference
+        from factonio.config import config
+        from factonio import orchestrator
+        from factonio.foundation.vocabulary import contains_holdout_reference
 
         with isolated_hermes_home() as home:
             path = config.repro_dir_path(WORKSTREAM)
@@ -99,8 +100,8 @@ class TestReproDirPath(unittest.TestCase):
             self.assertFalse(path.exists())
 
     def test_barrier_audit_allows_repro_and_still_blocks_holdout(self):
-        from factonio.config import holdout_dir_path, repro_dir_path
-        from factonio.eval_skills import audit_barrier_leaks
+        from factonio.config.config import holdout_dir_path, repro_dir_path
+        from factonio.evals.eval_skills import audit_barrier_leaks
 
         with isolated_hermes_home():
             repro = repro_dir_path(WORKSTREAM) / "test_repro_crash.py"
@@ -193,7 +194,7 @@ class TestStartWorkstreamBug(unittest.TestCase):
 
 class TestSpawnImplementationRepro(unittest.TestCase):
     def test_omitted_when_repro_dir_absent_or_empty(self):
-        from factonio.config import repro_dir_path
+        from factonio.config.config import repro_dir_path
 
         with isolated_hermes_home() as home:
             _register(home)
@@ -261,7 +262,7 @@ class TestSpawnImplementationRepro(unittest.TestCase):
             self.assertEqual(_task_count(), 0)
 
     def test_symlinked_or_non_dir_repro_fails_closed(self):
-        from factonio.config import repro_dir_path, run_data_dir
+        from factonio.config.config import repro_dir_path, run_data_dir
 
         with isolated_hermes_home() as home:
             _register(home)
@@ -299,7 +300,7 @@ class TestSpawnImplementationRepro(unittest.TestCase):
         self.assertEqual(props["repro_test_path"]["type"], "string")
         self.assertNotIn("repro_test_path", tool["schema"]["parameters"]["required"])
         args = {"repo": "acme/sample", "workstream": WORKSTREAM, "title": "x", "body": "y"}
-        with mock.patch("factonio.agent_tools.spawn_build_card", return_value={"ok": True}) as spawn:
+        with mock.patch("factonio.entrypoints.agent_tools.spawn_build_card", return_value={"ok": True}) as spawn:
             tool["handler"](dict(args))
             tool["handler"]({**args, "repro_test_path": None})
             tool["handler"]({**args, "repro_test_path": 5})
@@ -367,7 +368,7 @@ class TestExplicitReproFileFailsClosed(unittest.TestCase):
             self.assertEqual(_task_count(), 0)
 
     def test_symlink_into_hidden_scenarios_refused(self):
-        from factonio.config import holdout_dir_path
+        from factonio.config.config import holdout_dir_path
 
         with isolated_hermes_home() as home:
             _register(home)
@@ -523,7 +524,7 @@ class TestSkillContracts(unittest.TestCase):
 
     def test_skills_within_budget(self):
         from factonio import SKILL_NAMES
-        from factonio.eval_skills import measure_skill_bloat
+        from factonio.evals.eval_skills import measure_skill_bloat
 
         for skill in SKILL_NAMES:
             with self.subTest(skill=skill):
@@ -568,10 +569,10 @@ class TestEndToEndBugRepro(unittest.TestCase):
                               timeout=60).returncode
 
     def test_repro_fails_on_base_and_passes_on_fix(self):
-        from factonio.config import repro_dir_path
-        from factonio.eval_skills import audit_barrier_leaks
+        from factonio.config.config import repro_dir_path
+        from factonio.evals.eval_skills import audit_barrier_leaks
         from factonio.harness import prove_red_before_green
-        from factonio.vocabulary import contains_holdout_reference
+        from factonio.foundation.vocabulary import contains_holdout_reference
 
         with isolated_hermes_home() as home, tempfile.TemporaryDirectory() as scratch:
             repo, base = self._repo(home)

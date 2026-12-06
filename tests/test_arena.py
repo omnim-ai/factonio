@@ -14,8 +14,8 @@ from typing import Any, Optional
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests.test_verify_panel import _cli, _complete, _get_task, _register, _set_repo_field, _task_count, _tools, _trail_rows
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 TWO_VENDORS = ["anthropic/claude-opus-4-6", "openai/gpt-5"]
 SAME_VENDOR = ["openrouter/anthropic/claude-opus-4-6", "anthropic/claude-sonnet-4-6"]
@@ -49,7 +49,7 @@ def _db_fingerprint(home: Path) -> tuple[str, ...]:
 
 
 def _spawn(target: str = "define", workstream: Optional[str] = "acme-svc-arena", **kw: Any) -> dict[str, Any]:
-    from factonio.arena import spawn_arena
+    from factonio.arena.arena import spawn_arena
 
     kw.setdefault("candidate_models", TWO_VENDORS)
     kw.setdefault("judge_model", GOOGLE_JUDGE)
@@ -75,7 +75,7 @@ class TestArenaFailsClosed(unittest.TestCase):
             self._assert_nothing_created(home)
 
     def test_invalid_target_and_unregistered_repo(self):
-        from factonio.arena import spawn_arena
+        from factonio.arena.arena import spawn_arena
 
         with isolated_hermes_home() as home:
             _register(home)
@@ -266,7 +266,7 @@ class TestDesignArena(unittest.TestCase):
 
 class TestEvaluateArena(unittest.TestCase):
     def test_lifecycle_is_read_only_until_synthesized(self):
-        from factonio.arena import evaluate_arena
+        from factonio.arena.arena import evaluate_arena
 
         with isolated_hermes_home() as home:
             _register(home)
@@ -308,7 +308,7 @@ class TestEvaluateArena(unittest.TestCase):
             self.assertTrue(ev["synthesized"] and ev["canonical_artifact_exists"])
 
     def test_spawn_judge_on_demand_once(self):
-        from factonio.arena import evaluate_arena
+        from factonio.arena.arena import evaluate_arena
 
         with isolated_hermes_home() as home:
             _register(home)
@@ -344,7 +344,7 @@ class TestEvaluateArena(unittest.TestCase):
             self.assertEqual(_task_count(), 3)
 
     def test_unknown_or_invalid_arena_and_missing_kanban_db_never_created(self):
-        from factonio.arena import evaluate_arena
+        from factonio.arena.arena import evaluate_arena
 
         with isolated_hermes_home() as home:
             _register(home)
@@ -388,7 +388,7 @@ def _finish_candidates(res: dict[str, Any], *, write: bool = True) -> None:
 
 class TestArenaFixRound1(unittest.TestCase):
     def test_deferred_judge_reuses_saved_model_and_strict_policy(self):
-        from factonio.arena import evaluate_arena
+        from factonio.arena.arena import evaluate_arena
 
         with isolated_hermes_home() as home:
             _register(home)
@@ -407,7 +407,7 @@ class TestArenaFixRound1(unittest.TestCase):
             self.assertEqual(ev_row["judge_model"], GOOGLE_JUDGE)
 
     def test_deferred_judge_on_strict_arena_rejects_overlap_without_repeating_flag(self):
-        from factonio.arena import evaluate_arena
+        from factonio.arena.arena import evaluate_arena
 
         with isolated_hermes_home() as home:
             _register(home)
@@ -457,7 +457,7 @@ class TestArenaFixRound1(unittest.TestCase):
     def test_manifest_write_failure_rolls_back_cards(self):
         from unittest import mock
 
-        from factonio import arena
+        from factonio.arena import arena
 
         with isolated_hermes_home() as home:
             _register(home)
@@ -467,7 +467,7 @@ class TestArenaFixRound1(unittest.TestCase):
             self.assertEqual((_task_count(), _arena_dirs(home)), (0, []))
 
     def test_no_false_synthesis_with_unfinished_or_missing_candidate_artifacts(self):
-        from factonio.arena import evaluate_arena
+        from factonio.arena.arena import evaluate_arena
 
         with isolated_hermes_home() as home:
             _register(home)
@@ -490,7 +490,7 @@ class TestArenaFixRound1(unittest.TestCase):
             self.assertEqual((ev["status"], ev["synthesized"]), ("synthesized", True))
 
     def test_stale_pre_existing_canonical_artifact_is_not_synthesized(self):
-        from factonio.arena import evaluate_arena
+        from factonio.arena.arena import evaluate_arena
         from factonio.orchestrator import design_dir_path, spec_file_path
 
         for target in ("define", "design"):
@@ -519,7 +519,7 @@ class TestArenaFixRound1(unittest.TestCase):
                 self.assertEqual((ev["status"], ev["synthesized"]), ("synthesized", True))
 
     def test_archived_failed_or_cancelled_candidates_are_terminal(self):
-        from factonio.arena import evaluate_arena
+        from factonio.arena.arena import evaluate_arena
 
         for state, expected in (("archived", "degraded"), ("failed", "needs_attention"), ("cancelled", "needs_attention")):
             with self.subTest(state=state), isolated_hermes_home() as home:
@@ -541,7 +541,7 @@ class TestArenaFixRound1(unittest.TestCase):
                 self.assertEqual(_task_count(), 2)
 
     def test_spawn_judge_reports_actual_ready_status(self):
-        from factonio.arena import evaluate_arena
+        from factonio.arena.arena import evaluate_arena
 
         with isolated_hermes_home() as home:
             _register(home)
@@ -553,7 +553,7 @@ class TestArenaFixRound1(unittest.TestCase):
             self.assertEqual(_get_task(ev["judge"]["task_id"]).status, "ready")
 
     def test_same_second_workstream_lookup_is_deterministic(self):
-        from factonio.arena import evaluate_arena
+        from factonio.arena.arena import evaluate_arena
 
         with isolated_hermes_home() as home:
             _register(home)
@@ -596,7 +596,7 @@ class TestArenaFixRound2(unittest.TestCase):
         self.assertEqual(_trail_rows("spawn_arena_judge"), [])
 
     def _assert_retry_spawns_full_judge(self, res: dict[str, Any]) -> None:
-        from factonio.arena import evaluate_arena
+        from factonio.arena.arena import evaluate_arena
 
         ev = evaluate_arena(arena_id=res["arena_id"], spawn_judge=True, judge_model=GOOGLE_JUDGE,
                             strict_cross_vendor=True)
@@ -614,8 +614,8 @@ class TestArenaFixRound2(unittest.TestCase):
     def test_deferred_judge_manifest_write_failure_rolls_back_the_judge_card(self):
         from unittest import mock
 
-        from factonio import arena
-        from factonio.arena import evaluate_arena
+        from factonio.arena import arena
+        from factonio.arena.arena import evaluate_arena
 
         with isolated_hermes_home() as home:
             _register(home)
@@ -655,7 +655,7 @@ class TestArenaFixRound2(unittest.TestCase):
             self._assert_retry_spawns_full_judge(res)
 
     def test_failed_or_cancelled_judge_needs_attention(self):
-        from factonio.arena import evaluate_arena
+        from factonio.arena.arena import evaluate_arena
 
         for state in ("failed", "cancelled"):
             with self.subTest(state=state), isolated_hermes_home() as home:
@@ -672,8 +672,8 @@ class TestArenaFixRound2(unittest.TestCase):
     def test_unreadable_canonical_artifact_fails_closed(self):
         from unittest import mock
 
-        from factonio import arena
-        from factonio.arena import _canonical_changed, evaluate_arena
+        from factonio.arena import arena
+        from factonio.arena.arena import _canonical_changed, evaluate_arena
         from factonio.orchestrator import spec_file_path
 
         with isolated_hermes_home() as home:
@@ -728,7 +728,7 @@ def _assert_barrier(case: unittest.TestCase, payload: Any, home: Path) -> None:
 
 class TestArenaDashboardSummaries(unittest.TestCase):
     def test_summaries_share_evaluate_state_machine_and_are_read_only(self):
-        from factonio.arena import evaluate_arena, list_arena_summaries
+        from factonio.arena.arena import evaluate_arena, list_arena_summaries
         from factonio.metrics import thread_cards
 
         with isolated_hermes_home() as home:
@@ -787,8 +787,8 @@ class TestArenaDashboardSummaries(unittest.TestCase):
         import sqlite3 as sqlite_mod
         from unittest import mock
 
-        from factonio import arena
-        from factonio.arena import list_arena_summaries
+        from factonio.arena import arena
+        from factonio.arena.arena import list_arena_summaries
 
         with isolated_hermes_home() as home:
             _register(home)
@@ -830,7 +830,7 @@ class TestArenaDashboardSummaries(unittest.TestCase):
             self.assertFalse((_arena_root(home) / "nobody").exists())
 
     def test_missing_kanban_db_and_holdout_strings_fail_closed(self):
-        from factonio.arena import list_arena_summaries
+        from factonio.arena.arena import list_arena_summaries
 
         with isolated_hermes_home() as home:
             arena_dir = _arena_root(home) / "ws-h" / "arena" / "ar_1234567890"
@@ -923,7 +923,7 @@ class TestArenaToolsAndCli(unittest.TestCase):
             self.assertIn("--request", err)
 
     def test_padded_or_newline_arena_ids_and_workstreams_fail_closed_on_every_entrypoint(self):
-        from factonio.arena import evaluate_arena
+        from factonio.arena.arena import evaluate_arena
 
         with isolated_hermes_home() as home:
             _register(home)

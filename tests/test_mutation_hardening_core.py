@@ -18,11 +18,11 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 ROOT = Path(__file__).resolve().parent.parent
-if str(ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(ROOT.parent))
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
 
-from factonio import formal_verification as fv
-from factonio import harness_profiles as hp
+from factonio.verification import formal as fv
+from factonio.harness import profiles as hp
 from factonio.harness import markdown as hm
 from factonio.harness import schema as hs
 from factonio.summaries import core as sc

@@ -47,8 +47,8 @@ from tests._harness_fixtures import (
 __all__ = ["_FakeCtx", "_commit_all", "_copy_tracked_checkout", "_formal", "_git", "_index_fingerprint", "_make_repo",
            "_write", "harness_cli"]
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 
 # AI Verification-focused suite: the Mechanical Verification gate is stubbed to `skipped` (covered in tests/test_mechanical_verify_gate.py).
@@ -685,7 +685,7 @@ class TestSurfaces(unittest.TestCase):
             self.assertFalse(json.loads(out)["ok"])
 
     def test_tool_handler_and_schema(self):
-        from factonio.agent_tools import register_tools
+        from factonio.entrypoints.agent_tools import register_tools
 
         with isolated_hermes_home() as home:
             repo = _make_repo(home)
@@ -805,7 +805,7 @@ class TestFixRound1Regressions(unittest.TestCase):
                         json.loads(out)
 
     def test_check_response_contract_includes_valid(self):
-        from factonio.agent_tools import register_tools
+        from factonio.entrypoints.agent_tools import register_tools
         from factonio.harness import bootstrap_verify_harness, check_harness
 
         run = harness_cli()
@@ -973,8 +973,7 @@ class TestRepoDogfoodHarness(unittest.TestCase):
         self.assertNotIn("(`invariant`,", md)
         self.assertIn("| `cli-readonly` | Read-only CLI queries (read-only) |", md)
         drive = "\n".join(manifest["phases"]["drive"])
-        for needle in ("mktemp -d", 'ln -s "$PWD" "$d/factonio"', "env -u HERMES_DELEGATED_CHILD_CONTEXT",
-                       "python3 -m unittest discover -s tests"):
+        for needle in ("env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=src", "python3 -m unittest discover -s tests"):
             self.assertIn(needle, drive)
 
         info = discover_harness(PLUGIN_ROOT)
@@ -1122,7 +1121,7 @@ class TestCommittedHarnessCliCommands(unittest.TestCase):
         return found
 
     def _cli(self):
-        from factonio.commands import register_cli
+        from factonio.entrypoints.commands import register_cli
 
         ctx = _FakeCtx()
         register_cli(ctx, PLUGIN_ROOT)
@@ -1388,7 +1387,7 @@ class TestParallelHooks(unittest.TestCase):
                 self.assertFalse(os.path.lexists(Path(dirs[0]).parent.parent), "hook caches must be removed")
 
     def test_tool_forwards_parallel_hooks(self):
-        from factonio.agent_tools import register_tools
+        from factonio.entrypoints.agent_tools import register_tools
 
         with isolated_hermes_home() as home:
             ctx = _FakeCtx()
@@ -1396,7 +1395,7 @@ class TestParallelHooks(unittest.TestCase):
             tool = ctx.tools["factonio_bootstrap_verify"]
             self.assertEqual(tool["schema"]["parameters"]["properties"]["parallel_hooks"]["type"], "boolean")
             for args, want in (({"parallel_hooks": True}, True), ({}, False)):
-                with self.subTest(args=args), mock.patch("factonio.agent_tools.check_harness",
+                with self.subTest(args=args), mock.patch("factonio.entrypoints.agent_tools.check_harness",
                                                          return_value={"ok": True}) as chk:
                     tool["handler"]({"action": "check", "repo": str(home), "run_hooks": True, **args})
                     self.assertIs(chk.call_args.kwargs["parallel_hooks"], want)
@@ -1405,7 +1404,7 @@ class TestParallelHooks(unittest.TestCase):
         run = TestSurfaces()._cli()
         for argv, want in ((("--parallel-hooks",), True), ((), False)):
             with self.subTest(argv=argv), isolated_hermes_home() as home, \
-                    mock.patch("factonio.commands.check_harness", return_value={"ok": True}) as chk:
+                    mock.patch("factonio.entrypoints.commands.check_harness", return_value={"ok": True}) as chk:
                 code, _, err = run("harness", "check", str(home), "--run-hooks", *argv, "--json")
                 self.assertEqual(code, 0, err)
                 self.assertIs(chk.call_args.kwargs["parallel_hooks"], want)
@@ -2021,14 +2020,14 @@ class TestFacadeParity(unittest.TestCase):
             self.assertIs(getattr(harness, name), getattr(module, target), name)
 
     def test_reexports_are_the_source_objects(self):
-        from factonio import git_cli, harness, vocabulary
+        from factonio import harness; from factonio.foundation import git_cli, vocabulary
 
         self.assertIs(harness.HOOK_KINDS, vocabulary.HOOK_KINDS)
         self.assertIs(harness.run_git, git_cli.run_git)
         self.assertIs(harness.shutil, importlib.import_module("shutil"))
         self.assertIs(harness.subprocess, subprocess)
-        self.assertEqual(sorted(p.stem for p in (PLUGIN_ROOT / "harness").glob("*.py")),
-                         sorted((*SUBMODULES, "__init__")))
+        self.assertEqual(sorted(p.stem for p in (PLUGIN_ROOT / "src/factonio/harness").glob("*.py")),
+                         sorted((*SUBMODULES, "__init__", "profiles")))
         self.assertFalse((PLUGIN_ROOT / "harness.py").exists())
 
     def test_architecture_template_resolves_from_the_package(self):
@@ -2081,7 +2080,7 @@ class TestSeamsResolveAtCallTime(unittest.TestCase):
         """Every seam use inside a function body goes through `facade()`; no submodule imports a seam default."""
         offenders = []
         for sub in SUBMODULES:
-            tree = ast.parse((PLUGIN_ROOT / "harness" / f"{sub}.py").read_text(encoding="utf-8"))
+            tree = ast.parse((PLUGIN_ROOT / "src/factonio/harness" / f"{sub}.py").read_text(encoding="utf-8"))
             for node in ast.walk(tree):
                 if isinstance(node, ast.ImportFrom) and node.level == 1:
                     offenders += [f"{sub}: imports {a.name}" for a in node.names if a.name in SEAM_TARGETS]
@@ -2097,7 +2096,7 @@ class TestAlternatePackageRoot(unittest.TestCase):
     def test_facade_follows_the_package_it_was_imported_under(self):
         pkg_name = "_factonio_facade_probe"
         pkg = types.ModuleType(pkg_name)
-        pkg.__path__ = [str(PLUGIN_ROOT)]
+        pkg.__path__ = [str(PLUGIN_ROOT / "src" / "factonio")]
         sys.modules[pkg_name] = pkg
         try:
             alt = importlib.import_module(f"{pkg_name}.harness")

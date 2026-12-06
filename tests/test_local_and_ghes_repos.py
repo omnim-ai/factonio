@@ -19,8 +19,8 @@ from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub
 from tests._repo_fixtures import _cli, _commit, _get_task, _git, _git_env, _set_repo_field, _tools, seed_local_verification
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 GHE = "ghe.example.com"
 
@@ -78,14 +78,14 @@ class _GitSpy:
 
 class TestValidateGithubHost(unittest.TestCase):
     def test_accepts_lowercase_fqdns(self):
-        from factonio.validators import validate_github_host
+        from factonio.foundation.validators import validate_github_host
 
         for host in ("github.com", "ghe.example.com", "a.b", "git-hub.corp-1.example.io", "x" * 63 + ".com"):
             with self.subTest(host=host):
                 self.assertEqual(validate_github_host(host), host)
 
     def test_rejects_everything_else(self):
-        from factonio.validators import validate_github_host
+        from factonio.foundation.validators import validate_github_host
 
         bad = (
             None, 1, b"ghe.example.com", "", " ", "localhost", "https://ghe.example.com", "ghe.example.com/x",
@@ -99,7 +99,7 @@ class TestValidateGithubHost(unittest.TestCase):
                 validate_github_host(host)
 
     def test_field_name_in_message(self):
-        from factonio.validators import validate_github_host
+        from factonio.foundation.validators import validate_github_host
 
         with self.assertRaisesRegex(ValueError, "^--host must"):
             validate_github_host("bad host", "--host")
@@ -107,7 +107,7 @@ class TestValidateGithubHost(unittest.TestCase):
 
 class TestParseRepoSpec(unittest.TestCase):
     def test_default_host_forms_match_normalize_repo(self):
-        from factonio.validators import normalize_repo, parse_repo_spec
+        from factonio.foundation.validators import normalize_repo, parse_repo_spec
 
         for spec in ("acme/app", "https://github.com/acme/app", "https://github.com/acme/app.git",
                      "git@github.com:acme/app.git", "ssh://git@github.com/acme/app", "http://github.com/acme/app/"):
@@ -116,7 +116,7 @@ class TestParseRepoSpec(unittest.TestCase):
         self.assertEqual(parse_repo_spec("acme/app", host="github.com"), ("acme/app", "acme-app", None))
 
     def test_ghes_url_forms_return_the_host(self):
-        from factonio.validators import parse_repo_spec
+        from factonio.foundation.validators import parse_repo_spec
 
         for spec in (f"https://{GHE}/acme/app", f"https://{GHE}/acme/app.git", f"http://{GHE}/acme/app/",
                      f"git@{GHE}:acme/app.git", f"ssh://git@{GHE}/acme/app", "https://GHE.Example.COM/acme/app"):
@@ -128,7 +128,7 @@ class TestParseRepoSpec(unittest.TestCase):
         self.assertEqual(parse_repo_spec(f"https://{GHE}/acme/app", host=GHE)[2], GHE)
 
     def test_fails_closed(self):
-        from factonio.validators import parse_repo_spec
+        from factonio.foundation.validators import parse_repo_spec
 
         for spec, host in (
             (f"https://{GHE}/acme/app", "github.com"), ("https://github.com/acme/app", GHE),
@@ -142,7 +142,7 @@ class TestParseRepoSpec(unittest.TestCase):
                 parse_repo_spec(spec, host=host)  # type: ignore[arg-type]
 
     def test_normalize_repo_still_rejects_foreign_hosts(self):
-        from factonio.validators import normalize_repo
+        from factonio.foundation.validators import normalize_repo
 
         for spec in (f"https://{GHE}/acme/app", "https://gitlab.com/acme/app", "https://github.com.evil/acme/app"):
             with self.subTest(spec=spec), self.assertRaises(ValueError):
@@ -151,7 +151,7 @@ class TestParseRepoSpec(unittest.TestCase):
 
 class TestLocalRepoNames(unittest.TestCase):
     def test_is_local_repo_name(self):
-        from factonio.validators import is_local_repo_name
+        from factonio.foundation.validators import is_local_repo_name
 
         for name in ("local/app", "LOCAL/app", "Local/my.app_1"):
             self.assertTrue(is_local_repo_name(name), name)
@@ -160,7 +160,7 @@ class TestLocalRepoNames(unittest.TestCase):
             self.assertFalse(is_local_repo_name(name), name)
 
     def test_derive_local_repo_name(self):
-        from factonio.validators import derive_local_repo_name
+        from factonio.foundation.validators import derive_local_repo_name
 
         self.assertEqual(derive_local_repo_name("app"), ("local/app", "local-app"))
         self.assertEqual(derive_local_repo_name("My App!"), ("local/My-App", "local-my-app"))
@@ -172,7 +172,7 @@ class TestLocalRepoNames(unittest.TestCase):
 
 class TestRunGhHost(unittest.TestCase):
     def _env_for(self, host: Any) -> Any:
-        from factonio.git_cli import run_gh
+        from factonio.foundation.git_cli import run_gh
 
         seen: dict[str, Any] = {}
 
@@ -223,7 +223,7 @@ class TestGitOpsHelpers(unittest.TestCase):
 
 class TestLocalPublishPolicy(unittest.TestCase):
     def test_local_only_is_always_ask(self):
-        from factonio.config import resolve_publish_policy, save_settings
+        from factonio.config.config import resolve_publish_policy, save_settings
 
         with isolated_hermes_home():
             save_settings({"default_publish_policy": "auto"})
@@ -272,7 +272,7 @@ class TestLocalRegistration(unittest.TestCase):
             self.assertEqual(stored["local-app"]["path"], str(repo.resolve()))
 
     def test_global_auto_default_never_applies(self):
-        from factonio.config import save_settings
+        from factonio.config.config import save_settings
         from factonio.repos import add_repo
 
         with isolated_hermes_home() as home:
@@ -456,7 +456,7 @@ class TestForgeIdentitySeparation(unittest.TestCase):
 
 class TestLocalOnlyRemoteOpsFailClosed(unittest.TestCase):
     def test_every_forge_operation_refuses_with_zero_gh_and_push(self):
-        from factonio.issues import triage_repo_issues
+        from factonio.repos.issues import triage_repo_issues
         from factonio.orchestrator import spawn_verification_pair
         from factonio.repos import (
             add_repo, close_pr, inspect_pr_gate, inspect_stack_gate, merge_pr, publish_pr, restack_pr, restack_stack,
@@ -470,7 +470,7 @@ class TestLocalOnlyRemoteOpsFailClosed(unittest.TestCase):
                 _git(repo, "checkout", "-q", "trunk")
             add_repo("local/app", local_path=str(repo))
             gh, spy = _NoGh(), _GitSpy()
-            with mock.patch("factonio.repos._run_gh", gh), mock.patch("factonio.issues._run_gh", gh), \
+            with mock.patch("factonio.repos._run_gh", gh), mock.patch("factonio.repos.issues._run_gh", gh), \
                     mock.patch("factonio.repos._run_git", spy):
                 gate = inspect_pr_gate("local-app", 1)
                 self.assertEqual((gate["ok"], gate["local_only"]), (False, True))
@@ -557,7 +557,7 @@ class TestForgeRouting(unittest.TestCase):
 
     def test_completion_contract_and_doctor_plan_are_forge_aware(self):
         from factonio.orchestrator.common import completion_contract_for_repo
-        from factonio.profile_setup import doctor_forge_plan
+        from factonio.setup.profile_setup import doctor_forge_plan
 
         auto = {"repo": "acme/app", "publish_policy": "auto", "ci_contract": "github", "has_required_checks": True}
         self.assertEqual(completion_contract_for_repo(auto), "acme/app")
@@ -583,7 +583,7 @@ class TestForgeRouting(unittest.TestCase):
         from hermes_cli.kanban_db_connect import connect_closing
 
         from factonio.adapters.forges.gitlab import GitLabForgeAdapter
-        from factonio.ports import ForgeError
+        from factonio.foundation.ports import ForgeError
         from factonio.repos import add_repo, land_change
         from tests._repo_fixtures import _complete, _trail_rows
 
@@ -616,7 +616,7 @@ class TestForgeRouting(unittest.TestCase):
 
     def test_gitlab_gate_applies_the_overlap_rebase_policy(self):
         from factonio.adapters.forges.gitlab import GitLabForgeAdapter
-        from factonio.ports import ChangeState
+        from factonio.foundation.ports import ChangeState
         from factonio.repos import add_repo, get_repo
         from factonio.repos.pr_gate import inspect_forge_gate
 
@@ -640,7 +640,7 @@ class TestForgeRouting(unittest.TestCase):
     def test_gitlab_fork_mr_head_is_fetched_through_the_forge_refspec_and_lands_pinned(self):
         from factonio.adapters.forges.gitlab import GitLabForgeAdapter
         from factonio.orchestrator.mechanical_verify import fetch_pr_commit
-        from factonio.ports import ChangeState, LandResult
+        from factonio.foundation.ports import ChangeState, LandResult
         from factonio.repos import add_repo, get_repo, inspect_change_gate, land_change
         from factonio.repos.forge import change_head_refspec
 
@@ -686,7 +686,7 @@ class TestForgeRouting(unittest.TestCase):
 
     def test_patch_id_fetches_fork_mr_head_when_its_source_branch_collides_with_a_target_branch(self):
         from factonio.adapters.forges.gitlab import GitLabForgeAdapter
-        from factonio.ports import ChangeState
+        from factonio.foundation.ports import ChangeState
         from factonio.repos import add_repo, inspect_pr_patch_id
 
         with isolated_hermes_home() as home:
@@ -725,7 +725,7 @@ class TestForgeRouting(unittest.TestCase):
 
     def test_gitlab_publish_reports_a_created_mr_whose_readback_failed(self):
         from factonio.adapters.forges.gitlab import GitLabForgeAdapter
-        from factonio.ports import ChangeCreatedError
+        from factonio.foundation.ports import ChangeCreatedError
         from factonio.repos import publish_pr
         from tests._repo_fixtures import _trail_rows
 
@@ -765,7 +765,7 @@ class TestForgeRouting(unittest.TestCase):
             self.assertEqual(row["result"], "refused")
 
     def test_gate_fetch_falls_back_to_the_mr_head_ref_when_the_head_branch_fetch_times_out(self):
-        from factonio.config import get_repo
+        from factonio.config.config import get_repo
         from factonio.repos import add_repo, pr_gate
         from factonio.repos.git_ops import verify_commit
 
@@ -972,7 +972,7 @@ class TestLocalLandingWorkstreamAndFastForward(unittest.TestCase):
                              ["fast-forward", "fast-forward"])
 
     def test_remote_forges_refuse_fast_forward_before_any_forge_call(self):
-        from factonio.agent_tools import escalation_key
+        from factonio.entrypoints.agent_tools import escalation_key
         from factonio.repos import add_repo, land_change
 
         with isolated_hermes_home() as home:
@@ -1001,7 +1001,7 @@ class TestLocalLandingWorkstreamAndFastForward(unittest.TestCase):
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
 
-        from factonio.dashboard import plugin_api
+        from dashboard import plugin_api
         from factonio.trail import merged_prs_from_trail
 
         with isolated_hermes_home() as home:
@@ -1032,7 +1032,7 @@ class TestLocalLandingWorkstreamAndFastForward(unittest.TestCase):
 
 class TestOfflineLocalFlow(unittest.TestCase):
     def test_build_mechanical_verify_and_verify_run_without_gh_or_network(self):
-        from factonio import git_cli
+        from factonio.foundation import git_cli
         from factonio.orchestrator import run_mechanical_verify, spawn_build_card, spawn_verification_pair
         from factonio.repos import add_repo
 
@@ -1316,7 +1316,7 @@ class TestGhesPropagation(unittest.TestCase):
             self.assertIn("merge", [argv[1] for argv, _ in gh.calls if argv[0] == "pr"])
 
     def test_publish_close_restack_worktrees_and_issues(self):
-        from factonio.issues import fetch_issue, triage_repo_issues
+        from factonio.repos.issues import fetch_issue, triage_repo_issues
         from factonio.repos import close_archive, close_pr, publish_pr, restack_stack
         from factonio.repos.worktrees import _list_prs_by_branch
 
@@ -1343,7 +1343,7 @@ class TestGhesPropagation(unittest.TestCase):
                     "nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}}}}},
             })
             seed_local_verification("acme/app", "feat/x", sha, "trunk")
-            with mock.patch("factonio.repos._run_gh", gh), mock.patch("factonio.issues._run_gh", gh):
+            with mock.patch("factonio.repos._run_gh", gh), mock.patch("factonio.repos.issues._run_gh", gh):
                 pub = publish_pr("acme-app", "feat/x", expected_head_sha=sha, title="T", remote="pushme")
                 self.assertTrue(pub["published"], pub)
                 closed = close_pr("acme-app", 9)

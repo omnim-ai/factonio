@@ -15,14 +15,14 @@ from unittest import mock
 from tests._env import PLUGIN_ROOT
 from tests.contracts.runner_contract import EnvRunnerContract, fake_toolchain, write_repo_file
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio import adapters  # noqa: E402
 from factonio.adapters.runners import common  # noqa: E402
 from factonio.adapters.runners.devcontainer import CD_AND_EXEC, container_env  # noqa: E402
-from factonio.ports import EnvRunnerConfig, EnvRunnerError  # noqa: E402
-from factonio.registries import ENV_RUNNER_REGISTRY, Registry, validate_runtime_config  # noqa: E402
+from factonio.foundation.ports import EnvRunnerConfig, EnvRunnerError  # noqa: E402
+from factonio.foundation.registries import ENV_RUNNER_REGISTRY, Registry, validate_runtime_config  # noqa: E402
 
 DEVCONTAINER_JSON = '{\n  // JSONC\n  "image": "python:3.12", /* inline */ "name": "a//b",\n}\n'
 DEVCONTAINER_TOOLS = ("devcontainer", "docker")
@@ -91,7 +91,7 @@ class TestEnvRunnerRegistry(unittest.TestCase):
 
     def test_empty_registry_and_mismatched_runner_configs_fail_closed(self) -> None:
         empty: Registry[Any] = Registry("env_runner")
-        with mock.patch("factonio.registries.ENV_RUNNER_REGISTRY", empty):
+        with mock.patch("factonio.foundation.registries.ENV_RUNNER_REGISTRY", empty):
             with self.assertRaisesRegex(RuntimeError, "no env_runner adapter is registered"):
                 validate_runtime_config({"runner": "host"})
 
@@ -103,7 +103,7 @@ class TestEnvRunnerRegistry(unittest.TestCase):
 
         rogue: Registry[Any] = Registry("env_runner")
         rogue.register("liar", Liar())
-        with mock.patch("factonio.registries.ENV_RUNNER_REGISTRY", rogue):
+        with mock.patch("factonio.foundation.registries.ENV_RUNNER_REGISTRY", rogue):
             with self.assertRaisesRegex(ValueError, "returned a config for another runner"):
                 validate_runtime_config({"runner": "liar"})
 

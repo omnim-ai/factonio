@@ -88,7 +88,7 @@ class TestCheckPluginManifest(_TmpRepo):
 class TestCheckHookParity(_TmpRepo):
     def run_check(self, hooks_yaml: str, init_src: str) -> list[str]:
         self.write("plugin.yaml", VALID_MANIFEST + hooks_yaml)
-        self.write("__init__.py", init_src)
+        self.write("src/factonio/__init__.py", init_src)
         errors: list[str] = []
         integrity.check_hook_parity(errors)
         return errors
@@ -113,6 +113,13 @@ class TestCheckHookParity(_TmpRepo):
         errors: list[str] = []
         integrity.check_hook_parity(errors)
         self.assertEqual(errors, [])
+
+    def test_missing_package_init_fails_closed(self) -> None:
+        self.write("plugin.yaml", VALID_MANIFEST + "provides_hooks:\n  - a\n")
+        self.write("__init__.py", 'ctx.register_hook("a", f)\n')
+        errors: list[str] = []
+        integrity.check_hook_parity(errors)
+        self.assertEqual(errors, ["src/factonio/__init__.py is missing; cannot check provides_hooks parity"])
 
 
 class TestCheckDashboardManifest(_TmpRepo):
@@ -423,13 +430,13 @@ MODULE_LAYERS: dict[str, str] = {
 PURE_CORE_RATCHET: dict[str, frozenset[str]] = {"core.calc": frozenset(), "vocab": frozenset({"json"})}
 '''
 ARCH_FILES = {
-    "__init__.py": '"""Root plugin.\n\nDetails."""\nfrom . import ops\n',
-    "vocab.py": '"""Vocabulary terms."""\n',
-    "util.py": '"""Utility helpers."""\nfrom .vocab import TERM\n',
-    "store.py": "import os\nfrom os import path\nfrom . import vocab\n",
-    "core/__init__.py": '"""Core package."""\nfrom .calc import f\n',
-    "core/calc.py": "from factonio.store import s\nimport factonio.util\n\n\ndef g():\n    from ..vocab import v\n",
-    "ops.py": '"""Operations."""\nfrom .core import calc\nfrom .store import x\n',
+    "src/factonio/__init__.py": '"""Root plugin.\n\nDetails."""\nfrom . import ops\n',
+    "src/factonio/vocab.py": '"""Vocabulary terms."""\n',
+    "src/factonio/util.py": '"""Utility helpers."""\nfrom .vocab import TERM\n',
+    "src/factonio/store.py": "import os\nfrom os import path\nfrom . import vocab\n",
+    "src/factonio/core/__init__.py": '"""Core package."""\nfrom .calc import f\n',
+    "src/factonio/core/calc.py": "from factonio.store import s\nimport factonio.util\n\n\ndef g():\n    from ..vocab import v\n",
+    "src/factonio/ops.py": '"""Operations."""\nfrom .core import calc\nfrom .store import x\n',
     # Single-file package without `__init__.py`: the lexicographically first file supplies the summary.
     "dashboard/plugin_api.py": ('"""Dashboard routes."""\nimport importlib\n_PKG_NAME = "factonio"\n'
                                 '_ops = importlib.import_module(f"{_PKG_NAME}.ops")\n_gone = importlib.import_module(f"{_PKG_NAME}.gone")\n'
@@ -594,14 +601,14 @@ class TestArchMapCli(_ArchRepo):
         self.assert_fails("unknown component 'nope'", "--focus", "nope", code=2)
 
     def test_violations_fail_closed_without_writing(self) -> None:
-        self.write("extra.py", "")
+        self.write("src/factonio/extra.py", "")
         self.assert_fails("unmapped production component: extra")
-        (self.root / "extra.py").write_bytes(b"\xff")
-        self.assert_fails("cannot read extra.py")
-        (self.root / "extra.py").unlink()
+        (self.root / "src/factonio/extra.py").write_bytes(b"\xff")
+        self.assert_fails("cannot read src/factonio/extra.py")
+        (self.root / "src/factonio/extra.py").unlink()
         cases = {
-            "vocab.py": ("from . import util\n", "import cycle between modules: util, vocab"),
-            "util.py": ("from . import store\n", "upward layer edge: util (Base) -> store (Store)"),
+            "src/factonio/vocab.py": ("from . import util\n", "import cycle between modules: util, vocab"),
+            "src/factonio/util.py": ("from . import store\n", "upward layer edge: util (Base) -> store (Store)"),
         }
         for rel, (text, message) in cases.items():
             with self.subTest(rel=rel):
@@ -609,10 +616,10 @@ class TestArchMapCli(_ArchRepo):
                 self.write(rel, text)
                 self.assert_fails(message, "--no-desktop")
                 self.write(rel, original)
-        self.write("vocab.py", "import factonio\n")
+        self.write("src/factonio/vocab.py", "import factonio\n")
         err = self.assert_fails("upward layer edge: vocab (Base) -> __init__ (Edge)", "--no-desktop")
         self.assertIn("import cycle between components: __init__, core, ops, store, util, vocab", err)
-        self.write("vocab.py", "def f():\n    from . import util\n")
+        self.write("src/factonio/vocab.py", "def f():\n    from . import util\n")
         err = self.assert_fails("import cycle between components: util, vocab", "--json")
         self.assertIn("import cycle between modules: util, vocab", err)
 
@@ -626,33 +633,43 @@ class TestArchMapCli(_ArchRepo):
         self.assertEqual(list((self.root).glob("**/.map.md.*tmp")), [])
 
     def test_unlistable_or_symlinked_production_subtree_fails_closed(self) -> None:
-        self.write("secret/unexpected.py", "")
+        self.write("src/factonio/secret/unexpected.py", "")
         scandir = os.scandir
+        secret = self.root / "src/factonio/secret"
 
         def scandir_denying_secret(path: str) -> object:
-            if Path(path) == self.root / "secret":
+            if Path(path) == secret:
                 raise PermissionError(13, "Permission denied", path)
             return scandir(path)
 
         with mock.patch.object(archmap.os, "scandir", side_effect=scandir_denying_secret):
-            err = self.assert_fails(f"cannot list {self.root / 'secret'}: Permission denied", "--no-desktop")
+            err = self.assert_fails(f"cannot list {secret}: Permission denied", "--no-desktop")
         self.assertNotIn("Traceback", err)
         if hasattr(os, "geteuid") and os.geteuid() != 0:
-            os.chmod(self.root / "secret", 0)
-            self.addCleanup(os.chmod, self.root / "secret", stat.S_IRWXU)
-            self.assert_fails(f"cannot list {self.root / 'secret'}", "--no-desktop")
-            os.chmod(self.root / "secret", stat.S_IRWXU)
-        (self.root / "linked").symlink_to(self.root / "core", target_is_directory=True)
-        self.assert_fails("linked is a symlinked directory", "--no-desktop")
-        (self.root / "linked").unlink()
-        (self.root / "broken.py").symlink_to(self.root / "gone.py")
-        self.assert_fails("cannot read broken.py", "--no-desktop")
-        (self.root / "broken.py").unlink()
-        for repo in (self.root / "absent", self.root / "vocab.py"):
+            os.chmod(secret, 0)
+            self.addCleanup(os.chmod, secret, stat.S_IRWXU)
+            self.assert_fails(f"cannot list {secret}", "--no-desktop")
+            os.chmod(secret, stat.S_IRWXU)
+        (self.root / "src/factonio/linked").symlink_to(self.root / "src/factonio/core", target_is_directory=True)
+        self.assert_fails("src/factonio/linked is a symlinked directory", "--no-desktop")
+        (self.root / "src/factonio/linked").unlink()
+        (self.root / "src/factonio/broken.py").symlink_to(self.root / "gone.py")
+        self.assert_fails("cannot read src/factonio/broken.py", "--no-desktop")
+        (self.root / "src/factonio/broken.py").unlink()
+        for repo in (self.root / "absent", self.root / "src/factonio/vocab.py"):
             with self.subTest(repo=repo):
                 code, out, err = self.run_map("--repo", str(repo), "--no-desktop")
                 self.assertEqual((code, out), (1, ""))
                 self.assertIn("cannot read tests/test_architecture_invariants.py", err)
+
+    def test_only_the_src_package_and_dashboard_are_scanned(self) -> None:
+        self.write("__init__.py", "from .src.factonio import register\n")
+        self.write("loose.py", "import factonio.nope\n")
+        self.assertEqual(self.run_json("--no-desktop")["components"][0]["files"], 1)
+        (self.root / "src" / "factonio").rename(self.root / "src" / "moved")
+        self.assert_fails("src/factonio must be a real directory holding the production package", "--no-desktop")
+        (self.root / "src" / "factonio").symlink_to(self.root / "src" / "moved", target_is_directory=True)
+        self.assert_fails("src/factonio must be a real directory holding the production package", "--no-desktop")
 
     def test_out_uses_a_private_temporary_file(self) -> None:
         out, victim = self.root / "map.md", self.root / "victim.txt"

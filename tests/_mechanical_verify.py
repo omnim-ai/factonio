@@ -32,13 +32,13 @@ FORMAL = {"status": "pass", "in_sync": True, "checked": True, "hook_count": 1, "
 
 
 def _ci(policy: str = "auto", rigor: str = "standard", mode: str = "pr", **kw: Any) -> dict[str, Any]:
-    from factonio import formal_verification as fv
+    from factonio.verification import formal as fv
 
     return fv.evaluate_ci_pre_gate(policy=policy, rigor=rigor, target_mode=mode, **kw)
 
 
 def _receipt(**over: Any) -> dict[str, Any]:
-    from factonio import formal_verification as fv
+    from factonio.verification import formal as fv
 
     kwargs: dict[str, Any] = {
         "target_mode": "pr", "repo": "acme/sample", "head_sha": SHA.upper(), "pr_number": 7, "base_branch": "main",

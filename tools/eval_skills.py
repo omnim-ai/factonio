@@ -28,9 +28,9 @@ def _load_eval_module() -> types.ModuleType:
     # executing the plugin's __init__.py (which needs a Hermes runtime).
     if _PKG not in sys.modules:
         pkg = types.ModuleType(_PKG)
-        pkg.__path__ = [str(REPO_ROOT)]
+        pkg.__path__ = [str(REPO_ROOT / "src" / "factonio")]
         sys.modules[_PKG] = pkg
-    return importlib.import_module(f"{_PKG}.eval_skills")
+    return importlib.import_module(f"{_PKG}.evals.eval_skills")
 
 
 def main(argv: list[str] | None = None) -> int:

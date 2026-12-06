@@ -28,8 +28,8 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 INVARIANTS_PATH = "tests/test_architecture_invariants.py"
-NON_PRODUCTION = frozenset({"tests", "tools", "docs", "skills", "desktop", "scripts", "node_modules",
-                            "templates", "__pycache__"})
+# (directory, module prefix): `src/factonio/__init__.py` is the package root `""`; `dashboard/x.py` is `dashboard.x`.
+PRODUCTION_ROOTS = (("src/factonio", ()), ("dashboard", ("dashboard",)))
 ROOT_COMPONENT = "__init__"
 SPEC_NAMES = ("LAYER_ORDER", "MODULE_LAYERS", "PURE_CORE_RATCHET")
 DEPCRUISE_ARGS = ("--config", ".dependency-cruiser.cjs", "--output-type", "json", "src/desktop")
@@ -658,7 +658,7 @@ def render_focus_markdown(focus: Mapping[str, Any]) -> str:
 # --- Thin shell ----------------------------------------------------------------------------------------------------
 
 
-def _source_file(root: Path, rel: Path) -> SourceFile:
+def _source_file(root: Path, rel: Path, base: Path, prefix: tuple[str, ...]) -> SourceFile:
     path = root / rel
     try:
         if not path.resolve().is_relative_to(root):
@@ -666,7 +666,7 @@ def _source_file(root: Path, rel: Path) -> SourceFile:
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError) as exc:
         raise ArchError(f"cannot read {rel.as_posix()}: {exc}") from exc
-    parts = list(rel.with_suffix("").parts)
+    parts = [*prefix, *rel.relative_to(base).with_suffix("").parts]
     return SourceFile(".".join(parts[:-1] if parts[-1] == "__init__" else parts), rel.as_posix(), text)
 
 
@@ -674,21 +674,32 @@ def _walk_error(exc: OSError) -> None:
     raise ArchError(f"cannot list {exc.filename}: {exc.strerror or exc}") from exc
 
 
-def discover_sources(root: Path) -> list[SourceFile]:
-    """Production `.py` files under ``root`` (skips `NON_PRODUCTION` top-level dirs and dot-prefixed paths).
-
-    Unlistable or symlinked production directories raise `ArchError` rather than silently dropping a subtree."""
+def _discover_under(root: Path, base: Path, prefix: tuple[str, ...]) -> list[SourceFile]:
     found: list[SourceFile] = []
-    for dirpath, dirnames, filenames in os.walk(root, onerror=_walk_error):
+    for dirpath, dirnames, filenames in os.walk(root / base, onerror=_walk_error):
         rel_dir = Path(dirpath).relative_to(root)
-        dirnames[:] = sorted(d for d in dirnames
-                             if not d.startswith(".") and not (rel_dir.parts == () and d in NON_PRODUCTION))
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and d != "__pycache__")
         for name in dirnames:
             if (Path(dirpath) / name).is_symlink():
                 raise ArchError(f"{(rel_dir / name).as_posix()} is a symlinked directory; production code must not "
                                 "be reached through symlinks")
-        found += [_source_file(root, rel_dir / name) for name in filenames
+        found += [_source_file(root, rel_dir / name, base, prefix) for name in filenames
                   if name.endswith(".py") and not name.startswith(".")]
+    return found
+
+
+def discover_sources(root: Path) -> list[SourceFile]:
+    """Production `.py` files under `PRODUCTION_ROOTS` (dot-prefixed paths and `__pycache__` skipped); the root
+    `__init__.py` shim is not scanned. `src/factonio/` must be a real directory.
+
+    Unlistable or symlinked production directories raise `ArchError` rather than silently dropping a subtree."""
+    found: list[SourceFile] = []
+    for base, prefix in PRODUCTION_ROOTS:
+        path = root / base
+        if path.is_symlink() or (not prefix and not path.is_dir()):
+            raise ArchError(f"{base} must be a real directory holding the production package")
+        if path.is_dir():
+            found += _discover_under(root, Path(base), prefix)
     return sorted(found, key=lambda src: src.path)
 
 

@@ -15,8 +15,8 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from tests.test_watchdog_metrics_api import (
     _FakeCtx,
@@ -84,7 +84,7 @@ def _add_task(
 
 
 def _scan(db_path: Path, now: float, **kwargs):
-    from factonio.watchdog import scan_stuck_cards
+    from factonio.runtime.watchdog import scan_stuck_cards
 
     kwargs.setdefault("runs_root", db_path.parent / "no-runs")
     return {f["task_id"]: f for f in scan_stuck_cards(db_path, now=now, **kwargs)}
@@ -117,7 +117,7 @@ def _bind_guard_llm(case: unittest.TestCase) -> mock.Mock:
 
 class TestPhaseThresholds(unittest.TestCase):
     def test_phase_defaults_floor_cap_and_overrides(self):
-        from factonio.config import PHASE_STALE_HEARTBEAT_MINUTES, resolve_stale_heartbeat_minutes as r
+        from factonio.config.config import PHASE_STALE_HEARTBEAT_MINUTES, resolve_stale_heartbeat_minutes as r
 
         self.assertEqual(
             PHASE_STALE_HEARTBEAT_MINUTES,
@@ -141,7 +141,7 @@ class TestPhaseThresholds(unittest.TestCase):
         self.assertEqual(r("implement", phase_overrides={"implement": 0}), 25)
 
     def test_initial_progress_window_defaults_cap_and_opt_out(self):
-        from factonio.config import (
+        from factonio.config.config import (
             DEFAULT_INITIAL_PROGRESS_MINUTES,
             DEFAULT_SETTINGS,
             resolve_initial_progress_minutes as r,
@@ -177,7 +177,7 @@ class TestWatchdogLiveness(unittest.TestCase):
         self.llm = _bind_guard_llm(self)
 
     def test_is_pid_alive_real_processes(self):
-        from factonio.watchdog import _is_pid_alive
+        from factonio.runtime.watchdog import _is_pid_alive
 
         self.assertTrue(_is_pid_alive(os.getpid()))
         proc = subprocess.Popen([sys.executable, "-c", "pass"])
@@ -347,7 +347,7 @@ class TestWatchdogLiveness(unittest.TestCase):
             self.assertEqual(found, {})
             self.assertEqual(triage.calls, [])
 
-            from factonio.watchdog import _workspace_activity_ts
+            from factonio.runtime.watchdog import _workspace_activity_ts
 
             self.assertGreaterEqual(_workspace_activity_ts(str(ws)), now - 60)
 
@@ -438,8 +438,8 @@ class TestWatchdogLiveness(unittest.TestCase):
             self.llm.complete.assert_not_called()
 
     def test_explicit_repo_watchdog_model_uses_ctx_llm_with_repo_overrides(self):
-        from factonio.config import save_repos_store
-        from factonio.watchdog import run_watchdog_tick
+        from factonio.config.config import save_repos_store
+        from factonio.runtime.watchdog import run_watchdog_tick
 
         with isolated_hermes_home() as home:
             now = time.time()
@@ -484,7 +484,7 @@ class TestWatchdogLiveness(unittest.TestCase):
             self.assertEqual(self.llm.complete.call_count, 1)
 
     def test_tick_persists_cooldowns_and_ignores_watchdog_comments_for_dedupe(self):
-        from factonio.watchdog import STATE_KEY_TRIAGE_COOLDOWNS, run_watchdog_tick
+        from factonio.runtime.watchdog import STATE_KEY_TRIAGE_COOLDOWNS, run_watchdog_tick
 
         with isolated_hermes_home() as home:
             now = time.time()
@@ -517,7 +517,7 @@ class TestWatchdogLiveness(unittest.TestCase):
             self.assertEqual(len(third["alerts"]), 1)
 
     def test_alerts_notifications_and_triage_context_are_barrier_scrubbed(self):
-        from factonio.watchdog import run_watchdog_tick
+        from factonio.runtime.watchdog import run_watchdog_tick
 
         with isolated_hermes_home() as home:
             now = time.time()
@@ -545,7 +545,7 @@ class TestWatchdogLiveness(unittest.TestCase):
         self.assertRegex(alerts["t_b"]["reason"], r"^Blocked after 9 consecutive failures \(cap \d+\): \[redacted\]$")
 
     def test_dedup_is_kind_aware_so_escalation_alerts_once(self):
-        from factonio.watchdog import run_watchdog_tick
+        from factonio.runtime.watchdog import run_watchdog_tick
 
         with isolated_hermes_home() as home:
             now = time.time()
@@ -569,7 +569,7 @@ class TestWatchdogLiveness(unittest.TestCase):
             self.assertEqual(len(ctx.events), 2)
 
     def test_dedup_realerts_for_a_new_run(self):
-        from factonio.watchdog import run_watchdog_tick
+        from factonio.runtime.watchdog import run_watchdog_tick
 
         with isolated_hermes_home() as home:
             now = time.time()
@@ -732,7 +732,7 @@ class TestSilentStart(unittest.TestCase):
             self.assertEqual(triage.calls[1]["stall_signal"], "no_side_effects")
 
     def test_tick_escalates_silent_start_with_kind_aware_dedup(self):
-        from factonio.watchdog import run_watchdog_tick
+        from factonio.runtime.watchdog import run_watchdog_tick
 
         with isolated_hermes_home() as home:
             now = time.time()
@@ -752,7 +752,7 @@ class TestSilentStart(unittest.TestCase):
             self.assertEqual([e[1]["kind"] for e in ctx.events], ["silent_start", "no_side_effects"])
 
     def test_tick_honors_configured_opt_out(self):
-        from factonio.watchdog import run_watchdog_tick
+        from factonio.runtime.watchdog import run_watchdog_tick
 
         with isolated_hermes_home() as home:
             now = time.time()
@@ -784,7 +784,7 @@ class TestWatchdogUnitRetries(_SeededHome):
         ], now_ts)
 
     def _scan(self, **kw: Any) -> dict[str, dict]:
-        from factonio import watchdog
+        from factonio.runtime import watchdog
 
         db = self.home / "kanban.db"
         findings = watchdog.scan_stuck_cards(db, now=self.now_ts, pid_alive_fn=lambda pid: False,
@@ -817,12 +817,12 @@ class TestWatchdogUnitRetries(_SeededHome):
                 self.assertNotEqual(found.get("t_v", {}).get("kind"), "retry_cap_reached")
 
     def test_unreadable_workstream_query_falls_back_to_failures(self):
-        with mock.patch("factonio.watchdog.query_workstream_cards", return_value=("unreadable", [], {})):
+        with mock.patch("factonio.runtime.watchdog.query_workstream_cards", return_value=("unreadable", [], {})):
             found = self._scan(max_retries=2)
         self.assertNotEqual(found.get("t_u2", {}).get("kind"), "retry_cap_reached")
 
     def test_tick_resolves_default_max_retries(self):
-        from factonio import watchdog
+        from factonio.runtime import watchdog
 
         now = time.time()
         cases = (({"default_max_retries": 5, "default_max_fix_rounds": 1}, False),

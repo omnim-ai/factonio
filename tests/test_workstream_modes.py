@@ -14,8 +14,8 @@ from typing import Any
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 
 class _FakeCtx:
@@ -240,7 +240,7 @@ class TestStartWorkstreamModes(unittest.TestCase):
 
 class TestStartToolSchema(unittest.TestCase):
     def _tools(self) -> dict[str, Any]:
-        from factonio.agent_tools import register_tools
+        from factonio.entrypoints.agent_tools import register_tools
 
         ctx = _FakeCtx()
         register_tools(ctx)
@@ -307,7 +307,7 @@ class TestStartToolSchema(unittest.TestCase):
 
 class TestStartCli(unittest.TestCase):
     def _cli(self):
-        from factonio.commands import register_cli
+        from factonio.entrypoints.commands import register_cli
 
         ctx = _FakeCtx()
         register_cli(ctx, PLUGIN_ROOT)

@@ -15,8 +15,8 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 
 # AI Verification-focused suite: the Mechanical Verification gate is stubbed to `skipped` (covered in tests/test_mechanical_verify_gate.py).
@@ -38,7 +38,7 @@ class TestOrchestratorAndRepos(unittest.TestCase):
                 normalize_repo(bad)
 
     def test_get_repo_resolves_every_canonical_spelling(self):
-        from factonio.config import get_repo
+        from factonio.config.config import get_repo
         from factonio.repos import add_repo
 
         with isolated_hermes_home() as home:
@@ -195,7 +195,7 @@ class TestOrchestratorAndRepos(unittest.TestCase):
             self.assertNotIn("credentials", str(ctx.exception))
 
             # 3. Legacy auto resolves to pure-Hermes prototyping without probing claude
-            with mock.patch("factonio.config.detect_claude_design_support") as probe:
+            with mock.patch("factonio.config.config.detect_claude_design_support") as probe:
                 auto_res = spawn_design_card(
                     "acme/uiapp",
                     workstream,
@@ -525,12 +525,12 @@ class TestRepoUpdate(unittest.TestCase):
         return json.loads((home / "plugin-data" / "factonio" / "repos.json").read_text(encoding="utf-8"))
 
     def test_merge_policies_constant(self):
-        from factonio.config import MERGE_POLICIES
+        from factonio.config.config import MERGE_POLICIES
 
         self.assertEqual(MERGE_POLICIES, ("auto", "ask"))
 
     def test_update_repo_updates_only_supplied_fields(self):
-        from factonio.config import get_repo
+        from factonio.config.config import get_repo
         from factonio.repos import update_repo
 
         with isolated_hermes_home() as home:
@@ -595,7 +595,7 @@ class TestRepoUpdate(unittest.TestCase):
             self.assertEqual(self._store(home), before)
 
     def test_clearing_design_overrides_inherits_global_defaults(self):
-        from factonio.config import resolve_design_provider, save_settings
+        from factonio.config.config import resolve_design_provider, save_settings
         from factonio.repos import update_repo
 
         with isolated_hermes_home() as home:
@@ -616,7 +616,7 @@ class TestRepoUpdate(unittest.TestCase):
                     self.assertEqual((d["configured"], d["approval"]), ("off", "auto"))
 
     def test_update_config_yaml_only_repo_migrates_all_fields(self):
-        from factonio.config import get_repo, list_repos, resolve_design_provider, resolve_phase_model
+        from factonio.config.config import get_repo, list_repos, resolve_design_provider, resolve_phase_model
         from factonio.repos import update_repo
 
         with isolated_hermes_home() as home:
@@ -644,7 +644,7 @@ class TestRepoUpdate(unittest.TestCase):
             self.assertEqual((home / "config.yaml").read_text(encoding="utf-8"), _CONFIG_REPO_YAML)
 
     def test_list_repos_returns_deep_copies(self):
-        from factonio.config import list_repos
+        from factonio.config.config import list_repos
 
         with isolated_hermes_home() as home:
             (home / "config.yaml").write_text(_CONFIG_REPO_YAML, encoding="utf-8")
@@ -656,7 +656,7 @@ class TestRepoUpdate(unittest.TestCase):
             self.assertEqual(second["acme-legacy"]["models"]["implement"]["model"], "claude-x")
 
     def test_add_repo_rerun_preserves_overrides(self):
-        from factonio.config import list_repos, save_settings
+        from factonio.config.config import list_repos, save_settings
         from factonio.repos import update_repo
 
         with isolated_hermes_home() as home:
@@ -747,7 +747,7 @@ class TestRepoStoreConcurrency(unittest.TestCase):
     def test_concurrent_thread_updates_preserve_all_changes(self):
         import threading
 
-        from factonio import config as cfg
+        from factonio.config import config as cfg
         from factonio.repos import update_repo
 
         with isolated_hermes_home() as home:
@@ -801,7 +801,7 @@ class TestRepoStoreConcurrency(unittest.TestCase):
     def test_concurrent_process_updates_never_corrupt_store(self):
         import multiprocessing
 
-        from factonio.config import get_repo
+        from factonio.config.config import get_repo
 
         try:
             ctx = multiprocessing.get_context("fork")
@@ -838,7 +838,7 @@ class TestRepoStoreConcurrency(unittest.TestCase):
                 self.assertEqual(leftovers, [])
 
     def test_save_repos_store_uses_unique_temp_and_cleans_up_on_failure(self):
-        from factonio import config as cfg
+        from factonio.config import config as cfg
 
         with isolated_hermes_home() as home:
             self._register(home, "acme/sample")
@@ -860,7 +860,7 @@ class TestDesignProviderResolution(unittest.TestCase):
         creds.write_text("{}", encoding="utf-8")
 
     def test_detect_ignores_credential_store_and_oauth_env(self):
-        from factonio.config import detect_claude_design_support
+        from factonio.config.config import detect_claude_design_support
 
         with isolated_hermes_home() as home:
             self._vendor_creds(home)
@@ -872,7 +872,7 @@ class TestDesignProviderResolution(unittest.TestCase):
                 self.assertEqual(detect_claude_design_support(), {"claude_bin": "/opt/bin/claude", "available": True})
 
     def test_default_and_legacy_auto_resolve_to_hermes_without_probing(self):
-        from factonio.config import resolve_design_provider, save_settings
+        from factonio.config.config import resolve_design_provider, save_settings
 
         with isolated_hermes_home() as home:
             self._vendor_creds(home)
@@ -890,7 +890,7 @@ class TestDesignProviderResolution(unittest.TestCase):
                 self.assertNotIn("credentials", res["reason"])
 
     def test_legacy_auto_in_repos_json_resolves_and_stays_editable(self):
-        from factonio.config import resolve_design_provider
+        from factonio.config.config import resolve_design_provider
         from factonio.repos import add_repo, update_repo
 
         with isolated_hermes_home() as home:
@@ -901,7 +901,7 @@ class TestDesignProviderResolution(unittest.TestCase):
             data = json.loads(store.read_text(encoding="utf-8"))
             data["acme-sample"]["design_provider"] = "auto"
             store.write_text(json.dumps(data), encoding="utf-8")
-            with mock.patch("factonio.config.detect_claude_design_support") as probe:
+            with mock.patch("factonio.config.config.detect_claude_design_support") as probe:
                 d = resolve_design_provider(repo_slug="acme-sample")
                 update_repo("acme/sample", max_retries=4)
             probe.assert_not_called()
@@ -910,11 +910,11 @@ class TestDesignProviderResolution(unittest.TestCase):
                 update_repo("acme/sample", design_provider="auto")
 
     def test_claude_design_probes_only_the_cli(self):
-        from factonio.config import resolve_design_provider
+        from factonio.config.config import resolve_design_provider
 
         with isolated_hermes_home():
             for configured in ("hermes", "off"):
-                with mock.patch("factonio.config.detect_claude_design_support") as probe:
+                with mock.patch("factonio.config.config.detect_claude_design_support") as probe:
                     resolve_design_provider(override=configured)
                 probe.assert_not_called()
             with mock.patch("shutil.which", return_value=None):

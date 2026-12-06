@@ -24,17 +24,18 @@ from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._harness_fixtures import _commit_all, _git, _make_repo, _write, harness_cli
 from tests.contracts.formal_contract import FormalContractTests
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
-from factonio import formal_verification, registries
+from factonio.verification import formal as formal_verification
+from factonio.foundation import registries
 from factonio.adapters.formal import quint, tlc
 from factonio.adapters.formal.quint import REPLAY_MODULE, QuintFormalBackend
 from factonio.adapters.formal.tlc import TlcFormalBackend
-from factonio.ports import (
+from factonio.foundation.ports import (
     FormalBackendConfig, FormalBackendError, FormalStep, FormalVerifyRequest, FormalVerifyResult,
 )
-from factonio.registries import Registry, validate_formal_config
+from factonio.foundation.registries import Registry, validate_formal_config
 
 
 class FakeFormalBackend:

@@ -24,11 +24,11 @@ from tests._harness_fixtures import (
     harness_cli,
 )
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio.harness import approval as ha
-from factonio.ports import EnvRunnerError
+from factonio.foundation.ports import EnvRunnerError
 from factonio.harness import runtime as hr
 from factonio.harness import schema as hs
 
@@ -189,7 +189,7 @@ class TestRuntimeHelpers(unittest.TestCase):
         self.assertFalse(os.path.exists(container_root))  # the fake's host-side stand-in was cleaned up
 
     def test_a_failed_container_cache_mkdir_fails_closed_and_a_broken_session_fails_setup(self) -> None:
-        from factonio.ports import EnvCommandResult
+        from factonio.foundation.ports import EnvCommandResult
 
         failed = EnvCommandResult(["mkdir"], 1, False, False, 0.0, "", "", "", "")
         session = mock.Mock(runner_id="devcontainer", run=mock.Mock(return_value=failed))
@@ -715,7 +715,7 @@ class TestMigrateHarness(unittest.TestCase):
                 migrate_harness(str(repo))
 
     def test_cli_and_tool(self) -> None:
-        from factonio.agent_tools import register_tools
+        from factonio.entrypoints.agent_tools import register_tools
         from tests._harness_fixtures import _FakeCtx
 
         with isolated_hermes_home() as home:

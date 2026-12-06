@@ -18,8 +18,8 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio import summaries
 from factonio.summaries import core, store, worker
@@ -77,8 +77,8 @@ def _bound_llm(llm: Any) -> Iterator[None]:
 
 class TestSummaryModelSlot(unittest.TestCase):
     def test_aux_slot_is_registered_separately_from_watchdog(self):
-        from factonio.config import AUX_TASK_SPECS
-        from factonio.vocabulary import OPT_IN_PHASES, PHASES
+        from factonio.config.config import AUX_TASK_SPECS
+        from factonio.foundation.vocabulary import OPT_IN_PHASES, PHASES
 
         by_key = {s["key"]: s for s in AUX_TASK_SPECS}
         self.assertEqual(by_key["factonio_summary"]["phase"], "summary")
@@ -88,7 +88,7 @@ class TestSummaryModelSlot(unittest.TestCase):
         self.assertEqual(OPT_IN_PHASES, frozenset({"summary"}))
 
     def test_unset_summary_is_off_and_never_uses_the_profile_default(self):
-        from factonio.config import resolve_all_phase_models, resolve_explicit_summary_model, resolve_phase_model
+        from factonio.config.config import resolve_all_phase_models, resolve_explicit_summary_model, resolve_phase_model
 
         with isolated_hermes_home() as home:
             _aux_config(home, summary=False)
@@ -101,7 +101,7 @@ class TestSummaryModelSlot(unittest.TestCase):
             self.assertFalse(_db(home).exists())
 
     def test_auxiliary_then_repo_override_precedence(self):
-        from factonio.config import resolve_explicit_summary_model, resolve_phase_model, save_repos_store
+        from factonio.config.config import resolve_explicit_summary_model, resolve_phase_model, save_repos_store
 
         with isolated_hermes_home() as home:
             _aux_config(home, summary=True)
@@ -117,7 +117,7 @@ class TestSummaryModelSlot(unittest.TestCase):
             self.assertEqual(resolve_phase_model("watchdog")["source"], "profile:factonio")
 
     def test_repo_override_alone_enables_only_that_repo(self):
-        from factonio.config import resolve_explicit_summary_model, save_repos_store
+        from factonio.config.config import resolve_explicit_summary_model, save_repos_store
 
         with isolated_hermes_home() as home:
             _aux_config(home, summary=False)
@@ -127,7 +127,7 @@ class TestSummaryModelSlot(unittest.TestCase):
             self.assertEqual((resolve_explicit_summary_model("acme-api") or {}).get("model"), "tiny")
 
     def test_resolution_errors_fail_closed_to_none(self):
-        from factonio import config
+        from factonio.config import config
 
         with mock.patch.object(config, "resolve_phase_model", side_effect=RuntimeError("boom")):
             self.assertIsNone(config.resolve_explicit_summary_model())
@@ -135,7 +135,7 @@ class TestSummaryModelSlot(unittest.TestCase):
 
 class TestModelsCommand(unittest.TestCase):
     def _run(self, *argv: str) -> str:
-        from factonio.commands import register_cli
+        from factonio.entrypoints.commands import register_cli
 
         captured: dict[str, Any] = {}
 

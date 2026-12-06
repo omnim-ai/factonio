@@ -23,8 +23,8 @@ from unittest import mock
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._repo_fixtures import auto_policy_gate
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 
 class _FakeCtx:
@@ -60,7 +60,7 @@ def _register_repo(home: Path, spec: str = "acme/sample") -> None:
 
 
 def _tools() -> dict[str, dict[str, Any]]:
-    from factonio.agent_tools import register_tools
+    from factonio.entrypoints.agent_tools import register_tools
 
     ctx = _FakeCtx()
     register_tools(ctx)
@@ -622,7 +622,7 @@ class TestReservedDecisionsAndRuntimeActor(unittest.TestCase):
 
 class TestTrailCliAndApi(unittest.TestCase):
     def _cli(self):
-        from factonio.commands import register_cli
+        from factonio.entrypoints.commands import register_cli
 
         ctx = _FakeCtx()
         register_cli(ctx, PLUGIN_ROOT)
@@ -1276,7 +1276,7 @@ class TestRetroAndSkills(unittest.TestCase):
 
 class TestCrossVendorWarning(unittest.TestCase):
     def test_infer_model_vendor_across_routers(self):
-        from factonio.config import infer_model_vendor
+        from factonio.config.config import infer_model_vendor
 
         cases = [
             (("anthropic", "claude-sonnet-4-5"), "anthropic"),
@@ -1300,7 +1300,7 @@ class TestCrossVendorWarning(unittest.TestCase):
                 self.assertEqual(infer_model_vendor(provider, model), expected)
 
     def _configure(self, home: Path, implement: dict[str, str], verify: dict[str, str]) -> None:
-        from factonio.config import save_settings
+        from factonio.config.config import save_settings
 
         save_settings({"repos": {"acme-api": {
             "slug": "acme-api", "repo": "acme/api", "path": str(home / "acme-api"),
@@ -1308,7 +1308,7 @@ class TestCrossVendorWarning(unittest.TestCase):
         }}})
 
     def test_warning_levels(self):
-        from factonio.config import check_cross_model_warning
+        from factonio.config.config import check_cross_model_warning
 
         cases = [
             ({"provider": "anthropic", "model": "claude-opus-4"}, {"provider": "anthropic", "model": "claude-opus-4"},

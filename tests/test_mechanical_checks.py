@@ -22,8 +22,8 @@ from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._harness_fixtures import _harnessed_repo, _rendezvous_repo, approve_test_repo
 from tests.test_verify_harness import TestSurfaces, _commit_all, _copy_tracked_checkout, _make_repo, _write
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 # AI Verification-focused suite: the Mechanical Verification gate is stubbed to `skipped` (covered in tests/test_mechanical_verify_gate.py).
 from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub
@@ -72,7 +72,8 @@ class TestNoHoldoutScriptExecution(unittest.TestCase):
     """The script runner, its classifier and the full-tree repo snapshot engine are gone."""
 
     def test_script_runner_and_snapshot_engine_are_removed(self):
-        from factonio import formal_verification, harness
+        from factonio.verification import formal as formal_verification
+        from factonio import harness
         from factonio.harness import mechanical_checks, mechanical_verify
 
         for module, names in ((formal_verification, ("classify_holdout_script", "HOLDOUT_SCRIPT_RUNNERS")),
@@ -112,9 +113,9 @@ class TestNoHoldoutScriptExecution(unittest.TestCase):
 
 class TestRunBlackboxMechanicalChecks(unittest.TestCase):
     def test_passing_receipt_is_barrier_safe_fast_path_evidence(self):
-        from factonio.formal_verification import evaluate_verification_fast_path
+        from factonio.verification.formal import evaluate_verification_fast_path
         from factonio.harness import run_mechanical_checks
-        from factonio.vocabulary import contains_holdout_reference
+        from factonio.foundation.vocabulary import contains_holdout_reference
 
         with isolated_hermes_home() as home:
             repo = _harnessed_repo(home)
@@ -238,7 +239,7 @@ class TestRunBlackboxMechanicalChecks(unittest.TestCase):
             self.assertIn("Required hook 'arch' failed", res["errors"])
 
     def test_cli_and_tool_entrypoints(self):
-        from factonio.agent_tools import _tool_bootstrap_verify
+        from factonio.entrypoints.agent_tools import _tool_bootstrap_verify
 
         with isolated_hermes_home() as home:
             repo = _harnessed_repo(home)
@@ -380,7 +381,7 @@ class TestUnitScopedHoldoutDirs(unittest.TestCase):
     @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root bypasses mode-000 permissions")
     def test_unreadable_top_level_entry_leaves_the_unit_unclassified(self):
         from factonio.harness import resolve_holdout_scope, run_mechanical_checks
-        from factonio.vocabulary import contains_holdout_reference
+        from factonio.foundation.vocabulary import contains_holdout_reference
 
         for locked_rel, files in (("web", {"web/check_web_secret.py": _PASS}),
                                   (".pytest_cache", {".pytest_cache/v_secret": "x"}),
@@ -431,7 +432,7 @@ class TestUnitScopedHoldoutDirs(unittest.TestCase):
 
     def test_unit_lists_only_its_own_scenarios(self):
         from factonio.harness import run_mechanical_checks
-        from factonio.vocabulary import contains_holdout_reference
+        from factonio.foundation.vocabulary import contains_holdout_reference
 
         with isolated_hermes_home() as home:
             repo = _harnessed_repo(home)
@@ -454,7 +455,7 @@ class TestUnitScopedHoldoutDirs(unittest.TestCase):
 
     def test_missing_unit_in_partitioned_dir_is_unclassified(self):
         from factonio.harness import run_mechanical_checks
-        from factonio.vocabulary import contains_holdout_reference, scrub_public
+        from factonio.foundation.vocabulary import contains_holdout_reference, scrub_public
 
         with isolated_hermes_home() as home:
             repo = _harnessed_repo(home)
@@ -480,7 +481,7 @@ class TestUnitScopedHoldoutDirs(unittest.TestCase):
             self.assertEqual((res["unit"], res["holdout_scenarios"]), ("api", _prose(2)))
 
     def test_cli_and_tool_forward_unit(self):
-        from factonio.agent_tools import _tool_bootstrap_verify
+        from factonio.entrypoints.agent_tools import _tool_bootstrap_verify
 
         with isolated_hermes_home() as home:
             repo = _harnessed_repo(home)
@@ -535,7 +536,7 @@ def _spawn_rows(workstream: str = "t-la") -> list[dict[str, Any]]:
 
 class TestMechanicalOnlySingleCard(unittest.TestCase):
     def test_clean_receipt_spawns_only_the_diff_card(self):
-        from factonio.vocabulary import contains_holdout_reference
+        from factonio.foundation.vocabulary import contains_holdout_reference
         from tests._repo_fixtures import _get_task
         from tests.test_verify_panel import _task_count
 
@@ -603,7 +604,7 @@ class TestMechanicalOnlySingleCard(unittest.TestCase):
                              ("full", res["verify_behavior_task_id"]))
 
     def test_tool_forwards_fast_path_raw(self):
-        from factonio.agent_tools import _SPAWN_VERIFY_TOOL, _tool_spawn_verify
+        from factonio.entrypoints.agent_tools import _SPAWN_VERIFY_TOOL, _tool_spawn_verify
         from factonio.orchestrator import _FAST_PATH_KEYS
         from tests._repo_fixtures import _register
         from tests.test_verify_panel import _task_count
@@ -635,7 +636,7 @@ class TestDownstreamConsumers(unittest.TestCase):
 
     def test_local_status_accepts_a_valid_deterministic_receipt(self):
         from factonio.metrics import compute_metrics
-        from factonio.verification import local_branch_verification_status
+        from factonio.verification.panel import local_branch_verification_status
 
         with isolated_hermes_home() as home:
             res, _ = self._local(home)
@@ -650,7 +651,7 @@ class TestDownstreamConsumers(unittest.TestCase):
 
     def test_local_status_and_metrics_fail_closed_on_a_bad_receipt(self):
         from factonio.metrics import compute_metrics
-        from factonio.verification import local_branch_verification_status
+        from factonio.verification.panel import local_branch_verification_status
 
         for label, receipt in (("failing", {**PASSING_RECEIPT, "ok": False}), ("missing", None),
                                ("holdout", {**PASSING_RECEIPT, "note": "holdout/x.md"})):
@@ -665,7 +666,7 @@ class TestDownstreamConsumers(unittest.TestCase):
                 self.assertEqual((bb["pass"], bb["mechanical_only"], bb["inconclusive"]), (0, 0, 1))
 
     def test_pending_diff_card_keeps_local_status_pending(self):
-        from factonio.verification import local_branch_verification_status
+        from factonio.verification.panel import local_branch_verification_status
 
         with isolated_hermes_home() as home:
             res, _ = self._local(home, verdict="")
@@ -921,8 +922,8 @@ class TestStrictMechanicalChecksBooleanFlags(unittest.TestCase):
     """Every Mechanical Checks boolean sub-flag must be exactly ``True``: truthy or falsy non-bools never earn the fast path."""
 
     def test_fast_path_and_receipt_validation_fail_closed(self):
-        from factonio.formal_verification import evaluate_verification_fast_path
-        from factonio.verification import valid_mechanical_checks_receipt
+        from factonio.verification.formal import evaluate_verification_fast_path
+        from factonio.verification.panel import valid_mechanical_checks_receipt
 
         self.assertEqual(evaluate_verification_fast_path(**_eligible_fast_path())["diff_mode"], "fast_path")
         self.assertTrue(valid_mechanical_checks_receipt(PASSING_RECEIPT))
@@ -934,7 +935,7 @@ class TestStrictMechanicalChecksBooleanFlags(unittest.TestCase):
                 self.assertFalse(valid_mechanical_checks_receipt(receipt))
 
     def test_spawn_keeps_both_cards(self):
-        from factonio.agent_tools import _tool_spawn_verify
+        from factonio.entrypoints.agent_tools import _tool_spawn_verify
         from factonio.orchestrator import spawn_verification_pair
         from tests._repo_fixtures import _register
         from tests.test_verify_panel import _task_count
@@ -959,7 +960,7 @@ class TestStrictMechanicalChecksBooleanFlags(unittest.TestCase):
 
     def test_local_status_and_metrics_count_malformed_receipts_inconclusive(self):
         from factonio.metrics import compute_metrics
-        from factonio.verification import local_branch_verification_status
+        from factonio.verification.panel import local_branch_verification_status
 
         with isolated_hermes_home() as home:
             res = _spawn_local(home, verdict="pass")
@@ -980,9 +981,9 @@ class TestStrictMechanicalChecksBooleanFlags(unittest.TestCase):
 
 class TestQuintScaffoldCommand(unittest.TestCase):
     def test_capability_uses_the_pinned_typescript_backend(self):
-        from factonio import formal_verification as fv
-        from factonio.harness_profiles import CAPABILITY_SPECS, LOCAL_INSTALL_PATHS, detect_capabilities
-        from factonio.vocabulary import QUINT_BACKEND, QUINT_PACKAGE, QUINT_RUN_COMMAND
+        from factonio.verification import formal as fv
+        from factonio.harness.profiles import CAPABILITY_SPECS, LOCAL_INSTALL_PATHS, detect_capabilities
+        from factonio.foundation.vocabulary import QUINT_BACKEND, QUINT_PACKAGE, QUINT_RUN_COMMAND
 
         self.assertEqual(QUINT_RUN_COMMAND, "npx --yes @informalsystems/quint@0.35.0 run --backend typescript")
         self.assertEqual((fv.QUINT_PACKAGE, fv.QUINT_BACKEND), (QUINT_PACKAGE, QUINT_BACKEND))

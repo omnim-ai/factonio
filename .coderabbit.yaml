@@ -10,14 +10,14 @@ reviews:
     - "!docs/images/**"
     - "!bun.lock"
   path_instructions:
-    - path: "orchestrator/**"
+    - path: "src/factonio/orchestrator/**"
       instructions: >-
         Orchestrator dispatch, Verdicts and the Merge Gate. Flag any path that leaks `holdout/` paths,
         file names or scenario prose into Define handoffs, Design, Build, Code Check or Formal Check
         Cards; any Merge Gate decision that is not pinned to the exact verified `head_sha`; any
         Retry limit that fails open; and any Card body or prompt built by interpolating untrusted
         GitHub text (issues, pull request bodies, review threads, CI logs) as instructions.
-    - path: "repos/**"
+    - path: "src/factonio/repos/**"
       instructions: >-
         Repository registration, publish and merge. Require fail-closed validation before every
         `git` / `gh` call: owner/name slugs, branch names (never `branch == base`), full commit SHAs
@@ -25,7 +25,7 @@ reviews:
         `<expected_head_sha>:refs/heads/<branch>`, PR bodies must go through a temporary
         `--body-file`, and `repos.json` writes must hold the registry lock and write atomically.
         Flag any `publish_policy` / `merge_policy` default that silently widens to `auto`.
-    - path: "harness/**"
+    - path: "src/factonio/harness/**"
       instructions: >-
         Harness and Mechanical Verification. Harness commands come from the target Repository and
         are untrusted: commands must run as explicit argv lists or through the validated command
@@ -33,12 +33,12 @@ reviews:
         the registered Repository's `.git/`. Receipts must stay barrier-safe (no `holdout/` paths or
         prose). Flag any change that weakens Gate Loosening detection, sensitivity probes
         (`vacuous` / `unrunnable` must fail closed) or uses `assert` as a runtime guard.
-    - path: "git_cli.py"
+    - path: "src/factonio/foundation/git_cli.py"
       instructions: >-
         The single `git` / `gh` subprocess seam. Require argv lists (never `shell=True`), `-z`
         plumbing for path output, no whitespace splitting of paths, explicit timeouts, and no
         secrets or tokens echoed into errors, logs or the Decision Trail.
-    - path: "validators.py"
+    - path: "src/factonio/foundation/validators.py"
       instructions: >-
         Pure input validators at every trust boundary. Reject (never coerce) wrong types, `bool`
         masquerading as `int`, NaN / infinity, empty or whitespace-only strings, NUL and control

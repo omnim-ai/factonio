@@ -20,11 +20,11 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
-from factonio import formal_verification as fv
-from factonio import vocabulary
+from factonio.verification import formal as fv
+from factonio.foundation import vocabulary
 from tests._harness_fixtures import _commit_all, _git, _harnessed_repo, _rendezvous_repo, _write, start_approval_stub
 from tests._mechanical_verify import (
     FORMAL,
@@ -70,7 +70,7 @@ class TestVocabulary(unittest.TestCase):
         self.assertEqual(vocabulary.GATE_VERIFY_ON_CI_POLICIES, ("auto", "always", "never"))
         self.assertEqual(vocabulary.MECHANICAL_VERIFY_STATUSES, ("pass", "fail", "pending", "skipped"))
         self.assertEqual(vocabulary.MECHANICAL_VERIFY_DECISION, "mechanical_verify")
-        from factonio import config
+        from factonio.config import config
 
         self.assertIs(config.GATE_VERIFY_ON_CI_POLICIES, vocabulary.GATE_VERIFY_ON_CI_POLICIES)
 
@@ -574,7 +574,7 @@ class TestGateVerifyOnCiConfig(unittest.TestCase):
     def test_defaults_and_manifest(self):
         import hermes_yaml as yaml
 
-        from factonio.config import DEFAULT_SETTINGS
+        from factonio.config.config import DEFAULT_SETTINGS
 
         self.assertEqual(DEFAULT_SETTINGS["default_gate_verify_on_ci"], "auto")
         schema = yaml.safe_load((PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8"))["config_schema"]
@@ -582,7 +582,7 @@ class TestGateVerifyOnCiConfig(unittest.TestCase):
         self.assertEqual((entry["type"], entry["choices"], entry["default"]), ("str", ["auto", "always", "never"], "auto"))
 
     def test_global_default_resolution(self):
-        from factonio.config import resolve_default_gate_verify_on_ci, save_settings
+        from factonio.config.config import resolve_default_gate_verify_on_ci, save_settings
 
         with isolated_hermes_home() as home:
             self.assertEqual(resolve_default_gate_verify_on_ci(), "auto")
@@ -603,7 +603,7 @@ class TestGateVerifyOnCiConfig(unittest.TestCase):
                         resolve_default_gate_verify_on_ci()
 
     def test_precedence_and_fail_closed_persisted_values(self):
-        from factonio.config import list_repos, resolve_gate_verify_on_ci, save_settings
+        from factonio.config.config import list_repos, resolve_gate_verify_on_ci, save_settings
 
         with isolated_hermes_home() as home:
             self.assertEqual(resolve_gate_verify_on_ci(), "auto")
@@ -679,7 +679,7 @@ class TestGateVerifyOnCiRegistry(unittest.TestCase):
     def test_dashboard_patch_maps_invalid_values_to_422(self):
         from fastapi import HTTPException
 
-        from factonio.dashboard import plugin_api
+        from dashboard import plugin_api
 
         with isolated_hermes_home() as home:
             _register(home)
@@ -1032,7 +1032,7 @@ _REMOVALS = (("verify.md", "harness.json"), ("verify.md",), ("harness.json",))
 
 
 def _holdout(files: dict[str, str], workstream: str = WORKSTREAM) -> Path:
-    from factonio.config import holdout_dir_path
+    from factonio.config.config import holdout_dir_path
 
     top = holdout_dir_path(workstream)
     for rel, text in files.items():
@@ -1871,10 +1871,10 @@ class TestStackedPrBase(unittest.TestCase):
             self.assertEqual((res["spawned_cards"], _task_count()), ([], 0))
 
     def test_a_pr_receipt_without_a_base_branch_is_never_reused(self):
-        from factonio.formal_verification import build_mechanical_verify_evidence, evaluate_ci_pre_gate
+        from factonio.verification.formal import build_mechanical_verify_evidence, evaluate_ci_pre_gate
         from factonio.orchestrator import run_mechanical_verify
         from factonio.trail import log_decision
-        from factonio.vocabulary import MECHANICAL_VERIFY_DECISION
+        from factonio.foundation.vocabulary import MECHANICAL_VERIFY_DECISION
 
         with isolated_hermes_home() as home:
             repo, head = _stacked_removal_repo(home)
@@ -2100,7 +2100,7 @@ class TestUnitScopedMechanicalVerify(unittest.TestCase):
             self.assertEqual((spy.calls, len(_receipt_rows())), (2, 2))
 
     def test_behavior_check_cards_point_at_the_unit_directory(self):
-        from factonio.config import holdout_dir_path
+        from factonio.config.config import holdout_dir_path
         from factonio.orchestrator import spawn_verification_pair
 
         with isolated_hermes_home() as home:
@@ -2120,7 +2120,7 @@ class TestUnitScopedMechanicalVerify(unittest.TestCase):
                     self.assertNotIn(str(root), diff)
 
     def test_panel_and_pr_behavior_cards_are_scoped_too(self):
-        from factonio.config import holdout_dir_path
+        from factonio.config.config import holdout_dir_path
         from factonio.orchestrator import spawn_verification_pair
 
         with isolated_hermes_home() as home:
@@ -2190,7 +2190,7 @@ class TestSurfaces(unittest.TestCase):
         self.assertNotIn("skip_mechanical_verify", verify)
 
     def test_add_update_status_tools(self):
-        from factonio.config import get_repo
+        from factonio.config.config import get_repo
 
         tools = _tools()
         with isolated_hermes_home() as home, _offline():
@@ -2213,7 +2213,7 @@ class TestSurfaces(unittest.TestCase):
             self.assertIn("error", rejected)
 
     def test_cli_add_update_list_status_verify(self):
-        from factonio.config import get_repo
+        from factonio.config.config import get_repo
 
         run = _cli()
         with isolated_hermes_home() as home, _offline():
@@ -2242,7 +2242,7 @@ class TestSurfaces(unittest.TestCase):
             self.assertNotEqual(code, 0)
 
     def test_cli_list_resolves_the_effective_ci_pre_gate_fail_closed(self):
-        from factonio.config import save_settings
+        from factonio.config.config import save_settings
 
         run = _cli()
         with isolated_hermes_home() as home, _offline():

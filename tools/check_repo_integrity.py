@@ -3,7 +3,7 @@
 
 Validates:
 - plugin.yaml manifest structure, required keys, and declared skills/tools
-- plugin.yaml `provides_hooks` in exact parity with the hooks `__init__.py` registers
+- plugin.yaml `provides_hooks` in exact parity with the hooks `src/factonio/__init__.py` registers
 - dashboard/manifest.json structure and version parity with plugin.yaml
 - All bundled skills/*/SKILL.md YAML frontmatter
 - Local Markdown links and image paths in README.md, GLOSSARY.md, CONTRIBUTING.md, SECURITY.md, THREAT_MODEL.md, AGENTS.md,
@@ -75,7 +75,7 @@ def registered_hook_names(source: str) -> list[str]:
 
 
 def check_hook_parity(errors: list[str]) -> None:
-    """`provides_hooks` must list exactly the hooks `__init__.py` registers, each once."""
+    """`provides_hooks` must list exactly the hooks `src/factonio/__init__.py` registers, each once."""
     if not (REPO_ROOT / "plugin.yaml").is_file():
         return  # reported by check_plugin_manifest
     data = safe_load((REPO_ROOT / "plugin.yaml").read_text(encoding="utf-8"))
@@ -85,7 +85,11 @@ def check_hook_parity(errors: list[str]) -> None:
         return
     if len(set(declared)) != len(declared):
         errors.append(f"plugin.yaml provides_hooks has duplicates: {declared}")
-    registered = registered_hook_names((REPO_ROOT / "__init__.py").read_text(encoding="utf-8"))
+    init_py = REPO_ROOT / "src" / "factonio" / "__init__.py"
+    if not init_py.is_file():
+        errors.append("src/factonio/__init__.py is missing; cannot check provides_hooks parity")
+        return
+    registered = registered_hook_names(init_py.read_text(encoding="utf-8"))
     if "<dynamic>" in registered:
         errors.append("__init__.py registers a hook with a non-literal name; use a string literal")
     if set(declared) != set(registered):

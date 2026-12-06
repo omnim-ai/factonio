@@ -19,12 +19,12 @@ from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._repo_fixtures import _check, _commit, _git, _git_env, _status
 from tests.contracts.forge_contract import ForgeContract
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
-from factonio import git_cli  # noqa: E402
+from factonio.foundation import git_cli  # noqa: E402
 from factonio.adapters.forges import GitHubForgeAdapter, GitLabForgeAdapter, LocalForgeAdapter  # noqa: E402
-from factonio.ports import ChangeCreatedError, CloseChangeReq, CreateChangeReq, ForgeError, LandReq  # noqa: E402
+from factonio.foundation.ports import ChangeCreatedError, CloseChangeReq, CreateChangeReq, ForgeError, LandReq  # noqa: E402
 
 SHA = "ab" * 20
 SHA2 = "cd" * 20

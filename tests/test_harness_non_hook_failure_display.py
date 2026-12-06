@@ -19,7 +19,7 @@ SHA = "a" * 40
 
 
 def _build_non_hook_fail_receipt() -> dict[str, Any]:
-    from factonio import formal_verification as fv
+    from factonio.verification import formal as fv
 
     hooks = [{"name": f"hook-{i}", "kind": "static_check", "optional": False} for i in range(19)]
     hook_results = [{"name": f"hook-{i}", "kind": "static_check", "ok": True} for i in range(19)]

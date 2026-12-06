@@ -18,11 +18,11 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
-from factonio import registries
-from factonio.ports import MAX_REPORT_FINDINGS, ReportParseError, ReportParser, ReportSummary
+from factonio.foundation import registries
+from factonio.foundation.ports import MAX_REPORT_FINDINGS, ReportParseError, ReportParser, ReportSummary
 
 # Malformed for every JSON report format: empty, undecodable, truncated, non-object and non-finite input.
 COMMON_MALFORMED: tuple[Any, ...] = (

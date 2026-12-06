@@ -14,8 +14,8 @@ from unittest import mock
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._harness_fixtures import _commit_all, _git, _write, start_approval_stub
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 setUpModule = start_approval_stub
 
@@ -363,7 +363,7 @@ class TestCiWorkingDirectoryScope(unittest.TestCase):
                 self.assertEqual((drive, outputs), ([], []))
 
     def test_gitlab_safe_install_before_script_keeps_script_commands(self) -> None:
-        from factonio.harness_profiles import extract_gitlab_ci_commands
+        from factonio.harness.profiles import extract_gitlab_ci_commands
 
         text = ("before_script:\n  - pip install -r requirements.txt\n  - bundle install\n"
                 "test:\n  script:\n    - python3 tools/verify.py\n")
@@ -373,7 +373,7 @@ class TestCiWorkingDirectoryScope(unittest.TestCase):
     def test_non_string_shell_or_working_directory_skips_steps(self) -> None:
         """A list / mapping ``shell:`` or ``working-directory:`` at step, job or workflow level never raises: only the
         affected steps are skipped (fail closed)."""
-        from factonio.harness_profiles import extract_workflow_run_commands
+        from factonio.harness.profiles import extract_workflow_run_commands
 
         for key, value in (("shell", "[bash]"), ("shell", "{name: bash}"), ("working-directory", "[backend]")):
             step = (f"jobs:\n  t:\n    steps:\n      - {key}: {value}\n        run: python3 tools/verify.py\n"

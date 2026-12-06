@@ -15,8 +15,8 @@ from unittest import mock
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._harness_fixtures import _commit_all, _make_repo, harness_cli
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 
 class _FakeCtx:
@@ -46,7 +46,7 @@ def _store(home: Path) -> dict:
 class TestUpdateCli(unittest.TestCase):
     @staticmethod
     def _cli():
-        from factonio.commands import register_cli
+        from factonio.entrypoints.commands import register_cli
 
         ctx = _FakeCtx()
         register_cli(ctx, PLUGIN_ROOT)
@@ -176,7 +176,7 @@ class TestUpdateCli(unittest.TestCase):
             _register(home)
             run = self._cli()
             merged = {"ok": True, "merged": True, "queued": False, "head_sha": sha.lower(), "method": "rebase"}
-            with mock.patch("factonio.commands.land_change", return_value=merged) as merge:
+            with mock.patch("factonio.entrypoints.commands.land_change", return_value=merged) as merge:
                 code, out, _ = run("land-change", "acme/sample", "7", "--expected-head-sha", sha, "--method", "rebase",
                                    "--keep-branch", "--allow-patch-continuity", "--allow-stacked-merge", "--fetch",
                                    "--workstream", "ten", "--card-id", "t_1")
@@ -188,10 +188,10 @@ class TestUpdateCli(unittest.TestCase):
                 actor="cli",
             )
             refused = {"ok": False, "merged": False, "queued": False, "refused": True, "error": "PR failed merge gate"}
-            with mock.patch("factonio.commands.land_change", return_value=refused):
+            with mock.patch("factonio.entrypoints.commands.land_change", return_value=refused):
                 code, out, _ = run("land-change", "acme/sample", "7", "--expected-head-sha", sha, "--json")
             self.assertEqual((code, json.loads(out)["refused"]), (1, True))
-            with mock.patch("factonio.commands.land_change") as merge:
+            with mock.patch("factonio.entrypoints.commands.land_change") as merge:
                 code, out, _ = run("--json", "land-change", "acme/sample", "7", "--expected-head-sha", "abc123")
                 merge.assert_not_called()
             self.assertEqual(code, 1)
@@ -200,7 +200,7 @@ class TestUpdateCli(unittest.TestCase):
 
 class TestUpdateRepoTool(unittest.TestCase):
     def _tools(self) -> dict[str, dict[str, Any]]:
-        from factonio.agent_tools import register_tools
+        from factonio.entrypoints.agent_tools import register_tools
 
         ctx = _FakeCtx()
         register_tools(ctx)
@@ -311,7 +311,7 @@ class TestGeneratedRebuildCommandConfig(unittest.TestCase):
     """`generated_rebuild_command` registry, CLI, agent tool, and Dashboard API validation and persistence."""
 
     def test_strict_validator_domains(self):
-        from factonio.config import resolve_generated_rebuild_command, strict_generated_rebuild_command
+        from factonio.config.config import resolve_generated_rebuild_command, strict_generated_rebuild_command
 
         for good in (["bun", "run", " a b "], ["/path/my build", " y", "x "], ["make"]):
             with self.subTest(good=good):
@@ -419,8 +419,8 @@ class TestGeneratedRebuildCommandConfig(unittest.TestCase):
     def test_dashboard_serializes_validates_and_is_atomic(self):
         from fastapi import HTTPException
 
-        from factonio.config import load_settings, save_settings
-        from factonio.dashboard import plugin_api
+        from factonio.config.config import load_settings, save_settings
+        from dashboard import plugin_api
 
         with isolated_hermes_home() as home:
             _register(home)
@@ -448,7 +448,7 @@ class TestGeneratedRebuildCommandConfig(unittest.TestCase):
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
 
-        from factonio.dashboard import plugin_api
+        from dashboard import plugin_api
 
         with isolated_hermes_home() as home:
             _register(home)
@@ -511,7 +511,7 @@ class TestHarnessApprovalSurfaces(unittest.TestCase):
             self.assertIn("not approved by the owner", " ".join(json.loads(out)["errors"]))
 
     def test_bootstrap_tool_drops_arbitrary_command_actions_and_model_supplied_proofs(self):
-        from factonio.agent_tools import register_tools
+        from factonio.entrypoints.agent_tools import register_tools
 
         with isolated_hermes_home() as home:
             repo, marks = self._repo(home)
@@ -545,7 +545,7 @@ class TestHumanCliPrinters(unittest.TestCase):
 
     def _run(self, target: str, result: dict[str, Any], *argv: str) -> tuple[int, str, mock.MagicMock]:
         run = TestUpdateCli._cli()
-        with isolated_hermes_home(), mock.patch(f"factonio.commands.{target}", return_value=result) as stub:
+        with isolated_hermes_home(), mock.patch(f"factonio.entrypoints.commands.{target}", return_value=result) as stub:
             code, out, _ = run(*argv)
         return code, out, stub
 

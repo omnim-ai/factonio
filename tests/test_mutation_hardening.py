@@ -18,8 +18,8 @@ from typing import Any, Optional
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 # The Report Parser / Formal Backend port suites are this module's mutation hardening for those `ports` / `registries`
 # shapes: the `mutation-core` manifest runs only this module, so it re-exports them instead of duplicating them.
@@ -34,7 +34,7 @@ SHA2 = "b" * 40
 
 class TestValidatorsHardening(unittest.TestCase):
     def test_normalize_repo(self):
-        from factonio.validators import normalize_repo
+        from factonio.foundation.validators import normalize_repo
 
         self.assertEqual(normalize_repo("Acme/Svc"), ("Acme/Svc", "acme-svc"))
         self.assertEqual(normalize_repo("https://github.com/a/b.git"), ("a/b", "a-b"))
@@ -44,7 +44,7 @@ class TestValidatorsHardening(unittest.TestCase):
                 normalize_repo(bad)  # type: ignore[arg-type]
 
     def test_workstreams_and_dirnames(self):
-        from factonio.validators import make_workstream, safe_workstream_dirname
+        from factonio.foundation.validators import make_workstream, safe_workstream_dirname
 
         self.assertEqual(make_workstream("Acme-Svc", issue_number=7), "acme-svc-i7")
         self.assertEqual(make_workstream("acme", label="Fix Bug!"), "acme-fix-bug")
@@ -55,7 +55,7 @@ class TestValidatorsHardening(unittest.TestCase):
         self.assertEqual(safe_workstream_dirname("My Workstream"), "my-workstream")
 
     def test_single_line_and_stamp_token(self):
-        from factonio.validators import single_line, stamp_token
+        from factonio.foundation.validators import single_line, stamp_token
 
         self.assertEqual(single_line("a\nb\t c\x00d"), "a b c d")
         self.assertEqual(single_line(None), "")
@@ -65,7 +65,7 @@ class TestValidatorsHardening(unittest.TestCase):
         self.assertEqual(stamp_token("  ", "dflt"), "dflt")
 
     def test_require_clean_str(self):
-        from factonio.validators import require_clean_str
+        from factonio.foundation.validators import require_clean_str
 
         self.assertIsNone(require_clean_str(None, "f", optional=True))
         self.assertIsNone(require_clean_str("ok", "f", non_empty=True))
@@ -82,7 +82,7 @@ class TestValidatorsHardening(unittest.TestCase):
             require_clean_str("  ", "f", non_empty=True)
 
     def test_shas(self):
-        from factonio.validators import is_full_sha, validate_full_sha
+        from factonio.foundation.validators import is_full_sha, validate_full_sha
 
         self.assertTrue(is_full_sha("A" * 40))
         self.assertTrue(is_full_sha("b" * 64))
@@ -97,7 +97,7 @@ class TestValidatorsHardening(unittest.TestCase):
             validate_full_sha(None)
 
     def test_pr_number_boundaries(self):
-        from factonio.validators import validate_pr_number
+        from factonio.foundation.validators import validate_pr_number
 
         self.assertEqual(validate_pr_number(1), 1)
         self.assertEqual(validate_pr_number("12"), 12)
@@ -109,7 +109,7 @@ class TestValidatorsHardening(unittest.TestCase):
             validate_pr_number(0, "num")
 
     def test_default_branch(self):
-        from factonio.validators import validate_branch_field, validate_default_branch
+        from factonio.foundation.validators import validate_branch_field, validate_default_branch
 
         self.assertEqual(validate_default_branch("feature/x.y"), "feature/x.y")
         for bad, why in ((None, "non-empty"), ("", "non-empty"), ("  ", "whitespace"), ("-x", "start with"),
@@ -125,7 +125,7 @@ class TestValidatorsHardening(unittest.TestCase):
         self.assertEqual(validate_branch_field("dev", "base_branch"), "dev")
 
     def test_default_branch_refuses_refspecs_and_trailing_controls(self):
-        from factonio.validators import validate_default_branch
+        from factonio.foundation.validators import validate_default_branch
 
         for bad, why in (("main:evil", "':'"), ("+main", "start with"), ("+", "start with"), ("a..", "'..'"),
                          ("main\n", "control"), ("main\r", "control"), (" main\t", "control"),
@@ -136,7 +136,7 @@ class TestValidatorsHardening(unittest.TestCase):
         self.assertEqual(validate_default_branch("re+lease/a-b"), "re+lease/a-b")
 
     def test_anchored_identifier_regexes_refuse_trailing_newlines(self):
-        from factonio import validators as v
+        from factonio.foundation import validators as v
 
         for rx, good in ((v.ARENA_ID_RE, "ar_abcdef"), (v.UNIT_SLUG_RE, "a-1"), (v.OWNER_REPO_RE, "a/b")):
             self.assertTrue(rx.match(good), rx.pattern)
@@ -145,7 +145,7 @@ class TestValidatorsHardening(unittest.TestCase):
         self.assertFalse(v.is_local_repo_name("local/x\n"))
 
     def test_normalize_repo_refuses_dot_dash_and_empty_segments(self):
-        from factonio.validators import normalize_repo, parse_repo_spec
+        from factonio.foundation.validators import normalize_repo, parse_repo_spec
 
         self.assertEqual(normalize_repo("https://github.com/a-b/c.d.git"), ("a-b/c.d", "a-b-c-d"))
         self.assertEqual(normalize_repo("a/b-"), ("a/b-", "a-b"))
@@ -161,7 +161,7 @@ class TestValidatorsHardening(unittest.TestCase):
         self.assertEqual(parse_repo_spec("https://h.io/a-/b_"), ("a-/b_", "a--b", "h.io"))
 
     def test_git_ref_name(self):
-        from factonio.validators import validate_git_ref_name
+        from factonio.foundation.validators import validate_git_ref_name
 
         class Proc:
             def __init__(self, code: int):
@@ -182,7 +182,7 @@ class TestValidatorsHardening(unittest.TestCase):
             validate_git_ref_name(Path("."), "x", "b", run_git=lambda args, cwd: Proc(1))
 
     def test_workstream_slug(self):
-        from factonio.validators import validate_workstream_slug
+        from factonio.foundation.validators import validate_workstream_slug
 
         self.assertEqual(validate_workstream_slug("acme.svc_1-x"), "acme.svc_1-x")
         for bad in (None, "", "-x", "a/b", "a..b", "x" * 129, "my-holdout-run", 5):
@@ -191,7 +191,7 @@ class TestValidatorsHardening(unittest.TestCase):
         self.assertEqual(validate_workstream_slug("a" * 128), "a" * 128)
 
     def test_retry_limit(self):
-        from factonio.validators import validate_retry_limit
+        from factonio.foundation.validators import validate_retry_limit
 
         self.assertEqual(validate_retry_limit(1), 1)
         self.assertEqual(validate_retry_limit(7, "max_retries"), 7)
@@ -202,7 +202,7 @@ class TestValidatorsHardening(unittest.TestCase):
             validate_retry_limit(0)
 
     def test_model_phase_selector(self):
-        from factonio.validators import MODEL_PHASE_SELECTORS, resolve_model_phase_selector
+        from factonio.foundation.validators import MODEL_PHASE_SELECTORS, resolve_model_phase_selector
 
         expected = {
             "define": ("define", None), "design": ("design", None), "build": ("build", None),
@@ -224,7 +224,7 @@ class TestValidatorsHardening(unittest.TestCase):
 
 class TestIdempotencyValidatorsHardening(unittest.TestCase):
     def test_validate_idempotency_key_boundaries_and_messages(self):
-        from factonio.validators import IDEMPOTENCY_KEY_MAX_LEN, validate_idempotency_key
+        from factonio.foundation.validators import IDEMPOTENCY_KEY_MAX_LEN, validate_idempotency_key
 
         self.assertEqual(IDEMPOTENCY_KEY_MAX_LEN, 128)
         for good in ("k", "x" * 128, "a.b_c-d:e/f"):
@@ -250,7 +250,7 @@ class TestIdempotencyValidatorsHardening(unittest.TestCase):
     def test_decision_request_fingerprint_pins_the_canonical_json(self):
         import hashlib
 
-        from factonio.validators import decision_request_fingerprint
+        from factonio.foundation.validators import decision_request_fingerprint
 
         def digest(text: str) -> str:
             return hashlib.sha256(text.encode("utf-8")).hexdigest()
@@ -275,7 +275,7 @@ class TestIdempotencyValidatorsHardening(unittest.TestCase):
 
 class TestForgeIdentityHardening(unittest.TestCase):
     def test_validate_github_host_boundaries(self):
-        from factonio.validators import validate_github_host
+        from factonio.foundation.validators import validate_github_host
 
         exact = ("a" * 61 + ".") * 4 + "b"  # 4 * 62 + 1 = 249 chars
         limit = exact + ".cde"  # 253 chars: the RFC-1123 maximum
@@ -288,7 +288,7 @@ class TestForgeIdentityHardening(unittest.TestCase):
                 validate_github_host(bad)
 
     def test_parse_repo_spec_branches(self):
-        from factonio.validators import parse_repo_spec
+        from factonio.foundation.validators import parse_repo_spec
 
         self.assertEqual(parse_repo_spec("a/b"), ("a/b", "a-b", None))
         self.assertEqual(parse_repo_spec("a/b", host="h.io"), ("a/b", "a-b", "h.io"))
@@ -305,7 +305,7 @@ class TestForgeIdentityHardening(unittest.TestCase):
             parse_repo_spec("https://H\u212a.io/a/b")  # non-ASCII hosts are never case-folded into ASCII
 
     def test_local_names(self):
-        from factonio.validators import derive_local_repo_name, is_local_repo_name
+        from factonio.foundation.validators import derive_local_repo_name, is_local_repo_name
 
         self.assertTrue(is_local_repo_name("local/x"))
         self.assertFalse(is_local_repo_name("other/x"))
@@ -323,7 +323,7 @@ class TestForgeIdentityHardening(unittest.TestCase):
                 derive_local_repo_name(bad)
 
     def test_local_only_entry(self):
-        from factonio.validators import is_local_only_entry
+        from factonio.foundation.validators import is_local_only_entry
 
         self.assertTrue(is_local_only_entry({"local_only": True}))
         self.assertTrue(is_local_only_entry({"repo": "LOCAL/x", "local_only": False}))
@@ -336,7 +336,7 @@ class TestForgeIdentityHardening(unittest.TestCase):
                 self.assertFalse(is_local_only_entry(entry))
 
     def test_network_remote_url(self):
-        from factonio.validators import is_network_remote_url
+        from factonio.foundation.validators import is_network_remote_url
 
         for url in ("https://h.io/a/b", "HTTP://h.io/a", "ssh://git@h.io/a", "git://h.io/a", "git+ssh://h/a",
                     " git@h.io:a/b ", "h.io:a/b", "ext::sh -c x", "a:"):
@@ -350,7 +350,7 @@ class TestForgeIdentityHardening(unittest.TestCase):
 
 class TestForgePortHardening(unittest.TestCase):
     def test_forge_host_boundaries(self):
-        from factonio.validators import validate_forge_host
+        from factonio.foundation.validators import validate_forge_host
 
         exact = ("a" * 61 + ".") * 4 + "b" + ".cde"  # 253 chars
         for good in (exact, exact + ":65535", "a.b:1", "a.b:9", "a.b:10000", "a" * 63 + ".io"):
@@ -365,7 +365,7 @@ class TestForgePortHardening(unittest.TestCase):
             validate_forge_host("x", "repos.host")
 
     def test_repo_path_boundaries(self):
-        from factonio.validators import validate_repo_path
+        from factonio.foundation.validators import validate_repo_path
 
         self.assertEqual(validate_repo_path("a/b"), "a/b")
         self.assertEqual(validate_repo_path("a/b", max_segments=2), "a/b")
@@ -383,7 +383,7 @@ class TestForgePortHardening(unittest.TestCase):
         self.assertEqual(validate_repo_path("a/x-.y_"), "a/x-.y_")
 
     def test_parse_forge_repo_spec_branches(self):
-        from factonio.validators import parse_forge_repo_spec
+        from factonio.foundation.validators import parse_forge_repo_spec
 
         gl = {"default_host": "gitlab.com"}
         self.assertEqual(parse_forge_repo_spec("a/b", **gl), ("a/b", "a-b", None))
@@ -404,7 +404,7 @@ class TestForgePortHardening(unittest.TestCase):
                 parse_forge_repo_spec(bad, max_segments=2, **gl)
 
     def test_change_id_boundaries(self):
-        from factonio.validators import validate_change_id
+        from factonio.foundation.validators import validate_change_id
 
         self.assertEqual(validate_change_id(1), 1)
         self.assertEqual(validate_change_id("1"), 1)
@@ -431,7 +431,7 @@ class TestForgePortHardening(unittest.TestCase):
             validate_change_id(1, forge="GitHub")
 
     def test_ports_validate_their_vocabularies(self):
-        from factonio.ports import CHANGE_STATES, CHECK_STATUSES, ChangeCheck, ChangeState
+        from factonio.foundation.ports import CHANGE_STATES, CHECK_STATUSES, ChangeCheck, ChangeState
 
         self.assertEqual(CHANGE_STATES, ("open", "merged", "closed"))
         self.assertEqual(CHECK_STATUSES, ("pass", "fail", "pending", "skipped"))
@@ -450,7 +450,7 @@ class TestForgePortHardening(unittest.TestCase):
     def test_land_result_refused_and_state_for_every_outcome(self):
         import dataclasses
 
-        from factonio.ports import LandResult
+        from factonio.foundation.ports import LandResult
 
         fields = {f.name: (f.init, f.type) for f in dataclasses.fields(LandResult)}
         self.assertEqual((fields["refused"], fields["state"]), ((False, "bool"), (False, "str")))
@@ -466,7 +466,7 @@ class TestForgePortHardening(unittest.TestCase):
 
     def test_forge_display_helpers_are_single_sourced_and_fail_closed(self):
         from factonio.repos import forge
-        from factonio.vocabulary import FORGE_DISPLAY_NAMES, forge_display_name, format_change_ref
+        from factonio.foundation.vocabulary import FORGE_DISPLAY_NAMES, forge_display_name, format_change_ref
 
         self.assertIs(forge.format_change_ref, format_change_ref)
         self.assertIs(forge.forge_display_name, forge_display_name)
@@ -482,7 +482,7 @@ class TestForgePortHardening(unittest.TestCase):
     def test_port_shapes_are_frozen_with_pinned_defaults(self):
         import dataclasses
 
-        from factonio import ports
+        from factonio.foundation import ports
 
         shapes = [v for v in vars(ports).values() if dataclasses.is_dataclass(v)]
         self.assertEqual(len(shapes), 26)
@@ -502,7 +502,7 @@ class TestForgePortHardening(unittest.TestCase):
             repo.slug = "x"  # type: ignore[misc]
 
     def test_registry_contract(self):
-        from factonio.registries import ADAPTER_ID_RE, KNOWN_FORGE_HOSTS, Registry, UnknownAdapterError
+        from factonio.foundation.registries import ADAPTER_ID_RE, KNOWN_FORGE_HOSTS, Registry, UnknownAdapterError
 
         self.assertEqual(ADAPTER_ID_RE.pattern, "[a-z][a-z0-9-]{0,31}")
         self.assertEqual(KNOWN_FORGE_HOSTS, {"github.com": "github", "gitlab.com": "gitlab"})
@@ -536,7 +536,7 @@ class TestForgePortHardening(unittest.TestCase):
             Registry("x").get("a")
 
     def test_forge_resolution(self):
-        from factonio.registries import infer_forge_from_url_host, resolve_repo_forge_id
+        from factonio.foundation.registries import infer_forge_from_url_host, resolve_repo_forge_id
 
         for entry, forge in (({}, "github"), ({"repo": "a/b", "local_only": False}, "github"), ({"forge": None}, "github"),
                              ({"repo": "Local/x"}, "local"), ({"local_only": True}, "local"),
@@ -555,7 +555,7 @@ class TestForgePortHardening(unittest.TestCase):
 
 class TestVocabularyHardening(unittest.TestCase):
     def test_fold_and_holdout_detection(self):
-        from factonio.vocabulary import contains_holdout_reference, fold_text, fold_text_plain, has_holdout_reference
+        from factonio.foundation.vocabulary import contains_holdout_reference, fold_text, fold_text_plain, has_holdout_reference
 
         self.assertEqual(fold_text("a\tb\nc\rd"), "a b c d")
         self.assertEqual(fold_text("a\u2028b\u2029c"), "a b c")
@@ -573,7 +573,7 @@ class TestVocabularyHardening(unittest.TestCase):
     def test_drop_controls_branches_and_tables(self):
         from types import MappingProxyType
 
-        from factonio.vocabulary import (
+        from factonio.foundation.vocabulary import (
             _ANSI_SYNTAX,
             _ASCII_ANSI_DROP_TABLE,
             _ASCII_CONTROLS,
@@ -602,7 +602,7 @@ class TestVocabularyHardening(unittest.TestCase):
             self.assertEqual(_drop_controls(text, keep), want, (text, keep))
 
     def test_redact_and_scrub_public(self):
-        from factonio.vocabulary import HOLDOUT_REDACTED, redact_holdout_text, scrub_public
+        from factonio.foundation.vocabulary import HOLDOUT_REDACTED, redact_holdout_text, scrub_public
 
         self.assertEqual(redact_holdout_text("see holdout/a b"), HOLDOUT_REDACTED)
         self.assertEqual(redact_holdout_text("fine\ttext"), "fine text")
@@ -617,7 +617,7 @@ class TestVocabularyHardening(unittest.TestCase):
         self.assertIsNone(scrub_public(None))
 
     def test_utf8_text_and_public_hook_names(self):
-        from factonio.vocabulary import is_public_hook_name, is_utf8_text
+        from factonio.foundation.vocabulary import is_public_hook_name, is_utf8_text
 
         for good in ("", "x", "é", "\U0001f600", "\ud83d\ude00".encode("utf-16", "surrogatepass").decode("utf-16")):
             self.assertTrue(is_utf8_text(good), repr(good))
@@ -630,7 +630,7 @@ class TestVocabularyHardening(unittest.TestCase):
             self.assertFalse(is_public_hook_name(bad), repr(bad))
 
     def test_scrub_public_never_emits_unencodable_text(self):
-        from factonio.vocabulary import HOLDOUT_REDACTED, scrub_public
+        from factonio.foundation.vocabulary import HOLDOUT_REDACTED, scrub_public
 
         self.assertEqual(scrub_public("a\ud800b"), "a?b")
         self.assertEqual(scrub_public("holdout/\ud800"), HOLDOUT_REDACTED)
@@ -639,7 +639,7 @@ class TestVocabularyHardening(unittest.TestCase):
         json.dumps(scrub_public({"k": "x\ud800"}), ensure_ascii=False).encode("utf-8")
 
     def test_duration_and_timeout_normalization(self):
-        from factonio.vocabulary import duration_or_none, timeout_or_none
+        from factonio.foundation.vocabulary import duration_or_none, timeout_or_none
 
         self.assertEqual(duration_or_none(0), 0.0)
         self.assertIsInstance(duration_or_none(0), float)
@@ -656,7 +656,7 @@ class TestVocabularyHardening(unittest.TestCase):
             self.assertIsNone(timeout_or_none(bad), bad)
 
     def test_loosening_hint_scrub(self):
-        from factonio.vocabulary import norm_token_text, scrub_loosening_hints
+        from factonio.foundation.vocabulary import norm_token_text, scrub_loosening_hints
 
         self.assertEqual(norm_token_text("Skip-Test now"), "skip_test_now")
         self.assertEqual(scrub_loosening_hints("refused; pass allow_stacked_merge to override", "fb"), "refused")
@@ -675,7 +675,7 @@ def _local_body(branch: str = "feat", sha: str = SHA, repo: str = "acme/svc", ba
 
 class TestVerificationParsingHardening(unittest.TestCase):
     def test_text_or_none_and_json_parsers(self):
-        from factonio.verification import parse_json_dict, parse_json_list, text_or_none
+        from factonio.verification.panel import parse_json_dict, parse_json_list, text_or_none
 
         self.assertIsNone(text_or_none(None))
         self.assertIsNone(text_or_none("  "))
@@ -691,7 +691,7 @@ class TestVerificationParsingHardening(unittest.TestCase):
             self.assertEqual(parse_json_dict(raw), {}, raw)
 
     def test_verdict_resolution(self):
-        from factonio.verification import card_verdict, explicit_verify_verdict
+        from factonio.verification.panel import card_verdict, explicit_verify_verdict
 
         meta = lambda **m: {"metadata": json.dumps(m)}  # noqa: E731 - tiny local fixture
         self.assertIsNone(explicit_verify_verdict([]))
@@ -709,7 +709,7 @@ class TestVerificationParsingHardening(unittest.TestCase):
         self.assertEqual(card_verdict("implement", "done", [meta(verdict="pass")]), "pass")
 
     def test_panel_and_arena_tags(self):
-        from factonio.verification import parse_arena_tag, parse_panel_tag
+        from factonio.verification.panel import parse_arena_tag, parse_panel_tag
 
         self.assertEqual(parse_panel_tag(_panel_body("vp_1", "openai", model="gpt")),
                          {"panel_id": "vp_1", "rigor": "high", "vendor": "openai", "model": "gpt"})
@@ -726,7 +726,7 @@ class TestVerificationParsingHardening(unittest.TestCase):
         self.assertIsNone(parse_arena_tag("- Arena: none"))
 
     def test_arena_tag_redacts_holdout_stamp_fields(self):
-        from factonio.verification import parse_arena_tag
+        from factonio.verification.panel import parse_arena_tag
 
         leaky = ("- Arena: `ar_abcdef` (role=`candidate`, target=`design`, slot=`holdout/s1`, "
                  "vendor=`openai`, model=`see holdout/x.md`)")
@@ -734,7 +734,7 @@ class TestVerificationParsingHardening(unittest.TestCase):
                                                   "slot": None, "vendor": "openai", "model": None})
 
     def test_workstream_mode(self):
-        from factonio.verification import parse_workstream_mode
+        from factonio.verification.panel import parse_workstream_mode
 
         self.assertEqual(parse_workstream_mode({"body": "- Mode: `perf`"}), {"mode": "perf", "report_path": None})
         self.assertIsNone(parse_workstream_mode({"body": "- Mode: `bogus`"}))
@@ -758,7 +758,7 @@ class TestVerificationParsingHardening(unittest.TestCase):
             self.assertIsNone(parse_workstream_mode({"body": bad}), bad)
 
     def test_verdict_bucket(self):
-        from factonio.verification import verdict_bucket
+        from factonio.verification.panel import verdict_bucket
 
         self.assertIsNone(verdict_bucket(None))
         self.assertIsNone(verdict_bucket("  "))
@@ -768,7 +768,7 @@ class TestVerificationParsingHardening(unittest.TestCase):
         self.assertEqual(verdict_bucket("maybe"), "inconclusive")
 
     def test_classify_phase(self):
-        from factonio.verification import classify_phase
+        from factonio.verification.panel import classify_phase
 
         for skill, phase in (("factonio:verify-diff", "verify-code"), ("factonio:verify-blackbox", "verify-behavior"),
                              ("factonio:define", "define"), ("factonio:design", "design"),
@@ -783,7 +783,7 @@ class TestVerificationParsingHardening(unittest.TestCase):
         self.assertEqual(classify_phase({}), "other")
 
     def test_pr_refs(self):
-        from factonio.verification import extract_pr_ref, pr_ref_from_text
+        from factonio.verification.panel import extract_pr_ref, pr_ref_from_text
 
         url = "https://github.com/a/b/pull/7"
         self.assertEqual(pr_ref_from_text({"result": f"see {url}"}), {"repo": "a/b", "number": 7, "change_id": 7, "url": url})
@@ -796,7 +796,7 @@ class TestVerificationParsingHardening(unittest.TestCase):
         self.assertEqual(extract_pr_ref({"body": "g/h#9"}, [{"metadata": json.dumps({"pr_number": 3})}])["repo"], "g/h")
 
     def test_nested_and_gitlab_change_refs_keep_the_full_path_and_never_synthesize_a_url(self):
-        from factonio.verification import extract_pr_ref, pr_ref_from_text
+        from factonio.verification.panel import extract_pr_ref, pr_ref_from_text
 
         for ref in ("group/sub/app#1", "group/sub/app!1", "[verify:code] group/sub/app#1", "`group/sub/app!1`"):
             self.assertEqual(pr_ref_from_text({"title": ref}),
@@ -820,7 +820,7 @@ class TestVerificationParsingHardening(unittest.TestCase):
                          {"repo": "g/s/a", "number": 2, "change_id": 2, "url": None})
 
     def test_pr_refs_are_anchored_and_numbers_strict(self):
-        from factonio.verification import extract_pr_ref, pr_ref_from_text
+        from factonio.verification.panel import extract_pr_ref, pr_ref_from_text
 
         url = "https://github.com/o/r/pull/42"
         def meta(**kw: object) -> list[dict[str, str]]:
@@ -858,7 +858,7 @@ class TestVerificationParsingHardening(unittest.TestCase):
         self.assertEqual(pr_ref_from_text({"body": f"[x](a(b)) {url}"})["number"], 42)
 
     def test_card_header_block_bounds_every_stamp_parser(self):
-        from factonio.verification import (
+        from factonio.verification.panel import (
             _card_header_block, local_target_from_body, parse_arena_tag, parse_panel_tag, parse_unit_slug,
             parse_workstream_mode, unit_slug_anywhere,
         )
@@ -919,7 +919,7 @@ class TestVerificationParsingHardening(unittest.TestCase):
 
 class TestVerificationTargetsHardening(unittest.TestCase):
     def test_local_target_from_metadata(self):
-        from factonio.verification import local_target_from_metadata
+        from factonio.verification.panel import local_target_from_metadata
 
         meta = {"branch": " feat ", "head_sha": " " + "A" * 40, "base_branch": " main ", "repo": "acme/svc",
                 "pr_title": "T", "pr_body": "holdout/x"}
@@ -937,7 +937,7 @@ class TestVerificationTargetsHardening(unittest.TestCase):
         self.assertNotIn("pr_title", sparse)
 
     def test_local_target_from_body_and_extract(self):
-        from factonio.verification import card_targets, extract_local_target, local_target_from_body
+        from factonio.verification.panel import card_targets, extract_local_target, local_target_from_body
 
         self.assertEqual(local_target_from_body(_local_body()), {"repo": "acme/svc", "branch": "feat",
                                                                  "base_branch": "main", "head_sha": SHA,
@@ -970,7 +970,7 @@ def _lane(status: str, verdict: Optional[str], vendor: Optional[str], **extra: A
 
 class TestPanelAggregationHardening(unittest.TestCase):
     def test_consensus_rules(self):
-        from factonio.verification import aggregate_panel_verdicts as agg
+        from factonio.verification.panel import aggregate_panel_verdicts as agg
 
         two = [_lane("done", "pass", "openai", task_id="t1"), _lane("done", " PASS ", "anthropic", task_id="t2")]
         res = agg(two)
@@ -1002,7 +1002,7 @@ class TestPanelAggregationHardening(unittest.TestCase):
         self.assertEqual(agg([None, _lane("done", "pass", "google")])["lane_count"], 2)  # type: ignore[list-item]
 
     def test_disagreement_and_evidence(self):
-        from factonio.verification import aggregate_panel_verdicts as agg
+        from factonio.verification.panel import aggregate_panel_verdicts as agg
 
         long = "x " * 200
         lanes = [_lane("done", "pass", "openai", task_id="t1"),
@@ -1036,7 +1036,7 @@ class TestPanelAggregationHardening(unittest.TestCase):
                                                         "verify-diff/b.")
 
     def test_summarize_panel_expected_lanes(self):
-        from factonio.verification import summarize_panel
+        from factonio.verification.panel import summarize_panel
 
         lanes = [_lane("done", "pass", "openai", task_id="t1", workstream="ten", seq=3, created_at=5.0,
                        pr={"number": 1}), _lane("done", "pass", "google", task_id="t2", seq=4, created_at=2.0)]
@@ -1086,8 +1086,8 @@ BB = ["factonio:verify-blackbox"]
 
 class TestVerificationBoardHardening(unittest.TestCase):
     def test_load_runs_by_task_selects_optional_columns(self):
-        from factonio.store_kanban import open_kanban_ro
-        from factonio.verification import load_runs_by_task
+        from factonio.foundation.store_kanban import open_kanban_ro
+        from factonio.verification.panel import load_runs_by_task
 
         with isolated_hermes_home() as home:
             for extras in (True, False):
@@ -1102,7 +1102,7 @@ class TestVerificationBoardHardening(unittest.TestCase):
                 self.assertNotIn("t2", runs)
 
     def test_load_panel_lanes_filters(self):
-        from factonio.verification import load_panel_lanes
+        from factonio.verification.panel import load_panel_lanes
 
         with isolated_hermes_home() as home:
             db = home / "kanban.db"
@@ -1133,7 +1133,7 @@ class TestVerificationBoardHardening(unittest.TestCase):
             self.assertEqual(load_panel_lanes(home / "bad.db"), {})
 
     def test_load_panel_lanes_skips_sql_prefilter_false_positives(self):
-        from factonio.verification import load_panel_lanes
+        from factonio.verification.panel import load_panel_lanes
 
         with isolated_hermes_home() as home:
             db = home / "kanban.db"
@@ -1152,7 +1152,7 @@ class TestVerificationBoardHardening(unittest.TestCase):
 
 
 def _status(db: Path, **kw: Any) -> dict[str, Any]:
-    from factonio.verification import local_branch_verification_status
+    from factonio.verification.panel import local_branch_verification_status
 
     args = {"repo": "acme/svc", "branch": "feat", "head_sha": SHA, **kw}
     return local_branch_verification_status(db, **args)
@@ -1256,7 +1256,7 @@ class TestLocalBranchStatusHardening(unittest.TestCase):
 
     def test_expected_panel_lane_ids(self):
         from factonio.trail import log_decision
-        from factonio.verification import expected_panel_lane_ids
+        from factonio.verification.panel import expected_panel_lane_ids
 
         with isolated_hermes_home() as home:
             trail = home / "trail.db"
@@ -1290,7 +1290,7 @@ def _mechanical_checks_row(trail: Path, *, diff_id: str = "d1", workstream: str 
 
 class TestMechanicalChecksReceiptHardening(unittest.TestCase):
     def test_valid_mechanical_checks_receipt(self):
-        from factonio.verification import valid_mechanical_checks_receipt
+        from factonio.verification.panel import valid_mechanical_checks_receipt
 
         self.assertTrue(valid_mechanical_checks_receipt(GOOD_RECEIPT))
         self.assertTrue(valid_mechanical_checks_receipt({"ran": True, "ok": True, "count": 0, "note": ""}))
@@ -1305,7 +1305,7 @@ class TestStrictMechanicalChecksFlagHardening(unittest.TestCase):
     MALFORMED = (0, 1, "yes", "true", [], {}, False, None)
 
     def test_mechanical_check_failed_flags(self):
-        from factonio.vocabulary import MECHANICAL_CHECK_BOOL_FLAGS, LEGACY_MECHANICAL_CHECK_BOOL_FLAGS, mechanical_check_failed_flags
+        from factonio.foundation.vocabulary import MECHANICAL_CHECK_BOOL_FLAGS, LEGACY_MECHANICAL_CHECK_BOOL_FLAGS, mechanical_check_failed_flags
 
         self.assertEqual(MECHANICAL_CHECK_BOOL_FLAGS, frozenset({
             "ran", "ok", "harness_valid", "doctor_ok", "hooks_ok", "read_only_probes_ok", "formal_specs_in_sync"}))
@@ -1324,7 +1324,7 @@ class TestStrictMechanicalChecksFlagHardening(unittest.TestCase):
         self.assertEqual(mechanical_check_failed_flags(non_flags), [])
 
     def test_valid_mechanical_checks_receipt_requires_exact_true_flags(self):
-        from factonio.verification import valid_mechanical_checks_receipt
+        from factonio.verification.panel import valid_mechanical_checks_receipt
 
         self.assertTrue(valid_mechanical_checks_receipt({**GOOD_RECEIPT, "scripts_passed": 0, "custom_ok": True}))
         for value in self.MALFORMED:
@@ -1335,7 +1335,7 @@ class TestStrictMechanicalChecksFlagHardening(unittest.TestCase):
         self.assertFalse(valid_mechanical_checks_receipt({**GOOD_RECEIPT, "count": False}))
 
     def test_fast_path_mechanical_checks_reasons_name_every_failed_flag(self):
-        from factonio.formal_verification import MECHANICAL_CHECKS_FLAGS, _mechanical_checks_reasons
+        from factonio.verification.formal import MECHANICAL_CHECKS_FLAGS, _mechanical_checks_reasons
 
         good = {**GOOD_RECEIPT, **dict.fromkeys(MECHANICAL_CHECKS_FLAGS, True)}
         self.assertEqual(_mechanical_checks_reasons({**good, "scripts_passed": 0}), [])
@@ -1449,13 +1449,13 @@ class TestMechanicalOnlyStatusHardening(unittest.TestCase):
 
 class TestOverlapRebasePolicyVocabularyHardening(unittest.TestCase):
     def test_pinned_overlap_rebase_policies(self):
-        from factonio import vocabulary
+        from factonio.foundation import vocabulary
 
         self.assertEqual(vocabulary.OVERLAP_REBASE_POLICIES, ("strict", "conflicts_only"))
         self.assertIsInstance(vocabulary.OVERLAP_REBASE_POLICIES, tuple)
 
     def test_pinned_merge_methods(self):
-        from factonio import vocabulary
+        from factonio.foundation import vocabulary
 
         self.assertEqual(vocabulary.MERGE_METHODS, ("squash", "merge", "rebase"))
         self.assertIsInstance(vocabulary.MERGE_METHODS, tuple)
@@ -1463,7 +1463,7 @@ class TestOverlapRebasePolicyVocabularyHardening(unittest.TestCase):
 
 class TestQuintVocabularyHardening(unittest.TestCase):
     def test_pinned_quint_constants(self):
-        from factonio import vocabulary
+        from factonio.foundation import vocabulary
 
         self.assertEqual(vocabulary.QUINT_PACKAGE, "@informalsystems/quint@0.35.0")
         self.assertEqual(vocabulary.QUINT_BACKEND, "typescript")
@@ -1472,7 +1472,7 @@ class TestQuintVocabularyHardening(unittest.TestCase):
                          ("full", "mechanical_only"))
 
     def test_historical_names_and_presence_checked_lookup(self):
-        from factonio import vocabulary
+        from factonio.foundation import vocabulary
 
         self.assertEqual(vocabulary.MECHANICAL_VERIFY_DECISIONS, ("mechanical_verify", "deterministic_verify"))
         self.assertEqual(vocabulary.BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY, ("mechanical_only", "layer_a_deterministic"))
@@ -1487,7 +1487,7 @@ class TestGlossaryAliasHardening(unittest.TestCase):
     """Glossary read-compat aliases (`vocabulary`), `validate_unit_slug` and canonical evidence keys."""
 
     def test_phase_normalizers_exact_outputs_and_rejections(self):
-        from factonio import vocabulary as v
+        from factonio.foundation import vocabulary as v
 
         self.assertEqual(v.normalize_phase("implement"), "build")
         self.assertEqual(v.normalize_phase(" Verify "), "verify")
@@ -1509,7 +1509,7 @@ class TestGlossaryAliasHardening(unittest.TestCase):
                 fn(bad)
 
     def test_filter_values_and_canonical_names(self):
-        from factonio import vocabulary as v
+        from factonio.foundation import vocabulary as v
 
         self.assertEqual(v.trail_phase_filter_values(" BUILD "), ("build", "implement"))
         self.assertEqual(v.trail_phase_filter_values("verify-blackbox"), ("verify-behavior", "verify-blackbox"))
@@ -1518,7 +1518,7 @@ class TestGlossaryAliasHardening(unittest.TestCase):
         self.assertEqual(v.canonical_glossary_phase("Define"), "Define")
 
     def test_validate_unit_slug_boundaries(self):
-        from factonio.validators import validate_unit_slug
+        from factonio.foundation.validators import validate_unit_slug
 
         self.assertEqual(validate_unit_slug("A1-b"), "a1-b")
         self.assertEqual(validate_unit_slug("z" * 64), "z" * 64)
@@ -1531,7 +1531,7 @@ class TestGlossaryAliasHardening(unittest.TestCase):
             validate_unit_slug("a b", field="slug")
 
     def test_parse_unit_slug_and_lane_units(self):
-        from factonio.verification import panel_lane, parse_unit_slug, summarize_panel
+        from factonio.verification.panel import panel_lane, parse_unit_slug, summarize_panel
 
         self.assertEqual(parse_unit_slug("x\n- Unit: `u-1`\ny"), "u-1")
         self.assertEqual(parse_unit_slug("- Unit: u-1"), "u-1")
@@ -1545,7 +1545,7 @@ class TestGlossaryAliasHardening(unittest.TestCase):
         self.assertIsNone(summarize_panel("vp_x", [{**lane, "unit": None}])["unit"])
 
     def test_canonical_classification(self):
-        from factonio.verification import classify_phase
+        from factonio.verification.panel import classify_phase
 
         self.assertEqual(classify_phase({"skills": ["factonio:verify-code"]}), "verify-code")
         self.assertEqual(classify_phase({"skills": ["factonio:verify-behavior"]}), "verify-behavior")
@@ -1555,7 +1555,7 @@ class TestGlossaryAliasHardening(unittest.TestCase):
         self.assertEqual(classify_phase({"title": "[build] x"}), "build")
 
     def test_canonical_evidence_keys(self):
-        from factonio import verification as ver
+        from factonio.verification import panel as ver
 
         ok = {"branch": "b", "base_branch": "m", "head_sha": SHA}
         self.assertTrue(ver._mechanical_checks_row_matches(ok, branch="b", base_branch="m", sha=SHA))
@@ -1576,7 +1576,7 @@ class TestGlossaryAliasHardening(unittest.TestCase):
     def test_spawn_verify_rows_dispatches_unwindowed_or_to_the_patched_seam(self):
         from unittest import mock
 
-        from factonio import verification as ver
+        from factonio.verification import panel as ver
 
         trail_db = Path("/nonexistent/trail.db")
         with mock.patch.object(ver, "query_decisions_by_name_safe", return_value=["r"]) as by_name, \
@@ -1622,7 +1622,7 @@ class TestUnitRetryClosureHardening(unittest.TestCase):
         return card
 
     def test_summarize_unit_retries_exact_counts(self):
-        from factonio.verification import summarize_unit_retries
+        from factonio.verification.panel import summarize_unit_retries
 
         tasks = [self._card("a", unit="u"), self._card("b", unit="u"), self._card("c", unit="u", status="cancelled"),
                  self._card("d", unit="u", status="Cancelled"), self._card("e", skill="factonio:verify-diff", unit="u")]
@@ -1649,7 +1649,7 @@ class TestUnitRetryClosureHardening(unittest.TestCase):
                          {"z": 0})
 
     def test_check_unit_retry_budget_boundaries(self):
-        from factonio.verification import check_unit_retry_budget as check
+        from factonio.verification.panel import check_unit_retry_budget as check
 
         self.assertEqual(check(None, 0), (True, ""))
         self.assertEqual(check({"executions": 0}, 0), (True, ""))
@@ -1664,7 +1664,7 @@ class TestUnitRetryClosureHardening(unittest.TestCase):
                          "Retry budget exhausted: 2 of 2 retries used; another Build would be retry 3.")
 
     def test_classify_phase_from_card(self):
-        from factonio.verification import classify_phase_from_card as cls
+        from factonio.verification.panel import classify_phase_from_card as cls
 
         self.assertEqual(cls({"phase": "implement"}), "build")
         self.assertEqual(cls({"phase": "other", "title": "[define] x"}), "define")
@@ -1672,7 +1672,7 @@ class TestUnitRetryClosureHardening(unittest.TestCase):
         self.assertEqual(cls({"title": "x"}), "other")
 
     def test_workstream_closure_boundaries(self):
-        from factonio.verification import evaluate_workstream_closure as close
+        from factonio.verification.panel import evaluate_workstream_closure as close
 
         pr = {"repo": "A/B", "number": 1}
         done = self._card("a", pr=pr)
@@ -1715,8 +1715,8 @@ class TestUnitRetryClosureHardening(unittest.TestCase):
         self.assertEqual(close("investigate", [*defines, done], [], report_exists=True)["units_total"], 0)
 
     def test_validator_diagnostics_scrub_holdout_references(self):
-        from factonio import validators
-        from factonio.vocabulary import contains_holdout_reference
+        from factonio.foundation import validators
+        from factonio.foundation.vocabulary import contains_holdout_reference
 
         deep: Any = "x"
         for _ in range(9):
@@ -1739,7 +1739,7 @@ class TestUnitRetryClosureHardening(unittest.TestCase):
 
 class TestCacheEnvAndRegenerableDirsHardening(unittest.TestCase):
     def test_cache_env_key_blocks_names_prefixes_suffixes_and_secret_markers(self):
-        from factonio import validators as v
+        from factonio.foundation import validators as v
 
         for ok in ("PIP_CACHE_DIR", "A", "A" * 64, "X1_"):
             self.assertEqual(v.validate_cache_env_key(ok), ok)
@@ -1755,7 +1755,7 @@ class TestCacheEnvAndRegenerableDirsHardening(unittest.TestCase):
             v.validate_cache_env_key("HOLDOUT_CACHE")
 
     def test_cache_env_templates_are_cache_dir_relative(self):
-        from factonio import validators as v
+        from factonio.foundation import validators as v
 
         seg = "a" * 128
         for ok in ("{cache_dir}", "{cache_dir}/pip", "{cache_dir}/a/.b_c-d", f"{{cache_dir}}/{seg}/{'b' * 127}"):
@@ -1770,7 +1770,7 @@ class TestCacheEnvAndRegenerableDirsHardening(unittest.TestCase):
     def test_cache_env_mapping_bounds_and_copy(self):
         from types import MappingProxyType
 
-        from factonio import validators as v
+        from factonio.foundation import validators as v
 
         env = {f"K{i}": "{cache_dir}" for i in range(v.MAX_CACHE_ENV_ENTRIES)}
         self.assertEqual(list(v.validate_cache_env(MappingProxyType(env))), list(env))
@@ -1782,8 +1782,8 @@ class TestCacheEnvAndRegenerableDirsHardening(unittest.TestCase):
             v.validate_cache_env({"OK": "x"})
 
     def test_regenerable_dirs_are_normalized_and_never_protected(self):
-        from factonio import validators as v
-        from factonio.vocabulary import contains_holdout_reference
+        from factonio.foundation import validators as v
+        from factonio.foundation.vocabulary import contains_holdout_reference
 
         for ok in ("build", "vendor/bundle", ".gradle", ".github", "a" * 128 + "/" + "b" * 127):
             self.assertEqual(v.validate_regenerable_dir(ok), ok)
@@ -1803,14 +1803,14 @@ class TestCacheEnvAndRegenerableDirsHardening(unittest.TestCase):
 
 class TestStackPackRegistryHardening(unittest.TestCase):
     def _pack(self, pack_id: str = "jvm") -> Any:
-        from factonio.registries import STACK_PACK_REGISTRY
+        from factonio.foundation.registries import STACK_PACK_REGISTRY
 
         return STACK_PACK_REGISTRY.get(pack_id)
 
     def test_register_once_returns_an_equal_record_and_refuses_a_different_one(self):
         import dataclasses
 
-        from factonio.registries import Registry
+        from factonio.foundation.registries import Registry
 
         reg: Registry[Any] = Registry("stack_pack", id_re=re.compile(r"[a-z_]+"))
         first = reg.register_once("js_ts", self._pack("js_ts"))
@@ -1822,7 +1822,7 @@ class TestStackPackRegistryHardening(unittest.TestCase):
             reg.register("a1", first)
 
     def test_validate_stack_pack_accepts_every_builtin_pack(self):
-        from factonio.registries import STACK_PACK_REGISTRY, validate_stack_pack
+        from factonio.foundation.registries import STACK_PACK_REGISTRY, validate_stack_pack
 
         for _, pack in STACK_PACK_REGISTRY.items():
             self.assertIs(validate_stack_pack(pack), pack)
@@ -1831,8 +1831,8 @@ class TestStackPackRegistryHardening(unittest.TestCase):
     def test_validate_stack_pack_rejects_each_malformed_field(self):
         import dataclasses
 
-        from factonio.ports import StackHookDefault
-        from factonio.registries import validate_stack_pack
+        from factonio.foundation.ports import StackHookDefault
+        from factonio.foundation.registries import validate_stack_pack
 
         pack = self._pack()
         hook = pack.default_hooks[0]
@@ -1866,7 +1866,7 @@ class TestStackPackRegistryHardening(unittest.TestCase):
         self.assertIs(validate_stack_pack(longest), longest)
 
     def test_merge_stack_pack_metadata_validates_present_manifest_keys(self):
-        from factonio.registries import merge_stack_pack_metadata
+        from factonio.foundation.registries import merge_stack_pack_metadata
 
         go = merge_stack_pack_metadata(["go"], {})
         self.assertEqual(go, {"cache_env": {"GOCACHE": "{cache_dir}/go-build", "GOMODCACHE": "{cache_dir}/go-mod"},
@@ -1881,7 +1881,7 @@ class TestStackPackRegistryHardening(unittest.TestCase):
 
 class TestEnvRunnerFoundationHardening(unittest.TestCase):
     def test_runner_path_tool_and_container_validators(self):
-        from factonio import validators as v
+        from factonio.foundation import validators as v
 
         self.assertEqual(v.validate_runner_rel_path("a/.mise.toml"), "a/.mise.toml")
         self.assertEqual(v.validate_runner_rel_path("x.yml", allowed_suffixes=(".json", ".yml")), "x.yml")
@@ -1905,7 +1905,7 @@ class TestEnvRunnerFoundationHardening(unittest.TestCase):
                 v.validate_container_abs_path(bad, "c")
 
     def test_env_runner_config_freezes_options_and_thaws_canonically(self):
-        from factonio.ports import EnvCommandResult, EnvRunnerConfig
+        from factonio.foundation.ports import EnvCommandResult, EnvRunnerConfig
 
         cfg = EnvRunnerConfig("mise", {"tools": ("a@1",), "m": {"k": ("x",)}})
         self.assertEqual(cfg.to_dict(), {"runner": "mise", "tools": ["a@1"], "m": {"k": ["x"]}})
@@ -1926,8 +1926,8 @@ class TestEnvRunnerFoundationHardening(unittest.TestCase):
     def test_validate_runtime_config_fails_closed(self):
         from unittest import mock
 
-        from factonio.ports import EnvRunnerConfig
-        from factonio.registries import Registry, validate_runtime_config
+        from factonio.foundation.ports import EnvRunnerConfig
+        from factonio.foundation.registries import Registry, validate_runtime_config
 
         self.assertEqual(validate_runtime_config({"runner": "host"}), EnvRunnerConfig("host"))
         with self.assertRaisesRegex(ValueError, "^runtime must be a mapping with a 'runner' key$"):
@@ -1939,7 +1939,7 @@ class TestEnvRunnerFoundationHardening(unittest.TestCase):
         liar: Registry[Any] = Registry("env_runner")
         liar.register("liar", mock.Mock(validate_config=mock.Mock(return_value=EnvRunnerConfig("host"))))
         for registry, error in ((liar, ValueError), (Registry("env_runner"), RuntimeError)):
-            with mock.patch("factonio.registries.ENV_RUNNER_REGISTRY", registry), self.assertRaises(error):
+            with mock.patch("factonio.foundation.registries.ENV_RUNNER_REGISTRY", registry), self.assertRaises(error):
                 validate_runtime_config({"runner": "liar"})
 
 

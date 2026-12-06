@@ -1,21 +1,21 @@
 {
   "schema_version": 1,
-  "package_alias": "factonio",
+  "source_root": "src",
   "min_kill_rate": 80,
   "max_mutants": 60,
   "workers": 4,
   "per_mutant_timeout_s": 20,
   "targets": [
-    {"path": "ports.py", "tests": ["tests.test_mutation_hardening"]},
-    {"path": "registries.py", "tests": ["tests.test_mutation_hardening"]},
-    {"path": "validators.py", "tests": ["tests.test_mutation_hardening"]},
-    {"path": "vocabulary.py", "tests": ["tests.test_mutation_hardening"]},
-    {"path": "verification.py", "tests": ["tests.test_mutation_hardening"]},
-    {"path": "formal_verification.py", "tests": ["tests.test_mutation_hardening_core"]},
-    {"path": "harness_profiles.py", "tests": ["tests.test_mutation_hardening_core", "tests.test_mutation_hardening_profiles"]},
-    {"path": "trail/render.py", "tests": ["tests.test_mutation_hardening_core"]},
-    {"path": "harness/schema.py", "tests": ["tests.test_mutation_hardening_core", "tests.test_mutation_hardening_profiles"]},
-    {"path": "harness/markdown.py", "tests": ["tests.test_mutation_hardening_core"]},
-    {"path": "summaries/core.py", "tests": ["tests.test_mutation_hardening_core"]}
+    {"path": "src/factonio/foundation/ports.py", "tests": ["tests.test_mutation_hardening"]},
+    {"path": "src/factonio/foundation/registries.py", "tests": ["tests.test_mutation_hardening"]},
+    {"path": "src/factonio/foundation/validators.py", "tests": ["tests.test_mutation_hardening"]},
+    {"path": "src/factonio/foundation/vocabulary.py", "tests": ["tests.test_mutation_hardening"]},
+    {"path": "src/factonio/verification/panel.py", "tests": ["tests.test_mutation_hardening"]},
+    {"path": "src/factonio/verification/formal.py", "tests": ["tests.test_mutation_hardening_core"]},
+    {"path": "src/factonio/harness/profiles.py", "tests": ["tests.test_mutation_hardening_core", "tests.test_mutation_hardening_profiles"]},
+    {"path": "src/factonio/trail/render.py", "tests": ["tests.test_mutation_hardening_core"]},
+    {"path": "src/factonio/harness/schema.py", "tests": ["tests.test_mutation_hardening_core", "tests.test_mutation_hardening_profiles"]},
+    {"path": "src/factonio/harness/markdown.py", "tests": ["tests.test_mutation_hardening_core"]},
+    {"path": "src/factonio/summaries/core.py", "tests": ["tests.test_mutation_hardening_core"]}
   ]
 }

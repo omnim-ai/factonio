@@ -16,13 +16,13 @@ from unittest import mock
 from tests._env import PLUGIN_ROOT
 from tests.contracts.stack_pack_contract import PACK_DIR, StackPackContract, yaml_loaders
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
-from factonio import harness_profiles as hp  # noqa: E402
+from factonio.harness import profiles as hp  # noqa: E402
 from factonio.adapters import stacks  # noqa: E402
-from factonio.ports import StackHookDefault, StackPack  # noqa: E402
-from factonio.registries import STACK_PACK_REGISTRY, Registry  # noqa: E402
+from factonio.foundation.ports import StackHookDefault, StackPack  # noqa: E402
+from factonio.foundation.registries import STACK_PACK_REGISTRY, Registry  # noqa: E402
 
 BUILTIN_IDS = ("python", "js_ts", "go", "rust", "jvm", "dotnet", "ruby", "php", "elixir", "cpp", "generic")
 
@@ -69,7 +69,7 @@ class TestBuiltinStackPackLoader(unittest.TestCase):
         code = ("import sys, types, importlib; pkg = types.ModuleType('_sp'); pkg.__path__ = [sys.argv[1]]; "
                 "sys.modules['_sp'] = pkg; s = importlib.import_module('_sp.adapters.stacks'); "
                 "print(s._yaml_loader() is s.parse_stack_pack_yaml, len(s.load_builtin_stack_packs()))")
-        proc = subprocess.run([sys.executable, "-S", "-I", "-c", code, str(PLUGIN_ROOT)], capture_output=True,
+        proc = subprocess.run([sys.executable, "-S", "-I", "-c", code, str(PLUGIN_ROOT / "src" / "factonio")], capture_output=True,
                               text=True, timeout=60, check=False)
         self.assertEqual((proc.returncode, proc.stdout.strip()), (0, "True 11"), proc.stderr)
 
@@ -162,9 +162,10 @@ class TestRegistryDerivedHarnessProfiles(unittest.TestCase):
                 hp.detect_stack_profiles(["python"], set())
 
     def test_pure_core_reads_packs_without_io_imports(self) -> None:
-        tree = ast.parse((PLUGIN_ROOT / "harness_profiles.py").read_text(encoding="utf-8"))
+        tree = ast.parse((PLUGIN_ROOT / "src/factonio/harness/profiles.py").read_text(encoding="utf-8"))
         imported = {a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
-        imported |= {n.module.split(".")[0] for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module}
+        imported |= {n.module.removeprefix("foundation.").split(".")[0] for n in ast.walk(tree)
+                     if isinstance(n, ast.ImportFrom) and n.module}
         self.assertEqual(imported & {"os", "pathlib", "io", "subprocess", "yaml", "hermes_yaml", "adapters"}, set())
         self.assertIn("registries", imported)
 

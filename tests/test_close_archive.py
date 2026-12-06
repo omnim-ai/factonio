@@ -19,8 +19,8 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 REPO = "acme/sample"
 WS = "acme-sample-ws"
@@ -907,7 +907,7 @@ class TestCloseViaForge(_Base):
 
     def _gl_close(self, state: Any = "open", outcome: Any = None, **kw: Any) -> tuple[dict[str, Any], mock.Mock, mock.Mock]:
         from factonio.adapters.forges.gitlab import GitLabForgeAdapter
-        from factonio.ports import ChangeState, CloseChangeResult
+        from factonio.foundation.ports import ChangeState, CloseChangeResult
         from factonio.repos import close_pr
 
         live = state if isinstance(state, Exception) else ChangeState(
@@ -931,7 +931,7 @@ class TestCloseViaForge(_Base):
         self.assertEqual((ev["change_id"], ev["change_closed"], ev["url"]), (3, True, self.MR))
 
     def test_already_closed_with_delete_branch_settles_only_once_the_branch_is_gone(self):
-        from factonio.ports import CloseChangeResult
+        from factonio.foundation.ports import CloseChangeResult
 
         kept = CloseChangeResult(ok=True, change_id=3, closed=False, already_closed=True,
                                  error="already closed, but glab api branch failed: 403 Forbidden")
@@ -948,7 +948,7 @@ class TestCloseViaForge(_Base):
                          (True, True, ["t_gl3"], 1), res)
 
     def test_already_closed_is_idempotent_with_zero_close_calls(self):
-        from factonio.ports import CloseChangeResult
+        from factonio.foundation.ports import CloseChangeResult
 
         res, _inspect, close = self._gl_close(state="closed")
         self.assertTrue(res["ok"], res)
@@ -958,7 +958,7 @@ class TestCloseViaForge(_Base):
         self.assertEqual((res["ok"], res["pr_already_closed"], res["state"], close.call_count), (True, True, "CLOSED", 1))
 
     def test_merged_and_forge_failures_refuse_or_error_and_archive_nothing(self):
-        from factonio.ports import CloseChangeResult, ForgeError
+        from factonio.foundation.ports import CloseChangeResult, ForgeError
 
         cases = (
             ({"state": "merged"}, (False, True), "already MERGED", 0),
@@ -980,7 +980,7 @@ class TestCloseViaForge(_Base):
                     branch_present: bool = True) -> tuple[dict[str, Any], list[tuple[str, str]]]:
         """`close_pr` through the real GitLab adapter close; only the ``glab`` transport is faked."""
         from factonio.adapters.forges.gitlab import GitLabForgeAdapter
-        from factonio.ports import ChangeState
+        from factonio.foundation.ports import ChangeState
         from factonio.repos import close_pr
 
         mr = {"iid": 3, "state": state, "sha": SHA, "source_project_id": 42, "source_branch": "feat/a"}
@@ -1099,7 +1099,7 @@ class TestResolvingResults(unittest.TestCase):
 
     def test_close_and_archive_results_resolve_escalations(self):
         from factonio.trail.audit import _RESOLVING_RESULTS
-        from factonio.vocabulary import CLOSE_CHANGE_REASONS
+        from factonio.foundation.vocabulary import CLOSE_CHANGE_REASONS
 
         self.assertEqual(CLOSE_CHANGE_REASONS, ("superseded", "abandoned"))
         self.assertTrue({"superseded", "abandoned", "archived"} <= _RESOLVING_RESULTS)
@@ -1117,7 +1117,7 @@ class _Ctx:
 
 
 def _cli(*argv: str) -> tuple[int, str, str]:
-    from factonio.commands import register_cli
+    from factonio.entrypoints.commands import register_cli
 
     ctx = _Ctx()
     register_cli(ctx, PLUGIN_ROOT)
@@ -1179,7 +1179,7 @@ class TestOrchestratorGuardrail(unittest.TestCase):
 
     def test_no_new_llm_tool(self):
         plugin_yaml = (PLUGIN_ROOT / "plugin.yaml").read_text(encoding="utf-8")
-        tools = (PLUGIN_ROOT / "agent_tools.py").read_text(encoding="utf-8")
+        tools = (PLUGIN_ROOT / "src/factonio/entrypoints/agent_tools.py").read_text(encoding="utf-8")
         for name in ("factonio_close_pr", "factonio_archive"):
             self.assertNotIn(name, plugin_yaml)
             self.assertNotIn(name, tools)

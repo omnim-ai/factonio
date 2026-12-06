@@ -53,7 +53,7 @@ PUBLIC = {
 }
 # Names the former ``orchestrator.py`` imported from other factonio modules; still importable from the facade.
 LEGACY_REEXPORTS = {
-    "config": (
+    "config.config": (
         "PLUGIN_ID", "WORKER_PROFILE", "WORKSTREAM_MODES", "acceptance_file_path", "design_dir_path", "get_repo",
         "get_root_hermes_home_path", "holdout_dir_path", "investigation_report_path", "kanban_spawn_lock",
         "list_repos", "load_settings", "repro_dir_path", "resolve_default_gate_verify_on_ci",
@@ -61,18 +61,18 @@ LEGACY_REEXPORTS = {
         "resolve_gate_verify_on_ci", "resolve_phase_model", "resolve_publish_policy", "resolve_repo_max_retries",
         "resolve_rigor", "resolve_verify_panel", "run_data_dir", "spec_file_path",
     ),
-    "formal_verification": (
+    "verification.formal": (
         "build_mechanical_verify_evidence", "ci_pre_gate_required", "derive_fast_path_from_receipt",
         "evaluate_ci_pre_gate", "evaluate_verification_fast_path", "mechanical_verify_blocking_reasons",
         "validate_mechanical_verify_receipt",
     ),
-    "git_cli": ("run_git",),
+    "foundation.git_cli": ("run_git",),
     "harness": (
         "DEFAULT_HOOK_TIMEOUT", "HARNESS_DIR_NAME", "HOOK_KINDS", "REQUIRED_SECTIONS", "VERIFY_MD_NAME",
         "discover_harness", "normalize_setup_receipt", "resolve_holdout_scope", "run_mechanical_verify_local",
     ),
     "metrics": ("capture_metrics_snapshot", "merged_prs_from_trail", "thread_cards", "workstream_modes_from_trail"),
-    "store_kanban": (
+    "foundation.store_kanban": (
         "auto_subscribe_task", "find_idempotent_task", "query_workstream_cards", "resolve_calling_session_id",
         "resolve_kanban_db_path",
     ),
@@ -81,18 +81,18 @@ LEGACY_REEXPORTS = {
         "LiveCheckTracker", "contains_holdout_reference", "find_mechanical_verify_receipt", "log_decision",
         "query_decisions", "recall_decisions", "record_transition", "render_recall_markdown", "scrub_public",
     ),
-    "validators": (
+    "foundation.validators": (
         "is_full_sha", "make_workstream", "require_clean_str", "safe_workstream_dirname", "stamp_token",
         "validate_branch_field", "validate_default_branch", "validate_full_sha", "validate_git_ref_name",
         "validate_pr_number", "validate_unit_slug",
     ),
-    "verification": (
+    "verification.panel": (
         "BEHAVIOR_CHECK_MODE_FULL", "BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY", "aggregate_panel_verdicts",
         "card_targets", "check_unit_retry_budget", "evaluate_workstream_closure", "expected_panel_lane_ids",
         "load_panel_lanes", "parse_unit_slug", "parse_workstream_mode", "summarize_panel", "summarize_unit_retries",
         "valid_mechanical_checks_receipt",
     ),
-    "vocabulary": ("MECHANICAL_VERIFY_DECISION", "canonical_glossary_phase"),
+    "foundation.vocabulary": ("MECHANICAL_VERIFY_DECISION", "canonical_glossary_phase"),
 }
 LEGACY_STDLIB = {
     "inspect": "inspect", "json": "json", "logging": "logging", "os": "os", "re": "re", "stat": "stat",
@@ -103,7 +103,7 @@ SENTINEL = "orchestrator-seam-reached"
 
 
 def _tree(mod: str) -> ast.Module:
-    return ast.parse((PLUGIN_ROOT / "orchestrator" / f"{mod}.py").read_text(encoding="utf-8"))
+    return ast.parse((PLUGIN_ROOT / "src/factonio/orchestrator" / f"{mod}.py").read_text(encoding="utf-8"))
 
 
 def _is_facade_call(node: ast.AST) -> bool:
@@ -113,10 +113,10 @@ def _is_facade_call(node: ast.AST) -> bool:
 class TestFacadeSurface(unittest.TestCase):
     def test_monolith_is_gone_and_every_submodule_stays_small(self):
         self.assertFalse((PLUGIN_ROOT / "orchestrator.py").exists())
-        self.assertEqual(sorted(p.stem for p in (PLUGIN_ROOT / "orchestrator").glob("*.py")),
+        self.assertEqual(sorted(p.stem for p in (PLUGIN_ROOT / "src/factonio/orchestrator").glob("*.py")),
                          sorted((*SUBMODULES, "__init__")))
         for name in SUBMODULES:
-            lines = (PLUGIN_ROOT / "orchestrator" / f"{name}.py").read_text(encoding="utf-8").count("\n")
+            lines = (PLUGIN_ROOT / "src/factonio/orchestrator" / f"{name}.py").read_text(encoding="utf-8").count("\n")
             self.assertLess(lines, 600, name)
 
     def test_all_is_the_public_api_plus_legacy_reexports(self):
@@ -135,7 +135,10 @@ class TestFacadeSurface(unittest.TestCase):
             self.assertIs(getattr(orchestrator, name), getattr(owner, target), name)
 
     def test_legacy_reexports_are_the_source_objects(self):
-        from factonio import config, orchestrator, validators, verification
+        from factonio.config import config
+        from factonio import orchestrator
+        from factonio.foundation import validators
+        from factonio.verification import panel as verification
 
         for module_name, names in LEGACY_REEXPORTS.items():
             source = importlib.import_module(f"factonio.{module_name}")
@@ -349,7 +352,7 @@ class TestAlternatePackageRoot(unittest.TestCase):
 
         pkg_name = "_factonio_orchestrator_facade_probe"
         pkg = types.ModuleType(pkg_name)
-        pkg.__path__ = [str(PLUGIN_ROOT)]
+        pkg.__path__ = [str(PLUGIN_ROOT / "src" / "factonio")]
         sys.modules[pkg_name] = pkg
         try:
             alt = importlib.import_module(f"{pkg_name}.orchestrator")

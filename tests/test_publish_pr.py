@@ -40,8 +40,8 @@ from tests._repo_fixtures import (
     seed_local_verification,
 )
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 setUpModule, tearDownModule = start_legacy_gate_stub, stop_legacy_gate_stub
 
@@ -63,7 +63,7 @@ def _publish_rows() -> list[dict]:
 class TestPublishPolicyConfig(unittest.TestCase):
     def test_defaults_and_manifest_schema(self):
         import hermes_yaml as yaml
-        from factonio.config import DEFAULT_SETTINGS, PUBLISH_POLICIES
+        from factonio.config.config import DEFAULT_SETTINGS, PUBLISH_POLICIES
 
         self.assertEqual(PUBLISH_POLICIES, ("auto", "ask"))
         self.assertEqual(DEFAULT_SETTINGS["default_publish_policy"], "ask")
@@ -73,7 +73,7 @@ class TestPublishPolicyConfig(unittest.TestCase):
         self.assertIn("factonio_publish_change", manifest["provides_tools"])
 
     def test_resolution_precedence(self):
-        from factonio.config import resolve_publish_policy, save_settings
+        from factonio.config.config import resolve_publish_policy, save_settings
 
         with isolated_hermes_home() as home:
             self.assertEqual(resolve_publish_policy(), "ask")
@@ -92,7 +92,7 @@ class TestPublishPolicyConfig(unittest.TestCase):
             self.assertEqual(resolve_publish_policy(repo_slug="nope-missing"), "ask")
 
     def test_invalid_values_raise(self):
-        from factonio.config import resolve_publish_policy, save_settings
+        from factonio.config.config import resolve_publish_policy, save_settings
 
         with isolated_hermes_home():
             for kwargs in ({"override": "always"}, {"override": ""}, {"repo": {"publish_policy": "never"}},
@@ -105,7 +105,7 @@ class TestPublishPolicyConfig(unittest.TestCase):
 
 
     def test_explicit_null_or_empty_fails_closed_but_missing_key_inherits(self):
-        from factonio.config import list_repos, resolve_publish_policy, save_settings
+        from factonio.config.config import list_repos, resolve_publish_policy, save_settings
 
         with isolated_hermes_home() as home:
             for bad in (None, "", "  "):
@@ -147,7 +147,7 @@ class TestRepoPublishPolicy(unittest.TestCase):
                 _validate_publish_policy(bad)
 
     def test_add_defaults_explicit_and_readd_preserves(self):
-        from factonio.config import save_settings
+        from factonio.config.config import save_settings
 
         with isolated_hermes_home() as home:
             self.assertEqual(_register_stub(home)["repo"]["publish_policy"], "ask")
@@ -171,7 +171,7 @@ class TestRepoPublishPolicy(unittest.TestCase):
             self.assertFalse((home / "plugin-data" / "factonio" / "repos.json").exists())
 
     def test_add_fails_closed_on_persisted_null_or_empty(self):
-        from factonio.config import list_repos, save_settings
+        from factonio.config.config import list_repos, save_settings
 
         for bad in (None, ""):
             with self.subTest(config_yaml=bad), isolated_hermes_home() as home:
@@ -325,7 +325,7 @@ class TestPublishPr(unittest.TestCase):
             _commit(fx.local, {"y.txt": "y\n"}, "main moved")
             nocheckout = home / "dev" / "nocheckout"
             nocheckout.mkdir(parents=True)
-            from factonio.config import list_repos, save_settings
+            from factonio.config.config import list_repos, save_settings
 
             repos = list_repos()
             repos["acme-gone"] = {"slug": "acme-gone", "repo": "acme/gone", "path": str(nocheckout),
@@ -376,7 +376,7 @@ class TestPublishPr(unittest.TestCase):
             self.assertEqual({r["phase"] for r in rows}, {"publish"})
 
     def test_invalid_git_refs_refused_before_push(self):
-        from factonio.config import list_repos, save_settings
+        from factonio.config.config import list_repos, save_settings
 
         bad_refs = ("main~1", "main^1", "a@{b}", "@{-1}", "a:b", "main.", "/main", "main/", "main.lock",
                     "HEAD", "@", "a\\b", "a?b", "a*b", "a[b")
@@ -712,7 +712,7 @@ class TestPublishToolAndCli(unittest.TestCase):
 
     def test_tools_registered_with_manifest_parity(self):
         import hermes_yaml as yaml
-        from factonio.agent_tools import register_tools
+        from factonio.entrypoints.agent_tools import register_tools
 
         ctx = _FakeCtx()
         register_tools(ctx)
@@ -728,7 +728,7 @@ class TestPublishToolAndCli(unittest.TestCase):
         handler = ctx.tools["factonio_publish_change"]["handler"]
         args = {"repo": "acme/sample", "branch": "feat/x", "expected_head_sha": "a" * 40, "title": "T", "body": "B",
                 "draft": True, "card_id": "t_card"}
-        with mock.patch("factonio.agent_tools.publish_pr", return_value={"ok": True, "published": True}) as pub, \
+        with mock.patch("factonio.entrypoints.agent_tools.publish_pr", return_value={"ok": True, "published": True}) as pub, \
                 isolated_hermes_home(), mock.patch.dict(os.environ, {"HERMES_TENANT": "ten"}):
             res = json.loads(handler(args))
             with mock.patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_worker"}):
@@ -748,7 +748,7 @@ class TestPublishToolAndCli(unittest.TestCase):
         )
 
     def test_publish_tool_passes_raw_input_so_publish_pr_refuses(self):
-        from factonio.agent_tools import register_tools
+        from factonio.entrypoints.agent_tools import register_tools
 
         ctx = _FakeCtx()
         register_tools(ctx)
@@ -777,7 +777,7 @@ class TestPublishToolAndCli(unittest.TestCase):
             self.assertEqual(len(rows), len(cases))
             self.assertEqual({r["result"] for r in rows}, {"refused"})
 
-        with mock.patch("factonio.agent_tools.publish_pr", return_value={"ok": False}) as pub, isolated_hermes_home():
+        with mock.patch("factonio.entrypoints.agent_tools.publish_pr", return_value={"ok": False}) as pub, isolated_hermes_home():
             handler(dict(good))
         kw = pub.call_args.kwargs
         self.assertEqual((kw["base_branch"], kw["remote"]), (None, "origin"))
@@ -804,7 +804,7 @@ class TestPublishToolAndCli(unittest.TestCase):
             code, _, _ = _run_cli("update", "acme/sample", "--publish-policy", "always")
             self.assertNotEqual(code, 0)
 
-            from factonio.config import list_repos, save_settings
+            from factonio.config.config import list_repos, save_settings
 
             repos = list_repos()
             repos["acme-sample"].pop("publish_policy")
@@ -846,7 +846,7 @@ class TestPublishToolAndCli(unittest.TestCase):
             self.assertEqual(_store(home)["acme-other"]["publish_policy"], "ask")
 
     def test_publish_tool_refuses_non_bool_draft_and_surrogates(self):
-        from factonio.agent_tools import register_tools
+        from factonio.entrypoints.agent_tools import register_tools
 
         with isolated_hermes_home() as home, _git_env():
             fx = PublishFixture(home)
@@ -876,7 +876,7 @@ class TestPublishToolAndCli(unittest.TestCase):
             self.assertEqual(len(_publish_rows()), len(cases))
 
     def test_publish_tool_and_cli_refuse_nul_bodies_and_titles(self):
-        from factonio.agent_tools import register_tools
+        from factonio.entrypoints.agent_tools import register_tools
 
         with isolated_hermes_home() as home, _git_env():
             fx = PublishFixture(home)
@@ -921,7 +921,7 @@ class TestPublishToolAndCli(unittest.TestCase):
             self.assertEqual({r["result"] for r in rows}, {"refused"})
 
     def test_cli_add_and_list_fail_closed_on_null_or_empty_policy(self):
-        from factonio.config import list_repos, save_settings
+        from factonio.config.config import list_repos, save_settings
 
         stub_remote = {"repo": "acme/sample", "url": "https://github.com/acme/sample", "default_branch": "main",
                        "required_checks": [], "has_required_checks": False}
@@ -1021,7 +1021,7 @@ class TestCompletionContract(unittest.TestCase):
                 _completion_contract_for_repo({**base, "ci_contract": "github", "publish_policy": "sometimes"})
 
     def test_legacy_record_inherits_global_default(self):
-        from factonio.config import save_settings
+        from factonio.config.config import save_settings
         from factonio.orchestrator import _completion_contract_for_repo
 
         legacy = {"repo": "acme/svc", "slug": "acme-svc", "ci_contract": "github"}
@@ -1687,7 +1687,7 @@ class TestLocalTargetMetrics(unittest.TestCase):
                     self.assertEqual(payload["settings_merge_method"], "squash")
 
     def test_implementation_handoff_local_target_and_settings_policy(self):
-        from factonio.config import save_settings
+        from factonio.config.config import save_settings
         from factonio.metrics import thread_cards
         from factonio.orchestrator import spawn_build_card, workstream_status
 

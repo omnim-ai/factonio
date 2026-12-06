@@ -8,8 +8,8 @@ import unittest
 
 from tests._env import PLUGIN_ROOT
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 SKILL = "skills/verify-behavior/SKILL.md"
 REF = "skills/verify-behavior/references/harness-and-verdict-reference.md"
@@ -99,7 +99,7 @@ class TestHermesHomeGate(unittest.TestCase):
 
 class TestBehaviorSkillBudgetAndGlossary(unittest.TestCase):
     def test_skill_keeps_headroom(self):
-        from factonio.eval_skills import measure_skill_bloat
+        from factonio.evals.eval_skills import measure_skill_bloat
 
         res = measure_skill_bloat(PLUGIN_ROOT / SKILL)
         self.assertEqual(res["status"], "ok", res)

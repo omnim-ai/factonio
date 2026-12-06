@@ -8,8 +8,9 @@ Pure stdlib (Python 3.12+). Operators (never inside annotations, nor the test an
 
 The manifest (`--manifest`, `FACTONIO_MUTATION_MANIFEST`, default `.factonio/mutation_manifest.json`) lists
 `targets` (`{"path": "pkg/mod.py", "tests": ["tests.test_mod"]}`) plus defaults for `min_kill_rate`,
-`max_mutants`, `workers` and `per_mutant_timeout_s`; `package_alias` names a symlink to `--root` placed on
-`PYTHONPATH` so `import <alias>.mod` works from any checkout directory name.
+`max_mutants`, `workers` and `per_mutant_timeout_s`; `source_root` (a repo-relative directory, e.g. `src`) is put
+on `PYTHONPATH` so `import <pkg>.mod` resolves inside the checkout, else `package_alias` names a symlink to `--root`
+placed on `PYTHONPATH` so `import <alias>.mod` works from any checkout directory name.
 
 Scope: with `changed_only` (default) only functions touched since `merge-base(FACTONIO_BASE_REF, HEAD)`
 (default `HEAD`: working-tree edits) plus changed module-level lines and untracked target files are mutated, so
@@ -325,6 +326,18 @@ def _target(raw: Any, idx: int, root: Path) -> dict[str, Any]:
     return {"path": path, "tests": list(tests)}
 
 
+def _source_root(value: Any, root: Path) -> Optional[str]:
+    """Optional `source_root`: an existing directory under ``root`` named by a canonical repo-relative path."""
+    if value is None:
+        return None
+    bad = not isinstance(value, str) or not value or value.startswith("/") or value.endswith("/")
+    bad = bad or any(seg in ("", ".", "..") or seg != seg.strip() for seg in str(value).split("/"))
+    bad = bad or any(ch in _PATH_FORBIDDEN_CHARS or ch.isspace() for ch in str(value))
+    if bad or not (root / value).is_dir() or (root / value).is_symlink():
+        raise ConfigError(f"source_root must be an existing repo-relative directory; got {value!r}")
+    return value
+
+
 def load_manifest(path: Path, root: Path) -> dict[str, Any]:
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -341,6 +354,7 @@ def load_manifest(path: Path, root: Path) -> dict[str, Any]:
     return {
         "targets": [_target(raw, i, root) for i, raw in enumerate(targets)],
         "package_alias": alias,
+        "source_root": _source_root(data.get("source_root"), root),
         "min_kill_rate": _kill_rate(data.get("min_kill_rate", 80), "min_kill_rate"),
         "max_mutants": _positive_int(data.get("max_mutants", 50), "max_mutants"),
         "workers": _positive_int(data.get("workers", 4), "workers"),
@@ -418,11 +432,13 @@ def build_overlay(tmp: Path, root: Path, alias: Optional[str]) -> None:
         (tmp / alias).symlink_to(root, target_is_directory=True)
 
 
-def mutant_env(tmp: Path, target: Optional[Path] = None, mutant: Optional[Path] = None) -> dict[str, str]:
+def mutant_env(tmp: Path, target: Optional[Path] = None, mutant: Optional[Path] = None, *,
+               source_dir: Optional[Path] = None) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if not k.startswith("FACTONIO_MUTANT_")}
     env.pop("HERMES_DELEGATED_CHILD_CONTEXT", None)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env["PYTHONPATH"] = os.pathsep.join(p for p in (str(tmp), env.get("PYTHONPATH")) if p)
+    source = str(source_dir) if source_dir is not None else None
+    env["PYTHONPATH"] = os.pathsep.join(p for p in (str(tmp), source, env.get("PYTHONPATH")) if p)
     if target is not None and mutant is not None:
         env.update(FACTONIO_MUTANT_FILE=os.path.realpath(target), FACTONIO_MUTANT_SOURCE=str(mutant))
     return env
@@ -465,20 +481,22 @@ def plan_mutants(root: Path, targets: list[dict[str, Any]],
     return planned
 
 
-def run_baseline(root: Path, tmp: Path, targets: list[dict[str, Any]], timeout: int) -> dict[str, Any]:
+def run_baseline(root: Path, tmp: Path, targets: list[dict[str, Any]], timeout: int, *,
+                 source_dir: Optional[Path] = None) -> dict[str, Any]:
     """Unmutated preflight: every distinct test command must pass before any mutant runs."""
     commands = list(dict.fromkeys(tuple(t["tests"]) for t in targets))
     results = [{"tests": list(tests), **run_target_tests(unittest_command(list(tests), failfast=False), root,
-                                                          mutant_env(tmp), timeout * 10)}
+                                                          mutant_env(tmp, source_dir=source_dir), timeout * 10)}
                for tests in commands]
     return {"ok": all(r["exit_code"] == 0 for r in results), "results": results}
 
 
-def evaluate_mutant(root: Path, tmp: Path, ident: int, item: dict[str, Any], timeout: int) -> dict[str, Any]:
+def evaluate_mutant(root: Path, tmp: Path, ident: int, item: dict[str, Any], timeout: int, *,
+                    source_dir: Optional[Path] = None) -> dict[str, Any]:
     site: Site = item["site"]
     mutant = tmp / f"mut_{ident}.py"
     mutant.write_text(apply_mutation(item["source"], site), encoding="utf-8")
-    env = mutant_env(tmp, root / item["target"]["path"], mutant)
+    env = mutant_env(tmp, root / item["target"]["path"], mutant, source_dir=source_dir)
     res = run_target_tests(unittest_command(item["target"]["tests"], failfast=True), root, env, timeout)
     mutant.unlink()
     return {"id": ident, "path": item["target"]["path"], "line": site.line, "op": site.op,
@@ -507,14 +525,16 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                               "mutants": []}
     with tempfile.TemporaryDirectory(prefix="factonio-mutation-") as scratch:
         tmp = Path(scratch)
-        build_overlay(tmp, root, settings["package_alias"])
+        source_dir = root / settings["source_root"] if settings["source_root"] else None
+        build_overlay(tmp, root, None if source_dir else settings["package_alias"])
         targets = list({m["target"]["path"]: m["target"] for m in selected}.values())
-        report["baseline"] = run_baseline(root, tmp, targets, settings["timeout"]) if selected else {"ok": True,
-                                                                                                    "results": []}
+        report["baseline"] = run_baseline(root, tmp, targets, settings["timeout"], source_dir=source_dir) \
+            if selected else {"ok": True, "results": []}
         if report["baseline"]["ok"] and selected:
             with ThreadPoolExecutor(max_workers=settings["workers"]) as pool:
                 report["mutants"] = list(pool.map(lambda pair: evaluate_mutant(root, tmp, pair[0], pair[1],
-                                                                               settings["timeout"]),
+                                                                               settings["timeout"],
+                                                                               source_dir=source_dir),
                                                   enumerate(selected)))
     report["summary"] = compute_summary((m["status"] for m in report["mutants"]),
                                         min_kill_rate=settings["min_kill_rate"], baseline_ok=report["baseline"]["ok"])

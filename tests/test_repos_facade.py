@@ -36,19 +36,19 @@ PUBLIC = {
 }
 # Names the former ``repos.py`` imported from other factonio modules; still importable from the facade.
 LEGACY_REEXPORTS = {
-    "config": (
+    "config.config": (
         "DESIGN_APPROVAL_POLICIES", "DESIGN_PROVIDERS", "MERGE_POLICIES", "PUBLISH_POLICIES", "RIGOR_LEVELS",
         "get_repo", "list_repos", "load_settings", "repos_store_lock", "resolve_publish_policy", "save_settings",
         "single_line",
     ),
-    "git_cli": ("git_err", "run_gh", "run_git"),
+    "foundation.git_cli": ("git_err", "run_gh", "run_git"),
     "metrics": ("capture_metrics_snapshot",),
-    "store_kanban": ("open_kanban_ro", "resolve_kanban_db_path"),
-    "validators": (
+    "foundation.store_kanban": ("open_kanban_ro", "resolve_kanban_db_path"),
+    "foundation.validators": (
         "OWNER_REPO_RE", "require_clean_str", "validate_branch_field", "validate_default_branch",
         "validate_full_sha", "validate_git_ref_name", "validate_pr_number",
     ),
-    "vocabulary": ("INACTIVE_CARD_STATUSES", "scrub_loosening_hints"),
+    "foundation.vocabulary": ("INACTIVE_CARD_STATUSES", "scrub_loosening_hints"),
 }
 LEGACY_STDLIB = (
     "Any", "Iterable", "Optional", "Path", "closing", "fnmatch", "json", "os", "re", "shutil", "sqlite3",
@@ -64,7 +64,7 @@ class TestFacadeSurface(unittest.TestCase):
     def test_monolith_is_gone_and_package_has_every_submodule(self):
         self.assertFalse((ROOT / "repos.py").exists())
         for name in ("__init__", *SUBMODULES):
-            self.assertTrue((ROOT / "repos" / f"{name}.py").is_file(), name)
+            self.assertTrue((ROOT / "src/factonio/repos" / f"{name}.py").is_file(), name)
 
     def test_public_names_are_exported_and_shared_with_their_owner(self):
         from factonio import repos
@@ -119,7 +119,7 @@ class TestFacadeSurface(unittest.TestCase):
         from factonio import repos
 
         for mod in SUBMODULES:
-            tree = ast.parse((ROOT / "repos" / f"{mod}.py").read_text(encoding="utf-8"))
+            tree = ast.parse((ROOT / "src/factonio/repos" / f"{mod}.py").read_text(encoding="utf-8"))
             bare = sorted({n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id in SEAMS})
             self.assertEqual(bare, [], mod)
             via = {

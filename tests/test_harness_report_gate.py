@@ -17,8 +17,8 @@ from typing import Any
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._harness_fixtures import _commit_all, _make_repo, _write, start_approval_stub
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio.harness import markdown as hm
 
@@ -120,7 +120,7 @@ class TestReportHookGate(unittest.TestCase):
             self.assertFalse(marker.exists())
 
     def test_missing_invalid_too_large_and_timed_out_reports_fail_closed(self):
-        from factonio.registries import REPORT_PARSER_REGISTRY
+        from factonio.foundation.registries import REPORT_PARSER_REGISTRY
 
         cap = REPORT_PARSER_REGISTRY.get("sarif").max_bytes
         with isolated_hermes_home() as home:
@@ -255,14 +255,14 @@ class TestEvaluateReport(unittest.TestCase):
     """Pure `reports.evaluate_report` / `report_text` and the report reasons `summarize_hook_results` names."""
 
     def _config(self, **thresholds: Any) -> Any:
-        from factonio.registries import validate_report_config
+        from factonio.foundation.registries import validate_report_config
 
         return validate_report_config({"parser": "mutation_v2", "path": "m.json", "thresholds": thresholds},
                                       hook_kind="mutation")
 
     def _summary(self, parser: str = "mutation_v2", findings: tuple[Any, ...] = (), count: int = 0,
                  **metrics: Any) -> Any:
-        from factonio.ports import ReportSummary
+        from factonio.foundation.ports import ReportSummary
 
         return ReportSummary(parser, {"mutation_score": 90.0, "pending_count": 0.0, "survived_count": 2.0,
                                       "no_coverage_count": 0.0, **metrics}, findings, max(count, len(findings)))
@@ -289,7 +289,7 @@ class TestEvaluateReport(unittest.TestCase):
 
     def test_foreign_parser_unpublished_threshold_and_missing_metric_fail_closed(self):
         from factonio.harness.reports import evaluate_report
-        from factonio.ports import ReportConfig, ReportSummary
+        from factonio.foundation.ports import ReportConfig, ReportSummary
 
         self.assertEqual(evaluate_report(self._config(), self._summary(parser="sarif"))["violations"],
                          ["report was parsed by 'sarif', not 'mutation_v2'"])
@@ -303,7 +303,7 @@ class TestEvaluateReport(unittest.TestCase):
 
     def test_findings_are_rescrubbed_single_lined_capped_and_counted(self):
         from factonio.harness.reports import MAX_REPORT_TEXT, evaluate_report, report_text
-        from factonio.ports import ReportFinding
+        from factonio.foundation.ports import ReportFinding
 
         findings = tuple(ReportFinding("rule\nx", "warning", "a holdout/s.md leak", "p\tq", 3) for _ in range(20))
         res = evaluate_report(self._config(), self._summary(findings=findings, count=99))

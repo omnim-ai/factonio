@@ -13,8 +13,8 @@ from unittest import mock
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
 # Allow importing the plugin package by name `factonio` during unit tests.
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 TOPIC_GUIDES = ("docs/pipeline.md", "docs/configuration.md", "docs/cli-and-tools.md", "docs/compatibility.md")
 
@@ -138,7 +138,7 @@ class TestPluginRegistration(unittest.TestCase):
             self.assertNotIn("factonio:update-readme-media", mgr._plugin_skills)
 
     def test_worker_sessions_register_only_the_read_and_log_tools(self):
-        from factonio.agent_tools import TOOL_SPECS, WORKER_SAFE_TOOLS, register_tools
+        from factonio.entrypoints.agent_tools import TOOL_SPECS, WORKER_SAFE_TOOLS, register_tools
 
         class Ctx:
             def __init__(self, profile: str = "") -> None:
@@ -173,7 +173,7 @@ class TestPluginRegistration(unittest.TestCase):
         import subprocess
         import tempfile
 
-        from factonio.commands import register_cli
+        from factonio.entrypoints.commands import register_cli
 
         class Ctx:
             def __init__(self) -> None:
@@ -321,7 +321,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
             self.assertIn(needle, text, f"{where} is missing {needle!r}")
 
     def test_define_skill_rigor_sections(self):
-        from factonio.eval_skills import score_skill_contract
+        from factonio.evals.eval_skills import score_skill_contract
 
         text = self._read("skills/define/SKILL.md")
         self._assert_all_in(text, (
@@ -358,7 +358,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
                     "Storybook", "Michaela", "OverlayScrollbars", "AI-3", "OMN-")
 
     def test_design_skill_rigor_sections_and_repo_agnostic_guardrails(self):
-        from factonio.eval_skills import measure_skill_bloat
+        from factonio.evals.eval_skills import measure_skill_bloat
 
         text = self._read("skills/design/SKILL.md")
         self._assert_all_in(text, (
@@ -436,7 +436,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self.assertIn("Never search for, open, or reference any `holdout/` directory", text)
 
     def test_implement_skill_pre_pr_verification_contract_and_spiral_breaker(self):
-        from factonio.eval_skills import score_skill_contract
+        from factonio.evals.eval_skills import score_skill_contract
 
         text = self._read("skills/build/SKILL.md")
         heading = "### 2a. Pre-PR Verification Contract"
@@ -461,7 +461,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self.assertIn("**Fix the defect class, not the reproducer:**", premise)
 
     def test_reversed_executable_over_prose_directives_fail_only_their_contract(self):
-        from factonio.eval_skills import score_skill_contract
+        from factonio.evals.eval_skills import score_skill_contract
 
         reversals = (  # (skill, check, operative directive, semantic reversal)
             ("build", "fail_closed_validation_and_keys", "or let nullish-coalescing (`??`) fallbacks onto retired/legacy"
@@ -648,7 +648,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
 
     def test_verify_formal_skill_contract_and_budget(self):
         from factonio import SKILL_NAMES
-        from factonio.eval_skills import measure_skill_bloat
+        from factonio.evals.eval_skills import measure_skill_bloat
 
         self.assertIn("verify-formal", SKILL_NAMES)
         text = self._read("skills/verify-formal/SKILL.md")
@@ -673,7 +673,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
     def test_onboard_skill_adopt_first_workflow_contract_and_budget(self):
         import factonio
         from factonio import SKILL_NAMES
-        from factonio.eval_skills import measure_skill_bloat, rubric_checks, score_skill_contract
+        from factonio.evals.eval_skills import measure_skill_bloat, rubric_checks, score_skill_contract
 
         self.assertIn("onboard", SKILL_NAMES)
         text = self._read("skills/onboard/SKILL.md")
@@ -711,7 +711,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self.assertLess(len(factonio.ORCHESTRATOR_PROMPT_SECTION), 2900)
 
     def test_verify_diff_mechanical_verify_receipt_and_formal_gate_integrity(self):
-        from factonio.eval_skills import score_skill_contract
+        from factonio.evals.eval_skills import score_skill_contract
 
         text = self._read("skills/verify-code/SKILL.md")
         self.assertEqual(score_skill_contract("verify-code", text)["failed"], [])
@@ -733,7 +733,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self.assertNotIn("holdout", ref)
 
     def test_verify_behavior_exploratory_checks_only_under_mechanical_verify_receipt(self):
-        from factonio.eval_skills import score_skill_contract
+        from factonio.evals.eval_skills import score_skill_contract
 
         text = self._read("skills/verify-behavior/SKILL.md")
         self.assertEqual(score_skill_contract("verify-behavior", text)["failed"], [])
@@ -749,7 +749,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
 
     def test_orchestrator_two_stage_verification_and_prompt(self):
         import factonio
-        from factonio.eval_skills import score_skill_contract
+        from factonio.evals.eval_skills import score_skill_contract
 
         text = self._read("skills/orchestrator/SKILL.md")
         self.assertEqual(score_skill_contract("orchestrator", text)["failed"], [])
@@ -1049,7 +1049,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
                          "`shortcut:", "Never-cut safety floor")
 
     def test_build_skill_folds_ponytail_rules_into_matching_steps(self):
-        from factonio.eval_skills import measure_skill_bloat
+        from factonio.evals.eval_skills import measure_skill_bloat
 
         text = self._read("skills/build/SKILL.md")
 
@@ -1179,7 +1179,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
                                    "every assertion is preserved", "still a `reject`"), "verify-code reference item 10")
 
     def test_define_skill_documents_planned_units_within_budget(self):
-        from factonio.eval_skills import measure_skill_bloat
+        from factonio.evals.eval_skills import measure_skill_bloat
 
         define = self._read("skills/define/SKILL.md")
         complete = define.split("### 4. Complete the Card", 1)[1].split("\n## ", 1)[0]
@@ -1199,8 +1199,8 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
         self.assertLessEqual(res["chars"], 11400)
 
     def test_define_and_behavior_skills_keep_completion_summaries_barrier_clean(self):
-        from factonio.eval_skills import measure_skill_bloat
-        from factonio.vocabulary import contains_holdout_reference
+        from factonio.evals.eval_skills import measure_skill_bloat
+        from factonio.foundation.vocabulary import contains_holdout_reference
 
         retired = TestCanonicalSkillsAndGlossaryCopy.RETIRED_PROSE
         prose = TestCanonicalSkillsAndGlossaryCopy.CODE_SPAN
@@ -1323,7 +1323,7 @@ class TestBundledSkillRigorAndAttribution(unittest.TestCase):
 
     def test_all_bundled_skills_within_soft_budget_and_references_resolve(self):
         from factonio import SKILL_NAMES
-        from factonio.eval_skills import measure_skill_bloat
+        from factonio.evals.eval_skills import measure_skill_bloat
 
         disclosed = {"define", "design", "build", "orchestrator", "verify-behavior", "verify-code", "onboard"}
         self.assertLessEqual(disclosed, set(SKILL_NAMES))
@@ -1528,7 +1528,7 @@ class TestCanonicalSkillsAndGlossaryCopy(unittest.TestCase):
 
     def test_orchestrator_and_arena_only_reference_registered_skills(self):
         registered = {f"factonio:{name}" for name in self.CANONICAL}
-        package = sorted((PLUGIN_ROOT / "orchestrator").glob("*.py"))
+        package = sorted((PLUGIN_ROOT / "src/factonio/orchestrator").glob("*.py"))
         self.assertTrue(package, "expected the orchestrator/ package")
         package_found: set[str] = set()
         for path in package:
@@ -1537,7 +1537,7 @@ class TestCanonicalSkillsAndGlossaryCopy(unittest.TestCase):
             with self.subTest(file=path.relative_to(PLUGIN_ROOT).as_posix()):
                 self.assertEqual(sorted(found - registered), [])
         self.assertTrue(package_found, "expected at least one factonio:<skill> reference in orchestrator/")
-        for rel in ("arena.py",):
+        for rel in ("src/factonio/arena/arena.py",):
             text = (PLUGIN_ROOT / rel).read_text(encoding="utf-8")
             found = sorted(set(re.findall(r"factonio:[a-z][a-z0-9-]*", text)))
             with self.subTest(file=rel):
@@ -1561,7 +1561,7 @@ class TestCanonicalSkillsAndGlossaryCopy(unittest.TestCase):
 
     def test_blueprints_and_worker_soul_use_glossary_terms(self):
         import factonio
-        from factonio.profile_setup import WORKER_SOUL_MD
+        from factonio.setup.profile_setup import WORKER_SOUL_MD
 
         for name in ("RETRO_BLUEPRINT_PROMPT", "HARNESS_AUDIT_BLUEPRINT_PROMPT", "ISSUE_INTAKE_BLUEPRINT_PROMPT"):
             text = self._prose(getattr(factonio, name))
@@ -1605,7 +1605,7 @@ class TestCanonicalSkillsAndGlossaryCopy(unittest.TestCase):
         """Skills and live docs are scanned by `tools/check_repo_integrity.py` (repo-integrity hook); the prompts,
         worker SOUL and manifest Factonio injects at runtime reuse the same retired `*_pr` name guard."""
         import factonio
-        from factonio.profile_setup import WORKER_SOUL_MD
+        from factonio.setup.profile_setup import WORKER_SOUL_MD
 
         sys.path.insert(0, str(PLUGIN_ROOT / "tools"))
         try:
@@ -1616,7 +1616,7 @@ class TestCanonicalSkillsAndGlossaryCopy(unittest.TestCase):
         for name in ("ORCHESTRATOR_PROMPT_SECTION", "RETRO_BLUEPRINT_PROMPT", "HARNESS_AUDIT_BLUEPRINT_PROMPT",
                      "ISSUE_INTAKE_BLUEPRINT_PROMPT"):
             texts[name] = getattr(factonio, name)
-        from factonio.eval_skills import _SKILL_CONTRACTS
+        from factonio.evals.eval_skills import _SKILL_CONTRACTS
 
         # Skill contract phrases are pinned prose too: none may require a retired name.
         texts.update({f"{skill}:{cid}": "\n".join(phrases)
@@ -1689,8 +1689,8 @@ class TestCanonicalSkillsAndGlossaryCopy(unittest.TestCase):
 
     def test_skills_docs_and_prompts_have_no_track4_retired_spellings(self):
         import factonio
-        from factonio.eval_skills import score_skill_contract
-        from factonio.profile_setup import WORKER_SOUL_MD
+        from factonio.evals.eval_skills import score_skill_contract
+        from factonio.setup.profile_setup import WORKER_SOUL_MD
 
         surfaces = dict(self._repo_docs())
         for rel in ("GLOSSARY.md", "THIRD_PARTY_NOTICES.md", ".factonio/verify.md"):
@@ -1732,7 +1732,7 @@ class TestMarketplaceCatalogReadiness(unittest.TestCase):
         return data
 
     def test_manifest_requires_hermes_floor_and_design_provider_schema(self):
-        from factonio.vocabulary import DESIGN_PROVIDERS, LEGACY_DESIGN_PROVIDERS
+        from factonio.foundation.vocabulary import DESIGN_PROVIDERS, LEGACY_DESIGN_PROVIDERS
 
         manifest = self._manifest()
         self.assertEqual(manifest["requires_hermes"], ">=0.23.0")
@@ -1745,7 +1745,7 @@ class TestMarketplaceCatalogReadiness(unittest.TestCase):
     def test_production_code_imports_only_public_hermes_yaml_names(self):
         import ast
 
-        for rel in ("__init__.py", "config.py", "profile_setup.py"):
+        for rel in ("src/factonio/__init__.py", "src/factonio/config/config.py", "src/factonio/setup/profile_setup.py"):
             tree = ast.parse(self._read(rel))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Import):
@@ -1755,7 +1755,7 @@ class TestMarketplaceCatalogReadiness(unittest.TestCase):
                     self.assertLessEqual(names, {"safe_load", "safe_dump"}, rel)
 
     def test_readme_documents_every_cli_subcommand_and_agent_tool(self):
-        from factonio.commands import COMMAND_SPECS
+        from factonio.entrypoints.commands import COMMAND_SPECS
 
         readme = readme_and_guides()
         self.assertEqual(len(COMMAND_SPECS), 24)
@@ -1769,7 +1769,7 @@ class TestMarketplaceCatalogReadiness(unittest.TestCase):
     def test_cli_guide_rows_list_every_live_flag_and_positional_choice(self):
         import argparse
 
-        from factonio.commands import COMMAND_SPECS
+        from factonio.entrypoints.commands import COMMAND_SPECS
 
         lines = self._read("docs/cli-and-tools.md").splitlines()
         for spec in COMMAND_SPECS:

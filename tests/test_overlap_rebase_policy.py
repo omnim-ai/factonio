@@ -19,8 +19,8 @@ from unittest import mock
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._repo_fixtures import Gh, Repo, _cli, _git, _git_env, _pr_node, _store, _tools
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 CORRUPT_CONFIGS = ("plugins: [\n", "plugins: 3\n", "plugins:\n  entries:\n    factonio:\n      settings: x\n")
 BAD_VALUES: tuple[Any, ...] = (None, "", "  ", "default", "inherit", "loose", 1, True, ["strict"], {"v": "strict"})
@@ -39,7 +39,7 @@ def _register(home: Path, **kw: Any) -> dict[str, Any]:
 
 
 def _set_raw_policy(value: Any) -> None:
-    from factonio.config import list_repos, save_settings
+    from factonio.config.config import list_repos, save_settings
 
     repos = list_repos()
     repos["acme-sample"]["overlap_rebase_policy"] = value
@@ -66,7 +66,8 @@ class TestOverlapRebasePolicyConfig(unittest.TestCase):
     def test_vocabulary_defaults_and_manifest(self):
         import hermes_yaml as yaml
 
-        from factonio import config, vocabulary
+        from factonio.config import config
+        from factonio.foundation import vocabulary
 
         self.assertEqual(vocabulary.OVERLAP_REBASE_POLICIES, ("strict", "conflicts_only"))
         self.assertIs(config.OVERLAP_REBASE_POLICIES, vocabulary.OVERLAP_REBASE_POLICIES)
@@ -78,7 +79,7 @@ class TestOverlapRebasePolicyConfig(unittest.TestCase):
         )
 
     def test_strict_parser(self):
-        from factonio.config import strict_overlap_rebase_policy
+        from factonio.config.config import strict_overlap_rebase_policy
 
         self.assertEqual(strict_overlap_rebase_policy(" Conflicts_Only ", source="x"), "conflicts_only")
         self.assertEqual(strict_overlap_rebase_policy("STRICT", source="x"), "strict")
@@ -87,7 +88,7 @@ class TestOverlapRebasePolicyConfig(unittest.TestCase):
                 strict_overlap_rebase_policy(bad, source="src")
 
     def test_global_default_resolution_fails_closed(self):
-        from factonio.config import resolve_default_overlap_rebase_policy, save_settings
+        from factonio.config.config import resolve_default_overlap_rebase_policy, save_settings
 
         with isolated_hermes_home() as home:
             self.assertEqual(resolve_default_overlap_rebase_policy(), "strict")
@@ -108,7 +109,7 @@ class TestOverlapRebasePolicyConfig(unittest.TestCase):
                         resolve_default_overlap_rebase_policy()
 
     def test_precedence_and_persisted_values(self):
-        from factonio.config import resolve_overlap_rebase_policy, save_settings
+        from factonio.config.config import resolve_overlap_rebase_policy, save_settings
 
         with isolated_hermes_home() as home:
             self.assertEqual(resolve_overlap_rebase_policy(), "strict")
@@ -213,7 +214,7 @@ class TestEvaluateOverlapRebaseDrift(unittest.TestCase):
         )
 
     def test_waives_mergeable_overlap_without_mutating_input(self):
-        from factonio.vocabulary import GATE_LOOSENING_TOKENS
+        from factonio.foundation.vocabulary import GATE_LOOSENING_TOKENS
 
         drift = _drift()
         snapshot = copy.deepcopy(drift)
@@ -291,7 +292,7 @@ class TestEvaluateOverlapRebaseDrift(unittest.TestCase):
                 self.assertEqual((out["policy"], out["rebase_required"], out["overlap_waived"]), (policy, False, False))
 
     def test_resolve_gate_policy_fails_closed_to_strict(self):
-        from factonio.config import save_settings
+        from factonio.config.config import save_settings
         from factonio.repos.pr_gate import _resolve_gate_overlap_policy
 
         with isolated_hermes_home() as home:
@@ -581,7 +582,7 @@ class TestOverlapRebasePolicyAdapters(unittest.TestCase):
             self.assertEqual(_store(home)["acme-sample"]["overlap_rebase_policy"], "conflicts_only")
 
     def test_cli_pr_gate_prints_waiver(self):
-        from factonio.commands import _print_pr_gate_signals
+        from factonio.entrypoints.commands import _print_pr_gate_signals
 
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -615,8 +616,8 @@ class TestOverlapRebasePolicyAdapters(unittest.TestCase):
     def test_dashboard_serializes_and_fails_closed(self):
         from fastapi import HTTPException
 
-        from factonio.config import load_settings, save_settings
-        from factonio.dashboard import plugin_api
+        from factonio.config.config import load_settings, save_settings
+        from dashboard import plugin_api
 
         with isolated_hermes_home() as home:
             _register(home)
