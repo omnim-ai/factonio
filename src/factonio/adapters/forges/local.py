@@ -16,8 +16,8 @@ import tempfile
 from pathlib import Path
 from typing import Optional
 
-from ...git_cli import run_git, run_git_ro
-from ...ports import (
+from ...foundation.git_cli import run_git, run_git_ro
+from ...foundation.ports import (
     ChangeId,
     ChangeState,
     ChangeSummary,
@@ -33,7 +33,7 @@ from ...ports import (
     RepoIdentity,
     RepoMetadata,
 )
-from ...validators import (
+from ...foundation.validators import (
     SLUG_RE,
     is_local_repo_name,
     validate_branch_field,
@@ -41,7 +41,7 @@ from ...validators import (
     validate_full_sha,
     validate_repo_path,
 )
-from ...vocabulary import MERGE_METHODS
+from ...foundation.vocabulary import MERGE_METHODS
 from .common import land_refusal, require_ok, shell_command, validated_close, validated_land
 
 # A local checkout can also land a pure fast-forward (`git merge --ff-only`); remote forges cannot.

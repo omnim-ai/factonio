@@ -21,9 +21,9 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
-from ..config import infer_model_vendor, resolve_repo_max_retries
-from ..registries import resolve_repo_forge_id
-from ..store_kanban import (
+from ..config.config import infer_model_vendor, resolve_repo_max_retries
+from ..foundation.registries import resolve_repo_forge_id
+from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN,
     WORKSTREAM_SELECT,
     chunked_in_query,
@@ -34,10 +34,10 @@ from ..store_kanban import (
     read_snapshot,
 )
 from ..trail import merge_live_gates
-from ..validators import (
+from ..foundation.validators import (
     OWNER_REPO_RE, SLUG_RE, is_full_sha, is_local_only_entry, safe_workstream_dirname, validate_repo_path,
 )
-from ..verification import (
+from ..verification.panel import (
     card_targets,
     card_verdict,
     classify_phase,
@@ -50,7 +50,7 @@ from ..verification import (
     summarize_unit_retries,
     text_or_none,
 )
-from ..vocabulary import (
+from ..foundation.vocabulary import (
     HOLDOUT_REDACTED,
     INCONCLUSIVE_VERDICTS,
     PLUGIN_ID,

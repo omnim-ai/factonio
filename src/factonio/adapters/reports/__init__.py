@@ -3,7 +3,7 @@ only Foundation, registered into `registries.REPORT_PARSER_REGISTRY`."""
 
 from __future__ import annotations
 
-from ...registries import REPORT_PARSER_REGISTRY, validate_report_parser
+from ...foundation.registries import REPORT_PARSER_REGISTRY, validate_report_parser
 from .code_health import CodeHealthReportParser
 from .mutation_v2 import MutationV2ReportParser
 from .sarif import SarifReportParser

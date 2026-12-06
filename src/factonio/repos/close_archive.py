@@ -18,9 +18,9 @@ from types import ModuleType
 from typing import Any, Mapping, Optional, Sequence
 from urllib.parse import quote
 
-from ..config import get_repo
+from ..config.config import get_repo
 from ..metrics import card_targets, classify_phase
-from ..store_kanban import (
+from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN,
     WORKSTREAM_SELECT,
     chunked_in_query,
@@ -29,9 +29,9 @@ from ..store_kanban import (
     select_list,
     table_columns,
 )
-from ..validators import normalize_repo, validate_default_branch, validate_workstream_slug
-from ..vocabulary import CLOSE_CHANGE_REASONS, WORKER_PROFILE, scrub_loosening_hints
-from ..ports import CloseChangeReq, CloseChangeResult
+from ..foundation.validators import normalize_repo, validate_default_branch, validate_workstream_slug
+from ..foundation.vocabulary import CLOSE_CHANGE_REASONS, WORKER_PROFILE, scrub_loosening_hints
+from ..foundation.ports import CloseChangeReq, CloseChangeResult
 from .forge import FORGE_ERRORS, inspect_forge_change, is_github, repo_forge, repo_identity
 from .git_ops import gh_api_args, gh_call_kwargs, gh_repo_arg, is_local_only_repo, local_only_error, repo_host
 
@@ -95,7 +95,7 @@ def plan_workstream_archive(workstream: str, tasks: Sequence[Mapping[str, Any]])
 
 def _targets_pr(task: Mapping[str, Any], runs: Sequence[Mapping[str, Any]], repo: str, number: int) -> bool:
     pr, _local = card_targets(dict(task), [dict(r) for r in runs])
-    return bool(pr) and str(pr.get("repo") or "").lower() == repo and pr.get("number") == number
+    return pr is not None and bool(pr) and str(pr.get("repo") or "").lower() == repo and pr.get("number") == number
 
 
 def _created_at(task: Mapping[str, Any]) -> float:

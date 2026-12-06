@@ -11,15 +11,15 @@ import tempfile
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from ...formal_verification import (
+from ...verification.formal import (
     QUINT_BACKEND,
     generate_quint_trace_replay,
     parse_and_validate_trace,
     quint_argv,
     validate_trace_config,
 )
-from ...git_cli import run_process_captured
-from ...ports import FormalBackendConfig, FormalBackendError, FormalStep, FormalVerifyRequest, FormalVerifyResult
+from ...foundation.git_cli import run_process_captured
+from ...foundation.ports import FormalBackendConfig, FormalBackendError, FormalStep, FormalVerifyRequest, FormalVerifyResult
 
 REPLAY_MODULE = "_factonio_trace_replay.qnt"
 OUTPUT_TAIL = 2000

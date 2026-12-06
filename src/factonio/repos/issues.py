@@ -17,13 +17,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
-from .config import get_repo
-from .ports import RepoIdentity
-from .registries import FORGE_REGISTRY
-from .repos.forge import repo_forge_id, repo_identity
-from .repos.git_ops import gh_api_args, gh_call_kwargs, is_local_only_repo, local_only_error, repo_host
-from .git_cli import is_git_repo, run_gh, run_git_ro
-from .harness import (
+from ..config.config import get_repo
+from ..foundation.ports import RepoIdentity
+from ..foundation.registries import FORGE_REGISTRY
+from .forge import repo_forge_id, repo_identity
+from .git_ops import gh_api_args, gh_call_kwargs, is_local_only_repo, local_only_error, repo_host
+from ..foundation.git_cli import is_git_repo, run_gh, run_git_ro
+from ..harness import (
     HARNESS_DIR_NAME,
     HARNESS_JSON_NAME,
     VERIFY_MD_NAME,
@@ -32,12 +32,12 @@ from .harness import (
     effective_hooks_and_phases,
     split_sections,
 )
-from .store_kanban import KANBAN_WORKSTREAM_COLUMN, open_kanban_ro, resolve_kanban_db_path, select_list
-from .trail import record_transition
-from .validators import is_full_sha, make_workstream, normalize_repo
-from .vocabulary import FIX_VERDICTS as FIX_VERDICTS  # public re-export
-from .vocabulary import INACTIVE_CARD_STATUSES
-from .vocabulary import TRIAGE_ACTIONS as TRIAGE_ACTIONS  # public re-export
+from ..foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN, open_kanban_ro, resolve_kanban_db_path, select_list
+from ..trail import record_transition
+from ..foundation.validators import is_full_sha, make_workstream, normalize_repo
+from ..foundation.vocabulary import FIX_VERDICTS as FIX_VERDICTS  # public re-export
+from ..foundation.vocabulary import INACTIVE_CARD_STATUSES
+from ..foundation.vocabulary import TRIAGE_ACTIONS as TRIAGE_ACTIONS  # public re-export
 
 STOP_THE_LINE_LABELS: tuple[str, ...] = (
     "security",

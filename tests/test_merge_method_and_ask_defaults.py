@@ -19,8 +19,8 @@ from unittest import mock
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._repo_fixtures import _set_repo_field, _store
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 REPO = "acme/sample"
 SHA = "a" * 40
@@ -101,7 +101,7 @@ class _Ctx:
 
 
 def _tool(name: str):
-    from factonio.agent_tools import register_tools
+    from factonio.entrypoints.agent_tools import register_tools
 
     ctx = _Ctx()
     register_tools(ctx)
@@ -110,7 +110,7 @@ def _tool(name: str):
 
 
 def _cli(*argv: str) -> tuple[int, str, str]:
-    from factonio.commands import register_cli
+    from factonio.entrypoints.commands import register_cli
 
     ctx = _Ctx()
     register_cli(ctx, PLUGIN_ROOT)
@@ -146,7 +146,8 @@ def _merge_rows() -> list[dict[str, Any]]:
 
 class TestConfigResolution(unittest.TestCase):
     def test_vocabulary_and_defaults(self):
-        from factonio import config, vocabulary
+        from factonio.config import config
+        from factonio.foundation import vocabulary
 
         self.assertEqual(vocabulary.MERGE_METHODS, ("squash", "merge", "rebase"))
         self.assertIs(config.MERGE_METHODS, vocabulary.MERGE_METHODS)
@@ -156,7 +157,7 @@ class TestConfigResolution(unittest.TestCase):
         )
 
     def test_strict_merge_method(self):
-        from factonio.config import strict_merge_method
+        from factonio.config.config import strict_merge_method
 
         for raw, want in (("squash", "squash"), (" MERGE ", "merge"), ("Rebase", "rebase")):
             self.assertEqual(strict_merge_method(raw, source="x"), want)
@@ -165,7 +166,7 @@ class TestConfigResolution(unittest.TestCase):
                 strict_merge_method(bad, source="x")
 
     def test_global_default_fails_closed(self):
-        from factonio.config import resolve_default_merge_method, save_settings
+        from factonio.config.config import resolve_default_merge_method, save_settings
 
         with isolated_hermes_home() as home:
             self.assertEqual(resolve_default_merge_method(), "squash")
@@ -184,7 +185,7 @@ class TestConfigResolution(unittest.TestCase):
                         resolve_default_merge_method()
 
     def test_resolution_precedence(self):
-        from factonio.config import resolve_merge_method, save_settings
+        from factonio.config.config import resolve_merge_method, save_settings
 
         with isolated_hermes_home() as home:
             self.assertEqual(resolve_merge_method(), "squash")
@@ -256,7 +257,7 @@ class TestAskDefaultsAndBackwardCompat(unittest.TestCase):
             self.assertEqual((r["merge_policy"], r["publish_policy"]), ("ask", "ask"))
 
     def test_global_override_still_applies(self):
-        from factonio.config import save_settings
+        from factonio.config.config import save_settings
 
         with isolated_hermes_home() as home:
             save_settings({"default_merge_policy": "auto", "default_publish_policy": "auto"})
@@ -264,7 +265,7 @@ class TestAskDefaultsAndBackwardCompat(unittest.TestCase):
             self.assertEqual((r["merge_policy"], r["publish_policy"]), ("auto", "auto"))
 
     def test_persisted_explicit_auto_is_unaffected(self):
-        from factonio.config import resolve_publish_policy
+        from factonio.config.config import resolve_publish_policy
         from factonio.orchestrator import workstream_status
 
         with isolated_hermes_home() as home:
@@ -284,7 +285,7 @@ class TestAskDefaultsAndBackwardCompat(unittest.TestCase):
             self.assertIn("publish=auto", text)
 
     def test_legacy_entry_without_keys_inherits_ask(self):
-        from factonio.config import list_repos, save_repos_store
+        from factonio.config.config import list_repos, save_repos_store
 
         with isolated_hermes_home() as home:
             _register(home)
@@ -317,7 +318,7 @@ class TestMergePrMethod(unittest.TestCase):
         return res, gh
 
     def test_omitted_method_resolves_repo_then_settings_then_squash(self):
-        from factonio.config import save_settings
+        from factonio.config.config import save_settings
         from factonio.repos import update_repo
 
         res, gh = self._merge()
@@ -345,7 +346,7 @@ class TestMergePrMethod(unittest.TestCase):
                 self.assertNotIn("octopus", json.dumps(row["evidence"]))
 
     def test_corrupt_stored_or_global_method_fails_closed_without_gh(self):
-        from factonio.config import save_settings
+        from factonio.config.config import save_settings
 
         for bad in (None, "", "octopus"):
             with self.subTest(stored=bad):
@@ -373,7 +374,7 @@ class TestMergePrMethod(unittest.TestCase):
 
         update_repo(REPO, merge_method="rebase", merge_policy="auto")
         schema = _Ctx()
-        from factonio.agent_tools import register_tools
+        from factonio.entrypoints.agent_tools import register_tools
 
         register_tools(schema)
         method_schema = schema.tools["factonio_land_change"]["schema"]["parameters"]["properties"]["method"]
@@ -443,7 +444,7 @@ class TestMergePrHardening(unittest.TestCase):
             self.assertTrue(merge_pr(REPO, 21, expected_head_sha=SHA.upper())["merged"])  # case-insensitive full SHA
         tool = _tool("factonio_land_change")
         with mock.patch("factonio.repos._run_gh", FakeGh()), \
-                mock.patch("factonio.agent_tools.effective_tool_policy", return_value="auto"):
+                mock.patch("factonio.entrypoints.agent_tools.effective_tool_policy", return_value="auto"):
             self.assertIn("boolean", tool({"repo": REPO, "change_id": True, "expected_head_sha": SHA})["error"])
 
     def test_gh_merge_is_always_pinned_to_the_live_full_head(self):
@@ -764,7 +765,7 @@ class TestMergePrHardening(unittest.TestCase):
         self.assertTrue(self._merge(workstream="t-m")[0]["merged"])
 
     def test_the_header_reader_mirrors_the_verification_card_header(self):
-        from factonio import verification
+        from factonio.verification import panel as verification
         from factonio.repos import publish_merge
 
         for body in ("- A\n## Notes\n- B", "## Unit\n- A", "## Panel\n- A\n  ##\n- B", "- A\r\n##\r\n- B",
@@ -887,7 +888,7 @@ class TestAdapters(unittest.TestCase):
             self.assertEqual(_store(home), before)
 
     def test_cli_add_update_list_and_status(self):
-        from factonio.config import save_settings
+        from factonio.config.config import save_settings
 
         with isolated_hermes_home() as home:
             local = home / "dev" / "sample"
@@ -932,7 +933,7 @@ class TestAdapters(unittest.TestCase):
             self.assertEqual(_cli("--json", "list")[0], 1, "an invalid global default also fails list closed")
 
     def test_dashboard_get_and_patch(self):
-        from factonio.config import save_settings
+        from factonio.config.config import save_settings
 
         with isolated_hermes_home() as home:
             _register(home)
@@ -967,7 +968,7 @@ class TestAdapters(unittest.TestCase):
 
 
 def _cli_parse_only(*argv: str) -> None:
-    from factonio.commands import register_cli
+    from factonio.entrypoints.commands import register_cli
 
     ctx = _Ctx()
     register_cli(ctx, PLUGIN_ROOT)
@@ -982,7 +983,7 @@ class TestPolicyGate(unittest.TestCase):
     approval arms a one-shot authorization bound to every argument of the exact call."""
 
     def setUp(self) -> None:
-        from factonio import agent_tools
+        from factonio.entrypoints import agent_tools
 
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
@@ -1018,7 +1019,7 @@ class TestPolicyGate(unittest.TestCase):
     def _refused_before_domain(self, tool: str, args: dict[str, Any]) -> None:
         domain = "land_change" if tool == "factonio_land_change" else "publish_pr"
         gh = FakeGh()
-        with mock.patch(f"factonio.agent_tools.{domain}") as spy, mock.patch("factonio.repos._run_gh", gh):
+        with mock.patch(f"factonio.entrypoints.agent_tools.{domain}") as spy, mock.patch("factonio.repos._run_gh", gh):
             res = _tool(tool)(args)
         self.assertEqual((res["ok"], gh.calls, spy.call_count), (False, [], 0), res)
         self.assertIn("refused", res["error"])
@@ -1159,7 +1160,7 @@ class TestPolicyGate(unittest.TestCase):
                 self._refused_before_domain("factonio_land_change", {**self.merge_args, **tampered})
         flagged = {**self.merge_args, "delete_branch": False, "fetch": True}
         self._approve("factonio_land_change", flagged)
-        with mock.patch("factonio.agent_tools.land_change", return_value={"ok": True, "merged": True}) as fake:
+        with mock.patch("factonio.entrypoints.agent_tools.land_change", return_value={"ok": True, "merged": True}) as fake:
             self.assertTrue(_tool("factonio_land_change")(flagged)["merged"])
         self.assertEqual(fake.call_args.kwargs["delete_branch"], False)
         self.assertEqual(fake.call_args.kwargs["fetch"], True)
@@ -1178,7 +1179,7 @@ class TestPolicyGate(unittest.TestCase):
             with self.subTest(tampered=tampered):
                 self._refused_before_domain("factonio_publish_change", {**self.publish_args, **tampered})
         explicit = {**self.publish_args, "base_branch": "main", "body": None, "draft": False, "remote": "origin"}
-        with mock.patch("factonio.agent_tools.publish_pr", return_value={"ok": True, "published": True}) as fake:
+        with mock.patch("factonio.entrypoints.agent_tools.publish_pr", return_value={"ok": True, "published": True}) as fake:
             self.assertTrue(publish(explicit)["published"])  # explicit defaults normalize to the approved call
             self.assertFalse(publish(self.publish_args)["ok"])
         self.assertEqual(fake.call_count, 1)
@@ -1190,18 +1191,18 @@ class TestPolicyGate(unittest.TestCase):
         # publish_pr's own strict `draft` refusal (with its refused trail row) is pinned in tests/test_publish_pr.py.
         for name in ("delete_branch", "allow_patch_continuity", "allow_stacked_merge", "fetch"):
             for bad in ("false", "true", 0, None):
-                with self.subTest(flag=name, bad=bad), mock.patch("factonio.agent_tools.land_change") as spy:
+                with self.subTest(flag=name, bad=bad), mock.patch("factonio.entrypoints.agent_tools.land_change") as spy:
                     res = _tool("factonio_land_change")({**self.merge_args, name: bad})
                     self.assertEqual((res["ok"], spy.call_count), (False, 0), res)
                     self.assertIn(f"{name} must be a boolean", res["error"])
-        with mock.patch("factonio.agent_tools.land_change", return_value={"ok": True}) as fake:
+        with mock.patch("factonio.entrypoints.agent_tools.land_change", return_value={"ok": True}) as fake:
             _tool("factonio_land_change")(self.merge_args)
             _tool("factonio_land_change")({**self.merge_args, "delete_branch": False, "fetch": False})
         defaults, explicit = (c.kwargs for c in fake.call_args_list)
         self.assertEqual({k: defaults[k] for k in ("delete_branch", "allow_patch_continuity", "allow_stacked_merge", "fetch")},
                          {"delete_branch": True, "allow_patch_continuity": False, "allow_stacked_merge": False, "fetch": False})
         self.assertEqual((explicit["delete_branch"], explicit["fetch"]), (False, False))
-        with mock.patch("factonio.agent_tools.publish_pr", return_value={"ok": True}) as fake:
+        with mock.patch("factonio.entrypoints.agent_tools.publish_pr", return_value={"ok": True}) as fake:
             _tool("factonio_publish_change")(self.publish_args)
             _tool("factonio_publish_change")({**self.publish_args, "draft": False})
         self.assertEqual([c.kwargs["draft"] for c in fake.call_args_list], [False, False])
@@ -1235,7 +1236,7 @@ class TestPolicyGate(unittest.TestCase):
             return ok
 
         with mock.patch.object(self.gate, "consume_authorized_escalation", side_effect=consume_then_owner_edits), \
-                mock.patch("factonio.agent_tools.publish_pr", return_value={"ok": True, "published": True}) as fake:
+                mock.patch("factonio.entrypoints.agent_tools.publish_pr", return_value={"ok": True, "published": True}) as fake:
             self.assertTrue(_tool("factonio_publish_change")(self.publish_args)["published"])
         self.assertEqual(fake.call_args.kwargs["base_branch"], "main")
 
@@ -1410,7 +1411,7 @@ class TestCompletionBarrierGate(unittest.TestCase):
              "hold\u200bout", "hold\x1b[31mout", "h o l d o u t / s1.md", "hold\x00out")
 
     def setUp(self) -> None:
-        from factonio import agent_tools
+        from factonio.entrypoints import agent_tools
 
         stack = contextlib.ExitStack()
         self.addCleanup(stack.close)
@@ -1423,7 +1424,7 @@ class TestCompletionBarrierGate(unittest.TestCase):
                       "metadata": {"holdout_count": 4}}
 
     def test_fields_flag_only_offending_summary_and_result_strings(self):
-        from factonio.vocabulary import contains_holdout_reference
+        from factonio.foundation.vocabulary import contains_holdout_reference
 
         fields = self.gate.completion_barrier_fields
         for leak in self.LEAKS:
@@ -1438,7 +1439,7 @@ class TestCompletionBarrierGate(unittest.TestCase):
                 self.assertEqual(fields(args), ())
 
     def test_decision_blocks_workers_only_with_a_barrier_clean_actionable_message(self):
-        from factonio.vocabulary import contains_holdout_reference
+        from factonio.foundation.vocabulary import contains_holdout_reference
 
         decide = self.gate.decide_completion_barrier_gate
         leak = {"summary": "holdout/s1.md passed", "result": "HOLDOUT ok", "metadata": {"holdout_count": 4}}
@@ -1483,7 +1484,7 @@ class TestCompletionBarrierGate(unittest.TestCase):
         self.assertEqual((policy.call_count, barrier.call_count), (1, 0))
 
     def test_completion_gate_fails_closed_with_a_scrubbed_message(self):
-        from factonio.vocabulary import contains_holdout_reference
+        from factonio.foundation.vocabulary import contains_holdout_reference
 
         for target in ("completion_barrier_directive", "is_worker_profile"):
             with self.subTest(target=target), \

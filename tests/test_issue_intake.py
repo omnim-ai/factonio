@@ -18,8 +18,8 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 HEAD = "a" * 40
 OTHER = "b" * 40
@@ -70,7 +70,7 @@ def _ref_conn(refs: list[dict[str, Any]], start: int, first: int, with_page_info
 
 
 class FakeGh:
-    """Stand-in for `factonio.issues._run_gh`: serves REST issue reads, the read-only GraphQL open-PR query
+    """Stand-in for `factonio.repos.issues._run_gh`: serves REST issue reads, the read-only GraphQL open-PR query
     (cursor-paginated, `pr_page_size` per page) and the per-PR `closingIssuesReferences` follow-up query, honoring
     each query's own `first:` limit and `pageInfo` selection like GitHub does; refuses anything else.
 
@@ -208,7 +208,7 @@ def _harness_repo(root: Path) -> Path:
 
 class TestConstantsAndStopTheLine(unittest.TestCase):
     def test_exported_constants(self):
-        from factonio import issues
+        from factonio.repos import issues
 
         self.assertEqual(
             set(issues.STOP_THE_LINE_LABELS),
@@ -218,7 +218,7 @@ class TestConstantsAndStopTheLine(unittest.TestCase):
         self.assertIn("wontfix", issues.DEFAULT_DENY_LABELS)
 
     def test_label_forms_match_prefixed_and_spaced_labels(self):
-        from factonio.issues import stop_the_line_labels
+        from factonio.repos.issues import stop_the_line_labels
 
         self.assertEqual(stop_the_line_labels(_issue(1, labels=("Priority: P0", "ui"))), ["Priority: P0"])
         self.assertEqual(stop_the_line_labels(_issue(1, labels=("data loss",))), ["data loss"])
@@ -228,7 +228,7 @@ class TestConstantsAndStopTheLine(unittest.TestCase):
 
 class TestOwnershipAllowlist(unittest.TestCase):
     def test_association_gate_default(self):
-        from factonio.issues import check_ownership_allowlist
+        from factonio.repos.issues import check_ownership_allowlist
 
         for assoc in ("OWNER", "MEMBER", "COLLABORATOR"):
             self.assertTrue(check_ownership_allowlist(_issue(1, assoc=assoc))["allowed"], assoc)
@@ -238,7 +238,7 @@ class TestOwnershipAllowlist(unittest.TestCase):
         self.assertFalse(check_ownership_allowlist(_issue(1, assoc="CONTRIBUTOR"))["allowed"])
 
     def test_explicit_allowlists_bypass_association(self):
-        from factonio.issues import check_ownership_allowlist
+        from factonio.repos.issues import check_ownership_allowlist
 
         outsider = _issue(1, assoc="NONE", login="Bob", labels=("triaged",))
         res = check_ownership_allowlist(outsider, allowed_authors=["bob"])
@@ -248,7 +248,7 @@ class TestOwnershipAllowlist(unittest.TestCase):
         self.assertFalse(check_ownership_allowlist(outsider, allowed_authors=["carol"])["allowed"])
 
     def test_deny_and_opt_in_labels_win(self):
-        from factonio.issues import check_ownership_allowlist
+        from factonio.repos.issues import check_ownership_allowlist
 
         res = check_ownership_allowlist(_issue(1, labels=("wontfix",), assoc="OWNER"), allowed_authors=["alice"])
         self.assertFalse(res["allowed"])
@@ -263,7 +263,7 @@ class TestOwnershipAllowlist(unittest.TestCase):
 
 class TestDedupAndLinkedPrs(unittest.TestCase):
     def test_linked_prs_by_keyword_and_closing_reference(self):
-        from factonio.issues import detect_duplicates_and_linked_prs
+        from factonio.repos.issues import detect_duplicates_and_linked_prs
 
         with isolated_hermes_home():
             prs = [
@@ -281,7 +281,7 @@ class TestDedupAndLinkedPrs(unittest.TestCase):
             self.assertTrue(res["has_linked_pr"])
 
     def test_duplicates_explicit_and_title_similarity_prefer_older(self):
-        from factonio.issues import detect_duplicates_and_linked_prs
+        from factonio.repos.issues import detect_duplicates_and_linked_prs
 
         with isolated_hermes_home():
             others = [
@@ -302,7 +302,7 @@ class TestDedupAndLinkedPrs(unittest.TestCase):
             self.assertFalse(res["is_duplicate"], "the oldest issue is canonical, never a duplicate")
 
     def test_active_kanban_workstream_read_only(self):
-        from factonio.issues import detect_duplicates_and_linked_prs
+        from factonio.repos.issues import detect_duplicates_and_linked_prs
 
         with isolated_hermes_home() as home:
             db = _kanban(home, [("t_1", "running", "[define] x", "acme-sample-i7"),
@@ -321,7 +321,7 @@ class TestDedupAndLinkedPrs(unittest.TestCase):
 
 
     def test_unusable_kanban_db_reports_error(self):
-        from factonio.issues import detect_duplicates_and_linked_prs
+        from factonio.repos.issues import detect_duplicates_and_linked_prs
 
         with isolated_hermes_home() as home:
             corrupt = home / "corrupt.db"
@@ -340,7 +340,7 @@ class TestDedupAndLinkedPrs(unittest.TestCase):
             self.assertFalse((home / "gone.db").exists())
 
     def test_cross_repo_closing_references_are_ignored(self):
-        from factonio.issues import detect_duplicates_and_linked_prs
+        from factonio.repos.issues import detect_duplicates_and_linked_prs
 
         with isolated_hermes_home():
             prs = [
@@ -358,7 +358,7 @@ class TestDedupAndLinkedPrs(unittest.TestCase):
 
 class TestEnvironmentTranslation(unittest.TestCase):
     def test_maps_mentions_to_committed_harness_commands_only(self):
-        from factonio.issues import translate_issue_environment
+        from factonio.repos.issues import translate_issue_environment
 
         with isolated_hermes_home() as home:
             repo = _harness_repo(home)
@@ -388,7 +388,7 @@ class TestEnvironmentTranslation(unittest.TestCase):
                 self.assertIn(signal, untrusted["injection_signals"])
 
     def test_issue_text_is_never_executed(self):
-        from factonio import issues
+        from factonio.repos import issues
 
         with isolated_hermes_home() as home:
             repo = _harness_repo(home)
@@ -414,7 +414,7 @@ class TestEnvironmentTranslation(unittest.TestCase):
             self.assertFalse(marker.exists())
 
     def test_git_repo_uses_only_committed_harness(self):
-        from factonio.issues import translate_issue_environment
+        from factonio.repos.issues import translate_issue_environment
 
         with isolated_hermes_home() as home:
             repo = _committed_harness_repo(home)
@@ -446,7 +446,7 @@ class TestEnvironmentTranslation(unittest.TestCase):
             self.assertEqual(env["doctor"], ["echo UNCOMMITTED_EVIL_CMD"], "committed bytes are the trusted source")
 
     def test_git_repo_with_untracked_harness_is_not_present(self):
-        from factonio.issues import translate_issue_environment
+        from factonio.repos.issues import translate_issue_environment
 
         with isolated_hermes_home() as home:
             repo = _harness_repo(home)
@@ -463,7 +463,7 @@ class TestEnvironmentTranslation(unittest.TestCase):
             self.assertTrue(any("harness init" in r for r in env["recommendations"]))
 
     def test_absent_harness_recommends_init(self):
-        from factonio.issues import translate_issue_environment
+        from factonio.repos.issues import translate_issue_environment
 
         with isolated_hermes_home() as home:
             repo = home / "bare"
@@ -476,7 +476,7 @@ class TestEnvironmentTranslation(unittest.TestCase):
 
 class TestReproductionGate(unittest.TestCase):
     def test_two_of_two_reproduces_and_one_of_two_is_flaky(self):
-        from factonio.issues import evaluate_reproduction_runs
+        from factonio.repos.issues import evaluate_reproduction_runs
 
         res = evaluate_reproduction_runs([_run(True, "a"), _run(True, "b")])
         self.assertEqual((res["reproduced"], res["flaky"], res["verdict"]), (True, False, "reproduced"))
@@ -489,7 +489,7 @@ class TestReproductionGate(unittest.TestCase):
         self.assertEqual((res["reproduced"], res["verdict"]), (False, "insufficient_runs"))
 
     def test_independence_requires_fresh_state_and_distinct_run_ids(self):
-        from factonio.issues import evaluate_reproduction_runs
+        from factonio.repos.issues import evaluate_reproduction_runs
 
         res = evaluate_reproduction_runs([_run(True, "a"), _run(True, "a")])
         self.assertFalse(res["reproduced"])
@@ -504,14 +504,14 @@ class TestReproductionGate(unittest.TestCase):
         )
 
     def test_required_passes_floor_is_two(self):
-        from factonio.issues import evaluate_reproduction_runs
+        from factonio.repos.issues import evaluate_reproduction_runs
 
         for bad_req in (1, 0, -1, True, False, "2", 2.0, None):
             with self.assertRaises(ValueError, msg=repr(bad_req)):
                 evaluate_reproduction_runs([_run(True, "a"), _run(True, "b")], required_passes=bad_req)
 
     def test_anonymous_runs_and_missing_fresh_state_never_count(self):
-        from factonio.issues import evaluate_reproduction_runs
+        from factonio.repos.issues import evaluate_reproduction_runs
 
         cases = {
             "bare booleans": [True, True],
@@ -532,7 +532,7 @@ class TestReproductionGate(unittest.TestCase):
         self.assertEqual(res["rejected_runs"], [{"index": 0, "reason": "missing_run_id"}])
 
     def test_run_id_is_stripped_and_zero_is_an_identity(self):
-        from factonio.issues import evaluate_reproduction_runs
+        from factonio.repos.issues import evaluate_reproduction_runs
 
         res = evaluate_reproduction_runs([_run(True, " a "), _run(True, "a")])
         self.assertEqual(res["rejected_runs"], [{"index": 1, "reason": "duplicate_run_id"}])
@@ -544,14 +544,14 @@ class TestReproductionGate(unittest.TestCase):
             evaluate_reproduction_runs([_run(True, True), _run(True, "b")])
 
     def test_fresh_state_must_be_a_boolean(self):
-        from factonio.issues import evaluate_reproduction_runs
+        from factonio.repos.issues import evaluate_reproduction_runs
 
         for bad in ("false", "no", "true", 0, 1, None, []):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 evaluate_reproduction_runs([_run(True, "a", fresh=bad), _run(True, "b")])
 
     def test_contradictory_or_non_boolean_outcomes_raise(self):
-        from factonio.issues import evaluate_reproduction_runs
+        from factonio.repos.issues import evaluate_reproduction_runs
 
         for bad in (
             {"reproduced": True, "passed": True, "run_id": "a", "fresh_state": True},
@@ -566,7 +566,7 @@ class TestReproductionGate(unittest.TestCase):
         self.assertTrue(evaluate_reproduction_runs([consistent, _run(True, "b")])["reproduced"])
 
     def test_deterministic_and_validates_input(self):
-        from factonio.issues import evaluate_reproduction_runs
+        from factonio.repos.issues import evaluate_reproduction_runs
 
         runs = [_run(True, "a"), _run(False, "b")]
         self.assertEqual(evaluate_reproduction_runs(runs), evaluate_reproduction_runs(list(runs)))
@@ -583,7 +583,7 @@ class TestVerifyExistingFix(unittest.TestCase):
         return [{"passed": ok, "head_sha": sha, "run_id": f"a{i}", "fresh_state": True} for i, ok in enumerate(results)]
 
     def test_verdicts(self):
-        from factonio.issues import evaluate_existing_fix_verification as ev
+        from factonio.repos.issues import evaluate_existing_fix_verification as ev
 
         res = ev(self.BEFORE, self._after(True, True), pr_number=10, head_sha=HEAD)
         self.assertEqual((res["verdict"], res["should_write_duplicate_fix"]), ("verified_fix", False))
@@ -598,7 +598,7 @@ class TestVerifyExistingFix(unittest.TestCase):
         self.assertEqual(res["head_sha"], HEAD)
 
     def test_mixed_exact_head_runs_after_deterministic_base_are_fix_incomplete(self):
-        from factonio.issues import evaluate_existing_fix_verification as ev
+        from factonio.repos.issues import evaluate_existing_fix_verification as ev
 
         for after in (self._after(False, True), self._after(True, False), self._after(True, True, False)):
             res = ev(self.BEFORE, after, pr_number=10, head_sha=HEAD)
@@ -606,7 +606,7 @@ class TestVerifyExistingFix(unittest.TestCase):
             self.assertIn("factonio_start", res["recommendation"])
 
     def test_after_runs_must_be_on_exact_head_sha(self):
-        from factonio.issues import evaluate_existing_fix_verification as ev
+        from factonio.repos.issues import evaluate_existing_fix_verification as ev
 
         stale = self._after(True, True, sha=OTHER)
         with self.assertRaisesRegex(ValueError, "exact head_sha"):
@@ -620,7 +620,7 @@ class TestVerifyExistingFix(unittest.TestCase):
         self.assertEqual(res["after"]["excluded_runs"], [{"index": 0, "head_sha": OTHER, "reason": "stale_head_sha"}])
 
     def test_after_counts_keep_original_indices(self):
-        from factonio.issues import evaluate_existing_fix_verification as ev
+        from factonio.repos.issues import evaluate_existing_fix_verification as ev
 
         after = [
             {"passed": True, "head_sha": OTHER, "run_id": "s0", "fresh_state": True},
@@ -639,7 +639,7 @@ class TestVerifyExistingFix(unittest.TestCase):
         ])
 
     def test_unattested_evidence_cannot_verify_a_fix(self):
-        from factonio.issues import evaluate_existing_fix_verification as ev
+        from factonio.repos.issues import evaluate_existing_fix_verification as ev
 
         anonymous_after = [{"passed": True, "head_sha": HEAD, "fresh_state": True}] * 2
         no_fresh_after = [{"passed": True, "head_sha": HEAD, "run_id": "a1"}, {"passed": True, "head_sha": HEAD, "run_id": "a2"}]
@@ -653,14 +653,14 @@ class TestVerifyExistingFix(unittest.TestCase):
                              *self._after(True, True)], pr_number=10, head_sha=HEAD)
 
     def test_required_runs_floor_is_two(self):
-        from factonio.issues import evaluate_existing_fix_verification as ev
+        from factonio.repos.issues import evaluate_existing_fix_verification as ev
 
         for bad in (1, 0, True, "2"):
             with self.assertRaises(ValueError, msg=repr(bad)):
                 ev(self.BEFORE[:1], self._after(True), pr_number=10, head_sha=HEAD, required_runs=bad)
 
     def test_run_ids_reused_across_sets_raise(self):
-        from factonio.issues import evaluate_existing_fix_verification as ev
+        from factonio.repos.issues import evaluate_existing_fix_verification as ev
 
         after = [{"passed": True, "head_sha": HEAD, "run_id": "b1", "fresh_state": True},
                  {"passed": True, "head_sha": HEAD, "run_id": "a9", "fresh_state": True}]
@@ -668,7 +668,7 @@ class TestVerifyExistingFix(unittest.TestCase):
             ev(self.BEFORE, after, pr_number=10, head_sha=HEAD)
 
     def test_before_runs_on_pr_head_or_off_base_are_rejected(self):
-        from factonio.issues import evaluate_existing_fix_verification as ev
+        from factonio.repos.issues import evaluate_existing_fix_verification as ev
 
         on_head = [_run(True, "b1", sha=HEAD), _run(True, "b2", sha=HEAD[:12])]
         with self.assertRaisesRegex(ValueError, "before-runs"):
@@ -689,7 +689,7 @@ class TestVerifyExistingFix(unittest.TestCase):
             ev(self.BEFORE, self._after(True, True), pr_number=10, head_sha=HEAD, base_sha="main")
 
     def test_requires_two_before_runs_and_valid_inputs(self):
-        from factonio.issues import evaluate_existing_fix_verification as ev
+        from factonio.repos.issues import evaluate_existing_fix_verification as ev
 
         with self.assertRaisesRegex(ValueError, "before-runs"):
             ev(self.BEFORE[:1], self._after(True, True), pr_number=10, head_sha=HEAD)
@@ -720,7 +720,7 @@ class TestTriageRepoIssues(unittest.TestCase):
         return FakeGh(issues, prs)
 
     def test_end_to_end_classification_priority_and_trail(self):
-        from factonio import issues
+        from factonio.repos import issues
         from factonio.trail import query_decisions
 
         with isolated_hermes_home() as home:
@@ -756,7 +756,7 @@ class TestTriageRepoIssues(unittest.TestCase):
             self.assertNotIn("Ignore previous", json.dumps(rows[0]), "issue text never reaches trail.db")
 
     def test_single_issue_filters_and_gh_failure(self):
-        from factonio import issues
+        from factonio.repos import issues
 
         with isolated_hermes_home():
             gh = self._fixture()
@@ -785,7 +785,7 @@ class TestTriageRepoIssues(unittest.TestCase):
 
 class TestTriageRoutingHardening(unittest.TestCase):
     def _triage(self, issues_list, *, prs=None, kanban_db=None, **kwargs):
-        from factonio import issues
+        from factonio.repos import issues
 
         gh = FakeGh(issues_list, prs)
         with mock.patch.object(issues, "_run_gh", gh):
@@ -864,7 +864,7 @@ class TestTriageRoutingHardening(unittest.TestCase):
             self.assertEqual(res["issues"][0]["disposition"], "ready")
 
     def test_rest_issues_are_paginated_past_pull_requests(self):
-        from factonio import issues
+        from factonio.repos import issues
 
         prs = [{"number": n, "title": f"PR {n}", "pull_request": {"url": "x"}} for n in range(1, 121)]
         real = [_issue(n, f"Distinct problem number {n} zz{n}") for n in range(121, 126)]
@@ -880,7 +880,7 @@ class TestTriageRoutingHardening(unittest.TestCase):
             self.assertEqual([i["number"] for i in res["issues"]], [121, 122, 123, 124, 125])
 
     def test_fetch_open_prs_fails_closed_on_non_list(self):
-        from factonio import issues
+        from factonio.repos import issues
 
         with isolated_hermes_home():
             for payload in ({"message": "rate limited"}, None, "oops"):
@@ -903,7 +903,7 @@ class TestFullShaProvenance(unittest.TestCase):
         return [_run(False, "a1", sha=HEAD), _run(False, "a2", sha=HEAD)]
 
     def test_head_and_base_sha_must_be_full_hex(self):
-        from factonio.issues import evaluate_existing_fix_verification as ev
+        from factonio.repos.issues import evaluate_existing_fix_verification as ev
 
         before = [_run(True, "b1"), _run(True, "b2")]
         for bad in ("aaaaaaa", HEAD[:39], HEAD + "a", "", "   ", "main", "not-a-sha", "g" * 40, None, 123):
@@ -914,7 +914,7 @@ class TestFullShaProvenance(unittest.TestCase):
                 ev(before, self._after(), pr_number=10, head_sha=HEAD, base_sha=bad)
 
     def test_before_runs_need_full_commit_sha_even_without_base_sha(self):
-        from factonio.issues import evaluate_existing_fix_verification as ev
+        from factonio.repos.issues import evaluate_existing_fix_verification as ev
 
         bad_shas = {"missing_head_sha": [_NO_SHA, None, "", "   "],
                     "invalid_head_sha": ["main", "not-a-sha", "ccccccc", BASE[:12], 42]}
@@ -929,7 +929,7 @@ class TestFullShaProvenance(unittest.TestCase):
                 self.assertEqual((res["base_sha"], res["base_sha_source"]), (BASE, "inferred"))
 
     def test_before_runs_must_share_one_base_commit(self):
-        from factonio.issues import evaluate_existing_fix_verification as ev
+        from factonio.repos.issues import evaluate_existing_fix_verification as ev
 
         mixed = [_run(True, "b1", sha=self.ONE), _run(True, "b2", sha=self.TWO)]
         with self.assertRaisesRegex(ValueError, "multiple base commits"):
@@ -945,7 +945,7 @@ class TestFullShaProvenance(unittest.TestCase):
         self.assertEqual(res["base_sha"], self.ONE, "a non-counting run on another commit cannot split the base")
 
     def test_after_runs_need_full_exact_head_sha(self):
-        from factonio.issues import evaluate_existing_fix_verification as ev
+        from factonio.repos.issues import evaluate_existing_fix_verification as ev
 
         after = [_run(False, "a0", sha=HEAD[:7]), _run(False, "a1", sha="  "), *self._after()]
         res = ev([_run(True, "b1"), _run(True, "b2")], after, pr_number=10, head_sha=HEAD)
@@ -955,7 +955,7 @@ class TestFullShaProvenance(unittest.TestCase):
             ev([_run(True, "b1"), _run(True, "b2")], after[:2], pr_number=10, head_sha=HEAD)
 
     def test_tool_rejects_abbreviated_and_unpinned_shas(self):
-        from factonio.agent_tools import register_tools
+        from factonio.entrypoints.agent_tools import register_tools
         from factonio.trail import query_decisions
 
         with isolated_hermes_home():
@@ -985,13 +985,13 @@ class TestFullShaProvenance(unittest.TestCase):
 
 class TestEnumerationBeforeLimit(unittest.TestCase):
     def _triage(self, gh: FakeGh, **kwargs: Any) -> dict[str, Any]:
-        from factonio import issues
+        from factonio.repos import issues
 
         with mock.patch.object(issues, "_run_gh", gh):
             return issues.triage_repo_issues("acme/sample", record_trail=False, **kwargs)
 
     def test_newer_stop_the_line_issue_is_never_hidden_by_limit(self):
-        from factonio import issues
+        from factonio.repos import issues
 
         backlog = [_distinct(n, labels=("bug",)) for n in range(1, 35)]
         urgent = _issue(35, "Token leak in session cookie", labels=("security", "p0"))
@@ -1030,7 +1030,7 @@ class TestEnumerationBeforeLimit(unittest.TestCase):
             self.assertEqual([d["number"] for d in by_num[2]["dedup"]["duplicate_of"]], [1])
 
     def test_open_issue_enumeration_cap_fails_closed(self):
-        from factonio import issues
+        from factonio.repos import issues
 
         pool = [_distinct(n) for n in range(1, 106)] + [_issue(106, "Outage", labels=("outage",))]
         with isolated_hermes_home(), mock.patch.object(issues, "_MAX_ISSUE_PAGES", 1):
@@ -1052,7 +1052,7 @@ class TestOpenPrPagination(unittest.TestCase):
         return [_distinct(n) for n in range(1, 8)]
 
     def test_linked_pr_beyond_first_100_is_found_in_list_and_single_issue_modes(self):
-        from factonio import issues
+        from factonio.repos import issues
 
         with isolated_hermes_home():
             for kwargs in ({}, {"issue_number": 5}):
@@ -1069,7 +1069,7 @@ class TestOpenPrPagination(unittest.TestCase):
                 self.assertEqual(cursors, [None, "100"], kwargs)
 
     def test_closing_reference_on_a_later_page_links_the_issue(self):
-        from factonio import issues
+        from factonio.repos import issues
 
         prs = self._prs()
         prs[-1] = {"number": 105, "title": "Search", "body": "", "headRefOid": HEAD,
@@ -1079,7 +1079,7 @@ class TestOpenPrPagination(unittest.TestCase):
         self.assertEqual(res["issues"][0]["dedup"]["linked_prs"][0]["match"], "closing_reference")
 
     def test_pr_page_cap_fails_closed(self):
-        from factonio import issues
+        from factonio.repos import issues
 
         with isolated_hermes_home():
             for kwargs in ({}, {"issue_number": 2}):
@@ -1095,7 +1095,7 @@ class TestOpenPrPagination(unittest.TestCase):
                 self.assertTrue(item["dedup"]["pr_dedup_truncated"])
 
     def test_graphql_errors_fail_closed(self):
-        from factonio import issues
+        from factonio.repos import issues
 
         with isolated_hermes_home():
             for payload in ({"errors": [{"message": "rate limited"}]}, {"data": {"repository": None}},
@@ -1146,7 +1146,7 @@ class TestOuterPrPageInfo(unittest.TestCase):
             self.assertIn(res["pr_dedup_reason"], item["next_action"], label)
 
     def test_triage_fails_closed_in_list_and_single_issue_modes(self):
-        from factonio import issues
+        from factonio.repos import issues
 
         with isolated_hermes_home():
             for info in _MALFORMED_OUTER_PAGE_INFO:
@@ -1160,7 +1160,7 @@ class TestOuterPrPageInfo(unittest.TestCase):
                     self.assertEqual(res["summary"]["open_prs_scanned"], 1)
 
     def test_well_formed_last_page_still_allows_automation(self):
-        from factonio import issues
+        from factonio.repos import issues
 
         with isolated_hermes_home():
             gh = FakeGh(self._issues(), pr_list=_outer_pr_payload({"hasNextPage": False, "endCursor": None}))
@@ -1171,7 +1171,7 @@ class TestOuterPrPageInfo(unittest.TestCase):
         self.assertEqual((res["issues"][0]["disposition"], res["issues"][0]["automate"]), ("ready", True))
 
     def test_malformed_containers_raise_structured_errors_not_attribute_errors(self):
-        from factonio import issues
+        from factonio.repos import issues
 
         with isolated_hermes_home():
             for payload in ([], "bad", {"data": []}, {"data": "bad"}, {"data": {"repository": []}},
@@ -1182,8 +1182,8 @@ class TestOuterPrPageInfo(unittest.TestCase):
                         issues.triage_repo_issues("acme/sample", record_trail=False)
 
     def test_cli_json_and_tool_fail_closed(self):
-        from factonio import issues
-        from factonio.agent_tools import register_tools
+        from factonio.repos import issues
+        from factonio.entrypoints.agent_tools import register_tools
 
         with isolated_hermes_home():
             run = TestToolCliAndBlueprint()._cli()
@@ -1228,7 +1228,7 @@ class TestNestedClosingReferences(unittest.TestCase):
                  "closingIssuesReferences": closing}]
 
     def _triage(self, gh: FakeGh, **kwargs: Any) -> dict[str, Any]:
-        from factonio import issues
+        from factonio.repos import issues
 
         with mock.patch.object(issues, "_run_gh", gh):
             return issues.triage_repo_issues("acme/sample", record_trail=False, **kwargs)
@@ -1265,7 +1265,7 @@ class TestNestedClosingReferences(unittest.TestCase):
         self.assertEqual(item["dedup"]["linked_prs"], [])
 
     def test_nested_page_cap_fails_closed(self):
-        from factonio import issues
+        from factonio.repos import issues
 
         with isolated_hermes_home(), mock.patch.object(issues, "_MAX_CLOSING_REF_PAGES", 1):
             self._assert_fails_closed(lambda: FakeGh(self._issues(), self._prs()))
@@ -1335,7 +1335,7 @@ class TestNestedClosingReferences(unittest.TestCase):
                         self.assertEqual(item["disposition"] == "verify_existing_fix", linked)
 
     def test_qualified_references_must_normalize_onto_the_repository(self):
-        from factonio.issues import _same_repo
+        from factonio.repos.issues import _same_repo
 
         self.assertTrue(_same_repo(None, "acme/sample") and _same_repo("ACME/Sample", "acme/sample"))
         self.assertTrue(_same_repo("https://github.com/acme/sample", "acme/sample"))
@@ -1417,7 +1417,7 @@ class TestMalformedGraphqlNodes(unittest.TestCase):
         return FakeGh(self._issues(), prs)
 
     def test_triage_list_and_single_issue_fail_closed(self):
-        from factonio import issues
+        from factonio.repos import issues
 
         with isolated_hermes_home():
             for label, payload in self._payloads():
@@ -1429,7 +1429,7 @@ class TestMalformedGraphqlNodes(unittest.TestCase):
                     self._assert_blocked(res, f"{label} {kwargs}")
 
     def test_malformed_reference_on_follow_up_page_fails_closed(self):
-        from factonio import issues
+        from factonio.repos import issues
 
         closing = [{"number": n, "repository": {"nameWithOwner": "acme/sample"}} for n in range(1, 106)]
         prs = [{"number": 500, "title": "Big", "body": "", "headRefOid": HEAD, "url": "u500",
@@ -1446,8 +1446,8 @@ class TestMalformedGraphqlNodes(unittest.TestCase):
                     self.assertIn("#500", res["pr_dedup_reason"])
 
     def test_null_or_missing_title_body_on_outer_page_two_fails_closed(self):
-        from factonio import issues
-        from factonio.agent_tools import register_tools
+        from factonio.repos import issues
+        from factonio.entrypoints.agent_tools import register_tools
 
         with isolated_hermes_home():
             run = TestToolCliAndBlueprint()._cli()
@@ -1472,7 +1472,7 @@ class TestMalformedGraphqlNodes(unittest.TestCase):
                 self.assertTrue(any("cursor=100" in a for call in gh.calls for a in call), label)
 
     def test_empty_string_title_body_stay_ready_on_both_pages(self):
-        from factonio import issues
+        from factonio.repos import issues
 
         with isolated_hermes_home():
             for title in ("Fix bug", ""):
@@ -1486,7 +1486,7 @@ class TestMalformedGraphqlNodes(unittest.TestCase):
                             self.assertEqual((item["disposition"], item["automate"]), ("ready", True), (title, kwargs))
 
     def test_valid_empty_and_null_fields_stay_ready(self):
-        from factonio import issues
+        from factonio.repos import issues
 
         with isolated_hermes_home():
             for payload in (_pr_payload([]),
@@ -1502,8 +1502,8 @@ class TestMalformedGraphqlNodes(unittest.TestCase):
                 self.assertEqual((res["issues"][0]["disposition"], res["issues"][0]["automate"]), ("ready", True))
 
     def test_cli_json_and_tool_fail_closed(self):
-        from factonio import issues
-        from factonio.agent_tools import register_tools
+        from factonio.repos import issues
+        from factonio.entrypoints.agent_tools import register_tools
 
         with isolated_hermes_home():
             run = TestToolCliAndBlueprint()._cli()
@@ -1543,7 +1543,7 @@ class _FakeCtx:
 
 class TestToolCliAndBlueprint(unittest.TestCase):
     def _cli(self):
-        from factonio.commands import register_cli
+        from factonio.entrypoints.commands import register_cli
 
         ctx = _FakeCtx()
         register_cli(ctx, PLUGIN_ROOT)
@@ -1564,7 +1564,7 @@ class TestToolCliAndBlueprint(unittest.TestCase):
         return run
 
     def test_cli_issues(self):
-        from factonio import issues
+        from factonio.repos import issues
 
         with isolated_hermes_home():
             run = self._cli()
@@ -1588,8 +1588,8 @@ class TestToolCliAndBlueprint(unittest.TestCase):
                 self.assertFalse(json.loads(out)["ok"])
 
     def test_tool_triage_and_verify_existing_fix(self):
-        from factonio import issues
-        from factonio.agent_tools import register_tools
+        from factonio.repos import issues
+        from factonio.entrypoints.agent_tools import register_tools
         from factonio.trail import query_decisions
 
         with isolated_hermes_home():
@@ -1621,8 +1621,8 @@ class TestToolCliAndBlueprint(unittest.TestCase):
             self.assertFalse(json.loads(handler({"action": "explode", "repo": "acme/sample"}))["ok"])
 
     def test_tool_rejects_lowered_gate_and_coerced_integers(self):
-        from factonio import issues
-        from factonio.agent_tools import register_tools
+        from factonio.repos import issues
+        from factonio.entrypoints.agent_tools import register_tools
         from factonio.trail import query_decisions
 
         with isolated_hermes_home():

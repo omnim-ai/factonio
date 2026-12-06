@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from ..config import (
+from ..config.config import (
     PLUGIN_ID,
     WORKER_PROFILE,
     WORKSTREAM_MODES,
@@ -16,10 +16,10 @@ from ..config import (
     resolve_repo_max_retries,
     spec_file_path,
 )
-from ..store_kanban import create_workstream_task, resolve_calling_session_id
+from ..foundation.store_kanban import create_workstream_task, resolve_calling_session_id
 from ..summaries import enqueue_best_effort
 from ..trail import contains_holdout_reference, recall_decisions, record_transition
-from ..validators import make_workstream, validate_workstream_slug
+from ..foundation.validators import make_workstream, validate_workstream_slug
 from .common import (
     completion_contract_for_repo,
     enqueue_unit_name,

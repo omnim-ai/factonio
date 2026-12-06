@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 from typing import Any, Optional
 
-from ..ports import EnvRunnerError, EnvSession
+from ..foundation.ports import EnvRunnerError, EnvSession
 from .approval import enforce_harness_approval
 from .runtime import (
     active_runtime,

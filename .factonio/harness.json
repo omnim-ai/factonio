@@ -26,7 +26,7 @@
       "bun --version"
     ],
     "drive": [
-      "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest discover -s tests -v'",
+      "env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=src python3 -m unittest discover -s tests -v",
       "python3 -W error -m compileall -q .",
       "uvx ruff check .",
       "uvx mypy",
@@ -67,10 +67,11 @@
       "surface": "Hermes plugin manifest & registration",
       "paths": [
         "plugin.yaml",
-        "__init__.py"
+        "__init__.py",
+        "src/factonio/__init__.py"
       ],
       "commands": [
-        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_plugin_registration -v'"
+        "env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=src python3 -m unittest tests.test_plugin_registration -v"
       ],
       "scenarios": [
         "Plugin loads in an isolated HERMES_HOME and `hermes factonio --help` lists every subcommand.",
@@ -83,11 +84,11 @@
       "id": "setup",
       "surface": "Settings, repo registry & worker profile",
       "paths": [
-        "config.py",
-        "profile_setup.py"
+        "src/factonio/config/**",
+        "src/factonio/setup/**"
       ],
       "commands": [
-        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_profile_and_models tests.test_dashboard_identity_and_settings tests.test_define_executable_tests -v'"
+        "env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=src python3 -m unittest tests.test_profile_and_models tests.test_dashboard_identity_and_settings tests.test_define_executable_tests -v"
       ],
       "scenarios": [
         "`init` is idempotent, links `plugins/factonio`, and refuses ephemeral link targets unless `--force-link`.",
@@ -99,16 +100,12 @@
       "id": "foundation",
       "surface": "Foundation layer & verification projections",
       "paths": [
-        "vocabulary.py",
-        "validators.py",
-        "git_cli.py",
-        "store_kanban.py",
-        "verification.py",
-        "ports.py",
-        "registries.py"
+        "src/factonio/foundation/**",
+        "src/factonio/verification/__init__.py",
+        "src/factonio/verification/panel.py"
       ],
       "commands": [
-        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_foundation_layer tests.test_architecture_invariants tests.test_glossary_read_compat -v'",
+        "env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=src python3 -m unittest tests.test_foundation_layer tests.test_architecture_invariants tests.test_glossary_read_compat -v",
         "python3 -S tools/eval_skills.py bloat skills/build --json"
       ],
       "scenarios": [
@@ -121,10 +118,11 @@
       "id": "cli",
       "surface": "CLI",
       "paths": [
-        "commands.py"
+        "src/factonio/entrypoints/__init__.py",
+        "src/factonio/entrypoints/commands.py"
       ],
       "commands": [
-        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_cli_and_tools tests.test_declarative_adapters tests.test_metrics_history tests.test_workstream_modes tests.test_recall_and_principles tests.test_unified_trail_recording tests.test_mechanical_verify_gate -v'"
+        "env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=src python3 -m unittest tests.test_cli_and_tools tests.test_declarative_adapters tests.test_metrics_history tests.test_workstream_modes tests.test_recall_and_principles tests.test_unified_trail_recording tests.test_mechanical_verify_gate -v"
       ],
       "scenarios": [
         "Every CLI subcommand exits 0 on `--help` and emits valid JSON under `--json`.",
@@ -135,10 +133,10 @@
       "id": "agent-tools",
       "surface": "Agent tools",
       "paths": [
-        "agent_tools.py"
+        "src/factonio/entrypoints/agent_tools.py"
       ],
       "commands": [
-        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_cli_and_tools tests.test_declarative_adapters tests.test_plugin_registration tests.test_workstream_modes tests.test_unified_trail_recording tests.test_define_executable_tests tests.test_mechanical_verify_gate tests.test_orchestrator_unit_guards -v'"
+        "env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=src python3 -m unittest tests.test_cli_and_tools tests.test_declarative_adapters tests.test_plugin_registration tests.test_workstream_modes tests.test_unified_trail_recording tests.test_define_executable_tests tests.test_mechanical_verify_gate tests.test_orchestrator_unit_guards -v"
       ],
       "scenarios": [
         "Every `factonio_*` tool in `plugin.yaml` `provides_tools` is registered with a matching JSON schema and delegates cleanly to domain functions.",
@@ -149,10 +147,10 @@
       "id": "orchestrator",
       "surface": "Workflow card spawning & verification panels",
       "paths": [
-        "orchestrator/**"
+        "src/factonio/orchestrator/**"
       ],
       "commands": [
-        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_orchestrator_and_repos tests.test_verify_panel tests.test_workstream_modes tests.test_recall_and_principles tests.test_publish_pr tests.test_verify_harness tests.test_define_executable_tests tests.test_mechanical_verify_gate tests.test_orchestrator_unit_guards -v'"
+        "env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=src python3 -m unittest tests.test_orchestrator_and_repos tests.test_verify_panel tests.test_workstream_modes tests.test_recall_and_principles tests.test_publish_pr tests.test_verify_harness tests.test_define_executable_tests tests.test_mechanical_verify_gate tests.test_orchestrator_unit_guards -v"
       ],
       "scenarios": [
         "Information barrier holds across all phases: `define` handoffs (`spec.md` / `acceptance.md`), `design`, `build`, and `verify-code` never leak `holdout/`; `verify-behavior` receives `acceptance.md` (when valid), `holdout/`, and `.factonio/` without source code.",
@@ -165,10 +163,10 @@
       "id": "arena",
       "surface": "Opt-in arena (competing define/design candidates + judge)",
       "paths": [
-        "arena.py"
+        "src/factonio/arena/**"
       ],
       "commands": [
-        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_arena -v'"
+        "env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=src python3 -m unittest tests.test_arena -v"
       ],
       "scenarios": [
         "`arena spawn` fails closed unless candidates span >= 2 distinct known vendor families; `design` arenas stay holdout-blind.",
@@ -179,11 +177,11 @@
       "id": "repos",
       "surface": "PR gate, merge, stacked PRs & worktrees",
       "paths": [
-        "repos/**",
-        "adapters/**"
+        "src/factonio/repos/**",
+        "src/factonio/adapters/**"
       ],
       "commands": [
-        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_pr_gate_and_git tests.test_stacked_prs tests.test_worktree_audit tests.test_publish_pr tests.test_unified_trail_recording tests.test_repos_facade tests.test_close_archive tests.test_overlap_rebase_policy tests.test_watchdog_metrics_api tests.test_forge_contracts -v'"
+        "env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=src python3 -m unittest tests.test_pr_gate_and_git tests.test_stacked_prs tests.test_worktree_audit tests.test_publish_pr tests.test_unified_trail_recording tests.test_repos_facade tests.test_close_archive tests.test_overlap_rebase_policy tests.test_watchdog_metrics_api tests.test_forge_contracts -v"
       ],
       "scenarios": [
         "`pr-gate` queries live GitHub state and classifies blockers in priority tiers (conflicts/drift -> unresolved threads -> CI -> merge gates), respecting `overlap_rebase_policy`.",
@@ -195,12 +193,11 @@
       "id": "harness",
       "surface": "Repo-local verification harness",
       "paths": [
-        "harness/**",
-        "harness_profiles.py",
+        "src/factonio/harness/**",
         "templates/**"
       ],
       "commands": [
-        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_verify_harness tests.test_harness_gates_and_baselines tests.test_code_health_and_profiles tests.test_mutation_and_sensitivity tests.test_unified_trail_recording -v'"
+        "env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=src python3 -m unittest tests.test_verify_harness tests.test_harness_gates_and_baselines tests.test_code_health_and_profiles tests.test_mutation_and_sensitivity tests.test_unified_trail_recording -v"
       ],
       "scenarios": [
         "`harness check --run-doctor --run-hooks --run-read-only-probes --json` exits 0 with `valid: true` and catches gate loosening, dead globs, and malformed manifests.",
@@ -212,11 +209,11 @@
       "id": "formal-verification",
       "surface": "Formal model checking, JSONL boundary traces & earned fast paths",
       "paths": [
-        "formal_verification.py",
+        "src/factonio/verification/formal.py",
         "tools/formal_trace_check.py"
       ],
       "commands": [
-        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_formal_verification tests.test_mechanical_verify_gate -v'",
+        "env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=src python3 -m unittest tests.test_formal_verification tests.test_mechanical_verify_gate -v",
         "python3 tools/formal_trace_check.py --config .factonio/formal/panel_consensus_trace.json --self-trace-panel --json",
         "python3 tools/formal_trace_check.py --config .factonio/formal/fast_path_trace.json --self-trace-fast-path --json"
       ],
@@ -229,9 +226,9 @@
       "id": "cli-readonly",
       "surface": "Read-only CLI queries",
       "paths": [
-        "commands.py",
-        "harness/**",
-        "trail/**"
+        "src/factonio/entrypoints/commands.py",
+        "src/factonio/harness/**",
+        "src/factonio/trail/**"
       ],
       "read_only": true,
       "commands": [
@@ -247,10 +244,10 @@
       "id": "issue-intake",
       "surface": "GitHub Issues intake & verify-existing-fix",
       "paths": [
-        "issues.py"
+        "src/factonio/repos/issues.py"
       ],
       "commands": [
-        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_issue_intake -v'"
+        "env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=src python3 -m unittest tests.test_issue_intake -v"
       ],
       "scenarios": [
         "`issues <repo> --json` triages open issues read-only, prioritizes stop-the-line labels, enforces allow/deny/dedup rules, and fails closed on unreadable `kanban.db`."
@@ -260,11 +257,11 @@
       "id": "eval",
       "surface": "Blind skill & model eval harness",
       "paths": [
-        "eval_skills.py",
+        "src/factonio/evals/**",
         "tools/eval_skills.py"
       ],
       "commands": [
-        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_eval_skills -v'",
+        "env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=src python3 -m unittest tests.test_eval_skills -v",
         "python3 -S tools/eval_skills.py bloat skills/build --json"
       ],
       "scenarios": [
@@ -277,12 +274,13 @@
       "id": "observability",
       "surface": "Decision trail, metrics & watchdog",
       "paths": [
-        "trail/**",
-        "metrics/**",
-        "watchdog.py"
+        "src/factonio/trail/**",
+        "src/factonio/metrics/**",
+        "src/factonio/runtime/__init__.py",
+        "src/factonio/runtime/watchdog.py"
       ],
       "commands": [
-        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_trail tests.test_watchdog_liveness tests.test_watchdog_metrics_api tests.test_metrics_history tests.test_recall_and_principles tests.test_mechanical_verify_gate -v'"
+        "env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=src python3 -m unittest tests.test_trail tests.test_watchdog_liveness tests.test_watchdog_metrics_api tests.test_metrics_history tests.test_recall_and_principles tests.test_mechanical_verify_gate -v"
       ],
       "scenarios": [
         "`trail.db` records append-only decisions and metric snapshots; `trail --audit` flags unclosed escalations and gate loosening.",
@@ -294,11 +292,11 @@
       "id": "summaries",
       "surface": "Opt-in summary names & attention summaries",
       "paths": [
-        "summaries/**",
-        "summary_hooks.py"
+        "src/factonio/summaries/**",
+        "src/factonio/runtime/summary_hooks.py"
       ],
       "commands": [
-        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_summaries tests.test_summary_triggers tests.test_mutation_hardening_core tests.test_architecture_invariants -v'"
+        "env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=src python3 -m unittest tests.test_summaries tests.test_summary_triggers tests.test_mutation_hardening_core tests.test_architecture_invariants -v"
       ],
       "scenarios": [
         "With `factonio_summary` unset (`source: \"off\"`) nothing is enqueued, no LLM call is made and `summaries.db` is never created; readers open `summaries.db` `?mode=ro` and fail closed to `{}` on a missing, directory or corrupt file.",
@@ -313,7 +311,7 @@
         "dashboard/**"
       ],
       "commands": [
-        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_watchdog_metrics_api tests.test_orchestrator_and_repos tests.test_metrics_history tests.test_dashboard_identity_and_settings tests.test_unified_trail_recording -v'"
+        "env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=src python3 -m unittest tests.test_watchdog_metrics_api tests.test_orchestrator_and_repos tests.test_metrics_history tests.test_dashboard_identity_and_settings tests.test_unified_trail_recording -v"
       ],
       "scenarios": [
         "All `/api/plugins/factonio/*` read routes stay read-only and barrier-scrubbed; write routes (`PATCH /repos/{slug}`, `POST /publish-pr`, `POST /merge-pr`, `POST /workstreams/{workstream}/archive`, `POST /trail/decisions`) validate inputs fail-closed.",
@@ -333,7 +331,7 @@
       ],
       "commands": [
         "node --check desktop/plugin.js",
-        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest tests.test_desktop_plugin -v'",
+        "env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=src python3 -m unittest tests.test_desktop_plugin -v",
         "bun run desktop:lint",
         "bun run desktop:arch",
         "bun run desktop:test",
@@ -389,7 +387,7 @@
         "tests/**"
       ],
       "commands": [
-        "sh -c 'd=$(mktemp -d); trap \"rm -rf \\\"$d\\\"\" EXIT; ln -s \"$PWD\" \"$d/factonio\"; env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=\"$d${PYTHONPATH:+:$PYTHONPATH}\" python3 -m unittest discover -s tests -v'"
+        "env -u HERMES_DELEGATED_CHILD_CONTEXT PYTHONPATH=src python3 -m unittest discover -s tests -v"
       ],
       "scenarios": [
         "Full unittest suite passes in isolated `HERMES_HOME` from any checkout or worktree path.",
@@ -461,7 +459,7 @@
       "timeout": 600,
       "description": "Quint model of verification.aggregate_panel_verdicts (pinned @informalsystems/quint@0.35.0, --backend typescript, no Java) model-checked for safety_inv, then real JSONL traces replayed: $FACTONIO_FORMAL_TRACE_JSONL when set (CI), else 5 traces emitted from the real code.",
       "covers": [
-        "verification.py"
+        "src/factonio/verification/panel.py"
       ],
       "sync_commit": "c29e2a6d2029ef461fd9b446c818639f4c2abf79",
       "bounds": "<= 4 lanes over vendors openai/anthropic/google/unknown; lanes are complete (done + pass/reject/inconclusive) or pending (running, no verdict) and may resolve; quint run --backend typescript --max-samples 500 --max-steps 8 --seed 42",
@@ -481,7 +479,7 @@
       "timeout": 600,
       "description": "Quint model of formal_verification.evaluate_verification_fast_path (pinned @informalsystems/quint@0.35.0, --backend typescript, no Java) model-checked for safety_inv, then real JSONL traces replayed: $FACTONIO_FAST_PATH_TRACE_JSONL when set, else 5 traces emitted from the real code (never the panel-scoped $FACTONIO_FORMAL_TRACE_JSONL).",
       "covers": [
-        "formal_verification.py"
+        "src/factonio/verification/formal.py"
       ],
       "sync_commit": "c99022fff97958e2cbb5fd5e51fd870a9931e7ef",
       "bounds": "<= 4 hooks (architecture/property_test/mutation/formal_spec/static_check; pass/fail/missing/duplicate); rigor standard/high/bogus; files none/pure_core/uncovered/high_risk; Mechanical Checks not_run/not_clean/subflag_bad/passed; holdouts unclassified/has_holdouts/none; quint run --backend typescript --max-samples 500 --max-steps 12 --seed 42",

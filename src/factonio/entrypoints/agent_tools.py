@@ -10,10 +10,10 @@ import threading
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, cast
 
-from .arena import ARENA_TARGETS, evaluate_arena, spawn_arena
-from .config import (
+from ..arena.arena import ARENA_TARGETS, evaluate_arena, spawn_arena
+from ..config.config import (
     DESIGN_PROVIDERS,
     GATE_VERIFY_ON_CI_POLICIES,
     PLUGIN_ID,
@@ -29,7 +29,7 @@ from .config import (
     resolve_publish_policy,
     strict_merge_method,
 )
-from .harness import (
+from ..harness import (
     DEFAULT_HOOK_TIMEOUT,
     HOOK_KINDS,
     audit_harness,
@@ -40,9 +40,9 @@ from .harness import (
     show_harness,
     verify_formal_trace,
 )
-from .issues import TRIAGE_ACTIONS, triage_repo_issues, verify_existing_fix
-from .metrics import capture_metrics_snapshot
-from .orchestrator import (
+from ..repos.issues import TRIAGE_ACTIONS, triage_repo_issues, verify_existing_fix
+from ..metrics import capture_metrics_snapshot
+from ..orchestrator import (
     WORKSTREAM_MODES,
     evaluate_verification_panel,
     spawn_design_card,
@@ -51,7 +51,7 @@ from .orchestrator import (
     start_workstream,
     workstream_status,
 )
-from .repos import (
+from ..repos import (
     AGENT_EDITABLE_REPO_FIELDS,
     add_repo,
     inspect_change_gate,
@@ -63,11 +63,11 @@ from .repos import (
     restack_stack,
     update_repo,
 )
-from .registries import resolve_repo_forge_id
-from .store_kanban import resolve_env_workstream
-from .vocabulary import FORGE_IDS, LAND_METHODS, contains_holdout_reference, scrub_public
-from .trail import log_decision
-from .validators import is_full_sha, validate_change_id, validate_default_branch
+from ..foundation.registries import resolve_repo_forge_id
+from ..foundation.store_kanban import resolve_env_workstream
+from ..foundation.vocabulary import FORGE_IDS, LAND_METHODS, contains_holdout_reference, scrub_public
+from ..trail import log_decision
+from ..foundation.validators import is_full_sha, validate_change_id, validate_default_branch
 
 
 def _json_ok(payload: dict[str, Any]) -> str:
@@ -1235,7 +1235,7 @@ def require_policy_clearance(tool_name: str, args: dict[str, Any]) -> Optional[E
 
 def _tool_land_change(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     cleared_key = require_policy_clearance("factonio_land_change", args)
-    flags = {name: _strict_flag(args, name, default) for name, default in _MERGE_FLAGS}
+    flags: dict[str, Any] = {name: _strict_flag(args, name, default) for name, default in _MERGE_FLAGS}
     change_id = args.get("change_id")
     if isinstance(change_id, bool):
         raise ValueError("change_id must be a change number or local branch name, not a boolean")
@@ -1316,11 +1316,12 @@ def _tool_publish_change(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
     # An approved call publishes onto the base resolved at approval time, even if default_branch changed since.
     base_branch = cleared_key[4] if cleared_key is not None else args.get("base_branch")
     # Pass raw values: publish_pr validates and records a refused trail row for bad input.
+    raw: Callable[[str], Any] = args.get
     return publish_pr(
-        args.get("repo"),
-        args.get("branch"),
-        expected_head_sha=args.get("expected_head_sha"),
-        title=args.get("title"),
+        raw("repo"),
+        raw("branch"),
+        expected_head_sha=raw("expected_head_sha"),
+        title=raw("title"),
         body=args.get("body"),
         base_branch=base_branch,
         draft=args["draft"] if "draft" in args else False,
@@ -1734,12 +1735,13 @@ def _verify_existing_fix(args: dict[str, Any], trail: dict[str, Any], issue_numb
     pr_number = _strict_int(args.get("change_id"), "change_id")
     if pr_number is None or not args.get("head_sha"):
         raise ValueError("verify_existing_fix requires change_id and the Change's exact head_sha")
+    raw: Callable[[str], Any] = args.get
     return verify_existing_fix(
-        args.get("before_runs") if args.get("before_runs") is not None else [],
-        args.get("after_runs") if args.get("after_runs") is not None else [],
+        raw("before_runs") if raw("before_runs") is not None else [],
+        raw("after_runs") if raw("after_runs") is not None else [],
         pr_number=pr_number,
         head_sha=str(args["head_sha"]),
-        required_runs=_strict_int(args.get("required_runs"), "required_runs", default=2, minimum=2),
+        required_runs=cast(int, _strict_int(args.get("required_runs"), "required_runs", default=2, minimum=2)),
         base_sha=str(args["base_sha"]) if args.get("base_sha") is not None else None,
         repo=args.get("repo") or None,
         issue_number=issue_number,
@@ -1764,7 +1766,7 @@ def _tool_triage_issues(args: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
         require_opt_in_label=args.get("require_opt_in_label") or None,
         allowed_authors=args.get("allowed_authors") or None,
         allowed_labels=args.get("allowed_labels") or None,
-        limit=_strict_int(args.get("limit"), "limit", default=30),
+        limit=cast(int, _strict_int(args.get("limit"), "limit", default=30)),
         **trail,
     )
 

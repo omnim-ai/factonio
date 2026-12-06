@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from fnmatch import fnmatchcase
 from typing import Any, Callable, Iterable, Mapping, Optional
 
-from .registries import (
+from ..foundation.registries import (
     CAPABILITY_CATEGORIES,
     HOOK_KINDS,
     QUINT_RUN_COMMAND,

@@ -17,14 +17,14 @@ from unittest import mock
 from tests._env import PLUGIN_ROOT
 from tests.contracts.report_contract import ReportContractTests
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
-from factonio import registries
-from factonio.ports import (
+from factonio.foundation import registries
+from factonio.foundation.ports import (
     MAX_REPORT_FINDINGS, ReportConfig, ReportFinding, ReportParseError, ReportSummary, ReportThreshold,
 )
-from factonio.registries import STACK_PACK_ID_RE, Registry, validate_report_config, validate_report_parser
+from factonio.foundation.registries import STACK_PACK_ID_RE, Registry, validate_report_config, validate_report_parser
 
 
 def _reject_constant(name: str) -> Any:

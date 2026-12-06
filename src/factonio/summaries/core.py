@@ -14,7 +14,7 @@ import re
 import unicodedata
 from typing import Any, Mapping, Optional
 
-from ..vocabulary import HOLDOUT_REDACTED, contains_holdout_reference, fold_text, scrub_public
+from ..foundation.vocabulary import HOLDOUT_REDACTED, contains_holdout_reference, fold_text, scrub_public
 
 NAME_KINDS: tuple[str, ...] = ("workstream_name", "unit_name", "card_name")
 ATTENTION_KINDS: tuple[str, ...] = ("card_attention", "panel_disagreement", "gate_hold", "watchdog_alert")

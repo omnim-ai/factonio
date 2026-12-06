@@ -19,7 +19,7 @@ from types import ModuleType
 from typing import Any, Iterable, Mapping, Optional
 
 from ..summaries import stable_unit_key, unit_entity_key
-from ..vocabulary import GLOSSARY_CANONICAL_PHASES, INCONCLUSIVE_VERDICTS, REJECT_VERDICTS, VERIFY_PHASES
+from ..foundation.vocabulary import GLOSSARY_CANONICAL_PHASES, INCONCLUSIVE_VERDICTS, REJECT_VERDICTS, VERIFY_PHASES
 
 _UNIT_PHASES = frozenset({"build", "verify-code", "verify-behavior"})
 _ATTENTION_STATUSES = frozenset({"blocked", "triage"})

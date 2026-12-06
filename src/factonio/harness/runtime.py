@@ -31,7 +31,7 @@ try:
 except ModuleNotFoundError:  # Python < 3.11: TOML manifests are skipped
     tomllib = None  # type: ignore[assignment]
 
-from ..git_cli import (
+from ..foundation.git_cli import (
     GIT_LOCATION_ENV_VARS,
     SUBPROCESS_ENV_ALLOWLIST as SUBPROCESS_ENV_ALLOWLIST,
     clean_git_env,
@@ -40,9 +40,9 @@ from ..git_cli import (
     run_git_ro,
     run_process_captured,
 )
-from ..harness_profiles import detect_stack_profiles, merge_stack_pack_metadata
-from ..ports import EnvRunnerConfig, EnvRunnerError, EnvSession
-from ..registries import ENV_RUNNER_REGISTRY, validate_runtime_config
+from .profiles import detect_stack_profiles, merge_stack_pack_metadata
+from ..foundation.ports import EnvRunnerConfig, EnvRunnerError, EnvSession
+from ..foundation.registries import ENV_RUNNER_REGISTRY, validate_runtime_config
 from .approval import HarnessApprovalError, enforce_harness_approval
 from .markdown import effective_hooks_and_phases, split_sections
 from .reports import check_preexisting_report, gate_report, report_config
@@ -163,7 +163,7 @@ def resolve_repo(repo_spec: Any) -> dict[str, Any]:
     if not spec:
         raise ValueError("repo is required (registered slug, 'owner/repo', or a local path)")
     try:
-        from ..config import get_repo
+        from ..config.config import get_repo
 
         entry = get_repo(spec)
     except Exception:

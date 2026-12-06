@@ -11,8 +11,8 @@ import posixpath
 import re
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, TypeGuard
 
-from ..registries import validate_report_config, validate_runtime_config
-from ..validators import (
+from ..foundation.registries import validate_report_config, validate_runtime_config
+from ..foundation.validators import (
     CACHE_DIR_PLACEHOLDER,
     validate_cache_env,
     validate_container_abs_path,
@@ -20,7 +20,7 @@ from ..validators import (
     validate_regenerable_dirs,
     validate_unit_slug,
 )
-from ..vocabulary import (
+from ..foundation.vocabulary import (
     DEPRECATED_HOOK_KINDS,
     HOLDOUT_REDACTED,
     HOOK_KINDS as HOOK_KINDS,

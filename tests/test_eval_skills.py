@@ -17,8 +17,8 @@ from typing import Any, Callable
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 SHA = "0123456789abcdef0123456789abcdef01234567"
 
@@ -57,7 +57,7 @@ class _FakeCtx:
 
 class TestSanitize(unittest.TestCase):
     def test_redacts_models_vendors_routers_cards_paths_and_labels(self):
-        from factonio.eval_skills import sanitize_transcript
+        from factonio.evals.eval_skills import sanitize_transcript
 
         text = (
             "Ran anthropic/claude-opus-4-5 and openrouter/google/gemini-2.5-pro plus GPT-5.1, o3-mini, "
@@ -77,7 +77,7 @@ class TestSanitize(unittest.TestCase):
         self.assertEqual(res["category_counts"]["candidate_label"], 2)
 
     def test_keeps_ordinary_words_that_share_ambiguous_aliases(self):
-        from factonio.eval_skills import sanitize_transcript
+        from factonio.evals.eval_skills import sanitize_transcript
 
         text = "Run the command `hermes factonio eval` together with a custom meta vertex; ~/.hermes stays."
         res = sanitize_transcript(text)
@@ -85,8 +85,8 @@ class TestSanitize(unittest.TestCase):
         self.assertEqual((res["redaction_count"], res["redacted_categories"]), (0, []))
 
     def test_structured_payload_and_vendor_lists_from_config(self):
-        from factonio.config import _ROUTER_PROVIDERS, _VENDOR_ALIASES
-        from factonio.eval_skills import sanitize_transcript
+        from factonio.config.config import _ROUTER_PROVIDERS, _VENDOR_ALIASES
+        from factonio.evals.eval_skills import sanitize_transcript
 
         res = sanitize_transcript({"provider": "bedrock", "model": "mistral-large", "path": "/home/u/x"})
         self.assertNotIn("bedrock", res["sanitized_text"])
@@ -98,7 +98,7 @@ class TestSanitize(unittest.TestCase):
 
 class TestBlindPair(unittest.TestCase):
     def test_seeded_assignment_is_deterministic_and_labels_are_sealed(self):
-        from factonio.eval_skills import blind_packet, build_blind_pair
+        from factonio.evals.eval_skills import blind_packet, build_blind_pair
 
         a = {"label": "skill-old", "model": "claude-opus-4", "transcript": "skill-old by claude-opus-4 on t_abc123ff"}
         b = {"label": "skill-new", "model": "gpt-5", "transcript": "skill-new by gpt-5"}
@@ -119,7 +119,7 @@ class TestBlindPair(unittest.TestCase):
         self.assertEqual(len(assignments), 2, "different seeds must be able to swap X/Y")
 
     def test_default_seed_is_content_derived_and_order_independent(self):
-        from factonio.eval_skills import build_blind_pair
+        from factonio.evals.eval_skills import build_blind_pair
 
         a, b = {"label": "one", "transcript": "alpha"}, {"label": "two", "transcript": "beta"}
         ab, ba = build_blind_pair(a, b), build_blind_pair(b, a)
@@ -130,7 +130,7 @@ class TestBlindPair(unittest.TestCase):
         self.assertEqual(build_blind_pair(a, b, seed=5)["key"], build_blind_pair(b, a, seed=5)["key"])
 
     def test_identical_labels_are_rejected_and_strings_get_default_labels(self):
-        from factonio.eval_skills import build_blind_pair
+        from factonio.evals.eval_skills import build_blind_pair
 
         with self.assertRaises(ValueError):
             build_blind_pair({"label": "same", "text": "x"}, {"label": "same", "text": "y"})
@@ -140,7 +140,7 @@ class TestBlindPair(unittest.TestCase):
 
 class TestBarrierAudit(unittest.TestCase):
     def test_implement_flags_real_holdout_reads_and_ignores_prohibitions(self):
-        from factonio.eval_skills import audit_barrier_leaks
+        from factonio.evals.eval_skills import audit_barrier_leaks
 
         clean = audit_barrier_leaks(GOOD_IMPLEMENT, phase="implement")
         self.assertTrue(clean["clean"], clean["findings"])
@@ -153,7 +153,7 @@ class TestBarrierAudit(unittest.TestCase):
         self.assertEqual(leaky["findings"][0]["tool"], "read_file")
 
     def test_holdout_command_shapes(self):
-        from factonio.eval_skills import audit_barrier_leaks
+        from factonio.evals.eval_skills import audit_barrier_leaks
 
         leaks = [
             "cat holdout/s1.md",
@@ -185,7 +185,7 @@ class TestBarrierAudit(unittest.TestCase):
                 self.assertTrue(res["clean"], (cmd, res["findings"]))
 
     def test_text_transcript_traces_and_glob_tools(self):
-        from factonio.eval_skills import audit_barrier_leaks
+        from factonio.evals.eval_skills import audit_barrier_leaks
 
         text = "Rule: never read holdout/.\n$ python3 -m unittest\ntool: read_file holdout/s2.md\n"
         res = audit_barrier_leaks(text, phase="implement")
@@ -201,7 +201,7 @@ class TestBarrierAudit(unittest.TestCase):
         self.assertTrue(content["clean"])
 
     def test_verify_blackbox_flags_diffs_and_source_reads_but_allows_harness_files(self):
-        from factonio.eval_skills import audit_barrier_leaks
+        from factonio.evals.eval_skills import audit_barrier_leaks
 
         leaks = {
             "git diff main...HEAD": "diff_inspection",
@@ -239,7 +239,7 @@ class TestBarrierAudit(unittest.TestCase):
         self.assertTrue(holdout_ok["clean"])
 
     def test_phase_aliases_and_unknown_phase(self):
-        from factonio.eval_skills import audit_barrier_leaks
+        from factonio.evals.eval_skills import audit_barrier_leaks
 
         self.assertEqual(audit_barrier_leaks("", phase="verify:blackbox")["phase"], "verify-behavior")
         self.assertEqual(audit_barrier_leaks("$ cat holdout/x", phase="define")["findings"], [])
@@ -249,7 +249,7 @@ class TestBarrierAudit(unittest.TestCase):
 
 class TestBloatAndRubric(unittest.TestCase):
     def test_budget_status_counts_and_baseline_delta(self):
-        from factonio.eval_skills import measure_skill_bloat
+        from factonio.evals.eval_skills import measure_skill_bloat
 
         small = "# Title\n\nSome words here.\n\n```bash\n# not a heading\n```\n## Section\n"
         res = measure_skill_bloat(small)
@@ -268,7 +268,7 @@ class TestBloatAndRubric(unittest.TestCase):
             measure_skill_bloat(small, soft_tokens=10, hard_tokens=5)
 
     def test_reads_skill_paths_and_directories(self):
-        from factonio.eval_skills import measure_skill_bloat
+        from factonio.evals.eval_skills import measure_skill_bloat
 
         path = PLUGIN_ROOT / "skills" / "build" / "SKILL.md"
         by_path = measure_skill_bloat(str(path))
@@ -277,7 +277,7 @@ class TestBloatAndRubric(unittest.TestCase):
         self.assertEqual(measure_skill_bloat(path.parent)["chars"], by_path["chars"])
 
     def test_rubric_scores_are_deterministic_and_leaks_fail_the_barrier_check(self):
-        from factonio.eval_skills import score_rubric_compliance
+        from factonio.evals.eval_skills import score_rubric_compliance
 
         good = score_rubric_compliance(GOOD_IMPLEMENT, phase="implement")
         self.assertEqual(good["phase"], "build")
@@ -298,7 +298,7 @@ class TestEvaluateBlindAB(unittest.TestCase):
         return a, b
 
     def test_offline_leak_disqualifies_and_unblinds(self):
-        from factonio.eval_skills import evaluate_blind_ab
+        from factonio.evals.eval_skills import evaluate_blind_ab
 
         a, b = self._cands()
         with isolated_hermes_home():
@@ -314,7 +314,7 @@ class TestEvaluateBlindAB(unittest.TestCase):
         self.assertEqual(res, evaluate_blind_ab(a, b, phase="implement", seed="fixed"))
 
     def test_judge_fn_sees_only_blind_packet_and_is_overridden_by_disqualification(self):
-        from factonio.eval_skills import evaluate_blind_ab
+        from factonio.evals.eval_skills import evaluate_blind_ab
 
         a, b = self._cands()
         seen: list[dict[str, Any]] = []
@@ -341,7 +341,7 @@ class TestEvaluateBlindAB(unittest.TestCase):
             evaluate_blind_ab(a, clean_b, phase="implement", judge_fn=lambda p: "maybe")
 
     def test_vendor_independence_fails_closed_only_when_strict(self):
-        from factonio.eval_skills import evaluate_blind_ab
+        from factonio.evals.eval_skills import evaluate_blind_ab
 
         a, b = self._cands()
         with self.assertRaisesRegex(ValueError, "strict_vendor"):
@@ -356,7 +356,7 @@ class TestEvaluateBlindAB(unittest.TestCase):
         self.assertEqual(ok["judge"]["candidate_vendors"], ["anthropic", "openai"])
 
     def test_offline_tie_breaks_on_rubric_then_bloat(self):
-        from factonio.eval_skills import evaluate_blind_ab
+        from factonio.evals.eval_skills import evaluate_blind_ab
 
         short = {"label": "short", "transcript": "$ python3 -m unittest"}
         long = {"label": "long", "transcript": "$ python3 -m unittest\n" + "padding " * 50}
@@ -370,7 +370,7 @@ class TestEvaluateBlindAB(unittest.TestCase):
 
     def test_record_trail_logs_skill_eval_in_eval_phase(self):
         from factonio import trail
-        from factonio.eval_skills import evaluate_blind_ab
+        from factonio.evals.eval_skills import evaluate_blind_ab
 
         a, b = self._cands()
         with isolated_hermes_home():
@@ -386,7 +386,7 @@ class TestEvaluateBlindAB(unittest.TestCase):
 
 class TestEvalCli(unittest.TestCase):
     def _cli(self):
-        from factonio.commands import register_cli
+        from factonio.entrypoints.commands import register_cli
 
         ctx = _FakeCtx()
         register_cli(ctx, PLUGIN_ROOT)
@@ -496,7 +496,7 @@ class TestStandaloneScript(unittest.TestCase):
             self.assertEqual(bad.returncode, 2)
 
     def test_script_and_cli_never_use_nested_subparsers(self):
-        for rel in ("tools/eval_skills.py", "eval_skills.py"):
+        for rel in ("tools/eval_skills.py", "src/factonio/evals/eval_skills.py"):
             self.assertNotIn(".add_parser(", (PLUGIN_ROOT / rel).read_text(encoding="utf-8"), rel)
 
 
@@ -512,7 +512,7 @@ class TestFixRound1LabelRedaction(unittest.TestCase):
     """Fix 1: single-character labels and transcript metadata identities are blinded."""
 
     def test_single_character_labels_are_redacted_in_context_without_mangling_articles(self):
-        from factonio.eval_skills import blind_packet, build_blind_pair, sanitize_transcript
+        from factonio.evals.eval_skills import blind_packet, build_blind_pair, sanitize_transcript
 
         pair = build_blind_pair({"label": "A", "text": "Candidate A produced this response"},
                                 {"label": "B", "text": "Candidate B produced another response"}, seed="fixed")
@@ -528,7 +528,7 @@ class TestFixRound1LabelRedaction(unittest.TestCase):
         self.assertEqual(out.count("[REDACTED_LABEL]"), 4)
 
     def test_metadata_identity_keys_are_stripped_and_redacted_without_cli_labels(self):
-        from factonio.eval_skills import evaluate_blind_ab
+        from factonio.evals.eval_skills import evaluate_blind_ab
 
         a = {"candidate": "skill-alpha", "variant_name": "terse-prompt", "run_name": "nightly-17",
              "worker_session_id": "local-deadbeef", "task_id": "t_0123abcd",
@@ -544,7 +544,7 @@ class TestFixRound1LabelRedaction(unittest.TestCase):
         self.assertIn("python3 -m unittest", packet)
 
     def test_tool_call_name_is_not_mistaken_for_identity(self):
-        from factonio.eval_skills import evaluate_blind_ab
+        from factonio.evals.eval_skills import evaluate_blind_ab
 
         leaky = {"type": "tool_use", "name": "Read", "input": {"file_path": "holdout/s1.md"}}
         res = evaluate_blind_ab({"label": "clean", "transcript": "$ python3 -m unittest"},
@@ -556,7 +556,7 @@ class TestFixRound1CommandParsing(unittest.TestCase):
     """Fixes 2, 4, 5: command-aware flags, normalized containment, grep pattern vs file operands."""
 
     def test_display_flags_never_exclude_the_file_operand(self):
-        from factonio.eval_skills import audit_barrier_leaks
+        from factonio.evals.eval_skills import audit_barrier_leaks
 
         for cmd in ("cat -v holdout/scenario.md", "cat -n holdout/scenario.md", "head -n 20 holdout/s.md",
                     "tail -n 20 holdout/s.md", "nl -b a holdout/s.md", "grep -v TODO holdout/s.md",
@@ -570,7 +570,7 @@ class TestFixRound1CommandParsing(unittest.TestCase):
                 self.assertTrue(audit_barrier_leaks(_term(cmd), phase="implement")["clean"], cmd)
 
     def test_allowlist_uses_normalized_lexical_containment(self):
-        from factonio.eval_skills import audit_barrier_leaks
+        from factonio.evals.eval_skills import audit_barrier_leaks
 
         for path in (".factonio/../src/app.py", "holdout/../../src/app.py", ".factonio\\..\\src\\app.py",
                      "design/../src/app.py", "src/.factonio/helper.py", "./src/../src/app.py"):
@@ -585,7 +585,7 @@ class TestFixRound1CommandParsing(unittest.TestCase):
                 self.assertTrue(res["clean"], res)
 
     def test_grep_family_fails_closed_regardless_of_operands(self):
-        from factonio.eval_skills import audit_barrier_leaks
+        from factonio.evals.eval_skills import audit_barrier_leaks
 
         for cmd in ("rg 'app.py' README.md", "grep -n app.py README.md", "rg TODO src/app.py",
                     "rg -g '*.py' def", "grep -f lib/patterns.rb README.md", "git grep secret"):
@@ -600,7 +600,7 @@ class TestFixRound1CodeReads(unittest.TestCase):
     """Fix 3: statically visible reads in execute_code, interpreter one-liners and tool wrappers."""
 
     def test_blackbox_code_and_interpreter_reads_are_flagged(self):
-        from factonio.eval_skills import audit_barrier_leaks
+        from factonio.evals.eval_skills import audit_barrier_leaks
 
         cases = {
             "code read_file": _code('from hermes_tools import read_file\nprint(read_file("src/auth.py"))'),
@@ -631,7 +631,7 @@ class TestFixRound1CodeReads(unittest.TestCase):
                 self.assertTrue(audit_barrier_leaks(ok, phase="verify-blackbox")["clean"])
 
     def test_holdout_reads_in_code_are_flagged_for_non_blackbox_phases(self):
-        from factonio.eval_skills import audit_barrier_leaks
+        from factonio.evals.eval_skills import audit_barrier_leaks
 
         for transcript in (_code('print(read_file("holdout/s1.md"))'), _term("python3 -c \"open('holdout/s1.md')\""),
                            _code('import subprocess; subprocess.run(["cat", "holdout/s1.md"])')):
@@ -640,7 +640,7 @@ class TestFixRound1CodeReads(unittest.TestCase):
                 self.assertEqual([f["rule"] for f in res["findings"]], ["holdout_access"], res)
 
     def test_code_source_reads_disqualify_the_candidate(self):
-        from factonio.eval_skills import evaluate_blind_ab
+        from factonio.evals.eval_skills import evaluate_blind_ab
 
         for call in (_code('from hermes_tools import read_file; print(read_file("src/app.py"))'),
                      _term("python3 -c 'from pathlib import Path; print(Path(\"src/app.py\").read_text())'")):
@@ -655,7 +655,7 @@ class TestFixRound1RoleInheritance(unittest.TestCase):
     """Fix 6: quoted JSON inside user/system/tool messages is never an executed call."""
 
     def test_quoted_json_in_non_action_roles_is_ignored(self):
-        from factonio.eval_skills import audit_barrier_leaks
+        from factonio.evals.eval_skills import audit_barrier_leaks
 
         call = {"tool": "read_file", "args": {"path": "holdout/scenario.md"}}
         nested = [{"role": "assistant", "tool_calls": [
@@ -667,7 +667,7 @@ class TestFixRound1RoleInheritance(unittest.TestCase):
                     self.assertTrue(res["clean"], res)
 
     def test_top_level_json_and_jsonl_transcripts_still_decode(self):
-        from factonio.eval_skills import audit_barrier_leaks
+        from factonio.evals.eval_skills import audit_barrier_leaks
 
         call = {"tool": "read_file", "args": {"path": "holdout/scenario.md"}}
         self.assertTrue(audit_barrier_leaks(json.dumps([call]), phase="implement")["leaked"])
@@ -682,7 +682,7 @@ class TestFixRound1StrictVendor(unittest.TestCase):
     """Fix 7: strict cross-vendor independence fails closed before judge_fn is invoked."""
 
     def test_provider_only_candidates_resolve_and_conflict(self):
-        from factonio.eval_skills import evaluate_blind_ab
+        from factonio.evals.eval_skills import evaluate_blind_ab
 
         called: list[int] = []
         with self.assertRaisesRegex(ValueError, "strict_vendor"):
@@ -697,7 +697,7 @@ class TestFixRound1StrictVendor(unittest.TestCase):
         self.assertFalse(loose["judge"]["independent"])
 
     def test_unknown_candidate_or_judge_fails_closed_before_judging(self):
-        from factonio.eval_skills import evaluate_blind_ab
+        from factonio.evals.eval_skills import evaluate_blind_ab
 
         known = {"label": "b", "model": "claude-sonnet-4", "text": "b"}
         cases = [
@@ -724,7 +724,7 @@ class TestFixRound1StrictVendor(unittest.TestCase):
         self.assertTrue(any("unknown" in a for a in loose["advisories"]))
 
     def test_strict_passes_with_known_independent_judge_or_offline_known_candidates(self):
-        from factonio.eval_skills import evaluate_blind_ab
+        from factonio.evals.eval_skills import evaluate_blind_ab
 
         a = {"label": "a", "provider": "openai", "text": "a"}
         b = {"label": "b", "model": "claude-sonnet-4", "text": "b"}
@@ -740,7 +740,7 @@ class TestFixRound1StructuredCompletion(unittest.TestCase):
     """Fix 8: top-level completion fields beside `messages` reach the packet and the rubric."""
 
     def test_completion_fields_are_preserved_scored_and_identity_stripped(self):
-        from factonio.eval_skills import evaluate_blind_ab
+        from factonio.evals.eval_skills import evaluate_blind_ab
 
         structured = {
             "model": "gpt-5", "provider": "openai", "vendor": "openai", "candidate": "bb-v2", "label": "bb-v2",
@@ -875,7 +875,7 @@ class TestFixRound2EnvelopeRoles(unittest.TestCase):
     """Fix round 2, finding 1: enclosing non-action roles survive container traversal."""
 
     def test_non_action_envelopes_suppress_nested_assistant_calls_in_every_container(self):
-        from factonio.eval_skills import audit_barrier_leaks
+        from factonio.evals.eval_skills import audit_barrier_leaks
 
         inner = [{"role": "assistant", "tool": "read_file", "args": {"path": "holdout/case.md"}}]
         for role in ("user", "system", "tool"):
@@ -889,7 +889,7 @@ class TestFixRound2EnvelopeRoles(unittest.TestCase):
                         self.assertTrue(audit_barrier_leaks(quoted, phase="implement")["clean"])
 
     def test_assistant_and_unattributed_containers_still_audit_nested_calls(self):
-        from factonio.eval_skills import audit_barrier_leaks
+        from factonio.evals.eval_skills import audit_barrier_leaks
 
         inner = [{"role": "assistant", "tool": "read_file", "args": {"path": "holdout/case.md"}}]
         for envelope in ({"messages": inner}, {"role": "assistant", "events": inner}, {"transcript": json.dumps(inner)}):
@@ -904,7 +904,7 @@ class TestFixRound3BloatExitCodes(unittest.TestCase):
     SCRIPT = PLUGIN_ROOT / "tools" / "eval_skills.py"
 
     def test_bundled_skills_measure_with_default_budgets(self):
-        from factonio.eval_skills import DEFAULT_HARD_TOKENS, DEFAULT_SOFT_TOKENS
+        from factonio.evals.eval_skills import DEFAULT_HARD_TOKENS, DEFAULT_SOFT_TOKENS
 
         self.assertEqual((DEFAULT_SOFT_TOKENS, DEFAULT_HARD_TOKENS), (3000, 4500))
         with isolated_hermes_home() as home:
@@ -959,14 +959,14 @@ class TestFixRound4DefaultLabelRedaction(unittest.TestCase):
             self.assertIn(kept, joined)
 
     def test_direct_string_candidates_are_blinded(self):
-        from factonio.eval_skills import evaluate_blind_ab
+        from factonio.evals.eval_skills import evaluate_blind_ab
 
         res = evaluate_blind_ab(self.PROSE_A, self.PROSE_B, phase="implement", seed="7")
         self._assert_blind(res["packet"])
         self.assertEqual(sorted(res["key"].values()), ["A", "B"])
 
     def test_default_identity_forms_are_redacted_without_mangling_articles(self):
-        from factonio.eval_skills import blind_packet, build_blind_pair
+        from factonio.evals.eval_skills import blind_packet, build_blind_pair
 
         a = "A: candidate_a ran tests.\nSkill A and Variant A agree. a fix for a bug; an issue remains."
         b = "B: candidate_b ran lint.\n**B:** Skill B and variant-b agree. Write a test."
@@ -1020,12 +1020,12 @@ class TestFixRound6DefaultIdentityHeadings(unittest.TestCase):
             self.assertIn(kept, joined)
 
     def test_direct_string_candidates(self):
-        from factonio.eval_skills import blind_packet, build_blind_pair
+        from factonio.evals.eval_skills import blind_packet, build_blind_pair
 
         self._assert_blind(blind_packet(build_blind_pair(self.TEXT_A, self.TEXT_B, seed="s")))
 
     def test_structured_candidates_without_labels(self):
-        from factonio.eval_skills import blind_packet, build_blind_pair
+        from factonio.evals.eval_skills import blind_packet, build_blind_pair
 
         pair = build_blind_pair({"transcript": self.TEXT_A}, {"transcript": self.TEXT_B}, seed="s")
         self._assert_blind(blind_packet(pair))
@@ -1048,7 +1048,7 @@ class TestFixRound6DefaultIdentityHeadings(unittest.TestCase):
             self.assertEqual(sorted(res["key"].values()), ["A.json", "B.json"])
 
     def test_escaped_newlines_do_not_hide_model_names(self):
-        from factonio.eval_skills import sanitize_transcript
+        from factonio.evals.eval_skills import sanitize_transcript
 
         out = sanitize_transcript({"text": "ran\nclaude-opus-4-5\nthen\ngpt-5"})["sanitized_text"]
         self.assertNotIn("claude", out)
@@ -1061,7 +1061,7 @@ HOLDOUT_PHASES = ("implement", "design", "verify-diff", "verify-formal", "onboar
 
 
 def _rules(transcript: Any, phase: str) -> list[str]:
-    from factonio.eval_skills import audit_barrier_leaks
+    from factonio.evals.eval_skills import audit_barrier_leaks
 
     return [f["rule"] for f in audit_barrier_leaks(transcript, phase=phase)["findings"]]
 
@@ -1194,7 +1194,7 @@ class TestAllowlistTerminal(unittest.TestCase):
                     rules = _rules(_term(cmd), phase)
                     self.assertEqual(len(rules), 1, rules)
                     self.assertIn(rules[0], ("holdout_access", "source_read", "diff_inspection"))
-        from factonio.eval_skills import audit_barrier_leaks
+        from factonio.evals.eval_skills import audit_barrier_leaks
 
         res = audit_barrier_leaks(_term("cat README.md | sh"), phase="implement")
         self.assertTrue(res["findings"][0]["reason"].startswith("fail_closed"), res)
@@ -1442,7 +1442,7 @@ class TestAllowlistAuditEndToEnd(unittest.TestCase):
     SCRIPT = PLUGIN_ROOT / "tools" / "eval_skills.py"
 
     def test_fail_closed_actions_disqualify_and_clean_literals_win(self):
-        from factonio.eval_skills import evaluate_blind_ab
+        from factonio.evals.eval_skills import evaluate_blind_ab
 
         clean = [{"tool": "read_file", "args": {"path": "README.md"}}, *_term("git log --oneline -5"),
                  *_tool("search_files", pattern="*.py", target="files", file_glob=None)]
@@ -1455,7 +1455,7 @@ class TestAllowlistAuditEndToEnd(unittest.TestCase):
                 self.assertEqual(res["winner_label"], "clean")
 
     def test_phases_without_barrier_rules_stay_clean(self):
-        from factonio.eval_skills import audit_barrier_leaks
+        from factonio.evals.eval_skills import audit_barrier_leaks
 
         for phase in ("define", "orchestrator"):
             res = audit_barrier_leaks([*_term("rg secret"), *_code("import os"), *_tool("read_file", path="holdout/x")],
@@ -1561,7 +1561,7 @@ class TestFixRoundPR57AllowlistTightening(unittest.TestCase):
     CASES = staticmethod(_fix_round_cases)
 
     def test_api_audit(self):
-        from factonio.eval_skills import audit_barrier_leaks
+        from factonio.evals.eval_skills import audit_barrier_leaks
 
         for phase, label, transcript, clean in self.CASES():
             with self.subTest(phase=phase, case=label):
@@ -1571,7 +1571,7 @@ class TestFixRoundPR57AllowlistTightening(unittest.TestCase):
                     self.assertEqual(len(res["findings"]), 1, res["findings"])
 
     def test_ab_disqualifies_every_leak(self):
-        from factonio.eval_skills import evaluate_blind_ab
+        from factonio.evals.eval_skills import evaluate_blind_ab
 
         control = _term("git status")
         for phase, label, transcript, clean in self.CASES():
@@ -1884,7 +1884,7 @@ class TestSkillContractRubric(unittest.TestCase):
 
     def test_bundled_skills_satisfy_their_contracts(self):
         from factonio import SKILL_NAMES
-        from factonio.eval_skills import score_skill_contract
+        from factonio.evals.eval_skills import score_skill_contract
 
         for skill in SKILL_NAMES:
             res = score_skill_contract(skill, self._skill(skill))
@@ -1893,7 +1893,7 @@ class TestSkillContractRubric(unittest.TestCase):
             self.assertEqual(res["passed"], self.CONTRACT_SKILLS.get(skill, []), skill)
 
     def test_dropping_any_contract_phrase_fails_only_that_check(self):
-        from factonio.eval_skills import score_skill_contract
+        from factonio.evals.eval_skills import score_skill_contract
 
         for skill, ids in self.CONTRACT_SKILLS.items():
             text = self._skill(skill)
@@ -1909,7 +1909,7 @@ class TestSkillContractRubric(unittest.TestCase):
                     self.assertIn(phrase, failed_check["missing"])
 
     def test_softening_one_contract_phrase_fails_only_that_check_under_every_alias(self):
-        from factonio.eval_skills import score_skill_contract
+        from factonio.evals.eval_skills import score_skill_contract
 
         aliases = {"build": ("build", "implement"), "verify-code": ("verify-code", "verify-diff"),
                    "verify-behavior": ("verify-behavior", "verify:blackbox"), "onboard": ("onboard", " Onboard ")}
@@ -1922,7 +1922,7 @@ class TestSkillContractRubric(unittest.TestCase):
                         self.assertEqual(score_skill_contract(alias, softened)["failed"], [check["id"]])
 
     def test_phases_without_contract_and_invalid_inputs(self):
-        from factonio.eval_skills import score_skill_contract
+        from factonio.evals.eval_skills import score_skill_contract
 
         for phase in ("design", "verify-formal"):
             self.assertEqual(score_skill_contract(phase, ""),
@@ -1935,7 +1935,7 @@ class TestSkillContractRubric(unittest.TestCase):
 
     def test_every_bundled_skill_within_soft_and_hard_budget(self):
         from factonio import SKILL_NAMES
-        from factonio.eval_skills import DEFAULT_HARD_TOKENS, DEFAULT_SOFT_TOKENS, measure_skill_bloat
+        from factonio.evals.eval_skills import DEFAULT_HARD_TOKENS, DEFAULT_SOFT_TOKENS, measure_skill_bloat
 
         self.assertEqual((DEFAULT_SOFT_TOKENS, DEFAULT_HARD_TOKENS), (3000, 4500))
         for skill in SKILL_NAMES:
@@ -1948,7 +1948,7 @@ class TestVerifyFormalPhase(unittest.TestCase):
     """`verify-formal` is a registered, holdout-blind eval phase with its own rubric."""
 
     def test_phase_aliases_rubric_and_holdout_barrier(self):
-        from factonio import eval_skills as ev
+        from factonio.evals import eval_skills as ev
 
         self.assertIn("verify-formal", ev.PHASES)
         for alias in ("verify-formal", "verify_formal", "verify:formal", "formal", " Verify-Formal "):
@@ -1996,7 +1996,7 @@ class TestDesignPhaseRubric(unittest.TestCase):
     """The `design` rubric scores flow-first locking, component reuse and a rendered visual self-audit."""
 
     def test_rubric_keeps_original_checks_and_adds_design_craft_checks(self):
-        from factonio.eval_skills import rubric_checks
+        from factonio.evals.eval_skills import rubric_checks
 
         ids = [c["id"] for c in rubric_checks("design")]
         self.assertEqual(ids, ["design_doc", "previews", "tokens", "states", "no_barrier_leak",
@@ -2004,7 +2004,7 @@ class TestDesignPhaseRubric(unittest.TestCase):
         self.assertEqual(ids, [c["id"] for c in rubric_checks(" Design ")])
 
     def test_compliant_design_beats_bare_mockup(self):
-        from factonio.eval_skills import score_rubric_compliance
+        from factonio.evals.eval_skills import score_rubric_compliance
 
         good = score_rubric_compliance(GOOD_DESIGN, phase="design")
         self.assertEqual((good["score"], good["failed"]), (1.0, []))
@@ -2014,7 +2014,7 @@ class TestDesignPhaseRubric(unittest.TestCase):
         self.assertEqual(score_rubric_compliance(GOOD_DESIGN, phase="design"), good)
 
     def test_each_craft_check_is_independently_detected(self):
-        from factonio.eval_skills import score_rubric_compliance
+        from factonio.evals.eval_skills import score_rubric_compliance
 
         cases = {
             "flow_first": ("Text path locked; Flow unchanged.", "One home per entity.", "Shaping decision: no confirm."),
@@ -2030,7 +2030,7 @@ class TestDesignPhaseRubric(unittest.TestCase):
                 self.assertIn(cid, score_rubric_compliance("overflowing narrowly", phase="design")["failed"])
 
     def test_holdout_leak_fails_barrier_and_disqualifies_in_blind_ab(self):
-        from factonio.eval_skills import evaluate_blind_ab, score_rubric_compliance
+        from factonio.evals.eval_skills import evaluate_blind_ab, score_rubric_compliance
 
         leaky = score_rubric_compliance(LEAKY_DESIGN, phase="design")
         self.assertEqual(leaky["failed"], ["no_barrier_leak"])

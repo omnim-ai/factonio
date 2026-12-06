@@ -12,8 +12,8 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Iterable, Mapping, Optional, Union
 
-from ..validators import normalize_repo
-from ..vocabulary import RECALL_CATEGORIES, has_holdout_reference, redact_holdout_text
+from ..foundation.validators import normalize_repo
+from ..foundation.vocabulary import RECALL_CATEGORIES, has_holdout_reference, redact_holdout_text
 from .audit import phase_family
 from .store import facade, resolve_db_path, resolve_repo_slug, row_to_dict, row_workstream, workstream_column
 
@@ -103,7 +103,7 @@ def _recall_repo_keys(aliases: list[str]) -> set[str]:
     for raw in aliases:
         keys.update({raw, resolve_repo_slug(raw)})
         try:
-            from ..config import get_repo
+            from ..config.config import get_repo
 
             entry = get_repo(raw)
         except Exception:  # registry unreadable: fall back to the literal identifiers

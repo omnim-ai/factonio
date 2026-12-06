@@ -25,8 +25,8 @@ from tests._harness_fixtures import (
     harness_cli, start_approval_stub,
 )
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 setUpModule = start_approval_stub
 
@@ -311,7 +311,7 @@ class TestReadOnlyProbes(unittest.TestCase):
             self.assertIn("Read-Only Probe: [OK  ] queries: git --no-optional-locks status --porcelain", out)
 
     def test_cli_and_tool_fail_on_mutation(self):
-        from factonio.agent_tools import register_tools
+        from factonio.entrypoints.agent_tools import register_tools
 
         with isolated_hermes_home() as home:
             repo = self._repo(home, ["touch stray.txt"])
@@ -394,7 +394,7 @@ class TestProveRedBeforeGreen(unittest.TestCase):
                     prove_red_before_green(str(repo), **{"command": "true", **kwargs})
 
     def test_cli_and_tool(self):
-        from factonio.agent_tools import register_tools
+        from factonio.entrypoints.agent_tools import register_tools
 
         with isolated_hermes_home() as home:
             repo, base = self._repo(home)
@@ -1518,7 +1518,7 @@ class TestHarnessProof(TemplateRepoTestCase):
 
     def test_cli_and_tool_prove(self):
         from factonio import harness
-        from factonio.agent_tools import register_tools
+        from factonio.entrypoints.agent_tools import register_tools
 
         with isolated_hermes_home() as home:
             repo = self.template.clone(home)
@@ -1673,7 +1673,7 @@ class TestGateLoosening(unittest.TestCase):
             self.assertEqual(code, 1)
             self.assertFalse(json.loads(out)["ok"])
 
-            from factonio.agent_tools import register_tools
+            from factonio.entrypoints.agent_tools import register_tools
 
             ctx = _FakeCtx()
             register_tools(ctx)
@@ -2423,7 +2423,7 @@ class TestFrozenVisualBaselines(unittest.TestCase):
                 self.assertEqual(audit[key], [], key)
 
     def test_agent_tool_schema_and_handler_surface_metadata(self):
-        from factonio.agent_tools import register_tools
+        from factonio.entrypoints.agent_tools import register_tools
 
         with isolated_hermes_home() as home:
             ctx = _FakeCtx()

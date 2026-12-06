@@ -24,8 +24,8 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from tests.test_trail import _api_client, _no_worker_env, _tools, bulk_trail_rows
 from tests.test_verify_panel import TWO_VENDORS, _cli, _complete, _register
@@ -1214,22 +1214,22 @@ OWNED = {
 }
 # Names the former ``metrics.py`` imported from other factonio modules; still the very same objects.
 LEGACY_REEXPORTS = {
-    "arena": ("list_arena_summaries",),
-    "config": ("PLUGIN_ID", "WORKER_PROFILE", "get_root_hermes_home_path", "list_repos",
+    "arena.arena": ("list_arena_summaries",),
+    "config.config": ("PLUGIN_ID", "WORKER_PROFILE", "get_root_hermes_home_path", "list_repos",
                "resolve_default_max_retries"),
-    "store_kanban": ("chunked_in_query", "open_kanban_ro", "resolve_kanban_db_path", "table_columns"),
+    "foundation.store_kanban": ("chunked_in_query", "open_kanban_ro", "resolve_kanban_db_path", "table_columns"),
     "trail": ("BEST_EFFORT_BUDGET_S", "best_effort", "contains_holdout_reference", "mechanical_verify_from_trail",
               "merged_prs_from_trail", "governing_decisions_from_trail",
               "query_decisions", "query_decisions_by_name", "read_gate_snapshots_for_targets", "read_live_check_progress",
               "record_metric_snapshot", "summarize_metric_snapshots",
               "summarize_trail", "workstream_modes_from_trail", "workstream_repos_from_trail"),
-    "validators": ("OWNER_REPO_RE", "SLUG_RE", "is_full_sha", "safe_workstream_dirname"),
-    "verification": ("BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY", "aggregate_panel_verdicts", "card_targets",
+    "foundation.validators": ("OWNER_REPO_RE", "SLUG_RE", "is_full_sha", "safe_workstream_dirname"),
+    "verification.panel": ("BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY", "aggregate_panel_verdicts", "card_targets",
                      "card_verdict", "classify_phase", "expected_panel_lane_ids", "extract_local_target",
                      "load_panel_lanes", "load_runs_by_task", "local_branch_verification_status",
                      "local_target_from_metadata", "panel_lane", "parse_arena_tag", "parse_panel_tag",
                      "parse_workstream_mode", "summarize_panel", "text_or_none", "valid_mechanical_checks_receipt"),
-    "vocabulary": ("INCONCLUSIVE_VERDICTS", "REJECT_VERDICTS", "VERIFY_PHASES"),
+    "foundation.vocabulary": ("INCONCLUSIVE_VERDICTS", "REJECT_VERDICTS", "VERIFY_PHASES"),
 }
 LEGACY_PRIVATE = {
     "_card_targets": "card_targets", "_card_verdict": "card_verdict", "_extract_local_target": "extract_local_target",
@@ -1266,7 +1266,7 @@ class TestFacadeSurface(unittest.TestCase):
     def test_monolith_is_gone_and_package_has_every_submodule(self):
         self.assertFalse((PLUGIN_ROOT / "metrics.py").exists())
         for name in ("__init__", *SUBMODULES):
-            self.assertTrue((PLUGIN_ROOT / "metrics" / f"{name}.py").is_file(), name)
+            self.assertTrue((PLUGIN_ROOT / "src/factonio/metrics" / f"{name}.py").is_file(), name)
 
     def test_owned_names_are_the_submodule_objects(self):
         from factonio import metrics
@@ -1305,7 +1305,7 @@ class TestFacadeSurface(unittest.TestCase):
         from factonio import metrics
 
         for mod in SUBMODULES:
-            tree = ast.parse((PLUGIN_ROOT / "metrics" / f"{mod}.py").read_text(encoding="utf-8"))
+            tree = ast.parse((PLUGIN_ROOT / "src/factonio/metrics" / f"{mod}.py").read_text(encoding="utf-8"))
             bare = sorted({n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and n.id in SEAMS})
             self.assertEqual(bare, [], mod)
             via = {
@@ -1319,7 +1319,7 @@ class TestFacadeSurface(unittest.TestCase):
                 self.assertTrue(hasattr(metrics, attr), f"{mod} uses missing seam {attr}")
 
     def test_kpi_never_imports_arena(self):
-        tree = ast.parse((PLUGIN_ROOT / "metrics" / "kpi.py").read_text(encoding="utf-8"))
+        tree = ast.parse((PLUGIN_ROOT / "src/factonio/metrics" / "kpi.py").read_text(encoding="utf-8"))
         targets = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
         self.assertNotIn("arena", targets)
 
@@ -1327,7 +1327,7 @@ class TestFacadeSurface(unittest.TestCase):
 class TestAlternatePackageRoot(unittest.TestCase):
     def test_facade_resolves_under_an_alternate_package_root(self):
         name = "_factonio_metrics_alt_root"
-        spec = importlib.util.spec_from_file_location(name, PLUGIN_ROOT / "__init__.py", submodule_search_locations=[str(PLUGIN_ROOT)])
+        spec = importlib.util.spec_from_file_location(name, PLUGIN_ROOT / "src/factonio/__init__.py", submodule_search_locations=[str(PLUGIN_ROOT / "src/factonio")])
         assert spec is not None
         sys.modules[name] = importlib.util.module_from_spec(spec)  # bare package root: `__init__` is not executed
         try:
@@ -1480,36 +1480,38 @@ class TestVerificationSeams(unittest.TestCase):
     _SHA = "a" * 40
 
     def test_open_kanban_ro_patch_reaches_both_loaders(self):
-        from factonio import verification
+        from factonio.verification import panel as verification
 
         with isolated_hermes_home() as home:
             db = _minimal_kanban(home / "kanban.db")
-            with mock.patch("factonio.verification.open_kanban_ro", return_value=None) as opener:
+            with mock.patch("factonio.verification.panel.open_kanban_ro", return_value=None) as opener:
                 self.assertEqual(verification.load_panel_lanes(db), {})
                 status = verification.local_branch_verification_status(
                     db, repo="o/r", branch="b", head_sha=self._SHA)
             self.assertEqual(opener.call_count, 2)
             self.assertIn("kanban.db not found", status["reason"])
-            with mock.patch("factonio.verification.open_kanban_ro", side_effect=lambda p: _broken()):
+            with mock.patch("factonio.verification.panel.open_kanban_ro", side_effect=lambda p: _broken()):
                 status = verification.local_branch_verification_status(
                     db, repo="o/r", branch="b", head_sha=self._SHA)
                 self.assertEqual(verification.load_panel_lanes(db), {})
             self.assertIn("kanban.db unreadable", status["reason"])
 
     def test_query_decisions_patch_reaches_roster_lookup(self):
-        from factonio import verification
+        from factonio.verification import panel as verification
 
         rows = [{"decision": "spawn_verify", "evidence": {"panel_id": "vp_x", "panel_lanes": [
             {"verify_diff_task_id": "d1", "verify_blackbox_task_id": "b1"}]}}]
-        with mock.patch("factonio.verification.query_decisions", return_value=rows) as q:
+        with mock.patch("factonio.verification.panel.query_decisions", return_value=rows) as q:
             self.assertEqual(verification.expected_panel_lane_ids("vp_x", [{"workstream": "t"}]), ["d1", "b1"])
         self.assertEqual(q.call_args.kwargs["workstream"], "t")
         for exc in (sqlite3.OperationalError("x"), OSError("x"), ValueError("x")):
-            with mock.patch("factonio.verification.query_decisions", side_effect=exc):
+            with mock.patch("factonio.verification.panel.query_decisions", side_effect=exc):
                 self.assertIsNone(verification.expected_panel_lane_ids("vp_x", []))
 
     def test_loader_reexports_are_the_store_objects(self):
-        from factonio import store_kanban, trail, verification
+        from factonio.foundation import store_kanban
+        from factonio import trail
+        from factonio.verification import panel as verification
 
         self.assertIs(verification.load_runs_by_task, store_kanban.load_runs_by_task)
         self.assertIs(verification.open_kanban_ro, store_kanban.open_kanban_ro)

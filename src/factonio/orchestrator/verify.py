@@ -6,12 +6,12 @@ import uuid
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from ..config import PLUGIN_ID, WORKER_PROFILE, resolve_rigor, resolve_verify_panel, spec_file_path
+from ..config.config import PLUGIN_ID, WORKER_PROFILE, resolve_rigor, resolve_verify_panel, spec_file_path
 from ..harness import HARNESS_DIR_NAME, VERIFY_MD_NAME
-from ..store_kanban import create_workstream_task, resolve_calling_session_id
+from ..foundation.store_kanban import create_workstream_task, resolve_calling_session_id
 from ..trail import record_transition, scrub_public
-from ..validators import is_full_sha, validate_workstream_slug
-from ..verification import BEHAVIOR_CHECK_MODE_FULL, BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY, valid_mechanical_checks_receipt
+from ..foundation.validators import is_full_sha, validate_workstream_slug
+from ..verification.panel import BEHAVIOR_CHECK_MODE_FULL, BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY, valid_mechanical_checks_receipt
 from .common import (
     facade,
     has_design_artifacts,

@@ -15,8 +15,8 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 SUBMODULES = ("store", "live_progress", "decisions", "audit", "snapshots", "recall", "render")
 
@@ -65,7 +65,8 @@ class TestFacadeParity(unittest.TestCase):
         self.assertEqual(sorted(trail.__all__), sorted(LEGACY_PUBLIC + ADDED_PUBLIC))
 
     def test_config_and_validators_names_import_from_facade(self):
-        from factonio import config, validators
+        from factonio.config import config
+        from factonio.foundation import validators
         from factonio.trail import PLUGIN_ID, WORKSTREAM_MODES, get_root_hermes_home_path, normalize_repo
 
         self.assertIs(normalize_repo, validators.normalize_repo)
@@ -197,10 +198,10 @@ def _imports(path: Path) -> set[str]:
 
 class TestPackageLayering(unittest.TestCase):
     def test_submodules_import_only_layer0_config_and_lower_trail_modules(self):
-        allowed_external = {"config", "vocabulary", "validators"}
+        allowed_external = {"config.config", "foundation.vocabulary", "foundation.validators"}
         order = ["trail.store", "trail.live_progress", "trail.audit", "trail.decisions", "trail.snapshots", "trail.recall", "trail.render"]
         for name in SUBMODULES:
-            deps = _imports(PLUGIN_ROOT / "trail" / f"{name}.py")
+            deps = _imports(PLUGIN_ROOT / "src/factonio/trail" / f"{name}.py")
             internal = {d for d in deps if d.startswith("trail")}
             self.assertEqual(deps - internal - allowed_external, set(), name)
             self.assertNotIn("trail", deps, f"{name} must not import the facade package")
@@ -210,7 +211,7 @@ class TestPackageLayering(unittest.TestCase):
     def test_monolith_is_gone(self):
         self.assertFalse((PLUGIN_ROOT / "trail.py").exists())
         for name in SUBMODULES:
-            self.assertTrue((PLUGIN_ROOT / "trail" / f"{name}.py").is_file(), name)
+            self.assertTrue((PLUGIN_ROOT / "src/factonio/trail" / f"{name}.py").is_file(), name)
 
 
 class TestStandaloneNoSite(unittest.TestCase):
@@ -224,7 +225,7 @@ class TestStandaloneNoSite(unittest.TestCase):
             pkg.__path__ = [root]
             sys.modules["_factonio_eval_standalone"] = pkg
             trail = importlib.import_module("_factonio_eval_standalone.trail")
-            importlib.import_module("_factonio_eval_standalone.eval_skills")
+            importlib.import_module("_factonio_eval_standalone.evals.eval_skills")
             from _factonio_eval_standalone.trail import get_root_hermes_home_path, normalize_repo
             row = trail.log_decision("standalone", db_path=db)
             print(json.dumps({
@@ -232,7 +233,7 @@ class TestStandaloneNoSite(unittest.TestCase):
                 "rows": len(trail.query_decisions(db_path=db)),
                 "facade": trail.store.facade() is trail,
                 "repo": normalize_repo("Omnim-AI/Factonio"),
-                "root_home": get_root_hermes_home_path is sys.modules["_factonio_eval_standalone.config"].get_root_hermes_home_path,
+                "root_home": get_root_hermes_home_path is sys.modules["_factonio_eval_standalone.config.config"].get_root_hermes_home_path,
                 "site": "site" in sys.modules,
                 "hermes": sorted(m for m in sys.modules if m.startswith(("hermes", "yaml"))),
             }))
@@ -241,7 +242,7 @@ class TestStandaloneNoSite(unittest.TestCase):
         with isolated_hermes_home() as home:
             env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
             proc = subprocess.run(
-                [sys.executable, "-S", "-c", code, str(PLUGIN_ROOT), str(home / "trail.db")],
+                [sys.executable, "-S", "-c", code, str(PLUGIN_ROOT / "src" / "factonio"), str(home / "trail.db")],
                 capture_output=True, text=True, timeout=60, env=env,
             )
         self.assertEqual(proc.returncode, 0, proc.stderr)

@@ -28,8 +28,8 @@ try:
 except ImportError:  # non-POSIX: fall back to the in-process lock plus retry
     fcntl = None  # type: ignore[assignment]
 
-from ..config import PLUGIN_ID, get_root_hermes_home_path
-from ..vocabulary import contains_holdout_reference, trail_phase_filter_values
+from ..config.config import PLUGIN_ID, get_root_hermes_home_path
+from ..foundation.vocabulary import contains_holdout_reference, trail_phase_filter_values
 
 SCHEMA_VERSION = "5"
 DEFAULT_LIMIT = 100
@@ -613,7 +613,7 @@ def resolve_repo_slug(repo: Optional[str]) -> str:
     if not raw:
         return ""
     try:
-        from ..config import get_repo
+        from ..config.config import get_repo
 
         entry = get_repo(raw)
         if entry and entry.get("slug"):

@@ -210,7 +210,7 @@ class _FakeCtx:
 
 def harness_cli() -> Callable[..., tuple[int, str, str]]:
     """The registered `hermes factonio` CLI run in-process: ``run(*argv) -> (exit_code, stdout, stderr)``."""
-    from factonio.commands import register_cli
+    from factonio.entrypoints.commands import register_cli
 
     ctx = _FakeCtx()
     register_cli(ctx, PLUGIN_ROOT)
@@ -280,9 +280,9 @@ def fake_env_runner(runner_id: str = "mise", *, fail: Optional[str] = None, fail
     root still existed)`` pairs and ``runs`` ``(command, cwd, env)``. ``fail`` makes ``open_session`` raise
     `EnvRunnerError` with that message before anything runs, ``fail_run`` every ``run``; ``on_open(root)`` stands in
     for container lifecycle commands. Container cache dirs a recorded ``mkdir`` made on the host are removed."""
-    from factonio.git_cli import run_process_captured
-    from factonio.ports import EnvCommandResult, EnvRunnerError
-    from factonio.registries import ENV_RUNNER_REGISTRY
+    from factonio.foundation.git_cli import run_process_captured
+    from factonio.foundation.ports import EnvCommandResult, EnvRunnerError
+    from factonio.foundation.registries import ENV_RUNNER_REGISTRY
 
     rec: dict[str, Any] = {"opened": [], "closed": [], "runs": []}
 

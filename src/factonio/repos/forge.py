@@ -12,11 +12,11 @@ import subprocess
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from ..ports import ChangeId, ChangeState, ForgeAdapter, ForgeError, RepoIdentity
-from ..registries import FORGE_REGISTRY, resolve_repo_forge_id
+from ..foundation.ports import ChangeId, ChangeState, ForgeAdapter, ForgeError, RepoIdentity
+from ..foundation.registries import FORGE_REGISTRY, resolve_repo_forge_id
 from ..trail import capture_gate_snapshot
-from ..validators import is_local_only_entry, validate_change_id
-from ..vocabulary import forge_display_name as forge_display_name, format_change_ref as format_change_ref
+from ..foundation.validators import is_local_only_entry, validate_change_id
+from ..foundation.vocabulary import forge_display_name as forge_display_name, format_change_ref as format_change_ref
 from .git_ops import fetch_refspec, is_local_only_repo, repo_host
 
 logger = logging.getLogger(__name__)

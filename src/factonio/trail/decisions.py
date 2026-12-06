@@ -13,8 +13,8 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, Union
 
-from ..config import WORKSTREAM_MODES
-from ..validators import (
+from ..config.config import WORKSTREAM_MODES
+from ..foundation.validators import (
     OWNER_REPO_RE,
     decision_request_fingerprint,
     is_full_sha,
@@ -27,7 +27,7 @@ from ..validators import (
     validate_repo_path,
     validate_unit_slug,
 )
-from ..vocabulary import (
+from ..foundation.vocabulary import (
     BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY,
     BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY,
     GATE_VERIFY_ON_CI_POLICIES,

@@ -298,7 +298,7 @@ class TestAddRepoCloneSafety(unittest.TestCase):
             self.assertEqual(_store(home), before)
 
     def test_registration_racing_into_the_same_path_is_rejected_under_lock(self):
-        from factonio.config import list_repos, repos_store_lock, save_settings
+        from factonio.config.config import list_repos, repos_store_lock, save_settings
         from factonio.repos import add_repo
 
         with isolated_hermes_home() as home:
@@ -320,7 +320,7 @@ class TestAddRepoSymlinkAliases(unittest.TestCase):
     """Symlinked owner directories / legacy paths must not alias around another Repository's claim."""
 
     def _register_other(self, target: Path) -> None:
-        from factonio.config import list_repos, repos_store_lock, save_settings
+        from factonio.config.config import list_repos, repos_store_lock, save_settings
 
         with repos_store_lock():
             repos = list_repos()
@@ -364,7 +364,7 @@ class TestAddRepoSymlinkAliases(unittest.TestCase):
             self._assert_refused_without_side_effects(home, "org-a/app", [real, real / "app"])
 
     def test_symlinked_repos_root_alias_cannot_bypass_claim(self):
-        from factonio.config import save_settings
+        from factonio.config.config import save_settings
 
         with isolated_hermes_home() as home:
             real_root = (home.parent / "real-dev").resolve()
@@ -402,7 +402,7 @@ class TestAddRepoSymlinkAliases(unittest.TestCase):
             self.assertEqual([c[3] for c in gh_calls if c[:2] == ["repo", "clone"]], [str(root / "org-a" / "app")])
 
     def test_explicit_and_saved_alias_paths_are_refused(self):
-        from factonio.config import list_repos, repos_store_lock, save_settings
+        from factonio.config.config import list_repos, repos_store_lock, save_settings
 
         with isolated_hermes_home() as home:
             root = (home.parent / "dev").resolve()
@@ -520,7 +520,7 @@ class TestAddRepoRegistryIdentity(unittest.TestCase):
             self.assertEqual(len([c for c in gh_calls if c[:2] == ["repo", "clone"]]), 1)
 
     def test_unidentifiable_or_duplicate_registrations_fail_closed(self):
-        from factonio.config import list_repos, repos_store_lock, save_settings
+        from factonio.config.config import list_repos, repos_store_lock, save_settings
 
         corrupt = {"missing": {"path": "/x"}, "blank": {"repo": ""}, "non-str": {"repo": 7}, "non-dict": ["org-a/app"]}
         for label, value in corrupt.items():
@@ -536,7 +536,7 @@ class TestAddRepoRegistryIdentity(unittest.TestCase):
             self._assert_refused(home, "org-a/app", "already registered under slug 'legacy-key'")
 
     def test_saved_path_repointed_to_another_repository_is_not_adopted(self):
-        from factonio.config import list_repos, repos_store_lock, save_settings
+        from factonio.config.config import list_repos, repos_store_lock, save_settings
 
         with isolated_hermes_home() as home:
             entry = self._register("org-a/app")["repo"]
@@ -550,7 +550,7 @@ class TestAddRepoRegistryIdentity(unittest.TestCase):
             self._assert_refused(home, "org-a/app", "has origin org-b/other", local_path=str(foreign))
 
     def test_slug_taken_by_another_repository_during_clone_is_rejected_under_lock(self):
-        from factonio.config import list_repos, repos_store_lock, save_settings
+        from factonio.config.config import list_repos, repos_store_lock, save_settings
         from factonio.repos import add_repo
 
         with isolated_hermes_home() as home:

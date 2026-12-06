@@ -8,8 +8,8 @@ import stat
 from pathlib import Path
 from typing import Any, Optional
 
-from ..ports import EnvSession
-from ..vocabulary import redact_holdout_text
+from ..foundation.ports import EnvSession
+from ..foundation.vocabulary import redact_holdout_text
 from .approval import resolve_approval_key
 from .check import check_harness
 from .runtime import (

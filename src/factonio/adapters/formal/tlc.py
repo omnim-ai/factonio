@@ -12,7 +12,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
-from ...formal_verification import (
+from ...verification.formal import (
     DEFAULT_MAX_SAMPLES,
     DEFAULT_MAX_STEPS,
     DEFAULT_SEED,
@@ -20,8 +20,8 @@ from ...formal_verification import (
     is_identifier,
     parse_and_validate_trace,
 )
-from ...git_cli import run_process_captured
-from ...ports import FormalBackendConfig, FormalBackendError, FormalStep, FormalVerifyRequest, FormalVerifyResult
+from ...foundation.git_cli import run_process_captured
+from ...foundation.ports import FormalBackendConfig, FormalBackendError, FormalStep, FormalVerifyRequest, FormalVerifyResult
 
 JAR_ENV = "FACTONIO_TLA2TOOLS_JAR"
 OUTPUT_TAIL = 2000

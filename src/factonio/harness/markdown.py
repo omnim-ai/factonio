@@ -6,7 +6,7 @@ import json
 import re
 from typing import Any, Optional
 
-from ..vocabulary import HOOK_KINDS
+from ..foundation.vocabulary import HOOK_KINDS
 from .schema import (
     HARNESS_DIR_NAME,
     HARNESS_JSON_NAME,

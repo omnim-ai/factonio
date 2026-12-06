@@ -39,8 +39,8 @@ from tests._repo_fixtures import (
     auto_policy_gate,
 )
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 LEGACY_KEYS = (
     "ok", "repo", "pr_number", "url", "title", "state", "is_draft", "head_branch", "head_sha",
@@ -286,7 +286,7 @@ class TestGraphqlPrGate(unittest.TestCase):
 
 class TestPrGateCli(unittest.TestCase):
     def _run(self, fixture: Any, *argv: str) -> tuple[int, str]:
-        from factonio.commands import register_cli
+        from factonio.entrypoints.commands import register_cli
 
         class _Ctx:
             cli: dict = {}
@@ -1379,7 +1379,7 @@ class TestCliAndTools(unittest.TestCase):
         self.addCleanup(gate.stop)
 
     def _cli(self, prs: dict[int, dict], *argv: str) -> tuple[int, str]:
-        from factonio.commands import register_cli
+        from factonio.entrypoints.commands import register_cli
 
         class _Ctx:
             cli: dict = {}
@@ -1402,7 +1402,7 @@ class TestCliAndTools(unittest.TestCase):
         return code, out.getvalue()
 
     def _tools(self) -> dict:
-        from factonio.agent_tools import register_tools
+        from factonio.entrypoints.agent_tools import register_tools
 
         class _Ctx:
             tools: dict = {}
@@ -1513,7 +1513,7 @@ class TestMergeTrailAudit(unittest.TestCase):
         self.addCleanup(gate.stop)
 
     def _handler(self):
-        from factonio.agent_tools import register_tools
+        from factonio.entrypoints.agent_tools import register_tools
 
         tools: dict[str, Any] = {}
 
@@ -1694,7 +1694,7 @@ class TestGateCheckDetailsAndSnapshots(unittest.TestCase):
 
     def test_gitlab_forge_gate_emits_details_and_captures_only_with_a_source(self):
         from factonio.adapters.forges.gitlab import GitLabForgeAdapter
-        from factonio.ports import ChangeCheck, ChangeState
+        from factonio.foundation.ports import ChangeCheck, ChangeState
         from factonio.repos import add_repo, get_repo
         from factonio.repos.pr_gate import inspect_forge_gate
         from factonio.trail import read_gate_snapshot

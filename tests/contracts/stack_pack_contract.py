@@ -14,10 +14,10 @@ from typing import Any, Callable
 
 from tests._env import PLUGIN_ROOT
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
-PACK_DIR = PLUGIN_ROOT / "adapters" / "stacks"
+PACK_DIR = PLUGIN_ROOT / "src/factonio/adapters" / "stacks"
 
 
 def yaml_loaders() -> dict[str, Callable[[str], Any]]:
@@ -59,13 +59,13 @@ class StackPackContract:
         return (PACK_DIR / self.pack_file).read_text(encoding="utf-8")
 
     def _pack(self) -> Any:
-        from factonio.registries import STACK_PACK_REGISTRY
+        from factonio.foundation.registries import STACK_PACK_REGISTRY
 
         return STACK_PACK_REGISTRY.get(Path(self.pack_file).stem)
 
     def test_contract_pack_is_registered_valid_and_named_after_its_file(self) -> None:
         from factonio.adapters.stacks import load_stack_pack, parse_stack_pack_yaml
-        from factonio.registries import validate_stack_pack
+        from factonio.foundation.registries import validate_stack_pack
 
         pack = self._pack()
         self.assertIs(validate_stack_pack(pack), pack)
@@ -83,7 +83,7 @@ class StackPackContract:
                 self.assertEqual(stack_pack_from_document(load(text), self.pack_file), self._pack())
 
     def test_contract_cache_env_and_regenerable_dirs_are_safe(self) -> None:
-        from factonio.validators import validate_cache_env, validate_regenerable_dirs
+        from factonio.foundation.validators import validate_cache_env, validate_regenerable_dirs
 
         pack = self._pack()
         self.assertEqual(validate_cache_env(dict(pack.cache_env)), dict(pack.cache_env))
@@ -105,7 +105,7 @@ class StackPackContract:
         self.assertEqual(hash(pack), hash(dataclasses.replace(pack, cache_env=dict(pack.cache_env))))
 
     def test_contract_hooks_are_optional_fallbacks_of_known_capabilities(self) -> None:
-        from factonio import harness_profiles as hp
+        from factonio.harness import profiles as hp
 
         pack = self._pack()
         self.assertIs(pack.optional_hooks, bool(pack.default_hooks))

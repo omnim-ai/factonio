@@ -7,8 +7,8 @@ import time
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from ..config import holdout_dir_path, resolve_gate_verify_on_ci, resolve_rigor
-from ..formal_verification import (
+from ..config.config import holdout_dir_path, resolve_gate_verify_on_ci, resolve_rigor
+from ..verification.formal import (
     build_mechanical_verify_evidence,
     ci_pre_gate_required,
     derive_fast_path_from_receipt,
@@ -16,12 +16,12 @@ from ..formal_verification import (
     mechanical_verify_blocking_reasons,
     validate_mechanical_verify_receipt,
 )
-from ..git_cli import run_git
+from ..foundation.git_cli import run_git
 from ..repos.forge import change_head_refspec
 from ..harness import DEFAULT_HOOK_TIMEOUT, normalize_setup_receipt, run_mechanical_verify_local
 from ..trail import LiveCheckTracker, find_mechanical_verify_receipt, log_decision, scrub_public
-from ..validators import is_full_sha, require_clean_str, stamp_token, validate_branch_field, validate_workstream_slug
-from ..vocabulary import MECHANICAL_VERIFY_DECISION
+from ..foundation.validators import is_full_sha, require_clean_str, stamp_token, validate_branch_field, validate_workstream_slug
+from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION
 from .common import facade, mapping_or_empty, optional_unit, unit_field
 from .verify_cards import resolve_verify_target, verification_mode, verify_task_ids
 

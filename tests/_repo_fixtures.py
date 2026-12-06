@@ -27,7 +27,7 @@ TWO_VENDORS = ["anthropic/claude-opus-4-6", "openai/gpt-5"]
 def auto_policy_gate() -> Any:
     """Run `factonio_land_change` / `factonio_publish_change` handlers as under an explicit `auto` policy (no `ask` escalation
     token needed), for tests that exercise the domain behind the tool; the worker-profile refusal still applies."""
-    return mock.patch("factonio.agent_tools.effective_tool_policy", return_value="auto")
+    return mock.patch("factonio.entrypoints.agent_tools.effective_tool_policy", return_value="auto")
 
 
 # ---------------------------------------------------------------------------
@@ -389,7 +389,7 @@ def _store(home: Path) -> dict[str, Any]:
 
 def _set_repo_field(slug: str, **fields: Any) -> None:
     """Write raw (unvalidated) fields into a registered Repository, bypassing `update_repo`."""
-    from factonio.config import list_repos, save_repos_store
+    from factonio.config.config import list_repos, save_repos_store
 
     repos = list_repos()
     repos[slug].update(fields)
@@ -463,7 +463,7 @@ class _FakeCtx:
 
 
 def _tools() -> dict[str, dict[str, Any]]:
-    from factonio.agent_tools import register_tools
+    from factonio.entrypoints.agent_tools import register_tools
 
     ctx = _FakeCtx()
     register_tools(ctx)
@@ -472,7 +472,7 @@ def _tools() -> dict[str, dict[str, Any]]:
 
 def _cli() -> Callable[..., tuple[int, str, str]]:
     """The registered `hermes factonio` CLI run in-process: ``run(*argv) -> (exit_code, stdout, stderr)``."""
-    from factonio.commands import register_cli
+    from factonio.entrypoints.commands import register_cli
 
     ctx = _FakeCtx()
     register_cli(ctx, PLUGIN_ROOT)

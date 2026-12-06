@@ -11,7 +11,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, Mapping, NamedTuple, Optional
 
-from ..vocabulary import (
+from ..foundation.vocabulary import (
     AUDIT_FINDING_KINDS,
     CLOSE_CHANGE_REASONS,
     MECHANICAL_VERIFY_DECISIONS,

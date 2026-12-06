@@ -11,10 +11,10 @@ import time
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
-from ..git_cli import clean_git_env
-from ..ports import EnvRunnerError, EnvSession
-from ..validators import validate_full_sha
-from ..vocabulary import HOLDOUT_REDACTED, contains_holdout_reference
+from ..foundation.git_cli import clean_git_env
+from ..foundation.ports import EnvRunnerError, EnvSession
+from ..foundation.validators import validate_full_sha
+from ..foundation.vocabulary import HOLDOUT_REDACTED, contains_holdout_reference
 from .approval import HarnessApprovalError, require_harness_approved, resolve_approval_key
 from .read_only_probes import read_only_commands
 from .mechanical_checks import (

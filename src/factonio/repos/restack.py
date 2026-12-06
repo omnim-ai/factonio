@@ -10,9 +10,9 @@ import sys
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from ..config import get_repo, resolve_generated_rebuild_command
-from ..git_cli import git_err
-from ..validators import is_full_sha, normalize_repo, validate_default_branch, validate_full_sha, validate_pr_number
+from ..config.config import get_repo, resolve_generated_rebuild_command
+from ..foundation.git_cli import git_err
+from ..foundation.validators import is_full_sha, normalize_repo, validate_default_branch, validate_full_sha, validate_pr_number
 from .generated import (
     ConflictReport,
     amend_rebuilt_tip,

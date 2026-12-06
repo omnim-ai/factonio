@@ -25,7 +25,7 @@ from typing import Any as Any
 from typing import Iterable as Iterable
 from typing import Optional as Optional
 
-from ..config import (
+from ..config.config import (
     DESIGN_APPROVAL_POLICIES,
     DESIGN_PROVIDERS,
     MERGE_POLICIES,
@@ -39,10 +39,10 @@ from ..config import (
     save_settings,
     single_line,
 )
-from ..git_cli import git_err, parse_status_z, run_gh, run_git
+from ..foundation.git_cli import git_err, parse_status_z, run_gh, run_git
 from ..metrics import capture_metrics_snapshot
-from ..store_kanban import open_kanban_ro, resolve_kanban_db_path
-from ..validators import (
+from ..foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path
+from ..foundation.validators import (
     OWNER_REPO_RE,
     normalize_repo,
     require_clean_str,
@@ -52,7 +52,7 @@ from ..validators import (
     validate_git_ref_name,
     validate_pr_number,
 )
-from ..vocabulary import INACTIVE_CARD_STATUSES, WORKTREE_BUCKETS, scrub_loosening_hints
+from ..foundation.vocabulary import INACTIVE_CARD_STATUSES, WORKTREE_BUCKETS, scrub_loosening_hints
 from . import git_ops, pr_gate, registry, worktrees
 from .close_archive import archive_workstream, close_pr
 from .gate_refresh import kick_gate_refresh_if_due, refresh_change_gate

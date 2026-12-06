@@ -15,11 +15,11 @@ import logging
 from contextlib import closing
 from typing import Any, Mapping, Optional
 
-from .config import WORKER_PROFILE, list_repos
-from .store_kanban import load_runs_by_task, open_kanban_ro, resolve_kanban_db_path, select_list, table_columns
-from .summaries import enqueue_best_effort, kick_drainer_if_pending, resolve_explicit_summary_model
-from .verification import classify_phase, explicit_verify_verdict
-from .vocabulary import VERIFY_PHASES, scrub_public
+from ..config.config import WORKER_PROFILE, list_repos
+from ..foundation.store_kanban import load_runs_by_task, open_kanban_ro, resolve_kanban_db_path, select_list, table_columns
+from ..summaries import enqueue_best_effort, kick_drainer_if_pending, resolve_explicit_summary_model
+from ..verification.panel import classify_phase, explicit_verify_verdict
+from ..foundation.vocabulary import VERIFY_PHASES, scrub_public
 from .watchdog import repo_slug_for_workstream
 
 logger = logging.getLogger("factonio.summary_hooks")

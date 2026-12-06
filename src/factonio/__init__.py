@@ -6,12 +6,12 @@ import logging
 from pathlib import Path
 from typing import Any
 
-from .commands import register_cli
-from .config import AUX_TASK_SPECS, PLUGIN_ID, is_worker_profile
-from .agent_tools import make_pre_tool_call_hook, post_approval_response, register_tools
-from .arena import add_evaluate_listener, add_spawn_listener
+from .entrypoints.commands import register_cli
+from .config.config import AUX_TASK_SPECS, PLUGIN_ID, is_worker_profile
+from .entrypoints.agent_tools import make_pre_tool_call_hook, post_approval_response, register_tools
+from .arena.arena import add_evaluate_listener, add_spawn_listener
 from .summaries import set_plugin_llm
-from .summary_hooks import (
+from .runtime.summary_hooks import (
     on_arena_evaluated,
     on_arena_spawned,
     on_dispatch_tick_drain,
@@ -19,14 +19,14 @@ from .summary_hooks import (
     on_task_completed,
     on_worker_exited,
 )
-from .watchdog import run_watchdog_tick
+from .runtime.watchdog import run_watchdog_tick
 from .adapters import register_builtin_adapters
 
 logger = logging.getLogger("factonio")
 
 register_builtin_adapters()
 
-PLUGIN_DIR = Path(__file__).resolve().parent
+PLUGIN_DIR = Path(__file__).resolve().parents[2]
 
 SKILL_NAMES: tuple[str, ...] = (
     "orchestrator",

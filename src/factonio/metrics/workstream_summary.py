@@ -15,8 +15,8 @@ import unicodedata
 from datetime import datetime
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
-from ..validators import FULL_SHA_RE, WORKSTREAM_RE, validate_change_id, validate_repo_path
-from ..vocabulary import (
+from ..foundation.validators import FULL_SHA_RE, WORKSTREAM_RE, validate_change_id, validate_repo_path
+from ..foundation.vocabulary import (
     INCONCLUSIVE_VERDICTS,
     REJECT_VERDICTS,
     canonical_or_legacy,

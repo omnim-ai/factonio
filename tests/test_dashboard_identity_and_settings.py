@@ -19,8 +19,8 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 try:
     import fcntl
@@ -70,7 +70,7 @@ def _isolated_factonio_modules() -> Iterator[None]:
 
 class TestDashboardPackageIdentity(unittest.TestCase):
     def test_reuses_canonical_factonio_package_and_its_locks(self):
-        import factonio.config as config
+        import factonio.config.config as config
         import factonio.trail as trail
 
         mod = _load_plugin_api("factonio_test_identity_api")
@@ -93,13 +93,13 @@ class TestDashboardPackageIdentity(unittest.TestCase):
             mod = _load_plugin_api("factonio_test_identity_absent")
             self.assertEqual(mod._PKG_NAME, "factonio")
             pkg = sys.modules["factonio"]
-            self.assertEqual([Path(p).resolve() for p in pkg.__path__], [PLUGIN_ROOT.resolve()])
-            self.assertIs(sys.modules["factonio.config"], mod._config)
+            self.assertEqual([Path(p).resolve() for p in pkg.__path__], [(PLUGIN_ROOT / "src" / "factonio").resolve()])
+            self.assertIs(sys.modules["factonio.config.config"], mod._config)
             self.assertIs(sys.modules["factonio.trail"], mod._trail)
             self.assertTrue(callable(getattr(pkg, "register", None)), "the bound package is fully initialized")
 
     def test_reuses_host_loaded_copy_of_this_checkout(self):
-        """Hermes loads plugins as `hermes_plugins.<slug>`; the dashboard must share that copy."""
+        """Hermes loads plugins as `hermes_plugins.<slug>` (package at `<slug>.src.factonio`); the dashboard must share it."""
         with _isolated_factonio_modules():
             parent = types.ModuleType("factonio_test_host_ns")
             parent.__path__ = []  # type: ignore[attr-defined]
@@ -114,9 +114,9 @@ class TestDashboardPackageIdentity(unittest.TestCase):
             spec.loader.exec_module(host)
 
             mod = _load_plugin_api("factonio_test_identity_host")
-            self.assertEqual(mod._PKG_NAME, name)
-            self.assertIs(mod._config, sys.modules[f"{name}.config"])
-            self.assertIs(mod._trail._INIT_LOCK, sys.modules[f"{name}.trail"]._INIT_LOCK)
+            self.assertEqual(mod._PKG_NAME, f"{name}.src.factonio")
+            self.assertIs(mod._config, sys.modules[f"{name}.src.factonio.config.config"])
+            self.assertIs(mod._trail._INIT_LOCK, sys.modules[f"{name}.src.factonio.trail"]._INIT_LOCK)
             self.assertNotIn("factonio", sys.modules)
 
     def test_path_keyed_fallback_only_for_a_different_checkout(self):
@@ -166,7 +166,7 @@ class TestDashboardPackageIdentity(unittest.TestCase):
 
 class TestDashboardKanbanDb(unittest.TestCase):
     def test_kanban_db_matches_store_resolver_and_honors_env(self):
-        from factonio import store_kanban
+        from factonio.foundation import store_kanban
 
         with isolated_hermes_home() as home:
             mod = _load_plugin_api("factonio_test_kanban_db_api")
@@ -176,7 +176,7 @@ class TestDashboardKanbanDb(unittest.TestCase):
                 self.assertEqual(mod._kanban_db(), store_kanban.resolve_kanban_db_path())
 
     def test_kanban_db_uses_root_home_inside_a_profile(self):
-        from factonio import store_kanban
+        from factonio.foundation import store_kanban
 
         with isolated_hermes_home() as home:
             profile = home / "profiles" / "factonio"
@@ -197,7 +197,7 @@ class TestAtomicSaveSettings(unittest.TestCase):
         return data["plugins"]["entries"]["factonio"]["settings"]
 
     def test_concurrent_writers_lose_no_updates(self):
-        from factonio.config import save_settings
+        from factonio.config.config import save_settings
 
         with isolated_hermes_home() as home:
             cfg = home / "config.yaml"
@@ -231,7 +231,7 @@ class TestAtomicSaveSettings(unittest.TestCase):
 
     @unittest.skipIf(fcntl is None, "POSIX flock required")
     def test_waits_for_lockfile_held_by_another_writer(self):
-        from factonio.config import save_settings
+        from factonio.config.config import save_settings
 
         with isolated_hermes_home() as home:
             cfg = home / "config.yaml"
@@ -253,14 +253,14 @@ class TestAtomicSaveSettings(unittest.TestCase):
             self.assertIs(self._settings(cfg)["blocked"], True)
 
     def test_failed_replace_keeps_original_and_cleans_temp(self):
-        from factonio.config import save_settings
+        from factonio.config.config import save_settings
 
         with isolated_hermes_home() as home:
             cfg = home / "config.yaml"
             save_settings({"seed": 1})
             os.chmod(cfg, 0o640)
             before = cfg.read_bytes()
-            with mock.patch("factonio.config.os.replace", side_effect=OSError("disk full")):
+            with mock.patch("factonio.config.config.os.replace", side_effect=OSError("disk full")):
                 with self.assertRaises(OSError):
                     save_settings({"seed": 2})
             self.assertEqual(cfg.read_bytes(), before)
@@ -270,7 +270,7 @@ class TestAtomicSaveSettings(unittest.TestCase):
             self.assertEqual(cfg.stat().st_mode & 0o777, 0o640, "an existing file keeps its permissions")
 
     def test_explicit_and_symlinked_targets_lock_beside_the_real_file(self):
-        from factonio.config import save_settings, settings_lock
+        from factonio.config.config import save_settings, settings_lock
 
         with isolated_hermes_home() as home:
             explicit = home / "custom" / "settings.yaml"
@@ -295,7 +295,7 @@ class TestAtomicSaveSettings(unittest.TestCase):
 _SETTINGS_CHILD = """
 import sys
 from pathlib import Path
-from factonio.config import save_settings, settings_lock
+from factonio.config.config import save_settings, settings_lock
 
 outer, inner, key = sys.argv[1:4]
 if outer == "-":
@@ -356,7 +356,7 @@ class TestSettingsLockCanonicalPath(unittest.TestCase):
 
     @unittest.skipIf(fcntl is None, "POSIX flock required")
     def test_other_process_still_waits_on_an_aliased_lock(self):
-        from factonio.config import settings_lock
+        from factonio.config.config import settings_lock
 
         with isolated_hermes_home() as home:
             work, alias = self._layout(home)
@@ -381,7 +381,7 @@ class TestFailClosedRegistryRigorAndLocks(unittest.TestCase):
     empty registry, and both lockfiles are owner-only and never opened through a symlink."""
 
     def test_corrupt_config_yaml_fails_rigor_resolution_closed(self):
-        from factonio.config import resolve_rigor, save_settings
+        from factonio.config.config import resolve_rigor, save_settings
 
         with isolated_hermes_home() as home:
             self.assertEqual(resolve_rigor(), "standard")
@@ -396,8 +396,8 @@ class TestFailClosedRegistryRigorAndLocks(unittest.TestCase):
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
 
-        from factonio.config import list_repos
-        from factonio.dashboard import plugin_api
+        from factonio.config.config import list_repos
+        from dashboard import plugin_api
         from factonio.repos import add_repo
 
         with isolated_hermes_home() as home:
@@ -421,13 +421,13 @@ class TestFailClosedRegistryRigorAndLocks(unittest.TestCase):
                         self.assertEqual(res.status_code, 503, (route, res.text))
                         self.assertNotIn(str(home), res.text)
                     self.assertEqual(client.get("/api/plugins/factonio/models").status_code, 200)
-            with mock.patch("factonio.profile_setup._cmd_check", return_value={"name": "x", "ok": True, "detail": ""}):
+            with mock.patch("factonio.setup.profile_setup._cmd_check", return_value={"name": "x", "ok": True, "detail": ""}):
                 res = client.get("/api/plugins/factonio/doctor")
             self.assertEqual(res.status_code, 200, res.text)
             self.assertTrue(any("repository registry repos.json" in w for w in res.json()["warnings"]), res.text)
 
     def test_lockfiles_are_owner_only_and_never_follow_a_symlink(self):
-        from factonio.config import repos_store_lock, settings_lock
+        from factonio.config.config import repos_store_lock, settings_lock
 
         with isolated_hermes_home() as home:
             with repos_store_lock(), settings_lock():
@@ -451,7 +451,7 @@ class TestHarnessApprovalRoutes(unittest.TestCase):
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
 
-        from factonio.dashboard import plugin_api
+        from dashboard import plugin_api
         from factonio.harness import bootstrap_verify_harness
         from factonio.repos import add_repo
         from tests._harness_fixtures import _commit_all, _make_repo
@@ -512,7 +512,7 @@ class TestLandChangeRoute(unittest.TestCase):
         from fastapi.testclient import TestClient
 
         from factonio import trail
-        from factonio.dashboard import plugin_api
+        from dashboard import plugin_api
         from factonio.repos import add_repo
         from tests._repo_fixtures import HEAD_SHA, FakeGh, _pr
 
@@ -560,7 +560,7 @@ class TestLandChangeRoute(unittest.TestCase):
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
 
-        from factonio.dashboard import plugin_api
+        from dashboard import plugin_api
         from factonio.repos import add_repo
         from tests._harness_fixtures import _make_repo
         from tests._repo_fixtures import HEAD_SHA, FakeGh, _pr
@@ -596,7 +596,7 @@ class TestCardsMetricsAndPanelRouteBarrier(unittest.TestCase):
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
 
-        from factonio.dashboard import plugin_api
+        from dashboard import plugin_api
 
         app = FastAPI()
         app.include_router(plugin_api.router, prefix="/api/plugins/factonio")

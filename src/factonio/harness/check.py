@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any, Optional
 
-from ..ports import EnvRunnerError, EnvSession
+from ..foundation.ports import EnvRunnerError, EnvSession
 from .approval import HarnessApprovalError, require_harness_approved, resolve_approval_key
 from .read_only_probes import read_only_commands, run_read_only_probes
 from .loosening import (

@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import urlsplit
 
-from ..config import (
+from ..config.config import (
     DESIGN_APPROVAL_POLICIES,
     DESIGN_PROVIDERS,
     MERGE_POLICIES,
@@ -27,9 +27,9 @@ from ..config import (
     strict_merge_method,
     strict_overlap_rebase_policy,
 )
-from ..ports import ForgeError, RepoIdentity
-from ..registries import FORGE_REGISTRY, infer_forge_from_url_host, resolve_repo_forge_id
-from ..validators import (
+from ..foundation.ports import ForgeError, RepoIdentity
+from ..foundation.registries import FORGE_REGISTRY, infer_forge_from_url_host, resolve_repo_forge_id
+from ..foundation.validators import (
     LOCAL_REPO_OWNER,
     derive_local_repo_name,
     DEFAULT_GITHUB_HOST,
@@ -42,7 +42,7 @@ from ..validators import (
     validate_default_branch,
     validate_retry_limit,
 )
-from ..vocabulary import FORGE_IDS
+from ..foundation.vocabulary import FORGE_IDS
 from .git_ops import gh_api_args, gh_call_kwargs, gh_repo_arg, is_local_only_repo
 
 # Patch seams (`factonio.repos._run_gh`, ...) resolve through the package facade at call time.

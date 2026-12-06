@@ -5,12 +5,12 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from ..config import PLUGIN_ID, get_root_hermes_home_path, list_repos, resolve_repo_max_retries
+from ..config.config import PLUGIN_ID, get_root_hermes_home_path, list_repos, resolve_repo_max_retries
 from ..metrics import merged_prs_from_trail, workstream_modes_from_trail
-from ..store_kanban import query_workstream_cards, resolve_kanban_db_path
+from ..foundation.store_kanban import query_workstream_cards, resolve_kanban_db_path
 from ..trail import contains_holdout_reference
-from ..validators import safe_workstream_dirname
-from ..verification import (
+from ..foundation.validators import safe_workstream_dirname
+from ..verification.panel import (
     card_targets,
     check_unit_retry_budget,
     evaluate_workstream_closure,

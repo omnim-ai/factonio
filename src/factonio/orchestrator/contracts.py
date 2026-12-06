@@ -9,7 +9,7 @@ import unicodedata
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional
 
-from ..config import repro_dir_path
+from ..config.config import repro_dir_path
 from ..harness import HARNESS_DIR_NAME, validate_runtime
 from ..trail import contains_holdout_reference
 from .common import facade, shell_block

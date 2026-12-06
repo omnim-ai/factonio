@@ -26,8 +26,8 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 
 # AI Verification-focused suite: the Mechanical Verification gate is stubbed to `skipped` (covered in tests/test_mechanical_verify_gate.py).
@@ -237,7 +237,7 @@ def _seed_kanban_db(db_path: Path, now_ts: float) -> None:
 
 class TestWatchdogMetricsAndApi(unittest.TestCase):
     def test_watchdog_detects_throttles_and_deduplicates(self):
-        from factonio.watchdog import run_watchdog_tick
+        from factonio.runtime.watchdog import run_watchdog_tick
 
         with isolated_hermes_home() as home:
             now_ts = time.time()
@@ -293,7 +293,7 @@ class TestWatchdogMetricsAndApi(unittest.TestCase):
     def test_repos_api_get_defaults_and_patch(self):
         from unittest import mock
 
-        from factonio.config import save_settings
+        from factonio.config.config import save_settings
         from factonio.repos import add_repo
 
         with isolated_hermes_home() as home:
@@ -394,7 +394,7 @@ class TestWatchdogMetricsAndApi(unittest.TestCase):
                 self.assertEqual(r.json()["repos"][0]["merge_policy"], "auto")
 
     def test_repos_api_publish_policy(self):
-        from factonio.config import list_repos, save_repos_store, save_settings
+        from factonio.config.config import list_repos, save_repos_store, save_settings
         from factonio.repos import add_repo
 
         with isolated_hermes_home() as home:
@@ -908,7 +908,7 @@ class TestWorkstreamModes(unittest.TestCase):
                                                 runs)["report_path"])
 
     def test_workstream_modes_shared_constant(self):
-        from factonio import config, orchestrator
+        from factonio import orchestrator; from factonio.config import config
 
         self.assertIs(orchestrator.WORKSTREAM_MODES, config.WORKSTREAM_MODES)
         self.assertEqual(config.WORKSTREAM_MODES, ("feature", "bug", "quick", "refactor", "perf", "investigate"))
@@ -1320,7 +1320,7 @@ class TestWorkstreamEnrichmentFailClosed(unittest.TestCase):
                              ("deep nesting", "[" * 5000 + "]" * 5000 + "\n")]
 
     def test_yaml_constructor_failures_fail_closed_for_cards(self):
-        from factonio import config
+        from factonio.config import config
 
         with isolated_hermes_home() as home:
             _write_registry(home, {"acme-api": {"repo": "acme/api"}}, None)
@@ -1337,7 +1337,7 @@ class TestWorkstreamEnrichmentFailClosed(unittest.TestCase):
                     self.assertEqual(cfg.read_text(encoding="utf-8"), raw)
 
     def test_yaml_constructor_failures_keep_permissive_settings_consumers(self):
-        from factonio import config
+        from factonio.config import config
 
         with isolated_hermes_home() as home:
             cfg = home / "config.yaml"
@@ -1609,7 +1609,7 @@ class TestArenaInformationBarrierApi(unittest.TestCase):
             })
 
     def test_cards_skip_non_finite_arena_timestamp_and_keep_valid_sibling(self):
-        from factonio.arena import _created_ns
+        from factonio.arena.arena import _created_ns
 
         self.assertEqual(_created_ns({"created_at_ns": float("inf")}), 0)
         self.assertEqual(_created_ns({"created_at_ns": float("nan"), "created_at": 3}), 3_000_000_000)
@@ -2186,7 +2186,7 @@ class TestInvestigationReportApi(unittest.TestCase):
 
 class TestHarnessAuditApi(unittest.TestCase):
     def test_validation_status_codes_and_read_only_audit(self):
-        from factonio.config import get_repo
+        from factonio.config.config import get_repo
         from factonio.harness import bootstrap_verify_harness
         from tests.test_verify_harness import _commit_all, _index_fingerprint
 
@@ -2948,7 +2948,7 @@ class TestCardsSessionAndWorkstreamEdges(_SeededHome):
         self.assertEqual(self._get(client, session_id="sess_r")[0], ["t_blank_r"])
 
     def test_status_tool_with_explicit_workstream_ignores_the_calling_session(self):
-        from factonio import agent_tools
+        from factonio.entrypoints import agent_tools
 
         res = agent_tools._tool_status({"workstream": "ws-b"}, session_id="sess_a")
         self.assertEqual([c["id"] for c in res["cards"]], ["t_b"])
@@ -3502,7 +3502,7 @@ class TestRegistryRetryAliases(unittest.TestCase):
 
     def _effective(self, home: Path) -> tuple[int, int]:
         """(resolver limit, ``GET /repos`` ``max_retries``) for the seeded repo."""
-        from factonio import config
+        from factonio.config import config
 
         body = _api().get("/api/plugins/factonio/repos").json()
         served = {r["slug"]: r["max_retries"] for r in body["repos"]}["acme-sample"]
@@ -3552,7 +3552,7 @@ class TestRegistryRetryAliases(unittest.TestCase):
                     self.assertEqual(self._store(home), before)
 
     def test_patch_explicit_limit_takes_effect(self):
-        from factonio import config
+        from factonio.config import config
 
         with isolated_hermes_home() as home:
             self._seed_existing(home, {"max_retries": 4, "max_fix_rounds": 2})

@@ -18,8 +18,8 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 # AI Verification-focused: the Mechanical Verification gate is stubbed to `skipped` (covered in tests/test_mechanical_verify_gate.py).
 from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub
@@ -151,7 +151,7 @@ class TestWorkstreamClosureStatus(unittest.TestCase):
             self.assertEqual(workstream_closure_status("acme-svc-other")["closed"], False)
 
     def test_investigation_closes_with_done_define_and_report(self):
-        from factonio.config import get_root_hermes_home_path
+        from factonio.config.config import get_root_hermes_home_path
         from factonio.orchestrator import workstream_closure_status
 
         with isolated_hermes_home() as home:
@@ -214,7 +214,7 @@ class TestSpawnImplementationGuards(unittest.TestCase):
             self.assertIn("- Max retries: `3`\n", _tasks()[res["task_id"]]["body"])
 
     def test_invalid_inputs_fail_closed_before_side_effects(self):
-        from factonio.config import get_root_hermes_home_path
+        from factonio.config.config import get_root_hermes_home_path
         from factonio.orchestrator import spawn_build_card
 
         with isolated_hermes_home() as home:
@@ -277,7 +277,7 @@ class TestSpawnImplementationGuards(unittest.TestCase):
                 spawn_build_card(REPO, WS, "A again", "Retry A", unit="api-guards")
 
     def test_closed_workstream_refused_unless_overridden(self):
-        from factonio.config import get_root_hermes_home_path
+        from factonio.config.config import get_root_hermes_home_path
         from factonio.orchestrator import spawn_build_card
 
         with isolated_hermes_home() as home:
@@ -312,7 +312,7 @@ class TestSpawnImplementationGuards(unittest.TestCase):
 
 class TestSpawnDesignGuard(unittest.TestCase):
     def test_closed_workstream_refused_before_any_card_or_directory(self):
-        from factonio.config import get_root_hermes_home_path
+        from factonio.config.config import get_root_hermes_home_path
         from factonio.orchestrator import spawn_design_card
 
         with isolated_hermes_home() as home:
@@ -342,7 +342,7 @@ class TestSpawnVerifyUnit(unittest.TestCase):
 
     def test_standard_pr_and_local_targets(self):
         from factonio.orchestrator import spawn_verification_pair
-        from factonio.verification import parse_unit_slug
+        from factonio.verification.panel import parse_unit_slug
 
         with isolated_hermes_home() as home:
             _register(home)
@@ -398,7 +398,7 @@ class _FakeCtx:
 
 
 def _tools() -> dict[str, dict[str, Any]]:
-    from factonio.agent_tools import register_tools
+    from factonio.entrypoints.agent_tools import register_tools
 
     ctx = _FakeCtx()
     register_tools(ctx)
@@ -406,7 +406,7 @@ def _tools() -> dict[str, dict[str, Any]]:
 
 
 def _run_cli(*argv: str) -> tuple[int, str]:
-    from factonio.commands import register_cli
+    from factonio.entrypoints.commands import register_cli
 
     ctx = _FakeCtx()
     register_cli(ctx, PLUGIN_ROOT)
@@ -483,7 +483,7 @@ class TestUnitStampConflicts(unittest.TestCase):
     CONFLICTS = ("- Unit: `other`\n", "- Unit: `BAD!`\n", "- Unit: other\n", "x\n- Unit: `auth`\n- Unit: `other`\n")
 
     def test_spawn_implement_tool_rejects_conflicting_body_stamps_before_any_card(self):
-        from factonio.config import get_root_hermes_home_path
+        from factonio.config.config import get_root_hermes_home_path
 
         tools = _tools()
         with isolated_hermes_home() as home:
@@ -502,7 +502,7 @@ class TestUnitStampConflicts(unittest.TestCase):
             self.assertFalse((get_root_hermes_home_path() / "plugin-data" / "factonio" / "runs" / WS).exists())
 
     def test_valid_cards_parse_back_and_enforce_max_retries(self):
-        from factonio.verification import parse_unit_slug
+        from factonio.verification.panel import parse_unit_slug
 
         tools = _tools()
         with isolated_hermes_home() as home:
@@ -605,7 +605,7 @@ class TestSpawnSerialization(unittest.TestCase):
     def test_spawn_lock_excludes_other_processes(self):
         import subprocess
 
-        from factonio.config import kanban_spawn_lock
+        from factonio.config.config import kanban_spawn_lock
 
         probe = ("import fcntl, os, sys\n"
                  "fd = os.open(sys.argv[1], os.O_RDWR)\n"
@@ -654,7 +654,7 @@ class TestSpawnSerialization(unittest.TestCase):
 
 class TestWorkstreamSlugAndShellQuoting(unittest.TestCase):
     def test_every_entrypoint_rejects_a_workstream_that_is_not_one_path_component(self):
-        from factonio.arena import spawn_arena
+        from factonio.arena.arena import spawn_arena
         from factonio.orchestrator import spawn_design_card, spawn_build_card, spawn_verification_pair
         from factonio.orchestrator.mechanical_verify import run_mechanical_verify  # the real gate (this module stubs it)
 

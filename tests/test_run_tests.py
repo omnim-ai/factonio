@@ -64,7 +64,8 @@ class TestRunTestsTool(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "worktree-name-not-factonio"
             (root / "tests").mkdir(parents=True)
-            (root / "__init__.py").write_text("VALUE = 7\n", encoding="utf-8")
+            (root / "src" / "factonio").mkdir(parents=True)
+            (root / "src" / "factonio" / "__init__.py").write_text("VALUE = 7\n", encoding="utf-8")
             (root / "tests" / "__init__.py").write_text("", encoding="utf-8")
             (root / "tests" / "test_ok.py").write_text(
                 "import os, unittest\n"
@@ -182,7 +183,8 @@ class TestClassLevelExpansion(unittest.TestCase):
         root = Path(tmp) / "checkout-not-named-factonio"
         tests = root / "tests"
         tests.mkdir(parents=True)
-        (root / "__init__.py").write_text("VALUE = 3\n", encoding="utf-8")
+        (root / "src" / "factonio").mkdir(parents=True)
+        (root / "src" / "factonio" / "__init__.py").write_text("VALUE = 3\n", encoding="utf-8")
         (tests / "__init__.py").write_text("", encoding="utf-8")
         _write_module(tests, "test_multi", "import unittest\nimport factonio\nfrom tests.test_other import Other\n"
                       + _cases("Big", 3) + _cases("Small", 1) + "class Empty(unittest.TestCase):\n    pass\n")
@@ -213,7 +215,7 @@ class TestClassLevelExpansion(unittest.TestCase):
             self.assertEqual(counts, {"tests.test_multi.Big": 3, "tests.test_multi.Other": 2,
                                       "tests.test_multi.Small": 1})
             self.assertEqual(list(root.rglob("__pycache__")), [])
-            self.assertEqual(sorted(p.name for p in root.iterdir()), ["__init__.py", "tests"])
+            self.assertEqual(sorted(p.name for p in root.iterdir()), ["src", "tests"])
 
     def test_expanded_class_targets_run_exactly_the_module_tests(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.object(rt, "_EXPAND_MODULES", self._EXPANDABLE):
@@ -397,8 +399,8 @@ class TestNpxCacheWarmUp(unittest.TestCase):
         return {**os.environ, "PATH": os.pathsep.join([str(bin_dir), "/usr/bin", "/bin"]), "LOG_DIR": tmp, "NPX_EXIT": str(exit_code)}
 
     def test_pinned_packages_match_the_repository_pins(self):
-        from factonio.formal_verification import QUINT_PACKAGE
-        from factonio.harness_profiles import JSCPD
+        from factonio.verification.formal import QUINT_PACKAGE
+        from factonio.harness.profiles import JSCPD
 
         self.assertEqual(rt._NPX_PACKAGES, (QUINT_PACKAGE, JSCPD.split()[-1]))
 

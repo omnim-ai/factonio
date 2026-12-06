@@ -16,8 +16,8 @@ from unittest import mock
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests.test_verify_panel import _register
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 MODEL = {"phase": "summary", "provider": "openrouter", "model": "cheap-1", "source": "auxiliary.factonio_summary"}
 ATTN_OK = json.dumps({"headline": "Build worker stopped responding", "detail": "No heartbeat for 40 minutes. "
@@ -49,7 +49,7 @@ def _input(home: Path, kind: str, entity_key: str) -> dict[str, Any]:
 def _enabled(model: Any = MODEL) -> Iterator[mock.MagicMock]:
     """Summary slot configured, background drainer stubbed (rows stay `pending` for inspection)."""
     with mock.patch("factonio.summaries.resolve_explicit_summary_model", return_value=model), \
-            mock.patch("factonio.summary_hooks.resolve_explicit_summary_model", return_value=model), \
+            mock.patch("factonio.runtime.summary_hooks.resolve_explicit_summary_model", return_value=model), \
             mock.patch("factonio.summaries.worker.kick_drainer") as kick:
         yield kick
 
@@ -59,7 +59,7 @@ def _real_drainer() -> Iterator[mock.MagicMock]:
     """Summary slot configured with the real background drainer and a fast injected provider call."""
     llm = mock.MagicMock(return_value=ATTN_OK)
     with mock.patch("factonio.summaries.resolve_explicit_summary_model", return_value=MODEL), \
-            mock.patch("factonio.summary_hooks.resolve_explicit_summary_model", return_value=MODEL), \
+            mock.patch("factonio.runtime.summary_hooks.resolve_explicit_summary_model", return_value=MODEL), \
             mock.patch("factonio.summaries.call_summary_llm", llm):
         yield llm
 
@@ -261,8 +261,8 @@ class TestPanelAttention(unittest.TestCase):
 
 class TestArenaTriggers(unittest.TestCase):
     def test_arena_cards_and_new_workstream_are_named_through_the_spawn_listener(self):
-        from factonio.arena import _SPAWN_LISTENERS, add_spawn_listener
-        from factonio.summary_hooks import on_arena_spawned
+        from factonio.arena.arena import _SPAWN_LISTENERS, add_spawn_listener
+        from factonio.runtime.summary_hooks import on_arena_spawned
         from tests.test_arena import _spawn
 
         add_spawn_listener(on_arena_spawned)
@@ -279,7 +279,7 @@ class TestArenaTriggers(unittest.TestCase):
             self.assertEqual(_input(home, "card_name", res["judge_task_id"])["role"], "arena judge")
 
     def test_existing_workstream_is_not_renamed_and_listener_errors_are_contained(self):
-        from factonio import arena
+        from factonio.arena import arena
         from tests.test_arena import _spawn
 
         def _boom(event: dict) -> None:
@@ -295,7 +295,7 @@ class TestArenaTriggers(unittest.TestCase):
         self.assertEqual(len(seen[0]["cards"]), 3)
 
     def test_listener_is_silent_when_off(self):
-        from factonio.summary_hooks import on_arena_spawned
+        from factonio.runtime.summary_hooks import on_arena_spawned
 
         with isolated_hermes_home() as home:
             on_arena_spawned({"repo_slug": "acme-svc", "workstream": "t", "new_workstream": True, "cards": [("t_1", "x")]})
@@ -304,8 +304,8 @@ class TestArenaTriggers(unittest.TestCase):
 
 class TestArenaEvaluateTriggers(unittest.TestCase):
     def setUp(self) -> None:
-        from factonio import arena
-        from factonio.summary_hooks import on_arena_evaluated
+        from factonio.arena import arena
+        from factonio.runtime.summary_hooks import on_arena_evaluated
 
         patcher = mock.patch.object(arena, "_EVALUATE_LISTENERS", [on_arena_evaluated])
         patcher.start()
@@ -318,21 +318,21 @@ class TestArenaEvaluateTriggers(unittest.TestCase):
         return _spawn()
 
     def test_observer_enqueue_kicks_the_real_drainer_to_ready_without_a_tick(self):
-        from factonio.arena import evaluate_arena
+        from factonio.arena.arena import evaluate_arena
 
         with isolated_hermes_home() as home:
             res = self._arena(home)
             failed = res["candidate_task_ids"][0]
             _set_status(failed, "failed")
             with _real_drainer() as llm, \
-                    mock.patch("factonio.summary_hooks.kick_drainer_if_pending") as tick:
+                    mock.patch("factonio.runtime.summary_hooks.kick_drainer_if_pending") as tick:
                 self.assertEqual(evaluate_arena(arena_id=res["arena_id"])["status"], "needs_attention")
                 self.assertEqual(_wait_status(home, "card_attention", failed, "ready"), ["ready"])
             tick.assert_not_called()
             self.assertEqual(llm.call_count, 1)
 
     def test_failed_candidate_queues_one_idempotent_attention_row_for_that_card(self):
-        from factonio.arena import evaluate_arena
+        from factonio.arena.arena import evaluate_arena
 
         with isolated_hermes_home() as home:
             res = self._arena(home)
@@ -350,7 +350,7 @@ class TestArenaEvaluateTriggers(unittest.TestCase):
             self.assertNotIn(str(home), json.dumps(fields))
 
     def test_cancelled_judge_is_the_attention_card(self):
-        from factonio.arena import evaluate_arena
+        from factonio.arena.arena import evaluate_arena
         from tests.test_arena import _finish_candidates
 
         with isolated_hermes_home() as home:
@@ -363,7 +363,7 @@ class TestArenaEvaluateTriggers(unittest.TestCase):
             self.assertEqual(_input(home, "card_attention", res["judge_task_id"])["role"], "arena judge")
 
     def test_in_progress_dashboard_polling_and_off_are_silent(self):
-        from factonio.arena import evaluate_arena, evaluate_arena_public
+        from factonio.arena.arena import evaluate_arena, evaluate_arena_public
 
         with isolated_hermes_home() as home:
             res = self._arena(home)
@@ -378,7 +378,7 @@ class TestArenaEvaluateTriggers(unittest.TestCase):
             self.assertFalse(_db(home).exists())
 
     def test_listener_errors_are_contained(self):
-        from factonio import arena
+        from factonio.arena import arena
 
         def _boom(event: dict) -> None:
             raise RuntimeError("listener down")
@@ -461,7 +461,7 @@ class TestGateTriggers(unittest.TestCase):
 
 class TestKanbanSummaryHooks(unittest.TestCase):
     def test_blocked_card_is_queued_by_card_id_and_kicks_the_drainer(self):
-        from factonio.summary_hooks import on_task_blocked
+        from factonio.runtime.summary_hooks import on_task_blocked
 
         with isolated_hermes_home() as home:
             _register(home)
@@ -477,13 +477,13 @@ class TestKanbanSummaryHooks(unittest.TestCase):
                              ("blocked", "build", "Which rate limit should I use?"))
 
     def test_blocked_observer_enqueue_kicks_the_real_drainer_to_ready_without_a_tick(self):
-        from factonio.summary_hooks import on_task_blocked
+        from factonio.runtime.summary_hooks import on_task_blocked
 
         with isolated_hermes_home() as home:
             _register(home)
             tid = _create_card("[implement] Token bucket", "factonio:build")
             with _real_drainer() as llm, \
-                    mock.patch("factonio.summary_hooks.kick_drainer_if_pending") as tick:
+                    mock.patch("factonio.runtime.summary_hooks.kick_drainer_if_pending") as tick:
                 started = time.monotonic()
                 self.assertIsNotNone(on_task_blocked(task_id=tid, assignee="factonio", reason="Which limit?"))
                 self.assertLess(time.monotonic() - started, 5.0)
@@ -493,13 +493,13 @@ class TestKanbanSummaryHooks(unittest.TestCase):
             self.assertIn("Build worker stopped responding", _rows(home)[0]["output_json"] or "")
 
     def test_hooks_ignore_other_assignees_and_are_silent_when_off(self):
-        from factonio.summary_hooks import on_task_blocked, on_worker_exited
+        from factonio.runtime.summary_hooks import on_task_blocked, on_worker_exited
 
         with isolated_hermes_home() as home:
             tid = _create_card("[implement] x", "factonio:build")
             other = _create_card("Other", "x", assignee="default")
             self.assertIsNone(on_task_blocked(task_id=tid, assignee="factonio", reason="r"))
-            with _enabled(), mock.patch("factonio.summary_hooks._load_task") as load:
+            with _enabled(), mock.patch("factonio.runtime.summary_hooks._load_task") as load:
                 self.assertIsNone(on_task_blocked(task_id=other, assignee="default", reason="r"))
                 self.assertIsNone(on_task_blocked(task_id=None, assignee="factonio", reason="r"))
                 self.assertIsNone(on_worker_exited(task_id=other, assignee="default", exit_kind="signaled"))
@@ -507,20 +507,20 @@ class TestKanbanSummaryHooks(unittest.TestCase):
             self.assertFalse(_db(home).exists())
 
     def test_repo_only_summary_model_enables_hooks(self):
-        from factonio.summary_hooks import _summary_enabled_anywhere
+        from factonio.runtime.summary_hooks import _summary_enabled_anywhere
 
         def _resolve(slug: Any = None) -> Any:
             return MODEL if slug == "acme-svc" else None
 
         with isolated_hermes_home() as home:
             _register(home)
-            with mock.patch("factonio.summary_hooks.resolve_explicit_summary_model", side_effect=_resolve):
+            with mock.patch("factonio.runtime.summary_hooks.resolve_explicit_summary_model", side_effect=_resolve):
                 self.assertTrue(_summary_enabled_anywhere())
-            with mock.patch("factonio.summary_hooks.resolve_explicit_summary_model", return_value=None):
+            with mock.patch("factonio.runtime.summary_hooks.resolve_explicit_summary_model", return_value=None):
                 self.assertFalse(_summary_enabled_anywhere())
 
     def test_only_reject_or_inconclusive_verify_verdicts_are_queued(self):
-        from factonio.summary_hooks import on_task_completed
+        from factonio.runtime.summary_hooks import on_task_completed
 
         with isolated_hermes_home() as home:
             _register(home)
@@ -542,7 +542,7 @@ class TestKanbanSummaryHooks(unittest.TestCase):
             self.assertNotIn("holdout/", json.dumps(fields))
 
     def test_worker_exit_failures_and_triage_are_queued_clean_exits_are_not(self):
-        from factonio.summary_hooks import on_worker_exited
+        from factonio.runtime.summary_hooks import on_worker_exited
 
         with isolated_hermes_home() as home:
             _register(home)
@@ -562,19 +562,19 @@ class TestKanbanSummaryHooks(unittest.TestCase):
             self.assertEqual(_input(home, "card_attention", triaged)["status"], "triage")
 
     def test_missing_card_or_kanban_errors_never_raise(self):
-        from factonio.summary_hooks import on_task_blocked, on_task_completed
+        from factonio.runtime.summary_hooks import on_task_blocked, on_task_completed
 
         with isolated_hermes_home() as home:
             with _enabled():
                 self.assertIsNone(on_task_blocked(task_id="t_missing", assignee="factonio", reason="r"))
-                with mock.patch("factonio.summary_hooks.open_kanban_ro", side_effect=sqlite3.DatabaseError("bad")):
+                with mock.patch("factonio.runtime.summary_hooks.open_kanban_ro", side_effect=sqlite3.DatabaseError("bad")):
                     self.assertIsNone(on_task_completed(task_id="t_x", assignee="factonio", summary="s"))
             self.assertFalse(_db(home).exists())
 
     def test_dispatch_tick_kicks_the_drainer_only_when_rows_are_due(self):
-        from factonio.summary_hooks import on_dispatch_tick_drain
+        from factonio.runtime.summary_hooks import on_dispatch_tick_drain
 
-        with isolated_hermes_home(), mock.patch("factonio.summary_hooks.kick_drainer_if_pending") as kick:
+        with isolated_hermes_home(), mock.patch("factonio.runtime.summary_hooks.kick_drainer_if_pending") as kick:
             on_dispatch_tick_drain(dry_run=True)
             kick.assert_not_called()
             on_dispatch_tick_drain(board=None, dry_run=False)
@@ -587,7 +587,7 @@ class TestKanbanSummaryHooks(unittest.TestCase):
 
     def test_hooks_are_registered_with_the_plugin_context(self):
         import factonio
-        from factonio import summary_hooks
+        from factonio.runtime import summary_hooks
 
         ctx = mock.MagicMock()
         factonio._register_summary_hooks(ctx)
@@ -598,7 +598,7 @@ class TestKanbanSummaryHooks(unittest.TestCase):
             "on_kanban_worker_exited": summary_hooks.on_worker_exited,
             "on_kanban_dispatch_tick": summary_hooks.on_dispatch_tick_drain,
         })
-        from factonio.arena import _EVALUATE_LISTENERS, _SPAWN_LISTENERS
+        from factonio.arena.arena import _EVALUATE_LISTENERS, _SPAWN_LISTENERS
 
         self.assertIn(summary_hooks.on_arena_spawned, _SPAWN_LISTENERS)
         self.assertIn(summary_hooks.on_arena_evaluated, _EVALUATE_LISTENERS)
@@ -624,7 +624,7 @@ class TestHookParityCheck(unittest.TestCase):
                  "import check_repo_integrity as i; errors = []; i.check_hook_parity(errors); "
                  "assert errors == [], errors; assert 'kanban_task_blocked' in i.registered_hook_names("
                  "open(sys.argv[2], encoding='utf-8').read())")
-        proc = subprocess.run([sys.executable, "-c", probe, str(PLUGIN_ROOT / "tools"), str(PLUGIN_ROOT / "__init__.py")],
+        proc = subprocess.run([sys.executable, "-c", probe, str(PLUGIN_ROOT / "tools"), str(PLUGIN_ROOT / "src/factonio/__init__.py")],
                               capture_output=True, text=True, timeout=60)
         self.assertEqual(proc.returncode, 0, proc.stderr)
 
@@ -638,7 +638,7 @@ class TestWatchdogAlertSummaries(unittest.TestCase):
             time.sleep(0.01)
 
     def _tick(self, home: Path, **kw: Any) -> tuple[dict, Any]:
-        from factonio.watchdog import run_watchdog_tick
+        from factonio.runtime.watchdog import run_watchdog_tick
         from tests.test_watchdog_liveness import _FakeCtx, _add_task
 
         now = time.time()
@@ -683,7 +683,7 @@ class TestWatchdogAlertSummaries(unittest.TestCase):
                 self.assertTrue(alert["reason"].startswith("Worker PID 1 is no longer running"))
 
     def test_exhausted_tick_budget_skips_the_call(self):
-        from factonio.watchdog import _summarize_alert
+        from factonio.runtime.watchdog import _summarize_alert
 
         item = {"task_id": "t_a", "kind": "dead_worker", "reason": "raw", "workstream": "acme-svc-i9"}
         with isolated_hermes_home(), _enabled(), mock.patch("factonio.summaries.call_summary_llm") as llm:
@@ -692,7 +692,7 @@ class TestWatchdogAlertSummaries(unittest.TestCase):
         self.assertEqual(item, {"task_id": "t_a", "kind": "dead_worker", "reason": "raw", "workstream": "acme-svc-i9"})
 
     def test_per_call_timeout_is_the_remaining_budget_capped_at_ten_seconds(self):
-        from factonio import watchdog
+        from factonio.runtime import watchdog
 
         item = {"task_id": "t_a", "kind": "dead_worker", "reason": "raw", "workstream": "acme-svc-i9"}
         with mock.patch.object(watchdog, "summarize_watchdog_alert_sync", return_value=None) as sync, \

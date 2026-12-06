@@ -10,7 +10,7 @@ Only the package ``__init__`` imports this package; core modules reach an adapte
 
 from __future__ import annotations
 
-from ..registries import ENV_RUNNER_REGISTRY, FORGE_REGISTRY
+from ..foundation.registries import ENV_RUNNER_REGISTRY, FORGE_REGISTRY
 from .forges import GitHubForgeAdapter, GitLabForgeAdapter, LocalForgeAdapter
 from .formal import register_builtin_formal_backends
 from .reports import register_builtin_report_parsers

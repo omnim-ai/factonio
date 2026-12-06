@@ -27,7 +27,7 @@ try:
 except ImportError:  # non-POSIX: the in-process lock alone serializes init
     fcntl = None  # type: ignore[assignment]
 
-from ..config import PLUGIN_ID, get_root_hermes_home_path
+from ..config.config import PLUGIN_ID, get_root_hermes_home_path
 from . import core
 
 logger = logging.getLogger(__name__)

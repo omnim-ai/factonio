@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Optional
 
-from ..git_cli import minimal_subprocess_env, run_command, run_git
+from ..foundation.git_cli import minimal_subprocess_env, run_command, run_git
 from .git_ops import classify_generated_paths, diff_name_bytes, display_paths
 
 MAX_REBUILD_STEPS = 20

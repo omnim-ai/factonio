@@ -1,4 +1,4 @@
-"""Pure-core formal verification contracts (Verification Stack Phase 4).
+"""Pure-core formal verification contracts.
 
 Zero I/O and deterministic: the polyglot JSONL boundary trace schema (`parse_and_validate_trace`), the declarative
 trace config (`validate_trace_config`), Quint trace-replay generation (`quint_literal`,
@@ -16,7 +16,7 @@ import math
 import re
 from typing import Any, Mapping, Optional, Sequence
 
-from .vocabulary import (
+from ..foundation.vocabulary import (
     GATE_VERIFY_ON_CI_POLICIES,
     HOOK_KINDS,
     MECHANICAL_VERIFY_STATUSES,
@@ -29,8 +29,8 @@ from .vocabulary import (
     mechanical_check_failed_flags,
     scrub_public,
 )
-from .vocabulary import duration_or_none as _duration_or_none
-from .vocabulary import timeout_or_none as _timeout_or_none
+from ..foundation.vocabulary import duration_or_none as _duration_or_none
+from ..foundation.vocabulary import timeout_or_none as _timeout_or_none
 
 # ---------------------------------------------------------------------------
 # Polyglot JSONL boundary trace contract
@@ -482,7 +482,7 @@ HIGH_RISK_PATTERNS: dict[str, tuple[str, ...]] = {
     ),
     "db_schema": (
         "migrations/**", "sql/**", "prisma/**", "alembic/**", "supabase/**", "*.sql", "**/*schema*",
-        "**/*migration*", "store_*.py", "trail/store.py",
+        "**/*migration*", "store_*.py", "trail/store.py", "src/factonio/trail/store.py",
     ),
     "auth_security": (
         "**/*auth*", "**/*security*", "**/*secret*", "**/*token*", "**/*crypto*", "**/*permission*", "**/*rbac*",

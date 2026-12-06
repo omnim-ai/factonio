@@ -20,8 +20,8 @@ from unittest import mock
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._repo_fixtures import auto_policy_gate
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 REPO = "acme/sample"
 WORKSTREAM = "acme-sample-par"
@@ -93,7 +93,7 @@ class _Ctx:
 
 
 def _tool(name: str):
-    from factonio.agent_tools import register_tools
+    from factonio.entrypoints.agent_tools import register_tools
 
     ctx = _Ctx()
     register_tools(ctx)
@@ -102,7 +102,7 @@ def _tool(name: str):
 
 
 def _cli(*argv: str) -> tuple[int, str]:
-    from factonio.commands import register_cli
+    from factonio.entrypoints.commands import register_cli
 
     ctx = _Ctx()
     register_cli(ctx, PLUGIN_ROOT)

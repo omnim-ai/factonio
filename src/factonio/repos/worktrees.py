@@ -14,11 +14,11 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from ..config import get_repo, list_repos
-from ..git_cli import git_err, parse_status_z
-from ..store_kanban import open_kanban_ro, resolve_kanban_db_path
-from ..validators import normalize_repo
-from ..vocabulary import INACTIVE_CARD_STATUSES, WORKTREE_BUCKETS
+from ..config.config import get_repo, list_repos
+from ..foundation.git_cli import git_err, parse_status_z
+from ..foundation.store_kanban import open_kanban_ro, resolve_kanban_db_path
+from ..foundation.validators import normalize_repo
+from ..foundation.vocabulary import INACTIVE_CARD_STATUSES, WORKTREE_BUCKETS
 from .forge import FORGE_ERRORS, is_github, repo_forge, repo_identity
 from .git_ops import gh_call_kwargs, gh_repo_arg, is_local_only_repo, repo_host, validate_git_ref
 from .registry import RepoNotFoundError

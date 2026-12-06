@@ -19,11 +19,11 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
-from factonio.ports import EnvCommandResult, EnvRunner, EnvRunnerConfig, EnvRunnerError, EnvSession  # noqa: E402
-from factonio.registries import ENV_RUNNER_REGISTRY, validate_runtime_config  # noqa: E402
+from factonio.foundation.ports import EnvCommandResult, EnvRunner, EnvRunnerConfig, EnvRunnerError, EnvSession  # noqa: E402
+from factonio.foundation.registries import ENV_RUNNER_REGISTRY, validate_runtime_config  # noqa: E402
 
 RESULT_KEYS = ("command", "exit_code", "ok", "timed_out", "duration_s", "stdout", "stderr", "stdout_sha256",
                "stderr_sha256")

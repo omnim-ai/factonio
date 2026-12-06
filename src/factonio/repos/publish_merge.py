@@ -14,11 +14,11 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
-from ..config import get_repo, resolve_land_method, resolve_merge_method, single_line
-from ..git_cli import git_err
+from ..config.config import get_repo, resolve_land_method, resolve_merge_method, single_line
+from ..foundation.git_cli import git_err
 from ..metrics import capture_metrics_snapshot, card_targets, classify_phase
-from ..ports import ChangeCreatedError, CreateChangeReq, LandReq
-from ..store_kanban import (
+from ..foundation.ports import ChangeCreatedError, CreateChangeReq, LandReq
+from ..foundation.store_kanban import (
     KANBAN_WORKSTREAM_COLUMN,
     chunked_in_query,
     load_runs_by_task,
@@ -30,7 +30,7 @@ from ..store_kanban import (
     task_workstream,
 )
 from ..trail import find_active_spawn_verify, trail_writable
-from ..validators import (
+from ..foundation.validators import (
     is_full_sha,
     normalize_repo,
     validate_branch_field,
@@ -41,7 +41,7 @@ from ..validators import (
     validate_pr_number,
     validate_repo_path,
 )
-from ..verification import (
+from ..verification.panel import (
     explicit_verify_verdict,
     load_panel_lanes,
     local_branch_verification_status,
@@ -49,7 +49,7 @@ from ..verification import (
     summarize_panel,
     verdict_bucket,
 )
-from ..vocabulary import (
+from ..foundation.vocabulary import (
     BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY,
     INACTIVE_CARD_STATUSES,
     LAND_METHODS,
@@ -211,7 +211,7 @@ def _card_pr_matches(task: Mapping[str, Any], runs: Sequence[Mapping[str, Any]],
         pr, _local = card_targets(dict(task), [dict(r) for r in runs])
     except (TypeError, ValueError):
         return False  # malformed run metadata names no PR
-    return bool(pr) and str(pr.get("repo") or "").lower() == repo and pr.get("number") == number
+    return pr is not None and bool(pr) and str(pr.get("repo") or "").lower() == repo and pr.get("number") == number
 
 
 def _created_at(task: Mapping[str, Any]) -> float:

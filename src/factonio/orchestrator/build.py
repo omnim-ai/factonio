@@ -7,7 +7,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from ..config import (
+from ..config.config import (
     PLUGIN_ID,
     WORKER_PROFILE,
     kanban_spawn_lock,
@@ -16,16 +16,16 @@ from ..config import (
     spec_file_path,
 )
 from ..harness import HARNESS_DIR_NAME, VERIFY_MD_NAME
-from ..store_kanban import (
+from ..foundation.store_kanban import (
     create_workstream_task,
     find_idempotent_task,
     resolve_calling_session_id,
     resolve_kanban_db_path,
 )
 from ..summaries import enqueue_best_effort
-from ..registries import resolve_repo_forge_id
+from ..foundation.registries import resolve_repo_forge_id
 from ..trail import record_transition
-from ..validators import validate_default_branch, validate_pr_number, validate_workstream_slug
+from ..foundation.validators import validate_default_branch, validate_pr_number, validate_workstream_slug
 from .common import (
     completion_contract_for_repo,
     enqueue_unit_name,

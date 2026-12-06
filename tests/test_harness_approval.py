@@ -21,8 +21,8 @@ from tests._harness_fixtures import (
     _commit_all, _git, _index_fingerprint, _make_repo, _write, approve_test_repo, fake_env_runner, harness_cli,
 )
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 SHA = "a" * 40
 MANIFEST: dict[str, Any] = {
@@ -761,7 +761,7 @@ class TestHardenedBoundaries(unittest.TestCase):
         from fastapi.testclient import TestClient
 
         from factonio import harness
-        from factonio.dashboard import plugin_api
+        from dashboard import plugin_api
 
         with isolated_hermes_home() as home:
             marks = home / "m"

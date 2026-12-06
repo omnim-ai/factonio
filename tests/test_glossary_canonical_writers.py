@@ -19,8 +19,8 @@ from typing import Any
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub  # noqa: E402
 
@@ -93,7 +93,7 @@ class TestCanonicalCardWriters(unittest.TestCase):
 
     def test_define_cards_keep_the_mode_stamp_parser(self):
         from factonio.orchestrator import start_workstream
-        from factonio.verification import parse_workstream_mode
+        from factonio.verification.panel import parse_workstream_mode
 
         with isolated_hermes_home() as home:
             _register(home)
@@ -115,7 +115,7 @@ class TestCanonicalCardWriters(unittest.TestCase):
 
     def test_spawned_build_and_design_cards(self):
         from factonio.orchestrator import spawn_build_card, spawn_design_card
-        from factonio.verification import parse_unit_slug
+        from factonio.verification.panel import parse_unit_slug
 
         with isolated_hermes_home() as home:
             _register(home)
@@ -137,7 +137,7 @@ class TestCanonicalCardWriters(unittest.TestCase):
 
     def test_standard_pair_titles_headers_and_dual_keys(self):
         from factonio.orchestrator import spawn_verification_pair
-        from factonio.verification import classify_phase, local_target_from_body
+        from factonio.verification.panel import classify_phase, local_target_from_body
 
         with isolated_hermes_home() as home:
             _register(home)
@@ -169,9 +169,9 @@ class TestCanonicalCardWriters(unittest.TestCase):
                               "source": "card"})
 
     def test_panel_lanes_carry_dual_keys(self):
-        from factonio.config import save_settings
+        from factonio.config.config import save_settings
         from factonio.orchestrator import spawn_verification_pair
-        from factonio.verification import expected_panel_lane_ids, parse_panel_tag
+        from factonio.verification.panel import expected_panel_lane_ids, parse_panel_tag
 
         with isolated_hermes_home() as home:
             _register(home)

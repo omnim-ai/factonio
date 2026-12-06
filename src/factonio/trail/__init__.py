@@ -45,13 +45,13 @@ from typing import (
     Union as Union,
 )
 
-from ..config import (
+from ..config.config import (
     PLUGIN_ID as PLUGIN_ID,
     WORKSTREAM_MODES as WORKSTREAM_MODES,
     get_root_hermes_home_path as get_root_hermes_home_path,
 )
-from ..validators import normalize_repo as normalize_repo
-from ..vocabulary import (  # re-exports: barrier helpers and trail vocabularies live in `vocabulary`
+from ..foundation.validators import normalize_repo as normalize_repo
+from ..foundation.vocabulary import (  # re-exports: barrier helpers and trail vocabularies live in `vocabulary`
     AUDIT_FINDING_KINDS as AUDIT_FINDING_KINDS,
     GATE_LOOSENING_TOKENS as GATE_LOOSENING_TOKENS,
     HOLDOUT_RE as HOLDOUT_RE,

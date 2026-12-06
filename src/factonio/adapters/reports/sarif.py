@@ -5,7 +5,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from ...ports import ReportParseError, ReportSummary, ReportThreshold
+from ...foundation.ports import ReportParseError, ReportSummary, ReportThreshold
 from .common import MAX_REPORT_BYTES, Findings, decode_report, line_number, nested, optional, require
 
 LEVELS: tuple[str, ...] = ("error", "warning", "note", "none")

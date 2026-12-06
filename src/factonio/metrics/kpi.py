@@ -18,10 +18,10 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Mapping, Optional
 
-from ..store_kanban import KANBAN_WORKSTREAM_COLUMN, WORKSTREAM_SELECT, chunked_in_query, resolve_kanban_db_path
+from ..foundation.store_kanban import KANBAN_WORKSTREAM_COLUMN, WORKSTREAM_SELECT, chunked_in_query, resolve_kanban_db_path
 from ..trail import BEST_EFFORT_BUDGET_S, query_decisions as _UNPATCHED_QUERY_DECISIONS
-from ..validators import is_full_sha
-from ..verification import (
+from ..foundation.validators import is_full_sha
+from ..verification.panel import (
     aggregate_panel_verdicts,
     card_targets,
     card_verdict,
@@ -32,7 +32,7 @@ from ..verification import (
     summarize_unit_retries,
     valid_mechanical_checks_receipt,
 )
-from ..vocabulary import (
+from ..foundation.vocabulary import (
     BEHAVIOR_CHECK_MODES_MECHANICAL_ONLY,
     INCONCLUSIVE_VERDICTS,
     REJECT_VERDICTS,

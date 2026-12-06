@@ -13,9 +13,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Optional, Sequence, Union
 
-from ...git_cli import minimal_subprocess_env, run_command, run_process_captured
-from ...ports import EnvCommandResult, EnvRunnerConfig, EnvRunnerError, EnvSession
-from ...validators import validate_cache_env_key, validate_container_abs_path, validate_runner_rel_path
+from ...foundation.git_cli import minimal_subprocess_env, run_command, run_process_captured
+from ...foundation.ports import EnvCommandResult, EnvRunnerConfig, EnvRunnerError, EnvSession
+from ...foundation.validators import validate_cache_env_key, validate_container_abs_path, validate_runner_rel_path
 from .common import (
     read_confined_file,
     real_root,

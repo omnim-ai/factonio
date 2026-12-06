@@ -12,8 +12,8 @@ import stat
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Mapping, Optional, TypeGuard
 
-from ..git_cli import run_git_ro
-from ..vocabulary import DEPRECATED_HOOK_KINDS
+from ..foundation.git_cli import run_git_ro
+from ..foundation.vocabulary import DEPRECATED_HOOK_KINDS
 from .markdown import effective_hooks_and_phases, split_sections
 from .reports import report_loosening
 from .runtime import (

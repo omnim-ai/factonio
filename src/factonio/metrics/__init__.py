@@ -29,15 +29,15 @@ from typing import (
     Sequence as Sequence,
 )
 
-from ..arena import list_arena_summaries
-from ..config import (
+from ..arena.arena import list_arena_summaries
+from ..config.config import (
     PLUGIN_ID,
     WORKER_PROFILE,
     get_root_hermes_home_path,
     list_repos,
     resolve_default_max_retries,
 )
-from ..store_kanban import chunked_in_query, open_kanban_ro, resolve_kanban_db_path, table_columns
+from ..foundation.store_kanban import chunked_in_query, open_kanban_ro, resolve_kanban_db_path, table_columns
 from ..summaries import read_ready_details
 from ..trail import (
     BEST_EFFORT_BUDGET_S,
@@ -56,8 +56,8 @@ from ..trail import (
     workstream_modes_from_trail,
     workstream_repos_from_trail,
 )
-from ..validators import OWNER_REPO_RE, SLUG_RE, is_full_sha, safe_workstream_dirname
-from ..verification import (  # public re-exports: verification projections moved out of metrics
+from ..foundation.validators import OWNER_REPO_RE, SLUG_RE, is_full_sha, safe_workstream_dirname
+from ..verification.panel import (  # public re-exports: verification projections moved out of metrics
     BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY,
     aggregate_panel_verdicts,
     card_targets,
@@ -77,7 +77,7 @@ from ..verification import (  # public re-exports: verification projections move
     text_or_none,
     valid_mechanical_checks_receipt,
 )
-from ..vocabulary import INCONCLUSIVE_VERDICTS, REJECT_VERDICTS, VERIFY_PHASES
+from ..foundation.vocabulary import INCONCLUSIVE_VERDICTS, REJECT_VERDICTS, VERIFY_PHASES
 
 from .cards import change_gate_targets, session_workstreams, status_counts, thread_cards
 from .kpi import (

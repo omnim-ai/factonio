@@ -26,21 +26,22 @@ from pathlib import Path
 from typing import NamedTuple
 
 ROOT = Path(__file__).resolve().parent.parent
-# `templates/` holds standalone reference files materialized into other repositories, never imported here.
-_NON_PRODUCTION = {"tests", "tools", "docs", "skills", "desktop", "scripts", "node_modules", "templates", "__pycache__"}
+SRC_PKG = ROOT / "src" / "factonio"
 
 
 def _production_files() -> dict[str, Path]:
-    """``{module name: path}``; the package ``__init__`` is ``""``, `dashboard/plugin_api.py` is dotted."""
+    """``{module name: path}`` of `src/factonio/**` (prefix stripped: its ``__init__`` is ``""``) plus the dotted
+    `dashboard/*.py`; the root `__init__.py` shim is not a module of the package."""
     mods: dict[str, Path] = {}
-    for path in sorted(ROOT.rglob("*.py")):
-        rel = path.relative_to(ROOT)
-        if rel.parts[0] in _NON_PRODUCTION or any(p.startswith(".") for p in rel.parts):
-            continue
-        parts = list(rel.with_suffix("").parts)
-        if parts[-1] == "__init__":
-            parts = parts[:-1]
-        mods[".".join(parts)] = path
+    for base, prefix in ((SRC_PKG, ()), (ROOT / "dashboard", ("dashboard",))):
+        for path in sorted(base.rglob("*.py")):
+            rel = path.relative_to(base)
+            if any(p.startswith(".") or p == "__pycache__" for p in rel.parts):
+                continue
+            parts = [*prefix, *rel.with_suffix("").parts]
+            if parts[-1] == "__init__":
+                parts = parts[:-1]
+            mods[".".join(parts)] = path
     return mods
 
 
@@ -208,8 +209,8 @@ def _source(name: str) -> str:
 
 class TestImportGraph(unittest.TestCase):
     def test_scanner_sees_every_production_module(self):
-        for name in ("vocabulary", "validators", "git_cli", "store_kanban", "verification", "metrics",
-                     "orchestrator", "repos", "trail", "dashboard.plugin_api", ""):
+        for name in ("foundation.vocabulary", "foundation.validators", "foundation.git_cli", "foundation.store_kanban",
+                     "verification.panel", "metrics", "orchestrator", "repos", "trail", "dashboard.plugin_api", ""):
             self.assertIn(name, MODULES)
         self.assertIn("metrics", SCANS["dashboard.plugin_api"].top, "dynamic import_module edges are scanned")
 
@@ -229,12 +230,12 @@ class TestImportGraph(unittest.TestCase):
 
     def test_leaf_layer_imports_only_the_leaf_layer(self):
         allowed = {
-            "vocabulary": set(),
-            "git_cli": set(),
-            "validators": {"vocabulary"},
-            "store_kanban": {"vocabulary"},
-            "ports": set(),
-            "registries": {"ports", "validators", "vocabulary"},
+            "foundation.vocabulary": set(),
+            "foundation.git_cli": set(),
+            "foundation.validators": {"foundation.vocabulary"},
+            "foundation.store_kanban": {"foundation.vocabulary"},
+            "foundation.ports": set(),
+            "foundation.registries": {"foundation.ports", "foundation.validators", "foundation.vocabulary"},
         }
         for mod, deps in allowed.items():
             edges = set(SCANS[mod].top) | set(SCANS[mod].lazy)
@@ -242,17 +243,21 @@ class TestImportGraph(unittest.TestCase):
 
     def test_layer_dependencies_point_down(self):
         forbidden = {
-            "config": {"trail", "metrics", "verification", "arena", "harness", "repos", "orchestrator", "issues"},
-            "trail": {"repos", "metrics", "verification", "arena", "harness", "orchestrator", "issues", "watchdog"},
-            "summaries": {"trail", "repos", "metrics", "verification", "arena", "harness", "orchestrator", "issues",
-                          "watchdog", "store_kanban"},
-            "verification": {"metrics", "arena", "harness", "repos", "orchestrator", "issues", "watchdog"},
-            "formal_verification": {"verification", "metrics", "arena", "harness", "repos", "orchestrator", "issues",
-                                    "watchdog", "config", "trail", "git_cli", "store_kanban", "validators"},
-            "arena": {"orchestrator", "metrics", "repos", "issues"},
-            "metrics": {"orchestrator", "repos", "issues", "watchdog"},
-            "harness": {"orchestrator", "metrics", "repos", "issues", "arena"},
-            "repos": {"orchestrator", "issues", "watchdog"},
+            "config.config": {"trail", "metrics", "verification.panel", "arena.arena", "harness", "repos", "orchestrator",
+                              "repos.issues"},
+            "trail": {"repos", "metrics", "verification.panel", "arena.arena", "harness", "orchestrator", "repos.issues",
+                      "runtime.watchdog"},
+            "summaries": {"trail", "repos", "metrics", "verification.panel", "arena.arena", "harness", "orchestrator",
+                          "repos.issues", "runtime.watchdog", "foundation.store_kanban"},
+            "verification.panel": {"metrics", "arena.arena", "harness", "repos", "orchestrator", "repos.issues",
+                                   "runtime.watchdog"},
+            "verification.formal": {"verification.panel", "metrics", "arena.arena", "harness", "repos", "orchestrator",
+                                    "repos.issues", "runtime.watchdog", "config.config", "trail", "foundation.git_cli",
+                                    "foundation.store_kanban", "foundation.validators"},
+            "arena.arena": {"orchestrator", "metrics", "repos", "repos.issues"},
+            "metrics": {"orchestrator", "repos", "repos.issues", "runtime.watchdog"},
+            "harness": {"orchestrator", "metrics", "repos", "repos.issues", "arena.arena"},
+            "repos": {"orchestrator", "repos.issues", "runtime.watchdog"},
         }
         for mod, bad in forbidden.items():
             edges = set(SCANS[mod].top) | set(SCANS[mod].lazy)
@@ -269,12 +274,12 @@ class TestImportGraph(unittest.TestCase):
         for mod, scan in SCANS.items():
             if mod.split(".")[0] == "adapters":
                 allowed = foundation | {"adapters"} | _adapter_import_allowlist(mod)
-                outside = {d for d in scan.top | scan.lazy if d.split(".")[0] not in allowed}
+                outside = {d for d in scan.top | scan.lazy if d.split(".")[0] not in allowed and d not in allowed}
                 self.assertEqual(outside, set(), mod)
 
     def test_adapter_import_allowlist_is_narrow_and_scoped_to_its_package(self):
-        self.assertEqual(ADAPTER_IMPORT_ALLOWLIST, {"adapters.formal": frozenset({"formal_verification"})})
-        self.assertEqual(_adapter_import_allowlist("adapters.formal.tlc"), {"formal_verification"})
+        self.assertEqual(ADAPTER_IMPORT_ALLOWLIST, {"adapters.formal": frozenset({"verification.formal"})})
+        self.assertEqual(_adapter_import_allowlist("adapters.formal.tlc"), {"verification.formal"})
         for mod in ("adapters", "adapters.reports", "adapters.formalx", "adapters.runners.host"):
             self.assertEqual(_adapter_import_allowlist(mod), frozenset(), mod)
 
@@ -339,8 +344,8 @@ class TestSingleSources(unittest.TestCase):
         # `trail/store.py` / `summaries/store.py` open their own `trail.db` / `summaries.db` read-only; every
         # `kanban.db` opener is `store_kanban.py`.
         holders = sorted(m for m in MODULES if "?mode=ro" in _source(m))
-        self.assertEqual(holders, ["store_kanban", "summaries.store", "trail.store"])
-        self.assertIn('f"{path.resolve().as_uri()}?mode=ro"', _source("store_kanban"))
+        self.assertEqual(holders, ["foundation.store_kanban", "summaries.store", "trail.store"])
+        self.assertIn('f"{path.resolve().as_uri()}?mode=ro"', _source("foundation.store_kanban"))
         raw_uri = [m for m in MODULES if re.search(r"""f["']file:""", _source(m))]
         self.assertEqual(raw_uri, [], "kanban.db URIs must come from Path.as_uri() in store_kanban")
 
@@ -355,15 +360,15 @@ class TestSingleSources(unittest.TestCase):
                     for target in node.targets:
                         if isinstance(target, ast.Name) and re.fullmatch(r"_?(FULL_)?SHA_RE", target.id):
                             definers.append(f"{mod}.{target.id}")
-        self.assertEqual(definers, ["validators.FULL_SHA_RE"])
+        self.assertEqual(definers, ["foundation.validators.FULL_SHA_RE"])
         hex40 = re.compile(r"\[0-9a-f(?:A-F)?\]\{40\}")
-        offenders = [m for m in MODULES if m not in ("validators", "eval_skills") and hex40.search(_source(m))]
+        offenders = [m for m in MODULES if m not in ("foundation.validators", "evals.eval_skills") and hex40.search(_source(m))]
         # eval_skills keeps a rubric *text detector* (`\b[0-9a-f]{40}\b|head_sha`), not a validator.
         self.assertEqual(offenders, [])
 
     def test_single_git_gh_and_glab_subprocess_seam(self):
         raw_argv = re.compile(r"""\[\s*["'](?:git|gh|glab)["']\s*,""")
-        offenders = [m for m in MODULES if m != "git_cli" and raw_argv.search(_source(m))]
+        offenders = [m for m in MODULES if m != "foundation.git_cli" and raw_argv.search(_source(m))]
         self.assertEqual(offenders, [], "git/gh/glab argv must be built by git_cli")
         self.assertTrue(raw_argv.search('run(["glab", "api"])'))
 
@@ -371,12 +376,12 @@ class TestSingleSources(unittest.TestCase):
         # Hermes still spells a card's Workstream `tenant` (`HERMES_TENANT`, `create_task(..., tenant=...)`);
         # `store_kanban.py` is the only module that translates it.
         env_readers = sorted(m for m in MODULES if "HERMES_TENANT" in _source(m))
-        self.assertEqual(env_readers, ["store_kanban"])
+        self.assertEqual(env_readers, ["foundation.store_kanban"])
         tenant_kwargs = sorted({
             m for m in MODULES for node in ast.walk(ast.parse(_source(m)))
             if isinstance(node, ast.Call) and any(k.arg == "tenant" for k in node.keywords)
         })
-        self.assertEqual(tenant_kwargs, ["store_kanban"])
+        self.assertEqual(tenant_kwargs, ["foundation.store_kanban"])
 
 
 # Hermes core hygiene: production code uses only public Hermes APIs (`ctx.llm`, public `hermes_cli` functions) and
@@ -485,12 +490,11 @@ class TestHermesCoreHygiene(unittest.TestCase):
 LAYER_ORDER: tuple[str, ...] = ("Foundation", "Config & Storage", "Pure Core", "Domain Operations", "Adapters")
 LAYER_RANK: dict[str, int] = {name: i for i, name in enumerate(LAYER_ORDER)}
 MODULE_LAYERS: dict[str, str] = {
-    **dict.fromkeys(("vocabulary", "validators", "git_cli", "store_kanban", "ports", "registries"), "Foundation"),
+    "foundation": "Foundation",
     **dict.fromkeys(("config", "trail", "summaries"), "Config & Storage"),
-    **dict.fromkeys(("verification", "formal_verification", "harness", "harness_profiles", "arena", "metrics",
-                     "profile_setup", "eval_skills"), "Pure Core"),
-    **dict.fromkeys(("repos", "watchdog", "issues", "orchestrator", "summary_hooks"), "Domain Operations"),
-    **dict.fromkeys(("commands", "agent_tools", "dashboard", "adapters", ""), "Adapters"),
+    **dict.fromkeys(("verification", "harness", "metrics", "setup", "arena", "evals"), "Pure Core"),
+    **dict.fromkeys(("repos", "orchestrator", "runtime"), "Domain Operations"),
+    **dict.fromkeys(("entrypoints", "adapters", "dashboard", ""), "Adapters"),
 }
 
 
@@ -502,11 +506,10 @@ def _layer(mod: str) -> int:
     return LAYER_RANK[_layer_name(mod)]
 
 
-# Numbered layers and leaked roadmap labels are retired in favour of the named layers above. The two
-# formal-spec-covered modules keep theirs until a re-proof touches them (shrink-only ratchet).
+# Numbered layers and leaked roadmap labels are retired in favour of the named layers above (shrink-only ratchet).
 _RETIRED_LABEL_RE = re.compile(r"\bLayer [0-4]\b|Verification Stack Phase|\bWave \d+\b|\bIA v2\b|Calm Signal Spine|"
                                r"DESIGN\.md Part 2")
-RETIRED_LABEL_RATCHET: frozenset[str] = frozenset({"formal_verification.py"})
+RETIRED_LABEL_RATCHET: frozenset[str] = frozenset()
 
 
 def _label_surfaces() -> list[Path]:
@@ -554,23 +557,75 @@ class TestLayeredDag(unittest.TestCase):
         self.assertIsInstance(json.loads(proc.stdout), dict)
 
 
+ROOT_DIRS = frozenset({".factonio", ".github", "dashboard", "desktop", "docs", "scripts", "skills", "src", "templates",
+                       "tests", "tools"})
+
+
+def _tracked_paths() -> list[str]:
+    out = subprocess.run(["git", "ls-files", "-z"], cwd=ROOT, capture_output=True, text=True, timeout=60, check=True)
+    return [p for p in out.stdout.split("\0") if p]
+
+
+def _shim_violations(source: str) -> list[str]:
+    """The root shim is exactly: docstring, ``from __future__ import annotations``, one ``from .src.factonio import
+    ...`` and ``__all__`` (no ``sys.path`` mutation, no other statement)."""
+    body = ast.parse(source).body
+    kinds = [type(s).__name__ for s in body]
+    if kinds != ["Expr", "ImportFrom", "ImportFrom", "Assign"]:
+        return [f"statements {kinds}"]
+    doc, future, shim, exports = body
+    found = [] if isinstance(doc, ast.Expr) and isinstance(doc.value, ast.Constant) and isinstance(
+        doc.value.value, str) else ["first statement is not a docstring"]
+    if not (isinstance(future, ast.ImportFrom) and future.module == "__future__" and future.level == 0
+            and [a.name for a in future.names] == ["annotations"]):
+        found.append("second statement is not `from __future__ import annotations`")
+    if not (isinstance(shim, ast.ImportFrom) and shim.level == 1 and shim.module == "src.factonio"):
+        found.append("third statement is not `from .src.factonio import ...`")
+    targets = [t.id for t in exports.targets if isinstance(t, ast.Name)] if isinstance(exports, ast.Assign) else []
+    if targets != ["__all__"]:
+        found.append("last statement is not `__all__ = [...]`")
+    return found
+
+
+class TestRepositoryRoot(unittest.TestCase):
+    def test_root_holds_only_the_shim_and_allowlisted_directories(self):
+        tracked = _tracked_paths()
+        self.assertEqual({p for p in tracked if "/" not in p and p.endswith(".py")}, {"__init__.py"})
+        self.assertEqual({p.split("/")[0] for p in tracked if "/" in p}, ROOT_DIRS)
+        self.assertEqual({p.split("/")[1] for p in tracked if p.startswith("src/") and p.count("/") > 1},
+                         {"desktop", "factonio"})
+        self.assertFalse(any(p.startswith("src/") and p.count("/") == 1 for p in tracked), "no loose files in src/")
+
+    def test_root_init_is_a_thin_shim(self):
+        self.assertEqual(_shim_violations((ROOT / "__init__.py").read_text(encoding="utf-8")), [])
+
+    def test_shim_scanner_rejects_path_mutation_and_extra_statements(self):
+        ok = '"""d"""\nfrom __future__ import annotations\nfrom .src.factonio import register\n__all__ = ["register"]\n'
+        self.assertEqual(_shim_violations(ok), [])
+        for bad in (ok.replace("from .src.factonio", "import sys\nfrom .src.factonio"),
+                    ok + "sys.path.insert(0, 'src')\n", ok.replace(".src.factonio", "..src.factonio"),
+                    ok.replace(".src.factonio", ".commands"), ok.replace('"""d"""', "x = 1"),
+                    ok.replace("annotations", "division"), ok.replace("__all__", "names")):
+            self.assertTrue(_shim_violations(bad), bad)
+
+
 IO_IMPORTS = frozenset({
     "subprocess", "socket", "urllib", "http", "sqlite3", "ftplib", "smtplib", "ssl", "shutil", "tempfile",
     "fcntl", "multiprocessing", "asyncio", "webbrowser",
 })
 # Pure-core modules and their ratcheted legacy I/O imports: a new import fails, and so does a stale entry.
 PURE_CORE_RATCHET: dict[str, frozenset[str]] = {
-    "vocabulary": frozenset(),
-    "validators": frozenset(),
+    "foundation.vocabulary": frozenset(),
+    "foundation.validators": frozenset(),
     "trail.render": frozenset(),
-    "harness_profiles": frozenset(),
-    "verification": frozenset(),
-    "formal_verification": frozenset(),
+    "harness.profiles": frozenset(),
+    "verification.panel": frozenset(),
+    "verification.formal": frozenset(),
     "harness.schema": frozenset(),
     "harness.markdown": frozenset(),
     "summaries.core": frozenset(),
-    "ports": frozenset(),
-    "registries": frozenset(),
+    "foundation.ports": frozenset(),
+    "foundation.registries": frozenset(),
 }
 
 
@@ -593,7 +648,7 @@ def _io_imports(source: str) -> set[str]:
 # Report Parsers turn bytes into a summary: beyond the Pure Core I/O ban they import no filesystem or OS module.
 REPORT_PARSER_EXTRA_IO_IMPORTS = frozenset({"os", "io", "pathlib", "glob", "builtins", "importlib", "pty"})
 # The only non-Foundation modules an adapter package (and its submodules) may import.
-ADAPTER_IMPORT_ALLOWLIST: dict[str, frozenset[str]] = {"adapters.formal": frozenset({"formal_verification"})}
+ADAPTER_IMPORT_ALLOWLIST: dict[str, frozenset[str]] = {"adapters.formal": frozenset({"verification.formal"})}
 _OS_SPAWN_NAME = re.compile(r"exec|spawn|posix_spawn|fork|system|popen")
 
 
@@ -675,7 +730,7 @@ class TestPureCore(unittest.TestCase):
             self.assertEqual(allowed - found, set(), f"{mod}: stale ratchet entry, tighten PURE_CORE_RATCHET")
 
     def test_summaries_core_imports_only_vocabulary(self):
-        self.assertEqual(set(SCANS["summaries.core"].top) | set(SCANS["summaries.core"].lazy), {"vocabulary"})
+        self.assertEqual(set(SCANS["summaries.core"].top) | set(SCANS["summaries.core"].lazy), {"foundation.vocabulary"})
 
     def test_io_scanner_sees_lazy_and_dotted_imports(self):
         src = "import os\nfrom urllib import parse\n\ndef f():\n    import subprocess.x\n    from .sqlite3 import y\n"
@@ -747,9 +802,8 @@ class TestQualityFloor(unittest.TestCase):
         mypy = self.pyproject["tool"]["mypy"]
         files = mypy["files"]
         self.assertEqual([f for f in files if not (ROOT / f).exists()], [])
-        for core in ("vocabulary.py", "validators.py", "git_cli.py", "store_kanban.py", "config.py",
-                     "verification.py", "trail", "repos", "harness", "orchestrator"):
-            self.assertIn(core, files)
+        self.assertEqual(mypy["mypy_path"], "src")
+        self.assertEqual(files, ["__init__.py", "src/factonio", "dashboard", "tools"])
         self.assertTrue(mypy["check_untyped_defs"])
         self.assertTrue(mypy["warn_unused_ignores"])
         self.assertIs(mypy["explicit_package_bases"], True)
@@ -757,12 +811,10 @@ class TestQualityFloor(unittest.TestCase):
 
     def test_mypy_files_cover_every_production_module_and_verification_tool(self):
         files = set(self.pyproject["tool"]["mypy"]["files"])
-        top_level = {p.relative_to(ROOT).as_posix() for p in MODULES.values() if p.parent == ROOT}
-        packages = {p.relative_to(ROOT).parts[0] for p in MODULES.values() if p.parent != ROOT}
-        self.assertIn("__init__.py", top_level)
-        self.assertTrue({"dashboard", "harness", "metrics", "orchestrator", "repos", "trail"} <= packages, packages)
-        self.assertEqual(sorted(top_level - files), [])
-        self.assertEqual(sorted(packages - files), [])
+        rels = {p.relative_to(ROOT).as_posix() for p in MODULES.values()}
+        self.assertIn("__init__.py", files)
+        self.assertTrue({"src/factonio/harness/__init__.py", "dashboard/plugin_api.py"} <= rels, rels)
+        self.assertEqual(sorted(r for r in rels if not any(r.startswith(f"{f}/") for f in files)), [])
         self.assertIn("tools", files)
         tools = {p.relative_to(ROOT).as_posix() for p in (ROOT / "tools").glob("*.py")}
         self.assertTrue({"tools/capture_readme_media.py", "tools/check_repo_integrity.py",
@@ -798,7 +850,7 @@ class TestQualityFloor(unittest.TestCase):
         ci = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
         for needle in ("coverage==7.8.0", 'FACTONIO_COVERAGE_JSON="$COV_DIR/coverage.json"', "--run-hooks"):
             self.assertIn(needle, ci)
-        self.assertIn("harness_profiles.py", self.pyproject["tool"]["mypy"]["files"])
+        self.assertIn("src/factonio", self.pyproject["tool"]["mypy"]["files"])
 
     def test_mutation_core_hook_and_manifest_are_required_and_wired_into_ci(self):
         manifest = json.loads((ROOT / ".factonio" / "harness.json").read_text(encoding="utf-8"))
@@ -819,7 +871,7 @@ class TestQualityFloor(unittest.TestCase):
     # Optional stdlib import fallbacks (`fcntl`, `tomllib`) are the only permitted type-ignore lines
     # in production Python (shrink-only ratchet; zero noqa suppressions allowed anywhere).
     TYPE_IGNORE_RATCHET: dict[str, int] = {
-        "config": 1,
+        "config.config": 1,
         "harness.approval": 1,
         "harness.runtime": 1,
         "summaries.store": 1,

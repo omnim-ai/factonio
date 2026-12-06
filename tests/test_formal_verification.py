@@ -40,10 +40,10 @@ from tests.test_verify_harness import (
     _write,
 )
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
-from factonio import formal_verification as fv
+from factonio.verification import formal as fv
 
 TOOL = PLUGIN_ROOT / "tools" / "formal_trace_check.py"
 FORMAL = PLUGIN_ROOT / ".factonio" / "formal"
@@ -84,8 +84,9 @@ def _jsonl(*records: Any) -> str:
 
 # `tools/formal_trace_check.py` plus the production modules its `_load` imports, `adapters/` included (the checkout is
 # never the cwd).
-_FIXTURE_FILES = ("tools/formal_trace_check.py", "vocabulary.py", "validators.py", "verification.py",
-                  "formal_verification.py", "store_kanban.py", "config.py", "ports.py", "registries.py", "git_cli.py")
+_FIXTURE_FILES = ("tools/formal_trace_check.py", *(f"src/factonio/foundation/{m}.py" for m in (
+    "vocabulary", "validators", "store_kanban", "ports", "registries", "git_cli")),
+    "src/factonio/verification/panel.py", "src/factonio/verification/formal.py", "src/factonio/config/config.py")
 
 
 def _formal_fixture(root: Path) -> Path:
@@ -94,8 +95,8 @@ def _formal_fixture(root: Path) -> Path:
     for rel in _FIXTURE_FILES:
         (fixture / rel).parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(PLUGIN_ROOT / rel, fixture / rel)
-    shutil.copytree(PLUGIN_ROOT / "trail", fixture / "trail", ignore=shutil.ignore_patterns("__pycache__"))
-    shutil.copytree(PLUGIN_ROOT / "adapters", fixture / "adapters", ignore=shutil.ignore_patterns("__pycache__"))
+    for pkg in ("trail", "adapters"):
+        shutil.copytree(PLUGIN_ROOT / "src/factonio" / pkg, fixture / "src/factonio" / pkg, ignore=shutil.ignore_patterns("__pycache__"))
     shutil.copytree(FORMAL, fixture / ".factonio" / "formal")
     return fixture
 
@@ -715,7 +716,8 @@ class TestEarnedFastPath(unittest.TestCase):
             ".factonio/harness.json": ["harness"], ".github/workflows/ci.yml": ["dependencies_workflows"],
             "web/package.json": ["dependencies_workflows"], "requirements-dev.txt": ["dependencies_workflows"],
             "Dockerfile.ci": ["dependencies_workflows"], "db/migrations/0001.sql": ["db_schema"],
-            "store_kanban.py": ["db_schema"], "trail/store.py": ["db_schema"], "eval_skills.py": ["auth_security"],
+            "store_kanban.py": ["db_schema"], "trail/store.py": ["db_schema"], "src/factonio/trail/store.py": ["db_schema"],
+            "eval_skills.py": ["auth_security"],
             "lib/jwt_utils.py": ["auth_security"], "commands.py": ["public_api"], "svc/api/items.py": ["public_api"],
             "dashboard/plugin_api.py": ["public_api"], "desktop/plugin.js": ["ui_visual"],
             "docs/images/a.png": ["ui_visual"], "validators.py": [], "formal_verification.py": [],
@@ -862,7 +864,7 @@ class TestFormalTraceCheckUsage(unittest.TestCase):
 
     def test_trace_check_reads_only_regular_traces_in_process(self):
         tool._load("adapters").register_builtin_adapters()
-        config = tool._load("registries").validate_formal_config(_panel_config())
+        config = tool._load("foundation.registries").validate_formal_config(_panel_config())
         args = tool.build_parser().parse_args(["--skip-model-check"])
         with tempfile.TemporaryDirectory(prefix="factonio-trace-check-") as tmp:
             root = Path(tmp)
@@ -940,7 +942,7 @@ class TestFormalTraceCheckUsage(unittest.TestCase):
                 self.assertIn("symlink", out.getvalue())
 
     def test_emitted_states_are_real_aggregate_panel_verdicts_results(self):
-        from factonio.verification import aggregate_panel_verdicts
+        from factonio.verification.panel import aggregate_panel_verdicts
 
         records = [json.loads(line) for line in tool.emit_panel_traces().splitlines()]
         self.assertEqual(records[0]["state"]["consensus"], aggregate_panel_verdicts([])["consensus"])
@@ -1057,7 +1059,7 @@ def _moduleless_backend(ports: types.ModuleType) -> Any:
 
 class TestVerifyFormalTrace(unittest.TestCase):
     def test_a_registered_backend_without_a_module_option_runs_on_every_surface(self):
-        from factonio import ports, registries
+        from factonio.foundation import ports, registries
         from factonio.harness import verify_formal_trace
 
         config = {"backend": "moduleless", "spec_path": ".factonio/formal/m.fk"}
@@ -1071,7 +1073,7 @@ class TestVerifyFormalTrace(unittest.TestCase):
         self.assertEqual((res["ok"], res["module"], res["formal_backend"], res["backend"], res["errors"]),
                          (True, None, "moduleless", "fake-engine", []), res)
         tool._load("adapters").register_builtin_adapters()
-        cli_registry = tool._load("registries").FORMAL_BACKEND_REGISTRY
+        cli_registry = tool._load("foundation.registries").FORMAL_BACKEND_REGISTRY
         with tempfile.TemporaryDirectory(prefix="factonio-moduleless-") as tmp:
             formal = Path(tmp) / ".factonio" / "formal"
             formal.mkdir(parents=True)
@@ -1080,7 +1082,7 @@ class TestVerifyFormalTrace(unittest.TestCase):
             cwd = os.getcwd()
             try:
                 os.chdir(tmp)
-                with mock.patch.dict(cli_registry._items, moduleless=_moduleless_backend(tool._load("ports"))), \
+                with mock.patch.dict(cli_registry._items, moduleless=_moduleless_backend(tool._load("foundation.ports"))), \
                         contextlib.redirect_stdout(io.StringIO()) as out:
                     code = tool.main(["--config", ".factonio/formal/moduleless.json", "--self-trace-panel", "--json"])
             finally:
@@ -1140,7 +1142,7 @@ class TestVerifyFormalTrace(unittest.TestCase):
 
     @unittest.skipUnless(HAS_NPX, "npx (Node 22) is required to run Quint")
     def test_real_trace_passes_and_forbidden_trace_fails_on_every_surface(self):
-        from factonio.agent_tools import _tool_bootstrap_verify
+        from factonio.entrypoints.agent_tools import _tool_bootstrap_verify
         from factonio.harness import verify_formal_trace
 
         with isolated_hermes_home() as home:
@@ -1277,7 +1279,7 @@ class TestPanelConsensusManifestWiring(unittest.TestCase):
         manifest = _harness_manifest()
         hook = {h["name"]: h for h in validate_hooks(manifest["hooks"])}["panel-consensus-formal"]
         self.assertEqual((hook["kind"], hook["optional"], hook["covers"], hook["sync_commit"], hook["trace_config"]),
-                         ("formal_spec", False, ["verification.py"], PANEL_SYNC_COMMIT, PANEL_CONFIG_REL))
+                         ("formal_spec", False, ["src/factonio/verification/panel.py"], PANEL_SYNC_COMMIT, PANEL_CONFIG_REL))
         self.assertIn("tools/formal_trace_check.py", hook["command"])
         self.assertIn("panel_consensus_broken.qnt", json.dumps(hook["mutation_proof"]["command"]))
         probes = {p["name"]: p for p in validate_sensitivity_probes(manifest["sensitivity_probes"])}
@@ -1288,7 +1290,7 @@ class TestPanelConsensusManifestWiring(unittest.TestCase):
         self.assertIn("**panel-consensus-formal** (`formal_spec`, required)", md)
         self.assertIn(f"trace_config: `{PANEL_CONFIG_REL}`", md)
         paths = [p for f in manifest["feature_map"] for p in f["paths"]]
-        for path in ("formal_verification.py", "tools/formal_trace_check.py"):
+        for path in ("src/factonio/verification/formal.py", "tools/formal_trace_check.py"):
             self.assertIn(path, paths)
         feature = {f["id"]: f for f in manifest["feature_map"]}["formal-verification"]
         for name in ("panel_consensus.qnt", "panel_consensus_broken.qnt", "panel_consensus_trace.json",
@@ -1306,7 +1308,7 @@ class TestPanelConsensusManifestWiring(unittest.TestCase):
         if proc.returncode != 0:
             self.skipTest("sync_commit is not in this checkout's history (shallow clone)")
         diff = subprocess.run(["git", "--no-optional-locks", "diff", "--name-only", PANEL_SYNC_COMMIT, "--",
-                               "verification.py"], cwd=PLUGIN_ROOT, capture_output=True, text=True, check=True)
+                               "src/factonio/verification/panel.py"], cwd=PLUGIN_ROOT, capture_output=True, text=True, check=True)
         self.assertEqual(diff.stdout.strip(), "")
 
 
@@ -1452,7 +1454,7 @@ class TestFastPathManifestWiring(unittest.TestCase):
         manifest = _harness_manifest()
         hook = {h["name"]: h for h in validate_hooks(manifest["hooks"])}["fast-path-formal"]
         self.assertEqual((hook["kind"], hook["optional"], hook["covers"], hook["sync_commit"], hook["trace_config"],
-                          hook["timeout"]), ("formal_spec", False, ["formal_verification.py"], FAST_PATH_SYNC_COMMIT,
+                          hook["timeout"]), ("formal_spec", False, ["src/factonio/verification/formal.py"], FAST_PATH_SYNC_COMMIT,
                                              FAST_PATH_CONFIG_REL, 600))
         self.assertEqual(hook["command"], f"python3 tools/formal_trace_check.py --config {FAST_PATH_CONFIG_REL} "
                                           "--self-trace-fast-path --json")
@@ -1481,7 +1483,7 @@ class TestFastPathManifestWiring(unittest.TestCase):
         if proc.returncode != 0:
             self.skipTest("sync_commit is not in this checkout's history (shallow clone)")
         diff = subprocess.run(["git", "--no-optional-locks", "diff", "--name-only", FAST_PATH_SYNC_COMMIT, "--",
-                               "formal_verification.py"], cwd=PLUGIN_ROOT, capture_output=True, text=True, check=True)
+                               "src/factonio/verification/formal.py"], cwd=PLUGIN_ROOT, capture_output=True, text=True, check=True)
         self.assertEqual(diff.stdout.strip(), "")
 
 

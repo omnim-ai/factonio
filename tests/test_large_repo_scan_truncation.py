@@ -13,8 +13,8 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 from factonio.harness import runtime  # noqa: E402  (sys.path bootstrap above)
 from factonio.harness.schema import MAX_SCAN_FILES  # noqa: E402

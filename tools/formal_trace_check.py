@@ -10,11 +10,11 @@ Usage:
     python3 tools/formal_trace_check.py --emit-fast-path-trace OUT.jsonl
 
 Dispatches on the trace config's optional `backend` (`quint` when omitted) through
-`registries.FORMAL_BACKEND_REGISTRY`; the `quint` backend (`adapters/formal/quint.py`) runs the pinned
+`foundation.registries.FORMAL_BACKEND_REGISTRY`; the `quint` backend (`src/factonio/adapters/formal/quint.py`) runs the pinned
 `npx --yes @informalsystems/quint@0.35.0` with `--backend typescript` (no Java, no Apalache, no binary download)
 inside a throwaway `factonio-quint-*` temp directory: `parse` -> `typecheck` -> `run` (model check) -> `test` (trace
 replay); the trace is validated (an invalid one fails without `test`) only once the earlier steps pass. The opt-in
-`tlc` backend (`adapters/formal/tlc.py`, `"backend": "tlc"`) runs `java -cp $FACTONIO_TLA2TOOLS_JAR` SANY (`sany`),
+`tlc` backend (`src/factonio/adapters/formal/tlc.py`, `"backend": "tlc"`) runs `java -cp $FACTONIO_TLA2TOOLS_JAR` SANY (`sany`),
 a bounded TLC simulation (`tlc`) and one TLC replay per trace (`replay`) in a `factonio-tlc-*` temp directory, after
 rejecting an invalid trace before any process starts. The checkout is never written. The trace is
 `--trace`, else `$FACTONIO_FORMAL_TRACE_JSONL`, else (with `--self-trace-panel`) 5 real traces emitted from
@@ -169,7 +169,7 @@ def _load(name: str) -> types.ModuleType:
     # __init__.py (which needs a Hermes runtime).
     if _PKG not in sys.modules:
         pkg = types.ModuleType(_PKG)
-        pkg.__path__ = [str(REPO_ROOT)]
+        pkg.__path__ = [str(REPO_ROOT / "src" / "factonio")]
         sys.modules[_PKG] = pkg
     return importlib.import_module(f"{_PKG}.{name}")
 
@@ -216,7 +216,7 @@ def _trace_lines(trace_id: str, records: list[_Record]) -> list[str]:
 
 def emit_panel_traces() -> str:
     """5 real multi-step JSONL traces: the state after every step is what `aggregate_panel_verdicts` returns."""
-    aggregate = _load("verification").aggregate_panel_verdicts
+    aggregate = _load("verification.panel").aggregate_panel_verdicts
     lines: list[str] = []
     for trace_id, steps in PANEL_SCENARIOS:
         lanes: list[dict[str, Any]] = []
@@ -288,7 +288,7 @@ def _fast_path_state(inputs: dict[str, Any], result: dict[str, Any]) -> dict[str
 
 def emit_fast_path_traces() -> str:
     """5 real multi-step JSONL traces: every state's outputs are what `evaluate_verification_fast_path` returns."""
-    fv = _load("formal_verification")
+    fv = _load("verification.formal")
     lines: list[str] = []
     for trace_id, steps in FAST_PATH_SCENARIOS:
         inputs = _fast_path_inputs()
@@ -478,7 +478,7 @@ def _apply(receipt: dict[str, Any], result: Any, trace_path: Optional[str]) -> N
 
 def _verify(config: Any, args: argparse.Namespace, trace_path: Optional[str]) -> tuple[dict[str, Any], bool]:
     """``(receipt, unrunnable)`` of the registered backend's run on the spec, its siblings and the trace."""
-    ports, registries = _load("ports"), _load("registries")
+    ports, registries = _load("foundation.ports"), _load("foundation.registries")
     backend = registries.FORMAL_BACKEND_REGISTRY.get(config.backend)
     sources = _sources(config.options["spec_path"], backend.spec_suffix)
     receipt = _receipt(config, backend.engine, trace_path)
@@ -526,7 +526,7 @@ def _emit(args: argparse.Namespace) -> Optional[int]:
     for path, module, emitter in requested:
         text = emitter()
         Path(path).write_text(text, encoding="utf-8")
-        parsed = _load("formal_verification").parse_and_validate_trace(text)
+        parsed = _load("verification.formal").parse_and_validate_trace(text)
         _print({"ok": True, "spec": path, "module": module, "trace_count": parsed["trace_count"],
                 "record_count": parsed["record_count"], "errors": []}, args.json)
     return EXIT_PASS if requested else None
@@ -539,7 +539,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         return emitted
     _load("adapters").register_builtin_adapters()
     try:
-        config = _resolve_config(args, _load("registries"))
+        config = _resolve_config(args, _load("foundation.registries"))
         trace_path = _trace_source(args)
         if args.skip_model_check and trace_path is None:
             raise UsageError("--skip-model-check needs a trace (--trace, $FACTONIO_FORMAL_TRACE_JSONL, "

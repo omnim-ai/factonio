@@ -11,8 +11,8 @@ import subprocess
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from ...git_cli import run_gh
-from ...ports import (
+from ...foundation.git_cli import run_gh
+from ...foundation.ports import (
     ChangeCheck,
     ChangeId,
     ChangeState,
@@ -30,8 +30,8 @@ from ...ports import (
     RepoMetadata,
     ReviewThread,
 )
-from ...registries import infer_forge_from_url_host
-from ...validators import (
+from ...foundation.registries import infer_forge_from_url_host
+from ...foundation.validators import (
     DEFAULT_GITHUB_HOST,
     has_local_owner,
     is_network_remote_url,

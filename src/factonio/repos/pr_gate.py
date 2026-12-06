@@ -12,12 +12,12 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from ..ports import ChangeCheck, ChangeState
-from ..config import get_repo, resolve_overlap_rebase_policy
+from ..foundation.ports import ChangeCheck, ChangeState
+from ..config.config import get_repo, resolve_overlap_rebase_policy
 from ..harness import check_formal_specs_at_commit
 from ..summaries import enqueue_best_effort
-from ..validators import normalize_repo, validate_default_branch, validate_pr_number
-from ..vocabulary import duration_or_none, scrub_loosening_hints
+from ..foundation.validators import normalize_repo, validate_default_branch, validate_pr_number
+from ..foundation.vocabulary import duration_or_none, scrub_loosening_hints
 from .git_ops import (
     assess_trunk_drift,
     fetch_branch,

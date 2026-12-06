@@ -14,8 +14,8 @@ import re
 from pathlib import Path
 from typing import Any, Callable
 
-from ...ports import StackHookDefault, StackPack
-from ...registries import STACK_PACK_REGISTRY, validate_stack_pack
+from ...foundation.ports import StackHookDefault, StackPack
+from ...foundation.registries import STACK_PACK_REGISTRY, validate_stack_pack
 
 STACK_PACK_DIR = Path(__file__).resolve().parent
 BUILTIN_STACK_PACK_FILES: tuple[str, ...] = (

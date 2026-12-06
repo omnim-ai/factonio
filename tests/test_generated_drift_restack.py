@@ -19,8 +19,8 @@ from unittest import mock
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 from tests._repo_fixtures import _git, _git_env
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 ATTR = b"linguist-generated"
 
@@ -198,7 +198,7 @@ class TestClassifyGeneratedPaths(unittest.TestCase):
                 self.assertEqual(git_ops.classify_generated_paths(Path("."), ref, paths), (set(), False))
 
     def test_runs_check_attr_in_an_isolated_config_less_git_dir(self):
-        from factonio import git_cli
+        from factonio.foundation import git_cli
         from factonio.repos import git_ops
 
         with isolated_hermes_home() as home, _git_env():
@@ -406,7 +406,7 @@ class TestAssessTrunkDriftGenerated(unittest.TestCase):
         self.assertNotIn("\\", "".join(drift["overlapping_files"]))
 
     def test_attribute_lookup_failure_fails_closed(self):
-        from factonio import git_cli
+        from factonio.foundation import git_cli
         from factonio.repos import git_ops
 
         real = git_cli.run_git
@@ -448,7 +448,7 @@ class TestAssessTrunkDriftGenerated(unittest.TestCase):
 
 class TestPrGateSignalsGenerated(unittest.TestCase):
     def _lines(self, drift: dict[str, Any]) -> list[str]:
-        from factonio.commands import _print_pr_gate_signals
+        from factonio.entrypoints.commands import _print_pr_gate_signals
 
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
@@ -992,7 +992,7 @@ class TestRestackGeneratedRecovery(unittest.TestCase):
             self.assertIsNone(split_by_ours_stage(bad, conflicts))
 
     def test_invalid_persisted_command_refuses_before_rebasing(self):
-        from factonio.config import list_repos, save_settings
+        from factonio.config.config import list_repos, save_settings
 
         with isolated_hermes_home() as home, _git_env():
             repo = GenRestackRepo(home, pr=[{"a": "A1"}], trunk={"b": "B2"})
@@ -1010,7 +1010,7 @@ class TestRestackGeneratedRecovery(unittest.TestCase):
 
 class TestRestackGeneratedPrint(unittest.TestCase):
     def test_print_restack_one_reports_generated_status(self):
-        from factonio.commands import _print_restack_one
+        from factonio.entrypoints.commands import _print_restack_one
 
         out = io.StringIO()
         with contextlib.redirect_stdout(out):

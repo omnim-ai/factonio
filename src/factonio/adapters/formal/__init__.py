@@ -4,7 +4,7 @@ into `registries.FORMAL_BACKEND_REGISTRY`."""
 
 from __future__ import annotations
 
-from ...registries import FORMAL_BACKEND_REGISTRY
+from ...foundation.registries import FORMAL_BACKEND_REGISTRY
 from .quint import QuintFormalBackend
 from .tlc import TlcFormalBackend
 

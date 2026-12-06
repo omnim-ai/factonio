@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from ...ports import ReportSummary, ReportThreshold
+from ...foundation.ports import ReportSummary, ReportThreshold
 from .common import MAX_REPORT_BYTES, Findings, decode_report, line_number, non_negative, optional, require
 
 FunctionKey = tuple[str, str, Optional[int]]

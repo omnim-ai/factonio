@@ -10,7 +10,7 @@ import stat
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Optional, Sequence, Union
 
-from ...ports import EnvCommandResult, EnvRunner, EnvRunnerConfig, EnvRunnerError
+from ...foundation.ports import EnvCommandResult, EnvRunner, EnvRunnerConfig, EnvRunnerError
 
 MAX_CONFIG_BYTES = 256 * 1024
 _NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)

@@ -16,10 +16,10 @@ from pathlib import Path
 
 from tests._env import PLUGIN_ROOT
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
-eval_skills = importlib.import_module("factonio.eval_skills")
+eval_skills = importlib.import_module("factonio.evals.eval_skills")
 
 
 def _rules(text: str) -> list[tuple[str, int]]:
@@ -173,7 +173,7 @@ class TestFindingShape(unittest.TestCase):
 
 class TestReportParserDocs(unittest.TestCase):
     def test_public_docs_name_every_built_in_report_parser(self):
-        from factonio.registries import REPORT_PARSER_REGISTRY
+        from factonio.foundation.registries import REPORT_PARSER_REGISTRY
 
         names = sorted(REPORT_PARSER_REGISTRY.ids())
         self.assertEqual(names, ["code_health", "mutation_v2", "sarif"])

@@ -9,12 +9,12 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Mapping, Optional
 
-from ..config import resolve_phase_model, resolve_publish_policy, run_data_dir
-from ..registries import resolve_repo_forge_id
+from ..config.config import resolve_phase_model, resolve_publish_policy, run_data_dir
+from ..foundation.registries import resolve_repo_forge_id
 from ..repos.forge import repo_forge, repo_identity
 from ..summaries import enqueue_best_effort, stable_unit_key, unit_entity_key
-from ..validators import validate_unit_slug
-from ..verification import parse_unit_slug, unit_slug_anywhere
+from ..foundation.validators import validate_unit_slug
+from ..verification.panel import parse_unit_slug, unit_slug_anywhere
 
 
 def facade() -> ModuleType:

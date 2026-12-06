@@ -34,9 +34,9 @@ try:  # POSIX cross-process advisory locking; absent on Windows.
 except ImportError:  # pragma: no cover - non-POSIX fallback (in-process lock only)
     fcntl = None  # type: ignore[assignment]
 
-from ..config import PLUGIN_ID, get_repo, get_root_hermes_home_path, is_worker_profile, list_repos
-from ..git_cli import run_git_ro
-from ..registries import validate_report_config
+from ..config.config import PLUGIN_ID, get_repo, get_root_hermes_home_path, is_worker_profile, list_repos
+from ..foundation.git_cli import run_git_ro
+from ..foundation.registries import validate_report_config
 from .markdown import effective_hooks_and_phases, split_sections
 
 APPROVAL_SCHEMA_VERSION = 1

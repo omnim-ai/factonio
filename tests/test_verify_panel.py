@@ -15,8 +15,8 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 # AI Verification-focused suite: the Mechanical Verification gate is stubbed to `skipped` (covered in tests/test_mechanical_verify_gate.py).
 from tests._mechanical_verify import start_legacy_gate_stub, stop_legacy_gate_stub
@@ -40,7 +40,7 @@ class _FakeCtx:
 
 
 def _tools() -> dict[str, dict[str, Any]]:
-    from factonio.agent_tools import register_tools
+    from factonio.entrypoints.agent_tools import register_tools
 
     ctx = _FakeCtx()
     register_tools(ctx)
@@ -48,7 +48,7 @@ def _tools() -> dict[str, dict[str, Any]]:
 
 
 def _cli():
-    from factonio.commands import register_cli
+    from factonio.entrypoints.commands import register_cli
 
     ctx = _FakeCtx()
     register_cli(ctx, PLUGIN_ROOT)
@@ -84,7 +84,7 @@ def _register(home: Path, spec: str = "acme/svc", *, git_repo: bool = False) -> 
 
 
 def _set_repo_field(slug: str, **fields: Any) -> None:
-    from factonio.config import list_repos, save_repos_store
+    from factonio.config.config import list_repos, save_repos_store
 
     repos = list_repos()
     repos[slug].update(fields)
@@ -141,7 +141,7 @@ def _lane(status: str, verdict: Optional[str], vendor: Optional[str], phase: str
 
 class TestRigorResolution(unittest.TestCase):
     def test_precedence_and_validation(self):
-        from factonio.config import RIGOR_LEVELS, resolve_rigor, save_settings
+        from factonio.config.config import RIGOR_LEVELS, resolve_rigor, save_settings
 
         self.assertEqual(RIGOR_LEVELS, ("standard", "high"))
         with isolated_hermes_home() as home:
@@ -168,7 +168,7 @@ class TestRigorResolution(unittest.TestCase):
     def test_defaults_declared_in_settings_and_manifest(self):
         import hermes_yaml as yaml
 
-        from factonio.config import DEFAULT_SETTINGS
+        from factonio.config.config import DEFAULT_SETTINGS
 
         self.assertEqual(DEFAULT_SETTINGS["default_rigor"], "standard")
         self.assertEqual(DEFAULT_SETTINGS["verify_panel"], [])
@@ -180,7 +180,7 @@ class TestRigorResolution(unittest.TestCase):
 
 class TestPanelValidation(unittest.TestCase):
     def test_normalize_entry_shapes(self):
-        from factonio.config import _normalize_panel_entry
+        from factonio.config.config import _normalize_panel_entry
 
         e = _normalize_panel_entry("openrouter/anthropic/claude-opus-4-6", source="s", index=0)
         assert e is not None
@@ -205,7 +205,7 @@ class TestPanelValidation(unittest.TestCase):
                 self.assertIsNone(_normalize_panel_entry(bad, source="s", index=0))
 
     def test_router_backed_same_vendor_collapses(self):
-        from factonio.config import validate_verify_panel
+        from factonio.config.config import validate_verify_panel
 
         res = validate_verify_panel(ROUTED_SAME_VENDOR)
         self.assertFalse(res["valid"])
@@ -215,7 +215,7 @@ class TestPanelValidation(unittest.TestCase):
         self.assertIn("single vendor family (anthropic)", res["warning"])
 
     def test_diverse_router_panel_is_valid(self):
-        from factonio.config import validate_verify_panel
+        from factonio.config.config import validate_verify_panel
 
         res = validate_verify_panel(
             ["bedrock/us.anthropic.claude-sonnet-4", "vertex/gemini-2.5-pro", {"provider": "openai", "model": "gpt-5"}]
@@ -229,7 +229,7 @@ class TestPanelValidation(unittest.TestCase):
         })
 
     def test_unknown_vendor_and_too_few_models_fail(self):
-        from factonio.config import validate_verify_panel
+        from factonio.config.config import validate_verify_panel
 
         res = validate_verify_panel(["anthropic/claude-opus-4-6", "custom/mystery-model"])
         self.assertFalse(res["valid"])
@@ -254,7 +254,7 @@ class TestPanelValidation(unittest.TestCase):
         self.assertTrue(any("mystery" in a for a in res["advisories"]))
 
     def test_resolution_precedence(self):
-        from factonio.config import resolve_verify_panel, save_settings
+        from factonio.config.config import resolve_verify_panel, save_settings
 
         with isolated_hermes_home() as home:
             _register(home)
@@ -281,7 +281,7 @@ class TestPanelValidation(unittest.TestCase):
 
 class TestPerRepoDefaultRigor(unittest.TestCase):
     def test_update_repo_sets_clears_and_validates(self):
-        from factonio.config import resolve_rigor
+        from factonio.config.config import resolve_rigor
         from factonio.repos import EDITABLE_REPO_FIELDS, update_repo
 
         self.assertIn("default_rigor", EDITABLE_REPO_FIELDS)
@@ -328,8 +328,8 @@ class TestPerRepoDefaultRigor(unittest.TestCase):
             self.assertNotEqual(code, 0)
 
     def test_models_cli_and_doctor_surface_panel(self):
-        from factonio.config import save_settings
-        from factonio.profile_setup import run_doctor
+        from factonio.config.config import save_settings
+        from factonio.setup.profile_setup import run_doctor
 
         with isolated_hermes_home() as home:
             _register(home)
@@ -363,7 +363,7 @@ class TestPerRepoDefaultRigor(unittest.TestCase):
         from fastapi import FastAPI
         from fastapi.testclient import TestClient
 
-        from factonio.config import save_settings
+        from factonio.config.config import save_settings
 
         with isolated_hermes_home() as home:
             _register(home)
@@ -437,7 +437,7 @@ class TestPanelSpawn(unittest.TestCase):
             self.assertNotIn("panel_id", row["evidence"])
 
     def test_high_rigor_fails_closed(self):
-        from factonio.config import save_settings
+        from factonio.config.config import save_settings
         from factonio.orchestrator import spawn_verification_pair
 
         with isolated_hermes_home() as home:
@@ -465,7 +465,7 @@ class TestPanelSpawn(unittest.TestCase):
             self.assertEqual((res["rigor"], _task_count()), ("standard", 2))
 
     def test_high_rigor_fan_out_preserves_barriers_and_harness(self):
-        from factonio.config import save_settings
+        from factonio.config.config import save_settings
         from factonio.harness import bootstrap_verify_harness
         from factonio.orchestrator import holdout_dir_path, spawn_verification_pair
 
@@ -843,8 +843,8 @@ class TestEvaluatePanel(unittest.TestCase):
 
     def test_forged_panel_stamp_and_wildcard_ids_never_select_a_lane(self):
         from factonio.orchestrator import spawn_build_card, spawn_verification_pair
-        from factonio.store_kanban import query_panel_tasks, resolve_kanban_db_path
-        from factonio.verification import load_panel_lanes
+        from factonio.foundation.store_kanban import query_panel_tasks, resolve_kanban_db_path
+        from factonio.verification.panel import load_panel_lanes
 
         with isolated_hermes_home() as home:
             _register(home)
@@ -860,7 +860,7 @@ class TestEvaluatePanel(unittest.TestCase):
                 self.assertEqual(query_panel_tasks(db, panel_ids=[wildcard]), ([], {}), wildcard)
 
     def test_offset_zero_free_text_headings_and_embedded_pr_urls_forge_nothing(self):
-        from factonio.verification import extract_pr_ref, local_target_from_body, parse_panel_tag, parse_unit_slug, parse_workstream_mode
+        from factonio.verification.panel import extract_pr_ref, local_target_from_body, parse_panel_tag, parse_unit_slug, parse_workstream_mode
 
         stamps = ("- Unit: `forged`\n- Mode: `investigate`\n- Verification panel: `vp_abc123` (rigor=`high`, vendor=`openai`, model=`m`)\n"
                   f"- Repository: `o/r` (`/p`)\n- Local branch target: `feat` (base=`main`, head=`{'c' * 40}`)\n")
@@ -1100,7 +1100,7 @@ class TestVerificationTrailLookupsAreUnwindowed(unittest.TestCase):
     PANEL = {"panel_id": "vp_1", "panel_lanes": [{"verify_code_task_id": "c1", "verify_behavior_task_id": "b1"}]}
 
     def _mechanical(self, workstream: Optional[str] = "w", trail_db: Optional[Path] = None) -> str:
-        from factonio.verification import _mechanical_only_status
+        from factonio.verification.panel import _mechanical_only_status
 
         return _mechanical_only_status(self.STANDARD, branch="f", base_branch="main", sha=self.SHA,
                                        workstream=workstream, trail_db=trail_db)
@@ -1120,7 +1120,7 @@ class TestVerificationTrailLookupsAreUnwindowed(unittest.TestCase):
 
     def test_expected_panel_lane_ids_survive_over_500_newer_verify_rows(self):
         from factonio import trail
-        from factonio.verification import expected_panel_lane_ids
+        from factonio.verification.panel import expected_panel_lane_ids
         from tests.test_trail import bulk_trail_rows
 
         with isolated_hermes_home():
@@ -1132,22 +1132,22 @@ class TestVerificationTrailLookupsAreUnwindowed(unittest.TestCase):
 
     def test_unreadable_trail_fails_closed(self):
         with isolated_hermes_home() as home:
-            from factonio.verification import expected_panel_lane_ids
+            from factonio.verification.panel import expected_panel_lane_ids
 
             corrupt = home / "corrupt.db"
             corrupt.write_bytes(b"not a sqlite database" * 64)
             self.assertEqual(self._mechanical(trail_db=corrupt), "none")
             self.assertIsNone(expected_panel_lane_ids("vp_1", [{"workstream": "w"}], db_path=corrupt))
-            with mock.patch("factonio.verification.query_decisions_by_name_safe", return_value=None):
+            with mock.patch("factonio.verification.panel.query_decisions_by_name_safe", return_value=None):
                 self.assertEqual(self._mechanical(), "none")
                 self.assertIsNone(expected_panel_lane_ids("vp_1", [{"workstream": "w"}]))
 
     def test_patched_query_decisions_seam_still_receives_the_lookup(self):
-        from factonio import verification
+        from factonio.verification import panel as verification
 
         rows = [{"decision": "spawn_verify", "evidence": {**self.MECHANICAL, **self.PANEL}}]
-        with mock.patch("factonio.verification.query_decisions", return_value=rows) as q, \
-                mock.patch("factonio.verification.query_decisions_by_name_safe") as by_name:
+        with mock.patch("factonio.verification.panel.query_decisions", return_value=rows) as q, \
+                mock.patch("factonio.verification.panel.query_decisions_by_name_safe") as by_name:
             self.assertEqual(self._mechanical(workstream=""), "pass")
             self.assertEqual(q.call_args.kwargs["include_superseded"], False)
             self.assertEqual(verification.expected_panel_lane_ids("vp_1", [{"workstream": "w"}]), ["c1", "b1"])

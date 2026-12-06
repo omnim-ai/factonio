@@ -14,20 +14,20 @@ from typing import Any, Mapping, Optional
 
 # `open_kanban_ro` / `query_decisions` are passed in at call time so `mock.patch("factonio.verification.<name>")`
 # reaches the thin `store_kanban` / `trail` query shells.
-from .store_kanban import (
+from ..foundation.store_kanban import (
     load_runs_by_task as load_runs_by_task,
     open_kanban_ro as open_kanban_ro,
     query_local_verify_cards as query_local_verify_cards,
     query_panel_tasks as query_panel_tasks,
 )
-from .trail import (
+from ..trail import (
     query_decisions as _trail_query_decisions,
     query_decisions as query_decisions,
     query_decisions_by_name_safe as query_decisions_by_name_safe,
     query_decisions_safe as query_decisions_safe,
 )
-from .validators import FULL_SHA_LOWER_PATTERN, FULL_SHA_RE, validate_unit_slug
-from .vocabulary import (
+from ..foundation.validators import FULL_SHA_LOWER_PATTERN, FULL_SHA_RE, validate_unit_slug
+from ..foundation.vocabulary import (
     ARENA_TARGETS,
     BEHAVIOR_CHECK_MODE_FULL as BEHAVIOR_CHECK_MODE_FULL,  # public re-export (orchestrator, metrics)
     BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY,

@@ -13,8 +13,8 @@ from pathlib import Path
 from typing import Any, Mapping, Optional
 from urllib.parse import quote, urlencode
 
-from ...git_cli import run_glab
-from ...ports import (
+from ...foundation.git_cli import run_glab
+from ...foundation.ports import (
     ChangeCheck,
     ChangeCreatedError,
     ChangeId,
@@ -33,8 +33,8 @@ from ...ports import (
     RepoMetadata,
     ReviewThread,
 )
-from ...registries import infer_forge_from_url_host
-from ...validators import (
+from ...foundation.registries import infer_forge_from_url_host
+from ...foundation.validators import (
     has_local_owner,
     is_network_remote_url,
     parse_forge_repo_spec,
@@ -43,7 +43,7 @@ from ...validators import (
     validate_change_id,
     validate_full_sha,
 )
-from ...vocabulary import duration_or_none
+from ...foundation.vocabulary import duration_or_none
 from .common import (
     close_outcome,
     command_error,

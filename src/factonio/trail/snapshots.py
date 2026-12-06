@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from ..vocabulary import canonical_or_legacy
+from ..foundation.vocabulary import canonical_or_legacy
 from .store import (
     DEFAULT_LIMIT,
     LEGACY_WORKSTREAM_COLUMN,

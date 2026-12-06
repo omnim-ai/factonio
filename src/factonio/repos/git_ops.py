@@ -12,8 +12,8 @@ import sys
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
-from ..git_cli import git_err, run_gh, run_git
-from ..validators import (
+from ..foundation.git_cli import git_err, run_gh, run_git
+from ..foundation.validators import (
     DEFAULT_GITHUB_HOST,
     DEFAULT_GITLAB_HOST,
     FULL_SHA_RE,

@@ -5,14 +5,14 @@ from __future__ import annotations
 import sqlite3
 from typing import Any, Callable, Mapping, Optional
 
-from ..config import (
+from ..config.config import (
     load_settings,
     resolve_default_gate_verify_on_ci,
     resolve_default_merge_method,
     resolve_default_publish_policy,
 )
 from ..metrics import capture_metrics_snapshot, thread_cards
-from ..store_kanban import resolve_kanban_db_path
+from ..foundation.store_kanban import resolve_kanban_db_path
 from ..summaries import enqueue_best_effort
 from ..trail import query_decisions_by_name, record_transition
 from .common import facade

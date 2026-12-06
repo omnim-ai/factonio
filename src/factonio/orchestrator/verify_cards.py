@@ -8,13 +8,13 @@ import stat
 from pathlib import Path
 from typing import Any, Mapping, Optional
 
-from ..config import holdout_dir_path
-from ..formal_verification import evaluate_verification_fast_path
-from ..git_cli import run_git
+from ..config.config import holdout_dir_path
+from ..verification.formal import evaluate_verification_fast_path
+from ..foundation.git_cli import run_git
 from ..harness import HOOK_KINDS, REQUIRED_SECTIONS, resolve_holdout_scope
 from ..repos.forge import repo_forge, repo_identity
 from ..repos.git_ops import is_local_only_repo
-from ..validators import (
+from ..foundation.validators import (
     require_clean_str,
     stamp_token,
     validate_branch_field,

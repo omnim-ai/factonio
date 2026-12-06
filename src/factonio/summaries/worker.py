@@ -22,7 +22,7 @@ from pathlib import Path
 from types import ModuleType
 from typing import Any, Callable, Mapping, Optional
 
-from ..config import resolve_explicit_summary_model as resolve_explicit_summary_model
+from ..config.config import resolve_explicit_summary_model as resolve_explicit_summary_model
 from . import core, store
 
 logger = logging.getLogger(__name__)

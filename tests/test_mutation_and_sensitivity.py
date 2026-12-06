@@ -25,8 +25,8 @@ from tests.test_verify_harness import _commit_all, _FakeCtx, _git, _index_finger
 
 setUpModule = start_approval_stub
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 
 def _load_path(name: str, rel: str) -> types.ModuleType:
@@ -54,9 +54,10 @@ FULL = {"manifest_path": ".factonio/mutation_manifest.json", "min_kill_rate": 80
         "changed_only": True}
 # Manifest order: the 3 SQLite-fixture targets (tests.test_mutation_hardening), then the 5 zero-I/O ones
 # (tests.test_mutation_hardening_core, plus tests.test_mutation_hardening_profiles for the polyglot targets).
-PURE_CORE_TARGETS = ["ports.py", "registries.py", "validators.py", "vocabulary.py", "verification.py",
-                     "formal_verification.py", "harness_profiles.py", "trail/render.py", "harness/schema.py",
-                     "harness/markdown.py", "summaries/core.py"]
+PURE_CORE_TARGETS = [f"src/factonio/{p}" for p in (
+    "foundation/ports.py", "foundation/registries.py", "foundation/validators.py", "foundation/vocabulary.py",
+    "verification/panel.py", "verification/formal.py", "harness/profiles.py", "trail/render.py", "harness/schema.py",
+    "harness/markdown.py", "summaries/core.py")]
 _HARDENING_TARGETS = PURE_CORE_TARGETS[:5]
 
 
@@ -387,7 +388,7 @@ class TestMutationCapabilitiesAndScaffolding(unittest.TestCase):
             self.assertEqual([e["name"] for e in rust["capabilities"]["mutation_tools"]], ["cargo-mutants"])
 
     def test_npx_never_counts_as_installed(self):
-        from factonio.harness_profiles import CAPABILITY_SPECS, LOCAL_INSTALL_PATHS, detect_capabilities
+        from factonio.harness.profiles import CAPABILITY_SPECS, LOCAL_INSTALL_PATHS, detect_capabilities
 
         spec = next(s for s in CAPABILITY_SPECS if s.name == "stryker")
         self.assertEqual(spec.binary, "stryker")
@@ -397,7 +398,7 @@ class TestMutationCapabilitiesAndScaffolding(unittest.TestCase):
         self.assertFalse(caps["mutation_tools"][0]["installed"])
 
     def test_scaffolded_mutation_hook_is_always_optional(self):
-        from factonio.harness_profiles import MUTATION_DEFAULTS, scaffold_hooks_for_profile
+        from factonio.harness.profiles import MUTATION_DEFAULTS, scaffold_hooks_for_profile
 
         self.assertEqual(MUTATION_DEFAULTS, {"min_kill_rate": 80, "max_mutants": 50, "changed_only": True})
         ready = {"configured": True, "installed": True}
@@ -512,7 +513,7 @@ class TestSensitivityProbes(unittest.TestCase):
             self.assertEqual((_index_fingerprint(repo), _git(repo, "status", "--porcelain", "--ignored")), (index, status))
 
     def test_cli_and_tool_surfaces(self):
-        from factonio.agent_tools import register_tools
+        from factonio.entrypoints.agent_tools import register_tools
 
         with isolated_hermes_home() as home:
             repo = _make_repo(home)
@@ -765,6 +766,18 @@ class TestMutationCheckCli(unittest.TestCase):
             self.assertEqual(_tool("--root", str(repo), "--base", "main", "--max-mutants", "1")[1]["summary"]["total"],
                              1)
 
+    def test_source_root_puts_a_src_layout_package_on_the_mutant_path(self):
+        manifest = {**MANIFEST, "source_root": "src", "targets": [{"path": "src/pkg/calc.py", "tests": ["tests.test_calc"]}]}
+        files = {"src/pkg/__init__.py": "", "src/pkg/calc.py": CALC, "tests/__init__.py": "", "tests/test_calc.py": STRONG,
+                 ".factonio/mutation_manifest.json": json.dumps(manifest), ".gitignore": "__pycache__/\n"}
+        with isolated_hermes_home() as home:
+            repo = _new_repo(home, files, "srclayout")
+            code, report = _tool("--root", str(repo), "--all")
+            self.assertEqual((code, report["baseline"]["ok"], report["summary"]["killed"]), (0, True, 3), report)
+            _write(repo, ".factonio/mutation_manifest.json", json.dumps({**manifest, "source_root": None}))
+            code, report = _tool("--root", str(repo), "--all")
+            self.assertEqual((code, report["baseline"]["ok"]), (1, False), "without source_root nothing imports pkg")
+
     def test_empty_scope_and_environment_configuration(self):
         with isolated_hermes_home() as home:
             repo = _fixture(home, tests=WEAK)
@@ -826,7 +839,10 @@ class TestMutationCheckCli(unittest.TestCase):
                              {**MANIFEST, "targets": [{"path": "pkg/calc.py", "tests": []}]},
                              {**MANIFEST, "targets": ["pkg/calc.py"]},
                              {**MANIFEST, "package_alias": "no-dash"}, {**MANIFEST, "max_mutants": True},
-                             {**MANIFEST, "min_kill_rate": float("nan")}, {**MANIFEST, "per_mutant_timeout_s": 0})
+                             {**MANIFEST, "min_kill_rate": float("nan")}, {**MANIFEST, "per_mutant_timeout_s": 0},
+                             *({**MANIFEST, "source_root": bad} for bad in ("../x", "/tmp", "", "pkg/", "missing",
+                                                                            "pkg/calc.py", "a b", 1, "link")))
+            (repo / "link").symlink_to(repo / "pkg", target_is_directory=True)
             for manifest in bad_manifests:
                 _write(repo, "bad.json", json.dumps(manifest))
                 self.assertEqual(_tool("--root", str(repo), "--manifest", "bad.json", "--all")[0], 2, manifest)
@@ -959,7 +975,7 @@ class TestMutationManifestWiring(unittest.TestCase):
         self.assertEqual([t["path"] for t in mutants["targets"]], PURE_CORE_TARGETS)
         self.assertEqual({k: mutants[k] for k in ("min_kill_rate", "max_mutants", "workers", "per_mutant_timeout_s")},
                          {"min_kill_rate": 80, "max_mutants": 60, "workers": 4, "per_mutant_timeout_s": 20})
-        polyglot = {"harness_profiles.py", "harness/schema.py"}
+        polyglot = {"src/factonio/harness/profiles.py", "src/factonio/harness/schema.py"}
         self.assertEqual({t["path"]: t["tests"] for t in mutants["targets"]},
                          {p: ["tests.test_mutation_hardening"] if p in _HARDENING_TARGETS
                           else ["tests.test_mutation_hardening_core", *(["tests.test_mutation_hardening_profiles"]

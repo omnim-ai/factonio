@@ -15,8 +15,8 @@ from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
 
-if str(PLUGIN_ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT / "src"))
 
 CLI_COMMANDS = [
     "init", "add", "update", "remove", "list", "models", "panel", "start", "status", "verify", "change-gate",
@@ -49,7 +49,7 @@ def _provides_tools() -> list[str]:
 
 
 def _cli() -> tuple[argparse.ArgumentParser, Any]:
-    from factonio.commands import register_cli
+    from factonio.entrypoints.commands import register_cli
 
     ctx = _FakeCtx()
     register_cli(ctx, PLUGIN_ROOT)
@@ -72,7 +72,7 @@ def _cli() -> tuple[argparse.ArgumentParser, Any]:
 
 class TestCommandSpecRegistry(unittest.TestCase):
     def test_registry_lists_twenty_four_commands_with_literal_add_parser_calls(self):
-        from factonio import commands
+        from factonio.entrypoints import commands
 
         names = [spec.name for spec in commands.COMMAND_SPECS]
         self.assertEqual(names, CLI_COMMANDS)
@@ -82,7 +82,7 @@ class TestCommandSpecRegistry(unittest.TestCase):
         with self.assertRaises(FrozenInstanceError):
             update.name = "changed"  # frozen dataclass
         # harness.py discovers CLI surfaces by scanning commands.py for literal .add_parser("<name>") calls.
-        source = (PLUGIN_ROOT / "commands.py").read_text(encoding="utf-8")
+        source = (PLUGIN_ROOT / "src/factonio/entrypoints/commands.py").read_text(encoding="utf-8")
         found = re.findall(r"\.add_parser\(\s*[rbuf]?[\"']([^\"']+)[\"']", source)
         self.assertEqual(sorted(found), sorted(CLI_COMMANDS))
 
@@ -144,8 +144,8 @@ class TestCommandSpecRegistry(unittest.TestCase):
 
 class TestToolSpecRegistry(unittest.TestCase):
     def test_registry_matches_plugin_yaml_provides_tools(self):
-        from factonio import agent_tools
-        from factonio.agent_tools import register_tools
+        from factonio.entrypoints import agent_tools
+        from factonio.entrypoints.agent_tools import register_tools
 
         expected = _provides_tools()
         self.assertEqual(len(expected), 17)
@@ -161,7 +161,7 @@ class TestToolSpecRegistry(unittest.TestCase):
             self.assertEqual(entry["schema"]["parameters"]["type"], "object")
 
     def test_shared_wrapper_turns_exceptions_into_json_errors(self):
-        from factonio.agent_tools import register_tools
+        from factonio.entrypoints.agent_tools import register_tools
 
         ctx = _FakeCtx()
         register_tools(ctx)
@@ -171,7 +171,7 @@ class TestToolSpecRegistry(unittest.TestCase):
         self.assertFalse(res["ok"])
 
     def test_module_level_patch_seams_resolve_at_call_time(self):
-        from factonio.agent_tools import register_tools
+        from factonio.entrypoints.agent_tools import register_tools
 
         ctx = _FakeCtx()
         register_tools(ctx)  # registered BEFORE patching: handlers must still see the patched names
@@ -184,10 +184,10 @@ class TestToolSpecRegistry(unittest.TestCase):
             ("restack_pr", "factonio_restack_change", {"repo": "acme/x", "change_id": 3}),
             ("restack_stack", "factonio_restack_change", {"repo": "acme/x", "parent_change_id": 2}),
         ]
-        auto = mock.patch("factonio.agent_tools.effective_tool_policy", return_value="auto")  # merge/publish gate
+        auto = mock.patch("factonio.entrypoints.agent_tools.effective_tool_policy", return_value="auto")  # merge/publish gate
         for attr, tool, args in cases:
             with self.subTest(attr=attr), isolated_hermes_home(), auto, \
-                    mock.patch(f"factonio.agent_tools.{attr}", return_value={"ok": True, "seam": attr}) as fake:
+                    mock.patch(f"factonio.entrypoints.agent_tools.{attr}", return_value={"ok": True, "seam": attr}) as fake:
                 self.assertEqual(json.loads(tools[tool](args)), {"ok": True, "seam": attr})
                 self.assertEqual(fake.call_count, 1)
 

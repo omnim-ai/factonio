@@ -22,7 +22,7 @@ Fixes are applied to `main` and the latest release. Older versions do not receiv
 
 In scope:
 
-- Plugin runtime and orchestration (`__init__.py`, `agent_tools.py`, `commands.py`, `config.py`, `orchestrator/`, `profile_setup.py`, `repos/`, `watchdog.py`, `metrics.py`) and the forge adapters (`ports.py`, `registries.py`, `adapters/forges/`)
+- Plugin runtime and orchestration (`src/factonio/__init__.py`, `src/factonio/entrypoints/agent_tools.py`, `src/factonio/entrypoints/commands.py`, `src/factonio/config/config.py`, `src/factonio/orchestrator/`, `src/factonio/setup/profile_setup.py`, `src/factonio/repos/`, `src/factonio/runtime/watchdog.py`, `metrics.py`) and the forge adapters (`src/factonio/foundation/ports.py`, `src/factonio/foundation/registries.py`, `src/factonio/adapters/forges/`)
 - Bundled phase skills (`skills/*/SKILL.md`)
 - Dashboard FastAPI router (`dashboard/plugin_api.py`)
 - Hermes Desktop UI module (`desktop/plugin.js`)

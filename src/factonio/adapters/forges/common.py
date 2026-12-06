@@ -8,9 +8,9 @@ import shlex
 import subprocess
 from typing import Any, Mapping, Optional
 
-from ...ports import ChangeId, CloseChangeReq, CloseChangeResult, ForgeError, LandReq, LandResult
-from ...validators import require_clean_str, validate_change_id, validate_full_sha
-from ...vocabulary import CLOSE_CHANGE_REASONS, MERGE_METHODS
+from ...foundation.ports import ChangeId, CloseChangeReq, CloseChangeResult, ForgeError, LandReq, LandResult
+from ...foundation.validators import require_clean_str, validate_change_id, validate_full_sha
+from ...foundation.vocabulary import CLOSE_CHANGE_REASONS, MERGE_METHODS
 
 
 def command_error(proc: subprocess.CompletedProcess, what: str) -> str:

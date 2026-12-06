@@ -6,8 +6,8 @@ import contextlib
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Optional, Sequence, Union
 
-from ...git_cli import run_process_captured
-from ...ports import EnvCommandResult, EnvRunnerConfig, EnvSession
+from ...foundation.git_cli import run_process_captured
+from ...foundation.ports import EnvCommandResult, EnvRunnerConfig, EnvSession
 from .common import require_runner_mapping, result_from_dict, revalidate, validate_command
 
 _HOST_KEYS = frozenset({"runner"})

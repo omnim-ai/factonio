@@ -25,9 +25,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
-from ..config import PLUGIN_ID, get_root_hermes_home_path
-from ..validators import is_full_sha
-from ..vocabulary import (
+from ..config.config import PLUGIN_ID, get_root_hermes_home_path
+from ..foundation.validators import is_full_sha
+from ..foundation.vocabulary import (
     contains_holdout_reference,
     duration_or_none,
     forge_display_name,

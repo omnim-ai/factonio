@@ -6,9 +6,9 @@ import contextlib
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Optional, Sequence, Union
 
-from ...git_cli import minimal_subprocess_env, run_process_captured
-from ...ports import EnvCommandResult, EnvRunnerConfig, EnvRunnerError, EnvSession
-from ...validators import validate_mise_tool_spec, validate_runner_rel_path
+from ...foundation.git_cli import minimal_subprocess_env, run_process_captured
+from ...foundation.ports import EnvCommandResult, EnvRunnerConfig, EnvRunnerError, EnvSession
+from ...foundation.validators import validate_mise_tool_spec, validate_runner_rel_path
 from .common import (
     read_confined_file,
     real_root,

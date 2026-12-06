@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from typing import Any, Mapping
 
-from ..vocabulary import AUDIT_FINDING_KINDS, RECALL_CATEGORIES, canonical_or_legacy, redact_holdout_text
+from ..foundation.vocabulary import AUDIT_FINDING_KINDS, RECALL_CATEGORIES, canonical_or_legacy, redact_holdout_text
 
 
 def _evidence_inline(evidence: Mapping[str, Any]) -> str:

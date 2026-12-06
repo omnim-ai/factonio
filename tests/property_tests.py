@@ -38,7 +38,7 @@ def _load(name: str) -> types.ModuleType:
     """Import a plugin module through a synthetic package (relative imports resolve, `__init__` never runs)."""
     if _PKG not in sys.modules:
         pkg = types.ModuleType(_PKG)
-        pkg.__path__ = [str(ROOT)]
+        pkg.__path__ = [str(ROOT / "src" / "factonio")]
         sys.modules[_PKG] = pkg
     return importlib.import_module(f"{_PKG}.{name}")
 
@@ -52,25 +52,25 @@ def _load_template() -> types.ModuleType:
     return module
 
 
-validators = _load("validators")
-vocabulary = _load("vocabulary")
+validators = _load("foundation.validators")
+vocabulary = _load("foundation.vocabulary")
 render = _load("trail.render")
 harness = _load("harness")
 harness_schema = _load("harness.schema")
-harness_profiles = _load("harness_profiles")
+harness_profiles = _load("harness.profiles")
 _load("adapters.stacks").register_builtin_stack_packs()  # the synthetic package never runs `__init__` registration
-verification = _load("verification")
-formal = _load("formal_verification")
+verification = _load("verification.panel")
+formal = _load("verification.formal")
 live_progress = _load("trail.live_progress")
-config = _load("config")
+config = _load("config.config")
 summaries_core = _load("summaries.core")
-registries = _load("registries")
+registries = _load("foundation.registries")
 runner_common = _load("adapters.runners.common")
 _runners = _load("adapters.runners")
 for _runner in (_runners.HostEnvRunner(), _runners.MiseEnvRunner(), _runners.DevcontainerEnvRunner()):
     registries.ENV_RUNNER_REGISTRY.register_once(_runner.id, _runner)
 _load("adapters.reports").register_builtin_report_parsers()
-ports = _load("ports")
+ports = _load("foundation.ports")
 template = _load_template()
 
 BOUNDED = settings(max_examples=60, deadline=None, derandomize=True, database=None)

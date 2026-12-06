@@ -22,7 +22,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
-from .config import (
+from ..config.config import (
     PLUGIN_ID,
     WORKER_PROFILE,
     design_dir_path,
@@ -37,17 +37,17 @@ from .config import (
     single_line,
     spec_file_path,
 )
-from .store_kanban import (
+from ..foundation.store_kanban import (
     auto_subscribe_task,
     create_workstream_task,
     open_kanban_ro,
     resolve_calling_session_id,
     resolve_kanban_db_path,
 )
-from .trail import contains_holdout_reference, record_transition
-from .validators import ARENA_ID_RE as ARENA_ID_RE  # public re-export
-from .validators import SLUG_RE, make_workstream, safe_workstream_dirname, stamp_token, validate_workstream_slug
-from .vocabulary import ARENA_TARGETS as ARENA_TARGETS  # public re-export
+from ..trail import contains_holdout_reference, record_transition
+from ..foundation.validators import ARENA_ID_RE as ARENA_ID_RE  # public re-export
+from ..foundation.validators import SLUG_RE, make_workstream, safe_workstream_dirname, stamp_token, validate_workstream_slug
+from ..foundation.vocabulary import ARENA_TARGETS as ARENA_TARGETS  # public re-export
 
 logger = logging.getLogger("factonio.arena")
 

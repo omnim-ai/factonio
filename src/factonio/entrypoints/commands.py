@@ -12,8 +12,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, NoReturn, Optional
 
-from .arena import ARENA_TARGETS, evaluate_arena, spawn_arena
-from .config import (
+from ..arena.arena import ARENA_TARGETS, evaluate_arena, spawn_arena
+from ..config.config import (
     DESIGN_PROVIDERS,
     OPT_IN_PHASES,
     check_cross_model_warning,
@@ -35,8 +35,8 @@ from .config import (
     strict_generated_rebuild_command,
     strict_overlap_rebase_policy,
 )
-from .eval_skills import add_eval_arguments, run_eval_cli
-from .harness import (
+from ..evals.eval_skills import add_eval_arguments, run_eval_cli
+from ..harness import (
     DEFAULT_HOOK_TIMEOUT,
     approve_harness,
     audit_harness,
@@ -49,17 +49,17 @@ from .harness import (
     show_harness,
     verify_formal_trace,
 )
-from .issues import triage_repo_issues
-from .metrics import RANGE_SECONDS, capture_metrics_snapshot, compute_metrics, default_kanban_db_path
-from .orchestrator import (
+from ..repos.issues import triage_repo_issues
+from ..metrics import RANGE_SECONDS, capture_metrics_snapshot, compute_metrics, default_kanban_db_path
+from ..orchestrator import (
     WORKSTREAM_MODES,
     evaluate_verification_panel,
     spawn_verification_pair,
     start_workstream,
     workstream_status,
 )
-from .profile_setup import init_factonio_profile, run_doctor
-from .repos import (
+from ..setup.profile_setup import init_factonio_profile, run_doctor
+from ..repos import (
     RepoNotFoundError,
     add_repo,
     archive_workstream,
@@ -76,8 +76,8 @@ from .repos import (
     restack_stack,
     update_repo,
 )
-from .store_kanban import resolve_env_workstream
-from .trail import (
+from ..foundation.store_kanban import resolve_env_workstream
+from ..trail import (
     RECALL_DEFAULT_LIMIT,
     audit_trail_evidence,
     recall_decisions,
@@ -91,8 +91,8 @@ from .trail import (
     render_trail_text,
     trail_payload,
 )
-from .validators import MODEL_PHASE_SELECTORS, resolve_model_phase_selector, validate_full_sha
-from .vocabulary import CLOSE_CHANGE_REASONS, FORGE_IDS, LAND_METHODS, canonical_glossary_phase
+from ..foundation.validators import MODEL_PHASE_SELECTORS, resolve_model_phase_selector, validate_full_sha
+from ..foundation.vocabulary import CLOSE_CHANGE_REASONS, FORGE_IDS, LAND_METHODS, canonical_glossary_phase
 
 
 def _cli_trail_context() -> dict[str, Any]:

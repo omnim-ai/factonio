@@ -18,11 +18,11 @@ try:  # POSIX cross-process advisory locking; absent on Windows.
 except ImportError:  # pragma: no cover - non-POSIX fallback (in-process lock only)
     _fcntl = None  # type: ignore[assignment]
 
-from .store_kanban import get_hermes_home_path as get_hermes_home_path  # re-export
-from .store_kanban import get_root_hermes_home_path as get_root_hermes_home_path  # re-export
-from .validators import is_local_only_entry, normalize_repo, safe_workstream_dirname
-from .validators import single_line as single_line  # re-export
-from .vocabulary import (  # re-exports: canonical vocabularies live in `vocabulary`
+from ..foundation.store_kanban import get_hermes_home_path as get_hermes_home_path  # re-export
+from ..foundation.store_kanban import get_root_hermes_home_path as get_root_hermes_home_path  # re-export
+from ..foundation.validators import is_local_only_entry, normalize_repo, safe_workstream_dirname
+from ..foundation.validators import single_line as single_line  # re-export
+from ..foundation.vocabulary import (  # re-exports: canonical vocabularies live in `vocabulary`
     DESIGN_APPROVAL_POLICIES as DESIGN_APPROVAL_POLICIES,
     DESIGN_PROVIDERS as DESIGN_PROVIDERS,
     GATE_VERIFY_ON_CI_POLICIES as GATE_VERIFY_ON_CI_POLICIES,

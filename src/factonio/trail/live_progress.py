@@ -27,9 +27,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Mapping, Optional
 
-from ..config import PLUGIN_ID, get_root_hermes_home_path
-from ..validators import SLUG_RE, is_full_sha
-from ..vocabulary import (
+from ..config.config import PLUGIN_ID, get_root_hermes_home_path
+from ..foundation.validators import SLUG_RE, is_full_sha
+from ..foundation.vocabulary import (
     GATE_VERIFY_ON_CI_POLICIES,
     HOOK_KINDS,
     MECHANICAL_CHECK_GROUPS,

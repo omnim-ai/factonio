@@ -25,7 +25,7 @@ class TestReposGateVerifyOnCiApi(unittest.TestCase):
         return _client(_load_plugin_api(name))
 
     def test_get_repos_exposes_default_override_and_effective_policy(self):
-        from factonio.config import save_settings
+        from factonio.config.config import save_settings
 
         with isolated_hermes_home() as home:
             _register(home)
@@ -72,7 +72,7 @@ class TestReposGateVerifyOnCiApi(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), before, bad)
 
     def test_corrupted_persisted_value_fails_closed_to_unknown(self):
-        from factonio.config import save_settings
+        from factonio.config.config import save_settings
 
         with isolated_hermes_home() as home:
             _register(home)
@@ -425,7 +425,7 @@ class TestHistoricalTrailRows(unittest.TestCase):
                 self.assertNotIn(retired, text)
 
     def test_historical_cqs_ok_validates_fail_closed_and_projects_as_read_only_probes(self):
-        from factonio import formal_verification as fv
+        from factonio.verification import formal as fv
         from factonio import trail
 
         def old(pr: int, present: bool = True, **flags: Any) -> dict[str, Any]:
@@ -462,7 +462,7 @@ class TestHistoricalTrailRows(unittest.TestCase):
             self.assertNotIn("cqs", json.dumps(gates))
 
     def test_failed_sub_checks_fail_closed_beside_contradictory_passing_flags(self):
-        from factonio import formal_verification as fv
+        from factonio.verification import formal as fv
         from factonio import trail
 
         def receipt(pr: int, present: bool, extra: Any, probe_key: str = "read_only_probes_ok") -> dict[str, Any]:
@@ -494,7 +494,7 @@ class TestHistoricalTrailRows(unittest.TestCase):
                          ("pass", True, "pass", []))
 
     def test_historical_cqs_ok_not_true_fails_closed_beside_contradictory_passing_flags(self):
-        from factonio import formal_verification as fv
+        from factonio.verification import formal as fv
         from factonio import trail
 
         def receipt(pr: int, present: bool, **flags: Any) -> dict[str, Any]:
@@ -884,7 +884,7 @@ class TestRefreshGateRoute(unittest.TestCase):
         from unittest import mock
 
         from factonio.adapters.forges.gitlab import GitLabForgeAdapter
-        from factonio.ports import ChangeState
+        from factonio.foundation.ports import ChangeState
         from factonio.repos import add_repo
 
         live = ChangeState(forge="gitlab", change_id=3, state="open", head_sha=GATE_HEAD, head_branch="f",

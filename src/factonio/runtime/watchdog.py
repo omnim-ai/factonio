@@ -15,7 +15,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from .config import (
+from ..config.config import (
     DEFAULT_INITIAL_PROGRESS_MINUTES,
     DEFAULT_STALE_HEARTBEAT_MINUTES,
     WORKER_PROFILE,
@@ -27,8 +27,8 @@ from .config import (
     resolve_phase_model,
     resolve_stale_heartbeat_minutes,
 )
-from .git_cli import parse_status_z, run_git_ro
-from .store_kanban import (
+from ..foundation.git_cli import parse_status_z, run_git_ro
+from ..foundation.store_kanban import (
     chunked_in_query,
     open_kanban_ro,
     query_workstream_cards,
@@ -36,9 +36,9 @@ from .store_kanban import (
     select_list,
     table_columns,
 )
-from .summaries import WATCHDOG_TIMEOUT_S, get_plugin_llm, plugin_llm_complete, summarize_watchdog_alert_sync
-from .verification import classify_phase, parse_unit_slug, summarize_unit_retries
-from .vocabulary import scrub_public
+from ..summaries import WATCHDOG_TIMEOUT_S, get_plugin_llm, plugin_llm_complete, summarize_watchdog_alert_sync
+from ..verification.panel import classify_phase, parse_unit_slug, summarize_unit_retries
+from ..foundation.vocabulary import scrub_public
 
 logger = logging.getLogger("factonio.watchdog")
 

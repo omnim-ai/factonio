@@ -9,7 +9,7 @@ import tempfile
 from pathlib import Path
 from typing import Any, Optional
 
-from .config import (
+from ..config.config import (
     LEGACY_DESIGN_PROVIDERS,
     PLUGIN_ID,
     WORKER_PROFILE,
@@ -24,9 +24,9 @@ from .config import (
     save_settings,
     settings_lock,
 )
-from .git_cli import run_command
-from .registries import FORGE_REGISTRY, resolve_repo_forge_id
-from .vocabulary import FORGE_IDS
+from ..foundation.git_cli import run_command
+from ..foundation.registries import FORGE_REGISTRY, resolve_repo_forge_id
+from ..foundation.vocabulary import FORGE_IDS
 
 WORKER_SOUL_MD = """# Factonio Worker
 

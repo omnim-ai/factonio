@@ -27,10 +27,10 @@ flowchart LR
 | External system | Role | Constraint |
 | --- | --- | --- |
 | Hermes Agent and Kanban | Hosts the plugin, owns profiles, sessions, the Kanban dispatcher and `kanban.db` | Factonio uses public Hermes APIs only; board reads are read-only (see storage below) |
-| Code Forges (GitHub `gh`, GitLab `glab`, local `git`) | Changes, CI status, review threads, merges | Every call is an argv list through [git_cli.py](git_cli.py); forge specifics live behind [ports.py](ports.py) |
+| Code Forges (GitHub `gh`, GitLab `glab`, local `git`) | Changes, CI status, review threads, merges | Every call is an argv list through [git_cli.py](src/factonio/foundation/git_cli.py); forge specifics live behind [ports.py](src/factonio/foundation/ports.py) |
 | Target Repositories and `.factonio/` Harness | Code under delivery; Harness hooks, probes and formal models | Harness commands run as the OS user in a throwaway copy at the exact `head_sha` |
 | LLM Providers | Phase models for workers, Verification Panels and summaries | Reached only through Hermes model routing; CI never holds model credentials |
-| Env Runner toolchains (optional: `mise`, `devcontainer` CLI with `docker` / `podman`) | Opt-in execution environments for deterministic Harness commands | Spawned only as explicit argv through `git_cli.run_process_captured` by [adapters/runners/](adapters/runners/__init__.py); a `devcontainer.json` declaring the host-side `initializeCommand` is refused before anything spawns, and session containers are removed in `finally` |
+| Env Runner toolchains (optional: `mise`, `devcontainer` CLI with `docker` / `podman`) | Opt-in execution environments for deterministic Harness commands | Spawned only as explicit argv through `git_cli.run_process_captured` by [adapters/runners/](src/factonio/adapters/runners/__init__.py); a `devcontainer.json` declaring the host-side `initializeCommand` is refused before anything spawns, and session containers are removed in `finally` |
 | `claude` CLI (optional) | Interactive Claude Design for the Design Phase | Probed on `PATH` only when `design_provider: claude-design`; vendor credential stores are never read |
 
 ## Containers, Processes & Ownership (C4 Level 2)
@@ -38,7 +38,7 @@ flowchart LR
 ```mermaid
 flowchart TB
   subgraph gateway["Gateway host (long-lived Hermes process)"]
-    runtime["Plugin Runtime: __init__.py register(), hooks, agent tools"]
+    runtime["Plugin Runtime: src/factonio/__init__.py register(), hooks, agent tools"]
     api["Dashboard FastAPI router: dashboard/plugin_api.py"]
   end
   subgraph browser["Browser (Hermes Desktop)"]
@@ -60,23 +60,23 @@ flowchart TB
 
 | Container | Process boundary | Responsibility |
 | --- | --- | --- |
-| Plugin Runtime ([__init__.py](__init__.py), [agent_tools.py](agent_tools.py)) | Long-lived Gateway host | Registers hooks, agent tools, the CLI and the bundled `factonio:*` skills (`SKILL_NAMES`; the interactive `factonio:onboard` Harness setup runs only in owner chat sessions, never on the worker profile); dispatch-tick watchdog and summary drain; `pre_tool_call` approval gate for publish and merge |
+| Plugin Runtime ([src/factonio/__init__.py](src/factonio/__init__.py) behind the thin root [__init__.py](__init__.py) shim, [agent_tools.py](src/factonio/entrypoints/agent_tools.py)) | Long-lived Gateway host | Registers hooks, agent tools, the CLI and the bundled `factonio:*` skills (`SKILL_NAMES`; the interactive `factonio:onboard` Harness setup runs only in owner chat sessions, never on the worker profile); dispatch-tick watchdog and summary drain; `pre_tool_call` approval gate for publish and merge |
 | Dashboard FastAPI router ([dashboard/plugin_api.py](dashboard/plugin_api.py)) | Long-lived Gateway host | Read-mostly JSON API at `/api/plugins/factonio/`; scrubs `holdout` text and Hermes home paths from every response; `GET /cards?workstream=` kicks the bounded background Merge Gate refresher and `POST /changes/{slug}/{change_id}/refresh-gate` runs one deduplicated manual refresh |
 | Desktop UI ([src/desktop/index.tsx](src/desktop/index.tsx) -> `desktop/plugin.js`) | Browser renderer | Zero-build bundle on public `@hermes/plugin-sdk` surfaces; narrows untrusted JSON, never renders HTML |
-| Owner CLI ([commands.py](commands.py)) | Fresh subprocess per `hermes factonio ...` | Owner actions such as `init`, `add`, `start`, `status`, `trail`, `harness`, `publish-change` and `land-change` |
+| Owner CLI ([commands.py](src/factonio/entrypoints/commands.py)) | Fresh subprocess per `hermes factonio ...` | Owner actions such as `init`, `add`, `start`, `status`, `trail`, `harness`, `publish-change` and `land-change` |
 | Worker Profile (`factonio`) | Fresh headless subprocess per Kanban Card | Runs one Phase skill in a Worktree; the Information Barrier hides `holdout/` from Design, Build, Code Check and Formal Check, and source and diffs from Behavior Check |
 
 ### Storage Write Ownership
 
 | Store | Location | Writer | Readers |
 | --- | --- | --- | --- |
-| `kanban.db` | Hermes home | Hermes Agent (Factonio only through public Kanban APIs) | Factonio, read-only `mode=ro` via [store_kanban.py](store_kanban.py) |
-| `trail.db` (Decision Trail) | `<HERMES_HOME>/plugin-data/factonio/` | [trail/store.py](trail/store.py), append-only | CLI, Dashboard, Orchestrator |
-| `summaries.db` | `<HERMES_HOME>/plugin-data/factonio/` | [summaries/store.py](summaries/store.py) (queue + cache) | Dashboard, Desktop UI via API |
-| `repos.json` and `config.yaml` | Plugin data / root Hermes home | [config.py](config.py) atomic writes | Every layer through `config` |
+| `kanban.db` | Hermes home | Hermes Agent (Factonio only through public Kanban APIs) | Factonio, read-only `mode=ro` via [store_kanban.py](src/factonio/foundation/store_kanban.py) |
+| `trail.db` (Decision Trail) | `<HERMES_HOME>/plugin-data/factonio/` | [trail/store.py](src/factonio/trail/store.py), append-only | CLI, Dashboard, Orchestrator |
+| `summaries.db` | `<HERMES_HOME>/plugin-data/factonio/` | [summaries/store.py](src/factonio/summaries/store.py) (queue + cache) | Dashboard, Desktop UI via API |
+| `repos.json` and `config.yaml` | Plugin data / root Hermes home | [config.py](src/factonio/config/config.py) atomic writes | Every layer through `config` |
 | `runs/` | `<HERMES_HOME>/plugin-data/factonio/runs/<workstream>/` | Orchestrator and Define/Design workers (`spec.md`, `holdout/`, `design/`) | Workers within their Information Barrier |
-| `pr-gates/` | `<HERMES_HOME>/plugin-data/factonio/pr-gates/` | [trail/gate_snapshots.py](trail/gate_snapshots.py) atomic per-Change files, captured by every remote Merge Gate inspection and [repos/gate_refresh.py](repos/gate_refresh.py) | `GET /cards` (`change_gates`), read-only |
-| Repo checkouts and Worktrees | `<repos_root>/<owner>/<name>` and its Worktrees | [repos/](repos/__init__.py) operations and Build workers | Mechanical Verification copies at `head_sha` |
+| `pr-gates/` | `<HERMES_HOME>/plugin-data/factonio/pr-gates/` | [trail/gate_snapshots.py](src/factonio/trail/gate_snapshots.py) atomic per-Change files, captured by every remote Merge Gate inspection and [repos/gate_refresh.py](src/factonio/repos/gate_refresh.py) | `GET /cards` (`change_gates`), read-only |
+| Repo checkouts and Worktrees | `<repos_root>/<owner>/<name>` and its Worktrees | [repos/](src/factonio/repos/__init__.py) operations and Build workers | Mechanical Verification copies at `head_sha` |
 
 ## Enforced Layering & Placement Rules
 
@@ -94,18 +94,18 @@ production component, and an unmapped component fails closed.
 | Domain Operations | Repositories, Orchestrator, issues, watchdog, summary hooks | Compose core decisions with forge and storage effects |
 | Adapters | CLI, agent tools, Dashboard router, forge adapters, Env Runners, Report Parsers, Formal Backends, Stack Packs, root `__init__` | Gather inputs, call the core, render; no shadow policy |
 
-Forge adapters ([adapters/](adapters/__init__.py)) are registered explicitly in code and reached only through
+Forge adapters ([adapters/](src/factonio/adapters/__init__.py)) are registered explicitly in code and reached only through
 `registries.FORGE_REGISTRY` and the `ports.ForgeAdapter` protocol, never imported by core modules. The built-in Env
-Runners ([adapters/runners/](adapters/runners/__init__.py): `host`, `mise`, `devcontainer`) are registered the same way
+Runners ([adapters/runners/](src/factonio/adapters/runners/__init__.py): `host`, `mise`, `devcontainer`) are registered the same way
 into `registries.ENV_RUNNER_REGISTRY` behind the `ports.EnvRunner` / `ports.EnvSession` protocols; a Harness `runtime`
 object becomes an immutable `ports.EnvRunnerConfig` only through `registries.validate_runtime_config`, and every runner
 spawns its commands through `git_cli.run_process_captured`, never `subprocess` directly. The runner is opt-in per
 Repository (`host` by default) and only ever runs deterministic Harness commands: Git probes, gate-loosening, owner
 approval, hidden scenario isolation and LLM worker sessions stay on the host, and a `devcontainer.json` declaring
-`initializeCommand` is refused before anything spawns. `orchestrator/contracts.py` (`contract_runtime_lines`)
+`initializeCommand` is refused before anything spawns. `src/factonio/orchestrator/contracts.py` (`contract_runtime_lines`)
 renders the matching wrapper instructions into Build and Behavior Check Cards for non-`host` runners only. Report
-Parsers ([adapters/reports/](adapters/reports/__init__.py)) and Formal Backends
-([adapters/formal/](adapters/formal/__init__.py)) are registered the same way into
+Parsers ([adapters/reports/](src/factonio/adapters/reports/__init__.py)) and Formal Backends
+([adapters/formal/](src/factonio/adapters/formal/__init__.py)) are registered the same way into
 `registries.REPORT_PARSER_REGISTRY` and `registries.FORMAL_BACKEND_REGISTRY` behind the `ports.ReportParser` and
 `ports.FormalBackend` protocols; the built-in parsers are `sarif`, `mutation_v2` and `code_health`. A parser is pure and zero-I/O (bytes in, an immutable `ports.ReportSummary` out,
 `ports.ReportParseError` on any malformed, oversized or non-finite input); a hook `report` object becomes an
@@ -113,16 +113,16 @@ immutable `ports.ReportConfig` with every published threshold default filled in 
 `registries.validate_report_config`. A backend stages its files in a throwaway temp dir and spawns argv lists only
 through `git_cli.run_process_captured`; a formal trace config becomes a `ports.FormalBackendConfig` only through
 `registries.validate_formal_config`, which defaults its `backend` key to `quint`. `adapters/formal` is the only
-adapter package allowed one non-Foundation import, `formal_verification`, on an explicit allowlist in the
-architecture test. Report parsing is opt-in per hook and host-only: the Pure Core `harness/reports.py` evaluates
+adapter package allowed one non-Foundation import, `verification.formal`, on an explicit allowlist in the
+architecture test. Report parsing is opt-in per hook and host-only: the Pure Core `src/factonio/harness/reports.py` evaluates
 thresholds (`evaluate_report`) and canonical gate loosening (`report_loosening`), while its thin shell reads the report
 confined to the Repository root without following symlinks, at most the parser's 16 MiB cap, and never inside a
 runner session; owner approval digests every hook `report`. The `quint` backend is the default; `tlc` is opt-in and
 runs `java` with `$FACTONIO_TLA2TOOLS_JAR`, rejecting a replay whose distinct-states count is below its record count.
-The declarative Stack Packs ([adapters/stacks/](adapters/stacks/__init__.py)) are the checked-in `*.yaml` files named in its
+The declarative Stack Packs ([adapters/stacks/](src/factonio/adapters/stacks/__init__.py)) are the checked-in `*.yaml` files named in its
 `BUILTIN_STACK_PACK_FILES` tuple (never a directory glob), decoded by a safe YAML loader or its strict stdlib
 fallback, validated by `registries.validate_stack_pack` and registered once into `registries.STACK_PACK_REGISTRY`
-as immutable `ports.StackPack` records. [harness_profiles.py](harness_profiles.py) derives stack profiles, fallback
+as immutable `ports.StackPack` records. [harness/profiles.py](src/factonio/harness/profiles.py) derives stack profiles, fallback
 hooks, mutation templates, `cache_env` and `regenerable_dirs` from that registry with zero I/O, reaching Foundation
 through `registries` alone so it stays at one efferent component under the Stable Dependencies check.
 
@@ -141,11 +141,11 @@ index.tsx -> views/ -> components/ -> api/ -> pure/ | styles/ | types/
 
 | Seam | Owns | Never |
 | --- | --- | --- |
-| [vocabulary.py](vocabulary.py) | Canonical Phase, policy, Verdict and Workstream vocabularies and barrier text helpers | Redefine a vocabulary elsewhere |
-| [validators.py](validators.py) | Boundary validation and identifier normalization (`FULL_SHA_RE`, `cache_env`, `regenerable_dirs`, runner paths and `mise` tool specs) | Coerce invalid input in an adapter |
-| [git_cli.py](git_cli.py) | Every `git` / `gh` / `glab` subprocess call, the captured target-command runner (`run_process_captured`: process-group timeouts, raw-byte output digests) and Git location env scrubbing (`clean_git_env`) | Shell strings or ad hoc `subprocess` calls |
-| [store_kanban.py](store_kanban.py) | Locating and opening `kanban.db` read-only; `tenant` -> `workstream` translation | Raw Kanban DML from Factonio |
-| [ports.py](ports.py) + [registries.py](registries.py) | Forge Adapter, Env Runner, Report Parser and Formal Backend protocols, `StackPack` / `EnvRunnerConfig` / `ReportConfig` / `FormalBackendConfig` records, normalized shapes and explicit registries (`FORGE_REGISTRY`, `ENV_RUNNER_REGISTRY`, `REPORT_PARSER_REGISTRY`, `FORMAL_BACKEND_REGISTRY`, `STACK_PACK_REGISTRY`) | Runtime plugin discovery or core imports of concrete adapters |
+| [vocabulary.py](src/factonio/foundation/vocabulary.py) | Canonical Phase, policy, Verdict and Workstream vocabularies and barrier text helpers | Redefine a vocabulary elsewhere |
+| [validators.py](src/factonio/foundation/validators.py) | Boundary validation and identifier normalization (`FULL_SHA_RE`, `cache_env`, `regenerable_dirs`, runner paths and `mise` tool specs) | Coerce invalid input in an adapter |
+| [git_cli.py](src/factonio/foundation/git_cli.py) | Every `git` / `gh` / `glab` subprocess call, the captured target-command runner (`run_process_captured`: process-group timeouts, raw-byte output digests) and Git location env scrubbing (`clean_git_env`) | Shell strings or ad hoc `subprocess` calls |
+| [store_kanban.py](src/factonio/foundation/store_kanban.py) | Locating and opening `kanban.db` read-only; `tenant` -> `workstream` translation | Raw Kanban DML from Factonio |
+| [ports.py](src/factonio/foundation/ports.py) + [registries.py](src/factonio/foundation/registries.py) | Forge Adapter, Env Runner, Report Parser and Formal Backend protocols, `StackPack` / `EnvRunnerConfig` / `ReportConfig` / `FormalBackendConfig` records, normalized shapes and explicit registries (`FORGE_REGISTRY`, `ENV_RUNNER_REGISTRY`, `REPORT_PARSER_REGISTRY`, `FORMAL_BACKEND_REGISTRY`, `STACK_PACK_REGISTRY`) | Runtime plugin discovery or core imports of concrete adapters |
 | `registries.validate_report_config` / `validate_formal_config` | Turning a hook `report` object or a formal trace config into its immutable, registry-validated config | Validate report or formal configs anywhere else |
 
 ## Component Map (On-Demand C4 Level 3)

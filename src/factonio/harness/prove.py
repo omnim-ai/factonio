@@ -10,15 +10,15 @@ import tempfile
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from ..harness_profiles import (
+from .profiles import (
     ARCHITECTURE_BASELINE,
     ARCHITECTURE_CHECK,
     ARCHITECTURE_TEST,
     python_source_paths,
     scaffold_hooks_for_profile,
 )
-from ..ports import EnvRunnerError, EnvSession, FormalBackendConfig, FormalVerifyRequest
-from ..registries import FORMAL_BACKEND_REGISTRY, validate_formal_config
+from ..foundation.ports import EnvRunnerError, EnvSession, FormalBackendConfig, FormalVerifyRequest
+from ..foundation.registries import FORMAL_BACKEND_REGISTRY, validate_formal_config
 from .approval import enforce_harness_approval, require_harness_approved, resolve_approval_key
 from .detect import DOCTOR_TOOL_CHECKS, build_feature_map, detect_repo_profile
 from .loosening import committed_text
@@ -267,7 +267,7 @@ def prior_hooks(repo_path: Path, harness_json: Path) -> list[dict[str, Any]]:
         return []
 
 
-ARCHITECTURE_TEMPLATE = Path(__file__).resolve().parent.parent / "templates" / "python_architecture_invariants.py"
+ARCHITECTURE_TEMPLATE = Path(__file__).resolve().parents[3] / "templates" / "python_architecture_invariants.py"
 
 
 def scaffold_hooks(repo_path: Path, profile: dict[str, Any]) -> tuple[list[dict[str, Any]], dict[str, str]]:

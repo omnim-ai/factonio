@@ -17,9 +17,9 @@ import stat
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
-from ..ports import MAX_REPORT_FINDINGS, ReportConfig, ReportFinding, ReportSummary, ReportThreshold
-from ..registries import REPORT_PARSER_REGISTRY, validate_report_config
-from ..vocabulary import scrub_public
+from ..foundation.ports import MAX_REPORT_FINDINGS, ReportConfig, ReportFinding, ReportSummary, ReportThreshold
+from ..foundation.registries import REPORT_PARSER_REGISTRY, validate_report_config
+from ..foundation.vocabulary import scrub_public
 
 REPORT_ERROR_CODES: tuple[str, ...] = ("missing", "stale", "unreadable", "too_large", "invalid", "not_run")
 MAX_REPORT_TEXT = 240

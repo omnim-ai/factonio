@@ -7,7 +7,7 @@ import re
 from pathlib import Path
 from typing import Any, Callable
 
-from ..harness_profiles import (
+from .profiles import (
     CI_VERIFY_RE,
     LOCAL_INSTALL_PATHS,
     STACK_DOC_NAMES,

@@ -28,7 +28,7 @@ from typing import Callable as Callable
 from typing import Mapping as Mapping
 from typing import Optional as Optional
 
-from ..config import (
+from ..config.config import (
     PLUGIN_ID,
     WORKER_PROFILE,
     WORKSTREAM_MODES,
@@ -55,7 +55,7 @@ from ..config import (
     run_data_dir,
     spec_file_path,
 )
-from ..formal_verification import (
+from ..verification.formal import (
     build_mechanical_verify_evidence,
     ci_pre_gate_required,
     derive_fast_path_from_receipt,
@@ -64,7 +64,7 @@ from ..formal_verification import (
     mechanical_verify_blocking_reasons,
     validate_mechanical_verify_receipt,
 )
-from ..git_cli import run_git
+from ..foundation.git_cli import run_git
 from ..harness import (
     DEFAULT_HOOK_TIMEOUT,
     HARNESS_DIR_NAME,
@@ -77,7 +77,7 @@ from ..harness import (
     run_mechanical_verify_local,
 )
 from ..metrics import capture_metrics_snapshot, merged_prs_from_trail, thread_cards, workstream_modes_from_trail
-from ..store_kanban import (
+from ..foundation.store_kanban import (
     auto_subscribe_task,
     find_idempotent_task,
     query_workstream_cards,
@@ -96,7 +96,7 @@ from ..trail import (
     render_recall_markdown,
     scrub_public,
 )
-from ..validators import (
+from ..foundation.validators import (
     is_full_sha,
     make_workstream,
     require_clean_str,
@@ -109,7 +109,7 @@ from ..validators import (
     validate_pr_number,
     validate_unit_slug,
 )
-from ..verification import (
+from ..verification.panel import (
     BEHAVIOR_CHECK_MODE_FULL,
     BEHAVIOR_CHECK_MODE_MECHANICAL_ONLY,
     aggregate_panel_verdicts,
@@ -124,7 +124,7 @@ from ..verification import (
     summarize_unit_retries,
     valid_mechanical_checks_receipt,
 )
-from ..vocabulary import MECHANICAL_VERIFY_DECISION, canonical_glossary_phase
+from ..foundation.vocabulary import MECHANICAL_VERIFY_DECISION, canonical_glossary_phase
 from . import common, contracts, guards, panel, mechanical_verify, start, verify_cards
 from .build import spawn_build_card
 from .common import (

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
-from ..config import (
+from ..config.config import (
     PLUGIN_ID,
     WORKER_PROFILE,
     design_dir_path,
@@ -12,7 +12,7 @@ from ..config import (
     resolve_design_provider,
     spec_file_path,
 )
-from ..store_kanban import (
+from ..foundation.store_kanban import (
     create_workstream_task,
     find_idempotent_task,
     resolve_calling_session_id,
@@ -20,7 +20,7 @@ from ..store_kanban import (
 )
 from ..summaries import enqueue_best_effort
 from ..trail import record_transition
-from ..validators import validate_workstream_slug
+from ..foundation.validators import validate_workstream_slug
 from .common import facade, phase_model_kwargs, strict_flag
 from .guards import guard_closed_workstream
 

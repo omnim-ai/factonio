@@ -22,10 +22,10 @@ import sys
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterator, Mapping, Optional
 
-from .config import infer_model_vendor
-from .vocabulary import CARD_PHASE_ALIASES, canonical_glossary_phase
-from .vocabulary import ROUTER_PROVIDERS as _ROUTER_PROVIDERS
-from .vocabulary import VENDOR_ALIASES as _VENDOR_ALIASES
+from ..config.config import infer_model_vendor
+from ..foundation.vocabulary import CARD_PHASE_ALIASES, canonical_glossary_phase
+from ..foundation.vocabulary import ROUTER_PROVIDERS as _ROUTER_PROVIDERS
+from ..foundation.vocabulary import VENDOR_ALIASES as _VENDOR_ALIASES
 
 PHASES: tuple[str, ...] = (
     "define", "design", "build", "verify-code", "verify-behavior", "verify-formal", "orchestrator", "onboard",
@@ -2006,7 +2006,7 @@ def evaluate_blind_ab(
         "trail_decision_id": None,
     }
     if record_trail and not dry_run:
-        from .trail import record_transition
+        from ..trail import record_transition
 
         row = record_transition(
             "skill_eval",

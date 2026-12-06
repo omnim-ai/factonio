@@ -16,10 +16,10 @@ from typing import Any
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
-if str(ROOT.parent) not in sys.path:
-    sys.path.insert(0, str(ROOT.parent))
+if str(ROOT / "src") not in sys.path:
+    sys.path.insert(0, str(ROOT / "src"))
 
-from factonio import harness_profiles as hp
+from factonio.harness import profiles as hp
 from factonio.harness import markdown as hm
 from factonio.harness import schema as hs
 from tests.test_mutation_hardening_core import _empty_caps, _which_none
@@ -799,7 +799,7 @@ class TestV3FieldValidation(unittest.TestCase):
         self.assertIn(needle, errors[0])
 
     def test_runtime_accepts_exactly_the_registered_runners(self) -> None:
-        from factonio.registries import ENV_RUNNER_REGISTRY
+        from factonio.foundation.registries import ENV_RUNNER_REGISTRY
 
         self.assertEqual(hs.SUPPORTED_RUNTIME_RUNNERS, tuple(ENV_RUNNER_REGISTRY.ids()))
         mise = {"runner": "mise", "config_file": "mise.toml", "tools": ["python@3.12", "node@22"]}

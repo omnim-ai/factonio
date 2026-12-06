@@ -6,9 +6,9 @@ from __future__ import annotations
 import json
 from typing import Any, Optional
 
-from ...ports import MAX_REPORT_FINDINGS, ReportFinding, ReportParseError, ReportSummary, is_finite_number
-from ...validators import single_line
-from ...vocabulary import scrub_public
+from ...foundation.ports import MAX_REPORT_FINDINGS, ReportFinding, ReportParseError, ReportSummary, is_finite_number
+from ...foundation.validators import single_line
+from ...foundation.vocabulary import scrub_public
 
 MAX_REPORT_BYTES = 16 * 1024 * 1024
 MAX_FINDING_TEXT = 240
