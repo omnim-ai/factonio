@@ -1137,6 +1137,16 @@ class TestLocalLandingReleasesBuildWorktree(unittest.TestCase):
                 self.assertEqual(self._branch(repo), sha)
                 self.assertEqual(self._snapshot(path), before)
 
+    def test_release_warning_joins_an_adapter_landing_problem(self):
+        with isolated_hermes_home() as home:
+            _repo, path, sha = self._fixture(home)
+            (path / "notes.txt").write_text("scratch\n", encoding="utf-8")
+            with mock.patch("factonio.adapters.forges.local._sync_checkout", return_value="sync failed"):
+                out = self._land(sha)
+            self.assertEqual((out["ok"], out["merged"]), (True, True), out)
+            self.assertEqual(out["error"], f"landed, but sync failed; branch 'feat/x' was kept: worktree "
+                                            f"'{path.resolve()}' has uncommitted or untracked changes")
+
     def test_keep_branch_never_touches_worktrees_and_titles_fall_back(self):
         with isolated_hermes_home() as home:
             repo, path, sha = self._fixture(home)
