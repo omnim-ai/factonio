@@ -305,15 +305,19 @@ function publishedChangeIdOf(decision: unknown, ev: Readonly<Record<string, unkn
 }
 
 const isRepoPath = (v: unknown): v is string => typeof v === 'string' && REPO_PATH.test(v)
-// Destinations agree unless both name one and they differ.
-const sameBase = (a: unknown, b: unknown) => !a || !b || a === b
+// A raw full SHA string (either case), lowercased; never trimmed or coerced from another type.
+const fullSha = (v: unknown): string | null => (typeof v === 'string' && FULL_SHA_RE.test(v.toLowerCase()) ? v.toLowerCase() : null)
+// Destinations agree unless one is absent (null / undefined); a present one must be the identical string.
+const sameBase = (a: unknown, b: unknown) => a == null || b == null || (typeof a === 'string' && a === b)
 
 // A published row at exactly the target's repo (case-insensitive), branch and full head, and its destination when
 // both name one (`metrics/cards.promote_published_cards`).
-function publishRowMatches(d: unknown, t: Readonly<Record<string, unknown>>) {
+interface PublishTarget { repo: string; branch: string; base: unknown; sha: string }
+
+function publishRowMatches(d: unknown, t: PublishTarget) {
   const ev = fieldOf(d, 'evidence')
   if (!isPlainRecord(d) || !isPlainRecord(ev) || d.result !== 'published' || d.is_superseded || publishedChangeIdOf(d.decision, ev) == null) return false
-  return isRepoPath(ev.repo) && low(ev.repo) === low(t.repo) && ev.branch === t.branch && low(ev.head_sha) === low(t.head_sha) && sameBase(ev.base_branch, t.base_branch)
+  return isRepoPath(ev.repo) && ev.repo.toLowerCase() === t.repo && ev.branch === t.branch && fullSha(ev.head_sha) === t.sha && sameBase(ev.base_branch, t.base)
 }
 
 /** The card's local target was already published as a Change at its exact head (an unsuperseded published
@@ -321,8 +325,11 @@ function publishRowMatches(d: unknown, t: Readonly<Record<string, unknown>>) {
  *  backend has not promoted the card to its `pr`. */
 export function localTargetPublished(card: LooseCard, wsMeta: unknown, wsTrail: WsTrail): boolean {
   const t = card?.local_target
-  if (!isPlainRecord(t) || !isRepoPath(t.repo) || !barrierStr(t.branch) || !FULL_SHA_RE.test(low(t.head_sha))) return false
-  for (const d of [...arrayOr(wsTrail), ...arrayOr(recordOr(wsMeta).governing_trail)]) if (publishRowMatches(d, t)) return true
+  const sha = fullSha(fieldOf(t, 'head_sha'))
+  const branch = barrierStr(fieldOf(t, 'branch'))
+  if (!isPlainRecord(t) || !isRepoPath(t.repo) || !branch || !sha) return false
+  const target: PublishTarget = { repo: t.repo.toLowerCase(), branch, base: t.base_branch, sha }
+  for (const d of [...arrayOr(wsTrail), ...arrayOr(recordOr(wsMeta).governing_trail)]) if (publishRowMatches(d, target)) return true
   return false
 }
 

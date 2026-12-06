@@ -125,6 +125,35 @@ describe('published local target (older backend)', () => {
     expect(localTargetPublished(impl(), null, null)).toBe(false)
   })
 
+  // Evidence is never coerced: only a raw full-SHA string (either case) matches; arrays, other types and
+  // padded strings fail closed on both the row and the card's target, as do non-string destinations.
+  test('malformed head_sha or base_branch evidence never matches (no coercion, no trimming)', () => {
+    const shaBad = [[SHA], [[SHA]], { sha: SHA }, 0xaa, ` ${SHA}`, `${SHA} `, `${SHA}\n`, `\t${SHA}`, null, undefined, '', SHA.slice(1)]
+    for (const v of shaBad) {
+      expect([v, pub([row({}, { head_sha: v })])]).toEqual([v, false])
+      expect([v, pub([row()], { ...LT, head_sha: v })]).toEqual([v, false])
+      expect([v, pub([row({}, { head_sha: v })], { ...LT, head_sha: v })]).toEqual([v, false])
+    }
+    for (const v of ['', 0, false, ['main'], ' main', 'main ']) {
+      expect([v, pub([row({}, { base_branch: v })])]).toEqual([v, false])
+      expect([v, pub([row()], { ...LT, base_branch: v })]).toEqual([v, false])
+    }
+    for (const v of [0, false, 7]) expect([v, pub([row({}, { base_branch: v })], { ...LT, base_branch: v })]).toEqual([v, false])
+    for (const v of [[`feat/x`], ' feat/x', 'feat/x ']) expect([v, pub([row({}, { branch: v })])]).toEqual([v, false])
+    expect(pub([row({}, { repo: 'acme/api ' })])).toBe(false)
+    expect(pub([row()], { ...LT, repo: ' acme/api' })).toBe(false)
+  })
+
+  test('array-wrapped or padded SHA evidence keeps the Publish CTA and Ready to publish', () => {
+    const cards = [impl(), C({ id: 'd1', phase: 'verify-diff', status: 'done', verdict: 'pass', created_at: 2, local_target: LT }), C({ id: 'b1', phase: 'verify-blackbox', status: 'done', verdict: 'pass', created_at: 3, local_target: LT })]
+    for (const v of [[SHA], ` ${SHA} `, 7]) {
+      const trail = [row({}, { head_sha: v })] as never
+      expect(cardPublishState(cards[0]!, cards, [], { governing_trail: trail }, trail)).toMatchObject({ eligible: true })
+      const u = partitionWorkstreamUnits(cards, null, { governing_trail: trail }, trail, null).units[0] as Unit
+      expect([u.publishIds, u.publishReady]).toEqual([['i1'], true])
+    }
+  })
+
   test('no Publish CTA, publish state or Ready to publish unit once the exact head was published', () => {
     const cards = [impl(), C({ id: 'd1', phase: 'verify-diff', status: 'done', verdict: 'pass', created_at: 2, local_target: LT }), C({ id: 'b1', phase: 'verify-blackbox', status: 'done', verdict: 'pass', created_at: 3, local_target: LT })]
     const unit = (m: unknown, trail: unknown[]) => partitionWorkstreamUnits(cards, null, m, trail as never, null).units[0] as Unit

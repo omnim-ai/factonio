@@ -33,6 +33,21 @@ export function governingTrailFromMeta(meta: WorkstreamMeta | null | undefined):
   return { present: true, rows: Array.isArray(rows) ? trailDecisions({ decisions: rows }) : null }
 }
 
+/** The governing rows plus any already-loaded workstream `/trail` rows they lack (by `id`; the governing copy
+ *  wins), newest first, so a Decisions drawer or TrailStrip that loaded a publish row an older backend left out
+ *  of `governing_trail` still settles the sidebar. An unknown (null) governing trail stays unknown (fail closed). */
+export function withLoadedTrail(governing: TrailDecision[] | null, loaded: readonly TrailDecision[] | null | undefined): TrailDecision[] | null {
+  if (governing == null || loaded == null) return governing
+  const seen = new Set<unknown>()
+  const rows: TrailDecision[] = []
+  for (const d of [...governing, ...loaded]) {
+    if (seen.has(d.id)) continue
+    seen.add(d.id)
+    rows.push(d)
+  }
+  return trailDecisions({ decisions: rows })
+}
+
 /** The global `/trail?limit=` poll runs only for a pre-restart gateway's legacy `/cards` payload. */
 export function shouldPollLegacySidebarTrail(reqEnabled: boolean, summary: unknown, legacyData: unknown): boolean {
   return reqEnabled && summary == null && legacyData != null

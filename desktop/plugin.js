@@ -7560,19 +7560,23 @@ function publishedChangeIdOf(decision, ev) {
   return posInt(id) ? id : null;
 }
 var isRepoPath = (v) => typeof v === "string" && REPO_PATH.test(v);
-var sameBase = (a, b) => !a || !b || a === b;
+var fullSha2 = (v) => typeof v === "string" && FULL_SHA_RE.test(v.toLowerCase()) ? v.toLowerCase() : null;
+var sameBase = (a, b) => a == null || b == null || typeof a === "string" && a === b;
 function publishRowMatches(d, t) {
   const ev = fieldOf(d, "evidence");
   if (!isPlainRecord(d) || !isPlainRecord(ev) || d.result !== "published" || d.is_superseded || publishedChangeIdOf(d.decision, ev) == null)
     return false;
-  return isRepoPath(ev.repo) && low(ev.repo) === low(t.repo) && ev.branch === t.branch && low(ev.head_sha) === low(t.head_sha) && sameBase(ev.base_branch, t.base_branch);
+  return isRepoPath(ev.repo) && ev.repo.toLowerCase() === t.repo && ev.branch === t.branch && fullSha2(ev.head_sha) === t.sha && sameBase(ev.base_branch, t.base);
 }
 function localTargetPublished(card, wsMeta, wsTrail) {
   const t = card?.local_target;
-  if (!isPlainRecord(t) || !isRepoPath(t.repo) || !barrierStr(t.branch) || !FULL_SHA_RE.test(low(t.head_sha)))
+  const sha = fullSha2(fieldOf(t, "head_sha"));
+  const branch = barrierStr(fieldOf(t, "branch"));
+  if (!isPlainRecord(t) || !isRepoPath(t.repo) || !branch || !sha)
     return false;
+  const target = { repo: t.repo.toLowerCase(), branch, base: t.base_branch, sha };
   for (const d of [...arrayOr(wsTrail), ...arrayOr(recordOr(wsMeta).governing_trail)])
-    if (publishRowMatches(d, t))
+    if (publishRowMatches(d, target))
       return true;
   return false;
 }
@@ -11823,6 +11827,19 @@ function governingTrailFromMeta(meta) {
     return { present: false, rows: null };
   const rows = meta.governing_trail;
   return { present: true, rows: Array.isArray(rows) ? trailDecisions({ decisions: rows }) : null };
+}
+function withLoadedTrail(governing, loaded) {
+  if (governing == null || loaded == null)
+    return governing;
+  const seen = new Set;
+  const rows = [];
+  for (const d of [...governing, ...loaded]) {
+    if (seen.has(d.id))
+      continue;
+    seen.add(d.id);
+    rows.push(d);
+  }
+  return trailDecisions({ decisions: rows });
 }
 function shouldPollLegacySidebarTrail(reqEnabled, summary, legacyData) {
   return reqEnabled && summary == null && legacyData != null;
@@ -16798,7 +16815,7 @@ function useSummaryTrails(ctx, workstream, detail, ui, key, poll, retryDetail) {
   const queryClient = useQueryClient();
   const rows = query.data == null ? null : trailDecisions(query.data);
   const lazy = { ...workstreamTrailView(rows, !!query.isError, workstream), retry: () => retryQuery(query, queryClient, [...req.queryKey]), drawerShown: drawers.drawerShown };
-  const governing = gov.present ? withRetry(workstreamTrailView(gov.rows, gov.rows == null, workstream), retryDetail) : lazy;
+  const governing = gov.present ? withRetry(workstreamTrailView(withLoadedTrail(gov.rows, rows), gov.rows == null, workstream), retryDetail) : lazy;
   return { governing, lazy: workstream ? lazy : null };
 }
 function summarySection({ h, open, humanTurn, bodyId, archive, body, onToggle }) {

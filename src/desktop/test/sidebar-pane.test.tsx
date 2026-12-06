@@ -1068,6 +1068,47 @@ describe('control-plane strips in the pane', () => {
     }
   })
 
+  // Summary mode against an older backend: `governing_trail` lacks the publish row, which only the workstream
+  // `/trail?workstream=` query (loaded for an open Decisions strip) returns.
+  const mountSummaryPublished = (governing: unknown, trailRows: unknown[]) => {
+    const summary = { workstream: PUBT, repo: 'omnim-ai/factonio', mode: 'feature', state: 'active', human_turn: true, card_count: 3, running_count: 0, units: [] }
+    const detail = { cards: CP_CARDS.filter(c => c['workstream'] === PUBT), counts: {}, arenas: [], workstreams: { [PUBT]: { mode: 'feature', merged_prs: [], governing_trail: governing } } }
+    env.queryData = {
+      workstreams: ok({ workstreams: [summary], counts: { unresolved_attention: 1, total_cards: 3 } }),
+      'workstream-cards': ok(detail),
+      // Like react-query: a never-enabled query has no rows.
+      'workstream-trail': (o: UseQueryOptions<unknown>) => (o.enabled ? ok({ decisions: [CONSENSUS, ...trailRows] }) : { data: undefined, isLoading: true, isError: false }),
+    }
+    const m = mountPane({ storage: makeStorage({}), focused: 'sess_demo' })
+    return { m, tree: expandDisclosures(m, m.render()) }
+  }
+  const wsTrailPolls = () => env.queries.filter(q => q.key[1] === 'workstream-trail' && q.key[2] === PUBT).map(q => [q.enabled, q.interval])
+  const openTrailStrip = (m: Mounted, tree: unknown) => {
+    fire(find(section(tree, PUBT), byAttr('data-action', 'toggle-trail')))
+    return m.render()
+  }
+
+  test('summary mode: a published row loaded by the Decisions strip clears Publish on an older backend, without extra polling', () => {
+    const { m, tree } = mountSummaryPublished([CONSENSUS], [published()])
+    // Closed strip: no workstream /trail poll, so the governing_trail alone still asks to publish.
+    expect([publishCtas(tree), pubBadge(tree), wsTrailPolls().every(([on, every]) => on === false && every === false)]).toEqual([1, 'Ready to publish', true])
+    const opened = openTrailStrip(m, tree)
+    expect([publishCtas(opened), pubBadge(opened) === 'Ready to publish']).toEqual([0, false])
+    for (const stale of [published({ is_superseded: true }), published({ result: 'refused' }), published({}, { head_sha: 'b'.repeat(40) }), published({}, { head_sha: [SHA] }), published({}, { change_id: '77' })]) {
+      const r = mountSummaryPublished([CONSENSUS], [stale])
+      const after = openTrailStrip(r.m, r.tree)
+      expect([stale, publishCtas(after), pubBadge(after)]).toEqual([stale, 1, 'Ready to publish'])
+    }
+  })
+
+  test('summary mode: an unknown (null) governing_trail stays unknown even after the strip loads a published row', () => {
+    const { m, tree } = mountSummaryPublished(null, [published()])
+    const before = [publishCtas(tree), pubBadge(tree)]
+    const opened = openTrailStrip(m, tree)
+    expect([publishCtas(opened), pubBadge(opened)]).toEqual(before)
+    expect(wsTrailPolls().some(([on]) => on === true)).toBe(true)
+  })
+
   test('a promoted /cards payload renders the PR unit with the 3-section [CI | Reviews | Branch] Merge Gate card', () => {
     const PR77 = { repo: 'omnim-ai/factonio', number: 77, change_id: 77, url: 'https://github.com/omnim-ai/factonio/pull/77', head_sha: SHA, published: true }
     const promoted = CP_CARDS.map(c => (c['workstream'] === PUBT ? { ...c, pr: PR77, change: { forge: 'github', change_id: 77, url: PR77.url } } : c))
