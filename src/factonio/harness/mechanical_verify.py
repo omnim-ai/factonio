@@ -633,16 +633,17 @@ def _approval_failure(work: Path, info: dict[str, Any], plan: Optional[dict[str,
 
 
 def _run_setup(work: Path, sha: str, plan: dict[str, Any], public: tuple[PathSpellings, PathSpellings],
-               runner_session: Optional[EnvSession] = None) -> tuple[dict[str, Any], Optional[str], list[str]]:
+               runner_session: Optional[EnvSession] = None, approval_key: Optional[str] = None
+               ) -> tuple[dict[str, Any], Optional[str], list[str]]:
     """``(setup receipt, public error or None, private raw stdout / stderr)``: runs the setup steps once in ``work`` (in ``runner_session``) with
     ``shell=False``, then fails closed unless the checked-out commit (tracked files, index, ``HEAD``, ``.factonio/``)
     and the clone's whole `private_clone_snapshot` (every ref, ``shallow``, ``info/grafts``, ``objects/info/``, ...;
     only its private config / hooks / ``info/exclude`` may change) are untouched. ``public`` is
-    ``(worktree_paths, hidden)``."""
+    ``(worktree_paths, hidden)``; ``cache_env`` resolves below the registered checkout's ``approval_key`` cache root."""
     before = private_clone_snapshot(work)
     index_before = setup_index_listing(work)
     res = run_setup_steps(work, plan["steps"], plan["timeout"], cache_env=plan["cache_env"], legacy=plan["legacy"],
-                          runner_session=runner_session)
+                          runner_session=runner_session, approval_key=approval_key)
     setup = normalize_setup_receipt(res)
     raw = [str(res.get("stdout") or ""), str(res.get("stderr") or "")]
     if not setup["ok"] and res["error"]:
@@ -766,7 +767,7 @@ def _checks_in_session(work: Path, sha: str, refs: tuple[str, str, str], plan: O
     why = None
     moved = _base_moved(work, base_ref, base_sha, "the harness runtime session startup")
     if moved is None and plan is not None:  # before Doctor, hooks, probes and gate loosening
-        result["setup"], why, result["_raw_failure_text"] = _run_setup(work, sha, plan, public, session)
+        result["setup"], why, result["_raw_failure_text"] = _run_setup(work, sha, plan, public, session, progress[1])
         moved = _base_moved(work, base_ref, base_sha, "setup_command")
         if why is not None or moved is not None:
             result["setup"] = normalize_setup_receipt({**result["setup"], "status": "fail"})

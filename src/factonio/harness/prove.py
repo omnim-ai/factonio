@@ -733,7 +733,7 @@ def red_head_unapproved(repo_spec: str, root: Path, manifest: Any) -> Optional[s
 
 
 def run_red_setup(wt: Path, base_sha: str, plan: Optional[dict[str, Any]], result: dict[str, Any],
-                  session: Optional[EnvSession] = None) -> bool:
+                  session: Optional[EnvSession] = None, approval_key: Optional[str] = None) -> bool:
     """Run the approved base setup ``plan`` in the pristine base worktree ``wt`` (before the test files are
     overlaid, in ``session``); a setup failure, or a setup that changed a tracked file, the index, ``HEAD``, the
     harness or the clone's `private_clone_snapshot` (e.g. planted a ref), is recorded as an error (never as a red proof) and returns False so the command is not run at the base."""
@@ -742,7 +742,7 @@ def run_red_setup(wt: Path, base_sha: str, plan: Optional[dict[str, Any]], resul
     before = private_clone_snapshot(wt)
     index_before = setup_index_listing(wt)
     res = run_setup_steps(wt, plan["steps"], plan["timeout"], cache_env=plan["cache_env"], legacy=plan["legacy"],
-                          runner_session=session)
+                          runner_session=session, approval_key=approval_key)
     if res["ok"]:
         why = (setup_mutation_error(wt, base_sha, index_before, ((str(wt), os.path.realpath(wt)), ()))
                or private_clone_setup_error(wt, before))
@@ -849,7 +849,7 @@ def _run_base_in_clone(
     startup and setup runs no base command."""
     pinned, base_sha = base
     base_res = None
-    if run_red_setup(wt, base_sha, plan, result, session):
+    if run_red_setup(wt, base_sha, plan, result, session, resolve_approval_key(root)):  # the checkout's cache root
         if resolve_commit(wt, pinned) != base_sha:
             result["errors"].append(f"the pinned base ref {pinned!r} no longer resolves to {base_sha[:12]} after "
                                     "startup and setup: no red proof")

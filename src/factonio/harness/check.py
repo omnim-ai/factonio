@@ -88,7 +88,7 @@ def check_run_hooks(root: Path, info: dict[str, Any], md_hook_errors: list[str],
                                       parallel_hooks=parallel_hooks, approval=approval,
                                       cache_env=effective_stack_metadata(info["manifest"])["cache_env"],
                                       runner_session=session)
-        warnings.extend(hooks_res["warnings"])
+        extend_unique(warnings, hooks_res["warnings"])
         for name in hooks_res["failed_required"]:
             errors.append(f"Required hook {name!r} failed")
     except ValueError as exc:
@@ -118,12 +118,19 @@ def check_manifest(root: Path, info: dict[str, Any], errors: list[str],
     return manifest_errors, globs
 
 
-def check_run_read_only_probes(root: Path, info: dict[str, Any], errors: list[str],
+def extend_unique(warnings: list[str], new: list[str]) -> None:
+    """Append each of ``new`` not already in ``warnings`` (setup, hooks and probes may each report the same cache
+    root fallback)."""
+    warnings.extend(w for w in dict.fromkeys(new) if w not in warnings)
+
+
+def check_run_read_only_probes(root: Path, info: dict[str, Any], errors: list[str], warnings: list[str],
                                approval: Optional[dict[str, Any]] = None, session: Optional[EnvSession] = None
                                ) -> dict[str, Any]:
     probes = run_read_only_probes(root, feature_map=str_feature_map(info["manifest"]), approval=approval,
                                   runner_session=session)
     errors.extend(probes["errors"])
+    extend_unique(warnings, probes["warnings"])
     return probes
 
 
@@ -167,8 +174,8 @@ def session_baseline(root: Path, steps: list[dict[str, Any]]) -> Optional[Sessio
 
 
 def check_run_setup(root: Path, info: dict[str, Any], steps: list[dict[str, Any]], errors: list[str],
-                    session: Optional[EnvSession] = None, baseline: Optional[SessionBaseline] = None
-                    ) -> Optional[dict[str, Any]]:
+                    session: Optional[EnvSession] = None, baseline: Optional[SessionBaseline] = None,
+                    approval: Optional[dict[str, Any]] = None) -> Optional[dict[str, Any]]:
     """Run ``steps`` (approved, before anything else, in ``session``) under the manifest's ``setup_timeout`` and
     effective ``cache_env``; a failure, or a setup that changed the host-side `setup_state_snapshot` ``baseline``
     taken before the session opened (pre-existing edits it left alone are fine), is an error and nothing else runs.
@@ -182,7 +189,8 @@ def check_run_setup(root: Path, info: dict[str, Any], steps: list[dict[str, Any]
                                "label": "setup_steps", "error": SETUP_SNAPSHOT_ERROR}
     else:
         res = run_setup_steps(root, steps, manifest.get("setup_timeout", DEFAULT_SETUP_TIMEOUT),
-                              cache_env=effective_stack_metadata(manifest)["cache_env"], runner_session=session)
+                              cache_env=effective_stack_metadata(manifest)["cache_env"], runner_session=session,
+                              approval=approval)
     if res["ok"] and setup_state_snapshot(root, is_git) != before:
         res = {**res, "ok": False, "status": "fail", "label": "setup_steps", "error": SETUP_MUTATION_ERROR}
     if not res["ok"]:
@@ -207,7 +215,8 @@ def check_execute(root: Path, info: dict[str, Any], runs: tuple[bool, bool, bool
     baseline = session_baseline(root, steps)
     try:  # a non-host startup that tampered with the checkout raises before anything runs (`open_runner_session`)
         with runner_session_scope(root, info["manifest"], runner_session, preflighted=True) as session:
-            out["setup"] = check_run_setup(root, info, steps, errors, session, baseline)
+            out["setup"] = check_run_setup(root, info, steps, errors, session, baseline, opts["approval"])
+            extend_unique(warnings, (out["setup"] or {}).get("warnings") or [])
             if out["setup"] is not None and not out["setup"]["ok"]:
                 return out
             if run_doctor:
@@ -216,7 +225,7 @@ def check_execute(root: Path, info: dict[str, Any], runs: tuple[bool, bool, bool
                 out["hooks"] = check_run_hooks(root, info, opts["md_hook_errors"], errors, warnings, opts["base_ref"],
                                                opts["progress_cb"], opts["parallel_hooks"], opts["approval"], session)
             if run_probes:
-                out["probes"] = check_run_read_only_probes(root, info, errors, opts["approval"], session)
+                out["probes"] = check_run_read_only_probes(root, info, errors, warnings, opts["approval"], session)
     except EnvRunnerError as exc:
         errors.append(RUNTIME_SESSION_ERROR.format(exc))
     return out
