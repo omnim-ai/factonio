@@ -344,7 +344,8 @@ def audit_doc_recommendations(result: dict[str, Any], recs: list[str]) -> None:
         recs.append(
             "Re-prove formal_spec hook(s) "
             + ", ".join(i["name"] for i in result["stale_invariants"])
-            + " against their changed covered files, then bump `sync_commit` to the re-proven commit."
+            + " against their changed covered files, then set `covered_sha256` to the reported `live_covered_sha256`"
+            + " (squash-safe) or bump `sync_commit` to the re-proven commit."
         )
     if result["dead_cover_globs"]:
         recs.append(
@@ -353,7 +354,8 @@ def audit_doc_recommendations(result: dict[str, Any], recs: list[str]) -> None:
         )
     if result["unresolved_sync_commits"]:
         recs.append(
-            "Point `sync_commit` at a commit reachable in this checkout (squash merges rewrite SHAs): "
+            "Point `sync_commit` at a commit reachable in this checkout (squash merges rewrite SHAs), or declare "
+            "`covered_sha256` so it is provenance only: "
             + ", ".join(u["name"] for u in result["unresolved_sync_commits"])
         )
 

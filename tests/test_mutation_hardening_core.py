@@ -3408,5 +3408,44 @@ class TestMechanicalVerifyPublicDiagnosticsHardening(unittest.TestCase):
         self.assertEqual(hs._public_mutation_path(3, (), ()), "[redacted]")
 
 
+
+class TestCoveredSha256Hardening(unittest.TestCase):
+    """`formal_spec.covered_sha256`: strict shape, canonical digest bytes and the freshness decision."""
+
+    DIGEST = "0123456789abcdef" * 4
+
+    def _meta(self, **extra: Any) -> dict[str, Any]:
+        return {"covers": ["a/**"], "sync_commit": "ab" * 20, "bounds": "b", "mutation_proof": {"command": "exit 1"},
+                **extra}
+
+    def test_shape(self):
+        self.assertEqual(hs.validate_formal_spec_meta(self._meta(covered_sha256=self.DIGEST), "h")["covered_sha256"],
+                         self.DIGEST)
+        self.assertNotIn("covered_sha256", hs.validate_formal_spec_meta(self._meta(), "h"))
+        for bad in (5, None, self.DIGEST.upper(), self.DIGEST[1:], self.DIGEST + "\n"):
+            with self.assertRaisesRegex(ValueError, r"^h\.covered_sha256 must be 64 lowercase hex", msg=repr(bad)):
+                hs.validate_formal_spec_meta(self._meta(covered_sha256=bad), "h")
+
+    def test_canonical_digest_bytes(self):
+        import hashlib
+
+        c1, c2 = hashlib.sha256(b"1").hexdigest(), hashlib.sha256(b"2").hexdigest()
+        raw = (b"B\x00120000\x00" + c2.encode() + b"\n" + b"a\x00100644\x00" + c1.encode() + b"\n"
+               + b"\xc3\xa9\x00100755\x00" + c1.encode() + b"\n")
+        entries = [("\u00e9", "100755", c1), ("a", "100644", c1), ("B", "120000", c2)]
+        self.assertEqual(hs.covered_content_digest(entries), hashlib.sha256(raw).hexdigest())
+        self.assertEqual(hs.covered_content_digest(iter(entries[::-1])), hashlib.sha256(raw).hexdigest())
+        self.assertIsNone(hs.covered_content_digest([("a", "040000", c1)]))
+        self.assertIsNone(hs.covered_content_digest([("a", "100644", "x" * 64)]))
+        self.assertEqual([hs.covered_file_mode(m) for m in (0o100644, 0o100700, 0o100070, 0o120777, 0o040755)],
+                         ["100644", "100755", "100644", "120000", None])
+
+    def test_freshness_decision(self):
+        d, other = self.DIGEST, "f" * 64
+        self.assertEqual([hs.covered_digest_fresh(*pair) for pair in ((d, d), (d, other), (d, None), (None, None))],
+                         [True, False, False, False])
+        self.assertIn("covered_sha256", hm.HOOK_META_RE.pattern)
+        self.assertEqual(hm.parse_hook_metadata_md(f"[covered_sha256: `{d}`]"), {"covered_sha256": d})
+
 if __name__ == "__main__":
     unittest.main()

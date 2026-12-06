@@ -198,7 +198,9 @@ def render_impl_verification_contract(
         "A failing required hook or a non-clean audit (gate loosening, uncovered changes, stale formal specs) "
         "blocks the PR. Never loosen a hook, threshold, baseline or `sync_commit` to pass. When you edit a file "
         "matched by a formal spec's `covers` globs, re-check that model and advance its `sync_commit` only after "
-        "the model check, broken-variant proof and trace replay all pass.",
+        "the model check, broken-variant proof and trace replay all pass. A spec declaring `covered_sha256` is "
+        "fresh only while it equals the `live_covered_sha256` that `harness check --json` reports: set it to that "
+        "value in the same step.",
     ]
     rendered = "\n".join(lines) + "\n"
     return "" if contains_holdout_reference(rendered) else rendered

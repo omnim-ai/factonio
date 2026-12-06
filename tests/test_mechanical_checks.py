@@ -1177,8 +1177,165 @@ class TestHyphenatedCheckout(unittest.TestCase):
             self.assertTrue(chk["valid"], chk["errors"])
 
 
+def _spec_digest(repo: Path, paths: list[str]) -> str:
+    """`covered_sha256` computed independently from the spec: sha256 over `path NUL mode NUL sha256(content) LF`,
+    sorted by the path's UTF-8 bytes (a symlink's content is its target)."""
+    import hashlib
+    import stat
+
+    lines = []
+    for rel in sorted(paths, key=lambda p: p.encode()):
+        st = os.lstat(repo / rel)
+        if stat.S_ISLNK(st.st_mode):
+            mode, data = "120000", os.fsencode(os.readlink(repo / rel))
+        else:
+            mode, data = ("100755" if st.st_mode & stat.S_IXUSR else "100644"), (repo / rel).read_bytes()
+        lines.append(f"{rel}\0{mode}\0{hashlib.sha256(data).hexdigest()}\n".encode())
+    return hashlib.sha256(b"".join(lines)).hexdigest()
+
+
+def _digest_repo(home: Path, *, optional: bool = False) -> tuple[Path, str, str]:
+    """A repo whose committed `formal_spec` covers `api/**` with `covered_sha256` = the live digest; returns
+    ``(repo, head, digest)``."""
+    from factonio.harness import bootstrap_verify_harness
+    from tests.test_verify_harness import _formal, _git
+
+    repo = _make_repo(home)
+    _write(repo, "api/util.py", "y = 2\n")
+    initial = _commit_all(repo, "util")
+    digest = _spec_digest(repo, ["api/server.py", "api/util.py"])
+    hook = _formal("model", ["api/**"], initial, covered_sha256=digest, optional=optional)
+    bootstrap_verify_harness(str(repo), hooks=[hook])
+    head = _commit_all(repo, "harness")
+    _git(repo, "tag", "base")
+    return repo, head, digest
+
+
+def _model_entry(chk: dict[str, Any]) -> dict[str, Any]:
+    return {e["name"]: e for e in chk["formal_invariants"]["invariants"]}["model"]
+
+
+class TestCoveredDigestFreshness(unittest.TestCase):
+    """`covered_sha256` alone decides `formal_spec` freshness, live and at a commit, and fails closed."""
+
+    def test_canonical_digest_is_order_independent_and_fail_closed(self):
+        import hashlib
+
+        from factonio.harness.schema import covered_content_digest, covered_digest_fresh, covered_file_mode
+
+        a, b = hashlib.sha256(b"a").hexdigest(), hashlib.sha256(b"b").hexdigest()
+        entries = [("z.py", "100644", a), ("\u00e9.py", "100755", b), ("Z.py", "120000", a)]
+        expected = hashlib.sha256(b"".join(
+            p.encode() + b"\0" + m.encode() + b"\0" + h.encode() + b"\n"
+            for p, m, h in sorted(entries, key=lambda e: e[0].encode()))).hexdigest()
+        self.assertEqual(covered_content_digest(entries), expected)
+        self.assertEqual(covered_content_digest(reversed(entries)), expected)
+        self.assertEqual(covered_content_digest([]), hashlib.sha256(b"").hexdigest())
+        for bad in (("x", "040000", a), ("x", "160000", a), ("x", "100644", a.upper()), ("x", "100644", a[:-1])):
+            self.assertIsNone(covered_content_digest([entries[0], bad]), bad)
+        self.assertEqual([covered_file_mode(m) for m in (0o100644, 0o100744, 0o100600, 0o120777, 0o040755, 0o010644)],
+                         ["100644", "100755", "100644", "120000", None, None])
+        self.assertTrue(covered_digest_fresh(a, a))
+        self.assertFalse(covered_digest_fresh(a, b))
+        self.assertFalse(covered_digest_fresh(None, None))
+
+    def test_every_covered_change_class_is_stale_live_and_at_the_commit(self):
+        from factonio.harness import audit_harness, check_formal_specs_at_commit, check_harness
+        from tests.test_verify_harness import _git
+
+        def chmod_x(repo: Path) -> None:
+            (repo / "api/util.py").chmod(0o755)
+
+        def symlink_swap(repo: Path) -> None:
+            (repo / "api/util.py").unlink()
+            (repo / "api/util.py").symlink_to("server.py")
+
+        mutations = {
+            "edit": lambda repo: _write(repo, "api/util.py", "y = 3\n"),
+            "add": lambda repo: _write(repo, "api/new.py", "z = 1\n"),
+            "delete": lambda repo: (repo / "api/util.py").unlink(),
+            "chmod": chmod_x,
+            "symlink": symlink_swap,
+        }
+        with isolated_hermes_home() as home:
+            repo, head, digest = _digest_repo(home)
+            chk = check_harness(str(repo))
+            self.assertTrue(chk["valid"], chk["errors"])
+            entry = _model_entry(chk)
+            self.assertEqual((entry["status"], entry["sync_source"], entry["covered_sha256"],
+                              entry["live_covered_sha256"]), ("in_sync", "covered_sha256", digest, digest))
+            self.assertEqual(check_formal_specs_at_commit(repo, "HEAD")["ok"], True)
+            audit = audit_harness(str(repo))
+            self.assertEqual(audit["formal_invariants"]["invariants"][0]["live_covered_sha256"], digest)
+            for label, mutate in mutations.items():
+                with self.subTest(label):
+                    _git(repo, "reset", "-q", "--hard", "base")
+                    _git(repo, "clean", "-qfd")
+                    mutate(repo)
+                    live = _spec_digest(repo, [p for p in ("api/server.py", "api/util.py", "api/new.py")
+                                               if os.path.lexists(repo / p)])
+                    self.assertNotEqual(live, digest)
+                    chk = check_harness(str(repo))
+                    self.assertFalse(chk["valid"])
+                    entry = _model_entry(chk)
+                    self.assertEqual((entry["status"], entry["live_covered_sha256"]), ("stale", live))
+                    self.assertEqual(chk["formal_invariants"]["unresolved_sync_commits"], [])
+                    msg = [e for e in chk["errors"] if e.startswith("Stale required formal_spec 'model'")]
+                    self.assertEqual(len(msg), 1, chk["errors"])
+                    self.assertIn(f"no longer match covered_sha256 {digest[:12]}: ", msg[0])
+                    self.assertTrue(msg[0].endswith(f"; re-prove it and set covered_sha256 to {live}"), msg[0])
+                    committed = _commit_all(repo, label)
+                    at = check_formal_specs_at_commit(repo, committed)
+                    self.assertFalse(at["ok"])
+                    self.assertEqual(at["stale_formal_specs"][0]["live_covered_sha256"], live)
+                    self.assertTrue(at["findings"][0].endswith(f"set covered_sha256 to {live}"), at["findings"])
+            _git(repo, "reset", "-q", "--hard", "base")
+            self.assertEqual(check_formal_specs_at_commit(repo, "HEAD")["ok"], True)
+
+    def test_unreadable_covered_file_and_optional_specs(self):
+        from factonio.harness import check_harness
+
+        with isolated_hermes_home() as home:
+            repo, _, _ = _digest_repo(home, optional=True)
+            _write(repo, "api/util.py", "y = 3\n")
+            chk = check_harness(str(repo))
+            self.assertTrue(chk["valid"], chk["errors"])
+            self.assertEqual(_model_entry(chk)["status"], "stale")
+            self.assertTrue(any(w.startswith("Stale optional formal_spec 'model': covered file(s) no longer match")
+                                for w in chk["warnings"]), chk["warnings"])
+        if os.geteuid() == 0:
+            self.skipTest("root reads mode-000 files")
+        with isolated_hermes_home() as home:
+            repo, _, _ = _digest_repo(home)
+            (repo / "api/util.py").chmod(0)
+            try:
+                chk = check_harness(str(repo))
+            finally:
+                (repo / "api/util.py").chmod(0o644)
+            entry = _model_entry(chk)
+            self.assertEqual((chk["valid"], entry["status"], entry["live_covered_sha256"]), (False, "stale", None))
+            self.assertTrue(any("not a regular file or symlink" in e for e in chk["errors"]), chk["errors"])
+
+    def test_invalid_covered_sha256_is_a_manifest_error_and_nothing_runs(self):
+        from factonio.harness import check_harness
+
+        with isolated_hermes_home() as home:
+            repo, _, digest = _digest_repo(home)
+            path = repo / ".factonio" / "harness.json"
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            marker = home / "ran"
+            manifest["hooks"][0].update(covered_sha256=digest.upper(), command=_marker_script(marker))
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            approve_test_repo(repo)
+            chk = check_harness(str(repo), run_hooks=True)
+            self.assertFalse(chk["valid"])
+            self.assertTrue(any("covered_sha256 must be 64 lowercase hex" in e for e in chk["errors"]), chk["errors"])
+            self.assertFalse(marker.exists())
+
+
 class TestSquashMergeProvenance(unittest.TestCase):
-    """`verified_commit` receipts are provenance (a squash merge may orphan them); `sync_commit` must resolve."""
+    """`verified_commit` receipts are provenance (a squash merge may orphan them); `sync_commit` must resolve unless
+    `covered_sha256` is declared, which makes it provenance too."""
 
     def _repo(self, home: Path, *, sync: str) -> tuple[Path, str, str]:
         from factonio.harness import bootstrap_verify_harness
@@ -1232,6 +1389,47 @@ class TestSquashMergeProvenance(unittest.TestCase):
             self.assertEqual((audit["drifted"], audit["drift_classification"]["classification"]), (True, "harness_gap"))
             self.assertEqual(audit["unresolved_sync_commits"], [{"name": "model", "sync_commit": "d" * 40}])
             self.assertNotIn(orphan, json.dumps(audit["unresolved_sync_commits"]))
+
+    def test_squash_merged_and_gc_pruned_sync_commit_is_provenance_with_covered_sha256(self):
+        from factonio.harness import audit_harness, bootstrap_verify_harness, check_formal_specs_at_commit, check_harness
+        from tests.test_verify_harness import _formal, _git
+
+        with isolated_hermes_home() as home:
+            repo = _make_repo(home)
+            _git(repo, "checkout", "-q", "-b", "feature")
+            _write(repo, "api/server.py", "def items():\n    return [1]\n")
+            proof = _commit_all(repo, "covered change, re-proven here")
+            digest = _spec_digest(repo, ["api/server.py"])
+            bootstrap_verify_harness(str(repo), hooks=[_formal("model", ["api/**"], proof, covered_sha256=digest)])
+            _commit_all(repo, "harness: covered_sha256 + sync_commit")
+            _git(repo, "checkout", "-q", "main")
+            _git(repo, "merge", "-q", "--squash", "feature")
+            _commit_all(repo, "squash merge")
+            _git(repo, "branch", "-q", "-D", "feature")
+            _git(repo, "reflog", "expire", "--expire=now", "--all")
+            _git(repo, "gc", "-q", "--prune=now")
+            self.assertNotEqual(subprocess.run(["git", "cat-file", "-e", f"{proof}^{{commit}}"], cwd=repo,
+                                               capture_output=True, check=False).returncode, 0)
+            chk = check_harness(str(repo))
+            self.assertTrue(chk["valid"], chk["errors"])
+            self.assertEqual(chk["warnings"], [], chk["warnings"])
+            self.assertEqual(chk["formal_invariants"]["unresolved_sync_commits"], [])
+            entry = _model_entry(chk)
+            self.assertEqual((entry["status"], entry["sync_commit"], entry["base_commit"]), ("in_sync", proof, None))
+            at = check_formal_specs_at_commit(repo, "HEAD")
+            self.assertEqual((at["ok"], at["unresolved_sync_commits"], at["findings"]), (True, [], []))
+            audit = audit_harness(str(repo))
+            self.assertEqual((audit["drifted"], audit["severity"], audit["unresolved_sync_commits"]),
+                             (False, "clean", []), audit)
+            # Without covered_sha256 the same orphaned sync_commit still fails closed (backward compatible).
+            path = repo / ".factonio" / "harness.json"
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            del manifest["hooks"][0]["covered_sha256"]
+            path.write_text(json.dumps(manifest), encoding="utf-8")
+            chk = check_harness(str(repo))
+            self.assertEqual(chk["formal_invariants"]["unresolved_sync_commits"], [{"name": "model", "sync_commit": proof}])
+            self.assertIsNone(_model_entry(chk)["covered_sha256"])
+            self.assertEqual(_model_entry(chk)["live_covered_sha256"], digest)
 
 
 if __name__ == "__main__":

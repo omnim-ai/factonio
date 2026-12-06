@@ -23,10 +23,12 @@ from .runtime import (
     head_commit,
     is_git_repo_path,
     is_real_file_under,
+    location_free_env,
     resolve_commit,
     UNREADABLE_HARNESS_ERROR,
 )
 from .schema import (
+    COVERED_FILE_MODES,
     FORMAL_SPEC_META_KEYS,
     GATE_LIST_KEYS,
     HARNESS_DIR_NAME,
@@ -35,6 +37,9 @@ from .schema import (
     any_match,
     concrete_prefix_match,
     could_prefix_match,
+    covered_content_digest,
+    covered_digest_fresh,
+    covered_file_mode,
     formal_spec_hooks,
     frozen_baseline_globs,
     glob_matches,
@@ -112,20 +117,27 @@ def _audit_one_formal_hook(root: Path, hook: dict[str, Any], cover_globs: list[s
                            harness_base: Optional[str], harness_base_source: Optional[str], is_git: bool,
                            changed_cache: dict[str, list[str]], hidden_probe: dict[str, Optional[list[str]]],
                            result: dict[str, Any]) -> None:
-    """Record one `formal_spec` hook's entry, dead `covers` globs and freshness in ``result``."""
+    """Record one `formal_spec` hook's entry, dead `covers` globs and freshness in ``result``. A declared
+    `covered_sha256` alone decides freshness (its `sync_commit` is provenance only and never resolved)."""
     name = str(hook.get("name") or "").strip()
     covers = [c.strip() for c in hook["covers"]]
     raw_sync = hook.get("sync_commit")
     declared = raw_sync.strip() if isinstance(raw_sync, str) and raw_sync.strip() else None
+    covered = covered_inventory(root, covers, files, is_git, hidden_probe)
     entry: dict[str, Any] = {
         "name": name, "covers": covers, "sync_commit": declared, "sync_source": None, "base_commit": None,
         "changed_files": [], "optional": bool(hook.get("optional", False)), "status": "unchecked",
+        "covered_sha256": hook.get("covered_sha256"),
+        "live_covered_sha256": None if covered is None else live_covered_digest(root, covered),
     }
     result["invariants"].append(entry)
     for glob in covers:
         if not any(glob_matches(glob, f) for f in files):
             result["dead_cover_globs"].append({"hook": name, "glob": glob})
             result["errors"].append(f"formal_spec {name!r} covers glob `{glob}` matches no files")
+    if entry["covered_sha256"] is not None:
+        _digest_freshness(result, entry, covered or [])
+        return
     sha = _formal_entry_base(root, entry, harness_base, harness_base_source, is_git, result)
     if sha is None:
         return
@@ -135,9 +147,69 @@ def _audit_one_formal_hook(root: Path, hook: dict[str, Any], cover_globs: list[s
     entry["changed_files"] = hits
     entry["status"] = "stale" if hits else "in_sync"
     if hits:
-        result["stale_formal_specs"].append({k: entry[k] for k in ("name", "sync_commit", "sync_source", "covers",
-                                                                   "changed_files", "optional")})
-        stale_formal_spec_message(result, entry)
+        _record_stale(result, entry)
+
+
+def _digest_freshness(result: dict[str, Any], entry: dict[str, Any], covered: list[str]) -> None:
+    fresh = covered_digest_fresh(entry["covered_sha256"], entry["live_covered_sha256"])
+    entry.update(sync_source="covered_sha256", status="in_sync" if fresh else "stale",
+                 changed_files=[] if fresh else covered)
+    if not fresh:
+        _record_stale(result, entry)
+
+
+def covered_inventory(root: Path, covers: list[str], files: list[str], is_git: bool,
+                      cache: dict[str, Optional[list[str]]]) -> Optional[list[str]]:
+    """The live paths ``covers`` matches (`live_inventory`, listed once per audit in ``cache``)."""
+    if "inventory" not in cache:
+        cache["inventory"] = live_inventory(root, files, is_git)
+    inventory = cache["inventory"]
+    return None if inventory is None else [p for p in inventory if any_match(covers, p)]
+
+
+def _record_stale(result: dict[str, Any], entry: dict[str, Any]) -> None:
+    result["stale_formal_specs"].append({k: entry[k] for k in ("name", "sync_commit", "sync_source", "covers",
+                                                               "changed_files", "optional")})
+    stale_formal_spec_message(result, entry)
+
+
+def live_inventory(root: Path, files: list[str], is_git: bool) -> Optional[list[str]]:
+    """Every tracked + untracked non-ignored path present on disk (`lexists`, so a dangling symlink counts) for
+    `covered_sha256`; a non-git tree uses ``files``. None when `git ls-files` fails (digests fail closed)."""
+    if not is_git:
+        return sorted(files)
+    proc = facade()._git_ro(root, ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], timeout=60)
+    if proc.returncode != 0:
+        return None
+    return sorted({rel for rel in proc.stdout.split("\0") if rel and os.path.lexists(root / rel)})
+
+
+def live_covered_digest(root: Path, covered: list[str]) -> Optional[str]:
+    """`covered_content_digest` of the live ``covered`` paths; None (fail closed) when any one is reached through a
+    symlinked directory, is not a regular file or symlink, or cannot be read."""
+    entries: list[tuple[str, str, str]] = []
+    for rel in covered:
+        entry = live_covered_entry(root, rel)
+        if entry is None:
+            return None
+        entries.append(entry)
+    return covered_content_digest(entries)
+
+
+def live_covered_entry(root: Path, rel: str) -> Optional[tuple[str, str, str]]:
+    if not is_real_file_under(root, rel, leaf=lambda mode: covered_file_mode(mode) is not None):
+        return None
+    path = root / rel
+    try:
+        if covered_file_mode(os.lstat(path).st_mode) == "120000":
+            return rel, "120000", hashlib.sha256(os.fsencode(os.readlink(path))).hexdigest()
+        # O_NOFOLLOW / O_NONBLOCK: a path swapped for a symlink or FIFO after `lstat` never blocks or escapes.
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+        with os.fdopen(fd, "rb") as fh:
+            mode = covered_file_mode(os.fstat(fh.fileno()).st_mode)
+            return None if mode is None else (rel, mode, hashlib.sha256(fh.read()).hexdigest())
+    except OSError:
+        return None
 
 
 def _formal_entry_base(root: Path, entry: dict[str, Any], harness_base: Optional[str],
@@ -227,6 +299,14 @@ def hidden_changes(root: Path, sha: str, hidden: list[str], covers: list[str]) -
 
 def stale_formal_spec_message(result: dict[str, Any], entry: dict[str, Any]) -> None:
     files = ", ".join(entry["changed_files"][:5])
+    if entry["sync_source"] == "covered_sha256":
+        live = entry["live_covered_sha256"]
+        msg = (f"Stale {'optional' if entry['optional'] else 'required'} formal_spec {entry['name']!r}: covered "
+               f"file(s) no longer match covered_sha256 {str(entry['covered_sha256'])[:12]}: {files}; "
+               + (f"re-prove it and set covered_sha256 to {live}" if live else
+                  "a covered path is unlistable, unreadable or not a regular file or symlink"))
+        result["warnings" if entry["optional"] else "errors"].append(msg)
+        return
     since = str(entry["sync_commit"] or "")[:12]
     if entry["optional"]:
         result["warnings"].append(
@@ -311,6 +391,56 @@ def committed_tree(root: Path, ref: str) -> Optional[dict[str, tuple[str, str]]]
         if sep and len(fields) == 3 and fields[1] == "blob":
             tree[rel] = (fields[0], fields[2])
     return tree
+
+
+def committed_covered_digest(root: Path, ref: str, covers: list[str]) -> tuple[Optional[str], list[str]]:
+    """``(covered_content_digest, covered paths)`` of the committed tree at ``ref`` (`ls-tree` + one
+    `cat-file --batch`, read-only); the digest is None (fail closed) when the tree or a blob cannot be read or a
+    covered entry is not a regular-file or symlink blob (e.g. a submodule)."""
+    proc = facade()._git_ro(root, ["ls-tree", "-r", "-z", "--full-tree", ref], timeout=60)
+    if proc.returncode != 0:
+        return None, []
+    rows: list[tuple[str, str, str, str]] = []
+    for rec in proc.stdout.split("\0"):
+        meta, sep, rel = rec.partition("\t")
+        fields = meta.split(" ")
+        if sep and len(fields) == 3 and any_match(covers, rel):
+            rows.append((rel, fields[0], fields[1], fields[2]))
+    covered = sorted(rel for rel, *_ in rows)
+    if any(kind != "blob" or mode not in COVERED_FILE_MODES for _, mode, kind, _ in rows):
+        return None, covered
+    blobs = cat_file_blobs(root, [oid for *_, oid in rows])
+    if blobs is None:
+        return None, covered
+    return covered_content_digest((rel, mode, hashlib.sha256(blobs[oid]).hexdigest())
+                                  for rel, mode, _, oid in rows), covered
+
+
+def cat_file_blobs(root: Path, oids: list[str]) -> Optional[dict[str, bytes]]:
+    """oid -> content of every blob in ``oids`` via one `git cat-file --batch`; None when any is missing, not a
+    blob, or the output does not parse exactly."""
+    unique = list(dict.fromkeys(oids))
+    if not unique:
+        return {}
+    proc = facade().run_git(["--no-optional-locks", "cat-file", "--batch"], cwd=root, text=False, timeout=60,
+                            input_text="".join(f"{oid}\n" for oid in unique).encode(), capture_errors=True,
+                            env=location_free_env())
+    if proc.returncode != 0:
+        return None
+    data: bytes = proc.stdout
+    out: dict[str, bytes] = {}
+    pos = 0
+    for oid in unique:
+        nl = data.find(b"\n", pos)
+        header = data[pos:nl].split(b" ") if nl >= 0 else []
+        if len(header) != 3 or header[0] != oid.encode() or header[1] != b"blob" or not header[2].isdigit():
+            return None
+        end = nl + 1 + int(header[2])
+        if data[end:end + 1] != b"\n":
+            return None
+        out[oid] = data[nl + 1:end]
+        pos = end + 1
+    return out if pos == len(data) else None
 
 
 def live_regular_oid(root: Path, rel: str, oid_len: int) -> Optional[str]:
@@ -1070,7 +1200,7 @@ def formal_spec_findings_at(root: Path, head: str, hook: dict[str, Any],
                              tree: Optional[dict[str, tuple[str, str]]], out: dict[str, Any]) -> None:
     name = str(hook.get("name") or "").strip()
     label = f"formal_spec {name!r}"
-    present = {k: hook[k] for k in FORMAL_SPEC_META_KEYS if hook.get(k) is not None}
+    present = {k: hook[k] for k in (*FORMAL_SPEC_META_KEYS, "covered_sha256") if hook.get(k) is not None}
     try:
         meta = validate_formal_spec_meta(present, label)
     except ValueError as exc:
@@ -1084,6 +1214,9 @@ def formal_spec_findings_at(root: Path, head: str, hook: dict[str, Any],
         if not any(glob_matches(glob, rel) for rel in tree):
             out["dead_cover_globs"].append({"hook": name, "glob": glob})
             out["findings"].append(f"{label} covers glob `{glob}` matches no file at {head[:12]}")
+    if "covered_sha256" in meta:
+        digest_findings_at(root, head, name, meta, out)
+        return
     sync_sha = resolve_commit(root, sync)
     if not sync_sha:
         out["unresolved_sync_commits"].append({"name": name, "sync_commit": sync})
@@ -1099,6 +1232,23 @@ def formal_spec_findings_at(root: Path, head: str, hook: dict[str, Any],
                                           "changed_files": hits})
         out["findings"].append(f"Stale required {label}: covered file(s) changed since sync_commit "
                                f"{sync_sha[:12]}: {', '.join(hits[:5])}")
+
+
+def digest_findings_at(root: Path, head: str, name: str, meta: dict[str, Any], out: dict[str, Any]) -> None:
+    """A `covered_sha256` spec at ``head``: stale unless the committed covered tree hashes to it (`sync_commit` is
+    provenance only and never resolved)."""
+    declared, covers = meta["covered_sha256"], meta["covers"]
+    live, covered = committed_covered_digest(root, head, covers)
+    if covered_digest_fresh(declared, live):
+        return
+    out["stale_formal_specs"].append({"name": name, "sync_commit": meta["sync_commit"], "covers": covers,
+                                      "changed_files": covered, "covered_sha256": declared,
+                                      "live_covered_sha256": live})
+    out["findings"].append(
+        f"Stale required formal_spec {name!r}: covered file(s) at {head[:12]} no longer match covered_sha256 "
+        f"{declared[:12]}: {', '.join(covered[:5])}; "
+        + (f"re-prove it and set covered_sha256 to {live}" if live else
+           "a covered path is unreadable or not a regular file or symlink"))
 
 
 def noncanonical_kind_findings(hooks: list[Any], head: str) -> list[str]:

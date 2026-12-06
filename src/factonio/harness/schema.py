@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import copy
 import functools
+import hashlib
 import json
 import math
 import os
 import posixpath
 import re
+import stat
 from typing import Any, Callable, Iterable, Mapping, Optional, Sequence, TypeGuard
 
 from ..foundation.registries import validate_report_config, validate_runtime_config
@@ -422,8 +424,9 @@ def hook_report_version_errors(manifest: Any, hooks: Any, label: str = "hooks") 
 # Per-kind hook metadata: `formal_spec` hooks require all four FORMAL_SPEC_META_KEYS; `visual_diff` hooks may
 # declare frozen baselines and a declarative threshold. Each key is rejected on every other kind.
 FORMAL_SPEC_META_KEYS: tuple[str, ...] = ("covers", "sync_commit", "bounds", "mutation_proof")
-# Optional `formal_spec` metadata: the repo-relative trace config replayed by `harness verify-trace`.
-FORMAL_SPEC_OPTIONAL_META_KEYS: tuple[str, ...] = ("trace_config",)
+# Optional `formal_spec` metadata: the repo-relative trace config replayed by `harness verify-trace`, and the
+# squash-safe `covered_content_digest` of the covered files (when set, it alone decides freshness).
+FORMAL_SPEC_OPTIONAL_META_KEYS: tuple[str, ...] = ("trace_config", "covered_sha256")
 VISUAL_META_KEYS: tuple[str, ...] = ("baseline_paths", "frozen_baseline", "max_diff")
 # `code_health` hooks may declare CRAP / clone thresholds and their changed-file scope (exported as FACTONIO_*).
 CODE_HEALTH_META_KEYS: tuple[str, ...] = ("max_crap", "max_clone_percent", "changed_only")
@@ -442,8 +445,7 @@ META_OWNERS: dict[str, tuple[str, ...]] = {
     **{k: ("code_health",) for k in CODE_HEALTH_META_KEYS}, **{k: ("mutation",) for k in MUTATION_META_KEYS},
     "changed_only": ("code_health", "mutation"),
 }
-EXPLICIT_NULL_META = frozenset({"max_diff", *FORMAL_SPEC_OPTIONAL_META_KEYS, *CODE_HEALTH_META_KEYS,
-                                 *MUTATION_META_KEYS})
+EXPLICIT_NULL_META = frozenset({"max_diff", "trace_config", *CODE_HEALTH_META_KEYS, *MUTATION_META_KEYS})
 MUTATION_PROOF_KEYS: tuple[str, ...] = ("command", "verified_commit", "verified_at", "exit_code")
 
 
@@ -629,7 +631,45 @@ def validate_formal_spec_meta(present: dict[str, Any], label: str) -> dict[str, 
     }
     if "trace_config" in present:
         meta["trace_config"] = validate_repo_file_path(present["trace_config"], f"{label}.trace_config")
+    if "covered_sha256" in present:
+        digest = present["covered_sha256"]
+        if not isinstance(digest, str) or not COVERED_SHA256_RE.fullmatch(digest):
+            raise ValueError(f"{label}.covered_sha256 must be 64 lowercase hex characters (the covered-content "
+                             f"digest); got {digest!r}")
+        meta["covered_sha256"] = digest
     return meta
+
+
+COVERED_SHA256_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
+COVERED_FILE_MODES = frozenset({"100644", "100755", "120000"})
+
+
+def covered_file_mode(st_mode: int) -> Optional[str]:
+    """The git file mode of a covered path's `lstat` mode: `120000` symlink, `100755` when the owner exec bit is
+    set, else `100644`; None for anything else (directory, FIFO, device, socket)."""
+    if stat.S_ISLNK(st_mode):
+        return "120000"
+    if stat.S_ISREG(st_mode):
+        return "100755" if st_mode & stat.S_IXUSR else "100644"
+    return None
+
+
+def covered_content_digest(entries: Iterable[tuple[str, str, str]]) -> Optional[str]:
+    """The canonical `covered_sha256` of ``(path, mode, sha256hex(content))`` entries (a symlink's content is its
+    target bytes): sha256 over ``path NUL mode NUL content-sha256 LF`` per entry, sorted by the path's UTF-8
+    bytes. None (fail closed) when any mode is not 100644/100755/120000 or a content hash is malformed."""
+    lines: list[tuple[bytes, bytes]] = []
+    for path, mode, content_sha in entries:
+        if mode not in COVERED_FILE_MODES or not COVERED_SHA256_RE.fullmatch(content_sha):
+            return None
+        raw = path.encode("utf-8", "surrogateescape")
+        lines.append((raw, raw + b"\0" + mode.encode() + b"\0" + content_sha.encode() + b"\n"))
+    return hashlib.sha256(b"".join(line for _, line in sorted(lines))).hexdigest()
+
+
+def covered_digest_fresh(declared: Any, live: Optional[str]) -> bool:
+    """A `covered_sha256` spec is fresh iff the live digest was computed and equals the declared one."""
+    return live is not None and live == declared
 
 
 def validate_visual_meta(present: dict[str, Any], label: str) -> dict[str, Any]:
