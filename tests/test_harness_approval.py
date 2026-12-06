@@ -620,6 +620,41 @@ class TestEnforcement(unittest.TestCase):
             self.assertEqual(_markers(marks), ["hook"])
             self.assertEqual(sessions["opened"], [repo])  # only the approved run opened a (mise) session
 
+    def test_v3_cache_env_null_unsets_the_pack_default_and_every_null_edit_needs_re_approval(self):
+        from factonio import harness
+        from factonio.harness.schema import migrate_manifest_v2_to_v3
+
+        with isolated_hermes_home() as home:
+            marks = home / "m"
+            repo = _harness_repo(home, marks)
+            path = repo / ".factonio" / "harness.json"
+            dump = f"import json, os; json.dump(dict(os.environ), open({str(marks / 'env.json')!r}, 'w'))"
+            v3 = migrate_manifest_v2_to_v3(json.loads(path.read_text(encoding="utf-8")))
+            v3["hooks"][0]["command"] = shlex.join([sys.executable, "-c", dump])
+            base = {**v3, "stack": ["rust"]}
+            path.write_text(json.dumps(base), encoding="utf-8")
+            base_sha = _commit_all(repo, "rust stack")
+            opted = {**base, "cache_env": {"CARGO_TARGET_DIR": None}}
+            path.write_text(json.dumps(opted), encoding="utf-8")
+            gate = harness.detect_harness_gate_loosening(repo, base_sha)  # environment, guarded by the digest only
+            self.assertEqual((gate["loosened"], gate["findings"]), (False, []))
+            _commit_all(repo, "opt out of CARGO_TARGET_DIR")
+            approve_test_repo(repo)
+            with mock.patch.dict(os.environ, {"CARGO_TARGET_DIR": "/host/target"}):
+                self.assertTrue(harness.run_harness_hooks(repo)["ok"])
+            env = json.loads((marks / "env.json").read_text(encoding="utf-8"))
+            self.assertNotIn("CARGO_TARGET_DIR", env)  # unset: neither "" nor the host's value
+            variants = [base, opted, {**base, "cache_env": {}},
+                        {**base, "cache_env": {"CARGO_TARGET_DIR": "{cache_dir}/t"}},
+                        {**base, "cache_env": {"CARGO_TARGET_DIR": None, "UNSET_DIR": None}}]
+            digests = [harness.compute_harness_command_digest(v)[0] for v in variants]
+            self.assertEqual(len(set(digests)), len(variants))  # {"KEY": null} is not an absent key
+            for edited in variants[2:] + [base]:
+                path.write_text(json.dumps(edited), encoding="utf-8")
+                with self.subTest(cache_env=edited.get("cache_env")), self.assertRaises(harness.HarnessApprovalError):
+                    harness.run_harness_hooks(repo)
+            self.assertEqual(_markers(marks), ["env.json"])
+
     def test_held_approval_verdicts_still_require_the_active_runtime(self):
         """`_recheck` of a verdict a caller already holds covers the live ``runtime`` at every direct entrypoint."""
         from factonio import harness

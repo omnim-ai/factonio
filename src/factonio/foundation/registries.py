@@ -15,7 +15,10 @@ from .ports import (
     EnvRunner, EnvRunnerConfig, FormalBackend, FormalBackendConfig, ForgeAdapter, ReportConfig, ReportParser,
     ReportThreshold, StackHookDefault, StackPack as StackPack, is_report_bound,
 )
-from .validators import is_local_only_entry, validate_cache_env, validate_regenerable_dirs, validate_runner_rel_path
+from .validators import (
+    is_local_only_entry, validate_cache_env, validate_manifest_cache_env, validate_regenerable_dirs,
+    validate_runner_rel_path,
+)
 # `harness_profiles` (Pure Core, one consumer) reaches Foundation only through this module, so the Stable
 # Dependencies check keeps it at a single efferent component: it imports these names from here.
 from .vocabulary import CAPABILITY_CATEGORIES, FORGE_IDS, HOOK_KINDS, QUINT_RUN_COMMAND as QUINT_RUN_COMMAND, scrub_public
@@ -157,7 +160,8 @@ def merge_stack_pack_metadata(stack_ids: Iterable[str], manifest: Optional[Mappi
     """Effective ``{cache_env, regenerable_dirs}`` of the registered packs ``stack_ids`` plus a Harness ``manifest``.
 
     Pack ``cache_env`` defaults merge in stack order (the first pack declaring a name wins) and every manifest
-    ``cache_env`` entry overrides them; ``regenerable_dirs`` is the sorted union of the manifest's and the packs'.
+    ``cache_env`` entry overrides them (a ``null`` entry drops that name); ``regenerable_dirs`` is the sorted union
+    of the manifest's and the packs'.
     A manifest key that is present is validated even when ``null``; an unregistered stack id raises."""
     manifest = manifest or {}
     cache_env: dict[str, str] = {}
@@ -167,7 +171,11 @@ def merge_stack_pack_metadata(stack_ids: Iterable[str], manifest: Optional[Mappi
             cache_env.setdefault(key, template)
         dirs.update(pack.regenerable_dirs)
     if "cache_env" in manifest:
-        cache_env.update(validate_cache_env(manifest["cache_env"]))
+        for key, value in validate_manifest_cache_env(manifest["cache_env"]).items():
+            if value is None:
+                cache_env.pop(key, None)
+            else:
+                cache_env[key] = value
     if "regenerable_dirs" in manifest:
         dirs.update(validate_regenerable_dirs(manifest["regenerable_dirs"]))
     return {"cache_env": cache_env, "regenerable_dirs": sorted(dirs)}
