@@ -170,7 +170,8 @@ def record_spawn_verify(ctx: dict[str, Any], *, why: str, evidence: dict[str, An
         why=why,
         evidence={"pr_number": ctx["pr"], **ctx["target_info"], **evidence, **ctx.get("mv_evidence", {}),
                   "harness_present": ctx["harness_present"],
-                  **acceptance_result(ctx["acceptance_path"]), **unit_field(ctx.get("unit"))},
+                  **({} if ctx["acceptance_path"] is None else {"acceptance_contract": True}),
+                  **unit_field(ctx.get("unit"))},
         result="spawned",
     )
 

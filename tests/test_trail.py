@@ -1914,5 +1914,84 @@ class TestSingleSnapshotAndUnwindowedReads(unittest.TestCase):
                 trail.query_decisions_by_name("spawn_verify")
 
 
+# Shared host-path fixture (mirrored by `src/desktop/pure/barrier.test.ts`): (evidence value, is a host path).
+HOST_PATH_CASES: tuple[tuple[str, bool], ...] = (
+    ("/home/u/.hermes/plugin-data/x.md", True), ("/", True), ("~/a", True), ("~\\a", True), ("C:\\x", True),
+    ("d:/x", True), (" /tmp/a", True), ("see /Users/a/b", True), ("x (/var/y)", True), ("a=~/q", True),
+    ("plugin-data/runs", True), ("X/.HERMES", True), ("hermes_home", True), ("hermes-home", True),
+    ("a...b", False), ("3f80d2a..a0d89dd", False), ("GET /cards", False), ("feat/x", False), ("acme/api", False),
+    ("", False), ("..", False), ("home/u", False), ("panel (a/b) disagreed...", False),
+)
+
+
+class TestHostPathScrubAndPublishedChanges(unittest.TestCase):
+    def test_host_path_fixture_table(self):
+        from factonio.foundation import vocabulary
+
+        for value, expected in HOST_PATH_CASES:
+            with self.subTest(value=value):
+                self.assertIs(vocabulary.is_host_path_value(value), expected)
+        nested = {"a": [v for v, _ in HOST_PATH_CASES], "b": {"c": "/home/x", "d": 1}, "e": None}
+        safe = [v for v, host in HOST_PATH_CASES if not host]
+        self.assertEqual(vocabulary.scrub_host_paths(nested), {"a": safe, "b": {"d": 1}, "e": None})
+
+    def test_trail_routes_omit_nested_host_paths_of_historical_rows(self):
+        from factonio import trail
+
+        with isolated_hermes_home() as home:
+            row = trail.log_decision("bootstrap_verify", workstream="w", phase="harness", why="ok", evidence={
+                "repo_path": str(home / "r"), "files": [str(home / "r/.factonio/verify.md"), ".factonio/harness.json"],
+                "proof": {"log": "/tmp/p.log", "ok": True}, "disagreement_summary": "a...b", "range": "3f80d2a..a0d89dd"})
+            client = _trail_api("factonio_trail_host_paths")
+            listed = client.get("/api/plugins/factonio/trail?workstream=w").json()["decisions"][0]["evidence"]
+            single = client.get(f"/api/plugins/factonio/trail/{row['id']}").json()["decision"]["evidence"]
+            for ev in (listed, single):
+                self.assertEqual(ev, {"files": [".factonio/harness.json"], "proof": {"ok": True},
+                                      "disagreement_summary": "a...b", "range": "3f80d2a..a0d89dd"})
+
+    def test_published_changes_fail_closed_matrix_and_governing_projection(self):
+        from factonio import trail
+
+        sha, url = "A" * 40, "https://github.com/acme/api/pull/42"
+        good = {"repo": "acme/api", "branch": "feat/x", "base_branch": "main", "head_sha": sha, "change_id": 42, "url": url}
+        with isolated_hermes_home():
+            self.assertEqual(trail.published_changes_from_trail(["w"]), {})  # absent trail.db
+            bad = [{"change_id": 0}, {"change_id": True}, {"change_id": "42"}, {"change_id": None}, {"repo": "x"},
+                   {"repo": None}, {"branch": "a..b"}, {"branch": ""}, {"head_sha": "abc"}, {"head_sha": None}]
+            for i, over in enumerate(bad):
+                trail.log_decision("publish_change", workstream="w", why=str(i), evidence={**good, **over},
+                                   result="published")
+            trail.log_decision("publish_change", workstream="w", why="refused", evidence=good, result="refused")
+            trail.log_decision("publish_change", workstream="other", why="o", evidence=good, result="published")
+            self.assertEqual(trail.published_changes_from_trail(["w"]), {"w": []})
+            old = trail.log_decision("publish_change", workstream="w", why="s", evidence=good, result="published")
+            trail.log_decision("note", workstream="w", why="undo", evidence={}, supersedes_id=old["id"])
+            self.assertEqual(trail.published_changes_from_trail(["w"]), {"w": []})
+            legacy = {**good, "branch": "feat/y", "url": url}
+            del legacy["change_id"]
+            trail.log_decision("publish_pr", workstream="w", why="legacy", result="published",
+                               evidence={**legacy, "pr_number": 8})  # url names another change: dropped
+            trail.log_decision("publish_pr", workstream="w", why="canonical wins", result="published",
+                               evidence={**legacy, "branch": "feat/q", "change_id": None, "pr_number": 9})
+            trail.log_decision("publish_change", workstream="", why="cli", result="published",
+                               evidence={**good, "branch": "feat/cli", "change_id": 5, "base_branch": "a..b"})
+            trail.log_decision("publish_change", workstream="w", why="ok", evidence=good, result="published")
+            trail.log_decision("publish_change", workstream="w", why="dup", evidence=good, result="published")
+            entries = trail.published_changes_from_trail(["w", "z"])
+            cli = {**good, "branch": "feat/cli", "head_sha": sha.lower(), "change_id": 5, "url": None, "base_branch": None}
+            self.assertEqual(entries["w"], [{**good, "head_sha": sha.lower()}, cli,
+                                            {**good, "branch": "feat/y", "head_sha": sha.lower(), "change_id": 8,
+                                             "url": None}])
+            self.assertEqual(entries["z"], [cli])
+            from factonio.metrics.workstream_summary import public_governing_row
+
+            gov = [public_governing_row(r) for r in trail.governing_decisions_from_trail(["w"])["w"] or []]
+            self.assertEqual({r["result"] for r in gov}, {"published"})  # refused / note rows never govern
+            evs = [r["evidence"] for r in gov if r["decision"] in ("publish_change", "publish_pr")]
+            low = {**legacy, "head_sha": sha.lower()}
+            self.assertEqual(evs[:4], [{**good, "head_sha": sha.lower()}] * 2 + [
+                {**low, "branch": "feat/q"}, {**low, "pr_number": 8}])
+
+
 if __name__ == "__main__":
     unittest.main()

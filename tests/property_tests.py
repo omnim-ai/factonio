@@ -194,6 +194,84 @@ class TestVocabularyProperties(unittest.TestCase):
             self.assertEqual(vocabulary.scrub_public({"k": [text]}), {"k": [text]})
 
 
+HOST_PATHS = st.sampled_from([
+    "/home/u/x.md", "/", "~/a", "~\\a", "C:\\x", "d:/x", "/tmp/y", "see /Users/a/b", "x (/var/z)", "a=~/q",
+    "plugin-data/factonio", "x/.hermes/y", "HERMES_HOME", "Hermes-Home", " /opt/a",
+])
+PROSE = st.sampled_from(["a...b", "3f80d2a..a0d89dd", "GET /cards", "feat/x", "acme/api", "panel (a/b)", ".."])
+HOST_JSON = st.recursive(st.one_of(st.none(), st.integers(), SAFE_TEXT, HOST_PATHS, PROSE),
+                         lambda kids: st.lists(kids, max_size=4) | st.dictionaries(SAFE_TEXT, kids, max_size=4),
+                         max_leaves=12)
+
+
+def _leaves(value: Any) -> list[Any]:
+    if isinstance(value, dict):
+        return [x for v in value.values() for x in _leaves(v)]
+    if isinstance(value, list):
+        return [x for v in value for x in _leaves(v)]
+    return [value]
+
+
+class TestHostPathScrubProperties(unittest.TestCase):
+    @BOUNDED
+    @given(value=HOST_JSON)
+    def test_scrub_host_paths_leaves_no_host_path_value_and_is_idempotent(self, value: Any) -> None:
+        scrubbed = vocabulary.scrub_host_paths(value)
+        if not vocabulary.is_host_path_value(value):
+            self.assertFalse(any(vocabulary.is_host_path_value(x) for x in _leaves(scrubbed)))
+        self.assertEqual(vocabulary.scrub_host_paths(scrubbed), scrubbed)
+        kept = [x for x in _leaves(value) if not vocabulary.is_host_path_value(x)]
+        self.assertTrue(all(x in kept for x in _leaves(scrubbed)))
+
+    @BOUNDED
+    @given(path=HOST_PATHS, prose=PROSE)
+    def test_host_paths_are_caught_and_prose_survives(self, path: str, prose: str) -> None:
+        self.assertTrue(vocabulary.is_host_path_value(path))
+        self.assertEqual(vocabulary.scrub_host_paths({"p": path, "q": [prose, path]}), {"q": [prose]})
+
+
+SHAS = st.sampled_from(["a" * 40, "A" * 40, "b" * 40])
+LOCAL_TARGET = st.fixed_dictionaries({
+    "repo": st.sampled_from(["acme/api", "ACME/api", "acme/web", None]), "branch": st.sampled_from(["feat/x", "feat/y"]),
+    "head_sha": SHAS, "base_branch": st.sampled_from(["main", "dev", None]),
+})
+PROMO_CARD = st.fixed_dictionaries({
+    "workstream": st.sampled_from(["ws", "other"]),
+    "pr": st.one_of(st.none(), st.just({"repo": "acme/api", "number": 7})),
+    "local_target": st.one_of(LOCAL_TARGET, st.none(), st.just("feat/x")),
+})
+PUBLISHED = st.fixed_dictionaries({
+    "repo": st.sampled_from(["acme/api", "acme/web"]), "branch": st.sampled_from(["feat/x", "feat/y"]),
+    "head_sha": st.sampled_from(["a" * 40, "b" * 40]), "base_branch": st.sampled_from(["main", "dev", None]),
+    "change_id": st.integers(1, 99), "url": st.none(),
+})
+
+
+class TestPublishPromotionProperties(unittest.TestCase):
+    @BOUNDED
+    @given(cards=st.lists(PROMO_CARD, max_size=6), entries=st.lists(PUBLISHED, max_size=4))
+    def test_promotion_is_idempotent_exact_and_keeps_local_target(self, cards: list[dict[str, Any]],
+                                                                  entries: list[dict[str, Any]]) -> None:
+        cards_mod = _load("metrics.cards")
+        before = json.loads(json.dumps(cards))
+        cards_mod.promote_published_cards(cards, {"ws": entries})
+        once = json.loads(json.dumps(cards))
+        cards_mod.promote_published_cards(cards, {"ws": entries})
+        self.assertEqual(cards, once)
+        for old, new in zip(before, cards):
+            self.assertEqual(new["local_target"], old["local_target"])
+            if old["pr"] is not None or new["pr"] == old["pr"]:
+                self.assertEqual(new["pr"], old["pr"])
+                continue
+            target, pr = old["local_target"], new["pr"]
+            self.assertEqual((old["workstream"], pr["published"], pr["number"]), ("ws", True, pr["change_id"]))
+            self.assertTrue(any(
+                e["change_id"] == pr["number"] and e["repo"] == target["repo"].lower() and e["branch"] == target["branch"]
+                and e["head_sha"] == target["head_sha"].lower()
+                and (None in (e["base_branch"], target["base_branch"]) or e["base_branch"] == target["base_branch"])
+                for e in entries))
+
+
 RECALL_ITEM = st.fixed_dictionaries({
     "category": st.sampled_from(["escapes", "superseded", "rejects_and_blocks", "keyword"]),
     "id": SAFE_TEXT, "decision": st.one_of(SAFE_TEXT, HOLDOUT_SPELLINGS), "why": st.one_of(SAFE_TEXT, HOLDOUT_SPELLINGS),

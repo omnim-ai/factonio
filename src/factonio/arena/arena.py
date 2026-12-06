@@ -802,7 +802,6 @@ def spawn_arena(
             "judge_cross_vendor": judge["cross_vendor"],
             "strict_cross_vendor": bool(strict_cross_vendor),
             "panel_source": panel["source"],
-            "manifest_path": str(manifest_path),
         },
         result="spawned",
     )

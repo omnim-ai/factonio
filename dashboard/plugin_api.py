@@ -623,6 +623,13 @@ def _scrub_public(value: Any) -> Any:
     return _trail.scrub_public(value)
 
 
+def _scrub_host_paths(row: Any) -> Any:
+    """A trail row with every host filesystem path omitted from its ``evidence`` (`vocabulary.scrub_host_paths`)."""
+    if not isinstance(row, dict) or "evidence" not in row:
+        return row
+    return {**row, "evidence": _vocabulary.scrub_host_paths(row["evidence"])}
+
+
 @router.get("/trail")
 def trail(
     workstream: Optional[str] = Query(None),
@@ -653,7 +660,8 @@ def trail(
     except (sqlite3.Error, OSError) as exc:
         raise HTTPException(status_code=503, detail="trail.db unreadable") from exc
     _kick_summary_drainer()
-    return _scrub_public({**payload, "workstream_names": names})
+    decisions = [_scrub_host_paths(d) for d in payload.get("decisions") or []]
+    return _scrub_public({**payload, "decisions": decisions, "workstream_names": names})
 
 
 @router.get("/trail/audit")
@@ -682,7 +690,7 @@ def trail_decision(decision_id: str, profile: Optional[str] = Query(None)):
         raise HTTPException(status_code=503, detail="trail.db unreadable") from exc
     if row is None:
         raise HTTPException(status_code=404, detail=_scrub_public(f"Decision {decision_id!r} not found."))
-    return {"decision": _scrub_public(row)}
+    return {"decision": _scrub_public(_scrub_host_paths(row))}
 
 
 _HUMAN_DECISION_PHASES = _vocabulary.TRAIL_PHASES
@@ -1010,6 +1018,20 @@ _PUBLISH_FIELDS = (
 )
 
 
+def _kick_published_gate(entry: dict[str, Any], full_repo: str, repo_slug: str, res: dict[str, Any]) -> None:
+    """Non-blocking Merge Gate refresh of a just-published GitHub / GitLab Change; never raises."""
+    try:
+        forge, change_id = _repos_forge.repo_forge_id(entry), res.get("change_id")
+        if forge not in ("github", "gitlab") or type(change_id) is not int or change_id < 1:
+            return
+        _repos.kick_gate_refresh_if_due([{
+            "forge": forge, "repo": full_repo, "repo_slug": repo_slug, "change_id": change_id,
+            "head_sha": res.get("head_sha"), "merged": False,
+        }])
+    except Exception:  # the publish already succeeded; a refresh kick never alters its response
+        return
+
+
 @router.post("/publish-change")
 def publish_change_route(payload: Any = Body(None), profile: Optional[str] = Query(None)):
     """Publish a locally verified branch at its exact verified SHA (explicit human confirmation)."""
@@ -1073,6 +1095,7 @@ def publish_change_route(payload: Any = Body(None), profile: Optional[str] = Que
     )
     public = _scrub_public({**res, "verification": verification})
     if res.get("ok") and res.get("published"):
+        _kick_published_gate(entry, full_repo, repo_slug, res)
         return public
     raise HTTPException(status_code=409 if res.get("refused") else 502, detail=public)
 

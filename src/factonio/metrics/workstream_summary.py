@@ -15,7 +15,7 @@ import unicodedata
 from datetime import datetime
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
-from ..foundation.validators import FULL_SHA_RE, WORKSTREAM_RE, validate_change_id, validate_repo_path
+from ..foundation.validators import FULL_SHA_RE, WORKSTREAM_RE, validate_change_id, validate_default_branch, validate_repo_path
 from ..foundation.vocabulary import (
     INCONCLUSIVE_VERDICTS,
     REJECT_VERDICTS,
@@ -1163,6 +1163,17 @@ def _pub_change_url(value: Any) -> Optional[str]:
     return value if isinstance(value, str) and _CHANGE_URL_RE.match(value) else None
 
 
+def _pub_branch(value: Any) -> Optional[str]:
+    try:
+        return validate_default_branch(value) if isinstance(value, str) and len(value) <= 200 else None
+    except ValueError:
+        return None
+
+
+def _pub_full_sha(value: Any) -> Optional[str]:
+    return value.lower() if isinstance(value, str) and FULL_SHA_RE.fullmatch(value) else None
+
+
 def _pub_ids(value: Any) -> Optional[list[str]]:
     return [x for x in value if _pub_id(x)] if isinstance(value, list) else None
 
@@ -1186,6 +1197,10 @@ def _pub_panel_lanes(value: Any) -> Optional[list[dict[str, str]]]:
     return [lane for lane in lanes if lane]
 
 
+_PUBLISH_FIELDS: dict[str, Any] = {
+    "change_id": _pub_pr_number, "repo": _pub_repo, "branch": _pub_branch, "base_branch": _pub_branch,
+    "head_sha": _pub_full_sha, "url": _pub_change_url,
+}
 _EVIDENCE_PROJECTIONS: dict[str, dict[str, Any]] = {
     "spawn_verify": {"panel_id": _pub_id, "panel_lanes": _pub_panel_lanes, "expected_lane_ids": _pub_ids,
                      "expected_lane_count": _pub_count, "lanes": _pub_lanes},
@@ -1196,6 +1211,9 @@ _EVIDENCE_PROJECTIONS: dict[str, dict[str, Any]] = {
     "land_change": {"change_id": _pub_change_id, "repo": _pub_repo, "url": _pub_change_url},
     # Historical read-only pre-rename rows: numbered Changes only, never a branch string.
     "merge_pr": {"pr_number": _pub_pr_number, "change_id": _pub_pr_number, "repo": _pub_repo, "url": _pub_change_url},
+    # Published numbered Changes only (`published_changes_from_trail`), never a branch-string change id.
+    "publish_change": _PUBLISH_FIELDS,
+    "publish_pr": {"pr_number": _pub_pr_number, **_PUBLISH_FIELDS},
 }
 
 
@@ -1205,7 +1223,7 @@ def _public_governing_evidence(decision: Any, ev: Any) -> dict[str, Any]:
     if not isinstance(ev, Mapping):
         return {}
     projected = {key: project(ev.get(key)) for key, project in fields.items()}
-    if decision == "merge_pr" and "change_id" in ev and projected["change_id"] is None:
+    if decision in ("merge_pr", "publish_pr") and "change_id" in ev and projected["change_id"] is None:
         # A present-but-invalid canonical key wins over the legacy one (`merged_prs_from_trail`): never expose
         # `pr_number` as a usable fallback target.
         projected["pr_number"] = None

@@ -3,6 +3,7 @@ additive workstream (mode, report, fix-round budget, merged PRs) and `/arena` su
 
 Patchable seams (``list_repos``, ``resolve_default_max_retries``, ``get_root_hermes_home_path``,
 ``list_arena_summaries``, ``workstream_modes_from_trail``, ``workstream_repos_from_trail``, ``merged_prs_from_trail``,
+``published_changes_from_trail``,
 ``mechanical_verify_from_trail``, ``governing_decisions_from_trail``,
 ``read_live_check_progress``, ``_open_ro``, ``_table_columns``, ``logger``) are looked up on the `metrics` facade at call time, so
 ``mock.patch("factonio.metrics.<name>")`` reaches them.
@@ -313,6 +314,46 @@ def _collect_card_prs_by_workstream(cards: Iterable[Mapping[str, Any]]) -> dict[
     return out
 
 
+def _published_match(target: Mapping[str, Any], entry: Mapping[str, Any]) -> bool:
+    """An exact ``(repo, branch, head_sha)`` match (repo case-insensitive, SHA lowercased; ``base_branch`` equal
+    when both name one) of a local target against a published Change entry."""
+    repo, branch, head, base = (target.get(k) for k in ("repo", "branch", "head_sha", "base_branch"))
+    if not isinstance(repo, str) or not isinstance(branch, str) or not isinstance(head, str):
+        return False
+    if repo.strip().lower() != entry["repo"].lower() or branch != entry["branch"]:
+        return False
+    if head.strip().lower() != entry["head_sha"]:
+        return False
+    return not (isinstance(base, str) and base and entry.get("base_branch") and base != entry["base_branch"])
+
+
+def promote_published_cards(
+    cards: Iterable[dict[str, Any]], published_by_ws: Mapping[str, Sequence[Mapping[str, Any]]]
+) -> None:
+    """Stamp ``pr`` (``{repo, number, change_id, url, head_sha, published: True}``) onto each card without one whose
+    dict ``local_target`` exactly matches one of its workstream's published Changes (`published_changes_from_trail`);
+    ``local_target`` is kept. Pure and idempotent: mutates the freshly built card rows in place, no I/O."""
+    for card in cards:
+        target, workstream = card.get("local_target"), card.get("workstream")
+        if card.get("pr") is not None or not isinstance(target, Mapping) or not isinstance(workstream, str):
+            continue
+        entry = next((e for e in published_by_ws.get(workstream) or () if _published_match(target, e)), None)
+        if entry is not None:
+            n = entry["change_id"]
+            card["pr"] = {"repo": entry["repo"], "number": n, "change_id": n, "url": entry["url"],
+                          "head_sha": entry["head_sha"], "published": True}
+
+
+def _promote_published(
+    workstream_ids: Sequence[str], trail_db: Optional[Path], *card_groups: Iterable[dict[str, Any]]
+) -> None:
+    """`promote_published_cards` over every card group against the workstreams' published Changes (read-only)."""
+    published = _facade().published_changes_from_trail(workstream_ids, db_path=trail_db) if workstream_ids else {}
+    if published:
+        for group in card_groups:
+            promote_published_cards(group, published)
+
+
 def _repo_aliases(repos: Mapping[str, Any]) -> dict[str, str]:
     """Lowercase slug and ``owner/repo`` keys onto each registered repo's canonical ``owner/repo``."""
     aliases: dict[str, str] = {}
@@ -602,6 +643,8 @@ def _load_thread_cards(
         queried = {workstream} if workstream and session_id is None else set()
         workstream_ids = sorted({str(c["workstream"]) for c in result["cards"] if c.get("workstream")} | queried | scope_workstreams)
         snapshots = _load_snapshots(conn, db_path, workstream_ids, assignee)
+    _promote_published(workstream_ids, trail_db, result["cards"],
+                       *(snap[0] for snap in snapshots.values() if snap is not None))
     workstreams = _resolve_workstreams(
         workstream_ids, card_modes, trail_db=trail_db, cards=result["cards"], db_path=db_path, assignee=assignee,
         snapshots=snapshots, gate_targets=gate_targets,
@@ -764,6 +807,7 @@ def _status_unresolved(
     if named:
         snapshots = _load_snapshots(conn, db_path, named, assignee)
         snapshot_rows = [row for snap in snapshots.values() if snap is not None for row in snap[0]]
+        _promote_published(named, trail_db, cards, snapshot_rows)
         registry = repos if repos is not None else (_registry_snapshot()[0] or {})
         merged = _facade().merged_prs_from_trail(
             named, card_prs_by_workstream=_collect_card_prs_by_workstream([*cards, *snapshot_rows]),

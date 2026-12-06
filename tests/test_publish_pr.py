@@ -1715,5 +1715,78 @@ class TestLocalTargetMetrics(unittest.TestCase):
             self.assertIn("default_publish_policy", status["settings_publish_policy_error"])
 
 
+class TestPublishPromotionAndGateKick(unittest.TestCase):
+    """A published local branch promotes to its Change on `GET /cards` (read-only overlay, fail closed), and a
+    successful `POST /publish-change` kicks a non-blocking Merge Gate refresh without changing its response."""
+
+    def _cards(self, client: Any, ws: str) -> list[dict]:
+        r = client.get(f"/api/plugins/factonio/cards?workstream={ws}")
+        self.assertEqual(r.status_code, 200, r.text)
+        return r.json()["cards"]
+
+    def test_promotion_fails_closed_then_promotes_every_lane_without_writing_kanban(self):
+        import hashlib
+
+        from factonio import trail
+        from tests import test_publish_promote_and_trail_path_scrub as fx
+
+        good = {"repo": fx.REPO, "branch": fx.BRANCH, "base_branch": "main", "head_sha": fx.SHA,
+                "change_id": fx.CHANGE_ID, "url": f"https://github.com/{fx.REPO}/pull/{fx.CHANGE_ID}"}
+        bad = [{"result": "refused"}, {"change_id": "42"}, {"change_id": True}, {"change_id": 0}, {"change_id": 4.2},
+               {"head_sha": fx.OTHER_SHA}, {"head_sha": "a" * 12}, {"repo": "acme/web"}, {"repo": "../x"},
+               {"branch": "feat/other"}, {"base_branch": "dev"}]
+        with isolated_hermes_home() as home:
+            fx._register(home)
+            fx._insert_verified_local_unit(home / "kanban.db")
+            mod = fx._load_plugin_api("factonio_publish_promote_matrix")
+            client = fx._client(mod)
+            superseded = trail.log_decision("publish_change", workstream=fx.WS, why="x", evidence=good, result="published")
+            trail.log_decision("note", workstream=fx.WS, why="retracted", supersedes_id=superseded["id"])
+            for over in bad:
+                ev = {k: v for k, v in {**good, **over}.items() if k != "result"}
+                trail.log_decision("publish_change", workstream=fx.WS, why="bad", evidence=ev,
+                                   result=over.get("result", "published"))
+            digest = hashlib.sha256((home / "kanban.db").read_bytes()).hexdigest()
+            with mock.patch.object(mod._repos, "kick_gate_refresh_if_due") as kick:
+                cards = self._cards(client, fx.WS)
+                self.assertEqual([(c["pr"], c["local_target"] is not None) for c in cards], [(None, True)] * 3)
+                kick.assert_called_once_with([])
+                trail.log_decision("publish_change", workstream="", why="cli", evidence=good, result="published")
+                cards = self._cards(client, fx.WS)
+            self.assertEqual({(c["pr"]["number"], c["pr"]["published"], c["change"]["change_id"]) for c in cards},
+                             {(fx.CHANGE_ID, True, fx.CHANGE_ID)})
+            self.assertTrue(all(c["local_target"]["branch"] == fx.BRANCH for c in cards))
+            self.assertEqual([(t["change_id"], t["head_sha"], t["merged"]) for t in kick.call_args.args[0]],
+                             [(fx.CHANGE_ID, fx.SHA, False)])
+            self.assertEqual(hashlib.sha256((home / "kanban.db").read_bytes()).hexdigest(), digest)
+
+    def test_publish_route_kicks_gate_refresh_and_keeps_the_response(self):
+        from tests import test_publish_promote_and_trail_path_scrub as fx
+
+        with isolated_hermes_home() as home:
+            fx._register(home)
+            mod = fx._load_plugin_api("factonio_publish_route_kick")
+            client = fx._client(mod)
+            body = {"repo": fx.REPO, "branch": fx.BRANCH, "expected_head_sha": fx.SHA, "title": "t", "confirmed": True}
+            status = {"verified": True, "mode": "standard", "base_branch": "main"}
+            ok = {"ok": True, "published": True, "change_id": fx.CHANGE_ID, "head_sha": fx.SHA, "url": "u"}
+            cases = [(ok, None, 1), (ok, RuntimeError("boom"), 1), ({**ok, "change_id": "7"}, None, 0),
+                     ({**ok, "change_id": True}, None, 0), ({**ok, "published": False}, None, 0)]
+            for res, err, calls in cases:
+                with self.subTest(res=res, err=err), \
+                        mock.patch.object(mod._metrics, "local_branch_verification_status", return_value=status), \
+                        mock.patch.object(mod._repos, "publish_pr", return_value=dict(res)), \
+                        mock.patch.object(mod._repos, "kick_gate_refresh_if_due", side_effect=err) as kick:
+                    r = client.post("/api/plugins/factonio/publish-change", json=body)
+                    payload = r.json() if r.status_code == 200 else r.json()["detail"]
+                    self.assertEqual({k: payload[k] for k in res}, res)
+                    self.assertEqual(r.status_code, 200 if res["published"] else 502)
+                    self.assertEqual(kick.call_count, calls)
+                    if calls:
+                        self.assertEqual(kick.call_args.args[0], [{
+                            "forge": "github", "repo": fx.REPO, "repo_slug": "acme-api", "change_id": fx.CHANGE_ID,
+                            "head_sha": fx.SHA, "merged": False}])
+
+
 if __name__ == "__main__":
     unittest.main()

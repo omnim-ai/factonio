@@ -376,6 +376,7 @@ class TestAcceptanceIsolation(unittest.TestCase):
 
     def test_blackbox_reads_acceptance_md_for_pr_local_and_panel_targets(self):
         from factonio.orchestrator import acceptance_file_path, spawn_verification_pair, spec_file_path
+        from factonio.trail import query_decisions
 
         with isolated_hermes_home() as home:
             repo = self._repo(home)
@@ -398,6 +399,8 @@ class TestAcceptanceIsolation(unittest.TestCase):
                 with self.subTest(target=label):
                     ver = spawn_verification_pair("acme/acc", workstream, session_id="s", **kwargs)
                     self.assertEqual(ver["acceptance_path"], str(acceptance))
+                    ev = [r for r in query_decisions(workstream=workstream) if r["decision"] == "spawn_verify"][0]["evidence"]
+                    self.assertEqual((ev.get("acceptance_contract"), "acceptance_path" in ev), (True, False))
                     diffs, bbs = self._bodies(ver)
                     self.assertGreaterEqual(len(bbs), 1 if "panel" not in label else 2)
                     for bb in bbs:
@@ -409,6 +412,7 @@ class TestAcceptanceIsolation(unittest.TestCase):
 
     def test_blackbox_falls_back_to_spec_md_byte_identically(self):
         from factonio.orchestrator import acceptance_file_path, spawn_verification_pair, spec_file_path
+        from factonio.trail import query_decisions
 
         with isolated_hermes_home() as home:
             self._repo(home)
@@ -418,6 +422,8 @@ class TestAcceptanceIsolation(unittest.TestCase):
             real.write_text("## Goals\n- real\n", encoding="utf-8")
             baseline = spawn_verification_pair("acme/acc", workstream, pr_number=1, session_id="s")
             self.assertNotIn("acceptance_path", baseline)
+            ev = [r for r in query_decisions(workstream=workstream) if r["decision"] == "spawn_verify"][0]["evidence"]
+            self.assertNotIn("acceptance_contract", ev)
             base_bb = self._bodies(baseline)[1][0]
             cases = {
                 "empty": lambda: path.write_text("", encoding="utf-8"),

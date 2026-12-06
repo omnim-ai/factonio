@@ -549,6 +549,38 @@ def scrub_public(value: Any) -> Any:
     return value
 
 
+# --- host-path vocabulary -------------------------------------------------------------------------
+
+# Absolute / home-relative / Windows paths, backslashes, parent traversal and Hermes home markers (check names).
+HOST_PATH_RE = re.compile(
+    r"(?:^|[\s\"'=(\[:,])(?:/[\w.~-]|~/|[A-Za-z]:[\\/])|\\|\.\.|\.hermes|hermes[_-]home|plugin-data", re.IGNORECASE,
+)
+# Narrower than `HOST_PATH_RE` for free-text evidence: ``...`` ellipses, ``a..b`` ranges and ``GET /cards`` survive.
+_HOST_PATH_START_RE = re.compile(r"(?:/|~/|~\\|[A-Za-z]:[\\/])")
+_HOST_PATH_MARKER_RE = re.compile(r"\.hermes|hermes_home|hermes-home|plugin-data", re.IGNORECASE)
+_HOST_PATH_TOKEN_RE = re.compile(
+    r"(?:^|[\s\"'=(\[:,`])(?:/(?:home|Users|root|tmp|var|private|opt|mnt|srv|Volumes)/|~/|[A-Za-z]:\\)"
+)
+
+
+def is_host_path_value(value: Any) -> bool:
+    """A string evidence value that is, or embeds, a host filesystem path (never raises; non-strings are ``False``)."""
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    return bool(_HOST_PATH_START_RE.match(text) or _HOST_PATH_MARKER_RE.search(text)
+                or _HOST_PATH_TOKEN_RE.search(text))
+
+
+def scrub_host_paths(value: Any) -> Any:
+    """``value`` with every dict entry / list element whose string value `is_host_path_value` omitted, at any depth."""
+    if isinstance(value, Mapping):
+        return {k: scrub_host_paths(v) for k, v in value.items() if not is_host_path_value(v)}
+    if isinstance(value, (list, tuple)):
+        return [scrub_host_paths(v) for v in value if not is_host_path_value(v)]
+    return value
+
+
 # --- gate-loosening vocabulary -------------------------------------------------------------------
 
 _TOKEN_SEP_RE = re.compile(r"[\s\-]+")

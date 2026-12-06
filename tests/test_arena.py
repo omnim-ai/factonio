@@ -186,6 +186,9 @@ class TestDefineArena(unittest.TestCase):
             self.assertEqual((ev["arena_id"], ev["judge_task_id"]), (arena_id, res["judge_task_id"]))
             self.assertEqual(ev["candidate_task_ids"], res["candidate_task_ids"])
             self.assertTrue(ev["judge_cross_vendor"])
+            # The tool result keeps `manifest_path`; the trail row never records the host path.
+            self.assertNotIn("manifest_path", ev)
+            self.assertTrue(Path(res["manifest_path"]).is_file())
 
     def test_default_judge_prefers_a_vendor_no_candidate_uses(self):
         with isolated_hermes_home() as home:
