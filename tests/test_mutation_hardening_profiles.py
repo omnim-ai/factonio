@@ -962,3 +962,85 @@ class TestPureHelpers(unittest.TestCase):
         with mock.patch.object(hs, "cache_env_subpaths", return_value={"A_DIR": "../3x"}), \
                 self.assertRaisesRegex(ValueError, "resolves outside"):
             hs.resolve_container_cache_env({}, root)
+
+
+class TestHarnessProfilesPackageManagerHardening(unittest.TestCase):
+    def test_node_lockfile_precedence(self) -> None:
+        self.assertEqual(hp.NODE_LOCKFILES, (("pnpm-lock.yaml", "pnpm"), ("yarn.lock", "yarn"), ("bun.lock", "bun"),
+                                             ("bun.lockb", "bun"), ("package-lock.json", "npm")))
+        names = [name for name, _ in hp.NODE_LOCKFILES]
+        for i, (name, manager) in enumerate(hp.NODE_LOCKFILES):
+            with self.subTest(name=name):
+                files = set(names[i:])
+                self.assertEqual(hp.detect_node_package_manager(files, {"packageManager": "yarn@4"}), (manager, True))
+                self.assertEqual(hp.detect_node_package_manager({name}, None), (manager, True))
+
+    def test_node_package_manager_field(self) -> None:
+        cases: list[tuple[Any, tuple[str, bool]]] = [
+            ({"packageManager": "pnpm@9.1.0+sha512.abc"}, ("pnpm", False)),
+            ({"packageManager": " Yarn@4.1.0 "}, ("yarn", False)),
+            ({"packageManager": "bun+sha1.x"}, ("bun", False)),
+            ({"packageManager": "npm"}, ("npm", False)),
+            ({"packageManager": "deno@1"}, ("npm", False)),
+            ({"packageManager": "@pnpm/x"}, ("npm", False)),
+            ({"packageManager": "pnpmx@1"}, ("npm", False)),
+            ({"packageManager": ""}, ("npm", False)),
+            ({"packageManager": 7}, ("npm", False)),
+            ({"packageManager": ["pnpm"]}, ("npm", False)),
+            ({}, ("npm", False)),
+            (["packageManager"], ("npm", False)),
+            (None, ("npm", False)),
+        ]
+        for pkg, expected in cases:
+            with self.subTest(pkg=pkg):
+                self.assertEqual(hp.detect_node_package_manager({"package.json", "bun.lock.bak"}, pkg), expected)
+        self.assertEqual(hp.NODE_MANAGERS, frozenset({"pnpm", "yarn", "bun", "npm"}))
+
+    def test_node_commands(self) -> None:
+        setup = {(m, locked): hp.node_setup_command(m, locked) for m in ("pnpm", "yarn", "bun", "npm")
+                 for locked in (True, False)}
+        self.assertEqual(setup, {
+            ("pnpm", True): "pnpm install --frozen-lockfile", ("pnpm", False): "pnpm install",
+            ("yarn", True): "yarn install --frozen-lockfile", ("yarn", False): "yarn install",
+            ("bun", True): "bun install --frozen-lockfile", ("bun", False): "bun install",
+            ("npm", True): "npm ci", ("npm", False): "npm install",
+        })
+        expected = {
+            "pnpm": ["pnpm test", "pnpm run build", "pnpm run lint", "pnpm run start", "pnpm run dev"],
+            "yarn": ["yarn test", "yarn build", "yarn lint", "yarn start", "yarn dev"],
+            "bun": ["bun test", "bun run build", "bun run lint", "bun run start", "bun run dev"],
+            "npm": ["npm test", "npm run build", "npm run lint", "npm start", "npm run dev"],
+        }
+        for manager, cmds in expected.items():
+            with self.subTest(manager=manager):
+                self.assertEqual([hp.node_script_command(manager, s) for s in ("test", "build", "lint", "start", "dev")],
+                                 cmds)
+        self.assertEqual(hp.NODE_TEST_COMMANDS, ("pnpm test", "yarn test", "bun test", "npm test"))
+
+    def test_python_setup_precedence(self) -> None:
+        names = ["uv.lock", "poetry.lock", "Pipfile.lock", "Pipfile", "pyproject.toml"]
+        expected = ["uv sync", "poetry install", "pipenv install", "pipenv install", "python3 -m pip install -e ."]
+        for i, cmd in enumerate(expected):
+            with self.subTest(name=names[i]):
+                self.assertEqual(hp.detect_python_setup_command(set(names[i:])), cmd)
+                self.assertEqual(hp.detect_python_setup_command({names[i]}), cmd)
+        self.assertIsNone(hp.detect_python_setup_command(set()))
+        self.assertIsNone(hp.detect_python_setup_command({"setup.py", "requirements.txt", "uv.lock.bak"}))
+
+    def test_js_hooks_use_detected_test_command(self) -> None:
+        caps = {"property_frameworks": [{"name": "fast-check", "configured": True, "installed": True}]}
+        for tests, cmd, ready in ((["cargo test", "pnpm test"], "pnpm test", True), (["yarn test"], "yarn test", True),
+                                  (["bun test", "npm test"], "bun test", True), (["npm test"], "npm test", True),
+                                  (["make test"], "npm test", False), ([], "npm test", False)):
+            with self.subTest(tests=tests):
+                prop = hp._js_hooks({"capabilities": caps, "commands": {"test": tests}}, set())[1]
+                self.assertEqual(prop["command"], cmd)
+                self.assertEqual(prop["description"].endswith("on this repository."), ready)
+        self.assertEqual(hp._js_hooks({}, set())[1]["command"], "npm test")
+
+    def test_stack_profile_manifests(self) -> None:
+        for name, profile in (("Pipfile", "python"), ("pnpm-workspace.yaml", "js_ts"), ("go.work", "go")):
+            with self.subTest(name=name):
+                self.assertEqual(hp.detect_stack_profiles([], {name}), [profile])
+        vet = hp.detect_capabilities({"go.work"}, manifests={}, stack_profiles=["go"], which=_which_none)
+        self.assertEqual([e["paths"] for e in vet["typecheckers"]], [["go.work"]])
