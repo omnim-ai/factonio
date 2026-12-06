@@ -974,7 +974,7 @@ class TestMutationManifestWiring(unittest.TestCase):
             self.assertEqual(desktop["command"], "bun run desktop:arch")
             self.assertIn('bun "$d/scripts/desktop-gate.ts" arch', desktop["negative_command"])
         self.assertIn('@hermes/plugin-sdk', probes[-1]["negative_command"])
-        self.assertIn('desktop-src/components/', probes[-1]["negative_command"])
+        self.assertIn('src/desktop/components/', probes[-1]["negative_command"])
         self.assertIn("mutation-core", (PLUGIN_ROOT / ".factonio" / "verify.md").read_text(encoding="utf-8"))
 
     def test_all_sample_plans_mutants_in_every_pure_core_target(self):
