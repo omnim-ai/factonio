@@ -4,6 +4,7 @@ built-in `HOOK_CACHE_ENV` Python caches stay per hook and throwaway."""
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -14,7 +15,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 from unittest import mock
 
 from tests._env import PLUGIN_ROOT, isolated_hermes_home
@@ -117,6 +118,12 @@ class TestPersistentCacheRoot(unittest.TestCase):
             "caches is a file": (lambda caches, _: caches.write_text("x"), False),
             "foreign owner": (lambda caches, _: (caches / root_name).mkdir(parents=True), True),
         }
+        real_root = hr.persistent_cache_root
+
+        def foreign_root(key: str) -> tuple[str, Optional[str]]:  # only the root check sees another uid
+            with mock.patch.object(hr.os, "getuid", return_value=os.getuid() + 1):
+                return real_root(key)
+
         for label, (plant, foreign) in cases.items():
             with self.subTest(label), isolated_hermes_home() as home, tempfile.TemporaryDirectory() as outside:
                 out = home / "cache-path"
@@ -125,8 +132,7 @@ class TestPersistentCacheRoot(unittest.TestCase):
                 caches.parent.mkdir(parents=True, exist_ok=True)
                 root_name = hr.cache_root_path(home, ha.resolve_approval_key(repo)).name
                 plant(caches, Path(outside))
-                uid = os.getuid() + 1 if foreign else os.getuid()
-                with mock.patch.object(hr.os, "getuid", return_value=uid):
+                with mock.patch.object(hr, "persistent_cache_root", foreign_root if foreign else real_root):
                     chk = check_harness(str(repo), run_hooks=True, run_read_only_probes=True)
                     first = out.read_text()
                     mech = run_mechanical_checks(str(repo))
@@ -192,6 +198,7 @@ class TestPersistentCacheRoot(unittest.TestCase):
                 res = run_mechanical_verify_local(str(repo), head_sha=head, base_ref=head)
                 self.assertEqual(res["mechanical_checks"]["status"], "pass", res["public_errors"])
                 self.assertEqual(setup_out.read_text(), out.read_text())
+                self.assertEqual(res["warnings"], [hr.CACHE_ROOT_WARNING] if unusable else [])
                 if unusable:
                     self.assertFalse(Path(out.read_text()).is_relative_to(caches))
                     self.assertFalse(os.path.lexists(out.read_text()), "the throwaway cache dir must be removed")
@@ -246,45 +253,137 @@ class TestCacheEnvRuns(unittest.TestCase):
             self.assertFalse((home / "plugin-data" / "factonio" / "caches").exists())
 
 
-class TestParallelUnsafeCacheEnv(unittest.TestCase):
-    """Concurrent hooks get their own persistent `PARALLEL_UNSAFE_CACHE_ENV_KEYS` cache; every other key stays shared."""
+class TestNpmCacheSlots(unittest.TestCase):
+    """Each hook holds its own flock'd persistent `slot-<n>` of every `PARALLEL_UNSAFE_CACHE_ENV_KEYS` cache, so no
+    two hooks (concurrent in one run or across overlapping runs) share one; every other key stays shared."""
 
-    PROBE = 'printf "%s|%s" "$NPM_CONFIG_CACHE" "$GOCACHE"'
     CACHE_ENV = {"NPM_CONFIG_CACHE": "{cache_dir}/npm", "GOCACHE": "{cache_dir}/go"}
 
-    def _run(self, repo: Path, parallel: bool) -> list[list[str]]:
+    def _run(self, repo: Path, parallel: bool, barrier: Optional[Path] = None) -> list[list[str]]:
         from factonio.harness import run_harness_hooks
 
-        hooks = [{"name": f"formal-{i}", "kind": "custom", "command": self.PROBE} for i in range(3)]
+        if barrier is not None:
+            barrier.mkdir()
+        wait = "" if barrier is None else (  # both hooks hold their slot at once
+            f"import pathlib, time; b = pathlib.Path({str(barrier)!r}); (b / str(os.getpid())).touch(); "
+            "[time.sleep(0.05) for _ in range(200) if len(list(b.iterdir())) < 2]; ")
+        probe = _py("import os; " + wait + "print(os.environ['NPM_CONFIG_CACHE'] + '|' + os.environ['GOCACHE'], end='')")
+        hooks = [{"name": f"formal-{i}", "kind": "custom", "command": shlex.join(probe)} for i in range(2)]
         with mock.patch.dict(os.environ, {hr.PARALLEL_HOOKS_ENV: ""}):
             res = run_harness_hooks(repo, hooks=hooks, cache_env=self.CACHE_ENV, parallel_hooks=parallel,
                                     approval_key="repo:acme")
         self.assertTrue(res["ok"], res["results"])
         return [r["stdout"].split("|") for r in res["results"]]
 
-    def test_parallel_hooks_isolate_npm_cache_per_hook_and_share_every_other_key(self) -> None:
+    def _hold(self, root: Path, slot: int) -> int:
+        fd = os.open(root / f"slot-{slot}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return fd
+
+    @unittest.skipIf((os.cpu_count() or 1) < 2, "needs two concurrent hooks")
+    def test_concurrent_hooks_never_share_an_npm_slot_and_reuse_them_across_runs(self) -> None:
         with isolated_hermes_home() as home, approval_stub():
             repo = _make_repo(home)
-            first, second = self._run(repo, True), self._run(repo, True)
+            first = self._run(repo, True, home / "b1")
+            second = self._run(repo, True, home / "b2")
             serial = self._run(repo, False)
             root = os.path.realpath(hr.cache_root_path(home, "repo:acme"))
-            self.assertTrue(all(os.path.isdir(r[0]) for r in first + serial))
-        npm = [r[0] for r in first]
-        self.assertEqual(len(set(npm)), 3, npm)  # zero collision between concurrent hooks
-        self.assertEqual(npm, [r[0] for r in second])  # persistent: the same hook reuses its dir across runs
-        for i, path in enumerate(npm):
-            digest = hashlib.sha256(f"formal-{i}".encode()).hexdigest()[:12]
-            self.assertEqual(path, os.path.join(root, "npm", f"hook-{digest}"))
+        slots = {os.path.join(root, "npm", f"slot-{n}") for n in range(2)}
+        self.assertEqual({r[0] for r in first}, slots)  # zero collision between concurrent hooks
+        self.assertEqual({r[0] for r in second}, slots)  # persistent: later runs reuse the warmed slots
+        self.assertEqual({r[0] for r in serial}, {os.path.join(root, "npm", "slot-0")})
         self.assertEqual({r[1] for r in first + second + serial}, {os.path.join(root, "go")})
-        self.assertEqual({r[0] for r in serial}, {os.path.join(root, "npm")})  # serial hooks share npm
 
-    def test_rewritten_templates_stay_inside_the_container_cache_dir_and_fail_closed(self) -> None:
-        isolated = hr.parallel_hook_cache_env({**self.CACHE_ENV, "WHOLE": "{cache_dir}"}, "h")
-        self.assertIsNotNone(isolated)
-        resolved = hr.resolve_container_cache_env(isolated, "/tmp/factonio-cache-abc")
-        digest = hashlib.sha256(b"h").hexdigest()[:12]
-        self.assertEqual(resolved, {"NPM_CONFIG_CACHE": f"/tmp/factonio-cache-abc/npm/hook-{digest}",
-                                    "GOCACHE": "/tmp/factonio-cache-abc/go", "WHOLE": "/tmp/factonio-cache-abc"})
-        self.assertIsNone(hr.parallel_hook_cache_env({}, "h"))
-        with self.assertRaises(ValueError):  # a rewritten template over the path-length limit is rejected
-            hr.parallel_hook_cache_env({"NPM_CONFIG_CACHE": "{cache_dir}/" + "n" * 128 + "/" + "m" * 127}, "h")
+    def test_a_held_slot_moves_the_hook_to_the_next_free_one_and_all_busy_uses_a_throwaway(self) -> None:
+        with isolated_hermes_home() as home, approval_stub():
+            repo = _make_repo(home)
+            root = Path(hr.persistent_cache_root("repo:acme")[0])
+            os.close(self._hold(root, 0))  # released: the next run takes slot-0 again
+            free = self._run(repo, False)
+            fd = self._hold(root, 0)  # an overlapping run holds slot-0
+            try:
+                held = self._run(repo, False)
+                with mock.patch.object(hr, "CACHE_SLOTS", 1):
+                    busy = self._run(repo, False)
+            finally:
+                os.close(fd)
+            real = os.path.realpath(root)
+        self.assertEqual({r[0] for r in free}, {os.path.join(real, "npm", "slot-0")})
+        self.assertEqual({r[0] for r in held}, {os.path.join(real, "npm", "slot-1")})
+        for npm, go in busy:
+            self.assertFalse(Path(npm).is_relative_to(real), npm)
+            self.assertFalse(os.path.lexists(npm), "the throwaway npm cache must be removed")
+            self.assertEqual(go, os.path.join(real, "go"))
+
+
+class TestCacheRootFailsClosed(unittest.TestCase):
+    """An unwritable, replaced or conflicting cache root never escapes as an exception nor writes outside it."""
+
+    ENV = {"MY_CACHE_DIR": "{cache_dir}/shared"}
+
+    @unittest.skipIf(os.geteuid() == 0, "root ignores directory permissions")
+    def test_an_unwritable_owned_root_falls_back_to_a_throwaway_root(self) -> None:
+        with isolated_hermes_home() as home:
+            root = hr.cache_root_path(home, "repo:acme")
+            self.assertEqual(hr.persistent_cache_root("repo:acme"), (str(root), None))
+            os.chmod(root, 0o500)
+            try:
+                path, warning = hr.persistent_cache_root("repo:acme")
+            finally:
+                os.chmod(root, 0o700)
+            shutil.rmtree(path)
+            self.assertEqual(warning, hr.CACHE_ROOT_WARNING)
+            self.assertNotEqual(path, str(root))
+            self.assertEqual(os.listdir(root), [])
+
+    def test_a_shared_root_replaced_by_a_symlink_fails_closed_before_resolving(self) -> None:
+        from factonio.harness import run_harness_hooks
+
+        with isolated_hermes_home() as home, approval_stub(), tempfile.TemporaryDirectory() as outside:
+            repo = _make_repo(home)
+            root = Path(hr.persistent_cache_root("repo:acme")[0])
+            moved = root.parent / "moved"
+            root.rename(moved)  # e.g. by an approved setup step, after the scope validated the root
+            root.symlink_to(moved, target_is_directory=True)
+            with self.assertRaisesRegex(ValueError, "cache_env root"):
+                hr.cache_env_vars(None, self.ENV, str(root), repo)
+            root.unlink()
+            moved.rename(root)
+            root.parent.rename(Path(outside) / "caches")  # the caches/ parent replaced: an owned root behind it
+            root.parent.symlink_to(Path(outside) / "caches", target_is_directory=True)
+            hooks = [{"name": f"h{i}", "kind": "custom", "command": "true"} for i in range(2)]
+            res = run_harness_hooks(repo, hooks=hooks, cache_env=self.ENV, approval_key="repo:acme",
+                                    cache_root=str(root))
+            self.assertEqual((res["ok"], res["ran"], res["failed_required"]), (False, 2, ["h0", "h1"]))
+            self.assertIn("cache_env root", res["results"][0]["stderr"])
+            self.assertEqual(os.listdir(Path(outside) / "caches" / root.name), [])
+
+    def test_a_conflicting_cache_entry_is_a_structured_failure_of_every_step(self) -> None:
+        from factonio.harness import check_harness, run_harness_hooks, run_mechanical_verify_local, run_read_only_probes
+
+        with isolated_hermes_home() as home:
+            repo = TestPersistentCacheRoot()._cache_repo(home, home / "cache-path")
+            data = _load(repo)
+            data["setup_steps"] = [{"cwd": ".", "argv": _py("pass")}]
+            _save(repo, data)
+            head = _commit_all(repo, "setup")
+            approve_test_repo(repo)
+            root = Path(hr.persistent_cache_root(ha.resolve_approval_key(repo))[0])
+            (root / "shared").write_text("not a directory")
+            with hr.open_runner_session(repo) as host:
+                setup = hr.run_setup_steps(repo, data["setup_steps"], 30, cache_env=self.ENV, runner_session=host,
+                                           approval_key=ha.resolve_approval_key(repo))
+            hooks = run_harness_hooks(repo)
+            probes = run_read_only_probes(repo)
+            chk = check_harness(str(repo), run_hooks=True, run_read_only_probes=True, run_setup=False)
+            mv = run_mechanical_verify_local(str(repo), head_sha=head, base_ref=head)
+            self.assertEqual((setup["ok"], setup["label"]), (False, "setup_steps"))
+            self.assertEqual((hooks["ok"], hooks["ran"]), (False, 2))  # every hook recorded, none skipped
+            self.assertFalse(probes["ok"])
+            self.assertFalse(chk["ok"])
+            self.assertEqual(mv["mechanical_checks"]["status"], "fail")
+            for text in (setup["error"], hooks["results"][1]["stderr"], *probes["errors"], *mv["public_errors"]):
+                self.assertNotIn("runtime session", text)
+            for text in (setup["error"], hooks["results"][1]["stderr"], probes["errors"][0], mv["public_errors"][0]):
+                self.assertIn("cache_env MY_CACHE_DIR could not be created", text)
+            self.assertEqual((root / "shared").read_text(), "not a directory")

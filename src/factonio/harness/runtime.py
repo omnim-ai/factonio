@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import contextlib
 import errno
+import fcntl
 import hashlib
 import json
 import logging
@@ -1145,7 +1146,8 @@ def effective_stack_metadata(manifest: Any) -> dict[str, Any]:
 def resolve_cache_env(cache_env: Mapping[str, str], cache_dir: str | Path) -> dict[str, str]:
     """``cache_env`` templates (`validators.validate_cache_env`) resolved below ``os.path.realpath(cache_dir)``,
     creating each directory; ``ValueError`` when any resolved path is not inside that directory, raised before
-    anything is created (so a symlink escaping the cache directory never gets a directory made outside it)."""
+    anything is created (so a symlink escaping the cache directory never gets a directory made outside it), or
+    when an entry cannot be created (e.g. a regular file in its place)."""
     real = os.path.realpath(cache_dir)
     out: dict[str, str] = {}
     for key, rel in cache_env_subpaths(cache_env).items():
@@ -1153,25 +1155,59 @@ def resolve_cache_env(cache_env: Mapping[str, str], cache_dir: str | Path) -> di
         resolved = os.path.realpath(path)
         if resolved != real and not resolved.startswith(real + os.sep):
             raise ValueError(f"cache_env {key} resolves outside the throwaway cache directory")
-        os.makedirs(resolved, exist_ok=True)
+        try:
+            os.makedirs(resolved, exist_ok=True)
+        except OSError as exc:
+            raise ValueError(f"cache_env {key} could not be created ({exc.strerror or type(exc).__name__})") from exc
         out[key] = resolved
     return out
 
 
-# npm / npx unpack into ``$NPM_CONFIG_CACHE/_npx/<hash>/`` without locking: concurrent hooks sharing it corrupt it.
+# npm / npx unpack into ``$NPM_CONFIG_CACHE/_npx/<hash>/`` without locking: two hooks sharing it corrupt it.
 PARALLEL_UNSAFE_CACHE_ENV_KEYS: frozenset[str] = frozenset({"NPM_CONFIG_CACHE"})
+CACHE_SLOTS = 8
 
 
-def parallel_hook_cache_env(cache_env: Optional[Mapping[str, str]], hook_name: str) -> Optional[dict[str, str]]:
-    """``cache_env`` of one of several concurrent hooks: each `PARALLEL_UNSAFE_CACHE_ENV_KEYS` template gains the
-    persistent per-hook ``hook-<sha256(hook_name)[:12]>`` subdirectory (still below ``{cache_dir}``, reused by later
-    runs); every other key stays shared. ``ValueError`` when a rewritten template is invalid (fail closed)."""
-    if not cache_env:
-        return None
-    suffix = "/hook-" + hashlib.sha256(hook_name.encode("utf-8")).hexdigest()[:12]
-    isolated = {k: v + suffix if k in PARALLEL_UNSAFE_CACHE_ENV_KEYS else v for k, v in cache_env.items()}
-    cache_env_subpaths(isolated)  # validates every rewritten template
-    return isolated
+def _hold_free_slot(cache_root: str, stack: contextlib.ExitStack) -> Optional[int]:
+    """The lowest ``n < CACHE_SLOTS`` whose ``slot-<n>.lock`` below ``cache_root`` this call now holds (``flock``
+    ``LOCK_EX | LOCK_NB``, released by ``stack``), else ``None`` (every slot busy or unlockable)."""
+    for n in range(CACHE_SLOTS):
+        try:
+            fd = os.open(os.path.join(cache_root, f"slot-{n}.lock"),
+                         os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        except OSError:
+            continue
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            os.close(fd)
+            continue
+        stack.callback(os.close, fd)
+        return n
+    return None
+
+
+@contextlib.contextmanager
+def hook_cache_vars(session: Optional[EnvSession], cache_env: Optional[Mapping[str, str]], cache_root: Optional[str],
+                    scratch_dir: str, cwd: Path) -> Iterator[dict[str, str]]:
+    """`cache_env_vars` of one hook: each `PARALLEL_UNSAFE_CACHE_ENV_KEYS` entry below its ``slot-<n>`` of the
+    lowest free slot (held until exit, so concurrent hooks and overlapping runs never share one while sequential runs
+    reuse ``slot-0``), else below the hook's throwaway ``scratch_dir`` when every slot is busy."""
+    env = dict(cache_env or {})
+    unsafe = {k: v for k, v in env.items() if k in PARALLEL_UNSAFE_CACHE_ENV_KEYS}
+    if not unsafe or cache_root is None:
+        yield cache_env_vars(session, env, cache_root, cwd)
+        return
+    revalidate_cache_root(cache_root)  # before any lock file is opened below it
+    with contextlib.ExitStack() as stack:
+        slot = _hold_free_slot(cache_root, stack)
+        if slot is not None:
+            yield cache_env_vars(session, {**env, **{k: f"{v}/slot-{slot}" for k, v in unsafe.items()}}, cache_root,
+                                 cwd)
+            return
+        os.makedirs(scratch_dir, 0o700, exist_ok=True)
+        shared = {k: v for k, v in env.items() if k not in unsafe}
+        yield {**cache_env_vars(session, shared, cache_root, cwd), **cache_env_vars(session, unsafe, scratch_dir, cwd)}
 
 
 CACHE_ROOT_WARNING = "cache_env root unusable; using a throwaway cache directory"
@@ -1184,25 +1220,31 @@ def cache_root_path(hermes_root: Path, approval_key: str) -> Path:
     return Path(hermes_root) / "plugin-data" / PLUGIN_ID / "caches" / digest
 
 
-def _owned_private_dir(path: Path) -> None:
-    """Create ``path`` (mode ``0700``) unless it exists; `OSError` unless it is then a real directory (never a
-    symlink) owned by the current uid."""
-    with contextlib.suppress(FileExistsError):
-        os.mkdir(path, 0o700)
+def _check_owned_dir(path: str | Path) -> None:
+    """`OSError` unless ``path`` is a real directory (never a symlink) owned by the current uid."""
     st = os.lstat(path)
     if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
         raise OSError(errno.EPERM, "not a directory owned by the current user", str(path))
 
 
+def _owned_private_dir(path: Path) -> None:
+    """Create ``path`` (mode ``0700``) unless it exists; `OSError` unless it is then `_check_owned_dir`."""
+    with contextlib.suppress(FileExistsError):
+        os.mkdir(path, 0o700)
+    _check_owned_dir(path)
+
+
 def persistent_cache_root(approval_key: str) -> tuple[str, Optional[str]]:
     """``(cache root, None)`` once `cache_root_path` and its ``caches/`` parent are real directories owned by the
     current uid (created ``0700``), else ``(fresh throwaway directory, CACHE_ROOT_WARNING)``: nothing is created or
-    written through a symlinked, non-directory or foreign component. The caller removes a throwaway directory."""
+    written through a symlinked, non-directory, foreign or unwritable component. The caller removes a throwaway
+    directory."""
     path = cache_root_path(get_root_hermes_home_path(), approval_key)
     try:
         os.makedirs(path.parent.parent, mode=0o700, exist_ok=True)
         for part in (path.parent, path):
             _owned_private_dir(part)
+        os.rmdir(tempfile.mkdtemp(dir=path))  # usable: an owned 0500 root is not
     except OSError:
         return tempfile.mkdtemp(prefix="factonio-cache-"), CACHE_ROOT_WARNING
     return str(path), None
@@ -1233,12 +1275,26 @@ def cache_root_scope(root: Path, cache_env: Optional[Mapping[str, str]], approva
             facade().shutil.rmtree(path, ignore_errors=True)
 
 
+def revalidate_cache_root(cache_root: str) -> None:
+    """``ValueError`` unless ``cache_root`` (and, for a persistent root, its ``caches/`` parent) is still
+    `_check_owned_dir`: an earlier command may have replaced it after `cache_root_scope` validated it."""
+    parts = [cache_root]
+    if Path(cache_root).parent == cache_root_path(get_root_hermes_home_path(), "").parent:
+        parts.insert(0, os.path.dirname(cache_root))
+    try:
+        for part in parts:
+            _check_owned_dir(part)
+    except OSError as exc:
+        raise ValueError("the cache_env root was replaced; nothing was resolved below it") from exc
+
+
 def cache_env_vars(session: Optional[EnvSession], cache_env: Optional[Mapping[str, str]], cache_root: Optional[str],
                    cwd: Path) -> dict[str, str]:
     """`session_cache_env` of ``cache_env`` below ``cache_root`` (its `container_cache_dir` in a container
-    session); ``{}`` without either."""
+    session) once `revalidate_cache_root`; ``{}`` without either."""
     if not cache_env or cache_root is None:
         return {}
+    revalidate_cache_root(cache_root)
     cache_dir = container_cache_dir(cache_root) if is_container_session(session) else cache_root
     return session_cache_env(session, cache_env, cache_dir, cwd)
 
@@ -1390,13 +1446,18 @@ def _hook_command(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref:
                   caches: tuple[str, Optional[str], Optional[Mapping[str, str]]], session: Optional[EnvSession]
                   ) -> dict[str, Any]:
     """The command result of ``hook`` run in ``session`` with its own throwaway `hook_cache_env` below
-    ``scratch_dir`` and ``cache_env`` below the shared ``cache_root`` (``caches`` is ``(scratch_dir, cache_root,
-    cache_env)``)."""
+    ``scratch_dir`` and `hook_cache_vars` of ``cache_env`` below the shared ``cache_root`` (``caches`` is
+    ``(scratch_dir, cache_root, cache_env)``); a failed hook that never ran when those cannot resolve."""
     scratch_dir, cache_root, cache_env = caches
-    scratch_dir = container_cache_dir(scratch_dir) if is_container_session(session) else scratch_dir
-    env = {**hook_cache_env(hook_env(hook, base_ref), scratch_dir),
-           **cache_env_vars(session, cache_env, cache_root, root)}
-    return session_command(session, hook["command"], root, hook_timeout, env)
+    with contextlib.ExitStack() as stack:
+        try:
+            cache_vars = stack.enter_context(hook_cache_vars(session, cache_env, cache_root, scratch_dir, root))
+        except ValueError as exc:
+            return {"command": hook["command"], "exit_code": None, "ok": False, "timed_out": False, "stdout": "",
+                    "stderr": f"hook did not run: {exc}"}
+        scratch = container_cache_dir(scratch_dir) if is_container_session(session) else scratch_dir
+        env = {**hook_cache_env(hook_env(hook, base_ref), scratch), **cache_vars}
+        return session_command(session, hook["command"], root, hook_timeout, env)
 
 
 def _execute_hook(hook: dict[str, Any], root: Path, hook_timeout: int, base_ref: Optional[str],
@@ -1453,8 +1514,8 @@ def run_harness_hooks(
     schema-v3 ``cache_env`` templates (default: `effective_stack_metadata` of the discovered manifest when ``hooks``
     is None, else none) resolve below the caller's ``cache_root``, else ONE `cache_root_scope` root shared by every
     hook, keyed by ``approval_key`` (else ``approval``'s key, else the checkout's); its fallback warning leads
-    ``warnings``. Concurrent hooks each get their
-    own persistent subdirectory of a `PARALLEL_UNSAFE_CACHE_ENV_KEYS` cache (`parallel_hook_cache_env`).
+    ``warnings``. Each hook holds its own persistent slot of a `PARALLEL_UNSAFE_CACHE_ENV_KEYS` cache
+    (`hook_cache_vars`); a hook whose ``cache_env`` cannot resolve fails without running, the others still run.
 
     Each result carries its effective ``timeout_s`` and monotonic wall ``duration_s``. ``progress_cb`` (optional,
     best effort; serialized under parallel runs) receives ``hooks_planned`` once, then ``hook_started`` /
@@ -1476,7 +1537,6 @@ def run_harness_hooks(
     aborted, lock = threading.Event(), threading.Lock()
     completed: dict[int, dict[str, Any]] = {}  # manifest index -> result of each hook that finished
     cache_warnings: list[str] = []
-    hook_cache_envs = [parallel_hook_cache_env(cache_env, h["name"]) if parallel else cache_env for h, _ in planned]
     try:
         with tempfile.TemporaryDirectory(prefix="factonio-hook-caches-", ignore_cleanup_errors=True) as caches, \
                 cache_root_scope(root, cache_env, approval_key, verdict, cache_root) as (shared_root, cache_warnings), \
@@ -1489,8 +1549,7 @@ def run_harness_hooks(
                 try:
                     entry = _execute_hook(hook, root, hook_timeout, base_ref,
                                           (os.path.join(caches, str(index)), shared_root), progress_cb,
-                                          hook_cache_envs[index],
-                                          session)
+                                          cache_env, session)
                 except EnvRunnerError:
                     aborted.set()
                     raise

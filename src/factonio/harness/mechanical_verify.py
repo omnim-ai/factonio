@@ -167,6 +167,7 @@ def _base_result(*, harness_present: bool, scenarios: Optional[list[dict[str, An
         "setup": normalize_setup_receipt(None),
         "watched_file_changes": [],
         "git_advisories": _unchecked_advisories(),
+        "warnings": [],
     }
 
 
@@ -789,10 +790,12 @@ def _checks_in_runner(work: Path, sha: str, refs: tuple[str, str, str], plan: Op
     """`_checks_in_session` in ONE runner session of ``manifest``'s runtime and ONE `cache_root_scope` root keyed by
     the registered checkout's approval key, both closed before the clone is removed; a
     runner that cannot start, or whose startup tampered with the clone, fails closed (``None``) reporting the gate
-    loosening of the clone as it stands against the pinned base and ``sha`` (read-only)."""
+    loosening of the clone as it stands against the pinned base and ``sha`` (read-only). The root's fixed fallback
+    warning lands once in ``warnings`` (nested consumers share the root, so add none)."""
     try:
-        with cache_root_scope(work, effective_stack_metadata(manifest)["cache_env"], progress[1]) as (cache_root, _), \
-                open_runner_session(work, manifest) as session:
+        with cache_root_scope(work, effective_stack_metadata(manifest)["cache_env"], progress[1]) as (
+                cache_root, cache_warnings), open_runner_session(work, manifest) as session:
+            result["warnings"].extend(cache_warnings)
             return _checks_in_session(work, sha, refs, plan, result, public, progress, session, cache_root)
     except EnvRunnerError as exc:
         gate = _tamper_gate(work, (refs[2], sha), public[1])
