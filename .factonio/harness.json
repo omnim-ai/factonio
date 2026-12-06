@@ -480,12 +480,12 @@
       "covers": [
         "src/factonio/verification/formal.py"
       ],
-      "sync_commit": "92afc83cdaeac22c991d05993342adf12695e635",
+      "sync_commit": "6aebd518364cdd11033e2b5163de7819baae752f",
       "bounds": "<= 4 hooks (architecture/property_test/mutation/formal_spec/static_check; pass/fail/missing/duplicate); rigor standard/high/bogus; files none/pure_core/uncovered/high_risk; Mechanical Checks not_run/not_clean/subflag_bad/passed; holdouts unclassified/has_holdouts/none; quint run --backend typescript --max-samples 500 --max-steps 12 --seed 42",
       "mutation_proof": {
         "command": "python3 tools/formal_trace_check.py --config .factonio/formal/fast_path_trace.json --spec .factonio/formal/fast_path_broken.qnt --module fast_path_broken --json",
-        "verified_commit": "92afc83cdaeac22c991d05993342adf12695e635",
-        "verified_at": "2026-12-06T21:43:28Z",
+        "verified_commit": "6aebd518364cdd11033e2b5163de7819baae752f",
+        "verified_at": "2026-12-06T22:43:50Z",
         "exit_code": 1
       },
       "trace_config": ".factonio/formal/fast_path_trace.json"
